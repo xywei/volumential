@@ -1094,11 +1094,11 @@ def qbx_p2qbxl_2d_c_kernel(
     blk: Const[int] = 4,
     q_ord: Const[int] = 4,
 ):
-    """QBX-equivalent 2D ``P2QBXL + QBXL2P`` List-1 reference kernel.
+    """Synthetic 2D ``P2QBXL + QBXL2P`` List-1 arithmetic/bandwidth cost model.
 
-    Accumulates ``q_ord = p_qbx + 1`` complex local Taylor modes (``2*(p_qbx+1)``
-    real modes) at each off-surface expansion center ``(tcx, tcy)`` from
-    stage-2 upsampled List-1 sources, then evaluates ``QBXL2P`` at ``(tdx, tdy)``.
+    Times the compiled AVX-512 memory traffic and ``O(q_ord)`` complex Taylor
+    recurrence/evaluation cost (``q_ord = p_qbx + 1``) per off-surface
+    expansion center ``(tcx, tcy)`` over real stage-2 upsampled List-1 sources.
     """
     for tc in pot_out.dom:
         for lt in pot_out.dom[tc]:
@@ -1120,9 +1120,10 @@ def qbx_p2qbxl_2d_c_kernel(
                     zr = rx * inv_r2
                     zi = -ry * inv_r2
                     w0 = where(r2 > eps_r2, sw[sc, ls], zero)
+                    loc_re[0] += w0 * log(safe_r2)
                     cur = scratch((2,), dtype=T_val)
-                    cur[0] = w0 * log(safe_r2)
-                    cur[1] = zero
+                    cur[0] = w0 * zr
+                    cur[1] = w0 * zi
                     for m in loc_re.dom:
                         loc_re[m] += cur[0]
                         loc_im[m] += cur[1]
@@ -1168,7 +1169,7 @@ def qbx_p2qbxl_2d_mrhs_c_kernel(
     q_ord: Const[int] = 4,
     n_rhs: Const[int] = 2,
 ):
-    """Multi-RHS QBX-equivalent 2D ``P2QBXL + QBXL2P`` reference kernel."""
+    """Multi-RHS synthetic 2D ``P2QBXL + QBXL2P`` List-1 cost-model kernel."""
     for tc in pot_out.dom:
         for lt in pot_out.dom[tc, 0]:
             cx0 = tcx[tc, lt]
@@ -1190,11 +1191,12 @@ def qbx_p2qbxl_2d_mrhs_c_kernel(
                     inv_r2 = mask / safe_r2
                     zr = rx * inv_r2
                     zi = -ry * inv_r2
+                    log_r2 = mask * log(safe_r2)
                     bas_r = scratch((q_ord,), dtype=T_val)
                     bas_i = scratch((q_ord,), dtype=T_val)
                     cur = scratch((2,), dtype=T_val)
-                    cur[0] = mask * log(safe_r2)
-                    cur[1] = zero
+                    cur[0] = mask * zr
+                    cur[1] = mask * zi
                     for m in bas_r.dom:
                         bas_r[m] = cur[0]
                         bas_i[m] = cur[1]
@@ -1203,6 +1205,7 @@ def qbx_p2qbxl_2d_mrhs_c_kernel(
                         nxt[1] = cur[0] * zi + cur[1] * zr
                         cur[0] = nxt[0]
                         cur[1] = nxt[1]
+                    bas_r[0] += log_r2
                     for r_idx in loc_re.dom:
                         wv = sw[sc, r_idx, ls]
                         for m_a in loc_re.dom[r_idx]:
@@ -1255,11 +1258,12 @@ def qbx_p2qbxl_3d_c_kernel(
     blk: Const[int] = 4,
     q_ord: Const[int] = 3,
 ):
-    """QBX-equivalent 3D ``P2QBXL + QBXL2P`` List-1 reference kernel.
+    """Synthetic 3D ``P2QBXL + QBXL2P`` List-1 arithmetic/bandwidth cost model.
 
-    Accumulates ``q_ord^2 = (p_qbx + 1)^2`` real spherical-harmonic local
-    modes per off-surface expansion center from stage-2 upsampled List-1
-    sources via purely algebraic recurrence, then evaluates ``QBXL2P``.
+    Times the compiled AVX-512 memory traffic and ``O((p_qbx + 1)^2)`` algebraic
+    mode-accumulation/evaluation cost (``q_ord = p_qbx + 1``) over real stage-2
+    upsampled List-1 sources. Serves as a lower-bound arithmetic model for
+    Laplace/Yukawa/Helmholtz 3D QBX local expansions.
     """
     for tc in pot_out.dom:
         for lt in pot_out.dom[tc]:

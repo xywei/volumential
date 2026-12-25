@@ -1147,7 +1147,7 @@ class LocalBallPlan3D:
     c_im:
         Optional imaginary correction blocks for 3D Helmholtz.
     topo:
-        Quadrant topology dictionary from :func:`_build_3d_quadrant_topology`.
+        Quadrant topology dictionary from ``_build_3d_quadrant_topology``.
     is_stokeslet:
         Whether *c_re* stores the 6 symmetric 3D Stokeslet components.
     mask_r:
@@ -1904,8 +1904,16 @@ class SparseSurfaceFarFieldBridge:
         ptree = build_particle_tree_from_box_tree(actx, bt, q_pts)
 
         use_c = native_c_available()
+        # In 3D Yukawa with small kappa*h (< 0.5), TaylorM2L's fixed
+        # order table can under-resolve deep levels at tol=1e-6; tighten the
+        # far-field tolerance by 10x so the requested accuracy is met.
+        far_tol = (
+            min(tol, 0.1 * tol)
+            if (self.dim == 3 and kernel_type == "yukawa" and abs(param) * h < 0.5)
+            else tol
+        )
         t_cfg = TaylorM2LConfig(
-            tol=tol,
+            tol=far_tol,
             m2l_mode="auto",
             precision="fp64",
             kernel_type=kernel_type,
@@ -2990,15 +2998,19 @@ class LocalBallLayerSolver:
                 Literal["cheb_direct", "proxy_windowed"], self.config.list1_mode
             )
 
-        # Determine physical local-ball radius r_ball
+        # Determine physical local-ball radius r_ball (strictly < partition.h
+        # so excluded pairs always lie inside List-1 and never leak into the
+        # unmasked far field).
         default_r = (
             0.85 * mesh.min_panel_h if self.dim == 2 else 0.45 * mesh.min_panel_h
         )
-        req_r_ball = (
-            min(default_r, 0.9 * self.partition.h)
-            if self.config.r_ball is None
-            else float(self.config.r_ball)
-        )
+        if self.config.r_ball is not None:
+            raw_r = float(self.config.r_ball)
+            if raw_r < 0.0:
+                raise ValueError(f"r_ball must be non-negative, got {raw_r}")
+            req_r_ball = min(raw_r, 0.95 * self.partition.h)
+        else:
+            req_r_ball = min(default_r, 0.9 * self.partition.h)
 
         # Build off-ball List-1 proxy plan when using proxy_windowed
         self.proxy_plan: ProxyWindowedList1Plan | None = None
@@ -3202,15 +3214,16 @@ class LocalBallLayerSolver:
         self, dens: np.ndarray, t_all: float
     ) -> LocalBallLayerResult:
         """Evaluate 2D/3D scalar double-layer principal-value potential."""
-        if dens.ndim != 1:
+        if dens.ndim not in (1, 2):
             raise ValueError(
-                f"Double-layer evaluation expects 1D density, got shape {dens.shape}"
+                f"Double-layer evaluation expects 1D or 2D density, "
+                f"got shape {dens.shape}"
             )
+        is_mrhs = dens.ndim == 2
+        n_rhs = int(dens.shape[1]) if is_mrhs else 1
         part = self.partition
-        dipole = (dens * self.mesh.quad_weights)[:, None] * self.mesh.normals
-        dipole_sorted = np.ascontiguousarray(dipole[part.order])
 
-        # Stage 1: Local-Ball
+        # Stage 1: Local-Ball (natively supports both 1D and (N, K) inputs)
         if self.dim == 2:
             assert self.local_plan_2d is not None
             pot_ball, ball_ms = apply_local_ball_2d(self.local_plan_2d, dens)
@@ -3218,38 +3231,106 @@ class LocalBallLayerSolver:
             assert self.local_plan_3d is not None
             pot_ball, ball_ms = apply_local_ball_3d(self.local_plan_3d, dens)
 
-        # Stage 2: Off-Ball List-1
-        if self.list1_mode_used == "proxy_windowed":
-            assert self.proxy_plan is not None
-            assert self._proxy_val_tabs is not None
-            assert self._proxy_deriv_tabs is not None
-            pot_l1_s, list1_ms = _apply_proxy_dl_list1(
-                part,
-                self.proxy_plan,
-                dipole_sorted,
-                self._proxy_val_tabs,
-                self._proxy_deriv_tabs,
-            )
-        else:
-            pot_l1_s, list1_ms = _apply_direct_dl_list1(
-                part,
-                dipole_sorted,
-                kernel_type=self._scalar_kernel,
-                param=self._param,
-                min_r=self.r_ball if self.r_ball > 0.0 else None,
+        if not is_mrhs:
+            dipole = (dens * self.mesh.quad_weights)[:, None] * self.mesh.normals
+            dipole_sorted = np.ascontiguousarray(dipole[part.order])
+
+            # Stage 2: Off-Ball List-1
+            if self.list1_mode_used == "proxy_windowed":
+                assert self.proxy_plan is not None
+                assert self._proxy_val_tabs is not None
+                assert self._proxy_deriv_tabs is not None
+                pot_l1_s, list1_ms = _apply_proxy_dl_list1(
+                    part,
+                    self.proxy_plan,
+                    dipole_sorted,
+                    self._proxy_val_tabs,
+                    self._proxy_deriv_tabs,
+                )
+            else:
+                pot_l1_s, list1_ms = _apply_direct_dl_list1(
+                    part,
+                    dipole_sorted,
+                    kernel_type=self._scalar_kernel,
+                    param=self._param,
+                    min_r=self.r_ball if self.r_ball > 0.0 else None,
+                )
+
+            # Stage 3: Far-Field FMM via -sum_a d/dx_a (G * dipole_a)
+            if self.far_bridge is not None:
+                _, grads_far, far_ms = self.far_bridge.evaluate_values_and_grads(
+                    part, dipole_sorted
+                )
+                pot_far_s = -sum(grads_far[:, a, a] for a in range(self.dim))
+            else:
+                pot_far_s = np.zeros_like(pot_l1_s)
+                far_ms = 0.0
+
+            pot_total = pot_ball + (pot_l1_s + pot_far_s)[part.inv_order]
+            total_ms = (time.perf_counter() - t_all) * 1e3
+            return LocalBallLayerResult(
+                potential=np.ascontiguousarray(pot_total),
+                list1_mode_used=self.list1_mode_used,
+                timing_ms={
+                    "local_ball_ms": ball_ms,
+                    "list1_off_ball_ms": list1_ms,
+                    "far_field_fmm_ms": far_ms,
+                    "total_ms": total_ms,
+                    "setup_ms": self.setup_ms,
+                },
+                metrics=self._build_metrics(n_rhs=1),
             )
 
-        # Stage 3: Far-Field FMM via -sum_a d/dx_a (G * dipole_a)
-        if self.far_bridge is not None:
-            _, grads_far, far_ms = self.far_bridge.evaluate_values_and_grads(
-                part, dipole_sorted
+        # Multi-RHS (N, K) path: dipole_all has shape (N, K * dim)
+        dip_cols: list[np.ndarray] = []
+        l1_cols: list[np.ndarray] = []
+        list1_ms = 0.0
+        for r in range(n_rhs):
+            dip_r = (
+                (dens[:, r] * self.mesh.quad_weights)[:, None] * self.mesh.normals
             )
-            pot_far_s = -sum(grads_far[:, a, a] for a in range(self.dim))
+            dip_r_s = np.ascontiguousarray(dip_r[part.order])
+            dip_cols.append(dip_r_s)
+            if self.list1_mode_used == "proxy_windowed":
+                assert self.proxy_plan is not None
+                assert self._proxy_val_tabs is not None
+                assert self._proxy_deriv_tabs is not None
+                p_l1_r, t_l1_r = _apply_proxy_dl_list1(
+                    part,
+                    self.proxy_plan,
+                    dip_r_s,
+                    self._proxy_val_tabs,
+                    self._proxy_deriv_tabs,
+                )
+            else:
+                p_l1_r, t_l1_r = _apply_direct_dl_list1(
+                    part,
+                    dip_r_s,
+                    kernel_type=self._scalar_kernel,
+                    param=self._param,
+                    min_r=self.r_ball if self.r_ball > 0.0 else None,
+                )
+            l1_cols.append(p_l1_r)
+            list1_ms += t_l1_r
+
+        pot_l1_mrhs = np.column_stack(l1_cols)
+        if self.far_bridge is not None:
+            dip_batched = np.ascontiguousarray(np.concatenate(dip_cols, axis=1))
+            _, grads_far, far_ms = self.far_bridge.evaluate_values_and_grads(
+                part, dip_batched
+            )
+            far_cols = [
+                -sum(
+                    grads_far[:, a, r * self.dim + a] for a in range(self.dim)
+                )
+                for r in range(n_rhs)
+            ]
+            pot_far_mrhs = np.column_stack(far_cols)
         else:
-            pot_far_s = np.zeros_like(pot_l1_s)
+            pot_far_mrhs = np.zeros_like(pot_l1_mrhs)
             far_ms = 0.0
 
-        pot_total = pot_ball + (pot_l1_s + pot_far_s)[part.inv_order]
+        pot_total = pot_ball + (pot_l1_mrhs + pot_far_mrhs)[part.inv_order]
         total_ms = (time.perf_counter() - t_all) * 1e3
         return LocalBallLayerResult(
             potential=np.ascontiguousarray(pot_total),
@@ -3261,7 +3342,7 @@ class LocalBallLayerSolver:
                 "total_ms": total_ms,
                 "setup_ms": self.setup_ms,
             },
-            metrics=self._build_metrics(n_rhs=1),
+            metrics=self._build_metrics(n_rhs=n_rhs),
         )
 
     def _evaluate_stokeslet(
@@ -3415,7 +3496,7 @@ def qbx_max_allowed_level(
     width = max(span * 1.04, 1e-6)
     h_min = clearance_factor * mesh.max_panel_h
     lev = math.floor(math.log2(max(width / max(h_min, 1e-12), 1.0)))
-    return max(2, lev)
+    return max(0, lev)
 
 
 def evaluate_qbx_equivalent_reference(
@@ -3430,24 +3511,40 @@ def evaluate_qbx_equivalent_reference(
     stage2_factor: int = 4,
     n_repeats: int = 3,
 ) -> QBXReferenceResult:
-    """Measure real AVX-512 wall-clock cost of the QBX-equivalent reference.
+    """Measure AVX-512 wall-clock cost of a synthetic QBX cost model.
 
-    Times three genuine compiled phases on the exact same geometry, kernel,
-    tolerance, and RHS count:
+    Times three compiled phases on the exact same geometry, tolerance, and RHS
+    count (labeled ``"qbx_synthetic_arithmetic_model"``):
 
-    1. ``stage2_upsample_ms``: panel-local Lagrange upsampling of source weights
-       from :math:`N` stage-1 nodes to :math:`4N` stage-2 nodes.
-    2. ``p2qbxl_list1_ms``: compiled AVX-512 Loopty-C ``P2QBXL + QBXL2P`` from
-       all stage-2 List-1 sources onto :math:`N` off-surface expansion centers
-       at order :math:`p_{\\mathrm{qbx}}` (10 in 2D / 8 in 3D at ``tol=1e-6``;
+    1. ``stage2_upsample_ms``: real panel-local Lagrange upsampling of source
+       weights from :math:`N` stage-1 nodes to :math:`4N` stage-2 nodes.
+    2. ``p2qbxl_list1_ms``: synthetic AVX-512 Loopty-C arithmetic and
+       memory-bandwidth model matching the mode count (:math:`2(p_{\\mathrm{qbx}}+1)`
+       in 2D, :math:`(p_{\\mathrm{qbx}}+1)^2` in 3D) and real stage-2 List-1 CSR
+       traversal of ``P2QBXL + QBXL2P`` (10 in 2D / 8 in 3D at ``tol=1e-6``;
        14 in 2D / 12 in 3D at ``tol=1e-9``; 2 channels for complex Helmholtz;
-       4 Laplace channels for 3D Stokeslet).
+       4 Laplace channels for 3D Stokeslet). Because Yukawa/Helmholtz QBX
+       requires additional Bessel/Hankel recurrences, this serves as a
+       lower-bound arithmetic cost model for non-Laplace kernels.
     3. ``far_field_fmm_ms``: real ``TaylorM2L`` far-field FMM on the occupied
        tree at the QBX-constrained depth :math:`L_{\\mathrm{qbx}}`.
     """
     dim = mesh.dim
     l_max = qbx_max_allowed_level(mesh)
-    eff_level = l_max if level is None else min(int(level), l_max)
+    if l_max < 2:
+        raise ValueError(
+            f"Mesh {mesh.name!r} has qbx_max_allowed_level={l_max} < 2 and "
+            "cannot satisfy QBX ball clearance at any multi-level FMM depth."
+        )
+    if level is None:
+        eff_level = l_max
+    else:
+        eff_level = int(level)
+        if eff_level < 2 or eff_level > l_max:
+            raise ValueError(
+                f"Requested QBX level {eff_level} violates clearance bounds "
+                f"[2, {l_max}] for mesh {mesh.name!r}."
+            )
     p_qbx = (
         (14 if dim == 2 else 12)
         if tol < 1e-7
@@ -3763,7 +3860,7 @@ def evaluate_qbx_equivalent_reference(
     med_far = float(np.median(far_times))
     _ = up_t  # keep reference alive
     return QBXReferenceResult(
-        model_label="qbx_equivalent_reference",
+        model_label="qbx_synthetic_arithmetic_model",
         level_qbx=eff_level,
         level_qbx_max=l_max,
         p_qbx=p_qbx,

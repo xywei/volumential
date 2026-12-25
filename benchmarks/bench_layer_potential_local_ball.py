@@ -249,7 +249,7 @@ def _sweep_case(
 
     def _run_method(
         mode: str, levels: tuple[int, ...]
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         nonlocal ref_idx, ref_vals
         sweep: list[dict[str, Any]] = []
         for lv in levels:
@@ -290,6 +290,9 @@ def _sweep_case(
                     eig_c = (np.exp(2j * param) - 1.0) / (2j * param)
                     analytic_err = _rel_l2(pot_0, np.full(mesh.n_nodes, eig_c))
 
+            admissible = bool(
+                rel_err <= tol and (analytic_err is None or analytic_err <= tol)
+            )
             rec = {
                 "level": lv,
                 "n_boxes": solver.partition.n_boxes,
@@ -302,27 +305,37 @@ def _sweep_case(
                     if analytic_err is not None
                     else None
                 ),
+                "admissible": admissible,
             }
             sweep.append(rec)
+            flag = "OK" if admissible else "FAIL_TOL"
             print(
                 f"  {mode:14s} L={lv} (s={rec['avg_leaf_density']:6.1f}): "
                 f"ball={timings['local_ball_ms']:6.2f} "
                 f"L1={timings['list1_off_ball_ms']:7.2f} "
                 f"far={timings['far_field_fmm_ms']:7.2f} "
-                f"TOT={timings['total_ms']:7.2f} ms | err={rel_err:.2e}",
+                f"TOT={timings['total_ms']:7.2f} ms | "
+                f"err={rel_err:.2e} [{flag}]",
                 flush=True,
             )
             del solver
             gc.collect()
-        best = min(sweep, key=lambda r: r["timing_ms"]["total_ms"])
+        admissible_rows = [r for r in sweep if r["admissible"]]
+        best = (
+            min(admissible_rows, key=lambda r: r["timing_ms"]["total_ms"])
+            if admissible_rows
+            else None
+        )
         return best, sweep
 
     best_dir, sweep_dir = _run_method("cheb_direct", levels_direct)
     best_prx, sweep_prx = _run_method("proxy_windowed", levels_proxy)
 
-    # Honest QBX-equivalent reference sweep (strictly <= L_qbx_max)
+    # Honest synthetic QBX cost-model sweep (strictly in [2, L_qbx_max])
     l_qbx_max = qbx_max_allowed_level(mesh)
-    valid_qbx_levels = sorted({min(lv, l_qbx_max) for lv in levels_qbx})
+    valid_qbx_levels = sorted(
+        {min(lv, l_qbx_max) for lv in levels_qbx if min(lv, l_qbx_max) >= 2}
+    )
     sweep_qbx: list[dict[str, Any]] = []
     for lv in valid_qbx_levels:
         qres = evaluate_qbx_equivalent_reference(
@@ -353,7 +366,7 @@ def _sweep_case(
         }
         sweep_qbx.append(qrec)
         print(
-            f"  qbx_equiv_ref  L={lv} (s2={qrec['avg_leaf_density_stage2']:6.1f}, "
+            f"  qbx_synth_ref  L={lv} (s2={qrec['avg_leaf_density_stage2']:6.1f}, "
             f"p={qres.p_qbx}): "
             f"up={qres.timing_ms['stage2_upsample_ms']:5.2f} "
             f"P2QBXL={qres.timing_ms['p2qbxl_list1_ms']:8.2f} "
@@ -363,12 +376,33 @@ def _sweep_case(
         )
         gc.collect()
 
-    best_qbx = min(sweep_qbx, key=lambda r: r["timing_ms"]["total_ms"])
-    t_dir = best_dir["timing_ms"]["total_ms"]
-    t_prx = best_prx["timing_ms"]["total_ms"]
-    t_qbx = best_qbx["timing_ms"]["total_ms"]
-    best_lb_mode = "cheb_direct" if t_dir <= t_prx else "proxy_windowed"
-    best_lb_ms = min(t_dir, t_prx)
+    best_qbx = (
+        min(sweep_qbx, key=lambda r: r["timing_ms"]["total_ms"])
+        if sweep_qbx
+        else None
+    )
+    t_dir = best_dir["timing_ms"]["total_ms"] if best_dir is not None else None
+    t_prx = best_prx["timing_ms"]["total_ms"] if best_prx is not None else None
+    t_qbx = best_qbx["timing_ms"]["total_ms"] if best_qbx is not None else None
+
+    if t_dir is not None and t_prx is not None:
+        best_lb_mode: str | None = (
+            "cheb_direct" if t_dir <= t_prx else "proxy_windowed"
+        )
+        best_lb_ms: float | None = min(t_dir, t_prx)
+        prx_vs_dir: float | None = round(t_dir / max(t_prx, 1e-9), 3)
+    elif t_dir is not None:
+        best_lb_mode = "cheb_direct"
+        best_lb_ms = t_dir
+        prx_vs_dir = None
+    elif t_prx is not None:
+        best_lb_mode = "proxy_windowed"
+        best_lb_ms = t_prx
+        prx_vs_dir = None
+    else:
+        best_lb_mode = None
+        best_lb_ms = None
+        prx_vs_dir = None
 
     summary = {
         "case_id": case_id,
@@ -380,14 +414,28 @@ def _sweep_case(
         "param": param,
         "tol": tol,
         "n_rhs": n_rhs,
+        "cheb_direct_admissible": best_dir is not None,
+        "proxy_windowed_admissible": best_prx is not None,
         "best_cheb_direct": best_dir,
         "best_proxy_windowed": best_prx,
         "best_qbx_equivalent_reference": best_qbx,
         "winner_local_ball_mode": best_lb_mode,
-        "proxy_vs_cheb_direct_speedup": round(t_dir / max(t_prx, 1e-9), 3),
-        "cheb_direct_vs_qbx_speedup": round(t_qbx / max(t_dir, 1e-9), 3),
-        "proxy_windowed_vs_qbx_speedup": round(t_qbx / max(t_prx, 1e-9), 3),
-        "best_local_ball_vs_qbx_speedup": round(t_qbx / max(best_lb_ms, 1e-9), 3),
+        "proxy_vs_cheb_direct_speedup": prx_vs_dir,
+        "cheb_direct_vs_qbx_speedup": (
+            round(t_qbx / max(t_dir, 1e-9), 3)
+            if (t_qbx is not None and t_dir is not None)
+            else None
+        ),
+        "proxy_windowed_vs_qbx_speedup": (
+            round(t_qbx / max(t_prx, 1e-9), 3)
+            if (t_qbx is not None and t_prx is not None)
+            else None
+        ),
+        "best_local_ball_vs_qbx_speedup": (
+            round(t_qbx / max(best_lb_ms, 1e-9), 3)
+            if (t_qbx is not None and best_lb_ms is not None)
+            else None
+        ),
         "sweeps": {
             "cheb_direct": sweep_dir,
             "proxy_windowed": sweep_prx,
@@ -396,10 +444,17 @@ def _sweep_case(
     }
     best_sp = summary["best_local_ball_vs_qbx_speedup"]
     prx_sp = summary["proxy_vs_cheb_direct_speedup"]
+    win_str = (
+        f"{best_lb_mode} ({best_lb_ms:.2f} ms)"
+        if (best_lb_mode is not None and best_lb_ms is not None)
+        else "INADMISSIBLE"
+    )
+    sp_str = f"{best_sp:.2f}x" if best_sp is not None else "n/a"
+    pd_str = f"{prx_sp:.2f}x" if prx_sp is not None else "n/a"
+    qbx_str = f"{t_qbx:.2f} ms" if t_qbx is not None else "n/a"
     print(
-        f"  --> WINNER: {best_lb_mode} ({best_lb_ms:.2f} ms) | "
-        f"vs QBX ({t_qbx:.2f} ms): {best_sp:.2f}x | "
-        f"proxy/direct={prx_sp:.2f}x",
+        f"  --> WINNER: {win_str} | vs QBX ({qbx_str}): {sp_str} | "
+        f"proxy/direct={pd_str}",
         flush=True,
     )
     return summary
@@ -442,17 +497,21 @@ def main() -> None:
     tol = 1e-6
 
     def _flush_json() -> None:
+        omp_env = os.environ.get("OMP_NUM_THREADS")
+        omp_cap = int(omp_env) if (omp_env and omp_env.strip()) else None
         payload = {
             "benchmark": "wave14e_local_ball_layer_potential_ablation",
             "hardware": args.hardware_label,
-            "omp_num_threads": int(os.environ.get("OMP_NUM_THREADS", "32")),
+            "omp_num_threads": omp_cap,
             "tol": tol,
             "repeats": args.repeats,
             "qbx_reference_notes": (
-                "qbx_equivalent_reference measures real compiled AVX-512 wall-clock "
-                "cost of stage-2-quad (4x panel upsampling) + P2QBXL/QBXL2P at "
-                "p_qbx=10 (2D) / p_qbx=8 (3D) at QBX-constrained depth "
-                "L_qbx <= L_qbx_max + sparse TaylorM2L far-field FMM."
+                "qbx_synthetic_arithmetic_model measures compiled AVX-512 "
+                "wall-clock cost of real stage-2-quad (4x panel upsampling) + "
+                "a synthetic P2QBXL/QBXL2P arithmetic and memory-bandwidth "
+                "model matching mode counts at p_qbx=10 (2D) / p_qbx=8 (3D) "
+                "at QBX-constrained depth L_qbx <= L_qbx_max + real sparse "
+                "TaylorM2L far-field FMM."
             ),
             "cases": cases,
         }

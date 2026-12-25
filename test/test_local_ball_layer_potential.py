@@ -576,10 +576,22 @@ def test_masked_off_ball_exact_parity_and_qbx_reference() -> None:
         u_ref = k_ref @ w
         assert _rel_l2(u_mask, u_ref) < 1e-12
 
-    # 2. Honest QBX-equivalent reference sanity check (2D & 3D, K=1 & MRHS)
+    # 2. Honest synthetic QBX cost-model sanity check & clearance bounds
+    coarse_circle = make_circle_mesh_2d(n_panels=4, quad_order=16)
+    assert qbx_max_allowed_level(coarse_circle) < 2
+    with pytest.raises(ValueError, match="qbx_max_allowed_level"):
+        evaluate_qbx_equivalent_reference(
+            queue, coarse_circle, np.ones(coarse_circle.n_nodes), n_repeats=1
+        )
+
     star = make_star_curve_mesh_2d(n_panels=32, quad_order=16)
     l_max_2d = qbx_max_allowed_level(star)
     assert l_max_2d >= 2
+    with pytest.raises(ValueError, match="clearance bounds"):
+        evaluate_qbx_equivalent_reference(
+            queue, star, np.ones(star.n_nodes), level=l_max_2d + 1, n_repeats=1
+        )
+
     qbx_2d = evaluate_qbx_equivalent_reference(
         queue,
         star,
@@ -588,12 +600,13 @@ def test_masked_off_ball_exact_parity_and_qbx_reference() -> None:
         tol=1e-6,
         n_repeats=1,
     )
-    assert qbx_2d.model_label == "qbx_equivalent_reference"
+    assert qbx_2d.model_label == "qbx_synthetic_arithmetic_model"
     assert qbx_2d.level_qbx <= qbx_2d.level_qbx_max
     assert qbx_2d.n_stage2_sources == 4 * star.n_nodes
     assert qbx_2d.timing_ms["total_ms"] > 0.0
 
-    sph = make_sphere_mesh_3d(panels_per_face_side=2, quad_order=6)
+    sph = make_sphere_mesh_3d(panels_per_face_side=4, quad_order=4)
+    assert qbx_max_allowed_level(sph) >= 2
     qbx_3d = evaluate_qbx_equivalent_reference(
         queue,
         sph,
@@ -602,6 +615,47 @@ def test_masked_off_ball_exact_parity_and_qbx_reference() -> None:
         tol=1e-6,
         n_repeats=1,
     )
-    assert qbx_3d.model_label == "qbx_equivalent_reference"
+    assert qbx_3d.model_label == "qbx_synthetic_arithmetic_model"
     assert qbx_3d.n_stage2_sources == 4 * sph.n_nodes
     assert qbx_3d.timing_ms["total_ms"] > 0.0
+
+    # 3. Explicit r_ball > h clamping & multi-RHS double-layer parity
+    circ = make_circle_mesh_2d(n_panels=32, quad_order=16, radius=1.0)
+    s_clamp = LocalBallLayerSolver(
+        queue,
+        circ,
+        LocalBallLayerConfig(
+            tol=1e-6,
+            kernel_type="laplace",
+            potential_kind="single",
+            list1_mode="cheb_direct",
+            level=6,
+            r_ball=0.15,
+        ),
+    )
+    assert s_clamp.r_ball < s_clamp.partition.h
+    theta = np.arctan2(circ.nodes[:, 1], circ.nodes[:, 0])
+    sig = np.cos(2.0 * theta)
+    assert _rel_l2(s_clamp.evaluate(sig).potential, 0.25 * sig) < 1e-6
+
+    for mode in ("cheb_direct", "proxy_windowed"):
+        s_dl = LocalBallLayerSolver(
+            queue,
+            star,
+            LocalBallLayerConfig(
+                tol=1e-6,
+                kernel_type="laplace",
+                potential_kind="double",
+                list1_mode=mode,
+                level=3,
+            ),
+        )
+        d0 = np.ones(star.n_nodes, dtype=np.float64)
+        d1 = np.cos(star.nodes[:, 0])
+        r0 = s_dl.evaluate(d0)
+        r1 = s_dl.evaluate(d1)
+        rm = s_dl.evaluate(np.column_stack([d0, d1]))
+        assert rm.potential.shape == (star.n_nodes, 2)
+        assert rm.metrics["n_rhs"] == 2
+        assert _rel_l2(rm.potential[:, 0], r0.potential) < 1e-12
+        assert _rel_l2(rm.potential[:, 1], r1.potential) < 1e-12
