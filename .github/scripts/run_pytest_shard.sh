@@ -36,9 +36,10 @@ set -euo pipefail
 
 shard=${1:?usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|rest}
 out_dir=$PWD
-# Wrapper timeout, in seconds.  SIGINT rather than SIGTERM: pytest stops,
-# still writes the JUnit file and prints the summary of what ran.
-timeout_s=${PYTEST_SHARD_TIMEOUT:-1800}
+# Wrapper timeout, in seconds (40m inside CI's 45m job timeout, leaving
+# headroom for diagnostics and slower runner CPUs).  SIGINT rather than
+# SIGTERM: pytest stops, still writes the JUnit file and prints the summary.
+timeout_s=${PYTEST_SHARD_TIMEOUT:-2400}
 
 DMK_GLOBS=(
   'test_box_dmk.py'
