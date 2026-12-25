@@ -416,12 +416,12 @@ def dlp_kernel_2d(
     dx = xt[:, None, 0] - xs[None, :, 0]
     dy = xt[:, None, 1] - xs[None, :, 1]
     r2 = dx * dx + dy * dy
-    r = np.sqrt(np.maximum(r2, 1e-300))
+    mask = r2 > 0.0
+    r = np.sqrt(np.where(mask, r2, 1.0))
     dot = dx * ns[None, :, 0] + dy * ns[None, :, 1]
-    mask = r2 > 1e-28
     if pde == "laplace":
         with np.errstate(divide="ignore", invalid="ignore"):
-            val = np.where(mask, dot / (2.0 * np.pi * r2), 0.0)
+            val = np.where(mask, dot / (2.0 * np.pi * np.where(mask, r2, 1.0)), 0.0)
     elif pde == "yukawa":
         kr = np.where(mask, param * r, 1.0)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -514,23 +514,29 @@ def dlp_kernel_3d_split(
     """
     diff = xt - xs
     r2 = np.sum(diff * diff, axis=-1)
-    r = np.sqrt(np.maximum(r2, 1e-300))
+    nz = r2 > 0.0
+    r2_safe = np.where(nz, r2, 1.0)
+    r = np.where(nz, np.sqrt(r2_safe), 0.0)
+    r_safe = np.where(nz, r, 1.0)
     dot = np.sum(diff * ns, axis=-1)
 
     if part == "full":
         if pde == "laplace":
-            val = dot / (4.0 * np.pi * r2 * r)
+            val = dot / (4.0 * np.pi * r2_safe * r_safe)
         elif pde == "yukawa":
-            kr = param * r
-            val = (1.0 + kr) * np.exp(-kr) * dot / (4.0 * np.pi * r2 * r)
+            kr = param * r_safe
+            val = (1.0 + kr) * np.exp(-kr) * dot / (4.0 * np.pi * r2_safe * r_safe)
         elif pde == "helmholtz":
-            kr = param * r
+            kr = param * r_safe
             val = (
-                (1.0 - 1j * kr) * np.exp(1j * kr) * dot / (4.0 * np.pi * r2 * r)
+                (1.0 - 1j * kr)
+                * np.exp(1j * kr)
+                * dot
+                / (4.0 * np.pi * r2_safe * r_safe)
             )
         else:
             raise ValueError(f"Unsupported pde: {pde!r}")
-        return np.where(r2 > 1e-28, val, 0.0)
+        return np.where(nz, val, 0.0)
 
     if part not in {"short", "long"}:
         raise ValueError(f"Unsupported split part: {part!r}")
@@ -542,19 +548,25 @@ def dlp_kernel_3d_split(
     if pde == "laplace":
         if part == "short":
             fac = (erfc(t) + 2.0 * inv_sqrt_pi * t * np.exp(-t2)) / (
-                4.0 * np.pi * r2 * r
+                4.0 * np.pi * r2_safe * r_safe
             )
-            return np.where(r2 > 1e-28, fac * dot, 0.0)
-        small = t < 1e-3
+            return np.where(nz, fac * dot, 0.0)
+        small = t < 2e-2
         c0 = (4.0 / 3.0) * inv_sqrt_pi
         fac_sm = (
             c0
-            * (1.0 - 0.6 * t2 + (3.0 / 14.0) * t2 * t2 - (1.0 / 18.0) * t2**3)
+            * (
+                1.0
+                - 0.6 * t2
+                + (3.0 / 14.0) * t2 * t2
+                - (1.0 / 18.0) * t2**3
+                + (1.0 / 88.0) * t2**4
+            )
             / (4.0 * np.pi * rho**3)
         )
         with np.errstate(divide="ignore", invalid="ignore"):
             fac_bg = (erf(t) - 2.0 * inv_sqrt_pi * t * np.exp(-t2)) / (
-                4.0 * np.pi * r2 * r
+                4.0 * np.pi * r2_safe * r_safe
             )
         return np.where(small, fac_sm, fac_bg) * dot
 
@@ -568,18 +580,39 @@ def dlp_kernel_3d_split(
                 c_kr * (erfc_t + 2.0 * inv_sqrt_pi * t * np.exp(-t2))
                 + kr * s_kr * erfc_t
             )
-            return np.where(r2 > 1e-28, num * dot / (4.0 * np.pi * r2 * r), 0.0) + 0j
-        small = r < 1e-3 * min(rho, 1.0 / max(param, 1e-12))
-        c_re0 = (2.0 * inv_sqrt_pi / rho) * (param * param + 2.0 / (3.0 * rho * rho))
-        c_im0 = (param**3) / 3.0
-        fac_sm = (c_re0 + 1j * c_im0) / (4.0 * np.pi)
+            short_val = np.where(
+                nz, num * dot / (4.0 * np.pi * r2_safe * r_safe), 0.0
+            )
+            return short_val + 0j
+        small = r < 2e-2 * min(rho, 1.0 / max(param, 1e-12))
+        kr2 = kr * kr
+        s_a = (4.0 / 3.0) * inv_sqrt_pi * (
+            1.0
+            - 0.6 * t2
+            + (3.0 / 14.0) * t2 * t2
+            - (1.0 / 18.0) * t2**3
+            + (1.0 / 88.0) * t2**4
+        )
+        s_b = (2.0 * inv_sqrt_pi) * (
+            1.0 - t2 / 3.0 + t2 * t2 / 10.0 - t2**3 / 42.0 + t2**4 / 216.0
+        )
+        s_sin = 1.0 - kr2 / 6.0 + kr2 * kr2 / 120.0 - kr2**3 / 5040.0
+        re_sm = (c_kr * s_a / (rho**3) + (param * param) * s_sin * s_b / rho) / (
+            4.0 * np.pi
+        )
+        im_sm = (
+            (param**3)
+            * (1.0 / 3.0 - kr2 / 30.0 + kr2 * kr2 / 840.0 - kr2**3 / 45360.0)
+            / (4.0 * np.pi)
+        )
+        fac_sm = re_sm + 1j * im_sm
         with np.errstate(divide="ignore", invalid="ignore"):
             erf_t = erf(t)
             re_bg = (
                 c_kr * (erf_t - 2.0 * inv_sqrt_pi * t * np.exp(-t2))
                 + kr * s_kr * erf_t
-            ) / (4.0 * np.pi * r2 * r)
-            im_bg = (s_kr - kr * c_kr) / (4.0 * np.pi * r2 * r)
+            ) / (4.0 * np.pi * r2_safe * r_safe)
+            im_bg = (s_kr - kr * c_kr) / (4.0 * np.pi * r2_safe * r_safe)
             fac_bg = re_bg + 1j * im_bg
         return np.where(small, fac_sm, fac_bg) * dot
 
@@ -598,19 +631,35 @@ def dlp_kernel_3d_split(
         )
         if part == "short":
             return np.where(
-                r2 > 1e-28,
-                short_num * dot / (8.0 * np.pi * r2 * r),
+                nz,
+                short_num * dot / (8.0 * np.pi * r2_safe * r_safe),
                 0.0,
             )
-        small = r < 1e-3 * min(rho, 1.0 / max(param, 1e-12))
-        c0 = ((param**3) / 3.0) * erfc(a_ew) + (
-            2.0 * inv_sqrt_pi / rho
-        ) * math.exp(-a_ew * a_ew) * (2.0 / (3.0 * rho * rho) - (param**2) / 3.0)
-        fac_sm = c0 / (4.0 * np.pi)
+        small = r < 5e-2 * min(rho, 1.0 / max(param, 1e-12))
         with np.errstate(divide="ignore", invalid="ignore"):
             full_num = 2.0 * (1.0 + kr) * np.exp(-kr)
-            fac_bg = (full_num - short_num) / (8.0 * np.pi * r2 * r)
-        return np.where(small, fac_sm, fac_bg) * dot
+            fac_bg = (full_num - short_num) / (8.0 * np.pi * r2_safe * r_safe)
+        if np.any(small):
+            # Exact cancellation-free Ewald integral for small r:
+            # -(G'_long)/r = pi^(-3/2) * int_0^{1/rho} u^2 exp(-r^2 u^2 - k^2/(4u^2))
+            u_mid = 0.5 / rho
+            u1, w1 = gl_panel(20, 0.0, u_mid)
+            u2, w2 = gl_panel(20, u_mid, 1.0 / rho)
+            ug = np.concatenate([u1, u2])
+            wg = np.concatenate([w1, w2])
+            r_sm = r[small]
+            ew_exp = np.exp(
+                -(r_sm[:, None] * ug[None, :]) ** 2
+                - (0.25 * param * param) / (ug[None, :] ** 2)
+            )
+            fac_sm_vals = (
+                (inv_sqrt_pi / np.pi)
+                * np.sum(ew_exp * (wg * ug * ug)[None, :], axis=-1)
+            )
+            out = fac_bg.copy()
+            out[small] = fac_sm_vals
+            return out * dot
+        return fac_bg * dot
 
     raise ValueError(f"Unsupported pde: {pde!r}")
 
@@ -1242,9 +1291,20 @@ def solve_2d_corner_full_fine(
     curv = np.concatenate(curv_list)
 
     n_tot = len(pos)
-    a_full = np.eye(n_tot, dtype=dtype) - 2.0 * (
+    d_full = (
         dlp_kernel_2d(pos, pos, nrm, pde, param, curvature_diag=curv) * wts[None, :]
     )
+    # Match self-shell split sinh quadrature on curved Yukawa/Helmholtz shells
+    if pde != "laplace" and float(np.max(np.abs(curv))) >= 1e-13:
+        n_sh = 2 * order
+        off = 0
+        for corner in curve.corners:
+            for sa, sb in pairwise(edges):
+                d_full[off : off + n_sh, off : off + n_sh] = _eval_2d_self_shell_mat(
+                    corner, sa, sb, order, pde, param
+                )
+                off += n_sh
+    a_full = np.eye(n_tot, dtype=dtype) - 2.0 * d_full
     rhs = -2.0 * free_space_green_2d(
         pos, curve.exterior_source, pde=pde, param=param
     )
@@ -1376,14 +1436,21 @@ class VariableDihedralRidge3D:
     def dihedral_angle_deg(self, phi: np.ndarray) -> np.ndarray:
         """Return the exact interior dihedral angle in degrees along the edge.
 
+        Computed directly from the upper and lower outward surface normals at
+        ``u = 0`` so non-planar saddle-slope contributions are included exactly.
+
         Parameters:
             phi: Azimuthal angle(s) in radians.
 
         Returns:
             Interior dihedral angle(s) in degrees.
         """
-        slope = self.slope_mean + self.slope_var * np.cos(phi)
-        return np.rad2deg(2.0 * np.arctan(slope))
+        phi_arr = np.asarray(phi, dtype=float)
+        u_zero = np.zeros_like(phi_arr)
+        _, n_pos, _ = self.eval_surface(+1, phi_arr, u_zero)
+        _, n_neg, _ = self.eval_surface(-1, phi_arr, u_zero)
+        cos_ext = np.clip(np.sum(n_pos * n_neg, axis=-1), -1.0, 1.0)
+        return np.rad2deg(np.pi - np.arccos(cos_ext))
 
     def eval_surface(
         self,
@@ -1502,19 +1569,26 @@ def _dlp_axi_3d(
     """Cancellation-free axisymmetric 3D DLP kernel evaluation."""
     sh = np.sin(0.5 * dphi)
     r2 = (rt - rs) ** 2 + 4.0 * rt * rs * sh * sh + (zt - zs) ** 2
-    r = np.sqrt(np.maximum(r2, 1e-300))
+    nz = r2 > 0.0
+    r2_safe = np.where(nz, r2, 1.0)
+    r_safe = np.sqrt(r2_safe)
     dot = (rt - rs - 2.0 * rt * sh * sh) * nrs + (zt - zs) * nzs
     if pde == "laplace":
-        val = dot / (4.0 * np.pi * r2 * r)
+        val = dot / (4.0 * np.pi * r2_safe * r_safe)
     elif pde == "yukawa":
-        kr = param * r
-        val = (1.0 + kr) * np.exp(-kr) * dot / (4.0 * np.pi * r2 * r)
+        kr = param * r_safe
+        val = (1.0 + kr) * np.exp(-kr) * dot / (4.0 * np.pi * r2_safe * r_safe)
     elif pde == "helmholtz":
-        kr = param * r
-        val = (1.0 - 1j * kr) * np.exp(1j * kr) * dot / (4.0 * np.pi * r2 * r)
+        kr = param * r_safe
+        val = (
+            (1.0 - 1j * kr)
+            * np.exp(1j * kr)
+            * dot
+            / (4.0 * np.pi * r2_safe * r_safe)
+        )
     else:
         raise ValueError(f"Unsupported pde: {pde!r}")
-    return np.where(r2 > 1e-28, val, 0.0)
+    return np.where(nz, val, 0.0)
 
 
 def _assemble_axi_panel_modes(
@@ -1788,7 +1862,12 @@ def _measure_matvec_speedup(
     dtype: type,
     repeats: int = 12,
 ) -> float:
-    """Measure per-iteration dense matvec apply speedup ``t_fine / t_coarse``."""
+    """Estimate dense per-iteration matvec speedup proxy ``t_fine / t_coarse``.
+
+    Benchmarks dense ``(n_coarse, n_coarse)`` vs ``(n_fine, n_fine)`` matrix-
+    vector products (capping the benchmark matrix at 3072 and scaling by
+    ``(n_fine / n_bench)**2`` when ``n_fine > 3072``).
+    """
     rng = np.random.default_rng(42)
     a_c = rng.standard_normal((n_coarse, n_coarse)).astype(dtype)
     v_c = rng.standard_normal(n_coarse).astype(dtype)
@@ -3325,7 +3404,11 @@ def solve_3d_vertex_windowed_rcip(
     n_fine = f_off
     n_fp = len(fine_panels)
 
-    # Build block-diagonal prolongation P and exact weighted restriction P_W
+    # Build block-diagonal prolongation P and exact quadrature adjoint
+    # P_W = W_c^{-1} P^T W_f so that K_long^c @ P_W cancels W_c identically:
+    # (K_long^c @ P_W)_{a,j} = (sum_b k_long(x_a^c, y_b^c) P_{j,b}) w_j^f.
+    # Substituting tilde_f = P tilde_c into (I_f + P K_long^c P_W M_s^{-1})
+    # factors out P directly via I_f P = P I_c without requiring P_W P = I.
     prolong = np.zeros((n_fine, n_coarse), dtype=float)
     restrict = np.zeros((n_coarse, n_fine), dtype=float)
     fp_cursor = 0
@@ -3337,11 +3420,11 @@ def solve_3d_vertex_windowed_rcip(
         c0 = coarse_offsets[pid]
         uc, wc = gl_panel(pc, 0.0, 1.0)
         vc, wvc = gl_panel(pc, 0.0, 1.0)
-        for ua, ub in zip(patch.u_cuts[:-1], patch.u_cuts[1:], strict=True):
+        for ua, ub in pairwise(patch.u_cuts):
             uf, wuf = gl_panel(pf, ua, ub)
             p1_u = barycentric_lagrange_matrix(uc, uf)
             pw1_u = (p1_u.T * wuf[None, :]) / wc[:, None]
-            for va, vb in zip(patch.v_cuts[:-1], patch.v_cuts[1:], strict=True):
+            for va, vb in pairwise(patch.v_cuts):
                 vf, wvf = gl_panel(pf, va, vb)
                 p1_v = barycentric_lagrange_matrix(vc, vf)
                 pw1_v = (p1_v.T * wvf[None, :]) / wvc[:, None]
@@ -3420,9 +3503,10 @@ def solve_3d_vertex_windowed_rcip(
                         active_blocks += 1
                     row_off += nf_t
 
-    # Compute compressed local inverse R = P_W @ (I + K_short)^{-1} @ P
-    m_short = np.eye(n_fine, dtype=dtype) + k_short
-    lu_fac = lu_factor(m_short)
+    # Compute compressed local inverse R = P_W @ (I + K_short)^{-1} @ P in-place
+    idx_diag = np.arange(n_fine)
+    k_short[idx_diag, idx_diag] += 1.0
+    lu_fac = lu_factor(k_short, overwrite_a=True)
     z_recon = lu_solve(lu_fac, prolong.astype(dtype))
     r_comp = restrict @ z_recon
 

@@ -82,6 +82,22 @@ def test_windowed_kernel_splitting_exactness(pde: str, param: float) -> None:
     assert np.isfinite(val_a) and np.isfinite(val_b)
     assert abs(val_a - val_b) / max(abs(val_b), 1.0) < 1e-3
 
+    # Continuity across the small-r branch switch (no step discontinuity)
+    r_sw = (2e-2 if pde != "yukawa" else 5e-2) * min(rho, 1.0 / max(param, 1e-12))
+    v_lo = (
+        dlp_kernel_3d_split(
+            np.array([[0.0, 0.0, r_sw * 0.999]]), xs_0, ns_z, rho, pde, param, "long"
+        )[0]
+        / (r_sw * 0.999)
+    )
+    v_hi = (
+        dlp_kernel_3d_split(
+            np.array([[0.0, 0.0, r_sw * 1.001]]), xs_0, ns_z, rho, pde, param, "long"
+        )[0]
+        / (r_sw * 1.001)
+    )
+    assert abs(v_hi - v_lo) / max(abs(v_lo), 1.0) < 1e-4
+
 
 @pytest.mark.parametrize(
     ("curve_factory", "order"),
