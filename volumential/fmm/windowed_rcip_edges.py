@@ -676,7 +676,7 @@ class CornerArm2D:
     Parameter ``s`` runs in ``[0, 1]`` with ``s = 0`` at the corner vertex and
     ``s = 1`` at the outer endpoint where the arm meets the rest of the curve.
 
-    Attributes:
+    Parameters:
         eval_fn: Callable ``s -> (pos, normal, speed, curvature)`` where
             ``pos`` and ``normal`` have shape ``(len(s), 2)`` and ``speed``,
             ``curvature`` have shape ``(len(s),)``.
@@ -691,7 +691,7 @@ class CornerArm2D:
 class CornerCluster2D:
     """Two parametric boundary arms meeting at a 2D corner vertex.
 
-    Attributes:
+    Parameters:
         vertex: Corner coordinates of shape ``(2,)``.
         arm_left: First boundary arm parameterized on ``s in [0, 1]`` from
             the vertex outward.
@@ -708,7 +708,7 @@ class CornerCluster2D:
 class PolygonCurve2D:
     """Closed piecewise-smooth 2D boundary partitioned into corner clusters.
 
-    Attributes:
+    Parameters:
         name: Human-readable geometry identifier.
         corners: Tuple of disjoint 2D corner clusters covering the closed
             boundary (each arm covers half of its incident edge/arc).
@@ -728,7 +728,7 @@ class PolygonCurve2D:
 class RCIP2DResult:
     """Result summary for a 2D buffered-shell recursive RCIP solve.
 
-    Attributes:
+    Parameters:
         n_coarse: Coarse compressed DOF count used in GMRES.
         n_fine: Equivalent fine dyadically graded DOF count.
         compression_ratio: ``n_fine / n_coarse``.
@@ -1521,7 +1521,7 @@ class VariableDihedralRidge3D:
 class RCIP3DEdgeResult:
     """Result summary for a 3D curved-edge buffered-shell RCIP solve.
 
-    Attributes:
+    Parameters:
         geometry: Geometry name.
         pde: PDE name (``"laplace"``, ``"yukawa"``, or ``"helmholtz"``).
         param: PDE parameter (``0.0``, ``kappa``, or ``k``).
@@ -1530,7 +1530,7 @@ class RCIP3DEdgeResult:
         compression_ratio: ``n_fine / n_coarse``.
         flops_reduction: Per-iteration dense matvec FLOP ratio
             ``(n_fine / n_coarse)**2``.
-        apply_speedup: Measured coarse vs fine matvec apply speedup.
+        apply_speedup: Estimated dense coarse vs fine matvec speedup proxy.
         gmres_iters: GMRES iteration count on the compressed system.
         setup_time_s: Wall-clock seconds for RCIP compression setup.
         solve_time_s: Wall-clock seconds for compressed GMRES solve.
@@ -2592,7 +2592,7 @@ def _solve_3d_ridge_coupled_rcip(
 class ParametricPatch3D:
     """Parametric quadrilateral surface patch on ``[0, 1]^2``.
 
-    Attributes:
+    Parameters:
         eval_fn: Callable ``(u, v) -> (pos, normal, jac)``.
         p_coarse: Coarse Gauss-Legendre order per axis on this patch.
         u_cuts: Monotone 1D fine sub-panel breakpoints on ``[0, 1]`` along ``u``.
@@ -2620,7 +2620,7 @@ class ParametricPatch3D:
 class VertexDomain3D:
     """Closed 3D piecewise-smooth domain with vertices and edges.
 
-    Attributes:
+    Parameters:
         name: Human-readable domain identifier.
         patches: Tuple of smooth parametric patches covering the boundary.
         interior_target: Default interior verification point.
@@ -2641,7 +2641,7 @@ class VertexDomain3D:
 class WindowedRCIP3DVertexResult:
     """Result summary for a 3D vertex/edge windowed-RCIP solve.
 
-    Attributes:
+    Parameters:
         geometry: Geometry name.
         pde: PDE name (``"laplace"``, ``"yukawa"``, or ``"helmholtz"``).
         param: PDE parameter.
@@ -2650,7 +2650,7 @@ class WindowedRCIP3DVertexResult:
         compression_ratio: ``n_fine / n_coarse``.
         flops_reduction: Per-iteration dense matvec FLOP ratio
             ``(n_fine / n_coarse)**2``.
-        apply_speedup: Measured per-iteration matvec apply speedup.
+        apply_speedup: Estimated dense coarse vs fine matvec speedup proxy.
         short_range_nnz_fraction: Fraction of active non-zero blocks in
             :math:`K_{\\mathrm{short}}^{\\mathrm{fine}}`.
         gmres_iters: GMRES iteration count on the compressed coarse system.
