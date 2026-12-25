@@ -148,8 +148,32 @@ _NATIVE_C_EXPORTS = (
     "transpose_2d_native_c",
 )
 
+_DEVICE_TRAVERSAL_EXPORTS = (
+    "BrickLocalTraversal",
+    "ColleagueTable",
+    "CooperativeEvalResult",
+    "DeviceBackend",
+    "DeviceCooperativeDualTree",
+    "DeviceTraversalMode",
+    "DeviceTree",
+    "DeviceTreeBuilder",
+    "ResolvedDeviceBackend",
+    "build_colleague_table",
+    "build_device_traversal_plan",
+    "build_device_tree",
+    "cooperative_dual_tree_eval",
+    "detect_device_primitives",
+    "device_exclusive_scan",
+    "device_radix_sort_pairs",
+    "extract_brick_local_traversal",
+    "resolve_device_backend",
+)
+
 _LAZY_ATTRS: dict[str, str] = {
     **dict.fromkeys(_DEVICE_EXPORTS, "volumential._runtime.device"),
+    **dict.fromkeys(
+        _DEVICE_TRAVERSAL_EXPORTS, "volumential._runtime.device_traversal"
+    ),
     **dict.fromkeys(_NATIVE_C_EXPORTS, "volumential._runtime.native_c_backend"),
     **dict.fromkeys(_PRECISION_EXPORTS, "volumential._runtime.precision"),
     **dict.fromkeys(_SCHEDULE_EXPORTS, "volumential._runtime.schedule"),
