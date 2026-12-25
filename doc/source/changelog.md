@@ -509,6 +509,14 @@ Performance
   recently used going first; keep the wrangler between solves to benefit.
 
 Diagnostics
+: [#409](https://github.com/xywei/volumential/pull/409): `ExpM2L` and
+  `TaylorM2L` solvers built with `near_field_table=None` now give a
+  `RuntimeWarning` when a solve leaves out the near field. Before, the default
+  `pde_conforming="auto"` looked as if it covered List 1, and the solve returned
+  the far field alone without a message. **What changes for existing callers:**
+  no values change. Pass `exclude_list1=True` if the far field alone is wanted;
+  such a solve does not warn ({doc}`user-guide/directional-m2l`).
+
 : [#259](https://github.com/xywei/volumential/pull/259) — report the
   far-field stage times of the Sumpy wrangler. With
   `drive_volume_fmm(..., timing_data=...)`, `form_multipoles`,

@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -31,6 +32,23 @@ from volumential.tables.table import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class MissingNearFieldWarning(RuntimeWarning):
+    """A volume solve skipped List 1 because the solver has no near-field table."""
+
+
+def warn_missing_near_field(solver_name: str) -> None:
+    """Warn that *solver_name* is about to return a potential without its List 1 part."""
+    warnings.warn(
+        f"{solver_name} was built with near_field_table=None, so this result "
+        "leaves out the whole near field (List 1) and is not the volume "
+        "potential. pde_conforming='auto' does not replace the table. Pass "
+        "near_field_table=..., or, if only the far field is wanted, ask for it "
+        "with solve(..., exclude_list1=True).",
+        MissingNearFieldWarning,
+        stacklevel=3,
+    )
 
 
 class NearFieldPayloadCacheMixin:
