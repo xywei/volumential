@@ -213,6 +213,11 @@ Module map
       :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMEngine`,
       :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMResult`, and
       :func:`~volumential.fmm.wideband_fmm.engine.build_t2s_s2t_bridge`.
+    * :mod:`volumential.fmm.wideband_fmm.adaptive_surface` —
+      :class:`~volumential.fmm.wideband_fmm.adaptive_surface.AdaptiveWidebandSurfaceConfig`,
+      :class:`~volumential.fmm.wideband_fmm.adaptive_surface.AdaptiveWidebandSurfaceEngine`,
+      :class:`~volumential.fmm.wideband_fmm.adaptive_surface.AdaptiveWidebandSurfaceResult`,
+      and :func:`~volumential.fmm.wideband_fmm.adaptive_surface.sample_adaptive_sphere_surface`.
 
 * :mod:`volumential.mesh.interpolation` — parallel Loopty interpolation
   between box-mesh quadrature nodes, arbitrary target points, and

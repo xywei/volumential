@@ -1,0 +1,1126 @@
+{
+  "benchmark": "wave14c_wideband_gpu_128lambda",
+  "gpu_clenshaw_m2l_silicon": {
+    "hardware_label": "11 GiB Kepler GPU (sm_35)",
+    "device_peak_fp64_gflops": 1430.0,
+    "opencl_local_mem_bytes": 49152,
+    "opencl_max_wg_size": 1024,
+    "records": [
+      {
+        "kh": 8,
+        "bandwidth": 25,
+        "n_dir": 2448,
+        "n_boxes": 128,
+        "n_pairs": 12096,
+        "n_tiles": 32,
+        "n_batches": 7514,
+        "tile_size": 4,
+        "wg_dir": 128,
+        "clenshaw_table_kb": 6.09375,
+        "dense_classical_table_mb": 7.059814453125,
+        "ptxas_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 72,
+          "smem_bytes": 512,
+          "cmem0_bytes": 488,
+          "stack_frame_bytes": 24,
+          "spill_store_bytes": 20,
+          "spill_load_bytes": 20
+        },
+        "ptxas_local_15rad_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 80,
+          "smem_bytes": 8192,
+          "cmem0_bytes": 480,
+          "stack_frame_bytes": 0,
+          "spill_store_bytes": 0,
+          "spill_load_bytes": 0
+        },
+        "parity_rel_l2": {
+          "fp64": 3.0657966478062307e-15,
+          "fp32": 1.7159473007057728e-06
+        },
+        "fp64": {
+          "n_ell_cap": 32,
+          "stage_table_local": false,
+          "wall_ms": 21.907007321715355,
+          "gflops_per_s": 211.49027815439737,
+          "effective_pair_gflops_per_s": 10.81334663932779,
+          "local_mem_bytes": 512
+        },
+        "fp32": {
+          "n_ell_cap": 32,
+          "stage_table_local": false,
+          "wall_ms": 17.52664055675268,
+          "gflops_per_s": 264.3472408187745,
+          "effective_pair_gflops_per_s": 13.515885330844622,
+          "local_mem_bytes": 256
+        },
+        "projected_h200_fp64_tflops": 4.954492530190428,
+        "modes": {
+          "stream_l1ro": {
+            "parity_rel_l2": {
+              "fp64": 3.0657966478062307e-15,
+              "fp32": 1.7159473007057728e-06
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 72,
+              "smem_bytes": 512,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 24,
+              "spill_store_bytes": 20,
+              "spill_load_bytes": 20
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 64,
+              "smem_bytes": 256,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "fp64": {
+              "n_ell_cap": 32,
+              "stage_table_local": false,
+              "wall_ms": 21.907007321715355,
+              "gflops_per_s": 211.49027815439737,
+              "effective_pair_gflops_per_s": 10.81334663932779,
+              "local_mem_bytes": 512
+            },
+            "fp32": {
+              "n_ell_cap": 32,
+              "stage_table_local": false,
+              "wall_ms": 17.52664055675268,
+              "gflops_per_s": 264.3472408187745,
+              "effective_pair_gflops_per_s": 13.515885330844622,
+              "local_mem_bytes": 256
+            },
+            "projected_h200_fp64_tflops": 4.954492530190428
+          },
+          "local_15rad": {
+            "parity_rel_l2": {
+              "fp64": 3.0657966478062307e-15,
+              "fp32": 1.7159473007057728e-06
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 80,
+              "smem_bytes": 8192,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 72,
+              "smem_bytes": 4096,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "fp64": {
+              "n_ell_cap": 32,
+              "stage_table_local": true,
+              "wall_ms": 49.61448768153787,
+              "gflops_per_s": 93.38238261652026,
+              "effective_pair_gflops_per_s": 4.774574425126008,
+              "local_mem_bytes": 8192
+            },
+            "fp32": {
+              "n_ell_cap": 32,
+              "stage_table_local": true,
+              "wall_ms": 31.605540309101343,
+              "gflops_per_s": 146.59199072973342,
+              "effective_pair_gflops_per_s": 7.495143626188353,
+              "local_mem_bytes": 4096
+            },
+            "projected_h200_fp64_tflops": 2.187629243114286
+          }
+        }
+      },
+      {
+        "kh": 16,
+        "bandwidth": 43,
+        "n_dir": 6960,
+        "n_boxes": 128,
+        "n_pairs": 12096,
+        "n_tiles": 32,
+        "n_batches": 7594,
+        "tile_size": 4,
+        "wg_dir": 128,
+        "clenshaw_table_kb": 10.3125,
+        "dense_classical_table_mb": 20.072021484375,
+        "ptxas_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 72,
+          "smem_bytes": 1024,
+          "cmem0_bytes": 488,
+          "stack_frame_bytes": 24,
+          "spill_store_bytes": 20,
+          "spill_load_bytes": 20
+        },
+        "ptxas_local_15rad_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 140,
+          "smem_bytes": 16384,
+          "cmem0_bytes": 480,
+          "stack_frame_bytes": 0,
+          "spill_store_bytes": 0,
+          "spill_load_bytes": 0
+        },
+        "parity_rel_l2": {
+          "fp64": 5.432133531829965e-15,
+          "fp32": 2.908288863084357e-06
+        },
+        "fp64": {
+          "n_ell_cap": 64,
+          "stage_table_local": false,
+          "wall_ms": 179.09794300794601,
+          "gflops_per_s": 122.10109816297434,
+          "effective_pair_gflops_per_s": 3.7605416828830847,
+          "local_mem_bytes": 1024
+        },
+        "fp32": {
+          "n_ell_cap": 64,
+          "stage_table_local": false,
+          "wall_ms": 170.82045273855329,
+          "gflops_per_s": 128.01778223518602,
+          "effective_pair_gflops_per_s": 3.942767210849298,
+          "local_mem_bytes": 512
+        },
+        "projected_h200_fp64_tflops": 2.860410341580168,
+        "modes": {
+          "stream_l1ro": {
+            "parity_rel_l2": {
+              "fp64": 5.432133531829965e-15,
+              "fp32": 2.908288863084357e-06
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 72,
+              "smem_bytes": 1024,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 24,
+              "spill_store_bytes": 20,
+              "spill_load_bytes": 20
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 64,
+              "smem_bytes": 512,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "fp64": {
+              "n_ell_cap": 64,
+              "stage_table_local": false,
+              "wall_ms": 179.09794300794601,
+              "gflops_per_s": 122.10109816297434,
+              "effective_pair_gflops_per_s": 3.7605416828830847,
+              "local_mem_bytes": 1024
+            },
+            "fp32": {
+              "n_ell_cap": 64,
+              "stage_table_local": false,
+              "wall_ms": 170.82045273855329,
+              "gflops_per_s": 128.01778223518602,
+              "effective_pair_gflops_per_s": 3.942767210849298,
+              "local_mem_bytes": 512
+            },
+            "projected_h200_fp64_tflops": 2.860410341580168
+          },
+          "local_15rad": {
+            "parity_rel_l2": {
+              "fp64": 5.432133531829965e-15,
+              "fp32": 2.908288863084357e-06
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 140,
+              "smem_bytes": 16384,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 78,
+              "smem_bytes": 8192,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "fp64": {
+              "n_ell_cap": 64,
+              "stage_table_local": true,
+              "wall_ms": 286.621883045882,
+              "gflops_per_s": 76.29583368726733,
+              "effective_pair_gflops_per_s": 2.3498041141966346,
+              "local_mem_bytes": 16384
+            },
+            "fp32": {
+              "n_ell_cap": 64,
+              "stage_table_local": true,
+              "wall_ms": 124.12077095359564,
+              "gflops_per_s": 176.1836907069784,
+              "effective_pair_gflops_per_s": 5.42620928653271,
+              "local_mem_bytes": 8192
+            },
+            "projected_h200_fp64_tflops": 1.7873499500164025
+          }
+        }
+      },
+      {
+        "kh": 32,
+        "bandwidth": 78,
+        "n_dir": 21632,
+        "n_boxes": 128,
+        "n_pairs": 12096,
+        "n_tiles": 32,
+        "n_batches": 7498,
+        "tile_size": 4,
+        "wg_dir": 128,
+        "clenshaw_table_kb": 18.515625,
+        "dense_classical_table_mb": 62.384765625,
+        "ptxas_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 72,
+          "smem_bytes": 1536,
+          "cmem0_bytes": 488,
+          "stack_frame_bytes": 24,
+          "spill_store_bytes": 20,
+          "spill_load_bytes": 20
+        },
+        "ptxas_local_15rad_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 142,
+          "smem_bytes": 24576,
+          "cmem0_bytes": 480,
+          "stack_frame_bytes": 0,
+          "spill_store_bytes": 0,
+          "spill_load_bytes": 0
+        },
+        "parity_rel_l2": {
+          "fp64": 1.150643112556593e-14,
+          "fp32": 5.715841151744203e-06
+        },
+        "fp64": {
+          "n_ell_cap": 96,
+          "stage_table_local": false,
+          "wall_ms": 767.8210618905723,
+          "gflops_per_s": 153.97617260054957,
+          "effective_pair_gflops_per_s": 2.726267199346935,
+          "local_mem_bytes": 1536
+        },
+        "fp32": {
+          "n_ell_cap": 96,
+          "stage_table_local": false,
+          "wall_ms": 707.1173484437168,
+          "gflops_per_s": 167.19452381164464,
+          "effective_pair_gflops_per_s": 2.960308328747807,
+          "local_mem_bytes": 768
+        },
+        "projected_h200_fp64_tflops": 3.607134113369518,
+        "modes": {
+          "stream_l1ro": {
+            "parity_rel_l2": {
+              "fp64": 1.150643112556593e-14,
+              "fp32": 5.715841151744203e-06
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 72,
+              "smem_bytes": 1536,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 24,
+              "spill_store_bytes": 20,
+              "spill_load_bytes": 20
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 56,
+              "smem_bytes": 768,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 24,
+              "spill_store_bytes": 24,
+              "spill_load_bytes": 24
+            },
+            "fp64": {
+              "n_ell_cap": 96,
+              "stage_table_local": false,
+              "wall_ms": 767.8210618905723,
+              "gflops_per_s": 153.97617260054957,
+              "effective_pair_gflops_per_s": 2.726267199346935,
+              "local_mem_bytes": 1536
+            },
+            "fp32": {
+              "n_ell_cap": 96,
+              "stage_table_local": false,
+              "wall_ms": 707.1173484437168,
+              "gflops_per_s": 167.19452381164464,
+              "effective_pair_gflops_per_s": 2.960308328747807,
+              "local_mem_bytes": 768
+            },
+            "projected_h200_fp64_tflops": 3.607134113369518
+          },
+          "local_15rad": {
+            "parity_rel_l2": {
+              "fp64": 1.150643112556593e-14,
+              "fp32": 5.715841151744203e-06
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 142,
+              "smem_bytes": 24576,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 120,
+              "smem_bytes": 12288,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "fp64": {
+              "n_ell_cap": 96,
+              "stage_table_local": true,
+              "wall_ms": 1821.8290712684393,
+              "gflops_per_s": 64.89420452034265,
+              "effective_pair_gflops_per_s": 1.149002071057391,
+              "local_mem_bytes": 24576
+            },
+            "fp32": {
+              "n_ell_cap": 96,
+              "stage_table_local": true,
+              "wall_ms": 588.8945423066616,
+              "gflops_per_s": 200.75945667439177,
+              "effective_pair_gflops_per_s": 3.554601419467631,
+              "local_mem_bytes": 12288
+            },
+            "projected_h200_fp64_tflops": 1.5202488471548803
+          }
+        }
+      },
+      {
+        "kh": 64,
+        "bandwidth": 140,
+        "n_dir": 67712,
+        "n_boxes": 32,
+        "n_pairs": 3024,
+        "n_tiles": 8,
+        "n_batches": 1902,
+        "tile_size": 4,
+        "wg_dir": 128,
+        "clenshaw_table_kb": 33.046875,
+        "dense_classical_table_mb": 195.275390625,
+        "ptxas_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 72,
+          "smem_bytes": 2560,
+          "cmem0_bytes": 488,
+          "stack_frame_bytes": 24,
+          "spill_store_bytes": 20,
+          "spill_load_bytes": 20
+        },
+        "ptxas_local_15rad_fp64": {
+          "available": true,
+          "arch": "sm_35",
+          "compile_ok": true,
+          "registers": 142,
+          "smem_bytes": 40960,
+          "cmem0_bytes": 480,
+          "stack_frame_bytes": 0,
+          "spill_store_bytes": 0,
+          "spill_load_bytes": 0
+        },
+        "parity_rel_l2": {
+          "fp64": 2.1454320908802597e-14,
+          "fp32": 1.0900589520375332e-05
+        },
+        "fp64": {
+          "n_ell_cap": 160,
+          "stage_table_local": false,
+          "wall_ms": 953.4238907508552,
+          "gflops_per_s": 173.8096639779963,
+          "effective_pair_gflops_per_s": 1.7181116603968745,
+          "local_mem_bytes": 2560
+        },
+        "fp32": {
+          "n_ell_cap": 160,
+          "stage_table_local": false,
+          "wall_ms": 884.5836869440973,
+          "gflops_per_s": 187.33590560829842,
+          "effective_pair_gflops_per_s": 1.851818802649389,
+          "local_mem_bytes": 1280
+        },
+        "projected_h200_fp64_tflops": 4.071764855428585,
+        "modes": {
+          "stream_l1ro": {
+            "parity_rel_l2": {
+              "fp64": 2.1454320908802597e-14,
+              "fp32": 1.0900589520375332e-05
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 72,
+              "smem_bytes": 2560,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 24,
+              "spill_store_bytes": 20,
+              "spill_load_bytes": 20
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 56,
+              "smem_bytes": 1280,
+              "cmem0_bytes": 488,
+              "stack_frame_bytes": 24,
+              "spill_store_bytes": 24,
+              "spill_load_bytes": 24
+            },
+            "fp64": {
+              "n_ell_cap": 160,
+              "stage_table_local": false,
+              "wall_ms": 953.4238907508552,
+              "gflops_per_s": 173.8096639779963,
+              "effective_pair_gflops_per_s": 1.7181116603968745,
+              "local_mem_bytes": 2560
+            },
+            "fp32": {
+              "n_ell_cap": 160,
+              "stage_table_local": false,
+              "wall_ms": 884.5836869440973,
+              "gflops_per_s": 187.33590560829842,
+              "effective_pair_gflops_per_s": 1.851818802649389,
+              "local_mem_bytes": 1280
+            },
+            "projected_h200_fp64_tflops": 4.071764855428585
+          },
+          "local_15rad": {
+            "parity_rel_l2": {
+              "fp64": 2.1454320908802597e-14,
+              "fp32": 1.0900589520375332e-05
+            },
+            "ptxas_fp64": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 142,
+              "smem_bytes": 40960,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "ptxas_fp32": {
+              "available": true,
+              "arch": "sm_35",
+              "compile_ok": true,
+              "registers": 138,
+              "smem_bytes": 24576,
+              "cmem0_bytes": 480,
+              "stack_frame_bytes": 0,
+              "spill_store_bytes": 0,
+              "spill_load_bytes": 0
+            },
+            "fp64": {
+              "n_ell_cap": 160,
+              "stage_table_local": true,
+              "wall_ms": 3156.1370817944407,
+              "gflops_per_s": 52.505414620895415,
+              "effective_pair_gflops_per_s": 0.5190169696522354,
+              "local_mem_bytes": 40960
+            },
+            "fp32": {
+              "n_ell_cap": 192,
+              "stage_table_local": true,
+              "wall_ms": 3620.5384437926114,
+              "gflops_per_s": 45.77061910891073,
+              "effective_pair_gflops_per_s": 0.4524433946581874,
+              "local_mem_bytes": 24576
+            },
+            "projected_h200_fp64_tflops": 1.2300219509090882
+          }
+        }
+      }
+    ]
+  },
+  "cpu_adaptive_3d_surface_16lambda_to_128lambda": {
+    "hardware_label": "64-core AVX-512 CPU (32 threads)",
+    "omp_num_threads": 32,
+    "tol": 1e-06,
+    "kh_switch": 4.0,
+    "subwavelength_order": 8,
+    "records": [
+      {
+        "wavelengths": 16,
+        "wavenumber": 104.71975511965978,
+        "n_points": 4096,
+        "switch_level": 5,
+        "max_level": 7,
+        "n_super_levels": 4,
+        "n_sub_levels": 2,
+        "sub_leaves_by_level": [
+          3576,
+          35
+        ],
+        "setup_s": 1.5118133458308876,
+        "clenshaw_table_bytes": 40320,
+        "clenshaw_table_kb": 39.375,
+        "dense_classical_table_mb": 96.8994140625,
+        "table_compression_ratio": 2520.0,
+        "m2l_rokhlin_s": 0.07761561311781406,
+        "m2l_subwavelength_s": 0.03732388559728861,
+        "m2l_total_s": 0.11493949871510267,
+        "bridge_s": 0.040758426301181316,
+        "m2m_s": 0.19452024856582284,
+        "l2l_s": 0.18393747182562947,
+        "p2m_s": 0.008023886941373348,
+        "l2p_s": 0.003546604886651039,
+        "list34_s": 0.010469702072441578,
+        "far_field_s": 0.5562196220271289,
+        "m2l_rokhlin_flops": 7742958144,
+        "m2l_rokhlin_gflops_per_s": 99.76031668070227,
+        "far_field_us_per_nlogn": 11.316317179913918,
+        "rel_l2_sampled": 9.356110905401602e-06,
+        "n_sample_targets": 256,
+        "level_stats": [
+          {
+            "level": 2,
+            "regime": "rokhlin_clenshaw",
+            "kh": 32.72492347489368,
+            "bandwidth": 80,
+            "n_dir": 22896,
+            "n_boxes": 56,
+            "n_leaves": 0,
+            "n_m2l_pairs": 2256,
+            "clenshaw_table_bytes": 19440,
+            "dense_classical_table_bytes": 69237504,
+            "compression_ratio_classical": 3561.6
+          },
+          {
+            "level": 3,
+            "regime": "rokhlin_clenshaw",
+            "kh": 16.36246173744684,
+            "bandwidth": 44,
+            "n_dir": 7200,
+            "n_boxes": 163,
+            "n_leaves": 0,
+            "n_m2l_pairs": 5794,
+            "clenshaw_table_bytes": 10800,
+            "dense_classical_table_bytes": 21772800,
+            "compression_ratio_classical": 2016.0
+          },
+          {
+            "level": 4,
+            "regime": "rokhlin_clenshaw",
+            "kh": 8.18123086872342,
+            "bandwidth": 25,
+            "n_dir": 2448,
+            "n_boxes": 641,
+            "n_leaves": 0,
+            "n_m2l_pairs": 27692,
+            "clenshaw_table_bytes": 6240,
+            "dense_classical_table_bytes": 7402752,
+            "compression_ratio_classical": 1186.3384615384616
+          },
+          {
+            "level": 5,
+            "regime": "rokhlin_clenshaw",
+            "kh": 4.09061543436171,
+            "bandwidth": 15,
+            "n_dir": 1056,
+            "n_boxes": 2055,
+            "n_leaves": 0,
+            "n_m2l_pairs": 69162,
+            "clenshaw_table_bytes": 3840,
+            "dense_classical_table_bytes": 3193344,
+            "compression_ratio_classical": 831.6
+          },
+          {
+            "level": 6,
+            "regime": "subwavelength_legendre",
+            "kh": 2.045307717180855,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 3585,
+            "n_leaves": 3576,
+            "n_leaf_points": 4003,
+            "n_m2l_pairs": 54084
+          },
+          {
+            "level": 7,
+            "regime": "subwavelength_legendre",
+            "kh": 1.0226538585904275,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 35,
+            "n_leaves": 35,
+            "n_leaf_points": 93,
+            "n_m2l_pairs": 68
+          }
+        ]
+      },
+      {
+        "wavelengths": 32,
+        "wavenumber": 209.43951023931956,
+        "n_points": 16384,
+        "switch_level": 6,
+        "max_level": 8,
+        "n_super_levels": 5,
+        "n_sub_levels": 2,
+        "sub_leaves_by_level": [
+          14247,
+          159
+        ],
+        "setup_s": 2.304214492905885,
+        "clenshaw_table_bytes": 74880,
+        "clenshaw_table_kb": 73.125,
+        "dense_classical_table_mb": 300.75732421875,
+        "table_compression_ratio": 4211.630769230769,
+        "m2l_rokhlin_s": 0.3368461527861655,
+        "m2l_subwavelength_s": 0.10649326397106051,
+        "m2l_total_s": 0.443339416757226,
+        "bridge_s": 0.1620673448778689,
+        "m2m_s": 0.7874959874898195,
+        "l2l_s": 0.929782950785011,
+        "p2m_s": 0.03067767061293125,
+        "l2p_s": 0.013949254062026739,
+        "list34_s": 0.03768176632001996,
+        "far_field_s": 2.405898511875421,
+        "m2l_rokhlin_flops": 40834122176,
+        "m2l_rokhlin_gflops_per_s": 121.22484356210552,
+        "far_field_us_per_nlogn": 10.488885113854199,
+        "rel_l2_sampled": 4.616200564434146e-06,
+        "n_sample_targets": 256,
+        "level_stats": [
+          {
+            "level": 2,
+            "regime": "rokhlin_clenshaw",
+            "kh": 65.44984694978736,
+            "bandwidth": 143,
+            "n_dir": 70688,
+            "n_boxes": 56,
+            "n_leaves": 0,
+            "n_m2l_pairs": 2256,
+            "clenshaw_table_bytes": 34560,
+            "dense_classical_table_bytes": 213760512,
+            "compression_ratio_classical": 6185.2
+          },
+          {
+            "level": 3,
+            "regime": "rokhlin_clenshaw",
+            "kh": 32.72492347489368,
+            "bandwidth": 80,
+            "n_dir": 22896,
+            "n_boxes": 176,
+            "n_leaves": 0,
+            "n_m2l_pairs": 6440,
+            "clenshaw_table_bytes": 19440,
+            "dense_classical_table_bytes": 69237504,
+            "compression_ratio_classical": 3561.6
+          },
+          {
+            "level": 4,
+            "regime": "rokhlin_clenshaw",
+            "kh": 16.36246173744684,
+            "bandwidth": 44,
+            "n_dir": 7200,
+            "n_boxes": 665,
+            "n_leaves": 0,
+            "n_m2l_pairs": 29320,
+            "clenshaw_table_bytes": 10800,
+            "dense_classical_table_bytes": 21772800,
+            "compression_ratio_classical": 2016.0
+          },
+          {
+            "level": 5,
+            "regime": "rokhlin_clenshaw",
+            "kh": 8.18123086872342,
+            "bandwidth": 25,
+            "n_dir": 2448,
+            "n_boxes": 2502,
+            "n_leaves": 0,
+            "n_m2l_pairs": 103474,
+            "clenshaw_table_bytes": 6240,
+            "dense_classical_table_bytes": 7402752,
+            "compression_ratio_classical": 1186.3384615384616
+          },
+          {
+            "level": 6,
+            "regime": "rokhlin_clenshaw",
+            "kh": 4.09061543436171,
+            "bandwidth": 15,
+            "n_dir": 1056,
+            "n_boxes": 8385,
+            "n_leaves": 0,
+            "n_m2l_pairs": 292460,
+            "clenshaw_table_bytes": 3840,
+            "dense_classical_table_bytes": 3193344,
+            "compression_ratio_classical": 831.6
+          },
+          {
+            "level": 7,
+            "regime": "subwavelength_legendre",
+            "kh": 2.045307717180855,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 14287,
+            "n_leaves": 14247,
+            "n_leaf_points": 15958,
+            "n_m2l_pairs": 210646
+          },
+          {
+            "level": 8,
+            "regime": "subwavelength_legendre",
+            "kh": 1.0226538585904275,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 159,
+            "n_leaves": 159,
+            "n_leaf_points": 426,
+            "n_m2l_pairs": 1044
+          }
+        ]
+      },
+      {
+        "wavelengths": 64,
+        "wavenumber": 418.8790204786391,
+        "n_points": 65536,
+        "switch_level": 7,
+        "max_level": 9,
+        "n_super_levels": 6,
+        "n_sub_levels": 2,
+        "sub_leaves_by_level": [
+          56975,
+          545
+        ],
+        "setup_s": 4.055959131103009,
+        "clenshaw_table_bytes": 138240,
+        "clenshaw_table_kb": 135.0,
+        "dense_classical_table_mb": 983.29833984375,
+        "table_compression_ratio": 7458.5,
+        "m2l_rokhlin_s": 1.8616775502450764,
+        "m2l_subwavelength_s": 0.6699020606465638,
+        "m2l_total_s": 2.53157961089164,
+        "bridge_s": 0.6963552329689264,
+        "m2m_s": 4.013739806134254,
+        "l2l_s": 4.810534766409546,
+        "p2m_s": 0.12725492380559444,
+        "l2p_s": 0.062326131854206324,
+        "list34_s": 0.0944309988990426,
+        "far_field_s": 12.339050379116088,
+        "m2l_rokhlin_flops": 231819060416,
+        "m2l_rokhlin_gflops_per_s": 124.52159633416791,
+        "far_field_us_per_nlogn": 11.767435435405815,
+        "rel_l2_sampled": 5.689034973315204e-06,
+        "n_sample_targets": 256,
+        "level_stats": [
+          {
+            "level": 2,
+            "regime": "rokhlin_clenshaw",
+            "kh": 130.89969389957471,
+            "bandwidth": 263,
+            "n_dir": 236672,
+            "n_boxes": 56,
+            "n_leaves": 0,
+            "n_m2l_pairs": 2256,
+            "clenshaw_table_bytes": 63360,
+            "dense_classical_table_bytes": 715696128,
+            "compression_ratio_classical": 11295.709090909091
+          },
+          {
+            "level": 3,
+            "regime": "rokhlin_clenshaw",
+            "kh": 65.44984694978736,
+            "bandwidth": 143,
+            "n_dir": 70688,
+            "n_boxes": 176,
+            "n_leaves": 0,
+            "n_m2l_pairs": 6440,
+            "clenshaw_table_bytes": 34560,
+            "dense_classical_table_bytes": 213760512,
+            "compression_ratio_classical": 6185.2
+          },
+          {
+            "level": 4,
+            "regime": "rokhlin_clenshaw",
+            "kh": 32.72492347489368,
+            "bandwidth": 80,
+            "n_dir": 22896,
+            "n_boxes": 683,
+            "n_leaves": 0,
+            "n_m2l_pairs": 30978,
+            "clenshaw_table_bytes": 19440,
+            "dense_classical_table_bytes": 69237504,
+            "compression_ratio_classical": 3561.6
+          },
+          {
+            "level": 5,
+            "regime": "rokhlin_clenshaw",
+            "kh": 16.36246173744684,
+            "bandwidth": 44,
+            "n_dir": 7200,
+            "n_boxes": 2706,
+            "n_leaves": 0,
+            "n_m2l_pairs": 121850,
+            "clenshaw_table_bytes": 10800,
+            "dense_classical_table_bytes": 21772800,
+            "compression_ratio_classical": 2016.0
+          },
+          {
+            "level": 6,
+            "regime": "rokhlin_clenshaw",
+            "kh": 8.18123086872342,
+            "bandwidth": 25,
+            "n_dir": 2448,
+            "n_boxes": 9989,
+            "n_leaves": 0,
+            "n_m2l_pairs": 416870,
+            "clenshaw_table_bytes": 6240,
+            "dense_classical_table_bytes": 7402752,
+            "compression_ratio_classical": 1186.3384615384616
+          },
+          {
+            "level": 7,
+            "regime": "rokhlin_clenshaw",
+            "kh": 4.09061543436171,
+            "bandwidth": 15,
+            "n_dir": 1056,
+            "n_boxes": 33330,
+            "n_leaves": 0,
+            "n_m2l_pairs": 1145674,
+            "clenshaw_table_bytes": 3840,
+            "dense_classical_table_bytes": 3193344,
+            "compression_ratio_classical": 831.6
+          },
+          {
+            "level": 8,
+            "regime": "subwavelength_legendre",
+            "kh": 2.045307717180855,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 57116,
+            "n_leaves": 56975,
+            "n_leaf_points": 64003,
+            "n_m2l_pairs": 847940
+          },
+          {
+            "level": 9,
+            "regime": "subwavelength_legendre",
+            "kh": 1.0226538585904275,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 545,
+            "n_leaves": 545,
+            "n_leaf_points": 1533,
+            "n_m2l_pairs": 4482
+          }
+        ]
+      },
+      {
+        "wavelengths": 128,
+        "wavenumber": 837.7580409572782,
+        "n_points": 262144,
+        "switch_level": 8,
+        "max_level": 10,
+        "n_super_levels": 7,
+        "n_sub_levels": 2,
+        "sub_leaves_by_level": [
+          228102,
+          2346
+        ],
+        "setup_s": 11.508955295663327,
+        "clenshaw_table_bytes": 258480,
+        "clenshaw_table_kb": 252.421875,
+        "dense_classical_table_mb": 3435.22265625,
+        "table_compression_ratio": 13935.670194986073,
+        "m2l_rokhlin_s": 9.752928290050477,
+        "m2l_subwavelength_s": 1.7827400229871273,
+        "m2l_total_s": 11.535668313037604,
+        "bridge_s": 2.8956038779579103,
+        "m2m_s": 21.42169422795996,
+        "l2l_s": 24.404894984792918,
+        "p2m_s": 0.5068701351992786,
+        "l2p_s": 0.2280385191552341,
+        "list34_s": 0.37569708097726107,
+        "far_field_s": 61.37871296098456,
+        "m2l_rokhlin_flops": 1460219534528,
+        "m2l_rokhlin_gflops_per_s": 149.72113924160132,
+        "far_field_us_per_nlogn": 13.007844916658307,
+        "rel_l2_sampled": 5.4426316399985005e-06,
+        "n_sample_targets": 256,
+        "level_stats": [
+          {
+            "level": 2,
+            "regime": "rokhlin_clenshaw",
+            "kh": 261.79938779914943,
+            "bandwidth": 500,
+            "n_dir": 850208,
+            "n_boxes": 56,
+            "n_leaves": 0,
+            "n_m2l_pairs": 2256,
+            "clenshaw_table_bytes": 120240,
+            "dense_classical_table_bytes": 2571028992,
+            "compression_ratio_classical": 21382.476646706586
+          },
+          {
+            "level": 3,
+            "regime": "rokhlin_clenshaw",
+            "kh": 130.89969389957471,
+            "bandwidth": 263,
+            "n_dir": 236672,
+            "n_boxes": 176,
+            "n_leaves": 0,
+            "n_m2l_pairs": 6440,
+            "clenshaw_table_bytes": 63360,
+            "dense_classical_table_bytes": 715696128,
+            "compression_ratio_classical": 11295.709090909091
+          },
+          {
+            "level": 4,
+            "regime": "rokhlin_clenshaw",
+            "kh": 65.44984694978736,
+            "bandwidth": 143,
+            "n_dir": 70688,
+            "n_boxes": 717,
+            "n_leaves": 0,
+            "n_m2l_pairs": 34406,
+            "clenshaw_table_bytes": 34560,
+            "dense_classical_table_bytes": 213760512,
+            "compression_ratio_classical": 6185.2
+          },
+          {
+            "level": 5,
+            "regime": "rokhlin_clenshaw",
+            "kh": 32.72492347489368,
+            "bandwidth": 80,
+            "n_dir": 22896,
+            "n_boxes": 2867,
+            "n_leaves": 0,
+            "n_m2l_pairs": 136852,
+            "clenshaw_table_bytes": 19440,
+            "dense_classical_table_bytes": 69237504,
+            "compression_ratio_classical": 3561.6
+          },
+          {
+            "level": 6,
+            "regime": "rokhlin_clenshaw",
+            "kh": 16.36246173744684,
+            "bandwidth": 44,
+            "n_dir": 7200,
+            "n_boxes": 10641,
+            "n_leaves": 0,
+            "n_m2l_pairs": 472478,
+            "clenshaw_table_bytes": 10800,
+            "dense_classical_table_bytes": 21772800,
+            "compression_ratio_classical": 2016.0
+          },
+          {
+            "level": 7,
+            "regime": "rokhlin_clenshaw",
+            "kh": 8.18123086872342,
+            "bandwidth": 25,
+            "n_dir": 2448,
+            "n_boxes": 39732,
+            "n_leaves": 0,
+            "n_m2l_pairs": 1644920,
+            "clenshaw_table_bytes": 6240,
+            "dense_classical_table_bytes": 7402752,
+            "compression_ratio_classical": 1186.3384615384616
+          },
+          {
+            "level": 8,
+            "regime": "rokhlin_clenshaw",
+            "kh": 4.09061543436171,
+            "bandwidth": 15,
+            "n_dir": 1056,
+            "n_boxes": 133056,
+            "n_leaves": 0,
+            "n_m2l_pairs": 4580638,
+            "clenshaw_table_bytes": 3840,
+            "dense_classical_table_bytes": 3193344,
+            "compression_ratio_classical": 831.6
+          },
+          {
+            "level": 9,
+            "regime": "subwavelength_legendre",
+            "kh": 2.045307717180855,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 228709,
+            "n_leaves": 228102,
+            "n_leaf_points": 255517,
+            "n_m2l_pairs": 3399028
+          },
+          {
+            "level": 10,
+            "regime": "subwavelength_legendre",
+            "kh": 1.0226538585904275,
+            "order": 8,
+            "n_modes": 81,
+            "n_boxes": 2346,
+            "n_leaves": 2346,
+            "n_leaf_points": 6627,
+            "n_m2l_pairs": 19624
+          }
+        ]
+      }
+    ]
+  }
+}
