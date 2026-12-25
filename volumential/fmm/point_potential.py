@@ -163,12 +163,13 @@ def potential_at_points(
     # everything below is in units of the box size, with corners at integers
     x = (x - boxes.origin) / boxes.h
     home = np.floor(x).astype(np.int64)
-    low = np.minimum(cell.min(0), home.min(0)) - 1
-    span = np.maximum(cell.max(0), home.max(0)) + 2 - low
+    layers = [np.unique(c) for c in cell.T]
 
     def _key(c: np.ndarray) -> np.ndarray:
-        c = c - low
-        return (c[..., 0] * span[1] + c[..., 1]) * span[2] + c[..., 2]
+        # Numbers of the layers of boxes, so far points and gaps cannot overflow
+        # it. Only boxes have a key of their own; matches are compared below.
+        i, j, k = (np.searchsorted(u, c[..., a]) for a, u in enumerate(layers))
+        return (i * (len(layers[1]) + 1) + j) * (len(layers[2]) + 1) + k
 
     keys = _key(cell)
     by_key = np.argsort(keys)
@@ -197,6 +198,8 @@ def potential_at_points(
 
     def tasks(n: int, wanted: np.ndarray) -> Iterator[tuple]:
         """Pairs of points and boxes for the rule with *n* points per axis."""
+        if not wanted.any():
+            return
         gauss = leggauss(n)
         points, weight = _rule(*gauss)
         some = np.unique(box[wanted])

@@ -115,6 +115,31 @@ def test_order_of_nodes_and_threads_do_not_matter(patchwork):
     assert (potential_at_points(nodes, 0 * density.ravel(), x) == 0).all()
 
 
+def test_one_box_and_boxes_far_apart():
+    # the constant density one on a unit cube has a closed form at the centre
+    centre = np.array([[0.5, 0.5, 0.5]])
+    s = math.sqrt(3)
+    exact = (3 * math.log((s + 1) / (s - 1)) - math.pi / 2) / (4 * math.pi)
+    u = potential_at_points(BOX_NODES, np.ones(512), centre)
+    np.testing.assert_allclose(u, exact, rtol=1e-13)
+
+    # a second box so far away that a map of the whole grid would not fit
+    shift = np.array([1e6, 1e6, 1e6])
+    nodes = np.concatenate([BOX_NODES, BOX_NODES + shift])
+    u = potential_at_points(nodes, np.ones(1024), centre)
+    far = 1 / (4 * math.pi * np.linalg.norm(shift))
+    np.testing.assert_allclose(u, exact + far, rtol=1e-12)
+
+
+def test_a_far_point_does_not_change_the_others(patchwork):
+    _, nodes, h, origin, density = patchwork
+    near = origin + h * np.array([[0.2, 0.2, 0.2]])
+    far = np.array([[0.2, h * 4294967293.0, h * 4294967293.0]])
+    alone = potential_at_points(nodes, density.ravel(), near)
+    both = potential_at_points(nodes, density.ravel(), np.concatenate([near, far]))
+    np.testing.assert_allclose(both[:1], alone, rtol=1e-12)
+
+
 def test_what_is_refused(patchwork):
     _, nodes, _, _, density = patchwork
     f, x = density.ravel(), np.zeros((2, 3))

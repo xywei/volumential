@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from functools import cached_property
+
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
@@ -68,8 +70,13 @@ class UniformBoxes:
         self.cell = np.rint((self.lower - self.origin) / h).astype(np.int64)
         if np.abs(self.lower - self.origin - h * self.cell).max() > 1e-8 * h:
             raise ValueError("the boxes do not lie on one uniform grid")
-        self.box_at = np.full(self.cell.max(0) + 1 + 2 * PAD, -1, np.int64)
-        self.box_at[tuple((self.cell + PAD).T)] = np.arange(self.n_boxes)
+
+    @cached_property
+    def box_at(self) -> np.ndarray:
+        """Number of the box in every cell of the grid, or -1, with a margin."""
+        box_at = np.full(self.cell.max(0) + 1 + 2 * PAD, -1, np.int64)
+        box_at[tuple((self.cell + PAD).T)] = np.arange(self.n_boxes)
+        return box_at
 
     def boxes_of(self, x: np.ndarray) -> np.ndarray:
         """Number of the box that holds each point, or -1."""
