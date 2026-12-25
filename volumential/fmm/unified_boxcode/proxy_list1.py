@@ -2153,10 +2153,18 @@ def apply_direct_list1(
     exclude_self: bool = True,
     tol: float | None = None,
     use_cheb_poly: bool = True,
+    min_r: float | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Evaluate exact direct :math:`3^d`-box List-1 P2P via zero-gather SIMD."""
+    """Evaluate exact direct :math:`3^d`-box List-1 P2P via zero-gather SIMD.
+
+    When *min_r* is positive, pairs with :math:`r \\le r_{\\min}` are masked out
+    so local-ball singular quadrature can handle :math:`r < r_{\\mathrm{ball}}`
+    exclusively.
+    """
     t0 = time.perf_counter()
     dim = partition.dim
+    if min_r is not None and min_r < 0.0:
+        raise ValueError(f"min_r must be non-negative, got {min_r!r}")
     if not exclude_self and dim != 1:
         raise ValueError(
             "exclude_self=False is only defined for finite self-kernels "
@@ -2198,6 +2206,7 @@ def apply_direct_list1(
             cnbr_offs = np.asarray(cg.chunk_nbrs.offsets)
             slot_to_pt = np.full(cg.n_chunks * blk, -1, dtype=np.int32)
             slot_to_pt[cg.pt_to_slot] = np.arange(n_pts, dtype=np.int32)
+            r_min_eff = max(1e-14, 0.0 if min_r is None else float(min_r))
             for tc in range(cg.n_chunks):
                 t_pts = slot_to_pt[tc * blk : (tc + 1) * blk]
                 t_pts = t_pts[t_pts >= 0]
@@ -2215,7 +2224,7 @@ def apply_direct_list1(
                     continue
                 diff = pts[t_pts, None, :] - pts[None, s_pts, :]
                 dist = np.linalg.norm(diff, axis=-1)
-                nz = dist > 1e-14
+                nz = dist > r_min_eff
                 safe = np.where(nz, dist, 1.0)
                 k_mat = np.where(
                     nz,
@@ -2299,7 +2308,8 @@ def apply_direct_list1(
         (2.0 / (math.pi * math.pi)) if helm_use_rr else (2.0 / r_max2_3d)
     )
 
-    eps_r2 = dt.type(1e-28)
+    eps_r2_val = 1e-28 if min_r is None else max(1e-28, float(min_r) * float(min_r))
+    eps_r2 = dt.type(eps_r2_val)
     one = dt.type(1.0)
     zero = dt.type(0.0)
     c_axes = [
@@ -2439,6 +2449,7 @@ def apply_direct_list1(
                     precision=precision,
                     tol=tol,
                     use_cheb_poly=use_cheb_poly,
+                    min_r=min_r,
                 )
                 if np.iscomplexobj(r_re):
                     re_cols.append(np.real(r_re))

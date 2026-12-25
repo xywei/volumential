@@ -174,6 +174,11 @@ Module map
       :class:`~volumential.fmm.unified_boxcode.solver.UnifiedBoxCodeResult`,
       :class:`~volumential.fmm.unified_boxcode.solver.UnifiedBoxCodeSolver`,
       and :func:`~volumential.fmm.unified_boxcode.solver.make_unified_boxcode_solver`.
+    * :mod:`volumential.fmm.unified_boxcode.local_ball_layer` — 2D curve and
+      3D surface local-ball singular quadrature (graded GL / Duffy / sinh-Duffy)
+      coupled to unified ``cheb_direct`` and ``proxy_windowed`` List 1,
+      sparse surface ``TaylorM2L`` far-field FMM, 3D Stokeslet, and an honest
+      QBX-equivalent reference cost benchmark.
   * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:
