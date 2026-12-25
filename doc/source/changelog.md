@@ -11,6 +11,13 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#411](https://github.com/xywei/volumential/pull/411): extend a source that is
+  known only inside a smooth curved 3D body to a uniform box mesh of order 8, so
+  that any volume solver can take it. {class}`~volumential.extensions.source_extension_3d.SourceExtension3D`
+  takes a signed distance or wall samples, reads values inside the body only,
+  and flags every box where the extension is not trusted
+  ({doc}`user-guide/curved-bodies`).
+
 : [#386](https://github.com/xywei/volumential/pull/386): the builder that derives
   identity tables from a description of the kernel now covers every kernel of
   the identity builder: the potential and gradient of Laplace and the potential

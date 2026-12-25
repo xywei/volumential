@@ -282,6 +282,8 @@ constructed with the built-in helpers:
   values can be evaluated directly at volume quadrature targets. That is the
   route from a Poisson problem on a non-box domain to a volume potential on a
   box.
+- {mod}`volumential.extensions.source_extension_3d` does this in 3D to high order,
+  from the values at the box nodes inside the body ({doc}`curved-bodies`).
 
 ## Kernels
 

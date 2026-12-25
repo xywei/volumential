@@ -7,7 +7,8 @@ device behavior, smoke modes, CLI flags, and cost warnings for a specific
 program.
 :::
 
-`examples/` holds ten self-contained programs and three notebooks, all built on
+`examples/` holds eleven self-contained programs and three notebooks. All but
+`poisson3d_curved_body.py` are built on
 {class}`~volumential.source.VolumePotentialSource`,
 {func}`~volumential.source.V`, and
 {func}`~volumential.source.create_array_context`. Each script solves a complete
@@ -18,7 +19,7 @@ to copy the closest example and adapt it.
 
 Two things decide what a run costs, and neither is visible in the file name.
 
-**Small runs.** Nine of the ten scripts drop to a fast smoke configuration when
+**Small runs.** Ten of the eleven scripts drop to a fast smoke configuration when
 `VOLUMENTIAL_EXAMPLE_SMOKE=1` is set (`dmk_multikernel.py` also accepts
 `--smoke`); `branched_flow_helmholtz2d.py` uses `--smoke`. A smoke run is a
 correctness check, never a measurement — see {doc}`../benchmarks/index` for
@@ -41,6 +42,7 @@ is covered in {doc}`../user-guide/table-build-routing`.
 | {ref}`laplace2d_adaptive.py <laplace2d-adaptive-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_laplace2d_unit[_smoke].sqlite`, shared with `laplace2d.py` | `create_array_context()` (`PYOPENCL_CTX`) |
 | [`laplace3d.py`][laplace3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` (plus size env overrides) | `nft_laplace3d_unit[_smoke].sqlite` (FMM); table-free (`box_dmk`) | `create_array_context()` (`PYOPENCL_CTX`) |
 | [`poisson3d.py`][poisson3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_poisson3d_unit[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
+| {ref}`poisson3d_curved_body.py <poisson3d-curved-body-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | none (built in memory) | `create_array_context()` (`PYOPENCL_CTX`) |
 | [`helmholtz2d.py`][helmholtz2d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_helmholtz2d[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
 | [`helmholtz3d.py`][helmholtz3d] | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | `nft_helmholtz3d[_smoke].sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
 | {ref}`branched_flow_helmholtz2d.py <branched-flow-example>` | `--smoke` | `<output-dir>/near_field_table.sqlite` | `create_array_context()` (`PYOPENCL_CTX`) |
@@ -48,7 +50,7 @@ is covered in {doc}`../user-guide/table-build-routing`.
 | {ref}`stokes_volume_2d.py <stokes-volume-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` | temporary directory | `create_array_context()` (`PYOPENCL_CTX`) |
 | {ref}`dmk_multikernel.py <dmk-multikernel-example>` | `VOLUMENTIAL_EXAMPLE_SMOKE=1` or `--smoke` | temporary by default (or `--table-cache`) | `create_array_context()` (`PYOPENCL_CTX`) |
 
-All ten scripts initialize OpenCL via
+All eleven scripts initialize OpenCL via
 {func}`~volumential.source.create_array_context`, which honours `PYOPENCL_CTX`
 directly (ignoring `PYOPENCL_TEST`, and refusing non-fp64 or multi-device
 selectors). When `PYOPENCL_CTX` is unset, it selects the first fp64-capable GPU
@@ -153,6 +155,21 @@ helpers skip cleanly and the numerical solve still completes.
 ```bash
 VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run --with matplotlib \
     python examples/poisson3d.py
+```
+
+(poisson3d-curved-body-example)=
+
+### `poisson3d_curved_body.py`
+
+A volume potential of a source that is known only inside a ball.
+{class}`~volumential.extensions.source_extension_3d.SourceExtension3D` extends it to the
+box mesh, the directional M2L solver evaluates the potential, and the mean value
+property of harmonic functions checks it without a boundary solver. The geometry
+set-up takes most of the time: minutes on a few cores. See
+{doc}`../user-guide/curved-bodies`.
+
+```bash
+VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run python examples/poisson3d_curved_body.py
 ```
 
 ## Helmholtz and scattering

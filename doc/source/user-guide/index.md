@@ -17,6 +17,7 @@ table-build-routing
 derivative_support
 fractional-laplacian
 free-space-components
+curved-bodies
 dmk-solver
 mixed-precision-solvers
 pytential-interop
@@ -50,6 +51,8 @@ visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
   derivative tables and wrangler support.
 - {doc}`fractional-laplacian` covers the cell-constant fractional Laplacian
   tables and exterior zero-extension normalizer.
+- {doc}`curved-bodies` extends a source that is known only inside a curved 3D
+  body to the box mesh, with a flag on every box that is not trusted.
 - {doc}`dmk-solver` introduces Dual-Space Multilevel Kernel-Splitting (DMK),
   table-free Box-DMK, and optional Flatiron `dmk` / `BoxDMK` bridges across
   Laplace, Yukawa, Stokes, Helmholtz, and 3D Maxwell.

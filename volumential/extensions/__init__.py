@@ -25,14 +25,28 @@ from volumential.extensions.mixed_laplace import (
     mixed_laplace_table,
     validate_screened_mixed_tables,
 )
+from volumential.extensions.source_extension_3d import (
+    BoxFlag,
+    CurvedBody,
+    ExtendedSource,
+    SourceExtension3D,
+    SourceExtensionError,
+    SourceExtensionWarning,
+)
 
 
 __all__ = [
+    "BoxFlag",
     "ComplexFractionalKernel",
     "ComplexLinearKernel",
     "ComplexLinearLogKernel",
     "ComplexLogKernel",
+    "CurvedBody",
+    "ExtendedSource",
     "GoursatKernel",
+    "SourceExtension3D",
+    "SourceExtensionError",
+    "SourceExtensionWarning",
     "assemble_mixed_screened_tables_for_wrangler",
     "build_mixed_screened_table",
     "compute_biharmonic_extension",

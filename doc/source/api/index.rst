@@ -53,6 +53,8 @@ Module map
   and screened kernels and table assembly helpers.
 * :mod:`volumential.extensions.function_extension` — layer-potential extension of
   curved domain densities onto a bounding box mesh.
+* :mod:`volumential.extensions.source_extension_3d`: high-order extension of a
+  source from a smooth curved 3D body to a uniform box mesh.
 
 4. Near-field tabulation, symmetry, and caching
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
