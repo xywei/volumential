@@ -233,13 +233,21 @@ def _kernel_requires_identity_online_symmetry_maps(kernel):
 
 
 def _require_integrable_duffy_kernel(kernel):
-    """Reject hypersingular mixed self entries before ordinary Duffy quadrature."""
+    """Reject hypersingular self entries before ordinary Duffy quadrature."""
     from sumpy.kernel import HelmholtzKernel, LaplaceKernel, YukawaKernel
+
+    from volumential.kernels.free_space import _FractionalOffDiagonalKernel
 
     wrappers = set()
     while hasattr(kernel, "inner_kernel"):
         wrappers.add(type(kernel).__name__)
         kernel = kernel.inner_kernel
+    if isinstance(kernel, _FractionalOffDiagonalKernel):
+        raise ValueError(
+            "the hypersingular fractional Laplacian self entry is not integrable "
+            "via ordinary Duffy quadrature; use fractional_cell_constant_table "
+            "or register an externally regularized table with register_external_table"
+        )
     if (
         isinstance(kernel, (LaplaceKernel, HelmholtzKernel, YukawaKernel))
         and wrappers & {"AxisSourceDerivative", "DirectionalSourceDerivative"}
@@ -2285,11 +2293,10 @@ def _extract_table_kernel_provenance(
 
 def fractional_cell_constant_table(dim, s, source_box_extent, *, integration_order=24):
     """Build the integral fractional-Laplacian table for cell-center constants."""
-    from math import gamma, pi
-    from pymbolic.primitives import make_sym_vector
     from volumential.kernels.free_space import (
         FractionalLaplacianExterior,
-        _FractionalOffDiagonalKernel,
+        FractionalLaplacianKernel,
+        fractional_laplacian_constant,
     )
 
     config = FractionalLaplacianExterior(s)
@@ -2300,10 +2307,9 @@ def fractional_cell_constant_table(dim, s, source_box_extent, *, integration_ord
     if not isinstance(integration_order, int) or integration_order < 2:
         raise ValueError("integration_order must be an integer of at least 2")
 
-    constant = 4**s * s * gamma(dim / 2 + s) / (pi ** (dim / 2) * gamma(1 - s))
-    d = make_sym_vector("d", dim)
+    constant = fractional_laplacian_constant(dim, s)
     power = -(dim + 2 * s) / 2
-    kernel = _FractionalOffDiagonalKernel(dim, sum(x * x for x in d) ** power, -constant)
+    kernel = FractionalLaplacianKernel(dim, s)
     table = NearFieldInteractionTable(
         1, dim=dim, sumpy_kernel=kernel, source_box_extent=source_box_extent,
         precomputed_q_points=np.full((1, dim), source_box_extent / 2.0), progress_bar=False,

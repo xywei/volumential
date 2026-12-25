@@ -16,7 +16,7 @@ are visible in one place.
 | **Biot–Savart & Maxwell** | 3D | Signed vector components, complex potential & curl | Biot–Savart by recipe from the 3D Laplace gradient up to order 14 ({mod}`volumential.tables.recipes`); the diagonal Maxwell vector potential as Helmholtz; Duffy | `sumpy` | 3D electric dyadic, positive real $k > 0$ (particle) | `test_free_space_components.py`, `test_component_validation_matrix.py`, `test_table_recipes.py`, `test_dmk_*.py` |
 | **Cahn–Hilliard** | 2D | Potential, Laplacian, target gradients | Duffy / adaptive | `sumpy` | — | `test_component_validation_matrix.py`, `test_named_target_derivatives.py` |
 | **RBFs & Gaussian mixtures** | 2D, 3D | Gaussian, MQ, IMQ, TPS, signed mixtures | Duffy | `sumpy` | — | `test_free_space_components.py`, `test_component_validation_matrix.py` |
-| **Fractional Laplacian** $(-\Delta)^s$ | 1D, 2D, 3D | Cell-constant collocation + exterior normalizer | {mod}`volumential.tables.table` | `sumpy` | — | `test_fractional_cell_constant.py`, `test_component_validation_matrix.py` |
+| **Fractional Laplacian & Riesz** $(-\Delta)^{\pm s}$ | 1D, 2D, 3D | Cell-constant collocation + exterior normalizer ($+s$); high-order Riesz potential ($-s$) | {mod}`volumential.tables.table`, Duffy ($-s$) | `sumpy` | — | `test_fractional_laplacian.py`, `test_fractional_cell_constant.py`, `test_fractional_exterior.py`, `test_component_validation_matrix.py` |
 
 Note on the Flatiron FMM backend: the low-level
 {class}`~volumential.fmm.flatiron.FlatironFMMVolumeSolver` supports 2D and 3D

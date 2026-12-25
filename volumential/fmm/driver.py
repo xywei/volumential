@@ -696,6 +696,11 @@ def drive_volume_fmm(
     if not direct_evaluation and (
         traversal_mode != "boxtree" or is_native_input or out_of_core or ooc_config is not None
     ):
+        if extent_aware:
+            raise NotImplementedError(
+                "extent_aware=True is currently only supported with "
+                "traversal_mode='boxtree'"
+            )
         eff_mode = (
             traversal.requested_mode
             if (traversal_mode == "boxtree" and is_native_input)
