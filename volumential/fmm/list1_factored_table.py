@@ -511,7 +511,7 @@ class List1FactoredConfig:
         compression of the 3 canonical orbits + 48-element :math:`B_3` Weyl-chamber
         self compression).
     :arg harm_deg: Harmonic degree :math:`p` for ``"pde_conforming"`` target
-        basis :math:`\\mathcal{H}_p`. ``None`` chooses :func:`_default_harm_deg_3d`.
+        basis :math:`\\mathcal{H}_p`. ``None`` selects ``min(2 * quad_order, 22)``.
     :arg strip_muted: Strip exact double-vanishing muted bubbles
         :math:`\\mathcal{L}(\\Phi^2 w)` on the source side.
     :arg svd_tol: Relative SVD truncation tolerance for canonical neighbor
