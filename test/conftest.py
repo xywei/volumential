@@ -277,11 +277,11 @@ def _malloc_trim() -> None:
 
 def _clear_in_memory_kernel_and_operator_caches() -> None:
     """Evict in-memory Loopty and solver caches while keeping disk caches."""
-    # Loopty 0.16 in-memory ISL fact and build-cache maps (disk caches remain).
+    # Loopty 0.16 in-memory ISL fact and build-cache maps (disk caches and
+    # weak-keyed OpenCL context caches for the shared session queue remain).
     for mod_name, attrs in (
         ("loopty.verify.decided", ("_KNOWN",)),
         ("loopty.backends.build_cache", ("_MEMORY_CACHE", "_TERM_DIGEST_CACHE")),
-        ("loopty.backends.compiled", ("_CONTEXT_CACHE",)),
     ):
         mod = sys.modules.get(mod_name)
         if mod is None:
