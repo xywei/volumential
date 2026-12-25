@@ -132,27 +132,59 @@ def _try_bench_boxtree_build(
     if queue is None:
         return None
     try:
-        import pyopencl.array as cla
         from boxtree import TreeBuilder
     except Exception:
         return None
 
-    tb = TreeBuilder(queue.context)
-    pts_t: Any = [
-        cla.to_device(queue, np.ascontiguousarray(pts[:, a])) for a in range(3)
-    ]
+    # Prefer the pinned boxtree PyOpenCLArrayContext API; fall back cleanly to
+    # legacy queue-based boxtree builds when running on older releases.
+    try:
+        from boxtree.array_context import PyOpenCLArrayContext
+        from pytools.obj_array import new_1d
 
-    def _run() -> Any:
-        tree, _evt = tb(
-            queue,
-            pts_t,
-            max_particles_in_box=max_ppl,
-            kind="adaptive",
+        actx = PyOpenCLArrayContext(queue)
+        pts_dev = new_1d(
+            [actx.from_numpy(np.ascontiguousarray(pts[:, a])) for a in range(3)]
         )
-        queue.finish()
-        return tree
+        tb = TreeBuilder(actx)
 
-    ms, tree = _median_ms(_run, warmup=1, repeats=repeats)
+        def _run() -> Any:
+            tree, _evt = tb(
+                actx,
+                pts_dev,
+                max_particles_in_box=max_ppl,
+                kind="adaptive",
+            )
+            queue.finish()
+            return tree
+
+    except Exception:
+        try:
+            import pyopencl.array as cla
+
+            tb_legacy: Any = TreeBuilder(queue.context)
+            pts_t: Any = [
+                cla.to_device(queue, np.ascontiguousarray(pts[:, a]))
+                for a in range(3)
+            ]
+
+            def _run() -> Any:
+                tree, _evt = tb_legacy(
+                    queue,
+                    pts_t,
+                    max_particles_in_box=max_ppl,
+                    kind="adaptive",
+                )
+                queue.finish()
+                return tree
+
+        except Exception:
+            return None
+
+    try:
+        ms, tree = _median_ms(_run, warmup=1, repeats=repeats)
+    except Exception:
+        return None
     return {
         "wall_ms": ms,
         "mpts_per_s": (pts.shape[0] / 1e6) / (ms / 1e3),
@@ -633,6 +665,18 @@ def main() -> None:
         default=[],
         help="JSON files to merge when --mode merge.",
     )
+    parser.add_argument(
+        "--hardware-label",
+        type=str,
+        default=None,
+        help="Optional neutral hardware label override for JSON provenance.",
+    )
+    parser.add_argument(
+        "--run-key",
+        type=str,
+        default=None,
+        help="Optional run key override for JSON merging.",
+    )
     args = parser.parse_args()
 
     if args.mode == "merge":
@@ -651,17 +695,19 @@ def main() -> None:
         return
 
     if args.mode == "cpu":
-        hw_label = f"64-core AVX-512 CPU ({args.threads} threads)"
+        hw_label = (
+            args.hardware_label or f"64-core AVX-512 CPU ({args.threads} threads)"
+        )
         dev_backend = "loopty-c"
         queue, ocl_info = _opencl_queue_for_mode("cpu")
         s1_n = [10_000] if args.quick else [100_000, 1_000_000]
         s2_l = [3, 4] if args.quick else [4, 5, 6]
         s3_n = [4_096] if args.quick else [65_536, 262_144]
-        run_key = "avx512_cpu_32t"
+        run_key = args.run_key or f"avx512_cpu_{args.threads}t"
         inc_host = True
         inc_bt = queue is not None
     else:
-        hw_label = "11 GiB Kepler GPU (sm_35)"
+        hw_label = args.hardware_label or "11 GiB Kepler GPU (sm_35)"
         dev_backend = "opencl"
         queue, ocl_info = _opencl_queue_for_mode("gpu")
         if queue is None:
@@ -669,7 +715,7 @@ def main() -> None:
         s1_n = [10_000] if args.quick else [100_000, 1_000_000]
         s2_l = [3, 4] if args.quick else [4, 5, 6]
         s3_n = [4_096] if args.quick else [16_384, 65_536]
-        run_key = "kepler_gpu_sm35"
+        run_key = args.run_key or "kepler_gpu_sm35"
         inc_host = False
         inc_bt = True
 

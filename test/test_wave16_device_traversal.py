@@ -31,6 +31,7 @@ from loopty import IslOracle, Kernel as LooptyKernel, Schedule, emit_code, facts
 
 from volumential._runtime import device_traversal as dt
 from volumential._runtime.device_traversal import (
+    DeviceCooperativeDualTree,
     DeviceTreeBuilder,
     build_colleague_table,
     build_device_traversal_plan,
@@ -941,6 +942,84 @@ def test_stage4_brick_local_ooc_entry_points() -> None:
         + b1.evaluate_cooperative(charges).potentials
     )
     np.testing.assert_allclose(pot_bricks, pot_full, rtol=1e-14, atol=1e-14)
+
+
+def test_wave16_review_hardening_guards() -> None:
+    """Verify child-slot canonicalization, origin bounds, and wave/budget guards."""
+    # 1. Reversed child-slot ordering (as in boxtree) stays bit-exact in Stage 2.
+    geom = build_adaptive_tree_geometry(3, max_level=4, balanced=True)
+    geom.ensure_hierarchy()
+    assert geom.child_box_ids is not None
+    reversed_geom = NativeTreeGeometry(
+        dim=geom.dim,
+        box_centers=geom.box_centers,
+        box_levels=geom.box_levels,
+        level_start_box_nrs=geom.level_start_box_nrs,
+        root_origin=geom.root_origin,
+        root_extent=geom.root_extent,
+        leaf_box_ids=geom.leaf_box_ids,
+        child_box_ids=np.ascontiguousarray(geom.child_box_ids[::-1, :]),
+        parent_box_ids=geom.parent_box_ids,
+    )
+    col_ref = build_colleague_table(geom, backend="auto")
+    col_rev = build_colleague_table(reversed_geom, backend="auto")
+    np.testing.assert_array_equal(col_rev.colleagues, col_ref.colleagues)
+    assert _pair_set(*col_rev.query_list1_pairs()) == _pair_set(
+        *col_ref.query_list1_pairs()
+    )
+    assert _pair_set(*col_rev.query_list2_pairs()) == _pair_set(
+        *col_ref.query_list2_pairs()
+    )
+
+    # 2. Negative keys rejected consistently across all backends.
+    with pytest.raises(ValueError, match="non-negative"):
+        device_radix_sort_pairs(
+            np.array([-5, 2, 1], dtype=np.int64),
+            np.array([0, 1, 2], dtype=np.int32),
+            backend="numpy",
+        )
+
+    # 3. Supplied origin derives enclosing extent covering all points.
+    pts_off = np.array([[1.0, 1.0], [2.0, 2.0]], dtype=np.float64)
+    tree_off = build_device_tree(
+        pts_off, dim=2, max_particles_per_leaf=1, origin=[0.0, 0.0], backend="auto"
+    )
+    assert tree_off.root_extent > 2.0
+    assert np.all(
+        tree_off.sorted_points <= tree_off.root_origin + tree_off.root_extent
+    )
+
+    # 4. Incomplete cooperative walk raises when max_waves expires early.
+    pts_grid = _make_plummer_like_cloud(96, 3, seed=42)
+    charges_grid = np.ones(pts_grid.shape[0], dtype=np.float64)
+    t_grid = build_device_tree(
+        pts_grid, dim=3, max_particles_per_leaf=4, backend="auto"
+    )
+    for be in ("auto", "numpy"):
+        ev = DeviceCooperativeDualTree(t_grid, theta=1e-12, backend=be)
+        with pytest.raises(RuntimeError, match="max_waves=1"):
+            ev.evaluate(charges_grid, max_waves=1)
+        # Full evaluation with tight theta=1e-12 completes without dropping work.
+        res_full = ev.evaluate(charges_grid)
+        pot_dir = _exact_laplace_direct(pts_grid, charges_grid, 3)
+        np.testing.assert_allclose(
+            res_full.potentials, pot_dir, rtol=1e-12, atol=1e-12
+        )
+
+    # 5. Direct planner validates device_tree identity & honest auto selection.
+    geom_unbal = build_adaptive_tree_geometry(3, max_level=4, balanced=False)
+    p_geom_only = build_traversal_plan(
+        geom_unbal, mode="auto", prefer_device_traversal=True
+    )
+    assert p_geom_only.resolved_mode == "dual_tree"
+
+    p_tight_vram = build_traversal_plan(
+        geom, mode="auto", prefer_device_traversal=True, max_vram_bytes=16
+    )
+    assert p_tight_vram.resolved_mode == "implicit_morton"
+
+    with pytest.raises(ValueError, match="does not match geom"):
+        build_traversal_plan(geom, mode="colleague", device_tree=t_grid)
 
 
 # }}}

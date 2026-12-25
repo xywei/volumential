@@ -2273,8 +2273,9 @@ class TraversalPlan:
                 "2:1-balanced trees; use query_list1_pairs() in dual_tree mode"
             )
         if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            q = self.queue if queue is _USE_PLAN_QUEUE else queue
-            return self.colleague_table.query_list1_case(case_id, queue=q)
+            if queue is _USE_PLAN_QUEUE:
+                return self.colleague_table.query_list1_case(case_id)
+            return self.colleague_table.query_list1_case(case_id, queue=queue)
         return self._probe_list1_case_morton(case_id, queue=queue)
 
     def iter_list1_cases(
@@ -2305,8 +2306,9 @@ class TraversalPlan:
         if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
             return self._get_dtt_lists(queue=queue)[0]
         if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            q = self.queue if queue is _USE_PLAN_QUEUE else queue
-            return self.colleague_table.query_list1_pairs(queue=q)
+            if queue is _USE_PLAN_QUEUE:
+                return self.colleague_table.query_list1_pairs()
+            return self.colleague_table.query_list1_pairs(queue=queue)
         ts, ss = [], []
         for cp in self.iter_list1_cases(skip_empty=True, queue=queue):
             ts.append(cp.target_boxes)
@@ -2451,8 +2453,9 @@ class TraversalPlan:
         if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
             return self._get_dtt_lists(queue=queue)[1]
         if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            q = self.queue if queue is _USE_PLAN_QUEUE else queue
-            return self.colleague_table.query_list2_pairs(queue=q)
+            if queue is _USE_PLAN_QUEUE:
+                return self.colleague_table.query_list2_pairs()
+            return self.colleague_table.query_list2_pairs(queue=queue)
         return self._query_list2_morton_for_boxes(
             np.arange(self.geometry.n_boxes, dtype=np.int32), queue=queue
         )
@@ -2848,6 +2851,20 @@ def build_traversal_plan(
     if mode not in valid_modes:
         raise ValueError(f"unknown traversal mode={mode!r}")
 
+    if device_tree is not None and (
+        int(device_tree.dim) != geom.dim
+        or int(device_tree.n_boxes) != geom.n_boxes
+        or int(device_tree.n_levels) != geom.n_levels
+        or not np.array_equal(device_tree.levels, geom.box_levels)
+        or (
+            geom.parent_box_ids is not None
+            and not np.array_equal(device_tree.parents, geom.parent_box_ids)
+        )
+    ):
+        raise ValueError(
+            "Supplied device_tree does not match geom topology/box numbering"
+        )
+
     morton_table = build_morton_hash_table(
         geom, queue=queue, transform=transform
     )
@@ -2906,18 +2923,38 @@ def build_traversal_plan(
         )
     elif prefer_device_traversal:
         if is_balanced:
-            resolved = "colleague"
-            reason = (
-                f"Stage-4 auto dispatcher selected Stage-2 colleague[3^d] "
-                f"for 2:1-balanced tree (leaf_level_span={leaf_level_span}, "
-                f"max_level_jump={max_jump})"
+            est_colleague_bytes = (
+                4 * (3**geom.dim) * geom.n_boxes * (2 if queue is not None else 1)
             )
-        else:
+            if (
+                max_vram_bytes is not None
+                and est_colleague_bytes > int(max_vram_bytes)
+            ):
+                resolved = "implicit_morton"
+                reason = (
+                    f"colleague[3^d] working set ({est_colleague_bytes} B) "
+                    f"exceeds max_vram_bytes ({max_vram_bytes} B); falling back "
+                    f"to zero-CSR implicit_morton"
+                )
+            else:
+                resolved = "colleague"
+                reason = (
+                    f"Stage-4 auto dispatcher selected Stage-2 colleague[3^d] "
+                    f"for 2:1-balanced tree (leaf_level_span={leaf_level_span}, "
+                    f"max_level_jump={max_jump})"
+                )
+        elif device_tree is not None:
             resolved = "cooperative_dual_tree"
             reason = (
                 f"Stage-4 auto dispatcher selected Stage-3 32-lane "
                 f"cooperative_dual_tree for deeply unbalanced non-2:1 tree "
                 f"(max_level_jump={max_jump} >= 2)"
+            )
+        else:
+            resolved = "dual_tree"
+            reason = (
+                f"deeply unbalanced non-2:1 tree (max_level_jump={max_jump} >= 2) "
+                f"without DeviceTree particle storage; selected list-only dual_tree"
             )
     else:
         # Cost-model-driven auto selection across implicit_morton, dual_tree,

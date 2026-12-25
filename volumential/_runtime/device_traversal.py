@@ -141,6 +141,19 @@ def detect_device_primitives() -> dict[str, bool]:
     }
 
 
+def _reject_out_of_order_queue(queue: Any) -> None:
+    """Raise ``ValueError`` if *queue* enables out-of-order OpenCL execution."""
+    try:
+        import pyopencl as cl
+    except ImportError:
+        return
+    props = getattr(queue, "properties", 0)
+    if props & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE:
+        raise ValueError(
+            "backend='opencl' requires an in-order OpenCL command queue"
+        )
+
+
 def resolve_device_backend(
     backend: DeviceBackend = "auto",
     *,
@@ -155,6 +168,7 @@ def resolve_device_backend(
     if backend == "opencl":
         if queue is None:
             raise ValueError("backend='opencl' requires a PyOpenCL CommandQueue")
+        _reject_out_of_order_queue(queue)
         return "opencl"
     if backend == "loopty-c":
         if not native_c_available():
@@ -165,6 +179,7 @@ def resolve_device_backend(
     if backend == "numpy":
         return "numpy"
     if queue is not None:
+        _reject_out_of_order_queue(queue)
         return "opencl"
     return "loopty-c" if native_c_available() else "numpy"
 
@@ -1074,18 +1089,20 @@ def coop_ballot_mac_step_kernel(
     out_n_far: Arr[Fin[n_leaves_d], np.int32],
     out_p2p: Arr[Fin[n_leaves_d], Fin[n_batch_d], np.int32],
     out_n_p2p: Arr[Fin[n_leaves_d], np.int32],
+    out_overflow: Arr[Fin[n_leaves_d], np.int32],
     inv_theta: np.float64,
     lanes: Nat,
 ):
     """Execute one 32-lane cooperative MAC test & portable ``__local`` ballot step.
 
     One 32-lane cooperative group processes each target leaf ``g``. Up to 32
-    candidate source boxes are popped from the bounded ``< 1 KiB`` stack,
-    classified in parallel via the multipole acceptance criterion (MAC),
-    compacted via a portable 32-lane ``__local`` ballot prefix-sum into
-    ``out_far`` (M2P) and ``out_p2p`` (direct P2P), and non-leaf unaccepted
-    sources push their children onto ``stk_out`` strictly respecting
-    ``stack_cap_d`` (switching to DFS pop-1 whenever ``top > stack_cap_d - 32``).
+    candidate source boxes are popped from the bounded stack, classified in
+    parallel via the multipole acceptance criterion (MAC), compacted via a
+    portable 32-lane ``__local`` ballot prefix-sum into ``out_far`` (M2P) and
+    ``out_p2p`` (direct P2P), and non-leaf unaccepted sources push their
+    children onto ``stk_out`` (switching to DFS pop-1 whenever
+    ``top > stack_cap_d - 64`` and flagging ``out_overflow[g] = 1`` if a
+    degenerate tree ever requires more than ``stack_cap_d`` slots).
     """
     cand_p = scratch((target_leaves.dom, Fin[lanes]), dtype=np.int32)
     cand = scratch((target_leaves.dom, Fin[lanes]), dtype=np.int32)
@@ -1096,8 +1113,8 @@ def coop_ballot_mac_step_kernel(
     for g in target_leaves.dom:
         t = target_leaves[g]
         tp = top_in[g]
-        # Switch to DFS pop-1 near stack_cap_d so stack top never overflows.
-        pop_cap = lm.where(tp > stack_cap_d - 32, 1, lm.where(tp > 4, 4, tp))
+        # Switch to strict DFS pop-1 with 64 slots of headroom before stack_cap_d.
+        pop_cap = lm.where(tp > stack_cap_d - 64, 1, lm.where(tp > 4, 4, tp))
         bt = lm.where(tp > pop_cap, tp - pop_cap, 0)
         rt = box_radii[t]
         # 32 lanes pop up to pop_cap * n_ch_d (<= 32) candidate boxes in parallel!
@@ -1215,6 +1232,9 @@ def coop_ballot_mac_step_kernel(
                     lm.where(cls[g, j5] == 3, 1, 0) for j5 in Fin[lanes]
                 )
                 nxt_tp = bt + n_push_tot
+                out_overflow[g] = lm.where(
+                    (tp > 0) & (nxt_tp > stack_cap_d), 1, 0
+                )
                 top_out[g] = lm.where(
                     tp > 0, lm.where(nxt_tp < stack_cap_d, nxt_tp, stack_cap_d), 0
                 )
@@ -2232,12 +2252,20 @@ def device_radix_sort_pairs(
     queue: Any | None = None,
     transform: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Stable multi-pass 8-bit parallel radix sort of ``(int64, int32)`` pairs."""
+    """Stable 8-bit parallel radix sort of non-negative ``(int64, int32)`` pairs.
+
+    Keys must be non-negative ``int64`` integers (such as 64-bit Morton codes);
+    negative keys raise ``ValueError`` so all backends share one exact order.
+    """
     k = np.ascontiguousarray(keys, dtype=np.int64)
     v = np.ascontiguousarray(values, dtype=np.int32)
     if k.shape[0] != v.shape[0]:
         raise ValueError(
             f"keys and values length mismatch: {k.shape[0]} vs {v.shape[0]}"
+        )
+    if k.size > 0 and int(k.min()) < 0:
+        raise ValueError(
+            "device_radix_sort_pairs requires non-negative int64 keys"
         )
     if k.shape[0] <= 1:
         return k.copy(), v.copy()
@@ -2340,19 +2368,31 @@ def _compute_bounding_box(
         return np.ascontiguousarray(orig), ext
     pmin = pts.min(axis=0)
     pmax = pts.max(axis=0)
+    if origin is not None:
+        orig = np.ascontiguousarray(
+            np.asarray(origin, dtype=np.float64).reshape(dim)
+        )
+        if np.any(pmin < orig):
+            raise ValueError(
+                f"Supplied origin={orig.tolist()} does not enclose minimum "
+                f"point coordinates {pmin.tolist()}"
+            )
+        span = float(np.max(pmax - orig))
+        if span <= 0.0:
+            span = 1.0
+        ext = float(span * (1.0 + 1e-6))
+        return orig, ext
     span = float(np.max(pmax - pmin))
     if span <= 0.0:
         span = 1.0
     pad = 1e-6 * span
-    orig = (
-        np.ascontiguousarray(pmin - pad, dtype=np.float64)
-        if origin is None
-        else np.ascontiguousarray(
-            np.asarray(origin, dtype=np.float64).reshape(dim)
-        )
-    )
-    ext = float(span + 2.0 * pad) if extent is None else float(extent)
-    return orig, ext
+    orig = np.ascontiguousarray(pmin - pad, dtype=np.float64)
+    if extent is not None:
+        ext = float(extent)
+        if ext <= 0.0:
+            raise ValueError(f"extent must be > 0, got {extent!r}")
+        return orig, ext
+    return orig, float(span + 2.0 * pad)
 
 
 def _normalize_points(points: np.ndarray, dim: int) -> np.ndarray:
@@ -2864,7 +2904,13 @@ class DeviceTreeBuilder:
         keep_karras: bool,
         timings: dict[str, float],
     ) -> DeviceTree:
-        """Execute all 4 Stage-1 sub-stages 100% on OpenCL device buffers."""
+        """Execute all 4 Stage-1 compute sub-stages on OpenCL device buffers.
+
+        All Morton encoding, radix sorting, Karras radix-tree construction, and
+        octree compaction kernels run on device buffers; two compact metadata
+        arrays (``levels`` boundaries and ``children`` leaf masks) are synced to
+        host before returning host-accessible NumPy views in :class:`DeviceTree`.
+        """
         import pyopencl.array as cla
 
         q = self.queue
@@ -3343,11 +3389,14 @@ def build_device_tree(
     max_level: int | None = None,
     keep_karras: bool = False,
 ) -> DeviceTree:
-    """Build a 100% device-resident FMM quadtree or octree from *points*.
+    """Build an FMM quadtree or octree from *points* using device compute kernels.
 
     Executes 64-bit Morton encoding, multi-pass 8-bit parallel radix sort,
     Karras (2012) parallel binary radix tree construction, and level-Morton
-    octree compaction on Native-C AVX-512 OpenMP or OpenCL GPU/CPU.
+    octree compaction on Native-C AVX-512 OpenMP or OpenCL GPU/CPU. On OpenCL
+    devices, all compute kernels operate on device buffers with lightweight
+    host metadata syncs for level boundaries and returns host-accessible arrays
+    in :class:`DeviceTree`.
     """
     builder = DeviceTreeBuilder(backend=backend, queue=queue, transform=transform)
     return builder.build(
@@ -3404,6 +3453,14 @@ def _extract_tree_arrays(
     for ax in range(tree.dim):
         child_oct |= ((coords[:, ax] & 1).astype(np.int32)) << ax
     child_oct[tree.box_levels == 0] = 0
+    # Canonicalize child slots to bit ``a`` = axis ``a`` parity so external
+    # trees (e.g. boxtree.Tree) match _colleague_lut bit-for-bit.
+    children = np.zeros((1 << tree.dim, tree.n_boxes), dtype=np.int32)
+    nr = np.flatnonzero(tree.box_levels > 0)
+    if nr.size > 0:
+        children[child_oct[nr], tree.parent_box_ids[nr]] = nr.astype(
+            np.int32, copy=False
+        )
     return (
         tree.dim,
         tree.n_boxes,
@@ -3411,11 +3468,14 @@ def _extract_tree_arrays(
         tree.box_levels,
         tree.level_start_box_nrs,
         tree.parent_box_ids,
-        tree.child_box_ids,
+        children,
         child_oct,
         tree.is_leaf_mask,
         tree.leaf_box_ids,
     )
+
+
+_USE_TABLE_QUEUE: Any = object()
 
 
 @dataclass
@@ -3476,13 +3536,37 @@ class ColleagueTable:
         self._dev_cache[cid] = bufs
         return bufs
 
+    def _resolve_query_backend(
+        self,
+        backend: DeviceBackend | None,
+        queue: Any,
+    ) -> tuple[ResolvedDeviceBackend, Any | None]:
+        """Resolve ``(backend, queue)``, preserving explicit ``queue=None``."""
+        if queue is _USE_TABLE_QUEUE:
+            active_q = self.queue
+            req_backend: DeviceBackend = (
+                self.backend if backend is None else backend
+            )
+        elif queue is None:
+            active_q = None
+            if backend is not None:
+                req_backend = backend
+            elif self.backend == "opencl":
+                req_backend = "loopty-c" if native_c_available() else "numpy"
+            else:
+                req_backend = self.backend
+        else:
+            active_q = queue
+            req_backend = "opencl" if backend is None else backend
+        return resolve_device_backend(req_backend, queue=active_q), active_q
+
     def query_list1_case(
         self,
         case_id: int,
         leaf_ids: np.ndarray | None = None,
         *,
         backend: DeviceBackend | None = None,
-        queue: Any | None = None,
+        queue: Any = _USE_TABLE_QUEUE,
     ) -> CaseInteractionPairs:
         """Return dense contiguous ``(tbox, sbox)`` pairs for one 2:1 List-1 case."""
         specs = list1_case_specs_for_dim(self.dim)
@@ -3509,10 +3593,7 @@ class ColleagueTable:
         fine_col = int(finer_arr[case_id, 0])
         fine_oct = int(finer_arr[case_id, 1])
 
-        active_q = self.queue if queue is None else queue
-        eff_backend = resolve_device_backend(
-            self.backend if backend is None else backend, queue=active_q
-        )
+        eff_backend, active_q = self._resolve_query_backend(backend, queue)
 
         if eff_backend == "opencl":
             import pyopencl.array as cla
@@ -3618,7 +3699,7 @@ class ColleagueTable:
         skip_empty: bool = False,
         leaf_ids: np.ndarray | None = None,
         backend: DeviceBackend | None = None,
-        queue: Any | None = None,
+        queue: Any = _USE_TABLE_QUEUE,
     ) -> Iterator[CaseInteractionPairs]:
         """Yield zero-CSR List-1 ``CaseInteractionPairs`` from ``colleagues``."""
         specs = list1_case_specs_for_dim(self.dim)
@@ -3652,7 +3733,7 @@ class ColleagueTable:
         *,
         leaf_ids: np.ndarray | None = None,
         backend: DeviceBackend | None = None,
-        queue: Any | None = None,
+        queue: Any = _USE_TABLE_QUEUE,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all 2:1 List-1 near-field pairs directly from ``colleagues``."""
         l_ids = (
@@ -3693,7 +3774,7 @@ class ColleagueTable:
         query_boxes: np.ndarray | None = None,
         *,
         backend: DeviceBackend | None = None,
-        queue: Any | None = None,
+        queue: Any = _USE_TABLE_QUEUE,
     ) -> np.ndarray:
         """Return dense ``(n_query, 6^d - 3^d)`` List-2 box IDs (``-1`` absent)."""
         qb = (
@@ -3706,10 +3787,7 @@ class ColleagueTable:
         if n_q == 0:
             return np.empty((0, n_slots), dtype=np.int32)
         pcol_l2, coct_l2 = _colleague_list2_lut(self.dim)
-        active_q = self.queue if queue is None else queue
-        eff_backend = resolve_device_backend(
-            self.backend if backend is None else backend, queue=active_q
-        )
+        eff_backend, active_q = self._resolve_query_backend(backend, queue)
         if eff_backend == "opencl":
             import pyopencl.array as cla
 
@@ -3768,7 +3846,7 @@ class ColleagueTable:
         query_boxes: np.ndarray | None = None,
         *,
         backend: DeviceBackend | None = None,
-        queue: Any | None = None,
+        queue: Any = _USE_TABLE_QUEUE,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all same-level List-2 cousin pairs directly from ``colleagues``."""
         qb = (
@@ -4405,6 +4483,7 @@ class DeviceCooperativeDualTree:
                 tot_far,
                 tot_p2p,
                 peak_stk,
+                used_stack_cap,
             ) = self._eval_opencl(
                 t_leaves, q_sorted, mp_a, mp_b, hw, max_waves
             )
@@ -4415,6 +4494,7 @@ class DeviceCooperativeDualTree:
                 tot_far,
                 tot_p2p,
                 peak_stk,
+                used_stack_cap,
             ) = self._eval_native_c(
                 t_leaves, q_sorted, mp_a, mp_b, hw, max_waves
             )
@@ -4425,6 +4505,7 @@ class DeviceCooperativeDualTree:
                 tot_far,
                 tot_p2p,
                 peak_stk,
+                used_stack_cap,
             ) = self._eval_numpy(t_leaves, q_sorted, mp_a, mp_b, hw, max_waves)
         timings["cooperative_fused_walk"] = time.perf_counter() - t0
 
@@ -4436,8 +4517,8 @@ class DeviceCooperativeDualTree:
             total_far_interactions=tot_far,
             total_p2p_interactions=tot_p2p,
             peak_stack_depth=peak_stk,
-            stack_capacity=_COOP_STACK_CAP,
-            stack_bytes_per_group=_COOP_STACK_CAP * 4,
+            stack_capacity=used_stack_cap,
+            stack_bytes_per_group=used_stack_cap * 4,
             order=self.order,
             theta=self.theta,
             backend=resolved,
@@ -4452,13 +4533,14 @@ class DeviceCooperativeDualTree:
         mp_b: np.ndarray,
         hw: np.ndarray,
         max_waves: int,
-    ) -> tuple[np.ndarray, int, int, int, int]:
+    ) -> tuple[np.ndarray, int, int, int, int, int]:
         """Run 32-lane cooperative fused walk on Native-C AVX-512 OpenMP."""
         tree = self.tree
         pot = np.zeros(tree.n_particles, dtype=np.float64)
         n_tot_leaves = int(t_leaves.shape[0])
+        init_stack_cap = max(_COOP_STACK_CAP, 7 * tree.n_levels + 64)
         if n_tot_leaves == 0:
-            return pot, 0, 0, 0, 0
+            return pot, 0, 0, 0, 0, init_stack_cap
 
         px = np.ascontiguousarray(tree.sorted_points[:, 0], dtype=np.float64)
         py = np.ascontiguousarray(tree.sorted_points[:, 1], dtype=np.float64)
@@ -4476,166 +4558,199 @@ class DeviceCooperativeDualTree:
         tot_far = 0
         tot_p2p = 0
         peak_stk = 1
+        used_stack_cap = init_stack_cap
+
+        def _build_pt_map(
+            leaves_arr: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            l_st = tree.box_starts[leaves_arr]
+            l_en = tree.box_ends[leaves_arr]
+            cnts = (l_en - l_st).astype(np.int64)
+            tot = int(cnts.sum())
+            if tot == 0:
+                e = np.empty(0, dtype=np.int32)
+                return e, e
+            cum = np.cumsum(cnts)
+            offs = np.arange(tot, dtype=np.int64) - np.repeat(cum - cnts, cnts)
+            t_pts = (np.repeat(l_st, cnts) + offs).astype(np.int32)
+            t_slots = np.repeat(
+                np.arange(leaves_arr.shape[0], dtype=np.int32), cnts
+            )
+            return np.ascontiguousarray(t_pts), np.ascontiguousarray(t_slots)
 
         # Process target leaves in cache-resident batches of _C_WALK_LEAF_BATCH
         # so every scratch buffer stays strictly inside L1/L2 cache with 0 VLAs.
         st_cols = 14 if self.dim == 3 else 6
         for b0 in range(0, n_tot_leaves, _C_WALK_LEAF_BATCH):
-            batch_leaves = np.ascontiguousarray(
+            orig_batch_leaves = np.ascontiguousarray(
                 t_leaves[b0 : b0 + _C_WALK_LEAF_BATCH], dtype=np.int32
             )
-            nb = int(batch_leaves.shape[0])
-            stk_a = np.full((nb, _COOP_STACK_CAP), -1, dtype=np.int32)
-            stk_b = np.full((nb, _COOP_STACK_CAP), -1, dtype=np.int32)
-            stk_a[:, 0] = 0
-            top_a = np.ones(nb, dtype=np.int32)
-            top_b = np.zeros(nb, dtype=np.int32)
-            out_far = np.full((nb, 32), -1, dtype=np.int32)
-            out_n_far = np.zeros(nb, dtype=np.int32)
-            out_p2p = np.full((nb, 32), -1, dtype=np.int32)
-            out_n_p2p = np.zeros(nb, dtype=np.int32)
+            orig_batch_pts, _ = _build_pt_map(orig_batch_leaves)
+            batch_stack_cap = init_stack_cap
 
-            def _build_pt_map(
-                leaves_arr: np.ndarray,
-            ) -> tuple[np.ndarray, np.ndarray]:
-                l_st = tree.box_starts[leaves_arr]
-                l_en = tree.box_ends[leaves_arr]
-                cnts = (l_en - l_st).astype(np.int64)
-                tot = int(cnts.sum())
-                if tot == 0:
-                    e = np.empty(0, dtype=np.int32)
-                    return e, e
-                cum = np.cumsum(cnts)
-                offs = np.arange(tot, dtype=np.int64) - np.repeat(cum - cnts, cnts)
-                t_pts = (np.repeat(l_st, cnts) + offs).astype(np.int32)
-                t_slots = np.repeat(
-                    np.arange(leaves_arr.shape[0], dtype=np.int32), cnts
+            while True:
+                batch_leaves = orig_batch_leaves
+                nb = int(batch_leaves.shape[0])
+                stk_a = np.full((nb, batch_stack_cap), -1, dtype=np.int32)
+                stk_b = np.full((nb, batch_stack_cap), -1, dtype=np.int32)
+                stk_a[:, 0] = 0
+                top_a = np.ones(nb, dtype=np.int32)
+                top_b = np.zeros(nb, dtype=np.int32)
+                out_far = np.full((nb, 32), -1, dtype=np.int32)
+                out_n_far = np.zeros(nb, dtype=np.int32)
+                out_p2p = np.full((nb, 32), -1, dtype=np.int32)
+                out_n_p2p = np.zeros(nb, dtype=np.int32)
+                out_overflow = np.zeros(nb, dtype=np.int32)
+                batch_pts, batch_pt_slots = _build_pt_map(batch_leaves)
+                work_st = np.empty(
+                    (max(1, batch_pts.shape[0]), st_cols), dtype=np.float64
                 )
-                return np.ascontiguousarray(t_pts), np.ascontiguousarray(t_slots)
 
-            batch_pts, batch_pt_slots = _build_pt_map(batch_leaves)
-            work_st = np.empty(
-                (max(1, batch_pts.shape[0]), st_cols), dtype=np.float64
-            )
+                waves = 0
+                batch_far = 0
+                batch_p2p = 0
+                batch_peak = 1
+                overflowed = False
+                while waves < max_waves:
+                    active = np.flatnonzero(top_a > 0)
+                    if active.size == 0:
+                        break
+                    if active.size < nb:
+                        batch_leaves = np.ascontiguousarray(batch_leaves[active])
+                        stk_a = np.ascontiguousarray(stk_a[active])
+                        stk_b = np.empty_like(stk_a)
+                        top_a = np.ascontiguousarray(top_a[active])
+                        top_b = np.empty_like(top_a)
+                        nb = int(active.size)
+                        out_far = np.empty((nb, 32), dtype=np.int32)
+                        out_n_far = np.empty(nb, dtype=np.int32)
+                        out_p2p = np.empty((nb, 32), dtype=np.int32)
+                        out_n_p2p = np.empty(nb, dtype=np.int32)
+                        out_overflow = np.empty(nb, dtype=np.int32)
+                        batch_pts, batch_pt_slots = _build_pt_map(batch_leaves)
+                        work_st = np.empty(
+                            (max(1, batch_pts.shape[0]), st_cols), dtype=np.float64
+                        )
 
-            waves = 0
-            while waves < max_waves:
-                active = np.flatnonzero(top_a > 0)
-                if active.size == 0:
-                    break
-                if active.size < nb:
-                    batch_leaves = np.ascontiguousarray(batch_leaves[active])
-                    stk_a = np.ascontiguousarray(stk_a[active])
-                    stk_b = np.empty_like(stk_a)
-                    top_a = np.ascontiguousarray(top_a[active])
-                    top_b = np.empty_like(top_a)
-                    nb = int(active.size)
-                    out_far = np.empty((nb, 32), dtype=np.int32)
-                    out_n_far = np.empty(nb, dtype=np.int32)
-                    out_p2p = np.empty((nb, 32), dtype=np.int32)
-                    out_n_p2p = np.empty(nb, dtype=np.int32)
-                    batch_pts, batch_pt_slots = _build_pt_map(batch_leaves)
-                    work_st = np.empty(
-                        (max(1, batch_pts.shape[0]), st_cols), dtype=np.float64
+                    fn_step(
+                        target_leaves=batch_leaves,
+                        box_centers=tree.centers,
+                        box_radii=self.box_radii,
+                        packed_children=self.packed_children,
+                        child_counts=self.child_counts,
+                        stk_in=stk_a,
+                        top_in=top_a,
+                        stk_out=stk_b,
+                        top_out=top_b,
+                        out_far=out_far,
+                        out_n_far=out_n_far,
+                        out_p2p=out_p2p,
+                        out_n_p2p=out_n_p2p,
+                        out_overflow=out_overflow,
+                        inv_theta=inv_theta,
+                        lanes=_COOP_LANES,
                     )
+                    if np.any(out_overflow > 0):
+                        overflowed = True
+                        break
+                    n_far_wave = int(out_n_far.sum())
+                    n_p2p_wave = int(out_n_p2p.sum())
+                    batch_far += n_far_wave
+                    batch_p2p += n_p2p_wave
+                    cur_peak = int(top_b.max()) if nb > 0 else 0
+                    batch_peak = max(batch_peak, cur_peak)
 
-                fn_step(
-                    target_leaves=batch_leaves,
-                    box_centers=tree.centers,
-                    box_radii=self.box_radii,
-                    packed_children=self.packed_children,
-                    child_counts=self.child_counts,
-                    stk_in=stk_a,
-                    top_in=top_a,
-                    stk_out=stk_b,
-                    top_out=top_b,
-                    out_far=out_far,
-                    out_n_far=out_n_far,
-                    out_p2p=out_p2p,
-                    out_n_p2p=out_n_p2p,
-                    inv_theta=inv_theta,
-                    lanes=_COOP_LANES,
-                )
-                n_far_wave = int(out_n_far.sum())
-                n_p2p_wave = int(out_n_p2p.sum())
-                tot_far += n_far_wave
-                tot_p2p += n_p2p_wave
-                cur_peak = int(top_b.max()) if nb > 0 else 0
-                peak_stk = max(peak_stk, cur_peak)
+                    if n_p2p_wave > 0 and batch_pts.size > 0:
+                        if self.dim == 3:
+                            assert pz is not None
+                            fn_p2p(
+                                target_pts=batch_pts,
+                                pt_leaf_slot=batch_pt_slots,
+                                p2p_boxes=out_p2p,
+                                n_p2p=out_n_p2p,
+                                box_starts=tree.box_starts,
+                                box_ends=tree.box_ends,
+                                pts_x=px,
+                                pts_y=py,
+                                pts_z=pz,
+                                charges=q_sorted,
+                                pot=pot,
+                                max_ppl=self.max_leaf_particles,
+                            )
+                        else:
+                            fn_p2p(
+                                target_pts=batch_pts,
+                                pt_leaf_slot=batch_pt_slots,
+                                p2p_boxes=out_p2p,
+                                n_p2p=out_n_p2p,
+                                box_starts=tree.box_starts,
+                                box_ends=tree.box_ends,
+                                pts_x=px,
+                                pts_y=py,
+                                charges=q_sorted,
+                                pot=pot,
+                                max_ppl=self.max_leaf_particles,
+                            )
+                    if n_far_wave > 0 and batch_pts.size > 0:
+                        if self.dim == 3:
+                            assert pz is not None
+                            fn_m2p(
+                                target_pts=batch_pts,
+                                pt_leaf_slot=batch_pt_slots,
+                                far_boxes=out_far,
+                                n_far=out_n_far,
+                                box_centers=tree.centers,
+                                box_half_widths=hw,
+                                mp_c=mp_a,
+                                mp_s=mp_b,
+                                pts_x=px,
+                                pts_y=py,
+                                pts_z=pz,
+                                work_st=work_st[: batch_pts.shape[0]],
+                                pot=pot,
+                                order_p=self.order,
+                            )
+                        else:
+                            fn_m2p(
+                                target_pts=batch_pts,
+                                pt_leaf_slot=batch_pt_slots,
+                                far_boxes=out_far,
+                                n_far=out_n_far,
+                                box_centers=tree.centers,
+                                box_half_widths=hw,
+                                mp_re=mp_a,
+                                mp_im=mp_b,
+                                pts_x=px,
+                                pts_y=py,
+                                work_st=work_st[: batch_pts.shape[0]],
+                                pot=pot,
+                                order_p=self.order,
+                            )
 
-                if n_p2p_wave > 0 and batch_pts.size > 0:
-                    if self.dim == 3:
-                        assert pz is not None
-                        fn_p2p(
-                            target_pts=batch_pts,
-                            pt_leaf_slot=batch_pt_slots,
-                            p2p_boxes=out_p2p,
-                            n_p2p=out_n_p2p,
-                            box_starts=tree.box_starts,
-                            box_ends=tree.box_ends,
-                            pts_x=px,
-                            pts_y=py,
-                            pts_z=pz,
-                            charges=q_sorted,
-                            pot=pot,
-                            max_ppl=self.max_leaf_particles,
-                        )
-                    else:
-                        fn_p2p(
-                            target_pts=batch_pts,
-                            pt_leaf_slot=batch_pt_slots,
-                            p2p_boxes=out_p2p,
-                            n_p2p=out_n_p2p,
-                            box_starts=tree.box_starts,
-                            box_ends=tree.box_ends,
-                            pts_x=px,
-                            pts_y=py,
-                            charges=q_sorted,
-                            pot=pot,
-                            max_ppl=self.max_leaf_particles,
-                        )
-                if n_far_wave > 0 and batch_pts.size > 0:
-                    if self.dim == 3:
-                        assert pz is not None
-                        fn_m2p(
-                            target_pts=batch_pts,
-                            pt_leaf_slot=batch_pt_slots,
-                            far_boxes=out_far,
-                            n_far=out_n_far,
-                            box_centers=tree.centers,
-                            box_half_widths=hw,
-                            mp_c=mp_a,
-                            mp_s=mp_b,
-                            pts_x=px,
-                            pts_y=py,
-                            pts_z=pz,
-                            work_st=work_st[: batch_pts.shape[0]],
-                            pot=pot,
-                            order_p=self.order,
-                        )
-                    else:
-                        fn_m2p(
-                            target_pts=batch_pts,
-                            pt_leaf_slot=batch_pt_slots,
-                            far_boxes=out_far,
-                            n_far=out_n_far,
-                            box_centers=tree.centers,
-                            box_half_widths=hw,
-                            mp_re=mp_a,
-                            mp_im=mp_b,
-                            pts_x=px,
-                            pts_y=py,
-                            work_st=work_st[: batch_pts.shape[0]],
-                            pot=pot,
-                            order_p=self.order,
-                        )
+                    stk_a, stk_b = stk_b, stk_a
+                    top_a, top_b = top_b, top_a
+                    waves += 1
 
-                stk_a, stk_b = stk_b, stk_a
-                top_a, top_b = top_b, top_a
-                waves += 1
-            max_waves_seen = max(max_waves_seen, waves)
+                if overflowed:
+                    if orig_batch_pts.size > 0:
+                        pot[orig_batch_pts] = 0.0
+                    batch_stack_cap *= 2
+                    continue
+                if np.any(top_a > 0):
+                    n_rem = int(np.count_nonzero(top_a > 0))
+                    raise RuntimeError(
+                        f"Cooperative dual-tree walk did not finish within "
+                        f"max_waves={max_waves} ({n_rem} target leaves still "
+                        f"have pending source boxes)"
+                    )
+                tot_far += batch_far
+                tot_p2p += batch_p2p
+                peak_stk = max(peak_stk, batch_peak)
+                max_waves_seen = max(max_waves_seen, waves)
+                used_stack_cap = max(used_stack_cap, batch_stack_cap)
+                break
 
-        return pot, max_waves_seen, tot_far, tot_p2p, peak_stk
+        return pot, max_waves_seen, tot_far, tot_p2p, peak_stk, used_stack_cap
 
     def _eval_opencl(
         self,
@@ -4645,16 +4760,24 @@ class DeviceCooperativeDualTree:
         mp_b: np.ndarray,
         hw: np.ndarray,
         max_waves: int,
-    ) -> tuple[np.ndarray, int, int, int, int]:
-        """Run 32-lane cooperative fused walk 100% on OpenCL GPU/CPU."""
+    ) -> tuple[np.ndarray, int, int, int, int, int]:
+        """Run 32-lane cooperative fused walk on OpenCL GPU/CPU."""
         import pyopencl.array as cla
 
         q = self.queue
         assert q is not None
         tree = self.tree
         nb = int(t_leaves.shape[0])
+        init_stack_cap = max(_COOP_STACK_CAP, 7 * tree.n_levels + 64)
         if nb == 0:
-            return np.zeros(tree.n_particles, dtype=np.float64), 0, 0, 0, 0
+            return (
+                np.zeros(tree.n_particles, dtype=np.float64),
+                0,
+                0,
+                0,
+                0,
+                init_stack_cap,
+            )
 
         kind, _ = resolve_transform_kind(q, self.transform)
         centers_dev = to_device(q, tree.centers)
@@ -4681,7 +4804,6 @@ class DeviceCooperativeDualTree:
         hw_dev = to_device(q, hw)
         mp_a_dev = to_device(q, mp_a)
         mp_b_dev = to_device(q, mp_b)
-        pot_dev = cla.zeros(q, (tree.n_particles,), dtype=np.float64)
         tl_dev = to_device(q, t_leaves)
 
         l_st = tree.box_starts[t_leaves]
@@ -4689,7 +4811,14 @@ class DeviceCooperativeDualTree:
         cnts = (l_en - l_st).astype(np.int64)
         tot_tpts = int(cnts.sum())
         if tot_tpts == 0:
-            return np.zeros(tree.n_particles, dtype=np.float64), 0, 0, 0, 0
+            return (
+                np.zeros(tree.n_particles, dtype=np.float64),
+                0,
+                0,
+                0,
+                0,
+                init_stack_cap,
+            )
         cum = np.cumsum(cnts)
         offs = np.arange(tot_tpts, dtype=np.int64) - np.repeat(cum - cnts, cnts)
         t_pts_h = np.ascontiguousarray(
@@ -4703,16 +4832,11 @@ class DeviceCooperativeDualTree:
         st_cols = 14 if self.dim == 3 else 6
         work_st_dev = cla.empty(q, (tot_tpts, st_cols), dtype=np.float64)
 
-        stk_host = np.full((nb, _COOP_STACK_CAP), -1, dtype=np.int32)
-        stk_host[:, 0] = 0
-        stk_a = to_device(q, stk_host)
-        stk_b = cla.empty(q, (nb, _COOP_STACK_CAP), dtype=np.int32)
-        top_a = to_device(q, np.ones(nb, dtype=np.int32))
-        top_b = cla.empty(q, (nb,), dtype=np.int32)
         out_far = cla.empty(q, (nb, 32), dtype=np.int32)
         out_n_far = cla.empty(q, (nb,), dtype=np.int32)
         out_p2p = cla.empty(q, (nb, 32), dtype=np.int32)
         out_n_p2p = cla.empty(q, (nb,), dtype=np.int32)
+        out_overflow = cla.empty(q, (nb,), dtype=np.int32)
 
         sched_step = _coop_ballot_step_ocl(kind)
         sched_p2p = select_1d_schedule(
@@ -4727,134 +4851,164 @@ class DeviceCooperativeDualTree:
         )
         inv_theta = 1.0 / self.theta
 
-        waves = 0
-        tot_far = 0
-        tot_p2p = 0
-        peak_stk = 1
-        while waves < max_waves:
-            _launch_ocl_schedule(
-                sched_step,
-                q,
-                n_groups=int(tl_dev.shape[0]),
-                target_leaves=tl_dev,
-                box_centers=centers_dev,
-                box_radii=radii_dev,
-                packed_children=pchild_dev,
-                child_counts=ccnt_dev,
-                stk_in=stk_a,
-                top_in=top_a,
-                stk_out=stk_b,
-                top_out=top_b,
-                out_far=out_far,
-                out_n_far=out_n_far,
-                out_p2p=out_p2p,
-                out_n_p2p=out_n_p2p,
-                inv_theta=inv_theta,
-                lanes=_COOP_LANES,
+        cur_stack_cap = init_stack_cap
+        while True:
+            pot_dev = cla.zeros(q, (tree.n_particles,), dtype=np.float64)
+            stk_host = np.full((nb, cur_stack_cap), -1, dtype=np.int32)
+            stk_host[:, 0] = 0
+            stk_a = to_device(q, stk_host)
+            stk_b = cla.empty(q, (nb, cur_stack_cap), dtype=np.int32)
+            top_a = to_device(q, np.ones(nb, dtype=np.int32))
+            top_b = cla.empty(q, (nb,), dtype=np.int32)
+
+            waves = 0
+            tot_far = 0
+            tot_p2p = 0
+            peak_stk = 1
+            cur_peak = 1
+            overflowed = False
+            while waves < max_waves:
+                _launch_ocl_schedule(
+                    sched_step,
+                    q,
+                    n_groups=int(tl_dev.shape[0]),
+                    target_leaves=tl_dev,
+                    box_centers=centers_dev,
+                    box_radii=radii_dev,
+                    packed_children=pchild_dev,
+                    child_counts=ccnt_dev,
+                    stk_in=stk_a,
+                    top_in=top_a,
+                    stk_out=stk_b,
+                    top_out=top_b,
+                    out_far=out_far,
+                    out_n_far=out_n_far,
+                    out_p2p=out_p2p,
+                    out_n_p2p=out_n_p2p,
+                    out_overflow=out_overflow,
+                    inv_theta=inv_theta,
+                    lanes=_COOP_LANES,
+                )
+                ovf_h = to_host(q, out_overflow)
+                if int(ovf_h.max()) > 0:
+                    overflowed = True
+                    break
+                nf_h = to_host(q, out_n_far)
+                np_h = to_host(q, out_n_p2p)
+                tp_h = to_host(q, top_b)
+                n_far_w = int(nf_h.sum())
+                n_p2p_w = int(np_h.sum())
+                tot_far += n_far_w
+                tot_p2p += n_p2p_w
+                cur_peak = int(tp_h.max())
+                peak_stk = max(peak_stk, cur_peak)
+
+                n_tpts = int(t_pts_dev.shape[0])
+                if n_p2p_w > 0:
+                    if self.dim == 3:
+                        assert pz_dev is not None
+                        _launch_ocl_schedule(
+                            sched_p2p,
+                            q,
+                            n_items=n_tpts,
+                            target_pts=t_pts_dev,
+                            pt_leaf_slot=t_slots_dev,
+                            p2p_boxes=out_p2p,
+                            n_p2p=out_n_p2p,
+                            box_starts=starts_dev,
+                            box_ends=ends_dev,
+                            pts_x=px_dev,
+                            pts_y=py_dev,
+                            pts_z=pz_dev,
+                            charges=chg_dev,
+                            pot=pot_dev,
+                            max_ppl=self.max_leaf_particles,
+                        )
+                    else:
+                        _launch_ocl_schedule(
+                            sched_p2p,
+                            q,
+                            n_items=n_tpts,
+                            target_pts=t_pts_dev,
+                            pt_leaf_slot=t_slots_dev,
+                            p2p_boxes=out_p2p,
+                            n_p2p=out_n_p2p,
+                            box_starts=starts_dev,
+                            box_ends=ends_dev,
+                            pts_x=px_dev,
+                            pts_y=py_dev,
+                            charges=chg_dev,
+                            pot=pot_dev,
+                            max_ppl=self.max_leaf_particles,
+                        )
+                if n_far_w > 0:
+                    if self.dim == 3:
+                        assert pz_dev is not None
+                        _launch_ocl_schedule(
+                            sched_m2p,
+                            q,
+                            n_items=n_tpts,
+                            target_pts=t_pts_dev,
+                            pt_leaf_slot=t_slots_dev,
+                            far_boxes=out_far,
+                            n_far=out_n_far,
+                            box_centers=centers_dev,
+                            box_half_widths=hw_dev,
+                            mp_c=mp_a_dev,
+                            mp_s=mp_b_dev,
+                            pts_x=px_dev,
+                            pts_y=py_dev,
+                            pts_z=pz_dev,
+                            work_st=work_st_dev,
+                            pot=pot_dev,
+                            order_p=self.order,
+                        )
+                    else:
+                        _launch_ocl_schedule(
+                            sched_m2p,
+                            q,
+                            n_items=n_tpts,
+                            target_pts=t_pts_dev,
+                            pt_leaf_slot=t_slots_dev,
+                            far_boxes=out_far,
+                            n_far=out_n_far,
+                            box_centers=centers_dev,
+                            box_half_widths=hw_dev,
+                            mp_re=mp_a_dev,
+                            mp_im=mp_b_dev,
+                            pts_x=px_dev,
+                            pts_y=py_dev,
+                            work_st=work_st_dev,
+                            pot=pot_dev,
+                            order_p=self.order,
+                        )
+
+                stk_a, stk_b = stk_b, stk_a
+                top_a, top_b = top_b, top_a
+                waves += 1
+                if cur_peak == 0:
+                    break
+
+            if overflowed:
+                cur_stack_cap *= 2
+                continue
+            if cur_peak > 0:
+                rem_top = to_host(q, top_a)
+                n_rem = int(np.count_nonzero(rem_top > 0))
+                raise RuntimeError(
+                    f"Cooperative dual-tree walk did not finish within "
+                    f"max_waves={max_waves} ({n_rem} target leaves still "
+                    f"have pending source boxes)"
+                )
+            q.finish()
+            return (
+                to_host(q, pot_dev).astype(np.float64, copy=False),
+                waves,
+                tot_far,
+                tot_p2p,
+                peak_stk,
+                cur_stack_cap,
             )
-            nf_h = to_host(q, out_n_far)
-            np_h = to_host(q, out_n_p2p)
-            tp_h = to_host(q, top_b)
-            n_far_w = int(nf_h.sum())
-            n_p2p_w = int(np_h.sum())
-            tot_far += n_far_w
-            tot_p2p += n_p2p_w
-            cur_peak = int(tp_h.max())
-            peak_stk = max(peak_stk, cur_peak)
-
-            n_tpts = int(t_pts_dev.shape[0])
-            if n_p2p_w > 0:
-                if self.dim == 3:
-                    assert pz_dev is not None
-                    _launch_ocl_schedule(
-                        sched_p2p,
-                        q,
-                        n_items=n_tpts,
-                        target_pts=t_pts_dev,
-                        pt_leaf_slot=t_slots_dev,
-                        p2p_boxes=out_p2p,
-                        n_p2p=out_n_p2p,
-                        box_starts=starts_dev,
-                        box_ends=ends_dev,
-                        pts_x=px_dev,
-                        pts_y=py_dev,
-                        pts_z=pz_dev,
-                        charges=chg_dev,
-                        pot=pot_dev,
-                        max_ppl=self.max_leaf_particles,
-                    )
-                else:
-                    _launch_ocl_schedule(
-                        sched_p2p,
-                        q,
-                        n_items=n_tpts,
-                        target_pts=t_pts_dev,
-                        pt_leaf_slot=t_slots_dev,
-                        p2p_boxes=out_p2p,
-                        n_p2p=out_n_p2p,
-                        box_starts=starts_dev,
-                        box_ends=ends_dev,
-                        pts_x=px_dev,
-                        pts_y=py_dev,
-                        charges=chg_dev,
-                        pot=pot_dev,
-                        max_ppl=self.max_leaf_particles,
-                    )
-            if n_far_w > 0:
-                if self.dim == 3:
-                    assert pz_dev is not None
-                    _launch_ocl_schedule(
-                        sched_m2p,
-                        q,
-                        n_items=n_tpts,
-                        target_pts=t_pts_dev,
-                        pt_leaf_slot=t_slots_dev,
-                        far_boxes=out_far,
-                        n_far=out_n_far,
-                        box_centers=centers_dev,
-                        box_half_widths=hw_dev,
-                        mp_c=mp_a_dev,
-                        mp_s=mp_b_dev,
-                        pts_x=px_dev,
-                        pts_y=py_dev,
-                        pts_z=pz_dev,
-                        work_st=work_st_dev,
-                        pot=pot_dev,
-                        order_p=self.order,
-                    )
-                else:
-                    _launch_ocl_schedule(
-                        sched_m2p,
-                        q,
-                        n_items=n_tpts,
-                        target_pts=t_pts_dev,
-                        pt_leaf_slot=t_slots_dev,
-                        far_boxes=out_far,
-                        n_far=out_n_far,
-                        box_centers=centers_dev,
-                        box_half_widths=hw_dev,
-                        mp_re=mp_a_dev,
-                        mp_im=mp_b_dev,
-                        pts_x=px_dev,
-                        pts_y=py_dev,
-                        work_st=work_st_dev,
-                        pot=pot_dev,
-                        order_p=self.order,
-                    )
-
-            stk_a, stk_b = stk_b, stk_a
-            top_a, top_b = top_b, top_a
-            waves += 1
-            if cur_peak == 0:
-                break
-        q.finish()
-        return (
-            to_host(q, pot_dev).astype(np.float64, copy=False),
-            waves,
-            tot_far,
-            tot_p2p,
-            peak_stk,
-        )
 
     def _eval_numpy(
         self,
@@ -4864,7 +5018,7 @@ class DeviceCooperativeDualTree:
         mp_b: np.ndarray,
         hw: np.ndarray,
         max_waves: int,
-    ) -> tuple[np.ndarray, int, int, int, int]:
+    ) -> tuple[np.ndarray, int, int, int, int, int]:
         """Pure-NumPy reference for the Stage-3 bounded-stack dual-tree walk."""
         tree = self.tree
         pot = np.zeros(tree.n_particles, dtype=np.float64)
@@ -4875,6 +5029,7 @@ class DeviceCooperativeDualTree:
         peak_stk = 1
         max_w = 0
         inv_2pi = -0.5 / math.pi
+        init_stack_cap = max(_COOP_STACK_CAP, 7 * tree.n_levels + 64)
 
         for t_raw in t_leaves.tolist():
             t = int(t_raw)
@@ -4890,7 +5045,7 @@ class DeviceCooperativeDualTree:
             waves = 0
             while stk and waves < max_waves:
                 peak_stk = max(peak_stk, len(stk))
-                pop_cap = 1 if len(stk) > _COOP_STACK_CAP - 32 else min(4, len(stk))
+                pop_cap = 1 if len(stk) > init_stack_cap - 64 else min(4, len(stk))
                 parents_pop = [stk.pop() for _ in range(pop_cap)]
                 for ps in reversed(parents_pop):
                     nc = int(self.child_counts[ps])
@@ -4949,10 +5104,23 @@ class DeviceCooperativeDualTree:
                         else:
                             stk.append(sb)
                 waves += 1
+            if stk:
+                raise RuntimeError(
+                    f"Cooperative dual-tree walk did not finish within "
+                    f"max_waves={max_waves} (target leaf {t} still has "
+                    f"{len(stk)} pending source boxes)"
+                )
             pot[t0:t1] = t_pot
             max_w = max(max_w, waves)
 
-        return pot, max_w, tot_far, tot_p2p, peak_stk
+        return (
+            pot,
+            max_w,
+            tot_far,
+            tot_p2p,
+            peak_stk,
+            max(init_stack_cap, peak_stk),
+        )
 
 
 def _eval_3d_m2p_np(
