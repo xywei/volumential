@@ -120,6 +120,9 @@ Module map
     volume-FMM bridge (:class:`~volumential.fmm.flatiron.FlatironFMMVolumeSolver`)
     using a single fused Loopy canonical-orbit List 1 correction pass, plus a
     standalone ``finufft`` periodic spectral convolution hook.
+  * :mod:`volumential.fmm.point_potential`: 3D Laplace volume potential at
+    arbitrary points
+    (:func:`~volumential.fmm.point_potential.potential_at_points`).
   * :mod:`volumential.fmm.list4` — 1D separable sum-factorized List 4 source
     upsampling and precomputed geometry-group Loopty P2L evaluation.
   * :mod:`volumential.fmm.ooc_far_field` — 3-pass hierarchical Morton-subtree

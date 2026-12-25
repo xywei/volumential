@@ -17,8 +17,8 @@ from volumential.extensions import (
     SourceExtensionWarning,
     source_extension_3d as module,
 )
+from volumential.fmm.point_potential import potential_at_points
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
-from volumential.tables.identity import identity_cardinal_rows
 
 
 UNIT = (leggauss(8)[0] + 1) / 2
@@ -48,29 +48,6 @@ class Grid:
         basis = [evaluate_lagrange_basis_1d_all(UNIT, t[:, a]) for a in range(3)]
         by_box = values.reshape(-1, 8, 8, 8)[box]
         return np.einsum("in,jn,kn,nijk->n", *basis, by_box)
-
-    def potential(self, density: np.ndarray, x: np.ndarray) -> np.ndarray:
-        """Volume potential at free points: exact near boxes, point sum beyond."""
-        by_box = density.reshape(-1, 512)
-        used = np.flatnonzero(np.abs(by_box).max(1) > 0)
-        w = leggauss(8)[1] * self.h / 2
-        weight = np.einsum("i,j,k->ijk", w, w, w).ravel()
-        cell = self.cell[used]
-        points = self.nodes.reshape(-1, 512, 3)[used]
-        out = np.zeros(len(x))
-        for i, target in enumerate(x):
-            at = np.floor((target + 1) / self.h)
-            near = np.abs(cell - at).max(1) <= 1
-            r = np.linalg.norm(points[~near] - target, axis=2)
-            out[i] = (by_box[used[~near]] * weight / r).sum() / (4 * np.pi)
-        cells = np.floor((x + 1) / self.h).astype(int)
-        for offset in np.stack(np.meshgrid(*[[-1, 0, 1]] * 3), -1).reshape(-1, 3):
-            source = cells + offset
-            xi = (x + 1) / self.h - source
-            box = (source[:, 0] * self.n + source[:, 1]) * self.n + source[:, 2]
-            rows = identity_cardinal_rows(xi, 8)
-            out += self.h**2 * np.einsum("ij,ij->i", rows, by_box[box])
-        return out
 
 
 def ball(radius: float):
@@ -115,13 +92,15 @@ def points_inside(distance, n: int = 60000) -> np.ndarray:
 
 def sphere_mean_defect(grid: Grid, density: np.ndarray, exact, centre, radius):
     """How far ``u - exact`` is from the mean value property."""
-    z, w = leggauss(10)
-    angle = np.pi * (np.arange(20) + 0.5) / 10
+    # The difference is harmonic only up to the wall. A rule with 10 points in z
+    # leaves an error of up to 5e-10 here, one with 20 points less than 1e-14.
+    z, w = leggauss(20)
+    angle = np.pi * (np.arange(40) + 0.5) / 20
     r = np.sqrt(1 - z * z)[:, None]
     x = np.stack([r * np.cos(angle), r * np.sin(angle), z[:, None] + 0 * angle], -1)
     x = np.concatenate([[centre], centre + radius * x.reshape(-1, 3)])
-    difference = grid.potential(density, x) - exact(x)
-    return abs(np.repeat(w / 40, 20) @ difference[1:] - difference[0])
+    difference = potential_at_points(grid.nodes, density, x, workers=2) - exact(x)
+    return abs(np.repeat(w / 80, 40) @ difference[1:] - difference[0])
 
 
 @pytest.fixture
@@ -310,7 +289,7 @@ def test_order_at_two_sizes(longrun, distance, coarse_n, spheres):
     assert fine[2]
     assert fine[0] < 1e-9
     assert np.log2(coarse[0] / fine[0]) > 7
-    assert fine[1] < 1e-10
+    assert fine[1] < 1e-13
 
 
 # {{{ no silent failures

@@ -102,15 +102,65 @@ errors below about $10^{-7}$:
 Keep the default `layer_width=1.75`. It guarantees that no neighbour of a cut box
 is empty.
 
+## Values on the wall and at other points
+
+The extended density jumps between boxes. Two neighbouring cut boxes carry
+different polynomials, and these jumps shrink quickly with the box width. The jump
+at the outer end of the layer is as large as the source and does not shrink. Where
+the density jumps, the second derivatives of $u$ jump too. The values of $u$ at the
+box nodes are not harmed. But between the nodes the box polynomials of $u$ no
+longer converge with the full order. This matters on the wall, where boundary
+values are needed.
+
+{func}`~volumential.fmm.point_potential.potential_at_points` computes $u$ at any
+points without interpolating it. The boxes next to a point are integrated
+exactly, so jumps do no harm. Points may lie on faces, edges and corners.
+
+```python
+from volumential.fmm import potential_at_points
+
+u_wall = potential_at_points(nodes, result.density, wall_points)
+```
+
+The table compares this with plain interpolation of accurate nodal values. The
+source is $\cos(k \cdot x + 0.3)$ with $|k| = 4.39$, the largest $|u|$ in the cut
+boxes is 0.07 to 0.09, and the mesh has $n^3$ boxes on $[-1, 1]^3$. The errors are
+the largest ones at up to 360 random points in up to 12 cut boxes.
+
+| body | $n$ | interpolation, on faces | interpolation, on the wall |
+| --- | --- | --- | --- |
+| ball, radius 0.7 | 8 | 2.9e-11 | 1.6e-11 |
+| | 16 | 3.4e-11 | 2.6e-11 |
+| | 32 | 5.5e-12 | 1.9e-12 |
+| torus, radii 0.55 and 0.25 | 16 | 1.9e-11 | 1.2e-11 |
+| | 24 | 1.7e-11 | 1.6e-11 |
+| | 32 | 8.5e-12 | 3.4e-12 |
+
+So interpolation loses its order: from the coarsest to the finest mesh the largest
+error on the wall falls with an observed order of about 1.5 (ball) and 1.9 (torus).
+It is still small here. A source that the mesh hardly resolves makes it larger:
+with $|k| = 8.78$ and $n = 8$ it was 1.4e-9 on the wall of the ball and 7.1e-9 on
+edges, and some boxes were flagged.
+
+The large jump at the outer end of the layer is the main cause. With
+`layer_width=2.75` on the ball at $n = 16$, the error on the wall fell from 2.6e-11
+to 2.1e-13. The price is more boxes with a density.
+
+`potential_at_points` differed by at most 8e-16 from a slow reference in extended
+precision, in all these cases and at all kinds of points. That is the accuracy for
+the *given* density. How well the density continues the source is a separate
+question, and the flags above are about that.
+
+One thousand points on the wall take about 26 seconds with one thread and 16
+seconds with four on an old CPU ($16^3$ boxes, half of them with a density). The
+time of the point sums grows with the number of boxes that hold a density.
+
 ## Limits
 
 - Boxes must be cubes of one size and of order 8. Adaptive meshes are refused.
 - The rule accepts a box if waves with a wave number of about $1/h$ are extended
   to a relative error of $10^{-8}$ in the potential. A source with shorter waves is
   flagged, not repaired.
-- The solver gives the potential at the box nodes. On the wall itself the box
-  polynomials of $u$ are less accurate than at the nodes, because $\Delta u$ jumps
-  between boxes in and near the layer.
 - Edges and corners of the body are flagged, not treated.
 - The noise limit is for the fitted polynomial on the piece of the body in a cut
   box. The density stores its values at all 512 nodes of the box, and the solver
