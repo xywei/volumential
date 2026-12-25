@@ -10,9 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.cost_model import analyze_schedule
-from loopty.executor import emit_code
+from loopty import IslOracle, decided_facts, emit_code
+from loopty.perf.cost_model import analyze_schedule
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -124,7 +123,7 @@ def test_multibox_3d_contract_warp_waste_obligations_and_budget(
         take_real=take_real,
         accumulate=False,
     )
-    for fact in facts_for(k_spec.term):
+    for fact in decided_facts(k_spec.term):
         assert fact.status is not Status.REFUTED, fact
         if fact.status is Status.ASSUMED:
             assert fact.term is not None and oracle.decide(fact.term).ok, fact
@@ -234,7 +233,7 @@ def test_sog_self_3d_gpu_fused_obligations_zero_double_and_budget(
         accumulate=accumulate,
         transposed_a0=True,
     )
-    for fact in facts_for(k_spec.term):
+    for fact in decided_facts(k_spec.term):
         assert fact.status is not Status.REFUTED, fact
         if fact.status is Status.ASSUMED:
             assert fact.term is not None and oracle.decide(fact.term).ok, fact

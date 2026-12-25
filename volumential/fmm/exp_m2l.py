@@ -83,6 +83,7 @@ from volumential._runtime.device import (
     SumpyTimingFuture,
     _resolve_queue,
     collect_events,
+    inner_opencl_context,
     to_host,
 )
 from volumential._runtime.native_c_backend import (
@@ -4752,7 +4753,7 @@ def _launch_2d(
     comp_key = (sched, once_key)
     compiled = ctx_cache.get(comp_key)
     if compiled is None:
-        base_comp = sched.compiled(ctx)
+        base_comp = sched.compiled(inner_opencl_context(ctx))
         compiled = base_comp.checking_once(*once_key) if once_key else base_comp
         ctx_cache[comp_key] = compiled
 

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from loopty.executor import emit_code
+from loopty import emit_code
 
 import pyopencl as cl
 import pyopencl.array as cla

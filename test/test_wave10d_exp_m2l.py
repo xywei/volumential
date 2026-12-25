@@ -28,8 +28,8 @@ import numpy as np
 import pytest
 from lanky.check import check_path
 from lanky.ledger import Status
-from loopty import IslOracle, Kernel as LooptyKernel, facts_for
-from loopty.tools import assert_perf_budget
+from loopty import IslOracle, Kernel as LooptyKernel, decided_facts
+from loopty.perf.tools import assert_perf_budget
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -393,7 +393,7 @@ def test_loopty_kernels_zero_refuted_and_zero_idiom_warnings() -> None:
 
     oracle = IslOracle()
     for name, kern in kernels:
-        term_facts = facts_for(kern.term)
+        term_facts = decided_facts(kern.term)
         assert term_facts, f"expected non-empty facts for {name}"
         for fact in term_facts:
             assert fact.status is not Status.REFUTED, f"{name} REFUTED: {fact}"

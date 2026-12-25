@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import sympy as sp
 from lanky import Status
-from loopty import IslOracle, facts_for
+from loopty import decided_facts
 from scipy.special import iv, jv, spherical_in, spherical_jn
 
 import pymbolic as pm
@@ -810,8 +810,8 @@ def test_schmidt_normalization_matches_exp_m2l_exact():
     ],
 )
 def test_loopty_kernels_zero_refuted_isl_facts(name, knl):
-    """Every Wave-14d Loopty @kernel must achieve 0 REFUTED under IslOracle()."""
-    facts = facts_for(knl.term, IslOracle())
+    """Every Wave-14d Loopty @kernel must achieve 0 REFUTED under ISL."""
+    facts = decided_facts(knl.term)
     refuted = [f for f in facts if f.status == Status.REFUTED]
     assert len(facts) > 0, f"{name}: expected non-empty ISL facts"
     assert len(refuted) == 0, (
@@ -1243,9 +1243,7 @@ def test_review_edge_cases_scale_roots_orthogonality_and_overflow():
     assert res_big.family == "helmholtz"
     assert res_big.k == pytest.approx(1.0, rel=1e-12)
 
-    res_tiny = detect_pde_symmetry(
-        {(4, 0): 1e-13, (2, 2): 2e-13, (0, 4): 1e-13}
-    )
+    res_tiny = detect_pde_symmetry({(4, 0): 1e-13, (2, 2): 2e-13, (0, 4): 1e-13})
     assert res_tiny.family == "polyharmonic"
     assert res_tiny.polyharmonic_order == 2
 
@@ -1385,8 +1383,17 @@ def test_review_edge_cases_scale_roots_orthogonality_and_overflow():
     u_eq, g_eq = eval_pde_recurrence_basis(
         pts_eq,
         0,
-        {(4, 0): 1.0, (3, 0): 4.0, (2, 2): 2.0, (2, 0): 6.0, (1, 2): 4.0,
-         (1, 0): 4.0, (0, 4): 1.0, (0, 2): 2.0, (0, 0): 1.0},
+        {
+            (4, 0): 1.0,
+            (3, 0): 4.0,
+            (2, 2): 2.0,
+            (2, 0): 6.0,
+            (1, 2): 4.0,
+            (1, 0): 4.0,
+            (0, 4): 1.0,
+            (0, 2): 2.0,
+            (0, 0): 1.0,
+        },
         return_grad=True,
         equilibrate=True,
     )

@@ -12,9 +12,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import Rows, Schedule
-from loopty.executor import emit_code
-from loopty.tools import inspect as loopty_inspect
+from loopty import Rows, Schedule, emit_code
+from loopty.perf.tools import inspect as loopty_inspect
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -1176,7 +1175,7 @@ def test_pde_parity_block_gemm_gpu_matches_reference(dtype, mode) -> None:
 
 def test_degree_bucket_coalescing_and_3d_rev_local_t1() -> None:
     """Small GPU degree buckets coalesce and 3D rev GPU keeps t1 in __local__."""
-    from loopty.executor import emit_code
+    from loopty import emit_code
 
     from volumential._runtime.schedule import compute_degree_bucket_edges
     from volumential._runtime.tensor_ops import fused_tensor_contract_schedule

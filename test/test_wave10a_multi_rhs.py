@@ -21,7 +21,7 @@ import gc
 
 import numpy as np
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
+from loopty import IslOracle, decided_facts
 
 import pyopencl.array as cla
 import sumpy.expansion.local as sel
@@ -54,7 +54,7 @@ from volumential.tables.table import DuffyBuildConfig
 
 def _assert_zero_refuted(oracle: IslOracle, kern, schedules) -> None:
     """Assert 0 REFUTED obligations on a Loopty kernel and all schedules."""
-    for fact in facts_for(kern.term):
+    for fact in decided_facts(kern.term):
         assert fact.status is not Status.REFUTED, fact
         if fact.status is Status.ASSUMED:
             verdict = oracle.decide(fact.term)

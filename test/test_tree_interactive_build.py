@@ -779,7 +779,7 @@ def test_tree_per_axis_int64_index_safety_and_overflow_guards(ctx_factory):
     """Verify per-axis 2D tree kernels avoid 3*N int32 wraparound & guard >= 2^31."""
     from types import SimpleNamespace
 
-    from loopty.executor import emit_code
+    from loopty import emit_code
 
     from volumential._runtime.tensor_ops import _chunk_offsets, contains_nonfinite
     from volumential.mesh import _tree_kernels as tk

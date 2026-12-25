@@ -26,8 +26,8 @@ from pathlib import Path
 
 import numpy as np
 from lanky.ledger import Status
-from loopty import IslOracle, Kernel as LooptyKernel, facts_for
-from loopty.tools import assert_perf_budget
+from loopty import IslOracle, Kernel as LooptyKernel, decided_facts
+from loopty.perf.tools import assert_perf_budget
 
 import volumential
 from volumential._runtime import tensor_ops
@@ -266,7 +266,7 @@ def _assert_all_obligations_decided(
 ) -> None:
     """Assert 0 REFUTED facts and every term/schedule obligation is decided."""
     checked_names.add(kern.term.name if base_name is None else base_name)
-    term_facts = facts_for(kern.term)
+    term_facts = decided_facts(kern.term)
     assert term_facts, f"expected non-empty facts for {kern.term.name}"
     for fact in term_facts:
         assert fact.status is not Status.REFUTED, f"{kern.term.name}: {fact}"

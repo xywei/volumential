@@ -36,9 +36,10 @@ set -euo pipefail
 
 shard=${1:?usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|rest}
 out_dir=$PWD
-# Wrapper timeout, in seconds.  SIGINT rather than SIGTERM: pytest stops,
-# still writes the JUnit file and prints the summary of what ran.
-timeout_s=${PYTEST_SHARD_TIMEOUT:-1800}
+# Wrapper timeout, in seconds (40m inside CI's 45m job timeout, leaving
+# headroom for diagnostics and slower runner CPUs).  SIGINT rather than
+# SIGTERM: pytest stops, still writes the JUnit file and prints the summary.
+timeout_s=${PYTEST_SHARD_TIMEOUT:-2400}
 
 DMK_GLOBS=(
   'test_box_dmk.py'
@@ -92,11 +93,17 @@ add_matches() {
     mapfile -t -O "${#targets[@]}" targets <<< "$matches"
   done
 }
+xdist_workers=4
 case "$shard" in
   dmk) add_matches "${DMK_GLOBS[@]}" ;;
   wave8) add_matches "${WAVE8_GLOBS[@]}" ;;
   wave9) add_matches "${WAVE9_GLOBS[@]}" ;;
-  wave10) add_matches "${WAVE10_GLOBS[@]}" ;;
+  wave10)
+    # wave10 spans 11 heavy Wave-10..14 3D FMM suites; 3 xdist workers keep
+    # peak runner RSS well below the 14.5 GiB guard on 16 GiB runners.
+    xdist_workers=3
+    add_matches "${WAVE10_GLOBS[@]}"
+    ;;
   rest)
     targets=(.)
     # CI runs the architecture file in its own job, against the pinned
@@ -133,7 +140,7 @@ guard_pid=$!
 # well above the slowest test (240 s, and over 300 s on a slow runner).
 set +e
 timeout --signal=SIGINT --kill-after=120 "$timeout_s" \
-  python -m pytest -n 4 -v --durations=25 -r wxsfE -o xfail_strict=True \
+  python -m pytest -n "$xdist_workers" -v --durations=25 -r wxsfE -o xfail_strict=True \
     -o faulthandler_timeout=900 --junitxml="$out_dir/pytest.xml" \
     "${targets[@]}" 2>&1 | tee "$out_dir/linux-pytest.log"
 status=${PIPESTATUS[0]}

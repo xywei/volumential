@@ -14,8 +14,8 @@ import loopy as lp
 import pyopencl as cl
 import pyopencl.array as cla
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.compiled import SlowCall
+from loopty import IslOracle, decided_facts
+from loopty.backends.compiled import SlowCall
 
 import volumential.dmk as dmk_pkg
 from volumential.dmk import (
@@ -47,7 +47,7 @@ def cl_ctx_queue(fp64_queue):
 def _assert_all_obligations_decided(kern, schedules) -> None:
     """Assert 0 REFUTED facts and every term/schedule obligation is decided."""
     oracle = IslOracle()
-    term_facts = facts_for(kern.term)
+    term_facts = decided_facts(kern.term)
     assert term_facts, f"expected non-empty facts for {kern.term.name}"
     for fact in term_facts:
         assert fact.status is not Status.REFUTED, fact
@@ -430,7 +430,7 @@ def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pa
 
 def test_weakref_executor_sharing_and_cleanup(cl_ctx_queue):
     """Verify weakref per-context sharing via ``Schedule.launch`` without strong leaks."""
-    from loopty.compiled import _CONTEXT_CACHE
+    from loopty.backends.compiled import _CONTEXT_CACHE
 
     from volumential._runtime.tensor_ops import contract_axis_schedule
 

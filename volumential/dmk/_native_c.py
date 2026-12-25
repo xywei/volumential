@@ -15,7 +15,7 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from loopty import Rows, Schedule
+from loopty import Rows
 
 import pyopencl.array as cla
 
@@ -23,7 +23,7 @@ from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import (
     HostScratchPool,
     NativeCKernel,
-    compile_native_c_schedule,
+    compile_native_c_kernel,
     gather_boxes_native_c,
     gather_channels_1d_native_c,
     gather_leaf_particles_native_c,
@@ -131,8 +131,8 @@ def _sym_p2pw_ax21_knl(
         n_nh=n_nh,
         n_full=n_full,
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -150,8 +150,8 @@ def _sym_p2pw_ax0_knl(
         n_nh=n_nh,
         n_full=n_full,
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -169,8 +169,8 @@ def _sym_pw2p_ax0_knl(
         n_nh=n_nh,
         n_full=n_full,
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -188,8 +188,8 @@ def _sym_pw2p_ax12_knl(
         n_full=n_full,
         accumulate=bool(accumulate),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -199,15 +199,16 @@ def _sym_p2pw_real_half_knl(dt_str: str, n_p: int) -> NativeCKernel:
     k = p2pw_sym_real_half_kernel.specialize(
         T_val=np.dtype(dt_str), n_p=n_p, n_pe=n_pe, n_po=n_po
     )
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.out_re, over=k.m)
-        .expand_reduction(k.out_im, over=k.m)
-        .parallel(k.b)
-        .simd(k.m)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.out_re, over=k.m)
+            .expand_reduction(k.out_im, over=k.m)
+            .parallel(k.b)
+            .simd(k.m)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=32)
@@ -234,8 +235,8 @@ def _sym_p2pw_planar_knl(
             n_nh=n_nh,
             n_full=n_full,
         )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -263,8 +264,8 @@ def _sym_pw2p_full_knl(
             n_nh=n_nh,
             n_full=n_full,
         )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -280,35 +281,37 @@ def _sym_pw2p_half_real_knl(
         n_po=n_po,
         accumulate=bool(accumulate),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
 @lru_cache(maxsize=16)
 def _real_contract_mid_knl(dt_str: str) -> NativeCKernel:
     k = dmk_real_contract_mid_cpu_kernel.specialize(T_val=np.dtype(dt_str))
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.out, over=k.out.r)
-        .parallel(k.out.b)
-        .simd(k.out.r)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.out, over=k.out.r)
+            .parallel(k.out.b)
+            .simd(k.out.r)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=16)
 def _real_contract_last_knl(dt_str: str) -> NativeCKernel:
     k = dmk_real_contract_last_cpu_kernel.specialize(T_val=np.dtype(dt_str))
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.out, over=k.out.m)
-        .parallel(k.out.b)
-        .simd(k.out.m)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.out, over=k.out.m)
+            .parallel(k.out.b)
+            .simd(k.out.m)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=16)
@@ -317,8 +320,8 @@ def _gather_octants_knl(dt_str: str, fp16: bool) -> NativeCKernel:
         k = dmk_gather_octants_3d_fp16_kernel
     else:
         k = dmk_gather_octants_3d_kernel.specialize(T_val=np.dtype(dt_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
@@ -332,8 +335,8 @@ def _scatter_octants_knl(dt_str: str, accumulate: bool, fp16: bool) -> NativeCKe
         k = dmk_scatter_octants_3d_kernel.specialize(
             T_val=np.dtype(dt_str), accumulate=bool(accumulate)
         )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.idx).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.idx).with_host_isa()
     )
 
 
@@ -354,24 +357,24 @@ def _gather_octant_leaves_knl(
             else dmk_gather_octant_leaves_3d_unweighted_kernel
         )
         k = base.specialize(T_val=np.dtype(dt_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.b).with_host_isa()
     )
 
 
 @lru_cache(maxsize=16)
 def _scatter_octant_leaves_knl(dt_str: str) -> NativeCKernel:
     k = dmk_scatter_octant_leaves_3d_kernel.specialize(T_val=np.dtype(dt_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.idx).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.idx).with_host_isa()
     )
 
 
 @lru_cache(maxsize=8)
 def _scatter_pack_fp16_knl(accumulate: bool) -> NativeCKernel:
     k = scatter_pack_fp16_boxes_kernel.specialize(accumulate=bool(accumulate))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.i).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.i).with_host_isa()
     )
 
 
@@ -396,8 +399,8 @@ def _pw_colleague_knl(
         T_out=np.dtype(out_dt),
         accumulate=bool(accumulate),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.out_pw.bt).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.out_pw.bt).with_host_isa()
     )
 
 
@@ -409,8 +412,8 @@ def _pw_axis_shift_knl(
     k = base.specialize(
         T_src=np.dtype(src_dt), T_shift=np.dtype(sh_dt), T_out=np.dtype(out_dt)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pw_out.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.pw_out.b).with_host_isa()
     )
 
 
@@ -425,8 +428,8 @@ def _pw_axis_shift_symbol_knl(
         T_out=np.dtype(out_dt),
         accumulate=bool(accumulate),
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pw_out.b).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.pw_out.b).with_host_isa()
     )
 
 
@@ -445,8 +448,8 @@ def _sog_self_fused_knl(
             accumulate=bool(accumulate),
             transposed_a0=False,
         )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.bt).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.bt).with_host_isa()
     )
 
 
@@ -465,29 +468,31 @@ def _sog_sweep_knl(dt_str: str, is_dir: bool, is_first: bool) -> NativeCKernel:
             else box_dmk_sog_self_sweep_mid_kernel
         )
     k = base.specialize(T_val=np.dtype(dt_str))
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.x_out)
-        .interchange(k.x_out.m, k.x_out.bt)
-        .parallel(k.x_out.bt)
-        .simd(k.x_out.r)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.x_out)
+            .interchange(k.x_out.m, k.x_out.bt)
+            .parallel(k.x_out.bt)
+            .simd(k.x_out.r)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=32)
 def _sog_reduce_knl(dt_str: str, is_dir: bool, accumulate: bool) -> NativeCKernel:
     base = box_dmk_sog_reduce_kernel if is_dir else box_dmk_sog_self_reduce_kernel
     k = base.specialize(T_val=np.dtype(dt_str), accumulate=bool(accumulate))
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.x_out, over=k.x_out.i)
-        .parallel(k.x_out.bt)
-        .simd(k.x_out.i)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.x_out, over=k.x_out.i)
+            .parallel(k.x_out.bt)
+            .simd(k.x_out.i)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=16)
@@ -498,15 +503,16 @@ def _csr_sog_axis_knl(dt_str: str, is_first: bool) -> NativeCKernel:
         else box_dmk_csr_sog_axis_mid_kernel
     )
     k = base.specialize(T_val=np.dtype(dt_str))
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.x_out)
-        .interchange(k.x_out.m, k.x_out.p_idx)
-        .parallel(k.x_out.p_idx)
-        .simd(k.x_out.r)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.x_out)
+            .interchange(k.x_out.m, k.x_out.p_idx)
+            .parallel(k.x_out.p_idx)
+            .simd(k.x_out.r)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=16)
@@ -514,14 +520,15 @@ def _csr_sog_reduce_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
     k = box_dmk_csr_sog_reduce_kernel.specialize(
         T_val=np.dtype(dt_str), accumulate=bool(accumulate)
     )
-    sched = (
-        Schedule(k, target="c")
-        .expand_reduction(k.x_out, over=k.x_out.ni)
-        .parallel(k.x_out.bt)
-        .simd(k.x_out.ni)
-        .with_host_isa()
+    return compile_native_c_kernel(
+        k,
+        lambda s: (
+            s.expand_reduction(k.x_out, over=k.x_out.ni)
+            .parallel(k.x_out.bt)
+            .simd(k.x_out.ni)
+            .with_host_isa()
+        ),
     )
-    return compile_native_c_schedule(sched)
 
 
 @lru_cache(maxsize=16)
@@ -539,16 +546,16 @@ def _laplacian_knl(dim: int, dt_str: str, add_self: bool) -> NativeCKernel:
             else box_dmk_laplacian_3d_step_kernel
         )
     k = base.specialize(T_val=np.dtype(dt_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.lap_out.bt).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.lap_out.bt).with_host_isa()
     )
 
 
 @lru_cache(maxsize=8)
 def _scaled_add_knl(dt_str: str) -> NativeCKernel:
     k = box_dmk_scaled_add_kernel.specialize(T_val=np.dtype(dt_str))
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.u_out.bt).simd(k.u_out.ni).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.u_out.bt).simd(k.u_out.ni).with_host_isa()
     )
 
 

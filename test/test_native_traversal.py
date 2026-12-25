@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from loopty import IslOracle, facts_for
+from loopty import IslOracle, decided_facts
 
 import pyopencl as cl
 
@@ -196,7 +196,7 @@ def test_all_traversal_loopty_kernels_discharged() -> None:
     ]
 
     for kern, scheds in kernel_specs:
-        term_facts = facts_for(kern.term)
+        term_facts = decided_facts(kern.term)
         assert term_facts, f"no term facts for {kern.term.name}"
         for fact in term_facts:
             assert fact.status.name != "REFUTED", f"{kern.term.name}: {fact}"

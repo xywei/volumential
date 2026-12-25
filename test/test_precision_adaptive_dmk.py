@@ -6,8 +6,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, Schedule, emit_code, facts_for
-from loopty.cost_model import analyze_schedule
+from loopty import IslOracle, Schedule, decided_facts, emit_code
+from loopty.perf.cost_model import analyze_schedule
 
 import pyopencl as cl
 
@@ -183,7 +183,7 @@ def test_fp32_3d_box_fused_zero_double_and_zero_refuted(
     assert not hi, f"Unexpected high-severity GPU warnings: {hi}"
 
     oracle = IslOracle()
-    for fact in facts_for(sched._traced):
+    for fact in decided_facts(sched._traced):
         assert fact.status is not Status.REFUTED, fact
         if fact.status is Status.ASSUMED:
             verdict = oracle.decide(fact.term)

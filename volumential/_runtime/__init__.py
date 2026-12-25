@@ -127,6 +127,7 @@ _NATIVE_C_EXPORTS = (
     "NativeCUnavailableError",
     "cached_native_c_kernel",
     "clear_native_c_cache",
+    "compile_native_c_kernel",
     "compile_native_c_schedule",
     "contract_axis_native_c",
     "contract_axis_native_c_schedule",

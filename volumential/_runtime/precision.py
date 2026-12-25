@@ -708,8 +708,8 @@ def _try_external_auto_precision(
 ) -> tuple[ResolvedPrecisionMode, str] | None:
     """Query optional ``loopty.precision`` if installed."""
     candidates: tuple[tuple[str, str, str], ...] = (
-        ("loopty.precision", "recommend_precision", "loopty"),
-        ("loopty.precision", "select_minimal_precision", "loopty"),
+        ("loopty.verify.precision", "recommend_precision", "loopty"),
+        ("loopty.verify.precision", "select_minimal_precision", "loopty"),
     )
     for mod_name, fn_name, tag in candidates:
         try:

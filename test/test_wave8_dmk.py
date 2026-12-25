@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty.cost_model import PerformanceWarning, analyze_schedule
-from loopty.executor import emit_code
+from loopty import PerformanceWarning, emit_code
+from loopty.perf.cost_model import analyze_schedule
 
 import pyopencl as cl
 import pyopencl.array as cla

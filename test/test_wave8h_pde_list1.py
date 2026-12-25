@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, emit_code, facts_for
-from loopty.cost_model import analyze_schedule
+from loopty import IslOracle, decided_facts, emit_code
+from loopty.perf.cost_model import analyze_schedule
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -157,7 +157,7 @@ def test_wave8h_obligations_codegen_and_fp32_purity(
     assert sched.buildable == (True, ""), f"{name} ({dt}): {sched.buildable}"
 
     oracle = IslOracle()
-    for fact in facts_for(sched._source.term):
+    for fact in decided_facts(sched._source.term):
         assert fact.status is not Status.REFUTED, fact
         if fact.status is Status.ASSUMED:
             verdict = oracle.decide(fact.term)

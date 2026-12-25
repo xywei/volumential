@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from loopty.tools import assert_perf_budget
+from loopty.perf.tools import assert_perf_budget
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -265,7 +265,7 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
     """Prove 0 REFUTED under IslOracle/lanky and 0 warnings under GPU perf budget."""
     from lanky.check import check_path
     from lanky.ledger import Status
-    from loopty import IslOracle, facts_for
+    from loopty import IslOracle, decided_facts
 
     # 1. IslOracle on all 30 @kernel functions
     all_kernels = [
@@ -276,7 +276,7 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
     assert len(all_kernels) == 30
     oracle = IslOracle()
     for knl in all_kernels:
-        term_facts = facts_for(knl.term)
+        term_facts = decided_facts(knl.term)
         assert term_facts, f"expected facts for {knl.term.name}"
         for fact in term_facts:
             assert fact.status is not Status.REFUTED, f"{knl.term.name}: {fact}"

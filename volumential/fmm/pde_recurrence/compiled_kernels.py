@@ -4,7 +4,7 @@
 
 Every ``@kernel`` in this module is formally verified with
 :class:`loopty.IslOracle` (``0 REFUTED`` facts) and compiled via
-``volumential._runtime.native_c_backend.compile_native_c_schedule`` into
+``volumential._runtime.native_c_backend.compile_native_c_kernel`` into
 cached OpenMP + host-ISA (AVX-512 / AVX2) native shared libraries, with an
 exact NumPy reference fallback when a C compiler is unavailable or when
 ``backend="numpy"`` is requested.
@@ -47,7 +47,6 @@ from loopty import (
     Ragged,
     Real,
     Rows,
-    Schedule,
     dims,
     kernel,
     reduce_sum,
@@ -64,7 +63,7 @@ from loopty.math import (
 
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
-    compile_native_c_schedule,
+    compile_native_c_kernel,
     native_c_available,
 )
 from volumential.fmm.pde_recurrence.recurrences import (
@@ -288,9 +287,7 @@ def _laplace_3d_orthonormal_diff_ops(
     )
 
 
-def _apply_sparse_right(
-    mat: np.ndarray, stencil_t: _SparseStencil
-) -> np.ndarray:
+def _apply_sparse_right(mat: np.ndarray, stencil_t: _SparseStencil) -> np.ndarray:
     """Compute ``mat @ op`` in :math:`O(N_{\\text{box}} p^2)` using ``op.T``."""
     c0, v0, c1, v1 = stencil_t
     if mat.shape[0] == 0:
@@ -708,10 +705,9 @@ def p2m_laplace_3d_loopty_kernel(
                                 an_c = a_tab[m, n]
                                 bn_c = b_tab[m, n]
                                 for v in Fin[vec_w]:
-                                    t0[v] = (
-                                        (an_c * z[c1, v]) * p1[v]
-                                        - (bn_c * r2[c1, v]) * p2[v]
-                                    )
+                                    t0[v] = (an_c * z[c1, v]) * p1[v] - (
+                                        bn_c * r2[c1, v]
+                                    ) * p2[v]
                                 for v in Fin[vec_w]:
                                     p2[v] = p1[v]
                                 for v in Fin[vec_w]:
@@ -1042,9 +1038,7 @@ def l2p_laplace_3d_mrhs_loopty_kernel(
                         bn_c = b_tab[m, n]
                         wmn = w_tab[m, n]
                         for v in Fin[vec_w]:
-                            t0[v] = (
-                                (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
-                            )
+                            t0[v] = (an_c * z[v]) * p1[v] - (bn_c * r2[v]) * p2[v]
                         for v in Fin[vec_w]:
                             p2[v] = p1[v]
                             p1[v] = t0[v]
@@ -1307,10 +1301,9 @@ def p2m_weighted_3d_loopty_kernel(
                                 an_c = a_tab[m, n]
                                 bn_c = b_tab[m, n]
                                 for v in Fin[vec_w]:
-                                    t0[v] = (
-                                        (an_c * z[c1, v]) * p1[v]
-                                        - (bn_c * r2[c1, v]) * p2[v]
-                                    )
+                                    t0[v] = (an_c * z[c1, v]) * p1[v] - (
+                                        bn_c * r2[c1, v]
+                                    ) * p2[v]
                                 for v in Fin[vec_w]:
                                     p2[v] = p1[v]
                                 for v in Fin[vec_w]:
@@ -1803,13 +1796,13 @@ def _default_vec_w(dtype: np.dtype[Any]) -> int:
     return 16 if np.dtype(dtype) == np.dtype(np.float32) else 8
 
 
-@lru_cache(maxsize=16)
 @lru_cache(maxsize=4)
 def _compile_apply_2term_stencil_c() -> NativeCKernel:
     """Compile and cache the 2-term sparse stencil kernel."""
     spec = apply_2term_stencil_loopty_kernel.specialize(T_val=np.float64)
-    sched = Schedule(spec, target="c").parallel(spec.b).with_host_isa()
-    return compile_native_c_schedule(sched)
+    return compile_native_c_kernel(
+        spec, lambda s: s.parallel(spec.b).with_host_isa()
+    )
 
 
 def _select_p2m_cap(order: int) -> int:
@@ -1825,9 +1818,7 @@ def _compile_p2m_laplace_3d_c(
     k = p2m_laplace_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), p_cap=int(p_cap)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1836,9 +1827,7 @@ def _compile_l2p_laplace_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_laplace_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pot.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1847,9 +1836,7 @@ def _compile_p2m_laplace_3d_mrhs_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = p2m_laplace_3d_mrhs_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1858,9 +1845,7 @@ def _compile_l2p_laplace_3d_mrhs_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_laplace_3d_mrhs_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pot.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1871,8 +1856,8 @@ def _compile_miller_bessel_3d_c(
     k = miller_bessel_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), is_yukawa=int(is_yukawa)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.fn_out.ch).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.fn_out.ch).with_host_isa()
     )
 
 
@@ -1884,9 +1869,7 @@ def _compile_p2m_weighted_3d_c(
     k = p2m_weighted_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), p_cap=int(p_cap)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1895,9 +1878,7 @@ def _compile_l2p_weighted_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_weighted_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pot.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1906,8 +1887,8 @@ def _compile_affine_gauge_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = affine_gauge_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.xt_out.ch).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.xt_out.ch).with_host_isa()
     )
 
 
@@ -1917,9 +1898,7 @@ def _compile_p2m_laplace_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = p2m_laplace_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1928,9 +1907,7 @@ def _compile_l2p_laplace_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_laplace_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pot.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1939,8 +1916,8 @@ def _compile_miller_bessel_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = miller_bessel_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), h_cap=96
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.fn_out.ch).with_host_isa()
+    return compile_native_c_kernel(
+        k, lambda s: s.parallel(k.fn_out.ch).with_host_isa()
     )
 
 
@@ -1950,9 +1927,7 @@ def _compile_p2m_weighted_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = p2m_weighted_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.mp.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -1961,9 +1936,7 @@ def _compile_l2p_weighted_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_weighted_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_schedule(
-        Schedule(k, target="c").parallel(k.pot.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
 
 
 # ---------------------------------------------------------------------------

@@ -28,7 +28,7 @@ import math
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
+from loopty import IslOracle, decided_facts
 
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm.directional_fmm import (
@@ -236,7 +236,7 @@ def test_loopty_isl_zero_refuted_gate() -> None:
         dir_gather_matvec_complex_kernel,
     )
     for knl in kernels:
-        term_facts = facts_for(knl.term)
+        term_facts = decided_facts(knl.term)
         assert term_facts, knl.term.name
         for fact in term_facts:
             assert fact.status is not Status.REFUTED, (knl.term.name, fact)

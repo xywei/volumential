@@ -43,7 +43,7 @@ from loopty.math import bit_and, exp2, rshift, where
 import pyopencl as cl
 import pyopencl.array as cla
 
-from volumential._runtime.device import collect_events
+from volumential._runtime.device import collect_events, inner_opencl_context
 from volumential._runtime.schedule import (
     parallel_2d,
     select_2d_schedule,
@@ -1926,7 +1926,7 @@ def launch_2d(
     comp_key = (sched, once_key)
     compiled = ctx_cache.get(comp_key)
     if compiled is None:
-        base_comp = sched.compiled(ctx)
+        base_comp = sched.compiled(inner_opencl_context(ctx))
         compiled = base_comp.checking_once(*once_key) if once_key else base_comp
         ctx_cache[comp_key] = compiled
 
@@ -1974,7 +1974,7 @@ def launch_1d(
     comp_key = (sched, once_key)
     compiled = ctx_cache.get(comp_key)
     if compiled is None:
-        base_comp = sched.compiled(ctx)
+        base_comp = sched.compiled(inner_opencl_context(ctx))
         compiled = base_comp.checking_once(*once_key) if once_key else base_comp
         ctx_cache[comp_key] = compiled
 

@@ -833,7 +833,7 @@ def test_exp_rsr_gpu_shared_mem_schedules_zero_refuted_and_perf_budget(
     (0 REFUTED) and ``assert_perf_budget`` (0 strided R/W, <= 48 KiB local, 0 warns).
     """
     from lanky import Status
-    from loopty.tools import assert_perf_budget
+    from loopty.perf.tools import assert_perf_budget
 
     dt = np.dtype(dtype)
     scheds = enc.all_exp_rsr_gpu_schedules(dt)

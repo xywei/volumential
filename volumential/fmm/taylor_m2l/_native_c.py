@@ -39,7 +39,7 @@ from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import (
     HostScratchPool,
     NativeCKernel,
-    compile_native_c_schedule,
+    compile_native_c_kernel,
     per_box_rescale_native_c,
     zero_array_native_c,
 )
@@ -1350,87 +1350,74 @@ def taylor_rsr_cyclic_l2l_cpu_kernel(
 # ---------------------------------------------------------------------------
 
 
-def _build_p2m_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_p2m(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_p2m_volume_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_octant_wh_fwd_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_octant_wh_fwd(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_octant_wh_forward_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return (
-        Schedule(k, target="c")
-        .expand_reduction(k.wh_buf)
-        .parallel(k.p)
-        .simd(k.mu)
-        .with_host_isa()
+    return k, lambda s: (
+        s.expand_reduction(k.wh_buf).parallel(k.p).simd(k.mu).with_host_isa()
     )
 
 
-def _build_m2m_wh_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
+def _spec_m2m_wh(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_m2m_apply_wh_kernel.specialize(
         T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.p).with_host_isa()
+    return k, lambda s: s.parallel(k.p).with_host_isa()
 
 
-def _build_l2l_wh_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_l2l_wh(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_l2l_apply_wh_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return (
-        Schedule(k, target="c")
-        .expand_reduction(k.wh_loc)
-        .parallel(k.p)
-        .simd(k.mu)
-        .with_host_isa()
+    return k, lambda s: (
+        s.expand_reduction(k.wh_loc).parallel(k.p).simd(k.mu).with_host_isa()
     )
 
 
-def _build_octant_wh_bwd_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_octant_wh_bwd(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_octant_wh_backward_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return (
-        Schedule(k, target="c")
-        .expand_reduction(k.loc_child)
-        .parallel(k.i)
-        .simd(k.mu)
-        .with_host_isa()
+    return k, lambda s: (
+        s.expand_reduction(k.loc_child).parallel(k.i).simd(k.mu).with_host_isa()
     )
 
 
-def _build_l2p_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
+def _spec_l2p(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_l2p_volume_kernel.specialize(
         T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_sparse_apply_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
+def _spec_sparse_apply(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_sparse_apply_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.b).simd(k.r).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.r).with_host_isa()
 
 
-def _build_t2e_bessel_radial_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_t2e_bessel_radial(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_t2e_bessel_radial_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return Schedule(k, target="c").parallel(k.b).simd(k.c).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.c).with_host_isa()
 
 
-def _build_e2t_bessel_radial_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
+def _spec_e2t_bessel_radial(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_e2t_bessel_radial_kernel.specialize(
         T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.b).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.mu).with_host_isa()
 
 
-def _build_t2e_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
+def _spec_t2e_radial(dt: np.dtype[Any], biharmonic: bool) -> tuple[Any, Any]:
     base_k = (
         taylor_t2e_biharmonic_radial_horner_kernel
         if biharmonic
         else taylor_t2e_radial_horner_kernel
     )
     k = base_k.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return (
-        Schedule(k, target="c")
-        .assume(k.n_ch_p <= 64)
+    return k, lambda s: (
+        s.assume(k.n_ch_p <= 64)
         .contract(
             k.acc,
             lambda b, j, r, c, g: (g, c),
@@ -1442,27 +1429,21 @@ def _build_t2e_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
     )
 
 
-def _build_t2e_radial_fast_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_t2e_radial_fast(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_t2e_radial_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return (
-        Schedule(k, target="c")
-        .parallel(k.b)
-        .simd(k.c1)
-        .with_host_isa()
-    )
+    return k, lambda s: s.parallel(k.b).simd(k.c1).with_host_isa()
 
 
-def _build_t2e_azimuthal_tiled_sched(
+def _spec_t2e_azimuthal_tiled(
     dt: np.dtype[Any], tile_b: int = 8
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_t2e_azimuthal_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b)
     )
-    return (
-        Schedule(k, target="c")
-        .assume(k.n_ch_ev_c <= 64)
+    return k, lambda s: (
+        s.assume(k.n_ch_ev_c <= 64)
         .assume(k.n_ch_od_c <= 64)
         .contract(
             k.c_ev_t,
@@ -1483,117 +1464,110 @@ def _build_t2e_azimuthal_tiled_sched(
     )
 
 
-def _build_e2t_azimuthal_tiled_sched(
+def _spec_e2t_azimuthal_tiled(
     dt: np.dtype[Any], tile_b: int = 8
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_e2t_azimuthal_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b), max_m=32
     )
-    return (
-        Schedule(k, target="c")
-        .parallel(k.g)
-        .simd(k.bi)
-        .simd(k.bi2)
-        .with_host_isa()
-    )
+    return k, lambda s: s.parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
 
 
-def _build_t2e_azimuthal_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_t2e_azimuthal(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_t2e_azimuthal_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_t2e_azimuthal_ring_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_t2e_azimuthal_ring(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_t2e_azimuthal_ring_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_e2e_sep_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_sep(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_sep_csr_cpu_kernel.specialize(T_val_c=dt, T_mat_c=dt, T_out_c=dt)
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_precomp_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_precomp(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_precomp_csr_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_precomp_fp16_sched() -> Schedule:
+def _spec_e2e_precomp_fp16() -> tuple[Any, Any]:
     k = taylor_e2e_precomp_fp16_csr_cpu_kernel
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_bih_precomp_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_bih_precomp(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_biharmonic_precomp_csr_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_sep_fp16_sched() -> Schedule:
+def _spec_e2e_sep_fp16() -> tuple[Any, Any]:
     k = taylor_e2e_sep_fp16_csr_cpu_kernel
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_bih_sep_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_bih_sep(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_biharmonic_sep_csr_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_bih_monopole_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_bih_monopole(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_biharmonic_monopole_csr_kernel.specialize(
         T_val=dt, T_mat=dt, T_out=dt
     )
-    return Schedule(k, target="c").parallel(k.t).with_host_isa()
+    return k, lambda s: s.parallel(k.t).with_host_isa()
 
 
-def _build_e2e_merge_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_merge(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_merge_cpu_kernel.specialize(T_val_c=dt, T_mat_c=dt, T_out_c=dt)
-    return Schedule(k, target="c").parallel(k.sl).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.sl).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_split_z_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_split_z(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_split_z_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2e_split_y_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2e_split_y(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2e_split_y_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return Schedule(k, target="c").parallel(k.t).simd(k.mu).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.mu).with_host_isa()
 
 
-def _build_e2t_azimuthal_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2t_azimuthal(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2t_azimuthal_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.b).simd(k.m).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.m).with_host_isa()
 
 
-def _build_e2t_azimuthal_ring_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2t_azimuthal_ring(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2t_azimuthal_ring_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_e2t_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
+def _spec_e2t_radial(dt: np.dtype[Any], biharmonic: bool) -> tuple[Any, Any]:
     base_k = (
         taylor_e2t_biharmonic_radial_horner_kernel
         if biharmonic
         else taylor_e2t_radial_horner_kernel
     )
     k = base_k.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return (
-        Schedule(k, target="c")
-        .assume(k.n_m <= 32)
+    return k, lambda s: (
+        s.assume(k.n_m <= 32)
         .contract(
             k.lp,
             lambda b, j, r, mi: mi,
@@ -1605,105 +1579,98 @@ def _build_e2t_radial_sched(dt: np.dtype[Any], biharmonic: bool) -> Schedule:
     )
 
 
-def _build_e2t_radial_fast_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_e2t_radial_fast(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_e2t_radial_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.b).simd(k.mi).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.mi).with_host_isa()
 
 
-def _build_dense_matvec_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
+def _spec_dense_matvec(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_dense_matvec_kernel.specialize(
         T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_dense_matvec_complex_sched(
+def _spec_dense_matvec_complex(
     dt: np.dtype[Any], accumulate: bool
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_dense_matvec_complex_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.b).simd(k.r).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.r).with_host_isa()
 
 
-def _build_svd_m2l_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_svd_m2l(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_svd_m2l_csr_cpu_kernel.specialize(T_val_c=dt, T_mat_c=dt, T_out_c=dt)
-    return Schedule(k, target="c").parallel(k.t).simd(k.ro).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.ro).with_host_isa()
 
 
-def _build_svd_m2l_complex_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_svd_m2l_complex(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_svd_m2l_complex_csr_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt
     )
-    return Schedule(k, target="c").parallel(k.t).simd(k.ro).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.ro).with_host_isa()
 
 
-def _build_list34_sched(dt: np.dtype[Any], accumulate: bool) -> Schedule:
+def _spec_list34(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
+    acc = bool(accumulate)
     k = taylor_list34_csr_cpu_kernel.specialize(
-        T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
+        T_val=dt, T_mat=dt, T_out=dt, accumulate=acc
     )
-    sched = Schedule(k, target="c").parallel(k.t)
-    sched = sched.simd(k.r if accumulate else k.r[1])
-    return sched.with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.r if acc else k.r[1]).with_host_isa()
 
 
-def _build_gather_weights_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_gather_weights(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_gather_box_weights_kernel.specialize(T_val=dt, T_out=dt)
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_scatter_pot_sched(dt: np.dtype[Any]) -> Schedule:
+def _spec_scatter_pot(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_scatter_box_pot_kernel.specialize(T_val=dt, T_out=dt)
-    return Schedule(k, target="c").parallel(k.b).with_host_isa()
+    return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _build_bessel_wigner_axpy_sched(
+def _spec_bessel_wigner_axpy(
     dt: np.dtype[Any], accumulate: bool
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_bessel_wigner_axpy_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, accumulate=bool(accumulate)
     )
-    return Schedule(k, target="c").parallel(k.b).simd(k.r).with_host_isa()
+    return k, lambda s: s.parallel(k.b).simd(k.r).with_host_isa()
 
 
-def _build_bessel_m2e_radial_tiled_sched(
+def _spec_bessel_m2e_radial_tiled(
     dt: np.dtype[Any], tile_b: int = 8
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_bessel_m2e_radial_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b)
     )
-    return (
-        Schedule(k, target="c").parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
-    )
+    return k, lambda s: s.parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
 
 
-def _build_bessel_m2e_azimuthal_tiled_sched(
+def _spec_bessel_m2e_azimuthal_tiled(
     dt: np.dtype[Any], tile_b: int = 8
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_bessel_m2e_azimuthal_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b)
     )
-    return (
-        Schedule(k, target="c").parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
-    )
+    return k, lambda s: s.parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
 
 
-def _build_bessel_e2l_azimuthal_tiled_sched(
+def _spec_bessel_e2l_azimuthal_tiled(
     dt: np.dtype[Any], tile_b: int = 8
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_bessel_e2l_azimuthal_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b)
     )
-    return (
-        Schedule(k, target="c").parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
-    )
+    return k, lambda s: s.parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
 
 
-def _build_bessel_e2l_radial_tiled_sched(
+def _spec_bessel_e2l_radial_tiled(
     dt: np.dtype[Any], accumulate: bool, tile_b: int = 8
-) -> Schedule:
+) -> tuple[Any, Any]:
     k = taylor_bessel_e2l_radial_tiled_cpu_kernel.specialize(
         T_val_c=dt,
         T_mat_c=dt,
@@ -1711,23 +1678,31 @@ def _build_bessel_e2l_radial_tiled_sched(
         tile_b=int(tile_b),
         accumulate=bool(accumulate),
     )
-    return (
-        Schedule(k, target="c").parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
-    )
+    return k, lambda s: s.parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
 
 
-def _build_rsr_cyclic_m2m_sched(dt: np.dtype[Any], tile_p: int = 8) -> Schedule:
+def _spec_rsr_cyclic_m2m(dt: np.dtype[Any], tile_p: int = 8) -> tuple[Any, Any]:
     k = taylor_rsr_cyclic_m2m_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_p=int(tile_p)
     )
-    return Schedule(k, target="c").parallel(k.g).with_host_isa()
+    return k, lambda s: s.parallel(k.g).with_host_isa()
 
 
-def _build_rsr_cyclic_l2l_sched(dt: np.dtype[Any], tile_p: int = 8) -> Schedule:
+def _spec_rsr_cyclic_l2l(dt: np.dtype[Any], tile_p: int = 8) -> tuple[Any, Any]:
     k = taylor_rsr_cyclic_l2l_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_p=int(tile_p)
     )
-    return Schedule(k, target="c").parallel(k.g).with_host_isa()
+    return k, lambda s: s.parallel(k.g).with_host_isa()
+
+
+def _sched_from_spec(spec: tuple[Any, Any]) -> Schedule:
+    k, fn = spec
+    return fn(Schedule(k, target="c"))
+
+
+def _compile_from_spec(spec: tuple[Any, Any]) -> NativeCKernel:
+    k, fn = spec
+    return compile_native_c_kernel(k, fn)
 
 
 def all_taylor_native_c_schedules(
@@ -1740,300 +1715,286 @@ def all_taylor_native_c_schedules(
 
     dt = np.dtype(dtype)
     prop_scheds = tuple(s for _, s in all_helmholtz_prop_native_c_schedules(dt))
+    specs = (
+        _spec_p2m(dt),
+        _spec_octant_wh_fwd(dt),
+        _spec_m2m_wh(dt, False),
+        _spec_m2m_wh(dt, True),
+        _spec_l2l_wh(dt),
+        _spec_octant_wh_bwd(dt),
+        _spec_l2p(dt, False),
+        _spec_l2p(dt, True),
+        _spec_sparse_apply(dt, False),
+        _spec_sparse_apply(dt, True),
+        _spec_t2e_radial(dt, False),
+        _spec_t2e_radial(dt, True),
+        _spec_t2e_radial_fast(dt),
+        _spec_t2e_bessel_radial(dt),
+        _spec_t2e_azimuthal(dt),
+        _spec_t2e_azimuthal_ring(dt),
+        _spec_t2e_azimuthal_tiled(dt, 8),
+        _spec_e2e_sep(dt),
+        _spec_e2e_sep_fp16(),
+        _spec_e2e_bih_sep(dt),
+        _spec_e2e_precomp(dt),
+        _spec_e2e_precomp_fp16(),
+        _spec_e2e_bih_precomp(dt),
+        _spec_bih_monopole(dt),
+        _spec_e2e_merge(dt),
+        _spec_e2e_split_z(dt),
+        _spec_e2e_split_y(dt),
+        _spec_e2t_azimuthal(dt),
+        _spec_e2t_azimuthal_ring(dt),
+        _spec_e2t_azimuthal_tiled(dt, 8),
+        _spec_e2t_radial(dt, False),
+        _spec_e2t_radial(dt, True),
+        _spec_e2t_radial_fast(dt),
+        _spec_e2t_bessel_radial(dt, False),
+        _spec_e2t_bessel_radial(dt, True),
+        _spec_dense_matvec(dt, False),
+        _spec_dense_matvec(dt, True),
+        _spec_dense_matvec_complex(dt, False),
+        _spec_dense_matvec_complex(dt, True),
+        _spec_svd_m2l(dt),
+        _spec_svd_m2l_complex(dt),
+        _spec_list34(dt, False),
+        _spec_list34(dt, True),
+        _spec_gather_weights(dt),
+        _spec_scatter_pot(dt),
+    )
+    tail_specs = (
+        _spec_bessel_wigner_axpy(dt, False),
+        _spec_bessel_wigner_axpy(dt, True),
+        _spec_bessel_m2e_radial_tiled(dt, 8),
+        _spec_bessel_m2e_azimuthal_tiled(dt, 8),
+        _spec_bessel_e2l_azimuthal_tiled(dt, 8),
+        _spec_bessel_e2l_radial_tiled(dt, False, 8),
+        _spec_bessel_e2l_radial_tiled(dt, True, 8),
+        _spec_rsr_cyclic_m2m(dt, 8),
+        _spec_rsr_cyclic_m2m(dt, 1),
+        _spec_rsr_cyclic_l2l(dt, 8),
+        _spec_rsr_cyclic_l2l(dt, 1),
+    )
     return (
-        _build_p2m_sched(dt),
-        _build_octant_wh_fwd_sched(dt),
-        _build_m2m_wh_sched(dt, False),
-        _build_m2m_wh_sched(dt, True),
-        _build_l2l_wh_sched(dt),
-        _build_octant_wh_bwd_sched(dt),
-        _build_l2p_sched(dt, False),
-        _build_l2p_sched(dt, True),
-        _build_sparse_apply_sched(dt, False),
-        _build_sparse_apply_sched(dt, True),
-        _build_t2e_radial_sched(dt, False),
-        _build_t2e_radial_sched(dt, True),
-        _build_t2e_radial_fast_sched(dt),
-        _build_t2e_bessel_radial_sched(dt),
-        _build_t2e_azimuthal_sched(dt),
-        _build_t2e_azimuthal_ring_sched(dt),
-        _build_t2e_azimuthal_tiled_sched(dt, 8),
-        _build_e2e_sep_sched(dt),
-        _build_e2e_sep_fp16_sched(),
-        _build_e2e_bih_sep_sched(dt),
-        _build_e2e_precomp_sched(dt),
-        _build_e2e_precomp_fp16_sched(),
-        _build_e2e_bih_precomp_sched(dt),
-        _build_bih_monopole_sched(dt),
-        _build_e2e_merge_sched(dt),
-        _build_e2e_split_z_sched(dt),
-        _build_e2e_split_y_sched(dt),
-        _build_e2t_azimuthal_sched(dt),
-        _build_e2t_azimuthal_ring_sched(dt),
-        _build_e2t_azimuthal_tiled_sched(dt, 8),
-        _build_e2t_radial_sched(dt, False),
-        _build_e2t_radial_sched(dt, True),
-        _build_e2t_radial_fast_sched(dt),
-        _build_e2t_bessel_radial_sched(dt, False),
-        _build_e2t_bessel_radial_sched(dt, True),
-        _build_dense_matvec_sched(dt, False),
-        _build_dense_matvec_sched(dt, True),
-        _build_dense_matvec_complex_sched(dt, False),
-        _build_dense_matvec_complex_sched(dt, True),
-        _build_svd_m2l_sched(dt),
-        _build_svd_m2l_complex_sched(dt),
-        _build_list34_sched(dt, False),
-        _build_list34_sched(dt, True),
-        _build_gather_weights_sched(dt),
-        _build_scatter_pot_sched(dt),
+        *(_sched_from_spec(sp) for sp in specs),
         *prop_scheds,
-        _build_bessel_wigner_axpy_sched(dt, False),
-        _build_bessel_wigner_axpy_sched(dt, True),
-        _build_bessel_m2e_radial_tiled_sched(dt, 8),
-        _build_bessel_m2e_azimuthal_tiled_sched(dt, 8),
-        _build_bessel_e2l_azimuthal_tiled_sched(dt, 8),
-        _build_bessel_e2l_radial_tiled_sched(dt, False, 8),
-        _build_bessel_e2l_radial_tiled_sched(dt, True, 8),
-        _build_rsr_cyclic_m2m_sched(dt, 8),
-        _build_rsr_cyclic_m2m_sched(dt, 1),
-        _build_rsr_cyclic_l2l_sched(dt, 8),
-        _build_rsr_cyclic_l2l_sched(dt, 1),
+        *(_sched_from_spec(sp) for sp in tail_specs),
     )
 
 
 @lru_cache(maxsize=8)
 def _p2m_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_p2m_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_p2m(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _octant_wh_fwd_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_octant_wh_fwd_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_octant_wh_fwd(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _m2m_wh_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_m2m_wh_sched(np.dtype(dt_str), bool(accumulate))
-    )
+    return _compile_from_spec(_spec_m2m_wh(np.dtype(dt_str), bool(accumulate)))
 
 
 @lru_cache(maxsize=8)
 def _l2l_wh_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_l2l_wh_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_l2l_wh(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _octant_wh_bwd_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_octant_wh_bwd_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_octant_wh_bwd(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _l2p_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_l2p_sched(np.dtype(dt_str), bool(accumulate))
-    )
+    return _compile_from_spec(_spec_l2p(np.dtype(dt_str), bool(accumulate)))
 
 
 @lru_cache(maxsize=16)
 def _sparse_apply_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_sparse_apply_sched(np.dtype(dt_str), bool(accumulate))
-    )
+    return _compile_from_spec(_spec_sparse_apply(np.dtype(dt_str), bool(accumulate)))
 
 
 @lru_cache(maxsize=8)
 def _t2e_bessel_radial_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_t2e_bessel_radial_sched(np.dtype(dt_str))
-    )
+    return _compile_from_spec(_spec_t2e_bessel_radial(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _e2t_bessel_radial_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_e2t_bessel_radial_sched(np.dtype(dt_str), bool(accumulate))
+    return _compile_from_spec(
+        _spec_e2t_bessel_radial(np.dtype(dt_str), bool(accumulate))
     )
 
 
 @lru_cache(maxsize=16)
 def _t2e_radial_knl(dt_str: str, biharmonic: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_t2e_radial_sched(np.dtype(dt_str), bool(biharmonic))
-    )
+    return _compile_from_spec(_spec_t2e_radial(np.dtype(dt_str), bool(biharmonic)))
 
 
 @lru_cache(maxsize=8)
 def _t2e_radial_fast_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_t2e_radial_fast_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_t2e_radial_fast(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _t2e_azimuthal_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_t2e_azimuthal_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_t2e_azimuthal(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _t2e_azimuthal_ring_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_t2e_azimuthal_ring_sched(np.dtype(dt_str))
-    )
+    return _compile_from_spec(_spec_t2e_azimuthal_ring(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _t2e_azimuthal_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_t2e_azimuthal_tiled_sched(np.dtype(dt_str), int(tile_b))
+    return _compile_from_spec(
+        _spec_t2e_azimuthal_tiled(np.dtype(dt_str), int(tile_b))
     )
 
 
 @lru_cache(maxsize=8)
 def _e2t_azimuthal_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_e2t_azimuthal_tiled_sched(np.dtype(dt_str), int(tile_b))
+    return _compile_from_spec(
+        _spec_e2t_azimuthal_tiled(np.dtype(dt_str), int(tile_b))
     )
 
 
 @lru_cache(maxsize=8)
 def _e2e_sep_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_sep_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_sep(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _e2e_precomp_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_precomp_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_precomp(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=4)
 def _e2e_precomp_fp16_knl() -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_precomp_fp16_sched())
+    return _compile_from_spec(_spec_e2e_precomp_fp16())
 
 
 @lru_cache(maxsize=8)
 def _e2e_bih_precomp_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_bih_precomp_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_bih_precomp(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=4)
 def _e2e_sep_fp16_knl() -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_sep_fp16_sched())
+    return _compile_from_spec(_spec_e2e_sep_fp16())
 
 
 @lru_cache(maxsize=8)
 def _e2e_bih_sep_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_bih_sep_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_bih_sep(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _bih_monopole_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_bih_monopole_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_bih_monopole(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _e2e_merge_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_merge_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_merge(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _e2e_split_z_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_split_z_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_split_z(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _e2e_split_y_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2e_split_y_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2e_split_y(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _e2t_azimuthal_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2t_azimuthal_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2t_azimuthal(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _e2t_azimuthal_ring_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_e2t_azimuthal_ring_sched(np.dtype(dt_str))
-    )
+    return _compile_from_spec(_spec_e2t_azimuthal_ring(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _e2t_radial_knl(dt_str: str, biharmonic: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_e2t_radial_sched(np.dtype(dt_str), bool(biharmonic))
-    )
+    return _compile_from_spec(_spec_e2t_radial(np.dtype(dt_str), bool(biharmonic)))
 
 
 @lru_cache(maxsize=8)
 def _e2t_radial_fast_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_e2t_radial_fast_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_e2t_radial_fast(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _dense_matvec_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_dense_matvec_sched(np.dtype(dt_str), bool(accumulate))
-    )
+    return _compile_from_spec(_spec_dense_matvec(np.dtype(dt_str), bool(accumulate)))
 
 
 @lru_cache(maxsize=16)
 def _dense_matvec_complex_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_dense_matvec_complex_sched(np.dtype(dt_str), bool(accumulate))
+    return _compile_from_spec(
+        _spec_dense_matvec_complex(np.dtype(dt_str), bool(accumulate))
     )
 
 
 @lru_cache(maxsize=8)
 def _svd_m2l_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_svd_m2l_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_svd_m2l(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _svd_m2l_complex_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_svd_m2l_complex_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_svd_m2l_complex(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _list34_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_list34_sched(np.dtype(dt_str), bool(accumulate))
-    )
+    return _compile_from_spec(_spec_list34(np.dtype(dt_str), bool(accumulate)))
 
 
 @lru_cache(maxsize=8)
 def _gather_weights_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_gather_weights_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_gather_weights(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=8)
 def _scatter_pot_knl(dt_str: str) -> NativeCKernel:
-    return compile_native_c_schedule(_build_scatter_pot_sched(np.dtype(dt_str)))
+    return _compile_from_spec(_spec_scatter_pot(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
 def _bessel_wigner_axpy_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_bessel_wigner_axpy_sched(np.dtype(dt_str), bool(accumulate))
+    return _compile_from_spec(
+        _spec_bessel_wigner_axpy(np.dtype(dt_str), bool(accumulate))
     )
 
 
 @lru_cache(maxsize=16)
 def _bessel_m2e_rad_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_bessel_m2e_radial_tiled_sched(np.dtype(dt_str), int(tile_b))
+    return _compile_from_spec(
+        _spec_bessel_m2e_radial_tiled(np.dtype(dt_str), int(tile_b))
     )
 
 
 @lru_cache(maxsize=16)
 def _bessel_m2e_az_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_bessel_m2e_azimuthal_tiled_sched(np.dtype(dt_str), int(tile_b))
+    return _compile_from_spec(
+        _spec_bessel_m2e_azimuthal_tiled(np.dtype(dt_str), int(tile_b))
     )
 
 
 @lru_cache(maxsize=16)
 def _bessel_e2l_az_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_bessel_e2l_azimuthal_tiled_sched(np.dtype(dt_str), int(tile_b))
+    return _compile_from_spec(
+        _spec_bessel_e2l_azimuthal_tiled(np.dtype(dt_str), int(tile_b))
     )
 
 
@@ -2041,8 +2002,8 @@ def _bessel_e2l_az_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
 def _bessel_e2l_rad_tiled_knl(
     dt_str: str, accumulate: bool, tile_b: int = 8
 ) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_bessel_e2l_radial_tiled_sched(
+    return _compile_from_spec(
+        _spec_bessel_e2l_radial_tiled(
             np.dtype(dt_str), bool(accumulate), int(tile_b)
         )
     )
@@ -2050,16 +2011,12 @@ def _bessel_e2l_rad_tiled_knl(
 
 @lru_cache(maxsize=16)
 def _rsr_cyclic_m2m_knl(dt_str: str, tile_p: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_rsr_cyclic_m2m_sched(np.dtype(dt_str), int(tile_p))
-    )
+    return _compile_from_spec(_spec_rsr_cyclic_m2m(np.dtype(dt_str), int(tile_p)))
 
 
 @lru_cache(maxsize=16)
 def _rsr_cyclic_l2l_knl(dt_str: str, tile_p: int = 8) -> NativeCKernel:
-    return compile_native_c_schedule(
-        _build_rsr_cyclic_l2l_sched(np.dtype(dt_str), int(tile_p))
-    )
+    return _compile_from_spec(_spec_rsr_cyclic_l2l(np.dtype(dt_str), int(tile_p)))
 
 
 def clear_taylor_native_c_cache() -> None:

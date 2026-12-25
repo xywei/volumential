@@ -11,9 +11,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from lanky.ledger import Status
-from loopty import IslOracle, facts_for
-from loopty.cost_model import analyze_schedule
-from loopty.executor import emit_code
+from loopty import IslOracle, decided_facts, emit_code
+from loopty.perf.cost_model import analyze_schedule
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -246,7 +245,7 @@ def test_gather_unpack_fp16_boxes_obligations_zero_double_and_parity(
     double_tok = re.compile(r"\bdouble\b")
     for accum in (False, True):
         kern = gather_unpack_fp16_boxes_kernel.specialize(accumulate=accum)
-        for fact in facts_for(kern.term):
+        for fact in decided_facts(kern.term):
             assert fact.status is not Status.REFUTED, fact
             if fact.status is Status.ASSUMED:
                 verdict = oracle.decide(fact.term)
