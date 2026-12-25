@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # pyright: reportInvalidTypeForm=false, reportGeneralTypeIssues=false
+# pyright: reportInvalidTypeArguments=false
 # pyright: reportUnboundVariable=false, reportUndefinedVariable=false
 # ruff: noqa: F821
 """GPU OpenCL / CUDA L1- and ``__local``-Resident Clenshaw :math:`T_L` M2L.
@@ -59,6 +60,7 @@ from loopty import (
     scratch,
 )
 
+from volumential._runtime.device import inner_opencl_context
 from volumential.fmm.wideband_fmm.clenshaw_m2l import CousinGroupedM2LPlan
 from volumential.fmm.wideband_fmm.signature_grid import (
     RokhlinCoefficientTable,
@@ -982,12 +984,13 @@ def get_compiled_clenshaw_m2l_opencl(
             wg_dir=wg_dir,
             device_kind="gpu",
         )
+        inner_ctx = inner_opencl_context(queue.context)
         if stage_table_local:
-            comp = sched.compiled(queue.context).checking_once(
+            comp = sched.compiled(inner_ctx).checking_once(
                 "tr_batch_id", "batch_src", "tile_tgt"
             )
         else:
-            comp = sched.compiled(queue.context).checking_once(
+            comp = sched.compiled(inner_ctx).checking_once(
                 "tile_batch_id", "tile_batch_rad", "batch_src", "tile_tgt"
             )
         ctx_cache[key] = comp

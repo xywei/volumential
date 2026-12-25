@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 from lanky.ledger import Status
 from loopty import emit_code
-from loopty.tools import assert_perf_budget
+from loopty.perf.tools import assert_perf_budget
 
 import pyopencl as cl
 
@@ -123,17 +123,18 @@ def test_gpu_clenshaw_m2l_opencl_cuda_isl_and_perf_budget() -> None:
 
 def test_gpu_clenshaw_m2l_context_cache_weakref(_cl_queue: cl.CommandQueue) -> None:
     """Verify compiled OpenCL programs are cached per context with checking_once."""
-    clear_wideband_gpu_cache()
+    # Reuse the (n_rad=15, n_ell_cap=96, wg_dir=128) schedule already verified in
+    # test_gpu_clenshaw_m2l_opencl_cuda_isl_and_perf_budget, and pre-warm the 2D
+    # (n_rad=7, n_ell_cap=32, wg_dir=128) schedule reused by the parity tests.
     comp_a = get_compiled_clenshaw_m2l_opencl(
-        _cl_queue, dtype=np.float64, n_rad=15, n_ell_cap=64, wg_dir=64
+        _cl_queue, dtype=np.float64, n_rad=15, n_ell_cap=96, wg_dir=128
     )
     comp_b = get_compiled_clenshaw_m2l_opencl(
-        _cl_queue, dtype=np.float64, n_rad=15, n_ell_cap=64, wg_dir=64
+        _cl_queue, dtype=np.float64, n_rad=15, n_ell_cap=96, wg_dir=128
     )
     assert comp_a is comp_b
-    # Also verify 2D (7-radius) schedule compiles and caches cleanly.
     s_2d = clenshaw_m2l_gpu_schedule(
-        dtype=np.float64, target="opencl", n_rad=7, n_ell_cap=64, wg_dir=64
+        dtype=np.float64, target="opencl", n_rad=7, n_ell_cap=32, wg_dir=128
     )
     assert s_2d.buildable == (True, "")
 
@@ -329,3 +330,4 @@ def test_adaptive_surface_opencl_end_to_end_parity(
         / np.linalg.norm(res_c.potential)
     )
     assert rel < 1e-12
+    clear_wideband_gpu_cache()
