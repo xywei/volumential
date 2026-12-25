@@ -44,7 +44,7 @@ from loopty.math import cos, exp, log, rint, sin, sqrt, where
 import pyopencl as cl
 import pyopencl.array as cla
 
-from volumential._runtime.device import collect_events
+from volumential._runtime.device import collect_events, inner_opencl_context
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
     compile_native_c_kernel,
@@ -714,9 +714,7 @@ def unified_microcore_short_1d_simd_c_kernel(
                     r2 = dx * dx
                     r = sqrt(where(r2 > eps_r2, r2, one))
                     u = where(r2 < r_cut2, r * inv_rcut, one)
-                    w_m = where(
-                        r2 > eps_r2, where(r2 < r_cut2, sval[1], zero), zero
-                    )
+                    w_m = where(r2 > eps_r2, where(r2 < r_cut2, sval[1], zero), zero)
                     acc[lt] += w_m * _horner_expr(u, pc, deg_p1)
         for lt1 in pot_io.dom[tc]:
             pot_io[tc, lt1] = acc[lt1]
@@ -838,9 +836,7 @@ def unified_microcore_short_2d_simd_c_kernel(
                     safe_s = where(
                         r2 > eps_r2, where(r2 < r_cut2, r2 * inv_rcut2, one), one
                     )
-                    w_m = where(
-                        r2 > eps_r2, where(r2 < r_cut2, sval[2], zero), zero
-                    )
+                    w_m = where(r2 > eps_r2, where(r2 < r_cut2, sval[2], zero), zero)
                     v_log = _horner_expr(safe_s, pl, deg_p1)
                     v_reg = _horner_expr(safe_s, pr, deg_p1)
                     acc[lt] += w_m * (neg_inv_4pi * log(safe_s) * v_log + v_reg)
@@ -888,9 +884,7 @@ def unified_microcore_short_2d_mrhs_c_kernel(
                     safe_s = where(
                         r2 > eps_r2, where(r2 < r_cut2, r2 * inv_rcut2, one), one
                     )
-                    m_eff = where(
-                        r2 > eps_r2, where(r2 < r_cut2, one, zero), zero
-                    )
+                    m_eff = where(r2 > eps_r2, where(r2 < r_cut2, one, zero), zero)
                     v_log = _horner_expr(safe_s, pl, deg_p1)
                     v_reg = _horner_expr(safe_s, pr, deg_p1)
                     k_buf[lt] = m_eff * (neg_inv_4pi * log(safe_s) * v_log + v_reg)
@@ -1017,9 +1011,7 @@ def unified_microcore_short_3d_simd_c_kernel(
                     r2 = dx * dx + dy * dy + dz * dz
                     r = sqrt(where(r2 > eps_r2, r2, one))
                     u = where(r2 < r_cut2, r * inv_rcut, one)
-                    w_m = where(
-                        r2 > eps_r2, where(r2 < r_cut2, sval[3], zero), zero
-                    )
+                    w_m = where(r2 > eps_r2, where(r2 < r_cut2, sval[3], zero), zero)
                     acc[lt] += (w_m * _horner_expr(u, pc, deg_p1)) / r
         for lt1 in pot_io.dom[tc]:
             pot_io[tc, lt1] += acc[lt1] * inv_4pi
@@ -2317,22 +2309,16 @@ def unified_direct_p2p_schedule(
 
 
 @lru_cache(maxsize=64)
-def compile_cheb_table_c(
-    q_ord: int, dtype_str: str = "float64"
-) -> NativeCKernel:
+def compile_cheb_table_c(q_ord: int, dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C 1D Chebyshev basis table evaluator."""
     k = unified_cheb_table_1d_kernel.specialize(
         T_val=np.dtype(dtype_str), q_ord=int(q_ord)
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.i).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.i).with_host_isa())
 
 
 @lru_cache(maxsize=16)
-def compile_anterpolate_tab_c(
-    dim: int, dtype_str: str = "float64"
-) -> NativeCKernel:
+def compile_anterpolate_tab_c(dim: int, dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached fast tabulated Native-C modal anterpolation kernel."""
     base = {
         1: unified_anterpolate_1d_tab_c_kernel,
@@ -2340,15 +2326,11 @@ def compile_anterpolate_tab_c(
         3: unified_anterpolate_3d_tab_c_kernel,
     }[dim]
     k = base.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
-def compile_interpolate_tab_c(
-    dim: int, dtype_str: str = "float64"
-) -> NativeCKernel:
+def compile_interpolate_tab_c(dim: int, dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached fast tabulated Native-C modal interpolation kernel."""
     base = {
         1: unified_interpolate_1d_tab_c_kernel,
@@ -2356,9 +2338,7 @@ def compile_interpolate_tab_c(
         3: unified_interpolate_3d_tab_c_kernel,
     }[dim]
     k = base.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.b).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2373,9 +2353,7 @@ def compile_anterpolate_c(
         3: unified_anterpolate_3d_kernel,
     }[dim]
     k = base.specialize(T_val=dt, q_ord=int(q_ord))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.b).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2390,36 +2368,28 @@ def compile_interpolate_c(
         3: unified_interpolate_3d_kernel,
     }[dim]
     k = base.specialize(T_val=dt, q_ord=int(q_ord))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.b).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.b).with_host_isa())
 
 
 @lru_cache(maxsize=16)
 def compile_orbit_gather_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C :math:`B_d` orbit gather kernel."""
     k = unified_orbit_gather_kernel.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.p).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.p).with_host_isa())
 
 
 @lru_cache(maxsize=16)
 def compile_orbit_scatter_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C :math:`B_d` orbit scatter kernel."""
     k = unified_orbit_scatter_kernel.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.p).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.p).with_host_isa())
 
 
 @lru_cache(maxsize=16)
 def compile_dense_gemm_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached Native-C fallback dense GEMM kernel."""
     k = unified_dense_gemm_kernel.specialize(T_val=np.dtype(dtype_str))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.m).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.m).with_host_isa())
 
 
 @lru_cache(maxsize=16)
@@ -2447,9 +2417,7 @@ def compile_microcore_short_c(
         3: unified_microcore_short_3d_simd_c_kernel,
     }[dim]
     k = base.specialize(T_val=dt, blk=int(blk), deg_p1=int(deg_p1))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2463,9 +2431,7 @@ def compile_microcore_short_mrhs_c(
         3: unified_microcore_short_3d_mrhs_c_kernel,
     }[dim]
     k = base.specialize(T_val=dt, blk=int(blk), deg_p1=int(deg_p1))
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2500,9 +2466,7 @@ def compile_direct_p2p_c(
         )
     else:
         raise ValueError(f"Unsupported dim={dim!r}")
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2528,9 +2492,7 @@ def compile_direct_p2p_mrhs_c(
         )
     else:
         raise ValueError(f"Unsupported dim={dim!r}")
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2547,9 +2509,7 @@ def compile_direct_p2p_3d_yukawa_poly_c(
         deg_p1=int(deg_p1),
         n_sq=int(n_sq),
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2566,9 +2526,7 @@ def compile_direct_p2p_3d_yukawa_poly_mrhs_c(
         deg_p1=int(deg_p1),
         n_sq=int(n_sq),
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2585,9 +2543,7 @@ def compile_direct_p2p_3d_helmholtz_poly_c(
         deg_p1=int(deg_p1),
         use_range_reduce=int(use_range_reduce),
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 @lru_cache(maxsize=64)
@@ -2604,9 +2560,7 @@ def compile_direct_p2p_3d_helmholtz_poly_mrhs_c(
         deg_p1=int(deg_p1),
         use_range_reduce=int(use_range_reduce),
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.tc).with_host_isa()
-    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
 
 # ---------------------------------------------------------------------------
@@ -2615,9 +2569,7 @@ def compile_direct_p2p_3d_helmholtz_poly_mrhs_c(
 
 
 _OPENCL_COMPILED_CACHE_MAX = 64
-_OPENCL_COMPILED_CACHE: OrderedDict[tuple[int, str], tuple[Any, Any]] = (
-    OrderedDict()
-)
+_OPENCL_COMPILED_CACHE: OrderedDict[tuple[int, str], tuple[Any, Any]] = OrderedDict()
 
 
 def _launch_compiled_opencl(
@@ -2647,7 +2599,7 @@ def _launch_compiled_opencl(
         else:
             del _OPENCL_COMPILED_CACHE[cache_key]
     if compiled is None:
-        compiled = sched.compiled(ctx)
+        compiled = sched.compiled(inner_opencl_context(ctx))
         _OPENCL_COMPILED_CACHE[cache_key] = (weak_ref(ctx), compiled)
         while len(_OPENCL_COMPILED_CACHE) > _OPENCL_COMPILED_CACHE_MAX:
             _OPENCL_COMPILED_CACHE.popitem(last=False)

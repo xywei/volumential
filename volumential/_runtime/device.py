@@ -83,7 +83,9 @@ def require_cl_array(
 ) -> cla.Array:
     """Validate that *ary* is a :class:`pyopencl.array.Array` (optionally C-contiguous)."""
     if not isinstance(ary, cla.Array):
-        raise TypeError(f"{name} must be a pyopencl.array.Array, got {type(ary).__name__}")
+        raise TypeError(
+            f"{name} must be a pyopencl.array.Array, got {type(ary).__name__}"
+        )
     if contiguous and not ary.flags.c_contiguous:
         raise ValueError(f"{name} must be C-contiguous")
     return ary
@@ -123,7 +125,9 @@ def arrays_overlap(a: cla.Array, b: cla.Array) -> bool:
     return a_lo < b_lo + int(b.nbytes) and b_lo < a_lo + int(a.nbytes)
 
 
-def _array_layout_cache_token(ary: Any, queue: cl.CommandQueue | None = None) -> tuple:
+def _array_layout_cache_token(
+    ary: Any, queue: cl.CommandQueue | None = None
+) -> tuple:
     """Cheap identity token for an array's memory layout.
 
     For a :class:`pyopencl.array.Array` the token names the buffer, offset,
@@ -259,6 +263,21 @@ def _weak_set_add(
 # {{{ Event synchronization and transform selection
 
 
+def inner_opencl_context(ctx: Any) -> Any:
+    """Return a distinct Python wrapper to the same C ``cl_context``.
+
+    Loopty's ``Compiled`` object retains the context object passed to
+    ``sched.compiled(...)``. Passing a distinct Python wrapper ensures
+    entries stored in a ``WeakKeyDictionary[cl.Context, ...]`` (or paired
+    with ``weakref.ref(ctx)``) never strongly retain their own weak key.
+    """
+    ptr = getattr(ctx, "int_ptr", None)
+    from_ptr = getattr(type(ctx), "from_int_ptr", None)
+    if ptr is not None and callable(from_ptr):
+        return from_ptr(ptr, retain=True)
+    return ctx
+
+
 def collect_events(
     wait_for: Sequence[cl.Event] | None, *arrays: Any
 ) -> list[cl.Event]:
@@ -355,9 +374,7 @@ def choose_gpu_2d_wg(
         wi_sizes = getattr(device, "max_work_item_sizes", None)
         if wi_sizes and len(wi_sizes) >= 1:
             max_wi0 = min(wg, int(wi_sizes[0]))
-        max_wi1 = (
-            min(wg, int(wi_sizes[1])) if wi_sizes and len(wi_sizes) >= 2 else 1
-        )
+        max_wi1 = min(wg, int(wi_sizes[1])) if wi_sizes and len(wi_sizes) >= 2 else 1
 
     if inner == 1:
         # Map the outer axis onto local axis 0 (1D work-group).
@@ -435,9 +452,7 @@ def create_fp64_context(cl_module: Any = cl) -> Any:
             + "; select exactly one"
         )
     lacking = [
-        device.name
-        for device in context.devices
-        if not device_supports_fp64(device)
+        device.name for device in context.devices if not device_supports_fp64(device)
     ]
     if lacking:
         raise RuntimeError(
@@ -483,7 +498,9 @@ def inverse_id_map(
     return inv_ids
 
 
-def tree_order_self_map(tree: Any, mapping: Any, queue: cl.CommandQueue) -> cla.Array:
+def tree_order_self_map(
+    tree: Any, mapping: Any, queue: cl.CommandQueue
+) -> cla.Array:
     """Convert user target -> user source IDs to the tree ordering used by P2P.
 
     A device array already uses tree ordering. A value of ``-1`` includes every

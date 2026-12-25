@@ -48,7 +48,7 @@ from loopty.math import where
 import pyopencl as cl
 import pyopencl.array as cla
 
-from volumential._runtime.device import to_host
+from volumential._runtime.device import inner_opencl_context, to_host
 from volumential.fmm.taylor_m2l.rsr_m2m import RSROperators, SO3BasisSpec
 
 
@@ -627,21 +627,6 @@ _RSR_GPU_COMPILED_CACHE: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
-def _inner_context(ctx: Any) -> Any:
-    """Return a distinct Python wrapper to the same C ``cl_context``.
-
-    Loopty's ``Compiled`` object retains the context object passed to
-    ``sched.compiled(...)``; passing a distinct wrapper ensures the
-    value stored in :data:`_RSR_GPU_COMPILED_CACHE` never strongly
-    retains its own weak key.
-    """
-    ptr = getattr(ctx, "int_ptr", None)
-    from_ptr = getattr(type(ctx), "from_int_ptr", None)
-    if ptr is not None and callable(from_ptr):
-        return from_ptr(ptr, retain=True)
-    return ctx
-
-
 def _get_compiled_rsr_gpu_kernel(
     queue: cl.CommandQueue,
     kind: str,
@@ -669,7 +654,7 @@ def _get_compiled_rsr_gpu_kernel(
                 order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
             )
         )
-        compiled = sched.compiled(_inner_context(ctx)).checking_once()
+        compiled = sched.compiled(inner_opencl_context(ctx)).checking_once()
         per_ctx[key] = compiled
     return compiled
 

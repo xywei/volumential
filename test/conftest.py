@@ -15,7 +15,10 @@ This module owns everything that the whole suite relies on:
   enough that every test that needs it shares one build.
 """
 
+import contextlib
+import ctypes
 import gc
+import sys
 from collections import OrderedDict
 
 import pytest
@@ -59,8 +62,7 @@ XFAIL_OPENCL_PLATFORMS = {
     # volumential nearfield/FMM test paths; keep this visible as an xfail
     # until upstream/backend stability is confirmed.
     "Intel(R) OpenCL": (
-        "known Intel OpenCL backend crash (core dump) on volumential "
-        "nearfield path"
+        "known Intel OpenCL backend crash (core dump) on volumential nearfield path"
     ),
 }
 
@@ -181,7 +183,9 @@ def shared_table_cache(tmp_path_factory):
     )
 
     basetemp = tmp_path_factory.getbasetemp()
-    root_tmp_dir = basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+    root_tmp_dir = (
+        basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+    )
     mem_cache: OrderedDict = OrderedDict()
     _REGISTERED_MEM_CACHES.append(mem_cache)
     default_queue = None
@@ -220,7 +224,9 @@ def shared_table_cache(tmp_path_factory):
         safe_ext = f"{float(root_extent):.12g}".replace("-", "m").replace(".", "p")
         builder = kwargs.get("builder", "auto")
         suffix = "" if builder == "auto" else f"-{builder}"
-        db_path = root_tmp_dir / f"session-nft-{safe_ext}-{dtype_name}{suffix}.sqlite"
+        db_path = (
+            root_tmp_dir / f"session-nft-{safe_ext}-{dtype_name}{suffix}.sqlite"
+        )
         with FileLock(str(db_path) + ".lock"):
             with NFTManager(
                 str(db_path),
@@ -244,19 +250,77 @@ def shared_table_cache(tmp_path_factory):
     return _get
 
 
+def _malloc_trim() -> None:
+    """Return freed glibc heap arenas to the OS on Linux, if available."""
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(Exception):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _clear_in_memory_kernel_and_operator_caches() -> None:
+    """Evict in-memory Loopty and solver caches while keeping disk caches."""
+    # Loopty 0.16 in-memory ISL fact and build-cache maps (disk caches remain).
+    for mod_name, attrs in (
+        ("loopty.verify.decided", ("_KNOWN",)),
+        ("loopty.backends.build_cache", ("_MEMORY_CACHE", "_TERM_DIGEST_CACHE")),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        for attr in attrs:
+            obj = getattr(mod, attr, None)
+            if obj is not None and hasattr(obj, "clear"):
+                with contextlib.suppress(Exception):
+                    obj.clear()
+
+    # Volumential Native-C in-memory caches (Tier-4 disk cache reloads in ~10ms).
+    ncb = sys.modules.get("volumential._runtime.native_c_backend")
+    if ncb is not None and hasattr(ncb, "clear_native_c_cache"):
+        with contextlib.suppress(Exception):
+            ncb.clear_native_c_cache(remove_disk=False)
+
+    # Clear module-level lru_cache and compiled OpenCL caches in heavy FMM/DMK
+    # submodules so unrelated test modules do not accumulate GBs of cached
+    # basis/operator matrices and PoCL binaries on a single xdist worker.
+    prefixes = (
+        "volumential.fmm.",
+        "volumential.dmk.",
+        "volumential._runtime.schedule",
+    )
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith(prefixes):
+            continue
+        for attr_name, obj in list(vars(mod).items()):
+            cc = getattr(obj, "cache_clear", None)
+            if callable(cc):
+                with contextlib.suppress(Exception):
+                    cc()
+            elif attr_name in (
+                "_COMPILED_CACHE",
+                "_OPENCL_COMPILED_CACHE",
+                "_GPU_CYCLIC_CL_CACHE",
+                "_RSR_GPU_COMPILED_CACHE",
+            ) and hasattr(obj, "clear"):
+                with contextlib.suppress(Exception):
+                    obj.clear()
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _reclaim_module_memory():
-    """Evict heavy in-memory table caches and trigger GC between test modules.
+    """Evict heavy in-memory caches and trim heap pages between test modules.
 
     Prevents unbounded RSS accumulation across large Linux CI runs while
-    leaving SQLite-backed near-field table files and compiled OpenCL kernels
-    intact for fast reuse.
+    leaving SQLite-backed near-field table files and Loopty's on-disk
+    compiled kernel caches intact for fast reuse.
     """
     yield
     for cache in _REGISTERED_MEM_CACHES:
         while len(cache) > 2:
             cache.popitem(last=False)
+    _clear_in_memory_kernel_and_operator_caches()
     gc.collect()
+    _malloc_trim()
 
 
 @pytest.fixture(scope="session")

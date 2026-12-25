@@ -38,7 +38,7 @@ from loopty import (
 )
 from loopty.math import bit_and, exp2, rshift, where
 
-from volumential._runtime.device import to_host
+from volumential._runtime.device import inner_opencl_context, to_host
 from volumential._runtime.native_c_backend import (
     HostScratchPool,
     NativeCKernel,
@@ -3359,7 +3359,7 @@ def run_exp_rsr_cyclic_m2m_opencl(
     comp_m = ctx_cache.get(key_m)
     if comp_m is None:
         sched_m = exp_rsr_cyclic_m2m_gpu_schedule(deg_cap, ch_cap, wg_ch, wg_deg, dt)
-        comp_m = sched_m.compiled(queue.context).checking_once(
+        comp_m = sched_m.compiled(inner_opencl_context(queue.context)).checking_once(
             "child_ids", "sh_of_nch"
         )
         ctx_cache[key_m] = comp_m
@@ -3368,7 +3368,7 @@ def run_exp_rsr_cyclic_m2m_opencl(
     comp_u = ctx_cache.get(key_u)
     if comp_u is None:
         sched_u = exp_rsr_cyclic_m2m_unpack_gpu_schedule(wg_unp, dt)
-        comp_u = sched_u.compiled(queue.context).checking_once(
+        comp_u = sched_u.compiled(inner_opencl_context(queue.context)).checking_once(
             "deg_of_sh", "ch_of_sh", "dst_parent"
         )
         ctx_cache[key_u] = comp_u
@@ -3465,7 +3465,7 @@ def run_exp_rsr_cyclic_l2l_opencl(
     comp_l = ctx_cache.get(key_l)
     if comp_l is None:
         sched_l = exp_rsr_cyclic_l2l_gpu_schedule(deg_cap, ch_cap, wg_ch, wg_deg, dt)
-        comp_l = sched_l.compiled(queue.context).checking_once(
+        comp_l = sched_l.compiled(inner_opencl_context(queue.context)).checking_once(
             "src_parent", "sh_of_nch"
         )
         ctx_cache[key_l] = comp_l
@@ -3474,7 +3474,7 @@ def run_exp_rsr_cyclic_l2l_opencl(
     comp_s = ctx_cache.get(key_s)
     if comp_s is None:
         sched_s = exp_rsr_cyclic_l2l_scatter_gpu_schedule(wg_sc, dt)
-        comp_s = sched_s.compiled(queue.context).checking_once(
+        comp_s = sched_s.compiled(inner_opencl_context(queue.context)).checking_once(
             "deg_of_sh",
             "ch_of_sh",
             "child_parent_idx",
