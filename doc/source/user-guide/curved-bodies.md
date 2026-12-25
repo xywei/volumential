@@ -151,7 +151,7 @@ precision, in all these cases and at all kinds of points. That is the accuracy f
 the *given* density. How well the density continues the source is a separate
 question, and the flags above are about that.
 
-One thousand points on the wall take about 26 seconds with one thread and 16
+One thousand points on the wall take about 22 seconds with one thread and 12
 seconds with four on an old CPU ($16^3$ boxes, half of them with a density). The
 time of the point sums grows with the number of boxes that hold a density.
 
