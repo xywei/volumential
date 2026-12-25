@@ -53,6 +53,7 @@ from volumential.fmm.wideband_fmm.clenshaw_m2l import (
     expand_plan_for_channels,
 )
 from volumential.fmm.wideband_fmm.pswf_interp import (
+    InterpBackend,
     PSWFLevelTransferPlan,
     apply_pswf_octant_l2l,
     apply_pswf_octant_m2m,
@@ -364,21 +365,59 @@ def _build_subwavelength_level_ops(
     proj_src = v_basis * w_u[:, None]  # (n_quad, n_modes)
 
     # Canonical List-2 M2L matrices for active cousin offsets:
-    # M2L_c[m, n] = int_tgt int_src conj(phi_m(u_t)) G_k(d_c + H*(u_t - u_s))
-    # phi_n(u_s) du_s du_t
+    # M2L_c[m, n] = int_tgt int_src phi_m(u_t) G_k(d_c + H*(u_t - u_s))
+    # phi_n(u_s) du_s du_t.
+    # Exploit exact hyperoctahedral symmetry (O_h in 3D: 316 offsets -> 16
+    # canonical orbits; D_4 in 2D: 40 offsets -> 7 orbits) so quadrature
+    # Green's matrices are built only once per canonical orbit!
     nc = m2l_plan.n_active_cousins
     n_m = basis.n_modes
     m2l_ops = np.zeros((nc, n_m, n_m), dtype=np.complex128)
     pts_phys = pts_u * h
+    diff_base = pts_phys[:, None, :] - pts_phys[None, :, :]
+    mi = basis.multi_indices
+    mi_map = {tuple(int(v) for v in row): i for i, row in enumerate(mi)}
+    q_mat = basis.Q
+
+    orbit_mats: dict[tuple[int, ...], np.ndarray] = {}
+    u_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], np.ndarray] = {}
+
     for c_idx in range(nc):
-        d_vec = m2l_plan.active_offsets[c_idx].astype(np.float64) * h
-        diff = (pts_phys[:, None, :] - pts_phys[None, :, :]) + d_vec[None, None, :]
-        r = np.linalg.norm(diff, axis=2)
-        if dim == 3:
-            g_mat = np.exp(1j * k * r) / (4.0 * math.pi * r)
-        else:
-            g_mat = (0.25j) * special.hankel1(0, k * r)
-        m2l_ops[c_idx] = (proj_loc @ g_mat) @ proj_src
+        d = m2l_plan.active_offsets[c_idx]
+        abs_d = np.abs(d)
+        ord_idx = np.argsort(abs_d, kind="stable")
+        d_orb = tuple(int(abs_d[int(r)]) for r in ord_idx)
+        pi = [0] * dim
+        for r in range(dim):
+            pi[int(ord_idx[r])] = r
+        sigma = tuple(-1 if int(d[a]) < 0 else 1 for a in range(dim))
+
+        if d_orb not in orbit_mats:
+            d_vec = np.asarray(d_orb, dtype=np.float64) * h
+            r_mat = np.linalg.norm(diff_base + d_vec[None, None, :], axis=2)
+            if dim == 3:
+                g_mat = np.exp(1j * k * r_mat) / (4.0 * math.pi * r_mat)
+            else:
+                g_mat = (0.25j) * special.hankel1(0, k * r_mat)
+            orbit_mats[d_orb] = (proj_loc @ g_mat) @ proj_src
+
+        g_key = (sigma, tuple(pi))
+        u_g = u_cache.get(g_key)
+        if u_g is None:
+            perm_idx = np.empty(mi.shape[0], dtype=np.int32)
+            sgn = np.ones(mi.shape[0], dtype=np.float64)
+            for row_i, al in enumerate(mi):
+                beta = [0] * dim
+                s_val = 1.0
+                for a in range(dim):
+                    beta[pi[a]] = int(al[a])
+                    if sigma[a] < 0 and (int(al[a]) & 1):
+                        s_val = -s_val
+                perm_idx[row_i] = mi_map[tuple(beta)]
+                sgn[row_i] = s_val
+            u_g = np.ascontiguousarray(q_mat.T @ (sgn[:, None] * q_mat[perm_idx, :]))
+            u_cache[g_key] = u_g
+        m2l_ops[c_idx] = (u_g @ orbit_mats[d_orb]) @ u_g.T
 
     # Child <-> Parent M2M / L2L operators (2^d octants)
     n_oct = 1 << dim
@@ -930,6 +969,9 @@ class WidebandFMMEngine:
             mp_rok[bp.switch_level] = par_sig
             timings["bridge_s"] += time.perf_counter() - t0
 
+        interp_backend: InterpBackend = (
+            "numpy" if self.config.backend == "numpy" else "loopty-c"
+        )
         # Rokhlin M2M (pswf0 + 8x octant phase butterfly)
         t0 = time.perf_counter()
         for ell in range(bp.switch_level, 2, -1):
@@ -946,7 +988,7 @@ class WidebandFMMEngine:
                     mc[:, ch_idx, :],
                     lvl_p.child_slots,
                     lvl_p.child_mask,
-                    backend=self.config.backend,
+                    backend=interp_backend,
                 )
             mp_rok[ell - 1] = par_sig
         timings["m2m_s"] += time.perf_counter() - t0
@@ -962,7 +1004,7 @@ class WidebandFMMEngine:
                     g_ell,
                     bp.dense_tables[ell],
                     mp_rok[ell],
-                    backend=self.config.backend,
+                    backend=interp_backend,
                     apply_quadrature_weights=True,
                 )
             else:
@@ -1005,7 +1047,7 @@ class WidebandFMMEngine:
                     lp[:, ch_idx, :],
                     lvl_c.parent_idx,
                     lvl_c.child_octant,
-                    backend=self.config.backend,
+                    backend=interp_backend,
                 )
         timings["l2l_s"] += time.perf_counter() - t0
 

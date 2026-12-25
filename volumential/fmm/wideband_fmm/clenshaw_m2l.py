@@ -44,7 +44,7 @@ from volumential.fmm.wideband_fmm.signature_grid import (
 )
 
 
-M2LBackend = Literal["loopty-c", "numpy"]
+M2LBackend = Literal["loopty-c", "numpy", "opencl", "cuda", "auto"]
 
 
 @dataclass(frozen=True)
@@ -182,10 +182,17 @@ def build_cousin_grouped_m2l_plan(
             pair_tgt=np.zeros((0,), dtype=np.int32),
         )
 
-    # Fast hash map from integer coordinates to box index.
-    coord_to_idx: dict[tuple[int, ...], int] = {
-        tuple(int(v) for v in row): idx for idx, row in enumerate(coords)
-    }
+    # Vectorized int64 packed-key lookup (handles up to 2^20 boxes per axis).
+    if dim == 2:
+        keys = (coords[:, 0].astype(np.int64) << 24) | coords[:, 1].astype(np.int64)
+    else:
+        keys = (
+            (coords[:, 0].astype(np.int64) << 40)
+            | (coords[:, 1].astype(np.int64) << 20)
+            | coords[:, 2].astype(np.int64)
+        )
+    key_order = np.argsort(keys, kind="mergesort")
+    sorted_keys = keys[key_order]
 
     # For each canonical offset d = b_t - b_s, check vectorized membership and
     # parent-colleague condition |floor(b_t/2) - floor(b_s/2)|_inf <= 1.
@@ -196,23 +203,30 @@ def build_cousin_grouped_m2l_plan(
 
     for cid, d_vec in enumerate(canon.offsets):
         tgt_coords = coords + d_vec[None, :]
+        nonneg_mask = np.all(tgt_coords >= 0, axis=1)
         parents_t = tgt_coords >> 1
-        colleague_mask = np.max(np.abs(parents_t - parents_s), axis=1) <= 1
+        colleague_mask = nonneg_mask & (
+            np.max(np.abs(parents_t - parents_s), axis=1) <= 1
+        )
         cand_s = np.nonzero(colleague_mask)[0]
         if cand_s.size == 0:
             continue
-        s_list: list[int] = []
-        t_list: list[int] = []
-        for s_idx in cand_s:
-            key = tuple(int(v) for v in tgt_coords[s_idx])
-            t_idx = coord_to_idx.get(key)
-            if t_idx is not None:
-                s_list.append(int(s_idx))
-                t_list.append(t_idx)
-        if s_list:
+        tc = tgt_coords[cand_s]
+        if dim == 2:
+            t_keys = (tc[:, 0].astype(np.int64) << 24) | tc[:, 1].astype(np.int64)
+        else:
+            t_keys = (
+                (tc[:, 0].astype(np.int64) << 40)
+                | (tc[:, 1].astype(np.int64) << 20)
+                | tc[:, 2].astype(np.int64)
+            )
+        pos = np.searchsorted(sorted_keys, t_keys)
+        pos_safe = np.minimum(pos, n_boxes - 1)
+        hit = (pos < n_boxes) & (sorted_keys[pos_safe] == t_keys)
+        if np.any(hit):
             active_ids.append(cid)
-            grouped_src.append(np.asarray(s_list, dtype=np.int32))
-            grouped_tgt.append(np.asarray(t_list, dtype=np.int32))
+            grouped_src.append(cand_s[hit].astype(np.int32, copy=False))
+            grouped_tgt.append(key_order[pos_safe[hit]].astype(np.int32, copy=False))
 
     return _assemble_grouped_plan(
         dim=dim,
@@ -628,13 +642,44 @@ def apply_clenshaw_m2l(
     *,
     backend: M2LBackend = "loopty-c",
     apply_quadrature_weights: bool = False,
+    queue: object | None = None,
+    gpu_dtype: object = "float64",
+    tile_size: int = 4,
+    wg_dir: int = 128,
 ) -> np.ndarray:
     """Apply L1-resident box-tiled Clenshaw :math:`T_L` M2L to complex signatures.
 
     Accepts ``multipoles`` of shape ``(n_boxes, n_dir)`` (single channel) or
     ``(n_boxes, n_channels, n_dir)`` (multi-channel; flattened to
     ``(n_boxes * n_channels, n_dir)`` matching ``plan.n_channels``).
+
+    Supports CPU backends (``"loopty-c"``, ``"numpy"``) and GPU backends
+    (``"opencl"``, ``"cuda"`` via an NVIDIA OpenCL/CUDA queue, or ``"auto"``).
     """
+    resolved = backend
+    if resolved == "auto":
+        if queue is not None:
+            resolved = "opencl"
+        elif native_c_available():
+            resolved = "loopty-c"
+        else:
+            resolved = "numpy"
+
+    if resolved in ("opencl", "cuda"):
+        from volumential.fmm.wideband_fmm._gpu import run_clenshaw_m2l_opencl
+
+        return run_clenshaw_m2l_opencl(
+            plan,
+            grid,
+            coeff_table,
+            multipoles,
+            queue=queue,
+            dtype=gpu_dtype,
+            tile_size=tile_size,
+            wg_dir=wg_dir,
+            apply_quadrature_weights=apply_quadrature_weights,
+        )
+
     orig_shape = multipoles.shape
     if multipoles.ndim == 3:
         n_b, n_ch, n_d = multipoles.shape
@@ -652,7 +697,7 @@ def apply_clenshaw_m2l(
     out_re = np.empty_like(src_re)
     out_im = np.empty_like(src_im)
     apply_clenshaw_m2l_split(
-        plan, grid, coeff_table, src_re, src_im, out_re, out_im, backend=backend
+        plan, grid, coeff_table, src_re, src_im, out_re, out_im, backend=resolved
     )
     out = unpack_signatures_split(out_re, out_im, grid)
     if apply_quadrature_weights:
