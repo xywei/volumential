@@ -3,8 +3,8 @@
 
 The source ``f = cos(k . x)`` is given at the box nodes inside a ball and
 nowhere else: the other entries are NaN.
-``volumential.extensions.SourceExtension3D`` extends it to the boxes that the wall
-cuts and to a layer around the body. The volume solver then gives ``u``
+``volumential.extensions.SourceExtension3D`` extends it to the boxes that the
+boundary cuts and to a layer around the body. The volume solver then gives ``u``
 with ``-Laplacian(u) = f`` in the body.
 
 ``u`` minus the known solution ``f / |k|^2`` is harmonic in the body. So its mean

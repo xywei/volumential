@@ -21,7 +21,7 @@ corners. The value of :math:`u` is still well defined everywhere.
 
 It sums directly, so the time grows with the number of points times the number of
 boxes that hold a density. It is meant for thousands of points, such as the nodes
-of a wall, and not for a whole mesh.
+of a boundary, and not for a whole mesh.
 """
 
 from __future__ import annotations

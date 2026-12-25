@@ -14,13 +14,13 @@ Tables and numerics
 : [#412](https://github.com/xywei/volumential/pull/412): the 3D Laplace volume
   potential of a nodal density at arbitrary points, also where the density jumps
   between boxes: {func}`~volumential.fmm.point_potential.potential_at_points`. It
-  gives accurate values on the wall of a body
+  gives accurate values on the boundary of a body
   ({doc}`user-guide/curved-bodies`).
 
 : [#411](https://github.com/xywei/volumential/pull/411): extend a source that is
   known only inside a smooth curved 3D body to a uniform box mesh of order 8, so
   that any volume solver can take it. {class}`~volumential.extensions.source_extension_3d.SourceExtension3D`
-  takes a signed distance or wall samples, reads values inside the body only,
+  takes a signed distance or boundary samples, reads values inside the body only,
   and flags every box where the extension is not trusted
   ({doc}`user-guide/curved-bodies`).
 

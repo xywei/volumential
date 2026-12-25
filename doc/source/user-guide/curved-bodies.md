@@ -1,21 +1,21 @@
 # Sources in curved 3D bodies
 
 A box solver needs a density that is smooth on every box. A source that is known
-only inside a curved body gives none: the wall cuts through boxes, and a density
+only inside a curved body gives none: the boundary cuts through boxes, and a density
 that jumps to zero there costs almost all accuracy.
 {class}`~volumential.extensions.source_extension_3d.SourceExtension3D` removes the jump. It takes the
 values of the source at the box nodes *inside* the body and returns an ordinary
 density on the whole box mesh:
 
 - on boxes inside the body, the given values,
-- on boxes that the wall cuts, a polynomial of degree 9 to 12 that is fitted to
+- on boxes that the boundary cuts, a polynomial of degree 9 to 12 that is fitted to
   the values inside,
 - on a layer of boxes around the body, the polynomial of the nearest cut box,
 - zero elsewhere.
 
 The potential $u$ of this density solves $-\Delta u = f$ in the body. The curved
-wall is never replaced by a plane. Boundary conditions are a separate step: add a
-harmonic function, for example a layer potential, that corrects $u$ on the wall.
+boundary is never replaced by a plane. Boundary conditions are a separate step: add a
+harmonic function, for example a layer potential, that corrects $u$ on the boundary.
 
 ## Example
 
@@ -49,8 +49,8 @@ right layout. The complete program `examples/poisson3d_curved_body.py` goes on
 with the volume solve and checks the potential.
 
 A body can also be given by samples, for example from a CAD model:
-`CurvedBody.from_samples(wall_points, wall_normals, inside=None)`. The gaps
-between wall points may be at most a quarter of a box width. If the sampled wall
+`CurvedBody.from_samples(boundary_points, boundary_normals, inside=None)`. The gaps
+between boundary points may be at most a quarter of a box width. If the sampled boundary
 is not accurate enough to tell on which side a node lies, pass the known answer
 as `node_inside`.
 
@@ -59,7 +59,7 @@ seconds for each cut box. It can be shared by several threads (`workers=4`).
 Each `extend` afterwards costs a few milliseconds for each cut box.
 
 How fine must the mesh be? As a rule of thumb, let the smallest radius of the
-wall be three box widths or more. A ball passes with a radius of 2.8 box widths
+boundary be three box widths or more. A ball passes with a radius of 2.8 box widths
 and is flagged with 2.4. A torus passes with a tube of 3.5 box widths and is
 flagged with 2.
 
@@ -74,8 +74,8 @@ are no guarantee. `extension.flags` and `result.flags` hold one
 | --- | --- | --- |
 | `NO_FIT` | too few nodes inside the body near this box | finer boxes |
 | `NOISY_FIT` | the fit amplifies noise in the values more than tenfold | finer boxes |
-| `COARSE_WALL` | the wall bends too much for a box of this size | finer boxes |
-| `FOLDED_WALL` | an edge, a corner, a thin part or a narrow gap in the box | finer boxes; an edge stays flagged |
+| `COARSE_BOUNDARY` | the boundary bends too much for a box of this size | finer boxes |
+| `FOLDED_BOUNDARY` | an edge, a corner, a thin part or a narrow gap in the box | finer boxes; an edge stays flagged |
 | `UNRESOLVED_SOURCE` | the source varies too fast for the box or its fit | finer boxes |
 
 `extend` raises {class}`~volumential.extensions.source_extension_3d.SourceExtensionError` if a box
@@ -102,14 +102,14 @@ errors below about $10^{-7}$:
 Keep the default `layer_width=1.75`. It guarantees that no neighbour of a cut box
 is empty.
 
-## Values on the wall and at other points
+## Values on the boundary and at other points
 
 The extended density jumps between boxes. Two neighbouring cut boxes carry
 different polynomials, and these jumps shrink quickly with the box width. The jump
 at the outer end of the layer is as large as the source and does not shrink. Where
 the density jumps, the second derivatives of $u$ jump too. The values of $u$ at the
 box nodes are not harmed. But between the nodes the box polynomials of $u$ no
-longer converge with the full order. This matters on the wall, where boundary
+longer converge with the full order. This matters on the boundary, where boundary
 values are needed.
 
 {func}`~volumential.fmm.point_potential.potential_at_points` computes $u$ at any
@@ -119,7 +119,7 @@ exactly, so jumps do no harm. Points may lie on faces, edges and corners.
 ```python
 from volumential.fmm import potential_at_points
 
-u_wall = potential_at_points(nodes, result.density, wall_points)
+u_boundary = potential_at_points(nodes, result.density, boundary_points)
 ```
 
 The table compares this with plain interpolation of accurate nodal values. The
@@ -127,7 +127,7 @@ source is $\cos(k \cdot x + 0.3)$ with $|k| = 4.39$, the largest $|u|$ in the cu
 boxes is 0.07 to 0.09, and the mesh has $n^3$ boxes on $[-1, 1]^3$. The errors are
 the largest ones at up to 360 random points in up to 12 cut boxes.
 
-| body | $n$ | interpolation, on faces | interpolation, on the wall |
+| body | $n$ | interpolation, on faces | interpolation, on the boundary |
 | --- | --- | --- | --- |
 | ball, radius 0.7 | 8 | 2.9e-11 | 1.6e-11 |
 | | 16 | 3.4e-11 | 2.6e-11 |
@@ -137,21 +137,22 @@ the largest ones at up to 360 random points in up to 12 cut boxes.
 | | 32 | 8.5e-12 | 3.4e-12 |
 
 So interpolation loses its order: from the coarsest to the finest mesh the largest
-error on the wall falls with an observed order of about 1.5 (ball) and 1.9 (torus).
+error on the boundary falls with an observed order of about 1.5 (ball) and 1.9 (torus).
 It is still small here. A source that the mesh hardly resolves makes it larger:
-with $|k| = 8.78$ and $n = 8$ it was 1.4e-9 on the wall of the ball and 7.1e-9 on
+with $|k| = 8.78$ and $n = 8$ it was 1.4e-9 on the boundary of the ball and 7.1e-9 on
 edges, and some boxes were flagged.
 
 The large jump at the outer end of the layer is the main cause. With
-`layer_width=2.75` on the ball at $n = 16$, the error on the wall fell from 2.6e-11
+`layer_width=2.75` on the ball at $n = 16$, the error on the boundary fell from 2.6e-11
 to 2.1e-13. The price is more boxes with a density.
 
 `potential_at_points` differed by at most 8e-16 from a slow reference in extended
-precision, in all these cases and at all kinds of points. That is the accuracy for
-the *given* density. How well the density continues the source is a separate
+precision. This was checked at 4 points for each of these cases and each kind of
+point (inside boxes, on faces, edges, corners and the boundary). That is the
+accuracy for the *given* density. How well the density continues the source is a separate
 question, and the flags above are about that.
 
-One thousand points on the wall take about 22 seconds with one thread and 12
+One thousand points on the boundary take about 22 seconds with one thread and 12
 seconds with four on an old CPU ($16^3$ boxes, half of them with a density). The
 time of the point sums grows with the number of boxes that hold a density.
 
@@ -164,6 +165,6 @@ time of the point sums grows with the number of boxes that hold a density.
 - Edges and corners of the body are flagged, not treated.
 - The noise limit is for the fitted polynomial on the piece of the body in a cut
   box. The density stores its values at all 512 nodes of the box, and the solver
-  interpolates those. Where the wall cuts off only a tiny piece, noise in the
+  interpolates those. Where the boundary cuts off only a tiny piece, noise in the
   source values can grow by much more than tenfold without a flag. This matters
   for noisy data and hardly for a source that is known to rounding.

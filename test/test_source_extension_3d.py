@@ -92,7 +92,7 @@ def points_inside(distance, n: int = 60000) -> np.ndarray:
 
 def sphere_mean_defect(grid: Grid, density: np.ndarray, exact, centre, radius):
     """How far ``u - exact`` is from the mean value property."""
-    # The difference is harmonic only up to the wall. A rule with 10 points in z
+    # The difference is harmonic only up to the boundary. A rule with 10 points in z
     # leaves an error of up to 5e-10 here, one with 20 points less than 1e-14.
     z, w = leggauss(20)
     angle = np.pi * (np.arange(40) + 0.5) / 20
@@ -165,7 +165,7 @@ def test_potential_solves_the_poisson_equation_in_the_body(small_ball):
 
     defect = sphere_mean_defect(grid, density, exact, SHIFT, 0.35)
     assert defect < 1e-10
-    # the same with the source cut off at the wall is far from a solution
+    # the same with the source cut off at the boundary is far from a solution
     cut_off = np.where(extension.needed, values, 0.0)
     assert sphere_mean_defect(grid, cut_off, exact, SHIFT, 0.35) > 1e4 * defect
 
@@ -324,28 +324,28 @@ def test_narrow_gap_is_flagged(few_regions):
     grid = Grid(8)
     # the hole of the torus is 0.4 boxes wide
     _, flags = _flags(grid, torus(0.35, 0.30))
-    assert flags & BoxFlag.FOLDED_WALL
+    assert flags & BoxFlag.FOLDED_BOUNDARY
 
 
 def test_edge_is_flagged(few_regions):
     grid = Grid(8)
 
     def lens(x: np.ndarray) -> np.ndarray:
-        """Two balls: the wall has an edge where they meet."""
+        """Two balls: the boundary has an edge where they meet."""
         y, offset = x - SHIFT, np.array([0, 0, 0.35])
         a = np.linalg.norm(y - offset, axis=1) - 0.6
         b = np.linalg.norm(y + offset, axis=1) - 0.6
         return np.maximum(a, b)
 
     _, flags = _flags(grid, lens)
-    assert flags & BoxFlag.FOLDED_WALL
+    assert flags & BoxFlag.FOLDED_BOUNDARY
 
 
-def test_coarse_wall_and_noisy_fit_are_flagged(monkeypatch):
+def test_coarse_boundary_and_noisy_fit_are_flagged(monkeypatch):
     grid, distance = Grid(8), ball(0.5)
     monkeypatch.setattr(module, "_REGIONS", [((1.5, 1.5, 1.5), 9)])
     _, flags = _flags(grid, distance)
-    assert flags & BoxFlag.COARSE_WALL
+    assert flags & BoxFlag.COARSE_BOUNDARY
     assert flags & BoxFlag.NOISY_FIT
 
 
