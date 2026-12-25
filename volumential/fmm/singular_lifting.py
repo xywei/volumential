@@ -1034,6 +1034,59 @@ def _duffy_box_log_integral_2d(
     return total
 
 
+def _sinh_box_log_integral_2d(
+    target: np.ndarray,
+    box: np.ndarray,
+    box_coeffs: np.ndarray,
+    gl_nodes: np.ndarray,
+    *,
+    n_pts: int = 24,
+) -> float:
+    """Integrate :math:`G_{2\\mathrm{D}}(x-y) I_{B,p}[f](y)` for near targets.
+
+    Uses the 1D sinh substitution :math:`z = t_k + d_{\\mathrm{box}} \\sinh(\\sigma)`
+    along each axis so every quadrature node stays strictly inside the box
+    while clustering exponentially near the closest boundary point.
+    """
+    x0, x1, y0, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    tx, ty = float(target[0]), float(target[1])
+    dx_out = max(x0 - tx, 0.0, tx - x1)
+    dy_out = max(y0 - ty, 0.0, ty - y1)
+    d_box = max(math.hypot(dx_out, dy_out), 1e-12)
+
+    def _sinh_1d(a: float, b: float, c_tgt: float) -> tuple[np.ndarray, np.ndarray]:
+        if a < c_tgt < b:
+            p1, w1 = _sinh_1d(a, c_tgt, c_tgt)
+            p2, w2 = _sinh_1d(c_tgt, b, c_tgt)
+            return np.concatenate([p1, p2]), np.concatenate([w1, w2])
+        sig1 = math.asinh((a - c_tgt) / d_box)
+        sig2 = math.asinh((b - c_tgt) / d_box)
+        n_use = max(n_pts, math.ceil(2.5 * abs(sig2 - sig1)))
+        sr, wsr = leggauss(n_use)
+        sig = 0.5 * (sig2 - sig1) * sr + 0.5 * (sig1 + sig2)
+        wsig = 0.5 * (sig2 - sig1) * wsr
+        pts = c_tgt + d_box * np.sinh(sig)
+        wts = d_box * np.cosh(sig) * wsig
+        return pts, wts
+
+    sx, wx = _sinh_1d(x0, x1, tx)
+    sy, wy = _sinh_1d(y0, y1, ty)
+
+    cx = 0.5 * (x0 + x1)
+    hx = 0.5 * (x1 - x0)
+    cy = 0.5 * (y0 + y1)
+    hy = 0.5 * (y1 - y0)
+    mx = _lagrange_interp_matrix_1d(gl_nodes, (sx - cx) / hx)
+    my = _lagrange_interp_matrix_1d(gl_nodes, (sy - cy) / hy)
+    f_sub = mx @ box_coeffs @ my.T
+
+    dx_s = sx[:, None] - tx
+    dy_s = sy[None, :] - ty
+    r_s = np.hypot(dx_s, dy_s)
+    g_s = (1.0 / (2.0 * np.pi)) * np.log(r_s)
+    return float(np.sum(g_s * f_sub * wx[:, None] * wy[None, :]))
+
+
 def evaluate_uniform_box_potential_2d(
     targets: np.ndarray,
     boxes: np.ndarray,
@@ -1156,15 +1209,26 @@ def evaluate_uniform_box_potential_2d(
                     n_v=duffy_order + 10,
                 )
             else:
-                f_sub = sub_interp @ box_vals[bi] @ sub_interp.T  # (m, m)
-                sx = cx[bi] + hx[bi] * sub_xi
-                sy = cy[bi] + hy[bi] * sub_xi
-                dx_s = sx[:, None] - tgt[0]
-                dy_s = sy[None, :] - tgt[1]
-                r_s = np.sqrt(dx_s * dx_s + dy_s * dy_s)
-                g_s = (1.0 / (2.0 * np.pi)) * np.log(r_s)
-                w_s = (hx[bi] * hy[bi]) * sub_wi[:, None] * sub_wi[None, :]
-                out[ti] += float(np.sum(g_s * f_sub * w_s))
+                dx_out = max(b[0] - tgt[0], 0.0, tgt[0] - b[1])
+                dy_out = max(b[2] - tgt[1], 0.0, tgt[1] - b[3])
+                if math.hypot(dx_out, dy_out) < 0.25 * box_h[bi]:
+                    out[ti] += _sinh_box_log_integral_2d(
+                        tgt,
+                        b,
+                        box_vals[bi],
+                        gl_x,
+                        n_pts=max(duffy_order + 8, 26),
+                    )
+                else:
+                    f_sub = sub_interp @ box_vals[bi] @ sub_interp.T  # (m, m)
+                    sx = cx[bi] + hx[bi] * sub_xi
+                    sy = cy[bi] + hy[bi] * sub_xi
+                    dx_s = sx[:, None] - tgt[0]
+                    dy_s = sy[None, :] - tgt[1]
+                    r_s = np.sqrt(dx_s * dx_s + dy_s * dy_s)
+                    g_s = (1.0 / (2.0 * np.pi)) * np.log(r_s)
+                    w_s = (hx[bi] * hy[bi]) * sub_wi[:, None] * sub_wi[None, :]
+                    out[ti] += float(np.sum(g_s * f_sub * w_s))
 
     return out
 
@@ -1609,8 +1673,12 @@ def build_normal_collar_field_2d(
     n_normal: int = 16,
 ) -> SingularField:
     """Wrap :func:`normal_collar_collapse_2d` as a :class:`SingularField`."""
+    if boundary.curvatures is None:
+        raise ValueError(
+            "boundary.curvatures must be provided for 2D normal-collar collapse."
+        )
     g_b = np.asarray(g_boundary, dtype=np.float64).copy()
-    curv = 1.0 if boundary.curvatures is None else boundary.curvatures
+    curv = np.asarray(boundary.curvatures, dtype=np.float64).copy()
 
     def _eval(targets: np.ndarray) -> np.ndarray:
         return normal_collar_collapse_2d(
@@ -1649,11 +1717,14 @@ def build_normal_collar_field_3d(
     n_normal: int = 16,
 ) -> SingularField:
     """Wrap :func:`normal_collar_collapse_3d` as a :class:`SingularField`."""
+    if boundary.mean_curvature is None or boundary.gauss_curvature is None:
+        raise ValueError(
+            "boundary.mean_curvature and boundary.gauss_curvature must be "
+            "provided for 3D normal-collar collapse."
+        )
     g_b = np.asarray(g_boundary, dtype=np.float64).copy()
-    h_mean = 1.0 if boundary.mean_curvature is None else boundary.mean_curvature
-    k_gauss = (
-        1.0 if boundary.gauss_curvature is None else boundary.gauss_curvature
-    )
+    h_mean = np.asarray(boundary.mean_curvature, dtype=np.float64).copy()
+    k_gauss = np.asarray(boundary.gauss_curvature, dtype=np.float64).copy()
 
     def _eval(targets: np.ndarray) -> np.ndarray:
         return normal_collar_collapse_3d(
@@ -1726,30 +1797,62 @@ def _quadrature_on_segment_2d(
     grade_start: bool = False,
     grade_end: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build Gauss--Legendre (optionally corner-graded) nodes on a 2D segment."""
+    """Build Gauss--Legendre (optionally corner-graded) nodes on a 2D segment.
+
+    Nodes on end-graded panels are constructed from small offsets relative to
+    the graded endpoint ``p1`` (avoiding floating-point cancellation at deep
+    dyadic levels).
+    """
     gl_x, gl_w = leggauss(n_gl)
     vec = p1 - p0
     length = float(np.linalg.norm(vec))
     tangent = vec / length
-    intervals = (
-        _dyadic_1d_intervals(
-            length,
-            n_levels,
-            grade_start=grade_start,
-            grade_end=grade_end,
+
+    def _map_from_anchor(
+        anchor: np.ndarray,
+        direction: np.ndarray,
+        seg_len: float,
+        levels: int,
+        *,
+        reverse: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        intervals = (
+            _dyadic_1d_intervals(
+                seg_len, levels, grade_start=True, grade_end=False
+            )
+            if levels > 0
+            else [(0.0, seg_len)]
         )
-        if (grade_start or grade_end) and n_levels > 0
-        else [(0.0, length)]
-    )
-    pts_list = []
-    wts_list = []
-    for a, b in intervals:
-        s_pts = 0.5 * (b - a) * gl_x + 0.5 * (a + b)
-        s_wts = 0.5 * (b - a) * gl_w
-        pts_list.append(p0[None, :] + s_pts[:, None] * tangent[None, :])
-        wts_list.append(s_wts)
-    pts = np.vstack(pts_list)
-    wts = np.concatenate(wts_list)
+        p_blocks = []
+        w_blocks = []
+        for a, b in intervals:
+            s_pts = 0.5 * (b - a) * gl_x + 0.5 * (a + b)
+            s_wts = 0.5 * (b - a) * gl_w
+            p_blocks.append(anchor[None, :] + s_pts[:, None] * direction[None, :])
+            w_blocks.append(s_wts)
+        pts_arr = np.vstack(p_blocks)
+        wts_arr = np.concatenate(w_blocks)
+        if reverse:
+            return pts_arr[::-1].copy(), wts_arr[::-1].copy()
+        return pts_arr, wts_arr
+
+    if grade_start and grade_end and n_levels > 0:
+        half = 0.5 * length
+        pts_l, wts_l = _map_from_anchor(p0, tangent, half, n_levels)
+        pts_r, wts_r = _map_from_anchor(
+            p1, -tangent, half, n_levels, reverse=True
+        )
+        pts = np.vstack([pts_l, pts_r])
+        wts = np.concatenate([wts_l, wts_r])
+    elif grade_end and not grade_start and n_levels > 0:
+        pts, wts = _map_from_anchor(
+            p1, -tangent, length, n_levels, reverse=True
+        )
+    elif grade_start and n_levels > 0:
+        pts, wts = _map_from_anchor(p0, tangent, length, n_levels)
+    else:
+        pts, wts = _map_from_anchor(p0, tangent, length, 0)
+
     nrms = np.broadcast_to(normal[None, :], pts.shape).copy()
     return pts, nrms, wts
 
@@ -1834,7 +1937,16 @@ def build_sector_boundary_2d(
     points = np.vstack([p_e1, *p_arc_list, p_e2])
     normals = np.vstack([n_e1, *n_arc_list, n_e2])
     weights = np.concatenate([w_e1, *w_arc_list, w_e2])
-    return BoundaryMesh2D(points=points, normals=normals, weights=weights)
+    curvatures = np.concatenate(
+        [
+            np.zeros(p_e1.shape[0], dtype=np.float64),
+            np.full(sum(len(p) for p in p_arc_list), 1.0 / radius, dtype=np.float64),
+            np.zeros(p_e2.shape[0], dtype=np.float64),
+        ]
+    )
+    return BoundaryMesh2D(
+        points=points, normals=normals, weights=weights, curvatures=curvatures
+    )
 
 
 def build_lshape_boundary_2d(
@@ -1931,10 +2043,12 @@ def build_lshape_boundary_2d(
                 nrms_list.append(n)
                 wts_list.append(w)
 
+    points = np.vstack(pts_list)
     return BoundaryMesh2D(
-        points=np.vstack(pts_list),
+        points=points,
         normals=np.vstack(nrms_list),
         weights=np.concatenate(wts_list),
+        curvatures=np.zeros(points.shape[0], dtype=np.float64),
     )
 
 
@@ -2023,8 +2137,12 @@ def build_cube_boundary_3d(
             nrms_list.append(np.tile(nrm_arr, (len(u_flat), 1)))
             wts_list.append(ww.copy())
 
+    points = np.vstack(pts_list)
+    zeros = np.zeros(points.shape[0], dtype=np.float64)
     return BoundaryMesh3D(
-        points=np.vstack(pts_list),
+        points=points,
         normals=np.vstack(nrms_list),
         weights=np.concatenate(wts_list),
+        mean_curvature=zeros,
+        gauss_curvature=zeros.copy(),
     )

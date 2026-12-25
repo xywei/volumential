@@ -28,6 +28,8 @@ from numpy.polynomial.legendre import leggauss
 from scipy.special import roots_jacobi, spherical_jn, spherical_yn
 
 from volumential.fmm.singular_lifting import (
+    BoundaryMesh2D,
+    BoundaryMesh3D,
     BoxField,
     CompositeField,
     build_cube_boundary_3d,
@@ -41,6 +43,7 @@ from volumential.fmm.singular_lifting import (
     build_sector_boundary_2d,
     build_sphere_boundary_3d,
     compute_box_l2_approximation_error_2d,
+    evaluate_uniform_box_potential_2d,
     helmholtz_green_3d,
     helmholtz_iterated_kernel_3d,
     iterated_green_lift_2d,
@@ -1082,3 +1085,64 @@ def test_composite_field_data_model() -> None:
 
     empty = CompositeField(box_field=None, singular_field=None)
     np.testing.assert_allclose(empty.evaluate(targets), [0.0, 0.0])
+
+
+def test_review_regressions_corner_nodes_curvature_and_near_box() -> None:
+    """Verify end-graded corner precision, missing-curvature guard, and near box."""
+    # 1) End-graded L-shape boundary must never collapse interior nodes onto (0, 0)
+    l_bdry = build_lshape_boundary_2d(
+        half_size=1.0, n_gl_edge=16, n_dyadic_levels=52
+    )
+    radii = np.hypot(l_bdry.points[:, 0], l_bdry.points[:, 1])
+    assert np.all(radii > 0.0), "No quadrature node may round onto corner (0, 0)"
+    assert np.all(np.isfinite(radii ** (-1.0 / 3.0)))
+
+    # 2) Missing curvature metadata must raise ValueError instead of assuming 1.0
+    disk = build_disk_boundary_2d(radius=2.0, n_theta=64)
+    disk_no_curv = BoundaryMesh2D(
+        points=disk.points, normals=disk.normals, weights=disk.weights
+    )
+    with pytest.raises(ValueError, match="curvatures"):
+        build_normal_collar_field_2d(
+            disk_no_curv, np.ones(len(disk.weights)), alpha=-0.5, delta=0.2
+        )
+
+    sphere = build_sphere_boundary_3d(radius=2.0, n_theta=12, n_phi=24)
+    sphere_no_curv = BoundaryMesh3D(
+        points=sphere.points, normals=sphere.normals, weights=sphere.weights
+    )
+    with pytest.raises(ValueError, match="mean_curvature"):
+        build_normal_collar_field_3d(
+            sphere_no_curv, np.ones(len(sphere.weights)), alpha=0.5, delta=0.2
+        )
+
+    # 3) Exterior target very close to a box edge: (1 + 1e-8, 0) on [-1, 1]^2
+    boxes = np.array([[-1.0, 1.0, -1.0, 1.0]], dtype=np.float64)
+    tgt = np.array([[1.0 + 1e-8, 0.0]], dtype=np.float64)
+    u_num = evaluate_uniform_box_potential_2d(
+        tgt, boxes, lambda pts: np.ones(pts.shape[0]), box_order=8
+    )[0]
+    # Exact analytical integral of (1/(2 pi)) log|x - y| over [-1, 1]^2
+    # via F(u, v) = (u v log(r^2) - 3 u v + u^2 atan(v/u) + v^2 atan(u/v)) / 2
+    tx, ty = float(tgt[0, 0]), float(tgt[0, 1])
+
+    def _antideriv(u: float, v: float) -> float:
+        r2 = u * u + v * v
+        return (
+            0.5 * u * v * math.log(r2)
+            - 1.5 * u * v
+            + 0.5 * u * u * math.atan(v / u)
+            + 0.5 * v * v * math.atan(u / v)
+        )
+
+    u0, u1 = -1.0 - tx, 1.0 - tx
+    v0, v1 = -1.0 - ty, 1.0 - ty
+    u_exact = (
+        _antideriv(u1, v1)
+        - _antideriv(u0, v1)
+        - _antideriv(u1, v0)
+        + _antideriv(u0, v0)
+    ) / (2.0 * np.pi)
+    assert abs(u_num - u_exact) < 1e-12, (
+        f"Near-exterior box error {abs(u_num - u_exact):.3e}"
+    )
