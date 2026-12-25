@@ -43,7 +43,7 @@ from volumential._runtime.precision import (
     resolve_precision,
 )
 from volumential._runtime.traversal import NativeTreeGeometry
-from volumential.fmm._base import _FPNDWranglerBase
+from volumential.fmm._base import _FPNDWranglerBase, warn_missing_near_field
 from volumential.fmm.driver import BoxIndexArray, FMMArray, StageResult
 from volumential.fmm.list4 import (
     list4_upsampled_q_order,
@@ -3297,6 +3297,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 src_func, defer_decode=bool(self._pde_defer_list1_decode)
             )
         if not self._has_near_field:
+            warn_missing_near_field(type(self).__name__)
             return self.output_zeros(), None
 
         knl_repr = repr(self.kernel)
@@ -7190,7 +7191,12 @@ def make_taylor_m2l_solver(
     pde_params: dict | None = None,
     m2m_mode: str = "auto",
 ) -> TaylorM2LFarFieldEngine:
-    """Factory creating a ready-to-solve :class:`TaylorM2LFarFieldEngine`."""
+    """Factory creating a ready-to-solve :class:`TaylorM2LFarFieldEngine`.
+
+    Without a *near_field_table* the solver has no List 1 part, whatever
+    *pde_conforming* says, and a solve that does not pass ``exclude_list1=True``
+    warns with ``MissingNearFieldWarning``, a :class:`RuntimeWarning`.
+    """
     cfg = TaylorM2LConfig(
         tol=tol,
         order=order,

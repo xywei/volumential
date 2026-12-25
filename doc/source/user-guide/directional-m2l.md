@@ -258,7 +258,9 @@ far_pot_1d = solver_1d.solve(f1d * w1d, f1d, exclude_list1=True)
 
 {func}`~volumential.fmm.exp_m2l.make_exp_m2l_solver` automatically attaches
 {class}`~volumential.fmm.exp_m2l.ExpM2LPDEConformingEngine` whenever a
-compatible near-field table is supplied (`pde_conforming="auto"`):
+compatible near-field table is supplied (`pde_conforming="auto"`). Without a
+table there is no List 1 part at all, and `solve` warns unless you ask for the
+far field with `exclude_list1=True`:
 
 ```python
 import pyopencl as cl
