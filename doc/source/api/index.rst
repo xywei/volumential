@@ -120,6 +120,11 @@ Module map
     standalone ``finufft`` periodic spectral convolution hook.
   * :mod:`volumential.fmm.list4` — 1D separable sum-factorized List 4 source
     upsampling and precomputed geometry-group Loopty P2L evaluation.
+  * :mod:`volumential.fmm.ooc_far_field` — 3-pass hierarchical Morton-subtree
+    full out-of-core FMM engine
+    (:class:`~volumential.fmm.ooc_far_field.HierarchicalOOCFMMEngine`,
+    :func:`~volumential.fmm.ooc_far_field.plan_hierarchical_ooc_fmm`) and
+    ``100B``--``1T`` DOF ``int64`` Morton / CSR index-width stack.
   * :mod:`volumential.fmm.taylor_m2l` — Wave-11 dimension-generic
     (1D/2D/3D) symbolic PDE-compressed Cartesian Taylor :math:`2d`-cone volume
     FMM engine (:math:`2^d`-orthant :math:`B_d` Walsh--Hadamard M2M/L2L,
