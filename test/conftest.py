@@ -281,6 +281,7 @@ def _clear_in_memory_kernel_and_operator_caches() -> None:
     for mod_name, attrs in (
         ("loopty.verify.decided", ("_KNOWN",)),
         ("loopty.backends.build_cache", ("_MEMORY_CACHE", "_TERM_DIGEST_CACHE")),
+        ("loopty.backends.compiled", ("_CONTEXT_CACHE",)),
     ):
         mod = sys.modules.get(mod_name)
         if mod is None:
@@ -347,10 +348,15 @@ def _reclaim_module_memory():
 
 @pytest.fixture(scope="function", autouse=True)
 def _reclaim_high_rss_after_test():
-    """Reclaim caches mid-module if a single worker crosses the RSS threshold."""
+    """Run GC and heap trim mid-module if a worker crosses the RSS threshold.
+
+    Does not evict compiled OpenCL or operator caches mid-module so hot
+    parametrized suites do not pay repeated compilation time.
+    """
     yield
     if _current_rss_mib() > _RSS_TRIM_THRESHOLD_MIB:
-        _reclaim_now()
+        gc.collect()
+        _malloc_trim()
 
 
 @pytest.fixture(scope="session")
