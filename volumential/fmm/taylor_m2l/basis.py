@@ -873,6 +873,12 @@ def eval_taylor_basis(
         from volumential.fmm.taylor_m2l.rsr_m2m import eval_so3_basis
 
         return eval_so3_basis(basis, x, y, z)
+    if getattr(basis, "basis_kind", "monomial") == "recurrence":
+        from volumential.fmm.taylor_m2l.recurrence_basis import (
+            eval_recurrence_basis,
+        )
+
+        return eval_recurrence_basis(basis, x, y, z)
     if getattr(basis, "basis_kind", "monomial") == "legendre":
         from volumential.fmm.taylor_m2l.legendre_basis import eval_legendre_basis
 
@@ -2217,13 +2223,17 @@ def _eval_kernel_taylor_derivatives_2d(
                 + ([ic] if jc == kc else [])
             ):
                 if ax_d == 0:
-                    out = out + (idx[:, None, None] + 1.0) * f_log[
-                        1 : max_deg + 2, : max_deg + 1
-                    ]
+                    out = (
+                        out
+                        + (idx[:, None, None] + 1.0)
+                        * f_log[1 : max_deg + 2, : max_deg + 1]
+                    )
                 else:
-                    out = out + (idx[None, :, None] + 1.0) * f_log[
-                        : max_deg + 1, 1 : max_deg + 2
-                    ]
+                    out = (
+                        out
+                        + (idx[None, :, None] + 1.0)
+                        * f_log[: max_deg + 1, 1 : max_deg + 2]
+                    )
         return out * (0.5 / (math.pi * b_ext))
 
     fast_lifted = _try_eval_deriv_chain_taylor(parsed, d_f64, max_deg, b_ext)
@@ -2337,17 +2347,11 @@ def eval_kernel_taylor_derivatives(
                 + ([ic] if jc == kc else [])
             ):
                 if ax_d == 0:
-                    out = out - (idx[:, None, None, None] + 1.0) * f_invr[
-                        s1, s0, s0
-                    ]
+                    out = out - (idx[:, None, None, None] + 1.0) * f_invr[s1, s0, s0]
                 elif ax_d == 1:
-                    out = out - (idx[None, :, None, None] + 1.0) * f_invr[
-                        s0, s1, s0
-                    ]
+                    out = out - (idx[None, :, None, None] + 1.0) * f_invr[s0, s1, s0]
                 else:
-                    out = out - (idx[None, None, :, None] + 1.0) * f_invr[
-                        s0, s0, s1
-                    ]
+                    out = out - (idx[None, None, :, None] + 1.0) * f_invr[s0, s0, s1]
         return out * (1.0 / (4.0 * math.pi * b_ext * b_ext))
 
     fast_lifted = _try_eval_deriv_chain_taylor(parsed, d_f64, max_deg, b_ext)
@@ -2488,9 +2492,9 @@ def eval_kernel_direct(
         if kind == "stresslet":
             ic, jc, kc = parsed.tensor_comps
             coords = (x, y)
-            return (1.0 / math.pi) * (
-                coords[ic] * coords[jc] * coords[kc]
-            ) / (r2 * r2)
+            return (
+                (1.0 / math.pi) * (coords[ic] * coords[jc] * coords[kc]) / (r2 * r2)
+            )
         fn = _symbolic_kernel_callable(parsed.kernel, 2, parsed.kernel_extra_kwargs)
         return np.asarray(fn(x, y))
 
@@ -2521,9 +2525,9 @@ def eval_kernel_direct(
     if kind == "stresslet":
         ic, jc, kc = parsed.tensor_comps
         coords = (x, y, z)
-        return (3.0 / (4.0 * math.pi)) * (
-            coords[ic] * coords[jc] * coords[kc]
-        ) / (r**5)
+        return (
+            (3.0 / (4.0 * math.pi)) * (coords[ic] * coords[jc] * coords[kc]) / (r**5)
+        )
     fn = _symbolic_kernel_callable(parsed.kernel, 3, parsed.kernel_extra_kwargs)
     return np.asarray(fn(x, y, z))
 

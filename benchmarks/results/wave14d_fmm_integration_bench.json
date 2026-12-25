@@ -1,0 +1,669 @@
+{
+  "benchmark": "wave14d_fmm_integration_head_to_head",
+  "hardware": "64-core AVX-512 CPU (32 threads)",
+  "environment": {
+    "cpu_class": "64-core AVX-512 CPU (32 threads)",
+    "omp_num_threads": 32,
+    "backend": "loopty-c",
+    "cpu_only_isolation": true,
+    "opencl_platform": "Portable Computing Language",
+    "opencl_device": "cpu-znver5-AMD EPYC 9335 32-Core Processor",
+    "opencl_driver": "7.0",
+    "cpu_fma": true,
+    "compile_cache_state": "warm_repeats_after_warmup",
+    "numpy_version": "2.4.3"
+  },
+  "total_wall_s": 73.41,
+  "l2p_p2m_ablation_uni_L5_q8": [
+    {
+      "n_boxes": 4096,
+      "q_order": 8,
+      "n_q": 512,
+      "n_dofs": 2097152,
+      "order": 14,
+      "n_modes": 225,
+      "l2p_legacy_strided_ms": 26.788,
+      "l2p_contig_loopty_ms": 6.008,
+      "l2p_chunked_gemm_ms": 1.612,
+      "l2p_wave14d_avx512_ms": 3.026,
+      "l2p_speedup_gemm_vs_legacy": 16.62,
+      "l2p_speedup_contig_vs_legacy": 4.46,
+      "p2m_legacy_strided_ms": 14.746,
+      "p2m_chunked_gemm_ms": 1.421,
+      "p2m_speedup_gemm_vs_legacy": 10.38
+    },
+    {
+      "n_boxes": 4096,
+      "q_order": 8,
+      "n_q": 512,
+      "n_dofs": 2097152,
+      "order": 18,
+      "n_modes": 361,
+      "l2p_legacy_strided_ms": 107.201,
+      "l2p_contig_loopty_ms": 10.295,
+      "l2p_chunked_gemm_ms": 1.798,
+      "l2p_wave14d_avx512_ms": 3.275,
+      "l2p_speedup_gemm_vs_legacy": 59.62,
+      "l2p_speedup_contig_vs_legacy": 10.41,
+      "p2m_legacy_strided_ms": 16.182,
+      "p2m_chunked_gemm_ms": 1.728,
+      "p2m_speedup_gemm_vs_legacy": 9.36
+    }
+  ],
+  "exp_m2l_schmidt_setup_speedup": [
+    {
+      "order": 10,
+      "n_modes": 121,
+      "n_pts": 512,
+      "legacy_lpmv_ms": 2.213,
+      "wave14d_schmidt_ms": 0.547,
+      "speedup": 4.04,
+      "rel_l2_err": 1.5760520013564625e-16
+    },
+    {
+      "order": 14,
+      "n_modes": 225,
+      "n_pts": 512,
+      "legacy_lpmv_ms": 5.192,
+      "wave14d_schmidt_ms": 0.94,
+      "speedup": 5.53,
+      "rel_l2_err": 1.5824634797611128e-16
+    },
+    {
+      "order": 18,
+      "n_modes": 361,
+      "n_pts": 512,
+      "legacy_lpmv_ms": 10.023,
+      "wave14d_schmidt_ms": 1.465,
+      "speedup": 6.84,
+      "rel_l2_err": 1.5840245198306117e-16
+    },
+    {
+      "order": 24,
+      "n_modes": 625,
+      "n_pts": 512,
+      "legacy_lpmv_ms": 21.789,
+      "wave14d_schmidt_ms": 3.366,
+      "speedup": 6.47,
+      "rel_l2_err": 1.5844473684432571e-16
+    },
+    {
+      "order": 36,
+      "n_modes": 1369,
+      "n_pts": 512,
+      "legacy_lpmv_ms": 64.37,
+      "wave14d_schmidt_ms": 7.488,
+      "speedup": 8.6,
+      "rel_l2_err": 1.5844986740218134e-16
+    },
+    {
+      "order": 48,
+      "n_modes": 2401,
+      "n_pts": 512,
+      "legacy_lpmv_ms": 150.149,
+      "wave14d_schmidt_ms": 14.279,
+      "speedup": 10.52,
+      "rel_l2_err": 1.5844992274964904e-16
+    },
+    {
+      "order": 90,
+      "n_modes": 8281,
+      "n_pts": 32,
+      "wave14d_schmidt_ms": 17.108,
+      "all_finite": true
+    }
+  ],
+  "head_to_head_3d_volume_fmm": [
+    {
+      "case": "uni_L5_q6_laplace_fp64_1e-9",
+      "kernel_type": "laplace",
+      "kappa": 0.0,
+      "q_order": 6,
+      "n_dofs": 884736,
+      "tol": 1e-09,
+      "precision": "fp64",
+      "exp_m2l": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "schmidt_sh",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 9013.593,
+        "warm_total_median_ms": 51.825,
+        "warm_total_min_ms": 44.928,
+        "warm_samples_ms": [
+          60.01,
+          56.093,
+          51.825,
+          47.043,
+          44.928
+        ],
+        "mdof_per_sec": 17.071,
+        "stages_ms": {
+          "form_multipoles": 6.618,
+          "coarsen_multipoles": 0.345,
+          "multipole_to_local": 34.421,
+          "refine_locals": 0.369,
+          "eval_locals": 4.996
+        }
+      },
+      "taylor_auto_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 6767.085,
+        "warm_total_median_ms": 37.47,
+        "warm_total_min_ms": 36.498,
+        "warm_samples_ms": [
+          63.371,
+          36.505,
+          36.498,
+          39.958,
+          37.47
+        ],
+        "mdof_per_sec": 23.612,
+        "stages_ms": {
+          "form_multipoles": 1.234,
+          "coarsen_multipoles": 0.354,
+          "multipole_to_local": 27.995,
+          "refine_locals": 0.456,
+          "eval_locals": 1.463
+        },
+        "rel_l2_vs_exp_m2l": 3.0280121250635295e-07
+      },
+      "taylor_auto_eq_p": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 684.6,
+        "warm_total_median_ms": 50.532,
+        "warm_total_min_ms": 45.256,
+        "warm_samples_ms": [
+          50.532,
+          45.256,
+          52.367,
+          45.886,
+          53.314
+        ],
+        "mdof_per_sec": 17.509,
+        "stages_ms": {
+          "form_multipoles": 2.525,
+          "coarsen_multipoles": 0.562,
+          "multipole_to_local": 32.061,
+          "refine_locals": 0.73,
+          "eval_locals": 2.15
+        },
+        "rel_l2_vs_exp_m2l": 3.0864370153100624e-12
+      },
+      "taylor_legendre_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "legendre",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 471.85,
+        "warm_total_median_ms": 36.251,
+        "warm_total_min_ms": 35.909,
+        "warm_samples_ms": [
+          36.548,
+          36.207,
+          36.42,
+          35.909,
+          36.251
+        ],
+        "mdof_per_sec": 24.406,
+        "stages_ms": {
+          "form_multipoles": 1.161,
+          "coarsen_multipoles": 0.349,
+          "multipole_to_local": 26.495,
+          "refine_locals": 0.41,
+          "eval_locals": 1.19
+        },
+        "rel_l2_vs_exp_m2l": 3.0280121250635295e-07
+      }
+    },
+    {
+      "case": "uni_L5_q6_yukawa_fp64_1e-9",
+      "kernel_type": "yukawa",
+      "kappa": 2.0,
+      "q_order": 6,
+      "n_dofs": 884736,
+      "tol": 1e-09,
+      "precision": "fp64",
+      "exp_m2l": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "schmidt_sh",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 5700.566,
+        "warm_total_median_ms": 74.426,
+        "warm_total_min_ms": 72.521,
+        "warm_samples_ms": [
+          77.637,
+          80.263,
+          72.521,
+          74.426,
+          72.982
+        ],
+        "mdof_per_sec": 11.887,
+        "stages_ms": {
+          "form_multipoles": 6.881,
+          "coarsen_multipoles": 0.534,
+          "multipole_to_local": 55.525,
+          "refine_locals": 0.571,
+          "eval_locals": 5.49
+        }
+      },
+      "taylor_auto_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 1361.64,
+        "warm_total_median_ms": 94.971,
+        "warm_total_min_ms": 84.931,
+        "warm_samples_ms": [
+          84.931,
+          90.78,
+          97.844,
+          94.971,
+          98.026
+        ],
+        "mdof_per_sec": 9.316,
+        "stages_ms": {
+          "form_multipoles": 1.209,
+          "coarsen_multipoles": 0.453,
+          "multipole_to_local": 85.223,
+          "refine_locals": 0.735,
+          "eval_locals": 1.421
+        },
+        "rel_l2_vs_exp_m2l": 5.2953269484843904e-05
+      },
+      "taylor_auto_eq_p": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 2237.978,
+        "warm_total_median_ms": 119.902,
+        "warm_total_min_ms": 118.183,
+        "warm_samples_ms": [
+          122.153,
+          118.183,
+          119.316,
+          119.902,
+          120.255
+        ],
+        "mdof_per_sec": 7.379,
+        "stages_ms": {
+          "form_multipoles": 1.913,
+          "coarsen_multipoles": 0.73,
+          "multipole_to_local": 106.591,
+          "refine_locals": 1.372,
+          "eval_locals": 1.701
+        },
+        "rel_l2_vs_exp_m2l": 5.2947336786554035e-05
+      },
+      "taylor_legendre_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "legendre",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 491.036,
+        "warm_total_median_ms": 106.4,
+        "warm_total_min_ms": 104.369,
+        "warm_samples_ms": [
+          104.369,
+          106.488,
+          106.03,
+          106.4,
+          106.452
+        ],
+        "mdof_per_sec": 8.315,
+        "stages_ms": {
+          "form_multipoles": 1.476,
+          "coarsen_multipoles": 0.507,
+          "multipole_to_local": 94.522,
+          "refine_locals": 0.809,
+          "eval_locals": 1.432
+        },
+        "rel_l2_vs_exp_m2l": 5.2953269484843904e-05
+      }
+    },
+    {
+      "case": "uni_L5_q6_laplace_fp32_1e-5",
+      "kernel_type": "laplace",
+      "kappa": 0.0,
+      "q_order": 6,
+      "n_dofs": 884736,
+      "tol": 1e-05,
+      "precision": "fp32",
+      "exp_m2l": {
+        "order": 10,
+        "n_modes": 121,
+        "basis_kind": "schmidt_sh",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 8318.105,
+        "warm_total_median_ms": 18.744,
+        "warm_total_min_ms": 16.412,
+        "warm_samples_ms": [
+          23.447,
+          18.744,
+          16.412,
+          19.113,
+          16.91
+        ],
+        "mdof_per_sec": 47.2,
+        "stages_ms": {
+          "form_multipoles": 2.175,
+          "coarsen_multipoles": 0.129,
+          "multipole_to_local": 7.364,
+          "refine_locals": 0.144,
+          "eval_locals": 1.708
+        }
+      },
+      "taylor_auto_eq_acc": {
+        "order": 8,
+        "n_modes": 81,
+        "basis_kind": "recurrence",
+        "m2m_mode": "dense_wh",
+        "first_total_ms": 1917.687,
+        "warm_total_median_ms": 12.742,
+        "warm_total_min_ms": 12.711,
+        "warm_samples_ms": [
+          12.742,
+          13.353,
+          13.82,
+          12.711,
+          12.717
+        ],
+        "mdof_per_sec": 69.436,
+        "stages_ms": {
+          "form_multipoles": 0.716,
+          "coarsen_multipoles": 0.227,
+          "multipole_to_local": 6.848,
+          "refine_locals": 0.226,
+          "eval_locals": 0.701
+        },
+        "rel_l2_vs_exp_m2l": 3.5969158489024267e-05
+      },
+      "taylor_auto_eq_p": {
+        "order": 10,
+        "n_modes": 121,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 4932.691,
+        "warm_total_median_ms": 15.329,
+        "warm_total_min_ms": 14.257,
+        "warm_samples_ms": [
+          14.257,
+          15.709,
+          15.146,
+          15.329,
+          15.362
+        ],
+        "mdof_per_sec": 57.718,
+        "stages_ms": {
+          "form_multipoles": 0.87,
+          "coarsen_multipoles": 0.195,
+          "multipole_to_local": 7.978,
+          "refine_locals": 0.219,
+          "eval_locals": 0.706
+        },
+        "rel_l2_vs_exp_m2l": 3.2513125347577443e-07
+      },
+      "taylor_legendre_eq_acc": {
+        "order": 8,
+        "n_modes": 81,
+        "basis_kind": "legendre",
+        "m2m_mode": "dense_wh",
+        "first_total_ms": 446.449,
+        "warm_total_median_ms": 14.511,
+        "warm_total_min_ms": 13.884,
+        "warm_samples_ms": [
+          14.155,
+          14.801,
+          14.511,
+          15.812,
+          13.884
+        ],
+        "mdof_per_sec": 60.971,
+        "stages_ms": {
+          "form_multipoles": 0.769,
+          "coarsen_multipoles": 0.269,
+          "multipole_to_local": 8.124,
+          "refine_locals": 0.282,
+          "eval_locals": 0.699
+        },
+        "rel_l2_vs_exp_m2l": 2.080151898553595e-05
+      }
+    },
+    {
+      "case": "uni_L5_q8_laplace_fp64_1e-9",
+      "kernel_type": "laplace",
+      "kappa": 0.0,
+      "q_order": 8,
+      "n_dofs": 2097152,
+      "tol": 1e-09,
+      "precision": "fp64",
+      "exp_m2l": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "schmidt_sh",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 548.765,
+        "warm_total_median_ms": 86.191,
+        "warm_total_min_ms": 84.853,
+        "warm_samples_ms": [
+          106.126,
+          84.853,
+          86.191,
+          85.694,
+          86.332
+        ],
+        "mdof_per_sec": 24.331,
+        "stages_ms": {
+          "form_multipoles": 16.655,
+          "coarsen_multipoles": 0.457,
+          "multipole_to_local": 42.666,
+          "refine_locals": 0.469,
+          "eval_locals": 13.767
+        }
+      },
+      "taylor_auto_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 500.949,
+        "warm_total_median_ms": 56.521,
+        "warm_total_min_ms": 55.168,
+        "warm_samples_ms": [
+          56.521,
+          56.975,
+          59.698,
+          55.168,
+          55.865
+        ],
+        "mdof_per_sec": 37.104,
+        "stages_ms": {
+          "form_multipoles": 2.554,
+          "coarsen_multipoles": 0.462,
+          "multipole_to_local": 38.078,
+          "refine_locals": 0.548,
+          "eval_locals": 2.603
+        },
+        "rel_l2_vs_exp_m2l": 8.907106430236685e-07
+      },
+      "taylor_auto_eq_p": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 529.919,
+        "warm_total_median_ms": 67.942,
+        "warm_total_min_ms": 66.119,
+        "warm_samples_ms": [
+          68.748,
+          67.942,
+          74.462,
+          66.119,
+          66.698
+        ],
+        "mdof_per_sec": 30.867,
+        "stages_ms": {
+          "form_multipoles": 3.203,
+          "coarsen_multipoles": 0.666,
+          "multipole_to_local": 45.055,
+          "refine_locals": 0.815,
+          "eval_locals": 3.114
+        },
+        "rel_l2_vs_exp_m2l": 8.842303911777091e-12
+      },
+      "taylor_legendre_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "legendre",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 505.473,
+        "warm_total_median_ms": 55.376,
+        "warm_total_min_ms": 52.26,
+        "warm_samples_ms": [
+          56.541,
+          55.376,
+          54.328,
+          56.525,
+          52.26
+        ],
+        "mdof_per_sec": 37.871,
+        "stages_ms": {
+          "form_multipoles": 2.223,
+          "coarsen_multipoles": 0.448,
+          "multipole_to_local": 36.403,
+          "refine_locals": 0.496,
+          "eval_locals": 2.145
+        },
+        "rel_l2_vs_exp_m2l": 8.907106430236685e-07
+      }
+    },
+    {
+      "case": "uni_L5_q8_yukawa_fp64_1e-9",
+      "kernel_type": "yukawa",
+      "kappa": 2.0,
+      "q_order": 8,
+      "n_dofs": 2097152,
+      "tol": 1e-09,
+      "precision": "fp64",
+      "exp_m2l": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "schmidt_sh",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 616.597,
+        "warm_total_median_ms": 118.762,
+        "warm_total_min_ms": 116.249,
+        "warm_samples_ms": [
+          122.279,
+          117.42,
+          116.249,
+          120.317,
+          118.762
+        ],
+        "mdof_per_sec": 17.658,
+        "stages_ms": {
+          "form_multipoles": 16.555,
+          "coarsen_multipoles": 0.814,
+          "multipole_to_local": 73.718,
+          "refine_locals": 0.781,
+          "eval_locals": 13.792
+        }
+      },
+      "taylor_auto_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 582.892,
+        "warm_total_median_ms": 117.612,
+        "warm_total_min_ms": 116.889,
+        "warm_samples_ms": [
+          116.889,
+          116.989,
+          119.604,
+          117.612,
+          123.389
+        ],
+        "mdof_per_sec": 17.831,
+        "stages_ms": {
+          "form_multipoles": 2.411,
+          "coarsen_multipoles": 0.554,
+          "multipole_to_local": 99.128,
+          "refine_locals": 0.845,
+          "eval_locals": 2.37
+        },
+        "rel_l2_vs_exp_m2l": 4.080648501038432e-05
+      },
+      "taylor_auto_eq_p": {
+        "order": 18,
+        "n_modes": 361,
+        "basis_kind": "recurrence",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 628.393,
+        "warm_total_median_ms": 130.251,
+        "warm_total_min_ms": 127.019,
+        "warm_samples_ms": [
+          129.818,
+          130.251,
+          134.874,
+          127.019,
+          130.285
+        ],
+        "mdof_per_sec": 16.101,
+        "stages_ms": {
+          "form_multipoles": 2.891,
+          "coarsen_multipoles": 0.881,
+          "multipole_to_local": 108.904,
+          "refine_locals": 1.353,
+          "eval_locals": 2.919
+        },
+        "rel_l2_vs_exp_m2l": 4.0802020253512036e-05
+      },
+      "taylor_legendre_eq_acc": {
+        "order": 14,
+        "n_modes": 225,
+        "basis_kind": "legendre",
+        "m2m_mode": "rotate_shift_rotate",
+        "first_total_ms": 569.454,
+        "warm_total_median_ms": 115.187,
+        "warm_total_min_ms": 114.548,
+        "warm_samples_ms": [
+          115.219,
+          114.548,
+          115.187,
+          114.715,
+          115.871
+        ],
+        "mdof_per_sec": 18.206,
+        "stages_ms": {
+          "form_multipoles": 2.255,
+          "coarsen_multipoles": 0.552,
+          "multipole_to_local": 96.837,
+          "refine_locals": 0.824,
+          "eval_locals": 2.433
+        },
+        "rel_l2_vs_exp_m2l": 4.080648501038432e-05
+      }
+    }
+  ],
+  "unified_boxcode_scattered_far_field": {
+    "dim": 3,
+    "kernel_type": "laplace",
+    "n_pts": 16384,
+    "level": 3,
+    "tol": 1e-09,
+    "proxy_far_field_ms": 50.484,
+    "recurrence_far_field_ms": 11.589,
+    "far_field_speedup": 4.36,
+    "rel_l2_parity": 3.0172468439256425e-09
+  }
+}

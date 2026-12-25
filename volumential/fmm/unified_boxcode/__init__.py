@@ -88,6 +88,7 @@ from volumential.fmm.unified_boxcode.proxy_list1 import (
 )
 from volumential.fmm.unified_boxcode.solver import (
     BackendChoice,
+    FarFieldP2MMode,
     M2LModeChoice,
     UnifiedBoxCodeConfig,
     UnifiedBoxCodeResult,
@@ -115,6 +116,7 @@ __all__ = [
     "BackendChoice",
     "BoxPartition",
     "ChunkedPointGrid",
+    "FarFieldP2MMode",
     "KernelKind",
     "List1Mode",
     "M2LModeChoice",

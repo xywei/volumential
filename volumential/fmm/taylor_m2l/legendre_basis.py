@@ -502,13 +502,10 @@ def parse_symbolic_pde(
                 ]
         except Exception as exc:
             raise TypeError(
-                f"Unsupported symbolic PDE expression of type "
-                f"{type(expr).__name__}"
+                f"Unsupported symbolic PDE expression of type {type(expr).__name__}"
             ) from exc
     elif diff_vars is not None:
-        sym_vars = [
-            sp.Symbol(v) if isinstance(v, str) else v for v in diff_vars
-        ]
+        sym_vars = [sp.Symbol(v) if isinstance(v, str) else v for v in diff_vars]
 
     # Substitute optional numeric parameters
     if params:
@@ -1501,13 +1498,9 @@ def build_legendre_all_orthant_m2m(
     n_orth = 1 << d
     is_cplx = basis_parent.is_complex or basis_child.is_complex
     dt = np.complex128 if is_cplx else np.float64
-    out = np.empty(
-        (n_orth, basis_parent.n_modes, basis_child.n_modes), dtype=dt
-    )
+    out = np.empty((n_orth, basis_parent.n_modes, basis_child.n_modes), dtype=dt)
     for oct_id in range(n_orth):
-        signs = tuple(
-            -1.0 if ((oct_id >> ax) & 1) else 1.0 for ax in range(d)
-        )
+        signs = tuple(-1.0 if ((oct_id >> ax) & 1) else 1.0 for ax in range(d))
         out[oct_id] = _compute_legendre_m2m_for_signs(
             basis_parent, basis_child, signs
         )
@@ -2990,16 +2983,37 @@ def resolve_basis_kind(
     tol: float = 1e-9,
     has_adaptive_orders: bool = False,
     has_custom_pde: bool = False,
+    pde: Any = None,
+    dim: int = 3,
+    pde_kwargs: dict[str, Any] | None = None,
 ) -> str:
-    """Resolve ``basis in ('monomial', 'legendre', 'auto')`` into a concrete
-    basis kind (``'monomial'`` or ``'legendre'``).
+    """Resolve ``basis in ('monomial', 'legendre', 'recurrence', 'auto')``
+    into a concrete basis kind.
+
+    When ``basis == "auto"`` and a 2D/3D *pde* descriptor is supplied,
+    delegates to :func:`~volumential.fmm.pde_recurrence.symmetry.select_pde_basis`
+    to choose ``"recurrence"`` for symmetric PDEs up to :math:`p \\le 36` in 3D
+    (or any :math:`p` in 2D) and ``"legendre"`` for non-symmetric PDEs or
+    :math:`p > 36` in 3D. When *pde* is ``None`` (or ``dim == 1``), preserves
+    the legacy monomial/Legendre heuristic for backward compatibility.
     """
     b = str(basis).strip().lower()
-    if b in ("monomial", "legendre"):
+    if b in ("monomial", "legendre", "recurrence"):
         return b
     if b != "auto":
         raise ValueError(
-            f"unknown basis={basis!r}; expected 'monomial', 'legendre', or 'auto'"
+            f"unknown basis={basis!r}; expected 'monomial', 'legendre', "
+            f"'recurrence', or 'auto'"
+        )
+    if pde is not None and int(dim) in (2, 3):
+        from volumential.fmm.pde_recurrence.symmetry import select_pde_basis
+
+        return select_pde_basis(
+            pde,
+            order=int(max_order),
+            dim=int(dim),
+            domain="cube",
+            **(pde_kwargs or {}),
         )
     if (
         has_custom_pde

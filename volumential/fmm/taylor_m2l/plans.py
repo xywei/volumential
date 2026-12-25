@@ -712,14 +712,16 @@ def upload_bessel_level_ops(
     *,
     dim: int = 3,
     use_so3: bool = False,
+    use_recurrence: bool = False,
 ) -> BesselLevelDeviceOps:
-    """Build (or fetch from *cache*) device-resident Legendre Bessel M2L tables."""
+    """Build (or fetch from *cache*) device-resident Bessel M2L tables."""
     d = int(dim)
     dt = np.dtype(work_dtype)
     b_key = float(f"{float(box_extent):.12g}")
     key = (
         "bessel",
         bool(use_so3),
+        bool(use_recurrence),
         d,
         int(order),
         kind,
@@ -735,6 +737,14 @@ def upload_bessel_level_ops(
     if use_so3:
         ops = build_so3_bessel_exp_operators(
             order, kind=kind, tol=tol, box_extent=box_extent, kappa=kappa
+        )
+    elif use_recurrence and d == 2:
+        from volumential.fmm.taylor_m2l.recurrence_basis import (
+            build_recurrence_bessel_exp_operators,
+        )
+
+        ops = build_recurrence_bessel_exp_operators(
+            order, kind=kind, tol=tol, box_extent=box_extent, param=kappa, dim=d
         )
     else:
         ops = build_legendre_bessel_exp_operators(
@@ -1087,6 +1097,20 @@ def upload_svd_level_ops(
 
     if use_so3:
         ops = build_so3_svd_operators(order, parsed, tol=tol, box_extent=eff_ext)
+    elif basis_kind == "recurrence":
+        from volumential.fmm.taylor_m2l.recurrence_basis import (
+            build_recurrence_svd_operators,
+        )
+
+        ops = build_recurrence_svd_operators(
+            order,
+            parsed,
+            tol=tol,
+            box_extent=eff_ext,
+            pde_terms_phys=(
+                dict(pde_terms_phys) if pde_terms_phys is not None else None
+            ),
+        )
     elif basis_kind == "legendre":
         ops = build_legendre_svd_operators(
             order,

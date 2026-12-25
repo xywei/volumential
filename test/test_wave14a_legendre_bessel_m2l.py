@@ -110,6 +110,15 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
     return ctx, cl.CommandQueue(ctx)
 
 
+@pytest.fixture(autouse=True)
+def _wave14a_test_cleanup():
+    """Trim cached operator tables and heap arenas between heavy tests."""
+    yield
+    clear_taylor_native_c_cache()
+    gc.collect()
+    _malloc_trim()
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _wave14a_module_teardown():
     """Release OpenCL/Loopty compiled caches after module tests."""
@@ -1250,7 +1259,7 @@ def test_general_pde_end_to_end_engine_wh_and_general_m2m() -> None:
             pde_diff_vars=(dx, dy),
             backend=backend,
         )
-        assert eng_a2.basis_kind == "legendre"
+        assert eng_a2.basis_kind == "recurrence"
         assert eng_a2.m2l_mode == "svd"
         assert eng_a2._ref_svd_ops is not None
         assert eng_a2._ref_svd_ops.ops.full_signed_cones is True
@@ -1287,7 +1296,7 @@ def test_general_pde_end_to_end_engine_wh_and_general_m2m() -> None:
             list4_upsampling=1.0,
             backend=backend,
         )
-        assert eng_a3d.basis_kind == "legendre"
+        assert eng_a3d.basis_kind == "recurrence"
         assert eng_a3d._ref_svd_ops is not None
         assert eng_a3d._ref_svd_ops.ops.full_signed_cones is False
         pot = eng_a3d.solve(sw3_u, sw3_u, exclude_list1=True)

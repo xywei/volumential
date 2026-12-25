@@ -355,19 +355,34 @@ def _eval_real_ylm_table(
 ) -> list[np.ndarray]:
     """Evaluate real normalized spherical harmonics ``Y_l`` for ``l = 0..max_order``.
 
+    Backed by Wave-14d's trig-free Cartesian 3-term solid-harmonic recurrence
+    (:func:`~volumential.fmm.pde_recurrence.recurrences.eval_laplace_3d` with
+    ``normalization="schmidt"``), avoiding slow ``sph_harm_y`` calls while
+    preserving exact Condon--Shortley phases and orthonormal scaling.
+
     Returns a list of arrays where entry ``l`` has shape ``(N, 2*l + 1)`` in
     canonical ``[m=0, (1,cos), (1,sin), ..., (l,cos), (l,sin)]`` order.
     """
-    n_pts = int(theta.size)
-    s2 = math.sqrt(2.0)
+    from volumential.fmm.pde_recurrence import eval_laplace_3d
+
+    p = int(max_order)
+    sin_th = np.sin(theta)
+    unit_pts = np.column_stack(
+        (sin_th * np.cos(phi), sin_th * np.sin(phi), np.cos(theta))
+    )
+    sh = eval_laplace_3d(unit_pts, p, radius=1.0, normalization="schmidt")
+    assert isinstance(sh, np.ndarray)
     out: list[np.ndarray] = []
-    for ell in range(max_order + 1):
-        blk = np.empty((n_pts, 2 * ell + 1), dtype=np.float64)
-        blk[:, 0] = sph_harm_y(ell, 0, theta, phi).real
+    for ell in range(p + 1):
+        sz = 2 * ell + 1
+        base = ell * ell
+        norm_l = math.sqrt((2.0 * ell + 1.0) / (4.0 * math.pi))
+        blk = np.array(sh[:, base : base + sz], dtype=np.float64, copy=True)
+        blk[:, 0] *= norm_l
         for m in range(1, ell + 1):
-            ym = sph_harm_y(ell, m, theta, phi)
-            blk[:, 2 * m - 1] = s2 * ym.real
-            blk[:, 2 * m] = s2 * ym.imag
+            sc = norm_l if (m & 1) == 0 else -norm_l
+            blk[:, 2 * m - 1] *= sc
+            blk[:, 2 * m] *= sc
         out.append(blk)
     return out
 
@@ -1948,7 +1963,7 @@ def resolve_m2m_mode(
         )
     eligible = (
         int(dim) == 3
-        and str(basis_kind).strip().lower() == "legendre"
+        and str(basis_kind).strip().lower() in ("legendre", "recurrence")
         and not has_custom_pde
         and str(kernel_kind).strip().lower()
         in ("laplace", "yukawa", "helmholtz", "biharmonic")
@@ -1959,7 +1974,7 @@ def resolve_m2m_mode(
         if not eligible:
             raise ValueError(
                 "m2m_mode='rotate_shift_rotate' requires dim=3, "
-                "basis='legendre', and an isotropic 3D PDE "
+                "basis in ('legendre', 'recurrence'), and an isotropic 3D PDE "
                 f"(laplace/yukawa/helmholtz/biharmonic); got dim={dim}, "
                 f"basis_kind={basis_kind!r}, kind={kernel_kind!r}"
             )
