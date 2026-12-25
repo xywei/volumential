@@ -509,7 +509,7 @@ Performance
   recently used going first; keep the wrangler between solves to benefit.
 
 Diagnostics
-: [#408](https://github.com/xywei/volumential/pull/408): `ExpM2L` and
+: [#409](https://github.com/xywei/volumential/pull/409): `ExpM2L` and
   `TaylorM2L` solvers built with `near_field_table=None` now give a
   `RuntimeWarning` when a solve leaves out the near field. Before, the default
   `pde_conforming="auto"` looked as if it covered List 1, and the solve returned
