@@ -389,6 +389,7 @@ class InProcessMPIFabric:
         self._coll_gen = 0
         self._coll_slots: dict[int, Any] = {}
         self._coll_results: dict[int, Any] = {}
+        self._coll_remaining: dict[int, int] = {}
 
     def abort(self, exc: BaseException) -> None:
         """Abort all waiting peer threads with exception *exc*."""
@@ -458,15 +459,24 @@ class InProcessMPIFabric:
             self._coll_slots[rank] = value
             if len(self._coll_slots) == self.size:
                 ordered = [self._coll_slots[r] for r in range(self.size)]
-                self._coll_results[gen] = combine(ordered)
+                result = combine(ordered)
+                self._coll_results[gen] = result
+                self._coll_remaining[gen] = self.size - 1
                 self._coll_slots.clear()
                 self._coll_gen += 1
                 self._cond.notify_all()
-                return self._coll_results[gen]
+                return result
             while self._coll_gen == gen:
                 self._check_aborted_locked()
                 self._cond.wait(timeout=0.05)
-            return self._coll_results[gen]
+            result = self._coll_results[gen]
+            rem = self._coll_remaining[gen] - 1
+            if rem <= 0:
+                del self._coll_results[gen]
+                del self._coll_remaining[gen]
+            else:
+                self._coll_remaining[gen] = rem
+            return result
 
 
 class InProcessMPIComm(MPICommAdapter):
@@ -1411,10 +1421,15 @@ class DistributedOctreeGeometry:
             )
             for bid in leaf_ids.tolist()
         }
-        rc_arr = np.asarray(geom.root_center, dtype=np.float64).ravel()
+        root_ext = float(geom.root_extent)
+        if hasattr(geom, "root_origin"):
+            ro_arr = np.asarray(geom.root_origin, dtype=np.float64).ravel()
+            rc_arr = ro_arr + 0.5 * root_ext
+        else:
+            rc_arr = np.asarray(geom.root_center, dtype=np.float64).ravel()
         return cls._from_leaf_set(
             leaves,
-            root_extent=float(geom.root_extent),
+            root_extent=root_ext,
             root_center=(float(rc_arr[0]), float(rc_arr[1]), float(rc_arr[2])),
         )
 
@@ -3053,6 +3068,43 @@ def _prepare_volumential_svd_bundle(
     }
 
 
+@lru_cache(maxsize=4)
+def _ooc_cone_cid_remap(engine_kind: str) -> tuple[np.ndarray, ...]:
+    """Build exact ``(6,)`` cone-local ``cid`` remapping LUTs for OOC engines.
+
+    Maps each distributed ``cid`` from :func:`_canonical_list2_cone_tables_3d`
+    to the matching ``cid`` order expected by ``exp_m2l`` or ``taylor_m2l``
+    by matching ``(du, dv, dd)`` local cone offsets 1-to-1.
+    """
+    dist_offs, _, _ = _canonical_list2_cone_tables_3d()
+    if engine_kind == "exp_m2l":
+        from volumential.fmm.exp_m2l import canonical_list2_cone_tables
+
+        eng_offs, _, _ = canonical_list2_cone_tables()
+    else:
+        from volumential.fmm.taylor_m2l.operators import (
+            canonical_list2_cone_tables as taylor_cone_tables,
+        )
+
+        eng_offs, _, _ = taylor_cone_tables(dim=3)
+
+    remaps: list[np.ndarray] = []
+    for cone_id in range(6):
+        eng_lookup = {
+            tuple(int(v) for v in row): idx
+            for idx, row in enumerate(eng_offs[cone_id].tolist())
+        }
+        lut = np.asarray(
+            [
+                eng_lookup[tuple(int(v) for v in row)]
+                for row in dist_offs[cone_id].tolist()
+            ],
+            dtype=np.int32,
+        )
+        remaps.append(lut)
+    return tuple(remaps)
+
+
 class _DistributedLevelOperators:
     """Per-level P2M, M2M, M2L, L2L, L2P operator cache for distributed 3D FMM."""
 
@@ -3454,9 +3506,17 @@ class _DistributedLevelOperators:
         if self._ooc_ops is not None:
             from volumential.fmm.ooc_far_field import _ConeCSRChunk
 
+            remap = _ooc_cone_cid_remap(self.engine_kind)
             ooc_csrs = tuple(
-                _ConeCSRChunk(c.starts, c.sbox, c.cid, c.n_pairs)
-                for c in cone_csrs
+                _ConeCSRChunk(
+                    c.starts,
+                    c.sbox,
+                    np.ascontiguousarray(remap[cone_id][c.cid], dtype=np.int32)
+                    if c.n_pairs > 0
+                    else c.cid,
+                    c.n_pairs,
+                )
+                for cone_id, c in enumerate(cone_csrs)
             )
             self._ooc_ops.apply_m2l_brick(mp_src, ooc_csrs, loc_tgt, level)
             return
@@ -3549,6 +3609,13 @@ class DistributedFarFieldMPI:
          and boundary ``collar -> owned`` 6-cone M2L.
       3. Top-down ``L2L`` (with cross-rank parent-to-child scatters if needed)
          and local ``L2P`` on owned leaves.
+
+    Note
+    ----
+    On uniform octrees this evaluates the complete far-field potential. On
+    2:1-balanced adaptive octrees this evaluates all same-level List-2 M2L
+    and cross-rank M2M/L2L interactions; cross-level List-3 (``M2P``) and
+    List-4 (``P2L``) adaptive interactions are handled separately.
     """
 
     def __init__(

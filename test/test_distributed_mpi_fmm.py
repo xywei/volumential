@@ -24,11 +24,11 @@ Verifies:
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from volumential._runtime.traversal import NativeTreeGeometry
 from volumential.fmm.distributed_mpi import (
     DistributedEngineKind,
     DistributedFarFieldMPI,
@@ -224,20 +224,33 @@ def test_partition_brick_alignment_and_native_geometry_bridge() -> None:
         assert (hi - lo) % 8 == 0
         assert lo % 8 == 0
 
-    # Mock NativeTreeGeometry matching uniform L=2 (64 leaves)
-    u2 = DistributedOctreeGeometry.uniform(3, root_extent=2.0)
-    mock_native = SimpleNamespace(
-        dim=3,
-        root_extent=2.0,
-        root_center=np.zeros(3, dtype=np.float64),
-        leaf_box_ids=np.arange(u2.n_leaves, dtype=np.int32),
-        box_levels=np.full(u2.n_leaves, 2, dtype=np.int32),
-        box_coords=u2.level_coords[2],
+    # Real NativeTreeGeometry matching uniform L=2 (64 leaves) with shifted origin
+    root_origin = np.array([-1.0, -0.5, 0.25], dtype=np.float64)
+    root_extent = 2.0
+    expected_center = tuple((root_origin + 0.5 * root_extent).tolist())
+    u2 = DistributedOctreeGeometry.uniform(
+        3, root_extent=root_extent, root_center=expected_center
     )
-    bridged = DistributedOctreeGeometry.from_native_geometry(mock_native)
+    box_centers_list = [u2.box_centers_at_level(lev) for lev in range(3)]
+    box_levels_list = [
+        np.full(u2.n_boxes_at_level(lev), lev, dtype=np.int32)
+        for lev in range(3)
+    ]
+    level_starts = np.array([0, 1, 9, 73], dtype=np.int32)
+    native_geom = NativeTreeGeometry(
+        dim=3,
+        box_centers=np.concatenate(box_centers_list, axis=0).T,
+        box_levels=np.concatenate(box_levels_list, axis=0),
+        level_start_box_nrs=level_starts,
+        root_origin=root_origin,
+        root_extent=root_extent,
+    )
+    bridged = DistributedOctreeGeometry.from_native_geometry(native_geom)
     assert bridged.is_uniform
     assert bridged.nlevels == 3
     assert bridged.n_leaves == 64
+    assert np.allclose(bridged.root_center, expected_center)
+    assert np.allclose(bridged.leaf_centers(), u2.leaf_centers())
 
 
 # ---------------------------------------------------------------------------
@@ -519,10 +532,10 @@ def test_volumential_translation_engines_distributed_parity(
     kwargs: dict[str, float],
     is_complex: bool,
 ) -> None:
-    """Verify <1e-13 parity across ExpM2L, Taylor, Legendre, and SO(3)."""
+    """Verify <1e-13 parity and direct O(N^2) accuracy across all engines."""
     geom = DistributedOctreeGeometry.uniform(3, root_extent=2.0)  # L=2, 64 leaves
     q, order = 2, 4
-    _, src = _make_smooth_sources(geom, q, is_complex=is_complex)
+    pts, src = _make_smooth_sources(geom, q, is_complex=is_complex)
 
     ref, _ = _run_distributed(
         geom,
@@ -546,6 +559,14 @@ def test_volumential_translation_engines_distributed_parity(
         **kwargs,
     )
     assert _rel_l2(got, ref) < 1e-13
+
+    # Verify true physical far-field accuracy against direct O(N^2) sum
+    sample = np.arange(0, geom.n_leaves, 8)
+    param = kwargs.get("helmholtz_k", kwargs.get("kappa", 0.0))
+    direct_ref = _direct_uniform_far_field(
+        geom, pts, src, sample, kernel_type=kernel_type, param=param
+    )
+    assert _rel_l2(got[sample], direct_ref) < 2e-3
 
 
 # ---------------------------------------------------------------------------
