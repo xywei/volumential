@@ -52,8 +52,21 @@ from volumential._runtime.schedule import (
 )
 
 
-TraversalMode = Literal["implicit_morton", "dual_tree", "explicit_csr", "auto"]
-ResolvedTraversalMode = Literal["implicit_morton", "dual_tree", "explicit_csr"]
+TraversalMode = Literal[
+    "colleague",
+    "cooperative_dual_tree",
+    "implicit_morton",
+    "dual_tree",
+    "explicit_csr",
+    "auto",
+]
+ResolvedTraversalMode = Literal[
+    "colleague",
+    "cooperative_dual_tree",
+    "implicit_morton",
+    "dual_tree",
+    "explicit_csr",
+]
 
 # {{{ Constants & lookup tables for bit-free Morton encoding and stencil offsets
 
@@ -2014,6 +2027,9 @@ class TraversalPlan:
         explicit_csr: ExplicitCSRLists | None = None,
         queue: Any | None = None,
         transform: str = "auto",
+        colleague_table: Any | None = None,
+        cooperative_evaluator: Any | None = None,
+        device_tree: Any | None = None,
     ) -> None:
         """Initialize a ``TraversalPlan`` instance."""
         self.geometry = geometry
@@ -2024,6 +2040,9 @@ class TraversalPlan:
         self.explicit_csr = explicit_csr
         self.queue = queue
         self.transform = transform
+        self.colleague_table = colleague_table
+        self.cooperative_evaluator = cooperative_evaluator
+        self.device_tree = device_tree
         self._dtt_cache: (
             tuple[
                 tuple[np.ndarray, np.ndarray],
@@ -2253,6 +2272,9 @@ class TraversalPlan:
                 "per-case 2:1 List-1 compaction is only defined for "
                 "2:1-balanced trees; use query_list1_pairs() in dual_tree mode"
             )
+        if self.resolved_mode == "colleague" and self.colleague_table is not None:
+            q = self.queue if queue is _USE_PLAN_QUEUE else queue
+            return self.colleague_table.query_list1_case(case_id, queue=q)
         return self._probe_list1_case_morton(case_id, queue=queue)
 
     def iter_list1_cases(
@@ -2280,8 +2302,11 @@ class TraversalPlan:
                 self.explicit_csr.list1_starts,
                 self.explicit_csr.list1_lists,
             )
-        if self.resolved_mode == "dual_tree":
+        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
             return self._get_dtt_lists(queue=queue)[0]
+        if self.resolved_mode == "colleague" and self.colleague_table is not None:
+            q = self.queue if queue is _USE_PLAN_QUEUE else queue
+            return self.colleague_table.query_list1_pairs(queue=q)
         ts, ss = [], []
         for cp in self.iter_list1_cases(skip_empty=True, queue=queue):
             ts.append(cp.target_boxes)
@@ -2423,8 +2448,11 @@ class TraversalPlan:
                 self.explicit_csr.list2_starts,
                 self.explicit_csr.list2_lists,
             )
-        if self.resolved_mode == "dual_tree":
+        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
             return self._get_dtt_lists(queue=queue)[1]
+        if self.resolved_mode == "colleague" and self.colleague_table is not None:
+            q = self.queue if queue is _USE_PLAN_QUEUE else queue
+            return self.colleague_table.query_list2_pairs(queue=q)
         return self._query_list2_morton_for_boxes(
             np.arange(self.geometry.n_boxes, dtype=np.int32), queue=queue
         )
@@ -2512,8 +2540,10 @@ class TraversalPlan:
         if self.explicit_csr is not None:
             c = self.explicit_csr
             return _csr_to_pairs(c.list3_targets, c.list3_starts, c.list3_lists)
-        if self.resolved_mode == "dual_tree":
+        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
             return self._get_dtt_lists(queue=queue)[2]
+        if self.resolved_mode == "colleague" and self.colleague_table is not None:
+            return self.colleague_table.query_list3_pairs()
         assert self.geometry.leaf_box_ids is not None
         return self._query_list3_morton_for_leaves(self.geometry.leaf_box_ids)
 
@@ -2524,10 +2554,29 @@ class TraversalPlan:
         if self.explicit_csr is not None:
             c = self.explicit_csr
             return _csr_to_pairs(c.list4_targets, c.list4_starts, c.list4_lists)
-        if self.resolved_mode == "dual_tree":
+        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
             return self._get_dtt_lists(queue=queue)[3]
+        if self.resolved_mode == "colleague" and self.colleague_table is not None:
+            return self.colleague_table.query_list4_pairs()
         return self._query_list4_morton_for_boxes(
             np.arange(self.geometry.n_boxes, dtype=np.int32)
+        )
+
+    def evaluate_cooperative(
+        self,
+        charges: np.ndarray,
+        *,
+        target_box_ids: np.ndarray | None = None,
+    ) -> Any:
+        """Evaluate Laplace potentials via the Stage-3 cooperative dual-tree walk."""
+        if self.cooperative_evaluator is None:
+            raise RuntimeError(
+                "evaluate_cooperative() requires a plan constructed with "
+                "device_tree (via build_device_traversal_plan or "
+                "mode='cooperative_dual_tree')"
+            )
+        return self.cooperative_evaluator.evaluate(
+            charges, target_box_ids=target_box_ids
         )
 
     def extract_subtree_halos(
@@ -2744,6 +2793,11 @@ def build_traversal_plan(
     transform: str = "auto",
     n_rhs_hint: int = 1,
     max_vram_bytes: int | None = None,
+    prefer_device_traversal: bool = False,
+    device_backend: Any = "auto",
+    device_tree: Any | None = None,
+    cooperative_order: int | None = None,
+    cooperative_theta: float | None = None,
 ) -> TraversalPlan:
     """Build a unified ``TraversalPlan`` selecting or honoring *mode*.
 
@@ -2752,7 +2806,8 @@ def build_traversal_plan(
     geom:
         Raw native tree geometry (no ``boxtree`` dependency).
     mode:
-        One of ``"implicit_morton"``, ``"dual_tree"``, ``"explicit_csr"``,
+        One of ``"colleague"``, ``"cooperative_dual_tree"``,
+        ``"implicit_morton"``, ``"dual_tree"``, ``"explicit_csr"``,
         or ``"auto"``.
     queue:
         Optional PyOpenCL ``CommandQueue``; when given, Loopty OpenCL kernels
@@ -2765,8 +2820,32 @@ def build_traversal_plan(
         over repeated applies when within *max_vram_bytes*.
     max_vram_bytes:
         Optional VRAM budget in bytes used by ``"auto"`` mode.
+    prefer_device_traversal:
+        When ``True`` and ``mode="auto"``, selects the Wave-16 device-resident
+        strategies: Stage 2 ``"colleague"`` for uniform / 2:1-balanced trees
+        and Stage 3 ``"cooperative_dual_tree"`` for deeply unbalanced non-2:1
+        trees (``max_level_jump >= 2``).
+    device_backend:
+        Backend selector (``"auto"``, ``"loopty-c"``, ``"opencl"``, ``"numpy"``)
+        used when constructing Stage-2 ``ColleagueTable`` or Stage-3
+        ``DeviceCooperativeDualTree`` structures.
+    device_tree:
+        Optional Stage-1 :class:`~volumential._runtime.device_traversal.DeviceTree`
+        carrying sorted particle ranges for Stage-3 cooperative evaluation.
+    cooperative_order:
+        Optional multipole order override for Stage-3 cooperative evaluation.
+    cooperative_theta:
+        Optional MAC opening angle override for Stage-3 cooperative evaluation.
     """
-    if mode not in ("implicit_morton", "dual_tree", "explicit_csr", "auto"):
+    valid_modes = (
+        "colleague",
+        "cooperative_dual_tree",
+        "implicit_morton",
+        "dual_tree",
+        "explicit_csr",
+        "auto",
+    )
+    if mode not in valid_modes:
         raise ValueError(f"unknown traversal mode={mode!r}")
 
     morton_table = build_morton_hash_table(
@@ -2793,7 +2872,22 @@ def build_traversal_plan(
     )
 
     resolved: ResolvedTraversalMode
-    if mode == "implicit_morton":
+    if mode == "colleague":
+        if not is_balanced:
+            raise ValueError(
+                f"mode='colleague' requires a 2:1-balanced tree "
+                f"(got max_level_jump={max_jump}); use "
+                f"mode='cooperative_dual_tree' or mode='dual_tree' for "
+                f"deeply unbalanced trees"
+            )
+        resolved = "colleague"
+        reason = "explicitly requested Stage-2 colleague[3^d] zero-hash mode"
+    elif mode == "cooperative_dual_tree":
+        resolved = "cooperative_dual_tree"
+        reason = (
+            "explicitly requested Stage-3 32-lane cooperative_dual_tree mode"
+        )
+    elif mode == "implicit_morton":
         if not is_balanced:
             raise ValueError(
                 f"mode='implicit_morton' requires a 2:1-balanced tree "
@@ -2810,6 +2904,21 @@ def build_traversal_plan(
             "explicit_csr",
             "explicitly requested Morton-built explicit_csr mode",
         )
+    elif prefer_device_traversal:
+        if is_balanced:
+            resolved = "colleague"
+            reason = (
+                f"Stage-4 auto dispatcher selected Stage-2 colleague[3^d] "
+                f"for 2:1-balanced tree (leaf_level_span={leaf_level_span}, "
+                f"max_level_jump={max_jump})"
+            )
+        else:
+            resolved = "cooperative_dual_tree"
+            reason = (
+                f"Stage-4 auto dispatcher selected Stage-3 32-lane "
+                f"cooperative_dual_tree for deeply unbalanced non-2:1 tree "
+                f"(max_level_jump={max_jump} >= 2)"
+            )
     else:
         # Cost-model-driven auto selection across implicit_morton, dual_tree,
         # and explicit_csr respecting 2:1 balance and max_vram_bytes.
@@ -2855,6 +2964,8 @@ def build_traversal_plan(
             )
 
     explicit_csr: ExplicitCSRLists | None = None
+    colleague_table: Any | None = None
+    cooperative_evaluator: Any | None = None
     l1_bytes, l2_bytes, total_csr_bytes = est_l1_bytes, est_l2_bytes, est_total_csr
     if resolved == "explicit_csr":
         explicit_csr = _build_explicit_csr_from_plan(
@@ -2871,6 +2982,28 @@ def build_traversal_plan(
             + explicit_csr.list2_lists.nbytes
         )
         total_csr_bytes = explicit_csr.nbytes
+    elif resolved == "colleague":
+        from volumential._runtime.device_traversal import build_colleague_table
+
+        colleague_table = build_colleague_table(
+            device_tree if device_tree is not None else geom,
+            backend=device_backend,
+            queue=queue,
+            transform=transform,
+        )
+    elif resolved == "cooperative_dual_tree" and device_tree is not None:
+        from volumential._runtime.device_traversal import (
+            DeviceCooperativeDualTree,
+        )
+
+        cooperative_evaluator = DeviceCooperativeDualTree(
+            device_tree,
+            order=cooperative_order,
+            theta=cooperative_theta,
+            backend=device_backend,
+            queue=queue,
+            transform=transform,
+        )
 
     denom = max(1, morton_table.nbytes + per_case_peak)
     cost_items = tuple(
@@ -2895,8 +3028,17 @@ def build_traversal_plan(
         mode_cost_estimates=cost_items,
     )
     return TraversalPlan(
-        geom, mode, resolved, morton_table, report,
-        explicit_csr=explicit_csr, queue=queue, transform=transform,
+        geom,
+        mode,
+        resolved,
+        morton_table,
+        report,
+        explicit_csr=explicit_csr,
+        queue=queue,
+        transform=transform,
+        colleague_table=colleague_table,
+        cooperative_evaluator=cooperative_evaluator,
+        device_tree=device_tree,
     )
 
 
