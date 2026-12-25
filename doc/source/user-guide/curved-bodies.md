@@ -65,7 +65,8 @@ flagged with 2.
 
 ## Flags
 
-Nothing fails in silence. `extension.flags` and `result.flags` hold one
+Boxes that are not trusted are marked. The marks come from computed estimates and
+are no guarantee. `extension.flags` and `result.flags` hold one
 {class}`~volumential.extensions.source_extension_3d.BoxFlag` value for each box, and a
 {class}`~volumential.extensions.source_extension_3d.SourceExtensionWarning` is given if any is set.
 
@@ -111,3 +112,8 @@ is empty.
   polynomials of $u$ are less accurate than at the nodes, because $\Delta u$ jumps
   between boxes in and near the layer.
 - Edges and corners of the body are flagged, not treated.
+- The noise limit is for the fitted polynomial on the piece of the body in a cut
+  box. The density stores its values at all 512 nodes of the box, and the solver
+  interpolates those. Where the wall cuts off only a tiny piece, noise in the
+  source values can grow by much more than tenfold without a flag. This matters
+  for noisy data and hardly for a source that is known to rounding.

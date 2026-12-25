@@ -986,7 +986,9 @@ class SourceExtension3D:
         Numbers of the boxes of each kind.
     noise, wall_error:
         For every entry of ``cut_boxes``, the growth of noise of the fit (1 for a
-        full box) and its largest relative error over the test sources.
+        full box) and its largest relative error over the test sources. The noise
+        is that of the fitted polynomial. The stored density is interpolated from
+        its nodal values, which can amplify noise more on tiny pieces.
 
     A :class:`SourceExtensionWarning` is given if a box is not trusted.
     """
