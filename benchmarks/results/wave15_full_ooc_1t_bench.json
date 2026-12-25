@@ -352,5 +352,239 @@
       "peak_vram_bytes": 186821272,
       "vram_budget_bytes": 4294967296
     }
-  ]
+  ],
+  "vram_utilization_and_halo_lru_cache": {
+    "planner_1t_dof_gpu_profiles": [
+      {
+        "profile": "12 GiB Volta (cubic 32^3 baseline)",
+        "gpu_total_gib": 12,
+        "auto_vram_budget_gib": 9.599999999627471,
+        "l_cut": 5,
+        "brick_shape": [
+          32,
+          32,
+          32
+        ],
+        "brick_leaves": 32768,
+        "coarse_tree_mib": 96.57106018066406,
+        "peak_ring_vram_gib": 1.8338356614112854,
+        "ring_vram_util_of_budget_pct": 19.102454807108828,
+        "ring_vram_util_of_hbm_pct": 15.281963845094046,
+        "halo_cache_budget_gib": 7.7568359375,
+        "halo_cache_max_entries": 188,
+        "total_vram_util_of_budget_pct": 99.90282915920264,
+        "list2_halo_pct": 67.4560546875,
+        "vram_reduction_ratio": 10410.030798089309
+      },
+      {
+        "profile": "12 GiB Volta (auto 2x-step rect)",
+        "gpu_total_gib": 12,
+        "auto_vram_budget_gib": 9.599999999627471,
+        "l_cut": 4,
+        "brick_shape": [
+          32,
+          64,
+          64
+        ],
+        "brick_leaves": 131072,
+        "coarse_tree_mib": 12.071060180664062,
+        "peak_ring_vram_gib": 6.959055006504059,
+        "ring_vram_util_of_budget_pct": 72.4901563205636,
+        "ring_vram_util_of_hbm_pct": 57.99212505420049,
+        "halo_cache_budget_gib": 2.640625,
+        "halo_cache_max_entries": 64,
+        "total_vram_util_of_budget_pct": 99.99666673829766,
+        "list2_halo_pct": 42.059326171875,
+        "vram_reduction_ratio": 2743.2296046063484
+      },
+      {
+        "profile": "11 GiB Kepler (auto 2x-step rect)",
+        "gpu_total_gib": 11,
+        "auto_vram_budget_gib": 8.799999999813735,
+        "l_cut": 4,
+        "brick_shape": [
+          32,
+          64,
+          64
+        ],
+        "brick_leaves": 131072,
+        "coarse_tree_mib": 12.071060180664062,
+        "peak_ring_vram_gib": 6.959055006504059,
+        "ring_vram_util_of_budget_pct": 79.08017053012905,
+        "ring_vram_util_of_hbm_pct": 63.264136422764174,
+        "halo_cache_budget_gib": 1.8154296875,
+        "halo_cache_max_entries": 44,
+        "total_vram_util_of_budget_pct": 99.71005334306572,
+        "list2_halo_pct": 42.059326171875,
+        "vram_reduction_ratio": 2743.2296046063484
+      },
+      {
+        "profile": "141 GiB H200 (cubic 32^3 baseline)",
+        "gpu_total_gib": 141,
+        "auto_vram_budget_gib": 112.79999999981374,
+        "l_cut": 5,
+        "brick_shape": [
+          32,
+          32,
+          32
+        ],
+        "brick_leaves": 32768,
+        "coarse_tree_mib": 96.57106018066406,
+        "peak_ring_vram_gib": 1.8338356614112854,
+        "ring_vram_util_of_budget_pct": 1.6257408345871576,
+        "ring_vram_util_of_hbm_pct": 1.3005926676675783,
+        "halo_cache_budget_gib": 110.947509765625,
+        "halo_cache_max_entries": 2689,
+        "total_vram_util_of_budget_pct": 99.98346225817599,
+        "list2_halo_pct": 67.4560546875,
+        "vram_reduction_ratio": 10410.030798089309
+      },
+      {
+        "profile": "141 GiB H200 (auto, 64 GiB host)",
+        "gpu_total_gib": 141,
+        "auto_vram_budget_gib": 112.79999999981374,
+        "l_cut": 3,
+        "brick_shape": [
+          64,
+          128,
+          128
+        ],
+        "brick_leaves": 1048576,
+        "coarse_tree_mib": 1.5085601806640625,
+        "peak_ring_vram_gib": 53.13220316171646,
+        "ring_vram_util_of_budget_pct": 47.10301698741507,
+        "ring_vram_util_of_hbm_pct": 37.68241358986983,
+        "halo_cache_budget_gib": 59.4140625,
+        "halo_cache_max_entries": 180,
+        "total_vram_util_of_budget_pct": 99.7750582109063,
+        "list2_halo_pct": 19.869232177734375,
+        "vram_reduction_ratio": 359.29783780698085
+      },
+      {
+        "profile": "141 GiB H200 (auto full HBM)",
+        "gpu_total_gib": 141,
+        "auto_vram_budget_gib": 112.79999999981374,
+        "l_cut": 3,
+        "brick_shape": [
+          128,
+          128,
+          128
+        ],
+        "brick_leaves": 2097152,
+        "coarse_tree_mib": 1.5085601806640625,
+        "peak_ring_vram_gib": 105.08632570505142,
+        "ring_vram_util_of_budget_pct": 93.1616362634973,
+        "ring_vram_util_of_hbm_pct": 74.52930901067477,
+        "halo_cache_budget_gib": 5.28125,
+        "halo_cache_max_entries": 2,
+        "total_vram_util_of_budget_pct": 97.84359548336317,
+        "list2_halo_pct": 14.731979370117188,
+        "vram_reduction_ratio": 181.6628908266064
+      }
+    ],
+    "morton_halo_lru_cache_execution": [
+      {
+        "brick_shape": [
+          4,
+          4,
+          4
+        ],
+        "storage_mode": "memmap",
+        "n_bricks": 64,
+        "list2_halo_pct": 1462.5,
+        "halo_cache_hits": 3672,
+        "halo_cache_misses": 136,
+        "halo_cache_hit_rate_pct": 96.42857142857143,
+        "pcie_bytes_saved": 20055896,
+        "halo_cache_peak_bytes": 1831424,
+        "halo_cache_budget_bytes": 47867904,
+        "wall_ms": 63027.90650795214
+      },
+      {
+        "brick_shape": [
+          4,
+          4,
+          4
+        ],
+        "storage_mode": "recompute_collar",
+        "n_bricks": 64,
+        "list2_halo_pct": 1462.5,
+        "halo_cache_hits": 3736,
+        "halo_cache_misses": 72,
+        "halo_cache_hit_rate_pct": 98.10924369747899,
+        "pcie_bytes_saved": 20917120,
+        "halo_cache_peak_bytes": 3665984,
+        "halo_cache_budget_bytes": 47867904,
+        "wall_ms": 53645.4593030503
+      },
+      {
+        "brick_shape": [
+          4,
+          4,
+          8
+        ],
+        "storage_mode": "memmap",
+        "n_bricks": 32,
+        "list2_halo_pct": 993.75,
+        "halo_cache_hits": 2096,
+        "halo_cache_misses": 136,
+        "halo_cache_hit_rate_pct": 93.9068100358423,
+        "pcie_bytes_saved": 12213544,
+        "halo_cache_peak_bytes": 1831424,
+        "halo_cache_budget_bytes": 46839296,
+        "wall_ms": 31567.787872976623
+      },
+      {
+        "brick_shape": [
+          4,
+          4,
+          8
+        ],
+        "storage_mode": "recompute_collar",
+        "n_bricks": 32,
+        "list2_halo_pct": 993.75,
+        "halo_cache_hits": 2160,
+        "halo_cache_misses": 72,
+        "halo_cache_hit_rate_pct": 96.7741935483871,
+        "pcie_bytes_saved": 13207264,
+        "halo_cache_peak_bytes": 3665984,
+        "halo_cache_budget_bytes": 46839296,
+        "wall_ms": 62733.534038066864
+      },
+      {
+        "brick_shape": [
+          4,
+          8,
+          8
+        ],
+        "storage_mode": "memmap",
+        "n_bricks": 16,
+        "list2_halo_pct": 665.625,
+        "halo_cache_hits": 1184,
+        "halo_cache_misses": 136,
+        "halo_cache_hit_rate_pct": 89.6969696969697,
+        "pcie_bytes_saved": 7208488,
+        "halo_cache_peak_bytes": 1831424,
+        "halo_cache_budget_bytes": 45334016,
+        "wall_ms": 24861.79005098529
+      },
+      {
+        "brick_shape": [
+          4,
+          8,
+          8
+        ],
+        "storage_mode": "recompute_collar",
+        "n_bricks": 16,
+        "list2_halo_pct": 665.625,
+        "halo_cache_hits": 1248,
+        "halo_cache_misses": 72,
+        "halo_cache_hit_rate_pct": 94.54545454545455,
+        "pcie_bytes_saved": 8355088,
+        "halo_cache_peak_bytes": 3665984,
+        "halo_cache_budget_bytes": 45334016,
+        "wall_ms": 20895.870014908724
+      }
+    ]
+  }
 }

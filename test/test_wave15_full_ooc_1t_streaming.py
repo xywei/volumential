@@ -48,6 +48,7 @@ from volumential._runtime.out_of_core import (
     select_col_idx_dtype,
 )
 from volumential.fmm import (
+    HaloLRUCache,
     HierarchicalOOCFMMEngine,
     MemmapOutputSink,
     MemmapSourceProvider,
@@ -59,6 +60,7 @@ from volumential.fmm import (
     make_taylor_m2l_solver,
     measure_opencl_m2l_ring_overlap,
     plan_hierarchical_ooc_fmm,
+    resolve_vram_budget_bytes,
 )
 from volumential.fmm.ooc_far_field import (
     MAX_MORTON_LEVEL_2D,
@@ -350,13 +352,15 @@ def test_planner_1b_to_1t_dof_strict_constant_memory(
     assert plan.max_morton_key == expected_leaves - 1
     assert plan.coarse_tree_bytes <= coarse_cap
     assert plan.peak_ring_vram_bytes <= vram_cap
+    assert plan.peak_ring_vram_bytes + plan.halo_cache_budget_bytes <= vram_cap
     assert plan.peak_host_ram_bytes <= host_cap
+    assert plan.vram_utilization_ratio >= 0.50
     assert plan.requires_int64_dofs is (expected_dofs > INT32_MAX)
     assert plan.list2_fine_halo_thickness == 3
     assert plan.list1_halo_thickness == 1
     assert plan.list2_cut_collar_superboxes in (1, 2)
     assert (
-        plan.brick_side**3 + int(plan.brick_side**3 * plan.list2_halo_ratio)
+        plan.brick_leaves + int(plan.brick_leaves * plan.list2_halo_ratio)
         < INT32_MAX
     )
 
@@ -365,7 +369,7 @@ def test_planner_1b_to_1t_dof_strict_constant_memory(
         assert plan.total_dofs == 1_073_741_824_000
         assert plan.total_dofs > 10**12
         assert plan.full_problem_bytes > (1 << 44)
-        assert plan.vram_reduction_ratio > 10_000.0
+        assert plan.vram_reduction_ratio > 5_000.0
         # Verify int64 super-box leaf range at high super-box index (> 2^29)
         s_hi = plan.n_super_boxes - 1
         l0, l1 = morton_superbox_leaf_range_i64(
@@ -678,3 +682,258 @@ def test_opencl_3queue_triple_buffered_m2l_ring_and_vram_cap() -> None:
     assert res["compute_ms"] > 0.0
     assert res["overlap_eff"] > 0.0
     assert np.isfinite(res["bound_ratio"]) and res["bound_ratio"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Auto-VRAM Detection, Rectangular 2x-Step Bricks & HBM Halo LRU Cache
+# ---------------------------------------------------------------------------
+
+
+def test_auto_vram_detection_and_volta_vs_h200_rectangular_bricks_1t_dofs() -> None:
+    """Verify auto-VRAM sizing and 2x-step bricks on 12 GiB Volta vs 141 GiB H200."""
+
+    class _MockDevice:
+        def __init__(self, mem_bytes: int) -> None:
+            self.global_mem_size = mem_bytes
+
+    class _MockQueue:
+        def __init__(self, mem_bytes: int) -> None:
+            self.device = _MockDevice(mem_bytes)
+
+    gib = 1024 * 1024 * 1024
+    # Fallback when no device/queue provided -> 8 GiB
+    assert resolve_vram_budget_bytes("auto") == 8 * gib
+    assert resolve_vram_budget_bytes(None) == 8 * gib
+    # Auto-detect 80% of device.global_mem_size via device or queue
+    assert resolve_vram_budget_bytes("auto", device=_MockDevice(12 * gib)) == int(
+        0.80 * 12 * gib
+    )
+    assert resolve_vram_budget_bytes(None, queue=_MockQueue(141 * gib)) == int(
+        0.80 * 141 * gib
+    )
+
+    # Baseline cubic-only (32^3) on 12 GiB Volta uses ~15.3% of 12 GiB HBM
+    cubic_volta = plan_hierarchical_ooc_fmm(
+        dim=3,
+        nlevels=11,
+        q=10,
+        order=12,
+        vram_budget_bytes="auto",
+        device=_MockDevice(12 * gib),
+        brick_side=32,
+        raise_on_infeasible=True,
+    )
+    # Auto 2x-step rectangular brick on 12 GiB Volta (budget = 9.6 GiB)
+    rect_volta = plan_hierarchical_ooc_fmm(
+        dim=3,
+        nlevels=11,
+        q=10,
+        order=12,
+        vram_budget_bytes="auto",
+        device=_MockDevice(12 * gib),
+        raise_on_infeasible=True,
+    )
+    assert rect_volta.feasible
+    assert rect_volta.vram_budget_bytes == int(0.80 * 12 * gib)
+    assert rect_volta.brick_shape == (32, 64, 64)
+    assert not rect_volta.is_cubic_brick
+    assert rect_volta.brick_side == 32
+    assert rect_volta.brick_leaves == 32 * 64 * 64
+    # Ring utilization jumps from ~19% of budget (~15% HBM) to ~71% of budget
+    assert cubic_volta.vram_utilization_ratio < 0.25
+    assert 0.55 <= rect_volta.vram_utilization_ratio <= 0.85
+    assert rect_volta.list2_halo_ratio < cubic_volta.list2_halo_ratio
+    assert rect_volta.list2_halo_ratio < 0.46
+    assert (
+        rect_volta.peak_ring_vram_bytes + rect_volta.halo_cache_budget_bytes
+        <= rect_volta.vram_budget_bytes
+    )
+    assert rect_volta.halo_cache_max_entries > 0
+
+    # Auto 2x-step brick on 141 GiB H200 (budget = 112.8 GiB)
+    h200_plan = plan_hierarchical_ooc_fmm(
+        dim=3,
+        nlevels=11,
+        q=10,
+        order=12,
+        vram_budget_bytes="auto",
+        queue=_MockQueue(141 * gib),
+        raise_on_infeasible=True,
+    )
+    assert h200_plan.feasible
+    assert h200_plan.vram_budget_bytes == int(0.80 * 141 * gib)
+    assert h200_plan.brick_shape == (128, 128, 128)
+    assert h200_plan.is_cubic_brick
+    assert 0.60 <= h200_plan.vram_utilization_ratio <= 0.95
+    # List-2 halo drops from 67.5% (32^3) down to ~14.8% (128^3)!
+    assert h200_plan.list2_halo_ratio < 0.16
+    assert (
+        h200_plan.peak_ring_vram_bytes + h200_plan.halo_cache_budget_bytes
+        <= h200_plan.vram_budget_bytes
+    )
+    assert h200_plan.halo_cache_budget_bytes > 0
+
+    # Constrained 64 GiB host RAM on 141 GiB H200 steps by 2x to (64, 128, 128)
+    h200_64g_host = plan_hierarchical_ooc_fmm(
+        dim=3,
+        nlevels=11,
+        q=10,
+        order=12,
+        vram_budget_bytes="auto",
+        host_ram_budget_bytes=64 * gib,
+        device=_MockDevice(141 * gib),
+        raise_on_infeasible=True,
+    )
+    assert h200_64g_host.brick_shape == (64, 128, 128)
+    assert h200_64g_host.list2_halo_ratio < 0.22
+
+
+def test_halo_lru_cache_eviction_and_strict_budget_invariant() -> None:
+    """Verify HaloLRUCache strict byte cap, LRU eviction, and hit/saved stats."""
+    disabled = HaloLRUCache(0)
+    a0 = np.ones((8, 16), dtype=np.float64)
+    assert not disabled.put((3, 0), a0)
+    assert disabled.get((3, 0)) is None
+    assert disabled.current_bytes == 0
+    assert disabled.peak_bytes == 0
+
+    slab_bytes = a0.nbytes
+    cache = HaloLRUCache(2 * slab_bytes)
+    assert cache.put((3, 0), a0)
+    assert cache.put((3, 1), a0 * 2.0)
+    assert cache.current_bytes == 2 * slab_bytes
+    assert cache.peak_bytes == 2 * slab_bytes
+
+    got0 = cache.get((3, 0))
+    assert got0 is not None and np.all(got0 == 1.0)
+    assert cache.hits == 1
+    assert cache.bytes_saved == slab_bytes
+
+    assert cache.put((3, 2), a0 * 3.0)
+    assert cache.evictions == 1
+    assert cache.current_bytes == 2 * slab_bytes
+    assert cache.peak_bytes == 2 * slab_bytes
+    assert cache.get((3, 1)) is None
+    assert cache.get((3, 0)) is not None
+    assert cache.get((3, 2)) is not None
+    assert cache.hit_rate > 0.5
+
+    big = np.ones((64, 16), dtype=np.float64)
+    assert not cache.put((3, 99), big)
+    assert cache.current_bytes <= cache.max_bytes
+    assert cache.peak_bytes <= cache.max_bytes
+    cache.clear()
+    assert cache.current_bytes == 0
+
+
+def test_exact_fp64_parity_rectangular_bricks_and_halo_lru_cache(
+    tmp_path: Path,
+) -> None:
+    """Verify < 1e-13 FP64 parity for rectangular 2x-step bricks + HaloLRUCache."""
+    _, queue = _cl_ctx_queue()
+    q, nlevels, order, tol = 2, 5, 6, 1e-6  # L = 4, 16^3 = 4,096 leaves
+    tree, f_np, src_w = _build_3d_uniform_problem(queue, q=q, nlevels=nlevels)
+
+    in_core = make_exp_m2l_solver(
+        queue,
+        tree,
+        quad_order=q,
+        order=order,
+        tol=tol,
+        kernel_type="laplace",
+        precision="fp64",
+        pde_conforming=False,
+        use_merge_shift=False,
+        backend="loopty-c",
+    )
+    ref_far = np.asarray(
+        in_core.solve(src_w, f_np, exclude_list1=True), dtype=np.float64
+    )
+    slabs, meta = mesh_tree_to_morton_leaf_slabs(
+        tree, in_core.geometry, src_w, q, queue=queue
+    )
+
+    for smode in ("memmap", "recompute_collar"):
+        plan = plan_hierarchical_ooc_fmm(
+            dim=3,
+            nlevels=nlevels,
+            q=q,
+            order=order,
+            l_cut=1,
+            brick_shape=(4, 4, 8),
+            vram_budget_bytes=64 * 1024 * 1024,
+            storage_mode=smode,
+            raise_on_infeasible=True,
+        )
+        assert plan.brick_shape == (4, 4, 8)
+        assert not plan.is_cubic_brick
+        assert plan.n_total_bricks == 32
+        assert plan.halo_cache_budget_bytes > 0
+        assert (
+            plan.peak_ring_vram_bytes + plan.halo_cache_budget_bytes
+            <= plan.vram_budget_bytes
+        )
+
+        eng = HierarchicalOOCFMMEngine(
+            plan,
+            engine_kind="exp_m2l",
+            kernel_type="laplace",
+            tol=tol,
+            root_extent=2.0,
+            slab_dir=tmp_path / f"rect_4_4_8_{smode}",
+            enable_halo_cache=True,
+        )
+        out_slabs, tel = eng.execute(slabs)
+        pot_ooc = morton_leaf_slabs_to_tree_order(out_slabs, meta)
+        err = _rel_l2(pot_ooc, ref_far)
+        assert err < 1e-13, f"rect (4,4,8) {smode}: rel_l2={err:.3e}"
+        assert tel.brick_shape == (4, 4, 8)
+        assert tel.n_bricks_executed == 32
+        assert tel.halo_cache_peak_bytes <= tel.halo_cache_budget_bytes
+        assert tel.halo_cache_hits > 0
+        assert tel.halo_cache_hit_rate > 0.50, (
+            f"expected >50% Morton LRU hit rate, got {tel.halo_cache_hit_rate:.3f}"
+        )
+        assert tel.pcie_bytes_saved > 0
+
+    plan_nc = plan_hierarchical_ooc_fmm(
+        dim=3,
+        nlevels=4,
+        q=2,
+        order=6,
+        l_cut=1,
+        brick_shape=(2, 2, 4),
+        storage_mode="memmap",
+        raise_on_infeasible=True,
+    )
+    tree3, f3, src3 = _build_3d_uniform_problem(queue, q=2, nlevels=4)
+    ic3 = make_exp_m2l_solver(
+        queue,
+        tree3,
+        quad_order=2,
+        order=6,
+        tol=1e-6,
+        kernel_type="laplace",
+        precision="fp64",
+        pde_conforming=False,
+        use_merge_shift=False,
+        backend="loopty-c",
+    )
+    ref3 = np.asarray(ic3.solve(src3, f3, exclude_list1=True), dtype=np.float64)
+    slabs3, meta3 = mesh_tree_to_morton_leaf_slabs(
+        tree3, ic3.geometry, src3, 2, queue=queue
+    )
+    eng_nc = HierarchicalOOCFMMEngine(
+        plan_nc,
+        engine_kind="exp_m2l",
+        kernel_type="laplace",
+        tol=1e-6,
+        root_extent=2.0,
+        slab_dir=tmp_path / "rect_2_2_4_nocache",
+        enable_halo_cache=False,
+    )
+    out3, tel3 = eng_nc.execute(slabs3)
+    assert _rel_l2(morton_leaf_slabs_to_tree_order(out3, meta3), ref3) < 1e-13
+    assert tel3.halo_cache_budget_bytes == 0
+    assert tel3.halo_cache_peak_bytes == 0
+    assert tel3.halo_cache_hits == 0

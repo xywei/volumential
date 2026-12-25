@@ -261,6 +261,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ArrayOutputSink": ("volumential.fmm.ooc_far_field", "ArrayOutputSink"),
     "ArraySourceProvider": ("volumential.fmm.ooc_far_field", "ArraySourceProvider"),
     "ChunkLocalCSR": ("volumential.fmm.ooc_far_field", "ChunkLocalCSR"),
+    "HaloLRUCache": (
+        "volumential.fmm.ooc_far_field",
+        "HaloLRUCache",
+    ),
     "HierarchicalOOCFMMEngine": (
         "volumential.fmm.ooc_far_field",
         "HierarchicalOOCFMMEngine",
@@ -319,6 +323,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "volumential.fmm.ooc_far_field",
         "remap_chunk_csr_to_local_i32",
     ),
+    "resolve_vram_budget_bytes": (
+        "volumential.fmm.ooc_far_field",
+        "resolve_vram_budget_bytes",
+    ),
     "select_col_idx_dtype": (
         "volumential.fmm.ooc_far_field",
         "select_col_idx_dtype",
@@ -359,6 +367,7 @@ __all__ = [
     "FPNDTreeIndependentDataForWrangler",
     "FlatironFMMVolumeSolver",
     "FusedPointQuadList1Correction",
+    "HaloLRUCache",
     "HierarchicalOOCFMMEngine",
     "HierarchicalOOCPlan",
     "HierarchicalOOCTelemetry",
@@ -423,6 +432,7 @@ __all__ = [
     "plan_hierarchical_ooc_fmm",
     "remap_chunk_csr_to_local_i32",
     "resolve_precision",
+    "resolve_vram_budget_bytes",
     "select_chebyshev_mode_indices",
     "select_col_idx_dtype",
     "select_exp_m2l_order",

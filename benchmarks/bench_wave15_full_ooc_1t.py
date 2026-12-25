@@ -659,6 +659,130 @@ void spmv_scalar_i64_i64(int n_rows, const int64_t *rp, const int64_t *col,
     return results
 
 
+def _bench_vram_util_and_halo_lru_cache() -> dict[str, Any]:
+    """Measure auto-VRAM rectangular brick utilization and HaloLRUCache hits."""
+    from volumential.fmm.ooc_far_field import (
+        HierarchicalOOCFMMEngine,
+        ProceduralSourceProvider,
+        ReducingOutputSink,
+        plan_hierarchical_ooc_fmm,
+    )
+
+    class _DeviceSpec:
+        def __init__(self, mem_bytes: int) -> None:
+            self.global_mem_size = mem_bytes
+
+    gib = 1024 * 1024 * 1024
+    # 1. 1.074T-DOF (L=10, q=10, order=12, FP64) VRAM utilization comparison
+    planner_rows: list[dict[str, Any]] = []
+    for label, gpu_gib, host_ram, forced_side in [
+        ("12 GiB Volta (cubic 32^3 baseline)", 12, "auto", 32),
+        ("12 GiB Volta (auto 2x-step rect)", 12, "auto", None),
+        ("11 GiB Kepler (auto 2x-step rect)", 11, "auto", None),
+        ("141 GiB H200 (cubic 32^3 baseline)", 141, "auto", 32),
+        ("141 GiB H200 (auto, 64 GiB host)", 141, 64 * gib, None),
+        ("141 GiB H200 (auto full HBM)", 141, "auto", None),
+    ]:
+        p = plan_hierarchical_ooc_fmm(
+            dim=3,
+            nlevels=11,
+            q=10,
+            order=12,
+            dtype="float64",
+            vram_budget_bytes="auto",
+            host_ram_budget_bytes=host_ram,
+            device=_DeviceSpec(gpu_gib * gib),
+            brick_side=forced_side,
+            raise_on_infeasible=True,
+        )
+        planner_rows.append(
+            {
+                "profile": label,
+                "gpu_total_gib": gpu_gib,
+                "auto_vram_budget_gib": p.vram_budget_bytes / gib,
+                "l_cut": p.l_cut,
+                "brick_shape": list(p.brick_shape),
+                "brick_leaves": p.brick_leaves,
+                "coarse_tree_mib": p.coarse_tree_bytes / (1024**2),
+                "peak_ring_vram_gib": p.peak_ring_vram_bytes / gib,
+                "ring_vram_util_of_budget_pct": 100.0 * p.vram_utilization_ratio,
+                "ring_vram_util_of_hbm_pct": (
+                    100.0 * p.peak_ring_vram_bytes / (gpu_gib * gib)
+                ),
+                "halo_cache_budget_gib": p.halo_cache_budget_bytes / gib,
+                "halo_cache_max_entries": p.halo_cache_max_entries,
+                "total_vram_util_of_budget_pct": (
+                    100.0 * p.total_vram_utilization_ratio
+                ),
+                "list2_halo_pct": 100.0 * p.list2_halo_ratio,
+                "vram_reduction_ratio": p.vram_reduction_ratio,
+            }
+        )
+
+    # 2. Live 3D Morton HaloLRUCache execution telemetry on L=4 rectangular bricks
+    def _proc_src(
+        coords: np.ndarray,
+        morton_keys: np.ndarray,
+        level: int,
+        root_extent: float,
+        quad_order: int,
+    ) -> np.ndarray:
+        b_l = root_extent * (0.5**level)
+        ctrs = -0.5 * root_extent + (coords.astype(np.float64) + 0.5) * b_l
+        r2 = np.sum(ctrs * ctrs, axis=1)
+        amp = np.exp(-3.0 * r2) * (1.0 + 0.05 * (morton_keys & 15))
+        return np.ascontiguousarray(
+            np.broadcast_to(amp[:, None], (coords.shape[0], quad_order**3))
+        )
+
+    provider = ProceduralSourceProvider(
+        _proc_src, root_extent=2.0, quad_order=2, dtype="float64"
+    )
+    cache_exec_rows: list[dict[str, Any]] = []
+    for brick_shape in [(4, 4, 4), (4, 4, 8), (4, 8, 8)]:
+        for smode in ("memmap", "recompute_collar"):
+            plan = plan_hierarchical_ooc_fmm(
+                dim=3,
+                nlevels=5,
+                q=2,
+                order=6,
+                l_cut=1,
+                brick_shape=brick_shape,
+                vram_budget_bytes=64 * 1024 * 1024,
+                storage_mode=smode,
+                raise_on_infeasible=True,
+            )
+            eng = HierarchicalOOCFMMEngine(
+                plan,
+                engine_kind="exp_m2l",
+                kernel_type="laplace",
+                tol=1e-6,
+                root_extent=2.0,
+                enable_halo_cache=True,
+            )
+            _, tel = eng.execute(provider, ReducingOutputSink(keep_samples=False))
+            cache_exec_rows.append(
+                {
+                    "brick_shape": list(brick_shape),
+                    "storage_mode": smode,
+                    "n_bricks": tel.n_bricks_executed,
+                    "list2_halo_pct": 100.0 * plan.list2_halo_ratio,
+                    "halo_cache_hits": tel.halo_cache_hits,
+                    "halo_cache_misses": tel.halo_cache_misses,
+                    "halo_cache_hit_rate_pct": 100.0 * tel.halo_cache_hit_rate,
+                    "pcie_bytes_saved": tel.pcie_bytes_saved,
+                    "halo_cache_peak_bytes": tel.halo_cache_peak_bytes,
+                    "halo_cache_budget_bytes": tel.halo_cache_budget_bytes,
+                    "wall_ms": tel.total_wall_ms,
+                }
+            )
+
+    return {
+        "planner_1t_dof_gpu_profiles": planner_rows,
+        "morton_halo_lru_cache_execution": cache_exec_rows,
+    }
+
+
 def _bench_gpu_overlap_sweep() -> list[dict[str, Any]]:
     """Measure real 3-queue triple-buffered OpenCL GPU H2D || M2L || D2H overlap."""
     import pyopencl as cl
@@ -691,7 +815,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("cpu", "gpu", "all"),
+        choices=("cpu", "gpu", "vram-cache", "all"),
         default="cpu",
         help="Benchmark suite to run.",
     )
@@ -787,6 +911,27 @@ def main(argv: list[str] | None = None) -> int:
             )
         payload["gpu_hardware_label"] = gpu_label
         payload["gpu_3queue_m2l_overlap"] = gpu_rows
+
+    if args.mode in ("vram-cache", "all"):
+        print("[Wave-15 VRAM+LRU] Running rectangular-brick + HaloLRUCache sweep")
+        vc_data = _bench_vram_util_and_halo_lru_cache()
+        for row in vc_data["planner_1t_dof_gpu_profiles"]:
+            print(
+                f"  {row['profile']:36s}: shape={row['brick_shape']}, "
+                f"ring={row['peak_ring_vram_gib']:.2f}GiB "
+                f"({row['ring_vram_util_of_budget_pct']:.1f}% budget / "
+                f"{row['ring_vram_util_of_hbm_pct']:.1f}% HBM), "
+                f"L2_halo={row['list2_halo_pct']:.1f}%"
+            )
+        for row in vc_data["morton_halo_lru_cache_execution"]:
+            n_tot = row["halo_cache_hits"] + row["halo_cache_misses"]
+            print(
+                f"  LRU shape={row['brick_shape']} ({row['storage_mode']:16s}): "
+                f"hit_rate={row['halo_cache_hit_rate_pct']:.1f}% "
+                f"({row['halo_cache_hits']}/{n_tot}), "
+                f"saved={row['pcie_bytes_saved'] / 1024:.1f} KiB"
+            )
+        payload["vram_utilization_and_halo_lru_cache"] = vc_data
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

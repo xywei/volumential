@@ -53,12 +53,14 @@ Key architectural components
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import math
 import resource
 import tempfile
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -311,23 +313,296 @@ def _uniform_tree_total_boxes(dim: int, max_level: int) -> int:
     return ((branch ** (max_level + 1)) - 1) // (branch - 1)
 
 
+def resolve_vram_budget_bytes(
+    vram_budget_bytes: int | str | None = "auto",
+    *,
+    device: Any | None = None,
+    queue: Any | None = None,
+    vram_fraction: float = 0.80,
+    default_budget_bytes: int = 8 * 1024 * 1024 * 1024,
+) -> int:
+    """Resolve explicit or auto-detected GPU VRAM budget in bytes.
+
+    When *vram_budget_bytes* is ``"auto"`` or ``None``, inspects *device*
+    (or ``queue.device``) for ``global_mem_size`` and returns
+    ``int(vram_fraction * global_mem_size)``, falling back to
+    *default_budget_bytes* (``8 GiB``) when no device is provided.
+    """
+    frac = float(vram_fraction)
+    if not (0.0 < frac <= 1.0):
+        raise ValueError(
+            f"vram_fraction must be in (0.0, 1.0], got {vram_fraction!r}"
+        )
+    if isinstance(vram_budget_bytes, bool):
+        raise TypeError("vram_budget_bytes must be an int, 'auto', or None")
+    if isinstance(vram_budget_bytes, int):
+        if vram_budget_bytes <= 0:
+            raise ValueError(
+                f"vram_budget_bytes must be > 0, got {vram_budget_bytes!r}"
+            )
+        return int(vram_budget_bytes)
+    if vram_budget_bytes is None or vram_budget_bytes == "auto":
+        dev = device if device is not None else getattr(queue, "device", None)
+        if dev is not None:
+            global_mem = int(getattr(dev, "global_mem_size", 0))
+            if global_mem > 0:
+                return max(1, int(frac * float(global_mem)))
+        return int(default_budget_bytes)
+    raise ValueError(
+        f"unsupported vram_budget_bytes={vram_budget_bytes!r}; "
+        "expected a positive int, 'auto', or None"
+    )
+
+
+def _rect_brick_halo_boxes(
+    dim: int,
+    domain_side: int,
+    brick_shape: tuple[int, ...],
+    reach: int,
+) -> int:
+    """Return worst-case interior box count in a *reach*-thick rectangular shell."""
+    if len(brick_shape) != dim:
+        raise ValueError(f"brick_shape={brick_shape!r} does not match dim={dim}")
+    if all(b >= domain_side for b in brick_shape):
+        return 0
+    ext_vol = 1
+    own_vol = 1
+    for b in brick_shape:
+        ext_vol *= min(domain_side, b + 2 * reach)
+        own_vol *= b
+    return max(0, ext_vol - own_vol)
+
+
 def _brick_halo_boxes(
     dim: int, domain_side: int, brick_side: int, reach: int
 ) -> int:
     """Return worst-case (interior) box count in a *reach*-thick cubic shell."""
-    if brick_side >= domain_side:
-        return 0
-    ext_side = min(domain_side, brick_side + 2 * reach)
-    return max(0, (ext_side**dim) - (brick_side**dim))
+    return _rect_brick_halo_boxes(dim, domain_side, (brick_side,) * dim, reach)
+
+
+def _enumerate_rectangular_brick_shapes(
+    dim: int, super_side: int
+) -> list[tuple[int, ...]]:
+    """Enumerate power-of-2 brick shapes with aspect ratio <= 2 in 2x-volume steps.
+
+    Generates canonical sorted shapes from ``(super_side,) * dim`` down to
+    ``(1,) * dim``. In 3D this steps by exact ``2x`` volume increments:
+    ``(s, s, s) -> (s, s, 2s) -> (s, 2s, 2s) -> (2s, 2s, 2s)``.
+    """
+    max_exp = round(math.log2(super_side))
+    shapes: list[tuple[int, ...]] = []
+    for s_exp in range(max_exp, -1, -1):
+        s = 1 << s_exp
+        if 2 * s <= super_side:
+            if dim == 3:
+                shapes.append((s, 2 * s, 2 * s))
+                shapes.append((s, s, 2 * s))
+            else:
+                shapes.append((s, 2 * s))
+        shapes.append((s,) * dim)
+    return shapes
+
+
+def _validate_brick_shape(
+    brick_shape: Sequence[int], dim: int, super_side: int
+) -> tuple[int, ...]:
+    """Validate a user-specified power-of-2 rectangular brick shape."""
+    shape = tuple(int(b) for b in brick_shape)
+    if len(shape) != dim:
+        raise ValueError(f"brick_shape={shape!r} must have length dim={dim}")
+    for b in shape:
+        if b < 1 or (b & (b - 1)) != 0 or b > super_side:
+            raise ValueError(
+                f"each axis of brick_shape={shape!r} must be a power of 2 in "
+                f"[1, {super_side}]"
+            )
+    if max(shape) > 2 * min(shape):
+        raise ValueError(
+            f"brick_shape={shape!r} exceeds maximum aspect ratio 2 "
+            f"(max/min = {max(shape) / min(shape):.2f})"
+        )
+    return shape
+
+
+class HaloLRUCache:
+    """Bounded-memory LRU cache for neighbor halo multipole slabs.
+
+    Sized strictly to ``leftover_vram_bytes = vram_budget - peak_ring_vram``
+    so ``peak_ring_vram + halo_cache_peak_bytes <= vram_budget_bytes`` is
+    invariant. As Morton bricks stream along the Z-order curve, adjacent
+    bricks hit recently fetched neighbor halo slabs directly from cache
+    instead of re-transferring them over PCIe or re-reading from disk.
+    """
+
+    def __init__(
+        self,
+        max_bytes: int,
+        *,
+        allocator: TrackedDeviceAllocator | None = None,
+        device_label: str = "halo_lru_cache",
+    ) -> None:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {max_bytes!r}")
+        self._max_bytes: int = int(max_bytes)
+        self._allocator = allocator
+        self._device_label = str(device_label)
+        self._entries: OrderedDict[tuple[int, int], tuple[Any, int]] = OrderedDict()
+        self._current_bytes: int = 0
+        self._peak_bytes: int = 0
+        self._hits: int = 0
+        self._misses: int = 0
+        self._evictions: int = 0
+        self._bytes_saved: int = 0
+
+    @property
+    def max_bytes(self) -> int:
+        """Maximum cache capacity in bytes."""
+        return self._max_bytes
+
+    @property
+    def current_bytes(self) -> int:
+        """Current resident bytes held in the cache."""
+        return self._current_bytes
+
+    @property
+    def peak_bytes(self) -> int:
+        """Peak resident bytes ever held in the cache."""
+        return self._peak_bytes
+
+    @property
+    def hits(self) -> int:
+        """Total cache hits."""
+        return self._hits
+
+    @property
+    def misses(self) -> int:
+        """Total cache misses."""
+        return self._misses
+
+    @property
+    def evictions(self) -> int:
+        """Total LRU evictions performed."""
+        return self._evictions
+
+    @property
+    def bytes_saved(self) -> int:
+        """Total transfer/recompute bytes avoided via cache hits."""
+        return self._bytes_saved
+
+    @property
+    def n_entries(self) -> int:
+        """Number of currently cached entries."""
+        return len(self._entries)
+
+    @property
+    def hit_rate(self) -> float:
+        """Cache hit rate in ``[0.0, 1.0]``."""
+        total = self._hits + self._misses
+        return float(self._hits) / float(total) if total > 0 else 0.0
+
+    def _release_value(self, value: Any) -> None:
+        """Release OpenCL device buffers tracked by an attached allocator."""
+        if self._allocator is not None:
+            with contextlib.suppress(Exception):
+                self._allocator.release(value)
+
+    def get(
+        self,
+        key: tuple[int, int],
+        *,
+        saved_bytes_override: int | None = None,
+    ) -> Any | None:
+        """Look up *key*, promoting it to MRU on hit and recording stats."""
+        item = self._entries.get(key)
+        if item is None:
+            self._misses += 1
+            return None
+        self._entries.move_to_end(key)
+        val, nbytes = item
+        self._hits += 1
+        self._bytes_saved += (
+            int(saved_bytes_override) if saved_bytes_override is not None else nbytes
+        )
+        return val
+
+    def put(
+        self,
+        key: tuple[int, int],
+        value: Any,
+        nbytes: int | None = None,
+    ) -> bool:
+        """Insert or update *key* while strictly enforcing ``max_bytes``."""
+        if nbytes is None:
+            if isinstance(value, np.ndarray):
+                size = int(value.nbytes)
+            elif hasattr(value, "size") and isinstance(value.size, int):
+                size = int(value.size)
+            elif isinstance(value, dict):
+                size = sum(
+                    int(v.nbytes)
+                    for v in value.values()
+                    if isinstance(v, np.ndarray)
+                )
+            else:
+                raise ValueError(
+                    "nbytes must be provided for non-ndarray cache values"
+                )
+        else:
+            size = int(nbytes)
+
+        if size <= 0 or self._max_bytes <= 0 or size > self._max_bytes:
+            return False
+
+        if key in self._entries:
+            old_val, old_bytes = self._entries.pop(key)
+            self._current_bytes -= old_bytes
+            if old_val is not value:
+                self._release_value(old_val)
+
+        while self._entries and (self._current_bytes + size > self._max_bytes):
+            _, (evicted_val, evicted_bytes) = self._entries.popitem(last=False)
+            self._current_bytes -= evicted_bytes
+            self._evictions += 1
+            self._release_value(evicted_val)
+
+        if self._current_bytes + size > self._max_bytes:
+            return False
+
+        self._entries[key] = (value, size)
+        self._current_bytes += size
+        self._peak_bytes = max(self._peak_bytes, self._current_bytes)
+        return True
+
+    def clear(self) -> None:
+        """Evict and release all entries."""
+        while self._entries:
+            _, (val, _) = self._entries.popitem(last=False)
+            self._release_value(val)
+        self._current_bytes = 0
+
+    def stats(self) -> dict[str, int | float]:
+        """Return a JSON-serializable summary of cache telemetry."""
+        return {
+            "max_bytes": self._max_bytes,
+            "current_bytes": self._current_bytes,
+            "peak_bytes": self._peak_bytes,
+            "n_entries": len(self._entries),
+            "hits": self._hits,
+            "misses": self._misses,
+            "evictions": self._evictions,
+            "hit_rate": self.hit_rate,
+            "bytes_saved": self._bytes_saved,
+        }
 
 
 @dataclass(frozen=True)
 class HierarchicalOOCPlan:
     """Verified 3-pass hierarchical Morton-subtree out-of-core FMM plan.
 
-    Provides exact memory budgets, cut-level decomposition, Morton brick
-    sizing, halo ratios, PCIe traffic estimates, and ``int64`` scale flags
-    from small validation trees up to ``1T+`` DOFs.
+    Provides exact memory budgets, cut-level decomposition, rectangular
+    ``2x``-step power-of-2 Morton brick sizing, halo ratios, HBM LRU halo
+    cache budgets, PCIe traffic estimates, and ``int64`` scale flags from
+    small validation trees up to ``1T+`` DOFs.
     """
 
     dim: int
@@ -370,9 +645,23 @@ class HierarchicalOOCPlan:
     storage_mode: StorageMode
     feasible: bool
     infeasibility_reason: str | None = None
+    brick_shape: tuple[int, ...] = ()
+    brick_leaves: int = 0
+    vram_utilization_ratio: float = 0.0
+    leftover_vram_bytes: int = 0
+    halo_cache_budget_bytes: int = 0
+    halo_cache_max_entries: int = 0
+    total_vram_utilization_ratio: float = 0.0
+
+    @property
+    def is_cubic_brick(self) -> bool:
+        """Return ``True`` when all axes of ``brick_shape`` are equal."""
+        shape = self.brick_shape or (self.brick_side,) * self.dim
+        return len(set(shape)) == 1
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the plan to a JSON-compatible summary dictionary."""
+        shape = self.brick_shape or (self.brick_side,) * self.dim
         return {
             "dim": self.dim,
             "nlevels": self.nlevels,
@@ -386,6 +675,9 @@ class HierarchicalOOCPlan:
             "brick_level": self.brick_level,
             "super_box_side": self.super_box_side,
             "brick_side": self.brick_side,
+            "brick_shape": list(shape),
+            "brick_leaves": self.brick_leaves or int(math.prod(shape)),
+            "is_cubic_brick": self.is_cubic_brick,
             "n_super_boxes": self.n_super_boxes,
             "n_bricks_per_super_box": self.n_bricks_per_super_box,
             "n_total_bricks": self.n_total_bricks,
@@ -399,6 +691,11 @@ class HierarchicalOOCPlan:
             "coarse_tree_bytes": self.coarse_tree_bytes,
             "peak_ring_vram_bytes": self.peak_ring_vram_bytes,
             "peak_host_ram_bytes": self.peak_host_ram_bytes,
+            "vram_utilization_ratio": self.vram_utilization_ratio,
+            "leftover_vram_bytes": self.leftover_vram_bytes,
+            "halo_cache_budget_bytes": self.halo_cache_budget_bytes,
+            "halo_cache_max_entries": self.halo_cache_max_entries,
+            "total_vram_utilization_ratio": self.total_vram_utilization_ratio,
             "list1_halo_ratio": self.list1_halo_ratio,
             "list2_halo_ratio": self.list2_halo_ratio,
             "pcie_bytes_per_box": self.pcie_bytes_per_box,
@@ -427,7 +724,7 @@ def _evaluate_ooc_candidate(
     dofs_per_box: int,
     dt: np.dtype[Any],
     l_cut: int,
-    brick_side: int,
+    brick_shape: tuple[int, ...],
     n_ring_slots: int,
     vram_budget_bytes: int,
     host_ram_budget_bytes: int,
@@ -435,44 +732,55 @@ def _evaluate_ooc_candidate(
     coarse_tree_ram_cap_bytes: int,
     storage_mode: StorageMode,
 ) -> HierarchicalOOCPlan:
-    """Compute exact memory, halo, PCIe, and feasibility metrics for a candidate."""
+    """Compute exact memory, halo, cache, PCIe, and feasibility metrics."""
     itemsize = int(dt.itemsize)
     domain_side = 1 << max_level
     super_box_side = 1 << (max_level - l_cut)
-    brick_depth = round(math.log2(brick_side))
+    brick_min_side = min(brick_shape)
+    brick_depth = round(math.log2(brick_min_side))
     brick_level = max_level - brick_depth
+    sub_count = 1
+    for b in brick_shape:
+        sub_count *= b // brick_min_side
 
     n_super_boxes = 1 << (dim * l_cut)
-    n_bricks_per_super = (super_box_side // brick_side) ** dim
+    n_bricks_per_super = 1
+    for b in brick_shape:
+        n_bricks_per_super *= super_box_side // b
     n_total_bricks = n_super_boxes * n_bricks_per_super
 
     # Resident coarse tree (levels 0 .. l_cut): multipole + local arrays
     coarse_boxes = _uniform_tree_total_boxes(dim, l_cut)
     coarse_bytes = coarse_boxes * n_modes * itemsize * 2
 
-    # Fine-level brick memory inside one ring slot:
-    # - Leaf src + out + 1-box List-1 halo
-    # - Fine-level multipoles + locals + 3-box List-2 halo (levels brick_level+1..L)
-    brick_leaves = brick_side**dim
-    l1_halo = _brick_halo_boxes(dim, domain_side, brick_side, 1)
-    l2_halo = _brick_halo_boxes(dim, domain_side, brick_side, 3)
+    # Fine-level rectangular brick memory inside one ring slot:
+    # - Leaf src + out + 1-box rectangular List-1 halo
+    # - Fine-level multipoles + locals + 3-box rectangular List-2 halo
+    brick_leaves = int(math.prod(brick_shape))
+    l1_halo = _rect_brick_halo_boxes(dim, domain_side, brick_shape, 1)
+    l2_halo = _rect_brick_halo_boxes(dim, domain_side, brick_shape, 3)
 
     leaf_slot_bytes = (2 * brick_leaves + l1_halo) * dofs_per_box * itemsize
-    # Geometric sum across subtree levels inside the brick (bounded by ~8/7 leaf)
     branch = 1 << dim
-    subtree_boxes = (
+    sub_tree_boxes_one = (
         ((branch ** (brick_depth + 1)) - 1) // (branch - 1) if brick_depth > 0 else 1
     )
+    subtree_boxes = sub_count * sub_tree_boxes_one
     fine_exp_slot_bytes = (2 * subtree_boxes + l2_halo) * n_modes * itemsize
-    # Pass 3 fuses leaf L2P/List-1 with fine M2L (or stages leaf + fine multipole)
     per_slot_vram = max(leaf_slot_bytes, fine_exp_slot_bytes) + (
         (brick_leaves + l2_halo) * n_modes * itemsize
     )
     active_slots = min(n_ring_slots, max(1, n_total_bricks))
     peak_ring_vram = active_slots * per_slot_vram + operator_bytes
 
-    # Host RAM: coarse tree + pinned/host staging ring + intermediate super-box
-    # multipoles between l_cut and brick_level
+    # Leftover VRAM strictly allocated to on-device HaloLRUCache:
+    # peak_ring_vram + halo_cache_budget_bytes <= vram_budget_bytes ALWAYS.
+    leftover_vram = max(0, vram_budget_bytes - peak_ring_vram)
+    one_sub_slab_bytes = max(1, (brick_min_side**dim) * n_modes * itemsize)
+    halo_cache_max_entries = leftover_vram // one_sub_slab_bytes
+    halo_cache_budget = halo_cache_max_entries * one_sub_slab_bytes
+
+    # Host RAM: coarse tree + staging ring + intermediate super-box multipoles
     inter_depth = max(0, brick_level - l_cut)
     inter_boxes = (
         ((branch ** (inter_depth + 1)) - 1) // (branch - 1) if inter_depth > 0 else 1
@@ -486,9 +794,6 @@ def _evaluate_ooc_candidate(
     l2_ratio = float(l2_halo) / float(max(1, brick_leaves))
 
     # Exact PCIe traffic per leaf box across Pass 1 + Pass 3:
-    # Pass 1: H2D leaf src; D2H fine multipoles (memmap) or coarse-only
-    # Pass 3: H2D fine multipoles (owned + L2 halo) + leaf src (owned + L1 halo);
-    #         D2H leaf potential
     leaf_bytes = dofs_per_box * itemsize
     exp_bytes = n_modes * itemsize
     p1_h2d_bpb = float(leaf_bytes)
@@ -507,13 +812,17 @@ def _evaluate_ooc_candidate(
     total_dofs = total_leaves * dofs_per_box
     max_morton_key = total_leaves - 1
     total_boxes_all = _uniform_tree_total_boxes(dim, max_level)
-    # Full in-core footprint: leaf src + leaf pot + all-level multipoles + locals
     full_problem_bytes = (
         2 * total_dofs * itemsize + 2 * total_boxes_all * n_modes * itemsize
     )
     vram_reduction = float(full_problem_bytes) / float(max(1, peak_ring_vram))
+    vram_util = float(peak_ring_vram) / float(max(1, vram_budget_bytes))
+    total_vram_util = float(peak_ring_vram + halo_cache_budget) / float(
+        max(1, vram_budget_bytes)
+    )
 
-    list2_cut_collar = 1 if brick_side == super_box_side else 2
+    is_super_aligned = all(b == super_box_side for b in brick_shape)
+    list2_cut_collar = 1 if is_super_aligned else 2
 
     reasons: list[str] = []
     if brick_leaves + l2_halo > INT32_MAX:
@@ -547,7 +856,9 @@ def _evaluate_ooc_candidate(
         l_cut=l_cut,
         brick_level=brick_level,
         super_box_side=super_box_side,
-        brick_side=brick_side,
+        brick_side=brick_min_side,
+        brick_shape=brick_shape,
+        brick_leaves=brick_leaves,
         n_super_boxes=n_super_boxes,
         n_bricks_per_super_box=n_bricks_per_super,
         n_total_bricks=n_total_bricks,
@@ -561,6 +872,11 @@ def _evaluate_ooc_candidate(
         coarse_tree_bytes=coarse_bytes,
         peak_ring_vram_bytes=peak_ring_vram,
         peak_host_ram_bytes=peak_host_ram,
+        vram_utilization_ratio=vram_util,
+        leftover_vram_bytes=leftover_vram,
+        halo_cache_budget_bytes=halo_cache_budget,
+        halo_cache_max_entries=halo_cache_max_entries,
+        total_vram_utilization_ratio=total_vram_util,
         list1_halo_ratio=l1_ratio,
         list2_halo_ratio=l2_ratio,
         pcie_bytes_per_box=pcie_bpb,
@@ -584,26 +900,37 @@ def plan_hierarchical_ooc_fmm(
     q: int,
     order: int,
     dtype: Any = "float64",
-    vram_budget_bytes: int = 8 * 1024 * 1024 * 1024,
-    host_ram_budget_bytes: int = 32 * 1024 * 1024 * 1024,
+    vram_budget_bytes: int | str | None = "auto",
+    host_ram_budget_bytes: int | str | None = "auto",
     *,
+    device: Any | None = None,
+    queue: Any | None = None,
+    vram_fraction: float = 0.80,
     n_ring_slots: int = 3,
     operator_bytes: int = 16 * 1024 * 1024,
     l_cut: int | None = None,
     brick_side: int | None = None,
+    brick_shape: Sequence[int] | None = None,
     pde_order: int = 2,
     storage_mode: StorageMode = "memmap",
     coarse_tree_ram_cap_bytes: int = 512 * 1024 * 1024,
     raise_on_infeasible: bool = False,
 ) -> HierarchicalOOCPlan:
-    """Automatically plan ``L_cut`` and Morton brick size for 3-pass OOC FMM.
+    """Automatically plan ``L_cut`` and ``2x``-step Morton brick shape for OOC FMM.
 
-    Selects ``(l_cut, brick_side)`` to minimize List-2 halo overhead while
-    strictly enforcing ``coarse_tree_bytes <= coarse_tree_ram_cap_bytes``,
-    ``peak_ring_vram_bytes <= vram_budget_bytes``,
+    Selects ``(l_cut, brick_shape)`` (power-of-2 rectangular bricks with aspect
+    ratio ``<= 2`` stepping VRAM in ``2x`` increments) to maximize VRAM
+    utilization and minimize List-2 halo overhead while strictly enforcing
+    ``coarse_tree_bytes <= coarse_tree_ram_cap_bytes``,
+    ``peak_ring_vram_bytes + halo_cache_budget_bytes <= vram_budget_bytes``,
     ``peak_host_ram_bytes <= host_ram_budget_bytes``, and zero chunk-local
     ``int32`` overflow — scaling cleanly from ``L=3`` validation trees up to
     ``100B`` and ``1.074T`` DOFs (``L=10, q=10`` in 3D).
+
+    When *vram_budget_bytes* is ``"auto"`` or ``None``, automatically queries
+    ``device.global_mem_size`` (or ``queue.device.global_mem_size``) and uses
+    ``int(vram_fraction * global_mem_size)`` (default ``80%``), falling back to
+    ``8 GiB`` when no device is supplied.
     """
     d = int(dim)
     if d not in (2, 3):
@@ -623,12 +950,35 @@ def plan_hierarchical_ooc_fmm(
         raise ValueError(f"n_ring_slots must be 2 or 3, got {n_ring_slots!r}")
     if storage_mode not in ("memmap", "recompute_collar"):
         raise ValueError(f"unsupported storage_mode={storage_mode!r}")
+    if brick_side is not None and brick_shape is not None:
+        raise ValueError("specify at most one of brick_side or brick_shape")
+
+    resolved_vram = resolve_vram_budget_bytes(
+        vram_budget_bytes,
+        device=device,
+        queue=queue,
+        vram_fraction=vram_fraction,
+    )
+    if isinstance(host_ram_budget_bytes, bool):
+        raise TypeError("host_ram_budget_bytes must be an int, 'auto', or None")
+    if host_ram_budget_bytes is None or host_ram_budget_bytes == "auto":
+        resolved_host_ram = max(32 * 1024 * 1024 * 1024, 2 * resolved_vram)
+    elif isinstance(host_ram_budget_bytes, int):
+        if host_ram_budget_bytes <= 0:
+            raise ValueError(
+                f"host_ram_budget_bytes must be > 0, got {host_ram_budget_bytes!r}"
+            )
+        resolved_host_ram = int(host_ram_budget_bytes)
+    else:
+        raise ValueError(
+            f"unsupported host_ram_budget_bytes={host_ram_budget_bytes!r}"
+        )
 
     dt = np.dtype(dtype)
     n_modes = _n_modes_for_order(order, d, pde_order=pde_order)
     dofs_per_box = int(q) ** d
     eff_coarse_cap = min(
-        int(coarse_tree_ram_cap_bytes), max(1, int(host_ram_budget_bytes) // 2)
+        int(coarse_tree_ram_cap_bytes), max(1, resolved_host_ram // 2)
     )
 
     if l_cut is not None:
@@ -636,8 +986,6 @@ def plan_hierarchical_ooc_fmm(
             raise ValueError(f"l_cut={l_cut} out of valid range [0, {max_level}]")
         l_cut_cands = [int(l_cut)]
     else:
-        # Prefer largest l_cut whose coarse tree fits under eff_coarse_cap,
-        # while allowing coarser cuts if needed to keep brick_side large.
         l_cut_cands = list(range(max_level, -1, -1))
 
     best_feasible: HierarchicalOOCPlan | None = None
@@ -645,18 +993,19 @@ def plan_hierarchical_ooc_fmm(
 
     for lc in l_cut_cands:
         super_side = 1 << (max_level - lc)
-        if brick_side is not None:
+        if brick_shape is not None:
+            if l_cut is None and any(int(b) > super_side for b in brick_shape):
+                continue
+            shape_cands = [_validate_brick_shape(brick_shape, d, super_side)]
+        elif brick_side is not None:
             bs = int(brick_side)
-            if bs < 1 or (bs & (bs - 1)) != 0 or bs > super_side:
-                raise ValueError(
-                    f"brick_side={bs} must be a power of 2 in [1, {super_side}] "
-                    f"for max_level={max_level}, l_cut={lc}"
-                )
-            side_cands = [bs]
+            if l_cut is None and bs > super_side:
+                continue
+            shape_cands = [_validate_brick_shape((bs,) * d, d, super_side)]
         else:
-            side_cands = [1 << k for k in range(max_level - lc, -1, -1)]
+            shape_cands = _enumerate_rectangular_brick_shapes(d, super_side)
 
-        for bs in side_cands:
+        for b_shape in shape_cands:
             cand = _evaluate_ooc_candidate(
                 dim=d,
                 nlevels=int(nlevels),
@@ -667,10 +1016,10 @@ def plan_hierarchical_ooc_fmm(
                 dofs_per_box=dofs_per_box,
                 dt=dt,
                 l_cut=lc,
-                brick_side=bs,
+                brick_shape=b_shape,
                 n_ring_slots=n_ring_slots,
-                vram_budget_bytes=int(vram_budget_bytes),
-                host_ram_budget_bytes=int(host_ram_budget_bytes),
+                vram_budget_bytes=resolved_vram,
+                host_ram_budget_bytes=resolved_host_ram,
                 operator_bytes=int(operator_bytes),
                 coarse_tree_ram_cap_bytes=eff_coarse_cap,
                 storage_mode=storage_mode,
@@ -683,20 +1032,31 @@ def plan_hierarchical_ooc_fmm(
                 if best_feasible is None:
                     best_feasible = cand
                 else:
-                    # Prefer largest brick_side (lowest List-2 halo ratio),
-                    # breaking ties by super-box alignment (brick_side == super_side)
-                    # and smaller coarse_tree_bytes.
+                    # Prefer largest brick_leaves (highest VRAM utilization and
+                    # lowest List-2 halo ratio), then deepest l_cut so the
+                    # coarse tree stays right above max(brick_shape) (super-box
+                    # side == max(brick_shape), n_bricks_per_super <= 4), then
+                    # super-box alignment and cubic shape.
                     cand_key = (
-                        cand.brick_side,
-                        1 if cand.brick_side == cand.super_box_side else 0,
-                        -cand.coarse_tree_bytes,
+                        cand.brick_leaves,
+                        -cand.list2_halo_ratio,
+                        cand.l_cut,
+                        1
+                        if all(b == cand.super_box_side for b in cand.brick_shape)
+                        else 0,
+                        1 if cand.is_cubic_brick else 0,
                     )
                     best_key = (
-                        best_feasible.brick_side,
+                        best_feasible.brick_leaves,
+                        -best_feasible.list2_halo_ratio,
+                        best_feasible.l_cut,
                         1
-                        if best_feasible.brick_side == best_feasible.super_box_side
+                        if all(
+                            b == best_feasible.super_box_side
+                            for b in best_feasible.brick_shape
+                        )
                         else 0,
-                        -best_feasible.coarse_tree_bytes,
+                        1 if best_feasible.is_cubic_brick else 0,
                     )
                     if cand_key > best_key:
                         best_feasible = cand
@@ -2664,6 +3024,15 @@ class HierarchicalOOCTelemetry:
     engine_kind: EngineKind
     l_cut: int
     max_level: int
+    brick_shape: tuple[int, ...] = ()
+    n_bricks_executed: int = 0
+    vram_utilization_ratio: float = 0.0
+    halo_cache_budget_bytes: int = 0
+    halo_cache_peak_bytes: int = 0
+    halo_cache_hits: int = 0
+    halo_cache_misses: int = 0
+    halo_cache_hit_rate: float = 0.0
+    pcie_bytes_saved: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize telemetry into a JSON-compatible dictionary."""
@@ -2681,6 +3050,8 @@ class HierarchicalOOCTelemetry:
             "peak_vram_bytes": self.peak_vram_bytes,
             "coarse_tree_bytes": self.coarse_tree_bytes,
             "n_super_boxes_executed": self.n_super_boxes_executed,
+            "n_bricks_executed": self.n_bricks_executed,
+            "brick_shape": list(self.brick_shape),
             "n_leaves_executed": self.n_leaves_executed,
             "n_dofs_executed": self.n_dofs_executed,
             "mdof_per_sec": self.mdof_per_sec,
@@ -2688,6 +3059,13 @@ class HierarchicalOOCTelemetry:
             "engine_kind": self.engine_kind,
             "l_cut": self.l_cut,
             "max_level": self.max_level,
+            "vram_utilization_ratio": self.vram_utilization_ratio,
+            "halo_cache_budget_bytes": self.halo_cache_budget_bytes,
+            "halo_cache_peak_bytes": self.halo_cache_peak_bytes,
+            "halo_cache_hits": self.halo_cache_hits,
+            "halo_cache_misses": self.halo_cache_misses,
+            "halo_cache_hit_rate": self.halo_cache_hit_rate,
+            "pcie_bytes_saved": self.pcie_bytes_saved,
         }
 
 
@@ -2711,6 +3089,29 @@ def _level_coords_in_superbox(
     return coords, keys
 
 
+def _rect_halo_coords_at_level(
+    own_lo: np.ndarray,
+    own_hi: np.ndarray,
+    *,
+    level: int,
+    dim: int,
+    reach: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact *reach*-box halo ``(coords, morton_keys)`` around a box."""
+    dom_side = 1 << level
+    ext_lo = np.maximum(np.int64(0), own_lo - np.int64(reach))
+    ext_hi = np.minimum(np.int64(dom_side), own_hi + np.int64(reach))
+
+    axes = [
+        np.arange(int(ext_lo[a]), int(ext_hi[a]), dtype=np.int64) for a in range(dim)
+    ]
+    grid = np.stack([g.ravel() for g in np.meshgrid(*axes, indexing="ij")], axis=1)
+    is_owned = np.all((grid >= own_lo[None, :]) & (grid < own_hi[None, :]), axis=1)
+    halo_coords = np.ascontiguousarray(grid[~is_owned], dtype=np.int64)
+    halo_keys = encode_morton_level_i64(halo_coords, dim, level=level)
+    return halo_coords, halo_keys
+
+
 def _halo_coords_at_level(
     super_coord: np.ndarray,
     *,
@@ -2726,22 +3127,57 @@ def _halo_coords_at_level(
     levels ``level >= l_cut + 2``, extracts the exact *reach*-box shell around
     the owned cube, clamped to ``[0, 2**level)**dim``.
     """
-    dom_side = 1 << level
     s_side = 1 << (level - l_cut)
     own_lo = super_coord * np.int64(s_side)
     own_hi = (super_coord + 1) * np.int64(s_side)
     eff_reach = 2 if (level == l_cut + 1 and reach >= 2) else reach
-    ext_lo = np.maximum(np.int64(0), own_lo - np.int64(eff_reach))
-    ext_hi = np.minimum(np.int64(dom_side), own_hi + np.int64(eff_reach))
+    return _rect_halo_coords_at_level(
+        own_lo, own_hi, level=level, dim=dim, reach=eff_reach
+    )
 
+
+def _morton_ordered_rect_grid(grid_shape: tuple[int, ...]) -> np.ndarray:
+    """Return all integer coordinates in ``[0, g_0) x ...`` sorted by Morton key."""
+    dim = len(grid_shape)
+    axes = [np.arange(int(g), dtype=np.int64) for g in grid_shape]
+    coords = np.stack([g.ravel() for g in np.meshgrid(*axes, indexing="ij")], axis=1)
+    max_g = max(int(g) for g in grid_shape)
+    lev = max(1, (max_g - 1).bit_length())
+    keys = encode_morton_level_i64(coords, dim, level=lev)
+    order = np.argsort(keys, kind="stable")
+    return np.ascontiguousarray(coords[order], dtype=np.int64)
+
+
+def _rect_subroots_for_brick(
+    leaf_lo: np.ndarray,
+    brick_shape: tuple[int, ...],
+    *,
+    max_level: int,
+) -> tuple[int, np.ndarray, np.ndarray]:
+    """Decompose a rectangular brick into ``K in {1, 2, 4}`` cubic sub-roots."""
+    dim = len(brick_shape)
+    b_min = min(brick_shape)
+    s_min = round(math.log2(b_min))
+    sub_lev = max_level - s_min
+    sub_lo = leaf_lo >> np.int64(s_min)
     axes = [
-        np.arange(int(ext_lo[a]), int(ext_hi[a]), dtype=np.int64) for a in range(dim)
+        np.arange(
+            int(sub_lo[a]),
+            int(sub_lo[a]) + (brick_shape[a] >> s_min),
+            dtype=np.int64,
+        )
+        for a in range(dim)
     ]
-    grid = np.stack([g.ravel() for g in np.meshgrid(*axes, indexing="ij")], axis=1)
-    is_owned = np.all((grid >= own_lo[None, :]) & (grid < own_hi[None, :]), axis=1)
-    halo_coords = np.ascontiguousarray(grid[~is_owned], dtype=np.int64)
-    halo_keys = encode_morton_level_i64(halo_coords, dim, level=level)
-    return halo_coords, halo_keys
+    sub_coords = np.stack(
+        [g.ravel() for g in np.meshgrid(*axes, indexing="ij")], axis=1
+    )
+    sub_keys = encode_morton_level_i64(sub_coords, dim, level=sub_lev)
+    order = np.argsort(sub_keys, kind="stable")
+    return (
+        sub_lev,
+        np.ascontiguousarray(sub_coords[order], dtype=np.int64),
+        np.ascontiguousarray(sub_keys[order], dtype=np.int64),
+    )
 
 
 class HierarchicalOOCFMMEngine:
@@ -2749,7 +3185,8 @@ class HierarchicalOOCFMMEngine:
 
     Executes full end-to-end volume FMM (``P2M``, ``M2M``, ``M2L``, ``L2L``,
     ``L2P``, and optional ``List 1``) in strictly ``O(1)`` VRAM and ``O(1)``
-    Host RAM:
+    Host RAM with rectangular ``2x``-step Morton bricks and an LRU halo cache
+    (:class:`HaloLRUCache`) sized to leftover VRAM:
 
     - **Pass 1**: Upward subtree stream (``P2M`` + subtree ``M2M`` from
       ``L -> L_cut``), populating the tiny resident coarse tree at ``L_cut``
@@ -2757,8 +3194,9 @@ class HierarchicalOOCFMMEngine:
     - **Pass 2**: Exact in-core coarse-tree solve across levels ``0 .. L_cut``
       (``M2M`` + ``M2L`` + ``L2L``).
     - **Pass 3**: Downward + fine-level ``M2L`` + optional ``List 1`` + ``L2P``
-      subtree stream, guaranteeing 100% of all List-1 and List-2 interactions
-      with exact ``< 1e-13`` FP64 parity against in-core full-tree solvers.
+      rectangular Morton-brick stream with LRU halo caching, guaranteeing
+      100% of all List-1 and List-2 interactions with exact ``< 1e-13`` FP64
+      parity against in-core full-tree solvers.
     """
 
     def __init__(
@@ -2779,6 +3217,8 @@ class HierarchicalOOCFMMEngine:
             [np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float], np.ndarray
         ]
         | None = None,
+        enable_halo_cache: bool = True,
+        halo_cache_bytes: int | None = None,
     ) -> None:
         self.plan = plan
         self.engine_kind: EngineKind = engine_kind
@@ -2803,6 +3243,15 @@ class HierarchicalOOCFMMEngine:
         self.queue = queue
         self.list1_table_matrices = list1_table_matrices
         self.list1_fn = list1_fn
+        self.enable_halo_cache = bool(enable_halo_cache)
+        if not self.enable_halo_cache:
+            self.halo_cache_budget_bytes = 0
+        elif halo_cache_bytes is not None:
+            self.halo_cache_budget_bytes = max(
+                0, min(int(halo_cache_bytes), max(0, plan.leftover_vram_bytes))
+            )
+        else:
+            self.halo_cache_budget_bytes = max(0, int(plan.halo_cache_budget_bytes))
 
         use_nc = backend in ("auto", "loopty-c") and native_c_available()
         self._ops = _HierarchicalLevelOperators(
@@ -2820,21 +3269,23 @@ class HierarchicalOOCFMMEngine:
 
     def _compute_subtree_upward(
         self,
-        super_coord: np.ndarray,
+        root_coord: np.ndarray,
         source_provider: StreamingSourceProvider,
+        *,
+        root_level: int | None = None,
     ) -> dict[int, np.ndarray]:
-        """Run exact ``P2M`` + subtree ``M2M`` (``L -> l_cut``) for one super-box."""
+        """Run exact ``P2M`` + subtree ``M2M`` (``L -> root_level``) on one cube."""
         p = self.plan
         max_l = p.max_level
-        l_cut = p.l_cut
+        r_lev = p.l_cut if root_level is None else int(root_level)
         leaf_coords, leaf_keys = _level_coords_in_superbox(
-            super_coord, level=max_l, l_cut=l_cut, dim=p.dim
+            root_coord, level=max_l, l_cut=r_lev, dim=p.dim
         )
         leaf_src = source_provider.read_leaves(leaf_coords, leaf_keys, max_l)
         mp_by_lev: dict[int, np.ndarray] = {}
         mp_cur = self._ops.apply_p2m(leaf_src, max_l)
         mp_by_lev[max_l] = mp_cur
-        for child_lev in range(max_l, l_cut, -1):
+        for child_lev in range(max_l, r_lev, -1):
             mp_cur = self._ops.apply_m2m_uniform_morton(mp_cur, child_lev)
             mp_by_lev[child_lev - 1] = mp_cur
         return mp_by_lev
@@ -2872,21 +3323,22 @@ class HierarchicalOOCFMMEngine:
             )
         return mp_coarse, loc_coarse
 
-    def _apply_brick_list1(
+    def _apply_rect_brick_list1(
         self,
         leaf_coords: np.ndarray,
         leaf_keys: np.ndarray,
-        super_coord: np.ndarray,
+        leaf_lo: np.ndarray,
+        leaf_hi: np.ndarray,
         src_func_provider: StreamingSourceProvider,
     ) -> np.ndarray | None:
-        """Apply exact 27-offset (or custom callable) List-1 on one super-box."""
+        """Apply exact 27-offset (or custom) List-1 on a rectangular brick."""
         if self.list1_table_matrices is None and self.list1_fn is None:
             return None
         p = self.plan
         max_l = p.max_level
         own_src = src_func_provider.read_leaves(leaf_coords, leaf_keys, max_l)
-        halo_coords, halo_keys = _halo_coords_at_level(
-            super_coord, level=max_l, l_cut=p.l_cut, dim=p.dim, reach=1
+        halo_coords, halo_keys = _rect_halo_coords_at_level(
+            leaf_lo, leaf_hi, level=max_l, dim=p.dim, reach=1
         )
         halo_src = (
             src_func_provider.read_leaves(halo_coords, halo_keys, max_l)
@@ -2933,7 +3385,6 @@ class HierarchicalOOCFMMEngine:
         out = np.zeros_like(own_src)
         rel_t = leaf_coords - lo[None, :]
         for off, mat in self.list1_table_matrices.items():
-            # off = c_t - c_s -> c_s = c_t - off
             cand = rel_t - np.asarray(off, dtype=np.int64)[None, :]
             in_b = np.all((cand >= 0) & (cand < span[None, :]), axis=1)
             if not bool(np.any(in_b)):
@@ -2950,73 +3401,85 @@ class HierarchicalOOCFMMEngine:
                 out[t_idx[valid]] += src_all_vals[s_idx[valid]] @ mat.T
         return out
 
-    def _compute_recompute_collar_multipoles(
+    def _fetch_slab_cached(
         self,
-        super_coord: np.ndarray,
+        *,
+        lev: int,
+        slab_root_key: int,
+        slab_root_level: int,
+        halo_cache: HaloLRUCache,
+        fine_slabs: dict[int, np.memmap],
         source_provider: StreamingSourceProvider,
-        collar_cache: dict[int, dict[int, np.ndarray]],
-        max_cache_entries: int = 32,
-    ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Recompute exact fine multipoles for owned + List-2 collar."""
+        n_needed_boxes: int | None = None,
+    ) -> np.ndarray:
+        """Fetch multipole slab for ``(lev, slab_root_key)`` via ``HaloLRUCache``."""
         p = self.plan
-        l_cut = p.l_cut
-        dom_cut = 1 << l_cut
-        c_lo = np.maximum(np.int64(0), super_coord - 1)
-        c_hi = np.minimum(np.int64(dom_cut), super_coord + 2)
-        axes = [
-            np.arange(int(c_lo[a]), int(c_hi[a]), dtype=np.int64)
-            for a in range(p.dim)
-        ]
-        nbr_coords = np.stack(
-            [g.ravel() for g in np.meshgrid(*axes, indexing="ij")], axis=1
+        scoped_root = (int(slab_root_level) << 56) | int(slab_root_key)
+        cache_key = (int(lev), scoped_root)
+        saved_override = (
+            int(n_needed_boxes) * p.n_modes * p.itemsize
+            if n_needed_boxes is not None
+            else None
         )
-        nbr_keys = encode_morton_level_i64(nbr_coords, p.dim, level=l_cut)
+        cached = halo_cache.get(cache_key, saved_bytes_override=saved_override)
+        if cached is not None:
+            return cached
 
-        # Ensure each super-box in the ±1 collar has its fine multipoles computed
-        needed_keys = {int(k) for k in nbr_keys.tolist()}
-        # Evict entries outside current collar if cache exceeds bound
-        if len(collar_cache) > max_cache_entries:
-            for k in list(collar_cache.keys()):
-                if k not in needed_keys:
-                    collar_cache.pop(k, None)
-                    if len(collar_cache) <= max_cache_entries:
-                        break
-        for idx_n in range(nbr_coords.shape[0]):
-            sk = int(nbr_keys[idx_n])
-            if sk not in collar_cache:
-                collar_cache[sk] = self._compute_subtree_upward(
-                    nbr_coords[idx_n], source_provider
-                )
+        if self.storage_mode == "memmap" and lev in fine_slabs:
+            shift = p.dim * (lev - slab_root_level)
+            k0 = slab_root_key << shift
+            k1 = (slab_root_key + 1) << shift
+            slab = np.ascontiguousarray(fine_slabs[lev][k0:k1])
+            halo_cache.put(cache_key, slab)
+            return slab
 
-        # Gather exact owned + 3-box halo multipoles per fine level
-        super_key = int(
-            encode_morton_level_i64(super_coord[None, :], p.dim, level=l_cut)[0]
+        # Zero-disk recompute_collar mode: compute the sub-root subtree once
+        # and populate cache entries for its fine levels under scoped_root.
+        root_coord = decode_morton_level_i64(
+            np.array([slab_root_key], dtype=np.int64),
+            p.dim,
+            level=slab_root_level,
+        )[0]
+        mp_sub = self._compute_subtree_upward(
+            root_coord, source_provider, root_level=slab_root_level
         )
-        res: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        for lev in range(l_cut + 1, p.max_level + 1):
-            own_coords, _ = _level_coords_in_superbox(
-                super_coord, level=lev, l_cut=l_cut, dim=p.dim
+        for sub_l, arr in mp_sub.items():
+            if sub_l >= slab_root_level:
+                halo_cache.put((int(sub_l), scoped_root), arr)
+        return mp_sub[lev]
+
+    def _gather_halo_mp_cached(
+        self,
+        *,
+        lev: int,
+        halo_keys: np.ndarray,
+        slab_root_level: int,
+        halo_cache: HaloLRUCache,
+        fine_slabs: dict[int, np.memmap],
+        source_provider: StreamingSourceProvider,
+    ) -> np.ndarray:
+        """Gather halo multipoles at *lev* using ``HaloLRUCache`` neighbor slabs."""
+        p = self.plan
+        if halo_keys.size == 0:
+            return np.empty((0, p.n_modes), dtype=p.dtype)
+        shift = np.int64(p.dim * (lev - slab_root_level))
+        mask_loc = (np.int64(1) << shift) - np.int64(1)
+        h_root = halo_keys >> shift
+        h_local = halo_keys & mask_loc
+        halo_mp = np.empty((halo_keys.size, p.n_modes), dtype=p.dtype)
+        for rk in np.unique(h_root).tolist():
+            m_rk = h_root == rk
+            slab = self._fetch_slab_cached(
+                lev=lev,
+                slab_root_key=int(rk),
+                slab_root_level=slab_root_level,
+                halo_cache=halo_cache,
+                fine_slabs=fine_slabs,
+                source_provider=source_provider,
+                n_needed_boxes=int(np.count_nonzero(m_rk)),
             )
-            own_mp = collar_cache[super_key][lev]
-            halo_coords, halo_keys = _halo_coords_at_level(
-                super_coord, level=lev, l_cut=l_cut, dim=p.dim, reach=3
-            )
-            if halo_keys.size > 0:
-                shift = np.int64(p.dim * (lev - l_cut))
-                mask_loc = (np.int64(1) << shift) - np.int64(1)
-                h_super = halo_keys >> shift
-                h_local = halo_keys & mask_loc
-                halo_mp = np.empty((halo_keys.size, p.n_modes), dtype=p.dtype)
-                for sk in np.unique(h_super).tolist():
-                    m_sk = h_super == sk
-                    halo_mp[m_sk] = collar_cache[int(sk)][lev][h_local[m_sk]]
-                src_coords = np.concatenate([own_coords, halo_coords], axis=0)
-                src_mp = np.concatenate([own_mp, halo_mp], axis=0)
-            else:
-                src_coords = own_coords
-                src_mp = own_mp
-            res[lev] = (own_coords, src_coords, src_mp)
-        return res
+            halo_mp[m_rk] = slab[h_local[m_rk]]
+        return halo_mp
 
     def execute(
         self,
@@ -3025,7 +3488,7 @@ class HierarchicalOOCFMMEngine:
         *,
         src_func_provider: StreamingSourceProvider | np.ndarray | None = None,
     ) -> tuple[Any, HierarchicalOOCTelemetry]:
-        """Run full 3-pass OOC FMM across all super-boxes ``0 .. 2^(d*L_cut)``.
+        """Run full 3-pass OOC FMM across all rectangular Morton bricks.
 
         Parameters
         ----------
@@ -3041,6 +3504,7 @@ class HierarchicalOOCFMMEngine:
             ``source_provider`` when List-1 is active).
         """
         p = self.plan
+        brick_shape = p.brick_shape or (p.brick_side,) * p.dim
         provider = (
             source_provider
             if isinstance(source_provider, StreamingSourceProvider)
@@ -3070,6 +3534,7 @@ class HierarchicalOOCFMMEngine:
         n_super = p.n_super_boxes
         l_cut = p.l_cut
         max_l = p.max_level
+        super_side = p.super_box_side
         super_keys_all = np.arange(n_super, dtype=np.int64)
         super_coords_all = decode_morton_level_i64(
             super_keys_all, p.dim, level=l_cut
@@ -3078,9 +3543,13 @@ class HierarchicalOOCFMMEngine:
         # Allocate tiny resident coarse tree level-l_cut multipoles
         coarse_mp_cut = np.zeros((n_super, p.n_modes), dtype=p.dtype)
 
+        # Bounded HaloLRUCache sized strictly to leftover_vram_bytes
+        halo_cache = HaloLRUCache(self.halo_cache_budget_bytes)
+
         # Optionally allocate per-level fine multipole np.memmap slabs on disk
         temp_ctx: tempfile.TemporaryDirectory[str] | None = None
         fine_slabs: dict[int, np.memmap] = {}
+        n_bricks_exec = 0
         try:
             if self.storage_mode == "memmap" and max_l > l_cut:
                 if self.slab_dir is not None:
@@ -3121,55 +3590,140 @@ class HierarchicalOOCFMMEngine:
             loc_cut_all = loc_coarse[l_cut]
             pass2_ms = (time.perf_counter() - t_p2_0) * 1.0e3
 
-            # ---- Pass 3: Downward + Fine M2L + List-1 + L2P Subtree Stream ----
+            # ---- Pass 3: Downward + Fine M2L + List-1 + L2P Brick Stream ----
             t_p3_0 = time.perf_counter()
-            collar_cache: dict[int, dict[int, np.ndarray]] = {}
+            b_min = min(brick_shape)
+            s_min = round(math.log2(b_min))
+            sub_lev = max_l - s_min
+            rel_grid_shape = tuple(super_side // b for b in brick_shape)
+            rel_bricks_morton = _morton_ordered_rect_grid(rel_grid_shape)
+            brick_shape_arr = np.asarray(brick_shape, dtype=np.int64)
+
             for s_idx in range(n_super):
                 s_coord = super_coords_all[s_idx]
-                loc_cur = loc_cut_all[s_idx : s_idx + 1].copy()
+                loc_super = loc_cut_all[s_idx : s_idx + 1].copy()
 
-                if max_l > l_cut:
-                    if self.storage_mode == "recompute_collar":
-                        collar_data = self._compute_recompute_collar_multipoles(
-                            s_coord, provider, collar_cache
+                # Descend from l_cut to sub_lev (if sub_lev > l_cut)
+                for lev in range(l_cut + 1, sub_lev + 1):
+                    loc_super = self._ops.apply_l2l_uniform_morton(loc_super, lev)
+                    if lev >= 2:
+                        own_coords, _ = _level_coords_in_superbox(
+                            s_coord, level=lev, l_cut=l_cut, dim=p.dim
                         )
-                    else:
-                        collar_data = None
+                        own_mp = self._fetch_slab_cached(
+                            lev=lev,
+                            slab_root_key=s_idx,
+                            slab_root_level=l_cut,
+                            halo_cache=halo_cache,
+                            fine_slabs=fine_slabs,
+                            source_provider=provider,
+                        )
+                        halo_coords, halo_keys = _halo_coords_at_level(
+                            s_coord,
+                            level=lev,
+                            l_cut=l_cut,
+                            dim=p.dim,
+                            reach=3,
+                        )
+                        if halo_keys.size > 0:
+                            halo_mp = self._gather_halo_mp_cached(
+                                lev=lev,
+                                halo_keys=halo_keys,
+                                slab_root_level=l_cut,
+                                halo_cache=halo_cache,
+                                fine_slabs=fine_slabs,
+                                source_provider=provider,
+                            )
+                            src_coords = np.concatenate(
+                                [own_coords, halo_coords], axis=0
+                            )
+                            src_mp = np.concatenate([own_mp, halo_mp], axis=0)
+                        else:
+                            src_coords = own_coords
+                            src_mp = own_mp
+                        cone_csrs = _build_brick_list2_cone_csrs(
+                            own_coords,
+                            src_coords,
+                            dim=p.dim,
+                            level=lev,
+                            engine_kind=self.engine_kind,
+                        )
+                        self._ops.apply_m2l_brick(src_mp, cone_csrs, loc_super, lev)
 
-                    for lev in range(l_cut + 1, max_l + 1):
-                        # L2L from lev - 1 to lev
+                # Stream rectangular bricks inside this super-box in Morton order
+                sub_mask = (np.int64(1) << np.int64(p.dim * (sub_lev - l_cut))) - 1
+                super_leaf_lo = s_coord * np.int64(super_side)
+                for b_rel in rel_bricks_morton:
+                    leaf_lo = super_leaf_lo + b_rel * brick_shape_arr
+                    leaf_hi = leaf_lo + brick_shape_arr
+                    _, sub_coords, sub_keys = _rect_subroots_for_brick(
+                        leaf_lo, brick_shape, max_level=max_l
+                    )
+                    loc_sub_idx = (sub_keys & sub_mask).astype(np.intp)
+                    loc_cur = loc_super[loc_sub_idx].copy()
+
+                    # Fine levels sub_lev + 1 .. max_l fused over rectangular brick
+                    for lev in range(sub_lev + 1, max_l + 1):
                         loc_cur = self._ops.apply_l2l_uniform_morton(loc_cur, lev)
                         if lev >= 2:
-                            if collar_data is not None:
-                                own_coords, src_coords, src_mp = collar_data[lev]
-                            else:
-                                own_coords, _ = _level_coords_in_superbox(
-                                    s_coord, level=lev, l_cut=l_cut, dim=p.dim
-                                )
-                                shift = p.dim * (lev - l_cut)
-                                k0 = s_idx << shift
-                                k1 = (s_idx + 1) << shift
-                                own_mp = np.ascontiguousarray(fine_slabs[lev][k0:k1])
-                                halo_coords, halo_keys = _halo_coords_at_level(
-                                    s_coord,
+                            own_coords_parts: list[np.ndarray] = []
+                            own_mp_parts: list[np.ndarray] = []
+                            for k_i in range(sub_coords.shape[0]):
+                                oc_k, _ = _level_coords_in_superbox(
+                                    sub_coords[k_i],
                                     level=lev,
-                                    l_cut=l_cut,
+                                    l_cut=sub_lev,
                                     dim=p.dim,
-                                    reach=3,
                                 )
-                                if halo_keys.size > 0:
-                                    halo_mp = np.ascontiguousarray(
-                                        fine_slabs[lev][halo_keys]
-                                    )
-                                    src_coords = np.concatenate(
-                                        [own_coords, halo_coords], axis=0
-                                    )
-                                    src_mp = np.concatenate(
-                                        [own_mp, halo_mp], axis=0
-                                    )
-                                else:
-                                    src_coords = own_coords
-                                    src_mp = own_mp
+                                om_k = self._fetch_slab_cached(
+                                    lev=lev,
+                                    slab_root_key=int(sub_keys[k_i]),
+                                    slab_root_level=sub_lev,
+                                    halo_cache=halo_cache,
+                                    fine_slabs=fine_slabs,
+                                    source_provider=provider,
+                                )
+                                own_coords_parts.append(oc_k)
+                                own_mp_parts.append(om_k)
+                            own_coords = (
+                                own_coords_parts[0]
+                                if len(own_coords_parts) == 1
+                                else np.concatenate(own_coords_parts, axis=0)
+                            )
+                            own_mp = (
+                                own_mp_parts[0]
+                                if len(own_mp_parts) == 1
+                                else np.concatenate(own_mp_parts, axis=0)
+                            )
+                            shift_down = np.int64(max_l - lev)
+                            own_lo = leaf_lo >> shift_down
+                            own_hi = leaf_hi >> shift_down
+                            eff_reach = (
+                                2 if (lev == l_cut + 1 and sub_lev == l_cut) else 3
+                            )
+                            halo_coords, halo_keys = _rect_halo_coords_at_level(
+                                own_lo,
+                                own_hi,
+                                level=lev,
+                                dim=p.dim,
+                                reach=eff_reach,
+                            )
+                            if halo_keys.size > 0:
+                                halo_mp = self._gather_halo_mp_cached(
+                                    lev=lev,
+                                    halo_keys=halo_keys,
+                                    slab_root_level=sub_lev,
+                                    halo_cache=halo_cache,
+                                    fine_slabs=fine_slabs,
+                                    source_provider=provider,
+                                )
+                                src_coords = np.concatenate(
+                                    [own_coords, halo_coords], axis=0
+                                )
+                                src_mp = np.concatenate([own_mp, halo_mp], axis=0)
+                            else:
+                                src_coords = own_coords
+                                src_mp = own_mp
                             cone_csrs = _build_brick_list2_cone_csrs(
                                 own_coords,
                                 src_coords,
@@ -3181,19 +3735,40 @@ class HierarchicalOOCFMMEngine:
                                 src_mp, cone_csrs, loc_cur, lev
                             )
 
-                # L2P + optional List-1 fusion at leaf level max_l
-                leaf_coords, leaf_keys = _level_coords_in_superbox(
-                    s_coord, level=max_l, l_cut=l_cut, dim=p.dim
-                )
-                pot_brick = self._ops.apply_l2p(loc_cur, max_l)
-                l1_pot = self._apply_brick_list1(
-                    leaf_coords, leaf_keys, s_coord, sf_provider
-                )
-                if l1_pot is not None:
-                    pot_brick = pot_brick + l1_pot
-                sink.write_leaves(leaf_keys, pot_brick)
+                    # L2P + optional rectangular List-1 fusion at leaf level max_l
+                    leaf_c_parts: list[np.ndarray] = []
+                    leaf_k_parts: list[np.ndarray] = []
+                    for k_i in range(sub_coords.shape[0]):
+                        lc_k, lk_k = _level_coords_in_superbox(
+                            sub_coords[k_i],
+                            level=max_l,
+                            l_cut=sub_lev,
+                            dim=p.dim,
+                        )
+                        leaf_c_parts.append(lc_k)
+                        leaf_k_parts.append(lk_k)
+                    leaf_coords = (
+                        leaf_c_parts[0]
+                        if len(leaf_c_parts) == 1
+                        else np.concatenate(leaf_c_parts, axis=0)
+                    )
+                    leaf_keys = (
+                        leaf_k_parts[0]
+                        if len(leaf_k_parts) == 1
+                        else np.concatenate(leaf_k_parts, axis=0)
+                    )
+                    pot_brick = self._ops.apply_l2p(loc_cur, max_l)
+                    l1_pot = self._apply_rect_brick_list1(
+                        leaf_coords, leaf_keys, leaf_lo, leaf_hi, sf_provider
+                    )
+                    if l1_pot is not None:
+                        pot_brick = pot_brick + l1_pot
+                    sink.write_leaves(leaf_keys, pot_brick)
+                    n_bricks_exec += 1
             pass3_ms = (time.perf_counter() - t_p3_0) * 1.0e3
         finally:
+            cache_stats = halo_cache.stats()
+            halo_cache.clear()
             for mm in fine_slabs.values():
                 del mm
             fine_slabs.clear()
@@ -3220,6 +3795,8 @@ class HierarchicalOOCFMMEngine:
             peak_vram_bytes=0,
             coarse_tree_bytes=p.coarse_tree_bytes,
             n_super_boxes_executed=n_super,
+            n_bricks_executed=n_bricks_exec,
+            brick_shape=brick_shape,
             n_leaves_executed=p.total_leaves,
             n_dofs_executed=p.total_dofs,
             mdof_per_sec=mdof_s,
@@ -3227,6 +3804,13 @@ class HierarchicalOOCFMMEngine:
             engine_kind=self.engine_kind,
             l_cut=l_cut,
             max_level=max_l,
+            vram_utilization_ratio=p.vram_utilization_ratio,
+            halo_cache_budget_bytes=int(cache_stats["max_bytes"]),
+            halo_cache_peak_bytes=int(cache_stats["peak_bytes"]),
+            halo_cache_hits=int(cache_stats["hits"]),
+            halo_cache_misses=int(cache_stats["misses"]),
+            halo_cache_hit_rate=float(cache_stats["hit_rate"]),
+            pcie_bytes_saved=int(cache_stats["bytes_saved"]),
         )
         return sink.finalize(), telemetry
 
@@ -3242,25 +3826,28 @@ class HierarchicalOOCFMMEngine:
 
         Designed for ``1B``--``1.074T`` DOF trees (e.g. ``L=10, q=10``) where
         running all ``32,768``--``262,144`` super-boxes would take hours, while
-        executing a real window of Morton bricks exercises:
+        executing a real window of rectangular or cubic Morton bricks exercises:
 
         1. **Pass 1** upward ``P2M`` + subtree ``M2M`` on every target brick
-           (at ``brick_level``) and its exact 3-box List-2 fine halo using
-           ``int64`` Morton keys and global DOF offsets ``> 2**40``.
+           using ``int64`` Morton keys and global DOF offsets ``> 2**40``.
         2. **Pass 2** exact in-core coarse solve on the resident coarse tree
            (levels ``0 .. L_cut``) populated from the active bricks.
-        3. **Pass 3** downward ``L2L`` + fine-level ``M2L`` (with chunk-local
+        3. **Pass 3** downward ``L2L`` + fine-level ``M2L`` (with exact 3-box
+           List-2 halo cached via :class:`HaloLRUCache` and chunk-local
            ``int32`` CSR remapping) + ``L2P`` streamed to ``output_sink``.
 
         Strictly enforces ``O(1)`` Host RAM and zero ``int32`` overflow.
         """
         p = self.plan
+        brick_shape = p.brick_shape or (p.brick_side,) * p.dim
         sink: StreamingOutputSink = (
             ReducingOutputSink(keep_samples=True)
             if output_sink is None
             else output_sink
         )
-        brick_lev = p.brick_level
+        b_min = min(brick_shape)
+        s_min = round(math.log2(b_min))
+        sub_lev = p.max_level - s_min
         max_l = p.max_level
         l_cut = p.l_cut
         n_total_bricks = p.n_total_bricks
@@ -3273,34 +3860,52 @@ class HierarchicalOOCFMMEngine:
                     f"brick index {bi} out of range [0, {n_total_bricks})"
                 )
 
+        # Decompose brick index into (super_idx, local_brick_idx)
+        super_side = p.super_box_side
+        rel_grid_shape = tuple(super_side // b for b in brick_shape)
+        rel_bricks_morton = _morton_ordered_rect_grid(rel_grid_shape)
+        n_bps = p.n_bricks_per_super_box
+        brick_shape_arr = np.asarray(brick_shape, dtype=np.int64)
+
+        def _brick_leaf_bounds(bi: int) -> tuple[int, np.ndarray, np.ndarray]:
+            s_idx = bi // n_bps
+            r_idx = bi % n_bps
+            s_coord = decode_morton_level_i64(
+                np.array([s_idx], dtype=np.int64), p.dim, level=l_cut
+            )[0]
+            b_rel = rel_bricks_morton[r_idx]
+            leaf_lo = s_coord * np.int64(super_side) + b_rel * brick_shape_arr
+            return s_idx, leaf_lo, leaf_lo + brick_shape_arr
+
         rss_before = _current_rss_bytes()
         t_total0 = time.perf_counter()
 
         # ---- Pass 1: Upward P2M + subtree M2M on target bricks ----
         t_p1_0 = time.perf_counter()
         coarse_mp_cut = np.zeros((p.n_super_boxes, p.n_modes), dtype=p.dtype)
-        brick_mp_cache: dict[int, dict[int, np.ndarray]] = {}
-        leaves_per_brick = 1 << (p.dim * (max_l - brick_lev))
+        brick_mp_cache: dict[int, dict[int, list[np.ndarray]]] = {}
+        brick_sub_info: dict[
+            int, tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
+        leaves_per_brick = int(math.prod(brick_shape))
 
         for bi in b_indices:
-            b_coord = decode_morton_level_i64(
-                np.array([bi], dtype=np.int64), p.dim, level=brick_lev
-            )[0]
-            # Upward from max_l -> brick_lev
-            leaf_coords, leaf_keys = _level_coords_in_superbox(
-                b_coord, level=max_l, l_cut=brick_lev, dim=p.dim
+            s_idx, leaf_lo, leaf_hi = _brick_leaf_bounds(bi)
+            _, sub_coords, sub_keys = _rect_subroots_for_brick(
+                leaf_lo, brick_shape, max_level=max_l
             )
-            leaf_src = source_provider.read_leaves(leaf_coords, leaf_keys, max_l)
-            mp_cur = self._ops.apply_p2m(leaf_src, max_l)
-            mp_sub: dict[int, np.ndarray] = {max_l: mp_cur}
-            for child_lev in range(max_l, brick_lev, -1):
-                mp_cur = self._ops.apply_m2m_uniform_morton(mp_cur, child_lev)
-                mp_sub[child_lev - 1] = mp_cur
-            brick_mp_cache[bi] = mp_sub
-
-            # Deposit upward contribution into the owning l_cut super-box
-            super_idx = bi >> (p.dim * (brick_lev - l_cut))
-            coarse_mp_cut[super_idx] += mp_sub[brick_lev][0]
+            brick_sub_info[bi] = (s_idx, leaf_lo, leaf_hi, sub_coords, sub_keys)
+            mp_by_lev_list: dict[int, list[np.ndarray]] = {
+                lev: [] for lev in range(sub_lev, max_l + 1)
+            }
+            for k_i in range(sub_coords.shape[0]):
+                mp_sub = self._compute_subtree_upward(
+                    sub_coords[k_i], source_provider, root_level=sub_lev
+                )
+                for lev in range(sub_lev, max_l + 1):
+                    mp_by_lev_list[lev].append(mp_sub[lev])
+                coarse_mp_cut[s_idx] += mp_sub[sub_lev][0]
+            brick_mp_cache[bi] = mp_by_lev_list
         pass1_ms = (time.perf_counter() - t_p1_0) * 1.0e3
 
         # ---- Pass 2: In-Core Coarse Solve on 0 .. L_cut ----
@@ -3309,71 +3914,126 @@ class HierarchicalOOCFMMEngine:
             _, loc_coarse = self._solve_coarse_tree(coarse_mp_cut)
             loc_cut_all = loc_coarse[l_cut]
         else:
-            # For ultra-deep coarse trees when run_coarse_solve=False, run
-            # coarse M2M up to level 2 and targeted L_cut local evaluation.
             loc_cut_all = np.zeros((p.n_super_boxes, p.n_modes), dtype=p.dtype)
         pass2_ms = (time.perf_counter() - t_p2_0) * 1.0e3
 
-        # ---- Pass 3: Downward L2L + Fine M2L (with 3-box halo) + L2P ----
+        # ---- Pass 3: Downward L2L + Fine M2L (with LRU Halo Cache) + L2P ----
         t_p3_0 = time.perf_counter()
+        halo_cache = HaloLRUCache(self.halo_cache_budget_bytes)
         n_leaves_exec = 0
-        for bi in b_indices:
-            b_coord = decode_morton_level_i64(
-                np.array([bi], dtype=np.int64), p.dim, level=brick_lev
-            )[0]
-            super_idx = bi >> (p.dim * (brick_lev - l_cut))
-            # Extract level-brick_lev local from coarse tree (L2L if needed)
-            loc_cur = loc_cut_all[super_idx : super_idx + 1].copy()
-            if brick_lev > l_cut:
-                # Follow exact octant path from l_cut down to brick_lev
-                for child_lev in range(l_cut + 1, brick_lev + 1):
-                    loc_children = self._ops.apply_l2l_uniform_morton(
-                        loc_cur, child_lev
+        try:
+            for bi in b_indices:
+                s_idx, leaf_lo, leaf_hi, sub_coords, sub_keys = brick_sub_info[bi]
+                # Extract level-sub_lev local for each sub-root via octant path
+                loc_parts: list[np.ndarray] = []
+                for k_i in range(sub_coords.shape[0]):
+                    sk = int(sub_keys[k_i])
+                    loc_k = loc_cut_all[s_idx : s_idx + 1].copy()
+                    if sub_lev > l_cut:
+                        for child_lev in range(l_cut + 1, sub_lev + 1):
+                            loc_children = self._ops.apply_l2l_uniform_morton(
+                                loc_k, child_lev
+                            )
+                            shift = p.dim * (sub_lev - child_lev)
+                            oct_m = (sk >> shift) & ((1 << p.dim) - 1)
+                            loc_k = loc_children[oct_m : oct_m + 1]
+                    loc_parts.append(loc_k)
+                loc_cur = (
+                    loc_parts[0]
+                    if len(loc_parts) == 1
+                    else np.concatenate(loc_parts, axis=0)
+                )
+
+                mp_by_lev_list = brick_mp_cache[bi]
+                for lev in range(sub_lev + 1, max_l + 1):
+                    loc_cur = self._ops.apply_l2l_uniform_morton(loc_cur, lev)
+                    own_c_parts = [
+                        _level_coords_in_superbox(
+                            sub_coords[k_i], level=lev, l_cut=sub_lev, dim=p.dim
+                        )[0]
+                        for k_i in range(sub_coords.shape[0])
+                    ]
+                    own_coords = (
+                        own_c_parts[0]
+                        if len(own_c_parts) == 1
+                        else np.concatenate(own_c_parts, axis=0)
                     )
-                    shift = p.dim * (brick_lev - child_lev)
-                    oct_m = (bi >> shift) & ((1 << p.dim) - 1)
-                    loc_cur = loc_children[oct_m : oct_m + 1]
-
-            mp_sub = brick_mp_cache[bi]
-            for lev in range(brick_lev + 1, max_l + 1):
-                loc_cur = self._ops.apply_l2l_uniform_morton(loc_cur, lev)
-                own_coords, _ = _level_coords_in_superbox(
-                    b_coord, level=lev, l_cut=brick_lev, dim=p.dim
-                )
-                own_mp = mp_sub[lev]
-                # Generate exact 3-box List-2 halo multipoles at leaf level (or zero
-                # outside active window for intermediate levels) via procedural
-                # leaf P2M when lev == max_l so full halo M2L work is executed!
-                halo_coords, halo_keys = _halo_coords_at_level(
-                    b_coord, level=lev, l_cut=brick_lev, dim=p.dim, reach=3
-                )
-                if halo_keys.size > 0 and lev == max_l:
-                    halo_src = source_provider.read_leaves(
-                        halo_coords, halo_keys, max_l
+                    own_mp = (
+                        mp_by_lev_list[lev][0]
+                        if len(mp_by_lev_list[lev]) == 1
+                        else np.concatenate(mp_by_lev_list[lev], axis=0)
                     )
-                    halo_mp = self._ops.apply_p2m(halo_src, max_l)
-                    src_coords = np.concatenate([own_coords, halo_coords], axis=0)
-                    src_mp = np.concatenate([own_mp, halo_mp], axis=0)
-                else:
-                    src_coords = own_coords
-                    src_mp = own_mp
+                    shift_down = np.int64(max_l - lev)
+                    own_lo = leaf_lo >> shift_down
+                    own_hi = leaf_hi >> shift_down
+                    halo_coords, halo_keys = _rect_halo_coords_at_level(
+                        own_lo, own_hi, level=lev, dim=p.dim, reach=3
+                    )
+                    if halo_keys.size > 0 and lev == max_l:
+                        # Cache neighbor sub-root slabs in HaloLRUCache.
+                        shift_sub = np.int64(p.dim * (max_l - sub_lev))
+                        mask_loc = (np.int64(1) << shift_sub) - np.int64(1)
+                        h_root = halo_keys >> shift_sub
+                        h_local = halo_keys & mask_loc
+                        halo_mp = np.empty(
+                            (halo_keys.size, p.n_modes), dtype=p.dtype
+                        )
+                        for rk in np.unique(h_root).tolist():
+                            m_rk = h_root == rk
+                            c_key = (max_l, int(rk))
+                            n_need = int(np.count_nonzero(m_rk))
+                            slab = halo_cache.get(
+                                c_key,
+                                saved_bytes_override=n_need * p.n_modes * p.itemsize,
+                            )
+                            if slab is None:
+                                r_coord = decode_morton_level_i64(
+                                    np.array([rk], dtype=np.int64),
+                                    p.dim,
+                                    level=sub_lev,
+                                )[0]
+                                rc, rkeys = _level_coords_in_superbox(
+                                    r_coord, level=max_l, l_cut=sub_lev, dim=p.dim
+                                )
+                                rsrc = source_provider.read_leaves(rc, rkeys, max_l)
+                                slab = self._ops.apply_p2m(rsrc, max_l)
+                                halo_cache.put(c_key, slab)
+                            halo_mp[m_rk] = slab[h_local[m_rk]]
+                        src_coords = np.concatenate(
+                            [own_coords, halo_coords], axis=0
+                        )
+                        src_mp = np.concatenate([own_mp, halo_mp], axis=0)
+                    else:
+                        src_coords = own_coords
+                        src_mp = own_mp
 
-                cone_csrs = _build_brick_list2_cone_csrs(
-                    own_coords,
-                    src_coords,
-                    dim=p.dim,
-                    level=lev,
-                    engine_kind=self.engine_kind,
+                    cone_csrs = _build_brick_list2_cone_csrs(
+                        own_coords,
+                        src_coords,
+                        dim=p.dim,
+                        level=lev,
+                        engine_kind=self.engine_kind,
+                    )
+                    self._ops.apply_m2l_brick(src_mp, cone_csrs, loc_cur, lev)
+
+                leaf_k_parts = [
+                    _level_coords_in_superbox(
+                        sub_coords[k_i], level=max_l, l_cut=sub_lev, dim=p.dim
+                    )[1]
+                    for k_i in range(sub_coords.shape[0])
+                ]
+                leaf_keys = (
+                    leaf_k_parts[0]
+                    if len(leaf_k_parts) == 1
+                    else np.concatenate(leaf_k_parts, axis=0)
                 )
-                self._ops.apply_m2l_brick(src_mp, cone_csrs, loc_cur, lev)
-
-            leaf_coords, leaf_keys = _level_coords_in_superbox(
-                b_coord, level=max_l, l_cut=brick_lev, dim=p.dim
-            )
-            pot_brick = self._ops.apply_l2p(loc_cur, max_l)
-            sink.write_leaves(leaf_keys, pot_brick)
-            n_leaves_exec += leaves_per_brick
-        pass3_ms = (time.perf_counter() - t_p3_0) * 1.0e3
+                pot_brick = self._ops.apply_l2p(loc_cur, max_l)
+                sink.write_leaves(leaf_keys, pot_brick)
+                n_leaves_exec += leaves_per_brick
+            pass3_ms = (time.perf_counter() - t_p3_0) * 1.0e3
+        finally:
+            cache_stats = halo_cache.stats()
+            halo_cache.clear()
 
         total_ms = (time.perf_counter() - t_total0) * 1.0e3
         n_dofs_exec = n_leaves_exec * p.dofs_per_box
@@ -3396,6 +4056,8 @@ class HierarchicalOOCFMMEngine:
             peak_vram_bytes=0,
             coarse_tree_bytes=p.coarse_tree_bytes,
             n_super_boxes_executed=len(b_indices),
+            n_bricks_executed=len(b_indices),
+            brick_shape=brick_shape,
             n_leaves_executed=n_leaves_exec,
             n_dofs_executed=n_dofs_exec,
             mdof_per_sec=mdof_s,
@@ -3403,6 +4065,13 @@ class HierarchicalOOCFMMEngine:
             engine_kind=self.engine_kind,
             l_cut=l_cut,
             max_level=max_l,
+            vram_utilization_ratio=p.vram_utilization_ratio,
+            halo_cache_budget_bytes=int(cache_stats["max_bytes"]),
+            halo_cache_peak_bytes=int(cache_stats["peak_bytes"]),
+            halo_cache_hits=int(cache_stats["hits"]),
+            halo_cache_misses=int(cache_stats["misses"]),
+            halo_cache_hit_rate=float(cache_stats["hit_rate"]),
+            pcie_bytes_saved=int(cache_stats["bytes_saved"]),
         )
         return sink.finalize(), telemetry
 
@@ -3418,6 +4087,7 @@ __all__ = [
     "ArraySourceProvider",
     "ChunkLocalCSR",
     "EngineKind",
+    "HaloLRUCache",
     "HierarchicalOOCFMMEngine",
     "HierarchicalOOCPlan",
     "HierarchicalOOCTelemetry",
@@ -3440,5 +4110,6 @@ __all__ = [
     "normalize_csr_row_ptr_i64",
     "plan_hierarchical_ooc_fmm",
     "remap_chunk_csr_to_local_i32",
+    "resolve_vram_budget_bytes",
     "select_col_idx_dtype",
 ]
