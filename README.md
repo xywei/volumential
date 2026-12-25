@@ -1,6 +1,7 @@
 # Volumential
 
 [![CI](https://github.com/xywei/volumential/actions/workflows/ci.yml/badge.svg)](https://github.com/xywei/volumential/actions/workflows/ci.yml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25632163.svg)](https://doi.org/10.5281/zenodo.25632163)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE.md)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 
@@ -156,8 +157,21 @@ revised with AI assistance; see [AI-assisted development][docs-ai].
 
 ## Citing
 
-To cite Volumential, use the data in [CITATION.cff](./CITATION.cff).
-GitHub's "Cite this repository" button gives it as BibTeX or APA.
+If you use Volumential in your work, please cite it via its permanent Zenodo
+concept DOI ([`10.5281/zenodo.25632163`](https://doi.org/10.5281/zenodo.25632163),
+which always resolves to the latest release) or the metadata in
+[CITATION.cff](./CITATION.cff) (also available from GitHub's "Cite this
+repository" button):
+
+```bibtex
+@software{wei_volumential,
+  author  = {Wei, Xiaoyu and Kl{\"o}ckner, Andreas and Fikl, Alexandru},
+  title   = {Volumential},
+  doi     = {10.5281/zenodo.25632163},
+  url     = {https://github.com/xywei/volumential},
+  year    = {2026}
+}
+```
 
 ## License
 
