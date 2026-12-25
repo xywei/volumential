@@ -2,9 +2,27 @@ cff-version: 1.2.0
 message: "If you use Volumential in your work, please cite it with the data below."
 type: software
 title: "Volumential"
-abstract: "Volume potential computation powered by FMM."
+abstract: "Volume, layer, and particle potential computation powered by fast multipole methods."
 authors:
-  - name: "The Volumential maintainers"
+  - family-names: "Wei"
+    given-names: "Xiaoyu"
+    email: "xywei@illinois.edu"
+  - family-names: "Klöckner"
+    given-names: "Andreas"
+    email: "andreask@illinois.edu"
+    orcid: "https://orcid.org/0000-0003-1228-519X"
+  - family-names: "Fikl"
+    given-names: "Alexandru"
+    email: "alexfikl@gmail.com"
+version: "2026.1"
+date-released: "2026-12-25"
 license: MIT
 repository-code: "https://github.com/xywei/volumential"
 url: "https://xywei.github.io/volumential/"
+keywords:
+  - fast-multipole-method
+  - volume-potentials
+  - layer-potentials
+  - box-codes
+  - integral-equations
+  - scientific-computing
