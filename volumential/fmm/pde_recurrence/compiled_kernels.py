@@ -79,6 +79,8 @@ from volumential.fmm.pde_recurrence.recurrences import (
     eval_stokes_3d,
     eval_yukawa_3d,
     laplace_3d_recurrence_tables,
+    reduced_spherical_bessel_i,
+    reduced_spherical_bessel_j,
 )
 from volumential.fmm.pde_recurrence.symmetry import PDESymmetryResult
 
@@ -2325,6 +2327,7 @@ def _run_bessel_3d_p2m_on_chunks(
     kind: Literal["helmholtz", "yukawa"],
     dt: np.dtype[Any],
     r0: float,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
 ) -> np.ndarray:
     """Execute 2-stage compiled Miller Bessel + weighted solid-harmonic P2M."""
     p = int(order)
@@ -2335,8 +2338,13 @@ def _run_bessel_3d_p2m_on_chunks(
 
     alpha = abs(float(param)) * r0
     n_miller = _miller_n_start_3d(p, alpha * 1.2)
-    a_t, b_t, _, ic, is_, sc, sb = _tables_3d_2d(p)
-    w_t = _bessel_3d_mode_weights(p, kind, _quantize_param(alpha))
+    if normalization == "schmidt":
+        a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p, "schmidt")
+        exp_shift_val = 0.0
+    else:
+        a_t, b_t, _, ic, is_, sc, sb = _tables_3d_2d(p)
+        w_t = _bessel_3d_mode_weights(p, kind, _quantize_param(alpha))
+        exp_shift_val = alpha if kind == "yukawa" else 0.0
 
     fn_buf = np.empty((ch.n_chunks, p + 1, ch.vec_w), dtype=dt)
     knl_m = _compile_miller_bessel_3d_c(
@@ -2345,7 +2353,7 @@ def _run_bessel_3d_p2m_on_chunks(
     knl_m(
         n_miller=np.int32(n_miller),
         param=dt.type(abs(float(param))),
-        exp_shift=dt.type(alpha if kind == "yukawa" else 0.0),
+        exp_shift=dt.type(exp_shift_val),
         box_of_chunk=ch.box_of_chunk,
         px=ch.chunk_pts[0],
         py=ch.chunk_pts[1],
@@ -2390,6 +2398,7 @@ def _run_bessel_3d_l2p_on_chunks(
     kind: Literal["helmholtz", "yukawa"],
     dt: np.dtype[Any],
     r0: float,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
 ) -> np.ndarray:
     """Execute 2-stage compiled Miller Bessel + weighted solid-harmonic L2P."""
     p = int(order)
@@ -2399,8 +2408,13 @@ def _run_bessel_3d_l2p_on_chunks(
 
     alpha = abs(float(param)) * r0
     n_miller = _miller_n_start_3d(p, alpha * 1.2)
-    a_t, b_t, _, ic, is_, sc, sb = _tables_3d_2d(p)
-    w_t = _bessel_3d_mode_weights(p, kind, _quantize_param(alpha))
+    if normalization == "schmidt":
+        a_t, b_t, w_t, ic, is_, sc, sb = _tables_3d_2d(p, "schmidt")
+        exp_shift_val = 0.0
+    else:
+        a_t, b_t, _, ic, is_, sc, sb = _tables_3d_2d(p)
+        w_t = _bessel_3d_mode_weights(p, kind, _quantize_param(alpha))
+        exp_shift_val = alpha if kind == "yukawa" else 0.0
 
     fn_buf = np.empty((ch.n_chunks, p + 1, ch.vec_w), dtype=dt)
     knl_m = _compile_miller_bessel_3d_c(
@@ -2409,7 +2423,7 @@ def _run_bessel_3d_l2p_on_chunks(
     knl_m(
         n_miller=np.int32(n_miller),
         param=dt.type(abs(float(param))),
-        exp_shift=dt.type(alpha if kind == "yukawa" else 0.0),
+        exp_shift=dt.type(exp_shift_val),
         box_of_chunk=ch.box_of_chunk,
         px=ch.chunk_pts[0],
         py=ch.chunk_pts[1],
@@ -2443,6 +2457,29 @@ def _run_bessel_3d_l2p_on_chunks(
     return pot_chk
 
 
+def _eval_bessel_3d_schmidt(
+    pts_rel: np.ndarray,
+    order: int,
+    param: float,
+    radius: float,
+    kind: Literal["helmholtz", "yukawa"],
+) -> np.ndarray:
+    """Evaluate Schmidt-normalized 3D spherical Bessel harmonics at *pts_rel*."""
+    phi = eval_laplace_3d(pts_rel, order, radius=radius, normalization="schmidt")
+    assert isinstance(phi, np.ndarray)
+    out = np.array(phi, dtype=np.float64, copy=True)
+    r = np.linalg.norm(pts_rel, axis=1)
+    fn_fn = (
+        reduced_spherical_bessel_j
+        if kind == "helmholtz"
+        else reduced_spherical_bessel_i
+    )
+    fn = fn_fn(order, abs(float(param)) * r)
+    for n in range(order + 1):
+        out[:, n * n : (n + 1) ** 2] *= fn[:, n : n + 1]
+    return out
+
+
 def _p2m_bessel_3d_impl(
     box_starts: np.ndarray,
     box_ends: np.ndarray,
@@ -2454,11 +2491,17 @@ def _p2m_bessel_3d_impl(
     param: float,
     *,
     kind: Literal["helmholtz", "yukawa"],
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
     backend: KernelBackend = "auto",
     chunks: ScatteredBoxChunks | None = None,
 ) -> np.ndarray:
     """Shared batched 3D Helmholtz / Yukawa ``P2M`` driver."""
     p = int(order)
+    if normalization not in ("orthonormal_ball", "schmidt"):
+        raise ValueError(
+            f"normalization must be 'orthonormal_ball' or 'schmidt', "
+            f"got {normalization!r}"
+        )
     n_modes = (p + 1) * (p + 1)
     dt = np.dtype(np.asarray(sources).dtype)
     if dt not in (np.dtype(np.float32), np.dtype(np.float64)):
@@ -2471,7 +2514,12 @@ def _p2m_bessel_3d_impl(
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
     uniform_r = _is_uniform_radius(rad_arr)
-    if bk == "numpy" or not uniform_r or p > MAX_FUSED_BESSEL_ORDER:
+    use_numpy = (
+        bk == "numpy"
+        or p > MAX_FUSED_BESSEL_ORDER
+        or (normalization != "schmidt" and not uniform_r)
+    )
+    if use_numpy:
         ctrs = np.asarray(centers, dtype=np.float64)
         srcs = np.asarray(sources, dtype=np.float64)
         chg = np.asarray(charges, dtype=np.float64)
@@ -2481,8 +2529,15 @@ def _p2m_bessel_3d_impl(
             s0, e0 = int(starts[b]), int(ends[b])
             if e0 <= s0:
                 continue
-            phi = eval_fn(srcs[s0:e0] - ctrs[b], p, param, radius=float(rad_arr[b]))
-            assert isinstance(phi, np.ndarray)
+            pts_rel = srcs[s0:e0] - ctrs[b]
+            if normalization == "schmidt":
+                phi = _eval_bessel_3d_schmidt(
+                    pts_rel, p, param, float(rad_arr[b]), kind
+                )
+            else:
+                phi_raw = eval_fn(pts_rel, p, param, radius=float(rad_arr[b]))
+                assert isinstance(phi_raw, np.ndarray)
+                phi = phi_raw
             mp[b] = chg[s0:e0] @ phi
         return mp.astype(dt, copy=False)
 
@@ -2494,8 +2549,17 @@ def _p2m_bessel_3d_impl(
         )
     )
     q_chk = _pack_point_values(ch, charges, dt)
-    r0 = float(rad_arr[0]) if n_boxes > 0 else 1.0
-    return _run_bessel_3d_p2m_on_chunks(ch, q_chk, p, param, kind=kind, dt=dt, r0=r0)
+    r0 = float(np.max(rad_arr)) if n_boxes > 0 else 1.0
+    return _run_bessel_3d_p2m_on_chunks(
+        ch,
+        q_chk,
+        p,
+        param,
+        kind=kind,
+        dt=dt,
+        r0=r0,
+        normalization=normalization,
+    )
 
 
 def _l2p_bessel_3d_impl(
@@ -2509,11 +2573,17 @@ def _l2p_bessel_3d_impl(
     param: float,
     *,
     kind: Literal["helmholtz", "yukawa"],
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
     backend: KernelBackend = "auto",
     chunks: ScatteredBoxChunks | None = None,
 ) -> np.ndarray:
     """Shared batched 3D Helmholtz / Yukawa ``L2P`` driver."""
     p = int(order)
+    if normalization not in ("orthonormal_ball", "schmidt"):
+        raise ValueError(
+            f"normalization must be 'orthonormal_ball' or 'schmidt', "
+            f"got {normalization!r}"
+        )
     dt = np.dtype(np.asarray(targets).dtype)
     if dt not in (np.dtype(np.float32), np.dtype(np.float64)):
         dt = np.dtype(np.float64)
@@ -2527,7 +2597,12 @@ def _l2p_bessel_3d_impl(
     rad_arr = np.broadcast_to(np.asarray(radii, dtype=np.float64), (n_boxes,))
 
     uniform_r = _is_uniform_radius(rad_arr)
-    if bk == "numpy" or not uniform_r or p > MAX_FUSED_BESSEL_ORDER:
+    use_numpy = (
+        bk == "numpy"
+        or p > MAX_FUSED_BESSEL_ORDER
+        or (normalization != "schmidt" and not uniform_r)
+    )
+    if use_numpy:
         ctrs = np.asarray(centers, dtype=np.float64)
         loc = np.asarray(locals_arr, dtype=np.float64)
         pot = np.zeros(n_pts, dtype=np.float64)
@@ -2536,13 +2611,15 @@ def _l2p_bessel_3d_impl(
             s0, e0 = int(starts[b]), int(ends[b])
             if e0 <= s0:
                 continue
-            phi = eval_fn(
-                tgts[s0:e0].astype(np.float64) - ctrs[b],
-                p,
-                param,
-                radius=float(rad_arr[b]),
-            )
-            assert isinstance(phi, np.ndarray)
+            pts_rel = tgts[s0:e0].astype(np.float64) - ctrs[b]
+            if normalization == "schmidt":
+                phi = _eval_bessel_3d_schmidt(
+                    pts_rel, p, param, float(rad_arr[b]), kind
+                )
+            else:
+                phi_raw = eval_fn(pts_rel, p, param, radius=float(rad_arr[b]))
+                assert isinstance(phi_raw, np.ndarray)
+                phi = phi_raw
             pot[s0:e0] = phi @ loc[b]
         return pot.astype(dt, copy=False)
 
@@ -2555,9 +2632,16 @@ def _l2p_bessel_3d_impl(
     )
     if ch.n_chunks == 0:
         return np.zeros(n_pts, dtype=dt)
-    r0 = float(rad_arr[0]) if n_boxes > 0 else 1.0
+    r0 = float(np.max(rad_arr)) if n_boxes > 0 else 1.0
     pot_chk = _run_bessel_3d_l2p_on_chunks(
-        ch, locals_arr, p, param, kind=kind, dt=dt, r0=r0
+        ch,
+        locals_arr,
+        p,
+        param,
+        kind=kind,
+        dt=dt,
+        r0=r0,
+        normalization=normalization,
     )
     return _unpack_point_values(ch, pot_chk)
 
@@ -2572,6 +2656,7 @@ def p2m_helmholtz_3d(
     order: int,
     k: float,
     *,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
     backend: KernelBackend = "auto",
     chunks: ScatteredBoxChunks | None = None,
 ) -> np.ndarray:
@@ -2586,6 +2671,7 @@ def p2m_helmholtz_3d(
         order,
         k,
         kind="helmholtz",
+        normalization=normalization,
         backend=backend,
         chunks=chunks,
     )
@@ -2601,6 +2687,7 @@ def l2p_helmholtz_3d(
     order: int,
     k: float,
     *,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
     backend: KernelBackend = "auto",
     chunks: ScatteredBoxChunks | None = None,
 ) -> np.ndarray:
@@ -2615,6 +2702,7 @@ def l2p_helmholtz_3d(
         order,
         k,
         kind="helmholtz",
+        normalization=normalization,
         backend=backend,
         chunks=chunks,
     )
@@ -2630,6 +2718,7 @@ def p2m_yukawa_3d(
     order: int,
     kappa: float,
     *,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
     backend: KernelBackend = "auto",
     chunks: ScatteredBoxChunks | None = None,
 ) -> np.ndarray:
@@ -2644,6 +2733,7 @@ def p2m_yukawa_3d(
         order,
         kappa,
         kind="yukawa",
+        normalization=normalization,
         backend=backend,
         chunks=chunks,
     )
@@ -2659,6 +2749,7 @@ def l2p_yukawa_3d(
     order: int,
     kappa: float,
     *,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
     backend: KernelBackend = "auto",
     chunks: ScatteredBoxChunks | None = None,
 ) -> np.ndarray:
@@ -2673,6 +2764,7 @@ def l2p_yukawa_3d(
         order,
         kappa,
         kind="yukawa",
+        normalization=normalization,
         backend=backend,
         chunks=chunks,
     )

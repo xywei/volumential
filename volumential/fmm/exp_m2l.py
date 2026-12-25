@@ -72,7 +72,7 @@ from loopty import (
 from loopty.math import bit_and, exp2, rshift, where
 from numpy.polynomial.legendre import leggauss
 from scipy.linalg import eigh_tridiagonal
-from scipy.special import j0, jv, lpmv, roots_legendre, spherical_in
+from scipy.special import j0, jv, roots_legendre, spherical_in
 
 import pyopencl as cl
 import pyopencl.array as cla
@@ -136,6 +136,16 @@ from volumential.fmm.pde_conforming.engine import (
     _resolve_list1_traversal_arrays,
 )
 from volumential.fmm.pde_conforming.kernels import run_verify_canonical_weights
+from volumential.fmm.pde_recurrence import (
+    KernelBackend,
+    ScatteredBoxChunks,
+    eval_laplace_3d,
+    l2p_laplace_3d,
+    l2p_yukawa_3d,
+    p2m_laplace_3d,
+    p2m_yukawa_3d,
+    reduced_spherical_bessel_i,
+)
 from volumential.tables.list1 import apply_list1_tables
 
 
@@ -2144,6 +2154,11 @@ def eval_real_spherical_harmonics(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate Schmidt-normalized real spherical harmonics :math:`S_n^m` and radii.
 
+    Backed by Wave-14d's trig-free Cartesian 3-term solid-harmonic recurrence
+    (:func:`~volumential.fmm.pde_recurrence.recurrences.eval_laplace_3d` with
+    ``normalization="schmidt"``), avoiding ``lpmv``/``math.factorial(2*p)``
+    overflow past :math:`p = 85`.
+
     Basis ordering for degree ``n in 0..order`` (total ``(order + 1)**2``):
     ``idx(n, 0) = n**2``; for ``k in 1..n``: ``idx(n, +k) = n**2 + 2*k - 1``
     (:math:`\\cos(k\\phi)`) and ``idx(n, -k) = n**2 + 2*k`` (:math:`\\sin(k\\phi)`).
@@ -2155,26 +2170,26 @@ def eval_real_spherical_harmonics(
         ``r`` has shape ``x.shape``.
     """
     p = int(order)
-    xa = np.asarray(x, dtype=np.float64)
-    ya = np.asarray(y, dtype=np.float64)
-    za = np.asarray(z, dtype=np.float64)
+    xa, ya, za = np.broadcast_arrays(
+        np.asarray(x, dtype=np.float64),
+        np.asarray(y, dtype=np.float64),
+        np.asarray(z, dtype=np.float64),
+    )
+    orig_shape = xa.shape
     r = np.sqrt(xa * xa + ya * ya + za * za)
+    n_modes = (p + 1) ** 2
+    if xa.size == 0:
+        return np.empty((*orig_shape, n_modes), dtype=np.float64), r
     safe_r = np.where(r > 0.0, r, 1.0)
-    u = np.where(r > 0.0, np.clip(za / safe_r, -1.0, 1.0), 1.0)
-    phi = np.arctan2(ya, xa)
-
-    out = np.zeros((*r.shape, (p + 1) ** 2), dtype=np.float64)
-    for n in range(p + 1):
-        base = n * n
-        out[..., base] = lpmv(0, n, u)
-        for k in range(1, n + 1):
-            norm = math.sqrt(
-                2.0 * math.factorial(n - k) / float(math.factorial(n + k))
-            )
-            pnk = ((-1) ** k) * lpmv(k, n, u) * norm
-            out[..., base + 2 * k - 1] = pnk * np.cos(k * phi)
-            out[..., base + 2 * k] = pnk * np.sin(k * phi)
-    return out, r
+    ux = np.where(r > 0.0, xa / safe_r, 0.0)
+    uy = np.where(r > 0.0, ya / safe_r, 0.0)
+    uz = np.where(r > 0.0, za / safe_r, 1.0)
+    unit_pts = np.column_stack((ux.ravel(), uy.ravel(), uz.ravel()))
+    s_flat = eval_laplace_3d(unit_pts, p, radius=1.0, normalization="schmidt")
+    assert isinstance(s_flat, np.ndarray)
+    return np.ascontiguousarray(
+        s_flat.reshape((*orig_shape, n_modes)), dtype=np.float64
+    ), r
 
 
 def _scaled_spherical_in_ratio(n: int, gr: np.ndarray) -> np.ndarray:
@@ -2232,6 +2247,12 @@ def eval_regular_solid_harmonics(
     """Evaluate normalized regular solid harmonics :math:`R_{n,m}` (Laplace &
     Yukawa).
 
+    Uses Wave-14d's trig-free Cartesian 3-term solid-harmonic recurrence
+    (:func:`~volumential.fmm.pde_recurrence.recurrences.eval_laplace_3d` with
+    ``normalization="schmidt"``) and Miller downward spherical Bessel ratios
+    (:func:`~volumential.fmm.pde_recurrence.recurrences.reduced_spherical_bessel_i`)
+    for overflow-free high-order evaluation past :math:`p = 85`.
+
     For Laplace (``kappa_b == 0``), :math:`R_{n,m}(\\mathbf{x}) = r^n S_n^m`.
     For Yukawa (``kappa_b > 0``),
     :math:`R_{n,m}(\\mathbf{x}) = \\frac{(2n+1)!!}{\\gamma^n} i_n(\\gamma r) S_n^m`,
@@ -2239,26 +2260,147 @@ def eval_regular_solid_harmonics(
     """
     p = int(order)
     gamma = float(kappa_b)
-    s_vals, r = eval_real_spherical_harmonics(p, x, y, z)
-    out = np.empty_like(s_vals)
+    xa, ya, za = np.broadcast_arrays(
+        np.asarray(x, dtype=np.float64),
+        np.asarray(y, dtype=np.float64),
+        np.asarray(z, dtype=np.float64),
+    )
+    orig_shape = xa.shape
+    n_modes = (p + 1) ** 2
+    if xa.size == 0:
+        return np.empty((*orig_shape, n_modes), dtype=np.float64)
+    pts = np.column_stack((xa.ravel(), ya.ravel(), za.ravel()))
+    vals = eval_laplace_3d(pts, p, radius=1.0, normalization="schmidt")
+    assert isinstance(vals, np.ndarray)
     if gamma == 0.0:
-        rn = np.ones_like(r)
-        for n in range(p + 1):
-            out[..., n * n : (n + 1) ** 2] = (
-                s_vals[..., n * n : (n + 1) ** 2] * rn[..., None]
-            )
-            rn = rn * r
-        return out
-
-    gr = gamma * r
-    rn = np.ones_like(r)
-    for n in range(p + 1):
-        hat_in = rn * _scaled_spherical_in_ratio(n, gr)
-        out[..., n * n : (n + 1) ** 2] = (
-            s_vals[..., n * n : (n + 1) ** 2] * hat_in[..., None]
+        return np.ascontiguousarray(
+            vals.reshape((*orig_shape, n_modes)), dtype=np.float64
         )
-        rn = rn * r
-    return out
+
+    out = np.array(vals, dtype=np.float64, copy=True)
+    r = np.sqrt(pts[:, 0] ** 2 + pts[:, 1] ** 2 + pts[:, 2] ** 2)
+    fn = reduced_spherical_bessel_i(p, abs(gamma) * r)
+    for n in range(p + 1):
+        out[:, n * n : (n + 1) ** 2] *= fn[:, n : n + 1]
+    return np.ascontiguousarray(
+        out.reshape((*orig_shape, n_modes)), dtype=np.float64
+    )
+
+
+def p2m_particles_exp(
+    box_starts: np.ndarray,
+    box_ends: np.ndarray,
+    centers: np.ndarray,
+    box_extents: np.ndarray | float,
+    sources: np.ndarray,
+    charges: np.ndarray,
+    order: int,
+    *,
+    kappa: float = 0.0,
+    backend: KernelBackend = "auto",
+    chunks: ScatteredBoxChunks | None = None,
+) -> np.ndarray:
+    """Form Schmidt-normalized 3D :mod:`~volumential.fmm.exp_m2l` multipoles
+    from scattered particles in :math:`O(p^2)` per particle via Wave-14d's
+    AVX-512 solid-harmonic recurrence.
+
+    Evaluates
+    :math:`M_{b, n, m} = \\sum_{i \\in b} q_i R_{n,m}((\\mathbf{x}_i
+    - \\mathbf{c}_b) / b_b; \\kappa b_b)`
+    matching :func:`eval_regular_solid_harmonics` exactly.
+    """
+    p = int(order)
+    kap = float(kappa)
+    starts = np.asarray(box_starts, dtype=np.int64)
+    radii = np.broadcast_to(
+        np.asarray(box_extents, dtype=np.float64), (int(starts.shape[0]),)
+    )
+    if kap == 0.0:
+        return p2m_laplace_3d(
+            box_starts,
+            box_ends,
+            centers,
+            radii,
+            sources,
+            charges,
+            p,
+            normalization="schmidt",
+            backend=backend,
+            chunks=chunks,
+        )
+    if kap < 0.0:
+        raise ValueError(f"kappa must be >= 0, got {kappa!r}")
+    return p2m_yukawa_3d(
+        box_starts,
+        box_ends,
+        centers,
+        radii,
+        sources,
+        charges,
+        p,
+        kap,
+        normalization="schmidt",
+        backend=backend,
+        chunks=chunks,
+    )
+
+
+def l2p_particles_exp(
+    box_starts: np.ndarray,
+    box_ends: np.ndarray,
+    centers: np.ndarray,
+    box_extents: np.ndarray | float,
+    targets: np.ndarray,
+    locals_arr: np.ndarray,
+    order: int,
+    *,
+    kappa: float = 0.0,
+    backend: KernelBackend = "auto",
+    chunks: ScatteredBoxChunks | None = None,
+) -> np.ndarray:
+    """Evaluate Schmidt-normalized 3D :mod:`~volumential.fmm.exp_m2l` local
+    expansions at scattered targets in :math:`O(p^2)` per target via Wave-14d's
+    AVX-512 solid-harmonic recurrence.
+
+    Evaluates
+    :math:`u(\\mathbf{x}_i) = \\sum_{n,m} L_{b, n, m} R_{n,m}((\\mathbf{x}_i
+    - \\mathbf{c}_b) / b_b; \\kappa b_b)`
+    matching :func:`eval_regular_solid_harmonics` exactly.
+    """
+    p = int(order)
+    kap = float(kappa)
+    starts = np.asarray(box_starts, dtype=np.int64)
+    radii = np.broadcast_to(
+        np.asarray(box_extents, dtype=np.float64), (int(starts.shape[0]),)
+    )
+    if kap == 0.0:
+        return l2p_laplace_3d(
+            box_starts,
+            box_ends,
+            centers,
+            radii,
+            targets,
+            locals_arr,
+            p,
+            normalization="schmidt",
+            backend=backend,
+            chunks=chunks,
+        )
+    if kap < 0.0:
+        raise ValueError(f"kappa must be >= 0, got {kappa!r}")
+    return l2p_yukawa_3d(
+        box_starts,
+        box_ends,
+        centers,
+        radii,
+        targets,
+        locals_arr,
+        p,
+        kap,
+        normalization="schmidt",
+        backend=backend,
+        chunks=chunks,
+    )
 
 
 def eval_singular_solid_harmonics(
@@ -9238,6 +9380,60 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             memory_stats["precision"] = self.precision_report.to_dict()
         return result
 
+    def p2m_particles(
+        self,
+        box_starts: np.ndarray,
+        box_ends: np.ndarray,
+        centers: np.ndarray,
+        box_extents: np.ndarray | float,
+        sources: np.ndarray,
+        charges: np.ndarray,
+        *,
+        backend: KernelBackend = "auto",
+        chunks: ScatteredBoxChunks | None = None,
+    ) -> np.ndarray:
+        """Form scattered-particle multipoles matching this engine's order and
+        kernel (3D Laplace or Yukawa) via :func:`p2m_particles_exp`."""
+        return p2m_particles_exp(
+            box_starts,
+            box_ends,
+            centers,
+            box_extents,
+            sources,
+            charges,
+            self.order,
+            kappa=self.kappa,
+            backend=backend,
+            chunks=chunks,
+        )
+
+    def l2p_particles(
+        self,
+        box_starts: np.ndarray,
+        box_ends: np.ndarray,
+        centers: np.ndarray,
+        box_extents: np.ndarray | float,
+        targets: np.ndarray,
+        locals_arr: np.ndarray,
+        *,
+        backend: KernelBackend = "auto",
+        chunks: ScatteredBoxChunks | None = None,
+    ) -> np.ndarray:
+        """Evaluate local expansions at scattered targets matching this engine's
+        order and kernel (3D Laplace or Yukawa) via :func:`l2p_particles_exp`."""
+        return l2p_particles_exp(
+            box_starts,
+            box_ends,
+            centers,
+            box_extents,
+            targets,
+            locals_arr,
+            self.order,
+            kappa=self.kappa,
+            backend=backend,
+            chunks=chunks,
+        )
+
 
 def make_exp_m2l_solver(
     queue: cl.CommandQueue,
@@ -9349,7 +9545,9 @@ __all__ = [
     "exp_p2m_volume_schedule",
     "exp_wigner_rotate_kernel",
     "exp_wigner_rotate_schedule",
+    "l2p_particles_exp",
     "make_exp_m2l_solver",
+    "p2m_particles_exp",
     "resolve_exp_m2m_mode",
     "select_exp_m2l_order",
 ]

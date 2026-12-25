@@ -5595,8 +5595,17 @@ def run_taylor_solve_batch_native_c(
         out_shape = (n_pts, 0) if trailing else (0, n_pts)
         return np.zeros(out_shape, dtype=dt)
 
-    # Single-RHS fast path: zero batch overhead, exact 1.00x parity with solve()
-    if n_rhs == 1 or engine.is_complex:
+    # Single-RHS / complex / Bessel-exp / RSR fast path: zero batch overhead,
+    # zero OpenCL launches on loopty-c, exact 1.00x parity with solve()
+    if (
+        n_rhs == 1
+        or engine.is_complex
+        or (
+            engine.m2l_mode == "monomial_exp"
+            and engine.basis_kind in ("legendre", "recurrence")
+        )
+        or engine.m2m_mode == "rotate_shift_rotate"
+    ):
         out_cols = np.empty((n_pts, n_rhs), dtype=dt)
         stage_totals_1: dict[str, float] | None = (
             {} if timing_data is not None else None

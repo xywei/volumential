@@ -163,11 +163,10 @@ def _wave12c_module_teardown():
             ("volumential._runtime.", "volumential.fmm.")
         ):
             continue
-        for obj in vars(mod).values():
-            cc = getattr(obj, "cache_clear", None)
-            if callable(cc):
+        for obj in list(vars(mod).values()):
+            if type(obj).__name__ == "_lru_cache_wrapper":
                 with contextlib.suppress(Exception):
-                    cc()
+                    obj.cache_clear()
     _cl_ctx_queue.cache_clear()
     gc.collect()
     _malloc_trim()
@@ -685,4 +684,3 @@ def test_wave12c_coderabbit_edge_cases() -> None:
     assert res_c.true_rel_residual < 1e-10
     assert float(np.linalg.norm(np.imag(res_c.x))) > 1e-3
     assert n_pts == rhs_c.size
-

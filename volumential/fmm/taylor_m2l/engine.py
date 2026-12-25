@@ -71,6 +71,10 @@ from volumential.fmm.pde_conforming.engine import (
     _resolve_list1_traversal_arrays,
 )
 from volumential.fmm.pde_conforming.kernels import run_verify_canonical_weights
+from volumential.fmm.pde_recurrence import (
+    PDESymmetryResult,
+    detect_pde_symmetry,
+)
 from volumential.fmm.taylor_m2l.basis import (
     ParsedTaylorKernel,
     TaylorBasisSpec,
@@ -115,6 +119,8 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_t2e_radial_horner_schedule,
 )
 from volumential.fmm.taylor_m2l.legendre_basis import (
+    AUTO_LEGENDRE_KB_THRESHOLD,
+    AUTO_LEGENDRE_ORDER_THRESHOLD,
     LegendreBasisSpec,
     _quantize_pde_terms,
     adjoint_pde_terms,
@@ -147,10 +153,20 @@ from volumential.fmm.taylor_m2l.plans import (
     upload_monomial_level_ops,
     upload_svd_level_ops,
 )
+from volumential.fmm.taylor_m2l.recurrence_basis import (
+    RecurrenceBasisSpec,
+    build_recurrence_all_orthant_m2m,
+    build_recurrence_basis,
+    build_recurrence_octant_m2m,
+    eval_recurrence_m2p_kernel_mat,
+    eval_recurrence_p2l_kernel_mat,
+)
 from volumential.fmm.taylor_m2l.rsr_m2m import (
+    RSR_SUPPORTED_KINDS,
     SO3BasisSpec,
     apply_rsr_l2l_numpy,
     apply_rsr_m2m_numpy,
+    build_rsr_dense_octant_m2m,
     build_rsr_m2m_operators,
     build_so3_basis,
     eval_so3_m2p_kernel_mat,
@@ -279,10 +295,12 @@ class TaylorM2LConfig:
         Convenience boolean selecting ``backend="loopty-c"`` when ``backend``
         is left at its default.
     basis:
-        Local/multipole polynomial basis: ``"auto"`` (selects ``"monomial"``
-        at low/moderate order and wavenumber and switches to orthonormal
-        PDE-conforming ``"legendre"`` at high order or large Helmholtz/Yukawa
-        box size), ``"monomial"``, or ``"legendre"``.
+        Local/multipole polynomial basis: ``"auto"`` (uses Wave-14d
+        :func:`~volumential.fmm.pde_recurrence.symmetry.select_pde_basis` to
+        select ``"recurrence"`` for symmetric 2D/3D PDEs up to :math:`p \\le 36`
+        in 3D or any :math:`p` in 2D, falling back to ``"legendre"`` for
+        non-symmetric PDEs or :math:`p > 36` in 3D), ``"monomial"``,
+        ``"legendre"``, or ``"recurrence"``.
     order_by_level:
         Optional per-level adaptive expansion order specification: ``None``
         (uniform ``order`` across all levels), ``"auto"`` (excess-bandwidth
@@ -356,10 +374,10 @@ class TaylorM2LConfig:
                 f"unknown transform={self.transform!r}; expected 'auto', "
                 f"'cpu', or 'gpu'"
             )
-        if self.basis not in ("auto", "monomial", "legendre"):
+        if self.basis not in ("auto", "monomial", "legendre", "recurrence"):
             raise ValueError(
                 f"unknown basis={self.basis!r}; expected 'auto', 'monomial', "
-                f"or 'legendre'"
+                f"'legendre', or 'recurrence'"
             )
         if self.m2m_mode not in ("auto", "dense_wh", "rotate_shift_rotate"):
             raise ValueError(
@@ -1710,8 +1728,33 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             raise ValueError(
                 "custom pde_terms/pde_expr requires basis='legendre' or basis='auto'"
             )
-        self.basis_kind: Literal["monomial", "legendre"] = cast(
-            Literal["monomial", "legendre"],
+        # Build PDE symmetry descriptor for Wave-14d auto/recurrence dispatch
+        pde_for_sym: Any = None
+        pde_sym_kwargs: dict[str, Any] = {}
+        if self.dim in (2, 3) and self._lifting_spec is None:
+            if self._custom_pde_terms_phys is not None:
+                pde_for_sym = self._custom_pde_terms_phys
+            elif self.parsed_kernel.kind == "laplace":
+                pde_for_sym = "laplace"
+            elif self.parsed_kernel.kind == "yukawa":
+                pde_for_sym = "yukawa"
+                pde_sym_kwargs = {"kappa": float(self.parsed_kernel.param)}
+            elif self.parsed_kernel.kind == "helmholtz":
+                pde_for_sym = "helmholtz"
+                pde_sym_kwargs = {"k": float(self.parsed_kernel.param)}
+            elif self.parsed_kernel.kind == "biharmonic":
+                pde_for_sym = "biharmonic"
+            elif self.parsed_kernel.kind == "modified_biharmonic":
+                pde_for_sym = "screened_biharmonic"
+                pde_sym_kwargs = {"kappa": float(self.parsed_kernel.param)}
+
+        self.pde_symmetry: PDESymmetryResult | None = (
+            detect_pde_symmetry(pde_for_sym, dim=self.dim, **pde_sym_kwargs)
+            if pde_for_sym is not None
+            else None
+        )
+        self.basis_kind: Literal["monomial", "legendre", "recurrence"] = cast(
+            Literal["monomial", "legendre", "recurrence"],
             resolve_basis_kind(
                 self.config.basis,
                 max_order=max_active_order,
@@ -1719,14 +1762,34 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 tol=self.config.tol,
                 has_adaptive_orders=self._has_varying_orders,
                 has_custom_pde=self._custom_pde_terms_phys is not None,
+                pde=pde_for_sym,
+                dim=self.dim,
+                pde_kwargs=pde_sym_kwargs,
             ),
         )
-        # Legendre Spherical-Bessel exponential M2L supports Laplace/Yukawa/
-        # Biharmonic.  For Helmholtz Weyl or symbolically lifted monomial_exp,
-        # honor explicit m2l_mode='monomial_exp' when basis='auto' (keeping
-        # basis='monomial'), and route explicit basis='legendre' to SVD.
+        if self.basis_kind == "recurrence" and (
+            self.dim not in (2, 3)
+            or self.pde_symmetry is None
+            or not self.pde_symmetry.has_recurrence
+        ):
+            reason = (
+                self.pde_symmetry.reason
+                if self.pde_symmetry is not None
+                else (
+                    f"unsupported dim={self.dim} or "
+                    f"kernel={self.parsed_kernel.kind!r}"
+                )
+            )
+            raise ValueError(
+                f"basis='recurrence' requires a symmetric 2D/3D PDE: {reason}"
+            )
+        # Legendre/Recurrence Spherical-Bessel exponential M2L supports
+        # Laplace/Yukawa/Biharmonic.  For Helmholtz Weyl or symbolically lifted
+        # monomial_exp, honor explicit m2l_mode='monomial_exp' when basis='auto'
+        # (keeping basis='monomial'), and route explicit basis='legendre'/
+        # 'recurrence' to SVD.
         if (
-            self.basis_kind == "legendre"
+            self.basis_kind in ("legendre", "recurrence")
             and self.m2l_mode == "monomial_exp"
             and (
                 self.parsed_kernel.kind not in mono_supported_kinds
@@ -1735,7 +1798,16 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         ):
             if (
                 self.config.basis == "auto"
-                and self.config.m2l_mode == "monomial_exp"
+                and (
+                    self.config.m2l_mode == "monomial_exp"
+                    or (
+                        self.config.m2l_mode == "auto"
+                        and self.parsed_kernel.kind == "helmholtz"
+                        and max_active_order < AUTO_LEGENDRE_ORDER_THRESHOLD
+                        and max_param_b < AUTO_LEGENDRE_KB_THRESHOLD
+                        and float(self.config.tol) >= 1e-10
+                    )
+                )
                 and not self._has_varying_orders
                 and self._custom_pde_terms_phys is None
             ):
@@ -1776,9 +1848,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 param_child=max_rsr_param_child,
             ),
         )
-        self._use_so3_basis: bool = self.m2m_mode == "rotate_shift_rotate"
-        self._ref_basis: TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec = (
-            self.basis_for_level(ref_lev)
+        self._use_so3_basis: bool = self.m2m_mode == "rotate_shift_rotate" or (
+            self.basis_kind == "recurrence"
+            and self.dim == 3
+            and self._custom_pde_terms_phys is None
+            and self.parsed_kernel.kind in RSR_SUPPORTED_KINDS
         )
 
         def _exact_mode_count(ord_p: int) -> int:
@@ -1788,6 +1862,26 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return math.comb(ord_p + self.dim, self.dim) - math.comb(
                 ord_p - po + self.dim, self.dim
             )
+
+        self._ref_basis: (
+            TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec | RecurrenceBasisSpec
+        ) = self.basis_for_level(ref_lev)
+        expected_ref_modes = _exact_mode_count(self._order_by_level[ref_lev])
+        if (
+            self.basis_kind == "recurrence"
+            and self._ref_basis.n_modes != expected_ref_modes
+        ):
+            if self.config.basis == "auto":
+                self.basis_kind = "legendre"
+                self._use_so3_basis = False
+                self._ref_basis = self.basis_for_level(ref_lev)
+            else:
+                raise ValueError(
+                    f"Recurrence basis produced {self._ref_basis.n_modes} modes at "
+                    f"order={self._order_by_level[ref_lev]}, disagreeing with the "
+                    f"PDE-conforming mode count {expected_ref_modes}; "
+                    "use basis='legendre' or basis='auto'."
+                )
 
         self._n_modes_by_level: tuple[int, ...] = tuple(
             _exact_mode_count(self._order_by_level[lv]) for lv in range(self.nlevels)
@@ -1842,7 +1936,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._ref_bessel_ops: BesselLevelDeviceOps | None = None
         self._ref_svd_ops: SVDLevelDeviceOps | None = None
         if self.m2l_mode == "monomial_exp":
-            if self.basis_kind == "legendre":
+            if self.basis_kind in ("legendre", "recurrence"):
                 self._ref_bessel_ops = upload_bessel_level_ops(
                     self.queue,
                     self.order,
@@ -1854,6 +1948,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     self._bessel_ops_cache,
                     dim=self.dim,
                     use_so3=self._use_so3_basis,
+                    use_recurrence=(
+                        self.basis_kind == "recurrence" and not self._use_so3_basis
+                    ),
                 )
             else:
                 mono_kind = (
@@ -1966,9 +2063,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def basis_for_level(
         self, level: int
-    ) -> TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec:
-        """Return canonical monomial, orthonormal Legendre, or :math:`SO(3)`
-        target basis for *level*."""
+    ) -> TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec | RecurrenceBasisSpec:
+        """Return canonical monomial, orthonormal Legendre, :math:`SO(3)`, or
+        Wave-14d recurrence target basis for *level*."""
         lv = int(level)
         b_l = self._root_extent * (0.5**lv)
         ord_lv = self._order_by_level[lv]
@@ -1977,6 +2074,21 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 ord_lv,
                 kind=self.parsed_kernel.kind,
                 param_b=self.parsed_kernel.param_at_extent(b_l),
+            )
+        if self.basis_kind == "recurrence":
+            if self._custom_pde_terms_phys is not None:
+                return build_recurrence_basis(
+                    ord_lv,
+                    pde_terms=self._custom_pde_terms_phys,
+                    box_extent=b_l,
+                    dim=self.dim,
+                )
+            return build_recurrence_basis(
+                ord_lv,
+                pde_kind=self.parsed_kernel.kind,
+                param_b=self.parsed_kernel.param_at_extent(b_l),
+                box_extent=b_l,
+                dim=self.dim,
             )
         if self.basis_kind == "legendre":
             if self._custom_pde_terms_phys is not None:
@@ -2001,7 +2113,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def source_basis_for_level(
         self, level: int
-    ) -> TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec:
+    ) -> TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec | RecurrenceBasisSpec:
         """Return multipole/source basis for *level* (formal adjoint
         :math:`\\ker(\\mathcal{L}^*)` for non-self-adjoint PDEs, otherwise
         identical to :meth:`basis_for_level`)."""
@@ -2009,6 +2121,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             lv = int(level)
             b_l = self._root_extent * (0.5**lv)
             ord_lv = self._order_by_level[lv]
+            if self.basis_kind == "recurrence":
+                return build_recurrence_basis(
+                    ord_lv,
+                    pde_terms=self._custom_pde_terms_adj_phys,
+                    box_extent=b_l,
+                    dim=self.dim,
+                )
             return build_legendre_basis(
                 ord_lv,
                 pde_terms=self._custom_pde_terms_adj_phys,
@@ -2427,8 +2546,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         src_bas_ch = self.source_basis_for_level(child_level)
         n_ch_m = bas_ch.n_modes
         use_general_m2m = (
-            isinstance(bas_par, LegendreBasisSpec)
-            and isinstance(bas_ch, LegendreBasisSpec)
+            isinstance(bas_par, (LegendreBasisSpec, RecurrenceBasisSpec))
+            and isinstance(bas_ch, (LegendreBasisSpec, RecurrenceBasisSpec))
             and (
                 not bas_par.has_full_orthant_parity
                 or not bas_ch.has_full_orthant_parity
@@ -2439,7 +2558,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         t_l2l_by_oct_h: np.ndarray | None = None
         oct_p_locs: tuple[np.ndarray, ...] | None = None
         oct_c_locs: tuple[np.ndarray, ...] | None = None
-        if self._use_so3_basis:
+        if self.m2m_mode == "rotate_shift_rotate":
             rsr_ops = build_rsr_m2m_operators(
                 p_par,
                 order_child=p_ch,
@@ -2482,21 +2601,37 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self._hier_plans[parent_level] = hplan
             return hplan
         if use_general_m2m:
-            assert isinstance(bas_par, LegendreBasisSpec) and isinstance(
-                bas_ch, LegendreBasisSpec
-            )
-            assert isinstance(src_bas_par, LegendreBasisSpec) and isinstance(
-                src_bas_ch, LegendreBasisSpec
-            )
-            t_m2m_by_oct_h = np.ascontiguousarray(
-                build_legendre_all_orthant_m2m(src_bas_par, src_bas_ch),
-                dtype=self.work_dtype,
-            )
-            if self._custom_pde_terms_adj_phys is not None:
-                t_l2l_by_oct_h = np.ascontiguousarray(
-                    build_legendre_all_orthant_m2m(bas_par, bas_ch),
+            if isinstance(bas_par, RecurrenceBasisSpec) and isinstance(
+                bas_ch, RecurrenceBasisSpec
+            ):
+                assert isinstance(src_bas_par, RecurrenceBasisSpec) and isinstance(
+                    src_bas_ch, RecurrenceBasisSpec
+                )
+                t_m2m_by_oct_h = np.ascontiguousarray(
+                    build_recurrence_all_orthant_m2m(src_bas_par, src_bas_ch),
                     dtype=self.work_dtype,
                 )
+                if self._custom_pde_terms_adj_phys is not None:
+                    t_l2l_by_oct_h = np.ascontiguousarray(
+                        build_recurrence_all_orthant_m2m(bas_par, bas_ch),
+                        dtype=self.work_dtype,
+                    )
+            else:
+                assert isinstance(bas_par, LegendreBasisSpec) and isinstance(
+                    bas_ch, LegendreBasisSpec
+                )
+                assert isinstance(src_bas_par, LegendreBasisSpec) and isinstance(
+                    src_bas_ch, LegendreBasisSpec
+                )
+                t_m2m_by_oct_h = np.ascontiguousarray(
+                    build_legendre_all_orthant_m2m(src_bas_par, src_bas_ch),
+                    dtype=self.work_dtype,
+                )
+                if self._custom_pde_terms_adj_phys is not None:
+                    t_l2l_by_oct_h = np.ascontiguousarray(
+                        build_legendre_all_orthant_m2m(bas_par, bas_ch),
+                        dtype=self.work_dtype,
+                    )
             t_m2m_h = t_m2m_by_oct_h[0]
             p_locs_list: list[np.ndarray] = []
             c_locs_list: list[np.ndarray] = []
@@ -2510,6 +2645,19 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 )
             oct_p_locs = tuple(p_locs_list)
             oct_c_locs = tuple(c_locs_list)
+        elif self._use_so3_basis:
+            rsr_dense_ops = build_rsr_m2m_operators(
+                p_par,
+                order_child=p_ch,
+                kind=self.parsed_kernel.kind,
+                param_child=self.parsed_kernel.param_at_extent(b_child),
+            )
+            t_m2m_h = build_rsr_dense_octant_m2m(rsr_dense_ops)
+        elif self.basis_kind == "recurrence":
+            assert isinstance(bas_par, RecurrenceBasisSpec) and isinstance(
+                bas_ch, RecurrenceBasisSpec
+            )
+            t_m2m_h = build_recurrence_octant_m2m(bas_par, bas_ch)
         elif self.basis_kind == "legendre":
             t_m2m_h = build_legendre_octant_m2m(
                 p_par,
@@ -2602,7 +2750,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         bessel_ops: BesselLevelDeviceOps | None = None
         svd_ops: SVDLevelDeviceOps | None = None
         if self.m2l_mode == "monomial_exp":
-            if self.basis_kind == "legendre":
+            if self.basis_kind in ("legendre", "recurrence"):
                 bessel_ops = upload_bessel_level_ops(
                     self.queue,
                     ord_lv,
@@ -2614,6 +2762,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     self._bessel_ops_cache,
                     dim=self.dim,
                     use_so3=self._use_so3_basis,
+                    use_recurrence=(
+                        self.basis_kind == "recurrence" and not self._use_so3_basis
+                    ),
                 )
             else:
                 mono_kind = (
@@ -2773,13 +2924,30 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     assert sw_im is not None
                     mp_ch: _SplitComplexLevel = mpoles[lev]
                     run_taylor_p2m_native_c(
-                        sw_re, gidx_h, p2m_h, dst_h, cast(np.ndarray, mp_ch.re)
+                        sw_re,
+                        gidx_h,
+                        p2m_h,
+                        dst_h,
+                        cast(np.ndarray, mp_ch.re),
+                        scratch_pool=self._nc_scratch,
                     )
                     run_taylor_p2m_native_c(
-                        sw_im, gidx_h, p2m_h, dst_h, cast(np.ndarray, mp_ch.im)
+                        sw_im,
+                        gidx_h,
+                        p2m_h,
+                        dst_h,
+                        cast(np.ndarray, mp_ch.im),
+                        scratch_pool=self._nc_scratch,
                     )
                 else:
-                    run_taylor_p2m_native_c(sw_re, gidx_h, p2m_h, dst_h, mpoles[lev])
+                    run_taylor_p2m_native_c(
+                        sw_re,
+                        gidx_h,
+                        p2m_h,
+                        dst_h,
+                        mpoles[lev],
+                        scratch_pool=self._nc_scratch,
+                    )
             return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
         t0 = cl.enqueue_marker(self.queue)
@@ -5083,7 +5251,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def _eval_taylor_m2p_kernel_mat(
         self,
-        basis: TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec,
+        basis: (
+            TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec | RecurrenceBasisSpec
+        ),
         w_pts: np.ndarray,
         box_extent: float,
     ) -> np.ndarray:
@@ -5092,6 +5262,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """
         if isinstance(basis, SO3BasisSpec):
             return eval_so3_m2p_kernel_mat(
+                self.parsed_kernel, basis, w_pts, box_extent
+            )
+        if isinstance(basis, RecurrenceBasisSpec):
+            return eval_recurrence_m2p_kernel_mat(
                 self.parsed_kernel, basis, w_pts, box_extent
             )
         if isinstance(basis, LegendreBasisSpec):
@@ -5118,7 +5292,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def _eval_taylor_p2l_kernel_mat(
         self,
-        basis: TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec,
+        basis: (
+            TaylorBasisSpec | LegendreBasisSpec | SO3BasisSpec | RecurrenceBasisSpec
+        ),
         w_pts: np.ndarray,
         box_extent: float,
     ) -> np.ndarray:
@@ -5127,6 +5303,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """
         if isinstance(basis, SO3BasisSpec):
             return eval_so3_p2l_kernel_mat(
+                self.parsed_kernel, basis, w_pts, box_extent
+            )
+        if isinstance(basis, RecurrenceBasisSpec):
+            return eval_recurrence_p2l_kernel_mat(
                 self.parsed_kernel, basis, w_pts, box_extent
             )
         if isinstance(basis, LegendreBasisSpec):
@@ -6447,6 +6627,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         gidx_h,
                         pot_re,
                         accumulate=False,
+                        scratch_pool=self._nc_scratch,
                     )
                     run_taylor_l2p_native_c(
                         cast(np.ndarray, lo_ch.im),
@@ -6455,6 +6636,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         gidx_h,
                         pot_im,
                         accumulate=False,
+                        scratch_pool=self._nc_scratch,
                     )
                 else:
                     run_taylor_l2p_native_c(
@@ -6464,6 +6646,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         gidx_h,
                         pot_re,
                         accumulate=False,
+                        scratch_pool=self._nc_scratch,
                     )
             if self.is_complex:
                 assert pot_im is not None

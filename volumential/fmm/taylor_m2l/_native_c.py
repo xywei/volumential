@@ -106,12 +106,14 @@ from volumential.fmm.taylor_m2l.kernels import (
     _n_mc_c,
     _n_mid_c,
     _n_mp_c,
+    _n_q_c,
+    _n_pts_c,
 ) = dims(
     "n_boxes_c n_g_c n_src_c n_tgt_c n_slabs_c n_merge_k_c n_exp_c n_cids_c "
     "n_quad_c n_rank_c n_in_c n_out_c n_lam_c n_m_c n_m_ev_c n_m_od_c "
     "n_ch_p_c n_ch_ev_c n_ch_od_c n_rad_c k_sparse_c n_ch_re_c "
     "n_ch_im_c n_modes_c n_ev_c n_od_c n_bw_c n_par_c n_par_box_c n_ch_box_c "
-    "n_act_ch_c n_mc_c n_mid_c n_mp_c"
+    "n_act_ch_c n_mc_c n_mid_c n_mp_c n_q_c n_pts_c"
 )
 
 _pairs_c = Ragged("pairs_c")
@@ -1345,6 +1347,65 @@ def taylor_rsr_cyclic_l2l_cpu_kernel(
                 loc_child[dst, mu_out] += vc_all[oc_sc, mu_out, bi_sc]
 
 
+@kernel
+def taylor_l2p_contig_cpu_kernel(
+    loc: Arr[Fin[_n_src_c], Fin[_n_modes_c], _T_val_c],
+    src_idx: Arr[Fin[_n_boxes_c], Fin[_n_src_c]],
+    l2p_mat_t: Arr[Fin[_n_q_c], Fin[_n_modes_c], _T_mat_c],
+    box_gidx: Arr[Fin[_n_boxes_c], Fin[_n_q_c], Distinct[Fin[_n_pts_c]]],
+    pot: Arr[Fin[_n_pts_c], _T_out_c],
+    *,
+    accumulate: Const[bool] = False,
+):
+    """Unit-stride AVX-512 volume ``L2P`` with transposed
+    ``l2p_mat_t (n_q, n_modes)``.
+
+    Eliminates power-of-two L1D/L2 cache set aliasing (e.g. ``n_q = 512`` =>
+    4096-byte stride) by contracting contiguously along ``m`` for both
+    ``l2p_mat_t[q, m]`` and ``loc[src_idx[b], m]``.
+    """
+    for b in src_idx.dom:
+        sb = src_idx[b]
+        for q in l2p_mat_t.dom:
+            val = reduce_sum(l2p_mat_t[q, m] * loc[sb, m] for m in l2p_mat_t.dom[q])
+            if accumulate:
+                pot[box_gidx[b, q]] += val
+            else:
+                pot[box_gidx[b, q]] = val
+
+
+@kernel
+def taylor_p2m_contig_cpu_kernel(
+    src_weights: Arr[Fin[_n_pts_c], _T_val_c],
+    box_gidx: Arr[Fin[_n_boxes_c], Fin[_n_q_c], Fin[_n_pts_c]],
+    p2m_mat_t: Arr[Fin[_n_modes_c], Fin[_n_q_c], _T_mat_c],
+    dst_idx: Arr[Fin[_n_boxes_c], Distinct[Fin[_n_out_c]]],
+    mpole: Arr[Fin[_n_out_c], Fin[_n_modes_c], _T_out_c],
+):
+    """Unit-stride AVX-512 volume ``P2M`` with transposed
+    ``p2m_mat_t (n_modes, n_q)``.
+    """
+    for b in box_gidx.dom:
+        db = dst_idx[b]
+        for m in p2m_mat_t.dom:
+            mpole[db, m] = reduce_sum(
+                p2m_mat_t[m, q] * src_weights[box_gidx[b, q]]
+                for q in p2m_mat_t.dom[m]
+            )
+
+
+@kernel
+def taylor_scatter_box_pot_ow_cpu_kernel(
+    y_box: Arr[Fin[_n_boxes_c], Fin[_n_q_c], _T_val_c],
+    box_gidx: Arr[Fin[_n_boxes_c], Fin[_n_q_c], Distinct[Fin[_n_pts_c]]],
+    pot: Arr[Fin[_n_pts_c], _T_out_c],
+):
+    """Overwrite per-box potentials into tree-ordered target buffer."""
+    for b in y_box.dom:
+        for q in y_box.dom[b]:
+            pot[box_gidx[b, q]] = y_box[b, q]
+
+
 # ---------------------------------------------------------------------------
 # 2. Checked Native-C Schedules & Cached Compilers
 # ---------------------------------------------------------------------------
@@ -1357,8 +1418,11 @@ def _spec_p2m(dt: np.dtype[Any]) -> tuple[Any, Any]:
 
 def _spec_octant_wh_fwd(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_octant_wh_forward_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return k, lambda s: (
-        s.expand_reduction(k.wh_buf).parallel(k.p).simd(k.mu).with_host_isa()
+    return (
+        k,
+        lambda s: (
+            s.expand_reduction(k.wh_buf).parallel(k.p).simd(k.mu).with_host_isa()
+        ),
     )
 
 
@@ -1371,15 +1435,21 @@ def _spec_m2m_wh(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
 
 def _spec_l2l_wh(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_l2l_apply_wh_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return k, lambda s: (
-        s.expand_reduction(k.wh_loc).parallel(k.p).simd(k.mu).with_host_isa()
+    return (
+        k,
+        lambda s: (
+            s.expand_reduction(k.wh_loc).parallel(k.p).simd(k.mu).with_host_isa()
+        ),
     )
 
 
 def _spec_octant_wh_bwd(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = taylor_octant_wh_backward_kernel.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return k, lambda s: (
-        s.expand_reduction(k.loc_child).parallel(k.i).simd(k.mu).with_host_isa()
+    return (
+        k,
+        lambda s: (
+            s.expand_reduction(k.loc_child).parallel(k.i).simd(k.mu).with_host_isa()
+        ),
     )
 
 
@@ -1387,6 +1457,23 @@ def _spec_l2p(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_l2p_volume_kernel.specialize(
         T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
     )
+    return k, lambda s: s.parallel(k.b).with_host_isa()
+
+
+def _spec_l2p_contig(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
+    k = taylor_l2p_contig_cpu_kernel.specialize(
+        T_val_c=dt, T_mat_c=dt, T_out_c=dt, accumulate=bool(accumulate)
+    )
+    return k, lambda s: s.parallel(k.b).with_host_isa()
+
+
+def _spec_p2m_contig(dt: np.dtype[Any]) -> tuple[Any, Any]:
+    k = taylor_p2m_contig_cpu_kernel.specialize(T_val_c=dt, T_mat_c=dt, T_out_c=dt)
+    return k, lambda s: s.parallel(k.b).with_host_isa()
+
+
+def _spec_scatter_pot_ow(dt: np.dtype[Any]) -> tuple[Any, Any]:
+    k = taylor_scatter_box_pot_ow_cpu_kernel.specialize(T_val_c=dt, T_out_c=dt)
     return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
@@ -1416,57 +1503,57 @@ def _spec_t2e_radial(dt: np.dtype[Any], biharmonic: bool) -> tuple[Any, Any]:
         else taylor_t2e_radial_horner_kernel
     )
     k = base_k.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return k, lambda s: (
-        s.assume(k.n_ch_p <= 64)
-        .contract(
-            k.acc,
-            lambda b, j, r, c, g: (g, c),
-            registers=False,
-            memory="private",
-        )
-        .parallel(k.b)
-        .with_host_isa()
+    return (
+        k,
+        lambda s: (
+            s.assume(k.n_ch_p <= 64)
+            .contract(
+                k.acc,
+                lambda b, j, r, c, g: (g, c),
+                registers=False,
+                memory="private",
+            )
+            .parallel(k.b)
+            .with_host_isa()
+        ),
     )
 
 
 def _spec_t2e_radial_fast(dt: np.dtype[Any]) -> tuple[Any, Any]:
-    k = taylor_t2e_radial_cpu_kernel.specialize(
-        T_val_c=dt, T_mat_c=dt, T_out_c=dt
-    )
+    k = taylor_t2e_radial_cpu_kernel.specialize(T_val_c=dt, T_mat_c=dt, T_out_c=dt)
     return k, lambda s: s.parallel(k.b).simd(k.c1).with_host_isa()
 
 
-def _spec_t2e_azimuthal_tiled(
-    dt: np.dtype[Any], tile_b: int = 8
-) -> tuple[Any, Any]:
+def _spec_t2e_azimuthal_tiled(dt: np.dtype[Any], tile_b: int = 8) -> tuple[Any, Any]:
     k = taylor_t2e_azimuthal_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b)
     )
-    return k, lambda s: (
-        s.assume(k.n_ch_ev_c <= 64)
-        .assume(k.n_ch_od_c <= 64)
-        .contract(
-            k.c_ev_t,
-            lambda g, j, ce, bi: (ce, bi),
-            registers=False,
-            memory="private",
-        )
-        .contract(
-            k.c_od_t,
-            lambda g, j, co, bi: (co, bi),
-            registers=False,
-            memory="private",
-        )
-        .parallel(k.g)
-        .simd(k.bi)
-        .simd(k.bi2)
-        .with_host_isa()
+    return (
+        k,
+        lambda s: (
+            s.assume(k.n_ch_ev_c <= 64)
+            .assume(k.n_ch_od_c <= 64)
+            .contract(
+                k.c_ev_t,
+                lambda g, j, ce, bi: (ce, bi),
+                registers=False,
+                memory="private",
+            )
+            .contract(
+                k.c_od_t,
+                lambda g, j, co, bi: (co, bi),
+                registers=False,
+                memory="private",
+            )
+            .parallel(k.g)
+            .simd(k.bi)
+            .simd(k.bi2)
+            .with_host_isa()
+        ),
     )
 
 
-def _spec_e2t_azimuthal_tiled(
-    dt: np.dtype[Any], tile_b: int = 8
-) -> tuple[Any, Any]:
+def _spec_e2t_azimuthal_tiled(dt: np.dtype[Any], tile_b: int = 8) -> tuple[Any, Any]:
     k = taylor_e2t_azimuthal_tiled_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, tile_b=int(tile_b), max_m=32
     )
@@ -1566,23 +1653,24 @@ def _spec_e2t_radial(dt: np.dtype[Any], biharmonic: bool) -> tuple[Any, Any]:
         else taylor_e2t_radial_horner_kernel
     )
     k = base_k.specialize(T_val=dt, T_mat=dt, T_out=dt)
-    return k, lambda s: (
-        s.assume(k.n_m <= 32)
-        .contract(
-            k.lp,
-            lambda b, j, r, mi: mi,
-            registers=False,
-            memory="private",
-        )
-        .parallel(k.b)
-        .with_host_isa()
+    return (
+        k,
+        lambda s: (
+            s.assume(k.n_m <= 32)
+            .contract(
+                k.lp,
+                lambda b, j, r, mi: mi,
+                registers=False,
+                memory="private",
+            )
+            .parallel(k.b)
+            .with_host_isa()
+        ),
     )
 
 
 def _spec_e2t_radial_fast(dt: np.dtype[Any]) -> tuple[Any, Any]:
-    k = taylor_e2t_radial_cpu_kernel.specialize(
-        T_val_c=dt, T_mat_c=dt, T_out_c=dt
-    )
+    k = taylor_e2t_radial_cpu_kernel.specialize(T_val_c=dt, T_mat_c=dt, T_out_c=dt)
     return k, lambda s: s.parallel(k.b).simd(k.mi).with_host_isa()
 
 
@@ -1632,9 +1720,7 @@ def _spec_scatter_pot(dt: np.dtype[Any]) -> tuple[Any, Any]:
     return k, lambda s: s.parallel(k.b).with_host_isa()
 
 
-def _spec_bessel_wigner_axpy(
-    dt: np.dtype[Any], accumulate: bool
-) -> tuple[Any, Any]:
+def _spec_bessel_wigner_axpy(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     k = taylor_bessel_wigner_axpy_cpu_kernel.specialize(
         T_val_c=dt, T_mat_c=dt, T_out_c=dt, accumulate=bool(accumulate)
     )
@@ -1724,6 +1810,10 @@ def all_taylor_native_c_schedules(
         _spec_octant_wh_bwd(dt),
         _spec_l2p(dt, False),
         _spec_l2p(dt, True),
+        _spec_l2p_contig(dt, False),
+        _spec_l2p_contig(dt, True),
+        _spec_p2m_contig(dt),
+        _spec_scatter_pot_ow(dt),
         _spec_sparse_apply(dt, False),
         _spec_sparse_apply(dt, True),
         _spec_t2e_radial(dt, False),
@@ -1810,6 +1900,21 @@ def _octant_wh_bwd_knl(dt_str: str) -> NativeCKernel:
 @lru_cache(maxsize=16)
 def _l2p_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
     return _compile_from_spec(_spec_l2p(np.dtype(dt_str), bool(accumulate)))
+
+
+@lru_cache(maxsize=16)
+def _l2p_contig_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
+    return _compile_from_spec(_spec_l2p_contig(np.dtype(dt_str), bool(accumulate)))
+
+
+@lru_cache(maxsize=8)
+def _p2m_contig_knl(dt_str: str) -> NativeCKernel:
+    return _compile_from_spec(_spec_p2m_contig(np.dtype(dt_str)))
+
+
+@lru_cache(maxsize=8)
+def _scatter_pot_ow_knl(dt_str: str) -> NativeCKernel:
+    return _compile_from_spec(_spec_scatter_pot_ow(np.dtype(dt_str)))
 
 
 @lru_cache(maxsize=16)
@@ -2020,16 +2125,32 @@ def _rsr_cyclic_l2l_knl(dt_str: str, tile_p: int = 8) -> NativeCKernel:
 
 
 def clear_taylor_native_c_cache() -> None:
-    """Clear all cached compiled Native-C schedules in :mod:`taylor_m2l`."""
+    """Clear all cached compiled Native-C schedules and operator caches in
+    :mod:`taylor_m2l`.
+    """
+    import sys
+
     from volumential.fmm.taylor_m2l._helmholtz_exp import (
         clear_helmholtz_prop_caches,
     )
 
-    for obj in globals().values():
-        cc = getattr(obj, "cache_clear", None)
-        if callable(cc):
-            cc()
+    for obj in list(globals().values()):
+        if type(obj).__name__ == "_lru_cache_wrapper":
+            obj.cache_clear()
     clear_helmholtz_prop_caches()
+    for mod_name in (
+        "volumential.fmm.taylor_m2l.recurrence_basis",
+        "volumential.fmm.taylor_m2l.rsr_m2m",
+        "volumential.fmm.taylor_m2l.legendre_basis",
+        "volumential.fmm.taylor_m2l.operators",
+        "volumential.fmm.pde_recurrence.compiled_kernels",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        for obj in list(vars(mod).values()):
+            if type(obj).__name__ == "_lru_cache_wrapper":
+                obj.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -2541,21 +2662,15 @@ def _mirror_monomial_ops(queue: Any, mdev: Any) -> _MonomialOpsHost:
         az_t2e_ev_list.append(
             np.ascontiguousarray(az_re[:, even_ch_idx].T, dtype=dt)
         )
-        az_t2e_od_list.append(
-            np.ascontiguousarray(az_im[:, odd_ch_idx].T, dtype=dt)
-        )
+        az_t2e_od_list.append(np.ascontiguousarray(az_im[:, odd_ch_idx].T, dtype=dt))
         az_e2t_c_ev_list.append(
             np.ascontiguousarray(c_re[:, even_m_idx].T, dtype=dt)
         )
         az_e2t_s_ev_list.append(
             np.ascontiguousarray(s_re[:, even_m_idx].T, dtype=dt)
         )
-        az_e2t_c_od_list.append(
-            np.ascontiguousarray(c_im[:, odd_m_idx].T, dtype=dt)
-        )
-        az_e2t_s_od_list.append(
-            np.ascontiguousarray(s_im[:, odd_m_idx].T, dtype=dt)
-        )
+        az_e2t_c_od_list.append(np.ascontiguousarray(c_im[:, odd_m_idx].T, dtype=dt))
+        az_e2t_s_od_list.append(np.ascontiguousarray(s_im[:, odd_m_idx].T, dtype=dt))
 
     lam_pows_h = _h_arr(queue, mdev.lam_pows_dev)
     s_rho_h = _h_arr(queue, mdev.s_rho_dev)
@@ -2585,9 +2700,7 @@ def _mirror_monomial_ops(queue: Any, mdev: Any) -> _MonomialOpsHost:
     lp_64[:, 0, :] = lp_r0
     for r_i in range(1, n_rad):
         lp_64[:, r_i, :] = (
-            lp_64[:, r_i - 1, :]
-            * lam_pows_64[1, :, None]
-            * r_valid_64[r_i, None, :]
+            lp_64[:, r_i - 1, :] * lam_pows_64[1, :, None] * r_valid_64[r_i, None, :]
         )
     # Reverse radial index so e2t_w0[r_rev, j, mi] targets f_loc[..., r_rev, ...]
     e2t_w0_64 = np.transpose(lp_64[:, ::-1, :], (1, 0, 2))
@@ -2885,8 +2998,10 @@ def _mirror_bessel_ops(queue: Any, bdev: Any) -> _BesselOpsHost:
             ev_offs[c + 1] = len(ev_modes)
             od_offs[c + 1] = len(od_modes)
 
-        if len(ev_modes) == 0 or len(od_modes) == 0 or (
-            len(ev_modes) + len(od_modes) != n_modes_b
+        if (
+            len(ev_modes) == 0
+            or len(od_modes) == 0
+            or (len(ev_modes) + len(od_modes) != n_modes_b)
         ):
             can_tiled = False
         else:
@@ -2917,10 +3032,7 @@ def _mirror_bessel_ops(queue: Any, bdev: Any) -> _BesselOpsHost:
                 if (m & 1) == 0 and not (cs == 1 and m == 0)
             ]
             ch_im = [
-                cs * n_m + m
-                for cs in (0, 1)
-                for m in range(n_m)
-                if (m & 1) == 1
+                cs * n_m + m for cs in (0, 1) for m in range(n_m) if (m & 1) == 1
             ]
             if not ch_re or not ch_im:
                 can_tiled = False
@@ -3751,23 +3863,93 @@ def _run_sep_e2e_csr_native_c(
     )
 
 
+def _is_contiguous_range_idx(idx: np.ndarray) -> int | None:
+    """Return start index if 1D *idx* equals ``arange(s0, s0 + len(idx))``."""
+    n = int(idx.size)
+    if n == 0:
+        return 0
+    s0 = int(idx[0])
+    if int(idx[-1]) != s0 + n - 1:
+        return None
+    if n <= 2 or bool(np.array_equal(idx, np.arange(s0, s0 + n, dtype=idx.dtype))):
+        return s0
+    return None
+
+
 def run_taylor_p2m_native_c(
     src_weights: np.ndarray,
     box_gidx: np.ndarray,
     p2m_mat: np.ndarray,
     dst_idx: np.ndarray,
     mpole: np.ndarray,
+    *,
+    p2m_mat_t: np.ndarray | None = None,
+    scratch_pool: HostScratchPool | None = None,
+    mode: str = "auto",
 ) -> None:
-    """Run ``taylor_p2m_volume_kernel`` directly on host NumPy buffers."""
+    """Run volume ``P2M`` on host NumPy buffers via chunked BLAS GEMM + Loopty
+    OpenMP gather (or unit-stride transposed Loopty ``P2M`` for small levels).
+    """
     if box_gidx.size == 0 or mpole.size == 0:
         return
-    _p2m_knl(np.dtype(mpole.dtype).str)(
-        src_weights=src_weights,
-        box_gidx=box_gidx,
-        p2m_mat=p2m_mat,
-        dst_idx=dst_idx,
-        mpole=mpole,
+    n_boxes = int(box_gidx.shape[0])
+    n_q, n_modes = int(p2m_mat.shape[0]), int(p2m_mat.shape[1])
+    dt = np.dtype(mpole.dtype)
+    use_gemm = mode == "gemm" or (
+        mode == "auto" and n_boxes >= 64 and n_q * n_modes >= 4096
     )
+    if not use_gemm:
+        mat_t = (
+            p2m_mat_t
+            if p2m_mat_t is not None
+            else np.ascontiguousarray(p2m_mat.T, dtype=dt)
+        )
+        _p2m_contig_knl(dt.str)(
+            src_weights=src_weights,
+            box_gidx=box_gidx,
+            p2m_mat_t=mat_t,
+            dst_idx=dst_idx,
+            mpole=mpole,
+        )
+        return
+
+    b_chunk = min(n_boxes, max(128, min(1024, (1 << 19) // max(n_q, 1))))
+    gather_knl = _gather_weights_knl(dt.str)
+    w_buf = (
+        scratch_pool.get("p2m_w_chunk", (b_chunk, n_q), dt)
+        if scratch_pool is not None
+        else np.empty((b_chunk, n_q), dtype=dt)
+    )
+    d0_contig = _is_contiguous_range_idx(dst_idx)
+    mp_buf = (
+        None
+        if d0_contig is not None
+        else (
+            scratch_pool.get("p2m_mp_chunk", (b_chunk, n_modes), dt)
+            if scratch_pool is not None
+            else np.empty((b_chunk, n_modes), dtype=dt)
+        )
+    )
+    for b0 in range(0, n_boxes, b_chunk):
+        b1 = min(b0 + b_chunk, n_boxes)
+        nb = b1 - b0
+        w_view = w_buf[:nb]
+        gather_knl(
+            src_weights=src_weights,
+            box_gidx=box_gidx[b0:b1],
+            x_src=w_view,
+        )
+        if d0_contig is not None:
+            np.matmul(
+                w_view,
+                p2m_mat,
+                out=mpole[d0_contig + b0 : d0_contig + b1],
+            )
+        else:
+            assert mp_buf is not None
+            mp_view = mp_buf[:nb]
+            np.matmul(w_view, p2m_mat, out=mp_view)
+            mpole[dst_idx[b0:b1]] = mp_view
 
 
 def run_taylor_m2m_native_c(
@@ -4000,17 +4182,59 @@ def run_taylor_l2p_native_c(
     pot: np.ndarray,
     *,
     accumulate: bool = False,
+    l2p_mat_t: np.ndarray | None = None,
+    scratch_pool: HostScratchPool | None = None,
+    mode: str = "auto",
 ) -> None:
-    """Run ``taylor_l2p_volume_kernel`` directly on host NumPy buffers."""
+    """Run volume ``L2P`` on host NumPy buffers via chunked BLAS GEMM + Loopty
+    OpenMP scatter (eliminating power-of-two L1D/L2 cache aliasing on
+    ``q = 8, n_q = 512``) or unit-stride transposed Loopty ``L2P`` for small
+    levels.
+    """
     if src_idx.size == 0 or pot.size == 0:
         return
-    _l2p_knl(np.dtype(pot.dtype).str, bool(accumulate))(
-        loc=loc,
-        src_idx=src_idx,
-        l2p_mat=l2p_mat,
-        box_gidx=box_gidx,
-        pot=pot,
+    n_boxes = int(src_idx.shape[0])
+    n_modes, n_q = int(l2p_mat.shape[0]), int(l2p_mat.shape[1])
+    dt = np.dtype(pot.dtype)
+    use_gemm = mode == "gemm" or (
+        mode == "auto" and n_boxes >= 64 and n_q * n_modes >= 4096
     )
+    if not use_gemm:
+        mat_t = (
+            l2p_mat_t
+            if l2p_mat_t is not None
+            else np.ascontiguousarray(l2p_mat.T, dtype=dt)
+        )
+        _l2p_contig_knl(dt.str, bool(accumulate))(
+            loc=loc,
+            src_idx=src_idx,
+            l2p_mat_t=mat_t,
+            box_gidx=box_gidx,
+            pot=pot,
+        )
+        return
+
+    b_chunk = min(n_boxes, max(128, min(1024, (1 << 19) // max(n_q, 1))))
+    scatter_knl = (
+        _scatter_pot_knl(dt.str) if accumulate else _scatter_pot_ow_knl(dt.str)
+    )
+    y_buf = (
+        scratch_pool.get("l2p_y_chunk", (b_chunk, n_q), dt)
+        if scratch_pool is not None
+        else np.empty((b_chunk, n_q), dtype=dt)
+    )
+    s0_contig = _is_contiguous_range_idx(src_idx)
+    for b0 in range(0, n_boxes, b_chunk):
+        b1 = min(b0 + b_chunk, n_boxes)
+        nb = b1 - b0
+        loc_blk = (
+            loc[s0_contig + b0 : s0_contig + b1]
+            if s0_contig is not None
+            else loc[src_idx[b0:b1]]
+        )
+        y_view = y_buf[:nb]
+        np.matmul(loc_blk, l2p_mat, out=y_view)
+        scatter_knl(y_box=y_view, box_gidx=box_gidx[b0:b1], pot=pot)
 
 
 def run_taylor_level_monomial_exp_m2l_native_c(
@@ -4048,22 +4272,16 @@ def run_taylor_level_monomial_exp_m2l_native_c(
         else None
     )
     g_scale = float(
-        lifting_ops.global_scale
-        if lifting_ops is not None
-        else ops.global_scale
+        lifting_ops.global_scale if lifting_ops is not None else ops.global_scale
     )
 
     sparse_ow = _sparse_apply_knl(dt_str, False)
     sparse_acc = _sparse_apply_knl(dt_str, True)
     t2e_rad = (
-        _t2e_radial_knl(dt_str, True)
-        if is_bih
-        else _t2e_radial_fast_knl(dt_str)
+        _t2e_radial_knl(dt_str, True) if is_bih else _t2e_radial_fast_knl(dt_str)
     )
     e2t_rad = (
-        _e2t_radial_knl(dt_str, True)
-        if is_bih
-        else _e2t_radial_fast_knl(dt_str)
+        _e2t_radial_knl(dt_str, True) if is_bih else _e2t_radial_fast_knl(dt_str)
     )
 
     rot_tmp = scratch_pool.get("rot_tmp", (n_b, n_modes), dt)
@@ -4328,9 +4546,7 @@ def run_taylor_level_monomial_exp_m2l_native_c(
                 e2t_v0_re, e2t_v0_im = v0_re, v0_im
                 e2t_v1_re, e2t_v1_im = v1_re, v1_im
 
-            _run_e2t_azimuthal_native_c(
-                dt_str, mh, ax, e2t_v0_re, e2t_v0_im, dr0
-            )
+            _run_e2t_azimuthal_native_c(dt_str, mh, ax, e2t_v0_re, e2t_v0_im, dr0)
             if is_bih:
                 assert (
                     e2t_v1_re is not None
