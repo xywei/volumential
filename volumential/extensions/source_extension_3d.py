@@ -3,7 +3,7 @@
 
 A volume potential on a box mesh needs a density that is smooth on every box.
 A source ``f`` that is known only inside a curved body does not give one: the
-wall cuts through boxes. This module fills the cut boxes, and a layer of boxes
+boundary cuts through boxes. This module fills the cut boxes, and a layer of boxes
 around the body, with polynomials that are fitted to the values of ``f`` inside
 the body only. The result is an ordinary nodal density on the box mesh. It can
 be given to any volume solver of this package.
@@ -15,11 +15,11 @@ the geometry alone, from two numbers:
 
 - the largest error of the fit over a family of test sources (plane waves, real
   exponentials, and waves that belong to a potential with a double zero at the
-  wall), and
+  boundary), and
 - the growth of noise in the nodal values, relative to a full box.
 
 The first region that keeps both small is taken. Where degree 9 cannot do it,
-regions with degree 11 or 12 follow. The wall is never replaced by a plane.
+regions with degree 11 or 12 follow. The boundary is never replaced by a plane.
 
 Extending the source is a known way to use fast box solvers on curved bodies:
 M. H. Langston, *An adaptive fast multipole method-based PDE solver in three
@@ -45,12 +45,24 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss, legval, legvander
+from numpy.polynomial.legendre import legval, legvander
 from scipy import linalg as sla
 from scipy.linalg.blas import dtpsv
 from scipy.linalg.lapack import dorgqr, dormqr
 from scipy.ndimage import label
 from scipy.spatial import KDTree
+
+from volumential.mesh._uniform_boxes import (
+    BOX_NODES as _BOX_NODES,
+    NODES_PER_BOX as _NODES_PER_BOX,
+    PAD as _PAD,
+    UNIT_NODES as _UNIT_NODES,
+    Q as _Q,
+    UniformBoxes,
+    W as _W,
+    X as _X,
+    tensor_points as _tensor,
+)
 
 
 __all__ = [
@@ -65,12 +77,6 @@ __all__ = [
 
 # {{{ constants of the fit rule
 
-#: Nodes per axis of a box. The rule below is calibrated for this order only.
-_Q = 8
-_NODES_PER_BOX = _Q**3
-_X, _W = leggauss(_Q)
-_UNIT_NODES = (_X + 1) / 2
-
 #: A region is good enough if no test source has a larger relative error.
 _FIT_TOLERANCE = 1e-8
 #: Largest growth of noise of an accepted region, in units of a full box.
@@ -83,12 +89,12 @@ _PASSES = 3
 #: Wave number times box width of the family that selects a region ...
 _SELECT_KH = 1.0
 #: ... and of the two families that a box must pass at the end (waves and
-#: exponentials; waves times the square of a function that vanishes at the wall).
+#: exponentials; waves times the square of a function that vanishes at the boundary).
 _LIMIT_KH = (1.0, 0.8)
-#: Smallest cosine between two wall normals of one box.
+#: Smallest cosine between two boundary normals of one box.
 _MIN_NORMAL_COSINE = 0.3
 
-#: Lattice cells per axis that sample a box, and a box that the wall cuts.
+#: Lattice cells per axis that sample a box, and a box that the boundary cuts.
 _COARSE, _FINE = 8, 16
 
 #: Potential of the noise of a full box of width one.
@@ -98,7 +104,7 @@ _FULL_BOX_NOISE = (
 
 
 def _regions() -> list[tuple[tuple[float, float, float], int]]:
-    """Side lengths (in box widths, longest along the wall normal) and degrees."""
+    """Side lengths (in box widths, longest along the normal) and degrees."""
     low = [(1.5, 1.5, 1.5)]
     low += [(s, 1.5, 1.5) for s in (1.625, 1.75, 2.0, 2.5)]
     low += [(s, s, 1.5) for s in (1.75, 2.0)]
@@ -113,8 +119,6 @@ def _regions() -> list[tuple[tuple[float, float, float], int]]:
 
 
 _REGIONS = _regions()
-#: Leaves of margin around the mesh, so that no index of a region leaves the map.
-_PAD = 4
 
 
 def _directions(n: int) -> np.ndarray:
@@ -142,13 +146,6 @@ def _modes(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return ijk, np.sqrt(np.prod(2 * ijk + 1, axis=1)), ijk.sum(1)
 
 
-def _tensor(x: np.ndarray) -> np.ndarray:
-    """Points of the tensor grid ``x * x * x``, last axis fastest."""
-    return np.stack(np.meshgrid(x, x, x, indexing="ij"), -1).reshape(-1, 3)
-
-
-_BOX_NODES = _tensor(_UNIT_NODES)
-
 # }}}
 
 
@@ -171,11 +168,11 @@ class BoxFlag(enum.IntFlag):
     #: Every usable region amplifies noise in the nodal values too much.
     NOISY_FIT = 2
     #: The fit misses its tolerance on test sources that the mesh can resolve.
-    COARSE_WALL = 4
-    #: The wall turns by more than about 70 degrees in one box (an edge or a
-    #: corner), or a second sheet of the wall is closer than half a box (a thin
+    COARSE_BOUNDARY = 4
+    #: The boundary turns by more than about 70 degrees in one box (an edge or a
+    #: corner), or a second sheet of the boundary is closer than half a box (a thin
     #: part of the body or a narrow gap).
-    FOLDED_WALL = 8
+    FOLDED_BOUNDARY = 8
     #: The given source is not resolved by the nodes of the box or of its fit.
     UNRESOLVED_SOURCE = 16
 
@@ -192,13 +189,13 @@ class CurvedBody:
         *,
         signed_distance: Callable[[np.ndarray], np.ndarray] | None = None,
         inside: Callable[[np.ndarray], np.ndarray] | None = None,
-        wall_points: np.ndarray | None = None,
-        wall_normals: np.ndarray | None = None,
+        boundary_points: np.ndarray | None = None,
+        boundary_normals: np.ndarray | None = None,
     ) -> None:
         self._distance = signed_distance
         self._inside = inside
-        self._points = wall_points
-        self._normals = wall_normals
+        self._points = boundary_points
+        self._normals = boundary_normals
 
     @classmethod
     def from_signed_distance(
@@ -206,7 +203,7 @@ class CurvedBody:
     ) -> CurvedBody:
         """Make a body from its signed distance, negative inside.
 
-        *function* must be the distance to the wall near the wall. Farther away
+        *function* must be the distance to the boundary near it. Farther away
         its absolute value may be smaller than the distance but not larger.
         """
         return cls(signed_distance=function)
@@ -214,28 +211,32 @@ class CurvedBody:
     @classmethod
     def from_samples(
         cls,
-        wall_points: np.ndarray,
-        wall_normals: np.ndarray,
+        boundary_points: np.ndarray,
+        boundary_normals: np.ndarray,
         inside: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> CurvedBody:
-        """Make a body from wall points and outward normals.
+        """Make a body from boundary points and outward normals.
 
-        The points must cover the wall with gaps of at most a quarter of a box
+        The points must cover the boundary with gaps of at most a quarter of a box
         width; a tenth is a good choice. *inside* tells for given points whether
         they lie in the body. Without it, the side is read from the nearest
-        wall point and its normal.
+        boundary point and its normal.
         """
-        points = np.array(wall_points, dtype=np.float64)
-        normals = np.array(wall_normals, dtype=np.float64)
+        points = np.array(boundary_points, dtype=np.float64)
+        normals = np.array(boundary_normals, dtype=np.float64)
         if points.ndim != 2 or points.shape[1] != 3 or points.shape != normals.shape:
-            raise ValueError("wall_points and wall_normals must have shape (n, 3)")
+            raise ValueError(
+                "boundary_points and boundary_normals must have shape (n, 3)"
+            )
         length = np.linalg.norm(normals, axis=1)
         if not (np.isfinite(points).all() and np.isfinite(length).all()):
-            raise ValueError("wall_points and wall_normals must be finite")
+            raise ValueError("boundary_points and boundary_normals must be finite")
         if len(points) < 4 or (length == 0).any():
-            raise ValueError("a body needs wall points with nonzero normals")
+            raise ValueError("a body needs boundary points with nonzero normals")
         return cls(
-            inside=inside, wall_points=points, wall_normals=normals / length[:, None]
+            inside=inside,
+            boundary_points=points,
+            boundary_normals=normals / length[:, None],
         )
 
 
@@ -263,12 +264,12 @@ class ExtendedSource:
 # }}}
 
 
-# {{{ the wall
+# {{{ the boundary
 
 
 @dataclass(frozen=True)
-class _Wall:
-    """A cloud of wall points with normals, and the signed depth inside the body."""
+class _Boundary:
+    """Boundary points with normals, and the signed depth inside the body."""
 
     points: np.ndarray
     normals: np.ndarray
@@ -276,10 +277,10 @@ class _Wall:
     distance: Callable[[np.ndarray], np.ndarray] | None
 
     def depth(self, x: np.ndarray) -> np.ndarray:
-        """Distance to the wall, positive inside.
+        """Distance to the boundary, positive inside.
 
-        For samples it is measured along the normal of the nearest wall point.
-        With gaps ``s`` and a wall of curvature ``c`` the error next to the wall
+        For samples it is measured along the normal of the nearest boundary point.
+        With gaps ``s`` and a boundary of curvature ``c`` the error next to it
         is of size ``c s**2``.
         """
         if self.distance is not None:
@@ -291,7 +292,7 @@ class _Wall:
 def _sample_signed_distance(
     distance: Callable[[np.ndarray], np.ndarray], start: np.ndarray, h: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Move the points *start* to the wall. Returns wall points and normals."""
+    """Move the points *start* to the boundary. Returns points and normals."""
 
     def gradient(x: np.ndarray) -> np.ndarray:
         step = 1e-3 * h * np.eye(3)
@@ -314,7 +315,7 @@ def _sample_signed_distance(
     if len(x) and abs(np.median(length) - 1) > 0.01:
         raise ValueError(
             "the given function is not a signed distance: the length of its "
-            f"gradient on the wall is {np.median(length):.3g} instead of 1"
+            f"gradient on the boundary is {np.median(length):.3g} instead of 1"
         )
     good = (np.abs(np.asarray(distance(x))) < 1e-6 * h) & (length > 0.5)
     return x[good], g[good] / length[good, None]
@@ -339,7 +340,7 @@ class _Piece:
     centroid: np.ndarray
     foot: np.ndarray
     normal: np.ndarray
-    shape: np.ndarray  # derivative of the normal along the wall
+    shape: np.ndarray  # derivative of the normal along the boundary
     folded: bool
 
     @property
@@ -427,67 +428,14 @@ def _box_interpolation(x: np.ndarray) -> list[np.ndarray]:
     return [legvander(2 * x[:, a] - 1, _Q - 1) @ to_modes for a in range(3)]
 
 
-class _Geometry:
+class _Geometry(UniformBoxes):
     """Boxes, their classes, and the nodes inside the body."""
 
     def __init__(
         self, nodes: np.ndarray, body: CurvedBody, node_inside: np.ndarray | None
     ) -> None:
-        nodes = np.asarray(nodes, dtype=np.float64)
-        if nodes.ndim != 2 or nodes.shape[1] != 3 or len(nodes) % _NODES_PER_BOX:
-            raise ValueError(
-                "nodes must have shape (n, 3) with 512 consecutive nodes per box; "
-                "only boxes of order 8 are supported"
-            )
-        by_box = nodes.reshape(-1, _NODES_PER_BOX, 3)
-        self.n_boxes = len(by_box)
-        if self.n_boxes == 0:
-            raise ValueError("the mesh has no boxes")
-        lo, hi = by_box.min(1), by_box.max(1)
-        sizes = (hi - lo) / _X[-1]
-        self.h = h = float(sizes[0, 0])
-        if not np.isfinite(sizes).all() or h <= 0:
-            raise ValueError("nodes must be finite and boxes must have a size")
-        if np.abs(sizes - h).max() > 1e-9 * h:
-            raise NotImplementedError(
-                "all boxes must be cubes of one size; adaptive meshes are not "
-                "supported yet"
-            )
-        self.lower = 0.5 * (lo + hi) - 0.5 * h
-        # position of every node in the tensor order, the same for all boxes
-        local = np.abs(
-            (by_box[0] - self.lower[0])[:, :, None] / h - _UNIT_NODES
-        ).argmin(2)
-        rank = (local[:, 0] * _Q + local[:, 1]) * _Q + local[:, 2]
-        self.order = np.argsort(rank)
-        want = self.lower[:, None] + h * _BOX_NODES
-        if (
-            len(np.unique(rank)) != _NODES_PER_BOX
-            or np.abs(by_box[:, self.order] - want).max() > 1e-9 * h
-        ):
-            raise ValueError(
-                "the nodes of a box must be the 8^3 Gauss-Legendre nodes"
-            )
-
-        self.origin = self.lower.min(0)
-        self.cell = np.rint((self.lower - self.origin) / h).astype(np.int64)
-        if np.abs(self.lower - self.origin - h * self.cell).max() > 1e-8 * h:
-            raise ValueError("the boxes do not lie on one uniform grid")
-        self.box_at = np.full(self.cell.max(0) + 1 + 2 * _PAD, -1, np.int64)
-        self.box_at[tuple((self.cell + _PAD).T)] = np.arange(self.n_boxes)
-
+        super().__init__(nodes)
         self._classify(body, node_inside)
-
-    def boxes_of(self, x: np.ndarray) -> np.ndarray:
-        """Number of the box that holds each point, or -1."""
-        i = np.floor((x - self.origin) / self.h).astype(np.int64) + _PAD
-        ok = ((i >= 0) & (i < self.box_at.shape)).all(1)
-        return np.where(ok, self.box_at[tuple(np.where(ok[:, None], i, 0).T)], -1)
-
-    def neighbours(self, boxes: np.ndarray, offsets: np.ndarray) -> np.ndarray:
-        """Numbers of the boxes at *offsets* from *boxes*, or -1."""
-        i = self.cell[boxes][:, None] + offsets[None] + _PAD
-        return self.box_at[tuple(np.moveaxis(i, 2, 0))]
 
     def _classify(self, body: CurvedBody, node_inside: np.ndarray | None) -> None:
         h, reach = self.h, 0.5 * math.sqrt(3) * self.h * (1 + 1e-9)
@@ -516,32 +464,34 @@ class _Geometry:
             assert body._points is not None and body._normals is not None
             points, normals = body._points, body._normals
         if len(points) == 0:
-            raise ValueError("the wall of the body does not meet the mesh")
-        self.wall = wall = _Wall(points, normals, KDTree(points), body._distance)
+            raise ValueError("the boundary of the body does not meet the mesh")
+        self.boundary = boundary = _Boundary(
+            points, normals, KDTree(points), body._distance
+        )
         gap = 0.0
         if body._distance is None:
-            gap = float(wall.tree.query(points, k=2)[0][:, 1].max())
+            gap = float(boundary.tree.query(points, k=2)[0][:, 1].max())
             if gap > 0.25 * h:
                 raise ValueError(
-                    f"the wall points have gaps of {gap / h:.2g} box widths; "
+                    f"the boundary points have gaps of {gap / h:.2g} box widths; "
                     "at most 0.25 are allowed"
                 )
-            depth = wall.depth(centre)
+            depth = boundary.depth(centre)
         if body._distance is None and body._inside is not None:
             self._inside_test = body._inside
         else:
-            self._inside_test = lambda x: wall.depth(x) >= 0
+            self._inside_test = lambda x: boundary.depth(x) >= 0
 
-        # points of the wall outside of the mesh, up to rounding on its faces
+        # points of the boundary outside of the mesh, up to rounding on its faces
         home = self.boxes_of(points)
         if (home < 0).any():
             raise ValueError("the body reaches out of the mesh")
-        has_wall = np.zeros(self.n_boxes, bool)
-        has_wall[home] = True
+        has_boundary = np.zeros(self.n_boxes, bool)
+        has_boundary[home] = True
 
         self.inside = np.repeat(self.contains(centre)[:, None], _NODES_PER_BOX, 1)
         centre_in = self.inside[:, 0].copy()
-        cut = has_wall.copy()
+        cut = has_boundary.copy()
         for part in _chunks(np.flatnonzero(np.abs(depth) <= reach + 2 * gap)):
             x = self.lower[part][:, None]
             at_nodes = self.contains(x + h * _BOX_NODES)
@@ -559,7 +509,7 @@ class _Geometry:
             given = given.reshape(-1, _NODES_PER_BOX)[:, self.order]
             if (given[~cut] != self.inside[~cut]).any():
                 raise ValueError(
-                    "node_inside contradicts the body away from its wall"
+                    "node_inside contradicts the body away from its boundary"
                 )
             self.inside = given.copy()
         self.cut = np.flatnonzero(cut)
@@ -569,7 +519,7 @@ class _Geometry:
         )
         if not whole:
             raise SourceExtensionError(
-                "the wall points and the inside test of the body disagree"
+                "the boundary points and the inside test of the body disagree"
             )
         faces = np.concatenate([np.eye(3, dtype=int), -np.eye(3, dtype=int)])
         if len(self.inner) and (self.neighbours(self.inner, faces) < 0).any():
@@ -595,9 +545,9 @@ class _Geometry:
 
     def piece(self, box: int) -> _Piece:
         """Sample the part of the body in *box*."""
-        h, lower, wall = self.h, self.lower[box], self.wall
-        near = np.array(wall.tree.query_ball_point(lower + h / 2, 1.75 * h), int)
-        at = wall.points[near]
+        h, lower, boundary = self.h, self.lower[box], self.boundary
+        near = np.array(boundary.tree.query_ball_point(lower + h / 2, 1.75 * h), int)
+        at = boundary.points[near]
         own = ((at >= lower - 1e-12 * h) & (at <= lower + h * (1 + 1e-12))).all(1)
 
         def sample(lo: np.ndarray, size: np.ndarray, n: int):
@@ -621,7 +571,7 @@ class _Geometry:
             size = np.maximum(ends[:, 1] - ends[:, 0], 1e-6 * h)
             x, w = sample(ends[:, 0], size, _FINE)
         volume = float(w.sum())
-        if len(x) < 8:  # a sliver: the wall points stand in for it
+        if len(x) < 8:  # a sliver: the boundary points stand in for it
             x = hull
             volume = max(volume, 1e-6 * h**3)
             w = np.full(len(x), volume / len(x))
@@ -631,18 +581,18 @@ class _Geometry:
             w = w * (volume / w.sum())
         centroid = w @ x / w.sum()
 
-        _, i = wall.tree.query(centroid[None])
-        foot, normal = wall.points[i[0]], wall.normals[i[0]]
-        close = np.array(wall.tree.query_ball_point(foot, 0.75 * h), int)
+        _, i = boundary.tree.query(centroid[None])
+        foot, normal = boundary.points[i[0]], boundary.normals[i[0]]
+        close = np.array(boundary.tree.query_ball_point(foot, 0.75 * h), int)
         shape = np.zeros((3, 3))
-        same = wall.normals[close] @ normal > 0.5
+        same = boundary.normals[close] @ normal > 0.5
         if same.sum() > 6:
-            offset = wall.points[close[same]] - foot
-            turn = wall.normals[close[same]] - normal
+            offset = boundary.points[close[same]] - foot
+            turn = boundary.normals[close[same]] - normal
             s = np.linalg.lstsq(offset, turn, rcond=1e-2)[0]
             across = np.eye(3) - np.outer(normal, normal)
             shape = across @ (0.5 * (s + s.T)) @ across
-        n, y = wall.normals[near[own]], at[own]
+        n, y = boundary.normals[near[own]], at[own]
         folded = len(n) > 1 and bool(
             (n @ n[:: max(1, len(n) // 50)].T).min() < _MIN_NORMAL_COSINE
         )
@@ -761,7 +711,7 @@ def _test_sources(
 
     First cosines, sines, growing and decaying exponentials in the directions.
     Then real and imaginary parts of minus the Laplacian of ``p**2 * wave``,
-    where ``p`` is a quadratic function that vanishes on the wall near the piece.
+    where ``p`` is a quadratic function that vanishes on the boundary near the piece.
     """
     t = k * ((x - piece.centroid) @ directions.T)
     grow = np.exp(t)
@@ -889,7 +839,7 @@ def _choose_fit(
 ) -> tuple[_Fit | None, BoxFlag, float, float]:
     """The first good region of a cut box, its flags, its noise and its error."""
     piece = geo.piece(box)
-    flags = BoxFlag.FOLDED_WALL if piece.folded else BoxFlag(0)
+    flags = BoxFlag.FOLDED_BOUNDARY if piece.folded else BoxFlag(0)
     best, best_key = None, (3, 0.0)
     quiet = False
     seen: dict[tuple[int, int], np.ndarray] = {}
@@ -921,7 +871,7 @@ def _choose_fit(
         flags |= BoxFlag.NOISY_FIT
     error = max(best.errors(_LIMIT_KH[0])[0], best.errors(_LIMIT_KH[1])[1])
     if error > _FIT_TOLERANCE:
-        flags |= BoxFlag.COARSE_WALL
+        flags |= BoxFlag.COARSE_BOUNDARY
     return best.finish(), flags, best.noise, error
 
 
@@ -970,7 +920,7 @@ class SourceExtension3D:
     node_inside:
         Optional bool per node, for a body that is known only by samples. It
         replaces the inside test at the nodes. It must agree with the body on
-        boxes that the wall does not meet.
+        boxes that the boundary does not meet.
     workers:
         Threads for the boxes. Limit the threads of the linear algebra library
         to one if this is larger than one.
@@ -984,7 +934,7 @@ class SourceExtension3D:
         other nodes are never read and may be NaN.
     inner_boxes, cut_boxes, layer_boxes:
         Numbers of the boxes of each kind.
-    noise, wall_error:
+    noise, boundary_error:
         For every entry of ``cut_boxes``, the growth of noise of the fit (1 for a
         full box) and its largest relative error over the test sources. The noise
         is that of the fitted polynomial. The stored density is interpolated from
@@ -1014,7 +964,7 @@ class SourceExtension3D:
         self.flags = np.zeros(geo.n_boxes, np.int64)
         self.flags[geo.cut] = [int(c[1]) for c in chosen]
         self.noise = np.array([c[2] for c in chosen])
-        self.wall_error = np.array([c[3] for c in chosen])
+        self.boundary_error = np.array([c[3] for c in chosen])
 
         self._make_layer(layer_width)
         needed = np.zeros((geo.n_boxes, _NODES_PER_BOX), bool)
@@ -1034,7 +984,7 @@ class SourceExtension3D:
         geo, h = self._geo, self._geo.h
         has_fit = np.zeros(geo.n_boxes, bool)
         has_fit[geo.cut] = [f is not None for f in self._fits]
-        home = geo.boxes_of(geo.wall.points)
+        home = geo.boxes_of(geo.boundary.points)
         donors = np.flatnonzero(has_fit[home])
         outside = np.ones(geo.n_boxes, bool)
         outside[geo.cut] = outside[geo.inner] = False
@@ -1045,7 +995,7 @@ class SourceExtension3D:
         if len(donors) == 0:
             self.layer_boxes, self._donor = np.zeros(0, int), np.zeros(0, int)
             return
-        points = geo.wall.points[donors]
+        points = geo.boundary.points[donors]
         tree = KDTree(points)
         reach = 0.5 * math.sqrt(3) * h
         far, _ = tree.query(geo.lower + h / 2)
@@ -1073,7 +1023,7 @@ class SourceExtension3D:
         tolerance: float = 1e-8,
         strict: bool = True,
     ) -> ExtendedSource:
-        """Extend the nodal values *f* of a source to the boxes around the wall.
+        """Extend the nodal values *f* of a source to the boxes around the boundary.
 
         Parameters
         ----------

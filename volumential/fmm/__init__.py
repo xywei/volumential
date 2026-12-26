@@ -23,6 +23,9 @@ and geometry groups (:mod:`volumential.fmm.list4`), and concrete FMM backends:
   (:class:`~volumential.fmm.pde_conforming.config.PDEConformingConfig`,
   :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
   :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`).
+* :mod:`volumential.fmm.point_potential`: 3D Laplace volume potential at arbitrary
+  points by direct sums
+  (:func:`~volumential.fmm.point_potential.potential_at_points`).
 """
 
 from __future__ import annotations
@@ -69,6 +72,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "make_volume_fmm_wrangler": (
         "volumential.fmm.driver",
         "make_volume_fmm_wrangler",
+    ),
+    # fmm.point_potential
+    "potential_at_points": (
+        "volumential.fmm.point_potential",
+        "potential_at_points",
     ),
     # fmm.native_driver
     "FMMTraversalMode": ("volumential.fmm.native_driver", "FMMTraversalMode"),
@@ -430,6 +438,7 @@ __all__ = [
     "normalize_list4_upsampling",
     "normalize_pde_conforming_config",
     "plan_hierarchical_ooc_fmm",
+    "potential_at_points",
     "remap_chunk_csr_to_local_i32",
     "resolve_precision",
     "resolve_vram_budget_bytes",
