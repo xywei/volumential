@@ -1097,6 +1097,45 @@ def _strip_muted_bubbles_basis(
     )
 
 
+def _whole_density_particular_operator(
+    s_up: np.ndarray,
+    r_act: np.ndarray,
+    p_act: np.ndarray,
+    u_mut: np.ndarray,
+    p_mut: np.ndarray,
+    q_h: np.ndarray,
+    p_h: np.ndarray,
+) -> np.ndarray:
+    """Return the own-box operator that takes ``u_p`` of the whole density.
+
+    The own box returns ``S c + Q_H P_H (T V - S) c`` for source modes ``c``,
+    with ``S`` = *s_up* the polynomial particular solution, ``T V`` the exact
+    self table on modes, and ``Q_H P_H`` = *q_h* ``@`` *p_h* the projection
+    onto the homogeneous target space. The stored self core only holds
+    ``P_H (T V - S) R_act``, acting on ``P_act c``. On the muted modes the
+    exact self potential is ``T V M_mut = U_mut``, so their share of the
+    projection is known in closed form and is folded into the operator
+    returned here:
+
+    ``S - Q_H P_H (S - S R_act P_act - U_mut P_mut)``.
+
+    Without that share, ``u_p`` would be ``S R_act P_act + U_mut P_mut``, the
+    particular solution of the active part alone. The active part has
+    high-degree content even when the density has none. The two forms differ by
+    a homogeneous solution (degree up to ``3*q - 3`` for 3D Laplace), which a
+    target space of lower degree cannot represent.
+
+    The price is that a density made only of muted bubbles is no longer exact:
+    its self potential now carries the projection error of ``S`` on it, as
+    every other density's does. A smooth density has little of that error,
+    because its high-degree modes are small.
+    """
+    if p_mut.shape[0] == 0:
+        return np.ascontiguousarray(s_up)
+    gap = s_up - (s_up @ r_act) @ p_act - u_mut @ p_mut
+    return np.ascontiguousarray(s_up - q_h @ (p_h @ gap))
+
+
 @dataclass(frozen=True)
 class _OctantButterflyMeta:
     """Lookup tables mapping positive-octant parity values to all ``q^d`` GL nodes."""

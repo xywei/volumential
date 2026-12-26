@@ -330,11 +330,16 @@ def test_muted_bubble_exact_annihilation_and_self_potential(
         )
         assert ext_norm < 1e-13, f"{kernel} muted leak on {c_delta}: {ext_norm:.2e}"
 
-    # Self-box potential equals v analytically!
+    # The dense self table reproduces v to roundoff.
     u_self_dense = t_self @ f_mut
     assert np.linalg.norm(u_self_dense - v) / np.linalg.norm(v) < 1e-13
+    # The factored one projects v - u_p like any other remainder. For Laplace and
+    # this bubble that is a harmonic polynomial of degree 12, which the target
+    # basis holds exactly; for Yukawa and Helmholtz it is not a polynomial, and
+    # its truncation error remains.
     u_self_fact = ft.apply_stencil_27({(0, 0, 0): f_mut})
-    assert np.linalg.norm(u_self_fact - v) / np.linalg.norm(v) < 1e-13
+    tol = 1e-13 if kernel == "laplace" else 3e-6
+    assert np.linalg.norm(u_self_fact - v) / np.linalg.norm(v) < tol
 
 
 # ---------------------------------------------------------------------------
