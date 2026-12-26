@@ -79,8 +79,8 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
     # where q = sx | (sy << 1) in 0..3
     child_ids: Arr[Fin[_n_par_g], Fin[2], Fin[4], Fin[_n_ch_box_g]],
     child_valid: Arr[Fin[_n_par_g], Fin[2], Fin[4], _T_g],
-    ch_fold_idx: Arr[Fin[P_CH], Fin[P_CH], Fin[_n_mc_g]],  # noqa: F821
-    ch_fold_sz: Arr[Fin[P_CH], Fin[P_CH], _T_g],  # noqa: F821
+    ch_fold_idx: Arr[Fin[P_MID], Fin[P_MID], Fin[_n_mc_g]],  # noqa: F821
+    ch_fold_sz: Arr[Fin[P_MID], Fin[P_MID], _T_g],  # noqa: F821
     mid_fold_sz: Arr[Fin[P_MID], Fin[P_MID], _T_g],  # noqa: F821
     par_fold_sz: Arr[Fin[P_PAR], Fin[P_PAR], _T_g],  # noqa: F821
     t1_fold: Arr[Fin[P_CH], Fin[P_MID], Fin[P_MID], _T_g],  # noqa: F821
@@ -110,6 +110,10 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
 
     for p in child_ids.dom:
         # Stage 1 (8 -> 4): T_1(+1/4, scale 1/2) on z-pairs q = 0..3
+        # Branchless where(...) over (P_MID, P_MID)-padded ch_fold_* tables
+        # avoids hoisting if/for splits (PoCL 7.x #764) while keeping all
+        # indices strictly affine and coalesced (t1_fold is identically 0
+        # whenever the active triangle index exceeds P_CH - 1).
         for q0 in u1.dom[p]:
             cp = child_ids[p, 0, q0]
             cn = child_ids[p, 1, q0]
@@ -117,30 +121,22 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                 for b0 in u1.dom[p, q0, a0]:
                     u1[p, q0, a0, b0] = reduce_sum(
                         t1_fold[k0, a0, b0]
-                        * (
-                            (
-                                child_valid[p, 0, q0]
-                                * mpole_child[cp, ch_fold_idx[k0, b0]]
-                                + (mid_fold_sz[a0, b0] * ch_fold_sz[k0, b0])
-                                * (
-                                    child_valid[p, 1, q0]
-                                    * mpole_child[cn, ch_fold_idx[k0, b0]]
-                                )
-                            )
-                            if (a0 >= b0 and b0 < P_CH)
-                            else (
-                                (
-                                    child_valid[p, 0, q0]
-                                    * mpole_child[cp, ch_fold_idx[a0, k0]]
-                                    + (mid_fold_sz[a0, b0] * ch_fold_sz[a0, k0])
-                                    * (
-                                        child_valid[p, 1, q0]
-                                        * mpole_child[cn, ch_fold_idx[a0, k0]]
-                                    )
-                                )
-                                if (a0 < b0 and a0 < P_CH)
-                                else 0.0
-                            )
+                        * where(
+                            a0 >= b0,
+                            child_valid[p, 0, q0]
+                            * mpole_child[cp, ch_fold_idx[k0, b0]]
+                            + (mid_fold_sz[a0, b0] * ch_fold_sz[k0, b0])
+                            * (
+                                child_valid[p, 1, q0]
+                                * mpole_child[cn, ch_fold_idx[k0, b0]]
+                            ),
+                            child_valid[p, 0, q0]
+                            * mpole_child[cp, ch_fold_idx[a0, k0]]
+                            + (mid_fold_sz[a0, b0] * ch_fold_sz[a0, k0])
+                            * (
+                                child_valid[p, 1, q0]
+                                * mpole_child[cn, ch_fold_idx[a0, k0]]
+                            ),
                         )
                         for k0 in t1_fold.dom
                     )
@@ -151,9 +147,9 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                 for b1 in w1.dom[p, q1, a1]:
                     w1[p, q1, a1, b1] = reduce_sum(
                         wm_t_c0[k1, a1, b1]
-                        * (u1[p, q1, a1, k1] if a1 >= b1 else u1[p, q1, b1, k1])
+                        * where(a1 >= b1, u1[p, q1, a1, k1], u1[p, q1, b1, k1])
                         + wm_t_c1[k1, a1, b1]
-                        * (u1[p, q1, k1, a1] if a1 >= b1 else u1[p, q1, k1, b1])
+                        * where(a1 >= b1, u1[p, q1, k1, a1], u1[p, q1, k1, b1])
                         for k1 in wm_t_c0.dom
                     )
 
@@ -163,18 +159,14 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                 for b2 in t2.dom[p, sx2, a2]:
                     t2[p, sx2, a2, b2] = reduce_sum(
                         t2_fold[k2, a2, b2]
-                        * (
-                            (
-                                w1[p, sx2, k2, b2]
-                                + (mid_fold_sz[a2, b2] * mid_fold_sz[k2, b2])
-                                * w1[p, sx2 + 2, k2, b2]
-                            )
-                            if a2 >= b2
-                            else (
-                                w1[p, sx2, a2, k2]
-                                + (mid_fold_sz[a2, b2] * mid_fold_sz[a2, k2])
-                                * w1[p, sx2 + 2, a2, k2]
-                            )
+                        * where(
+                            a2 >= b2,
+                            w1[p, sx2, k2, b2]
+                            + (mid_fold_sz[a2, b2] * mid_fold_sz[k2, b2])
+                            * w1[p, sx2 + 2, k2, b2],
+                            w1[p, sx2, a2, k2]
+                            + (mid_fold_sz[a2, b2] * mid_fold_sz[a2, k2])
+                            * w1[p, sx2 + 2, a2, k2],
                         )
                         for k2 in t2_fold.dom
                     )
@@ -185,9 +177,9 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                 for b3 in ux.dom[p, sx3, a3]:
                     ux[p, sx3, a3, b3] = reduce_sum(
                         wm_t_c0[k3, a3, b3]
-                        * (t2[p, sx3, a3, k3] if a3 >= b3 else t2[p, sx3, b3, k3])
+                        * where(a3 >= b3, t2[p, sx3, a3, k3], t2[p, sx3, b3, k3])
                         + wm_t_c1[k3, a3, b3]
-                        * (t2[p, sx3, k3, a3] if a3 >= b3 else t2[p, sx3, k3, b3])
+                        * where(a3 >= b3, t2[p, sx3, k3, a3], t2[p, sx3, k3, b3])
                         for k3 in wm_t_c0.dom
                     )
 
@@ -196,18 +188,14 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
             for b4 in tx.dom[p, a4]:
                 tx[p, a4, b4] = reduce_sum(
                     t3_fold[k4, a4, b4]
-                    * (
-                        (
-                            ux[p, 0, k4, b4]
-                            + (par_fold_sz[a4, b4] * mid_fold_sz[k4, b4])
-                            * ux[p, 1, k4, b4]
-                        )
-                        if a4 >= b4
-                        else (
-                            ux[p, 0, a4, k4]
-                            + (par_fold_sz[a4, b4] * mid_fold_sz[a4, k4])
-                            * ux[p, 1, a4, k4]
-                        )
+                    * where(
+                        a4 >= b4,
+                        ux[p, 0, k4, b4]
+                        + (par_fold_sz[a4, b4] * mid_fold_sz[k4, b4])
+                        * ux[p, 1, k4, b4],
+                        ux[p, 0, a4, k4]
+                        + (par_fold_sz[a4, b4] * mid_fold_sz[a4, k4])
+                        * ux[p, 1, a4, k4],
                     )
                     for k4 in t3_fold.dom
                 )
@@ -218,9 +206,9 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
             for b5 in par_fold_idx.dom[a5]:
                 mpole_parent[dp, par_fold_idx[a5, b5]] += reduce_sum(
                     wp_t_c0[k5, a5, b5]
-                    * (tx[p, a5, k5] if a5 >= b5 else tx[p, b5, k5])
+                    * where(a5 >= b5, tx[p, a5, k5], tx[p, b5, k5])
                     + wp_t_c1[k5, a5, b5]
-                    * (tx[p, k5, a5] if a5 >= b5 else tx[p, k5, b5])
+                    * where(a5 >= b5, tx[p, k5, a5], tx[p, k5, b5])
                     for k5 in wp_t_c0.dom
                 )
 
@@ -597,6 +585,8 @@ class _RSRGPUDeviceTables:
     work_dtype: np.dtype[Any]
     ch_fold_idx: cla.Array
     ch_fold_sz: cla.Array
+    ch_fold_idx_m2m: cla.Array
+    ch_fold_sz_m2m: cla.Array
     mid_fold_sz: cla.Array
     par_fold_idx: cla.Array
     par_fold_idx_t: cla.Array
@@ -733,13 +723,26 @@ def build_rsr_cyclic_gpu_device_tables(
         wp_t_c0_d, wp_t_c1_d = _up(wp_t_c0), _up(wp_t_c1)
         t3_m_d, t3_l_d = _up(t3_m), _up(t3_l)
 
+    ch_idx_d = _up(ch_idx)
+    ch_sz_d = _up(ch_sz)
+    if p_mid == p_ch:
+        ch_idx_m2m_d, ch_sz_m2m_d = ch_idx_d, ch_sz_d
+    else:
+        ch_idx_pad = np.zeros((p_mid + 1, p_mid + 1), dtype=np.int32)
+        ch_sz_pad = np.zeros((p_mid + 1, p_mid + 1), dtype=dt)
+        ch_idx_pad[: p_ch + 1, : p_ch + 1] = ch_idx
+        ch_sz_pad[: p_ch + 1, : p_ch + 1] = ch_sz
+        ch_idx_m2m_d, ch_sz_m2m_d = _up(ch_idx_pad), _up(ch_sz_pad)
+
     return _RSRGPUDeviceTables(
         order_ch=p_ch,
         order_mid=p_mid,
         order_par=p_par,
         work_dtype=dt,
-        ch_fold_idx=_up(ch_idx),
-        ch_fold_sz=_up(ch_sz),
+        ch_fold_idx=ch_idx_d,
+        ch_fold_sz=ch_sz_d,
+        ch_fold_idx_m2m=ch_idx_m2m_d,
+        ch_fold_sz_m2m=ch_sz_m2m_d,
         mid_fold_sz=_up(mid_sz),
         par_fold_idx=_up(par_idx),
         par_fold_idx_t=_up(par_idx.T),
@@ -838,8 +841,8 @@ def run_rsr_cyclic_m2m_opencl(
         mpole_child=mp_child,
         child_ids=c_ids_3d,
         child_valid=c_val_3d,
-        ch_fold_idx=tb.ch_fold_idx,
-        ch_fold_sz=tb.ch_fold_sz,
+        ch_fold_idx=tb.ch_fold_idx_m2m,
+        ch_fold_sz=tb.ch_fold_sz_m2m,
         mid_fold_sz=tb.mid_fold_sz,
         par_fold_sz=tb.par_fold_sz,
         t1_fold=tb.t1_fold,
