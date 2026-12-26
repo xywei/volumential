@@ -148,17 +148,18 @@ static inline __m256d fast_inv_sqrt_pd(__m256d r2) {
 
 /* Full 53-bit FP64 exp(x) for x <= 0 using Cody-Waite range reduction
  * and degree-13 Taylor polynomial on |f| <= ln(2)/2 (< 0.5 ULP).
- * Preserves IEEE-754 subnormal values for x < -708 via scalar exp() fallback. */
+ * Preserves IEEE-754 subnormal values for x < -708 via scalar exp() fallback,
+ * and maps NaN lanes (e.g. inf * 0 when r^2 overflows) cleanly to 0.0. */
 static inline __m256d fast_exp_nonpos_pd(__m256d x) {
     const __m256d min_x = _mm256_set1_pd(-708.0);
     const __m256d in_normal = _mm256_cmp_pd(x, min_x, _CMP_GE_OQ);
     if (_mm256_movemask_pd(in_normal) != 0xF) {
         double lanes[4];
         _mm256_storeu_pd(lanes, x);
-        lanes[0] = exp(lanes[0]);
-        lanes[1] = exp(lanes[1]);
-        lanes[2] = exp(lanes[2]);
-        lanes[3] = exp(lanes[3]);
+        lanes[0] = (lanes[0] <= 0.0) ? exp(lanes[0]) : 0.0;
+        lanes[1] = (lanes[1] <= 0.0) ? exp(lanes[1]) : 0.0;
+        lanes[2] = (lanes[2] <= 0.0) ? exp(lanes[2]) : 0.0;
+        lanes[3] = (lanes[3] <= 0.0) ? exp(lanes[3]) : 0.0;
         return _mm256_loadu_pd(lanes);
     }
 
@@ -3163,9 +3164,7 @@ class FastNativePointFMM:
                     )
                     q_scale = q_max if need_q_scale else 1.0
                     q_for_p2m = (
-                        np.ascontiguousarray(
-                            q_soa * (1.0 / q_scale), dtype=np.float64
-                        )
+                        np.ascontiguousarray(q_soa / q_scale, dtype=np.float64)
                         if need_q_scale
                         else q_soa
                     )
@@ -3210,7 +3209,7 @@ class FastNativePointFMM:
                             )
                         if mp_max > 0.0:
                             mp_scale = mp_max
-                            leaf_mpoles_f64 *= 1.0 / mp_scale
+                            leaf_mpoles_f64 /= mp_scale
 
                     leaf_locals, t_m2m, t_m2l, t_l2l = (
                         self._hierarchy.run_m2m_m2l_l2l(leaf_mpoles_f64)
@@ -3247,9 +3246,12 @@ class FastNativePointFMM:
                             "fast_l2p_schmidt_3d failed to allocate scratch memory"
                         )
                     t_l2p = time.perf_counter() - t0
-                    total_far_scale = self._far_scale * q_scale * mp_scale
-                    if total_far_scale != 1.0:
-                        u_far *= total_far_scale
+                    if mp_scale != 1.0:
+                        u_far *= mp_scale
+                    if q_scale != 1.0:
+                        u_far *= q_scale
+                    if self._far_scale != 1.0:
+                        u_far *= self._far_scale
 
             t_reorder1 = time.perf_counter()
             u_soa = u_near + u_far if u_far is not None else u_near
@@ -3992,7 +3994,7 @@ class FastNativeVolumeFMM:
                     f_scale = f_max if need_f_scale else 1.0
                     if need_f_scale:
                         f_boxes_w = np.ascontiguousarray(
-                            f_boxes * (1.0 / f_scale), dtype=w_dt
+                            f_boxes / f_scale, dtype=w_dt
                         )
                     elif w_dt != np.dtype(np.float64):
                         f_boxes_w = np.ascontiguousarray(f_boxes, dtype=w_dt)
@@ -4012,10 +4014,14 @@ class FastNativeVolumeFMM:
                     t0 = time.perf_counter()
                     u_far_2d = leaf_locals @ self._l2p_mat_t
                     t_l2p = time.perf_counter() - t0
-                    u_far = (
-                        np.asarray(u_far_2d, dtype=np.float64)
-                        * (f_scale * self._box_vol)
-                    ).reshape(self.nb, self.nb, self.nb, self.n_q)
+                    u_far_f64 = np.asarray(u_far_2d, dtype=np.float64)
+                    if self._box_vol != 1.0:
+                        u_far_f64 *= self._box_vol
+                    if f_scale != 1.0:
+                        u_far_f64 *= f_scale
+                    u_far = u_far_f64.reshape(
+                        self.nb, self.nb, self.nb, self.n_q
+                    )
 
             if u_near is not None and u_far is not None:
                 u_out = u_near + u_far

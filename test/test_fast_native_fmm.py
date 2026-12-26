@@ -343,6 +343,43 @@ def test_fast_native_point_fmm_subnormal_yukawa_and_extreme_scales() -> None:
     assert np.all(np.isfinite(u_vol_ext))
     assert _rel_linf(u_vol_ext, u_exact * 1.0e40) < 2e-2
 
+    # 4. Overflowing squared distance (r^2 = inf) in AVX2 Yukawa near-field -> 0.0
+    pts_far = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0e155, 0.0, 0.0],
+            [1.0e155, 0.0, 0.0],
+            [1.0e155, 0.0, 0.0],
+            [1.0e155, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    q_far = np.ones(5, dtype=np.float64)
+    u_far_yuk = FastNativePointFMM(
+        pts_far, kernel="yukawa", kappa=1.0, level=0
+    ).evaluate(q_far)
+    assert np.all(np.isfinite(u_far_yuk))
+    assert u_far_yuk[0] == 0.0
+
+    # 5. Subnormal FP64 charge scale (1e-310) & single-point 1e308 raw scale
+    pts_two = np.array([[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]], dtype=np.float64)
+    q_tiny = np.array([1.0e-310, 0.0], dtype=np.float64)
+    u_tiny = FastNativePointFMM(
+        pts_two, kernel="laplace", tol=1e-6, level=2, precision="fp64"
+    ).evaluate(q_tiny)
+    assert np.all(np.isfinite(u_tiny))
+    assert u_tiny[1] > 0.0
+
+    u_single = FastNativePointFMM(
+        np.zeros((1, 3), dtype=np.float64),
+        kernel="laplace",
+        normalization="raw",
+        level=2,
+        precision="fp64",
+    ).evaluate(np.array([1.0e308], dtype=np.float64))
+    assert np.all(np.isfinite(u_single))
+    assert u_single[0] == 0.0
+
 
 def test_fast_native_points_layout_3x3_disambiguation() -> None:
     """Verify explicit points_layout disambiguates (3, 3) point arrays."""
