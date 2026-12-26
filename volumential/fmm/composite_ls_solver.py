@@ -1946,6 +1946,21 @@ def _build_ball_3d_radial_green_matrix(
     return g_mat
 
 
+def _ball_3d_polar_lift_counts(l_bdy: int) -> tuple[int, int, int]:
+    """Return ``(n_gamma_near, n_gamma_bdy, n_alpha)`` for polar-aligned 3D lifting.
+
+    Because the quadratic polar grading ``t = u^2`` maps
+    ``cos(gamma) = 1 - 2 u^4``, a degree-``l`` spherical harmonic has
+    polynomial degree ``4 l`` in ``u``; scaling ``n_gamma >= 2 l + margin``
+    preserves near-machine accuracy across all supported spherical-harmonic
+    orders.
+    """
+    n_gamma_near = max(22, 2 * l_bdy + 10)
+    n_gamma_bdy = max(20, 2 * l_bdy + 8)
+    n_alpha = max(22, 2 * l_bdy + 2)
+    return n_gamma_near, n_gamma_bdy, n_alpha
+
+
 def solve_ball_3d_composite_ls(
     coeff: QuadraticCoeff,
     rhs_fn: Callable[[np.ndarray], np.ndarray],
@@ -2065,12 +2080,12 @@ def solve_ball_3d_composite_ls(
             dtn_eig[m_idx] = k * jl_p / jl_k
             radial_layer_modes[:, m_idx] = spherical_jn(ell_i, k * r_nodes) / jl_k
 
-    # Fast polar-aligned 3D Green lift for near-boundary targets (|x| > 0.52)
-    n_alpha_lift = max(22, 2 * l_bdy + 2)
+    # Fast polar-aligned 3D Green lift for near-boundary targets (|x| > 0.52).
+    n_gamma_near, n_gamma_bdy, n_alpha_lift = _ball_3d_polar_lift_counts(l_bdy)
 
     def _build_polar_aligned_lift_matrix(
         x_targets: np.ndarray,
-        n_gamma: int = 20,
+        n_gamma: int = n_gamma_bdy,
         n_alpha: int = n_alpha_lift,
     ) -> np.ndarray:
         # Quadratic grading t = u^2 clusters nodes around the north pole
@@ -2169,10 +2184,10 @@ def solve_ball_3d_composite_ls(
             )
         if np.any(near_mask):
             lift_vol_mat[near_mask, :] = _build_polar_aligned_lift_matrix(
-                pts_vol[near_mask], n_gamma=22, n_alpha=n_alpha_lift
+                pts_vol[near_mask], n_gamma=n_gamma_near, n_alpha=n_alpha_lift
             )
         lift_bdy_pts = _build_polar_aligned_lift_matrix(
-            x_c_s2, n_gamma=20, n_alpha=n_alpha_lift
+            x_c_s2, n_gamma=n_gamma_bdy, n_alpha=n_alpha_lift
         )
         lift_bdy_mode_mat = _complex_matmul_fast(c_s2_to_modes, lift_bdy_pts)
 

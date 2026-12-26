@@ -23,6 +23,10 @@ import pytest
 from volumential.fmm.composite_ls_solver import (
     ExactLShapeSingularSolution,
     QuadraticCoeff,
+    _ball_3d_polar_lift_counts,
+    _eval_3d_almansi_green_lift,
+    _get_gl,
+    _real_spherical_harmonics_basis,
     build_lshape_rcip_boundary,
     compare_lshape_naive_vs_composite,
     evaluate_collar_potential_2d,
@@ -167,6 +171,62 @@ def test_3d_closed_gmres_laplace_and_helmholtz_and_cube_lifting() -> None:
     assert res_h.max_err_interior < 1e-10
     assert res_h.gmres_residual < 1e-11
     assert res_h.gmres_iters <= 30
+
+    # Higher-order l_bdy=12 and l_bdy=20 regression check for scaled polar
+    # gamma quadrature against a 160-node reference at |x| = 0.9 and |x| = 1.0
+    for l_hi in (12, 20):
+        n_gamma_near, n_gamma_bdy, n_alpha_hi = _ball_3d_polar_lift_counts(l_hi)
+
+        def _eval_polar_lift_single(
+            xt: np.ndarray,
+            n_g: int,
+            *,
+            l_deg: int = l_hi,
+            n_a: int = n_alpha_hi,
+        ) -> np.ndarray:
+            xi_u, wi_u = _get_gl(n_g)
+            u_q = 0.5 * (xi_u + 1.0)
+            t_q = u_q * u_q
+            w_t = 2.0 * u_q * (0.5 * wi_u)
+            cos_g = 1.0 - 2.0 * (t_q * t_q)
+            sin_g = 2.0 * t_q * np.sqrt(np.maximum(1.0 - t_q * t_q, 0.0))
+            alpha = np.linspace(0.0, 2.0 * np.pi, n_a, endpoint=False)
+            w_pol = np.outer(
+                4.0 * t_q * w_t, np.full(n_a, 2.0 * np.pi / n_a)
+            ).ravel()
+            cg_g, al_g = np.meshgrid(cos_g, alpha, indexing="ij")
+            sg_g, _ = np.meshgrid(sin_g, alpha, indexing="ij")
+            e3 = xt / float(np.linalg.norm(xt))
+            ref_v = np.array([1.0, 0.0, 0.0])
+            e1 = np.cross(e3, ref_v)
+            e1 /= np.linalg.norm(e1)
+            e2 = np.cross(e3, e1)
+            y_pts = (
+                cg_g.ravel()[:, None] * e3[None, :]
+                + (sg_g.ravel() * np.cos(al_g.ravel()))[:, None] * e1[None, :]
+                + (sg_g.ravel() * np.sin(al_g.ravel()))[:, None] * e2[None, :]
+            )
+            th_y = np.arccos(np.clip(y_pts[:, 2], -1.0, 1.0))
+            ph_y = np.mod(np.arctan2(y_pts[:, 1], y_pts[:, 0]), 2.0 * np.pi)
+            y_b, ell_b = _real_spherical_harmonics_basis(th_y, ph_y, l_deg)
+            return _eval_3d_almansi_green_lift(
+                xt[None, :],
+                y_pts,
+                y_pts,
+                w_pol,
+                y_b,
+                y_b * ell_b[None, :],
+                coeff,
+                wavenumber=0.0,
+            )[0]
+
+        base_dir = np.array([0.5, -0.4, 0.77])
+        base_dir /= np.linalg.norm(base_dir)
+        for r_val, n_g in ((0.9, n_gamma_near), (1.0, n_gamma_bdy)):
+            xt_r = r_val * base_dir
+            got = _eval_polar_lift_single(xt_r, n_g)
+            ref = _eval_polar_lift_single(xt_r, 160)
+            assert float(np.linalg.norm(got - ref) / np.linalg.norm(ref)) < 1e-10
 
     # 3D Cube 6-face Almansi Green lifting with zero volume boxes
     cube_res = verify_cube_3d_almansi_green_lift(
