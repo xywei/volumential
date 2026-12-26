@@ -2988,9 +2988,9 @@ class FastNativePointFMM:
             return np.empty(0, dtype=np.float64)
 
         t_total0 = time.perf_counter()
-        t_reord0 = time.perf_counter()
+        t_reorder0 = time.perf_counter()
         q_soa = np.ascontiguousarray(q_in[self._perm], dtype=np.float64)
-        t_reord = time.perf_counter() - t_reord0
+        t_reorder = time.perf_counter() - t_reorder0
 
         u_near = np.zeros(self.n_points, dtype=np.float64)
         t_near = 0.0
@@ -3092,10 +3092,10 @@ class FastNativePointFMM:
             if self._far_scale != 1.0:
                 u_far *= self._far_scale
 
-        t_reord1 = time.perf_counter()
+        t_reorder1 = time.perf_counter()
         u_soa = u_near + u_far if u_far is not None else u_near
         u_out = np.ascontiguousarray(u_soa[self._inv_perm], dtype=np.float64)
-        t_reord += time.perf_counter() - t_reord1
+        t_reorder += time.perf_counter() - t_reorder1
 
         t_far = t_p2m + t_m2m + t_m2l + t_l2l + t_l2p
         t_total = time.perf_counter() - t_total0
@@ -3108,7 +3108,7 @@ class FastNativePointFMM:
             m2l_s=t_m2l,
             l2l_s=t_l2l,
             l2p_s=t_l2p,
-            reorder_s=t_reord,
+            reorder_s=t_reorder,
             total_s=t_total,
         )
         self.last_timing = timing
