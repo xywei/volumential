@@ -1280,7 +1280,6 @@ def polynomial_particular_solution(
     c_arr = _ensure_real_values(coeffs, "polynomial_particular_solution")
     if c_arr.ndim != 3 or len(set(c_arr.shape)) != 1:
         raise ValueError("coeffs must be a cubic 3D array of shape (q+1, q+1, q+1)")
-    q = c_arr.shape[0] - 1
     a = 0.5 * float(box_width)
     a2 = a * a
     ctr = (
@@ -1320,22 +1319,32 @@ def polynomial_particular_solution(
     # Decide between exact finite Neumann series (large k*a) and Almansi
     # Laplace-dominant series (small/moderate k*a) to prevent cancellation.
     kt = abs(param) * a
-    # Neumann growth factor scales like (q*(q-1)/kt^2)^(q//2); switch once
-    # kt >= max(2.5, 0.85 * q) so Neumann terms stay O(1) with 0 cancellation.
+    nz_idx = np.nonzero(c_arr)
+    eff_deg = (
+        int(np.max(nz_idx[0] + nz_idx[1] + nz_idx[2]))
+        if len(nz_idx[0]) > 0
+        else 0
+    )
+    # Neumann growth factor scales like (d*(d-1)/kt^2)^(d//2); switch once
+    # kt >= max(2.5, 0.85 * eff_deg) so Neumann terms stay O(1) with 0 cancellation.
     use_neumann = (mode == "neumann") or (
-        mode == "auto" and kt >= max(2.5, 0.85 * float(q))
+        mode == "auto" and kt >= max(2.5, 0.85 * float(eff_deg))
     )
 
     if use_neumann:
         # (Delta_s - lam_scaled) u = a^2 f
         # => u = -a^2/lam_scaled * sum (Delta_s/lam_scaled)^j f
+        # Iterate through eff_deg // 2 + 1 (covering full tensor degree up to 3*q)
+        # until Delta^j f vanishes identically.
         u_mono = np.zeros_like(c_arr, dtype=np.float64)
         cur = (a2 * c_arr).copy()
         inv_lam = 1.0 / lam_scaled
         scale = -inv_lam
-        for _ in range(q // 2 + 1):
+        for _ in range(eff_deg // 2 + 1):
             u_mono += scale * cur
             cur = _laplacian_monomial(cur)
+            if not np.any(cur):
+                break
             scale *= inv_lam
         return ParticularSolution(
             kernel=kern,
@@ -3524,39 +3533,48 @@ def _classify_grid_boxes(
     cx, cy, cz = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
     centers = np.stack([cx.ravel(), cy.ravel(), cz.ravel()], axis=1)
 
-    # Two-stage coarse-to-fine box classification:
-    # Stage 1 evaluates the 8 box corners (8x cheaper than 4x4x4) with a
-    # conservative 2*half_diag margin; Stage 2 refines all remaining boxes with
-    # the full 4x4x4 probe grid (never relies on single-center gradient).
-    half_diag = 0.5 * math.sqrt(3.0) * box_width
-    c_1d = np.array([-0.5 * box_width, 0.5 * box_width], dtype=np.float64)
-    cx8, cy8, cz8 = np.meshgrid(c_1d, c_1d, c_1d, indexing="ij")
-    probe8 = np.stack([cx8.ravel(), cy8.ravel(), cz8.ravel()], axis=1)
+    # Evaluate domain.phi on a 4x4x4 probe grid for every box overlapping the
+    # declared domain bounding box [bbox_min, bbox_max]; boxes strictly outside
+    # the domain bounding box are guaranteed exterior by SmoothDomain3D's contract.
+    # Never finalize classification from corner gradients alone (non-distance
+    # level sets such as tanh(c * phi) can have tiny gradients at corners).
+    half_w = 0.5 * box_width
+    in_bbox = np.all(
+        (centers + half_w >= b_lo[None, :]) & (centers - half_w <= b_hi[None, :]),
+        axis=1,
+    )
+    cand_idx = np.nonzero(in_bbox)[0]
 
-    p8 = (centers[:, None, :] + probe8[None, :, :]).reshape(-1, 3)
-    v8 = domain.phi(p8).reshape(len(centers), -1)
-    g8 = np.linalg.norm(domain.grad_phi(p8), axis=1).reshape(len(centers), -1)
-    margin8 = 2.0 * np.max(g8, axis=1) * half_diag
+    is_interior = np.zeros(len(centers), dtype=bool)
+    is_exterior = ~in_bbox
 
-    is_interior = np.max(v8, axis=1) < -margin8
-    is_exterior = np.min(v8, axis=1) > margin8
-    ambig_idx = np.nonzero(~(is_interior | is_exterior))[0]
-
-    if len(ambig_idx) > 0:
-        s_1d = np.linspace(-0.5 * box_width, 0.5 * box_width, 4)
+    if len(cand_idx) > 0:
+        half_diag = 0.5 * math.sqrt(3.0) * box_width
+        max_node_dist = half_diag / 3.0
+        s_1d = np.linspace(-half_w, half_w, 4)
         sx, sy, sz = np.meshgrid(s_1d, s_1d, s_1d, indexing="ij")
         probe = np.stack([sx.ravel(), sy.ravel(), sz.ravel()], axis=1)
-        max_node_dist = half_diag / 3.0
 
-        amb_centers = centers[ambig_idx]
-        p_all = (amb_centers[:, None, :] + probe[None, :, :]).reshape(-1, 3)
-        v_all = domain.phi(p_all).reshape(len(amb_centers), -1)
-        g_all = np.linalg.norm(domain.grad_phi(p_all), axis=1).reshape(
-            len(amb_centers), -1
-        )
-        margin = 0.75 * np.max(g_all, axis=1) * max_node_dist
-        is_interior[ambig_idx] = np.max(v_all, axis=1) < -margin
-        is_exterior[ambig_idx] = np.min(v_all, axis=1) > margin
+        cand_centers = centers[cand_idx]
+        p_all = (cand_centers[:, None, :] + probe[None, :, :]).reshape(-1, 3)
+        v_all = domain.phi(p_all).reshape(len(cand_centers), -1)
+        vmax = np.max(v_all, axis=1)
+        vmin = np.min(v_all, axis=1)
+
+        # Boxes whose 4x4x4 probe already changes sign are immediately cut;
+        # only evaluate grad_phi on same-sign boxes to check boundary margin.
+        same_sign = (vmax < 0.0) | (vmin > 0.0)
+        ss_local = np.nonzero(same_sign)[0]
+        if len(ss_local) > 0:
+            ss_centers = cand_centers[ss_local]
+            p_ss = (ss_centers[:, None, :] + probe[None, :, :]).reshape(-1, 3)
+            g_ss = np.linalg.norm(domain.grad_phi(p_ss), axis=1).reshape(
+                len(ss_centers), -1
+            )
+            margin = 0.75 * np.max(g_ss, axis=1) * max_node_dist
+            ss_global = cand_idx[ss_local]
+            is_interior[ss_global] = vmax[ss_local] < -margin
+            is_exterior[ss_global] = vmin[ss_local] > margin
 
     is_cut = ~(is_interior | is_exterior)
 

@@ -13,6 +13,7 @@ from scipy.special import erfc
 
 from volumential.fmm.cutcell_particular_cap import (
     SmoothDomain3D,
+    _classify_grid_boxes,
     _cut_cell_volume_quadrature,
     _eval_green_and_normal_deriv,
     _eval_monomial_3d,
@@ -859,6 +860,32 @@ def test_real_source_contract_scaled_levelset_and_large_yukawa_bie() -> None:
     )
     assert abs(u_mod[0] - 2.0 / math.sinh(2.0)) < 1e-13
     assert abs(u_mod[1] - math.sinh(1.0) / (0.5 * math.sinh(2.0))) < 1e-13
+
+    # 4. Neumann series covers full tensor degree 3*q (e.g. c[2,2,2] = 1)
+    c_corner = np.zeros((3, 3, 3), dtype=np.float64)
+    c_corner[2, 2, 2] = 1.0
+    ps_neu = polynomial_particular_solution(
+        c_corner, "yukawa", 3.0, box_width=2.0, mode="neumann"
+    )
+    pts_c = np.array([[1.0, 1.0, 1.0], [0.5, -0.7, 0.4]], dtype=np.float64)
+    f_c = _eval_monomial_3d(c_corner, pts_c)
+    assert float(np.max(np.abs(ps_neu.eval_pde_operator(pts_c) - f_c))) < 1e-13
+
+    # 5. Box classification retains steep tanh level set at n_per_axis=1
+    tanh_ball = SmoothDomain3D(
+        name="tanh_ball",
+        phi=lambda p: np.tanh(10.0 * (np.sum(p * p, axis=1) - 1.0)),
+        grad_phi=lambda p: (
+            20.0
+            / np.cosh(np.clip(10.0 * (np.sum(p * p, axis=1) - 1.0), -50.0, 50.0))
+            ** 2
+        )[:, None]
+        * p,
+        bbox_min=np.array([-1.0, -1.0, -1.0], dtype=np.float64),
+        bbox_max=np.array([1.0, 1.0, 1.0], dtype=np.float64),
+    )
+    _, _, is_int, is_cut = _classify_grid_boxes(tanh_ball, n_per_axis=1)
+    assert bool(np.any(is_cut) or np.any(is_int))
 
 
 # }}}
