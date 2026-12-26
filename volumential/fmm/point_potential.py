@@ -162,12 +162,16 @@ def potential_at_points(
 
     # everything below is in units of the box size, with corners at integers
     x = (x - boxes.origin) / boxes.h
-    home = np.floor(x).astype(np.int64)
+    # A point beyond the rings of every box is far from all of them. Its cell is
+    # moved next to the mesh, since the true one may not fit an integer.
+    margin = _RINGS + 1
+    home = np.clip(np.floor(x), cell.min(0) - margin, cell.max(0) + margin)
+    home = home.astype(np.int64)
     layers = [np.unique(c) for c in cell.T]
 
     def _key(c: np.ndarray) -> np.ndarray:
-        # Numbers of the layers of boxes, so far points and gaps cannot overflow
-        # it. Only boxes have a key of their own; matches are compared below.
+        # Numbers of the layers of boxes, so gaps in the mesh cannot overflow it.
+        # Only boxes have a key of their own; matches are compared below.
         i, j, k = (np.searchsorted(u, c[..., a]) for a, u in enumerate(layers))
         return (i * (len(layers[1]) + 1) + j) * (len(layers[2]) + 1) + k
 
@@ -213,21 +217,22 @@ def potential_at_points(
 
     nodes_in_unit, weight = _rule(X, W)
     charge = f * weight
-    middle = cell.mean(0)
 
     def far(block: slice) -> np.ndarray:
         """Sums over the nodes of the boxes beyond the rings, for some points."""
         value = np.zeros(len(x[block]))
+        near = home[block][:, None]
         for a in range(0, len(f), _BOXES):
             some = slice(a, a + _BOXES)
-            s = ((cell[some] - middle)[:, None] + nodes_in_unit).reshape(-1, 3)
-            inverse = _inverse_distance(x[block] - middle, s)
+            # in the coordinates of each box, where no large squares cancel
+            local = (x[block][:, None] - cell[some]).reshape(-1, 3)
+            inverse = _inverse_distance(local, nodes_in_unit)
             part = np.einsum(
                 "ijk,jk->ij",
                 inverse.reshape(len(value), -1, NODES_PER_BOX),
                 charge[some],
             )
-            beyond = np.abs(cell[some] - home[block][:, None]).max(2) > _RINGS
+            beyond = np.abs(cell[some] - near).max(2) > _RINGS
             value += np.where(beyond, part, 0.0).sum(1)
         return value
 

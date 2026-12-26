@@ -131,6 +131,29 @@ def test_one_box_and_boxes_far_apart():
     np.testing.assert_allclose(u, exact + far, rtol=1e-12)
 
 
+def test_a_box_far_away_does_not_spoil_the_sum_over_another():
+    # both boxes are beyond the rings of the point and use their nodes
+    distance = 1e6
+    x = np.array([[-4.0, 0.5, 0.5]])
+    alone = potential_at_points(BOX_NODES, np.ones(512), x)
+    np.testing.assert_allclose(alone, 1 / (4 * math.pi * 4.5), rtol=1e-3)
+    nodes = np.concatenate([BOX_NODES, BOX_NODES + distance])
+    both = potential_at_points(nodes, np.ones(1024), x)
+    far = 1 / (4 * math.pi * np.linalg.norm(distance + 0.5 - x))
+    np.testing.assert_allclose(both, alone + far, rtol=1e-12)
+
+
+@pytest.mark.parametrize("place", [[1e20, 1e20, 1e20], [0.5, -1e25, 0.5]])
+def test_a_point_whose_cell_does_not_fit_an_integer(place):
+    x = np.array([[0.5, 0.5, 0.5], place])
+    u = potential_at_points(BOX_NODES, np.ones(512), x)
+    np.testing.assert_allclose(
+        u[1], 1 / (4 * math.pi * np.linalg.norm(place)), rtol=1e-12
+    )
+    alone = potential_at_points(BOX_NODES, np.ones(512), x[:1])
+    np.testing.assert_allclose(u[:1], alone, rtol=1e-13)
+
+
 def test_a_far_point_does_not_change_the_others(patchwork):
     _, nodes, h, origin, density = patchwork
     near = origin + h * np.array([[0.2, 0.2, 0.2]])
