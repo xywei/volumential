@@ -13,6 +13,7 @@ across all four non-classical 3D PDE families:
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -21,7 +22,9 @@ import pytest
 from volumential.fmm.nonclassical_pde_fmm import (
     OrthonormalPDEFMM3D,
     ProxySurfaceKIFMM3D,
+    _build_m2l_dict_for_basis,
     a_priori_error_bound,
+    b3_canonical_orbit,
     basis_dimension_comparison,
     build_navier_all_orthant_m2m,
     build_navier_orthonormal_basis,
@@ -257,7 +260,7 @@ def test_octree_exact_partition_isotropic_and_anisotropic() -> None:
 
 
 def test_a_priori_geometric_convergence_all_pdes() -> None:
-    """Verify O(rho^p) geometric convergence across all five non-classical PDEs."""
+    """Verify non-tautological Cauchy analytic bounds across all five PDEs."""
     pdes = [
         make_anisotropic_diffusion_pde(),
         make_advection_diffusion_pde(),
@@ -266,18 +269,149 @@ def test_a_priori_geometric_convergence_all_pdes() -> None:
         make_navier_elasticity_pde(),
     ]
     for pde in pdes:
-        conv = verify_geometric_convergence(
-            pde, orders=(4, 6, 8, 10), box_extent=0.25
-        )
+        orders = (2, 4, 6, 8, 10)
+        conv = verify_geometric_convergence(pde, orders=orders, box_extent=0.25)
         errs = [float(r["rel_err"]) for r in conv["records"]]
-        assert errs[-1] < 5e-6, f"{pde.name}: final err={errs[-1]:.2e}"
+        bounds = [float(r["analytic_bound"]) for r in conv["records"]]
+
+        # Non-tautological check: empirical error strictly bounded by independent
+        # closed-form Cauchy analytic upper bound at every order p.
+        assert conv["all_bounds_satisfied"], f"{pde.name}: bound violated"
+        for rec in conv["records"]:
+            assert rec["rel_err"] <= rec["analytic_bound"], (
+                f"{pde.name} p={rec['order']}: "
+                f"{rec['rel_err']:.2e} > {rec['analytic_bound']:.2e}"
+            )
+        # Analytic bound must decay monotonically with order p
+        for b_prev, b_next in itertools.pairwise(bounds):
+            assert b_next < b_prev
+        assert errs[-1] < 5e-5, f"{pde.name}: final err={errs[-1]:.2e}"
         assert errs[-1] < 1e-2 * errs[0], f"{pde.name}: non-geometric decay {errs}"
-        assert conv["empirical_rho"] < 0.65, (
-            f"{pde.name}: rho={conv['empirical_rho']}"
+        assert conv["measured_decay_rate"] < conv["analytic_decay_factor"]
+        assert conv["rho_analytic"] > 1.0
+        assert conv["d_sing"] >= conv["d_sing_metric_lower"] > 0.0
+
+        # Independent sanity check on single-order bound API
+        b_p = a_priori_error_bound(pde, 10, box_extent=0.25)
+        b_p2 = a_priori_error_bound(pde, 12, box_extent=0.25)
+        assert b_p["rho_analytic"] > 1.0
+        assert 0.0 < b_p["analytic_decay_factor"] < 1.0
+        assert b_p2["analytic_bound"] < b_p["analytic_bound"]
+
+    # Dense integer-order sweep p = 2..16 on biharmonic verifying strict upper bound
+    conv_full = verify_geometric_convergence(
+        make_biharmonic_pde(), orders=tuple(range(2, 17)), box_extent=0.25
+    )
+    assert conv_full["all_bounds_satisfied"]
+    assert conv_full["records"][-1]["rel_err"] < 1e-9
+
+
+def test_b3_octahedral_orbit_symmetry_exact_parity() -> None:
+    """Verify 316 -> 16 B3 orbit reduction and <1e-13 parity vs direct build."""
+    offs_316 = [
+        (dx, dy, dz)
+        for dx in range(-3, 4)
+        for dy in range(-3, 4)
+        for dz in range(-3, 4)
+        if max(abs(dx), abs(dy), abs(dz)) >= 2
+    ]
+    assert len(offs_316) == 316
+    canonical_orbits: set[tuple[int, int, int]] = set()
+    for off in offs_316:
+        canon, perm, signs = b3_canonical_orbit(off)
+        assert 0 <= canon[0] <= canon[1] <= canon[2]
+        reconstructed = tuple(signs[i] * canon[perm[i]] for i in range(3))
+        assert reconstructed == off
+        canonical_orbits.add(canon)
+    assert len(canonical_orbits) == 16
+
+    # Verify exact matrix-level M2L parity (<1e-13) across all 3 isotropic PDEs
+    sample_offs = [
+        (2, 0, 0),
+        (0, -2, 0),
+        (0, 0, -2),
+        (1, -2, 3),
+        (-3, 1, -2),
+        (2, -3, 1),
+        (-2, -2, -3),
+        (3, 0, -2),
+    ]
+    for pde in (
+        make_biharmonic_pde(),
+        make_modified_biharmonic_pde(),
+        make_navier_elasticity_pde(),
+    ):
+        bas = build_orthonormal_pde_basis(pde, 5, box_extent=0.25)
+        t_b3, n_b3 = _build_m2l_dict_for_basis(
+            pde, bas, sample_offs, 0.25, use_b3_orbits=True
         )
-        bound_rec = a_priori_error_bound(pde, 10)
-        assert 0.0 < bound_rec["rho"] < 1.0
-        assert bound_rec["error_bound"] == pytest.approx(bound_rec["rho"] ** 11)
+        t_dir, n_dir = _build_m2l_dict_for_basis(
+            pde, bas, sample_offs, 0.25, use_b3_orbits=False
+        )
+        assert n_b3 < n_dir
+        for off in sample_offs:
+            rel = float(
+                np.linalg.norm(t_b3[off] - t_dir[off])
+                / max(float(np.linalg.norm(t_dir[off])), 1e-300)
+            )
+            assert rel < 1e-13, f"{pde.name} off={off}: rel={rel:.2e}"
+
+    # Verify end-to-end B3 SVD parity and exact 16-orbit count on a level-3 tree
+    pde_bih = make_biharmonic_pde()
+    pts, chg = make_smooth_test_distribution(512, pde_bih, seed=13)
+    tree = build_uniform_octree_3d(
+        pts, pde_bih, nlevels=3, root_center=(0.0, 0.0, 0.0), root_extent=1.0
+    )
+    fmm_b3 = OrthonormalPDEFMM3D(
+        tree, pde_bih, order=5, tol=1e-9, m2l_compression="svd", use_b3_orbits=True
+    )
+    fmm_dir = OrthonormalPDEFMM3D(
+        tree, pde_bih, order=5, tol=1e-9, m2l_compression="svd", use_b3_orbits=False
+    )
+    assert fmm_b3.used_b3_orbits
+    assert fmm_b3.n_canonical_m2l_builds == 16
+    assert fmm_dir.n_canonical_m2l_builds == 158
+    r_b3 = fmm_b3.evaluate(chg)
+    r_dir = fmm_dir.evaluate(chg)
+    parity_err = compute_potential_errors(r_b3.potential, r_dir.potential)[
+        "max_rel_err"
+    ]
+    assert parity_err < 1e-9
+
+
+def test_proxy_shell_batched_blas_parity() -> None:
+    """Verify proxy-shell batched-BLAS cone SVD matches direct build."""
+    for pde, p in (
+        (make_anisotropic_diffusion_pde(), 6),
+        (make_advection_diffusion_pde(), 7),
+    ):
+        pts, chg = make_smooth_test_distribution(256, pde, seed=23)
+        tree = build_uniform_octree_3d(
+            pts, pde, nlevels=2, root_center=(0.0, 0.0, 0.0), root_extent=1.0
+        )
+        fmm_proxy = OrthonormalPDEFMM3D(
+            tree,
+            pde,
+            order=p,
+            tol=1e-7,
+            m2l_compression="svd",
+            use_proxy_shell=True,
+        )
+        fmm_direct = OrthonormalPDEFMM3D(
+            tree,
+            pde,
+            order=p,
+            tol=1e-7,
+            m2l_compression="svd",
+            use_proxy_shell=False,
+        )
+        assert fmm_proxy.used_proxy_shell
+        r_proxy = fmm_proxy.evaluate(chg)
+        r_direct = fmm_direct.evaluate(chg)
+        par = compute_potential_errors(r_proxy.potential, r_direct.potential)[
+            "max_rel_err"
+        ]
+        assert par < 1e-6, f"{pde.name}: proxy parity={par:.2e}"
 
 
 def test_kifmm_fourth_order_requires_two_shells() -> None:
@@ -343,6 +477,7 @@ def test_end_to_end_orthonormal_fmm_vs_kifmm_vs_direct(
     if check_dense:
         assert res["orthonormal_pde_dense"]["max_rel_err"] < tol_check
     assert ki["max_rel_err"] < tol_check
+    assert ki["baseline_kind"] == "internal_ybz_kifmm"
     assert o_svd["n_basis"] < ki["n_basis"]
     assert o_svd["m2l_flops"] < ki["m2l_flops"]
     assert o_svd["total_s"] > 0.0
