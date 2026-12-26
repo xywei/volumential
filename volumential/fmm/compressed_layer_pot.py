@@ -3226,6 +3226,7 @@ def benchmark_compressed_layer_case(
     """Run an end-to-end accuracy and counted-cost benchmark on *surface*.
 
     Verifies:
+
     - Green's identity :math:`D[1] = -1/2` (for Laplace) or Green's third
       identity :math:`S[\\partial_n u] - D[u] = \\tfrac{1}{2} u` (for Laplace,
       Yukawa, and Helmholtz) or Stokeslet identity :math:`S[n] = 0`,
@@ -3403,6 +3404,7 @@ def run_benchmark_suite(
     """Run the full multi-geometry, multi-PDE benchmark suite.
 
     Covers:
+
     - Sphere at ``q = 8, 10, 13``,
     - Ellipsoid (``1 : 1.5 : 2.5``),
     - High-curvature blind wavy torus (on-surface and close off-surface
