@@ -5532,10 +5532,16 @@ class PolarDuffyQuadratureReference:
         )
 
 
-#: Deprecated compatibility alias for :class:`PolarDuffyQuadratureReference`.
-#: This is an internal uncompressed polar-Duffy quadrature reference, NOT
-#: Jiang & Greengard's released DRQ implementation.
-DirectRadialQuadratureReference = PolarDuffyQuadratureReference
+def __getattr__(name: str) -> Any:
+    """Resolve deprecated compatibility aliases on module attribute access.
+
+    Exposes ``DirectRadialQuadratureReference`` as a backwards-compatibility
+    alias for :class:`PolarDuffyQuadratureReference` (an internal uncompressed
+    polar-Duffy reference, NOT Jiang & Greengard's released DRQ software).
+    """
+    if name == "DirectRadialQuadratureReference":
+        return PolarDuffyQuadratureReference
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def greens_boundary_data_3d(
