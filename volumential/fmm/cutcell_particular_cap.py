@@ -48,9 +48,18 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss, legvander
+from numpy.polynomial.legendre import leggauss as _np_leggauss, legvander
 from scipy.optimize import brentq
 from scipy.special import erfc
+
+
+@lru_cache(maxsize=64)
+def leggauss(deg: int) -> tuple[np.ndarray, np.ndarray]:
+    """Cached 1D Gauss-Legendre nodes and weights on ``[-1, 1]``."""
+    t, w = _np_leggauss(int(deg))
+    t.setflags(write=False)
+    w.setflags(write=False)
+    return t, w
 
 
 __all__ = [
@@ -484,10 +493,11 @@ def _eval_monomial_3d(coeffs: np.ndarray, pts: np.ndarray) -> np.ndarray:
     p0 = np.vander(pts[:, 0], N=n0, increasing=True)
     p1 = np.vander(pts[:, 1], N=n1, increasing=True)
     p2 = np.vander(pts[:, 2], N=n2, increasing=True)
-    # Separable contraction: O(n * (n0*n1*n2)) without 4-index intermediate blowup
-    tmp = np.einsum("ijk,pk->pij", coeffs, p2)
-    tmp = np.einsum("pij,pj->pi", tmp, p1)
-    return np.einsum("pi,pi->p", tmp, p0)
+    # Separable BLAS contraction: O(n * (n0*n1*n2)) without 4-index blowup
+    c_flat = np.ascontiguousarray(coeffs).reshape(n0 * n1, n2)
+    tmp = (p2 @ c_flat.T).reshape(len(pts), n0, n1)
+    tmp_1 = np.sum(tmp * p1[:, None, :], axis=2)
+    return np.sum(tmp_1 * p0, axis=1)
 
 
 def _eval_monomial_3d_val_and_grad(
@@ -495,6 +505,7 @@ def _eval_monomial_3d_val_and_grad(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate 3D monomial polynomial and its gradient at points ``(n, 3)``."""
     n0, n1, n2 = coeffs.shape
+    n_pts = len(pts)
     p0 = np.vander(pts[:, 0], N=n0, increasing=True)
     p1 = np.vander(pts[:, 1], N=n1, increasing=True)
     p2 = np.vander(pts[:, 2], N=n2, increasing=True)
@@ -509,13 +520,14 @@ def _eval_monomial_3d_val_and_grad(
     if n2 > 1:
         dp2[:, 1:] = p2[:, :-1] * np.arange(1, n2, dtype=np.float64)[None, :]
 
-    t_p2 = np.einsum("ijk,pk->pij", coeffs, p2)
-    t_p1 = np.einsum("pij,pj->pi", t_p2, p1)
-    val = np.einsum("pi,pi->p", t_p1, p0)
-    g0 = np.einsum("pi,pi->p", t_p1, dp0)
-    g1 = np.einsum("pij,pj,pi->p", t_p2, dp1, p0)
-    t_dp2 = np.einsum("ijk,pk->pij", coeffs, dp2)
-    g2 = np.einsum("pij,pj,pi->p", t_dp2, p1, p0)
+    c_flat = np.ascontiguousarray(coeffs).reshape(n0 * n1, n2)
+    t_p2 = (p2 @ c_flat.T).reshape(n_pts, n0, n1)
+    t_p1 = np.sum(t_p2 * p1[:, None, :], axis=2)
+    val = np.sum(t_p1 * p0, axis=1)
+    g0 = np.sum(t_p1 * dp0, axis=1)
+    g1 = np.sum(np.sum(t_p2 * dp1[:, None, :], axis=2) * p0, axis=1)
+    t_dp2 = (dp2 @ c_flat.T).reshape(n_pts, n0, n1)
+    g2 = np.sum(np.sum(t_dp2 * p1[:, None, :], axis=2) * p0, axis=1)
     return val, np.stack([g0, g1, g2], axis=1)
 
 
@@ -2520,16 +2532,32 @@ def _adaptive_face_quadrature_near_target(
             v_bounds=(v0, v1),
         )
 
-    # Quick empty check before subdividing
+    # Quick empty / strictly-interior check before subdividing
     su = np.linspace(u0, u1, 3)
     sv = np.linspace(v0, v1, 3)
     uu, vv = np.meshgrid(su, sv, indexing="ij")
     pts_c = _assemble_3d_points(axis, face_coord, uu.ravel(), vv.ravel())
     vals_c = region_sign * domain.phi(pts_c)
     g_c = region_sign * domain.grad_phi(pts_c)
-    margin = 1.6 * float(np.max(np.linalg.norm(g_c, axis=1))) * (0.5 * diam) + 1e-14
+    g_peak = float(np.max(np.linalg.norm(g_c, axis=1)))
+    v_peak = float(np.max(np.abs(vals_c)))
+    margin = 1.6 * g_peak * (0.5 * diam) + 1e-14 * max(v_peak, g_peak * diam)
     if np.all(vals_c < -margin):
         return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
+    if np.all(vals_c > margin):
+        return _adaptive_plain_face_quadrature(
+            target,
+            box_min,
+            box_max,
+            axis,
+            side,
+            ng,
+            near_tol,
+            u_bounds=(u0, u1),
+            v_bounds=(v0, v1),
+            depth=depth,
+            max_depth=max_depth,
+        )
 
     um = 0.5 * (u0 + u1)
     vm = 0.5 * (v0 + v1)
@@ -3496,27 +3524,40 @@ def _classify_grid_boxes(
     cx, cy, cz = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
     centers = np.stack([cx.ravel(), cy.ravel(), cz.ravel()], axis=1)
 
-    # Evaluate domain.phi and grad_phi on a 4x4x4 probe grid in every box
-    # (never rely on single-center gradient screening, since grad_phi can vanish
-    # at symmetry centers or tube centerlines!).
-    s_1d = np.linspace(-0.5 * box_width, 0.5 * box_width, 4)
-    sx, sy, sz = np.meshgrid(s_1d, s_1d, s_1d, indexing="ij")
-    probe = np.stack([sx.ravel(), sy.ravel(), sz.ravel()], axis=1)
-
+    # Two-stage coarse-to-fine box classification:
+    # Stage 1 evaluates the 8 box corners (8x cheaper than 4x4x4) with a
+    # conservative 2*half_diag margin; Stage 2 refines all remaining boxes with
+    # the full 4x4x4 probe grid (never relies on single-center gradient).
     half_diag = 0.5 * math.sqrt(3.0) * box_width
-    max_node_dist = half_diag / 3.0
+    c_1d = np.array([-0.5 * box_width, 0.5 * box_width], dtype=np.float64)
+    cx8, cy8, cz8 = np.meshgrid(c_1d, c_1d, c_1d, indexing="ij")
+    probe8 = np.stack([cx8.ravel(), cy8.ravel(), cz8.ravel()], axis=1)
 
-    p_all = (centers[:, None, :] + probe[None, :, :]).reshape(-1, 3)
-    v_all = domain.phi(p_all).reshape(len(centers), -1)
-    g_all = np.linalg.norm(domain.grad_phi(p_all), axis=1).reshape(len(centers), -1)
-    vmax = np.max(v_all, axis=1)
-    vmin = np.min(v_all, axis=1)
-    gmax = np.max(g_all, axis=1)
-    # Use max gradient over the 4x4x4 probe (never vanishes on a whole box)
-    margin = 0.75 * gmax * max_node_dist
+    p8 = (centers[:, None, :] + probe8[None, :, :]).reshape(-1, 3)
+    v8 = domain.phi(p8).reshape(len(centers), -1)
+    g8 = np.linalg.norm(domain.grad_phi(p8), axis=1).reshape(len(centers), -1)
+    margin8 = 2.0 * np.max(g8, axis=1) * half_diag
 
-    is_interior = vmax < -margin
-    is_exterior = vmin > margin
+    is_interior = np.max(v8, axis=1) < -margin8
+    is_exterior = np.min(v8, axis=1) > margin8
+    ambig_idx = np.nonzero(~(is_interior | is_exterior))[0]
+
+    if len(ambig_idx) > 0:
+        s_1d = np.linspace(-0.5 * box_width, 0.5 * box_width, 4)
+        sx, sy, sz = np.meshgrid(s_1d, s_1d, s_1d, indexing="ij")
+        probe = np.stack([sx.ravel(), sy.ravel(), sz.ravel()], axis=1)
+        max_node_dist = half_diag / 3.0
+
+        amb_centers = centers[ambig_idx]
+        p_all = (amb_centers[:, None, :] + probe[None, :, :]).reshape(-1, 3)
+        v_all = domain.phi(p_all).reshape(len(amb_centers), -1)
+        g_all = np.linalg.norm(domain.grad_phi(p_all), axis=1).reshape(
+            len(amb_centers), -1
+        )
+        margin = 0.75 * np.max(g_all, axis=1) * max_node_dist
+        is_interior[ambig_idx] = np.max(v_all, axis=1) < -margin
+        is_exterior[ambig_idx] = np.min(v_all, axis=1) > margin
+
     is_cut = ~(is_interior | is_exterior)
 
     return centers, box_width, is_interior, is_cut
