@@ -25,7 +25,11 @@ from volumential.fmm.recursive_3d_rcip import (
     SphericalLens3D,
     VariableDihedralRidge3D,
     benchmark_redheffer_doubling_2d,
+    build_2d_wedge_rcip_block,
+    build_3d_ridge_chebyshev_rcip_operator,
+    build_chebyshev_wedge_rcip_table,
     compute_localized_window_sparsity,
+    compute_ridge_equivalent_fine_matvecs,
     dlp_kernel_3d_diff_from_laplace,
     dlp_kernel_3d_split,
     make_2d_curved_corner,
@@ -39,8 +43,10 @@ from volumential.fmm.recursive_3d_rcip import (
     redheffer_apply,
     redheffer_power,
     redheffer_star,
+    ridge_local_cross_section_params,
     solve_2d_corner_recursive_rcip,
     solve_3d_curved_edge_recursive_rcip,
+    solve_3d_ridge_chebyshev_rcip,
     solve_3d_vertex_recursive_rcip,
 )
 
@@ -333,3 +339,189 @@ def test_3d_vertex_linear_and_log_setup_scaling() -> None:
     t_dbl_8 = max(dbl[1]["time_s"], 1e-4)
     t_dbl_32 = dbl[3]["time_s"]
     assert t_dbl_32 / t_dbl_8 < 2.5
+
+
+def test_chebyshev_wedge_rcip_operator_convergence() -> None:
+    """Chebyshev-in-theta deep wedge RCIP converges <1e-10 and matches Redheffer."""
+    ridge = VariableDihedralRidge3D()
+    phi_nodes = 2.0 * np.pi * np.arange(24) / 24
+    th_rad, gammas = ridge_local_cross_section_params(ridge, phi_nodes)
+
+    th_diff = np.abs(np.rad2deg(th_rad) - ridge.dihedral_angle_deg(phi_nodes))
+    assert float(np.max(th_diff)) < 1e-12
+    assert float(np.max(gammas) - np.min(gammas)) > 0.15
+
+    # Redheffer binary doubling matches explicit Schur recursion to machine precision
+    blk_dbl = build_2d_wedge_rcip_block(
+        float(th_rad[0]), float(gammas[0]), p_u=6, n_deep=14,
+        include_unwind=False, use_doubling=True,
+    )
+    blk_lin = build_2d_wedge_rcip_block(
+        float(th_rad[0]), float(gammas[0]), p_u=6, n_deep=14,
+        include_unwind=False, use_doubling=False,
+    )
+    rel_dbl = float(
+        np.linalg.norm(blk_dbl.r_cb - blk_lin.r_cb) / np.linalg.norm(blk_lin.r_cb)
+    )
+    assert rel_dbl < 1e-13
+    assert 1 <= blk_dbl.n_doubling_stars <= 8
+
+    # 1D Chebyshev-in-theta convergence (equal-arm wedge, zero symmetry assumptions)
+    th_min, th_max = float(np.min(th_rad)), float(np.max(th_rad))
+    r_exact_1d = np.array(
+        [
+            build_2d_wedge_rcip_block(
+                float(th), 1.0, p_u=6, n_deep=12,
+                include_unwind=False, use_doubling=True,
+            ).r_cb
+            for th in th_rad
+        ]
+    )
+    errs_1d: list[float] = []
+    for m_th in (6, 8, 10, 12):
+        tbl = build_chebyshev_wedge_rcip_table(
+            th_min, th_max, p_u=6, n_deep=12,
+            m_theta=m_th, gamma_min=1.0, gamma_max=1.0,
+            include_unwind=False, use_doubling=True,
+        )
+        r_interp, _ = tbl.interpolate(th_rad)
+        err = max(
+            float(
+                np.linalg.norm(r_interp[i] - r_exact_1d[i])
+                / np.linalg.norm(r_exact_1d[i])
+            )
+            for i in range(len(th_rad))
+        )
+        errs_1d.append(err)
+    assert errs_1d[0] > errs_1d[1] > errs_1d[2] > errs_1d[3]
+    assert errs_1d[-1] < 5e-11
+
+    # 2D tensor Chebyshev in (theta, log(gamma)) for asymmetric tilted ridge
+    r_exact_2d = np.array(
+        [
+            build_2d_wedge_rcip_block(
+                float(th_rad[i]), float(gammas[i]), p_u=6, n_deep=12,
+                include_unwind=False, use_doubling=True,
+            ).r_cb
+            for i in range(len(th_rad))
+        ]
+    )
+    tbl_2d = build_chebyshev_wedge_rcip_table(
+        th_min, th_max, p_u=6, n_deep=12,
+        m_theta=12, gamma_min=float(np.min(gammas)), gamma_max=float(np.max(gammas)),
+        m_gamma=7, include_unwind=False, use_doubling=True,
+    )
+    r_interp_2d, _ = tbl_2d.interpolate(th_rad, gammas)
+    err_2d = max(
+        float(
+            np.linalg.norm(r_interp_2d[i] - r_exact_2d[i])
+            / np.linalg.norm(r_exact_2d[i])
+        )
+        for i in range(len(th_rad))
+    )
+    assert err_2d < 5e-10
+
+
+def test_compute_ridge_equivalent_fine_matvecs_consistency() -> None:
+    """Explicit equivalent-fine-matvec cost model is self-consistent and decisive."""
+    c_hyb = compute_ridge_equivalent_fine_matvecs(
+        mode="chebyshev_hybrid",
+        n_phi=32, p_u=10, n_sub=24, gmres_iters=24,
+        pde="laplace", l_top=6, m_theta=12, m_gamma=7,
+    )
+    c_cpl = compute_ridge_equivalent_fine_matvecs(
+        mode="exact_coupled",
+        n_phi=32, p_u=10, n_sub=24, gmres_iters=11,
+        pde="laplace",
+    )
+    assert c_hyb["n_fine"] == c_cpl["n_fine"] == 27 * 2 * 32 * 10
+    assert c_hyb["fine_graded_matvec_flops"] == pytest.approx(
+        2.0 * c_hyb["n_fine"] ** 2
+    )
+    assert c_hyb["total_flops_including_setup"] == pytest.approx(
+        c_hyb["setup_flops_total"] + c_hyb["solve_flops_dense"]
+    )
+    assert c_hyb["total_cost_in_equiv_fine_matvecs"] < 6.0
+    assert (
+        c_hyb["total_cost_in_equiv_fine_matvecs"]
+        < 0.3 * c_hyb["uncompressed_fine_solve_equiv_matvecs"]
+    )
+    assert (
+        c_cpl["total_cost_in_equiv_fine_matvecs"]
+        > 10.0 * c_hyb["total_cost_in_equiv_fine_matvecs"]
+    )
+
+    c_helm = compute_ridge_equivalent_fine_matvecs(
+        mode="chebyshev_hybrid",
+        n_phi=32, p_u=10, n_sub=24, gmres_iters=27,
+        pde="helmholtz", l_top=6, m_theta=12, m_gamma=7,
+    )
+    assert c_helm["arithmetic_factor"] == 4.0
+    assert c_helm["setup_equiv_fine_matvecs"] == pytest.approx(
+        0.25 * c_hyb["setup_equiv_fine_matvecs"]
+    )
+    assert c_helm["total_cost_in_equiv_fine_matvecs"] < 6.0
+
+
+def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes() -> None:
+    """Hybrid top-L_top + deep Chebyshev beats full-depth interp across 3 PDEs."""
+    ridge = VariableDihedralRidge3D()
+    n_phi, p_u, n_sub, l_top = 18, 8, 22, 4
+
+    # Full-depth interpolation (l_top=0) stalls near the edge without top 3D levels
+    res_full = solve_3d_ridge_chebyshev_rcip(
+        ridge, pde="laplace", param=0.0,
+        n_phi=n_phi, p_u=p_u, n_sub=n_sub, l_top=0,
+        m_theta=10, m_gamma=6, near_edge_distance=1e-5,
+    )
+    assert res_full.err_interior < 2e-10
+    assert res_full.err_near_edge > 1e-7
+
+    # Hybrid top-L_top true 3D curved + deep Chebyshev sharpens near-edge accuracy
+    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
+    th_rad, gammas = ridge_local_cross_section_params(ridge, phi_nodes)
+    shared_table = build_chebyshev_wedge_rcip_table(
+        float(np.min(th_rad)), float(np.max(th_rad)),
+        p_u=p_u, n_deep=n_sub - l_top, m_theta=10,
+        gamma_min=float(np.min(gammas)), gamma_max=float(np.max(gammas)),
+        m_gamma=6, include_unwind=True, use_doubling=True,
+    )
+
+    # Laplace via reusable operator (tests multi-source reuse + 1e-7 close eval)
+    op_lap = build_3d_ridge_chebyshev_rcip_operator(
+        ridge, pde="laplace", param=0.0,
+        n_phi=n_phi, p_u=p_u, n_sub=n_sub, l_top=l_top,
+        cheb_table=shared_table,
+    )
+    res_lap = op_lap.solve_for_source(
+        np.array([1.25, -0.75, 0.95]), near_edge_distance=1e-5
+    )
+    assert res_lap.err_interior < 2e-10
+    assert res_lap.err_near_edge < 6e-8
+    assert res_lap.err_near_edge < 0.25 * res_full.err_near_edge
+    assert res_lap.total_cost_in_equiv_fine_matvecs < 8.0
+
+    p_e, _, _ = ridge.eval_surface(+1, np.array([1.2]), np.array([0.0]))
+    x_extra = p_e[0] + 1e-7 * np.array([-np.cos(1.2), -np.sin(1.2), 0.0])
+    res_src2 = op_lap.solve_for_source(
+        np.array([-1.1, 0.9, -0.8]),
+        near_edge_distance=1e-5,
+        extra_targets=x_extra[None, :],
+    )
+    assert res_src2.err_interior < 2e-10
+    assert res_src2.err_near_edge < 1e-7
+    assert res_src2.extra_target_errors[0] < 2e-6
+
+    # Yukawa and Helmholtz via unified solve_3d_curved_edge_recursive_rcip API
+    for pde, param in (("yukawa", 2.0), ("helmholtz", 4.0)):
+        res_api = solve_3d_curved_edge_recursive_rcip(
+            ridge, pde=pde, param=param,
+            n_phi=n_phi, p_u=p_u, n_sub=n_sub, near_edge_distance=1e-5,
+            setup_mode="chebyshev_hybrid", l_top=l_top,
+            cheb_table=shared_table,
+        )
+        assert res_api.l_top == l_top
+        assert res_api.chebyshev_nodes == (10, 6)
+        assert res_api.err_interior < 5e-10
+        assert res_api.err_near_edge < 2e-6
+        assert res_api.total_cost_in_equiv_fine_matvecs < 8.0
