@@ -30,8 +30,15 @@ from volumential.fmm.pde_conforming import select_chebyshev_mode_indices
 from volumential.fmm.pde_conforming.basis import (
     _build_1d_gl_to_cheb,
     _build_equilibrated_projector,
+    _build_equilibrated_projector_with_orthonormal,
+    _build_octant_butterfly_meta,
+    _build_particular_solver_derivatives,
     _default_harm_deg,
+    _eval_conforming_taylor_basis_numpy,
+    _fold_modal_to_octant_matrix,
+    _mode_parity,
     _strip_muted_bubbles_basis,
+    _whole_density_particular_operator,
 )
 from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
 from volumential.tables.table import DuffyBuildConfig
@@ -501,7 +508,7 @@ def _near_field(queue, trav, wrangler, f, w):
 
 @pytest.mark.parametrize(
     ("q", "nlevels", "adaptive", "tol"),
-    [(6, 3, False, 1e-9), (6, 3, True, 1e-9), (10, 2, False, 1e-7)],
+    [(6, 3, False, 1e-12), (6, 3, True, 1e-12), (10, 2, False, 1e-11)],
 )
 def test_3d_muted_stripping_does_not_change_the_potential(
     fp64_queue, shared_table_cache, q, nlevels, adaptive, tol
@@ -511,9 +518,10 @@ def test_3d_muted_stripping_does_not_change_the_potential(
     A plane wave has content in every tensor mode. With the particular solution
     of the active part alone the two runs differed by more than 1e-6 in all
     three cases. The ``q = 10`` case also covers the set-up on a uniform tree,
-    where the target basis has near-null directions on the grid and the own-box
-    operator must still pass its parity fold at the default tolerance. Those
-    directions put the rounding of the stored tables near 1e-8 there.
+    where promoting the ill-conditioned target basis to its parity-blocked
+    :math:`L^2(w)`-orthonormal pair removes the ``~1e-8`` stored-table rounding
+    floor and keeps the own-box parity fold and strip/no-strip agreement near
+    machine precision.
     """
     queue = fp64_queue
     trav, pts, w, wranglers = _strip_and_no_strip(
@@ -668,3 +676,296 @@ def test_3d_helmholtz_q8_matches_plain_tables(fp64_queue, shared_table_cache):
     _assert_matches_plain(errs, w_pde, ratio=1.3, label="helmholtz q=8 L=2")
     eng = w_pde._pde_conforming_engine
     assert eng.harm_deg == 19 and eng.n_src < 8**3
+
+
+# ---------------------------------------------------------------------------
+# Whole-density particular solution & orthonormal target projector regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("q", "kernel_kind", "param", "deriv_alpha"),
+    [
+        (6, "laplace", 0.0, (0, 0, 0)),
+        (8, "laplace", 0.0, (0, 0, 0)),
+        (10, "laplace", 0.0, (0, 0, 0)),
+        (8, "laplace", 0.0, (1, 0, 0)),
+        (8, "yukawa", 2.5, (0, 0, 0)),
+        (8, "helmholtz", 2.5, (0, 0, 0)),
+    ],
+)
+def test_whole_density_particular_operator_parity_and_exactness(
+    fp64_queue, q: int, kernel_kind: str, param: float, deriv_alpha: tuple[int, ...]
+):
+    """Whole-density ``S_raw`` built with ``(Q_orth, P_orth)`` passes octant
+    parity folding to near machine precision (including uniform ``q = 10``,
+    where raw ``(V_H, P_H)`` failed at ~9e-11) and matches the whole-density
+    self-operator identity across smooth, oscillatory (``k = 4``), and
+    full-degree densities.
+    """
+    from numpy.polynomial.chebyshev import chebvander
+
+    xi, w1, _, _ = _build_1d_gl_to_cheb(q)
+    pts = np.stack(
+        [g.ravel() for g in np.meshgrid(xi, xi, xi, indexing="ij")], axis=0
+    )
+    w = np.einsum("i,j,k->ijk", w1, w1, w1).ravel()
+    modes = select_chebyshev_mode_indices(3, q, "max")
+    deg_h = _default_harm_deg(3, q, 2)
+
+    if kernel_kind == "laplace":
+        knl = sk.LaplaceKernel(3)
+        kkw, sigma_hat, out_dt = {}, 0.0, np.dtype(np.float64)
+    elif kernel_kind == "yukawa":
+        knl = sk.YukawaKernel(3)
+        kkw, sigma_hat, out_dt = {"lam": param}, param**2, np.dtype(np.float64)
+    else:
+        knl = sk.HelmholtzKernel(3)
+        kkw, sigma_hat, out_dt = {"k": param}, -(param**2), np.dtype(np.complex128)
+
+    loc_h = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+        knl, deg_h, use_rscale=True
+    )
+    h_par = [_mode_parity(mi) for mi in loc_h.get_coefficient_identifiers()]
+    v_h = _eval_conforming_taylor_basis_numpy(
+        loc_h, knl, pts, 1.0, kernel_extra_kwargs=kkw, out_dtype=out_dt
+    )
+    assert v_h is not None
+    if kernel_kind == "yukawa":
+        assert v_h.dtype == np.float64
+
+    _p_h, q_orth, p_orth, _q_par = _build_equilibrated_projector_with_orthonormal(
+        v_h, w, deg_h, q, 3, col_parities=h_par
+    )
+    # Orthonormal projector is well-conditioned (P_orth @ Q_orth == I)
+    assert np.max(np.abs(p_orth @ q_orth - np.eye(q_orth.shape[1]))) < 1e-12
+
+    p_act, r_act, p_mut, u_mut_map = _strip_muted_bubbles_basis(
+        3, modes, pts, sigma_hat=sigma_hat, deriv_alphas=[deriv_alpha]
+    )
+    s_oh = _build_particular_solver_derivatives(
+        3, modes, pts, sigma_hat=sigma_hat, deriv_alphas=[deriv_alpha]
+    )[deriv_alpha]
+    u_mut = u_mut_map[deriv_alpha]
+    s_raw = _whole_density_particular_operator(
+        s_oh, r_act, p_act, u_mut, p_mut, q_orth, p_orth
+    )
+
+    # Exact 2^3-way octant parity folding (would fail at q = 10 with raw V_H, P_H)
+    par_flip = _mode_parity(deriv_alpha)
+    col_par = [_mode_parity(m) ^ par_flip for m in modes]
+    oct_meta = _build_octant_butterfly_meta(fp64_queue, 3, q, np.dtype(np.float64))
+    _fold_modal_to_octant_matrix(s_raw, col_par, oct_meta, verify_tol=1e-11)
+
+    # Algebraic identity: S_raw c + Q P (T V - S) R_act P_act c
+    #                  == S c + Q P (T V - S) c
+    # for any T V satisfying T V M_mut = U_mut. Construct such a T V_raw
+    # directly: T V_raw = (S + H_rem) R_act P_act + U_mut P_mut.
+    rng = np.random.default_rng(2026 + q)
+    h_rem = q_orth @ rng.standard_normal((q_orth.shape[1], r_act.shape[1]))
+    s_act = s_oh @ r_act
+    tv_raw = (s_act + h_rem) @ p_act + u_mut @ p_mut
+    self_core_act = p_orth @ (tv_raw @ r_act - s_act)
+
+    v_axes = [chebvander(2.0 * pts[a], q - 1) for a in range(3)]
+    v_raw = np.column_stack(
+        [np.prod([v_axes[a][:, m[a]] for a in range(3)], axis=0) for m in modes]
+    )
+    c_raw_from_nodal = np.linalg.inv(v_raw)
+
+    x, y, z = pts[0], pts[1], pts[2]
+    test_fields = [
+        np.sin(4.0 * x + 0.3) * np.cos(4.0 * y - 0.5) * np.cos(4.0 * z + 0.2),
+        np.exp(-30.0 * (x * x + y * y + z * z)),
+        (x + 0.3 * y - 0.2 * z) ** (q - 1) + (0.5 * x - y + 0.4 * z) ** (q - 2),
+    ]
+    for f_nodal in test_fields:
+        c = c_raw_from_nodal @ f_nodal
+        u_stripped = s_raw @ c + q_orth @ (self_core_act @ (p_act @ c))
+        u_whole = s_oh @ c + q_orth @ (p_orth @ ((tv_raw - s_oh) @ c))
+        rel_diff = float(np.max(np.abs(u_stripped - u_whole))) / max(
+            float(np.max(np.abs(u_whole))), 1e-30
+        )
+        assert rel_diff < 1e-12, f"q={q} {kernel_kind}: rel_diff={rel_diff:.2e}"
+
+    # At q = 10, verify orthonormal Q_orth @ P_orth avoids the ~1e-8 raw-basis
+    # cancellation on a smooth external harmonic field.
+    if q == 10 and kernel_kind == "laplace":
+        src = np.array([[1.5], [0.3], [-0.2]])
+        u_harm = 1.0 / (4.0 * np.pi * np.linalg.norm(pts - src, axis=0))
+        err_orth = float(
+            np.max(np.abs(q_orth @ (p_orth @ u_harm) - u_harm))
+            / np.max(np.abs(u_harm))
+        )
+        assert err_orth < 1e-11, f"q=10 orthonormal projection error {err_orth:.2e}"
+
+
+# ---------------------------------------------------------------------------
+# Real 3D Yukawa fp32 / ComplexWarning & low-rank SVD regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_real_yukawa_svd_and_basis_stay_real_without_complex_warning():
+    """Real 3D Yukawa Taylor basis and low-rank orbit SVD stay in real
+    arithmetic with zero ``ComplexWarning`` and no complex-phase energy loss.
+    """
+    from volumential.fmm.pde_conforming._projected_cache import (
+        _svd_compress_orbit_matrix,
+    )
+    from volumential.fmm.pde_conforming.engine import (
+        _coerce_real_if_real_dtype,
+        _factorize_orbit_low_rank,
+    )
+
+    q = 6
+    xi, _, _, _ = _build_1d_gl_to_cheb(q)
+    pts = np.stack(
+        [g.ravel() for g in np.meshgrid(xi, xi, xi, indexing="ij")], axis=0
+    )
+    knl = sk.YukawaKernel(3)
+    loc_h = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+        knl, 6, use_rscale=True
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        v_h = _eval_conforming_taylor_basis_numpy(
+            loc_h,
+            knl,
+            0.5 * pts,
+            0.5,
+            kernel_extra_kwargs={"lam": 2.0},
+            out_dtype=np.dtype(np.float64),
+        )
+    assert v_h is not None and v_h.dtype == np.float64
+    assert not [
+        c for c in caught if issubclass(c.category, np.exceptions.ComplexWarning)
+    ]
+
+    # A real low-rank matrix arriving with complex128 dtype (imag == 0) must
+    # factorize in real arithmetic so separate fp32 casts of U and V do not
+    # drop -Im(U) @ Im(V) and destroy half the signal.
+    rng = np.random.default_rng(42)
+    a_true = rng.standard_normal((120, 12))
+    b_true = rng.standard_normal((12, 100))
+    m_real = a_true @ b_true
+    m_cplx_zero = m_real.astype(np.complex128)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = _factorize_orbit_low_rank(
+            m_cplx_zero,
+            None,
+            inv_scale_factor=1.0,
+            svd_tol=1e-7,
+            svd_rank_ratio=0.65,
+            n_src=120,
+            n_tgt_H=100,
+        )
+        assert res is not None
+        a_l, b_l, r_val = res
+        assert r_val == 12
+        assert a_l.dtype == np.float64 and b_l.dtype == np.float64
+        recon_f32 = a_l.astype(np.float32) @ (b_l @ m_real).astype(np.float32)
+        rel_err = float(np.linalg.norm(recon_f32 - m_real) / np.linalg.norm(m_real))
+        assert rel_err < 1e-6, f"fp32 SVD reconstruction error {rel_err:.2e}"
+
+        uv = _svd_compress_orbit_matrix(
+            m_cplx_zero,
+            svd_tol=1e-7,
+            svd_rank_ratio=0.65,
+            out_dtype=np.dtype(np.float32),
+        )
+        assert uv is not None
+        u_o, v_o = uv
+        assert u_o.dtype == np.float32 and v_o.dtype == np.float32
+        rel_err_o = float(
+            np.linalg.norm(u_o @ v_o - m_real) / np.linalg.norm(m_real)
+        )
+        assert rel_err_o < 1e-6, f"orbit SVD fp32 error {rel_err_o:.2e}"
+    assert not [
+        c for c in caught if issubclass(c.category, np.exceptions.ComplexWarning)
+    ]
+
+    # Non-negligible imaginary part must fail loudly for a real target dtype.
+    with pytest.raises(ValueError, match="imaginary part"):
+        _coerce_real_if_real_dtype(
+            np.array([[1.0 + 1e-3j]]), np.dtype(np.float32), label="test"
+        )
+
+
+def test_3d_yukawa_q6_fp32_tol1e6_accurate_and_zero_complex_warning(
+    fp64_queue, shared_table_cache
+):
+    """3D Yukawa ``q = 6, tol = 1e-6`` (``fp32``) via ``ExpM2L`` with
+    ``pde_conforming="auto"`` reaches ``< 1e-6`` relative L2 error and emits
+    zero ``ComplexWarning`` (regression for the ~4.6e-2--8.2e-2 complex-phase
+    SVD cast bug).
+    """
+    from volumential.fmm.exp_m2l import make_exp_m2l_solver
+
+    ctx = fp64_queue.context
+    q, nlevels = 6, 2
+    mesh = MeshGen3D(q, nlevels, a=-1.0, b=1.0, queue=fp64_queue)
+    q_pts, q_w, _tree, trav = build_geometry_info(
+        ctx, fp64_queue, 3, q, mesh, a=-1.0, b=1.0
+    )
+    pts = np.stack([q_pts[d].get(fp64_queue) for d in range(3)], axis=0)
+    w = q_w.get(fp64_queue)
+    # Smooth Gaussian well-resolved on nlevels=2 (h = 1.0 on [-1, 1]^3)
+    f = np.exp(-6.0 * np.sum(pts * pts, axis=0))
+    f_dev = cla.to_device(fp64_queue, f.astype(np.float64))
+    sw_dev = cla.to_device(fp64_queue, (f * w).astype(np.float64))
+
+    knl = sk.YukawaKernel(3)
+    kkw = {"lam": 2.0}
+    cfg = DuffyBuildConfig(
+        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    )
+    tbl = shared_table_cache(
+        3,
+        "Yukawa",
+        q,
+        source_box_level=nlevels - 1,
+        root_extent=2.0,
+        dtype=np.float64,
+        queue=fp64_queue,
+        sumpy_knl=knl,
+        build_config=cfg,
+        lam=2.0,
+    )
+
+    s_ref = make_exp_m2l_solver(
+        fp64_queue,
+        trav,
+        quad_order=q,
+        near_field_table=tbl,
+        kernel=knl,
+        kernel_extra_kwargs=kkw,
+        tol=1e-9,
+        pde_conforming="auto",
+    )
+    u_ref = np.asarray(s_ref.solve(sw_dev, f_dev).get(fp64_queue))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        s_f32 = make_exp_m2l_solver(
+            fp64_queue,
+            trav,
+            quad_order=q,
+            near_field_table=tbl,
+            kernel=knl,
+            kernel_extra_kwargs=kkw,
+            tol=1e-6,
+            pde_conforming="auto",
+        )
+        u_f32 = np.asarray(s_f32.solve(sw_dev, f_dev).get(fp64_queue))
+
+    cplx_warns = [
+        c for c in caught if issubclass(c.category, np.exceptions.ComplexWarning)
+    ]
+    assert not cplx_warns, f"Unexpected ComplexWarning(s): {cplx_warns}"
+    eng = s_f32._pde_conforming_engine
+    assert eng is not None and eng.precision_mode == "fp32"
+    assert eng.dtype == np.dtype(np.float32)
+    rel_l2 = float(np.linalg.norm(u_f32 - u_ref) / np.linalg.norm(u_ref))
+    assert rel_l2 < 1e-6, f"Yukawa q=6 fp32 rel_l2={rel_l2:.3e} >= 1e-6"
