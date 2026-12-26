@@ -5,21 +5,28 @@
 # micromamba environment, after installing ".[test,fmmlib]", pytest-xdist and
 # pytest-github-actions-annotate-failures.
 #
-# usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|rest
+# usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|solvers|rest
 #
-# The suite runs in five shards, each on a runner of its own with four
-# xdist workers, one per vCPU, because one 4-vCPU / 16 GiB runner cannot hold
-# it: every worker keeps what the tests it ran compiled and allocated.  With
-# four workers taking the whole suite the runner peaked at 13.1 to 14.2 GiB;
-# the DMK and test_wave*.py files together, as one shard, at 13.7 GiB.  By
-# 2026-12-22 the test_wave*.py files alone reached the memory guard's limit in
-# run after run, so they are three shards.
+# The suite runs in six shards, each on a runner of its own with four
+# xdist workers, one per vCPU (three for wave10), because one 4-vCPU / 16 GiB
+# runner cannot hold it: every worker keeps what the tests it ran compiled and
+# allocated.  With four workers taking the whole suite the runner peaked at
+# 13.1 to 14.2 GiB; the DMK and test_wave*.py files together, as one shard, at
+# 13.7 GiB.  By 2026-12-22 the test_wave*.py files alone reached the memory
+# guard's limit in run after run, so they are three shards.  By 2026-12-26 the
+# catch-all rest shard approached the 40m wrapper timeout as new solver suites
+# landed, so the solver suites moved into their own solvers shard.
 #
 #   dmk   the files that match DMK_GLOBS below: the DMK solvers and their
 #         kernels.
 #   wave8, wave9, wave10
 #         the kernel performance suites, by the number in the file name:
 #         test_wave2 to 8, test_wave9, and test_wave10 to 19.
+#   solvers
+#         the files that match SOLVERS_GLOBS below: boundary, cut-cell,
+#         layer-potential, RCIP, singular-lifting, fractional, PDE-conforming,
+#         extension, mixed-problem, windowed, ExpM2L, and distributed solver
+#         suites.
 #   rest  every other file in test/, so that a new test file runs here unless
 #         it matches a glob above, minus test_architecture_and_loopty.py, which
 #         the "Loopty & Architecture Check" job of CI runs on every push
@@ -34,7 +41,7 @@
 
 set -euo pipefail
 
-shard=${1:?usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|rest}
+shard=${1:?usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|solvers|rest}
 out_dir=$PWD
 # Wrapper timeout, in seconds (40m inside CI's 45m job timeout, leaving
 # headroom for diagnostics and slower runner CPUs).  SIGINT rather than
@@ -53,6 +60,25 @@ DMK_GLOBS=(
 WAVE8_GLOBS=('test_wave[2-8]*.py')
 WAVE9_GLOBS=('test_wave9*.py')
 WAVE10_GLOBS=('test_wave1[0-9]*.py')
+SOLVERS_GLOBS=(
+  'test_compressed_*.py'
+  'test_composite_ls_solver.py'
+  'test_cutcell_*.py'
+  'test_distributed_mpi*.py'
+  'test_exp_m2l_*.py'
+  'test_fmmlib_pde_conforming.py'
+  'test_fractional_*.py'
+  'test_function_extension*.py'
+  'test_local_ball_layer_potential.py'
+  'test_mixed_*.py'
+  'test_pde_*.py'
+  'test_precision_adaptive_pde.py'
+  'test_pytential_interop.py'
+  'test_recursive_3d_rcip.py'
+  'test_singular_lifting.py'
+  'test_source_extension_3d.py'
+  'test_windowed_*.py'
+)
 
 # PyPI's pyopencl wheel brings its own ICD loader, which reads
 # /etc/OpenCL/vendors unless told otherwise; the PoCL the tests run on is the
@@ -104,6 +130,7 @@ case "$shard" in
     xdist_workers=3
     add_matches "${WAVE10_GLOBS[@]}"
     ;;
+  solvers) add_matches "${SOLVERS_GLOBS[@]}" ;;
   rest)
     targets=(.)
     # CI runs the architecture file in its own job, against the pinned
@@ -113,12 +140,12 @@ case "$shard" in
       targets+=(--ignore=test_architecture_and_loopty.py)
     fi
     for glob in "${DMK_GLOBS[@]}" "${WAVE8_GLOBS[@]}" "${WAVE9_GLOBS[@]}" \
-      "${WAVE10_GLOBS[@]}"; do
+      "${WAVE10_GLOBS[@]}" "${SOLVERS_GLOBS[@]}"; do
       targets+=("--ignore-glob=$glob")
     done
     ;;
   *)
-    echo "::error::unknown shard '$shard'; expected dmk, wave8, wave9, wave10 or rest"
+    echo "::error::unknown shard '$shard'; expected dmk, wave8, wave9, wave10, solvers or rest"
     exit 2
     ;;
 esac
