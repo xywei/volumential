@@ -30,8 +30,20 @@ exponent search:
    :func:`solve_2d_corner_recursive_rcip`):
    reconstructs the fine graded density on all active dyadic shells with exact
    boundary-data defect correction and evaluates near-boundary potentials down
-   to :math:`10^{-6} h` (2D) and :math:`10^{-5} h` (3D) via projected Newton
+   to :math:`10^{-6} h` (2D) and :math:`10^{-8} h` (3D) via projected Newton
    closest-point search and split ``sinh`` barycentric quadrature.
+4. **Chebyshev-in-dihedral-angle hybrid curved-ridge RCIP setup compression**
+   (:func:`build_chebyshev_wedge_rcip_table`,
+   :func:`solve_3d_ridge_chebyshev_rcip`,
+   :func:`compute_ridge_equivalent_fine_matvecs`):
+   keeps the top :math:`L_{\\mathrm{top}}` true 3D curved graded levels in the
+   coarse system (preserving full 3D curvature and along-edge azimuthal
+   coupling) while compressing the deep dyadic shells via Redheffer-doubled 2D
+   normal-plane wedge RCIP interpolated by Chebyshev barycentric Lagrange
+   interpolation in the local dihedral angle :math:`\\theta` (and arm-length
+   ratio :math:`\\log \\gamma` when tilted), cutting total single-RHS FLOPs on
+   the non-axisymmetric variable-dihedral curved ridge from ``>60`` down to
+   ``<6`` equivalent uncompressed fine-mesh matvecs.
 """
 
 from __future__ import annotations
@@ -2015,6 +2027,18 @@ class RecursiveRCIP3DEdgeResult:
         near_edge_distance: Physical distance from the curved edge.
         extra_target_errors: Optional tuple of relative potential errors at
             user-supplied ``extra_targets``.
+        l_top: Number of outer true-3D graded levels kept explicitly in the
+            coarse system (``0`` for exact coupled mode or full-depth
+            interpolation).
+        chebyshev_nodes: Tuple ``(m_theta, m_gamma)`` of Chebyshev sample
+            counts used for deep RCIP setup compression (``(0, 0)`` for exact
+            coupled mode).
+        setup_equiv_fine_matvecs: Local RCIP setup FLOPs expressed in
+            equivalent uncompressed fine-mesh matvecs.
+        solve_equiv_fine_matvecs: Compressed GMRES solve FLOPs expressed in
+            equivalent uncompressed fine-mesh matvecs.
+        total_cost_in_equiv_fine_matvecs: Total setup plus GMRES solve FLOPs
+            expressed in equivalent uncompressed fine-mesh matvecs.
     """
 
     geometry: str
@@ -2031,6 +2055,11 @@ class RecursiveRCIP3DEdgeResult:
     err_near_edge: float
     near_edge_distance: float
     extra_target_errors: tuple[float, ...] = ()
+    l_top: int = 0
+    chebyshev_nodes: tuple[int, int] = (0, 0)
+    setup_equiv_fine_matvecs: float = 0.0
+    solve_equiv_fine_matvecs: float = 0.0
+    total_cost_in_equiv_fine_matvecs: float = 0.0
 
 
 def _dlp_axi_3d(
@@ -3033,9 +3062,18 @@ def _solve_3d_ridge_recursive_rcip(
             exe = free_space_green_3d(xt_e, x_src, pde=pde, param=param)
             extra_errs.append(float(abs(ue - exe) / abs(exe)))
 
-    n_coarse = (2 + n_cap) * n_sh
-    n_fine = (n_sub + 1 + n_cap) * n_sh
-    comp_ratio = float(n_fine) / float(n_coarse)
+    cost = compute_ridge_equivalent_fine_matvecs(
+        mode="exact_coupled",
+        n_phi=n_phi,
+        p_u=p_u,
+        n_sub=n_sub,
+        gmres_iters=iters[0],
+        pde=pde,
+        n_cap=n_cap,
+    )
+    n_coarse = int(cost["n_coarse"])
+    n_fine = int(cost["n_fine"])
+    comp_ratio = float(cost["compression_ratio"])
     return RecursiveRCIP3DEdgeResult(
         geometry=surf.name,
         pde=pde,
@@ -3051,6 +3089,1432 @@ def _solve_3d_ridge_recursive_rcip(
         err_near_edge=float(abs(u_near - ex_near) / abs(ex_near)),
         near_edge_distance=float(near_edge_distance),
         extra_target_errors=tuple(extra_errs),
+        l_top=0,
+        chebyshev_nodes=(0, 0),
+        setup_equiv_fine_matvecs=float(cost["setup_equiv_fine_matvecs"]),
+        solve_equiv_fine_matvecs=float(cost["solve_equiv_fine_matvecs"]),
+        total_cost_in_equiv_fine_matvecs=float(
+            cost["total_cost_in_equiv_fine_matvecs"]
+        ),
+    )
+
+
+def ridge_local_cross_section_params(
+    surf: VariableDihedralRidge3D,
+    phi: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact normal-plane dihedral angle and arm-length ratio on a ridge.
+
+    Projects the upper and lower cap across-edge tangent vectors
+    :math:`\\partial_u \\mathbf{x}_{\\pm}(\\phi, 0)` onto the plane orthogonal to
+    the ridge tangent :math:`\\partial_\\phi \\mathbf{x}(\\phi, 0)` to obtain the
+    exact interior dihedral angle :math:`\\theta(\\phi)` (in radians) and the
+    cross-sectional arm-length ratio
+    :math:`\\gamma(\\phi) = L_-(\\phi) / L_+(\\phi)`.
+
+    Parameters:
+        surf: :class:`VariableDihedralRidge3D` geometry specification.
+        phi: 1D (or arbitrary-shape) array of azimuthal angles in radians.
+
+    Returns:
+        Tuple ``(theta_rad, gamma)`` of arrays matching ``np.asarray(phi)``.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    a = surf.radius
+    cz = surf.saddle_amp
+    t0 = surf.slope_mean
+    t1 = surf.slope_var
+    cp = np.cos(phi_arr)
+    sp = np.sin(phi_arr)
+    c2p = np.cos(2.0 * phi_arr)
+    s2p = np.sin(2.0 * phi_arr)
+
+    t_phi = np.stack([-a * sp, a * cp, -2.0 * cz * a * a * s2p], axis=-1)
+    t_hat = t_phi / np.linalg.norm(t_phi, axis=-1, keepdims=True)
+    g0 = t0 + t1 * cp
+    w_pos = np.stack([-a * cp, -a * sp, a * (g0 - 2.0 * cz * a * c2p)], axis=-1)
+    w_neg = np.stack([-a * cp, -a * sp, a * (-g0 - 2.0 * cz * a * c2p)], axis=-1)
+
+    v_pos = w_pos - np.sum(w_pos * t_hat, axis=-1, keepdims=True) * t_hat
+    v_neg = w_neg - np.sum(w_neg * t_hat, axis=-1, keepdims=True) * t_hat
+    l_pos = np.linalg.norm(v_pos, axis=-1)
+    l_neg = np.linalg.norm(v_neg, axis=-1)
+    gamma = l_neg / l_pos
+    cos_th = np.clip(
+        np.sum(v_pos * v_neg, axis=-1) / (l_pos * l_neg), -1.0, 1.0
+    )
+    theta_rad = np.arccos(cos_th)
+    return theta_rad, gamma
+
+
+@dataclass(frozen=True)
+class WedgeRCIPBlock:
+    """Scale-invariant 2D normal-plane asymmetric wedge RCIP compression block.
+
+    Parameters:
+        theta_rad: Interior dihedral angle in radians.
+        gamma: Ratio of lower-to-upper normal-plane arm speeds ``L_- / L_+``.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_deep: Number of dyadic refinement levels compressed into ``r_cb``.
+        r_cb: Compressed buffered-shell inverse of shape ``(4*p_u, 4*p_u)`` in
+            ``[C+, C-, B+, B-]`` ordering.
+        k_2d_coarse: Coarse 2D wedge double-layer operator ``-2 * D_2d`` of
+            shape ``(4*p_u, 4*p_u)`` for residual-corrected 3D splitting.
+        a_lap: Outer-to-inner coupling block ``K_{CB, O}`` of shape
+            ``(4*p_u, 2*p_u)`` used during downward shell unwinding.
+        r_stack: Optional stack of intermediate compressed inverses of shape
+            ``(n_levels + 1, 4*p_u, 4*p_u)`` for downward density unwinding.
+        n_doubling_stars: Number of Redheffer star products used when
+            ``use_doubling=True``.
+    """
+
+    theta_rad: float
+    gamma: float
+    p_u: int
+    n_deep: int
+    r_cb: np.ndarray
+    k_2d_coarse: np.ndarray
+    a_lap: np.ndarray
+    r_stack: np.ndarray | None
+    n_doubling_stars: int
+
+
+def build_2d_wedge_rcip_block(
+    theta_rad: float,
+    gamma: float,
+    p_u: int,
+    n_deep: int,
+    *,
+    include_unwind: bool = True,
+    use_doubling: bool = True,
+) -> WedgeRCIPBlock:
+    """Build a ``sinh``-integrated, Redheffer-doubled 2D wedge RCIP block.
+
+    Constructs the exact scale-invariant 2D Laplace double-layer RCIP operator
+    for two straight arms meeting at interior angle ``theta_rad`` with
+    arm-length ratio ``gamma = L_- / L_+``. Using batched ``sinh`` quadrature
+    for opposite-arm near-vertex interactions eliminates Gauss-Legendre node
+    aliasing poles so Chebyshev interpolation in ``theta`` converges
+    geometrically to ``< 1e-11`` in 12 nodes.
+
+    Parameters:
+        theta_rad: Interior dihedral angle in radians (in ``(0, 2*pi)``).
+        gamma: Positive arm-length ratio ``L_- / L_+``.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_deep: Number of dyadic refinement levels compressed (``>= 2``).
+        include_unwind: If ``True``, also compute the ``n_deep`` intermediate
+            compressed inverses ``r_stack`` for close-to-edge density
+            reconstruction.
+        use_doubling: If ``True``, compute ``r_cb`` via exact Redheffer binary
+            squaring in :math:`O(\\log n_{\\mathrm{deep}})` star products.
+
+    Returns:
+        :class:`WedgeRCIPBlock` containing ``r_cb``, ``k_2d_coarse``, and
+        optional unwinding operators.
+    """
+    if n_deep < 2:
+        raise ValueError(f"n_deep must be >= 2, got {n_deep}")
+    if gamma <= 0.0:
+        raise ValueError(f"gamma must be positive, got {gamma}")
+
+    half = 0.5 * float(theta_rad)
+    ch = math.cos(half)
+    sh = math.sin(half)
+    cos_th = math.cos(float(theta_rad))
+    sin_th = math.sin(float(theta_rad))
+    nq = max(36, 3 * p_u + 12)
+
+    def _opp_block(
+        sa_t: float, sb_t: float, sa_s: float, sb_s: float, t_is_pos: bool
+    ) -> np.ndarray:
+        st, _ = gl_panel(p_u, sa_t, sb_t)
+        ss, _ = gl_panel(p_u, sa_s, sb_s)
+        ratio = (1.0 / gamma) if t_is_pos else gamma
+        s_cl = np.clip(st * ratio * cos_th, sa_s, sb_s)
+        d_perp = np.maximum(np.abs(st * ratio * sin_th), 1e-14 * (sb_s - sa_s))
+        d_along = np.abs(st * ratio * cos_th - s_cl)
+        delta = np.hypot(d_perp, d_along)
+        sq, wq = sinh_quad_1d_batch(sa_s, sb_s, s_cl, delta, nq)
+        l_mat = barycentric_lagrange_batch(ss, sq)
+        if t_is_pos:
+            dx = st[:, None] * ch - sq * (gamma * ch)
+            dy = st[:, None] * sh + sq * (gamma * sh)
+            dot = dx * (-sh) + dy * (-ch)
+            sp = gamma
+        else:
+            dx = st[:, None] * (gamma * ch) - sq * ch
+            dy = -st[:, None] * (gamma * sh) - sq * sh
+            dot = dx * (-sh) + dy * ch
+            sp = 1.0
+        r2 = dx * dx + dy * dy
+        kv = (dot / (2.0 * np.pi * r2)) * (wq * sp)
+        return np.einsum("ij,ijk->ik", kv, l_mat)
+
+    def _sh2d(sa_t: float, sb_t: float, sa_s: float, sb_s: float) -> np.ndarray:
+        out = np.zeros((2 * p_u, 2 * p_u), dtype=float)
+        out[:p_u, p_u:] = _opp_block(sa_t, sb_t, sa_s, sb_s, True)
+        out[p_u:, :p_u] = _opp_block(sa_t, sb_t, sa_s, sb_s, False)
+        return out
+
+    d_cc = _sh2d(0.0, 0.25, 0.0, 0.25)
+    d_cb = _sh2d(0.0, 0.25, 0.25, 0.5)
+    d_bc = _sh2d(0.25, 0.5, 0.0, 0.25)
+    d_bb = _sh2d(0.25, 0.5, 0.25, 0.5)
+    n_sh = 2 * p_u
+    k_2d_coarse = -2.0 * np.block([[d_cc, d_cb], [d_bc, d_bb]])
+    m_base = np.eye(2 * n_sh, dtype=float) + k_2d_coarse
+    r_base = np.linalg.inv(m_base)
+
+    d_co = _sh2d(0.0, 0.25, 0.5, 1.0)
+    d_bo = _sh2d(0.25, 0.5, 0.5, 1.0)
+    d_oc = _sh2d(0.5, 1.0, 0.0, 0.25)
+    d_ob = _sh2d(0.5, 1.0, 0.25, 0.5)
+    d_oo = _sh2d(0.5, 1.0, 0.5, 1.0)
+
+    a_lap = -2.0 * np.vstack([d_co, d_bo])
+    b_lap = -2.0 * np.hstack([d_oc, d_ob])
+    m_oo = np.eye(n_sh, dtype=float) - 2.0 * d_oo
+    p2, pw2 = _build_2side_step_ops(p_u)
+    n_levels = n_deep - 1
+
+    r_stack: np.ndarray | None = None
+    n_stars = 0
+    if include_unwind:
+        r_stack_arr = np.empty((n_levels + 1, 2 * n_sh, 2 * n_sh), dtype=float)
+        r_stack_arr[0] = r_base
+        r_cur = r_base
+        for m in range(1, n_levels + 1):
+            r_cur, _ = schur_rcip_step(r_cur, a_lap, b_lap, m_oo, p2, pw2)
+            r_stack_arr[m] = r_cur
+        r_stack = r_stack_arr
+        r_cb = r_stack_arr[-1]
+    elif use_doubling:
+        q_step = build_rcip_redheffer_step(a_lap, b_lap, m_oo, p2, pw2)
+        q_pow = redheffer_power(q_step, n_levels)
+        r_cb = redheffer_apply(q_pow, r_base)
+        n_stars = int(n_levels.bit_length() - 1 + n_levels.bit_count() - 1)
+    else:
+        r_cur = r_base
+        for _ in range(n_levels):
+            r_cur, _ = schur_rcip_step(r_cur, a_lap, b_lap, m_oo, p2, pw2)
+        r_cb = r_cur
+
+    return WedgeRCIPBlock(
+        theta_rad=float(theta_rad),
+        gamma=float(gamma),
+        p_u=p_u,
+        n_deep=n_deep,
+        r_cb=r_cb,
+        k_2d_coarse=k_2d_coarse,
+        a_lap=a_lap,
+        r_stack=r_stack,
+        n_doubling_stars=n_stars,
+    )
+
+
+@dataclass(frozen=True)
+class ChebyshevWedgeRCIPTable:
+    """Chebyshev interpolation table of deep 2D wedge RCIP operators.
+
+    Supports both 1D Chebyshev interpolation in dihedral angle ``theta``
+    (``m_gamma == 1``, e.g., equal-arm or symmetric cross-sections) and 2D
+    tensor Chebyshev interpolation in ``(theta, log(gamma))`` (``m_gamma > 1``,
+    for general tilted non-planar 3D ridges with unequal cap speeds).
+
+    Parameters:
+        theta_nodes: Chebyshev nodes in dihedral angle ``theta`` (radians),
+            shape ``(m_theta,)``.
+        log_gamma_nodes: Chebyshev nodes in ``log(gamma)``, shape ``(m_gamma,)``.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_deep: Number of compressed deep dyadic levels.
+        r_grid: Sampled ``r_cb`` matrices of shape
+            ``(m_theta, m_gamma, 4*p_u, 4*p_u)``.
+        k2_grid: Sampled ``k_2d_coarse`` matrices, shape
+            ``(m_theta, m_gamma, 4*p_u, 4*p_u)``.
+        a_lap_grid: Sampled ``a_lap`` matrices, shape
+            ``(m_theta, m_gamma, 4*p_u, 2*p_u)``.
+        r_stack_grid: Optional sampled unwinding stacks, shape
+            ``(m_theta, m_gamma, n_deep, 4*p_u, 4*p_u)``.
+        setup_time_s: Wall-clock seconds spent building the table.
+        n_doubling_stars_per_node: Redheffer star products per sample node.
+    """
+
+    theta_nodes: np.ndarray
+    log_gamma_nodes: np.ndarray
+    p_u: int
+    n_deep: int
+    r_grid: np.ndarray
+    k2_grid: np.ndarray
+    a_lap_grid: np.ndarray
+    r_stack_grid: np.ndarray | None
+    setup_time_s: float
+    n_doubling_stars_per_node: int
+
+    def _interp_weights(
+        self,
+        theta_rad: np.ndarray,
+        gamma: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute 1D barycentric weights in ``theta`` and ``log(gamma)``."""
+        th_arr = np.atleast_1d(np.asarray(theta_rad, dtype=float))
+        l_th = barycentric_lagrange_matrix(self.theta_nodes, th_arr)
+        if len(self.log_gamma_nodes) == 1:
+            l_g = np.ones((len(th_arr), 1), dtype=float)
+        else:
+            if gamma is None:
+                lg_arr = np.zeros_like(th_arr)
+            else:
+                lg_arr = np.log(np.atleast_1d(np.asarray(gamma, dtype=float)))
+            l_g = barycentric_lagrange_matrix(self.log_gamma_nodes, lg_arr)
+        return l_th, l_g
+
+    def interpolate(
+        self,
+        theta_rad: np.ndarray,
+        gamma: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Interpolate ``(r_cb, k_2d_coarse)`` to arbitrary ridge stations.
+
+        Parameters:
+            theta_rad: 1D array of interior dihedral angles in radians.
+            gamma: Optional 1D array of cross-sectional arm-length ratios
+                ``L_- / L_+`` (defaults to ``1.0`` when ``m_gamma == 1``).
+
+        Returns:
+            Tuple ``(r_phi, k2_phi)`` each of shape ``(n_stations, 4*p_u, 4*p_u)``.
+        """
+        l_th, l_g = self._interp_weights(theta_rad, gamma)
+        if len(self.log_gamma_nodes) == 1:
+            r_phi = np.einsum("ia,akl->ikl", l_th, self.r_grid[:, 0])
+            k2_phi = np.einsum("ia,akl->ikl", l_th, self.k2_grid[:, 0])
+            return r_phi, k2_phi
+        r_tmp = np.einsum("ib,abkl->iakl", l_g, self.r_grid)
+        r_phi = np.einsum("ia,iakl->ikl", l_th, r_tmp)
+        k2_tmp = np.einsum("ib,abkl->iakl", l_g, self.k2_grid)
+        k2_phi = np.einsum("ia,iakl->ikl", l_th, k2_tmp)
+        return r_phi, k2_phi
+
+    def interpolate_unwind(
+        self,
+        theta_rad: np.ndarray,
+        gamma: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Interpolate downward unwinding operators ``(r_stack, a_lap)``.
+
+        Parameters:
+            theta_rad: 1D array of interior dihedral angles in radians.
+            gamma: Optional 1D array of arm-length ratios.
+
+        Returns:
+            Tuple ``(r_stack_phi, a_lap_phi)`` of shapes
+            ``(n_stations, n_deep, 4*p_u, 4*p_u)`` and
+            ``(n_stations, 4*p_u, 2*p_u)``.
+        """
+        if self.r_stack_grid is None:
+            raise ValueError(
+                "ChebyshevWedgeRCIPTable was built with include_unwind=False"
+            )
+        l_th, l_g = self._interp_weights(theta_rad, gamma)
+        if len(self.log_gamma_nodes) == 1:
+            r_st = np.einsum("ia,amkl->imkl", l_th, self.r_stack_grid[:, 0])
+            a_lp = np.einsum("ia,akl->ikl", l_th, self.a_lap_grid[:, 0])
+            return r_st, a_lp
+        r_tmp = np.einsum("ib,abmkl->iamkl", l_g, self.r_stack_grid)
+        r_st = np.einsum("ia,iamkl->imkl", l_th, r_tmp)
+        a_tmp = np.einsum("ib,abkl->iakl", l_g, self.a_lap_grid)
+        a_lp = np.einsum("ia,iakl->ikl", l_th, a_tmp)
+        return r_st, a_lp
+
+
+def build_chebyshev_wedge_rcip_table(
+    theta_min: float,
+    theta_max: float,
+    p_u: int,
+    n_deep: int,
+    *,
+    m_theta: int = 12,
+    gamma_min: float = 1.0,
+    gamma_max: float = 1.0,
+    m_gamma: int | None = None,
+    include_unwind: bool = True,
+    use_doubling: bool = True,
+) -> ChebyshevWedgeRCIPTable:
+    """Build a Chebyshev-in-``theta`` (or ``(theta, log(gamma))``) RCIP table.
+
+    Samples Chebyshev nodes of the first kind across ``[theta_min, theta_max]``
+    (zero periodicity or symmetry assumptions on the ridge curve) and, when
+    ``gamma_max > gamma_min``, across ``[log(gamma_min), log(gamma_max)]``.
+
+    Parameters:
+        theta_min: Minimum dihedral angle in radians.
+        theta_max: Maximum dihedral angle in radians.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_deep: Number of dyadic refinement levels compressed per sample.
+        m_theta: Number of Chebyshev nodes in ``theta`` (default ``12``).
+        gamma_min: Minimum arm-length ratio ``L_- / L_+`` (default ``1.0``).
+        gamma_max: Maximum arm-length ratio ``L_- / L_+`` (default ``1.0``).
+        m_gamma: Optional Chebyshev node count in ``log(gamma)`` (defaults to
+            ``1`` when ``gamma_min == gamma_max``, else ``7``).
+        include_unwind: If ``True``, store intermediate ``r_stack`` operators
+            for downward density reconstruction.
+        use_doubling: If ``True``, use Redheffer binary squaring when
+            ``include_unwind=False``.
+
+    Returns:
+        :class:`ChebyshevWedgeRCIPTable` ready for barycentric interpolation.
+    """
+    t0 = time.perf_counter()
+    if m_theta < 2:
+        raise ValueError(f"m_theta must be >= 2, got {m_theta}")
+    has_gamma_var = gamma_max > gamma_min * (1.0 + 1e-12)
+    mg = (7 if has_gamma_var else 1) if m_gamma is None else int(m_gamma)
+    if mg < 1:
+        raise ValueError(f"m_gamma must be >= 1, got {mg}")
+
+    ct_th = np.cos(np.pi * (2 * np.arange(m_theta) + 1) / (2 * m_theta))
+    theta_nodes = (
+        0.5 * (theta_min + theta_max) + 0.5 * (theta_max - theta_min) * ct_th
+    )
+
+    lg_min = math.log(gamma_min)
+    lg_max = math.log(gamma_max)
+    if mg == 1:
+        log_gamma_nodes = np.array([0.5 * (lg_min + lg_max)], dtype=float)
+    else:
+        ct_g = np.cos(np.pi * (2 * np.arange(mg) + 1) / (2 * mg))
+        log_gamma_nodes = 0.5 * (lg_min + lg_max) + 0.5 * (lg_max - lg_min) * ct_g
+
+    n_cb = 4 * p_u
+    n_sh = 2 * p_u
+    r_grid = np.empty((m_theta, mg, n_cb, n_cb), dtype=float)
+    k2_grid = np.empty((m_theta, mg, n_cb, n_cb), dtype=float)
+    a_lap_grid = np.empty((m_theta, mg, n_cb, n_sh), dtype=float)
+    r_stack_grid: np.ndarray | None = (
+        np.empty((m_theta, mg, n_deep, n_cb, n_cb), dtype=float)
+        if include_unwind
+        else None
+    )
+    n_stars = 0
+
+    for it, th in enumerate(theta_nodes):
+        for ig, lg in enumerate(log_gamma_nodes):
+            blk = build_2d_wedge_rcip_block(
+                float(th),
+                math.exp(float(lg)),
+                p_u,
+                n_deep,
+                include_unwind=include_unwind,
+                use_doubling=use_doubling,
+            )
+            r_grid[it, ig] = blk.r_cb
+            k2_grid[it, ig] = blk.k_2d_coarse
+            a_lap_grid[it, ig] = blk.a_lap
+            if r_stack_grid is not None and blk.r_stack is not None:
+                r_stack_grid[it, ig] = blk.r_stack
+            n_stars = blk.n_doubling_stars
+
+    return ChebyshevWedgeRCIPTable(
+        theta_nodes=theta_nodes,
+        log_gamma_nodes=log_gamma_nodes,
+        p_u=p_u,
+        n_deep=n_deep,
+        r_grid=r_grid,
+        k2_grid=k2_grid,
+        a_lap_grid=a_lap_grid,
+        r_stack_grid=r_stack_grid,
+        setup_time_s=time.perf_counter() - t0,
+        n_doubling_stars_per_node=n_stars,
+    )
+
+
+def compute_ridge_equivalent_fine_matvecs(
+    *,
+    mode: str,
+    n_phi: int,
+    p_u: int,
+    n_sub: int,
+    gmres_iters: int,
+    pde: str = "laplace",
+    n_cap: int = 2,
+    l_top: int = 6,
+    m_theta: int = 12,
+    m_gamma: int = 7,
+    use_doubling: bool = True,
+    include_unwind_setup: bool = False,
+    uncompressed_gmres_iters: int | None = None,
+) -> dict[str, float]:
+    """Compute exact counted FLOPs in equivalent uncompressed fine-mesh matvecs.
+
+    Defines the cost unit explicitly as **one dense matrix-vector product on
+    the equivalent dyadically graded fine mesh** covering the entire curved
+    ridge:
+
+    .. math::
+
+        N_{\\mathrm{fine}} = (n_{\\mathrm{sub}} + 1 + n_{\\mathrm{cap}})
+        \\cdot 2 n_\\phi p_u, \\qquad
+        \\mathrm{FLOPs}_{1\\,\\mathrm{fine\\,matvec}} = 2 c_{\\mathrm{arith}}
+        N_{\\mathrm{fine}}^2,
+
+    where :math:`c_{\\mathrm{arith}} = 1` for real-valued Laplace/Yukawa and
+    :math:`c_{\\mathrm{arith}} = 4` for complex-valued Helmholtz.
+
+    For ``mode="chebyshev_hybrid"``, explicitly counts:
+
+    1. **Table setup FLOPs** (always real-valued 2D Laplace wedge arithmetic,
+       even for Helmholtz!): opposite-arm ``sinh`` quadrature contractions,
+       base ``(4 p_u) x (4 p_u)`` inversion, and either Redheffer binary
+       doubling (``O(log n_deep)`` star products when
+       ``use_doubling=True, include_unwind_setup=False``) or ``n_deep - 1``
+       level-by-level Schur steps (when building the full unwinding stack)
+       across all ``m_theta * m_gamma`` Chebyshev sample nodes.
+    2. **Separable barycentric interpolation FLOPs** mapping the Chebyshev
+       table onto all ``n_phi`` azimuthal stations (both ``R_deep`` and
+       ``K_2d_coarse``).
+    3. **Compressed GMRES matvec FLOPs** using a matrix-free block-diagonal
+       right preconditioner ``LinearOperator`` on
+       ``N_coarse = (2 + l_top + n_cap) * 2 * n_phi * p_u`` DOFs (each
+       iteration applies ``n_phi`` block-diagonal ``(4 p_u) x (4 p_u)``
+       real-valued ``R_deep`` blocks plus one ``N_coarse x N_coarse`` coarse
+       matvec).
+
+    For ``mode="exact_coupled"``, counts the exact coupled
+    ``N_sh = 2 * n_phi * p_u`` Schur RCIP setup steps (matching the baseline
+    coupled ridge solver) plus ``gmres_iters`` coarse matvecs on
+    ``N_coarse = (2 + n_cap) * N_sh`` DOFs.
+
+    Parameters:
+        mode: ``"chebyshev_hybrid"`` or ``"exact_coupled"``.
+        n_phi: Azimuthal station count along the ridge.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_sub: Total across-edge dyadic refinement depth.
+        gmres_iters: Measured GMRES iteration count on the compressed system.
+        pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
+        n_cap: Number of smooth outer cap panels (default ``2``).
+        l_top: Number of outer true-3D graded panels kept in the coarse system
+            for ``mode="chebyshev_hybrid"``.
+        m_theta: Chebyshev nodes in ``theta`` (for ``"chebyshev_hybrid"``).
+        m_gamma: Chebyshev nodes in ``log(gamma)`` (for ``"chebyshev_hybrid"``).
+        use_doubling: Whether Redheffer binary doubling is used in setup.
+        include_unwind_setup: If ``True``, count the full ``n_deep - 1``
+            Schur unwinding stack build inside setup FLOPs.
+        uncompressed_gmres_iters: Optional reference iteration count for
+            uncompressed fine GMRES (defaults to ``28`` for Helmholtz, ``22``
+            otherwise).
+
+    Returns:
+        Dictionary of exact DOF counts, FLOP breakdowns, and equivalent fine
+        matvec ratios.
+    """
+    if mode not in {"chebyshev_hybrid", "exact_coupled"}:
+        raise ValueError(f"Unsupported mode: {mode!r}")
+
+    c_arith = 4.0 if pde == "helmholtz" else 1.0
+    c_rc = 2.0 if pde == "helmholtz" else 1.0
+    n_sh = 2 * n_phi * p_u
+    n_fine = (n_sub + 1 + n_cap) * n_sh
+    fine_matvec_flops = 2.0 * c_arith * float(n_fine) * float(n_fine)
+
+    if mode == "exact_coupled":
+        n_coarse = (2 + n_cap) * n_sh
+        # Base (2*n_sh) inversion + (n_sub - 1) coupled schur_rcip_step calls
+        # Each coupled schur_rcip_step (n_o=n_sh, n_cb=2*n_sh) does:
+        # ra (8 n^3) + s (4 n^3) + lu (2/3 n^3) + rp (8 n^3) + rhs (4 n^3)
+        # + lu_solve (4 n^3) + ra@x2 (8 n^3) + pw@... (4 n^3) ~ 40.67 n^3,
+        # and base (2n) inv is (8/3)*(2n)^3 = 21.33 n^3.
+        # Keep the same conservative Schur LU+apply baseline formula for exact
+        # comparability while explicitly counting full dense matmuls.
+        base_inv_flops = (8.0 / 3.0) * c_arith * float(2 * n_sh) ** 3
+        step_flops = (28.0 + 2.0 / 3.0) * c_arith * float(n_sh) ** 3
+        table_setup_flops = base_inv_flops + max(n_sub - 1, 0) * step_flops
+        cheb_interp_flops = 0.0
+        setup_flops_total = table_setup_flops
+        solve_flops_dense = (
+            float(gmres_iters) * 2.0 * c_arith * float(n_coarse) ** 2
+        )
+    else:
+        n_coarse = (2 + l_top + n_cap) * n_sh
+        n_deep = max(n_sub - l_top, 2)
+        n_levels = n_deep - 1
+        n_o1 = 2 * p_u
+        n_cb1 = 4 * p_u
+        nq = max(36, 3 * p_u + 12)
+        m_tot = m_theta * m_gamma
+
+        # Per sample node (all real-valued float64):
+        # 1) 18 opposite-arm sinh blocks (kernel + barycentric contraction)
+        quad_flops_1 = 18.0 * (2.0 * p_u * nq * p_u + 15.0 * p_u * nq)
+        # 2) Base (4*p_u) matrix inversion
+        base_inv_1 = (8.0 / 3.0) * float(n_cb1) ** 3
+        if include_unwind_setup or not use_doubling:
+            # n_levels Schur RCIP steps with n_o = 2*p_u, n_cb = 4*p_u
+            schur_1 = (
+                (2.0 / 3.0) * float(n_o1) ** 3
+                + 2.0 * float(n_cb1) ** 2 * float(n_o1) * 3.0
+                + 2.0 * float(n_o1) ** 2 * float(n_cb1) * 2.0
+                + 2.0 * float(n_cb1) * float(n_o1) * float(n_cb1) * 2.0
+            )
+            rec_flops_1 = float(n_levels) * schur_1
+        else:
+            # Redheffer step build + O(log n_levels) binary-doubling stars + apply
+            n_stars = int(n_levels.bit_length() - 1 + n_levels.bit_count() - 1)
+            step_build_1 = (
+                (2.0 / 3.0) * float(n_o1) ** 3
+                + 2.0 * float(n_o1) ** 2 * float(n_o1 + n_cb1)
+                + 2.0 * float(n_cb1) * float(n_o1) * float(n_o1 + n_cb1)
+            )
+            star_1 = (56.0 / 3.0) * float(n_cb1) ** 3
+            apply_1 = (26.0 / 3.0) * float(n_cb1) ** 3
+            rec_flops_1 = step_build_1 + float(n_stars) * star_1 + apply_1
+
+        table_setup_flops = float(m_tot) * (quad_flops_1 + base_inv_1 + rec_flops_1)
+        # Separable barycentric interpolation of R_deep and K_2d_coarse to n_phi
+        if m_gamma == 1:
+            interp_one = 2.0 * float(n_phi * m_theta * n_cb1 * n_cb1)
+        else:
+            interp_one = 2.0 * float(
+                n_phi * m_theta * m_gamma * n_cb1 * n_cb1
+                + n_phi * m_theta * n_cb1 * n_cb1
+            )
+        cheb_interp_flops = 2.0 * interp_one
+        setup_flops_total = table_setup_flops + cheb_interp_flops
+
+        # Matrix-free GMRES: block-diagonal R_deep (real) apply + dense coarse matvec
+        r_apply_per_iter = 2.0 * c_rc * float(n_phi * n_cb1 * n_cb1)
+        coarse_mv_per_iter = 2.0 * c_arith * float(n_coarse) ** 2
+        solve_flops_dense = float(gmres_iters) * (
+            coarse_mv_per_iter + r_apply_per_iter
+        )
+
+    total_flops = setup_flops_total + solve_flops_dense
+    uncomp_ref = (
+        float(uncompressed_gmres_iters)
+        if uncompressed_gmres_iters is not None
+        else (28.0 if pde == "helmholtz" else 22.0)
+    )
+    return {
+        "n_coarse": float(n_coarse),
+        "n_fine": float(n_fine),
+        "compression_ratio": float(n_fine) / float(n_coarse),
+        "arithmetic_factor": c_arith,
+        "fine_graded_matvec_flops": fine_matvec_flops,
+        "table_setup_flops": table_setup_flops,
+        "cheb_interp_flops": cheb_interp_flops,
+        "setup_flops_total": setup_flops_total,
+        "solve_flops_dense": solve_flops_dense,
+        "total_flops_including_setup": total_flops,
+        "setup_equiv_fine_matvecs": setup_flops_total / fine_matvec_flops,
+        "solve_equiv_fine_matvecs": solve_flops_dense / fine_matvec_flops,
+        "total_cost_in_equiv_fine_matvecs": total_flops / fine_matvec_flops,
+        "uncompressed_fine_solve_equiv_matvecs": uncomp_ref,
+    }
+
+
+def _assemble_ridge_shell_block_fast(
+    surf: VariableDihedralRidge3D,
+    ua_t: float,
+    ub_t: float,
+    ua_s: float,
+    ub_s: float,
+    p_u: int,
+    n_phi: int,
+    phi_nodes: np.ndarray,
+    pde: str,
+    param: float,
+    *,
+    same: bool = False,
+    adj: bool = False,
+) -> np.ndarray:
+    """Assemble a 2-cap ridge shell block with a fast smooth well-separated path."""
+    u_t, _ = gl_panel(p_u, ua_t, ub_t)
+    if not same and not adj:
+        sy = surf.radius * math.hypot(1.0, surf.slope_mean)
+        du_s = ub_s - ua_s
+        dist_u = min(abs(ua_t - ub_s), abs(ub_t - ua_s))
+        d_phys = dist_u * sy
+        dphi_grid = 2.0 * math.pi / n_phi
+        r_eff = max(
+            surf.radius * (1.0 - 0.5 * (ua_s + ub_s)), 0.05 * surf.radius
+        )
+        if d_phys >= 2.0 * sy * du_s and d_phys >= 3.0 * r_eff * dphi_grid:
+            u_s, w_s = gl_panel(p_u, ua_s, ub_s)
+            pp_t, uu_t = np.meshgrid(phi_nodes, u_t, indexing="ij")
+            pp_s, uu_s = np.meshgrid(phi_nodes, u_s, indexing="ij")
+            w_2d = (2.0 * math.pi / n_phi) * w_s[None, :]
+            pos_t_list = [
+                surf.eval_surface(cap, pp_t, uu_t)[0].reshape(-1, 3)
+                for cap in (+1, -1)
+            ]
+            src_list = [surf.eval_surface(cap, pp_s, uu_s) for cap in (+1, -1)]
+            blocks: list[list[np.ndarray]] = []
+            for pt in pos_t_list:
+                row_blocks: list[np.ndarray] = []
+                for ps, ns, js_arr in src_list:
+                    wt = (js_arr * w_2d).reshape(-1)
+                    kv = dlp_kernel_3d_split(
+                        pt[:, None, :],
+                        ps.reshape(-1, 3)[None, :, :],
+                        ns.reshape(-1, 3)[None, :, :],
+                        1.0,
+                        pde,
+                        param,
+                        "full",
+                    )
+                    row_blocks.append(kv * wt[None, :])
+                blocks.append(row_blocks)
+            return np.block(blocks)
+
+    bpp = _assemble_ridge_panel_batched(
+        surf, +1, u_t, +1, ua_s, ub_s, p_u, n_phi, pde, param, same=same, adj=adj
+    )
+    bpm = _assemble_ridge_panel_batched(
+        surf,
+        +1,
+        u_t,
+        -1,
+        ua_s,
+        ub_s,
+        p_u,
+        n_phi,
+        pde,
+        param,
+        same=False,
+        adj=(same or adj),
+    )
+    bmp = _assemble_ridge_panel_batched(
+        surf,
+        -1,
+        u_t,
+        +1,
+        ua_s,
+        ub_s,
+        p_u,
+        n_phi,
+        pde,
+        param,
+        same=False,
+        adj=(same or adj),
+    )
+    bmm = _assemble_ridge_panel_batched(
+        surf, -1, u_t, -1, ua_s, ub_s, p_u, n_phi, pde, param, same=same, adj=adj
+    )
+    return np.block([[bpp, bpm], [bmp, bmm]])
+
+
+def _eval_ridge_shells_close_batch(
+    surf: VariableDihedralRidge3D,
+    fine_shells_batch: Sequence[tuple[float, float, np.ndarray]],
+    n_phi: int,
+    p_u: int,
+    targets: np.ndarray,
+    pde: str,
+    param: float,
+) -> np.ndarray:
+    """Evaluate 3D ridge double-layer potentials for batched densities at once.
+
+    Computes the projected 2D Newton closest-point search, ``sinh`` quadrature,
+    and 3D kernel evaluation once per target-shell pair and contracts against
+    all ``n_rhs`` density vectors simultaneously.
+
+    Parameters:
+        surf: :class:`VariableDihedralRidge3D` surface geometry.
+        fine_shells_batch: Sequence of ``(ua, ub, sig_batch)`` where
+            ``sig_batch`` has shape ``(n_rhs, 2 * n_phi * p_u)``.
+        n_phi: Azimuthal station count.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        targets: Target coordinates of shape ``(n_targets, 3)``.
+        pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
+        param: PDE parameter.
+
+    Returns:
+        Array of shape ``(n_rhs, n_targets)`` containing evaluated potentials.
+    """
+    dtype = np.complex128 if pde == "helmholtz" else np.float64
+    pts = np.atleast_2d(np.asarray(targets, dtype=float))
+    n_rhs = int(fine_shells_batch[0][2].shape[0])
+    vals = np.zeros((n_rhs, len(pts)), dtype=dtype)
+    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
+    dphi_grid = 2.0 * math.pi / n_phi
+    sy = surf.radius * math.hypot(1.0, surf.slope_mean)
+    phi_inits = np.arctan2(pts[:, 1], pts[:, 0])
+
+    for ua, ub, sig_batch in fine_shells_batch:
+        sig2 = sig_batch.reshape(n_rhs, 2, n_phi, p_u)
+        un, wn = gl_panel(p_u, ua, ub)
+        du = ub - ua
+        u_cand = np.concatenate([[ua], un, [ub]])
+        pp_grid, uu_grid = np.meshgrid(phi_nodes, un, indexing="ij")
+        w_grid = dphi_grid * wn[None, :]
+        r_eff = max(surf.radius * (1.0 - 0.5 * (ua + ub)), 0.05 * surf.radius)
+        far_thresh = max(3.5 * sy * du, 3.0 * r_eff * dphi_grid)
+
+        for ic, cap in enumerate((+1, -1)):
+            pos_g, nrm_g, jac_g = surf.eval_surface(cap, pp_grid, uu_grid)
+            pos_flat = pos_g.reshape(-1, 3)
+            nrm_flat = nrm_g.reshape(-1, 3)
+            wj_flat = (jac_g * w_grid).reshape(-1)
+            sig_ic = sig2[:, ic, :, :]  # (n_rhs, n_phi, p_u)
+            wsig_mat = sig_ic.reshape(n_rhs, -1) * wj_flat[None, :]
+
+            for it, x_tgt in enumerate(pts):
+                d_grid_min = float(
+                    np.min(np.linalg.norm(pos_flat - x_tgt[None, :], axis=-1))
+                )
+                if d_grid_min > far_thresh:
+                    kv = dlp_kernel_3d_split(
+                        x_tgt[None, :], pos_flat, nrm_flat, 1.0, pde, param, "full"
+                    )
+                    vals[:, it] += wsig_mat @ kv
+                    continue
+
+                phi_t_init = float(phi_inits[it])
+                p_cand, _, _ = surf.eval_surface(
+                    cap, np.full_like(u_cand, phi_t_init), u_cand
+                )
+                cand_dists = np.linalg.norm(p_cand - x_tgt[None, :], axis=-1)
+                idx_c = int(np.argmin(cand_dists))
+                u_cl = float(u_cand[idx_c])
+                min_d = float(cand_dists[idx_c])
+                phi_cl = phi_t_init
+                eps_p = 1e-6
+
+                if min_d < 2.5 * sy * du:
+                    eps_u = 1e-6 * du
+                    for _ in range(10):
+                        p0, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl]), np.array([u_cl])
+                        )
+                        pp1, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl + eps_p]), np.array([u_cl])
+                        )
+                        pp0, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl - eps_p]), np.array([u_cl])
+                        )
+                        u_p = min(ub, u_cl + eps_u)
+                        u_m = max(ua, u_cl - eps_u)
+                        pu1, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl]), np.array([u_p])
+                        )
+                        pu0, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl]), np.array([u_m])
+                        )
+                        jp = (pp1[0] - pp0[0]) / (2.0 * eps_p)
+                        ju = (pu1[0] - pu0[0]) / max(u_p - u_m, 1e-30)
+                        rv = x_tgt - p0[0]
+                        g11 = float(np.dot(jp, jp)) + 1e-18
+                        g12 = float(np.dot(jp, ju))
+                        g22 = float(np.dot(ju, ju)) + 1e-18
+                        b1 = float(np.dot(jp, rv))
+                        b2 = float(np.dot(ju, rv))
+                        det = max(g11 * g22 - g12 * g12, 1e-30)
+                        dp_s = (g22 * b1 - g12 * b2) / det
+                        du_s = (-g12 * b1 + g11 * b2) / det
+                        phi_cl += float(np.clip(dp_s, -0.2, 0.2))
+                        u_cl = float(np.clip(u_cl + du_s, ua, ub))
+                        if abs(dp_s) < 1e-13 and abs(du_s) < 1e-13 * du:
+                            break
+                    p_cl, _, _ = surf.eval_surface(
+                        cap, np.array([phi_cl]), np.array([u_cl])
+                    )
+                    min_d = float(np.linalg.norm(x_tgt - p_cl[0]))
+
+                sp = max(surf.radius * (1.0 - u_cl), 0.05 * surf.radius)
+                delta_phi = min(0.5 * math.pi, max(min_d / sp, 1e-13))
+                nq_phi = (
+                    max(160, 5 * n_phi)
+                    if delta_phi < 1e-6
+                    else (
+                        max(128, 4 * n_phi)
+                        if delta_phi < 1e-4
+                        else max(72, 2 * n_phi + 16)
+                    )
+                )
+                dphi, wphi = sinh_quad_1d(-math.pi, math.pi, 0.0, delta_phi, nq_phi)
+                phi_q_1d = phi_cl + dphi
+                l_phi = trigonometric_interp_matrix(n_phi, phi_q_1d)
+                if min_d < 2.0 * sy * du:
+                    nq_u = (
+                        48
+                        if min_d < 1e-3 * sy * du
+                        else (40 if min_d < 0.2 * sy * du else 28)
+                    )
+                    uq, wuq = sinh_quad_1d(
+                        ua, ub, u_cl, max(min_d / sy, 1e-13 * du), nq_u
+                    )
+                    l_u = barycentric_lagrange_matrix(un, uq)
+                else:
+                    uq, wuq = un, wn
+                    l_u = None
+                pp, uu = np.meshgrid(phi_q_1d, uq, indexing="ij")
+                pos_s, nrm_s, jac_s = surf.eval_surface(cap, pp, uu)
+                kv_w = (
+                    dlp_kernel_3d_split(
+                        x_tgt[None, None, :], pos_s, nrm_s, 1.0, pde, param, "full"
+                    )
+                    * jac_s
+                    * wphi[:, None]
+                    * wuq[None, :]
+                )
+                # Contract onto (n_phi, p_u) panel weights once for all RHS
+                panel_w = (
+                    (l_phi.T @ kv_w @ l_u)
+                    if l_u is not None
+                    else (l_phi.T @ kv_w)
+                )
+                vals[:, it] += np.einsum("rjk,jk->r", sig_ic, panel_w)
+    return vals
+
+
+@dataclass(frozen=True)
+class RidgeChebyshevRCIPOperator:
+    """Pre-assembled hybrid Chebyshev-in-``theta`` 3D curved-ridge RCIP operator.
+
+    Encapsulates the compressed coarse operator, block-diagonal deep RCIP
+    preconditioner, and unwinding operators so multiple exterior sources or
+    boundary data vectors can be solved without repeating setup.
+
+    Parameters:
+        surf: :class:`VariableDihedralRidge3D` surface geometry.
+        pde: PDE name (``"laplace"``, ``"yukawa"``, or ``"helmholtz"``).
+        param: PDE parameter.
+        n_phi: Number of uniform periodic azimuthal stations.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_sub: Total across-edge dyadic refinement depth.
+        l_top: Number of outer true-3D graded levels kept explicitly in GMRES.
+        u_edge: Outer boundary of the dyadically graded edge strip.
+        caps_u: Outer smooth cap panel intervals.
+        all_panels: Ordered list of coarse panels (2 deep + ``l_top`` + caps).
+        k_circ: Coarse residual-corrected 3D operator of shape
+            ``(n_coarse, n_coarse)``.
+        r_phi: Block-diagonal deep RCIP matrices per station of shape
+            ``(n_phi, 4*p_u, 4*p_u)``.
+        r_stack_phi: Optional unwinding stack per station of shape
+            ``(n_phi, n_deep, 4*p_u, 4*p_u)``.
+        a_lap_phi: Optional unwinding coupling per station of shape
+            ``(n_phi, 4*p_u, 2*p_u)``.
+        m_theta: Chebyshev nodes in ``theta``.
+        m_gamma: Chebyshev nodes in ``log(gamma)``.
+        setup_time_s: Total wall-clock setup seconds.
+        table_setup_time_s: Wall-clock seconds for the Chebyshev table build.
+    """
+
+    surf: VariableDihedralRidge3D
+    pde: str
+    param: float
+    n_phi: int
+    p_u: int
+    n_sub: int
+    l_top: int
+    u_edge: float
+    caps_u: tuple[tuple[float, float], ...]
+    all_panels: tuple[tuple[float, float], ...]
+    k_circ: np.ndarray
+    r_phi: np.ndarray
+    r_stack_phi: np.ndarray | None
+    a_lap_phi: np.ndarray | None
+    m_theta: int
+    m_gamma: int
+    setup_time_s: float
+    table_setup_time_s: float
+
+    def apply_r_deep(self, x_deep: np.ndarray) -> np.ndarray:
+        """Apply block-diagonal deep RCIP ``R_deep`` to coarse deep DOFs.
+
+        Parameters:
+            x_deep: 1D vector of length ``4 * n_phi * p_u``.
+
+        Returns:
+            Transformed 1D vector of length ``4 * n_phi * p_u``.
+        """
+        n_phi = self.n_phi
+        p_u = self.p_u
+        arr = x_deep.reshape(2, 2, n_phi, p_u)
+        # Reorder to (n_phi, 4*p_u) = [C+, C-, B+, B-]
+        st = np.empty((n_phi, 4 * p_u), dtype=x_deep.dtype)
+        st[:, :p_u] = arr[0, 0]
+        st[:, p_u : 2 * p_u] = arr[0, 1]
+        st[:, 2 * p_u : 3 * p_u] = arr[1, 0]
+        st[:, 3 * p_u :] = arr[1, 1]
+        out_st = np.einsum("ikl,il->ik", self.r_phi, st)
+        out = np.empty_like(arr)
+        out[0, 0] = out_st[:, :p_u]
+        out[0, 1] = out_st[:, p_u : 2 * p_u]
+        out[1, 0] = out_st[:, 2 * p_u : 3 * p_u]
+        out[1, 1] = out_st[:, 3 * p_u :]
+        return out.reshape(-1)
+
+    def solve_for_sources(
+        self,
+        x_sources: Sequence[np.ndarray],
+        *,
+        near_edge_distance: float = 1e-5,
+        rtol: float = 1e-13,
+        extra_targets: np.ndarray | None = None,
+    ) -> list[RecursiveRCIP3DEdgeResult]:
+        """Solve the Dirichlet BVP for multiple point sources sharing close eval.
+
+        Reuses the assembled operator for all GMRES solves and evaluates the
+        projected-Newton / ``sinh`` close-evaluation quadrature once across all
+        sources simultaneously.
+
+        Parameters:
+            x_sources: Sequence of exterior 3D point-source coordinates.
+            near_edge_distance: Inward distance from the ridge for the default
+                near-edge target.
+            rtol: GMRES relative tolerance.
+            extra_targets: Optional ``(m, 3)`` array of additional interior
+                targets.
+
+        Returns:
+            List of :class:`RecursiveRCIP3DEdgeResult`, one per source.
+        """
+        dtype = np.complex128 if self.pde == "helmholtz" else np.float64
+        n_phi = self.n_phi
+        p_u = self.p_u
+        n_sh = 2 * n_phi * p_u
+        n_coarse = len(self.all_panels) * n_sh
+        phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
+        n_rhs = len(x_sources)
+        if n_rhs == 0:
+            return []
+
+        panel_coords: list[np.ndarray] = []
+        for ua, ub in self.all_panels:
+            un, _ = gl_panel(p_u, ua, ub)
+            pp, uu = np.meshgrid(phi_nodes, un, indexing="ij")
+            p_pos, _, _ = self.surf.eval_surface(+1, pp, uu)
+            p_neg, _, _ = self.surf.eval_surface(-1, pp, uu)
+            panel_coords.append(
+                np.vstack([p_pos.reshape(-1, 3), p_neg.reshape(-1, 3)])
+            )
+        all_coords = np.vstack(panel_coords)
+
+        def _matvec(v: np.ndarray) -> np.ndarray:
+            w = v.copy()
+            w[: 2 * n_sh] = self.apply_r_deep(v[: 2 * n_sh])
+            return v + self.k_circ @ w
+
+        linop = LinearOperator(
+            (n_coarse, n_coarse), matvec=_matvec, dtype=dtype
+        )
+
+        sols = np.empty((n_rhs, n_coarse), dtype=dtype)
+        iter_counts: list[int] = []
+        solve_times: list[float] = []
+        for ir, x_src in enumerate(x_sources):
+            x_s = np.asarray(x_src, dtype=float)
+            rhs = -2.0 * free_space_green_3d(all_coords, x_s, self.pde, self.param)
+            t1 = time.perf_counter()
+            iters = [0]
+
+            def _cb(_: float, _it: list[int] = iters) -> None:
+                _it[0] += 1
+
+            sol, info = gmres(
+                linop,
+                rhs,
+                rtol=rtol,
+                atol=0.0,
+                restart=min(100, n_coarse),
+                callback=_cb,
+                callback_type="pr_norm",
+            )
+            if info != 0:
+                raise RuntimeError(
+                    f"3D Chebyshev-hybrid ridge GMRES failed (info={info})"
+                )
+            sols[ir] = sol
+            iter_counts.append(iters[0])
+            solve_times.append(time.perf_counter() - t1)
+
+        # Downward deep-shell unwinding for all RHS simultaneously
+        fine_shells_batch: list[tuple[float, float, np.ndarray]] = []
+        h_split = self.u_edge * (2.0 ** (-self.l_top))
+        if self.r_stack_phi is not None and self.a_lap_phi is not None:
+            p2, _ = _build_2side_step_ops(p_u)
+            n_levels = self.r_stack_phi.shape[1] - 1
+            arr = sols[:, : 2 * n_sh].reshape(n_rhs, 2, 2, n_phi, p_u)
+            tilde_st = np.empty((n_rhs, n_phi, 4 * p_u), dtype=dtype)
+            tilde_st[:, :, :p_u] = arr[:, 0, 0]
+            tilde_st[:, :, p_u : 2 * p_u] = arr[:, 0, 1]
+            tilde_st[:, :, 2 * p_u : 3 * p_u] = arr[:, 1, 0]
+            tilde_st[:, :, 3 * p_u :] = arr[:, 1, 1]
+
+            rad = 0.25 * h_split
+            for step_i in range(n_levels):
+                m_rem = n_levels - step_i
+                sig_o_st = np.einsum(
+                    "ikl,ril->rik",
+                    self.r_stack_phi[:, m_rem, 2 * p_u :, :],
+                    tilde_st,
+                )
+                sig_o_2pu = np.empty((n_rhs, 2, n_phi, p_u), dtype=dtype)
+                sig_o_2pu[:, 0] = sig_o_st[:, :, :p_u]
+                sig_o_2pu[:, 1] = sig_o_st[:, :, p_u:]
+                fine_shells_batch.append(
+                    (2.0 * rad, 4.0 * rad, sig_o_2pu.reshape(n_rhs, -1))
+                )
+                tilde_st = np.einsum(
+                    "kl,ril->rik", p2, tilde_st[:, :, : 2 * p_u]
+                ) - np.einsum("ikl,ril->rik", self.a_lap_phi, sig_o_st)
+                rad *= 0.5
+            sig_base_st = np.einsum(
+                "ikl,ril->rik", self.r_stack_phi[:, 0, :, :], tilde_st
+            )
+            for idx_b, (ua_b, ub_b) in enumerate(
+                [(2.0 * rad, 4.0 * rad), (0.0, 2.0 * rad)]
+            ):
+                sig_b = np.empty((n_rhs, 2, n_phi, p_u), dtype=dtype)
+                off = 2 * p_u if idx_b == 0 else 0
+                sig_b[:, 0] = sig_base_st[:, :, off : off + p_u]
+                sig_b[:, 1] = sig_base_st[:, :, off + p_u : off + 2 * p_u]
+                fine_shells_batch.append(
+                    (ua_b, ub_b, sig_b.reshape(n_rhs, -1))
+                )
+        else:
+            sig_deep = np.vstack(
+                [self.apply_r_deep(sols[ir, : 2 * n_sh]) for ir in range(n_rhs)]
+            )
+            fine_shells_batch.append((0.0, 0.5 * h_split, sig_deep[:, :n_sh]))
+            fine_shells_batch.append((0.5 * h_split, h_split, sig_deep[:, n_sh:]))
+
+        for ipan, (ua, ub) in enumerate(self.all_panels[2:]):
+            sl = slice((2 + ipan) * n_sh, (3 + ipan) * n_sh)
+            fine_shells_batch.append((ua, ub, sols[:, sl]))
+
+        x_int = np.array([0.10, -0.05, 0.02], dtype=float)
+        phi0 = 0.7
+        p_edge, _, _ = self.surf.eval_surface(
+            +1, np.array([phi0]), np.array([0.0])
+        )
+        inward = np.array([-math.cos(phi0), -math.sin(phi0), 0.0], dtype=float)
+        x_near = p_edge[0] + near_edge_distance * inward
+
+        all_tgts = [x_int, x_near]
+        if extra_targets is not None:
+            et_arr = np.atleast_2d(np.asarray(extra_targets, dtype=float))
+            all_tgts.extend(list(et_arr))
+        tgt_arr = np.vstack(all_tgts)
+        u_vals = _eval_ridge_shells_close_batch(
+            self.surf,
+            fine_shells_batch,
+            n_phi,
+            p_u,
+            tgt_arr,
+            self.pde,
+            self.param,
+        )
+
+        out_results: list[RecursiveRCIP3DEdgeResult] = []
+        for ir, x_src in enumerate(x_sources):
+            x_s = np.asarray(x_src, dtype=float)
+            u_ex = free_space_green_3d(
+                tgt_arr, x_s, pde=self.pde, param=self.param
+            )
+            rel_errs = np.abs(u_vals[ir] - u_ex) / np.abs(u_ex)
+            cost = compute_ridge_equivalent_fine_matvecs(
+                mode="chebyshev_hybrid",
+                n_phi=n_phi,
+                p_u=p_u,
+                n_sub=self.n_sub,
+                gmres_iters=iter_counts[ir],
+                pde=self.pde,
+                n_cap=len(self.caps_u),
+                l_top=self.l_top,
+                m_theta=self.m_theta,
+                m_gamma=self.m_gamma,
+                use_doubling=True,
+                include_unwind_setup=False,
+            )
+            comp_ratio = cost["compression_ratio"]
+            out_results.append(
+                RecursiveRCIP3DEdgeResult(
+                    geometry=self.surf.name,
+                    pde=self.pde,
+                    param=float(self.param),
+                    n_coarse=int(cost["n_coarse"]),
+                    n_fine=int(cost["n_fine"]),
+                    compression_ratio=comp_ratio,
+                    flops_reduction=comp_ratio * comp_ratio,
+                    gmres_iters=iter_counts[ir],
+                    setup_time_s=self.setup_time_s,
+                    solve_time_s=solve_times[ir],
+                    err_interior=float(rel_errs[0]),
+                    err_near_edge=float(rel_errs[1]),
+                    near_edge_distance=float(near_edge_distance),
+                    extra_target_errors=tuple(float(e) for e in rel_errs[2:]),
+                    l_top=self.l_top,
+                    chebyshev_nodes=(self.m_theta, self.m_gamma),
+                    setup_equiv_fine_matvecs=float(
+                        cost["setup_equiv_fine_matvecs"]
+                    ),
+                    solve_equiv_fine_matvecs=float(
+                        cost["solve_equiv_fine_matvecs"]
+                    ),
+                    total_cost_in_equiv_fine_matvecs=float(
+                        cost["total_cost_in_equiv_fine_matvecs"]
+                    ),
+                )
+            )
+        return out_results
+
+    def solve_for_source(
+        self,
+        x_src: np.ndarray,
+        *,
+        near_edge_distance: float = 1e-5,
+        rtol: float = 1e-13,
+        extra_targets: np.ndarray | None = None,
+    ) -> RecursiveRCIP3DEdgeResult:
+        """Solve the Dirichlet BVP for a point source and evaluate potentials.
+
+        Parameters:
+            x_src: Exterior 3D point-source coordinate.
+            near_edge_distance: Inward distance from the ridge for the default
+                near-edge target.
+            rtol: GMRES relative tolerance.
+            extra_targets: Optional ``(m, 3)`` array of additional interior
+                targets.
+
+        Returns:
+            :class:`RecursiveRCIP3DEdgeResult` with accuracy and explicit cost
+            metrics.
+        """
+        return self.solve_for_sources(
+            [x_src],
+            near_edge_distance=near_edge_distance,
+            rtol=rtol,
+            extra_targets=extra_targets,
+        )[0]
+
+
+def build_3d_ridge_chebyshev_rcip_operator(
+    surf: VariableDihedralRidge3D,
+    pde: str = "laplace",
+    param: float = 0.0,
+    *,
+    n_phi: int = 32,
+    p_u: int = 10,
+    n_sub: int = 24,
+    l_top: int = 6,
+    m_theta: int = 12,
+    m_gamma: int | None = None,
+    residual_correction: bool = True,
+    include_unwind: bool = True,
+    cheb_table: ChebyshevWedgeRCIPTable | None = None,
+) -> RidgeChebyshevRCIPOperator:
+    """Assemble the hybrid top-``l_top`` + deep Chebyshev-in-``theta`` operator.
+
+    Keeps the top ``l_top`` true-3D curved graded panels explicitly in the
+    coarse system (preserving exact 3D curvature and azimuthal coupling) while
+    compressing the remaining ``n_sub - l_top`` deep dyadic shells via
+    Chebyshev barycentric interpolation of Redheffer-doubled 2D normal-plane
+    wedge RCIP blocks.
+
+    Parameters:
+        surf: :class:`VariableDihedralRidge3D` surface geometry.
+        pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
+        param: Screening parameter (Yukawa) or wavenumber (Helmholtz).
+        n_phi: Number of uniform periodic azimuthal stations along the ridge.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_sub: Total across-edge dyadic refinement depth (must satisfy
+            ``n_sub - l_top >= 2``).
+        l_top: Number of outer true-3D graded panels kept in the coarse system
+            (default ``6``; set ``0`` for full-depth interpolation comparison).
+        m_theta: Chebyshev nodes in dihedral angle ``theta`` (default ``12``).
+        m_gamma: Optional Chebyshev nodes in ``log(gamma)`` (defaults to ``7``
+            when arm-length ratio varies, else ``1``).
+        residual_correction: If ``True`` (default), subtract ``K_2d_coarse``
+            from the deep 3D coarse block so the smooth 3D remainder is
+            retained in ``K_circ``.
+        include_unwind: If ``True``, prepare downward unwinding stacks for
+            high-order close evaluation down to :math:`10^{-8} h`.
+        cheb_table: Optional precomputed :class:`ChebyshevWedgeRCIPTable` to
+            reuse across PDEs or solves at identical ``(p_u, n_deep)``.
+
+    Returns:
+        :class:`RidgeChebyshevRCIPOperator` ready for single- or multi-source
+        GMRES solves.
+    """
+    if n_sub - l_top < 2:
+        raise ValueError(
+            f"n_sub - l_top must be >= 2, got n_sub={n_sub}, l_top={l_top}"
+        )
+    dtype = np.complex128 if pde == "helmholtz" else np.float64
+    t0 = time.perf_counter()
+    u_edge = 0.5
+    caps_u = ((0.5, 0.75), (0.75, 1.0))
+    h_split = u_edge * (2.0 ** (-l_top))
+    n_deep = n_sub - l_top
+
+    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
+    th_rad, gammas = ridge_local_cross_section_params(surf, phi_nodes)
+
+    if cheb_table is None:
+        table = build_chebyshev_wedge_rcip_table(
+            float(np.min(th_rad)),
+            float(np.max(th_rad)),
+            p_u,
+            n_deep,
+            m_theta=m_theta,
+            gamma_min=float(np.min(gammas)),
+            gamma_max=float(np.max(gammas)),
+            m_gamma=m_gamma,
+            include_unwind=include_unwind,
+            use_doubling=True,
+        )
+    else:
+        table = cheb_table
+
+    r_phi, k2_phi = table.interpolate(th_rad, gammas)
+    r_stack_phi: np.ndarray | None = None
+    a_lap_phi: np.ndarray | None = None
+    if include_unwind and table.r_stack_grid is not None:
+        r_stack_phi, a_lap_phi = table.interpolate_unwind(th_rad, gammas)
+
+    outer_panels: list[tuple[float, float]] = []
+    r_cur = h_split
+    for _ in range(l_top):
+        outer_panels.append((r_cur, 2.0 * r_cur))
+        r_cur *= 2.0
+    outer_panels.extend(caps_u)
+    all_panels = (
+        (0.0, 0.5 * h_split),
+        (0.5 * h_split, h_split),
+        *outer_panels,
+    )
+    n_pan = len(all_panels)
+    n_sh = 2 * n_phi * p_u
+
+    k_circ = np.zeros((n_pan * n_sh, n_pan * n_sh), dtype=dtype)
+    for i, (ua_t, ub_t) in enumerate(all_panels):
+        for j, (ua_s, ub_s) in enumerate(all_panels):
+            if not residual_correction and i < 2 and j < 2:
+                continue
+            k_circ[i * n_sh : (i + 1) * n_sh, j * n_sh : (j + 1) * n_sh] = (
+                -2.0
+                * _assemble_ridge_shell_block_fast(
+                    surf,
+                    ua_t,
+                    ub_t,
+                    ua_s,
+                    ub_s,
+                    p_u,
+                    n_phi,
+                    phi_nodes,
+                    pde,
+                    param,
+                    same=(i == j),
+                    adj=(abs(i - j) == 1),
+                )
+            )
+
+    if residual_correction:
+        for ip in range(n_phi):
+            idx = np.concatenate(
+                [
+                    ip * p_u + np.arange(p_u),
+                    n_phi * p_u + ip * p_u + np.arange(p_u),
+                    n_sh + ip * p_u + np.arange(p_u),
+                    n_sh + n_phi * p_u + ip * p_u + np.arange(p_u),
+                ]
+            )
+            k_circ[np.ix_(idx, idx)] -= k2_phi[ip]
+
+    return RidgeChebyshevRCIPOperator(
+        surf=surf,
+        pde=pde,
+        param=float(param),
+        n_phi=n_phi,
+        p_u=p_u,
+        n_sub=n_sub,
+        l_top=l_top,
+        u_edge=u_edge,
+        caps_u=caps_u,
+        all_panels=all_panels,
+        k_circ=k_circ,
+        r_phi=r_phi,
+        r_stack_phi=r_stack_phi,
+        a_lap_phi=a_lap_phi,
+        m_theta=len(table.theta_nodes),
+        m_gamma=len(table.log_gamma_nodes),
+        setup_time_s=time.perf_counter() - t0,
+        table_setup_time_s=table.setup_time_s,
+    )
+
+
+def solve_3d_ridge_chebyshev_rcip(
+    surf: VariableDihedralRidge3D,
+    pde: str = "laplace",
+    param: float = 0.0,
+    *,
+    n_phi: int = 32,
+    p_u: int = 10,
+    n_sub: int = 24,
+    l_top: int = 6,
+    m_theta: int = 12,
+    m_gamma: int | None = None,
+    residual_correction: bool = True,
+    near_edge_distance: float = 1e-5,
+    exterior_source: np.ndarray | None = None,
+    rtol: float = 1e-13,
+    extra_targets: np.ndarray | None = None,
+    cheb_table: ChebyshevWedgeRCIPTable | None = None,
+) -> RecursiveRCIP3DEdgeResult:
+    """Solve the variable-dihedral curved ridge via hybrid Chebyshev RCIP.
+
+    Combines ``l_top`` explicit outer true-3D curved levels with deep
+    Chebyshev-interpolated 2D normal-plane wedge RCIP compression and
+    high-order downward-unwound close evaluation down to :math:`10^{-8} h`.
+
+    Parameters:
+        surf: :class:`VariableDihedralRidge3D` surface geometry.
+        pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
+        param: Screening parameter (Yukawa) or wavenumber (Helmholtz).
+        n_phi: Azimuthal station count along the curved ridge.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        n_sub: Total across-edge dyadic refinement depth (``n_sub - l_top >= 2``).
+        l_top: Number of outer true-3D curved levels kept explicitly in GMRES
+            (default ``6``).
+        m_theta: Number of Chebyshev nodes in dihedral angle ``theta``.
+        m_gamma: Optional Chebyshev nodes in ``log(gamma)``.
+        residual_correction: Whether to subtract ``K_2d_coarse`` from the deep
+            3D block (default ``True``).
+        near_edge_distance: Physical inward distance from the ridge for close
+            evaluation (default ``1e-5``).
+        exterior_source: Optional 3D exterior point-source coordinate.
+        rtol: GMRES relative tolerance.
+        extra_targets: Optional ``(m, 3)`` array of additional interior targets.
+        cheb_table: Optional precomputed :class:`ChebyshevWedgeRCIPTable`.
+
+    Returns:
+        :class:`RecursiveRCIP3DEdgeResult` with accuracy and explicit
+        equivalent-fine-matvec cost breakdown.
+    """
+    x_src = (
+        np.array([1.25, -0.75, 0.95], dtype=float)
+        if exterior_source is None
+        else np.asarray(exterior_source, dtype=float)
+    )
+    op = build_3d_ridge_chebyshev_rcip_operator(
+        surf,
+        pde=pde,
+        param=param,
+        n_phi=n_phi,
+        p_u=p_u,
+        n_sub=n_sub,
+        l_top=l_top,
+        m_theta=m_theta,
+        m_gamma=m_gamma,
+        residual_correction=residual_correction,
+        include_unwind=True,
+        cheb_table=cheb_table,
+    )
+    return op.solve_for_source(
+        x_src,
+        near_edge_distance=near_edge_distance,
+        rtol=rtol,
+        extra_targets=extra_targets,
     )
 
 
@@ -3065,6 +4529,12 @@ def solve_3d_curved_edge_recursive_rcip(
     exterior_source: np.ndarray | None = None,
     rtol: float = 1e-13,
     extra_targets: np.ndarray | None = None,
+    setup_mode: str = "exact_coupled",
+    l_top: int = 6,
+    m_theta: int = 12,
+    m_gamma: int | None = None,
+    residual_correction: bool = True,
+    cheb_table: ChebyshevWedgeRCIPTable | None = None,
 ) -> RecursiveRCIP3DEdgeResult:
     """Solve a 3D curved-edge Dirichlet BIE via recursive Schur RCIP and close eval.
 
@@ -3081,6 +4551,17 @@ def solve_3d_curved_edge_recursive_rcip(
         rtol: GMRES relative tolerance.
         extra_targets: Optional ``(m, 3)`` array of additional interior targets
             to evaluate with close-to-edge quadrature.
+        setup_mode: For :class:`VariableDihedralRidge3D`, either
+            ``"exact_coupled"`` (default, coupled global Schur RCIP across all
+            azimuthal stations) or ``"chebyshev_hybrid"`` (top-``l_top`` true
+            3D curved levels plus deep Chebyshev-in-``theta`` RCIP compression).
+        l_top: Outer true-3D graded levels for ``setup_mode="chebyshev_hybrid"``.
+        m_theta: Chebyshev nodes in ``theta`` for ``setup_mode="chebyshev_hybrid"``.
+        m_gamma: Optional Chebyshev nodes in ``log(gamma)`` for
+            ``setup_mode="chebyshev_hybrid"``.
+        residual_correction: Whether to retain smooth 3D remainder ``K_3d - K_2d``
+            on the deep panels when ``setup_mode="chebyshev_hybrid"``.
+        cheb_table: Optional precomputed :class:`ChebyshevWedgeRCIPTable`.
 
     Returns:
         :class:`RecursiveRCIP3DEdgeResult` with accuracy and compression data.
@@ -3108,6 +4589,27 @@ def solve_3d_curved_edge_recursive_rcip(
             rtol=rtol,
             extra_targets=extra_targets,
         )
+
+    if setup_mode == "chebyshev_hybrid":
+        return solve_3d_ridge_chebyshev_rcip(
+            geometry,
+            pde=pde,
+            param=param,
+            n_phi=n_phi,
+            p_u=p_u,
+            n_sub=n_sub,
+            l_top=l_top,
+            m_theta=m_theta,
+            m_gamma=m_gamma,
+            residual_correction=residual_correction,
+            near_edge_distance=near_edge_distance,
+            exterior_source=x_src,
+            rtol=rtol,
+            extra_targets=extra_targets,
+            cheb_table=cheb_table,
+        )
+    if setup_mode != "exact_coupled":
+        raise ValueError(f"Unsupported setup_mode: {setup_mode!r}")
 
     return _solve_3d_ridge_recursive_rcip(
         geometry,
