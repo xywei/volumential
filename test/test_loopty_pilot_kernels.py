@@ -204,7 +204,7 @@ def test_list1_generic_obligations_and_schedules() -> None:
         [staged_sched],
     )
     code = emit_code(staged_sched)
-    assert "double x_s_window[16];" in code
+    assert "double x_s[16];" in code
 
 
 def test_runtime_tensor_ops_obligations_and_schedules() -> None:

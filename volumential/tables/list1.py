@@ -84,6 +84,7 @@ from volumential.tables.table import (
     _table_data_fingerprint,
     _unpack_raw_orbit_matrices,
 )
+from loopty.backends.known_faults import FaultyCompilerError
 from loopty import (
     Arr,
     Const,
@@ -236,29 +237,28 @@ def list1_canon_csr_cpu_staged(
     accumulate: Const[bool] = True,
 ):
     """Accumulate canonical-orbit List 1 CSR pairs into contiguous ``y_t`` and scatter once."""
-    x_s = scratch((target_gather_idx.dom, max_pairs, case_inv_perm.dom[0]), dtype=T_work)
     for ti in target_gather_idx.dom:
         for t0 in target_gather_idx.dom[ti]:
             y_t[ti, t0] = 0.0
         for p in pair_sbox.dom[ti]:
-            if p < max_pairs:
-                for t in case_inv_perm.dom[0]:
-                    x_s[ti, p, t] = pair_scale[ti, p] * mode_coefs[
-                        box_gather_idx[
-                            pair_sbox[ti, p],
-                            case_inv_perm[pair_case[ti, p], t],
-                        ]
+            x_s = scratch(case_inv_perm.dom[0], dtype=T_work)
+            for t in case_inv_perm.dom[0]:
+                x_s[t] = pair_scale[ti, p] * mode_coefs[
+                    box_gather_idx[
+                        pair_sbox[ti, p],
+                        case_inv_perm[pair_case[ti, p], t],
                     ]
-                for t1 in target_gather_idx.dom[ti]:
-                    y_t[ti, t1] += reduce_sum(
-                        x_s[ti, p, s]
-                        * canon_mats_T[
-                            pair_mat_id[ti, p],
-                            case_fwd_perm[pair_case[ti, p], t1],
-                            s,
-                        ]
-                        for s in case_inv_perm.dom[0]
-                    )
+                ]
+            for t1 in target_gather_idx.dom[ti]:
+                y_t[ti, t1] += reduce_sum(
+                    x_s[s]
+                    * canon_mats_T[
+                        pair_mat_id[ti, p],
+                        case_fwd_perm[pair_case[ti, p], t1],
+                        s,
+                    ]
+                    for s in case_inv_perm.dom[0]
+                )
         for t2 in target_gather_idx.dom[ti]:
             if accumulate:
                 result[target_gather_idx[ti, t2]] += y_t[ti, t2]
@@ -442,7 +442,7 @@ def list1_canon_csr_cpu_staged_schedule(
     return (
         Schedule(kern, target="opencl")
         .assume(nat_size_handle(kern, "n_q") == nq)
-        .contract(kern.x_s, lambda ti, p, s: s, memory="private")
+        .set_memory(kern.x_s, "private")
         .on_groups(kern.ti)
     )
 
@@ -477,9 +477,11 @@ def list1_canon_local_gpu_schedule(
     k = list1_canon_local_gpu.specialize(
         work_dtype=w_dt.name, accumulate=bool(accumulate)
     )
+    sched = Schedule(k, target="opencl")
+    if nq_cap > wg:
+        sched = sched.expand_reduction(k.y_loc, over=k.t)
     return (
-        Schedule(k, target="opencl")
-        .assume(nat_size_handle(k, "n_q") <= nq_cap)
+        sched.assume(nat_size_handle(k, "n_q") <= nq_cap)
         .set_memory(k.y_loc, "local")
         .contract(k.x_loc, lambda bi, p, s: s, memory="local")
         .on_groups(k.bi)
@@ -1640,6 +1642,8 @@ def execute_list1_loopy(
                     cl.status_code.INVALID_WORK_ITEM_SIZE,
                 ):
                     raise
+            except FaultyCompilerError:
+                pass
 
         if not used_local:
             gpu_sched = list1_canon_csr_gpu_schedule("gpu", gpu_in_wg, gpu_out_wg)
