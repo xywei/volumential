@@ -2,8 +2,8 @@
 """Tests for factored O(q^4) 3D List 1 boxcode tables (xywei/volumential#283).
 
 Verifies:
-- exact muted-bubble elimination (O(q^2) active source modes) and analytic
-  self-box particular solution evaluation,
+- exact muted-bubble elimination (O(q^2) active source modes) and the self-box
+  particular solution of the whole density,
 - B_3 equivariant 3-orbit sharing across all 26 non-self List 1 neighbors
   (6 face, 12 edge, 8 vertex) and 48-element B_3 self-interaction compression,
 - machine-precision / near-machine-precision parity (< 1e-12 to 1e-14) against
@@ -20,6 +20,7 @@ import time
 
 import numpy as np
 import pytest
+from numpy.polynomial.legendre import legval3d
 
 from volumential.fmm.list1_factored_table import (
     ALL_NONSELF_OFFSETS_3D,
@@ -31,6 +32,10 @@ from volumential.fmm.list1_factored_table import (
     build_list1_factored_table,
     factor_near_field_table,
     reconstruct_dense_neighbor_via_b3,
+)
+from volumential.fmm.pde_conforming.basis import (
+    _build_particular_solver_derivatives,
+    select_chebyshev_mode_indices,
 )
 from volumential.tables.identity import build_identity_table, identity_cardinal_rows
 
@@ -275,7 +280,11 @@ def test_b3_modal_and_exact_reconstruction_all_26_neighbors(
 def test_muted_bubble_exact_annihilation_and_self_potential(
     kernel: str, param: float
 ) -> None:
-    """Double-vanishing bubbles give zero exterior and exact self potential."""
+    """Double-vanishing bubbles give zero exterior potential.
+
+    The dense self table is exact on them. The factored one is exact for Laplace
+    here and has a small projection error for Yukawa and Helmholtz.
+    """
     q = 6
     pts_c, _, _, _, _ = _unit_box_gl_grid_3d(q)
     x, y, z = pts_c[:, 0], pts_c[:, 1], pts_c[:, 2]
@@ -330,11 +339,61 @@ def test_muted_bubble_exact_annihilation_and_self_potential(
         )
         assert ext_norm < 1e-13, f"{kernel} muted leak on {c_delta}: {ext_norm:.2e}"
 
-    # Self-box potential equals v analytically!
+    # The dense self table reproduces v to roundoff.
     u_self_dense = t_self @ f_mut
     assert np.linalg.norm(u_self_dense - v) / np.linalg.norm(v) < 1e-13
+    # The factored one projects v - u_p like any other remainder. For Laplace and
+    # this bubble that is a harmonic polynomial of degree 12, which the target
+    # basis holds exactly; for Yukawa and Helmholtz it is not a polynomial, and
+    # its truncation error remains.
     u_self_fact = ft.apply_stencil_27({(0, 0, 0): f_mut})
-    assert np.linalg.norm(u_self_fact - v) / np.linalg.norm(v) < 1e-13
+    tol = 1e-13 if kernel == "laplace" else 3e-6
+    assert np.linalg.norm(u_self_fact - v) / np.linalg.norm(v) < tol
+
+
+@pytest.mark.parametrize(
+    ("kernel", "param", "box_extent"),
+    [("laplace", 0.0, 1.0), ("yukawa", 1.5, 1.0), ("helmholtz", 8.0, 0.5)],
+)
+def test_self_operator_takes_particular_solution_of_whole_density(
+    kernel: str, param: float, box_extent: float
+) -> None:
+    """The self operator is ``S + U P (T_self - S)`` on every nodal density.
+
+    ``S`` is the polynomial particular solution of the whole density, so the
+    identity must hold for muted modes too, not only for active ones.
+    """
+    q = 6
+    sigma = {"laplace": 0.0, "yukawa": param**2, "helmholtz": -(param**2)}[kernel]
+    pts_c, _, _, _, _ = _unit_box_gl_grid_3d(q)
+    t_self, canon = build_canonical_dense_list1_tables(
+        q,
+        kernel=kernel,  # type: ignore[arg-type]
+        param=param,
+        box_extent=box_extent,
+    )
+    ft = List1FactoredTable.from_canonical_tables(
+        List1FactoredConfig(
+            quad_order=q,
+            kernel=kernel,  # type: ignore[arg-type]
+            param=param,
+            box_extent=box_extent,
+        ),
+        t_self,
+        canon,
+    )
+    assert ft.n_muted_removed > 0
+    assert ft.u_pde is not None and ft.p_pde is not None
+
+    modes = select_chebyshev_mode_indices(3, q, "max")
+    s_modes = _build_particular_solver_derivatives(
+        3, modes, pts_c.T, sigma_hat=sigma * box_extent**2
+    )[(0, 0, 0)]
+    _, nodal_to_cheb = ft.encode_source_boxes(np.eye(q**3))
+    s_nodal = box_extent**2 * s_modes @ nodal_to_cheb.T
+    expected = s_nodal + ft.u_pde @ (ft.p_pde @ (t_self - s_nodal))
+    err = np.max(np.abs(ft.reconstruct_self_matrix() - expected))
+    assert err < 1e-12 * np.max(np.abs(expected)), f"{kernel}: {err:.2e}"
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +502,50 @@ def test_yukawa_and_helmholtz_accuracy_orders_4_to_10(
     pde_tol = 2e-11 if q == 6 else 5e-13
     assert err_pde < pde_tol, f"{kernel} q={q} pde err={err_pde:.2e}"
     assert err_ex < 1e-13, f"{kernel} q={q} exact_orbit err={err_ex:.2e}"
+
+
+@pytest.mark.parametrize(
+    ("kernel", "param"),
+    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 4.0)],
+)
+def test_full_degree_and_oscillatory_density_accuracy(
+    kernel: str, param: float
+) -> None:
+    """Densities with content in every tensor mode keep their accuracy.
+
+    The degree-3 density of the other tests has no muted content and cannot
+    see this: with the particular solution of the active part alone these
+    errors were about 1e-6 at the default degree.
+    """
+    q = 8
+    t_self, canon = build_canonical_dense_list1_tables(
+        q,
+        kernel=kernel,  # type: ignore[arg-type]
+        param=param,
+    )
+    ft = List1FactoredTable.from_canonical_tables(
+        List1FactoredConfig(
+            quad_order=q,
+            kernel=kernel,  # type: ignore[arg-type]
+            param=param,
+        ),
+        t_self,
+        canon,
+    )
+    pts_c, _, _, _, _ = _unit_box_gl_grid_3d(q)
+    offsets = np.stack(
+        np.meshgrid(*([np.arange(-1.0, 2.0)] * 3), indexing="ij"), axis=-1
+    )
+    pts = offsets[:, :, :, None, :] + pts_c
+    coeffs = np.random.default_rng(987).standard_normal((q, q, q))
+    full = legval3d(*np.moveaxis(pts / 1.5, -1, 0), coeffs)
+    wave = np.cos(4.0 * (pts @ np.array([0.48, 0.6, 0.64])) + 0.3)
+
+    for name, f_stencil, tol in (("full degree", full, 5e-8), ("wave", wave, 1e-10)):
+        exact = _dense_apply_stencil_27(t_self, canon, q, f_stencil)
+        err = np.max(np.abs(ft.apply_stencil_27(f_stencil) - exact))
+        err /= np.max(np.abs(exact))
+        assert err < tol, f"{kernel} {name}: {err:.2e}"
 
 
 def test_non_unit_box_extent_scaling() -> None:

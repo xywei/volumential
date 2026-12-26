@@ -27,11 +27,17 @@ hyperoctahedral group :math:`B_3`:
 
    - ``"pde_conforming"``: Projects target potentials (after subtracting the
      exact :math:`O_h`-symmetric local polynomial particular solution
-     :math:`u_p` on the self box) onto a :math:`B_3`-equivariant
-     :math:`L^2(w)`-orthonormal homogeneous PDE basis
+     :math:`u_p` of the whole density on the self box) onto a
+     :math:`B_3`-equivariant :math:`L^2(w)`-orthonormal homogeneous PDE basis
      :math:`U_{\\mathrm{pde}} \\in \\mathbb{K}^{q^3 \\times M_{\\mathrm{tgt}}}`
      with :math:`M_{\\mathrm{tgt}} \\le (p + 1)^2 = O(q^2)` built from
-     :mod:`volumential.fmm.pde_recurrence`. Only **3** canonical
+     :mod:`volumential.fmm.pde_recurrence`. Taking :math:`u_p` of the active
+     part alone would leave a homogeneous remainder of degree up to
+     :math:`3 q - 3` that :math:`U_{\\mathrm{pde}}` cannot represent; the muted
+     modes' share of the self-residual is known analytically, so it is folded
+     into the stored particular operator. The self core keeps its
+     :math:`M_{\\mathrm{src}}` active columns, and storage and apply cost do
+     not change. Only **3** canonical
      :math:`M_{\\mathrm{tgt}} \\times M_{\\mathrm{src}}` (:math:`O(q^4)`) core
      tables (face, edge, vertex) and 1 parity-block-diagonal self-residual
      core are stored; box-level encoding and octant-folded decoding are
@@ -68,6 +74,7 @@ from volumential.fmm.pde_conforming.basis import (
     _mode_parity,
     _octant_host_tables,
     _strip_muted_bubbles_basis,
+    _whole_density_particular_operator,
     build_bd_equivariant_target_basis,
     build_bd_source_mode_maps,
     decode_bd_code,
@@ -1118,16 +1125,17 @@ class List1FactoredTable:
             )[(0, 0, 0)]
             s_up_phys = (h * h) * s_up_unit
             s_act_phys = np.ascontiguousarray(s_up_phys @ r_act, dtype=dtype)
-            if p_mut.shape[0] > 0:
-                u_mut_phys = np.ascontiguousarray((h * h) * u_mut_0, dtype=dtype)
-                s_raw_self = np.ascontiguousarray(
-                    s_act_phys @ p_act + u_mut_phys @ p_mut, dtype=dtype
-                )
-            else:
-                s_raw_self = np.ascontiguousarray(s_act_phys @ p_act, dtype=dtype)
+            # u_p is taken of the whole density, not of its active part alone:
+            # the muted modes' projected self-residual is folded in here.
+            s_raw_self = np.ascontiguousarray(
+                _whole_density_particular_operator(
+                    s_up_phys, r_act, p_act, (h * h) * u_mut_0, p_mut, q_h, p_q
+                ),
+                dtype=dtype,
+            )
 
-            # Self-residual (T_self - S_raw C_3) V_src is homogeneous & B_3-invariant
-            # Since S_raw C_3 V_src = S_raw R_act = S_act:
+            # The self-residual (T_self V_3 - S_up) is homogeneous & B_3-invariant.
+            # Only its active columns need a stored core:
             t_self_rem_core = np.ascontiguousarray(
                 p_q @ (t_self_arr @ v_src - s_act_phys), dtype=dtype
             )
@@ -1265,7 +1273,8 @@ class List1FactoredTable:
 
         Uses 8-way parity-blocked positive-octant folding and butterfly
         reconstruction (8x fewer operations than dense lifting), and folds the
-        exact local particular solution :math:`u_p` directly into the octant
+        local particular solution :math:`u_p` of the whole density (with the
+        muted modes' projected self-residual) directly into the octant
         parity sectors when *cheb_self* is provided (64x fewer FLOPs than dense).
         """
         if self._u_oct_by_par is None:
@@ -1663,7 +1672,8 @@ class List1FactoredTable:
             )
             self_bytes = self._self_residual_core.nbytes
             # Shared box-level operators: 1D Cheb mats, octant-folded U_pde,
-            # particular solver, parity-blocked S_3 perm mats, muted block
+            # particular solver (muted modes' self-residual folded in),
+            # parity-blocked S_3 perm mats, muted block
             shared_bytes = (
                 int(self.v_cheb_1d.nbytes + self.c_gl_to_cheb_1d.nbytes)
                 + sum(int(u.nbytes) for u in self._u_oct_by_par)
