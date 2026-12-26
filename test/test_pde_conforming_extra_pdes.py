@@ -643,6 +643,40 @@ def test_biharmonic_2d_with_derivative_end_to_end(fp64_queue, tmp_path):
     assert np.linalg.norm(dux_num - dux_base) / np.linalg.norm(dux_base) < 1e-3
 
 
+def test_biharmonic_2d_muted_stripping_does_not_change_the_potential(
+    fp64_queue, shared_table_cache
+):
+    """Order 9 is the first that mutes fourth-order bubbles; the values must match."""
+    queue = fp64_queue
+    q = 9
+    knl = sk.BiharmonicKernel(2)
+    mesh = MeshGen2D(q, 3, a=-0.5, b=0.5, queue=queue)
+    q_pts, q_w, tree, trav = build_geometry_info(
+        queue.context, queue, 2, q, mesh, a=-0.5, b=0.5
+    )
+    pts = np.stack([ax.get(queue) for ax in q_pts], axis=0)
+    f = np.cos(20.0 * (np.array([0.6, 0.8]) @ pts) + 0.3)
+    f_dev = cla.to_device(queue, f)
+    sw_dev = cla.to_device(queue, f * q_w.get(queue))
+    table = shared_table_cache(
+        2, repr(knl), q, source_box_level=tree.nlevels - 1, queue=queue, sumpy_knl=knl
+    )
+    ti = _make_tree_indep(queue.context, knl, [knl])
+    pots = []
+    for strip in (True, False):
+        wrangler = FPNDSumpyExpansionWrangler(
+            ti, queue, trav, np.float64, lambda *_: 6, table, q,
+            pde_conforming=PDEConformingConfig(strip_muted=strip),
+        )
+        assert wrangler._pde_conforming_active()
+        assert (wrangler._pde_conforming_engine.n_src < q**2) == strip
+        pots.append(
+            drive_volume_fmm(trav, wrangler, sw_dev, f_dev, list1_only=True)[0].get(queue)
+        )
+    diff = np.max(np.abs(pots[0] - pots[1])) / np.max(np.abs(pots[1]))
+    assert diff < 1e-12, f"{diff:.2e}"
+
+
 def test_biharmonic_3d_end_to_end(fp64_queue, tmp_path):
     from scipy.special import erf
 

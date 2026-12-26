@@ -75,6 +75,7 @@ from volumential.fmm.pde_conforming.basis import (
     _residual_fold_tol,
     _sparsify_projected_matrix,
     _strip_muted_bubbles_basis,
+    _whole_density_particular_operator,
     build_bd_equivariant_target_basis,
     select_chebyshev_mode_indices,
 )
@@ -1674,14 +1675,36 @@ class BasePDEConformingEngine:
             self._check_node_projection(v_mat, p_mat, deg_H)
             return v_mat, p_mat, self._fold_and_pack_octant(v_mat, h_par, self.dtype, oct_meta=oct_meta)
 
-        def _make_sup_map(s_hat: float | complex) -> dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]]:
+        # u_p is taken of the whole density, not of its active part alone. The 3D
+        # fourth-order default degree is too low for this: it truncates more of
+        # the whole density's remainder than of the split form's, so those
+        # kernels keep the split form.
+        use_whole_density = dim == 2 or ref0.pde_order == 2
+
+        def _orthonormal_pair(v_mat: np.ndarray, p_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            # V_H P_H amplifies rounding through its near-null directions. The
+            # muted share is projected with an orthonormal basis of the same
+            # range instead, which keeps it accurate and exactly parity-blocked.
+            if P_mut.shape[0] == 0 or not use_whole_density:
+                return v_mat, p_mat
+            bd = build_bd_equivariant_target_basis(v_mat, w_c_unit, q, dim, h_par)
+            return bd.Q_H, bd.P_Q
+
+        def _make_sup_map(
+            s_hat: float | complex, q_h: np.ndarray, p_h: np.ndarray
+        ) -> dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]]:
             up_map = _build_particular_solver_derivatives(
                 dim, modes_src, pts_c_unit, sigma_hat=s_hat, **pde_basis_kw
             )
             out_m: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
             for d_a, s_oh in up_map.items():
                 s_act = np.ascontiguousarray(s_oh @ R_act)
-                s_raw = np.ascontiguousarray(s_act @ P_act + U_mut_by_alpha[d_a] @ P_mut) if P_mut.shape[0] > 0 else s_act
+                if use_whole_density:
+                    s_raw = _whole_density_particular_operator(
+                        s_oh, R_act, P_act, U_mut_by_alpha[d_a], P_mut, q_h, p_h
+                    )
+                else:
+                    s_raw = np.ascontiguousarray(s_act @ P_act + U_mut_by_alpha[d_a] @ P_mut)
                 out_m[d_a] = (s_act, s_raw)
             return out_m
 
@@ -1710,7 +1733,7 @@ class BasePDEConformingEngine:
                 V_H_oct_unit_dev = self._fold_and_pack_octant(bd_u.Q_H, tgt_par_eff, self.dtype, oct_meta=oct_meta)
                 tgt_perm_mats_unit = bd_u.A_Q_by_perm
                 m_h_to_q_unit = bd_u.M_H_to_Q
-                S_up_unit_by_alpha = _make_sup_map(0.0)
+                S_up_unit_by_alpha = _make_sup_map(0.0, bd_u.Q_H, bd_u.P_Q)
             else:
                 bd_by_lev = {}
                 for lv in active_tgt_levels:
@@ -1732,7 +1755,7 @@ class BasePDEConformingEngine:
                         )
                         tgt_perm_mats_by_lev[lv] = bd_lv.A_Q_by_perm
                         m_h_to_q_by_lev[lv] = bd_lv.M_H_to_Q
-                        for d_a, pair in _make_sup_map((b_l * b_l) * sigma).items():
+                        for d_a, pair in _make_sup_map((b_l * b_l) * sigma, bd_lv.Q_H, bd_lv.P_Q).items():
                             S_up_lev_by_alpha[(lv, d_a)] = pair
                 else:
                     use_orbit_resident = False
@@ -1740,12 +1763,13 @@ class BasePDEConformingEngine:
         if not use_orbit_resident:
             if is_homogeneous:
                 V_H_base_unit, P_H_base_unit, V_H_oct_unit_dev = _make_vh_entry(None, None)
-                S_up_unit_by_alpha = _make_sup_map(0.0)
+                S_up_unit_by_alpha = _make_sup_map(0.0, *_orthonormal_pair(V_H_base_unit, P_H_base_unit))
             else:
                 for lv in active_tgt_levels:
                     b_l = float(root_extent) * (0.5**lv)
                     V_H_base_by_lev[lv], P_H_base_by_lev[lv], V_H_oct_by_lev_dev[lv] = _make_vh_entry(b_l, lv)
-                    for d_a, pair in _make_sup_map((b_l * b_l) * sigma).items():
+                    orth_lv = _orthonormal_pair(V_H_base_by_lev[lv], P_H_base_by_lev[lv])
+                    for d_a, pair in _make_sup_map((b_l * b_l) * sigma, *orth_lv).items():
                         S_up_lev_by_alpha[(lv, d_a)] = pair
 
         sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)

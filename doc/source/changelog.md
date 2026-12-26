@@ -11,6 +11,16 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#442](https://github.com/xywei/volumential/pull/442): the PDE-conforming
+  engine ({mod}`volumential.fmm.pde_conforming`) takes the polynomial particular
+  solution of the whole density, not of its active part alone. For smooth
+  densities in 3D this removes 1 to 3 digits of loss against the plain tables
+  for $q = 6$ to 8, and on adaptive trees up to $q = 12$. On uniform trees from
+  $q = 10$ on, a rounding floor of about 1e-9 to 1e-8 remains. Table size and cost do
+  not change. Fourth-order kernels in 3D are unchanged. For the others, a density
+  made only of muted bubbles is no longer exact on its own box
+  ({ref}`pde-conforming-whole-density`).
+
 : [#436](https://github.com/xywei/volumential/pull/436): the factored 3D List 1
   tables ({mod}`volumential.fmm.list1_factored_table`) take the polynomial
   particular solution of the whole density, not of its active part alone. At the
