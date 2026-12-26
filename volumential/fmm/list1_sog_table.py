@@ -117,6 +117,9 @@ ALL_NONSELF_OFFSETS_3D: tuple[tuple[int, int, int], ...] = tuple(
     if (dx, dy, dz) != (0, 0, 0)
 )
 
+#: Maximum supported Helmholtz dimensionless wavenumber ``k * h`` for SOG tables.
+MAX_HELMHOLTZ_KH: float = 8.0
+
 _MAX_C_Q = 64
 _CC_ENV_VARS: tuple[str, ...] = ("VOLUMENTIAL_CC", "LOOPTY_CC", "CC")
 _C_LIB_LOCK = threading.Lock()
@@ -198,15 +201,18 @@ def _apply_parity_1d_last(
     q = int(arr.shape[-1])
     q_half = q // 2
     out_dt = np.result_type(arr.dtype, e_blk.dtype)
-    out = np.empty(arr.shape, dtype=out_dt)
+    arr_prom = np.asarray(arr, dtype=out_dt)
+    out = np.empty(arr_prom.shape, dtype=out_dt)
 
     if q_half > 0:
-        lo = arr[..., :q_half]
-        hi = arr[..., q - 1 : q - 1 - q_half : -1]
+        lo = arr_prom[..., :q_half]
+        hi = arr_prom[..., q - 1 : q - 1 - q_half : -1]
         ve_head = lo + hi
         vo = lo - hi
         if q & 1:
-            ve = np.concatenate([ve_head, arr[..., q_half : q_half + 1]], axis=-1)
+            ve = np.concatenate(
+                [ve_head, arr_prom[..., q_half : q_half + 1]], axis=-1
+            )
         else:
             ve = ve_head
         ye = ve @ e_blk.T
@@ -216,7 +222,7 @@ def _apply_parity_1d_last(
         if q & 1:
             out[..., q_half] = ye[..., q_half]
     else:
-        out[..., 0] = arr[..., 0] * e_blk[0, 0]
+        out[..., 0] = arr_prom[..., 0] * e_blk[0, 0]
     return out
 
 
@@ -321,13 +327,18 @@ class List1SOGConfig:
             raise ValueError(
                 f"quad_order must be an integer >= 2, got {self.quad_order!r}"
             )
-        _validate_kernel_and_param(self.kernel, self.param)
+        kind, p_val, _ = _validate_kernel_and_param(self.kernel, self.param)
         if (
             not math.isfinite(float(self.box_extent))
             or float(self.box_extent) <= 0.0
         ):
             raise ValueError(
                 f"box_extent must be finite and > 0, got {self.box_extent!r}"
+            )
+        if kind == "helmholtz" and p_val * float(self.box_extent) > MAX_HELMHOLTZ_KH:
+            raise ValueError(
+                f"helmholtz SOG tables require param * box_extent <= "
+                f"{MAX_HELMHOLTZ_KH}, got {p_val * float(self.box_extent)!r}"
             )
         tol_f = float(self.tol)
         if not math.isfinite(tol_f) or not (0.0 < tol_f < 1.0):
@@ -430,6 +441,11 @@ def build_sog_kernel_expansion(
         raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
 
     scaled_p = p_val * h
+    if kind == "helmholtz" and scaled_p > MAX_HELMHOLTZ_KH:
+        raise ValueError(
+            f"helmholtz SOG tables require param * box_extent <= "
+            f"{MAX_HELMHOLTZ_KH}, got {scaled_p!r}"
+        )
     r_max = 2.0 * math.sqrt(3.0)
     u_max = r_max * r_max
     xi_raw, _ = leggauss(q)
@@ -495,9 +511,13 @@ def build_sog_kernel_expansion(
         )
 
     if kind == "yukawa":
-        t_min = max(1.0e-6, scaled_p / math.sqrt(4.0 * math.log(120.0 / tol_f)))
-        k_min = math.floor(math.log(t_min) / h_s)
+        t_min = scaled_p / math.sqrt(4.0 * math.log(120.0 / tol_f))
         k_split = math.floor(math.log(1.0 / r_max) / h_s)
+        k_min = (
+            max(math.floor(math.log(t_min) / h_s), k_split - 220)
+            if t_min > 0.0
+            else k_split - 220
+        )
         if k_min < k_split:
             ks = np.arange(k_split, k_max + 1, dtype=np.float64)
             k_lo = np.arange(k_min, k_split, dtype=np.float64)
@@ -571,7 +591,7 @@ def build_sog_kernel_expansion(
     )
 
     u_0 = 1.0e-4
-    n_samp = max(161, min(321, math.ceil(22.0 * t_min * t_min) | 1))
+    n_samp = max(161, math.ceil(16.0 * t_min * t_min) | 1)
     u_grid = np.linspace(u_0, u_max, n_samp)
     r_grid = np.sqrt(u_grid)
     k_inf = math.ceil(math.log(8.5 / math.sqrt(u_0)) / h_s)
@@ -757,6 +777,11 @@ class _PackedTermGroup:
             self.weights.nbytes
             + self.e_blocks.nbytes
             + self.o_blocks.nbytes
+            + self.off_mode.nbytes
+            + self.off_rank.nbytes
+            + self.off_u_pos.nbytes
+            + self.off_v_pos.nbytes
+            + self.off_d_pos.nbytes
             + self.u_flat.nbytes
             + self.v_flat.nbytes
             + self.d_flat.nbytes
@@ -1854,6 +1879,52 @@ def _find_c_compiler() -> str | None:
     return None
 
 
+def _is_trusted_path(path: Path, *, expect_dir: bool) -> bool:
+    """Return ``True`` if *path* is user-owned and not group/world-writable."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    import stat
+
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        return False
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        return False
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            return False
+        if (st.st_mode & 0o022) != 0:
+            return False
+    return True
+
+
+def _resolve_cache_root() -> Path | None:
+    """Create or validate a private per-user directory for cached C99 libraries."""
+    override = os.environ.get(
+        "VOLUMENTIAL_SOG_CACHE_DIR",
+        os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR"),
+    )
+    if override:
+        cache_root = Path(override)
+    else:
+        uid_suffix = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        cache_root = Path(tempfile.gettempdir()) / f"volumential_sog_c{uid_suffix}"
+
+    try:
+        if not cache_root.exists():
+            cache_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if hasattr(os, "chmod"):
+                os.chmod(cache_root, 0o700)
+    except OSError:
+        return None
+    if not _is_trusted_path(cache_root, expect_dir=True):
+        return None
+    return cache_root
+
+
 def _get_sog_c_library() -> ctypes.CDLL | None:
     """Compile (once, disk-cached) and load the C99 + OpenMP SOG library."""
     with _C_LIB_LOCK:
@@ -1865,23 +1936,19 @@ def _get_sog_c_library() -> ctypes.CDLL | None:
         if cc is None:
             return None
 
-        cache_root = Path(
-            os.environ.get(
-                "VOLUMENTIAL_SOG_CACHE_DIR",
-                os.environ.get(
-                    "VOLUMENTIAL_NATIVE_C_CACHE_DIR",
-                    os.path.join(tempfile.gettempdir(), "volumential_sog_c"),
-                ),
-            )
-        )
-        cache_root.mkdir(parents=True, exist_ok=True)
+        cache_root = _resolve_cache_root()
+        if cache_root is None:
+            return None
+
         key = hashlib.sha256(
             f"{cc}|{_C99_KERNEL_SOURCE}".encode()
         ).hexdigest()[:16]
         so_path = cache_root / f"liblist1_sog_{key}.so"
 
-        if not so_path.exists():
-            # Probe compiler flags: try (-O3 -fopenmp -march=native), then fallbacks
+        if so_path.exists():
+            if not _is_trusted_path(so_path, expect_dir=False):
+                return None
+        else:
             flag_sets = (
                 ["-O3", "-std=c99", "-fPIC", "-shared", "-fopenmp", "-march=native"],
                 ["-O3", "-std=c99", "-fPIC", "-shared", "-fopenmp"],
@@ -1903,14 +1970,21 @@ def _get_sog_c_library() -> ctypes.CDLL | None:
                         check=False,
                     )
                     if res.returncode == 0 and so_tmp.exists():
+                        if hasattr(os, "chmod"):
+                            os.chmod(so_tmp, 0o700)
                         os.replace(so_tmp, so_path)
                         compiled = True
                         break
+            except OSError:
+                return None
             finally:
                 for p in (c_tmp, so_tmp):
-                    if p.exists():
-                        p.unlink(missing_ok=True)
-            if not compiled:
+                    try:
+                        if p.exists():
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if not compiled or not _is_trusted_path(so_path, expect_dir=False):
                 return None
 
         try:
@@ -2409,8 +2483,15 @@ class List1SOGTable:
         dense_27 = 27 * dense_one
 
         tail_bytes = int(self._d2_e.nbytes + self._d2_o.nbytes) + 3 * 8
+        alpha_bytes = int(
+            self.expansion.real_alphas.nbytes
+            + self.expansion.complex_alphas.nbytes
+        )
         total_bytes = (
-            self._real_group.nbytes + self._complex_group.nbytes + tail_bytes
+            self._real_group.nbytes
+            + self._complex_group.nbytes
+            + alpha_bytes
+            + tail_bytes
         )
         n_coupled = self._real_group.n_coupled + self._complex_group.n_coupled
         n_self_only = (
@@ -2444,42 +2525,58 @@ class List1SOGTable:
         q3 = q2 * q
         q_ev = (q + 1) // 2
         q_od = q // 2
+        q_half = q_od
         # Parity fold cost per 1D vector:
-        # 2*(q_ev^2 + q_od^2) real FMAs -> *2 FLOPs; plus ~2*q adds/subs
+        # (q_ev^2 + q_od^2) FMAs + 4*q_half fold/unfold scalar adds/subs
         parity_fma = q_ev * q_ev + q_od * q_od
+        parity_add = 4 * q_half
 
-        def _group_flops(grp: _PackedTermGroup, mul_add_flops: int) -> int:
+        def _group_flops(
+            grp: _PackedTermGroup, mul_add_flops: int, add_flops: int
+        ) -> int:
             acc = 0
             for m in range(grp.n_terms):
-                # Self-axis parity block across q^2 vectors per axis
+                # Self-axis parity block across q^2 lanes per axis
                 axis_fma = q2 * parity_fma
                 mode = int(grp.off_mode[m])
                 if mode == 1:
                     r = int(grp.off_rank[m])
-                    # Two off-box neighbors (+/-1), each (r*q + q*r) FMAs per vector
+                    # Two off-box neighbors (+/-1), each (r*q + q*r) FMAs per lane
                     axis_fma += 2 * q2 * (2 * r * q)
                 elif mode == 2:
                     axis_fma += 2 * q2 * q2
-                # 3 axes + final weight scale/accumulate (q^3 mul-adds)
-                acc += (3 * axis_fma + q3) * mul_add_flops
+                # 3 axes (FMAs + fold/unfold adds) + final weight scale/accumulate
+                acc += (
+                    (3 * axis_fma + q3) * mul_add_flops
+                    + (3 * q2 * parity_add) * add_flops
+                )
             return acc
 
         real_fma_flops = 4 if input_is_complex else 2
+        real_add_flops = 2 if input_is_complex else 1
         complex_fma_flops = 8
+        complex_add_flops = 2
 
-        real_flops = _group_flops(self._real_group, real_fma_flops)
-        complex_flops = _group_flops(self._complex_group, complex_fma_flops)
+        real_flops = _group_flops(
+            self._real_group, real_fma_flops, real_add_flops
+        )
+        complex_flops = _group_flops(
+            self._complex_group, complex_fma_flops, complex_add_flops
+        )
 
         # Tail correction: c0*f + c1*Delta(f) + c2*Delta^2(f)
         c0, c1, c2 = self.expansion.tail_moments
         tail_fma = 0
+        tail_add = 0
         if c0 != 0.0:
             tail_fma += q3
         if c1 != 0.0 or c2 != 0.0:
             tail_fma += 3 * q2 * parity_fma + q3
+            tail_add += 3 * q2 * parity_add + 2 * q3
         if c2 != 0.0:
             tail_fma += 3 * q2 * parity_fma + q3
-        tail_flops = tail_fma * real_fma_flops
+            tail_add += 3 * q2 * parity_add + 2 * q3
+        tail_flops = tail_fma * real_fma_flops + tail_add * real_add_flops
 
         total_flops = real_flops + complex_flops + tail_flops
 
@@ -2563,6 +2660,7 @@ def build_list1_sog_table(config: List1SOGConfig) -> List1SOGTable:
 __all__ = [
     "ALL_NONSELF_OFFSETS_3D",
     "CANONICAL_NONSELF_OFFSETS_3D",
+    "MAX_HELMHOLTZ_KH",
     "ApplyBackend",
     "KernelKind",
     "List1SOGConfig",
