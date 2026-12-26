@@ -1723,22 +1723,32 @@ def _sinh_1d_bucketed(
             lo_b = s_lo[sub_mask]
             hi_b = s_hi[sub_mask]
             if not hz_flag:
-                keys_b = n_single[sub_mask]
-            else:
-                keys_b = n1_arr[sub_mask] * 10000 + n2_arr[sub_mask]
-            for key_val in np.unique(keys_b):
-                k_m = keys_b == key_val
-                rows = sub[k_m]
-                if not hz_flag:
+                ns_b = n_single[sub_mask]
+                for ns_val in np.unique(ns_b):
+                    k_m = ns_b == ns_val
+                    rows = sub[k_m]
                     u_q, wu_q = _composite_gl(
-                        np.linspace(0.0, 1.0, int(key_val) + 1), n_per
+                        np.linspace(0.0, 1.0, int(ns_val) + 1), n_per
                     )
                     ds = (hi_b[k_m] - lo_b[k_m])[:, None]
                     s_pts = lo_b[k_m, None] + ds * u_q[None, :]
                     ws_pts = ds * wu_q[None, :]
-                else:
-                    n_half1 = max(1, int(key_val // 10000))
-                    n_half2 = max(1, int(key_val % 10000))
+                    x_pts = np.clip(
+                        x_star + d_b[k_m, None] * np.sinh(s_pts),
+                        a_b[k_m, None],
+                        b_b[k_m, None],
+                    )
+                    w_pts = ws_pts * d_b[k_m, None] * np.cosh(s_pts)
+                    idx_out.append(np.repeat(rows, s_pts.shape[1]))
+                    x_out.append(x_pts.ravel())
+                    w_out.append(w_pts.ravel())
+            else:
+                pairs_b = np.column_stack([n1_arr[sub_mask], n2_arr[sub_mask]])
+                for n1_val, n2_val in np.unique(pairs_b, axis=0):
+                    k_m = (pairs_b[:, 0] == n1_val) & (pairs_b[:, 1] == n2_val)
+                    rows = sub[k_m]
+                    n_half1 = max(1, int(n1_val))
+                    n_half2 = max(1, int(n2_val))
                     u1, wu1 = _composite_gl(
                         np.linspace(0.0, 1.0, n_half1 + 1), n_per
                     )
@@ -1753,15 +1763,15 @@ def _sinh_1d_bucketed(
                     ws2 = ds2 * wu2[None, :]
                     s_pts = np.concatenate([s1, s2], axis=1)
                     ws_pts = np.concatenate([ws1, ws2], axis=1)
-                x_pts = np.clip(
-                    x_star + d_b[k_m, None] * np.sinh(s_pts),
-                    a_b[k_m, None],
-                    b_b[k_m, None],
-                )
-                w_pts = ws_pts * d_b[k_m, None] * np.cosh(s_pts)
-                idx_out.append(np.repeat(rows, s_pts.shape[1]))
-                x_out.append(x_pts.ravel())
-                w_out.append(w_pts.ravel())
+                    x_pts = np.clip(
+                        x_star + d_b[k_m, None] * np.sinh(s_pts),
+                        a_b[k_m, None],
+                        b_b[k_m, None],
+                    )
+                    w_pts = ws_pts * d_b[k_m, None] * np.cosh(s_pts)
+                    idx_out.append(np.repeat(rows, s_pts.shape[1]))
+                    x_out.append(x_pts.ravel())
+                    w_out.append(w_pts.ravel())
 
     return np.concatenate(idx_out), np.concatenate(x_out), np.concatenate(w_out)
 
@@ -3896,7 +3906,16 @@ def _classify_grid_boxes(
     off = np.asarray(grid_offset, dtype=np.float64)
     if off.shape != (3,):
         raise ValueError(f"grid_offset must have shape (3,), got {off.shape}")
-    start = dom_lo + off - np.ceil(np.maximum(off, 0.0) / box_width) * box_width
+    # Reduce signed offset modulo box_width into (-box_width, 0] so both large
+    # positive and large negative offsets preserve lattice phase without adding
+    # empty exterior layers.
+    phase = np.remainder(off, box_width)
+    phase = np.where(
+        (phase <= 1e-12 * box_width) | (phase >= (1.0 - 1e-12) * box_width),
+        0.0,
+        phase - box_width,
+    )
+    start = dom_lo + phase
     counts = np.maximum(1, np.ceil((dom_hi - start) / box_width).astype(np.int64))
     axes = [
         start[d] + (np.arange(counts[d], dtype=np.float64) + 0.5) * box_width
@@ -4073,31 +4092,45 @@ def _eval_full_boxes_fast(
     if np.any(any_vf_box):
         vf_bidx = np.nonzero(any_vf_box)[0]
         all_vf_mask = d_mat[:, vf_bidx] >= r_vfar  # (n_t, n_vfb)
-        # If >= 60% of pairs are very-far (typical for N >= 8!), compute full GEMM
-        # and subtract the ~20% non-vfar pairs; otherwise evaluate only vfar boxes!
         vf_pts = (box_centers[vf_bidx, None, :] + rel_vf[None, :, :]).reshape(-1, 3)
         vf_vals = np.vstack(
             [_eval_monomial_3d(box_monos[bi], s_vf) * w_vf for bi in vf_bidx]
         ).reshape(-1)
 
-        # Evaluate target-by-box in clean chunks using all_vf_mask!
         n_qvf = len(w_vf)
-        # If almost all pairs are very-far, batch ALL at once and subtract non-vfar
         vf_frac = float(np.mean(all_vf_mask))
         if vf_frac > 0.5:
-            out += _eval_point_sources_chunked(
-                tgts, vf_pts, vf_vals, kern, k_or_kappa
-            )
-            # Subtract the minority non-very-far pairs!
-            for bi_loc in range(len(vf_bidx)):
-                not_vf = np.nonzero(~all_vf_mask[:, bi_loc])[0]
-                if len(not_vf) == 0:
-                    continue
-                bp = vf_pts[bi_loc * n_qvf : (bi_loc + 1) * n_qvf]
-                bw = vf_vals[bi_loc * n_qvf : (bi_loc + 1) * n_qvf]
-                out[not_vf] -= _eval_point_sources_chunked(
-                    tgts[not_vf], bp, bw, kern, k_or_kappa, tgt_chunk=128
-                )
+            # Mask non-very-far pairs BEFORE kernel evaluation so a target
+            # coinciding with a box Gauss node never suffers add-then-subtract
+            # catastrophic cancellation.
+            inv_4pi = 1.0 / (4.0 * math.pi)
+            param = float(k_or_kappa)
+            t_norm2 = np.sum(tgts * tgts, axis=1)
+            s_norm2 = np.sum(vf_pts * vf_pts, axis=1)
+            tgt_chunk = 128
+            box_chunk = max(1, 16384 // n_qvf)
+            for t0 in range(0, n_t, tgt_chunk):
+                t1 = min(n_t, t0 + tgt_chunk)
+                tx = tgts[t0:t1]
+                tn2 = t_norm2[t0:t1, None]
+                acc = np.zeros(t1 - t0, dtype=dtype)
+                for b0 in range(0, len(vf_bidx), box_chunk):
+                    b1 = min(len(vf_bidx), b0 + box_chunk)
+                    m_blk = np.repeat(all_vf_mask[t0:t1, b0:b1], n_qvf, axis=1)
+                    if not np.any(m_blk):
+                        continue
+                    s0, s1 = b0 * n_qvf, b1 * n_qvf
+                    sy = vf_pts[s0:s1]
+                    r2_raw = tn2 + s_norm2[None, s0:s1] - 2.0 * (tx @ sy.T)
+                    r = np.sqrt(np.where(m_blk, np.maximum(r2_raw, 1e-300), 1.0))
+                    if kern == "laplace":
+                        k_raw = -inv_4pi / r
+                    elif kern == "yukawa":
+                        k_raw = -inv_4pi * np.exp(-param * r) / r
+                    else:
+                        k_raw = -inv_4pi * np.exp(1j * param * r) / r
+                    acc += np.where(m_blk, k_raw, 0.0) @ vf_vals[s0:s1]
+                out[t0:t1] += acc
         else:
             for bi_loc in range(len(vf_bidx)):
                 is_vf = np.nonzero(all_vf_mask[:, bi_loc])[0]

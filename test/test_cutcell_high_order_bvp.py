@@ -10,6 +10,7 @@ import pytest
 from volumential.fmm.cutcell_high_order_bvp import (
     _cached_leggauss,
     _classify_grid_boxes,
+    _eval_full_boxes_fast,
     _eval_monomial_3d,
     _eval_torus_surface,
     _sinh_1d_bucketed,
@@ -644,23 +645,77 @@ def test_work_and_storage_overhead_accounting() -> None:
 
 
 def test_sinh_1d_bucketed_asymmetric_near_seam_accuracy() -> None:
-    """Verify bucketed composite-sinh preserves panel width on asymmetric splits."""
+    """Verify bucketed composite-sinh preserves panel allocation & sech accuracy."""
     # Target very close to lower endpoint creates strongly asymmetric [s_lo, 0] vs
-    # [0, s_hi] without IEEE-754 cancellation around 1.0; exact integral of
-    # 1 / sqrt((x - x*)^2 + d^2) on [0, 1] is asinh((1-x*)/d) - asinh(-x*/d).
+    # [0, s_hi] without IEEE-754 cancellation around 1.0.
     a_arr = np.array([0.0, 0.0], dtype=np.float64)
     b_arr = np.array([1.0, 1.0], dtype=np.float64)
     x_star = 1e-10
     d_arr = np.array([1e-10, 1e-11], dtype=np.float64)
+    n_per = 14
+    ds_max = 2.4
     r_idx, x_q, w_q = _sinh_1d_bucketed(
-        a_arr, b_arr, x_star, d_arr, n_per=14, ds_max=2.4
+        a_arr, b_arr, x_star, d_arr, n_per=n_per, ds_max=ds_max
     )
     for row in range(2):
         mask = r_idx == row
         d = float(d_arr[row])
-        num = float(np.sum(w_q[mask] / np.hypot(x_q[mask] - x_star, d)))
-        exact = math.asinh((1.0 - x_star) / d) - math.asinh((0.0 - x_star) / d)
-        assert abs(num - exact) / abs(exact) < 1e-12
+        s_lo = math.asinh((0.0 - x_star) / d)
+        s_hi = math.asinh((1.0 - x_star) / d)
+        expected_n1 = max(1, math.ceil(-s_lo / ds_max))
+        expected_n2 = max(1, math.ceil(s_hi / ds_max))
+        x_row = x_q[mask]
+        w_row = w_q[mask]
+        assert int(np.sum(x_row < x_star)) == expected_n1 * n_per
+        assert int(np.sum(x_row > x_star)) == expected_n2 * n_per
+
+        # Test both 1/r (constant in s) and 1/r^2 (sech(s)/d with poles at +/-i*pi/2)
+        num_r = float(np.sum(w_row / np.hypot(x_row - x_star, d)))
+        exact_r = s_hi - s_lo
+        assert abs(num_r - exact_r) / abs(exact_r) < 1e-12
+
+        num_r2 = float(np.sum(w_row / ((x_row - x_star) ** 2 + d * d)))
+        exact_r2 = (math.atan((1.0 - x_star) / d) - math.atan(-x_star / d)) / d
+        assert abs(num_r2 - exact_r2) / abs(exact_r2) < 1e-12
+
+
+def test_batched_full_boxes_coincident_gauss_node_and_negative_offset() -> None:
+    """Verify masked very-far eval has zero cancellation & negative offsets mod h."""
+    # 1. Large negative grid_offset must not allocate empty exterior layers
+    ball = make_ball_domain(1.0)
+    c0, h0, _, _ = _classify_grid_boxes(ball, 6, grid_offset=(0.0, 0.0, 0.0))
+    cn, hn, _, _ = _classify_grid_boxes(
+        ball, 6, grid_offset=(-100.0 * h0, -50.0 * h0, -25.0 * h0)
+    )
+    assert math.isclose(h0, hn, rel_tol=1e-15)
+    assert len(cn) == len(c0)
+
+    # 2. Target sitting directly on a 6^3 very-far Gauss node in a batch where
+    #    vf_frac > 0.5 must match evaluating that target alone to machine precision.
+    h = 0.25
+    centers = np.array([[i * h, 0.0, 0.0] for i in range(12)], dtype=np.float64)
+    c_mono = np.zeros((3, 3, 3), dtype=np.float64)
+    c_mono[0, 0, 0] = 1.0
+    c_mono[1, 0, 0] = 0.25
+    monos = [c_mono for _ in range(len(centers))]
+    psols = [
+        polynomial_particular_solution(
+            c_mono, "laplace", 0.0, box_width=h, center=bc
+        )
+        for bc in centers
+    ]
+    t6, _ = _cached_leggauss(6)
+    coincident = centers[0] + 0.5 * h * np.array([t6[0], t6[0], t6[0]])
+    far_extra = np.array([[20.0, 0.0, 0.0], [22.0, 0.0, 0.0]], dtype=np.float64)
+    batch_tgts = np.vstack([coincident[None, :], far_extra])
+
+    solo = _eval_full_boxes_fast(
+        coincident[None, :], centers, monos, psols, h, "laplace", 0.0
+    )
+    batched = _eval_full_boxes_fast(
+        batch_tgts, centers, monos, psols, h, "laplace", 0.0
+    )
+    assert abs(float(batched[0] - solo[0])) / max(abs(float(solo[0])), 1e-30) < 1e-13
 
 
 def test_random_targets_and_leaf_box_corners_and_seams() -> None:
