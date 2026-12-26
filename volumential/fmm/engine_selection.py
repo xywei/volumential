@@ -671,7 +671,7 @@ def select_far_field_engine(
     :arg adaptive: Whether 2:1-balanced adaptive tree support is required.
     :arg target: Execution target class: ``"cpu"`` (default) or ``"gpu"``.
     :arg table_free: If ``True``, require a table-free List 1 volume solver
-        (:data:`box_dmk`), supported for 2D/3D Laplace and Yukawa.
+        (``"box_dmk"``), supported for 2D/3D Laplace and Yukawa.
     :arg allow_experimental: If ``False``, restrict recommendations to
         ``"production"`` and ``"legacy"`` engines only.
     :returns: An immutable :class:`EngineChoice` naming the canonical engine,

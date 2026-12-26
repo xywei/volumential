@@ -60,7 +60,7 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
   - On CPU, `wideband_clenshaw` currently incurs Python per-box loop overhead,
     unoptimized CPU near-field evaluation, and high memory consumption at large
     box counts; similarly, the 4-stage device-resident tree traversal
-    ({mod}`volumential._runtime.traversal`) is **experimental on CPU** (prefer
+    (`volumential._runtime.traversal`) is **experimental on CPU** (prefer
     host-side `NativeFMMPlan` / `implicit_morton` on CPU and reserve
     device-resident tree traversal for GPU runs).
   - `directional_parabolic` is a **research prototype and is NOT recommended
