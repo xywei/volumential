@@ -45,6 +45,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss, legvander
@@ -87,27 +88,19 @@ _VALID_KERNELS = frozenset({"laplace", "yukawa", "helmholtz"})
 
 @dataclass(frozen=True)
 class SmoothDomain3D:
-    """Smooth 3D domain defined by a level-set function ``phi(x) < 0`` inside.
+    """Smooth 3D domain defined by a level-set function ``phi(x) < 0`` inside."""
 
-    Attributes:
-        name: Human-readable geometry label.
-        phi: Callable mapping points of shape ``(n, 3)`` to signed level-set
-            values of shape ``(n,)`` (negative inside, zero on boundary,
-            positive outside).
-        grad_phi: Callable mapping points of shape ``(n, 3)`` to gradient
-            vectors of shape ``(n, 3)`` pointing outward on the boundary.
-        bbox_min: Lower corner ``(3,)`` of a tight axis-aligned bounding box.
-        bbox_max: Upper corner ``(3,)`` of a tight axis-aligned bounding box.
-        surface_parametrization: Optional callable ``(u, v) -> (pts, nrm, jac)``
-            on ``[0, 1] x [0, 1]`` for high-order global surface reference
-            integration.
-    """
-
+    #: Human-readable geometry label.
     name: str
+    #: Signed level-set callable ``(n, 3) -> (n,)`` (negative inside).
     phi: Callable[[np.ndarray], np.ndarray]
+    #: Outward gradient callable ``(n, 3) -> (n, 3)``.
     grad_phi: Callable[[np.ndarray], np.ndarray]
+    #: Lower corner ``(3,)`` of a tight axis-aligned bounding box.
     bbox_min: np.ndarray
+    #: Upper corner ``(3,)`` of a tight axis-aligned bounding box.
     bbox_max: np.ndarray
+    #: Optional global surface parametrization ``(u, v) -> (pts, nrm, jac)``.
     surface_parametrization: (
         Callable[
             [np.ndarray, np.ndarray],
@@ -578,30 +571,23 @@ def _recenter_and_rotate_monomial(
 
 @dataclass(frozen=True)
 class CellExtensionFit:
-    """Result of fitting a degree-``q`` polynomial extension on a cut box.
+    """Result of fitting a degree-``q`` polynomial extension on a cut box."""
 
-    Attributes:
-        monomial_coeffs: Total-degree monomial coefficients of shape
-            ``(degree + 1, degree + 1, degree + 1)`` in box-local scaled
-            coordinates ``s = (x - box_center) / (box_width / 2)``.
-        box_center: Center ``(3,)`` of the target box.
-        box_width: Side length ``h`` of the target box.
-        degree: Total polynomial degree ``q``.
-        condition_number: 2-norm condition number of the weighted least-squares
-            Vandermonde matrix.
-        n_samples: Number of interior sample points used in the fit.
-        fit_residual: Relative max residual on the interior fit samples.
-        stencil_radius: Sampling radius (in physical units) used to collect
-            interior samples.
-    """
-
+    #: Box-local scaled monomial coefficients ``(q + 1, q + 1, q + 1)``.
     monomial_coeffs: np.ndarray
+    #: Center ``(3,)`` of the target box.
     box_center: np.ndarray
+    #: Side length ``h`` of the target box.
     box_width: float
+    #: Total polynomial degree ``q``.
     degree: int
+    #: 2-norm condition number of the weighted least-squares Vandermonde matrix.
     condition_number: float
+    #: Number of interior sample points used in the fit.
     n_samples: int
+    #: Relative max residual on the interior fit samples.
     fit_residual: float
+    #: Sampling radius (in physical units) used to collect interior samples.
     stencil_radius: float
 
     def eval_points(self, pts: np.ndarray) -> np.ndarray:
@@ -1101,34 +1087,24 @@ def _normal_aligned_cauchy_monomial(
 
 @dataclass
 class ParticularSolution:
-    """Exact closed-form particular solution satisfying ``L u_p = f_tilde``.
+    """Exact closed-form particular solution satisfying ``L u_p = f_tilde``."""
 
-    Attributes:
-        kernel: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
-        k_or_kappa: Wave number ``k`` (Helmholtz) or screening ``kappa``
-            (Yukawa); ``0.0`` for Laplace.
-        center: Expansion center ``(3,)`` in physical coordinates.
-        halfwidth: Local scaling half-width ``a = h / 2``.
-        regime: Solver branch used (``"laplace_almansi"``, ``"neumann"``,
-            ``"laplace_dominant_series"``, or ``"normal_aligned_cauchy"``).
-        rotation: Optional ``(3, 3)`` orthogonal frame whose columns are the
-            local axes (used by ``"normal_aligned_cauchy"``).
-        monomial_coeffs: Explicit 3D monomial coefficients when in polynomial
-            form (``None`` for compact Almansi radial-series form).
-        almansi_terms: Compact Almansi harmonic terms and radial power-series
-            coefficients when using ``"laplace_dominant_series"``.
-    """
-
+    #: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
     kernel: str
+    #: Wave number ``k`` (Helmholtz) or screening ``kappa`` (Yukawa).
     k_or_kappa: float
+    #: Expansion center ``(3,)`` in physical coordinates.
     center: np.ndarray
+    #: Local scaling half-width ``a = h / 2``.
     halfwidth: float
+    #: Solver branch used (Almansi, Neumann, series, or normal-aligned).
     regime: str
+    #: Optional ``(3, 3)`` orthogonal frame for rotated local axes.
     rotation: np.ndarray | None = None
+    #: Explicit 3D monomial coefficients when in polynomial form.
     monomial_coeffs: np.ndarray | None = None
-    almansi_terms: list[tuple[int, int, np.ndarray, np.ndarray]] = field(
-        default_factory=list
-    )
+    #: Compact Almansi harmonic terms and radial series coefficients.
+    almansi_terms: list[Any] = field(default_factory=list)
 
     def _phys_to_local(self, pts: np.ndarray) -> np.ndarray:
         """Map physical coordinates ``(n, 3)`` to local scaled coordinates."""
@@ -2107,44 +2083,37 @@ def _cut_cell_volume_quadrature(
 
 @dataclass(frozen=True)
 class CutCellBoundaryQuadrature:
-    """High-order surface quadrature for a cut box ``K``.
+    """High-order surface quadrature for a cut box ``K``."""
 
-    Attributes:
-        box_center: Center ``(3,)`` of box ``K``.
-        box_width: Side length ``h`` of box ``K``.
-        volume_fraction: Interior volume fraction ``theta = |K cap Omega| / |K|``.
-        interior_centroid: Centroid ``(3,)`` of ``K_in = K cap Omega``.
-        exterior_centroid: Centroid ``(3,)`` of ``K_ext = K \\ Omega``.
-        mean_normal: Mean outward unit normal ``n_Omega`` on the curved cap.
-        ext_face_points: Quadrature points ``(n_ef, 3)`` on flat exterior faces
-            ``partial K cap Omega^c``.
-        ext_face_normals: Outward box normals ``(n_ef, 3)`` on exterior faces.
-        ext_face_weights: Quadrature weights ``(n_ef,)`` on exterior faces.
-        in_face_points: Quadrature points ``(n_if, 3)`` on flat interior faces
-            ``partial K cap Omega``.
-        in_face_normals: Outward box normals ``(n_if, 3)`` on interior faces.
-        in_face_weights: Quadrature weights ``(n_if,)`` on interior faces.
-        cap_points: Quadrature points ``(n_c, 3)`` on curved cap
-            ``partial Omega cap K``.
-        cap_normals: Outward domain normals ``n_Omega`` of shape ``(n_c, 3)`` on
-            the curved cap.
-        cap_weights: Surface quadrature weights ``(n_c,)`` on the curved cap.
-    """
-
+    #: Center ``(3,)`` of box ``K``.
     box_center: np.ndarray
+    #: Side length ``h`` of box ``K``.
     box_width: float
+    #: Interior volume fraction ``theta = |K cap Omega| / |K|``.
     volume_fraction: float
+    #: Centroid ``(3,)`` of ``K_in = K cap Omega``.
     interior_centroid: np.ndarray
+    #: Centroid ``(3,)`` of ``K_ext = K \ Omega``.
     exterior_centroid: np.ndarray
+    #: Mean outward unit normal ``n_Omega`` on the curved cap.
     mean_normal: np.ndarray
+    #: Quadrature points ``(n_ef, 3)`` on flat exterior faces.
     ext_face_points: np.ndarray
+    #: Outward box normals ``(n_ef, 3)`` on exterior faces.
     ext_face_normals: np.ndarray
+    #: Quadrature weights ``(n_ef,)`` on exterior faces.
     ext_face_weights: np.ndarray
+    #: Quadrature points ``(n_if, 3)`` on flat interior faces.
     in_face_points: np.ndarray
+    #: Outward box normals ``(n_if, 3)`` on interior faces.
     in_face_normals: np.ndarray
+    #: Quadrature weights ``(n_if,)`` on interior faces.
     in_face_weights: np.ndarray
+    #: Quadrature points ``(n_c, 3)`` on curved cap ``partial Omega cap K``.
     cap_points: np.ndarray
+    #: Outward domain normals ``n_Omega`` of shape ``(n_c, 3)``.
     cap_normals: np.ndarray
+    #: Surface quadrature weights ``(n_c,)`` on the curved cap.
     cap_weights: np.ndarray
 
 
@@ -2663,44 +2632,33 @@ class CurvedCapLayerData:
     ``S[du_p_dn] - D[u_p]`` over ``partial Omega cap K`` with outward normal
     ``n_Omega``, so it fuses directly into standard single/double-layer BIE
     representations on ``partial Omega``.
-
-    Attributes:
-        points: Surface quadrature nodes ``(n, 3)`` on ``partial Omega cap K``.
-        normals: Outward domain unit normals ``(n, 3)``.
-        weights: Surface quadrature weights ``(n,)``.
-        u_p: Particular solution values ``u_p(y)`` of shape ``(n,)``.
-        du_p_dn: Outward normal derivative ``partial_{n_Omega} u_p(y)`` of
-            shape ``(n,)``.
     """
 
+    #: Surface quadrature nodes ``(n, 3)`` on ``partial Omega cap K``.
     points: np.ndarray
+    #: Outward domain unit normals ``(n, 3)``.
     normals: np.ndarray
+    #: Surface quadrature weights ``(n,)``.
     weights: np.ndarray
+    #: Particular solution values ``u_p(y)`` of shape ``(n,)``.
     u_p: np.ndarray
+    #: Outward normal derivative ``partial_{n_Omega} u_p(y)`` of shape ``(n,)``.
     du_p_dn: np.ndarray
 
 
 @dataclass(frozen=True)
 class ExteriorCapResult:
-    """Output of :func:`exterior_cap_green_correction`.
+    """Output of :func:`exterior_cap_green_correction`."""
 
-    Attributes:
-        total_correction: Total exterior-cap subtraction
-            ``-int_{K_ext} G(x-y) f_tilde(y) dy`` of shape ``(n_targets,)``.
-        flat_face_contribution: Contribution from flat exterior faces
-            ``partial K cap Omega^c``.
-        curved_cap_contribution: Contribution from curved surface cap
-            ``partial Omega cap K``.
-        cap_layer_data: Standard ``(S, D)`` boundary layer data on
-            ``partial Omega cap K`` for BIE RHS fusion.
-        n_skipped_collar: Number of targets skipped due to 1-collar localization
-            in windowed-DMK short-range mode.
-    """
-
+    #: Total exterior-cap subtraction ``-int_{K_ext} G f_tilde dy``.
     total_correction: np.ndarray
+    #: Contribution from flat exterior faces ``partial K cap Omega^c``.
     flat_face_contribution: np.ndarray
+    #: Contribution from curved surface cap ``partial Omega cap K``.
     curved_cap_contribution: np.ndarray
+    #: Standard ``(S, D)`` boundary layer data for BIE RHS fusion.
     cap_layer_data: CurvedCapLayerData
+    #: Number of targets skipped due to 1-collar localization in DMK mode.
     n_skipped_collar: int = 0
 
 
@@ -3423,28 +3381,23 @@ def cut_cell_volume_potential_dual_switch(
 
 @dataclass(frozen=True)
 class VolumePotentialResult3D:
-    """Output of :func:`solve_cutcell_volume_potential_3d`.
+    """Output of :func:`solve_cutcell_volume_potential_3d`."""
 
-    Attributes:
-        potentials: Evaluated volume potential at ``targets``, shape ``(n,)``.
-        box_width: Leaf box width ``h``.
-        n_interior_boxes: Number of fully interior leaf boxes.
-        n_cut_boxes: Number of cut leaf boxes intersecting ``partial Omega``.
-        n_route1_boxes: Cut boxes evaluated by Route 1 (direct interior Green).
-        n_route2_boxes: Cut boxes evaluated by Route 2 (box minus exterior cap).
-        max_condition_number: Worst least-squares condition number across all
-            cut-box polynomial extensions.
-        min_volume_fraction: Smallest nonzero cut-box volume fraction
-            encountered.
-    """
-
+    #: Evaluated volume potential at ``targets``, shape ``(n,)``.
     potentials: np.ndarray
+    #: Leaf box width ``h``.
     box_width: float
+    #: Number of fully interior leaf boxes.
     n_interior_boxes: int
+    #: Number of cut leaf boxes intersecting ``partial Omega``.
     n_cut_boxes: int
+    #: Cut boxes evaluated by Route 1 (direct interior Green).
     n_route1_boxes: int
+    #: Cut boxes evaluated by Route 2 (box minus exterior cap).
     n_route2_boxes: int
+    #: Worst least-squares condition number across all cut-box extensions.
     max_condition_number: float
+    #: Smallest nonzero cut-box volume fraction encountered.
     min_volume_fraction: float
 
 
@@ -3772,27 +3725,21 @@ def solve_cutcell_volume_potential_3d(
 
 @dataclass(frozen=True)
 class BVPResult3D:
-    """Output of :func:`solve_cutcell_bvp_3d`.
+    """Output of :func:`solve_cutcell_bvp_3d`."""
 
-    Attributes:
-        solution: Total BVP solution ``u(x)`` at ``targets``, shape ``(n,)``.
-        particular_potential: Volume particular solution ``u_part(x)`` at
-            ``targets``.
-        homogeneous_potential: Homogeneous harmonic/Yukawa/Helmholtz BIE
-            correction ``u_hom(x)`` at ``targets``.
-        mode: BVP formulation used (``"extension_only"`` or
-            ``"fused_cap_bie"``).
-        box_width: Leaf box width ``h``.
-        max_condition_number: Worst extension least-squares condition number.
-        bie_boundary_residual: Max relative residual on the BIE boundary nodes.
-    """
-
+    #: Total BVP solution ``u(x)`` at ``targets``, shape ``(n,)``.
     solution: np.ndarray
+    #: Volume particular solution ``u_part(x)`` at ``targets``.
     particular_potential: np.ndarray
+    #: Homogeneous harmonic/Yukawa/Helmholtz BIE correction at ``targets``.
     homogeneous_potential: np.ndarray
+    #: BVP formulation used (``"extension_only"`` or ``"fused_cap_bie"``).
     mode: str
+    #: Leaf box width ``h``.
     box_width: float
+    #: Worst extension least-squares condition number.
     max_condition_number: float
+    #: Max relative residual on the BIE boundary nodes.
     bie_boundary_residual: float
 
 
@@ -3807,7 +3754,7 @@ def _evaluate_ball_bie_homogeneous(
     n_theta: int = 16,
     n_phi: int = 32,
 ) -> tuple[np.ndarray, float]:
-    """Solve an interior Dirichlet BVP ``L u_hom = 0``, ``u_hom = g`` on a ball.
+    """Solve an interior Dirichlet BVP ``L u_harm = 0``, ``u_harm = g`` on a ball.
 
     Uses spectral spherical-harmonic expansion on Gauss-Legendre theta x uniform
     phi quadrature nodes for machine-precision homogeneous evaluation down to
@@ -3886,7 +3833,7 @@ def solve_cutcell_bvp_3d(
       extension ``f_tilde`` on all active boxes (interior + cut) to form an
       exact particular solution ``u_part(x) = sum_{K active} int_K G f_tilde``
       WITHOUT needing exterior-cap subtraction at all, followed by the smooth
-      homogeneous BIE solve ``u_hom|_{dOmega} = g - u_part|_{dOmega}``.
+      homogeneous BIE solve ``u_harm|_{dOmega} = g - u_part|_{dOmega}``.
     - ``mode="fused_cap_bie"``: uses exact cut-cell volume potential (with
       exterior-cap subtraction) plus homogeneous BIE solve where the curved-cap
       layer data fuses into the BIE boundary right-hand side.
@@ -3954,7 +3901,7 @@ def solve_cutcell_bvp_3d(
             )
             return dirichlet_bc_fn(surf_pts) - v_surf.potentials
 
-        u_hom, b_res = _evaluate_ball_bie_homogeneous(
+        u_harm, b_res = _evaluate_ball_bie_homogeneous(
             radius,
             center,
             bc_res_fused,
@@ -3965,9 +3912,9 @@ def solve_cutcell_bvp_3d(
             n_phi=2 * bie_order,
         )
         return BVPResult3D(
-            solution=vol_tgt.potentials + u_hom,
+            solution=vol_tgt.potentials + u_harm,
             particular_potential=vol_tgt.potentials,
-            homogeneous_potential=u_hom,
+            homogeneous_potential=u_harm,
             mode=mode,
             box_width=vol_tgt.box_width,
             max_condition_number=vol_tgt.max_condition_number,
@@ -4063,7 +4010,7 @@ def solve_cutcell_bvp_3d(
     def bc_res_ext(surf_pts: np.ndarray) -> np.ndarray:
         return dirichlet_bc_fn(surf_pts) - _eval_full_active_boxes(surf_pts)
 
-    u_hom, b_res = _evaluate_ball_bie_homogeneous(
+    u_harm, b_res = _evaluate_ball_bie_homogeneous(
         radius,
         center,
         bc_res_ext,
@@ -4074,9 +4021,9 @@ def solve_cutcell_bvp_3d(
         n_phi=2 * bie_order,
     )
     return BVPResult3D(
-        solution=u_part_tgt + u_hom,
+        solution=u_part_tgt + u_harm,
         particular_potential=u_part_tgt,
-        homogeneous_potential=u_hom,
+        homogeneous_potential=u_harm,
         mode=mode,
         box_width=h,
         max_condition_number=max_cond,
@@ -4086,36 +4033,29 @@ def solve_cutcell_bvp_3d(
 
 @dataclass(frozen=True)
 class CutCellWorkOverhead:
-    """Counted arithmetic work and storage overhead vs an uncut boxcode.
+    """Counted arithmetic work and storage overhead vs an uncut boxcode."""
 
-    Attributes:
-        n_per_axis: Grid boxes per axis.
-        degree: Polynomial order ``q``.
-        n_active_boxes: Total active (interior + cut) boxes.
-        n_cut_boxes: Cut boxes intersecting ``partial Omega``.
-        cut_box_fraction: Fraction ``n_cut_boxes / n_active_boxes``.
-        uncut_work_flops: Counted FLOPs for an uncut 3D boxcode (List 1
-            tensor contractions + FMM/DMK far-field passes).
-        cutcell_addon_flops: Counted FLOPs for cut-cell stencil extension,
-            exact Almansi particular solution, and local 1-collar cap Green
-            subtraction.
-        work_ratio: Total work ratio ``(uncut + addon) / uncut``.
-        uncut_storage_bytes: Volume DOF storage for uncut boxcode.
-        cutcell_addon_bytes: Extra storage for cut-cell polynomials and
-            surface-cap quadrature.
-        storage_ratio: Total storage ratio ``(uncut + addon) / uncut``.
-    """
-
+    #: Grid boxes per axis.
     n_per_axis: int
+    #: Polynomial order ``q``.
     degree: int
+    #: Total active (interior + cut) boxes.
     n_active_boxes: int
+    #: Cut boxes intersecting ``partial Omega``.
     n_cut_boxes: int
+    #: Fraction ``n_cut_boxes / n_active_boxes``.
     cut_box_fraction: float
+    #: Counted FLOPs for an uncut 3D boxcode (List 1 + far-field FMM).
     uncut_work_flops: int
+    #: Counted FLOPs for cut-cell extension, particular solution, and cap Green.
     cutcell_addon_flops: int
+    #: Total work ratio ``(uncut + addon) / uncut``.
     work_ratio: float
+    #: Volume DOF storage for uncut boxcode.
     uncut_storage_bytes: int
+    #: Extra storage for cut-cell polynomials and surface-cap quadrature.
     cutcell_addon_bytes: int
+    #: Total storage ratio ``(uncut + addon) / uncut``.
     storage_ratio: float
 
 
