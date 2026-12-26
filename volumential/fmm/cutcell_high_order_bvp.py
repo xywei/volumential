@@ -48,7 +48,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss, legvander
+from numpy.polynomial.legendre import leg2poly, leggauss, legvander
 from scipy.linalg import lu_factor, lu_solve
 from scipy.special import erfc, sph_harm_y, spherical_in, spherical_jn
 
@@ -135,6 +135,19 @@ def _eval_orthonormal_legendre_3d(xi: np.ndarray, degree: int) -> np.ndarray:
     vy = legvander(xi[:, 1], degree) * norms[None, :]
     vz = legvander(xi[:, 2], degree) * norms[None, :]
     return vx[:, exps[:, 0]] * vy[:, exps[:, 1]] * vz[:, exps[:, 2]]
+
+
+@lru_cache(maxsize=32)
+def _legendre_to_monomial_1d(degree: int) -> np.ndarray:
+    """Return ``(q+1, q+1)`` matrix mapping 1D orthonormal Legendre to monomials."""
+    mat = np.zeros((degree + 1, degree + 1), dtype=np.float64)
+    for n in range(degree + 1):
+        c_leg = np.zeros(n + 1, dtype=np.float64)
+        c_leg[n] = math.sqrt((2.0 * n + 1.0) / 2.0)
+        poly = leg2poly(c_leg)
+        mat[: len(poly), n] = poly
+    mat.setflags(write=False)
+    return mat
 
 
 @lru_cache(maxsize=32)
@@ -677,6 +690,14 @@ class AgglomeratedExtensionFit:
         strategy: Extension strategy used (``"host_brick"``,
             ``"host_agglomeration"``, or ``"stencil_legendre"``).
         host_center: Center ``(3,)`` of the host box or brick used.
+        extension_reg: Regularization mode used (``"none"``, ``"tikhonov"``,
+            ``"sobolev_h2"``, or ``"adaptive_degree"``).
+        effective_degree: Active polynomial degree after any adaptive degree
+            cap (defaults to ``degree``).
+        reg_lambda: Selected regularization parameter ``lambda`` (``0.0`` when
+            unregularized or for ``"adaptive_degree"``).
+        exterior_amplification_bound: Estimated RMS noise amplification factor
+            over the regularization probe lattice (``None`` when unregularized).
     """
 
     monomial_coeffs: np.ndarray
@@ -688,6 +709,10 @@ class AgglomeratedExtensionFit:
     fit_residual: float
     strategy: str
     host_center: np.ndarray
+    extension_reg: str = "none"
+    effective_degree: int | None = None
+    reg_lambda: float = 0.0
+    exterior_amplification_bound: float | None = None
 
     def evaluate(self, pts: np.ndarray) -> np.ndarray:
         """Evaluate the extended polynomial at physical coordinates ``pts``."""
@@ -806,6 +831,264 @@ def _solve_qr_svd_lsq(
     return coeffs, float("inf")
 
 
+_EXTENSION_REG_MODES = frozenset(
+    {"none", "tikhonov", "sobolev_h2", "adaptive_degree"}
+)
+
+_PROBE_3_1D = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
+_P3X, _P3Y, _P3Z = np.meshgrid(_PROBE_3_1D, _PROBE_3_1D, _PROBE_3_1D, indexing="ij")
+_BOX_PROBE_27 = np.stack([_P3X.ravel(), _P3Y.ravel(), _P3Z.ravel()], axis=1)
+_BOX_PROBE_27.setflags(write=False)
+
+
+def _validate_extension_reg_args(
+    extension_reg: str,
+    noise_floor: float,
+    sobolev_order: float,
+    reg_lambda: float | None,
+    max_ext_amp: float | None,
+) -> None:
+    """Validate cut-cell extension regularization arguments."""
+    if extension_reg not in _EXTENSION_REG_MODES:
+        raise ValueError(
+            f"unsupported extension_reg {extension_reg!r}; "
+            f"expected one of {sorted(_EXTENSION_REG_MODES)}"
+        )
+    if noise_floor < 0.0 or not math.isfinite(noise_floor):
+        raise ValueError("noise_floor must be finite and non-negative")
+    if sobolev_order < 0.0 or not math.isfinite(sobolev_order):
+        raise ValueError("sobolev_order must be finite and non-negative")
+    if reg_lambda is not None and (
+        reg_lambda < 0.0 or not math.isfinite(reg_lambda)
+    ):
+        raise ValueError("reg_lambda must be finite and non-negative")
+    if max_ext_amp is not None and (
+        max_ext_amp <= 0.0 or not math.isfinite(max_ext_amp)
+    ):
+        raise ValueError("max_ext_amp must be finite and positive")
+
+
+def _solve_regularized_legendre_lsq(
+    a_mat: np.ndarray,
+    sw: np.ndarray,
+    rhs: np.ndarray,
+    probe_basis: np.ndarray,
+    degree: int,
+    reg_tol: float,
+    *,
+    extension_reg: str,
+    noise_floor: float,
+    sobolev_order: float,
+    reg_lambda: float | None,
+    max_ext_amp: float | None,
+) -> tuple[np.ndarray, float, int, float, float | None]:
+    """Solve optionally regularized orthonormal-Legendre weighted least squares.
+
+    Returns ``(coeffs, cond, effective_degree, reg_lambda, ext_rms_amp)``.
+    """
+    if extension_reg == "none":
+        coeffs, cond = _solve_qr_svd_lsq(a_mat, rhs, reg_tol)
+        return coeffs, cond, degree, 0.0, None
+
+    exps = _total_degree_exponents(degree)
+    n_pts, n_modes = a_mat.shape
+    deg_tot = np.sum(exps, axis=1)
+    deg_sq = np.sum(exps * exps, axis=1).astype(np.float64)
+    w_tot = float(np.sum(sw * sw))
+    rms_target = (float(max_ext_amp) / 3.0) if max_ext_amp is not None else None
+
+    if extension_reg == "adaptive_degree":
+        q_best = 0
+        c_best = np.zeros(n_modes, dtype=np.float64)
+        cond_best = 1.0
+        amp_best = 1.0
+        mask_best: np.ndarray | None = None
+        var_coeff_best: np.ndarray | None = None
+        for q_try in range(1, degree + 1):
+            mask = deg_tot <= q_try
+            a_sub = a_mat[:, mask]
+            e_sub = probe_basis[:, mask]
+            n_sub = int(np.sum(mask))
+            if n_pts >= n_sub:
+                q_m, r_m = np.linalg.qr(a_sub, mode="reduced")
+                u_r, s_r, vt_r = np.linalg.svd(r_m, full_matrices=False)
+                s_max = float(s_r[0]) if len(s_r) > 0 else 0.0
+                s_min = float(s_r[-1]) if len(s_r) == n_sub else 0.0
+                cond_sub = float(s_max / s_min) if s_min > 0.0 else float("inf")
+                inv_s = np.where(
+                    s_r > reg_tol * s_max, 1.0 / np.maximum(s_r, 1e-300), 0.0
+                )
+                l_left = q_m @ u_r
+                k_mat = l_left @ (inv_s[:, None] * (vt_r @ e_sub.T))
+                c_sub = vt_r.T @ (inv_s * (l_left.T @ rhs))
+            else:
+                u_s, s_r, vt_r = np.linalg.svd(a_sub, full_matrices=False)
+                s_max = float(s_r[0]) if len(s_r) > 0 else 0.0
+                cond_sub = float("inf")
+                inv_s = np.where(
+                    s_r > reg_tol * s_max, 1.0 / np.maximum(s_r, 1e-300), 0.0
+                )
+                l_left = u_s
+                k_mat = l_left @ (inv_s[:, None] * (vt_r @ e_sub.T))
+                c_sub = vt_r.T @ (inv_s * (l_left.T @ rhs))
+
+            rms_amp = float(
+                np.sqrt(np.max(np.sum((sw[:, None] * k_mat) ** 2, axis=0)))
+            )
+            if rms_target is not None and q_try > 1 and rms_amp > rms_target:
+                break
+            q_best = q_try
+            c_best = np.zeros(n_modes, dtype=np.float64)
+            c_best[mask] = c_sub
+            cond_best = cond_sub
+            amp_best = rms_amp
+            mask_best = mask
+            if noise_floor > 0.0:
+                # Exact unit-noise coefficient variance diag(L L^T) where
+                # L = V S^{-1} U^T Q^T diag(sw).
+                l_op = (vt_r.T * inv_s[None, :]) @ (l_left.T * sw[None, :])
+                var_coeff_best = np.sum(l_op * l_op, axis=1)
+
+        if q_best == 0:
+            c_best, cond_best = _solve_qr_svd_lsq(a_mat, rhs, reg_tol)
+            return c_best, cond_best, degree, 0.0, None
+
+        eff_deg = q_best
+        if (
+            noise_floor > 0.0
+            and mask_best is not None
+            and var_coeff_best is not None
+        ):
+            # Continuous 2-Lipschitz James-Stein / Wiener shrinkage per degree
+            # shell (k >= 2): smoothly zeroes noise-dominated shells without
+            # discrete switching cliffs between neighboring degrees.
+            deg_sub = deg_tot[mask_best]
+            c_sub_out = c_best[mask_best].copy()
+            nf2 = noise_floor * noise_floor
+            eff_deg = 1
+            for k in range(2, q_best + 1):
+                shell = deg_sub == k
+                if not np.any(shell):
+                    continue
+                energy_k = float(np.sum(c_sub_out[shell] ** 2))
+                noise_k = nf2 * float(np.sum(var_coeff_best[shell]))
+                w_k = max(energy_k - noise_k, 0.0) / max(energy_k, 1e-300)
+                c_sub_out[shell] *= w_k
+                if w_k > 0.05:
+                    eff_deg = k
+            c_best[mask_best] = c_sub_out
+        return c_best, cond_best, eff_deg, 0.0, amp_best
+
+    # Compute unregularized design condition number for host strategy selection
+    _, cond_raw = _solve_qr_svd_lsq(a_mat, rhs, reg_tol)
+
+    idx0 = np.nonzero(deg_tot <= 1)[0]
+    idx1 = np.nonzero(deg_tot >= 2)[0]
+    if len(idx1) == 0 or n_pts < len(idx0):
+        coeffs, cond = _solve_qr_svd_lsq(a_mat, rhs, reg_tol)
+        return coeffs, cond, degree, 0.0, None
+
+    ext_gain = np.maximum(np.max(np.abs(probe_basis), axis=0), 1.0)
+    if extension_reg == "tikhonov":
+        d1 = ext_gain[idx1]
+    else:
+        d1 = ext_gain[idx1] * ((1.0 + deg_sq[idx1]) ** (0.5 * sobolev_order))
+    inv_d1 = 1.0 / np.maximum(d1, 1e-30)
+
+    # Exact Schur-complement QR + SVD eliminating unpenalized affine modes (deg <= 1)
+    a0 = a_mat[:, idx0]
+    a1 = a_mat[:, idx1]
+    q0, r0 = np.linalg.qr(a0, mode="reduced")
+    s0 = np.linalg.svd(r0, compute_uv=False)
+    s0_max = float(s0[0]) if len(s0) > 0 else 0.0
+    if s0_max <= 0.0 or (len(s0) < len(idx0)) or float(s0[-1]) <= 1e-12 * s0_max:
+        coeffs, cond = _solve_qr_svd_lsq(a_mat, rhs, reg_tol)
+        return coeffs, cond, degree, 0.0, None
+
+    a1_perp = a1 - q0 @ (q0.T @ a1)
+    rhs_perp = rhs - q0 @ (q0.T @ rhs)
+    a1_scaled = a1_perp * inv_d1[None, :]
+
+    if n_pts >= len(idx1):
+        q1, r1 = np.linalg.qr(a1_scaled, mode="reduced")
+        u1, s1, vt1 = np.linalg.svd(r1, full_matrices=False)
+        u1_full = q1 @ u1
+    else:
+        u1_full, s1, vt1 = np.linalg.svd(a1_scaled, full_matrices=False)
+
+    s1_max = float(s1[0]) if len(s1) > 0 else 0.0
+    if s1_max <= 0.0:
+        coeffs, cond = _solve_qr_svd_lsq(a_mat, rhs, reg_tol)
+        return coeffs, cond, degree, 0.0, None
+
+    s2 = s1 * s1
+    ut_rhs = u1_full.T @ rhs_perp
+    q0_rhs = q0.T @ rhs
+    q0_a1 = q0.T @ a1
+
+    e0 = probe_basis[:, idx0]
+    e1 = probe_basis[:, idx1]
+    r0_inv_e0t = np.linalg.solve(r0.T, e0.T)
+    p0_sw = (r0_inv_e0t.T @ q0.T) * sw[None, :]
+    e1_eff = ((e1 - r0_inv_e0t.T @ q0_a1) * inv_d1[None, :]) @ vt1.T
+    p1_sw = u1_full.T * sw[None, :]
+
+    res_perp_sq = float(np.dot(rhs_perp, rhs_perp))
+    res0_sq = max(res_perp_sq - float(np.dot(ut_rhs, ut_rhs)), 0.0)
+    s_cut = reg_tol * s1_max
+
+    def _eval_rms_amp(lam: float) -> float:
+        filt = np.where(s1 > s_cut, s1 / (s2 + lam), 0.0)
+        k_sw = p0_sw + (e1_eff * filt[None, :]) @ p1_sw
+        return float(np.sqrt(np.max(np.sum(k_sw * k_sw, axis=1))))
+
+    def _eval_res_sq(lam: float) -> float:
+        if lam <= 0.0:
+            return res0_sq
+        rem = (lam / (s2 + lam)) * ut_rhs
+        return res0_sq + float(np.dot(rem, rem))
+
+    if reg_lambda is not None:
+        lam_use = float(reg_lambda)
+    else:
+        lam_min = 0.0
+        if rms_target is not None and _eval_rms_amp(0.0) > rms_target:
+            lo_l, hi_l = -18.0, 2.0
+            while _eval_rms_amp(10.0**hi_l) > rms_target and hi_l < 12.0:
+                hi_l += 2.0
+            for _ in range(30):
+                mid_l = 0.5 * (lo_l + hi_l)
+                if _eval_rms_amp(10.0**mid_l) > rms_target:
+                    lo_l = mid_l
+                else:
+                    hi_l = mid_l
+            lam_min = 10.0**hi_l
+
+        lam_use = lam_min
+        if noise_floor > 0.0:
+            res_target_sq = res0_sq + (noise_floor * noise_floor) * w_tot
+            if _eval_res_sq(lam_min) < res_target_sq:
+                lo_m = math.log10(max(lam_min, 1e-24))
+                hi_m = lo_m + 2.0
+                while _eval_res_sq(10.0**hi_m) < res_target_sq and hi_m < 10.0:
+                    hi_m += 2.0
+                for _ in range(30):
+                    mid_m = 0.5 * (lo_m + hi_m)
+                    if _eval_res_sq(10.0**mid_m) < res_target_sq:
+                        lo_m = mid_m
+                    else:
+                        hi_m = mid_m
+                lam_use = 10.0**lo_m
+
+    filt = np.where(s1 > s_cut, s1 / (s2 + lam_use), 0.0)
+    c1 = inv_d1 * (vt1.T @ (filt * ut_rhs))
+    c0 = np.linalg.solve(r0, q0_rhs - q0_a1 @ c1)
+    coeffs = np.zeros(n_modes, dtype=np.float64)
+    coeffs[idx0] = c0
+    coeffs[idx1] = c1
+    return coeffs, cond_raw, degree, lam_use, _eval_rms_amp(lam_use)
+
+
 def fit_legendre_agglomerated_extension(
     box_center: np.ndarray | tuple[float, float, float],
     box_width: float,
@@ -819,6 +1102,12 @@ def fit_legendre_agglomerated_extension(
     weight_scale: float = 0.35,
     reg_tol: float = 1e-13,
     interior_box_centers: np.ndarray | None = None,
+    noise_floor: float = 0.0,
+    extension_reg: str = "none",
+    sobolev_order: float = 2.0,
+    reg_lambda: float | None = None,
+    max_ext_amp: float | None = 25.0,
+    interior_only_reg: bool = False,
 ) -> AgglomeratedExtensionFit:
     """Fit a well-conditioned polynomial extension via Legendre host agglomeration.
 
@@ -838,6 +1127,23 @@ def fit_legendre_agglomerated_extension(
        ``K cap Omega``. Guarantees ``kappa < 200``--``500`` even at
        ``q = 8, 10`` down to ``theta = 10^{-6}``.
 
+    Optional noise-stabilizing regularization (``extension_reg``) prevents
+    exponential exterior extrapolation amplification of high-degree Legendre
+    modes on noisy source data while preserving machine-precision noiseless
+    accuracy under the default ``extension_reg="none", noise_floor=0.0``:
+
+    - ``"none"``: unregularized QR+SVD LSQ (default).
+    - ``"tikhonov"``: exterior-amplitude weighted ridge penalty on degree
+      ``>= 2`` modes (zero bias on constant/affine modes), calibrated via
+      ``max_ext_amp`` and Morozov discrepancy for ``noise_floor``.
+    - ``"sobolev_h2"``: exterior-weighted Sobolev :math:`H^s` penalty
+      :math:`g_\\alpha^2 (1 + |\\alpha|_2^2)^s` on degree ``>= 2`` modes
+      (default ``sobolev_order=2.0``), calibrated via ``max_ext_amp`` and
+      Morozov discrepancy for ``noise_floor``.
+    - ``"adaptive_degree"``: noise-adaptive total-degree cap selecting the
+      highest degree whose exterior RMS amplification stays within
+      ``max_ext_amp`` (stopping early once Morozov discrepancy is met).
+
     Args:
         box_center: Center coordinates ``(3,)`` of cut box ``K``.
         box_width: Side length ``h`` of cut box ``K``.
@@ -854,11 +1160,28 @@ def fit_legendre_agglomerated_extension(
         reg_tol: Relative singular-value cutoff for SVD regularization.
         interior_box_centers: Optional ``(m, 3)`` centers of fully-interior
             grid boxes for fast host-box lookup.
+        noise_floor: Assumed pointwise source-data noise standard deviation
+            ``epsilon`` for Morozov discrepancy calibration (default ``0.0``).
+        extension_reg: Regularization mode: ``"none"`` (default),
+            ``"tikhonov"``, ``"sobolev_h2"``, or ``"adaptive_degree"``.
+        sobolev_order: Sobolev smoothness exponent ``s`` for ``"sobolev_h2"``
+            (default ``2.0``).
+        reg_lambda: Optional explicit regularization parameter ``lambda``
+            overriding automatic calibration for ``"tikhonov"``/``"sobolev_h2"``.
+        max_ext_amp: Target maximum exterior noise amplification ceiling
+            (default ``25.0``; pass ``None`` for pure Morozov discrepancy).
+        interior_only_reg: If ``True``, measure regularization probe amplitude
+            strictly inside ``K cap Omega`` rather than the full cut box ``K``
+            (appropriate for Route 1 direct interior Green integration).
 
     Returns:
         An :class:`AgglomeratedExtensionFit` carrying box-local monomials,
-        condition number, fit residual, and chosen strategy.
+        condition number, fit residual, chosen strategy, and regularization
+        diagnostics.
     """
+    _validate_extension_reg_args(
+        extension_reg, noise_floor, sobolev_order, reg_lambda, max_ext_amp
+    )
     c = np.asarray(box_center, dtype=np.float64)
     h = float(box_width)
     q = int(degree)
@@ -889,6 +1212,13 @@ def fit_legendre_agglomerated_extension(
     n_out = g_mean / g_norm
     rot = _orthonormal_frame_from_normal(n_out)
 
+    # Physical probe points for exterior (or interior-only) regularization norm
+    if interior_only_reg and len(pts_k) > 0:
+        stride = max(1, len(pts_k) // 27)
+        probe_phys = pts_k[::stride]
+    else:
+        probe_phys = c[None, :] + (0.5 * h) * _BOX_PROBE_27
+
     best_fit: AgglomeratedExtensionFit | None = None
 
     # --- Strategy A: Normal-aligned orthonormal Legendre host brick ---
@@ -898,10 +1228,32 @@ def fit_legendre_agglomerated_extension(
     # extrapolation on K_in!
     if len(pts_k) > 0:
         z_k = (pts_k - c[None, :]) @ rot
-        w_max = float(np.max(z_k[:, 0]))
+        i_max = int(np.argmax(z_k[:, 0]))
+        w_max = float(z_k[i_max, 0])
         w_min = float(np.min(z_k[:, 0]))
         u_lo, u_hi = float(np.min(z_k[:, 1])), float(np.max(z_k[:, 1]))
         v_lo, v_hi = float(np.min(z_k[:, 2])), float(np.max(z_k[:, 2]))
+        # Safeguarded Newton nudge along +n_out toward phi=0 inside K so the
+        # brick face hugs partial Omega instead of sitting inset at the last GL node.
+        p_probe = pts_k[i_max].copy()
+        w_cur = w_max
+        for _ in range(5):
+            pv = float(domain.phi(p_probe[None, :])[0])
+            if pv >= -1e-13:
+                break
+            gv = domain.grad_phi(p_probe[None, :])[0]
+            dg = float(np.dot(gv, n_out))
+            if dg <= 1e-12:
+                break
+            step = float(np.clip(-pv / dg, 0.0, 0.25 * h))
+            p_next = p_probe + step * n_out
+            if np.any(np.abs(p_next - c) > 0.5 * h + 1e-12):
+                break
+            w_cur += step
+            p_probe = p_next
+            if step <= 1e-13 * h:
+                break
+        w_max = max(w_max, w_cur)
     else:
         # Extreme sliver: locate wall along -n_out from c via Newton
         s_wall = 0.0
@@ -920,6 +1272,8 @@ def fit_legendre_agglomerated_extension(
         w_min = s_wall
         u_lo, u_hi = -0.5 * h, 0.5 * h
         v_lo, v_hi = -0.5 * h, 0.5 * h
+        if interior_only_reg:
+            probe_phys = (c + s_wall * n_out)[None, :]
 
     # Only attempt normal-aligned host brick when not an extreme sliver, OR try
     # one fast candidate first for gentle-curvature slivers
@@ -987,7 +1341,31 @@ def fit_legendre_agglomerated_extension(
         sw = np.sqrt(w_use * rad_w)
         a_mat = v_mat * sw[:, None]
         vals_use = source_fn(pts_use)
-        leg_c, cond = _solve_qr_svd_lsq(a_mat, vals_use * sw, reg_tol)
+        if extension_reg == "none":
+            leg_c, cond = _solve_qr_svd_lsq(a_mat, vals_use * sw, reg_tol)
+            eff_deg = q
+            lam_used = 0.0
+            ext_rms: float | None = None
+        else:
+            xi_probe = ((probe_phys - c[None, :]) @ rot - z_mid[None, :]) / z_half[
+                None, :
+            ]
+            e_probe = _eval_orthonormal_legendre_3d(xi_probe, q)
+            leg_c, cond, eff_deg, lam_used, ext_rms = (
+                _solve_regularized_legendre_lsq(
+                    a_mat,
+                    sw,
+                    vals_use * sw,
+                    e_probe,
+                    q,
+                    reg_tol,
+                    extension_reg=extension_reg,
+                    noise_floor=noise_floor,
+                    sobolev_order=sobolev_order,
+                    reg_lambda=reg_lambda,
+                    max_ext_amp=max_ext_amp,
+                )
+            )
 
         pred = v_mat @ leg_c
         denom = max(float(np.max(np.abs(vals_use))), 1e-30)
@@ -1005,6 +1383,10 @@ def fit_legendre_agglomerated_extension(
             fit_residual=fit_res,
             strategy="host_brick",
             host_center=host_c_phys,
+            extension_reg=extension_reg,
+            effective_degree=eff_deg,
+            reg_lambda=lam_used,
+            exterior_amplification_bound=ext_rms,
         )
         if best_fit is None or cand_fit.condition_number < best_fit.condition_number:
             best_fit = cand_fit
@@ -1027,8 +1409,9 @@ def fit_legendre_agglomerated_extension(
     vals_h = source_fn(pts_h)
 
     v_h = _eval_orthonormal_legendre_3d(xi_h, q)
-    a_h = v_h * np.sqrt(w_h)[:, None]
-    b_h = vals_h * np.sqrt(w_h)
+    sw_h = np.sqrt(w_h)
+    a_h = v_h * sw_h[:, None]
+    b_h = vals_h * sw_h
 
     if len(pts_k) > 0:
         xi_k = (pts_k - hc[None, :]) / sh
@@ -1042,19 +1425,45 @@ def fit_legendre_agglomerated_extension(
         tot_lev = float(np.sum(w_k_pts * row_norm2))
         if tot_lev > 20.0:
             w_k_pts = w_k_pts * (20.0 / tot_lev)
-        a_k = v_k * np.sqrt(w_k_pts)[:, None]
-        b_k = vals_k * np.sqrt(w_k_pts)
+        sw_k = np.sqrt(w_k_pts)
+        a_k = v_k * sw_k[:, None]
+        b_k = vals_k * sw_k
         a_all = np.vstack([a_h, a_k])
         b_all = np.concatenate([b_h, b_k])
+        sw_all = np.concatenate([sw_h, sw_k])
         v_all = np.vstack([v_h, v_k])
         vals_all = np.concatenate([vals_h, vals_k])
     else:
         a_all = a_h
         b_all = b_h
+        sw_all = sw_h
         v_all = v_h
         vals_all = vals_h
 
-    leg_c, cond_agg = _solve_qr_svd_lsq(a_all, b_all, reg_tol)
+    if extension_reg == "none":
+        leg_c, cond_agg = _solve_qr_svd_lsq(a_all, b_all, reg_tol)
+        eff_deg_agg = q
+        lam_agg = 0.0
+        ext_rms_agg: float | None = None
+    else:
+        xi_probe_agg = (probe_phys - hc[None, :]) / sh
+        e_probe_agg = _eval_orthonormal_legendre_3d(xi_probe_agg, q)
+        leg_c, cond_agg, eff_deg_agg, lam_agg, ext_rms_agg = (
+            _solve_regularized_legendre_lsq(
+                a_all,
+                sw_all,
+                b_all,
+                e_probe_agg,
+                q,
+                reg_tol,
+                extension_reg=extension_reg,
+                noise_floor=noise_floor,
+                sobolev_order=sobolev_order,
+                reg_lambda=reg_lambda,
+                max_ext_amp=max_ext_amp,
+            )
+        )
+
     pred_agg = v_all @ leg_c
     denom_agg = max(float(np.max(np.abs(vals_all))), 1e-30)
     fit_res_agg = float(np.max(np.abs(pred_agg - vals_all)) / denom_agg)
@@ -1073,6 +1482,10 @@ def fit_legendre_agglomerated_extension(
         fit_residual=fit_res_agg,
         strategy="host_agglomeration",
         host_center=hc,
+        extension_reg=extension_reg,
+        effective_degree=eff_deg_agg,
+        reg_lambda=lam_agg,
+        exterior_amplification_bound=ext_rms_agg,
     )
 
     if best_fit is not None and best_fit.condition_number <= max(cond_target, 450.0):
@@ -3950,15 +4363,31 @@ def _fit_monomial_on_interior_box(
     source_fn: Callable[[np.ndarray], np.ndarray],
     degree: int,
 ) -> np.ndarray:
-    """Interpolate ``source_fn`` on an interior box into degree-``q`` monomials."""
-    cheb_s, inv_v = _cheb_grid_3d(degree)
-    pts = box_center[None, :] + (0.5 * box_width) * cheb_s
-    vals = source_fn(pts).reshape(degree + 1, degree + 1, degree + 1)
-    c = np.tensordot(inv_v, vals, axes=([1], [0]))
-    c = np.tensordot(inv_v, c, axes=([1], [1])).transpose(1, 0, 2)
-    c = np.tensordot(inv_v, c, axes=([1], [2])).transpose(1, 2, 0)
-    grid = np.indices((degree + 1, degree + 1, degree + 1)).sum(axis=0)
-    return np.where(grid <= degree, c, 0.0)
+    """Project ``source_fn`` onto total-degree ``<= degree`` Legendre monomials.
+
+    Uses exact :math:`L^2([-1, 1]^3)` orthonormal Legendre projection on the
+    ``(q+1)^3`` Gauss-Legendre grid followed by exact 1D Legendre-to-monomial
+    conversion.  Projecting in the orthogonal Legendre basis avoids the severe
+    noise amplification caused by truncating a tensor-product interpolant in
+    the raw monomial basis.
+    """
+    t1, w1 = _cached_leggauss(degree + 1)
+    gx, gy, gz = np.meshgrid(t1, t1, t1, indexing="ij")
+    s = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+    w = (w1[:, None, None] * w1[None, :, None] * w1[None, None, :]).ravel()
+    pts = box_center[None, :] + (0.5 * box_width) * s
+    vals = source_fn(pts)
+    exps = _total_degree_exponents(degree)
+    v_leg = _eval_orthonormal_legendre_3d(s, degree)
+    leg_c = v_leg.T @ (vals * w)
+
+    c_leg = np.zeros((degree + 1, degree + 1, degree + 1), dtype=np.float64)
+    c_leg[exps[:, 0], exps[:, 1], exps[:, 2]] = leg_c
+    l2m = _legendre_to_monomial_1d(degree)
+    c = np.tensordot(l2m, c_leg, axes=([1], [0]))
+    c = np.tensordot(l2m, c, axes=([1], [1])).transpose(1, 0, 2)
+    c = np.tensordot(l2m, c, axes=([1], [2])).transpose(1, 2, 0)
+    return c
 
 
 def _eval_point_sources_chunked(
@@ -4195,6 +4624,11 @@ def solve_cutcell_volume_potential_3d(
     use_cap_sinh: bool = True,
     extension_method: str = "legendre_agglomerated",
     grid_offset: tuple[float, float, float] | np.ndarray = (0.0, 0.0, 0.0),
+    noise_floor: float = 0.0,
+    extension_reg: str = "none",
+    sobolev_order: float = 2.0,
+    reg_lambda: float | None = None,
+    max_ext_amp: float | None = 25.0,
 ) -> VolumePotentialResult3D:
     """End-to-end 3D cut-cell free-space volume potential solver.
 
@@ -4227,6 +4661,15 @@ def solve_cutcell_volume_potential_3d(
             ``"naive_monomial"`` (for ablation comparisons).
         grid_offset: Optional 3D shift applied to the cubic box grid origin
             (useful for stress-testing arbitrary curved sliver alignments).
+        noise_floor: Assumed source-data noise standard deviation ``epsilon``
+            for Morozov discrepancy regularization (default ``0.0``).
+        extension_reg: Cut-cell extension regularization mode: ``"none"``
+            (default), ``"tikhonov"``, ``"sobolev_h2"``, or
+            ``"adaptive_degree"``.
+        sobolev_order: Sobolev exponent ``s`` for ``"sobolev_h2"``.
+        reg_lambda: Optional explicit penalty weight overriding auto selection.
+        max_ext_amp: Target maximum exterior noise amplification ceiling
+            (default ``25.0``; ``None`` for pure Morozov discrepancy).
 
     Returns:
         A :class:`VolumePotentialResult3D`.
@@ -4235,6 +4678,9 @@ def solve_cutcell_volume_potential_3d(
         raise ValueError(f"unsupported extension_method {extension_method!r}")
     if route not in {"dual_switch", "interior", "exterior_cap"}:
         raise ValueError(f"unsupported route {route!r}")
+    _validate_extension_reg_args(
+        extension_reg, noise_floor, sobolev_order, reg_lambda, max_ext_amp
+    )
     tgts = np.atleast_2d(np.asarray(targets, dtype=np.float64))
     kern = kernel.lower()
     q_ord = int(quad_order) if quad_order is not None else max(degree + 4, 12)
@@ -4287,6 +4733,11 @@ def solve_cutcell_volume_potential_3d(
 
         n_actual_cut += 1
         min_theta = min(min_theta, theta)
+        chosen = (
+            ("interior" if theta < switch_threshold else "exterior_cap")
+            if route == "dual_switch"
+            else route
+        )
         if extension_method == "naive_monomial":
             fit = fit_naive_monomial_extension(bc, h, domain, source_fn, degree)
         else:
@@ -4299,13 +4750,14 @@ def solve_cutcell_volume_potential_3d(
                 theta_est=theta,
                 cond_target=cond_target,
                 interior_box_centers=int_centers,
+                noise_floor=noise_floor,
+                extension_reg=extension_reg,
+                sobolev_order=sobolev_order,
+                reg_lambda=reg_lambda,
+                max_ext_amp=max_ext_amp,
+                interior_only_reg=(chosen == "interior"),
             )
         max_cond = max(max_cond, fit.condition_number)
-        chosen = (
-            ("interior" if theta < switch_threshold else "exterior_cap")
-            if route == "dual_switch"
-            else route
-        )
         if chosen == "interior":
             total_pot += direct_interior_green_potential(
                 tgts,
@@ -4969,6 +5421,11 @@ def solve_cutcell_bvp_3d(
     bie_operator: IntrinsicBIEOperator | None = None,
     bie_order: int | None = None,
     grid_offset: tuple[float, float, float] | np.ndarray = (0.0, 0.0, 0.0),
+    noise_floor: float = 0.0,
+    extension_reg: str = "none",
+    sobolev_order: float = 2.0,
+    reg_lambda: float | None = None,
+    max_ext_amp: float | None = 25.0,
 ) -> BVPResult3D:
     """Solve 3D interior Dirichlet BVP ``L u = f`` in ``Omega``, ``u = g`` on wall.
 
@@ -5010,12 +5467,24 @@ def solve_cutcell_bvp_3d(
             reuse across grid-refinement sweeps.
         bie_order: Optional BIE resolution parameter when building a new operator.
         grid_offset: Optional 3D shift applied to the cubic box grid origin.
+        noise_floor: Assumed source-data noise standard deviation ``epsilon``
+            for Morozov discrepancy regularization (default ``0.0``).
+        extension_reg: Cut-cell extension regularization mode: ``"none"``
+            (default), ``"tikhonov"``, ``"sobolev_h2"``, or
+            ``"adaptive_degree"``.
+        sobolev_order: Sobolev exponent ``s`` for ``"sobolev_h2"``.
+        reg_lambda: Optional explicit penalty weight overriding auto selection.
+        max_ext_amp: Target maximum exterior noise amplification ceiling
+            (default ``25.0``; ``None`` for pure Morozov discrepancy).
 
     Returns:
         A :class:`BVPResult3D`.
     """
     if mode not in {"extension_only", "fused_cap_bie"}:
         raise ValueError(f"unsupported BVP mode {mode!r}")
+    _validate_extension_reg_args(
+        extension_reg, noise_floor, sobolev_order, reg_lambda, max_ext_amp
+    )
 
     tgts = np.atleast_2d(np.asarray(targets, dtype=np.float64))
     kern = kernel.lower()
@@ -5051,6 +5520,11 @@ def solve_cutcell_bvp_3d(
             sinh_n_per=sinh_n_per,
             cond_target=cond_target,
             grid_offset=grid_offset,
+            noise_floor=noise_floor,
+            extension_reg=extension_reg,
+            sobolev_order=sobolev_order,
+            reg_lambda=reg_lambda,
+            max_ext_amp=max_ext_amp,
         )
         u_part_tgt = vol_all.potentials[: len(tgts)]
         u_part_surf = vol_all.potentials[len(tgts) :]
@@ -5111,6 +5585,12 @@ def solve_cutcell_bvp_3d(
             degree,
             cond_target=cond_target,
             interior_box_centers=int_centers,
+            noise_floor=noise_floor,
+            extension_reg=extension_reg,
+            sobolev_order=sobolev_order,
+            reg_lambda=reg_lambda,
+            max_ext_amp=max_ext_amp,
+            interior_only_reg=False,
         )
         max_cond = max(max_cond, fit.condition_number)
         ps = polynomial_particular_solution(

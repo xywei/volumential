@@ -13,6 +13,7 @@ from volumential.fmm.cutcell_high_order_bvp import (
     _eval_full_boxes_fast,
     _eval_monomial_3d,
     _eval_torus_surface,
+    _fit_monomial_on_interior_box,
     _sinh_1d_bucketed,
     build_cutcell_boundary_quadrature,
     build_intrinsic_bie_operator,
@@ -956,3 +957,407 @@ def test_noisy_source_data_stability_on_slivers() -> None:
         )
         diff = float(np.max(np.abs(noisy.potentials - clean.potentials)))
         assert diff / eps < 5.0, f"Sliver 3D noise amp={diff / eps:.2f} at eps={eps}"
+
+
+def test_interior_box_legendre_projection_noise_and_exactness() -> None:
+    """Verify interior box Legendre projection avoids monomial-truncation blowup."""
+    rng = np.random.default_rng(314159)
+    t_ev = np.linspace(-1.0, 1.0, 7)
+    gx, gy, gz = np.meshgrid(t_ev, t_ev, t_ev, indexing="ij")
+    s_ev = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+
+    for q in (6, 8, 10):
+        # 1. Exact reproduction of an arbitrary total-degree <= q polynomial
+        c_true = np.zeros((q + 1, q + 1, q + 1), dtype=np.float64)
+        grid = np.indices((q + 1, q + 1, q + 1)).sum(axis=0)
+        c_true = np.where(
+            grid <= q,
+            rng.standard_normal((q + 1, q + 1, q + 1)) / (1.0 + grid) ** 2,
+            0.0,
+        )
+        bc = np.array([0.1, -0.2, 0.15], dtype=np.float64)
+        h = 0.4
+
+        def _poly_fn(
+            pts: np.ndarray,
+            c_ref: np.ndarray = c_true,
+            ctr: np.ndarray = bc,
+            hw: float = 0.5 * h,
+        ) -> np.ndarray:
+            return _eval_monomial_3d(c_ref, (pts - ctr[None, :]) / hw)
+
+        c_fit = _fit_monomial_on_interior_box(bc, h, _poly_fn, q)
+        err_poly = float(
+            np.max(
+                np.abs(
+                    _eval_monomial_3d(c_fit, s_ev) - _eval_monomial_3d(c_true, s_ev)
+                )
+            )
+        )
+        assert err_poly < 1e-13, f"q={q}: exact polynomial error={err_poly:.2e}"
+
+        # 2. Bounded noise amplification (no monomial-truncation 10^5x blowup!)
+        noise_seed = np.random.default_rng(100 + q)
+        c_noise = _fit_monomial_on_interior_box(
+            bc, h, lambda p, r=noise_seed: r.standard_normal(len(p)), q
+        )
+        vals_n = _eval_monomial_3d(c_noise, s_ev)
+        assert float(np.max(np.abs(vals_n))) < 30.0
+        assert abs(float(np.mean(vals_n))) < 2.0
+
+
+def test_regularized_extension_modes_bound_exterior_noise_amplification() -> None:
+    """Verify sobolev_h2, tikhonov, and adaptive_degree bound exterior noise amp."""
+
+    def _det_noise(pts: np.ndarray) -> np.ndarray:
+        p = np.round(np.atleast_2d(pts), 12)
+        s1 = np.sin(p[:, 0] * 12.9898 + p[:, 1] * 78.233 + p[:, 2] * 37.719)
+        s2 = np.cos(p[:, 0] * 93.989 + p[:, 1] * 67.345 + p[:, 2] * 19.137)
+        u1 = np.clip(np.mod(np.abs(s1 * 43758.5453), 1.0), 1e-6, 1.0 - 1e-6)
+        u2 = np.mod(np.abs(s2 * 24634.6345), 1.0)
+        return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * math.pi * u2)
+
+    h_box = 0.25
+    c_box = np.array([0.5 * h_box, 0.0, 0.0], dtype=np.float64)
+    t_ev = np.linspace(-0.95, 0.95, 5)
+    gx, gy, gz = np.meshgrid(t_ev, t_ev, t_ev, indexing="ij")
+    pts_full = c_box[None, :] + 0.5 * h_box * np.stack(
+        [gx.ravel(), gy.ravel(), gz.ravel()], axis=1
+    )
+
+    # Validation checks on invalid arguments
+    dom_chk = make_halfspace_domain(normal=(1.0, 0.0, 0.0), offset=0.5 * h_box)
+    with pytest.raises(ValueError, match="unsupported extension_reg"):
+        fit_legendre_agglomerated_extension(
+            c_box, h_box, dom_chk, lambda p: np.ones(len(p)), 4, extension_reg="bad"
+        )
+    with pytest.raises(ValueError, match="noise_floor"):
+        fit_legendre_agglomerated_extension(
+            c_box, h_box, dom_chk, lambda p: np.ones(len(p)), 4, noise_floor=-1e-3
+        )
+    with pytest.raises(ValueError, match="max_ext_amp"):
+        fit_legendre_agglomerated_extension(
+            c_box, h_box, dom_chk, lambda p: np.ones(len(p)), 4, max_ext_amp=0.0
+        )
+
+    # Exact zero-bias reproduction of affine linear source across all reg modes
+    def _affine(pts: np.ndarray) -> np.ndarray:
+        return 1.25 - 0.8 * pts[:, 0] + 0.4 * pts[:, 1] - 0.6 * pts[:, 2]
+
+    for reg_mode in ("none", "sobolev_h2", "tikhonov", "adaptive_degree"):
+        fit_lin = fit_legendre_agglomerated_extension(
+            c_box,
+            h_box,
+            dom_chk,
+            _affine,
+            8,
+            theta_est=0.5,
+            noise_floor=1e-4,
+            extension_reg=reg_mode,
+        )
+        err_lin = float(
+            np.max(np.abs(fit_lin.evaluate(pts_full) - _affine(pts_full)))
+        )
+        # Unregularized mode amplifies 1e-15 FP64 roundoff in the exterior by
+        # O(10^4); regularized modes suppress it to the Chebyshev-to-monomial
+        # FP64 floor (<1e-11, 7+ orders below noise_floor=1e-4).
+        tol_lin = 1e-9 if reg_mode == "none" else 1e-11
+        assert err_lin < tol_lin, f"{reg_mode}: affine bias err={err_lin:.2e}"
+
+    # Exterior noise amplification slashed from >1,000x to <30x across slivers & eps
+    for theta in (0.5, 1e-4, 1e-6):
+        dom = make_halfspace_domain(normal=(1.0, 0.0, 0.0), offset=theta * h_box)
+        pts_in = np.column_stack(
+            [
+                0.5 * theta * h_box * (gx.ravel() + 1.0),
+                0.5 * h_box * gy.ravel(),
+                0.5 * h_box * gz.ravel(),
+            ]
+        )
+        # Confirm unregularized baseline preserves noiseless precision and blows up
+        fit_un_cl = fit_legendre_agglomerated_extension(
+            c_box, h_box, dom, lambda p: _u_smooth_and_lap(p)[0], 8, theta_est=theta
+        )
+        fit_un_no = fit_legendre_agglomerated_extension(
+            c_box,
+            h_box,
+            dom,
+            lambda p: _u_smooth_and_lap(p)[0] + 1e-8 * _det_noise(p),
+            8,
+            theta_est=theta,
+        )
+        amp_unreg_full = float(
+            np.max(
+                np.abs(fit_un_no.evaluate(pts_full) - fit_un_cl.evaluate(pts_full))
+            )
+            / 1e-8
+        )
+        assert fit_un_cl.fit_residual < 1e-10
+        assert amp_unreg_full > 1000.0
+
+        for reg_mode in ("sobolev_h2", "tikhonov", "adaptive_degree"):
+            for eps in (1e-12, 1e-8, 1e-4):
+                fit_cl = fit_legendre_agglomerated_extension(
+                    c_box,
+                    h_box,
+                    dom,
+                    lambda p: _u_smooth_and_lap(p)[0],
+                    8,
+                    theta_est=theta,
+                    noise_floor=eps,
+                    extension_reg=reg_mode,
+                    max_ext_amp=25.0,
+                )
+                fit_no = fit_legendre_agglomerated_extension(
+                    c_box,
+                    h_box,
+                    dom,
+                    lambda p, e=eps: _u_smooth_and_lap(p)[0] + e * _det_noise(p),
+                    8,
+                    theta_est=theta,
+                    noise_floor=eps,
+                    extension_reg=reg_mode,
+                    max_ext_amp=25.0,
+                )
+                amp_full = float(
+                    np.max(
+                        np.abs(fit_no.evaluate(pts_full) - fit_cl.evaluate(pts_full))
+                    )
+                    / eps
+                )
+                amp_in = float(
+                    np.max(np.abs(fit_no.evaluate(pts_in) - fit_cl.evaluate(pts_in)))
+                    / eps
+                )
+                assert fit_no.extension_reg == reg_mode
+                assert fit_no.exterior_amplification_bound is not None
+                assert amp_full < 35.0, (
+                    f"{reg_mode} theta={theta} eps={eps}: amp_full={amp_full:.2f}x"
+                )
+                # At eps=1e-12, degree-8 3D Chebyshev-to-monomial FP64 rounding
+                # sits at O(1e-11) (~10-25x); at eps>=1e-8 amp_in stays < 3x.
+                in_limit = 35.0 if eps <= 1e-11 else 3.0
+                assert amp_in < in_limit, (
+                    f"{reg_mode} theta={theta} eps={eps}: amp_in={amp_in:.2f}x"
+                )
+
+
+def test_3d_ball_potential_smoothing_route1_and_extension_only_bvp_reg() -> None:
+    """Verify <1x 3D Ball potential noise amp, Route-1 safety, and BVP reg."""
+
+    def _det_noise(pts: np.ndarray) -> np.ndarray:
+        p = np.round(np.atleast_2d(pts), 12)
+        s1 = np.sin(p[:, 0] * 12.9898 + p[:, 1] * 78.233 + p[:, 2] * 37.719)
+        s2 = np.cos(p[:, 0] * 93.989 + p[:, 1] * 67.345 + p[:, 2] * 19.137)
+        u1 = np.clip(np.mod(np.abs(s1 * 43758.5453), 1.0), 1e-6, 1.0 - 1e-6)
+        u2 = np.mod(np.abs(s2 * 24634.6345), 1.0)
+        return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * math.pi * u2)
+
+    # 1. Shifted-grid 3D Ball N=6 q=8 (theta_min ~ 1.7e-7): potential noise
+    #    amplification must be < 1.0x (operator genuinely smooths noise!) and
+    #    default noiseless accuracy < 1e-11.
+    ball = make_ball_domain(1.0)
+    offset = (0.2262376934618982, 0.19333333333333333, 0.19333333333333333)
+    h6 = 2.0 * 1.16 / 6.0
+    tgts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.37, -0.29, 0.19],
+            [1.0 - 1e-6 * h6, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    u_ref, _ = _ball_zero_bc_u_and_lap(tgts)
+    scale = float(np.max(np.abs(u_ref[:2])))
+
+    res_cl = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1],
+        tgts,
+        n_per_axis=6,
+        degree=8,
+        quad_order=10,
+        sinh_n_per=10,
+        grid_offset=offset,
+    )
+    res_no = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1] + 1e-8 * _det_noise(p),
+        tgts,
+        n_per_axis=6,
+        degree=8,
+        quad_order=10,
+        sinh_n_per=10,
+        grid_offset=offset,
+    )
+    clean_err = float(np.max(np.abs(res_cl.potentials - u_ref)) / scale)
+    pot_amp = float(np.max(np.abs(res_no.potentials - res_cl.potentials)) / 1e-8)
+    noisy_err = float(np.max(np.abs(res_no.potentials - u_ref)) / scale)
+    assert res_cl.min_volume_fraction < 1e-6
+    assert clean_err < 1e-11, f"Shifted Ball N=6 q=8 clean_err={clean_err:.2e}"
+    assert pot_amp < 1.0, f"Shifted Ball N=6 q=8 pot_amp={pot_amp:.3f}x"
+    assert noisy_err < 1e-8, f"Shifted Ball N=6 q=8 noisy_err={noisy_err:.2e}"
+
+    # Pure Morozov sobolev_h2 matches O(eps) at eps=1e-8 with < 1x pot_amp
+    res_mor_cl = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1],
+        tgts,
+        n_per_axis=6,
+        degree=8,
+        quad_order=10,
+        sinh_n_per=10,
+        grid_offset=offset,
+        noise_floor=1e-8,
+        extension_reg="sobolev_h2",
+        max_ext_amp=None,
+    )
+    res_mor_no = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1] + 1e-8 * _det_noise(p),
+        tgts,
+        n_per_axis=6,
+        degree=8,
+        quad_order=10,
+        sinh_n_per=10,
+        grid_offset=offset,
+        noise_floor=1e-8,
+        extension_reg="sobolev_h2",
+        max_ext_amp=None,
+    )
+    mor_amp = float(
+        np.max(np.abs(res_mor_no.potentials - res_mor_cl.potentials)) / 1e-8
+    )
+    mor_err = float(np.max(np.abs(res_mor_no.potentials - u_ref)) / scale)
+    assert mor_amp < 1.0
+    assert mor_err < 1e-8
+
+    # 2. Single-sliver Route 1 (theta=1e-6, eps=1e-12) has < 2x sliver-relative
+    #    noise amplification (zero exterior extrapolation!) vs Route 2 blowup.
+    h_sliv = 0.25
+    c_sliv = np.array([0.5 * h_sliv, 0.0, 0.0], dtype=np.float64)
+    dom_sliv = make_halfspace_domain(normal=(1.0, 0.0, 0.0), offset=1e-6 * h_sliv)
+    bquad = build_cutcell_boundary_quadrature(
+        c_sliv, h_sliv, dom_sliv, quad_order=10
+    )
+    fit_s_cl = fit_legendre_agglomerated_extension(
+        c_sliv,
+        h_sliv,
+        dom_sliv,
+        lambda p: _u_smooth_and_lap(p)[0],
+        8,
+        theta_est=1e-6,
+    )
+    fit_s_no = fit_legendre_agglomerated_extension(
+        c_sliv,
+        h_sliv,
+        dom_sliv,
+        lambda p: _u_smooth_and_lap(p)[0] + 1e-12 * _det_noise(p),
+        8,
+        theta_est=1e-6,
+    )
+    tgts_s = np.array([[0.45, 0.03, -0.02], [-0.35, -0.04, 0.02]], dtype=np.float64)
+    p1_cl, _, _ = cut_cell_volume_potential_dual_switch(
+        tgts_s,
+        c_sliv,
+        h_sliv,
+        dom_sliv,
+        fit_s_cl.monomial_coeffs,
+        route="interior",
+        boundary_quad=bquad,
+        quad_order=10,
+        sinh_n_per=10,
+    )
+    p1_no, _, _ = cut_cell_volume_potential_dual_switch(
+        tgts_s,
+        c_sliv,
+        h_sliv,
+        dom_sliv,
+        fit_s_no.monomial_coeffs,
+        route="interior",
+        boundary_quad=bquad,
+        quad_order=10,
+        sinh_n_per=10,
+    )
+    sliv_scale = max(float(np.max(np.abs(p1_cl))), 1e-30)
+    r1_rel_amp = float(np.max(np.abs(p1_no - p1_cl)) / sliv_scale / 1e-12)
+    assert r1_rel_amp < 2.0, f"Route-1 sliver rel noise amp={r1_rel_amp:.2f}x"
+
+    # 3. extension_only Dirichlet BVP: sobolev_h2 slashes u_part noise amp
+    #    from >10x down to <1x!
+    alpha, wave = 0.15, (0.4, 0.3, -0.2)
+    tgts_bvp = np.array([[0.0, 0.0, 0.0], [0.37, -0.29, 0.19]], dtype=np.float64)
+    bvp_un_cl = solve_cutcell_bvp_3d(
+        ball,
+        lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[2],
+        lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[0],
+        tgts_bvp,
+        n_per_axis=4,
+        degree=8,
+        mode="extension_only",
+        bie_order=12,
+        quad_order=10,
+        sinh_n_per=10,
+    )
+    bvp_un_no = solve_cutcell_bvp_3d(
+        ball,
+        lambda p: (
+            _u_smooth_and_lap(p, alpha=alpha, wave=wave)[2] + 1e-8 * _det_noise(p)
+        ),
+        lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[0],
+        tgts_bvp,
+        n_per_axis=4,
+        degree=8,
+        mode="extension_only",
+        bie_order=12,
+        quad_order=10,
+        sinh_n_per=10,
+    )
+    bvp_reg_cl = solve_cutcell_bvp_3d(
+        ball,
+        lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[2],
+        lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[0],
+        tgts_bvp,
+        n_per_axis=4,
+        degree=8,
+        mode="extension_only",
+        bie_order=12,
+        quad_order=10,
+        sinh_n_per=10,
+        noise_floor=1e-8,
+        extension_reg="sobolev_h2",
+        max_ext_amp=25.0,
+    )
+    bvp_reg_no = solve_cutcell_bvp_3d(
+        ball,
+        lambda p: (
+            _u_smooth_and_lap(p, alpha=alpha, wave=wave)[2] + 1e-8 * _det_noise(p)
+        ),
+        lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[0],
+        tgts_bvp,
+        n_per_axis=4,
+        degree=8,
+        mode="extension_only",
+        bie_order=12,
+        quad_order=10,
+        sinh_n_per=10,
+        noise_floor=1e-8,
+        extension_reg="sobolev_h2",
+        max_ext_amp=25.0,
+    )
+    amp_part_unreg = float(
+        np.max(
+            np.abs(bvp_un_no.particular_potential - bvp_un_cl.particular_potential)
+        )
+        / 1e-8
+    )
+    amp_part_reg = float(
+        np.max(
+            np.abs(bvp_reg_no.particular_potential - bvp_reg_cl.particular_potential)
+        )
+        / 1e-8
+    )
+    assert amp_part_unreg > 10.0
+    assert amp_part_reg < 1.0, (
+        f"extension_only BVP reg u_part amp={amp_part_reg:.3f}x"
+    )
