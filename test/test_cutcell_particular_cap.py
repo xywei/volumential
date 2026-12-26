@@ -740,6 +740,40 @@ def test_work_and_storage_overhead_vs_uncut_boxcode() -> None:
             assert ov_64.work_ratio < 1.08, f"ball N=64 work={ov_64.work_ratio:.4f}"
 
 
+def test_particular_solution_edge_cases_parity_tensor_and_zero_param() -> None:
+    """Cover even-only parity chains, tensor-degree inputs, and k=0 limit."""
+    # Even-only constant source in normal-aligned Yukawa mode
+    c_const = np.ones((1, 1, 1), dtype=np.float64)
+    ps_y = polynomial_particular_solution(
+        c_const, "yukawa", 1.0, box_width=2.0, mode="normal_aligned"
+    )
+    rng = np.random.default_rng(11)
+    pts = rng.uniform(-1.0, 1.0, size=(50, 3))
+    assert float(np.max(np.abs(ps_y.eval_pde_operator(pts) - 1.0))) < 1e-13
+
+    # Tensor-product (q, q, q) source with nonzero terms above total degree q
+    c_ten = rng.standard_normal((3, 3, 3))
+    ps_t = polynomial_particular_solution(c_ten, "laplace", 0.0, box_width=2.0)
+    f_t = _eval_monomial_3d(c_ten, pts)
+    res_t = float(
+        np.max(np.abs(ps_t.eval_pde_operator(pts) - f_t)) / np.max(np.abs(f_t))
+    )
+    assert res_t < 1e-13
+
+    # Zero-parameter Yukawa & Helmholtz Green evaluation has no 0/0 NaNs
+    nrm = np.tile(np.array([[1.0, 0.0, 0.0]]), (5, 1))
+    src = rng.uniform(-0.5, 0.5, size=(5, 3))
+    tgt = np.array([1.2, 0.3, -0.2], dtype=np.float64)
+    g_l, dg_l, _, _ = _eval_green_and_normal_deriv(tgt, src, nrm, "laplace", 0.0)
+    for kern in ("yukawa", "helmholtz"):
+        g_k, dg_k, _, dgr_k = _eval_green_and_normal_deriv(tgt, src, nrm, kern, 0.0)
+        assert np.all(np.isfinite(g_k))
+        assert np.all(np.isfinite(dg_k))
+        assert np.all(np.isfinite(dgr_k))
+        assert np.allclose(g_k, g_l)
+        assert np.allclose(dg_k, dg_l)
+
+
 def test_cutcell_boundary_quadrature_exact_sphere_volume_and_area() -> None:
     """Verify cut-cell surface quadrature reproduces exact sphere area & volume."""
     ball = make_ball_domain(1.0)

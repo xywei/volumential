@@ -1002,16 +1002,18 @@ def _almansi_decompose(coeffs: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
     ``p(s) = sum (r^2)^{j_pow} * h_coeffs(s)`` with ``Delta_s h_coeffs == 0``
     and ``h_coeffs`` homogeneous of degree ``n_deg``.
     """
-    q = coeffs.shape[0] - 1
-    grid = np.indices((q + 1, q + 1, q + 1)).sum(axis=0)
+    n_side = coeffs.shape[0]
+    grid = np.indices((n_side, n_side, n_side)).sum(axis=0)
+    nz = coeffs != 0.0
+    if not np.any(nz):
+        return []
+    d_max = int(np.max(grid[nz]))
     terms: dict[tuple[int, int], np.ndarray] = {}
 
-    for d in range(q + 1):
-        rem = np.where(
-            grid[: d + 1, : d + 1, : d + 1] == d,
-            coeffs[: d + 1, : d + 1, : d + 1],
-            0.0,
-        )
+    for d in range(d_max + 1):
+        side = max(n_side, d + 1)
+        rem = np.zeros((side, side, side), dtype=coeffs.dtype)
+        rem[:n_side, :n_side, :n_side] = np.where(grid == d, coeffs, 0.0)
         if not np.any(rem):
             continue
         for j in range(d // 2, -1, -1):
@@ -1040,9 +1042,12 @@ def _almansi_decompose(coeffs: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
 
 def _inv_laplacian_almansi_monomial(coeffs: np.ndarray) -> np.ndarray:
     """Exact closed-form monomial right inverse of ``Delta_s`` via Almansi."""
-    q = coeffs.shape[0] - 1
-    out = np.zeros((q + 3, q + 3, q + 3), dtype=coeffs.dtype)
     harm_terms = _almansi_decompose(coeffs)
+    if not harm_terms:
+        n_out = coeffs.shape[0] + 2
+        return np.zeros((n_out, n_out, n_out), dtype=coeffs.dtype)
+    max_d_out = max(n_deg + 2 * j + 2 for n_deg, j, _ in harm_terms)
+    out = np.zeros((max_d_out + 1, max_d_out + 1, max_d_out + 1), dtype=coeffs.dtype)
     for n_deg, j, h_nj in harm_terms:
         fac = 1.0 / float((2 * j + 2) * (2 * j + 2 * n_deg + 3))
         d_out = n_deg + 2 * j + 2
@@ -1055,7 +1060,7 @@ def _inv_laplacian_almansi_monomial(coeffs: np.ndarray) -> np.ndarray:
 
 
 def _normal_aligned_cauchy_monomial(
-    coeffs: np.ndarray, lam_scaled: float, max_extra: int = 24
+    coeffs: np.ndarray, lam_scaled: float, max_extra: int = 64
 ) -> np.ndarray:
     """Solve ``(Delta_s - lam_scaled) u = f`` with ``u(0,.,.) = d_0 u(0,.,.) = 0``.
 
@@ -1080,10 +1085,15 @@ def _normal_aligned_cauchy_monomial(
         if lam_scaled != 0.0:
             rhs += lam_scaled * u[i - 2]
         u[i] = rhs / float(i * (i - 1))
-        if i >= n + 2:
-            if float(np.max(np.abs(u[i]))) < 1e-17 * c_norm:
-                last_active = i
+        if i >= n + 3:
+            # Check BOTH even and odd parity chains before stopping early
+            tail_both = max(
+                float(np.max(np.abs(u[i]))), float(np.max(np.abs(u[i - 1])))
+            )
+            last_active = i
+            if tail_both < 1e-17 * c_norm:
                 break
+        elif i >= n + 2:
             last_active = i
 
     return u[: last_active + 1]
@@ -2318,12 +2328,17 @@ def _eval_green_and_normal_deriv(
         return g_val, dg_dn, dg_lap_dn, dg_reg_dn
 
     kern = kernel.lower()
-    if kern == "laplace":
+    param = float(k_or_kappa)
+    if kern == "laplace" or param == 0.0:
         g_val = -inv_4pi / r
+        if kern == "helmholtz":
+            g_val = g_val.astype(np.complex128)
+            dg_c = dg_lap_dn.astype(np.complex128)
+            return g_val, dg_c, dg_lap_dn, np.zeros_like(dg_c)
         return g_val, dg_lap_dn, dg_lap_dn, np.zeros_like(dg_lap_dn)
 
     if kern == "yukawa":
-        kap = float(k_or_kappa)
+        kap = param
         kr = kap * r
         ekr = np.exp(-kr)
         g_val = -inv_4pi * ekr / r
@@ -2331,33 +2346,29 @@ def _eval_green_and_normal_deriv(
         # Cancellation-free regular part: (exp(-kr)*(1+kr) - 1) / r^2
         small = kr < 1e-3
         kr_s = np.where(small, kr, 1.0)
-        # exp(-z)*(1+z) - 1 = -z^2/2 + z^3/3 - z^4/8 + z^5/30 - z^6/144
-        reg_num_small = -(kr_s**2) * (
-            0.5 - kr_s / 3.0 + (kr_s**2) / 8.0 - (kr_s**3) / 30.0
-        )
+        # (exp(-z)*(1+z) - 1) / z^2 = -1/2 + z/3 - z^2/8 + z^3/30
+        reg_ratio_small = -(0.5 - kr_s / 3.0 + (kr_s**2) / 8.0 - (kr_s**3) / 30.0)
         reg_factor = np.where(
             small,
-            reg_num_small * (kap * kap) / np.where(small, kr_s**2, 1.0),
+            reg_ratio_small * (kap * kap),
             (ekr * (1.0 + kr) - 1.0) / r2,
         )
         dg_reg_dn = -inv_4pi * reg_factor * (dot_dn / r)
         return g_val, dg_dn, dg_lap_dn, dg_reg_dn
 
     # Helmholtz (complex128)
-    k = float(k_or_kappa)
+    k = param
     kr = k * r
     eikr = np.exp(1j * kr)
     g_val = -inv_4pi * eikr / r
     dg_dn = -inv_4pi * eikr * (1.0 - 1j * kr) * dot_dn / (r * r2)
     small = kr < 1e-3
     kr_s = np.where(small, kr, 1.0)
-    # exp(i z)*(1 - i z) - 1 = +z^2/2 + i z^3/3 - z^4/8 - i z^5/30
-    reg_num_small = (kr_s**2) * (
-        0.5 + 1j * kr_s / 3.0 - (kr_s**2) / 8.0 - 1j * (kr_s**3) / 30.0
-    )
+    # (exp(i z)*(1 - i z) - 1) / z^2 = +1/2 + i z/3 - z^2/8 - i z^3/30
+    reg_ratio_small = 0.5 + 1j * kr_s / 3.0 - (kr_s**2) / 8.0 - 1j * (kr_s**3) / 30.0
     reg_factor = np.where(
         small,
-        reg_num_small * (k * k) / np.where(small, kr_s**2, 1.0),
+        reg_ratio_small * (k * k),
         (eikr * (1.0 - 1j * kr) - 1.0) / r2,
     )
     dg_reg_dn = -inv_4pi * reg_factor * (dot_dn / r)
@@ -3828,7 +3839,7 @@ def _evaluate_ball_bie_homogeneous(
     param = float(k_or_kappa)
 
     for ell in range(l_max + 1):
-        if kern == "laplace":
+        if kern == "laplace" or param == 0.0:
             rad_ratio = (r_tgt / radius) ** ell
         elif kern == "yukawa":
             rad_ratio = spherical_in(ell, param * r_tgt) / spherical_in(
@@ -3927,12 +3938,13 @@ def solve_cutcell_bvp_3d(
         )
 
         def bc_res_fused(surf_pts: np.ndarray) -> np.ndarray:
-            # Evaluate trace slightly inside (1 - 1e-12) or directly on boundary
-            # via the exact same volume potential representation
+            # Evaluate interior boundary limit strictly inside Omega to avoid
+            # hitting r = 0 on the curved cap.
+            inner_pts = center[None, :] + (1.0 - 1e-9) * (surf_pts - center[None, :])
             v_surf = solve_cutcell_volume_potential_3d(
                 domain,
                 source_fn,
-                surf_pts,
+                inner_pts,
                 n_per_axis=n_per_axis,
                 degree=degree,
                 kernel=kern,
@@ -4118,13 +4130,11 @@ def estimate_cutcell_work_overhead(
 
     Counts exact operations on the classified 3D box grid for ``domain``:
 
-    - **Uncut boxcode baseline**: per active box, 3D List 1 near-field
-      interactions (27 neighbors, separable tensor contractions / kernel
-      applications of cost ``27 * 2 * q^6`` or rank-compressed ``27 * 6 * q^4``
-      plus far-field M2L/DMK sweeps of ``~189 * 4 * p^3``). We use the
-      conservative compressed-boxcode FLOP baseline (harder to beat!) so the
-      reported overhead ratio is an upper bound.
+    - **Uncut boxcode baseline**: per active box, 3D List 1 dense box-to-box
+      matvecs (27 neighbors, ``27 * 2 * q^6`` FLOPs) plus far-field FMM M2L
+      sweeps (``189 * 2 * (q + 2)^3`` FLOPs).
     - **Cut-cell per-solve add-on** (only on ``n_cut_boxes = O(N^{2/3})``):
+
       1. Stencil extension apply using precomputed geometry QR:
          ``2 * m_s * n_modes`` FLOPs.
       2. Exact Almansi particular solution: ``~12 * q^4`` FLOPs per cut box.
