@@ -1111,7 +1111,11 @@ def _whole_density_particular_operator(
     The own box returns ``S c + Q_H P_H (T V - S) c`` for source modes ``c``,
     with ``S`` = *s_up* the polynomial particular solution, ``T V`` the exact
     self table on modes, and ``Q_H P_H`` = *q_h* ``@`` *p_h* the projection
-    onto the homogeneous target space. The stored self core only holds
+    onto the homogeneous target space. *q_h* must be orthonormal in the
+    quadrature weights, with *p_h* its adjoint, as
+    :func:`build_bd_equivariant_target_basis` returns them: a basis with
+    near-null directions on the grid amplifies rounding by the inverse of its
+    smallest singular value. The stored self core only holds
     ``P_H (T V - S) R_act``, acting on ``P_act c``. On the muted modes the
     exact self potential is ``T V M_mut = U_mut``, so their share of the
     projection is known in closed form and is folded into the operator

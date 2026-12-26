@@ -67,6 +67,8 @@ class PDEConformingConfig:
         ``LinearPDEConformingVolumeTaylorLocalExpansion`` target space
         :math:`\\mathcal{H}_p`. ``None`` selects the tested default.
     :arg strip_muted: Strip exact zero-boundary muted bubbles before List 1.
+        This only saves work: up to rounding and SVD truncation the potential
+        is that of ``strip_muted=False``, except for fourth-order PDEs in 3D.
     :arg fuse_l2p: Fuse L2P into the same :math:`\\mathcal{H}_p` vector as List 1.
     :arg truncate_l2p: Drop local-expansion modes outside :math:`\\mathcal{H}_p`.
     :arg reuse_encoded_src: Reuse P2M Chebyshev source modes in List 1.

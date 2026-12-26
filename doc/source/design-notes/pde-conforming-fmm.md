@@ -105,10 +105,50 @@ the stripped active modes `src_act` $= P_{\text{act}}\,\text{src\_raw}$ of
 dimension $n_{\text{src}} = q^d - (q - 4)^d = O(q^{d-1})$ (for second-order
 PDEs at $q \ge 5$ with `source_truncation="max"`). Paired with the
 $O(q^{d-1})$ target space $\mathcal{H}_p$, compressed 3D List 1 drops from
-$O(q^6)$ to $O(q^4)$ work per pair. Meanwhile, the self-box particular operator
-$S_{\text{raw}} = S_{\text{act}} P_{\text{act}} + U_{\text{mut}} P_{\text{mut}}$
-acts on the full unstripped source modes `src_raw` so muted bubbles are
-evaluated analytically inside their own box with no approximation error.
+$O(q^6)$ to $O(q^4)$ work per pair.
+
+Inside its own box a muted bubble does contribute, and $u_p$ is the particular
+solution $S_{\text{up}}$ of the **whole** density. The stored self core covers
+the active modes only. The muted modes' share of the projected self-residual is
+known in closed form, because their exact self potential is
+$U_{\text{mut}} = \Phi^2 w$ ($\Phi^4 w$ for fourth-order PDEs), so it is folded
+into the operator that acts on the unstripped source modes `src_raw`:
+
+$$
+S_{\text{raw}} = S_{\text{up}} - Q_{\mathcal{H}} Q_{\mathcal{H}}^* W
+\bigl(S_{\text{up}} - S_{\text{act}} P_{\text{act}} - U_{\text{mut}} P_{\text{mut}}\bigr),
+$$
+
+where $W$ holds the quadrature weights and $Q_{\mathcal{H}}$ is a
+$W$-orthonormal basis of the range of $V_{\mathcal{H}}$ at the nodes. This has
+the size and the cost of $S_{\text{up}}$ and gives the node values of an
+unstripped run, up to rounding and SVD truncation.
+
+- **Why not the active part alone.** The split form
+  $S_{\text{act}} P_{\text{act}} + U_{\text{mut}} P_{\text{mut}}$, used until
+  2026-12, takes the particular solution of the active part. That part has
+  high-degree content even when the density has none. The bracket above is a
+  homogeneous solution of degree up to $3q - 3$ for 3D Laplace, and a smaller
+  $\mathcal{H}_p$ truncates it.
+- **Why an orthonormal basis.** $V_{\mathcal{H}} P_{\mathcal{H}}$ is the same
+  projection in exact arithmetic, but it amplifies rounding through the
+  near-null directions of $V_{\mathcal{H}}$ (smallest kept singular value
+  $2 \times 10^{-8}$ at $q = 10$). Applied to the bracket at $q = 10$ it breaks
+  the reflection symmetry by $9.5 \times 10^{-11}$ and is off by
+  $2 \times 10^{-8}$ against a 40-digit projection. The parity fold's tolerance
+  of $10^{-11}$ catches this. Removing only the cross-parity part would pass the
+  fold and leave an error of $7 \times 10^{-9}$. With the orthonormal basis the
+  two numbers are $5 \times 10^{-16}$ and $1 \times 10^{-11}$, where the largest
+  entry of the bracket is 320.
+- **Where the split form stays.** Fourth-order PDEs in 3D. Their default degree
+  does not follow a measured rule and is far below the remainder's. For the 3D
+  biharmonic at $q = 9$ and 10 the whole-density form was up to 1.9 times less
+  accurate against the plain tables inside the tree (and 2 to 12 times more
+  accurate next to its boundary, on one density), so those kernels are
+  unchanged.
+- **What it costs.** A density made only of muted bubbles was exact in the split
+  form and now carries the projection error of every other density. See
+  {ref}`the measurements below <pde-conforming-whole-density>`.
 
 *(For parameterized inhomogeneous PDEs with $\sigma \ne 0$, muted-bubble
 stripping is enabled automatically on uniform single-level leaf distributions
@@ -340,6 +380,48 @@ and the ratios there carry little.
   projection (the per-sector construction leaves it unchanged). This is far
   below the plain tables' node error at those orders on the trees above.
 - **Parameterised PDEs.** The guard $|\sigma| b_{\max}^2 \le 25$ is unchanged.
+
+(pde-conforming-whole-density)=
+### Particular solution of the whole density
+
+Difference from the plain tables, 3D Laplace potential at the default degree,
+with the particular solution of the active part alone ("before") and of the
+whole density ("after"). It is the maximum over the nodes of the leaves that do
+not touch the root box's boundary, relative to the potential's maximum, for the
+List 1 part. "Wave" is $\cos(16\, d \cdot x + 0.3)$ with $d$ along
+$(0.48, 0.6, 0.64)$. "Polynomial" is one random polynomial of degree $q - 1$ in each
+variable on the root box.
+
+| $q$ | tree (leaves) | wave | $e^{-30 \lvert\rho\rvert^2}$ | polynomial |
+| --- | --- | --- | --- | --- |
+| 6 | uniform, 64 | 1.8e-6 → 4.3e-9 | 9.4e-8 → 6.4e-10 | 3.0e-8 → 2.9e-10 |
+| 6 | adaptive, 92 | 1.4e-6 → 4.9e-8 | 9.5e-8 → 1.1e-8 | 3.2e-8 → 4.5e-9 |
+| 8 | uniform, 64 | 4.7e-8 → 5.5e-10 | 2.4e-9 → 1.5e-10 | 1.6e-8 → 1.5e-10 |
+| 8 | adaptive, 92 | 3.6e-8 → 5.0e-10 | 2.5e-9 → 1.1e-10 | 1.5e-8 → 6.7e-11 |
+| 10 | uniform, 64 | 5.5e-9 → 3.5e-9 | 1.5e-9 → 1.5e-9 | 1.8e-8 → 2.0e-9 |
+| 10 | adaptive, 92 | 4.1e-9 → 8.3e-12 | 3.3e-10 → 1.7e-12 | 1.8e-8 → 1.6e-12 |
+| 12 | uniform, 64 | 2.0e-7 → 2.5e-8 | 2.2e-8 → 1.6e-8 | 1.2e-6 → 1.4e-8 |
+| 12 | adaptive, 92 | 1.5e-7 → 3.1e-12 | 5.5e-9 → 6.9e-13 | 1.3e-6 → 9.2e-13 |
+
+From $q = 10$ on the uniform tree stops at the rounding floor of
+$P_{\mathcal{H}}$ described above. The adaptive tree uses orbit-resident tables,
+whose target basis is orthonormal, and does not. With
+`orbit_resident_tables=True` the three densities agree with the plain tables to
+2e-13 at $q = 8$ and to 3e-14 at $q = 10$ and 12 on the uniform tree as well.
+`strip_muted=False` gives the "after" values to rounding. The response to nodal noise is unchanged within 2
+percent. Helmholtz and Yukawa on uniform trees gain as Laplace does. On adaptive
+trees they do not strip and do not change. In 2D the second-order kernels were
+already near rounding. The 2D biharmonic and Stokeslet gain from $q = 9$ on, for
+densities with high-degree content.
+
+The price is paid by a density made only of muted bubbles. With random
+coefficients in every box its error is now 1e-4 to 1e-3 of its own potential for
+$q = 5$ to 11, and 8e-2 at $q = 12$, where the default degree is capped. Measured
+against the potential of a random full-degree density of the same size (random
+coefficients in every box) that is 5e-5 to 4e-4 and 2e-2, at least 100 times
+below the error that such a density already had (3e-2 to 8e-2, and 4 to 6 at
+$q = 12$). It is not small against the error on a density that is smooth across
+the boxes, which is what the table above shows and what the change improves.
 
 ### The other knobs at the new degree
 

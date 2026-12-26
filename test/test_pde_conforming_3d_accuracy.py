@@ -460,6 +460,134 @@ def test_3d_laplace_q6_matches_plain_tables(fp64_queue, shared_table_cache):
     assert w_pde._pde_conforming_engine.harm_deg == 13
 
 
+def _strip_and_no_strip(
+    queue, get_table, *, q: int, nlevels: int, adaptive: bool = False
+):
+    """Return ``(trav, pts, w, {strip: wrangler})`` for 3D Laplace."""
+    mesh = MeshGen3D(q, nlevels, a=-0.5, b=0.5, queue=queue)
+    if adaptive:
+        dist = np.linalg.norm(mesh.get_cell_centers() - 0.2, axis=1)
+        mesh.update_mesh(
+            -dist, top_fraction_of_cells=0.05, bottom_fraction_of_cells=0.0
+        )
+    q_pts, q_w, tree, trav = build_geometry_info(
+        queue.context, queue, 3, q, mesh, a=-0.5, b=0.5
+    )
+    assert (tree.nlevels > nlevels) == adaptive
+    pts = np.stack([ax.get(queue) for ax in q_pts], axis=0)
+    knl = sk.LaplaceKernel(3)
+    table = get_table(3, "Laplace", q, queue=queue)
+    ti = _tree_indep(queue.context, knl)
+    wranglers = {}
+    for strip in (True, False):
+        wranglers[strip] = FPNDSumpyExpansionWrangler(
+            ti, queue, trav, np.float64, lambda *_: 6, table, q,
+            list1_extra_kwargs={"infer_kernel_scaling": True},
+            pde_conforming=PDEConformingConfig(strip_muted=strip),
+        )
+        assert wranglers[strip]._pde_conforming_active()
+        engine = wranglers[strip]._pde_conforming_engine
+        assert (engine.n_src < q**3) == strip
+    return trav, pts, q_w.get(queue), wranglers
+
+
+def _near_field(queue, trav, wrangler, f, w):
+    """Return the List 1 part of the potential of the nodal density *f*."""
+    return drive_volume_fmm(
+        trav, wrangler, cla.to_device(queue, f * w), cla.to_device(queue, f),
+        list1_only=True,
+    )[0].get(queue)
+
+
+@pytest.mark.parametrize(
+    ("q", "nlevels", "adaptive", "tol"),
+    [(6, 3, False, 1e-9), (6, 3, True, 1e-9), (10, 2, False, 1e-7)],
+)
+def test_3d_muted_stripping_does_not_change_the_potential(
+    fp64_queue, shared_table_cache, q, nlevels, adaptive, tol
+):
+    """Muted stripping only saves work: the node values match without it.
+
+    A plane wave has content in every tensor mode. With the particular solution
+    of the active part alone the two runs differed by more than 1e-6 in all
+    three cases. The ``q = 10`` case also covers the set-up on a uniform tree,
+    where the target basis has near-null directions on the grid and the own-box
+    operator must still pass its parity fold at the default tolerance. Those
+    directions put the rounding of the stored tables near 1e-8 there.
+    """
+    queue = fp64_queue
+    trav, pts, w, wranglers = _strip_and_no_strip(
+        queue, shared_table_cache, q=q, nlevels=nlevels, adaptive=adaptive
+    )
+    f = np.cos(16.0 * (np.array([0.48, 0.6, 0.64]) @ pts) + 0.3)
+    u = {
+        strip: _near_field(queue, trav, wrangler, f, w)
+        for strip, wrangler in wranglers.items()
+    }
+    diff = np.max(np.abs(u[True] - u[False])) / np.max(np.abs(u[False]))
+    assert diff < tol, f"{diff:.2e}"
+
+
+def test_3d_muted_bubble_density_error_is_bounded(fp64_queue, shared_table_cache):
+    """A density made only of muted bubbles carries the projection error.
+
+    It was exact when the particular solution was taken of the active part
+    alone. A bubble ``-Laplace(Phi^2 w)`` with constant ``w`` still is, because
+    its particular solution leaves a remainder of low degree. With random
+    coefficients in every box the error is about 4e-4 of the potential of a
+    random full-degree density of the same size, whose own error is 100 times
+    as large.
+    """
+    q = 6
+    queue = fp64_queue
+    trav, pts, w, wranglers = _strip_and_no_strip(
+        queue, shared_table_cache, q=q, nlevels=2
+    )
+    n_boxes = pts.shape[1] // q**3
+    blocks = pts.reshape(3, n_boxes, q**3)
+    h = 0.5
+    t = (blocks - blocks.mean(axis=2, keepdims=True)) / (h / 2)
+    cheb = np.polynomial.chebyshev
+
+    def bubble(coeffs):
+        """Return ``(f, u)``, ``u = h^2 Phi^2 w``, for *coeffs* of ``w`` per box."""
+        phi2 = cheb.poly2cheb([1.0, 0.0, -2.0, 0.0, 1.0])
+        value, second = [], []
+        for ax in range(3):
+            cols = [cheb.chebmul(phi2, np.eye(q - 4)[k]) for k in range(q - 4)]
+            value.append(np.stack([cheb.chebval(t[ax], c) for c in cols], axis=-1))
+            diffs = [4.0 * cheb.chebder(c, 2) for c in cols]
+            second.append(np.stack([cheb.chebval(t[ax], c) for c in diffs], axis=-1))
+
+        def tensor(factors):
+            return np.einsum("bni,bnj,bnk,bijk->bn", *factors, coeffs).ravel()
+
+        f = -sum(
+            tensor([second[a] if a == ax else value[a] for a in range(3)])
+            for ax in range(3)
+        )
+        scale = np.max(np.abs(f))
+        return f / scale, h * h * tensor(value) / scale
+
+    rng = np.random.default_rng(3)
+    rough = rng.standard_normal((n_boxes,) + (q - 4,) * 3)
+    smooth = np.zeros_like(rough)
+    smooth[:, 0, 0, 0] = 1.0
+    general = np.einsum(
+        "bni,bnj,bnk,bijk->bn",
+        *[cheb.chebvander(t[ax], q - 1) for ax in range(3)],
+        rng.standard_normal((n_boxes,) + (q,) * 3),
+    ).ravel()
+    general /= np.max(np.abs(general))
+    size = np.max(np.abs(_near_field(queue, trav, wranglers[False], general, w)))
+    err_rough, err_smooth = (
+        np.max(np.abs(_near_field(queue, trav, wranglers[True], f, w) - u))
+        for f, u in (bubble(rough), bubble(smooth))
+    )
+    assert err_rough < 2e-3 * size
+    assert err_smooth < 1e-11 * size
+
+
 def test_3d_explicit_low_degree_warns_and_default_does_not(
     fp64_queue, shared_table_cache
 ):
