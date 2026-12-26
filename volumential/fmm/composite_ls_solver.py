@@ -611,12 +611,24 @@ class LShapeRCIPBoundary:
 _LSHAPE_BDY_CACHE: dict[tuple[int, int, int], LShapeRCIPBoundary] = {}
 
 
+def _safe_rel_norm(err_norm: float, ref_norm: float) -> float:
+    """Compute ``err_norm / ref_norm`` without ``NaN`` when ``ref_norm == 0``."""
+    if ref_norm == 0.0:
+        return 0.0 if err_norm == 0.0 else float("inf")
+    return float(err_norm / ref_norm)
+
+
 def build_lshape_rcip_boundary(
     n_gl: int = 16,
     n_sub_reentrant: int = 28,
     n_sub_convex: int = 16,
 ) -> LShapeRCIPBoundary:
     """Build (and cache) the RCIP-compressed boundary of the 2D L-shape."""
+    if n_sub_reentrant < 1 or n_sub_convex < 1:
+        raise ValueError(
+            "RCIP corner subdivision counts must be >= 1, got "
+            f"n_sub_reentrant={n_sub_reentrant}, n_sub_convex={n_sub_convex}"
+        )
     key = (n_gl, n_sub_reentrant, n_sub_convex)
     if key in _LSHAPE_BDY_CACHE:
         return _LSHAPE_BDY_CACHE[key]
@@ -1514,8 +1526,9 @@ def solve_lshape_composite_ls(
     solve_ms = (time.perf_counter() - t_solve0) * 1e3
     if info < 0:
         raise RuntimeError(f"GMRES breakdown with info={info}")
-    res_norm = float(
-        np.linalg.norm(_matvec(sol_vec) - rhs_vec) / np.linalg.norm(rhs_vec)
+    res_norm = _safe_rel_norm(
+        float(np.linalg.norm(_matvec(sol_vec) - rhs_vec)),
+        float(np.linalg.norm(rhs_vec)),
     )
 
     if check_targets is None:
@@ -1550,7 +1563,9 @@ def solve_lshape_composite_ls(
     if exact_fn is not None:
         u_ex_tgt = exact_fn(xt, yt)
         err = u_tgt - u_ex_tgt
-        rel_err = float(np.linalg.norm(err) / np.linalg.norm(u_ex_tgt))
+        rel_err = _safe_rel_norm(
+            float(np.linalg.norm(err)), float(np.linalg.norm(u_ex_tgt))
+        )
         max_err = float(np.max(np.abs(err)))
 
         # Oversampled 1D interpolation from box_order GL nodes -> 2*box_order GL
@@ -2021,10 +2036,12 @@ def solve_ball_3d_composite_ls(
             radial_layer_modes[:, m_idx] = spherical_jn(ell_i, k * r_nodes) / jl_k
 
     # Fast polar-aligned 3D Green lift for near-boundary targets (|x| > 0.52)
+    n_alpha_lift = max(22, 2 * l_bdy + 2)
+
     def _build_polar_aligned_lift_matrix(
         x_targets: np.ndarray,
         n_gamma: int = 20,
-        n_alpha: int = 22,
+        n_alpha: int = n_alpha_lift,
     ) -> np.ndarray:
         # Quadratic grading t = u^2 clusters nodes around the north pole
         # gamma = 0 so sqrt((1 - r)^2 + 4 r t^2) is resolved to ~1e-14 even
@@ -2122,10 +2139,10 @@ def solve_ball_3d_composite_ls(
             )
         if np.any(near_mask):
             lift_vol_mat[near_mask, :] = _build_polar_aligned_lift_matrix(
-                pts_vol[near_mask], n_gamma=22, n_alpha=22
+                pts_vol[near_mask], n_gamma=22, n_alpha=n_alpha_lift
             )
         lift_bdy_pts = _build_polar_aligned_lift_matrix(
-            x_c_s2, n_gamma=20, n_alpha=22
+            x_c_s2, n_gamma=20, n_alpha=n_alpha_lift
         )
         lift_bdy_mode_mat = _complex_matmul_fast(c_s2_to_modes, lift_bdy_pts)
 
@@ -2202,8 +2219,9 @@ def solve_ball_3d_composite_ls(
     solve_ms = (time.perf_counter() - t0) * 1e3
     if info < 0:
         raise RuntimeError(f"3D Ball GMRES breakdown with info={info}")
-    res_norm = float(
-        np.linalg.norm(_matvec(sol_vec) - rhs_vec) / np.linalg.norm(rhs_vec)
+    res_norm = _safe_rel_norm(
+        float(np.linalg.norm(_matvec(sol_vec) - rhs_vec)),
+        float(np.linalg.norm(rhs_vec)),
     )
 
     chk_pts = np.array(
@@ -2306,7 +2324,9 @@ def solve_ball_3d_composite_ls(
     if exact_fn is not None:
         u_ex = np.asarray(exact_fn(chk_pts), dtype=dtype)
         err = u_chk - u_ex
-        rel_err = float(np.linalg.norm(err) / np.linalg.norm(u_ex))
+        rel_err = _safe_rel_norm(
+            float(np.linalg.norm(err)), float(np.linalg.norm(u_ex))
+        )
         max_err = float(np.max(np.abs(err)))
 
     return Ball3DCompositeLSResult(
@@ -2682,7 +2702,9 @@ def make_ellipsoid_3d(
     nrm, area_el, k1, k2 = _weingarten_principal_curvatures(
         r_th, r_ph, r_tt, r_tp, r_pp, outward_sign=1.0
     )
-    max_k = float(max(np.max(np.abs(k1)), np.max(np.abs(k2))))
+    # Exact continuous maximum principal curvature of an ellipsoid with
+    # semi-axes (a, b, c) is max(a, b, c) / min(a, b, c)^2.
+    max_k = float(max(a, b, c) / (min(a, b, c) ** 2))
     return Surface3DGeometry(
         name=f"ellipsoid_3d_{a}:{b}:{c}",
         points=pts,
