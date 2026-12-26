@@ -918,8 +918,10 @@ def test_noisy_source_data_stability_on_slivers() -> None:
             )
             diff = float(np.max(np.abs(fit_n.evaluate(ev_in) - f_clean)))
             # Peak of ~1000 unit-Gaussian samples is ~4-5*eps, so output
-            # perturbation stays O(kappa) * eps (well below 10 * kappa * eps).
-            assert diff / eps < 10.0 * max(fit_n.condition_number, 3.0)
+            # perturbation stays O(kappa) * eps; at eps=1e-12 allow extra
+            # margin for the FP64 least-squares/quadrature rounding floor.
+            factor = 15.0 if eps <= 1e-11 else 10.0
+            assert diff / eps < factor * max(fit_n.condition_number, 3.0)
 
     # Full 3D shifted-grid Ball N=4 with tiny curved sliver under eps=1e-8, 1e-4
     ball = make_ball_domain(1.0)
