@@ -465,7 +465,11 @@ def test_loopty_gpu_schedules_perf_budget() -> None:
                 "n_ch_im": 18,
                 "n_exp": 900,
             },
-            70.0,
+            # Under loopty>=0.16.2's sharper _tile_registers estimator,
+            # exp_m2e_azimuthal_kernel estimates 45 regs/item (8 base + args
+            # + 15 tile regs for its two fused fp64 reductions), yielding
+            # 22 WGs/SM = 68.75% occupancy on generic_gpu (wg_size=64).
+            65.0,
         ),
         (
             "e2l_az",

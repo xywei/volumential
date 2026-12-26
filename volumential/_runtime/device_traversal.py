@@ -839,7 +839,11 @@ def octree_gather_and_geom_kernel(
         st_safe = lm.where((st >= 0) & (st < n_pts_d), st, 0)
         code = sorted_morton[st_safe]
         shift_lv = (n_bits_axis - lv) * dim_d
-        code_lv = lm.rshift(code, lm.where(shift_lv > 0, shift_lv, 0))
+        code_lv = lm.where(
+            lv > 0,
+            lm.rshift(code, lm.where(shift_lv > 0, shift_lv, 0)),
+            lm.cast(0, np.int64),
+        )
         h = root_extent / lm.cast(lm.lshift(lm.cast(1, np.int64), lv), np.float64)
         for ax in Fin[dim_d]:
             c_ax = reduce_sum(
@@ -848,15 +852,15 @@ def octree_gather_and_geom_kernel(
                 )
                 for bit in Fin[n_bits_axis]
             )
-            out_coords[b, ax] = lm.where(lv > 0, c_ax, 0)
-            out_centers[ax, b] = root_origin[ax] + (
-                lm.cast(lm.where(lv > 0, c_ax, 0), np.float64) + 0.5
-            ) * h
+            out_coords[b, ax] = c_ax
+            out_centers[ax, b] = (
+                root_origin[ax] + (lm.cast(c_ax, np.float64) + 0.5) * h
+            )
         oct_val = reduce_sum(
             lm.lshift(lm.bit_and(lm.rshift(code_lv, ax2), 1), ax2)
             for ax2 in Fin[dim_d]
         )
-        out_child_octant[b] = lm.where(lv > 0, oct_val, 0)
+        out_child_octant[b] = lm.cast(oct_val, np.int32)
 
 
 @kernel
