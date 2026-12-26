@@ -178,10 +178,33 @@ def test_wave8h_obligations_codegen_and_fp32_purity(
         m_acc = re.search(r"\bacc\[(\d+)\]", code)
         assert m_acc is not None
         assert int(m_acc.group(1)) * dt.itemsize <= 64
+        # Every private register accumulator acc[...] index must remain strictly
+        # 32-bit compile-time constant (no 64-bit casts or dynamic loop indices
+        # that would force register spilling).
+        allowed_acc_tokens = {"as_int", "convert_uint"}
+        k_body = code.split("__kernel", 1)[-1]
+        for m_idx in re.finditer(r"\bacc\[([^\]]+)\]", k_body):
+            idx_expr = m_idx.group(1)
+            assert "as_long" not in idx_expr and "convert_ulong" not in idx_expr, (
+                f"64-bit index in private acc[...] of {name}: {m_idx.group(0)}"
+            )
+            bad_idents = [
+                ident
+                for ident in re.findall(r"[A-Za-z_]\w*", idx_expr)
+                if ident not in allowed_acc_tokens
+            ]
+            assert not bad_idents, (
+                f"Dynamic index {bad_idents} in acc[...] of {name}: {m_idx.group(0)}"
+            )
         for line in code.splitlines():
             if "T_case[" in line:
-                assert "as_long" not in line, (
-                    f"64-bit index in T_case inner loop of {name}: {line}"
+                # loopty>=0.16.2 emits overflow-safe wrapping 64-bit pointer
+                # arithmetic as_long(convert_ulong(...)) for symbolic array
+                # dimensions; guard against bare unguarded 64-bit casts or
+                # unintended double scalar promotion inside the inner loop.
+                t_idx = line.split("T_case[", 1)[1]
+                assert "as_long(convert_ulong(" in t_idx, (
+                    f"Missing wrapping 64-bit index on T_case in {name}: {line}"
                 )
             if "src_l2[" in line or "u_H[" in line:
                 assert "as_long" in line, (

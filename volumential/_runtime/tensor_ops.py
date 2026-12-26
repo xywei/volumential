@@ -43,6 +43,7 @@ from loopty import (
     reduce_sum,
     scratch,
 )
+from loopty.backends.known_faults import FaultyCompilerError
 from loopty.math import (
     abs as l_abs,
     bit_and,
@@ -2385,6 +2386,8 @@ def contract_axis(
             except cl.LogicError as exc:
                 if not _is_wg_logic_error(exc):
                     raise
+            except FaultyCompilerError:
+                pass
 
     return _launch_2d(
         contract_axis_schedule, queue, transform, inner_size, outer_size, wait_for, out_arr,
@@ -2478,6 +2481,8 @@ def _try_launch_fused_3d_box(
     except cl.LogicError as exc:
         if not _is_wg_logic_error(exc):
             raise
+        return None
+    except FaultyCompilerError:
         return None
 
 
@@ -2687,6 +2692,8 @@ def tensor_contract_nd(
                 except cl.LogicError as exc:
                     if not _is_wg_logic_error(exc):
                         raise
+                except FaultyCompilerError:
+                    pass
 
             if sched is not None:
                 mats_cast = _cast_mats_for_fused(queue, mats, tf_dtype, wait_for)
@@ -2696,8 +2703,10 @@ def tensor_contract_nd(
                     **{f"a{ax_i}": m_arr for ax_i, m_arr in enumerate(mats_cast)},
                 }
                 events = collect_events(wait_for, cur, out_arr, *mats_cast)
+                launched_fused = False
                 try:
                     evt = sched.launch(queue, wait_for=events or None, auto_events=True, **call_kw)
+                    launched_fused = True
                 except cl.LogicError as exc:
                     if transform_kind == "gpu" and exc.code == cl.status_code.INVALID_WORK_GROUP_SIZE:
                         cpu_sched = fused_tensor_contract_schedule(
@@ -2708,10 +2717,14 @@ def tensor_contract_nd(
                         evt = cpu_sched.launch(
                             queue, wait_for=events or None, auto_events=True, **call_kw
                         )
+                        launched_fused = True
                     else:
                         raise
-                attach_event(out_arr, evt)
-                return out_arr, evt
+                except FaultyCompilerError:
+                    pass
+                if launched_fused:
+                    attach_event(out_arr, evt)
+                    return out_arr, evt
 
     # Multi-stage fallback (1D, >3D, empty axes, or oversized modes) in optimal order.
     ms_order = _choose_multistage_contract_order(in_axes, out_axes) if dim in (2, 3) else "fwd"

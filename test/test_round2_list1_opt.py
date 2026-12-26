@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from types import SimpleNamespace
 
@@ -91,9 +92,12 @@ def test_pde_compressed_list1_unified_cpu_expand_reduction_codegen() -> None:
     facts = sched.facts()
     assert not any(f.status is Status.REFUTED for f in facts)
     code = emit_code(sched.specialize(T_val=np.float64))
-    p_pos = code.find("for (int p = 0;")
-    m_pos = code.find("for (int m = 0;")
-    h_pos = code.find("for (int h = 0;")
+    p_m = re.search(r"\bfor \((?:int|long) p = 0;", code)
+    m_m = re.search(r"\bfor \((?:int|long) m = 0;", code)
+    h_m = re.search(r"\bfor \((?:int|long) h = 0;", code)
+    p_pos = p_m.start() if p_m is not None else -1
+    m_pos = m_m.start() if m_m is not None else -1
+    h_pos = h_m.start() if h_m is not None else -1
     assert 0 < p_pos < m_pos < h_pos, (
         f"Expected loop nest p -> m -> h, got {(p_pos, m_pos, h_pos)}"
     )

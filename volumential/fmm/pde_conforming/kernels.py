@@ -36,6 +36,7 @@ from loopty import (
     scratch,
     stream_batches,
 )
+from loopty.backends.known_faults import FaultyCompilerError
 from loopty.math import bit_and, bit_xor, exp2, imag, real, rshift, where
 
 from volumential._runtime.device import (
@@ -644,7 +645,7 @@ def pde_stream_case_list1_gemm(
             if (
                 n_gk >= 0
                 and n_krem >= 0
-                and gh * bn + bn <= n_tgt
+                and n_gh * bn <= n_tgt
                 and n_gk * bk + n_krem <= n_src
             ):
                 acc = scratch((wg_m, wg_n, reg_m, reg_n), dtype=T_val)
@@ -724,8 +725,8 @@ def pde_dense_gemm_gpu(
         for gn in Fin[n_gn]:
             if (
                 n_gk >= 0
-                and gm * bm + bm <= n_m_pad
-                and gn * bn + bn <= n_n_pad
+                and n_gm * bm <= n_m_pad
+                and n_gn * bn <= n_n_pad
                 and n_gk * bk <= n_k_pad
             ):
                 acc = scratch((wg_m, wg_n, reg_m, reg_n), dtype=T_val)
@@ -1628,6 +1629,7 @@ def pde_compressed_list1_local_gpu_schedule(
     k = pde_compressed_list1_local_gpu
     return (
         Schedule(k, target="opencl")
+        .expand_reduction(k.y_loc, over=k.h)
         .assume(nat_size_handle(k, "n_src") <= src_cap)
         .assume(nat_size_handle(k, "n_tgt") <= tgt_cap)
         .set_memory(k.y_loc, "local")
@@ -3265,6 +3267,9 @@ def _run_case_grouped_list1(
                 except cl.LogicError as exc:
                     if gemm_only or not _is_wg_error(exc):
                         raise
+                except FaultyCompilerError:
+                    if gemm_only:
+                        raise
 
         # Tier 2: 2D outer-product register-blocked GPU (+ optional zero-copy tail)
         if allow_outer and use_tiled_gpu and not launched:
@@ -3285,6 +3290,8 @@ def _run_case_grouped_list1(
                 except cl.LogicError as exc:
                     if not _is_wg_error(exc):
                         raise
+                except FaultyCompilerError:
+                    pass
 
         # Tier 3: Zero-barrier register-tiled GPU
         if use_tiled_gpu and not launched:
@@ -3662,6 +3669,8 @@ def run_compressed_list1_csr(
                 except cl.LogicError as exc:
                     if not _is_wg_error(exc):
                         raise
+                except FaultyCompilerError:
+                    pass
 
         if not used_fast and can_use_cpu_plan:
             assert cpu_plan is not None

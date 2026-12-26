@@ -925,7 +925,7 @@ def test_wave11b_cached_device_csr_list4_parity_and_zero_host_loop(
         trav.target_or_target_parent_boxes,
         trav.from_sep_bigger_starts,
         trav.from_sep_bigger_lists,
-        sw_tree,
+        (sw_tree,),
     )
     queue.finish()
     assert to_host_calls == 0, (
