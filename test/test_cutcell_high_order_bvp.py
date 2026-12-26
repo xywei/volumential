@@ -10,8 +10,11 @@ import pytest
 from volumential.fmm.cutcell_high_order_bvp import (
     _cached_leggauss,
     _classify_grid_boxes,
+    _eval_full_boxes_fast,
     _eval_monomial_3d,
     _eval_torus_surface,
+    _sinh_1d_bucketed,
+    build_cutcell_boundary_quadrature,
     build_intrinsic_bie_operator,
     cut_cell_volume_potential_dual_switch,
     estimate_cutcell_work_overhead,
@@ -589,27 +592,30 @@ def test_3d_dirichlet_bvp_sub_1e_minus_10_accuracy() -> None:
     )
     err = float(np.max(np.abs(res.solution - u_ref)) / np.max(np.abs(u_ref)))
     assert res.max_condition_number < 300.0
+    assert res.cost_scope == "full_bvp_with_exact_cap_and_bie"
     assert err < 1e-10, f"Ball laplace BVP err={err:.3e}"
 
-    # Verify extension_only BVP mode runs cleanly
+    # Verify extension_only BVP mode beyond 1e-4 when bie_order resolves trace
+    # and check explicit cost_scope label.
     res_ext = solve_cutcell_bvp_3d(
         ball,
         lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[2],
         lambda p: _u_smooth_and_lap(p, alpha=alpha, wave=wave)[0],
         tgts,
         n_per_axis=4,
-        degree=6,
+        degree=8,
         mode="extension_only",
-        bie_order=8,
+        bie_order=20,
         quad_order=10,
         sinh_n_per=10,
     )
     err_ext = float(np.max(np.abs(res_ext.solution - u_ref)) / np.max(np.abs(u_ref)))
-    assert err_ext < 1e-4
+    assert res_ext.cost_scope == "volume_extension_only_excluding_boundary_solve"
+    assert err_ext < 1e-9, f"Ball extension_only N=4 bie=20 err={err_ext:.3e}"
 
 
 def test_work_and_storage_overhead_accounting() -> None:
-    """Verify FLOP/storage overhead separates incremental BVP vs exact volume."""
+    """Verify FLOP/storage overhead labels extension_only cost scope explicitly."""
     for dom in (
         make_ball_domain(1.0),
         make_torus_domain(1.0, 0.35),
@@ -620,6 +626,14 @@ def test_work_and_storage_overhead_accounting() -> None:
         oh_vol_16 = estimate_cutcell_work_overhead(dom, 16, 8, mode="exact_volume")
         oh_vol_32 = estimate_cutcell_work_overhead(dom, 32, 8, mode="exact_volume")
 
+        ext_scope = "volume_extension_only_excluding_boundary_solve"
+        vol_scope = "standalone_exact_volume_potential"
+        assert oh_ext_16.cost_scope == ext_scope
+        assert oh_ext_32.cost_scope == ext_scope
+        assert oh_ext_16.to_dict()["cost_scope"] == ext_scope
+        assert oh_vol_16.cost_scope == vol_scope
+        assert oh_vol_32.to_dict()["cost_scope"] == vol_scope
+
         assert oh_ext_16.curved_cap_layer_flops == 0
         assert oh_ext_32.work_ratio < 1.02
         assert oh_ext_32.work_ratio <= oh_ext_16.work_ratio
@@ -628,3 +642,315 @@ def test_work_and_storage_overhead_accounting() -> None:
         assert oh_vol_32.curved_cap_layer_flops > 0
         assert oh_vol_32.work_ratio < oh_vol_16.work_ratio
         assert oh_vol_32.work_ratio > oh_ext_32.work_ratio
+
+
+def test_sinh_1d_bucketed_asymmetric_near_seam_accuracy() -> None:
+    """Verify bucketed composite-sinh preserves panel allocation & sech accuracy."""
+    # Target very close to lower endpoint creates strongly asymmetric [s_lo, 0] vs
+    # [0, s_hi] without IEEE-754 cancellation around 1.0.
+    a_arr = np.array([0.0, 0.0], dtype=np.float64)
+    b_arr = np.array([1.0, 1.0], dtype=np.float64)
+    x_star = 1e-10
+    d_arr = np.array([1e-10, 1e-11], dtype=np.float64)
+    n_per = 14
+    ds_max = 2.4
+    r_idx, x_q, w_q = _sinh_1d_bucketed(
+        a_arr, b_arr, x_star, d_arr, n_per=n_per, ds_max=ds_max
+    )
+    for row in range(2):
+        mask = r_idx == row
+        d = float(d_arr[row])
+        s_lo = math.asinh((0.0 - x_star) / d)
+        s_hi = math.asinh((1.0 - x_star) / d)
+        expected_n1 = max(1, math.ceil(-s_lo / ds_max))
+        expected_n2 = max(1, math.ceil(s_hi / ds_max))
+        x_row = x_q[mask]
+        w_row = w_q[mask]
+        assert int(np.sum(x_row < x_star)) == expected_n1 * n_per
+        assert int(np.sum(x_row > x_star)) == expected_n2 * n_per
+
+        # Test both 1/r (constant in s) and 1/r^2 (sech(s)/d with poles at +/-i*pi/2)
+        num_r = float(np.sum(w_row / np.hypot(x_row - x_star, d)))
+        exact_r = s_hi - s_lo
+        assert abs(num_r - exact_r) / abs(exact_r) < 1e-12
+
+        num_r2 = float(np.sum(w_row / ((x_row - x_star) ** 2 + d * d)))
+        exact_r2 = (math.atan((1.0 - x_star) / d) - math.atan(-x_star / d)) / d
+        assert abs(num_r2 - exact_r2) / abs(exact_r2) < 1e-12
+
+
+def test_batched_full_boxes_coincident_gauss_node_and_negative_offset() -> None:
+    """Verify masked very-far eval has zero cancellation & negative offsets mod h."""
+    # 1. Large negative grid_offset must not allocate empty exterior layers
+    ball = make_ball_domain(1.0)
+    c0, h0, _, _ = _classify_grid_boxes(ball, 6, grid_offset=(0.0, 0.0, 0.0))
+    cn, hn, _, _ = _classify_grid_boxes(
+        ball, 6, grid_offset=(-100.0 * h0, -50.0 * h0, -25.0 * h0)
+    )
+    assert math.isclose(h0, hn, rel_tol=1e-15)
+    assert len(cn) == len(c0)
+
+    # 2. Target sitting directly on a 6^3 very-far Gauss node in a batch where
+    #    vf_frac > 0.5 must match evaluating that target alone to machine precision.
+    h = 0.25
+    centers = np.array([[i * h, 0.0, 0.0] for i in range(12)], dtype=np.float64)
+    c_mono = np.zeros((3, 3, 3), dtype=np.float64)
+    c_mono[0, 0, 0] = 1.0
+    c_mono[1, 0, 0] = 0.25
+    monos = [c_mono for _ in range(len(centers))]
+    psols = [
+        polynomial_particular_solution(
+            c_mono, "laplace", 0.0, box_width=h, center=bc
+        )
+        for bc in centers
+    ]
+    t6, _ = _cached_leggauss(6)
+    coincident = centers[0] + 0.5 * h * np.array([t6[0], t6[0], t6[0]])
+    far_extra = np.array([[20.0, 0.0, 0.0], [22.0, 0.0, 0.0]], dtype=np.float64)
+    batch_tgts = np.vstack([coincident[None, :], far_extra])
+
+    solo = _eval_full_boxes_fast(
+        coincident[None, :], centers, monos, psols, h, "laplace", 0.0
+    )
+    batched = _eval_full_boxes_fast(
+        batch_tgts, centers, monos, psols, h, "laplace", 0.0
+    )
+    assert abs(float(batched[0] - solo[0])) / max(abs(float(solo[0])), 1e-30) < 1e-13
+
+
+def test_random_targets_and_leaf_box_corners_and_seams() -> None:
+    """Verify 100+ random targets (down to 1e-6 h), leaf corners, and face seams."""
+    ball = make_ball_domain(1.0)
+    centers, h, is_int, is_cut = _classify_grid_boxes(ball, 6)
+    rng = np.random.default_rng(20260401)
+
+    # 100 stratified random targets across 4 distance bands down to 1e-6 h
+    bands = [
+        (0.5 * h, 0.99, False),
+        (1e-2 * h, 0.5 * h, True),
+        (1e-4 * h, 1e-2 * h, True),
+        (1e-6 * h, 1e-4 * h, True),
+    ]
+    rand_blocks = []
+    for d_lo, d_hi, log_u in bands:
+        dirs = rng.standard_normal((25, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        if log_u:
+            ds = np.exp(rng.uniform(math.log(d_lo), math.log(d_hi), size=25))
+        else:
+            ds = rng.uniform(d_lo, d_hi, size=25)
+        rand_blocks.append(dirs * (1.0 - ds)[:, None])
+    rand_tgts = np.vstack(rand_blocks)
+
+    # Interior-box corners, cut-box corners, and cut-box face seams
+    offs = np.array([-0.5 * h, 0.5 * h])
+    ox, oy, oz = np.meshgrid(offs, offs, offs, indexing="ij")
+    corner_rel = np.stack([ox.ravel(), oy.ravel(), oz.ravel()], axis=1)
+    face_rel = np.array(
+        [
+            [0.5 * h, 0.0, 0.0],
+            [-0.5 * h, 0.0, 0.0],
+            [0.0, 0.5 * h, 0.0],
+            [0.0, -0.5 * h, 0.0],
+            [0.0, 0.0, 0.5 * h],
+            [0.0, 0.0, -0.5 * h],
+        ]
+    )
+
+    def _dedup_inside(pts: np.ndarray, limit: int) -> np.ndarray:
+        _, ui = np.unique(np.round(pts, 12), axis=0, return_index=True)
+        u = pts[ui]
+        return u[ball.phi(u) < -1e-6][:limit]
+
+    int_corners = _dedup_inside(
+        (centers[is_int, None, :] + corner_rel[None, :, :]).reshape(-1, 3), 8
+    )
+    cut_corners = _dedup_inside(
+        (centers[is_cut, None, :] + corner_rel[None, :, :]).reshape(-1, 3), 8
+    )
+    face_seams = _dedup_inside(
+        (centers[is_cut, None, :] + face_rel[None, :, :]).reshape(-1, 3), 8
+    )
+
+    all_tgts = np.vstack([rand_tgts, int_corners, cut_corners, face_seams])
+    ref, _ = _ball_zero_bc_u_and_lap(all_tgts)
+    scale = float(np.max(np.abs(ref)))
+
+    res = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1],
+        all_tgts,
+        n_per_axis=6,
+        degree=8,
+        quad_order=10,
+        sinh_n_per=12,
+    )
+    errs = np.abs(res.potentials - ref) / scale
+    n_r = len(rand_tgts)
+    n_ic = len(int_corners)
+    n_cc = len(cut_corners)
+
+    rand_errs = errs[:n_r]
+    assert float(np.median(rand_errs)) < 2e-10
+    assert float(np.percentile(rand_errs, 95)) < 5e-10
+    assert float(np.max(rand_errs)) < 1e-9
+    assert float(np.max(errs[n_r : n_r + n_ic])) < 1e-9
+    assert float(np.max(errs[n_r + n_ic : n_r + n_ic + n_cc])) < 1e-9
+    assert float(np.max(errs[n_r + n_ic + n_cc :])) < 1e-9
+
+
+def test_tiny_curved_slivers_and_shifted_grid_ball() -> None:
+    """Verify kappa and potential accuracy on tiny curved slivers (1e-6..1e-3)."""
+    ball = make_ball_domain(1.0)
+    torus = make_torus_domain(1.0, 0.35)
+    h_cap = 0.35
+
+    # Single curved spherical cap at theta = 1e-6 vs naive monomial blowup
+    d_b = math.sqrt(1e-6 * (h_cap**3) / math.pi)
+    bc_b = np.array([1.0 + 0.5 * h_cap - d_b, 0.0, 0.0])
+    bq_b = build_cutcell_boundary_quadrature(bc_b, h_cap, ball, quad_order=10)
+    assert 5e-7 < bq_b.volume_fraction < 2e-6
+    fit_b = fit_legendre_agglomerated_extension(
+        bc_b,
+        h_cap,
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1],
+        8,
+        theta_est=bq_b.volume_fraction,
+    )
+    fit_nb = fit_naive_monomial_extension(
+        bc_b, h_cap, ball, lambda p: _ball_zero_bc_u_and_lap(p)[1], 8
+    )
+    assert fit_b.condition_number < 200.0
+    assert fit_b.fit_residual < 1e-8
+    assert (
+        not math.isfinite(fit_nb.condition_number)
+        or fit_nb.condition_number > 1e8
+    )
+
+    # Single curved toroidal cap at theta ~ 2e-6
+    d_t = math.sqrt(1e-6 * (h_cap**3) * 1.455 / (0.5 * math.pi))
+    bc_t = np.array([1.35 + 0.5 * h_cap - d_t, 0.0, 0.0])
+    bq_t = build_cutcell_boundary_quadrature(bc_t, h_cap, torus, quad_order=10)
+    assert 1e-7 < bq_t.volume_fraction < 1e-5
+    fit_t = fit_legendre_agglomerated_extension(
+        bc_t,
+        h_cap,
+        torus,
+        lambda p: _u_smooth_and_lap(p)[2],
+        8,
+        theta_est=bq_t.volume_fraction,
+    )
+    assert fit_t.condition_number < 200.0
+    assert fit_t.fit_residual < 1e-8
+
+    # Full 3D shifted-grid Ball N=4 deliberately slicing a theta ~ 1e-5 cap
+    _, h4, _, _ = _classify_grid_boxes(ball, 4)
+    d_sliv = math.sqrt(1e-5 * (h4**3) / math.pi)
+    dx = ((1.0 - d_sliv) - (-1.16)) % h4
+    offset = (float(dx), float(0.5 * h4), float(0.5 * h4))
+    tgts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.37, -0.29, 0.19],
+            [1.0 - 1e-6 * h4, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    ref, _ = _ball_zero_bc_u_and_lap(tgts)
+    scale = float(np.max(np.abs(ref[:2])))
+    res = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1],
+        tgts,
+        n_per_axis=4,
+        degree=8,
+        quad_order=10,
+        sinh_n_per=12,
+        grid_offset=offset,
+    )
+    assert res.min_volume_fraction < 1e-4
+    assert res.max_condition_number < 200.0
+    assert float(np.max(np.abs(res.potentials - ref)) / scale) < 1e-7
+
+
+def test_noisy_source_data_stability_on_slivers() -> None:
+    """Verify O(1) noise amplification under Gaussian perturbations on slivers."""
+
+    def _det_noise(pts: np.ndarray) -> np.ndarray:
+        # Deterministic smooth-hash pseudo-Gaussian perturbation of O(1) amplitude
+        p = np.round(np.atleast_2d(pts), 12)
+        s1 = np.sin(p[:, 0] * 12.9898 + p[:, 1] * 78.233 + p[:, 2] * 37.719)
+        s2 = np.cos(p[:, 0] * 93.989 + p[:, 1] * 67.345 + p[:, 2] * 19.137)
+        u1 = np.clip(np.mod(np.abs(s1 * 43758.5453), 1.0), 1e-6, 1.0 - 1e-6)
+        u2 = np.mod(np.abs(s2 * 24634.6345), 1.0)
+        return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * math.pi * u2)
+
+    h_box = 0.25
+    t_ev = np.linspace(-0.9, 0.9, 4)
+    gx, gy, gz = np.meshgrid(t_ev, t_ev, t_ev, indexing="ij")
+    for theta in (0.5, 1e-4, 1e-6):
+        dom = make_halfspace_domain(normal=(1.0, 0.0, 0.0), offset=theta * h_box)
+        fit_clean = fit_legendre_agglomerated_extension(
+            (0.5 * h_box, 0.0, 0.0),
+            h_box,
+            dom,
+            lambda p: _u_smooth_and_lap(p)[0],
+            8,
+            theta_est=theta,
+        )
+        ev_in = np.column_stack(
+            [
+                0.5 * theta * h_box * (gx.ravel() + 1.0),
+                0.5 * h_box * gy.ravel(),
+                0.5 * h_box * gz.ravel(),
+            ]
+        )
+        f_clean = fit_clean.evaluate(ev_in)
+        for eps in (1e-12, 1e-8, 1e-4):
+            fit_n = fit_legendre_agglomerated_extension(
+                (0.5 * h_box, 0.0, 0.0),
+                h_box,
+                dom,
+                lambda p, e=eps: _u_smooth_and_lap(p)[0] + e * _det_noise(p),
+                8,
+                theta_est=theta,
+            )
+            diff = float(np.max(np.abs(fit_n.evaluate(ev_in) - f_clean)))
+            # Peak of ~1000 unit-Gaussian samples is ~4-5*eps, so output
+            # perturbation stays O(kappa) * eps (well below 10 * kappa * eps).
+            assert diff / eps < 10.0 * max(fit_n.condition_number, 3.0)
+
+    # Full 3D shifted-grid Ball N=4 with tiny curved sliver under eps=1e-8, 1e-4
+    ball = make_ball_domain(1.0)
+    _, h4, _, _ = _classify_grid_boxes(ball, 4)
+    d_sliv = math.sqrt(1e-5 * (h4**3) / math.pi)
+    dx = ((1.0 - d_sliv) - (-1.16)) % h4
+    offset = (float(dx), float(0.5 * h4), float(0.5 * h4))
+    tgts = np.array(
+        [[0.0, 0.0, 0.0], [0.37, -0.29, 0.19], [1.0 - 1e-6 * h4, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    clean = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda p: _ball_zero_bc_u_and_lap(p)[1],
+        tgts,
+        n_per_axis=4,
+        degree=6,
+        quad_order=10,
+        sinh_n_per=10,
+        grid_offset=offset,
+    )
+    for eps in (1e-8, 1e-4):
+        noisy = solve_cutcell_volume_potential_3d(
+            ball,
+            lambda p, e=eps: _ball_zero_bc_u_and_lap(p)[1] + e * _det_noise(p),
+            tgts,
+            n_per_axis=4,
+            degree=6,
+            quad_order=10,
+            sinh_n_per=10,
+            grid_offset=offset,
+        )
+        diff = float(np.max(np.abs(noisy.potentials - clean.potentials)))
+        assert diff / eps < 5.0, f"Sliver 3D noise amp={diff / eps:.2f} at eps={eps}"

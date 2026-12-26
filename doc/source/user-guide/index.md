@@ -9,6 +9,7 @@ right table builder and wrangler.
 volume-fmm-workflow
 near-field-anatomy
 choosing-a-wrangler
+engine-selection
 directional-m2l
 windowed-rke-tables
 identity-tables
@@ -32,6 +33,10 @@ visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
   DMK/Box-DMK, and directional M2L far-field backends alongside PDE-conforming
   acceleration, batched multi-RHS solves, and portable Loopty canonical-orbit
   List 1 evaluation.
+- {doc}`engine-selection` provides the deterministic
+  {func}`~volumential.fmm.engine_selection.select_far_field_engine` rule and
+  canonical {data}`~volumential.fmm.engine_selection.ENGINE_REGISTRY` across
+  `production`, `experimental`, and `legacy` far-field engines.
 - {doc}`directional-m2l` introduces Volumential's native Loopty $2d$-cone
   diagonal exponential M2L engines: dimension-generic (`1D / 2D / 3D`)
   symbolic PDE-compressed Cartesian Taylor M2L (`TaylorM2L`, with

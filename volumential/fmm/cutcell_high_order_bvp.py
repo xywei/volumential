@@ -26,11 +26,17 @@ smooth implicit domains (half-space, ball, torus, and wavy torus):
    clipped-face interior quadrature floor at :math:`q = 8` down to
    :math:`10^{-6} h` from the wall.
 4. **Vectorized 3D BVP Solver with Intrinsic-Chart Homogeneous BIE**:
-   Couples the extension-only full-box particular solution (requiring zero
-   exterior-cap subtraction) with a spectrally accurate intrinsic-chart
-   homogeneous Dirichlet BIE solver (spherical harmonics on the ball;
-   symmetry-accelerated 4-triangle periodic Duffy Nystrom BIE with sinh-Duffy
-   near-wall evaluation on the torus and wavy torus).
+   Couples either the exact cut-cell volume potential (``mode="fused_cap_bie"``,
+   yielding a :math:`C^\\infty` Dirichlet trace on :math:`\\partial\\Omega` and
+   sub-:math:`10^{-11}` convergence at fixed spectral BIE order) or the
+   extension-only full-box particular solution (``mode="extension_only"``,
+   whose ``1.001x``--``1.02x`` overhead ratio measures strictly
+   ``volume_extension_only_excluding_boundary_solve`` and excludes the
+   homogeneous BIE cost and staircase-trace resolution requirement) with a
+   spectrally accurate intrinsic-chart homogeneous Dirichlet BIE solver
+   (spherical harmonics on the ball; symmetry-accelerated 4-triangle periodic
+   Duffy Nystrom BIE with sinh-Duffy near-wall evaluation on the torus and
+   wavy torus).
 """
 
 from __future__ import annotations
@@ -1698,40 +1704,51 @@ def _sinh_1d_bucketed(
         d_s = d_eff[s_idx]
         s_lo = np.arcsinh((a_s - x_star) / d_s)
         s_hi = np.arcsinh((b_s - x_star) / d_s)
-        # Split at 0 when strictly inside
+        # Split at 0 when strictly inside, preserving exact per-side panel counts
+        # (n1 on [s_lo, 0], n2 on [0, s_hi]) so asymmetric near-seam intervals
+        # never exceed ds_max on either side of s = 0.
         has_zero = (s_lo < -0.25) & (s_hi > 0.25)
-        n_seg = np.where(
-            has_zero,
-            np.maximum(1, np.ceil(-s_lo / ds_max).astype(np.int64))
-            + np.maximum(1, np.ceil(s_hi / ds_max).astype(np.int64)),
-            np.maximum(1, np.ceil((s_hi - s_lo) / ds_max).astype(np.int64)),
-        )
-        # Group into buckets by (has_zero, n_seg) for vectorized evaluation
+        n1_arr = np.maximum(1, np.ceil(-s_lo / ds_max).astype(np.int64))
+        n2_arr = np.maximum(1, np.ceil(s_hi / ds_max).astype(np.int64))
+        n_single = np.maximum(1, np.ceil((s_hi - s_lo) / ds_max).astype(np.int64))
+        # Group into buckets by (has_zero, n_seg_key) for vectorized evaluation
         for hz_flag in (False, True):
-            sub = s_idx[has_zero == hz_flag]
+            sub_mask = has_zero == hz_flag
+            sub = s_idx[sub_mask]
             if len(sub) == 0:
                 continue
-            sub_mask = has_zero == hz_flag
             a_b = a_s[sub_mask]
             b_b = b_s[sub_mask]
             d_b = d_s[sub_mask]
             lo_b = s_lo[sub_mask]
             hi_b = s_hi[sub_mask]
-            ns_b = n_seg[sub_mask]
-            for ns_val in np.unique(ns_b):
-                k_m = ns_b == ns_val
-                rows = sub[k_m]
-                if not hz_flag:
+            if not hz_flag:
+                ns_b = n_single[sub_mask]
+                for ns_val in np.unique(ns_b):
+                    k_m = ns_b == ns_val
+                    rows = sub[k_m]
                     u_q, wu_q = _composite_gl(
                         np.linspace(0.0, 1.0, int(ns_val) + 1), n_per
                     )
                     ds = (hi_b[k_m] - lo_b[k_m])[:, None]
                     s_pts = lo_b[k_m, None] + ds * u_q[None, :]
                     ws_pts = ds * wu_q[None, :]
-                else:
-                    # Symmetric split around s = 0
-                    n_half1 = max(1, int(ns_val) // 2)
-                    n_half2 = max(1, int(ns_val) - n_half1)
+                    x_pts = np.clip(
+                        x_star + d_b[k_m, None] * np.sinh(s_pts),
+                        a_b[k_m, None],
+                        b_b[k_m, None],
+                    )
+                    w_pts = ws_pts * d_b[k_m, None] * np.cosh(s_pts)
+                    idx_out.append(np.repeat(rows, s_pts.shape[1]))
+                    x_out.append(x_pts.ravel())
+                    w_out.append(w_pts.ravel())
+            else:
+                pairs_b = np.column_stack([n1_arr[sub_mask], n2_arr[sub_mask]])
+                for n1_val, n2_val in np.unique(pairs_b, axis=0):
+                    k_m = (pairs_b[:, 0] == n1_val) & (pairs_b[:, 1] == n2_val)
+                    rows = sub[k_m]
+                    n_half1 = max(1, int(n1_val))
+                    n_half2 = max(1, int(n2_val))
                     u1, wu1 = _composite_gl(
                         np.linspace(0.0, 1.0, n_half1 + 1), n_per
                     )
@@ -1746,15 +1763,15 @@ def _sinh_1d_bucketed(
                     ws2 = ds2 * wu2[None, :]
                     s_pts = np.concatenate([s1, s2], axis=1)
                     ws_pts = np.concatenate([ws1, ws2], axis=1)
-                x_pts = np.clip(
-                    x_star + d_b[k_m, None] * np.sinh(s_pts),
-                    a_b[k_m, None],
-                    b_b[k_m, None],
-                )
-                w_pts = ws_pts * d_b[k_m, None] * np.cosh(s_pts)
-                idx_out.append(np.repeat(rows, s_pts.shape[1]))
-                x_out.append(x_pts.ravel())
-                w_out.append(w_pts.ravel())
+                    x_pts = np.clip(
+                        x_star + d_b[k_m, None] * np.sinh(s_pts),
+                        a_b[k_m, None],
+                        b_b[k_m, None],
+                    )
+                    w_pts = ws_pts * d_b[k_m, None] * np.cosh(s_pts)
+                    idx_out.append(np.repeat(rows, s_pts.shape[1]))
+                    x_out.append(x_pts.ravel())
+                    w_out.append(w_pts.ravel())
 
     return np.concatenate(idx_out), np.concatenate(x_out), np.concatenate(w_out)
 
@@ -3874,6 +3891,8 @@ def _classify_grid_boxes(
     domain: SmoothDomain3D,
     n_per_axis: int,
     padding_fraction: float = 0.08,
+    *,
+    grid_offset: tuple[float, float, float] | np.ndarray = (0.0, 0.0, 0.0),
 ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
     """Build a uniform cubic box grid covering ``domain`` and classify boxes."""
     b_lo = domain.bbox_min
@@ -3884,9 +3903,22 @@ def _classify_grid_boxes(
     dom_hi = b_hi + pad
     box_width = float(np.max(dom_hi - dom_lo)) / float(n_per_axis)
 
-    counts = np.maximum(1, np.ceil((dom_hi - dom_lo) / box_width).astype(np.int64))
+    off = np.asarray(grid_offset, dtype=np.float64)
+    if off.shape != (3,):
+        raise ValueError(f"grid_offset must have shape (3,), got {off.shape}")
+    # Reduce signed offset modulo box_width into (-box_width, 0] so both large
+    # positive and large negative offsets preserve lattice phase without adding
+    # empty exterior layers.
+    phase = np.remainder(off, box_width)
+    phase = np.where(
+        (phase <= 1e-12 * box_width) | (phase >= (1.0 - 1e-12) * box_width),
+        0.0,
+        phase - box_width,
+    )
+    start = dom_lo + phase
+    counts = np.maximum(1, np.ceil((dom_hi - start) / box_width).astype(np.int64))
     axes = [
-        dom_lo[d] + (np.arange(counts[d], dtype=np.float64) + 0.5) * box_width
+        start[d] + (np.arange(counts[d], dtype=np.float64) + 0.5) * box_width
         for d in range(3)
     ]
     cx, cy, cz = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
@@ -3902,7 +3934,9 @@ def _classify_grid_boxes(
     g_all = np.linalg.norm(domain.grad_phi(p_all), axis=1).reshape(len(centers), -1)
     vmax = np.max(v_all, axis=1)
     vmin = np.min(v_all, axis=1)
-    margin = 0.75 * np.max(g_all, axis=1) * max_node_dist
+    # Conservative Lipschitz margin (> 1.0 * max_node_dist) prevents missing
+    # tiny curved slivers peaking between 4^3 probe nodes.
+    margin = 1.15 * np.max(g_all, axis=1) * max_node_dist
 
     is_interior = vmax < -margin
     is_exterior = vmin > margin
@@ -4058,31 +4092,45 @@ def _eval_full_boxes_fast(
     if np.any(any_vf_box):
         vf_bidx = np.nonzero(any_vf_box)[0]
         all_vf_mask = d_mat[:, vf_bidx] >= r_vfar  # (n_t, n_vfb)
-        # If >= 60% of pairs are very-far (typical for N >= 8!), compute full GEMM
-        # and subtract the ~20% non-vfar pairs; otherwise evaluate only vfar boxes!
         vf_pts = (box_centers[vf_bidx, None, :] + rel_vf[None, :, :]).reshape(-1, 3)
         vf_vals = np.vstack(
             [_eval_monomial_3d(box_monos[bi], s_vf) * w_vf for bi in vf_bidx]
         ).reshape(-1)
 
-        # Evaluate target-by-box in clean chunks using all_vf_mask!
         n_qvf = len(w_vf)
-        # If almost all pairs are very-far, batch ALL at once and subtract non-vfar
         vf_frac = float(np.mean(all_vf_mask))
         if vf_frac > 0.5:
-            out += _eval_point_sources_chunked(
-                tgts, vf_pts, vf_vals, kern, k_or_kappa
-            )
-            # Subtract the minority non-very-far pairs!
-            for bi_loc in range(len(vf_bidx)):
-                not_vf = np.nonzero(~all_vf_mask[:, bi_loc])[0]
-                if len(not_vf) == 0:
-                    continue
-                bp = vf_pts[bi_loc * n_qvf : (bi_loc + 1) * n_qvf]
-                bw = vf_vals[bi_loc * n_qvf : (bi_loc + 1) * n_qvf]
-                out[not_vf] -= _eval_point_sources_chunked(
-                    tgts[not_vf], bp, bw, kern, k_or_kappa, tgt_chunk=128
-                )
+            # Mask non-very-far pairs BEFORE kernel evaluation so a target
+            # coinciding with a box Gauss node never suffers add-then-subtract
+            # catastrophic cancellation.
+            inv_4pi = 1.0 / (4.0 * math.pi)
+            param = float(k_or_kappa)
+            t_norm2 = np.sum(tgts * tgts, axis=1)
+            s_norm2 = np.sum(vf_pts * vf_pts, axis=1)
+            tgt_chunk = 128
+            box_chunk = max(1, 16384 // n_qvf)
+            for t0 in range(0, n_t, tgt_chunk):
+                t1 = min(n_t, t0 + tgt_chunk)
+                tx = tgts[t0:t1]
+                tn2 = t_norm2[t0:t1, None]
+                acc = np.zeros(t1 - t0, dtype=dtype)
+                for b0 in range(0, len(vf_bidx), box_chunk):
+                    b1 = min(len(vf_bidx), b0 + box_chunk)
+                    m_blk = np.repeat(all_vf_mask[t0:t1, b0:b1], n_qvf, axis=1)
+                    if not np.any(m_blk):
+                        continue
+                    s0, s1 = b0 * n_qvf, b1 * n_qvf
+                    sy = vf_pts[s0:s1]
+                    r2_raw = tn2 + s_norm2[None, s0:s1] - 2.0 * (tx @ sy.T)
+                    r = np.sqrt(np.where(m_blk, np.maximum(r2_raw, 1e-300), 1.0))
+                    if kern == "laplace":
+                        k_raw = -inv_4pi / r
+                    elif kern == "yukawa":
+                        k_raw = -inv_4pi * np.exp(-param * r) / r
+                    else:
+                        k_raw = -inv_4pi * np.exp(1j * param * r) / r
+                    acc += np.where(m_blk, k_raw, 0.0) @ vf_vals[s0:s1]
+                out[t0:t1] += acc
         else:
             for bi_loc in range(len(vf_bidx)):
                 is_vf = np.nonzero(all_vf_mask[:, bi_loc])[0]
@@ -4146,6 +4194,7 @@ def solve_cutcell_volume_potential_3d(
     use_flat_sinh: bool = True,
     use_cap_sinh: bool = True,
     extension_method: str = "legendre_agglomerated",
+    grid_offset: tuple[float, float, float] | np.ndarray = (0.0, 0.0, 0.0),
 ) -> VolumePotentialResult3D:
     """End-to-end 3D cut-cell free-space volume potential solver.
 
@@ -4176,48 +4225,41 @@ def solve_cutcell_volume_potential_3d(
         use_cap_sinh: Whether to enable composite-sinh on near curved caps.
         extension_method: ``"legendre_agglomerated"`` (default) or
             ``"naive_monomial"`` (for ablation comparisons).
+        grid_offset: Optional 3D shift applied to the cubic box grid origin
+            (useful for stress-testing arbitrary curved sliver alignments).
 
     Returns:
         A :class:`VolumePotentialResult3D`.
     """
     if extension_method not in {"legendre_agglomerated", "naive_monomial"}:
         raise ValueError(f"unsupported extension_method {extension_method!r}")
+    if route not in {"dual_switch", "interior", "exterior_cap"}:
+        raise ValueError(f"unsupported route {route!r}")
     tgts = np.atleast_2d(np.asarray(targets, dtype=np.float64))
     kern = kernel.lower()
     q_ord = int(quad_order) if quad_order is not None else max(degree + 4, 12)
-    centers, h, is_interior, is_cut = _classify_grid_boxes(domain, n_per_axis)
+    centers, h, is_interior, is_cut = _classify_grid_boxes(
+        domain, n_per_axis, grid_offset=grid_offset
+    )
     int_centers = centers[is_interior]
     cut_centers = centers[is_cut]
 
     dtype = np.complex128 if kern == "helmholtz" else np.float64
     total_pot = np.zeros(len(tgts), dtype=dtype)
 
-    # 1. Fully interior boxes via fast distance-tiered vectorized evaluator
-    if len(int_centers) > 0:
-        int_monos = [
-            _fit_monomial_on_interior_box(bc, h, source_fn, degree)
-            for bc in int_centers
-        ]
-        int_psols = [
-            polynomial_particular_solution(
-                cm, kern, k_or_kappa, box_width=h, center=bc
-            )
-            for bc, cm in zip(int_centers, int_monos, strict=True)
-        ]
-        total_pot += _eval_full_boxes_fast(
-            tgts,
-            int_centers,
-            int_monos,
-            int_psols,
-            h,
-            kern,
-            k_or_kappa,
-            quad_order=q_ord,
-            near_tol=near_tol,
-            sinh_n_per=sinh_n_per,
-            flat_quad_order=flat_quad_order,
-            use_flat_sinh=use_flat_sinh,
+    # 1. Collect interior boxes and Route-2 full-box terms for batched evaluation
+    full_box_centers: list[np.ndarray] = []
+    full_box_monos: list[np.ndarray] = []
+    full_box_psols: list[ParticularSolution] = []
+
+    for bc in int_centers:
+        cm = _fit_monomial_on_interior_box(bc, h, source_fn, degree)
+        ps = polynomial_particular_solution(
+            cm, kern, k_or_kappa, box_width=h, center=bc
         )
+        full_box_centers.append(bc)
+        full_box_monos.append(cm)
+        full_box_psols.append(ps)
 
     # 2. Cut boxes: orthogonal Legendre + host-box agglomeration + dual switch
     max_cond = 0.0
@@ -4225,10 +4267,7 @@ def solve_cutcell_volume_potential_3d(
     n_r1 = 0
     n_r2 = 0
     n_actual_cut = 0
-
-    full_cut_centers: list[np.ndarray] = []
-    full_cut_monos: list[np.ndarray] = []
-    full_cut_psols: list[ParticularSolution] = []
+    n_full_cut_interior = 0
 
     for bc in cut_centers:
         bquad = build_cutcell_boundary_quadrature(bc, h, domain, quad_order=q_ord)
@@ -4240,9 +4279,10 @@ def solve_cutcell_volume_potential_3d(
             ps = polynomial_particular_solution(
                 cm, kern, k_or_kappa, box_width=h, center=bc
             )
-            full_cut_centers.append(bc)
-            full_cut_monos.append(cm)
-            full_cut_psols.append(ps)
+            full_box_centers.append(bc)
+            full_box_monos.append(cm)
+            full_box_psols.append(ps)
+            n_full_cut_interior += 1
             continue
 
         n_actual_cut += 1
@@ -4261,37 +4301,86 @@ def solve_cutcell_volume_potential_3d(
                 interior_box_centers=int_centers,
             )
         max_cond = max(max_cond, fit.condition_number)
-        pot_c, chosen, _ = cut_cell_volume_potential_dual_switch(
-            tgts,
-            bc,
-            h,
-            domain,
-            fit.monomial_coeffs,
-            kern,
-            k_or_kappa,
-            route=route,
-            switch_threshold=switch_threshold,
-            boundary_quad=bquad,
-            quad_order=q_ord,
-            near_tol=near_tol,
-            sinh_n_per=sinh_n_per,
-            flat_quad_order=flat_quad_order,
-            cap_quad_order=cap_quad_order,
-            use_flat_sinh=use_flat_sinh,
-            use_cap_sinh=use_cap_sinh,
+        chosen = (
+            ("interior" if theta < switch_threshold else "exterior_cap")
+            if route == "dual_switch"
+            else route
         )
-        total_pot += pot_c
         if chosen == "interior":
+            total_pot += direct_interior_green_potential(
+                tgts,
+                bc,
+                h,
+                domain,
+                fit.monomial_coeffs,
+                kern,
+                k_or_kappa,
+                boundary_quad=bquad,
+                quad_order=q_ord,
+                near_tol=near_tol,
+                sinh_n_per=sinh_n_per,
+                flat_quad_order=flat_quad_order,
+                cap_quad_order=cap_quad_order,
+                use_flat_sinh=use_flat_sinh,
+                use_cap_sinh=use_cap_sinh,
+            )
             n_r1 += 1
         else:
+            psol_box = polynomial_particular_solution(
+                fit.monomial_coeffs, kern, k_or_kappa, box_width=h, center=bc
+            )
+            full_box_centers.append(bc)
+            full_box_monos.append(fit.monomial_coeffs)
+            full_box_psols.append(psol_box)
+
+            if 1.0 - theta < 0.25 and theta < 1.0:
+                rot = _orthonormal_frame_from_normal(bquad.mean_normal)
+                c_ext = _recenter_and_rotate_monomial(
+                    fit.monomial_coeffs,
+                    bc,
+                    0.5 * h,
+                    bquad.exterior_centroid,
+                    0.5 * h,
+                    rotation=rot,
+                )
+                psol_ext = polynomial_particular_solution(
+                    c_ext,
+                    kern,
+                    k_or_kappa,
+                    box_width=h,
+                    center=bquad.exterior_centroid,
+                    mode="normal_aligned",
+                    rotation=rot,
+                )
+            else:
+                psol_ext = psol_box
+
+            ext_res = exterior_cap_green_correction(
+                tgts,
+                bc,
+                h,
+                domain,
+                psol_ext,
+                kern,
+                k_or_kappa,
+                boundary_quad=bquad,
+                quad_order=q_ord,
+                near_tol=near_tol,
+                sinh_n_per=sinh_n_per,
+                flat_quad_order=flat_quad_order,
+                cap_quad_order=cap_quad_order,
+                use_flat_sinh=use_flat_sinh,
+                use_cap_sinh=use_cap_sinh,
+            )
+            total_pot += ext_res.total_correction
             n_r2 += 1
 
-    if full_cut_centers:
+    if full_box_centers:
         total_pot += _eval_full_boxes_fast(
             tgts,
-            np.asarray(full_cut_centers, dtype=np.float64),
-            full_cut_monos,
-            full_cut_psols,
+            np.asarray(full_box_centers, dtype=np.float64),
+            full_box_monos,
+            full_box_psols,
             h,
             kern,
             k_or_kappa,
@@ -4305,7 +4394,7 @@ def solve_cutcell_volume_potential_3d(
     return VolumePotentialResult3D(
         potentials=total_pot,
         box_width=h,
-        n_interior_boxes=len(int_centers) + len(full_cut_centers),
+        n_interior_boxes=len(int_centers) + n_full_cut_interior,
         n_cut_boxes=n_actual_cut,
         n_route1_boxes=n_r1,
         n_route2_boxes=n_r2,
@@ -4844,6 +4933,10 @@ class BVPResult3D:
         n_cut_boxes: Cut boxes intersecting ``partial Omega``.
         max_condition_number: Worst extension LSQ condition number.
         bie_boundary_residual: Max relative residual on BIE boundary nodes.
+        cost_scope: Explicit scope label for associated cut-cell work overhead
+            (``"volume_extension_only_excluding_boundary_solve"`` for
+            ``mode="extension_only"``, or
+            ``"full_bvp_with_exact_cap_and_bie"`` for ``mode="fused_cap_bie"``).
     """
 
     solution: np.ndarray
@@ -4855,6 +4948,7 @@ class BVPResult3D:
     n_cut_boxes: int
     max_condition_number: float
     bie_boundary_residual: float
+    cost_scope: str = "volume_extension_only_excluding_boundary_solve"
 
 
 def solve_cutcell_bvp_3d(
@@ -4874,6 +4968,7 @@ def solve_cutcell_bvp_3d(
     cond_target: float = 200.0,
     bie_operator: IntrinsicBIEOperator | None = None,
     bie_order: int | None = None,
+    grid_offset: tuple[float, float, float] | np.ndarray = (0.0, 0.0, 0.0),
 ) -> BVPResult3D:
     """Solve 3D interior Dirichlet BVP ``L u = f`` in ``Omega``, ``u = g`` on wall.
 
@@ -4881,10 +4976,21 @@ def solve_cutcell_bvp_3d(
     Laplace, Yukawa, and Helmholtz kernels.
 
     - ``mode="extension_only"``: forms ``u_part = sum_{K active} int_K G f_tilde``
-      over unclipped full boxes (requiring ZERO exterior-cap subtraction!), then
-      solves ``L u_bie = 0``, ``u_bie = g - u_part`` via the intrinsic-chart BIE.
+      over unclipped full boxes (avoiding exterior-cap subtraction), then solves
+      ``L u_bie = 0``, ``u_bie = g - u_part`` via the intrinsic-chart BIE.
+      Because the active-box outer staircase ``partial U`` carries an ``O(1)``
+      source jump at distance ``<= O(h)`` from ``partial Omega``, the Dirichlet
+      trace ``u_part|_{partial Omega}`` has ``O(h)``-scale boundary-layer
+      variations: at fixed ``bie_order`` its accuracy floors around
+      ``1e-7``--``1e-5`` near the wall as ``N`` refines, and achieving high
+      accuracy requires scaling ``bie_order`` with ``N``. Its ``1.001x``--``1.02x``
+      cut-cell work ratio reported by :func:`estimate_cutcell_work_overhead` is
+      strictly ``volume_extension_only_excluding_boundary_solve`` (excluding the
+      homogeneous BIE solve).
     - ``mode="fused_cap_bie"``: forms the exact free-space volume potential on
-      ``Omega`` followed by the intrinsic-chart homogeneous BIE solve.
+      ``Omega`` followed by the intrinsic-chart homogeneous BIE solve, yielding
+      a :math:`C^\\infty` Dirichlet trace on ``partial Omega`` and high-order
+      convergence down to ``1e-11``--``1e-12+`` at fixed spectral ``bie_order``.
 
     Args:
         domain: Smooth 3D domain (ball, torus, or wavy torus).
@@ -4903,6 +5009,7 @@ def solve_cutcell_bvp_3d(
         bie_operator: Optional precomputed :class:`IntrinsicBIEOperator` to
             reuse across grid-refinement sweeps.
         bie_order: Optional BIE resolution parameter when building a new operator.
+        grid_offset: Optional 3D shift applied to the cubic box grid origin.
 
     Returns:
         A :class:`BVPResult3D`.
@@ -4923,10 +5030,12 @@ def solve_cutcell_bvp_3d(
     surf_pts = op.boundary_points
 
     if mode == "fused_cap_bie":
-        _, h_est, _, _ = _classify_grid_boxes(domain, n_per_axis)
+        _, h_est, _, _ = _classify_grid_boxes(
+            domain, n_per_axis, grid_offset=grid_offset
+        )
         nrm_s = domain.outward_normal(surf_pts)
-        # Tiny 1e-12*h inward nudge avoids exact r=0 on curved caps while
-        # keeping Taylor trace shift |du/dn| * 1e-12 * h < 1e-12!
+        # Tiny 1e-11*h inward nudge avoids exact r=0 on curved caps while
+        # keeping Taylor trace shift |du/dn| * 1e-11 * h < 1e-11!
         inner_surf = surf_pts - 1e-11 * h_est * nrm_s
         all_pts = np.vstack([tgts, inner_surf])
         vol_all = solve_cutcell_volume_potential_3d(
@@ -4941,6 +5050,7 @@ def solve_cutcell_bvp_3d(
             near_tol=near_tol,
             sinh_n_per=sinh_n_per,
             cond_target=cond_target,
+            grid_offset=grid_offset,
         )
         u_part_tgt = vol_all.potentials[: len(tgts)]
         u_part_surf = vol_all.potentials[len(tgts) :]
@@ -4956,10 +5066,13 @@ def solve_cutcell_bvp_3d(
             n_cut_boxes=vol_all.n_cut_boxes,
             max_condition_number=vol_all.max_condition_number,
             bie_boundary_residual=b_res,
+            cost_scope="full_bvp_with_exact_cap_and_bie",
         )
 
     # mode == "extension_only": ZERO exterior-cap subtraction!
-    centers, h, is_interior, is_cut = _classify_grid_boxes(domain, n_per_axis)
+    centers, h, is_interior, is_cut = _classify_grid_boxes(
+        domain, n_per_axis, grid_offset=grid_offset
+    )
     int_centers = centers[is_interior]
     cut_centers = centers[is_cut]
 
@@ -5038,6 +5151,7 @@ def solve_cutcell_bvp_3d(
         n_cut_boxes=n_cut_used,
         max_condition_number=max_cond,
         bie_boundary_residual=b_res,
+        cost_scope="volume_extension_only_excluding_boundary_solve",
     )
 
 
@@ -5051,9 +5165,14 @@ def solve_cutcell_bvp_3d(
 class CutCellWorkOverhead:
     """Counted arithmetic work and storage overhead vs an uncut 3D boxcode.
 
-    Separates standalone volume-potential overhead (explicitly including the
-    curved-boundary ``(S, D)`` layer potential cost) from incremental BVP
-    overhead (extension-only shortcut with zero exterior-cap subtraction).
+    Separates standalone free-space volume-potential overhead (explicitly
+    including the curved-boundary ``(S, D)`` layer potential cost,
+    ``cost_scope="standalone_exact_volume_potential"``) from extension-only
+    volume-box overhead
+    (``cost_scope="volume_extension_only_excluding_boundary_solve"``,
+    which measures strictly the cut-cell polynomial extension cost relative to
+    an uncut volume boxcode and **excludes** the homogeneous boundary integral
+    equation solve cost).
 
     Args:
         n_per_axis: Grid boxes along the longest axis.
@@ -5068,12 +5187,18 @@ class CutCellWorkOverhead:
         flat_face_flops: Per-solve FLOPs for clipped flat-face Green integrals.
         curved_cap_layer_flops: Per-solve FLOPs for curved-boundary ``(S, D)``
             layer potential evaluation (included in ``"exact_volume"``, zero in
-            ``"extension_only"`` incremental BVP mode).
+            ``"extension_only"`` where the boundary solve is excluded).
         cutcell_addon_flops: Total per-solve FLOPs for the cut-cell add-on.
-        work_ratio: Total work ratio ``(uncut + addon) / uncut``.
+        work_ratio: Total work ratio ``(uncut + addon) / uncut`` within
+            :attr:`cost_scope`.
         uncut_storage_bytes: Volume DOF storage for uncut boxcode.
         cutcell_addon_bytes: Extra storage for cut-cell data.
-        storage_ratio: Total storage ratio ``(uncut + addon) / uncut``.
+        storage_ratio: Total storage ratio ``(uncut + addon) / uncut`` within
+            :attr:`cost_scope`.
+        cost_scope: Explicit scope label preventing confusion with total BVP cost:
+            ``"volume_extension_only_excluding_boundary_solve"`` for
+            ``mode="extension_only"`` or ``"standalone_exact_volume_potential"``
+            for ``mode="exact_volume"``.
     """
 
     n_per_axis: int
@@ -5092,6 +5217,29 @@ class CutCellWorkOverhead:
     uncut_storage_bytes: int
     cutcell_addon_bytes: int
     storage_ratio: float
+    cost_scope: str = "volume_extension_only_excluding_boundary_solve"
+
+    def to_dict(self) -> dict[str, int | float | str]:
+        """Serialize counted overhead report to a JSON-ready dictionary."""
+        return {
+            "n_per_axis": self.n_per_axis,
+            "degree": self.degree,
+            "mode": self.mode,
+            "cost_scope": self.cost_scope,
+            "n_active_boxes": self.n_active_boxes,
+            "n_cut_boxes": self.n_cut_boxes,
+            "cut_box_fraction": self.cut_box_fraction,
+            "uncut_work_flops": self.uncut_work_flops,
+            "extension_apply_flops": self.extension_apply_flops,
+            "particular_sol_flops": self.particular_sol_flops,
+            "flat_face_flops": self.flat_face_flops,
+            "curved_cap_layer_flops": self.curved_cap_layer_flops,
+            "cutcell_addon_flops": self.cutcell_addon_flops,
+            "work_ratio": self.work_ratio,
+            "uncut_storage_bytes": self.uncut_storage_bytes,
+            "cutcell_addon_bytes": self.cutcell_addon_bytes,
+            "storage_ratio": self.storage_ratio,
+        }
 
 
 def estimate_cutcell_work_overhead(
@@ -5104,11 +5252,14 @@ def estimate_cutcell_work_overhead(
 ) -> CutCellWorkOverhead:
     """Count arithmetic work and storage overhead vs an uncut 3D boxcode.
 
-    In ``mode="extension_only"`` (incremental BVP overhead), cut boxes require
-    zero exterior-cap subtraction and only apply the precomputed Legendre
-    extension operator (``2 * m_s * n_modes`` FLOPs per cut box), giving
-    ``< 1.02x`` work overhead across all resolutions. In ``mode="exact_volume"``
-    (standalone free-space volume potential), explicitly counts:
+    In ``mode="extension_only"``
+    (``cost_scope="volume_extension_only_excluding_boundary_solve"``), cut boxes
+    skip exterior-cap subtraction and only apply the precomputed Legendre
+    extension operator (``2 * m_s * n_modes`` FLOPs per cut box), giving a
+    ``1.001x``--``1.02x`` **volume-extension-only work ratio excluding the
+    homogeneous boundary integral solve** (not total BVP cost!). In
+    ``mode="exact_volume"`` (``cost_scope="standalone_exact_volume_potential"``),
+    explicitly counts:
 
     1. Cut-cell Legendre extension apply (``2 * m_s * n_modes`` FLOPs/cut box).
     2. Exact Almansi/Helmholtz particular solution (``12 * q^4`` FLOPs/cut box).
@@ -5122,11 +5273,13 @@ def estimate_cutcell_work_overhead(
         domain: Smooth 3D domain.
         n_per_axis: Grid boxes along the longest axis.
         degree: Polynomial order ``q``.
-        mode: Either ``"extension_only"`` or ``"exact_volume"``.
+        mode: Either ``"extension_only"``
+            (``cost_scope="volume_extension_only_excluding_boundary_solve"``) or
+            ``"exact_volume"`` (``cost_scope="standalone_exact_volume_potential"``).
         quad_order: Surface quadrature order (default ``degree + 2``).
 
     Returns:
-        A :class:`CutCellWorkOverhead` report.
+        A :class:`CutCellWorkOverhead` report carrying explicit ``cost_scope``.
     """
     if mode not in {"extension_only", "exact_volume"}:
         raise ValueError(f"unsupported overhead mode {mode!r}")
@@ -5153,6 +5306,7 @@ def estimate_cutcell_work_overhead(
         cap_layer_flops = 0
         addon_flops = ext_flops
         addon_bytes = n_cut * n_modes * 8
+        cost_scope = "volume_extension_only_excluding_boundary_solve"
     else:
         psol_flops = n_cut * (12 * (q**4))
         face_flops = n_cut * (4 * (q**3) * (2 * q * q) * 12)
@@ -5163,6 +5317,7 @@ def estimate_cutcell_work_overhead(
         addon_flops = ext_flops + psol_flops + face_flops + cap_layer_flops
         n_surf_nodes = round(2.5 * (q_ord**2))
         addon_bytes = n_cut * (n_modes + 7 * n_surf_nodes) * 8
+        cost_scope = "standalone_exact_volume_potential"
 
     uncut_bytes = n_act * (2 * (q**3) + 2 * ((q + 2) ** 3)) * 8
     return CutCellWorkOverhead(
@@ -5182,6 +5337,7 @@ def estimate_cutcell_work_overhead(
         uncut_storage_bytes=int(uncut_bytes),
         cutcell_addon_bytes=int(addon_bytes),
         storage_ratio=float((uncut_bytes + addon_bytes) / max(uncut_bytes, 1)),
+        cost_scope=cost_scope,
     )
 
 
