@@ -83,6 +83,17 @@ __all__ = [
 _VALID_KERNELS = frozenset({"laplace", "yukawa", "helmholtz"})
 
 
+def _ensure_real_values(vals: np.ndarray, context: str) -> np.ndarray:
+    """Validate that source/coefficient inputs are real-valued float64 arrays."""
+    arr = np.asarray(vals)
+    if np.iscomplexobj(arr):
+        raise ValueError(
+            f"{context} expects real-valued source inputs; for complex sources, "
+            "solve real and imaginary parts separately."
+        )
+    return np.asarray(arr, dtype=np.float64)
+
+
 # {{{ Smooth 3D domain definitions
 
 
@@ -609,6 +620,7 @@ def _solve_weighted_legendre_fit(
     reg_tol: float = 1e-13,
 ) -> CellExtensionFit:
     """Fit orthonormal Legendre polynomial in PCA-aligned stencil coordinates."""
+    sample_vals = _ensure_real_values(sample_vals, "fit_regularized_cell_extension")
     n_modes = math.comb(degree + 3, 3)
     n_pts = len(sample_pts)
     if n_pts == 0:
@@ -1253,7 +1265,7 @@ def polynomial_particular_solution(
         raise ValueError(
             f"unsupported kernel {kernel!r}; choose from {_VALID_KERNELS}"
         )
-    c_arr = np.asarray(coeffs, dtype=np.float64)
+    c_arr = _ensure_real_values(coeffs, "polynomial_particular_solution")
     if c_arr.ndim != 3 or len(set(c_arr.shape)) != 1:
         raise ValueError("coeffs must be a cubic 3D array of shape (q+1, q+1, q+1)")
     q = c_arr.shape[0] - 1
@@ -1375,6 +1387,7 @@ def _solve_1d_root_vec(
     hi = np.asarray(b, dtype=np.float64).copy()
     flo = f_vec(lo)
     fhi = f_vec(hi)
+    f_scale = np.maximum(np.abs(flo), np.abs(fhi))
 
     # Immediately lock any exact endpoint roots
     x = 0.5 * (lo + hi)
@@ -1407,14 +1420,17 @@ def _solve_1d_root_vec(
                 break
             fx = f_vec(x)
             dfx = df_vec(x)
-            scale = np.maximum(1.0, np.abs(dfx))
+            scale = np.maximum(
+                f_scale, np.abs(dfx) * np.maximum(1.0, np.abs(x))
+            )
             tol_x = tol * np.maximum(1.0, np.abs(x))
             converged_now = (np.abs(fx) <= tol * scale) | ((hi - lo) <= tol_x)
             done |= converged_now
             if np.all(done):
                 break
-            safe_df = np.where(np.abs(dfx) > 1e-30, dfx, 1.0)
-            cand = x - np.where(np.abs(dfx) > 1e-30, fx / safe_df, 0.0)
+            has_df = np.abs(dfx) > 1e-300
+            safe_df = np.where(has_df, dfx, 1.0)
+            cand = x - np.where(has_df, fx / safe_df, 0.0)
             in_bracket = (cand > lo) & (cand < hi)
             x_next = np.where(in_bracket, cand, 0.5 * (lo + hi))
             fx_next = f_vec(x_next)
@@ -1538,20 +1554,24 @@ def _quad_2d_implicit_domain(
             np.ndarray,
         ]
     ] = []
-    diag_step = 0.5 * math.hypot(u1 - u0, v1 - v0) / 4.0
+    rect_span = math.hypot(u1 - u0, v1 - v0)
+    diag_step = 0.5 * rect_span / 4.0
 
     for fn, gfn in psi_list:
         vals = fn(uf, vf)
         gu, gv = gfn(uf, vf)
         gmax = float(np.max(np.hypot(gu, gv)))
-        # Handle constant constraint on this 2D rectangle (e.g. planar cut
-        # parallel to the base plane): avoid spurious 4^max_depth recursion.
-        if gmax <= 1e-14:
+        vmax = float(np.max(np.abs(vals)))
+        # Handle genuinely constant constraint on this 2D rectangle (e.g.
+        # planar cut parallel to the base plane) in a scale-invariant way:
+        # avoid spurious 4^max_depth recursion while preserving small nonzero
+        # gradients of arbitrarily scaled level sets.
+        if gmax * rect_span <= 1e-13 * vmax:
             mean_v = float(np.mean(vals))
-            if mean_v < -1e-15:
+            if mean_v < 0.0:
                 return np.empty(0), np.empty(0), np.empty(0)
             continue
-        margin = 1.6 * gmax * diag_step + 1e-14
+        margin = 1.6 * gmax * diag_step + 1e-14 * max(vmax, gmax * rect_span)
         if np.all(vals < -margin):
             return np.empty(0), np.empty(0), np.empty(0)
         if np.all(vals > margin):
@@ -1571,7 +1591,8 @@ def _quad_2d_implicit_domain(
         if not (np.all(g > 0.0) or np.all(g < 0.0)):
             return False
         g_abs = np.abs(g)
-        return float(np.min(g_abs)) > 0.15 * float(np.max(gnorm) + 1e-30)
+        g_peak = float(np.max(gnorm))
+        return g_peak > 0.0 and float(np.min(g_abs)) > 0.15 * g_peak
 
     mono_v = all(_is_mono(gv, np.hypot(gu, gv)) for _, _, _, gu, gv in active)
     mono_u = all(_is_mono(gu, np.hypot(gu, gv)) for _, _, _, gu, gv in active)
@@ -1794,8 +1815,10 @@ def _curved_cap_quadrature(
     vals = domain.phi(sample_pts)
     grads = domain.grad_phi(sample_pts)
     gnorm = np.linalg.norm(grads, axis=1)
+    g_peak = float(np.max(gnorm))
+    v_peak = float(np.max(np.abs(vals)))
     step = 0.5 * float(np.linalg.norm(box_max - box_min)) / 3.0
-    margin = 1.6 * float(np.max(gnorm)) * step + 1e-14
+    margin = 1.6 * g_peak * step + 1e-14 * max(v_peak, g_peak * step)
 
     if np.all(vals > margin) or np.all(vals < -margin):
         return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
@@ -1805,8 +1828,8 @@ def _curved_cap_quadrature(
     best_score = -1.0
     for ax in range(3):
         ga = grads[:, ax]
-        if np.all(ga > 0.0) or np.all(ga < 0.0):
-            score = float(np.min(np.abs(ga)) / (np.max(gnorm) + 1e-30))
+        if g_peak > 0.0 and (np.all(ga > 0.0) or np.all(ga < 0.0)):
+            score = float(np.min(np.abs(ga))) / g_peak
             if score > best_score:
                 best_score = score
                 best_axis = ax
@@ -1907,8 +1930,8 @@ def _curved_cap_quadrature(
     pts = _assemble_3d_points(best_axis, w_root, uq, vq)
     g_surf = domain.grad_phi(pts)
     g_mag = np.linalg.norm(g_surf, axis=1)
-    nrm = g_surf / np.maximum(g_mag[:, None], 1e-30)
-    surf_w = wq * (g_mag / np.maximum(np.abs(g_surf[:, best_axis]), 1e-30))
+    nrm = g_surf / np.maximum(g_mag[:, None], 1e-300)
+    surf_w = wq * (g_mag / np.maximum(np.abs(g_surf[:, best_axis]), 1e-300))
     return pts, nrm, surf_w
 
 
@@ -3508,7 +3531,9 @@ def _fit_monomial_on_interior_box(
     """Interpolate ``source_fn`` on a fully interior box into local monomials."""
     cheb_s, inv_v = _cheb_grid_3d(degree)
     pts = box_center[None, :] + (0.5 * box_width) * cheb_s
-    vals = source_fn(pts).reshape(degree + 1, degree + 1, degree + 1)
+    vals = _ensure_real_values(
+        source_fn(pts), "_fit_monomial_on_interior_box"
+    ).reshape(degree + 1, degree + 1, degree + 1)
     c = np.tensordot(inv_v, vals, axes=([1], [0]))
     c = np.tensordot(inv_v, c, axes=([1], [1])).transpose(1, 0, 2)
     c = np.tensordot(inv_v, c, axes=([1], [2])).transpose(1, 2, 0)
@@ -3573,7 +3598,9 @@ def solve_cutcell_volume_potential_3d(
     all_cand = (active_centers[:, None, :] + loc_samp[None, :, :]).reshape(-1, 3)
     in_mask = domain.is_inside(all_cand)
     pre_pts = all_cand[in_mask]
-    pre_vals = source_fn(pre_pts)
+    pre_vals = _ensure_real_values(
+        source_fn(pre_pts), "solve_cutcell_volume_potential_3d"
+    )
 
     dtype = np.complex128 if kern == "helmholtz" else np.float64
     total_pot = np.zeros(len(tgts), dtype=dtype)
@@ -3609,7 +3636,9 @@ def solve_cutcell_volume_potential_3d(
         if far_box_idx:
             fc = int_centers[far_box_idx]
             fpts = (fc[:, None, :] + loc_v[None, :, :]).reshape(-1, 3)
-            fvals = source_fn(fpts).reshape(len(fc), -1)
+            fvals = _ensure_real_values(
+                source_fn(fpts), "solve_cutcell_volume_potential_3d"
+            ).reshape(len(fc), -1)
             total_pot += _eval_far_box_gauss(
                 tgts, fc, h, fvals, t_v, w_v, kern, k_or_kappa
             )
@@ -3760,7 +3789,7 @@ def _evaluate_ball_bie_homogeneous(
     phi quadrature nodes for machine-precision homogeneous evaluation down to
     arbitrary near-wall distances without close-evaluation loss.
     """
-    from scipy.special import sph_harm_y, spherical_in, spherical_jn
+    from scipy.special import ive, sph_harm_y, spherical_jn
 
     kern = kernel.lower()
     t_mu, w_mu = leggauss(n_theta)
@@ -3789,9 +3818,28 @@ def _evaluate_ball_bie_homogeneous(
         if kern == "laplace" or param == 0.0:
             rad_ratio = (r_tgt / radius) ** ell
         elif kern == "yukawa":
-            rad_ratio = spherical_in(ell, param * r_tgt) / spherical_in(
-                ell, param * radius
-            )
+            kp = abs(param)
+            z_rad = kp * radius
+            z_tgt = kp * r_tgt
+            ive_rad = float(ive(ell + 0.5, z_rad))
+            if ive_rad == 0.0:
+                rad_ratio = (r_tgt / radius) ** ell
+            else:
+                zero_mask = z_tgt <= 1e-150
+                safe_z = np.where(zero_mask, 1.0, z_tgt)
+                rad_ratio = (
+                    np.sqrt(z_rad / safe_z)
+                    * np.exp(safe_z - z_rad)
+                    * (ive(ell + 0.5, safe_z) / ive_rad)
+                )
+                center_val = (
+                    math.sqrt(2.0 * z_rad / math.pi)
+                    * math.exp(-z_rad)
+                    / ive_rad
+                    if ell == 0
+                    else 0.0
+                )
+                rad_ratio = np.where(zero_mask, center_val, rad_ratio)
         else:
             rad_ratio = spherical_jn(ell, param * r_tgt) / spherical_jn(
                 ell, param * radius
@@ -3936,7 +3984,7 @@ def solve_cutcell_bvp_3d(
     all_cand = (active_centers[:, None, :] + loc_samp[None, :, :]).reshape(-1, 3)
     in_mask = domain.is_inside(all_cand)
     pre_pts = all_cand[in_mask]
-    pre_vals = source_fn(pre_pts)
+    pre_vals = _ensure_real_values(source_fn(pre_pts), "solve_cutcell_bvp_3d")
 
     # Fit polynomial on every active box (exact interpolation on interior,
     # neighborhood-regularized extension on cut boxes)

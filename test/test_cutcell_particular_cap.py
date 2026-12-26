@@ -12,9 +12,11 @@ from numpy.polynomial.legendre import leggauss
 from scipy.special import erfc
 
 from volumential.fmm.cutcell_particular_cap import (
+    SmoothDomain3D,
     _cut_cell_volume_quadrature,
     _eval_green_and_normal_deriv,
     _eval_monomial_3d,
+    _evaluate_ball_bie_homogeneous,
     build_cutcell_boundary_quadrature,
     cut_cell_volume_potential_dual_switch,
     estimate_cutcell_work_overhead,
@@ -781,6 +783,82 @@ def test_cutcell_boundary_quadrature_exact_sphere_volume_and_area() -> None:
     meas_area = float(np.sum(bquad.cap_weights))
     assert abs(meas_vol - exact_vol) / exact_vol < 1e-11
     assert abs(meas_area - exact_area) / exact_area < 1e-11
+
+
+def test_real_source_contract_scaled_levelset_and_large_yukawa_bie() -> None:
+    """Verify real-source rejection, scale-invariant level sets, and ive Yukawa."""
+    # 1. Complex sources/coefficients are rejected consistently (no silent drop)
+    with pytest.raises(ValueError, match="real-valued"):
+        polynomial_particular_solution(
+            np.ones((2, 2, 2), dtype=np.complex128) * 1j,
+            "helmholtz",
+            2.0,
+            box_width=1.0,
+        )
+
+    ball = make_ball_domain(1.0)
+    with pytest.raises(ValueError, match="real-valued"):
+        solve_cutcell_volume_potential_3d(
+            ball,
+            lambda pts: np.full(len(pts), 1.0j, dtype=np.complex128),
+            np.array([[0.1, 0.2, 0.0]], dtype=np.float64),
+            n_per_axis=2,
+            degree=2,
+            kernel="helmholtz",
+            k_or_kappa=1.5,
+        )
+
+    # 2. Scale-invariant level set: phi(p) = -1e-16 * p[:, 0] (half-space x > 0)
+    scaled_hs = SmoothDomain3D(
+        name="scaled_halfspace",
+        phi=lambda p: -1e-16 * p[:, 0],
+        grad_phi=lambda p: np.tile(np.array([[-1e-16, 0.0, 0.0]]), (len(p), 1)),
+        bbox_min=np.array([-1.0, -1.0, -1.0], dtype=np.float64),
+        bbox_max=np.array([1.0, 1.0, 1.0], dtype=np.float64),
+    )
+    bquad_s = build_cutcell_boundary_quadrature(
+        (0.0, 0.0, 0.0), 2.0, scaled_hs, quad_order=6
+    )
+    assert abs(bquad_s.volume_fraction - 0.5) < 1e-12
+    assert abs(float(np.sum(bquad_s.cap_weights)) - 4.0) < 1e-12
+
+    # 3. Exponentially scaled Yukawa ball BIE: large kappa=1000 + center r=0
+    ctr = np.zeros(3, dtype=np.float64)
+    tgts_large = np.array(
+        [[0.0, 0.0, 0.0], [0.999, 0.0, 0.0], [0.0, 0.995, 0.0]], dtype=np.float64
+    )
+    u_large, _ = _evaluate_ball_bie_homogeneous(
+        1.0,
+        ctr,
+        lambda pts: np.ones(len(pts), dtype=np.float64),
+        tgts_large,
+        "yukawa",
+        1000.0,
+        n_theta=8,
+        n_phi=16,
+    )
+    assert np.all(np.isfinite(u_large))
+    assert u_large[0] == 0.0
+    # Exact constant-BC radial solution: sinh(kappa*r) / (r * sinh(kappa))
+    # -> exp(kappa*(r - 1)) / r for large kappa
+    for idx, r_val in ((1, 0.999), (2, 0.995)):
+        exact_val = math.exp(1000.0 * (r_val - 1.0)) / r_val
+        assert abs(u_large[idx] - exact_val) / exact_val < 1e-12
+
+    # Moderate kappa=2.0: exact center limit 2 / sinh(2) and radial accuracy
+    tgts_mod = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    u_mod, _ = _evaluate_ball_bie_homogeneous(
+        1.0,
+        ctr,
+        lambda pts: np.ones(len(pts), dtype=np.float64),
+        tgts_mod,
+        "yukawa",
+        2.0,
+        n_theta=8,
+        n_phi=16,
+    )
+    assert abs(u_mod[0] - 2.0 / math.sinh(2.0)) < 1e-13
+    assert abs(u_mod[1] - math.sinh(1.0) / (0.5 * math.sinh(2.0))) < 1e-13
 
 
 # }}}
