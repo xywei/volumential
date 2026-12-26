@@ -475,6 +475,7 @@ def build_parabolic_fmm_operators(
     order: int = 6,
     order_iso: int | None = None,
     m2l_svd_tol: float | None = None,
+    total_degree: bool = False,
 ) -> ParabolicFMMOperators:
     """Assemble shifted-PDE bases, canonical M2L, M2M, L2L, and crossover ops.
 
@@ -488,6 +489,8 @@ def build_parabolic_fmm_operators(
     :arg m2l_svd_tol: Optional relative singular-value truncation tolerance for
         SVD compression of canonical M2L operators (``None`` keeps dense
         ``(r, r)`` shifted-PDE matrices).
+    :arg total_degree: If ``True``, use total-degree :math:`\\le p` directional
+        shifted-PDE bases instead of tensor-degree bases.
     :returns: :class:`ParabolicFMMOperators`.
     """
     dim = tree.dim
@@ -529,7 +532,9 @@ def build_parabolic_fmm_operators(
             spec = tree.cone_specs[ell]
             assert spec is not None
             h_eff = sqrt_d * h_ell
-            basis = build_shifted_pde_basis(dim, p_dir, a_param * h_eff)
+            basis = build_shifted_pde_basis(
+                dim, p_dir, a_param * h_eff, total_degree=total_degree
+            )
             p_loc_list, p_src_list = _compute_canonical_directional_projectors(
                 basis, spec, x_cube_dir
             )
