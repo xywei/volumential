@@ -1955,8 +1955,6 @@ def _resolve_cache_root() -> Path | None:
     try:
         if not cache_root.exists():
             cache_root.mkdir(parents=True, mode=0o700, exist_ok=True)
-            if hasattr(os, "chmod"):
-                os.chmod(cache_root, 0o700)
     except OSError:
         return None
     if not _is_trusted_path(cache_root, expect_dir=True):
