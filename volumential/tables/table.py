@@ -233,20 +233,46 @@ def _kernel_requires_identity_online_symmetry_maps(kernel):
 
 
 def _require_integrable_duffy_kernel(kernel):
-    """Reject hypersingular self entries before ordinary Duffy quadrature."""
-    from sumpy.kernel import HelmholtzKernel, LaplaceKernel, YukawaKernel
+    """Reject non-integrable/hypersingular self entries before ordinary Duffy quadrature."""
+    from sumpy.kernel import (
+        AxisSourceDerivative,
+        AxisTargetDerivative,
+        DirectionalDerivative,
+        HelmholtzKernel,
+        LaplaceKernel,
+        YukawaKernel,
+    )
 
-    from volumential.kernels.free_space import _FractionalOffDiagonalKernel
+    from volumential.kernels.free_space import (
+        RieszPotentialKernel,
+        _FractionalOffDiagonalKernel,
+    )
 
     wrappers = set()
+    deriv_order = 0
     while hasattr(kernel, "inner_kernel"):
         wrappers.add(type(kernel).__name__)
+        if isinstance(
+            kernel,
+            (AxisTargetDerivative, AxisSourceDerivative, DirectionalDerivative),
+        ):
+            deriv_order += 1
         kernel = kernel.inner_kernel
     if isinstance(kernel, _FractionalOffDiagonalKernel):
         raise ValueError(
             "the hypersingular fractional Laplacian self entry is not integrable "
             "via ordinary Duffy quadrature; use fractional_cell_constant_table "
             "or register an externally regularized table with register_external_table"
+        )
+    if (
+        isinstance(kernel, RieszPotentialKernel)
+        and 2.0 * float(kernel.s) - deriv_order <= 0.0
+    ):
+        raise ValueError(
+            f"Riesz potential derivative of order {deriv_order} with s={kernel.s!r} "
+            "has a non-integrable self singularity (2*s - deriv_order <= 0) "
+            "and cannot be built via ordinary Duffy quadrature; register an "
+            "externally regularized table with register_external_table"
         )
     if (
         isinstance(kernel, (LaplaceKernel, HelmholtzKernel, YukawaKernel))

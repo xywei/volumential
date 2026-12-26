@@ -542,7 +542,11 @@ class RieszPotentialKernel(ExpressionKernel):
     Represents :math:`I_{2s}(x, y) = \gamma_{d, 2s} |x - y|^{-(d - 2s)}` for
     :math:`d \in \{1, 2, 3\}` and :math:`0 < s < d/2`. Because :math:`d - 2s < d`,
     the self-interaction is weakly singular and integrable via Duffy radial
-    quadrature in :class:`~volumential.tables.table.NearFieldInteractionTable`.
+    quadrature in :class:`~volumential.tables.table.NearFieldInteractionTable`
+    (for very small orders :math:`s \ll 0.1` where :math:`\rho^{2s - 1}`
+    concentrates mass near :math:`\rho = 0`, build tables with
+    ``radial_rule="adaptive"`` rather than the default fixed float64
+    ``tanh-sinh-fast`` rule).
     """
 
     init_arg_names = ("dim", "s")

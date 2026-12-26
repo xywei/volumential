@@ -223,13 +223,35 @@ def test_3d_exterior_normalization_and_auto_kernel_order(s):
 
 
 def test_duffy_rejects_hypersingular_fractional_laplacian():
-    """Ordinary Duffy builder must reject hypersingular FractionalLaplacianKernel."""
+    """Ordinary Duffy builder rejects hypersingular fractional/Riesz derivatives."""
+    from sumpy.kernel import AxisTargetDerivative
+
+    from volumential.tables.table import _require_integrable_duffy_kernel
+
     knl = FractionalLaplacianKernel(2, 0.5)
     tbl = NearFieldInteractionTable(
         2, dim=2, sumpy_kernel=knl, source_box_extent=1.0, progress_bar=False
     )
     with pytest.raises(ValueError, match="hypersingular fractional Laplacian"):
         tbl.build_table()
+
+    # Non-integrable Riesz derivatives (2*s - deriv_order <= 0) must be rejected.
+    for bad_s in (0.25, 0.5):
+        bad_deriv = AxisTargetDerivative(0, RieszPotentialKernel(2, bad_s))
+        bad_tbl = NearFieldInteractionTable(
+            2,
+            dim=2,
+            sumpy_kernel=bad_deriv,
+            source_box_extent=1.0,
+            progress_bar=False,
+        )
+        with pytest.raises(ValueError, match="non-integrable self singularity"):
+            bad_tbl.build_table()
+
+    # Integrable Riesz derivative (2*s - 1 = 0.5 > 0) passes the guard.
+    _require_integrable_duffy_kernel(
+        AxisTargetDerivative(0, RieszPotentialKernel(3, 0.75))
+    )
 
 
 # }}}
@@ -599,7 +621,7 @@ def test_3d_fractional_laplacian_analytic_gaussian_refinement(cl_queue):
 
 
 def test_quadrature_order_and_native_extent_aware_validation():
-    """Reject invalid close/p2m quadrature orders and native extent_aware."""
+    """Reject invalid close/p2m quadrature orders, native extent, and PDE bypass."""
     from types import SimpleNamespace
 
     from volumential.fmm.sumpy import FPNDSumpyExpansionWrangler
@@ -621,6 +643,31 @@ def test_quadrature_order_and_native_extent_aware_validation():
             extent_aware=True,
             traversal_mode="auto",
         )
+
+    # Explicit p2m_quadrature_order > quad_order must bypass PDE-conforming P2M.
+    calls = []
+    trav = SimpleNamespace(
+        level_start_source_box_nrs="starts",
+        source_boxes="boxes",
+    )
+
+    class _StubEngine:
+        def form_multipoles(self, *args):
+            calls.append("pde_engine")
+            return "engine_res", None
+
+    stub = SimpleNamespace(
+        traversal=trav,
+        quad_order=1,
+        p2m_quadrature_order=4,
+        _pde_conforming_engine=_StubEngine(),
+        _pde_conforming_active=lambda: True,
+        _timed_sumpy_stage=lambda fn, *args: (calls.append("sumpy_p2m"), None),
+    )
+    FPNDSumpyExpansionWrangler.form_multipoles(
+        stub, trav.level_start_source_box_nrs, trav.source_boxes, "w"
+    )
+    assert calls == ["sumpy_p2m"]
 
 
 # }}}

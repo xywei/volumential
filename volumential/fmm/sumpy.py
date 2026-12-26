@@ -1008,6 +1008,10 @@ class FPNDSumpyExpansionWrangler(
         if (
             self._pde_conforming_active()
             and self._pde_conforming_engine is not None
+            and (
+                self.p2m_quadrature_order is None
+                or self.p2m_quadrature_order <= self.quad_order
+            )
             and level_start_source_box_nrs
             is self.traversal.level_start_source_box_nrs
             and source_boxes is self.traversal.source_boxes
