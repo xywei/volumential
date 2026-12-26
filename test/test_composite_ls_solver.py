@@ -93,6 +93,10 @@ def test_lshape_closed_gmres_vs_naive_zero_volume_grading() -> None:
     assert lifted_n4["gmres_iters"] <= 20
     assert comp["error_reduction_factor"] > 100.0
     assert comp["density_error_reduction_factor"] > 100.0
+    assert len(comp["per_level_summary"]) == 2
+    for row in comp["per_level_summary"]:
+        assert row["pot_error_reduction"] > 50.0
+        assert row["density_error_reduction"] > 50.0
     assert naive_n4["rel_err_interior"] > 1e-9
 
 

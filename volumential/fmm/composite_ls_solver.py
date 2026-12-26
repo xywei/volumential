@@ -12,7 +12,11 @@ singular boundary-collar sources with zero volume mesh grading:
    density are solved jointly inside GMRES; inside every matvec, the singular
    coupling ``c(x) w_layer(sigma)`` is lifted to boundary integrals via
    iterated Green kernels and Almansi polynomial peeling from the live
-   boundary traces of ``sigma``.
+   boundary traces of ``sigma``. Viewed through the classical Multiple
+   Reciprocity Method (MRM; Nowak & Brebbia 1989), this scheme truncates
+   iterated-kernel lifting at 1--2 singular peeling steps and hands the
+   resulting smooth remainder to the unfitted boxcode, avoiding MRM's
+   high-order polyharmonic divergence and cancellation.
 2. **Closed-loop 3D variable-coefficient Laplace and Helmholtz solvers**:
    verifies joint GMRES solution of ``(-Delta - k^2 + c(x)) u = f`` on 3D
    domains (unit ball for Laplace and Helmholtz, and uniform-box cube for
@@ -1683,22 +1687,48 @@ def compare_lshape_naive_vs_composite(
         if p0 > 0.0 and p1 > 0.0:
             naive_pot_rate = float(math.log(p0 / p1) / math.log(h0 / h1))
 
+    per_level_summary: list[dict[str, Any]] = []
+    for n_row, l_row in zip(naive_rows, lifted_rows, strict=True):
+        per_level_summary.append(
+            {
+                "n_per_unit": n_row["n_per_unit"],
+                "h": n_row["h"],
+                "n_boxes": n_row["n_boxes"],
+                "naive_rel_err": n_row["rel_err_interior"],
+                "lifted_rel_err": l_row["rel_err_interior"],
+                "pot_error_reduction": float(
+                    n_row["rel_err_interior"]
+                    / max(l_row["rel_err_interior"], 1e-16)
+                ),
+                "naive_l2_density_err": n_row["l2_density_err"],
+                "lifted_l2_density_err": l_row["l2_density_err"],
+                "density_error_reduction": float(
+                    n_row["l2_density_err"]
+                    / max(l_row["l2_density_err"], 1e-16)
+                ),
+                "naive_gmres_iters": n_row["gmres_iters"],
+                "lifted_gmres_iters": l_row["gmres_iters"],
+            }
+        )
+
     return {
         "domain": "2D_270deg_L_shape",
+        "method_context": (
+            "Truncated 1-step Multiple Reciprocity Method (Nowak & Brebbia "
+            "1989) with Almansi polynomial peeling coupled to unfitted "
+            "coarse-box volume potentials"
+        ),
         "box_order": box_order,
         "zero_volume_grading": True,
         "naive_lift0": naive_rows,
         "composite_lifted": lifted_rows,
+        "per_level_summary": per_level_summary,
         "naive_empirical_density_rate": naive_density_rate,
         "naive_empirical_pot_rate": naive_pot_rate,
-        "error_reduction_factor": float(
-            naive_rows[-1]["rel_err_interior"]
-            / max(lifted_rows[-1]["rel_err_interior"], 1e-16)
-        ),
-        "density_error_reduction_factor": float(
-            naive_rows[-1]["l2_density_err"]
-            / max(lifted_rows[-1]["l2_density_err"], 1e-16)
-        ),
+        "error_reduction_factor": per_level_summary[-1]["pot_error_reduction"],
+        "density_error_reduction_factor": per_level_summary[-1][
+            "density_error_reduction"
+        ],
     }
 
 
