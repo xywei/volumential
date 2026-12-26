@@ -277,10 +277,9 @@ def p2pw_sym_ax21_fused_cpu_kernel(
                 for k2_3 in c_mat_t.dom[0]:
                     out_re[b, i0, n_nh - 1 + m, k2_3] = ce_r[k2_3] - so_i[k2_3]
                     out_im[b, i0, n_nh - 1 + m, k2_3] = ce_i[k2_3] + so_r[k2_3]
-                if m > 0:
-                    for k2_4 in c_mat_t.dom[0]:
-                        out_re[b, i0, n_nh - 1 - m, k2_4] = ce_r[k2_4] + so_i[k2_4]
-                        out_im[b, i0, n_nh - 1 - m, k2_4] = ce_i[k2_4] - so_r[k2_4]
+                    if m > 0:
+                        out_re[b, i0, n_nh - 1 - m, k2_3] = ce_r[k2_3] + so_i[k2_3]
+                        out_im[b, i0, n_nh - 1 - m, k2_3] = ce_i[k2_3] - so_r[k2_3]
 
 
 @kernel
@@ -344,11 +343,10 @@ def p2pw_sym_ax0_prefold_cpu_kernel(
                     out_cplx[b, n_nh - 1 + m, k1, k2_3] = (
                         ce_r[k2_3] - so_i[k2_3]
                     ) + 1j * (ce_i[k2_3] + so_r[k2_3])
-                if m > 0:
-                    for k2_4 in in_re.dom[b, 0, k1]:
-                        out_cplx[b, n_nh - 1 - m, k1, k2_4] = (
-                            ce_r[k2_4] + so_i[k2_4]
-                        ) + 1j * (ce_i[k2_4] - so_r[k2_4])
+                    if m > 0:
+                        out_cplx[b, n_nh - 1 - m, k1, k2_3] = (
+                            ce_r[k2_3] + so_i[k2_3]
+                        ) + 1j * (ce_i[k2_3] - so_r[k2_3])
 
 
 @kernel
@@ -401,10 +399,9 @@ def pw2p_sym_ax0_prefold_cpu_kernel(
                 for k2_2 in in_cplx.dom[b, 0, k1]:
                     out_re[b, pe, k1, k2_2] = ce_r[k2_2] - so_i[k2_2]
                     out_im[b, pe, k1, k2_2] = ce_i[k2_2] + so_r[k2_2]
-                if pe < n_po:
-                    for k2_3 in in_cplx.dom[b, 0, k1]:
-                        out_re[b, n_p - 1 - pe, k1, k2_3] = ce_r[k2_3] + so_i[k2_3]
-                        out_im[b, n_p - 1 - pe, k1, k2_3] = ce_i[k2_3] - so_r[k2_3]
+                    if pe < n_po:
+                        out_re[b, n_p - 1 - pe, k1, k2_2] = ce_r[k2_2] + so_i[k2_2]
+                        out_im[b, n_p - 1 - pe, k1, k2_2] = ce_i[k2_2] - so_r[k2_2]
 
 
 @kernel
@@ -472,10 +469,9 @@ def pw2p_sym_ax12_fused_cpu_kernel(
                 for k2_2 in c_half.dom:
                     t_re[pe1, k2_2] = ce_r[k2_2] - so_i[k2_2]
                     t_im[pe1, k2_2] = ce_i[k2_2] + so_r[k2_2]
-                if pe1 < n_po:
-                    for k2_3 in c_half.dom:
-                        t_re[n_p - 1 - pe1, k2_3] = ce_r[k2_3] + so_i[k2_3]
-                        t_im[n_p - 1 - pe1, k2_3] = ce_i[k2_3] - so_r[k2_3]
+                    if pe1 < n_po:
+                        t_re[n_p - 1 - pe1, k2_2] = ce_r[k2_2] + so_i[k2_2]
+                        t_im[n_p - 1 - pe1, k2_2] = ce_i[k2_2] - so_r[k2_2]
             for i1 in out_real.dom[b, i0]:
                 ce_2 = scratch((n_pe,), like=in_re)
                 so_2 = scratch((n_pe,), like=in_re)

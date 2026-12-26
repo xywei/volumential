@@ -11,6 +11,13 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: [#436](https://github.com/xywei/volumential/pull/436): the factored 3D List 1
+  tables ({mod}`volumential.fmm.list1_factored_table`) take the polynomial
+  particular solution of the whole density, not of its active part alone. At the
+  default degree this removes errors of 1e-6 to 1e-4 on densities that use every
+  tensor mode, for Laplace, Yukawa and Helmholtz. Table size does not change. A
+  density made only of muted bubbles is no longer exact on its own box.
+
 : [#412](https://github.com/xywei/volumential/pull/412): the 3D Laplace volume
   potential of a nodal density at arbitrary points, also where the density jumps
   between boxes: {func}`~volumential.fmm.point_potential.potential_at_points`. It

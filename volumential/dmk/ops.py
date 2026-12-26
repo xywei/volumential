@@ -51,6 +51,7 @@ from loopty import (
     reduce_sum,
     scratch,
 )
+from loopty.backends.known_faults import FaultyCompilerError
 from loopty.math import where
 
 from volumential._runtime.device import (
@@ -2454,6 +2455,8 @@ def box_dmk_sog_self(
                     cl.status_code.INVALID_WORK_ITEM_SIZE,
                 ):
                     raise
+            except FaultyCompilerError:
+                pass
 
     # Fast path 2b (GPU 2D or large-q 3D): fused __local tensor_contract_nd per mode.
     if transform_kind == "gpu" and n_q_val * val_dtype.itemsize <= gpu_budget:

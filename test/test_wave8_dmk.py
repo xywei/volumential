@@ -191,8 +191,13 @@ def test_3d_box_fused_codegen_zero_amplification_and_cost_model(
 
     code = emit_code(sched)
     assert code.count("__kernel") == 1, f"{label}: expected 1 fused __kernel"
-    assert "gid(0)" in code, f"{label}: expected box index on gid(0)"
-    assert "gid(1)" not in code, f"{label}: unexpected gid(1) amplification"
+    body = code.split("__kernel", 1)[1]
+    assert "gid(0)" in body or "get_group_id(0)" in body, (
+        f"{label}: expected box index on gid(0)/get_group_id(0)"
+    )
+    assert "gid(1)" not in body and "get_group_id(1)" not in body, (
+        f"{label}: unexpected gid(1)/get_group_id(1) amplification"
+    )
     x_loads = code.count("x[")
     assert x_loads == 1, (
         f"{label}: expected single plane-streaming x[...] load, found {x_loads}"
