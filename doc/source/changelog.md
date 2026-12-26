@@ -11,7 +11,7 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: [#PR](https://github.com/xywei/volumential/pull/PR): the PDE-conforming
+: [#442](https://github.com/xywei/volumential/pull/442): the PDE-conforming
   engine ({mod}`volumential.fmm.pde_conforming`) takes the polynomial particular
   solution of the whole density, not of its active part alone. For smooth
   densities in 3D this removes 1 to 3 digits of loss against the plain tables
