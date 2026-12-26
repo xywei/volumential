@@ -280,7 +280,11 @@ def test_b3_modal_and_exact_reconstruction_all_26_neighbors(
 def test_muted_bubble_exact_annihilation_and_self_potential(
     kernel: str, param: float
 ) -> None:
-    """Double-vanishing bubbles give zero exterior and exact self potential."""
+    """Double-vanishing bubbles give zero exterior potential.
+
+    The dense self table is exact on them. The factored one is exact for Laplace
+    here and has a small projection error for Yukawa and Helmholtz.
+    """
     q = 6
     pts_c, _, _, _, _ = _unit_box_gl_grid_3d(q)
     x, y, z = pts_c[:, 0], pts_c[:, 1], pts_c[:, 2]
