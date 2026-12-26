@@ -232,11 +232,15 @@ def _hsvd_exponential_fit(
     tol: float,
     *,
     real_only: bool,
+    sample_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fit smooth uniform samples ``F(u_n)`` by a compact sum of exponentials.
 
     Uses the Hankel singular value decomposition / matrix-pencil method of
-    Beylkin & Monzon (2005) on uniform samples over ``[0, u_max]``.
+    Beylkin & Monzon (2005) on uniform samples over ``[0, u_max]``. Clamps the
+    singular-value cutoff above the IEEE-754 Hankel noise floor and selects the
+    best-conditioned rank around the threshold by minimizing the (optionally
+    weighted) residual.
     """
     n = int(f_samples.size)
     l_rows = n // 2
@@ -247,54 +251,84 @@ def _hsvd_exponential_fit(
         dt = np.float64 if real_only else np.complex128
         return np.zeros(0, dtype=dt), np.zeros(0, dtype=dt)
 
-    rank = int(np.sum(s_vals > float(s_vals[0]) * float(tol)))
-    rank = max(1, min(rank, l_rows - 1))
-    u_r = u_mat[:, :rank]
-    shift_res: Any = lstsq(u_r[:-1, :], u_r[1:, :])
-    shift_op = np.asarray(shift_res[0])
-    poles = np.linalg.eigvals(shift_op)
+    s0 = float(s_vals[0])
+    # Never enter the IEEE-754 Hankel singular-value noise floor (~1e-15).
+    eff_tol = max(float(tol), 2.0e-14)
+    r0 = int(np.sum(s_vals > s0 * eff_tol))
+    r0 = max(1, min(r0, l_rows - 1))
+    # Cap candidate ranks to those clearly above numerical noise (~5e-15)
+    r_max_clean = max(1, min(int(np.sum(s_vals > s0 * 5.0e-15)), l_rows - 1))
+    candidates = sorted(
+        {
+            max(1, min(r, r_max_clean))
+            for r in (r0 - 1, r0, r0 + 1)
+            if 1 <= r <= r_max_clean
+        }
+    )
+
     du = float(u_max) / float(n - 1)
-
-    keep = (np.abs(poles) > 1.0e-12) & (np.abs(poles) < 1.05)
-    poles = poles[keep]
-    betas = -np.log(poles) / du
-    if real_only:
-        is_real = np.abs(np.imag(betas)) < 1.0e-5 * np.maximum(
-            1.0, np.abs(betas)
-        )
-        betas = np.real(betas[is_real])
-        betas = np.clip(betas, 0.0, None)
-        # Deduplicate nearly identical real exponents
-        betas = np.sort(betas)
-        if betas.size > 1:
-            unique_b = [float(betas[0])]
-            for val in betas[1:]:
-                if abs(float(val) - unique_b[-1]) > 1.0e-7 * max(
-                    1.0, abs(unique_b[-1])
-                ):
-                    unique_b.append(float(val))
-            betas = np.asarray(unique_b, dtype=np.float64)
-        else:
-            betas = np.asarray(betas, dtype=np.float64)
-        if betas.size == 0:
-            betas = np.asarray([0.0], dtype=np.float64)
-    else:
-        betas = np.asarray(betas, dtype=np.complex128)
-        if betas.size == 0:
-            betas = np.asarray([0.0 + 0.0j], dtype=np.complex128)
-
     u_grid = np.linspace(0.0, float(u_max), n)
-    vand = np.exp(-np.outer(u_grid, betas))
-    coeff_res: Any = lstsq(vand, f_samples)
-    coeffs = np.asarray(coeff_res[0])
+    rw = (
+        np.asarray(sample_weights, dtype=np.float64)
+        if sample_weights is not None
+        else np.ones(n, dtype=np.float64)
+    )
+
+    best_err = math.inf
+    best_coeffs: np.ndarray | None = None
+    best_betas: np.ndarray | None = None
+
+    for rank in candidates:
+        u_r = u_mat[:, :rank]
+        shift_res: Any = lstsq(u_r[:-1, :], u_r[1:, :])
+        shift_op = np.asarray(shift_res[0])
+        poles = np.linalg.eigvals(shift_op)
+
+        keep = (np.abs(poles) > 1.0e-12) & (np.abs(poles) < 1.05)
+        poles = poles[keep]
+        betas = -np.log(poles) / du
+        if real_only:
+            is_real = np.abs(np.imag(betas)) < 1.0e-5 * np.maximum(
+                1.0, np.abs(betas)
+            )
+            betas = np.real(betas[is_real])
+            betas = np.clip(betas, 0.0, None)
+            betas = np.sort(betas)
+            if betas.size > 1:
+                unique_b = [float(betas[0])]
+                for val in betas[1:]:
+                    if abs(float(val) - unique_b[-1]) > 1.0e-7 * max(
+                        1.0, abs(unique_b[-1])
+                    ):
+                        unique_b.append(float(val))
+                betas = np.asarray(unique_b, dtype=np.float64)
+            else:
+                betas = np.asarray(betas, dtype=np.float64)
+            if betas.size == 0:
+                betas = np.asarray([0.0], dtype=np.float64)
+        else:
+            betas = np.asarray(betas, dtype=np.complex128)
+            if betas.size == 0:
+                betas = np.asarray([0.0 + 0.0j], dtype=np.complex128)
+
+        vand = np.exp(-np.outer(u_grid, betas))
+        coeff_res: Any = lstsq(vand * rw[:, None], f_samples * rw)
+        coeffs = np.asarray(coeff_res[0])
+        fit_err = float(np.max(np.abs((vand @ coeffs - f_samples) * rw)))
+        if fit_err < best_err:
+            best_err = fit_err
+            best_coeffs = coeffs
+            best_betas = betas
+
+    assert best_coeffs is not None and best_betas is not None
     if real_only:
         return (
-            np.ascontiguousarray(np.real(coeffs), dtype=np.float64),
-            np.ascontiguousarray(np.real(betas), dtype=np.float64),
+            np.ascontiguousarray(np.real(best_coeffs), dtype=np.float64),
+            np.ascontiguousarray(np.real(best_betas), dtype=np.float64),
         )
     return (
-        np.ascontiguousarray(coeffs, dtype=np.complex128),
-        np.ascontiguousarray(betas, dtype=np.complex128),
+        np.ascontiguousarray(best_coeffs, dtype=np.complex128),
+        np.ascontiguousarray(best_betas, dtype=np.complex128),
     )
 
 
@@ -590,8 +624,8 @@ def build_sog_kernel_expansion(
         / (2.0 * math.pi**1.5)
     )
 
-    u_0 = 1.0e-4
-    n_samp = max(161, math.ceil(16.0 * t_min * t_min) | 1)
+    u_0 = 1.0e-3
+    n_samp = max(181, math.ceil(18.0 * t_min * t_min) | 1)
     u_grid = np.linspace(u_0, u_max, n_samp)
     r_grid = np.sqrt(u_grid)
     k_inf = math.ceil(math.log(8.5 / math.sqrt(u_0)) / h_s)
@@ -607,9 +641,14 @@ def build_sog_kernel_expansion(
     g_exact = np.exp(1j * scaled_p * r_grid) / (4.0 * math.pi * r_grid)
     rem_vals = g_exact - g_sing
 
-    # Normalize HSVD threshold by Hankel norm (~sqrt(L)) and 1/|G(r_max)|
+    # Weight least-squares by 1/|G(r)| = 4 pi r so relative accuracy holds out
+    # to r_max = 2*sqrt(3), while staying above the float64 Hankel noise floor.
     c_rem, b_rem = _hsvd_exponential_fit(
-        rem_vals, u_max - u_0, tol_f * 1.0e-3, real_only=False
+        rem_vals,
+        u_max - u_0,
+        max(tol_f * 1.0e-2, 2.0e-14),
+        real_only=False,
+        sample_weights=4.0 * math.pi * r_grid,
     )
     c_rem = c_rem * np.exp(b_rem * u_0)
 
