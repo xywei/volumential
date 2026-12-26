@@ -6106,7 +6106,6 @@ __all__ = [
     "CompressedBBQConfig",
     "CompressedBBQOperator",
     "CompressedBlock",
-    "DirectRadialQuadratureReference",
     "FarFieldFMMCost",
     "IntrinsicPatchSurface",
     "KernelFamily",
