@@ -297,7 +297,7 @@ def _composite_gl(
 class SmoothDomain3D:
     """Smooth 3D domain defined by a level-set function ``phi(x) < 0`` inside.
 
-    Attributes:
+    Args:
         name: Human-readable geometry label (``"halfspace"``, ``"ball"``,
             ``"torus"``, or ``"wavy_torus"``).
         phi: Callable mapping ``(n, 3)`` points to signed level-set values
@@ -658,7 +658,7 @@ def _eval_torus_surface(
 class AgglomeratedExtensionFit:
     """Output of orthogonal Legendre + host-box agglomerated cell extension.
 
-    Attributes:
+    Args:
         monomial_coeffs: Box-local degree-``q`` monomial coefficient tensor of
             shape ``(q+1, q+1, q+1)`` on scaled coordinates ``s in [-1, 1]^3``.
         box_center: Center coordinates ``(3,)`` of cut box ``K``.
@@ -1272,7 +1272,7 @@ def _normal_aligned_cauchy_monomial(
 class ParticularSolution:
     """Exact polynomial particular solution ``L u_p = f`` on a 3D box.
 
-    Attributes:
+    Args:
         monomial_coeffs: Local monomial coefficients in scaled coordinates
             ``s = (x - center) @ rotation / (0.5 * box_width)``.
         center: Physical expansion center ``(3,)``.
@@ -2444,7 +2444,7 @@ class CutCellBoundaryQuadrature:
     directly from the boundary quadrature via Gauss's divergence theorem with
     zero 3D volume quadrature overhead.
 
-    Attributes:
+    Args:
         box_center: Center ``(3,)`` of cut box ``K``.
         box_width: Side length ``h`` of cut box ``K``.
         in_face_points: Clipped interior face nodes ``partial K cap Omega``.
@@ -2754,7 +2754,7 @@ def _eval_closed_surface_green(
 class CurvedCapLayerData:
     """Boundary layer data on ``partial Omega cap K`` for BIE RHS fusion.
 
-    Attributes:
+    Args:
         points: Surface quadrature nodes ``(n, 3)`` on ``partial Omega cap K``.
         normals: Outward domain unit normals ``(n, 3)``.
         weights: Surface quadrature weights ``(n,)``.
@@ -2773,7 +2773,7 @@ class CurvedCapLayerData:
 class ExteriorCapResult:
     """Output of :func:`exterior_cap_green_correction`.
 
-    Attributes:
+    Args:
         total_correction: Exterior-cap subtraction ``-int_{K_ext} G f_tilde dy``.
         flat_face_contribution: Flat exterior box-face part.
         curved_cap_contribution: Curved surface-cap part.
@@ -3849,7 +3849,7 @@ def cut_cell_volume_potential_dual_switch(
 class VolumePotentialResult3D:
     """Output of :func:`solve_cutcell_volume_potential_3d`.
 
-    Attributes:
+    Args:
         potentials: Evaluated volume potential ``u(x)`` at ``targets``.
         box_width: Leaf cubic box width ``h``.
         n_interior_boxes: Count of fully-interior boxes.
@@ -4374,7 +4374,7 @@ class IntrinsicBIEOperator:
     double-layer BIE with sinh-Duffy + constant-subtraction target evaluation)
     for Laplace, Yukawa, and Helmholtz kernels.
 
-    Attributes:
+    Args:
         domain_name: Domain type (``"ball"``, ``"torus"``, or ``"wavy_torus"``).
         kernel: PDE kernel (``"laplace"``, ``"yukawa"``, or ``"helmholtz"``).
         k_or_kappa: Screening or wave-number parameter.
@@ -4382,7 +4382,7 @@ class IntrinsicBIEOperator:
         n_dof: Total boundary unknowns.
         gauss_identity_error: Max Laplace double-layer row-sum residual
             ``|sum_j D_ij - 1/2|`` (0.0 for spectral ball).
-        _solve_fn: Internal solver callable ``(g_vals, targets) -> (u_hom, res)``.
+        _solve_fn: Internal solver callable ``(g_vals, targets) -> (u_bie, res)``.
     """
 
     domain_name: str
@@ -4396,7 +4396,7 @@ class IntrinsicBIEOperator:
     def solve_and_evaluate(
         self, boundary_data: np.ndarray, targets: np.ndarray
     ) -> tuple[np.ndarray, float]:
-        """Solve ``L u_hom = 0``, ``u_hom|_{dOmega} = boundary_data`` at ``targets``.
+        """Solve ``L u_bie = 0``, ``u_bie|_{dOmega} = boundary_data`` at ``targets``.
 
         Args:
             boundary_data: Dirichlet values of shape ``(n_dof,)`` on
@@ -4404,7 +4404,7 @@ class IntrinsicBIEOperator:
             targets: Interior evaluation points ``(m, 3)``.
 
         Returns:
-            Tuple ``(u_hom, boundary_residual)``.
+            Tuple ``(u_bie, boundary_residual)``.
         """
         return self._solve_fn(
             boundary_data, np.atleast_2d(np.asarray(targets, dtype=np.float64))
@@ -4834,10 +4834,10 @@ def build_intrinsic_bie_operator(
 class BVPResult3D:
     """Output of :func:`solve_cutcell_bvp_3d`.
 
-    Attributes:
-        solution: Total BVP solution ``u(x) = u_part(x) + u_hom(x)`` at ``targets``.
+    Args:
+        solution: Total BVP solution ``u(x) = u_part(x) + u_bie(x)`` at ``targets``.
         particular_potential: Volume particular solution ``u_part(x)`` at targets.
-        homogeneous_potential: Homogeneous intrinsic BIE correction ``u_hom(x)``.
+        homogeneous_potential: Homogeneous intrinsic BIE correction ``u_bie(x)``.
         mode: BVP formulation used (``"extension_only"`` or ``"fused_cap_bie"``).
         box_width: Leaf box width ``h``.
         n_active_boxes: Total active (interior + cut) boxes.
@@ -4882,7 +4882,7 @@ def solve_cutcell_bvp_3d(
 
     - ``mode="extension_only"``: forms ``u_part = sum_{K active} int_K G f_tilde``
       over unclipped full boxes (requiring ZERO exterior-cap subtraction!), then
-      solves ``L u_hom = 0``, ``u_hom = g - u_part`` via the intrinsic-chart BIE.
+      solves ``L u_bie = 0``, ``u_bie = g - u_part`` via the intrinsic-chart BIE.
     - ``mode="fused_cap_bie"``: forms the exact free-space volume potential on
       ``Omega`` followed by the intrinsic-chart homogeneous BIE solve.
 
@@ -4945,11 +4945,11 @@ def solve_cutcell_bvp_3d(
         u_part_tgt = vol_all.potentials[: len(tgts)]
         u_part_surf = vol_all.potentials[len(tgts) :]
         g_res = dirichlet_bc_fn(surf_pts) - u_part_surf
-        u_hom, b_res = op.solve_and_evaluate(g_res, tgts)
+        u_bie, b_res = op.solve_and_evaluate(g_res, tgts)
         return BVPResult3D(
-            solution=u_part_tgt + u_hom,
+            solution=u_part_tgt + u_bie,
             particular_potential=u_part_tgt,
-            homogeneous_potential=u_hom,
+            homogeneous_potential=u_bie,
             mode=mode,
             box_width=vol_all.box_width,
             n_active_boxes=vol_all.n_interior_boxes + vol_all.n_cut_boxes,
@@ -5026,12 +5026,12 @@ def solve_cutcell_bvp_3d(
     u_part_surf = u_part_all[len(tgts) :]
 
     g_res = dirichlet_bc_fn(surf_pts) - u_part_surf
-    u_hom, b_res = op.solve_and_evaluate(g_res, tgts)
+    u_bie, b_res = op.solve_and_evaluate(g_res, tgts)
 
     return BVPResult3D(
-        solution=u_part_tgt + u_hom,
+        solution=u_part_tgt + u_bie,
         particular_potential=u_part_tgt,
-        homogeneous_potential=u_hom,
+        homogeneous_potential=u_bie,
         mode=mode,
         box_width=h,
         n_active_boxes=len(active_centers),
@@ -5055,7 +5055,7 @@ class CutCellWorkOverhead:
     curved-boundary ``(S, D)`` layer potential cost) from incremental BVP
     overhead (extension-only shortcut with zero exterior-cap subtraction).
 
-    Attributes:
+    Args:
         n_per_axis: Grid boxes along the longest axis.
         degree: Polynomial approximation order ``q``.
         mode: Accounting mode (``"extension_only"`` or ``"exact_volume"``).

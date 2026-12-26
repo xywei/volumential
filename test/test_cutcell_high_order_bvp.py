@@ -524,7 +524,7 @@ def test_multi_kernel_intrinsic_bie_ball_torus_wavy(
     """Verify multi-kernel intrinsic BIE accuracy on Ball, Torus, and Wavy Torus."""
     src_ext = np.array([3.2, -2.1, 1.8], dtype=np.float64)
 
-    def u_exact_hom(pts: np.ndarray) -> np.ndarray:
+    def u_exact_bie(pts: np.ndarray) -> np.ndarray:
         r = np.linalg.norm(pts - src_ext[None, :], axis=1)
         if kernel == "laplace":
             return 1.0 / r
@@ -554,9 +554,9 @@ def test_multi_kernel_intrinsic_bie_ball_torus_wavy(
     )
     for dom, b_ord, tgts, tol in cases:
         op = build_intrinsic_bie_operator(dom, kernel, param, bie_order=b_ord)
-        g_vals = u_exact_hom(op.boundary_points)
+        g_vals = u_exact_bie(op.boundary_points)
         sol, res = op.solve_and_evaluate(g_vals, tgts)
-        ref = u_exact_hom(tgts)
+        ref = u_exact_bie(tgts)
         err = float(np.max(np.abs(sol - ref)) / np.max(np.abs(ref)))
         assert res < 1e-8
         assert err < tol, f"{dom.name} {kernel}: err={err:.3e} > {tol:.1e}"
