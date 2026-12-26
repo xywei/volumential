@@ -432,10 +432,23 @@ def test_deterministic_and_backend_hints() -> None:
     assert c_cpu == c_cpu_again
     assert c_cpu.config_hints["backend"] == "loopty-c"
     assert c_cpu.config_hints["precision"] == "fp64"
+    assert c_cpu.config_hints["traversal_mode"] == "implicit_morton"
+    assert c_cpu.config_hints["list1_strategy"] == "pde_conforming_or_factored"
 
     c_gpu = select_far_field_engine("laplace", 3, tol=1e-6, target="gpu")
     assert c_gpu.config_hints["backend"] == "opencl"
     assert c_gpu.config_hints["precision"] == "fp32"
+    assert c_gpu.config_hints["traversal_mode"] == "auto"
+
+    # Experimental CPU engines surface explicit CPU caveats in rationale.
+    c_wb_cpu = select_far_field_engine(
+        "helmholtz", 3, tol=1e-6, kh=8.0, target="cpu"
+    )
+    assert c_wb_cpu.status == "experimental"
+    assert "Python" in c_wb_cpu.rationale
+    c_dir_cpu = select_far_field_engine("yukawa", 3, tol=1e-6, kh=10.0, target="cpu")
+    assert c_dir_cpu.status == "experimental"
+    assert "Python" in c_dir_cpu.rationale
 
 
 def test_select_far_field_engine_validation_errors() -> None:

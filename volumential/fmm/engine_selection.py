@@ -236,9 +236,9 @@ ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
         frequency_regimes=("static", "low", "screened_moderate"),
         summary=(
             "3D real spherical-harmonic 6-cone diagonal exponential M2L "
-            "(Greengard-Rokhlin / CGR99 merge-and-shift) with B3 butterfly / "
-            "O(p^3) RSR M2M/L2L, PDE-conforming List 1, and Native-C/OpenCL "
-            "execution."
+            "(Greengard-Rokhlin / CGR99 merge-and-shift) with Wave-14d PDE "
+            "recurrences, B3 butterfly / O(p^3) RSR M2M/L2L, PDE-conforming "
+            "or O(q^4) factored List 1, and Native-C/OpenCL execution."
         ),
         default_fallback="taylor_m2l",
     ),
@@ -263,9 +263,10 @@ ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
         frequency_regimes=("static", "low", "screened_moderate"),
         summary=(
             "Dimension-generic (1D/2D/3D) symbolic PDE-compressed Cartesian "
-            "Taylor 2d-cone FMM with register-resident monomial_exp M2L and "
-            "universal parity-blocked SVD M2L, 2^d-orthant Walsh-Hadamard "
-            "M2M/L2L, and cached adaptive List-3/List-4."
+            "Taylor 2d-cone FMM with Wave-14d PDE recurrences, register-"
+            "resident monomial_exp M2L and universal parity-blocked SVD M2L, "
+            "2^d-orthant Walsh-Hadamard M2M/L2L, PDE-conforming or O(q^4) "
+            "factored List 1, and cached adaptive List-3/List-4."
         ),
         default_fallback="orthonormal_pde_m2l",
     ),
@@ -354,10 +355,12 @@ ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
         requires_list1_table=False,
         frequency_regimes=("wideband", "high"),
         summary=(
-            "Two-regime wideband FMM combining zero-table L1-resident Clenshaw "
-            "T_L M2L, compact pswf0 spherical interpolation, symbolic "
-            "characteristic-variety polarization compression, and a closed-form "
-            "j_n(kH/2) crossover to sub-wavelength orthonormal Legendre levels."
+            "Experimental two-regime wideband FMM combining zero-table "
+            "L1-resident Clenshaw T_L M2L, compact pswf0 spherical "
+            "interpolation, symbolic polarization compression, and a j_n(kH/2) "
+            "crossover to sub-wavelength Legendre levels. On CPU, current "
+            "Python per-box loops and unoptimized near-field/memory overhead "
+            "make it slower than direct or production paths at moderate N."
         ),
         default_fallback="orthonormal_pde_m2l",
     ),
@@ -373,10 +376,11 @@ ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
         requires_list1_table=False,
         frequency_regimes=("high", "screened_strong"),
         summary=(
-            "Parabolic directional cone FMM with orthonormal shifted-PDE "
-            "Legendre envelopes (O(p^2) modes in 3D) and level-dependent "
-            "parabolic cone separation for high-frequency Helmholtz and "
-            "strongly screened large-kappa Yukawa."
+            "Experimental parabolic directional cone FMM with orthonormal "
+            "shifted-PDE Legendre envelopes (O(p^2) modes in 3D) and "
+            "level-dependent parabolic cone separation. On CPU, current "
+            "Python box-loop and unoptimized near-field overhead limit "
+            "end-to-end throughput; use production engines for CPU solves."
         ),
         default_fallback="wideband_clenshaw",
     ),
@@ -829,8 +833,9 @@ def select_far_field_engine(
                 adaptive=adaptive_flag,
                 rationale=(
                     "3D Laplace uses 6-cone real spherical-harmonic ExpM2L "
-                    "with CGR99 merge-and-shift, B3 butterfly / O(p^3) RSR "
-                    "M2M/L2L, and PDE-conforming List 1 across all tolerances."
+                    "with Wave-14d PDE recurrences, CGR99 merge-and-shift, "
+                    "B3 butterfly / O(p^3) RSR M2M/L2L, and PDE-conforming "
+                    "or O(q^4) factored List 1 (native host traversal on CPU)."
                 ),
                 fallbacks=("taylor_m2l", "orthonormal_pde_m2l", "box_dmk", "sumpy"),
                 config_hints={
@@ -838,6 +843,10 @@ def select_far_field_engine(
                     "backend": backend,
                     "use_merge_shift": True,
                     "pde_conforming": "auto",
+                    "list1_strategy": "pde_conforming_or_factored",
+                    "traversal_mode": (
+                        "implicit_morton" if norm_target == "cpu" else "auto"
+                    ),
                     "precision": prec,
                 },
                 allow_experimental=allow_experimental,
@@ -914,9 +923,11 @@ def select_far_field_engine(
                 adaptive=adaptive_flag,
                 rationale=(
                     f"{dim}D strongly screened Yukawa (kappa*H={kh_val:g} >= "
-                    f"{YUKAWA_STRONG_KH_MIN:g}) on a uniform CPU tree exploits "
-                    "shifted-PDE parabolic directional cones matched to rapid "
-                    "exponential decay."
+                    f"{YUKAWA_STRONG_KH_MIN:g}) on a uniform CPU tree matches "
+                    "experimental shifted-PDE parabolic directional cones; "
+                    "note current Python box-loop and unoptimized CPU "
+                    "near-field overhead (set allow_experimental=False for "
+                    "production orthonormal_pde_m2l / Box-DMK)."
                 ),
                 fallbacks=(
                     (
@@ -1048,10 +1059,16 @@ def select_far_field_engine(
                     rationale=(
                         f"{dim}D oscillatory Helmholtz with kH={kh_val:g} >= "
                         f"{WIDEBAND_KH_SWITCH:g} enters the super-wavelength "
-                        "regime where low-frequency Taylor/spherical expansions "
-                        "grow as O((kH)^3); WidebandFMMEngine uses zero-table "
-                        "L1-resident Clenshaw T_L M2L with a closed-form "
-                        "j_n(kH/2) bridge to sub-wavelength Legendre levels."
+                        "regime; WidebandFMMEngine (experimental) uses zero-table "
+                        "L1-resident Clenshaw T_L M2L with a j_n(kH/2) bridge to "
+                        "sub-wavelength Legendre levels"
+                        + (
+                            " (caution: CPU currently incurs Python per-box loop "
+                            "and memory overhead; set allow_experimental=False for "
+                            "production/legacy CPU paths)."
+                            if norm_target == "cpu"
+                            else "."
+                        )
                     ),
                     fallbacks=hf_fallbacks,
                     config_hints={

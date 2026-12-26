@@ -50,11 +50,21 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
 
 - **`production`**: Recommended default engines with full uniform and
   2:1-balanced adaptive tree support on both CPU (`loopty-c` / OpenCL) and GPU
-  (OpenCL / CUDA via Loopty).
+  (OpenCL / CUDA via Loopty).  For 3D Laplace and Yukawa volume potentials,
+  **`exp_m2l`** / **`taylor_m2l`** (with Wave-14d PDE recurrences and
+  PDE-conforming or $O(q^4)$ factored List 1) and table-free **`box_dmk`** are
+  the primary production paths.
 - **`experimental`**: Specialized high-frequency or strongly screened engines
   (`wideband_clenshaw` and `directional_parabolic`) targeted at oscillatory
   super-wavelength ($kH \ge 4$) and large-$\kappa H$ ($\kappa H \ge 8$)
-  regimes.  Pass `allow_experimental=False` to exclude them automatically.
+  regimes.  **CPU caveat**: on CPU, both `wideband_clenshaw` and
+  `directional_parabolic` currently incur Python per-box loop overhead,
+  unoptimized CPU near-field evaluation, and higher memory consumption at large
+  box counts; similarly, the 4-stage device-resident tree traversal
+  ({mod}`volumential._runtime.traversal`) is **experimental on CPU** (prefer
+  host-side `NativeFMMPlan` / `implicit_morton` on CPU and reserve device-resident
+  tree traversal for GPU runs).  Pass `allow_experimental=False` to exclude
+  experimental engines automatically.
 - **`legacy`**: External or symbolic compatibility backends (`pyfmmlib`,
   `sumpy`, `flatiron_fmm`) maintained for interoperability, external baselines,
   distinct-target traversals, and {mod}`pytential` workflows.
