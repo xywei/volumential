@@ -42,7 +42,15 @@ Volumential uses physical free-space Green's functions:
   (Flatiron ``lfmm2d`` evaluates :math:`\\ln r`, scale factor :math:`-\\frac{1}{2\\pi}`).
 * **3D Laplace** (``fmm3dpy.lfmm3d``): :math:`G(r) = \\frac{1}{4\\pi r}`
   (Flatiron ``lfmm3d`` evaluates :math:`\\frac{1}{r}` in v1.x or
-  :math:`\\frac{1}{4\\pi r}` in v2.1+).
+  :math:`\\frac{1}{4\\pi r}` in v2.1+).  When ``eps < 1e-8``, the bridge
+  automatically upgrades potential-only calls (``pg=1`` / ``pgt=1``) to
+  potential-and-gradient (``pg=2`` / ``pgt=2``) and discards the gradient.
+  This works around a roundoff loss in FMM3D 2.1.0's potential-only local
+  evaluator, which reconstructs :math:`\\sin\\theta = \\sqrt{(1 - x)(1 + x)}`
+  from the rounded cosine :math:`x` and loses digits (up to
+  :math:`\\sim 10^{-9}` relative potential error) for targets within an angle of
+  roughly :math:`10^{-8}` of the vertical (:math:`z`-aligned) line through any
+  box center.
 * **2D Helmholtz** (``fmm2dpy.hfmm2d``): :math:`G(r) = \\frac{i}{4} H_0^{(1)}(kr)`
   (Flatiron ``hfmm2d`` evaluates :math:`H_0^{(1)}(kr)` or
   :math:`\\frac{i}{4} H_0^{(1)}(kr)`).
@@ -103,6 +111,74 @@ _SUPPORTED_FLATIRON_KERNELS: dict[tuple[str, int], tuple[str, tuple[str, ...]]] 
     ("helmholtz", 3): ("fmm3dpy", ("hfmm3d",)),
     ("stokes", 3): ("fmm3dpy", ("stfmm3d",)),
 }
+
+# In FMM3D 2.1.0, ``lfmm3d`` with potential-only flags (``pg=1`` or ``pgt=1``)
+# reconstructs sin(theta) = sqrt((1 - x) * (1 + x)) from the rounded cosine x
+# during local-expansion evaluation.  Below an angle of ~1e-8 from the vertical
+# (z-aligned) line through a box center, x rounds to +-1 and the potential
+# loses digits (up to ~1.2e-9 relative error regardless of eps).  Requesting
+# potential and gradient (``pg=2`` / ``pgt=2``) takes a different recursion
+# free of this loss; upgrade automatically below this tolerance threshold.
+_FMM3D_LAPLACE_PG2_EPS_THRESHOLD = 1e-8
+
+
+def _resolve_fmm3d_laplace_pg(
+    eps: float,
+    *,
+    pg: int = 1,
+    pgt: int = 0,
+) -> tuple[int, int]:
+    """Return ``(pg, pgt)`` for 3D Laplace ``fmm3dpy.lfmm3d`` calls.
+
+    Upgrades potential-only requests (``pg=1`` and/or ``pgt=1``) to
+    potential-and-gradient (``pg=2`` / ``pgt=2``) whenever ``eps < 1e-8``,
+    avoiding FMM3D 2.1.0's cosine-roundoff loss near vertical (:math:`z`-axis)
+    lines through box centers.  Other flag values (``0``, ``2``, ``3``) are
+    returned unchanged.
+    """
+    if float(eps) < _FMM3D_LAPLACE_PG2_EPS_THRESHOLD:
+        if pg == 1:
+            pg = 2
+        if pgt == 1:
+            pgt = 2
+    return pg, pgt
+
+
+def _call_fmm3d_laplace(
+    backend: Callable[..., Any],
+    *,
+    eps: float,
+    sources: np.ndarray,
+    charges: np.ndarray,
+    targets: np.ndarray | None = None,
+    pg: int = 1,
+    pgt: int = 0,
+) -> Any:
+    """Invoke a 3D Laplace ``fmm3dpy.lfmm3d``-compatible backend with the z-axis workaround.
+
+    For ``eps < 1e-8``, upgrades ``pg=1`` to ``pg=2`` (and ``pgt=1`` to
+    ``pgt=2`` when *targets* are supplied) so FMM3D uses its gradient-enabled
+    local-expansion recursion; potential-only callers discard any returned
+    gradient array.
+    """
+    eff_pg, eff_pgt = _resolve_fmm3d_laplace_pg(
+        eps, pg=pg, pgt=pgt if targets is not None else 0
+    )
+    if targets is None:
+        return backend(
+            eps=eps,
+            sources=sources,
+            charges=charges,
+            pg=eff_pg,
+        )
+    return backend(
+        eps=eps,
+        sources=sources,
+        charges=charges,
+        targets=targets,
+        pg=eff_pg,
+        pgt=eff_pgt,
+    )
 
 
 def _normalize_kernel_name(kernel: Any, dim: int | None) -> tuple[str, int]:
@@ -598,7 +674,11 @@ class FlatironFMMVolumeSolver:
     dim:
         Spatial dimension (2 or 3); inferred from *tree* when omitted.
     eps:
-        Requested FMM accuracy passed to ``fmm2dpy``/``fmm3dpy``.
+        Requested FMM accuracy passed to ``fmm2dpy``/``fmm3dpy``.  For 3D
+        Laplace when ``eps < 1e-8``, the solver automatically requests
+        ``pg=2`` (potential and gradient) and discards the gradient to avoid
+        FMM3D 2.1.0's potential-only cosine-roundoff loss near vertical
+        (:math:`z`-aligned) lines through box centers.
     helmholtz_k:
         Wave number :math:`k` (required for Helmholtz kernels).
     mu:
@@ -611,9 +691,10 @@ class FlatironFMMVolumeSolver:
     backend:
         Optional callable overriding the default ``fmm2dpy``/``fmm3dpy`` routine.
         Called with Flatiron-style keyword arguments (``eps``, ``sources``,
-        ``charges``/``stoklet``, ``pg=1``/``ifppreg=1``, plus ``zk`` for
-        Helmholtz) and expected to return either an object with a ``.pot``
-        attribute or a NumPy array directly.
+        ``charges``/``stoklet``, ``pg=1`` — or ``pg=2`` for 3D Laplace when
+        ``eps < 1e-8``, discarding any returned gradient — / ``ifppreg=1``,
+        plus ``zk`` for Helmholtz) and expected to return either an object with
+        a ``.pot`` attribute or a NumPy array directly.
     backend_scale:
         Multiplicative normalization mapping *backend*'s output to Volumential's
         physical Green's function.  ``"auto"`` (default) calibrates the factor
@@ -862,12 +943,21 @@ class FlatironFMMVolumeSolver:
 
         # Scalar real kernels: 2D/3D Laplace, 2D Biharmonic
         charges = np.ascontiguousarray(weighted_strengths, dtype=np.float64)
-        res = self._backend(
-            eps=self.eps,
-            sources=src_f,
-            charges=charges,
-            pg=1,
-        )
+        if self.kernel_name == "laplace" and self.dim == 3:
+            res = _call_fmm3d_laplace(
+                self._backend,
+                eps=self.eps,
+                sources=src_f,
+                charges=charges,
+                pg=1,
+            )
+        else:
+            res = self._backend(
+                eps=self.eps,
+                sources=src_f,
+                charges=charges,
+                pg=1,
+            )
         pot = _extract_pot_array(res)
         if np.iscomplexobj(pot) and not self.is_complex:
             pot = pot.real
