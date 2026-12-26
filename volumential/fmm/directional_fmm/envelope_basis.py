@@ -252,6 +252,8 @@ def _dd_div_scalar(
     b: tuple[float, float],
 ) -> tuple[float, float]:
     """Divide scalar double-double ``a`` by nonzero scalar double-double ``b``."""
+    if b[0] == 0.0 or not math.isfinite(b[0]):
+        return math.nan, 0.0
     q1 = a[0] / b[0]
     p_h, p_l = _dd_mul((q1, 0.0), b)
     r_h, r_l = _dd_sub(a, (float(p_h), float(p_l)))
@@ -294,11 +296,24 @@ def _cdd_div_scalar(
     z1: tuple[tuple[float, float], tuple[float, float]],
     z2: tuple[tuple[float, float], tuple[float, float]],
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Divide two scalar complex double-double numbers."""
-    den_h, den_l = _dd_add(_dd_mul(z2[0], z2[0]), _dd_mul(z2[1], z2[1]))
+    """Divide two scalar complex double-double numbers with power-of-2 scaling."""
+    mag = max(abs(z2[0][0]), abs(z2[1][0]))
+    if mag == 0.0 or not math.isfinite(mag):
+        return (math.nan, 0.0), (math.nan, 0.0)
+    # Power-of-two scaling prevents overflow/underflow of |z2|^2 with 0 round-off
+    scale = math.ldexp(1.0, -math.floor(math.log2(mag)))
+    z1s = (
+        (z1[0][0] * scale, z1[0][1] * scale),
+        (z1[1][0] * scale, z1[1][1] * scale),
+    )
+    z2s = (
+        (z2[0][0] * scale, z2[0][1] * scale),
+        (z2[1][0] * scale, z2[1][1] * scale),
+    )
+    den_h, den_l = _dd_add(_dd_mul(z2s[0], z2s[0]), _dd_mul(z2s[1], z2s[1]))
     den = (float(den_h), float(den_l))
-    re_h, re_l = _dd_add(_dd_mul(z1[0], z2[0]), _dd_mul(z1[1], z2[1]))
-    im_h, im_l = _dd_sub(_dd_mul(z1[1], z2[0]), _dd_mul(z1[0], z2[1]))
+    re_h, re_l = _dd_add(_dd_mul(z1s[0], z2s[0]), _dd_mul(z1s[1], z2s[1]))
+    im_h, im_l = _dd_sub(_dd_mul(z1s[1], z2s[0]), _dd_mul(z1s[0], z2s[1]))
     return (
         _dd_div_scalar((float(re_h), float(re_l)), den),
         _dd_div_scalar((float(im_h), float(im_l)), den),
@@ -570,8 +585,12 @@ def _build_axial_polys_f64(
     if max_m == 0 or nz <= 1:
         return q_z
     bz = az[: nz - 1, 1:]
-    for m in range(1, max_m + 1):
-        q_z[1:, m] = np.linalg.solve(bz, -q_z[: nz - 1, m - 1])
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for m in range(1, max_m + 1):
+            q_z[1:, m] = np.linalg.solve(bz, -q_z[: nz - 1, m - 1])
+            if not np.all(np.isfinite(q_z[:, m])):
+                q_z[:, m:] = np.nan
+                break
     return q_z
 
 
@@ -595,12 +614,17 @@ def _build_axial_polys_dd_real(
     )
     bz_h = az_h[: nz - 1, 1:]
     bz_l = az_l[: nz - 1, 1:]
-    for m in range(1, max_m + 1):
-        sh, sl = _dd_solve_upper_tri_real(
-            bz_h, bz_l, -q_h[: nz - 1, m - 1], -q_l[: nz - 1, m - 1]
-        )
-        q_h[1:, m] = sh
-        q_l[1:, m] = sl
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for m in range(1, max_m + 1):
+            sh, sl = _dd_solve_upper_tri_real(
+                bz_h, bz_l, -q_h[: nz - 1, m - 1], -q_l[: nz - 1, m - 1]
+            )
+            q_h[1:, m] = sh
+            q_l[1:, m] = sl
+            if not (np.all(np.isfinite(sh)) and np.all(np.isfinite(sl))):
+                q_h[:, m:] = np.nan
+                q_l[:, m:] = np.nan
+                break
     q_h.setflags(write=False)
     q_l.setflags(write=False)
     return q_h, q_l
@@ -629,21 +653,33 @@ def _build_axial_polys_dd_complex(
     az_ih, az_il = _dd_mul((2.0 * alpha_c.imag, 0.0), (d1_h, d1_l))
     bz_rh, bz_rl = az_rh[: nz - 1, 1:], az_rl[: nz - 1, 1:]
     bz_ih, bz_il = az_ih[: nz - 1, 1:], az_il[: nz - 1, 1:]
-    for m in range(1, max_m + 1):
-        srh, srl, sih, sil = _cdd_solve_upper_tri(
-            bz_rh,
-            bz_rl,
-            bz_ih,
-            bz_il,
-            -q_rh[: nz - 1, m - 1],
-            -q_rl[: nz - 1, m - 1],
-            -q_ih[: nz - 1, m - 1],
-            -q_il[: nz - 1, m - 1],
-        )
-        q_rh[1:, m] = srh
-        q_rl[1:, m] = srl
-        q_ih[1:, m] = sih
-        q_il[1:, m] = sil
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for m in range(1, max_m + 1):
+            srh, srl, sih, sil = _cdd_solve_upper_tri(
+                bz_rh,
+                bz_rl,
+                bz_ih,
+                bz_il,
+                -q_rh[: nz - 1, m - 1],
+                -q_rl[: nz - 1, m - 1],
+                -q_ih[: nz - 1, m - 1],
+                -q_il[: nz - 1, m - 1],
+            )
+            q_rh[1:, m] = srh
+            q_rl[1:, m] = srl
+            q_ih[1:, m] = sih
+            q_il[1:, m] = sil
+            if not (
+                np.all(np.isfinite(srh))
+                and np.all(np.isfinite(srl))
+                and np.all(np.isfinite(sih))
+                and np.all(np.isfinite(sil))
+            ):
+                q_rh[:, m:] = np.nan
+                q_rl[:, m:] = np.nan
+                q_ih[:, m:] = np.nan
+                q_il[:, m:] = np.nan
+                break
     for arr in (q_rh, q_rl, q_ih, q_il):
         arr.setflags(write=False)
     return q_rh, q_rl, q_ih, q_il
@@ -829,26 +865,27 @@ def _solve_2d_parity_block(
     # Fast float64/complex128 closed-form Dennis et al. reverse-Bessel QR path:
     # accept ONLY if well-conditioned (cond_r <= 1e2) and residual < 1e-13,
     # guaranteeing >= 14 digits of span accuracy with zero rank loss.
-    v_tensor = np.zeros((m_blk, nz, m_blk), dtype=dtype)
-    dp_pow = np.eye(m_blk, dtype=np.float64)
-    for m in range(max_m + 1):
-        if not np.any(dp_pow):
-            break
-        v_tensor += dp_pow[:, None, :] * q_z_f64[None, :, m][:, :, None]
-        if m < max_m:
-            dp_pow = dp @ dp_pow
-    v_mat = v_tensor.reshape(m_blk * nz, m_blk)
-    if np.all(np.isfinite(v_mat)):
-        col_max = np.max(np.abs(v_mat), axis=0)
-        v_scaled = v_mat / np.where(col_max > 0.0, col_max, 1.0)[None, :]
-        q_blk, r_mat = np.linalg.qr(v_scaled, mode="reduced")
-        s_r = np.linalg.svd(r_mat, compute_uv=False)
-        cond_r = float(s_r[0] / max(float(s_r[-1]), 1e-300))
-        res_sq, norm_l_sq = _block_residual_sq_2d(dp, az, q_blk)
-        if cond_r <= _FAST_COND_LIMIT and (
-            norm_l_sq == 0.0 or res_sq <= (_FAST_RES_TOL**2) * norm_l_sq
-        ):
-            return np.ascontiguousarray(q_blk), res_sq, norm_l_sq
+    if np.all(np.isfinite(q_z_f64)):
+        v_tensor = np.zeros((m_blk, nz, m_blk), dtype=dtype)
+        dp_pow = np.eye(m_blk, dtype=np.float64)
+        for m in range(max_m + 1):
+            if not np.any(dp_pow):
+                break
+            v_tensor += dp_pow[:, None, :] * q_z_f64[None, :, m][:, :, None]
+            if m < max_m:
+                dp_pow = dp @ dp_pow
+        v_mat = v_tensor.reshape(m_blk * nz, m_blk)
+        if np.all(np.isfinite(v_mat)):
+            col_max = np.max(np.abs(v_mat), axis=0)
+            v_scaled = v_mat / np.where(col_max > 0.0, col_max, 1.0)[None, :]
+            q_blk, r_mat = np.linalg.qr(v_scaled, mode="reduced")
+            s_r = np.linalg.svd(r_mat, compute_uv=False)
+            cond_r = float(s_r[0] / max(float(s_r[-1]), 1e-300))
+            res_sq, norm_l_sq = _block_residual_sq_2d(dp, az, q_blk)
+            if cond_r <= _FAST_COND_LIMIT and (
+                norm_l_sq == 0.0 or res_sq <= (_FAST_RES_TOL**2) * norm_l_sq
+            ):
+                return np.ascontiguousarray(q_blk), res_sq, norm_l_sq
 
     # Extended-precision (106-bit double-double) closed-form path:
     # For very small |alpha|, use the dual (-A_z)^j x-integration closed form
@@ -956,30 +993,31 @@ def _solve_3d_parity_block(
     m_blk = len(sel)
 
     # Fast float64/complex128 closed-form Dennis et al. reverse-Bessel QR path:
-    v_tensor = np.zeros((n_trans, nz, m_blk), dtype=dtype)
-    pow_f = np.eye(n_trans, dtype=np.float64)[:, sel]
-    for m in range(max_m + 1):
-        if not np.any(pow_f):
-            break
-        v_tensor += pow_f[:, None, :] * q_z_f64[None, :, m][:, :, None]
-        if m < max_m:
-            p3 = pow_f.reshape(mx, my, m_blk)
-            p3_next = np.einsum("ia,ajs->ijs", dx2_blk, p3) + np.einsum(
-                "jb,ibs->ijs", dy2_blk, p3
-            )
-            pow_f = p3_next.reshape(n_trans, m_blk)
-    v_mat = v_tensor.reshape(n_trans * nz, m_blk)
-    if np.all(np.isfinite(v_mat)):
-        col_max = np.max(np.abs(v_mat), axis=0)
-        v_scaled = v_mat / np.where(col_max > 0.0, col_max, 1.0)[None, :]
-        q_blk, r_mat = np.linalg.qr(v_scaled, mode="reduced")
-        s_r = np.linalg.svd(r_mat, compute_uv=False)
-        cond_r = float(s_r[0] / max(float(s_r[-1]), 1e-300))
-        res_sq, norm_l_sq = _block_residual_sq_3d(dx2_blk, dy2_blk, az, q_blk)
-        if cond_r <= _FAST_COND_LIMIT and (
-            norm_l_sq == 0.0 or res_sq <= (_FAST_RES_TOL**2) * norm_l_sq
-        ):
-            return np.ascontiguousarray(q_blk), res_sq, norm_l_sq
+    if np.all(np.isfinite(q_z_f64)):
+        v_tensor = np.zeros((n_trans, nz, m_blk), dtype=dtype)
+        pow_f = np.eye(n_trans, dtype=np.float64)[:, sel]
+        for m in range(max_m + 1):
+            if not np.any(pow_f):
+                break
+            v_tensor += pow_f[:, None, :] * q_z_f64[None, :, m][:, :, None]
+            if m < max_m:
+                p3 = pow_f.reshape(mx, my, m_blk)
+                p3_next = np.einsum("ia,ajs->ijs", dx2_blk, p3) + np.einsum(
+                    "jb,ibs->ijs", dy2_blk, p3
+                )
+                pow_f = p3_next.reshape(n_trans, m_blk)
+        v_mat = v_tensor.reshape(n_trans * nz, m_blk)
+        if np.all(np.isfinite(v_mat)):
+            col_max = np.max(np.abs(v_mat), axis=0)
+            v_scaled = v_mat / np.where(col_max > 0.0, col_max, 1.0)[None, :]
+            q_blk, r_mat = np.linalg.qr(v_scaled, mode="reduced")
+            s_r = np.linalg.svd(r_mat, compute_uv=False)
+            cond_r = float(s_r[0] / max(float(s_r[-1]), 1e-300))
+            res_sq, norm_l_sq = _block_residual_sq_3d(dx2_blk, dy2_blk, az, q_blk)
+            if cond_r <= _FAST_COND_LIMIT and (
+                norm_l_sq == 0.0 or res_sq <= (_FAST_RES_TOL**2) * norm_l_sq
+            ):
+                return np.ascontiguousarray(q_blk), res_sq, norm_l_sq
 
     # Extended-precision (106-bit double-double) closed-form Dennis et al. path:
     dx2_h, dx2_l = dx2_dd
@@ -988,6 +1026,12 @@ def _solve_3d_parity_block(
     pow_l = np.zeros((n_trans, m_blk), dtype=np.float64)
     if is_real:
         qz_h, qz_l = _build_axial_polys_dd_real(nz, max_m, alpha_c.real)
+        if not (np.all(np.isfinite(qz_h)) and np.all(np.isfinite(qz_l))):
+            raise ValueError(
+                f"Shifted-PDE basis construction exceeded 106-bit conditioning "
+                f"(dim=3, alpha={alpha_c!r}); use build_isotropic_pde_basis "
+                f"at very small |alpha| or lower order."
+            )
         v_h = np.zeros((n_trans, nz, m_blk), dtype=np.float64)
         v_l = np.zeros((n_trans, nz, m_blk), dtype=np.float64)
         for m in range(max_m + 1):
@@ -1024,6 +1068,17 @@ def _solve_3d_parity_block(
         qz_rh, qz_rl, qz_ih, qz_il = _build_axial_polys_dd_complex(
             nz, max_m, alpha_c
         )
+        if not (
+            np.all(np.isfinite(qz_rh))
+            and np.all(np.isfinite(qz_rl))
+            and np.all(np.isfinite(qz_ih))
+            and np.all(np.isfinite(qz_il))
+        ):
+            raise ValueError(
+                f"Shifted-PDE basis construction exceeded 106-bit conditioning "
+                f"(dim=3, alpha={alpha_c!r}); use build_isotropic_pde_basis "
+                f"at very small |alpha| or lower order."
+            )
         v_rh = np.zeros((n_trans, nz, m_blk), dtype=np.float64)
         v_rl = np.zeros((n_trans, nz, m_blk), dtype=np.float64)
         v_ih = np.zeros((n_trans, nz, m_blk), dtype=np.float64)

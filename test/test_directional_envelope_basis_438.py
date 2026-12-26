@@ -616,3 +616,28 @@ def test_extreme_degenerate_3d_refuses_silent_rank_loss() -> None:
     """Verify extreme unphysical 3D (|alpha| -> 0, high p) raises ValueError."""
     with pytest.raises(ValueError, match="106-bit conditioning"):
         build_shifted_pde_basis(3, 14, 1e-6j)
+    # Tiny shift whose squared magnitude would underflow float64 must still
+    # raise ValueError rather than ZeroDivisionError.
+    with pytest.raises(ValueError, match="106-bit conditioning"):
+        build_shifted_pde_basis(3, 2, 1e-200j)
+
+
+def test_config_preserves_positional_backend_slot() -> None:
+    """Verify 13th positional arg of ParabolicDirectionalFMMConfig is backend."""
+    cfg = ParabolicDirectionalFMMConfig(
+        2,
+        "helmholtz",
+        8.0,
+        3,
+        1.0,
+        None,
+        6,
+        None,
+        math.pi,
+        1.0 / math.pi,
+        0,
+        None,
+        "numpy",
+    )
+    assert cfg.backend == "numpy"
+    assert cfg.total_degree is False

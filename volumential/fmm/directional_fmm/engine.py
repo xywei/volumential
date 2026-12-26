@@ -78,11 +78,11 @@ class ParabolicDirectionalFMMConfig:
         added to :math:`\\ell_{\\mathrm{hf}}`.
     :ivar m2l_svd_tol: Optional relative SVD tolerance for canonical M2L
         compression (``None`` disables SVD compression).
+    :ivar backend: Execution backend: ``"loopty-c"`` (AVX-512 OpenMP Native-C)
+        or ``"numpy"`` (reference host NumPy).
     :ivar total_degree: If ``True``, use total-degree :math:`\\le p` directional
         shifted-PDE bases (``(p + 1) * (p + 2) // 2`` modes in 3D, ``p + 1`` in
         2D) instead of tensor-degree bases.
-    :ivar backend: Execution backend: ``"loopty-c"`` (AVX-512 OpenMP Native-C)
-        or ``"numpy"`` (reference host NumPy).
     """
 
     dim: int
@@ -97,8 +97,8 @@ class ParabolicDirectionalFMMConfig:
     c_par: float = 1.0 / math.pi
     cone_refinement_shift: int = 0
     m2l_svd_tol: float | None = None
-    total_degree: bool = False
     backend: DirectionalBackend = "loopty-c"
+    total_degree: bool = False
 
 
 @dataclass(frozen=True)
