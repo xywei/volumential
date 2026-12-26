@@ -43,8 +43,10 @@ from volumential.fmm.driver import (
     TreeIndependentDataForWranglerInterface,
 )
 from volumential.fmm.list4 import (
+    _lists_cache_key,
     apply_geometry_groups,
     build_geometry_groups,
+    build_list4_upsampled_sources,
 )
 from volumential.kernels.symmetry import (
     _derive_source_kernels_from_target_kernels,
@@ -377,6 +379,8 @@ class FPNDSumpyExpansionWrangler(
         preprocessed_mpole_dtype=None,
         list4_upsampling=None,
         list4_precompute="auto",
+        close_quadrature_order=None,
+        p2m_quadrature_order=None,
         pde_conforming="auto",
         m2l_max_work_bytes=None,
     ):
@@ -421,8 +425,16 @@ class FPNDSumpyExpansionWrangler(
 
         self.quad_order = quad_order
         self.potential_kind = potential_kind
+        self.close_quadrature_order = self._normalize_optional_quad_order(
+            close_quadrature_order, quad_order, "close_quadrature_order"
+        )
+        self.p2m_quadrature_order = self._normalize_optional_quad_order(
+            p2m_quadrature_order, quad_order, "p2m_quadrature_order"
+        )
         self._list4_upsampled_device = None
         self._list4_geometry_cache = None
+        self._source_upsampled_device_cache: dict[Any, Any] = {}
+        self._no_exclude_target_to_source_dev: Any = None
         self._kernel_repr_cache: dict[Any, str] = {}
         self._host_level_starts_cache: dict[str, tuple[Any, np.ndarray]] = {}
         self._m2l_level_plan_cache: Any = None
@@ -607,6 +619,8 @@ class FPNDSumpyExpansionWrangler(
             "preprocessed_mpole_dtype",
             "list4_upsampling",
             "list4_precompute",
+            "close_quadrature_order",
+            "p2m_quadrature_order",
             "m2l_max_work_bytes",
         ):
             val = getattr(self, attr, None)
@@ -828,6 +842,109 @@ class FPNDSumpyExpansionWrangler(
         timing_start = self._start_stage_timing()
         return method(self, self._actx, *args), self._stage_timing(timing_start)
 
+    @staticmethod
+    def _normalize_optional_quad_order(
+        order: Any, quad_order: int, name: str
+    ) -> int | None:
+        if order is None:
+            return None
+        if isinstance(order, bool) or not isinstance(order, (int, np.integer)):
+            raise TypeError(
+                f"{name} must be an integer >= quad_order ({quad_order}), "
+                f"got {order!r}"
+            )
+        val = int(order)
+        if val < int(quad_order):
+            raise ValueError(
+                f"{name} must be >= quad_order ({quad_order}), got {val}"
+            )
+        return val
+
+    def _get_upsampled_source_device_payload(
+        self, lists: BoxIndexArray, fine_q_order: int | None
+    ):
+        """Build and cache device-resident upsampled sources for *lists*."""
+        if (
+            fine_q_order is None
+            or fine_q_order <= self.quad_order
+            or int(lists.size) == 0
+        ):
+            return None
+        reason = self._list4_upsampling_unsupported_reason()
+        if reason is not None:
+            logger.info(
+                "Source box upsampling (order=%d) skipped: %s",
+                fine_q_order,
+                reason,
+            )
+            return None
+        key = (_lists_cache_key(lists), int(fine_q_order))
+        cached = self._source_upsampled_device_cache.get(key)
+        if cached is not None:
+            return cached
+
+        def gather_coordinates(sources, indices):
+            gather_dev = cl.array.to_device(self.queue, indices.reshape(-1))
+            return np.stack(
+                [
+                    axis.with_queue(self.queue)[gather_dev]
+                    .get()
+                    .reshape(indices.shape)
+                    for axis in sources
+                ]
+            )
+
+        tree = self.tree
+        upsampled, build_reason = build_list4_upsampled_sources(
+            lists=to_host(self.queue, lists),
+            sources=tree.sources,
+            gather_coordinates=gather_coordinates,
+            box_centers=to_host(self.queue, tree.box_centers),
+            box_levels=to_host(self.queue, tree.box_levels),
+            root_extent=tree.root_extent,
+            box_source_starts=to_host(self.queue, tree.box_source_starts),
+            box_source_counts_nonchild=to_host(
+                self.queue, tree.box_source_counts_nonchild
+            ),
+            q_order=self.quad_order,
+            fine_q_order=int(fine_q_order),
+            compute_fine_sources=True,
+        )
+        if upsampled is None or len(upsampled.source_boxes) == 0:
+            if upsampled is None:
+                logger.warning(
+                    "Source box upsampling (order=%d) fell back to coarse "
+                    "quadrature: %s",
+                    fine_q_order,
+                    build_reason,
+                )
+            return None
+
+        queue = self.queue
+        payload = (
+            upsampled,
+            cl.array.to_device(queue, upsampled.gather),
+            cl.array.to_device(queue, upsampled.matrix),
+            {
+                "sources": obj_array_1d(
+                    [
+                        cl.array.to_device(queue, upsampled.sources[i])
+                        for i in range(upsampled.sources.shape[0])
+                    ]
+                ),
+                "box_source_starts": cl.array.to_device(
+                    queue, upsampled.box_source_starts
+                ),
+                "box_source_counts_nonchild": cl.array.to_device(
+                    queue, upsampled.box_source_counts_nonchild
+                ),
+            },
+        )
+        if len(self._source_upsampled_device_cache) >= 8:
+            self._source_upsampled_device_cache.clear()
+        self._source_upsampled_device_cache[key] = payload
+        return payload
+
     # --- Upward pass ---
 
     def _form_multipoles_sumpy_cached(
@@ -843,7 +960,22 @@ class FPNDSumpyExpansionWrangler(
             "p2m_level_starts", level_start_source_box_nrs
         )
         kwargs = dict(self.extra_kwargs)
-        kwargs.update(self.box_source_list_kwargs())
+        p2m_strengths = src_weights
+        upsampled_payload = self._get_upsampled_source_device_payload(
+            source_boxes, self.p2m_quadrature_order
+        )
+        if upsampled_payload is not None:
+            upsampled, gather, matrix, source_kwargs = upsampled_payload
+            upsampled_weights = [
+                upsampled.upsample_device(actx, weights, gather, matrix)
+                for weights in src_weights
+            ]
+            if isinstance(src_weights, np.ndarray):
+                upsampled_weights = obj_array_1d(upsampled_weights)
+            p2m_strengths = upsampled_weights
+            kwargs.update(source_kwargs)
+        else:
+            kwargs.update(self.box_source_list_kwargs())
         for lev in range(self.tree.nlevels):
             start = int(level_starts[lev])
             stop = int(level_starts[lev + 1])
@@ -857,7 +989,7 @@ class FPNDSumpyExpansionWrangler(
                 actx,
                 source_boxes=source_boxes[start:stop],
                 centers=self.tree.box_centers,
-                strengths=src_weights,
+                strengths=p2m_strengths,
                 tgt_expansions=mpoles_view,
                 tgt_base_ibox=level_start_ibox,
                 rscale=self.level_to_rscale(lev),
@@ -876,6 +1008,10 @@ class FPNDSumpyExpansionWrangler(
         if (
             self._pde_conforming_active()
             and self._pde_conforming_engine is not None
+            and (
+                self.p2m_quadrature_order is None
+                or self.p2m_quadrature_order <= self.quad_order
+            )
             and level_start_source_box_nrs
             is self.traversal.level_start_source_box_nrs
             and source_boxes is self.traversal.source_boxes
@@ -1820,28 +1956,56 @@ class FPNDSumpyExpansionWrangler(
         source_box_lists: BoxIndexArray,
         src_weights: FMMArray,
     ) -> StageResult:
-        """Evaluate near-field interactions directly via P2P, bypassing tables."""
+        """Evaluate close-list interactions directly via P2P (with optional upsampling)."""
         timing_start = self._start_stage_timing()
         pot = self.output_zeros(self._actx)
+        if int(source_box_lists.size) == 0:
+            return pot, self._stage_timing(timing_start)
+
         kwargs = {
             **self.extra_kwargs,
             **self.self_extra_kwargs,
-            **self.box_source_list_kwargs(),
             **self.box_target_list_kwargs(),
         }
-        if isinstance(kwargs.get("target_to_source"), np.ndarray):
-            kwargs["target_to_source"] = cl.array.to_device(
-                self.queue, kwargs["target_to_source"]
-            )
+        p2p_strengths = src_weights
+        max_nsources = self.max_nsources_in_one_box
+
+        upsampled_payload = self._get_upsampled_source_device_payload(
+            source_box_lists, self.close_quadrature_order
+        )
+        if upsampled_payload is not None:
+            upsampled, gather, matrix, source_kwargs = upsampled_payload
+            upsampled_weights = [
+                upsampled.upsample_device(self._actx, weights, gather, matrix)
+                for weights in src_weights
+            ]
+            if isinstance(src_weights, np.ndarray):
+                upsampled_weights = obj_array_1d(upsampled_weights)
+            p2p_strengths = upsampled_weights
+            kwargs.update(source_kwargs)
+            max_nsources = int(self.close_quadrature_order) ** self.tree.dimensions
+            if self.tree_indep.exclude_self:
+                if self._no_exclude_target_to_source_dev is None:
+                    self._no_exclude_target_to_source_dev = cl.array.to_device(
+                        self.queue,
+                        np.full(self.tree.ntargets, -1, dtype=np.int32),
+                    )
+                kwargs["target_to_source"] = self._no_exclude_target_to_source_dev
+        else:
+            kwargs.update(self.box_source_list_kwargs())
+            if isinstance(kwargs.get("target_to_source"), np.ndarray):
+                kwargs["target_to_source"] = cl.array.to_device(
+                    self.queue, kwargs["target_to_source"]
+                )
 
         pot_res = self.tree_indep.p2p()(
             self._actx,
             target_boxes=target_boxes,
             source_box_starts=source_box_starts,
             source_box_lists=source_box_lists,
-            strength=src_weights,
+            strength=p2p_strengths,
             result=pot,
-            max_nsources_in_one_box=self.max_nsources_in_one_box,
+            max_nsources_in_one_box=max_nsources,
             max_ntargets_in_one_box=self.max_ntargets_in_one_box,
             **kwargs,
         )
