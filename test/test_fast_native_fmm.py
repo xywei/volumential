@@ -14,6 +14,7 @@ Tests both end-to-end pure-host (zero PyOpenCL, zero ``boxtree``) modes:
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -97,7 +98,7 @@ def test_direct_sum_3d_matches_numpy_reference() -> None:
     [
         ("laplace", 0.0, 1e-6, 3, 1e-6),
         ("laplace", 0.0, 1e-9, 3, 1e-9),
-        ("laplace", 0.0, 1e-12, 2, 1e-11),
+        ("laplace", 0.0, 1e-12, 2, 1e-12),
         ("yukawa", 2.0, 1e-6, 3, 1e-6),
         ("yukawa", 2.0, 1e-9, 3, 1e-9),
     ],
@@ -289,3 +290,105 @@ def test_fast_native_fmm_input_validation() -> None:
         direct_sum_3d(pts, q, normalization="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="domain"):
         FastNativeVolumeFMM(level=2, quad_order=4, domain=(1.0, -1.0))
+    with pytest.raises(ValueError, match="points_layout"):
+        direct_sum_3d(pts, q, points_layout="invalid")  # type: ignore[arg-type]
+
+
+def test_fast_native_point_fmm_subnormal_yukawa_and_extreme_scales() -> None:
+    """Verify subnormal Yukawa exp(-710) and FP32 auto-precision scaling at 1e40."""
+    # 1. Subnormal Yukawa near-field preservation (x = -710 < -708)
+    pts_sub = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    q_sub = np.full(5, 1.0e308, dtype=np.float64)
+    u_dir = direct_sum_3d(
+        pts_sub, q_sub, kernel="yukawa", kappa=710.0, normalization="raw"
+    )
+    solver_sub = FastNativePointFMM(
+        pts_sub,
+        kernel="yukawa",
+        kappa=710.0,
+        normalization="raw",
+        level=0,
+    )
+    u_fmm = solver_sub.evaluate(q_sub)
+    assert np.all(u_fmm > 0.0)
+    assert _rel_linf(u_fmm, u_dir) < 1e-12
+
+    # 2. Extreme FP64 charge magnitudes with precision="auto" (FP32 far-field)
+    rng = np.random.default_rng(404)
+    pts_ext = rng.uniform(-1.0, 1.0, size=(3, 1200))
+    q_ext = rng.standard_normal(1200) * 1.0e40
+    u_ref = direct_sum_3d(pts_ext, q_ext, kernel="laplace", normalization="green")
+    solver_ext = FastNativePointFMM(
+        pts_ext, kernel="laplace", tol=1e-6, level=3, precision="auto"
+    )
+    u_ext = solver_ext.evaluate(q_ext)
+    assert np.all(np.isfinite(u_ext))
+    assert _rel_l2(u_ext, u_ref) < 2e-6
+
+    # 3. Extreme FP64 volume density magnitude with precision="auto"
+    vfmm = FastNativeVolumeFMM(level=2, quad_order=4, kernel="laplace", tol=1e-6)
+    f_grid, u_exact = _exact_gaussian_3d(
+        vfmm.grid_points(), "laplace", alpha=16.0
+    )
+    u_vol_ext = vfmm.solve(f_grid * 1.0e40)
+    assert np.all(np.isfinite(u_vol_ext))
+    assert _rel_linf(u_vol_ext, u_exact * 1.0e40) < 2e-2
+
+
+def test_fast_native_points_layout_3x3_disambiguation() -> None:
+    """Verify explicit points_layout disambiguates (3, 3) point arrays."""
+    pts = np.array(
+        [
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    q = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    u_nx3 = direct_sum_3d(pts, q, normalization="raw", points_layout="Nx3")
+    u_3xn = direct_sum_3d(pts, q, normalization="raw", points_layout="3xN")
+    u_3xn_from_t = direct_sum_3d(pts.T, q, normalization="raw", points_layout="Nx3")
+    assert _rel_linf(u_3xn, u_3xn_from_t) < 1e-14
+    assert not np.allclose(u_nx3, u_3xn)
+
+    fmm_3xn = FastNativePointFMM(
+        pts, normalization="raw", level=0, points_layout="3xN"
+    )
+    fmm_nx3 = FastNativePointFMM(
+        pts, normalization="raw", level=0, points_layout="Nx3"
+    )
+    assert _rel_linf(fmm_3xn.evaluate(q), u_3xn) < 1e-14
+    assert _rel_linf(fmm_nx3.evaluate(q), u_nx3) < 1e-14
+
+
+def test_fast_native_fmm_thread_safety() -> None:
+    """Verify concurrent evaluate/solve calls on shared solver instances."""
+    rng = np.random.default_rng(505)
+    pts = rng.uniform(-1.0, 1.0, size=(3, 800))
+    pfmm = FastNativePointFMM(pts, kernel="laplace", tol=1e-6, level=2)
+    qs = [rng.standard_normal(800) for _ in range(4)]
+    expected_p = [pfmm.evaluate(qi) for qi in qs]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        got_p = list(pool.map(pfmm.evaluate, qs))
+    for got, exp in zip(got_p, expected_p, strict=True):
+        assert _rel_linf(got, exp) < 1e-14
+
+    vfmm = FastNativeVolumeFMM(level=2, quad_order=4, kernel="laplace", tol=1e-6)
+    shape_v = (vfmm.nb, vfmm.nb, vfmm.nb, vfmm.n_q)
+    fs = [rng.standard_normal(shape_v) for _ in range(4)]
+    expected_v = [vfmm.solve(fi) for fi in fs]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        got_v = list(pool.map(vfmm.solve, fs))
+    for got, exp in zip(got_v, expected_v, strict=True):
+        assert _rel_linf(got, exp) < 1e-14

@@ -28,6 +28,7 @@ import ctypes
 import hashlib
 import math
 import os
+import platform
 import subprocess
 import tempfile
 import threading
@@ -87,6 +88,9 @@ FastKernelKind = Literal["laplace", "yukawa"]
 #: Supported kernel normalizations (``1/(4*pi*r)`` or raw ``1/r``).
 KernelNormalization = Literal["green", "raw"]
 
+#: Explicit layout selector for 3D point coordinate arrays.
+PointsLayout = Literal["auto", "3xN", "Nx3"]
+
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 _FOUR_PI: float = 4.0 * math.pi
 
@@ -143,21 +147,30 @@ static inline __m256d fast_inv_sqrt_pd(__m256d r2) {
 }
 
 /* Full 53-bit FP64 exp(x) for x <= 0 using Cody-Waite range reduction
- * and degree-13 Taylor polynomial on |f| <= ln(2)/2 (< 0.5 ULP). */
+ * and degree-13 Taylor polynomial on |f| <= ln(2)/2 (< 0.5 ULP).
+ * Preserves IEEE-754 subnormal values for x < -708 via scalar exp() fallback. */
 static inline __m256d fast_exp_nonpos_pd(__m256d x) {
     const __m256d min_x = _mm256_set1_pd(-708.0);
-    const __m256d active = _mm256_cmp_pd(x, min_x, _CMP_GE_OQ);
-    __m256d xc = _mm256_max_pd(x, min_x);
+    const __m256d in_normal = _mm256_cmp_pd(x, min_x, _CMP_GE_OQ);
+    if (_mm256_movemask_pd(in_normal) != 0xF) {
+        double lanes[4];
+        _mm256_storeu_pd(lanes, x);
+        lanes[0] = exp(lanes[0]);
+        lanes[1] = exp(lanes[1]);
+        lanes[2] = exp(lanes[2]);
+        lanes[3] = exp(lanes[3]);
+        return _mm256_loadu_pd(lanes);
+    }
 
     const __m256d inv_ln2 = _mm256_set1_pd(1.44269504088896340736);
     const __m256d ln2_hi = _mm256_set1_pd(6.93147180369123816490e-01);
     const __m256d ln2_lo = _mm256_set1_pd(1.90821492927058770002e-10);
 
     __m256d kd = _mm256_round_pd(
-        _mm256_mul_pd(xc, inv_ln2),
+        _mm256_mul_pd(x, inv_ln2),
         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC
     );
-    __m256d f = _mm256_fnmadd_pd(kd, ln2_hi, xc);
+    __m256d f = _mm256_fnmadd_pd(kd, ln2_hi, x);
     f = _mm256_fnmadd_pd(kd, ln2_lo, f);
 
     /* Horner evaluation of degree-13 Taylor polynomial for exp(f) */
@@ -184,7 +197,7 @@ static inline __m256d fast_exp_nonpos_pd(__m256d x) {
         52
     );
     __m256d pow2k = _mm256_castsi256_pd(exp_bits);
-    return _mm256_and_pd(_mm256_mul_pd(p, pow2k), active);
+    return _mm256_mul_pd(p, pow2k);
 }
 
 static inline double hsum256_pd(__m256d v) {
@@ -196,8 +209,9 @@ static inline double hsum256_pd(__m256d v) {
 }
 #endif
 
-/* O(N) uniform-grid counting sort into SoA box-ordered arrays. */
-void fast_octree_bin_and_reorder(
+/* O(N) uniform-grid counting sort into SoA box-ordered arrays.
+ * Returns 0 on success, -1 on host memory allocation failure. */
+int32_t fast_octree_bin_and_reorder(
     int64_t n,
     const double *restrict x_in,
     const double *restrict y_in,
@@ -230,7 +244,7 @@ void fast_octree_bin_and_reorder(
     }
 
     int32_t *counts = (int32_t *)calloc((size_t)n_cells, sizeof(int32_t));
-    if (!counts) return;
+    if (!counts) return -1;
 
     for (int64_t i = 0; i < n; ++i) {
         counts[cell_of_pt[i]]++;
@@ -259,6 +273,7 @@ void fast_octree_bin_and_reorder(
         y_soa[p] = y_in[src];
         z_soa[p] = z_in[src];
     }
+    return 0;
 }
 
 /* Pairwise interaction between two disjoint boxes A=[sa,ea) and B=[sb,eb)
@@ -1007,8 +1022,9 @@ static inline void eval_reduced_bessel_i_scalar(
 }
 
 /* Compiled C99 + OpenMP O(p^2) Schmidt solid-harmonic P2M directly on SoA arrays
- * (Laplace when kappa == 0.0, Yukawa when kappa > 0.0). Zero chunk packing! */
-void fast_p2m_schmidt_3d(
+ * (Laplace when kappa == 0.0, Yukawa when kappa > 0.0). Zero chunk packing!
+ * Returns 0 on success, -1 on host memory allocation failure. */
+int32_t fast_p2m_schmidt_3d(
     int32_t n_leaves,
     int32_t order,
     double inv_b,
@@ -1031,8 +1047,9 @@ void fast_p2m_schmidt_3d(
     const int32_t n_sh = (p + 1) * (p + 1);
     const double sqrt2 = 1.41421356237309504880;
     const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
+    int32_t oom = 0;
 
-    #pragma omp parallel for schedule(dynamic, 4)
+    #pragma omp parallel for schedule(dynamic, 4) reduction(|:oom)
     for (int32_t b = 0; b < n_leaves; ++b) {
         double *restrict mp = mp_out + (int64_t)b * (int64_t)n_sh;
         for (int32_t mu = 0; mu < n_sh; ++mu) mp[mu] = 0.0;
@@ -1044,7 +1061,10 @@ void fast_p2m_schmidt_3d(
         double *fn = (p + 1 <= 64)
             ? fn_buf
             : (double *)malloc((size_t)(p + 1) * sizeof(double));
-        if (!fn) continue;
+        if (!fn) {
+            oom = 1;
+            continue;
+        }
 
         for (int32_t i = s; i < e; ++i) {
             const double dx = x[i] - cbx;
@@ -1119,10 +1139,12 @@ void fast_p2m_schmidt_3d(
         }
         if (fn != fn_buf) free(fn);
     }
+    return oom ? -1 : 0;
 }
 
-/* Compiled C99 + OpenMP O(p^2) Schmidt solid-harmonic L2P directly on SoA arrays. */
-void fast_l2p_schmidt_3d(
+/* Compiled C99 + OpenMP O(p^2) Schmidt solid-harmonic L2P directly on SoA arrays.
+ * Returns 0 on success, -1 on host memory allocation failure. */
+int32_t fast_l2p_schmidt_3d(
     int32_t n_leaves,
     int32_t order,
     double inv_b,
@@ -1145,15 +1167,19 @@ void fast_l2p_schmidt_3d(
     const int32_t n_sh = (p + 1) * (p + 1);
     const double sqrt2 = 1.41421356237309504880;
     const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
+    int32_t oom = 0;
 
-    #pragma omp parallel for schedule(dynamic, 4)
+    #pragma omp parallel for schedule(dynamic, 4) reduction(|:oom)
     for (int32_t b = 0; b < n_leaves; ++b) {
         const double *restrict loc_raw = loc_in + (int64_t)b * (int64_t)n_sh;
         double loc_buf[1600];
         double *loc = (n_sh <= 1600)
             ? loc_buf
             : (double *)malloc((size_t)n_sh * sizeof(double));
-        if (!loc) continue;
+        if (!loc) {
+            oom = 1;
+            continue;
+        }
         /* Pre-fold Schmidt sqrt(2) weight once per box! */
         for (int32_t n = 0; n <= p; ++n) {
             int32_t base = n * n;
@@ -1172,6 +1198,7 @@ void fast_l2p_schmidt_3d(
             : (double *)malloc((size_t)(p + 1) * sizeof(double));
         if (!fn) {
             if (loc != loc_buf) free(loc);
+            oom = 1;
             continue;
         }
 
@@ -1246,11 +1273,33 @@ void fast_l2p_schmidt_3d(
         if (fn != fn_buf) free(fn);
         if (loc != loc_buf) free(loc);
     }
+    return oom ? -1 : 0;
 }
 """
 
 _LIB_LOCK = threading.Lock()
 _COMPILED_LIB_HOLDER: list[ctypes.CDLL | None] = [None]
+
+
+def _cpu_isa_cache_tag() -> str:
+    """Return a neutral CPU ISA fingerprint for ``-march=native`` cache keys."""
+    arch = platform.machine() or "unknown"
+    isa_tokens: list[str] = []
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                lower = line.lower()
+                if lower.startswith(("flags", "features")):
+                    _, _, rhs = line.partition(":")
+                    isa_tokens = sorted(set(rhs.strip().split()))
+                    break
+    except OSError:
+        isa_tokens = []
+    if not isa_tokens:
+        proc = platform.processor().strip()
+        if proc:
+            isa_tokens = [proc]
+    return f"{arch}:{' '.join(isa_tokens)}"
 
 
 def _get_fast_native_clib() -> ctypes.CDLL:
@@ -1282,7 +1331,11 @@ def _get_fast_native_clib() -> ctypes.CDLL:
         if caps.supports_openmp:
             flags.append("-fopenmp")
 
-        key_src = f"{caps.compiler}|{caps.version_tag}|{' '.join(flags)}|{_C_SOURCE}"
+        arch_tag = _cpu_isa_cache_tag() if caps.supports_march_native else "generic"
+        key_src = (
+            f"{caps.compiler}|{caps.version_tag}|{arch_tag}|"
+            f"{' '.join(flags)}|{_C_SOURCE}"
+        )
         digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:20]
         cache_root = native_c_cache_dir() / "fast_native_fmm"
         cache_root.mkdir(parents=True, exist_ok=True)
@@ -1338,7 +1391,7 @@ def _get_fast_native_clib() -> ctypes.CDLL:
             c_dp,
             c_dp,
         ]
-        lib.fast_octree_bin_and_reorder.restype = None
+        lib.fast_octree_bin_and_reorder.restype = ctypes.c_int32
 
         lib.fast_p2p_list1_laplace.argtypes = [
             ctypes.c_int64,
@@ -1454,7 +1507,7 @@ def _get_fast_native_clib() -> ctypes.CDLL:
             c_dp,
             c_dp,
         ]
-        lib.fast_p2m_schmidt_3d.restype = None
+        lib.fast_p2m_schmidt_3d.restype = ctypes.c_int32
 
         lib.fast_l2p_schmidt_3d.argtypes = [
             ctypes.c_int32,
@@ -1475,7 +1528,7 @@ def _get_fast_native_clib() -> ctypes.CDLL:
             c_dp,
             c_dp,
         ]
-        lib.fast_l2p_schmidt_3d.restype = None
+        lib.fast_l2p_schmidt_3d.restype = ctypes.c_int32
 
         _COMPILED_LIB_HOLDER[0] = lib
         return lib
@@ -2569,14 +2622,51 @@ def _validate_kernel_args(
 
 def _normalize_points_3d(
     sources: np.ndarray,
+    *,
+    points_layout: PointsLayout = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Accept ``(3, N)`` or ``(N, 3)`` points and return SoA ``(x, y, z, n)``."""
+    """Accept ``(3, N)`` or ``(N, 3)`` points and return SoA ``(x, y, z, n)``.
+
+    Parameters
+    ----------
+    sources:
+        2D array of 3D point coordinates.
+    points_layout:
+        ``"auto"`` (default: treats ``(3, N)`` with ``N != 3`` as coordinate-first
+        and ``(N, 3)`` including ``(3, 3)`` as point-first), ``"3xN"``
+        (coordinate-first), or ``"Nx3"`` (point-first).
+    """
+    layout = str(points_layout)
+    if layout not in ("auto", "3xN", "Nx3"):
+        raise ValueError(
+            f"unsupported points_layout={points_layout!r}; "
+            "expected 'auto', '3xN', or 'Nx3'"
+        )
     arr = np.asarray(sources, dtype=np.float64)
-    if arr.ndim != 2 or (arr.shape[0] != 3 and arr.shape[1] != 3):
+    if arr.ndim != 2:
         raise ValueError(
             f"sources must have shape (3, N) or (N, 3), got {arr.shape!r}"
         )
-    if arr.shape[0] == 3 and arr.shape[1] != 3:
+    if layout == "3xN":
+        if arr.shape[0] != 3:
+            raise ValueError(
+                f"points_layout='3xN' requires shape (3, N), got {arr.shape!r}"
+            )
+        use_3xn = True
+    elif layout == "Nx3":
+        if arr.shape[1] != 3:
+            raise ValueError(
+                f"points_layout='Nx3' requires shape (N, 3), got {arr.shape!r}"
+            )
+        use_3xn = False
+    else:
+        if arr.shape[0] != 3 and arr.shape[1] != 3:
+            raise ValueError(
+                f"sources must have shape (3, N) or (N, 3), got {arr.shape!r}"
+            )
+        use_3xn = arr.shape[0] == 3 and arr.shape[1] != 3
+
+    if use_3xn:
         x = np.ascontiguousarray(arr[0], dtype=np.float64)
         y = np.ascontiguousarray(arr[1], dtype=np.float64)
         z = np.ascontiguousarray(arr[2], dtype=np.float64)
@@ -2595,6 +2685,7 @@ def direct_sum_3d(
     kappa: float = 0.0,
     normalization: KernelNormalization = "green",
     target_indices: np.ndarray | None = None,
+    points_layout: PointsLayout = "auto",
 ) -> np.ndarray:
     """Evaluate exact :math:`O(N^2)` 3D Laplace or Yukawa point sums in C99/OpenMP.
 
@@ -2613,6 +2704,9 @@ def direct_sum_3d(
         or ``"raw"`` for :math:`1/r` / :math:`e^{-\\kappa r}/r`.
     target_indices:
         Optional 1D integer index subset at which to evaluate the exact sum.
+    points_layout:
+        Explicit coordinate layout (``"auto"``, ``"3xN"``, or ``"Nx3"``). Use
+        ``"3xN"`` or ``"Nx3"`` to disambiguate ``(3, 3)`` inputs.
 
     Returns
     -------
@@ -2620,7 +2714,7 @@ def direct_sum_3d(
         Potentials of shape ``(N,)`` (or ``(len(target_indices),)``).
     """
     knl, kap, _, scale = _validate_kernel_args(kernel, kappa, normalization)
-    sx, sy, sz, n = _normalize_points_3d(sources)
+    sx, sy, sz, n = _normalize_points_3d(sources, points_layout=points_layout)
     sq = np.ascontiguousarray(charges, dtype=np.float64)
     if sq.ndim != 1 or sq.size != n:
         raise ValueError(f"charges must have shape ({n},), got {sq.shape!r}")
@@ -2677,6 +2771,7 @@ class FastNativePointFMMConfig:
     precision_policy: PrecisionPolicy | None = None
     use_merge_shift: bool = True
     m2m_mode: str = "auto"
+    points_layout: PointsLayout = "auto"
 
 
 @dataclass(frozen=True)
@@ -2721,9 +2816,9 @@ def _select_point_fmm_order(tol: float, *, kappa_b: float = 0.0) -> int:
     tol_f = float(tol)
     if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
         raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")
-    base_p = math.ceil(math.log(0.5 * tol_f) / math.log(0.355))
+    base_p = math.ceil(math.log(1.3 * tol_f) / math.log(0.405))
     extra = math.ceil(0.35 * max(0.0, float(kappa_b)))
-    return max(4, min(30, base_p + extra))
+    return max(4, min(34, base_p + extra))
 
 
 def _select_point_fmm_level(
@@ -2743,9 +2838,9 @@ def _select_point_fmm_level(
         # Balance O(N * s) AVX2 Newton-3rd-law P2P vs O(N/s * p^3) ExpM2L.
         eff_p = _select_point_fmm_order(float(tol)) if order is None else int(order)
         if kernel == "yukawa":
-            target_leaf = max(48, min(200, round(0.75 * eff_p * eff_p)))
+            target_leaf = max(48, min(180, round(0.55 * eff_p * eff_p)))
         else:
-            target_leaf = max(56, min(260, round(0.90 * eff_p * eff_p)))
+            target_leaf = max(56, min(220, round(0.65 * eff_p * eff_p)))
     est_boxes = max(1.0, float(n_points) / float(target_leaf))
     lev = round(math.log2(est_boxes) / 3.0)
     return max(2, min(6, lev))
@@ -2779,6 +2874,7 @@ class FastNativePointFMM:
         precision: str | None = None,
         use_merge_shift: bool | None = None,
         m2m_mode: str | None = None,
+        points_layout: PointsLayout | None = None,
     ) -> None:
         """Build the SoA octree and pure-host native-C ExpM2L far-field plan."""
         base = FastNativePointFMMConfig() if config is None else config
@@ -2792,6 +2888,7 @@ class FastNativePointFMM:
         eff_prec = base.precision if precision is None else precision
         eff_ms = base.use_merge_shift if use_merge_shift is None else use_merge_shift
         eff_m2m = base.m2m_mode if m2m_mode is None else m2m_mode
+        eff_layout = base.points_layout if points_layout is None else points_layout
 
         knl, kap, norm, scale = _validate_kernel_args(
             eff_kernel, eff_kappa, eff_norm
@@ -2808,15 +2905,19 @@ class FastNativePointFMM:
             precision_policy=base.precision_policy,
             use_merge_shift=bool(eff_ms),
             m2m_mode=eff_m2m,
+            points_layout=eff_layout,
         )
         self.kernel: FastKernelKind = knl
         self.kappa: float = kap
         self.normalization: KernelNormalization = norm
         self._near_scale: float = scale
         self._far_scale: float = 1.0 if norm == "green" else _FOUR_PI
+        self._eval_lock = threading.Lock()
 
         t0 = time.perf_counter()
-        x_in, y_in, z_in, n = _normalize_points_3d(sources)
+        x_in, y_in, z_in, n = _normalize_points_3d(
+            sources, points_layout=eff_layout
+        )
         self.n_points: int = n
         self._lib = _get_fast_native_clib()
         self.last_timing: FastNativePointFMMTiming | None = None
@@ -2875,24 +2976,30 @@ class FastNativePointFMM:
         self._y_soa = np.empty(n, dtype=np.float64)
         self._z_soa = np.empty(n, dtype=np.float64)
 
-        self._lib.fast_octree_bin_and_reorder(
-            n,
-            _dp(x_in),
-            _dp(y_in),
-            _dp(z_in),
-            ox,
-            oy,
-            oz,
-            float(nb) / extent,
-            nb,
-            _i32p(cell_of_pt),
-            _i32p(cell_starts),
-            _i32p(self._perm),
-            _i32p(self._inv_perm),
-            _dp(self._x_soa),
-            _dp(self._y_soa),
-            _dp(self._z_soa),
+        rc_bin = int(
+            self._lib.fast_octree_bin_and_reorder(
+                n,
+                _dp(x_in),
+                _dp(y_in),
+                _dp(z_in),
+                ox,
+                oy,
+                oz,
+                float(nb) / extent,
+                nb,
+                _i32p(cell_of_pt),
+                _i32p(cell_starts),
+                _i32p(self._perm),
+                _i32p(self._inv_perm),
+                _dp(self._x_soa),
+                _dp(self._y_soa),
+                _dp(self._z_soa),
+            )
         )
+        if rc_bin != 0:
+            raise MemoryError(
+                f"fast_octree_bin_and_reorder failed allocating {n_cells} counts"
+            )
 
         # Compact non-empty leaf boxes
         cell_counts = np.diff(cell_starts)
@@ -2987,134 +3094,186 @@ class FastNativePointFMM:
         if self.n_points == 0:
             return np.empty(0, dtype=np.float64)
 
-        t_total0 = time.perf_counter()
-        t_reorder0 = time.perf_counter()
-        q_soa = np.ascontiguousarray(q_in[self._perm], dtype=np.float64)
-        t_reorder = time.perf_counter() - t_reorder0
+        with self._eval_lock:
+            t_total0 = time.perf_counter()
+            t_reorder0 = time.perf_counter()
+            q_soa = np.ascontiguousarray(q_in[self._perm], dtype=np.float64)
+            t_reorder = time.perf_counter() - t_reorder0
 
-        u_near = np.zeros(self.n_points, dtype=np.float64)
-        t_near = 0.0
-        if include_near:
-            t0 = time.perf_counter()
-            if self.kernel == "laplace":
-                self._lib.fast_p2p_list1_laplace(
-                    self.n_points,
-                    self.n_leaves,
-                    self.nb,
-                    _i32p(self._cell_to_leaf),
-                    _i32p(self._leaf_starts),
-                    _i32p(self._leaf_ix),
-                    _i32p(self._leaf_iy),
-                    _i32p(self._leaf_iz),
-                    _dp(self._x_soa),
-                    _dp(self._y_soa),
-                    _dp(self._z_soa),
-                    _dp(q_soa),
-                    self._near_scale,
-                    _dp(u_near),
-                )
-            else:
-                self._lib.fast_p2p_list1_yukawa(
-                    self.n_points,
-                    self.n_leaves,
-                    self.nb,
-                    _i32p(self._cell_to_leaf),
-                    _i32p(self._leaf_starts),
-                    _i32p(self._leaf_ix),
-                    _i32p(self._leaf_iy),
-                    _i32p(self._leaf_iz),
-                    _dp(self._x_soa),
-                    _dp(self._y_soa),
-                    _dp(self._z_soa),
-                    _dp(q_soa),
-                    self.kappa,
-                    self._near_scale,
-                    _dp(u_near),
-                )
-            t_near = time.perf_counter() - t0
+            u_near = np.zeros(self.n_points, dtype=np.float64)
+            t_near = 0.0
+            if include_near:
+                t0 = time.perf_counter()
+                if self.kernel == "laplace":
+                    self._lib.fast_p2p_list1_laplace(
+                        self.n_points,
+                        self.n_leaves,
+                        self.nb,
+                        _i32p(self._cell_to_leaf),
+                        _i32p(self._leaf_starts),
+                        _i32p(self._leaf_ix),
+                        _i32p(self._leaf_iy),
+                        _i32p(self._leaf_iz),
+                        _dp(self._x_soa),
+                        _dp(self._y_soa),
+                        _dp(self._z_soa),
+                        _dp(q_soa),
+                        self._near_scale,
+                        _dp(u_near),
+                    )
+                else:
+                    self._lib.fast_p2p_list1_yukawa(
+                        self.n_points,
+                        self.n_leaves,
+                        self.nb,
+                        _i32p(self._cell_to_leaf),
+                        _i32p(self._leaf_starts),
+                        _i32p(self._leaf_ix),
+                        _i32p(self._leaf_iy),
+                        _i32p(self._leaf_iz),
+                        _dp(self._x_soa),
+                        _dp(self._y_soa),
+                        _dp(self._z_soa),
+                        _dp(q_soa),
+                        self.kappa,
+                        self._near_scale,
+                        _dp(u_near),
+                    )
+                t_near = time.perf_counter() - t0
 
-        t_p2m = t_m2m = t_m2l = t_l2l = t_l2p = 0.0
-        u_far: np.ndarray | None = None
-        if include_far and self._hierarchy is not None:
-            n_sh = (self.order + 1) ** 2
-            inv_b = 1.0 / self._box_extent
+            t_p2m = t_m2m = t_m2l = t_l2l = t_l2p = 0.0
+            u_far: np.ndarray | None = None
+            if include_far and self._hierarchy is not None:
+                n_sh = (self.order + 1) ** 2
+                inv_b = 1.0 / self._box_extent
+                w_dt = self._hierarchy.work_dtype
 
-            t0 = time.perf_counter()
-            leaf_mpoles_f64 = np.empty((self.n_leaves, n_sh), dtype=np.float64)
-            self._lib.fast_p2m_schmidt_3d(
-                self.n_leaves,
-                self.order,
-                inv_b,
-                self.kappa,
-                _i32p(self._leaf_starts),
-                _dp(self._leaf_cx),
-                _dp(self._leaf_cy),
-                _dp(self._leaf_cz),
-                _dp(self._x_soa),
-                _dp(self._y_soa),
-                _dp(self._z_soa),
-                _dp(q_soa),
-                _dp(self._a_nm),
-                _dp(self._b_nm),
-                _dp(self._sec_c),
-                _dp(self._sub_c),
-                _dp(leaf_mpoles_f64),
+                # Scale-normalize charges when using narrowed-exponent far-field
+                # (FP32/FP16) or extreme FP64 magnitudes to prevent overflow.
+                q_max = float(np.max(np.abs(q_soa)))
+                if not math.isfinite(q_max):
+                    raise ValueError("charges contain non-finite values")
+                if q_max == 0.0:
+                    u_far = np.zeros(self.n_points, dtype=np.float64)
+                else:
+                    need_q_scale = (
+                        w_dt != np.dtype(np.float64)
+                        or q_max > 1.0e100
+                        or q_max < 1.0e-100
+                    )
+                    q_scale = q_max if need_q_scale else 1.0
+                    q_for_p2m = (
+                        np.ascontiguousarray(
+                            q_soa * (1.0 / q_scale), dtype=np.float64
+                        )
+                        if need_q_scale
+                        else q_soa
+                    )
+
+                    t0 = time.perf_counter()
+                    leaf_mpoles_f64 = np.empty(
+                        (self.n_leaves, n_sh), dtype=np.float64
+                    )
+                    rc_p2m = int(
+                        self._lib.fast_p2m_schmidt_3d(
+                            self.n_leaves,
+                            self.order,
+                            inv_b,
+                            self.kappa,
+                            _i32p(self._leaf_starts),
+                            _dp(self._leaf_cx),
+                            _dp(self._leaf_cy),
+                            _dp(self._leaf_cz),
+                            _dp(self._x_soa),
+                            _dp(self._y_soa),
+                            _dp(self._z_soa),
+                            _dp(q_for_p2m),
+                            _dp(self._a_nm),
+                            _dp(self._b_nm),
+                            _dp(self._sec_c),
+                            _dp(self._sub_c),
+                            _dp(leaf_mpoles_f64),
+                        )
+                    )
+                    if rc_p2m != 0:
+                        raise MemoryError(
+                            "fast_p2m_schmidt_3d failed to allocate scratch memory"
+                        )
+                    t_p2m = time.perf_counter() - t0
+
+                    mp_scale = 1.0
+                    if w_dt != np.dtype(np.float64):
+                        mp_max = float(np.max(np.abs(leaf_mpoles_f64)))
+                        if not math.isfinite(mp_max):
+                            raise OverflowError(
+                                "multipole coefficients overflowed FP64"
+                            )
+                        if mp_max > 0.0:
+                            mp_scale = mp_max
+                            leaf_mpoles_f64 *= 1.0 / mp_scale
+
+                    leaf_locals, t_m2m, t_m2l, t_l2l = (
+                        self._hierarchy.run_m2m_m2l_l2l(leaf_mpoles_f64)
+                    )
+                    leaf_locals_f64 = np.ascontiguousarray(
+                        leaf_locals, dtype=np.float64
+                    )
+
+                    t0 = time.perf_counter()
+                    u_far = np.empty(self.n_points, dtype=np.float64)
+                    rc_l2p = int(
+                        self._lib.fast_l2p_schmidt_3d(
+                            self.n_leaves,
+                            self.order,
+                            inv_b,
+                            self.kappa,
+                            _i32p(self._leaf_starts),
+                            _dp(self._leaf_cx),
+                            _dp(self._leaf_cy),
+                            _dp(self._leaf_cz),
+                            _dp(self._x_soa),
+                            _dp(self._y_soa),
+                            _dp(self._z_soa),
+                            _dp(leaf_locals_f64),
+                            _dp(self._a_nm),
+                            _dp(self._b_nm),
+                            _dp(self._sec_c),
+                            _dp(self._sub_c),
+                            _dp(u_far),
+                        )
+                    )
+                    if rc_l2p != 0:
+                        raise MemoryError(
+                            "fast_l2p_schmidt_3d failed to allocate scratch memory"
+                        )
+                    t_l2p = time.perf_counter() - t0
+                    total_far_scale = self._far_scale * q_scale * mp_scale
+                    if total_far_scale != 1.0:
+                        u_far *= total_far_scale
+
+            t_reorder1 = time.perf_counter()
+            u_soa = u_near + u_far if u_far is not None else u_near
+            u_out = np.ascontiguousarray(u_soa[self._inv_perm], dtype=np.float64)
+            t_reorder += time.perf_counter() - t_reorder1
+
+            t_far = t_p2m + t_m2m + t_m2l + t_l2l + t_l2p
+            t_total = time.perf_counter() - t_total0
+            timing = FastNativePointFMMTiming(
+                tree_setup_s=self.setup_time_s,
+                near_field_s=t_near,
+                far_field_s=t_far,
+                p2m_s=t_p2m,
+                m2m_s=t_m2m,
+                m2l_s=t_m2l,
+                l2l_s=t_l2l,
+                l2p_s=t_l2p,
+                reorder_s=t_reorder,
+                total_s=t_total,
             )
-            t_p2m = time.perf_counter() - t0
-
-            leaf_locals, t_m2m, t_m2l, t_l2l = self._hierarchy.run_m2m_m2l_l2l(
-                leaf_mpoles_f64
-            )
-            leaf_locals_f64 = np.ascontiguousarray(leaf_locals, dtype=np.float64)
-
-            t0 = time.perf_counter()
-            u_far = np.empty(self.n_points, dtype=np.float64)
-            self._lib.fast_l2p_schmidt_3d(
-                self.n_leaves,
-                self.order,
-                inv_b,
-                self.kappa,
-                _i32p(self._leaf_starts),
-                _dp(self._leaf_cx),
-                _dp(self._leaf_cy),
-                _dp(self._leaf_cz),
-                _dp(self._x_soa),
-                _dp(self._y_soa),
-                _dp(self._z_soa),
-                _dp(leaf_locals_f64),
-                _dp(self._a_nm),
-                _dp(self._b_nm),
-                _dp(self._sec_c),
-                _dp(self._sub_c),
-                _dp(u_far),
-            )
-            t_l2p = time.perf_counter() - t0
-            if self._far_scale != 1.0:
-                u_far *= self._far_scale
-
-        t_reorder1 = time.perf_counter()
-        u_soa = u_near + u_far if u_far is not None else u_near
-        u_out = np.ascontiguousarray(u_soa[self._inv_perm], dtype=np.float64)
-        t_reorder += time.perf_counter() - t_reorder1
-
-        t_far = t_p2m + t_m2m + t_m2l + t_l2l + t_l2p
-        t_total = time.perf_counter() - t_total0
-        timing = FastNativePointFMMTiming(
-            tree_setup_s=self.setup_time_s,
-            near_field_s=t_near,
-            far_field_s=t_far,
-            p2m_s=t_p2m,
-            m2m_s=t_m2m,
-            m2l_s=t_m2l,
-            l2l_s=t_l2l,
-            l2p_s=t_l2p,
-            reorder_s=t_reorder,
-            total_s=t_total,
-        )
-        self.last_timing = timing
-        if timing_data is not None:
-            timing_data.update(timing.to_dict())
-        return u_out
+            self.last_timing = timing
+            if timing_data is not None:
+                timing_data.update(timing.to_dict())
+            return u_out
 
     def evaluate_direct(
         self,
@@ -3183,6 +3342,7 @@ def make_fast_native_point_fmm(
     precision: str = "auto",
     use_merge_shift: bool = True,
     m2m_mode: str = "auto",
+    points_layout: PointsLayout = "auto",
 ) -> FastNativePointFMM:
     """Factory creating a reusable :class:`FastNativePointFMM` instance."""
     return FastNativePointFMM(
@@ -3197,6 +3357,7 @@ def make_fast_native_point_fmm(
         precision=precision,
         use_merge_shift=use_merge_shift,
         m2m_mode=m2m_mode,
+        points_layout=points_layout,
     )
 
 
@@ -3214,6 +3375,7 @@ def fast_native_point_fmm(
     precision: str = "auto",
     use_merge_shift: bool = True,
     m2m_mode: str = "auto",
+    points_layout: PointsLayout = "auto",
     timing_data: dict[str, float] | None = None,
 ) -> np.ndarray:
     """One-shot 3D Laplace or Yukawa point sum via :class:`FastNativePointFMM`."""
@@ -3229,6 +3391,7 @@ def fast_native_point_fmm(
         precision=precision,
         use_merge_shift=use_merge_shift,
         m2m_mode=m2m_mode,
+        points_layout=points_layout,
     )
     return solver.evaluate(charges, timing_data=timing_data)
 
@@ -3310,6 +3473,7 @@ class FastNativeVolumeFMMConfig:
     precision_policy: PrecisionPolicy | None = None
     use_merge_shift: bool = True
     m2m_mode: str = "auto"
+    points_layout: PointsLayout = "auto"
     use_c_list1_driver: bool = True
     use_table_cache: bool = True
 
@@ -3439,7 +3603,9 @@ class FastNativeVolumeFMM:
         self.domain: tuple[float, float] = (a_dom, b_dom)
         self.root_extent: float = b_dom - a_dom
         self.box_extent: float = self.root_extent / float(self.nb)
+        self._box_vol: float = self.box_extent**3
         self._lib = _get_fast_native_clib()
+        self._solve_lock = threading.Lock()
 
         # Canonical 3D Gauss-Legendre nodes on [-0.5, 0.5]^3 and box weights
         xi_1d, w_1d = leggauss(eff_q)
@@ -3449,8 +3615,12 @@ class FastNativeVolumeFMM:
         self._unit_pts = np.ascontiguousarray(
             np.column_stack((gx.ravel(), gy.ravel(), gz.ravel())), dtype=np.float64
         )
+        self._unit_weights = np.ascontiguousarray(
+            np.einsum("i,j,k->ijk", w_u, w_u, w_u).ravel(),
+            dtype=np.float64,
+        )
         self._box_weights = np.ascontiguousarray(
-            np.einsum("i,j,k->ijk", w_u, w_u, w_u).ravel() * (self.box_extent**3),
+            self._unit_weights * self._box_vol,
             dtype=np.float64,
         )
 
@@ -3461,7 +3631,7 @@ class FastNativeVolumeFMM:
             np.column_stack((bx.ravel(), by.ravel(), bz.ravel())), dtype=np.int64
         )
 
-        # Build / load O(q^4) factored List-1 table (#414)
+        # Build / load O(q^4) factored List-1 table
         self.list1_table, self._list1_scale = _get_or_build_factored_list1(
             eff_q,
             knl,
@@ -3502,7 +3672,7 @@ class FastNativeVolumeFMM:
             (self.n_boxes, self.list1_table.n_tgt_modes), dtype=np.float64
         )
 
-        # Pure-host native-C ExpM2L far-field hierarchy (#403)
+        # Pure-host native-C ExpM2L far-field hierarchy
         if eff_level >= 2:
             self._hierarchy: _PureHostExpM2LHierarchy | None = (
                 _PureHostExpM2LHierarchy(
@@ -3528,9 +3698,10 @@ class FastNativeVolumeFMM:
                 self._unit_pts[:, 2],
                 kappa_b=self.kappa * self.box_extent,
             )  # (n_q, n_sh)
-            # Fold quadrature weights into P2M so P2M is a single DGEMM.
+            # Fold unit GL weights into P2M (box volume applied in FP64 after L2P
+            # so narrowed-exponent FP32/FP16 far-field stays O(1)).
             self._p2m_w_mat = np.ascontiguousarray(
-                self._box_weights[:, None] * r_mat, dtype=w_dt
+                self._unit_weights[:, None] * r_mat, dtype=w_dt
             )
             self._l2p_mat_t = np.ascontiguousarray(r_mat.T, dtype=w_dt)
         else:
@@ -3784,74 +3955,96 @@ class FastNativeVolumeFMM:
                 f"or ({self.n_dof},), got {arr.shape!r}"
             )
 
-        t_total0 = time.perf_counter()
-        t_near = 0.0
-        u_near: np.ndarray | None = None
-        if include_near:
-            t0 = time.perf_counter()
-            if self.config.use_c_list1_driver:
-                u_near = self._apply_factored_list1_c(f_4d)
+        with self._solve_lock:
+            t_total0 = time.perf_counter()
+            t_near = 0.0
+            u_near: np.ndarray | None = None
+            if include_near:
+                t0 = time.perf_counter()
+                if self.config.use_c_list1_driver:
+                    u_near = self._apply_factored_list1_c(f_4d)
+                else:
+                    u_near = np.asarray(
+                        self.list1_table.apply_grid(f_4d), dtype=np.float64
+                    )
+                if self._list1_scale != 1.0:
+                    u_near *= self._list1_scale
+                t_near = time.perf_counter() - t0
+
+            t_p2m = t_m2m = t_m2l = t_l2l = t_l2p = 0.0
+            u_far: np.ndarray | None = None
+            if include_far and self._hierarchy is not None:
+                w_dt = self._hierarchy.work_dtype
+                f_boxes = f_4d.reshape(self.n_boxes, self.n_q)
+                f_max = float(np.max(np.abs(f_boxes)))
+                if not math.isfinite(f_max):
+                    raise ValueError("f_grid contains non-finite values")
+                if f_max == 0.0:
+                    u_far = np.zeros(
+                        (self.nb, self.nb, self.nb, self.n_q), dtype=np.float64
+                    )
+                else:
+                    need_f_scale = (
+                        w_dt != np.dtype(np.float64)
+                        or f_max > 1.0e100
+                        or f_max < 1.0e-100
+                    )
+                    f_scale = f_max if need_f_scale else 1.0
+                    if need_f_scale:
+                        f_boxes_w = np.ascontiguousarray(
+                            f_boxes * (1.0 / f_scale), dtype=w_dt
+                        )
+                    elif w_dt != np.dtype(np.float64):
+                        f_boxes_w = np.ascontiguousarray(f_boxes, dtype=w_dt)
+                    else:
+                        f_boxes_w = f_boxes
+
+                    # Single BLAS GEMM P2M (unit GL weights folded into _p2m_w_mat)
+                    t0 = time.perf_counter()
+                    leaf_mpoles = f_boxes_w @ self._p2m_w_mat
+                    t_p2m = time.perf_counter() - t0
+
+                    leaf_locals, t_m2m, t_m2l, t_l2l = (
+                        self._hierarchy.run_m2m_m2l_l2l(leaf_mpoles)
+                    )
+
+                    # Single BLAS GEMM L2P + FP64 rescaling by f_scale * box_vol
+                    t0 = time.perf_counter()
+                    u_far_2d = leaf_locals @ self._l2p_mat_t
+                    t_l2p = time.perf_counter() - t0
+                    u_far = (
+                        np.asarray(u_far_2d, dtype=np.float64)
+                        * (f_scale * self._box_vol)
+                    ).reshape(self.nb, self.nb, self.nb, self.n_q)
+
+            if u_near is not None and u_far is not None:
+                u_out = u_near + u_far
+            elif u_near is not None:
+                u_out = u_near
+            elif u_far is not None:
+                u_out = u_far
             else:
-                u_near = np.asarray(
-                    self.list1_table.apply_grid(f_4d), dtype=np.float64
+                u_out = np.zeros(
+                    (self.nb, self.nb, self.nb, self.n_q), dtype=np.float64
                 )
-            if self._list1_scale != 1.0:
-                u_near *= self._list1_scale
-            t_near = time.perf_counter() - t0
 
-        t_p2m = t_m2m = t_m2l = t_l2l = t_l2p = 0.0
-        u_far: np.ndarray | None = None
-        if include_far and self._hierarchy is not None:
-            w_dt = self._hierarchy.work_dtype
-            f_boxes = f_4d.reshape(self.n_boxes, self.n_q)
-            if w_dt != np.dtype(np.float64):
-                f_boxes_w = np.ascontiguousarray(f_boxes, dtype=w_dt)
-            else:
-                f_boxes_w = f_boxes
-
-            # Single BLAS DGEMM P2M (quadrature weights pre-folded into _p2m_w_mat)
-            t0 = time.perf_counter()
-            leaf_mpoles = f_boxes_w @ self._p2m_w_mat
-            t_p2m = time.perf_counter() - t0
-
-            leaf_locals, t_m2m, t_m2l, t_l2l = self._hierarchy.run_m2m_m2l_l2l(
-                leaf_mpoles
+            t_far = t_p2m + t_m2m + t_m2l + t_l2l + t_l2p
+            t_total = time.perf_counter() - t_total0
+            timing = FastNativeVolumeFMMTiming(
+                setup_s=self.setup_time_s,
+                near_field_s=t_near,
+                far_field_s=t_far,
+                p2m_s=t_p2m,
+                m2m_s=t_m2m,
+                m2l_s=t_m2l,
+                l2l_s=t_l2l,
+                l2p_s=t_l2p,
+                total_s=t_total,
             )
-
-            # Single BLAS DGEMM L2P
-            t0 = time.perf_counter()
-            u_far_2d = leaf_locals @ self._l2p_mat_t
-            t_l2p = time.perf_counter() - t0
-            u_far = np.asarray(u_far_2d, dtype=np.float64).reshape(
-                self.nb, self.nb, self.nb, self.n_q
-            )
-
-        if u_near is not None and u_far is not None:
-            u_out = u_near + u_far
-        elif u_near is not None:
-            u_out = u_near
-        elif u_far is not None:
-            u_out = u_far
-        else:
-            u_out = np.zeros((self.nb, self.nb, self.nb, self.n_q), dtype=np.float64)
-
-        t_far = t_p2m + t_m2m + t_m2l + t_l2l + t_l2p
-        t_total = time.perf_counter() - t_total0
-        timing = FastNativeVolumeFMMTiming(
-            setup_s=self.setup_time_s,
-            near_field_s=t_near,
-            far_field_s=t_far,
-            p2m_s=t_p2m,
-            m2m_s=t_m2m,
-            m2l_s=t_m2l,
-            l2l_s=t_l2l,
-            l2p_s=t_l2p,
-            total_s=t_total,
-        )
-        self.last_timing = timing
-        if timing_data is not None:
-            timing_data.update(timing.to_dict())
-        return u_out.reshape(orig_shape)
+            self.last_timing = timing
+            if timing_data is not None:
+                timing_data.update(timing.to_dict())
+            return u_out.reshape(orig_shape)
 
 
 def make_fast_native_volume_fmm(
@@ -3897,6 +4090,7 @@ __all__ = [
     "FastNativeVolumeFMMConfig",
     "FastNativeVolumeFMMTiming",
     "KernelNormalization",
+    "PointsLayout",
     "clear_fast_native_volume_table_cache",
     "direct_sum_3d",
     "fast_native_point_fmm",
