@@ -376,13 +376,15 @@ ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
         requires_list1_table=False,
         frequency_regimes=("high", "screened_strong"),
         summary=(
-            "Experimental parabolic directional cone FMM with orthonormal "
-            "shifted-PDE Legendre envelopes (O(p^2) modes in 3D) and "
-            "level-dependent parabolic cone separation. On CPU, current "
-            "Python box-loop and unoptimized near-field overhead limit "
-            "end-to-end throughput; use production engines for CPU solves."
+            "Experimental research prototype for parabolic directional cone "
+            "FMM with shifted-PDE Legendre envelopes. Not recommended for "
+            "production high-frequency Helmholtz: the (p+1)^2 envelope basis "
+            "carries 2.3x-3.2x more modes and 5x-10x more dense M2L FLOPs "
+            "than per-cone SVD / Engquist-Ying proxy-ID, hits a ~1e-11 "
+            "collocation conditioning floor below 1e-12, and incurs unoptimized "
+            "CPU box-loop / near-field overhead."
         ),
-        default_fallback="wideband_clenshaw",
+        default_fallback="orthonormal_pde_m2l",
     ),
     "pyfmmlib": EngineSpec(
         name="pyfmmlib",
@@ -906,46 +908,6 @@ def select_far_field_engine(
 
     # 4. Yukawa (2D and 3D).
     if family == "yukawa":
-        if (
-            regime == "screened_strong"
-            and not adaptive_flag
-            and norm_target == "cpu"
-            and allow_experimental
-        ):
-            return _make_choice(
-                "directional_parabolic",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"{dim}D strongly screened Yukawa (kappa*H={kh_val:g} >= "
-                    f"{YUKAWA_STRONG_KH_MIN:g}) on a uniform CPU tree matches "
-                    "experimental shifted-PDE parabolic directional cones; "
-                    "note current Python box-loop and unoptimized CPU "
-                    "near-field overhead (set allow_experimental=False for "
-                    "production orthonormal_pde_m2l / Box-DMK)."
-                ),
-                fallbacks=(
-                    (
-                        "orthonormal_pde_m2l",
-                        "exp_m2l",
-                        "taylor_m2l",
-                        "box_dmk",
-                        "sumpy",
-                    )
-                    if dim == 3
-                    else ("orthonormal_pde_m2l", "taylor_m2l", "box_dmk", "sumpy")
-                ),
-                config_hints={
-                    "kernel_type": "yukawa",
-                    "backend": "loopty-c",
-                },
-                allow_experimental=allow_experimental,
-            )
         if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD or kh_val >= WIDEBAND_KH_SWITCH:
             return _make_choice(
                 "orthonormal_pde_m2l",
@@ -1036,14 +998,7 @@ def select_far_field_engine(
         if regime in ("wideband", "high"):
             if allow_experimental:
                 hf_fallbacks: tuple[EngineName, ...] = (
-                    (
-                        "directional_parabolic",
-                        "orthonormal_pde_m2l",
-                        "pyfmmlib",
-                        "sumpy",
-                    )
-                    if (norm_target == "cpu" and not adaptive_flag)
-                    else ("orthonormal_pde_m2l", "pyfmmlib", "sumpy")
+                    ("orthonormal_pde_m2l", "pyfmmlib", "sumpy")
                     if norm_target == "cpu"
                     else ("orthonormal_pde_m2l", "sumpy")
                 )

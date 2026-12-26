@@ -54,17 +54,24 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
   **`exp_m2l`** / **`taylor_m2l`** (with Wave-14d PDE recurrences and
   PDE-conforming or $O(q^4)$ factored List 1) and table-free **`box_dmk`** are
   the primary production paths.
-- **`experimental`**: Specialized high-frequency or strongly screened engines
-  (`wideband_clenshaw` and `directional_parabolic`) targeted at oscillatory
-  super-wavelength ($kH \ge 4$) and large-$\kappa H$ ($\kappa H \ge 8$)
-  regimes.  **CPU caveat**: on CPU, both `wideband_clenshaw` and
-  `directional_parabolic` currently incur Python per-box loop overhead,
-  unoptimized CPU near-field evaluation, and higher memory consumption at large
-  box counts; similarly, the 4-stage device-resident tree traversal
-  ({mod}`volumential._runtime.traversal`) is **experimental on CPU** (prefer
-  host-side `NativeFMMPlan` / `implicit_morton` on CPU and reserve device-resident
-  tree traversal for GPU runs).  Pass `allow_experimental=False` to exclude
-  experimental engines automatically.
+- **`experimental`**: Specialized high-frequency engines (`wideband_clenshaw`
+  and `directional_parabolic`) targeted at super-wavelength ($kH \ge 4$) wave
+  regimes.  **Important caveats**:
+  - On CPU, `wideband_clenshaw` currently incurs Python per-box loop overhead,
+    unoptimized CPU near-field evaluation, and high memory consumption at large
+    box counts; similarly, the 4-stage device-resident tree traversal
+    ({mod}`volumential._runtime.traversal`) is **experimental on CPU** (prefer
+    host-side `NativeFMMPlan` / `implicit_morton` on CPU and reserve
+    device-resident tree traversal for GPU runs).
+  - `directional_parabolic` is a **research prototype and is NOT recommended
+    for production high-frequency Helmholtz**: its $(p+1)^2$ shifted-PDE
+    envelope basis uses 2.3×–3.2× more modes and 5×–10× more dense M2L FLOPs
+    than per-cone SVD or Engquist–Ying proxy-ID, hits a collocation
+    conditioning floor above `1e-12`, and carries unoptimized CPU box-loop /
+    near-field overhead.  `select_far_field_engine` never selects it as a
+    default recommendation.
+  - Pass `allow_experimental=False` to exclude all experimental engines
+    automatically.
 - **`legacy`**: External or symbolic compatibility backends (`pyfmmlib`,
   `sumpy`, `flatiron_fmm`) maintained for interoperability, external baselines,
   distinct-target traversals, and {mod}`pytential` workflows.
@@ -77,7 +84,7 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
 | `box_dmk` | `production` | `volumential.dmk.box_dmk` | 2D/3D | CPU, GPU | yes | yes | `taylor_m2l` |
 | `dmk` | `production` | `volumential.dmk.solver` | 2D/3D | CPU, GPU | yes | no | `sumpy` |
 | `wideband_clenshaw` | `experimental` | `volumential.fmm.wideband_fmm` | 2D/3D | CPU, GPU | yes | yes | `orthonormal_pde_m2l` |
-| `directional_parabolic` | `experimental` | `volumential.fmm.directional_fmm` | 2D/3D | CPU | no | yes | `wideband_clenshaw` |
+| `directional_parabolic` | `experimental` | `volumential.fmm.directional_fmm` | 2D/3D | CPU | no | yes | `orthonormal_pde_m2l` |
 | `pyfmmlib` | `legacy` | `volumential.fmm.fmmlib` | 2D/3D | CPU | yes | no | `sumpy` |
 | `sumpy` | `legacy` | `volumential.fmm.sumpy` | 1D/2D/3D | CPU, GPU | yes | no | — |
 | `flatiron_fmm` | `legacy` | `volumential.fmm.flatiron` | 2D/3D | CPU | yes | no | `taylor_m2l` |
@@ -125,10 +132,9 @@ following deterministic rules in order:
      `allow_experimental=False`, falls back to `pyfmmlib` (CPU, $kH \ge 8$) or
      `orthonormal_pde_m2l` / `dmk` / `sumpy`.
 6. **Strongly screened Yukawa ($\kappa H \ge 8.0$)**:
-   On uniform CPU trees with `allow_experimental=True`, routes to
-   **`directional_parabolic`** (shifted-PDE parabolic directional cones); on
-   adaptive trees, GPUs, or when `allow_experimental=False`, routes to
-   **`orthonormal_pde_m2l`**.
+   Routes to **`orthonormal_pde_m2l`** (`production`, $\kappa_2(Q) = 1$) across
+   CPU, GPU, uniform, and adaptive trees (`directional_parabolic` remains
+   registered as an `experimental` research prototype only).
 7. **Arbitrary symbolic kernels (`custom`)**:
    Routes to **`taylor_m2l`** (`m2l_mode="svd"`) or **`orthonormal_pde_m2l`**
    at high accuracy, with **`sumpy`** as the universal symbolic fallback.
