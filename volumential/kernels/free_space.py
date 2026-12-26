@@ -8,7 +8,7 @@ kernel, its cache identity and every derivative consistently.
 
 from dataclasses import dataclass
 from itertools import permutations, product
-from math import atan2, cos, expm1, gamma, isfinite, log1p, pi
+from math import atan2, cos, exp, expm1, isfinite, lgamma, log, log1p, pi
 
 import numpy as np
 from pymbolic import var
@@ -425,7 +425,72 @@ def _uses_tensor_component_symmetry(sumpy_knl):
 # }}}
 
 
-# {{{ integral fractional Laplacian kernel and exterior weight
+# {{{ integral fractional Laplacian, Riesz potential, and exterior weight
+
+
+def _validate_fractional_dim(dim: int, operator_name: str) -> int:
+    """Validate that *dim* is 1, 2, or 3 for fractional/Riesz operators."""
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim not in (1, 2, 3):
+        raise ValueError(f"{operator_name} requires dimension 1, 2, or 3")
+    return dim
+
+
+def fractional_laplacian_constant(dim: int, s: float) -> float:
+    r"""Return the normalization constant :math:`C_{d, s}` of :math:`(-\Delta)^s`.
+
+    Evaluates
+
+    .. math::
+
+        C_{d, s} = \frac{2^{2s} \Gamma(d/2 + s)}{\pi^{d/2} |\Gamma(-s)|}
+                 = \frac{2^{2s} s \, \Gamma(d/2 + s)}{\pi^{d/2} \Gamma(1 - s)}
+
+    for :math:`d \in \{1, 2, 3\}` and :math:`0 < s < 1` via log-gamma arithmetic
+    so both the :math:`s \to 0^+` and :math:`s \to 1^-` limits remain finite and
+    accurate without touching the poles of :math:`\Gamma(-s)`.
+    """
+    dim = _validate_fractional_dim(dim, "fractional Laplacian")
+    s_val = float(s)
+    if not isfinite(s_val) or not 0.0 < s_val < 1.0:
+        raise ValueError("fractional order s must lie strictly between 0 and 1")
+    return exp(
+        2.0 * s_val * log(2.0)
+        + log(s_val)
+        + lgamma(0.5 * dim + s_val)
+        - 0.5 * dim * log(pi)
+        - lgamma(1.0 - s_val)
+    )
+
+
+def riesz_potential_constant(dim: int, s: float) -> float:
+    r"""Return the Riesz potential normalization constant :math:`\gamma_{d, 2s}`.
+
+    Evaluates
+
+    .. math::
+
+        \gamma_{d, 2s} = \frac{\Gamma(d/2 - s)}{2^{2s} \pi^{d/2} \Gamma(s)}
+
+    for :math:`d \in \{1, 2, 3\}` and :math:`0 < s < d/2`, corresponding to the
+    inverse fractional Laplacian :math:`(-\Delta)^{-s}` with free-space kernel
+    :math:`\gamma_{d, 2s} |x - y|^{-(d - 2s)}` and Fourier symbol
+    :math:`|\xi|^{-2s}`. Guards the :math:`s \to 0^+` and :math:`s \to d/2^-`
+    limits (including the 2D logarithmic pole at :math:`s = 1`).
+    """
+    dim = _validate_fractional_dim(dim, "Riesz potential")
+    s_val = float(s)
+    half_dim = 0.5 * dim
+    if not isfinite(s_val) or not 0.0 < s_val < half_dim:
+        raise ValueError(
+            f"Riesz potential order s must satisfy 0 < s < {half_dim:g} "
+            f"in {dim}D (got {s!r})"
+        )
+    return exp(
+        lgamma(half_dim - s_val)
+        - 2.0 * s_val * log(2.0)
+        - half_dim * log(pi)
+        - lgamma(s_val)
+    )
 
 
 class _FractionalOffDiagonalKernel(ExpressionKernel):
@@ -435,6 +500,81 @@ class _FractionalOffDiagonalKernel(ExpressionKernel):
     def is_complex_valued(self):
         """Return ``False`` (the fractional Laplacian kernel is real-valued)."""
         return False
+
+
+class FractionalLaplacianKernel(_FractionalOffDiagonalKernel):
+    r"""Off-diagonal kernel of the integral fractional Laplacian :math:`(-\Delta)^s`.
+
+    Represents :math:`G_{d, s}(x, y) = -C_{d, s} |x - y|^{-(d + 2s)}` for
+    :math:`d \in \{1, 2, 3\}` and :math:`0 < s < 1`. Because the diagonal is
+    hypersingular, near-field List 1 tables must come from a regularized
+    builder such as :func:`~volumential.tables.table.fractional_cell_constant_table`
+    with ``potential_kind=2`` and exterior normalizers from
+    :class:`FractionalLaplacianExterior`.
+    """
+
+    init_arg_names = ("dim", "s")
+    mapper_method = "map_expression_kernel"
+
+    def __init__(self, dim: int, s: float):
+        dim = _validate_fractional_dim(dim, "FractionalLaplacianKernel")
+        s_val = float(s)
+        constant = fractional_laplacian_constant(dim, s_val)
+        d = make_sym_vector("d", dim)
+        power = -(dim + 2.0 * s_val) / 2.0
+        super().__init__(
+            dim,
+            expression=sum(x * x for x in d) ** power,
+            global_scaling_const=-constant,
+        )
+        object.__setattr__(self, "s", s_val)
+
+    def __getinitargs__(self):
+        return (self.dim, self.s)
+
+    def __repr__(self):
+        return f"FractionalLaplacianKnl{self.dim}D(s={self.s!r})"
+
+
+class RieszPotentialKernel(ExpressionKernel):
+    r"""Weakly singular Riesz potential kernel for :math:`(-\Delta)^{-s}`.
+
+    Represents :math:`I_{2s}(x, y) = \gamma_{d, 2s} |x - y|^{-(d - 2s)}` for
+    :math:`d \in \{1, 2, 3\}` and :math:`0 < s < d/2`. Because :math:`d - 2s < d`,
+    the self-interaction is weakly singular and integrable via Duffy radial
+    quadrature in :class:`~volumential.tables.table.NearFieldInteractionTable`
+    (for very small orders :math:`s \ll 0.1` where :math:`\rho^{2s - 1}`
+    concentrates mass near :math:`\rho = 0`, build tables with
+    ``radial_rule="adaptive"`` rather than the default fixed float64
+    ``tanh-sinh-fast`` rule).
+    """
+
+    init_arg_names = ("dim", "s")
+    mapper_method = "map_expression_kernel"
+
+    def __init__(self, dim: int, s: float):
+        dim = _validate_fractional_dim(dim, "RieszPotentialKernel")
+        s_val = float(s)
+        constant = riesz_potential_constant(dim, s_val)
+        d = make_sym_vector("d", dim)
+        power = -(dim - 2.0 * s_val) / 2.0
+        super().__init__(
+            dim,
+            expression=sum(x * x for x in d) ** power,
+            global_scaling_const=constant,
+        )
+        object.__setattr__(self, "s", s_val)
+
+    @property
+    def is_complex_valued(self):
+        """Return ``False`` (the Riesz potential kernel is real-valued)."""
+        return False
+
+    def __getinitargs__(self):
+        return (self.dim, self.s)
+
+    def __repr__(self):
+        return f"RieszPotentialKnl{self.dim}D(s={self.s!r})"
 
 
 @dataclass(frozen=True)
@@ -452,6 +592,10 @@ class FractionalLaplacianExterior:
         if not isfinite(self.s) or not 0 < self.s < 1:
             raise ValueError("fractional order s must lie strictly between 0 and 1")
 
+    def constant(self, dim: int) -> float:
+        """Return the fractional Laplacian constant :math:`C_{d, s}` in *dim* dimensions."""
+        return fractional_laplacian_constant(dim, self.s)
+
     def on_box(self, targets, extent):
         """Return one positive exterior multiplier for each row of *targets*."""
         targets = np.asarray(targets, dtype=np.float64)
@@ -463,8 +607,14 @@ class FractionalLaplacianExterior:
             raise ValueError("all targets must be strictly inside the source box")
 
         dim = targets.shape[1]
-        s = self.s
-        constant = 4**s * gamma(dim / 2 + s) / (2 * pi ** (dim / 2) * gamma(1 - s))
+        s = float(self.s)
+        # Divergence theorem prefactor C(d, s) / (2s), evaluated stably via lgamma.
+        constant = exp(
+            (2.0 * s - 1.0) * log(2.0)
+            + lgamma(0.5 * dim + s)
+            - 0.5 * dim * log(pi)
+            - lgamma(1.0 - s)
+        )
         result = []
         for point in targets:
             # Divergence theorem with F(r) = r / |r|^(d+2s). On a face

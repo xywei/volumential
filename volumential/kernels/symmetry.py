@@ -47,7 +47,7 @@ class KernelScalingPolicy:
     notes: str
 
 
-def inferred_scaling_spec(integral_kernel: Any) -> tuple[int, bool] | None:
+def inferred_scaling_spec(integral_kernel: Any) -> tuple[int | float, bool] | None:
     """Return ``(extent_power, has_2d_laplace_log_disp)`` if exact single-table scaling applies."""
     from sumpy.kernel import (
         AxisTargetDerivative,
@@ -55,8 +55,13 @@ def inferred_scaling_spec(integral_kernel: Any) -> tuple[int, bool] | None:
         LaplaceKernel,
     )
 
+    from volumential.kernels.free_space import (
+        FractionalLaplacianKernel,
+        RieszPotentialKernel,
+    )
+
     dim = int(integral_kernel.dim)
-    if dim not in (2, 3):
+    if dim not in (1, 2, 3):
         return None
 
     first_order_derivs = (
@@ -72,6 +77,15 @@ def inferred_scaling_spec(integral_kernel: Any) -> tuple[int, bool] | None:
             cur = cur.inner_kernel
         else:
             return None
+
+    if isinstance(cur, RieszPotentialKernel):
+        return 2.0 * float(cur.s) - deriv_order, False
+
+    if isinstance(cur, FractionalLaplacianKernel):
+        return -2.0 * float(cur.s) - deriv_order, False
+
+    if dim not in (2, 3):
+        return None
 
     if isinstance(cur, LaplaceKernel):
         return 2 - deriv_order, (dim == 2 and deriv_order == 0)
@@ -163,22 +177,26 @@ def get_kernel_scaling_policy(
         spec = inferred_scaling_spec(integral_kernel)
         assert spec is not None
         power, has_log_disp = spec
-        if power == 0:
+        is_int_power = isinstance(power, int) or float(power).is_integer()
+        int_power = round(power) if is_int_power else None
+        if int_power == 0:
             sc_tmpl = "1.0"
-        elif power == 1:
+        elif int_power == 1:
             sc_tmpl = "BOX_extent / table_root_extent"
-        elif power > 1:
-            num = " * ".join(["BOX_extent"] * power)
-            den = " * ".join(["table_root_extent"] * power)
+        elif int_power is not None and int_power > 1:
+            num = " * ".join(["BOX_extent"] * int_power)
+            den = " * ".join(["table_root_extent"] * int_power)
             sc_tmpl = f"{num} / ({den})"
-        else:
-            inv_power = -power
+        elif int_power is not None:
+            inv_power = -int_power
             if inv_power == 1:
                 sc_tmpl = "table_root_extent / BOX_extent"
             else:
                 num = " * ".join(["table_root_extent"] * inv_power)
                 den = " * ".join(["BOX_extent"] * inv_power)
                 sc_tmpl = f"{num} / ({den})"
+        else:
+            sc_tmpl = f"(BOX_extent / table_root_extent) ** ({float(power)!r})"
         dc_tmpl = (
             f"-0.5 / {math.pi!r} * scaling * "
             "log(BOX_extent / table_root_extent) * mode_nmlz[table_lev, sid]"
@@ -249,7 +267,7 @@ def scaling_power_and_log_flag(
     integral_kernel: Any,
     n_tables: int,
     extra_kwargs: Mapping[str, Any] | None = None,
-) -> tuple[int, bool] | None:
+) -> tuple[int | float, bool] | None:
     """Return ``(extent_power, has_2d_laplace_log_disp)`` if supported, else ``None``."""
     policy = get_kernel_scaling_policy(
         integral_kernel, n_tables, extra_kwargs, box_name="sbox"
