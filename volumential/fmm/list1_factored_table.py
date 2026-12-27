@@ -602,6 +602,8 @@ class MemoryReport:
     factored_total_bytes: int
     neighbor_compression_ratio: float
     total_compression_ratio: float
+    #: Kept by folded applies next to the table, not part of the total above.
+    list1_fold_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -1698,6 +1700,10 @@ class List1FactoredTable:
         fold = get_grid_fold(self, (nx, ny, nz), periodic)
         return fold.apply(src_act, cheb_raw)
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Leave out the folded plans; the next folded apply builds them again."""
+        return {**self.__dict__, "_grid_folds": {}}
+
     def memory_report(self) -> MemoryReport:
         """Return exact byte-level storage and compression ratios vs dense."""
         itemsize = int(self.dtype.itemsize)
@@ -1759,6 +1765,7 @@ class List1FactoredTable:
             factored_total_bytes=total_bytes,
             neighbor_compression_ratio=dense_26 / max(cores_bytes, 1),
             total_compression_ratio=dense_27 / max(total_bytes, 1),
+            list1_fold_bytes=sum(f.nbytes for f in self._grid_folds.values()),
         )
 
 
