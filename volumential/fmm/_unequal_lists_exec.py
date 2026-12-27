@@ -2,8 +2,8 @@
 """Run a :class:`~volumential.fmm.unequal_lists.UnequalListPlan` in C or OpenCL.
 
 Both runners do the same: copy the boxes that take part into dense rows, then for
-each class of the plan and for a batch of its pairs pack the sources, multiply, and
-add to the targets, and at the end add the dense target rows to the solver's
+each batch of pairs pack the sources, multiply the rows of each class by its matrix,
+and add to the targets, and at the end add the dense target rows to the solver's
 arrays. They differ in the schedules of the kernels and in the pairs per batch.
 """
 
@@ -104,7 +104,7 @@ def _work_sizes(plan: UnequalListPlan, budget: int, tile: int) -> tuple[int, ...
     size = [1, 1, 1, 1]
     for part in plan.parts:
         n = _batch_size(part, plan.dtype.itemsize, budget, tile)
-        n = min(n, _padded(max(c.src.size for c in part.classes), tile))
+        n = min(n, sum(_padded(c.src.size, tile) for c in part.classes))
         mat = part.classes[0].mat
         need = (
             part.n_src * part.n_in,
@@ -116,64 +116,109 @@ def _work_sizes(plan: UnequalListPlan, budget: int, tile: int) -> tuple[int, ...
     return tuple(size)
 
 
+def _batches(
+    part: UnequalPart, size: int, tile: int
+) -> list[list[tuple[PairClass, int, int]]]:
+    """Split the pairs of a part into batches of at most *size* rows.
+
+    A batch is a list of ``(class, first pair, last pair)``. Small classes share
+    a batch, a large one takes several. *size* is a multiple of *tile*, and each
+    piece is filled up to whole tiles.
+    """
+    out: list[list[tuple[PairClass, int, int]]] = [[]]
+    room = size
+    for cls in part.classes:
+        first = 0
+        while first < cls.src.size:
+            if room == 0:
+                out.append([])
+                room = size
+            last = min(first + room, cls.src.size)
+            out[-1].append((cls, first, last))
+            room -= _padded(last - first, tile)
+            first = last
+    return out
+
+
 def _batch_calls(
     part: UnequalPart,
-    cls: PairClass,
-    first: int,
-    last: int,
+    batch: list[tuple[PairClass, int, int]],
     tile: int,
     move: Any,
     work: dict[str, Any],
-) -> list[tuple[str, dict[str, Any]]]:
-    """Return ``(kernel, arguments)`` for the pairs ``first`` to ``last``.
+) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+    """Return ``(kernel, arguments)`` for the pairs of *batch*, and index bytes.
 
-    *move* puts an array of the plan where the backend can read it. The packed
-    rows past ``last`` that fill up a tile are multiplied, but not used.
+    All pairs are packed in one call and added to their targets in one call. In
+    between there is one product per class. *move* puts an array where the backend
+    can read it. The rows that fill up a tile are copies of the first pair: they
+    are multiplied, but not used.
     """
-    n = last - first
-    n_pad = _padded(n, tile)
-    n_pan, _, width = cls.mat.shape
-    tgt = cls.tgt[first:last]
-    starts = np.flatnonzero(np.r_[True, tgt[1:] != tgt[:-1]])
-    offs = move(np.append(starts, n).astype(np.int32))
+    n_pan, _, width = part.classes[0].mat.shape
+    n_rows = sum(_padded(last - first, tile) for _, first, last in batch)
     x = work["x"][: part.n_src * part.n_in].reshape(part.n_src, part.n_in)
     y = work["y"][: part.n_tgt * part.n_out].reshape(part.n_tgt, part.n_out)
-    rows = work["rows"][: n_pad * part.n_in].reshape(n_pad, part.n_in)
-    prod = work["prod"][: n_pad * n_pan * width]
-    sym = move(cls.sym[first:last])
-    return [
+    rows = work["rows"][: n_rows * part.n_in].reshape(n_rows, part.n_in)
+    prod = work["prod"][: n_rows * n_pan * width]
+
+    box = np.zeros(n_rows, dtype=np.int32)
+    sym = np.zeros(n_rows, dtype=np.int32)
+    used, tgts, products = [], [], []
+    start = 0
+    for cls, first, last in batch:
+        stop = start + _padded(last - first, tile)
+        pairs = np.arange(start, start + last - first)
+        box[pairs], sym[pairs] = cls.src[first:last], cls.sym[first:last]
+        used.append(pairs)
+        tgts.append(cls.tgt[first:last])
+        part_prod = prod[start * n_pan * width : stop * n_pan * width]
+        products.append(
+            (
+                "products",
+                {
+                    "x": rows[start:stop],
+                    "mat": move(cls.mat),
+                    "y": part_prod.reshape(stop - start, n_pan, width),
+                },
+            )
+        )
+        start = stop
+
+    tgt = np.concatenate(tgts)
+    order = np.argsort(tgt, kind="stable")
+    tgt = tgt[order]
+    pair = np.concatenate(used)[order].astype(np.int32)
+    starts = np.flatnonzero(np.r_[True, tgt[1:] != tgt[:-1]])
+    offs = np.append(starts, tgt.size).astype(np.int32)
+    own = [box, sym, pair, sym[pair], tgt[starts], offs]
+    box_b, sym_b, pair_b, pair_sym_b, tgt_b, offs_b = (move(arr) for arr in own)
+    calls = [
         (
             "sources",
             {
                 "x": x,
-                "box": move(cls.src[first:last]),
-                "sym": sym,
+                "box": box_b,
+                "sym": sym_b,
                 "idx": move(part.in_idx),
                 "sgn": move(part.in_sgn),
-                "out": rows[:n],
+                "out": rows,
             },
         ),
-        (
-            "products",
-            {
-                "x": rows,
-                "mat": move(cls.mat),
-                "y": prod.reshape(n_pad, n_pan, width),
-            },
-        ),
+        *products,
         (
             "targets",
             {
-                "y": prod.reshape(n_pad, n_pan * width),
-                "pair": Rows(move(np.arange(n, dtype=np.int32)), offsets=offs),
-                "sym": Rows(sym, offsets=offs),
-                "box": move(tgt[starts]),
+                "y": prod.reshape(n_rows, n_pan * width),
+                "pair": Rows(pair_b, offsets=offs_b),
+                "sym": Rows(pair_sym_b, offsets=offs_b),
+                "box": tgt_b,
                 "idx": move(part.out_idx),
                 "sgn": move(part.out_sgn),
                 "out": y,
             },
         ),
     ]
+    return calls, sum(arr.nbytes for arr in own)
 
 
 def _without_matrices(part: UnequalPart) -> UnequalPart:
@@ -303,27 +348,28 @@ class NativeCRunner(_Runner):
         }
         self._place(np.asarray)
         self._pairs = []
+        self.index_bytes = plan.index_bytes
         for part in plan.parts:
             size = _batch_size(part, dt.itemsize, budget, _TILE_ROWS)
+            width = part.classes[0].mat.shape[2]
             bound = []
-            for cls in part.classes:
-                for a in range(0, cls.src.size, size):
-                    b = min(a + size, cls.src.size)
-                    for kind, args in _batch_calls(
-                        part, cls, a, b, _TILE_ROWS, np.asarray, self._work
-                    ):
-                        bound.append(self._kernel(kind, cls).bind(**args))
+            for batch in _batches(part, size, _TILE_ROWS):
+                calls, n_bytes = _batch_calls(
+                    part, batch, _TILE_ROWS, np.asarray, self._work
+                )
+                bound += [
+                    self._kernel(kind, width).bind(**args) for kind, args in calls
+                ]
+                self.index_bytes += n_bytes
             self._pairs.append(bound)
         self._copies = {
             kind: self._kernel(kind).checking_once(*_CHECK_ONCE[kind])
             for kind in ("take_modes", "add_modes", "take_nodes", "add_nodes")
         }
         self.matrix_bytes = plan.matrix_bytes
-        self.index_bytes = plan.index_bytes
         self.work_bytes = sum(arr.nbytes for arr in self._work.values())
 
-    def _kernel(self, kind: str, cls: PairClass | None = None) -> Any:
-        width = 8 if cls is None else cls.mat.shape[2]
+    def _kernel(self, kind: str, width: int = 8) -> Any:
         return native_c_unequal_kernel(kind, self.plan.dtype.str, _TILE_ROWS, width)
 
     def _run(self, kind: str, args: dict[str, Any]) -> None:
@@ -377,22 +423,10 @@ class OpenCLRunner(_Runner):
             size = _batch_size(
                 part, plan.dtype.itemsize, _DEVICE_BATCH_BYTES, self._tile
             )
-            self._pairs.append(
-                [
-                    (kind, args)
-                    for cls in part.classes
-                    for a in range(0, cls.src.size, size)
-                    for kind, args in _batch_calls(
-                        part,
-                        cls,
-                        a,
-                        min(a + size, cls.src.size),
-                        self._tile,
-                        move,
-                        self._work,
-                    )
-                ]
-            )
+            calls = []
+            for batch in _batches(part, size, self._tile):
+                calls += _batch_calls(part, batch, self._tile, move, self._work)[0]
+            self._pairs.append(calls)
         mats = {id(c.mat) for p in plan.parts for c in p.classes}
         self.matrix_bytes = sum(int(held[i][1].nbytes) for i in mats)
         self.index_bytes = plan.index_bytes - self.matrix_bytes
