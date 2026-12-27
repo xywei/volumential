@@ -30,6 +30,7 @@ jumps inside a box or at the edge of the domain.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, get_args
 
@@ -114,6 +115,20 @@ class NearFieldUnsupportedError(ValueError):
     """The near-field method that was asked for cannot serve this problem."""
 
 
+def refuse_near_field_method(
+    method: NearFieldMethod, reason: str, supported: Sequence[NearFieldMethod]
+) -> NearFieldUnsupportedError:
+    """Return the error for a named *method* that turns out not to work.
+
+    :arg supported: The methods that remain.
+    """
+    names = ", ".join(repr(name) for name in supported) or "none"
+    return NearFieldUnsupportedError(
+        f"near_field={method!r} is not supported for this problem: {reason}. "
+        f"Supported here: {names}."
+    )
+
+
 @dataclass(frozen=True)
 class NearFieldCapability:
     """Where one solver can use a method.
@@ -195,6 +210,8 @@ class NearFieldChoice:
 
     :arg method: The method to use.
     :arg requested: The value of the option ``near_field``.
+    :arg tol: The tolerance that the selection was given. The wranglers do not
+        give theirs, since none of their methods uses it.
     :arg rationale: Why this method, in words.
     :arg alternatives: The other methods, each with a reason.
     :arg config_hints: Keyword arguments that select the method in the solver.
@@ -223,6 +240,13 @@ class NearFieldChoice:
         return tuple(name for name in NEAR_FIELD_REGISTRY if name in names)
 
 
+#: Note for the tables that are integrated from a mixture of Gaussians.
+_LARGE_KAPPA_NOTE = (
+    "for the Yukawa kernel the build fails or needs gigabytes from about "
+    "kappa * box size = 20 on; use 'sog' there"
+)
+
+
 def _uniform(**kwargs: Any) -> NearFieldCapability:
     return NearFieldCapability(
         solver="uniform",
@@ -248,7 +272,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
             "PDE-conforming tables; mirrored neighbours share one matrix product."
         ),
         capabilities=(
-            _uniform(),
+            _uniform(note=_LARGE_KAPPA_NOTE),
             NearFieldCapability(
                 solver="wrangler",
                 kernels=_COMPRESSED_KERNELS,
@@ -269,7 +293,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
         storage="compressed matrices",
         summary="PDE-conforming tables, one matrix product per neighbour.",
         capabilities=(
-            _uniform(),
+            _uniform(note=_LARGE_KAPPA_NOTE),
             NearFieldCapability(
                 solver="wrangler",
                 kernels=_COMPRESSED_KERNELS,
@@ -291,7 +315,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
             "Tables cut to low rank at rounding level; mirrored neighbours share "
             "one matrix product."
         ),
-        capabilities=(_uniform(),),
+        capabilities=(_uniform(note=_LARGE_KAPPA_NOTE),),
     ),
     "svd": NearFieldMethodSpec(
         name="svd",
@@ -303,7 +327,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
         summary=(
             "Tables cut to low rank at rounding level, one product per neighbour."
         ),
-        capabilities=(_uniform(),),
+        capabilities=(_uniform(note=_LARGE_KAPPA_NOTE),),
     ),
     "sog": NearFieldMethodSpec(
         name="sog",
@@ -314,9 +338,14 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
         storage="one-dimensional factors, less than 0.1 MB, and work arrays",
         summary=(
             "Sum of Gaussians with one-dimensional factors, no 3D matrices. The "
-            "error follows the tolerance."
+            "error follows the tolerance down to about 1e-12."
         ),
-        capabilities=(_uniform(note="adaptive trees are not supported"),),
+        capabilities=(
+            _uniform(
+                note="adaptive trees are not supported; also builds for Yukawa "
+                "kernels with a large kappa * box size, where the other tables fail"
+            ),
+        ),
     ),
     "plain": NearFieldMethodSpec(
         name="plain",
@@ -333,7 +362,8 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
                 dims=(1, 2, 3),
                 adaptive=True,
                 targets=("cpu", "gpu"),
-                dtypes=("fp64", "fp32", "complex128", "complex64"),
+                dtypes=("fp64", "fp32", "fp16", "complex128", "complex64"),
+                note="there are no fp16 tables; with fp16 the wrangler works in fp32",
             ),
         ),
     ),
@@ -358,6 +388,33 @@ def validate_density_kind(value: Any) -> DensityKind:
 # {{{ memory estimates
 
 
+def _parity_counts(quad_order: int) -> tuple[list[int], list[int], list[int]]:
+    """Count modes by parity class: active and muted source modes, and nodes.
+
+    A Chebyshev mode is muted if it has degree 4 or more on every axis. The
+    third list has the even and odd parts of functions on the nodes.
+    """
+    q = quad_order
+    # By number of odd axes; the first entry counts even degrees.
+    all_1d = (q + 1) // 2, q // 2
+    muted_1d = max(0, (q + 1) // 2 - 2), max(0, q // 2 - 2)
+    odd = [mask.bit_count() for mask in range(8)]
+    nodes = [all_1d[0] ** (3 - n) * all_1d[1] ** n for n in odd]
+    muted = [muted_1d[0] ** (3 - n) * muted_1d[1] ** n for n in odd]
+    active = [a - m for a, m in zip(nodes, muted, strict=True)]
+    return active, muted, nodes
+
+
+def _low_rank_sum(quad_order: int, n_src: int) -> int:
+    """Return an upper bound for the sum of the three ranks of ``"svd"``.
+
+    The two terms bound the ranks measured at orders 2 to 12 for the Laplace
+    kernel and the Yukawa kernel up to ``kappa * box size = 5``.
+    """
+    q = quad_order
+    return min(3 * n_src, max(130 * q - 280, math.ceil(8.9 * q * q)))
+
+
 def estimate_near_field_memory(
     method: NearFieldMethod,
     *,
@@ -368,37 +425,63 @@ def estimate_near_field_memory(
 ) -> NearFieldEstimate:
     """Estimate the memory of *method* in the uniform 3D solver.
 
-    The formulas count the matrices of a real kernel and the arrays that the
-    solver keeps. They are meant to be a little too large.
-    ``solver.near_field_report()`` gives the true numbers after the build.
+    This counts the arrays that the solver keeps for a real kernel, from the
+    sizes of the modes and of the grid, and adds a margin. The estimate is an
+    upper bound for what ``solver.near_field_report()`` gives after a solve, as
+    long as solvers of other grid sizes do not share the table. The result of a
+    solve and other arrays that live only during it are not counted, except the
+    two arrays of the sum of Gaussians.
 
     :raises ValueError: for ``"plain"``, which the uniform solver does not have.
     """
     q = int(quad_order)
     n_q = q**3
-    m_src = n_q - max(0, q - 4) ** 3
-    nodes = n_boxes * n_q
     if method == "sog":
         n_terms = 24 + 2.0 * q + 3.5 * max(0.0, -math.log10(tol))
         return NearFieldEstimate(
-            table_bytes=int(16 * n_terms * q * q) + 4096, work_bytes=16 * nodes
+            table_bytes=int(16 * n_terms * q * q) + 4096,
+            work_bytes=16 * n_boxes * n_q,
         )
-    if method in ("pde", "folded_pde"):
-        m_tgt = min(n_q, max(1, 3 * q - 4) ** 2)
-        table = 8 * (3.3 * m_src * m_tgt + 3 * n_q * m_tgt / 8)
-        folded = 8 * 7 * m_src * m_tgt / 2
-    elif method in ("svd", "folded_svd"):
-        m_tgt = n_q
-        rank = min(m_src, 3.6 * q * q)
-        table = 8 * (3 * rank * (m_src + n_q) + n_q * n_q / 6)
-        folded = 8 * 7 * m_src * m_tgt / 2
-    else:
+    if method not in ("pde", "folded_pde", "svd", "folded_svd"):
         raise ValueError(f"no memory estimate for near-field method {method!r}")
-    work = 8.0 * n_boxes * (m_src + m_tgt)
-    if method.startswith("folded"):
-        work = 2.5 * work + folded + 4.5e6 * max(1, n_threads)
+    from volumential.fmm.list1_factored_table import (
+        _default_harm_deg_3d,
+        _solid_harmonic_axis_parities_3d,
+    )
+
+    active, muted, nodes = _parity_counts(q)
+    m_src = sum(active)
+    n_oct = ((q + 1) // 2) ** 3
+    table = 2 * q * q + sum(a * m for a, m in zip(active, muted, strict=True))
+    if method in ("pde", "folded_pde"):
+        par = _solid_harmonic_axis_parities_3d(_default_harm_deg_3d(q))
+        targets = [min(par.count(k), nodes[k]) for k in range(8)]
+        m_tgt = sum(targets)
+        table += 3 * m_src * m_tgt + n_oct * (m_tgt + n_q)
+        table += sum(a * t + 5 * t * t for a, t in zip(active, targets, strict=True))
+    else:
+        targets = nodes
+        m_tgt = n_q
+        half = (q + 1) // 2
+        table += _low_rank_sum(q, m_src) * (m_src + n_q)
+        table += half * (half + 1) * (half + 2) // 6 * n_q
+    if method in ("pde", "svd"):
+        work = 8 * n_boxes * (m_src + m_tgt)
+    else:
+        from volumential.fmm.list1_fold import fold_plan_bytes
+
+        groups = [0, *range(1, 8)] if method == "folded_pde" else [*range(1, 8)]
+        work = fold_plan_bytes(
+            active, targets, groups, n_boxes=n_boxes, n_threads=n_threads
+        )
+        if method == "folded_svd":
+            # The own box has a plan on all modes, and the nodes have an index.
+            work += 8 * n_boxes * n_q + fold_plan_bytes(
+                nodes, targets, [0], n_boxes=n_boxes, n_threads=n_threads
+            )
+        work += work // 20
     return NearFieldEstimate(
-        table_bytes=int(1.15 * table) + 8192, work_bytes=int(work)
+        table_bytes=int(1.02 * 8 * table) + 4096, work_bytes=int(work) + 4096
     )
 
 
@@ -462,9 +545,9 @@ def _uniform_order(
     if not auto_folds_uniform_grid(quad_order=quad_order, n_boxes=n_boxes):
         return ["pde", "svd", "folded_pde", "folded_svd", "sog"], (
             "folding is not the default at order 2 and on very small grids, where "
-            "it can be slower"
+            "a solve takes about a millisecond with either method"
         )
-    why = "it leads the timings in the user guide among the methods allowed here"
+    why = "it is the first of the usual order of the timings that is allowed here"
     if n_threads >= _SOG_MIN_THREADS:
         return ["folded_pde", "folded_svd", "sog", "pde", "svd"], why
     return ["folded_pde", "folded_svd", "pde", "sog", "svd"], why
@@ -552,8 +635,12 @@ def select_near_field_method(
     """
     if isinstance(dim, bool) or not isinstance(dim, int) or dim not in (1, 2, 3):
         raise ValueError(f"dim must be 1, 2, or 3, got {dim!r}")
-    if isinstance(quad_order, bool) or int(quad_order) < 1:
-        raise ValueError(f"quad_order must be >= 1, got {quad_order!r}")
+    if (
+        isinstance(quad_order, bool)
+        or int(quad_order) != quad_order
+        or quad_order < 1
+    ):
+        raise ValueError(f"quad_order must be an integer >= 1, got {quad_order!r}")
     q = int(quad_order)
     tol_val = float(tol)
     if not math.isfinite(tol_val) or not (0.0 < tol_val < 1.0):
@@ -577,6 +664,7 @@ def select_near_field_method(
         fits = (
             not adaptive
             and dim == 3
+            and q >= 2
             and family in ("laplace", "yukawa")
             and where == "cpu"
             and execution == "c"
@@ -585,6 +673,8 @@ def select_near_field_method(
         solver = "uniform" if fits else "wrangler"
     elif solver not in get_args(NearFieldSolver):
         raise ValueError(f"solver must be 'uniform' or 'wrangler', got {solver!r}")
+    if solver == "uniform" and q < 2:
+        raise ValueError(f"the uniform solver needs quad_order >= 2, got {q}")
     if max_memory_bytes is not None:
         if solver != "uniform":
             raise ValueError(
@@ -742,6 +832,7 @@ __all__ = [
     "NearFieldUnsupportedError",
     "estimate_near_field_memory",
     "format_near_field_table",
+    "refuse_near_field_method",
     "select_near_field_method",
     "validate_density_kind",
     "validate_near_field",

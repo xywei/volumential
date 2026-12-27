@@ -25,20 +25,17 @@ from volumential.fmm._list1_fold_kernels import (
     list1_fold_schedule,
     native_c_fold_kernel,
 )
-from volumential.fmm.list1_fold import aligned_empty, parity_sign
+from volumential.fmm.list1_fold import (
+    CHUNK_BYTES,
+    COPY_BYTES,
+    aligned_empty,
+    parity_sign,
+)
 
 
 if TYPE_CHECKING:
     from volumential.fmm.list1_fold import FoldStep, List1FoldPlan
 
-
-#: Bytes of row data one thread works on at a time. Measured: smaller chunks lose
-#: more to the extra calls than they gain from the cache.
-_CHUNK_BYTES: int = 2 * 1024 * 1024
-
-#: Up to this many bytes per right-hand side, the modes are copied to arrays of
-#: the runner. The copy is cheaper than the argument checks of an unbound call.
-_COPY_BYTES: int = 2 * 1024 * 1024
 
 #: Bytes of row data in one OpenCL launch.
 _DEVICE_BATCH_BYTES: int = 128 * 1024 * 1024
@@ -225,7 +222,7 @@ class NativeCRunner:
             tile,
             lambda s: (
                 threads
-                * max(1, _CHUNK_BYTES // max(1, _row_bytes(plan, s) * tile))
+                * max(1, CHUNK_BYTES // max(1, _row_bytes(plan, s) * tile))
                 * tile
             ),
         )
@@ -252,7 +249,7 @@ class NativeCRunner:
         self._edge: tuple[np.ndarray, np.ndarray, list[Any]] | None = None
         n_in, n_out = plan.parts * plan.n_src, plan.parts * plan.n_tgt
         n_box = max(plan.n_sbox * n_in, plan.n_tbox * n_out)
-        if 0 < n_box * real.itemsize <= _COPY_BYTES and plan.steps:
+        if 0 < n_box * real.itemsize <= COPY_BYTES and plan.steps:
             a = aligned_empty((plan.n_sbox, 1, n_in), real)
             b = aligned_empty((plan.n_tbox, 1, n_out), real)
             ends = [k.bind(**kw) for k, kw in self._end_calls(a, b, 0)]
