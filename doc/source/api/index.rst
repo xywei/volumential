@@ -28,6 +28,10 @@ Module map
 2. Mesh, adaptive tree, and geometry
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+* :mod:`volumential.tree` — Layer-1 dimension-generic 2D/3D tree geometry
+  (:mod:`~volumential.tree.geometry`), flat-array adaptive quadtree/octree and
+  List-1/2/3/4 builders (:mod:`~volumential.tree.adaptive`), and sparse occupied
+  box-tree hierarchies (:mod:`~volumential.tree.occupied`).
 * :mod:`volumential.mesh.meshgen` — uniform and graded box-mesh construction and
   tensor-product Gauss-Legendre volume quadrature nodes.
 * :mod:`volumential.mesh.tree` — :class:`~volumential.mesh.tree.BoxTree`
@@ -49,6 +53,11 @@ Module map
   and drift checks.
 * :mod:`volumential.kernels.gaussian` — smooth Gaussian test densities and exact
   reference potentials.
+* :mod:`volumential.kernels.greens` — vectorized analytical 2D/3D scalar and
+  vector free-space Green's function and addition-theorem evaluators.
+* :mod:`volumential.kernels.special_functions` — Schmidt-normalized Legendre
+  and solid harmonics, reduced spherical Bessel/Hankel recurrences, Chebyshev
+  transforms, and orthonormal Legendre shift matrices.
 * :mod:`volumential.extensions.mixed_laplace` — mixed second-derivative Laplace
   and screened kernels and table assembly helpers.
 * :mod:`volumential.extensions.function_extension` — layer-potential extension of

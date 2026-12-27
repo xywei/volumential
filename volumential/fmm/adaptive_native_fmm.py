@@ -29,17 +29,10 @@ automatic pure-NumPy/SciPy fallback when no C99 compiler is available:
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import hashlib
 import math
-import os
 import platform
 import resource
-import shutil
-import subprocess
-import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -49,18 +42,46 @@ from typing import Any, Literal
 import numpy as np
 from scipy.special import hankel1, iv, j0, jv, kv, roots_legendre
 
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_FAST_FLAGS,
+    CachedNativeLibrary,
+    as_f64_ptr as _dp,
+    as_i32_ptr as _i32p,
+    as_u8_ptr as _u8p,
+    cpu_isa_fingerprint,
+    private_native_cache_dir,
+    probe_c99_compiler,
+)
+from volumential.kernels.greens import direct_scalar_eval_numpy
+from volumential.kernels.special_functions import (
+    eval_reduced_bessel_i_3d as _eval_reduced_bessel_i_np,
+    eval_reduced_bessel_k_3d as _eval_reduced_bessel_k_np,
+    eval_schmidt_solid_harmonics as _eval_schmidt_solid_harmonics_np,
+    schmidt_diff_csr as _schmidt_diff_csr,
+    schmidt_mode_parities as _schmidt_mode_parities,
+    schmidt_recurrence_tables as _schmidt_recurrence_tables,
+)
+from volumential.tree.adaptive import (
+    AdaptiveBackendMode,
+    AdaptiveTree,
+    AdaptiveTreeConfig,
+    Level3DConePlan as _Level3DConePlan,
+    build_3d_cone_plans as _build_3d_cone_plans,
+    build_adaptive_tree_numpy as _build_adaptive_tree_numpy,
+)
+from volumential.tree.geometry import (
+    PointsLayout,
+    canonical_list2_cone_tables_3d as _canonical_list2_cone_tables,
+    compute_bounding_cube,
+    normalize_points as _normalize_points,
+)
+
 
 #: Supported kernel families for the adaptive native FMM.
 AdaptiveKernelKind = Literal["laplace", "yukawa", "helmholtz"]
 
 #: Supported kernel normalizations (PDE Green's function or raw kernel).
 KernelNormalization = Literal["green", "raw"]
-
-#: Execution backend selector (``'auto'`` prefers compiled C99+OpenMP).
-AdaptiveBackendMode = Literal["auto", "c", "numpy"]
-
-#: Explicit layout selector for point coordinate arrays.
-PointsLayout = Literal["auto", "dxN", "Nxd"]
 
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 _INV_2PI: float = 1.0 / (2.0 * math.pi)
@@ -70,32 +91,6 @@ _NEG_INV_2PI: float = -1.0 / (2.0 * math.pi)
 # ---------------------------------------------------------------------------
 # 1. Public Configuration, Tree, Timing, and Result Dataclasses
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class AdaptiveTreeConfig:
-    """Configuration for adaptive 2D quadtree / 3D octree construction.
-
-    Parameters
-    ----------
-    max_leaf_size:
-        Maximum source or target points per leaf box before subdivision.
-        When ``None``, a tuned default is selected from ``(dim, tol, kernel)``.
-    max_level:
-        Maximum tree depth (``1 <= max_level <= 24``).
-    max_memory_bytes:
-        Explicit flat C arena memory budget in bytes for tree and interaction
-        list allocation. Exceeding this budget raises :class:`MemoryError`.
-    backend:
-        Execution backend: ``'auto'`` (compiled C99+OpenMP when available,
-        falling back to NumPy), ``'c'`` (require compiled C99+OpenMP), or
-        ``'numpy'`` (pure-NumPy/SciPy reference path).
-    """
-
-    max_leaf_size: int | None = None
-    max_level: int = 20
-    max_memory_bytes: int = 2 * 1024 * 1024 * 1024
-    backend: AdaptiveBackendMode = "auto"
 
 
 @dataclass(frozen=True)
@@ -119,56 +114,6 @@ class AdaptiveFMMTiming:
     n_leaves: int
     max_depth: int
     order: int
-    backend: str
-
-
-@dataclass
-class AdaptiveTree:
-    """Pointerless flat-array adaptive 2D quadtree or 3D octree with Lists 1--4.
-
-    All box arrays are stored in breadth-first (level-contiguous) order, with
-    particle coordinates reordered into leaf-contiguous Structure-of-Arrays
-    (SoA) buffers for unit-stride SIMD evaluation.
-    """
-
-    dim: int
-    same_src_tgt: bool
-    n_src: int
-    n_tgt: int
-    n_boxes: int
-    n_leaves: int
-    max_depth: int
-    root_center: np.ndarray
-    root_extent: float
-    parent: np.ndarray
-    level: np.ndarray
-    children: np.ndarray
-    is_leaf: np.ndarray
-    coords_int: np.ndarray
-    centers: np.ndarray
-    level_box_starts: np.ndarray
-    leaf_boxes: np.ndarray
-    src_start: np.ndarray
-    src_end: np.ndarray
-    tgt_start: np.ndarray
-    tgt_end: np.ndarray
-    src_perm: np.ndarray
-    src_inv_perm: np.ndarray
-    tgt_perm: np.ndarray
-    tgt_inv_perm: np.ndarray
-    src_soa: np.ndarray
-    tgt_soa: np.ndarray
-    list1_offsets: np.ndarray
-    list1_boxes: np.ndarray
-    list2_offsets: np.ndarray
-    list2_boxes: np.ndarray
-    list3_offsets: np.ndarray
-    list3_boxes: np.ndarray
-    list4_offsets: np.ndarray
-    list4_boxes: np.ndarray
-    tree_build_s: float
-    list_build_s: float
-    arena_bytes: int
     backend: str
 
 
@@ -1672,324 +1617,6 @@ def _peak_rss_mb() -> float:
     if platform.system() == "Darwin":
         return float(ru) / (1024.0 * 1024.0)
     return float(ru) / 1024.0
-
-
-def _classify_list2_cone(dx: int, dy: int, dz: int) -> int:
-    """Map a 3D List-2 integer offset ``(dx, dy, dz)`` to cone ``0..5``."""
-    if dz >= 2:
-        return 0
-    if dz <= -2:
-        return 1
-    if dy >= 2:
-        return 2
-    if dy <= -2:
-        return 3
-    if dx >= 2:
-        return 4
-    return 5
-
-
-def _offset_to_local_frame(
-    dx: int, dy: int, dz: int, cone_id: int
-) -> tuple[int, int, int]:
-    """Map global offset ``(dx, dy, dz)`` into cone-local ``(du, dv, dd)``."""
-    if cone_id == 0:
-        return (dx, dy, dz)
-    if cone_id == 1:
-        return (dx, dy, -dz)
-    if cone_id == 2:
-        return (dz, dx, dy)
-    if cone_id == 3:
-        return (dz, dx, -dy)
-    if cone_id == 4:
-        return (dy, dz, dx)
-    return (dy, dz, -dx)
-
-
-@lru_cache(maxsize=1)
-def _canonical_list2_cone_tables() -> tuple[
-    tuple[np.ndarray, ...], np.ndarray, np.ndarray
-]:
-    """Build canonical 3D 6-cone offset tables and 343-entry lookup tables."""
-    cone_lists: list[list[tuple[int, int, int]]] = [[] for _ in range(6)]
-    cone_lut = np.full(343, -1, dtype=np.int32)
-    cid_lut = np.full(343, -1, dtype=np.int32)
-    for dx in range(-3, 4):
-        for dy in range(-3, 4):
-            for dz in range(-3, 4):
-                if max(abs(dx), abs(dy), abs(dz)) < 2:
-                    continue
-                cone = _classify_list2_cone(dx, dy, dz)
-                local_off = _offset_to_local_frame(dx, dy, dz, cone)
-                key = ((dx + 3) * 7 + (dy + 3)) * 7 + (dz + 3)
-                cone_lut[key] = cone
-                cid_lut[key] = len(cone_lists[cone])
-                cone_lists[cone].append(local_off)
-    cone_arrays = tuple(
-        np.ascontiguousarray(lst, dtype=np.int32) for lst in cone_lists
-    )
-    return cone_arrays, cone_lut, cid_lut
-
-
-@lru_cache(maxsize=64)
-def _schmidt_recurrence_tables(
-    order: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return 3D Schmidt solid-harmonic recurrence tables ``(a, b, sec, sub)``."""
-    p = int(order)
-    n_modes = (p + 1) * (p + 1)
-    a_nm = np.zeros(n_modes, dtype=np.float64)
-    b_nm = np.zeros(n_modes, dtype=np.float64)
-    sec_c = np.zeros(p + 1, dtype=np.float64)
-    sub_c = np.zeros(p + 1, dtype=np.float64)
-    for m in range(p + 1):
-        sec_c[m] = 1.0 if m == 0 else math.sqrt((2.0 * m - 1.0) / (2.0 * m))
-        sub_c[m] = math.sqrt(2.0 * m + 1.0)
-    for n in range(p + 1):
-        for m in range(n - 1):
-            denom = math.sqrt(float(n * n - m * m))
-            a_val = (2.0 * n - 1.0) / denom
-            b_val = math.sqrt(float((n - 1) * (n - 1) - m * m)) / denom
-            a_nm[n * (n + 1) + m] = a_val
-            b_nm[n * (n + 1) + m] = b_val
-            if m > 0:
-                a_nm[n * (n + 1) - m] = a_val
-                b_nm[n * (n + 1) - m] = b_val
-    for arr in (a_nm, b_nm, sec_c, sub_c):
-        arr.setflags(write=False)
-    return a_nm, b_nm, sec_c, sub_c
-
-
-@lru_cache(maxsize=64)
-def _schmidt_mode_parities(order: int) -> np.ndarray:
-    """Return 3-bit ``(x, y, z)`` octant parity codes ``0..7`` for real SH."""
-    p = int(order)
-    n_sh = (p + 1) ** 2
-    pars = np.empty(n_sh, dtype=np.int32)
-    for n in range(p + 1):
-        base = n * n
-        pars[base] = (n & 1) << 2
-        for k in range(1, n + 1):
-            pz = (n - k) & 1
-            px_cos = k & 1
-            px_sin = (k - 1) & 1
-            pars[base + 2 * k - 1] = px_cos | (pz << 2)
-            pars[base + 2 * k] = px_sin | (1 << 1) | (pz << 2)
-    pars.setflags(write=False)
-    return pars
-
-
-def _eval_reduced_bessel_i_np(order: int, z: np.ndarray) -> np.ndarray:
-    """Evaluate ``f_n(z) = (2n+1)!! i_n(z) / z^n`` stably for ``n = 0..order``."""
-    p = int(order)
-    za = np.asarray(z, dtype=np.float64)
-    z2 = za * za
-    z_max = float(np.max(za)) if za.size else 0.0
-    n_start = p + 28
-    if z_max > 0.0:
-        n_start = max(
-            n_start,
-            math.ceil(z_max + 4.5 * math.sqrt(max(z_max, 1.0)) + 28.0),
-        )
-    out = np.empty((za.shape[0], p + 1), dtype=np.float64)
-    q_next = np.zeros_like(za)
-    q_curr = np.ones_like(za)
-    for n in range(n_start, 0, -1):
-        if n <= p:
-            out[:, n] = q_curr
-        coef = 1.0 / float((2 * n + 1) * (2 * n + 3))
-        q_prev = q_curr + (coef * z2) * q_next
-        q_next = q_curr
-        q_curr = q_prev
-        if (n & 31) == 0:
-            big = q_curr > 1.0e100
-            if np.any(big):
-                sc = np.where(big, 1.0 / np.where(big, q_curr, 1.0), 1.0)
-                q_curr = q_curr * sc
-                q_next = q_next * sc
-                if n <= p:
-                    out[:, n : p + 1] *= sc[:, None]
-    out[:, 0] = q_curr
-    small = za < 1.0e-3
-    f0 = np.where(
-        small,
-        1.0 + z2 * (1.0 / 6.0 + z2 * (1.0 / 120.0 + z2 / 5040.0)),
-        np.sinh(np.where(small, 1.0, za)) / np.where(small, 1.0, za),
-    )
-    scale = f0 / out[:, 0]
-    out *= scale[:, None]
-    return out
-
-
-def _eval_reduced_bessel_k_np(order: int, z: np.ndarray) -> np.ndarray:
-    """Evaluate ``g_n(z) = (2/pi) z^(n+1) k_n(z) / (2n-1)!!`` for ``n=0..order``."""
-    p = int(order)
-    za = np.asarray(z, dtype=np.float64)
-    z2 = za * za
-    out = np.empty((za.shape[0], p + 1), dtype=np.float64)
-    ez = np.exp(-za)
-    out[:, 0] = ez
-    if p >= 1:
-        out[:, 1] = ez * (1.0 + za)
-    for n in range(1, p):
-        coef = 1.0 / float((2 * n + 1) * (2 * n - 1))
-        out[:, n + 1] = out[:, n] + (coef * z2) * out[:, n - 1]
-    return out
-
-
-def _eval_schmidt_solid_harmonics_np(
-    order: int,
-    xh: np.ndarray,
-    yh: np.ndarray,
-    zh: np.ndarray,
-    gamma: float = 0.0,
-) -> np.ndarray:
-    """Evaluate Schmidt-normalized 3D regular solid harmonics ``R_{n,m}``."""
-    p = int(order)
-    n_pts = int(xh.shape[0])
-    n_sh = (p + 1) * (p + 1)
-    if n_pts == 0:
-        return np.empty((0, n_sh), dtype=np.float64)
-    a_nm, b_nm, sec_c, sub_c = _schmidt_recurrence_tables(p)
-    r2 = xh * xh + yh * yh + zh * zh
-    out = np.empty((n_pts, n_sh), dtype=np.float64)
-    sqrt2 = math.sqrt(2.0)
-
-    cm = np.ones(n_pts, dtype=np.float64)
-    sm = np.zeros(n_pts, dtype=np.float64)
-    for m in range(p + 1):
-        if m > 0:
-            sc = sec_c[m]
-            nc = sc * (xh * cm - yh * sm)
-            ns = sc * (yh * cm + xh * sm)
-            cm, sm = nc, ns
-        c2, s2 = cm, sm
-        if m == 0:
-            out[:, 0] = c2
-        else:
-            base = m * m + 2 * m - 1
-            out[:, base] = sqrt2 * c2
-            out[:, base + 1] = sqrt2 * s2
-        if m + 1 <= p:
-            sb = sub_c[m] * zh
-            c1, s1 = sb * c2, sb * s2
-            n1 = m + 1
-            if m == 0:
-                out[:, n1 * n1] = c1
-            else:
-                base = n1 * n1 + 2 * m - 1
-                out[:, base] = sqrt2 * c1
-                out[:, base + 1] = sqrt2 * s1
-            for n in range(m + 2, p + 1):
-                idx_p = n * (n + 1) + m
-                an_z = a_nm[idx_p] * zh
-                bn_r2 = b_nm[idx_p] * r2
-                c0 = an_z * c1 - bn_r2 * c2
-                if m == 0:
-                    out[:, n * n] = c0
-                else:
-                    s0 = an_z * s1 - bn_r2 * s2
-                    base = n * n + 2 * m - 1
-                    out[:, base] = sqrt2 * c0
-                    out[:, base + 1] = sqrt2 * s0
-                    s2, s1 = s1, s0
-                c2, c1 = c1, c0
-
-    if gamma > 0.0:
-        fn = _eval_reduced_bessel_i_np(p, gamma * np.sqrt(r2))
-        for n in range(p + 1):
-            out[:, n * n : (n + 1) ** 2] *= fn[:, n : n + 1]
-    return out
-
-
-@lru_cache(maxsize=64)
-def _schmidt_diff_csr(
-    order: int,
-) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-]:
-    """Build exact sparse CSR differentiation operators ``(Dx, Dy, Dz)`` on
-    Schmidt-normalized 3D Laplace solid harmonics ``R`` (``dR/dx = Dx @ R``).
-    """
-    p = int(order)
-    n_sh = (p + 1) * (p + 1)
-    sqrt2 = math.sqrt(2.0)
-
-    def _idx_c(n: int, m: int) -> int:
-        return n * n if m == 0 else n * n + 2 * m - 1
-
-    def _idx_s(n: int, m: int) -> int:
-        return n * n + 2 * m
-
-    dx_rows: list[list[tuple[int, float]]] = [[] for _ in range(n_sh)]
-    dy_rows: list[list[tuple[int, float]]] = [[] for _ in range(n_sh)]
-    dz_rows: list[list[tuple[int, float]]] = [[] for _ in range(n_sh)]
-
-    for n in range(1, p + 1):
-        # m = 0: R_{n,0} = C_n^0; R_{n-1, +1} = sqrt2 * C_{n-1}^1
-        i0 = _idx_c(n, 0)
-        dz_rows[i0].append((_idx_c(n - 1, 0), float(n)))
-        if n >= 2:
-            c_xy = -math.sqrt(float(n * (n - 1))) / sqrt2
-            dx_rows[i0].append((_idx_c(n - 1, 1), c_xy))
-            dy_rows[i0].append((_idx_s(n - 1, 1), c_xy))
-
-        for m in range(1, n + 1):
-            ic = _idx_c(n, m)
-            is_ = _idx_s(n, m)
-            if m <= n - 1:
-                cz = math.sqrt(float(n * n - m * m))
-                dz_rows[ic].append((_idx_c(n - 1, m), cz))
-                dz_rows[is_].append((_idx_s(n - 1, m), cz))
-
-            alpha = 0.5 * math.sqrt(float((n + m) * (n + m - 1)))
-            if m == 1:
-                # C_{n-1}^0 = R_{n-1, 0}, while R_{n, +/-1} = sqrt2 * (C, S)_n^1
-                a_s = alpha * sqrt2
-                dx_rows[ic].append((_idx_c(n - 1, 0), a_s))
-                dy_rows[is_].append((_idx_c(n - 1, 0), a_s))
-            else:
-                dx_rows[ic].append((_idx_c(n - 1, m - 1), alpha))
-                dx_rows[is_].append((_idx_s(n - 1, m - 1), alpha))
-                dy_rows[ic].append((_idx_s(n - 1, m - 1), -alpha))
-                dy_rows[is_].append((_idx_c(n - 1, m - 1), alpha))
-
-            if m + 1 <= n - 1:
-                beta = 0.5 * math.sqrt(float((n - m) * (n - m - 1)))
-                dx_rows[ic].append((_idx_c(n - 1, m + 1), -beta))
-                dx_rows[is_].append((_idx_s(n - 1, m + 1), -beta))
-                dy_rows[ic].append((_idx_s(n - 1, m + 1), -beta))
-                dy_rows[is_].append((_idx_c(n - 1, m + 1), beta))
-
-    def _pack(
-        rows: list[list[tuple[int, float]]],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        offs = np.zeros(n_sh + 1, dtype=np.int32)
-        cols_l: list[int] = []
-        vals_l: list[float] = []
-        for r, entries in enumerate(rows):
-            for c_id, val in entries:
-                cols_l.append(c_id)
-                vals_l.append(val)
-            offs[r + 1] = len(cols_l)
-        return (
-            np.ascontiguousarray(offs, dtype=np.int32),
-            np.ascontiguousarray(cols_l, dtype=np.int32),
-            np.ascontiguousarray(vals_l, dtype=np.float64),
-        )
-
-    ox, cx, vx = _pack(dx_rows)
-    oy, cy, vy = _pack(dy_rows)
-    oz, cz, vz = _pack(dz_rows)
-    return ox, cx, vx, oy, cy, vy, oz, cz, vz
 
 
 @lru_cache(maxsize=32)
@@ -6983,876 +6610,625 @@ void adaptive_fmm3d_l2p(
 # 4. Self-Contained C99+OpenMP Compiler Probe & Cached Library Loader
 # ---------------------------------------------------------------------------
 
-_C_LIB_LOCK = threading.Lock()
-_C_LIB_CACHE: list[ctypes.CDLL | None] = [None]
-_C_PROBE_CACHE: list[tuple[bool, str | None, bool, bool] | None] = [None]
-
-
 def _cpu_isa_tag() -> str:
     """Return a neutral CPU ISA fingerprint for ``-march=native`` cache keys."""
-    arch = platform.machine() or "unknown"
-    tokens: list[str] = []
-    try:
-        with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                if line.lower().startswith(("flags", "features")):
-                    _, _, rhs = line.partition(":")
-                    tokens = sorted(set(rhs.strip().split()))
-                    break
-    except OSError:
-        tokens = []
-    return f"{arch}:{' '.join(tokens)}"
+    return cpu_isa_fingerprint(include_all_flags=True)
 
 
 def _cache_dir() -> Path:
     """Return private persistent disk cache dir for compiled C shared objects."""
-    override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
-    if override:
-        target = Path(override) / "adaptive_native_fmm"
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return target
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg else (Path.home() / ".cache")
-    try:
-        target = base / "volumential" / "adaptive_native_fmm"
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return target
-    except OSError:
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        target = (
-            Path(tempfile.gettempdir()) / f"volumential_adaptive_native_fmm_{uid}"
-        )
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return target
+    return private_native_cache_dir(
+        "adaptive_native_fmm", prefer_home_cache=True
+    )
 
 
 def _probe_compiler() -> tuple[bool, str | None, bool, bool]:
     """Probe for a working C99 compiler, OpenMP support, and ``-march=native``."""
-    cached = _C_PROBE_CACHE[0]
-    if cached is not None:
-        return cached
-    with _C_LIB_LOCK:
-        cached = _C_PROBE_CACHE[0]
-        if cached is not None:
-            return cached
-        candidates: list[str] = []
-        for env_var in ("VOLUMENTIAL_CC", "CC"):
-            val = os.environ.get(env_var)
-            if val:
-                candidates.append(val)
-        candidates.extend(["gcc", "cc", "clang"])
-
-        cc_path: str | None = None
-        for cand in candidates:
-            found = shutil.which(cand)
-            if found:
-                cc_path = found
-                break
-        if cc_path is None:
-            res = (False, None, False, False)
-            _C_PROBE_CACHE[0] = res
-            return res
-
-        has_omp = False
-        has_native = False
-        with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "probe.c"
-            out = Path(td) / "probe.so"
-            src.write_text("int f(void) { return 1; }\n", encoding="utf-8")
-            p_base = subprocess.run(
-                [
-                    cc_path,
-                    "-O3",
-                    "-std=c99",
-                    "-fPIC",
-                    "-shared",
-                    str(src),
-                    "-o",
-                    str(out),
-                ],
-                check=False,
-                capture_output=True,
-            )
-            if p_base.returncode != 0:
-                res = (False, None, False, False)
-                _C_PROBE_CACHE[0] = res
-                return res
-            p_nat = subprocess.run(
-                [
-                    cc_path,
-                    "-O3",
-                    "-std=c99",
-                    "-fPIC",
-                    "-shared",
-                    "-march=native",
-                    str(src),
-                    "-o",
-                    str(out),
-                ],
-                check=False,
-                capture_output=True,
-            )
-            has_native = p_nat.returncode == 0
-            src_omp = Path(td) / "probe_omp.c"
-            src_omp.write_text(
-                "#include <omp.h>\nint f(void) { return omp_get_max_threads(); }\n",
-                encoding="utf-8",
-            )
-            p_omp = subprocess.run(
-                [
-                    cc_path,
-                    "-O3",
-                    "-std=c99",
-                    "-fPIC",
-                    "-shared",
-                    "-fopenmp",
-                    str(src_omp),
-                    "-o",
-                    str(out),
-                ],
-                check=False,
-                capture_output=True,
-            )
-            has_omp = p_omp.returncode == 0
-
-        res = (True, cc_path, has_omp, has_native)
-        _C_PROBE_CACHE[0] = res
-        return res
+    return probe_c99_compiler()
 
 
 def adaptive_native_c_available() -> bool:
     """Return ``True`` when a working C99 compiler is available."""
-    ok, _, _, _ = _probe_compiler()
+    ok, _, _, _ = probe_c99_compiler()
     return ok
 
 
-def _dp(arr: np.ndarray | None) -> Any:
-    """Return ``ctypes.POINTER(ctypes.c_double)`` or ``None``."""
-    if arr is None:
-        return None
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+def _bind_adaptive_clib_signatures(lib: ctypes.CDLL) -> None:
+    """Attach exact ``argtypes`` and ``restype`` to every adaptive FMM C symbol."""
+    c_vp = ctypes.c_void_p
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+    c_f64 = ctypes.c_double
+
+    lib.adaptive_tree_build.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i64,
+        c_i32p,
+    ]
+    lib.adaptive_tree_build.restype = c_vp
+
+    lib.adaptive_tree_get_sizes.argtypes = [c_vp, c_i32p, c_dp, c_i64p]
+    lib.adaptive_tree_get_sizes.restype = None
+
+    lib.adaptive_tree_export_and_free.argtypes = [
+        c_vp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_u8p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+    ]
+    lib.adaptive_tree_export_and_free.restype = None
+
+    lib.adaptive_list1_p2p_2d_real.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_list1_p2p_2d_real.restype = None
+
+    lib.adaptive_list1_p2p_2d_helm.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_list1_p2p_2d_helm.restype = None
+
+    lib.adaptive_direct_2d_real.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_direct_2d_real.restype = None
+
+    lib.adaptive_direct_2d_helm.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_direct_2d_helm.restype = None
+
+    lib.adaptive_list1_p2p_3d.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_list1_p2p_3d.restype = None
+
+    lib.adaptive_direct_3d.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_direct_3d.restype = None
+
+    lib.adaptive_lap2d_far_eval.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_u8p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_lap2d_far_eval.restype = c_i32
+
+    lib.adaptive_bessel2d_far_eval.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_u8p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_bessel2d_far_eval.restype = c_i32
+
+    lib.adaptive_fmm3d_p2m.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_p2m.restype = None
+
+    lib.adaptive_fmm3d_m2m_level.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_u8p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_m2m_level.restype = None
+
+    lib.adaptive_fmm3d_l2l_level.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_u8p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_l2l_level.restype = None
+
+    lib.adaptive_fmm3d_m2l_axis_pair.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_m2l_axis_pair.restype = c_i32
+
+    lib.adaptive_fmm3d_list3_m2p.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_list3_m2p.restype = None
+
+    lib.adaptive_fmm3d_list4_p2l.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_u8p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_list4_p2l.restype = None
+
+    lib.adaptive_fmm3d_l2p.argtypes = [
+        c_i32,
+        c_i32,
+        c_i32,
+        c_f64,
+        c_f64,
+        c_f64,
+        c_i32,
+        c_i32,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_i32p,
+        c_i32p,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.adaptive_fmm3d_l2p.restype = None
 
 
-def _i32p(arr: np.ndarray | None) -> Any:
-    """Return ``ctypes.POINTER(ctypes.c_int32)`` or ``None``."""
-    if arr is None:
-        return None
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
 
-
-def _u8p(arr: np.ndarray | None) -> Any:
-    """Return ``ctypes.POINTER(ctypes.c_uint8)`` or ``None``."""
-    if arr is None:
-        return None
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+_ADAPTIVE_NATIVE_LIB = CachedNativeLibrary(
+    source=_ADAPTIVE_C_SOURCE,
+    lib_prefix="libadaptive_native_fmm",
+    cache_namespace="adaptive_native_fmm",
+    bind_signatures=_bind_adaptive_clib_signatures,
+    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
+    prefer_home_cache=True,
+    raise_on_error=True,
+)
 
 
 def _get_adaptive_clib() -> ctypes.CDLL:
     """Compile (or load cached) C99 + OpenMP shared library."""
-    cached = _C_LIB_CACHE[0]
-    if cached is not None:
-        return cached
-    with _C_LIB_LOCK:
-        cached = _C_LIB_CACHE[0]
-        if cached is not None:
-            return cached
-        ok, cc_path, has_omp, has_native = _probe_compiler()
-        if not ok or cc_path is None:
-            raise RuntimeError(
-                "No working C99 compiler found for adaptive_native_fmm"
-            )
-
-        flags = [
-            "-O3",
-            "-std=c99",
-            "-fPIC",
-            "-shared",
-            "-fno-math-errno",
-            "-fno-trapping-math",
-            "-ffp-contract=fast",
-        ]
-        if has_native:
-            flags.append("-march=native")
-        if has_omp:
-            flags.append("-fopenmp")
-
-        isa_tag = _cpu_isa_tag() if has_native else "generic"
-        key = f"{cc_path}|{isa_tag}|{' '.join(flags)}|{_ADAPTIVE_C_SOURCE}"
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
-        cdir = _cache_dir()
-        if cdir.is_symlink():
-            raise RuntimeError(
-                f"Refusing to use symlinked native cache directory: {cdir}"
-            )
-        cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        so_path = cdir / f"libadaptive_native_fmm_{digest}.so"
-        if so_path.is_symlink():
-            raise RuntimeError(
-                f"Refusing to load symlinked shared library: {so_path}"
-            )
-
-        if not so_path.exists():
-            fd, tmp_c = tempfile.mkstemp(
-                prefix="adaptive_native_fmm_", suffix=".c", dir=str(cdir)
-            )
-            tmp_so = f"{so_path}.{os.getpid()}.tmp.so"
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(_ADAPTIVE_C_SOURCE)
-                cmd = [cc_path, *flags, tmp_c, "-o", tmp_so, "-lm"]
-                proc = subprocess.run(
-                    cmd, check=False, capture_output=True, text=True
-                )
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        "Failed to compile adaptive_native_fmm C library:\n"
-                        f"{proc.stderr}"
-                    )
-                os.replace(tmp_so, so_path)
-            finally:
-                for p in (tmp_c, tmp_so):
-                    if os.path.exists(p):
-                        with contextlib.suppress(OSError):
-                            os.unlink(p)
-
-        lib = ctypes.CDLL(str(so_path))
-        c_vp = ctypes.c_void_p
-        c_dp = ctypes.POINTER(ctypes.c_double)
-        c_i32p = ctypes.POINTER(ctypes.c_int32)
-        c_i64p = ctypes.POINTER(ctypes.c_int64)
-        c_u8p = ctypes.POINTER(ctypes.c_uint8)
-        c_i32 = ctypes.c_int32
-        c_i64 = ctypes.c_int64
-        c_f64 = ctypes.c_double
-
-        lib.adaptive_tree_build.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i64,
-            c_i32p,
-        ]
-        lib.adaptive_tree_build.restype = c_vp
-
-        lib.adaptive_tree_get_sizes.argtypes = [c_vp, c_i32p, c_dp, c_i64p]
-        lib.adaptive_tree_get_sizes.restype = None
-
-        lib.adaptive_tree_export_and_free.argtypes = [
-            c_vp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_u8p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-        ]
-        lib.adaptive_tree_export_and_free.restype = None
-
-        lib.adaptive_list1_p2p_2d_real.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_list1_p2p_2d_real.restype = None
-
-        lib.adaptive_list1_p2p_2d_helm.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_list1_p2p_2d_helm.restype = None
-
-        lib.adaptive_direct_2d_real.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_direct_2d_real.restype = None
-
-        lib.adaptive_direct_2d_helm.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_direct_2d_helm.restype = None
-
-        lib.adaptive_list1_p2p_3d.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_list1_p2p_3d.restype = None
-
-        lib.adaptive_direct_3d.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_direct_3d.restype = None
-
-        lib.adaptive_lap2d_far_eval.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_u8p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_lap2d_far_eval.restype = c_i32
-
-        lib.adaptive_bessel2d_far_eval.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_u8p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_bessel2d_far_eval.restype = c_i32
-
-        lib.adaptive_fmm3d_p2m.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_p2m.restype = None
-
-        lib.adaptive_fmm3d_m2m_level.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_u8p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_m2m_level.restype = None
-
-        lib.adaptive_fmm3d_l2l_level.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_u8p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_l2l_level.restype = None
-
-        lib.adaptive_fmm3d_m2l_axis_pair.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_m2l_axis_pair.restype = c_i32
-
-        lib.adaptive_fmm3d_list3_m2p.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_list3_m2p.restype = None
-
-        lib.adaptive_fmm3d_list4_p2l.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_u8p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_list4_p2l.restype = None
-
-        lib.adaptive_fmm3d_l2p.argtypes = [
-            c_i32,
-            c_i32,
-            c_i32,
-            c_f64,
-            c_f64,
-            c_f64,
-            c_i32,
-            c_i32,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.adaptive_fmm3d_l2p.restype = None
-
-        _C_LIB_CACHE[0] = lib
-        return lib
+    return _ADAPTIVE_NATIVE_LIB.require()
 
 
 # ---------------------------------------------------------------------------
 # 5. Input Normalization, Pure-NumPy Fallback, and Public API
 # ---------------------------------------------------------------------------
-
-
-def _normalize_points(
-    pts: Any,
-    *,
-    dim: int | None = None,
-    layout: PointsLayout = "auto",
-    name: str = "sources",
-) -> tuple[np.ndarray, int]:
-    """Coerce *pts* to contiguous ``(dim, N)`` float64 and return ``(arr, dim)``."""
-    arr = np.asarray(pts, dtype=np.float64)
-    if arr.ndim != 2:
-        raise ValueError(f"{name} must be a 2D array, got shape {arr.shape}")
-    r, c = arr.shape
-    if layout == "dxN":
-        if r not in (2, 3):
-            raise ValueError(
-                f"{name} with layout='dxN' must have shape (2|3, N), got {arr.shape}"
-            )
-        if dim is not None and r != dim:
-            raise ValueError(
-                f"{name} dimension {r} does not match expected dim={dim}"
-            )
-        return np.ascontiguousarray(arr, dtype=np.float64), r
-    if layout == "Nxd":
-        if c not in (2, 3):
-            raise ValueError(
-                f"{name} with layout='Nxd' must have shape (N, 2|3), got {arr.shape}"
-            )
-        if dim is not None and c != dim:
-            raise ValueError(
-                f"{name} dimension {c} does not match expected dim={dim}"
-            )
-        return np.ascontiguousarray(arr.T, dtype=np.float64), c
-    if layout != "auto":
-        raise ValueError(
-            f"unknown layout={layout!r}; expected 'auto', 'dxN', or 'Nxd'"
-        )
-
-    if dim is not None:
-        if r == dim:
-            return np.ascontiguousarray(arr, dtype=np.float64), dim
-        if c == dim:
-            return np.ascontiguousarray(arr.T, dtype=np.float64), dim
-        raise ValueError(
-            f"{name} must have shape ({dim}, N) or (N, {dim}), got {arr.shape}"
-        )
-
-    if r in (2, 3) and c not in (2, 3):
-        return np.ascontiguousarray(arr, dtype=np.float64), r
-    if c in (2, 3) and r not in (2, 3):
-        return np.ascontiguousarray(arr.T, dtype=np.float64), c
-    if r in (2, 3):
-        return np.ascontiguousarray(arr, dtype=np.float64), r
-    raise ValueError(
-        f"cannot infer spatial dimension (2 or 3) from {name} shape {arr.shape}"
-    )
 
 
 def _resolve_backend(mode: AdaptiveBackendMode) -> Literal["c", "numpy"]:
@@ -7973,348 +7349,6 @@ def _normalize_densities(
 # ---------------------------------------------------------------------------
 
 
-def _boxes_adjacent_py(
-    dim: int,
-    la: int,
-    ixa: int,
-    iya: int,
-    iza: int,
-    lb: int,
-    ixb: int,
-    iyb: int,
-    izb: int,
-) -> bool:
-    """Exact integer-coordinate closed-box adjacency predicate (NumPy fallback)."""
-    if la == lb:
-        if abs(ixa - ixb) > 1 or abs(iya - iyb) > 1:
-            return False
-        return dim == 2 or abs(iza - izb) <= 1
-    if la < lb:
-        la, lb = lb, la
-        ixa, ixb = ixb, ixa
-        iya, iyb = iyb, iya
-        iza, izb = izb, iza
-    sh = la - lb
-    bx0, bx1 = ixb << sh, (ixb + 1) << sh
-    if ixa < bx0 - 1 or ixa > bx1:
-        return False
-    by0, by1 = iyb << sh, (iyb + 1) << sh
-    if iya < by0 - 1 or iya > by1:
-        return False
-    if dim == 3:
-        bz0, bz1 = izb << sh, (izb + 1) << sh
-        if iza < bz0 - 1 or iza > bz1:
-            return False
-    return True
-
-
-def _build_adaptive_tree_numpy(
-    dim: int,
-    src: np.ndarray,
-    tgt: np.ndarray | None,
-    root_center: np.ndarray,
-    root_extent: float,
-    max_leaf_size: int,
-    max_level: int,
-) -> AdaptiveTree:
-    """Pure-NumPy adaptive 2D quadtree / 3D octree and List-1/2/3/4 builder."""
-    t0 = time.perf_counter()
-    same = tgt is None
-    n_src = int(src.shape[1])
-    tgt_use = src if same else tgt
-    assert tgt_use is not None
-    n_tgt = int(tgt_use.shape[1])
-    n_ch = 4 if dim == 2 else 8
-
-    src_perm = np.arange(n_src, dtype=np.int32)
-    tgt_perm = src_perm if same else np.arange(n_tgt, dtype=np.int32)
-
-    parent_l: list[int] = [-1]
-    level_l: list[int] = [0]
-    children_l: list[list[int]] = [[-1] * n_ch]
-    is_leaf_l: list[int] = [0]
-    coords_l: list[list[int]] = [[0] * dim]
-    centers_l: list[list[float]] = [[float(root_center[k]) for k in range(dim)]]
-    src_s_l: list[int] = [0]
-    src_e_l: list[int] = [n_src]
-    tgt_s_l: list[int] = [0]
-    tgt_e_l: list[int] = [n_tgt]
-    level_starts: list[int] = [0, 1]
-    max_depth = 0
-
-    for lv in range(max_level + 1):
-        b0, b1 = level_starts[lv], level_starts[lv + 1]
-        if b1 <= b0:
-            break
-        max_depth = lv
-        if lv == max_level:
-            for b in range(b0, b1):
-                is_leaf_l[b] = 1
-            level_starts.append(b1)
-            break
-
-        h_child = root_extent / float(1 << (lv + 1))
-        half_c = 0.5 * h_child
-        next_start = len(parent_l)
-
-        for b in range(b0, b1):
-            s0, s1 = src_s_l[b], src_e_l[b]
-            t0_b, t1_b = tgt_s_l[b], tgt_e_l[b]
-            if (s1 - s0) <= max_leaf_size and (t1_b - t0_b) <= max_leaf_size:
-                is_leaf_l[b] = 1
-                continue
-            cb = centers_l[b]
-            s_idx = src_perm[s0:s1]
-            sq = (src[0, s_idx] >= cb[0]).astype(np.int32) | (
-                (src[1, s_idx] >= cb[1]).astype(np.int32) << 1
-            )
-            if dim == 3:
-                sq |= (src[2, s_idx] >= cb[2]).astype(np.int32) << 2
-            s_ord = np.argsort(sq, kind="stable")
-            src_perm[s0:s1] = s_idx[s_ord]
-            s_cnt = np.bincount(sq, minlength=n_ch)
-            s_off = np.empty(n_ch + 1, dtype=np.int32)
-            s_off[0] = s0
-            np.cumsum(s_cnt, out=s_off[1:])
-            s_off[1:] += s0
-
-            if same:
-                t_cnt = s_cnt
-                t_off = s_off
-            else:
-                t_idx = tgt_perm[t0_b:t1_b]
-                tq = (tgt_use[0, t_idx] >= cb[0]).astype(np.int32) | (
-                    (tgt_use[1, t_idx] >= cb[1]).astype(np.int32) << 1
-                )
-                if dim == 3:
-                    tq |= (tgt_use[2, t_idx] >= cb[2]).astype(np.int32) << 2
-                t_ord = np.argsort(tq, kind="stable")
-                tgt_perm[t0_b:t1_b] = t_idx[t_ord]
-                t_cnt = np.bincount(tq, minlength=n_ch)
-                t_off = np.empty(n_ch + 1, dtype=np.int32)
-                t_off[0] = t0_b
-                np.cumsum(t_cnt, out=t_off[1:])
-                t_off[1:] += t0_b
-
-            for q in range(n_ch):
-                if s_cnt[q] == 0 and t_cnt[q] == 0:
-                    continue
-                cid = len(parent_l)
-                children_l[b][q] = cid
-                parent_l.append(b)
-                level_l.append(lv + 1)
-                children_l.append([-1] * n_ch)
-                is_leaf_l.append(0)
-                qx, qy = q & 1, (q >> 1) & 1
-                if dim == 2:
-                    coords_l.append(
-                        [(coords_l[b][0] << 1) | qx, (coords_l[b][1] << 1) | qy]
-                    )
-                    centers_l.append(
-                        [
-                            cb[0] + (half_c if qx else -half_c),
-                            cb[1] + (half_c if qy else -half_c),
-                        ]
-                    )
-                else:
-                    qz = (q >> 2) & 1
-                    coords_l.append(
-                        [
-                            (coords_l[b][0] << 1) | qx,
-                            (coords_l[b][1] << 1) | qy,
-                            (coords_l[b][2] << 1) | qz,
-                        ]
-                    )
-                    centers_l.append(
-                        [
-                            cb[0] + (half_c if qx else -half_c),
-                            cb[1] + (half_c if qy else -half_c),
-                            cb[2] + (half_c if qz else -half_c),
-                        ]
-                    )
-                src_s_l.append(int(s_off[q]))
-                src_e_l.append(int(s_off[q + 1]))
-                tgt_s_l.append(int(t_off[q]))
-                tgt_e_l.append(int(t_off[q + 1]))
-
-        if len(parent_l) == next_start:
-            level_starts.append(next_start)
-            break
-        level_starts.append(len(parent_l))
-
-    n_boxes = len(parent_l)
-    is_leaf = np.asarray(is_leaf_l, dtype=np.uint8)
-    leaf_boxes = np.flatnonzero(is_leaf != 0).astype(np.int32)
-    src_inv = np.empty(n_src, dtype=np.int32)
-    src_inv[src_perm] = np.arange(n_src, dtype=np.int32)
-    src_soa = np.ascontiguousarray(src[:, src_perm], dtype=np.float64)
-    if same:
-        tgt_inv = src_inv
-        tgt_soa = src_soa
-    else:
-        tgt_inv = np.empty(n_tgt, dtype=np.int32)
-        tgt_inv[tgt_perm] = np.arange(n_tgt, dtype=np.int32)
-        tgt_soa = np.ascontiguousarray(tgt_use[:, tgt_perm], dtype=np.float64)
-
-    t1 = time.perf_counter()
-
-    # Build colleagues & exact Lists 1..4
-    cols: list[list[int]] = [[] for _ in range(n_boxes)]
-    cols[0] = [0]
-    for lv in range(1, max_depth + 1):
-        for b in range(level_starts[lv], level_starts[lv + 1]):
-            p = parent_l[b]
-            cb = coords_l[b]
-            out_c: list[int] = []
-            for q in cols[p]:
-                for c in children_l[q]:
-                    if c < 0:
-                        continue
-                    cc = coords_l[c]
-                    if (
-                        abs(cc[0] - cb[0]) <= 1
-                        and abs(cc[1] - cb[1]) <= 1
-                        and (dim == 2 or abs(cc[2] - cb[2]) <= 1)
-                    ):
-                        out_c.append(c)
-            cols[b] = out_c
-
-    l1_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-    l2_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-    l3_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-    l4_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-
-    for b in range(n_boxes):
-        if tgt_e_l[b] <= tgt_s_l[b]:
-            continue
-        lv = level_l[b]
-        bix, biy = coords_l[b][0], coords_l[b][1]
-        biz = coords_l[b][2] if dim == 3 else 0
-
-        if lv >= 2:
-            p = parent_l[b]
-            for q in cols[p]:
-                for c in children_l[q]:
-                    if c < 0 or src_e_l[c] <= src_s_l[c]:
-                        continue
-                    cix, ciy = coords_l[c][0], coords_l[c][1]
-                    ciz = coords_l[c][2] if dim == 3 else 0
-                    if (
-                        abs(cix - bix) <= 1
-                        and abs(ciy - biy) <= 1
-                        and abs(ciz - biz) <= 1
-                    ):
-                        continue
-                    l2_rows[b].append(c)
-
-        if lv >= 1:
-            par = parent_l[b]
-            plv = level_l[par]
-            pix, piy = coords_l[par][0], coords_l[par][1]
-            piz = coords_l[par][2] if dim == 3 else 0
-            anc = par
-            while anc >= 0:
-                for u in cols[anc]:
-                    if not is_leaf_l[u] or src_e_l[u] <= src_s_l[u]:
-                        continue
-                    uix, uiy = coords_l[u][0], coords_l[u][1]
-                    uiz = coords_l[u][2] if dim == 3 else 0
-                    if not _boxes_adjacent_py(
-                        dim, plv, pix, piy, piz, level_l[u], uix, uiy, uiz
-                    ):
-                        continue
-                    if not _boxes_adjacent_py(
-                        dim, lv, bix, biy, biz, level_l[u], uix, uiy, uiz
-                    ):
-                        l4_rows[b].append(u)
-                    elif is_leaf_l[b]:
-                        l1_rows[b].append(u)
-                anc = parent_l[anc]
-
-        if is_leaf_l[b]:
-            for c in cols[b]:
-                if src_e_l[c] <= src_s_l[c]:
-                    continue
-                if is_leaf_l[c]:
-                    l1_rows[b].append(c)
-                else:
-                    stack = [
-                        d
-                        for d in children_l[c]
-                        if d >= 0 and src_e_l[d] > src_s_l[d]
-                    ]
-                    while stack:
-                        d = stack.pop()
-                        dix, diy = coords_l[d][0], coords_l[d][1]
-                        diz = coords_l[d][2] if dim == 3 else 0
-                        if not _boxes_adjacent_py(
-                            dim, lv, bix, biy, biz, level_l[d], dix, diy, diz
-                        ):
-                            l3_rows[b].append(d)
-                        elif is_leaf_l[d]:
-                            l1_rows[b].append(d)
-                        else:
-                            for g in children_l[d]:
-                                if g >= 0 and src_e_l[g] > src_s_l[g]:
-                                    stack.append(g)
-
-    def _pack_csr(rows: list[list[int]]) -> tuple[np.ndarray, np.ndarray]:
-        offs = np.zeros(n_boxes + 1, dtype=np.int32)
-        flat: list[int] = []
-        for i, r in enumerate(rows):
-            flat.extend(r)
-            offs[i + 1] = len(flat)
-        return offs, np.asarray(flat, dtype=np.int32)
-
-    l1_o, l1_b = _pack_csr(l1_rows)
-    l2_o, l2_b = _pack_csr(l2_rows)
-    l3_o, l3_b = _pack_csr(l3_rows)
-    l4_o, l4_b = _pack_csr(l4_rows)
-    t2 = time.perf_counter()
-
-    return AdaptiveTree(
-        dim=dim,
-        same_src_tgt=same,
-        n_src=n_src,
-        n_tgt=n_tgt,
-        n_boxes=n_boxes,
-        n_leaves=int(leaf_boxes.size),
-        max_depth=max_depth,
-        root_center=np.ascontiguousarray(root_center, dtype=np.float64),
-        root_extent=float(root_extent),
-        parent=np.asarray(parent_l, dtype=np.int32),
-        level=np.asarray(level_l, dtype=np.int32),
-        children=np.asarray(children_l, dtype=np.int32),
-        is_leaf=is_leaf,
-        coords_int=np.asarray(coords_l, dtype=np.int32),
-        centers=np.asarray(centers_l, dtype=np.float64),
-        level_box_starts=np.asarray(level_starts, dtype=np.int32),
-        leaf_boxes=leaf_boxes,
-        src_start=np.asarray(src_s_l, dtype=np.int32),
-        src_end=np.asarray(src_e_l, dtype=np.int32),
-        tgt_start=np.asarray(tgt_s_l, dtype=np.int32),
-        tgt_end=np.asarray(tgt_e_l, dtype=np.int32),
-        src_perm=src_perm,
-        src_inv_perm=src_inv,
-        tgt_perm=tgt_perm,
-        tgt_inv_perm=tgt_inv,
-        src_soa=src_soa,
-        tgt_soa=tgt_soa,
-        list1_offsets=l1_o,
-        list1_boxes=l1_b,
-        list2_offsets=l2_o,
-        list2_boxes=l2_b,
-        list3_offsets=l3_o,
-        list3_boxes=l3_b,
-        list4_offsets=l4_o,
-        list4_boxes=l4_b,
-        tree_build_s=t1 - t0,
-        list_build_s=t2 - t1,
-        arena_bytes=0,
-        backend="numpy",
-    )
-
-
 def _direct_eval_numpy(
     dim: int,
     src: np.ndarray,
@@ -8328,148 +7362,19 @@ def _direct_eval_numpy(
     pg: int,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Pure-NumPy vectorized direct summation (2D & 3D, chunked over targets)."""
-    is_cplx = kernel == "helmholtz"
-    dt = np.complex128 if is_cplx else np.float64
-    n_tgt = int(tgt.shape[1])
-    if q is not None:
-        nd = int(q.shape[0])
-    else:
-        assert dip is not None
-        nd = int(dip.shape[0])
-    pot = np.zeros((nd, n_tgt), dtype=dt)
-    grad = np.zeros((nd, dim, n_tgt), dtype=dt) if pg == 2 else None
-    sc = scale if is_cplx else float(scale.real)
-
-    chunk = 256
-    for i0 in range(0, n_tgt, chunk):
-        i1 = min(n_tgt, i0 + chunk)
-        dx = tgt[0, i0:i1, None] - src[0, None, :]
-        dy = tgt[1, i0:i1, None] - src[1, None, :]
-        if dim == 2:
-            r2 = dx * dx + dy * dy
-            mask = r2 > 0.0
-            safe_r2 = np.where(mask, r2, 1.0)
-            r = np.sqrt(safe_r2)
-            if kernel == "laplace":
-                g0 = np.where(mask, 0.5 * np.log(safe_r2), 0.0)
-                inv_r2 = np.where(mask, 1.0 / safe_r2, 0.0)
-                if q is not None:
-                    pot[:, i0:i1] += sc * (q @ g0.T)
-                    if grad is not None:
-                        grad[:, 0, i0:i1] += sc * (q @ (dx * inv_r2).T)
-                        grad[:, 1, i0:i1] += sc * (q @ (dy * inv_r2).T)
-                if dip is not None:
-                    # - (d . r) / r^2
-                    pot[:, i0:i1] += sc * (
-                        -(
-                            dip[:, 0, :] @ (dx * inv_r2).T
-                            + dip[:, 1, :] @ (dy * inv_r2).T
-                        )
-                    )
-                    if grad is not None:
-                        inv_r4 = inv_r2 * inv_r2
-                        grad[:, 0, i0:i1] += sc * (
-                            dip[:, 0, :] @ (-inv_r2 + 2.0 * dx * dx * inv_r4).T
-                            + dip[:, 1, :] @ (2.0 * dx * dy * inv_r4).T
-                        )
-                        grad[:, 1, i0:i1] += sc * (
-                            dip[:, 0, :] @ (2.0 * dx * dy * inv_r4).T
-                            + dip[:, 1, :] @ (-inv_r2 + 2.0 * dy * dy * inv_r4).T
-                        )
-            elif kernel == "yukawa":
-                kr = kappa * r
-                k0 = np.where(mask, kv(0, kr), 0.0)
-                k1 = np.where(mask, kv(1, kr), 0.0)
-                inv_r = np.where(mask, 1.0 / r, 0.0)
-                kk1_r = kappa * k1 * inv_r
-                if q is not None:
-                    pot[:, i0:i1] += sc * (q @ k0.T)
-                    if grad is not None:
-                        grad[:, 0, i0:i1] += sc * (-(q @ (kk1_r * dx).T))
-                        grad[:, 1, i0:i1] += sc * (-(q @ (kk1_r * dy).T))
-                if dip is not None:
-                    pot[:, i0:i1] += sc * (
-                        dip[:, 0, :] @ (kk1_r * dx).T + dip[:, 1, :] @ (kk1_r * dy).T
-                    )
-                    if grad is not None:
-                        k2 = k0 + np.where(
-                            mask, 2.0 / np.where(mask, kr, 1.0) * k1, 0.0
-                        )
-                        k2f = (kappa * kappa) * k2 * (inv_r * inv_r)
-                        grad[:, 0, i0:i1] += sc * (
-                            dip[:, 0, :] @ (kk1_r - k2f * dx * dx).T
-                            + dip[:, 1, :] @ (-k2f * dx * dy).T
-                        )
-                        grad[:, 1, i0:i1] += sc * (
-                            dip[:, 0, :] @ (-k2f * dx * dy).T
-                            + dip[:, 1, :] @ (kk1_r - k2f * dy * dy).T
-                        )
-            else:
-                z = helmholtz_k * r
-                h0 = np.where(mask, hankel1(0, z), 0.0 + 0.0j)
-                h1 = np.where(mask, hankel1(1, z), 0.0 + 0.0j)
-                inv_r = np.where(mask, 1.0 / r, 0.0)
-                kh1_r = helmholtz_k * h1 * inv_r
-                if q is not None:
-                    pot[:, i0:i1] += sc * (q @ h0.T)
-                    if grad is not None:
-                        grad[:, 0, i0:i1] += sc * (-(q @ (kh1_r * dx).T))
-                        grad[:, 1, i0:i1] += sc * (-(q @ (kh1_r * dy).T))
-                if dip is not None:
-                    pot[:, i0:i1] += sc * (
-                        dip[:, 0, :] @ (kh1_r * dx).T + dip[:, 1, :] @ (kh1_r * dy).T
-                    )
-                    if grad is not None:
-                        h2 = np.where(
-                            mask, 2.0 / np.where(mask, z, 1.0) * h1 - h0, 0.0 + 0.0j
-                        )
-                        k2h2 = (helmholtz_k * helmholtz_k) * h2 * (inv_r * inv_r)
-                        grad[:, 0, i0:i1] += sc * (
-                            dip[:, 0, :] @ (kh1_r - k2h2 * dx * dx).T
-                            + dip[:, 1, :] @ (-k2h2 * dx * dy).T
-                        )
-                        grad[:, 1, i0:i1] += sc * (
-                            dip[:, 0, :] @ (-k2h2 * dx * dy).T
-                            + dip[:, 1, :] @ (kh1_r - k2h2 * dy * dy).T
-                        )
-        else:
-            dz = tgt[2, i0:i1, None] - src[2, None, :]
-            r2 = dx * dx + dy * dy + dz * dz
-            mask = r2 > 0.0
-            safe_r2 = np.where(mask, r2, 1.0)
-            r = np.sqrt(safe_r2)
-            inv_r = np.where(mask, 1.0 / r, 0.0)
-            inv_r3 = inv_r * inv_r * inv_r
-            if kernel == "laplace":
-                g0 = inv_r
-                f1 = inv_r3
-                f2 = 3.0 * inv_r3 * (inv_r * inv_r)
-            else:
-                kr = kappa * r
-                em = np.where(mask, np.exp(-kr), 0.0)
-                g0 = em * inv_r
-                f1 = (1.0 + kr) * em * inv_r3
-                f2 = (3.0 + 3.0 * kr + kr * kr) * em * inv_r3 * (inv_r * inv_r)
-            if q is not None:
-                pot[:, i0:i1] += sc * (q @ g0.T)
-                if grad is not None:
-                    grad[:, 0, i0:i1] += sc * (-(q @ (f1 * dx).T))
-                    grad[:, 1, i0:i1] += sc * (-(q @ (f1 * dy).T))
-                    grad[:, 2, i0:i1] += sc * (-(q @ (f1 * dz).T))
-            if dip is not None:
-                pot[:, i0:i1] += sc * (
-                    dip[:, 0, :] @ (f1 * dx).T
-                    + dip[:, 1, :] @ (f1 * dy).T
-                    + dip[:, 2, :] @ (f1 * dz).T
-                )
-                if grad is not None:
-                    d_xyz = (dx, dy, dz)
-                    for a in range(3):
-                        acc = np.zeros((nd, i1 - i0), dtype=np.float64)
-                        for b in range(3):
-                            mat = (f1 if a == b else 0.0) - f2 * d_xyz[a] * d_xyz[b]
-                            acc += dip[:, b, :] @ mat.T
-                        grad[:, a, i0:i1] += sc * acc
+    pot, grad, _ = direct_scalar_eval_numpy(
+        dim,
+        src,
+        tgt,
+        q,
+        dip,
+        kernel=kernel,
+        kappa=kappa,
+        helmholtz_k=helmholtz_k,
+        scale=scale,
+        pg=pg,
+        chunk=256,
+    )
     return pot, grad
 
 
@@ -9531,16 +8436,9 @@ def build_adaptive_tree(
     if not (1 <= max_level <= 24):
         raise ValueError(f"max_level must lie in [1, 24], got {max_level!r}")
 
-    if tgt is None:
-        lo = np.min(src, axis=1)
-        hi = np.max(src, axis=1)
-    else:
-        lo = np.minimum(np.min(src, axis=1), np.min(tgt, axis=1))
-        hi = np.maximum(np.max(src, axis=1), np.max(tgt, axis=1))
-
-    center = 0.5 * (lo + hi)
-    span = float(np.max(hi - lo))
-    extent = 1.0 if span <= 0.0 else span * (1.0 + 1.0e-9)
+    center, extent = compute_bounding_cube(
+        src, tgt, pad_rel=1.0e-9, min_extent=1.0, axis=1
+    )
 
     resolved = _resolve_backend(backend)
     if resolved == "numpy":
@@ -9706,93 +8604,6 @@ def build_adaptive_tree(
     )
 
 
-@dataclass(frozen=True)
-class _Level3DConePlan:
-    """Vectorized 6-cone List-2 CSR plan for one 3D octree level (zero box loops)."""
-
-    level: int
-    axes: tuple[
-        tuple[
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-        ]
-        | None,
-        ...,
-    ]
-
-
-def _pack_cone_csr(
-    mask: np.ndarray,
-    act_t: np.ndarray,
-    act_s: np.ndarray,
-    tb_all: np.ndarray,
-    sb_all: np.ndarray,
-    cids: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pack masked List-2 pairs into target-major CSR ``(starts, sidx, cid)``."""
-    n_t = int(act_t.size)
-    if not np.any(mask):
-        return (
-            np.zeros(n_t + 1, dtype=np.int32),
-            np.zeros(0, dtype=np.int32),
-            np.zeros(0, dtype=np.int32),
-        )
-    ti = np.searchsorted(act_t, tb_all[mask]).astype(np.int32)
-    si = np.searchsorted(act_s, sb_all[mask]).astype(np.int32)
-    ci = cids[mask].astype(np.int32)
-    cnts = np.bincount(ti, minlength=n_t).astype(np.int32)
-    starts = np.zeros(n_t + 1, dtype=np.int32)
-    np.cumsum(cnts, out=starts[1:])
-    return (
-        np.ascontiguousarray(starts, dtype=np.int32),
-        np.ascontiguousarray(si, dtype=np.int32),
-        np.ascontiguousarray(ci, dtype=np.int32),
-    )
-
-
-def _build_3d_cone_plans(tree: AdaptiveTree) -> list[_Level3DConePlan]:
-    """Build per-level 6-cone List-2 CSR plans using purely vectorized NumPy."""
-    _, cone_lut, cid_lut = _canonical_list2_cone_tables()
-    plans: list[_Level3DConePlan] = []
-    for lv in range(2, tree.max_depth + 1):
-        b0 = int(tree.level_box_starts[lv])
-        b1 = int(tree.level_box_starts[lv + 1])
-        if b1 <= b0:
-            continue
-        offs_lv = tree.list2_offsets[b0 : b1 + 1]
-        p0, p1 = int(offs_lv[0]), int(offs_lv[-1])
-        if p1 <= p0:
-            continue
-        sb_all = tree.list2_boxes[p0:p1]
-        tb_all = np.repeat(np.arange(b0, b1, dtype=np.int32), np.diff(offs_lv))
-        dxyz = tree.coords_int[tb_all] - tree.coords_int[sb_all]
-        keys = ((dxyz[:, 0] + 3) * 7 + (dxyz[:, 1] + 3)) * 7 + (dxyz[:, 2] + 3)
-        cones = cone_lut[keys]
-        cids = cid_lut[keys]
-
-        ax_entries: list[Any] = []
-        for ax in range(3):
-            m_pos = cones == (2 * ax)
-            m_neg = cones == (2 * ax + 1)
-            m_ax = m_pos | m_neg
-            if not np.any(m_ax):
-                ax_entries.append(None)
-                continue
-            act_s = np.ascontiguousarray(np.unique(sb_all[m_ax]), dtype=np.int32)
-            act_t = np.ascontiguousarray(np.unique(tb_all[m_ax]), dtype=np.int32)
-            ps, psi, pci = _pack_cone_csr(m_pos, act_t, act_s, tb_all, sb_all, cids)
-            ns, nsi, nci = _pack_cone_csr(m_neg, act_t, act_s, tb_all, sb_all, cids)
-            ax_entries.append((act_s, act_t, ps, psi, pci, ns, nsi, nci))
-        plans.append(_Level3DConePlan(level=lv, axes=tuple(ax_entries)))
-    return plans
-
-
 class AdaptiveNativeFMM:
     """Reusable compiled C99+OpenMP adaptive 2D/3D point FMM evaluator.
 
@@ -9824,8 +8635,9 @@ class AdaptiveNativeFMM:
         ``1/(2*pi) K_0`` in 2D Yukawa, ``(i/4) H_0^(1)`` in 2D Helmholtz,
         ``1/(4*pi r)`` / ``exp(-kappa r)/(4*pi r)`` in 3D) or ``'raw'``.
     config:
-        Optional :class:`AdaptiveTreeConfig` controlling leaf capacity,
-        max depth, flat C arena memory budget, and backend selection.
+        Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`
+        controlling leaf capacity, max depth, flat C arena memory budget, and
+        backend selection.
     layout:
         Coordinate layout selector (``'auto'``, ``'dxN'``, or ``'Nxd'``).
     """
