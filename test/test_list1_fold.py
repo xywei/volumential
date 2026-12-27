@@ -796,7 +796,8 @@ def test_option_values() -> None:
     ("q", "n", "folds"),
     [
         (8, 1, False),
-        (8, 2, False),
+        (8, 2, True),
+        (7, 2, False),
         (3, 4, False),
         (4, 4, True),
         (3, 8, True),

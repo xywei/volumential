@@ -57,7 +57,7 @@ from volumential._runtime.native_c_backend import native_c_available
 List1Fold = bool | Literal["auto"]
 
 #: Smallest uniform grid that ``list1_fold="auto"`` folds (measured break-even).
-_AUTO_MIN_BOXES: int = 64
+_AUTO_MIN_BOXES: int = 8
 _AUTO_MIN_NODES: int = 4096
 
 #: Relative size below which a parity block counts as zero by symmetry.
@@ -87,7 +87,7 @@ def auto_folds_uniform_grid(*, quad_order: int, n_boxes: int) -> bool:
     """Return whether ``list1_fold="auto"`` folds the uniform-grid apply.
 
     On very small grids the fixed cost of the compiled calls is larger than the
-    products that the fold saves, so ``"auto"`` needs order 3, 64 boxes and 4096
+    products that the fold saves, so ``"auto"`` needs order 3, 8 boxes and 4096
     nodes.
     """
     return (
