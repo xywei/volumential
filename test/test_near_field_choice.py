@@ -87,6 +87,7 @@ def test_registry_has_one_entry_per_method() -> None:
             "plain",
         ),
         ({"quad_order": 1}, "plain"),
+        ({"quad_order": 1, "solver": "wrangler", "execution": "c"}, "plain"),
     ],
 )
 def test_automatic_choice(kwargs, method) -> None:
@@ -121,6 +122,23 @@ def test_refusals_name_the_reason_and_what_works() -> None:
         select_near_field_method(quad_order=6, solver="uniform", near_field="plain")
     with pytest.raises(NearFieldUnsupportedError, match="helmholtz"):
         select_near_field_method("helmholtz", quad_order=6, solver="uniform")
+    # The PDE-conforming tables start at order 2.
+    lowest = select_near_field_method(quad_order=1, solver="wrangler")
+    assert lowest.supported_methods == ("plain",)
+    for method in ("pde", "folded_pde"):
+        with pytest.raises(NearFieldUnsupportedError, match="order 2 or more"):
+            select_near_field_method(
+                quad_order=1, solver="wrangler", near_field=method
+            )
+
+
+@needs_c
+@pytest.mark.parametrize("near_field", ["auto", *UNIFORM])
+def test_uniform_solver_has_no_opencl(near_field) -> None:
+    kw = {"quad_order": 6, "solver": "uniform", "near_field": near_field}
+    with pytest.raises(NearFieldUnsupportedError, match="execution='c'"):
+        select_near_field_method(execution="opencl", **kw)
+    assert select_near_field_method(execution="c", **kw).execution == "c"
 
 
 @pytest.mark.parametrize(

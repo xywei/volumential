@@ -135,6 +135,8 @@ class NearFieldCapability:
 
     :arg solver: ``"uniform"`` or ``"wrangler"``.
     :arg note: Limits that depend on more than these fields.
+    :arg executions: Compiled C, OpenCL or both.
+    :arg min_quad_order: The smallest quadrature order.
     """
 
     solver: NearFieldSolver
@@ -144,6 +146,8 @@ class NearFieldCapability:
     targets: tuple[ExecutionTarget, ...]
     dtypes: tuple[NearFieldDtype, ...]
     note: str = ""
+    executions: tuple[NearFieldExecution, ...] = ("c", "opencl")
+    min_quad_order: int = 1
 
 
 @dataclass(frozen=True)
@@ -255,6 +259,8 @@ def _uniform(**kwargs: Any) -> NearFieldCapability:
         adaptive=False,
         targets=("cpu",),
         dtypes=("fp64",),
+        executions=("c",),
+        min_quad_order=2,
         **kwargs,
     )
 
@@ -281,6 +287,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
                 targets=("cpu", "gpu"),
                 dtypes=("fp64", "fp32", "complex128", "complex64"),
                 note="not timed on a GPU; needs orbit-resident tables",
+                min_quad_order=2,
             ),
         ),
     ),
@@ -301,6 +308,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
                 adaptive=True,
                 targets=("cpu", "gpu"),
                 dtypes=("fp64", "fp32", "fp16", "complex128", "complex64"),
+                min_quad_order=2,
             ),
         ),
     ),
@@ -499,6 +507,8 @@ def _unsupported_reason(
     dim: int,
     adaptive: bool,
     target: ExecutionTarget,
+    execution: NearFieldExecution,
+    quad_order: int,
     dtype: NearFieldDtype,
     density: DensityKind,
 ) -> str | None:
@@ -516,6 +526,11 @@ def _unsupported_reason(
         return f"it does not support the kernel family {family!r}"
     if target not in cap.targets:
         return f"it does not run on a {target.upper()} in this solver"
+    if execution not in cap.executions:
+        names = " or ".join(repr(name) for name in cap.executions)
+        return f"this solver needs execution={names}, and {execution!r} was given"
+    if quad_order < cap.min_quad_order:
+        return f"it needs quadrature order {cap.min_quad_order} or more"
     if dtype not in cap.dtypes:
         return f"it does not support {dtype}"
     if density == "any" and spec.needs_resolved_density:
@@ -617,6 +632,7 @@ def select_near_field_method(
     :arg adaptive: Whether the tree is adaptive.
     :arg target: ``"cpu"`` or ``"gpu"``.
     :arg execution: ``"c"`` or ``"opencl"``; the default is compiled C on a CPU.
+        The uniform solver has compiled C only.
         The wranglers use OpenCL on a CPU too, unless ``backend="loopty-c"`` is
         in their PDE-conforming configuration.
     :arg density: ``"resolved"``, or ``"any"`` if nothing is known about the
@@ -694,6 +710,8 @@ def select_near_field_method(
             dim=dim,
             adaptive=adaptive,
             target=where,
+            execution=execution,
+            quad_order=q,
             dtype=dtype,
             density=density,
         )
