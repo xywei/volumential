@@ -53,6 +53,7 @@ import math
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -303,7 +304,7 @@ _BBQ_FAST_C99_SOURCE = r"""
 #define MAX_ORDER 32
 #define MAX_MODES ((MAX_ORDER + 1) * (MAX_ORDER + 1))
 #define MAX_Q 20
-#define MAX_SINH 192
+#define MAX_SINH 320
 
 /* ---- Spherical Bessel / Modified Spherical Bessel (15-digit accurate) ---- */
 
@@ -1338,7 +1339,8 @@ void octree_m2l_grouped_f64(
     double *phi_all = (double *)malloc(
         (size_t)n_groups * (size_t)n_chk * (size_t)n_modes * sizeof(double)
     );
-    if (!phi_all) return;
+    if (!phi_all) return -1;
+    int alloc_err = 0;
 
 #ifdef _OPENMP
     int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
@@ -1395,7 +1397,7 @@ void octree_m2l_grouped_f64(
     free(phi_all);
 }
 
-void octree_m2l_target_grouped_f64(
+int octree_m2l_target_grouped_f64(
     int n_tgt_boxes,
     int n_groups,
     int n_chk,
@@ -1426,7 +1428,8 @@ void octree_m2l_target_grouped_f64(
     double *phi_all = (double *)malloc(
         (size_t)n_groups * (size_t)n_chk * (size_t)n_modes * sizeof(double)
     );
-    if (!phi_all) return;
+    if (!phi_all) return -1;
+    int alloc_err = 0;
 
 #ifdef _OPENMP
     int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
@@ -1525,9 +1528,10 @@ void octree_m2l_target_grouped_f64(
     }
 
     free(phi_all);
+    return alloc_err;
 }
 
-void octree_m2l_target_grouped_c128(
+int octree_m2l_target_grouped_c128(
     int n_tgt_boxes,
     int n_groups,
     int n_chk,
@@ -1562,8 +1566,9 @@ void octree_m2l_target_grouped_c128(
     if (!phi_r || !phi_i) {
         free(phi_r);
         free(phi_i);
-        return;
+        return -1;
     }
+    int alloc_err = 0;
 
 #ifdef _OPENMP
     int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
@@ -1681,12 +1686,13 @@ void octree_m2l_target_grouped_c128(
 
     free(phi_r);
     free(phi_i);
+    return alloc_err;
 }
 
 /* ---- Precomputed M2L translation matrices T_grp = proj @ Phi_out (for GMRES)
    ---- */
 
-void octree_m2l_build_mats_f64(
+int octree_m2l_build_mats_f64(
     int n_groups,
     int n_chk,
     int order,
@@ -1709,14 +1715,15 @@ void octree_m2l_build_mats_f64(
         for (int ell = 0; ell <= order; ++ell) out_sc[ell] = 1.0;
     }
 
+    int alloc_err = 0;
 #ifdef _OPENMP
     int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
+    #pragma omp parallel for schedule(static) reduction(|:alloc_err) num_threads(nt)
 #endif
     for (int g = 0; g < n_groups; ++g) {
         double *phi
             = (double *)malloc((size_t)n_chk * (size_t)n_modes * sizeof(double));
-        if (!phi) continue;
+        if (!phi) { alloc_err = 1; continue; }
         double sx = group_shifts[3 * g + 0];
         double sy = group_shifts[3 * g + 1];
         double sz = group_shifts[3 * g + 2];
@@ -1767,6 +1774,7 @@ void octree_m2l_build_mats_f64(
         }
         free(phi);
     }
+    return alloc_err ? -1 : 0;
 }
 
 void octree_m2l_apply_mats_f64(
@@ -1818,7 +1826,7 @@ void octree_m2l_apply_mats_f64(
     }
 }
 
-void octree_m2l_build_mats_c128(
+int octree_m2l_build_mats_c128(
     int n_groups,
     int n_chk,
     int order,
@@ -1841,16 +1849,17 @@ void octree_m2l_build_mats_c128(
         out_sc[ell] = param * (pz / df);
     }
 
+    int alloc_err = 0;
 #ifdef _OPENMP
     int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
+    #pragma omp parallel for schedule(static) reduction(|:alloc_err) num_threads(nt)
 #endif
     for (int g = 0; g < n_groups; ++g) {
         double *phir
             = (double *)malloc((size_t)n_chk * (size_t)n_modes * sizeof(double));
         double *phii
             = (double *)malloc((size_t)n_chk * (size_t)n_modes * sizeof(double));
-        if (!phir || !phii) { free(phir); free(phii); continue; }
+        if (!phir || !phii) { free(phir); free(phii); alloc_err = 1; continue; }
         double sx = group_shifts[3 * g + 0];
         double sy = group_shifts[3 * g + 1];
         double sz = group_shifts[3 * g + 2];
@@ -1929,6 +1938,7 @@ void octree_m2l_build_mats_c128(
         free(phir);
         free(phii);
     }
+    return alloc_err ? -1 : 0;
 }
 
 void octree_m2l_apply_mats_c128(
@@ -3282,7 +3292,7 @@ void bbq_touching_sinh_apply_f64(
             yi[a] += acc;
         }
     }
-    if (keval_count_out) *keval_count_out = total_kevals;
+    if (keval_count_out) *keval_count_out += total_kevals;
 }
 
 void bbq_touching_sinh_apply_c128(
@@ -3424,7 +3434,7 @@ void bbq_touching_sinh_apply_c128(
             yii[a] += acc_i;
         }
     }
-    if (keval_count_out) *keval_count_out = total_kevals;
+    if (keval_count_out) *keval_count_out += total_kevals;
 }
 
 /* ---- Smooth / Mid-Upsampled Direct Row Apply (Touching Smooth Rows) ---- */
@@ -3483,7 +3493,7 @@ void bbq_smooth_rows_apply_f64(
             total_kevals += (int64_t)m_src;
         }
     }
-    if (keval_count_out) *keval_count_out = total_kevals;
+    if (keval_count_out) *keval_count_out += total_kevals;
 }
 
 void bbq_smooth_rows_apply_c128(
@@ -3549,7 +3559,7 @@ void bbq_smooth_rows_apply_c128(
             total_kevals += (int64_t)m_src;
         }
     }
-    if (keval_count_out) *keval_count_out = total_kevals;
+    if (keval_count_out) *keval_count_out += total_kevals;
 }
 
 /* ---- Build Dense Pair Blocks (for HybridPrecomputeBBQ & Polar-Duffy) ---- */
@@ -4879,12 +4889,13 @@ void bbq_rrqr_compress_blocks_f64(
         double *col_n2 = (double *)malloc((size_t)n_b * sizeof(double));
         double *qvec = (double *)malloc((size_t)n_b * sizeof(double));
         double *vrow = (double *)malloc((size_t)n_b * sizeof(double));
+        int ok = (R && Q && V && col_n2 && qvec && vrow);
 
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 4)
 #endif
         for (int p = 0; p < n_blocks; ++p) {
-            if (!do_compress[p] || max_k <= 0) {
+            if (!ok || !do_compress[p] || max_k <= 0) {
                 out_ranks[p] = -1;
                 continue;
             }
@@ -5040,12 +5051,15 @@ void bbq_rrqr_compress_blocks_c128(
         double *qvi = (double *)malloc((size_t)n_b * sizeof(double));
         double *vrr = (double *)malloc((size_t)n_b * sizeof(double));
         double *vri = (double *)malloc((size_t)n_b * sizeof(double));
+        int ok = (
+            Rr && Ri && Qr && Qi && Vr && Vi && col_n2 && qvr && qvi && vrr && vri
+        );
 
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 4)
 #endif
         for (int p = 0; p < n_blocks; ++p) {
-            if (!do_compress[p] || max_k <= 0) {
+            if (!ok || !do_compress[p] || max_k <= 0) {
                 out_ranks[p] = -1;
                 continue;
             }
@@ -5402,7 +5416,7 @@ def _configure_c_signatures(lib: ctypes.CDLL) -> None:
         pf64,
         ci,
     ]
-    lib.octree_m2l_target_grouped_f64.restype = None
+    lib.octree_m2l_target_grouped_f64.restype = ci
 
     lib.octree_m2l_target_grouped_c128.argtypes = [
         ci,
@@ -5425,7 +5439,7 @@ def _configure_c_signatures(lib: ctypes.CDLL) -> None:
         pf64,
         ci,
     ]
-    lib.octree_m2l_target_grouped_c128.restype = None
+    lib.octree_m2l_target_grouped_c128.restype = ci
 
     lib.octree_l2l_to_ball_f64.argtypes = [
         ci,
@@ -6001,7 +6015,7 @@ def _configure_c_signatures(lib: ctypes.CDLL) -> None:
         pf64,
         ci,
     ]
-    lib.octree_m2l_build_mats_f64.restype = None
+    lib.octree_m2l_build_mats_f64.restype = ci
 
     lib.octree_m2l_apply_mats_f64.argtypes = [
         ci,
@@ -6031,7 +6045,7 @@ def _configure_c_signatures(lib: ctypes.CDLL) -> None:
         pf64,
         ci,
     ]
-    lib.octree_m2l_build_mats_c128.restype = None
+    lib.octree_m2l_build_mats_c128.restype = ci
 
     lib.octree_m2l_apply_mats_c128.argtypes = [
         ci,
@@ -6144,6 +6158,38 @@ def _configure_c_signatures(lib: ctypes.CDLL) -> None:
     lib.bbq_rrqr_compress_blocks_c128.restype = None
 
 
+def _trusted_private_cache_dir(uid: int) -> Path:
+    """Return a private ``0o700`` cache directory owned by ``uid``."""
+    base = Path(tempfile.gettempdir()) / f"volumential_bbq_fast_{uid}"
+    try:
+        base.mkdir(mode=0o700, exist_ok=True)
+        st_info = os.lstat(base)
+        if (
+            stat.S_ISDIR(st_info.st_mode)
+            and not stat.S_ISLNK(st_info.st_mode)
+            and (not hasattr(os, "getuid") or st_info.st_uid == uid)
+        ):
+            if (st_info.st_mode & 0o077) != 0:
+                os.chmod(base, 0o700)
+                st_info = os.lstat(base)
+            if (st_info.st_mode & 0o077) == 0:
+                return base
+    except OSError:
+        pass
+    return Path(tempfile.mkdtemp(prefix=f"volumential_bbq_fast_{uid}_"))
+
+
+def _can_use_compiled(
+    surface: IntrinsicPatchSurface,
+    order: int,
+    use_compiled: bool,
+) -> bool:
+    """Return ``True`` iff native C99 kernels are enabled and within bounds."""
+    return bool(
+        use_compiled and surface.quad_order <= 20 and 0 <= int(order) <= 32
+    )
+
+
 def _get_bbq_fast_lib() -> ctypes.CDLL | None:
     """Compile (or load from disk cache) the C99+OpenMP BBQ shared library."""
     if _LIB_STATE["initialized"]:
@@ -6165,8 +6211,7 @@ def _get_bbq_fast_lib() -> ctypes.CDLL | None:
             ver_out = cc_name
 
         uid = getattr(os, "getuid", lambda: 0)()
-        cache_dir = Path(tempfile.gettempdir()) / f"volumential_bbq_fast_{uid}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir = _trusted_private_cache_dir(uid)
         isa_fp = _cpu_isa_fingerprint()
 
         flag_candidates: list[tuple[list[str], bool]] = [
@@ -6517,9 +6562,11 @@ class _CompiledOctreeFarField:
         self.tol = float(tol)
         self.cache_m2l = bool(cache_m2l)
         self.n_threads = int(n_threads)
-        self.use_compiled = bool(use_compiled)
         self.order_fmm = (
             _select_ball_order(tol) if order_fmm is None else int(order_fmm)
+        )
+        self.use_compiled = _can_use_compiled(
+            surface, self.order_fmm, bool(use_compiled)
         )
         self.n_modes = (self.order_fmm + 1) * (self.order_fmm + 1)
         self.sep_factor = float(sep_factor)
@@ -6984,7 +7031,7 @@ class _CompiledOctreeFarField:
         if self.spec.family == "helmholtz":
             tr = np.empty((n_g, n_m, n_m), dtype=np.float64)
             ti = np.empty((n_g, n_m, n_m), dtype=np.float64)
-            lib.octree_m2l_build_mats_c128(
+            rc_m2l = lib.octree_m2l_build_mats_c128(
                 n_g,
                 self._n_chk,
                 self.order_fmm,
@@ -6999,12 +7046,14 @@ class _CompiledOctreeFarField:
                 _f64p(ti),
                 self.n_threads,
             )
+            if rc_m2l != 0:
+                raise MemoryError("Native M2L matrix allocation failed")
             ld["t_mats_r"] = tr
             ld["t_mats_i"] = ti
             self.storage_floats += int(tr.size + ti.size)
         else:
             tr = np.empty((n_g, n_m, n_m), dtype=np.float64)
-            lib.octree_m2l_build_mats_f64(
+            rc_m2l = lib.octree_m2l_build_mats_f64(
                 n_g,
                 self._n_chk,
                 self.order_fmm,
@@ -7017,6 +7066,8 @@ class _CompiledOctreeFarField:
                 _f64p(tr),
                 self.n_threads,
             )
+            if rc_m2l != 0:
+                raise MemoryError("Native M2L matrix allocation failed")
             ld["t_mats_r"] = tr
             ld["t_mats_i"] = None
             self.storage_floats += int(tr.size)
@@ -7124,7 +7175,7 @@ class _CompiledOctreeFarField:
                             nt,
                         )
                     elif lib is not None:
-                        lib.octree_m2l_target_grouped_f64(
+                        rc_m2l = lib.octree_m2l_target_grouped_f64(
                             ld["n_boxes"],
                             ld["n_groups"],
                             self._n_chk,
@@ -7142,6 +7193,8 @@ class _CompiledOctreeFarField:
                             _f64p(loc_cur),
                             nt,
                         )
+                        if rc_m2l != 0:
+                            raise MemoryError("Native grouped M2L allocation failed")
                     else:
                         self._m2l_numpy(ld, mc, None, loc_cur, None)
             return loc_cur, None
@@ -7356,7 +7409,7 @@ class _CompiledOctreeFarField:
                         nt,
                     )
                 elif lib is not None and self.spec.family == "helmholtz":
-                    lib.octree_m2l_target_grouped_c128(
+                    rc_m2l = lib.octree_m2l_target_grouped_c128(
                         ld["n_boxes"],
                         ld["n_groups"],
                         self._n_chk,
@@ -7377,8 +7430,10 @@ class _CompiledOctreeFarField:
                         _f64p(loc_i),
                         nt,
                     )
+                    if rc_m2l != 0:
+                        raise MemoryError("Native complex M2L allocation failed")
                 elif lib is not None:
-                    lib.octree_m2l_target_grouped_f64(
+                    rc_r = lib.octree_m2l_target_grouped_f64(
                         ld["n_boxes"],
                         ld["n_groups"],
                         self._n_chk,
@@ -7396,7 +7451,7 @@ class _CompiledOctreeFarField:
                         _f64p(loc_r),
                         nt,
                     )
-                    lib.octree_m2l_target_grouped_f64(
+                    rc_i = lib.octree_m2l_target_grouped_f64(
                         ld["n_boxes"],
                         ld["n_groups"],
                         self._n_chk,
@@ -7414,6 +7469,8 @@ class _CompiledOctreeFarField:
                         _f64p(loc_i),
                         nt,
                     )
+                    if rc_r != 0 or rc_i != 0:
+                        raise MemoryError("Native grouped M2L allocation failed")
                 else:
                     self._m2l_numpy(ld, mr, mi, loc_r, loc_i)
         return loc_r, loc_i
@@ -7887,9 +7944,11 @@ class BallLocalExpansionBBQ:
         self.spec = spec
         self.tol = float(tol)
         self.n_threads = int(n_threads)
-        self.use_compiled = bool(use_compiled)
         self.ball_order = (
             _select_ball_order(tol) if ball_order is None else int(ball_order)
+        )
+        self.use_compiled = _can_use_compiled(
+            surface, self.ball_order, bool(use_compiled)
         )
         self.n_modes = (self.ball_order + 1) * (self.ball_order + 1)
         self.p2l_ratio_cutoff = (
@@ -9215,9 +9274,11 @@ class TargetSpecificBBQ:
         self.tol = float(tol)
         self.ball_center_mode: BallCenterMode = ball_center_mode
         self.n_threads = int(n_threads)
-        self.use_compiled = bool(use_compiled)
         self.ball_order = (
             _select_ball_order(tol) if ball_order is None else int(ball_order)
+        )
+        self.use_compiled = _can_use_compiled(
+            surface, self.ball_order, bool(use_compiled)
         )
         self.p2l_ratio_cutoff = (
             (0.35 if tol <= 5e-9 else 0.42)
@@ -10085,9 +10146,11 @@ class HybridPrecomputeBBQ:
         self.dense_breakeven = float(dense_breakeven)
         self.far_mode: FarFieldMode = far_mode
         self.n_threads = int(n_threads)
-        self.use_compiled = bool(use_compiled)
         self.ball_order = (
             _select_ball_order(tol) if ball_order is None else int(ball_order)
+        )
+        self.use_compiled = _can_use_compiled(
+            surface, self.ball_order, bool(use_compiled)
         )
         self.n_modes = (self.ball_order + 1) * (self.ball_order + 1)
 
@@ -10843,9 +10906,8 @@ class HybridPrecomputeBBQ:
             else np.empty(0, dtype=np.float64)
         )
 
-        # Retain lightweight references for Galerkin coarse preconditioner projection
-        self._dense_by_i = dense_by_i
-        self._uv_by_i = uv_by_i
+        # Release temporary dense/RRQR assembly buffers cleanly (preconditioner
+        # and NumPy fallback read directly from packed CSR arrays)
         self._bp_by_i = bp_by_i
 
         # Compute exact per-pair-class diagnostics
@@ -11118,9 +11180,28 @@ class HybridPrecomputeBBQ:
         xp = vec.reshape(n_p, n_b).astype(dt, copy=False)
         yp = np.zeros((n_p, n_b), dtype=dt)
         for i in range(n_p):
-            for j, blk in self._dense_by_i[i]:
+            ds, de = int(self._d_ptr[i]), int(self._d_ptr[i + 1])
+            for k in range(ds, de):
+                j = int(self._d_src[k])
+                blk = (
+                    self._d_re[k] + 1j * self._d_im[k]
+                    if self.spec.is_complex
+                    else self._d_re[k]
+                )
                 yp[i] += blk @ xp[j]
-            for j, u_f, v_f in self._uv_by_i[i]:
+            us, ue = int(self._uv_ptr[i]), int(self._uv_ptr[i + 1])
+            for k in range(us, ue):
+                j = int(self._uv_src[k])
+                kr = int(self._uv_rank[k])
+                uo = int(self._uv_u_off[k])
+                vo = int(self._uv_v_off[k])
+                ur = self._uv_ur[uo : uo + n_b * kr].reshape(n_b, kr)
+                vr = self._uv_vr[vo : vo + kr * n_b].reshape(kr, n_b)
+                if self.spec.is_complex:
+                    u_f = ur + 1j * self._uv_ui[uo : uo + n_b * kr].reshape(n_b, kr)
+                    v_f = vr + 1j * self._uv_vi[vo : vo + kr * n_b].reshape(kr, n_b)
+                else:
+                    u_f, v_f = ur, vr
                 yp[i] += u_f @ (v_f @ xp[j])
             bs, be = int(self._bp_ptr[i]), int(self._bp_ptr[i + 1])
             if bs < be:
@@ -11508,11 +11589,34 @@ class TwoLevelSpectralPreconditioner:
 
         for i in range(self.n_panels):
             i0, i1 = i * self.n_c, (i + 1) * self.n_c
-            for j, blk in op._dense_by_i[i]:
+            ds, de = int(op._d_ptr[i]), int(op._d_ptr[i + 1])
+            for k in range(ds, de):
+                j = int(op._d_src[k])
                 j0, j1 = j * self.n_c, (j + 1) * self.n_c
+                blk = (
+                    op._d_re[k] + 1j * op._d_im[k]
+                    if op.spec.is_complex
+                    else op._d_re[k]
+                )
                 a_coarse[i0:i1, j0:j1] += (r_2d @ blk) @ p_2d
-            for j, u_f, v_f in op._uv_by_i[i]:
+            us, ue = int(op._uv_ptr[i]), int(op._uv_ptr[i + 1])
+            for k in range(us, ue):
+                j = int(op._uv_src[k])
                 j0, j1 = j * self.n_c, (j + 1) * self.n_c
+                kr = int(op._uv_rank[k])
+                uo = int(op._uv_u_off[k])
+                vo = int(op._uv_v_off[k])
+                ur = op._uv_ur[uo : uo + self.n_b * kr].reshape(self.n_b, kr)
+                vr = op._uv_vr[vo : vo + kr * self.n_b].reshape(kr, self.n_b)
+                if op.spec.is_complex:
+                    u_f = ur + 1j * op._uv_ui[uo : uo + self.n_b * kr].reshape(
+                        self.n_b, kr
+                    )
+                    v_f = vr + 1j * op._uv_vi[vo : vo + kr * self.n_b].reshape(
+                        kr, self.n_b
+                    )
+                else:
+                    u_f, v_f = ur, vr
                 a_coarse[i0:i1, j0:j1] += (r_2d @ u_f) @ (v_f @ p_2d)
             bs, be = int(op._bp_ptr[i]), int(op._bp_ptr[i + 1])
             if bs < be:
@@ -11692,6 +11796,13 @@ class FastBBQEvaluator:
             "ball_local", "target_specific", "hybrid_precompute"
         ] = resolved
 
+        if far_mode not in ("fmm", "direct"):
+            raise ValueError(f"Unsupported far_mode: {far_mode!r}")
+        if far_mode == "direct" and resolved != "hybrid_precompute":
+            raise ValueError(
+                "far_mode='direct' is only supported in mode='hybrid_precompute'"
+            )
+
         self.backend: (
             BallLocalExpansionBBQ | TargetSpecificBBQ | HybridPrecomputeBBQ
         )
@@ -11789,9 +11900,11 @@ class CompiledQBXBaseline:
         self.spec = spec
         self.tol = float(tol)
         self.n_threads = int(n_threads)
-        self.use_compiled = bool(use_compiled)
         self.order_qbx = (
             _select_ball_order(tol) if order_qbx is None else int(order_qbx)
+        )
+        self.use_compiled = _can_use_compiled(
+            surface, self.order_qbx, bool(use_compiled)
         )
         q = surface.quad_order
         self.q_up = (
@@ -11983,6 +12096,39 @@ class CompiledQBXBaseline:
                     nt,
                 )
             else:
+                if self._sm_tgt_loc.size > 0:
+                    sw_pan = sw_r.reshape(n_p, n_b)
+                    for i in range(n_p):
+                        s0, s1 = int(self._sm_ptr[i]), int(self._sm_ptr[i + 1])
+                        if s0 >= s1:
+                            continue
+                        src_pans = np.unique(self._sm_src_pan[s0:s1])
+                        s_pts = surf.panel_nodes[src_pans].reshape(-1, 3)
+                        s_nrm = surf.panel_normals[src_pans].reshape(-1, 3)
+                        s_wt = sw_pan[src_pans].ravel()
+                        diff = surf.panel_nodes[i][:, None, :] - s_pts[None, :, :]
+                        val_sm = np.zeros(n_b, dtype=np.float64)
+                        if self.spec.has_dl:
+                            kd = eval_windowed_kernel(
+                                diff,
+                                s_nrm[None, :, :],
+                                BBQKernelSpec(
+                                    self.spec.family, "double", self.spec.param
+                                ),
+                                part="full",
+                            )
+                            val_sm += float(bc.real) * (kd @ s_wt).real
+                        if self.spec.has_sl:
+                            ks = eval_windowed_kernel(
+                                diff,
+                                None,
+                                BBQKernelSpec(
+                                    self.spec.family, "single", self.spec.param
+                                ),
+                                part="full",
+                            )
+                            val_sm += float(gc.real) * (ks @ s_wt).real
+                        out_r[i * n_b : (i + 1) * n_b] += val_sm
                 centers_all = np.column_stack([self._cx, self._cy, self._cz])
                 up_pts = np.column_stack([self._ux, self._uy, self._uz]).reshape(
                     n_p, self.m_up, 3
@@ -12078,6 +12224,40 @@ class CompiledQBXBaseline:
                 nt,
             )
         else:
+            if self._sm_tgt_loc.size > 0:
+                sw_pan_c = sw_c.reshape(n_p, n_b)
+                for i in range(n_p):
+                    s0, s1 = int(self._sm_ptr[i]), int(self._sm_ptr[i + 1])
+                    if s0 >= s1:
+                        continue
+                    src_pans = np.unique(self._sm_src_pan[s0:s1])
+                    s_pts = surf.panel_nodes[src_pans].reshape(-1, 3)
+                    s_nrm = surf.panel_normals[src_pans].reshape(-1, 3)
+                    s_wt = sw_pan_c[src_pans].ravel()
+                    diff = surf.panel_nodes[i][:, None, :] - s_pts[None, :, :]
+                    val_sm_c = np.zeros(n_b, dtype=np.complex128)
+                    if self.spec.has_dl:
+                        kd = eval_windowed_kernel(
+                            diff,
+                            s_nrm[None, :, :],
+                            BBQKernelSpec(
+                                self.spec.family, "double", self.spec.param
+                            ),
+                            part="full",
+                        )
+                        val_sm_c += bc * (kd @ s_wt)
+                    if self.spec.has_sl:
+                        ks = eval_windowed_kernel(
+                            diff,
+                            None,
+                            BBQKernelSpec(
+                                self.spec.family, "single", self.spec.param
+                            ),
+                            part="full",
+                        )
+                        val_sm_c += gc * (ks @ s_wt)
+                    out_r[i * n_b : (i + 1) * n_b] += val_sm_c.real
+                    out_i[i * n_b : (i + 1) * n_b] += val_sm_c.imag
             centers_all = np.column_stack([self._cx, self._cy, self._cz])
             up_pts = np.column_stack([self._ux, self._uy, self._uz]).reshape(
                 n_p, self.m_up, 3

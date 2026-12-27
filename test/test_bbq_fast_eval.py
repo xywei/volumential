@@ -528,7 +528,7 @@ def test_compiled_tsqbx_and_polar_duffy_baselines_and_numpy_fallback() -> None:
     )
     assert _rel_l2(qbx_dl.apply(u) - qbx_sl.apply(dudn), -0.5 * u) < 2e-5
 
-    # Pure-NumPy fallback parity on small surface
+    # Pure-NumPy fallback correctness & explicit compiled-vs-NumPy parity
     sph_tiny = make_sphere_patch_surface(
         panels_per_face_side=1, quad_order=8, radius=1.0
     )
@@ -538,30 +538,41 @@ def test_compiled_tsqbx_and_polar_duffy_baselines_and_numpy_fallback() -> None:
         BBQKernelSpec("laplace", "single", 0.0),
         src_ext,
     )
-    bl_c = BallLocalExpansionBBQ(
-        sph_tiny, spec_dl, tol=1e-7, n_threads=0, use_compiled=True
-    )
     bl_py = BallLocalExpansionBBQ(sph_tiny, spec_dl, tol=1e-7, use_compiled=False)
-    assert _rel_l2(bl_c.apply(u_t), bl_py.apply(u_t)) < 1e-8
-
-    ts_c = TargetSpecificBBQ(
-        sph_tiny, spec_dl, tol=1e-7, n_threads=0, use_compiled=True
-    )
     ts_py = TargetSpecificBBQ(sph_tiny, spec_dl, tol=1e-7, use_compiled=False)
-    assert _rel_l2(ts_c.apply(u_t), ts_py.apply(u_t)) < 1e-8
-
-    hyb_c = HybridPrecomputeBBQ(
-        sph_tiny,
-        spec_dl,
-        tol=1e-7,
-        compression="adaptive_svd",
-        n_threads=0,
-        use_compiled=True,
-    )
     hyb_py = HybridPrecomputeBBQ(
         sph_tiny, spec_dl, tol=1e-7, compression="adaptive_svd", use_compiled=False
     )
-    assert _rel_l2(hyb_c.apply(u_t), hyb_py.apply(u_t)) < 1e-7
+    y_bl_py = bl_py.apply(u_t)
+    y_ts_py = ts_py.apply(u_t)
+    y_hyb_py = hyb_py.apply(u_t)
+    assert _rel_l2(y_bl_py, y_ts_py) < 1e-7
+    assert _rel_l2(y_bl_py, y_hyb_py) < 1e-7
+
+    if bbq_fast_backend_available():
+        bl_c = BallLocalExpansionBBQ(
+            sph_tiny, spec_dl, tol=1e-7, n_threads=0, use_compiled=True
+        )
+        assert _rel_l2(bl_c.apply(u_t), y_bl_py) < 1e-8
+
+        ts_c = TargetSpecificBBQ(
+            sph_tiny, spec_dl, tol=1e-7, n_threads=0, use_compiled=True
+        )
+        assert _rel_l2(ts_c.apply(u_t), y_ts_py) < 1e-8
+
+        hyb_c = HybridPrecomputeBBQ(
+            sph_tiny,
+            spec_dl,
+            tol=1e-7,
+            compression="adaptive_svd",
+            n_threads=0,
+            use_compiled=True,
+        )
+        assert _rel_l2(hyb_c.apply(u_t), y_hyb_py) < 1e-7
+
+        # Verify shared counter accumulation in TargetSpecificBBQ.apply()
+        assert ts_c.last_stats is not None
+        assert ts_c.last_stats.runtime_near_kernel_evals > 0
 
 
 def test_validation_guards() -> None:
@@ -585,6 +596,8 @@ def test_validation_guards() -> None:
         FastBBQEvaluator(sph, spec, mode="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="expected_evals"):
         FastBBQEvaluator(sph, spec, expected_evals=0)
+    with pytest.raises(ValueError, match="far_mode"):
+        FastBBQEvaluator(sph, spec, mode="ball_local", far_mode="direct")
     with pytest.raises(ValueError, match="aniso_matrix"):
         eval_reducible_pde_addition_theorem(
             np.zeros((2, 3)),
