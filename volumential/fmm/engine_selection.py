@@ -64,8 +64,8 @@ EngineName = Literal[
     "orthonormal_pde_m2l",
     "box_dmk",
     "dmk",
-    "wideband_clenshaw",
-    "directional_parabolic",
+    "wideband_helmholtz_2d",
+    "wideband_helmholtz_3d",
     "pyfmmlib",
     "sumpy",
     "flatiron_fmm",
@@ -74,7 +74,7 @@ EngineName = Literal[
 #: Maximum dimensionless :math:`kH` treated as low-frequency sub-wavelength.
 LOW_FREQ_KH_MAX: float = 1.0
 
-#: Dimensionless :math:`kH` crossover to wideband Clenshaw :math:`T_L` M2L.
+#: Dimensionless :math:`kH` crossover to wideband Helmholtz FMM.
 WIDEBAND_KH_SWITCH: float = 4.0
 
 #: Dimensionless :math:`kH` threshold for the deep high-frequency regime.
@@ -343,46 +343,44 @@ ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
         ),
         default_fallback="sumpy",
     ),
-    "wideband_clenshaw": EngineSpec(
-        name="wideband_clenshaw",
-        module="volumential.fmm.wideband_fmm",
-        entry_point="WidebandFMMEngine",
-        status="experimental",
-        supported_dims=(2, 3),
-        supported_kernels=("helmholtz", "maxwell", "navier"),
-        supported_targets=("cpu", "gpu"),
+    "wideband_helmholtz_2d": EngineSpec(
+        name="wideband_helmholtz_2d",
+        module="volumential.fmm.wideband_helmholtz_2d",
+        entry_point="WidebandHelmholtz2DFMM",
+        status="production",
+        supported_dims=(2,),
+        supported_kernels=("helmholtz",),
+        supported_targets=("cpu",),
         supports_adaptive=True,
         requires_list1_table=False,
-        frequency_regimes=("wideband", "high"),
+        frequency_regimes=("low", "intermediate", "wideband", "high"),
         summary=(
-            "Experimental two-regime wideband FMM combining zero-table "
-            "L1-resident Clenshaw T_L M2L, compact pswf0 spherical "
-            "interpolation, symbolic polarization compression, and a j_n(kH/2) "
-            "crossover to sub-wavelength Legendre levels. On CPU, current "
-            "Python per-box loops and unoptimized near-field/memory overhead "
-            "make it slower than direct or production paths at moderate N."
+            "Compiled C99+OpenMP 2D wideband Helmholtz FMM combining "
+            "r_scale-normalized Bessel/Hankel Graf multipole expansions at "
+            "low frequency with Rokhlin diagonalized far-field signatures, "
+            "5-smooth Stockham FFT M2M/L2L, and 7-orbit D_4 M2L tables at "
+            "high frequency across an automatic FP64-safe Fourier crossover."
         ),
         default_fallback="orthonormal_pde_m2l",
     ),
-    "directional_parabolic": EngineSpec(
-        name="directional_parabolic",
-        module="volumential.fmm.directional_fmm",
-        entry_point="ParabolicDirectionalFMMEngine",
-        status="experimental",
-        supported_dims=(2, 3),
-        supported_kernels=("helmholtz", "yukawa"),
+    "wideband_helmholtz_3d": EngineSpec(
+        name="wideband_helmholtz_3d",
+        module="volumential.fmm.wideband_helmholtz_3d",
+        entry_point="WidebandHelmholtz3DFMM",
+        status="production",
+        supported_dims=(3,),
+        supported_kernels=("helmholtz",),
         supported_targets=("cpu",),
-        supports_adaptive=False,
+        supports_adaptive=True,
         requires_list1_table=False,
-        frequency_regimes=("high", "screened_strong"),
+        frequency_regimes=("low", "intermediate", "wideband", "high"),
         summary=(
-            "Experimental research prototype for parabolic directional cone "
-            "FMM with shifted-PDE Legendre envelopes. Not recommended for "
-            "production high-frequency Helmholtz: the (p+1)^2 envelope basis "
-            "carries 2.3x-3.2x more modes and 5x-10x more dense M2L FLOPs "
-            "than per-cone SVD / Engquist-Ying proxy-ID, hits a ~1e-11 "
-            "collocation conditioning floor below 1e-12, and incurs unoptimized "
-            "CPU box-loop / near-field overhead."
+            "Compiled C99+OpenMP 3D wideband Helmholtz FMM combining "
+            "double-factorial scaled spherical harmonics and streaming 6-cone "
+            "Sommerfeld plane-wave M2L at low/mid frequency with Rokhlin "
+            "spherical far-field signatures, Stockham azimuthal FFT / Legendre "
+            "polar M2M/L2L, and L1-resident Clenshaw T_L M2L at high frequency "
+            "across an exact spherical-harmonic crossover."
         ),
         default_fallback="orthonormal_pde_m2l",
     ),
@@ -996,14 +994,17 @@ def select_far_field_engine(
     # 5. Helmholtz (2D and 3D).
     if family == "helmholtz":
         if regime in ("wideband", "high"):
-            if allow_experimental:
-                hf_fallbacks: tuple[EngineName, ...] = (
-                    ("orthonormal_pde_m2l", "pyfmmlib", "sumpy")
-                    if norm_target == "cpu"
-                    else ("orthonormal_pde_m2l", "sumpy")
+            if norm_target == "cpu":
+                wb_engine: EngineName = (
+                    "wideband_helmholtz_2d" if dim == 2 else "wideband_helmholtz_3d"
+                )
+                wb_cls = (
+                    "WidebandHelmholtz2DFMM"
+                    if dim == 2
+                    else "WidebandHelmholtz3DFMM"
                 )
                 return _make_choice(
-                    "wideband_clenshaw",
+                    wb_engine,
                     kernel_family=family,
                     dim=dim,
                     tol=tol_val,
@@ -1014,46 +1015,18 @@ def select_far_field_engine(
                     rationale=(
                         f"{dim}D oscillatory Helmholtz with kH={kh_val:g} >= "
                         f"{WIDEBAND_KH_SWITCH:g} enters the super-wavelength "
-                        "regime; WidebandFMMEngine (experimental) uses zero-table "
-                        "L1-resident Clenshaw T_L M2L with a j_n(kH/2) bridge to "
-                        "sub-wavelength Legendre levels"
-                        + (
-                            " (caution: CPU currently incurs Python per-box loop "
-                            "and memory overhead; set allow_experimental=False for "
-                            "production/legacy CPU paths)."
-                            if norm_target == "cpu"
-                            else "."
-                        )
+                        f"regime; {wb_cls} (compiled C99+OpenMP) combines "
+                        "sub-wavelength multipole expansions with Rokhlin "
+                        "diagonalized far-field signatures across an automatic "
+                        "FP64-safe crossover."
                     ),
-                    fallbacks=hf_fallbacks,
+                    fallbacks=("orthonormal_pde_m2l", "pyfmmlib", "sumpy"),
                     config_hints={
                         "tol": tol_val,
-                        "kh_switch": WIDEBAND_KH_SWITCH,
-                        "m2l_mode": "clenshaw",
-                        "backend": backend,
+                        "use_native_c": True,
+                        "normalization": "green",
                     },
                     allow_experimental=allow_experimental,
-                )
-            # Non-experimental fallback for wideband/high-frequency Helmholtz.
-            if norm_target == "cpu" and kh_val >= 8.0:
-                return _make_choice(
-                    "pyfmmlib",
-                    kernel_family=family,
-                    dim=dim,
-                    tol=tol_val,
-                    kh=kh_val,
-                    frequency_regime=regime,
-                    target=norm_target,
-                    adaptive=adaptive_flag,
-                    rationale=(
-                        f"{dim}D high-frequency Helmholtz (kH={kh_val:g}) with "
-                        "allow_experimental=False routes on CPU to OpenMP "
-                        "pyfmmlib rotation M2L (coincident trees; requires "
-                        "OpenMP pyfmmlib build)."
-                    ),
-                    fallbacks=("orthonormal_pde_m2l", "sumpy"),
-                    config_hints={"pde_conforming": "auto"},
-                    allow_experimental=False,
                 )
             return _make_choice(
                 "orthonormal_pde_m2l",
@@ -1065,14 +1038,13 @@ def select_far_field_engine(
                 target=norm_target,
                 adaptive=adaptive_flag,
                 rationale=(
-                    f"{dim}D Helmholtz (kH={kh_val:g}) with "
-                    "allow_experimental=False uses resonance-free 2-shell "
-                    "collocation in the orthonormal Legendre PDE basis "
-                    "(kappa_2(Q) = 1)."
+                    f"{dim}D oscillatory Helmholtz (kH={kh_val:g}) on GPU uses "
+                    "resonance-free 2-shell collocation in the orthonormal "
+                    "Legendre PDE basis (kappa_2(Q) = 1); on CPU, "
+                    "WidebandHelmholtz2DFMM / WidebandHelmholtz3DFMM provide "
+                    "compiled C99+OpenMP diagonalized translation."
                 ),
-                fallbacks=(
-                    ("pyfmmlib", "sumpy") if norm_target == "cpu" else ("sumpy",)
-                ),
+                fallbacks=("sumpy",),
                 config_hints={
                     "tol": tol_val,
                     "basis": "legendre",
@@ -1080,7 +1052,7 @@ def select_far_field_engine(
                     "backend": backend,
                     "precision": "fp64",
                 },
-                allow_experimental=False,
+                allow_experimental=allow_experimental,
             )
 
         if regime == "intermediate" or tol_val <= HIGH_ACCURACY_TOL_THRESHOLD:
@@ -1149,31 +1121,6 @@ def select_far_field_engine(
 
     # 6. 3D Maxwell.
     if family == "maxwell":
-        if regime in ("wideband", "high") and allow_experimental:
-            return _make_choice(
-                "wideband_clenshaw",
-                kernel_family=family,
-                dim=3,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"3D time-harmonic Maxwell at kH={kh_val:g} >= "
-                    f"{WIDEBAND_KH_SWITCH:g} uses WidebandFMMEngine with "
-                    "2 tangential S^2 signature channels (3x compression) and "
-                    "L1-resident Clenshaw T_L M2L."
-                ),
-                fallbacks=("dmk", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "kh_switch": WIDEBAND_KH_SWITCH,
-                    "m2l_mode": "clenshaw",
-                    "backend": backend,
-                },
-                allow_experimental=allow_experimental,
-            )
         return _make_choice(
             "dmk",
             kernel_family=family,
@@ -1198,31 +1145,6 @@ def select_far_field_engine(
 
     # 7. Navier elasticity / elastodynamics (2D and 3D).
     if family == "navier":
-        if dim == 3 and regime in ("wideband", "high") and allow_experimental:
-            return _make_choice(
-                "wideband_clenshaw",
-                kernel_family=family,
-                dim=3,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"3D time-harmonic Navier elastodynamics (kH={kh_val:g} >= "
-                    f"{WIDEBAND_KH_SWITCH:g}) uses WidebandFMMEngine with "
-                    "symbolic characteristic-variety compression (1 P-wave + "
-                    "2 S-wave channels) and L1-resident Clenshaw T_L M2L."
-                ),
-                fallbacks=("orthonormal_pde_m2l", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "kh_switch": WIDEBAND_KH_SWITCH,
-                    "m2l_mode": "clenshaw",
-                    "backend": backend,
-                },
-                allow_experimental=allow_experimental,
-            )
         if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD or regime != "static":
             return _make_choice(
                 "orthonormal_pde_m2l",
