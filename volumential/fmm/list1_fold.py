@@ -141,6 +141,7 @@ class FoldPattern:
     source ``sbox[i]`` to the target ``tbox[i]``.
 
     :arg matrix: ``(n_src, n_tgt)`` array, source modes along the first axis.
+    :arg scale: real factors.
     """
 
     matrix: np.ndarray
@@ -301,17 +302,20 @@ class List1FoldPlan:
                 f"unsupported dtype for the folded List 1: {self.dtype}"
             )
         self.n_sbox, self.n_tbox = int(n_sbox), int(n_tbox)
-        self._single = self.dtype.char in "fF"
+        self.n_src, self.n_tgt = int(np.size(src_parity)), int(np.size(tgt_parity))
+        # Complex modes are stored as pairs of real modes of the same parity.
+        self._parts = 2 if self.dtype.kind == "c" else 1
+        self._real = np.dtype(self.dtype.char.lower())
+        self._single = self._real.char == "f"
         self._width = 16 if self._single else 8
         self._tile_r = _host_tile_rows()
         # Sources are sorted by class once per apply, so that the products read
         # contiguous data.
-        par_s = np.asarray(src_parity, dtype=np.int64) & 7
+        par_s = np.repeat(np.asarray(src_parity, dtype=np.int64) & 7, self._parts)
         self._src_order = np.argsort(par_s, kind="stable").astype(np.int32)
         self._src = _Classes.build(par_s[self._src_order], self._width)
-        self._tgt = _Classes.build(tgt_parity, self._width)
-        self.n_src = int(self._src.parity.size)
-        self.n_tgt = int(self._tgt.parity.size)
+        self._tgt = _Classes.build(np.repeat(tgt_parity, self._parts), self._width)
+        self._m_src = int(self._src.parity.size)
         self._n_pan = int(self._tgt.panel_class.size)
         self._steps: list[_Step] = []
         n_pairs = 0
@@ -327,9 +331,9 @@ class List1FoldPlan:
         # The arrays of a step never change, so each call is bound once. An
         # unbound call checks its arguments again, which costs more than the
         # products of a small tree.
-        self._x_sorted = np.empty((self.n_sbox, self.n_src), dtype=self.dtype)
+        self._x_sorted = np.empty((self.n_sbox, self._m_src), dtype=self._real)
         self._u_sorted = np.empty(
-            (self.n_tbox, self._n_pan, self._width), dtype=self.dtype
+            (self.n_tbox, self._n_pan, self._width), dtype=self._real
         )
         self._lock = threading.Lock()
         self._calls = [
@@ -351,16 +355,28 @@ class List1FoldPlan:
             n_pairs=n_pairs,
             n_products=sum(s.n_products for s in self._steps),
             multiplications=sum(s.multiplications for s in self._steps),
-            pair_multiplications=n_pairs * self.n_src * self.n_tgt,
+            pair_multiplications=(
+                n_pairs * self.n_src * self.n_tgt * self._parts**2
+            ),
             table_bytes=table_bytes,
             index_bytes=index_bytes,
         )
 
     # {{{ plan
 
+    def _real_matrix(self, mat: np.ndarray) -> np.ndarray:
+        """Return *mat*, or the real matrix of its action on ``(re, im)`` pairs."""
+        if self._parts == 1:
+            return mat
+        out = np.empty((2 * self.n_src, 2 * self.n_tgt), dtype=self._real)
+        out[0::2, 0::2] = out[1::2, 1::2] = np.real(mat)
+        out[0::2, 1::2] = np.imag(mat)
+        out[1::2, 0::2] = -np.imag(mat)
+        return out
+
     def _add_pattern(self, pat: FoldPattern) -> None:
         tol = _ZERO_BLOCK_TOL["f" if self._single else "d"]
-        matrix = pat.matrix[self._src_order]
+        matrix = self._real_matrix(pat.matrix)[self._src_order]
         active = _active_differences(matrix, self._src, self._tgt, tol)
         if not active.any():
             return
@@ -369,7 +385,7 @@ class List1FoldPlan:
         slot = np.zeros(code.size, dtype=np.int64)
         for j, b in enumerate(bits):
             slot |= ((code >> b) & 1) << j
-        weight = np.asarray(pat.scale) * parity_sign(code, d0)
+        weight = np.real(np.asarray(pat.scale)) * parity_sign(code, d0)
         tbox = np.asarray(pat.tbox, dtype=np.int64)
         sbox = np.asarray(pat.sbox, dtype=np.int64)
         n_slot = int(d_values.size)
@@ -420,7 +436,7 @@ class List1FoldPlan:
 
         tr = self._tile_r
         n_tiles = -(-n_rows // tr)
-        kern = fold_kernel(kind, self.dtype.str, self._sizes(n_slot, tiles))
+        kern = fold_kernel(kind, self._real.str, self._sizes(n_slot, tiles))
         # Few rows are cut into smaller chunks, so that all threads get work.
         size = min(tiles, max(1, n_tiles // _MIN_CHUNKS))
         n_full = n_tiles // size
@@ -451,7 +467,7 @@ class List1FoldPlan:
 
     def _sizes(self, n_slot: int, tiles: int) -> tuple[tuple[str, int], ...]:
         return (
-            ("n_src", self.n_src),
+            ("n_src", self._m_src),
             ("n_slot", n_slot),
             ("n_pan", self._n_pan),
             ("tiles", tiles),
@@ -464,7 +480,7 @@ class List1FoldPlan:
     ) -> np.ndarray:
         """Return ``T[modes, panel columns]``, padded to ``(n_j, width)``."""
         cols = self._tgt.panel_modes[panel]
-        out = np.zeros((n_j, self._width), dtype=self.dtype)
+        out = np.zeros((n_j, self._width), dtype=self._real)
         keep = cols >= 0
         out[np.ix_(np.arange(modes.size), keep)] = matrix[np.ix_(modes, cols[keep])]
         return out
@@ -483,7 +499,7 @@ class List1FoldPlan:
         if not shared:
             lists = [
                 [
-                    (i * self.n_src, self._src.members[k ^ int(d)])
+                    (i * self._m_src, self._src.members[k ^ int(d)])
                     for i, d in enumerate(d_values)
                 ]
                 for k in range(8)
@@ -496,7 +512,7 @@ class List1FoldPlan:
                 pos = np.concatenate([off + m for off, m in lists[k]])
                 x_idx[k, : min(pos.size, n_j)] = pos[:n_j]
                 modes_of.append(np.concatenate([m for _, m in lists[k]]))
-            t_pan = np.zeros((self._n_pan, n_j, self._width), dtype=self.dtype)
+            t_pan = np.zeros((self._n_pan, n_j, self._width), dtype=self._real)
             mults = 0
             for p in range(self._n_pan):
                 k = int(self._tgt.panel_class[p])
@@ -508,13 +524,13 @@ class List1FoldPlan:
 
         targets, row = np.unique(tbox, return_inverse=True)
         n_rows = int(targets.size)
-        tiles = self._tiles_per_chunk(n_slot * self.n_src * self.dtype.itemsize)
+        tiles = self._tiles_per_chunk(n_slot * self._m_src * self._real.itemsize)
         n_pad = -(-n_rows // self._tile_r) * self._tile_r
         # An empty slot reads a box that the row reads anyway, with weight 0.
         first = np.zeros(n_pad, dtype=np.int32)
         first[row] = sbox
         slot_box = np.repeat(first[:, None], n_slot, axis=1)
-        slot_wt = np.zeros((n_pad, n_slot), dtype=self.dtype)
+        slot_wt = np.zeros((n_pad, n_slot), dtype=self._real)
         slot_box[row, slot] = sbox
         slot_wt[row, slot] = weight
         self._emit(
@@ -549,7 +565,7 @@ class List1FoldPlan:
         for s, m in enumerate(self._src.members):
             x_idx[s, : m.size] = m
         pan_cls = self._tgt.panel_class[None, :] ^ d_values[:, None].astype(np.int32)
-        t_pan = np.zeros((n_slot, self._n_pan, n_j, self._width), dtype=self.dtype)
+        t_pan = np.zeros((n_slot, self._n_pan, n_j, self._width), dtype=self._real)
         mults = 0
         for i, d in enumerate(d_values.tolist()):
             for p in range(self._n_pan):
@@ -564,7 +580,7 @@ class List1FoldPlan:
         rows_key, row = np.unique(sbox * n_wave + wave, return_inverse=True)
         n_rows = int(rows_key.size)
         tiles = self._tiles_per_chunk(
-            n_slot * self._n_pan * self._width * self.dtype.itemsize
+            n_slot * self._n_pan * self._width * self._real.itemsize
         )
         row_box = np.zeros(-(-n_rows // self._tile_r) * self._tile_r, dtype=np.int32)
         row_box[:n_rows] = rows_key // n_wave
@@ -579,7 +595,7 @@ class List1FoldPlan:
             row[order],
             {
                 "out_slot": slot[order].astype(np.int32),
-                "out_wt": weight[order].astype(self.dtype),
+                "out_wt": weight[order].astype(self._real),
                 "out_box": tbox[order].astype(np.int32),
             },
             {
@@ -587,7 +603,7 @@ class List1FoldPlan:
                 "pan_cls": np.ascontiguousarray(pan_cls),
                 "t_pan": t_pan,
                 "slot_sgn": parity_sign(slots[:, None], slots[None, :]).astype(
-                    self.dtype
+                    self._real
                 ),
             },
             mults,
@@ -610,14 +626,16 @@ class List1FoldPlan:
         if out is None:
             out = np.empty((self.n_tbox, self.n_tgt), dtype=self.dtype)
         with self._lock:
-            run_extract_modes_native_c(x, self._src_order, self._x_sorted)
+            run_extract_modes_native_c(
+                x.view(self._real), self._src_order, self._x_sorted
+            )
             zero_array_native_c(self._u_sorted)
             for call in self._calls:
                 call()
             run_extract_modes_native_c(
                 self._u_sorted.reshape(self.n_tbox, self._n_pan * self._width),
                 self._tgt.position,
-                out,
+                out.view(self._real),
             )
         return out
 

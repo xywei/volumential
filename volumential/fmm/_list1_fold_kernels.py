@@ -173,15 +173,11 @@ def list1_fold_scatter_c(
                         u[tb, p2, l2] += served
 
 
-def _schedule(
-    sched: Schedule, kern: Any, lanes: tuple[str, ...], *, real: bool
-) -> Schedule:
+def _schedule(sched: Schedule, kern: Any, lanes: tuple[str, ...]) -> Schedule:
     """Threads over chunks, register tiles unrolled, vector lanes inside."""
-    sched = sched.parallel(kern.c)
-    if real:
-        sched = sched.unroll(kern.b)
-        for lane in lanes:
-            sched = sched.simd(getattr(kern, lane))
+    sched = sched.parallel(kern.c).unroll(kern.b)
+    for lane in lanes:
+        sched = sched.simd(getattr(kern, lane))
     return sched.with_host_isa()
 
 
@@ -192,11 +188,13 @@ _KINDS: dict[str, tuple[Any, tuple[str, ...]]] = {
 
 
 def list1_fold_schedule(kind: str, dtype: Any, **sizes: int) -> Schedule:
-    """Return the checked C schedule of the ``"gather"`` or ``"scatter"`` kernel."""
+    """Return the checked C schedule of the ``"gather"`` or ``"scatter"`` kernel.
+
+    :arg dtype: a real dtype; the plan passes complex modes as real pairs.
+    """
     kern, lanes = _KINDS[kind]
-    dt = np.dtype(dtype)
-    k = kern.specialize(T_f=dt, **sizes)
-    return _schedule(Schedule(k, target="c"), k, lanes, real=dt.kind != "c")
+    k = kern.specialize(T_f=np.dtype(dtype), **sizes)
+    return _schedule(Schedule(k, target="c"), k, lanes)
 
 
 @lru_cache(maxsize=64)
@@ -205,8 +203,5 @@ def fold_kernel(
 ) -> NativeCKernel:
     """Compile (once per shape) the ``"gather"`` or ``"scatter"`` kernel."""
     kern, lanes = _KINDS[kind]
-    dt = np.dtype(dtype_str)
-    k = kern.specialize(T_f=dt, **dict(sizes))
-    return compile_native_c_kernel(
-        k, lambda sched: _schedule(sched, k, lanes, real=dt.kind != "c")
-    )
+    k = kern.specialize(T_f=np.dtype(dtype_str), **dict(sizes))
+    return compile_native_c_kernel(k, lambda sched: _schedule(sched, k, lanes))
