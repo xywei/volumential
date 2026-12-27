@@ -4,7 +4,7 @@
 Provides a self-contained, pure-host 2D Helmholtz fast multipole method
 (:class:`WidebandHelmholtz2DFMM` and :func:`wideband_helmholtz_2d_fmm`)
 spanning seamlessly from deep sub-wavelength clusters (:math:`k D \\ll 1`)
-to extreme high-frequency regimes (:math:`k D \\ge 7{,}500`):
+to extreme high-frequency regimes (:math:`k D \\ge 10^5`):
 
 1. **Adaptive 2D Quadtree & Exact Four-List Decomposition**:
    Builds a sparse adaptive quadtree and exact Carrier--Greengard--Rokhlin
@@ -22,8 +22,8 @@ to extreme high-frequency regimes (:math:`k D \\ge 7{,}500`):
    5-smooth equispaced angular grids :math:`P(k h, \\epsilon)` with compiled
    C99 mixed-radix 2/3/5 Stockham FFT interpolation/anterpolation for M2M
    and L2L, pure :math:`O(P)` pointwise complex multiply-add M2L using shared
-   canonical 40-offset translation tables, and thread-local signature
-   accumulation so peak memory stays minimal even at :math:`k D = 7{,}500`.
+   7-orbit :math:`D_4`-symmetric translation tables, and thread-local signature
+   accumulation so peak memory stays minimal even at :math:`k D = 10^6`.
 4. **Seamless Exact Crossover**:
    Connects low-frequency Bessel/Hankel levels and high-frequency signature
    levels via the exact Fourier identity
@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from scipy.special import hankel1, jv
+from scipy.special import hankel1, hankel1e, jv, jve
 
 
 #: Supported 2D Helmholtz kernel normalizations.
@@ -554,6 +554,13 @@ static void bessel_jn_scaled_real(
         for (int n = 1; n <= p; ++n) jout[n] = 0.0;
         return;
     }
+    if (x < 1e-300) {
+        /* Exact small-argument limit: J_n(x)/rscale^n = (x/(2*rscale))^n / n! */
+        double r = x / (2.0 * rscale);
+        jout[0] = 1.0;
+        for (int n = 1; n <= p; ++n) jout[n] = jout[n - 1] * r / (double)n;
+        return;
+    }
     int M = miller_start_order(p, x);
 
     double inv_x = 1.0 / x;
@@ -562,22 +569,36 @@ static void bessel_jn_scaled_real(
 
     work[M + 1] = 0.0;
     work[M] = 1.0;
+    int hi_nz = M;
     for (int n = M; n >= 1; --n) {
         double v = ((double)n * two_rs_inv_x) * work[n] - rs2 * work[n + 1];
         work[n - 1] = v;
-        if (fabs(v) > 1e100) {
-            for (int k = n - 1; k <= M; ++k) work[k] *= 1e-100;
+        double av = fabs(v);
+        if (av > 1e100) {
+            double sc = 1.0 / av;
+            for (int k = n - 1; k <= hi_nz; ++k) work[k] *= sc;
+            while (hi_nz > n && work[hi_nz] == 0.0) --hi_nz;
         }
     }
-    /* Normalize via 1 = j_0 + 2 * sum_{k=1}^{M/2} rscale^{2k} * j_{2k} */
-    double norm = work[0];
-    double rs_pow = rs2;
-    for (int k = 2; k <= M; k += 2) {
-        norm += 2.0 * rs_pow * work[k];
-        rs_pow *= rs2;
-        if (rs_pow < 1e-300) break;
+    double inv_norm;
+    if (rscale == 1.0 && x >= 10.0) {
+        /* Exact least-squares normalization against (J_0(x), J_1(x)) avoids
+         * O(sqrt(x)) Neumann-sum cancellation at extreme x = 10^5..10^6. */
+        double h0r, h0i, h1r, h1i;
+        hankel01_real(x, &h0r, &h0i, &h1r, &h1i);
+        double w0 = work[0], w1 = work[1];
+        inv_norm = (h0r * w0 + h1r * w1) / (w0 * w0 + w1 * w1);
+    } else {
+        /* Normalize via 1 = j_0 + 2 * sum_{k=1}^{M/2} rscale^{2k} * j_{2k} */
+        double norm = work[0];
+        double rs_pow = rs2;
+        for (int k = 2; k <= hi_nz; k += 2) {
+            norm += 2.0 * rs_pow * work[k];
+            rs_pow *= rs2;
+            if (rs_pow < 1e-300) break;
+        }
+        inv_norm = 1.0 / norm;
     }
-    double inv_norm = 1.0 / norm;
     for (int n = 0; n <= p; ++n) {
         jout[n] = work[n] * inv_norm;
     }
@@ -599,6 +620,19 @@ static void bessel_jn_scaled_complex(
         for (int n = 1; n <= p; ++n) { jr[n] = 0.0; ji[n] = 0.0; }
         return;
     }
+    if (zabs < 1e-300) {
+        /* Exact small-argument limit: J_n(z)/rscale^n = (z/(2*rscale))^n / n! */
+        double rr = zr / (2.0 * rscale);
+        double ri = zi / (2.0 * rscale);
+        jr[0] = 1.0; ji[0] = 0.0;
+        for (int n = 1; n <= p; ++n) {
+            double inv_n = 1.0 / (double)n;
+            double pr = jr[n - 1], pi_ = ji[n - 1];
+            jr[n] = (pr * rr - pi_ * ri) * inv_n;
+            ji[n] = (pr * ri + pi_ * rr) * inv_n;
+        }
+        return;
+    }
     int M = miller_start_order(p, zabs);
 
     double inv_z2 = 1.0 / (zr * zr + zi * zi);
@@ -609,6 +643,7 @@ static void bessel_jn_scaled_complex(
 
     wr[M + 1] = 0.0; wi[M + 1] = 0.0;
     wr[M] = 1.0;     wi[M] = 0.0;
+    int hi_nz = M;
     for (int n = M; n >= 1; --n) {
         double c = (double)n * two_rs;
         double ar = c * inv_zr;
@@ -617,17 +652,20 @@ static void bessel_jn_scaled_complex(
         double vi = (ar * wi[n] + ai * wr[n]) - rs2 * wi[n + 1];
         wr[n - 1] = vr;
         wi[n - 1] = vi;
-        if (fabs(vr) + fabs(vi) > 1e100) {
-            for (int k = n - 1; k <= M; ++k) {
-                wr[k] *= 1e-100;
-                wi[k] *= 1e-100;
+        double av = fabs(vr) + fabs(vi);
+        if (av > 1e100) {
+            double sc = 1.0 / av;
+            for (int k = n - 1; k <= hi_nz; ++k) {
+                wr[k] *= sc;
+                wi[k] *= sc;
             }
+            while (hi_nz > n && wr[hi_nz] == 0.0 && wi[hi_nz] == 0.0) --hi_nz;
         }
     }
     /* Normalize via exp(-i*z) = j_0 + 2 * sum_{k=1}^M (-i * rscale)^k * j_k */
     double nr = wr[0], ni = wi[0];
     double pr = 0.0, pi_ = -rscale; /* (-i * rscale)^1 */
-    for (int k = 1; k <= M; ++k) {
+    for (int k = 1; k <= hi_nz; ++k) {
         nr += 2.0 * (pr * wr[k] - pi_ * wi[k]);
         ni += 2.0 * (pr * wi[k] + pi_ * wr[k]);
         /* multiply (pr, pi_) by (-i * rscale): (pi_ * rscale, -pr * rscale) */
@@ -693,16 +731,102 @@ static void hankel_hn_scaled(
 }
 
 /* -------------------------------------------------------------------------
- * C. Stockham Mixed-Radix 2/3/4/5 Complex 1D FFT (Thread-Safe, Zero Bit-Rev)
+ * C. Stockham Mixed-Radix 2/3/4/5 Complex 1D FFT (Precomputed Twiddles)
  * ------------------------------------------------------------------------- */
 
-static void fft_stockham_235(
-    int n,
+typedef struct {
+    int n;
+    int n_stages;
+    int rad[40];
+    int m_stage[40];
+    int q_stage[40];
+    int tw_off[40];
+    double *tw_r;
+    double *tw_i;
+} FFTPlan235;
+
+static int fft_plan_init(FFTPlan235 *plan, int n, int num_threads) {
+    memset(plan, 0, sizeof(FFTPlan235));
+    plan->n = n;
+    if (n <= 1) return 0;
+
+    int m = 1;
+    int rem = n;
+    int ns = 0;
+    size_t total_tw = 0;
+    while (rem > 1 && ns < 40) {
+        int r;
+        if ((rem & 3) == 0) r = 4;
+        else if ((rem & 1) == 0) r = 2;
+        else if ((rem % 3) == 0) r = 3;
+        else if ((rem % 5) == 0) r = 5;
+        else r = rem;
+        int q = rem / r;
+        plan->rad[ns] = r;
+        plan->m_stage[ns] = m;
+        plan->q_stage[ns] = q;
+        plan->tw_off[ns] = (int)total_tw;
+        if (r == 2 || r == 3 || r == 4 || r == 5) {
+            total_tw += (size_t)m;
+        }
+        m *= r;
+        rem = q;
+        ++ns;
+    }
+    plan->n_stages = ns;
+    if (total_tw == 0) return 0;
+
+    plan->tw_r = (double *)malloc(total_tw * sizeof(double));
+    plan->tw_i = (double *)malloc(total_tw * sizeof(double));
+    if (!plan->tw_r || !plan->tw_i) {
+        free(plan->tw_r); free(plan->tw_i);
+        plan->tw_r = NULL; plan->tw_i = NULL;
+        return -1;
+    }
+#ifdef _OPENMP
+    if (num_threads > 0) omp_set_num_threads(num_threads);
+#endif
+    for (int s = 0; s < ns; ++s) {
+        int r = plan->rad[s];
+        if (r != 2 && r != 3 && r != 4 && r != 5) continue;
+        int ms = plan->m_stage[s];
+        int off = plan->tw_off[s];
+        double ang_base = (2.0 * M_PI) / (double)(r * ms);
+        double *tr = plan->tw_r + off;
+        double *ti = plan->tw_i + off;
+        if (ms >= 2048) {
+            #pragma omp parallel for schedule(static)
+            for (int j = 0; j < ms; ++j) {
+                double ang = ang_base * (double)j;
+                tr[j] = cos(ang);
+                ti[j] = sin(ang);
+            }
+        } else {
+            for (int j = 0; j < ms; ++j) {
+                double ang = ang_base * (double)j;
+                tr[j] = cos(ang);
+                ti[j] = sin(ang);
+            }
+        }
+    }
+    return 0;
+}
+
+static void fft_plan_free(FFTPlan235 *plan) {
+    free(plan->tw_r);
+    free(plan->tw_i);
+    plan->tw_r = NULL;
+    plan->tw_i = NULL;
+}
+
+static void fft_stockham_exec(
+    const FFTPlan235 *plan,
     const double *restrict in_r, const double *restrict in_i,
     double *restrict out_r, double *restrict out_i,
     int sign,
     double *restrict buf_r, double *restrict buf_i
 ) {
+    int n = plan->n;
     if (n <= 1) {
         if (n == 1) {
             out_r[0] = in_r[0];
@@ -710,104 +834,134 @@ static void fft_stockham_235(
         }
         return;
     }
-    /* Copy input to work buffer A; alternate between (cur) and (nxt) */
     double *ar = out_r, *ai = out_i;
     double *br = buf_r, *bi = buf_i;
-    memcpy(ar, in_r, (size_t)n * sizeof(double));
-    memcpy(ai, in_i, (size_t)n * sizeof(double));
+    if (in_r != out_r) memcpy(ar, in_r, (size_t)n * sizeof(double));
+    if (in_i != out_i) memcpy(ai, in_i, (size_t)n * sizeof(double));
 
-    /* Constants for radix-3 and radix-5 */
     const double s_sgn = (sign > 0) ? 1.0 : -1.0;
     const double c3_1 = -0.5;
     const double s3_1 = s_sgn * 0.866025403784438646763723170752936183;
-    const double c5_1 =  0.309016994374947424102293417182819059; /* cos(2pi/5) */
+    const double c5_1 =  0.309016994374947424102293417182819059;
     const double s5_1 = s_sgn * 0.951056516295153572116439333379382143;
     const double c5_2 = -0.809016994374947424102293417182819059;
     const double s5_2 = s_sgn * 0.587785252292473129168705954639072769;
 
-    int m = 1; /* stride / sub-DFT length completed so far */
-    int rem = n;
-    while (rem > 1) {
-        int r;
-        if ((rem & 3) == 0) r = 4;
-        else if ((rem & 1) == 0) r = 2;
-        else if ((rem % 3) == 0) r = 3;
-        else if ((rem % 5) == 0) r = 5;
-        else {
-            /* Should never happen for 5-smooth n; fallback prime DFT */
-            r = rem;
-        }
-        int q = rem / r; /* number of outer groups */
-        double ang_base = (s_sgn * 2.0 * M_PI) / (double)(r * m);
+    for (int st = 0; st < plan->n_stages; ++st) {
+        int r = plan->rad[st];
+        int m = plan->m_stage[st];
+        int q = plan->q_stage[st];
+        const double *twr = plan->tw_r + plan->tw_off[st];
+        const double *twi = plan->tw_i + plan->tw_off[st];
 
         if (r == 2) {
-            for (int j = 0; j < m; ++j) {
-                double ang = ang_base * (double)j;
-                double wr = cos(ang), wi = sin(ang);
+            if (m == 1) {
                 for (int k = 0; k < q; ++k) {
-                    int idx0 = k * m + j;
-                    int idx1 = (k + q) * m + j;
-                    double x0r = ar[idx0], x0i = ai[idx0];
-                    double x1r = ar[idx1], x1i = ai[idx1];
-                    double t1r = wr * x1r - wi * x1i;
-                    double t1i = wr * x1i + wi * x1r;
-                    int o0 = (2 * k) * m + j;
-                    int o1 = (2 * k + 1) * m + j;
-                    br[o0] = x0r + t1r; bi[o0] = x0i + t1i;
-                    br[o1] = x0r - t1r; bi[o1] = x0i - t1i;
+                    double x0r = ar[k],     x0i = ai[k];
+                    double x1r = ar[k + q], x1i = ai[k + q];
+                    br[2 * k]     = x0r + x1r; bi[2 * k]     = x0i + x1i;
+                    br[2 * k + 1] = x0r - x1r; bi[2 * k + 1] = x0i - x1i;
+                }
+            } else {
+                for (int k = 0; k < q; ++k) {
+                    const double *a0r = ar + k * m;
+                    const double *a0i = ai + k * m;
+                    const double *a1r = ar + (k + q) * m;
+                    const double *a1i = ai + (k + q) * m;
+                    double *b0r = br + (2 * k) * m;
+                    double *b0i = bi + (2 * k) * m;
+                    double *b1r = br + (2 * k + 1) * m;
+                    double *b1i = bi + (2 * k + 1) * m;
+                    for (int j = 0; j < m; ++j) {
+                        double wr = twr[j], wi = s_sgn * twi[j];
+                        double x0r = a0r[j], x0i = a0i[j];
+                        double x1r = a1r[j], x1i = a1i[j];
+                        double t1r = wr * x1r - wi * x1i;
+                        double t1i = wr * x1i + wi * x1r;
+                        b0r[j] = x0r + t1r; b0i[j] = x0i + t1i;
+                        b1r[j] = x0r - t1r; b1i[j] = x0i - t1i;
+                    }
                 }
             }
         } else if (r == 4) {
-            for (int j = 0; j < m; ++j) {
-                double ang = ang_base * (double)j;
-                double w1r = cos(ang), w1i = sin(ang);
-                double w2r = w1r * w1r - w1i * w1i;
-                double w2i = 2.0 * w1r * w1i;
-                double w3r = w2r * w1r - w2i * w1i;
-                double w3i = w2r * w1i + w2i * w1r;
+            if (m == 1) {
                 for (int k = 0; k < q; ++k) {
-                    int i0 = k * m + j;
-                    int i1 = (k + q) * m + j;
-                    int i2 = (k + 2 * q) * m + j;
-                    int i3 = (k + 3 * q) * m + j;
-                    double x0r = ar[i0], x0i = ai[i0];
-                    double x1r = w1r * ar[i1] - w1i * ai[i1];
-                    double x1i = w1r * ai[i1] + w1i * ar[i1];
-                    double x2r = w2r * ar[i2] - w2i * ai[i2];
-                    double x2i = w2r * ai[i2] + w2i * ar[i2];
-                    double x3r = w3r * ar[i3] - w3i * ai[i3];
-                    double x3i = w3r * ai[i3] + w3i * ar[i3];
+                    double x0r = ar[k],         x0i = ai[k];
+                    double x1r = ar[k + q],     x1i = ai[k + q];
+                    double x2r = ar[k + 2 * q], x2i = ai[k + 2 * q];
+                    double x3r = ar[k + 3 * q], x3i = ai[k + 3 * q];
+                    double s0r = x0r + x2r, s0i = x0i + x2i;
+                    double s1r = x0r - x2r, s1i = x0i - x2i;
+                    double s2r = x1r + x3r, s2i = x1i + x3i;
+                    double s3r = x1r - x3r, s3i = x1i - x3i;
+                    double j3r = -s_sgn * s3i;
+                    double j3i =  s_sgn * s3r;
+                    int o0 = 4 * k;
+                    br[o0]     = s0r + s2r; bi[o0]     = s0i + s2i;
+                    br[o0 + 1] = s1r + j3r; bi[o0 + 1] = s1i + j3i;
+                    br[o0 + 2] = s0r - s2r; bi[o0 + 2] = s0i - s2i;
+                    br[o0 + 3] = s1r - j3r; bi[o0 + 3] = s1i - j3i;
+                }
+            } else {
+                for (int k = 0; k < q; ++k) {
+                    const double *a0r = ar + k * m;
+                    const double *a0i = ai + k * m;
+                    const double *a1r = ar + (k + q) * m;
+                    const double *a1i = ai + (k + q) * m;
+                    const double *a2r = ar + (k + 2 * q) * m;
+                    const double *a2i = ai + (k + 2 * q) * m;
+                    const double *a3r = ar + (k + 3 * q) * m;
+                    const double *a3i = ai + (k + 3 * q) * m;
+                    double *b0r = br + (4 * k) * m,     *b0i = bi + (4 * k) * m;
+                    double *b1r = b0r + m,              *b1i = b0i + m;
+                    double *b2r = b0r + 2 * m,          *b2i = b0i + 2 * m;
+                    double *b3r = b0r + 3 * m,          *b3i = b0i + 3 * m;
+                    for (int j = 0; j < m; ++j) {
+                        double w1r = twr[j], w1i = s_sgn * twi[j];
+                        double w2r = w1r * w1r - w1i * w1i;
+                        double w2i = 2.0 * w1r * w1i;
+                        double w3r = w2r * w1r - w2i * w1i;
+                        double w3i = w2r * w1i + w2i * w1r;
 
-                    double a0r = x0r + x2r, a0i = x0i + x2i;
-                    double a1r = x0r - x2r, a1i = x0i - x2i;
-                    double a2r = x1r + x3r, a2i = x1i + x3i;
-                    double a3r = x1r - x3r, a3i = x1i - x3i;
-                    /* s_sgn * i * a3 = (-s_sgn * a3i, +s_sgn * a3r) */
-                    double j3r = -s_sgn * a3i;
-                    double j3i =  s_sgn * a3r;
+                        double x0r = a0r[j], x0i = a0i[j];
+                        double x1r = w1r * a1r[j] - w1i * a1i[j];
+                        double x1i = w1r * a1i[j] + w1i * a1r[j];
+                        double x2r = w2r * a2r[j] - w2i * a2i[j];
+                        double x2i = w2r * a2i[j] + w2i * a2r[j];
+                        double x3r = w3r * a3r[j] - w3i * a3i[j];
+                        double x3i = w3r * a3i[j] + w3i * a3r[j];
 
-                    int o0 = (4 * k) * m + j;
-                    br[o0]         = a0r + a2r; bi[o0]         = a0i + a2i;
-                    br[o0 + m]     = a1r + j3r; bi[o0 + m]     = a1i + j3i;
-                    br[o0 + 2 * m] = a0r - a2r; bi[o0 + 2 * m] = a0i - a2i;
-                    br[o0 + 3 * m] = a1r - j3r; bi[o0 + 3 * m] = a1i - j3i;
+                        double s0r = x0r + x2r, s0i = x0i + x2i;
+                        double s1r = x0r - x2r, s1i = x0i - x2i;
+                        double s2r = x1r + x3r, s2i = x1i + x3i;
+                        double s3r = x1r - x3r, s3i = x1i - x3i;
+                        double j3r = -s_sgn * s3i;
+                        double j3i =  s_sgn * s3r;
+
+                        b0r[j] = s0r + s2r; b0i[j] = s0i + s2i;
+                        b1r[j] = s1r + j3r; b1i[j] = s1i + j3i;
+                        b2r[j] = s0r - s2r; b2i[j] = s0i - s2i;
+                        b3r[j] = s1r - j3r; b3i[j] = s1i - j3i;
+                    }
                 }
             }
         } else if (r == 3) {
-            for (int j = 0; j < m; ++j) {
-                double ang = ang_base * (double)j;
-                double w1r = cos(ang), w1i = sin(ang);
-                double w2r = w1r * w1r - w1i * w1i;
-                double w2i = 2.0 * w1r * w1i;
-                for (int k = 0; k < q; ++k) {
-                    int i0 = k * m + j;
-                    int i1 = (k + q) * m + j;
-                    int i2 = (k + 2 * q) * m + j;
-                    double x0r = ar[i0], x0i = ai[i0];
-                    double x1r = w1r * ar[i1] - w1i * ai[i1];
-                    double x1i = w1r * ai[i1] + w1i * ar[i1];
-                    double x2r = w2r * ar[i2] - w2i * ai[i2];
-                    double x2i = w2r * ai[i2] + w2i * ar[i2];
+            for (int k = 0; k < q; ++k) {
+                const double *a0r = ar + k * m,         *a0i = ai + k * m;
+                const double *a1r = ar + (k + q) * m,   *a1i = ai + (k + q) * m;
+                const double *a2r = ar + (k + 2*q) * m, *a2i = ai + (k + 2*q) * m;
+                double *b0r = br + (3 * k) * m, *b0i = bi + (3 * k) * m;
+                double *b1r = b0r + m,          *b1i = b0i + m;
+                double *b2r = b0r + 2 * m,      *b2i = b0i + 2 * m;
+                for (int j = 0; j < m; ++j) {
+                    double w1r = twr[j], w1i = s_sgn * twi[j];
+                    double w2r = w1r * w1r - w1i * w1i;
+                    double w2i = 2.0 * w1r * w1i;
+                    double x0r = a0r[j], x0i = a0i[j];
+                    double x1r = w1r * a1r[j] - w1i * a1i[j];
+                    double x1i = w1r * a1i[j] + w1i * a1r[j];
+                    double x2r = w2r * a2r[j] - w2i * a2i[j];
+                    double x2i = w2r * a2i[j] + w2i * a2r[j];
 
                     double s_r = x1r + x2r, s_i = x1i + x2i;
                     double d_r = x1r - x2r, d_i = x1i - x2i;
@@ -816,37 +970,41 @@ static void fft_stockham_235(
                     double m2r = -s3_1 * d_i;
                     double m2i =  s3_1 * d_r;
 
-                    int o0 = (3 * k) * m + j;
-                    br[o0]         = x0r + s_r; bi[o0]         = x0i + s_i;
-                    br[o0 + m]     = m1r + m2r; bi[o0 + m]     = m1i + m2i;
-                    br[o0 + 2 * m] = m1r - m2r; bi[o0 + 2 * m] = m1i - m2i;
+                    b0r[j] = x0r + s_r; b0i[j] = x0i + s_i;
+                    b1r[j] = m1r + m2r; b1i[j] = m1i + m2i;
+                    b2r[j] = m1r - m2r; b2i[j] = m1i - m2i;
                 }
             }
         } else if (r == 5) {
-            for (int j = 0; j < m; ++j) {
-                double ang = ang_base * (double)j;
-                double w1r = cos(ang), w1i = sin(ang);
-                double w2r = w1r * w1r - w1i * w1i;
-                double w2i = 2.0 * w1r * w1i;
-                double w3r = w2r * w1r - w2i * w1i;
-                double w3i = w2r * w1i + w2i * w1r;
-                double w4r = w2r * w2r - w2i * w2i;
-                double w4i = 2.0 * w2r * w2i;
-                for (int k = 0; k < q; ++k) {
-                    int i0 = k * m + j;
-                    int i1 = (k + q) * m + j;
-                    int i2 = (k + 2 * q) * m + j;
-                    int i3 = (k + 3 * q) * m + j;
-                    int i4 = (k + 4 * q) * m + j;
-                    double x0r = ar[i0], x0i = ai[i0];
-                    double x1r = w1r * ar[i1] - w1i * ai[i1];
-                    double x1i = w1r * ai[i1] + w1i * ar[i1];
-                    double x2r = w2r * ar[i2] - w2i * ai[i2];
-                    double x2i = w2r * ai[i2] + w2i * ar[i2];
-                    double x3r = w3r * ar[i3] - w3i * ai[i3];
-                    double x3i = w3r * ai[i3] + w3i * ar[i3];
-                    double x4r = w4r * ar[i4] - w4i * ai[i4];
-                    double x4i = w4r * ai[i4] + w4i * ar[i4];
+            for (int k = 0; k < q; ++k) {
+                const double *a0r = ar + k * m,         *a0i = ai + k * m;
+                const double *a1r = ar + (k + q) * m,   *a1i = ai + (k + q) * m;
+                const double *a2r = ar + (k + 2*q) * m, *a2i = ai + (k + 2*q) * m;
+                const double *a3r = ar + (k + 3*q) * m, *a3i = ai + (k + 3*q) * m;
+                const double *a4r = ar + (k + 4*q) * m, *a4i = ai + (k + 4*q) * m;
+                double *b0r = br + (5 * k) * m, *b0i = bi + (5 * k) * m;
+                double *b1r = b0r + m,          *b1i = b0i + m;
+                double *b2r = b0r + 2 * m,      *b2i = b0i + 2 * m;
+                double *b3r = b0r + 3 * m,      *b3i = b0i + 3 * m;
+                double *b4r = b0r + 4 * m,      *b4i = b0i + 4 * m;
+                for (int j = 0; j < m; ++j) {
+                    double w1r = twr[j], w1i = s_sgn * twi[j];
+                    double w2r = w1r * w1r - w1i * w1i;
+                    double w2i = 2.0 * w1r * w1i;
+                    double w3r = w2r * w1r - w2i * w1i;
+                    double w3i = w2r * w1i + w2i * w1r;
+                    double w4r = w2r * w2r - w2i * w2i;
+                    double w4i = 2.0 * w2r * w2i;
+
+                    double x0r = a0r[j], x0i = a0i[j];
+                    double x1r = w1r * a1r[j] - w1i * a1i[j];
+                    double x1i = w1r * a1i[j] + w1i * a1r[j];
+                    double x2r = w2r * a2r[j] - w2i * a2i[j];
+                    double x2i = w2r * a2i[j] + w2i * a2r[j];
+                    double x3r = w3r * a3r[j] - w3i * a3i[j];
+                    double x3i = w3r * a3i[j] + w3i * a3r[j];
+                    double x4r = w4r * a4r[j] - w4i * a4i[j];
+                    double x4i = w4r * a4i[j] + w4i * a4r[j];
 
                     double s1r = x1r + x4r, s1i = x1i + x4i;
                     double d1r = x1r - x4r, d1i = x1i - x4i;
@@ -863,17 +1021,15 @@ static void fft_stockham_235(
                     double n2r = -(s5_2 * d1i - s5_1 * d2i);
                     double n2i =  (s5_2 * d1r - s5_1 * d2r);
 
-                    int o0 = (5 * k) * m + j;
-                    br[o0]         = x0r + s1r + s2r;
-                    bi[o0]         = x0i + s1i + s2i;
-                    br[o0 + m]     = m1r + n1r;       bi[o0 + m]     = m1i + n1i;
-                    br[o0 + 2 * m] = m2r + n2r;       bi[o0 + 2 * m] = m2i + n2i;
-                    br[o0 + 3 * m] = m2r - n2r;       bi[o0 + 3 * m] = m2i - n2i;
-                    br[o0 + 4 * m] = m1r - n1r;       bi[o0 + 4 * m] = m1i - n1i;
+                    b0r[j] = x0r + s1r + s2r; b0i[j] = x0i + s1i + s2i;
+                    b1r[j] = m1r + n1r;       b1i[j] = m1i + n1i;
+                    b2r[j] = m2r + n2r;       b2i[j] = m2i + n2i;
+                    b3r[j] = m2r - n2r;       b3i[j] = m2i - n2i;
+                    b4r[j] = m1r - n1r;       b4i[j] = m1i - n1i;
                 }
             }
         } else {
-            /* Generic DFT fallback */
+            double ang_base = (s_sgn * 2.0 * M_PI) / (double)(r * m);
             for (int k = 0; k < q; ++k) {
                 for (int p = 0; p < r; ++p) {
                     for (int j = 0; j < m; ++j) {
@@ -893,13 +1049,25 @@ static void fft_stockham_235(
         }
         double *tr = ar; ar = br; br = tr;
         double *ti = ai; ai = bi; bi = ti;
-        m *= r;
-        rem = q;
     }
     if (ar != out_r) {
         memcpy(out_r, ar, (size_t)n * sizeof(double));
         memcpy(out_i, ai, (size_t)n * sizeof(double));
     }
+}
+
+static int fft_stockham_235(
+    int n,
+    const double *restrict in_r, const double *restrict in_i,
+    double *restrict out_r, double *restrict out_i,
+    int sign,
+    double *restrict buf_r, double *restrict buf_i
+) {
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, n, 1) != 0) return -1;
+    fft_stockham_exec(&plan, in_r, in_i, out_r, out_i, sign, buf_r, buf_i);
+    fft_plan_free(&plan);
+    return 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -2347,6 +2515,8 @@ int eval_m2s_high_2d_c(
 ) {
     if (n_boxes <= 0) return 0;
     int nterms = 2 * p + 1;
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, P, num_threads) != 0) return -1;
     int err_flag = 0;
 #ifdef _OPENMP
     if (num_threads > 0) omp_set_num_threads(num_threads);
@@ -2363,7 +2533,7 @@ int eval_m2s_high_2d_c(
             #pragma omp atomic write
             err_flag = 1;
         } else {
-            #pragma omp for schedule(dynamic, 4)
+            #pragma omp for schedule(dynamic, 1)
             for (int32_t k = 0; k < n_boxes; ++k) {
                 int32_t b = box_indices[k];
                 pack_bessel_to_spec(
@@ -2372,7 +2542,7 @@ int eval_m2s_high_2d_c(
                     M_i + (size_t)b * (size_t)nterms,
                     in_r, in_i
                 );
-                fft_stockham_235(P, in_r, in_i, out_r, out_i, +1, buf_r, buf_i);
+                fft_stockham_exec(&plan, in_r, in_i, out_r, out_i, +1, buf_r, buf_i);
                 double *dr = S_r + (size_t)b * (size_t)P;
                 double *di = S_i + (size_t)b * (size_t)P;
                 if (add_mode) {
@@ -2388,6 +2558,7 @@ int eval_m2s_high_2d_c(
         }
         free(in_r); free(in_i); free(out_r); free(out_i); free(buf_r); free(buf_i);
     }
+    fft_plan_free(&plan);
     return err_flag ? -1 : 0;
 }
 
@@ -2400,6 +2571,8 @@ int eval_s2m_high_2d_c(
 ) {
     if (n_boxes <= 0) return 0;
     int nterms = 2 * p + 1;
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, P, num_threads) != 0) return -1;
     int err_flag = 0;
 #ifdef _OPENMP
     if (num_threads > 0) omp_set_num_threads(num_threads);
@@ -2414,11 +2587,11 @@ int eval_s2m_high_2d_c(
             #pragma omp atomic write
             err_flag = 1;
         } else {
-            #pragma omp for schedule(dynamic, 4)
+            #pragma omp for schedule(dynamic, 1)
             for (int32_t b = 0; b < n_boxes; ++b) {
                 if (!has_src_flag[b]) continue;
-                fft_stockham_235(
-                    P,
+                fft_stockham_exec(
+                    &plan,
                     S_r + (size_t)b * (size_t)P,
                     S_i + (size_t)b * (size_t)P,
                     out_r, out_i, -1, buf_r, buf_i
@@ -2432,7 +2605,132 @@ int eval_s2m_high_2d_c(
         }
         free(out_r); free(out_i); free(buf_r); free(buf_i);
     }
+    fft_plan_free(&plan);
     return err_flag ? -1 : 0;
+}
+
+/* Build up to 7 canonical D4-orbit Rokhlin tables T7[7, P] in C99+OpenMP. */
+int build_rokhlin_tables_7_c(
+    int L, int P, double h, double kr, double ki,
+    const int32_t *active_orbit, int num_threads,
+    double *T7_r, double *T7_i
+) {
+    static const int BASE_DX[7] = {2, 2, 2, 3, 3, 3, 3};
+    static const int BASE_DY[7] = {0, 1, 2, 0, 1, 2, 3};
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, P, num_threads) != 0) return -1;
+
+    double kabs = hypot(kr, ki);
+    double max_z = kabs * h * sqrt(18.0);
+    int max_work = miller_start_order(L, max_z) + 16;
+    int err_flag = 0;
+
+#ifdef _OPENMP
+    if (num_threads > 0) omp_set_num_threads(num_threads);
+#endif
+    #pragma omp parallel
+    {
+        double *hr    = (double *)malloc((size_t)(L + 2) * sizeof(double));
+        double *hi    = (double *)malloc((size_t)(L + 2) * sizeof(double));
+        double *work  = (double *)malloc((size_t)(max_work + 4) * sizeof(double));
+        double *that_r = (double *)malloc((size_t)P * sizeof(double));
+        double *that_i = (double *)malloc((size_t)P * sizeof(double));
+        double *buf_r  = (double *)malloc((size_t)P * sizeof(double));
+        double *buf_i  = (double *)malloc((size_t)P * sizeof(double));
+        int local_ok = (hr && hi && work && that_r && that_i && buf_r && buf_i);
+        if (!local_ok) {
+            #pragma omp atomic write
+            err_flag = 1;
+        }
+        #pragma omp for schedule(dynamic, 1)
+        for (int o = 0; o < 7; ++o) {
+            if (!local_ok || !active_orbit[o]) continue;
+            double dx = (double)BASE_DX[o];
+            double dy = (double)BASE_DY[o];
+            double d_len = h * hypot(dx, dy);
+            double phi0 = atan2(dy, dx);
+            hankel_hn_scaled(L, kr * d_len, ki * d_len, 1.0, hr, hi, work);
+
+            memset(that_r, 0, (size_t)P * sizeof(double));
+            memset(that_i, 0, (size_t)P * sizeof(double));
+            that_r[0] = hr[0];
+            that_i[0] = hi[0];
+
+            double c1 = cos(phi0), s1 = sin(phi0);
+            double cq = 1.0, sq = 0.0;
+            for (int q = 1; q <= L; ++q) {
+                if ((q & 255) == 0) {
+                    double ang = (double)q * phi0;
+                    cq = cos(ang);
+                    sq = sin(ang);
+                } else {
+                    double ncq = cq * c1 - sq * s1;
+                    double nsq = cq * s1 + sq * c1;
+                    cq = ncq;
+                    sq = nsq;
+                }
+                double hqr = hr[q], hqi = hi[q];
+                double wr, wi;
+                int rot = q & 3;
+                if (rot == 0)      { wr =  hqr; wi =  hqi; }
+                else if (rot == 1) { wr = -hqi; wi =  hqr; }
+                else if (rot == 2) { wr = -hqr; wi = -hqi; }
+                else               { wr =  hqi; wi = -hqr; }
+                /* +q: w * exp(-i*q*phi0) */
+                that_r[q] = wr * cq + wi * sq;
+                that_i[q] = wi * cq - wr * sq;
+                /* -q: i^(-q)*(-1)^q*H_q = i^q*H_q = w, times exp(+i*q*phi0) */
+                that_r[P - q] = wr * cq - wi * sq;
+                that_i[P - q] = wi * cq + wr * sq;
+            }
+            fft_stockham_exec(
+                &plan, that_r, that_i,
+                T7_r + (size_t)o * (size_t)P,
+                T7_i + (size_t)o * (size_t)P,
+                +1, buf_r, buf_i
+            );
+        }
+        free(hr); free(hi); free(work);
+        free(that_r); free(that_i); free(buf_r); free(buf_i);
+    }
+    fft_plan_free(&plan);
+    return err_flag ? -1 : 0;
+}
+
+/* Build 4 high-frequency child shift vectors (4, P) in C99+OpenMP. */
+void build_rokhlin_shifts_c(
+    int P, double hp, double kr, double ki, int num_threads,
+    double *up_r, double *up_i, double *dn_r, double *dn_i
+) {
+    static const double SX[4] = {-0.25, +0.25, -0.25, +0.25};
+    static const double SY[4] = {-0.25, -0.25, +0.25, +0.25};
+    double dtheta = (2.0 * M_PI) / (double)P;
+    int is_real = (ki == 0.0);
+#ifdef _OPENMP
+    if (num_threads > 0) omp_set_num_threads(num_threads);
+#endif
+    #pragma omp parallel for schedule(static)
+    for (int j = 0; j < P; ++j) {
+        double th = dtheta * (double)j;
+        double cs = cos(th), sn = sin(th);
+        for (int q = 0; q < 4; ++q) {
+            double proj = hp * (SX[q] * cs + SY[q] * sn);
+            double pr = kr * proj;
+            double c = cos(pr), s = sin(pr);
+            size_t idx = (size_t)q * (size_t)P + (size_t)j;
+            if (is_real) {
+                /* up = exp(-i*pr), dn = exp(+i*pr) */
+                up_r[idx] = c;  up_i[idx] = -s;
+                dn_r[idx] = c;  dn_i[idx] =  s;
+            } else {
+                double pi_ = ki * proj;
+                double e_up = exp(pi_);
+                double e_dn = exp(-pi_);
+                up_r[idx] = e_up * c;  up_i[idx] = -e_up * s;
+                dn_r[idx] = e_dn * c;  dn_i[idx] =  e_dn * s;
+            }
+        }
+    }
 }
 
 /* High-frequency M2M (handles BOTH low-to-high crossover AND high-to-high!):
@@ -2449,6 +2747,8 @@ int eval_m2m_to_sig_2d_c(
 ) {
     if (n_parents <= 0) return 0;
     int n_c = 2 * p_c + 1;
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, P_p, num_threads) != 0) return -1;
     int err_flag = 0;
 #ifdef _OPENMP
     if (num_threads > 0) omp_set_num_threads(num_threads);
@@ -2469,7 +2769,7 @@ int eval_m2m_to_sig_2d_c(
             rs_pow[0] = 1.0;
             for (int n = 1; n <= p_c; ++n) rs_pow[n] = rs_pow[n - 1] * rscale_c;
 
-            #pragma omp for schedule(dynamic, 4)
+            #pragma omp for schedule(dynamic, 1)
             for (int32_t p_idx = 0; p_idx < n_parents; ++p_idx) {
                 double *dr = Sp_r + (size_t)p_idx * (size_t)P_p;
                 double *di = Sp_i + (size_t)p_idx * (size_t)P_p;
@@ -2491,8 +2791,8 @@ int eval_m2m_to_sig_2d_c(
                         else if (rot == 2) { in_r[idx] = -vr; in_i[idx] = -vi; }
                         else               { in_r[idx] =  vi; in_i[idx] = -vr; }
                     }
-                    fft_stockham_235(
-                        P_p, in_r, in_i, out_r, out_i, +1, buf_r, buf_i
+                    fft_stockham_exec(
+                        &plan, in_r, in_i, out_r, out_i, +1, buf_r, buf_i
                     );
                     const double *shr = shift_r + (size_t)q * (size_t)P_p;
                     const double *shi = shift_i + (size_t)q * (size_t)P_p;
@@ -2508,25 +2808,31 @@ int eval_m2m_to_sig_2d_c(
         free(in_r); free(in_i); free(out_r); free(out_i);
         free(buf_r); free(buf_i); free(rs_pow);
     }
+    fft_plan_free(&plan);
     return err_flag ? -1 : 0;
 }
 
-/* High-frequency Rokhlin Diagonal M2L with thread-local signature accumulation:
+/* High-frequency Rokhlin Diagonal M2L with 7-orbit D4 symmetry & thread-local
+ * signature accumulation:
  * For each target box b:
- *   1. L_sig[0..P-1] = sum_{e in List2(b)} T_table[oid] * S[src] (O(P)!)
+ *   1. L_sig[0..P-1] = sum_{e in List2(b)} T7_D4[oid] * S[src] (O(P)!)
  *   2. Forward FFT(P) of L_sig -> bandlimit & unpack into compact L_modes[b, 0..2p]!
- * ZERO level-wide L_sig allocation! */
+ * ZERO level-wide L_sig allocation and 5.71x smaller T tables! */
 int eval_m2l_high_2d_c(
     int32_t n_tgt_boxes,
     const int32_t *l2_ptr, const int32_t *l2_src_loc, const int32_t *l2_off_id,
+    const int32_t *off_base, const int32_t *off_flip, const int32_t *off_rotq,
     int p, int P,
-    const double *T_r, const double *T_i, /* (40, P) */
-    const double *S_r, const double *S_i, /* (n_boxes, P) */
-    double *L_r, double *L_i,             /* (n_boxes, 2*p+1) */
+    const double *T7_r, const double *T7_i, /* (7, P) */
+    const double *S_r, const double *S_i,   /* (n_boxes, P) */
+    double *L_r, double *L_i,               /* (n_boxes, 2*p+1) */
     int num_threads
 ) {
     if (n_tgt_boxes <= 0) return 0;
     int nterms = 2 * p + 1;
+    int Q = P / 4;
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, P, num_threads) != 0) return -1;
     int err_flag = 0;
 #ifdef _OPENMP
     if (num_threads > 0) omp_set_num_threads(num_threads);
@@ -2543,7 +2849,7 @@ int eval_m2l_high_2d_c(
             #pragma omp atomic write
             err_flag = 1;
         } else {
-            #pragma omp for schedule(dynamic, 4)
+            #pragma omp for schedule(dynamic, 1)
             for (int32_t b = 0; b < n_tgt_boxes; ++b) {
                 int32_t e0 = l2_ptr[b], e1 = l2_ptr[b + 1];
                 if (e0 >= e1) continue;
@@ -2552,19 +2858,55 @@ int eval_m2l_high_2d_c(
                 for (int32_t e = e0; e < e1; ++e) {
                     int32_t s = l2_src_loc[e];
                     int32_t oid = l2_off_id[e];
-                    const double *tr = T_r + (size_t)oid * (size_t)P;
-                    const double *ti = T_i + (size_t)oid * (size_t)P;
+                    int32_t b7 = off_base[oid];
+                    int32_t flip = off_flip[oid];
+                    int shift = (int)off_rotq[oid] * Q;
+                    const double *tr = T7_r + (size_t)b7 * (size_t)P;
+                    const double *ti = T7_i + (size_t)b7 * (size_t)P;
                     const double *sr = S_r + (size_t)s * (size_t)P;
                     const double *si = S_i + (size_t)s * (size_t)P;
-                    for (int j = 0; j < P; ++j) {
-                        double tjr = tr[j], tji = ti[j];
-                        double sjr = sr[j], sji = si[j];
-                        lsig_r[j] += tjr * sjr - tji * sji;
-                        lsig_i[j] += tjr * sji + tji * sjr;
+                    if (flip == 0) {
+                        /* T[(j - shift) mod P] */
+                        int rem = P - shift;
+                        const double *tr1 = tr + rem;
+                        const double *ti1 = ti + rem;
+                        for (int j = 0; j < shift; ++j) {
+                            double tjr = tr1[j], tji = ti1[j];
+                            double sjr = sr[j], sji = si[j];
+                            lsig_r[j] += tjr * sjr - tji * sji;
+                            lsig_i[j] += tjr * sji + tji * sjr;
+                        }
+                        double *lr2 = lsig_r + shift;
+                        double *li2 = lsig_i + shift;
+                        const double *sr2 = sr + shift;
+                        const double *si2 = si + shift;
+                        for (int j = 0; j < rem; ++j) {
+                            double tjr = tr[j], tji = ti[j];
+                            double sjr = sr2[j], sji = si2[j];
+                            lr2[j] += tjr * sjr - tji * sji;
+                            li2[j] += tjr * sji + tji * sjr;
+                        }
+                    } else {
+                        /* T[(shift - j) mod P] */
+                        for (int j = 0; j <= shift; ++j) {
+                            int ti_idx = shift - j;
+                            double tjr = tr[ti_idx], tji = ti[ti_idx];
+                            double sjr = sr[j], sji = si[j];
+                            lsig_r[j] += tjr * sjr - tji * sji;
+                            lsig_i[j] += tjr * sji + tji * sjr;
+                        }
+                        int base_idx = P + shift;
+                        for (int j = shift + 1; j < P; ++j) {
+                            int ti_idx = base_idx - j;
+                            double tjr = tr[ti_idx], tji = ti[ti_idx];
+                            double sjr = sr[j], sji = si[j];
+                            lsig_r[j] += tjr * sjr - tji * sji;
+                            lsig_i[j] += tjr * sji + tji * sjr;
+                        }
                     }
                 }
-                fft_stockham_235(
-                    P, lsig_r, lsig_i, spec_r, spec_i, -1, buf_r, buf_i
+                fft_stockham_exec(
+                    &plan, lsig_r, lsig_i, spec_r, spec_i, -1, buf_r, buf_i
                 );
                 unpack_spec_add_bessel(
                     p, P, spec_r, spec_i,
@@ -2576,6 +2918,7 @@ int eval_m2l_high_2d_c(
         free(lsig_r); free(lsig_i); free(spec_r); free(spec_i);
         free(buf_r); free(buf_i);
     }
+    fft_plan_free(&plan);
     return err_flag ? -1 : 0;
 }
 
@@ -2585,7 +2928,7 @@ int eval_m2l_high_2d_c(
  *   2. For each existing child q in 0..3:
  *      - Multiply L_sig_p by shift_dn[q, :] (exp(+i*k*d_q.s))
  *      - Forward FFT(P_p) -> extract [-p_c..p_c], scale by rscale_c^|n|, add!
- * ZERO level-wide signature allocation! */
+ * ZERO level-wide signature allocation and 6-buffer thread scratch! */
 int eval_l2l_from_high_2d_c(
     int32_t n_parents, const int32_t *parent_children_loc,
     int p_p, int P_p, int p_c, double rscale_c,
@@ -2597,25 +2940,23 @@ int eval_l2l_from_high_2d_c(
     if (n_parents <= 0) return 0;
     int n_p = 2 * p_p + 1;
     int n_c = 2 * p_c + 1;
+    FFTPlan235 plan;
+    if (fft_plan_init(&plan, P_p, num_threads) != 0) return -1;
     int err_flag = 0;
 #ifdef _OPENMP
     if (num_threads > 0) omp_set_num_threads(num_threads);
 #endif
     #pragma omp parallel
     {
-        double *in_r   = (double *)malloc((size_t)P_p * sizeof(double));
-        double *in_i   = (double *)malloc((size_t)P_p * sizeof(double));
         double *lsig_r = (double *)malloc((size_t)P_p * sizeof(double));
         double *lsig_i = (double *)malloc((size_t)P_p * sizeof(double));
-        double *tmp_r  = (double *)malloc((size_t)P_p * sizeof(double));
-        double *tmp_i  = (double *)malloc((size_t)P_p * sizeof(double));
-        double *spec_r = (double *)malloc((size_t)P_p * sizeof(double));
-        double *spec_i = (double *)malloc((size_t)P_p * sizeof(double));
+        double *work_r = (double *)malloc((size_t)P_p * sizeof(double));
+        double *work_i = (double *)malloc((size_t)P_p * sizeof(double));
         double *buf_r  = (double *)malloc((size_t)P_p * sizeof(double));
         double *buf_i  = (double *)malloc((size_t)P_p * sizeof(double));
         double *rs_pow = (double *)malloc((size_t)(p_c + 1) * sizeof(double));
-        if (!in_r || !in_i || !lsig_r || !lsig_i || !tmp_r || !tmp_i ||
-            !spec_r || !spec_i || !buf_r || !buf_i || !rs_pow) {
+        if (!lsig_r || !lsig_i || !work_r || !work_i || !buf_r || !buf_i
+            || !rs_pow) {
             #pragma omp atomic write
             err_flag = 1;
         } else {
@@ -2623,7 +2964,7 @@ int eval_l2l_from_high_2d_c(
             rs_pow[0] = inv_Pp;
             for (int n = 1; n <= p_c; ++n) rs_pow[n] = rs_pow[n - 1] * rscale_c;
 
-            #pragma omp for schedule(dynamic, 4)
+            #pragma omp for schedule(dynamic, 1)
             for (int32_t p_idx = 0; p_idx < n_parents; ++p_idx) {
                 int any_child = 0;
                 for (int q = 0; q < 4; ++q) {
@@ -2638,9 +2979,11 @@ int eval_l2l_from_high_2d_c(
                     p_p, P_p,
                     Lp_r + (size_t)p_idx * (size_t)n_p,
                     Lp_i + (size_t)p_idx * (size_t)n_p,
-                    in_r, in_i
+                    work_r, work_i
                 );
-                fft_stockham_235(P_p, in_r, in_i, lsig_r, lsig_i, +1, buf_r, buf_i);
+                fft_stockham_exec(
+                    &plan, work_r, work_i, lsig_r, lsig_i, +1, buf_r, buf_i
+                );
 
                 for (int q = 0; q < 4; ++q) {
                     int32_t c_idx = parent_children_loc[4 * p_idx + q];
@@ -2650,19 +2993,19 @@ int eval_l2l_from_high_2d_c(
                     for (int j = 0; j < P_p; ++j) {
                         double lr_ = lsig_r[j], li_ = lsig_i[j];
                         double sr_ = shr[j], si_ = shi[j];
-                        tmp_r[j] = lr_ * sr_ - li_ * si_;
-                        tmp_i[j] = lr_ * si_ + li_ * sr_;
+                        work_r[j] = lr_ * sr_ - li_ * si_;
+                        work_i[j] = lr_ * si_ + li_ * sr_;
                     }
-                    fft_stockham_235(
-                        P_p, tmp_r, tmp_i, spec_r, spec_i, -1, buf_r, buf_i
+                    fft_stockham_exec(
+                        &plan, work_r, work_i, work_r, work_i, -1, buf_r, buf_i
                     );
                     double *lcr = Lc_r + (size_t)c_idx * (size_t)n_c;
                     double *lci = Lc_i + (size_t)c_idx * (size_t)n_c;
                     for (int n = -p_c; n <= p_c; ++n) {
                         int idx = (n >= 0) ? n : (P_p + n);
                         double sc = rs_pow[n >= 0 ? n : -n];
-                        double vr = spec_r[idx] * sc;
-                        double vi = spec_i[idx] * sc;
+                        double vr = work_r[idx] * sc;
+                        double vi = work_i[idx] * sc;
                         int rot = (n % 4 + 4) & 3;
                         if (rot == 0) {
                             lcr[p_c + n] += vr; lci[p_c + n] += vi;
@@ -2677,10 +3020,10 @@ int eval_l2l_from_high_2d_c(
                 }
             }
         }
-        free(in_r); free(in_i); free(lsig_r); free(lsig_i);
-        free(tmp_r); free(tmp_i); free(spec_r); free(spec_i);
+        free(lsig_r); free(lsig_i); free(work_r); free(work_i);
         free(buf_r); free(buf_i); free(rs_pow);
     }
+    fft_plan_free(&plan);
     return err_flag ? -1 : 0;
 }
 
@@ -2701,9 +3044,9 @@ int test_fft_235_c(
     double *br = (double *)malloc((size_t)(n > 0 ? n : 1) * sizeof(double));
     double *bi = (double *)malloc((size_t)(n > 0 ? n : 1) * sizeof(double));
     if (!br || !bi) { free(br); free(bi); return -1; }
-    fft_stockham_235(n, in_r, in_i, out_r, out_i, sign, br, bi);
+    int rc = fft_stockham_235(n, in_r, in_i, out_r, out_i, sign, br, bi);
     free(br); free(bi);
-    return 0;
+    return rc;
 }
 """
 
@@ -3128,8 +3471,37 @@ def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
     ]
     lib.eval_m2m_to_sig_2d_c.restype = c_int
 
+    lib.build_rokhlin_tables_7_c.argtypes = [
+        c_int,
+        c_int,
+        c_dbl,
+        c_dbl,
+        c_dbl,
+        p_i32,
+        c_int,
+        p_dbl,
+        p_dbl,
+    ]
+    lib.build_rokhlin_tables_7_c.restype = c_int
+
+    lib.build_rokhlin_shifts_c.argtypes = [
+        c_int,
+        c_dbl,
+        c_dbl,
+        c_dbl,
+        c_int,
+        p_dbl,
+        p_dbl,
+        p_dbl,
+        p_dbl,
+    ]
+    lib.build_rokhlin_shifts_c.restype = None
+
     lib.eval_m2l_high_2d_c.argtypes = [
         c_i32,
+        p_i32,
+        p_i32,
+        p_i32,
         p_i32,
         p_i32,
         p_i32,
@@ -3308,28 +3680,173 @@ def _build_canonical_list2_offsets() -> tuple[
 
 _CANONICAL_L2_OFFSETS, _CANONICAL_L2_MAP = _build_canonical_list2_offsets()
 
+#: Seven canonical D4-orbit base offsets ``(a, b)``, ``a in {2, 3}, 0 <= b <= a``.
+_CANONICAL_L2_BASE7: tuple[tuple[int, int], ...] = (
+    (2, 0),
+    (2, 1),
+    (2, 2),
+    (3, 0),
+    (3, 1),
+    (3, 2),
+    (3, 3),
+)
 
-def _next_smooth_235_even(n: int) -> int:
-    """Return the smallest even 5-smooth integer ``2^a 3^b 5^c >= n``."""
+
+def _build_l2_d4_symmetry_map() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map each of the 40 canonical List-2 offsets to ``(base7, flip, rot_q)``."""
+    base_idx = {ab: idx for idx, ab in enumerate(_CANONICAL_L2_BASE7)}
+    off_base = np.empty(40, dtype=np.int32)
+    off_flip = np.empty(40, dtype=np.int32)
+    off_rotq = np.empty(40, dtype=np.int32)
+    two_pi = 2.0 * math.pi
+    half_pi = 0.5 * math.pi
+
+    for oid in range(40):
+        dx = int(_CANONICAL_L2_OFFSETS[oid, 0])
+        dy = int(_CANONICAL_L2_OFFSETS[oid, 1])
+        a, b = max(abs(dx), abs(dy)), min(abs(dx), abs(dy))
+        b_id = base_idx[(a, b)]
+        phi0 = math.atan2(float(b), float(a))
+        phi = math.atan2(float(dy), float(dx))
+        matched = False
+        for flip in (0, 1):
+            for rq in range(4):
+                cand = (-phi0 if flip else phi0) + rq * half_pi
+                diff = (phi - cand + math.pi) % two_pi - math.pi
+                if abs(diff) < 1e-12:
+                    off_base[oid] = b_id
+                    off_flip[oid] = flip
+                    off_rotq[oid] = rq
+                    matched = True
+                    break
+            if matched:
+                break
+        if not matched:
+            raise RuntimeError(f"Failed to map List-2 offset {(dx, dy)} under D4")
+    return (
+        np.ascontiguousarray(off_base, dtype=np.int32),
+        np.ascontiguousarray(off_flip, dtype=np.int32),
+        np.ascontiguousarray(off_rotq, dtype=np.int32),
+    )
+
+
+_L2_OFF_BASE, _L2_OFF_FLIP, _L2_OFF_ROTQ = _build_l2_d4_symmetry_map()
+
+
+def _next_smooth_235_mult4(n: int) -> int:
+    """Return a fast multiple-of-4 5-smooth FFT length ``2^a 3^b 5^c >= n``.
+
+    Favors radix-4-rich factorizations (bounding the exponents of 3 and 5)
+    within a few percent of ``n`` so large FFTs avoid deep radix-3 chains.
+    """
     target = max(8, int(n))
-    if target & 1:
-        target += 1
-    best = 1 << 30
-    p2 = 2
-    while p2 < best:
+    rem = target & 3
+    if rem:
+        target += 4 - rem
+    best = 1 << max(30, target.bit_length() + 2)
+    best_cost = float("inf")
+    max_cand = int(target * 1.08) + 16
+    p2 = 4
+    a = 2
+    while p2 < max_cand or p2 < best:
         p23 = p2
-        while p23 < best:
+        b = 0
+        while (p23 < max_cand or p23 < best) and b <= 4:
             p235 = p23
-            while p235 < target:
+            c = 0
+            while p235 < target and c < 3:
                 p235 *= 5
-            best = min(best, p235)
+                c += 1
+            if p235 >= target:
+                # Prefer smaller radix-4-heavy lengths (cost ~ n * weighted stages)
+                n_r4 = a // 2
+                n_r2 = a & 1
+                cost = float(p235) * (1.0 * n_r4 + 1.15 * n_r2 + 1.35 * b + 1.6 * c)
+                if p235 <= max_cand and cost < best_cost:
+                    best = p235
+                    best_cost = cost
+                elif best_cost == float("inf") and p235 < best:
+                    best = p235
             if p23 >= target:
                 break
             p23 *= 3
-        if p2 >= target:
+            b += 1
+        if p2 >= max_cand and best < (1 << max(30, target.bit_length() + 2)):
             break
         p2 *= 2
+        a += 1
     return best
+
+
+def _next_smooth_235_even(n: int) -> int:
+    """Return the smallest even 5-smooth integer ``>= n`` (multiple of 4)."""
+    return _next_smooth_235_mult4(n)
+
+
+def _debye_eta(u: float) -> float:
+    """Return Debye exponent ``eta(u) = arccosh(1/u) - sqrt(1 - u^2) > 0``."""
+    t = math.sqrt(max(0.0, 1.0 - u * u))
+    return math.log((1.0 + t) / u) - t
+
+
+def _log_abs_jn_debye(n: int, x: float) -> float:
+    """Overflow-free Debye uniform asymptotic estimate of ``log|J_n(x)|``."""
+    if x <= 0.0:
+        return 0.0 if n == 0 else -1e300
+    nf = float(n)
+    if nf <= x:
+        denom = max(math.sqrt(max(0.0, x * x - nf * nf)), x ** (2.0 / 3.0))
+        return 0.5 * math.log(2.0 / (math.pi * denom))
+    u = x / nf
+    eta = _debye_eta(u)
+    t = math.sqrt(max(0.0, 1.0 - u * u))
+    denom = max(nf * t, 0.5 * (nf ** (2.0 / 3.0)))
+    return -nf * eta - 0.5 * math.log(2.0 * math.pi * denom)
+
+
+def _log_abs_hn_ratio_debye(n: int, x: float) -> float:
+    """Overflow-free Debye estimate of ``log|H_n^(1)(x) / H_0^(1)(x)|``."""
+    if x <= 0.0:
+        return 0.0 if n == 0 else 1e300
+    nf = float(n)
+    if nf <= x:
+        denom = max(math.sqrt(max(0.0, x * x - nf * nf)), x ** (2.0 / 3.0))
+        return 0.5 * math.log(x / denom)
+    u = x / nf
+    eta = _debye_eta(u)
+    t = math.sqrt(max(0.0, 1.0 - u * u))
+    denom = max(nf * t, 0.5 * (nf ** (2.0 / 3.0)))
+    return nf * eta + 0.5 * math.log(x / denom)
+
+
+def _log_abs_hankel1_ratio(n: int, z: complex) -> float:
+    """Overflow-free ``log|H_n^(1)(z) / H_0^(1)(z)|`` via ``hankel1e`` + Debye."""
+    h0 = abs(hankel1e(0, z))
+    hn = abs(hankel1e(n, z))
+    if math.isfinite(h0) and h0 > 0.0 and math.isfinite(hn) and hn > 0.0:
+        return math.log(hn) - math.log(h0)
+    return _log_abs_hn_ratio_debye(n, abs(z))
+
+
+def _log_truncation_ratio(n: int, z_out: complex, z_in: complex) -> float:
+    """Overflow-free ``log|H_n^(1)(z_out) J_n(z_in) / H_0^(1)(z_out)|``."""
+    h0 = abs(hankel1e(0, z_out))
+    hn = abs(hankel1e(n, z_out))
+    jn = abs(jve(n, z_in))
+    if (
+        math.isfinite(h0)
+        and h0 > 0.0
+        and math.isfinite(hn)
+        and hn > 0.0
+        and math.isfinite(jn)
+        and jn > 0.0
+    ):
+        return math.log(hn) - math.log(h0) + math.log(jn) + abs(z_in.imag)
+    return (
+        _log_abs_hn_ratio_debye(n, abs(z_out))
+        + _log_abs_jn_debye(n, abs(z_in))
+        + abs(z_in.imag)
+    )
 
 
 def _select_multipole_order(k: complex, h: float, tol: float) -> int:
@@ -3345,38 +3862,59 @@ def _select_multipole_order(k: complex, h: float, tol: float) -> int:
     d_min = 1.5 * h
     z_out = k * d_min
     z_in = k * r_box
-    h0 = abs(hankel1(0, z_out))
-    denom = max(h0, 1e-300)
+    log_target = math.log(target)
 
-    def _err(n: int) -> float:
-        val = abs(hankel1(n, z_out) * jv(n, z_in)) / denom
-        return float("inf") if (math.isnan(val) or math.isinf(val)) else val
+    # Overflow-free Debye bracket (valid up to arbitrary k*h without any ceiling)
+    x_in = abs(z_in)
+    x_out = abs(z_out)
+    im_in = abs(z_in.imag)
 
-    lo = max(4, math.ceil(abs(z_in)))
-    if _err(lo) < target:
-        return lo
-    # Exponential bracket upward
-    hi = lo + max(8, math.ceil(2.0 * (lo ** (1.0 / 3.0)) + 8))
-    while hi < 20000:
-        e_hi = _err(hi)
-        if math.isinf(e_hi):
-            return max(
-                4,
-                math.ceil(math.log(target) / math.log(math.sqrt(2.0) / 3.0)) + 2,
-            )
-        if e_hi < target:
-            break
+    def _debye_log_err(n: int) -> float:
+        return (
+            _log_abs_hn_ratio_debye(n, x_out)
+            + _log_abs_jn_debye(n, x_in)
+            + im_in
+        )
+
+    min_p = max(4, math.ceil(x_in))
+    lo_d = min_p
+    if _debye_log_err(lo_d) < log_target:
+        p_deb = lo_d
+    else:
+        step = max(16, math.ceil(6.0 * (x_in ** (1.0 / 3.0)) + 16.0))
+        hi_d = lo_d + step
+        while _debye_log_err(hi_d) >= log_target:
+            lo_d = hi_d
+            step *= 2
+            hi_d = lo_d + step
+        while hi_d - lo_d > 1:
+            mid = (lo_d + hi_d) // 2
+            if _debye_log_err(mid) < log_target:
+                hi_d = mid
+            else:
+                lo_d = mid
+        p_deb = hi_d
+
+    # Refine tightly using scaled hankel1e/jve + Debye fallback (no upper cap,
+    # while retaining the oscillatory bandwidth floor min_p = ceil(|z_in|)).
+    lo = max(min_p, p_deb - max(8, math.ceil(1.5 * (x_in ** (1.0 / 3.0)) + 4.0)))
+    hi = p_deb + max(8, math.ceil(1.5 * (x_in ** (1.0 / 3.0)) + 4.0))
+    while lo > min_p and _log_truncation_ratio(lo, z_out, z_in) < log_target:
+        hi = lo
+        lo = max(min_p, lo - max(8, (hi - lo) * 2))
+    while _log_truncation_ratio(hi, z_out, z_in) >= log_target:
         lo = hi
-        hi = min(20000, hi + max(16, (hi - int(abs(z_in))) * 2))
+        hi = hi + max(16, math.ceil(2.0 * (x_in ** (1.0 / 3.0)) + 16.0))
 
-    # Binary search in (lo, hi]
+    if _log_truncation_ratio(lo, z_out, z_in) < log_target:
+        return max(min_p, lo)
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        if _err(mid) < target:
+        if _log_truncation_ratio(mid, z_out, z_in) < log_target:
             hi = mid
         else:
             lo = mid
-    return max(4, hi)
+    return max(min_p, hi)
 
 
 def _select_rokhlin_params(
@@ -3398,42 +3936,38 @@ def _select_rokhlin_params(
 
     z_d = k * (2.0 * h)
     z_rho = k * (math.sqrt(2.0) * h)
-    h0 = abs(hankel1(0, z_d))
-    if h0 == 0.0 or math.isnan(h0) or math.isinf(h0):
+    h0_e = abs(hankel1e(0, z_d))
+    if h0_e == 0.0 or not math.isfinite(h0_e):
         return False, 0, 0
 
     target = max(tol * 0.05, 1e-15)
-
-    def _err(n: int) -> float:
-        val = abs(hankel1(n, z_d) * jv(n, z_rho)) / h0
-        return float("inf") if (math.isnan(val) or math.isinf(val)) else val
+    log_target = math.log(target)
 
     lo = max(p, math.ceil(abs(z_rho)))
     hi_cap = 2 * p
-    if _err(lo) < target:
+    if _log_truncation_ratio(lo, z_d, z_rho) < log_target:
         l_rok = lo
-    elif _err(hi_cap) >= target:
+    elif _log_truncation_ratio(hi_cap, z_d, z_rho) >= log_target:
         l_rok = hi_cap
     else:
         hi = hi_cap
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            if _err(mid) < target:
+            if _log_truncation_ratio(mid, z_d, z_rho) < log_target:
                 hi = mid
             else:
                 lo = mid
         l_rok = hi
 
-    # Check FP64 cancellation safety
-    hl = abs(hankel1(l_rok, z_d))
-    if math.isnan(hl) or math.isinf(hl):
-        return False, 0, 0
-    amp = max(hl, h0) * math.exp(math.sqrt(2.0) * max(k.imag, 0.0) * h)
-    if crossover_kh is None and amp * 5e-16 > tol * 0.12 * h0:
+    # Check FP64 cancellation safety in log space (overflow- and underflow-free)
+    log_h_ratio = max(0.0, _log_abs_hankel1_ratio(l_rok, z_d))
+    log_amp_ratio = log_h_ratio + math.sqrt(2.0) * max(k.imag, 0.0) * h
+    log_thresh = math.log(tol) + math.log(0.12) - math.log(5e-16)
+    if crossover_kh is None and log_amp_ratio > log_thresh:
         return False, 0, 0
 
-    # Zero-aliasing signature grid size: p_sig > l_rok + 2*p
-    p_sig = _next_smooth_235_even(l_rok + 2 * p + 4)
+    # Zero-aliasing signature grid size (multiple of 4 for D4 symmetry): P > L + 2*p
+    p_sig = _next_smooth_235_mult4(l_rok + 2 * p + 4)
     return True, l_rok, p_sig
 
 
@@ -3633,7 +4167,7 @@ class _LevelOps:
     # Low-frequency 40 canonical M2L matrices: (40, 2p+1, 2p+1) split real/imag
     m2l_low_r: np.ndarray | None = None
     m2l_low_i: np.ndarray | None = None
-    # High-frequency 40 canonical Rokhlin diagonal tables: (40, P_sig)
+    # High-frequency 7 canonical D4-orbit Rokhlin diagonal tables: (7, P_sig)
     T_high_r: np.ndarray | None = None
     T_high_i: np.ndarray | None = None
     # Upward/downward shift operators from child level ell+1 to parent level ell:
@@ -4491,38 +5025,57 @@ class WidebandHelmholtz2DFMM:
             h = op.h
             p = op.p
             if op.is_high:
-                # 40 canonical Rokhlin diagonal tables of length p_sig
-                # Only 7 distinct distances d = h * sqrt(dx^2 + dy^2)
+                # 7 canonical D4-orbit Rokhlin diagonal tables of length p_sig
+                # (5.71x smaller & faster than 40 explicit offsets; build only
+                # orbits active in this level's List 2).
                 l_rok = op.L_rokhlin
                 p_sig = op.P_sig
-                dist_cache: dict[int, np.ndarray] = {}
-                t_all = np.zeros((40, p_sig), dtype=np.complex128)
-                qs = np.arange(-l_rok, l_rok + 1, dtype=np.int32)
-                iq = np.array([1.0, 1.0j, -1.0, -1.0j], dtype=np.complex128)[qs & 3]
-                q_bins = np.where(qs >= 0, qs, p_sig + qs)
+                l2_entry = self._l2_by_level.get(ell)
+                if l2_entry is None or l2_entry[2].size == 0:
+                    continue
+                active_orbit = np.zeros(7, dtype=np.int32)
+                active_orbit[_L2_OFF_BASE[l2_entry[2]]] = 1
 
-                for oid in range(40):
-                    dx = int(_CANONICAL_L2_OFFSETS[oid, 0])
-                    dy = int(_CANONICAL_L2_OFFSETS[oid, 1])
-                    r2_int = dx * dx + dy * dy
-                    if r2_int not in dist_cache:
-                        d_len = h * math.sqrt(float(r2_int))
+                if self._lib is not None:
+                    t7_r = np.zeros((7, p_sig), dtype=np.float64)
+                    t7_i = np.zeros((7, p_sig), dtype=np.float64)
+                    rc = self._lib.build_rokhlin_tables_7_c(
+                        l_rok,
+                        p_sig,
+                        h,
+                        k.real,
+                        k.imag,
+                        _ptr_i32(active_orbit),
+                        self._num_threads,
+                        _ptr_f64(t7_r),
+                        _ptr_f64(t7_i),
+                    )
+                    if rc != 0:
+                        raise MemoryError("C99 Rokhlin table build failed")
+                    op.T_high_r = t7_r
+                    op.T_high_i = t7_i
+                else:
+                    t7 = np.zeros((7, p_sig), dtype=np.complex128)
+                    qs = np.arange(-l_rok, l_rok + 1, dtype=np.int32)
+                    iq = np.array([1.0, 1.0j, -1.0, -1.0j], dtype=np.complex128)[
+                        qs & 3
+                    ]
+                    q_bins = np.where(qs >= 0, qs, p_sig + qs)
+                    signs = np.where((np.arange(1, l_rok + 1) & 1) == 1, -1.0, 1.0)
+                    for o_id, (dx, dy) in enumerate(_CANONICAL_L2_BASE7):
+                        if not active_orbit[o_id]:
+                            continue
+                        d_len = h * math.hypot(float(dx), float(dy))
                         h_pos = _scaled_hankel_seq(l_rok, k * d_len, 1.0)
                         h_full = np.empty(2 * l_rok + 1, dtype=np.complex128)
                         h_full[l_rok:] = h_pos
-                        signs = np.where(
-                            (np.arange(1, l_rok + 1) & 1) == 1, -1.0, 1.0
-                        )
                         h_full[:l_rok] = (signs * h_pos[1:])[::-1]
-                        dist_cache[r2_int] = h_full
-                    h_full = dist_cache[r2_int]
-                    phi_d = math.atan2(float(dy), float(dx))
-                    t_hat = np.zeros(p_sig, dtype=np.complex128)
-                    t_hat[q_bins] = iq * h_full * np.exp(-1j * qs * phi_d)
-                    t_all[oid] = np.fft.ifft(t_hat) * float(p_sig)
-
-                op.T_high_r = np.ascontiguousarray(t_all.real, dtype=np.float64)
-                op.T_high_i = np.ascontiguousarray(t_all.imag, dtype=np.float64)
+                        phi0 = math.atan2(float(dy), float(dx))
+                        t_hat = np.zeros(p_sig, dtype=np.complex128)
+                        t_hat[q_bins] = iq * h_full * np.exp(-1j * qs * phi0)
+                        t7[o_id] = np.fft.ifft(t_hat) * float(p_sig)
+                    op.T_high_r = np.ascontiguousarray(t7.real, dtype=np.float64)
+                    op.T_high_i = np.ascontiguousarray(t7.imag, dtype=np.float64)
             else:
                 # 40 canonical low-frequency Graf M2L matrices (40, 2p+1, 2p+1)
                 nterms = 2 * p + 1
@@ -4574,20 +5127,49 @@ class WidebandHelmholtz2DFMM:
             ]
             if op_p.is_high:
                 p_sig_p = op_p.P_sig
-                theta = (2.0 * math.pi / float(p_sig_p)) * np.arange(
-                    p_sig_p, dtype=np.float64
-                )
-                cs, sn = np.cos(theta), np.sin(theta)
-                sh_up = np.empty((4, p_sig_p), dtype=np.complex128)
-                sh_dn = np.empty((4, p_sig_p), dtype=np.complex128)
-                for q, (dx, dy) in enumerate(d_vecs):
-                    phase = k * (dx * cs + dy * sn)
-                    sh_up[q] = np.exp(-1j * phase)
-                    sh_dn[q] = np.exp(+1j * phase)
-                op_p.shift_up_r = np.ascontiguousarray(sh_up.real, dtype=np.float64)
-                op_p.shift_up_i = np.ascontiguousarray(sh_up.imag, dtype=np.float64)
-                op_p.shift_dn_r = np.ascontiguousarray(sh_dn.real, dtype=np.float64)
-                op_p.shift_dn_i = np.ascontiguousarray(sh_dn.imag, dtype=np.float64)
+                if self._lib is not None:
+                    up_r = np.empty((4, p_sig_p), dtype=np.float64)
+                    up_i = np.empty((4, p_sig_p), dtype=np.float64)
+                    dn_r = np.empty((4, p_sig_p), dtype=np.float64)
+                    dn_i = np.empty((4, p_sig_p), dtype=np.float64)
+                    self._lib.build_rokhlin_shifts_c(
+                        p_sig_p,
+                        hp,
+                        k.real,
+                        k.imag,
+                        self._num_threads,
+                        _ptr_f64(up_r),
+                        _ptr_f64(up_i),
+                        _ptr_f64(dn_r),
+                        _ptr_f64(dn_i),
+                    )
+                    op_p.shift_up_r = up_r
+                    op_p.shift_up_i = up_i
+                    op_p.shift_dn_r = dn_r
+                    op_p.shift_dn_i = dn_i
+                else:
+                    theta = (2.0 * math.pi / float(p_sig_p)) * np.arange(
+                        p_sig_p, dtype=np.float64
+                    )
+                    cs, sn = np.cos(theta), np.sin(theta)
+                    sh_up = np.empty((4, p_sig_p), dtype=np.complex128)
+                    sh_dn = np.empty((4, p_sig_p), dtype=np.complex128)
+                    for q, (dx, dy) in enumerate(d_vecs):
+                        phase = k * (dx * cs + dy * sn)
+                        sh_up[q] = np.exp(-1j * phase)
+                        sh_dn[q] = np.exp(+1j * phase)
+                    op_p.shift_up_r = np.ascontiguousarray(
+                        sh_up.real, dtype=np.float64
+                    )
+                    op_p.shift_up_i = np.ascontiguousarray(
+                        sh_up.imag, dtype=np.float64
+                    )
+                    op_p.shift_dn_r = np.ascontiguousarray(
+                        sh_dn.real, dtype=np.float64
+                    )
+                    op_p.shift_dn_i = np.ascontiguousarray(
+                        sh_dn.imag, dtype=np.float64
+                    )
             else:
                 # Low-to-low Graf M2M and L2L matrices
                 p_p, p_c = op_p.p, op_c.p
@@ -5344,6 +5926,9 @@ class WidebandHelmholtz2DFMM:
                                 _ptr_i32(l2_ptr),
                                 _ptr_i32(l2_sl),
                                 _ptr_i32(l2_oid),
+                                _ptr_i32(_L2_OFF_BASE),
+                                _ptr_i32(_L2_OFF_FLIP),
+                                _ptr_i32(_L2_OFF_ROTQ),
                                 op.p,
                                 p_sig,
                                 _ptr_f64(op.T_high_r),
@@ -5357,7 +5942,10 @@ class WidebandHelmholtz2DFMM:
                             if rc != 0:
                                 raise MemoryError("C99 high-freq M2L failed")
                         else:
-                            t_all = op.T_high_r + 1j * op.T_high_i
+                            t7 = op.T_high_r + 1j * op.T_high_i
+                            q_step = p_sig // 4
+                            js = np.arange(p_sig, dtype=np.int32)
+                            t_cache: dict[int, np.ndarray] = {}
                             s_c = sr + 1j * si
                             ns = np.arange(-op.p, op.p + 1, dtype=np.int32)
                             rot_p = np.array([1.0, 1.0j, -1.0, -1.0j])[ns & 3]
@@ -5366,9 +5954,22 @@ class WidebandHelmholtz2DFMM:
                                 e0, e1 = int(l2_ptr[b_loc]), int(l2_ptr[b_loc + 1])
                                 if e0 >= e1:
                                     continue
-                                lsig = np.sum(
-                                    t_all[l2_oid[e0:e1]] * s_c[l2_sl[e0:e1]], axis=0
-                                )
+                                lsig = np.zeros(p_sig, dtype=np.complex128)
+                                for e in range(e0, e1):
+                                    oid = int(l2_oid[e])
+                                    t_vec = t_cache.get(oid)
+                                    if t_vec is None:
+                                        b7 = int(_L2_OFF_BASE[oid])
+                                        flip = int(_L2_OFF_FLIP[oid])
+                                        sh = int(_L2_OFF_ROTQ[oid]) * q_step
+                                        idx_t = (
+                                            (sh - js) % p_sig
+                                            if flip
+                                            else (js - sh) % p_sig
+                                        )
+                                        t_vec = t7[b7, idx_t]
+                                        t_cache[oid] = t_vec
+                                    lsig += t_vec * s_c[l2_sl[e]]
                                 spec = np.fft.fft(lsig) / float(p_sig)
                                 lm = rot_p * spec[bins]
                                 lr[b_loc] += lm.real

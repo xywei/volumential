@@ -71,7 +71,7 @@ def test_c99_hankel_and_stockham_fft_accuracy() -> None:
     assert err1 < 5e-12
 
     rng = np.random.default_rng(101)
-    for n in (16, 24, 30, 60, 100, 144, 216, 360, 1500, 2880):
+    for n in (16, 24, 30, 60, 100, 144, 216, 360, 1500, 2880, 65536):
         x = rng.standard_normal(n) + 1j * rng.standard_normal(n)
         xr = np.ascontiguousarray(x.real, dtype=np.float64)
         xi = np.ascontiguousarray(x.imag, dtype=np.float64)
@@ -361,3 +361,83 @@ def test_reusable_solver_thread_safety_and_validation() -> None:
         solver.evaluate(rhs_list[0], pg=3)
     with pytest.raises(ValueError, match="At least one"):
         solver.evaluate()
+
+
+def test_overflow_free_extreme_k_order_and_rokhlin_selectors() -> None:
+    """Verify overflow-free order/Rokhlin parameter selection up to kD = 1e6."""
+    h_level2 = 0.25
+    prev_p = 0
+    for kd in (7500.0, 30000.0, 100000.0, 200000.0, 500000.0, 1000000.0):
+        for tol in (1e-6, 1e-9):
+            p = wh._select_multipole_order(complex(kd, 0.0), h_level2, tol)
+            is_high, l_rok, p_sig = wh._select_rokhlin_params(
+                complex(kd, 0.0), h_level2, tol, p, None
+            )
+            z_in = 0.5 * np.sqrt(2.0) * kd * h_level2
+            assert is_high
+            assert np.isfinite(p) and p > z_in
+            # Ensure excess bandwidth is not prematurely truncated at large kD
+            assert p > z_in + 2.5 * (z_in ** (1.0 / 3.0))
+            assert np.isfinite(l_rok) and l_rok >= p
+            assert p_sig > l_rok + 2 * p
+            assert p_sig % 4 == 0
+        p6 = wh._select_multipole_order(complex(kd, 0.0), h_level2, 1e-6)
+        assert p6 > prev_p
+        prev_p = p6
+
+    # Complex damped wavenumber must also remain finite and overflow-free
+    p_c = wh._select_multipole_order(100000.0 + 4.0j, h_level2, 1e-6)
+    is_high_c, l_c, ps_c = wh._select_rokhlin_params(
+        100000.0 + 4.0j, h_level2, 1e-6, p_c, None
+    )
+    assert is_high_c and p_c > 17000 and l_c >= p_c and ps_c % 4 == 0
+
+    # Loose tol must retain the oscillatory bandwidth floor ceil(|z_in|), and
+    # subnormal-adjacent tol must not raise ValueError in log cancellation guard.
+    p_loose = wh._select_multipole_order(complex(100000.0, 0.0), h_level2, 0.6)
+    assert p_loose >= int(np.ceil(0.5 * np.sqrt(2.0) * 100000.0 * h_level2))
+    is_high_tiny, _, _ = wh._select_rokhlin_params(
+        complex(10.0, 0.0), 0.25, 1e-323, 30, None
+    )
+    assert not is_high_tiny
+
+
+def test_extreme_high_frequency_kd_30k_and_100k() -> None:
+    """Verify extreme high-frequency FMM accuracy at kD = 30,000 and 100,000."""
+    rng = np.random.default_rng(808)
+    n_c = 2000
+    theta = np.linspace(0.0, 2.0 * np.pi, n_c, endpoint=False)
+    src_c = np.vstack([0.5 * np.cos(theta), 0.5 * np.sin(theta)])
+    chg_c = rng.standard_normal(n_c) + 1j * rng.standard_normal(n_c)
+    tidx_c = np.linspace(0, n_c - 1, 32, dtype=np.int32)
+
+    # 1. kD = 30,000 at tol = 1e-6 and 1e-9 (including gradient pg = 2)
+    ref_30k_p, ref_30k_g = direct_helmholtz_2d(
+        src_c, chg_c, k=30000.0, pg=2, target_indices=tidx_c, num_threads=2
+    )
+    assert ref_30k_g is not None
+
+    res_30k_6 = wideband_helmholtz_2d_fmm(
+        src_c, chg_c, k=30000.0, tol=1e-6, pg=1, ncrit=64, num_threads=2
+    )
+    assert res_30k_6.stats["n_high_levels"] >= 3
+    assert _rel_l2(res_30k_6.potential[tidx_c], ref_30k_p) < 1e-6
+
+    res_30k_9 = wideband_helmholtz_2d_fmm(
+        src_c, chg_c, k=30000.0, tol=1e-9, pg=2, ncrit=64, num_threads=2
+    )
+    assert res_30k_9.grad is not None
+    assert _rel_l2(res_30k_9.potential[tidx_c], ref_30k_p) < 1e-9
+    assert _rel_l2(res_30k_9.grad[:, tidx_c], ref_30k_g) < 5e-9
+
+    # 2. kD = 100,000 and 150,000 at tol = 1e-6 (well beyond previous 20k order cap)
+    for kd_ext, min_p in ((100000.0, 17000), (150000.0, 26000)):
+        ref_ext_p, _ = direct_helmholtz_2d(
+            src_c, chg_c, k=kd_ext, pg=1, target_indices=tidx_c, num_threads=2
+        )
+        res_ext = wideband_helmholtz_2d_fmm(
+            src_c, chg_c, k=kd_ext, tol=1e-6, pg=1, ncrit=64, num_threads=2
+        )
+        assert max(res_ext.stats["level_orders"].values()) > min_p
+        assert _rel_l2(res_ext.potential[tidx_c], ref_ext_p) < 1e-6
+        assert np.all(np.isfinite(res_ext.potential))

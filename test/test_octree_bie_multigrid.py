@@ -22,16 +22,23 @@ from volumential.fmm.octree_bie_multigrid import (
     MultigridKernelSpec,
     OctreeBIEMultigrid,
     OctreeMultigridConfig,
+    TriangularHypersingularBIEOperator,
     TriangularSurfaceBIEOperator,
     build_occupied_box_tree,
     eval_multigrid_dl_kernel,
     eval_multigrid_sl_kernel,
     make_icosphere_tri_mesh,
+    make_prolate_spheroid_tri_mesh,
     make_triangulated_wavy_torus_mesh,
+    make_twisted_ribbon_tri_mesh,
+    make_two_fiber_bundle_tri_mesh,
+    make_two_spheres_tri_mesh,
+    make_two_wavy_tori_tri_mesh,
     run_2d_corner_vcycle_comparison,
     run_3d_cube_vertex_rcip_vcycle,
     run_3d_lens_rcip_vcycle,
     solve_bie_gmres_mg,
+    solve_bie_pcg_mg,
 )
 
 
@@ -430,3 +437,598 @@ def test_validation_guards() -> None:
     )
     y_l2 = mg_unw.apply_level_operator(0, np.array([[0.0], [1.0]])).ravel()
     assert abs(y_l2[0] - k_mat[0, 1]) < 1e-13
+
+
+@pytest.mark.parametrize("family,param", [("laplace", 0.0), ("yukawa", 1.5)])
+def test_fkie_single_layer_spd_bpx_symv_and_refinement(
+    family: str, param: float
+) -> None:
+    """Verify SPD symmetry (<1e-13), PCG convergence, and O(1) refinement for S."""
+    spec = MultigridKernelSpec(family=family, dim=3, param=param)  # type: ignore[arg-type]
+    x_ext = np.array([3.2, -2.5, 2.8], dtype=np.float64)
+    x_int = np.array([[0.15, -0.2, 0.25]], dtype=np.float64)
+
+    unp_iters: list[int] = []
+    bpx_iters: list[int] = []
+    sv_iters: list[int] = []
+
+    for sub in (1, 2):
+        mesh = make_icosphere_tri_mesh(
+            subdivisions=sub, quad_order=4, axes=(1.0, 1.3, 1.7)
+        )
+        op = TriangularSurfaceBIEOperator(
+            mesh,
+            spec,
+            alpha=0.0,
+            beta=0.0,
+            gamma=1.0,
+            n_duffy_gl=5,
+            near_subdiv_gl=4,
+            symmetrize=True,
+        )
+        rhs = eval_multigrid_sl_kernel(mesh.nodes, x_ext[None, :], spec)[:, 0]
+
+        res_u = solve_bie_pcg_mg(
+            op.matvec, rhs, weights=mesh.quad_weights, tol=1e-7, maxiter=200
+        )
+        mg_bpx = op.build_multigrid(
+            OctreeMultigridConfig(
+                cycle="bpx",
+                smoother="overlapping_schwarz",
+                poly_degree=2,
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+                symmetrize_operator=True,
+            )
+        )
+        mg_sv = op.build_multigrid(
+            OctreeMultigridConfig(
+                cycle="symmetric_vcycle",
+                smoother="sym_gauss_seidel",
+                omega=0.8,
+                poly_degree=2,
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+                symmetrize_operator=True,
+            )
+        )
+        assert mg_bpx.verify_symmetry() < 1e-13
+        assert mg_sv.verify_symmetry() < 1e-13
+        assert mg_bpx.stats.orthonormality_max_err < 1e-13
+        assert mg_bpx.stats.galerkin_nesting_err < 1e-12
+
+        res_b = solve_bie_pcg_mg(
+            op.matvec,
+            rhs,
+            preconditioner=mg_bpx,
+            weights=mesh.quad_weights,
+            tol=1e-7,
+            maxiter=100,
+        )
+        res_s = solve_bie_pcg_mg(
+            op.matvec,
+            rhs,
+            preconditioner=mg_sv,
+            weights=mesh.quad_weights,
+            tol=1e-7,
+            maxiter=100,
+        )
+        assert res_u.converged and res_b.converged and res_s.converged
+        assert _rel_l2(res_b.solution, res_s.solution) < 1e-5
+        unp_iters.append(res_u.n_iterations)
+        bpx_iters.append(res_b.n_iterations)
+        sv_iters.append(res_s.n_iterations)
+
+        if sub == 2:
+            # Verify interior PDE Green's representation accuracy
+            u_num = (
+                eval_multigrid_sl_kernel(x_int, mesh.nodes, spec)
+                @ (res_s.solution * mesh.quad_weights)
+            )[0]
+            u_ex = eval_multigrid_sl_kernel(x_int, x_ext[None, :], spec)[0, 0]
+            assert abs(u_num - u_ex) / abs(u_ex) < 5e-3
+
+            # Also verify damped_jacobi BPX and apply_galerkin symmetry
+            mg_dj = op.build_multigrid(
+                OctreeMultigridConfig(
+                    cycle="bpx",
+                    smoother="damped_jacobi",
+                    omega=0.7,
+                    poly_degree=2,
+                    max_leaf_nodes=24,
+                    max_bottom_dofs=128,
+                    min_coarse_levels=2,
+                    symmetrize_operator=True,
+                )
+            )
+            assert mg_dj.verify_symmetry() < 1e-13
+            rng = np.random.default_rng(3)
+            x_p = rng.standard_normal(mesh.n_nodes)
+            y_p = rng.standard_normal(mesh.n_nodes)
+            y_gal = mg_bpx.apply_galerkin(y_p)
+            g_sym = abs(
+                float(np.dot(x_p, y_gal))
+                - float(np.dot(y_p, mg_bpx.apply_galerkin(x_p)))
+            ) / max(
+                float(np.linalg.norm(x_p) * np.linalg.norm(y_gal)), 1e-30
+            )
+            assert g_sym < 1e-13
+
+    assert unp_iters[-1] > unp_iters[0]
+    assert bpx_iters[-1] < unp_iters[-1]
+    assert sv_iters[-1] < unp_iters[-1]
+    assert abs(bpx_iters[-1] - bpx_iters[0]) <= 3
+    assert abs(sv_iters[-1] - sv_iters[0]) <= 3
+
+
+def test_fkie_hypersingular_analytical_y20_and_pcg() -> None:
+    """Verify Maue hypersingular N on unit sphere Y_2^0 and SPD BPX/SymV PCG."""
+    errs: list[float] = []
+    for sub in (1, 2):
+        sph = make_icosphere_tri_mesh(
+            subdivisions=sub, quad_order=4, axes=(1.0, 1.0, 1.0)
+        )
+        hop = TriangularHypersingularBIEOperator(
+            sph, fe_order=2, stab_alpha=1.0, n_duffy_gl=4, near_subdiv_gl=4
+        )
+        y20 = 0.5 * (3.0 * hop.dof_nodes[:, 2] ** 2 - 1.0)
+        rhs = hop.rhs_from_nodal_function(1.2 * y20)
+
+        mg_bpx = hop.build_multigrid(
+            OctreeMultigridConfig(
+                cycle="bpx",
+                smoother="overlapping_schwarz",
+                poly_degree=2,
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+            )
+        )
+        mg_sv = hop.build_multigrid(
+            OctreeMultigridConfig(
+                cycle="symmetric_vcycle",
+                smoother="sym_gauss_seidel",
+                omega=0.8,
+                poly_degree=2,
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+            )
+        )
+        assert mg_bpx.verify_symmetry() < 1e-13
+        assert mg_sv.verify_symmetry() < 1e-13
+        assert mg_bpx.stats.orthonormality_max_err < 1e-13
+        assert mg_bpx.stats.galerkin_nesting_err < 1e-12
+
+        res_u = solve_bie_pcg_mg(hop.matvec, rhs, tol=1e-7, maxiter=200)
+        res_b = solve_bie_pcg_mg(
+            hop.matvec, rhs, preconditioner=mg_bpx, tol=1e-7, maxiter=100
+        )
+        res_s = solve_bie_pcg_mg(
+            hop.matvec, rhs, preconditioner=mg_sv, tol=1e-7, maxiter=100
+        )
+        assert res_u.converged and res_b.converged and res_s.converged
+        assert _rel_l2(res_b.solution, res_s.solution) < 1e-5
+        errs.append(_rel_l2(res_s.solution, y20))
+        if sub == 2:
+            assert res_s.n_iterations < res_u.n_iterations
+
+    # Refining mesh improves analytical spherical harmonic accuracy
+    assert errs[-1] < errs[0]
+    assert errs[-1] < 5e-3
+
+    # Also verify P1 conforming hypersingular path
+    sph1 = make_icosphere_tri_mesh(subdivisions=1, quad_order=4)
+    hop_p1 = TriangularHypersingularBIEOperator(
+        sph1, fe_order=1, stab_alpha=1.0, n_duffy_gl=3, near_subdiv_gl=3
+    )
+    mg_p1 = hop_p1.build_multigrid(
+        OctreeMultigridConfig(
+            cycle="bpx",
+            smoother="block_jacobi",
+            poly_degree=1,
+            max_leaf_nodes=12,
+            max_bottom_dofs=32,
+            min_coarse_levels=1,
+        )
+    )
+    assert mg_p1.verify_symmetry() < 1e-13
+
+
+def test_normal_aware_sheet_split_and_slender_bodies() -> None:
+    """Verify sheet-split R_l P_l = I, Galerkin nesting, and slender SKIE solves."""
+    spec_yuk = MultigridKernelSpec(family="yukawa", dim=3, param=0.5)
+    spec_lap = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([3.5, -2.8, 3.1], dtype=np.float64)
+
+    # 1. Tilted 30:1 prolate spheroid (exterior Yukawa DLP)
+    m_sph = make_prolate_spheroid_tri_mesh(
+        30.0, n_z=20, n_theta=8, quad_order=4, tilt_deg=23.0
+    )
+    op_sph = TriangularSurfaceBIEOperator(
+        m_sph,
+        spec_yuk,
+        alpha=0.5,
+        beta=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=6,
+        near_distance_factor=0.9,
+    )
+    rhs_sph = eval_multigrid_sl_kernel(
+        m_sph.nodes, np.array([[0.0, 0.0, 0.0]]), spec_yuk
+    )[:, 0]
+    mg_sph = op_sph.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="overlapping_schwarz",
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=192,
+            min_coarse_levels=2,
+        )
+    )
+    assert sum(mg_sph.stats.n_sheet_split_boxes) > 0
+    assert mg_sph.stats.orthonormality_max_err < 1e-13
+    assert mg_sph.stats.galerkin_nesting_err < 1e-12
+    ru_s = solve_bie_gmres_mg(
+        op_sph.matvec, rhs_sph, tol=1e-7, restart=50, maxiter=4
+    )
+    rm_s = solve_bie_gmres_mg(
+        op_sph.matvec,
+        rhs_sph,
+        preconditioner=mg_sph,
+        tol=1e-7,
+        restart=50,
+        maxiter=4,
+    )
+    assert rm_s.converged
+    assert rm_s.n_iterations < ru_s.n_iterations
+    assert rm_s.n_iterations <= 12
+
+    # 2. Bent & twisted non-circular flat ribbon (30:1 x 10:1)
+    m_rib = make_twisted_ribbon_tri_mesh(
+        length_to_width=30.0,
+        width_to_thickness=10.0,
+        bend=0.25,
+        twist_rad=0.75 * np.pi,
+        n_z=20,
+        n_theta=8,
+        quad_order=4,
+    )
+    op_rib = TriangularSurfaceBIEOperator(
+        m_rib,
+        spec_lap,
+        alpha=-0.5,
+        beta=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=8,
+        near_distance_factor=0.9,
+    )
+    rhs_rib = eval_multigrid_sl_kernel(m_rib.nodes, x_ext[None, :], spec_lap)[:, 0]
+    mg_rib = op_rib.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="overlapping_schwarz",
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=256,
+            min_coarse_levels=2,
+        )
+    )
+    assert sum(mg_rib.stats.n_sheet_split_boxes) > 0
+    assert mg_rib.stats.orthonormality_max_err < 1e-13
+    assert mg_rib.stats.galerkin_nesting_err < 1e-12
+    ru_r = solve_bie_gmres_mg(
+        op_rib.matvec, rhs_rib, tol=1e-7, restart=50, maxiter=4
+    )
+    rm_r = solve_bie_gmres_mg(
+        op_rib.matvec,
+        rhs_rib,
+        preconditioner=mg_rib,
+        tol=1e-7,
+        restart=50,
+        maxiter=4,
+    )
+    assert rm_r.converged
+    assert rm_r.n_iterations < ru_r.n_iterations
+
+    # 3. 2-fiber slender bundle
+    m_bun = make_two_fiber_bundle_tri_mesh(
+        aspect_ratio=20.0, gap=2e-2, n_z=14, n_theta=8, quad_order=4
+    )
+    op_bun = TriangularSurfaceBIEOperator(
+        m_bun, spec_lap, alpha=-0.5, beta=1.0, n_duffy_gl=4, near_subdiv_gl=4
+    )
+    mg_bun = op_bun.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="overlapping_schwarz",
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=192,
+            min_coarse_levels=2,
+        )
+    )
+    assert sum(mg_bun.stats.n_sheet_split_boxes) > 0
+    assert mg_bun.stats.orthonormality_max_err < 1e-13
+    assert mg_bun.stats.galerkin_nesting_err < 1e-12
+
+
+def test_close_to_touching_two_spheres_and_two_tori_schwarz() -> None:
+    """Verify sheet-split + 1-ring Schwarz solves close-to-touching gaps cleanly."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([3.5, -2.8, 3.1], dtype=np.float64)
+
+    for mesh in (
+        make_two_spheres_tri_mesh(gap=1e-2, subdivisions=1, quad_order=4),
+        make_two_wavy_tori_tri_mesh(gap=1e-2, n_u=8, n_v=6, quad_order=4),
+    ):
+        op = TriangularSurfaceBIEOperator(
+            mesh,
+            spec,
+            alpha=-0.5,
+            beta=1.0,
+            n_duffy_gl=4,
+            near_subdiv_gl=6,
+            near_distance_factor=0.9,
+        )
+        rhs = eval_multigrid_sl_kernel(mesh.nodes, x_ext[None, :], spec)[:, 0]
+        ru = solve_bie_gmres_mg(op.matvec, rhs, tol=1e-7, restart=50, maxiter=4)
+        mg_naive = op.build_multigrid(
+            OctreeMultigridConfig(
+                sheet_split=False,
+                smoother="block_jacobi",
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+            )
+        )
+        mg_sw = op.build_multigrid(
+            OctreeMultigridConfig(
+                sheet_split=True,
+                max_sheet_splits=1,
+                smoother="overlapping_schwarz",
+                leaf_schwarz_max_dofs=128,
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+            )
+        )
+        rn = solve_bie_gmres_mg(
+            op.matvec, rhs, preconditioner=mg_naive, tol=1e-7, restart=50, maxiter=4
+        )
+        rs = solve_bie_gmres_mg(
+            op.matvec, rhs, preconditioner=mg_sw, tol=1e-7, restart=50, maxiter=4
+        )
+        assert rs.converged
+        assert rs.n_iterations < ru.n_iterations
+        assert rs.n_iterations <= rn.n_iterations
+        assert rs.n_iterations <= 8
+
+
+def test_compiled_c99_leaf_projection_parity_and_fmm_matvec() -> None:
+    """Verify compiled C99+OpenMP leaf setup matches NumPy and FMM matches dense."""
+    ico = make_icosphere_tri_mesh(subdivisions=1, quad_order=4, axes=(1.0, 1.2, 1.5))
+    rng = np.random.default_rng(42)
+    v = rng.standard_normal(ico.n_nodes)
+
+    for fam, par in (
+        ("laplace", 0.0),
+        ("yukawa", 1.2),
+        ("anisotropic_diffusion", 0.0),
+    ):
+        spec = MultigridKernelSpec(family=fam, dim=3, param=par)  # type: ignore[arg-type]
+        op = TriangularSurfaceBIEOperator(
+            ico,
+            spec,
+            alpha=-0.5,
+            beta=1.0,
+            gamma=0.25,
+            n_duffy_gl=4,
+            near_subdiv_gl=4,
+        )
+        cfg_c = OctreeMultigridConfig(
+            use_compiled_c=True,
+            poly_degree=2,
+            max_leaf_nodes=24,
+            max_bottom_dofs=96,
+            min_coarse_levels=2,
+            n_threads=2,
+        )
+        cfg_np = OctreeMultigridConfig(
+            use_compiled_c=False,
+            poly_degree=2,
+            max_leaf_nodes=24,
+            max_bottom_dofs=96,
+            min_coarse_levels=2,
+        )
+        mg_c = op.build_multigrid(cfg_c)
+        mg_np = op.build_multigrid(cfg_np)
+        assert not mg_np.stats.compiled_c_used
+        if not mg_c.stats.compiled_c_used:
+            pytest.skip("C compiler unavailable for compiled leaf parity check")
+        assert (
+            float(
+                np.max(
+                    np.abs(
+                        mg_c.levels[0].list1_blocks - mg_np.levels[0].list1_blocks
+                    )
+                )
+            )
+            < 1e-13
+        )
+        assert _rel_l2(mg_c.apply(v), mg_np.apply(v)) < 1e-13
+
+        if fam in ("laplace", "yukawa"):
+            op_fmm = TriangularSurfaceBIEOperator(
+                ico,
+                spec,
+                alpha=-0.5,
+                beta=1.0,
+                gamma=0.25,
+                n_duffy_gl=4,
+                near_subdiv_gl=4,
+                matvec_backend="fmm",
+                fmm_tol=1e-7,
+            )
+            assert _rel_l2(op_fmm.matvec(v), op.matvec(v)) < 1e-6
+
+
+def test_extended_config_validation_guards() -> None:
+    """Verify validation guards for cycle, smoother, sheet-split, and mesh APIs."""
+    with pytest.raises(ValueError, match="cycle must be"):
+        OctreeMultigridConfig(cycle="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="smoother must be"):
+        OctreeMultigridConfig(smoother="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="schwarz_variant"):
+        OctreeMultigridConfig(schwarz_variant="invalid")  # type: ignore[arg-type]
+    for spd_cyc in ("bpx", "symmetric_vcycle"):
+        with pytest.raises(ValueError, match="non-symmetric"):
+            OctreeMultigridConfig(
+                cycle=spd_cyc,  # type: ignore[arg-type]
+                smoother="overlapping_schwarz",
+                schwarz_variant="ras",
+            )
+    cfg_v_ras = OctreeMultigridConfig(
+        cycle="vcycle", smoother="overlapping_schwarz", schwarz_variant="ras"
+    )
+    assert cfg_v_ras.resolved_schwarz_variant == "ras"
+    with pytest.raises(ValueError, match="sheet_split"):
+        OctreeMultigridConfig(sheet_split="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_sheet_splits"):
+        OctreeMultigridConfig(max_sheet_splits=0)
+    with pytest.raises(ValueError, match="leaf_schwarz_max_dofs"):
+        OctreeMultigridConfig(leaf_schwarz_max_dofs=2)
+    with pytest.raises(ValueError, match="gap must be > 0"):
+        make_two_spheres_tri_mesh(gap=0.0)
+    with pytest.raises(ValueError, match="aspect_ratio"):
+        make_prolate_spheroid_tri_mesh(aspect_ratio=0.5)
+    sph0 = make_icosphere_tri_mesh(subdivisions=0, quad_order=2)
+    with pytest.raises(ValueError, match="fe_order"):
+        TriangularHypersingularBIEOperator(sph0, fe_order=3)  # type: ignore[arg-type]
+
+
+def test_spd_guarantees_multiplicative_jacobi_schwarz_and_disconnected_hyper() -> (
+    None
+):
+    """Verify strict SPD for multiplicative Jacobi, Schwarz patches, and 2-comp N."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+
+    # 1. Multiplicative symmetric V-cycle with Jacobi omega=1.0 on A = I + v v^T
+    pts_j = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.51, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.01, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    v = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0], dtype=np.float64)
+    a_j = np.eye(6) + np.outer(v, v)
+    cfg_j = OctreeMultigridConfig(
+        poly_degree=0,
+        leaf_depth=2,
+        list2_mode="exact_galerkin",
+        use_weight_scaling=False,
+        cycle="symmetric_vcycle",
+        smoother="block_jacobi",
+        omega=1.0,
+        top_level_mode="multiplicative",
+        max_bottom_dofs=4,
+        min_coarse_levels=2,
+    )
+    mg_j = OctreeBIEMultigrid.from_matrix(
+        a_j,
+        nodes=pts_j,
+        weights=np.ones(6),
+        spec=spec,
+        config=cfg_j,
+    )
+    m_j = np.column_stack([mg_j.apply_scaled(np.eye(6)[:, i]) for i in range(6)])
+    assert np.linalg.norm(m_j - m_j.T) / np.linalg.norm(m_j) < 1e-13
+    assert float(np.min(np.linalg.eigvalsh(0.5 * (m_j + m_j.T)))) > 0.0
+
+    # 2. Overlapping Schwarz BPX on 4 leaves where outer patch boxes are non-List-1
+    pts_s = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.6, 0.0, 0.0],
+            [0.61, 0.0, 0.0],
+            [1.1, 0.0, 0.0],
+            [1.11, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.01, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    p_proj = 0.5 * np.ones((2, 2))
+    e_proj = np.eye(2) - p_proj
+    c_mat = np.eye(4)
+    c_mat[:3, :3] = np.array(
+        [[1.0, 0.72, 0.72], [0.72, 1.0, 0.72], [0.72, 0.72, 1.0]]
+    )
+    a_s = np.kron(np.eye(4), p_proj) + np.kron(c_mat, e_proj)
+    cfg_s = OctreeMultigridConfig(
+        poly_degree=0,
+        leaf_depth=2,
+        list2_mode="exact_galerkin",
+        use_weight_scaling=False,
+        cycle="bpx",
+        smoother="overlapping_schwarz",
+        max_bottom_dofs=4,
+        min_coarse_levels=2,
+    )
+    mg_s = OctreeBIEMultigrid.from_matrix(
+        a_s, nodes=pts_s, weights=np.ones(8), spec=spec, config=cfg_s
+    )
+    m_s = np.column_stack([mg_s.apply_scaled(np.eye(8)[:, i]) for i in range(8)])
+    assert np.linalg.norm(m_s - m_s.T) / np.linalg.norm(m_s) < 1e-13
+    assert float(np.min(np.linalg.eigvalsh(0.5 * (m_s + m_s.T)))) > 0.0
+
+    # 3. Disconnected two-sphere hypersingular operator is strictly SPD
+    two_sph = make_two_spheres_tri_mesh(subdivisions=0, gap=0.5, quad_order=2)
+    op_h = TriangularHypersingularBIEOperator(
+        two_sph,
+        fe_order=1,
+        n_duffy_gl=3,
+        near_subdiv_gl=3,
+        stab_alpha=1.0,
+        matvec_backend="dense",
+    )
+    assert op_h.n_components == 2
+    n_half = op_h.n_dofs // 2
+    anti = np.concatenate([np.ones(n_half), -np.ones(op_h.n_dofs - n_half)])
+    assert float(np.dot(anti, op_h.matvec(anti))) > 1e-2
+    cfg_h = OctreeMultigridConfig(
+        cycle="bpx",
+        smoother="block_jacobi",
+        poly_degree=1,
+        max_leaf_nodes=12,
+        max_bottom_dofs=32,
+        min_coarse_levels=2,
+    )
+    mg_h = op_h.build_multigrid(cfg_h)
+    rhs_h = op_h.rhs_from_nodal_function(anti)
+    res_h = solve_bie_pcg_mg(
+        op_h.matvec,
+        rhs_h,
+        preconditioner=mg_h,
+        tol=1e-7,
+        maxiter=50,
+    )
+    assert res_h.converged
+    assert res_h.n_iterations < 30
+    res_rel = float(
+        np.linalg.norm(op_h.matvec(res_h.solution) - rhs_h)
+        / np.linalg.norm(rhs_h)
+    )
+    assert res_rel < 1e-6
