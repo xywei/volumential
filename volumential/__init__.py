@@ -20,7 +20,17 @@ from typing import Any
 
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"dmk", "extensions", "fmm", "kernels", "mesh", "solvers", "source", "tables"}
+    {
+        "dmk",
+        "extensions",
+        "fmm",
+        "kernels",
+        "mesh",
+        "solvers",
+        "source",
+        "tables",
+        "tree",
+    }
 )
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
@@ -109,6 +119,7 @@ __all__ = [
     "solvers",
     "source",
     "tables",
+    "tree",
     "volumential_version",
 ]
 

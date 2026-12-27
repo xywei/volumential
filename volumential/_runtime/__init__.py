@@ -148,6 +148,26 @@ _NATIVE_C_EXPORTS = (
     "transpose_2d_native_c",
 )
 
+_NATIVE_COMPILE_EXPORTS = (
+    "DEFAULT_CC_ENV_VARS",
+    "DEFAULT_OPENMP_FAST_FLAGS",
+    "DEFAULT_OPENMP_UNROLL_FLAGS",
+    "CachedNativeLibrary",
+    "NativeLibraryInfo",
+    "as_f64_ptr",
+    "as_i32_ptr",
+    "as_i64_ptr",
+    "as_u8_ptr",
+    "compile_and_load_c99_library",
+    "compiler_version_banner",
+    "cpu_isa_fingerprint",
+    "find_c99_compiler",
+    "is_trusted_cache_dir",
+    "is_trusted_shared_lib",
+    "private_native_cache_dir",
+    "probe_c99_compiler",
+)
+
 _DEVICE_TRAVERSAL_EXPORTS = (
     "BrickLocalTraversal",
     "ColleagueTable",
@@ -175,6 +195,9 @@ _LAZY_ATTRS: dict[str, str] = {
         _DEVICE_TRAVERSAL_EXPORTS, "volumential._runtime.device_traversal"
     ),
     **dict.fromkeys(_NATIVE_C_EXPORTS, "volumential._runtime.native_c_backend"),
+    **dict.fromkeys(
+        _NATIVE_COMPILE_EXPORTS, "volumential._runtime.native_compile"
+    ),
     **dict.fromkeys(_PRECISION_EXPORTS, "volumential._runtime.precision"),
     **dict.fromkeys(_SCHEDULE_EXPORTS, "volumential._runtime.schedule"),
     **dict.fromkeys(_TENSOR_OPS_EXPORTS, "volumential._runtime.tensor_ops"),

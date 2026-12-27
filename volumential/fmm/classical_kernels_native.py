@@ -37,15 +37,9 @@ and automatically fall back to pure-NumPy/SciPy when no C99 compiler is present.
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import hashlib
 import itertools
 import math
-import os
-import subprocess
-import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -55,6 +49,11 @@ from typing import Any, Literal
 import numpy as np
 from scipy.special import hankel1, iv, jv, kv, roots_legendre
 
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_FAST_FLAGS,
+    CachedNativeLibrary,
+    private_native_cache_dir,
+)
 from volumential.fmm.adaptive_native_fmm import (
     _CONE_AXIS,
     _LAPLACE_GGQ_TABLES,
@@ -70,7 +69,6 @@ from volumential.fmm.adaptive_native_fmm import (
     _build_octant_m2m_matrix_cached,
     _build_wigner_axis_rotations_cached,
     _canonical_list2_cone_tables,
-    _cpu_isa_tag,
     _default_max_leaf_size,
     _dp,
     _eval_reduced_bessel_i_np,
@@ -83,7 +81,6 @@ from volumential.fmm.adaptive_native_fmm import (
     _normalize_densities,
     _normalize_points,
     _peak_rss_mb,
-    _probe_compiler,
     _resolve_backend,
     _schmidt_diff_csr,
     _schmidt_mode_parities,
@@ -91,6 +88,13 @@ from volumential.fmm.adaptive_native_fmm import (
     _u8p,
     adaptive_native_c_available,
     build_adaptive_tree,
+)
+from volumential.kernels.greens import (
+    direct_scalar_eval_numpy as _direct_scalar_numpy,
+)
+from volumential.kernels.special_functions import (
+    eval_reduced_bessel_h_3d as _eval_reduced_bessel_h_3d_np,
+    eval_reduced_bessel_j_3d as _eval_reduced_bessel_j_3d_np,
 )
 
 
@@ -257,72 +261,6 @@ def _select_order_classical(
 # ---------------------------------------------------------------------------
 # 2. 3D Helmholtz Reduced Spherical Bessel, M2M & 6-Cone Plane-Wave Tables
 # ---------------------------------------------------------------------------
-
-
-def _eval_reduced_bessel_j_3d_np(order: int, z: np.ndarray) -> np.ndarray:
-    """Evaluate reduced 3D spherical Bessel ``f_n(z) = (2n+1)!! j_n(z) / z^n``."""
-    p = int(order)
-    z_arr = np.asarray(z, dtype=np.complex128)
-    n_pts = int(z_arr.shape[0])
-    out = np.empty((n_pts, p + 1), dtype=np.complex128)
-    if n_pts == 0:
-        return out
-    z2 = z_arr * z_arr
-    for i in range(n_pts):
-        zi = z_arr[i]
-        az = abs(zi)
-        if az < 1.0e-14:
-            out[i, :] = 1.0
-            continue
-        z2i = z2[i]
-        n_start = p + 36 + math.ceil(2.0 * az)
-        q_next = 0.0 + 0.0j
-        q_curr = 1.0 + 0.0j
-        buf = np.empty(p + 1, dtype=np.complex128)
-        for n in range(n_start, 0, -1):
-            if n <= p:
-                buf[n] = q_curr
-            coef = 1.0 / float((2 * n + 1) * (2 * n + 3))
-            q_prev = q_curr - (coef * z2i) * q_next
-            q_next = q_curr
-            q_curr = q_prev
-            if (n & 15) == 0 and abs(q_curr) > 1.0e100:
-                sc = 1.0 / abs(q_curr)
-                q_curr *= sc
-                q_next *= sc
-                if n <= p:
-                    buf[n:] *= sc
-        buf[0] = q_curr
-        if az < 0.05:
-            f0 = 1.0 - z2i / 6.0 + (z2i * z2i) / 120.0 - (z2i * z2i * z2i) / 5040.0
-            f1 = 1.0 - z2i / 10.0 + (z2i * z2i) / 280.0 - (z2i * z2i * z2i) / 15120.0
-        else:
-            sz = np.sin(zi)
-            cz = np.cos(zi)
-            f0 = sz / zi
-            f1 = 3.0 * (sz - zi * cz) / (zi * z2i)
-        norm_fac = (f0 / buf[0]) if abs(f0) >= abs(f1) else (f1 / buf[1])
-        out[i, :] = buf * norm_fac
-    return out
-
-
-def _eval_reduced_bessel_h_3d_np(order: int, z: np.ndarray) -> np.ndarray:
-    """Evaluate reduced 3D Hankel ``g_n(z)`` with ``g_0=e^{iz}, g_1=e^{iz}(1-iz)``."""
-    p = int(order)
-    z_arr = np.asarray(z, dtype=np.complex128)
-    n_pts = int(z_arr.shape[0])
-    out = np.empty((n_pts, p + 1), dtype=np.complex128)
-    if n_pts == 0:
-        return out
-    ez = np.exp(1j * z_arr)
-    out[:, 0] = ez
-    if p >= 1:
-        out[:, 1] = ez * (1.0 - 1j * z_arr)
-    z2 = z_arr * z_arr
-    for n in range(1, p):
-        coef = 1.0 / float((2 * n + 1) * (2 * n - 1))
-        out[:, n + 1] = out[:, n] - (coef * z2) * out[:, n - 1]
-    return out
 
 
 @lru_cache(maxsize=128)
@@ -6271,31 +6209,11 @@ void classical_bh2d_goursat_direct(
 # 4. Private 0o700 Compiler Cache & C Library Loader
 # ---------------------------------------------------------------------------
 
-_C_LIB_LOCK = threading.Lock()
-_C_LIB_CACHE: list[ctypes.CDLL | None] = [None]
-
-
 def _classical_cache_dir() -> Path:
     """Return private ``0o700`` disk cache dir for classical kernels C library."""
-    override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
-    if override:
-        target = Path(override) / "classical_kernels_native"
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return target
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg else (Path.home() / ".cache")
-    try:
-        target = base / "volumential" / "classical_kernels_native"
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return target
-    except OSError:
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        target = (
-            Path(tempfile.gettempdir())
-            / f"volumential_classical_kernels_native_{uid}"
-        )
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return target
+    return private_native_cache_dir(
+        "classical_kernels_native", prefer_home_cache=True
+    )
 
 
 def classical_kernels_c_available() -> bool:
@@ -6305,68 +6223,7 @@ def classical_kernels_c_available() -> bool:
 
 def _get_classical_clib() -> ctypes.CDLL:
     """Compile (or load cached) C99+OpenMP classical kernels shared library."""
-    cached = _C_LIB_CACHE[0]
-    if cached is not None:
-        return cached
-    with _C_LIB_LOCK:
-        cached = _C_LIB_CACHE[0]
-        if cached is not None:
-            return cached
-        ok, cc_path, has_omp, has_native = _probe_compiler()
-        if not ok or cc_path is None:
-            raise RuntimeError("No working C99 compiler found for classical kernels")
-
-        c_flags = [
-            "-O3",
-            "-std=c99",
-            "-fPIC",
-            "-shared",
-            "-ffp-contract=fast",
-            "-fno-math-errno",
-            "-fno-trapping-math",
-        ]
-        if has_native:
-            c_flags.append("-march=native")
-        if has_omp:
-            c_flags.append("-fopenmp")
-
-        key_src = (
-            _CLASSICAL_C_SOURCE
-            + f"\n// cc={cc_path} flags={' '.join(c_flags)} isa={_cpu_isa_tag()}\n"
-        )
-        digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:24]
-        cdir = _classical_cache_dir()
-        so_path = cdir / f"libclassical_kernels_{digest}.so"
-
-        if not so_path.exists():
-            fd_c, tmp_c = tempfile.mkstemp(prefix="ck_", suffix=".c", dir=str(cdir))
-            fd_so, tmp_so = tempfile.mkstemp(
-                prefix="ck_", suffix=".so", dir=str(cdir)
-            )
-            os.close(fd_so)
-            try:
-                with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
-                    fh.write(_CLASSICAL_C_SOURCE)
-                cmd = [cc_path, *c_flags, tmp_c, "-lm", "-o", tmp_so]
-                proc = subprocess.run(
-                    cmd, check=False, capture_output=True, text=True
-                )
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        f"Failed to compile classical kernels C library:\n{proc.stderr}"
-                    )
-                os.chmod(tmp_so, 0o700)
-                os.replace(tmp_so, so_path)
-            finally:
-                for p_rem in (tmp_c, tmp_so):
-                    if os.path.exists(p_rem):
-                        with contextlib.suppress(OSError):
-                            os.unlink(p_rem)
-
-        lib = ctypes.CDLL(str(so_path))
-        _bind_classical_clib_signatures(lib)
-        _C_LIB_CACHE[0] = lib
-        return lib
+    return _CLASSICAL_NATIVE_LIB.require()
 
 
 def _bind_classical_clib_signatures(lib: ctypes.CDLL) -> None:
@@ -7500,6 +7357,17 @@ def _bind_classical_clib_signatures(lib: ctypes.CDLL) -> None:
     lib.classical_bh2d_goursat_direct.restype = None
 
 
+_CLASSICAL_NATIVE_LIB = CachedNativeLibrary(
+    source=_CLASSICAL_C_SOURCE,
+    lib_prefix="libclassical_kernels",
+    cache_namespace="classical_kernels_native",
+    bind_signatures=_bind_classical_clib_signatures,
+    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
+    prefer_home_cache=True,
+    raise_on_error=True,
+)
+
+
 # ---------------------------------------------------------------------------
 # 5. Pure-NumPy/SciPy Reference Evaluators (Full pg = 1, 2, 3 Fallback)
 # ---------------------------------------------------------------------------
@@ -7539,142 +7407,6 @@ def _apply_csr_t_np(
             for k in range(s, e):
                 out[..., int(cols[k])] += float(vals[k]) * arr[..., r]
     return out
-
-
-def _direct_scalar_numpy(
-    dim: int,
-    src: np.ndarray,
-    tgt: np.ndarray,
-    q: np.ndarray | None,
-    dip: np.ndarray | None,
-    *,
-    kernel: AdaptiveKernelKind,
-    kappa: float,
-    helmholtz_k: complex,
-    scale: complex,
-    pg: int,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Vectorized pure-NumPy/SciPy direct summation for ``pg in {1, 2, 3}``."""
-    is_cplx = kernel == "helmholtz"
-    dt = np.complex128 if is_cplx else np.float64
-    n_tgt = int(tgt.shape[1])
-    if q is not None:
-        nd = int(q.shape[0])
-    else:
-        assert dip is not None
-        nd = int(dip.shape[0])
-    n_hess = 3 if dim == 2 else 6
-    pot = np.zeros((nd, n_tgt), dtype=dt)
-    grad = np.zeros((nd, dim, n_tgt), dtype=dt) if pg >= 2 else None
-    hess = np.zeros((nd, n_hess, n_tgt), dtype=dt) if pg == 3 else None
-    sc = scale if is_cplx else float(scale.real)
-
-    chunk = 128
-    for i0 in range(0, n_tgt, chunk):
-        i1 = min(n_tgt, i0 + chunk)
-        dx = tgt[0, i0:i1, None] - src[0, None, :]
-        dy = tgt[1, i0:i1, None] - src[1, None, :]
-        if dim == 2:
-            r2 = dx * dx + dy * dy
-            mask = r2 > 0.0
-            safe_r2 = np.where(mask, r2, 1.0)
-            r = np.sqrt(safe_r2)
-            inv_r = np.where(mask, 1.0 / r, 0.0)
-            inv_r2 = inv_r * inv_r
-            if kernel == "laplace":
-                a0 = np.where(mask, 0.5 * np.log(safe_r2), 0.0)
-                a1 = inv_r2
-                a2 = -2.0 * inv_r2 * inv_r2
-                a3 = 8.0 * inv_r2 * inv_r2 * inv_r2
-            elif kernel == "yukawa":
-                kr = kappa * r
-                safe_kr = np.where(mask, kr, 1.0)
-                k0 = np.where(mask, kv(0, safe_kr), 0.0)
-                k1 = np.where(mask, kv(1, safe_kr), 0.0)
-                k2 = k0 + np.where(mask, 2.0 / safe_kr * k1, 0.0)
-                k3 = k1 + np.where(mask, 4.0 / safe_kr * k2, 0.0)
-                a0 = k0
-                a1 = -kappa * k1 * inv_r
-                a2 = (kappa * kappa) * k2 * inv_r2
-                a3 = -(kappa**3) * k3 * inv_r2 * inv_r
-            else:
-                z = helmholtz_k * r
-                safe_z = np.where(mask, z, 1.0 + 0.0j)
-                h0 = np.where(mask, hankel1(0, safe_z), 0.0 + 0.0j)
-                h1 = np.where(mask, hankel1(1, safe_z), 0.0 + 0.0j)
-                h2 = np.where(mask, 2.0 / safe_z * h1 - h0, 0.0 + 0.0j)
-                h3 = np.where(mask, 4.0 / safe_z * h2 - h1, 0.0 + 0.0j)
-                a0 = h0
-                a1 = -helmholtz_k * h1 * inv_r
-                a2 = (helmholtz_k**2) * h2 * inv_r2
-                a3 = -(helmholtz_k**3) * h3 * inv_r2 * inv_r
-            d_list = (dx, dy)
-            pairs = ((0, 0), (0, 1), (1, 1))
-        else:
-            dz = tgt[2, i0:i1, None] - src[2, None, :]
-            r2 = dx * dx + dy * dy + dz * dz
-            mask = r2 > 0.0
-            safe_r2 = np.where(mask, r2, 1.0)
-            r = np.sqrt(safe_r2)
-            inv_r = np.where(mask, 1.0 / r, 0.0)
-            inv_r2 = inv_r * inv_r
-            inv_r3 = inv_r2 * inv_r
-            inv_r5 = inv_r3 * inv_r2
-            inv_r7 = inv_r5 * inv_r2
-            if kernel == "laplace":
-                a0 = inv_r
-                a1 = -inv_r3
-                a2 = 3.0 * inv_r5
-                a3 = -15.0 * inv_r7
-            elif kernel == "yukawa":
-                w = kappa * r
-                em = np.where(mask, np.exp(-w), 0.0)
-                a0 = em * inv_r
-                a1 = -(1.0 + w) * em * inv_r3
-                a2 = (3.0 + 3.0 * w + w * w) * em * inv_r5
-                a3 = -(15.0 + 15.0 * w + 6.0 * w * w + w**3) * em * inv_r7
-            else:
-                w = -1j * helmholtz_k * r
-                em = np.where(mask, np.exp(1j * helmholtz_k * r), 0.0 + 0.0j)
-                a0 = em * inv_r
-                a1 = -(1.0 + w) * em * inv_r3
-                a2 = (3.0 + 3.0 * w + w * w) * em * inv_r5
-                a3 = -(15.0 + 15.0 * w + 6.0 * w * w + w**3) * em * inv_r7
-            d_list = (dx, dy, dz)
-            pairs = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
-
-        if q is not None:
-            pot[:, i0:i1] += sc * (q @ a0.T)
-            if grad is not None:
-                for a in range(dim):
-                    grad[:, a, i0:i1] += sc * (q @ (a1 * d_list[a]).T)
-            if hess is not None:
-                for h_i, (a, b) in enumerate(pairs):
-                    mat = (a1 if a == b else 0.0) + a2 * d_list[a] * d_list[b]
-                    hess[:, h_i, i0:i1] += sc * (q @ mat.T)
-        if dip is not None:
-            for b in range(dim):
-                pot[:, i0:i1] -= sc * (dip[:, b, :] @ (a1 * d_list[b]).T)
-            if grad is not None:
-                for a in range(dim):
-                    acc = np.zeros((nd, i1 - i0), dtype=dt)
-                    for b in range(dim):
-                        mat = (a1 if a == b else 0.0) + a2 * d_list[a] * d_list[b]
-                        acc -= dip[:, b, :] @ mat.T
-                    grad[:, a, i0:i1] += sc * acc
-            if hess is not None:
-                for h_i, (a, b) in enumerate(pairs):
-                    acc = np.zeros((nd, i1 - i0), dtype=dt)
-                    for c in range(dim):
-                        t_a2 = (
-                            (d_list[c] if a == b else 0.0)
-                            + (d_list[b] if a == c else 0.0)
-                            + (d_list[a] if b == c else 0.0)
-                        )
-                        mat = a2 * t_a2 + a3 * d_list[a] * d_list[b] * d_list[c]
-                        acc -= dip[:, c, :] @ mat.T
-                    hess[:, h_i, i0:i1] += sc * acc
-    return pot, grad, hess
 
 
 def _eval_lap2d_far_np(
@@ -9179,11 +8911,11 @@ class AdaptiveClassicalFMM:
     normalization:
         ``'green'`` or ``'raw'``.
     config:
-        Optional :class:`~volumential.fmm.adaptive_native_fmm.AdaptiveTreeConfig`.
+        Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`.
     layout:
         Coordinate layout selector (``'auto'``, ``'dxN'``, or ``'Nxd'``).
     tree:
-        Optional prebuilt :class:`~volumential.fmm.adaptive_native_fmm.AdaptiveTree` to share across composite FMMs.
+        Optional prebuilt :class:`~volumential.tree.adaptive.AdaptiveTree` to share across composite FMMs.
     """
 
     def __init__(
@@ -11159,7 +10891,7 @@ class AdaptiveStokes3DFMM:
         Positive dynamic viscosity :math:`\\mu` (default ``1.0``, matching
         FMM3D ``stfmm3d``).
     config:
-        Optional :class:`~volumential.fmm.adaptive_native_fmm.AdaptiveTreeConfig`.
+        Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`.
     layout:
         Coordinate layout selector.
     """
@@ -11714,7 +11446,7 @@ class AdaptiveMaxwell3DFMM:
         ``'green'`` (:math:`e^{ikr}/(4\\pi r)`, matching FMM3D ``emfmm3d``) or
         ``'raw'`` (:math:`e^{ikr}/r`).
     config:
-        Optional :class:`~volumential.fmm.adaptive_native_fmm.AdaptiveTreeConfig`.
+        Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`.
     layout:
         Coordinate layout selector.
     """
@@ -12877,7 +12609,7 @@ class AdaptiveStokes2DFMM:
         ``'green'`` (includes :math:`1/(2\\pi)` prefactor) or ``'raw'``
         (matches FMM2D ``stfmm2d`` directly without :math:`1/(2\\pi)`).
     config:
-        Optional :class:`~volumential.fmm.adaptive_native_fmm.AdaptiveTreeConfig`.
+        Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`.
     layout:
         Coordinate layout selector.
     """
@@ -13428,7 +13160,7 @@ class AdaptiveBiharmonic2DFMM:
         ``'green'`` (:math:`\\frac{1}{8\\pi} r^2 \\log r`) or ``'raw'``
         (:math:`r^2 \\log r`) for :meth:`evaluate`.
     config:
-        Optional :class:`~volumential.fmm.adaptive_native_fmm.AdaptiveTreeConfig`.
+        Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`.
     layout:
         Coordinate layout selector.
     """

@@ -1257,6 +1257,7 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
     layer_forbidden = {
         "_runtime": (
             "volumential.kernels",
+            "volumential.tree",
             "volumential.mesh",
             "volumential.tables",
             "volumential.fmm",
@@ -1264,6 +1265,14 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
             "volumential.extensions",
         ),
         "kernels": (
+            "volumential.tree",
+            "volumential.mesh",
+            "volumential.tables",
+            "volumential.fmm",
+            "volumential.dmk",
+            "volumential.extensions",
+        ),
+        "tree": (
             "volumential.mesh",
             "volumential.tables",
             "volumential.fmm",

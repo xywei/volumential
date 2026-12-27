@@ -39,25 +39,22 @@ potential evaluators across high polynomial orders ``q = 4..16``:
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import itertools
 import math
-import os
-import shutil
-import subprocess
-import tempfile
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.special import erf, erfc, erfcinv, erfcx, gammainc
 
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_FAST_FLAGS,
+    CachedNativeLibrary,
+)
 from volumential.fmm.list1_sog_table import (
     SOGFlopReport,
     SOGKernelExpansion,
@@ -87,8 +84,6 @@ _INV_4PI: float = 1.0 / (4.0 * math.pi)
 _MAX_C_Q: int = 64
 _MAX_C_SH_P: int = 32
 _CC_ENV_VARS: tuple[str, ...] = ("VOLUMENTIAL_CC", "LOOPTY_CC", "CC")
-_C_LIB_LOCK = threading.Lock()
-_C_LIB_STATE: dict[str, Any] = {"probed": False, "lib": None, "cc": None}
 
 #: Canonical 1D cross-level positive center shifts (in coarser-box units).
 CROSS_LEVEL_SHIFTS_POS: tuple[float, ...] = (0.25, 0.75, 1.25)
@@ -3193,44 +3188,6 @@ void pareto_exp_rsr_cyclic_l2l_f64(
 """
 
 
-def _resolve_c_compiler() -> str | None:
-    """Locate a working C99 compiler via environment overrides or ``PATH``."""
-    for env_var in _CC_ENV_VARS:
-        cand = os.environ.get(env_var)
-        if cand:
-            found = shutil.which(cand)
-            if found:
-                return found
-    for name in ("gcc", "clang", "cc"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
-def _private_cache_dir() -> Path:
-    """Return a private ``0o700`` cache directory for compiled C99 artifacts."""
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    base = Path(
-        os.environ.get("VOLUMENTIAL_CACHE_DIR")
-        or os.environ.get("XDG_CACHE_HOME")
-        or tempfile.gettempdir()
-    )
-    root = base / f"volumential_pareto_c_{uid}"
-    if root.exists():
-        if root.is_symlink():
-            raise RuntimeError(f"Refusing to use symlinked cache directory: {root}")
-        st = root.stat()
-        if hasattr(os, "getuid") and st.st_uid != uid:
-            raise RuntimeError(
-                f"Cache directory {root} is not owned by current user"
-            )
-    else:
-        root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(root, 0o700)
-    return root
-
-
 def _bind_pareto_clib(lib: ctypes.CDLL) -> ctypes.CDLL:
     """Attach exact ctypes signatures to the compiled Pareto C99 library."""
     p_f64 = ctypes.POINTER(ctypes.c_double)
@@ -3631,78 +3588,25 @@ def _bind_pareto_clib(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+_PARETO_NATIVE_LIB = CachedNativeLibrary(
+    source=_C99_PARETO_SOURCE,
+    lib_prefix="libpareto_vol",
+    cache_namespace="pareto_c",
+    bind_signatures=_bind_pareto_clib,
+    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
+    cc_env_vars=_CC_ENV_VARS,
+    cache_env_vars=("VOLUMENTIAL_NATIVE_C_CACHE_DIR", "VOLUMENTIAL_CACHE_DIR"),
+)
+
+
 def _get_pareto_clib() -> ctypes.CDLL | None:
     """Compile (on first use) and return the cached C99+OpenMP+AVX2 library."""
-    if _C_LIB_STATE["probed"]:
-        return _C_LIB_STATE["lib"]
-    with _C_LIB_LOCK:
-        if _C_LIB_STATE["probed"]:
-            return _C_LIB_STATE["lib"]
-        cc = _resolve_c_compiler()
-        if cc is None:
-            _C_LIB_STATE["probed"] = True
-            return None
-        try:
-            cache_dir = _private_cache_dir()
-            sig = hashlib.sha256(
-                (_C99_PARETO_SOURCE + "|" + cc).encode("utf-8")
-            ).hexdigest()[:20]
-            so_path = cache_dir / f"libpareto_vol_{sig}.so"
-            if not so_path.exists():
-                tmp_c = cache_dir / f"pareto_vol_{sig}_{os.getpid()}.c"
-                tmp_so = cache_dir / f"libpareto_vol_{sig}_{os.getpid()}.so"
-                tmp_c.write_text(_C99_PARETO_SOURCE, encoding="utf-8")
-                try:
-                    base_cmd = [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fopenmp",
-                        "-march=native",
-                        "-ffp-contract=fast",
-                        "-shared",
-                        "-fPIC",
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ]
-                    res = subprocess.run(
-                        base_cmd, capture_output=True, text=True, check=False
-                    )
-                    if res.returncode != 0:
-                        # Fallback without -fopenmp / -march=native
-                        alt_cmd = [
-                            cc,
-                            "-O3",
-                            "-std=c99",
-                            "-shared",
-                            "-fPIC",
-                            str(tmp_c),
-                            "-o",
-                            str(tmp_so),
-                            "-lm",
-                        ]
-                        subprocess.run(
-                            alt_cmd, capture_output=True, text=True, check=True
-                        )
-                    os.chmod(tmp_so, 0o700)
-                    os.replace(tmp_so, so_path)
-                finally:
-                    tmp_c.unlink(missing_ok=True)
-                    tmp_so.unlink(missing_ok=True)
-            lib = _bind_pareto_clib(ctypes.CDLL(str(so_path)))
-            _C_LIB_STATE["lib"] = lib
-            _C_LIB_STATE["cc"] = cc
-        except Exception:
-            _C_LIB_STATE["lib"] = None
-        _C_LIB_STATE["probed"] = True
-        return _C_LIB_STATE["lib"]
+    return _PARETO_NATIVE_LIB.load()
 
 
 def pareto_native_c_available() -> bool:
     """Return ``True`` if the compiled C99+OpenMP+AVX2 backend is available."""
-    return _get_pareto_clib() is not None
+    return _PARETO_NATIVE_LIB.is_available()
 
 
 def _dp(arr: np.ndarray) -> Any:
