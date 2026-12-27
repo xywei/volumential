@@ -120,7 +120,8 @@ class PDEConformingConfig:
         ``True`` needs ``backend="loopty-c"``, orbit-resident tables and a
         precision other than fp16, and raises where one of them is missing.
         ``"auto"`` folds where it was measured to be faster and keeps the
-        unfolded path elsewhere; ``False`` never folds.
+        unfolded path elsewhere; ``False`` never folds. Applies with several
+        right-hand sides at once are not folded.
     """
 
     enabled: bool = True

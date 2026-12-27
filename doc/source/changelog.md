@@ -11,6 +11,17 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: Folded List 1 on the CPU ({mod}`volumential.fmm.list1_fold`): neighbours that
+  are mirror images of each other share one matrix product. The Native-C
+  PDE-conforming engine (uniform and adaptive trees), the factored 3D List 1
+  tables and {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` take
+  the option `list1_fold` (`"auto"`, `True`, `False`). `"auto"` is the default and
+  folds in 3D, except on very small uniform grids. The measured near field is 1.5
+  to 19 times faster on trees with 512 to 1772 boxes for orders 4 to 12, partly
+  from sharing and partly from new kernels. On adaptive trees the fold needs about
+  twice the table memory on top of the tables themselves
+  ({ref}`pde-conforming-list1-fold`).
+
 : [#442](https://github.com/xywei/volumential/pull/442): the PDE-conforming
   engine ({mod}`volumential.fmm.pde_conforming`) takes the polynomial particular
   solution of the whole density, not of its active part alone. For smooth

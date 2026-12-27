@@ -553,7 +553,14 @@ def test_option_values() -> None:
 
 @pytest.mark.parametrize(
     ("q", "n", "folds"),
-    [(8, 1, False), (8, 2, False), (3, 4, False), (4, 4, True), (2, 8, True)],
+    [
+        (8, 1, False),
+        (8, 2, False),
+        (3, 4, False),
+        (4, 4, True),
+        (3, 8, True),
+        (2, 8, False),
+    ],
 )
 def test_auto_leaves_very_small_grids_alone(q: int, n: int, folds: bool) -> None:
     assert lf.folds_uniform_grid("auto", quad_order=q, n_boxes=n**3) is folds

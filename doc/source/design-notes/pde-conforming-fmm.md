@@ -172,6 +172,89 @@ Once the positive-octant parity values $y_{\text{oct}}[b, p, \text{oi}]$ are
 computed, a single butterfly sum over the $2^d$ parities reconstructs all $q^d$
 Gauss–Legendre nodal values and scatters them into global tree order.
 
+(pde-conforming-list1-fold)=
+### 4. Folding mirrored neighbours in List 1
+
+The matrices of two source boxes at mirrored offsets differ only by signs. With
+$k \in \{0,1\}^d$ the parity class of a mode and $D(e)$ the diagonal of the signs
+$(-1)^{|e \wedge k|}$, the matrix at the offset mirrored in the axes $e$ is
+$D(e)\, T\, D(e)$. The module {mod}`volumential.fmm.list1_fold` uses this in two
+forms:
+
+- **Gather**: add the sources of one target with signs first,
+  $G_\delta = \sum_e (-1)^{|e \wedge \delta|} f_e$, then multiply once:
+  $u|_k = \sum_s T[k, s]\, G_{k \oplus s}|_s$.
+- **Scatter**: multiply one source once,
+  $W_\delta|_k = T[k, k \oplus \delta]\, f|_{k \oplus \delta}$, then give each
+  mirrored target $u_e|_k = \sum_\delta (-1)^{|e \wedge \delta|} W_\delta|_k$.
+
+Up to eight neighbours share one product, so the 26 neighbours of a box in a
+uniform 3D mesh need 7 products. A fine target on a 2:1 balanced tree never has
+two mirrored coarse neighbours, but a coarse source has mirrored fine targets, so
+that size relation uses the scatter form. The plan takes for each matrix the form
+that needs fewer products. Both forms are exact for every matrix. Missing
+neighbours are zero terms. Sharing products between mirrored boxes is an
+established technique, see
+[Hackbusch (2008)](https://doi.org/10.1007/s00211-008-0171-9) and
+[Kohnke et al. (2021)](https://doi.org/10.1177/1094342020964857).
+
+The option is `list1_fold`, with the values `"auto"` (default), `True` and
+`False`. `True` raises {class}`~volumential.fmm.list1_fold.List1FoldUnsupportedError`
+where the fold is not available.
+
+| Path | Fold | What `"auto"` does |
+| --- | --- | --- |
+| {class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` with `backend="loopty-c"`, one right-hand side | uniform and adaptive trees, fp64, fp32 and complex | folds in 3D |
+| same, several right-hand sides at once | not folded | not folded |
+| same, `precision="fp16"` | refused | not folded |
+| `backend="opencl"` (also GPU) | refused | not folded |
+| {meth}`List1FactoredTable.apply_grid <volumential.fmm.list1_factored_table.List1FactoredTable.apply_grid>` and {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` | both factoring modes | folds from order 3, 64 boxes and 4096 nodes on |
+
+Low-rank orbit tables are multiplied out before they are folded. The folded
+Native-C engine always uses orbit-resident tables.
+
+**Measured times.** Near field of the Native-C engine with `list1_fold=False` and
+`True`, encoding and decoding included, 3D Laplace, fp64, medians of 11 runs in
+turn on an AVX-512 CPU, 1 and 4 threads. The uniform mesh has 512 boxes, the
+graded trees have 1114 and 1772 boxes:
+
+| Order | Uniform, 1 / 4 threads | Graded (1114), 1 / 4 threads | Graded (1772), 1 / 4 threads |
+| --- | --- | --- | --- |
+| 4 | 2.4 / 1.5 times faster | 12.8 / 19.3 | 9.3 / 15.8 |
+| 6 | 4.8 / 3.2 | 5.6 / 8.4 | 4.1 / 5.3 |
+| 8 | 5.6 / 4.5 | 4.3 / 5.1 | 3.7 / 4.1 |
+| 10 | 4.6 / 3.2 | 3.2 / 3.5 | 2.9 / 2.9 |
+| 12 | 3.7 / 3.6 | 2.9 / 3.1 | 2.8 / 2.6 |
+
+These gains have two causes. Shared products alone make the List 1 products 2.3
+to 4.6 times faster, compared with the same kernels without sharing. The rest
+comes from the kernels, which replace many small compiled calls by a few large
+ones. This matters most at low order. The whole solve gains less, since the far
+field does not change: 1.2 and 1.3 times on the smaller graded tree at orders 6
+and 8 with 1 thread, 1.7 and 1.5 times with 4 threads.
+
+On the uniform mesh with 512 boxes,
+{class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` computes the near
+field 2.0 to 3.2 times faster (`"pde_conforming"`) and 2.3 to 4.3 times faster
+(`"exact_orbit"`) for orders 4 to 12 with 1 thread, and the whole solve 1.1 to
+2.7 times faster. On a single box, on 8 boxes at low order, and at order 2 the
+fold can be slower, up to 3 times, since the compiled calls have a fixed cost.
+`"auto"` does not fold there.
+
+**Memory.** The fold stores each orbit matrix once per axis permutation in use. On
+graded trees the packed copy takes about 1.7 to 2 times the memory of the orbit
+tables, next to those tables (order 8: 26 MB next to 15 MB). On uniform meshes it
+is a little smaller than the orbit tables. Pass `list1_fold=False` if memory
+matters more than time.
+
+**Accuracy.** With the same tables, the folded and unfolded List 1 modes agree to
+1e-15 in fp64 and 3e-7 in fp32, relative to the largest value. Decoding to nodal
+values amplifies this to 1e-14 at order 8 and 3e-12 at order 12. On uniform meshes
+the unfolded default uses one table per offset and the folded path uses orbit
+tables. For a density with random noise at the nodes these two differ by up to
+3e-9 at order 8 and 1e-8 at order 12. For smooth densities with a known potential
+both have the same error.
+
 (pde-conforming-accuracy)=
 ## Accuracy of the compressed near field
 
@@ -596,6 +679,8 @@ to the fall-backs listed below.
 | `harm_deg` | `None` | Degree $p$ of $\mathcal{H}_p$. For 2nd-order PDEs the default is `3*q - 5` (`q >= 3`) in 3D (see {ref}`pde-conforming-accuracy`; a smaller explicit value is honoured with a `UserWarning`; at `q = 3` it applies only to an explicit request, since `"auto"` runs the plain tables there), and `2*q - 1` (`q >= 6`), `2*q - 3` (`q in (4, 5)`) or `3` (`q == 3`) in 2D; `1` for `q == 2`. For 4th-order PDEs: `2*q - 5` in 2D and `min(2*q - 5, q + 2)` in 3D for `q >= 5`, `max(q - 1, 1)` otherwise. |
 | `truncate_l2p` | `False` | `False` evaluates local-expansion modes above $\mathcal{H}_p$ via octant-folded parity matvec for machine-exact L2P; `True` fuses only the $\mathcal{H}_p$ prefix. |
 | `reuse_encoded_src` | `True` | Reuses Chebyshev modes computed during `form_multipoles` in `eval_direct` within a single FMM pass. |
+| `backend` | `"opencl"` | `"loopty-c"` runs the kernels as compiled C on the CPU ({doc}`/getting-started/device-selection`). |
+| `list1_fold` | `"auto"` | Let mirrored neighbours share one matrix product in List 1 with `backend="loopty-c"`: `"auto"`, `True` or `False` ({ref}`pde-conforming-list1-fold`). |
 | `transform` | `"auto"` | Loopty OpenCL schedule target: `"auto"`, `"cpu"`, or `"gpu"`. |
 
 ```python

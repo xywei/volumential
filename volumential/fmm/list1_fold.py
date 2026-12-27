@@ -99,9 +99,14 @@ def auto_folds_uniform_grid(*, quad_order: int, n_boxes: int) -> bool:
     """Return whether ``list1_fold="auto"`` folds the uniform-grid apply.
 
     On very small grids the fixed cost of the compiled calls is larger than the
-    products that the fold saves, so ``"auto"`` needs 64 boxes and 4096 nodes.
+    products that the fold saves, so ``"auto"`` needs order 3, 64 boxes and 4096
+    nodes.
     """
-    return n_boxes >= _AUTO_MIN_BOXES and n_boxes * quad_order**3 >= _AUTO_MIN_NODES
+    return (
+        quad_order >= 3
+        and n_boxes >= _AUTO_MIN_BOXES
+        and n_boxes * quad_order**3 >= _AUTO_MIN_NODES
+    )
 
 
 def folds_uniform_grid(choice: List1Fold, *, quad_order: int, n_boxes: int) -> bool:
