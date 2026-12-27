@@ -8355,8 +8355,8 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                         "dst_idx": np.ascontiguousarray(
                             to_host(self.queue, plan_l3.dst_idx_dev)
                         ),
-                        "case_mats": np.ascontiguousarray(
-                            to_host(self.queue, plan_l3.case_mats_dev)
+                        "case_mats_t": np.ascontiguousarray(
+                            to_host(self.queue, plan_l3.case_mats_dev).swapaxes(1, 2)
                         ),
                         "scatter_groups": scatter_groups,
                     }
@@ -8368,7 +8368,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 )
                 run_exp_list34_csr_native_c(
                     mpole_exps[src_lev],
-                    l3_h["case_mats"],
+                    l3_h["case_mats_t"],
                     l3_h["starts"],
                     l3_h["sbox"],
                     l3_h["case"],
@@ -8639,15 +8639,17 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                                 ),
                             )
                         )
-                    case_mats_h = np.ascontiguousarray(
-                        case_mats_list_h, dtype=self.work_dtype
+                    case_mats_t_h = np.ascontiguousarray(
+                        [mat.T for mat in case_mats_list_h], dtype=self.work_dtype
                     )
-                    cached_l4_h = (gather_idx, case_mats_h, lev_specs_h)
+                    cached_l4_h = (gather_idx, case_mats_t_h, lev_specs_h)
                 else:
                     gidx_c, cm_d, ls_d = self._list4_plan_cache[cache_key]
                     cached_l4_h = (
                         gidx_c,
-                        np.ascontiguousarray(to_host(self.queue, cm_d)),
+                        np.ascontiguousarray(
+                            to_host(self.queue, cm_d).swapaxes(1, 2)
+                        ),
                         [
                             (
                                 int(tlev),
@@ -8662,7 +8664,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     )
                 self._list4_host_cache[cache_key] = cached_l4_h
 
-            gather_idx_h, case_mats_h, lev_specs_h = cached_l4_h
+            gather_idx_h, case_mats_t_h, lev_specs_h = cached_l4_h
             src_w0_h = np.asarray(
                 to_host(self.queue, src_weights[0]), dtype=self.work_dtype
             )
@@ -8670,7 +8672,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             for tlev, st_h, sb_h, cid_h, sc_h, dst_h in lev_specs_h:
                 run_exp_list34_csr_native_c(
                     x_src_h,
-                    case_mats_h,
+                    case_mats_t_h,
                     st_h,
                     sb_h,
                     cid_h,
