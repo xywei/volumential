@@ -549,9 +549,16 @@ static inline int miller_start_order(int p, double zabs) {
 static void bessel_jn_scaled_real(
     int p, double x, double rscale, double *jout, double *work
 ) {
-    if (x == 0.0 || x < 1e-300) {
+    if (x == 0.0) {
         jout[0] = 1.0;
         for (int n = 1; n <= p; ++n) jout[n] = 0.0;
+        return;
+    }
+    if (x < 1e-300) {
+        /* Exact small-argument limit: J_n(x)/rscale^n = (x/(2*rscale))^n / n! */
+        double r = x / (2.0 * rscale);
+        jout[0] = 1.0;
+        for (int n = 1; n <= p; ++n) jout[n] = jout[n - 1] * r / (double)n;
         return;
     }
     int M = miller_start_order(p, x);
@@ -608,9 +615,22 @@ static void bessel_jn_scaled_complex(
         return;
     }
     double zabs = hypot(zr, zi);
-    if (zabs == 0.0 || zabs < 1e-300) {
+    if (zabs == 0.0) {
         jr[0] = 1.0; ji[0] = 0.0;
         for (int n = 1; n <= p; ++n) { jr[n] = 0.0; ji[n] = 0.0; }
+        return;
+    }
+    if (zabs < 1e-300) {
+        /* Exact small-argument limit: J_n(z)/rscale^n = (z/(2*rscale))^n / n! */
+        double rr = zr / (2.0 * rscale);
+        double ri = zi / (2.0 * rscale);
+        jr[0] = 1.0; ji[0] = 0.0;
+        for (int n = 1; n <= p; ++n) {
+            double inv_n = 1.0 / (double)n;
+            double pr = jr[n - 1], pi_ = ji[n - 1];
+            jr[n] = (pr * rr - pi_ * ri) * inv_n;
+            ji[n] = (pr * ri + pi_ * rr) * inv_n;
+        }
         return;
     }
     int M = miller_start_order(p, zabs);
@@ -2617,58 +2637,58 @@ int build_rokhlin_tables_7_c(
         double *that_i = (double *)malloc((size_t)P * sizeof(double));
         double *buf_r  = (double *)malloc((size_t)P * sizeof(double));
         double *buf_i  = (double *)malloc((size_t)P * sizeof(double));
-        if (!hr || !hi || !work || !that_r || !that_i || !buf_r || !buf_i) {
+        int local_ok = (hr && hi && work && that_r && that_i && buf_r && buf_i);
+        if (!local_ok) {
             #pragma omp atomic write
             err_flag = 1;
-        } else {
-            #pragma omp for schedule(dynamic, 1)
-            for (int o = 0; o < 7; ++o) {
-                if (!active_orbit[o]) continue;
-                double dx = (double)BASE_DX[o];
-                double dy = (double)BASE_DY[o];
-                double d_len = h * hypot(dx, dy);
-                double phi0 = atan2(dy, dx);
-                hankel_hn_scaled(L, kr * d_len, ki * d_len, 1.0, hr, hi, work);
+        }
+        #pragma omp for schedule(dynamic, 1)
+        for (int o = 0; o < 7; ++o) {
+            if (!local_ok || !active_orbit[o]) continue;
+            double dx = (double)BASE_DX[o];
+            double dy = (double)BASE_DY[o];
+            double d_len = h * hypot(dx, dy);
+            double phi0 = atan2(dy, dx);
+            hankel_hn_scaled(L, kr * d_len, ki * d_len, 1.0, hr, hi, work);
 
-                memset(that_r, 0, (size_t)P * sizeof(double));
-                memset(that_i, 0, (size_t)P * sizeof(double));
-                that_r[0] = hr[0];
-                that_i[0] = hi[0];
+            memset(that_r, 0, (size_t)P * sizeof(double));
+            memset(that_i, 0, (size_t)P * sizeof(double));
+            that_r[0] = hr[0];
+            that_i[0] = hi[0];
 
-                double c1 = cos(phi0), s1 = sin(phi0);
-                double cq = 1.0, sq = 0.0;
-                for (int q = 1; q <= L; ++q) {
-                    if ((q & 255) == 0) {
-                        double ang = (double)q * phi0;
-                        cq = cos(ang);
-                        sq = sin(ang);
-                    } else {
-                        double ncq = cq * c1 - sq * s1;
-                        double nsq = cq * s1 + sq * c1;
-                        cq = ncq;
-                        sq = nsq;
-                    }
-                    double hqr = hr[q], hqi = hi[q];
-                    double wr, wi;
-                    int rot = q & 3;
-                    if (rot == 0)      { wr =  hqr; wi =  hqi; }
-                    else if (rot == 1) { wr = -hqi; wi =  hqr; }
-                    else if (rot == 2) { wr = -hqr; wi = -hqi; }
-                    else               { wr =  hqi; wi = -hqr; }
-                    /* +q: w * exp(-i*q*phi0) */
-                    that_r[q] = wr * cq + wi * sq;
-                    that_i[q] = wi * cq - wr * sq;
-                    /* -q: i^(-q)*(-1)^q*H_q = i^q*H_q = w, times exp(+i*q*phi0) */
-                    that_r[P - q] = wr * cq - wi * sq;
-                    that_i[P - q] = wi * cq + wr * sq;
+            double c1 = cos(phi0), s1 = sin(phi0);
+            double cq = 1.0, sq = 0.0;
+            for (int q = 1; q <= L; ++q) {
+                if ((q & 255) == 0) {
+                    double ang = (double)q * phi0;
+                    cq = cos(ang);
+                    sq = sin(ang);
+                } else {
+                    double ncq = cq * c1 - sq * s1;
+                    double nsq = cq * s1 + sq * c1;
+                    cq = ncq;
+                    sq = nsq;
                 }
-                fft_stockham_exec(
-                    &plan, that_r, that_i,
-                    T7_r + (size_t)o * (size_t)P,
-                    T7_i + (size_t)o * (size_t)P,
-                    +1, buf_r, buf_i
-                );
+                double hqr = hr[q], hqi = hi[q];
+                double wr, wi;
+                int rot = q & 3;
+                if (rot == 0)      { wr =  hqr; wi =  hqi; }
+                else if (rot == 1) { wr = -hqi; wi =  hqr; }
+                else if (rot == 2) { wr = -hqr; wi = -hqi; }
+                else               { wr =  hqi; wi = -hqr; }
+                /* +q: w * exp(-i*q*phi0) */
+                that_r[q] = wr * cq + wi * sq;
+                that_i[q] = wi * cq - wr * sq;
+                /* -q: i^(-q)*(-1)^q*H_q = i^q*H_q = w, times exp(+i*q*phi0) */
+                that_r[P - q] = wr * cq - wi * sq;
+                that_i[P - q] = wi * cq + wr * sq;
             }
+            fft_stockham_exec(
+                &plan, that_r, that_i,
+                T7_r + (size_t)o * (size_t)P,
+                T7_i + (size_t)o * (size_t)P,
+                +1, buf_r, buf_i
+            );
         }
         free(hr); free(hi); free(work);
         free(that_r); free(that_i); free(buf_r); free(buf_i);
@@ -3856,7 +3876,8 @@ def _select_multipole_order(k: complex, h: float, tol: float) -> int:
             + im_in
         )
 
-    lo_d = max(4, math.ceil(x_in))
+    min_p = max(4, math.ceil(x_in))
+    lo_d = min_p
     if _debye_log_err(lo_d) < log_target:
         p_deb = lo_d
     else:
@@ -3874,25 +3895,26 @@ def _select_multipole_order(k: complex, h: float, tol: float) -> int:
                 lo_d = mid
         p_deb = hi_d
 
-    # Refine tightly using scaled hankel1e/jve + Debye fallback (no upper cap)
-    lo = max(4, p_deb - max(8, math.ceil(1.5 * (x_in ** (1.0 / 3.0)) + 4.0)))
+    # Refine tightly using scaled hankel1e/jve + Debye fallback (no upper cap,
+    # while retaining the oscillatory bandwidth floor min_p = ceil(|z_in|)).
+    lo = max(min_p, p_deb - max(8, math.ceil(1.5 * (x_in ** (1.0 / 3.0)) + 4.0)))
     hi = p_deb + max(8, math.ceil(1.5 * (x_in ** (1.0 / 3.0)) + 4.0))
-    while lo > 4 and _log_truncation_ratio(lo, z_out, z_in) < log_target:
+    while lo > min_p and _log_truncation_ratio(lo, z_out, z_in) < log_target:
         hi = lo
-        lo = max(4, lo - max(8, (hi - lo) * 2))
+        lo = max(min_p, lo - max(8, (hi - lo) * 2))
     while _log_truncation_ratio(hi, z_out, z_in) >= log_target:
         lo = hi
         hi = hi + max(16, math.ceil(2.0 * (x_in ** (1.0 / 3.0)) + 16.0))
 
     if _log_truncation_ratio(lo, z_out, z_in) < log_target:
-        return max(4, lo)
+        return max(min_p, lo)
     while hi - lo > 1:
         mid = (lo + hi) // 2
         if _log_truncation_ratio(mid, z_out, z_in) < log_target:
             hi = mid
         else:
             lo = mid
-    return max(4, hi)
+    return max(min_p, hi)
 
 
 def _select_rokhlin_params(
@@ -3937,10 +3959,11 @@ def _select_rokhlin_params(
                 lo = mid
         l_rok = hi
 
-    # Check FP64 cancellation safety in log space (overflow-free at all k*h)
+    # Check FP64 cancellation safety in log space (overflow- and underflow-free)
     log_h_ratio = max(0.0, _log_abs_hankel1_ratio(l_rok, z_d))
     log_amp_ratio = log_h_ratio + math.sqrt(2.0) * max(k.imag, 0.0) * h
-    if crossover_kh is None and log_amp_ratio > math.log(tol * 0.12 / 5e-16):
+    log_thresh = math.log(tol) + math.log(0.12) - math.log(5e-16)
+    if crossover_kh is None and log_amp_ratio > log_thresh:
         return False, 0, 0
 
     # Zero-aliasing signature grid size (multiple of 4 for D4 symmetry): P > L + 2*p

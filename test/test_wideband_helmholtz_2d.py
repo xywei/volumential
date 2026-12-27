@@ -392,6 +392,15 @@ def test_overflow_free_extreme_k_order_and_rokhlin_selectors() -> None:
     )
     assert is_high_c and p_c > 17000 and l_c >= p_c and ps_c % 4 == 0
 
+    # Loose tol must retain the oscillatory bandwidth floor ceil(|z_in|), and
+    # subnormal-adjacent tol must not raise ValueError in log cancellation guard.
+    p_loose = wh._select_multipole_order(complex(100000.0, 0.0), h_level2, 0.6)
+    assert p_loose >= int(np.ceil(0.5 * np.sqrt(2.0) * 100000.0 * h_level2))
+    is_high_tiny, _, _ = wh._select_rokhlin_params(
+        complex(10.0, 0.0), 0.25, 1e-323, 30, None
+    )
+    assert not is_high_tiny
+
 
 def test_extreme_high_frequency_kd_30k_and_100k() -> None:
     """Verify extreme high-frequency FMM accuracy at kD = 30,000 and 100,000."""
