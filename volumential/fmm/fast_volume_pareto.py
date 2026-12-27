@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import itertools
 import math
 import os
 import shutil
@@ -55,13 +56,8 @@ from typing import Any, Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-from scipy.special import erf, gammainc
+from scipy.special import erf, erfc, erfcinv, erfcx, gammainc
 
-from volumential.dmk.kernels import (
-    LaplaceDMKKernel,
-    YukawaDMKKernel,
-)
-from volumential.dmk.splitting import DMKPlanSpec, select_dmk_parameters
 from volumential.fmm.list1_sog_table import (
     SOGFlopReport,
     SOGKernelExpansion,
@@ -1210,19 +1206,19 @@ int pareto_sog_list1_apply_f64(
 
     /* 2. Coupled 3-stage separable sweep */
     if (use_mode_parallel) {
-        int n_thr = 1;
+        int n_threads = 1;
 #ifdef _OPENMP
-        n_thr = omp_get_max_threads();
-        if (n_thr > n_coupled)
-            n_thr = n_coupled;
+        n_threads = omp_get_max_threads();
+        if (n_threads > n_coupled)
+            n_threads = n_coupled;
 #endif
         const size_t s0_tot = (size_t)n_s0 * n_q;
         double *out_priv_all =
-            (double *)calloc((size_t)n_thr * s0_tot, sizeof(double));
+            (double *)calloc((size_t)n_threads * s0_tot, sizeof(double));
         if (!out_priv_all)
             return -2;
 
-#pragma omp parallel num_threads(n_thr)
+#pragma omp parallel num_threads(n_threads)
         {
             int tid = 0;
 #ifdef _OPENMP
@@ -1302,7 +1298,7 @@ int pareto_sog_list1_apply_f64(
 #pragma omp parallel for schedule(static) if (s0_tot >= 4096)
             for (size_t i = 0; i < s0_tot; ++i) {
                 double s = 0.0;
-                for (int t = 0; t < n_thr; ++t)
+                for (int t = 0; t < n_threads; ++t)
                     s += out_priv_all[(size_t)t * s0_tot + i];
                 out_s0[i] += s;
             }
@@ -1749,52 +1745,54 @@ void pareto_smooth_p2p_f64(
 
 /* Contract single 3D tensor A[nx, ny, nz] -> B[mx, my, mz] via (Mx, My, Mz):
  * B = (Mx x My x Mz) A, with optional add (if_add) and scalar scale. */
-static void tensor3d_one_f64(int nin, int nout, const double *restrict Mx,
+static void tensor3d_one_f64(int n_in, int n_out, const double *restrict Mx,
                              const double *restrict My, const double *restrict Mz,
                              double scale, int if_add, const double *restrict fin,
                              double *restrict fout, double *restrict tmp1,
                              double *restrict tmp2) {
-    const int nin2 = nin * nin;
-    const int nout_nin = nout * nin;
-    const int nout2 = nout * nout;
-    /* Axis X: fin[sx, sy*nin+sz] -> tmp1[tx, sy*nin+sz] (nout, nin^2) */
-    gemm_rm_f64(nout, nin2, nin, 1.0, Mx, nin, fin, nin2, 0.0, tmp1, nin2);
-    /* Transpose tmp1[tx, sy, sz] -> tmp2[sy, sz, tx] (nin, nin*nout) */
-    for (int tx = 0; tx < nout; ++tx) {
-        const double *s = tmp1 + (size_t)tx * (size_t)nin2;
-        for (int p = 0; p < nin2; ++p) {
-            tmp2[(size_t)p * (size_t)nout + (size_t)tx] = s[p];
+    const int n_in_sq = n_in * n_in;
+    const int n_out_in = n_out * n_in;
+    const int n_out_sq = n_out * n_out;
+    /* Axis X: fin[sx, sy*n_in+sz] -> tmp1[tx, sy*n_in+sz] (n_out, n_in^2) */
+    gemm_rm_f64(n_out, n_in_sq, n_in, 1.0, Mx, n_in, fin, n_in_sq, 0.0, tmp1,
+                n_in_sq);
+    /* Transpose tmp1[tx, sy, sz] -> tmp2[sy, sz, tx] (n_in, n_in*n_out) */
+    for (int tx = 0; tx < n_out; ++tx) {
+        const double *s = tmp1 + (size_t)tx * (size_t)n_in_sq;
+        for (int p = 0; p < n_in_sq; ++p) {
+            tmp2[(size_t)p * (size_t)n_out + (size_t)tx] = s[p];
         }
     }
-    /* Axis Y: tmp2[sy, sz*nout+tx] -> tmp1[ty, sz*nout+tx] (nout, nin*nout) */
-    gemm_rm_f64(nout, nout_nin, nin, 1.0, My, nin, tmp2, nout_nin, 0.0, tmp1,
-                nout_nin);
-    /* Transpose tmp1[ty, sz, tx] -> tmp2[sz, tx, ty] (nin, nout^2) */
-    for (int ty = 0; ty < nout; ++ty) {
-        const double *s = tmp1 + (size_t)ty * (size_t)nout_nin;
-        for (int sz = 0; sz < nin; ++sz) {
-            const double *ss = s + (size_t)sz * (size_t)nout;
-            double *d = tmp2 + (size_t)sz * (size_t)nout2 + (size_t)ty;
-            for (int tx = 0; tx < nout; ++tx) {
-                d[(size_t)tx * (size_t)nout] = ss[tx];
+    /* Axis Y: tmp2[sy, sz*n_out+tx] -> tmp1[ty, sz*n_out+tx] (n_out, n_in*n_out) */
+    gemm_rm_f64(n_out, n_out_in, n_in, 1.0, My, n_in, tmp2, n_out_in, 0.0, tmp1,
+                n_out_in);
+    /* Transpose tmp1[ty, sz, tx] -> tmp2[sz, tx, ty] (n_in, n_out^2) */
+    for (int ty = 0; ty < n_out; ++ty) {
+        const double *s = tmp1 + (size_t)ty * (size_t)n_out_in;
+        for (int sz = 0; sz < n_in; ++sz) {
+            const double *ss = s + (size_t)sz * (size_t)n_out;
+            double *d = tmp2 + (size_t)sz * (size_t)n_out_sq + (size_t)ty;
+            for (int tx = 0; tx < n_out; ++tx) {
+                d[(size_t)tx * (size_t)n_out] = ss[tx];
             }
         }
     }
-    /* Axis Z: tmp2[sz, tx*nout+ty] -> tmp1[tz, tx*nout+ty] (nout, nout^2) */
-    gemm_rm_f64(nout, nout2, nin, scale, Mz, nin, tmp2, nout2, 0.0, tmp1, nout2);
+    /* Axis Z: tmp2[sz, tx*n_out+ty] -> tmp1[tz, tx*n_out+ty] (n_out, n_out^2) */
+    gemm_rm_f64(n_out, n_out_sq, n_in, scale, Mz, n_in, tmp2, n_out_sq, 0.0, tmp1,
+                n_out_sq);
     /* Transpose tmp1[tz, tx, ty] -> fout[tx, ty, tz] */
     if (if_add) {
-        for (int tz = 0; tz < nout; ++tz) {
-            const double *s = tmp1 + (size_t)tz * (size_t)nout2;
-            for (int p = 0; p < nout2; ++p) {
-                fout[(size_t)p * (size_t)nout + (size_t)tz] += s[p];
+        for (int tz = 0; tz < n_out; ++tz) {
+            const double *s = tmp1 + (size_t)tz * (size_t)n_out_sq;
+            for (int p = 0; p < n_out_sq; ++p) {
+                fout[(size_t)p * (size_t)n_out + (size_t)tz] += s[p];
             }
         }
     } else {
-        for (int tz = 0; tz < nout; ++tz) {
-            const double *s = tmp1 + (size_t)tz * (size_t)nout2;
-            for (int p = 0; p < nout2; ++p) {
-                fout[(size_t)p * (size_t)nout + (size_t)tz] = s[p];
+        for (int tz = 0; tz < n_out; ++tz) {
+            const double *s = tmp1 + (size_t)tz * (size_t)n_out_sq;
+            for (int p = 0; p < n_out_sq; ++p) {
+                fout[(size_t)p * (size_t)n_out + (size_t)tz] = s[p];
             }
         }
     }
@@ -5056,11 +5054,11 @@ class VolumeOctree3D:
             leaf_only_by_lev[lv].add((ix, iy, iz))
             all_by_lev[lv].add((ix, iy, iz))
             cx, cy, cz = ix, iy, iz
-            for anc_lv in range(lv - 1, -1, -1):
+            for ancestor_lv in range(lv - 1, -1, -1):
                 cx >>= 1
                 cy >>= 1
                 cz >>= 1
-                all_by_lev[anc_lv].add((cx, cy, cz))
+                all_by_lev[ancestor_lv].add((cx, cy, cz))
 
         # Sort each level lexicographically for deterministic ordering
         levels_list: list[int] = []
@@ -6952,6 +6950,383 @@ class FastSOGVolumeFMM:
 # 7. FastNativeBoxDMK (Compiled C99+OpenMP+AVX2+FMA 3D Box-DMK, Zero List-3/4)
 # ---------------------------------------------------------------------------
 
+_SQRT2: float = math.sqrt(2.0)
+_INV_PI: float = 1.0 / math.pi
+_INV_8PI: float = 1.0 / (8.0 * math.pi)
+_INV_2PI_32: float = 1.0 / ((2.0 * math.pi) ** 1.5)
+_DMK_GL32_X, _DMK_GL32_W = leggauss(32)
+_DMK_CHEB_DEG: int = 24
+_DMK_CHEB_THETA = (2.0 * np.arange(_DMK_CHEB_DEG, dtype=np.float64) + 1.0) * (
+    math.pi / (2.0 * _DMK_CHEB_DEG)
+)
+_DMK_CHEB_X = np.cos(_DMK_CHEB_THETA)
+_DMK_CHEB_COS_MAT_T = np.ascontiguousarray(
+    np.cos(
+        np.arange(_DMK_CHEB_DEG, dtype=np.float64)[:, None]
+        * _DMK_CHEB_THETA[None, :]
+    ).T
+)
+
+
+@dataclass(frozen=True)
+class _ParetoDMKLevelSpec:
+    """Fourier plane-wave and Gaussian-scale specification for one 3D DMK level."""
+
+    level: int
+    box_extent: float
+    sigma_fine: float
+    sigma_coarse: float
+    n_pw: int
+    k_max: float
+    h_pw: float
+    k_1d: np.ndarray
+    w_1d: np.ndarray
+
+
+@dataclass(frozen=True)
+class _ParetoDMKPlanSpec:
+    """Complete multilevel 3D DMK kernel-splitting plan across tree levels."""
+
+    dim: int
+    root_extent: float
+    nlevels: int
+    eps: float
+    sigma_leaf: float
+    sigma_root: float
+    root_level: _ParetoDMKLevelSpec
+    diff_levels: tuple[_ParetoDMKLevelSpec, ...]
+
+
+def _pareto_root_window_params(
+    sigma_root: float, r_trunc: float
+) -> tuple[float, float, float]:
+    """Return ``(r_mid, s_win, r_support)`` for the smooth 3D root taper."""
+    beta_est = r_trunc / (math.sqrt(3.0) * sigma_root)
+    beta_win = min(max(beta_est + 0.5, 6.0), 9.0)
+    s_win = sigma_root
+    r_mid = r_trunc + beta_win * s_win
+    r_support = r_mid + beta_win * s_win
+    return r_mid, s_win, r_support
+
+
+def _pareto_smooth_even_window(
+    r: np.ndarray, r_mid: float, s_win: float
+) -> np.ndarray:
+    """Evaluate the cancellation-free even ``erfc`` taper window."""
+    inv = 1.0 / (_SQRT2 * s_win)
+    return 0.5 * (erfc((r - r_mid) * inv) - erfc((r + r_mid) * inv))
+
+
+def _pareto_make_trapezoidal_grid(
+    h_pw: float, k_target: float
+) -> tuple[int, float, np.ndarray, np.ndarray]:
+    """Construct a symmetric odd-length 1D trapezoidal Fourier grid."""
+    m = max(1, math.ceil(k_target / h_pw))
+    n_pw = 2 * m + 1
+    k_1d = np.arange(-m, m + 1, dtype=np.float64) * h_pw
+    w_1d = np.full(n_pw, h_pw, dtype=np.float64)
+    k_max = float(m * h_pw)
+    return n_pw, k_max, k_1d, w_1d
+
+
+def _pareto_select_dmk_plan(
+    root_extent: float, nlevels: int, eps: float
+) -> _ParetoDMKPlanSpec:
+    """Select 3D scalar DMK splitting scales and Fourier plane-wave grids."""
+    root_ext = float(root_extent)
+    if not math.isfinite(root_ext) or root_ext <= 0.0:
+        raise ValueError(
+            f"root_extent must be finite and positive, got {root_extent!r}"
+        )
+    eps_val = float(eps)
+    if not math.isfinite(eps_val) or not (0.0 < eps_val < 1.0):
+        raise ValueError(f"eps must satisfy 0 < eps < 1, got {eps!r}")
+
+    beta_x = _SQRT2 * float(erfcinv(0.2 * eps_val))
+    beta_k = max(beta_x, 2.0)
+    for _ in range(6):
+        arg = (2.0 / (3.0 * beta_k * beta_k)) / (0.1 * eps_val)
+        beta_k = math.sqrt(2.0 * math.log(max(arg, math.e)))
+
+    sigma_root = root_ext / beta_x
+    sigma_leaf = sigma_root / (2**nlevels)
+
+    r_trunc = math.sqrt(3.0) * root_ext
+    _, _, r_supp = _pareto_root_window_params(sigma_root, r_trunc)
+    h_root = (2.0 * math.pi) / (root_ext + r_supp)
+    n_pw_r, k_max_r, k_1d_r, w_1d_r = _pareto_make_trapezoidal_grid(
+        h_root, beta_k / sigma_root
+    )
+    root_level = _ParetoDMKLevelSpec(
+        level=-1,
+        box_extent=root_ext,
+        sigma_fine=sigma_root,
+        sigma_coarse=math.inf,
+        n_pw=n_pw_r,
+        k_max=k_max_r,
+        h_pw=h_root,
+        k_1d=k_1d_r,
+        w_1d=w_1d_r,
+    )
+
+    diff_list: list[_ParetoDMKLevelSpec] = []
+    for lev in range(nlevels):
+        b_lev = root_ext * (0.5**lev)
+        sigma_coarse = sigma_root * (0.5**lev)
+        sigma_fine = 0.5 * sigma_coarse
+        h_pw = (2.0 * math.pi) / (3.0 * b_lev)
+        n_pw, k_max, k_1d, w_1d = _pareto_make_trapezoidal_grid(
+            h_pw, beta_k / sigma_fine
+        )
+        diff_list.append(
+            _ParetoDMKLevelSpec(
+                level=lev,
+                box_extent=b_lev,
+                sigma_fine=sigma_fine,
+                sigma_coarse=sigma_coarse,
+                n_pw=n_pw,
+                k_max=k_max,
+                h_pw=h_pw,
+                k_1d=k_1d,
+                w_1d=w_1d,
+            )
+        )
+
+    return _ParetoDMKPlanSpec(
+        dim=3,
+        root_extent=root_ext,
+        nlevels=nlevels,
+        eps=eps_val,
+        sigma_leaf=sigma_leaf,
+        sigma_root=sigma_root,
+        root_level=root_level,
+        diff_levels=tuple(diff_list),
+    )
+
+
+def _pareto_laplace_diff_symbol(
+    k2: np.ndarray, sigma_fine: float, sigma_coarse: float
+) -> np.ndarray:
+    """Evaluate ``(exp(-sf^2 k^2 / 2) - exp(-sc^2 k^2 / 2)) / k^2`` stably."""
+    ds2 = 0.5 * (sigma_coarse * sigma_coarse - sigma_fine * sigma_fine)
+    u = ds2 * k2
+    small = u < 1e-5
+    u_safe = np.where(small, 1.0, u)
+    ratio = np.where(
+        small,
+        1.0 - u * (0.5 - u * ((1.0 / 6.0) - u / 24.0)),
+        -np.expm1(-u) / u_safe,
+    )
+    return ds2 * np.exp(-0.5 * sigma_fine * sigma_fine * k2) * ratio
+
+
+def _pareto_laplace_smooth_radial_3d(r: np.ndarray, sigma: float) -> np.ndarray:
+    """Evaluate 3D smooth Laplace kernel ``W_sigma(r)`` stably down to ``r = 0``."""
+    xi = r / (_SQRT2 * sigma)
+    small = xi < 1e-4
+    r_safe = np.where(small, 1.0, r)
+    xi2 = xi * xi
+    return np.where(
+        small,
+        (_INV_2PI_32 / sigma) * (1.0 - xi2 * ((1.0 / 3.0) - xi2 / 10.0)),
+        erf(xi) * (_INV_4PI / r_safe),
+    )
+
+
+def _pareto_yukawa_smooth_radial_3d(
+    lam: float, r: np.ndarray, sigma: float
+) -> np.ndarray:
+    """Evaluate 3D smooth Yukawa kernel ``W_sigma(r)`` stably down to ``r = 0``."""
+    x = r / (_SQRT2 * sigma)
+    c = lam * sigma / _SQRT2
+    small = x < 1e-2
+    ec2 = math.exp(-c * c)
+    two_inv_sqrt_pi = 2.0 / math.sqrt(math.pi)
+    fp0 = ec2 * (two_inv_sqrt_pi - 2.0 * c * float(erfcx(c)))
+    f3 = 4.0 * c * c * fp0 - 2.0 * two_inv_sqrt_pi * ec2
+    f5 = 4.0 * c * c * f3 + 12.0 * two_inv_sqrt_pi * ec2
+    x2 = x * x
+    w_small = (_INV_4PI / (_SQRT2 * sigma)) * (
+        fp0 + x2 * (f3 / 6.0 + x2 * (f5 / 120.0))
+    )
+    r_safe = np.where(small, 1.0, r)
+    x_safe = np.where(small, 1.0, x)
+    gauss_fac = np.exp(-(x_safe * x_safe + c * c))
+    v_minus = c - x_safe
+    pos = v_minus >= 0.0
+    t_minus = np.where(
+        pos,
+        gauss_fac * erfcx(np.where(pos, v_minus, 0.0)),
+        np.exp(-lam * r_safe) * erfc(np.where(pos, 0.0, v_minus)),
+    )
+    t_plus = gauss_fac * erfcx(c + x_safe)
+    return np.where(small, w_small, (_INV_8PI / r_safe) * (t_minus - t_plus))
+
+
+def _pareto_composite_gl_nodes(
+    breakpoints: list[float], k_max: float, sigma_scale: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build composite 32-point Gauss--Legendre radial quadrature nodes/weights."""
+    pts_sorted = sorted(set(breakpoints))
+    all_r: list[np.ndarray] = []
+    all_w: list[np.ndarray] = []
+    for a, b in itertools.pairwise(pts_sorted):
+        length = b - a
+        if length <= 0.0:
+            continue
+        n_osc = max(1, math.ceil(length * max(k_max, 1.0) / 20.0))
+        n_scl = max(1, math.ceil(length / max(6.0 * sigma_scale, 1e-12)))
+        n_sub = max(n_osc, min(n_scl, 64))
+        edges = np.linspace(a, b, n_sub + 1)
+        left, right = edges[:-1, None], edges[1:, None]
+        mid = 0.5 * (right + left)
+        half = 0.5 * (right - left)
+        all_r.append((half * _DMK_GL32_X[None, :] + mid).ravel())
+        all_w.append((half * _DMK_GL32_W[None, :]).ravel())
+    return np.concatenate(all_r), np.concatenate(all_w)
+
+
+def _pareto_chunked_sinc_transform(
+    k_arr: np.ndarray, r_nodes: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Evaluate 3D isotropic radial FT ``sinc(k * r / pi) @ weights`` in chunks."""
+    out = np.empty(k_arr.size, dtype=weights.dtype)
+    for start in range(0, k_arr.size, 1024):
+        kc = k_arr[start : start + 1024, None] * r_nodes[None, :]
+        out[start : start + 1024] = np.sinc(kc * _INV_PI) @ weights
+    return out
+
+
+def _pareto_eval_cheb_table(
+    k_flat: np.ndarray, k_hi: float, edges: np.ndarray, coeffs: np.ndarray
+) -> np.ndarray:
+    """Evaluate a piecewise degree-24 Chebyshev table on ``k_flat`` via Clenshaw."""
+    n_panels = coeffs.shape[0]
+    dk = k_hi / n_panels
+    p_idx = np.clip((k_flat / dk).astype(np.int64), 0, n_panels - 1)
+    u = 2.0 * (k_flat - edges[p_idx]) / dk - 1.0
+    two_u = 2.0 * u
+    b1 = np.zeros(k_flat.size, dtype=coeffs.dtype)
+    b2 = np.zeros(k_flat.size, dtype=coeffs.dtype)
+    for idx in range(_DMK_CHEB_DEG - 1, 0, -1):
+        b0 = coeffs[p_idx, idx] + two_u * b1 - b2
+        b2 = b1
+        b1 = b0
+    return coeffs[p_idx, 0] + u * b1 - b2
+
+
+def _pareto_root_k_bucket(k_hi: float, r_supp: float) -> tuple[int, float]:
+    """Return quantized panel count and upper bound ``k_hi_cap`` for caching."""
+    n_min = max(1, math.ceil(max(k_hi, 0.0) * r_supp / 6.0))
+    if n_min <= 16:
+        n_panels = 1 << (n_min - 1).bit_length()
+    else:
+        step = 1 << max(2, (n_min - 1).bit_length() - 2)
+        n_panels = ((n_min + step - 1) // step) * step
+    return n_panels, (6.0 * n_panels) / r_supp
+
+
+@lru_cache(maxsize=128)
+def _cached_pareto_root_radial_quad(
+    kernel: ParetoKernelKind, kappa: float, sig: float, rt: float, n_panels: int
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Build and cache 3D radial nodes and weighted integrand for the root kernel."""
+    r_mid, s_win, r_supp = _pareto_root_window_params(sig, rt)
+    k_hi_cap = (6.0 * n_panels) / r_supp
+    breaks = [0.0, min(6.0 * sig, rt), rt, r_mid, r_supp]
+    r_nodes, w_nodes = _pareto_composite_gl_nodes(breaks, k_hi_cap, sig)
+    eta = _pareto_smooth_even_window(r_nodes, r_mid, s_win)
+    if kernel == "laplace":
+        vals = _pareto_laplace_smooth_radial_3d(r_nodes, sig) * eta
+    else:
+        vals = _pareto_yukawa_smooth_radial_3d(kappa, r_nodes, sig) * eta
+    weighted = (4.0 * math.pi) * w_nodes * (r_nodes * r_nodes) * vals
+    return k_hi_cap, r_nodes, weighted
+
+
+@lru_cache(maxsize=128)
+def _cached_pareto_root_cheb_table(
+    kernel: ParetoKernelKind, kappa: float, sig: float, rt: float, n_panels: int
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Build and cache piecewise-Chebyshev 3D radial FT table for the root kernel."""
+    k_hi_cap, r_nodes, weighted = _cached_pareto_root_radial_quad(
+        kernel, kappa, sig, rt, n_panels
+    )
+    edges = np.linspace(0.0, k_hi_cap, n_panels + 1)
+    a, b = edges[:-1, None], edges[1:, None]
+    k_nodes = 0.5 * (b - a) * _DMK_CHEB_X[None, :] + 0.5 * (b + a)
+    f_flat = _pareto_chunked_sinc_transform(k_nodes.ravel(), r_nodes, weighted)
+    f_vals = f_flat.reshape(n_panels, _DMK_CHEB_DEG)
+    coeffs = (2.0 / _DMK_CHEB_DEG) * (f_vals @ _DMK_CHEB_COS_MAT_T)
+    coeffs[:, 0] *= 0.5
+    return k_hi_cap, edges, coeffs
+
+
+@lru_cache(maxsize=256)
+def _cached_pareto_root_radial_direct(
+    kernel: ParetoKernelKind,
+    kappa: float,
+    sig: float,
+    rt: float,
+    n_panels: int,
+    u_k_bytes: bytes,
+) -> np.ndarray:
+    """Directly evaluate and cache 3D radial root FT on unique ``|k|`` nodes."""
+    _, r_nodes, weighted = _cached_pareto_root_radial_quad(
+        kernel, kappa, sig, rt, n_panels
+    )
+    u_k = np.frombuffer(u_k_bytes, dtype=np.float64)
+    return _pareto_chunked_sinc_transform(u_k, r_nodes, weighted)
+
+
+def _eval_pareto_root_fourier_3d(
+    kernel: ParetoKernelKind,
+    kappa: float,
+    k_grid: tuple[np.ndarray, np.ndarray, np.ndarray],
+    sigma_root: float,
+    r_trunc: float,
+) -> np.ndarray:
+    """Evaluate smoothly truncated 3D Laplace/Yukawa root Fourier symbol."""
+    kx, ky, kz = k_grid
+    kmag = np.sqrt(kx * kx + ky * ky + kz * kz)
+    k_flat = kmag.ravel()
+    if k_flat.size == 0:
+        return np.empty(kmag.shape, dtype=np.float64)
+    u_k, inv = np.unique(k_flat, return_inverse=True)
+    _, _, r_supp = _pareto_root_window_params(sigma_root, r_trunc)
+    n_panels, _ = _pareto_root_k_bucket(float(u_k[-1]), r_supp)
+    if u_k.size <= min(384, n_panels * _DMK_CHEB_DEG):
+        vals = _cached_pareto_root_radial_direct(
+            kernel,
+            kappa,
+            sigma_root,
+            r_trunc,
+            n_panels,
+            np.ascontiguousarray(u_k, dtype=np.float64).tobytes(),
+        )
+        return vals[inv].reshape(kmag.shape)
+    k_hi_cap, edges, coeffs = _cached_pareto_root_cheb_table(
+        kernel, kappa, sigma_root, r_trunc, n_panels
+    )
+    return _pareto_eval_cheb_table(u_k, k_hi_cap, edges, coeffs)[inv].reshape(
+        kmag.shape
+    )
+
+
+def _eval_pareto_diff_fourier_3d(
+    kernel: ParetoKernelKind,
+    kappa: float,
+    k_grid: tuple[np.ndarray, np.ndarray, np.ndarray],
+    sigma_fine: float,
+    sigma_coarse: float,
+) -> np.ndarray:
+    """Evaluate 3D Laplace/Yukawa DMK difference Fourier symbol."""
+    kx, ky, kz = k_grid
+    k2 = kx * kx + ky * ky + kz * kz
+    if kernel == "yukawa":
+        k2 = k2 + kappa * kappa
+    return _pareto_laplace_diff_symbol(k2, sigma_fine, sigma_coarse)
+
 
 @lru_cache(maxsize=64)
 def _cached_unit_laplace_p2m_l2p(
@@ -7136,18 +7511,19 @@ class FastNativeBoxDMK:
 
         # Build DMK multilevel splitting schedule
         # Difference levels run 0 .. tree.max_level - 1 (n_diff = tree.max_level).
-        # select_dmk_parameters applies a ~10x conservative safety margin internally;
-        # Calibrating eps_split = min(0.05, 8.0 * tol) keeps >= 5x margin
+        # _pareto_select_dmk_plan applies a ~10x conservative safety margin;
+        # calibrating eps_split = min(0.05, 10.0 * tol) keeps >= 5x margin
         # while trimming proxy_order and n_pw to the true Pareto frontier.
+        if self.kernel == "yukawa" and (
+            not math.isfinite(self.kappa) or self.kappa <= 0.0
+        ):
+            raise ValueError(
+                f"Yukawa kernel requires finite kappa > 0, got {kappa!r}"
+            )
         n_diff = max(0, tree.max_level)
-        self._dmk_kernel: Any = (
-            LaplaceDMKKernel(3)
-            if self.kernel == "laplace"
-            else YukawaDMKKernel(3, lam=self.kappa)
-        )
         eps_split = min(0.05, 10.0 * self.tol)
-        self.plan: DMKPlanSpec = select_dmk_parameters(
-            3, self._dmk_kernel, tree.root_extent, n_diff, eps=eps_split
+        self.plan: _ParetoDMKPlanSpec = _pareto_select_dmk_plan(
+            tree.root_extent, n_diff, eps=eps_split
         )
 
         # Select minimal even kernel-weighted proxy order P (14..50 for 1e-3..1e-10)
@@ -7417,15 +7793,15 @@ class FastNativeBoxDMK:
         if is_root:
             r_trunc = math.sqrt(3.0) * self.tree.root_extent
             hat = np.asarray(
-                self._dmk_kernel.eval_root_fourier(
-                    (kx, ky, kz), sigma_fine, r_trunc
+                _eval_pareto_root_fourier_3d(
+                    self.kernel, self.kappa, (kx, ky, kz), sigma_fine, r_trunc
                 ),
                 dtype=np.float64,
             )
         else:
             hat = np.asarray(
-                self._dmk_kernel.eval_diff_fourier(
-                    (kx, ky, kz), sigma_fine, sigma_coarse
+                _eval_pareto_diff_fourier_3d(
+                    self.kernel, self.kappa, (kx, ky, kz), sigma_fine, sigma_coarse
                 ),
                 dtype=np.float64,
             )

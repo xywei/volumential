@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+import volumential
 from volumential.fmm.fast_volume_pareto import (
     FastNativeBoxDMK,
     FastSOGList1Engine,
@@ -20,6 +23,24 @@ from volumential.fmm.fast_volume_pareto import (
     pareto_native_c_available,
     select_pareto_volume_config,
 )
+
+
+def _run_isolated_python(script: str, label: str) -> None:
+    """Execute *script* in a fresh child process for true ``VmHWM`` isolation."""
+    pkg_parent = str(Path(volumential.__file__).resolve().parent.parent)
+    preamble = f"import sys; sys.path.insert(0, {pkg_parent!r})\n"
+    env = os.environ.copy()
+    env.setdefault("OMP_NUM_THREADS", "4")
+    res = subprocess.run(
+        [sys.executable, "-c", preamble + script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 0, (
+        f"{label}: stdout={res.stdout}\nstderr={res.stderr}"
+    )
 
 
 def _exact_yukawa_gaussian(
@@ -137,17 +158,30 @@ def test_sparse_sweep_topology_matches_uniform_and_subset() -> None:
 )
 def test_fast_native_box_dmk_uniform_p1(quad_order: int, tol: float) -> None:
     """Verify FastNativeBoxDMK hits tol=1e-6..1e-10 on uniform P1 (< 500 MB RSS)."""
-    tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
-    pts, _ = tree.leaf_points_and_weights(quad_order)
-    f, u_ex = eval_gaussian_laplace_potential_3d(
-        pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+    script = f"""
+import numpy as np
+from volumential.fmm.fast_volume_pareto import (
+    FastNativeBoxDMK, VolumeOctree3D, eval_gaussian_laplace_potential_3d,
+)
+tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
+pts, _ = tree.leaf_points_and_weights({quad_order})
+f, u_ex = eval_gaussian_laplace_potential_3d(
+    pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+)
+solver = FastNativeBoxDMK(
+    tree, quad_order={quad_order}, kernel="laplace", tol={tol!r}
+)
+u = solver.solve(f)
+rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+assert rel <= {tol!r}, f"rel={{rel}} > tol={tol!r}"
+assert solver.last_timing is not None
+assert solver.last_timing.peak_rss_mb < 500.0, (
+    f"peak_rss_mb={{solver.last_timing.peak_rss_mb}}"
+)
+"""
+    _run_isolated_python(
+        script, f"FastNativeBoxDMK uniform_p1 q={quad_order} tol={tol}"
     )
-    solver = FastNativeBoxDMK(tree, quad_order=quad_order, kernel="laplace", tol=tol)
-    u = solver.solve(f)
-    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
-    assert rel <= tol
-    assert solver.last_timing is not None
-    assert solver.last_timing.peak_rss_mb < 500.0
 
 
 def test_fast_native_box_dmk_c_vs_numpy_and_yukawa() -> None:
@@ -187,32 +221,44 @@ def test_fast_native_box_dmk_c_vs_numpy_and_yukawa() -> None:
 def test_fast_native_box_dmk_adaptive_2to1(quad_order: int, tol: float) -> None:
     """Verify FastNativeBoxDMK on 2:1 adaptive multi-level octree up to tol=1e-10."""
     # 2:1 adaptive tree: L=2 everywhere except octant (1,1,1) refined to L=3
-    lvs = [3] * 8 + [2] * 63
-    coords = [
-        (2 + ox, 2 + oy, 2 + oz) for ox in (0, 1) for oy in (0, 1) for oz in (0, 1)
-    ] + [
-        (ix, iy, iz)
-        for ix in range(4)
-        for iy in range(4)
-        for iz in range(4)
-        if (ix, iy, iz) != (1, 1, 1)
-    ]
-    tree = VolumeOctree3D.from_leaves(
-        np.asarray(lvs, dtype=np.int32),
-        np.asarray(coords, dtype=np.int64),
-        domain=(-1.0, 1.0),
+    script = f"""
+import numpy as np
+from volumential.fmm.fast_volume_pareto import (
+    FastNativeBoxDMK, VolumeOctree3D, eval_gaussian_laplace_potential_3d,
+)
+lvs = [3] * 8 + [2] * 63
+coords = [
+    (2 + ox, 2 + oy, 2 + oz) for ox in (0, 1) for oy in (0, 1) for oz in (0, 1)
+] + [
+    (ix, iy, iz)
+    for ix in range(4)
+    for iy in range(4)
+    for iz in range(4)
+    if (ix, iy, iz) != (1, 1, 1)
+]
+tree = VolumeOctree3D.from_leaves(
+    np.asarray(lvs, dtype=np.int32),
+    np.asarray(coords, dtype=np.int64),
+    domain=(-1.0, 1.0),
+)
+pts, _ = tree.leaf_points_and_weights({quad_order})
+ctrs = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+als = np.array([24.0], dtype=np.float64)
+f, u_ex = eval_gaussian_laplace_potential_3d(pts, ctrs, als)
+solver = FastNativeBoxDMK(
+    tree, quad_order={quad_order}, kernel="laplace", tol={tol!r}
+)
+u = solver.solve(f)
+rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+assert rel <= {tol!r}, f"rel={{rel}} > tol={tol!r}"
+assert solver.last_timing is not None
+assert solver.last_timing.peak_rss_mb < 500.0, (
+    f"peak_rss_mb={{solver.last_timing.peak_rss_mb}}"
+)
+"""
+    _run_isolated_python(
+        script, f"FastNativeBoxDMK adaptive_2to1 q={quad_order} tol={tol}"
     )
-    pts, _ = tree.leaf_points_and_weights(quad_order)
-    # Full-amplitude Gaussian at the 2:1 L=2 / L=3 shared corner (0, 0, 0)
-    ctrs = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
-    als = np.array([24.0], dtype=np.float64)
-    f, u_ex = eval_gaussian_laplace_potential_3d(pts, ctrs, als)
-    solver = FastNativeBoxDMK(tree, quad_order=quad_order, kernel="laplace", tol=tol)
-    u = solver.solve(f)
-    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
-    assert rel <= tol
-    assert solver.last_timing is not None
-    assert solver.last_timing.peak_rss_mb < 500.0
 
 
 # ---------------------------------------------------------------------------
@@ -226,17 +272,30 @@ def test_fast_native_box_dmk_adaptive_2to1(quad_order: int, tol: float) -> None:
 )
 def test_fast_sog_volume_fmm_uniform_p1(quad_order: int, tol: float) -> None:
     """Verify FastSOGVolumeFMM hits tol=1e-6..1e-10 on uniform P1 (< 500 MB RSS)."""
-    tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
-    pts, _ = tree.leaf_points_and_weights(quad_order)
-    f, u_ex = eval_gaussian_laplace_potential_3d(
-        pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+    script = f"""
+import numpy as np
+from volumential.fmm.fast_volume_pareto import (
+    FastSOGVolumeFMM, VolumeOctree3D, eval_gaussian_laplace_potential_3d,
+)
+tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
+pts, _ = tree.leaf_points_and_weights({quad_order})
+f, u_ex = eval_gaussian_laplace_potential_3d(
+    pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+)
+solver = FastSOGVolumeFMM(
+    tree, quad_order={quad_order}, kernel="laplace", tol={tol!r}
+)
+u = solver.solve(f)
+rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+assert rel <= {tol!r}, f"rel={{rel}} > tol={tol!r}"
+assert solver.last_timing is not None
+assert solver.last_timing.peak_rss_mb < 500.0, (
+    f"peak_rss_mb={{solver.last_timing.peak_rss_mb}}"
+)
+"""
+    _run_isolated_python(
+        script, f"FastSOGVolumeFMM uniform_p1 q={quad_order} tol={tol}"
     )
-    solver = FastSOGVolumeFMM(tree, quad_order=quad_order, kernel="laplace", tol=tol)
-    u = solver.solve(f)
-    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
-    assert rel <= tol
-    assert solver.last_timing is not None
-    assert solver.last_timing.peak_rss_mb < 500.0
 
 
 @pytest.mark.parametrize(
@@ -288,15 +347,7 @@ print(f"{solver_cls} leaves={{tree.n_leaves}} err={{rel:.2e}} rss={{rss:.1f}}MB"
 assert rel <= 1.0e-10, f"err={{rel}}"
 assert rss < 500.0, f"rss={{rss}}"
 """
-        res = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert res.returncode == 0, (
-            f"{solver_cls}: stdout={res.stdout}\nstderr={res.stderr}"
-        )
+        _run_isolated_python(script, solver_cls)
 
 
 def test_fast_sog_volume_fmm_yukawa() -> None:

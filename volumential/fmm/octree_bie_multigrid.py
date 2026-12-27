@@ -7604,26 +7604,26 @@ class OctreeBIEMultigrid:
                         _lev: int = lev_c,
                         _nb: int = lv_c.n_boxes,
                         _rp: int = lv_c.r_pad,
-                        _ba: np.ndarray = b_act,
+                        _box_act: np.ndarray = b_act,
                         _ma: np.ndarray = m_act,
                     ) -> np.ndarray:
                         arr = np.zeros((_nb, _rp), dtype=np.float64)
-                        arr[_ba, _ma] = x_vec
+                        arr[_box_act, _ma] = x_vec
                         y_arr = obj.apply_level_operator(_lev, arr)
-                        return y_arr[_ba, _ma]
+                        return y_arr[_box_act, _ma]
 
                     def _apply_sc(
                         x_vec: np.ndarray,
                         _lev: int = lev_c,
                         _nb: int = lv_c.n_boxes,
                         _rp: int = lv_c.r_pad,
-                        _ba: np.ndarray = b_act,
+                        _box_act: np.ndarray = b_act,
                         _ma: np.ndarray = m_act,
                     ) -> np.ndarray:
                         arr = np.zeros((_nb, _rp), dtype=np.float64)
-                        arr[_ba, _ma] = x_vec
+                        arr[_box_act, _ma] = x_vec
                         y_arr = obj._apply_coarse_sym_unit(_lev, arr)
-                        return y_arr[_ba, _ma]
+                        return y_arr[_box_act, _ma]
 
                     obj._coarse_sym_omegas[lev_c] = _estimate_spd_smoother_omega(
                         n_act,
