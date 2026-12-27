@@ -199,7 +199,7 @@ class GridFold:
 
     @property
     def nbytes(self) -> int:
-        """Bytes of all arrays held: matrices, index arrays and work arrays."""
+        """Bytes of the matrices, index arrays and work arrays held now."""
         return retained_bytes(self)
 
     def apply(self, src_act: np.ndarray, cheb_raw: np.ndarray) -> np.ndarray:

@@ -460,7 +460,7 @@ class List1FoldPlan:
 
     @property
     def nbytes(self) -> int:
-        """Host bytes of all arrays held: matrices, index arrays, work arrays."""
+        """Host bytes of the matrices, index arrays and work arrays held now."""
         return retained_bytes(self)
 
     @property
