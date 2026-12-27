@@ -91,6 +91,7 @@ from volumential.fmm.near_field_selection import (
     NearFieldChoice,
     NearFieldMethod,
     NearFieldOption,
+    NearFieldUnsupportedError,
     select_near_field_method,
     validate_density_kind,
     validate_near_field,
@@ -3490,7 +3491,13 @@ def _resolve_uniform_near_field(
         folded = folds_uniform_grid(
             list1_fold, quad_order=quad_order, n_boxes=n_boxes
         )
-        choice = choose(_METHOD_OF_TABLE[mode, folded])
+        try:
+            choice = choose(_METHOD_OF_TABLE[mode, folded])
+        except NearFieldUnsupportedError:
+            if list1_fold != "auto" or not folded:
+                raise
+            # The fold was not asked for, and the memory limit rules it out.
+            choice = choose(_METHOD_OF_TABLE[mode, False])
         asked = [
             f"{name}={value!r}"
             for name, value in (

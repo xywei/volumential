@@ -151,6 +151,7 @@ def test_kernel_objects() -> None:
 
     assert family(sk.AxisTargetDerivative(0, sk.LaplaceKernel(3))) == "laplace"
     assert family(sk.ElasticityKernel(3, 0, 1)) == "navier"
+    assert family(sk.StokesletKernel(3, 0, 1)) == "stokes"
     # Unknown kernel objects are served by the full table.
     assert family(Foreign()) == "custom"
     for bad in ("nonsense", object()):
@@ -324,7 +325,7 @@ def test_uniform_solver_default_and_density() -> None:
 
 
 @needs_c
-def test_older_options_still_decide() -> None:
+def test_older_options_still_decide(monkeypatch) -> None:
     kw = {"level": 2, "quad_order": 6}
     for mode, fold, method in (
         ("exact_orbit", None, "folded_svd"),
@@ -340,6 +341,13 @@ def test_older_options_still_decide() -> None:
         FastNativeVolumeFMM(
             factoring_mode=mode, list1_fold=fold, near_field=method, **kw
         )
+    # A solver can be built again from its own configuration.
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    small = estimate_near_field_memory("pde", quad_order=6, n_boxes=64).total_bytes
+    solver = FastNativeVolumeFMM(near_field_max_bytes=small, **kw)
+    assert solver.near_field_choice.method == "pde"
+    again = FastNativeVolumeFMM(solver.config)
+    assert again.near_field_choice.method == "pde"
     for bad in (
         {"near_field": "sog", "factoring_mode": "exact_orbit"},
         {"near_field": "pde", "factoring_mode": "exact_orbit"},

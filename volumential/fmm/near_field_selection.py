@@ -55,7 +55,7 @@ NearFieldSolver = Literal["uniform", "wrangler"]
 #: What is known about the density, see the module documentation.
 DensityKind = Literal["resolved", "any"]
 
-#: How the kernels run: compiled C or OpenCL.
+#: Compiled C or OpenCL.
 NearFieldExecution = Literal["c", "opencl"]
 
 #: Number types of the near field.
@@ -73,9 +73,20 @@ _COMPRESSED_KERNELS: tuple[KernelFamily, ...] = (
 
 
 #: Kernel classes that the PDE-conforming engine takes as members of a family.
+#: The names of the vector kernels end in ``Kernel`` or ``ComponentKernel``,
+#: depending on the version of :mod:`sumpy`.
 _EXTRA_KERNEL_CLASSES: dict[str, KernelFamily] = {
-    "ElasticityKernel": "navier",
-    "BrinkmanletKernel": "stokes",
+    f"{name}{suffix}": family
+    for name, family in cast(
+        "dict[str, KernelFamily]",
+        {
+            "Elasticity": "navier",
+            "Brinkmanlet": "stokes",
+            "Stokeslet": "stokes",
+            "Stresslet": "stokes",
+        },
+    ).items()
+    for suffix in ("Kernel", "ComponentKernel")
 }
 
 
