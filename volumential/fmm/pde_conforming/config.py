@@ -123,6 +123,10 @@ class PDEConformingConfig:
         ``backend="loopty-c"``. It keeps the unfolded path with
         ``backend="opencl"``, where the fold is not timed on a GPU yet.
         ``False`` never folds.
+    :arg allow_fallback: Use the plain tables where the compressed near field
+        does not support the problem. ``False`` raises
+        :class:`~volumential.fmm.near_field_selection.NearFieldUnsupportedError`
+        instead.
     """
 
     enabled: bool = True
@@ -153,6 +157,7 @@ class PDEConformingConfig:
     backend: Literal["opencl", "loopty-c"] = "opencl"
     use_native_c: bool = False
     list1_fold: List1Fold = "auto"
+    allow_fallback: bool = True
 
     @property
     def effective_backend(self) -> CPUBackend:

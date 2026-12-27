@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import logging
 import math
 import os
+import time
 from typing import Any
 import warnings
 
@@ -52,6 +53,7 @@ from volumential._runtime.precision import (
 )
 from volumential._runtime.tensor_ops import attach_transposed_2d_cache
 from volumential.fmm.list1_fold import List1FoldUnsupportedError
+from volumential.fmm.near_field_selection import NearFieldUnsupportedError
 from volumential.fmm.pde_conforming._orbit_fold import wants_orbit_fold
 from volumential.fmm.pde_conforming._projected_cache import (
     OrbitResidentProjectedTables,
@@ -723,6 +725,9 @@ class BasePDEConformingEngine:
         self.config = config
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(wrangler.queue))
         self._setup_done = False
+        #: Seconds that the set-up took, ``None`` before it.
+        self.setup_s: float | None = None
+        self.uses_folded_list1: bool = False
         self.fallback_reason: str | None = None
         self.precision_report: PrecisionReport | None = None
         self.precision_mode: str = "fp64"
@@ -793,6 +798,7 @@ class BasePDEConformingEngine:
             return False
         if self._setup_done:
             return True
+        start = time.perf_counter()
         try:
             self._ensure_setup()
         except _PDEConformingFallbackError as exc:
@@ -800,12 +806,18 @@ class BasePDEConformingEngine:
                 raise List1FoldUnsupportedError(
                     f"list1_fold=True, but the PDE-conforming near field fell back: {exc}"
                 ) from exc
+            if not self.config.allow_fallback:
+                raise NearFieldUnsupportedError(
+                    "the PDE-conforming near field was asked for, but its set-up "
+                    f"refused this problem: {exc}"
+                ) from exc
             self.fallback_reason = str(exc)
             logger.warning(
                 "PDE-conforming near field falls back to the plain List 1 tables: %s",
                 exc,
             )
             return False
+        self.setup_s = time.perf_counter() - start
         return True
 
     @staticmethod
