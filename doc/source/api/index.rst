@@ -113,6 +113,11 @@ Module map
     :func:`~volumential.fmm.exp_m2l.make_exp_m2l_solver`) for 3D Laplace and
     Yukawa potentials with Cheng--Greengard--Rokhlin merge-and-shift and
     ``FP64`` / ``FP32`` / ``FP16-mixed`` precision tiers.
+  * :mod:`volumential.fmm.unequal_lists`: List 3 and List 4 with one matrix per
+    symmetry class (:class:`~volumential.fmm.unequal_lists.UnequalListPlan`, for
+    compiled C and OpenCL), the values of the ``unequal_lists`` option, and the
+    report on route and memory
+    (:class:`~volumential.fmm.unequal_lists.UnequalListsReport`).
   * :mod:`volumential.fmm.sumpy` — :mod:`sumpy` far-field backend.
   * :mod:`volumential.fmm.fmmlib` — :mod:`pyfmmlib` CPU far-field backend
     with batched P2M and GEMM L2P stages.

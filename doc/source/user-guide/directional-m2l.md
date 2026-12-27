@@ -100,13 +100,17 @@ two pluggable compressors selected via `m2l_mode="auto" | "monomial_exp" | "svd"
 ### Adaptive 2:1 trees and PDE-conforming List 1 coupling
 
 - **Adaptive List-3 (M2P) and List-4 (P2L)**: On 2:1-balanced adaptive trees in
-  1D, 2D, and 3D, `TaylorM2L` builds cached device-CSR plans
+  1D, 2D, and 3D, `TaylorM2L` on OpenCL builds cached device-CSR plans
   ({class}`~volumential.fmm.taylor_m2l.plans.List34LevelPlan`,
   {class}`~volumential.fmm.taylor_m2l.plans.List4DevicePlan`) with separable
   source upsampling for List 4, so warm solves incur zero host-side pair
   rebuilding.  For 1D problems,
   {func}`~volumential.fmm.taylor_m2l.plans.build_1d_dyadic_plan` builds a
   uniform or 2:1-balanced adaptive dyadic tree plan directly.
+- **Symmetry classes**: with `backend="loopty-c"` both engines keep one List 3 and
+  List 4 matrix per symmetry class of box positions, not one per position, and
+  multiply all pairs of a class together. The option `unequal_lists` picks the
+  route and `unequal_lists_report()` gives its memory ({ref}`unequal-lists`).
 - **PDE-conforming near field**: For 2D and 3D real-valued Laplace, Yukawa,
   Biharmonic, and Stokeslet problems with a near-field table,
   `pde_conforming="auto"` activates

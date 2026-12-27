@@ -5299,6 +5299,11 @@ def _run_chunk_solve_batch_native_c(
             and isinstance(inf_h[0], (list, tuple))
             else inf_h
         )
+        if engine._unequal_lists.symmetric:
+            engine._unequal_lists.list3(
+                tb_h, sep_list, [mpole_exps], [pot_far], n_rhs=n_rhs
+            )
+            sep_list = []
         for src_lev in range(len(sep_list)):
             info_lv = sep_list[src_lev]
             if info_lv is None or int(getattr(info_lv, "count", 0)) == 0:
@@ -5348,6 +5353,17 @@ def _run_chunk_solve_batch_native_c(
         st_h, ls_h = engine._nc_l4_inputs_cache
         n_q_cell = int(engine.quad_order**engine.dim)
         totp_arr = adapter.target_or_target_parent_boxes
+        if engine._unequal_lists.symmetric:
+            engine._unequal_lists.list4(
+                totp_arr,
+                st_h,
+                ls_h,
+                [np.ascontiguousarray(sw_tree, dtype=far_dt)],
+                [local_exps],
+                n_rhs=n_rhs,
+            )
+            st_h = None
+    if engine._nc_l4_inputs_cache is not None and st_h is not None:
         cache_key = (int(ls_h.size), int(st_h.size), int(totp_arr.size))
         if cache_key not in engine._list4_plan_cache:
             engine._list4_plan_cache[cache_key] = engine._build_list4_device_plan(

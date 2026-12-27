@@ -1886,12 +1886,15 @@ def _spec_exp_l2p(
 
 
 def _spec_exp_list34(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
-    from volumential.fmm.exp_m2l import exp_list34_csr_kernel
+    # One pair after the other, so that a pair reads one matrix only, and rows in
+    # the inner loop, where they vectorize.
+    from volumential.fmm.taylor_m2l.kernels import taylor_list34_csr_cpu_kernel
 
-    k = exp_list34_csr_kernel.specialize(
-        T_val=dt, T_mat=dt, T_out=dt, accumulate=bool(accumulate)
+    acc = bool(accumulate)
+    k = taylor_list34_csr_cpu_kernel.specialize(
+        T_val=dt, T_mat=dt, T_out=dt, accumulate=acc
     )
-    return k, lambda s: s.parallel(k.t).with_host_isa()
+    return k, lambda s: s.parallel(k.t).simd(k.r if acc else k.r[1]).with_host_isa()
 
 
 def _sched_from_spec(spec: tuple[Any, Any]) -> Schedule:
@@ -3559,7 +3562,7 @@ def run_exp_l2p_native_c(
 
 def run_exp_list34_csr_native_c(
     x_src: np.ndarray,
-    case_mats: np.ndarray,
+    case_mats_t: np.ndarray,
     starts: np.ndarray,
     sbox: np.ndarray,
     case_ids: np.ndarray,
@@ -3569,12 +3572,16 @@ def run_exp_list34_csr_native_c(
     *,
     accumulate: bool = False,
 ) -> None:
-    """Run ``exp_list34_csr_kernel`` directly on host NumPy buffers."""
+    """Apply List 3 or List 4 on host NumPy buffers.
+
+    *case_mats_t* has axes (case, input, output), transposed against the matrices
+    of ``exp_list34_csr_kernel``.
+    """
     if dst_idx.size == 0 or y_out.size == 0:
         return
     _exp_list34_knl(np.dtype(y_out.dtype).str, bool(accumulate))(
         x_src=x_src,
-        case_mats=case_mats,
+        case_mats_t=case_mats_t,
         pair_sbox=Rows(sbox, offsets=starts),
         pair_case=Rows(case_ids, offsets=starts),
         pair_scale=Rows(scales, offsets=starts),
