@@ -54,6 +54,11 @@ from volumential.mesh.interpolation import interpolate_volume_potential
 
 if TYPE_CHECKING:
     from volumential.fmm.fmmlib import FPNDFMMLibExpansionWrangler
+    from volumential.fmm.near_field_selection import (
+        DensityKind,
+        NearFieldChoice,
+        NearFieldOption,
+    )
     from volumential.fmm.sumpy import FPNDSumpyExpansionWrangler
 
 logger = logging.getLogger(__name__)
@@ -1155,6 +1160,99 @@ def drive_volume_fmm(
     return result
 
 
+def _resolve_wrangler_near_field(
+    near_field: Any,
+    density: Any,
+    pde_conforming: Any,
+    *,
+    kernel: Any,
+    quad_order: int,
+    tol: float | None,
+    precision: str | None,
+    queue: Any,
+) -> tuple[Any, NearFieldChoice]:
+    """Translate the option ``near_field`` to the argument ``pde_conforming``.
+
+    With ``near_field="auto"`` and a resolved density the argument is returned
+    as it is. The choice then describes what it leads to.
+    """
+    from dataclasses import replace
+
+    from volumential.fmm.near_field_selection import (
+        select_near_field_method,
+        validate_density_kind,
+        validate_near_field,
+    )
+    from volumential.fmm.pde_conforming.config import (
+        PDEConformingConfig,
+        normalize_pde_conforming_config,
+    )
+
+    requested = validate_near_field(near_field)
+    density = validate_density_kind(density)
+    is_default = isinstance(pde_conforming, str) and pde_conforming == "auto"
+    config = normalize_pde_conforming_config(pde_conforming)
+    is_gpu = bool(
+        getattr(getattr(queue, "device", None), "type", 0) & cl.device_type.GPU
+    )
+    use_c = config is not None and config.effective_backend == "loopty-c"
+    if precision is None and config is not None:
+        precision = config.precision
+    is_fp16 = precision in ("fp16", "fp16_mixed")
+
+    def choose(method: Any, density_kind: Any) -> NearFieldChoice:
+        return select_near_field_method(
+            kernel,
+            dim=int(kernel.dim),
+            quad_order=quad_order,
+            tol=1.0e-9 if tol is None else float(tol),
+            target="gpu" if is_gpu and not use_c else "cpu",
+            execution="c" if use_c else "opencl",
+            dtype="fp16" if is_fp16 and method != "plain" else "fp64",
+            density=density_kind,
+            solver="wrangler",
+            near_field=method,
+        )
+
+    if requested == "auto" and density == "resolved":
+        if is_default:
+            return pde_conforming, choose("auto", density)
+        # The caller decided with the other argument.
+        given = "plain"
+        if config is not None:
+            folds = config.list1_fold
+            if folds == "auto":
+                folds = use_c and int(kernel.dim) == 3 and not is_fp16
+            given = "folded_pde" if folds else "pde"
+        return pde_conforming, replace(
+            choose("auto", density),
+            method=given,
+            rationale=f"{given!r}: the argument pde_conforming asks for it.",
+            alternatives=(),
+        )
+
+    choice = choose(requested, density)
+    if choice.method == "plain":
+        if not is_default and config is not None:
+            raise ValueError(
+                f"near_field={requested!r} with density={density!r} uses the plain "
+                "tables, but pde_conforming asks for the compressed ones"
+            )
+        return False, choice
+    if config is None:
+        raise ValueError(
+            f"near_field={requested!r} contradicts pde_conforming={pde_conforming!r}"
+        )
+    folded = choice.method == "folded_pde"
+    if config.list1_fold != "auto" and config.list1_fold is not folded:
+        raise ValueError(
+            f"near_field={requested!r} contradicts "
+            f"list1_fold={config.list1_fold} in pde_conforming"
+        )
+    assert isinstance(config, PDEConformingConfig)
+    return replace(config, list1_fold=folded, allow_fallback=False), choice
+
+
 def make_volume_fmm_wrangler(
     queue: cl.CommandQueue,
     traversal: Any,
@@ -1170,6 +1268,8 @@ def make_volume_fmm_wrangler(
     kernel_extra_kwargs: Mapping[str, Any] | None = None,
     source_extra_kwargs: Mapping[str, Any] | None = None,
     pde_conforming: Any = "auto",
+    near_field: NearFieldOption = "auto",
+    density: DensityKind = "resolved",
     precision: str | None = None,
     precision_tol: float | None = None,
     precision_policy: Any = None,
@@ -1228,6 +1328,18 @@ def make_volume_fmm_wrangler(
         Optional mapping of source-side kernel parameters.
     pde_conforming:
         PDE-conforming leaf acceleration setting (default ``"auto"``).
+    near_field:
+        Near-field method: ``"auto"`` (default), ``"folded_pde"``, ``"pde"`` or
+        ``"plain"``, see :mod:`volumential.fmm.near_field_selection`. ``"auto"``
+        leaves the decision to *pde_conforming* and to the checks of the engine.
+        A named method is used as asked or raises
+        :class:`~volumential.fmm.near_field_selection.NearFieldUnsupportedError`,
+        some checks only in the first pass. It can be combined with a
+        *pde_conforming* configuration, for example one that sets the backend.
+        ``wrangler.near_field_report()`` says what is in use.
+    density:
+        ``"resolved"`` (default), or ``"any"`` for densities that the boxes do
+        not resolve. ``"any"`` rules the PDE-conforming methods out.
     precision:
         Optional precision mode (``"auto"``, ``"fp64"``, ``"fp32"``, ``"fp16"``,
         ``"fp16_mixed"``, or ``"mixed"``). Propagated into *pde_conforming* and
@@ -1331,6 +1443,17 @@ def make_volume_fmm_wrangler(
     )
     source_kwargs = (
         dict(source_extra_kwargs) if source_extra_kwargs is not None else {}
+    )
+
+    pde_conforming, near_field_choice = _resolve_wrangler_near_field(
+        near_field,
+        density,
+        pde_conforming,
+        kernel=fmm_kernel,
+        quad_order=int(quad_order),
+        tol=precision_tol,
+        precision=precision,
+        queue=queue,
     )
 
     # Merge explicit precision / precision_tol / precision_policy arguments into
@@ -1634,6 +1757,7 @@ def make_volume_fmm_wrangler(
             wrangler_sumpy.precision_report = wrangler_prec_report
         if resolved_const_order is not None:
             wrangler_sumpy.selected_fmm_order = resolved_const_order
+        wrangler_sumpy.near_field_choice = near_field_choice
         return wrangler_sumpy
 
     from volumential.fmm.fmmlib import (
@@ -1666,6 +1790,7 @@ def make_volume_fmm_wrangler(
         wrangler_fmmlib.precision_report = wrangler_prec_report
     if resolved_const_order is not None:
         wrangler_fmmlib.selected_fmm_order = resolved_const_order
+    wrangler_fmmlib.near_field_choice = near_field_choice
     return wrangler_fmmlib
 
 
