@@ -3898,7 +3898,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
         def _pack_proj_d(p_h: np.ndarray, v_h: np.ndarray, v_k: np.ndarray, col_pars: list[int]) -> tuple[np.ndarray, _ParitySparseMatrixDev]:
             d_k = _sparsify_projected_matrix(
-                _mask_cross_parity(p_h @ v_k, h_par, col_pars).astype(dtype, copy=False), v_h, w_c_unit
+                _mask_cross_parity(p_h @ v_k, h_par, col_pars).astype(dtype, copy=False),
+                v_h,
+                w_c_unit,
+                tol=1e-15,
             )
             return d_k, _pack_parity_matrix(queue, d_k.astype(far_dt, copy=False), tol=0.0)
 
@@ -4994,7 +4997,12 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 if use_uc and (k_idx, ord_lv) in unit_pmat_cache:
                     d_pmat, tail_oct_pmat = unit_pmat_cache[(k_idx, ord_lv)]
                 else:
-                    d_k = _sparsify_projected_matrix((p_h @ v_loc_k).astype(dtype, copy=False), v_h, self._w_c_unit)
+                    d_k = _sparsify_projected_matrix(
+                        (p_h @ v_loc_k).astype(dtype, copy=False),
+                        v_h,
+                        self._w_c_unit,
+                        tol=1e-15,
+                    )
                     d_pmat = _pack_parity_matrix(queue, d_k, tol=0.0)
                     tail_oct_pmat = None
                     if not cfg.truncate_l2p:
