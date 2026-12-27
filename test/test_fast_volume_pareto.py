@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: MIT
+"""Unit and accuracy tests for :mod:`volumential.fmm.fast_volume_pareto`."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from volumential.fmm.fast_volume_pareto import (
+    FastNativeBoxDMK,
+    FastSOGList1Engine,
+    FastSOGVolumeFMM,
+    VolumeOctree3D,
+    build_sparse_sweep_topology,
+    build_uniform_sweep_topology,
+    eval_gaussian_laplace_potential_3d,
+    pareto_native_c_available,
+    select_pareto_volume_config,
+)
+
+
+def _exact_yukawa_gaussian(
+    pts_3xn: np.ndarray, alpha: float, kappa: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact ``(f, u)`` for 3D Yukawa with ``u(x) = exp(-alpha * |x|^2)``."""
+    r2 = np.sum(pts_3xn * pts_3xn, axis=0)
+    u = np.exp(-alpha * r2)
+    f = (6.0 * alpha - 4.0 * (alpha * alpha) * r2 + kappa * kappa) * u
+    return np.ascontiguousarray(f, dtype=np.float64), np.ascontiguousarray(
+        u, dtype=np.float64
+    )
+
+
+def _p2_problem_params() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return multi-scale 3-Gaussian P2 ``(centers, alphas, weights)``."""
+    centers = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [-0.35, -0.25, 0.2],
+            [0.3, 0.25, -0.25],
+        ],
+        dtype=np.float64,
+    )
+    alphas = np.array([30.0, 500.0, 3000.0], dtype=np.float64)
+    weights = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    return centers, alphas, weights
+
+
+# ---------------------------------------------------------------------------
+# 1. FastSOGList1Engine parity, storage, and topology tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("q", [4, 6, 8, 10, 12])
+def test_fast_sog_list1_c_vs_numpy_parity_laplace(q: int) -> None:
+    """Verify compiled C99/AVX2+FMA SOG List-1 matches NumPy to < 1e-12."""
+    rng = np.random.default_rng(100 + q)
+    eng = FastSOGList1Engine(q, kernel="laplace", box_extent=0.5, tol=1.0e-10)
+    f_grid = rng.standard_normal((2, 2, 2, q**3))
+    u_np = eng.apply_grid(f_grid, periodic=False, backend="numpy")
+    if pareto_native_c_available():
+        u_c = eng.apply_grid(f_grid, periodic=False, backend="c")
+        rel = float(np.max(np.abs(u_c - u_np)) / np.max(np.abs(u_np)))
+        assert rel < 1.0e-12
+        assert eng.last_timing is not None
+        assert eng.last_timing.attained_gflops > 0.0
+    rep = eng.memory_report()
+    assert rep.sog_total_bytes < 256 * 1024
+    assert eng.flop_report().flops_speedup_vs_dense > 1.0
+
+
+def test_fast_sog_list1_q16_and_yukawa_parity() -> None:
+    """Verify high-order q=16 Laplace and Yukawa SOG List-1 engines."""
+    rng = np.random.default_rng(2026)
+    # q=16 Laplace storage & finite evaluation
+    eng16 = FastSOGList1Engine(16, kernel="laplace", box_extent=0.5, tol=1.0e-10)
+    assert eng16.memory_report().sog_total_bytes < 256 * 1024
+    f16 = rng.standard_normal((2, 2, 2, 16**3))
+    u16 = eng16.apply_grid(f16)
+    assert u16.shape == f16.shape
+    assert np.all(np.isfinite(u16))
+
+    # Yukawa q=6 C vs NumPy parity
+    eng_y = FastSOGList1Engine(
+        6, kernel="yukawa", kappa=2.0, box_extent=0.5, tol=1.0e-10
+    )
+    f6 = rng.standard_normal((2, 2, 2, 6**3))
+    u_np = eng_y.apply_grid(f6, backend="numpy")
+    if pareto_native_c_available():
+        u_c = eng_y.apply_grid(f6, backend="c")
+        rel = float(np.max(np.abs(u_c - u_np)) / np.max(np.abs(u_np)))
+        assert rel < 1.0e-12
+
+
+def test_sparse_sweep_topology_matches_uniform_and_subset() -> None:
+    """Verify sparse 3-stage topology reproduces exact colleague interactions."""
+    # 1. Full 3x3x3 uniform matches uniform topology identically
+    coords = np.array(
+        [(x, y, z) for x in range(3) for y in range(3) for z in range(3)],
+        dtype=np.int64,
+    )
+    t_unif = build_uniform_sweep_topology(3, 3, 3, periodic=False)
+    t_spar = build_sparse_sweep_topology(coords)
+    rng = np.random.default_rng(7)
+    eng = FastSOGList1Engine(4, kernel="laplace", tol=1.0e-8)
+    f = rng.standard_normal((27, 64))
+    u_u = eng.apply_sparse_level(t_unif, f)
+    u_s = eng.apply_sparse_level(t_spar, f)
+    assert float(np.max(np.abs(u_u - u_s)) / np.max(np.abs(u_u))) < 1.0e-13
+
+    # 2. L-shaped subset with missing intermediate box (1,0,0) still captures
+    # diagonal pair (0,0,0) <-> (1,1,0)!
+    sub_coords = np.array([[0, 0, 0], [1, 1, 0]], dtype=np.int64)
+    t_sub = build_sparse_sweep_topology(sub_coords)
+    f_sub = rng.standard_normal((2, 64))
+    u_sub = eng.apply_sparse_level(t_sub, f_sub)
+    # Reference: embed into 2x2x1 grid with zero at (1,0,0) and (0,1,0)
+    f_grid = np.zeros((2, 2, 1, 64), dtype=np.float64)
+    f_grid[0, 0, 0] = f_sub[0]
+    f_grid[1, 1, 0] = f_sub[1]
+    u_grid = eng.apply_grid(f_grid)
+    u_ref = np.vstack([u_grid[0, 0, 0], u_grid[1, 1, 0]])
+    assert float(np.max(np.abs(u_sub - u_ref)) / np.max(np.abs(u_ref))) < 1.0e-13
+
+
+# ---------------------------------------------------------------------------
+# 2. FastNativeBoxDMK uniform P1, adaptive P2, and Yukawa tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("quad_order", "tol"),
+    [(12, 1.0e-6), (16, 1.0e-9), (16, 1.0e-10)],
+)
+def test_fast_native_box_dmk_uniform_p1(quad_order: int, tol: float) -> None:
+    """Verify FastNativeBoxDMK hits tol=1e-6..1e-10 on uniform P1 (< 500 MB RSS)."""
+    tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
+    pts, _ = tree.leaf_points_and_weights(quad_order)
+    f, u_ex = eval_gaussian_laplace_potential_3d(
+        pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+    )
+    solver = FastNativeBoxDMK(tree, quad_order=quad_order, kernel="laplace", tol=tol)
+    u = solver.solve(f)
+    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+    assert rel <= tol
+    assert solver.last_timing is not None
+    assert solver.last_timing.peak_rss_mb < 500.0
+
+
+def test_fast_native_box_dmk_c_vs_numpy_and_yukawa() -> None:
+    """Verify FastNativeBoxDMK C99 vs NumPy parity and Yukawa accuracy."""
+    tree = VolumeOctree3D.uniform(1, domain=(-1.0, 1.0))
+    pts, _ = tree.leaf_points_and_weights(6)
+    f_l, _ = eval_gaussian_laplace_potential_3d(
+        pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+    )
+    dmk_np = FastNativeBoxDMK(
+        tree, quad_order=6, kernel="laplace", tol=1.0e-4, backend="numpy"
+    )
+    u_np = dmk_np.solve(f_l)
+    if pareto_native_c_available():
+        dmk_c = FastNativeBoxDMK(
+            tree, quad_order=6, kernel="laplace", tol=1.0e-4, backend="c"
+        )
+        u_c = dmk_c.solve(f_l)
+        assert float(np.max(np.abs(u_c - u_np)) / np.max(np.abs(u_np))) < 1.0e-12
+
+    # Yukawa kappa=2.0 on uniform L=2 q=12
+    tree2 = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
+    pts2, _ = tree2.leaf_points_and_weights(12)
+    f_y, u_y = _exact_yukawa_gaussian(pts2, alpha=25.0, kappa=2.0)
+    dmk_y = FastNativeBoxDMK(
+        tree2, quad_order=12, kernel="yukawa", kappa=2.0, tol=1.0e-6
+    )
+    u_hat = dmk_y.solve(f_y)
+    rel_y = float(np.max(np.abs(u_hat - u_y)) / np.max(np.abs(u_y)))
+    assert rel_y <= 1.0e-6
+
+
+@pytest.mark.parametrize(
+    ("quad_order", "tol"),
+    [(12, 1.0e-6), (16, 1.0e-9), (16, 1.0e-10)],
+)
+def test_fast_native_box_dmk_adaptive_2to1(quad_order: int, tol: float) -> None:
+    """Verify FastNativeBoxDMK on 2:1 adaptive multi-level octree up to tol=1e-10."""
+    # 2:1 adaptive tree: L=2 everywhere except octant (1,1,1) refined to L=3
+    lvs = [3] * 8 + [2] * 63
+    coords = [
+        (2 + ox, 2 + oy, 2 + oz) for ox in (0, 1) for oy in (0, 1) for oz in (0, 1)
+    ] + [
+        (ix, iy, iz)
+        for ix in range(4)
+        for iy in range(4)
+        for iz in range(4)
+        if (ix, iy, iz) != (1, 1, 1)
+    ]
+    tree = VolumeOctree3D.from_leaves(
+        np.asarray(lvs, dtype=np.int32),
+        np.asarray(coords, dtype=np.int64),
+        domain=(-1.0, 1.0),
+    )
+    pts, _ = tree.leaf_points_and_weights(quad_order)
+    # Full-amplitude Gaussian at the 2:1 L=2 / L=3 shared corner (0, 0, 0)
+    ctrs = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+    als = np.array([24.0], dtype=np.float64)
+    f, u_ex = eval_gaussian_laplace_potential_3d(pts, ctrs, als)
+    solver = FastNativeBoxDMK(tree, quad_order=quad_order, kernel="laplace", tol=tol)
+    u = solver.solve(f)
+    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+    assert rel <= tol
+    assert solver.last_timing is not None
+    assert solver.last_timing.peak_rss_mb < 500.0
+
+
+# ---------------------------------------------------------------------------
+# 3. FastSOGVolumeFMM uniform P1, adaptive P2, and Yukawa tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("quad_order", "tol"),
+    [(12, 1.0e-6), (16, 1.0e-9), (16, 1.0e-10)],
+)
+def test_fast_sog_volume_fmm_uniform_p1(quad_order: int, tol: float) -> None:
+    """Verify FastSOGVolumeFMM hits tol=1e-6..1e-10 on uniform P1 (< 500 MB RSS)."""
+    tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
+    pts, _ = tree.leaf_points_and_weights(quad_order)
+    f, u_ex = eval_gaussian_laplace_potential_3d(
+        pts, np.array([[0.0, 0.0, 0.0]]), np.array([38.0])
+    )
+    solver = FastSOGVolumeFMM(tree, quad_order=quad_order, kernel="laplace", tol=tol)
+    u = solver.solve(f)
+    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+    assert rel <= tol
+    assert solver.last_timing is not None
+    assert solver.last_timing.peak_rss_mb < 500.0
+
+
+@pytest.mark.parametrize(
+    ("quad_order", "tol"),
+    [(8, 1.0e-6), (12, 1.0e-9)],
+)
+def test_fast_sog_volume_fmm_adaptive_p2(quad_order: int, tol: float) -> None:
+    """Verify zero-OOM FastSOGVolumeFMM on multi-scale 3-Gaussian adaptive P2."""
+    ctrs, als, ws = _p2_problem_params()
+
+    def _f_p2(pts: np.ndarray) -> np.ndarray:
+        return eval_gaussian_laplace_potential_3d(pts, ctrs, als, ws)[0]
+
+    tree = VolumeOctree3D.adaptive_from_function(
+        _f_p2, quad_order, tol, domain=(-1.0, 1.0), min_level=1, max_level=6
+    )
+    assert not tree.is_uniform
+    pts, _ = tree.leaf_points_and_weights(quad_order)
+    f, u_ex = eval_gaussian_laplace_potential_3d(pts, ctrs, als, ws)
+    solver = FastSOGVolumeFMM(tree, quad_order=quad_order, kernel="laplace", tol=tol)
+    u = solver.solve(f)
+    rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+    assert rel <= tol
+    assert solver.last_timing is not None
+    assert solver.last_timing.attained_gflops > 0.0
+
+
+def test_adaptive_p2_tol_1e10_isolated_memory_budget() -> None:
+    """Verify FastSOGVolumeFMM & FastNativeBoxDMK hit <= 1e-10 (< 500 MB RSS)."""
+    for solver_cls, q_ord in (("FastNativeBoxDMK", 14), ("FastSOGVolumeFMM", 12)):
+        script = f"""
+import numpy as np
+from volumential.fmm.fast_volume_pareto import (
+    {solver_cls}, VolumeOctree3D, eval_gaussian_laplace_potential_3d,
+)
+ctrs = np.array([[0.0, 0.0, 0.0], [-0.35, -0.25, 0.2], [0.3, 0.25, -0.25]])
+als = np.array([30.0, 500.0, 3000.0])
+tree = VolumeOctree3D.adaptive_from_function(
+    lambda p: eval_gaussian_laplace_potential_3d(p, ctrs, als)[0],
+    {q_ord}, 1e-10, domain=(-1.0, 1.0), min_level=1, max_level=6,
+)
+pts, _ = tree.leaf_points_and_weights({q_ord})
+f, u_ex = eval_gaussian_laplace_potential_3d(pts, ctrs, als)
+solver = {solver_cls}(tree, quad_order={q_ord}, kernel="laplace", tol=1e-10)
+u = solver.solve(f)
+rel = float(np.max(np.abs(u - u_ex)) / np.max(np.abs(u_ex)))
+rss = solver.last_timing.peak_rss_mb
+print(f"{solver_cls} leaves={{tree.n_leaves}} err={{rel:.2e}} rss={{rss:.1f}}MB")
+assert rel <= 1.0e-10, f"err={{rel}}"
+assert rss < 500.0, f"rss={{rss}}"
+"""
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, (
+            f"{solver_cls}: stdout={res.stdout}\nstderr={res.stderr}"
+        )
+
+
+def test_fast_sog_volume_fmm_yukawa() -> None:
+    """Verify FastSOGVolumeFMM for 3D Yukawa on uniform L=2 tree."""
+    tree = VolumeOctree3D.uniform(2, domain=(-1.0, 1.0))
+    pts, _ = tree.leaf_points_and_weights(12)
+    f_y, u_y = _exact_yukawa_gaussian(pts, alpha=25.0, kappa=2.0)
+    solver = FastSOGVolumeFMM(
+        tree, quad_order=12, kernel="yukawa", kappa=2.0, tol=1.0e-6
+    )
+    u_hat = solver.solve(f_y)
+    rel = float(np.max(np.abs(u_hat - u_y)) / np.max(np.abs(u_y)))
+    assert rel <= 1.0e-6
+
+
+# ---------------------------------------------------------------------------
+# 4. Pareto config selection tests
+# ---------------------------------------------------------------------------
+
+
+def test_select_pareto_volume_config() -> None:
+    """Verify Pareto config selector returns monotonic high-order configs."""
+    tols = [1.0e-3, 1.0e-5, 1.0e-7, 1.0e-9, 1.0e-10]
+    u_cfgs = [select_pareto_volume_config(t, adaptive=False) for t in tols]
+    a_cfgs = [select_pareto_volume_config(t, adaptive=True) for t in tols]
+
+    assert [c.quad_order for c in u_cfgs] == sorted(c.quad_order for c in u_cfgs)
+    assert [c.quad_order for c in a_cfgs] == sorted(c.quad_order for c in a_cfgs)
+    assert u_cfgs[-1].quad_order >= 14
+    assert a_cfgs[-1].max_leaf_level >= 6
+    assert all(c.rationale for c in u_cfgs + a_cfgs)
+
+    with pytest.raises(ValueError, match="tol"):
+        select_pareto_volume_config(0.0)
+    with pytest.raises(ValueError, match="tol"):
+        select_pareto_volume_config(1.5)
