@@ -244,7 +244,8 @@ fold can be slower, up to 3 times, since the compiled calls have a fixed cost.
 **Memory.** The fold stores each orbit matrix once per axis permutation in use. On
 graded trees the packed copy takes about 1.7 to 2 times the memory of the orbit
 tables, next to those tables (order 8: 26 MB next to 15 MB). On uniform meshes it
-is a little smaller than the orbit tables. Pass `list1_fold=False` if memory
+is a little smaller than the orbit tables. For the factored tables it is about the
+size of the tables, and up to twice that in `"exact_orbit"` mode at order 12. Pass `list1_fold=False` if memory
 matters more than time.
 
 **Accuracy.** With the same tables, the folded and unfolded List 1 modes agree to
