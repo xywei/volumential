@@ -1167,22 +1167,26 @@ def _resolve_wrangler_near_field(
     *,
     kernel: Any,
     quad_order: int,
-    tol: float | None,
     precision: str | None,
+    precision_tol: float | None,
+    precision_policy: Any,
     queue: Any,
 ) -> tuple[Any, NearFieldChoice]:
     """Translate the option ``near_field`` to the argument ``pde_conforming``.
 
     With ``near_field="auto"`` and a resolved density the argument is returned
-    as it is. The choice then describes what it leads to.
+    as it is. The choice then describes what it leads to, and this does not raise.
     """
     from dataclasses import replace
 
+    from volumential._runtime.precision import resolve_precision
     from volumential.fmm.near_field_selection import (
+        refuse_near_field_method,
         select_near_field_method,
         validate_density_kind,
         validate_near_field,
     )
+    from volumential.fmm.pde_conforming._orbit_fold import wants_orbit_fold
     from volumential.fmm.pde_conforming.config import (
         PDEConformingConfig,
         normalize_pde_conforming_config,
@@ -1196,38 +1200,68 @@ def _resolve_wrangler_near_field(
         getattr(getattr(queue, "device", None), "type", 0) & cl.device_type.GPU
     )
     use_c = config is not None and config.effective_backend == "loopty-c"
-    if precision is None and config is not None:
-        precision = config.precision
-    is_fp16 = precision in ("fp16", "fp16_mixed")
+    # A precision option turns the default into a request for compressed tables.
+    has_precision = any(
+        opt is not None for opt in (precision, precision_tol, precision_policy)
+    )
+    if config is not None:
+        if precision is None:
+            precision = config.precision
+            if (is_default and has_precision) or (
+                precision_tol is not None and precision == "fp64"
+            ):
+                precision = "auto"
+        if precision_tol is None:
+            precision_tol = config.precision_tol
+        if precision_policy is None:
+            precision_policy = config.precision_policy
+    is_fp16 = (
+        resolve_precision(
+            "fp64" if precision is None else precision,
+            eps=(1e-5 if quad_order <= 4 else 1e-9)
+            if precision_tol is None
+            else float(precision_tol),
+            policy=precision_policy,
+        ).resolved
+        == "fp16"
+    )
 
     def choose(method: Any, density_kind: Any) -> NearFieldChoice:
         return select_near_field_method(
             kernel,
             dim=int(kernel.dim),
             quad_order=quad_order,
-            tol=1.0e-9 if tol is None else float(tol),
             target="gpu" if is_gpu and not use_c else "cpu",
             execution="c" if use_c else "opencl",
-            dtype="fp16" if is_fp16 and method != "plain" else "fp64",
+            dtype="fp16" if is_fp16 else "fp64",
             density=density_kind,
             solver="wrangler",
             near_field=method,
         )
 
     if requested == "auto" and density == "resolved":
-        if is_default:
-            return pde_conforming, choose("auto", density)
-        # The caller decided with the other argument.
+        choice = choose("auto", density)
+        if is_default and not has_precision:
+            return pde_conforming, choice
+        # The caller decided with the other arguments.
         given = "plain"
         if config is not None:
-            folds = config.list1_fold
-            if folds == "auto":
-                folds = use_c and int(kernel.dim) == 3 and not is_fp16
+            folds = config.list1_fold is True or wants_orbit_fold(
+                config,
+                dim=int(kernel.dim),
+                quad_order=quad_order,
+                dtype=None,
+                precision_mode="fp16" if is_fp16 else "fp64",
+                pure_modes=True,
+            )
             given = "folded_pde" if folds else "pde"
+        if given not in choice.supported_methods:
+            return pde_conforming, choice
+        source = "a precision option" if is_default else "the argument pde_conforming"
         return pde_conforming, replace(
-            choose("auto", density),
+            choice,
             method=given,
-            rationale=f"{given!r}: the argument pde_conforming asks for it.",
+            rationale=f"{given!r}: {source} asks for it.",
             alternatives=(),
         )
 
@@ -1248,6 +1282,12 @@ def _resolve_wrangler_near_field(
         raise ValueError(
             f"near_field={requested!r} contradicts "
             f"list1_fold={config.list1_fold} in pde_conforming"
+        )
+    if folded and config.orbit_resident_tables is False:
+        raise refuse_near_field_method(
+            "folded_pde",
+            "it needs orbit-resident tables, and orbit_resident_tables=False was given",
+            [name for name in choice.supported_methods if name != "folded_pde"],
         )
     assert isinstance(config, PDEConformingConfig)
     return replace(config, list1_fold=folded, allow_fallback=False), choice
@@ -1451,8 +1491,9 @@ def make_volume_fmm_wrangler(
         pde_conforming,
         kernel=fmm_kernel,
         quad_order=int(quad_order),
-        tol=precision_tol,
         precision=precision,
+        precision_tol=precision_tol,
+        precision_policy=precision_policy,
         queue=queue,
     )
 

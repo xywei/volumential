@@ -16,7 +16,7 @@ from volumential._runtime.device import _WeakCacheSet
 from volumential.fmm.driver import ExpansionWranglerInterface
 from volumential.fmm.list1_fold import List1FoldUnsupportedError
 from volumential.fmm.list4 import List4UpsamplingMixin
-from volumential.fmm.near_field_selection import NearFieldUnsupportedError
+from volumential.fmm.near_field_selection import refuse_near_field_method
 from volumential.tables.list1 import (
     build_grouped_orbit_matrices,
     build_grouped_orbit_metadata,
@@ -405,14 +405,15 @@ class _FPNDWranglerBase(
                     backend_label,
                     reason,
                 )
+            if not ok and not self.pde_conforming.allow_fallback:
+                raise refuse_near_field_method(
+                    "folded_pde" if self.pde_conforming.list1_fold is True else "pde",
+                    reason,
+                    ("plain",),
+                )
             if not ok and self.pde_conforming.list1_fold is True:
                 raise List1FoldUnsupportedError(
                     "list1_fold=True, but the PDE-conforming near field does not "
-                    f"support this setup: {reason}"
-                )
-            if not ok and not self.pde_conforming.allow_fallback:
-                raise NearFieldUnsupportedError(
-                    "the PDE-conforming near field was asked for, but it does not "
                     f"support this setup: {reason}"
                 )
 

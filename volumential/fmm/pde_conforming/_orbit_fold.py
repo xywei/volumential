@@ -81,7 +81,7 @@ def wants_orbit_fold(
     if reason is not None:
         if choice is True:
             raise List1FoldUnsupportedError(
-                f"list1_fold=True is not available: {reason}"
+                f"the folded List 1 is not available: {reason}"
             )
         return False
     return choice is True or auto_folds_orbit_tables(
