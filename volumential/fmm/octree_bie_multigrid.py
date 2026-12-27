@@ -123,6 +123,7 @@ SmootherMode = Literal[
 BasisMode = Literal["box_legendre", "trilinear_hat"]
 StrongCouplingNorm = Literal["spectral", "frobenius"]
 SchwarzVariant = Literal["auto", "as", "ras"]
+SheetSplitMode = bool | Literal["auto", "topology", "normal"]
 TopLevelMode = Literal["additive", "multiplicative"]
 List2BuildMode = Literal["skeleton", "exact_galerkin"]
 MatvecBackendMode = Literal["auto", "dense", "direct", "fmm"]
@@ -148,6 +149,7 @@ _VALID_SMOOTHER_MODES: frozenset[str] = frozenset(
 _VALID_BASIS_MODES: frozenset[str] = frozenset({"box_legendre", "trilinear_hat"})
 _VALID_STRONG_NORMS: frozenset[str] = frozenset({"spectral", "frobenius"})
 _VALID_SCHWARZ_VARIANTS: frozenset[str] = frozenset({"auto", "as", "ras"})
+_VALID_SHEET_SPLIT_STRS: frozenset[str] = frozenset({"auto", "topology", "normal"})
 
 # ---------------------------------------------------------------------------
 # 0. Self-Contained C99 + OpenMP Leaf Projection & Duffy Assembly Runtime
@@ -2064,18 +2066,38 @@ class OctreeMultigridConfig:
         Maximum fine-level 1-ring Schwarz patch size per leaf box; larger
         1-rings prioritize closest List-1 neighbors by bounding-box distance.
     sheet_split:
-        Normal-aware sheet splitting for slender bodies and close-to-touching
-        surfaces: ``"auto"`` (default) or ``True`` splits any leaf or coarse
-        box containing opposite-facing normals
-        (:math:`\\mathbf{n}_i \\cdot \\mathbf{n}_j <` ``sheet_normal_threshold``)
-        into independent orthonormal sheet bases; ``False`` disables splitting.
+        Local-sheet partitioning strategy for multi-sheet topologies, slender
+        bodies, and close-to-touching surfaces:
+
+        - ``"auto"`` (default), ``"topology"``, or ``True``: topology-general
+          :math:`k_B \\ge 1` local-sheet partitioning via box-local mesh
+          connectivity BFS (when element/node adjacency or component IDs are
+          provided) or a local 6D :math:`(\\mathbf{x}, \\mathbf{n})` proximity
+          and coplanarity graph (for pure point clouds), with connected-sheet
+          upward coarsening across child-box faces. Separates arbitrary
+          :math:`k`-way close touches, stacked parallel/concentric sheets with
+          identical normals, and multi-fiber bundles while keeping
+          :math:`Q_B^T Q_B = I`.
+        - ``"normal"``: binary/quadrant normal-hemisphere splitting based only
+          on opposite-facing normals
+          (:math:`\\mathbf{n}_i \\cdot \\mathbf{n}_j <`
+          ``sheet_normal_threshold``).
+        - ``False``: disables sheet splitting (one basis per occupied box).
     sheet_normal_threshold:
         Dot-product threshold below which opposite-facing normals trigger
-        normal-aware sheet splitting (default ``-0.3``).
+        hemisphere sub-splitting inside a single connected sheet or in
+        ``sheet_split="normal"`` mode (default ``-0.3``).
+    sheet_crease_cos:
+        Cosine threshold :math:`\\cos\\theta_{\\mathrm{split}}` for splitting
+        sharply creased edges in mesh-connectivity BFS and for requiring
+        aligned normals :math:`\\mathbf{n}_i \\cdot \\mathbf{n}_j >`
+        ``sheet_crease_cos`` in the 6D point-cloud graph (default ``0.5``,
+        i.e. :math:`60^\\circ`).
     max_sheet_splits:
-        Maximum recursive 2-means normal-hemisphere split rounds per box
-        (default ``2``: yields 2 sheets on parallel gaps/ribbons and up to 4
-        quadrants around thin circular cross-sections).
+        Maximum recursive 2-means normal-hemisphere split rounds applied to
+        any wrapped single sheet or in ``sheet_split="normal"`` mode (default
+        ``2``: yields 2 sheets on parallel gaps/ribbons and up to 4 quadrants
+        around thin circular cross-sections).
     symmetrize_operator:
         When ``True``, enforce exact symmetry ``0.5 * (B + B^T)`` on assembled
         List-1/List-2 blocks and fine diagonal blocks in scaled variables.
@@ -2124,8 +2146,9 @@ class OctreeMultigridConfig:
     auto_bottom_dof_guard: bool = True
     schwarz_variant: SchwarzVariant = "auto"
     leaf_schwarz_max_dofs: int = 256
-    sheet_split: bool | Literal["auto"] = "auto"
+    sheet_split: SheetSplitMode = "auto"
     sheet_normal_threshold: float = -0.3
+    sheet_crease_cos: float = 0.5
     max_sheet_splits: int = 2
     symmetrize_operator: bool = False
     use_compiled_c: bool = True
@@ -2198,10 +2221,21 @@ class OctreeMultigridConfig:
                 "schwarz_variant='ras' is non-symmetric and unsupported for "
                 f"SPD cycle={self.cycle!r}; use 'as' or 'auto' instead."
             )
-        if self.sheet_split not in (True, False, "auto"):
+        if not (
+            isinstance(self.sheet_split, bool)
+            or (
+                isinstance(self.sheet_split, str)
+                and self.sheet_split in _VALID_SHEET_SPLIT_STRS
+            )
+        ):
             raise ValueError(
-                "sheet_split must be True, False, or 'auto', "
+                "sheet_split must be True, False, 'auto', 'topology', or 'normal', "
                 f"got {self.sheet_split!r}"
+            )
+        if not (-1.0 <= float(self.sheet_crease_cos) < 1.0):
+            raise ValueError(
+                "sheet_crease_cos must lie in [-1.0, 1.0), "
+                f"got {self.sheet_crease_cos!r}"
             )
         if self.max_sheet_splits < 1:
             raise ValueError(
@@ -2223,8 +2257,17 @@ class OctreeMultigridConfig:
 
     @property
     def sheet_split_enabled(self) -> bool:
-        """Whether normal-aware sheet splitting is active."""
-        return self.sheet_split is True or self.sheet_split == "auto"
+        """Whether local-sheet splitting is active."""
+        return self.sheet_split is not False
+
+    @property
+    def resolved_sheet_split_mode(self) -> Literal["off", "normal", "topology"]:
+        """Resolve ``sheet_split`` to ``"off"``, ``"normal"``, or ``"topology"``."""
+        if self.sheet_split is False:
+            return "off"
+        if self.sheet_split == "normal":
+            return "normal"
+        return "topology"
 
     @property
     def is_spd_cycle(self) -> bool:
@@ -2360,6 +2403,9 @@ class OctreeMultigridStats:
     galerkin_nesting_err: float
     coarse_storage_mb: float
     n_sheet_split_boxes: tuple[int, ...] = ()
+    max_sheets_per_box: tuple[int, ...] = ()
+    sheet_split_counts_by_level: tuple[dict[int, int], ...] = ()
+    sheet_split_mode_used: str = "off"
     compiled_c_used: bool = False
     basis_kind: str = "box_legendre"
     leaf_coupled_box_fraction: float = 0.0
@@ -2441,6 +2487,514 @@ def _partition_normal_sheets(
         groups = next_groups
         if not changed:
             break
+    return groups
+
+
+@dataclass
+class _LocalSheetMeta:
+    """Per-sheet modal slice, Legendre moments, and connectivity state."""
+
+    col_start: int
+    col_end: int
+    m_poly: np.ndarray
+    mean_nrm: np.ndarray
+    w_sum: float
+    elem_ids: frozenset[int] = frozenset()
+    comp_id: int = -1
+    node_idx: np.ndarray | None = None
+    spacing: float = 0.0
+    dn_cap: float = math.inf
+
+
+def _compute_element_normals(
+    node_elem: np.ndarray,
+    normals: np.ndarray,
+    weights: np.ndarray,
+    n_elems: int,
+) -> np.ndarray:
+    """Compute area-weighted unit normal vector for each mesh element."""
+    dim = int(normals.shape[1])
+    acc = np.zeros((n_elems, dim), dtype=np.float64)
+    wn = normals * weights[:, None]
+    np.add.at(acc, node_elem, wn)
+    norms = np.linalg.norm(acc, axis=1, keepdims=True)
+    # Fallback for any zero-weight element
+    zero_mask = norms[:, 0] <= 1e-30
+    if np.any(zero_mask):
+        np.add.at(acc, node_elem, normals)
+        norms = np.linalg.norm(acc, axis=1, keepdims=True)
+    return acc / np.maximum(norms, 1e-30)
+
+
+def _refine_component_normal_wrap(
+    g_idx: np.ndarray,
+    normals_loc: np.ndarray | None,
+    *,
+    normal_threshold: float,
+    max_splits: int,
+) -> list[np.ndarray]:
+    """Split a connected sheet only when it wraps around opposite normals."""
+    if normals_loc is None or g_idx.size < 2:
+        return [g_idx]
+    sub = _partition_normal_sheets(
+        normals_loc[g_idx], threshold=normal_threshold, max_splits=max_splits
+    )
+    if len(sub) <= 1:
+        return [g_idx]
+    return [g_idx[sg] for sg in sub]
+
+
+def _partition_mesh_topology_sheets(
+    orig_idx: np.ndarray,
+    normals_loc: np.ndarray | None,
+    *,
+    node_elem: np.ndarray | None,
+    element_neighbors: Sequence[Sequence[int]] | None,
+    elem_normals: np.ndarray | None,
+    node_neighbors: Sequence[Sequence[int]] | None,
+    surface_component_ids: np.ndarray | None,
+    crease_cos: float,
+    normal_threshold: float,
+    max_splits: int,
+) -> list[tuple[np.ndarray, frozenset[int], int]]:
+    """Partition leaf-box nodes into topological surface sheets via box-local BFS.
+
+    Uses element-level adjacency (when ``node_elem`` and ``element_neighbors``
+    are provided) or direct node-level adjacency (``node_neighbors``),
+    respecting optional ``surface_component_ids`` and crease angle threshold
+    ``crease_cos``. Any connected sheet that still wraps around opposite
+    normals (``n_i . n_j < normal_threshold``) is further split so thin
+    closed tubes and ribbons separate cleanly.
+
+    Returns a list of ``(local_node_indices, entity_id_set, comp_id)``.
+    """
+    m = int(orig_idx.size)
+    if m == 0:
+        return []
+    u_nrm: np.ndarray | None = None
+    if normals_loc is not None:
+        norms = np.linalg.norm(normals_loc, axis=1, keepdims=True)
+        u_nrm = normals_loc / np.maximum(norms, 1e-30)
+
+    raw_components: list[tuple[np.ndarray, frozenset[int], int]] = []
+
+    if node_elem is not None and element_neighbors is not None:
+        e_loc = node_elem[orig_idx]
+        elem_to_pos: dict[int, list[int]] = {}
+        for pos in range(m):
+            elem_to_pos.setdefault(int(e_loc[pos]), []).append(pos)
+        local_elems = sorted(elem_to_pos.keys())
+        local_set = set(local_elems)
+
+        comp_of_elem: dict[int, int] = {}
+        if surface_component_ids is not None:
+            for e_id, pos_l in elem_to_pos.items():
+                comp_of_elem[e_id] = int(surface_component_ids[orig_idx[pos_l[0]]])
+
+        visited_e: set[int] = set()
+        for e0 in local_elems:
+            if e0 in visited_e:
+                continue
+            visited_e.add(e0)
+            queue = [e0]
+            comp_elems: list[int] = []
+            c0 = comp_of_elem.get(e0, -1)
+            while queue:
+                ec = queue.pop()
+                comp_elems.append(ec)
+                for en in element_neighbors[ec]:
+                    en_i = int(en)
+                    if en_i in visited_e or en_i not in local_set:
+                        continue
+                    if surface_component_ids is not None and (
+                        comp_of_elem.get(en_i, -1) != c0
+                    ):
+                        continue
+                    if elem_normals is not None:
+                        dot_e = float(np.dot(elem_normals[ec], elem_normals[en_i]))
+                        if dot_e < crease_cos:
+                            continue
+                    visited_e.add(en_i)
+                    queue.append(en_i)
+            pos_all: list[int] = []
+            for ec in comp_elems:
+                pos_all.extend(elem_to_pos[ec])
+            pos_all.sort()
+            raw_components.append(
+                (np.asarray(pos_all, dtype=np.int64), frozenset(comp_elems), c0)
+            )
+    elif node_neighbors is not None:
+        orig_to_pos: dict[int, int] = {
+            int(orig_idx[pos]): pos for pos in range(m)
+        }
+        visited_n = np.zeros(m, dtype=bool)
+        for p0 in range(m):
+            if visited_n[p0]:
+                continue
+            visited_n[p0] = True
+            queue = [p0]
+            comp_pos: list[int] = []
+            c0 = (
+                int(surface_component_ids[orig_idx[p0]])
+                if surface_component_ids is not None
+                else -1
+            )
+            while queue:
+                pc = queue.pop()
+                comp_pos.append(pc)
+                gc = int(orig_idx[pc])
+                for gn in node_neighbors[gc]:
+                    pn = orig_to_pos.get(int(gn))
+                    if pn is None or visited_n[pn]:
+                        continue
+                    if surface_component_ids is not None and (
+                        int(surface_component_ids[int(gn)]) != c0
+                    ):
+                        continue
+                    if (
+                        u_nrm is not None
+                        and float(np.dot(u_nrm[pc], u_nrm[pn])) < crease_cos
+                    ):
+                        continue
+                    visited_n[pn] = True
+                    queue.append(pn)
+            comp_pos.sort()
+            pos_arr = np.asarray(comp_pos, dtype=np.int64)
+            ent_set = frozenset(int(orig_idx[i]) for i in comp_pos)
+            raw_components.append((pos_arr, ent_set, c0))
+    elif surface_component_ids is not None:
+        c_loc = surface_component_ids[orig_idx]
+        for cid in np.unique(c_loc):
+            pos_arr = np.nonzero(c_loc == cid)[0].astype(np.int64)
+            raw_components.append((pos_arr, frozenset(), int(cid)))
+    else:
+        raw_components.append((np.arange(m, dtype=np.int64), frozenset(), -1))
+
+    # Refine any single topological component that wraps around opposite normals
+    out: list[tuple[np.ndarray, frozenset[int], int]] = []
+    for pos_arr, ent_set, cid in raw_components:
+        sub_groups = _refine_component_normal_wrap(
+            pos_arr,
+            u_nrm,
+            normal_threshold=normal_threshold,
+            max_splits=max_splits,
+        )
+        if len(sub_groups) == 1:
+            out.append((pos_arr, ent_set, cid))
+        else:
+            for sg in sub_groups:
+                if node_elem is not None and element_neighbors is not None:
+                    sg_ent = frozenset(int(node_elem[orig_idx[i]]) for i in sg)
+                elif node_neighbors is not None:
+                    sg_ent = frozenset(int(orig_idx[i]) for i in sg)
+                else:
+                    sg_ent = ent_set
+                out.append((sg, sg_ent, cid))
+
+    out.sort(key=lambda item: int(item[0][0]) if item[0].size > 0 else -1)
+    return out
+
+
+def _partition_point_cloud_6d_sheets(
+    coords_loc: np.ndarray,
+    normals_loc: np.ndarray,
+    box_extent: float,
+    *,
+    cos_tol: float = 0.5,
+    normal_threshold: float = -0.3,
+    max_splits: int = 2,
+) -> tuple[list[np.ndarray], float, float]:
+    """Partition leaf-box point cloud into local sheets via a 6D ``(x, n)`` graph.
+
+    Connects nodes ``(i, j)`` inside a leaf box iff they are spatially local,
+    normal-aligned (``n_i . n_j > cos_tol``), and midpoint-normal coplanar
+    (automatically detecting stacked parallel or concentric sheets with
+    identical outward normals via steep normal-aligned pairs).
+
+    Returns ``(sheet_groups, est_local_spacing, est_dn_cap)``.
+    """
+    m = int(coords_loc.shape[0])
+    if m <= 1:
+        return [np.arange(m, dtype=np.int64)], float(box_extent), math.inf
+
+    norms = np.linalg.norm(normals_loc, axis=1, keepdims=True)
+    u_nrm = normals_loc / np.maximum(norms, 1e-30)
+
+    diff = coords_loc[None, :, :] - coords_loc[:, None, :]
+    dist = np.linalg.norm(diff, axis=-1)
+    cdot = np.clip(u_nrm @ u_nrm.T, -1.0, 1.0)
+    nsum = u_nrm[:, None, :] + u_nrm[None, :, :]
+    nnorm = np.linalg.norm(nsum, axis=-1, keepdims=True)
+    nmid = nsum / np.maximum(nnorm, 1e-12)
+    dn = np.abs(np.sum(diff * nmid, axis=-1))
+    emid = dn / np.maximum(dist, 1e-30)
+
+    eye_mask = ~np.eye(m, dtype=bool)
+    aligned = (cdot > float(cos_tol)) & eye_mask
+
+    # Detect normal-stacked sheets (parallel/concentric shells with n_i . n_j ~ +1)
+    stacked = aligned & (emid > 0.65) & (dist > 1e-12)
+    dn_cap = math.inf
+    if np.any(stacked):
+        stacked_dn = np.where(stacked, dn, np.inf)
+        min_per_node = np.min(stacked_dn, axis=1)
+        valid_gaps = min_per_node[np.isfinite(min_per_node)]
+        if valid_gaps.size > 0:
+            delta_est = float(np.percentile(valid_gaps, 25))
+            dn_cap = 0.45 * delta_est
+
+    # Tangent-plane coplanar & normal-aligned candidate edges
+    valid = aligned & (emid <= 0.45)
+    if math.isfinite(dn_cap):
+        valid = valid & (dn <= dn_cap)
+
+    valid_dist = np.where(valid, dist, np.inf)
+    nn1 = np.min(valid_dist, axis=1)
+    fin = nn1[np.isfinite(nn1)]
+    if fin.size > 0:
+        est_spacing = float(np.percentile(fin, 90))
+        r_loc = min(0.75 * float(box_extent), max(3.0 * est_spacing, 1e-12))
+    else:
+        est_spacing = 0.25 * float(box_extent)
+        r_loc = 0.5 * float(box_extent)
+
+    adj = valid & (dist <= r_loc)
+    adj = adj | adj.T
+
+    visited = np.zeros(m, dtype=bool)
+    groups: list[np.ndarray] = []
+    for start in range(m):
+        if visited[start]:
+            continue
+        visited[start] = True
+        stack = [start]
+        comp: list[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            nbrs = np.nonzero(adj[u] & (~visited))[0]
+            for v in nbrs:
+                vi = int(v)
+                visited[vi] = True
+                stack.append(vi)
+        comp.sort()
+        g = np.asarray(comp, dtype=np.int64)
+        groups.extend(
+            _refine_component_normal_wrap(
+                g,
+                u_nrm,
+                normal_threshold=normal_threshold,
+                max_splits=max_splits,
+            )
+        )
+
+    groups.sort(key=lambda arr: int(arr[0]) if arr.size > 0 else -1)
+    return groups, est_spacing, dn_cap
+
+
+def _group_child_sheets_topology(
+    child_entries: list[tuple[int, _LocalSheetMeta]],
+    *,
+    child_grid_coords: np.ndarray,
+    child_centers: np.ndarray,
+    child_box_extent: float,
+    pts_p: np.ndarray,
+    nrms_p: np.ndarray | None,
+    has_mesh_adj: bool,
+    entity_neighbors: Sequence[Sequence[int]] | None,
+    entity_normals: np.ndarray | None,
+    has_comp_ids: bool,
+    crease_cos: float,
+    normal_threshold: float,
+    max_splits: int,
+) -> list[np.ndarray]:
+    """Merge sibling child sheets into connected parent sheets.
+
+    Two child sheets merge inside a parent box ONLY when they lie in distinct
+    child boxes and connect across the shared child-box boundary via mesh
+    adjacency (or 6D boundary proximity + aligned-normal coplanarity for point
+    clouds). Sheets that were already disconnected inside a child box or belong
+    to disjoint surface components are never fused.
+    """
+    n_ent = len(child_entries)
+    if n_ent <= 1:
+        return [np.arange(n_ent, dtype=np.int64)]
+
+    adj_list: list[set[int]] = [set() for _ in range(n_ent)]
+
+    if has_mesh_adj and entity_neighbors is not None:
+        # O(sum |E_c| * deg) cross-child-face mesh adjacency
+        ent_to_sheets: dict[int, list[int]] = {}
+        for ei, (_, meta) in enumerate(child_entries):
+            for ent_id in meta.elem_ids:
+                ent_to_sheets.setdefault(ent_id, []).append(ei)
+
+        for ei, (ci, meta_i) in enumerate(child_entries):
+            for ent_id in meta_i.elem_ids:
+                # Shared straddling element across child-box boundary
+                for ej in ent_to_sheets.get(ent_id, ()):
+                    if ej <= ei:
+                        continue
+                    cj, meta_j = child_entries[ej]
+                    if cj == ci:
+                        continue
+                    if has_comp_ids and meta_i.comp_id != meta_j.comp_id:
+                        continue
+                    adj_list[ei].add(ej)
+                    adj_list[ej].add(ei)
+                # Touching neighbor elements across child-box boundary
+                for nb_ent in entity_neighbors[ent_id]:
+                    nb_i = int(nb_ent)
+                    targets = ent_to_sheets.get(nb_i)
+                    if not targets:
+                        continue
+                    if entity_normals is not None:
+                        dot_e = float(
+                            np.dot(entity_normals[ent_id], entity_normals[nb_i])
+                        )
+                        if dot_e < crease_cos:
+                            continue
+                    for ej in targets:
+                        if ej == ei:
+                            continue
+                        cj, meta_j = child_entries[ej]
+                        if cj == ci:
+                            continue
+                        if has_comp_ids and meta_i.comp_id != meta_j.comp_id:
+                            continue
+                        adj_list[ei].add(ej)
+                        adj_list[ej].add(ei)
+    elif nrms_p is not None:
+        # Point-cloud 6D boundary-strip continuity check across sibling faces
+        parent_dn_cap = min((m.dn_cap for _, m in child_entries), default=math.inf)
+        # Also detect newly visible normal-stacked sheets across child boundaries
+        # if no finite dn_cap was inherited yet
+        dim = int(pts_p.shape[1])
+        for ei in range(n_ent):
+            ci, meta_i = child_entries[ei]
+            idx_i = meta_i.node_idx
+            if idx_i is None or idx_i.size == 0:
+                continue
+            for ej in range(ei + 1, n_ent):
+                cj, meta_j = child_entries[ej]
+                if cj == ci:
+                    continue
+                if has_comp_ids and meta_i.comp_id != meta_j.comp_id:
+                    continue
+                idx_j = meta_j.node_idx
+                if idx_j is None or idx_j.size == 0:
+                    continue
+
+                sp_max = max(meta_i.spacing, meta_j.spacing, 1e-12)
+                r_merge = min(0.75 * float(child_box_extent), 3.0 * sp_max)
+
+                # Filter to boundary strip along shared child-box planes
+                g_diff = child_grid_coords[ci] != child_grid_coords[cj]
+                xi = pts_p[idx_i]
+                xj = pts_p[idx_j]
+                mask_i = np.ones(idx_i.size, dtype=bool)
+                mask_j = np.ones(idx_j.size, dtype=bool)
+                for ax in range(dim):
+                    if g_diff[ax]:
+                        mid_ax = 0.5 * (
+                            float(child_centers[ci, ax])
+                            + float(child_centers[cj, ax])
+                        )
+                        mask_i &= np.abs(xi[:, ax] - mid_ax) <= r_merge
+                        mask_j &= np.abs(xj[:, ax] - mid_ax) <= r_merge
+                if not np.any(mask_i) or not np.any(mask_j):
+                    continue
+
+                si = idx_i[mask_i]
+                sj = idx_j[mask_j]
+                # Cap extreme strip sizes deterministically for O(1) cost
+                if si.size > 128:
+                    si = si[np.linspace(0, si.size - 1, 128, dtype=np.int64)]
+                if sj.size > 128:
+                    sj = sj[np.linspace(0, sj.size - 1, 128, dtype=np.int64)]
+
+                pi = pts_p[si]
+                pj = pts_p[sj]
+                ni_raw = nrms_p[si]
+                nj_raw = nrms_p[sj]
+                ni = ni_raw / np.maximum(
+                    np.linalg.norm(ni_raw, axis=1, keepdims=True), 1e-30
+                )
+                nj = nj_raw / np.maximum(
+                    np.linalg.norm(nj_raw, axis=1, keepdims=True), 1e-30
+                )
+
+                diff = pj[None, :, :] - pi[:, None, :]
+                dist = np.linalg.norm(diff, axis=-1)
+                close = dist <= r_merge
+                if not np.any(close):
+                    continue
+                cdot = np.clip(ni @ nj.T, -1.0, 1.0)
+                nsum = ni[:, None, :] + nj[None, :, :]
+                nnorm = np.linalg.norm(nsum, axis=-1, keepdims=True)
+                nmid = nsum / np.maximum(nnorm, 1e-12)
+                dn = np.abs(np.sum(diff * nmid, axis=-1))
+                emid = dn / np.maximum(dist, 1e-30)
+
+                pair_cap = min(meta_i.dn_cap, meta_j.dn_cap, parent_dn_cap)
+                stacked_pair = close & (cdot > crease_cos) & (emid > 0.65) & (
+                    dist > 1e-12
+                )
+                if np.any(stacked_pair):
+                    pair_stack_cap = 0.45 * float(
+                        np.percentile(dn[stacked_pair], 25)
+                    )
+                    pair_cap = min(pair_cap, pair_stack_cap)
+                ok = close & (cdot > crease_cos) & (emid <= 0.45)
+                if math.isfinite(pair_cap):
+                    ok = ok & (dn <= pair_cap)
+                if np.any(ok):
+                    adj_list[ei].add(ej)
+                    adj_list[ej].add(ei)
+    elif has_comp_ids:
+        # Component IDs only (without normals or mesh adjacency): merge matching IDs
+        for ei in range(n_ent):
+            ci, meta_i = child_entries[ei]
+            for ej in range(ei + 1, n_ent):
+                cj, meta_j = child_entries[ej]
+                if cj != ci and meta_i.comp_id == meta_j.comp_id:
+                    adj_list[ei].add(ej)
+                    adj_list[ej].add(ei)
+
+    # BFS connected components of child sheets
+    visited = np.zeros(n_ent, dtype=bool)
+    groups: list[np.ndarray] = []
+    cs_nrms = (
+        np.vstack([m.mean_nrm for _, m in child_entries])
+        if nrms_p is not None
+        else None
+    )
+    for start in range(n_ent):
+        if visited[start]:
+            continue
+        visited[start] = True
+        stack = [start]
+        comp: list[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj_list[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    stack.append(v)
+        comp.sort()
+        g = np.asarray(comp, dtype=np.int64)
+        # Never allow a merged coarse sheet to wrap around opposite normals
+        if cs_nrms is not None and g.size >= 2:
+            sub_g = _partition_normal_sheets(
+                cs_nrms[g], threshold=normal_threshold, max_splits=max_splits
+            )
+            for sg in sub_g:
+                groups.append(g[sg])
+        else:
+            groups.append(g)
+
+    groups.sort(key=lambda arr: int(arr[0]) if arr.size > 0 else -1)
     return groups
 
 
@@ -4711,6 +5265,10 @@ class OctreeBIEMultigrid:
         leaf_far_pair_eval: Callable[[int, int], np.ndarray] | None = None,
         eff_max_bottom_dofs: int | None = None,
         fine_near_csr: sps.csr_matrix | None = None,
+        node_elem: np.ndarray | None = None,
+        element_neighbors: Sequence[Sequence[int]] | None = None,
+        node_neighbors: Sequence[Sequence[int]] | None = None,
+        surface_component_ids: np.ndarray | None = None,
     ) -> OctreeBIEMultigrid:
         """Build the complete multilevel orthonormal or trilinear-hat hierarchy."""
         t_all0 = time.perf_counter()
@@ -4738,9 +5296,25 @@ class OctreeBIEMultigrid:
             if use_hat
             else _build_child_to_parent_shifts(dim, deg, m_idx)
         )
-        do_sheet_split = (
-            (not use_hat) and config.sheet_split_enabled and normals is not None
+        sheet_mode = (
+            "off" if use_hat else config.resolved_sheet_split_mode
         )
+        has_elem_adj = node_elem is not None and element_neighbors is not None
+        has_node_adj = (not has_elem_adj) and (node_neighbors is not None)
+        has_mesh_adj = has_elem_adj or has_node_adj
+        has_comp_ids = surface_component_ids is not None
+        do_sheet_split = False
+        sheet_mode_used = "off"
+        if sheet_mode == "normal" and normals is not None:
+            do_sheet_split = True
+            sheet_mode_used = "normal"
+        elif sheet_mode == "topology":
+            if has_mesh_adj or has_comp_ids:
+                do_sheet_split = True
+                sheet_mode_used = "topology_mesh"
+            elif normals is not None:
+                do_sheet_split = True
+                sheet_mode_used = "topology_point_cloud"
         sym_enforce = bool(
             (config.symmetrize_operator or use_energy_ortho)
             and not is_complex
@@ -4766,6 +5340,25 @@ class OctreeBIEMultigrid:
         sqrt_w_p = sqrt_w[tree.perm]
         inv_sqrt_w_p = inv_sqrt_w[tree.perm]
 
+        entity_neighbors: Sequence[Sequence[int]] | None = None
+        entity_normals: np.ndarray | None = None
+        if do_sheet_split and sheet_mode == "topology":
+            if has_elem_adj:
+                assert node_elem is not None and element_neighbors is not None
+                entity_neighbors = element_neighbors
+                if nrms is not None:
+                    entity_normals = _compute_element_normals(
+                        node_elem, nrms, wts, len(element_neighbors)
+                    )
+            elif has_node_adj:
+                assert node_neighbors is not None
+                entity_neighbors = node_neighbors
+                if nrms is not None:
+                    n_len = np.maximum(
+                        np.linalg.norm(nrms, axis=1, keepdims=True), 1e-30
+                    )
+                    entity_normals = nrms / n_len
+
         # ------------------------------------------------------------------
         # Stage 1: Exact nested bases (orthonormal box or C^0 trilinear-hat)
         # ------------------------------------------------------------------
@@ -4778,12 +5371,12 @@ class OctreeBIEMultigrid:
         n_corners = 1 << dim
 
         leaf_q_list: list[np.ndarray] = []
-        # Per-box sheet descriptors: (col_start, col_end, m_poly_s, mean_nrm, w_sum)
-        cur_sheets: list[
-            list[tuple[int, int, np.ndarray, np.ndarray, float]]
-        ] = []
+        # Per-box local sheet descriptors (arbitrary k >= 1 sheets per box)
+        cur_sheets: list[list[_LocalSheetMeta]] = []
         leaf_ranks = np.zeros(n_leaves, dtype=np.int64)
         n_split_per_level: list[int] = []
+        max_sheets_per_level: list[int] = []
+        sheet_counts_per_level: list[dict[int, int]] = []
 
         leaf_skel_coords_list: list[np.ndarray] = []
         leaf_interp_list: list[np.ndarray] = []
@@ -4793,6 +5386,8 @@ class OctreeBIEMultigrid:
         leaf_skel_counts = np.zeros(n_leaves, dtype=np.int64)
 
         n_leaf_split = 0
+        leaf_max_k = 0
+        leaf_k_counts: dict[int, int] = {}
         for b in range(n_leaves):
             s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
             n_loc = s1 - s0
@@ -4812,28 +5407,119 @@ class OctreeBIEMultigrid:
                 r_b = n_corners
                 v_b = _eval_legendre_poly_basis(xi_b, m_idx, deg)
                 cur_sheets.append([])
+                k_b = 1
             else:
                 v_b = _eval_legendre_poly_basis(xi_b, m_idx, deg)
                 wv_b = swb[:, None] * v_b
+                nb_loc = None if nrms_p is None else nrms_p[s0:s1]
+                orig_b = tree.perm[s0:s1]
 
-                if do_sheet_split and nrms_p is not None and n_loc >= 2:
-                    nb_loc = nrms_p[s0:s1]
-                    sheet_groups = _partition_normal_sheets(
-                        nb_loc,
-                        threshold=config.sheet_normal_threshold,
-                        max_splits=config.max_sheet_splits,
-                    )
+                # Partition leaf nodes into k_B >= 1 local surface sheets
+                sheet_specs: list[
+                    tuple[np.ndarray, frozenset[int], int, float, float]
+                ] = []
+                if do_sheet_split and n_loc >= 2:
+                    if sheet_mode == "normal":
+                        assert nb_loc is not None
+                        n_grps = _partition_normal_sheets(
+                            nb_loc,
+                            threshold=config.sheet_normal_threshold,
+                            max_splits=config.max_sheet_splits,
+                        )
+                        sheet_specs = [
+                            (g, frozenset(), -1, 0.0, math.inf) for g in n_grps
+                        ]
+                    elif has_mesh_adj or has_comp_ids:
+                        topo_grps = _partition_mesh_topology_sheets(
+                            orig_b,
+                            nb_loc,
+                            node_elem=node_elem,
+                            element_neighbors=element_neighbors,
+                            elem_normals=(
+                                entity_normals if has_elem_adj else None
+                            ),
+                            node_neighbors=node_neighbors,
+                            surface_component_ids=surface_component_ids,
+                            crease_cos=config.sheet_crease_cos,
+                            normal_threshold=config.sheet_normal_threshold,
+                            max_splits=config.max_sheet_splits,
+                        )
+                        if (not has_mesh_adj) and (nb_loc is not None):
+                            # Component IDs only + normals: refine each component
+                            # with 6D point-cloud graph for intra-component folds
+                            for g_c, ent_c, cid_c in topo_grps:
+                                (
+                                    sub_g,
+                                    sp_c,
+                                    cap_c,
+                                ) = _partition_point_cloud_6d_sheets(
+                                    xb[g_c],
+                                    nb_loc[g_c],
+                                    h0_full,
+                                    cos_tol=config.sheet_crease_cos,
+                                    normal_threshold=config.sheet_normal_threshold,
+                                    max_splits=config.max_sheet_splits,
+                                )
+                                for sg in sub_g:
+                                    sheet_specs.append(
+                                        (g_c[sg], ent_c, cid_c, sp_c, cap_c)
+                                    )
+                        else:
+                            sheet_specs = [
+                                (g_c, ent_c, cid_c, 0.0, math.inf)
+                                for g_c, ent_c, cid_c in topo_grps
+                            ]
+                    else:
+                        assert nb_loc is not None
+                        pc_grps, sp_b, cap_b = _partition_point_cloud_6d_sheets(
+                            xb,
+                            nb_loc,
+                            h0_full,
+                            cos_tol=config.sheet_crease_cos,
+                            normal_threshold=config.sheet_normal_threshold,
+                            max_splits=config.max_sheet_splits,
+                        )
+                        sheet_specs = [
+                            (g, frozenset(), -1, sp_b, cap_b) for g in pc_grps
+                        ]
                 else:
-                    sheet_groups = [np.arange(n_loc, dtype=np.int64)]
+                    ent_all = (
+                        frozenset(int(node_elem[i]) for i in orig_b)
+                        if has_elem_adj and node_elem is not None
+                        else (
+                            frozenset(int(i) for i in orig_b)
+                            if has_node_adj
+                            else frozenset()
+                        )
+                    )
+                    cid_all = (
+                        int(surface_component_ids[orig_b[0]])
+                        if has_comp_ids
+                        and surface_component_ids is not None
+                        and n_loc > 0
+                        else -1
+                    )
+                    sheet_specs = [
+                        (
+                            np.arange(n_loc, dtype=np.int64),
+                            ent_all,
+                            cid_all,
+                            0.25 * h0_full,
+                            math.inf,
+                        )
+                    ]
 
-                if len(sheet_groups) > 1:
+                need_pc_nodes = (
+                    do_sheet_split
+                    and sheet_mode == "topology"
+                    and (not has_mesh_adj)
+                )
+                if len(sheet_specs) > 1:
                     n_leaf_split += 1
                     q_parts: list[tuple[np.ndarray, np.ndarray]] = []
-                    box_sheets: list[
-                        tuple[int, int, np.ndarray, np.ndarray, float]
-                    ] = []
+                    box_sheets: list[_LocalSheetMeta] = []
                     col_cur = 0
-                    for g_idx in sheet_groups:
+                    for g_idx, ent_g, cid_g, sp_g, cap_g in sheet_specs:
                         q_g = _rank_revealing_orthonormal_basis(
                             wv_b[g_idx], tol=config.basis_tol
                         )
@@ -4842,16 +5528,37 @@ class OctreeBIEMultigrid:
                             continue
                         m_g = q_g.T @ wv_b[g_idx]
                         w_g = float(np.sum(wb[g_idx]))
-                        assert nrms_p is not None
-                        mn = np.sum(nrms_p[s0:s1][g_idx] * wb[g_idx, None], axis=0)
-                        mn_norm = float(np.linalg.norm(mn))
-                        mean_n = (
-                            mn / mn_norm
-                            if mn_norm > 1e-14
-                            else nrms_p[s0 + int(g_idx[0])].copy()
-                        )
+                        if nb_loc is not None:
+                            mn = np.sum(
+                                nb_loc[g_idx] * wb[g_idx, None], axis=0
+                            )
+                            mn_norm = float(np.linalg.norm(mn))
+                            mean_n = (
+                                mn / mn_norm
+                                if mn_norm > 1e-14
+                                else nb_loc[int(g_idx[0])].copy()
+                            )
+                        else:
+                            mean_n = np.zeros(dim, dtype=np.float64)
                         q_parts.append((g_idx, q_g))
-                        box_sheets.append((col_cur, col_cur + r_g, m_g, mean_n, w_g))
+                        box_sheets.append(
+                            _LocalSheetMeta(
+                                col_start=col_cur,
+                                col_end=col_cur + r_g,
+                                m_poly=m_g,
+                                mean_nrm=mean_n,
+                                w_sum=w_g,
+                                elem_ids=ent_g,
+                                comp_id=cid_g,
+                                node_idx=(
+                                    (s0 + g_idx).astype(np.int64)
+                                    if need_pc_nodes
+                                    else None
+                                ),
+                                spacing=sp_g,
+                                dn_cap=cap_g,
+                            )
+                        )
                         col_cur += r_g
                     q_b = np.zeros((n_loc, col_cur), dtype=np.float64)
                     c0_q = 0
@@ -4860,23 +5567,47 @@ class OctreeBIEMultigrid:
                         q_b[g_idx, c0_q : c0_q + rg] = q_g
                         c0_q += rg
                     cur_sheets.append(box_sheets)
+                    k_b = len(box_sheets)
                 else:
+                    g_only, ent_only, cid_only, sp_only, cap_only = sheet_specs[0]
                     q_b = _rank_revealing_orthonormal_basis(
                         wv_b, tol=config.basis_tol
                     )
                     r_b = int(q_b.shape[1])
                     m_b = q_b.T @ wv_b
                     w_b = float(np.sum(wb))
-                    if nrms_p is not None and n_loc > 0:
-                        mn = np.sum(nrms_p[s0:s1] * wb[:, None], axis=0)
+                    if nb_loc is not None and n_loc > 0:
+                        mn = np.sum(nb_loc * wb[:, None], axis=0)
                         mn_norm = float(np.linalg.norm(mn))
                         mean_n = (
-                            mn / mn_norm if mn_norm > 1e-14 else nrms_p[s0].copy()
+                            mn / mn_norm if mn_norm > 1e-14 else nb_loc[0].copy()
                         )
                     else:
                         mean_n = np.zeros(dim, dtype=np.float64)
-                    cur_sheets.append([(0, r_b, m_b, mean_n, w_b)])
+                    cur_sheets.append(
+                        [
+                            _LocalSheetMeta(
+                                col_start=0,
+                                col_end=r_b,
+                                m_poly=m_b,
+                                mean_nrm=mean_n,
+                                w_sum=w_b,
+                                elem_ids=ent_only,
+                                comp_id=cid_only,
+                                node_idx=(
+                                    (s0 + g_only).astype(np.int64)
+                                    if need_pc_nodes
+                                    else None
+                                ),
+                                spacing=sp_only,
+                                dn_cap=cap_only,
+                            )
+                        ]
+                    )
+                    k_b = 1
                 r_b = int(q_b.shape[1])
+            leaf_max_k = max(leaf_max_k, k_b)
+            leaf_k_counts[k_b] = leaf_k_counts.get(k_b, 0) + 1
             leaf_q_list.append(q_b)
             leaf_ranks[b] = r_b
 
@@ -4930,6 +5661,8 @@ class OctreeBIEMultigrid:
             leaf_dip_list.append(dip_b)
 
         n_split_per_level.append(n_leaf_split)
+        max_sheets_per_level.append(leaf_max_k)
+        sheet_counts_per_level.append(dict(sorted(leaf_k_counts.items())))
 
         # Pack level-0 padded skeleton & moment arrays
         r_pad_list: list[int] = [max(1, int(np.max(leaf_ranks)))]
@@ -5003,9 +5736,7 @@ class OctreeBIEMultigrid:
 
             p_ranks = np.zeros(n_p, dtype=np.int64)
             p_skel_counts = np.zeros(n_p, dtype=np.int64)
-            next_sheets: list[
-                list[tuple[int, int, np.ndarray, np.ndarray, float]]
-            ] = []
+            next_sheets: list[list[_LocalSheetMeta]] = []
             p_q_blocks: list[tuple[np.ndarray, np.ndarray]] = []
             p_j_blocks: list[list[tuple[int, np.ndarray]]] = []
             p_skel_coords_l: list[np.ndarray] = []
@@ -5024,6 +5755,8 @@ class OctreeBIEMultigrid:
             prev_r1 = None if r1_levels is None else r1_levels[lev - 1]
 
             n_p_split = 0
+            p_max_k = 0
+            p_k_counts: dict[int, int] = {}
             for p in range(n_p):
                 kids = c_ids[int(c_ptr[p]) : int(c_ptr[p + 1])]
                 kid_offsets: list[tuple[int, int, int]] = []
@@ -5039,42 +5772,113 @@ class OctreeBIEMultigrid:
                         off += rc
                     q_p = np.vstack(q_p_parts)
                     next_sheets.append([])
+                    k_p_box = 1
                 else:
                     # Collect child sheet entries:
-                    # (row_start, row_end, m_shifted, mean_n, w_sum)
+                    # (child_id, row_start, row_end, m_shifted, sheet_meta)
                     child_sheet_entries: list[
-                        tuple[int, int, np.ndarray, np.ndarray, float]
+                        tuple[int, int, int, np.ndarray, _LocalSheetMeta]
                     ] = []
                     off = 0
                     for c in kids:
-                        rc = int(c_ranks[c])
-                        orth_key = tuple(int(v) for v in c_orth[c])
+                        ci = int(c)
+                        rc = int(c_ranks[ci])
+                        orth_key = tuple(int(v) for v in c_orth[ci])
                         s_mat = shifts[orth_key]
-                        for sc0, sc1, m_cs, n_cs, w_cs in cur_sheets[int(c)]:
+                        for sh in cur_sheets[ci]:
                             child_sheet_entries.append(
-                                (off + sc0, off + sc1, m_cs @ s_mat, n_cs, w_cs)
+                                (
+                                    ci,
+                                    off + sh.col_start,
+                                    off + sh.col_end,
+                                    sh.m_poly @ s_mat,
+                                    sh,
+                                )
                             )
-                        kid_offsets.append((int(c), off, off + rc))
+                        kid_offsets.append((ci, off, off + rc))
                         off += rc
                     tot_child_rows = off
 
                     if do_sheet_split and len(child_sheet_entries) >= 2:
-                        cs_nrms = np.vstack([e[3] for e in child_sheet_entries])
-                        p_groups = _partition_normal_sheets(
-                            cs_nrms,
-                            threshold=config.sheet_normal_threshold,
-                            max_splits=config.max_sheet_splits,
-                        )
+                        if sheet_mode == "normal":
+                            cs_nrms = np.vstack(
+                                [e[4].mean_nrm for e in child_sheet_entries]
+                            )
+                            p_groups = _partition_normal_sheets(
+                                cs_nrms,
+                                threshold=config.sheet_normal_threshold,
+                                max_splits=config.max_sheet_splits,
+                            )
+                        else:
+                            p_groups = _group_child_sheets_topology(
+                                [(e[0], e[4]) for e in child_sheet_entries],
+                                child_grid_coords=c_lev.grid_coords,
+                                child_centers=c_lev.centers,
+                                child_box_extent=float(c_lev.box_extent),
+                                pts_p=pts_p,
+                                nrms_p=nrms_p,
+                                has_mesh_adj=has_mesh_adj,
+                                entity_neighbors=entity_neighbors,
+                                entity_normals=entity_normals,
+                                has_comp_ids=has_comp_ids,
+                                crease_cos=config.sheet_crease_cos,
+                                normal_threshold=config.sheet_normal_threshold,
+                                max_splits=config.max_sheet_splits,
+                            )
                     else:
                         p_groups = [
                             np.arange(len(child_sheet_entries), dtype=np.int64)
                         ]
 
+                    def _merge_sheet_meta(
+                        grp_idx: np.ndarray,
+                        c0_m: int,
+                        c1_m: int,
+                        m_poly_m: np.ndarray,
+                        mean_n_m: np.ndarray,
+                        w_m: float,
+                        entries: list[
+                            tuple[int, int, int, np.ndarray, _LocalSheetMeta]
+                        ] = child_sheet_entries,
+                    ) -> _LocalSheetMeta:
+                        elem_u: set[int] = set()
+                        node_parts: list[np.ndarray] = []
+                        sp_max = 0.0
+                        cap_min = math.inf
+                        cid_m = (
+                            entries[int(grp_idx[0])][4].comp_id
+                            if grp_idx.size > 0
+                            else -1
+                        )
+                        for ei_m in grp_idx:
+                            sh_m = entries[int(ei_m)][4]
+                            if sh_m.elem_ids:
+                                elem_u.update(sh_m.elem_ids)
+                            if sh_m.node_idx is not None:
+                                node_parts.append(sh_m.node_idx)
+                            sp_max = max(sp_max, sh_m.spacing)
+                            cap_min = min(cap_min, sh_m.dn_cap)
+                        merged_nodes = (
+                            np.concatenate(node_parts)
+                            if node_parts
+                            else None
+                        )
+                        return _LocalSheetMeta(
+                            col_start=c0_m,
+                            col_end=c1_m,
+                            m_poly=m_poly_m,
+                            mean_nrm=mean_n_m,
+                            w_sum=w_m,
+                            elem_ids=frozenset(elem_u),
+                            comp_id=cid_m,
+                            node_idx=merged_nodes,
+                            spacing=sp_max,
+                            dn_cap=cap_min,
+                        )
+
                     if len(p_groups) > 1:
                         n_p_split += 1
-                        p_sheet_list: list[
-                            tuple[int, int, np.ndarray, np.ndarray, float]
-                        ] = []
+                        p_sheet_list: list[_LocalSheetMeta] = []
                         qp_parts: list[tuple[list[int], np.ndarray]] = []
                         col_cur = 0
                         for grp in p_groups:
@@ -5083,13 +5887,13 @@ class OctreeBIEMultigrid:
                             n_acc = np.zeros(dim, dtype=np.float64)
                             w_acc = 0.0
                             for ei in grp:
-                                r0_e, r1_e, m_e, n_e, w_e = child_sheet_entries[
+                                _, r0_e, r1_e, m_e, sh_e = child_sheet_entries[
                                     int(ei)
                                 ]
                                 row_list.extend(range(r0_e, r1_e))
                                 h_blocks.append(m_e)
-                                n_acc += w_e * n_e
-                                w_acc += w_e
+                                n_acc += sh_e.w_sum * sh_e.mean_nrm
+                                w_acc += sh_e.w_sum
                             h_g = (
                                 np.vstack(h_blocks)
                                 if h_blocks
@@ -5105,11 +5909,20 @@ class OctreeBIEMultigrid:
                             mean_n = (
                                 n_acc / n_norm
                                 if n_norm > 1e-14
-                                else child_sheet_entries[int(grp[0])][3].copy()
+                                else child_sheet_entries[int(grp[0])][
+                                    4
+                                ].mean_nrm.copy()
                             )
                             qp_parts.append((row_list, q_g))
                             p_sheet_list.append(
-                                (col_cur, col_cur + rg, q_g.T @ h_g, mean_n, w_acc)
+                                _merge_sheet_meta(
+                                    grp,
+                                    col_cur,
+                                    col_cur + rg,
+                                    q_g.T @ h_g,
+                                    mean_n,
+                                    w_acc,
+                                )
                             )
                             col_cur += rg
                         q_p = np.zeros((tot_child_rows, col_cur), dtype=np.float64)
@@ -5120,9 +5933,11 @@ class OctreeBIEMultigrid:
                             q_p[rows_g, c0_q : c0_q + rg] = q_g
                             c0_q += rg
                         next_sheets.append(p_sheet_list)
+                        k_p_box = len(p_sheet_list)
                     else:
+                        grp0 = p_groups[0]
                         h_mat = (
-                            np.vstack([e[2] for e in child_sheet_entries])
+                            np.vstack([e[3] for e in child_sheet_entries])
                             if child_sheet_entries
                             else np.zeros((0, n_poly))
                         )
@@ -5132,23 +5947,35 @@ class OctreeBIEMultigrid:
                         rp_loc = int(q_p.shape[1])
                         n_acc = np.zeros(dim, dtype=np.float64)
                         w_acc = 0.0
-                        for _, _, _, n_e, w_e in child_sheet_entries:
-                            n_acc += w_e * n_e
-                            w_acc += w_e
+                        for _, _, _, _, sh_e in child_sheet_entries:
+                            n_acc += sh_e.w_sum * sh_e.mean_nrm
+                            w_acc += sh_e.w_sum
                         n_norm = float(np.linalg.norm(n_acc))
                         mean_n = (
                             n_acc / n_norm
                             if n_norm > 1e-14
                             else (
-                                child_sheet_entries[0][3].copy()
+                                child_sheet_entries[0][4].mean_nrm.copy()
                                 if child_sheet_entries
                                 else np.zeros(dim, dtype=np.float64)
                             )
                         )
                         next_sheets.append(
-                            [(0, rp_loc, q_p.T @ h_mat, mean_n, w_acc)]
+                            [
+                                _merge_sheet_meta(
+                                    grp0,
+                                    0,
+                                    rp_loc,
+                                    q_p.T @ h_mat,
+                                    mean_n,
+                                    w_acc,
+                                )
+                            ]
                         )
+                        k_p_box = 1
 
+                p_max_k = max(p_max_k, k_p_box)
+                p_k_counts[k_p_box] = p_k_counts.get(k_p_box, 0) + 1
                 rp = int(q_p.shape[1])
                 p_ranks[p] = rp
                 p_q_blocks.append((kids, q_p))
@@ -5207,6 +6034,8 @@ class OctreeBIEMultigrid:
                     p_r1_l.append(r1_p)
 
             n_split_per_level.append(n_p_split)
+            max_sheets_per_level.append(p_max_k)
+            sheet_counts_per_level.append(dict(sorted(p_k_counts.items())))
             r_pad_p = max(1, int(np.max(p_ranks)))
             s_pad_p = max(1, int(np.max(p_skel_counts)))
             s_pad_c = s_pad_list[lev - 1]
@@ -6648,6 +7477,11 @@ class OctreeBIEMultigrid:
             galerkin_nesting_err=0.0,
             coarse_storage_mb=float(storage_bytes) / (1024.0 * 1024.0),
             n_sheet_split_boxes=tuple(n_split_per_level[:n_eff_levels]),
+            max_sheets_per_box=tuple(max_sheets_per_level[:n_eff_levels]),
+            sheet_split_counts_by_level=tuple(
+                sheet_counts_per_level[:n_eff_levels]
+            ),
+            sheet_split_mode_used=sheet_mode_used,
             compiled_c_used=bool(compiled_c_used),
             basis_kind=str(config.basis),
             leaf_coupled_box_fraction=float(leaf_coupled_frac),
@@ -6849,6 +7683,7 @@ class OctreeBIEMultigrid:
         gamma: complex | float = 0.0,
         config: OctreeMultigridConfig | None = None,
         fine_matvec: Callable[[np.ndarray], np.ndarray] | None = None,
+        surface_component_ids: np.ndarray | None = None,
     ) -> OctreeBIEMultigrid:
         """Build :class:`OctreeBIEMultigrid` from a compressed BBQ operator.
 
@@ -7135,6 +7970,7 @@ class OctreeBIEMultigrid:
 
             return l1_out, d0_list, fine_l1, False
 
+        bbq_node_elem = np.arange(nodes_all.shape[0], dtype=np.int64) // n_b
         return cls._assemble_from_leaf_near_blocks(
             nodes=nodes_all,
             normals=nrms_all,
@@ -7150,6 +7986,9 @@ class OctreeBIEMultigrid:
             is_complex=is_cplx,
             fine_matvec=fine_matvec,
             eff_max_bottom_dofs=eff_bot_dofs,
+            node_elem=bbq_node_elem,
+            element_neighbors=surf.touching_neighbors,
+            surface_component_ids=surface_component_ids,
         )
 
     @classmethod
@@ -7169,6 +8008,8 @@ class OctreeBIEMultigrid:
         config: OctreeMultigridConfig | None = None,
         fine_matvec: Callable[[np.ndarray], np.ndarray] | None = None,
         delta_near_bsr: sps.bsr_matrix | None = None,
+        element_neighbors: Sequence[Sequence[int]] | None = None,
+        surface_component_ids: np.ndarray | None = None,
     ) -> OctreeBIEMultigrid:
         """Build :class:`OctreeBIEMultigrid` from any element-based BIE operator.
 
@@ -7601,6 +8442,9 @@ class OctreeBIEMultigrid:
             is_complex=is_cplx,
             fine_matvec=fine_matvec,
             eff_max_bottom_dofs=eff_bot_dofs,
+            node_elem=node_elem if element_neighbors is not None else None,
+            element_neighbors=element_neighbors,
+            surface_component_ids=surface_component_ids,
         )
 
     @classmethod
@@ -7617,6 +8461,10 @@ class OctreeBIEMultigrid:
         gamma: complex | float = 0.0,
         config: OctreeMultigridConfig | None = None,
         r_rcip_blocks: Sequence[tuple[np.ndarray, np.ndarray]] | None = None,
+        element_offsets: np.ndarray | None = None,
+        element_neighbors: Sequence[Sequence[int]] | None = None,
+        node_neighbors: Sequence[Sequence[int]] | None = None,
+        surface_component_ids: np.ndarray | None = None,
     ) -> OctreeBIEMultigrid:
         """Build :class:`OctreeBIEMultigrid` from an explicit BIE matrix.
 
@@ -7742,6 +8590,13 @@ class OctreeBIEMultigrid:
                 l1_out[k_p, : qt.shape[1], : qs.shape[1]] = qt.T @ sub_s @ qs
             return l1_out, d0_list, fine_l1, False
 
+        mat_node_elem: np.ndarray | None = None
+        if element_offsets is not None and element_neighbors is not None:
+            e_off_m = np.asarray(element_offsets, dtype=np.int64)
+            mat_node_elem = np.empty(n, dtype=np.int64)
+            for e_m in range(int(e_off_m.size - 1)):
+                mat_node_elem[int(e_off_m[e_m]) : int(e_off_m[e_m + 1])] = e_m
+
         return cls._assemble_from_leaf_near_blocks(
             nodes=pts,
             normals=normals,
@@ -7758,6 +8613,10 @@ class OctreeBIEMultigrid:
             r_rcip_leaf_blocks=r_leaf_blocks,
             exact_galerkin_matrix=mat if use_exact_l2 else None,
             fine_matvec=lambda v: mat @ v,
+            node_elem=mat_node_elem,
+            element_neighbors=element_neighbors,
+            node_neighbors=node_neighbors,
+            surface_component_ids=surface_component_ids,
         )
 
 
@@ -8923,6 +9782,145 @@ def make_two_fiber_bundle_tri_mesh(
     )
 
 
+def make_three_spheres_tri_mesh(
+    gap: float = 1e-2,
+    *,
+    subdivisions: int = 2,
+    quad_order: int = 4,
+    radius: float = 1.0,
+    angle_deg: float = 17.0,
+) -> TriangularSurfaceMesh:
+    """Build three close-to-touching curved spheres in an equilateral triple kiss.
+
+    Places three curved spheres of radius ``radius`` at the vertices of an
+    equilateral triangle with exact pairwise surface-to-surface separation
+    ``gap``, forming a :math:`120^\\circ` triple junction rotated by
+    ``angle_deg`` so octree split planes do not artificially bisect the gap.
+    """
+    if gap <= 0.0:
+        raise ValueError(f"gap must be > 0, got {gap!r}")
+    if radius <= 0.0:
+        raise ValueError(f"radius must be > 0, got {radius!r}")
+    base = make_icosphere_tri_mesh(
+        subdivisions=subdivisions,
+        quad_order=quad_order,
+        axes=(radius, radius, radius),
+    )
+    circum_r = (2.0 * float(radius) + float(gap)) / math.sqrt(3.0)
+    ang0 = math.radians(float(angle_deg))
+    spheres = [
+        _translate_tri_mesh(
+            base,
+            np.array(
+                [
+                    circum_r * math.cos(ang0 + 2.0 * math.pi * k / 3.0),
+                    circum_r * math.sin(ang0 + 2.0 * math.pi * k / 3.0),
+                    0.0,
+                ],
+                dtype=np.float64,
+            ),
+        )
+        for k in range(3)
+    ]
+    return combine_tri_meshes(
+        spheres,
+        name=f"three_spheres_gap{gap:g}_sub{subdivisions}_q{quad_order}",
+    )
+
+
+def make_concentric_shells_tri_mesh(
+    radii: Sequence[float] = (1.0, 1.02, 1.04),
+    *,
+    subdivisions: int = 2,
+    quad_order: int = 4,
+    axes_scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> TriangularSurfaceMesh:
+    """Build concentric nested curved shells sharing identical outward normals.
+
+    Constructs ``len(radii)`` nested spherical or ellipsoidal shells with
+    outward unit normals (:math:`\\mathbf{n}_i \\cdot \\mathbf{n}_j = +1` across
+    shells), providing a direct stress test where binary normal-hemisphere
+    splitting detects zero splits while topology-general local-sheet splitting
+    separates every shell cleanly.
+    """
+    r_vals = [float(r) for r in radii]
+    if len(r_vals) < 2:
+        raise ValueError(f"radii must contain at least 2 shells, got {radii!r}")
+    if any(r <= 0.0 for r in r_vals):
+        raise ValueError(f"all shell radii must be > 0, got {radii!r}")
+    if len(set(r_vals)) != len(r_vals):
+        raise ValueError(f"shell radii must be distinct, got {radii!r}")
+    ax0, ax1, ax2 = (float(a) for a in axes_scale)
+    if ax0 <= 0.0 or ax1 <= 0.0 or ax2 <= 0.0:
+        raise ValueError(f"axes_scale entries must be > 0, got {axes_scale!r}")
+    shells = [
+        make_icosphere_tri_mesh(
+            subdivisions=subdivisions,
+            quad_order=quad_order,
+            axes=(r * ax0, r * ax1, r * ax2),
+        )
+        for r in r_vals
+    ]
+    r_tag = "_".join(f"{r:g}" for r in r_vals)
+    return combine_tri_meshes(
+        shells,
+        name=f"concentric_shells_{r_tag}_sub{subdivisions}_q{quad_order}",
+    )
+
+
+def make_three_fiber_bundle_tri_mesh(
+    *,
+    aspect_ratio: float = 30.0,
+    gap: float = 1e-2,
+    n_z: int = 20,
+    n_theta: int = 8,
+    quad_order: int = 4,
+    half_length: float = 1.0,
+    angle_deg: float = 17.0,
+) -> TriangularSurfaceMesh:
+    """Build a 3-fiber close-to-touching slender bundle in an equilateral trio.
+
+    Arranges three curved prolate spheroids of aspect ratio ``aspect_ratio``
+    in an equilateral triangle with exact equatorial pairwise separation
+    ``gap``, forming a slender :math:`120^\\circ` triple-fiber bundle.
+    """
+    if gap <= 0.0:
+        raise ValueError(f"gap must be > 0, got {gap!r}")
+    if aspect_ratio < 1.0:
+        raise ValueError(f"aspect_ratio must be >= 1, got {aspect_ratio!r}")
+    a_rad = float(half_length) / float(aspect_ratio)
+    fiber = make_prolate_spheroid_tri_mesh(
+        aspect_ratio=aspect_ratio,
+        n_z=n_z,
+        n_theta=n_theta,
+        quad_order=quad_order,
+        half_length=half_length,
+    )
+    circum_r = (2.0 * a_rad + float(gap)) / math.sqrt(3.0)
+    ang0 = math.radians(float(angle_deg))
+    fibers = [
+        _translate_tri_mesh(
+            fiber,
+            np.array(
+                [
+                    circum_r * math.cos(ang0 + 2.0 * math.pi * k / 3.0),
+                    circum_r * math.sin(ang0 + 2.0 * math.pi * k / 3.0),
+                    0.0,
+                ],
+                dtype=np.float64,
+            ),
+        )
+        for k in range(3)
+    ]
+    return combine_tri_meshes(
+        fibers,
+        name=(
+            f"three_fiber_bundle_ar{aspect_ratio:g}_gap{gap:g}"
+            f"_{n_z}x{n_theta}_q{quad_order}"
+        ),
+    )
+
+
 class TriangularSurfaceBIEOperator:
     """High-order BIE operator on an unstructured triangular mesh.
 
@@ -9377,7 +10375,11 @@ class TriangularSurfaceBIEOperator:
         return out
 
     def build_multigrid(
-        self, config: OctreeMultigridConfig | None = None
+        self,
+        config: OctreeMultigridConfig | None = None,
+        *,
+        use_mesh_connectivity: bool = True,
+        surface_component_ids: np.ndarray | None = None,
     ) -> OctreeBIEMultigrid:
         """Build the mesh-generic :class:`OctreeBIEMultigrid` preconditioner."""
         return OctreeBIEMultigrid.from_element_operator(
@@ -9394,6 +10396,10 @@ class TriangularSurfaceBIEOperator:
             config=config,
             fine_matvec=self.matvec,
             delta_near_bsr=self._delta_near_bsr,
+            element_neighbors=(
+                self.mesh.touching_neighbors if use_mesh_connectivity else None
+            ),
+            surface_component_ids=surface_component_ids,
         )
 
 
@@ -10265,6 +11271,16 @@ class TriangularHypersingularBIEOperator:
             if cfg.basis == "trilinear_hat"
             else None
         )
+        dof_adj_sets: list[set[int]] = [set() for _ in range(self.n_dofs)]
+        for ti in range(self.n_triangles):
+            d_row = self.elem_dofs[ti]
+            for a_i in range(self.n_loc):
+                da = int(d_row[a_i])
+                for b_i in range(a_i + 1, self.n_loc):
+                    db = int(d_row[b_i])
+                    dof_adj_sets[da].add(db)
+                    dof_adj_sets[db].add(da)
+        dof_neighbors = tuple(tuple(sorted(s)) for s in dof_adj_sets)
         return OctreeBIEMultigrid._assemble_from_leaf_near_blocks(
             nodes=self.dof_nodes,
             normals=self.dof_normals,
@@ -10284,6 +11300,7 @@ class TriangularHypersingularBIEOperator:
             rank1_stab_alpha=self.stab_alpha,
             leaf_far_pair_eval=_eval_leaf_far_pair,
             fine_near_csr=near_perm_csr,
+            node_neighbors=dof_neighbors,
         )
 
 
@@ -10470,6 +11487,7 @@ class AnisotropicPatchBIEOperator:
             near_blocks=self.near_blocks,
             config=config,
             fine_matvec=self.matvec,
+            element_neighbors=self.surface.touching_neighbors,
         )
 
 

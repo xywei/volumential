@@ -27,8 +27,11 @@ from volumential.fmm.octree_bie_multigrid import (
     build_occupied_box_tree,
     eval_multigrid_dl_kernel,
     eval_multigrid_sl_kernel,
+    make_concentric_shells_tri_mesh,
     make_icosphere_tri_mesh,
     make_prolate_spheroid_tri_mesh,
+    make_three_fiber_bundle_tri_mesh,
+    make_three_spheres_tri_mesh,
     make_triangulated_wavy_torus_mesh,
     make_twisted_ribbon_tri_mesh,
     make_two_fiber_bundle_tri_mesh,
@@ -1347,3 +1350,205 @@ def test_wave4_config_validation_guards() -> None:
             smoother="list1_strong_coupling",
             schwarz_variant="ras",
         )
+
+
+def test_topology_general_three_spheres_mesh_and_pointcloud_k3() -> None:
+    """Verify k=3 sheets, exact R_l P_l=I & Galerkin nesting on 3-sphere kiss."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([[3.5, -2.8, 3.1]], dtype=np.float64)
+    mesh = make_three_spheres_tri_mesh(gap=1e-2, subdivisions=1, quad_order=4)
+    op = TriangularSurfaceBIEOperator(
+        mesh,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=6,
+        near_distance_factor=0.9,
+    )
+    rhs = eval_multigrid_sl_kernel(mesh.nodes, x_ext, spec)[:, 0]
+    res_u = solve_bie_gmres_mg(op.matvec, rhs, tol=1e-7, restart=60, maxiter=4)
+    assert res_u.converged
+
+    cfg_topo = OctreeMultigridConfig(
+        sheet_split="topology",
+        max_sheet_splits=1,
+        smoother="list1_strong_coupling",
+        strong_coupling_tol=0.2,
+        leaf_schwarz_max_dofs=160,
+        poly_degree=2,
+        max_leaf_nodes=48,
+        max_bottom_dofs=256,
+        min_coarse_levels=2,
+    )
+    # 1. Mesh-connectivity BFS path
+    mg_mesh = op.build_multigrid(cfg_topo, use_mesh_connectivity=True)
+    assert mg_mesh.stats.sheet_split_mode_used == "topology_mesh"
+    assert max(mg_mesh.stats.max_sheets_per_box) >= 3
+    assert any(
+        d.get(3, 0) > 0 for d in mg_mesh.stats.sheet_split_counts_by_level
+    )
+    assert mg_mesh.stats.orthonormality_max_err < 1e-14
+    assert mg_mesh.stats.galerkin_nesting_err < 1e-14
+    res_mesh = solve_bie_gmres_mg(
+        op.matvec, rhs, preconditioner=mg_mesh, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_mesh.converged
+    assert res_mesh.n_iterations < res_u.n_iterations
+    assert res_mesh.n_iterations <= 12
+
+    # 2. Pure 6D (x, n) point-cloud path (zero mesh connectivity!)
+    mg_pc = op.build_multigrid(cfg_topo, use_mesh_connectivity=False)
+    assert mg_pc.stats.sheet_split_mode_used == "topology_point_cloud"
+    assert max(mg_pc.stats.max_sheets_per_box) >= 3
+    assert any(
+        d.get(3, 0) > 0 for d in mg_pc.stats.sheet_split_counts_by_level
+    )
+    assert mg_pc.stats.orthonormality_max_err < 1e-14
+    assert mg_pc.stats.galerkin_nesting_err < 1e-14
+    res_pc = solve_bie_gmres_mg(
+        op.matvec, rhs, preconditioner=mg_pc, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_pc.converged
+    assert res_pc.n_iterations < res_u.n_iterations
+    assert res_pc.n_iterations <= 12
+    assert _rel_l2(res_mesh.solution, res_pc.solution) < 1e-6
+
+
+def test_topology_general_concentric_three_shells_identical_normals() -> None:
+    """Verify k=3 sheets on identical-normal 3-shell stack vs k=1 binary normal."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([[3.5, -2.8, 3.1]], dtype=np.float64)
+    mesh = make_concentric_shells_tri_mesh(
+        radii=(1.0, 1.02, 1.04), subdivisions=1, quad_order=4
+    )
+    n_sh = mesh.n_nodes // 3
+    # Verify shells share identical outward unit normals (n_1 . n_2 == +1)
+    dots_12 = np.sum(mesh.normals[:n_sh] * mesh.normals[n_sh : 2 * n_sh], axis=1)
+    dots_23 = np.sum(
+        mesh.normals[n_sh : 2 * n_sh] * mesh.normals[2 * n_sh :], axis=1
+    )
+    assert float(np.min(dots_12)) > 0.999999
+    assert float(np.min(dots_23)) > 0.999999
+
+    op = TriangularSurfaceBIEOperator(
+        mesh,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=6,
+        near_distance_factor=0.9,
+    )
+    u_ext = eval_multigrid_sl_kernel(mesh.nodes, x_ext, spec)[:, 0]
+    rhs = u_ext.copy()
+    rhs[n_sh : 2 * n_sh] = -u_ext[n_sh : 2 * n_sh]
+    rhs[2 * n_sh :] = 0.5 * u_ext[2 * n_sh :]
+
+    base_kw = {
+        "poly_degree": 2,
+        "max_leaf_nodes": 48,
+        "max_bottom_dofs": 384,
+        "min_coarse_levels": 2,
+        "smoother": "block_jacobi",
+    }
+    res_u = solve_bie_gmres_mg(op.matvec, rhs, tol=1e-7, restart=60, maxiter=4)
+    assert res_u.converged
+
+    # Binary normal-hemisphere split sees 0 leaf splits (all normals aligned)
+    mg_norm = op.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split="normal",
+            max_sheet_splits=1,
+            **base_kw,  # type: ignore[arg-type]
+        )
+    )
+    assert mg_norm.stats.sheet_split_mode_used == "normal"
+    assert mg_norm.stats.max_sheets_per_box[0] == 1
+    assert mg_norm.stats.n_sheet_split_boxes[0] == 0
+    res_norm = solve_bie_gmres_mg(
+        op.matvec, rhs, preconditioner=mg_norm, tol=1e-7, restart=60, maxiter=4
+    )
+
+    # Topology-general splitting under "topology" (mesh & point-cloud) and "auto"
+    for mode, use_conn in (
+        ("topology", True),
+        ("topology", False),
+        ("auto", True),
+    ):
+        mg_t = op.build_multigrid(
+            OctreeMultigridConfig(
+                sheet_split=mode,  # type: ignore[arg-type]
+                max_sheet_splits=1,
+                **base_kw,  # type: ignore[arg-type]
+            ),
+            use_mesh_connectivity=use_conn,
+        )
+        assert mg_t.stats.max_sheets_per_box[0] == 3
+        assert mg_t.stats.sheet_split_counts_by_level[0].get(3, 0) > 0
+        # Coarse levels must preserve disconnected shells without fusing
+        assert all(k >= 3 for k in mg_t.stats.max_sheets_per_box)
+        assert mg_t.stats.orthonormality_max_err < 1e-14
+        assert mg_t.stats.galerkin_nesting_err < 1e-14
+        res_t = solve_bie_gmres_mg(
+            op.matvec, rhs, preconditioner=mg_t, tol=1e-7, restart=60, maxiter=4
+        )
+        assert res_t.converged
+        assert res_t.n_iterations < res_u.n_iterations
+        assert res_t.n_iterations < res_norm.n_iterations
+        assert _rel_l2(res_t.solution, res_u.solution) < 1e-6
+
+
+def test_topology_general_three_fiber_bundle_and_validation_guards() -> None:
+    """Verify 3-fiber slender bundle topology sheets and config/mesh guards."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([[3.5, -2.8, 3.1]], dtype=np.float64)
+    mesh = make_three_fiber_bundle_tri_mesh(
+        aspect_ratio=30.0, gap=1e-2, n_z=12, n_theta=8, quad_order=4
+    )
+    op = TriangularSurfaceBIEOperator(
+        mesh,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=6,
+        near_distance_factor=0.9,
+    )
+    rhs = eval_multigrid_sl_kernel(mesh.nodes, x_ext, spec)[:, 0]
+    mg = op.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split="topology",
+            max_sheet_splits=1,
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.2,
+            leaf_schwarz_max_dofs=160,
+            poly_degree=2,
+            max_leaf_nodes=64,
+            max_bottom_dofs=384,
+            min_coarse_levels=2,
+        )
+    )
+    assert max(mg.stats.max_sheets_per_box) >= 3
+    assert mg.stats.orthonormality_max_err < 1e-14
+    assert mg.stats.galerkin_nesting_err < 1e-14
+    res_u = solve_bie_gmres_mg(op.matvec, rhs, tol=1e-7, restart=60, maxiter=4)
+    res_m = solve_bie_gmres_mg(
+        op.matvec, rhs, preconditioner=mg, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_m.converged
+    assert res_m.n_iterations < res_u.n_iterations
+
+    # Validation guards for new topology-general parameters & mesh builders
+    with pytest.raises(ValueError, match="sheet_crease_cos"):
+        OctreeMultigridConfig(sheet_crease_cos=1.0)
+    with pytest.raises(ValueError, match="sheet_crease_cos"):
+        OctreeMultigridConfig(sheet_crease_cos=-1.5)
+    with pytest.raises(ValueError, match="gap must be > 0"):
+        make_three_spheres_tri_mesh(gap=0.0)
+    with pytest.raises(ValueError, match="at least 2 shells"):
+        make_concentric_shells_tri_mesh(radii=(1.0,))
+    with pytest.raises(ValueError, match="distinct"):
+        make_concentric_shells_tri_mesh(radii=(1.0, 1.0))
+    with pytest.raises(ValueError, match="gap must be > 0"):
+        make_three_fiber_bundle_tri_mesh(gap=0.0)
