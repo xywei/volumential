@@ -44,29 +44,17 @@ see for example Hackbusch, `doi:10.1007/s00211-008-0171-9
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from loopty import Rows
 
-from volumential._runtime.native_c_backend import (
-    NativeCKernel,
-    NativeCUnavailableError,
-    native_c_available,
-    zero_array_native_c,
-)
+from volumential._runtime.native_c_backend import native_c_available
 
 
 #: Values of the user option ``list1_fold``.
 List1Fold = bool | Literal["auto"]
-
-#: Bytes of packed data one thread works on at a time (about one L2 cache).
-_CHUNK_BYTES: int = 768 * 1024
-
-#: Chunks a pattern is cut into where it has enough rows.
-_MIN_CHUNKS: int = 16
 
 #: Smallest uniform grid that ``list1_fold="auto"`` folds (measured break-even).
 _AUTO_MIN_BOXES: int = 64
@@ -140,13 +128,6 @@ def parity_sign(code: Any, parity: Any) -> np.ndarray:
     )
 
 
-def _host_tile_rows() -> int:
-    """Rows of the register tile: 12 with 32 vector registers, else 6."""
-    from loopty.backends.c_isa_simd import detect_host_c_isa
-
-    return 12 if "avx512" in repr(detect_host_c_isa()).lower() else 6
-
-
 @dataclass(frozen=True)
 class FoldPattern:
     """One interaction matrix and all box pairs that use it up to reflections.
@@ -178,22 +159,21 @@ class FoldReport:
 
 
 @dataclass(frozen=True)
-class _Classes:
-    """Modes of one side grouped by parity class, and their padded panels."""
+class _Panels:
+    """Target modes in panels of *width* modes that have one parity class."""
 
     parity: np.ndarray
-    members: tuple[np.ndarray, ...]
     panel_class: np.ndarray
-    panel_modes: np.ndarray  # (n_panel, width), -1 where padded
+    modes: np.ndarray  # (n_panel, width), -1 where padded
     position: np.ndarray  # mode -> flat padded position
 
     @classmethod
-    def build(cls, parity: np.ndarray, width: int) -> _Classes:
+    def build(cls, parity: np.ndarray, width: int) -> _Panels:
         par = np.asarray(parity, dtype=np.int64) & 7
-        members = tuple(np.flatnonzero(par == k) for k in range(8))
         cls_list: list[int] = []
         rows: list[np.ndarray] = []
-        for k, idx in enumerate(members):
+        for k in range(8):
+            idx = np.flatnonzero(par == k)
             for start in range(0, idx.size, width):
                 row = np.full(width, -1, dtype=np.int64)
                 part = idx[start : start + width]
@@ -205,13 +185,51 @@ class _Classes:
         flat = modes.ravel()
         used = np.flatnonzero(flat >= 0)
         position[flat[used]] = used
-        return cls(
-            par, members, np.asarray(cls_list, dtype=np.int32), modes, position
-        )
+        return cls(par, np.asarray(cls_list, dtype=np.int64), modes, position)
+
+
+@dataclass(frozen=True)
+class SourceLayout:
+    """An order of the source modes: blocks of modes that share some parity bits.
+
+    :arg idx: ``(n_block, n_j)`` mode numbers; short blocks repeat mode 0.
+    :arg blocks: the modes of each block without the padding.
+    :arg block_of: parity bits of a block to its number, -1 if there is none.
+    """
+
+    idx: np.ndarray
+    blocks: tuple[np.ndarray, ...]
+    block_of: np.ndarray
+
+
+@dataclass(frozen=True)
+class FoldStep:
+    """The rows of one matrix: one row is one product that boxes share.
+
+    The three stages and all arrays are those of the kernels in
+    :mod:`._list1_fold_kernels`. With ``n_in == 1`` there is nothing to add
+    before the product, and row ``r`` reads the source box ``in_box[r, 0]``.
+    Nothing here depends on the backend, on threads or on tiles.
+    """
+
+    layout: int
+    n_in: int
+    n_out: int
+    n_rows: int
+    multiplications: int
+    in_box: np.ndarray
+    in_wt: np.ndarray
+    in_sgn: np.ndarray
+    x_blk: np.ndarray
+    t_pan: np.ndarray
+    out_row: np.ndarray
+    out_slot: np.ndarray
+    out_wt: np.ndarray
+    out_box: np.ndarray
 
 
 def _active_differences(
-    matrix: np.ndarray, src: _Classes, tgt: _Classes, tol: float
+    matrix: np.ndarray, src_par: np.ndarray, tgt_par: np.ndarray, tol: float
 ) -> np.ndarray:
     """Return for which ``d = k ^ s`` some block ``T[k, s]`` is not zero."""
     mag = np.abs(matrix)
@@ -219,12 +237,10 @@ def _active_differences(
     active = np.zeros(8, dtype=bool)
     if largest == 0.0:
         return active
-    for s, rows in enumerate(src.members):
-        if rows.size == 0:
-            continue
-        col_max = mag[rows].max(axis=0)
-        for k, cols in enumerate(tgt.members):
-            if cols.size and float(col_max[cols].max()) > tol * largest:
+    for s in np.unique(src_par):
+        col_max = mag[src_par == s].max(axis=0)
+        for k in np.unique(tgt_par):
+            if float(col_max[tgt_par == k].max()) > tol * largest:
                 active[k ^ s] = True
     return active
 
@@ -259,34 +275,31 @@ def _occurrence(keys: np.ndarray) -> np.ndarray:
     return occ
 
 
-class _Step:
-    """One compiled call: a kernel, its fixed arguments, and its counts."""
+def _slot_bits(codes: np.ndarray, bits: tuple[int, ...]) -> np.ndarray:
+    """Pack the given bits of *codes* next to each other."""
+    codes = np.asarray(codes, dtype=np.int64)
+    out = np.zeros(codes.shape, dtype=np.int64)
+    for j, b in enumerate(bits):
+        out |= ((codes >> b) & 1) << j
+    return out
 
-    def __init__(
-        self,
-        kern: NativeCKernel,
-        fixed: dict[str, Any],
-        *,
-        n_products: int,
-        multiplications: int,
-    ) -> None:
-        self.kern = kern
-        self.fixed = fixed
-        self.n_products = n_products
-        self.multiplications = multiplications
 
-    def arrays(self) -> Iterable[tuple[str, np.ndarray]]:
-        for name, val in self.fixed.items():
-            if isinstance(val, Rows):
-                yield name, val.values
-                if name == "out_row":
-                    yield "offsets", val.offsets
-            elif isinstance(val, np.ndarray):
-                yield name, val
+def aligned_empty(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
+    """Return an uninitialized array that starts on a cache line."""
+    dt = np.dtype(dtype)
+    size = int(np.prod(shape, dtype=np.int64)) * dt.itemsize
+    raw = np.empty(size + 64, dtype=np.uint8)
+    start = -raw.ctypes.data % 64
+    return raw[start : start + size].view(dt).reshape(shape)
 
 
 class List1FoldPlan:
-    """Compiled folded apply of a fixed set of box pairs.
+    """Folded apply of a fixed set of box pairs, for every backend.
+
+    The plan says which boxes share which products. It holds plain arrays and
+    needs neither a compiler nor a device. :meth:`apply` runs it with compiled C,
+    :meth:`apply_opencl` on an OpenCL queue. Both use the kernels of
+    :mod:`._list1_fold_kernels`.
 
     :arg patterns: the interaction matrices with their pairs.
     :arg src_parity: parity class (3 bits) of every source mode.
@@ -306,10 +319,6 @@ class List1FoldPlan:
         n_tbox: int,
         dtype: Any,
     ) -> None:
-        if not native_c_available():
-            raise NativeCUnavailableError(
-                "the folded List 1 apply needs a working C99 compiler"
-            )
         self.dtype = np.dtype(dtype)
         if self.dtype.char not in "fdFD":
             raise ValueError(
@@ -318,20 +327,20 @@ class List1FoldPlan:
         self.n_sbox, self.n_tbox = int(n_sbox), int(n_tbox)
         self.n_src, self.n_tgt = int(np.size(src_parity)), int(np.size(tgt_parity))
         # Complex modes are stored as pairs of real modes of the same parity.
-        self._parts = 2 if self.dtype.kind == "c" else 1
-        self._real = np.dtype(self.dtype.char.lower())
-        self._single = self._real.char == "f"
-        self._width = 16 if self._single else 8
-        self._tile_r = _host_tile_rows()
-        # Sources are sorted by class once per apply, so that the products read
-        # contiguous data.
-        par_s = np.repeat(np.asarray(src_parity, dtype=np.int64) & 7, self._parts)
-        self._src_order = np.argsort(par_s, kind="stable").astype(np.int32)
-        self._src = _Classes.build(par_s[self._src_order], self._width)
-        self._tgt = _Classes.build(np.repeat(tgt_parity, self._parts), self._width)
-        self._m_src = int(self._src.parity.size)
-        self._n_pan = int(self._tgt.panel_class.size)
-        self._steps: list[_Step] = []
+        self.parts = 2 if self.dtype.kind == "c" else 1
+        self.real_dtype = np.dtype(self.dtype.char.lower())
+        #: Target modes per panel: 64 bytes, one or two vectors on current CPUs.
+        self.width = 64 // self.real_dtype.itemsize
+        self._src_par = np.repeat(
+            np.asarray(src_parity, dtype=np.int64) & 7, self.parts
+        )
+        self._tgt = _Panels.build(np.repeat(tgt_parity, self.parts), self.width)
+        self.n_panel = int(self._tgt.panel_class.size)
+        #: Position of every target mode among the padded panels.
+        self.tgt_position = self._tgt.position
+        self.layouts: list[SourceLayout] = []
+        self._layout_of: dict[int, int] = {}
+        self.steps: list[FoldStep] = []
         n_pairs = 0
         for pat in patterns:
             if pat.matrix.shape != (self.n_src, self.n_tgt):
@@ -342,63 +351,85 @@ class List1FoldPlan:
             n_pairs += int(pat.tbox.size)
             if pat.tbox.size:
                 self._add_pattern(pat)
-        # The arrays of a step never change, so each call is bound once. An
-        # unbound call checks its arguments again, which costs more than the
-        # products of a small tree.
-        self._x_sorted = np.empty((self.n_sbox, self._m_src), dtype=self._real)
-        self._u_sorted = np.empty(
-            (self.n_tbox, self._n_pan, self._width), dtype=self._real
-        )
-        self._lock = threading.Lock()
-        self._calls = [
-            step.kern.bind(src=self._x_sorted, u=self._u_sorted, **step.fixed)
-            for step in self._steps
-        ]
-        seen: set[int] = set()
-        table_bytes = index_bytes = 0
-        for step in self._steps:
-            for name, arr in step.arrays():
-                if id(arr) in seen:
-                    continue
-                seen.add(id(arr))
-                if name == "t_pan":
-                    table_bytes += int(arr.nbytes)
-                else:
-                    index_bytes += int(arr.nbytes)
+        tables = {id(s.t_pan): s.t_pan.nbytes for s in self.steps}
+        index = {
+            id(arr): arr.nbytes
+            for s in self.steps
+            for arr in vars(s).values()
+            if isinstance(arr, np.ndarray) and id(arr) not in tables
+        }
         self.report = FoldReport(
             n_pairs=n_pairs,
-            n_products=sum(s.n_products for s in self._steps),
-            multiplications=sum(s.multiplications for s in self._steps),
-            pair_multiplications=(
-                n_pairs * self.n_src * self.n_tgt * self._parts**2
+            n_products=sum(s.n_rows for s in self.steps),
+            multiplications=sum(s.multiplications for s in self.steps),
+            pair_multiplications=n_pairs * self.n_src * self.n_tgt * self.parts**2,
+            table_bytes=int(sum(tables.values())),
+            index_bytes=int(
+                sum(index.values()) + sum(a.idx.nbytes for a in self.layouts)
             ),
-            table_bytes=table_bytes,
-            index_bytes=index_bytes,
         )
+        self._runners: dict[Any, Any] = {}
+        self._lock = threading.Lock()
 
-    # {{{ plan
+    def __getstate__(self) -> dict[str, Any]:
+        """Leave out the compiled calls; they are bound again on the next apply."""
+        return {**self.__dict__, "_runners": {}, "_lock": None}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
+    @property
+    def nbytes(self) -> int:
+        """Host bytes of the packed matrices, index arrays and work arrays."""
+        held = sum(r.host_bytes for r in self._runners.values())
+        return self.report.table_bytes + self.report.index_bytes + held
+
+    @property
+    def device_bytes(self) -> int:
+        """Bytes of the copies in OpenCL buffers."""
+        return sum(r.device_bytes for r in self._runners.values())
+
+    # {{{ building
 
     def _real_matrix(self, mat: np.ndarray) -> np.ndarray:
         """Return *mat*, or the real matrix of its action on ``(re, im)`` pairs."""
-        if self._parts == 1:
+        if self.parts == 1:
             return mat
-        out = np.empty((2 * self.n_src, 2 * self.n_tgt), dtype=self._real)
+        out = np.empty((2 * self.n_src, 2 * self.n_tgt), dtype=self.real_dtype)
         out[0::2, 0::2] = out[1::2, 1::2] = np.real(mat)
         out[0::2, 1::2] = np.imag(mat)
         out[1::2, 0::2] = -np.imag(mat)
         return out
 
+    def _layout(self, bits: tuple[int, ...]) -> int:
+        """Return the source layout with one block per value of the other bits."""
+        mask = sum(1 << b for b in bits)
+        if mask not in self._layout_of:
+            rest = self._src_par & ~mask
+            values = np.unique(rest)
+            blocks = [np.flatnonzero(rest == v) for v in values]
+            blocks = [b[np.argsort(self._src_par[b], kind="stable")] for b in blocks]
+            idx = np.zeros(
+                (len(blocks), max(b.size for b in blocks)), dtype=np.int32
+            )
+            for row, b in zip(idx, blocks, strict=True):
+                row[: b.size] = b
+            block_of = np.full(8, -1, dtype=np.int64)
+            block_of[values] = np.arange(values.size)
+            self._layout_of[mask] = len(self.layouts)
+            self.layouts.append(SourceLayout(idx, tuple(blocks), block_of))
+        return self._layout_of[mask]
+
     def _add_pattern(self, pat: FoldPattern) -> None:
-        tol = _ZERO_BLOCK_TOL["f" if self._single else "d"]
-        matrix = self._real_matrix(pat.matrix)[self._src_order]
-        active = _active_differences(matrix, self._src, self._tgt, tol)
+        tol = _ZERO_BLOCK_TOL[self.real_dtype.char]
+        matrix = self._real_matrix(pat.matrix)
+        active = _active_differences(matrix, self._src_par, self._tgt.parity, tol)
         if not active.any():
             return
         d0, bits, d_values = _slot_layout(active)
         code = np.asarray(pat.code, dtype=np.int64) & 7
-        slot = np.zeros(code.size, dtype=np.int64)
-        for j, b in enumerate(bits):
-            slot |= ((code >> b) & 1) << j
+        slot = _slot_bits(code, bits)
         weight = np.real(np.asarray(pat.scale)) * parity_sign(code, d0)
         tbox = np.asarray(pat.tbox, dtype=np.int64)
         sbox = np.asarray(pat.sbox, dtype=np.int64)
@@ -412,12 +443,13 @@ class List1FoldPlan:
         if n_scatter < n_gather and np.unique(tbox).size == tbox.size:
             self._add_scatter(matrix, d_values, tbox, sbox, slot, s_wave, weight)
             return
-        shared: dict[str, np.ndarray] = {}
+        shared: dict[str, Any] = {}
         for wave in range(int(t_wave.max()) + 1):
             sel = t_wave == wave
             self._add_gather(
                 matrix,
-                d_values,
+                d0,
+                bits,
                 tbox[sel],
                 sbox[sel],
                 slot[sel],
@@ -425,142 +457,93 @@ class List1FoldPlan:
                 shared,
             )
 
-    def _tiles_per_chunk(self, row_bytes: int) -> int:
-        """Register tiles whose packed data fill about one L2 cache, 1 to 8."""
-        return min(max(1, _CHUNK_BYTES // max(1, row_bytes * self._tile_r)), 8)
+    def _pack(
+        self, matrix: np.ndarray, layout: SourceLayout, block: np.ndarray
+    ) -> tuple[np.ndarray, int]:
+        """Return the padded matrix panels and the multiplications of one row.
 
-    def _emit(
-        self,
-        kind: str,
-        n_slot: int,
-        tiles: int,
-        n_rows: int,
-        row_arrays: dict[str, np.ndarray],
-        member_row: np.ndarray,
-        member_arrays: dict[str, np.ndarray],
-        fixed: dict[str, Any],
-        mults: int,
-    ) -> None:
-        """Append the calls over the full chunks and over the last, shorter one.
-
-        *row_arrays* have one entry per row, padded to whole register tiles.
-        *member_row* is sorted and gives the row of every member.
+        *block* gives for every panel (repeated for every output slot) the source
+        block that it multiplies, -1 if there is none.
         """
-        from volumential.fmm._list1_fold_kernels import fold_kernel
-
-        tr = self._tile_r
-        n_tiles = -(-n_rows // tr)
-        kern = fold_kernel(kind, self._real.str, self._sizes(n_slot, tiles))
-        # Few rows are cut into smaller chunks, so that all threads get work.
-        size = min(tiles, max(1, n_tiles // _MIN_CHUNKS))
-        n_full = n_tiles // size
-        for t0, n_chunks, n_t in (
-            (0, n_full, size),
-            (n_full * size, 1, n_tiles - n_full * size),
-        ):
-            if n_chunks == 0 or n_t == 0:
+        n_j = layout.idx.shape[1]
+        out = aligned_empty((block.size, n_j, self.width), self.real_dtype)
+        out[...] = 0
+        mults = 0
+        for p, b in enumerate(block.tolist()):
+            if b < 0:
                 continue
-            cap = n_t * tr
-            r0, r1 = t0 * tr, t0 * tr + n_chunks * cap
-            edges = np.searchsorted(member_row, r0 + np.arange(n_chunks + 1) * cap)
-            m0, m1 = int(edges[0]), int(edges[-1])
-            offsets = (edges - m0).astype(np.int32)
-            args = dict(fixed)
-            for name, arr in row_arrays.items():
-                args[name] = np.ascontiguousarray(
-                    arr[r0:r1].reshape(n_chunks, n_t, tr, *arr.shape[1:])
-                )
-            local = ((member_row[m0:m1] - r0) % cap).astype(np.int32)
-            args["out_row"] = Rows(local, offsets=offsets)
-            for name, arr in member_arrays.items():
-                args[name] = Rows(np.ascontiguousarray(arr[m0:m1]), offsets=offsets)
-            rows = min(n_rows, r1) - r0
-            self._steps.append(
-                _Step(kern, args, n_products=rows, multiplications=rows * mults)
-            )
-
-    def _sizes(self, n_slot: int, tiles: int) -> tuple[tuple[str, int], ...]:
-        return (
-            ("n_src", self._m_src),
-            ("n_slot", n_slot),
-            ("n_pan", self._n_pan),
-            ("tiles", tiles),
-            ("tile_r", self._tile_r),
-            ("width", self._width),
-        )
-
-    def _pack_panel(
-        self, matrix: np.ndarray, modes: np.ndarray, panel: int, n_j: int
-    ) -> np.ndarray:
-        """Return ``T[modes, panel columns]``, padded to ``(n_j, width)``."""
-        cols = self._tgt.panel_modes[panel]
-        out = np.zeros((n_j, self._width), dtype=self._real)
-        keep = cols >= 0
-        out[np.ix_(np.arange(modes.size), keep)] = matrix[np.ix_(modes, cols[keep])]
-        return out
+            modes = layout.blocks[b]
+            cols = self._tgt.modes[p % self.n_panel]
+            keep = cols >= 0
+            out[p][np.ix_(np.arange(modes.size), keep)] = matrix[
+                np.ix_(modes, cols[keep])
+            ]
+            mults += modes.size * int(keep.sum())
+        return out, mults
 
     def _add_gather(
         self,
         matrix: np.ndarray,
-        d_values: np.ndarray,
+        d0: int,
+        bits: tuple[int, ...],
         tbox: np.ndarray,
         sbox: np.ndarray,
         slot: np.ndarray,
         weight: np.ndarray,
-        shared: dict[str, np.ndarray],
+        shared: dict[str, Any],
     ) -> None:
-        n_slot = int(d_values.size)
+        n_slot = 1 << len(bits)
+        real = self.real_dtype
         if not shared:
-            lists = [
-                [
-                    (i * self._m_src, self._src.members[k ^ int(d)])
-                    for i, d in enumerate(d_values)
-                ]
-                for k in range(8)
-            ]
-            used = np.unique(self._tgt.panel_class)
-            n_j = max(1, *(sum(m.size for _, m in lists[k]) for k in used.tolist()))
-            x_idx = np.zeros((8, n_j), dtype=np.int32)
-            modes_of: list[np.ndarray] = []
-            for k in range(8):
-                pos = np.concatenate([off + m for off, m in lists[k]])
-                x_idx[k, : min(pos.size, n_j)] = pos[:n_j]
-                modes_of.append(np.concatenate([m for _, m in lists[k]]))
-            t_pan = np.zeros((self._n_pan, n_j, self._width), dtype=self._real)
-            mults = 0
-            for p in range(self._n_pan):
-                k = int(self._tgt.panel_class[p])
-                t_pan[p] = self._pack_panel(matrix, modes_of[k], p, n_j)
-            mults = sum(
-                modes_of[k].size * self._tgt.members[k].size for k in range(8)
+            lay_id = self._layout(bits)
+            lay = self.layouts[lay_id]
+            mask = sum(1 << b for b in bits)
+            cls = self._tgt.panel_class
+            block = lay.block_of[(cls & ~mask) ^ d0]
+            t_pan, mults = self._pack(matrix, lay, block)
+            sgn = parity_sign(
+                np.arange(n_slot)[:, None, None],
+                _slot_bits(self._src_par[lay.idx], bits)[None],
             )
-            shared.update(x_idx=x_idx, t_pan=t_pan, mults=np.int64(mults))
-
+            shared.update(
+                layout=lay_id,
+                t_pan=t_pan,
+                mults=mults,
+                in_sgn=np.ascontiguousarray(sgn, dtype=real),
+                x_blk=(
+                    _slot_bits(cls, bits) * len(lay.blocks) + np.maximum(block, 0)
+                ).astype(np.int32),
+            )
         targets, row = np.unique(tbox, return_inverse=True)
         n_rows = int(targets.size)
-        tiles = self._tiles_per_chunk(n_slot * self._m_src * self._real.itemsize)
-        n_pad = -(-n_rows // self._tile_r) * self._tile_r
+        in_wt = np.zeros((n_rows, n_slot), dtype=real)
+        out_wt = np.ones(n_rows, dtype=real)
         # An empty slot reads a box that the row reads anyway, with weight 0.
-        first = np.zeros(n_pad, dtype=np.int32)
+        first = np.zeros(n_rows, dtype=np.int32)
         first[row] = sbox
-        slot_box = np.repeat(first[:, None], n_slot, axis=1)
-        slot_wt = np.zeros((n_pad, n_slot), dtype=self._real)
-        slot_box[row, slot] = sbox
-        slot_wt[row, slot] = weight
-        self._emit(
-            "gather",
-            n_slot,
-            tiles,
-            n_rows,
-            {"slot_box": slot_box, "slot_wt": slot_wt},
-            np.arange(n_rows),
-            {"out_box": targets.astype(np.int32)},
-            {
-                "x_idx": shared["x_idx"],
-                "pan_cls": self._tgt.panel_class,
-                "t_pan": shared["t_pan"],
-            },
-            int(shared["mults"]),
+        in_box = np.repeat(first[:, None], n_slot, axis=1)
+        if n_slot == 1:
+            out_wt[row] = weight
+        else:
+            in_box[row, slot] = sbox
+            in_wt[row, slot] = weight
+        self.steps.append(
+            FoldStep(
+                layout=shared["layout"],
+                n_in=n_slot,
+                n_out=1,
+                n_rows=n_rows,
+                multiplications=n_rows * shared["mults"],
+                in_box=in_box,
+                in_wt=in_wt,
+                in_sgn=shared["in_sgn"],
+                x_blk=shared["x_blk"],
+                t_pan=shared["t_pan"],
+                out_row=np.arange(n_rows, dtype=np.int32),
+                out_slot=np.zeros(n_rows, dtype=np.int32),
+                out_wt=out_wt,
+                out_box=targets.astype(np.int32),
+            )
         )
 
     def _add_scatter(
@@ -573,85 +556,105 @@ class List1FoldPlan:
         wave: np.ndarray,
         weight: np.ndarray,
     ) -> None:
-        n_slot = int(d_values.size)
-        n_j = max(1, *(m.size for m in self._src.members))
-        x_idx = np.zeros((8, n_j), dtype=np.int32)
-        for s, m in enumerate(self._src.members):
-            x_idx[s, : m.size] = m
-        pan_cls = self._tgt.panel_class[None, :] ^ d_values[:, None].astype(np.int32)
-        t_pan = np.zeros((n_slot, self._n_pan, n_j, self._width), dtype=self._real)
-        mults = 0
-        for i, d in enumerate(d_values.tolist()):
-            for p in range(self._n_pan):
-                modes = self._src.members[int(pan_cls[i, p])]
-                t_pan[i, p] = self._pack_panel(matrix, modes, p, n_j)
-            mults += sum(
-                self._src.members[k ^ d].size * self._tgt.members[k].size
-                for k in range(8)
-            )
-
+        lay_id = self._layout(())
+        lay = self.layouts[lay_id]
+        block = lay.block_of[
+            (self._tgt.panel_class[None, :] ^ d_values[:, None]).ravel()
+        ]
+        t_pan, mults = self._pack(matrix, lay, block)
         n_wave = int(wave.max()) + 1
         rows_key, row = np.unique(sbox * n_wave + wave, return_inverse=True)
         n_rows = int(rows_key.size)
-        tiles = self._tiles_per_chunk(
-            n_slot * self._n_pan * self._width * self._real.itemsize
-        )
-        row_box = np.zeros(-(-n_rows // self._tile_r) * self._tile_r, dtype=np.int32)
-        row_box[:n_rows] = rows_key // n_wave
         order = np.lexsort((slot, row))
-        slots = np.arange(n_slot)
-        self._emit(
-            "scatter",
-            n_slot,
-            tiles,
-            n_rows,
-            {"row_box": row_box},
-            row[order],
-            {
-                "out_slot": slot[order].astype(np.int32),
-                "out_wt": weight[order].astype(self._real),
-                "out_box": tbox[order].astype(np.int32),
-            },
-            {
-                "x_idx": x_idx,
-                "pan_cls": np.ascontiguousarray(pan_cls),
-                "t_pan": t_pan,
-                "slot_sgn": parity_sign(slots[:, None], slots[None, :]).astype(
-                    self._real
-                ),
-            },
-            mults,
+        none = np.zeros((0, 1), dtype=self.real_dtype)
+        self.steps.append(
+            FoldStep(
+                layout=lay_id,
+                n_in=1,
+                n_out=int(d_values.size),
+                n_rows=n_rows,
+                multiplications=n_rows * mults,
+                in_box=(rows_key // n_wave).astype(np.int32)[:, None],
+                in_wt=none,
+                in_sgn=none,
+                x_blk=np.maximum(block, 0).astype(np.int32),
+                t_pan=t_pan,
+                out_row=row[order].astype(np.int32),
+                out_slot=slot[order].astype(np.int32),
+                out_wt=weight[order].astype(self.real_dtype),
+                out_box=tbox[order].astype(np.int32),
+            )
         )
 
     # }}}
 
+    def _check_shapes(self, src: Any, out: Any) -> int:
+        """Return the number of right-hand sides of three-axis *src* and *out*."""
+        n_rhs = int(src.shape[1])
+        want = (self.n_sbox, n_rhs, self.n_src), (self.n_tbox, n_rhs, self.n_tgt)
+        if tuple(src.shape) != want[0] or tuple(out.shape) != want[1]:
+            raise ValueError(
+                f"expected source modes of shape {want[0]} and target modes of "
+                f"shape {want[1]}, got {tuple(src.shape)} and {tuple(out.shape)}"
+            )
+        return n_rhs
+
     def apply(self, src: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
-        """Return ``(n_tbox, n_tgt)`` target modes for ``(n_sbox, n_src)`` *src*."""
-        from volumential.fmm.pde_conforming._native_c import (
-            run_extract_modes_native_c,
-        )
+        """Return ``(n_tbox, n_tgt)`` target modes for ``(n_sbox, n_src)`` *src*.
+
+        With several right-hand sides the shapes are ``(n_sbox, n_rhs, n_src)``
+        and ``(n_tbox, n_rhs, n_tgt)``. Needs a C99 compiler.
+        """
+        from volumential.fmm._list1_fold_exec import NativeCRunner
 
         x = np.ascontiguousarray(src, dtype=self.dtype)
-        if x.shape != (self.n_sbox, self.n_src):
+        if x.ndim not in (2, 3) or x.shape[0] != self.n_sbox:
             raise ValueError(
                 f"expected source modes of shape {(self.n_sbox, self.n_src)}, "
                 f"got {x.shape}"
             )
-        if out is None:
-            out = np.empty((self.n_tbox, self.n_tgt), dtype=self.dtype)
+        shape = (self.n_tbox, *x.shape[1:-1], self.n_tgt)
+        res = np.empty(shape, dtype=self.dtype) if out is None else out
+        if res.dtype != self.dtype or not res.flags.c_contiguous:
+            raise ValueError(f"out must be C-contiguous with dtype {self.dtype}")
+        x3 = x.reshape(self.n_sbox, -1, x.shape[-1])
+        r3 = res.reshape(res.shape[0], -1, res.shape[-1])
+        self._check_shapes(x3, r3)
         with self._lock:
-            run_extract_modes_native_c(
-                x.view(self._real), self._src_order, self._x_sorted
+            if "c" not in self._runners:
+                self._runners["c"] = NativeCRunner(self)
+            self._runners["c"].run(
+                x3.view(self.real_dtype), r3.view(self.real_dtype)
             )
-            zero_array_native_c(self._u_sorted)
-            for call in self._calls:
-                call()
-            run_extract_modes_native_c(
-                self._u_sorted.reshape(self.n_tbox, self._n_pan * self._width),
-                self._tgt.position,
-                out.view(self._real),
+        return res
+
+    def apply_opencl(
+        self,
+        queue: Any,
+        src: Any,
+        out: Any,
+        *,
+        transform: str = "auto",
+        allocator: Any = None,
+        wait_for: Any = None,
+    ) -> Any:
+        """Run on *queue* and return the last event.
+
+        :arg src: device array ``(n_sbox, n_rhs, n_src)``.
+        :arg out: device array ``(n_tbox, n_rhs, n_tgt)``, overwritten.
+        """
+        from volumential._runtime.device import resolve_transform_kind
+        from volumential.fmm._list1_fold_exec import OpenCLRunner
+
+        self._check_shapes(src, out)
+        kind, wg = resolve_transform_kind(queue, transform)
+        key = ("cl", queue.context.int_ptr, kind)
+        with self._lock:
+            if key not in self._runners:
+                self._runners[key] = OpenCLRunner(self, queue, kind, wg)
+            return self._runners[key].run(
+                queue, src, out, allocator=allocator, wait_for=wait_for
             )
-        return out
 
 
 __all__ = [
