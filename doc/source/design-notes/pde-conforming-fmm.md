@@ -228,6 +228,9 @@ the graded trees have 1114 and 1772 boxes:
 | 10 | 4.4 / 3.9 | 3.1 / 3.8 | 2.7 / 3.1 |
 | 12 | 3.5 / 3.1 | 2.7 / 3.1 | 2.8 / 2.3 |
 
+On an AVX2 machine the gain was 1.8 to 23 times on the same uniform mesh and the
+smaller graded tree for orders 4 to 8.
+
 These gains have two causes: fewer products, and kernels that replace many small
 compiled calls by a few large ones. The second matters most at low order. The
 whole solve gains less, since the far field does not change: 1.3 times on the
