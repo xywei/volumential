@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.linalg as sla
 
 from volumential.fmm.compressed_bbq import (
     BBQKernelSpec,
@@ -24,11 +25,16 @@ from volumential.fmm.octree_bie_multigrid import (
     OctreeMultigridConfig,
     TriangularHypersingularBIEOperator,
     TriangularSurfaceBIEOperator,
+    TriangularVectorSurfaceBIEOperator,
+    auto_multigrid_config,
     build_occupied_box_tree,
     eval_multigrid_dl_kernel,
     eval_multigrid_sl_kernel,
+    eval_multigrid_vec_dl_kernel,
+    eval_multigrid_vec_sl_kernel,
     make_concentric_shells_tri_mesh,
     make_icosphere_tri_mesh,
+    make_perforated_plate_tri_mesh,
     make_prolate_spheroid_tri_mesh,
     make_three_fiber_bundle_tri_mesh,
     make_three_spheres_tri_mesh,
@@ -1552,3 +1558,530 @@ def test_topology_general_three_fiber_bundle_and_validation_guards() -> None:
         make_concentric_shells_tri_mesh(radii=(1.0, 1.0))
     with pytest.raises(ValueError, match="gap must be > 0"):
         make_three_fiber_bundle_tri_mesh(gap=0.0)
+
+
+def test_sheet_split_trilinear_hat_close_gap_and_perforated_plate() -> None:
+    """Verify sheet-split C^0 trilinear hats, vertex_sheet_block, & plate mesh."""
+    # 1. Perforated 4x4 thin closed plate: watertight genus-16 topology & N PCG
+    plate = make_perforated_plate_tri_mesh(
+        n_holes_x=4, n_holes_y=4, thickness=0.06, quad_order=2
+    )
+    v_p = plate.vertices
+    t_p = plate.triangles
+    n_v, n_f = int(v_p.shape[0]), int(t_p.shape[0])
+    edge_counts: dict[tuple[int, int], int] = {}
+    for a, b, c in t_p:
+        for u, w in ((int(a), int(b)), (int(b), int(c)), (int(c), int(a))):
+            key = (u, w) if u < w else (w, u)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+    assert all(cnt == 2 for cnt in edge_counts.values())
+    # Exact genus-16 Euler characteristic: V - E + F = 2 - 2*16 = -30
+    assert n_v - len(edge_counts) + n_f == 2 - 2 * 16
+    signed_vol = float(
+        np.sum(
+            np.einsum(
+                "ij,ij->i",
+                v_p[t_p[:, 0]],
+                np.cross(v_p[t_p[:, 1]], v_p[t_p[:, 2]]),
+            )
+        )
+        / 6.0
+    )
+    assert signed_vol > 0.0
+
+    hop_p = TriangularHypersingularBIEOperator(
+        plate,
+        fe_order=1,
+        stab_alpha=1.0,
+        n_duffy_gl=3,
+        near_subdiv_gl=3,
+        near_distance_factor=0.9,
+        n_threads=2,
+    )
+    f_p = (
+        np.sin(2.0 * hop_p.dof_nodes[:, 0]) * np.cos(2.0 * hop_p.dof_nodes[:, 1])
+        + 0.5 * hop_p.dof_nodes[:, 2]
+    )
+    rhs_p = hop_p.rhs_from_nodal_function(f_p)
+    res_up = solve_bie_pcg_mg(hop_p.matvec, rhs_p, tol=1e-7, maxiter=200)
+    assert res_up.converged
+
+    mg_p_auto = OctreeBIEMultigrid.auto(
+        hop_p,
+        max_leaf_nodes=24,
+        max_bottom_dofs=128,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    assert mg_p_auto.stats.basis_kind == "trilinear_hat"
+    assert mg_p_auto.config.smoother == "vertex_sheet_block"
+    assert sum(hl.n_split_verts for hl in mg_p_auto.hat_levels) > 0
+    assert mg_p_auto.stats.orthonormality_max_err < 1e-14
+    assert mg_p_auto.stats.galerkin_nesting_err < 1e-14
+    assert mg_p_auto.verify_symmetry() < 1e-15
+    for hl in mg_p_auto.hat_levels[:-1]:
+        assert hl.prolong_v is not None
+        uniq_w = set(np.round(hl.prolong_v.data, 12).tolist())
+        assert uniq_w.issubset({1.0, 0.5, 0.25, 0.125})
+
+    res_p_auto = solve_bie_pcg_mg(
+        hop_p.matvec, rhs_p, preconditioner=mg_p_auto, tol=1e-7, maxiter=150
+    )
+    assert res_p_auto.converged
+    assert res_p_auto.n_iterations < res_up.n_iterations
+    assert _rel_l2(res_p_auto.solution, res_up.solution) < 1e-5
+
+    # 2. Close-to-touching 2-sphere gap (gap = 0.01, 0.001) with sheet-split hats
+    for gap in (1e-2, 1e-3):
+        m2 = make_two_spheres_tri_mesh(gap=gap, subdivisions=1, quad_order=2)
+        h2 = TriangularHypersingularBIEOperator(
+            m2,
+            fe_order=2,
+            stab_alpha=1.0,
+            n_duffy_gl=4,
+            near_subdiv_gl=4,
+            near_distance_factor=1.5,
+            n_threads=2,
+        )
+        f2 = np.where(h2.component_labels == 0, 1.0, -1.0) * (
+            1.0 + 0.5 * h2.dof_nodes[:, 2]
+        )
+        rhs2 = h2.rhs_from_nodal_function(f2)
+        ru2 = solve_bie_pcg_mg(h2.matvec, rhs2, tol=1e-7, maxiter=150)
+        mg_sj = h2.build_multigrid(
+            OctreeMultigridConfig(
+                basis="trilinear_hat",
+                sheet_split="auto",
+                smoother="damped_jacobi",
+                cycle="symmetric_vcycle",
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+                n_threads=2,
+            )
+        )
+        mg_sb = OctreeBIEMultigrid.auto(
+            h2,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+            n_threads=2,
+        )
+        assert sum(hl.n_split_verts for hl in mg_sb.hat_levels) > 0
+        assert mg_sb.stats.orthonormality_max_err < 1e-14
+        assert mg_sb.stats.galerkin_nesting_err < 1e-14
+        assert mg_sb.verify_symmetry() < 1e-15
+        assert mg_sj.verify_symmetry() < 1e-15
+
+        rsj = solve_bie_pcg_mg(
+            h2.matvec, rhs2, preconditioner=mg_sj, tol=1e-7, maxiter=150
+        )
+        rsb = solve_bie_pcg_mg(
+            h2.matvec, rhs2, preconditioner=mg_sb, tol=1e-7, maxiter=150
+        )
+        assert ru2.converged and rsj.converged and rsb.converged
+        assert rsb.n_iterations < ru2.n_iterations
+        assert _rel_l2(rsb.solution, ru2.solution) < 1e-5
+
+    # Validation guards for make_perforated_plate_tri_mesh
+    with pytest.raises(ValueError, match="n_holes_x"):
+        make_perforated_plate_tri_mesh(n_holes_x=0)
+    with pytest.raises(ValueError, match="thickness"):
+        make_perforated_plate_tri_mesh(thickness=0.0, closed=True)
+    with pytest.raises(ValueError, match="hole_radius_ratio"):
+        make_perforated_plate_tri_mesh(hole_radius_ratio=0.6)
+
+
+def test_auto_multigrid_config_and_zero_knob_auto_rule(
+    icosphere_mesh,
+) -> None:
+    """Verify zero-knob auto_multigrid_config and OctreeBIEMultigrid.auto."""
+    cfg_m1 = auto_multigrid_config(-1)
+    assert cfg_m1.basis == "box_legendre"
+    assert cfg_m1.energy_orthonormal is True
+    assert cfg_m1.sheet_split == "auto"
+    assert cfg_m1.smoother == "block_jacobi"
+    assert cfg_m1.cycle == "symmetric_wcycle"
+
+    cfg_0_2l = auto_multigrid_config(0, n_levels_est=2, is_non_normal=False)
+    assert cfg_0_2l.basis == "box_legendre"
+    assert cfg_0_2l.sheet_split == "auto"
+    assert cfg_0_2l.smoother == "list1_strong_coupling"
+    assert cfg_0_2l.strong_coupling_tol == 0.2
+    assert cfg_0_2l.cycle == "vcycle"
+
+    cfg_0_3l = auto_multigrid_config(0, n_levels_est=3, is_non_normal=False)
+    assert cfg_0_3l.cycle == "wcycle"
+    cfg_0_nn = auto_multigrid_config(0, n_levels_est=2, is_non_normal=True)
+    assert cfg_0_nn.cycle == "wcycle"
+
+    cfg_p1 = auto_multigrid_config(1)
+    assert cfg_p1.basis == "trilinear_hat"
+    assert cfg_p1.sheet_split == "auto"
+    assert cfg_p1.smoother == "vertex_sheet_block"
+    assert cfg_p1.cycle == "symmetric_vcycle"
+
+    with pytest.raises(ValueError, match="operator_order"):
+        auto_multigrid_config(2)  # type: ignore[arg-type]
+
+    # Verify basis="box_l2" and smoother="jacobi" convenience aliases
+    cfg_alias = OctreeMultigridConfig(basis="box_l2", smoother="jacobi")
+    assert cfg_alias.basis == "box_legendre"
+    assert cfg_alias.smoother == "damped_jacobi"
+
+    # Verify OctreeBIEMultigrid.auto across all three operator orders (-1, 0, +1)
+    spec = MultigridKernelSpec(family="laplace", dim=3)
+    x_ext = np.array([[3.5, -2.8, 3.1]], dtype=np.float64)
+    rhs = eval_multigrid_sl_kernel(icosphere_mesh.nodes, x_ext, spec)[:, 0]
+
+    op_sl = TriangularSurfaceBIEOperator(
+        icosphere_mesh,
+        spec,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        symmetrize=True,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+    )
+    mg_sl = OctreeBIEMultigrid.auto(
+        op_sl, max_leaf_nodes=24, max_bottom_dofs=96, min_coarse_levels=2
+    )
+    assert mg_sl.config.energy_orthonormal is True
+    assert mg_sl.config.cycle == "symmetric_wcycle"
+    assert mg_sl.verify_symmetry() < 1e-14
+    r_sl = solve_bie_pcg_mg(
+        op_sl.matvec,
+        rhs,
+        preconditioner=mg_sl,
+        weights=icosphere_mesh.quad_weights,
+        tol=1e-7,
+        maxiter=60,
+    )
+    assert r_sl.converged and r_sl.n_iterations <= 16
+
+    op_dl = TriangularSurfaceBIEOperator(
+        icosphere_mesh,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=0.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+    )
+    mg_dl = OctreeBIEMultigrid.auto(
+        op_dl, max_leaf_nodes=24, max_bottom_dofs=96, min_coarse_levels=2
+    )
+    assert mg_dl.config.smoother == "list1_strong_coupling"
+    r_dl = solve_bie_gmres_mg(
+        op_dl.matvec, rhs, preconditioner=mg_dl, tol=1e-7, restart=50, maxiter=4
+    )
+    assert r_dl.converged and r_dl.n_iterations <= 7
+
+    hop = TriangularHypersingularBIEOperator(
+        icosphere_mesh, fe_order=1, stab_alpha=1.0, n_duffy_gl=3, near_subdiv_gl=3
+    )
+    mg_h = OctreeBIEMultigrid.auto(
+        hop, max_leaf_nodes=12, max_bottom_dofs=48, min_coarse_levels=2
+    )
+    assert mg_h.config.basis == "trilinear_hat"
+    assert mg_h.config.smoother == "vertex_sheet_block"
+    assert mg_h.verify_symmetry() < 1e-14
+
+
+def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
+    icosphere_mesh,
+) -> None:
+    """Verify 3D Stokes & Navier linear elasticity (SLP PCG & DLP GMRES via auto)."""
+    x_ext = np.array([[3.5, -2.8, 3.1]], dtype=np.float64)
+    x_int = np.array([[0.15, -0.2, 0.25]], dtype=np.float64)
+    f0 = np.array([1.0, -0.7, 0.4], dtype=np.float64)
+
+    for fam in ("stokes", "navier_elasticity"):
+        spec = MultigridKernelSpec(family=fam, dim=3)  # type: ignore[arg-type]
+        assert spec.n_components == 3
+        u_bdry = (
+            eval_multigrid_vec_sl_kernel(icosphere_mesh.nodes, x_ext, spec)[:, 0]
+            @ f0
+        ).ravel()
+        u_ex = eval_multigrid_vec_sl_kernel(x_int, x_ext, spec)[0, 0] @ f0
+        r1_a = 1.0 if fam == "stokes" else 0.0
+
+        # 1. First-kind single-layer (2s = -1, SPD -> PCG via auto!)
+        op_sl = TriangularVectorSurfaceBIEOperator(
+            icosphere_mesh,
+            spec,
+            alpha=0.0,
+            beta=0.0,
+            gamma=1.0,
+            rank1_normal_alpha=r1_a,
+            symmetrize=True,
+            n_duffy_gl=5,
+            near_subdiv_gl=4,
+            n_threads=2,
+        )
+        mg_sl = OctreeBIEMultigrid.auto(
+            op_sl,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+            n_threads=2,
+        )
+        assert mg_sl.n_components == 3
+        assert mg_sl.stats.orthonormality_max_err < 1e-13
+        assert mg_sl.stats.energy_orthonormal_max_err < 1e-13
+        assert mg_sl.stats.galerkin_nesting_err < 1e-13
+        assert mg_sl.verify_symmetry() < 1e-13
+
+        ru_sl = solve_bie_pcg_mg(
+            op_sl.matvec,
+            u_bdry,
+            weights=op_sl.dof_weights,
+            tol=1e-7,
+            maxiter=200,
+        )
+        rm_sl = solve_bie_pcg_mg(
+            op_sl.matvec,
+            u_bdry,
+            preconditioner=mg_sl,
+            weights=op_sl.dof_weights,
+            tol=1e-7,
+            maxiter=80,
+        )
+        assert ru_sl.converged and rm_sl.converged
+        assert rm_sl.n_iterations < ru_sl.n_iterations
+        assert rm_sl.n_iterations <= 16
+        sw_sl = rm_sl.solution.reshape(-1, 3) * icosphere_mesh.quad_weights[:, None]
+        u_num_sl = np.einsum(
+            "sij,sj->i",
+            eval_multigrid_vec_sl_kernel(x_int, icosphere_mesh.nodes, spec)[0],
+            sw_sl,
+        )
+        assert _rel_l2(u_num_sl, u_ex) < 5e-3
+
+        # 2. Second-kind double-layer (2s = 0 -> GMRES via auto!)
+        op_dl = TriangularVectorSurfaceBIEOperator(
+            icosphere_mesh,
+            spec,
+            alpha=-0.5,
+            beta=1.0,
+            gamma=0.0,
+            rank1_normal_alpha=r1_a,
+            n_duffy_gl=5,
+            near_subdiv_gl=4,
+            n_threads=2,
+        )
+        mg_dl = OctreeBIEMultigrid.auto(
+            op_dl,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+            n_threads=2,
+        )
+        assert mg_dl.stats.orthonormality_max_err < 1e-14
+        assert mg_dl.stats.galerkin_nesting_err < 1e-14
+        ru_dl = solve_bie_gmres_mg(
+            op_dl.matvec, u_bdry, tol=1e-7, restart=60, maxiter=4
+        )
+        rm_dl = solve_bie_gmres_mg(
+            op_dl.matvec,
+            u_bdry,
+            preconditioner=mg_dl,
+            tol=1e-7,
+            restart=60,
+            maxiter=4,
+        )
+        assert ru_dl.converged and rm_dl.converged
+        assert rm_dl.n_iterations < ru_dl.n_iterations
+        assert rm_dl.n_iterations <= 10
+        sw_dl = rm_dl.solution.reshape(-1, 3) * icosphere_mesh.quad_weights[:, None]
+        u_num_dl = np.einsum(
+            "sij,sj->i",
+            eval_multigrid_vec_dl_kernel(
+                x_int, icosphere_mesh.nodes, icosphere_mesh.normals, spec
+            )[0],
+            sw_dl,
+        )
+        assert _rel_l2(u_num_dl, u_ex) < 5e-3
+
+        # 3. Verify compiled C99+OpenMP vector leaf setup matches NumPy to <1e-13
+        mg_dl_c_bj = op_dl.build_multigrid(
+            OctreeMultigridConfig(
+                smoother="block_jacobi",
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+                use_compiled_c=True,
+                n_threads=2,
+            )
+        )
+        mg_dl_np_bj = op_dl.build_multigrid(
+            OctreeMultigridConfig(
+                smoother="block_jacobi",
+                max_leaf_nodes=24,
+                max_bottom_dofs=128,
+                min_coarse_levels=2,
+                use_compiled_c=False,
+            )
+        )
+        assert (
+            float(
+                np.max(
+                    np.abs(
+                        mg_dl_c_bj.levels[0].list1_blocks
+                        - mg_dl_np_bj.levels[0].list1_blocks
+                    )
+                )
+            )
+            < 1e-13
+        )
+        rng = np.random.default_rng(19)
+        v_probe = rng.standard_normal(op_dl.n_dofs)
+        assert _rel_l2(mg_dl_c_bj.apply(v_probe), mg_dl_np_bj.apply(v_probe)) < 1e-13
+
+        # 4. Verify AdaptiveStokes3DFMM backend parity against dense matvec
+        if fam == "stokes":
+            op_fmm = TriangularVectorSurfaceBIEOperator(
+                icosphere_mesh,
+                spec,
+                alpha=-0.5,
+                beta=1.0,
+                gamma=0.25,
+                rank1_normal_alpha=1.0,
+                n_duffy_gl=5,
+                near_subdiv_gl=4,
+                matvec_backend="fmm",
+                fmm_tol=1e-7,
+            )
+            op_den = TriangularVectorSurfaceBIEOperator(
+                icosphere_mesh,
+                spec,
+                alpha=-0.5,
+                beta=1.0,
+                gamma=0.25,
+                rank1_normal_alpha=1.0,
+                n_duffy_gl=5,
+                near_subdiv_gl=4,
+                matvec_backend="dense",
+            )
+            assert _rel_l2(op_fmm.matvec(v_probe), op_den.matvec(v_probe)) < 1e-6
+
+    # 5. Multi-component 2-sphere Stokes DLP with per-component normal completion
+    m2 = make_two_spheres_tri_mesh(gap=5e-2, subdivisions=0, quad_order=2)
+    spec_s = MultigridKernelSpec(family="stokes", dim=3)
+    op2 = TriangularVectorSurfaceBIEOperator(
+        m2,
+        spec_s,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=0.0,
+        rank1_normal_alpha=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    assert op2.n_surface_components == 2
+    rhs2 = (eval_multigrid_vec_sl_kernel(m2.nodes, x_ext, spec_s)[:, 0] @ f0).ravel()
+    mg2 = OctreeBIEMultigrid.auto(
+        op2, max_leaf_nodes=24, max_bottom_dofs=128, min_coarse_levels=2, n_threads=2
+    )
+    assert mg2.stats.orthonormality_max_err < 1e-14
+    assert mg2.stats.galerkin_nesting_err < 1e-14
+    r2 = solve_bie_gmres_mg(
+        op2.matvec, rhs2, preconditioner=mg2, tol=1e-7, restart=60, maxiter=4
+    )
+    assert r2.converged and r2.n_iterations <= 10
+
+    # Validation guards for vector kernel specs
+    with pytest.raises(ValueError, match="3D only"):
+        MultigridKernelSpec(family="stokes", dim=2)
+    with pytest.raises(ValueError, match="viscosity"):
+        MultigridKernelSpec(family="stokes", viscosity=0.0)
+    with pytest.raises(ValueError, match="shear_modulus"):
+        MultigridKernelSpec(family="navier_elasticity", shear_modulus=0.0)
+    with pytest.raises(ValueError, match="poisson_ratio"):
+        MultigridKernelSpec(family="navier_elasticity", poisson_ratio=0.5)
+
+
+def test_bounded_skeleton_id_two_spheres_strict_spd_and_galerkin_accuracy() -> None:
+    """Verify Strong-RRQR bounded skeleton ID keeps coarse hat operators SPD.
+
+    On two nearby spheres (gap = 0.05 and 0.01) under default settings
+    (``basis_tol=1e-10`` untouched):
+    - Every leaf and parent interpolation weight satisfies ``|interp| <= 2.5``.
+    - Every coarse level ``A_l`` has 0 negative eigenvalues (``min(eigvalsh) > 0``).
+    - Relative Frobenius and spectral error vs exact Galerkin ``P^T A P`` is < 1%.
+    - PCG converges cleanly under both default ``trilinear_hat`` and ``auto``.
+    """
+    with pytest.raises(ValueError, match="skel_tol"):
+        OctreeMultigridConfig(skel_tol=0.0)
+
+    for gap in (0.05, 0.01):
+        m = make_two_spheres_tri_mesh(gap=gap, subdivisions=2, quad_order=2)
+        hop = TriangularHypersingularBIEOperator(
+            m,
+            fe_order=1,
+            stab_alpha=1.0,
+            n_duffy_gl=4,
+            near_subdiv_gl=4,
+            near_distance_factor=0.0 if gap == 0.05 else 1.5,
+            n_threads=2,
+        )
+        n = hop.n_dofs
+        a_ex = np.column_stack(
+            [hop.matvec(np.eye(1, n, j).ravel()) for j in range(n)]
+        )
+        a_ex = 0.5 * (a_ex + a_ex.T)
+
+        f_rhs = np.where(hop.component_labels == 0, 1.0, -1.0) * (
+            1.0 + 0.5 * hop.dof_nodes[:, 2]
+        )
+        rhs = hop.rhs_from_nodal_function(f_rhs)
+
+        for mg in (
+            hop.build_multigrid(
+                OctreeMultigridConfig(basis="trilinear_hat", n_threads=2)
+            ),
+            OctreeBIEMultigrid.auto(hop, n_threads=2),
+        ):
+            assert mg.stats.max_skel_interp_entry <= 2.5
+            assert mg.stats.galerkin_nesting_err < 1e-14
+            assert mg.verify_symmetry() < 1e-14
+            assert mg._hat_p_fine_0 is not None
+            p_orig = mg._hat_p_fine_0.toarray()[mg.tree.inv_perm, :]
+            for lev, hl in enumerate(mg.hat_levels):
+                if lev > 0:
+                    prev_p = mg.hat_levels[lev - 1].prolong_v
+                    assert prev_p is not None
+                    p_orig = p_orig @ prev_p.toarray()
+                nv = hl.n_verts
+                a_l = np.column_stack(
+                    [
+                        mg.apply_hat_level_operator(
+                            lev, np.eye(1, nv, j).ravel()
+                        )
+                        for j in range(nv)
+                    ]
+                )
+                a_l = 0.5 * (a_l + a_l.T)
+                ev = sla.eigvalsh(a_l)
+                assert int(np.sum(ev < -1e-12)) == 0
+                assert float(ev[0]) > 0.0
+
+                a_l_ex = p_orig.T @ a_ex @ p_orig
+                a_l_ex = 0.5 * (a_l_ex + a_l_ex.T)
+                rel_frob = float(
+                    np.linalg.norm(a_l - a_l_ex)
+                    / max(float(np.linalg.norm(a_l_ex)), 1e-30)
+                )
+                rel_spec = float(
+                    sla.norm(a_l - a_l_ex, 2)
+                    / max(float(sla.norm(a_l_ex, 2)), 1e-30)
+                )
+                assert rel_frob < 0.01
+                assert rel_spec < 0.01
+
+            res = solve_bie_pcg_mg(
+                hop.matvec, rhs, preconditioner=mg, tol=1e-7, maxiter=100
+            )
+            assert res.converged and res.n_iterations <= 22
