@@ -11,6 +11,17 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: Choice of the near-field method ({doc}`user-guide/near-field-selection`).
+  {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` and
+  {func}`~volumential.fmm.driver.make_volume_fmm_wrangler` take the options
+  `near_field` (`"auto"` or a method by name) and `density` (`"resolved"` or
+  `"any"`). A named method is used or refused with an error that names the
+  supported ones. `near_field_report()` says which method is in use, why, and
+  what it costs. The defaults are unchanged. The sum-of-Gaussians tables
+  ({mod}`volumential.fmm.list1_sog_table`) can now serve the uniform solver, and
+  {class}`~volumential.fmm.near_field_manager.NearFieldManager` builds only the
+  tables that are used. `PDEConformingConfig` has the new field `allow_fallback`.
+
 : Folded List 1 ({mod}`volumential.fmm.list1_fold`): neighbours that are mirror
   images of each other share one matrix product. The PDE-conforming engine
   (uniform and adaptive trees, one or several right-hand sides, compiled C and
