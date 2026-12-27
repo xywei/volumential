@@ -715,7 +715,7 @@ to the fall-backs listed below.
 | `reuse_encoded_src` | `True` | Reuses Chebyshev modes computed during `form_multipoles` in `eval_direct` within a single FMM pass. |
 | `backend` | `"opencl"` | `"loopty-c"` runs the kernels as compiled C on the CPU ({doc}`/getting-started/device-selection`). |
 | `list1_fold` | `"auto"` | Let mirrored neighbours share one matrix product in List 1: `"auto"` (3D with `backend="loopty-c"`), `True` (either backend) or `False` ({ref}`pde-conforming-list1-fold`). |
-| `allow_fallback` | `True` | Use the plain tables where the compressed near field does not support the problem. `False` raises an error instead ({doc}`/user-guide/near-field-selection`). |
+| `allow_fallback` | `True` | Use the plain tables where the compressed near field does not support the problem. `False` raises an error instead ({doc}`/user-guide/near-field-selection`). `list1_fold=True` raises with either value. |
 | `transform` | `"auto"` | Loopty OpenCL schedule target: `"auto"`, `"cpu"`, or `"gpu"`. |
 
 ```python
@@ -741,9 +741,11 @@ vol_src_l2 = vol_src.copy(
 vol_src_plain = vol_src.copy(pde_conforming=False)
 ```
 
-Unsupported kernels (such as `DirectionalSourceDerivative` or non-PDE kernels),
+The compressed near field does not take some kernels (such as
+`DirectionalSourceDerivative` or non-PDE kernels),
 partially populated boxes, coarse high-frequency boxes exceeding
-$|\sigma| b_{\max}^2 > 25$, and a nodal projection onto $\mathcal{H}_p$
-whose Lebesgue constant exceeds 100 ({ref}`pde-conforming-accuracy`)
-automatically fall back to the standard canonical-orbit List 1 path
-({doc}`orbit-canonicalization`).
+$|\sigma| b_{\max}^2 > 25$, or a nodal projection onto $\mathcal{H}_p$
+whose Lebesgue constant exceeds 100 ({ref}`pde-conforming-accuracy`).
+By default the near field then falls back to the plain List 1
+tables ({doc}`orbit-canonicalization`). With `allow_fallback=False` or
+`list1_fold=True` it raises an error instead.

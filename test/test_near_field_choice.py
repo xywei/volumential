@@ -13,6 +13,7 @@ import pyopencl.array as cla
 import sumpy.kernel as sk
 
 from volumential._runtime.native_c_backend import native_c_available
+from volumential._runtime.precision import PrecisionPolicy
 from volumential.fmm import list1_fold as lf, near_field_manager as nfm
 from volumential.fmm.driver import drive_volume_fmm, make_volume_fmm_wrangler
 from volumential.fmm.fast_native_fmm import (
@@ -582,6 +583,69 @@ def test_default_calls_never_raise_in_the_choice(small_problem) -> None:
         if method == "plain":
             # The plain tables have no fp16 form; the rest works in fp32.
             assert _rel(pot, ref) < 1e-5
+
+
+@pytest.mark.parametrize(
+    "given", ["auto", True, {}, {"precision": "fp64"}, "config"]
+)
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"precision_policy": PrecisionPolicy()},
+        {"precision_tol": 1e-4},
+        {"precision_tol": 1e-12},
+        {"precision": "fp64", "precision_policy": PrecisionPolicy()},
+        {"precision": "fp32"},
+    ],
+)
+def test_named_method_keeps_the_precision(small_problem, given, options) -> None:
+    """Naming a method changes neither the precision nor the number type."""
+    make, _ = small_problem
+    if given == "config":
+        given = PDEConformingConfig()
+
+    def state(wrangler):
+        conf = wrangler.pde_conforming
+        return (
+            wrangler.dtype,
+            conf.precision,
+            conf.precision_tol,
+            conf.precision_policy,
+        )
+
+    ref = state(make(pde_conforming=given, **options))
+    if given == "auto" and set(options) == {"precision_policy"}:
+        assert ref[:2] == (np.float32, "auto")
+    for method in ("pde", "folded_pde"):
+        named = make(pde_conforming=given, near_field=method, **options)
+        assert state(named) == ref
+        assert named.near_field_choice.method == method
+
+
+@pytest.mark.parametrize("allow_fallback", [True, False])
+def test_explicit_fold_never_falls_back(
+    small_problem, monkeypatch, allow_fallback
+) -> None:
+    """``list1_fold=True`` raises with either value of ``allow_fallback``."""
+    from volumential.fmm.pde_conforming import engine as eng
+
+    make, solve = small_problem
+    config = PDEConformingConfig(list1_fold=True, allow_fallback=allow_fallback)
+    error = (
+        lf.List1FoldUnsupportedError if allow_fallback else NearFieldUnsupportedError
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(eng, "_MAX_NODE_LEBESGUE", 1e-3)
+        with pytest.raises(error, match="Lebesgue"):
+            solve(make(pde_conforming=config))
+    monkeypatch.setattr(
+        eng.PDEConformingBoxcodeEngine,
+        "check_compatibility",
+        staticmethod(lambda _w: (False, "a test")),
+    )
+    with pytest.raises(error, match="a test"):
+        make(pde_conforming=config)
 
 
 @pytest.mark.parametrize("precision", [None, "fp16", "fp32"])
