@@ -23,6 +23,9 @@ Tables and numerics
   tables that are used. `PDEConformingConfig` has the new field `allow_fallback`.
   `solver.config.factoring_mode` of the uniform solver is now what the caller gave,
   `None` by default. The mode in use is `solver.factoring_mode`.
+  {class}`~volumential.fmm.list1_factored_table.List1FactoredTable` no longer keeps
+  the dense operators of its build (16.6 MB to 4.2 MB for PDE-conforming tables at
+  order 8). Its attributes `r_act`, `p_mut` and `bd_target` are gone.
 
 : Folded List 1 ({mod}`volumential.fmm.list1_fold`): neighbours that are mirror
   images of each other share one matrix product. The PDE-conforming engine
