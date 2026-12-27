@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.list1_fold import FoldPattern, List1FoldPlan, parity_sign
 
 
@@ -34,9 +35,7 @@ def _neighbor_core(
     core = core[:, inv_g] * table._src_refl_signs[refl][None, inv_g]
     if table.config.factoring_mode == "exact_orbit":
         return core[table._offset_node_perm[delta]].T
-    core = table._tgt_refl_signs[refl][:, None] * core
-    a_p = table._a_perm_mats[perm_idx]
-    return (core if a_p is None else a_p @ core).T
+    return table._transform_tgt_modes_for_b3(core.T, perm_idx, refl)
 
 
 def _grid_pairs(
@@ -200,10 +199,8 @@ class GridFold:
 
     @property
     def nbytes(self) -> int:
-        """Bytes of the packed matrices, index arrays and work arrays."""
-        plans = [p for p in (self.plan, self._self_plan) if p is not None]
-        nodes = self._node_gidx.nbytes if self.exact else 0
-        return sum(p.nbytes for p in plans) + nodes
+        """Bytes of all arrays held: matrices, index arrays and work arrays."""
+        return retained_bytes(self)
 
     def apply(self, src_act: np.ndarray, cheb_raw: np.ndarray) -> np.ndarray:
         """Return PDE target modes, or the nodal potential in ``"exact_orbit"`` mode.

@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.list1_factored_table import (
     FactoringMode,
     List1FactoredConfig,
@@ -232,26 +233,40 @@ class NearFieldManager:
             )
         )
 
-    def memory_bytes(self, method: NearFieldMethod) -> tuple[int, int] | None:
-        """Return ``(table, folded copies)`` bytes, ``None`` before the build."""
+    def memory_bytes(
+        self, method: NearFieldMethod, *, work_arrays: Any = ()
+    ) -> tuple[int, int] | None:
+        """Return ``(table, copies and work)`` bytes, ``None`` before the build.
+
+        This counts every array that the table and *work_arrays* hold now, each
+        array once. Both methods of a pair share the table, and only the folded
+        one counts the folded copies.
+        """
         entry = self._tables.get(self._family(method))
         if entry is None:
             return None
-        if isinstance(entry.table, List1SOGTable):
-            return entry.table.memory_report().sog_total_bytes, 0
-        mem = entry.table.memory_report()
-        # Both methods of a pair share the table, and only one keeps the copies.
-        folded = NEAR_FIELD_REGISTRY[method].folded
-        return mem.factored_total_bytes, mem.list1_fold_bytes if folded else 0
+        parts = dict(vars(entry.table))
+        folds = parts.pop("_grid_folds", None)
+        seen: set[int] = set()
+        table = retained_bytes(*parts.values(), seen=seen)
+        if NEAR_FIELD_REGISTRY[method].folded:
+            work_arrays = (*work_arrays, folds)
+        return table, retained_bytes(*work_arrays, seen=seen)
 
     def report(
-        self, choice: NearFieldChoice, *, work_bytes: int = 0
+        self,
+        choice: NearFieldChoice,
+        *,
+        work_arrays: Any = (),
+        work_bytes: int = 0,
     ) -> NearFieldReport:
         """Report on ``choice.method``.
 
-        :arg work_bytes: Work arrays that the solver keeps for this method.
+        :arg work_arrays: Arrays, or tuples and dictionaries of them, that the
+            solver keeps for this method.
+        :arg work_bytes: Bytes of arrays that live only during an apply.
         """
-        mem = self.memory_bytes(choice.method)
+        mem = self.memory_bytes(choice.method, work_arrays=work_arrays)
         entry = self._tables.get(self._family(choice.method))
         return NearFieldReport(
             method=choice.method,

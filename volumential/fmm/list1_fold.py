@@ -51,6 +51,7 @@ from typing import Any, Literal
 import numpy as np
 
 from volumential._runtime.native_c_backend import native_c_available
+from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.near_field_selection import NearFieldUnsupportedError
 
 
@@ -145,6 +146,7 @@ def fold_plan_bytes(
         bits; 0 for the box itself.
     """
     width = 8
+    n_src, n_tgt = int(sum(src_counts)), int(sum(tgt_counts))
     n_panel = sum(-(-int(n) // width) for n in tgt_counts)
     layouts: dict[int, int] = {}
     numbers = indices = n_x = n_y = 0
@@ -169,15 +171,25 @@ def fold_plan_bytes(
         chunk = max(CHUNK_BYTES // (8 * (x_row + y_row)), _MAX_TILE_ROWS)
         tiles = -(-n_boxes // _MAX_TILE_ROWS) * _MAX_TILE_ROWS
         rows = min(tiles, max(1, n_threads) * chunk)
+        # The bound calls keep padded copies of the row arrays, row numbers, and
+        # one sign for each batch.
+        numbers += tiles * n_slot + -(-tiles // rows)
+        indices += tiles * (n_slot + 1) + n_boxes
         n_x, n_y = max(n_x, rows * x_row), max(n_y, rows * y_row)
     numbers += n_x + n_y + n_boxes * n_panel * width
     for n_modes in layouts.values():
         numbers += n_boxes * n_modes
+        # The order of the modes, padded and as a list of blocks.
         indices += n_modes
-    n_src, n_tgt = int(sum(src_counts)), int(sum(tgt_counts))
+        numbers += n_src + 8
+    # Parity classes of the modes and panels, and the modes of each panel.
+    numbers += n_src + n_tgt + n_panel * (width + 1)
+    indices += n_tgt
     if 8 * n_boxes * max(n_src, n_tgt) <= COPY_BYTES:
         numbers += n_boxes * (n_src + n_tgt)
-    return 8 * numbers + 4 * indices
+    # Each aligned array can take 64 bytes more than its numbers.
+    n_aligned = len(masks) + len(layouts) + 5
+    return 8 * (numbers + 8 * n_aligned) + 4 * indices
 
 
 def _popcount(arr: Any) -> np.ndarray:
@@ -448,9 +460,8 @@ class List1FoldPlan:
 
     @property
     def nbytes(self) -> int:
-        """Host bytes of the packed matrices, index arrays and work arrays."""
-        held = sum(r.host_bytes for r in self._runners.values())
-        return self.report.table_bytes + self.report.index_bytes + held
+        """Host bytes of all arrays held: matrices, index arrays, work arrays."""
+        return retained_bytes(self)
 
     @property
     def device_bytes(self) -> int:

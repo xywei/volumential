@@ -232,8 +232,9 @@ class NativeCRunner:
         ]
         self._u = aligned_empty((plan.n_tbox, plan.n_panel, plan.width), real)
         x, y = aligned_empty((n_x,), real), aligned_empty((n_y,), real)
-        held = [*self._src, self._u, x, y]
         self._calls = []
+        #: What the bound calls keep alive, for the memory count of the plan.
+        self._bound_args: list[dict[str, Any]] = []
         for step, first, last in batches:
             work = {"x": x, "y": y, "u": self._u.ravel()}
             work["src"] = self._src[step.layout].ravel()
@@ -241,7 +242,9 @@ class NativeCRunner:
                 plan, step, first, last, np.asarray
             ):
                 kern = native_c_fold_kernel(kind, real.str, tile, sizes)
-                self._calls.append(kern.bind(**_with_work(args, work)))
+                bound = _with_work(args, work)
+                self._calls.append(kern.bind(**bound))
+                self._bound_args.append(bound)
 
         self._arrange = native_c_fold_kernel("arrange", real.str, tile)
         self._finish = native_c_fold_kernel("finish", real.str, tile)
@@ -254,8 +257,6 @@ class NativeCRunner:
             b = aligned_empty((plan.n_tbox, 1, n_out), real)
             ends = [k.bind(**kw) for k, kw in self._end_calls(a, b, 0)]
             self._edge = a, b, ends
-            held += [a, b]
-        self.host_bytes = sum(arr.nbytes for arr in held)
 
     def _end_calls(
         self, src: np.ndarray, out: np.ndarray, rhs: int
@@ -302,8 +303,6 @@ class OpenCLRunner:
     The arrays of the plan are copied to the device once. Work arrays live for
     one apply and come from the caller's allocator.
     """
-
-    host_bytes = 0
 
     def __init__(self, plan: List1FoldPlan, queue: Any, kind: str, wg: int) -> None:
         import pyopencl.array as cla

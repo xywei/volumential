@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import gc
 import itertools
-from typing import get_args
+import types
+from typing import Any, get_args
 
 import numpy as np
 import pytest
@@ -421,10 +423,49 @@ def test_configuration_of_a_solver_can_be_changed(monkeypatch) -> None:
         FastNativeVolumeFMM(given, near_field="sog")
 
 
+def _array_bytes(*roots: Any) -> int:
+    """Bytes of all arrays reachable from *roots*, by the garbage collector.
+
+    This shares no code with the report and knows nothing about the classes.
+    """
+    seen: set[int] = set()
+    owners: dict[int, int] = {}
+    stack = list(roots)
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, (type, types.ModuleType)) or id(obj) in seen:
+            continue
+        # Compiled kernels are shared by everything in the process.
+        if type(obj).__name__ == "NativeCKernel":
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, np.ndarray):
+            while isinstance(obj.base, np.ndarray):
+                obj = obj.base
+            owners[id(obj)] = obj.nbytes
+        elif not (isinstance(obj, dict) and "__spec__" in obj):
+            stack.extend(gc.get_referents(obj))
+    return sum(owners.values())
+
+
+def _near_field_bytes(solver: FastNativeVolumeFMM) -> int:
+    """Bytes that *solver* really holds for the near field."""
+    if solver.sog_table is not None:
+        # The two arrays of an apply are gone by now.
+        return _array_bytes(solver.sog_table) + 16 * solver.n_dof
+    names = [
+        name
+        for name in vars(solver)
+        if name.startswith(("_src_", "_tgt_", "_node_", "_oct_", "_l1_"))
+    ]
+    assert len(names) == 8
+    return _array_bytes(solver.list1_table, [getattr(solver, n) for n in names])
+
+
 @needs_c
 @pytest.mark.parametrize("q", range(2, 13))
 def test_memory_estimates(q, monkeypatch) -> None:
-    """The estimates are upper bounds without any allowance, and not far off."""
+    """The report is the memory in use, and the estimate bounds it closely."""
     kernels = [("laplace", 0.0)] + [("yukawa", 5.0)] * (q in (5, 8))
     for (kernel, kappa), level, threads, method in itertools.product(
         kernels, (1, 2, 3, 4) if q in (4, 7) else (1, 2, 3), (1, 4), UNIFORM
@@ -453,6 +494,7 @@ def test_memory_estimates(q, monkeypatch) -> None:
         )
         case = f"{method}, {n**3} boxes, {threads} threads"
         used = rep.table_bytes + rep.work_bytes
+        assert used == _near_field_bytes(solver), case
         assert rep.table_bytes <= est.table_bytes, case
         assert used <= est.total_bytes, case
         assert est.total_bytes <= 1.6 * used + 1e5, case
@@ -473,6 +515,18 @@ def test_memory_limit_is_kept(q, level, limit, density, monkeypatch) -> None:
     solver.solve(np.ones((n, n, n, q**3)), include_far=False)
     rep = solver.near_field_report()
     assert rep.table_bytes + rep.work_bytes <= limit
+
+
+@needs_c
+def test_memory_limit_counts_the_whole_table() -> None:
+    """A table keeps no dense operator of its build next to its factors."""
+    clear_fast_native_volume_table_cache()
+    q, limit = 12, 23_000_000
+    solver = FastNativeVolumeFMM(
+        level=1, quad_order=q, near_field="pde", near_field_max_bytes=limit
+    )
+    solver.solve(np.ones((2, 2, 2, q**3)), include_far=False)
+    assert _near_field_bytes(solver) <= limit
 
 
 # }}}

@@ -433,12 +433,14 @@ def estimate_near_field_memory(
 ) -> NearFieldEstimate:
     """Estimate the memory of *method* in the uniform 3D solver.
 
-    This counts the arrays that the solver keeps for a real kernel, from the
-    sizes of the modes and of the grid, and adds a margin. The estimate is an
-    upper bound for what ``solver.near_field_report()`` gives after a solve, as
-    long as solvers of other grid sizes do not share the table. The result of a
-    solve and other arrays that live only during it are not counted, except the
-    two arrays of the sum of Gaussians.
+    This counts all arrays that the table and the solver keep for the near field
+    of a real kernel, from the sizes of the modes and of the grid, and adds a
+    margin. The estimate is an upper bound for what
+    ``solver.near_field_report()`` counts after a solve, as long as solvers of
+    other grid sizes do not share the table. The result of a solve and other
+    arrays that live only during it are not counted, except the two arrays of
+    the sum of Gaussians. Arrays that live only during the build and the
+    process-wide caches of the build are not counted either.
 
     :raises ValueError: for ``"plain"``, which the uniform solver does not have.
     """
@@ -461,20 +463,26 @@ def estimate_near_field_memory(
     m_src = sum(active)
     n_oct = ((q + 1) // 2) ** 3
     table = 2 * q * q + sum(a * m for a, m in zip(active, muted, strict=True))
+    # Index and sign arrays of the apply, in bytes.
+    small = 8 * (17 * m_src + 11 * n_q)
     if method in ("pde", "folded_pde"):
         par = _solid_harmonic_axis_parities_3d(_default_harm_deg_3d(q))
         targets = [min(par.count(k), nodes[k]) for k in range(8)]
         m_tgt = sum(targets)
         table += 3 * m_src * m_tgt + n_oct * (m_tgt + n_q)
         table += sum(a * t + 5 * t * t for a, t in zip(active, targets, strict=True))
+        small += 8 * 10 * m_tgt
     else:
         targets = nodes
         m_tgt = n_q
         half = (q + 1) // 2
         table += _low_rank_sum(q, m_src) * (m_src + n_q)
         table += half * (half + 1) * (half + 2) // 6 * n_q
+        # The 48 symmetries of the box and the 26 neighbours permute the nodes.
+        small += 8 * (48 + 1 + 26) * n_q
     if method in ("pde", "svd"):
         work = 8 * n_boxes * (m_src + m_tgt)
+        work += 4 * 26 * n_q if method == "svd" else 0
     else:
         from volumential.fmm.list1_fold import fold_plan_bytes
 
@@ -487,9 +495,11 @@ def estimate_near_field_memory(
             work += 8 * n_boxes * n_q + fold_plan_bytes(
                 nodes, targets, [0], n_boxes=n_boxes, n_threads=n_threads
             )
+            work += 8 * (8 * n_oct + 2 * n_q) + 4 * 26 * n_q
         work += work // 20
     return NearFieldEstimate(
-        table_bytes=int(1.02 * 8 * table) + 4096, work_bytes=int(work) + 4096
+        table_bytes=int(1.02 * (8 * table + small)) + 4096,
+        work_bytes=int(work) + 4096,
     )
 
 
