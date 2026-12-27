@@ -67,6 +67,11 @@ import numpy as np
 from numpy.polynomial.chebyshev import chebvander
 from numpy.polynomial.legendre import leggauss
 
+from volumential.fmm.list1_fold import (
+    List1Fold,
+    folds_uniform_grid,
+    validate_list1_fold,
+)
 from volumential.fmm.pde_conforming.basis import (
     BDEquivariantTargetBasis,
     _build_1d_gl_to_cheb,
@@ -527,6 +532,10 @@ class List1FactoredConfig:
     :arg svd_rank_ratio: In ``"pde_conforming"`` mode, store a canonical core
         in SVD-factored form only when
         ``r * (M_tgt + M_src) < svd_rank_ratio * M_tgt * M_src``.
+    :arg list1_fold: Let mirrored neighbours share one matrix product in
+        :meth:`List1FactoredTable.apply_grid` (:mod:`.list1_fold`). ``True``
+        raises without a C compiler. ``"auto"`` folds where it was measured to
+        be faster; ``False`` never folds.
     """
 
     quad_order: int
@@ -538,6 +547,7 @@ class List1FactoredConfig:
     strip_muted: bool = True
     svd_tol: float | None = 1.0e-13
     svd_rank_ratio: float = 0.85
+    list1_fold: List1Fold = "auto"
 
     def __post_init__(self) -> None:
         if isinstance(self.quad_order, bool) or int(self.quad_order) < 2:
@@ -568,6 +578,7 @@ class List1FactoredConfig:
             or not (0.0 < float(self.svd_tol) < 1.0)
         ):
             raise ValueError(f"svd_tol must lie in (0, 1), got {self.svd_tol!r}")
+        object.__setattr__(self, "list1_fold", validate_list1_fold(self.list1_fold))
 
 
 @dataclass(frozen=True)
@@ -591,6 +602,8 @@ class MemoryReport:
     factored_total_bytes: int
     neighbor_compression_ratio: float
     total_compression_ratio: float
+    #: Kept by folded applies next to the table, not part of the total above.
+    list1_fold_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -853,6 +866,7 @@ class List1FactoredTable:
         self._s_raw_self = s_raw_self
         self._self_residual_core = self_residual_core
         self._self_weyl = self_weyl
+        self._grid_folds: dict[Any, Any] = {}
 
         self.n_tgt_modes = (
             int(bd_target.n_orth) if bd_target is not None else self.n_q
@@ -1500,6 +1514,7 @@ class List1FactoredTable:
         f_grid: np.ndarray,
         *,
         periodic: bool = False,
+        list1_fold: List1Fold | None = None,
     ) -> np.ndarray:
         """Apply the 3D List 1 operator to a uniform ``(nx, ny, nz, q^3)`` grid.
 
@@ -1511,6 +1526,9 @@ class List1FactoredTable:
         :arg f_grid: Nodal source densities of shape ``(nx, ny, nz, q^3)``.
         :arg periodic: If ``True``, wrap neighbor indices periodically;
             otherwise use free-space open boundaries.
+        :arg list1_fold: Overrides the option of the same name in the config.
+            The folded path keeps its own packed copy of the matrices, see
+            ``list1_fold_bytes`` in :meth:`memory_report`.
         :returns: List 1 potentials of shape ``(nx, ny, nz, q^3)``.
         """
         arr = np.asarray(f_grid)
@@ -1523,6 +1541,17 @@ class List1FactoredTable:
 
         # 1. Single amortized O(q^4) encode across all boxes!
         src_act, cheb_raw = self.encode_source_boxes(arr)
+
+        fold_opt = self.config.list1_fold if list1_fold is None else list1_fold
+        if arr.size and folds_uniform_grid(
+            fold_opt, quad_order=self.quad_order, n_boxes=nx * ny * nz
+        ):
+            u_fold = self.apply_folded_grid_modes(
+                src_act, cheb_raw, periodic=periodic
+            )
+            if self.config.factoring_mode == "pde_conforming":
+                u_fold = self.decode_target_modes(u_fold, cheb_self=cheb_raw)
+            return np.ascontiguousarray(u_fold, dtype=out_dt)
 
         if self.config.factoring_mode == "pde_conforming":
             assert self._self_residual_core is not None
@@ -1656,6 +1685,25 @@ class List1FactoredTable:
                     out[t_sl[0], t_sl[1], t_sl[2], :] += y_sub
         return out
 
+    def apply_folded_grid_modes(
+        self, src_act: np.ndarray, cheb_raw: np.ndarray, *, periodic: bool = False
+    ) -> np.ndarray:
+        """Apply the folded List 1 to the output of :meth:`encode_source_boxes`.
+
+        :returns: PDE target modes ``(nx, ny, nz, M_tgt)`` in
+            ``"pde_conforming"`` mode, the potential ``(nx, ny, nz, q^3)`` in
+            ``"exact_orbit"`` mode.
+        """
+        from volumential.fmm._list1_grid_fold import get_grid_fold
+
+        nx, ny, nz = src_act.shape[:3]
+        fold = get_grid_fold(self, (nx, ny, nz), periodic)
+        return fold.apply(src_act, cheb_raw)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Leave out the folded plans; the next folded apply builds them again."""
+        return {**self.__dict__, "_grid_folds": {}}
+
     def memory_report(self) -> MemoryReport:
         """Return exact byte-level storage and compression ratios vs dense."""
         itemsize = int(self.dtype.itemsize)
@@ -1717,6 +1765,7 @@ class List1FactoredTable:
             factored_total_bytes=total_bytes,
             neighbor_compression_ratio=dense_26 / max(cores_bytes, 1),
             total_compression_ratio=dense_27 / max(total_bytes, 1),
+            list1_fold_bytes=sum(f.nbytes for f in self._grid_folds.values()),
         )
 
 

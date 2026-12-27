@@ -53,7 +53,9 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
   (OpenCL / CUDA via Loopty).  For 3D Laplace and Yukawa volume potentials,
   **`exp_m2l`** / **`taylor_m2l`** (with Wave-14d PDE recurrences and
   PDE-conforming or $O(q^4)$ factored List 1) and table-free **`box_dmk`** are
-  the primary production paths.
+  the primary production paths.  On the CPU, the Native-C List 1 of these
+  engines shares matrix products between mirrored neighbours
+  ({ref}`pde-conforming-list1-fold`).
 - **`experimental`**: Specialized high-frequency engines (`wideband_clenshaw`
   and `directional_parabolic`) targeted at super-wavelength ($kH \ge 4$) wave
   regimes.  **Important caveats**:

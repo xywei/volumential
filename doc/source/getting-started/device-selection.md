@@ -151,6 +151,10 @@ solver = make_box_dmk_solver(
 pde_cfg = PDEConformingConfig(backend="loopty-c")
 ```
 
+In 3D this backend lets mirrored neighbour boxes share one matrix product in the
+near field. Pass `list1_fold=False` to switch that off, for example to save table
+memory on adaptive trees ({ref}`pde-conforming-list1-fold`).
+
 Keep `backend="opencl"` (the default) whenever targeting a discrete GPU.
 
 ## Out-of-core and billion-DOF streaming

@@ -79,6 +79,11 @@ from volumential.fmm.list1_factored_table import (
     List1FactoredTable,
     build_list1_factored_table,
 )
+from volumential.fmm.list1_fold import (
+    List1Fold,
+    folds_uniform_grid,
+    validate_list1_fold,
+)
 from volumential.fmm.pde_recurrence.recurrences import laplace_3d_recurrence_tables
 
 
@@ -3478,6 +3483,7 @@ class FastNativeVolumeFMMConfig:
     points_layout: PointsLayout = "auto"
     use_c_list1_driver: bool = True
     use_table_cache: bool = True
+    list1_fold: List1Fold = "auto"
 
 
 @dataclass(frozen=True)
@@ -3542,6 +3548,7 @@ class FastNativeVolumeFMM:
         m2m_mode: str | None = None,
         use_c_list1_driver: bool | None = None,
         use_table_cache: bool | None = None,
+        list1_fold: List1Fold | None = None,
     ) -> None:
         """Initialize the 3D GL grid, factored List-1 table, and ExpM2L plans."""
         base = FastNativeVolumeFMMConfig() if config is None else config
@@ -3566,11 +3573,18 @@ class FastNativeVolumeFMM:
             if use_table_cache is None
             else bool(use_table_cache)
         )
+        eff_fold = validate_list1_fold(
+            base.list1_fold if list1_fold is None else list1_fold
+        )
 
         if eff_level < 1 or eff_level > 6:
             raise ValueError(f"level must be in [1, 6], got {eff_level!r}")
         if eff_q < 2:
             raise ValueError(f"quad_order must be >= 2, got {eff_q!r}")
+        #: Whether mirrored neighbours share products (:mod:`.list1_fold`).
+        self.uses_folded_list1: bool = folds_uniform_grid(
+            eff_fold, quad_order=eff_q, n_boxes=8**eff_level
+        )
         a_dom, b_dom = float(eff_dom[0]), float(eff_dom[1])
         if not (math.isfinite(a_dom) and math.isfinite(b_dom) and b_dom > a_dom):
             raise ValueError(f"domain must satisfy a < b, got {eff_dom!r}")
@@ -3591,6 +3605,7 @@ class FastNativeVolumeFMM:
             m2m_mode=eff_m2m,
             use_c_list1_driver=eff_c_l1,
             use_table_cache=eff_tcache,
+            list1_fold=eff_fold,
         )
 
         t0 = time.perf_counter()
@@ -3745,16 +3760,24 @@ class FastNativeVolumeFMM:
         # 1. O(q^4) separable Chebyshev encode + muted-mode stripping
         src_act, cheb_raw = fl1.encode_source_boxes(f_grid)
         src_act_c = np.ascontiguousarray(src_act, dtype=np.float64)
+        u_fold = (
+            fl1.apply_folded_grid_modes(src_act_c, cheb_raw)
+            if self.uses_folded_list1
+            else None
+        )
 
         if fl1.config.factoring_mode == "pde_conforming":
             assert fl1._self_residual_core is not None
             assert fl1._u_oct_by_par is not None
             u_modes = np.ascontiguousarray(
-                fl1._self_residual_core.apply(src_act_c), dtype=np.float64
+                fl1._self_residual_core.apply(src_act_c)
+                if u_fold is None
+                else u_fold,
+                dtype=np.float64,
             )
 
             # 2. Per-offset L3-resident C99 gather -> BLAS DGEMM -> C99 scatter-add
-            for oid in range(3):
+            for oid in range(3) if u_fold is None else ():
                 orb = fl1.orbit_factors[oid]
                 for delta in fl1._offsets_by_orbit[oid]:
                     dx, dy, dz = delta
@@ -3861,6 +3884,8 @@ class FastNativeVolumeFMM:
             return out.reshape(nb, nb, nb, self.n_q)
 
         # exact_orbit mode
+        if u_fold is not None:
+            return np.ascontiguousarray(u_fold, dtype=np.float64)
         assert fl1._self_weyl is not None
         out = np.ascontiguousarray(
             fl1._self_weyl.apply(f_grid.reshape(self.n_boxes, self.n_q)).reshape(
@@ -3967,7 +3992,10 @@ class FastNativeVolumeFMM:
                     u_near = self._apply_factored_list1_c(f_4d)
                 else:
                     u_near = np.asarray(
-                        self.list1_table.apply_grid(f_4d), dtype=np.float64
+                        self.list1_table.apply_grid(
+                            f_4d, list1_fold=self.uses_folded_list1
+                        ),
+                        dtype=np.float64,
                     )
                 if self._list1_scale != 1.0:
                     u_near *= self._list1_scale
@@ -4068,6 +4096,7 @@ def make_fast_native_volume_fmm(
     m2m_mode: str = "auto",
     use_c_list1_driver: bool = True,
     use_table_cache: bool = True,
+    list1_fold: List1Fold = "auto",
 ) -> FastNativeVolumeFMM:
     """Factory creating a reusable :class:`FastNativeVolumeFMM` solver."""
     return FastNativeVolumeFMM(
@@ -4084,6 +4113,7 @@ def make_fast_native_volume_fmm(
         m2m_mode=m2m_mode,
         use_c_list1_driver=use_c_list1_driver,
         use_table_cache=use_table_cache,
+        list1_fold=list1_fold,
     )
 
 
