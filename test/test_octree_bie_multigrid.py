@@ -1032,3 +1032,318 @@ def test_spd_guarantees_multiplicative_jacobi_schwarz_and_disconnected_hyper() -
         / np.linalg.norm(rhs_h)
     )
     assert res_rel < 1e-6
+
+
+def test_list1_strong_coupling_selective_merge_and_gap_convergence() -> None:
+    """Verify List-1 strong-coupling selectivity, threshold, and gap solve."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([3.5, -2.8, 3.1], dtype=np.float64)
+
+    # 1. Smooth well-separated surface: 0% leaf boxes coupled at tau=0.2
+    ico = make_icosphere_tri_mesh(subdivisions=1, quad_order=4, axes=(1.0, 1.3, 1.7))
+    op_ico = TriangularSurfaceBIEOperator(
+        ico, spec, alpha=-0.5, beta=1.0, n_duffy_gl=4, near_subdiv_gl=4
+    )
+    mg_smooth = op_ico.build_multigrid(
+        OctreeMultigridConfig(
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.2,
+            max_leaf_nodes=24,
+            max_bottom_dofs=96,
+            min_coarse_levels=2,
+        )
+    )
+    assert mg_smooth.stats.leaf_coupled_box_fraction == 0.0
+    assert all(f == 0.0 for f in mg_smooth.stats.level_coupled_box_fractions)
+
+    # 2. Close-to-touching wavy tori (gap=0.001): selective coupling & solve
+    tori = make_two_wavy_tori_tri_mesh(gap=1e-3, n_u=8, n_v=6, quad_order=4)
+    op_t = TriangularSurfaceBIEOperator(
+        tori,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=6,
+        near_distance_factor=0.9,
+    )
+    rhs_t = eval_multigrid_sl_kernel(tori.nodes, x_ext[None, :], spec)[:, 0]
+
+    mg_bj = op_t.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="block_jacobi",
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+        )
+    )
+    mg_sel_hi = op_t.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.5,
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+        )
+    )
+    mg_sel = op_t.build_multigrid(
+        OctreeMultigridConfig(
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.2,
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+        )
+    )
+    mg_sel_w = op_t.build_multigrid(
+        OctreeMultigridConfig(
+            cycle="wcycle",
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.2,
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+        )
+    )
+    mg_sel_2v = op_t.build_multigrid(
+        OctreeMultigridConfig(
+            cycle="vcycle",
+            n_cycles=2,
+            sheet_split=True,
+            max_sheet_splits=1,
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.2,
+            leaf_schwarz_max_dofs=128,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+        )
+    )
+    # Algebraic threshold monotonicity & selectivity
+    assert 0.0 < mg_sel.stats.leaf_coupled_box_fraction < 1.0
+    assert (
+        mg_sel_hi.stats.leaf_coupled_box_fraction
+        <= mg_sel.stats.leaf_coupled_box_fraction
+    )
+
+    r_u = solve_bie_gmres_mg(op_t.matvec, rhs_t, tol=1e-7, restart=50, maxiter=4)
+    r_bj = solve_bie_gmres_mg(
+        op_t.matvec, rhs_t, preconditioner=mg_bj, tol=1e-7, restart=50, maxiter=4
+    )
+    r_sel = solve_bie_gmres_mg(
+        op_t.matvec, rhs_t, preconditioner=mg_sel, tol=1e-7, restart=50, maxiter=4
+    )
+    r_w = solve_bie_gmres_mg(
+        op_t.matvec, rhs_t, preconditioner=mg_sel_w, tol=1e-7, restart=50, maxiter=4
+    )
+    r_2v = solve_bie_gmres_mg(
+        op_t.matvec, rhs_t, preconditioner=mg_sel_2v, tol=1e-7, restart=50, maxiter=4
+    )
+    assert r_sel.converged and r_w.converged and r_2v.converged
+    assert r_sel.n_iterations < r_u.n_iterations
+    assert r_sel.n_iterations <= r_bj.n_iterations
+    assert _rel_l2(r_sel.solution, r_w.solution) < 1e-6
+
+    # Frobenius norm option & SPD AS symmetry on single-layer S
+    op_sl = TriangularSurfaceBIEOperator(
+        ico,
+        spec,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        symmetrize=True,
+    )
+    mg_as = op_sl.build_multigrid(
+        OctreeMultigridConfig(
+            cycle="symmetric_vcycle",
+            smoother="list1_strong_coupling",
+            strong_coupling_tol=0.1,
+            strong_coupling_norm="frobenius",
+            max_leaf_nodes=24,
+            max_bottom_dofs=96,
+            min_coarse_levels=2,
+            symmetrize_operator=True,
+        )
+    )
+    assert mg_as.verify_symmetry() < 1e-13
+
+
+def test_trilinear_hat_h12_conforming_hypersingular_zero_schwarz() -> None:
+    """Verify C^0 trilinear-hat hierarchy nesting <1e-14, SPD <1e-15, & N PCG."""
+    sph = make_icosphere_tri_mesh(subdivisions=2, quad_order=4, axes=(1.0, 1.0, 1.0))
+    hop = TriangularHypersingularBIEOperator(
+        sph, fe_order=2, stab_alpha=1.0, n_duffy_gl=4, near_subdiv_gl=4
+    )
+    x_n, y_n, z_n = (
+        hop.dof_nodes[:, 0],
+        hop.dof_nodes[:, 1],
+        hop.dof_nodes[:, 2],
+    )
+    y2_mix = 0.5 * (3.0 * z_n**2 - 1.0) + 0.5 * x_n * y_n + 0.3 * y_n * z_n
+    rhs = hop.rhs_from_nodal_function(1.2 * y2_mix)
+    res_u = solve_bie_pcg_mg(hop.matvec, rhs, tol=1e-7, maxiter=200)
+
+    # Test BPX, SymV, 2xSymV, and SymW with cheap Jacobi / SymGS (ZERO Schwarz!)
+    for cyc, sm, n_cyc in (
+        ("bpx", "sym_gauss_seidel", 1),
+        ("symmetric_vcycle", "damped_jacobi", 1),
+        ("symmetric_vcycle", "sym_gauss_seidel", 2),
+        ("symmetric_wcycle", "sym_gauss_seidel", 1),
+    ):
+        cfg = OctreeMultigridConfig(
+            basis="trilinear_hat",
+            cycle=cyc,  # type: ignore[arg-type]
+            smoother=sm,  # type: ignore[arg-type]
+            n_cycles=n_cyc,
+            max_leaf_nodes=24,
+            max_bottom_dofs=128,
+            min_coarse_levels=2,
+        )
+        mg = hop.build_multigrid(cfg)
+        assert mg.stats.basis_kind == "trilinear_hat"
+        assert mg.stats.n_coarse_levels >= 2
+        # Exact partition of unity (C^0 conformity) & exact Galerkin nesting
+        assert mg.stats.orthonormality_max_err < 1e-14
+        assert mg.stats.galerkin_nesting_err < 1e-14
+        # Strict SPD symmetry < 1e-15
+        assert mg.verify_symmetry() < 1e-15
+        # Verify exact dyadic stencil weights in {1, 1/2, 1/4, 1/8}
+        for hl in mg.hat_levels[:-1]:
+            assert hl.prolong_v is not None
+            uniq_w = set(np.round(hl.prolong_v.data, 12).tolist())
+            assert uniq_w.issubset({1.0, 0.5, 0.25, 0.125})
+
+        res = solve_bie_pcg_mg(
+            hop.matvec, rhs, preconditioner=mg, tol=1e-7, maxiter=80
+        )
+        assert res.converged
+        assert res.n_iterations < res_u.n_iterations
+        assert _rel_l2(res.solution, y2_mix) < 5e-3
+
+    # Also verify exact Galerkin nesting (<1e-14) on a 3-level hat hierarchy
+    mg_3l = hop.build_multigrid(
+        OctreeMultigridConfig(
+            basis="trilinear_hat",
+            cycle="symmetric_vcycle",
+            smoother="damped_jacobi",
+            max_leaf_nodes=12,
+            max_bottom_dofs=32,
+            min_coarse_levels=3,
+        )
+    )
+    assert mg_3l.stats.n_coarse_levels >= 3
+    assert mg_3l.stats.orthonormality_max_err < 1e-14
+    assert mg_3l.stats.galerkin_nesting_err < 1e-14
+    assert mg_3l.verify_symmetry() < 1e-15
+
+
+def test_energy_orthonormal_s_bb_and_multilevel_lanczos_symv_symw() -> None:
+    """Verify Q_B^T S_BB Q_B = I (<1e-13), SPD, and multi-level SymV/SymW PCG."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+    x_ext = np.array([3.2, -2.5, 2.8], dtype=np.float64)
+    mesh = make_icosphere_tri_mesh(
+        subdivisions=2, quad_order=4, axes=(1.0, 1.3, 1.7)
+    )
+    op = TriangularSurfaceBIEOperator(
+        mesh,
+        spec,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        n_duffy_gl=5,
+        near_subdiv_gl=4,
+        symmetrize=True,
+    )
+    rhs = eval_multigrid_sl_kernel(mesh.nodes, x_ext[None, :], spec)[:, 0]
+    res_u = solve_bie_pcg_mg(
+        op.matvec, rhs, weights=mesh.quad_weights, tol=1e-7, maxiter=200
+    )
+
+    # 1. S_{BB}-energy-orthonormal BPX, SymV, and SymW (zero overlapping Schwarz!)
+    for cyc in ("bpx", "symmetric_vcycle", "symmetric_wcycle"):
+        cfg_e = OctreeMultigridConfig(
+            cycle=cyc,  # type: ignore[arg-type]
+            smoother="block_jacobi",
+            energy_orthonormal=True,
+            poly_degree=2,
+            max_leaf_nodes=24,
+            max_bottom_dofs=96,
+            min_coarse_levels=3,
+            symmetrize_operator=True,
+        )
+        mg_e = op.build_multigrid(cfg_e)
+        assert mg_e.stats.n_coarse_levels >= 3
+        assert mg_e.stats.energy_orthonormal_max_err < 1e-13
+        assert mg_e.stats.orthonormality_max_err < 1e-13
+        assert mg_e.stats.galerkin_nesting_err < 1e-13
+        assert mg_e.verify_symmetry() < 1e-14
+        res_e = solve_bie_pcg_mg(
+            op.matvec,
+            rhs,
+            preconditioner=mg_e,
+            weights=mesh.quad_weights,
+            tol=1e-7,
+            maxiter=60,
+        )
+        assert res_e.converged
+        assert res_e.n_iterations < res_u.n_iterations
+        assert res_e.n_iterations <= 16
+
+    # 2. 3-level Lanczos-damped SymV & SymW with SymGS (no fixed-omega blowup)
+    for cyc in ("symmetric_vcycle", "symmetric_wcycle"):
+        cfg_l = OctreeMultigridConfig(
+            cycle=cyc,  # type: ignore[arg-type]
+            smoother="sym_gauss_seidel",
+            poly_degree=2,
+            max_leaf_nodes=24,
+            max_bottom_dofs=96,
+            min_coarse_levels=3,
+            symmetrize_operator=True,
+        )
+        mg_l = op.build_multigrid(cfg_l)
+        assert mg_l.stats.n_coarse_levels >= 3
+        assert mg_l.verify_symmetry() < 1e-14
+        res_l = solve_bie_pcg_mg(
+            op.matvec,
+            rhs,
+            preconditioner=mg_l,
+            weights=mesh.quad_weights,
+            tol=1e-7,
+            maxiter=60,
+        )
+        assert res_l.converged
+        assert res_l.n_iterations < res_u.n_iterations
+        assert res_l.n_iterations <= 18
+
+
+def test_wave4_config_validation_guards() -> None:
+    """Verify validation guards for basis, strong_coupling, energy_ortho, cycles."""
+    with pytest.raises(ValueError, match="basis must be"):
+        OctreeMultigridConfig(basis="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="strong_coupling_tol"):
+        OctreeMultigridConfig(strong_coupling_tol=0.0)
+    with pytest.raises(ValueError, match="strong_coupling_norm"):
+        OctreeMultigridConfig(strong_coupling_norm="l1")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="energy_orthonormal"):
+        OctreeMultigridConfig(basis="trilinear_hat", energy_orthonormal=True)
+    with pytest.raises(ValueError, match="n_cycles"):
+        OctreeMultigridConfig(n_cycles=0)
+    with pytest.raises(ValueError, match="non-symmetric"):
+        OctreeMultigridConfig(
+            cycle="symmetric_wcycle",
+            smoother="list1_strong_coupling",
+            schwarz_variant="ras",
+        )
