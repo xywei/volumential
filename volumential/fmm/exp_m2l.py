@@ -146,6 +146,12 @@ from volumential.fmm.pde_recurrence import (
     p2m_yukawa_3d,
     reduced_spherical_bessel_i,
 )
+from volumential.fmm.unequal_lists import (
+    LevelModes,
+    UnequalLists,
+    UnequalListsReport,
+    check_unequal_lists_route,
+)
 from volumential.tables.list1 import apply_list1_tables
 
 
@@ -5802,6 +5808,12 @@ class ExpM2LConfig:
         4-diagonal ``"rotate_shift_rotate"`` for :math:`p \\ge 10` and
         :math:`O(p^4)` 8x Walsh--Hadamard ``"dense_wh"`` at lower orders),
         ``"dense_wh"``, or ``"rotate_shift_rotate"``.
+    unequal_lists:
+        How List 3 and List 4 apply their matrices: ``"symmetric"`` (one matrix
+        per symmetry class of box positions, see
+        :mod:`volumential.fmm.unequal_lists`), ``"stored"`` (one matrix per box
+        position), or ``"auto"`` (``"symmetric"`` with ``backend="loopty-c"``,
+        else ``"stored"``).
     """
 
     tol: float = 1e-9
@@ -5818,6 +5830,7 @@ class ExpM2LConfig:
     backend: CPUBackend = "opencl"
     use_native_c: bool = False
     m2m_mode: str = "auto"
+    unequal_lists: str = "auto"
 
     @property
     def effective_backend(self) -> CPUBackend:
@@ -5853,6 +5866,7 @@ class ExpM2LConfig:
                 f"unknown m2m_mode={self.m2m_mode!r}; "
                 "expected 'auto', 'dense_wh', or 'rotate_shift_rotate'"
             )
+        check_unequal_lists_route(self.unequal_lists)
         if not isinstance(self.use_native_c, bool):
             raise TypeError(
                 "use_native_c must be a bool, "
@@ -6856,6 +6870,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         self._list3_host_cache: dict[int, dict[str, Any]] = {}
         self._list4_plan_cache: dict[tuple[int, int], Any] = {}
         self._list4_host_cache: dict[tuple[int, int], Any] = {}
+        self._unequal_lists = UnequalLists(
+            self, self.config.unequal_lists, backend=self.backend
+        )
         self._nc_l3_inputs_cache: tuple[list[np.ndarray], list[Any]] | None = None
         self._nc_l3_inputs_built: bool = False
         self._nc_l4_inputs_cache: tuple[np.ndarray, np.ndarray] | None = None
@@ -8188,6 +8205,85 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
 
     # --- Adaptive Cross-Level List 3 (M2P) and List 4 (P2L) ---
 
+    def unequal_lists_report(self) -> UnequalListsReport:
+        """Return the route of List 3 and List 4 and the memory it holds."""
+        return self._unequal_lists.report()
+
+    def _unequal_level_modes(self, kind: int, level: int) -> LevelModes:
+        """Describe the expansions of *level* to :class:`UnequalLists`."""
+        _ = kind  # one set of functions serves multipoles and locals
+        b_l = self._root_extent * (0.5**level)
+        kappa_b = self.kappa * b_l
+        return LevelModes(
+            key=0 if self.kappa == 0.0 else level,
+            scale=1.0 / (4.0 * math.pi * b_l),
+            n_modes=self.n_sh,
+            modes=lambda pts: eval_singular_solid_harmonics(
+                self.order, pts[:, 0], pts[:, 1], pts[:, 2], kappa_b=kappa_b
+            ),
+        )
+
+    def _unequal_node_index(self, kind: int, boxes: np.ndarray) -> np.ndarray:
+        """Return the tree-order indices ``(box, node)`` of the leaves *boxes*."""
+        _ = kind
+        struct = self.traversal._structural_host
+        starts, leaves = (
+            struct["level_start_source_box_nrs"],
+            struct["source_boxes"],
+        )
+        out = np.empty((boxes.size, self.quad_order**3), dtype=np.int32)
+        levels = self.geometry.box_levels[boxes]
+        for lev in np.unique(levels).tolist():
+            on_level = leaves[int(starts[lev]) : int(starts[lev + 1])]
+            gidx, _, _, _ = self._get_leaf_box_gather_and_mats_host(lev, on_level)
+            sel = np.flatnonzero(levels == lev)
+            out[sel] = gidx[np.searchsorted(on_level, boxes[sel])]
+        return out
+
+    def _stored_unequal_lists_bytes(self) -> dict[str, Any]:
+        """Return the sizes of the stored route for :class:`UnequalListsReport`."""
+        l3, l4 = self._list3_plan_cache.values(), self._list4_plan_cache.values()
+        n3 = sum(p.n_pairs for p in l3)
+        mats, idx, n4, m4 = 0, 0, 0, 0
+        for p in l3:
+            mats += int(p.case_mats_dev.nbytes)
+            idx += sum(
+                int(a.nbytes)
+                for a in (
+                    p.starts_dev,
+                    p.sbox_dev,
+                    p.case_dev,
+                    p.scale_dev,
+                    p.dst_idx_dev,
+                )
+            )
+        for h in self._list3_host_cache.values():
+            if h:
+                mats += int(h["case_mats_t"].nbytes)
+                idx += sum(
+                    int(h[k].nbytes)
+                    for k in ("starts", "sbox", "case", "scale", "dst_idx")
+                )
+        for gather, bank, specs in l4:
+            m4, n4 = int(bank.shape[0]), sum(int(sp[3].size) for sp in specs)
+            mats += int(bank.nbytes)
+            idx += int(gather.nbytes) + sum(
+                int(a.nbytes) for sp in specs for a in sp[2:]
+            )
+        for gather, bank, specs in self._list4_host_cache.values():
+            m4, n4 = int(bank.shape[0]), sum(int(sp[2].size) for sp in specs)
+            mats += int(bank.nbytes)
+            idx += int(gather.nbytes) + sum(
+                int(a.nbytes) for sp in specs for a in sp[1:]
+            )
+        return {
+            "n_pairs": (n3, n4),
+            "n_matrices": (sum(int(p.case_mats_dev.shape[0]) for p in l3), m4),
+            "matrix_bytes": mats,
+            "index_bytes": idx,
+            "work_bytes": 0,
+        }
+
     def _build_list3_level_plan(
         self, src_lev: int, tboxes_lv: np.ndarray, info_lv: Any
     ) -> _List34LevelPlan | None:
@@ -8299,6 +8395,16 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     return None, None
                 return self.output_zeros(), _HostTimingFuture(0.0)
             pot_h = np.zeros((int(self.tree.ntargets),), dtype=self.work_dtype)
+            if self._unequal_lists.symmetric:
+                self._unequal_lists.list3(
+                    target_boxes_by_source_level,
+                    from_sep_smaller_by_level,
+                    [mpole_exps],
+                    [pot_h],
+                )
+                return obj_array_1d(
+                    [pot_h.astype(self.dtype, copy=False)]
+                ), _HostTimingFuture(time.perf_counter() - t_s)
             n_q = self.quad_order**3
             for src_lev, (tb_arg, info_lv) in enumerate(
                 zip(
@@ -8404,6 +8510,25 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             dtype=self.work_dtype,
             allocator=self._mem_pool,
         )
+        if self._unequal_lists.symmetric:
+            evt = self._unequal_lists.list3(
+                target_boxes_by_source_level,
+                from_sep_smaller_by_level,
+                [mpole_exps],
+                [pot_arr],
+                wait_for=[t0],
+            )
+            return obj_array_1d(
+                [
+                    pot_arr
+                    if np.dtype(pot_arr.dtype) == self.dtype
+                    else pot_arr.astype(self.dtype, queue=self.queue)
+                ]
+            ), SumpyTimingFuture(
+                self.queue,
+                [],
+                markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+            )
         n_q = self.quad_order**3
         evt = t0
         spec_3 = (
@@ -8510,6 +8635,18 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     return None, None
                 return self.local_expansion_zeros(), _HostTimingFuture(0.0)
             local_exps = self.local_expansion_zeros()
+            if self._unequal_lists.symmetric:
+                strengths_h = np.ascontiguousarray(
+                    to_host(self.queue, src_weights[0]), dtype=self.work_dtype
+                )
+                self._unequal_lists.list4(
+                    target_or_target_parent_boxes,
+                    starts,
+                    lists,
+                    [strengths_h],
+                    [local_exps],
+                )
+                return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
             cache_key = (n_lists, int(starts.shape[0]))
             cached_l4_h = self._list4_host_cache.get(cache_key)
             if cached_l4_h is None:
@@ -8684,6 +8821,24 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
         t0 = cl.enqueue_marker(self.queue)
+        if self._unequal_lists.symmetric and int(lists.size) > 0:
+            local_exps = self.local_expansion_zeros()
+            strengths = src_weights[0]
+            if not isinstance(strengths, cla.Array):
+                strengths = cla.to_device(self.queue, np.asarray(strengths))
+            evt = self._unequal_lists.list4(
+                target_or_target_parent_boxes,
+                starts,
+                lists,
+                [strengths.with_queue(self.queue).astype(self.work_dtype)],
+                [local_exps],
+                wait_for=[t0, *strengths.events],
+            )
+            return local_exps, SumpyTimingFuture(
+                self.queue,
+                [],
+                markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+            )
         lists_h = np.asarray(to_host(self.queue, lists), dtype=np.int32)
         if lists_h.size == 0:
             if self._driver_skip_empty_stage_alloc:
@@ -9462,6 +9617,7 @@ def make_exp_m2l_solver(
     backend: str = "opencl",
     use_native_c: bool = False,
     m2m_mode: str = "auto",
+    unequal_lists: str = "auto",
 ) -> ExpM2LFarFieldEngine:
     """Factory creating a ready-to-solve :class:`ExpM2LFarFieldEngine`.
 
@@ -9484,6 +9640,7 @@ def make_exp_m2l_solver(
         backend=cast(CPUBackend, backend),
         use_native_c=use_native_c,
         m2m_mode=m2m_mode,
+        unequal_lists=unequal_lists,
     )
     return ExpM2LFarFieldEngine(
         queue,
