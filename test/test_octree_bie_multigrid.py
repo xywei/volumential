@@ -849,6 +849,9 @@ def test_compiled_c99_leaf_projection_parity_and_fmm_matvec() -> None:
         )
         mg_c = op.build_multigrid(cfg_c)
         mg_np = op.build_multigrid(cfg_np)
+        assert not mg_np.stats.compiled_c_used
+        if not mg_c.stats.compiled_c_used:
+            pytest.skip("C compiler unavailable for compiled leaf parity check")
         assert (
             float(
                 np.max(
@@ -884,6 +887,17 @@ def test_extended_config_validation_guards() -> None:
         OctreeMultigridConfig(smoother="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="schwarz_variant"):
         OctreeMultigridConfig(schwarz_variant="invalid")  # type: ignore[arg-type]
+    for spd_cyc in ("bpx", "symmetric_vcycle"):
+        with pytest.raises(ValueError, match="non-symmetric"):
+            OctreeMultigridConfig(
+                cycle=spd_cyc,  # type: ignore[arg-type]
+                smoother="overlapping_schwarz",
+                schwarz_variant="ras",
+            )
+    cfg_v_ras = OctreeMultigridConfig(
+        cycle="vcycle", smoother="overlapping_schwarz", schwarz_variant="ras"
+    )
+    assert cfg_v_ras.resolved_schwarz_variant == "ras"
     with pytest.raises(ValueError, match="sheet_split"):
         OctreeMultigridConfig(sheet_split="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_sheet_splits"):
@@ -897,3 +911,124 @@ def test_extended_config_validation_guards() -> None:
     sph0 = make_icosphere_tri_mesh(subdivisions=0, quad_order=2)
     with pytest.raises(ValueError, match="fe_order"):
         TriangularHypersingularBIEOperator(sph0, fe_order=3)  # type: ignore[arg-type]
+
+
+def test_spd_guarantees_multiplicative_jacobi_schwarz_and_disconnected_hyper() -> (
+    None
+):
+    """Verify strict SPD for multiplicative Jacobi, Schwarz patches, and 2-comp N."""
+    spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
+
+    # 1. Multiplicative symmetric V-cycle with Jacobi omega=1.0 on A = I + v v^T
+    pts_j = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.51, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.01, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    v = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0], dtype=np.float64)
+    a_j = np.eye(6) + np.outer(v, v)
+    cfg_j = OctreeMultigridConfig(
+        poly_degree=0,
+        leaf_depth=2,
+        list2_mode="exact_galerkin",
+        use_weight_scaling=False,
+        cycle="symmetric_vcycle",
+        smoother="block_jacobi",
+        omega=1.0,
+        top_level_mode="multiplicative",
+        max_bottom_dofs=4,
+        min_coarse_levels=2,
+    )
+    mg_j = OctreeBIEMultigrid.from_matrix(
+        a_j,
+        nodes=pts_j,
+        weights=np.ones(6),
+        spec=spec,
+        config=cfg_j,
+    )
+    m_j = np.column_stack([mg_j.apply_scaled(np.eye(6)[:, i]) for i in range(6)])
+    assert np.linalg.norm(m_j - m_j.T) / np.linalg.norm(m_j) < 1e-13
+    assert float(np.min(np.linalg.eigvalsh(0.5 * (m_j + m_j.T)))) > 0.0
+
+    # 2. Overlapping Schwarz BPX on 4 leaves where outer patch boxes are non-List-1
+    pts_s = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.6, 0.0, 0.0],
+            [0.61, 0.0, 0.0],
+            [1.1, 0.0, 0.0],
+            [1.11, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.01, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    p_proj = 0.5 * np.ones((2, 2))
+    e_proj = np.eye(2) - p_proj
+    c_mat = np.eye(4)
+    c_mat[:3, :3] = np.array(
+        [[1.0, 0.72, 0.72], [0.72, 1.0, 0.72], [0.72, 0.72, 1.0]]
+    )
+    a_s = np.kron(np.eye(4), p_proj) + np.kron(c_mat, e_proj)
+    cfg_s = OctreeMultigridConfig(
+        poly_degree=0,
+        leaf_depth=2,
+        list2_mode="exact_galerkin",
+        use_weight_scaling=False,
+        cycle="bpx",
+        smoother="overlapping_schwarz",
+        max_bottom_dofs=4,
+        min_coarse_levels=2,
+    )
+    mg_s = OctreeBIEMultigrid.from_matrix(
+        a_s, nodes=pts_s, weights=np.ones(8), spec=spec, config=cfg_s
+    )
+    m_s = np.column_stack([mg_s.apply_scaled(np.eye(8)[:, i]) for i in range(8)])
+    assert np.linalg.norm(m_s - m_s.T) / np.linalg.norm(m_s) < 1e-13
+    assert float(np.min(np.linalg.eigvalsh(0.5 * (m_s + m_s.T)))) > 0.0
+
+    # 3. Disconnected two-sphere hypersingular operator is strictly SPD
+    two_sph = make_two_spheres_tri_mesh(subdivisions=0, gap=0.5, quad_order=2)
+    op_h = TriangularHypersingularBIEOperator(
+        two_sph,
+        fe_order=1,
+        n_duffy_gl=3,
+        near_subdiv_gl=3,
+        stab_alpha=1.0,
+        matvec_backend="dense",
+    )
+    assert op_h.n_components == 2
+    n_half = op_h.n_dofs // 2
+    anti = np.concatenate([np.ones(n_half), -np.ones(op_h.n_dofs - n_half)])
+    assert float(np.dot(anti, op_h.matvec(anti))) > 1e-2
+    cfg_h = OctreeMultigridConfig(
+        cycle="bpx",
+        smoother="block_jacobi",
+        poly_degree=1,
+        max_leaf_nodes=12,
+        max_bottom_dofs=32,
+        min_coarse_levels=2,
+    )
+    mg_h = op_h.build_multigrid(cfg_h)
+    rhs_h = op_h.rhs_from_nodal_function(anti)
+    res_h = solve_bie_pcg_mg(
+        op_h.matvec,
+        rhs_h,
+        preconditioner=mg_h,
+        tol=1e-7,
+        maxiter=50,
+    )
+    assert res_h.converged
+    assert res_h.n_iterations < 30
+    res_rel = float(
+        np.linalg.norm(op_h.matvec(res_h.solution) - rhs_h)
+        / np.linalg.norm(rhs_h)
+    )
+    assert res_rel < 1e-6
