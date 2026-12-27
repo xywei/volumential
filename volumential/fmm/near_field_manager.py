@@ -194,7 +194,8 @@ class NearFieldManager:
             f"{extent:.12g}",
         )
         if family == "sog":
-            key = (*key, f"{self.tol:.3g}")
+            # Not rounded: a table may be less accurate than a stricter request.
+            key = (*key, self.tol)
         if self.use_cache:
             with _CACHE_LOCK:
                 cached = _CACHE.get(key)

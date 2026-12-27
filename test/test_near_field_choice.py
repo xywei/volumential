@@ -255,14 +255,19 @@ def test_manager_builds_only_what_is_asked_for(monkeypatch) -> None:
     assert built == ["pde_conforming", "sog"]
     # A tolerance has its own sum of Gaussians, a Yukawa box size its own table.
     NearFieldManager(4, box_extent=0.25, tol=1e-9).get("sog")
+    # Tolerances that agree to three digits are still different ones.
+    for tol in (1.001e-9, 9.999e-10):
+        near = NearFieldManager(4, box_extent=0.25, tol=tol).get("sog")
+        assert not near.from_cache and near.table.config.tol == tol
+    assert built[2:] == ["sog"] * 3
     for extent in (0.25, 0.5):
         NearFieldManager(4, kernel="yukawa", kappa=2.0, box_extent=extent).get("svd")
-    assert built[2:] == ["sog", "exact_orbit", "exact_orbit"]
+    assert built[5:] == ["exact_orbit", "exact_orbit"]
     NearFieldManager(4, box_extent=0.25, use_cache=False).get("pde")
-    assert built[-1] == "pde_conforming" and len(built) == 6
+    assert built[-1] == "pde_conforming" and len(built) == 8
     clear_fast_native_volume_table_cache()
     NearFieldManager(4, box_extent=0.25).get("pde")
-    assert len(built) == 7
+    assert len(built) == 9
     with pytest.raises(NearFieldUnsupportedError, match="plain"):
         man.get("plain")
 
