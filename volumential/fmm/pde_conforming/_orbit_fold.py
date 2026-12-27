@@ -53,10 +53,11 @@ def wants_orbit_fold(
     choice = config.list1_fold
     if choice is False:
         return False
+    if choice == "auto" and config.effective_backend != "loopty-c":
+        # Not timed on a GPU yet.
+        return False
     reason = None
-    if config.effective_backend != "loopty-c":
-        reason = "the OpenCL path has no folded List 1; use backend='loopty-c'"
-    elif config.orbit_resident_tables is False:
+    if config.orbit_resident_tables is False:
         reason = "it needs orbit-resident tables"
     elif precision_mode == "fp16":
         reason = "it does not read fp16 tables; use precision='fp32' or 'fp64'"
@@ -215,6 +216,16 @@ class OrbitFold:
         self.plan.apply(src[: self.plan.n_sbox], out[: self.n_tboxes])
         return out
 
+    @property
+    def nbytes(self) -> int:
+        """Host bytes of the packed matrices, index arrays and work arrays."""
+        return self.plan.nbytes
+
+    @property
+    def device_bytes(self) -> int:
+        """Bytes of the copies in OpenCL buffers."""
+        return self.plan.device_bytes
+
 
 def get_orbit_fold(
     queue: Any, orbit_tables: Any, orbit_plan: Any, dtype: Any
@@ -250,3 +261,49 @@ def run_folded_orbit_list1_native_c(
         u_h, fold.n_tboxes, box_disp_mass, csr_starts, pair_sbox, n_pairs
     )
     return u_h
+
+
+def run_folded_orbit_list1(
+    queue: Any,
+    src_dev: Any,
+    orbit_tables: Any,
+    orbit_plan: Any,
+    u_dev: Any,
+    *,
+    backend: str | None = None,
+    transform: str = "auto",
+    allocator: Any = None,
+    wait_for: Any = None,
+) -> Any:
+    """Folded List 1 on device arrays with one or several right-hand sides.
+
+    :arg src_dev: ``(n_box, n_src)`` or ``(n_box, n_rhs, n_src)``.
+    :arg u_dev: ``(n_row, n_tgt)`` or ``(n_row, n_rhs, n_tgt)``; the first
+        ``orbit_plan.n_tboxes`` rows are overwritten.
+    :arg backend: ``"loopty-c"`` runs compiled C on host copies of the arrays,
+        anything else runs on *queue*.
+    :returns: the last event.
+    """
+    import pyopencl as cl
+
+    from volumential._runtime.device import collect_events
+
+    fold = get_orbit_fold(queue, orbit_tables, orbit_plan, u_dev.dtype)
+    plan = fold.plan
+    deps = collect_events(wait_for, src_dev, u_dev)
+    n_rhs = 1 if src_dev.ndim == 2 else int(src_dev.shape[1])
+    src = src_dev[: plan.n_sbox].reshape(plan.n_sbox, n_rhs, plan.n_src)
+    out = u_dev[: plan.n_tbox].reshape(plan.n_tbox, n_rhs, plan.n_tgt)
+    if backend == "loopty-c":
+        if deps:
+            cl.wait_for_events(deps)
+        res = plan.apply(np.ascontiguousarray(src.get(queue=queue)))
+        evt = cl.enqueue_copy(
+            queue, out.base_data, res, dst_offset=int(out.offset), is_blocking=True
+        )
+    else:
+        evt = plan.apply_opencl(
+            queue, src, out, transform=transform, allocator=allocator, wait_for=deps
+        )
+    u_dev.add_event(evt)
+    return evt

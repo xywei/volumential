@@ -748,6 +748,20 @@ class BasePDEConformingEngine:
         self._nc_box_range_slices: dict[int, np.ndarray] = {}
 
     @property
+    def list1_fold_bytes(self) -> int:
+        """Bytes that the folded List 1 keeps next to the tables.
+
+        This is not part of :attr:`table_bytes`. It is zero before the first
+        apply, which builds the fold. With ``backend="opencl"`` it includes the
+        copies on the device.
+        """
+        folds = [
+            getattr(st.orbit_plan, "_list1_fold", None)
+            for st in getattr(self, "_target_states", ())
+        ]
+        return sum(f.nbytes + f.device_bytes for f in folds if f is not None)
+
+    @property
     def precision_trace(self) -> PrecisionTrace | None:
         """Return lightweight precision observability trace once setup completes."""
         if self.precision_report is None:
@@ -3519,6 +3533,8 @@ class BasePDEConformingEngine:
                 u_H,
                 transform=tf,
                 allocator=alloc,
+                backend=self.config.effective_backend,
+                fold=self.uses_folded_list1,
                 **common_disp_kw,
             )
         elif (

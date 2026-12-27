@@ -117,11 +117,12 @@ class PDEConformingConfig:
         when ``backend`` is left at its default.
     :arg list1_fold: Let neighbours that are mirror images of each other share
         one matrix product in List 1 (:mod:`volumential.fmm.list1_fold`).
-        ``True`` needs ``backend="loopty-c"``, orbit-resident tables and a
-        precision other than fp16, and raises where one of them is missing.
-        ``"auto"`` folds where it was measured to be faster and keeps the
-        unfolded path elsewhere; ``False`` never folds. Applies with several
-        right-hand sides at once are not folded.
+        ``True`` works with both backends and needs orbit-resident tables and a
+        precision other than fp16; it raises where one of them is missing.
+        ``"auto"`` folds where it was measured to be faster, in 3D with
+        ``backend="loopty-c"``. It keeps the unfolded path with
+        ``backend="opencl"``, where the fold is not timed on a GPU yet.
+        ``False`` never folds.
     """
 
     enabled: bool = True
@@ -255,10 +256,9 @@ class PDEConformingConfig:
             )
         object.__setattr__(self, "list1_fold", validate_list1_fold(self.list1_fold))
         if self.list1_fold is True:
-            if resolved_backend != "loopty-c":
+            if not self.enabled:
                 raise List1FoldUnsupportedError(
-                    "list1_fold=True needs backend='loopty-c'; the OpenCL path "
-                    "has no folded List 1"
+                    "list1_fold=True has no effect with enabled=False"
                 )
             if self.orbit_resident_tables is False:
                 raise List1FoldUnsupportedError(
