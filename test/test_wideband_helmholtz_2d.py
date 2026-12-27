@@ -1,0 +1,363 @@
+# SPDX-License-Identifier: MIT
+"""Unit and accuracy tests for compiled C99+OpenMP 2D wideband Helmholtz FMM."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+from scipy.special import hankel1
+
+from volumential.fmm import wideband_helmholtz_2d as wh
+from volumential.fmm.wideband_helmholtz_2d import (
+    WidebandHelmholtz2DConfig,
+    WidebandHelmholtz2DFMM,
+    direct_helmholtz_2d,
+    wideband_helmholtz_2d_c_available,
+    wideband_helmholtz_2d_fmm,
+)
+
+
+def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
+    denom = float(np.linalg.norm(b))
+    if denom == 0.0:
+        return float(np.linalg.norm(a - b))
+    return float(np.linalg.norm(a - b) / denom)
+
+
+def test_c99_hankel_and_stockham_fft_accuracy() -> None:
+    """Verify compiled C99 Hankel H0/H1 and Stockham 2/3/4/5 FFT primitives."""
+    if not wideband_helmholtz_2d_c_available():
+        pytest.skip("C99 compiler unavailable")
+    lib = wh._load_c_lib()
+    assert lib is not None
+
+    zs = np.array(
+        [
+            *np.logspace(-6, 5, 160),
+            0.01 + 0.02j,
+            1.2 + 1.8j,
+            4.5 + 2.5j,
+            5.4 + 0.05j,
+            5.6 + 0.05j,
+            10.0 + 10.0j,
+            40.0 + 4.0j,
+            0.0 + 8.0j,
+            120.0 + 0.01j,
+        ],
+        dtype=np.complex128,
+    )
+    zr = np.ascontiguousarray(zs.real, dtype=np.float64)
+    zi = np.ascontiguousarray(zs.imag, dtype=np.float64)
+    h0r = np.empty_like(zr)
+    h0i = np.empty_like(zr)
+    h1r = np.empty_like(zr)
+    h1i = np.empty_like(zr)
+    lib.test_hankel01_batch_c(
+        len(zs),
+        wh._ptr_f64(zr),
+        wh._ptr_f64(zi),
+        wh._ptr_f64(h0r),
+        wh._ptr_f64(h0i),
+        wh._ptr_f64(h1r),
+        wh._ptr_f64(h1i),
+    )
+    h0_ref = hankel1(0, zs)
+    h1_ref = hankel1(1, zs)
+    err0 = np.max(np.abs((h0r + 1j * h0i) - h0_ref) / np.abs(h0_ref))
+    err1 = np.max(np.abs((h1r + 1j * h1i) - h1_ref) / np.abs(h1_ref))
+    assert err0 < 1e-12
+    assert err1 < 5e-12
+
+    rng = np.random.default_rng(101)
+    for n in (16, 24, 30, 60, 100, 144, 216, 360, 1500, 2880):
+        x = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+        xr = np.ascontiguousarray(x.real, dtype=np.float64)
+        xi = np.ascontiguousarray(x.imag, dtype=np.float64)
+        yr = np.empty(n, dtype=np.float64)
+        yi = np.empty(n, dtype=np.float64)
+        for sign in (-1, 1):
+            rc = lib.test_fft_235_c(
+                n,
+                wh._ptr_f64(xr),
+                wh._ptr_f64(xi),
+                wh._ptr_f64(yr),
+                wh._ptr_f64(yi),
+                sign,
+            )
+            assert rc == 0
+            ref = np.fft.fft(x) if sign == -1 else np.fft.ifft(x) * n
+            assert _rel_l2(yr + 1j * yi, ref) < 1e-13
+
+
+@pytest.mark.parametrize("tol", [1e-6, 1e-9, 1e-12])
+def test_low_frequency_kd_0p2_charges_dipoles_pg2(tol: float) -> None:
+    """Verify deep sub-wavelength accuracy (kD = 0.2) across tolerances."""
+    rng = np.random.default_rng(202)
+    n = 600
+    src = rng.uniform(-0.5, 0.5, (2, n))
+    chg = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    dipstr = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    dipvec = rng.standard_normal((2, n))
+
+    res = wideband_helmholtz_2d_fmm(
+        src,
+        chg,
+        dipstr=dipstr,
+        dipvec=dipvec,
+        k=0.2,
+        tol=tol,
+        pg=2,
+        ncrit=24,
+        num_threads=2,
+    )
+    assert res.stats["n_low_levels"] >= 1
+    assert res.stats["n_high_levels"] == 0
+    assert res.grad is not None
+
+    tidx = np.linspace(0, n - 1, 64, dtype=np.int32)
+    ref_p, ref_g = direct_helmholtz_2d(
+        src, chg, dipstr=dipstr, dipvec=dipvec, k=0.2, pg=2, target_indices=tidx
+    )
+    assert ref_g is not None
+    assert _rel_l2(res.potential[tidx], ref_p) < tol
+    assert _rel_l2(res.grad[:, tidx], ref_g) < tol * 5.0
+
+
+def test_crossover_regime_kd_16_and_kd_64() -> None:
+    """Verify seamless crossover with both low- and high-frequency levels."""
+    rng = np.random.default_rng(303)
+    n = 1200
+    src = rng.uniform(-0.5, 0.5, (2, n))
+    chg = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    dipoles = (rng.standard_normal((2, n)) + 1j * rng.standard_normal((2, n))) * 0.25
+    tidx = np.linspace(0, n - 1, 64, dtype=np.int32)
+
+    # kD = 16: low-frequency / near-crossover transition
+    res16 = wideband_helmholtz_2d_fmm(
+        src, chg, dipoles=dipoles, k=16.0, tol=1e-6, pg=2, ncrit=24, num_threads=2
+    )
+    ref16_p, ref16_g = direct_helmholtz_2d(
+        src, chg, dipoles=dipoles, k=16.0, pg=2, target_indices=tidx
+    )
+    assert res16.grad is not None and ref16_g is not None
+    assert _rel_l2(res16.potential[tidx], ref16_p) < 1e-6
+    assert _rel_l2(res16.grad[:, tidx], ref16_g) < 5e-6
+
+    # kD = 64: spans both low-frequency leaves and high-frequency upper levels
+    res64 = wideband_helmholtz_2d_fmm(
+        src, chg, dipoles=dipoles, k=64.0, tol=1e-6, pg=2, ncrit=24, num_threads=2
+    )
+    assert res64.stats["n_low_levels"] >= 1
+    assert res64.stats["n_high_levels"] >= 1
+    assert res64.stats["crossover_level"] is not None
+    ref64_p, ref64_g = direct_helmholtz_2d(
+        src, chg, dipoles=dipoles, k=64.0, pg=2, target_indices=tidx
+    )
+    assert res64.grad is not None and ref64_g is not None
+    assert _rel_l2(res64.potential[tidx], ref64_p) < 1e-6
+    assert _rel_l2(res64.grad[:, tidx], ref64_g) < 5e-6
+
+
+def test_high_frequency_kd_200_and_extreme_kd_7500() -> None:
+    """Verify Rokhlin diagonal accuracy at kD = 200 and extreme kD = 7,500."""
+    rng = np.random.default_rng(404)
+
+    # 1. 2D domain at kD = 200, tol = 1e-9, pg = 2
+    n200 = 1500
+    src200 = rng.uniform(-0.5, 0.5, (2, n200))
+    chg200 = rng.standard_normal(n200) + 1j * rng.standard_normal(n200)
+    tidx200 = np.linspace(0, n200 - 1, 48, dtype=np.int32)
+    res200 = wideband_helmholtz_2d_fmm(
+        src200, chg200, k=200.0, tol=1e-9, pg=2, ncrit=32, num_threads=2
+    )
+    assert res200.stats["n_high_levels"] >= 1
+    ref200_p, ref200_g = direct_helmholtz_2d(
+        src200, chg200, k=200.0, pg=2, target_indices=tidx200
+    )
+    assert res200.grad is not None and ref200_g is not None
+    assert _rel_l2(res200.potential[tidx200], ref200_p) < 1e-9
+    assert _rel_l2(res200.grad[:, tidx200], ref200_g) < 5e-9
+
+    # 2. Extreme high-frequency curve at kD = 7,500 (tol = 1e-6 and 1e-9, pg = 2)
+    n_c = 4000
+    theta = np.linspace(0.0, 2.0 * np.pi, n_c, endpoint=False)
+    src_c = np.vstack([0.5 * np.cos(theta), 0.5 * np.sin(theta)])
+    chg_c = rng.standard_normal(n_c) + 1j * rng.standard_normal(n_c)
+    tidx_c = np.linspace(0, n_c - 1, 32, dtype=np.int32)
+    ref_c_p, ref_c_g = direct_helmholtz_2d(
+        src_c, chg_c, k=7500.0, pg=2, target_indices=tidx_c, num_threads=2
+    )
+    assert ref_c_g is not None
+
+    res_7500_6 = wideband_helmholtz_2d_fmm(
+        src_c, chg_c, k=7500.0, tol=1e-6, pg=1, ncrit=64, num_threads=2
+    )
+    assert res_7500_6.stats["n_high_levels"] >= 3
+    assert _rel_l2(res_7500_6.potential[tidx_c], ref_c_p) < 1e-6
+
+    res_7500_9 = wideband_helmholtz_2d_fmm(
+        src_c, chg_c, k=7500.0, tol=1e-9, pg=2, ncrit=64, num_threads=2
+    )
+    assert res_7500_9.grad is not None
+    assert _rel_l2(res_7500_9.potential[tidx_c], ref_c_p) < 1e-9
+    assert _rel_l2(res_7500_9.grad[:, tidx_c], ref_c_g) < 5e-9
+
+
+@pytest.mark.parametrize("k_val", [30.0 + 3.0j, 5.0 + 15.0j, 0.0 + 8.0j])
+def test_complex_damped_wavenumbers(k_val: complex) -> None:
+    """Verify accuracy for complex damped wavenumbers with Im(k) > 0."""
+    rng = np.random.default_rng(505)
+    n = 700
+    src = rng.uniform(-0.5, 0.5, (2, n))
+    chg = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    dipstr = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    dipvec = rng.standard_normal((2, n))
+    tidx = np.linspace(0, n - 1, 48, dtype=np.int32)
+
+    res = wideband_helmholtz_2d_fmm(
+        src,
+        chg,
+        dipstr=dipstr,
+        dipvec=dipvec,
+        k=k_val,
+        tol=1e-6,
+        pg=2,
+        ncrit=24,
+        num_threads=2,
+    )
+    ref_p, ref_g = direct_helmholtz_2d(
+        src, chg, dipstr=dipstr, dipvec=dipvec, k=k_val, pg=2, target_indices=tidx
+    )
+    assert res.grad is not None and ref_g is not None
+    assert _rel_l2(res.potential[tidx], ref_p) < 1e-6
+    assert _rel_l2(res.grad[:, tidx], ref_g) < 5e-6
+
+
+def test_adaptive_sources_ne_targets_dipoles_and_c_vs_numpy_parity() -> None:
+    """Verify adaptive List-3/List-4, dipoles-only, and C vs NumPy parity."""
+    rng = np.random.default_rng(606)
+    src = np.hstack(
+        [
+            rng.uniform(-0.5, 0.5, (2, 300)),
+            rng.normal(0.22, 0.012, (2, 300)),
+        ]
+    )
+    tgt = np.hstack(
+        [
+            rng.uniform(-0.5, 0.5, (2, 240)),
+            rng.normal(-0.22, 0.015, (2, 240)),
+        ]
+    )
+    chg = rng.standard_normal(src.shape[1]) + 1j * rng.standard_normal(src.shape[1])
+    dipstr = rng.standard_normal(src.shape[1]) + 1j * rng.standard_normal(
+        src.shape[1]
+    )
+    dipvec = rng.standard_normal((2, src.shape[1]))
+
+    # 1. Combined charges + dipoles, crossover k = 60, C vs NumPy parity
+    res_c = wideband_helmholtz_2d_fmm(
+        src,
+        chg,
+        targets=tgt,
+        dipstr=dipstr,
+        dipvec=dipvec,
+        k=60.0,
+        tol=1e-6,
+        pg=2,
+        ncrit=18,
+        use_native_c=True,
+        num_threads=2,
+    )
+    res_np = wideband_helmholtz_2d_fmm(
+        src,
+        chg,
+        targets=tgt,
+        dipstr=dipstr,
+        dipvec=dipvec,
+        k=60.0,
+        tol=1e-6,
+        pg=2,
+        ncrit=18,
+        use_native_c=False,
+    )
+    ref_p, ref_g = direct_helmholtz_2d(
+        src, chg, targets=tgt, dipstr=dipstr, dipvec=dipvec, k=60.0, pg=2
+    )
+    assert res_c.grad is not None and res_np.grad is not None and ref_g is not None
+    assert _rel_l2(res_c.potential, ref_p) < 1e-6
+    assert _rel_l2(res_c.grad, ref_g) < 5e-6
+    assert _rel_l2(res_c.potential, res_np.potential) < 1e-10
+    assert _rel_l2(res_c.grad, res_np.grad) < 1e-10
+
+    # 2. Dipoles-only with raw Hankel normalization and Nx2 layout
+    res_dip = wideband_helmholtz_2d_fmm(
+        src.T,
+        None,
+        targets=tgt.T,
+        dipstr=dipstr,
+        dipvec=dipvec.T,
+        k=12.0 + 1.5j,
+        tol=1e-6,
+        pg=2,
+        ncrit=20,
+        normalization="hankel",
+        points_layout="Nx2",
+        num_threads=2,
+    )
+    ref_dp, ref_dg = direct_helmholtz_2d(
+        src.T,
+        None,
+        targets=tgt.T,
+        dipstr=dipstr,
+        dipvec=dipvec.T,
+        k=12.0 + 1.5j,
+        pg=2,
+        normalization="hankel",
+        points_layout="Nx2",
+    )
+    assert res_dip.grad is not None and ref_dg is not None
+    assert _rel_l2(res_dip.potential, ref_dp) < 1e-6
+    assert _rel_l2(res_dip.grad, ref_dg) < 5e-6
+
+
+def test_reusable_solver_thread_safety_and_validation() -> None:
+    """Verify multi-RHS reuse, thread safety, (2, 2) layout, and error handling."""
+    rng = np.random.default_rng(707)
+    src = rng.uniform(-0.5, 0.5, (2, 300))
+    cfg = WidebandHelmholtz2DConfig(k=8.0, tol=1e-6, ncrit=24, num_threads=2)
+    solver = WidebandHelmholtz2DFMM(src, config=cfg)
+
+    rhs_list = [
+        rng.standard_normal(300) + 1j * rng.standard_normal(300) for _ in range(4)
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda c: solver.evaluate(c, pg=1), rhs_list))
+
+    for chg, res in zip(rhs_list, results, strict=True):
+        ref_p, _ = direct_helmholtz_2d(src, chg, k=8.0, pg=1)
+        assert _rel_l2(res.potential, ref_p) < 1e-6
+
+    # Explicit (2, 2) layout disambiguation
+    pts_2x2 = np.array([[0.0, 1.0], [0.0, 0.5]], dtype=np.float64)
+    chg2 = np.array([1.0 + 0.0j, -0.5 + 0.2j])
+    r_2xn = wideband_helmholtz_2d_fmm(pts_2x2, chg2, k=2.0, points_layout="2xN")
+    ref_2xn, _ = direct_helmholtz_2d(pts_2x2, chg2, k=2.0, points_layout="2xN")
+    assert _rel_l2(r_2xn.potential, ref_2xn) < 1e-13
+
+    r_nx2 = wideband_helmholtz_2d_fmm(pts_2x2, chg2, k=2.0, points_layout="Nx2")
+    ref_nx2, _ = direct_helmholtz_2d(pts_2x2, chg2, k=2.0, points_layout="Nx2")
+    assert _rel_l2(r_nx2.potential, ref_nx2) < 1e-13
+
+    # Validation checks
+    with pytest.raises(ValueError, match="nonzero"):
+        WidebandHelmholtz2DConfig(k=0.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        WidebandHelmholtz2DConfig(k=1.0 - 1.0j)
+    with pytest.raises(ValueError, match="tol"):
+        WidebandHelmholtz2DConfig(k=1.0, tol=1.5)
+    with pytest.raises(ValueError, match="pg"):
+        solver.evaluate(rhs_list[0], pg=3)
+    with pytest.raises(ValueError, match="At least one"):
+        solver.evaluate()
