@@ -363,7 +363,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
                 adaptive=True,
                 targets=("cpu", "gpu"),
                 dtypes=("fp64", "fp32", "fp16", "complex128", "complex64"),
-                note="there are no fp16 tables; with fp16 the wrangler works in fp32",
+                note="no fp16 tables; with fp16 the wrangler works in fp32",
             ),
         ),
     ),
