@@ -21,6 +21,8 @@ Tables and numerics
   ({mod}`volumential.fmm.list1_sog_table`) can now serve the uniform solver, and
   {class}`~volumential.fmm.near_field_manager.NearFieldManager` builds only the
   tables that are used. `PDEConformingConfig` has the new field `allow_fallback`.
+  `solver.config.factoring_mode` of the uniform solver is now what the caller gave,
+  `None` by default. The mode in use is `solver.factoring_mode`.
 
 : Folded List 1 ({mod}`volumential.fmm.list1_fold`): neighbours that are mirror
   images of each other share one matrix product. The PDE-conforming engine

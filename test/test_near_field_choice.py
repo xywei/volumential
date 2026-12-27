@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import get_args
 
 import numpy as np
@@ -80,6 +81,12 @@ def test_registry_has_one_entry_per_method() -> None:
         ({"quad_order": 2, "dim": 2}, "plain"),
         ({"quad_order": 6, "dim": 1}, "plain"),
         ({"quad_order": 6, "kernel": "custom"}, "plain"),
+        ({"quad_order": 6, "kernel": "custom", "dtype": "fp16"}, "plain"),
+        (
+            {"quad_order": 6, "adaptive": True, "density": "any", "dtype": "fp16"},
+            "plain",
+        ),
+        ({"quad_order": 1}, "plain"),
     ],
 )
 def test_automatic_choice(kwargs, method) -> None:
@@ -122,6 +129,8 @@ def test_refusals_name_the_reason_and_what_works() -> None:
         {"near_field": "fast"},
         {"density": "smooth"},
         {"quad_order": 0},
+        {"quad_order": 4.7},
+        {"quad_order": 1, "solver": "uniform"},
         {"dim": 4},
         {"tol": 0.0},
         {"dtype": "float64"},
@@ -178,6 +187,8 @@ def test_memory_limit() -> None:
         )
     with pytest.raises(NearFieldUnsupportedError, match="no near-field method"):
         select_near_field_method(**kw, max_memory_bytes=1000)
+    unlimited = select_near_field_method(**kw, max_memory_bytes=float("inf"))
+    assert unlimited.method == free.method
 
 
 def test_no_compiler_rules_the_fold_out(monkeypatch) -> None:
@@ -309,13 +320,13 @@ def test_uniform_solver_default_and_density() -> None:
     kw = {"level": 2, "quad_order": 6}
     solver = FastNativeVolumeFMM(**kw)
     assert solver.near_field_choice.method == "folded_pde"
-    assert solver.config.factoring_mode == "pde_conforming"
+    assert solver.factoring_mode == "pde_conforming"
     solver = FastNativeVolumeFMM(FastNativeVolumeFMMConfig(density="any", **kw))
     assert solver.near_field_choice.method == "folded_svd"
-    assert solver.config.factoring_mode == "exact_orbit"
+    assert solver.factoring_mode == "exact_orbit"
     solver = FastNativeVolumeFMM(density="any", near_field_max_bytes=2 * 10**6, **kw)
     assert solver.near_field_choice.method == "sog"
-    assert solver.config.factoring_mode is None and solver.list1_table is None
+    assert solver.factoring_mode is None and solver.list1_table is None
     text = str(solver.near_field_report())
     assert "limit" in text and "not 'pde'" in text
     with pytest.raises(NearFieldUnsupportedError, match="Supported here"):
@@ -325,7 +336,7 @@ def test_uniform_solver_default_and_density() -> None:
 
 
 @needs_c
-def test_older_options_still_decide(monkeypatch) -> None:
+def test_older_options_still_decide() -> None:
     kw = {"level": 2, "quad_order": 6}
     for mode, fold, method in (
         ("exact_orbit", None, "folded_svd"),
@@ -341,13 +352,6 @@ def test_older_options_still_decide(monkeypatch) -> None:
         FastNativeVolumeFMM(
             factoring_mode=mode, list1_fold=fold, near_field=method, **kw
         )
-    # A solver can be built again from its own configuration.
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    small = estimate_near_field_memory("pde", quad_order=6, n_boxes=64).total_bytes
-    solver = FastNativeVolumeFMM(near_field_max_bytes=small, **kw)
-    assert solver.near_field_choice.method == "pde"
-    again = FastNativeVolumeFMM(solver.config)
-    assert again.near_field_choice.method == "pde"
     for bad in (
         {"near_field": "sog", "factoring_mode": "exact_orbit"},
         {"near_field": "pde", "factoring_mode": "exact_orbit"},
@@ -359,23 +363,92 @@ def test_older_options_still_decide(monkeypatch) -> None:
 
 
 @needs_c
-@pytest.mark.parametrize("n_level", [2, 3])
-@pytest.mark.parametrize("q", [3, 4, 6, 8])
-def test_memory_estimates(q, n_level) -> None:
-    """The estimates are upper bounds, and not far off."""
-    for method in UNIFORM:
-        solver = FastNativeVolumeFMM(level=n_level, quad_order=q, near_field=method)
-        n = 2**n_level
+def test_configuration_of_a_solver_can_be_changed(monkeypatch) -> None:
+    """``solver.config`` keeps what the caller gave, not what was chosen."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    kw = {"level": 2, "quad_order": 6}
+
+    def method(config, **changes):
+        return FastNativeVolumeFMM(config, **changes).near_field_choice.method
+
+    default = FastNativeVolumeFMM(**kw)
+    again = FastNativeVolumeFMM(default.config)
+    assert again.config == default.config
+    assert again.near_field_choice == default.near_field_choice
+    for name in UNIFORM:
+        assert method(default.config, near_field=name) == name
+        named = FastNativeVolumeFMM(near_field=name, **kw)
+        assert method(named.config) == name
+        assert method(named.config, near_field="auto") == "folded_pde"
+    assert method(default.config, density="any") == "folded_svd"
+
+    # A memory limit chooses among all methods, not only those of the old table.
+    small = estimate_near_field_memory("pde", quad_order=6, n_boxes=64).total_bytes
+    limited = FastNativeVolumeFMM(near_field_max_bytes=small, **kw)
+    assert limited.near_field_choice.method == "pde"
+    assert method(limited.config) == "pde"
+    any_density = FastNativeVolumeFMM(density="any", **kw).config
+    assert method(any_density, near_field_max_bytes=2 * 10**6) == "sog"
+
+    # An older option that the caller gave is kept.
+    given = FastNativeVolumeFMM(factoring_mode="exact_orbit", **kw).config
+    assert method(given) == "folded_svd"
+    with pytest.raises(ValueError, match="contradicts"):
+        FastNativeVolumeFMM(given, near_field="sog")
+
+
+@needs_c
+@pytest.mark.parametrize("q", range(2, 13))
+def test_memory_estimates(q, monkeypatch) -> None:
+    """The estimates are upper bounds without any allowance, and not far off."""
+    kernels = [("laplace", 0.0)] + [("yukawa", 5.0)] * (q in (5, 8))
+    for (kernel, kappa), level, threads, method in itertools.product(
+        kernels, (1, 2, 3, 4) if q in (4, 7) else (1, 2, 3), (1, 4), UNIFORM
+    ):
+        monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
+        n = 2**level
+        solver = FastNativeVolumeFMM(
+            level=level,
+            quad_order=q,
+            kernel=kernel,
+            kappa=kappa,
+            domain=(0.0, n),
+            near_field=method,
+        )
+        if solver.list1_table is not None:
+            # The report counts the folds of all grids that share the table.
+            solver.list1_table._grid_folds.clear()
         solver.solve(np.ones((n, n, n, q**3)), include_far=False)
         rep = solver.near_field_report()
         est = estimate_near_field_memory(
-            method, quad_order=q, n_boxes=n**3, tol=solver.config.tol, n_threads=1
+            method,
+            quad_order=q,
+            n_boxes=n**3,
+            tol=solver.config.tol,
+            n_threads=threads,
         )
+        case = f"{method}, {n**3} boxes, {threads} threads"
         used = rep.table_bytes + rep.work_bytes
-        assert rep.table_bytes <= est.table_bytes
-        # Each thread may add a few megabytes of rows to the folded methods.
-        assert used <= est.total_bytes + 40e6 * NEAR_FIELD_REGISTRY[method].folded
-        assert est.total_bytes <= 6 * used + 5e6
+        assert rep.table_bytes <= est.table_bytes, case
+        assert used <= est.total_bytes, case
+        assert est.total_bytes <= 1.6 * used + 1e5, case
+
+
+@needs_c
+@pytest.mark.parametrize(
+    ("q", "level", "limit"), [(7, 3, 18e6), (8, 3, 25e6), (8, 3, 50e6), (4, 4, 18e6)]
+)
+@pytest.mark.parametrize("density", ["resolved", "any"])
+def test_memory_limit_is_kept(q, level, limit, density, monkeypatch) -> None:
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    n = 2**level
+    clear_fast_native_volume_table_cache()
+    solver = FastNativeVolumeFMM(
+        level=level, quad_order=q, density=density, near_field_max_bytes=limit
+    )
+    solver.solve(np.ones((n, n, n, q**3)), include_far=False)
+    rep = solver.near_field_report()
+    assert rep.table_bytes + rep.work_bytes <= limit
 
 
 # }}}
@@ -468,6 +541,101 @@ def test_wrangler_any_density_and_refusals(small_problem) -> None:
         make(near_field="best")
 
 
+def test_default_calls_never_raise_in_the_choice(small_problem) -> None:
+    """Describing the default must not refuse what the wranglers accept."""
+    make, solve = small_problem
+    ref = solve(make(near_field="plain"))
+    for kwargs, method in (
+        ({"precision_tol": 1.0}, "pde"),
+        ({"precision_tol": 2.0}, "pde"),
+        ({"precision": "fp16"}, "pde"),
+        ({"precision": "fp16", "density": "any"}, "plain"),
+        ({"precision": "fp16", "near_field": "plain"}, "plain"),
+    ):
+        wrangler = make(**kwargs)
+        assert wrangler.near_field_choice.method == method, kwargs
+        pot = solve(wrangler)
+        assert wrangler.near_field_report().method == method, kwargs
+        if method == "plain":
+            # The plain tables have no fp16 form; the rest works in fp32.
+            assert _rel(pot, ref) < 1e-5
+
+
+@pytest.mark.parametrize("precision", [None, "fp16", "fp32"])
+def test_kernel_outside_the_families(
+    fp64_queue, shared_table_cache, precision
+) -> None:
+    q = 4
+    *_, trav = _tree(fp64_queue, q)
+    wrangler = make_volume_fmm_wrangler(
+        fp64_queue,
+        trav,
+        sk.LineOfCompressionKernel(3, 0),
+        # Only the set-up is tested, so any table will do.
+        shared_table_cache(3, "Laplace", q, queue=fp64_queue),
+        q,
+        fmm_order=4,
+        kernel_extra_kwargs={"mu": 1.0, "nu": 0.3},
+        precision=precision,
+    )
+    assert wrangler.near_field_choice.method == "plain"
+    assert wrangler.near_field_report().method == "plain"
+
+
+@needs_c
+@pytest.mark.parametrize("threshold", [1, 512, 1024])
+def test_choice_respects_forced_streaming(small_problem, threshold) -> None:
+    """A stream threshold below 1024 bytes turns the default fold off."""
+    make, solve = small_problem
+    config = PDEConformingConfig(
+        backend="loopty-c", list1_stream_threshold_bytes=threshold
+    )
+    method = "folded_pde" if threshold >= 1024 else "pde"
+    wrangler = make(pde_conforming=config)
+    assert wrangler.near_field_choice.method == method
+    assert wrangler.near_field_report().method == method
+    solve(wrangler)
+    assert wrangler.near_field_report().method == method
+    # A named method decides.
+    wrangler = make(pde_conforming=config, near_field="folded_pde")
+    solve(wrangler)
+    assert wrangler.near_field_report().method == "folded_pde"
+
+
+def test_named_fold_is_refused_with_the_documented_error(
+    small_problem, monkeypatch
+) -> None:
+    from volumential.fmm.pde_conforming import engine as eng
+
+    make, solve = small_problem
+    both = r"near_field='folded_pde'.*Supported here: 'pde', 'plain'"
+    for kwargs in (
+        {"pde_conforming": {"orbit_resident_tables": False}},
+        {"precision": "fp16"},
+        {"precision": "auto", "precision_tol": 1e-3},
+    ):
+        with pytest.raises(NearFieldUnsupportedError, match=both):
+            make(near_field="folded_pde", **kwargs)
+        # What the message names does work.
+        wrangler = make(near_field="pde", **kwargs)
+        solve(wrangler)
+        assert wrangler.near_field_report().method == "pde"
+
+    # A refusal that only the set-up can find.
+    def refuse(config, **_kwargs):
+        if config.list1_fold is True:
+            raise lf.List1FoldUnsupportedError("a test")
+        return False
+
+    monkeypatch.setattr(eng, "wants_orbit_fold", refuse)
+    with pytest.raises(NearFieldUnsupportedError, match=both) as info:
+        solve(make(near_field="folded_pde"))
+    assert "a test" in str(info.value) and "list1_fold" not in str(info.value)
+    # The older option keeps its own error.
+    with pytest.raises(lf.List1FoldUnsupportedError, match="a test"):
+        solve(make(pde_conforming={"list1_fold": True}))
+
+
 def test_named_method_never_falls_back(small_problem, monkeypatch) -> None:
     """``"auto"`` may fall back and says so; a named method raises."""
     from volumential.fmm.pde_conforming import engine as eng
@@ -479,9 +647,12 @@ def test_named_method_never_falls_back(small_problem, monkeypatch) -> None:
     assert np.array_equal(solve(auto), ref)
     rep = auto.near_field_report()
     assert rep.method == "plain" and "refused" in rep.rationale
-    named = make(near_field="pde")
-    with pytest.raises(NearFieldUnsupportedError, match="Lebesgue"):
-        solve(named)
+    for method in ("pde", "folded_pde"):
+        named = make(near_field=method)
+        with pytest.raises(NearFieldUnsupportedError, match="Lebesgue") as info:
+            solve(named)
+        assert f"near_field={method!r}" in str(info.value)
+        assert "Supported here: 'plain'" in str(info.value)
 
     # A check at construction.
     monkeypatch.setattr(
@@ -491,8 +662,10 @@ def test_named_method_never_falls_back(small_problem, monkeypatch) -> None:
     )
     assert "a test" in make().near_field_report().rationale
     for method in ("pde", "folded_pde"):
-        with pytest.raises(ValueError, match="a test"):
+        with pytest.raises(NearFieldUnsupportedError, match="a test") as info:
             make(near_field=method)
+        assert f"near_field={method!r}" in str(info.value)
+        assert "Supported here: 'plain'" in str(info.value)
 
 
 # }}}

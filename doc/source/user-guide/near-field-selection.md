@@ -35,7 +35,10 @@ neighbour by neighbour.
   one matrix product ({ref}`pde-conforming-list1-fold`). They give the same
   result as the unfolded ones to rounding level and keep extra copies in memory.
 - **Sum of Gaussians** (`"sog"`) writes the kernel as a sum of about 20 to 50
-  Gaussians and needs no 3D matrices. Its error follows the solver's `tol`.
+  Gaussians and needs no 3D matrices. Its error follows the solver's `tol` down to
+  about 1e-12. For the Yukawa kernel it also builds where `kappa` times the box
+  size is large. The other compressed tables fail or need gigabytes there, from
+  about 20 on.
 - **Plain** uses the full near-field table that you pass to the wrangler.
 
 ## The uniform solver
@@ -82,7 +85,9 @@ print(table.build_s, manager.memory_bytes("sog"))
 
 The options `factoring_mode` and `list1_fold` still work. Each fixes one half of a
 table method: `factoring_mode="exact_orbit"` with `list1_fold=False` is `"svd"`.
-A combination that contradicts `near_field` raises an error.
+A combination that contradicts `near_field` raises an error. `solver.config` keeps
+the options as you gave them, so you can build another solver from it with other
+options. `solver.factoring_mode` is the kind of table in use.
 
 ## The wranglers
 
@@ -103,7 +108,8 @@ wrangler = make_volume_fmm_wrangler(
 
 `"auto"` does what the wranglers did before this option existed: the argument
 `pde_conforming` decides, and its default uses `"pde"` from order 4 in 3D and from
-order 3 in 2D, else `"plain"`. With `backend="loopty-c"` in 3D it folds. It may
+order 3 in 2D, else `"plain"`. With `backend="loopty-c"` in 3D it folds, unless
+`list1_stream_threshold_bytes` is below 1024, which forces streamed tables. It may
 fall back to the plain tables if the engine refuses the problem, and
 `wrangler.near_field_report()` then says so. The engine is set up in the first
 pass, so call the report after it.
@@ -111,6 +117,9 @@ pass, so call the report after it.
 A method that you name is used, or the call raises
 {class}`~volumential.fmm.near_field_selection.NearFieldUnsupportedError`. The
 message names the methods that work. Some checks run in the first pass.
+
+fp16 tables exist for `"pde"` only. `"folded_pde"` refuses `precision="fp16"`, and
+`"plain"` gives an fp32 result with it.
 
 The sum of Gaussians and the low-rank tables are not available on adaptive trees.
 `"folded_pde"` works on a GPU but is not timed there, so it is not the default.
@@ -158,8 +167,15 @@ Four threads, with `OMP_WAIT_POLICY=passive`:
 | 10 | 18 | 39 | 25 | 67 | 33 | 44 |
 | 12 | 34 | 64 | 54 | 161 | 66 | 108 |
 
-- `"folded_pde"` leads at every order, also on an AVX2 machine and for the Yukawa
-  kernel at orders 6 and 8.
+- `"folded_pde"` leads at every order in both tables, also on an AVX2 machine and
+  for the Yukawa kernel at orders 6 and 8. One run was different: at order 8 with
+  four threads and without `OMP_WAIT_POLICY=passive`, the sum of Gaussians took
+  14 ms and `"folded_pde"` 17 ms.
+- At order 2 and on very small grids `"auto"` does not fold. `"folded_pde"` was
+  faster there too in some runs, by less than a millisecond.
+- With a memory limit that rules the folded methods out, `"auto"` takes `"sog"`
+  before `"pde"` from four threads on. That is not always the faster one: at order
+  12 and tolerance 1e-10 `"sog"` took 108 ms and `"pde"` 64 ms.
 - Among the methods for any density `"folded_svd"` leads with one thread. With four
   threads and a tolerance of 1e-6 the sum of Gaussians is about as fast, on this
   machine up to order 8 and on the AVX2 machine from order 8 to 12. `"auto"`
@@ -186,9 +202,16 @@ work arrays:
 
 The sum of Gaussians also uses two arrays of the size of the density during an
 apply. The builds took from less than 0.1 s to 5 s for the compressed tables, growing
-with the order, and less than 0.1 s for the sum of Gaussians. `near_field_max_bytes`
-is held against an estimate that is somewhat too large, by up to a few times at low
-order.
+with the order, and less than 0.1 s for the sum of Gaussians.
+
+`near_field_max_bytes` is held against an estimate that is made before the build.
+{func}`~volumential.fmm.near_field_selection.estimate_near_field_memory` counts the
+arrays that the solver keeps and adds a margin. At orders 2 to 12, on 8 to 4096
+boxes, with 1 and 4 threads, the memory in the report was never above it. The
+estimate was at most 1.3 times that memory where more than 1 MB was in use.
+The limit does not cover arrays that live only during the build or a solve,
+except the two of the sum of Gaussians. Solvers of different grid sizes that share
+a table each add their own folded copies, and the report counts all of them.
 
 (near-field-density)=
 ## What happens to densities that are not resolved
