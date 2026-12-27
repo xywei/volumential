@@ -756,7 +756,7 @@ class BasePDEConformingEngine:
     def list1_fold_bytes(self) -> int:
         """Bytes that the folded List 1 keeps next to the tables.
 
-        This is not part of :attr:`table_bytes`. It is zero before the first
+        This is not part of ``table_bytes``. It is zero before the first
         apply, which builds the fold. With ``backend="opencl"`` it includes the
         copies on the device.
         """

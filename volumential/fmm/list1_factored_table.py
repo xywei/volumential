@@ -1528,7 +1528,7 @@ class List1FactoredTable:
             otherwise use free-space open boundaries.
         :arg list1_fold: Overrides the option of the same name in the config.
             The folded path keeps its own packed copy of the matrices, see
-            :attr:`.GridFold.nbytes`.
+            ``list1_fold_bytes`` in :meth:`memory_report`.
         :returns: List 1 potentials of shape ``(nx, ny, nz, q^3)``.
         """
         arr = np.asarray(f_grid)

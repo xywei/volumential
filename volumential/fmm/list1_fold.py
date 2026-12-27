@@ -207,7 +207,7 @@ class FoldStep:
     """The rows of one matrix: one row is one product that boxes share.
 
     The three stages and all arrays are those of the kernels in
-    :mod:`._list1_fold_kernels`. With ``n_in == 1`` there is nothing to add
+    ``_list1_fold_kernels.py``. With ``n_in == 1`` there is nothing to add
     before the product, and row ``r`` reads the source box ``in_box[r, 0]``.
     Nothing here depends on the backend, on threads or on tiles.
     """
@@ -299,7 +299,7 @@ class List1FoldPlan:
     The plan says which boxes share which products. It holds plain arrays and
     needs neither a compiler nor a device. :meth:`apply` runs it with compiled C,
     :meth:`apply_opencl` on an OpenCL queue. Both use the kernels of
-    :mod:`._list1_fold_kernels`.
+    ``_list1_fold_kernels.py``.
 
     :arg patterns: the interaction matrices with their pairs.
     :arg src_parity: parity class (3 bits) of every source mode.
@@ -329,7 +329,7 @@ class List1FoldPlan:
         # Complex modes are stored as pairs of real modes of the same parity.
         self.parts = 2 if self.dtype.kind == "c" else 1
         self.real_dtype = np.dtype(self.dtype.char.lower())
-        #: Target modes per panel: 64 bytes, one or two vectors on current CPUs.
+        #: Target modes in one panel of 64 bytes, one or two vectors on current CPUs.
         self.width = 64 // self.real_dtype.itemsize
         self._src_par = np.repeat(
             np.asarray(src_parity, dtype=np.int64) & 7, self.parts
