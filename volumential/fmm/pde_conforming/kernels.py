@@ -3920,6 +3920,7 @@ def run_orbit_resident_list1(
     wait_for: Sequence[cl.Event] | None = None,
     backend: str | None = None,
     use_native_c: bool = False,
+    fold: bool = False,
 ) -> cl.Event:
     """Execute orbit-resident List 1 directly from compact canonical orbit tables.
 
@@ -3928,7 +3929,9 @@ def run_orbit_resident_list1(
     target-permutation rounds directly into ``u_H_dev`` and reuses a single
     temporary buffer for non-identity :math:`S_d` post-transforms.
     When ``backend='loopty-c'`` (or ``use_native_c=True``), executes all orbit
-    contractions via compiled Loopty Native-C AVX-512 kernels on host arrays.
+    contractions via compiled Loopty Native-C AVX-512 kernels on host arrays;
+    with ``fold=True`` mirrored neighbours then share their products
+    (:mod:`volumential.fmm.list1_fold`). Other backends ignore ``fold``.
     """
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
@@ -3939,6 +3942,9 @@ def run_orbit_resident_list1(
         if normalize_cpu_backend(backend, use_native_c=use_native_c) == "loopty-c":
             from volumential.fmm.pde_conforming._native_c import (
                 run_orbit_resident_list1_native_c,
+            )
+            from volumential.fmm.pde_conforming._orbit_fold import (
+                run_folded_orbit_list1_native_c,
             )
 
             evts = collect_events(wait_for, src_l2_dev, box_disp_mass_dev)
@@ -3961,7 +3967,12 @@ def run_orbit_resident_list1(
                 if pair_sbox_dev is None
                 else np.ascontiguousarray(pair_sbox_dev.get(queue=queue), dtype=np.int32)
             )
-            run_orbit_resident_list1_native_c(
+            run_host = (
+                run_folded_orbit_list1_native_c
+                if fold
+                else run_orbit_resident_list1_native_c
+            )
+            run_host(
                 src_h,
                 orbit_tables,
                 orbit_plan,

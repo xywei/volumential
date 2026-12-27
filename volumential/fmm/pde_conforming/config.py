@@ -20,6 +20,11 @@ from volumential._runtime.precision import (
     VALID_PRECISION_MODES,
     PrecisionPolicy,
 )
+from volumential.fmm.list1_fold import (
+    List1Fold,
+    List1FoldUnsupportedError,
+    validate_list1_fold,
+)
 
 #: Valid traversal modes accepted by :class:`PDEConformingConfig`.
 _VALID_TRAVERSAL_MODES: frozenset[str] = frozenset(
@@ -110,6 +115,12 @@ class PDEConformingConfig:
         bypassing PoCL OpenCL).
     :arg use_native_c: Convenience boolean selecting ``backend="loopty-c"``
         when ``backend`` is left at its default.
+    :arg list1_fold: Let neighbours that are mirror images of each other share
+        one matrix product in List 1 (:mod:`volumential.fmm.list1_fold`).
+        ``True`` needs ``backend="loopty-c"``, orbit-resident tables and a
+        precision other than fp16, and raises where one of them is missing.
+        ``"auto"`` folds where it was measured to be faster and keeps the
+        unfolded path elsewhere; ``False`` never folds.
     """
 
     enabled: bool = True
@@ -139,6 +150,7 @@ class PDEConformingConfig:
     orbit_resident_tables: bool | Literal["auto"] = "auto"
     backend: Literal["opencl", "loopty-c"] = "opencl"
     use_native_c: bool = False
+    list1_fold: List1Fold = "auto"
 
     @property
     def effective_backend(self) -> CPUBackend:
@@ -240,6 +252,18 @@ class PDEConformingConfig:
                 "PDEConformingConfig(backend='loopty-c') requires a working C99 compiler; "
                 "install gcc/clang or use backend='opencl'."
             )
+        object.__setattr__(self, "list1_fold", validate_list1_fold(self.list1_fold))
+        if self.list1_fold is True:
+            if resolved_backend != "loopty-c":
+                raise List1FoldUnsupportedError(
+                    "list1_fold=True needs backend='loopty-c'; the OpenCL path "
+                    "has no folded List 1"
+                )
+            if self.orbit_resident_tables is False:
+                raise List1FoldUnsupportedError(
+                    "list1_fold=True needs orbit-resident tables; leave "
+                    "orbit_resident_tables at 'auto' or set it to True"
+                )
 
 
 def normalize_pde_conforming_config(

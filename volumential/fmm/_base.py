@@ -14,6 +14,7 @@ import numpy as np
 
 from volumential._runtime.device import _WeakCacheSet
 from volumential.fmm.driver import ExpansionWranglerInterface
+from volumential.fmm.list1_fold import List1FoldUnsupportedError
 from volumential.fmm.list4 import List4UpsamplingMixin
 from volumential.tables.list1 import (
     build_grouped_orbit_matrices,
@@ -397,6 +398,11 @@ class _FPNDWranglerBase(
                     "to standard path: %s",
                     backend_label,
                     reason,
+                )
+            if not ok and self.pde_conforming.list1_fold is True:
+                raise List1FoldUnsupportedError(
+                    "list1_fold=True, but the PDE-conforming near field does not "
+                    f"support this setup: {reason}"
                 )
 
     def _pde_conforming_active(self) -> bool:
