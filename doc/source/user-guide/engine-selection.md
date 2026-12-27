@@ -153,6 +153,7 @@ all new workloads, start from {func}`~volumential.fmm.engine_selection.select_fa
 
 ## Related
 
+- {doc}`near-field-selection` chooses the near-field (List 1) method.
 - {doc}`choosing-a-wrangler` — operational notes on `sumpy`, `pyfmmlib`, and
   Flatiron wranglers, plus cold vs. warm solve accounting.
 - {doc}`directional-m2l` — mathematical details of `TaylorM2L` and `ExpM2L`.

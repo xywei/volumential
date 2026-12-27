@@ -188,6 +188,14 @@ Module map
     neighbour boxes share one matrix product
     (:class:`~volumential.fmm.list1_fold.List1FoldPlan`, for compiled C and
     OpenCL), and the values of the ``list1_fold`` option.
+  * :mod:`volumential.fmm.near_field_selection`: the near-field methods and what
+    each supports (:data:`~volumential.fmm.near_field_selection.NEAR_FIELD_REGISTRY`),
+    and the rule behind ``near_field="auto"``
+    (:func:`~volumential.fmm.near_field_selection.select_near_field_method`).
+  * :mod:`volumential.fmm.near_field_manager`: near-field tables built on first
+    use, with their memory and build time
+    (:class:`~volumential.fmm.near_field_manager.NearFieldManager`,
+    :class:`~volumential.fmm.near_field_manager.NearFieldReport`).
   * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:

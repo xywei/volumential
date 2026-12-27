@@ -51,6 +51,7 @@ from typing import Any, Literal
 import numpy as np
 
 from volumential._runtime.native_c_backend import native_c_available
+from volumential.fmm.near_field_selection import NearFieldUnsupportedError
 
 
 #: Values of the user option ``list1_fold``.
@@ -60,11 +61,22 @@ List1Fold = bool | Literal["auto"]
 _AUTO_MIN_BOXES: int = 8
 _AUTO_MIN_NODES: int = 4096
 
+#: Bytes of row data one thread works on at a time. In measurements, smaller
+#: chunks lost more to the extra calls than they gained from the cache.
+CHUNK_BYTES: int = 2 * 1024 * 1024
+
+#: Up to this many bytes per right-hand side, the modes are copied to arrays of
+#: the runner. The copy is cheaper than the argument checks of an unbound call.
+COPY_BYTES: int = 2 * 1024 * 1024
+
+#: Rows of the largest register tile, see :func:`fold_plan_bytes`.
+_MAX_TILE_ROWS: int = 12
+
 #: Relative size below which a parity block counts as zero by symmetry.
 _ZERO_BLOCK_TOL: dict[str, float] = {"d": 1.0e-13, "f": 1.0e-6}
 
 
-class List1FoldUnsupportedError(ValueError):
+class List1FoldUnsupportedError(NearFieldUnsupportedError):
     """``list1_fold=True`` was asked for where the fold is not available."""
 
 
@@ -111,6 +123,61 @@ def folds_uniform_grid(choice: List1Fold, *, quad_order: int, n_boxes: int) -> b
     return choice is True or auto_folds_uniform_grid(
         quad_order=quad_order, n_boxes=n_boxes
     )
+
+
+def fold_plan_bytes(
+    src_counts: Sequence[int],
+    tgt_counts: Sequence[int],
+    masks: Sequence[int],
+    *,
+    n_boxes: int,
+    n_threads: int = 1,
+) -> int:
+    """Return an upper bound for the fp64 bytes of a uniform-grid plan in C.
+
+    This counts what :attr:`List1FoldPlan.nbytes` counts after an apply, before
+    anything is built. It assumes the gather form and that every box has a
+    neighbour in every group, which holds on grids of 8 boxes and more.
+
+    :arg src_counts: number of source modes in each of the 8 parity classes.
+    :arg tgt_counts: the same for the target modes.
+    :arg masks: for each group of mirrored neighbours the mirrored axes, as
+        bits; 0 for the box itself.
+    """
+    width = 8
+    n_panel = sum(-(-int(n) // width) for n in tgt_counts)
+    layouts: dict[int, int] = {}
+    numbers = indices = n_x = n_y = 0
+    for mask in masks:
+        blocks = [
+            sum(int(n) for s, n in enumerate(src_counts) if s & ~mask & 7 == rest)
+            for rest in range(8)
+            if not rest & mask
+        ]
+        blocks = [n for n in blocks if n]
+        n_j = max(blocks)
+        n_modes = layouts[mask] = len(blocks) * n_j
+        n_slot = 1 << int(mask).bit_count()
+        # Matrix panels and signs; weights and box numbers of the rows.
+        numbers += n_panel * n_j * width + n_slot * n_modes
+        numbers += n_boxes * (n_slot + 1)
+        indices += n_panel + n_boxes * (n_slot + 3)
+        # Work arrays of one batch: at most the chunk of every thread, and at
+        # most all rows.
+        x_row = n_slot * n_modes if n_slot > 1 else 0
+        y_row = n_panel * width
+        chunk = max(CHUNK_BYTES // (8 * (x_row + y_row)), _MAX_TILE_ROWS)
+        tiles = -(-n_boxes // _MAX_TILE_ROWS) * _MAX_TILE_ROWS
+        rows = min(tiles, max(1, n_threads) * chunk)
+        n_x, n_y = max(n_x, rows * x_row), max(n_y, rows * y_row)
+    numbers += n_x + n_y + n_boxes * n_panel * width
+    for n_modes in layouts.values():
+        numbers += n_boxes * n_modes
+        indices += n_modes
+    n_src, n_tgt = int(sum(src_counts)), int(sum(tgt_counts))
+    if 8 * n_boxes * max(n_src, n_tgt) <= COPY_BYTES:
+        numbers += n_boxes * (n_src + n_tgt)
+    return 8 * numbers + 4 * indices
 
 
 def _popcount(arr: Any) -> np.ndarray:
@@ -667,6 +734,7 @@ __all__ = [
     "List1FoldUnsupportedError",
     "auto_folds_orbit_tables",
     "auto_folds_uniform_grid",
+    "fold_plan_bytes",
     "folds_uniform_grid",
     "parity_sign",
     "validate_list1_fold",
