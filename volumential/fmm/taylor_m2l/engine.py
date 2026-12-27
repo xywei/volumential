@@ -173,6 +173,12 @@ from volumential.fmm.taylor_m2l.rsr_m2m import (
     eval_so3_p2l_kernel_mat,
     resolve_m2m_mode,
 )
+from volumential.fmm.unequal_lists import (
+    LevelModes,
+    UnequalLists,
+    UnequalListsReport,
+    check_unequal_lists_route,
+)
 from volumential.tables.list1 import apply_list1_tables
 
 
@@ -325,6 +331,12 @@ class TaylorM2LConfig:
         ``"rotate_shift_rotate"`` in 3D ``basis="legendre"`` at high order
         :math:`p \\ge p^*` and :math:`O(p^4)` 8x Walsh--Hadamard ``"dense_wh"``
         at lower orders), ``"dense_wh"``, or ``"rotate_shift_rotate"``.
+    unequal_lists:
+        How List 3 and List 4 apply their matrices: ``"symmetric"`` (one matrix
+        per symmetry class of box positions, see
+        :mod:`volumential.fmm.unequal_lists`), ``"stored"`` (one matrix per box
+        position), or ``"auto"`` (``"symmetric"`` with ``backend="loopty-c"``,
+        else ``"stored"``).
     """
 
     tol: float = 1e-9
@@ -349,6 +361,7 @@ class TaylorM2LConfig:
     pde_diff_vars: Sequence[Any] | None = None
     pde_params: dict | None = None
     m2m_mode: str = "auto"
+    unequal_lists: str = "auto"
 
     @property
     def effective_backend(self) -> CPUBackend:
@@ -384,6 +397,7 @@ class TaylorM2LConfig:
                 f"unknown m2m_mode={self.m2m_mode!r}; expected 'auto', "
                 f"'dense_wh', or 'rotate_shift_rotate'"
             )
+        check_unequal_lists_route(self.unequal_lists)
         if self.pde_terms is not None and self.pde_expr is not None:
             raise ValueError("Specify at most one of pde_terms or pde_expr")
         if self.order_by_level is not None and self.order_by_level != "auto":
@@ -454,6 +468,19 @@ class _SplitComplexLevel:
     def __add__(self, other: _SplitComplexLevel) -> _SplitComplexLevel:
         """Out-of-place complex addition."""
         return _SplitComplexLevel(self.re + other.re, self.im + other.im)
+
+
+def _real_levels(levels: Any, is_complex: bool) -> list[list[Any]]:
+    """Return per-level real arrays, for complex data the real parts first."""
+    if not is_complex:
+        return [list(levels)]
+    return [[lv.re for lv in levels], [lv.im for lv in levels]]
+
+
+def _any_pairs(infos: Any) -> bool:
+    """Return whether any level of a List 3 has pairs."""
+    counts = (int(getattr(inf, "count", 0)) for inf in infos if inf is not None)
+    return any(n > 0 for n in counts)
 
 
 class _LevelExpansionList(list):
@@ -1922,6 +1949,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self._list4_plan_cache: dict[
             tuple[int, int, int], List4DevicePlan | None
         ] = {}
+        self._unequal_lists = UnequalLists(
+            self, self.config.unequal_lists, backend=self.backend
+        )
         self._nc_l3_inputs_cache: tuple[list[np.ndarray], list[Any]] | None = None
         self._nc_l3_inputs_built: bool = False
         self._nc_l4_inputs_cache: tuple[np.ndarray, np.ndarray] | None = None
@@ -5250,6 +5280,76 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     # --- Adaptive 2:1 List 3 (M2P) & List 4 (P2L) ---
 
+    def unequal_lists_report(self) -> UnequalListsReport:
+        """Return the route of List 3 and List 4 and the memory it holds."""
+        return self._unequal_lists.report()
+
+    def _unequal_level_modes(self, kind: int, level: int) -> LevelModes:
+        """Describe the expansions of *level* to :class:`UnequalLists`."""
+        pk = self.parsed_kernel
+        b_l = self._root_extent * (0.5**level)
+        # A homogeneous kernel has the matrices of the unit box on every level.
+        extent = 1.0 if pk.is_homogeneous else b_l
+        shared = pk.is_homogeneous and not self._has_varying_orders
+        lev_b = 0 if shared else level
+        if kind == 3:
+            shared = shared and self._custom_pde_terms_adj_phys is None
+            bas = self.source_basis_for_level(lev_b if shared else level)
+
+            def modes(pts: np.ndarray) -> np.ndarray:
+                return self._eval_taylor_m2p_kernel_mat(bas, pts, extent)
+        else:
+            bas = self.basis_for_level(lev_b)
+
+            def modes(pts: np.ndarray) -> np.ndarray:
+                return self._eval_taylor_p2l_kernel_mat(bas, pts, extent).T
+
+        return LevelModes(
+            key=0 if shared else level,
+            scale=float(pk.extent_scale(b_l)) if pk.is_homogeneous else 1.0,
+            n_modes=int(bas.n_modes),
+            modes=modes,
+        )
+
+    def _unequal_node_index(self, kind: int, boxes: np.ndarray) -> np.ndarray:
+        """Return the tree-order indices ``(box, node)`` of the leaves *boxes*."""
+        return self._build_canonical_box_gidx(boxes, is_source=kind == 4)
+
+    def _stored_unequal_lists_bytes(self) -> dict[str, Any]:
+        """Return the sizes of the stored route for :class:`UnequalListsReport`."""
+        l3 = list(self._list3_plan_cache.values())
+        l4 = [p for p in self._list4_plan_cache.values() if p is not None]
+        plans = [*l3, *(lp for p in l4 for _, lp in p.level_plans)]
+        mats: dict[int, int] = {}
+        idx = 0
+        for p in plans:
+            host = getattr(p, "_native_c_host", None)
+            arrays = [p.case_mats_t_re_dev, p.case_mats_t_im_dev]
+            index = [p.dst_idx_dev, p.box_gidx_dev]
+            rows = [p.pair_sbox_rows, p.pair_case_rows, p.pair_scale_rows]
+            if host is not None:
+                arrays += [host.case_mats_t_re, host.case_mats_t_im]
+                index += [host.dst_idx, host.box_gidx]
+                rows += [host.pair_sbox_rows, host.pair_case_rows]
+                rows += [host.pair_scale_rows]
+            mats.update({id(a): int(a.nbytes) for a in arrays if a is not None})
+            idx += sum(int(a.nbytes) for a in index if a is not None)
+            idx += sum(int(r.values.nbytes) for r in rows)
+        idx += sum(int(p.src_gidx_dev.nbytes) for p in l4)
+        return {
+            "n_pairs": (
+                sum(int(p.n_pairs) for p in l3),
+                sum(int(lp.n_pairs) for p in l4 for _, lp in p.level_plans),
+            ),
+            "n_matrices": (
+                sum(int(p.case_mats_t_re_dev.shape[0]) for p in l3),
+                sum(int(p.n_cases) for p in l4),
+            ),
+            "matrix_bytes": sum(mats.values()),
+            "index_bytes": idx,
+            "work_bytes": 0,
+        }
+
     def _eval_taylor_m2p_kernel_mat(
         self,
         basis: (
@@ -5530,6 +5630,15 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 and isinstance(from_sep_smaller_by_crit[0], (list, tuple))
                 else from_sep_smaller_by_crit
             )
+            if self._unequal_lists.symmetric and _any_pairs(sep_list):
+                any_work = True
+                self._unequal_lists.list3(
+                    target_boxes_by_source_level,
+                    sep_list,
+                    _real_levels(mpole_exps, self.is_complex),
+                    [pot_re] if pot_im is None else [pot_re, pot_im],
+                )
+                sep_list = []
             for src_lev in range(len(sep_list)):
                 info_lv = sep_list[src_lev]
                 if info_lv is None or int(getattr(info_lv, "count", 0)) == 0:
@@ -5606,6 +5715,17 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             and isinstance(from_sep_smaller_by_crit[0], (list, tuple))
             else from_sep_smaller_by_crit
         )
+
+        if self._unequal_lists.symmetric and _any_pairs(sep_list):
+            any_work = True
+            evt = self._unequal_lists.list3(
+                target_boxes_by_source_level,
+                sep_list,
+                _real_levels(mpole_exps, self.is_complex),
+                [pot_re] if pot_im is None else [pot_re, pot_im],
+                wait_for=[t0],
+            )
+            sep_list = []
 
         for src_lev in range(len(sep_list)):
             info_lv = sep_list[src_lev]
@@ -6078,6 +6198,17 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if n_lists == 0:
                 self._last_stage_zero = True
                 return local_exps, None
+            if self._unequal_lists.symmetric:
+                sw_re, sw_im = self._split_real_imag_host(src_weights[0])
+                self._unequal_lists.list4(
+                    target_or_target_parent_boxes,
+                    starts,
+                    lists,
+                    [sw_re, sw_im] if self.is_complex else [sw_re],
+                    _real_levels(local_exps, self.is_complex),
+                )
+                self._last_stage_zero = False
+                return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
             cache_key = (
                 n_lists,
                 int(starts.size),
@@ -6114,6 +6245,25 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         if n_lists == 0:
             self._last_stage_zero = True
             return local_exps, None
+
+        if self._unequal_lists.symmetric:
+            sw_re, sw_im = self._split_real_imag_dev(
+                src_weights[0].with_queue(self.queue)
+            )
+            evt = self._unequal_lists.list4(
+                target_or_target_parent_boxes,
+                starts,
+                lists,
+                [sw_re, sw_im] if self.is_complex else [sw_re],
+                _real_levels(local_exps, self.is_complex),
+                wait_for=[t0, *sw_re.events],
+            )
+            self._last_stage_zero = False
+            return local_exps, SumpyTimingFuture(
+                self.queue,
+                [],
+                markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+            )
 
         cache_key = (
             n_lists,
@@ -7190,6 +7340,7 @@ def make_taylor_m2l_solver(
     pde_diff_vars: Sequence[Any] | None = None,
     pde_params: dict | None = None,
     m2m_mode: str = "auto",
+    unequal_lists: str = "auto",
 ) -> TaylorM2LFarFieldEngine:
     """Factory creating a ready-to-solve :class:`TaylorM2LFarFieldEngine`.
 
@@ -7220,6 +7371,7 @@ def make_taylor_m2l_solver(
         pde_diff_vars=pde_diff_vars,
         pde_params=pde_params,
         m2m_mode=m2m_mode,
+        unequal_lists=unequal_lists,
     )
     return TaylorM2LFarFieldEngine(
         queue,
