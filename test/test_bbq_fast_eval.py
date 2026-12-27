@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import shutil
+
 import numpy as np
 import pytest
 
@@ -128,6 +130,8 @@ def test_backend_info_and_availability() -> None:
     assert info["available"] is avail
     assert isinstance(info["flags"], list)
     assert isinstance(info["openmp"], bool)
+    if shutil.which("gcc") is not None or shutil.which("cc") is not None:
+        assert avail, f"C compiler available but native BBQ backend failed: {info}"
 
 
 @pytest.mark.parametrize(

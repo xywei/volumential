@@ -1339,8 +1339,7 @@ void octree_m2l_grouped_f64(
     double *phi_all = (double *)malloc(
         (size_t)n_groups * (size_t)n_chk * (size_t)n_modes * sizeof(double)
     );
-    if (!phi_all) return -1;
-    int alloc_err = 0;
+    if (!phi_all) return;
 
 #ifdef _OPENMP
     int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
