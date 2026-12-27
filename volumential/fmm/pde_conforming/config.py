@@ -121,7 +121,9 @@ class PDEConformingConfig:
         precision other than fp16; it raises where one of them is missing.
         ``"auto"`` folds where it was measured to be faster, in 3D with
         ``backend="loopty-c"``. It keeps the unfolded path with
-        ``backend="opencl"``, where the fold is not timed on a GPU yet.
+        ``backend="opencl"``, where the fold is not timed on a GPU yet, and
+        where ``list1_stream_threshold_bytes`` is below 1024, which forces
+        streamed tables.
         ``False`` never folds.
     """
 
