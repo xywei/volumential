@@ -22,6 +22,7 @@ import pyopencl as cl
 import sumpy.kernel as sk
 from sumpy.array_context import PyOpenCLArrayContext
 
+from volumential._runtime.host import aligned_empty, aligned_zeros
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm._unequal_lists_exec import (
     NativeCRunner,
@@ -455,7 +456,8 @@ def test_list4_upsampling_is_the_same(backend, upsampling):
 
 #: Symmetries that act on the basis of each case by signed permutations. The
 #: default basis in 3D singles out one axis, and its Laplace functions follow the
-#: others only up to the tolerance of the expansion.
+#: others only up to the tolerance of the expansion. For Helmholtz the engine picks
+#: the basis by wave number and tolerance.
 TAYLOR_CASES = {
     "laplace3d": 4,
     "laplace3d-legendre": 4,
@@ -463,10 +465,12 @@ TAYLOR_CASES = {
     "laplace3d-orders": 4,
     "yukawa3d": 4,
     "helmholtz3d": 16,
+    "helmholtz3d-recurrence": 4,
     "biharmonic3d": 1,
     "laplace2d": 8,
     "yukawa2d": 8,
     "helmholtz2d": 4,
+    "helmholtz2d-recurrence": 8,
     "biharmonic2d": 8,
     "stokeslet2d": 4,
 }
@@ -490,10 +494,18 @@ def _taylor_case(name: str) -> tuple[int, dict[str, Any]]:
         ),
         "yukawa3d": (3, {"kernel_type": "yukawa", "kappa": 2.0, **k3}),
         "helmholtz3d": (3, {"kernel_type": "helmholtz", "helmholtz_k": 2.0, **k3}),
+        "helmholtz3d-recurrence": (
+            3,
+            {"kernel_type": "helmholtz", "helmholtz_k": 12.0, **k3},
+        ),
         "biharmonic3d": (3, {"kernel": sk.BiharmonicKernel(3), **k3}),
         "laplace2d": (2, {"kernel": sk.LaplaceKernel(2), **k3}),
         "yukawa2d": (2, {"kernel_type": "yukawa", "kappa": 2.0, **k3}),
         "helmholtz2d": (2, {"kernel_type": "helmholtz", "helmholtz_k": 4.0, **k3}),
+        "helmholtz2d-recurrence": (
+            2,
+            {"kernel_type": "helmholtz", "helmholtz_k": 4.0, "tol": 1e-9},
+        ),
         "biharmonic2d": (2, {"kernel": sk.BiharmonicKernel(2), **k3}),
         "stokeslet2d": (
             2,
@@ -531,6 +543,8 @@ def test_taylor_engine_routes_agree(backend, case):
         return engines[-1]
 
     _compare_routes(make, w, f.astype(dtype), 1e-12)
+    if case.endswith("-recurrence"):
+        assert engines[-1].basis_kind == "recurrence"
     level = int(plan.geometry.box_levels.max())
     for kind in (3, 4):
         modes = engines[-1]._unequal_level_modes(kind, level).modes
@@ -648,28 +662,55 @@ def test_taylor_engine_with_a_drift_term(backend, vel):
 
 
 @needs_c
-def test_batched_right_hand_sides():
-    """The batched solve in C uses the same plans, one column at a time."""
-    plan, w, f = _problem("random", 3, 4)
-    fs = np.stack([f, f**2 - 0.1, np.cos(3.0 * f)])
+@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+@pytest.mark.parametrize("case", ["laplace3d-monomial", "biharmonic2d"])
+def test_batched_right_hand_sides(case, precision, monkeypatch):
+    """The batched solve in C uses the same plans, one column at a time.
+
+    These bases go through the batched far field, which takes the columns in one
+    or more chunks. A chunk of one column is a plain solve.
+    """
+    from volumential.fmm.taylor_m2l import _batch_native_c as batch
+
+    dim, kw = _taylor_case(case)
+    if precision == "fp32":
+        kw["tol"] = 1e-4
+    plan, w, f = _problem("random", dim, 4)
+    fs = np.stack([f, f**2 - 0.1, np.cos(3.0 * f), f - 0.5])
+    chunks: list[int] = []
+    batched = batch._run_chunk_solve_batch_native_c
+
+    def counted(engine, sw_tree, *args, **kwargs):
+        chunks.append(sw_tree.shape[1])
+        return batched(engine, sw_tree, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "_run_chunk_solve_batch_native_c", counted)
 
     def make(route):
         return make_taylor_m2l_solver(
             _queue(),
             plan,
             quad_order=4,
-            tol=1e-6,
-            precision="fp64",
+            precision=precision,
             backend="loopty-c",
             unequal_lists=route,
+            **kw,
         )
 
-    symmetric = make("symmetric")
-    got = symmetric.solve_batch(w * fs, fs, exclude_list1=True)
-    ref = make("stored").solve_batch(w * fs, fs, exclude_list1=True)
-    assert _rel(got, ref) < 1e-12
-    for k in range(3):
-        assert _rel(got[k], _far_field(symmetric, w, fs[k])) < 1e-12
+    symmetric, stored = make("symmetric"), make("stored")
+    single = np.stack([_far_field(symmetric, w, g) for g in fs])
+    for n_rhs, cap, expected in ((3, None, [3]), (3, 2, [2]), (4, 2, [2, 2])):
+        pots = []
+        for eng in (symmetric, stored):
+            chunks.clear()
+            g = fs[:n_rhs]
+            pots.append(
+                eng.solve_batch(w * g, g, exclude_list1=True, max_k_chunk=cap)
+            )
+            assert chunks == expected
+        assert _rel(pots[0], pots[1]) < ROUNDING[precision]
+        assert _rel(pots[0], single[:n_rhs]) < ROUNDING[precision]
+    assert min(symmetric.unequal_lists_report().n_pairs) > 0
 
 
 # }}}
@@ -725,6 +766,35 @@ def test_unknown_route_raises(config):
     """There is no silent fallback for a value that is not a route."""
     with pytest.raises(ValueError, match="unequal_lists"):
         config(unequal_lists="fast")
+
+
+@pytest.mark.parametrize("avx512", [False, True])
+def test_tiles_fit_the_registers_of_the_host(avx512, monkeypatch):
+    """Tiles follow the AVX-512 flag, not the name of a field in the repr."""
+    from loopty.backends import c_isa_simd
+
+    from volumential._runtime.host import host_has_avx512
+    from volumential.fmm._list1_fold_exec import _host_tile_rows
+
+    isa = c_isa_simd.HostCIsa(arch="x86_64", avx2=True, fma=True, avx512f=avx512)
+    assert "avx512f" in repr(isa)
+    monkeypatch.setattr(c_isa_simd, "detect_host_c_isa", lambda: isa)
+    assert host_has_avx512() is avx512
+    assert native_c_panel_width(np.float64) == (16 if avx512 else 8)
+    assert native_c_panel_width(np.float32) == (32 if avx512 else 16)
+    assert _host_tile_rows() == (12 if avx512 else 6)
+
+
+@pytest.mark.parametrize("make", [aligned_empty, aligned_zeros])
+def test_arrays_start_on_a_cache_line(make):
+    """The arrays of the compiled runners are aligned, and zeros are zeros."""
+    for dtype in (np.float32, np.float64):
+        for shape in ((0,), (7,), (3, 5, 16)):
+            arr = make(shape, dtype)
+            assert (arr.shape, arr.dtype) == (shape, np.dtype(dtype))
+            # An empty array has no first entry to align.
+            assert not arr.size or arr.ctypes.data % 64 == 0
+            assert make is aligned_empty or not arr.any()
 
 
 def test_auto_rule():
