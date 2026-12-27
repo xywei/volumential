@@ -189,6 +189,18 @@ Module map
       coupled to unified ``cheb_direct`` and ``proxy_windowed`` List 1,
       sparse surface ``TaylorM2L`` far-field FMM, 3D Stokeslet, and an honest
       QBX-equivalent reference cost benchmark.
+  * :mod:`volumential.fmm.list1_fold`: folded List 1 products, where mirrored
+    neighbour boxes share one matrix product
+    (:class:`~volumential.fmm.list1_fold.List1FoldPlan`, for compiled C and
+    OpenCL), and the values of the ``list1_fold`` option.
+  * :mod:`volumential.fmm.near_field_selection`: the near-field methods and what
+    each supports (:data:`~volumential.fmm.near_field_selection.NEAR_FIELD_REGISTRY`),
+    and the rule behind ``near_field="auto"``
+    (:func:`~volumential.fmm.near_field_selection.select_near_field_method`).
+  * :mod:`volumential.fmm.near_field_manager`: near-field tables built on first
+    use, with their memory and build time
+    (:class:`~volumential.fmm.near_field_manager.NearFieldManager`,
+    :class:`~volumential.fmm.near_field_manager.NearFieldReport`).
   * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:
@@ -204,35 +216,25 @@ Module map
       :class:`~volumential.fmm.pde_conforming.engine.BasePDEConformingEngine`,
       :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
       and :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`.
-  * :mod:`volumential.fmm.wideband_fmm` — Wave-14c symbolic PDE-conforming
-    wideband FMM with L1-resident 15-radius Clenshaw :math:`T_L` synthesis,
-    characteristic-variety polarization compression on :math:`S^2`, compact
-    ``pswf0`` octant-fused spherical M2M/L2L, and closed-form
-    :math:`j_n(k H / 2)` sub-wavelength crossover bridge:
-
-    * :mod:`volumential.fmm.wideband_fmm.signature_grid` — octant-symmetric
-      :math:`S^2` / :math:`S^1` quadrature grids, 15/7-radius List-2 cousin
-      classification, and L1-resident Hankel coefficient tables.
-    * :mod:`volumential.fmm.wideband_fmm.clenshaw_m2l` — zero-table
-      L1-resident box-tiled Clenshaw :math:`T_L` M2L and classical dense
-      :math:`T_L` roofline baseline.
-    * :mod:`volumential.fmm.wideband_fmm.pswf_interp` — compact ``pswf0``
-      local polar interpolation, exact midpoint :math:`\phi`-FFT resampling,
-      ``8x`` octant phase butterfly, and :math:`O(L^3)` dense SHT baseline.
-    * :mod:`volumential.fmm.wideband_fmm.symbolic_lift` — ``sympy``
-      characteristic-variety polarization compiler for Helmholtz+grad,
-      3D Maxwell :math:`(\mathbf{E}, \mathbf{H})`, 3D Navier elastodynamics
-      :math:`(\mathbf{u}, \boldsymbol{\sigma})`, and mixed derivatives.
-    * :mod:`volumential.fmm.wideband_fmm.engine` —
-      :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMConfig`,
-      :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMEngine`,
-      :class:`~volumential.fmm.wideband_fmm.engine.WidebandFMMResult`, and
-      :func:`~volumential.fmm.wideband_fmm.engine.build_t2s_s2t_bridge`.
-    * :mod:`volumential.fmm.wideband_fmm.adaptive_surface` —
-      :class:`~volumential.fmm.wideband_fmm.adaptive_surface.AdaptiveWidebandSurfaceConfig`,
-      :class:`~volumential.fmm.wideband_fmm.adaptive_surface.AdaptiveWidebandSurfaceEngine`,
-      :class:`~volumential.fmm.wideband_fmm.adaptive_surface.AdaptiveWidebandSurfaceResult`,
-      and :func:`~volumential.fmm.wideband_fmm.adaptive_surface.sample_adaptive_sphere_surface`.
+  * :mod:`volumential.fmm.wideband_helmholtz_2d` — compiled C99+OpenMP 2D
+    wideband Helmholtz FMM
+    (:class:`~volumential.fmm.wideband_helmholtz_2d.WidebandHelmholtz2DConfig`,
+    :class:`~volumential.fmm.wideband_helmholtz_2d.WidebandHelmholtz2DFMM`,
+    :class:`~volumential.fmm.wideband_helmholtz_2d.WidebandHelmholtz2DResult`,
+    :func:`~volumential.fmm.wideband_helmholtz_2d.wideband_helmholtz_2d_fmm`,
+    and :func:`~volumential.fmm.wideband_helmholtz_2d.direct_helmholtz_2d`)
+    combining Graf Bessel/Hankel low-frequency expansions with Rokhlin
+    diagonalized far-field signatures and Stockham FFT M2M/L2L.
+  * :mod:`volumential.fmm.wideband_helmholtz_3d` — compiled C99+OpenMP 3D
+    wideband Helmholtz FMM
+    (:class:`~volumential.fmm.wideband_helmholtz_3d.WidebandHelmholtz3DConfig`,
+    :class:`~volumential.fmm.wideband_helmholtz_3d.WidebandHelmholtz3DFMM`,
+    :class:`~volumential.fmm.wideband_helmholtz_3d.WidebandHelmholtz3DResult`,
+    :func:`~volumential.fmm.wideband_helmholtz_3d.wideband_helmholtz_3d_fmm`,
+    and :func:`~volumential.fmm.wideband_helmholtz_3d.direct_helmholtz_3d`)
+    combining scaled spherical harmonics and streaming 6-cone Sommerfeld
+    plane-wave M2L with Rokhlin spherical signatures and L1-resident Clenshaw
+    :math:`T_L` M2L.
 
 * :mod:`volumential.mesh.interpolation` — parallel Loopty interpolation
   between box-mesh quadrature nodes, arbitrary target points, and

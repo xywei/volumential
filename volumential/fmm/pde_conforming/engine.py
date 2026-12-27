@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import logging
 import math
 import os
+import time
 from typing import Any
 import warnings
 
@@ -51,6 +52,9 @@ from volumential._runtime.precision import (
     resolve_precision,
 )
 from volumential._runtime.tensor_ops import attach_transposed_2d_cache
+from volumential.fmm.list1_fold import List1FoldUnsupportedError
+from volumential.fmm.near_field_selection import refuse_near_field_method
+from volumential.fmm.pde_conforming._orbit_fold import wants_orbit_fold
 from volumential.fmm.pde_conforming._projected_cache import (
     OrbitResidentProjectedTables,
     build_orbit_resident_projected_tables,
@@ -721,6 +725,9 @@ class BasePDEConformingEngine:
         self.config = config
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(wrangler.queue))
         self._setup_done = False
+        #: Seconds that the set-up took, ``None`` before it.
+        self.setup_s: float | None = None
+        self.uses_folded_list1: bool = False
         self.fallback_reason: str | None = None
         self.precision_report: PrecisionReport | None = None
         self.precision_mode: str = "fp64"
@@ -744,6 +751,20 @@ class BasePDEConformingEngine:
         self._nc_scratch: Any = None
         self._nc_box_range_host: np.ndarray | None = None
         self._nc_box_range_slices: dict[int, np.ndarray] = {}
+
+    @property
+    def list1_fold_bytes(self) -> int:
+        """Bytes that the folded List 1 keeps next to the tables.
+
+        This is not part of ``table_bytes``. It is zero before the first
+        apply, which builds the fold. With ``backend="opencl"`` it includes the
+        copies on the device.
+        """
+        folds = [
+            getattr(st.orbit_plan, "_list1_fold", None)
+            for st in getattr(self, "_target_states", ())
+        ]
+        return sum(f.nbytes + f.device_bytes for f in folds if f is not None)
 
     @property
     def precision_trace(self) -> PrecisionTrace | None:
@@ -777,15 +798,33 @@ class BasePDEConformingEngine:
             return False
         if self._setup_done:
             return True
+        start = time.perf_counter()
         try:
             self._ensure_setup()
+        except List1FoldUnsupportedError as exc:
+            if self.config.allow_fallback:
+                raise
+            raise refuse_near_field_method(
+                "folded_pde", str(exc), ("pde", "plain")
+            ) from exc
         except _PDEConformingFallbackError as exc:
+            if not self.config.allow_fallback:
+                raise refuse_near_field_method(
+                    "folded_pde" if self.config.list1_fold is True else "pde",
+                    f"its set-up refused: {exc}",
+                    ("plain",),
+                ) from exc
+            if self.config.list1_fold is True:
+                raise List1FoldUnsupportedError(
+                    f"list1_fold=True, but the PDE-conforming near field fell back: {exc}"
+                ) from exc
             self.fallback_reason = str(exc)
             logger.warning(
                 "PDE-conforming near field falls back to the plain List 1 tables: %s",
                 exc,
             )
             return False
+        self.setup_s = time.perf_counter() - start
         return True
 
     @staticmethod
@@ -1704,6 +1743,11 @@ class BasePDEConformingEngine:
                         cids_p = raw_plan.pair_case_dev.get(queue=queue)[: raw_plan.n_pairs]
                         max_uniq_cases = max(max_uniq_cases, int(np.unique(cids_p).size))
                 use_orbit_resident = max_uniq_cases > 27
+        self.uses_folded_list1 = wants_orbit_fold(
+            cfg, dim=dim, quad_order=q, dtype=self.dtype,
+            precision_mode=self.precision_mode, pure_modes=is_pure_src_sel,
+        )
+        use_orbit_resident = use_orbit_resident or self.uses_folded_list1
 
         # Build undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
         deg_H = _default_harm_deg(dim, q, ref0.pde_order) if cfg.harm_deg is None else int(cfg.harm_deg)
@@ -1812,6 +1856,12 @@ class BasePDEConformingEngine:
                             S_up_lev_by_alpha[(lv, d_a)] = pair
                 else:
                     use_orbit_resident = False
+                    self.uses_folded_list1 = False
+                    if cfg.list1_fold is True:
+                        raise List1FoldUnsupportedError(
+                            "the folded List 1 needs one target basis size on all "
+                            "levels, and the levels of this tree differ"
+                        )
 
         if not use_orbit_resident:
             # Promote the stored target basis to the parity-blocked L2(w)-orthonormal
@@ -2480,6 +2530,9 @@ class BasePDEConformingEngine:
             run_parity_matvec_native_c,
             run_stream_plan_list1_native_c,
         )
+        from volumential.fmm.pde_conforming._orbit_fold import (
+            run_folded_orbit_list1_native_c,
+        )
 
         self._ensure_native_c_host_state()
         st = self._target_states[st_idx]
@@ -2557,7 +2610,12 @@ class BasePDEConformingEngine:
                 (plan.n_tboxes + st.orbit_plan.pad_rows, self.n_tgt_H),
                 self.dtype,
             )
-            run_orbit_resident_list1_native_c(
+            run_list1 = (
+                run_folded_orbit_list1_native_c
+                if self.uses_folded_list1
+                else run_orbit_resident_list1_native_c
+            )
+            run_list1(
                 src_act_host,
                 st.orbit_tables,
                 st.orbit_plan,
@@ -2966,6 +3024,7 @@ class BasePDEConformingEngine:
                 transform=tf,
                 allocator=alloc,
                 backend=self.config.effective_backend,
+                fold=self.uses_folded_list1,
                 **common_disp_kw,
             )
             u_H = u_H_full[: plan.n_tboxes]
@@ -3493,6 +3552,8 @@ class BasePDEConformingEngine:
                 u_H,
                 transform=tf,
                 allocator=alloc,
+                backend=self.config.effective_backend,
+                fold=self.uses_folded_list1,
                 **common_disp_kw,
             )
         elif (

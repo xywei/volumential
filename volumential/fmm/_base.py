@@ -7,14 +7,16 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import warnings
 
 import numpy as np
 
 from volumential._runtime.device import _WeakCacheSet
 from volumential.fmm.driver import ExpansionWranglerInterface
+from volumential.fmm.list1_fold import List1FoldUnsupportedError
 from volumential.fmm.list4 import List4UpsamplingMixin
+from volumential.fmm.near_field_selection import refuse_near_field_method
 from volumential.tables.list1 import (
     build_grouped_orbit_matrices,
     build_grouped_orbit_metadata,
@@ -30,6 +32,9 @@ from volumential.tables.table import (
     normalize_near_field_tables,
     validate_near_field_tables,
 )
+
+if TYPE_CHECKING:
+    from volumential.fmm.near_field_manager import NearFieldReport
 
 logger = logging.getLogger(__name__)
 
@@ -389,6 +394,8 @@ class _FPNDWranglerBase(
         self._last_stage_zero = False
         if self.pde_conforming is not None:
             ok, reason = engine_cls.check_compatibility(self)
+            #: Why the compressed near field is not in use, ``None`` if it is.
+            self.pde_conforming_refusal = None if ok else reason
             if ok:
                 self._pde_conforming_engine = engine_cls(self, self.pde_conforming)
             elif not self._pde_conforming_auto:
@@ -398,6 +405,23 @@ class _FPNDWranglerBase(
                     backend_label,
                     reason,
                 )
+            if not ok and not self.pde_conforming.allow_fallback:
+                raise refuse_near_field_method(
+                    "folded_pde" if self.pde_conforming.list1_fold is True else "pde",
+                    reason,
+                    ("plain",),
+                )
+            if not ok and self.pde_conforming.list1_fold is True:
+                raise List1FoldUnsupportedError(
+                    "list1_fold=True, but the PDE-conforming near field does not "
+                    f"support this setup: {reason}"
+                )
+
+    def near_field_report(self) -> NearFieldReport:
+        """Return which near-field method this wrangler uses, why, and its cost."""
+        from volumential.fmm.near_field_manager import wrangler_near_field_report
+
+        return wrangler_near_field_report(self)
 
     def _pde_conforming_active(self) -> bool:
         """Return whether the attached PDE-conforming leaf engine is active."""

@@ -20,6 +20,11 @@ from volumential._runtime.precision import (
     VALID_PRECISION_MODES,
     PrecisionPolicy,
 )
+from volumential.fmm.list1_fold import (
+    List1Fold,
+    List1FoldUnsupportedError,
+    validate_list1_fold,
+)
 
 #: Valid traversal modes accepted by :class:`PDEConformingConfig`.
 _VALID_TRAVERSAL_MODES: frozenset[str] = frozenset(
@@ -110,6 +115,20 @@ class PDEConformingConfig:
         bypassing PoCL OpenCL).
     :arg use_native_c: Convenience boolean selecting ``backend="loopty-c"``
         when ``backend`` is left at its default.
+    :arg list1_fold: Let neighbours that are mirror images of each other share
+        one matrix product in List 1 (:mod:`volumential.fmm.list1_fold`).
+        ``True`` works with both backends and needs orbit-resident tables and a
+        precision other than fp16; it raises where one of them is missing.
+        ``"auto"`` folds where it was measured to be faster, in 3D with
+        ``backend="loopty-c"``. It keeps the unfolded path with
+        ``backend="opencl"``, where the fold is not timed on a GPU yet, and
+        where ``list1_stream_threshold_bytes`` is below 1024, which forces
+        streamed tables.
+        ``False`` never folds.
+    :arg allow_fallback: Use the plain tables where the compressed near field
+        does not support the problem. ``False`` raises
+        :class:`~volumential.fmm.near_field_selection.NearFieldUnsupportedError`
+        instead.
     """
 
     enabled: bool = True
@@ -139,6 +158,8 @@ class PDEConformingConfig:
     orbit_resident_tables: bool | Literal["auto"] = "auto"
     backend: Literal["opencl", "loopty-c"] = "opencl"
     use_native_c: bool = False
+    list1_fold: List1Fold = "auto"
+    allow_fallback: bool = True
 
     @property
     def effective_backend(self) -> CPUBackend:
@@ -240,6 +261,17 @@ class PDEConformingConfig:
                 "PDEConformingConfig(backend='loopty-c') requires a working C99 compiler; "
                 "install gcc/clang or use backend='opencl'."
             )
+        object.__setattr__(self, "list1_fold", validate_list1_fold(self.list1_fold))
+        if self.list1_fold is True:
+            if not self.enabled:
+                raise List1FoldUnsupportedError(
+                    "list1_fold=True has no effect with enabled=False"
+                )
+            if self.orbit_resident_tables is False:
+                raise List1FoldUnsupportedError(
+                    "list1_fold=True needs orbit-resident tables; leave "
+                    "orbit_resident_tables at 'auto' or set it to True"
+                )
 
 
 def normalize_pde_conforming_config(

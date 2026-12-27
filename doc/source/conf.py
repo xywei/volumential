@@ -515,6 +515,9 @@ linkcheck_ignore = [
     # Spelled out rather than matched by host, so that the next Springer link
     # someone adds is still checked.
     r"https?://link\.springer\.com/10\.1007/BF00370482/?$",
+    # The same for the reference in ``volumential.fmm.list1_fold``: the DOI
+    # resolves, and the publisher then answers a CI runner with 403.
+    r"https?://doi\.org/10\.1177/1094342020964857/?$",
     # The sphinx-autobuild preview server, which exists only while a
     # contributor is running it.
     r"https?://(127\.0\.0\.1|localhost)(:\d+)?/?.*",

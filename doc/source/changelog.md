@@ -25,6 +25,35 @@ Tables and numerics
   a GPU yet. The stored route stays for one release and is faster than before in
   compiled C ({ref}`unequal-lists`).
 
+: Choice of the near-field method ({doc}`user-guide/near-field-selection`).
+  {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` and
+  {func}`~volumential.fmm.driver.make_volume_fmm_wrangler` take the options
+  `near_field` (`"auto"` or a method by name) and `density` (`"resolved"` or
+  `"any"`). A named method is used or refused with an error that names the
+  supported ones. `near_field_report()` says which method is in use, why, and
+  what it costs. The defaults are unchanged. The sum-of-Gaussians tables
+  ({mod}`volumential.fmm.list1_sog_table`) can now serve the uniform solver, and
+  {class}`~volumential.fmm.near_field_manager.NearFieldManager` builds only the
+  tables that are used. `PDEConformingConfig` has the new field `allow_fallback`.
+  `solver.config.factoring_mode` of the uniform solver is now what the caller gave,
+  `None` by default. The mode in use is `solver.factoring_mode`.
+  {class}`~volumential.fmm.list1_factored_table.List1FactoredTable` no longer keeps
+  the dense operators of its build (16.6 MB to 4.2 MB for PDE-conforming tables at
+  order 8). Its attributes `r_act`, `p_mut` and `bd_target` are gone.
+
+: Folded List 1 ({mod}`volumential.fmm.list1_fold`): neighbours that are mirror
+  images of each other share one matrix product. The PDE-conforming engine
+  (uniform and adaptive trees, one or several right-hand sides, compiled C and
+  OpenCL), the factored 3D List 1 tables and
+  {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` take the option
+  `list1_fold` (`"auto"`, `True`, `False`). `"auto"` is the default. It folds in 3D
+  with compiled C, except on very small uniform grids, and leaves OpenCL as it
+  was, since the fold is not timed on a GPU yet. The measured near field of the
+  compiled-C engine is 1.4 to 20 times faster on trees with 512 to 1772 boxes for
+  orders 4 to 12, partly from sharing and partly from new kernels. On adaptive
+  trees the fold needs about twice the table memory on top of the tables
+  themselves ({ref}`pde-conforming-list1-fold`).
+
 : [#442](https://github.com/xywei/volumential/pull/442): the PDE-conforming
   engine ({mod}`volumential.fmm.pde_conforming`) takes the polynomial particular
   solution of the whole density, not of its active part alone. For smooth

@@ -43,8 +43,8 @@ def test_registry_invariants_and_importable_entry_points() -> None:
         "orthonormal_pde_m2l",
         "box_dmk",
         "dmk",
-        "wideband_clenshaw",
-        "directional_parabolic",
+        "wideband_helmholtz_2d",
+        "wideband_helmholtz_3d",
         "pyfmmlib",
         "sumpy",
         "flatiron_fmm",
@@ -263,9 +263,14 @@ def test_classify_frequency_regime_validation() -> None:
             "production",
         ),
         (
+            {"kernel": "helmholtz", "dim": 2, "tol": 1e-6, "kh": 6.0},
+            "wideband_helmholtz_2d",
+            "production",
+        ),
+        (
             {"kernel": "helmholtz", "dim": 3, "tol": 1e-6, "kh": 6.0},
-            "wideband_clenshaw",
-            "experimental",
+            "wideband_helmholtz_3d",
+            "production",
         ),
         (
             {
@@ -275,8 +280,8 @@ def test_classify_frequency_regime_validation() -> None:
                 "kh": 24.0,
                 "target": "gpu",
             },
-            "wideband_clenshaw",
-            "experimental",
+            "orthonormal_pde_m2l",
+            "production",
         ),
         (
             {
@@ -287,8 +292,8 @@ def test_classify_frequency_regime_validation() -> None:
                 "target": "cpu",
                 "allow_experimental": False,
             },
-            "pyfmmlib",
-            "legacy",
+            "wideband_helmholtz_3d",
+            "production",
         ),
         (
             {
@@ -310,8 +315,8 @@ def test_classify_frequency_regime_validation() -> None:
         ),
         (
             {"kernel": "maxwell", "dim": 3, "tol": 1e-6, "kh": 8.0},
-            "wideband_clenshaw",
-            "experimental",
+            "dmk",
+            "production",
         ),
         (
             {
@@ -331,8 +336,8 @@ def test_classify_frequency_regime_validation() -> None:
         ),
         (
             {"kernel": "navier", "dim": 3, "tol": 1e-6, "kh": 6.0},
-            "wideband_clenshaw",
-            "experimental",
+            "orthonormal_pde_m2l",
+            "production",
         ),
         (
             {"kernel": "biharmonic", "dim": 3, "tol": 1e-6},
@@ -440,18 +445,22 @@ def test_deterministic_and_backend_hints() -> None:
     assert c_gpu.config_hints["precision"] == "fp32"
     assert c_gpu.config_hints["traversal_mode"] == "auto"
 
-    # Experimental CPU engines surface explicit CPU caveats in rationale/summary.
-    c_wb_cpu = select_far_field_engine(
+    # Wideband Helmholtz CPU routes to compiled C99+OpenMP production engines.
+    c_wb_2d = select_far_field_engine(
+        "helmholtz", 2, tol=1e-6, kh=8.0, target="cpu"
+    )
+    assert c_wb_2d.engine == "wideband_helmholtz_2d"
+    assert c_wb_2d.entry_point == "WidebandHelmholtz2DFMM"
+    assert c_wb_2d.status == "production"
+    assert c_wb_2d.config_hints["use_native_c"] is True
+
+    c_wb_3d = select_far_field_engine(
         "helmholtz", 3, tol=1e-6, kh=8.0, target="cpu"
     )
-    assert c_wb_cpu.status == "experimental"
-    assert "Python" in c_wb_cpu.rationale
-    assert "directional_parabolic" not in c_wb_cpu.fallback_chain
-    dir_spec = ENGINE_REGISTRY["directional_parabolic"]
-    assert dir_spec.status == "experimental"
-    assert "Not recommended for production high-frequency Helmholtz" in (
-        dir_spec.summary
-    )
+    assert c_wb_3d.engine == "wideband_helmholtz_3d"
+    assert c_wb_3d.entry_point == "WidebandHelmholtz3DFMM"
+    assert c_wb_3d.status == "production"
+    assert c_wb_3d.config_hints["use_native_c"] is True
 
 
 def test_select_far_field_engine_validation_errors() -> None:
@@ -487,12 +496,19 @@ def test_list_engines_and_format_table() -> None:
         "orthonormal_pde_m2l",
         "box_dmk",
         "dmk",
+        "wideband_helmholtz_2d",
+        "wideband_helmholtz_3d",
     }
+
+    cpu_3d_helm = list_engines(dim=3, kernel="helmholtz", target="cpu")
+    cpu_names = {e.name for e in cpu_3d_helm}
+    assert "wideband_helmholtz_3d" in cpu_names
+    assert "orthonormal_pde_m2l" in cpu_names
 
     gpu_3d_helm = list_engines(dim=3, kernel="helmholtz", target="gpu")
     names = {e.name for e in gpu_3d_helm}
-    assert "wideband_clenshaw" in names
     assert "orthonormal_pde_m2l" in names
+    assert "wideband_helmholtz_3d" not in names  # CPU-only
     assert "pyfmmlib" not in names  # CPU-only
 
     table_md = format_engine_table()

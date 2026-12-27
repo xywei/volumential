@@ -33,7 +33,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -73,11 +73,28 @@ from volumential.fmm.exp_m2l import (
     resolve_exp_m2m_mode,
     select_exp_m2l_order,
 )
-from volumential.fmm.list1_factored_table import (
-    FactoringMode,
-    List1FactoredConfig,
-    List1FactoredTable,
-    build_list1_factored_table,
+from volumential.fmm.list1_factored_table import FactoringMode, List1FactoredTable
+from volumential.fmm.list1_fold import (
+    List1Fold,
+    folds_uniform_grid,
+    validate_list1_fold,
+)
+from volumential.fmm.list1_sog_table import List1SOGTable
+from volumential.fmm.near_field_manager import (
+    NearFieldManager,
+    NearFieldReport,
+    clear_near_field_cache,
+)
+from volumential.fmm.near_field_selection import (
+    NEAR_FIELD_REGISTRY,
+    DensityKind,
+    NearFieldChoice,
+    NearFieldMethod,
+    NearFieldOption,
+    NearFieldUnsupportedError,
+    select_near_field_method,
+    validate_density_kind,
+    validate_near_field,
 )
 from volumential.fmm.pde_recurrence.recurrences import laplace_3d_recurrence_tables
 
@@ -3403,65 +3420,138 @@ def fast_native_point_fmm(
 # ---------------------------------------------------------------------------
 
 
-_FACTORED_LIST1_CACHE_LOCK = threading.Lock()
-_FACTORED_LIST1_CACHE: dict[tuple[Any, ...], List1FactoredTable] = {}
-
-
 def clear_fast_native_volume_table_cache() -> None:
-    """Clear the in-memory cache of factored :math:`O(q^4)` List-1 tables."""
-    with _FACTORED_LIST1_CACHE_LOCK:
-        _FACTORED_LIST1_CACHE.clear()
+    """Clear the in-memory cache of near-field tables of uniform grids."""
+    clear_near_field_cache()
 
 
-def _get_or_build_factored_list1(
-    quad_order: int,
-    kernel: FastKernelKind,
-    kappa: float,
-    box_extent: float,
-    factoring_mode: FactoringMode,
+#: Near-field methods by ``(factoring_mode, folded)``.
+_METHOD_OF_TABLE: dict[tuple[FactoringMode, bool], NearFieldMethod] = {
+    ("pde_conforming", True): "folded_pde",
+    ("pde_conforming", False): "pde",
+    ("exact_orbit", True): "folded_svd",
+    ("exact_orbit", False): "svd",
+}
+
+
+def _openmp_threads() -> int:
+    """Return the number of threads that OpenMP will use, as far as is known."""
+    first = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
+    if first.isdigit() and int(first) > 0:
+        return int(first)
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def _resolve_uniform_near_field(
     *,
-    use_cache: bool = True,
-) -> tuple[List1FactoredTable, float]:
-    """Return ``(table, scale_factor)`` for factored List-1 volume near-field.
+    near_field: NearFieldOption,
+    factoring_mode: FactoringMode | None,
+    list1_fold: List1Fold,
+    density: DensityKind,
+    quad_order: int,
+    n_boxes: int,
+    kernel: FastKernelKind,
+    tol: float,
+    max_memory_bytes: int | None,
+) -> NearFieldChoice:
+    """Combine the option ``near_field`` with the two older options.
 
-    For 3D Laplace, the Green's function volume operator scales homogeneously
-    as :math:`h^2`, so a single unit-box table is shared across all grid
-    refinement levels and multiplied by :math:`h^2` at evaluation time.
+    ``factoring_mode`` and ``list1_fold`` each fix one half of a table method.
+    With ``near_field="auto"`` they are kept; with a named method they must agree.
     """
-    if kernel == "laplace":
-        tbl_extent = 1.0
-        scale_h = float(box_extent) ** 2
-        key = ("laplace", int(quad_order), 0.0, 1.0, str(factoring_mode))
-    else:
-        tbl_extent = float(box_extent)
-        scale_h = 1.0
-        kh_key = float(f"{float(kappa) * tbl_extent:.12g}")
-        h_key = float(f"{tbl_extent:.12g}")
-        key = ("yukawa", int(quad_order), kh_key, h_key, str(factoring_mode))
+    requested = validate_near_field(near_field)
+    if factoring_mode not in (None, "pde_conforming", "exact_orbit"):
+        raise ValueError(
+            "factoring_mode must be 'pde_conforming', 'exact_orbit' or None, "
+            f"got {factoring_mode!r}"
+        )
 
-    if use_cache:
-        with _FACTORED_LIST1_CACHE_LOCK:
-            cached = _FACTORED_LIST1_CACHE.get(key)
-        if cached is not None:
-            return cached, scale_h
+    def choose(method: NearFieldOption) -> NearFieldChoice:
+        return select_near_field_method(
+            kernel,
+            quad_order=quad_order,
+            tol=tol,
+            density=density,
+            n_boxes=n_boxes,
+            n_threads=_openmp_threads(),
+            max_memory_bytes=max_memory_bytes,
+            solver="uniform",
+            near_field=method,
+        )
 
-    cfg = List1FactoredConfig(
-        quad_order=int(quad_order),
-        kernel=kernel,
-        param=0.0 if kernel == "laplace" else float(kappa),
-        box_extent=tbl_extent,
-        factoring_mode=factoring_mode,
-    )
-    tbl = build_list1_factored_table(cfg)
-    if use_cache:
-        with _FACTORED_LIST1_CACHE_LOCK:
-            _FACTORED_LIST1_CACHE[key] = tbl
-    return tbl, scale_h
+    if factoring_mode is None and list1_fold == "auto":
+        return choose(requested)
+    if requested == "auto":
+        mode: FactoringMode = factoring_mode or (
+            "pde_conforming" if density == "resolved" else "exact_orbit"
+        )
+        folded = folds_uniform_grid(
+            list1_fold, quad_order=quad_order, n_boxes=n_boxes
+        )
+        try:
+            choice = choose(_METHOD_OF_TABLE[mode, folded])
+        except NearFieldUnsupportedError:
+            if list1_fold != "auto" or not folded:
+                raise
+            # The fold was not asked for, and the memory limit rules it out.
+            choice = choose(_METHOD_OF_TABLE[mode, False])
+        asked = [
+            f"{name}={value!r}"
+            for name, value in (
+                ("factoring_mode", factoring_mode),
+                ("list1_fold", list1_fold),
+            )
+            if value not in (None, "auto")
+        ]
+        return replace(
+            choice,
+            requested="auto",
+            rationale=f"{choice.method!r}: {' and '.join(asked)} was given.",
+            alternatives=tuple(
+                replace(alt, reason="the older options were given")
+                if alt.supported
+                else alt
+                for alt in choice.alternatives
+            ),
+        )
+    choice = choose(requested)
+    agrees = {
+        (mode, folded)
+        for (mode, folded), method in _METHOD_OF_TABLE.items()
+        if method == requested
+        and factoring_mode in (None, mode)
+        and (list1_fold == "auto" or list1_fold is folded)
+    }
+    if not agrees:
+        raise ValueError(
+            f"near_field={requested!r} contradicts factoring_mode="
+            f"{factoring_mode!r} and list1_fold={list1_fold!r}; leave them out"
+        )
+    return choice
 
 
 @dataclass(frozen=True)
 class FastNativeVolumeFMMConfig:
-    """Configuration for :class:`FastNativeVolumeFMM`."""
+    """Configuration for :class:`FastNativeVolumeFMM`.
+
+    :arg near_field: Near-field method, one of
+        :data:`~volumential.fmm.near_field_selection.NearFieldOption` except
+        ``"plain"``. ``"auto"`` takes the fastest measured one that *density* and
+        *near_field_max_bytes* allow. A named method is used or refused with an
+        error.
+    :arg density: ``"resolved"``, or ``"any"`` for densities that the boxes do not
+        resolve. ``"any"`` rules the PDE-conforming tables out.
+    :arg near_field_max_bytes: Limit for the memory of the near field, held
+        against an estimate before anything is built.
+    :arg factoring_mode: Older option that fixes the kind of table. ``None``
+        leaves it to *near_field*. ``solver.config`` keeps what was given, and
+        ``solver.factoring_mode`` is the mode in use.
+    :arg list1_fold: Older option that fixes whether mirrored neighbours share
+        products. ``"auto"`` leaves it to *near_field*.
+    """
 
     level: int = 3
     quad_order: int = 4
@@ -3470,7 +3560,7 @@ class FastNativeVolumeFMMConfig:
     tol: float = 1.0e-9
     order: int | None = None
     domain: tuple[float, float] = (-1.0, 1.0)
-    factoring_mode: FactoringMode = "pde_conforming"
+    factoring_mode: FactoringMode | None = None
     precision: str = "auto"
     precision_policy: PrecisionPolicy | None = None
     use_merge_shift: bool = True
@@ -3478,6 +3568,10 @@ class FastNativeVolumeFMMConfig:
     points_layout: PointsLayout = "auto"
     use_c_list1_driver: bool = True
     use_table_cache: bool = True
+    list1_fold: List1Fold = "auto"
+    near_field: NearFieldOption = "auto"
+    density: DensityKind = "resolved"
+    near_field_max_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -3510,8 +3604,9 @@ class FastNativeVolumeFMMTiming:
 
 
 class FastNativeVolumeFMM:
-    """End-to-end 3D smooth volume potential FMM pairing factored :math:`O(q^4)`
-    List-1 tables with native-C 6-cone ExpM2L far-field.
+    """End-to-end 3D volume potential FMM pairing a List-1 near field of choice
+    (:mod:`volumential.fmm.near_field_selection`) with native-C 6-cone ExpM2L
+    far-field.
 
     Solves
 
@@ -3542,8 +3637,12 @@ class FastNativeVolumeFMM:
         m2m_mode: str | None = None,
         use_c_list1_driver: bool | None = None,
         use_table_cache: bool | None = None,
+        list1_fold: List1Fold | None = None,
+        near_field: NearFieldOption | None = None,
+        density: DensityKind | None = None,
+        near_field_max_bytes: int | None = None,
     ) -> None:
-        """Initialize the 3D GL grid, factored List-1 table, and ExpM2L plans."""
+        """Initialize the 3D GL grid, the near-field table, and ExpM2L plans."""
         base = FastNativeVolumeFMMConfig() if config is None else config
         eff_level = base.level if level is None else int(level)
         eff_q = base.quad_order if quad_order is None else int(quad_order)
@@ -3566,6 +3665,18 @@ class FastNativeVolumeFMM:
             if use_table_cache is None
             else bool(use_table_cache)
         )
+        eff_fold = validate_list1_fold(
+            base.list1_fold if list1_fold is None else list1_fold
+        )
+        eff_near = base.near_field if near_field is None else near_field
+        eff_density = validate_density_kind(
+            base.density if density is None else density
+        )
+        eff_max_bytes = (
+            base.near_field_max_bytes
+            if near_field_max_bytes is None
+            else near_field_max_bytes
+        )
 
         if eff_level < 1 or eff_level > 6:
             raise ValueError(f"level must be in [1, 6], got {eff_level!r}")
@@ -3576,6 +3687,33 @@ class FastNativeVolumeFMM:
             raise ValueError(f"domain must satisfy a < b, got {eff_dom!r}")
 
         knl, kap, _, _ = _validate_kernel_args(eff_kernel, eff_kappa, "green")
+        #: The near-field method in use and why.
+        self.near_field_choice: NearFieldChoice = _resolve_uniform_near_field(
+            near_field=eff_near,
+            factoring_mode=eff_fmode,
+            list1_fold=eff_fold,
+            density=eff_density,
+            quad_order=eff_q,
+            n_boxes=8**eff_level,
+            kernel=knl,
+            tol=eff_tol,
+            max_memory_bytes=eff_max_bytes,
+        )
+        #: Whether mirrored neighbours share products (:mod:`.list1_fold`).
+        self.uses_folded_list1: bool = NEAR_FIELD_REGISTRY[
+            self.near_field_choice.method
+        ].folded
+        #: The kind of table in use, ``None`` with the sum of Gaussians.
+        self.factoring_mode: FactoringMode | None = next(
+            (
+                mode
+                for (mode, _), method in _METHOD_OF_TABLE.items()
+                if method == self.near_field_choice.method
+            ),
+            None,
+        )
+        # The options stay as they were given, so that a solver built from this
+        # configuration with other options chooses anew.
         self.config = FastNativeVolumeFMMConfig(
             level=eff_level,
             quad_order=eff_q,
@@ -3591,6 +3729,10 @@ class FastNativeVolumeFMM:
             m2m_mode=eff_m2m,
             use_c_list1_driver=eff_c_l1,
             use_table_cache=eff_tcache,
+            list1_fold=eff_fold,
+            near_field=eff_near,
+            density=eff_density,
+            near_field_max_bytes=eff_max_bytes,
         )
 
         t0 = time.perf_counter()
@@ -3633,46 +3775,26 @@ class FastNativeVolumeFMM:
             np.column_stack((bx.ravel(), by.ravel(), bz.ravel())), dtype=np.int64
         )
 
-        # Build / load O(q^4) factored List-1 table
-        self.list1_table, self._list1_scale = _get_or_build_factored_list1(
+        # Only the table of the chosen method is built.
+        self.near_field_manager = NearFieldManager(
             eff_q,
-            knl,
-            kap,
-            self.box_extent,
-            eff_fmode,
+            kernel=knl,
+            kappa=kap,
+            box_extent=self.box_extent,
+            tol=eff_tol,
             use_cache=eff_tcache,
         )
-
-        # Pre-pack int32/float64 B_3 gather/scatter tables for C99/OpenMP driver
-        self._src_perm_i32: tuple[np.ndarray, ...] = tuple(
-            np.ascontiguousarray(p, dtype=np.int32)
-            for p in self.list1_table.src_perm_gather
-        )
-        self._src_refl_f64: tuple[np.ndarray, ...] = tuple(
-            np.ascontiguousarray(s, dtype=np.float64)
-            for s in self.list1_table._src_refl_signs
-        )
-        self._tgt_refl_f64: tuple[np.ndarray, ...] = tuple(
-            np.ascontiguousarray(s, dtype=np.float64)
-            for s in self.list1_table._tgt_refl_signs
-        )
-        self._node_perm_i32: dict[tuple[int, int, int], np.ndarray] = {
-            d: np.ascontiguousarray(p, dtype=np.int32)
-            for d, p in self.list1_table._offset_node_perm.items()
-        }
-        self._oct_node_idx_i32 = np.ascontiguousarray(
-            self.list1_table._oct_node_idx, dtype=np.int32
-        )
-        self._oct_par_signs_f64 = np.ascontiguousarray(
-            self.list1_table._oct_par_signs, dtype=np.float64
-        )
-        # Reused per-offset L3-friendly scratch buffers
-        self._l1_x_buf = np.empty(
-            (self.n_boxes, self.list1_table.n_src_active), dtype=np.float64
-        )
-        self._l1_y_tmp = np.empty(
-            (self.n_boxes, self.list1_table.n_tgt_modes), dtype=np.float64
-        )
+        near_table = self.near_field_manager.get(self.near_field_choice.method)
+        self._list1_scale: float = near_table.scale
+        #: The factored table, ``None`` with ``near_field="sog"``.
+        self.list1_table: List1FactoredTable | None = None
+        #: The sum-of-Gaussians table, ``None`` with every other method.
+        self.sog_table: List1SOGTable | None = None
+        if isinstance(near_table.table, List1SOGTable):
+            self.sog_table = near_table.table
+        else:
+            self.list1_table = near_table.table
+            self._pack_factored_list1(near_table.table)
 
         # Pure-host native-C ExpM2L far-field hierarchy
         if eff_level >= 2:
@@ -3715,6 +3837,57 @@ class FastNativeVolumeFMM:
         self.setup_time_s: float = time.perf_counter() - t0
         self.last_timing: FastNativeVolumeFMMTiming | None = None
 
+    def _pack_factored_list1(self, table: List1FactoredTable) -> None:
+        """Prepare the index tables and buffers of the unfolded C driver."""
+        self._src_perm_i32: tuple[np.ndarray, ...] = tuple(
+            np.ascontiguousarray(p, dtype=np.int32) for p in table.src_perm_gather
+        )
+        self._src_refl_f64: tuple[np.ndarray, ...] = tuple(
+            np.ascontiguousarray(s, dtype=np.float64) for s in table._src_refl_signs
+        )
+        self._tgt_refl_f64: tuple[np.ndarray, ...] = tuple(
+            np.ascontiguousarray(s, dtype=np.float64) for s in table._tgt_refl_signs
+        )
+        self._node_perm_i32: dict[tuple[int, int, int], np.ndarray] = {
+            d: np.ascontiguousarray(p, dtype=np.int32)
+            for d, p in table._offset_node_perm.items()
+        }
+        self._oct_node_idx_i32 = np.ascontiguousarray(
+            table._oct_node_idx, dtype=np.int32
+        )
+        self._oct_par_signs_f64 = np.ascontiguousarray(
+            table._oct_par_signs, dtype=np.float64
+        )
+        # Reused per-offset L3-friendly scratch buffers
+        n_rows = 0 if self.uses_folded_list1 else self.n_boxes
+        self._l1_x_buf = np.empty((n_rows, table.n_src_active), dtype=np.float64)
+        self._l1_y_tmp = np.empty((n_rows, table.n_tgt_modes), dtype=np.float64)
+
+    def near_field_report(self) -> NearFieldReport:
+        """Return the near-field method in use, why, its memory and build time.
+
+        The folded copies are made in the first solve, so their memory shows
+        after it. The work arrays of the sum of Gaussians live only during an
+        apply; their size is included.
+        """
+        if self.sog_table is not None:
+            return self.near_field_manager.report(
+                self.near_field_choice, work_bytes=2 * self.n_dof * 8
+            )
+        return self.near_field_manager.report(
+            self.near_field_choice,
+            work_arrays=(
+                self._src_perm_i32,
+                self._src_refl_f64,
+                self._tgt_refl_f64,
+                self._node_perm_i32,
+                self._oct_node_idx_i32,
+                self._oct_par_signs_f64,
+                self._l1_x_buf,
+                self._l1_y_tmp,
+            ),
+        )
+
     def grid_points(self) -> np.ndarray:
         """Return volume quadrature coordinates of shape ``(nb, nb, nb, q^3, 3)``."""
         a_dom = self.domain[0]
@@ -3738,6 +3911,7 @@ class FastNativeVolumeFMM:
     def _apply_factored_list1_c(self, f_grid: np.ndarray) -> np.ndarray:
         """Apply ``self.list1_table`` with L3-resident C99/OpenMP + BLAS DGEMM."""
         fl1 = self.list1_table
+        assert fl1 is not None
         nb = self.nb
         m_src = fl1.n_src_active
         m_tgt = fl1.n_tgt_modes
@@ -3745,16 +3919,24 @@ class FastNativeVolumeFMM:
         # 1. O(q^4) separable Chebyshev encode + muted-mode stripping
         src_act, cheb_raw = fl1.encode_source_boxes(f_grid)
         src_act_c = np.ascontiguousarray(src_act, dtype=np.float64)
+        u_fold = (
+            fl1.apply_folded_grid_modes(src_act_c, cheb_raw)
+            if self.uses_folded_list1
+            else None
+        )
 
         if fl1.config.factoring_mode == "pde_conforming":
             assert fl1._self_residual_core is not None
             assert fl1._u_oct_by_par is not None
             u_modes = np.ascontiguousarray(
-                fl1._self_residual_core.apply(src_act_c), dtype=np.float64
+                fl1._self_residual_core.apply(src_act_c)
+                if u_fold is None
+                else u_fold,
+                dtype=np.float64,
             )
 
             # 2. Per-offset L3-resident C99 gather -> BLAS DGEMM -> C99 scatter-add
-            for oid in range(3):
+            for oid in range(3) if u_fold is None else ():
                 orb = fl1.orbit_factors[oid]
                 for delta in fl1._offsets_by_orbit[oid]:
                     dx, dy, dz = delta
@@ -3861,6 +4043,8 @@ class FastNativeVolumeFMM:
             return out.reshape(nb, nb, nb, self.n_q)
 
         # exact_orbit mode
+        if u_fold is not None:
+            return np.ascontiguousarray(u_fold, dtype=np.float64)
         assert fl1._self_weyl is not None
         out = np.ascontiguousarray(
             fl1._self_weyl.apply(f_grid.reshape(self.n_boxes, self.n_q)).reshape(
@@ -3932,7 +4116,7 @@ class FastNativeVolumeFMM:
         f_grid:
             Nodal density array of shape ``(nb, nb, nb, q^3)`` or flat ``(N,)``.
         include_near:
-            Whether to include the factored :math:`O(q^4)` List-1 near-field.
+            Whether to include the near field (List 1).
         include_far:
             Whether to include the native-C ExpM2L far-field.
         timing_data:
@@ -3963,11 +4147,19 @@ class FastNativeVolumeFMM:
             u_near: np.ndarray | None = None
             if include_near:
                 t0 = time.perf_counter()
-                if self.config.use_c_list1_driver:
+                if self.sog_table is not None:
+                    u_near = np.asarray(
+                        self.sog_table.apply_grid(f_4d), dtype=np.float64
+                    )
+                elif self.config.use_c_list1_driver:
                     u_near = self._apply_factored_list1_c(f_4d)
                 else:
+                    assert self.list1_table is not None
                     u_near = np.asarray(
-                        self.list1_table.apply_grid(f_4d), dtype=np.float64
+                        self.list1_table.apply_grid(
+                            f_4d, list1_fold=self.uses_folded_list1
+                        ),
+                        dtype=np.float64,
                     )
                 if self._list1_scale != 1.0:
                     u_near *= self._list1_scale
@@ -4062,14 +4254,21 @@ def make_fast_native_volume_fmm(
     tol: float = 1.0e-9,
     order: int | None = None,
     domain: tuple[float, float] = (-1.0, 1.0),
-    factoring_mode: FactoringMode = "pde_conforming",
+    factoring_mode: FactoringMode | None = None,
     precision: str = "auto",
     use_merge_shift: bool = True,
     m2m_mode: str = "auto",
     use_c_list1_driver: bool = True,
     use_table_cache: bool = True,
+    list1_fold: List1Fold = "auto",
+    near_field: NearFieldOption = "auto",
+    density: DensityKind = "resolved",
+    near_field_max_bytes: int | None = None,
 ) -> FastNativeVolumeFMM:
-    """Factory creating a reusable :class:`FastNativeVolumeFMM` solver."""
+    """Factory creating a reusable :class:`FastNativeVolumeFMM` solver.
+
+    The arguments are those of :class:`FastNativeVolumeFMMConfig`.
+    """
     return FastNativeVolumeFMM(
         level=level,
         quad_order=quad_order,
@@ -4084,6 +4283,10 @@ def make_fast_native_volume_fmm(
         m2m_mode=m2m_mode,
         use_c_list1_driver=use_c_list1_driver,
         use_table_cache=use_table_cache,
+        list1_fold=list1_fold,
+        near_field=near_field,
+        density=density,
+        near_field_max_bytes=near_field_max_bytes,
     )
 
 

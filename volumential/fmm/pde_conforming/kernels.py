@@ -3920,6 +3920,7 @@ def run_orbit_resident_list1(
     wait_for: Sequence[cl.Event] | None = None,
     backend: str | None = None,
     use_native_c: bool = False,
+    fold: bool = False,
 ) -> cl.Event:
     """Execute orbit-resident List 1 directly from compact canonical orbit tables.
 
@@ -3929,9 +3930,26 @@ def run_orbit_resident_list1(
     temporary buffer for non-identity :math:`S_d` post-transforms.
     When ``backend='loopty-c'`` (or ``use_native_c=True``), executes all orbit
     contractions via compiled Loopty Native-C AVX-512 kernels on host arrays.
+    With ``fold=True`` mirrored neighbours share their products on either backend
+    (:mod:`volumential.fmm.list1_fold`).
     """
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
+
+    if fold:
+        from volumential._runtime.native_c_backend import normalize_cpu_backend
+        from volumential.fmm.pde_conforming._orbit_fold import run_folded_orbit_list1
+
+        evt_f = run_folded_orbit_list1(
+            queue, src_l2_dev, orbit_tables, orbit_plan, u_H_dev,
+            backend=normalize_cpu_backend(backend, use_native_c=use_native_c),
+            transform=transform, allocator=allocator,
+            wait_for=collect_events(wait_for, box_disp_mass_dev),
+        )
+        return _maybe_add_disp_mass(
+            queue, u_H_dev, orbit_plan.n_tboxes, box_disp_mass_dev, csr_starts_dev,
+            pair_sbox_dev, n_pairs, transform, evt_f,
+        )
 
     if backend is not None or use_native_c:
         from volumential._runtime.native_c_backend import normalize_cpu_backend
@@ -5554,15 +5572,33 @@ def run_orbit_resident_list1_batch(
     transform: str = "auto",
     allocator: Any = None,
     wait_for: Sequence[cl.Event] | None = None,
+    backend: str | None = None,
+    fold: bool = False,
 ) -> cl.Event:
     """Execute batched multi-RHS orbit-resident List 1 via Loopty GEMM kernels.
 
     Operates on ``src_l2_dev (n_active_boxes, K, n_src)`` and writes
     ``u_H_dev (n_tboxes, K, n_tgt)``, sharing every canonical orbit table load,
     CSR metadata load, and target-$S_d$ post-transform across all ``K`` RHSs.
+    With ``fold=True`` mirrored neighbours share their products
+    (:mod:`volumential.fmm.list1_fold`), one right-hand side after the other, in
+    compiled C if ``backend="loopty-c"`` and else on *queue*.
     """
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
+
+    if fold:
+        from volumential.fmm.pde_conforming._orbit_fold import run_folded_orbit_list1
+
+        evt_f = run_folded_orbit_list1(
+            queue, src_l2_dev, orbit_tables, orbit_plan, u_H_dev, backend=backend,
+            transform=transform, allocator=allocator,
+            wait_for=collect_events(wait_for, box_disp_mass_dev),
+        )
+        return _maybe_add_disp_mass_batch(
+            queue, u_H_dev, orbit_plan.n_tboxes, box_disp_mass_dev, csr_starts_dev,
+            pair_sbox_dev, n_pairs, transform, evt_f,
+        )
 
     val_dt = np.dtype(u_H_dev.dtype)
     n_rhs_val = int(src_l2_dev.shape[1])
