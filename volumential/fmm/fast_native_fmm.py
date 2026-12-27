@@ -3576,15 +3576,15 @@ class FastNativeVolumeFMM:
         eff_fold = validate_list1_fold(
             base.list1_fold if list1_fold is None else list1_fold
         )
-        #: Whether mirrored neighbours share products (:mod:`.list1_fold`).
-        self.uses_folded_list1: bool = folds_uniform_grid(
-            eff_fold, quad_order=eff_q
-        )
 
         if eff_level < 1 or eff_level > 6:
             raise ValueError(f"level must be in [1, 6], got {eff_level!r}")
         if eff_q < 2:
             raise ValueError(f"quad_order must be >= 2, got {eff_q!r}")
+        #: Whether mirrored neighbours share products (:mod:`.list1_fold`).
+        self.uses_folded_list1: bool = folds_uniform_grid(
+            eff_fold, quad_order=eff_q, n_boxes=8**eff_level
+        )
         a_dom, b_dom = float(eff_dom[0]), float(eff_dom[1])
         if not (math.isfinite(a_dom) and math.isfinite(b_dom) and b_dom > a_dom):
             raise ValueError(f"domain must satisfy a < b, got {eff_dom!r}")

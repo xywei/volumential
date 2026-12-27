@@ -1541,7 +1541,9 @@ class List1FactoredTable:
         src_act, cheb_raw = self.encode_source_boxes(arr)
 
         fold_opt = self.config.list1_fold if list1_fold is None else list1_fold
-        if arr.size and folds_uniform_grid(fold_opt, quad_order=self.quad_order):
+        if arr.size and folds_uniform_grid(
+            fold_opt, quad_order=self.quad_order, n_boxes=nx * ny * nz
+        ):
             u_fold = self.apply_folded_grid_modes(
                 src_act, cheb_raw, periodic=periodic
             )

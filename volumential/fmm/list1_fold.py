@@ -68,6 +68,10 @@ _CHUNK_BYTES: int = 768 * 1024
 #: Chunks a pattern is cut into where it has enough rows.
 _MIN_CHUNKS: int = 16
 
+#: Smallest uniform grid that ``list1_fold="auto"`` folds (measured break-even).
+_AUTO_MIN_BOXES: int = 64
+_AUTO_MIN_NODES: int = 4096
+
 #: Relative size below which a parity block counts as zero by symmetry.
 _ZERO_BLOCK_TOL: dict[str, float] = {"d": 1.0e-13, "f": 1.0e-6}
 
@@ -91,13 +95,16 @@ def auto_folds_orbit_tables(*, dim: int, quad_order: int, dtype: Any) -> bool:
     return dim == 3
 
 
-def auto_folds_uniform_grid(*, quad_order: int) -> bool:
-    """Return whether ``list1_fold="auto"`` folds the uniform-grid apply."""
-    del quad_order
-    return True
+def auto_folds_uniform_grid(*, quad_order: int, n_boxes: int) -> bool:
+    """Return whether ``list1_fold="auto"`` folds the uniform-grid apply.
+
+    On very small grids the fixed cost of the compiled calls is larger than the
+    products that the fold saves, so ``"auto"`` needs 64 boxes and 4096 nodes.
+    """
+    return n_boxes >= _AUTO_MIN_BOXES and n_boxes * quad_order**3 >= _AUTO_MIN_NODES
 
 
-def folds_uniform_grid(choice: List1Fold, *, quad_order: int) -> bool:
+def folds_uniform_grid(choice: List1Fold, *, quad_order: int, n_boxes: int) -> bool:
     """Decide ``list1_fold`` on a uniform grid; raise if ``True`` cannot be met."""
     choice = validate_list1_fold(choice)
     if choice is False:
@@ -108,7 +115,9 @@ def folds_uniform_grid(choice: List1Fold, *, quad_order: int) -> bool:
                 "list1_fold=True needs a working C99 compiler"
             )
         return False
-    return choice is True or auto_folds_uniform_grid(quad_order=quad_order)
+    return choice is True or auto_folds_uniform_grid(
+        quad_order=quad_order, n_boxes=n_boxes
+    )
 
 
 def _popcount(arr: Any) -> np.ndarray:

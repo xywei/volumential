@@ -67,7 +67,13 @@ def test_fold_kernels_have_no_refuted_facts(kind: str, dtype) -> None:
     """Bounds, races and write conflicts of both kernels are discharged."""
     for n_slot in (1, 4, 8):
         sched = list1_fold_schedule(
-            kind, dtype, n_src=40, n_slot=n_slot, n_pan=9, tiles=2, tile_r=6,
+            kind,
+            dtype,
+            n_src=40,
+            n_slot=n_slot,
+            n_pan=9,
+            tiles=2,
+            tile_r=6,
             width=8,
         )
         ok, reason = sched.buildable
@@ -94,8 +100,12 @@ def _brute_force(patterns, src_par, tgt_par, src, n_tbox) -> np.ndarray:
 
 @pytest.mark.parametrize(
     ("dtype", "tol"),
-    [(np.float64, 1e-14), (np.float32, 5e-6), (np.complex128, 1e-14),
-     (np.complex64, 5e-6)],
+    [
+        (np.float64, 1e-14),
+        (np.float32, 5e-6),
+        (np.complex128, 1e-14),
+        (np.complex64, 5e-6),
+    ],
 )
 def test_plan_matches_pair_by_pair_sum(dtype, tol) -> None:
     """Any pairs, any codes: missing images, repeated pairs, unequal scales."""
@@ -112,16 +122,22 @@ def test_plan_matches_pair_by_pair_sum(dtype, tol) -> None:
         n = 90
         patterns.append(
             FoldPattern(
-                mat, rng.integers(0, n_t, n), rng.integers(0, n_s, n),
-                rng.integers(0, 8, n), rng.uniform(0.5, 2.0, n),
+                mat,
+                rng.integers(0, n_t, n),
+                rng.integers(0, n_s, n),
+                rng.integers(0, 8, n),
+                rng.uniform(0.5, 2.0, n),
             )
         )
     # Every target once and few sources: this one is scattered.
     n = 48
     patterns.append(
         FoldPattern(
-            _random(rng, (n_src, n_tgt), dtype), rng.permutation(n_t)[:n],
-            np.arange(n) % 5, rng.integers(0, 8, n), rng.uniform(0.5, 2.0, n),
+            _random(rng, (n_src, n_tgt), dtype),
+            rng.permutation(n_t)[:n],
+            np.arange(n) % 5,
+            rng.integers(0, 8, n),
+            rng.uniform(0.5, 2.0, n),
         )
     )
     # Empty patterns and zero matrices do nothing.
@@ -150,9 +166,7 @@ def test_plan_picks_scatter_for_one_source_with_mirrored_targets() -> None:
     pat = FoldPattern(
         rng.standard_normal((16, 16)), eight, np.zeros(8, int), eight, np.ones(8)
     )
-    plan = List1FoldPlan(
-        [pat], par, par, n_sbox=1, n_tbox=8, dtype=np.float64
-    )
+    plan = List1FoldPlan([pat], par, par, n_sbox=1, n_tbox=8, dtype=np.float64)
     assert plan.report.n_products == 1
     src = rng.standard_normal((1, 16))
     assert _rel(plan.apply(src), _brute_force([pat], par, par, src, 8)) < 1e-14
@@ -186,8 +200,13 @@ def _orbit_fixture(queue, **kwargs):
 
     fix = _build_problem_fixture(queue, n_tboxes=40, **kwargs)
     plan = pde_kernels.build_pde_list1_orbit_plan(
-        queue, fix["csr_starts"], fix["pair_sbox"], fix["pair_cids"],
-        fix["pair_scale"], fix["orbit_tables"], tile_b=4,
+        queue,
+        fix["csr_starts"],
+        fix["pair_sbox"],
+        fix["pair_cids"],
+        fix["pair_scale"],
+        fix["orbit_tables"],
+        tile_b=4,
     )
     return fix, plan
 
@@ -204,8 +223,14 @@ def _orbit_fixture(queue, **kwargs):
         (3, 4, sk.HelmholtzKernel(3), {"k": 2.5}, np.complex128, {}),
         (3, 4, sk.HelmholtzKernel(3), {"k": 2.5}, np.complex64, {}),
         (3, 4, sk.AxisTargetDerivative(0, sk.LaplaceKernel(3)), {}, np.float64, {}),
-        (3, 4, sk.StokesletComponentKernel(3, 0, 1), {"mu": 1.0}, np.float64,
-         {"pde_order": 4}),
+        (
+            3,
+            4,
+            sk.StokesletComponentKernel(3, 0, 1),
+            {"mu": 1.0},
+            np.float64,
+            {"pde_order": 4},
+        ),
     ],
 )
 def test_orbit_fold_matches_pairwise_apply(
@@ -213,8 +238,14 @@ def test_orbit_fold_matches_pairwise_apply(
 ) -> None:
     """Random pairs over all table cases: dense, low-rank, real and complex."""
     fix, plan = _orbit_fixture(
-        fp64_queue, dim=dim, q=q, knl=knl, kkw=kkw, out_dtype=dtype,
-        is_complex_kernel=np.dtype(dtype).kind == "c", **extra,
+        fp64_queue,
+        dim=dim,
+        q=q,
+        knl=knl,
+        kkw=kkw,
+        out_dtype=dtype,
+        is_complex_kernel=np.dtype(dtype).kind == "c",
+        **extra,
     )
     if "svd_tol" in extra:
         assert fix["orbit_tables"].uses_svd
@@ -234,7 +265,11 @@ def test_orbit_fold_matches_pairwise_apply(
 
 def test_orbit_fold_refuses_fp16_tables(fp64_queue) -> None:
     fix, plan = _orbit_fixture(
-        fp64_queue, dim=3, q=4, knl=sk.LaplaceKernel(3), out_dtype=np.float32,
+        fp64_queue,
+        dim=3,
+        q=4,
+        knl=sk.LaplaceKernel(3),
+        out_dtype=np.float32,
         use_fp16_storage=True,
     )
     with pytest.raises(List1FoldUnsupportedError, match="fp16"):
@@ -273,8 +308,13 @@ def _solver(queue, trav, q, table, *, kernel="laplace", param=0.0, tol=1e-6, **p
         except ImportError:
             from test.test_pde_conforming_3d_accuracy import _tree_indep
         return FPNDSumpyExpansionWrangler(
-            _tree_indep(queue.context, sk.HelmholtzKernel(3)), queue, trav,
-            np.complex128, lambda *_: 6, table, q,
+            _tree_indep(queue.context, sk.HelmholtzKernel(3)),
+            queue,
+            trav,
+            np.complex128,
+            lambda *_: 6,
+            table,
+            q,
             kernel_extra_kwargs={"k": param},
             pde_conforming=PDEConformingConfig(backend="loopty-c", **pde),
         )
@@ -282,8 +322,15 @@ def _solver(queue, trav, q, table, *, kernel="laplace", param=0.0, tol=1e-6, **p
     if kernel == "yukawa":
         kw = {"kernel": sk.YukawaKernel(3), "kernel_extra_kwargs": {"lam": param}}
     return make_exp_m2l_solver(
-        queue, trav, quad_order=q, near_field_table=table, tol=tol,
-        backend="loopty-c", precision=precision, pde_conforming=dict(pde), **kw,
+        queue,
+        trav,
+        quad_order=q,
+        near_field_table=table,
+        tol=tol,
+        backend="loopty-c",
+        precision=precision,
+        pde_conforming=dict(pde),
+        **kw,
     )
 
 
@@ -295,8 +342,14 @@ def _tables(queue, get_table, q, kernel, param, tree):
     dtype = np.float64 if kernel == "yukawa" else np.complex128
     return [
         get_table(
-            3, kernel.capitalize(), q, source_box_level=lv, dtype=dtype,
-            queue=queue, sumpy_knl=knl, **lam,
+            3,
+            kernel.capitalize(),
+            q,
+            source_box_level=lv,
+            dtype=dtype,
+            queue=queue,
+            sumpy_knl=knl,
+            **lam,
         )
         for lv in range(int(tree.nlevels))
     ]
@@ -344,8 +397,14 @@ def test_engine_folded_matches_unfolded(
     out = {}
     for fold in (False, True, "auto"):
         solver = _solver(
-            fp64_queue, trav, q, table, kernel=kernel, param=param,
-            solver_precision=precision, list1_fold=fold,
+            fp64_queue,
+            trav,
+            q,
+            table,
+            kernel=kernel,
+            param=param,
+            solver_precision=precision,
+            list1_fold=fold,
         )
         out[fold], engine = _near_field(fp64_queue, solver, f)
         assert engine.uses_folded_list1 == (fold is not False)
@@ -396,8 +455,14 @@ def test_engine_folded_reaches_exact_potential(
 @pytest.mark.parametrize("mode", ["pde_conforming", "exact_orbit"])
 @pytest.mark.parametrize(
     ("q", "kernel", "param"),
-    [(3, "laplace", 0.0), (4, "laplace", 0.0), (6, "laplace", 0.0),
-     (4, "yukawa", 2.0), (6, "yukawa", 2.0), (4, "helmholtz", 2.0)],
+    [
+        (3, "laplace", 0.0),
+        (4, "laplace", 0.0),
+        (6, "laplace", 0.0),
+        (4, "yukawa", 2.0),
+        (6, "yukawa", 2.0),
+        (4, "helmholtz", 2.0),
+    ],
 )
 def test_apply_grid_folded_matches_unfolded(q, kernel, param, mode) -> None:
     """Open and periodic grids, also with fewer than three boxes on an axis."""
@@ -432,7 +497,8 @@ def test_apply_grid_folded_exact_orbit_matches_dense_matrices() -> None:
     t_self, canon = build_canonical_dense_list1_tables(q)
     table = List1FactoredTable.from_canonical_tables(
         List1FactoredConfig(q, factoring_mode="exact_orbit", list1_fold=True),
-        t_self, {d: canon[d] for d in CANONICAL_NONSELF_OFFSETS_3D},
+        t_self,
+        {d: canon[d] for d in CANONICAL_NONSELF_OFFSETS_3D},
     )
     f = np.random.default_rng(7).standard_normal((3, 2, 4, q**3))
     ref = f @ t_self.T
@@ -449,7 +515,10 @@ def test_apply_grid_folded_exact_orbit_matches_dense_matrices() -> None:
 def test_uniform_solver_folded_matches_unfolded(mode) -> None:
     f = np.random.default_rng(4).standard_normal((4, 4, 4, 125))
     kw = {
-        "level": 2, "quad_order": 5, "tol": 1e-6, "factoring_mode": mode,
+        "level": 2,
+        "quad_order": 5,
+        "tol": 1e-6,
+        "factoring_mode": mode,
         "precision": "fp64",
     }
     ref = FastNativeVolumeFMM(list1_fold=False, **kw)
@@ -482,6 +551,24 @@ def test_option_values() -> None:
                 FastNativeVolumeFMM(level=1, quad_order=2, list1_fold=bad)
 
 
+@pytest.mark.parametrize(
+    ("q", "n", "folds"),
+    [(8, 1, False), (8, 2, False), (3, 4, False), (4, 4, True), (2, 8, True)],
+)
+def test_auto_leaves_very_small_grids_alone(q: int, n: int, folds: bool) -> None:
+    assert lf.folds_uniform_grid("auto", quad_order=q, n_boxes=n**3) is folds
+    assert lf.folds_uniform_grid(True, quad_order=q, n_boxes=n**3)
+    if n > 2:
+        return
+    for choice in ("auto", True):
+        table = build_list1_factored_table(List1FactoredConfig(4, list1_fold=choice))
+        f = np.random.default_rng(3).standard_normal((n, n, n, 64))
+        ref = table.apply_grid(f, list1_fold=False)
+        assert not table._grid_folds
+        assert _rel(table.apply_grid(f), ref) < 1.0e-13
+        assert bool(table._grid_folds) is (choice is True)
+
+
 def test_true_raises_where_the_fold_is_not_available(
     fp64_queue, shared_table_cache, monkeypatch
 ) -> None:
@@ -497,21 +584,17 @@ def test_true_raises_where_the_fold_is_not_available(
     q = 4
     _pts, _w, _t, trav = _tree(fp64_queue, q, 2, 0)
     table = shared_table_cache(3, "Laplace", q, queue=fp64_queue)
-    solver = _solver(
-        fp64_queue, trav, q, table, precision="fp16", list1_fold=True
-    )
+    solver = _solver(fp64_queue, trav, q, table, precision="fp16", list1_fold=True)
     with pytest.raises(List1FoldUnsupportedError, match="fp16"):
         solver._pde_conforming_active()
-    solver = _solver(
-        fp64_queue, trav, q, table, precision="fp16", list1_fold="auto"
-    )
+    solver = _solver(fp64_queue, trav, q, table, precision="fp16", list1_fold="auto")
     assert solver._pde_conforming_active()
     assert not solver._pde_conforming_engine.uses_folded_list1
 
     monkeypatch.setattr(lf, "native_c_available", lambda: False)
-    assert lf.folds_uniform_grid("auto", quad_order=8) is False
+    assert lf.folds_uniform_grid("auto", quad_order=8, n_boxes=512) is False
     with pytest.raises(List1FoldUnsupportedError, match="compiler"):
-        lf.folds_uniform_grid(True, quad_order=8)
+        lf.folds_uniform_grid(True, quad_order=8, n_boxes=512)
 
 
 # }}}
