@@ -3547,7 +3547,8 @@ class FastNativeVolumeFMMConfig:
     :arg near_field_max_bytes: Limit for the memory of the near field, held
         against an estimate before anything is built.
     :arg factoring_mode: Older option that fixes the kind of table. ``None``
-        leaves it to *near_field*. In ``solver.config`` it holds the mode in use.
+        leaves it to *near_field*. ``solver.config`` keeps what was given, and
+        ``solver.factoring_mode`` is the mode in use.
     :arg list1_fold: Older option that fixes whether mirrored neighbours share
         products. ``"auto"`` leaves it to *near_field*.
     """
@@ -3674,7 +3675,7 @@ class FastNativeVolumeFMM:
         eff_max_bytes = (
             base.near_field_max_bytes
             if near_field_max_bytes is None
-            else int(near_field_max_bytes)
+            else near_field_max_bytes
         )
 
         if eff_level < 1 or eff_level > 6:
@@ -3702,6 +3703,17 @@ class FastNativeVolumeFMM:
         self.uses_folded_list1: bool = NEAR_FIELD_REGISTRY[
             self.near_field_choice.method
         ].folded
+        #: The kind of table in use, ``None`` with the sum of Gaussians.
+        self.factoring_mode: FactoringMode | None = next(
+            (
+                mode
+                for (mode, _), method in _METHOD_OF_TABLE.items()
+                if method == self.near_field_choice.method
+            ),
+            None,
+        )
+        # The options stay as they were given, so that a solver built from this
+        # configuration with other options chooses anew.
         self.config = FastNativeVolumeFMMConfig(
             level=eff_level,
             quad_order=eff_q,
@@ -3710,14 +3722,7 @@ class FastNativeVolumeFMM:
             tol=eff_tol,
             order=eff_order,
             domain=(a_dom, b_dom),
-            factoring_mode=next(
-                (
-                    mode
-                    for (mode, _), method in _METHOD_OF_TABLE.items()
-                    if method == self.near_field_choice.method
-                ),
-                None,
-            ),
+            factoring_mode=eff_fmode,
             precision=eff_prec,
             precision_policy=base.precision_policy,
             use_merge_shift=bool(eff_ms),
