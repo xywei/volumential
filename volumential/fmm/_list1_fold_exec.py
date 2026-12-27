@@ -8,13 +8,17 @@ They differ in the schedules of the kernels and in the number of rows per batch.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from volumential._runtime.host import (
+    aligned_empty,
+    host_has_avx512,
+    host_threads,
+)
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
     NativeCUnavailableError,
@@ -28,7 +32,6 @@ from volumential.fmm._list1_fold_kernels import (
 from volumential.fmm.list1_fold import (
     CHUNK_BYTES,
     COPY_BYTES,
-    aligned_empty,
     parity_sign,
 )
 
@@ -55,18 +58,7 @@ _CHECK_ONCE: dict[str, tuple[str, ...]] = {
 
 def _host_tile_rows() -> int:
     """Rows of the register tile: 12 with 32 vector registers, else 6."""
-    from loopty.backends.c_isa_simd import detect_host_c_isa
-
-    return 12 if "avx512" in repr(detect_host_c_isa()).lower() else 6
-
-
-def _host_threads() -> int:
-    """Threads that OpenMP uses by default."""
-    env = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
-    if env.isdigit() and int(env) > 0:
-        return int(env)
-    affinity = getattr(os, "sched_getaffinity", None)
-    return len(affinity(0)) if affinity is not None else os.cpu_count() or 1
+    return 12 if host_has_avx512() else 6
 
 
 def _row_bytes(plan: List1FoldPlan, step: FoldStep) -> int:
@@ -216,7 +208,7 @@ class NativeCRunner:
         self.plan = plan
         real = plan.real_dtype
         self._tile = tile = _host_tile_rows()
-        threads = _host_threads()
+        threads = host_threads()
         batches, n_x, n_y = _batches(
             plan,
             tile,

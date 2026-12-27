@@ -9,12 +9,16 @@ arrays. They differ in the schedules of the kernels and in the pairs per batch.
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from volumential._runtime.host import (
+    aligned_zeros,
+    host_has_avx512,
+    host_threads,
+)
 from volumential._runtime.native_c_backend import (
     NativeCUnavailableError,
     Rows,
@@ -25,7 +29,6 @@ from volumential.fmm._unequal_lists_kernels import (
     native_c_unequal_kernel,
     unequal_schedule,
 )
-from volumential.fmm.unequal_lists import aligned_zeros
 
 
 if TYPE_CHECKING:
@@ -64,24 +67,12 @@ _CHECK_ONCE: dict[str, tuple[str, ...]] = {
 
 def native_c_panel_width(dtype: Any) -> int:
     """Return the matrix rows per panel for this host: two vectors."""
-    from loopty.backends.c_isa_simd import detect_host_c_isa
-
-    wide = "avx512" in repr(detect_host_c_isa()).lower()
-    return (128 if wide else 64) // np.dtype(dtype).itemsize
+    return (128 if host_has_avx512() else 64) // np.dtype(dtype).itemsize
 
 
 def opencl_panel_width() -> int:
     """Return the matrix rows per panel for OpenCL."""
     return _DEVICE_WIDTH
-
-
-def _host_threads() -> int:
-    """Threads that OpenMP uses by default."""
-    env = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
-    if env.isdigit() and int(env) > 0:
-        return int(env)
-    affinity = getattr(os, "sched_getaffinity", None)
-    return len(affinity(0)) if affinity is not None else os.cpu_count() or 1
 
 
 def _padded(n: int, tile: int) -> int:
@@ -340,7 +331,7 @@ class NativeCRunner(_Runner):
             )
         self.plan = plan
         dt = plan.dtype
-        budget = _CHUNK_BYTES * _host_threads()
+        budget = _CHUNK_BYTES * host_threads()
         sizes = _work_sizes(plan, budget, _TILE_ROWS)
         self._work = {
             name: aligned_zeros((n,), dt)

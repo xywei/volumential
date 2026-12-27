@@ -50,6 +50,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from volumential._runtime.host import aligned_empty
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.near_field_selection import NearFieldUnsupportedError
@@ -361,15 +362,6 @@ def _slot_bits(codes: np.ndarray, bits: tuple[int, ...]) -> np.ndarray:
     for j, b in enumerate(bits):
         out |= ((codes >> b) & 1) << j
     return out
-
-
-def aligned_empty(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-    """Return an uninitialized array that starts on a cache line."""
-    dt = np.dtype(dtype)
-    size = int(np.prod(shape, dtype=np.int64)) * dt.itemsize
-    raw = np.empty(size + 64, dtype=np.uint8)
-    start = -raw.ctypes.data % 64
-    return raw[start : start + size].view(dt).reshape(shape)
 
 
 class List1FoldPlan:

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
+from volumential._runtime.host import aligned_zeros
 from volumential.fmm.list4 import (
     list4_upsampled_q_order,
     list4_upsampling_matrix,
@@ -354,15 +355,6 @@ def _panels(mat: np.ndarray, width: int, dtype: np.dtype[Any]) -> np.ndarray:
         block = mat[p * width : (p + 1) * width]
         out[p, :, : len(block)] = block.T
     return out
-
-
-def aligned_zeros(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-    """Return an array of zeros that starts on a cache line."""
-    dt = np.dtype(dtype)
-    size = int(np.prod(shape, dtype=np.int64)) * dt.itemsize
-    raw = np.zeros(size + 64, dtype=np.uint8)
-    start = -raw.ctypes.data % 64
-    return raw[start : start + size].view(dt).reshape(shape)
 
 
 def _inverse(perm: np.ndarray) -> np.ndarray:
