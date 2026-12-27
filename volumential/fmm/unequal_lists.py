@@ -24,7 +24,8 @@ Math. Softw. 43 (2016), 17.
 
 This module finds the symmetries and builds a :class:`UnequalListPlan`, which
 holds plain arrays and names no backend. :class:`UnequalLists` runs it for a
-solver, in compiled C or in OpenCL.
+solver, in compiled C or in OpenCL. It also runs the *planewave* route of
+:mod:`volumential.fmm.unequal_waves`, where a solver offers it.
 """
 
 from __future__ import annotations
@@ -48,14 +49,26 @@ if TYPE_CHECKING:
     from volumential.fmm._unequal_lists_exec import NativeCRunner, OpenCLRunner
 
 
-UnequalListsRoute = Literal["auto", "symmetric", "stored"]
+UnequalListsRoute = Literal["auto", "planewave", "symmetric", "stored"]
 
 #: Values of the option ``unequal_lists``.
-UNEQUAL_LISTS_ROUTES: tuple[str, ...] = ("auto", "symmetric", "stored")
+UNEQUAL_LISTS_ROUTES: tuple[str, ...] = (
+    "auto",
+    "planewave",
+    "symmetric",
+    "stored",
+)
 
 #: Largest difference at which two expansion functions count as equal, relative to
 #: the largest function.
 _SYMMETRY_TOL: float = 1.0e-13
+
+
+#: ``"auto"`` takes plane waves from this many nodes per axis of a leaf, if they need
+#: at most this part of the multiply-adds of dense matrices. A multiply-add of the
+#: plane waves takes three to four times as long as one of a matrix product.
+_WAVE_MIN_NODES: int = 8
+_WAVE_MAX_WORK: float = 0.3
 
 
 def check_unequal_lists_route(value: Any) -> str:
@@ -68,19 +81,33 @@ def check_unequal_lists_route(value: Any) -> str:
     return str(value)
 
 
-def resolve_unequal_lists_route(requested: str, *, backend: str) -> tuple[str, str]:
+def resolve_unequal_lists_route(
+    requested: str, *, backend: str, waves: bool = False, quad_order: int = 0
+) -> tuple[str, str]:
     """Return the route for List 3 and List 4, and the reason in plain words.
 
-    ``"auto"`` takes the symmetric route where it was measured faster: in compiled
-    C. An OpenCL device keeps the stored matrices until the symmetric route is
-    timed on a GPU.
+    *waves* says whether the solver can use plane waves. ``"auto"`` takes a route
+    only where it was measured faster. In compiled C these are plane waves for
+    leaves with eight or more nodes per axis, and the symmetric route otherwise. An
+    OpenCL device keeps the stored matrices until the others are timed on a GPU.
     """
     route = check_unequal_lists_route(requested)
+    if route == "planewave" and not waves:
+        raise ValueError(
+            "unequal_lists='planewave' needs the 3D Laplace kernel and the "
+            "exponential M2L solver"
+        )
     if route != "auto":
         return route, "requested"
-    if backend == "loopty-c":
-        return "symmetric", "auto: measured faster in compiled C"
-    return "stored", "auto: the symmetric route is not timed on GPUs yet"
+    if backend != "loopty-c":
+        return "stored", "auto: the other routes are not timed on GPUs yet"
+    if not waves:
+        why = "plane waves need the 3D Laplace kernel and the exponential M2L solver"
+    elif quad_order < _WAVE_MIN_NODES:
+        why = f"plane waves pay from {_WAVE_MIN_NODES} nodes per axis"
+    else:
+        return "planewave", "auto: measured faster in compiled C at this order"
+    return "symmetric", f"auto: measured faster in compiled C; {why}"
 
 
 @dataclass(frozen=True)
@@ -90,7 +117,7 @@ class UnequalListsReport:
     Sizes are zero before the first solve, since plans are built on first use.
     """
 
-    #: ``"symmetric"`` or ``"stored"``.
+    #: ``"planewave"``, ``"symmetric"`` or ``"stored"``.
     route: str
     #: Why this route was taken.
     reason: str
@@ -362,7 +389,7 @@ def _inverse(perm: np.ndarray) -> np.ndarray:
     return np.argsort(perm, axis=1)
 
 
-def _positions(
+def box_positions(
     fine: np.ndarray, coarse: np.ndarray, coords: np.ndarray, levels: np.ndarray
 ) -> np.ndarray:
     """Return ``(refinement, position...)`` of coarse boxes seen from fine ones.
@@ -377,6 +404,17 @@ def _positions(
         2 * coords[fine].astype(np.int64) + 1
     ) * down
     return np.concatenate([dlev[:, None], pos], axis=1)
+
+
+def level_rows(
+    boxes: np.ndarray, levels: np.ndarray, level_starts: np.ndarray
+) -> tuple[tuple[int, np.ndarray], ...]:
+    """Return ``(level, rows of the level array)`` for sorted *boxes*."""
+    lev = levels[boxes]
+    return tuple(
+        (int(n), (boxes[lev == n] - level_starts[n]).astype(np.int32))
+        for n in np.unique(lev)
+    )
 
 
 def build_unequal_list_plan(
@@ -476,7 +514,7 @@ def _build_part(
     box_l, slot_l = np.unique(large, return_inverse=True)
 
     keys, inv = np.unique(
-        _positions(small, large, coords, levels), axis=0, return_inverse=True
+        box_positions(small, large, coords, levels), axis=0, return_inverse=True
     )
     reps, cls_of, elem_of = _position_classes(keys, sym)
     pair_cls, pair_sym = cls_of[inv.ravel()], elem_of[inv.ravel()]
@@ -536,7 +574,6 @@ def _build_part(
             classes.append(_pair_class(np.real(mat), s, t, g, width, dtype))
 
     twice = 2 if is_complex else 1
-    lev_s = levels[box_s]
     return UnequalPart(
         n_src=twice * int(n_src),
         n_tgt=twice * int(n_tgt),
@@ -548,11 +585,10 @@ def _build_part(
         out_sgn=np.ascontiguousarray(out_sgn, dtype=dtype),
         classes=tuple(classes),
         node_idx=np.ascontiguousarray(node_index(box_l), dtype=np.int32),
-        mode_rows=tuple(
-            (lev, (box_s[lev_s == lev] - level_starts[lev]).astype(np.int32))
-            for lev in specs
+        mode_rows=level_rows(box_s, levels, level_starts),
+        mode_scale=np.array(
+            [specs[int(lev)].scale for lev in levels[box_s]], dtype=dtype
         ),
-        mode_scale=np.array([specs[int(lev)].scale for lev in lev_s], dtype=dtype),
     )
 
 
@@ -579,41 +615,115 @@ def _pair_class(
 
 
 class UnequalLists:
-    """List 3 and List 4 of one solver by the symmetric route.
+    """List 3 and List 4 of one solver by the symmetric or the plane-wave route.
 
     The solver (*engine*) provides ``_unequal_level_modes(kind, level)``, which
     returns :class:`LevelModes`, ``_unequal_node_index(kind, boxes)`` with the
     tree-order indices of the nodes of leaves, and
-    ``_stored_unequal_lists_bytes()`` with the memory of the stored route. Plans are
-    built on first use and kept.
+    ``_stored_unequal_lists_bytes()`` with the memory of the stored route. A solver
+    that can use plane waves gives their tolerance as *wave_tol*. Plans are built on
+    first use and kept.
     """
 
-    def __init__(self, engine: Any, requested: str, *, backend: str) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        requested: str,
+        *,
+        backend: str,
+        wave_tol: float | None = None,
+    ) -> None:
         self._engine = engine
         self._native_c = backend == "loopty-c"
-        #: ``"symmetric"`` or ``"stored"``, and why.
+        self._wave_tol = wave_tol
+        #: ``"planewave"``, ``"symmetric"`` or ``"stored"``, and why. ``"auto"`` can
+        #: change its choice when it sees the pairs.
         self.route, self.reason = resolve_unequal_lists_route(
-            requested, backend=backend
+            requested,
+            backend=backend,
+            waves=wave_tol is not None,
+            quad_order=int(engine.quad_order),
         )
+        self._is_auto = requested == "auto"
         self._runners: dict[tuple[Any, ...], NativeCRunner | OpenCLRunner] = {}
 
     @property
-    def symmetric(self) -> bool:
-        """Whether the symmetric route is active."""
-        return self.route == "symmetric"
+    def active(self) -> bool:
+        """Whether this class does the lists, and not the stored route."""
+        return self.route != "stored"
 
     def _runner(
         self, key: tuple[Any, ...], pairs: Callable[[], tuple[Any, Any]]
     ) -> NativeCRunner | OpenCLRunner:
         """Return the plan for *key*; ``pairs()`` returns small and large boxes."""
+        found = self._runners.get(key)
+        if found is None:
+            boxes = pairs()
+            if self.route == "planewave":
+                found = self._wave_runner(key[0], *boxes)
+            if found is None:
+                found = self._symmetric_runner(key[0], *boxes)
+            self._runners[key] = found
+        return found
+
+    def _wave_runner(self, kind: Any, small: Any, large: Any) -> Any:
+        """Return the plan of the plane-wave route.
+
+        ``"auto"`` looks at the pairs of the first list. If the tree is not 2:1
+        balanced, or too few pairs share their waves, both lists take the symmetric
+        route, and the result is None.
+        """
+        from volumential.fmm import _unequal_waves_exec as ex
+        from volumential.fmm.unequal_waves import (
+            UnbalancedTreeError,
+            build_wave_plan,
+            build_wave_tables,
+        )
+
+        eng, dt = self._engine, np.dtype(self._engine.work_dtype)
+        undecided = self._is_auto and not self._runners
+        tables = build_wave_tables(
+            eng.order,
+            eng.quad_order,
+            float(self._wave_tol),
+            ex.wave_panel_width(dt),
+            dt.str,
+        )
+        try:
+            plan = build_wave_plan(
+                kind,
+                small=small,
+                large=large,
+                coords=eng.geometry.box_coords,
+                levels=eng.geometry.box_levels,
+                level_starts=eng._level_start_box_nrs,
+                level_scale=lambda lev: eng._unequal_level_modes(kind, lev).scale,
+                node_index=lambda boxes: eng._unequal_node_index(kind, boxes),
+                tables=tables,
+                dtype=dt,
+                tile=ex.TILE_TASKS,
+                max_tasks=ex.max_tasks(tables, dt, native_c=self._native_c),
+            )
+        except UnbalancedTreeError:
+            if not undecided:
+                raise
+            self.route = "symmetric"
+            self.reason = "auto: plane waves need a 2:1 balanced tree"
+            return None
+        dense = plan.n_pairs * plan.n_in * plan.n_out
+        if undecided and plan.work > _WAVE_MAX_WORK * dense:
+            self.route = "symmetric"
+            self.reason = "auto: too few box pairs share their plane waves"
+            return None
+        if self._native_c:
+            return ex.WaveCRunner(plan)
+        return ex.WaveOpenCLRunner(plan, eng.queue)
+
+    def _symmetric_runner(self, kind: Any, small: Any, large: Any) -> Any:
+        """Return the plan of the symmetric route."""
         from volumential.fmm import _unequal_lists_exec as ex
 
-        found = self._runners.get(key)
-        if found is not None:
-            return found
-        eng, kind = self._engine, key[0]
-        small, large = pairs()
-        dt = np.dtype(eng.work_dtype)
+        eng, dt = self._engine, np.dtype(self._engine.work_dtype)
         plan = build_unequal_list_plan(
             kind,
             small=small,
@@ -633,13 +743,9 @@ class UnequalLists:
             is_complex=bool(getattr(eng, "is_complex", False)),
             upsampling=eng.list4_upsampling,
         )
-        runner = (
-            ex.NativeCRunner(plan)
-            if self._native_c
-            else ex.OpenCLRunner(plan, eng.queue)
-        )
-        self._runners[key] = runner
-        return runner
+        if self._native_c:
+            return ex.NativeCRunner(plan)
+        return ex.OpenCLRunner(plan, eng.queue)
 
     def _apply(
         self, runner: Any, expansions: Any, values: Any, n_rhs: int, wait_for: Any
@@ -712,7 +818,7 @@ class UnequalLists:
 
     def report(self) -> UnequalListsReport:
         """Return the route and the memory it holds now."""
-        if not self.symmetric:
+        if not self.active:
             stored = self._engine._stored_unequal_lists_bytes()
             return UnequalListsReport(self.route, self.reason, **stored)
         runners = list(self._runners.values())

@@ -374,6 +374,29 @@ class NativeCRunner(_Runner):
             call()
 
 
+def _copies_on_device(queue: Any) -> tuple[dict[int, tuple[np.ndarray, Any]], Any]:
+    """Return a function that copies an array to the device once, and its copies."""
+    import pyopencl.array as cla
+
+    held: dict[int, tuple[np.ndarray, Any]] = {}
+
+    def move(arr: np.ndarray) -> Any:
+        if id(arr) not in held:
+            # The host array is kept, so that its id is not used again.
+            held[id(arr)] = (arr, cla.to_device(queue, np.ascontiguousarray(arr)))
+        return held[id(arr)][1]
+
+    return held, move
+
+
+def _group_size(device: Any) -> int:
+    """Return the work items per group: 1 on a CPU, 32 on a GPU."""
+    import pyopencl as cl
+
+    is_gpu = bool(device.type & cl.device_type.GPU)
+    return 32 if is_gpu and device.max_work_group_size >= 32 else 1
+
+
 class OpenCLRunner(_Runner):
     """The launches of a plan in one OpenCL context.
 
@@ -382,32 +405,19 @@ class OpenCLRunner(_Runner):
     """
 
     def __init__(self, plan: UnequalListPlan, queue: Any) -> None:
-        import pyopencl as cl
         import pyopencl.array as cla
 
         self.plan = plan
         self._queue = queue
         self._evt: Any = None
-        dev = queue.device
-        is_gpu = bool(dev.type & cl.device_type.GPU)
-        self._wg = 32 if is_gpu and dev.max_work_group_size >= 32 else 1
+        self._wg = _group_size(queue.device)
         self._tile = _DEVICE_TILE_ROWS
         sizes = _work_sizes(plan, _DEVICE_BATCH_BYTES, self._tile)
         self._work = {
             name: cla.zeros(queue, (n,), dtype=plan.dtype)
             for name, n in zip(("x", "y", "rows", "prod"), sizes, strict=True)
         }
-        held: dict[int, tuple[np.ndarray, Any]] = {}
-
-        def move(arr: np.ndarray) -> Any:
-            if id(arr) not in held:
-                # The host array is kept, so that its id is not used again.
-                held[id(arr)] = (
-                    arr,
-                    cla.to_device(queue, np.ascontiguousarray(arr)),
-                )
-            return held[id(arr)][1]
-
+        held, move = _copies_on_device(queue)
         self._place(move)
         self._pairs = []
         for part in plan.parts:
@@ -437,10 +447,15 @@ class OpenCLRunner(_Runner):
             wg=self._wg,
             width=_DEVICE_WIDTH if kind == "products" else 8,
         )
+        self._launch(sched, _CHECK_ONCE[kind], args)
+
+    def _launch(
+        self, sched: Any, check_once: tuple[str, ...], args: dict[str, Any]
+    ) -> None:
         self._evt = sched.launch(
             self._queue,
             wait_for=None if self._evt is None else [self._evt],
-            checking_once=_CHECK_ONCE[kind],
+            checking_once=check_once,
             auto_events=True,
             **args,
         )

@@ -5809,11 +5809,13 @@ class ExpM2LConfig:
         :math:`O(p^4)` 8x Walsh--Hadamard ``"dense_wh"`` at lower orders),
         ``"dense_wh"``, or ``"rotate_shift_rotate"``.
     unequal_lists:
-        How List 3 and List 4 apply their matrices: ``"symmetric"`` (one matrix
-        per symmetry class of box positions, see
+        How List 3 and List 4 are done: ``"planewave"`` (through plane waves,
+        for Laplace only, see :mod:`volumential.fmm.unequal_waves`),
+        ``"symmetric"`` (one matrix per symmetry class of box positions, see
         :mod:`volumential.fmm.unequal_lists`), ``"stored"`` (one matrix per box
-        position), or ``"auto"`` (``"symmetric"`` with ``backend="loopty-c"``,
-        else ``"stored"``).
+        position), or ``"auto"``. With ``backend="loopty-c"``, ``"auto"`` takes
+        plane waves for Laplace from ``quad_order=8`` on and else
+        ``"symmetric"``. With OpenCL it takes ``"stored"``.
     """
 
     tol: float = 1e-9
@@ -6871,7 +6873,10 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         self._list4_plan_cache: dict[tuple[int, int], Any] = {}
         self._list4_host_cache: dict[tuple[int, int], Any] = {}
         self._unequal_lists = UnequalLists(
-            self, self.config.unequal_lists, backend=self.backend
+            self,
+            self.config.unequal_lists,
+            backend=self.backend,
+            wave_tol=self.config.tol if self.kappa == 0.0 else None,
         )
         self._nc_l3_inputs_cache: tuple[list[np.ndarray], list[Any]] | None = None
         self._nc_l3_inputs_built: bool = False
@@ -8395,7 +8400,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     return None, None
                 return self.output_zeros(), _HostTimingFuture(0.0)
             pot_h = np.zeros((int(self.tree.ntargets),), dtype=self.work_dtype)
-            if self._unequal_lists.symmetric:
+            if self._unequal_lists.active:
                 self._unequal_lists.list3(
                     target_boxes_by_source_level,
                     from_sep_smaller_by_level,
@@ -8510,7 +8515,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             dtype=self.work_dtype,
             allocator=self._mem_pool,
         )
-        if self._unequal_lists.symmetric:
+        if self._unequal_lists.active:
             evt = self._unequal_lists.list3(
                 target_boxes_by_source_level,
                 from_sep_smaller_by_level,
@@ -8635,7 +8640,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     return None, None
                 return self.local_expansion_zeros(), _HostTimingFuture(0.0)
             local_exps = self.local_expansion_zeros()
-            if self._unequal_lists.symmetric:
+            if self._unequal_lists.active:
                 strengths_h = np.ascontiguousarray(
                     to_host(self.queue, src_weights[0]), dtype=self.work_dtype
                 )
@@ -8821,7 +8826,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
         t0 = cl.enqueue_marker(self.queue)
-        if self._unequal_lists.symmetric and int(lists.size) > 0:
+        if self._unequal_lists.active and int(lists.size) > 0:
             local_exps = self.local_expansion_zeros()
             strengths = src_weights[0]
             if not isinstance(strengths, cla.Array):
