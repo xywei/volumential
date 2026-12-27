@@ -36,7 +36,11 @@ from volumential.fmm.exp_m2l import (
     make_exp_m2l_solver,
 )
 from volumential.fmm.native_driver import build_native_fmm_plan, to_host
-from volumential.fmm.taylor_m2l import TaylorM2LConfig, make_taylor_m2l_solver
+from volumential.fmm.taylor_m2l import (
+    TaylorM2LConfig,
+    build_1d_dyadic_plan,
+    make_taylor_m2l_solver,
+)
 from volumential.fmm.unequal_lists import (
     LevelModes,
     build_unequal_list_plan,
@@ -464,6 +468,7 @@ TAYLOR_CASES = {
     "yukawa2d": 8,
     "helmholtz2d": 4,
     "biharmonic2d": 8,
+    "stokeslet2d": 4,
 }
 
 
@@ -490,6 +495,14 @@ def _taylor_case(name: str) -> tuple[int, dict[str, Any]]:
         "yukawa2d": (2, {"kernel_type": "yukawa", "kappa": 2.0, **k3}),
         "helmholtz2d": (2, {"kernel_type": "helmholtz", "helmholtz_k": 4.0, **k3}),
         "biharmonic2d": (2, {"kernel": sk.BiharmonicKernel(2), **k3}),
+        "stokeslet2d": (
+            2,
+            {
+                "kernel": sk.StokesletComponentKernel(2, 0, 1),
+                "kernel_extra_kwargs": {"mu": 1.5},
+                **k3,
+            },
+        ),
     }[name]
 
 
@@ -543,6 +556,43 @@ def test_taylor_engine_single_precision(backend, precision):
         f,
         ROUNDING[precision],
     )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("kernel_type", ["yukawa", "helmholtz", "laplace"])
+def test_taylor_engine_in_1d(backend, kernel_type):
+    """In 1D a leaf has two mirrored positions."""
+    plan, pts, w = build_1d_dyadic_plan(
+        _queue(),
+        quad_order=5,
+        level=4,
+        refine_predicate=lambda ctr, _ext, lev: lev < 5 and abs(ctr) < 0.35,
+    )
+    dtype = np.complex128 if kernel_type == "helmholtz" else np.float64
+    rep = _compare_routes(
+        lambda route: make_taylor_m2l_solver(
+            _queue(),
+            plan,
+            quad_order=5,
+            kernel=None,
+            kernel_type=kernel_type,
+            kernel_extra_kwargs={
+                "yukawa": {"lam": 2.0},
+                "helmholtz": {"k": 3.0},
+            }.get(kernel_type),
+            tol=1e-9,
+            m2l_mode="svd",
+            precision="fp64",
+            pde_conforming=False,
+            dtype=dtype,
+            backend=backend,
+            unequal_lists=route,
+        ),
+        w,
+        np.sin(2.7 * pts + 1.0).astype(dtype),
+        1e-12,
+    )
+    assert max(rep.n_matrices) == 1
 
 
 class _DriftKernel:
