@@ -184,7 +184,7 @@ Module map
       coupled to unified ``cheb_direct`` and ``proxy_windowed`` List 1,
       sparse surface ``TaylorM2L`` far-field FMM, 3D Stokeslet, and an honest
       QBX-equivalent reference cost benchmark.
-  * :mod:`volumential.fmm.list1_fold` — folded List 1 products, where mirrored
+  * :mod:`volumential.fmm.list1_fold`: folded List 1 products, where mirrored
     neighbour boxes share one matrix product
     (:class:`~volumential.fmm.list1_fold.List1FoldPlan`), and the values of the
     ``list1_fold`` option.
