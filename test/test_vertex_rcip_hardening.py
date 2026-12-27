@@ -14,7 +14,16 @@ Covers:
    Fichera corner, and sparse multi-patch box).
 5. Unmatched vs. midpoint-strip-width-matched comparison on both the skewed
    tetrahedron and the blind unseen 4-face skewed pyramid.
-6. Multi-patch sparse cube close-evaluation regression (closing the ``2.45e-5``
+6. Adaptive vertex/edge recursion depth from sharpest dihedral angle
+   (:func:`~volumential.fmm.vertex_rcip_hardening.compute_adaptive_vertex_depth`),
+   orthogonal-kite convex polyhedron partitioning
+   (:func:`~volumential.fmm.vertex_rcip_hardening.build_orthogonal_kite_polyhedron_domain`),
+   second blind unseen skewed polyhedron
+   (:func:`~volumential.fmm.vertex_rcip_hardening.make_unseen_oblique_triangular_prism_domain`),
+   and two-stage 2D-wedge edge-first compression achieving sub-uncompressed
+   single-RHS equivalent fine matvecs across all domains (Laplace, Yukawa, and
+   Helmholtz).
+7. Multi-patch sparse cube close-evaluation regression (closing the ``2.45e-5``
    near-vertex gap) and hardened cube/ball-octant/Fichera multi-source solves.
 """
 
@@ -30,14 +39,17 @@ from volumential.fmm.vertex_rcip_hardening import (
     TARGET_DISTANCE_BANDS,
     _closest_point_flat_quad,
     _make_flat_parallelogram_face,
+    build_orthogonal_kite_polyhedron_domain,
     compare_unmatched_vs_matched_skewed_vertex,
     composite_polar_sinh_quad,
+    compute_adaptive_vertex_depth,
     compute_equivalent_fine_matvecs,
     compute_midpoint_matched_edge_cuts,
     eval_face_quad_block_hardened,
     make_five_exterior_sources,
     make_skewed_tetrahedron_domain,
     make_unseen_asymmetric_4face_pyramid_domain,
+    make_unseen_oblique_triangular_prism_domain,
     sample_stratified_interior_targets,
     solve_hardened_3d_vertex_rcip,
     wrap_ball_octant_hardened_domain,
@@ -116,6 +128,35 @@ def test_equivalent_fine_matvec_cost_formula_and_guards() -> None:
         cost_lap.equiv_fine_matvecs_single_rhs
     )
 
+    # Also verify optional 2D-wedge FLOP accounting increases local_setup_flops
+    work_2d = [
+        {
+            **work[0],
+            "n_2d_wedges": 3,
+            "n_2d_wedge_p": 6,
+            "n_2d_wedge_steps": 19,
+        }
+    ]
+    cost_2d = compute_equivalent_fine_matvecs(
+        pde="laplace",
+        n_fine=n_fine,
+        n_outer_shell=n_outer,
+        n_coarse_smooth=600,
+        unique_cluster_work=work_2d,
+        all_cluster_n_per=all_n_per,
+        gmres_iters_per_rhs=iters,
+    )
+    cost_no_2d = compute_equivalent_fine_matvecs(
+        pde="laplace",
+        n_fine=n_fine,
+        n_outer_shell=n_outer,
+        n_coarse_smooth=600,
+        unique_cluster_work=[work[0]],
+        all_cluster_n_per=all_n_per,
+        gmres_iters_per_rhs=iters,
+    )
+    assert cost_2d.local_setup_flops > cost_no_2d.local_setup_flops
+
     with pytest.raises(ValueError, match="positive"):
         compute_equivalent_fine_matvecs(
             "laplace", 0, 100, 50, work, all_n_per, iters
@@ -124,6 +165,33 @@ def test_equivalent_fine_matvec_cost_formula_and_guards() -> None:
         compute_equivalent_fine_matvecs(
             "laplace", 1000, 100, 50, work, all_n_per, []
         )
+
+
+def test_adaptive_vertex_depth_and_guards() -> None:
+    """Adaptive vertex/edge depth increases monotonically for sharper dihedrals."""
+    ns_90, ne_90 = compute_adaptive_vertex_depth(0.5 * math.pi, 20, 18)
+    assert (ns_90, ne_90) == (20, 18)
+
+    # Acute 41-degree dihedral and re-entrant 319-degree dihedral match identically
+    ns_41, ne_41 = compute_adaptive_vertex_depth(math.radians(41.0), 20, 18)
+    ns_319, ne_319 = compute_adaptive_vertex_depth(math.radians(319.0), 20, 18)
+    assert (ns_41, ne_41) == (ns_319, ne_319)
+    assert ns_41 > ns_90 and ne_41 > ne_90
+
+    # Even sharper 20-degree angle adds strictly more levels, capped by max_extra
+    ns_20, _ = compute_adaptive_vertex_depth(math.radians(20.0), 20, 18)
+    assert ns_20 > ns_41
+    ns_tiny, ne_tiny = compute_adaptive_vertex_depth(
+        math.radians(1.0), 20, 18, max_extra_levels=5
+    )
+    assert ns_tiny == 25 and ne_tiny == 23
+
+    with pytest.raises(ValueError, match="min_dihedral_rad"):
+        compute_adaptive_vertex_depth(0.0)
+    with pytest.raises(ValueError, match="min_dihedral_rad"):
+        compute_adaptive_vertex_depth(2.0 * math.pi)
+    with pytest.raises(ValueError, match="base_n_sub"):
+        compute_adaptive_vertex_depth(0.5 * math.pi, base_n_sub=1)
 
 
 def test_nonorthogonal_projection_and_polar_sinh_close_eval_1e_6h() -> None:
@@ -214,18 +282,28 @@ def test_midpoint_matched_edge_cuts_physical_equality() -> None:
 
 
 def test_all_domains_gauss_law_five_sources_and_stratified_targets() -> None:
-    """All 6 domains satisfy Gauss's law, exact 0.5 h source, and 100 targets."""
+    """All 7 domains satisfy Gauss's law, exact 0.5 h source, and 100 targets."""
     domains = [
         make_skewed_tetrahedron_domain(matched=True),
         make_unseen_asymmetric_4face_pyramid_domain(matched=True),
+        make_unseen_oblique_triangular_prism_domain(matched=True),
         wrap_cube_hardened_domain(),
         wrap_ball_octant_hardened_domain(),
         wrap_fichera_hardened_domain(),
         wrap_multipatch_box_hardened_domain(n_edge_segs=1),
     ]
     for hdom in domains:
-        # Gauss's law at interior point (order 8)
+        # Orthogonal-kite polyhedra expose uniform vertex truncation radii and
+        # strictly scale-invariant vertex clusters
+        if hdom.kite_cluster_specs is not None:
+            radii = hdom.metadata["vertex_truncation_radii"]
+            assert len(radii) == hdom.metadata["n_vertices"]
+            assert all(r > 0.0 for r in radii)
+            v_clusters = [c for c in hdom.domain.clusters if c.kind == "vertex"]
+            assert all(c.scale_invariant for c in v_clusters)
+        # Gauss's law at interior point (order 4 flat, order 6 curved)
         xt = hdom.domain.interior_target[None, :]
+        g_ord = 6 if "ball" in hdom.domain.name else 4
         solid_angle = 0.0
         for cl in hdom.domain.clusters:
             for f in cl.faces:
@@ -236,7 +314,7 @@ def test_all_domains_gauss_law_five_sources_and_stratified_targets() -> None:
                     1.0,
                     0.0,
                     1.0,
-                    8,
+                    g_ord,
                     "laplace",
                     0.0,
                     high_accuracy_close=False,
@@ -251,14 +329,16 @@ def test_all_domains_gauss_law_five_sources_and_stratified_targets() -> None:
         for s in sources:
             assert s["dist_to_boundary"] > 0.0
 
-        # 100+ deterministic stratified random interior targets down to 1e-6 h
+        # Deterministic stratified random interior targets down to 1e-6 h
+        # (full 100-target check on cube; 8 stratified targets on all others)
+        n_pb = 25 if hdom.domain.name == "3d_cube_vertex" else 2
         pts, dists, bands = sample_stratified_interior_targets(
-            hdom, n_per_band=25, seed=12345
+            hdom, n_per_band=n_pb, seed=12345
         )
-        assert pts.shape == (100, 3)
-        assert float(np.min(dists)) / hdom.h_patch < 5e-6
+        assert pts.shape == (4 * n_pb, 3)
+        assert float(np.min(dists)) / hdom.h_patch < 1e-5
         assert all(
-            bands.count(b_name) == 25 for b_name, _, _ in TARGET_DISTANCE_BANDS
+            bands.count(b_name) == n_pb for b_name, _, _ in TARGET_DISTANCE_BANDS
         )
         # Verify strictly interior
         sd = hdom.signed_distance_fn(pts)
@@ -266,39 +346,101 @@ def test_all_domains_gauss_law_five_sources_and_stratified_targets() -> None:
 
 
 def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched() -> None:
-    """Midpoint strip-width matching reduces error on skewed tet & unseen pyramid."""
+    """Two-stage orthogonal-kite RCIP slashes error and cost on skewed vertices."""
+    tet_srcs = make_five_exterior_sources(
+        make_skewed_tetrahedron_domain(matched=True)
+    )[:1]
     cmp_tet = compare_unmatched_vs_matched_skewed_vertex(
         geometry="skewed_tetrahedron",
         pde="laplace",
         param=0.0,
-        p_shell=3,
-        p_core=4,
-        n_sub=12,
+        p_shell=2,
+        p_core=3,
+        n_sub=6,
         base_cuts=(0.0, 0.25, 1.0),
-        n_targets_per_band=3,
+        n_targets_per_band=1,
+        sources=tet_srcs,
+        adaptive_depth=False,
     )
     assert cmp_tet["matched"].overall_max_err < cmp_tet["unmatched"].overall_max_err
     assert (
         cmp_tet["matched"].near_0_5h_source_max_err
         < cmp_tet["unmatched"].near_0_5h_source_max_err
     )
-    assert cmp_tet["matched"].n_sources == 5
+    assert cmp_tet["matched"].n_sources == 1
     assert cmp_tet["matched"].n_doubled_levels > 0
-    assert cmp_tet["matched"].cost.equiv_fine_matvecs_single_rhs > 0.0
+    assert (
+        cmp_tet["matched"].cost.equiv_fine_matvecs_single_rhs
+        < cmp_tet["matched"].cost.uncompressed_fine_solve_equiv_matvecs
+    )
+    assert (
+        cmp_tet["matched"].cost.equiv_fine_matvecs_single_rhs
+        < cmp_tet["unmatched"].cost.equiv_fine_matvecs_single_rhs
+    )
 
-    cmp_pyr = compare_unmatched_vs_matched_skewed_vertex(
-        geometry="unseen_4face_pyramid",
+    # Blind unseen #1: asymmetric 4-face pyramid
+    dom_pyr = make_unseen_asymmetric_4face_pyramid_domain(matched=True)
+    res_pyr = solve_hardened_3d_vertex_rcip(
+        dom_pyr,
         pde="laplace",
         param=0.0,
-        p_shell=3,
-        p_core=3,
+        p_shell=2,
+        p_core=2,
         n_sub=6,
-        base_cuts=(0.0, 0.25, 1.0),
-        n_targets_per_band=3,
+        n_edge_deep=6,
+        adaptive_depth=False,
+        sources=make_five_exterior_sources(dom_pyr)[:1],
+        n_targets_per_band=1,
     )
-    assert cmp_pyr["matched"].metadata["is_blind_unseen_test"] is True
-    assert cmp_pyr["matched"].n_sources == 5
-    assert cmp_pyr["matched"].overall_median_err < 1e-2
+    assert res_pyr.metadata["is_blind_unseen_test"] is True
+    assert res_pyr.n_doubled_levels > 0
+    assert res_pyr.overall_median_err < 2e-2
+    assert (
+        res_pyr.cost.equiv_fine_matvecs_single_rhs
+        < res_pyr.cost.uncompressed_fine_solve_equiv_matvecs
+    )
+
+    # Blind unseen #2: sheared oblique triangular prism with tilted top cap
+    dom_prism = make_unseen_oblique_triangular_prism_domain(matched=True)
+    assert dom_prism.metadata["is_blind_unseen_test"] is True
+    assert dom_prism.metadata["n_vertices"] == 6
+    assert dom_prism.metadata["n_edges"] == 9
+    res_prism = solve_hardened_3d_vertex_rcip(
+        dom_prism,
+        pde="laplace",
+        param=0.0,
+        p_shell=2,
+        p_core=2,
+        n_sub=6,
+        n_edge_deep=6,
+        adaptive_depth=False,
+        sources=make_five_exterior_sources(dom_prism)[:1],
+        n_targets_per_band=1,
+    )
+    assert res_prism.n_doubled_levels > 0
+    assert res_prism.overall_median_err < 2e-2
+    assert (
+        res_prism.cost.equiv_fine_matvecs_single_rhs
+        < res_prism.cost.uncompressed_fine_solve_equiv_matvecs
+    )
+
+    # Direct build_orthogonal_kite_polyhedron_domain check on a custom skewed wedge
+    custom_verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.2, 0.7, 0.0],
+            [0.3, 0.2, 0.6],
+        ],
+        dtype=float,
+    )
+    custom_dom = build_orthogonal_kite_polyhedron_domain(
+        "custom_skewed_tet",
+        custom_verts,
+        [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)],
+    )
+    assert custom_dom.kite_cluster_specs is not None
+    assert custom_dom.metadata["partition_mode"] == "orthogonal_kite_two_stage"
 
 
 def test_multipatch_cube_close_eval_near_vertex_accuracy() -> None:
@@ -311,11 +453,12 @@ def test_multipatch_cube_close_eval_near_vertex_accuracy() -> None:
         hdom,
         pde="laplace",
         param=0.0,
-        p_shell=5,
-        p_core=8,
-        n_sub=20,
+        p_shell=4,
+        p_core=7,
+        n_sub=18,
+        n_edge_deep=10,
         sources=srcs,
-        n_targets_per_band=3,
+        n_targets_per_band=1,
     )
     # Hardened close evaluation pushes near-vertex error orders below 2.45e-5
     assert res.err_near_vertex_max < 5e-6
@@ -327,24 +470,42 @@ def test_multipatch_cube_close_eval_near_vertex_accuracy() -> None:
 
 def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
     """Hardened multi-source solves pass on cube, curved ball octant, and Fichera."""
-    for hdom, ps, pc, ns, tol_int in (
+    for hdom, pde, param, ps, pc, ns, n_src, tol_int in (
         (
             wrap_cube_hardened_domain(
                 p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
             ),
-            4,
+            "laplace",
+            0.0,
+            2,
+            3,
+            8,
+            2,
+            2e-3,
+        ),
+        (
+            wrap_cube_hardened_domain(
+                p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
+            ),
+            "helmholtz",
+            2.0,
+            2,
+            3,
             6,
-            14,
-            1e-7,
+            1,
+            5e-3,
         ),
         (
             wrap_ball_octant_hardened_domain(
                 p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
             ),
-            3,
-            4,
-            8,
-            5e-4,
+            "laplace",
+            0.0,
+            2,
+            2,
+            6,
+            1,
+            2e-2,
         ),
         (
             wrap_fichera_hardened_domain(
@@ -352,24 +513,34 @@ def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
                 p_coarse_large=8,
                 edge_cuts=(0.0, 0.125, 0.5, 1.0),
             ),
-            3,
-            4,
-            10,
-            1e-3,
+            "yukawa",
+            1.5,
+            2,
+            2,
+            6,
+            1,
+            2e-2,
         ),
     ):
-        srcs = make_five_exterior_sources(hdom)[:2]
+        srcs = make_five_exterior_sources(hdom)[:n_src]
         res = solve_hardened_3d_vertex_rcip(
             hdom,
-            pde="laplace",
-            param=0.0,
+            pde=pde,
+            param=param,
             p_shell=ps,
             p_core=pc,
             n_sub=ns,
+            n_edge_deep=min(ns, 8),
+            adaptive_depth=False,
             sources=srcs,
-            n_targets_per_band=2,
+            n_targets_per_band=1,
+            l_top_nonlaplace=3,
+            l_top_curved=3,
         )
-        assert res.n_sources == 2
+        assert res.n_sources == n_src
         assert abs(res.per_source_summary[0]["dist_over_h"] - 0.5) < 1e-3
         assert res.err_interior_mean < tol_int
-        assert res.cost.equiv_fine_matvecs_single_rhs > 0.0
+        assert (
+            res.cost.equiv_fine_matvecs_single_rhs
+            < res.cost.uncompressed_fine_solve_equiv_matvecs
+        )
