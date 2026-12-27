@@ -72,6 +72,9 @@ def test_occupied_box_tree_exact_partition_2d_and_3d() -> None:
                 (int(t), int(s))
                 for t, s in zip(lv.list2_tgt, lv.list2_src, strict=True)
             }
+            # Every List-1 and List-2 pair appears strictly once
+            assert len(l1) == int(lv.list1_tgt.size)
+            assert len(l2) == int(lv.list2_tgt.size)
             # Disjoint List-1 and List-2
             assert len(l1.intersection(l2)) == 0
             # Every self-pair is in List-1
@@ -300,6 +303,8 @@ def test_3d_curved_lens_and_cube_vertex_rcip_vcycle() -> None:
     assert r_lens_4["rcip_vcycle_iters"] <= 7
     assert r_lens_8["rcip_vcycle_iters"] <= 7
     assert r_lens_8["rcip_vcycle_iters"] < r_lens_8["unprecond_iters"]
+    assert r_lens_4["err_interior"] < 5e-4
+    assert r_lens_8["err_interior"] < 5e-4
 
     r_cube = run_3d_cube_vertex_rcip_vcycle(
         pde="laplace", p_shell=3, n_sub=4, tol=1e-9
@@ -375,3 +380,53 @@ def test_validation_guards() -> None:
         OctreeMultigridConfig(cycle_type="F")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_leaf_nodes"):
         OctreeMultigridConfig(max_leaf_nodes=1)
+    with pytest.raises(ValueError, match="int64 key limit"):
+        build_occupied_box_tree(
+            np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+            MultigridKernelSpec(family="laplace", dim=3),
+            max_tree_depth=22,
+        )
+
+    # Complex operator with real RHS preserves complex components in GMRES
+    res_c = solve_bie_gmres_mg(
+        lambda v: (1.0 + 1.0j) * v, np.array([1.0, 2.0]), tol=1e-12
+    )
+    assert res_c.converged
+    assert _rel_l2(res_c.solution, np.array([1.0, 2.0]) / (1.0 + 1.0j)) < 1e-12
+
+    # Real triangular operator preserves complex input vectors
+    ico = make_icosphere_tri_mesh(subdivisions=0, quad_order=2)
+    tri_r = TriangularSurfaceBIEOperator(
+        ico, MultigridKernelSpec(family="laplace", dim=3), alpha=-0.5, beta=1.0
+    )
+    v_re = np.linspace(0.1, 1.0, ico.n_nodes)
+    v_im = np.linspace(-0.5, 0.5, ico.n_nodes)
+    y_c = tri_r.matvec(v_re + 1j * v_im)
+    assert np.iscomplexobj(y_c)
+    assert _rel_l2(y_c, tri_r.matvec(v_re) + 1j * tri_r.matvec(v_im)) < 1e-13
+
+    # Unweighted single-layer List-2 preserves quadrature weights on source side
+    pts2 = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    wts2 = np.array([2.0, 3.0], dtype=np.float64)
+    spec_sl = MultigridKernelSpec(family="laplace", dim=3)
+    k_mat = np.eye(2) + eval_multigrid_sl_kernel(pts2, pts2, spec_sl) * wts2[None, :]
+    mg_unw = OctreeBIEMultigrid.from_matrix(
+        k_mat,
+        nodes=pts2,
+        weights=wts2,
+        spec=spec_sl,
+        alpha=1.0,
+        beta=0.0,
+        gamma=1.0,
+        config=OctreeMultigridConfig(
+            poly_degree=0,
+            max_leaf_nodes=2,
+            max_bottom_dofs=4,
+            leaf_depth=2,
+            min_coarse_levels=1,
+            use_weight_scaling=False,
+            list2_mode="skeleton",
+        ),
+    )
+    y_l2 = mg_unw.apply_level_operator(0, np.array([[0.0], [1.0]])).ravel()
+    assert abs(y_l2[0] - k_mat[0, 1]) < 1e-13

@@ -614,6 +614,12 @@ def build_occupied_box_tree(
     root_extent = max(span * (1.0 + 1e-5), 1e-12)
     origin = root_center - 0.5 * root_extent
 
+    max_safe_depth = 30 if spec.dim == 2 else 20
+    if int(max_tree_depth) > max_safe_depth:
+        raise ValueError(
+            f"max_tree_depth={max_tree_depth} exceeds int64 key limit "
+            f"({max_safe_depth}) for dim={spec.dim}"
+        )
     if leaf_depth is None:
         d_leaf = _choose_leaf_depth(
             pts,
@@ -624,7 +630,12 @@ def build_occupied_box_tree(
             min_leaf_depth=max(1, int(min_coarse_levels)),
         )
     else:
-        d_leaf = max(0, int(leaf_depth))
+        d_leaf = int(leaf_depth)
+        if d_leaf < 0 or d_leaf > max_safe_depth:
+            raise ValueError(
+                f"leaf_depth={leaf_depth} out of supported range "
+                f"[0, {max_safe_depth}] for dim={spec.dim}"
+            )
 
     n_side = 1 << d_leaf
     h_leaf = root_extent / float(n_side)
@@ -1004,7 +1015,8 @@ def _build_bsr_from_box_pairs(
 
 def _eval_list2_blocks_batched(
     skel_coords: np.ndarray,
-    monopole_m: np.ndarray,
+    monopole_tgt_m: np.ndarray,
+    monopole_src_m: np.ndarray,
     dipole_m: np.ndarray,
     tgt_idx: np.ndarray,
     src_idx: np.ndarray,
@@ -1017,7 +1029,7 @@ def _eval_list2_blocks_batched(
 ) -> np.ndarray:
     """Evaluate List-2 blocks ``(P, r_pad, r_pad)`` in vectorized chunks."""
     n_pairs = int(tgt_idx.size)
-    r_pad = int(monopole_m.shape[1])
+    r_pad = int(monopole_tgt_m.shape[1])
     out = np.zeros((n_pairs, r_pad, r_pad), dtype=dt)
     if n_pairs == 0 or (abs(beta) == 0.0 and abs(gamma) == 0.0):
         return out
@@ -1036,12 +1048,12 @@ def _eval_list2_blocks_batched(
         si = src_idx[c0:c1]
         xt = skel_coords[ti]  # (C, s_pad, d)
         ys = skel_coords[si]  # (C, s_pad, d)
-        mt = monopole_m[ti]  # (C, r_pad, s_pad)
+        mt = monopole_tgt_m[ti]  # (C, r_pad, s_pad)
 
         acc = np.zeros((c1 - c0, r_pad, r_pad), dtype=dt)
         if use_sl:
             k_sl = eval_multigrid_sl_kernel(xt, ys, spec)  # (C, s_pad, s_pad)
-            ms = monopole_m[si]  # (C, r_pad, s_pad)
+            ms = monopole_src_m[si]  # (C, r_pad, s_pad)
             # mt @ k_sl @ ms^T
             tmp = np.matmul(mt, k_sl)
             acc += g_val * np.matmul(tmp, np.swapaxes(ms, -1, -2))
@@ -1471,6 +1483,7 @@ class OctreeBIEMultigrid:
 
         leaf_skel_coords_list: list[np.ndarray] = []
         leaf_mono_list: list[np.ndarray] = []
+        leaf_mono_src_list: list[np.ndarray] = []
         leaf_dip_list: list[np.ndarray] = []
         leaf_skel_counts = np.zeros(n_leaves, dtype=np.int64)
 
@@ -1500,17 +1513,30 @@ class OctreeBIEMultigrid:
             leaf_skel_counts[b] = s_b
             leaf_skel_coords_list.append(xb[skel_idx])
 
-            # Source-side weights: for RCIP blocks, R_RCIP acts on the right of
-            # K_circ (source density is R_RCIP @ P_b, target side Q_b^T W^{1/2}).
+            # Target-side monopole moment (Q_b^T W^{1/2} interp_b when weight-scaled,
+            # or Q_b^T interp_b when unscaled) and source-side weighted monopole
+            # moment (always carries quadrature weights W, and R_RCIP if supplied).
             q_w_tgt = (q_b.T * swb[None, :]) if config.use_weight_scaling else q_b.T
             mono_b = q_w_tgt @ interp_b  # (r_b, s_b)
             leaf_mono_list.append(mono_b)
+
+            if r_rcip_leaf_blocks is not None:
+                r_blk = r_rcip_leaf_blocks[b]
+                p_unscaled = inv_sqrt_w_p[s0:s1, None] * q_b
+                rp = r_blk @ p_unscaled  # (n_b, r_b)
+                mono_src_b = (rp.T * wb[None, :]) @ interp_b
+            elif config.use_weight_scaling:
+                mono_src_b = mono_b.astype(dt, copy=False)
+            else:
+                mono_src_b = ((q_b.T * wb[None, :]) @ interp_b).astype(
+                    dt, copy=False
+                )
+            leaf_mono_src_list.append(mono_src_b)
 
             dip_b = np.zeros((dim, r_b, s_b), dtype=dt)
             if nrms_p is not None:
                 nb = nrms_p[s0:s1]
                 if r_rcip_leaf_blocks is not None:
-                    # Source side: (R_RCIP @ W^{-1/2} Q_b)^T W diag(n_a) interp_b
                     r_blk = r_rcip_leaf_blocks[b]
                     p_unscaled = inv_sqrt_w_p[s0:s1, None] * q_b
                     rp = r_blk @ p_unscaled  # (n_b, r_b)
@@ -1534,16 +1560,19 @@ class OctreeBIEMultigrid:
 
         skel_coords_0 = np.zeros((n_leaves, s_pad_list[0], dim), dtype=np.float64)
         mono_0 = np.zeros((n_leaves, r_pad_list[0], s_pad_list[0]), dtype=np.float64)
+        mono_src_0 = np.zeros((n_leaves, r_pad_list[0], s_pad_list[0]), dtype=dt)
         dip_0 = np.zeros((n_leaves, dim, r_pad_list[0], s_pad_list[0]), dtype=dt)
         for b in range(n_leaves):
             rb = int(leaf_ranks[b])
             sb = int(leaf_skel_counts[b])
             skel_coords_0[b, :sb, :] = leaf_skel_coords_list[b]
             mono_0[b, :rb, :sb] = leaf_mono_list[b]
+            mono_src_0[b, :rb, :sb] = leaf_mono_src_list[b]
             dip_0[b, :, :rb, :sb] = leaf_dip_list[b]
 
         skel_coords_levels: list[np.ndarray] = [skel_coords_0]
         mono_levels: list[np.ndarray] = [mono_0]
+        mono_src_levels: list[np.ndarray] = [mono_src_0]
         dip_levels: list[np.ndarray] = [dip_0]
         transfer_levels: list[np.ndarray | None] = [None]
         cur_m_poly = leaf_m_poly
@@ -1569,11 +1598,13 @@ class OctreeBIEMultigrid:
             p_q_blocks: list[tuple[np.ndarray, np.ndarray]] = []
             p_skel_coords_l: list[np.ndarray] = []
             p_mono_l: list[np.ndarray] = []
+            p_mono_src_l: list[np.ndarray] = []
             p_dip_l: list[np.ndarray] = []
 
             prev_sc = skel_coords_levels[lev - 1]
             prev_skc = skel_counts_list[lev - 1]
             prev_mono = mono_levels[lev - 1]
+            prev_mono_src = mono_src_levels[lev - 1]
             prev_dip = dip_levels[lev - 1]
 
             for p in range(n_p):
@@ -1610,6 +1641,7 @@ class OctreeBIEMultigrid:
                 p_skel_coords_l.append(all_c_pts[sk_idx])
 
                 mono_p = np.zeros((rp, sp), dtype=np.float64)
+                mono_src_p = np.zeros((rp, sp), dtype=dt)
                 dip_p = np.zeros((dim, rp, sp), dtype=dt)
                 s_off = 0
                 for c, r0, r1 in kid_offsets:
@@ -1618,10 +1650,12 @@ class OctreeBIEMultigrid:
                     q_pc = q_p[r0:r1, :]  # (rc, rp)
                     j_c = j_all[s_off : s_off + sc, :]  # (sc, sp)
                     mono_p += q_pc.T @ prev_mono[c, :rc, :sc] @ j_c
+                    mono_src_p += q_pc.T @ prev_mono_src[c, :rc, :sc] @ j_c
                     for a in range(dim):
                         dip_p[a] += q_pc.T @ prev_dip[c, a, :rc, :sc] @ j_c
                     s_off += sc
                 p_mono_l.append(mono_p)
+                p_mono_src_l.append(mono_src_p)
                 p_dip_l.append(dip_p)
 
             r_pad_p = max(1, int(np.max(p_ranks)))
@@ -1638,12 +1672,14 @@ class OctreeBIEMultigrid:
 
             sc_p = np.zeros((n_p, s_pad_p, dim), dtype=np.float64)
             mp_arr = np.zeros((n_p, r_pad_p, s_pad_p), dtype=np.float64)
+            mps_arr = np.zeros((n_p, r_pad_p, s_pad_p), dtype=dt)
             dp_arr = np.zeros((n_p, dim, r_pad_p, s_pad_p), dtype=dt)
             for p in range(n_p):
                 rp = int(p_ranks[p])
                 sp = int(p_skel_counts[p])
                 sc_p[p, :sp, :] = p_skel_coords_l[p]
                 mp_arr[p, :rp, :sp] = p_mono_l[p]
+                mps_arr[p, :rp, :sp] = p_mono_src_l[p]
                 dp_arr[p, :, :rp, :sp] = p_dip_l[p]
 
             r_pad_list.append(r_pad_p)
@@ -1652,6 +1688,7 @@ class OctreeBIEMultigrid:
             skel_counts_list.append(p_skel_counts)
             skel_coords_levels.append(sc_p)
             mono_levels.append(mp_arr)
+            mono_src_levels.append(mps_arr)
             dip_levels.append(dp_arr)
             transfer_levels.append(t_mat)
             cur_m_poly = next_m_poly
@@ -1838,6 +1875,7 @@ class OctreeBIEMultigrid:
                 l2_blks = _eval_list2_blocks_batched(
                     skel_coords_levels[lev],
                     mono_levels[lev],
+                    mono_src_levels[lev],
                     dip_levels[lev],
                     t_lev.list2_tgt,
                     t_lev.list2_src,
@@ -2113,16 +2151,17 @@ class OctreeBIEMultigrid:
         if op_sl is not None and abs(gamma_c) > 0.0:
             ops_with_coeff.append((op_sl, gamma_c))
 
-        # Index near blocks by (target_patch, source_patch) per operator
-        near_maps: list[dict[tuple[int, int], CompressedBlock]] = []
+        # Group ALL near blocks by (target_patch, source_patch) per operator
+        # so multi-strip split pairs (seam_strip_split=True) accumulate cleanly.
+        near_maps: list[dict[tuple[int, int], list[CompressedBlock]]] = []
         for op_cur, _ in ops_with_coeff:
-            near_maps.append(
-                {
-                    (int(blk.target_patch), int(blk.source_patch)): blk
-                    for blk in op_cur.near_blocks
-                    if blk.rank > 0
-                }
-            )
+            grouped: dict[tuple[int, int], list[CompressedBlock]] = {}
+            for blk in op_cur.near_blocks:
+                if blk.rank > 0:
+                    grouped.setdefault(
+                        (int(blk.target_patch), int(blk.source_patch)), []
+                    ).append(blk)
+            near_maps.append(grouped)
 
         n_b = surf.n_b
         nodes_all = surf.nodes
@@ -2176,28 +2215,32 @@ class OctreeBIEMultigrid:
             blk_cache: dict[tuple[int, int, int], np.ndarray] = {}
 
             def _get_cached_near(
-                op_idx: int, blk: CompressedBlock, pt: int, ps: int
+                op_idx: int, blks: Sequence[CompressedBlock], pt: int, ps: int
             ) -> np.ndarray:
                 key = (op_idx, pt, ps)
                 arr = blk_cache.get(key)
                 if arr is None:
                     full = np.zeros((n_b, n_b), dtype=dt_use)
-                    if blk.is_dense_active or blk.v_factor is None:
-                        full[np.ix_(blk.row_idx, blk.col_idx)] = blk.u_factor.astype(
-                            dt_use, copy=False
-                        )
-                    else:
-                        v = blk.v_factor.astype(dt_use, copy=False)
-                        if blk.skel_rows is not None and blk.rest_rows is not None:
-                            full[np.ix_(blk.skel_rows, blk.col_idx)] = v
-                            if len(blk.rest_rows) > 0:
-                                full[np.ix_(blk.rest_rows, blk.col_idx)] = (
+                    for blk in blks:
+                        if blk.is_dense_active or blk.v_factor is None:
+                            full[np.ix_(blk.row_idx, blk.col_idx)] += (
+                                blk.u_factor.astype(dt_use, copy=False)
+                            )
+                        else:
+                            v = blk.v_factor.astype(dt_use, copy=False)
+                            if (
+                                blk.skel_rows is not None
+                                and blk.rest_rows is not None
+                            ):
+                                full[np.ix_(blk.skel_rows, blk.col_idx)] += v
+                                if len(blk.rest_rows) > 0:
+                                    full[np.ix_(blk.rest_rows, blk.col_idx)] += (
+                                        blk.u_factor.astype(dt_use, copy=False) @ v
+                                    )
+                            else:
+                                full[np.ix_(blk.row_idx, blk.col_idx)] += (
                                     blk.u_factor.astype(dt_use, copy=False) @ v
                                 )
-                        else:
-                            full[np.ix_(blk.row_idx, blk.col_idx)] = (
-                                blk.u_factor.astype(dt_use, copy=False) @ v
-                            )
                     blk_cache[key] = full
                     arr = full
                 return arr
@@ -2277,15 +2320,17 @@ class OctreeBIEMultigrid:
                             for op_idx, ((_, coeff), nmap) in enumerate(
                                 zip(ops_with_coeff, near_maps, strict=True)
                             ):
-                                blk = nmap.get((pt, ps))
-                                if blk is not None:
+                                blks_pair = nmap.get((pt, ps))
+                                if blks_pair:
                                     is_near = True
                                     c_v = (
                                         coeff
                                         if np.issubdtype(dt_use, np.complexfloating)
                                         else float(coeff.real)
                                     )
-                                    full_b = _get_cached_near(op_idx, blk, pt, ps)
+                                    full_b = _get_cached_near(
+                                        op_idx, blks_pair, pt, ps
+                                    )
                                     sub += c_v * full_b[np.ix_(pt_loc, ps_loc)]
                             if is_near:
                                 mat[np.ix_(bt_pos, bs_pos)] = sub
@@ -2584,18 +2629,32 @@ class OctreeBIEMultigrid:
         )
         t_tree_ms = (time.perf_counter() - t_tr0) * 1e3
 
-        # Map optional RCIP block-diagonal operator into leaf-box slices if provided
+        # Map optional RCIP block-diagonal operator into leaf-box slices if provided.
+        # If any RCIP block spans multiple leaf boxes, preserve cross-leaf couplings
+        # exactly via exact_galerkin List-2 projection of `mat`.
         r_leaf_blocks: list[np.ndarray] | None = None
+        rcip_crosses_leaves = False
         if r_rcip_blocks is not None:
-            dt_r = np.complex128 if is_cplx else np.float64
-            r_full = np.eye(n, dtype=dt_r)
-            for idx_arr, blk_r in r_rcip_blocks:
-                r_full[np.ix_(idx_arr, idx_arr)] = blk_r
-            r_leaf_blocks = []
+            node_to_leaf = np.empty(n, dtype=np.int64)
             for b in range(tree.levels[0].n_boxes):
                 s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
-                idx_b = tree.perm[s0:s1]
-                r_leaf_blocks.append(r_full[np.ix_(idx_b, idx_b)])
+                node_to_leaf[tree.perm[s0:s1]] = b
+            for idx_arr, _ in r_rcip_blocks:
+                if np.unique(node_to_leaf[idx_arr]).size > 1:
+                    rcip_crosses_leaves = True
+                    break
+            if not rcip_crosses_leaves:
+                dt_r = np.complex128 if is_cplx else np.float64
+                r_full = np.eye(n, dtype=dt_r)
+                for idx_arr, blk_r in r_rcip_blocks:
+                    r_full[np.ix_(idx_arr, idx_arr)] = blk_r
+                r_leaf_blocks = []
+                for b in range(tree.levels[0].n_boxes):
+                    s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
+                    idx_b = tree.perm[s0:s1]
+                    r_leaf_blocks.append(r_full[np.ix_(idx_b, idx_b)])
+
+        use_exact_l2 = cfg.list2_mode == "exact_galerkin" or rcip_crosses_leaves
 
         def _build_leaf_near(
             tr: OccupiedBoxTree,
@@ -2644,9 +2703,7 @@ class OctreeBIEMultigrid:
             leaf_near_builder=_build_leaf_near,
             is_complex=is_cplx,
             r_rcip_leaf_blocks=r_leaf_blocks,
-            exact_galerkin_matrix=mat
-            if cfg.list2_mode == "exact_galerkin"
-            else None,
+            exact_galerkin_matrix=mat if use_exact_l2 else None,
             fine_matvec=lambda v: mat @ v,
         )
 
@@ -2689,13 +2746,19 @@ def solve_bie_gmres_mg(
     """
     b_raw = np.asarray(rhs).ravel()
     n = int(b_raw.size)
+    op_owner = getattr(matvec, "__self__", None)
     is_cplx = bool(
         np.iscomplexobj(b_raw)
+        or getattr(op_owner, "is_complex", False)
         or (
             preconditioner is not None
             and getattr(preconditioner, "is_complex", False)
         )
     )
+    if not is_cplx and op_owner is None and n > 0:
+        # Probe operator output dtype on a zero vector when matvec is a raw callable
+        probe = np.asarray(matvec(np.zeros(n, dtype=np.float64)))
+        is_cplx = bool(np.iscomplexobj(probe))
     dt = np.dtype(np.complex128 if is_cplx else np.float64)
     b = np.ascontiguousarray(b_raw, dtype=dt)
     b_norm = max(float(np.linalg.norm(b)), 1e-30)
@@ -2708,8 +2771,14 @@ def solve_bie_gmres_mg(
     def _mv(v: np.ndarray) -> np.ndarray:
         n_mv[0] += 1
         if preconditioner is not None:
-            return np.asarray(matvec(preconditioner.apply(v)), dtype=dt)
-        return np.asarray(matvec(v), dtype=dt)
+            res = np.asarray(matvec(preconditioner.apply(v)))
+        else:
+            res = np.asarray(matvec(v))
+        if np.iscomplexobj(res) and not is_cplx:
+            raise TypeError(
+                "Operator returned complex output during a real-valued GMRES solve"
+            )
+        return res.astype(dt, copy=False)
 
     linop_cls: Any = LinearOperator
     linop = linop_cls((n, n), matvec=_mv, dtype=dt)
@@ -2746,7 +2815,7 @@ def solve_bie_gmres_mg(
         else 0.0
     )
 
-    r_true = b - np.asarray(matvec(x_sol), dtype=dt)
+    r_true = b - np.asarray(matvec(x_sol))
     final_rel = float(np.linalg.norm(r_true) / b_norm)
     return OctreeMGResult(
         converged=(int(info) == 0 and final_rel <= max(10.0 * tol, 1e-13)),
@@ -3422,7 +3491,12 @@ class TriangularSurfaceBIEOperator:
 
     def matvec(self, x: np.ndarray, *, n_threads: int = 0) -> np.ndarray:
         """Apply ``(alpha I + beta D + gamma S) x`` on the triangular mesh."""
-        vec = np.asarray(x, dtype=self.dtype).reshape(self.n_nodes)
+        arr = np.asarray(x).reshape(self.n_nodes)
+        if np.iscomplexobj(arr) and not self.is_complex:
+            return self.matvec(np.real(arr), n_threads=n_threads) + 1j * self.matvec(
+                np.imag(arr), n_threads=n_threads
+            )
+        vec = arr.astype(self.dtype, copy=False)
         if self._dense_mat is not None:
             return self._dense_mat @ vec
 
@@ -3657,7 +3731,10 @@ class AnisotropicPatchBIEOperator:
 
     def matvec(self, x: np.ndarray) -> np.ndarray:
         """Apply ``(alpha I + beta K_A^DL) x``."""
-        vec = np.asarray(x, dtype=np.float64).reshape(self.n_nodes)
+        arr = np.asarray(x).reshape(self.n_nodes)
+        if np.iscomplexobj(arr):
+            return self.matvec(np.real(arr)) + 1j * self.matvec(np.imag(arr))
+        vec = arr.astype(np.float64, copy=False)
         if self._dense_mat is not None:
             return self._dense_mat @ vec
         out = self.alpha * vec
@@ -4196,6 +4273,63 @@ def run_3d_lens_rcip_vcycle(
         lambda v: a_phys @ v, rhs_flat, preconditioner=mg, tol=tol, maxiter=150
     )
 
+    # Evaluate interior potential directly from the V-cycle solution res_mg.solution
+    # using exact Fourier/trigonometric azimuthal upsampling so close-to-cap targets
+    # reflect the true solution accuracy of res_mg.solution rather than coarse n_phi.
+    sol_mg_2d = res_mg.solution.reshape(n_phi, n_c_mode)
+    sol_hat = np.fft.fft(sol_mg_2d, axis=0)
+    sig_hat = sol_hat.copy()
+    for k_freq in range(n_phi):
+        m_idx = min(k_freq, n_phi - k_freq)
+        sig_hat[k_freq, : 2 * n_sh] = r_cb[m_idx] @ sol_hat[k_freq, : 2 * n_sh]
+    n_phi_eval = max(4 * n_phi, 48)
+    sig_hat_pad = np.zeros((n_phi_eval, n_c_mode), dtype=np.complex128)
+    half_pos = (n_phi + 1) // 2
+    half_neg = n_phi // 2
+    sig_hat_pad[:half_pos] = sig_hat[:half_pos]
+    if half_neg > 0:
+        sig_hat_pad[-half_neg:] = sig_hat[-half_neg:]
+    if n_phi % 2 == 0:
+        # Split Nyquist mode symmetrically
+        sig_hat_pad[half_pos] = 0.5 * sig_hat[half_pos]
+        sig_hat_pad[-half_neg] = 0.5 * sig_hat[half_pos]
+    sig_eval_2d = np.fft.ifft(sig_hat_pad, axis=0) * (
+        float(n_phi_eval) / float(n_phi)
+    )
+    if dtype is np.float64:
+        sig_eval_2d = np.real(sig_eval_2d)
+
+    phi_eval = 2.0 * math.pi * np.arange(n_phi_eval) / n_phi_eval
+    dphi_ev = 2.0 * math.pi / n_phi_eval
+    pts_ev = np.zeros((n_phi_eval, n_c_mode, 3), dtype=np.float64)
+    nrm_ev = np.zeros((n_phi_eval, n_c_mode, 3), dtype=np.float64)
+    wts_ev = np.zeros((n_phi_eval, n_c_mode), dtype=np.float64)
+    for idx_iv, (ua, ub) in enumerate(coarse_ivs):
+        un, wn = gl_panel(p_u, ua, ub)
+        pp, uu = np.meshgrid(phi_eval, un, indexing="ij")
+        p_pos, n_pos, j_pos = lens.eval_surface(+1, pp, uu)
+        p_neg, n_neg, j_neg = lens.eval_surface(-1, pp, uu)
+        sl = slice(idx_iv * n_sh, (idx_iv + 1) * n_sh)
+        pts_ev[:, sl, :] = np.concatenate([p_pos, p_neg], axis=1)
+        nrm_ev[:, sl, :] = np.concatenate([n_pos, n_neg], axis=1)
+        wts_ev[:, sl] = (
+            np.hstack([j_pos * wn[None, :], j_neg * wn[None, :]]) * dphi_ev
+        )
+
+    x_int = np.array([[0.12, -0.08, 0.03]], dtype=np.float64)
+    ks_lens = MultigridKernelSpec(family=pde, dim=3, param=float(param))  # type: ignore[arg-type]
+    u_int_mg = (
+        eval_multigrid_dl_kernel(
+            x_int,
+            pts_ev.reshape(-1, 3),
+            nrm_ev.reshape(-1, 3),
+            ks_lens,
+        )
+        @ (sig_eval_2d.reshape(-1) * wts_ev.reshape(-1))
+    )[0]
+    u_int_ex = free_space_green_3d(x_int, x_src, pde=pde, param=param)[0]
+    err_int_mg = float(abs(u_int_mg - u_int_ex) / max(abs(u_int_ex), 1e-30))
+
     # Verify accuracy against reference recursive_3d_rcip solve
     ref_res = _solve_3d_lens_recursive_rcip(
         lens,
@@ -4224,6 +4358,7 @@ def run_3d_lens_rcip_vcycle(
         "rcip_vcycle_levels": int(mg.stats.n_coarse_levels),
         "rcip_vcycle_setup_ms": float(mg.stats.total_setup_ms),
         "rcip_vcycle_rel_res": float(res_mg.final_rel_residual),
+        "err_interior": err_int_mg,
         "reference_err_interior": float(ref_res.err_interior),
     }
 
