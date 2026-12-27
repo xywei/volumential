@@ -617,8 +617,10 @@ class List1FoldPlan:
         res = np.empty(shape, dtype=self.dtype) if out is None else out
         if res.dtype != self.dtype or not res.flags.c_contiguous:
             raise ValueError(f"out must be C-contiguous with dtype {self.dtype}")
-        x3 = x.reshape(self.n_sbox, -1, x.shape[-1])
-        r3 = res.reshape(res.shape[0], -1, res.shape[-1])
+        # Written out, because -1 is ambiguous when there are no boxes.
+        n_rhs = 1 if x.ndim == 2 else x.shape[1]
+        x3 = x.reshape(self.n_sbox, n_rhs, x.shape[-1])
+        r3 = res.reshape(res.shape[0], n_rhs, res.shape[-1])
         self._check_shapes(x3, r3)
         with self._lock:
             if "c" not in self._runners:

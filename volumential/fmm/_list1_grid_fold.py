@@ -202,7 +202,8 @@ class GridFold:
     def nbytes(self) -> int:
         """Bytes of the packed matrices, index arrays and work arrays."""
         plans = [p for p in (self.plan, self._self_plan) if p is not None]
-        return sum(p.nbytes for p in plans)
+        nodes = self._node_gidx.nbytes if self.exact else 0
+        return sum(p.nbytes for p in plans) + nodes
 
     def apply(self, src_act: np.ndarray, cheb_raw: np.ndarray) -> np.ndarray:
         """Return PDE target modes, or the nodal potential in ``"exact_orbit"`` mode.

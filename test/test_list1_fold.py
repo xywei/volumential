@@ -231,6 +231,14 @@ def test_plan_rejects_wrong_shapes_and_dtypes() -> None:
     assert not plan.apply(np.ones((2, 4))).any()
     with pytest.raises(ValueError, match="expected source modes"):
         plan.apply(np.ones((1, 4)))
+    for n_sbox, n_tbox in ((0, 1), (1, 0), (0, 0)):
+        plan = List1FoldPlan(
+            [], par, par, n_sbox=n_sbox, n_tbox=n_tbox, dtype=np.float64
+        )
+        for rhs in ((), (3,)):
+            res = plan.apply(np.ones((n_sbox, *rhs, 4)))
+            assert res.shape == (n_tbox, *rhs, 4)
+            assert not res.any()
 
 
 # }}}
@@ -725,6 +733,13 @@ def test_factored_table_pickles_and_reports_after_a_folded_apply() -> None:
     after = table.memory_report()
     fold = next(iter(table._grid_folds.values()))
     assert after.list1_fold_bytes == fold.nbytes > 0
+    exact = build_list1_factored_table(
+        List1FactoredConfig(4, factoring_mode="exact_orbit")
+    )
+    exact.apply_grid(f, list1_fold=True)
+    fold = next(iter(exact._grid_folds.values()))
+    plans = fold.plan.nbytes + fold._self_plan.nbytes
+    assert fold.nbytes == plans + fold._node_gidx.nbytes
     assert after.factored_total_bytes == before.factored_total_bytes
     for other in (pickle.loads(pickle.dumps(table)), copy.deepcopy(table)):
         assert not other._grid_folds
@@ -840,6 +855,15 @@ def test_true_raises_where_the_fold_is_not_available(
     solver = _solver(fp64_queue, trav, q, table, precision="fp16", list1_fold="auto")
     assert solver._pde_conforming_active()
     assert not solver._pde_conforming_engine.uses_folded_list1
+
+    # A tiny stream threshold forces streamed tables; "auto" leaves that alone.
+    for choice, folds in (("auto", False), (True, True)):
+        solver = _solver(
+            fp64_queue, trav, q, table, list1_fold=choice, backend="loopty-c",
+            list1_stream_threshold_bytes=1,
+        )
+        assert solver._pde_conforming_active()
+        assert solver._pde_conforming_engine.uses_folded_list1 is folds
 
     monkeypatch.setattr(lf, "native_c_available", lambda: False)
     assert lf.folds_uniform_grid("auto", quad_order=8, n_boxes=512) is False

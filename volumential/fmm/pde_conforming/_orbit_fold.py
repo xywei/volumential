@@ -36,6 +36,11 @@ from volumential.fmm.pde_conforming._native_c import (
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
 
 
+#: A stream threshold below this many bytes asks for streamed tables in any case.
+#: The engine uses the same limit when it chooses orbit-resident tables.
+_FORCED_STREAM_BYTES: int = 1024
+
+
 def wants_orbit_fold(
     config: PDEConformingConfig,
     *,
@@ -55,6 +60,13 @@ def wants_orbit_fold(
         return False
     if choice == "auto" and config.effective_backend != "loopty-c":
         # Not timed on a GPU yet.
+        return False
+    if (
+        choice == "auto"
+        and config.orbit_resident_tables is not True
+        and int(config.list1_stream_threshold_bytes) < _FORCED_STREAM_BYTES
+    ):
+        # The user forces streaming; resident orbit tables would override that.
         return False
     reason = None
     if config.orbit_resident_tables is False:
