@@ -10,7 +10,6 @@ from volumential.fmm.bbq_fast_eval import (
     BallLocalExpansionBBQ,
     CompiledPolarDuffyReference,
     CompiledQBXBaseline,
-    CompiledTSQBXBaseline,
     FastBBQEvaluator,
     FastBBQOperatorSpec,
     HybridPrecomputeBBQ,
@@ -129,7 +128,6 @@ def test_backend_info_and_availability() -> None:
     assert info["available"] is avail
     assert isinstance(info["flags"], list)
     assert isinstance(info["openmp"], bool)
-    assert CompiledTSQBXBaseline is CompiledQBXBaseline
 
 
 @pytest.mark.parametrize(

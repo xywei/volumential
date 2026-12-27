@@ -12107,9 +12107,6 @@ class CompiledQBXBaseline:
         return res
 
 
-CompiledTSQBXBaseline = CompiledQBXBaseline
-
-
 class CompiledPolarDuffyReference:
     """Honest compiled C99+OpenMP uncompressed Polar-Duffy reference evaluator.
 
