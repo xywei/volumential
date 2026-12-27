@@ -29,9 +29,9 @@ tf_choice = select_far_field_engine(
 )
 print(tf_choice.engine)  # "box_dmk"
 
-# High-frequency 3D Helmholtz (kH = 12)
+# High-frequency 3D Helmholtz on CPU (kH = 12)
 hf_choice = select_far_field_engine("helmholtz", dim=3, tol=1e-6, kh=12.0)
-print(hf_choice.engine, hf_choice.status)  # "wideband_clenshaw", "experimental"
+print(hf_choice.engine, hf_choice.status)  # "wideband_helmholtz_3d", "production"
 
 # Restrict to production/legacy engines only
 prod_choice = select_far_field_engine(
@@ -56,24 +56,11 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
   the primary production paths.  On the CPU, the Native-C List 1 of these
   engines shares matrix products between mirrored neighbours
   ({ref}`pde-conforming-list1-fold`).
-- **`experimental`**: Specialized high-frequency engines (`wideband_clenshaw`
-  and `directional_parabolic`) targeted at super-wavelength ($kH \ge 4$) wave
-  regimes.  **Important caveats**:
-  - On CPU, `wideband_clenshaw` currently incurs Python per-box loop overhead,
-    unoptimized CPU near-field evaluation, and high memory consumption at large
-    box counts; similarly, the 4-stage device-resident tree traversal
-    (`volumential._runtime.traversal`) is **experimental on CPU** (prefer
-    host-side `NativeFMMPlan` / `implicit_morton` on CPU and reserve
-    device-resident tree traversal for GPU runs).
-  - `directional_parabolic` is a **research prototype and is NOT recommended
-    for production high-frequency Helmholtz**: its $(p+1)^2$ shifted-PDE
-    envelope basis uses 2.3×–3.2× more modes and 5×–10× more dense M2L FLOPs
-    than per-cone SVD or Engquist–Ying proxy-ID, hits a collocation
-    conditioning floor above `1e-12`, and carries unoptimized CPU box-loop /
-    near-field overhead.  `select_far_field_engine` never selects it as a
-    default recommendation.
-  - Pass `allow_experimental=False` to exclude all experimental engines
-    automatically.
+- **`experimental`**: Reserved tier for opt-in research prototypes (excluded
+  automatically when `allow_experimental=False`).  Note that the 4-stage
+  device-resident tree traversal (`volumential._runtime.traversal`) remains
+  intended for GPU runs (prefer host-side `NativeFMMPlan` / `implicit_morton`
+  on CPU).
 - **`legacy`**: External or symbolic compatibility backends (`pyfmmlib`,
   `sumpy`, `flatiron_fmm`) maintained for interoperability, external baselines,
   distinct-target traversals, and {mod}`pytential` workflows.
@@ -85,8 +72,8 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
 | `orthonormal_pde_m2l` | `production` | `volumential.fmm.taylor_m2l` (`basis="legendre"`) | 1D/2D/3D | CPU, GPU | yes | no | `taylor_m2l` |
 | `box_dmk` | `production` | `volumential.dmk.box_dmk` | 2D/3D | CPU, GPU | yes | yes | `taylor_m2l` |
 | `dmk` | `production` | `volumential.dmk.solver` | 2D/3D | CPU, GPU | yes | no | `sumpy` |
-| `wideband_clenshaw` | `experimental` | `volumential.fmm.wideband_fmm` | 2D/3D | CPU, GPU | yes | yes | `orthonormal_pde_m2l` |
-| `directional_parabolic` | `experimental` | `volumential.fmm.directional_fmm` | 2D/3D | CPU | no | yes | `orthonormal_pde_m2l` |
+| `wideband_helmholtz_2d` | `production` | `volumential.fmm.wideband_helmholtz_2d` | 2D | CPU | yes | yes | `orthonormal_pde_m2l` |
+| `wideband_helmholtz_3d` | `production` | `volumential.fmm.wideband_helmholtz_3d` | 3D | CPU | yes | yes | `orthonormal_pde_m2l` |
 | `pyfmmlib` | `legacy` | `volumential.fmm.fmmlib` | 2D/3D | CPU | yes | no | `sumpy` |
 | `sumpy` | `legacy` | `volumential.fmm.sumpy` | 1D/2D/3D | CPU, GPU | yes | no | — |
 | `flatiron_fmm` | `legacy` | `volumential.fmm.flatiron` | 2D/3D | CPU | yes | no | `taylor_m2l` |
@@ -127,16 +114,18 @@ following deterministic rules in order:
    - **Intermediate frequency ($1.0 \le kH < 4.0$)**:
      **`orthonormal_pde_m2l`** with resonance-free 2-shell collocation and
      unit condition number for Helmholtz/Navier (**`dmk`** for 3D Maxwell).
-   - **Wideband & high frequency ($kH \ge 4.0$)**: **`wideband_clenshaw`**
-     (zero-table L1-resident Clenshaw $T_L$ M2L, compact `pswf0` spherical
-     interpolation, symbolic polarization compression, and a closed-form
-     $j_n(kH/2)$ bridge to sub-wavelength Legendre levels).  When
-     `allow_experimental=False`, falls back to `pyfmmlib` (CPU, $kH \ge 8$) or
-     `orthonormal_pde_m2l` / `dmk` / `sumpy`.
+   - **Wideband & high frequency ($kH \ge 4.0$)**:
+     - For 2D and 3D Helmholtz on CPU, **`wideband_helmholtz_2d`**
+       (`WidebandHelmholtz2DFMM`) and **`wideband_helmholtz_3d`**
+       (`WidebandHelmholtz3DFMM`) combine compiled C99+OpenMP sub-wavelength
+       multipole expansions with Rokhlin diagonalized far-field signatures
+       across an automatic FP64-safe crossover.
+     - For Helmholtz on GPU and for 3D elastodynamics, routes to
+       **`orthonormal_pde_m2l`** (resonance-free 2-shell collocation in the
+       orthonormal Legendre PDE basis); for 3D Maxwell, routes to **`dmk`**.
 6. **Strongly screened Yukawa ($\kappa H \ge 8.0$)**:
    Routes to **`orthonormal_pde_m2l`** (`production`, $\kappa_2(Q) = 1$) across
-   CPU, GPU, uniform, and adaptive trees (`directional_parabolic` remains
-   registered as an `experimental` research prototype only).
+   CPU, GPU, uniform, and adaptive trees.
 7. **Arbitrary symbolic kernels (`custom`)**:
    Routes to **`taylor_m2l`** (`m2l_mode="svd"`) or **`orthonormal_pde_m2l`**
    at high accuracy, with **`sumpy`** as the universal symbolic fallback.
