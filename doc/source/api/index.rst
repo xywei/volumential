@@ -186,8 +186,8 @@ Module map
       QBX-equivalent reference cost benchmark.
   * :mod:`volumential.fmm.list1_fold`: folded List 1 products, where mirrored
     neighbour boxes share one matrix product
-    (:class:`~volumential.fmm.list1_fold.List1FoldPlan`), and the values of the
-    ``list1_fold`` option.
+    (:class:`~volumential.fmm.list1_fold.List1FoldPlan`, for compiled C and
+    OpenCL), and the values of the ``list1_fold`` option.
   * :mod:`volumential.fmm.pde_conforming` — PDE-conforming target basis,
     parity-blocked modal P2M/L2P, and optional oblique muted-bubble /
     :math:`\ell_2` source compression for Sumpy and FMMLib wranglers:
