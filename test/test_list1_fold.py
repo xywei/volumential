@@ -8,6 +8,10 @@ two tests here do the same for the folded path.
 
 from __future__ import annotations
 
+import copy
+import pickle
+import threading
+
 import numpy as np
 import pytest
 from lanky.ledger import Status
@@ -41,7 +45,10 @@ from volumential.fmm.pde_conforming import (
 from volumential.fmm.pde_conforming._native_c import (
     run_orbit_resident_list1_native_c,
 )
-from volumential.fmm.pde_conforming._orbit_fold import OrbitFold
+from volumential.fmm.pde_conforming._orbit_fold import (
+    OrbitFold,
+    run_folded_orbit_list1,
+)
 from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
 
 
@@ -61,23 +68,28 @@ def _rel(a: np.ndarray, b: np.ndarray) -> float:
 # {{{ the plan and its kernels
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("kind", ["gather", "scatter"])
-def test_fold_kernels_have_no_refuted_facts(kind: str, dtype) -> None:
-    """Bounds, races and write conflicts of both kernels are discharged."""
-    for n_slot in (1, 4, 8):
-        sched = list1_fold_schedule(
-            kind,
-            dtype,
-            n_src=40,
-            n_slot=n_slot,
-            n_pan=9,
-            tiles=2,
-            tile_r=6,
-            width=8,
-        )
+_SIZES = {
+    "arrange": (),
+    "sources": (("n_in", 8),),
+    "products": (("width", 8),),
+    "targets": (("n_out", 8), ("width", 8)),
+    "finish": (),
+}
+
+
+@pytest.mark.parametrize("dtype", ["<f8", "<f4"])
+@pytest.mark.parametrize("kind", sorted(_SIZES))
+def test_fold_kernels_have_no_refuted_facts(kind: str, dtype: str) -> None:
+    """Bounds, races and write conflicts, for every schedule of one kernel."""
+    for form in (
+        {"target": "c", "rows": 6},
+        {"target": "c", "rows": 12},
+        {"target": "opencl", "rows": 8, "wg": 1},
+        {"target": "opencl", "rows": 8, "wg": 32},
+    ):
+        sched = list1_fold_schedule(kind, dtype, sizes=_SIZES[kind], **form)
         ok, reason = sched.buildable
-        assert ok, reason
+        assert ok, (form, reason)
         assert not [f for f in sched.facts() if f.status is Status.REFUTED]
 
 
@@ -107,8 +119,12 @@ def _brute_force(patterns, src_par, tgt_par, src, n_tbox) -> np.ndarray:
         (np.complex64, 5e-6),
     ],
 )
-def test_plan_matches_pair_by_pair_sum(dtype, tol) -> None:
-    """Any pairs, any codes: missing images, repeated pairs, unequal scales."""
+def test_plan_matches_pair_by_pair_sum(fp64_queue, dtype, tol) -> None:
+    """Any pairs, any codes: missing images, repeated pairs, unequal scales.
+
+    One plan runs in C and in OpenCL, there with the schedule for CPUs and with
+    the one for GPUs, for one and for several right-hand sides.
+    """
     rng = np.random.default_rng(3)
     n_src, n_tgt, n_s, n_t = 45, 37, 40, 50
     src_par, tgt_par = rng.integers(0, 8, n_src), rng.integers(0, 8, n_tgt)
@@ -154,6 +170,22 @@ def test_plan_matches_pair_by_pair_sum(dtype, tol) -> None:
     assert _rel(plan.apply(src), ref) < tol
     # A second apply starts from zero again.
     assert _rel(plan.apply(2 * src), 2 * ref) < tol
+    many = _random(rng, (n_s, 3, n_src), dtype)
+    refs = np.stack(
+        [
+            _brute_force(patterns, src_par, tgt_par, many[:, k], n_t)
+            for k in range(3)
+        ],
+        axis=1,
+    )
+    assert _rel(plan.apply(many), refs) < tol
+    for form in ("cpu", "gpu"):
+        out = cla.empty(fp64_queue, refs.shape, dtype=np.dtype(dtype))
+        for fac in (1, 2):
+            dev = cla.to_device(fp64_queue, (fac * many).astype(dtype))
+            plan.apply_opencl(fp64_queue, dev, out, transform=form).wait()
+            assert _rel(out.get(fp64_queue), fac * refs) < tol
+    assert plan.device_bytes > plan.report.table_bytes
     assert plan.report.n_products < plan.report.n_pairs
     assert plan.report.multiplications < plan.report.pair_multiplications
 
@@ -170,6 +202,21 @@ def test_plan_picks_scatter_for_one_source_with_mirrored_targets() -> None:
     assert plan.report.n_products == 1
     src = rng.standard_normal((1, 16))
     assert _rel(plan.apply(src), _brute_force([pat], par, par, src, 8)) < 1e-14
+
+
+def test_plan_survives_pickle_and_deepcopy() -> None:
+    """The compiled calls are left out of the state and bound again."""
+    rng = np.random.default_rng(0)
+    par = np.arange(16) % 8
+    eight = np.arange(8)
+    pat = FoldPattern(
+        rng.standard_normal((16, 16)), np.zeros(8, int), eight, eight, np.ones(8)
+    )
+    plan = List1FoldPlan([pat], par, par, n_sbox=8, n_tbox=1, dtype=np.float64)
+    src = rng.standard_normal((8, 16))
+    ref = plan.apply(src)
+    for other in (pickle.loads(pickle.dumps(plan)), copy.deepcopy(plan)):
+        assert np.array_equal(other.apply(src), ref)
 
 
 def test_plan_rejects_wrong_shapes_and_dtypes() -> None:
@@ -263,17 +310,97 @@ def test_orbit_fold_matches_pairwise_apply(
     assert err < _TOL[dt.char], err
 
 
-def test_orbit_fold_refuses_fp16_tables(fp64_queue) -> None:
+def _dev_random(queue, rng, shape, dtype):
+    return cla.to_device(queue, _random(rng, shape, dtype))
+
+
+@pytest.mark.parametrize("transform", ["cpu", "gpu"])
+@pytest.mark.parametrize(
+    ("dim", "q", "knl", "kkw", "dtype", "extra"),
+    [
+        (2, 6, sk.LaplaceKernel(2), {}, np.float64, {}),
+        (3, 4, sk.LaplaceKernel(3), {}, np.float64, {}),
+        (3, 6, sk.LaplaceKernel(3), {}, np.float64, {"svd_tol": 1e-12}),
+        (3, 4, sk.LaplaceKernel(3), {}, np.float32, {}),
+        (3, 4, sk.HelmholtzKernel(3), {"k": 2.5}, np.complex128, {}),
+        (3, 4, sk.HelmholtzKernel(3), {"k": 2.5}, np.complex64, {}),
+    ],
+)
+def test_opencl_fold_matches_opencl_pairwise_apply(
+    fp64_queue, dim, q, knl, kkw, dtype, extra, transform
+) -> None:
+    """The OpenCL path folded and unfolded, for one and for three densities."""
     fix, plan = _orbit_fixture(
         fp64_queue,
-        dim=3,
-        q=4,
-        knl=sk.LaplaceKernel(3),
-        out_dtype=np.float32,
-        use_fp16_storage=True,
+        dim=dim,
+        q=q,
+        knl=knl,
+        kkw=kkw,
+        out_dtype=dtype,
+        is_complex_kernel=np.dtype(dtype).kind == "c",
+        **extra,
     )
-    with pytest.raises(List1FoldUnsupportedError, match="fp16"):
-        OrbitFold(fp64_queue, fix["orbit_tables"], plan, np.float32)
+    dt = np.dtype(dtype)
+    tables = fix["orbit_tables"]
+    n_src = tables.src_mode_parity_dev.shape[0]
+    n_box = int(np.max(fix["pair_sbox"])) + 1
+    n_t, n_row = fix["n_tboxes"], fix["n_tboxes"] + plan.pad_rows
+    rng = np.random.default_rng(1)
+    many = _dev_random(fp64_queue, rng, (n_box, 3, n_src), dt)
+    res = {}
+    for fold in (False, True):
+        out = cla.zeros(fp64_queue, (n_row, 3, fix["n_tgt"]), dt)
+        pde_kernels.run_orbit_resident_list1_batch(
+            fp64_queue,
+            many,
+            tables,
+            plan,
+            out,
+            transform=transform if fold else "cpu",
+            fold=fold,
+        ).wait()
+        res[fold] = out.get(fp64_queue)[:n_t]
+    assert _rel(res[True], res[False]) < _TOL[dt.char]
+    one = cla.to_device(fp64_queue, many.get(fp64_queue)[:, 1].copy())
+    out = cla.zeros(fp64_queue, (n_row, fix["n_tgt"]), dt)
+    pde_kernels.run_orbit_resident_list1(
+        fp64_queue, one, tables, plan, out, transform=transform, fold=True
+    ).wait()
+    assert _rel(out.get(fp64_queue)[:n_t], res[False][:, 1]) < _TOL[dt.char]
+
+
+def test_opencl_fold_waits_for_earlier_events(fp64_queue) -> None:
+    """On an out-of-order queue only the events order the stages."""
+    import pyopencl as cl
+
+    fix, plan = _orbit_fixture(
+        fp64_queue, dim=3, q=4, knl=sk.LaplaceKernel(3), out_dtype=np.float64
+    )
+    tables = fix["orbit_tables"]
+    n_src = tables.src_mode_parity_dev.shape[0]
+    n_box = int(np.max(fix["pair_sbox"])) + 1
+    loose = cl.CommandQueue(
+        fp64_queue.context,
+        properties=cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE,
+    )
+    x = np.random.default_rng(1).standard_normal((n_box, n_src))
+    given = cla.to_device(loose, x)
+    src = cla.to_device(loose, np.full_like(x, np.nan))
+    n_t = fix["n_tboxes"]
+    out = cla.zeros(loose, (n_t + plan.pad_rows, fix["n_tgt"]), np.float64)
+    # The first run compiles, so that the second one reaches the queue at once.
+    run_folded_orbit_list1(loose, given, tables, plan, out).wait()
+    gate = cl.UserEvent(loose.context)
+    timer = threading.Timer(
+        1.0, gate.set_status, (cl.command_execution_status.COMPLETE,)
+    )
+    timer.start()
+    late = cl.enqueue_copy(loose, src.base_data, given.base_data, wait_for=[gate])
+    run_folded_orbit_list1(loose, src, tables, plan, out, wait_for=[late]).wait()
+    ref = OrbitFold(fp64_queue, tables, plan, np.float64).apply(
+        x, np.empty(out.shape)
+    )
+    assert _rel(out.get(loose)[:n_t], ref[:n_t]) < _TOL["d"]
 
 
 # }}}
@@ -297,7 +424,18 @@ def _tree(queue, q: int, nlevels: int, n_refine: int):
     return pts, q_w.get(queue), tree, trav
 
 
-def _solver(queue, trav, q, table, *, kernel="laplace", param=0.0, tol=1e-6, **pde):
+def _solver(
+    queue,
+    trav,
+    q,
+    table,
+    *,
+    kernel="laplace",
+    param=0.0,
+    tol=1e-6,
+    backend="loopty-c",
+    **pde,
+):
     """Return an object whose near field is the PDE-conforming engine."""
     from volumential.fmm.exp_m2l import make_exp_m2l_solver
 
@@ -316,7 +454,7 @@ def _solver(queue, trav, q, table, *, kernel="laplace", param=0.0, tol=1e-6, **p
             table,
             q,
             kernel_extra_kwargs={"k": param},
-            pde_conforming=PDEConformingConfig(backend="loopty-c", **pde),
+            pde_conforming=PDEConformingConfig(backend=backend, **pde),
         )
     kw = {}
     if kernel == "yukawa":
@@ -327,7 +465,7 @@ def _solver(queue, trav, q, table, *, kernel="laplace", param=0.0, tol=1e-6, **p
         quad_order=q,
         near_field_table=table,
         tol=tol,
-        backend="loopty-c",
+        backend=backend,
         precision=precision,
         pde_conforming=dict(pde),
         **kw,
@@ -419,6 +557,92 @@ def test_engine_folded_matches_unfolded(
         assert _rel(out[fold], out[False]) < (2e-5 if precision == "fp32" else 1e-11)
 
 
+def _wrangler(queue, trav, q, table, **pde):
+    """Return a wrangler with its engine; it takes several densities at once."""
+    try:
+        from test_pde_conforming_3d_accuracy import _tree_indep
+    except ImportError:
+        from test.test_pde_conforming_3d_accuracy import _tree_indep
+    solver = FPNDSumpyExpansionWrangler(
+        _tree_indep(queue.context, sk.LaplaceKernel(3)),
+        queue,
+        trav,
+        np.float64,
+        lambda *_: 6,
+        table,
+        q,
+        pde_conforming=PDEConformingConfig(**pde),
+    )
+    assert solver._pde_conforming_active()
+    return solver, solver._pde_conforming_engine
+
+
+@pytest.mark.parametrize("backend", ["loopty-c", "opencl"])
+@pytest.mark.parametrize("n_refine", [0, 1])
+def test_several_densities_are_folded(
+    fp64_queue, shared_table_cache, monkeypatch, backend, n_refine
+) -> None:
+    """``True`` reaches the apply with several right-hand sides.
+
+    It used to build the tables of the folded path and then run the unfolded
+    batch. ``"auto"`` folds the batch in C and leaves it unfolded in OpenCL.
+    """
+    q = 4
+    pts, _w, _tree_obj, trav = _tree(fp64_queue, q, 3, n_refine)
+    table = shared_table_cache(3, "Laplace", q, queue=fp64_queue)
+    used: list[str] = []
+    for name in ("apply", "apply_opencl"):
+        orig = getattr(List1FoldPlan, name)
+
+        def counted(self, *args, _orig=orig, _name=name, **kwargs):
+            used.append(_name)
+            return _orig(self, *args, **kwargs)
+
+        monkeypatch.setattr(List1FoldPlan, name, counted)
+    f = np.random.default_rng(0).standard_normal((3, pts.shape[1]))
+    dev = cla.to_device(fp64_queue, f)
+    out = {}
+    folded = "apply" if backend == "loopty-c" else "apply_opencl"
+    for fold in (False, "auto", True):
+        solver, engine = _wrangler(
+            fp64_queue, trav, q, table, backend=backend, list1_fold=fold
+        )
+        used.clear()
+        pot = engine.eval_direct_batch(dev)[0][0].get(fp64_queue)
+        out[fold] = np.asarray(pot)
+        folds = fold is True or (fold == "auto" and backend == "loopty-c")
+        assert engine.uses_folded_list1 is folds
+        assert used == ([folded] if folds else [])
+        assert (engine.list1_fold_bytes > 0) is folds
+        one, _ = _near_field(fp64_queue, solver, f[1])
+        assert _rel(out[fold][1], one) < 1e-12
+    # Other engines have projected their tables again, with other rounding.
+    assert _rel(out[True], out[False]) < 1e-11
+    assert _rel(out["auto"], out[False]) < 1e-11
+
+
+def test_opencl_engine_folds_only_when_asked(fp64_queue, shared_table_cache) -> None:
+    """``"auto"`` keeps the unfolded OpenCL path; ``True`` gives the same field."""
+    q = 6
+    pts, _w, tree, trav = _tree(fp64_queue, q, 3, 1)
+    table = _tables(fp64_queue, shared_table_cache, q, "laplace", 0.0, tree)
+    f = np.sin(9.0 * pts[0]) * np.exp(pts[1]) + pts[2]
+    out = {}
+    for fold in (False, "auto", True):
+        solver = _solver(
+            fp64_queue, trav, q, table, backend="opencl", list1_fold=fold
+        )
+        out[fold], engine = _near_field(fp64_queue, solver, f)
+        assert engine.uses_folded_list1 is (fold is True)
+    fold_state = engine._target_states[0].orbit_plan._list1_fold
+    assert fold_state.device_bytes > 0
+    assert engine.list1_fold_bytes >= fold_state.device_bytes
+    engine.uses_folded_list1 = False
+    pairs, _ = _near_field(fp64_queue, solver, f)
+    assert _rel(out[True], pairs) < _TOL["d"]
+    assert _rel(out[True], out[False]) < 1e-11
+
+
 def test_engine_folded_reaches_exact_potential(
     fp64_queue, shared_table_cache
 ) -> None:
@@ -489,6 +713,23 @@ def test_apply_grid_folded_complex_density_and_fp32_input(mode) -> None:
         out = table.apply_grid(dens, list1_fold=True)
         assert out.dtype == ref.dtype
         assert _rel(out, ref) < 1e-13
+
+
+def test_factored_table_pickles_and_reports_after_a_folded_apply() -> None:
+    """The fold is left out of copies and has its own memory entry."""
+    table = build_list1_factored_table(List1FactoredConfig(4))
+    before = table.memory_report()
+    assert before.list1_fold_bytes == 0
+    f = np.random.default_rng(1).standard_normal((3, 3, 3, 64))
+    ref = table.apply_grid(f, list1_fold=True)
+    after = table.memory_report()
+    fold = next(iter(table._grid_folds.values()))
+    assert after.list1_fold_bytes == fold.nbytes > 0
+    assert after.factored_total_bytes == before.factored_total_bytes
+    for other in (pickle.loads(pickle.dumps(table)), copy.deepcopy(table)):
+        assert not other._grid_folds
+        assert np.array_equal(other.apply_grid(f, list1_fold=True), ref)
+    assert table._grid_folds
 
 
 def test_apply_grid_folded_exact_orbit_matches_dense_matrices() -> None:
@@ -579,14 +820,15 @@ def test_auto_leaves_very_small_grids_alone(q: int, n: int, folds: bool) -> None
 def test_true_raises_where_the_fold_is_not_available(
     fp64_queue, shared_table_cache, monkeypatch
 ) -> None:
-    with pytest.raises(List1FoldUnsupportedError, match="loopty-c"):
-        PDEConformingConfig(list1_fold=True)
+    with pytest.raises(List1FoldUnsupportedError, match="enabled=False"):
+        PDEConformingConfig(list1_fold=True, enabled=False)
     with pytest.raises(List1FoldUnsupportedError, match="orbit-resident"):
         PDEConformingConfig(
             list1_fold=True, backend="loopty-c", orbit_resident_tables=False
         )
     # "auto" accepts the same settings and does not fold.
-    PDEConformingConfig(list1_fold="auto")
+    PDEConformingConfig(list1_fold="auto", enabled=False)
+    PDEConformingConfig(list1_fold="auto", orbit_resident_tables=False)
 
     q = 4
     _pts, _w, _t, trav = _tree(fp64_queue, q, 2, 0)
