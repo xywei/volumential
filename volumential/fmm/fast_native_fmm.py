@@ -3871,11 +3871,21 @@ class FastNativeVolumeFMM:
         apply; their size is included.
         """
         if self.sog_table is not None:
-            work = 2 * self.n_dof * 8
-        else:
-            work = int(self._l1_x_buf.nbytes + self._l1_y_tmp.nbytes)
+            return self.near_field_manager.report(
+                self.near_field_choice, work_bytes=2 * self.n_dof * 8
+            )
         return self.near_field_manager.report(
-            self.near_field_choice, work_bytes=work
+            self.near_field_choice,
+            work_arrays=(
+                self._src_perm_i32,
+                self._src_refl_f64,
+                self._tgt_refl_f64,
+                self._node_perm_i32,
+                self._oct_node_idx_i32,
+                self._oct_par_signs_f64,
+                self._l1_x_buf,
+                self._l1_y_tmp,
+            ),
         )
 
     def grid_points(self) -> np.ndarray:

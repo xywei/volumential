@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import gc
 import itertools
-from typing import get_args
+import types
+from typing import Any, get_args
 
 import numpy as np
 import pytest
@@ -13,6 +15,7 @@ import pyopencl.array as cla
 import sumpy.kernel as sk
 
 from volumential._runtime.native_c_backend import native_c_available
+from volumential._runtime.precision import PrecisionPolicy
 from volumential.fmm import list1_fold as lf, near_field_manager as nfm
 from volumential.fmm.driver import drive_volume_fmm, make_volume_fmm_wrangler
 from volumential.fmm.fast_native_fmm import (
@@ -87,6 +90,7 @@ def test_registry_has_one_entry_per_method() -> None:
             "plain",
         ),
         ({"quad_order": 1}, "plain"),
+        ({"quad_order": 1, "solver": "wrangler", "execution": "c"}, "plain"),
     ],
 )
 def test_automatic_choice(kwargs, method) -> None:
@@ -121,6 +125,23 @@ def test_refusals_name_the_reason_and_what_works() -> None:
         select_near_field_method(quad_order=6, solver="uniform", near_field="plain")
     with pytest.raises(NearFieldUnsupportedError, match="helmholtz"):
         select_near_field_method("helmholtz", quad_order=6, solver="uniform")
+    # The PDE-conforming tables start at order 2.
+    lowest = select_near_field_method(quad_order=1, solver="wrangler")
+    assert lowest.supported_methods == ("plain",)
+    for method in ("pde", "folded_pde"):
+        with pytest.raises(NearFieldUnsupportedError, match="order 2 or more"):
+            select_near_field_method(
+                quad_order=1, solver="wrangler", near_field=method
+            )
+
+
+@needs_c
+@pytest.mark.parametrize("near_field", ["auto", *UNIFORM])
+def test_uniform_solver_has_no_opencl(near_field) -> None:
+    kw = {"quad_order": 6, "solver": "uniform", "near_field": near_field}
+    with pytest.raises(NearFieldUnsupportedError, match="execution='c'"):
+        select_near_field_method(execution="opencl", **kw)
+    assert select_near_field_method(execution="c", **kw).execution == "c"
 
 
 @pytest.mark.parametrize(
@@ -237,14 +258,19 @@ def test_manager_builds_only_what_is_asked_for(monkeypatch) -> None:
     assert built == ["pde_conforming", "sog"]
     # A tolerance has its own sum of Gaussians, a Yukawa box size its own table.
     NearFieldManager(4, box_extent=0.25, tol=1e-9).get("sog")
+    # Tolerances that agree to three digits are still different ones.
+    for tol in (1.001e-9, 9.999e-10):
+        near = NearFieldManager(4, box_extent=0.25, tol=tol).get("sog")
+        assert not near.from_cache and near.table.config.tol == tol
+    assert built[2:] == ["sog"] * 3
     for extent in (0.25, 0.5):
         NearFieldManager(4, kernel="yukawa", kappa=2.0, box_extent=extent).get("svd")
-    assert built[2:] == ["sog", "exact_orbit", "exact_orbit"]
+    assert built[5:] == ["exact_orbit", "exact_orbit"]
     NearFieldManager(4, box_extent=0.25, use_cache=False).get("pde")
-    assert built[-1] == "pde_conforming" and len(built) == 6
+    assert built[-1] == "pde_conforming" and len(built) == 8
     clear_fast_native_volume_table_cache()
     NearFieldManager(4, box_extent=0.25).get("pde")
-    assert len(built) == 7
+    assert len(built) == 9
     with pytest.raises(NearFieldUnsupportedError, match="plain"):
         man.get("plain")
 
@@ -397,10 +423,49 @@ def test_configuration_of_a_solver_can_be_changed(monkeypatch) -> None:
         FastNativeVolumeFMM(given, near_field="sog")
 
 
+def _array_bytes(*roots: Any) -> int:
+    """Bytes of all arrays reachable from *roots*, by the garbage collector.
+
+    This shares no code with the report and knows nothing about the classes.
+    """
+    seen: set[int] = set()
+    owners: dict[int, int] = {}
+    stack = list(roots)
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, (type, types.ModuleType)) or id(obj) in seen:
+            continue
+        # Compiled kernels are shared by everything in the process.
+        if type(obj).__name__ == "NativeCKernel":
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, np.ndarray):
+            while isinstance(obj.base, np.ndarray):
+                obj = obj.base
+            owners[id(obj)] = obj.nbytes
+        elif not (isinstance(obj, dict) and "__spec__" in obj):
+            stack.extend(gc.get_referents(obj))
+    return sum(owners.values())
+
+
+def _near_field_bytes(solver: FastNativeVolumeFMM) -> int:
+    """Bytes that *solver* really holds for the near field."""
+    if solver.sog_table is not None:
+        # The two arrays of an apply are gone by now.
+        return _array_bytes(solver.sog_table) + 16 * solver.n_dof
+    names = [
+        name
+        for name in vars(solver)
+        if name.startswith(("_src_", "_tgt_", "_node_", "_oct_", "_l1_"))
+    ]
+    assert len(names) == 8
+    return _array_bytes(solver.list1_table, [getattr(solver, n) for n in names])
+
+
 @needs_c
 @pytest.mark.parametrize("q", range(2, 13))
 def test_memory_estimates(q, monkeypatch) -> None:
-    """The estimates are upper bounds without any allowance, and not far off."""
+    """The report is the memory in use, and the estimate bounds it closely."""
     kernels = [("laplace", 0.0)] + [("yukawa", 5.0)] * (q in (5, 8))
     for (kernel, kappa), level, threads, method in itertools.product(
         kernels, (1, 2, 3, 4) if q in (4, 7) else (1, 2, 3), (1, 4), UNIFORM
@@ -429,6 +494,7 @@ def test_memory_estimates(q, monkeypatch) -> None:
         )
         case = f"{method}, {n**3} boxes, {threads} threads"
         used = rep.table_bytes + rep.work_bytes
+        assert used == _near_field_bytes(solver), case
         assert rep.table_bytes <= est.table_bytes, case
         assert used <= est.total_bytes, case
         assert est.total_bytes <= 1.6 * used + 1e5, case
@@ -449,6 +515,18 @@ def test_memory_limit_is_kept(q, level, limit, density, monkeypatch) -> None:
     solver.solve(np.ones((n, n, n, q**3)), include_far=False)
     rep = solver.near_field_report()
     assert rep.table_bytes + rep.work_bytes <= limit
+
+
+@needs_c
+def test_memory_limit_counts_the_whole_table() -> None:
+    """A table keeps no dense operator of its build next to its factors."""
+    clear_fast_native_volume_table_cache()
+    q, limit = 12, 23_000_000
+    solver = FastNativeVolumeFMM(
+        level=1, quad_order=q, near_field="pde", near_field_max_bytes=limit
+    )
+    solver.solve(np.ones((2, 2, 2, q**3)), include_far=False)
+    assert _near_field_bytes(solver) <= limit
 
 
 # }}}
@@ -559,6 +637,69 @@ def test_default_calls_never_raise_in_the_choice(small_problem) -> None:
         if method == "plain":
             # The plain tables have no fp16 form; the rest works in fp32.
             assert _rel(pot, ref) < 1e-5
+
+
+@pytest.mark.parametrize(
+    "given", ["auto", True, {}, {"precision": "fp64"}, "config"]
+)
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"precision_policy": PrecisionPolicy()},
+        {"precision_tol": 1e-4},
+        {"precision_tol": 1e-12},
+        {"precision": "fp64", "precision_policy": PrecisionPolicy()},
+        {"precision": "fp32"},
+    ],
+)
+def test_named_method_keeps_the_precision(small_problem, given, options) -> None:
+    """Naming a method changes neither the precision nor the number type."""
+    make, _ = small_problem
+    if given == "config":
+        given = PDEConformingConfig()
+
+    def state(wrangler):
+        conf = wrangler.pde_conforming
+        return (
+            wrangler.dtype,
+            conf.precision,
+            conf.precision_tol,
+            conf.precision_policy,
+        )
+
+    ref = state(make(pde_conforming=given, **options))
+    if given == "auto" and set(options) == {"precision_policy"}:
+        assert ref[:2] == (np.float32, "auto")
+    for method in ("pde", "folded_pde"):
+        named = make(pde_conforming=given, near_field=method, **options)
+        assert state(named) == ref
+        assert named.near_field_choice.method == method
+
+
+@pytest.mark.parametrize("allow_fallback", [True, False])
+def test_explicit_fold_never_falls_back(
+    small_problem, monkeypatch, allow_fallback
+) -> None:
+    """``list1_fold=True`` raises with either value of ``allow_fallback``."""
+    from volumential.fmm.pde_conforming import engine as eng
+
+    make, solve = small_problem
+    config = PDEConformingConfig(list1_fold=True, allow_fallback=allow_fallback)
+    error = (
+        lf.List1FoldUnsupportedError if allow_fallback else NearFieldUnsupportedError
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(eng, "_MAX_NODE_LEBESGUE", 1e-3)
+        with pytest.raises(error, match="Lebesgue"):
+            solve(make(pde_conforming=config))
+    monkeypatch.setattr(
+        eng.PDEConformingBoxcodeEngine,
+        "check_compatibility",
+        staticmethod(lambda _w: (False, "a test")),
+    )
+    with pytest.raises(error, match="a test"):
+        make(pde_conforming=config)
 
 
 @pytest.mark.parametrize("precision", [None, "fp16", "fp32"])

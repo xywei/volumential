@@ -191,26 +191,30 @@ Four threads, with `OMP_WAIT_POLICY=passive`:
   `"pde"`, 55 ms with `"folded_svd"`, 125 ms with `"svd"` and 91 ms with `"sog"`.
 - Run times on this machine vary by about 20 % between repeats.
 
-Memory after a solve with one thread, 512 boxes, tables plus copies and folded
-work arrays:
+Memory after a solve with one thread, 512 boxes, tables plus copies and work
+arrays:
 
-| Order | `folded_pde` | `folded_svd` | tables of `sog` |
-| --- | --- | --- | --- |
-| 4 | 0.1 + 5.3 MB | 0.2 + 6.4 MB | 0.01 MB |
-| 8 | 4.1 + 26 MB | 5.4 + 38 MB | 0.02 MB |
-| 12 | 19 + 65 MB | 29 + 119 MB | 0.04 MB |
+| Order | `folded_pde` | `pde` | `folded_svd` | `svd` | `sog`, 1e-9 |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 0.1 + 5.5 MB | 0.1 + 0.5 MB | 0.2 + 6.8 MB | 0.2 + 0.5 MB | 0.01 + 0.5 MB |
+| 8 | 4.2 + 26 MB | 4.2 + 3.0 MB | 5.7 + 41 MB | 5.7 + 3.9 MB | 0.03 + 4.2 MB |
+| 12 | 19 + 65 MB | 19 + 7.1 MB | 30 + 126 MB | 30 + 12 MB | 0.06 + 14 MB |
 
-The sum of Gaussians also uses two arrays of the size of the density during an
+These numbers count every array that is held, each once. The work arrays of the
+sum of Gaussians are two arrays of the size of the density and live only during an
 apply. The builds took from less than 0.1 s to 5 s for the compressed tables, growing
 with the order, and less than 0.1 s for the sum of Gaussians.
 
 `near_field_max_bytes` is held against an estimate that is made before the build.
-{func}`~volumential.fmm.near_field_selection.estimate_near_field_memory` counts the
-arrays that the solver keeps and adds a margin. At orders 2 to 12, on 8 to 4096
+{func}`~volumential.fmm.near_field_selection.estimate_near_field_memory` counts all
+arrays that the table and the solver keep for the near field and adds a margin. At orders 2 to 12, on 8 to 4096
 boxes, with 1 and 4 threads, the memory in the report was never above it. The
 estimate was at most 1.3 times that memory where more than 1 MB was in use.
 The limit does not cover arrays that live only during the build or a solve,
-except the two of the sum of Gaussians. Solvers of different grid sizes that share
+except the two of the sum of Gaussians. At order 12 the build of a `"pde"` table
+reached 440 MB. It also leaves dense operators in caches of the process, for
+later builds: 8 MB at order 8 and 79 MB at order 12 for `"pde"`, 4 and 48 MB for
+`"svd"`. The report does not count these. Solvers of different grid sizes that share
 a table each add their own folded copies, and the report counts all of them.
 
 (near-field-density)=

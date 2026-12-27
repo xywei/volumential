@@ -135,6 +135,8 @@ class NearFieldCapability:
 
     :arg solver: ``"uniform"`` or ``"wrangler"``.
     :arg note: Limits that depend on more than these fields.
+    :arg executions: Compiled C, OpenCL or both.
+    :arg min_quad_order: The smallest quadrature order.
     """
 
     solver: NearFieldSolver
@@ -144,6 +146,8 @@ class NearFieldCapability:
     targets: tuple[ExecutionTarget, ...]
     dtypes: tuple[NearFieldDtype, ...]
     note: str = ""
+    executions: tuple[NearFieldExecution, ...] = ("c", "opencl")
+    min_quad_order: int = 1
 
 
 @dataclass(frozen=True)
@@ -255,6 +259,8 @@ def _uniform(**kwargs: Any) -> NearFieldCapability:
         adaptive=False,
         targets=("cpu",),
         dtypes=("fp64",),
+        executions=("c",),
+        min_quad_order=2,
         **kwargs,
     )
 
@@ -281,6 +287,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
                 targets=("cpu", "gpu"),
                 dtypes=("fp64", "fp32", "complex128", "complex64"),
                 note="not timed on a GPU; needs orbit-resident tables",
+                min_quad_order=2,
             ),
         ),
     ),
@@ -301,6 +308,7 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
                 adaptive=True,
                 targets=("cpu", "gpu"),
                 dtypes=("fp64", "fp32", "fp16", "complex128", "complex64"),
+                min_quad_order=2,
             ),
         ),
     ),
@@ -425,12 +433,14 @@ def estimate_near_field_memory(
 ) -> NearFieldEstimate:
     """Estimate the memory of *method* in the uniform 3D solver.
 
-    This counts the arrays that the solver keeps for a real kernel, from the
-    sizes of the modes and of the grid, and adds a margin. The estimate is an
-    upper bound for what ``solver.near_field_report()`` gives after a solve, as
-    long as solvers of other grid sizes do not share the table. The result of a
-    solve and other arrays that live only during it are not counted, except the
-    two arrays of the sum of Gaussians.
+    This counts all arrays that the table and the solver keep for the near field
+    of a real kernel, from the sizes of the modes and of the grid, and adds a
+    margin. The estimate is an upper bound for what
+    ``solver.near_field_report()`` counts after a solve, as long as solvers of
+    other grid sizes do not share the table. The result of a solve and other
+    arrays that live only during it are not counted, except the two arrays of
+    the sum of Gaussians. Arrays that live only during the build and the
+    process-wide caches of the build are not counted either.
 
     :raises ValueError: for ``"plain"``, which the uniform solver does not have.
     """
@@ -453,20 +463,26 @@ def estimate_near_field_memory(
     m_src = sum(active)
     n_oct = ((q + 1) // 2) ** 3
     table = 2 * q * q + sum(a * m for a, m in zip(active, muted, strict=True))
+    # Index and sign arrays of the apply, in bytes.
+    small = 8 * (17 * m_src + 11 * n_q)
     if method in ("pde", "folded_pde"):
         par = _solid_harmonic_axis_parities_3d(_default_harm_deg_3d(q))
         targets = [min(par.count(k), nodes[k]) for k in range(8)]
         m_tgt = sum(targets)
         table += 3 * m_src * m_tgt + n_oct * (m_tgt + n_q)
         table += sum(a * t + 5 * t * t for a, t in zip(active, targets, strict=True))
+        small += 8 * 10 * m_tgt
     else:
         targets = nodes
         m_tgt = n_q
         half = (q + 1) // 2
         table += _low_rank_sum(q, m_src) * (m_src + n_q)
         table += half * (half + 1) * (half + 2) // 6 * n_q
+        # The 48 symmetries of the box and the 26 neighbours permute the nodes.
+        small += 8 * (48 + 1 + 26) * n_q
     if method in ("pde", "svd"):
         work = 8 * n_boxes * (m_src + m_tgt)
+        work += 4 * 26 * n_q if method == "svd" else 0
     else:
         from volumential.fmm.list1_fold import fold_plan_bytes
 
@@ -479,9 +495,11 @@ def estimate_near_field_memory(
             work += 8 * n_boxes * n_q + fold_plan_bytes(
                 nodes, targets, [0], n_boxes=n_boxes, n_threads=n_threads
             )
+            work += 8 * (8 * n_oct + 2 * n_q) + 4 * 26 * n_q
         work += work // 20
     return NearFieldEstimate(
-        table_bytes=int(1.02 * 8 * table) + 4096, work_bytes=int(work) + 4096
+        table_bytes=int(1.02 * (8 * table + small)) + 4096,
+        work_bytes=int(work) + 4096,
     )
 
 
@@ -499,6 +517,8 @@ def _unsupported_reason(
     dim: int,
     adaptive: bool,
     target: ExecutionTarget,
+    execution: NearFieldExecution,
+    quad_order: int,
     dtype: NearFieldDtype,
     density: DensityKind,
 ) -> str | None:
@@ -516,6 +536,11 @@ def _unsupported_reason(
         return f"it does not support the kernel family {family!r}"
     if target not in cap.targets:
         return f"it does not run on a {target.upper()} in this solver"
+    if execution not in cap.executions:
+        names = " or ".join(repr(name) for name in cap.executions)
+        return f"this solver needs execution={names}, and {execution!r} was given"
+    if quad_order < cap.min_quad_order:
+        return f"it needs quadrature order {cap.min_quad_order} or more"
     if dtype not in cap.dtypes:
         return f"it does not support {dtype}"
     if density == "any" and spec.needs_resolved_density:
@@ -617,6 +642,7 @@ def select_near_field_method(
     :arg adaptive: Whether the tree is adaptive.
     :arg target: ``"cpu"`` or ``"gpu"``.
     :arg execution: ``"c"`` or ``"opencl"``; the default is compiled C on a CPU.
+        The uniform solver has compiled C only.
         The wranglers use OpenCL on a CPU too, unless ``backend="loopty-c"`` is
         in their PDE-conforming configuration.
     :arg density: ``"resolved"``, or ``"any"`` if nothing is known about the
@@ -694,6 +720,8 @@ def select_near_field_method(
             dim=dim,
             adaptive=adaptive,
             target=where,
+            execution=execution,
+            quad_order=q,
             dtype=dtype,
             density=density,
         )

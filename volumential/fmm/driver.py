@@ -1205,10 +1205,14 @@ def _resolve_wrangler_near_field(
         opt is not None for opt in (precision, precision_tol, precision_policy)
     )
     if config is not None:
+        # The rules of the caller, which merges these options.
         if precision is None:
             precision = config.precision
-            if (is_default and has_precision) or (
-                precision_tol is not None and precision == "fp64"
+            if isinstance(pde_conforming, PDEConformingConfig):
+                if precision_tol is not None and precision == "fp64":
+                    precision = "auto"
+            elif has_precision and not (
+                isinstance(pde_conforming, Mapping) and "precision" in pde_conforming
             ):
                 precision = "auto"
         if precision_tol is None:
@@ -1289,8 +1293,13 @@ def _resolve_wrangler_near_field(
             "it needs orbit-resident tables, and orbit_resident_tables=False was given",
             [name for name in choice.supported_methods if name != "folded_pde"],
         )
-    assert isinstance(config, PDEConformingConfig)
-    return replace(config, list1_fold=folded, allow_fallback=False), choice
+    if isinstance(pde_conforming, PDEConformingConfig):
+        config = replace(pde_conforming, list1_fold=folded, allow_fallback=False)
+        return config, choice
+    # A mapping leaves the precision open, so that the caller merges the precision
+    # options as it does without a named method.
+    options = dict(pde_conforming) if isinstance(pde_conforming, Mapping) else {}
+    return {**options, "list1_fold": folded, "allow_fallback": False}, choice
 
 
 def make_volume_fmm_wrangler(

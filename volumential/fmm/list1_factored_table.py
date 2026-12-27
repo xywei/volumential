@@ -67,6 +67,7 @@ import numpy as np
 from numpy.polynomial.chebyshev import chebvander
 from numpy.polynomial.legendre import leggauss
 
+from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.list1_fold import (
     List1Fold,
     folds_uniform_grid,
@@ -586,6 +587,8 @@ class MemoryReport:
     """Memory footprint and compression breakdown of a :class:`List1FactoredTable`.
 
     All byte counts are exact NumPy array storage sizes in the table's dtype.
+    They count matrices only. The index and sign arrays of the apply are not
+    included; :meth:`.NearFieldManager.memory_bytes` counts every array.
     """
 
     quad_order: int
@@ -850,20 +853,15 @@ class List1FactoredTable:
         self.n_q = self.quad_order**3
         self.v_cheb_1d = v_cheb_1d
         self.c_gl_to_cheb_1d = c_gl_to_cheb_1d
-        self.p_act = p_act
-        self.r_act = r_act
-        self.p_mut = p_mut
         self.act_col_indices = act_col_indices
         self.n_src_active = int(r_act.shape[1])
         self.n_muted_removed = int(p_mut.shape[0])
         self.src_par = src_par
         self.src_perm_gather = src_perm_gather
         self.orbit_factors = orbit_factors
-        self.bd_target = bd_target
         self._u_oct_by_par = u_oct_by_par
         self._oct_node_idx = oct_node_idx
         self._oct_par_signs = oct_par_signs
-        self._s_raw_self = s_raw_self
         self._self_residual_core = self_residual_core
         self._self_weyl = self_weyl
         self._grid_folds: dict[Any, Any] = {}
@@ -876,6 +874,10 @@ class List1FactoredTable:
             if bd_target is not None
             else np.zeros(0, dtype=np.int32)
         )
+
+        # The dense operators that this constructor gets are not kept. Their
+        # parity blocks below hold the same numbers, and the methods that need a
+        # dense form (reconstruct_*, u_pde, p_pde) rebuild it from them.
 
         # Precompute sparse parity-blocked muted-column mixing for fast O(q^4) encode
         all_modes = select_chebyshev_mode_indices(3, self.quad_order, "max")
@@ -934,17 +936,14 @@ class List1FactoredTable:
                 np.flatnonzero(self.tgt_par == p).astype(np.int32) for p in range(8)
             )
             # Precompute parity-blocked S_3 permutation actions A_pi (8x smaller!)
-            self._a_perm_mats = tuple(
-                None if m is None else np.ascontiguousarray(m, dtype=self.dtype)
-                for m in bd_target.A_Q_by_perm
-            )
             perm_blocks: list[
                 tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] | None
             ] = []
-            for p_idx, mat in enumerate(self._a_perm_mats):
-                if mat is None:
+            for p_idx, a_perm in enumerate(bd_target.A_Q_by_perm):
+                if a_perm is None:
                     perm_blocks.append(None)
                     continue
+                mat = np.asarray(a_perm, dtype=self.dtype)
                 pi = bd_target.perm_list[p_idx]
                 blocks_pi: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
                 for p_in in range(8):
@@ -969,7 +968,6 @@ class List1FactoredTable:
         else:
             self._tgt_refl_signs = np.zeros((8, 0), dtype=np.float64)
             self._tgt_par_indices = ()
-            self._a_perm_mats = ()
             self._a_perm_blocks = ()
 
         # Precompute B_3 lookup for all 26 non-self offsets grouped by orbit
@@ -1245,12 +1243,37 @@ class List1FactoredTable:
     @property
     def u_pde(self) -> np.ndarray | None:
         """Shared :math:`L^2(w)`-orthonormal PDE target basis ``(q^3, M_tgt)``."""
-        return None if self.bd_target is None else self.bd_target.Q_H
+        if self._u_oct_by_par is None:
+            return None
+        return self._unfold_octant_blocks(self._u_oct_by_par, self._tgt_par_indices)
 
     @property
     def p_pde(self) -> np.ndarray | None:
         """Shared :math:`L^2(w)`-orthogonal PDE projector ``(M_tgt, q^3)``."""
-        return None if self.bd_target is None else self.bd_target.P_Q
+        u_pde = self.u_pde
+        if u_pde is None:
+            return None
+        w3 = _unit_box_gl_grid_3d(self.quad_order)[2]
+        return np.ascontiguousarray(u_pde.conj().T * w3[None, :])
+
+    @property
+    def p_act(self) -> np.ndarray:
+        """Oblique projector ``(M_src, q^3)`` of Chebyshev on active modes."""
+        out = np.zeros((self.n_src_active, self.n_q), dtype=np.float64)
+        out[np.arange(self.n_src_active), self.act_col_indices] = 1.0
+        for a_rows, m_cols, blk in self._p_act_mut_blocks:
+            out[np.ix_(a_rows, m_cols)] = blk
+        return out
+
+    def _unfold_octant_blocks(
+        self, blocks: Sequence[np.ndarray], columns: Sequence[np.ndarray]
+    ) -> np.ndarray:
+        """Return the dense nodal matrix of 8 parity blocks on the octant."""
+        out = np.zeros((self.n_q, sum(c.size for c in columns)), dtype=self.dtype)
+        for p, (blk, cols) in enumerate(zip(blocks, columns, strict=True)):
+            signs = self._oct_par_signs[:, p : p + 1]
+            out[:, cols] = signs * blk[self._oct_node_idx, :]
+        return out
 
     def encode_source_boxes(
         self, f_boxes: np.ndarray
@@ -1377,7 +1400,8 @@ class List1FactoredTable:
         # Reconstruct nodal canonical matrix first or via modal B_3 transform!
         # Using modal B_3 transform directly tests the exact B_3 equivariant path:
         if self.config.factoring_mode == "pde_conforming":
-            assert self.bd_target is not None
+            u_pde = self.u_pde
+            assert u_pde is not None
             # Modal core for delta: (A_pi D_r) @ core_c @ S_g
             # Source S_g maps c_act -> c_act[gather[pi]] * signs[r]
             g_idx = self.src_perm_gather[perm_idx]
@@ -1385,14 +1409,12 @@ class List1FactoredTable:
             # (core_c @ S_g)[:, j] = sum_m core_c[:, m] s_sgn[m] delta_{g_idx[m], j}
             inv_g = np.argsort(g_idx)
             core_d = core_c[:, inv_g] * s_sgn[None, inv_g]
-            if refl_mask != 0:
-                core_d = self._tgt_refl_signs[refl_mask][:, None] * core_d
-            a_p = self._a_perm_mats[perm_idx]
-            if a_p is not None:
-                core_d = a_p @ core_d
+            core_d = self._transform_tgt_modes_for_b3(
+                core_d.T, perm_idx, refl_mask
+            ).T
             # Lift to nodal: Q_H @ core_d @ P_act @ C_3
             t_cheb = np.ascontiguousarray(
-                (self.bd_target.Q_H @ core_d) @ self.p_act, dtype=self.dtype
+                (u_pde @ core_d) @ self.p_act, dtype=self.dtype
             )
             # Apply C_3^T on the right via separable 3D contraction on rows!
             return _apply_separable_3d(t_cheb, self.c_gl_to_cheb_1d.T)
@@ -1412,13 +1434,17 @@ class List1FactoredTable:
         if self.config.factoring_mode == "exact_orbit":
             assert self._self_weyl is not None
             return self._self_weyl.reconstruct_dense()
+        u_pde = self.u_pde
         assert (
-            self.bd_target is not None
+            u_pde is not None
             and self._self_residual_core is not None
-            and self._s_raw_self is not None
+            and self._s_raw_oct_by_par is not None
         )
         res_dense = self._self_residual_core.materialize_dense()
-        t_cheb = self._s_raw_self + (self.bd_target.Q_H @ res_dense) @ self.p_act
+        s_raw = self._unfold_octant_blocks(
+            self._s_raw_oct_by_par, self._cheb_par_indices
+        )
+        t_cheb = s_raw + (u_pde @ res_dense) @ self.p_act
         return _apply_separable_3d(
             np.ascontiguousarray(t_cheb, dtype=self.dtype), self.c_gl_to_cheb_1d.T
         )
@@ -1716,7 +1742,7 @@ class List1FactoredTable:
             assert (
                 self._self_residual_core is not None
                 and self._u_oct_by_par is not None
-                and self._s_raw_self is not None
+                and self._s_raw_oct_by_par is not None
             )
             self_bytes = self._self_residual_core.nbytes
             # Shared box-level operators: 1D Cheb mats, octant-folded U_pde,
@@ -1725,11 +1751,7 @@ class List1FactoredTable:
             shared_bytes = (
                 int(self.v_cheb_1d.nbytes + self.c_gl_to_cheb_1d.nbytes)
                 + sum(int(u.nbytes) for u in self._u_oct_by_par)
-                + (
-                    sum(int(s.nbytes) for s in self._s_raw_oct_by_par)
-                    if self._s_raw_oct_by_par is not None
-                    else 0
-                )
+                + sum(int(s.nbytes) for s in self._s_raw_oct_by_par)
                 + sum(
                     int(blk.nbytes)
                     for blocks in self._a_perm_blocks
@@ -1765,7 +1787,7 @@ class List1FactoredTable:
             factored_total_bytes=total_bytes,
             neighbor_compression_ratio=dense_26 / max(cores_bytes, 1),
             total_compression_ratio=dense_27 / max(total_bytes, 1),
-            list1_fold_bytes=sum(f.nbytes for f in self._grid_folds.values()),
+            list1_fold_bytes=retained_bytes(self._grid_folds),
         )
 
 
