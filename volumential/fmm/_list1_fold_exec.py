@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from volumential._runtime.native_c_backend import (
+    NativeCKernel,
     NativeCUnavailableError,
     native_c_available,
     zero_array_native_c,
@@ -30,8 +32,13 @@ if TYPE_CHECKING:
     from volumential.fmm.list1_fold import FoldStep, List1FoldPlan
 
 
-#: Bytes of row data one thread works on at a time (about one L2 cache).
-_CHUNK_BYTES: int = 768 * 1024
+#: Bytes of row data one thread works on at a time. Measured: smaller chunks lose
+#: more to the extra calls than they gain from the cache.
+_CHUNK_BYTES: int = 2 * 1024 * 1024
+
+#: Up to this many bytes per right-hand side, the modes are copied to arrays of
+#: the runner. The copy is cheaper than the argument checks of an unbound call.
+_COPY_BYTES: int = 2 * 1024 * 1024
 
 #: Bytes of row data in one OpenCL launch.
 _DEVICE_BATCH_BYTES: int = 128 * 1024 * 1024
@@ -196,10 +203,10 @@ def _batch_calls(
 class NativeCRunner:
     """The compiled calls of a plan on host arrays.
 
-    Each batch has about one L2 cache of row data per thread. The stages split
-    their rows among the threads in the same way, so a thread finds the rows it
-    wrote in its own cache. All calls are bound once: an unbound call checks its
-    arguments again, which costs more than the products of a small tree.
+    Each batch has a few MB of row data per thread. The stages split their rows
+    among the threads in the same way, so a thread finds the rows it wrote in its
+    own cache. The calls are bound once: an unbound call checks its arguments
+    again, which costs more than the products of a small tree.
     """
 
     device_bytes = 0
@@ -228,7 +235,7 @@ class NativeCRunner:
         ]
         self._u = aligned_empty((plan.n_tbox, plan.n_panel, plan.width), real)
         x, y = aligned_empty((n_x,), real), aligned_empty((n_y,), real)
-        self.host_bytes = sum(a.nbytes for a in (*self._src, self._u, x, y))
+        held = [*self._src, self._u, x, y]
         self._calls = []
         for step, first, last in batches:
             work = {"x": x, "y": y, "u": self._u.ravel()}
@@ -239,26 +246,57 @@ class NativeCRunner:
                 kern = native_c_fold_kernel(kind, real.str, tile, sizes)
                 self._calls.append(kern.bind(**_with_work(args, work)))
 
+        self._arrange = native_c_fold_kernel("arrange", real.str, tile)
+        self._finish = native_c_fold_kernel("finish", real.str, tile)
+        #: One right-hand side on its way in and out, and the bound calls on it.
+        self._edge: tuple[np.ndarray, np.ndarray, list[Any]] | None = None
+        n_in, n_out = plan.parts * plan.n_src, plan.parts * plan.n_tgt
+        n_box = max(plan.n_sbox * n_in, plan.n_tbox * n_out)
+        if 0 < n_box * real.itemsize <= _COPY_BYTES and plan.steps:
+            a = aligned_empty((plan.n_sbox, 1, n_in), real)
+            b = aligned_empty((plan.n_tbox, 1, n_out), real)
+            ends = [k.bind(**kw) for k, kw in self._end_calls(a, b, 0)]
+            self._edge = a, b, ends
+            held += [a, b]
+        self.host_bytes = sum(arr.nbytes for arr in held)
+
+    def _end_calls(
+        self, src: np.ndarray, out: np.ndarray, rhs: int
+    ) -> list[tuple[NativeCKernel, dict[str, Any]]]:
+        """Return the calls that sort the source modes, then the last call."""
+        plan = self.plan
+        calls: list[tuple[NativeCKernel, dict[str, Any]]] = [
+            (self._arrange, {"src": src, "rhs": rhs, "idx": lay.idx, "out": buf})
+            for lay, buf in zip(plan.layouts, self._src, strict=True)
+        ]
+        last = {
+            "n_tb_f": plan.n_tbox,
+            "u": self._u.reshape(plan.n_tbox, plan.n_panel * plan.width),
+            "idx": plan.tgt_position,
+            "rhs": rhs,
+            "out": out,
+        }
+        return [*calls, (self._finish, last)]
+
     def run(self, src: np.ndarray, out: np.ndarray) -> None:
         """Apply to real views of the modes, axes (box, right-hand side, mode)."""
-        real = self.plan.real_dtype.str
-        arrange = native_c_fold_kernel("arrange", real, self._tile)
-        finish = native_c_fold_kernel("finish", real, self._tile)
-        u_flat = self._u.reshape(self.plan.n_tbox, -1)
+        if not self.plan.steps:
+            out[...] = 0
+            return
         for rhs in range(src.shape[1]):
-            for lay, buf in zip(self.plan.layouts, self._src, strict=True):
-                arrange(src=src, rhs=rhs, idx=lay.idx, out=buf)
+            if self._edge is None:
+                ends = [partial(k, **kw) for k, kw in self._end_calls(src, out, rhs)]
+            else:
+                np.copyto(self._edge[0][:, 0], src[:, rhs])
+                ends = self._edge[2]
+            for call in ends[:-1]:
+                call()
             zero_array_native_c(self._u)
             for call in self._calls:
                 call()
-            if u_flat.size and out.size:
-                finish(
-                    n_tb_f=self.plan.n_tbox,
-                    u=u_flat,
-                    idx=self.plan.tgt_position,
-                    rhs=rhs,
-                    out=out,
-                )
+            ends[-1]()
+            if self._edge is not None:
+                np.copyto(out[:, rhs], self._edge[1][:, 0])
 
 
 class OpenCLRunner:
