@@ -30,6 +30,7 @@ def _run_isolated_python(script: str, label: str) -> None:
     pkg_parent = str(Path(volumential.__file__).resolve().parent.parent)
     preamble = f"import sys; sys.path.insert(0, {pkg_parent!r})\n"
     env = os.environ.copy()
+    env.pop("PYTHONOPTIMIZE", None)
     env.setdefault("OMP_NUM_THREADS", "4")
     res = subprocess.run(
         [sys.executable, "-c", preamble + script],
