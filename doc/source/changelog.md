@@ -11,6 +11,20 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: List 3 and List 4 by symmetry class ({mod}`volumential.fmm.unequal_lists`). On
+  adaptive trees the engines {mod}`volumential.fmm.exp_m2l` and
+  {mod}`volumential.fmm.taylor_m2l` kept one dense matrix for each relative position
+  of a large leaf and a small box, 152 per list in 3D. With compiled C they now keep
+  one per symmetry class, 12 for spherical harmonics, and multiply all pairs of a
+  class together. Results agree with the stored matrices to rounding. On a tree
+  with 1114 leaves and orders 4 to 12 the two lists are 5 to 7 times faster with
+  AVX2 and 4 threads than before, and their matrices take 24 times less memory.
+  Small trees gain little. The new option `unequal_lists` takes `"auto"`,
+  `"symmetric"` or `"stored"`, and `unequal_lists_report()` gives route and memory.
+  OpenCL keeps the stored matrices by default, since the new route is not timed on
+  a GPU yet. The stored route stays for one release and is faster than before in
+  compiled C ({ref}`unequal-lists`).
+
 : [#442](https://github.com/xywei/volumential/pull/442): the PDE-conforming
   engine ({mod}`volumential.fmm.pde_conforming`) takes the polynomial particular
   solution of the whole density, not of its active part alone. For smooth

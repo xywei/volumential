@@ -14,6 +14,7 @@ pde-conforming-fmm
 orbit-canonicalization
 windowed-channels
 identity-tables
+unequal-lists
 ```
 
 - {doc}`loopty-kernels` — the 6-layer acyclic architecture, how to read
@@ -33,6 +34,8 @@ identity-tables
   Legendre basis: an edge closed form, face and volume recurrences, slab and
   tensor Gauss routes for far targets, and strict refusal where no route is
   admissible.
+- {doc}`unequal-lists`: List 3 and List 4 of an adaptive tree with one matrix per
+  symmetry class of box positions and one matrix product per class.
 
 Everything on these pages is implemented and tested in the repository; nothing
 here is a plan, except a section titled "Scope of this release", which names

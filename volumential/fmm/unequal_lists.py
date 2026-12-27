@@ -289,9 +289,8 @@ class UnequalPart:
     n_tgt: int
     n_in: int
     n_out: int
-    #: The permutations and signs of :func:`~._unequal_lists_kernels.\
-    #: unequal_pair_sources` and :func:`~._unequal_lists_kernels.\
-    #: unequal_pair_targets`.
+    #: Permutation of the inputs for each symmetry. This and the next three arrays
+    #: are the arguments of the kernels that pack sources and add to targets.
     in_idx: np.ndarray
     in_sgn: np.ndarray
     out_idx: np.ndarray
