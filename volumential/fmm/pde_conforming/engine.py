@@ -59,7 +59,7 @@ from volumential.fmm.pde_conforming.basis import (
     _OctantButterflyMeta,
     _ParitySparseMatrixDev,
     _build_1d_gl_to_cheb,
-    _build_equilibrated_projector,
+    _build_equilibrated_projector_with_orthonormal,
     _build_octant_butterfly_meta,
     _build_particular_solver_derivatives,
     _default_harm_deg,
@@ -273,6 +273,32 @@ def _zero_svd_result(n_rows: int, work_dt: Any) -> tuple[np.ndarray, np.ndarray,
     )
 
 
+def _coerce_real_if_real_dtype(
+    mat: np.ndarray,
+    target_dtype: np.dtype[Any],
+    *,
+    label: str = "matrix",
+) -> np.ndarray:
+    """Drop zero/roundoff imaginary part when *target_dtype* is real, else validate.
+
+    Prevents complex Gaussian probes in randomized SVD from injecting arbitrary
+    complex phases into factors that are later cast separately to a real dtype,
+    and eliminates spurious ``ComplexWarning`` casts on real 3D Yukawa tables.
+    """
+    if np.dtype(target_dtype).kind == "c" or not np.iscomplexobj(mat):
+        return mat
+    if mat.size == 0:
+        return np.ascontiguousarray(np.real(mat), dtype=np.float64)
+    max_im = float(np.max(np.abs(np.imag(mat))))
+    scale = max(float(np.max(np.abs(np.real(mat)))), 1.0)
+    if max_im > 1e-12 * scale:
+        raise ValueError(
+            f"{label} has non-negligible imaginary part ({max_im:.2e}, "
+            f"scale {scale:.2e}) for real dtype {target_dtype}"
+        )
+    return np.ascontiguousarray(np.real(mat), dtype=np.float64)
+
+
 def _factorize_orbit_low_rank(
     Mc: np.ndarray,
     sw_tbl: np.ndarray | None = None,
@@ -297,6 +323,9 @@ def _factorize_orbit_low_rank(
     r_max = int(math.ceil(float(svd_rank_ratio) * float(int(n_src) * int(n_tgt_H)) / denom)) - 1
     if r_max <= 0:
         return None
+
+    if np.iscomplexobj(Mc) and float(np.max(np.abs(np.imag(Mc)))) == 0.0:
+        Mc = np.ascontiguousarray(np.real(Mc), dtype=np.float64)
 
     n_rows, n_cols = int(Mc.shape[0]), int(Mc.shape[1])
     work_dt = np.complex128 if np.iscomplexobj(Mc) else np.float64
@@ -439,7 +468,11 @@ def _project_orbit_cases(
 
     try:
         for (tlev, oid), orbit_items in keys_by_orbit.items():
-            Mc: np.ndarray | None = unpack_orbit_matrix(tlev, oid)
+            Mc: np.ndarray | None = _coerce_real_if_real_dtype(
+                unpack_orbit_matrix(tlev, oid),
+                out_dtype,
+                label=f"near-field orbit matrix (tlev={tlev}, oid={oid})",
+            )
             dense_items = orbit_items
             is_self_orbit = any(cid in self_cids for _, _, cid in orbit_items)
             if (
@@ -573,7 +606,11 @@ def _project_orbit_cases(
                         ):
                             gemm_params, gpu_enabled = None, False
                             if Mc is None:
-                                Mc = unpack_orbit_matrix(tlev, oid)
+                                Mc = _coerce_real_if_real_dtype(
+                                    unpack_orbit_matrix(tlev, oid),
+                                    out_dtype,
+                                    label=f"near-field orbit matrix (tlev={tlev}, oid={oid})",
+                                )
                         else:
                             raise
 
@@ -615,6 +652,19 @@ def _nearfield_payload_for_kernel(
     """Return ``(payload, eval_dtype)`` from *wrangler*'s near-field cache."""
     tbl0 = tables[0]
     eval_dtype = _list1_eval_dtype(wrangler.dtype, out_knl)
+    # Sumpy's 3D YukawaKernel inherits is_complex_valued=True from
+    # HelmholtzKernel even though real-parameter 3D Yukawa tables are real.
+    base_knl = out_knl.get_base_kernel()
+    kkw = getattr(wrangler, "kernel_extra_kwargs", None) or {}
+    if (
+        np.dtype(eval_dtype).kind == "c"
+        and np.dtype(wrangler.dtype).kind != "c"
+        and type(base_knl).__name__ == "YukawaKernel"
+        and int(base_knl.dim) == 3
+        and not any(isinstance(v, complex) and v.imag != 0.0 for v in kkw.values())
+        and all(not np.iscomplexobj(t.data) for t in tables)
+    ):
+        eval_dtype = np.dtype(wrangler.dtype)
     sym_dir = _extract_symmetry_source_direction(out_knl, wrangler.source_extra_kwargs, queue)
     for tbl in tables:
         tbl.symmetry_source_direction = sym_dir
@@ -835,18 +885,26 @@ class BasePDEConformingEngine:
                             )
         return True, "ok", parsed_tgts
 
-    def _check_node_projection(self, V_H: np.ndarray, P_H: np.ndarray, deg_H: int) -> None:
+    def _check_node_projection(
+        self,
+        V_H: np.ndarray,
+        P_H: np.ndarray,
+        deg_H: int,
+        *,
+        n_basis_cols: int | None = None,
+    ) -> None:
         """Record rank and Lebesgue constant of ``V_H P_H``; reject an unstable one."""
         lam = _node_projection_lebesgue(V_H, P_H)
         rank = int(round(float(np.real(np.trace(V_H @ P_H)))))
         self.node_lebesgue = max(float(getattr(self, "node_lebesgue", 0.0)), lam)
         prev_rank = getattr(self, "harm_rank", None)
         self.harm_rank = rank if prev_rank is None else min(int(prev_rank), rank)
+        n_cols = int(V_H.shape[1]) if n_basis_cols is None else int(n_basis_cols)
         if not lam <= _MAX_NODE_LEBESGUE:
             raise _PDEConformingFallbackError(
                 f"nodal projection onto H_{deg_H} has Lebesgue constant "
                 f"{lam:.3g} > {_MAX_NODE_LEBESGUE:g} (rank {rank} of "
-                f"{V_H.shape[1]} on {V_H.shape[0]} nodes)"
+                f"{n_cols} on {V_H.shape[0]} nodes)"
             )
 
     def _resolve_precision_state(
@@ -1669,11 +1727,15 @@ class BasePDEConformingEngine:
         h_ids = list(loc_H.get_coefficient_identifiers())
         h_par = [_mode_parity(mi) for mi in h_ids]
 
-        def _make_vh_entry(b_l: float | None, lv: int | None) -> tuple[np.ndarray, np.ndarray, _ParitySparseMatrixDev]:
+        def _make_vh_raw_and_orth(
+            b_l: float | None, lv: int | None
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int]]:
             v_mat = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv)
-            p_mat = _build_equilibrated_projector(v_mat, w_c_unit, deg_H, q, dim, col_parities=h_par)
-            self._check_node_projection(v_mat, p_mat, deg_H)
-            return v_mat, p_mat, self._fold_and_pack_octant(v_mat, h_par, self.dtype, oct_meta=oct_meta)
+            p_mat, q_orth, p_orth, q_par = _build_equilibrated_projector_with_orthonormal(
+                v_mat, w_c_unit, deg_H, q, dim, col_parities=h_par
+            )
+            self._check_node_projection(q_orth, p_orth, deg_H, n_basis_cols=v_mat.shape[1])
+            return v_mat, p_mat, q_orth, p_orth, q_par
 
         # u_p is taken of the whole density, not of its active part alone. The 3D
         # fourth-order default degree is too low for this: it truncates more of
@@ -1681,17 +1743,8 @@ class BasePDEConformingEngine:
         # kernels keep the split form.
         use_whole_density = dim == 2 or ref0.pde_order == 2
 
-        def _orthonormal_pair(v_mat: np.ndarray, p_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            # V_H P_H amplifies rounding through its near-null directions. The
-            # muted share is projected with an orthonormal basis of the same
-            # range instead, which keeps it accurate and exactly parity-blocked.
-            if P_mut.shape[0] == 0 or not use_whole_density:
-                return v_mat, p_mat
-            bd = build_bd_equivariant_target_basis(v_mat, w_c_unit, q, dim, h_par)
-            return bd.Q_H, bd.P_Q
-
         def _make_sup_map(
-            s_hat: float | complex, q_h: np.ndarray, p_h: np.ndarray
+            s_hat: float | complex, q_proj: np.ndarray, p_proj: np.ndarray
         ) -> dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]]:
             up_map = _build_particular_solver_derivatives(
                 dim, modes_src, pts_c_unit, sigma_hat=s_hat, **pde_basis_kw
@@ -1701,7 +1754,7 @@ class BasePDEConformingEngine:
                 s_act = np.ascontiguousarray(s_oh @ R_act)
                 if use_whole_density:
                     s_raw = _whole_density_particular_operator(
-                        s_oh, R_act, P_act, U_mut_by_alpha[d_a], P_mut, q_h, p_h
+                        s_oh, R_act, P_act, U_mut_by_alpha[d_a], P_mut, q_proj, p_proj
                     )
                 else:
                     s_raw = np.ascontiguousarray(s_act @ P_act + U_mut_by_alpha[d_a] @ P_mut)
@@ -1726,7 +1779,7 @@ class BasePDEConformingEngine:
             if is_homogeneous:
                 v_raw_u = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, None, None)
                 bd_u = build_bd_equivariant_target_basis(v_raw_u, w_c_unit, q, dim, h_par)
-                self._check_node_projection(bd_u.Q_H, bd_u.P_Q, deg_H)
+                self._check_node_projection(bd_u.Q_H, bd_u.P_Q, deg_H, n_basis_cols=v_raw_u.shape[1])
                 n_tgt_H = bd_u.n_orth
                 tgt_par_eff = list(bd_u.q_par)
                 V_H_base_unit, P_H_base_unit = bd_u.Q_H, bd_u.P_Q
@@ -1748,7 +1801,7 @@ class BasePDEConformingEngine:
                     for lv in active_tgt_levels:
                         b_l = float(root_extent) * (0.5**lv)
                         bd_lv = bd_by_lev[lv]
-                        self._check_node_projection(bd_lv.Q_H, bd_lv.P_Q, deg_H)
+                        self._check_node_projection(bd_lv.Q_H, bd_lv.P_Q, deg_H, n_basis_cols=len(h_ids))
                         V_H_base_by_lev[lv], P_H_base_by_lev[lv] = bd_lv.Q_H, bd_lv.P_Q
                         V_H_oct_by_lev_dev[lv] = self._fold_and_pack_octant(
                             bd_lv.Q_H, tgt_par_eff, self.dtype, oct_meta=oct_meta
@@ -1761,15 +1814,61 @@ class BasePDEConformingEngine:
                     use_orbit_resident = False
 
         if not use_orbit_resident:
+            # Promote the stored target basis to the parity-blocked L2(w)-orthonormal
+            # pair (Q_orth, P_orth) whenever the raw Taylor basis is ill-conditioned
+            # or rank-deficient on the GL grid (e.g. 3D q >= 6), avoiding multi-digit
+            # cancellation in V_H @ (P_H @ x) and improving FP32/FP64 dynamic range.
             if is_homogeneous:
-                V_H_base_unit, P_H_base_unit, V_H_oct_unit_dev = _make_vh_entry(None, None)
-                S_up_unit_by_alpha = _make_sup_map(0.0, *_orthonormal_pair(V_H_base_unit, P_H_base_unit))
+                v_u, p_u, q_orth_u, p_orth_u, q_par_u = _make_vh_raw_and_orth(None, None)
+                raw_amp_u = float(np.max(np.abs(v_u))) * float(np.max(np.abs(p_u)))
+                if raw_amp_u > 1e6 or q_orth_u.shape[1] < n_tgt_H:
+                    n_tgt_H = int(q_orth_u.shape[1])
+                    tgt_par_eff = list(q_par_u)
+                    V_H_base_unit, P_H_base_unit = q_orth_u, p_orth_u
+                    V_H_oct_unit_dev = self._fold_and_pack_octant(
+                        q_orth_u, tgt_par_eff, self.dtype, oct_meta=oct_meta
+                    )
+                    m_h_to_q_unit = np.ascontiguousarray(p_orth_u @ v_u)
+                else:
+                    V_H_base_unit, P_H_base_unit = v_u, p_u
+                    V_H_oct_unit_dev = self._fold_and_pack_octant(
+                        v_u, h_par, self.dtype, oct_meta=oct_meta
+                    )
+                S_up_unit_by_alpha = _make_sup_map(0.0, q_orth_u, p_orth_u)
             else:
+                lev_entries = {
+                    lv: _make_vh_raw_and_orth(float(root_extent) * (0.5**lv), lv)
+                    for lv in active_tgt_levels
+                }
+                need_orth = any(
+                    float(np.max(np.abs(v_lv))) * float(np.max(np.abs(p_lv))) > 1e6
+                    or q_orth_lv.shape[1] < n_tgt_H
+                    for v_lv, p_lv, q_orth_lv, _, _ in lev_entries.values()
+                )
+                par_sigs_nr = {
+                    (int(q_orth_lv.shape[1]), tuple(q_par_lv))
+                    for _, _, q_orth_lv, _, q_par_lv in lev_entries.values()
+                }
+                use_orth_all = need_orth and len(par_sigs_nr) <= 1 and bool(lev_entries)
+                if use_orth_all:
+                    rep_n, rep_par = next(iter(par_sigs_nr))
+                    n_tgt_H = rep_n
+                    tgt_par_eff = list(rep_par)
                 for lv in active_tgt_levels:
                     b_l = float(root_extent) * (0.5**lv)
-                    V_H_base_by_lev[lv], P_H_base_by_lev[lv], V_H_oct_by_lev_dev[lv] = _make_vh_entry(b_l, lv)
-                    orth_lv = _orthonormal_pair(V_H_base_by_lev[lv], P_H_base_by_lev[lv])
-                    for d_a, pair in _make_sup_map((b_l * b_l) * sigma, *orth_lv).items():
+                    v_lv, p_lv, q_orth_lv, p_orth_lv, _q_par_lv = lev_entries[lv]
+                    if use_orth_all:
+                        V_H_base_by_lev[lv], P_H_base_by_lev[lv] = q_orth_lv, p_orth_lv
+                        V_H_oct_by_lev_dev[lv] = self._fold_and_pack_octant(
+                            q_orth_lv, tgt_par_eff, self.dtype, oct_meta=oct_meta
+                        )
+                        m_h_to_q_by_lev[lv] = np.ascontiguousarray(p_orth_lv @ v_lv)
+                    else:
+                        V_H_base_by_lev[lv], P_H_base_by_lev[lv] = v_lv, p_lv
+                        V_H_oct_by_lev_dev[lv] = self._fold_and_pack_octant(
+                            v_lv, h_par, self.dtype, oct_meta=oct_meta
+                        )
+                    for d_a, pair in _make_sup_map((b_l * b_l) * sigma, q_orth_lv, p_orth_lv).items():
                         S_up_lev_by_alpha[(lv, d_a)] = pair
 
         sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
@@ -3799,7 +3898,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
         def _pack_proj_d(p_h: np.ndarray, v_h: np.ndarray, v_k: np.ndarray, col_pars: list[int]) -> tuple[np.ndarray, _ParitySparseMatrixDev]:
             d_k = _sparsify_projected_matrix(
-                _mask_cross_parity(p_h @ v_k, h_par, col_pars).astype(dtype, copy=False), v_h, w_c_unit
+                _mask_cross_parity(p_h @ v_k, h_par, col_pars).astype(dtype, copy=False),
+                v_h,
+                w_c_unit,
+                tol=1e-15,
             )
             return d_k, _pack_parity_matrix(queue, d_k.astype(far_dt, copy=False), tol=0.0)
 
@@ -3827,8 +3929,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                             entry_u: dict[str, Any] = {
                                 "tail_oct": _build_tail_oct(loc_exp, out_knl, 1.0, 1.0, tail_cols, 0, loc_ids)
                             }
-                            if self.uses_orbit_resident_list1:
-                                assert m_h_to_q_unit is not None
+                            if m_h_to_q_unit is not None:
                                 d_mq = _mask_cross_parity(
                                     m_h_to_q_unit[:, :n_copy], h_par, h_par_raw[:n_copy]
                                 )
@@ -3843,7 +3944,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                     else:
                         tail_oct_dev = _build_tail_oct(loc_exp, out_knl, b_l, rs_l, tail_cols, 0, loc_ids)
                         d_pmat_0 = None
-                        if self.uses_orbit_resident_list1:
+                        if lv in m_h_to_q_by_lev:
                             d_mq = _mask_cross_parity(
                                 m_h_to_q_by_lev[lv][:, :n_copy], h_par, h_par_raw[:n_copy]
                             )
@@ -3853,7 +3954,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         h_sc = np.ones(n_copy, dtype=far_dt)
                         tail_sc = np.ones(max(n_loc - n_raw_H, 0), dtype=far_dt)
                     l2p_by_lev[lv] = {
-                        "is_direct_add": not self.uses_orbit_resident_list1,
+                        "is_direct_add": d_pmat_0 is None,
                         "n_copy": n_copy,
                         "h_scale_dev": cla.to_device(queue, h_sc),
                         "D_pmat": d_pmat_0,
@@ -4896,7 +4997,12 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 if use_uc and (k_idx, ord_lv) in unit_pmat_cache:
                     d_pmat, tail_oct_pmat = unit_pmat_cache[(k_idx, ord_lv)]
                 else:
-                    d_k = _sparsify_projected_matrix((p_h @ v_loc_k).astype(dtype, copy=False), v_h, self._w_c_unit)
+                    d_k = _sparsify_projected_matrix(
+                        (p_h @ v_loc_k).astype(dtype, copy=False),
+                        v_h,
+                        self._w_c_unit,
+                        tol=1e-15,
+                    )
                     d_pmat = _pack_parity_matrix(queue, d_k, tol=0.0)
                     tail_oct_pmat = None
                     if not cfg.truncate_l2p:

@@ -1162,6 +1162,18 @@ def _svd_compress_orbit_matrix(
         return None
     if not is_orbit_svd_profitable(n_src, n_tgt, 1, rank_ratio=svd_rank_ratio):
         return None
+    out_dt = np.dtype(out_dtype)
+    if np.iscomplexobj(t_orb) and (
+        out_dt.kind != "c" or float(np.max(np.abs(np.imag(t_orb)))) == 0.0
+    ):
+        max_im = float(np.max(np.abs(np.imag(t_orb))))
+        scale = max(float(np.max(np.abs(np.real(t_orb)))), 1.0)
+        if out_dt.kind != "c" and max_im > 1e-12 * scale:
+            raise ValueError(
+                f"orbit matrix has non-negligible imaginary part ({max_im:.2e}) "
+                f"for real dtype {out_dt}"
+            )
+        t_orb = np.ascontiguousarray(np.real(t_orb), dtype=np.float64)
     work_dt = np.complex128 if np.iscomplexobj(t_orb) else np.float64
     u_m, s_v, vh_m = np.linalg.svd(
         np.asarray(t_orb, dtype=work_dt), full_matrices=False
@@ -1557,6 +1569,16 @@ def build_orbit_resident_projected_tables(
         if not orbit_items:
             continue
         mc_tbl = unpack_orbit_matrix(tlev, oid)
+        if out_dt.kind != "c" and np.iscomplexobj(mc_tbl):
+            max_im = float(np.max(np.abs(np.imag(mc_tbl)))) if mc_tbl.size else 0.0
+            max_re = float(np.max(np.abs(np.real(mc_tbl)))) if mc_tbl.size else 1.0
+            scale = max(max_re, 1.0)
+            if max_im > 1e-12 * scale:
+                raise ValueError(
+                    f"orbit matrix (tlev={tlev}, oid={oid}) has non-negligible "
+                    f"imaginary part ({max_im:.2e}) for real dtype {out_dt}"
+                )
+            mc_tbl = np.ascontiguousarray(np.real(mc_tbl), dtype=np.float64)
         mc_canon = np.ascontiguousarray(mc_tbl[np.ix_(c_to_tbl_i, c_to_tbl_i)])
 
         decoded_items: list[

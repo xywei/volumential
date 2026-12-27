@@ -237,7 +237,51 @@ def _restrict_rows_to_parity(
     return out
 
 
-def _build_equilibrated_projector(
+def _align_constant_mode_first(
+    u_all: np.ndarray,
+    q_par_list: Sequence[int],
+    sw: np.ndarray,
+) -> tuple[np.ndarray, bool]:
+    """Rotate parity-0 columns of *u_all* so column 0 aligns with the constant mode.
+
+    Keeps logarithmic 2D Laplace displacement-mass terms landing cleanly on
+    column 0 of any :math:`L^2(w)`-orthonormal target basis. Returns
+    ``(u_aligned, rotated)``.
+    """
+    n_p0 = sum(1 for p in q_par_list if p == 0)
+    if n_p0 <= 0 or u_all.shape[1] < n_p0:
+        return u_all, False
+    # Parity-0 columns must be contiguous at the front (as produced by
+    # parity-sorted SVD / Reynolds blocks).
+    if any(q_par_list[i] != 0 for i in range(n_p0)):
+        return u_all, False
+    work_dt = u_all.dtype
+    e0 = (sw / float(np.linalg.norm(sw))).astype(work_dt, copy=False)
+    u0 = u_all[:, :n_p0]
+    c0 = u0.conj().T @ e0
+    proj_res = float(np.linalg.norm(e0 - u0 @ c0))
+    if proj_res >= 1e-11:
+        return u_all, False
+    c0 = c0 / float(np.linalg.norm(c0))
+    alpha = (
+        -np.exp(1j * np.angle(c0[0]))
+        if np.iscomplexobj(c0)
+        else (-1.0 if float(c0[0]) >= 0.0 else 1.0)
+    )
+    v_h = c0.copy()
+    v_h[0] -= alpha
+    v_norm2 = float(np.real(np.vdot(v_h, v_h)))
+    if v_norm2 <= 1e-30:
+        return u_all, False
+    u0_rot = u0 - (2.0 / v_norm2) * np.outer(u0 @ v_h, v_h.conj())
+    phase = np.conj(alpha)
+    u0_rot[:, 0] *= phase
+    u_out = u_all.copy()
+    u_out[:, :n_p0] = u0_rot
+    return u_out, True
+
+
+def _build_equilibrated_projector_with_orthonormal(
     V_H: np.ndarray,
     w_c_unit: np.ndarray,
     deg_H: int,
@@ -245,8 +289,15 @@ def _build_equilibrated_projector(
     dim: int,
     *,
     col_parities: list[int] | None = None,
-) -> np.ndarray:
-    """Compute the column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """Compute ``(P_H, Q_orth, P_orth, q_par)`` for the equilibrated range of ``V_H``.
+
+    ``P_H`` is the column-equilibrated weighted least-squares left inverse of
+    ``V_H``. ``(Q_orth, P_orth)`` is a parity-blocked :math:`L^2(w)`-orthonormal
+    basis/projector pair spanning the exact same retained range as ``V_H P_H``,
+    with condition number ``1`` and exact reflection symmetry, avoiding the
+    catastrophic cancellation of forming ``V_H @ (P_H @ x)`` at high degree.
+    """
     n_q, n_tgt_H = V_H.shape
     sw = np.sqrt(w_c_unit)
     V_H_w = V_H * sw[:, None]
@@ -281,17 +332,36 @@ def _build_equilibrated_projector(
         if cols.size
     ]
     s_max = max(float(s_h[0]) for _, _, _, s_h, _ in svds)
-    P_H = np.zeros((n_tgt_H, n_q), dtype=np.result_type(V_eq.dtype, np.float64))
+    work_dt = np.result_type(V_eq.dtype, np.float64)
+    P_H = np.zeros((n_tgt_H, n_q), dtype=work_dt)
+    u_cols: list[np.ndarray] = []
+    q_par: list[int] = []
     rank = 0
     for p, cols, U_h, s_h, Vh_h in svds:
         r_s = int(np.sum(s_h > _PROJECTOR_RANK_RTOL * s_max))
         rank += r_s
+        u_p = U_h[:, :r_s]
+        if perms is not None and r_s > 0:
+            u_p = _restrict_rows_to_parity(u_p.T, p, perms).T
         rows = ((Vh_h[:r_s].conj().T / s_h[None, :r_s]) / col_sc[cols][:, None]) @ (
-            U_h[:, :r_s].conj().T * sw[None, :]
+            u_p.conj().T * sw[None, :]
         )
         if perms is not None:
             rows = _restrict_rows_to_parity(rows, p, perms)
         P_H[cols] = rows
+        if r_s > 0:
+            u_cols.append(u_p)
+            q_par.extend([p] * r_s)
+
+    u_all = (
+        np.ascontiguousarray(np.hstack(u_cols), dtype=work_dt)
+        if u_cols
+        else np.zeros((n_q, 0), dtype=work_dt)
+    )
+    if perms is not None:
+        u_all, _ = _align_constant_mode_first(u_all, q_par, sw)
+    Q_orth = np.ascontiguousarray(u_all / sw[:, None])
+    P_orth = np.ascontiguousarray(u_all.conj().T * sw[None, :])
 
     err_eq = (
         np.max(
@@ -302,11 +372,27 @@ def _build_equilibrated_projector(
     )
     if not err_eq < 1e-11:
         err_eq = np.max(
-            np.abs((V_H @ (P_H @ V_H) - V_H) * sw[:, None]) / col_sc[None, :]
+            np.abs((Q_orth @ (P_orth @ V_H) - V_H) * sw[:, None]) / col_sc[None, :]
         )
         if not err_eq < 1e-8:
             raise RuntimeError(f"P_H equilibrated residual too large: {err_eq:.2e}")
-    return np.ascontiguousarray(P_H)
+    return np.ascontiguousarray(P_H), Q_orth, P_orth, q_par
+
+
+def _build_equilibrated_projector(
+    V_H: np.ndarray,
+    w_c_unit: np.ndarray,
+    deg_H: int,
+    q: int,
+    dim: int,
+    *,
+    col_parities: list[int] | None = None,
+) -> np.ndarray:
+    """Compute the column-equilibrated weighted least-squares left inverse ``P_H`` of ``V_H``."""
+    P_H, _, _, _ = _build_equilibrated_projector_with_orthonormal(
+        V_H, w_c_unit, deg_H, q, dim, col_parities=col_parities
+    )
+    return P_H
 
 
 def _mask_cross_parity(
@@ -346,9 +432,18 @@ def _eval_conforming_taylor_basis_numpy(
     if getattr(post, "free_symbols", set()) & set(bvec):
         return None
 
+    # Sumpy's 3D YukawaKernel inherits is_complex_valued=True from
+    # HelmholtzKernel even though e^{-lam*r}/(4*pi*r) and its Taylor
+    # projection are purely real whenever lam is real.
+    has_cplx_param = any(
+        isinstance(v, complex) and v.imag != 0.0 for v in kkw.values()
+    )
+    knl_is_cplx = bool(out_knl.is_complex_valued) and not (
+        type(out_knl).__name__ == "YukawaKernel" and dim == 3 and not has_cplx_param
+    )
     is_cplx = (
-        bool(out_knl.is_complex_valued)
-        or any(isinstance(v, complex) for v in kkw.values())
+        knl_is_cplx
+        or has_cplx_param
         or (out_dtype is not None and np.dtype(out_dtype).kind == "c")
     )
     work_dt = np.complex128 if is_cplx else np.float64
@@ -1761,31 +1856,14 @@ def build_bd_equivariant_target_basis(
     u_all = np.ascontiguousarray(np.hstack(u_cols)) if u_cols else np.zeros((n_q, 0), dtype=work_dt)
     # Align column 0 with the B_d-invariant constant mode when present in parity 0
     # so logarithmic 2D Laplace displacement-mass terms add cleanly into column 0.
-    n_p0 = sum(1 for p in q_par_list if p == 0)
-    if n_p0 > 0:
-        e0 = (sw / float(np.linalg.norm(sw))).astype(work_dt, copy=False)
-        u0 = u_all[:, :n_p0]
-        c0 = u0.conj().T @ e0
-        proj_res = float(np.linalg.norm(e0 - u0 @ c0))
-        if proj_res < 1e-11:
-            c0 = c0 / float(np.linalg.norm(c0))
-            alpha = -np.exp(1j * np.angle(c0[0])) if np.iscomplexobj(c0) else (-1.0 if float(c0[0]) >= 0.0 else 1.0)
-            v_h = c0.copy()
-            v_h[0] -= alpha
-            v_norm2 = float(np.real(np.vdot(v_h, v_h)))
-            if v_norm2 > 1e-30:
-                u0_rot = u0 - (2.0 / v_norm2) * np.outer(u0 @ v_h, v_h.conj())
-                phase = np.conj(alpha)
-                u0_rot[:, 0] *= phase
-                u_all = u_all.copy()
-                u_all[:, :n_p0] = u0_rot
-                if is_sd_equivariant:
-                    a_q_by_perm = tuple(
-                        None
-                        if p_idx == 0
-                        else np.ascontiguousarray(u_all.conj().T @ u_all[pi_fwd[p_idx], :])
-                        for p_idx in range(len(perms))
-                    )
+    u_all, rotated_c0 = _align_constant_mode_first(u_all, q_par_list, sw)
+    if rotated_c0 and is_sd_equivariant:
+        a_q_by_perm = tuple(
+            None
+            if p_idx == 0
+            else np.ascontiguousarray(u_all.conj().T @ u_all[pi_fwd[p_idx], :])
+            for p_idx in range(len(perms))
+        )
     q_h = np.ascontiguousarray(u_all / sw[:, None])
     p_q = np.ascontiguousarray(u_all.conj().T * sw[None, :])
     m_h_to_q = np.ascontiguousarray(p_q @ np.asarray(V_H, dtype=work_dt))
