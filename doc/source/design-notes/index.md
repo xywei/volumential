@@ -35,7 +35,8 @@ unequal-lists
   tensor Gauss routes for far targets, and strict refusal where no route is
   admissible.
 - {doc}`unequal-lists`: List 3 and List 4 of an adaptive tree with one matrix per
-  symmetry class of box positions and one matrix product per class.
+  symmetry class of box positions and one matrix product per class, or, for 3D
+  Laplace at higher order, through plane waves.
 
 Everything on these pages is implemented and tested in the repository; nothing
 here is a plan, except a section titled "Scope of this release", which names
