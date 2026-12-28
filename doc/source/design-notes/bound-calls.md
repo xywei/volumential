@@ -90,6 +90,10 @@ smallest deep tree). The memory of the process grew by up to 0.2 GB. A batch of 
 right-hand sides gains as much as a single one, or somewhat less where the columns
 share their matrix products (2.3 to 4.5 times).
 
+An older server CPU with AVX2 gains less, since its kernels run longer: 1.1 to 3.3
+times on one thread and 1.3 to 5.1 on 4 threads. The smallest gain is on the adaptive
+tree with 1471 leaves (1789 to 1624 ms on one thread, 872 to 692 ms on four).
+
 Large trees gain less, since their kernels run longer. The gain is larger on more
 threads, since the checks run on one.
 
