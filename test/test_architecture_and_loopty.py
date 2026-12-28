@@ -4,8 +4,8 @@
 Enforces three repository-wide invariants without requiring an OpenCL device:
 
 1. **Strict acyclic layering** across ``volumential/``:
-   ``_runtime`` / ``version`` (Layer 0) -> ``kernels`` (Layer 1) ->
-   ``mesh`` (Layer 2) -> ``tables`` (Layer 3) ->
+   ``_runtime`` / ``version`` (Layer 0) -> ``kernels`` (Layer 1A) &
+   ``tree`` (Layer 1B) -> ``mesh`` (Layer 2) -> ``tables`` (Layer 3) ->
    ``fmm`` (Layer 4A) & ``dmk`` (Layer 4B) ->
    ``source`` (Layer 5A) & ``extensions`` (Layer 5B).
 2. **Zero raw ``loopy`` / ``make_kernel``** anywhere under ``volumential/``
@@ -52,6 +52,7 @@ _LAYER_MAP: dict[str, tuple[int, str]] = {
     "version": (0, "version"),
     "_runtime": (0, "_runtime"),
     "kernels": (1, "kernels"),
+    "tree": (1, "tree"),
     "mesh": (2, "mesh"),
     "tables": (3, "tables"),
     "fmm": (4, "fmm"),

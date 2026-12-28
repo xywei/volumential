@@ -15,7 +15,8 @@ instead of 152 for spherical harmonics, and multiplies all pairs of one class
 together. The numbers do not change, except for rounding.
 
 The classes are those of Langston, Greengard and Zorin, *A free-space adaptive
-FMM-based PDE solver in three dimensions*, Commun. Appl. Math. Comput. Sci. 6
+FMM-based PDE solver in three dimensions*, Communications in
+Applied Mathematics and Computational Science 6
 (2011), 79--122. They use all 48 symmetries of the cube and have 6 classes; here
 only the symmetries that act on the expansion by a signed permutation count. One
 matrix product for all pairs of a class is due to Malhotra and Biros, *Algorithm

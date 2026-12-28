@@ -9,9 +9,15 @@ def _resolve_git_revision() -> str | None:
     """Return the Git revision of the source tree, or ``None`` outside Git."""
     # Generated `_git_rev.py` files can linger in local trees and become stale.
     # Always prefer a live git query.
-    from pytools import find_module_git_revision
+    try:
+        from pytools import find_module_git_revision
+    except ImportError:
+        return None
 
-    return find_module_git_revision(__file__, n_levels_up=1)
+    try:
+        return find_module_git_revision(__file__, n_levels_up=1)
+    except OSError:
+        return None
 
 
 # The source revision, for diagnostics.

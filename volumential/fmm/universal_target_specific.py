@@ -66,24 +66,26 @@ Supported PDE families
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import hashlib
 import math
-import os
-import platform
-import shutil
-import subprocess
-import tempfile
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss, legvander
 from scipy import special
+
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_FAST_FLAGS,
+    CachedNativeLibrary,
+)
+from volumential.kernels.greens import eval_vector_sl_greens_3d
+from volumential.kernels.special_functions import (
+    cheb_diff_matrix as _cheb_diff_matrix,
+    cheb_nodes_and_transform as _cheb_nodes_and_transform,
+    eval_cheb_vander as _eval_cheb_vander,
+)
 
 
 try:
@@ -2638,68 +2640,6 @@ void sb_auto_zonal_scalar_3d(
 # 2. Private 0o700 C99+OpenMP Compilation & Loader
 # ---------------------------------------------------------------------------
 
-_LIB_LOCK = threading.Lock()
-_LIB_STATE: dict[str, Any] = {"tried": False, "lib": None}
-
-
-def _neutral_isa_fingerprint() -> str:
-    """Return a neutral CPU ISA fingerprint without host-identifying strings."""
-    parts = [platform.system(), platform.machine()]
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.is_file():
-        with contextlib.suppress(OSError):
-            for line in cpuinfo.read_text(
-                encoding="utf-8", errors="ignore"
-            ).splitlines():
-                if line.lower().startswith("flags"):
-                    flags = set(line.split(":", 1)[1].split())
-                    feats = sorted(
-                        f
-                        for f in ("avx", "avx2", "fma", "avx512f", "neon")
-                        if f in flags
-                    )
-                    parts.append(",".join(feats))
-                    break
-    return "|".join(parts)
-
-
-def _find_compiler() -> str | None:
-    """Locate an available C99 compiler executable."""
-    for env_var in ("VOLUMENTIAL_CC", "CC"):
-        val = os.environ.get(env_var)
-        if val and shutil.which(val):
-            return val
-    for cand in ("gcc", "clang", "cc"):
-        found = shutil.which(cand)
-        if found:
-            return found
-    return None
-
-
-def _get_cache_dir() -> Path:
-    """Return a private per-user ``0o700`` cache directory for compiled libraries."""
-    override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
-    if override:
-        base = Path(override) / "universal_target_specific"
-    else:
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        root = Path(xdg) if xdg else Path(tempfile.gettempdir())
-        uid = getattr(os, "getuid", lambda: 0)()
-        base = root / f"volumential_universal_ts_{uid}"
-    base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(base, 0o700)
-    if base.is_symlink():
-        raise PermissionError(f"Refusing to use symlinked cache directory: {base}")
-    if hasattr(os, "getuid"):
-        st = base.lstat()
-        if st.st_uid != os.getuid():
-            raise PermissionError(
-                f"Cache directory {base} is not owned by current user"
-            )
-    return base
-
-
 def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
     """Attach exact ``ctypes`` signatures to all compiled C99 entry points."""
     c_int = ctypes.c_int
@@ -2945,103 +2885,23 @@ def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
     lib.sb_auto_zonal_scalar_3d.restype = None
 
 
+_NATIVE_LIB = CachedNativeLibrary(
+    source=_C_SOURCE,
+    lib_prefix="libuniversal_ts",
+    cache_namespace="universal_target_specific",
+    bind_signatures=_bind_c_prototypes,
+    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
+)
+
+
 def _load_c_lib() -> ctypes.CDLL | None:
     """Compile (once, cached in private ``0o700`` dir) and load C99+OpenMP lib."""
-    with _LIB_LOCK:
-        cached = _LIB_STATE["lib"]
-        if cached is not None:
-            return cached
-        if _LIB_STATE["tried"]:
-            return None
-        _LIB_STATE["tried"] = True
-
-        cc = _find_compiler()
-        if cc is None:
-            return None
-
-        key_src = f"{_C_SOURCE}|{_neutral_isa_fingerprint()}|{Path(cc).name}"
-        digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:20]
-        ext = ".dylib" if platform.system() == "Darwin" else ".so"
-        cache_dir = _get_cache_dir()
-        so_path = cache_dir / f"libuniversal_ts_{digest}{ext}"
-
-        if not so_path.is_file():
-            tmp_c = cache_dir / f"universal_ts_{digest}_{os.getpid()}.c"
-            tmp_so = cache_dir / f"libuniversal_ts_{digest}_{os.getpid()}{ext}"
-            try:
-                tmp_c.write_text(_C_SOURCE, encoding="utf-8")
-                shared_flag = (
-                    "-dynamiclib" if platform.system() == "Darwin" else "-shared"
-                )
-                flag_sets = [
-                    [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fPIC",
-                        "-march=native",
-                        "-fopenmp",
-                        shared_flag,
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ],
-                    [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fPIC",
-                        "-fopenmp",
-                        shared_flag,
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ],
-                    [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fPIC",
-                        shared_flag,
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ],
-                ]
-                built = False
-                for cmd in flag_sets:
-                    proc = subprocess.run(
-                        cmd, capture_output=True, text=True, check=False
-                    )
-                    if proc.returncode == 0 and tmp_so.is_file():
-                        built = True
-                        break
-                if not built:
-                    return None
-                os.replace(tmp_so, so_path)
-            except OSError:
-                return None
-            finally:
-                with contextlib.suppress(OSError):
-                    tmp_c.unlink()
-                with contextlib.suppress(OSError):
-                    tmp_so.unlink()
-
-        try:
-            lib = ctypes.CDLL(str(so_path))
-            _bind_c_prototypes(lib)
-            _LIB_STATE["lib"] = lib
-            return lib
-        except OSError:
-            return None
+    return _NATIVE_LIB.load()
 
 
 def universal_ts_c_available() -> bool:
     """Return ``True`` when the compiled C99+OpenMP kernel library is available."""
-    return _load_c_lib() is not None
+    return _NATIVE_LIB.is_available()
 
 
 # ---------------------------------------------------------------------------
@@ -3211,18 +3071,12 @@ class UniversalPDESpec:
         """Evaluate the :math:`3 \\times 3` Green's tensor for Stokes/Kelvinlet."""
         if not self.is_vector:
             raise ValueError(f"PDE {self.kind!r} is scalar, not a 3x3 tensor")
-        d = np.asarray(disp, dtype=np.float64)
-        c1, c2 = self.c1_c2
-        r2 = np.sum(d * d, axis=-1)
-        r = np.sqrt(r2)
-        inv_r = 1.0 / r
-        inv_r3 = inv_r / r2
-        eye3 = np.eye(3, dtype=np.float64)
-        eye_b = eye3[(None,) * (d.ndim - 1) + (slice(None), slice(None))]
-        outer = d[..., :, None] * d[..., None, :]
-        return (
-            c1 * eye_b * inv_r[..., None, None]
-            + c2 * outer * inv_r3[..., None, None]
+        return eval_vector_sl_greens_3d(
+            disp,
+            family=self.kind,
+            mu=float(self.mu),
+            nu=float(self.nu),
+            diag_tol_sq=0.0,
         )
 
 
@@ -3241,44 +3095,6 @@ def make_all_default_pde_specs() -> dict[UniversalPDEKind, UniversalPDESpec]:
 # ---------------------------------------------------------------------------
 # 4. Automatic Formula-Free Zonal Extractor (Scalar & 3x3 Isotropic Vector)
 # ---------------------------------------------------------------------------
-
-
-def _cheb_nodes_and_transform(n: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return first-kind Chebyshev nodes on ``[-1, 1]`` and transform matrix."""
-    k = np.arange(n, dtype=np.float64)
-    theta = (2.0 * k + 1.0) * (math.pi / (2.0 * n))
-    x = np.cos(theta)
-    m = np.arange(n, dtype=np.float64)[:, None]
-    w_mat = (2.0 / n) * np.cos(m * theta[None, :])
-    w_mat[0, :] *= 0.5
-    return x, w_mat
-
-
-def _cheb_diff_matrix(n: int) -> np.ndarray:
-    """Return spectral differentiation matrix in Chebyshev coefficient space.
-
-    Maps Chebyshev coefficients ``c[0..n-1]`` of :math:`f(x)` on ``[-1, 1]``
-    to Chebyshev coefficients ``d[0..n-1]`` of :math:`f'(x)`.
-    """
-    d_mat = np.zeros((n, n), dtype=np.float64)
-    for k in range(n - 1, 0, -1):
-        # c'_m recurrence: c'_{k-1} = c'_{k+1} + 2*k*c_k (with c'_0 halved)
-        for m in range(k - 1, -1, -2):
-            d_mat[m, k] = 2.0 * k
-    d_mat[0, :] *= 0.5
-    return d_mat
-
-
-def _eval_cheb_vander(x: np.ndarray, n: int) -> np.ndarray:
-    """Evaluate Chebyshev polynomials :math:`T_0(x), \\dots, T_{n-1}(x)`."""
-    xv = np.asarray(x, dtype=np.float64)
-    t_mat = np.empty((xv.shape[0], n), dtype=np.float64)
-    t_mat[:, 0] = 1.0
-    if n > 1:
-        t_mat[:, 1] = xv
-    for k in range(2, n):
-        t_mat[:, k] = 2.0 * xv * t_mat[:, k - 1] - t_mat[:, k - 2]
-    return t_mat
 
 
 def _choose_meridian_quadrature(order: int, r_max: float, r_min_src: float) -> int:

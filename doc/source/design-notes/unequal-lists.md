@@ -236,7 +236,8 @@ percent at order 8 and 8 percent at order 12.
 ## References
 
 - M. H. Langston, L. Greengard and D. Zorin, *A free-space adaptive FMM-based PDE
-  solver in three dimensions*, Commun. Appl. Math. Comput. Sci. 6 (2011), 79–122,
+  solver in three dimensions*, Communications in Applied Mathematics and
+  Computational Science 6 (2011), 79–122,
   [doi:10.2140/camcos.2011.6.79](https://doi.org/10.2140/camcos.2011.6.79): the 152
   positions and the symmetry classes. They use all 48 symmetries and get 6 classes.
 - D. Malhotra and G. Biros, *Algorithm 967: A distributed-memory fast multipole

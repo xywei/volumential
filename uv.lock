@@ -773,13 +773,16 @@ dependencies = [
 [[package]]
 name = "modepy"
 version = "2026.1"
-source = { git = "https://github.com/inducer/modepy.git?rev=a0f44097f4f470c9107c60ef322512ecabda1174#a0f44097f4f470c9107c60ef322512ecabda1174" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
-    { name = "optype" },
     { name = "pymbolic" },
     { name = "pytools" },
     { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/64/eb/3a5b651e8637ad57ec255cd0292b16b0173c633c933407c97a97cf420a71/modepy-2026.1.tar.gz", hash = "sha256:25e0be56a109ae69ed5d73b0032c5dbeafbc8aa88552f4cb338c7fa9b98cb1d4", size = 474434, upload-time = "2026-01-19T19:47:54.722Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/06/82/2f591e700aa740e9e13eb6f21440ab8ea3b08037cbfb5005037174d555e1/modepy-2026.1-py3-none-any.whl", hash = "sha256:ba7117f98bd7fb5f219d8686dd24df2720902e714125c8a9d07edd581e5991fa", size = 343906, upload-time = "2026-01-19T19:47:53.22Z" },
 ]
 
 [[package]]
@@ -920,18 +923,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ed/81/9f24708953cd30be9ee36ec4778f4b112b45165812f2ada4cc5ea1c1f254/numpy-2.4.3-cp313-cp313t-win32.whl", hash = "sha256:be3b8487d725a77acccc9924f65fd8bce9af7fac8c9820df1049424a2115af6c", size = 6082814, upload-time = "2026-03-09T07:57:36.491Z" },
     { url = "https://files.pythonhosted.org/packages/e2/9e/52f6eaa13e1a799f0ab79066c17f7016a4a8ae0c1aefa58c82b4dab690b4/numpy-2.4.3-cp313-cp313t-win_amd64.whl", hash = "sha256:1ec84fd7c8e652b0f4aaaf2e6e9cc8eaa9b1b80a537e06b2e3a2fb176eedcb26", size = 12452673, upload-time = "2026-03-09T07:57:38.281Z" },
     { url = "https://files.pythonhosted.org/packages/c4/04/b8cece6ead0b30c9fbd99bb835ad7ea0112ac5f39f069788c5558e3b1ab2/numpy-2.4.3-cp313-cp313t-win_arm64.whl", hash = "sha256:120df8c0a81ebbf5b9020c91439fccd85f5e018a927a39f624845be194a2be02", size = 10290907, upload-time = "2026-03-09T07:57:40.747Z" },
-]
-
-[[package]]
-name = "optype"
-version = "0.17.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/81/9f/3b13bab05debf685678b8af004e46b8c67c6f98ffa08eaf5d33bcf162c16/optype-0.17.0.tar.gz", hash = "sha256:31351a1e64d9eba7bf67e14deefb286e85c66458db63c67dd5e26dd72e4664e5", size = 53484, upload-time = "2026-03-08T23:03:12.594Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/6b/44/dca78187415947d1bb90b2ee2a58e47d9573528331e8dc6196996b53612a/optype-0.17.0-py3-none-any.whl", hash = "sha256:8c2d88ff13149454bcf6eb47502f80d288bc542e7238fcc412ac4d222c439397", size = 65854, upload-time = "2026-03-08T23:03:11.425Z" },
 ]
 
 [[package]]
@@ -1744,66 +1735,108 @@ version = "2026.1"
 source = { editable = "." }
 default-groups = []
 dependencies = [
-    { name = "arraycontext" },
-    { name = "boxtree" },
     { name = "loopty" },
-    { name = "loopy" },
-    { name = "meshmode" },
     { name = "modepy" },
-    { name = "pymbolic" },
-    { name = "pyopencl" },
-    { name = "pytential" },
-    { name = "pytools" },
+    { name = "numpy" },
     { name = "scipy" },
-    { name = "sumpy" },
 ]
 
 [package.optional-dependencies]
 benchmark = [
     { name = "mpmath" },
 ]
+bie = [
+    { name = "arraycontext" },
+    { name = "gmsh-interop" },
+    { name = "meshmode" },
+    { name = "pymbolic" },
+    { name = "pytential" },
+    { name = "pytools" },
+    { name = "sumpy" },
+]
 doc = [
+    { name = "arraycontext" },
+    { name = "boxtree" },
+    { name = "gmsh-interop" },
     { name = "interrogate" },
+    { name = "loopy" },
+    { name = "meshmode" },
     { name = "myst-nb" },
     { name = "myst-parser" },
     { name = "pydata-sphinx-theme" },
+    { name = "pymbolic" },
+    { name = "pyopencl" },
+    { name = "pytential" },
+    { name = "pytools" },
     { name = "sphinx" },
     { name = "sphinx-autobuild" },
     { name = "sphinx-copybutton" },
     { name = "sphinx-design" },
     { name = "sphinx-sitemap" },
     { name = "sphinxext-opengraph" },
+    { name = "sumpy" },
 ]
 fmmlib = [
     { name = "pyfmmlib" },
 ]
+gpu = [
+    { name = "boxtree" },
+    { name = "loopy" },
+    { name = "pymbolic" },
+    { name = "pyopencl" },
+    { name = "pytools" },
+]
+inducer = [
+    { name = "arraycontext" },
+    { name = "boxtree" },
+    { name = "gmsh-interop" },
+    { name = "loopy" },
+    { name = "meshmode" },
+    { name = "pymbolic" },
+    { name = "pyopencl" },
+    { name = "pytential" },
+    { name = "pytools" },
+    { name = "sumpy" },
+]
 test = [
+    { name = "arraycontext" },
+    { name = "boxtree" },
     { name = "filelock" },
     { name = "gmsh-interop" },
+    { name = "loopy" },
+    { name = "meshmode" },
+    { name = "pymbolic" },
+    { name = "pyopencl" },
+    { name = "pytential" },
     { name = "pytest" },
+    { name = "pytools" },
+    { name = "sumpy" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "arraycontext", git = "https://github.com/inducer/arraycontext.git?rev=4ed685da024473266b2a635b350615e36c3ce176" },
-    { name = "boxtree", git = "https://github.com/inducer/boxtree.git?rev=82a86d8c0701cd1aa4c1596365ad4206a212c5d2" },
+    { name = "arraycontext", marker = "extra == 'bie'", git = "https://github.com/inducer/arraycontext.git?rev=4ed685da024473266b2a635b350615e36c3ce176" },
+    { name = "boxtree", marker = "extra == 'gpu'", git = "https://github.com/inducer/boxtree.git?rev=82a86d8c0701cd1aa4c1596365ad4206a212c5d2" },
     { name = "filelock", marker = "extra == 'test'" },
-    { name = "gmsh-interop", marker = "extra == 'test'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
+    { name = "gmsh-interop", marker = "extra == 'bie'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "interrogate", marker = "extra == 'doc'" },
     { name = "loopty", specifier = ">=0.16.3,<0.17" },
-    { name = "loopy", git = "https://github.com/inducer/loopy.git?rev=8807bdd42344ef619106866f8f41908e1a461a6f" },
-    { name = "meshmode", git = "https://github.com/inducer/meshmode.git?rev=fa2d5450a42468ef31b9b8f420e2514465ba7a5c" },
-    { name = "modepy", git = "https://github.com/inducer/modepy.git?rev=a0f44097f4f470c9107c60ef322512ecabda1174" },
+    { name = "loopy", marker = "extra == 'gpu'", git = "https://github.com/inducer/loopy.git?rev=8807bdd42344ef619106866f8f41908e1a461a6f" },
+    { name = "meshmode", marker = "extra == 'bie'", git = "https://github.com/inducer/meshmode.git?rev=fa2d5450a42468ef31b9b8f420e2514465ba7a5c" },
+    { name = "modepy", specifier = ">=2026.1" },
     { name = "mpmath", marker = "extra == 'benchmark'" },
     { name = "myst-nb", marker = "extra == 'doc'" },
     { name = "myst-parser", marker = "extra == 'doc'" },
+    { name = "numpy" },
     { name = "pydata-sphinx-theme", marker = "extra == 'doc'" },
     { name = "pyfmmlib", marker = "extra == 'fmmlib'", git = "https://github.com/inducer/pyfmmlib.git?rev=c168359adbf20c2402829e85258c21a300446148" },
-    { name = "pymbolic", git = "https://github.com/inducer/pymbolic.git?rev=3963dd2d0be04e3f06ce7b5d1151dff3955ff5aa" },
-    { name = "pyopencl", specifier = ">=2026.1.4" },
-    { name = "pytential", git = "https://github.com/inducer/pytential.git?rev=09a0316b88ddb3fd75670089dc64411186740606" },
+    { name = "pymbolic", marker = "extra == 'bie'", git = "https://github.com/inducer/pymbolic.git?rev=3963dd2d0be04e3f06ce7b5d1151dff3955ff5aa" },
+    { name = "pymbolic", marker = "extra == 'gpu'", git = "https://github.com/inducer/pymbolic.git?rev=3963dd2d0be04e3f06ce7b5d1151dff3955ff5aa" },
+    { name = "pyopencl", marker = "extra == 'gpu'", specifier = ">=2026.1.4" },
+    { name = "pytential", marker = "extra == 'bie'", git = "https://github.com/inducer/pytential.git?rev=09a0316b88ddb3fd75670089dc64411186740606" },
     { name = "pytest", marker = "extra == 'test'" },
-    { name = "pytools", git = "https://github.com/inducer/pytools.git?rev=295ffaebfacdb1ffb2a7ef85a0862f3ee0519c8f" },
+    { name = "pytools", marker = "extra == 'bie'", git = "https://github.com/inducer/pytools.git?rev=295ffaebfacdb1ffb2a7ef85a0862f3ee0519c8f" },
+    { name = "pytools", marker = "extra == 'gpu'", git = "https://github.com/inducer/pytools.git?rev=295ffaebfacdb1ffb2a7ef85a0862f3ee0519c8f" },
     { name = "scipy" },
     { name = "sphinx", marker = "extra == 'doc'" },
     { name = "sphinx-autobuild", marker = "extra == 'doc'" },
@@ -1811,9 +1844,12 @@ requires-dist = [
     { name = "sphinx-design", marker = "extra == 'doc'", specifier = ">=0.8" },
     { name = "sphinx-sitemap", marker = "extra == 'doc'" },
     { name = "sphinxext-opengraph", marker = "extra == 'doc'" },
-    { name = "sumpy", git = "https://github.com/inducer/sumpy.git?rev=019e780a31113af35a823e0178e032b4d70ebdbc" },
+    { name = "sumpy", marker = "extra == 'bie'", git = "https://github.com/inducer/sumpy.git?rev=019e780a31113af35a823e0178e032b4d70ebdbc" },
+    { name = "volumential", extras = ["gpu", "bie"], marker = "extra == 'inducer'" },
+    { name = "volumential", extras = ["inducer"], marker = "extra == 'doc'" },
+    { name = "volumential", extras = ["inducer"], marker = "extra == 'test'" },
 ]
-provides-extras = ["benchmark", "fmmlib", "test", "doc"]
+provides-extras = ["gpu", "bie", "inducer", "benchmark", "fmmlib", "test", "doc"]
 
 [[package]]
 name = "watchfiles"

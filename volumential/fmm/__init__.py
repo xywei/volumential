@@ -451,13 +451,40 @@ __all__ = [
 ]
 
 
+_OPTIONAL_DEPENDENCY_EXTRAS: dict[str, str] = {
+    "pyopencl": "gpu",
+    "loopy": "gpu",
+    "boxtree": "gpu",
+    "meshmode": "bie",
+    "arraycontext": "bie",
+    "pytential": "bie",
+    "sumpy": "bie",
+    "pymbolic": "bie",
+    "pytools": "bie",
+    "gmsh_interop": "bie",
+    "pyfmmlib": "fmmlib",
+}
+
+
 def __getattr__(name: str) -> Any:
     """Lazily resolve public :mod:`volumential.fmm` exports (PEP 562)."""
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
-    val = getattr(importlib.import_module(mod_name), attr_name)
+    try:
+        mod = importlib.import_module(mod_name)
+    except ModuleNotFoundError as exc:
+        root_pkg = (exc.name or "").split(".")[0]
+        extra = _OPTIONAL_DEPENDENCY_EXTRAS.get(root_pkg)
+        if extra is not None:
+            bundle_hint = "" if extra == "fmmlib" else " (or volumential[inducer])"
+            raise ImportError(
+                f"volumential.fmm.{name} requires optional dependency "
+                f"{root_pkg!r}. Install volumential[{extra}]{bundle_hint}."
+            ) from exc
+        raise
+    val = getattr(mod, attr_name)
     globals()[name] = val
     return val
 

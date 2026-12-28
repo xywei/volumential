@@ -46,21 +46,11 @@ double-layer, and CFIE operators) on smooth curved intrinsic-patch surfaces:
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import hashlib
 import math
-import os
-import platform
-import shutil
-import stat
-import subprocess
-import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -68,6 +58,13 @@ from numpy.polynomial.legendre import leggauss
 from scipy import linalg as sla
 from scipy.sparse.linalg import LinearOperator, gmres
 
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_UNROLL_FLAGS,
+    CachedNativeLibrary,
+    as_f64_ptr as _f64p,
+    as_i32_ptr as _i32p,
+    as_i64_ptr as _i64p,
+)
 from volumential.fmm.compressed_bbq import (
     BBQKernelSpec,
     IntrinsicPatchSurface,
@@ -85,6 +82,7 @@ from volumential.fmm.fast_surface_bie import (
     prolongate_patch_field,
     restrict_patch_field,
 )
+from volumential.kernels.greens import eval_addition_theorem_layer_3d
 
 
 FastKernelFamily = Literal["laplace", "yukawa", "helmholtz"]
@@ -5206,62 +5204,6 @@ void bbq_rrqr_compress_blocks_c128(
 }
 """
 
-_LIB_LOCK = threading.Lock()
-_LIB_STATE: dict[str, Any] = {
-    "initialized": False,
-    "handle": None,
-    "info": {
-        "available": False,
-        "compiler": None,
-        "openmp": False,
-        "flags": [],
-    },
-}
-
-
-def _cpu_isa_fingerprint() -> str:
-    """Return a short hash of host CPU ISA flags for ``-march=native`` keying."""
-    bits = [platform.machine()]
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.exists():
-        with contextlib.suppress(OSError):
-            for line in cpuinfo.read_text(encoding="utf-8").splitlines():
-                if line.startswith("flags"):
-                    bits.append(line.split(":", 1)[1].strip())
-                    break
-    return hashlib.sha256("|".join(bits).encode("utf-8")).hexdigest()[:12]
-
-
-def _find_compiler() -> str | None:
-    """Locate an available C99 compiler executable."""
-    for env_key in ("VOLUMENTIAL_CC", "CC"):
-        val = os.environ.get(env_key)
-        if val:
-            found = shutil.which(val)
-            if found:
-                return found
-    for cand in ("gcc", "cc", "clang"):
-        found = shutil.which(cand)
-        if found:
-            return found
-    return None
-
-
-def _i32p(arr: np.ndarray) -> ctypes.POINTER:  # type: ignore[type-arg]
-    """Return a ctypes ``int32*`` pointer to contiguous ``arr``."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-
-
-def _i64p(arr: np.ndarray) -> ctypes.POINTER:  # type: ignore[type-arg]
-    """Return a ctypes ``int64*`` pointer to contiguous ``arr``."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
-
-
-def _f64p(arr: np.ndarray) -> ctypes.POINTER:  # type: ignore[type-arg]
-    """Return a ctypes ``double*`` pointer to contiguous ``arr``."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-
-
 def _configure_c_signatures(lib: ctypes.CDLL) -> None:
     """Bind ctypes signatures for all compiled BBQ (Ball + RKE) C99 kernels."""
     ci = ctypes.c_int
@@ -6157,27 +6099,6 @@ def _configure_c_signatures(lib: ctypes.CDLL) -> None:
     lib.bbq_rrqr_compress_blocks_c128.restype = None
 
 
-def _trusted_private_cache_dir(uid: int) -> Path:
-    """Return a private ``0o700`` cache directory owned by ``uid``."""
-    base = Path(tempfile.gettempdir()) / f"volumential_bbq_fast_{uid}"
-    try:
-        base.mkdir(mode=0o700, exist_ok=True)
-        st_info = os.lstat(base)
-        if (
-            stat.S_ISDIR(st_info.st_mode)
-            and not stat.S_ISLNK(st_info.st_mode)
-            and (not hasattr(os, "getuid") or st_info.st_uid == uid)
-        ):
-            if (st_info.st_mode & 0o077) != 0:
-                os.chmod(base, 0o700)
-                st_info = os.lstat(base)
-            if (st_info.st_mode & 0o077) == 0:
-                return base
-    except OSError:
-        pass
-    return Path(tempfile.mkdtemp(prefix=f"volumential_bbq_fast_{uid}_"))
-
-
 def _can_use_compiled(
     surface: IntrinsicPatchSurface,
     order: int,
@@ -6189,102 +6110,30 @@ def _can_use_compiled(
     )
 
 
+_BBQ_NATIVE_LIB = CachedNativeLibrary(
+    source=_BBQ_FAST_C99_SOURCE,
+    lib_prefix="libbbq_fast",
+    cache_namespace="bbq_fast",
+    bind_signatures=_configure_c_signatures,
+    post_load=lambda lib: lib.bbq_init_tables(),
+    flag_candidates=DEFAULT_OPENMP_UNROLL_FLAGS,
+    timeout_s=60.0,
+)
+
+
 def _get_bbq_fast_lib() -> ctypes.CDLL | None:
     """Compile (or load from disk cache) the C99+OpenMP BBQ shared library."""
-    if _LIB_STATE["initialized"]:
-        return _LIB_STATE["handle"]
-    with _LIB_LOCK:
-        if _LIB_STATE["initialized"]:
-            return _LIB_STATE["handle"]
-        cc = _find_compiler()
-        if cc is None:
-            _LIB_STATE["initialized"] = True
-            return None
-
-        cc_name = Path(cc).name
-        try:
-            ver_out = subprocess.check_output(
-                [cc, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10
-            ).splitlines()[0]
-        except (OSError, subprocess.SubprocessError, IndexError):
-            ver_out = cc_name
-
-        uid = getattr(os, "getuid", lambda: 0)()
-        cache_dir = _trusted_private_cache_dir(uid)
-        isa_fp = _cpu_isa_fingerprint()
-
-        flag_candidates: list[tuple[list[str], bool]] = [
-            (
-                [
-                    "-O3",
-                    "-std=c99",
-                    "-fopenmp",
-                    "-march=native",
-                    "-funroll-loops",
-                    "-shared",
-                    "-fPIC",
-                ],
-                True,
-            ),
-            (["-O3", "-std=c99", "-fopenmp", "-shared", "-fPIC"], True),
-            (["-O3", "-std=c99", "-shared", "-fPIC"], False),
-        ]
-
-        for flags, has_omp in flag_candidates:
-            key_str = f"{ver_out}|{isa_fp}|{' '.join(flags)}|{_BBQ_FAST_C99_SOURCE}"
-            digest = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:24]
-            so_path = cache_dir / f"libbbq_fast_{digest}.so"
-            if not so_path.exists():
-                tmp_c = cache_dir / f"src_{digest}_{os.getpid()}.c"
-                tmp_so = cache_dir / f"tmp_{digest}_{os.getpid()}.so"
-                try:
-                    tmp_c.write_text(_BBQ_FAST_C99_SOURCE, encoding="utf-8")
-                    cmd = [cc, *flags, str(tmp_c), "-o", str(tmp_so), "-lm"]
-                    res = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                        check=False,
-                    )
-                    if res.returncode != 0:
-                        continue
-                    os.replace(tmp_so, so_path)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                finally:
-                    for p in (tmp_c, tmp_so):
-                        if p.exists():
-                            with contextlib.suppress(OSError):
-                                p.unlink()
-            try:
-                lib = ctypes.CDLL(str(so_path))
-                _configure_c_signatures(lib)
-                lib.bbq_init_tables()
-                _LIB_STATE["handle"] = lib
-                _LIB_STATE["info"] = {
-                    "available": True,
-                    "compiler": cc_name,
-                    "openmp": has_omp,
-                    "flags": list(flags),
-                }
-                break
-            except OSError:
-                continue
-
-        _LIB_STATE["initialized"] = True
-        return _LIB_STATE["handle"]
+    return _BBQ_NATIVE_LIB.load()
 
 
 def bbq_fast_backend_available() -> bool:
     """Return ``True`` when the compiled C99+OpenMP BBQ backend is ready."""
-    return _get_bbq_fast_lib() is not None
+    return _BBQ_NATIVE_LIB.is_available()
 
 
 def bbq_fast_backend_info() -> dict[str, Any]:
     """Return sanitized metadata describing the active C99+OpenMP backend."""
-    _get_bbq_fast_lib()
-    return dict(_LIB_STATE["info"])
+    return dict(_BBQ_NATIVE_LIB.info)
 
 
 # ---------------------------------------------------------------------------
@@ -8956,134 +8805,19 @@ def _eval_addthm_numpy_pair(
     order: int,
 ) -> np.ndarray:
     """Pure-NumPy ``O(p)`` Legendre addition-theorem fallback evaluator."""
-    from scipy.special import spherical_in, spherical_jn, spherical_kn, spherical_yn
-
-    a = targets - centers
-    rx = np.linalg.norm(a, axis=-1)
-    safe_rx = np.where(rx > 1e-15, rx, 1.0)
-    a_hat = np.where(rx[:, None] > 1e-15, a / safe_rx[:, None], 0.0)
-
-    b = sources[None, :, :] - centers[:, None, :]
-    ry = np.linalg.norm(b, axis=-1)
-    inv_ry = 1.0 / np.maximum(ry, 1e-30)
-    b_hat = b * inv_ry[:, :, None]
-    mu = np.clip(np.sum(a_hat[:, None, :] * b_hat, axis=-1), -1.0, 1.0)
-    nu_b = np.sum(b_hat * src_normals[None, :, :], axis=-1)
-    nu_perp = (
-        np.sum(a_hat[:, None, :] * src_normals[None, :, :], axis=-1) - mu * nu_b
+    return eval_addition_theorem_layer_3d(
+        targets,
+        centers,
+        sources,
+        src_normals,
+        src_weights,
+        family=spec.family,
+        param=float(spec.param),
+        beta_dl=spec.beta_dl,
+        gamma_sl=spec.gamma_sl,
+        order=order,
+        is_complex=spec.is_complex,
     )
-
-    is_c = spec.is_complex or bool(np.iscomplexobj(src_weights))
-    dt = np.complex128 if is_c else np.float64
-    s_sl = np.zeros((len(targets), len(sources)), dtype=dt)
-    s_dl = np.zeros((len(targets), len(sources)), dtype=dt)
-
-    pl_m2 = np.zeros_like(mu)
-    pl_m1 = np.ones_like(mu)
-    dpl_m2 = np.zeros_like(mu)
-    dpl_m1 = np.zeros_like(mu)
-
-    if spec.family == "laplace":
-        rho = rx[:, None] * inv_ry
-        rhol = np.ones_like(rho)
-        for ell in range(order + 1):
-            if ell == 0:
-                pl = np.ones_like(mu)
-                dpl = np.zeros_like(mu)
-            elif ell == 1:
-                pl = mu
-                dpl = np.ones_like(mu)
-            else:
-                pl = ((2 * ell - 1) * mu * pl_m1 - (ell - 1) * pl_m2) / float(ell)
-                dpl = (2 * ell - 1) * pl_m1 + dpl_m2
-            if spec.has_sl:
-                s_sl += rhol * pl
-            if spec.has_dl:
-                s_dl += rhol * (-(ell + 1) * nu_b * pl + nu_perp * dpl)
-            rhol = rhol * rho
-            pl_m2, pl_m1 = pl_m1, pl
-            dpl_m2, dpl_m1 = dpl_m1, dpl
-        inv_4pi = 1.0 / (4.0 * math.pi)
-        bc = (
-            complex(spec.beta_dl)
-            if dt == np.complex128
-            else float(complex(spec.beta_dl).real)
-        )
-        gc = (
-            complex(spec.gamma_sl)
-            if dt == np.complex128
-            else float(complex(spec.gamma_sl).real)
-        )
-        k_mat = (inv_4pi * inv_ry) * (gc * s_sl + bc * inv_ry * s_dl)
-        return k_mat @ src_weights
-
-    if spec.family == "yukawa":
-        kap = float(spec.param)
-        w = kap * ry
-        inv_w = 1.0 / np.maximum(w, 1e-30)
-        pref = kap / (2.0 * math.pi * math.pi)
-        for ell in range(order + 1):
-            if ell == 0:
-                pl = np.ones_like(mu)
-                dpl = np.zeros_like(mu)
-            elif ell == 1:
-                pl = mu
-                dpl = np.ones_like(mu)
-            else:
-                pl = ((2 * ell - 1) * mu * pl_m1 - (ell - 1) * pl_m2) / float(ell)
-                dpl = (2 * ell - 1) * pl_m1 + dpl_m2
-            rg = pref * (2 * ell + 1) * spherical_in(ell, kap * rx)[:, None]
-            kl = spherical_kn(ell, w)
-            if spec.has_sl:
-                s_sl += rg * kl * pl
-            if spec.has_dl:
-                dkl = -spherical_kn(ell + 1, w) + ell * inv_w * kl
-                s_dl += rg * (kap * dkl * nu_b * pl + inv_ry * kl * nu_perp * dpl)
-            pl_m2, pl_m1 = pl_m1, pl
-            dpl_m2, dpl_m1 = dpl_m1, dpl
-        bc = (
-            complex(spec.beta_dl)
-            if dt == np.complex128
-            else float(complex(spec.beta_dl).real)
-        )
-        gc = (
-            complex(spec.gamma_sl)
-            if dt == np.complex128
-            else float(complex(spec.gamma_sl).real)
-        )
-        return (gc * s_sl + bc * s_dl) @ src_weights
-
-    # Helmholtz
-    kv = float(spec.param)
-    w = kv * ry
-    inv_w = 1.0 / np.maximum(w, 1e-30)
-    pref = kv / (4.0 * math.pi)
-    for ell in range(order + 1):
-        if ell == 0:
-            pl = np.ones_like(mu)
-            dpl = np.zeros_like(mu)
-        elif ell == 1:
-            pl = mu
-            dpl = np.ones_like(mu)
-        else:
-            pl = ((2 * ell - 1) * mu * pl_m1 - (ell - 1) * pl_m2) / float(ell)
-            dpl = (2 * ell - 1) * pl_m1 + dpl_m2
-        rg = pref * (2 * ell + 1) * spherical_jn(ell, kv * rx)[:, None]
-        jl = spherical_jn(ell, w)
-        yl = spherical_yn(ell, w)
-        ihl = -yl + 1j * jl
-        if spec.has_sl:
-            s_sl += rg * ihl * pl
-        if spec.has_dl:
-            djl = -spherical_jn(ell + 1, w) + ell * inv_w * jl
-            dyl = -spherical_yn(ell + 1, w) + ell * inv_w * yl
-            dihl = -dyl + 1j * djl
-            s_dl += rg * (kv * dihl * nu_b * pl + inv_ry * ihl * nu_perp * dpl)
-        pl_m2, pl_m1 = pl_m1, pl
-        dpl_m2, dpl_m1 = dpl_m1, dpl
-    return (
-        complex(spec.gamma_sl) * s_sl + complex(spec.beta_dl) * s_dl
-    ) @ src_weights
 
 
 def eval_reducible_pde_addition_theorem(

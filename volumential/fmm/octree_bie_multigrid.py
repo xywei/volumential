@@ -29,7 +29,8 @@ This module builds directly on three foundational lines of prior work:
 
 Architecture
 ------------
-1. **Mesh-Generic Sparse Occupied Box Tree** (:class:`OccupiedBoxTree`):
+1. **Mesh-Generic Sparse Occupied Box Tree**
+   (:class:`~volumential.tree.occupied.OccupiedBoxTree`):
    Partitions arbitrary boundary quadrature nodes (quad patches, unstructured
    triangles, 2D graded corner meshes, or general surface point clouds) into
    occupied Cartesian boxes with exact PDE admissibility near-neighbor
@@ -67,31 +68,27 @@ Architecture
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import hashlib
 import math
-import os
-import platform
-import shutil
-import stat
-import subprocess
-import tempfile
-import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss, legvander
+from numpy.polynomial.legendre import leggauss
 from scipy import linalg as sla, sparse as sps
 from scipy.sparse.linalg import LinearOperator, gmres
 from scipy.spatial import KDTree
-from scipy.special import hankel1, kn
 
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_UNROLL_FLAGS,
+    CachedNativeLibrary,
+    as_f64_ptr as _mg_as_f64_ptr,
+    as_i32_ptr as _mg_as_i32_ptr,
+    as_i64_ptr as _mg_as_i64_ptr,
+)
 from volumential.fmm.adaptive_native_fmm import AdaptiveNativeFMM
 from volumential.fmm.classical_kernels_native import AdaptiveStokes3DFMM
 from volumential.fmm.compressed_bbq import (
@@ -132,6 +129,23 @@ from volumential.fmm.recursive_3d_rcip import (
     make_2d_sharp_wedge,
     make_recursive_cube_domain,
     schur_rcip_step,
+)
+from volumential.kernels.greens import (
+    eval_scalar_dl_grad_y,
+    eval_scalar_sl_greens,
+    eval_vector_dl_greens_3d,
+    eval_vector_dl_tensor_3d,
+    eval_vector_sl_greens_3d,
+)
+from volumential.kernels.special_functions import (
+    build_legendre_child_to_parent_shifts as _build_child_to_parent_shifts,
+    eval_orthonormal_legendre_basis as _eval_legendre_poly_basis,
+    total_degree_multi_indices as _total_degree_multi_indices,
+)
+from volumential.tree.occupied import (
+    BoxTreeLevel,
+    OccupiedBoxTree,
+    build_occupied_box_tree_from_offsets,
 )
 
 
@@ -1517,60 +1531,6 @@ int mg_project_vec_leaf_list1_f64(
 }
 """
 
-_MG_LIB_LOCK = threading.Lock()
-_MG_LIB_STATE: dict[str, Any] = {"initialized": False, "handle": None, "info": {}}
-
-
-def _mg_as_f64_ptr(arr: np.ndarray | None) -> Any:
-    """Return a ctypes ``double*`` pointer or ``None`` for an optional array."""
-    if arr is None:
-        return None
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-
-
-def _mg_as_i64_ptr(arr: np.ndarray | None) -> Any:
-    """Return a ctypes ``int64_t*`` pointer or ``None`` for an optional array."""
-    if arr is None:
-        return None
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
-
-
-def _mg_as_i32_ptr(arr: np.ndarray | None) -> Any:
-    """Return a ctypes ``int32_t*`` pointer or ``None`` for an optional array."""
-    if arr is None:
-        return None
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-
-
-def _mg_find_compiler() -> str | None:
-    """Locate an available C99 compiler on the host PATH."""
-    for name in ("cc", "gcc", "clang"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
-def _mg_cpu_isa_fingerprint() -> str:
-    """Return a neutral ISA fingerprint for private shared-library caching."""
-    parts = [platform.machine() or "unknown", platform.system() or "unknown"]
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.exists():
-        with contextlib.suppress(OSError):
-            txt = cpuinfo.read_text(encoding="utf-8", errors="ignore")
-            for line in txt.splitlines():
-                if line.startswith("flags"):
-                    flags = set(line.split(":", 1)[1].split())
-                    kept = sorted(
-                        f
-                        for f in ("avx", "avx2", "fma", "avx512f", "avx512dq")
-                        if f in flags
-                    )
-                    parts.append(",".join(kept))
-                    break
-    return "|".join(parts)
-
-
 def _configure_mg_c_signatures(lib: ctypes.CDLL) -> None:
     """Attach strict ctypes argtypes/restype signatures to the MG C library."""
     c_int = ctypes.c_int
@@ -1645,157 +1605,19 @@ def _configure_mg_c_signatures(lib: ctypes.CDLL) -> None:
     lib.mg_project_vec_leaf_list1_f64.restype = c_int
 
 
-def _mg_is_trusted_dir(path: Path, uid: int | None) -> bool:
-    """Return True if ``path`` is a real user-owned 0700 directory."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        return False
-    if uid is not None and st.st_uid != uid:
-        return False
-    if (st.st_mode & 0o077) != 0:
-        try:
-            os.chmod(path, 0o700)
-            st = os.lstat(path)
-        except OSError:
-            return False
-        if (
-            not stat.S_ISDIR(st.st_mode)
-            or stat.S_ISLNK(st.st_mode)
-            or (uid is not None and st.st_uid != uid)
-            or (st.st_mode & 0o077) != 0
-        ):
-            return False
-    return True
-
-
-def _mg_is_trusted_so(path: Path, uid: int | None) -> bool:
-    """Return True if ``path`` is a regular user-owned non-writable shared object."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        return False
-    if uid is not None and st.st_uid != uid:
-        return False
-    return (st.st_mode & 0o022) == 0
-
-
-def _mg_secure_cache_dir(uid: int | None) -> Path | None:
-    """Return a validated user-private cache directory, or None if unavailable."""
-    uid_tag = 0 if uid is None else uid
-    cand = Path(tempfile.gettempdir()) / f"volumential_octree_mg_{uid_tag}"
-    try:
-        os.mkdir(cand, 0o700)
-    except FileExistsError:
-        pass
-    except OSError:
-        cand = Path()
-    if str(cand) and _mg_is_trusted_dir(cand, uid):
-        return cand
-    try:
-        fallback = Path(
-            tempfile.mkdtemp(prefix=f"volumential_octree_mg_{uid_tag}_")
-        )
-    except OSError:
-        return None
-    return fallback if _mg_is_trusted_dir(fallback, uid) else None
+_MG_NATIVE_LIB = CachedNativeLibrary(
+    source=_MG_C99_SOURCE,
+    lib_prefix="liboctree_mg",
+    cache_namespace="octree_mg",
+    bind_signatures=_configure_mg_c_signatures,
+    flag_candidates=DEFAULT_OPENMP_UNROLL_FLAGS,
+    timeout_s=60.0,
+)
 
 
 def _get_mg_compiled_lib() -> ctypes.CDLL | None:
     """Compile (or load from private ``0o700`` cache) the C99+OpenMP MG library."""
-    if _MG_LIB_STATE["initialized"]:
-        return _MG_LIB_STATE["handle"]
-    with _MG_LIB_LOCK:
-        if _MG_LIB_STATE["initialized"]:
-            return _MG_LIB_STATE["handle"]
-        cc = _mg_find_compiler()
-        if cc is None:
-            _MG_LIB_STATE["initialized"] = True
-            return None
-        try:
-            ver_out = subprocess.check_output(
-                [cc, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10
-            ).splitlines()[0]
-        except (OSError, subprocess.SubprocessError, IndexError):
-            ver_out = Path(cc).name
-
-        getuid_fn: Callable[[], int] | None = getattr(os, "getuid", None)
-        uid: int | None = int(getuid_fn()) if getuid_fn is not None else None
-        cache_dir = _mg_secure_cache_dir(uid)
-        if cache_dir is None:
-            _MG_LIB_STATE["initialized"] = True
-            return None
-        isa_fp = _mg_cpu_isa_fingerprint()
-
-        flag_candidates: list[tuple[list[str], bool]] = [
-            (
-                [
-                    "-O3",
-                    "-std=c99",
-                    "-fopenmp",
-                    "-march=native",
-                    "-funroll-loops",
-                    "-shared",
-                    "-fPIC",
-                ],
-                True,
-            ),
-            (["-O3", "-std=c99", "-fopenmp", "-shared", "-fPIC"], True),
-            (["-O3", "-std=c99", "-shared", "-fPIC"], False),
-        ]
-
-        for flags, has_omp in flag_candidates:
-            key_str = f"{ver_out}|{isa_fp}|{' '.join(flags)}|{_MG_C99_SOURCE}"
-            digest = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:24]
-            so_path = cache_dir / f"liboctree_mg_{digest}.so"
-            if not _mg_is_trusted_so(so_path, uid):
-                if so_path.exists() or so_path.is_symlink():
-                    continue
-                tmp_c = cache_dir / f"src_{digest}_{os.getpid()}.c"
-                tmp_so = cache_dir / f"tmp_{digest}_{os.getpid()}.so"
-                try:
-                    tmp_c.write_text(_MG_C99_SOURCE, encoding="utf-8")
-                    cmd = [cc, *flags, str(tmp_c), "-o", str(tmp_so), "-lm"]
-                    res = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                        check=False,
-                    )
-                    if res.returncode != 0:
-                        continue
-                    os.chmod(tmp_so, 0o700)
-                    os.replace(tmp_so, so_path)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                finally:
-                    for p in (tmp_c, tmp_so):
-                        if p.exists():
-                            with contextlib.suppress(OSError):
-                                p.unlink()
-            if not _mg_is_trusted_so(so_path, uid):
-                continue
-            try:
-                lib = ctypes.CDLL(str(so_path))
-                _configure_mg_c_signatures(lib)
-                _MG_LIB_STATE["handle"] = lib
-                _MG_LIB_STATE["info"] = {
-                    "available": True,
-                    "openmp": has_omp,
-                    "flags": list(flags),
-                }
-                _MG_LIB_STATE["initialized"] = True
-                return lib
-            except OSError:
-                continue
-
-        _MG_LIB_STATE["initialized"] = True
-        return None
+    return _MG_NATIVE_LIB.load()
 
 
 # ---------------------------------------------------------------------------
@@ -1924,30 +1746,19 @@ def eval_multigrid_sl_kernel(
         Kernel array of shape ``(..., nt, ns)`` with zero on exact diagonals.
     """
     diff = x_tgt[..., :, None, :] - y_src[..., None, :, :]
-    r2 = np.sum(diff * diff, axis=-1)
-    nz = r2 > 1e-28
-    r = np.sqrt(np.where(nz, r2, 1.0))
-
-    if spec.dim == 3:
-        if spec.family == "anisotropic_diffusion":
-            a_inv, inv_pref = _aniso_inv_and_pref(spec)
-            quad = np.einsum("...i,ij,...j->...", diff, a_inv, diff)
-            q_nz = quad > 1e-28
-            return np.where(q_nz, inv_pref / np.sqrt(np.where(q_nz, quad, 1.0)), 0.0)
-        inv_4pi = 1.0 / (4.0 * math.pi)
-        base = np.where(nz, inv_4pi / r, 0.0)
-        if spec.family == "laplace":
-            return base
-        if spec.family == "yukawa":
-            return base * np.exp(-spec.param * r)
-        return base * np.exp(1j * spec.param * r)
-
-    # 2D kernels
-    if spec.family == "laplace":
-        return np.where(nz, -np.log(r) / (2.0 * math.pi), 0.0)
-    if spec.family == "yukawa":
-        return np.where(nz, kn(0, spec.param * r) / (2.0 * math.pi), 0.0)
-    return np.where(nz, 0.25j * hankel1(0, spec.param * r), 0.0 + 0.0j)
+    a_inv, inv_pref = (
+        _aniso_inv_and_pref(spec)
+        if spec.family == "anisotropic_diffusion"
+        else (None, None)
+    )
+    return eval_scalar_sl_greens(
+        diff,
+        dim=spec.dim,
+        family=spec.family,
+        param=spec.param,
+        aniso_metric_inv=a_inv,
+        aniso_prefactor=inv_pref,
+    )
 
 
 def eval_multigrid_dl_grad_y(
@@ -1976,41 +1787,19 @@ def eval_multigrid_dl_grad_y(
         Gradient array of shape ``(..., nt, ns, d)``.
     """
     diff = x_tgt[..., :, None, :] - y_src[..., None, :, :]
-    r2 = np.sum(diff * diff, axis=-1)
-    nz = r2 > 1e-28
-    safe_r2 = np.where(nz, r2, 1.0)
-    r = np.sqrt(safe_r2)
-
-    if spec.dim == 3:
-        if spec.family == "anisotropic_diffusion":
-            a_inv, inv_pref = _aniso_inv_and_pref(spec)
-            quad = np.einsum("...i,ij,...j->...", diff, a_inv, diff)
-            q_nz = quad > 1e-28
-            safe_q = np.where(q_nz, quad, 1.0)
-            fac = np.where(q_nz, inv_pref / (safe_q * np.sqrt(safe_q)), 0.0)
-            return diff * fac[..., None]
-        inv_4pi = 1.0 / (4.0 * math.pi)
-        base = np.where(nz, inv_4pi / (r * safe_r2), 0.0)
-        if spec.family == "laplace":
-            fac = base
-        elif spec.family == "yukawa":
-            kr = spec.param * r
-            fac = base * (1.0 + kr) * np.exp(-kr)
-        else:
-            kr = spec.param * r
-            fac = base * (1.0 - 1j * kr) * np.exp(1j * kr)
-        return diff * fac[..., None]
-
-    # 2D kernels
-    if spec.family == "laplace":
-        fac = np.where(nz, 1.0 / (2.0 * math.pi * safe_r2), 0.0)
-    elif spec.family == "yukawa":
-        kr = np.where(nz, spec.param * r, 1.0)
-        fac = np.where(nz, spec.param * kn(1, kr) / (2.0 * math.pi * r), 0.0)
-    else:
-        kr = np.where(nz, spec.param * r, 1.0)
-        fac = np.where(nz, 0.25j * spec.param * hankel1(1, kr) / r, 0.0 + 0.0j)
-    return diff * fac[..., None]
+    a_inv, inv_pref = (
+        _aniso_inv_and_pref(spec)
+        if spec.family == "anisotropic_diffusion"
+        else (None, None)
+    )
+    return eval_scalar_dl_grad_y(
+        diff,
+        dim=spec.dim,
+        family=spec.family,
+        param=spec.param,
+        aniso_metric_inv=a_inv,
+        aniso_prefactor=inv_pref,
+    )
 
 
 def eval_multigrid_dl_kernel(
@@ -2053,22 +1842,9 @@ def eval_multigrid_vec_sl_kernel(
             f"got {spec.family!r}"
         )
     diff = x_tgt[..., :, None, :] - y_src[..., None, :, :]
-    r2 = np.sum(diff * diff, axis=-1)
-    nz = r2 > 1e-28
-    sr2 = np.where(nz, r2, 1.0)
-    ir = np.where(nz, 1.0 / np.sqrt(sr2), 0.0)
-    ir3 = ir / sr2
-    rr = diff[..., :, None] * diff[..., None, :]
-    eye3 = np.eye(3, dtype=np.float64)
-    if spec.family == "stokes":
-        pref = 1.0 / (8.0 * math.pi * float(spec.viscosity))
-        return pref * (ir[..., None, None] * eye3 + rr * ir3[..., None, None])
-    nu = float(spec.poisson_ratio)
-    mu = float(spec.shear_modulus)
-    pref = 1.0 / (16.0 * math.pi * mu * (1.0 - nu))
-    kap = 3.0 - 4.0 * nu
-    return pref * (
-        (kap * ir)[..., None, None] * eye3 + rr * ir3[..., None, None]
+    mu = float(spec.viscosity if spec.family == "stokes" else spec.shear_modulus)
+    return eval_vector_sl_greens_3d(
+        diff, family=spec.family, mu=mu, nu=float(spec.poisson_ratio)
     )
 
 
@@ -2096,31 +1872,8 @@ def eval_multigrid_vec_dl_tensor(
             f"got {spec.family!r}"
         )
     diff = x_tgt[..., :, None, :] - y_src[..., None, :, :]
-    r2 = np.sum(diff * diff, axis=-1)
-    nz = r2 > 1e-28
-    sr2 = np.where(nz, r2, 1.0)
-    ir = np.where(nz, 1.0 / np.sqrt(sr2), 0.0)
-    ir3 = ir / sr2
-    ir5 = ir3 / sr2
-    r_ija = (
-        diff[..., :, None, None]
-        * diff[..., None, :, None]
-        * diff[..., None, None, :]
-    )
-    if spec.family == "stokes":
-        return (3.0 / (4.0 * math.pi)) * r_ija * ir5[..., None, None, None]
-    nu = float(spec.poisson_ratio)
-    om = 1.0 - nu
-    om2 = 1.0 - 2.0 * nu
-    pref = 1.0 / (8.0 * math.pi * om)
-    eye3 = np.eye(3, dtype=np.float64)
-    # (1-2nu)*delta_ij*r_a + (1-2nu)*(delta_ia*r_j - delta_ja*r_i)
-    term_d1 = eye3[:, :, None] * diff[..., None, None, :]
-    term_ia = eye3[:, None, :] * diff[..., None, :, None]
-    term_ja = eye3[None, :, :] * diff[..., :, None, None]
-    return pref * (
-        3.0 * r_ija * ir5[..., None, None, None]
-        + om2 * (term_d1 + term_ia - term_ja) * ir3[..., None, None, None]
+    return eval_vector_dl_tensor_3d(
+        diff, family=spec.family, nu=float(spec.poisson_ratio)
     )
 
 
@@ -2144,126 +1897,17 @@ def eval_multigrid_vec_dl_kernel(
             f"got {spec.family!r}"
         )
     diff = x_tgt[..., :, None, :] - y_src[..., None, :, :]
-    r2 = np.sum(diff * diff, axis=-1)
-    nz = r2 > 1e-28
-    sr2 = np.where(nz, r2, 1.0)
-    ir = np.where(nz, 1.0 / np.sqrt(sr2), 0.0)
-    ir3 = ir / sr2
-    ir5 = ir3 / sr2
-    ns_b = n_src[..., None, :, :]
-    rdn = np.sum(diff * ns_b, axis=-1)
-    rr = diff[..., :, None] * diff[..., None, :]
-    if spec.family == "stokes":
-        fac = (3.0 / (4.0 * math.pi)) * rdn * ir5
-        return rr * fac[..., None, None]
-    nu = float(spec.poisson_ratio)
-    om = 1.0 - nu
-    om2 = 1.0 - 2.0 * nu
-    pref = 1.0 / (8.0 * math.pi * om)
-    eye3 = np.eye(3, dtype=np.float64)
-    nr_asym = (
-        ns_b[..., :, None] * diff[..., None, :]
-        - diff[..., :, None] * ns_b[..., None, :]
-    )
-    return pref * (
-        (om2 * rdn * ir3)[..., None, None] * eye3
-        + (3.0 * rdn * ir5)[..., None, None] * rr
-        + (om2 * ir3)[..., None, None] * nr_asym
+    return eval_vector_dl_greens_3d(
+        diff,
+        n_src[..., None, :, :],
+        family=spec.family,
+        nu=float(spec.poisson_ratio),
     )
 
 
 # ---------------------------------------------------------------------------
 # 2. Polynomial Basis & Exact Child-to-Parent Legendre Shifts
 # ---------------------------------------------------------------------------
-
-
-def _total_degree_multi_indices(
-    dim: int, degree: int
-) -> tuple[tuple[int, ...], ...]:
-    """Return canonical total-degree multi-indices ``|alpha| <= degree``."""
-    out: list[tuple[int, ...]] = []
-    if dim == 2:
-        for deg in range(degree + 1):
-            for i in range(deg + 1):
-                out.append((deg - i, i))
-    else:
-        for deg in range(degree + 1):
-            for i in range(deg + 1):
-                for j in range(deg - i + 1):
-                    out.append((deg - i - j, j, i))
-    return tuple(out)
-
-
-def _eval_legendre_poly_basis(
-    local_coords: np.ndarray,
-    multi_indices: tuple[tuple[int, ...], ...],
-    degree: int,
-) -> np.ndarray:
-    """Evaluate orthonormalized tensor-product Legendre basis on ``[-1, 1]^d``."""
-    pts = np.asarray(local_coords, dtype=np.float64)
-    n_pts, dim = pts.shape
-    scale_1d = np.sqrt(0.5 * (2.0 * np.arange(degree + 1, dtype=np.float64) + 1.0))
-    v_axes = [legvander(pts[:, a], degree) * scale_1d[None, :] for a in range(dim)]
-    n_cols = len(multi_indices)
-    out = np.empty((n_pts, n_cols), dtype=np.float64)
-    if dim == 2:
-        for c, (ix, iy) in enumerate(multi_indices):
-            out[:, c] = v_axes[0][:, ix] * v_axes[1][:, iy]
-    else:
-        for c, (ix, iy, iz) in enumerate(multi_indices):
-            out[:, c] = v_axes[0][:, ix] * v_axes[1][:, iy] * v_axes[2][:, iz]
-    return out
-
-
-def _legendre_child_to_parent_shift_1d(degree: int, sign: float) -> np.ndarray:
-    """Build 1D shift ``S`` with ``P_parent(0.5*t + 0.5*sign) = P_child(t) @ S``."""
-    q = degree + 2
-    t, w = leggauss(q)
-    scale = np.sqrt(0.5 * (2.0 * np.arange(degree + 1, dtype=np.float64) + 1.0))
-    v_child = legvander(t, degree) * scale[None, :]
-    v_parent = legvander(0.5 * t + 0.5 * sign, degree) * scale[None, :]
-    return np.ascontiguousarray(
-        v_child.T @ (w[:, None] * v_parent), dtype=np.float64
-    )
-
-
-def _build_child_to_parent_shifts(
-    dim: int,
-    degree: int,
-    multi_indices: tuple[tuple[int, ...], ...],
-) -> dict[tuple[int, ...], np.ndarray]:
-    """Build exact child-to-parent polynomial shift matrices for all orthants."""
-    s_neg = _legendre_child_to_parent_shift_1d(degree, -1.0)
-    s_pos = _legendre_child_to_parent_shift_1d(degree, +1.0)
-    s_by_bit = {0: s_neg, 1: s_pos}
-    m = len(multi_indices)
-    shifts: dict[tuple[int, ...], np.ndarray] = {}
-
-    if dim == 2:
-        for ox in (0, 1):
-            for oy in (0, 1):
-                sx = s_by_bit[ox]
-                sy = s_by_bit[oy]
-                mat = np.zeros((m, m), dtype=np.float64)
-                for r, (rx, ry) in enumerate(multi_indices):
-                    for c, (cx, cy) in enumerate(multi_indices):
-                        if rx <= cx and ry <= cy:
-                            mat[r, c] = sx[rx, cx] * sy[ry, cy]
-                shifts[(ox, oy)] = mat
-    else:
-        for ox in (0, 1):
-            for oy in (0, 1):
-                for oz in (0, 1):
-                    sx = s_by_bit[ox]
-                    sy = s_by_bit[oy]
-                    sz = s_by_bit[oz]
-                    mat = np.zeros((m, m), dtype=np.float64)
-                    for r, (rx, ry, rz) in enumerate(multi_indices):
-                        for c, (cx, cy, cz) in enumerate(multi_indices):
-                            if rx <= cx and ry <= cy and rz <= cz:
-                                mat[r, c] = sx[rx, cx] * sy[ry, cy] * sz[rz, cz]
-                    shifts[(ox, oy, oz)] = mat
-    return shifts
 
 
 def _rank_revealing_orthonormal_basis(
@@ -2477,65 +2121,6 @@ def _select_qr_skeletons(u_basis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class BoxTreeLevel:
-    """One level of a sparse occupied Cartesian box tree (2D or 3D).
-
-    Level ``0`` is the finest leaf-box level; increasing level index moves
-    coarser toward the root.
-    """
-
-    level: int
-    tree_depth: int
-    box_extent: float
-    grid_coords: np.ndarray
-    centers: np.ndarray
-    parent_of: np.ndarray | None
-    child_orthants: np.ndarray | None
-    children_ptr: np.ndarray | None
-    children_ids: np.ndarray | None
-    list1_tgt: np.ndarray
-    list1_src: np.ndarray
-    list2_tgt: np.ndarray
-    list2_src: np.ndarray
-
-    @property
-    def n_boxes(self) -> int:
-        """Number of occupied boxes at this level."""
-        return int(self.grid_coords.shape[0])
-
-    @property
-    def n_list1_pairs(self) -> int:
-        """Number of near-neighbor (List-1) ordered box pairs."""
-        return int(self.list1_tgt.size)
-
-    @property
-    def n_list2_pairs(self) -> int:
-        """Number of well-separated interaction (List-2) ordered box pairs."""
-        return int(self.list2_tgt.size)
-
-
-@dataclass(frozen=True)
-class OccupiedBoxTree:
-    """Sparse occupied 2D quadtree or 3D octree over surface quadrature nodes."""
-
-    dim: Literal[2, 3]
-    root_center: np.ndarray
-    root_extent: float
-    n_nodes: int
-    leaf_depth: int
-    perm: np.ndarray
-    inv_perm: np.ndarray
-    leaf_starts: np.ndarray
-    leaf_ends: np.ndarray
-    levels: tuple[BoxTreeLevel, ...]
-
-    @property
-    def n_levels(self) -> int:
-        """Number of box-tree levels (from finest leaf level ``0`` to coarsest)."""
-        return len(self.levels)
-
-
 def _near_offsets_for_spec(spec: MultigridKernelSpec) -> np.ndarray:
     """Return integer near-neighbor offsets respecting PDE admissibility."""
     if spec.dim == 2:
@@ -2567,38 +2152,6 @@ def _near_offsets_for_spec(spec: MultigridKernelSpec) -> np.ndarray:
                 ):
                     near.append((dx, dy, dz))
     return np.asarray(near, dtype=np.int64)
-
-
-def _choose_leaf_depth(
-    pts: np.ndarray,
-    origin: np.ndarray,
-    root_extent: float,
-    *,
-    max_leaf_nodes: int,
-    max_tree_depth: int,
-    min_leaf_depth: int = 1,
-) -> int:
-    """Choose the coarsest uniform depth whose average leaf occupancy fits target."""
-    n_pts = pts.shape[0]
-    best_depth = min_leaf_depth
-    for depth in range(min_leaf_depth, max_tree_depth + 1):
-        n_side = 1 << depth
-        h = root_extent / float(n_side)
-        ijk = np.clip(
-            np.floor((pts - origin[None, :]) / h).astype(np.int64),
-            0,
-            n_side - 1,
-        )
-        # Lexicographic box hash
-        if pts.shape[1] == 2:
-            keys = ijk[:, 0] * n_side + ijk[:, 1]
-        else:
-            keys = (ijk[:, 0] * n_side + ijk[:, 1]) * n_side + ijk[:, 2]
-        n_occ = int(np.unique(keys).size)
-        best_depth = depth
-        if n_occ > 0 and (float(n_pts) / float(n_occ)) <= float(max_leaf_nodes):
-            break
-    return best_depth
 
 
 def build_occupied_box_tree(
@@ -2636,218 +2189,15 @@ def build_occupied_box_tree(
     OccupiedBoxTree
         Sparse occupied tree with exact List-1 and List-2 box pairs per level.
     """
-    pts = np.ascontiguousarray(nodes, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != spec.dim:
-        raise ValueError(f"nodes must have shape (N, {spec.dim}), got {pts.shape}")
-    n_nodes = int(pts.shape[0])
-    if n_nodes == 0:
-        raise ValueError("nodes must be non-empty")
-
-    lo = np.min(pts, axis=0)
-    hi = np.max(pts, axis=0)
-    root_center = 0.5 * (lo + hi)
-    span = float(np.max(hi - lo))
-    root_extent = max(span * (1.0 + 1e-5), 1e-12)
-    origin = root_center - 0.5 * root_extent
-
-    max_safe_depth = 30 if spec.dim == 2 else 20
-    if int(max_tree_depth) > max_safe_depth:
-        raise ValueError(
-            f"max_tree_depth={max_tree_depth} exceeds int64 key limit "
-            f"({max_safe_depth}) for dim={spec.dim}"
-        )
-    if leaf_depth is None:
-        d_leaf = _choose_leaf_depth(
-            pts,
-            origin,
-            root_extent,
-            max_leaf_nodes=max(4, int(max_leaf_nodes)),
-            max_tree_depth=max(1, int(max_tree_depth)),
-            min_leaf_depth=max(1, int(min_coarse_levels)),
-        )
-    else:
-        d_leaf = int(leaf_depth)
-        if d_leaf < 0 or d_leaf > max_safe_depth:
-            raise ValueError(
-                f"leaf_depth={leaf_depth} out of supported range "
-                f"[0, {max_safe_depth}] for dim={spec.dim}"
-            )
-
-    n_side = 1 << d_leaf
-    h_leaf = root_extent / float(n_side)
-    ijk_leaf = np.clip(
-        np.floor((pts - origin[None, :]) / h_leaf).astype(np.int64),
-        0,
-        n_side - 1,
-    )
-    if spec.dim == 2:
-        leaf_keys = ijk_leaf[:, 0] * n_side + ijk_leaf[:, 1]
-    else:
-        leaf_keys = (ijk_leaf[:, 0] * n_side + ijk_leaf[:, 1]) * n_side + ijk_leaf[
-            :, 2
-        ]
-
-    perm = np.argsort(leaf_keys, kind="stable").astype(np.int64)
-    inv_perm = np.empty_like(perm)
-    inv_perm[perm] = np.arange(n_nodes, dtype=np.int64)
-    keys_sorted = leaf_keys[perm]
-    _, first_idx, counts = np.unique(
-        keys_sorted, return_index=True, return_counts=True
-    )
-    leaf_starts = np.ascontiguousarray(first_idx, dtype=np.int64)
-    leaf_ends = np.ascontiguousarray(first_idx + counts, dtype=np.int64)
-    grid_cur = np.ascontiguousarray(ijk_leaf[perm[first_idx]], dtype=np.int64)
-
-    # Coarsen occupied boxes level-by-level until box count <= max_bottom_boxes
-    level_grids: list[np.ndarray] = [grid_cur]
-    level_depths: list[int] = [d_leaf]
-    parent_maps: list[np.ndarray] = []
-    orthant_maps: list[np.ndarray] = []
-    children_ptrs: list[np.ndarray] = []
-    children_id_lists: list[np.ndarray] = []
-
-    depth_cur = d_leaf
-    while depth_cur > 0 and (
-        grid_cur.shape[0] > max_bottom_boxes or len(level_grids) < min_coarse_levels
-    ):
-        parent_grid_raw = grid_cur >> 1
-        child_orth = (grid_cur & 1).astype(np.int64)
-        p_side = 1 << (depth_cur - 1)
-        if spec.dim == 2:
-            p_keys = parent_grid_raw[:, 0] * p_side + parent_grid_raw[:, 1]
-        else:
-            p_keys = (
-                parent_grid_raw[:, 0] * p_side + parent_grid_raw[:, 1]
-            ) * p_side + parent_grid_raw[:, 2]
-        uniq_p, first_p, inv_p = np.unique(
-            p_keys, return_index=True, return_inverse=True
-        )
-        n_parents = int(uniq_p.size)
-        parent_of = np.ascontiguousarray(inv_p, dtype=np.int64)
-
-        # Build CSR of children per parent
-        order_c = np.argsort(parent_of, kind="stable").astype(np.int64)
-        c_counts = np.bincount(parent_of, minlength=n_parents)
-        c_ptr = np.zeros(n_parents + 1, dtype=np.int64)
-        np.cumsum(c_counts, out=c_ptr[1:])
-
-        parent_maps.append(parent_of)
-        orthant_maps.append(child_orth)
-        children_ptrs.append(c_ptr)
-        children_id_lists.append(order_c)
-
-        grid_cur = np.ascontiguousarray(parent_grid_raw[first_p], dtype=np.int64)
-        depth_cur -= 1
-        level_grids.append(grid_cur)
-        level_depths.append(depth_cur)
-
-    n_levs = len(level_grids)
-    near_offs = _near_offsets_for_spec(spec)
-
-    # Compute exact List-1 near neighbors per level
-    list1_sets: list[list[set[int]]] = []
-    list1_arrays: list[tuple[np.ndarray, np.ndarray]] = []
-    for lev in range(n_levs):
-        g = level_grids[lev]
-        n_b = int(g.shape[0])
-        coord_to_id: dict[tuple[int, ...], int] = {
-            tuple(int(v) for v in g[b]): b for b in range(n_b)
-        }
-        tgts: list[int] = []
-        srcs: list[int] = []
-        neigh_sets: list[set[int]] = []
-        for b in range(n_b):
-            gb = g[b]
-            nset: set[int] = set()
-            for off in near_offs:
-                key = tuple(int(gb[a] + off[a]) for a in range(spec.dim))
-                nb = coord_to_id.get(key)
-                if nb is not None:
-                    nset.add(nb)
-                    tgts.append(b)
-                    srcs.append(nb)
-            neigh_sets.append(nset)
-        list1_sets.append(neigh_sets)
-        list1_arrays.append(
-            (np.asarray(tgts, dtype=np.int64), np.asarray(srcs, dtype=np.int64))
-        )
-
-    # Compute exact List-2 pairs per level (children of near parents not in List-1)
-    levels_out: list[BoxTreeLevel] = []
-    for lev in range(n_levs):
-        g = level_grids[lev]
-        d_cur = level_depths[lev]
-        h_cur = root_extent / float(1 << d_cur)
-        centers = np.ascontiguousarray(
-            origin[None, :] + (g.astype(np.float64) + 0.5) * h_cur,
-            dtype=np.float64,
-        )
-        l1_t, l1_s = list1_arrays[lev]
-
-        if lev < n_levs - 1:
-            p_of = parent_maps[lev]
-            c_orth = orthant_maps[lev]
-            p_list1 = list1_sets[lev + 1]
-            c_ptr = children_ptrs[lev]
-            c_ids = children_id_lists[lev]
-            l2_t_list: list[int] = []
-            l2_s_list: list[int] = []
-            for b in range(g.shape[0]):
-                pb = int(p_of[b])
-                near_b = list1_sets[lev][b]
-                for p_nb in p_list1[pb]:
-                    for idx_c in range(int(c_ptr[p_nb]), int(c_ptr[p_nb + 1])):
-                        nb = int(c_ids[idx_c])
-                        if nb not in near_b:
-                            l2_t_list.append(b)
-                            l2_s_list.append(nb)
-            l2_t = np.asarray(l2_t_list, dtype=np.int64)
-            l2_s = np.asarray(l2_s_list, dtype=np.int64)
-        else:
-            p_of = None
-            c_orth = None
-            # Bottom level: every non-List-1 pair is in bottom List-2
-            n_b = int(g.shape[0])
-            l2_t_list = []
-            l2_s_list = []
-            for b in range(n_b):
-                near_b = list1_sets[lev][b]
-                for nb in range(n_b):
-                    if nb not in near_b:
-                        l2_t_list.append(b)
-                        l2_s_list.append(nb)
-            l2_t = np.asarray(l2_t_list, dtype=np.int64)
-            l2_s = np.asarray(l2_s_list, dtype=np.int64)
-
-        levels_out.append(
-            BoxTreeLevel(
-                level=lev,
-                tree_depth=d_cur,
-                box_extent=h_cur,
-                grid_coords=g,
-                centers=centers,
-                parent_of=p_of,
-                child_orthants=c_orth,
-                children_ptr=children_ptrs[lev - 1] if lev > 0 else None,
-                children_ids=children_id_lists[lev - 1] if lev > 0 else None,
-                list1_tgt=l1_t,
-                list1_src=l1_s,
-                list2_tgt=l2_t,
-                list2_src=l2_s,
-            )
-        )
-
-    return OccupiedBoxTree(
+    return build_occupied_box_tree_from_offsets(
+        nodes,
         dim=spec.dim,
-        root_center=root_center,
-        root_extent=root_extent,
-        n_nodes=n_nodes,
-        leaf_depth=d_leaf,
-        perm=perm,
-        inv_perm=inv_perm,
-        leaf_starts=leaf_starts,
-        leaf_ends=leaf_ends,
-        levels=tuple(levels_out),
+        near_offsets=_near_offsets_for_spec(spec),
+        max_leaf_nodes=max_leaf_nodes,
+        max_bottom_boxes=max_bottom_boxes,
+        max_tree_depth=max_tree_depth,
+        leaf_depth=leaf_depth,
+        min_coarse_levels=min_coarse_levels,
     )
 
 
@@ -3270,9 +2620,10 @@ def auto_multigrid_config(
 class OrthonormalBoxLevel:
     """Per-level orthonormal bases, sparse List-1/List-2 blocks, and smoothers.
 
-    Indexing matches :class:`OccupiedBoxTree`: ``level = 0`` is the finest
-    compressed box level (one box per occupied leaf box, with ``r_pad`` modal
-    DOFs per box), and ``level = n_levels - 1`` is the coarsest bottom level.
+    Indexing matches :class:`~volumential.tree.occupied.OccupiedBoxTree`:
+    ``level = 0`` is the finest compressed box level (one box per occupied leaf
+    box, with ``r_pad`` modal DOFs per box), and ``level = n_levels - 1`` is the
+    coarsest bottom level.
     """
 
     level: int

@@ -43,23 +43,30 @@ to extreme high-frequency regimes (:math:`k D \\ge 10^5`):
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import hashlib
 import math
-import os
-import platform
-import shutil
-import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from scipy.special import hankel1, hankel1e, jv, jve
+
+from volumential._runtime.native_compile import (
+    DEFAULT_OPENMP_FAST_FLAGS,
+    CachedNativeLibrary,
+    as_f64_ptr as _ptr_f64,
+    as_i32_ptr as _ptr_i32,
+)
+from volumential.tree.adaptive import (
+    adaptive_tree_to_pair_dict,
+    build_adaptive_tree_numpy,
+)
+from volumential.tree.geometry import (
+    canonical_list2_offsets_2d,
+    normalize_points,
+)
 
 
 #: Supported 2D Helmholtz kernel normalizations.
@@ -3055,84 +3062,6 @@ int test_fft_235_c(
 # 2. Thread-Safe On-Demand Shared-Library Compiler & Loader
 # ---------------------------------------------------------------------------
 
-_LIB_LOCK = threading.Lock()
-_LIB_STATE: dict[str, Any] = {"lib": None, "tried": False}
-
-
-def _neutral_isa_fingerprint() -> str:
-    """Return a neutral CPU ISA / compiler fingerprint for shared-library caching."""
-    parts = [
-        platform.system(),
-        platform.machine(),
-        f"ptr{ctypes.sizeof(ctypes.c_void_p)}",
-    ]
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.is_file():
-        with contextlib.suppress(OSError):
-            text = cpuinfo.read_text(encoding="utf-8", errors="ignore")
-            for line in text.splitlines():
-                if line.lower().startswith("flags") or line.lower().startswith(
-                    "features"
-                ):
-                    _, _, vals = line.partition(":")
-                    feats = sorted(
-                        f
-                        for f in vals.split()
-                        if f
-                        in {
-                            "avx",
-                            "avx2",
-                            "fma",
-                            "avx512f",
-                            "avx512dq",
-                            "avx512vl",
-                            "sse4_2",
-                            "asimd",
-                            "neon",
-                        }
-                    )
-                    parts.append(",".join(feats))
-                    break
-    return "|".join(parts)
-
-
-def _find_compiler() -> str | None:
-    """Locate an available C99 compiler executable."""
-    for env_var in ("VOLUMENTIAL_CC", "CC"):
-        val = os.environ.get(env_var)
-        if val and shutil.which(val):
-            return val
-    for cand in ("gcc", "clang", "cc"):
-        found = shutil.which(cand)
-        if found:
-            return found
-    return None
-
-
-def _get_cache_dir() -> Path:
-    """Return a private per-user directory for compiled shared libraries."""
-    override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
-    if override:
-        base = Path(override) / "wideband_helmholtz_2d"
-    else:
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        root = Path(xdg) if xdg else Path(tempfile.gettempdir())
-        uid = getattr(os, "getuid", lambda: 0)()
-        base = root / f"volumential_wideband_h2d_{uid}"
-    base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(base, 0o700)
-    if base.is_symlink():
-        raise PermissionError(f"Refusing to use symlinked cache directory: {base}")
-    if hasattr(os, "getuid"):
-        st = base.lstat()
-        if st.st_uid != os.getuid():
-            raise PermissionError(
-                f"Cache directory {base} is not owned by current user"
-            )
-    return base
-
-
 def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
     """Attach exact ``ctypes`` argument and return types to all C99 entry points."""
     c_i32 = ctypes.c_int32
@@ -3556,106 +3485,23 @@ def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
     lib.test_fft_235_c.restype = c_int
 
 
+_NATIVE_LIB = CachedNativeLibrary(
+    source=_C_SOURCE,
+    lib_prefix="libwideband_h2d",
+    cache_namespace="wideband_helmholtz_2d",
+    bind_signatures=_bind_c_prototypes,
+    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
+)
+
+
 def _load_c_lib() -> ctypes.CDLL | None:
     """Compile (once, with disk caching) and load the C99+OpenMP kernel library."""
-    with _LIB_LOCK:
-        cached = _LIB_STATE["lib"]
-        if cached is not None:
-            return cached
-        if _LIB_STATE["tried"]:
-            return None
-        _LIB_STATE["tried"] = True
-
-        cc = _find_compiler()
-        if cc is None:
-            return None
-
-        key_src = f"{_C_SOURCE}|{_neutral_isa_fingerprint()}|{Path(cc).name}"
-        digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:20]
-        ext = ".dylib" if platform.system() == "Darwin" else ".so"
-        cache_dir = _get_cache_dir()
-        so_path = cache_dir / f"libwideband_h2d_{digest}{ext}"
-
-        if not so_path.is_file():
-            tmp_c = cache_dir / f"wideband_h2d_{digest}_{os.getpid()}.c"
-            tmp_so = cache_dir / f"libwideband_h2d_{digest}_{os.getpid()}{ext}"
-            try:
-                tmp_c.write_text(_C_SOURCE, encoding="utf-8")
-                shared_flag = (
-                    "-dynamiclib" if platform.system() == "Darwin" else "-shared"
-                )
-                flag_sets = [
-                    [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fPIC",
-                        "-march=native",
-                        "-fopenmp",
-                        shared_flag,
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ],
-                    [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fPIC",
-                        "-fopenmp",
-                        shared_flag,
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ],
-                    [
-                        cc,
-                        "-O3",
-                        "-std=c99",
-                        "-fPIC",
-                        shared_flag,
-                        str(tmp_c),
-                        "-o",
-                        str(tmp_so),
-                        "-lm",
-                    ],
-                ]
-                built = False
-                for cmd in flag_sets:
-                    proc = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if proc.returncode == 0 and tmp_so.is_file():
-                        built = True
-                        break
-                if not built:
-                    return None
-                os.replace(tmp_so, so_path)
-            except OSError:
-                return None
-            finally:
-                with contextlib.suppress(OSError):
-                    tmp_c.unlink()
-                with contextlib.suppress(OSError):
-                    tmp_so.unlink()
-
-        try:
-            lib = ctypes.CDLL(str(so_path))
-            _bind_c_prototypes(lib)
-            _LIB_STATE["lib"] = lib
-            return lib
-        except OSError:
-            return None
+    return _NATIVE_LIB.load()
 
 
 def wideband_helmholtz_2d_c_available() -> bool:
     """Return ``True`` when the compiled C99+OpenMP backend is available."""
-    return _load_c_lib() is not None
+    return _NATIVE_LIB.is_available()
 
 
 # ---------------------------------------------------------------------------
@@ -3667,15 +3513,9 @@ def _build_canonical_list2_offsets() -> tuple[
     np.ndarray, dict[tuple[int, int], int]
 ]:
     """Return 40 canonical List-2 integer offsets ``(dx, dy)`` and inverse map."""
-    offsets: list[tuple[int, int]] = []
-    mapping: dict[tuple[int, int], int] = {}
-    for dy in range(-3, 4):
-        for dx in range(-3, 4):
-            if abs(dx) <= 1 and abs(dy) <= 1:
-                continue
-            mapping[(dx, dy)] = len(offsets)
-            offsets.append((dx, dy))
-    return np.asarray(offsets, dtype=np.int32), mapping
+    arr = canonical_list2_offsets_2d()
+    mapping = {(int(dx), int(dy)): i for i, (dx, dy) in enumerate(arr)}
+    return arr, mapping
 
 
 _CANONICAL_L2_OFFSETS, _CANONICAL_L2_MAP = _build_canonical_list2_offsets()
@@ -4189,31 +4029,10 @@ def _normalize_points_2d(
     name: str,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Normalize a 2D point cloud into contiguous FP64 ``(x, y)`` arrays."""
-    arr = np.asarray(pts, dtype=np.float64)
-    if arr.ndim != 2:
-        raise ValueError(f"{name} must be a 2D array, got shape {arr.shape}")
-    if layout == "2xN":
-        if arr.shape[0] != 2:
-            raise ValueError(
-                f"{name} with layout='2xN' must have shape (2, N), got {arr.shape}"
-            )
-        x, y = arr[0], arr[1]
-    elif layout == "Nx2":
-        if arr.shape[1] != 2:
-            raise ValueError(
-                f"{name} with layout='Nx2' must have shape (N, 2), got {arr.shape}"
-            )
-        x, y = arr[:, 0], arr[:, 1]
-    elif arr.shape[0] == 2 and arr.shape[1] != 2:
-        x, y = arr[0], arr[1]
-    elif arr.shape[1] == 2 and arr.shape[0] != 2:
-        x, y = arr[:, 0], arr[:, 1]
-    elif arr.shape == (2, 2):
-        x, y = arr[0], arr[1]
-    else:
-        raise ValueError(f"{name} must have shape (2, N) or (N, 2), got {arr.shape}")
-    return np.ascontiguousarray(x, dtype=np.float64), np.ascontiguousarray(
-        y, dtype=np.float64
+    coords, _ = normalize_points(pts, dim=2, layout=layout, name=name)
+    return (
+        np.ascontiguousarray(coords[0], dtype=np.float64),
+        np.ascontiguousarray(coords[1], dtype=np.float64),
     )
 
 
@@ -4301,215 +4120,18 @@ def _build_tree_and_lists_numpy(
     max_level: int,
 ) -> dict[str, Any]:
     """Pure-NumPy fallback builder for the adaptive quadtree and Lists 1--4."""
-    n_src = sx.shape[0]
-    n_tgt = tx.shape[0]
-    src_perm = np.arange(n_src, dtype=np.int32)
-    tgt_perm = src_perm.copy() if same_src_tgt else np.arange(n_tgt, dtype=np.int32)
-
-    levels: list[int] = [0]
-    ixs: list[int] = [0]
-    iys: list[int] = [0]
-    parents: list[int] = [-1]
-    children: list[list[int]] = [[-1, -1, -1, -1]]
-    src_starts: list[int] = [0]
-    src_ends: list[int] = [n_src]
-    tgt_starts: list[int] = [0]
-    tgt_ends: list[int] = [n_tgt]
-    is_leaves: list[int] = [1]
-    cxs: list[float] = [root_cx]
-    cys: list[float] = [root_cy]
-    sides: list[float] = [root_side]
-    colleagues: list[list[int]] = [[0]]
-
-    lvl_start = [0]
-    lvl_end = [1]
-    actual_max_level = 0
-
-    for lvl in range(max_level):
-        b0, b1 = lvl_start[lvl], lvl_end[lvl]
-        next_start = len(levels)
-        for b in range(b0, b1):
-            ns = src_ends[b] - src_starts[b]
-            nt = tgt_ends[b] - tgt_starts[b]
-            if ns <= ncrit and nt <= ncrit:
-                is_leaves[b] = 1
-                continue
-            is_leaves[b] = 0
-            cx, cy = cxs[b], cys[b]
-            h_ch = 0.5 * sides[b]
-
-            s_ids = src_perm[src_starts[b] : src_ends[b]]
-            sq = ((sx[s_ids] >= cx).astype(np.int32)) | (
-                ((sy[s_ids] >= cy).astype(np.int32)) << 1
-            )
-            s_order = np.argsort(sq, kind="stable")
-            src_perm[src_starts[b] : src_ends[b]] = s_ids[s_order]
-            scnt = np.bincount(sq, minlength=4)
-            soff = src_starts[b] + np.concatenate(([0], np.cumsum(scnt)))
-
-            if same_src_tgt:
-                toff = soff
-            else:
-                t_ids = tgt_perm[tgt_starts[b] : tgt_ends[b]]
-                tq = ((tx[t_ids] >= cx).astype(np.int32)) | (
-                    ((ty[t_ids] >= cy).astype(np.int32)) << 1
-                )
-                t_order = np.argsort(tq, kind="stable")
-                tgt_perm[tgt_starts[b] : tgt_ends[b]] = t_ids[t_order]
-                tcnt = np.bincount(tq, minlength=4)
-                toff = tgt_starts[b] + np.concatenate(([0], np.cumsum(tcnt)))
-
-            for q in range(4):
-                if soff[q] == soff[q + 1] and toff[q] == toff[q + 1]:
-                    continue
-                cid = len(levels)
-                children[b][q] = cid
-                levels.append(lvl + 1)
-                ixs.append(2 * ixs[b] + (q & 1))
-                iys.append(2 * iys[b] + ((q >> 1) & 1))
-                parents.append(b)
-                children.append([-1, -1, -1, -1])
-                src_starts.append(int(soff[q]))
-                src_ends.append(int(soff[q + 1]))
-                tgt_starts.append(int(toff[q]))
-                tgt_ends.append(int(toff[q + 1]))
-                is_leaves.append(1)
-                cxs.append(cx + (0.5 if (q & 1) else -0.5) * h_ch)
-                cys.append(cy + (0.5 if ((q >> 1) & 1) else -0.5) * h_ch)
-                sides.append(h_ch)
-                colleagues.append([])
-
-        if len(levels) == next_start:
-            break
-        actual_max_level = lvl + 1
-        lvl_start.append(next_start)
-        lvl_end.append(len(levels))
-
-    if same_src_tgt:
-        tgt_perm = src_perm.copy()
-
-    for lvl in range(1, actual_max_level + 1):
-        for b in range(lvl_start[lvl], lvl_end[lvl]):
-            p = parents[b]
-            bx, by = ixs[b], iys[b]
-            cols: list[int] = []
-            for pc in colleagues[p]:
-                for cand in children[pc]:
-                    if cand < 0:
-                        continue
-                    if abs(ixs[cand] - bx) <= 1 and abs(iys[cand] - by) <= 1:
-                        cols.append(cand)
-            colleagues[b] = cols
-
-    def _adjacent(a: int, b: int) -> bool:
-        la, lb = levels[a], levels[b]
-        if la <= lb:
-            sh = lb - la
-            ax0, ax1 = ixs[a] << sh, (ixs[a] + 1) << sh
-            ay0, ay1 = iys[a] << sh, (iys[a] + 1) << sh
-            bx0, bx1, by0, by1 = ixs[b], ixs[b] + 1, iys[b], iys[b] + 1
-        else:
-            sh = la - lb
-            ax0, ax1, ay0, ay1 = ixs[a], ixs[a] + 1, iys[a], iys[a] + 1
-            bx0, bx1 = ixs[b] << sh, (ixs[b] + 1) << sh
-            by0, by1 = iys[b] << sh, (iys[b] + 1) << sh
-        return ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1
-
-    l1_t: list[int] = []
-    l1_s: list[int] = []
-    l2_t: list[int] = []
-    l2_s: list[int] = []
-    l3_t: list[int] = []
-    l3_s: list[int] = []
-    l4_t: list[int] = []
-    l4_s: list[int] = []
-
-    n_boxes = len(levels)
-    for b in range(n_boxes):
-        b_has_tgt = tgt_ends[b] > tgt_starts[b]
-        b_has_src = src_ends[b] > src_starts[b]
-        if b_has_tgt and levels[b] >= 2:
-            p = parents[b]
-            bx, by = ixs[b], iys[b]
-            for pc in colleagues[p]:
-                for cand in children[pc]:
-                    if cand < 0 or src_ends[cand] <= src_starts[cand]:
-                        continue
-                    if abs(bx - ixs[cand]) > 1 or abs(by - iys[cand]) > 1:
-                        l2_t.append(b)
-                        l2_s.append(cand)
-        if not is_leaves[b]:
-            continue
-        if b_has_tgt and b_has_src:
-            l1_t.append(b)
-            l1_s.append(b)
-        for c in colleagues[b]:
-            if c == b:
-                continue
-            if is_leaves[c]:
-                if b_has_tgt and src_ends[c] > src_starts[c]:
-                    l1_t.append(b)
-                    l1_s.append(c)
-            else:
-                stack = [ch for ch in children[c] if ch >= 0]
-                while stack:
-                    d = stack.pop()
-                    if not _adjacent(b, d):
-                        if b_has_tgt and src_ends[d] > src_starts[d]:
-                            l3_t.append(b)
-                            l3_s.append(d)
-                        if b_has_src and tgt_ends[d] > tgt_starts[d]:
-                            l4_t.append(d)
-                            l4_s.append(b)
-                    elif is_leaves[d]:
-                        if b_has_tgt and src_ends[d] > src_starts[d]:
-                            l1_t.append(b)
-                            l1_s.append(d)
-                        if b_has_src and tgt_ends[d] > tgt_starts[d]:
-                            l1_t.append(d)
-                            l1_s.append(b)
-                    else:
-                        stack.extend(ch for ch in children[d] if ch >= 0)
-
-    return {
-        "n_boxes": n_boxes,
-        "max_level": actual_max_level,
-        "lvl_start": np.asarray(lvl_start, dtype=np.int32),
-        "lvl_end": np.asarray(lvl_end, dtype=np.int32),
-        "level": np.asarray(levels, dtype=np.int32),
-        "ix": np.asarray(ixs, dtype=np.int32),
-        "iy": np.asarray(iys, dtype=np.int32),
-        "parent": np.asarray(parents, dtype=np.int32),
-        "children": np.asarray(children, dtype=np.int32),
-        "src_start": np.asarray(src_starts, dtype=np.int32),
-        "src_end": np.asarray(src_ends, dtype=np.int32),
-        "tgt_start": np.asarray(tgt_starts, dtype=np.int32),
-        "tgt_end": np.asarray(tgt_ends, dtype=np.int32),
-        "is_leaf": np.asarray(is_leaves, dtype=np.int32),
-        "cx": np.asarray(cxs, dtype=np.float64),
-        "cy": np.asarray(cys, dtype=np.float64),
-        "side": np.asarray(sides, dtype=np.float64),
-        "src_perm": src_perm,
-        "tgt_perm": tgt_perm,
-        "l1_t": np.asarray(l1_t, dtype=np.int32),
-        "l1_s": np.asarray(l1_s, dtype=np.int32),
-        "l2_t": np.asarray(l2_t, dtype=np.int32),
-        "l2_s": np.asarray(l2_s, dtype=np.int32),
-        "l3_t": np.asarray(l3_t, dtype=np.int32),
-        "l3_s": np.asarray(l3_s, dtype=np.int32),
-        "l4_t": np.asarray(l4_t, dtype=np.int32),
-        "l4_s": np.asarray(l4_s, dtype=np.int32),
-    }
-
-
-def _ptr_f64(arr: np.ndarray) -> Any:
-    """Return a typed ``double*`` pointer for a contiguous FP64 NumPy array."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-
-
-def _ptr_i32(arr: np.ndarray) -> Any:
-    """Return a typed ``int32_t*`` pointer for a contiguous int32 NumPy array."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    src = np.vstack((sx, sy))
+    tgt = None if same_src_tgt else np.vstack((tx, ty))
+    tree = build_adaptive_tree_numpy(
+        2,
+        src,
+        tgt,
+        np.array([root_cx, root_cy], dtype=np.float64),
+        float(root_side),
+        int(ncrit),
+        int(max_level),
+    )
+    return adaptive_tree_to_pair_dict(tree, key_style="wh2d")
 
 
 # ---------------------------------------------------------------------------

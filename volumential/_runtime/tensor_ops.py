@@ -17,11 +17,9 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
 from loopty import (
     Arr,
     Const,
@@ -61,6 +59,8 @@ from loopty.math import (
 from volumential._runtime.device import (
     attach_event,
     choose_gpu_2d_wg,
+    cl,
+    cla,
     collect_events,
     ensure_contiguous_device,
     resolve_transform_kind,
@@ -71,6 +71,11 @@ from volumential._runtime.schedule import (
     parallel_1d,
     parallel_2d,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
 
 
 T_any = DType("T_any", default=Real)
