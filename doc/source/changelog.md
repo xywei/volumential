@@ -18,11 +18,11 @@ Tables and numerics
   again in later solves. On trees with 64 to 3000 leaves a later solve is 1.25 to 4.2
   times faster on one thread and 1.4 to 7.3 times on 4 threads with AVX-512, and 1.1 to
   3.3 and 1.3 to 5.1 times with AVX2, small trees most. A
-  program that solves once gains nothing: its first solve takes as long as before or up
-  to a tenth longer. Results are the same to the last bit. A solver keeps more memory
-  between two solves. Index arrays of its plans become read-only in the first solve,
-  and a second thread that uses the same solver waits for the first. OpenCL is
-  unchanged.
+  program that solves once gains nothing: its first solve takes up to a tenth longer, and
+  up to a fifth on small uniform grids. Results are the same to the last bit. A solver
+  keeps more memory between two solves. Index arrays of its plans become read-only in
+  the first solve, and a second thread that calls `solve` or `solve_batch` of the same
+  solver waits for the first. OpenCL is unchanged.
 
 : [#473](https://github.com/xywei/volumential/pull/473): plane waves for List 3 and
   List 4 of 3D Laplace

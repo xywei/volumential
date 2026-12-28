@@ -60,10 +60,18 @@ without it. OpenCL is not touched.
   view that was taken before, and another array that is put into a plan by hand.
 - **Failure.** A stage that raises an error drops its steps. The next solve starts
   afresh.
-- **Two threads.** A second Python thread that uses the same solver waits until the
-  first one is done. Two solvers do not wait for each other.
-- **Copies.** A copy or a pickle of a solver starts with nothing kept.
-- **Memory** goes away with the solver. `solver._solver_calls.clear()` frees it earlier.
+- **Two threads.** With compiled C, a second Python thread that calls `solve` or
+  `solve_batch` of the same solver waits until the first one is done. This includes the
+  solves that keep nothing: `list1_only`, `traversal_mode="explicit_csr"` and lists that
+  are streamed from outside main memory. Two solvers do not wait for each other. Single
+  stages called by hand, and a solver given to
+  {func}`~volumential.fmm.native_driver.drive_native_fmm` directly, do not wait.
+- **Interrupts.** After a `KeyboardInterrupt` in a solve the next solve is right.
+- **Copies.** A shallow copy (`copy.copy`) of a solver shares the kept calls and the
+  lock with the original, so the two wait for each other. These solvers cannot be
+  deep-copied or pickled, which was so before.
+- **Memory** goes away with the solver, for the two adaptive engines at the next garbage
+  collection. `solver._solver_calls.clear()` frees it earlier.
 
 ## What it gives
 
@@ -84,9 +92,10 @@ uniform grids use the uniform solver, the two adaptive trees
 | deep adaptive, 869 leaves, order 6 | 187704 | 1e-6 | 129 to 56 | 2.3 | 91 to 21 | 4.5 |
 | deep adaptive, 1884 leaves, order 6 | 406944 | 1e-8 | 353 to 241 | 1.5 | 178 to 76 | 2.4 |
 
-The first solve of a new solver takes about as long as before, up to a tenth longer in
-these cases (12.5 against 13.6 ms on a uniform grid, 0.37 against 0.41 s on the
-smallest deep tree). The memory of the process grew by up to 0.2 GB. A batch of 4 or 8
+The first solve of a new solver takes longer than before: up to a fifth on small uniform
+grids (13.1 against 15.7 ms at `tol` 1e-4 and 15.3 against 18.6 ms at 1e-5, on one
+thread), and up to a tenth on the adaptive trees (0.37 against 0.41 s on the smallest
+deep tree). The memory of the process grew by up to 0.2 GB. A batch of 4 or 8
 right-hand sides gains as much as a single one, or somewhat less where the columns
 share their matrix products (2.3 to 4.5 times).
 
