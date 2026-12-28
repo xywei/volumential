@@ -33,7 +33,6 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
@@ -42,9 +41,8 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from volumential._runtime.native_c_backend import (
-    BoundCalls,
-    HostScratchPool,
     NativeCUnavailableError,
+    SolverCalls,
     native_c_cache_dir,
     probe_c_compiler,
 )
@@ -2399,6 +2397,7 @@ class _PureHostExpM2LHierarchy:
         precision_policy: PrecisionPolicy | None = None,
         use_merge_shift: bool = True,
         m2m_mode: str = "auto",
+        calls: SolverCalls | None = None,
     ) -> None:
         self.level = int(level)
         self.nlevels = self.level + 1
@@ -2458,14 +2457,9 @@ class _PureHostExpM2LHierarchy:
         else:
             self._par_xor = np.zeros((1, 1), dtype=np.int32)
 
-        self._scratch = HostScratchPool()
-        # Level arrays that stay where they are, and the bound calls on them.
-        self._levels: (
-            tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None
-        ) = None
-        self._bound: defaultdict[tuple[str, int], BoundCalls] = defaultdict(
-            BoundCalls
-        )
+        # Arrays and bound calls that stay from one solve to the next.
+        self._solver_calls = SolverCalls() if calls is None else calls
+        self._scratch = self._solver_calls.scratch
 
         # Build per-level active integer coordinates from leaves upward to level 2
         self.coords_by_level: dict[int, np.ndarray] = {}
@@ -2524,28 +2518,32 @@ class _PureHostExpM2LHierarchy:
         Returns
         -------
         tuple[np.ndarray, float, float, float]
-            ``(leaf_locals, t_m2m_s, t_m2l_s, t_l2l_s)``. The next call
-            writes to the same ``leaf_locals`` again.
+            ``(leaf_locals, t_m2m_s, t_m2l_s, t_l2l_s)``. Inside a solve of the
+            owner, the next call writes to the same ``leaf_locals`` again.
         """
         dt = self.work_dtype
         if self.level < 2:
             return np.zeros_like(leaf_mpoles, dtype=dt), 0.0, 0.0, 0.0
+        calls = self._solver_calls
+        if calls.enabled and not calls.active:
+            with calls.solving():
+                leaf_locals, *times = self.run_m2m_m2l_l2l(leaf_mpoles)
+                return calls.release(leaf_locals), *times
 
-        if self._levels is None:
-            shapes = {
-                lev: (int(self.coords_by_level[lev].shape[0]), self.n_sh)
-                for lev in range(2, self.nlevels)
-            }
-            self._levels = (
-                {lev: np.empty(sh, dtype=dt) for lev, sh in shapes.items()},
-                {lev: np.empty(sh, dtype=dt) for lev, sh in shapes.items()},
-            )
-        mpoles, locals_by_lev = self._levels
-        np.copyto(mpoles[self.level], leaf_mpoles, casting="same_kind")
-        for lev in range(2, self.nlevels):
-            if lev < self.level:
-                mpoles[lev].fill(0)
-            locals_by_lev[lev].fill(0)
+        shapes = {
+            lev: (int(self.coords_by_level[lev].shape[0]), self.n_sh)
+            for lev in range(2, self.nlevels)
+        }
+        mpoles = {
+            lev: calls.zeros(f"mpole {lev}", shape, dt)
+            for lev, shape in shapes.items()
+            if lev < self.level
+        }
+        mpoles[self.level] = calls.hold(f"mpole {self.level}", leaf_mpoles, dt)
+        locals_by_lev = {
+            lev: calls.zeros(f"local {lev}", shape, dt)
+            for lev, shape in shapes.items()
+        }
 
         # Upward pass: M2M
         t0 = time.perf_counter()
@@ -2554,7 +2552,8 @@ class _PureHostExpM2LHierarchy:
             if hplan is None:
                 continue
             if hplan.use_rsr_m2m:
-                self._bound["m2m", plev].run(
+                calls.run(
+                    ("m2m", plev),
                     run_exp_rsr_m2m_native_c,
                     None,
                     hplan,
@@ -2563,7 +2562,8 @@ class _PureHostExpM2LHierarchy:
                     self._scratch,
                 )
             else:
-                self._bound["m2m", plev].run(
+                calls.run(
+                    ("m2m", plev),
                     run_exp_m2m_native_c,
                     None,
                     hplan,
@@ -2578,7 +2578,8 @@ class _PureHostExpM2LHierarchy:
         # Far-field: 6-cone merge-and-shift ExpM2L
         t0 = time.perf_counter()
         for lev in range(2, self.nlevels):
-            self._bound["m2l", lev].run(
+            calls.run(
+                ("m2l", lev),
                 run_exp_level_m2l_native_c,
                 None,
                 self.m2l_plans[lev],
@@ -2596,7 +2597,8 @@ class _PureHostExpM2LHierarchy:
             if hplan is None:
                 continue
             if hplan.use_rsr_m2m:
-                self._bound["l2l", plev].run(
+                calls.run(
+                    ("l2l", plev),
                     run_exp_rsr_l2l_native_c,
                     None,
                     hplan,
@@ -2605,7 +2607,8 @@ class _PureHostExpM2LHierarchy:
                     self._scratch,
                 )
             else:
-                self._bound["l2l", plev].run(
+                calls.run(
+                    ("l2l", plev),
                     run_exp_l2l_native_c,
                     None,
                     hplan,
@@ -3772,7 +3775,8 @@ class FastNativeVolumeFMM:
         self.box_extent: float = self.root_extent / float(self.nb)
         self._box_vol: float = self.box_extent**3
         self._lib = _get_fast_native_clib()
-        self._solve_lock = threading.Lock()
+        # Arrays and bound calls that stay from one solve to the next.
+        self._solver_calls = SolverCalls()
 
         # Canonical 3D Gauss-Legendre nodes on [-0.5, 0.5]^3 and box weights
         xi_1d, w_1d = leggauss(eff_q)
@@ -3834,6 +3838,7 @@ class FastNativeVolumeFMM:
                     precision_policy=base.precision_policy,
                     use_merge_shift=bool(eff_ms),
                     m2m_mode=eff_m2m,
+                    calls=self._solver_calls,
                 )
             )
             self.order: int = self._hierarchy.order
@@ -4164,7 +4169,7 @@ class FastNativeVolumeFMM:
                 f"or ({self.n_dof},), got {arr.shape!r}"
             )
 
-        with self._solve_lock:
+        with self._solver_calls.solving():
             t_total0 = time.perf_counter()
             t_near = 0.0
             u_near: np.ndarray | None = None
@@ -4218,7 +4223,12 @@ class FastNativeVolumeFMM:
 
                     # Single BLAS GEMM P2M (unit GL weights folded into _p2m_w_mat)
                     t0 = time.perf_counter()
-                    leaf_mpoles = f_boxes_w @ self._p2m_w_mat
+                    leaf_mpoles = self._solver_calls.empty(
+                        f"mpole {self.level}",
+                        (self.n_boxes, self._p2m_w_mat.shape[1]),
+                        w_dt,
+                    )
+                    np.matmul(f_boxes_w, self._p2m_w_mat, out=leaf_mpoles)
                     t_p2m = time.perf_counter() - t0
 
                     leaf_locals, t_m2m, t_m2l, t_l2l = (
@@ -4265,7 +4275,7 @@ class FastNativeVolumeFMM:
             self.last_timing = timing
             if timing_data is not None:
                 timing_data.update(timing.to_dict())
-            return u_out.reshape(orig_shape)
+            return self._solver_calls.release(u_out).reshape(orig_shape)
 
 
 def make_fast_native_volume_fmm(

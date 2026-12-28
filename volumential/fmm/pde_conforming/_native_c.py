@@ -35,6 +35,8 @@ from volumential._runtime.native_c_backend import (
     HostScratchPool,
     NativeCKernel,
     compile_native_c_schedule,
+    keep_pool,
+    packed,
     zero_array_native_c,
 )
 from volumential.fmm.pde_conforming.kernels import (
@@ -864,7 +866,7 @@ def _maybe_add_disp_mass_native_c(
     if box_disp_mass is None or n_pairs <= 0:
         return
     assert csr_starts is not None and pair_sbox is not None
-    col0 = np.ascontiguousarray(u_h[:n_tboxes, 0])
+    col0 = packed(u_h[:n_tboxes, 0])
     knl = _add_disp_knl(np.dtype(u_h.dtype).str)
     knl(
         pair_sbox=Rows(
@@ -902,6 +904,7 @@ def run_orbit_resident_list1_native_c(
     n_src_val, n_tgt_val = int(src_arr.shape[1]), int(u_h.shape[1])
     ot = _get_orbit_tables_host(queue, orbit_tables)
     op = _get_orbit_plan_host(queue, orbit_plan)
+    scratch_pool = keep_pool(op.scratch)
 
     # Fast register-tiled AVX-512 GEMM step path for dense / FP16 / SVD orbit plans
     zero_array_native_c(u_h)
@@ -944,10 +947,10 @@ def run_orbit_resident_list1_native_c(
                 for s in grp
                 if s.orbit_id in ot.svd_ranks
             )
-            svd_tmp_buf = op.scratch.get("svd_tmp", (max_rows * max_rank,), val_dt)
+            svd_tmp_buf = scratch_pool.get("svd_tmp", (max_rows * max_rank,), val_dt)
 
     has_non_id_tf = any(tf_id != 0 for tf_id, _ in op.steps_by_tgt_tf)
-    u_pi = op.scratch.get("u_pi", u_h.shape, val_dt) if has_non_id_tf else None
+    u_pi = scratch_pool.get("u_pi", u_h.shape, val_dt) if has_non_id_tf else None
     fp16_unpack_buf: np.ndarray | None = None
     last_unpacked_oid: int | None = None
 
@@ -959,7 +962,7 @@ def run_orbit_resident_list1_native_c(
             return ot.T_orbits_packed[oid]
         assert ot.fp16_bits is not None and ot.fp16_scales is not None
         if fp16_unpack_buf is None:
-            fp16_unpack_buf = op.scratch.get(
+            fp16_unpack_buf = scratch_pool.get(
                 "fp16_orb", (n_src_val, n_tgt_val), np.float32
             )
         if last_unpacked_oid != oid:
@@ -1033,7 +1036,7 @@ def run_orbit_resident_list1_native_c(
             t_orb = _get_dense_orbit(oid)
             bc_idx = int(step.b_code) & 7
             n_p = int(step.n_pairs)
-            x_pack = op.scratch.get("x_pack", (n_p, n_src_val), val_dt)
+            x_pack = scratch_pool.get("x_pack", (n_p, n_src_val), val_dt)
             pack_knl(
                 src_l2=src_arr,
                 src_perm=src_perm_row,
@@ -1203,6 +1206,7 @@ def run_stream_plan_list1_native_c(
         return u_h
 
     val_dt = np.dtype(u_h.dtype)
+    scratch_pool = keep_pool(sp.scratch)
     src_arr = np.ascontiguousarray(src_l2, dtype=val_dt)
     n_src_val = int(src_arr.shape[1])
     n_tgt_val = int(u_h.shape[1])
@@ -1222,7 +1226,7 @@ def run_stream_plan_list1_native_c(
             cid = step.case_id
             if fp16_bits_host is not None and fp16_scales_host is not None:
                 if fp16_buf is None:
-                    fp16_buf = sp.scratch.get(
+                    fp16_buf = scratch_pool.get(
                         "fp16_case", (n_src_val, n_tgt_val), np.float32
                     )
                 if last_fp16_cid != cid:
@@ -1268,7 +1272,7 @@ def run_stream_plan_list1_native_c(
             else int(s.n_pairs)
             for s in svd_steps
         )
-        svd_tmp = sp.scratch.get("svd_tmp", (max_rows * max_rank,), val_dt)
+        svd_tmp = scratch_pool.get("svd_tmp", (max_rows * max_rank,), val_dt)
         u_use = u_h if use_tiled else u_h[: sp.n_tboxes]
         for step in svd_steps:
             cid = step.case_id

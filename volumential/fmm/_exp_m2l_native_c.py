@@ -40,13 +40,12 @@ from loopty.math import bit_and, exp2, rshift, where
 
 from volumential._runtime.device import inner_opencl_context, to_host
 from volumential._runtime.native_c_backend import (
-    BoundCalls,
+    DIRECT_CALLS,
+    DirectCalls,
     HostScratchPool,
     NativeCKernel,
-    call_directly,
     compile_native_c_kernel,
     per_box_rescale_native_c,
-    zero_array_native_c,
 )
 
 
@@ -2862,11 +2861,10 @@ def _run_exp_e2e_csr_native_c(
     v_im: np.ndarray,
     *,
     use_fp16_storage: bool,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Execute diagonal E2E CSR shift-and-accumulate in Native-C."""
-    on = call_directly if calls is None else calls.on
-    zero = zero_array_native_c if calls is None else calls.zero
+    on, zero = calls.on, calls.zero
     if v_re.size == 0:
         return
     if sbox.size == 0:
@@ -2876,10 +2874,8 @@ def _run_exp_e2e_csr_native_c(
     pair_sbox = Rows(sbox, offsets=starts)
     pair_cid = Rows(cid, offsets=starts)
     if use_fp16_storage:
-        if calls is not None:
-            calls.do_not_keep()
-        wr_b, wr_s = per_box_rescale_native_c(w_re)
-        wi_b, wi_s = per_box_rescale_native_c(w_im)
+        wr_b, wr_s = per_box_rescale_native_c(w_re, temporary=True, calls=calls)
+        wi_b, wi_s = per_box_rescale_native_c(w_im, temporary=True, calls=calls)
         on(_exp_e2e_fp16_knl())(
             w_re_bits=wr_b,
             w_im_bits=wi_b,
@@ -2933,10 +2929,10 @@ def run_exp_m2m_native_c(
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run 8-point octant Walsh--Hadamard M2M directly on host NumPy buffers."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0:
         return
@@ -2967,10 +2963,10 @@ def run_exp_l2l_native_c(
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run 8-point octant Walsh--Hadamard L2L directly on host NumPy buffers."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0 or hplan.n_active_children == 0:
         return
@@ -3001,13 +2997,13 @@ def run_exp_rsr_m2m_native_c(
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run fused :math:`O(p^3)` RSR M2M on host NumPy buffers (lockstep
     ``tile_p=8`` cyclic ``8 -> 4 -> 2 -> 1`` axial collapse for 3D Laplace;
     fused per-parent 4-diagonal RSR for 3D Yukawa; zero DRAM scratch round-trips).
     """
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     _ = scratch_pool
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0:
@@ -3020,8 +3016,7 @@ def run_exp_rsr_m2m_native_c(
     if rsr.is_cyclic:
         cap_tp = _select_cyclic_sh_cap(n_sh)
         if cap_tp is None:
-            if calls is not None:
-                calls.do_not_keep()
+            calls.do_not_keep()
             from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
 
             apply_exp_rsr_m2m_numpy(
@@ -3072,8 +3067,7 @@ def run_exp_rsr_m2m_native_c(
 
     sh_cap = _select_rsr_sh_cap(n_sh)
     if sh_cap is None:
-        if calls is not None:
-            calls.do_not_keep()
+        calls.do_not_keep()
         from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
 
         apply_exp_rsr_m2m_numpy(
@@ -3116,13 +3110,13 @@ def run_exp_rsr_l2l_native_c(
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run fused :math:`O(p^3)` exact-transpose RSR L2L on host NumPy buffers
     (lockstep ``tile_p=8`` cyclic ``1 -> 2 -> 4 -> 8`` for 3D Laplace; fused
     per-parent 4-diagonal RSR for 3D Yukawa; zero DRAM scratch round-trips).
     """
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     _ = scratch_pool
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0 or hplan.n_active_children == 0:
@@ -3135,8 +3129,7 @@ def run_exp_rsr_l2l_native_c(
     if rsr.is_cyclic:
         cap_tp = _select_cyclic_sh_cap(n_sh)
         if cap_tp is None:
-            if calls is not None:
-                calls.do_not_keep()
+            calls.do_not_keep()
             from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
 
             apply_exp_rsr_l2l_numpy(
@@ -3205,8 +3198,7 @@ def run_exp_rsr_l2l_native_c(
     assert hplan.par_child_dst is not None and hplan.par_child_oct is not None
     sh_cap = _select_rsr_sh_cap(n_sh)
     if sh_cap is None:
-        if calls is not None:
-            calls.do_not_keep()
+        calls.do_not_keep()
         from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
 
         apply_exp_rsr_l2l_numpy(
@@ -3625,11 +3617,10 @@ def run_exp_level_m2l_native_c(
     *,
     use_fp16_e2e: bool,
     scratch_pool: HostScratchPool,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Execute 3D ``M2E -> E2E (6 cones) -> E2L`` on host NumPy arrays."""
-    on = call_directly if calls is None else calls.on
-    zero = zero_array_native_c if calls is None else calls.zero
+    on, zero = calls.on, calls.zero
     plan_lv = _mirror_exp_level_m2l_plan(queue, plan_lv_dev)
     if plan_lv.n_total_pairs == 0 or plan_lv.n_src_lev == 0:
         return

@@ -37,10 +37,10 @@ from loopty import (
 
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import (
-    BoundCalls,
+    DIRECT_CALLS,
+    DirectCalls,
     HostScratchPool,
     NativeCKernel,
-    call_directly,
     compile_native_c_kernel,
     per_box_rescale_native_c,
     zero_array_native_c,
@@ -3766,17 +3766,15 @@ def _run_precomp_e2e_csr_native_c(
     v_im: np.ndarray,
     *,
     use_fp16_storage: bool,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Execute precomputed-shift diagonal E2E (FP64, FP32, FP16) in Native-C."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     if v_re.size == 0:
         return
     if use_fp16_storage:
-        if calls is not None:
-            calls.do_not_keep()
-        wr_b, wr_s = per_box_rescale_native_c(w_re)
-        wi_b, wi_s = per_box_rescale_native_c(w_im)
+        wr_b, wr_s = per_box_rescale_native_c(w_re, temporary=True, calls=calls)
+        wi_b, wi_s = per_box_rescale_native_c(w_im, temporary=True, calls=calls)
         on(_e2e_precomp_fp16_knl())(
             w_re_bits=wr_b,
             w_im_bits=wi_b,
@@ -3826,8 +3824,8 @@ def _run_sep_e2e_csr_native_c(
     if v_re.size == 0:
         return
     if use_fp16_storage:
-        wr_b, wr_s = per_box_rescale_native_c(w_re)
-        wi_b, wi_s = per_box_rescale_native_c(w_im)
+        wr_b, wr_s = per_box_rescale_native_c(w_re, temporary=True)
+        wi_b, wi_s = per_box_rescale_native_c(w_im, temporary=True)
         _e2e_sep_fp16_knl()(
             w_re_bits=wr_b,
             w_im_bits=wi_b,
@@ -3967,10 +3965,10 @@ def run_taylor_m2m_native_c(
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run :math:`2^d` orthant Walsh--Hadamard M2M on host NumPy buffers."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0:
         return
@@ -4002,10 +4000,10 @@ def run_taylor_l2l_native_c(
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run :math:`2^d` orthant Walsh--Hadamard L2L on host NumPy buffers."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0 or hplan.n_active_children == 0:
         return
@@ -4037,12 +4035,12 @@ def run_taylor_rsr_m2m_native_c(
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run single-kernel parent-tiled (``tile_p = 8``) AVX-512 Fused Cyclic
     ``8 -> 4 -> 2 -> 1`` ``C · T_z`` RSR M2M on host NumPy buffers (zero
     OpenCL launches, zero global intermediate buffers)."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     _ = scratch_pool
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     n_par = int(hplan.n_parents)
@@ -4108,12 +4106,12 @@ def run_taylor_rsr_l2l_native_c(
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
     *,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run single-kernel parent-tiled (``tile_p = 8``) AVX-512 Fused Cyclic
     ``1 -> 2 -> 4 -> 8`` ``C · T_z`` RSR L2L on host NumPy buffers (zero
     OpenCL launches, zero global intermediate buffers)."""
-    on = call_directly if calls is None else calls.on
+    on = calls.on
     _ = scratch_pool
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     n_par = int(hplan.n_parents)
@@ -4654,11 +4652,10 @@ def run_taylor_level_bessel_exp_m2l_native_c(
     n_modes: int,
     use_fp16_e2e: bool,
     scratch_pool: HostScratchPool,
-    calls: BoundCalls | None = None,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Execute Legendre Spherical Bessel :math:`2d`-cone M2L on host NumPy."""
-    on = call_directly if calls is None else calls.on
-    zero = zero_array_native_c if calls is None else calls.zero
+    on, zero = calls.on, calls.zero
     plan_lv = _mirror_level_m2l_plan(queue, plan_lv_dev)
     if not plan_lv.has_work or plan_lv.n_src_lev == 0:
         return
