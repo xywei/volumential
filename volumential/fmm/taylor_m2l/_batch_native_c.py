@@ -5299,7 +5299,7 @@ def _run_chunk_solve_batch_native_c(
             and isinstance(inf_h[0], (list, tuple))
             else inf_h
         )
-        if engine._unequal_lists.symmetric:
+        if engine._unequal_lists.active:
             engine._unequal_lists.list3(
                 tb_h, sep_list, [mpole_exps], [pot_far], n_rhs=n_rhs
             )
@@ -5353,7 +5353,7 @@ def _run_chunk_solve_batch_native_c(
         st_h, ls_h = engine._nc_l4_inputs_cache
         n_q_cell = int(engine.quad_order**engine.dim)
         totp_arr = adapter.target_or_target_parent_boxes
-        if engine._unequal_lists.symmetric:
+        if engine._unequal_lists.active:
             engine._unequal_lists.list4(
                 totp_arr,
                 st_h,

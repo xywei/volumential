@@ -127,6 +127,8 @@ Module map
     compiled C and OpenCL), the values of the ``unequal_lists`` option, and the
     report on route and memory
     (:class:`~volumential.fmm.unequal_lists.UnequalListsReport`).
+  * :mod:`volumential.fmm.unequal_waves`: List 3 and List 4 of 3D Laplace through
+    plane waves (:class:`~volumential.fmm.unequal_waves.WavePlan`).
   * :mod:`volumential.fmm.sumpy` — :mod:`sumpy` far-field backend.
   * :mod:`volumential.fmm.fmmlib` — :mod:`pyfmmlib` CPU far-field backend
     with batched P2M and GEMM L2P stages.

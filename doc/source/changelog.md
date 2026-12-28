@@ -11,6 +11,19 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: Plane waves for List 3 and List 4 of 3D Laplace
+  ({mod}`volumential.fmm.unequal_waves`). `ExpM2L` can now do these two lists of an
+  adaptive tree with the plane waves of its same-level translations, at any order and
+  in both precisions. The error stays below `tol`. With compiled C and `quad_order` of
+  8 or more, `unequal_lists="auto"` takes this route where it needs few enough
+  operations. At order 12 the two lists are 2.4 to 3.9 times faster than by symmetry
+  class on a tree with 1114 leaves, and the far field takes 10 to 18 percent less time,
+  over tolerances 1e-4 to 1e-10, 1 and 4 threads, AVX2 and AVX-512. At order 8 the
+  route needs more memory than by symmetry class. At order 6 and below it is not faster
+  and the lists stay by symmetry class. The new value
+  `"planewave"` forces the route and raises where it does not exist
+  ({ref}`unequal-lists-planewave`).
+
 : List 3 and List 4 by symmetry class ({mod}`volumential.fmm.unequal_lists`). On
   adaptive trees the engines {mod}`volumential.fmm.exp_m2l` and
   {mod}`volumential.fmm.taylor_m2l` kept one dense matrix for each relative position

@@ -109,7 +109,8 @@ two pluggable compressors selected via `m2l_mode="auto" | "monomial_exp" | "svd"
   uniform or 2:1-balanced adaptive dyadic tree plan directly.
 - **Symmetry classes**: with `backend="loopty-c"` both engines keep one List 3 and
   List 4 matrix per symmetry class of box positions, not one per position, and
-  multiply all pairs of a class together. The option `unequal_lists` picks the
+  multiply all pairs of a class together. For 3D Laplace with eight or more nodes
+  per axis `ExpM2L` uses plane waves instead. The option `unequal_lists` picks the
   route and `unequal_lists_report()` gives its memory ({ref}`unequal-lists`).
 - **PDE-conforming near field**: For 2D and 3D real-valued Laplace, Yukawa,
   Biharmonic, and Stokeslet problems with a near-field table,

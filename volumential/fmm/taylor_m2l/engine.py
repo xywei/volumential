@@ -336,7 +336,8 @@ class TaylorM2LConfig:
         per symmetry class of box positions, see
         :mod:`volumential.fmm.unequal_lists`), ``"stored"`` (one matrix per box
         position), or ``"auto"`` (``"symmetric"`` with ``backend="loopty-c"``,
-        else ``"stored"``).
+        else ``"stored"``). ``"planewave"`` raises: it is a route of
+        :mod:`volumential.fmm.exp_m2l`.
     """
 
     tol: float = 1e-9
@@ -5630,7 +5631,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 and isinstance(from_sep_smaller_by_crit[0], (list, tuple))
                 else from_sep_smaller_by_crit
             )
-            if self._unequal_lists.symmetric and _any_pairs(sep_list):
+            if self._unequal_lists.active and _any_pairs(sep_list):
                 any_work = True
                 self._unequal_lists.list3(
                     target_boxes_by_source_level,
@@ -5716,7 +5717,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             else from_sep_smaller_by_crit
         )
 
-        if self._unequal_lists.symmetric and _any_pairs(sep_list):
+        if self._unequal_lists.active and _any_pairs(sep_list):
             any_work = True
             evt = self._unequal_lists.list3(
                 target_boxes_by_source_level,
@@ -6198,7 +6199,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             if n_lists == 0:
                 self._last_stage_zero = True
                 return local_exps, None
-            if self._unequal_lists.symmetric:
+            if self._unequal_lists.active:
                 sw_re, sw_im = self._split_real_imag_host(src_weights[0])
                 self._unequal_lists.list4(
                     target_or_target_parent_boxes,
@@ -6246,7 +6247,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             self._last_stage_zero = True
             return local_exps, None
 
-        if self._unequal_lists.symmetric:
+        if self._unequal_lists.active:
             sw_re, sw_im = self._split_real_imag_dev(
                 src_weights[0].with_queue(self.queue)
             )
