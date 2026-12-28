@@ -8,8 +8,11 @@ import numpy as np
 import pytest
 
 from volumential.fmm.cutcell_high_order_bvp import (
+    ClosestPointValidationReport,
+    SmoothDomain3D,
     _cached_leggauss,
     _classify_grid_boxes,
+    _closest_point_on_surface,
     _eval_full_boxes_fast,
     _eval_monomial_3d,
     _eval_torus_surface,
@@ -28,6 +31,7 @@ from volumential.fmm.cutcell_high_order_bvp import (
     polynomial_particular_solution,
     solve_cutcell_bvp_3d,
     solve_cutcell_volume_potential_3d,
+    validate_closest_points,
 )
 
 
@@ -1200,7 +1204,7 @@ def test_3d_ball_potential_smoothing_route1_and_extension_only_bvp_reg() -> None
     assert noisy_err < 1e-8, f"Shifted Ball N=6 q=8 noisy_err={noisy_err:.2e}"
 
     # Pure Morozov sobolev_h2 matches O(eps) at eps=1e-8 with < 1x pot_amp
-    res_mor_cl = solve_cutcell_volume_potential_3d(
+    res_morozov_cl = solve_cutcell_volume_potential_3d(
         ball,
         lambda p: _ball_zero_bc_u_and_lap(p)[1],
         tgts,
@@ -1213,7 +1217,7 @@ def test_3d_ball_potential_smoothing_route1_and_extension_only_bvp_reg() -> None
         extension_reg="sobolev_h2",
         max_ext_amp=None,
     )
-    res_mor_no = solve_cutcell_volume_potential_3d(
+    res_morozov_no = solve_cutcell_volume_potential_3d(
         ball,
         lambda p: _ball_zero_bc_u_and_lap(p)[1] + 1e-8 * _det_noise(p),
         tgts,
@@ -1226,12 +1230,17 @@ def test_3d_ball_potential_smoothing_route1_and_extension_only_bvp_reg() -> None
         extension_reg="sobolev_h2",
         max_ext_amp=None,
     )
-    mor_amp = float(
-        np.max(np.abs(res_mor_no.potentials - res_mor_cl.potentials)) / 1e-8
+    morozov_amp = float(
+        np.max(
+            np.abs(res_morozov_no.potentials - res_morozov_cl.potentials)
+        )
+        / 1e-8
     )
-    mor_err = float(np.max(np.abs(res_mor_no.potentials - u_ref)) / scale)
-    assert mor_amp < 1.0
-    assert mor_err < 1e-8
+    morozov_err = float(
+        np.max(np.abs(res_morozov_no.potentials - u_ref)) / scale
+    )
+    assert morozov_amp < 1.0
+    assert morozov_err < 1e-8
 
     # 2. Single-sliver Route 1 (theta=1e-6) has < 1x sliver-relative noise amp
     #    at eps=1e-8 (and < 10x at eps=1e-12 FP64 floor), vs Route 2 blowup.
@@ -1365,3 +1374,383 @@ def test_3d_ball_potential_smoothing_route1_and_extension_only_bvp_reg() -> None
     assert amp_part_reg < 1.0, (
         f"extension_only BVP reg u_part amp={amp_part_reg:.3f}x"
     )
+
+
+def test_validate_closest_points_catches_all_four_failure_modes() -> None:
+    """Verify validate_closest_points catches all four foot-point failure modes."""
+    ball = make_ball_domain(1.0)
+    torus = make_torus_domain(1.0, 0.35)
+
+    # (a) Off-surface foot point (radially perturbed off unit sphere)
+    tgt_a = np.array([[0.7, 0.0, 0.0]], dtype=np.float64)
+    fp_off = np.array([[1.0 + 1e-4, 0.0, 0.0]], dtype=np.float64)
+    rep_a = validate_closest_points(tgt_a, fp_off, ball, raise_on_failure=False)
+    assert isinstance(rep_a, ClosestPointValidationReport)
+    assert not rep_a.valid
+    assert not rep_a.on_surface_ok
+    assert rep_a.orthogonality_ok
+    assert rep_a.sign_ok
+    assert rep_a.surface_failing_indices == (0,)
+    assert rep_a.failing_indices == (0,)
+    assert rep_a.max_surface_residual > 5e-5
+    with pytest.raises(ValueError, match="on_surface"):
+        validate_closest_points(tgt_a, fp_off, ball, raise_on_failure=True)
+
+    # Parametric consistency mismatch also fails on_surface check
+    fp_on = np.array([[1.0, 0.0, 0.0]], dtype=np.float64)
+    uv_wrong = np.array([[0.5, 0.25]], dtype=np.float64)
+    rep_param = validate_closest_points(
+        tgt_a, fp_on, ball, parametric_uv=uv_wrong, raise_on_failure=False
+    )
+    assert not rep_param.valid
+    assert not rep_param.on_surface_ok
+    assert rep_param.max_parametric_residual > 0.5
+
+    # (b1) Subtle ~1e-9 tangential sideways miss lying ON the surface
+    # (the exact silent fault produced when a final Newton step is refused)
+    ang_subtle = 1e-9
+    fp_subtle = np.array(
+        [[math.cos(ang_subtle), math.sin(ang_subtle), 0.0]], dtype=np.float64
+    )
+    rep_b_subtle = validate_closest_points(
+        tgt_a, fp_subtle, ball, raise_on_failure=False
+    )
+    assert not rep_b_subtle.valid
+    assert rep_b_subtle.on_surface_ok
+    assert not rep_b_subtle.orthogonality_ok
+    assert rep_b_subtle.global_min_ok
+    assert rep_b_subtle.sign_ok
+    assert rep_b_subtle.orthogonality_failing_indices == (0,)
+    assert rep_b_subtle.max_orthogonality_residual > 1e-9
+    with pytest.raises(ValueError, match="orthogonality"):
+        validate_closest_points(tgt_a, fp_subtle, ball, raise_on_failure=True)
+
+    # Same ~1e-9 tangential sideways miss on wavy torus
+    wavy = make_wavy_torus_domain(1.0, 0.35, 0.05, 3, 2)
+    assert wavy.surface_parametrization is not None
+    p_w0, n_w0, _ = wavy.surface_parametrization(
+        np.array([0.17]), np.array([0.31])
+    )
+    tgt_w0 = p_w0 - 0.12 * n_w0
+    p_w_shift, _, _ = wavy.surface_parametrization(
+        np.array([0.17 + 1e-9 / (2.0 * math.pi)]), np.array([0.31])
+    )
+    rep_w_subtle = validate_closest_points(
+        tgt_w0, p_w_shift, wavy, raise_on_failure=False
+    )
+    assert not rep_w_subtle.valid
+    assert rep_w_subtle.on_surface_ok
+    assert not rep_w_subtle.orthogonality_ok
+    assert rep_w_subtle.global_min_ok
+    assert rep_w_subtle.sign_ok
+
+    # (b2) Larger non-orthogonal / mis-converged foot point lying ON the surface
+    ang = 1e-3
+    fp_non_orth = np.array([[math.cos(ang), math.sin(ang), 0.0]], dtype=np.float64)
+    rep_b = validate_closest_points(tgt_a, fp_non_orth, ball, raise_on_failure=False)
+    assert not rep_b.valid
+    assert rep_b.on_surface_ok
+    assert not rep_b.orthogonality_ok
+    assert rep_b.global_min_ok
+    assert rep_b.sign_ok
+    assert rep_b.orthogonality_failing_indices == (0,)
+    assert rep_b.max_orthogonality_residual > 1e-3
+    with pytest.raises(ValueError, match="orthogonality"):
+        validate_closest_points(tgt_a, fp_non_orth, ball, raise_on_failure=True)
+
+    # (c1) Wrong-branch antipodal point on ball (interior target):
+    # antipodal point IS on-surface and orthogonal, so global_min MUST catch it
+    fp_anti = np.array([[-1.0, 0.0, 0.0]], dtype=np.float64)
+    rep_c_int = validate_closest_points(tgt_a, fp_anti, ball, raise_on_failure=False)
+    assert not rep_c_int.valid
+    assert rep_c_int.on_surface_ok
+    assert rep_c_int.orthogonality_ok
+    assert rep_c_int.global_min_checked
+    assert not rep_c_int.global_min_ok
+    assert rep_c_int.global_min_failing_indices == (0,)
+    assert rep_c_int.max_global_excess > 1.0
+    with pytest.raises(ValueError, match="global_min"):
+        validate_closest_points(tgt_a, fp_anti, ball, raise_on_failure=True)
+
+    # (c2) Wrong-branch antipodal point on ball (exterior target):
+    # on-surface and orthogonal, caught by BOTH global_min AND sign check
+    tgt_ext = np.array([[1.3, 0.0, 0.0]], dtype=np.float64)
+    rep_c_ext = validate_closest_points(
+        tgt_ext, fp_anti, ball, raise_on_failure=False
+    )
+    assert not rep_c_ext.valid
+    assert rep_c_ext.on_surface_ok
+    assert rep_c_ext.orthogonality_ok
+    assert not rep_c_ext.global_min_ok
+    assert not rep_c_ext.sign_ok
+    assert rep_c_ext.global_min_failing_indices == (0,)
+    assert rep_c_ext.sign_failing_indices == (0,)
+
+    # (c3) Opposite side of torus tube (both exterior-in-hole and interior)
+    tgt_tor_hole = np.array([[0.3, 0.0, 0.0]], dtype=np.float64)
+    fp_tor_outer = np.array([[1.35, 0.0, 0.0]], dtype=np.float64)
+    rep_c_tor_ext = validate_closest_points(
+        tgt_tor_hole, fp_tor_outer, torus, raise_on_failure=False
+    )
+    assert not rep_c_tor_ext.valid
+    assert rep_c_tor_ext.on_surface_ok
+    assert rep_c_tor_ext.orthogonality_ok
+    assert not rep_c_tor_ext.global_min_ok
+    assert not rep_c_tor_ext.sign_ok
+
+    tgt_tor_in = np.array([[1.2, 0.0, 0.0]], dtype=np.float64)
+    fp_tor_inner = np.array([[0.65, 0.0, 0.0]], dtype=np.float64)
+    rep_c_tor_in = validate_closest_points(
+        tgt_tor_in, fp_tor_inner, torus, raise_on_failure=False
+    )
+    assert not rep_c_tor_in.valid
+    assert rep_c_tor_in.on_surface_ok
+    assert rep_c_tor_in.orthogonality_ok
+    assert not rep_c_tor_in.global_min_ok
+
+    # (d1) Inverted supplied normals on otherwise exact interior + exterior pairs
+    tgts_d = np.array([[0.7, 0.0, 0.0], [1.3, 0.0, 0.0]], dtype=np.float64)
+    fps_d = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    nrms_inv = -ball.outward_normal(fps_d)
+    rep_d1 = validate_closest_points(
+        tgts_d, fps_d, ball, normals=nrms_inv, raise_on_failure=False
+    )
+    assert not rep_d1.valid
+    assert rep_d1.on_surface_ok
+    assert rep_d1.orthogonality_ok
+    assert rep_d1.global_min_ok
+    assert not rep_d1.sign_ok
+    assert rep_d1.sign_failing_indices == (0, 1)
+    assert rep_d1.max_sign_violation >= 1.0
+    with pytest.raises(ValueError, match="sign"):
+        validate_closest_points(
+            tgts_d, fps_d, ball, normals=nrms_inv, raise_on_failure=True
+        )
+
+    # (d2) Domain with inverted grad_phi (wrong inside/outside normal sign)
+    ball_inv_grad = SmoothDomain3D(
+        name="ball_inverted_grad",
+        phi=ball.phi,
+        grad_phi=lambda p: -ball.grad_phi(p),
+        bbox_min=ball.bbox_min,
+        bbox_max=ball.bbox_max,
+        surface_parametrization=ball.surface_parametrization,
+    )
+    rep_d2 = validate_closest_points(
+        tgts_d, fps_d, ball_inv_grad, raise_on_failure=False
+    )
+    assert not rep_d2.valid
+    assert rep_d2.on_surface_ok
+    assert rep_d2.orthogonality_ok
+    assert rep_d2.global_min_ok
+    assert not rep_d2.sign_ok
+    assert rep_d2.sign_failing_indices == (0, 1)
+
+    # Non-finite foot points fail cleanly; empty input returns valid report
+    rep_nan = validate_closest_points(
+        tgt_a, np.array([[math.nan, 0.0, 0.0]]), ball, raise_on_failure=False
+    )
+    assert not rep_nan.valid
+    assert rep_nan.failing_indices == (0,)
+    rep_empty = validate_closest_points(
+        np.empty((0, 3)), np.empty((0, 3)), ball, raise_on_failure=True
+    )
+    assert rep_empty.valid
+    assert rep_empty.n_targets == 0
+
+
+def test_validate_closest_points_geometries_interior_exterior_near_wall() -> None:
+    """Verify closest-point projections and default validation across all domains."""
+    rng = np.random.default_rng(20260417)
+
+    # 1. Halfspace (interior, exterior, near-wall down to 1e-6)
+    hs = make_halfspace_domain(normal=(1.0, -0.5, 0.25), offset=0.2)
+    n_hs = np.asarray(hs.geometry_params["normal"], dtype=np.float64)
+    p0_hs = 0.2 * n_hs
+    t1_hs = np.cross(n_hs, np.array([0.0, 0.0, 1.0]))
+    t1_hs /= float(np.linalg.norm(t1_hs))
+    t2_hs = np.cross(n_hs, t1_hs)
+    hs_tgts = np.array(
+        [
+            p0_hs + u * t1_hs + v * t2_hs + s * d * n_hs
+            for d in (1e-6, 1e-4, 1e-2, 0.25, 1.2)
+            for s in (-1.0, 1.0)
+            for u, v in [(0.3, -0.4), (-0.7, 0.5)]
+        ],
+        dtype=np.float64,
+    )
+    hs_fps = np.array(
+        [
+            _closest_point_on_surface(
+                x, hs, hs.bbox_min, hs.bbox_max, validate=True
+            )[0]
+            for x in hs_tgts
+        ],
+        dtype=np.float64,
+    )
+    rep_hs = validate_closest_points(hs_tgts, hs_fps, hs, raise_on_failure=True)
+    assert rep_hs.valid
+    assert rep_hs.max_surface_residual < 1e-13
+    assert rep_hs.max_orthogonality_residual < 1e-9
+    assert rep_hs.max_sign_violation == 0.0
+
+    # 2. Ball (interior including exact center, exterior, near-wall down to 1e-6)
+    ball = make_ball_domain(radius=1.0, center=(0.1, -0.2, 0.05))
+    ctr_b = np.asarray(ball.geometry_params["center"], dtype=np.float64)
+    dirs_b = rng.standard_normal((16, 3))
+    dirs_b /= np.linalg.norm(dirs_b, axis=1, keepdims=True)
+    ball_tgts = np.vstack(
+        [
+            ctr_b[None, :],
+            ctr_b[None, :] + (1.0 - 1e-6) * dirs_b[:4],
+            ctr_b[None, :] + (1.0 + 1e-6) * dirs_b[4:8],
+            ctr_b[None, :] + 0.35 * dirs_b[8:12],
+            ctr_b[None, :] + 1.85 * dirs_b[12:16],
+        ]
+    )
+    ball_fps = np.array(
+        [
+            _closest_point_on_surface(
+                x, ball, ball.bbox_min, ball.bbox_max, validate=True
+            )[0]
+            for x in ball_tgts
+        ],
+        dtype=np.float64,
+    )
+    rep_ball = validate_closest_points(
+        ball_tgts, ball_fps, ball, raise_on_failure=True
+    )
+    assert rep_ball.valid
+    assert rep_ball.global_min_checked
+    assert rep_ball.max_surface_residual < 1e-13
+    assert rep_ball.max_orthogonality_residual < 1e-9
+    assert rep_ball.max_global_excess < 1e-12
+    assert rep_ball.max_sign_violation == 0.0
+
+    # 3. Torus and 4. Wavy torus (interior, exterior, in-hole, near-wall 1e-6)
+    for dom in (
+        make_torus_domain(1.0, 0.35),
+        make_wavy_torus_domain(1.0, 0.35, 0.05, 3, 2),
+    ):
+        assert dom.surface_parametrization is not None
+        u_s = rng.uniform(0.0, 1.0, size=10)
+        v_s = rng.uniform(0.0, 1.0, size=10)
+        pts_s, nrm_s, _ = dom.surface_parametrization(u_s, v_s)
+        tgts_d = np.vstack(
+            [
+                pts_s[:4] - 1e-6 * nrm_s[:4],
+                pts_s[4:8] + 1e-6 * nrm_s[4:8],
+                pts_s[8:] - 0.08 * nrm_s[8:],
+                pts_s[8:] + 0.15 * nrm_s[8:],
+                np.array(
+                    [
+                        [0.97, 0.19, 0.07],
+                        [-0.73, 0.71, -0.09],
+                        [0.2, 0.05, 0.02],
+                        [0.0, 0.0, 0.15],
+                        [2.1, -0.6, 0.8],
+                    ],
+                    dtype=np.float64,
+                ),
+            ]
+        )
+        fps_d = np.array(
+            [
+                _closest_point_on_surface(
+                    x, dom, dom.bbox_min, dom.bbox_max, validate=True
+                )[0]
+                for x in tgts_d
+            ],
+            dtype=np.float64,
+        )
+        rep_d = validate_closest_points(tgts_d, fps_d, dom, raise_on_failure=True)
+        assert rep_d.valid
+        assert rep_d.global_min_checked
+        assert rep_d.max_surface_residual < 1e-12
+        assert rep_d.max_orthogonality_residual < 1e-8
+        assert rep_d.max_global_excess < 1e-12
+        assert rep_d.max_sign_violation == 0.0
+
+    # 5. General SmoothDomain3D (ellipsoid) exercises KKT Newton fallback
+    axes = np.array([1.2, 0.9, 0.7], dtype=np.float64)
+
+    def _ell_phi(pts: np.ndarray) -> np.ndarray:
+        p = np.atleast_2d(np.asarray(pts, dtype=np.float64))
+        return np.sum((p / axes[None, :]) ** 2, axis=1) - 1.0
+
+    def _ell_grad(pts: np.ndarray) -> np.ndarray:
+        p = np.atleast_2d(np.asarray(pts, dtype=np.float64))
+        return 2.0 * p / (axes[None, :] ** 2)
+
+    def _ell_param(
+        u: np.ndarray, v: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        theta = np.pi * u
+        phi_a = 2.0 * np.pi * v
+        st, ct = np.sin(theta), np.cos(theta)
+        sp, cp = np.sin(phi_a), np.cos(phi_a)
+        pts_e = np.stack(
+            [axes[0] * st * cp, axes[1] * st * sp, axes[2] * ct], axis=-1
+        )
+        g_e = _ell_grad(pts_e)
+        nrm_e = g_e / np.maximum(np.linalg.norm(g_e, axis=1, keepdims=True), 1e-30)
+        return pts_e, nrm_e, np.ones(len(pts_e), dtype=np.float64)
+
+    ell = SmoothDomain3D(
+        name="ellipsoid",
+        phi=_ell_phi,
+        grad_phi=_ell_grad,
+        bbox_min=-axes,
+        bbox_max=axes,
+        surface_parametrization=_ell_param,
+    )
+    ell_tgts = np.array(
+        [
+            [0.5, -0.3, 0.2],
+            [1.199999, 0.0, 0.0],
+            [1.6, 0.4, -0.5],
+            [-0.4, 0.6, 0.3],
+        ],
+        dtype=np.float64,
+    )
+    ell_fps = np.array(
+        [
+            _closest_point_on_surface(
+                x, ell, ell.bbox_min, ell.bbox_max, validate=True
+            )[0]
+            for x in ell_tgts
+        ],
+        dtype=np.float64,
+    )
+    rep_ell = validate_closest_points(ell_tgts, ell_fps, ell, raise_on_failure=True)
+    assert rep_ell.valid
+    assert rep_ell.max_surface_residual < 1e-12
+    assert rep_ell.max_orthogonality_residual < 1e-8
+    assert rep_ell.max_global_excess < 1e-12
+    assert rep_ell.max_sign_violation == 0.0
+
+    # 6. Toroidal BIE near-wall (1e-6) + deep interior with default foot-point check
+    src_ext = np.array([3.2, -2.1, 1.8], dtype=np.float64)
+    for dom, b_ord in (
+        (make_torus_domain(1.0, 0.35), 36),
+        (make_wavy_torus_domain(1.0, 0.35, 0.05, 3, 2), 42),
+    ):
+        op = build_intrinsic_bie_operator(dom, "laplace", 0.0, bie_order=b_ord)
+        assert dom.surface_parametrization is not None
+        p_w, n_w, _ = dom.surface_parametrization(
+            np.array([0.13, 0.61]), np.array([0.27, 0.79])
+        )
+        tgts_bie = np.vstack(
+            [
+                p_w - 1e-6 * n_w,
+                np.array([[0.97, 0.19, 0.07], [-0.73, 0.71, -0.09]]),
+            ]
+        )
+        g_vals = 1.0 / np.linalg.norm(
+            op.boundary_points - src_ext[None, :], axis=1
+        )
+        sol, b_res = op.solve_and_evaluate(g_vals, tgts_bie)
+        ref = 1.0 / np.linalg.norm(tgts_bie - src_ext[None, :], axis=1)
+        rel_err = float(np.max(np.abs(sol - ref)) / np.max(np.abs(ref)))
+        assert b_res < 1e-8
+        assert rel_err < 1e-8, f"{dom.name} near-wall BIE err={rel_err:.3e}"

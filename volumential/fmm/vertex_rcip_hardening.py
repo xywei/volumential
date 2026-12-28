@@ -686,7 +686,7 @@ def composite_polar_sinh_quad(
         tau_hi = math.asinh(s_hi / perp)
         # Split tau at 0 if 0 lies strictly inside (tau_lo, tau_hi), and
         # subdivide any wide tau interval so skewed sectors integrate to 1e-15.
-        tau_step = 2.0
+        tau_step = 1.5
         if tau_lo < -1e-12 and tau_hi > 1e-12:
             n_t1 = max(1, math.ceil(abs(tau_lo) / tau_step))
             n_t2 = max(1, math.ceil(abs(tau_hi) / tau_step))
@@ -700,7 +700,7 @@ def composite_polar_sinh_quad(
             n_t = max(1, math.ceil(abs(tau_hi - tau_lo) / tau_step))
             t_edges = np.linspace(tau_lo, tau_hi, n_t + 1)
 
-        n_th_per = max(6, n_theta // max(len(t_edges) - 1, 1))
+        n_th_per = max(10, min(14, n_theta)) if n_theta >= 14 else max(8, n_theta)
         t_gl, w_gl = _gl_panel(n_th_per, 0.0, 1.0)
         tau = (
             t_edges[:-1, None]
@@ -750,6 +750,20 @@ def composite_polar_sinh_quad(
     return np.concatenate(us_all), np.concatenate(vs_all), np.concatenate(ws_all)
 
 
+def _quad_orders(order: int | tuple[int, int]) -> tuple[int, int]:
+    """Unpack isotropic ``int`` or anisotropic ``(order_u, order_v)`` quad order."""
+    if isinstance(order, tuple):
+        return int(order[0]), int(order[1])
+    o = int(order)
+    return o, o
+
+
+def _quad_n_dof(order: int | tuple[int, int]) -> int:
+    """Return total tensor-product DOF count ``order_u * order_v`` for a quad."""
+    ou, ov = _quad_orders(order)
+    return ou * ov
+
+
 def eval_face_quad_block_hardened(
     pos_t: np.ndarray,
     face: VertexFace3D,
@@ -757,7 +771,7 @@ def eval_face_quad_block_hardened(
     ub: float,
     va: float,
     vb: float,
-    order: int,
+    order: int | tuple[int, int],
     pde: str,
     param: float,
     same_quad: bool = False,
@@ -765,10 +779,11 @@ def eval_face_quad_block_hardened(
     target_plane_id: int = -2,
     high_accuracy_close: bool = False,
 ) -> np.ndarray:
-    """Assemble ``(nt, order*order)`` DLP block with skewed & close-eval hardening.
+    """Assemble ``(nt, order_u*order_v)`` DLP block with close-eval hardening.
 
     Correctly handles non-orthogonal skewed parallelograms, bilinear quads,
-    curved patches, and ultra-close targets down to :math:`10^{-6} h` via
+    curved patches, anisotropic ``(order_u, order_v)`` edge-strip quads, and
+    ultra-close targets down to :math:`10^{-6} h` via
     :func:`composite_polar_sinh_quad`.
 
     Parameters:
@@ -778,7 +793,9 @@ def eval_face_quad_block_hardened(
         ub: Upper ``u`` bound on ``face``.
         va: Lower ``v`` bound on ``face``.
         vb: Upper ``v`` bound on ``face``.
-        order: Gauss-Legendre order per axis on the source quad.
+        order: Gauss-Legendre order per axis on the source quad, either an
+            isotropic integer ``p`` or an anisotropic tuple
+            ``(order_u, order_v)``.
         pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
         param: PDE screening parameter or wavenumber.
         same_quad: ``True`` if targets coincide with the source quad's own nodes.
@@ -786,15 +803,16 @@ def eval_face_quad_block_hardened(
             ``d(G_k - G_0)/dn_y``.
         target_plane_id: Plane group ID of targets for coplanar zero-skip.
         high_accuracy_close: Enable full composite polar-``sinh`` quadrature for
-            targets within ``0.25 * diam`` (used for target evaluation down to
-            ``1e-6 h``).
+            targets within ``0.15 * min_side`` (and skewed close targets) for
+            target evaluation down to ``1e-6 h``.
 
     Returns:
-        2D DLP kernel matrix of shape ``(len(pos_t), order * order)``.
+        2D DLP kernel matrix of shape ``(len(pos_t), order_u * order_v)``.
     """
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     n_t = len(pos_t)
-    n_s = order * order
+    order_u, order_v = _quad_orders(order)
+    n_s = order_u * order_v
 
     if face.plane_id >= 0 and target_plane_id == face.plane_id:
         return np.zeros((n_t, n_s), dtype=dtype)
@@ -820,8 +838,8 @@ def eval_face_quad_block_hardened(
             1e-14,
         )
     else:
-        u_chk, _ = _gl_panel(order, ua, ub)
-        v_chk, _ = _gl_panel(order, va, vb)
+        u_chk, _ = _gl_panel(order_u, ua, ub)
+        v_chk, _ = _gl_panel(order_v, va, vb)
         uu_c, vv_c = np.meshgrid(u_chk, v_chk, indexing="ij")
         ps_chk, _, _ = face.eval_fn(uu_c, vv_c)
         ps_flat = ps_chk.reshape(-1, 3)
@@ -841,8 +859,8 @@ def eval_face_quad_block_hardened(
             return dlp_kernel_3d_diff_from_laplace(xt, xs, ns, pde, param)
         return dlp_kernel_3d_split(xt, xs, ns, 1.0, pde, param, "full")
 
-    us, wus = _gl_panel(order, ua, ub)
-    vs, wvs = _gl_panel(order, va, vb)
+    us, wus = _gl_panel(order_u, ua, ub)
+    vs, wvs = _gl_panel(order_v, va, vb)
 
     def _bary_safe(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -867,11 +885,12 @@ def eval_face_quad_block_hardened(
         p_v0, _, _ = face.eval_fn(np.array([um]), np.array([vm - eps]))
         sx = max(float(np.linalg.norm(p_u1 - p_u0)) / (2.0 * eps), 1e-6)
         sy = max(float(np.linalg.norm(p_v1 - p_v0)) / (2.0 * eps), 1e-6)
-        n_tau_seg = max(10, order + 3)
-        n_r_seg = max(14, order + 7)
+        ord_max = max(order_u, order_v)
+        n_tau_seg = max(10, ord_max + 3)
+        n_r_seg = max(14, ord_max + 7)
         for ia, u0 in enumerate(us):
             for ib, v0 in enumerate(vs):
-                it = ia * order + ib
+                it = ia * order_v + ib
                 uq, vq, wq = sinh_polar_rect_quad(
                     ua,
                     ub,
@@ -907,7 +926,7 @@ def eval_face_quad_block_hardened(
     elif high_accuracy_close:
         far_thresh = 1.8
         mid_thresh = 0.65
-        ultra_thresh = 0.08
+        ultra_thresh = 0.15
     else:
         far_thresh = 1.5
         mid_thresh = 0.55
@@ -957,26 +976,35 @@ def eval_face_quad_block_hardened(
         )
 
     if np.any(mid):
-        nm = max(14, order + 6) if high_accuracy_close else max(12, order + 4)
-        um, wum = _gl_panel(nm, ua, ub)
-        vm, wvm = _gl_panel(nm, va, vb)
+        nm_u = max(14, order_u + 6) if high_accuracy_close else max(12, order_u + 4)
+        nm_v = max(14, order_v + 6) if high_accuracy_close else max(12, order_v + 4)
+        um, wum = _gl_panel(nm_u, ua, ub)
+        vm, wvm = _gl_panel(nm_v, va, vb)
         lu_m = _bary_safe(us, um)
         lv_m = _bary_safe(vs, vm)
         uum, vvm = np.meshgrid(um, vm, indexing="ij")
-        pm, nm_v, jm = face.eval_fn(uum, vvm)
+        pm, nm_v_arr, jm = face.eval_fn(uum, vvm)
         wm = (wum[:, None] * wvm[None, :] * jm).ravel()
         km = (
-            _keval(pos_t[mid, None, :], pm.reshape(1, -1, 3), nm_v.reshape(1, -1, 3))
+            _keval(
+                pos_t[mid, None, :],
+                pm.reshape(1, -1, 3),
+                nm_v_arr.reshape(1, -1, 3),
+            )
             * wm[None, :]
-        ).reshape(-1, nm, nm)
+        ).reshape(-1, nm_u, nm_v)
         k_mat[mid] = np.matmul(lu_m.T, np.matmul(km, lv_m)).reshape(-1, n_s)
 
     if len(close_idx) > 0:
         scale_u_all = np.maximum(np.linalg.norm(ju_c, axis=-1), 1e-12)
         scale_v_all = np.maximum(np.linalg.norm(jv_c, axis=-1), 1e-12)
         min_side = np.minimum((ub - ua) * scale_u_all, (vb - va) * scale_v_all)
+        cos_skew = np.abs(np.sum(ju_c * jv_c, axis=-1)) / (
+            scale_u_all * scale_v_all
+        )
         is_ultra = (
             (dist_c <= ultra_thresh * min_side)
+            | ((cos_skew > 0.35) & (dist_c <= 0.25 * min_side))
             if ultra_thresh > 0.0
             else np.zeros(len(close_idx), dtype=bool)
         )
@@ -1365,6 +1393,38 @@ def _decompose_triangle_two_stage(
     return vert_quads, edge_quads, smooth_quads
 
 
+def _graded_edge_breaks(
+    seg_len: float,
+    r_start: float,
+    r_end: float,
+    seg_cap: float,
+) -> np.ndarray:
+    """Build along-edge breakpoints in ``[0, 1]`` graded smoothly at vertex seams."""
+    if seg_len <= 1e-15:
+        return np.array([0.0, 1.0], dtype=float)
+    left: list[float] = [0.0]
+    right: list[float] = [seg_len]
+    s_lo = min(0.55 * r_start, 0.25 * seg_len)
+    s_hi = min(0.55 * r_end, 0.25 * seg_len)
+    if s_lo < 0.70 * seg_cap and s_lo + s_hi < 0.85 * seg_len:
+        left.append(s_lo)
+    if s_hi < 0.70 * seg_cap and left[-1] + s_hi < 0.92 * seg_len:
+        right.append(seg_len - s_hi)
+    right.reverse()
+    mid_lo = left[-1]
+    mid_hi = right[0]
+    gap = mid_hi - mid_lo
+    if gap > 1e-12:
+        n_mid = max(1, math.ceil(gap / max(seg_cap, 1e-12)))
+        mid_pts = list(np.linspace(mid_lo, mid_hi, n_mid + 1))[1:-1]
+    else:
+        mid_pts = []
+    pts = np.asarray(left + mid_pts + right, dtype=float) / seg_len
+    pts[0] = 0.0
+    pts[-1] = 1.0
+    return pts
+
+
 def build_orthogonal_kite_polyhedron_domain(
     name: str,
     verts: np.ndarray,
@@ -1591,11 +1651,10 @@ def build_orthogonal_kite_polyhedron_domain(
             )
             face_width_by_edge.setdefault(ek, []).append((w_rect, pid))
 
-            # Subdivide smooth bridge quad along edge to match edge sub-segments
+            # Smooth bridge quad between edge rectangle and central face polygon
             seg_len = float(np.linalg.norm(pb - pa))
-            n_sub_v = max(2, math.ceil(seg_len / seg_cap))
-            v_breaks = np.linspace(0.0, 1.0, n_sub_v + 1)
-            for va_b, vb_b in pairwise(v_breaks):
+            n_br = max(1, math.ceil(seg_len / max(1.15 * seg_cap, 1e-12)))
+            for va_b, vb_b in pairwise(np.linspace(0.0, 1.0, n_br + 1)):
                 q00 = (1.0 - va_b) * qa_top + va_b * qb_top
                 q01 = (1.0 - vb_b) * qa_top + vb_b * qb_top
                 q10 = (1.0 - va_b) * c_pts[la_c] + va_b * c_pts[lb_c]
@@ -1679,16 +1738,21 @@ def build_orthogonal_kite_polyhedron_domain(
         )
         kite_specs.append({"kind": "kite_vertex", "fdatas": tuple(fdatas)})
 
-    # Middle edge sub-clusters (exact 90-deg rectangles, compact sub-segments!)
+    # Middle edge sub-clusters (exact 90-deg rectangles, seam-graded sub-segments!)
     for ek, lst in sorted(edge_face_data.items()):
         ed0, ed1 = lst[0], lst[1]
         pa, pb = ed0["pa"], ed0["pb"]
         seg_len = float(np.linalg.norm(pb - pa))
-        n_v_eff = max(2, math.ceil(seg_len / seg_cap))
-        v_breaks = np.linspace(0.0, 1.0, n_v_eff + 1)
+        v_breaks = _graded_edge_breaks(
+            seg_len,
+            float(r_vert[ek[0]]),
+            float(r_vert[ek[1]]),
+            seg_cap,
+        )
         for _seg_i, (va_b, vb_b) in enumerate(pairwise(v_breaks)):
             pa_s = (1.0 - va_b) * pa + va_b * pb
             pb_s = (1.0 - vb_b) * pa + vb_b * pb
+            sub_len = float(np.linalg.norm(pb_s - pa_s))
             f0_s = _make_flat_bilinear_face(
                 pa_s,
                 pa_s + ed0["w_rect"] * ed0["m_in"],
@@ -1710,7 +1774,9 @@ def build_orthogonal_kite_polyhedron_domain(
                     kind="edge",
                     faces=(f0_s, f1_s),
                     anchor=0.5 * (pa_s + pb_s),
-                    congruence_key=f"{name}_kite_e{ek[0]}_{ek[1]}",
+                    congruence_key=(
+                        f"{name}_kite_e{ek[0]}_{ek[1]}_L{round(sub_len, 8)}"
+                    ),
                     scale_invariant=False,
                 )
             )
@@ -3197,11 +3263,12 @@ def _eval_face_quad_nodes_fast(
     ub: float,
     va: float,
     vb: float,
-    order: int,
+    order: int | tuple[int, int],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate Gauss-Legendre positions, normals, and weights on a face quad."""
-    u, wu = _gl_panel(order, ua, ub)
-    v, wv = _gl_panel(order, va, vb)
+    order_u, order_v = _quad_orders(order)
+    u, wu = _gl_panel(order_u, ua, ub)
+    v, wv = _gl_panel(order_v, va, vb)
     uu, vv = np.meshgrid(u, v, indexing="ij")
     pos, nrm, jac = face.eval_fn(uu, vv)
     wts = (wu[:, None] * wv[None, :] * jac).ravel()
@@ -4201,15 +4268,25 @@ def _get_2d_wedge_defect_cached(
 def _edge_station_indices(
     side_a: str,
     side_b: str,
-    p: int,
+    p_across: int,
+    p_along: int | None = None,
 ) -> list[np.ndarray]:
-    """Return per-station ``4*p`` indices inside a ``4*p^2`` edge block."""
-    p2 = p * p
+    """Return per-station ``4*p_across`` indices in a ``4*p_across*p_along`` map."""
+    p_al = p_across if p_along is None else p_along
+    nq = p_across * p_al
     out: list[np.ndarray] = []
-    for q in range(p):
-        ia = np.arange(p) * p + q if side_a == "u0" else q * p + np.arange(p)
-        ib = np.arange(p) * p + q if side_b == "u0" else q * p + np.arange(p)
-        out.append(np.concatenate([ia, p2 + ib, 2 * p2 + ia, 3 * p2 + ib]))
+    for q in range(p_al):
+        ia = (
+            np.arange(p_across) * p_al + q
+            if side_a == "u0"
+            else q * p_across + np.arange(p_across)
+        )
+        ib = (
+            np.arange(p_across) * p_al + q
+            if side_b == "u0"
+            else q * p_across + np.arange(p_across)
+        )
+        out.append(np.concatenate([ia, nq + ib, 2 * nq + ia, 3 * nq + ib]))
     return out
 
 
@@ -4220,12 +4297,15 @@ def _side_quad(
     xi_b: float,
     eta_a: float,
     eta_b: float,
-    order: int,
-) -> tuple[int, float, float, float, float, int]:
-    """Map ``(across-edge xi, along-edge eta)`` to face quad bounds."""
+    order: int | tuple[int, int],
+) -> tuple[int, float, float, float, float, int | tuple[int, int]]:
+    """Map ``(across-edge xi, along-edge eta)`` to face quad bounds and order."""
     if side == "u0":
         return (fi, xi_a, xi_b, eta_a, eta_b, order)
-    return (fi, eta_a, eta_b, xi_a, xi_b, order)
+    ord_v0: int | tuple[int, int] = (
+        (order[1], order[0]) if isinstance(order, tuple) else order
+    )
+    return (fi, eta_a, eta_b, xi_a, xi_b, ord_v0)
 
 
 def _detect_vertex_edges_signed(
@@ -4311,8 +4391,12 @@ def _detect_vertex_edges_signed(
 
 
 def _eval_face_obj_quads_mat(
-    quads_t: Sequence[tuple[VertexFace3D, float, float, float, float, int]],
-    quads_s: Sequence[tuple[VertexFace3D, float, float, float, float, int]],
+    quads_t: Sequence[
+        tuple[VertexFace3D, float, float, float, float, int | tuple[int, int]]
+    ],
+    quads_s: Sequence[
+        tuple[VertexFace3D, float, float, float, float, int | tuple[int, int]]
+    ],
     pde: str,
     param: float,
     same_group: bool = False,
@@ -4327,21 +4411,27 @@ def _eval_face_obj_quads_mat(
         ]
     )
     t_offs: list[int] = []
+    t_sizes: list[int] = []
     t_cur = 0
     for _, _, _, _, _, qo in quads_t:
+        sz = _quad_n_dof(qo)
         t_offs.append(t_cur)
-        t_cur += qo * qo
+        t_sizes.append(sz)
+        t_cur += sz
     s_offs: list[int] = []
+    s_sizes: list[int] = []
     s_cur = 0
     for _, _, _, _, _, qo in quads_s:
+        sz = _quad_n_dof(qo)
         s_offs.append(s_cur)
-        s_cur += qo * qo
+        s_sizes.append(sz)
+        s_cur += sz
     mat = np.zeros((t_cur, s_cur), dtype=dt)
     t_planes = [f.plane_id for f, _, _, _, _, _ in quads_t]
     for j, (fs, ua, ub, va, vb, qo_s) in enumerate(quads_s):
-        col_sl = slice(s_offs[j], s_offs[j] + qo_s * qo_s)
+        col_sl = slice(s_offs[j], s_offs[j] + s_sizes[j])
         if same_group and fs.plane_id < 0:
-            row_sl = slice(t_offs[j], t_offs[j] + qo_s * qo_s)
+            row_sl = slice(t_offs[j], t_offs[j] + t_sizes[j])
             mat[row_sl, col_sl] = eval_face_quad_block_hardened(
                 pt_t[row_sl],
                 fs,
@@ -4364,7 +4454,7 @@ def _eval_face_obj_quads_mat(
         if active:
             idx = np.concatenate(
                 [
-                    np.arange(t_offs[i], t_offs[i] + quads_t[i][5] ** 2)
+                    np.arange(t_offs[i], t_offs[i] + t_sizes[i])
                     for i in active
                 ]
             )
@@ -4388,7 +4478,15 @@ def _build_kite_core_step_ops(
     core_faces: Sequence[VertexFace3D],
     sub_core_faces: Sequence[VertexFace3D],
     shell_quads: Sequence[
-        tuple[int, VertexFace3D, float, float, float, float, int]
+        tuple[
+            int,
+            VertexFace3D,
+            float,
+            float,
+            float,
+            float,
+            int | tuple[int, int],
+        ]
     ],
     pc: int,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -4396,7 +4494,7 @@ def _build_kite_core_step_ops(
     n_f = len(core_faces)
     pc2 = pc * pc
     n_c = n_f * pc2
-    n_s = sum(q[6] * q[6] for q in shell_quads)
+    n_s = sum(_quad_n_dof(q[6]) for q in shell_quads)
     p_step = np.zeros((n_c + n_s, n_c), dtype=float)
     pw_step = np.zeros((n_c, n_c + n_s), dtype=float)
 
@@ -4462,7 +4560,7 @@ def _build_kite_core_step_ops(
 
     off = n_c
     for fi, f_obj, ua, ub, va, vb, qo in shell_quads:
-        nq = qo * qo
+        nq = _quad_n_dof(qo)
         pts_q, _, w_q = _eval_face_quad_nodes_fast(f_obj, ua, ub, va, vb, qo)
         u_q, v_q = _invert_bilinear_2d(core_faces[fi], pts_q)
         lu = _bary_matrix_quiet(tc, u_q)
@@ -4591,6 +4689,7 @@ def _eval_2d_wedge_strip_early_stop(
     p: int,
     pde: str,
     param: float,
+    p_edge: int | None = None,
 ) -> np.ndarray:
     """Evaluate a 2D-wedge compressed edge strip with per-target early stop.
 
@@ -4598,6 +4697,7 @@ def _eval_2d_wedge_strip_early_stop(
     each target as soon as its distance to the remaining inner edge strip
     ``[0, xi_lo]`` exceeds ``1.5`` times the strip's perpendicular physical
     width (evaluating the exact compressed inner strip density at that level).
+    Supports anisotropic ``(p_edge, p)`` across-edge vs. along-edge orders.
     """
     n_t = len(targets)
     n_src = sig_e.shape[1]
@@ -4605,43 +4705,47 @@ def _eval_2d_wedge_strip_early_stop(
     if n_t == 0:
         return u_out
 
-    p2 = p * p
-    iq = _edge_station_indices(side_a, side_b, p)
-    s_b = np.empty((4 * p, p * n_src), dtype=sig_e.dtype)
+    pe = p if p_edge is None else int(p_edge)
+    nq_e = pe * p
+    iq = _edge_station_indices(side_a, side_b, pe, p)
+    s_b = np.empty((4 * pe, p * n_src), dtype=sig_e.dtype)
     for q in range(p):
         s_b[:, q * n_src : (q + 1) * n_src] = sig_e[iq[q], :]
     t_cur = r_cb_inv @ s_b
-    p2_op, _ = _build_2side_step_ops(p)
+    p2_op, _ = _build_2side_step_ops(pe)
     r_stack = wblk.r_stack
     a_lap = wblk.a_lap
     assert r_stack is not None and a_lap is not None
     n_levels = len(r_stack) - 1
-    n_c2 = 2 * p
+    n_c2 = 2 * pe
 
     def _scatter_2p(arr_2p: np.ndarray) -> np.ndarray:
-        out = np.empty((2 * p2, n_src), dtype=sig_e.dtype)
+        out = np.empty((2 * nq_e, n_src), dtype=sig_e.dtype)
         for q in range(p):
             idx_a = (
-                np.arange(p) * p + q
+                np.arange(pe) * p + q
                 if side_a == "u0"
-                else q * p + np.arange(p)
+                else q * pe + np.arange(pe)
             )
             idx_b = (
-                np.arange(p) * p + q
+                np.arange(pe) * p + q
                 if side_b == "u0"
-                else q * p + np.arange(p)
+                else q * pe + np.arange(pe)
             )
             blk_q = arr_2p[:, q * n_src : (q + 1) * n_src]
-            out[idx_a, :] = blk_q[:p, :]
-            out[p2 + idx_b, :] = blk_q[p:, :]
+            out[idx_a, :] = blk_q[:pe, :]
+            out[nq_e + idx_b, :] = blk_q[pe:, :]
         return out
+
+    ord_u0: int | tuple[int, int] = (pe, p) if pe != p else p
+    ord_v0: int | tuple[int, int] = (p, pe) if pe != p else p
 
     def _face_quad(
         face: VertexFace3D, side: str, s0: float, s1: float
-    ) -> tuple[VertexFace3D, float, float, float, float, int]:
+    ) -> tuple[VertexFace3D, float, float, float, float, int | tuple[int, int]]:
         if side == "u0":
-            return (face, s0, s1, va, vb, p)
-        return (face, va, vb, s0, s1, p)
+            return (face, s0, s1, va, vb, ord_u0)
+        return (face, va, vb, s0, s1, ord_v0)
 
     def _core_bbox_and_width(
         xi_c: float,
@@ -4698,7 +4802,7 @@ def _eval_2d_wedge_strip_early_stop(
                 high_accuracy_close=True,
             )
             u_out[:, t_idx] += (
-                blk @ sig_sc[qi_p * p2 : (qi_p + 1) * p2, :]
+                blk @ sig_sc[qi_p * nq_e : (qi_p + 1) * nq_e, :]
             ).T
 
     rem = np.arange(n_t, dtype=int)
@@ -4779,9 +4883,34 @@ def _build_kite_shell_quads(
         tuple[tuple[int, int], int, int, int, int, float, float]
     ],
     p: int,
-) -> list[tuple[int, VertexFace3D, float, float, float, float, int]]:
+    p_edge: int | None = None,
+    p_smooth: int | None = None,
+) -> list[
+    tuple[
+        int,
+        VertexFace3D,
+        float,
+        float,
+        float,
+        float,
+        int | tuple[int, int],
+    ]
+]:
     """Build orthogonal-kite shell quads on ``[r_in, r_out]``."""
-    qs_k: list[tuple[int, VertexFace3D, float, float, float, float, int]] = []
+    pe = p if p_edge is None else int(p_edge)
+    ps_sm = p if p_smooth is None else int(p_smooth)
+    ord_e: int | tuple[int, int] = (pe, p) if pe != p else p
+    qs_k: list[
+        tuple[
+            int,
+            VertexFace3D,
+            float,
+            float,
+            float,
+            float,
+            int | tuple[int, int],
+        ]
+    ] = []
     for _ek, fa, wa_i, fb, wb_i, _dih, h_in_u in edge_pairs_k:
         h_in = h_in_u * r_in
         for f_idx, w_i in ((fa, wa_i), (fb, wb_i)):
@@ -4806,7 +4935,7 @@ def _build_kite_shell_quads(
                     1.0,
                     0.0,
                     1.0,
-                    p,
+                    ord_e,
                 )
             )
         for f_idx, w_i in ((fa, wa_i), (fb, wb_i)):
@@ -4831,7 +4960,7 @@ def _build_kite_shell_quads(
                     1.0,
                     0.0,
                     1.0,
-                    p,
+                    ord_e,
                 )
             )
     for _ek, fa, wa_i, fb, wb_i, _dih, h_in_u in edge_pairs_k:
@@ -4864,7 +4993,7 @@ def _build_kite_shell_quads(
                         1.0,
                         0.0,
                         1.0,
-                        p,
+                        ps_sm,
                     )
                 )
                 cur_h = nxt_h
@@ -4883,7 +5012,7 @@ def _build_kite_shell_quads(
                     1.0,
                     0.0,
                     1.0,
-                    p,
+                    ps_sm,
                 )
             )
     return qs_k
@@ -4896,38 +5025,49 @@ def _build_param_shell_quads(
     unpaired_p: Sequence[tuple[int, str]],
     n_f: int,
     p: int,
-) -> list[tuple[int, float, float, float, float, int]]:
+    p_edge: int | None = None,
+    p_smooth: int | None = None,
+) -> list[tuple[int, float, float, float, float, int | tuple[int, int]]]:
     """Build standard parametric vertex L-shell sub-quads on ``[r_in, r_out]``."""
-    qs_p: list[tuple[int, float, float, float, float, int]] = []
+    pe = p if p_edge is None else int(p_edge)
+    ps_sm = p if p_smooth is None else int(p_smooth)
+    ord_e: int | tuple[int, int] = (pe, p) if pe != p else p
+    qs_p: list[
+        tuple[int, float, float, float, float, int | tuple[int, int]]
+    ] = []
     for fa, sa, fb, sb, ca, cb in edge_specs_p:
-        qs_p.append(_side_quad(fa, sa, 0.0, 0.5 * ca * r_in, r_in, r_out, p))
-        qs_p.append(_side_quad(fb, sb, 0.0, 0.5 * cb * r_in, r_in, r_out, p))
-        qs_p.append(_side_quad(fa, sa, 0.5 * ca * r_in, ca * r_in, r_in, r_out, p))
-        qs_p.append(_side_quad(fb, sb, 0.5 * cb * r_in, cb * r_in, r_in, r_out, p))
+        qs_p.append(_side_quad(fa, sa, 0.0, 0.5 * ca * r_in, r_in, r_out, ord_e))
+        qs_p.append(_side_quad(fb, sb, 0.0, 0.5 * cb * r_in, r_in, r_out, ord_e))
+        qs_p.append(
+            _side_quad(fa, sa, 0.5 * ca * r_in, ca * r_in, r_in, r_out, ord_e)
+        )
+        qs_p.append(
+            _side_quad(fb, sb, 0.5 * cb * r_in, cb * r_in, r_in, r_out, ord_e)
+        )
     for fa, sa, fb, sb, ca, cb in edge_specs_p:
         if ca < 0.45:
             qs_p.append(
-                _side_quad(fa, sa, ca * r_in, 2.0 * ca * r_in, r_in, r_out, p)
+                _side_quad(fa, sa, ca * r_in, 2.0 * ca * r_in, r_in, r_out, ps_sm)
             )
             qs_p.append(
-                _side_quad(fa, sa, 2.0 * ca * r_in, r_in, r_in, r_out, p)
+                _side_quad(fa, sa, 2.0 * ca * r_in, r_in, r_in, r_out, ps_sm)
             )
         else:
-            qs_p.append(_side_quad(fa, sa, ca * r_in, r_in, r_in, r_out, p))
+            qs_p.append(_side_quad(fa, sa, ca * r_in, r_in, r_in, r_out, ps_sm))
         if cb < 0.45:
             qs_p.append(
-                _side_quad(fb, sb, cb * r_in, 2.0 * cb * r_in, r_in, r_out, p)
+                _side_quad(fb, sb, cb * r_in, 2.0 * cb * r_in, r_in, r_out, ps_sm)
             )
             qs_p.append(
-                _side_quad(fb, sb, 2.0 * cb * r_in, r_in, r_in, r_out, p)
+                _side_quad(fb, sb, 2.0 * cb * r_in, r_in, r_in, r_out, ps_sm)
             )
         else:
-            qs_p.append(_side_quad(fb, sb, cb * r_in, r_in, r_in, r_out, p))
+            qs_p.append(_side_quad(fb, sb, cb * r_in, r_in, r_in, r_out, ps_sm))
     for fu, su in unpaired_p:
-        qs_p.append(_side_quad(fu, su, 0.0, 0.5 * r_in, r_in, r_out, p))
-        qs_p.append(_side_quad(fu, su, 0.5 * r_in, r_in, r_in, r_out, p))
+        qs_p.append(_side_quad(fu, su, 0.0, 0.5 * r_in, r_in, r_out, ps_sm))
+        qs_p.append(_side_quad(fu, su, 0.5 * r_in, r_in, r_in, r_out, ps_sm))
     for fi in range(n_f):
-        qs_p.append((fi, r_in, r_out, r_in, r_out, p))
+        qs_p.append((fi, r_in, r_out, r_in, r_out, ps_sm))
     return qs_p
 
 
@@ -4956,22 +5096,33 @@ def _solve_two_stage_vertex_rcip(
     n_targets_per_band: int,
     target_seed: int,
     rtol: float,
+    p_edge: int | None = None,
+    l_rhs_exact: int = 4,
 ) -> HardenedVertexSolveResult:
     """Two-stage 2D-wedge residual-corrected 3D vertex/edge RCIP solver.
 
     Supports both orthogonal-kite convex polyhedra (skewed tetrahedron, unseen
     asymmetric 4-face pyramid, unseen oblique triangular prism) and standard
     parametric vertex/edge domains (cube, Fichera corner, curved ball octant,
-    multipatch box) with active across-edge compression inside every L-shell.
+    multipatch box) with active anisotropic across-edge compression inside
+    every L-shell and exact multilevel boundary-data Schur RHS compression.
     """
     domain = hdom.domain
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     p = p_shell
+    pe = (
+        int(p_edge)
+        if p_edge is not None
+        else (min(12, max(p + 2, 2 * p - 2)) if p >= 4 else p)
+    )
     p2 = p * p
+    nq_e = pe * p
+    ord_e_u0: int | tuple[int, int] = (pe, p) if pe != p else p
     pc = p_core
     pc2 = pc * pc
     c_edge = 0.5
     base_edge_depth = min(n_edge_deep, max(n_sub, 4))
+    l_rhs_req = max(0, int(l_rhs_exact))
     t0 = time.perf_counter()
 
     cache: dict[str, dict[str, Any]] = {}
@@ -4984,11 +5135,107 @@ def _solve_two_stage_vertex_rcip(
     ) -> tuple[WedgeRCIPBlock, np.ndarray, np.ndarray, int]:
         tq = round(float(theta_rad), 10)
         gq = round(float(gamma_val), 8)
-        key = (tq, gq, p, n_e)
+        key = (tq, gq, pe, n_e)
         is_new = 0 if key in seen_wedges else 1
         seen_wedges.add(key)
-        wb, rinv, dm = _get_2d_wedge_defect_cached(tq, gq, p, n_e)
+        wb, rinv, dm = _get_2d_wedge_defect_cached(tq, gq, pe, n_e)
         return wb, rinv, dm, is_new
+
+    def _eval_redheffer_r(
+        m_lvl: int,
+        r_base_m: np.ndarray,
+        q_pows_m: Sequence[RedhefferScattering],
+    ) -> np.ndarray:
+        if m_lvl == 0:
+            return r_base_m
+        q_acc_m: RedhefferScattering | None = None
+        kk_m = m_lvl
+        bb_m = 0
+        while kk_m > 0:
+            if kk_m & 1:
+                q_acc_m = (
+                    q_pows_m[bb_m]
+                    if q_acc_m is None
+                    else redheffer_star(q_acc_m, q_pows_m[bb_m])
+                )
+            kk_m >>= 1
+            bb_m += 1
+        assert q_acc_m is not None
+        return redheffer_apply(q_acc_m, r_base_m)
+
+    def _build_rhs_schur_levels(
+        r_base_m: np.ndarray,
+        q_pows_m: Sequence[RedhefferScattering],
+        a_lap_m: np.ndarray | None,
+        b_lap_m: np.ndarray | None,
+        d_lap_m: np.ndarray | None,
+        recon_full_m: Sequence[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                float,
+                float,
+            ]
+        ],
+        n_deep_m: int,
+        n_sub_m: int,
+    ) -> tuple[
+        list[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                tuple[Any, Any],
+                float,
+                float,
+            ]
+        ],
+        np.ndarray | None,
+        float,
+    ]:
+        total_lvls = len(recon_full_m) + n_deep_m
+        l_use = min(l_rhs_req, total_lvls) if (l_rhs_req > 0 and n_sub_m >= 3) else 0
+        if l_use <= 0:
+            return [], None, 1.0
+        levels_out: list[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                tuple[Any, Any],
+                float,
+                float,
+            ]
+        ] = []
+        r_base_out: np.ndarray | None = None
+        n_rec = len(recon_full_m)
+        for k in range(l_use):
+            if k < n_rec:
+                r_in_k, r_k, a_k, b_k, d_k, r_in_s, r_out_s = recon_full_m[
+                    n_rec - 1 - k
+                ]
+            else:
+                assert (
+                    a_lap_m is not None
+                    and b_lap_m is not None
+                    and d_lap_m is not None
+                )
+                m_rem = n_deep_m - (k - n_rec)
+                r_k = _eval_redheffer_r(m_rem, r_base_m, q_pows_m)
+                r_in_k = _eval_redheffer_r(m_rem - 1, r_base_m, q_pows_m)
+                a_k, b_k, d_k = a_lap_m, b_lap_m, d_lap_m
+                r_in_s = 2.0 ** (-k - 1)
+                r_out_s = 2.0 ** (-k)
+            r_in_a = r_in_k @ a_k
+            s_lu = lu_factor(d_k - b_k @ r_in_a)
+            levels_out.append((r_k, r_in_a, b_k, a_k, s_lu, r_in_s, r_out_s))
+            r_base_out = r_in_k
+        return levels_out, r_base_out, float(2.0 ** (-l_use))
 
     def _redheffer_power_list(
         q_step: RedhefferScattering, n_levels: int
@@ -5083,28 +5330,38 @@ def _solve_two_stage_vertex_rcip(
             sm0 = _bridge_unit(c0)
             sm1 = _bridge_unit(c1)
             wblk, r_cb_inv, dm_e, n_new_w = _acquire_wedge(dih, 1.0, n_edge_eff)
-            oq_e_idx: list[tuple[int, float, float, float, float, int]] = [
-                (0, 0.0, 0.5 * c0, 0.0, 1.0, p),
-                (1, 0.0, 0.5 * c1, 0.0, 1.0, p),
-                (0, 0.5 * c0, c0, 0.0, 1.0, p),
-                (1, 0.5 * c1, c1, 0.0, 1.0, p),
+            p_al_e = min(pc, p + 3) if p >= 4 else p
+            nq_ke = pe * p_al_e
+            ord_ke_u0: int | tuple[int, int] = (
+                (pe, p_al_e) if pe != p_al_e else pe
+            )
+            oq_e_idx: list[
+                tuple[int, float, float, float, float, int | tuple[int, int]]
+            ] = [
+                (0, 0.0, 0.5 * c0, 0.0, 1.0, ord_ke_u0),
+                (1, 0.0, 0.5 * c1, 0.0, 1.0, ord_ke_u0),
+                (0, 0.5 * c0, c0, 0.0, 1.0, ord_ke_u0),
+                (1, 0.5 * c1, c1, 0.0, 1.0, ord_ke_u0),
             ]
-            oq_e_idx.extend((0, ua, ub, 0.0, 1.0, p) for ua, ub in sm0)
-            oq_e_idx.extend((1, ua, ub, 0.0, 1.0, p) for ua, ub in sm1)
+            oq_e_idx.extend((0, ua, ub, 0.0, 1.0, p_al_e) for ua, ub in sm0)
+            oq_e_idx.extend((1, ua, ub, 0.0, 1.0, p_al_e) for ua, ub in sm1)
             oq_e = [
                 (cl.faces[fi_e], ua, ub, va, vb, qo)
                 for fi_e, ua, ub, va, vb, qo in oq_e_idx
             ]
-            n_per_e = len(oq_e) * p2
+            n_per_e = sum(_quad_n_dof(q[5]) for q in oq_e_idx)
             m_loc = np.eye(n_per_e, dtype=dtype) - 2.0 * _eval_face_obj_quads_mat(
                 oq_e, oq_e, pde, param, same_group=True
             )
-            idx_u0 = _edge_station_indices("u0", "u0", p)
-            for q in range(p):
+            idx_u0 = _edge_station_indices("u0", "u0", pe, p_al_e)
+            for q in range(p_al_e):
                 g_idx = idx_u0[q]
                 m_loc[np.ix_(g_idx, g_idx)] += dm_e
             r_loc_e = np.linalg.inv(m_loc)
-            n_fine_e = (2 * (n_edge_eff + 1) + len(sm0) + len(sm1)) * p2
+            n_fine_e = (
+                2 * (n_edge_eff + 1) * nq_ke
+                + (len(sm0) + len(sm1)) * p_al_e * p_al_e
+            )
             work_e = {
                 "n_c": 0,
                 "n_s": n_per_e,
@@ -5113,7 +5370,7 @@ def _solve_two_stage_vertex_rcip(
                 "used_redheffer": 0,
                 "n_seam_outer": 0,
                 "n_2d_wedges": n_new_w,
-                "n_2d_wedge_p": p,
+                "n_2d_wedge_p": pe,
                 "n_2d_wedge_steps": n_edge_eff - 1,
             }
             comp_e: dict[str, Any] = {
@@ -5127,8 +5384,10 @@ def _solve_two_stage_vertex_rcip(
                 "r_cb_inv": r_cb_inv,
                 "c0": c0,
                 "c1": c1,
+                "p_along": p_al_e,
                 "v_edges": np.array([0.0, 1.0], dtype=float),
                 "seg_comp_offs": [0],
+                "seg_comp_dof_offs": [0],
                 "work": work_e,
             }
             comps.append(comp_e)
@@ -5182,6 +5441,8 @@ def _solve_two_stage_vertex_rcip(
                 fdatas=fdatas,
                 edge_pairs_k=edge_pairs_k,
                 p=p,
+                p_edge=pe,
+                p_smooth=pc,
             )
 
             core_1 = _make_kite_core(1.0)
@@ -5191,7 +5452,7 @@ def _solve_two_stage_vertex_rcip(
                 core_1, core_half, sh_half_1, pc
             )
             n_c = n_f * pc2
-            n_s = len(sh_half_1) * p2
+            n_s = sum(_quad_n_dof(q[6]) for q in sh_half_1)
             n_per_k = n_c + n_s
             q_o0 = [(q[1], q[2], q[3], q[4], q[5], q[6]) for q in sh_half_1]
             d_lap = (
@@ -5201,8 +5462,8 @@ def _solve_two_stage_vertex_rcip(
                     q_o0, q_o0, "laplace", 0.0, same_group=True
                 )
             ).astype(dtype)
-            ebs = 4 * p2
-            idx_u0 = _edge_station_indices("u0", "u0", p)
+            ebs = 4 * nq_e
+            idx_u0 = _edge_station_indices("u0", "u0", pe, p)
             for ei in range(len(edge_pairs_k)):
                 for q in range(p):
                     g_i = ei * ebs + idx_u0[q]
@@ -5259,6 +5520,17 @@ def _solve_two_stage_vertex_rcip(
             recon_steps_k: list[
                 tuple[np.ndarray, np.ndarray, np.ndarray, float, float]
             ] = []
+            recon_full_k: list[
+                tuple[
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    float,
+                    float,
+                ]
+            ] = []
             q_pows_k: list[RedhefferScattering] = []
             n_stars_k = 0
             used_red_k = 0
@@ -5280,6 +5552,7 @@ def _solve_two_stage_vertex_rcip(
                 r_cur = r_base.copy()
                 rad = h0_k
                 for _ in range(n_deep_k):
+                    r_prev = r_cur.copy()
                     r_cur, x2 = schur_rcip_step(
                         r_cur, a_lap_k, b_lap_k, d_lap, p_step, pw_step
                     )
@@ -5289,6 +5562,17 @@ def _solve_two_stage_vertex_rcip(
                             r_cur[:n_c, :].copy(),
                             x2,
                             a_lap_k,
+                            2.0 * rad,
+                            4.0 * rad,
+                        )
+                    )
+                    recon_full_k.append(
+                        (
+                            r_prev,
+                            r_cur.copy(),
+                            a_lap_k,
+                            b_lap_k,
+                            d_lap,
                             2.0 * rad,
                             4.0 * rad,
                         )
@@ -5316,18 +5600,42 @@ def _solve_two_stage_vertex_rcip(
                 d_k = d_lap - 2.0 * _eval_face_obj_quads_mat(
                     q_o, q_o, pde, param, same_group=True, diff_only=True
                 )
+                r_prev = r_cur.copy()
                 r_cur, x2 = schur_rcip_step(r_cur, a_k, b_k, d_k, p_step, pw_step)
                 n_schur_k += 1
                 recon_steps_k.append(
                     (r_cur[:n_c, :].copy(), x2, a_k, 2.0 * rad, 4.0 * rad)
                 )
+                recon_full_k.append(
+                    (
+                        r_prev,
+                        r_cur.copy(),
+                        a_k,
+                        b_k,
+                        d_k,
+                        2.0 * rad,
+                        4.0 * rad,
+                    )
+                )
                 rad *= 2.0
 
+            rhs_lvls_k, r_rhs_base_k, r_rhs_rad_k = _build_rhs_schur_levels(
+                r_base,
+                q_pows_k,
+                a_lap_k,
+                b_lap_k,
+                d_lap,
+                recon_full_k,
+                n_deep_k,
+                n_sub_eff,
+            )
             outer_quads_k = [(f, 0.0, 1.0, 0.0, 1.0, pc) for f in core_half] + q_o0
-            n_sm_q = len(sh_half_1) - 4 * len(edge_pairs_k)
+            n_sm_dofs_k = sum(
+                _quad_n_dof(q[6]) for q in sh_half_1[4 * len(edge_pairs_k) :]
+            )
             n_fine_k = n_c + n_sub_eff * (
-                len(edge_pairs_k) * 2 * (n_edge_eff + 1) + n_sm_q
-            ) * p2
+                len(edge_pairs_k) * 2 * (n_edge_eff + 1) * nq_e + n_sm_dofs_k
+            )
             work_k = {
                 "n_c": n_c,
                 "n_s": n_s,
@@ -5336,7 +5644,7 @@ def _solve_two_stage_vertex_rcip(
                 "used_redheffer": used_red_k,
                 "n_seam_outer": 0,
                 "n_2d_wedges": n_new_w_tot,
-                "n_2d_wedge_p": p,
+                "n_2d_wedge_p": pe,
                 "n_2d_wedge_steps": n_edge_eff - 1,
             }
             comp_k: dict[str, Any] = {
@@ -5344,9 +5652,13 @@ def _solve_two_stage_vertex_rcip(
                 "r_loc": r_cur,
                 "r_base": r_base,
                 "p_step": p_step,
+                "pw_step": pw_step,
                 "a_lap": a_lap_k,
                 "q_pows": q_pows_k,
                 "recon_steps": recon_steps_k,
+                "rhs_schur_levels": rhs_lvls_k,
+                "r_rhs_base": r_rhs_base_k,
+                "r_rhs_rad": r_rhs_rad_k,
                 "n_deep": n_deep_k,
                 "n_outer": n_outer_k,
                 "h0": h0_k,
@@ -5396,38 +5708,44 @@ def _solve_two_stage_vertex_rcip(
             e_len_p = float(np.linalg.norm(pe1[0] - pe0[0]))
             n_seg_p = max(2, math.ceil(e_len_p / max(0.90 * hdom.h_patch, 1e-12)))
             v_edges = np.linspace(0.0, 1.0, n_seg_p + 1)
-            oq_pe_idx: list[tuple[int, float, float, float, float, int]] = []
+            oq_pe_idx: list[
+                tuple[int, float, float, float, float, int | tuple[int, int]]
+            ] = []
             sco_pe: list[int] = []
+            sco_dof_pe: list[int] = []
+            dof_cur_pe = 0
             for va_e, vb_e in pairwise(v_edges):
                 sco_pe.append(len(oq_pe_idx))
+                sco_dof_pe.append(dof_cur_pe)
                 oq_pe_idx.extend(
                     [
-                        (0, 0.0, 0.5 * c0_p, va_e, vb_e, p),
-                        (1, 0.0, 0.5 * c0_p, va_e, vb_e, p),
-                        (0, 0.5 * c0_p, c0_p, va_e, vb_e, p),
-                        (1, 0.5 * c0_p, c0_p, va_e, vb_e, p),
+                        (0, 0.0, 0.5 * c0_p, va_e, vb_e, ord_e_u0),
+                        (1, 0.0, 0.5 * c0_p, va_e, vb_e, ord_e_u0),
+                        (0, 0.5 * c0_p, c0_p, va_e, vb_e, ord_e_u0),
+                        (1, 0.5 * c0_p, c0_p, va_e, vb_e, ord_e_u0),
                         (0, c0_p, 0.5, va_e, vb_e, p),
                         (0, 0.5, 1.0, va_e, vb_e, p),
                         (1, c0_p, 0.5, va_e, vb_e, p),
                         (1, 0.5, 1.0, va_e, vb_e, p),
                     ]
                 )
+                dof_cur_pe += 4 * nq_e + 4 * p2
             oq_pe = [
                 (cl.faces[fi_e], ua, ub, va, vb, qo)
                 for fi_e, ua, ub, va, vb, qo in oq_pe_idx
             ]
-            n_per_pe = len(oq_pe) * p2
+            n_per_pe = dof_cur_pe
             k_loc_pe = _eval_face_obj_quads_mat(
                 oq_pe, oq_pe, pde, param, same_group=True
             )
             m_loc_pe = np.eye(n_per_pe, dtype=dtype) - 2.0 * k_loc_pe
-            idx_u0 = _edge_station_indices("u0", "u0", p)
-            for qo_off in sco_pe:
+            idx_u0 = _edge_station_indices("u0", "u0", pe, p)
+            for dof_off in sco_dof_pe:
                 for q in range(p):
-                    g_i = qo_off * p2 + idx_u0[q]
+                    g_i = dof_off + idx_u0[q]
                     m_loc_pe[np.ix_(g_i, g_i)] += dm_e
             r_loc_pe = np.linalg.inv(m_loc_pe)
-            n_fine_pe = 2 * (2 * (n_edge_eff + 1) + 4) * p2
+            n_fine_pe = len(sco_pe) * (2 * (n_edge_eff + 1) * nq_e + 4 * p2)
             work_pe = {
                 "n_c": 0,
                 "n_s": n_per_pe,
@@ -5436,7 +5754,7 @@ def _solve_two_stage_vertex_rcip(
                 "used_redheffer": 0,
                 "n_seam_outer": 0,
                 "n_2d_wedges": n_new_w,
-                "n_2d_wedge_p": p,
+                "n_2d_wedge_p": pe,
                 "n_2d_wedge_steps": n_edge_eff - 1,
             }
             comp_pe: dict[str, Any] = {
@@ -5452,6 +5770,7 @@ def _solve_two_stage_vertex_rcip(
                 "c1": c0_p,
                 "v_edges": v_edges,
                 "seg_comp_offs": sco_pe,
+                "seg_comp_dof_offs": sco_dof_pe,
                 "work": work_pe,
             }
             comps.append(comp_pe)
@@ -5495,13 +5814,19 @@ def _solve_two_stage_vertex_rcip(
             unpaired_p=unpaired_p,
             n_f=n_f,
             p=p,
+            p_edge=pe,
+            p_smooth=min(pc, p + 2),
         )
         _core_quads_p = partial(_build_param_core_quads, n_f=n_f, pc=pc)
 
         def _to_fobj(
-            qs_idx: Sequence[tuple[int, float, float, float, float, int]],
+            qs_idx: Sequence[
+                tuple[int, float, float, float, float, int | tuple[int, int]]
+            ],
             _faces: tuple[VertexFace3D, ...] = cl.faces,
-        ) -> list[tuple[VertexFace3D, float, float, float, float, int]]:
+        ) -> list[
+            tuple[VertexFace3D, float, float, float, float, int | tuple[int, int]]
+        ]:
             return [
                 (_faces[fi], ua, ub, va, vb, qo)
                 for fi, ua, ub, va, vb, qo in qs_idx
@@ -5513,7 +5838,7 @@ def _solve_two_stage_vertex_rcip(
         pw_lo_c = (p_lo_c.T * w_lo_c[None, :]) / wc[:, None]
 
         q_o0_idx = _shell_quads_p(0.5, 1.0)
-        n_s = len(q_o0_idx) * p2
+        n_s = sum(_quad_n_dof(q[5]) for q in q_o0_idx)
         n_per_p = n_c + n_s
         p_step_p = np.zeros((n_per_p, n_c), dtype=float)
         pw_step_p = np.zeros((n_c, n_per_p), dtype=float)
@@ -5522,20 +5847,22 @@ def _solve_two_stage_vertex_rcip(
             p_step_p[sl_c, sl_c] = np.kron(p_lo_c, p_lo_c)
             pw_step_p[sl_c, sl_c] = np.kron(pw_lo_c, pw_lo_c)
         off_p = n_c
-        for fi, ua, ub, va, vb, _ in q_o0_idx:
-            tu, wu = _gl_panel(p, ua, ub)
-            tv, wv = _gl_panel(p, va, vb)
+        for fi, ua, ub, va, vb, qo_s in q_o0_idx:
+            ou_s, ov_s = _quad_orders(qo_s)
+            nq_s = ou_s * ov_s
+            tu, wu = _gl_panel(ou_s, ua, ub)
+            tv, wv = _gl_panel(ov_s, va, vb)
             pu = _bary_matrix_quiet(tc, tu)
             pv = _bary_matrix_quiet(tc, tv)
             pwu = (pu.T * wu[None, :]) / wc[:, None]
             pwv = (pv.T * wv[None, :]) / wc[:, None]
             sl_c = slice(fi * pc2, (fi + 1) * pc2)
-            sl_b = slice(off_p, off_p + p2)
+            sl_b = slice(off_p, off_p + nq_s)
             p_step_p[sl_b, sl_c] = np.kron(pu, pv)
             pw_step_p[sl_c, sl_b] = np.kron(pwu, pwv)
-            off_p += p2
+            off_p += nq_s
 
-        ebs = 4 * p2
+        ebs = 4 * nq_e
 
         def _add_dm_p(
             mat: np.ndarray,
@@ -5545,7 +5872,7 @@ def _solve_two_stage_vertex_rcip(
             _ebs: int = ebs,
         ) -> None:
             for ei, (_fa, sa, _fb, sb, _, _) in enumerate(_es):
-                iq = _edge_station_indices(sa, sb, p)
+                iq = _edge_station_indices(sa, sb, pe, p)
                 for q in range(p):
                     g_i = base_off + ei * _ebs + iq[q]
                     mat[np.ix_(g_i, g_i)] += _dms[ei]
@@ -5554,8 +5881,21 @@ def _solve_two_stage_vertex_rcip(
         recon_steps_p: list[
             tuple[np.ndarray, np.ndarray, np.ndarray, float, float]
         ] = []
+        recon_full_p: list[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                float,
+                float,
+            ]
+        ] = []
         q_pows_p: list[RedhefferScattering] = []
         a_lap_p: np.ndarray | None = None
+        b_lap_p: np.ndarray | None = None
+        d_lap_p: np.ndarray | None = None
         n_stars_p = 0
         used_red_p = 0
         n_schur_p = 0
@@ -5626,6 +5966,7 @@ def _solve_two_stage_vertex_rcip(
                 r_cur_p = r_base_p.copy()
                 rad_p = h0_p
                 for _ in range(n_deep_p):
+                    r_prev_p = r_cur_p.copy()
                     r_cur_p, x2 = schur_rcip_step(
                         r_cur_p, a_lap_p, b_lap_p, d_lap_p, p_step_p, pw_step_p
                     )
@@ -5635,6 +5976,17 @@ def _solve_two_stage_vertex_rcip(
                             r_cur_p[:n_c, :].copy(),
                             x2,
                             a_lap_p,
+                            2.0 * rad_p,
+                            4.0 * rad_p,
+                        )
+                    )
+                    recon_full_p.append(
+                        (
+                            r_prev_p,
+                            r_cur_p.copy(),
+                            a_lap_p,
+                            b_lap_p,
+                            d_lap_p,
                             2.0 * rad_p,
                             4.0 * rad_p,
                         )
@@ -5655,12 +6007,24 @@ def _solve_two_stage_vertex_rcip(
                 d_k = d_lap_p - 2.0 * _eval_face_obj_quads_mat(
                     q_o_f, q_o_f, pde, param, same_group=True, diff_only=True
                 )
+                r_prev_p = r_cur_p.copy()
                 r_cur_p, x2 = schur_rcip_step(
                     r_cur_p, a_k, b_k, d_k, p_step_p, pw_step_p
                 )
                 n_schur_p += 1
                 recon_steps_p.append(
                     (r_cur_p[:n_c, :].copy(), x2, a_k, 2.0 * rad_p, 4.0 * rad_p)
+                )
+                recon_full_p.append(
+                    (
+                        r_prev_p,
+                        r_cur_p.copy(),
+                        a_k,
+                        b_k,
+                        d_k,
+                        2.0 * rad_p,
+                        4.0 * rad_p,
+                    )
                 )
                 rad_p *= 2.0
         else:
@@ -5741,6 +6105,7 @@ def _solve_two_stage_vertex_rcip(
                     q_o_f, q_o_f, pde, param, same_group=True
                 )
                 _add_dm_p(d_k, 0)
+                r_prev_p = r_cur_p.copy()
                 r_cur_p, x2 = schur_rcip_step(
                     r_cur_p, a_k, b_k, d_k, p_step_p, pw_step_p
                 )
@@ -5748,13 +6113,36 @@ def _solve_two_stage_vertex_rcip(
                 recon_steps_p.append(
                     (r_cur_p[:n_c, :].copy(), x2, a_k, 2.0 * rad_p, 4.0 * rad_p)
                 )
+                recon_full_p.append(
+                    (
+                        r_prev_p,
+                        r_cur_p.copy(),
+                        a_k,
+                        b_k,
+                        d_k,
+                        2.0 * rad_p,
+                        4.0 * rad_p,
+                    )
+                )
                 rad_p *= 2.0
 
+        rhs_lvls_p, r_rhs_base_p, r_rhs_rad_p = _build_rhs_schur_levels(
+            r_base_p,
+            q_pows_p,
+            a_lap_p,
+            b_lap_p,
+            d_lap_p,
+            recon_full_p,
+            n_deep_p,
+            n_sub_eff,
+        )
         outer_quads_p = _core_quads_p(0.5) + q_o0_idx
-        n_sm_q_p = len(q_o0_idx) - 4 * len(edge_specs_p)
+        n_sm_dofs_p = sum(
+            _quad_n_dof(q[5]) for q in q_o0_idx[4 * len(edge_specs_p) :]
+        )
         n_fine_p = n_c + n_sub_eff * (
-            len(edge_specs_p) * 2 * (n_edge_eff + 1) + n_sm_q_p
-        ) * p2
+            len(edge_specs_p) * 2 * (n_edge_eff + 1) * nq_e + n_sm_dofs_p
+        )
         work_p = {
             "n_c": n_c,
             "n_s": n_s,
@@ -5763,7 +6151,7 @@ def _solve_two_stage_vertex_rcip(
             "used_redheffer": used_red_p,
             "n_seam_outer": 0,
             "n_2d_wedges": n_new_w_p,
-            "n_2d_wedge_p": p,
+            "n_2d_wedge_p": pe,
             "n_2d_wedge_steps": n_edge_eff - 1,
         }
         comp_p: dict[str, Any] = {
@@ -5771,9 +6159,13 @@ def _solve_two_stage_vertex_rcip(
             "r_loc": r_cur_p,
             "r_base": r_base_p,
             "p_step": p_step_p,
+            "pw_step": pw_step_p,
             "a_lap": a_lap_p,
             "q_pows": q_pows_p,
             "recon_steps": recon_steps_p,
+            "rhs_schur_levels": rhs_lvls_p,
+            "r_rhs_base": r_rhs_base_p,
+            "r_rhs_rad": r_rhs_rad_p,
             "n_deep": n_deep_p,
             "n_outer": n_outer_p,
             "h0": h0_p,
@@ -5819,11 +6211,12 @@ def _solve_two_stage_vertex_rcip(
         for f_ref, ua, ub, va, vb, qo in comp["outer_quads"]:
             f_obj = _resolve_face(cl, f_ref)
             pts_list.append(_eval_face_quad_nodes_fast(f_obj, ua, ub, va, vb, qo)[0])
+            nq_o = _quad_n_dof(qo)
             quad_offsets.append(cur_off)
-            quad_sizes.append(qo * qo)
+            quad_sizes.append(nq_o)
             quad_planes.append(f_obj.plane_id)
             quad_cluster_id.append(cid)
-            cur_off += qo * qo
+            cur_off += nq_o
         cluster_pts.append(np.vstack(pts_list))
         corner_u = np.array([0.0, 1.0, 0.0, 1.0, 0.5])
         corner_v = np.array([0.0, 0.0, 1.0, 1.0, 0.5])
@@ -5846,7 +6239,7 @@ def _solve_two_stage_vertex_rcip(
         col_cur = offsets[cj]
         for f_ref, ua, ub, va, vb, qo_s in comp_s["outer_quads"]:
             face_s = _resolve_face(cl_s, f_ref)
-            n_col = qo_s * qo_s
+            n_col = _quad_n_dof(qo_s)
             col_sl = slice(col_cur, col_cur + n_col)
             col_cur += n_col
             active_q = [
@@ -5906,49 +6299,169 @@ def _solve_two_stage_vertex_rcip(
     )
     n_tot_targets = len(all_targets)
 
-    # Solve all sources sharing the assembled operator
+    # Solve all sources sharing the assembled operator, with exact multilevel
+    # bottom-up Schur RHS compression on the top l_rhs_exact dyadic vertex levels!
     t_solve_0 = time.perf_counter()
+    n_src = len(src_list)
+    g_outer_all = np.column_stack(
+        [
+            -2.0
+            * free_space_green_3d(all_pts, src["coord"], pde=pde, param=param)
+            for src in src_list
+        ]
+    ).astype(dtype, copy=False)
+
+    def _eval_g_quads(
+        cl_ref: VertexCluster3D,
+        qs_ref: Sequence[tuple[Any, ...]],
+        is_kite_q: bool,
+    ) -> np.ndarray:
+        if is_kite_q:
+            pts_q = np.vstack(
+                [
+                    _eval_face_quad_nodes_fast(q[1], q[2], q[3], q[4], q[5], q[6])[0]
+                    if len(q) == 7
+                    else _eval_face_quad_nodes_fast(
+                        q[0], q[1], q[2], q[3], q[4], q[5]
+                    )[0]
+                    for q in qs_ref
+                ]
+            )
+        else:
+            pts_q = np.vstack(
+                [
+                    _eval_face_quad_nodes_fast(
+                        cl_ref.faces[q[0]], q[1], q[2], q[3], q[4], q[5]
+                    )[0]
+                    for q in qs_ref
+                ]
+            )
+        return np.column_stack(
+            [
+                -2.0
+                * free_space_green_3d(pts_q, src["coord"], pde=pde, param=param)
+                for src in src_list
+            ]
+        ).astype(dtype, copy=False)
+
+    sig0_outer_mats: list[np.ndarray] = []
+    vertex_unforced_stacks: list[list[tuple[np.ndarray, np.ndarray]] | None] = []
+    vertex_g_bases: list[np.ndarray | None] = []
+    any_exact_rhs = False
+
+    for cid, (cl, comp) in enumerate(zip(domain.clusters, comps, strict=True)):
+        sl_c = slice(offsets[cid], offsets[cid] + int(comp["n_per"]))
+        rhs_lvls = comp.get("rhs_schur_levels", [])
+        if not rhs_lvls:
+            sig0_outer_mats.append(comp["r_loc"] @ g_outer_all[sl_c, :])
+            vertex_unforced_stacks.append(None)
+            vertex_g_bases.append(None)
+            continue
+        any_exact_rhs = True
+        is_k = comp["kind"] == "kite_vertex"
+        r_b = float(comp["r_rhs_rad"])
+        if is_k:
+            q_cb_b: list[tuple[Any, ...]] = [
+                (fc, 0.0, 1.0, 0.0, 1.0, pc) for fc in comp["core_fn"](0.5 * r_b)
+            ] + list(comp["shell_fn"](0.5 * r_b, r_b))
+        else:
+            q_cb_b = list(comp["core_fn"](0.5 * r_b)) + list(
+                comp["shell_fn"](0.5 * r_b, r_b)
+            )
+        g_b = _eval_g_quads(cl, q_cb_b, is_k)
+        sig_in_0 = comp["r_rhs_base"] @ g_b
+        l_use = len(rhs_lvls)
+        unforced: list[tuple[np.ndarray, np.ndarray]] = [
+            (np.empty(0), np.empty(0))
+        ] * l_use
+        pw_s = comp["pw_step"]
+        for k in range(l_use - 1, -1, -1):
+            _r_k, r_in_a_k, b_k, _a_k, s_lu_k, r_in_s, r_out_s = rhs_lvls[k]
+            q_ok = list(comp["shell_fn"](r_in_s, r_out_s))
+            g_ok = _eval_g_quads(cl, q_ok, is_k)
+            sig_ok = lu_solve(s_lu_k, g_ok - b_k @ sig_in_0)
+            sig_c_parent = pw_s @ (sig_in_0 - r_in_a_k @ sig_ok)
+            unforced[k] = (sig_c_parent, sig_ok)
+            sig_in_0 = np.vstack([sig_c_parent, sig_ok])
+        sig0_outer_mats.append(sig_in_0)
+        vertex_unforced_stacks.append(unforced)
+        vertex_g_bases.append(g_b)
+
     tildes: list[np.ndarray] = []
+    tilde_corrs: list[np.ndarray] = []
     sig_outers: list[list[np.ndarray]] = []
     gmres_iters_list: list[int] = []
-    for src in src_list:
-        rhs = -2.0 * free_space_green_3d(all_pts, src["coord"], pde=pde, param=param)
+    sig0_all_mat = np.vstack(sig0_outer_mats)
+
+    for s_i, src in enumerate(src_list):
         iters = [0]
 
         def _cb(_: float, _it: list[int] = iters) -> None:
             _it[0] += 1
 
-        tilde, info = gmres(
-            linop,
-            rhs,
-            rtol=rtol,
-            atol=0.0,
-            restart=min(60, n_outer_shell),
-            callback=_cb,
-            callback_type="pr_norm",
-        )
-        if info != 0:
-            raise RuntimeError(
-                f"Two-stage 3D vertex RCIP GMRES failed on {domain.name} "
-                f"for source {src['name']} (info={info})"
+        if any_exact_rhs:
+            rhs_corr = -(k_circ @ sig0_all_mat[:, s_i])
+            if float(np.linalg.norm(rhs_corr)) == 0.0:
+                tilde_c = np.zeros(n_outer_shell, dtype=dtype)
+                info = 0
+            else:
+                tilde_c, info = gmres(
+                    linop,
+                    rhs_corr,
+                    rtol=rtol,
+                    atol=0.0,
+                    restart=min(60, n_outer_shell),
+                    callback=_cb,
+                    callback_type="pr_norm",
+                )
+            if info != 0:
+                raise RuntimeError(
+                    f"Two-stage 3D vertex RCIP GMRES failed on {domain.name} "
+                    f"for source {src['name']} (info={info})"
+                )
+            tilde_corrs.append(tilde_c)
+            tildes.append(g_outer_all[:, s_i] + tilde_c)
+            sig_outers.append(
+                [
+                    sig0_outer_mats[cid_s][:, s_i]
+                    + comp["r_loc"]
+                    @ tilde_c[offsets[cid_s] : offsets[cid_s] + int(comp["n_per"])]
+                    for cid_s, comp in enumerate(comps)
+                ]
             )
-        tildes.append(tilde)
-        sig_outers.append(
-            [
-                comp["r_loc"]
-                @ tilde[offsets[cid_s] : offsets[cid_s] + int(comp["n_per"])]
-                for cid_s, comp in enumerate(comps)
-            ]
-        )
+        else:
+            rhs = g_outer_all[:, s_i]
+            tilde, info = gmres(
+                linop,
+                rhs,
+                rtol=rtol,
+                atol=0.0,
+                restart=min(60, n_outer_shell),
+                callback=_cb,
+                callback_type="pr_norm",
+            )
+            if info != 0:
+                raise RuntimeError(
+                    f"Two-stage 3D vertex RCIP GMRES failed on {domain.name} "
+                    f"for source {src['name']} (info={info})"
+                )
+            tildes.append(tilde)
+            tilde_corrs.append(tilde - rhs)
+            sig_outers.append(
+                [
+                    comp["r_loc"]
+                    @ tilde[offsets[cid_s] : offsets[cid_s] + int(comp["n_per"])]
+                    for cid_s, comp in enumerate(comps)
+                ]
+            )
         gmres_iters_list.append(iters[0])
     total_solve_time = time.perf_counter() - t_solve_0
 
     # Evaluate potentials with full two-stage downward unwinding + close eval
     t_eval_0 = time.perf_counter()
-    n_src = len(src_list)
     u_num = np.zeros((n_src, n_tot_targets), dtype=dtype)
     r_level_caches: dict[int, dict[int, np.ndarray]] = {}
-    ebs_eval = 4 * p2
+    ebs_eval = 4 * nq_e
     c_u4 = np.array([0.0, 1.0, 0.0, 1.0])
     c_v4 = np.array([0.0, 0.0, 1.0, 1.0])
 
@@ -5983,7 +6496,7 @@ def _solve_two_stage_vertex_rcip(
                 off_c += pc2
         else:
             for fs_i, ua, ub, va, vb, qo in comp_ref["core_fn"](r_c):
-                nq = qo * qo
+                nq = _quad_n_dof(qo)
                 blk = eval_face_quad_block_hardened(
                     pts_sub,
                     cl_ref.faces[fs_i],
@@ -6059,7 +6572,7 @@ def _solve_two_stage_vertex_rcip(
             q_sh_k = comp_ref["shell_fn"](r_in_s, r_out_s)
             off_s = n_ec_k * ebs_eval
             for _, f_o, ua, ub, va, vb, qo in q_sh_k[n_ec_k * 4 :]:
-                nq = qo * qo
+                nq = _quad_n_dof(qo)
                 blk = eval_face_quad_block_hardened(
                     pts_r,
                     f_o,
@@ -6101,7 +6614,7 @@ def _solve_two_stage_vertex_rcip(
                     eg = cur_rem[~e_cl]
                     oq = 0
                     for _, f_o, ua, ub, v0, v1, qo in q_ec:
-                        nq = qo * qo
+                        nq = _quad_n_dof(qo)
                         blk = eval_face_quad_block_hardened(
                             all_targets[eg],
                             f_o,
@@ -6163,13 +6676,14 @@ def _solve_two_stage_vertex_rcip(
                         p,
                         pde,
                         param,
+                        p_edge=pe,
                     )
         else:
             n_ec_p = len(comp_ref["edge_specs"])
             q_sh_p = comp_ref["shell_fn"](r_in_s, r_out_s)
             off_s = n_ec_p * ebs_eval
             for fs_i, ua, ub, va, vb, qo in q_sh_p[n_ec_p * 4 :]:
-                nq = qo * qo
+                nq = _quad_n_dof(qo)
                 blk = eval_face_quad_block_hardened(
                     pts_r,
                     cl_ref.faces[fs_i],
@@ -6214,7 +6728,7 @@ def _solve_two_stage_vertex_rcip(
                     eg = cur_rem[~e_cl]
                     oq = 0
                     for fi_q, ua, ub, v0, v1, qo in q_ec_idx:
-                        nq = qo * qo
+                        nq = _quad_n_dof(qo)
                         blk = eval_face_quad_block_hardened(
                             all_targets[eg],
                             cl_ref.faces[fi_q],
@@ -6247,6 +6761,7 @@ def _solve_two_stage_vertex_rcip(
                         p,
                         pde,
                         param,
+                        p_edge=pe,
                     )
 
     for cid, (cl, comp) in enumerate(zip(domain.clusters, comps, strict=True)):
@@ -6256,7 +6771,7 @@ def _solve_two_stage_vertex_rcip(
             off_s = 0
             for f_ref, ua, ub, va, vb, qo in comp["outer_quads"]:
                 f_obj = _resolve_face(cl, f_ref)
-                nq = qo * qo
+                nq = _quad_n_dof(qo)
                 blk = eval_face_quad_block_hardened(
                     all_targets,
                     f_obj,
@@ -6291,7 +6806,7 @@ def _solve_two_stage_vertex_rcip(
             off_s = 0
             for f_ref, ua, ub, va, vb, qo in comp["outer_quads"]:
                 f_obj = _resolve_face(cl, f_ref)
-                nq = qo * qo
+                nq = _quad_n_dof(qo)
                 blk = eval_face_quad_block_hardened(
                     all_targets[far_idx],
                     f_obj,
@@ -6319,7 +6834,7 @@ def _solve_two_stage_vertex_rcip(
                 comp_set.update(range(q_off, q_off + 4))
             off_s = 0
             for qi, (f_ref, ua, ub, va, vb, qo) in enumerate(comp["outer_quads"]):
-                nq = qo * qo
+                nq = _quad_n_dof(qo)
                 if qi not in comp_set:
                     f_obj = _resolve_face(cl, f_ref)
                     blk = eval_face_quad_block_hardened(
@@ -6340,9 +6855,12 @@ def _solve_two_stage_vertex_rcip(
                 off_s += nq
 
             fa_e, fb_e = cl.faces[0], cl.faces[1]
+            p_al_c = int(comp.get("p_along", p))
+            nq_ec = pe * p_al_c
             for seg_i, (va_s, vb_s) in enumerate(pairwise(comp["v_edges"])):
                 q_off = comp["seg_comp_offs"][seg_i]
-                sig_e = sig_outer_mat[q_off * p2 : (q_off + 4) * p2, :]
+                dof_off = comp["seg_comp_dof_offs"][seg_i]
+                sig_e = sig_outer_mat[dof_off : dof_off + 4 * nq_ec, :]
                 q_ec = comp["outer_quads"][q_off : q_off + 4]
                 e_pts = np.vstack(
                     [
@@ -6366,7 +6884,7 @@ def _solve_two_stage_vertex_rcip(
                     eg = fine_idx[~e_cl]
                     oq = 0
                     for f_ref, ua, ub, v0, v1, qo in q_ec:
-                        nq = qo * qo
+                        nq = _quad_n_dof(qo)
                         blk = eval_face_quad_block_hardened(
                             all_targets[eg],
                             _resolve_face(cl, f_ref),
@@ -6396,34 +6914,72 @@ def _solve_two_stage_vertex_rcip(
                         float(comp["c1"]),
                         float(va_s),
                         float(vb_s),
-                        p,
+                        p_al_c,
                         pde,
                         param,
+                        p_edge=pe,
                     )
             continue
 
         # Vertex downward reconstruction with adaptive per-target early stop!
-        t_mat = np.column_stack([tildes[s][sl_c] for s in range(n_src)])
-        t_cur = t_mat.copy()
         n_c_v = int(comp["n_c"])
         rem_idx = fine_idx.copy()
         is_kite_v = comp["kind"] == "kite_vertex"
+        rhs_lvls_v = comp.get("rhs_schur_levels", [])
+        unforced_v = vertex_unforced_stacks[cid]
+        g_base_v = vertex_g_bases[cid]
+        l_rhs_v = len(rhs_lvls_v) if unforced_v is not None else 0
+        n_rec_v = len(comp["recon_steps"])
 
-        for x1, x2, a_k, r_in_s, r_out_s in reversed(comp["recon_steps"]):
-            sig_c_s = x1 @ t_cur
-            sig_o_s = x2 @ t_cur
-            _eval_shell_on(cl, comp, is_kite_v, rem_idx, r_in_s, r_out_s, sig_o_s)
-            rem_idx = _retire_far_from_core(
-                cl, comp, is_kite_v, rem_idx, r_in_s, sig_c_s
-            )
+        if l_rhs_v > 0:
+            assert unforced_v is not None and g_base_v is not None
+            t_extra = np.column_stack([tilde_corrs[s][sl_c] for s in range(n_src)])
+            for k_r in range(l_rhs_v):
+                r_k, _r_in_a_k, _b_k, a_k, _s_lu_k, r_in_s, r_out_s = rhs_lvls_v[
+                    k_r
+                ]
+                sig_c_0, sig_o_0 = unforced_v[k_r]
+                sig_extra = r_k @ t_extra
+                sig_c_s = sig_c_0 + sig_extra[:n_c_v, :]
+                sig_o_s = sig_o_0 + sig_extra[n_c_v:, :]
+                _eval_shell_on(
+                    cl, comp, is_kite_v, rem_idx, r_in_s, r_out_s, sig_o_s
+                )
+                rem_idx = _retire_far_from_core(
+                    cl, comp, is_kite_v, rem_idx, r_in_s, sig_c_s
+                )
+                if len(rem_idx) == 0:
+                    break
+                t_extra = comp["p_step"] @ t_extra[:n_c_v] - a_k @ sig_o_s
             if len(rem_idx) == 0:
-                break
-            t_cur = comp["p_step"] @ t_cur[:n_c_v] - a_k @ sig_o_s
+                continue
+            t_cur = g_base_v + t_extra
+        else:
+            t_cur = np.column_stack([tildes[s][sl_c] for s in range(n_src)])
+
+        if l_rhs_v < n_rec_v:
+            for x1, x2, a_k, r_in_s, r_out_s in reversed(
+                comp["recon_steps"][: n_rec_v - l_rhs_v]
+            ):
+                sig_c_s = x1 @ t_cur
+                sig_o_s = x2 @ t_cur
+                _eval_shell_on(
+                    cl, comp, is_kite_v, rem_idx, r_in_s, r_out_s, sig_o_s
+                )
+                rem_idx = _retire_far_from_core(
+                    cl, comp, is_kite_v, rem_idx, r_in_s, sig_c_s
+                )
+                if len(rem_idx) == 0:
+                    break
+                t_cur = comp["p_step"] @ t_cur[:n_c_v] - a_k @ sig_o_s
 
         if len(rem_idx) == 0:
             continue
 
-        if int(comp["n_deep"]) > 0:
+        n_deep_v = int(comp["n_deep"])
+        deep_done_v = max(0, l_rhs_v - n_rec_v)
+        deep_rem_v = max(0, n_deep_v - deep_done_v)
+        if n_deep_v > 0:
             lvl_cache = r_level_caches.setdefault(id(comp), {})
 
             def _get_r_v(
@@ -6453,9 +7009,9 @@ def _solve_two_stage_vertex_rcip(
                 _lc[m_lvl] = rm
                 return rm
 
-            rad_v = 0.25 * (2.0 ** (-int(comp["n_outer"])))
-            for step_i in range(int(comp["n_deep"])):
-                m_rem = int(comp["n_deep"]) - step_i
+            rad_v = 0.25 * (2.0 ** (-max(n_rec_v, l_rhs_v)))
+            for step_i in range(deep_rem_v):
+                m_rem = deep_rem_v - step_i
                 sig_full = _get_r_v(m_rem) @ t_cur
                 sig_c_s = sig_full[:n_c_v, :]
                 sig_o_s = sig_full[n_c_v:, :]
@@ -6573,6 +7129,8 @@ def _solve_two_stage_vertex_rcip(
     meta_out = dict(hdom.metadata)
     meta_out["two_stage_edge_rcip"] = True
     meta_out["adaptive_depth"] = adaptive_depth
+    meta_out["p_edge"] = pe
+    meta_out["l_rhs_exact"] = l_rhs_req
     return HardenedVertexSolveResult(
         geometry=domain.name,
         pde=pde,
@@ -6622,6 +7180,8 @@ def solve_hardened_3d_vertex_rcip(
     l_top_nonlaplace: int = 12,
     l_top_curved: int = 20,
     adaptive_depth: bool = True,
+    p_edge: int | None = None,
+    l_rhs_exact: int = 4,
 ) -> HardenedVertexSolveResult:
     """Solve a 3D vertex/edge BIE with hardened close eval and multi-source rigor.
 
@@ -6666,12 +7226,23 @@ def solve_hardened_3d_vertex_rcip(
             (default ``20``).
         adaptive_depth: Automatically adapt vertex/edge depth from the sharpest
             incident dihedral angle (default ``True``).
+        p_edge: Optional across-edge Gauss-Legendre order for 2D-wedge edge
+            strips inside vertex L-shells and edge clusters (defaults to
+            ``min(12, max(p_shell + 2, 2 * p_shell - 2))`` when ``p_shell >= 4``
+            else ``p_shell``).
+        l_rhs_exact: Number of top dyadic vertex levels using exact multilevel
+            boundary-data Schur RHS compression before handing off to smooth
+            coarse prolongation (default ``4``).
 
     Returns:
         :class:`HardenedVertexSolveResult` with complete multi-source and
         multi-target accuracy statistics plus explicit FLOP cost accounting.
     """
-    pc_eff = p_shell if p_core is None else p_core
+    pc_eff = (
+        (max(p_shell + 4, 10) if p_shell >= 4 else p_shell)
+        if p_core is None
+        else p_core
+    )
     if use_two_stage_edge_rcip or hdom.kite_cluster_specs is not None:
         return _solve_two_stage_vertex_rcip(
             hdom,
@@ -6690,6 +7261,8 @@ def solve_hardened_3d_vertex_rcip(
             n_targets_per_band=n_targets_per_band,
             target_seed=target_seed,
             rtol=rtol,
+            p_edge=p_edge,
+            l_rhs_exact=l_rhs_exact,
         )
     domain = hdom.domain
     dtype = np.complex128 if pde == "helmholtz" else np.float64

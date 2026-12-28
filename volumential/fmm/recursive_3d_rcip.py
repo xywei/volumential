@@ -5838,6 +5838,21 @@ class _Cluster3DCompression:
     a_lap: np.ndarray | None
     n_deep: int
     n_outer: int
+    pw_step: np.ndarray | None = None
+    rhs_schur_levels: tuple[
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            tuple[Any, Any],
+            float,
+            float,
+        ],
+        ...,
+    ] = ()
+    r_rhs_base: np.ndarray | None = None
+    r_rhs_rad: float = 1.0
 
 
 def _compress_cluster_3d(
@@ -5849,6 +5864,7 @@ def _compress_cluster_3d(
     param: float,
     use_doubling: bool = True,
     p_core: int | None = None,
+    l_rhs_exact: int = 0,
 ) -> _Cluster3DCompression:
     """Compress one 3D cluster over ``n_sub`` dyadic levels in O(n_sub) time."""
     dtype = np.complex128 if pde == "helmholtz" else np.float64
@@ -5984,8 +6000,21 @@ def _compress_cluster_3d(
 
     h0 = 2.0 ** (-n_sub)
     recon_steps: list[tuple[np.ndarray, np.ndarray, float, float]] = []
+    recon_full: list[
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            float,
+            float,
+        ]
+    ] = []
     q_pows: list[RedhefferScattering] = []
     a_lap_t: np.ndarray | None = None
+    b_lap_t: np.ndarray | None = None
+    d_lap_t: np.ndarray | None = None
     n_doubled = 0
 
     if is_scale_inv:
@@ -6051,10 +6080,22 @@ def _compress_cluster_3d(
             r_cur = r_base.copy()
             rad = h0
             for _ in range(n_deep):
+                r_prev = r_cur.copy()
                 r_cur, x2 = schur_rcip_step(
                     r_cur, a_lap_t, b_lap_t, d_lap_t, p_step, pw_step
                 )
                 recon_steps.append((x2, a_lap_t, 2.0 * rad, 4.0 * rad))
+                recon_full.append(
+                    (
+                        r_prev,
+                        r_cur.copy(),
+                        a_lap_t,
+                        b_lap_t,
+                        d_lap_t,
+                        2.0 * rad,
+                        4.0 * rad,
+                    )
+                )
                 rad *= 2.0
 
         for _ in range(n_outer):
@@ -6091,8 +6132,20 @@ def _compress_cluster_3d(
             d_k = d_lap_t - 2.0 * _group_mat(
                 q_o, q_o, pde, param, same_group=True, diff_only=True
             )
+            r_prev = r_cur.copy()
             r_cur, x2 = schur_rcip_step(r_cur, a_k, b_k, d_k, p_step, pw_step)
             recon_steps.append((x2, a_k, 2.0 * rad, 4.0 * rad))
+            recon_full.append(
+                (
+                    r_prev,
+                    r_cur.copy(),
+                    a_k,
+                    b_k,
+                    d_k,
+                    2.0 * rad,
+                    4.0 * rad,
+                )
+            )
             rad *= 2.0
     else:
         # Finite-length edge strip or curved vertex:
@@ -6240,9 +6293,85 @@ def _compress_cluster_3d(
             d_k = np.eye(n_s, dtype=dtype) - 2.0 * _group_mat(
                 q_o, q_o, pde, param, same_group=True
             )
+            r_prev = r_cur.copy()
             r_cur, x2 = schur_rcip_step(r_cur, a_k, b_k, d_k, p_step, pw_step)
             recon_steps.append((x2, a_k, 2.0 * rad, 4.0 * rad))
+            recon_full.append(
+                (
+                    r_prev,
+                    r_cur.copy(),
+                    a_k,
+                    b_k,
+                    d_k,
+                    2.0 * rad,
+                    4.0 * rad,
+                )
+            )
             rad *= 2.0
+
+    n_deep_eff = n_deep if n_doubled > 0 else 0
+    n_outer_eff = n_outer if n_doubled > 0 else (n_sub - 1)
+    rhs_lvls_out: list[
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            tuple[Any, Any],
+            float,
+            float,
+        ]
+    ] = []
+    r_rhs_base_out: np.ndarray | None = None
+    r_rhs_rad_out = 1.0
+    l_rhs_use = (
+        min(int(l_rhs_exact), len(recon_full) + n_deep_eff)
+        if (cluster.kind == "vertex" and l_rhs_exact > 0 and n_sub >= 3)
+        else 0
+    )
+    if l_rhs_use > 0:
+        n_rec_f = len(recon_full)
+
+        def _eval_red_r(m_lvl: int) -> np.ndarray:
+            if m_lvl == 0:
+                return r_base
+            q_acc_m: RedhefferScattering | None = None
+            kk_m = m_lvl
+            bb_m = 0
+            while kk_m > 0:
+                if kk_m & 1:
+                    q_acc_m = (
+                        q_pows[bb_m]
+                        if q_acc_m is None
+                        else redheffer_star(q_acc_m, q_pows[bb_m])
+                    )
+                kk_m >>= 1
+                bb_m += 1
+            assert q_acc_m is not None
+            return redheffer_apply(q_acc_m, r_base)
+
+        for k_r in range(l_rhs_use):
+            if k_r < n_rec_f:
+                r_in_k, r_k, a_k, b_k, d_k, r_in_s, r_out_s = recon_full[
+                    n_rec_f - 1 - k_r
+                ]
+            else:
+                assert (
+                    a_lap_t is not None
+                    and b_lap_t is not None
+                    and d_lap_t is not None
+                )
+                m_rem = n_deep_eff - (k_r - n_rec_f)
+                r_k = _eval_red_r(m_rem)
+                r_in_k = _eval_red_r(m_rem - 1)
+                a_k, b_k, d_k = a_lap_t, b_lap_t, d_lap_t
+                r_in_s = 2.0 ** (-k_r - 1)
+                r_out_s = 2.0 ** (-k_r)
+            r_in_a = r_in_k @ a_k
+            s_lu = lu_factor(d_k - b_k @ r_in_a)
+            rhs_lvls_out.append((r_k, r_in_a, b_k, a_k, s_lu, r_in_s, r_out_s))
+            r_rhs_base_out = r_in_k
+        r_rhs_rad_out = float(2.0 ** (-l_rhs_use))
 
     outer_quads = _cluster_shell_quads(
         cluster.kind, n_faces, 0.0, 0.5, "core", edge_cuts, p_shell, pc
@@ -6265,8 +6394,12 @@ def _compress_cluster_3d(
         recon_steps=recon_steps,
         q_pows=q_pows,
         a_lap=a_lap_t,
-        n_deep=n_deep if n_doubled > 0 else 0,
-        n_outer=n_outer if n_doubled > 0 else (n_sub - 1),
+        n_deep=n_deep_eff,
+        n_outer=n_outer_eff,
+        pw_step=pw_step,
+        rhs_schur_levels=tuple(rhs_lvls_out),
+        r_rhs_base=r_rhs_base_out,
+        r_rhs_rad=r_rhs_rad_out,
     )
 
 
@@ -6281,6 +6414,8 @@ def solve_3d_vertex_recursive_rcip(
     reuse_congruent_clusters: bool = True,
     near_vertex_target: np.ndarray | None = None,
     rtol: float = 1e-13,
+    *,
+    l_rhs_exact: int = 4,
 ) -> RecursiveRCIP3DVertexResult:
     """Solve a 3D vertex/edge Dirichlet BIE via true level-by-level recursive RCIP.
 
@@ -6306,6 +6441,9 @@ def solve_3d_vertex_recursive_rcip(
             isometric vertex/edge clusters.
         near_vertex_target: Optional override for the close-to-vertex target.
         rtol: GMRES relative tolerance.
+        l_rhs_exact: Number of top dyadic vertex levels using exact multilevel
+            boundary-data Schur RHS compression before smooth coarse
+            prolongation (default ``4``).
 
     Returns:
         :class:`RecursiveRCIP3DVertexResult` with accuracy, compression, and
@@ -6336,6 +6474,7 @@ def solve_3d_vertex_recursive_rcip(
                 param=param,
                 use_doubling=use_doubling,
                 p_core=cl_pc,
+                l_rhs_exact=l_rhs_exact,
             )
             comps.append(comp)
             if reuse_congruent_clusters:
@@ -6422,7 +6561,89 @@ def solve_3d_vertex_recursive_rcip(
     )
     rhs = -2.0 * free_space_green_3d(
         all_pts, domain.exterior_source, pde=pde, param=param
-    )
+    ).astype(dtype, copy=False)
+
+    def _eval_g_cluster(
+        cl_ref: VertexCluster3D,
+        qs_ref: Sequence[tuple[int, float, float, float, float, int]],
+    ) -> np.ndarray:
+        pts_q = np.vstack(
+            [
+                _eval_face_quad_nodes(
+                    cl_ref.faces[fi], ua, ub, va, vb, qo
+                )[0]
+                for fi, ua, ub, va, vb, qo in qs_ref
+            ]
+        )
+        return (
+            -2.0
+            * free_space_green_3d(
+                pts_q, domain.exterior_source, pde=pde, param=param
+            )
+        ).astype(dtype, copy=False)
+
+    sig0_outer: list[np.ndarray] = []
+    unforced_stacks: list[list[tuple[np.ndarray, np.ndarray]] | None] = []
+    g_bases: list[np.ndarray | None] = []
+    any_exact_rhs = False
+    for cid, (cl, comp) in enumerate(zip(domain.clusters, comps, strict=True)):
+        sl_c = slice(offsets[cid], offsets[cid] + comp.n_per)
+        if not comp.rhs_schur_levels:
+            sig0_outer.append(comp.r_loc @ rhs[sl_c])
+            unforced_stacks.append(None)
+            g_bases.append(None)
+            continue
+        assert comp.r_rhs_base is not None and comp.pw_step is not None
+        any_exact_rhs = True
+        n_f_c = len(cl.faces)
+        r_b = float(comp.r_rhs_rad)
+        q_cb_b = _cluster_shell_quads(
+            cl.kind,
+            n_f_c,
+            0.0,
+            0.5 * r_b,
+            "core",
+            domain.edge_cuts,
+            comp.p_shell,
+            comp.p_core,
+        ) + _cluster_shell_quads(
+            cl.kind,
+            n_f_c,
+            0.5 * r_b,
+            r_b,
+            "shell",
+            domain.edge_cuts,
+            comp.p_shell,
+            comp.p_core,
+        )
+        g_b = _eval_g_cluster(cl, q_cb_b)
+        sig_in_0 = comp.r_rhs_base @ g_b
+        l_use_c = len(comp.rhs_schur_levels)
+        unforced_c: list[tuple[np.ndarray, np.ndarray]] = [
+            (np.empty(0), np.empty(0))
+        ] * l_use_c
+        for k_r in range(l_use_c - 1, -1, -1):
+            _r_k, r_in_a_k, b_k, _a_k, s_lu_k, r_in_s, r_out_s = (
+                comp.rhs_schur_levels[k_r]
+            )
+            q_ok = _cluster_shell_quads(
+                cl.kind,
+                n_f_c,
+                r_in_s,
+                r_out_s,
+                "shell",
+                domain.edge_cuts,
+                comp.p_shell,
+                comp.p_core,
+            )
+            g_ok = _eval_g_cluster(cl, q_ok)
+            sig_ok = lu_solve(s_lu_k, g_ok - b_k @ sig_in_0)
+            sig_c_parent = comp.pw_step @ (sig_in_0 - r_in_a_k @ sig_ok)
+            unforced_c[k_r] = (sig_c_parent, sig_ok)
+            sig_in_0 = np.concatenate([sig_c_parent, sig_ok])
+        sig0_outer.append(sig_in_0)
+        unforced_stacks.append(unforced_c)
+        g_bases.append(g_b)
 
     t1 = time.perf_counter()
     iters = [0]
@@ -6430,25 +6651,54 @@ def solve_3d_vertex_recursive_rcip(
     def _cb(_: float) -> None:
         iters[0] += 1
 
-    tilde, info = gmres(
-        linop,
-        rhs,
-        rtol=rtol,
-        atol=0.0,
-        restart=min(60, n_outer_shell),
-        callback=_cb,
-        callback_type="pr_norm",
-    )
-    if info != 0:
-        raise RuntimeError(
-            f"3D recursive vertex RCIP GMRES failed on {domain.name} (info={info})"
+    if any_exact_rhs:
+        sig0_all = np.concatenate(sig0_outer)
+        rhs_corr = -(k_circ @ sig0_all)
+        if float(np.linalg.norm(rhs_corr)) == 0.0:
+            tilde_corr = np.zeros(n_outer_shell, dtype=dtype)
+            info = 0
+        else:
+            tilde_corr, info = gmres(
+                linop,
+                rhs_corr,
+                rtol=rtol,
+                atol=0.0,
+                restart=min(60, n_outer_shell),
+                callback=_cb,
+                callback_type="pr_norm",
+            )
+        if info != 0:
+            raise RuntimeError(
+                f"3D recursive vertex RCIP GMRES failed on {domain.name} "
+                f"(info={info})"
+            )
+        tilde = rhs + tilde_corr
+        sig_outer = [
+            sig0_outer[cid]
+            + comp.r_loc @ tilde_corr[offsets[cid] : offsets[cid] + comp.n_per]
+            for cid, comp in enumerate(comps)
+        ]
+    else:
+        tilde, info = gmres(
+            linop,
+            rhs,
+            rtol=rtol,
+            atol=0.0,
+            restart=min(60, n_outer_shell),
+            callback=_cb,
+            callback_type="pr_norm",
         )
+        if info != 0:
+            raise RuntimeError(
+                f"3D recursive vertex RCIP GMRES failed on {domain.name} "
+                f"(info={info})"
+            )
+        tilde_corr = tilde - rhs
+        sig_outer = [
+            comp.r_loc @ tilde[offsets[cid] : offsets[cid] + comp.n_per]
+            for cid, comp in enumerate(comps)
+        ]
     solve_time = time.perf_counter() - t1
-
-    sig_outer: list[np.ndarray] = []
-    for cid, comp in enumerate(comps):
-        sl = slice(offsets[cid], offsets[cid] + comp.n_per)
-        sig_outer.append(comp.r_loc @ tilde[sl])
 
     x_near = (
         domain.near_vertex_target
@@ -6486,7 +6736,6 @@ def solve_3d_vertex_recursive_rcip(
     comp_v = comps[v_idx]
     n_f_v = len(cl_v.faces)
     sl_v = slice(offsets[v_idx], offsets[v_idx] + comp_v.n_per)
-    t_cur = tilde[sl_v].copy()
 
     def _accumulate_shell(
         qs: Sequence[tuple[int, float, float, float, float, int]],
@@ -6510,23 +6759,60 @@ def solve_3d_vertex_recursive_rcip(
             u_num[:] += blk @ sig_s[off_s : off_s + n_q]
             off_s += n_q
 
-    for x2, a_k, r_in, r_out in reversed(comp_v.recon_steps):
-        sig_o = x2 @ t_cur
-        _accumulate_shell(
-            _cluster_shell_quads(
-                cl_v.kind,
-                n_f_v,
-                r_in,
-                r_out,
-                "shell",
-                domain.edge_cuts,
-                comp_v.p_shell,
-                comp_v.p_core,
-            ),
-            sig_o,
-        )
-        t_cur = comp_v.p_step @ t_cur[: comp_v.n_c] - a_k @ sig_o
+    unforced_v = unforced_stacks[v_idx]
+    g_base_v = g_bases[v_idx]
+    l_rhs_v = len(comp_v.rhs_schur_levels) if unforced_v is not None else 0
+    n_rec_v = len(comp_v.recon_steps)
 
+    if l_rhs_v > 0:
+        assert unforced_v is not None and g_base_v is not None
+        t_extra = tilde_corr[sl_v].copy()
+        for k_r in range(l_rhs_v):
+            r_k, _r_in_a_k, _b_k, a_k, _s_lu_k, r_in_s, r_out_s = (
+                comp_v.rhs_schur_levels[k_r]
+            )
+            _sig_c_0, sig_o_0 = unforced_v[k_r]
+            sig_o = sig_o_0 + (r_k @ t_extra)[comp_v.n_c :]
+            _accumulate_shell(
+                _cluster_shell_quads(
+                    cl_v.kind,
+                    n_f_v,
+                    r_in_s,
+                    r_out_s,
+                    "shell",
+                    domain.edge_cuts,
+                    comp_v.p_shell,
+                    comp_v.p_core,
+                ),
+                sig_o,
+            )
+            t_extra = comp_v.p_step @ t_extra[: comp_v.n_c] - a_k @ sig_o
+        t_cur = g_base_v + t_extra
+    else:
+        t_cur = tilde[sl_v].copy()
+
+    if l_rhs_v < n_rec_v:
+        for x2, a_k, r_in, r_out in reversed(
+            comp_v.recon_steps[: n_rec_v - l_rhs_v]
+        ):
+            sig_o = x2 @ t_cur
+            _accumulate_shell(
+                _cluster_shell_quads(
+                    cl_v.kind,
+                    n_f_v,
+                    r_in,
+                    r_out,
+                    "shell",
+                    domain.edge_cuts,
+                    comp_v.p_shell,
+                    comp_v.p_core,
+                ),
+                sig_o,
+            )
+            t_cur = comp_v.p_step @ t_cur[: comp_v.n_c] - a_k @ sig_o
+
+    deep_done_v = max(0, l_rhs_v - n_rec_v)
+    deep_rem_v = max(0, comp_v.n_deep - deep_done_v)
     if comp_v.n_deep > 0:
         assert comp_v.a_lap is not None
 
@@ -6548,9 +6834,9 @@ def solve_3d_vertex_recursive_rcip(
             assert q_acc is not None
             return redheffer_apply(q_acc, comp_v.r_base)
 
-        rad = 0.25 * (2.0 ** (-comp_v.n_outer))
-        for step_i in range(comp_v.n_deep):
-            m_rem = comp_v.n_deep - step_i
+        rad = 0.25 * (2.0 ** (-max(n_rec_v, l_rhs_v)))
+        for step_i in range(deep_rem_v):
+            m_rem = deep_rem_v - step_i
             r_use = _get_r_v(m_rem)
             sig_o = (r_use @ t_cur)[comp_v.n_c :]
             _accumulate_shell(

@@ -17,6 +17,8 @@ Covers:
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -525,3 +527,33 @@ def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes() -> None:
         assert res_api.err_interior < 5e-10
         assert res_api.err_near_edge < 2e-6
         assert res_api.total_cost_in_equiv_fine_matvecs < 8.0
+
+
+def test_3d_vertex_exact_multilevel_rhs_near_source() -> None:
+    """Exact multilevel Schur RHS slashes near-source 3D vertex error cleanly."""
+    dom_near = replace(
+        make_recursive_cube_domain(near_vertex_distance=1e-5),
+        exterior_source=np.array([-0.14, -0.14, -0.15]),
+    )
+    res_plain = solve_3d_vertex_recursive_rcip(
+        dom_near,
+        pde="laplace",
+        param=0.0,
+        p_shell=4,
+        p_core=7,
+        n_sub=14,
+        l_rhs_exact=0,
+    )
+    res_exact = solve_3d_vertex_recursive_rcip(
+        dom_near,
+        pde="laplace",
+        param=0.0,
+        p_shell=4,
+        p_core=7,
+        n_sub=14,
+        l_rhs_exact=4,
+    )
+    assert res_exact.gmres_iters == res_plain.gmres_iters
+    assert res_exact.err_interior < 1e-8
+    assert res_exact.err_near_vertex < 1e-7
+    assert res_exact.err_near_vertex < 0.05 * res_plain.err_near_vertex
