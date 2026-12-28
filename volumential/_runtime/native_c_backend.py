@@ -20,11 +20,12 @@ import contextlib
 import os
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from functools import lru_cache
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from functools import lru_cache, partial
 from pathlib import Path
+from types import MethodType
 from typing import Any, Literal
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet, ref
 
 import numpy as np
 from loopty import Arr, DType, Fin, Rows, Schedule, dims, kernel
@@ -327,8 +328,35 @@ class NativeCKernel:
                     f"{expected_dt} range [{lo}, {hi}]"
                 )
 
+    @property
+    def checked_inputs(self) -> frozenset[str]:
+        """Names of the inputs whose values Loopty checks: the index arrays."""
+        inner = self._inner
+        return frozenset(inner._checked_params) - inner._written_names
+
+    @property
+    def written(self) -> frozenset[str]:
+        """Names of the arrays that the kernel writes."""
+        return frozenset(self._inner._written_names)
+
     def __call__(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the compiled native-C kernel in place on host NumPy buffers."""
+        """Invoke the compiled native-C kernel in place on host NumPy buffers.
+
+        In a solve that keeps its calls, the call is bound and kept, see
+        :class:`SolverCalls`.
+        """
+        keeping: SolverCalls | None = getattr(_KEEPING, "calls", None)
+        if keeping is None or args:
+            self.call_once(*args, **kwargs)
+        else:
+            keeping._call(self, kwargs)
+
+    def call_once(self, *args: Any, **kwargs: Any) -> None:
+        """Invoke the kernel and keep nothing, for arrays of the caller."""
+        record: _Recording | None = getattr(_KEEPING, "record", None)
+        if record is not None and not record.in_step:
+            # A driver called the kernel without its *calls*: this is no step.
+            record.do_not_keep()
         if self._int_narrow_checks:
             self._check_int_narrowing(args, kwargs)
         self._inner(*args, **kwargs)
@@ -338,6 +366,457 @@ class NativeCKernel:
 
     def __repr__(self) -> str:
         return repr(self._inner)
+
+
+class DirectCalls:
+    """How a stage driver runs its work: here at once, and nothing is kept.
+
+    A driver takes an object of this class as *calls* and uses :meth:`on` for a
+    compiled kernel, :meth:`zero` to clear an array and :meth:`do` for any other
+    work. With a recording in its place, the same driver can be made again
+    without entering it, see :class:`BoundCalls`.
+    """
+
+    def on(self, kern: NativeCKernel) -> Callable[..., None]:
+        """Return *kern* as the function that the driver calls."""
+        return kern
+
+    def zero(self, arr: np.ndarray) -> None:
+        """Set *arr* to zero."""
+        zero_array_native_c(arr)
+
+    def do(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        """Call *func*, which writes its result to one of its arguments."""
+        func(*args, **kwargs)
+
+    def do_not_keep(self) -> None:
+        """Say that the driver does work that must not be left out."""
+
+
+#: The stage drivers use this one unless they are told otherwise.
+DIRECT_CALLS = DirectCalls()
+
+
+class _Recording(DirectCalls):
+    """Runs the work of a driver and keeps it as a list of steps."""
+
+    def __init__(self) -> None:
+        self.steps: list[Callable[[], Any]] = []
+        self.complete = True
+        self.in_step = False
+
+    def on(self, kern: NativeCKernel) -> Callable[..., None]:
+        def call(**kwargs: Any) -> None:
+            if self.complete:
+                self._step(_bind_fixed(kern, kwargs))
+            else:
+                kern(**kwargs)
+
+        return call
+
+    def zero(self, arr: np.ndarray) -> None:
+        if arr.nbytes < _PARALLEL_ZERO_BYTES or not _whole_u64(arr):
+            self._step(partial(arr.fill, 0))
+        else:
+            words = arr.reshape(-1).view(np.uint64)
+            self._step(_bind_fixed(_zero_u64_native_c_kernel(), {"out": words}))
+
+    def do(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        self._step(partial(func, *args, **kwargs))
+
+    def do_not_keep(self) -> None:
+        self.complete = False
+
+    def _step(self, step: Callable[[], Any]) -> None:
+        self.in_step = True
+        try:
+            step()
+        finally:
+            self.in_step = False
+        self.steps.append(step)
+
+
+def _read_only(arr: np.ndarray) -> np.ndarray:
+    """Make *arr* and the arrays it is a view of read-only; return a view.
+
+    The view is for the bound call alone. It stays writable, since Loopty reads
+    the address of a writable array faster.
+    """
+    if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iub":
+        return arr
+    view = arr[...]
+    owner: Any = arr
+    while isinstance(owner, np.ndarray):
+        owner.flags.writeable = False
+        owner = owner.base
+    return view
+
+
+def _bind_fixed(kern: NativeCKernel, kwargs: dict[str, Any]) -> Callable[[], None]:
+    """Bind *kern* and make its index arrays read-only.
+
+    These are the inputs whose values Loopty checks. It does so in this call, and
+    not when the bound call is made. The bound call gets views of its inputs, so
+    that it does not matter if a later call makes one of them read-only.
+    """
+    checked, written = kern.checked_inputs, kern.written
+    fixed = dict(kwargs)
+    for name, val in kwargs.items():
+        if name in written:
+            continue
+        own = _read_only if name in checked else _view
+        if isinstance(val, Rows):
+            fixed[name] = Rows(own(val.values), offsets=_read_only(val.offsets))
+        else:
+            fixed[name] = own(val)
+    return kern.bind(**fixed)
+
+
+def _view(arr: Any) -> Any:
+    return arr[...] if isinstance(arr, np.ndarray) else arr
+
+
+#: Scalar arguments by which a kept call can be found again.
+_NUMBERS = (bool, int, float, complex, np.number, np.bool_)
+
+_KEEPING = threading.local()
+
+
+def _layout(val: Any) -> Any:
+    """What two calls must have in common in an argument, or None if unknown."""
+    if isinstance(val, np.ndarray):
+        address = val.__array_interface__["data"][0]
+        return (address, val.shape, val.strides, val.dtype)
+    if isinstance(val, Rows):
+        return (_layout(val.values), _layout(val.offsets))
+    return (type(val), val) if isinstance(val, _NUMBERS) else None
+
+
+def _same_arguments(a: Any, b: Any) -> bool:
+    """Whether two arguments are the same arrays and objects, or equal numbers.
+
+    Both arrays exist, so the same address is the same memory.
+    """
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, np.ndarray):
+        return bool(_layout(a) == _layout(b))
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_same_arguments, a, b))
+    # Bound methods are equal if function and object are the same.
+    plain = (bool, int, float, complex, str, np.generic, np.dtype, MethodType)
+    return isinstance(a, plain) and bool(a == b)
+
+
+def _root(arr: Any) -> Any:
+    """Return the array that owns the memory of *arr*."""
+    while isinstance(arr, np.ndarray) and isinstance(arr.base, np.ndarray):
+        arr = arr.base
+    return arr
+
+
+def _snapshot(arg: Any) -> Any:
+    """Copy lists, so that a list the caller changes later is not the kept one."""
+    if isinstance(arg, (list, tuple)):
+        return type(arg)(map(_snapshot, arg))
+    return arg
+
+
+class BoundCalls:
+    """The work of one stage driver on fixed arrays, kept in the first run.
+
+    The first :meth:`run` enters the driver with a recording as its keyword
+    *calls*. Each kernel call is bound with :meth:`NativeCKernel.bind`, where
+    Loopty checks all arguments. A later run with the same arguments makes the
+    same steps again and does not enter the driver. Each bound call still
+    compares the address and the layout of its arrays.
+
+    Arrays are the same if they are the same memory with the same layout, plans
+    and other objects if they are identical, numbers and strings if they are equal.
+    Positional and keyword arguments count, and so does the driver, for a bound
+    method with its object. Anything else is a new first run.
+
+    Values may change between two runs, except in index arrays. Those are made
+    read-only when a call is bound, with the arrays they are views of, so that
+    NumPy refuses to change them. A plan must not get other arrays after the first
+    run, and a writable view taken before it must not be used to change an index:
+    neither is detected.
+
+    A driver must do all its work through *calls*. If it calls a kernel in another
+    way, or says :meth:`DirectCalls.do_not_keep`, nothing is kept and each run
+    enters it.
+
+    A first run that fails keeps nothing. If a step fails later, the steps are
+    dropped and the next run is a first one.
+    """
+
+    def __init__(self) -> None:
+        self._args: Any = None
+        self._steps: list[Callable[[], Any]] = []
+
+    def run(self, driver: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+        """Run *driver* on these arguments, from the kept steps if there are any."""
+        given = [driver, *args, *kwargs.keys(), *kwargs.values()]
+        steps, kept = self._steps, self._args
+        # Set again at the end, so that a run that fails leaves nothing.
+        self._steps, self._args = [], None
+        if kept is not None and _same_arguments(given, kept):
+            for step in steps:
+                step()
+            self._steps, self._args = steps, kept
+            return
+        record = _Recording()
+        outer = getattr(_KEEPING, "record", None)
+        try:
+            _KEEPING.record = record
+            driver(*args, calls=record, **kwargs)
+        finally:
+            _KEEPING.record = outer
+        if record.complete:
+            self._steps, self._args = record.steps, _snapshot(given)
+
+
+class SolverCalls:
+    """What a solver keeps from one solve to the next on the native C path.
+
+    Loopty checks all arguments of a compiled kernel in each call, which for a
+    small tree takes longer than the kernel. Between two solves of one solver only
+    the values of the arrays change. So the checks are made once, when a call is
+    bound, and the bound call is made again. This needs arrays that stay where
+    they are. Inside ``with solver_calls.solving():``
+
+    * :meth:`empty`, :meth:`zeros` and :meth:`hold` return named arrays that stay,
+    * :meth:`run` makes a stage again from its kept steps (:class:`BoundCalls`),
+    * any other call of a :class:`NativeCKernel` in this thread is kept as well if
+      it writes only to named arrays or to pools of this object. It is found again by
+      its kernel and by the address, the shape, the strides and the type of its
+      arrays.
+
+    Outside, all of them do the plain thing: new arrays and direct calls.
+
+    The bound call holds its arrays, so an address that is found again is the same
+    memory. Index arrays become read-only as described at :class:`BoundCalls`. Calls
+    that the last solves did not use are dropped.
+
+    A working array can grow in the first solve, which moves it. The calls on it are
+    then bound again in the second solve, and the third one binds nothing.
+
+    A result for the caller must pass :meth:`release`, which copies it if it is in
+    a kept array. A second thread that enters :meth:`solving` of the same object
+    waits for the first one, also if one of them keeps nothing. It does not wait if
+    *enabled* is false. A copy of this object by :mod:`copy` or :mod:`pickle` starts
+    empty. A shallow copy of a solver has the same object, and shares what it keeps.
+    """
+
+    #: Solves after which a call that was not used is dropped.
+    KEEP_SOLVES = 4
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._lock = threading.RLock()
+        self._thread: int | None = None
+        self._n_solve = 0
+        #: The memory of the named arrays, and pools for the stages.
+        self.scratch = HostScratchPool()
+        self._pools: WeakSet[HostScratchPool] = WeakSet([self.scratch])
+        self._adopted: list[ref[np.ndarray]] = []
+        self._stages: dict[Any, BoundCalls] = {}
+        #: By kernel and layout: the bound call, its arguments, the last solve.
+        self._calls: dict[Any, list[Any]] = {}
+
+    def __reduce__(self) -> Any:
+        return (partial(SolverCalls, enabled=self.enabled), ())
+
+    def new_pool(self) -> HostScratchPool:
+        """Return a pool for the working arrays of a part of the solver."""
+        pool = HostScratchPool()
+        self._pools.add(pool)
+        return pool
+
+    def adopt(self, arrays: Iterable[np.ndarray]) -> None:
+        """Say that *arrays* of a part of the solver stay as well."""
+        self._adopted += [ref(_root(arr)) for arr in arrays]
+
+    @property
+    def active(self) -> bool:
+        """Whether this thread is inside :meth:`solving`."""
+        return self._thread == threading.get_ident()
+
+    @contextlib.contextmanager
+    def solving(self, keep: bool = True) -> Iterator[None]:
+        """Keep arrays and calls in this block, unless *keep* is false.
+
+        Other threads wait at their block until this one ends, with either value
+        of *keep*, since a solver has working arrays of its own as well. Blocks of a
+        thread may be nested.
+        """
+        if not self.enabled:
+            yield
+            return
+        with self._lock:
+            if not keep:
+                yield
+                return
+            outer = self._thread, getattr(_KEEPING, "calls", None)
+            # An interrupt can come between any two lines, also in a finally block.
+            # The outer block then does what the inner one left.
+            try:
+                try:
+                    self._thread = threading.get_ident()
+                    _KEEPING.calls = self
+                    self._n_solve += outer[0] is None
+                    yield
+                finally:
+                    self._thread, _KEEPING.calls = outer
+            finally:
+                self._thread, _KEEPING.calls = outer
+            if outer[0] is None:
+                self._drop_unused()
+
+    def _drop_unused(self) -> None:
+        """Drop the calls that the last solves did not use."""
+        oldest = self._n_solve - self.KEEP_SOLVES
+        for key in [k for k, c in self._calls.items() if c[2] < oldest]:
+            del self._calls[key]
+
+    def clear(self) -> None:
+        """Drop all arrays and calls. The next solve is like the first one."""
+        with self._lock:
+            for pool in self._pools:
+                pool.clear()
+            self._stages.clear()
+            self._calls.clear()
+
+    def empty(self, name: str, shape: Sequence[int], dtype: Any) -> np.ndarray:
+        """Return the array *name*, with any values.
+
+        The same name gives the same memory until a larger array is asked for
+        under this name, so arrays that are used at one time need two names.
+        """
+        if not self.active:
+            return np.empty(shape, dtype=dtype)
+        return self.scratch.get(f"kept {name}", tuple(shape), dtype)
+
+    def zeros(self, name: str, shape: Sequence[int], dtype: Any) -> np.ndarray:
+        """Return the array *name*, set to zero."""
+        if not self.active:
+            return np.zeros(shape, dtype=dtype)
+        return zero_array_native_c(self.empty(name, shape, dtype))
+
+    def hold(self, name: str, arr: Any, dtype: Any = None) -> np.ndarray:
+        """Return the values of *arr* in an array that stays, of type *dtype*."""
+        dt = arr.dtype if dtype is None else np.dtype(dtype)
+        if not self.active:
+            return np.ascontiguousarray(arr, dtype=dt)
+        if arr.dtype == dt and arr.flags.c_contiguous and self._owns(arr):
+            return arr
+        out = self.empty(name, arr.shape, dt)
+        np.copyto(out, arr, casting="same_kind")
+        return out
+
+    def release(self, result: Any) -> Any:
+        """Return *result*, or a copy of it if a later solve would change it."""
+        if not isinstance(result, np.ndarray):
+            return result
+        if result.dtype != object:
+            return result.copy() if self._owns(result) else result
+        out = result.copy()
+        for i in np.ndindex(out.shape):
+            out[i] = self.release(out[i])
+        return out
+
+    def _owns(self, arr: Any) -> bool:
+        """Whether *arr* is in the memory that stays."""
+        root = _root(arr)
+        return any(
+            root is _root(buf) for pool in self._pools for buf in pool._bufs.values()
+        ) or any(root is own() for own in self._adopted)
+
+    def run(
+        self, stage: Any, driver: Callable[..., None], *args: Any, **kwargs: Any
+    ) -> None:
+        """Run the *driver* of a stage, again from its kept steps if it can be.
+
+        *stage* names the place in the solver, since a driver serves many.
+        """
+        if not self.active:
+            driver(*args, **kwargs)
+            return
+        bound = self._stages.get(stage)
+        if bound is None:
+            bound = self._stages[stage] = BoundCalls()
+        bound.run(driver, *args, **kwargs)
+
+    def _call(self, kern: NativeCKernel, kwargs: dict[str, Any]) -> None:
+        """Make a call of a kernel again, or bind it."""
+        record: _Recording | None = getattr(_KEEPING, "record", None)
+        if record is not None and not record.in_step:
+            record.do_not_keep()
+        key = self._key(kern, kwargs)
+        if key is None:
+            kern.call_once(**kwargs)
+            return
+        kept = self._calls.get(key)
+        if kept is None:
+            if not all(self._owns(kwargs[n]) for n in kern.written & kwargs.keys()):
+                # An array of the caller, or a new one in each solve.
+                kern.call_once(**kwargs)
+                return
+            try:
+                bound = _bind_fixed(kern, kwargs)
+            except (TypeError, ValueError):
+                # An argument that is converted in each call cannot be bound. What
+                # is wrong with the others, the plain call says.
+                kern.call_once(**kwargs)
+                return
+            kept = self._calls[key] = [bound, tuple(kwargs.values()), 0]
+        kept[2] = self._n_solve
+        kept[0]()
+
+    @staticmethod
+    def _key(kern: NativeCKernel, kwargs: dict[str, Any]) -> Any:
+        parts = [_layout(val) for val in kwargs.values()]
+        if any(part is None for part in parts):
+            return None
+        return (kern, *kwargs, *parts)
+
+
+def keep_pool(pool: HostScratchPool) -> HostScratchPool:
+    """Return *pool*, whose arrays stay as long as those of the current solve."""
+    calls: SolverCalls | None = getattr(_KEEPING, "calls", None)
+    if calls is not None:
+        calls._pools.add(pool)
+    return pool
+
+
+def temporary_for(
+    name: str, source: np.ndarray, shape: Sequence[int], dtype: Any
+) -> np.ndarray:
+    """Return an array for what *name* computes from *source*.
+
+    It must be used before *name* computes from *source* again. In a solve that
+    keeps its calls it is an array that stays, if *source* is one.
+    """
+    calls: SolverCalls | None = getattr(_KEEPING, "calls", None)
+    if calls is None or not calls._owns(source):
+        return np.empty(shape, dtype=dtype)
+    address = source.__array_interface__["data"][0]
+    return calls.empty(f"{name} from {address}", shape, dtype)
+
+
+def packed(source: np.ndarray, dtype: Any = None) -> np.ndarray:
+    """Return *source*, or a contiguous copy of type *dtype* if it is not one.
+
+    The copy is made as in :func:`temporary_for`.
+    """
+    dt = source.dtype if dtype is None else np.dtype(dtype)
+    if source.flags.c_contiguous and source.dtype == dt:
+        return source
+    out = temporary_for(f"{dt} copy", source, source.shape, dt)
+    np.copyto(out, source, casting="same_kind")
+    return out
 
 
 def _wrap_native_c_kernel(inner: _loopty_nc.NativeCKernel) -> NativeCKernel:
@@ -672,11 +1151,14 @@ def tensor_contract_nd_native_c(
     out: np.ndarray | None = None,
     out_dtype: np.dtype[Any] | type | None = None,
     accumulate: bool = False,
+    empty: Callable[[str, tuple[int, ...], Any], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Apply separable nD tensor contraction along trailing axes in Native-C AVX-512.
 
     Contracts trailing ``len(mats)`` axes of *x* (arbitrary leading batch/channel
-    axes) with factor matrices ``mats[a]`` of shape ``(m_a, n_a)``.
+    axes) with factor matrices ``mats[a]`` of shape ``(m_a, n_a)``. *empty* makes
+    the array for each axis from a name, a shape and a type, for example
+    :meth:`SolverCalls.empty`; without *out*, the last one is the result.
     """
     ndim = len(mats)
     if ndim < 1:
@@ -751,6 +1233,11 @@ def tensor_contract_nd_native_c(
         nxt_3d = contract_axis_native_c(
             cur_3d,
             m_ax,
+            out=(
+                None
+                if empty is None
+                else empty(f"axis {ax}", (outer_n, n_out_ax, inner_n), step_dt)
+            ),
             out_dtype=step_dt,
             take_real=(
                 is_last
@@ -997,21 +1484,38 @@ def _gather_unpack_fp16_boxes_native_c_kernel(accumulate: bool) -> NativeCKernel
     return compile_native_c_kernel(k, lambda s: s.parallel(k.y.i).with_host_isa())
 
 
-def per_box_rescale_native_c(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Encode 2D ``(nb, n_q)`` floats into per-box binary16 ``uint16`` + scales."""
+def _row_max_abs(x: np.ndarray, out: np.ndarray) -> None:
+    np.max(np.abs(x), axis=1, out=out)
+
+
+def per_box_rescale_native_c(
+    x: np.ndarray, *, temporary: bool = False, calls: DirectCalls = DIRECT_CALLS
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode 2D ``(nb, n_q)`` floats into per-box binary16 ``uint16`` + scales.
+
+    With *temporary* the caller uses the result before it encodes other values of
+    *x*. In a solve that keeps its calls the result is then in arrays that stay,
+    if *x* is one. *calls* is that of the stage driver that uses the result.
+    """
     x_f32 = np.ascontiguousarray(x, dtype=np.float32)
+    if not _same_arguments(x, x_f32):
+        # The conversion is not a step.
+        calls.do_not_keep()
     if x_f32.ndim != 2:
         raise ValueError(f"x must be 2D (nb, n_q), got shape {x_f32.shape}")
     nb_val, nq_val = x_f32.shape
-    scales = (
-        np.max(np.abs(x_f32), axis=1).astype(np.float32, copy=False)
-        if (nb_val > 0 and nq_val > 0)
-        else np.zeros((nb_val,), dtype=np.float32)
-    )
-    scales = np.ascontiguousarray(scales, dtype=np.float32)
-    bits = np.empty((nb_val, nq_val), dtype=np.uint16)
+    if temporary:
+        scales = temporary_for("scales", x_f32, (nb_val,), np.float32)
+        bits = temporary_for("bits", x_f32, (nb_val, nq_val), np.uint16)
+    else:
+        scales = np.empty((nb_val,), dtype=np.float32)
+        bits = np.empty((nb_val, nq_val), dtype=np.uint16)
+    if nq_val > 0:
+        calls.do(_row_max_abs, x_f32, scales)
+    else:
+        calls.zero(scales)
     if bits.size > 0:
-        _per_box_quantize_fp16_native_c_kernel()(
+        calls.on(_per_box_quantize_fp16_native_c_kernel())(
             n_q=nq_val, x=x_f32, scales=scales, out_bits=bits
         )
     return bits, scales
@@ -1177,11 +1681,20 @@ def _zero_u64_native_c_kernel() -> NativeCKernel:
     return compile_native_c_kernel(k, lambda s: s.parallel(k.out.i).with_host_isa())
 
 
+#: Arrays from this size on are cleared by all threads.
+_PARALLEL_ZERO_BYTES: int = 65536
+
+
+def _whole_u64(arr: np.ndarray) -> bool:
+    """Whether *arr* is one block of 8 byte words."""
+    return arr.flags.c_contiguous and arr.nbytes % 8 == 0
+
+
 def zero_array_native_c(arr: np.ndarray) -> np.ndarray:
     """Zero any C-contiguous host ndarray in parallel using OpenMP + SIMD."""
     if arr.size == 0:
         return arr
-    if arr.nbytes < 65536 or not arr.flags.c_contiguous:
+    if arr.nbytes < _PARALLEL_ZERO_BYTES or not arr.flags.c_contiguous:
         arr.fill(0)
         return arr
     byte_view = arr.view(np.uint8).ravel()

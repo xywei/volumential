@@ -664,6 +664,8 @@ class UnequalLists:
                 found = self._wave_runner(key[0], *boxes)
             if found is None:
                 found = self._symmetric_runner(key[0], *boxes)
+            if self._native_c:
+                self._engine._solver_calls.adopt(found._work.values())
             self._runners[key] = found
         return found
 

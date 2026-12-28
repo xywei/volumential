@@ -82,6 +82,8 @@ _MAX_I32: int = (1 << 31) - 1
 
 def _compact_index_array(arr: np.ndarray) -> np.ndarray:
     """Return contiguous ``int32`` when all entries fit in signed 32-bit, else ``int64``."""
+    if isinstance(arr, np.ndarray) and arr.dtype == np.int32 and arr.flags.c_contiguous:
+        return arr
     arr_i64 = np.asarray(arr, dtype=np.int64)
     if arr_i64.size == 0 or (
         int(arr_i64.max()) <= _MAX_I32 and int(arr_i64.min()) >= -(_MAX_I32 + 1)

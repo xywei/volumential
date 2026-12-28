@@ -90,6 +90,7 @@ from volumential._runtime.native_c_backend import (
     CPUBackend,
     HostScratchPool,
     NativeCUnavailableError,
+    SolverCalls,
     native_c_available,
     normalize_cpu_backend,
 )
@@ -6136,8 +6137,9 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
             )
 
             t_s = time.perf_counter()
-            mpoles = w.multipole_expansion_zeros()
-            src_w0_h = np.ascontiguousarray(to_host(w.queue, src_weights[0]))
+            mpoles = w._stage_level_zeros("mpole")
+            hold = w._solver_calls.hold
+            src_w0_h = hold("leaf weights", to_host(w.queue, src_weights[0]))
             src_raw_h, src_act_h = self._encode_src_modes_native_c(
                 src_w0_h, is_weighted=True
             )
@@ -6154,7 +6156,7 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
             src_act_far = (
                 src_act_h
                 if np.dtype(src_act_h.dtype) == far_dt
-                else np.ascontiguousarray(src_act_h, dtype=far_dt)
+                else hold("leaf modes far", src_act_h, far_dt)
             )
             lstarts = (
                 w.traversal._structural_host["level_start_source_box_nrs"]
@@ -6300,7 +6302,9 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                 and self._cached_src_raw is not None
                 and self._cached_src_w0_dev is not None
             )
-            f_h = np.ascontiguousarray(to_host(w.queue, mode_coefs), dtype=w.dtype)
+            f_h = w._solver_calls.hold(
+                "leaf values", to_host(w.queue, mode_coefs), w.dtype
+            )
             if (
                 can_reuse
                 and self.config.verify_reuse_encoded_src
@@ -6329,7 +6333,9 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                 src_raw_h, src_act_h = self._encode_src_modes_native_c(
                     f_h, is_weighted=False
                 )
-            pot_h = np.zeros((int(w.tree.ntargets),), dtype=self.dtype)
+            pot_h = w._solver_calls.zeros(
+                "pot list1", (int(w.tree.ntargets),), self.dtype
+            )
             u_h = self._eval_direct_target_native_c(
                 0, src_raw_h, src_act_h, pot_h, defer_decode=defer_decode
             )
@@ -6463,14 +6469,18 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                     else pot
                 )
             else:
-                pot_h = np.zeros((int(w.tree.ntargets),), dtype=self.dtype)
+                pot_h = w._solver_calls.zeros(
+                    "pot leaf far", (int(w.tree.ntargets),), self.dtype
+                )
                 pot = obj_array_1d([pot_h])
 
             st0 = self._target_states[0]
             u_h = (
                 pending_in[0]
                 if pending_in is not None
-                else np.zeros((plan.n_tboxes, self.n_tgt_H), dtype=self.dtype)
+                else w._solver_calls.zeros(
+                    "leaf far modes", (plan.n_tboxes, self.n_tgt_H), self.dtype
+                )
             )
             extra_tail_by_lev_h: dict[int, Any] = {}
             for lev in range(w.nlevels):
@@ -6505,7 +6515,9 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                 loc_in = (
                     loc_view
                     if np.dtype(loc_view.dtype) == self.dtype
-                    else np.ascontiguousarray(loc_view, dtype=self.dtype)
+                    else w._solver_calls.hold(
+                        f"leaf local {lev}", loc_view, self.dtype
+                    )
                 )
                 info = st0.l2p_by_lev[lev]
                 run_parity_matvec_native_c(
@@ -6518,7 +6530,9 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                     queue=w.queue,
                 )
                 if info["tail_oct_pmat"] is not None:
-                    loc_lv_h = np.ascontiguousarray(loc_in[loc_ids_h])
+                    loc_lv_h = w._solver_calls.hold(
+                        f"leaf tail {lev}", loc_in[loc_ids_h]
+                    )
                     extra_tail_by_lev_h[lev] = (
                         loc_lv_h,
                         info["tail_oct_pmat"],
@@ -6713,7 +6727,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         self.source_extra_kwargs: dict[str, Any] = {}
         self.dtype = np.dtype(dtype)
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(self.queue))
-        self._nc_scratch: HostScratchPool = HostScratchPool()
+        # Arrays and bound calls that stay from one native-C solve to the next.
+        self._solver_calls = SolverCalls(enabled=self._use_native_c)
+        self._nc_scratch: HostScratchPool = self._solver_calls.scratch
 
         # Resolve kernel type and Yukawa screening parameter kappa
         kkw = dict(kernel_extra_kwargs or {})
@@ -7002,6 +7018,19 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
     def local_expansion_zeros(self) -> list[Any]:
         """Allocate per-level zeroed real spherical-harmonic local arrays."""
         return self.multipole_expansion_zeros()
+
+    def _stage_level_zeros(self, name: str) -> list[Any]:
+        """Return zeroed level arrays for a native-C stage.
+
+        In :meth:`solve` they are the kept ones of this *name*.
+        """
+        n_box = np.diff(self._level_start_box_nrs)
+        return _LevelExpansionList(
+            self._solver_calls.zeros(
+                f"{name} {lev}", (int(n_box[lev]), self.n_sh), self.work_dtype
+            )
+            for lev in range(self.nlevels)
+        )
 
     def output_zeros(self) -> Any:
         """Allocate zeroed potential output array in tree target order."""
@@ -7410,7 +7439,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             from volumential.fmm._exp_m2l_native_c import run_exp_p2m_native_c
 
             t_s = time.perf_counter()
-            mpoles = self.multipole_expansion_zeros()
+            mpoles = self._stage_level_zeros("mpole")
             lstarts = (
                 self.traversal._structural_host["level_start_source_box_nrs"]
                 if level_start_source_box_nrs
@@ -7425,23 +7454,20 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 else np.asarray(to_host(self.queue, source_boxes), dtype=np.int32)
             )
             src_w0_h = np.asarray(to_host(self.queue, src_weights[0]))
-            if np.dtype(src_w0_h.dtype) != self.work_dtype:
-                if (
-                    self.work_dtype == np.dtype(np.float32)
-                    and src_w0_h.size > 0
-                    and np.dtype(src_w0_h.dtype).itemsize > 4
+            if (
+                self.work_dtype == np.dtype(np.float32)
+                and src_w0_h.size > 0
+                and np.dtype(src_w0_h.dtype).itemsize > 4
+            ):
+                max_abs = float(np.max(np.abs(src_w0_h)))
+                if not math.isfinite(max_abs) or max_abs > float(
+                    np.finfo(np.float32).max
                 ):
-                    max_abs = float(np.max(np.abs(src_w0_h)))
-                    if not math.isfinite(max_abs) or max_abs > float(
-                        np.finfo(np.float32).max
-                    ):
-                        raise OverflowError(
-                            "Source weights exceed float32 dynamic range before "
-                            f"casting to {self.work_dtype} (max_abs={max_abs:.3e})"
-                        )
-                src_w0_h = np.ascontiguousarray(src_w0_h, dtype=self.work_dtype)
-            else:
-                src_w0_h = np.ascontiguousarray(src_w0_h)
+                    raise OverflowError(
+                        "Source weights exceed float32 dynamic range before "
+                        f"casting to {self.work_dtype} (max_abs={max_abs:.3e})"
+                    )
+            src_w0_h = self._solver_calls.hold("weights", src_w0_h, self.work_dtype)
             for lev in range(self.nlevels):
                 s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
                 if s0 == s1:
@@ -7544,7 +7570,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 if hplan is None:
                     continue
                 if hplan.use_rsr_m2m:
-                    run_exp_rsr_m2m_native_c(
+                    self._solver_calls.run(
+                        ("m2m", parent_lev),
+                        run_exp_rsr_m2m_native_c,
                         self.queue,
                         hplan,
                         mpoles[hplan.child_level],
@@ -7552,7 +7580,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                         self._nc_scratch,
                     )
                 else:
-                    run_exp_m2m_native_c(
+                    self._solver_calls.run(
+                        ("m2m", parent_lev),
+                        run_exp_m2m_native_c,
                         self.queue,
                         hplan,
                         self._wh_signs_host,
@@ -8161,7 +8191,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             from volumential.fmm._exp_m2l_native_c import run_exp_level_m2l_native_c
 
             t_s = time.perf_counter()
-            local_exps = self.local_expansion_zeros()
+            local_exps = self._stage_level_zeros("local")
             lstarts = (
                 self.traversal._structural_host[
                     "level_start_target_or_target_parent_box_nrs"
@@ -8177,7 +8207,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 if int(lstarts[lev + 1]) <= int(lstarts[lev]):
                     continue
                 plan_lv = self._get_m2l_level_plan(lev)
-                run_exp_level_m2l_native_c(
+                self._solver_calls.run(
+                    ("m2l", lev),
+                    run_exp_level_m2l_native_c,
                     self.queue,
                     plan_lv,
                     mpole_exps[lev],
@@ -8401,7 +8433,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     self._last_stage_zero = True
                     return None, None
                 return self.output_zeros(), _HostTimingFuture(0.0)
-            pot_h = np.zeros((int(self.tree.ntargets),), dtype=self.work_dtype)
+            pot_h = self._solver_calls.zeros(
+                "pot list3", (int(self.tree.ntargets),), self.work_dtype
+            )
             if self._unequal_lists.active:
                 self._unequal_lists.list3(
                     target_boxes_by_source_level,
@@ -8641,10 +8675,10 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     self._last_stage_zero = True
                     return None, None
                 return self.local_expansion_zeros(), _HostTimingFuture(0.0)
-            local_exps = self.local_expansion_zeros()
+            local_exps = self._stage_level_zeros("list4")
             if self._unequal_lists.active:
-                strengths_h = np.ascontiguousarray(
-                    to_host(self.queue, src_weights[0]), dtype=self.work_dtype
+                strengths_h = self._solver_calls.hold(
+                    "weights", to_host(self.queue, src_weights[0]), self.work_dtype
                 )
                 self._unequal_lists.list4(
                     target_or_target_parent_boxes,
@@ -8812,7 +8846,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             src_w0_h = np.asarray(
                 to_host(self.queue, src_weights[0]), dtype=self.work_dtype
             )
-            x_src_h = np.ascontiguousarray(src_w0_h[gather_idx_h])
+            x_src_h = self._solver_calls.hold("list4 nodes", src_w0_h[gather_idx_h])
             for tlev, st_h, sb_h, cid_h, sc_h, dst_h in lev_specs_h:
                 run_exp_list34_csr_native_c(
                     x_src_h,
@@ -9042,7 +9076,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 if hplan is None:
                     continue
                 if hplan.use_rsr_m2m:
-                    run_exp_rsr_l2l_native_c(
+                    self._solver_calls.run(
+                        ("l2l", parent_lev),
+                        run_exp_rsr_l2l_native_c,
                         self.queue,
                         hplan,
                         local_exps[parent_lev],
@@ -9050,7 +9086,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                         self._nc_scratch,
                     )
                 else:
-                    run_exp_l2l_native_c(
+                    self._solver_calls.run(
+                        ("l2l", parent_lev),
+                        run_exp_l2l_native_c,
                         self.queue,
                         hplan,
                         self._wh_signs_host,
@@ -9200,7 +9238,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             from volumential.fmm._exp_m2l_native_c import run_exp_l2p_native_c
 
             t_s = time.perf_counter()
-            pot_h = np.zeros((int(self.tree.ntargets),), dtype=self.dtype)
+            pot_h = self._solver_calls.zeros(
+                "pot far", (int(self.tree.ntargets),), self.dtype
+            )
             lstarts = (
                 self.traversal._structural_host["level_start_target_box_nrs"]
                 if level_start_target_box_nrs
@@ -9315,24 +9355,54 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         # ephemeral List-2 CSR rebuilds by invoking drive_native_fmm when
         # list1_only / explicit_csr or directly driving our cached stages.
         if list1_only or self.native_plan.resolved_mode == "explicit_csr":
-            return drive_native_fmm(
-                self.native_plan,
-                self,
+            # Nothing is kept here, but a second thread has to wait.
+            with self._solver_calls.solving(keep=False):
+                return drive_native_fmm(
+                    self.native_plan,
+                    self,
+                    src_weights,
+                    src_func,
+                    traversal_mode=self.native_plan.requested_mode,
+                    out_of_core=self.native_plan.out_of_core,
+                    timing_data=timing_data,
+                    memory_stats=memory_stats,
+                    reorder_sources=reorder_sources,
+                    reorder_potentials=reorder_potentials,
+                    list1_only=list1_only,
+                    exclude_list1=exclude_list1,
+                    check_finite=check_finite,
+                    canonical_src_weights=canonical_src_weights,
+                    transform=self.config.transform,
+                )
+
+        with self._solver_calls.solving(keep=not self.native_plan.out_of_core):
+            result = self._solve_in_memory(
                 src_weights,
                 src_func,
-                traversal_mode=self.native_plan.requested_mode,
-                out_of_core=self.native_plan.out_of_core,
                 timing_data=timing_data,
                 memory_stats=memory_stats,
                 reorder_sources=reorder_sources,
                 reorder_potentials=reorder_potentials,
-                list1_only=list1_only,
                 exclude_list1=exclude_list1,
                 check_finite=check_finite,
                 canonical_src_weights=canonical_src_weights,
-                transform=self.config.transform,
             )
+            return self._solver_calls.release(result)
 
+    def _solve_in_memory(
+        self,
+        src_weights: FMMArray,
+        src_func: FMMArray,
+        *,
+        timing_data: dict[str, Any] | None,
+        memory_stats: dict[str, Any] | None,
+        reorder_sources: bool,
+        reorder_potentials: bool,
+        exclude_list1: bool,
+        check_finite: bool,
+        canonical_src_weights: bool,
+    ) -> FMMArray:
+        """Run the stages of :meth:`solve` in one pass."""
         # Fast zero-CSR native 6-stage pass reusing cached per-level ExpM2L plans!
         from volumential.fmm import driver as _fmm_driver
         from volumential.fmm.driver import (
@@ -9463,7 +9533,12 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             if fut is not None:
                 recorder.add("eval_multipoles", fut)
             if not _consume_stage_zero(self) and mpole_res is not None:
-                potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
+                potentials = _add_obj_arrays(
+                    potentials,
+                    mpole_res,
+                    inplace=True,
+                    empty=self._solver_calls.empty,
+                )
             del mpole_res
 
             if self._use_native_c:
@@ -9527,7 +9602,12 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             del local_exps
             recorder.add("eval_locals", fut)
             if local_pot is not potentials:
-                potentials = _add_obj_arrays(potentials, local_pot, inplace=True)
+                potentials = _add_obj_arrays(
+                    potentials,
+                    local_pot,
+                    inplace=True,
+                    empty=self._solver_calls.empty,
+                )
             del local_pot
 
         result = (

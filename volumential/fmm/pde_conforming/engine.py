@@ -40,6 +40,7 @@ from volumential._runtime import (
     tensor_contract_nd,
 )
 from volumential._runtime.device import resolve_transform_kind, to_host
+from volumential._runtime.native_c_backend import SolverCalls
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionPolicy,
@@ -749,6 +750,7 @@ class BasePDEConformingEngine:
         self._batch_scale_cache: dict[tuple[Any, ...], cla.Array] = {}
         self._nc_host_ready: bool = False
         self._nc_scratch: Any = None
+        self._nc_own_calls = SolverCalls()
         self._nc_box_range_host: np.ndarray | None = None
         self._nc_box_range_slices: dict[int, np.ndarray] = {}
 
@@ -2045,7 +2047,7 @@ class BasePDEConformingEngine:
         self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
         self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
         self._tgt_gidx_by_lev_dev = tgt_gidx_by_lev_dev
-        self._tgt_gidx_c_host = tgt_gidx_c
+        self._tgt_gidx_c_host = _compact_index_array(tgt_gidx_c)
         self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
         self._tgt_gidx_c_dev = (
             self._box_gidx_c_dev if np.array_equal(tgt_gidx_c, box_gidx_c) else cla.to_device(queue, tgt_gidx_c)
@@ -2160,14 +2162,20 @@ class BasePDEConformingEngine:
             self._nc_box_range_slices[n_int] = sl
         return sl
 
+    @property
+    def _nc_calls(self) -> SolverCalls:
+        """Arrays and calls that stay from one solve of the wrangler to the next."""
+        calls = getattr(self.wrangler, "_solver_calls", None)
+        if calls is None:
+            calls = self._nc_own_calls
+        return calls
+
     def _ensure_native_c_host_state(self) -> None:
         """Lazily mirror static device tables to host once for ``backend='loopty-c'``."""
         if self._nc_host_ready:
             return
-        from volumential._runtime.native_c_backend import HostScratchPool
-
         q = self.wrangler.queue
-        self._nc_scratch = HostScratchPool()
+        self._nc_scratch = self._nc_calls.new_pool()
         self._nc_c1d_host = tuple(
             np.ascontiguousarray(to_host(q, m), dtype=self.dtype)
             for m in self._c1d_dev
@@ -2184,6 +2192,12 @@ class BasePDEConformingEngine:
         )
         self._nc_inv_w_unit_f64_host = np.ascontiguousarray(
             1.0 / self._w_c_unit_host, dtype=np.float64
+        )
+        self._nc_oct_idx_host = np.ascontiguousarray(
+            self._oct_meta.node_oct_idx_host, dtype=np.int32
+        )
+        self._nc_par_signs_host = np.ascontiguousarray(
+            self._oct_meta.node_par_signs_host, dtype=self.dtype
         )
         self._nc_tbox_active_host = np.ascontiguousarray(
             to_host(q, self._tbox_active_dev), dtype=np.int32
@@ -2335,18 +2349,27 @@ class BasePDEConformingEngine:
 
         self._ensure_native_c_host_state()
         n_act = self.plan.n_active_boxes
+        empty, hold = self._nc_calls.empty, self._nc_calls.hold
         vals_arr = np.ascontiguousarray(values_tree_host)
+        gidx = self._box_gidx_c_host
         f_flat = gather_leaf_particles_native_c(
             vals_arr.reshape(1, int(vals_arr.size)),
-            self._box_gidx_c_host,
+            gidx,
+            out=empty("leaf f", (len(gidx), 1, gidx.shape[1]), vals_arr.dtype),
         )
+
+        def rounded(name: str, x: np.ndarray) -> np.ndarray:
+            """Return *x* after a round trip through binary16."""
+            x_f32 = hold(f"leaf {name} f32", x, np.float32)
+            bits, scales = per_box_rescale_native_c(x_f32, temporary=True)
+            return per_box_unscale_native_c(
+                bits, scales, out=empty(f"leaf {name} f16", x.shape, np.float32)
+            )
+
         if self._use_fp16_storage and n_act > 0:
             self._last_precision_fallback_reason = None
             if np.dtype(f_flat.dtype) == np.dtype(np.float32):
-                bits_f, sc_f = per_box_rescale_native_c(
-                    f_flat.reshape(n_act, self.n_q)
-                )
-                f_flat = per_box_unscale_native_c(bits_f, sc_f)
+                f_flat = rounded("re", f_flat.reshape(n_act, self.n_q))
             else:
                 dr = self._precision_policy.check_dynamic_range(
                     f_flat.reshape(n_act, self.n_q), per_box=True
@@ -2362,36 +2385,26 @@ class BasePDEConformingEngine:
                             f"check ({dr.reason}; max_abs={dr.max_abs:.3e}); "
                             "re-run with precision='fp64' or rescale input density"
                         )
-                    f_flat = np.ascontiguousarray(f_flat, dtype=np.float32)
+                    f_flat = hold("leaf re f32", f_flat, np.float32)
                 else:
-                    bits_f, sc_f = per_box_rescale_native_c(
-                        np.ascontiguousarray(
-                            f_flat.reshape(n_act, self.n_q), dtype=np.float32
-                        )
-                    )
-                    f_flat = per_box_unscale_native_c(bits_f, sc_f)
+                    f_flat = rounded("re", f_flat.reshape(n_act, self.n_q))
         elif self._use_fp16_complex_leaf and n_act > 0:
             fh = f_flat.reshape(n_act, self.n_q)
-            b_r, s_r = per_box_rescale_native_c(
-                np.ascontiguousarray(np.real(fh), dtype=np.float32)
-            )
-            b_i, s_i = per_box_rescale_native_c(
-                np.ascontiguousarray(np.imag(fh), dtype=np.float32)
-            )
-            rec_r = per_box_unscale_native_c(b_r, s_r)
-            rec_i = per_box_unscale_native_c(b_i, s_i)
-            f_flat = np.ascontiguousarray(
-                (rec_r + 1j * rec_i).astype(np.complex64, copy=False)
-            )
+            rec_r = rounded("re", np.real(fh))
+            rec_i = rounded("im", np.imag(fh))
+            f_flat = hold("leaf f cast", rec_r + 1j * rec_i, np.complex64)
         elif np.dtype(f_flat.dtype) != self.dtype:
-            f_flat = np.ascontiguousarray(f_flat, dtype=self.dtype)
+            f_flat = hold("leaf f cast", f_flat, self.dtype)
 
         f_nd = f_flat.reshape(n_act, *((self.q,) * self.dim))
         cheb_nd = tensor_contract_nd_native_c(
             f_nd,
             self._nc_c1d_weighted_host if is_weighted else self._nc_c1d_host,
+            empty=lambda axis, *spec: empty(f"leaf {axis}", *spec),
         )
-        src_raw = np.empty((n_act, self.n_src_raw), dtype=self.dtype)
+        # The modes of the weights may still be in use for those of the values.
+        kind = "weighted" if is_weighted else "plain"
+        src_raw = empty(f"leaf raw {kind}", (n_act, self.n_src_raw), self.dtype)
         run_extract_modes_native_c(
             cheb_nd.reshape(n_act, self.n_q),
             self._nc_mode_flat_idx_host,
@@ -2400,7 +2413,7 @@ class BasePDEConformingEngine:
         )
         if self._p_act_parity is None:
             return src_raw, src_raw
-        src_act = np.empty((n_act, self.n_src), dtype=self.dtype)
+        src_act = empty(f"leaf modes {kind}", (n_act, self.n_src), self.dtype)
         run_parity_matvec_native_c(
             src_raw,
             self._p_act_parity,
@@ -2463,8 +2476,8 @@ class BasePDEConformingEngine:
                     )
             run_octant_butterfly_scatter_native_c(
                 y_oct_h,
-                om.node_oct_idx_host,
-                om.node_par_signs_host,
+                self._nc_oct_idx_host,
+                self._nc_par_signs_host,
                 self._tgt_gidx_c_host,
                 pot_host,
                 accumulate=accumulate,
@@ -2505,8 +2518,8 @@ class BasePDEConformingEngine:
                 )
             run_octant_butterfly_scatter_native_c(
                 y_oct_lv,
-                om.node_oct_idx_host,
-                om.node_par_signs_host,
+                self._nc_oct_idx_host,
+                self._nc_par_signs_host,
                 tgt_gidx_lv,
                 pot_host,
                 accumulate=accumulate,
@@ -2558,8 +2571,8 @@ class BasePDEConformingEngine:
             )
             run_octant_butterfly_scatter_native_c(
                 y_oct_up,
-                om.node_oct_idx_host,
-                om.node_par_signs_host,
+                self._nc_oct_idx_host,
+                self._nc_par_signs_host,
                 self._tgt_gidx_c_host,
                 pot_host,
                 accumulate=False,
@@ -2583,8 +2596,8 @@ class BasePDEConformingEngine:
                 )
                 run_octant_butterfly_scatter_native_c(
                     y_oct_up,
-                    om.node_oct_idx_host,
-                    om.node_par_signs_host,
+                    self._nc_oct_idx_host,
+                    self._nc_par_signs_host,
                     tgt_gidx_lv,
                     pot_host,
                     accumulate=False,

@@ -40,11 +40,12 @@ from loopty.math import bit_and, exp2, rshift, where
 
 from volumential._runtime.device import inner_opencl_context, to_host
 from volumential._runtime.native_c_backend import (
+    DIRECT_CALLS,
+    DirectCalls,
     HostScratchPool,
     NativeCKernel,
     compile_native_c_kernel,
     per_box_rescale_native_c,
-    zero_array_native_c,
 )
 
 
@@ -2860,20 +2861,22 @@ def _run_exp_e2e_csr_native_c(
     v_im: np.ndarray,
     *,
     use_fp16_storage: bool,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Execute diagonal E2E CSR shift-and-accumulate in Native-C."""
+    on, zero = calls.on, calls.zero
     if v_re.size == 0:
         return
     if sbox.size == 0:
-        zero_array_native_c(v_re)
-        zero_array_native_c(v_im)
+        zero(v_re)
+        zero(v_im)
         return
     pair_sbox = Rows(sbox, offsets=starts)
     pair_cid = Rows(cid, offsets=starts)
     if use_fp16_storage:
-        wr_b, wr_s = per_box_rescale_native_c(w_re)
-        wi_b, wi_s = per_box_rescale_native_c(w_im)
-        _exp_e2e_fp16_knl()(
+        wr_b, wr_s = per_box_rescale_native_c(w_re, temporary=True, calls=calls)
+        wi_b, wi_s = per_box_rescale_native_c(w_im, temporary=True, calls=calls)
+        on(_exp_e2e_fp16_knl())(
             w_re_bits=wr_b,
             w_im_bits=wi_b,
             w_re_scales=wr_s,
@@ -2886,7 +2889,7 @@ def _run_exp_e2e_csr_native_c(
             v_im=v_im,
         )
         return
-    _exp_e2e_csr_knl(np.dtype(v_re.dtype).str)(
+    on(_exp_e2e_csr_knl(np.dtype(v_re.dtype).str))(
         w_re=w_re,
         w_im=w_im,
         phi_re=phi_re,
@@ -2925,22 +2928,25 @@ def run_exp_m2m_native_c(
     mp_child: np.ndarray,
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run 8-point octant Walsh--Hadamard M2M directly on host NumPy buffers."""
+    on = calls.on
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0:
         return
     dt = np.dtype(mp_parent.dtype)
     n_sh = int(mp_parent.shape[1])
     wh_buf = scratch_pool.get("exp_wh_buf", (hplan.n_parents, 8, n_sh), dt)
-    _exp_wh_fwd_knl(dt.str)(
+    on(_exp_wh_fwd_knl(dt.str))(
         mpole_child=mp_child,
         child_ids=hplan.child_ids,
         child_valid=hplan.child_valid,
         wh_signs=wh_signs,
         wh_buf=wh_buf,
     )
-    _exp_m2m_knl(dt.str, True)(
+    on(_exp_m2m_knl(dt.str, True))(
         wh_buf=wh_buf,
         t_m2m=hplan.t_m2m,
         par_xor=par_xor,
@@ -2956,22 +2962,25 @@ def run_exp_l2l_native_c(
     loc_parent: np.ndarray,
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run 8-point octant Walsh--Hadamard L2L directly on host NumPy buffers."""
+    on = calls.on
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0 or hplan.n_active_children == 0:
         return
     dt = np.dtype(loc_child.dtype)
     n_sh = int(loc_child.shape[1])
     wh_loc = scratch_pool.get("exp_wh_loc", (hplan.n_parents, 8, n_sh), dt)
-    _exp_l2l_knl(dt.str)(
+    on(_exp_l2l_knl(dt.str))(
         loc_parent=loc_parent,
         src_parent=hplan.parent_local_ids,
         t_l2l_val=hplan.t_l2l_val,
         t_l2l_row=hplan.t_l2l_row,
         wh_loc=wh_loc,
     )
-    _exp_wh_bwd_knl(dt.str)(
+    on(_exp_wh_bwd_knl(dt.str))(
         wh_loc=wh_loc,
         wh_signs=wh_signs,
         child_parent_idx=hplan.active_child_parent,
@@ -2987,11 +2996,14 @@ def run_exp_rsr_m2m_native_c(
     mp_child: np.ndarray,
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run fused :math:`O(p^3)` RSR M2M on host NumPy buffers (lockstep
     ``tile_p=8`` cyclic ``8 -> 4 -> 2 -> 1`` axial collapse for 3D Laplace;
     fused per-parent 4-diagonal RSR for 3D Yukawa; zero DRAM scratch round-trips).
     """
+    on = calls.on
     _ = scratch_pool
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0:
@@ -3004,6 +3016,7 @@ def run_exp_rsr_m2m_native_c(
     if rsr.is_cyclic:
         cap_tp = _select_cyclic_sh_cap(n_sh)
         if cap_tp is None:
+            calls.do_not_keep()
             from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
 
             apply_exp_rsr_m2m_numpy(
@@ -3021,7 +3034,7 @@ def run_exp_rsr_m2m_native_c(
         n_main = n_g * tile_p
         n_rem = n_par - n_main
         if n_g > 0:
-            _exp_rsr_cyclic_m2m_knl(dt.str, tile_p, max_sh)(
+            on(_exp_rsr_cyclic_m2m_knl(dt.str, tile_p, max_sh))(
                 mpole_child=mp_child,
                 child_ids=hplan.child_ids[:n_main].reshape(n_g, tile_p, 8),
                 child_valid=hplan.child_valid[:n_main].reshape(n_g, tile_p, 8),
@@ -3036,7 +3049,7 @@ def run_exp_rsr_m2m_native_c(
                 mpole_parent=mp_parent,
             )
         if n_rem > 0:
-            _exp_rsr_cyclic_m2m_knl(dt.str, 1, max_sh)(
+            on(_exp_rsr_cyclic_m2m_knl(dt.str, 1, max_sh))(
                 mpole_child=mp_child,
                 child_ids=hplan.child_ids[n_main:].reshape(n_rem, 1, 8),
                 child_valid=hplan.child_valid[n_main:].reshape(n_rem, 1, 8),
@@ -3054,6 +3067,7 @@ def run_exp_rsr_m2m_native_c(
 
     sh_cap = _select_rsr_sh_cap(n_sh)
     if sh_cap is None:
+        calls.do_not_keep()
         from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
 
         apply_exp_rsr_m2m_numpy(
@@ -3066,7 +3080,7 @@ def run_exp_rsr_m2m_native_c(
         )
         return
 
-    _exp_rsr_m2m_fused_knl(dt.str, sh_cap)(
+    on(_exp_rsr_m2m_fused_knl(dt.str, sh_cap))(
         mpole_child=mp_child,
         child_ids=hplan.child_ids,
         child_valid=hplan.child_valid,
@@ -3095,11 +3109,14 @@ def run_exp_rsr_l2l_native_c(
     loc_parent: np.ndarray,
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Run fused :math:`O(p^3)` exact-transpose RSR L2L on host NumPy buffers
     (lockstep ``tile_p=8`` cyclic ``1 -> 2 -> 4 -> 8`` for 3D Laplace; fused
     per-parent 4-diagonal RSR for 3D Yukawa; zero DRAM scratch round-trips).
     """
+    on = calls.on
     _ = scratch_pool
     hplan = _mirror_exp_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0 or hplan.n_active_children == 0:
@@ -3112,6 +3129,7 @@ def run_exp_rsr_l2l_native_c(
     if rsr.is_cyclic:
         cap_tp = _select_cyclic_sh_cap(n_sh)
         if cap_tp is None:
+            calls.do_not_keep()
             from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
 
             apply_exp_rsr_l2l_numpy(
@@ -3142,7 +3160,7 @@ def run_exp_rsr_l2l_native_c(
             hplan.cyclic_slot_cache[tile_p] = slots
         main_dst, main_oct, main_tp, rem_dst, rem_oct, rem_tp = slots
         if n_g > 0:
-            _exp_rsr_cyclic_l2l_knl(dt.str, tile_p, max_sh)(
+            on(_exp_rsr_cyclic_l2l_knl(dt.str, tile_p, max_sh))(
                 loc_parent=loc_parent,
                 src_parent=hplan.parent_local_ids[:n_main].reshape(n_g, tile_p),
                 ct_col=rsr.ct_col,
@@ -3159,7 +3177,7 @@ def run_exp_rsr_l2l_native_c(
                 loc_child=loc_child,
             )
         if n_rem > 0:
-            _exp_rsr_cyclic_l2l_knl(dt.str, 1, max_sh)(
+            on(_exp_rsr_cyclic_l2l_knl(dt.str, 1, max_sh))(
                 loc_parent=loc_parent,
                 src_parent=hplan.parent_local_ids[n_main:].reshape(n_rem, 1),
                 ct_col=rsr.ct_col,
@@ -3180,6 +3198,7 @@ def run_exp_rsr_l2l_native_c(
     assert hplan.par_child_dst is not None and hplan.par_child_oct is not None
     sh_cap = _select_rsr_sh_cap(n_sh)
     if sh_cap is None:
+        calls.do_not_keep()
         from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
 
         apply_exp_rsr_l2l_numpy(
@@ -3193,7 +3212,7 @@ def run_exp_rsr_l2l_native_c(
         )
         return
 
-    _exp_rsr_l2l_fused_knl(dt.str, sh_cap)(
+    on(_exp_rsr_l2l_fused_knl(dt.str, sh_cap))(
         loc_parent=loc_parent,
         src_parent=hplan.parent_local_ids,
         dk_signs=rsr.dk_signs,
@@ -3598,8 +3617,10 @@ def run_exp_level_m2l_native_c(
     *,
     use_fp16_e2e: bool,
     scratch_pool: HostScratchPool,
+    calls: DirectCalls = DIRECT_CALLS,
 ) -> None:
     """Execute 3D ``M2E -> E2E (6 cones) -> E2L`` on host NumPy arrays."""
+    on, zero = calls.on, calls.zero
     plan_lv = _mirror_exp_level_m2l_plan(queue, plan_lv_dev)
     if plan_lv.n_total_pairs == 0 or plan_lv.n_src_lev == 0:
         return
@@ -3612,13 +3633,13 @@ def run_exp_level_m2l_native_c(
     n_lam = ops.n_lam
     inv_b = float(1.0 / (4.0 * math.pi * ops.box_extent))
 
-    wig_ow = _exp_wigner_knl(dt_str, False)
-    wig_acc = _exp_wigner_knl(dt_str, True)
-    m2e_rad = _exp_m2e_rad_knl(dt_str)
-    m2e_az_ring = _exp_m2e_az_ring_knl(dt_str)
-    e2l_az_ring = _exp_e2l_az_ring_knl(dt_str)
-    e2l_ow = _exp_e2l_rad_knl(dt_str, False)
-    e2l_acc = _exp_e2l_rad_knl(dt_str, True)
+    wig_ow = on(_exp_wigner_knl(dt_str, False))
+    wig_acc = on(_exp_wigner_knl(dt_str, True))
+    m2e_rad = on(_exp_m2e_rad_knl(dt_str))
+    m2e_az_ring = on(_exp_m2e_az_ring_knl(dt_str))
+    e2l_az_ring = on(_exp_e2l_az_ring_knl(dt_str))
+    e2l_ow = on(_exp_e2l_rad_knl(dt_str, False))
+    e2l_acc = on(_exp_e2l_rad_knl(dt_str, True))
 
     tile_b = 8
     sh_cap = _select_tiled_sh_half_cap(
@@ -3631,11 +3652,11 @@ def run_exp_level_m2l_native_c(
 
     if can_tile:
         assert sh_cap is not None
-        m2e_rad_t = _exp_m2e_rad_tiled_knl(dt_str, tile_b, sh_cap)
-        m2e_az_t = _exp_m2e_az_tiled_knl(dt_str, tile_b)
-        e2l_az_t = _exp_e2l_az_tiled_knl(dt_str, tile_b)
-        e2l_ow_t = _exp_e2l_rad_tiled_knl(dt_str, False, tile_b, sh_cap)
-        e2l_acc_t = _exp_e2l_rad_tiled_knl(dt_str, True, tile_b, sh_cap)
+        m2e_rad_t = on(_exp_m2e_rad_tiled_knl(dt_str, tile_b, sh_cap))
+        m2e_az_t = on(_exp_m2e_az_tiled_knl(dt_str, tile_b))
+        e2l_az_t = on(_exp_e2l_az_tiled_knl(dt_str, tile_b))
+        e2l_ow_t = on(_exp_e2l_rad_tiled_knl(dt_str, False, tile_b, sh_cap))
+        e2l_acc_t = on(_exp_e2l_rad_tiled_knl(dt_str, True, tile_b, sh_cap))
         c_pos_t = scratch_pool.get("exp_c_pos_t", (n_g, n_lam, n_ch, tile_b), dt)
         c_neg_t = scratch_pool.get("exp_c_neg_t", (n_g, n_lam, n_ch, tile_b), dt)
         d_pos_t = scratch_pool.get("exp_d_pos_t", (n_g, n_lam, n_ch, tile_b), dt)
@@ -3718,9 +3739,9 @@ def run_exp_level_m2l_native_c(
         ):
             if not is_active:
                 if d_t is not None:
-                    zero_array_native_c(d_t)
+                    zero(d_t)
                 if d_rem is not None:
-                    zero_array_native_c(d_rem)
+                    zero(d_rem)
                 continue
 
             if can_tile:
@@ -3771,7 +3792,7 @@ def run_exp_level_m2l_native_c(
                 q_im = scratch_pool.get(
                     "exp_ms_q_im", (ms_z.n_tgt_slabs, n_exp_ax), dt
                 )
-                _exp_e2e_merge_knl(dt_str)(
+                on(_exp_e2e_merge_knl(dt_str))(
                     w_re=w_re,
                     w_im=w_im,
                     slab_children=ms_z.src_children,
@@ -3792,8 +3813,9 @@ def run_exp_level_m2l_native_c(
                     q_re,
                     q_im,
                     use_fp16_storage=use_fp16_e2e,
+                    calls=calls,
                 )
-                _exp_e2e_split_z_knl(dt_str)(
+                on(_exp_e2e_split_z_knl(dt_str))(
                     q_re=q_re,
                     q_im=q_im,
                     tgt_slab0=ms_z.tgt_slab0,
@@ -3820,7 +3842,7 @@ def run_exp_level_m2l_native_c(
                 q_im = scratch_pool.get(
                     "exp_ms_q_im", (ms_y.n_tgt_slabs, n_exp_ax), dt
                 )
-                _exp_e2e_merge_knl(dt_str)(
+                on(_exp_e2e_merge_knl(dt_str))(
                     w_re=w_re,
                     w_im=w_im,
                     slab_children=ms_y.src_children,
@@ -3841,8 +3863,9 @@ def run_exp_level_m2l_native_c(
                     q_re,
                     q_im,
                     use_fp16_storage=use_fp16_e2e,
+                    calls=calls,
                 )
-                _exp_e2e_split_y_knl(dt_str)(
+                on(_exp_e2e_split_y_knl(dt_str))(
                     q_re=q_re,
                     q_im=q_im,
                     tgt_slab=ms_y.tgt_slab,
@@ -3865,6 +3888,7 @@ def run_exp_level_m2l_native_c(
                     v_re,
                     v_im,
                     use_fp16_storage=use_fp16_e2e,
+                    calls=calls,
                 )
 
             if can_tile:

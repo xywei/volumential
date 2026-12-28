@@ -10,6 +10,7 @@ zero ``cl_mem`` bounce during warm apply, OpenMP + AVX-512 SIMD).
 from __future__ import annotations
 
 import contextlib
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -22,10 +23,12 @@ from loopty import (
     DType,
     Fin,
     Nat,
+    Real,
     Rows,
     Schedule,
     dims,
     kernel,
+    reduce_max,
     reduce_sum,
     scratch,
 )
@@ -35,6 +38,9 @@ from volumential._runtime.native_c_backend import (
     HostScratchPool,
     NativeCKernel,
     compile_native_c_schedule,
+    keep_pool,
+    packed,
+    temporary_for,
     zero_array_native_c,
 )
 from volumential.fmm.pde_conforming.kernels import (
@@ -140,6 +146,53 @@ def pde_orbit_gemm_scatter_tail_c(
                     (x_packed[p, m] * t_orb[m, h_offset + h]) * tgt_sgn[h_offset + h]
                     for m in t_orb.dom
                 )
+
+
+_n_act_v, _n_pts_v, n_q = dims("n_act_v n_pts_v n_q")
+_T_val_v = DType("T_val_v")
+
+
+@kernel
+def pde_verify_canonical_weights_by_box(
+    n_q: Nat,
+    src_w: Arr[Fin[_n_pts_v], _T_val_v],
+    src_f: Arr[Fin[_n_pts_v], _T_val_v],
+    box_gidx: Arr[Fin[_n_act_v], Fin[n_q], Fin[_n_pts_v]],
+    inv_w_unit: Arr[Fin[n_q], Real],
+    inv_box_vol: Arr[Fin[_n_act_v], Real],
+    diff_max: Arr[Fin[_n_act_v], Real],
+    diff_sum: Arr[Fin[_n_act_v], Real],
+    ref_max: Arr[Fin[_n_act_v], Real],
+):
+    """Compare unweighted ``src_w`` with ``src_f`` box by box.
+
+    The sum is there because a maximum may pass over a NaN.
+    """
+    for b in diff_max.dom:
+        if n_q > 0:
+            diff_max[b] = reduce_max(
+                abs(
+                    src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
+                    - src_f[box_gidx[b, t]]
+                )
+                for t in Fin[n_q]
+            )
+            diff_sum[b] = reduce_sum(
+                abs(
+                    src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
+                    - src_f[box_gidx[b, t]]
+                )
+                for t in Fin[n_q]
+            )
+            ref_max[b] = reduce_max(abs(src_f[box_gidx[b, t]]) for t in Fin[n_q])
+
+
+@lru_cache(maxsize=4)
+def _verify_weights_knl(val_dt_str: str) -> NativeCKernel:
+    k = pde_verify_canonical_weights_by_box.specialize(T_val_v=np.dtype(val_dt_str))
+    return compile_native_c_schedule(
+        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    )
 
 
 @lru_cache(maxsize=16)
@@ -720,6 +773,27 @@ def run_verify_canonical_weights_native_c(
     """Compute ``(max_abs_diff, max_abs_ref)`` for canonical weights on host."""
     if box_gidx.size == 0:
         return 0.0, 0.0
+    if (
+        src_w.dtype == src_f.dtype
+        and src_w.dtype.kind == "f"
+        and src_w.flags.c_contiguous
+        and src_f.flags.c_contiguous
+    ):
+        n_box = int(box_gidx.shape[0])
+        found = temporary_for("weights check", src_w, (3, n_box), np.float64)
+        _verify_weights_knl(src_w.dtype.str)(
+            n_q=int(box_gidx.shape[1]),
+            src_w=src_w,
+            src_f=src_f,
+            box_gidx=box_gidx,
+            inv_w_unit=inv_w_unit,
+            inv_box_vol=inv_box_vol,
+            diff_max=found[0],
+            diff_sum=found[1],
+            ref_max=found[2],
+        )
+        diff_max, diff_sum, ref_max = (float(x) for x in found.max(axis=1))
+        return (math.nan if math.isnan(diff_sum) else diff_max), ref_max
     w_leaf = np.asarray(src_w)[box_gidx]
     f_leaf = np.asarray(src_f)[box_gidx]
     unweighted = w_leaf * (inv_box_vol[:, None] * inv_w_unit[None, :])
@@ -864,7 +938,7 @@ def _maybe_add_disp_mass_native_c(
     if box_disp_mass is None or n_pairs <= 0:
         return
     assert csr_starts is not None and pair_sbox is not None
-    col0 = np.ascontiguousarray(u_h[:n_tboxes, 0])
+    col0 = packed(u_h[:n_tboxes, 0])
     knl = _add_disp_knl(np.dtype(u_h.dtype).str)
     knl(
         pair_sbox=Rows(
@@ -902,6 +976,7 @@ def run_orbit_resident_list1_native_c(
     n_src_val, n_tgt_val = int(src_arr.shape[1]), int(u_h.shape[1])
     ot = _get_orbit_tables_host(queue, orbit_tables)
     op = _get_orbit_plan_host(queue, orbit_plan)
+    scratch_pool = keep_pool(op.scratch)
 
     # Fast register-tiled AVX-512 GEMM step path for dense / FP16 / SVD orbit plans
     zero_array_native_c(u_h)
@@ -944,10 +1019,10 @@ def run_orbit_resident_list1_native_c(
                 for s in grp
                 if s.orbit_id in ot.svd_ranks
             )
-            svd_tmp_buf = op.scratch.get("svd_tmp", (max_rows * max_rank,), val_dt)
+            svd_tmp_buf = scratch_pool.get("svd_tmp", (max_rows * max_rank,), val_dt)
 
     has_non_id_tf = any(tf_id != 0 for tf_id, _ in op.steps_by_tgt_tf)
-    u_pi = op.scratch.get("u_pi", u_h.shape, val_dt) if has_non_id_tf else None
+    u_pi = scratch_pool.get("u_pi", u_h.shape, val_dt) if has_non_id_tf else None
     fp16_unpack_buf: np.ndarray | None = None
     last_unpacked_oid: int | None = None
 
@@ -959,7 +1034,7 @@ def run_orbit_resident_list1_native_c(
             return ot.T_orbits_packed[oid]
         assert ot.fp16_bits is not None and ot.fp16_scales is not None
         if fp16_unpack_buf is None:
-            fp16_unpack_buf = op.scratch.get(
+            fp16_unpack_buf = scratch_pool.get(
                 "fp16_orb", (n_src_val, n_tgt_val), np.float32
             )
         if last_unpacked_oid != oid:
@@ -1033,7 +1108,7 @@ def run_orbit_resident_list1_native_c(
             t_orb = _get_dense_orbit(oid)
             bc_idx = int(step.b_code) & 7
             n_p = int(step.n_pairs)
-            x_pack = op.scratch.get("x_pack", (n_p, n_src_val), val_dt)
+            x_pack = scratch_pool.get("x_pack", (n_p, n_src_val), val_dt)
             pack_knl(
                 src_l2=src_arr,
                 src_perm=src_perm_row,
@@ -1203,6 +1278,7 @@ def run_stream_plan_list1_native_c(
         return u_h
 
     val_dt = np.dtype(u_h.dtype)
+    scratch_pool = keep_pool(sp.scratch)
     src_arr = np.ascontiguousarray(src_l2, dtype=val_dt)
     n_src_val = int(src_arr.shape[1])
     n_tgt_val = int(u_h.shape[1])
@@ -1222,7 +1298,7 @@ def run_stream_plan_list1_native_c(
             cid = step.case_id
             if fp16_bits_host is not None and fp16_scales_host is not None:
                 if fp16_buf is None:
-                    fp16_buf = sp.scratch.get(
+                    fp16_buf = scratch_pool.get(
                         "fp16_case", (n_src_val, n_tgt_val), np.float32
                     )
                 if last_fp16_cid != cid:
@@ -1268,7 +1344,7 @@ def run_stream_plan_list1_native_c(
             else int(s.n_pairs)
             for s in svd_steps
         )
-        svd_tmp = sp.scratch.get("svd_tmp", (max_rows * max_rank,), val_dt)
+        svd_tmp = scratch_pool.get("svd_tmp", (max_rows * max_rank,), val_dt)
         u_use = u_h if use_tiled else u_h[: sp.n_tboxes]
         for step in svd_steps:
             cid = step.case_id

@@ -42,7 +42,10 @@ from volumential._runtime.native_c_backend import (
     HostScratchPool,
     NativeCKernel,
     compile_native_c_schedule,
+    keep_pool,
+    packed,
     per_box_rescale_native_c,
+    temporary_for,
     tensor_contract_nd_native_c,
     zero_array_native_c,
 )
@@ -3664,13 +3667,13 @@ def encode_pde_src_modes_batch_native_c(
         f_k_act=f_k_act,
     )
     if pde_engine._use_fp16_storage and n_act > 0:
-        f_flat2 = np.ascontiguousarray(
-            f_k_act.reshape(n_rhs * n_act, pde_engine.n_q), dtype=np.float32
-        )
-        bits_f, sc_f = per_box_rescale_native_c(f_flat2)
-        f_k_act = per_box_unscale_native_c(bits_f, sc_f).reshape(
-            n_rhs, n_act, pde_engine.n_q
-        )
+        f_flat2 = packed(f_k_act.reshape(n_rhs * n_act, pde_engine.n_q), np.float32)
+        bits_f, sc_f = per_box_rescale_native_c(f_flat2, temporary=True)
+        f_k_act = per_box_unscale_native_c(
+            bits_f,
+            sc_f,
+            out=temporary_for("decoded", f_flat2, f_flat2.shape, np.float32),
+        ).reshape(n_rhs, n_act, pde_engine.n_q)
     f_nd = f_k_act.reshape(n_rhs * n_act, *((pde_engine.q,) * pde_engine.dim))
     cheb_nd = tensor_contract_nd_native_c(
         f_nd,
@@ -3679,6 +3682,7 @@ def encode_pde_src_modes_batch_native_c(
             if is_weighted
             else pde_engine._nc_c1d_host
         ),
+        empty=lambda axis, *spec: pde_engine._nc_scratch.get(f"b_{axis}", *spec),
     )
     cheb_k = cheb_nd.reshape(n_rhs, n_act, pde_engine.n_q)
     src_raw = pde_engine._nc_scratch.get(
@@ -3828,7 +3832,7 @@ def _maybe_add_disp_mass_batch_native_c(
     if box_disp_mass is None or n_pairs <= 0:
         return
     assert csr_starts is not None and pair_sbox is not None
-    col0 = np.ascontiguousarray(u_h[:n_tboxes, 0, :])
+    col0 = packed(u_h[:n_tboxes, 0, :])
     _b_add_disp_knl(np.dtype(u_h.dtype).str)(
         pair_sbox=Rows(
             np.ascontiguousarray(pair_sbox[:n_pairs], dtype=np.int32),
@@ -3868,6 +3872,7 @@ def _run_orbit_list1_batch_native_c(
     n_rhs = int(u_h.shape[2])
     ot = _get_orbit_tables_host(queue, orbit_tables)
     op = _get_orbit_plan_host(queue, orbit_plan)
+    keep_pool(op.scratch)
 
     zero_array_native_c(u_h)
     if not op.steps_by_tgt_tf:
@@ -3979,6 +3984,12 @@ def _run_orbit_list1_batch_native_c(
     return u_h
 
 
+@lru_cache(maxsize=256)
+def _pair_range(n: int) -> np.ndarray:
+    """Return the numbers up to *n*, one array for all calls."""
+    return np.arange(n, dtype=np.int32)
+
+
 def _run_stream_list1_batch_native_c(
     src_l2: np.ndarray,
     stream_plan: Any,
@@ -4008,10 +4019,12 @@ def _run_stream_list1_batch_native_c(
     n_tgt_val = int(u_h.shape[1])
     n_rhs = int(u_h.shape[2])
     sp = _mirror_stream_plan(queue, stream_plan)
+    keep_pool(sp.scratch)
     zero_array_native_c(u_h)
     u_view = u_h[: sp.n_tboxes]
 
-    ones_tgt = np.ones(n_tgt_val, dtype=val_dt)
+    ones_tgt = sp.scratch.get("b_ones", (n_tgt_val,), val_dt)
+    ones_tgt.fill(1)
     fp16_unpack_buf: np.ndarray | None = None
     last_unpacked_cid: int | None = None
 
@@ -4025,7 +4038,7 @@ def _run_stream_list1_batch_native_c(
             assert svd_factors_host is not None
             u_c, v_c = svd_factors_host[cid]
             tmp_b = sp.scratch.get("b_svd_tmp", (n_p, rank_c, n_rhs), val_dt)
-            p_range = np.arange(n_p, dtype=np.int32)
+            p_range = _pair_range(n_p)
             _dispatch_stream_step(
                 src_l2,
                 np.ascontiguousarray(u_c, dtype=val_dt),
@@ -4322,22 +4335,17 @@ def _run_batch_e2e_precomp_native_c(
     if use_fp16_storage:
         # Compute independent FP16 scale for every (source box, RHS) pair so
         # columns with wildly different amplitudes preserve full precision.
-        w_re_bk = np.ascontiguousarray(
-            np.transpose(w_re, (0, 2, 1)).reshape(n_s * n_k, n_e), dtype=np.float32
-        )
-        w_im_bk = np.ascontiguousarray(
-            np.transpose(w_im, (0, 2, 1)).reshape(n_s * n_k, n_e), dtype=np.float32
-        )
-        wr_b, wr_s = per_box_rescale_native_c(w_re_bk)
-        wi_b, wi_s = per_box_rescale_native_c(w_im_bk)
-        wr_b3 = np.ascontiguousarray(
-            np.transpose(wr_b.reshape(n_s, n_k, n_e), (0, 2, 1))
-        )
-        wi_b3 = np.ascontiguousarray(
-            np.transpose(wi_b.reshape(n_s, n_k, n_e), (0, 2, 1))
-        )
-        wr_s2 = np.ascontiguousarray(wr_s.reshape(n_s, n_k), dtype=np.float32)
-        wi_s2 = np.ascontiguousarray(wi_s.reshape(n_s, n_k), dtype=np.float32)
+        def rounded(name: str, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            w_bk = temporary_for(f"{name} by rhs", w, (n_s, n_k, n_e), np.float32)
+            np.copyto(w_bk, np.swapaxes(w, 1, 2), casting="same_kind")
+            bits, scales = per_box_rescale_native_c(
+                w_bk.reshape(n_s * n_k, n_e), temporary=True
+            )
+            bits = np.swapaxes(bits.reshape(n_s, n_k, n_e), 1, 2)
+            return packed(bits), scales.reshape(n_s, n_k)
+
+        wr_b3, wr_s2 = rounded("re", w_re)
+        wi_b3, wi_s2 = rounded("im", w_im)
         if _is_tiled_k(n_k):
             if n_gmu > 0:
                 _b_e2e_fp16_tiled_knl(tile_mu, n_k)(
@@ -4516,8 +4524,8 @@ def run_taylor_level_monomial_exp_m2l_batch_native_c(
         )
 
         for k_i in range(n_rhs):
-            mp_k = np.ascontiguousarray(mp_lev[:, :, k_i])
-            loc_k = np.ascontiguousarray(loc_lev[:, :, k_i])
+            mp_k = packed(mp_lev[:, :, k_i])
+            loc_k = packed(loc_lev[:, :, k_i])
             run_taylor_level_monomial_exp_m2l_native_c(
                 queue,
                 plan_lv_dev,
@@ -5068,7 +5076,7 @@ def _run_chunk_solve_batch_native_c(
         src_act_far = (
             src_act_b
             if np.dtype(src_act_b.dtype) == far_dt
-            else np.ascontiguousarray(src_act_b, dtype=far_dt)
+            else packed(src_act_b, far_dt)
         )
         lstarts_s = adapter._structural_host["level_start_source_box_nrs"]
         sboxes = adapter._structural_host["source_boxes"]
@@ -5110,7 +5118,7 @@ def _run_chunk_solve_batch_native_c(
         sw_far = (
             sw_tree
             if np.dtype(sw_tree.dtype) == far_dt
-            else np.ascontiguousarray(sw_tree, dtype=far_dt)
+            else packed(sw_tree, far_dt)
         )
         p2m_knl = (
             _b_p2m_tiled_knl(far_dt_str, n_rhs) if tiled else _b_p2m_knl(far_dt_str)
@@ -5123,7 +5131,7 @@ def _run_chunk_solve_batch_native_c(
             box_gidx_h, dst_idx, p2m_mat_h, _ = (
                 engine._get_leaf_box_gather_and_mats_host(lev, lev_boxes)
             )
-            p2m_mat_t = np.ascontiguousarray(p2m_mat_h.T, dtype=far_dt)
+            p2m_mat_t = engine._leaf_mat_transposed("p2m", lev, p2m_mat_h)
             p2m_knl(
                 src_weights=sw_far,
                 box_gidx=box_gidx_h,
@@ -5136,7 +5144,7 @@ def _run_chunk_solve_batch_native_c(
     # 2. Coarsen multipoles (M2M)
     t0 = time.perf_counter()
     wh_signs_h = engine._wh_signs_host
-    par_xor_t = np.ascontiguousarray(engine._par_xor_host.T)
+    par_xor_t = _cached_transpose_2d(engine, "_b_par_xor_t", engine._par_xor_host)
     wh_fwd_knl = _b_wh_fwd_knl(far_dt_str)
     m2m_acc_knl = (
         _b_m2m_tiled_knl(far_dt_str, n_rhs, True)
@@ -5185,8 +5193,8 @@ def _run_chunk_solve_batch_native_c(
                 is_narrow = np.dtype(pde_eng.dtype) == np.dtype(np.float32)
                 for k_chk in range(n_rhs):
                     diff_max, ref_max = run_verify_canonical_weights_native_c(
-                        np.ascontiguousarray(sw_tree[:, k_chk]),
-                        np.ascontiguousarray(sf_tree[:, k_chk]),
+                        packed(sw_tree[:, k_chk]),
+                        packed(sf_tree[:, k_chk]),
                         pde_eng._box_gidx_c_host,
                         pde_eng._nc_inv_w_unit_f64_host,
                         pde_eng._act_inv_vol_host,
@@ -5358,7 +5366,7 @@ def _run_chunk_solve_batch_native_c(
                 totp_arr,
                 st_h,
                 ls_h,
-                [np.ascontiguousarray(sw_tree, dtype=far_dt)],
+                [packed(sw_tree, far_dt)],
                 [local_exps],
                 n_rhs=n_rhs,
             )
@@ -5375,11 +5383,7 @@ def _run_chunk_solve_batch_native_c(
         plan_l4_dev = engine._list4_plan_cache[cache_key]
         if plan_l4_dev is not None:
             pl4 = _mirror_list4_plan(engine.queue, plan_l4_dev)
-            sw_far = (
-                sw_tree
-                if far_dt == dt
-                else np.ascontiguousarray(sw_tree, dtype=far_dt)
-            )
+            sw_far = packed(sw_tree, far_dt)
             x_src_b = scratch.get(
                 "b_l4_x", (pl4.n_src_boxes, n_q_cell, n_rhs), far_dt
             )
@@ -5481,7 +5485,7 @@ def _run_chunk_solve_batch_native_c(
             loc_in = (
                 loc_view
                 if np.dtype(loc_view.dtype) == pde_dt
-                else np.ascontiguousarray(loc_view, dtype=pde_dt)
+                else packed(loc_view, pde_dt)
             )
             info = st0.l2p_by_lev[lev]
             _run_parity_matvec_batch_native_c(
@@ -5494,7 +5498,9 @@ def _run_chunk_solve_batch_native_c(
                 queue=engine.queue,
             )
             if info["tail_oct_pmat"] is not None:
-                loc_lv_h = np.ascontiguousarray(loc_in[loc_ids_h])
+                loc_lv_h = engine._solver_calls.hold(
+                    f"b leaf tail {lev}", loc_in[loc_ids_h]
+                )
                 extra_tail_by_lev[lev] = (
                     loc_lv_h,
                     info["tail_oct_pmat"],
@@ -5527,7 +5533,7 @@ def _run_chunk_solve_batch_native_c(
             box_gidx_h, src_idx, _, l2p_mat_h = (
                 engine._get_leaf_box_gather_and_mats_host(lev, lev_boxes)
             )
-            l2p_mat_t = np.ascontiguousarray(l2p_mat_h.T, dtype=far_dt)
+            l2p_mat_t = engine._leaf_mat_transposed("l2p", lev, l2p_mat_h)
             l2p_knl(
                 loc=local_exps[lev],
                 src_idx=src_idx,
@@ -5728,18 +5734,19 @@ def run_taylor_solve_batch_native_c(
             k0 = k1
             continue
 
-        # Pack chunk into scratch-pooled tree-ordered (n_pts, c_sz) in parallel
+        # Pack chunk into scratch-pooled tree-ordered (n_pts, c_sz) in parallel.
+        # The calls read arrays of the caller, so they are not kept.
         if not trailing:
             sw_tree = scratch.get("b_sw_tree", (n_pts, c_sz), dt)
             sf_tree = scratch.get("b_sf_tree", (n_pts, c_sz), dt)
             if u2t_i32 is not None:
                 pk_knl = _b_pack_lead_perm_knl(dt_str)
-                pk_knl(src_k_n=sw_c[k0:k1], perm=u2t_i32, dst_n_k=sw_tree)
-                pk_knl(src_k_n=sf_c[k0:k1], perm=u2t_i32, dst_n_k=sf_tree)
+                pk_knl.call_once(src_k_n=sw_c[k0:k1], perm=u2t_i32, dst_n_k=sw_tree)
+                pk_knl.call_once(src_k_n=sf_c[k0:k1], perm=u2t_i32, dst_n_k=sf_tree)
             else:
                 pk_knl = _b_pack_lead_knl(dt_str)
-                pk_knl(src_k_n=sw_c[k0:k1], dst_n_k=sw_tree)
-                pk_knl(src_k_n=sf_c[k0:k1], dst_n_k=sf_tree)
+                pk_knl.call_once(src_k_n=sw_c[k0:k1], dst_n_k=sw_tree)
+                pk_knl.call_once(src_k_n=sf_c[k0:k1], dst_n_k=sf_tree)
         else:
             sw_sl = np.ascontiguousarray(sw_c[:, k0:k1], dtype=dt)
             sf_sl = np.ascontiguousarray(sf_c[:, k0:k1], dtype=dt)
@@ -5747,11 +5754,11 @@ def run_taylor_solve_batch_native_c(
                 sw_tree = scratch.get("b_sw_tree", (n_pts, c_sz), dt)
                 sf_tree = scratch.get("b_sf_tree", (n_pts, c_sz), dt)
                 pk_t = _b_pack_trail_perm_knl(dt_str)
-                pk_t(src_n_k=sw_sl, perm=u2t_i32, dst_n_k=sw_tree)
-                pk_t(src_n_k=sf_sl, perm=u2t_i32, dst_n_k=sf_tree)
+                pk_t.call_once(src_n_k=sw_sl, perm=u2t_i32, dst_n_k=sw_tree)
+                pk_t.call_once(src_n_k=sf_sl, perm=u2t_i32, dst_n_k=sf_tree)
             else:
-                sw_tree = sw_sl
-                sf_tree = sf_sl
+                sw_tree = engine._solver_calls.hold("b weights", sw_sl)
+                sf_tree = engine._solver_calls.hold("b values", sf_sl)
 
         pot_tree = _run_chunk_solve_batch_native_c(
             engine,
