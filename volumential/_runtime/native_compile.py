@@ -682,3 +682,68 @@ class CachedNativeLibrary:
             self._initialized = False
             self._lib = None
             self._info = None
+
+
+def compile_external_c_aot_library(
+    name: str,
+    c_source: str,
+    functions: Sequence[Any],
+    *,
+    output_dir: str | Path | None = None,
+    target: str = "native",
+    includes: Sequence[str] = (),
+    extra_cflags: Sequence[str] = (),
+    link_libs: Sequence[str] = ("m",),
+    openmp: bool = True,
+    opt_level: int = 3,
+    march_native: bool = True,
+    build_static: bool = False,
+    description: str = "",
+) -> Any:
+    """Bridge pure algorithmic C99 helpers to :mod:`volumential._native`.
+
+    Compiles *c_source* as a :class:`~loopty.backends.aot.AOTExternalCModule`
+    with SHA-256 ``manifest.json`` verification and honest
+    ``"external-c-unverified"`` provenance.
+    """
+    from volumential._native.builder import build_external_c_aot_library
+
+    return build_external_c_aot_library(
+        name,
+        c_source,
+        functions,
+        output_dir=output_dir,
+        target=target,  # type: ignore[arg-type]
+        includes=includes,
+        extra_cflags=extra_cflags,
+        link_libs=link_libs,
+        openmp=openmp,
+        opt_level=opt_level,
+        march_native=march_native,
+        build_static=build_static,
+        description=description,
+    )
+
+
+def load_verified_aot_library(
+    so_path: str | Path,
+    *,
+    manifest_path: str | Path | None = None,
+    verify_sha256: bool = True,
+) -> Any:
+    """Load a precompiled Loopty AOT shared library with SHA-256 verification."""
+    from loopty.backends.aot import AOTLibrary
+
+    from volumential._native.builder import verify_bundle_manifest
+
+    lib_path = Path(so_path)
+    m_path = (
+        Path(manifest_path)
+        if manifest_path is not None
+        else lib_path.parent / "manifest.json"
+    )
+    if verify_sha256:
+        verify_bundle_manifest(m_path)
+    return AOTLibrary.load(
+        lib_path, manifest_path=m_path, verify_sha256=verify_sha256
+    )

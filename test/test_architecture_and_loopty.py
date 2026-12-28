@@ -51,6 +51,7 @@ _VOLUMENTIAL_ROOT = Path(volumential.__file__).resolve().parent
 _LAYER_MAP: dict[str, tuple[int, str]] = {
     "version": (0, "version"),
     "_runtime": (0, "_runtime"),
+    "_native": (0, "_runtime"),
     "kernels": (1, "kernels"),
     "tree": (1, "tree"),
     "mesh": (2, "mesh"),
@@ -60,10 +61,38 @@ _LAYER_MAP: dict[str, tuple[int, str]] = {
     "solvers": (5, "solvers"),
     "source": (5, "source"),
     "extensions": (5, "extensions"),
+    "__main__": (6, "cli"),
 }
 
 # Only this file is permitted to import raw ``loopy`` or call ``make_kernel``.
 _ALLOWED_RAW_LOOPY_FILES = frozenset({"volumential/tables/table.py"})
+
+# Sanctioned Layer-0 native/AOT runtime homes permitted to invoke compilers or CDLL.
+_SANCTIONED_NATIVE_RUNTIME_FILES = frozenset(
+    {
+        "volumential/_runtime/__init__.py",
+        "volumential/_runtime/native_compile.py",
+        "volumential/_runtime/native_c_backend.py",
+    }
+)
+
+# Locked ratchet allowlist of remaining legacy native-C99 files.
+# Removing files from this allowlist as they migrate to Loopty @kernel / _native
+# is encouraged; adding any new file is strictly forbidden.
+_ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
+    {
+        "volumential/dmk/flatiron_bdmk.py",
+        "volumential/fmm/adaptive_native_fmm.py",
+        "volumential/fmm/bbq_fast_eval.py",
+        "volumential/fmm/classical_kernels_native.py",
+        "volumential/fmm/fast_surface_bie.py",
+        "volumential/fmm/fast_volume_pareto.py",
+        "volumential/fmm/octree_bie_multigrid.py",
+        "volumential/fmm/universal_target_specific.py",
+        "volumential/fmm/wideband_helmholtz_2d.py",
+        "volumential/fmm/wideband_helmholtz_3d.py",
+    }
+)
 
 _KERNEL_MODULES = (
     "volumential._runtime.tensor_ops",
@@ -255,6 +284,123 @@ def test_zero_raw_reduction_kernel_across_volumential() -> None:
     assert not violations, (
         "Disallowed raw ReductionKernel usage:\n" + "\n".join(violations)
     )
+
+
+def test_legacy_native_c_allowlist_ratchet() -> None:
+    """Lock legacy raw-C99/CDLL harnesses so no new ad-hoc compiler glue is added."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    assert py_files
+    assert (_VOLUMENTIAL_ROOT / "AGENTS.md").is_file()
+
+    forbidden_symbols = frozenset(
+        {
+            "CDLL",
+            "CachedNativeLibrary",
+            "compile_and_load_c99_library",
+            "find_c99_compiler",
+            "probe_c99_compiler",
+        }
+    )
+    compiler_tokens = ("gcc", "clang", "-shared", "-std=c99")
+    found_legacy: set[str] = set()
+    violations: list[str] = []
+
+    for path in py_files:
+        rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
+        if rel in _SANCTIONED_NATIVE_RUNTIME_FILES or rel.startswith(
+            "volumential/_native/"
+        ):
+            continue
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=rel)
+        hits: list[str] = []
+        has_subprocess = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "subprocess":
+                        has_subprocess = True
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "subprocess":
+                    has_subprocess = True
+                for alias in node.names:
+                    if alias.name in forbidden_symbols:
+                        hits.append(f"L{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.Attribute) and node.attr in forbidden_symbols:
+                hits.append(f"L{node.lineno}: .{node.attr}")
+            elif isinstance(node, ast.Name) and node.id in forbidden_symbols:
+                hits.append(f"L{node.lineno}: {node.id}")
+        if has_subprocess and any(tok in source for tok in compiler_tokens):
+            hits.append("subprocess C compiler invocation")
+        if hits:
+            found_legacy.add(rel)
+            if rel not in _ALLOWED_LEGACY_NATIVE_C_FILES:
+                violations.append(f"{rel}: {', '.join(hits[:4])}")
+
+    assert not violations, (
+        "Disallowed ad-hoc raw C99 / ctypes.CDLL harness outside "
+        "volumential/_native/ and volumential/_runtime/native_compile.py:\n"
+        + "\n".join(violations)
+    )
+    stale = _ALLOWED_LEGACY_NATIVE_C_FILES - found_legacy
+    assert not stale, (
+        "Remove already-migrated files from _ALLOWED_LEGACY_NATIVE_C_FILES "
+        f"(ratchet must only shrink): {sorted(stale)}"
+    )
+
+
+def test_wave_r2b_sog_and_fast_native_kernels_discharged() -> None:
+    """Every Wave-R2b SOG and fast_native Loopty ``@kernel`` discharges cleanly."""
+    from volumential.fmm import (
+        _fast_native_kernels as fn_knls,
+        _list1_sog_kernels as sog_knls,
+    )
+
+    oracle = IslOracle()
+
+    # 1. All 12 symbolic SOG kernels (even/odd, multi-target c/opencl/wasm)
+    sog_checked: set[str] = set()
+    for (kind, is_odd), kern in sog_knls._SOG_KERNELS.items():
+        s_c = sog_knls.sog_schedule(kind, "<f8", target="c", is_odd=is_odd)
+        s_cl = sog_knls.sog_schedule(kind, "<f8", target="opencl", is_odd=is_odd)
+        s_w = sog_knls.sog_schedule(kind, "<f8", target="wasm", is_odd=is_odd)
+        assert s_c.buildable == (True, ""), (kind, is_odd, s_c.buildable)
+        assert s_cl.buildable == (True, ""), (kind, is_odd, s_cl.buildable)
+        assert s_w.buildable == (True, ""), (kind, is_odd, s_w.buildable)
+        _assert_all_obligations_decided(
+            oracle,
+            kern.specialize(T_sog=np.float64),
+            [s_c],
+            sog_checked,
+            base_name=kern.term.name,
+        )
+    sog_discovered = {
+        obj.term.name
+        for obj in vars(sog_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert sog_discovered == sog_checked
+
+    # 2. All 16 fast_native Loopty kernels (multi-target c/opencl/wasm)
+    fn_checked: set[str] = set()
+    for kind, base_kern in fn_knls._FAST_NATIVE_KERNELS.items():
+        s_c = fn_knls.fast_native_schedule(kind, "<f8", target="c")
+        s_cl = fn_knls.fast_native_schedule(kind, "<f8", target="opencl")
+        s_w = fn_knls.fast_native_schedule(kind, "<f8", target="wasm")
+        assert s_c.buildable == (True, ""), (kind, "c", s_c.buildable)
+        assert s_cl.buildable == (True, ""), (kind, "opencl", s_cl.buildable)
+        assert s_w.buildable == (True, ""), (kind, "wasm", s_w.buildable)
+        for fact in s_c.facts():
+            assert fact.status is not Status.REFUTED, (kind, fact)
+            if fact.kind != "assumption":
+                assert fact.status is Status.DECIDED, (kind, fact)
+        fn_checked.add(base_kern.term.name)
+    fn_discovered = {
+        obj.term.name
+        for obj in vars(fn_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert fn_discovered == fn_checked
 
 
 def _assert_all_obligations_decided(

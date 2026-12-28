@@ -180,7 +180,7 @@ def _batch_calls(
     tgt = tgt[order]
     pair = np.concatenate(used)[order].astype(np.int32)
     starts = np.flatnonzero(np.r_[True, tgt[1:] != tgt[:-1]])
-    offs = np.append(starts, tgt.size).astype(np.int32)
+    offs = np.append(starts, tgt.size).astype(np.int64)
     own = [box, sym, pair, sym[pair], tgt[starts], offs]
     box_b, sym_b, pair_b, pair_sym_b, tgt_b, offs_b = (move(arr) for arr in own)
     calls = [

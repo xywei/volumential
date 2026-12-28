@@ -208,11 +208,8 @@ _LOOPS: dict[str, tuple[str, str]] = {
 
 
 def made_loop(sched: Schedule, name: str) -> Any:
-    """Return the handle of a loop that a step of *sched* made.
-
-    Loopty 0.16 names such loops but has no public way to reach them.
-    """
-    return sched._handle_of(name)
+    """Return the handle of a loop created by a schedule step via ``sched.loop``."""
+    return sched.loop(name)
 
 
 def _tiled_products(
@@ -227,8 +224,8 @@ def _tiled_products(
     sched = sched.assume(kern.n_pair_u % rows == 0)
 
     # Three nests now: set the sums to zero, add, store.
-    zero, add = made_loop(sched, "r_zero"), made_loop(sched, "r_acc")
-    lane_zero, lane_add = made_loop(sched, "lane_zero"), made_loop(sched, "lane_acc")
+    zero, add = sched.loop("r_zero"), sched.loop("r_acc")
+    lane_zero, lane_add = sched.loop("lane_zero"), sched.loop("lane_acc")
     for loop in (zero, add, kern.r):
         sched = sched.split(loop, rows)
     sched = (

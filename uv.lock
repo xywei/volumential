@@ -608,21 +608,20 @@ wheels = [
 
 [[package]]
 name = "lanky"
-version = "0.12.1"
+version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle", marker = "sys_platform == 'win32'" },
     { name = "numpy" },
-    { name = "pymbolic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/58/3b/b2691659ed1788fbc6d16d1bc0ddb8a11fba19af5ed7429d8d6dcd1b037b/lanky-0.12.1.tar.gz", hash = "sha256:7f8775d222cee48f9d64707dd090738cc39e577386b8552dafc9423d2e1025eb", size = 1167124, upload-time = "2026-12-25T16:14:52.778Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/6f/b0e165f7a67e866327a02adf5661e19a5613e34079527fd00c9b3bcd416c/lanky-0.15.0.tar.gz", hash = "sha256:e548f14f9162f372efb678bb05aa6746d39a3503a5ddd63afcef34ce7952ea68", size = 1391978, upload-time = "2026-12-28T13:59:50.241Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7a/50/7de796f97427908c7528a877cf85b5e7207d0f772b4db7b4d6efb49b7ce9/lanky-0.12.1-py3-none-any.whl", hash = "sha256:47c8a4489898625df020194593441fd1e1e2a98f869b6631ba5a5e39444ab643", size = 515103, upload-time = "2026-12-25T16:14:51.376Z" },
+    { url = "https://files.pythonhosted.org/packages/10/f6/0d9582ddc8d8c01be736ea17b56df2c9b2b9cb42152720183246a38d31fe/lanky-0.15.0-py3-none-any.whl", hash = "sha256:707eb26eb2b6e1d2e1942fc4bf880f04818b4e9aeae8788713d47f213b269925", size = 701306, upload-time = "2026-12-28T13:59:49.008Z" },
 ]
 
 [[package]]
 name = "loopty"
-version = "0.16.3"
+version = "0.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "islpy" },
@@ -631,9 +630,9 @@ dependencies = [
     { name = "numpy" },
     { name = "pymbolic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/20/2a/2b36177ac5ef0eec1f784a5d0946160903b4f7e9f8f080e7ae0641dc993f/loopty-0.16.3.tar.gz", hash = "sha256:8bbac88ffba2021897d87dde51f16e03be5552b5c457bd5c75061a8de9eefa86", size = 5659434, upload-time = "2026-12-26T16:02:40.75Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6b/84/695da18303f8734a22e3be375a3ea572a7d38f7c2b24229b177c8010fbed/loopty-0.18.1.tar.gz", hash = "sha256:d1316a6d7439f96d4ce6415a76b4b977c1c60f0c989cbd460fd6d25c88d9714e", size = 6424957, upload-time = "2026-12-28T15:11:59.26Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/d7/7e8cf5ede4e28ac2f8467b545c4af98b8b0a04cc839ed0271c88c5dad456/loopty-0.16.3-py3-none-any.whl", hash = "sha256:e1e48a3caa224facb219f76bfb537f5831cdd065876f7ede400333b242beb8b0", size = 2814159, upload-time = "2026-12-26T16:02:39.039Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/50/7151d255afbf089643258c6e6f0240ff1a61c048ce495a719bbd903fc8bc/loopty-0.18.1-py3-none-any.whl", hash = "sha256:8cfdbc3cb908a3b73896fae33a994c58e629042eec17747e4e4cf74180080f6c", size = 3439737, upload-time = "2026-12-28T15:11:57.187Z" },
 ]
 
 [[package]]
@@ -1735,7 +1734,6 @@ version = "2026.1"
 source = { editable = "." }
 default-groups = []
 dependencies = [
-    { name = "lanky" },
     { name = "loopty" },
     { name = "modepy" },
     { name = "numpy" },
@@ -1821,8 +1819,7 @@ requires-dist = [
     { name = "filelock", marker = "extra == 'test'" },
     { name = "gmsh-interop", marker = "extra == 'bie'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "interrogate", marker = "extra == 'doc'" },
-    { name = "lanky", specifier = ">=0.12.1,<0.14" },
-    { name = "loopty", specifier = ">=0.16.3,<0.17" },
+    { name = "loopty", specifier = ">=0.18.1" },
     { name = "loopy", marker = "extra == 'gpu'", git = "https://github.com/inducer/loopy.git?rev=8807bdd42344ef619106866f8f41908e1a461a6f" },
     { name = "meshmode", marker = "extra == 'bie'", git = "https://github.com/inducer/meshmode.git?rev=fa2d5450a42468ef31b9b8f420e2514465ba7a5c" },
     { name = "modepy", specifier = ">=2026.1" },
