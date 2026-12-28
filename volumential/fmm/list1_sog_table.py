@@ -1312,111 +1312,155 @@ class List1SOGTable:
                     split_kw[name] = val
             return knl.bind(**split_kw)
 
-        # Thread-local bound workspace keyed by (grid_shape, periodic, use_par)
-        # so NativeCKernel.bind() validates shapes/contracts once per grid
-        # geometry and amortizes to zero across repeated calls.
-        ws_local = getattr(self, "_loopty_ws_local", None)
-        if ws_local is None:
-            import threading
+        # Allocate call-scoped bound workspaces (released when apply returns so
+        # the shared List1SOGTable does not retain per-grid work arrays across
+        # calls; binding once here still amortizes across all SOG terms).
+        f_buf = _alloc((n_boxes, q, q2))
+        out_buf = _alloc((n_boxes, q2, q))
+        t1 = _alloc((n_boxes, q2, q))
+        t2 = _alloc((n_boxes, q2, q))
+        t1_v = _reshape_buf(t1, (n_boxes, q, q2))
+        t2_v = _reshape_buf(t2, (n_boxes, q, q2))
+        q_ev = (q + 1) // 2
+        q_od = q // 2
+        em_buf = _alloc((q_ev, q_ev))
+        om_buf = _alloc((q_od, q_od))
+        w_buf = _alloc((1,))
+        k_kw = {
+            "is_odd": is_odd,
+            "parallel": use_par,
+            "nqo_hint": nqo_hint,
+            "nqr_hint": nqr_hint,
+        }
 
-            ws_local = threading.local()
-            object.__setattr__(self, "_loopty_ws_local", ws_local)
-        ws_cache: dict[tuple[Any, ...], dict[str, Any]] | None = getattr(
-            ws_local, "plans", None
-        )
-        if ws_cache is None:
-            ws_cache = {}
-            ws_local.plans = ws_cache
+        self_bound: tuple[Any, Any, Any] | None = None
+        if cache.self_weights.size > 0:
+            ksw = native_c_sog_kernel("self_rot_write", dt_str, **k_kw)
+            ksa = native_c_sog_kernel("self_rot_accum", dt_str, **k_kw)
+            self_bound = (
+                _bind_knl(ksw, src=f_buf, e_blk=em_buf, o_blk=om_buf, dst=t1),
+                _bind_knl(ksw, src=t1_v, e_blk=em_buf, o_blk=om_buf, dst=t2),
+                _bind_knl(
+                    ksa,
+                    src=t2_v,
+                    e_blk=em_buf,
+                    o_blk=om_buf,
+                    w_arr=w_buf,
+                    dst=out_buf,
+                ),
+            )
 
-        plan_key = (id(cache), grid_shape, bool(periodic), bool(use_par))
-        plan = ws_cache.get(plan_key)
-        if plan is None:
-            f_buf = _alloc((n_boxes, q, q2))
-            out_buf = _alloc((n_boxes, q2, q))
-            t1 = _alloc((n_boxes, q2, q))
-            t2 = _alloc((n_boxes, q2, q))
-            t1_v = _reshape_buf(t1, (n_boxes, q, q2))
-            t2_v = _reshape_buf(t2, (n_boxes, q, q2))
-            q_ev = (q + 1) // 2
-            q_od = q // 2
-            em_buf = _alloc((q_ev, q_ev))
-            om_buf = _alloc((q_od, q_od))
-            w_buf = _alloc((1,))
-            k_kw = {
-                "is_odd": is_odd,
-                "parallel": use_par,
-                "nqo_hint": nqo_hint,
-                "nqr_hint": nqr_hint,
-            }
+        dense_plan: tuple[Any, Any, Any, Any, Any] | None = None
+        lr_plans: list[tuple[Any, Any, Any, Any, Any, Any, Any, Any]] = []
+        if cache.dense_batch is not None or cache.lowrank_batches:
+            nb_ax = [
+                grid_axis_neighbor_indices(
+                    grid_shape, ax, periodic=periodic, dtype_str="<f8"
+                )
+                for ax in range(3)
+            ]
+            zero_s = (
+                np.zeros(n_boxes, dtype=real_dt) if is_c else None
+            )
+            if zero_s is not None:
+                zero_s.setflags(write=False)
 
-            self_bound: tuple[Any, Any, Any] | None = None
-            if cache.self_weights.size > 0:
-                ksw = native_c_sog_kernel("self_rot_write", dt_str, **k_kw)
-                ksa = native_c_sog_kernel("self_rot_accum", dt_str, **k_kw)
-                self_bound = (
-                    _bind_knl(ksw, src=f_buf, e_blk=em_buf, o_blk=om_buf, dst=t1),
-                    _bind_knl(ksw, src=t1_v, e_blk=em_buf, o_blk=om_buf, dst=t2),
+            def _nb_scale(s_arr: np.ndarray) -> Any:
+                return (s_arr, zero_s) if is_c else s_arr
+
+            p0, sp0, n0, sn0 = (
+                nb_ax[0][0],
+                _nb_scale(nb_ax[0][1]),
+                nb_ax[0][2],
+                _nb_scale(nb_ax[0][3]),
+            )
+            p1, sp1, n1, sn1 = (
+                nb_ax[1][0],
+                _nb_scale(nb_ax[1][1]),
+                nb_ax[1][2],
+                _nb_scale(nb_ax[1][3]),
+            )
+            p2, sp2, n2, sn2 = (
+                nb_ax[2][0],
+                _nb_scale(nb_ax[2][1]),
+                nb_ax[2][2],
+                _nb_scale(nb_ax[2][3]),
+            )
+
+            if cache.dense_batch is not None:
+                kdw = native_c_sog_kernel(
+                    "coupled_dense_write", dt_str, **k_kw
+                )
+                kda = native_c_sog_kernel(
+                    "coupled_dense_accum", dt_str, **k_kw
+                )
+                gp_buf = _alloc((q, q))
+                gn_buf = _alloc((q, q))
+                dense_plan = (
+                    gp_buf,
+                    gn_buf,
                     _bind_knl(
-                        ksa,
-                        src=t2_v,
+                        kdw,
+                        src=f_buf,
+                        prev_idx=p0,
+                        prev_scale=sp0,
+                        next_idx=n0,
+                        next_scale=sn0,
                         e_blk=em_buf,
                         o_blk=om_buf,
+                        g_pos=gp_buf,
+                        g_neg=gn_buf,
+                        dst=t1,
+                    ),
+                    _bind_knl(
+                        kdw,
+                        src=t1_v,
+                        prev_idx=p1,
+                        prev_scale=sp1,
+                        next_idx=n1,
+                        next_scale=sn1,
+                        e_blk=em_buf,
+                        o_blk=om_buf,
+                        g_pos=gp_buf,
+                        g_neg=gn_buf,
+                        dst=t2,
+                    ),
+                    _bind_knl(
+                        kda,
+                        src=t2_v,
+                        prev_idx=p2,
+                        prev_scale=sp2,
+                        next_idx=n2,
+                        next_scale=sn2,
+                        e_blk=em_buf,
+                        o_blk=om_buf,
+                        g_pos=gp_buf,
+                        g_neg=gn_buf,
                         w_arr=w_buf,
                         dst=out_buf,
                     ),
                 )
 
-            dense_plan: tuple[Any, Any, Any, Any, Any] | None = None
-            lr_plans: list[tuple[Any, Any, Any, Any, Any, Any, Any, Any]] = []
-            if cache.dense_batch is not None or cache.lowrank_batches:
-                nb_ax = [
-                    grid_axis_neighbor_indices(
-                        grid_shape, ax, periodic=periodic, dtype_str="<f8"
-                    )
-                    for ax in range(3)
-                ]
-                zero_s = (
-                    np.zeros(n_boxes, dtype=real_dt) if is_c else None
+            for lb in cache.lowrank_batches:
+                klw = native_c_sog_kernel(
+                    "coupled_lowrank_write", dt_str, **k_kw
                 )
-                if zero_s is not None:
-                    zero_s.setflags(write=False)
-
-                def _nb_scale(s_arr: np.ndarray) -> Any:
-                    return (s_arr, zero_s) if is_c else s_arr
-
-                p0, sp0, n0, sn0 = (
-                    nb_ax[0][0],
-                    _nb_scale(nb_ax[0][1]),
-                    nb_ax[0][2],
-                    _nb_scale(nb_ax[0][3]),
+                kla = native_c_sog_kernel(
+                    "coupled_lowrank_accum", dt_str, **k_kw
                 )
-                p1, sp1, n1, sn1 = (
-                    nb_ax[1][0],
-                    _nb_scale(nb_ax[1][1]),
-                    nb_ax[1][2],
-                    _nb_scale(nb_ax[1][3]),
-                )
-                p2, sp2, n2, sn2 = (
-                    nb_ax[2][0],
-                    _nb_scale(nb_ax[2][1]),
-                    nb_ax[2][2],
-                    _nb_scale(nb_ax[2][3]),
-                )
-
-                if cache.dense_batch is not None:
-                    kdw = native_c_sog_kernel(
-                        "coupled_dense_write", dt_str, **k_kw
-                    )
-                    kda = native_c_sog_kernel(
-                        "coupled_dense_accum", dt_str, **k_kw
-                    )
-                    gp_buf = _alloc((q, q))
-                    gn_buf = _alloc((q, q))
-                    dense_plan = (
-                        gp_buf,
-                        gn_buf,
+                up_buf = _alloc((q, lb.rank))
+                vp_buf = _alloc((lb.rank, q))
+                un_buf = _alloc((q, lb.rank))
+                vn_buf = _alloc((lb.rank, q))
+                lr_plans.append(
+                    (
+                        lb,
+                        up_buf,
+                        vp_buf,
+                        un_buf,
+                        vn_buf,
                         _bind_knl(
-                            kdw,
+                            klw,
                             src=f_buf,
                             prev_idx=p0,
                             prev_scale=sp0,
@@ -1424,12 +1468,14 @@ class List1SOGTable:
                             next_scale=sn0,
                             e_blk=em_buf,
                             o_blk=om_buf,
-                            g_pos=gp_buf,
-                            g_neg=gn_buf,
+                            u_pos=up_buf,
+                            v_pos=vp_buf,
+                            u_neg=un_buf,
+                            v_neg=vn_buf,
                             dst=t1,
                         ),
                         _bind_knl(
-                            kdw,
+                            klw,
                             src=t1_v,
                             prev_idx=p1,
                             prev_scale=sp1,
@@ -1437,12 +1483,14 @@ class List1SOGTable:
                             next_scale=sn1,
                             e_blk=em_buf,
                             o_blk=om_buf,
-                            g_pos=gp_buf,
-                            g_neg=gn_buf,
+                            u_pos=up_buf,
+                            v_pos=vp_buf,
+                            u_neg=un_buf,
+                            v_neg=vn_buf,
                             dst=t2,
                         ),
                         _bind_knl(
-                            kda,
+                            kla,
                             src=t2_v,
                             prev_idx=p2,
                             prev_scale=sp2,
@@ -1450,101 +1498,16 @@ class List1SOGTable:
                             next_scale=sn2,
                             e_blk=em_buf,
                             o_blk=om_buf,
-                            g_pos=gp_buf,
-                            g_neg=gn_buf,
+                            u_pos=up_buf,
+                            v_pos=vp_buf,
+                            u_neg=un_buf,
+                            v_neg=vn_buf,
                             w_arr=w_buf,
                             dst=out_buf,
                         ),
                     )
+                )
 
-                for lb in cache.lowrank_batches:
-                    klw = native_c_sog_kernel(
-                        "coupled_lowrank_write", dt_str, **k_kw
-                    )
-                    kla = native_c_sog_kernel(
-                        "coupled_lowrank_accum", dt_str, **k_kw
-                    )
-                    up_buf = _alloc((q, lb.rank))
-                    vp_buf = _alloc((lb.rank, q))
-                    un_buf = _alloc((q, lb.rank))
-                    vn_buf = _alloc((lb.rank, q))
-                    lr_plans.append(
-                        (
-                            lb,
-                            up_buf,
-                            vp_buf,
-                            un_buf,
-                            vn_buf,
-                            _bind_knl(
-                                klw,
-                                src=f_buf,
-                                prev_idx=p0,
-                                prev_scale=sp0,
-                                next_idx=n0,
-                                next_scale=sn0,
-                                e_blk=em_buf,
-                                o_blk=om_buf,
-                                u_pos=up_buf,
-                                v_pos=vp_buf,
-                                u_neg=un_buf,
-                                v_neg=vn_buf,
-                                dst=t1,
-                            ),
-                            _bind_knl(
-                                klw,
-                                src=t1_v,
-                                prev_idx=p1,
-                                prev_scale=sp1,
-                                next_idx=n1,
-                                next_scale=sn1,
-                                e_blk=em_buf,
-                                o_blk=om_buf,
-                                u_pos=up_buf,
-                                v_pos=vp_buf,
-                                u_neg=un_buf,
-                                v_neg=vn_buf,
-                                dst=t2,
-                            ),
-                            _bind_knl(
-                                kla,
-                                src=t2_v,
-                                prev_idx=p2,
-                                prev_scale=sp2,
-                                next_idx=n2,
-                                next_scale=sn2,
-                                e_blk=em_buf,
-                                o_blk=om_buf,
-                                u_pos=up_buf,
-                                v_pos=vp_buf,
-                                u_neg=un_buf,
-                                v_neg=vn_buf,
-                                w_arr=w_buf,
-                                dst=out_buf,
-                            ),
-                        )
-                    )
-
-            plan = {
-                "f_buf": f_buf,
-                "out_buf": out_buf,
-                "t1": t1,
-                "t2": t2,
-                "em_buf": em_buf,
-                "om_buf": om_buf,
-                "w_buf": w_buf,
-                "self_bound": self_bound,
-                "dense_plan": dense_plan,
-                "lr_plans": lr_plans,
-            }
-            if len(ws_cache) >= 8:
-                ws_cache.clear()
-            ws_cache[plan_key] = plan
-
-        f_buf = plan["f_buf"]
-        out_buf = plan["out_buf"]
-        em_buf = plan["em_buf"]
-        om_buf = plan["om_buf"]
-        w_buf = plan["w_buf"]
         _copy_in(f_buf, f_3d.reshape(n_boxes, q, q2))
         if is_c:
             out_buf[0].fill(0.0)
@@ -1552,7 +1515,6 @@ class List1SOGTable:
         else:
             out_buf.fill(0.0)
 
-        self_bound = plan["self_bound"]
         if self_bound is not None:
             bs0, bs1, bs2 = self_bound
             for m in range(int(cache.self_weights.size)):
@@ -1563,7 +1525,6 @@ class List1SOGTable:
                 bs1()
                 bs2()
 
-        dense_plan = plan["dense_plan"]
         if dense_plan is not None and cache.dense_batch is not None:
             db = cache.dense_batch
             gp_buf, gn_buf, bd0, bd1, bd2 = dense_plan
@@ -1577,7 +1538,7 @@ class List1SOGTable:
                 bd1()
                 bd2()
 
-        for lb, up_buf, vp_buf, un_buf, vn_buf, bl0, bl1, bl2 in plan["lr_plans"]:
+        for lb, up_buf, vp_buf, un_buf, vn_buf, bl0, bl1, bl2 in lr_plans:
             for m in range(int(lb.weights.size)):
                 _copy_in(em_buf, lb.e_blocks[m])
                 _copy_in(om_buf, lb.o_blocks[m])
