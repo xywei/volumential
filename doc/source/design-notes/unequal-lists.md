@@ -92,7 +92,8 @@ $$
 
 with $d$ the distance along the axis and $u, v$ the other two. A shift multiplies
 each wave by a number. So the leaf sends or receives waves as one box, and a pair
-costs a few hundred complex products, for any order of the leaf.
+costs 320 complex products at `tol=1e-4`, 848 at 1e-7 and 1728 at 1e-10, for any
+order of the leaf.
 
 - The small box turns its multipole expansion into waves, or waves into its local
   expansion, as it does for the same-level lists.
@@ -111,10 +112,15 @@ positions, orders 3 to 20 and tolerances 1e-4, 1e-7 and 1e-10, it stays below th
 tolerance. In single precision rounding limits it to a few 1e-6 or less.
 
 The waves are not kept for the whole tree. The pairs are sorted by direction and
-target and taken in batches. The waves of the sources of a batch take at most 2 MB
-per thread in compiled C and 64 MB on an OpenCL device, and so do those of its
-targets. Only the copies of the expansions and node values of the boxes in the two
-lists grow with the tree, as on the symmetric route.
+target and taken in batches. A batch needs four work arrays: the waves of its
+sources, the waves of its targets, and two arrays that hold the boxes between two
+steps. At high order the last two are the largest. Each of the four takes at most
+2 MB per thread in compiled C and 64 MB on an OpenCL device. Both lists have their own
+four, so together they take at most 16 MB per thread or 512 MB on a device. There is
+one exception: a batch always has room for the 36 sources that one target can have.
+With one thread and order 16 or more that can take more than 2 MB per array, 2.9 MB at
+order 16 and `tol=1e-10`. Only the copies of the expansions and node values of the
+boxes in the two lists grow with the tree, as on the symmetric route.
 
 {class}`~volumential.fmm.unequal_waves.WavePlan` holds the batches, and
 {class}`~volumential.fmm.unequal_waves.WaveTables` the matrices, which solvers of
@@ -138,8 +144,17 @@ print(solver.unequal_lists_report())
   faster: plane waves for 3D Laplace in `ExpM2L` with `quad_order` of 8 or more, and
   else the symmetric route. It also counts the multiply-adds on the pairs of the
   tree, and stays with the symmetric route if plane waves need more than 0.18 of
-  those of the dense matrices. The report then says so. On OpenCL it takes the stored route. The other two are
-  tested on OpenCL for their numbers, but they have not been timed on a GPU.
+  those of the dense matrices. The report then says so. On OpenCL it takes the stored
+  route. The other two are tested on OpenCL for their numbers, but they have not been
+  timed on a GPU.
+- The limit 0.18 is careful. On small and middle trees `"auto"` stays with the
+  symmetric route in some cases where plane waves would take up to 8 percent less
+  time for the far field. Near the limit the choice can also depend on the number of
+  threads, because that sets the size of the batches and so the count. On a tree with
+  2265 pairs, order 9 and `tol=1e-7`, `"auto"` took plane waves with 4 threads and the
+  symmetric route with 1. The potential then changes, by less than `tol`. Each route
+  alone gives the same numbers for any number of threads. Name a route if the result
+  must not depend on the threads.
 - `"planewave"`, `"symmetric"` and `"stored"` force a route. `"planewave"` raises a
   `ValueError` for other kernels, for `TaylorM2L`, and in the first solve on a tree
   that is not 2:1 balanced. Any other value raises a `ValueError` too.
@@ -211,7 +226,7 @@ second solver of each kind in the same process differed by less than 2 percent.
 | 12 | 1e-4 | 134 | 36 | 594 | 490 |
 | 12 | 1e-7 | 285 | 73 | 1467 | 1258 |
 | 12 | 1e-10 | 472 | 146 | 2637 | 2309 |
-| 16 | 1e-7 | 762 | 131 | 3310 | 2684 |
+| 16 | 1e-7 | 759 | 136 | 3303 | 2667 |
 
 So plane waves are slower at order 4 and no faster at order 6. From order 8 on the
 two lists take 1.3 to 6 times less time. They are a small part of a solve by then,
@@ -228,10 +243,13 @@ percent at order 8 and 8 percent at order 12.
   plans of the two lists on this CPU, later ones with the same order and tolerance
   0.1 to 0.8 s. The symmetric route takes 0.2 to 0.8 s at order 8, 1 to 4 s at order 12
   and 5 to 20 s at order 16. At order 8 or less plane waves can take longer to set up.
-- **Memory.** At order 12 and `tol=1e-10` with 4 threads the matrices take 9 MB, not
-  147 MB as on the symmetric route or 3.5 GB as on the stored one. The work arrays take
-  74 MB, not 19 MB. The process grew by 251 MB with plane waves, 371 MB with the
-  symmetric and 6.1 GB with the stored route.
+- **Memory.** Plane waves save memory at high order and cost memory at order 8. At
+  order 12 and `tol=1e-10` with 4 threads the matrices take 9 MB, not 147 MB as on the
+  symmetric route or 3.5 GB as on the stored one. The work arrays take 70 MB, not
+  19 MB. The process grew by 218 MB with plane waves, 359 MB with the symmetric and
+  6.1 GB with the stored route. At order 8 and `tol=1e-7`, where `"auto"` takes plane
+  waves, matrices, indices and work arrays take 64 MB against 40 MB on the symmetric
+  route, and the process grew by 113 MB against 44 MB.
 
 ## References
 
