@@ -23,14 +23,8 @@ modes for 3D Laplace (:math:`1/(4\\pi r)` or :math:`1/r`) and 3D Yukawa
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
-import hashlib
 import math
 import os
-import platform
-import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -40,12 +34,7 @@ from typing import Any, Literal
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
-from volumential._runtime.native_c_backend import (
-    NativeCUnavailableError,
-    SolverCalls,
-    native_c_cache_dir,
-    probe_c_compiler,
-)
+from volumential._runtime.native_c_backend import SolverCalls
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionPolicy,
@@ -96,7 +85,6 @@ from volumential.fmm.near_field_selection import (
     validate_density_kind,
     validate_near_field,
 )
-from volumential.fmm.pde_recurrence.recurrences import laplace_3d_recurrence_tables
 
 
 #: Supported 3D kernel families for fast native FMM.
@@ -113,1458 +101,803 @@ _FOUR_PI: float = 4.0 * math.pi
 
 
 # ---------------------------------------------------------------------------
-# 1. Compiled C99 + OpenMP / AVX2 Near-Field & Utility Kernels
+# 1. Loopty Native-C Near-Field, P2M/L2P, and B_3 Utility Dispatchers
 # ---------------------------------------------------------------------------
 
-_C_SOURCE: str = r"""
-#include <math.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
-#if defined(__AVX2__) && defined(__FMA__)
-#include <immintrin.h>
-
-/* Full 53-bit IEEE-754 FP64 1/sqrt(r2) using rsqrtps + 3 FMA Newton steps.
- * Returns 0.0 when r2 <= 0.0; falls back cleanly to exact vsqrtpd/vdivpd
- * outside [1e-30, 1e+30] to prevent float32 subnormal/overflow artifacts. */
-static inline __m256d fast_inv_sqrt_pd(__m256d r2) {
-    const __m256d zero = _mm256_setzero_pd();
-    const __m256d lo = _mm256_set1_pd(1.0e-30);
-    const __m256d hi = _mm256_set1_pd(1.0e+30);
-    const __m256d in_range = _mm256_and_pd(
-        _mm256_cmp_pd(r2, lo, _CMP_GE_OQ),
-        _mm256_cmp_pd(r2, hi, _CMP_LE_OQ)
-    );
-    if (_mm256_movemask_pd(in_range) == 0xF) {
-        __m128 r2_f = _mm256_cvtpd_ps(r2);
-        __m128 y_f = _mm_rsqrt_ps(r2_f);
-        __m256d y = _mm256_cvtps_pd(y_f);
-        const __m256d half = _mm256_set1_pd(0.5);
-        const __m256d three_half = _mm256_set1_pd(1.5);
-        __m256d h_r2 = _mm256_mul_pd(half, r2);
-        __m256d t;
-        t = _mm256_fnmadd_pd(h_r2, _mm256_mul_pd(y, y), three_half);
-        y = _mm256_mul_pd(y, t);
-        t = _mm256_fnmadd_pd(h_r2, _mm256_mul_pd(y, y), three_half);
-        y = _mm256_mul_pd(y, t);
-        t = _mm256_fnmadd_pd(h_r2, _mm256_mul_pd(y, y), three_half);
-        y = _mm256_mul_pd(y, t);
-        return y;
-    }
-    const __m256d mask_pos = _mm256_cmp_pd(r2, zero, _CMP_GT_OQ);
-    const __m256d one = _mm256_set1_pd(1.0);
-    __m256d safe_r2 = _mm256_blendv_pd(one, r2, mask_pos);
-    __m256d inv_r = _mm256_div_pd(one, _mm256_sqrt_pd(safe_r2));
-    return _mm256_and_pd(inv_r, mask_pos);
-}
-
-/* Full 53-bit FP64 exp(x) for x <= 0 using Cody-Waite range reduction
- * and degree-13 Taylor polynomial on |f| <= ln(2)/2 (< 0.5 ULP).
- * Preserves IEEE-754 subnormal values for x < -708 via scalar exp() fallback,
- * and maps NaN lanes (e.g. inf * 0 when r^2 overflows) cleanly to 0.0. */
-static inline __m256d fast_exp_nonpos_pd(__m256d x) {
-    const __m256d min_x = _mm256_set1_pd(-708.0);
-    const __m256d in_normal = _mm256_cmp_pd(x, min_x, _CMP_GE_OQ);
-    if (_mm256_movemask_pd(in_normal) != 0xF) {
-        double lanes[4];
-        _mm256_storeu_pd(lanes, x);
-        lanes[0] = (lanes[0] <= 0.0) ? exp(lanes[0]) : 0.0;
-        lanes[1] = (lanes[1] <= 0.0) ? exp(lanes[1]) : 0.0;
-        lanes[2] = (lanes[2] <= 0.0) ? exp(lanes[2]) : 0.0;
-        lanes[3] = (lanes[3] <= 0.0) ? exp(lanes[3]) : 0.0;
-        return _mm256_loadu_pd(lanes);
-    }
-
-    const __m256d inv_ln2 = _mm256_set1_pd(1.44269504088896340736);
-    const __m256d ln2_hi = _mm256_set1_pd(6.93147180369123816490e-01);
-    const __m256d ln2_lo = _mm256_set1_pd(1.90821492927058770002e-10);
-
-    __m256d kd = _mm256_round_pd(
-        _mm256_mul_pd(x, inv_ln2),
-        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC
-    );
-    __m256d f = _mm256_fnmadd_pd(kd, ln2_hi, x);
-    f = _mm256_fnmadd_pd(kd, ln2_lo, f);
-
-    /* Horner evaluation of degree-13 Taylor polynomial for exp(f) */
-    __m256d p = _mm256_set1_pd(1.0 / 6227020800.0);
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 479001600.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 39916800.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 3628800.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 362880.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 40320.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 5040.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 720.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 120.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 24.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0 / 6.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(0.5));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0));
-    p = _mm256_fmadd_pd(p, f, _mm256_set1_pd(1.0));
-
-    /* Construct 2^k in FP64 */
-    __m128i ki32 = _mm256_cvtpd_epi32(kd);
-    __m256i ki64 = _mm256_cvtepi32_epi64(ki32);
-    __m256i exp_bits = _mm256_slli_epi64(
-        _mm256_add_epi64(ki64, _mm256_set1_epi64x(1023)),
-        52
-    );
-    __m256d pow2k = _mm256_castsi256_pd(exp_bits);
-    return _mm256_mul_pd(p, pow2k);
-}
-
-static inline double hsum256_pd(__m256d v) {
-    __m128d lo = _mm256_castpd256_pd128(v);
-    __m128d hi = _mm256_extractf128_pd(v, 1);
-    __m128d s = _mm_add_pd(lo, hi);
-    __m128d shuf = _mm_unpackhi_pd(s, s);
-    return _mm_cvtsd_f64(_mm_add_sd(s, shuf));
-}
-#endif
-
-/* O(N) uniform-grid counting sort into SoA box-ordered arrays.
- * Returns 0 on success, -1 on host memory allocation failure. */
-int32_t fast_octree_bin_and_reorder(
-    int64_t n,
-    const double *restrict x_in,
-    const double *restrict y_in,
-    const double *restrict z_in,
-    double ox,
-    double oy,
-    double oz,
-    double inv_h,
-    int32_t nb,
-    int32_t *restrict cell_of_pt,
-    int32_t *restrict cell_starts,
-    int32_t *restrict perm,
-    int32_t *restrict inv_perm,
-    double *restrict x_soa,
-    double *restrict y_soa,
-    double *restrict z_soa
-) {
-    const int64_t n_cells = (int64_t)nb * (int64_t)nb * (int64_t)nb;
-    const int32_t nb_m1 = nb - 1;
-
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
-        int32_t ix = (int32_t)floor((x_in[i] - ox) * inv_h);
-        int32_t iy = (int32_t)floor((y_in[i] - oy) * inv_h);
-        int32_t iz = (int32_t)floor((z_in[i] - oz) * inv_h);
-        if (ix < 0) ix = 0; else if (ix > nb_m1) ix = nb_m1;
-        if (iy < 0) iy = 0; else if (iy > nb_m1) iy = nb_m1;
-        if (iz < 0) iz = 0; else if (iz > nb_m1) iz = nb_m1;
-        cell_of_pt[i] = (ix * nb + iy) * nb + iz;
-    }
-
-    int32_t *counts = (int32_t *)calloc((size_t)n_cells, sizeof(int32_t));
-    if (!counts) return -1;
-
-    for (int64_t i = 0; i < n; ++i) {
-        counts[cell_of_pt[i]]++;
-    }
-
-    int32_t acc = 0;
-    cell_starts[0] = 0;
-    for (int64_t c = 0; c < n_cells; ++c) {
-        acc += counts[c];
-        cell_starts[c + 1] = acc;
-        counts[c] = cell_starts[c];
-    }
-
-    for (int64_t i = 0; i < n; ++i) {
-        int32_t c = cell_of_pt[i];
-        int32_t pos = counts[c]++;
-        perm[pos] = (int32_t)i;
-        inv_perm[i] = pos;
-    }
-    free(counts);
-
-    #pragma omp parallel for schedule(static)
-    for (int64_t p = 0; p < n; ++p) {
-        int32_t src = perm[p];
-        x_soa[p] = x_in[src];
-        y_soa[p] = y_in[src];
-        z_soa[p] = z_in[src];
-    }
-    return 0;
-}
-
-/* Pairwise interaction between two disjoint boxes A=[sa,ea) and B=[sb,eb)
- * using Newton's 3rd law (updates BOTH u[sa..ea) and u[sb..eb)). */
-static inline void p2p_pair_laplace_newton(
-    int32_t sa, int32_t ea,
-    int32_t sb, int32_t eb,
-    const double *restrict x,
-    const double *restrict y,
-    const double *restrict z,
-    const double *restrict q,
-    double *restrict u
-) {
-#if defined(__AVX2__) && defined(__FMA__)
-    int32_t i = sa;
-    for (; i + 3 < ea; i += 4) {
-        const __m256d x0 = _mm256_set1_pd(x[i]),   y0 = _mm256_set1_pd(y[i]);
-        const __m256d z0 = _mm256_set1_pd(z[i]),   q0 = _mm256_set1_pd(q[i]);
-        const __m256d x1 = _mm256_set1_pd(x[i+1]), y1 = _mm256_set1_pd(y[i+1]);
-        const __m256d z1 = _mm256_set1_pd(z[i+1]), q1 = _mm256_set1_pd(q[i+1]);
-        const __m256d x2 = _mm256_set1_pd(x[i+2]), y2 = _mm256_set1_pd(y[i+2]);
-        const __m256d z2 = _mm256_set1_pd(z[i+2]), q2 = _mm256_set1_pd(q[i+2]);
-        const __m256d x3 = _mm256_set1_pd(x[i+3]), y3 = _mm256_set1_pd(y[i+3]);
-        const __m256d z3 = _mm256_set1_pd(z[i+3]), q3 = _mm256_set1_pd(q[i+3]);
-        __m256d a0 = _mm256_setzero_pd();
-        __m256d a1 = _mm256_setzero_pd();
-        __m256d a2 = _mm256_setzero_pd();
-        __m256d a3 = _mm256_setzero_pd();
-        int32_t j = sb;
-        for (; j + 3 < eb; j += 4) {
-            __m256d xj = _mm256_loadu_pd(x + j);
-            __m256d yj = _mm256_loadu_pd(y + j);
-            __m256d zj = _mm256_loadu_pd(z + j);
-            __m256d qj = _mm256_loadu_pd(q + j);
-            __m256d uj = _mm256_loadu_pd(u + j);
-
-            __m256d dx = _mm256_sub_pd(x0, xj);
-            __m256d dy = _mm256_sub_pd(y0, yj);
-            __m256d dz = _mm256_sub_pd(z0, zj);
-            __m256d r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d g0 = fast_inv_sqrt_pd(r2);
-            a0 = _mm256_fmadd_pd(qj, g0, a0);
-            uj = _mm256_fmadd_pd(q0, g0, uj);
-
-            dx = _mm256_sub_pd(x1, xj);
-            dy = _mm256_sub_pd(y1, yj);
-            dz = _mm256_sub_pd(z1, zj);
-            r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d g1 = fast_inv_sqrt_pd(r2);
-            a1 = _mm256_fmadd_pd(qj, g1, a1);
-            uj = _mm256_fmadd_pd(q1, g1, uj);
-
-            dx = _mm256_sub_pd(x2, xj);
-            dy = _mm256_sub_pd(y2, yj);
-            dz = _mm256_sub_pd(z2, zj);
-            r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d g2 = fast_inv_sqrt_pd(r2);
-            a2 = _mm256_fmadd_pd(qj, g2, a2);
-            uj = _mm256_fmadd_pd(q2, g2, uj);
-
-            dx = _mm256_sub_pd(x3, xj);
-            dy = _mm256_sub_pd(y3, yj);
-            dz = _mm256_sub_pd(z3, zj);
-            r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d g3 = fast_inv_sqrt_pd(r2);
-            a3 = _mm256_fmadd_pd(qj, g3, a3);
-            uj = _mm256_fmadd_pd(q3, g3, uj);
-
-            _mm256_storeu_pd(u + j, uj);
-        }
-        double s0 = hsum256_pd(a0), s1 = hsum256_pd(a1);
-        double s2 = hsum256_pd(a2), s3 = hsum256_pd(a3);
-        const double sx0 = x[i], sy0 = y[i], sz0 = z[i], sq0 = q[i];
-        const double sx1 = x[i+1], sy1 = y[i+1], sz1 = z[i+1], sq1 = q[i+1];
-        const double sx2 = x[i+2], sy2 = y[i+2], sz2 = z[i+2], sq2 = q[i+2];
-        const double sx3 = x[i+3], sy3 = y[i+3], sz3 = z[i+3], sq3 = q[i+3];
-        for (; j < eb; ++j) {
-            double xj = x[j], yj = y[j], zj = z[j], qj = q[j];
-            double dx, dy, dz, r2, g;
-            dx = sx0 - xj; dy = sy0 - yj; dz = sz0 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-            s0 += qj * g; double uj = u[j] + sq0 * g;
-            dx = sx1 - xj; dy = sy1 - yj; dz = sz1 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-            s1 += qj * g; uj += sq1 * g;
-            dx = sx2 - xj; dy = sy2 - yj; dz = sz2 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-            s2 += qj * g; uj += sq2 * g;
-            dx = sx3 - xj; dy = sy3 - yj; dz = sz3 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-            s3 += qj * g; uj += sq3 * g;
-            u[j] = uj;
-        }
-        u[i]   += s0;
-        u[i+1] += s1;
-        u[i+2] += s2;
-        u[i+3] += s3;
-    }
-    for (; i < ea; ++i) {
-        const __m256d xi_v = _mm256_set1_pd(x[i]), yi_v = _mm256_set1_pd(y[i]);
-        const __m256d zi_v = _mm256_set1_pd(z[i]), qi_v = _mm256_set1_pd(q[i]);
-        __m256d acc_v = _mm256_setzero_pd();
-        int32_t j = sb;
-        for (; j + 3 < eb; j += 4) {
-            __m256d dx = _mm256_sub_pd(xi_v, _mm256_loadu_pd(x + j));
-            __m256d dy = _mm256_sub_pd(yi_v, _mm256_loadu_pd(y + j));
-            __m256d dz = _mm256_sub_pd(zi_v, _mm256_loadu_pd(z + j));
-            __m256d r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d g = fast_inv_sqrt_pd(r2);
-            acc_v = _mm256_fmadd_pd(_mm256_loadu_pd(q + j), g, acc_v);
-            __m256d uj_v = _mm256_fmadd_pd(qi_v, g, _mm256_loadu_pd(u + j));
-            _mm256_storeu_pd(u + j, uj_v);
-        }
-        double acc = hsum256_pd(acc_v);
-        const double xi = x[i], yi = y[i], zi = z[i], qi = q[i];
-        for (; j < eb; ++j) {
-            double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-            double r2 = dx*dx + dy*dy + dz*dz;
-            double g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-            acc += q[j] * g;
-            u[j] += qi * g;
-        }
-        u[i] += acc;
-    }
-#else
-    for (int32_t i = sa; i < ea; ++i) {
-        const double xi = x[i], yi = y[i], zi = z[i], qi = q[i];
-        double acc = 0.0;
-        #pragma omp simd reduction(+:acc)
-        for (int32_t j = sb; j < eb; ++j) {
-            double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-            double r2 = dx*dx + dy*dy + dz*dz;
-            double g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-            acc += q[j] * g;
-            u[j] += qi * g;
-        }
-        u[i] += acc;
-    }
-#endif
-}
-
-static inline void p2p_pair_yukawa_newton(
-    int32_t sa, int32_t ea,
-    int32_t sb, int32_t eb,
-    const double *restrict x,
-    const double *restrict y,
-    const double *restrict z,
-    const double *restrict q,
-    double *restrict u,
-    double neg_kappa
-) {
-#if defined(__AVX2__) && defined(__FMA__)
-    const __m256d nkap_v = _mm256_set1_pd(neg_kappa);
-    int32_t i = sa;
-    for (; i + 3 < ea; i += 4) {
-        const __m256d x0 = _mm256_set1_pd(x[i]),   y0 = _mm256_set1_pd(y[i]);
-        const __m256d z0 = _mm256_set1_pd(z[i]),   q0 = _mm256_set1_pd(q[i]);
-        const __m256d x1 = _mm256_set1_pd(x[i+1]), y1 = _mm256_set1_pd(y[i+1]);
-        const __m256d z1 = _mm256_set1_pd(z[i+1]), q1 = _mm256_set1_pd(q[i+1]);
-        const __m256d x2 = _mm256_set1_pd(x[i+2]), y2 = _mm256_set1_pd(y[i+2]);
-        const __m256d z2 = _mm256_set1_pd(z[i+2]), q2 = _mm256_set1_pd(q[i+2]);
-        const __m256d x3 = _mm256_set1_pd(x[i+3]), y3 = _mm256_set1_pd(y[i+3]);
-        const __m256d z3 = _mm256_set1_pd(z[i+3]), q3 = _mm256_set1_pd(q[i+3]);
-        __m256d a0 = _mm256_setzero_pd();
-        __m256d a1 = _mm256_setzero_pd();
-        __m256d a2 = _mm256_setzero_pd();
-        __m256d a3 = _mm256_setzero_pd();
-        int32_t j = sb;
-        for (; j + 3 < eb; j += 4) {
-            __m256d xj = _mm256_loadu_pd(x + j);
-            __m256d yj = _mm256_loadu_pd(y + j);
-            __m256d zj = _mm256_loadu_pd(z + j);
-            __m256d qj = _mm256_loadu_pd(q + j);
-            __m256d uj = _mm256_loadu_pd(u + j);
-
-            __m256d dx = _mm256_sub_pd(x0, xj);
-            __m256d dy = _mm256_sub_pd(y0, yj);
-            __m256d dz = _mm256_sub_pd(z0, zj);
-            __m256d r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d inv_r = fast_inv_sqrt_pd(r2);
-            __m256d kr = _mm256_mul_pd(nkap_v, _mm256_mul_pd(r2, inv_r));
-            __m256d g0 = _mm256_mul_pd(inv_r, fast_exp_nonpos_pd(kr));
-            a0 = _mm256_fmadd_pd(qj, g0, a0);
-            uj = _mm256_fmadd_pd(q0, g0, uj);
-
-            dx = _mm256_sub_pd(x1, xj);
-            dy = _mm256_sub_pd(y1, yj);
-            dz = _mm256_sub_pd(z1, zj);
-            r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            inv_r = fast_inv_sqrt_pd(r2);
-            kr = _mm256_mul_pd(nkap_v, _mm256_mul_pd(r2, inv_r));
-            __m256d g1 = _mm256_mul_pd(inv_r, fast_exp_nonpos_pd(kr));
-            a1 = _mm256_fmadd_pd(qj, g1, a1);
-            uj = _mm256_fmadd_pd(q1, g1, uj);
-
-            dx = _mm256_sub_pd(x2, xj);
-            dy = _mm256_sub_pd(y2, yj);
-            dz = _mm256_sub_pd(z2, zj);
-            r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            inv_r = fast_inv_sqrt_pd(r2);
-            kr = _mm256_mul_pd(nkap_v, _mm256_mul_pd(r2, inv_r));
-            __m256d g2 = _mm256_mul_pd(inv_r, fast_exp_nonpos_pd(kr));
-            a2 = _mm256_fmadd_pd(qj, g2, a2);
-            uj = _mm256_fmadd_pd(q2, g2, uj);
-
-            dx = _mm256_sub_pd(x3, xj);
-            dy = _mm256_sub_pd(y3, yj);
-            dz = _mm256_sub_pd(z3, zj);
-            r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            inv_r = fast_inv_sqrt_pd(r2);
-            kr = _mm256_mul_pd(nkap_v, _mm256_mul_pd(r2, inv_r));
-            __m256d g3 = _mm256_mul_pd(inv_r, fast_exp_nonpos_pd(kr));
-            a3 = _mm256_fmadd_pd(qj, g3, a3);
-            uj = _mm256_fmadd_pd(q3, g3, uj);
-
-            _mm256_storeu_pd(u + j, uj);
-        }
-        double s0 = hsum256_pd(a0), s1 = hsum256_pd(a1);
-        double s2 = hsum256_pd(a2), s3 = hsum256_pd(a3);
-        const double sx0 = x[i], sy0 = y[i], sz0 = z[i], sq0 = q[i];
-        const double sx1 = x[i+1], sy1 = y[i+1], sz1 = z[i+1], sq1 = q[i+1];
-        const double sx2 = x[i+2], sy2 = y[i+2], sz2 = z[i+2], sq2 = q[i+2];
-        const double sx3 = x[i+3], sy3 = y[i+3], sz3 = z[i+3], sq3 = q[i+3];
-        for (; j < eb; ++j) {
-            double xj = x[j], yj = y[j], zj = z[j], qj = q[j];
-            double dx, dy, dz, r2, r, g;
-            dx = sx0 - xj; dy = sy0 - yj; dz = sz0 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (r = sqrt(r2), exp(neg_kappa * r) / r) : 0.0;
-            s0 += qj * g; double uj = u[j] + sq0 * g;
-            dx = sx1 - xj; dy = sy1 - yj; dz = sz1 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (r = sqrt(r2), exp(neg_kappa * r) / r) : 0.0;
-            s1 += qj * g; uj += sq1 * g;
-            dx = sx2 - xj; dy = sy2 - yj; dz = sz2 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (r = sqrt(r2), exp(neg_kappa * r) / r) : 0.0;
-            s2 += qj * g; uj += sq2 * g;
-            dx = sx3 - xj; dy = sy3 - yj; dz = sz3 - zj; r2 = dx*dx + dy*dy + dz*dz;
-            g = (r2 > 0.0) ? (r = sqrt(r2), exp(neg_kappa * r) / r) : 0.0;
-            s3 += qj * g; uj += sq3 * g;
-            u[j] = uj;
-        }
-        u[i]   += s0;
-        u[i+1] += s1;
-        u[i+2] += s2;
-        u[i+3] += s3;
-    }
-    for (; i < ea; ++i) {
-        const __m256d xi_v = _mm256_set1_pd(x[i]), yi_v = _mm256_set1_pd(y[i]);
-        const __m256d zi_v = _mm256_set1_pd(z[i]), qi_v = _mm256_set1_pd(q[i]);
-        __m256d acc_v = _mm256_setzero_pd();
-        int32_t j = sb;
-        for (; j + 3 < eb; j += 4) {
-            __m256d dx = _mm256_sub_pd(xi_v, _mm256_loadu_pd(x + j));
-            __m256d dy = _mm256_sub_pd(yi_v, _mm256_loadu_pd(y + j));
-            __m256d dz = _mm256_sub_pd(zi_v, _mm256_loadu_pd(z + j));
-            __m256d r2 = _mm256_fmadd_pd(
-                dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-            );
-            __m256d inv_r = fast_inv_sqrt_pd(r2);
-            __m256d kr = _mm256_mul_pd(nkap_v, _mm256_mul_pd(r2, inv_r));
-            __m256d g = _mm256_mul_pd(inv_r, fast_exp_nonpos_pd(kr));
-            acc_v = _mm256_fmadd_pd(_mm256_loadu_pd(q + j), g, acc_v);
-            __m256d uj_v = _mm256_fmadd_pd(qi_v, g, _mm256_loadu_pd(u + j));
-            _mm256_storeu_pd(u + j, uj_v);
-        }
-        double acc = hsum256_pd(acc_v);
-        const double xi = x[i], yi = y[i], zi = z[i], qi = q[i];
-        for (; j < eb; ++j) {
-            double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-            double r2 = dx*dx + dy*dy + dz*dz;
-            double g = (r2 > 0.0) ? (exp(neg_kappa * sqrt(r2)) / sqrt(r2)) : 0.0;
-            acc += q[j] * g;
-            u[j] += qi * g;
-        }
-        u[i] += acc;
-    }
-#else
-    for (int32_t i = sa; i < ea; ++i) {
-        const double xi = x[i], yi = y[i], zi = z[i], qi = q[i];
-        double acc = 0.0;
-        #pragma omp simd reduction(+:acc)
-        for (int32_t j = sb; j < eb; ++j) {
-            double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-            double r2 = dx*dx + dy*dy + dz*dz;
-            double r = sqrt(r2);
-            double g = (r2 > 0.0) ? (exp(neg_kappa * r) / r) : 0.0;
-            acc += q[j] * g;
-            u[j] += qi * g;
-        }
-        u[i] += acc;
-    }
-#endif
-}
-
-/* Complete List-1 P2P (self + 26 colleagues) using 2-phase parity-colored
- * Newton's 3rd law across the 13 forward offsets (2x fewer pair ops, zero
- * atomics, zero extra buffer copies). */
-void fast_p2p_list1_laplace(
-    int64_t n,
-    int32_t n_leaves,
-    int32_t nb,
-    const int32_t *restrict cell_to_leaf,
-    const int32_t *restrict leaf_starts,
-    const int32_t *restrict leaf_ix,
-    const int32_t *restrict leaf_iy,
-    const int32_t *restrict leaf_iz,
-    const double *restrict x,
-    const double *restrict y,
-    const double *restrict z,
-    const double *restrict q,
-    double scale,
-    double *restrict u
-) {
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
-        u[i] = 0.0;
-    }
-
-    /* 1. Self-box upper-triangular interactions (thread-private u[s..e)) */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_leaves; ++b) {
-        const int32_t s = leaf_starts[b];
-        const int32_t e = leaf_starts[b + 1];
-        for (int32_t i = s; i < e; ++i) {
-            const double xi = x[i], yi = y[i], zi = z[i], qi = q[i];
-            double acc = 0.0;
-            int32_t j = i + 1;
-#if defined(__AVX2__) && defined(__FMA__)
-            const __m256d xi_v = _mm256_set1_pd(xi);
-            const __m256d yi_v = _mm256_set1_pd(yi);
-            const __m256d zi_v = _mm256_set1_pd(zi);
-            const __m256d qi_v = _mm256_set1_pd(qi);
-            __m256d acc_v = _mm256_setzero_pd();
-            for (; j + 3 < e; j += 4) {
-                __m256d dx = _mm256_sub_pd(xi_v, _mm256_loadu_pd(x + j));
-                __m256d dy = _mm256_sub_pd(yi_v, _mm256_loadu_pd(y + j));
-                __m256d dz = _mm256_sub_pd(zi_v, _mm256_loadu_pd(z + j));
-                __m256d r2 = _mm256_fmadd_pd(
-                    dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-                );
-                __m256d g = fast_inv_sqrt_pd(r2);
-                acc_v = _mm256_fmadd_pd(_mm256_loadu_pd(q + j), g, acc_v);
-                __m256d uj_v = _mm256_fmadd_pd(qi_v, g, _mm256_loadu_pd(u + j));
-                _mm256_storeu_pd(u + j, uj_v);
-            }
-            acc = hsum256_pd(acc_v);
-#endif
-            for (; j < e; ++j) {
-                double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-                double r2 = dx*dx + dy*dy + dz*dz;
-                double g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-                acc += q[j] * g;
-                u[j] += qi * g;
-            }
-            u[i] += acc;
-        }
-    }
-
-    /* 2. 13 forward colleague offsets with 2-phase parity coloring */
-    static const int32_t FWD_DX[13] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0 };
-    static const int32_t FWD_DY[13] = {-1,-1,-1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0 };
-    static const int32_t FWD_DZ[13] = {-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1, 1 };
-    static const int32_t SPLIT_AX[13] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2 };
-
-    for (int32_t k = 0; k < 13; ++k) {
-        const int32_t dx = FWD_DX[k], dy = FWD_DY[k], dz = FWD_DZ[k];
-        const int32_t ax = SPLIT_AX[k];
-        for (int32_t phase = 0; phase < 2; ++phase) {
-            #pragma omp parallel for schedule(dynamic, 4)
-            for (int32_t a = 0; a < n_leaves; ++a) {
-                const int32_t ix = leaf_ix[a];
-                const int32_t iy = leaf_iy[a];
-                const int32_t iz = leaf_iz[a];
-                const int32_t coord_ax = (ax == 0) ? ix : ((ax == 1) ? iy : iz);
-                if ((coord_ax & 1) != phase) continue;
-                const int32_t jx = ix + dx;
-                const int32_t jy = iy + dy;
-                const int32_t jz = iz + dz;
-                if ((uint32_t)jx >= (uint32_t)nb ||
-                    (uint32_t)jy >= (uint32_t)nb ||
-                    (uint32_t)jz >= (uint32_t)nb) continue;
-                const int32_t b = cell_to_leaf[(jx * nb + jy) * nb + jz];
-                if (b < 0) continue;
-                p2p_pair_laplace_newton(
-                    leaf_starts[a], leaf_starts[a + 1],
-                    leaf_starts[b], leaf_starts[b + 1],
-                    x, y, z, q, u
-                );
-            }
-        }
-    }
-
-    if (scale != 1.0) {
-        #pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
-            u[i] *= scale;
-        }
-    }
-}
-
-void fast_p2p_list1_yukawa(
-    int64_t n,
-    int32_t n_leaves,
-    int32_t nb,
-    const int32_t *restrict cell_to_leaf,
-    const int32_t *restrict leaf_starts,
-    const int32_t *restrict leaf_ix,
-    const int32_t *restrict leaf_iy,
-    const int32_t *restrict leaf_iz,
-    const double *restrict x,
-    const double *restrict y,
-    const double *restrict z,
-    const double *restrict q,
-    double kappa,
-    double scale,
-    double *restrict u
-) {
-    const double neg_kappa = -kappa;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
-        u[i] = 0.0;
-    }
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_leaves; ++b) {
-        const int32_t s = leaf_starts[b];
-        const int32_t e = leaf_starts[b + 1];
-        for (int32_t i = s; i < e; ++i) {
-            const double xi = x[i], yi = y[i], zi = z[i], qi = q[i];
-            double acc = 0.0;
-            int32_t j = i + 1;
-#if defined(__AVX2__) && defined(__FMA__)
-            const __m256d xi_v = _mm256_set1_pd(xi);
-            const __m256d yi_v = _mm256_set1_pd(yi);
-            const __m256d zi_v = _mm256_set1_pd(zi);
-            const __m256d qi_v = _mm256_set1_pd(qi);
-            const __m256d nkap_v = _mm256_set1_pd(neg_kappa);
-            __m256d acc_v = _mm256_setzero_pd();
-            for (; j + 3 < e; j += 4) {
-                __m256d dx = _mm256_sub_pd(xi_v, _mm256_loadu_pd(x + j));
-                __m256d dy = _mm256_sub_pd(yi_v, _mm256_loadu_pd(y + j));
-                __m256d dz = _mm256_sub_pd(zi_v, _mm256_loadu_pd(z + j));
-                __m256d r2 = _mm256_fmadd_pd(
-                    dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
-                );
-                __m256d inv_r = fast_inv_sqrt_pd(r2);
-                __m256d kr = _mm256_mul_pd(nkap_v, _mm256_mul_pd(r2, inv_r));
-                __m256d g = _mm256_mul_pd(inv_r, fast_exp_nonpos_pd(kr));
-                acc_v = _mm256_fmadd_pd(_mm256_loadu_pd(q + j), g, acc_v);
-                __m256d uj_v = _mm256_fmadd_pd(qi_v, g, _mm256_loadu_pd(u + j));
-                _mm256_storeu_pd(u + j, uj_v);
-            }
-            acc = hsum256_pd(acc_v);
-#endif
-            for (; j < e; ++j) {
-                double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-                double r2 = dx*dx + dy*dy + dz*dz;
-                double g = (r2 > 0.0) ? (exp(neg_kappa * sqrt(r2)) / sqrt(r2)) : 0.0;
-                acc += q[j] * g;
-                u[j] += qi * g;
-            }
-            u[i] += acc;
-        }
-    }
-
-    static const int32_t FWD_DX[13] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0 };
-    static const int32_t FWD_DY[13] = {-1,-1,-1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0 };
-    static const int32_t FWD_DZ[13] = {-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1, 1 };
-    static const int32_t SPLIT_AX[13] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2 };
-
-    for (int32_t k = 0; k < 13; ++k) {
-        const int32_t dx = FWD_DX[k], dy = FWD_DY[k], dz = FWD_DZ[k];
-        const int32_t ax = SPLIT_AX[k];
-        for (int32_t phase = 0; phase < 2; ++phase) {
-            #pragma omp parallel for schedule(dynamic, 4)
-            for (int32_t a = 0; a < n_leaves; ++a) {
-                const int32_t ix = leaf_ix[a];
-                const int32_t iy = leaf_iy[a];
-                const int32_t iz = leaf_iz[a];
-                const int32_t coord_ax = (ax == 0) ? ix : ((ax == 1) ? iy : iz);
-                if ((coord_ax & 1) != phase) continue;
-                const int32_t jx = ix + dx;
-                const int32_t jy = iy + dy;
-                const int32_t jz = iz + dz;
-                if ((uint32_t)jx >= (uint32_t)nb ||
-                    (uint32_t)jy >= (uint32_t)nb ||
-                    (uint32_t)jz >= (uint32_t)nb) continue;
-                const int32_t b = cell_to_leaf[(jx * nb + jy) * nb + jz];
-                if (b < 0) continue;
-                p2p_pair_yukawa_newton(
-                    leaf_starts[a], leaf_starts[a + 1],
-                    leaf_starts[b], leaf_starts[b + 1],
-                    x, y, z, q, u, neg_kappa
-                );
-            }
-        }
-    }
-
-    if (scale != 1.0) {
-        #pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
-            u[i] *= scale;
-        }
-    }
-}
-
-/* Exact IEEE libm OpenMP direct summation (ground truth & baseline). */
-void fast_direct_eval_3d(
-    int64_t n_src,
-    int64_t n_tgt,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict sq,
-    const int64_t *restrict tgt_idx,
-    int32_t is_yukawa,
-    double kappa,
-    double scale,
-    double *restrict out
-) {
-    const double neg_kappa = -kappa;
-    #pragma omp parallel for schedule(static)
-    for (int64_t ti = 0; ti < n_tgt; ++ti) {
-        const int64_t i = tgt_idx ? tgt_idx[ti] : ti;
-        const double tx = sx[i], ty = sy[i], tz = sz[i];
-        double acc = 0.0;
-        if (!is_yukawa) {
-            #pragma omp simd reduction(+:acc)
-            for (int64_t j = 0; j < n_src; ++j) {
-                double dx = tx - sx[j], dy = ty - sy[j], dz = tz - sz[j];
-                double r2 = dx*dx + dy*dy + dz*dz;
-                double g = (r2 > 0.0) ? (1.0 / sqrt(r2)) : 0.0;
-                acc += sq[j] * g;
-            }
-        } else {
-            #pragma omp simd reduction(+:acc)
-            for (int64_t j = 0; j < n_src; ++j) {
-                double dx = tx - sx[j], dy = ty - sy[j], dz = tz - sz[j];
-                double r2 = dx*dx + dy*dy + dz*dz;
-                double r = sqrt(r2);
-                double g = (r2 > 0.0) ? (exp(neg_kappa * r) / r) : 0.0;
-                acc += sq[j] * g;
-            }
-        }
-        out[ti] = scale * acc;
-    }
-}
-
-/* Gather + B_3 source-mode permute/sign for one List-1 offset (dx,dy,dz)
- * directly from (nb, nb, nb, m_src) into contiguous x_buf (n_pairs, m_src). */
-void fast_list1_gather_b3_src(
-    int32_t nb,
-    int32_t m_src,
-    int32_t sx0, int32_t sx1,
-    int32_t sy0, int32_t sy1,
-    int32_t sz0, int32_t sz1,
-    const double *restrict src_act,
-    const int32_t *restrict perm_gather,
-    const double *restrict refl_signs,
-    double *restrict x_buf
-) {
-    const int32_t nx = sx1 - sx0;
-    const int32_t ny = sy1 - sy0;
-    const int32_t nz = sz1 - sz0;
-    const int64_t n_pairs = (int64_t)nx * (int64_t)ny * (int64_t)nz;
-    const int64_t nb_l = (int64_t)nb;
-    const int64_t m_l = (int64_t)m_src;
-
-    #pragma omp parallel for schedule(static)
-    for (int64_t p = 0; p < n_pairs; ++p) {
-        int32_t iz_l = (int32_t)(p % nz);
-        int64_t rem = p / nz;
-        int32_t iy_l = (int32_t)(rem % ny);
-        int32_t ix_l = (int32_t)(rem / ny);
-        int64_t box_id = (
-            ((int64_t)(sx0 + ix_l) * nb_l) + (int64_t)(sy0 + iy_l)
-        ) * nb_l + (int64_t)(sz0 + iz_l);
-        const double *restrict s_row = src_act + box_id * m_l;
-        double *restrict d_row = x_buf + p * m_l;
-        if (refl_signs) {
-            #pragma omp simd
-            for (int32_t m = 0; m < m_src; ++m) {
-                d_row[m] = s_row[perm_gather[m]] * refl_signs[m];
-            }
-        } else {
-            #pragma omp simd
-            for (int32_t m = 0; m < m_src; ++m) {
-                d_row[m] = s_row[perm_gather[m]];
-            }
-        }
-    }
-}
-
-/* Scatter-add (with optional sign/perm) from contiguous y_buf (n_pairs, m_out)
- * directly into u_grid (nb, nb, nb, m_out) on target box slice. */
-void fast_list1_scatter_add_grid(
-    int32_t nb,
-    int32_t m_out,
-    int32_t tx0, int32_t tx1,
-    int32_t ty0, int32_t ty1,
-    int32_t tz0, int32_t tz1,
-    const double *restrict y_buf,
-    const int32_t *restrict col_perm,
-    const double *restrict col_signs,
-    double *restrict u_grid
-) {
-    const int32_t nx = tx1 - tx0;
-    const int32_t ny = ty1 - ty0;
-    const int32_t nz = tz1 - tz0;
-    const int64_t n_pairs = (int64_t)nx * (int64_t)ny * (int64_t)nz;
-    const int64_t nb_l = (int64_t)nb;
-    const int64_t m_l = (int64_t)m_out;
-
-    #pragma omp parallel for schedule(static)
-    for (int64_t p = 0; p < n_pairs; ++p) {
-        int32_t iz_l = (int32_t)(p % nz);
-        int64_t rem = p / nz;
-        int32_t iy_l = (int32_t)(rem % ny);
-        int32_t ix_l = (int32_t)(rem / ny);
-        int64_t box_id = (
-            ((int64_t)(tx0 + ix_l) * nb_l) + (int64_t)(ty0 + iy_l)
-        ) * nb_l + (int64_t)(tz0 + iz_l);
-        const double *restrict s_row = y_buf + p * m_l;
-        double *restrict d_row = u_grid + box_id * m_l;
-        if (col_perm && col_signs) {
-            #pragma omp simd
-            for (int32_t m = 0; m < m_out; ++m) {
-                d_row[m] += s_row[col_perm[m]] * col_signs[m];
-            }
-        } else if (col_perm) {
-            #pragma omp simd
-            for (int32_t m = 0; m < m_out; ++m) {
-                d_row[m] += s_row[col_perm[m]];
-            }
-        } else if (col_signs) {
-            #pragma omp simd
-            for (int32_t m = 0; m < m_out; ++m) {
-                d_row[m] += s_row[m] * col_signs[m];
-            }
-        } else {
-            #pragma omp simd
-            for (int32_t m = 0; m < m_out; ++m) {
-                d_row[m] += s_row[m];
-            }
-        }
-    }
-}
-
-/* Fused 8-parity octant butterfly decode: single write pass to out[n_boxes, n_q]. */
-void fast_list1_octant_decode(
-    int64_t n_boxes,
-    int32_t n_oct,
-    int32_t n_q,
-    const double *restrict oct_all,
-    const int32_t *restrict oct_node_idx,
-    const double *restrict oct_par_signs,
-    double *restrict out
-) {
-    const int64_t stride_p = n_boxes * (int64_t)n_oct;
-    const int64_t n_oct_l = (int64_t)n_oct;
-    const int64_t n_q_l = (int64_t)n_q;
-
-    #pragma omp parallel for schedule(static)
-    for (int64_t b = 0; b < n_boxes; ++b) {
-        const double *restrict p0 = oct_all + 0 * stride_p + b * n_oct_l;
-        const double *restrict p1 = oct_all + 1 * stride_p + b * n_oct_l;
-        const double *restrict p2 = oct_all + 2 * stride_p + b * n_oct_l;
-        const double *restrict p3 = oct_all + 3 * stride_p + b * n_oct_l;
-        const double *restrict p4 = oct_all + 4 * stride_p + b * n_oct_l;
-        const double *restrict p5 = oct_all + 5 * stride_p + b * n_oct_l;
-        const double *restrict p6 = oct_all + 6 * stride_p + b * n_oct_l;
-        const double *restrict p7 = oct_all + 7 * stride_p + b * n_oct_l;
-        double *restrict o_row = out + b * n_q_l;
-        #pragma omp simd
-        for (int32_t k = 0; k < n_q; ++k) {
-            const int32_t oi = oct_node_idx[k];
-            const double *restrict sg = oct_par_signs + (int64_t)k * 8;
-            o_row[k] = p0[oi] * sg[0] + p1[oi] * sg[1]
-                     + p2[oi] * sg[2] + p3[oi] * sg[3]
-                     + p4[oi] * sg[4] + p5[oi] * sg[5]
-                     + p6[oi] * sg[6] + p7[oi] * sg[7];
-        }
-    }
-}
-
-/* Reduced modified spherical Bessel f_n(z) = (2n+1)!! i_n(z) / z^n for n=0..p
- * via unconditionally stable Miller downward recurrence. */
-static inline void eval_reduced_bessel_i_scalar(
-    int32_t p,
-    double z,
-    double *restrict fn_out
-) {
-    const double z2 = z * z;
-    int32_t n_start = p + 28;
-    if (z > 0.0) {
-        int32_t nz = (int32_t)ceil(z + 4.5 * sqrt(z > 1.0 ? z : 1.0) + 28.0);
-        if (nz > n_start) n_start = nz;
-    }
-    double q_next = 0.0;
-    double q_curr = 1.0;
-    for (int32_t n = n_start; n >= 1; --n) {
-        if (n <= p) {
-            fn_out[n] = q_curr;
-        }
-        double coef = 1.0 / (double)((2 * n + 1) * (2 * n + 3));
-        double q_prev = q_curr + (coef * z2) * q_next;
-        q_next = q_curr;
-        q_curr = q_prev;
-        if ((n & 31) == 0 && q_curr > 1.0e100) {
-            double sc = 1.0 / q_curr;
-            q_curr *= sc;
-            q_next *= sc;
-            for (int32_t k = n; k <= p; ++k) {
-                fn_out[k] *= sc;
-            }
-        }
-    }
-    fn_out[0] = q_curr;
-    double f0;
-    if (z < 1.0e-3) {
-        f0 = 1.0 + z2 * (1.0 / 6.0 + z2 * (1.0 / 120.0 + z2 / 5040.0));
-    } else {
-        f0 = sinh(z) / z;
-    }
-    double scale = f0 / fn_out[0];
-    for (int32_t n = 0; n <= p; ++n) {
-        fn_out[n] *= scale;
-    }
-}
-
-/* Compiled C99 + OpenMP O(p^2) Schmidt solid-harmonic P2M directly on SoA arrays
- * (Laplace when kappa == 0.0, Yukawa when kappa > 0.0). Zero chunk packing!
- * Returns 0 on success, -1 on host memory allocation failure. */
-int32_t fast_p2m_schmidt_3d(
-    int32_t n_leaves,
-    int32_t order,
-    double inv_b,
-    double kappa,
-    const int32_t *restrict leaf_starts,
-    const double *restrict cx,
-    const double *restrict cy,
-    const double *restrict cz,
-    const double *restrict x,
-    const double *restrict y,
-    const double *restrict z,
-    const double *restrict q,
-    const double *restrict a_nm,
-    const double *restrict b_nm,
-    const double *restrict sec_c,
-    const double *restrict sub_c,
-    double *restrict mp_out
-) {
-    const int32_t p = order;
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const double sqrt2 = 1.41421356237309504880;
-    const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
-    int32_t oom = 0;
-
-    #pragma omp parallel for schedule(dynamic, 4) reduction(|:oom)
-    for (int32_t b = 0; b < n_leaves; ++b) {
-        double *restrict mp = mp_out + (int64_t)b * (int64_t)n_sh;
-        for (int32_t mu = 0; mu < n_sh; ++mu) mp[mu] = 0.0;
-
-        const int32_t s = leaf_starts[b];
-        const int32_t e = leaf_starts[b + 1];
-        const double cbx = cx[b], cby = cy[b], cbz = cz[b];
-        double fn_buf[64];
-        double *fn = (p + 1 <= 64)
-            ? fn_buf
-            : (double *)malloc((size_t)(p + 1) * sizeof(double));
-        if (!fn) {
-            oom = 1;
-            continue;
-        }
-
-        for (int32_t i = s; i < e; ++i) {
-            const double dx = x[i] - cbx;
-            const double dy = y[i] - cby;
-            const double dz = z[i] - cbz;
-            const double xh = dx * inv_b;
-            const double yh = dy * inv_b;
-            const double zh = dz * inv_b;
-            const double r2 = xh * xh + yh * yh + zh * zh;
-            const double qi = q[i];
-
-            if (is_yukawa) {
-                double r_phys = sqrt(dx * dx + dy * dy + dz * dz);
-                eval_reduced_bessel_i_scalar(p, kappa * r_phys, fn);
-            }
-
-            double cm = 1.0, sm = 0.0;
-            for (int32_t m = 0; m <= p; ++m) {
-                if (m > 0) {
-                    double sc = sec_c[m];
-                    double nc = sc * (xh * cm - yh * sm);
-                    double ns = sc * (yh * cm + xh * sm);
-                    cm = nc;
-                    sm = ns;
-                }
-                double c2 = cm, s2 = sm;
-                double w_m = (m == 0) ? qi : (qi * sqrt2);
-                double wm_f = is_yukawa ? (w_m * fn[m]) : w_m;
-                if (m == 0) {
-                    mp[0] += wm_f * c2;
-                } else {
-                    int32_t base = m * m + 2 * m - 1;
-                    mp[base]     += wm_f * c2;
-                    mp[base + 1] += wm_f * s2;
-                }
-
-                if (m + 1 <= p) {
-                    double sbz = sub_c[m] * zh;
-                    double c1 = sbz * c2;
-                    double s1 = sbz * s2;
-                    double wm1 = is_yukawa ? (w_m * fn[m + 1]) : w_m;
-                    int32_t n1 = m + 1;
-                    if (m == 0) {
-                        mp[n1 * n1] += wm1 * c1;
-                    } else {
-                        int32_t base = n1 * n1 + 2 * m - 1;
-                        mp[base]     += wm1 * c1;
-                        mp[base + 1] += wm1 * s1;
-                    }
-
-                    for (int32_t n = m + 2; n <= p; ++n) {
-                        int32_t idx_p = n * (n + 1) + m;
-                        double an_z = a_nm[idx_p] * zh;
-                        double bn_r2 = b_nm[idx_p] * r2;
-                        double c0 = an_z * c1 - bn_r2 * c2;
-                        double wmn = is_yukawa ? (w_m * fn[n]) : w_m;
-                        if (m == 0) {
-                            mp[n * n] += wmn * c0;
-                        } else {
-                            double s0 = an_z * s1 - bn_r2 * s2;
-                            int32_t base = n * n + 2 * m - 1;
-                            mp[base]     += wmn * c0;
-                            mp[base + 1] += wmn * s0;
-                            s2 = s1;
-                            s1 = s0;
-                        }
-                        c2 = c1;
-                        c1 = c0;
-                    }
-                }
-            }
-        }
-        if (fn != fn_buf) free(fn);
-    }
-    return oom ? -1 : 0;
-}
-
-/* Compiled C99 + OpenMP O(p^2) Schmidt solid-harmonic L2P directly on SoA arrays.
- * Returns 0 on success, -1 on host memory allocation failure. */
-int32_t fast_l2p_schmidt_3d(
-    int32_t n_leaves,
-    int32_t order,
-    double inv_b,
-    double kappa,
-    const int32_t *restrict leaf_starts,
-    const double *restrict cx,
-    const double *restrict cy,
-    const double *restrict cz,
-    const double *restrict x,
-    const double *restrict y,
-    const double *restrict z,
-    const double *restrict loc_in,
-    const double *restrict a_nm,
-    const double *restrict b_nm,
-    const double *restrict sec_c,
-    const double *restrict sub_c,
-    double *restrict u_out
-) {
-    const int32_t p = order;
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const double sqrt2 = 1.41421356237309504880;
-    const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
-    int32_t oom = 0;
-
-    #pragma omp parallel for schedule(dynamic, 4) reduction(|:oom)
-    for (int32_t b = 0; b < n_leaves; ++b) {
-        const double *restrict loc_raw = loc_in + (int64_t)b * (int64_t)n_sh;
-        double loc_buf[1600];
-        double *loc = (n_sh <= 1600)
-            ? loc_buf
-            : (double *)malloc((size_t)n_sh * sizeof(double));
-        if (!loc) {
-            oom = 1;
-            continue;
-        }
-        /* Pre-fold Schmidt sqrt(2) weight once per box! */
-        for (int32_t n = 0; n <= p; ++n) {
-            int32_t base = n * n;
-            loc[base] = loc_raw[base];
-            for (int32_t k = 1; k <= 2 * n; ++k) {
-                loc[base + k] = loc_raw[base + k] * sqrt2;
-            }
-        }
-
-        const int32_t s = leaf_starts[b];
-        const int32_t e = leaf_starts[b + 1];
-        const double cbx = cx[b], cby = cy[b], cbz = cz[b];
-        double fn_buf[64];
-        double *fn = (p + 1 <= 64)
-            ? fn_buf
-            : (double *)malloc((size_t)(p + 1) * sizeof(double));
-        if (!fn) {
-            if (loc != loc_buf) free(loc);
-            oom = 1;
-            continue;
-        }
-
-        for (int32_t i = s; i < e; ++i) {
-            const double dx = x[i] - cbx;
-            const double dy = y[i] - cby;
-            const double dz = z[i] - cbz;
-            const double xh = dx * inv_b;
-            const double yh = dy * inv_b;
-            const double zh = dz * inv_b;
-            const double r2 = xh * xh + yh * yh + zh * zh;
-
-            if (is_yukawa) {
-                double r_phys = sqrt(dx * dx + dy * dy + dz * dz);
-                eval_reduced_bessel_i_scalar(p, kappa * r_phys, fn);
-            }
-
-            double acc = 0.0;
-            double cm = 1.0, sm = 0.0;
-            for (int32_t m = 0; m <= p; ++m) {
-                if (m > 0) {
-                    double sc = sec_c[m];
-                    double nc = sc * (xh * cm - yh * sm);
-                    double ns = sc * (yh * cm + xh * sm);
-                    cm = nc;
-                    sm = ns;
-                }
-                double c2 = cm, s2 = sm;
-                double fm = is_yukawa ? fn[m] : 1.0;
-                if (m == 0) {
-                    acc += fm * loc[0] * c2;
-                } else {
-                    int32_t base = m * m + 2 * m - 1;
-                    acc += fm * (loc[base] * c2 + loc[base + 1] * s2);
-                }
-
-                if (m + 1 <= p) {
-                    double sbz = sub_c[m] * zh;
-                    double c1 = sbz * c2;
-                    double s1 = sbz * s2;
-                    double fm1 = is_yukawa ? fn[m + 1] : 1.0;
-                    int32_t n1 = m + 1;
-                    if (m == 0) {
-                        acc += fm1 * loc[n1 * n1] * c1;
-                    } else {
-                        int32_t base = n1 * n1 + 2 * m - 1;
-                        acc += fm1 * (loc[base] * c1 + loc[base + 1] * s1);
-                    }
-
-                    for (int32_t n = m + 2; n <= p; ++n) {
-                        int32_t idx_p = n * (n + 1) + m;
-                        double an_z = a_nm[idx_p] * zh;
-                        double bn_r2 = b_nm[idx_p] * r2;
-                        double c0 = an_z * c1 - bn_r2 * c2;
-                        double fmn = is_yukawa ? fn[n] : 1.0;
-                        if (m == 0) {
-                            acc += fmn * loc[n * n] * c0;
-                        } else {
-                            double s0 = an_z * s1 - bn_r2 * s2;
-                            int32_t base = n * n + 2 * m - 1;
-                            acc += fmn * (loc[base] * c0 + loc[base + 1] * s0);
-                            s2 = s1;
-                            s1 = s0;
-                        }
-                        c2 = c1;
-                        c1 = c0;
-                    }
-                }
-            }
-            u_out[i] = acc;
-        }
-        if (fn != fn_buf) free(fn);
-        if (loc != loc_buf) free(loc);
-    }
-    return oom ? -1 : 0;
-}
-"""
-
-_LIB_LOCK = threading.Lock()
-_COMPILED_LIB_HOLDER: list[ctypes.CDLL | None] = [None]
-
-
-def _cpu_isa_cache_tag() -> str:
-    """Return a neutral CPU ISA fingerprint for ``-march=native`` cache keys."""
-    arch = platform.machine() or "unknown"
-    isa_tokens: list[str] = []
-    try:
-        with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                lower = line.lower()
-                if lower.startswith(("flags", "features")):
-                    _, _, rhs = line.partition(":")
-                    isa_tokens = sorted(set(rhs.strip().split()))
-                    break
-    except OSError:
-        isa_tokens = []
-    if not isa_tokens:
-        proc = platform.processor().strip()
-        if proc:
-            isa_tokens = [proc]
-    return f"{arch}:{' '.join(isa_tokens)}"
-
-
-def _get_fast_native_clib() -> ctypes.CDLL:
-    """Compile (or load cached) C99 + OpenMP/AVX2 shared library."""
-    cached = _COMPILED_LIB_HOLDER[0]
-    if cached is not None:
-        return cached
-    with _LIB_LOCK:
-        cached = _COMPILED_LIB_HOLDER[0]
-        if cached is not None:
-            return cached
-        caps = probe_c_compiler()
-        if caps is None:
-            raise NativeCUnavailableError(
-                "No C99 compiler found for FastNativePointFMM / FastNativeVolumeFMM"
-            )
-        flags: list[str] = [
-            "-O3",
-            "-std=c99",
-            "-fPIC",
-            "-shared",
-            "-fno-math-errno",
-            "-fno-trapping-math",
-        ]
-        if caps.supports_march_native:
-            flags.append("-march=native")
-        if caps.supports_fp_contract:
-            flags.append("-ffp-contract=fast")
-        if caps.supports_openmp:
-            flags.append("-fopenmp")
-
-        arch_tag = _cpu_isa_cache_tag() if caps.supports_march_native else "generic"
-        key_src = (
-            f"{caps.compiler}|{caps.version_tag}|{arch_tag}|"
-            f"{' '.join(flags)}|{_C_SOURCE}"
+def _pack_points_into_tiles(
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    q: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Pack 1D coordinate arrays (and optional charges) into fixed-width tiles."""
+    from volumential.fmm._fast_native_kernels import P2P_TILE_WIDTH
+
+    n = int(x.size)
+    bw = P2P_TILE_WIDTH
+    nt = (n + bw - 1) // bw
+    coords = np.zeros((3, nt, bw), dtype=np.float64)
+    coords[0].ravel()[:n] = x
+    coords[1].ravel()[:n] = y
+    coords[2].ravel()[:n] = z
+    if q is None:
+        return coords, None
+    qt = np.zeros((nt, bw), dtype=np.float64)
+    qt.ravel()[:n] = q
+    return coords, qt
+
+
+def _run_direct_eval_loopty(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sz: np.ndarray,
+    sq: np.ndarray,
+    tx: np.ndarray,
+    ty: np.ndarray,
+    tz: np.ndarray,
+    *,
+    is_yukawa: bool,
+    kappa: float,
+    scale: float,
+) -> np.ndarray:
+    """Evaluate exact 3D Laplace/Yukawa direct sum via tiled Loopty kernel."""
+    from volumential.fmm._fast_native_kernels import (
+        P2P_TILE_WIDTH,
+        native_c_fast_native_kernel,
+        select_yukawa_squaring_steps,
+    )
+
+    n_src = int(sx.size)
+    n_tgt = int(tx.size)
+    if n_tgt == 0:
+        return np.empty(0, dtype=np.float64)
+    if n_src == 0:
+        return np.zeros(n_tgt, dtype=np.float64)
+
+    s_coords, sq_t = _pack_points_into_tiles(sx, sy, sz, sq)
+    assert sq_t is not None
+    t_coords, _ = _pack_points_into_tiles(tx, ty, tz)
+    n_tt = int(t_coords.shape[1])
+    out_t = np.empty((n_tt, P2P_TILE_WIDTH), dtype=np.float64)
+
+    if is_yukawa:
+        dx_s = max(float(sx.max()), float(tx.max())) - min(
+            float(sx.min()), float(tx.min())
         )
-        digest = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:20]
-        cache_root = native_c_cache_dir() / "fast_native_fmm"
-        cache_root.mkdir(parents=True, exist_ok=True)
-        so_path = cache_root / f"libfast_native_fmm_{digest}.so"
+        dy_s = max(float(sy.max()), float(ty.max())) - min(
+            float(sy.min()), float(ty.min())
+        )
+        dz_s = max(float(sz.max()), float(tz.max())) - min(
+            float(sz.min()), float(tz.min())
+        )
+        max_r = math.sqrt(dx_s * dx_s + dy_s * dy_s + dz_s * dz_s)
+        n_sq = select_yukawa_squaring_steps(kappa * max_r)
+        neg_k_scaled = -kappa / float(1 << n_sq) if n_sq > 0 else -kappa
+    else:
+        n_sq = 0
+        neg_k_scaled = 0.0
 
-        if not so_path.exists():
-            fd, tmp_c = tempfile.mkstemp(
-                prefix="fast_native_fmm_", suffix=".c", dir=str(cache_root)
-            )
-            tmp_so = f"{so_path}.{os.getpid()}.tmp.so"
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(_C_SOURCE)
-                cmd = [caps.compiler, *flags, tmp_c, "-o", tmp_so, "-lm"]
-                proc = subprocess.run(
-                    cmd,
-                    check=False,
-                    capture_output=True,
-                    text=True,
+    knl = native_c_fast_native_kernel(
+        "direct_eval", "<f8", ndim=3, is_yukawa=is_yukawa, n_sq=n_sq
+    )
+    knl(
+        s_coords=s_coords,
+        sq=sq_t,
+        t_coords=t_coords,
+        neg_kappa_scaled=float(neg_k_scaled),
+        scale=float(scale),
+        out=out_t,
+    )
+    return np.ascontiguousarray(out_t.ravel()[:n_tgt], dtype=np.float64)
+
+
+def _run_octree_bin_and_reorder_loopty(
+    x_in: np.ndarray,
+    y_in: np.ndarray,
+    z_in: np.ndarray,
+    ox: float,
+    oy: float,
+    oz: float,
+    inv_h: float,
+    nb: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Bin particles into uniform grid cells and gather SoA arrays via Loopty."""
+    from volumential.fmm._fast_native_kernels import native_c_fast_native_kernel
+
+    n = int(x_in.size)
+    n_cells = nb * nb * nb
+    coords_in = np.ascontiguousarray(np.vstack((x_in, y_in, z_in)), dtype=np.float64)
+    origin = np.array([ox, oy, oz], dtype=np.float64)
+    cell_of_pt = np.empty(n, dtype=np.int32)
+
+    knl_bin = native_c_fast_native_kernel("grid_bin", "<f8", ndim=3)
+    knl_bin(
+        coords=coords_in,
+        origin=origin,
+        inv_h=float(inv_h),
+        nb=np.int32(nb),
+        nb_m1_f=float(nb - 1),
+        cell_of_pt=cell_of_pt,
+    )
+
+    counts = np.bincount(cell_of_pt, minlength=n_cells).astype(np.int32, copy=False)
+    cell_starts = np.empty(n_cells + 1, dtype=np.int32)
+    cell_starts[0] = 0
+    np.cumsum(counts, dtype=np.int32, out=cell_starts[1:])
+
+    perm = np.ascontiguousarray(
+        np.argsort(cell_of_pt, kind="stable"), dtype=np.int32
+    )
+    inv_perm = np.empty(n, dtype=np.int32)
+    inv_perm[perm] = np.arange(n, dtype=np.int32)
+
+    coords_out = np.empty((3, n), dtype=np.float64)
+    knl_gather = native_c_fast_native_kernel("gather_coords", "<f8")
+    knl_gather(coords_in=coords_in, perm=perm, coords_out=coords_out)
+    x_soa = np.ascontiguousarray(coords_out[0], dtype=np.float64)
+    y_soa = np.ascontiguousarray(coords_out[1], dtype=np.float64)
+    z_soa = np.ascontiguousarray(coords_out[2], dtype=np.float64)
+    return cell_of_pt, cell_starts, perm, inv_perm, x_soa, y_soa, z_soa
+
+
+def _build_leaf_p2p_tiles(
+    n_points: int,
+    n_leaves: int,
+    nb: int,
+    leaf_starts: np.ndarray,
+    cell_to_leaf: np.ndarray,
+    leaf_ix: np.ndarray,
+    leaf_iy: np.ndarray,
+    leaf_iz: np.ndarray,
+    x_soa: np.ndarray,
+    y_soa: np.ndarray,
+    z_soa: np.ndarray,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[tuple[np.ndarray, np.ndarray], ...],
+    np.ndarray,
+    np.ndarray,
+]:
+    """Pack leaves into P2P tiles, self-CSR, and bijective Newton pair batches."""
+    from volumential.fmm._fast_native_kernels import P2P_TILE_WIDTH
+
+    bw = P2P_TILE_WIDTH
+    counts = np.diff(leaf_starts)
+    tiles_per_leaf = (counts + bw - 1) // bw
+    box_tile_start = np.empty(n_leaves + 1, dtype=np.int32)
+    box_tile_start[0] = 0
+    np.cumsum(tiles_per_leaf, dtype=np.int32, out=box_tile_start[1:])
+    nt = int(box_tile_start[-1])
+
+    tile_coords = np.zeros((3, nt, bw), dtype=np.float64)
+    slot_idx = np.empty(n_points, dtype=np.int64)
+    for a in range(n_leaves):
+        s = int(leaf_starts[a])
+        e = int(leaf_starts[a + 1])
+        t0 = int(box_tile_start[a])
+        cnt = e - s
+        base_slot = t0 * bw
+        slot_idx[s:e] = np.arange(base_slot, base_slot + cnt, dtype=np.int64)
+        tile_coords[0].ravel()[base_slot : base_slot + cnt] = x_soa[s:e]
+        tile_coords[1].ravel()[base_slot : base_slot + cnt] = y_soa[s:e]
+        tile_coords[2].ravel()[base_slot : base_slot + cnt] = z_soa[s:e]
+    tile_coords.setflags(write=False)
+
+    self_starts = np.arange(nt + 1, dtype=np.int64)
+    self_nbrs = np.arange(nt, dtype=np.int32)
+    self_starts.setflags(write=False)
+    self_nbrs.setflags(write=False)
+
+    max_k = int(tiles_per_leaf.max()) if n_leaves > 0 else 0
+    pair_batches_list: list[tuple[np.ndarray, np.ndarray]] = []
+
+    # 1. Same-box distinct off-diagonal tile pairs (ka < kb)
+    for ka in range(max_k):
+        for kb in range(ka + 1, max_k):
+            mask = tiles_per_leaf > kb
+            if np.any(mask):
+                ta = np.ascontiguousarray(
+                    box_tile_start[:-1][mask] + ka, dtype=np.int32
                 )
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        f"Failed to compile fast_native_fmm C library "
-                        f"({' '.join(cmd)}):\n{proc.stderr}"
+                tb = np.ascontiguousarray(
+                    box_tile_start[:-1][mask] + kb, dtype=np.int32
+                )
+                ta.setflags(write=False)
+                tb.setflags(write=False)
+                pair_batches_list.append((ta, tb))
+
+    # 2. 13 lexicographically positive neighbor directions (bijective shifts)
+    pos_dirs = (
+        (0, 0, 1),
+        (0, 1, -1),
+        (0, 1, 0),
+        (0, 1, 1),
+        (1, -1, -1),
+        (1, -1, 0),
+        (1, -1, 1),
+        (1, 0, -1),
+        (1, 0, 0),
+        (1, 0, 1),
+        (1, 1, -1),
+        (1, 1, 0),
+        (1, 1, 1),
+    )
+    for dx, dy, dz in pos_dirs:
+        jx = leaf_ix + dx
+        jy = leaf_iy + dy
+        jz = leaf_iz + dz
+        in_b = (
+            (jx >= 0)
+            & (jx < nb)
+            & (jy >= 0)
+            & (jy < nb)
+            & (jz >= 0)
+            & (jz < nb)
+        )
+        if not np.any(in_b):
+            continue
+        idx_a = np.nonzero(in_b)[0]
+        flat_b = (jx[idx_a] * nb + jy[idx_a]) * nb + jz[idx_a]
+        idx_b = cell_to_leaf[flat_b]
+        valid = idx_b >= 0
+        if not np.any(valid):
+            continue
+        va = idx_a[valid]
+        vb = idx_b[valid]
+        ka_cnt = tiles_per_leaf[va]
+        kb_cnt = tiles_per_leaf[vb]
+        ka_lim = int(ka_cnt.max())
+        kb_lim = int(kb_cnt.max())
+        for ka in range(ka_lim):
+            ma = ka_cnt > ka
+            for kb in range(kb_lim):
+                m = ma & (kb_cnt > kb)
+                if np.any(m):
+                    ta = np.ascontiguousarray(
+                        box_tile_start[va[m]] + ka, dtype=np.int32
                     )
-                os.replace(tmp_so, so_path)
-            finally:
-                for p in (tmp_c, tmp_so):
-                    if os.path.exists(p):
-                        with contextlib.suppress(OSError):
-                            os.unlink(p)
+                    tb = np.ascontiguousarray(
+                        box_tile_start[vb[m]] + kb, dtype=np.int32
+                    )
+                    ta.setflags(write=False)
+                    tb.setflags(write=False)
+                    pair_batches_list.append((ta, tb))
 
-        lib = ctypes.CDLL(str(so_path))
-        c_dp = ctypes.POINTER(ctypes.c_double)
-        c_i32p = ctypes.POINTER(ctypes.c_int32)
-        c_i64p = ctypes.POINTER(ctypes.c_int64)
+    # Greedily merge smaller compatible batches so every batch has large
+    # distinct ta_ids and tb_ids (cuts 200--650 tiny OpenMP launches -> ~40--75).
+    pair_batches_list.sort(key=lambda pair: -int(pair[0].size))
+    merged_batches: list[
+        tuple[list[np.ndarray], list[np.ndarray], np.ndarray, np.ndarray]
+    ] = []
+    for ta, tb in pair_batches_list:
+        placed = False
+        for m_ta, m_tb, used_a, used_b in merged_batches:
+            if not np.any(used_a[ta]) and not np.any(used_b[tb]):
+                m_ta.append(ta)
+                m_tb.append(tb)
+                used_a[ta] = True
+                used_b[tb] = True
+                placed = True
+                break
+        if not placed:
+            ua = np.zeros(nt, dtype=np.bool_)
+            ub = np.zeros(nt, dtype=np.bool_)
+            ua[ta] = True
+            ub[tb] = True
+            merged_batches.append(([ta], [tb], ua, ub))
 
-        lib.fast_octree_bin_and_reorder.argtypes = [
-            ctypes.c_int64,
-            c_dp,
-            c_dp,
-            c_dp,
-            ctypes.c_double,
-            ctypes.c_double,
-            ctypes.c_double,
-            ctypes.c_double,
-            ctypes.c_int32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.fast_octree_bin_and_reorder.restype = ctypes.c_int32
+    final_batches: list[tuple[np.ndarray, np.ndarray]] = []
+    for m_ta, m_tb, _, _ in merged_batches:
+        ta_c = (
+            m_ta[0]
+            if len(m_ta) == 1
+            else np.ascontiguousarray(np.concatenate(m_ta), dtype=np.int32)
+        )
+        tb_c = (
+            m_tb[0]
+            if len(m_tb) == 1
+            else np.ascontiguousarray(np.concatenate(m_tb), dtype=np.int32)
+        )
+        ta_c.setflags(write=False)
+        tb_c.setflags(write=False)
+        final_batches.append((ta_c, tb_c))
 
-        lib.fast_p2p_list1_laplace.argtypes = [
-            ctypes.c_int64,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            ctypes.c_double,
-            c_dp,
-        ]
-        lib.fast_p2p_list1_laplace.restype = None
+    # Also build full single-launch colleague CSR for high-thread-count OpenMP
+    # (1 barrier instead of len(final_batches) barriers).
+    nbr_adj: list[list[int]] = [[t] for t in range(nt)]
+    for ta_c, tb_c in final_batches:
+        for a_t, b_t in zip(ta_c.tolist(), tb_c.tolist(), strict=True):
+            nbr_adj[a_t].append(b_t)
+            nbr_adj[b_t].append(a_t)
+    full_starts = np.empty(nt + 1, dtype=np.int64)
+    full_starts[0] = 0
+    full_flat: list[int] = []
+    for idx_t, lst in enumerate(nbr_adj):
+        full_flat.extend(lst)
+        full_starts[idx_t + 1] = len(full_flat)
+    full_nbrs = np.asarray(full_flat, dtype=np.int32)
+    full_starts.setflags(write=False)
+    full_nbrs.setflags(write=False)
 
-        lib.fast_p2p_list1_yukawa.argtypes = [
-            ctypes.c_int64,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            ctypes.c_double,
-            ctypes.c_double,
-            c_dp,
-        ]
-        lib.fast_p2p_list1_yukawa.restype = None
-
-        lib.fast_direct_eval_3d.argtypes = [
-            ctypes.c_int64,
-            ctypes.c_int64,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_i64p,
-            ctypes.c_int32,
-            ctypes.c_double,
-            ctypes.c_double,
-            c_dp,
-        ]
-        lib.fast_direct_eval_3d.restype = None
-
-        lib.fast_list1_gather_b3_src.argtypes = [
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_dp,
-        ]
-        lib.fast_list1_gather_b3_src.restype = None
-
-        lib.fast_list1_scatter_add_grid.argtypes = [
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_dp,
-        ]
-        lib.fast_list1_scatter_add_grid.restype = None
-
-        lib.fast_list1_octant_decode.argtypes = [
-            ctypes.c_int64,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            c_dp,
-            c_i32p,
-            c_dp,
-            c_dp,
-        ]
-        lib.fast_list1_octant_decode.restype = None
-
-        lib.fast_p2m_schmidt_3d.argtypes = [
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_double,
-            ctypes.c_double,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.fast_p2m_schmidt_3d.restype = ctypes.c_int32
-
-        lib.fast_l2p_schmidt_3d.argtypes = [
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_double,
-            ctypes.c_double,
-            c_i32p,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-            c_dp,
-        ]
-        lib.fast_l2p_schmidt_3d.restype = ctypes.c_int32
-
-        _COMPILED_LIB_HOLDER[0] = lib
-        return lib
+    return (
+        tile_coords,
+        slot_idx,
+        self_starts,
+        self_nbrs,
+        tuple(final_batches),
+        full_starts,
+        full_nbrs,
+    )
 
 
-def _dp(arr: np.ndarray) -> Any:
-    """Return ``ctypes.POINTER(ctypes.c_double)`` for contiguous float64 *arr*."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+def _run_p2p_list1_loopty(
+    tile_coords: np.ndarray,
+    slot_idx: np.ndarray,
+    self_starts: np.ndarray,
+    self_nbrs: np.ndarray,
+    pair_batches: tuple[tuple[np.ndarray, np.ndarray], ...],
+    full_starts: np.ndarray,
+    full_nbrs: np.ndarray,
+    q_soa: np.ndarray,
+    *,
+    kernel: FastKernelKind,
+    kappa: float,
+    n_sq: int,
+    scale: float,
+    ws_owner: Any = None,
+) -> np.ndarray:
+    """Evaluate List-1 P2P via Newton's-3rd-law or single-launch Loopty kernels."""
+    import os
+    import threading
+
+    from loopty import Rows
+
+    from volumential.fmm._fast_native_kernels import (
+        P2P_TILE_WIDTH,
+        native_c_fast_native_kernel,
+    )
+
+    nt = int(tile_coords.shape[1])
+    if nt == 0:
+        return np.zeros(int(q_soa.size), dtype=np.float64)
+
+    omp_env = os.environ.get("OMP_NUM_THREADS", "").strip()
+    try:
+        omp_threads = int(omp_env) if omp_env else 0
+    except ValueError:
+        omp_threads = 0
+    # Newton's 3rd law cuts FLOPs 2x when single-threaded or <= 4 threads /
+    # few batches; single-launch CSR avoids OpenMP barrier storms at 8+ threads.
+    use_newton = (
+        len(pair_batches) <= 16 or (0 < omp_threads <= 4)
+    )
+
+    ws_local = (
+        getattr(ws_owner, "_p2p_ws_local", None)
+        if ws_owner is not None
+        else None
+    )
+    if ws_owner is not None and ws_local is None:
+        ws_local = threading.local()
+        ws_owner._p2p_ws_local = ws_local
+
+    plan_attr = "plan_newton" if use_newton else "plan_single"
+    plan = getattr(ws_local, plan_attr, None) if ws_local is not None else None
+    if not use_newton:
+        if plan is None:
+            q_t = np.zeros((nt, P2P_TILE_WIDTH), dtype=np.float64)
+            u_t = np.empty((nt, P2P_TILE_WIDTH), dtype=np.float64)
+            full_rows = Rows(full_nbrs, offsets=full_starts)
+            if kernel == "laplace":
+                k_all = native_c_fast_native_kernel(
+                    "p2p_laplace", "<f8", ndim=3, parallel=True
+                )
+                b_all = k_all.bind(
+                    coords=tile_coords,
+                    q=q_t,
+                    nbr_tile=full_rows,
+                    scale=float(scale),
+                    u=u_t,
+                )
+            elif n_sq > 0:
+                neg_ks = float(-kappa / float(1 << n_sq))
+                k_all = native_c_fast_native_kernel(
+                    "p2p_yukawa_ss", "<f8", ndim=3, n_sq=n_sq, parallel=True
+                )
+                b_all = k_all.bind(
+                    coords=tile_coords,
+                    q=q_t,
+                    nbr_tile=full_rows,
+                    neg_kappa_scaled=neg_ks,
+                    scale=float(scale),
+                    u=u_t,
+                )
+            else:
+                k_all = native_c_fast_native_kernel(
+                    "p2p_yukawa_exact", "<f8", ndim=3, parallel=True
+                )
+                b_all = k_all.bind(
+                    coords=tile_coords,
+                    q=q_t,
+                    nbr_tile=full_rows,
+                    neg_kappa=float(-kappa),
+                    scale=float(scale),
+                    u=u_t,
+                )
+            plan = (q_t, u_t, b_all)
+            if ws_local is not None:
+                setattr(ws_local, plan_attr, plan)
+        q_t, u_t, b_all = plan
+        q_t.fill(0.0)
+        q_t.ravel()[slot_idx] = q_soa
+        b_all()
+        return np.ascontiguousarray(u_t.ravel()[slot_idx], dtype=np.float64)
+
+    if plan is None:
+        q_t = np.zeros((nt, P2P_TILE_WIDTH), dtype=np.float64)
+        u_a = np.empty((nt, P2P_TILE_WIDTH), dtype=np.float64)
+        u_b = np.empty((nt, P2P_TILE_WIDTH), dtype=np.float64)
+        self_rows = Rows(self_nbrs, offsets=self_starts)
+        par_newton = omp_threads != 1
+
+        if kernel == "laplace":
+            k_self = native_c_fast_native_kernel(
+                "p2p_laplace", "<f8", ndim=3, parallel=par_newton
+            )
+            b_self = k_self.bind(
+                coords=tile_coords,
+                q=q_t,
+                nbr_tile=self_rows,
+                scale=1.0,
+                u=u_a,
+            )
+            k_pair_par = native_c_fast_native_kernel(
+                "p2p_newton_laplace", "<f8", ndim=3, parallel=par_newton
+            )
+            k_pair_serial = native_c_fast_native_kernel(
+                "p2p_newton_laplace", "<f8", ndim=3, parallel=False
+            )
+            b_pairs = tuple(
+                (k_pair_par if int(ta.size) >= 64 else k_pair_serial).bind(
+                    coords=tile_coords,
+                    q=q_t,
+                    ta_ids=ta,
+                    tb_ids=tb,
+                    u_a=u_a,
+                    u_b=u_b,
+                )
+                for ta, tb in pair_batches
+            )
+        elif n_sq > 0:
+            neg_ks = float(-kappa / float(1 << n_sq))
+            k_self = native_c_fast_native_kernel(
+                "p2p_yukawa_ss", "<f8", ndim=3, n_sq=n_sq, parallel=par_newton
+            )
+            b_self = k_self.bind(
+                coords=tile_coords,
+                q=q_t,
+                nbr_tile=self_rows,
+                neg_kappa_scaled=neg_ks,
+                scale=1.0,
+                u=u_a,
+            )
+            k_pair_par = native_c_fast_native_kernel(
+                "p2p_newton_yukawa_ss",
+                "<f8",
+                ndim=3,
+                n_sq=n_sq,
+                parallel=par_newton,
+            )
+            k_pair_serial = native_c_fast_native_kernel(
+                "p2p_newton_yukawa_ss", "<f8", ndim=3, n_sq=n_sq, parallel=False
+            )
+            b_pairs = tuple(
+                (k_pair_par if int(ta.size) >= 64 else k_pair_serial).bind(
+                    coords=tile_coords,
+                    q=q_t,
+                    ta_ids=ta,
+                    tb_ids=tb,
+                    neg_kappa_scaled=neg_ks,
+                    u_a=u_a,
+                    u_b=u_b,
+                )
+                for ta, tb in pair_batches
+            )
+        else:
+            k_self = native_c_fast_native_kernel(
+                "p2p_yukawa_exact", "<f8", ndim=3, parallel=par_newton
+            )
+            b_self = k_self.bind(
+                coords=tile_coords,
+                q=q_t,
+                nbr_tile=self_rows,
+                neg_kappa=float(-kappa),
+                scale=1.0,
+                u=u_a,
+            )
+            k_pair_par = native_c_fast_native_kernel(
+                "p2p_newton_yukawa_exact", "<f8", ndim=3, parallel=par_newton
+            )
+            k_pair_serial = native_c_fast_native_kernel(
+                "p2p_newton_yukawa_exact", "<f8", ndim=3, parallel=False
+            )
+            b_pairs = tuple(
+                (k_pair_par if int(ta.size) >= 64 else k_pair_serial).bind(
+                    coords=tile_coords,
+                    q=q_t,
+                    ta_ids=ta,
+                    tb_ids=tb,
+                    neg_kappa=float(-kappa),
+                    u_a=u_a,
+                    u_b=u_b,
+                )
+                for ta, tb in pair_batches
+            )
+        plan = (q_t, u_a, u_b, b_self, b_pairs)
+        if ws_local is not None:
+            setattr(ws_local, plan_attr, plan)
+
+    q_t, u_a, u_b, b_self, b_pairs = plan
+    q_t.fill(0.0)
+    q_t.ravel()[slot_idx] = q_soa
+    u_b.fill(0.0)
+    b_self()
+    for b_fn in b_pairs:
+        b_fn()
+    u_a += u_b
+    if scale != 1.0:
+        u_a *= scale
+    return np.ascontiguousarray(u_a.ravel()[slot_idx], dtype=np.float64)
 
 
-def _i32p(arr: np.ndarray) -> Any:
-    """Return ``ctypes.POINTER(ctypes.c_int32)`` for contiguous int32 *arr*."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+def _run_p2m_schmidt_loopty(
+    *,
+    is_yukawa: bool,
+    inv_b: float,
+    kappa: float,
+    leaf_starts: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    x_soa: np.ndarray,
+    y_soa: np.ndarray,
+    z_soa: np.ndarray,
+    q_soa: np.ndarray,
+    a_mat: np.ndarray,
+    b_mat: np.ndarray,
+    sec_shift: np.ndarray,
+    miller_c: np.ndarray,
+    sh_cos_idx: np.ndarray,
+    sh_sin_idx: np.ndarray,
+    mp_out: np.ndarray,
+) -> None:
+    """Run 3D Schmidt solid-harmonic P2M via Loopty Native-C."""
+    from loopty import Rows
+
+    from volumential.fmm._fast_native_kernels import native_c_fast_native_kernel
+
+    x_r = Rows(x_soa, offsets=leaf_starts)
+    y_r = Rows(y_soa, offsets=leaf_starts)
+    z_r = Rows(z_soa, offsets=leaf_starts)
+    q_r = Rows(q_soa, offsets=leaf_starts)
+    if is_yukawa:
+        knl = native_c_fast_native_kernel("p2m_yukawa", "<f8")
+        knl(
+            cx=cx,
+            cy=cy,
+            cz=cz,
+            x=x_r,
+            y=y_r,
+            z=z_r,
+            q=q_r,
+            a_mat=a_mat,
+            b_mat=b_mat,
+            sec_c=sec_shift,
+            miller_c=miller_c,
+            sh_cos_idx=sh_cos_idx,
+            sh_sin_idx=sh_sin_idx,
+            inv_b=float(inv_b),
+            kappa=float(kappa),
+            mp_out=mp_out,
+        )
+    else:
+        knl = native_c_fast_native_kernel("p2m_laplace", "<f8")
+        knl(
+            cx=cx,
+            cy=cy,
+            cz=cz,
+            x=x_r,
+            y=y_r,
+            z=z_r,
+            q=q_r,
+            a_mat=a_mat,
+            b_mat=b_mat,
+            sec_c=sec_shift,
+            sh_cos_idx=sh_cos_idx,
+            sh_sin_idx=sh_sin_idx,
+            inv_b=float(inv_b),
+            mp_out=mp_out,
+        )
 
 
-def _i64p(arr: np.ndarray) -> Any:
-    """Return ``ctypes.POINTER(ctypes.c_int64)`` for contiguous int64 *arr*."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+def _run_l2p_schmidt_loopty(
+    *,
+    is_yukawa: bool,
+    inv_b: float,
+    kappa: float,
+    leaf_starts: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    x_soa: np.ndarray,
+    y_soa: np.ndarray,
+    z_soa: np.ndarray,
+    loc_in: np.ndarray,
+    a_mat: np.ndarray,
+    b_mat: np.ndarray,
+    sec_shift: np.ndarray,
+    miller_c: np.ndarray,
+    sh_cos_idx: np.ndarray,
+    sh_sin_idx: np.ndarray,
+    u_out: np.ndarray,
+) -> None:
+    """Run 3D Schmidt solid-harmonic L2P via Loopty Native-C."""
+    from loopty import Rows
+
+    from volumential.fmm._fast_native_kernels import native_c_fast_native_kernel
+
+    x_r = Rows(x_soa, offsets=leaf_starts)
+    y_r = Rows(y_soa, offsets=leaf_starts)
+    z_r = Rows(z_soa, offsets=leaf_starts)
+    u_r = Rows(u_out, offsets=leaf_starts)
+    if is_yukawa:
+        knl = native_c_fast_native_kernel("l2p_yukawa", "<f8")
+        knl(
+            cx=cx,
+            cy=cy,
+            cz=cz,
+            x=x_r,
+            y=y_r,
+            z=z_r,
+            loc_in=loc_in,
+            a_mat=a_mat,
+            b_mat=b_mat,
+            sec_c=sec_shift,
+            miller_c=miller_c,
+            sh_cos_idx=sh_cos_idx,
+            sh_sin_idx=sh_sin_idx,
+            inv_b=float(inv_b),
+            kappa=float(kappa),
+            u_out=u_r,
+        )
+    else:
+        knl = native_c_fast_native_kernel("l2p_laplace", "<f8")
+        knl(
+            cx=cx,
+            cy=cy,
+            cz=cz,
+            x=x_r,
+            y=y_r,
+            z=z_r,
+            loc_in=loc_in,
+            a_mat=a_mat,
+            b_mat=b_mat,
+            sec_c=sec_shift,
+            sh_cos_idx=sh_cos_idx,
+            sh_sin_idx=sh_sin_idx,
+            inv_b=float(inv_b),
+            u_out=u_r,
+        )
+
+
+def _run_b3_gather_loopty(
+    nb: int,
+    sx0: int,
+    sx1: int,
+    sy0: int,
+    sy1: int,
+    sz0: int,
+    sz1: int,
+    src_act_2d: np.ndarray,
+    perm_gather: np.ndarray,
+    refl_signs: np.ndarray | None,
+    x_buf: np.ndarray,
+) -> None:
+    """Run 3D B_3 source gather via dimension-generic Loopty kernel."""
+    from volumential.fmm._fast_native_kernels import (
+        native_c_fast_native_kernel,
+        slice_box_ids_3d,
+    )
+
+    box_ids = slice_box_ids_3d(nb, sx0, sx1, sy0, sy1, sz0, sz1)
+    if refl_signs is not None:
+        knl = native_c_fast_native_kernel("b3_gather_signed", "<f8")
+        knl(
+            src_act=src_act_2d,
+            box_ids=box_ids,
+            perm_gather=perm_gather,
+            refl_signs=refl_signs,
+            x_buf=x_buf,
+        )
+    else:
+        knl = native_c_fast_native_kernel("b3_gather", "<f8")
+        knl(
+            src_act=src_act_2d,
+            box_ids=box_ids,
+            perm_gather=perm_gather,
+            x_buf=x_buf,
+        )
+
+
+def _run_b3_scatter_add_loopty(
+    nb: int,
+    tx0: int,
+    tx1: int,
+    ty0: int,
+    ty1: int,
+    tz0: int,
+    tz1: int,
+    y_buf: np.ndarray,
+    col_perm: np.ndarray | None,
+    col_signs: np.ndarray | None,
+    u_grid_2d: np.ndarray,
+) -> None:
+    """Run race-free Distinct target scatter-add via Loopty kernel."""
+    from volumential.fmm._fast_native_kernels import (
+        native_c_fast_native_kernel,
+        slice_box_ids_3d,
+    )
+
+    box_ids = slice_box_ids_3d(nb, tx0, tx1, ty0, ty1, tz0, tz1)
+    if col_perm is not None:
+        knl = native_c_fast_native_kernel("b3_scatter_add_perm", "<f8")
+        knl(
+            y_buf=y_buf,
+            box_ids=box_ids,
+            col_perm=col_perm,
+            u_grid=u_grid_2d,
+        )
+    elif col_signs is not None:
+        knl = native_c_fast_native_kernel("b3_scatter_add_signed", "<f8")
+        knl(
+            y_buf=y_buf,
+            box_ids=box_ids,
+            col_signs=col_signs,
+            u_grid=u_grid_2d,
+        )
+    else:
+        knl = native_c_fast_native_kernel("b3_scatter_add", "<f8")
+        knl(y_buf=y_buf, box_ids=box_ids, u_grid=u_grid_2d)
+
+
+def _run_octant_decode_loopty(
+    oct_all: np.ndarray,
+    oct_node_idx: np.ndarray,
+    oct_par_signs: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Run fused 2^d-parity octant butterfly decode via Loopty kernel."""
+    from volumential.fmm._fast_native_kernels import native_c_fast_native_kernel
+
+    knl = native_c_fast_native_kernel("octant_decode", "<f8")
+    knl(
+        oct_all=oct_all,
+        oct_node_idx=oct_node_idx,
+        oct_par_signs=oct_par_signs,
+        out=out,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2527,8 +1860,8 @@ class _PureHostExpM2LHierarchy:
         calls = self._solver_calls
         if calls.enabled and not calls.active:
             with calls.solving():
-                leaf_locals, *times = self.run_m2m_m2l_l2l(leaf_mpoles)
-                return calls.release(leaf_locals), *times
+                leaf_locals, t_m2m, t_m2l, t_l2l = self.run_m2m_m2l_l2l(leaf_mpoles)
+                return calls.release(leaf_locals), t_m2m, t_m2l, t_l2l
 
         shapes = {
             lev: (int(self.coords_by_level[lev].shape[0]), self.n_sh)
@@ -2765,34 +2098,30 @@ def direct_sum_3d(
     if n == 0:
         return np.empty(0, dtype=np.float64)
 
-    lib = _get_fast_native_clib()
     if target_indices is None:
-        n_tgt = n
-        idx_ptr: Any = None
+        tx, ty, tz = sx, sy, sz
     else:
         t_idx = np.ascontiguousarray(target_indices, dtype=np.int64)
         if t_idx.ndim != 1:
             raise ValueError(f"target_indices must be 1D, got shape {t_idx.shape!r}")
         if t_idx.size > 0 and (int(t_idx.min()) < 0 or int(t_idx.max()) >= n):
             raise IndexError("target_indices out of range [0, N)")
-        n_tgt = int(t_idx.size)
-        idx_ptr = _i64p(t_idx)
+        tx = np.ascontiguousarray(sx[t_idx], dtype=np.float64)
+        ty = np.ascontiguousarray(sy[t_idx], dtype=np.float64)
+        tz = np.ascontiguousarray(sz[t_idx], dtype=np.float64)
 
-    out = np.empty(n_tgt, dtype=np.float64)
-    lib.fast_direct_eval_3d(
-        n,
-        n_tgt,
-        _dp(sx),
-        _dp(sy),
-        _dp(sz),
-        _dp(sq),
-        idx_ptr,
-        1 if knl == "yukawa" else 0,
-        kap,
-        scale,
-        _dp(out),
+    return _run_direct_eval_loopty(
+        sx,
+        sy,
+        sz,
+        sq,
+        tx,
+        ty,
+        tz,
+        is_yukawa=(knl == "yukawa"),
+        kappa=kap,
+        scale=scale,
     )
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2963,7 +2292,6 @@ class FastNativePointFMM:
             sources, points_layout=eff_layout
         )
         self.n_points: int = n
-        self._lib = _get_fast_native_clib()
         self.last_timing: FastNativePointFMMTiming | None = None
 
         if n == 0:
@@ -3011,39 +2339,25 @@ class FastNativePointFMM:
         nb = self.nb
         n_cells = nb * nb * nb
 
-        # Compiled C99 O(N) counting sort into SoA box-ordered arrays
-        cell_of_pt = np.empty(n, dtype=np.int32)
-        cell_starts = np.empty(n_cells + 1, dtype=np.int32)
-        self._perm = np.empty(n, dtype=np.int32)
-        self._inv_perm = np.empty(n, dtype=np.int32)
-        self._x_soa = np.empty(n, dtype=np.float64)
-        self._y_soa = np.empty(n, dtype=np.float64)
-        self._z_soa = np.empty(n, dtype=np.float64)
-
-        rc_bin = int(
-            self._lib.fast_octree_bin_and_reorder(
-                n,
-                _dp(x_in),
-                _dp(y_in),
-                _dp(z_in),
-                ox,
-                oy,
-                oz,
-                float(nb) / extent,
-                nb,
-                _i32p(cell_of_pt),
-                _i32p(cell_starts),
-                _i32p(self._perm),
-                _i32p(self._inv_perm),
-                _dp(self._x_soa),
-                _dp(self._y_soa),
-                _dp(self._z_soa),
-            )
+        # Loopty O(N) binning & stable SoA box-ordered arrays
+        (
+            _cell_of_pt,
+            cell_starts,
+            self._perm,
+            self._inv_perm,
+            self._x_soa,
+            self._y_soa,
+            self._z_soa,
+        ) = _run_octree_bin_and_reorder_loopty(
+            x_in,
+            y_in,
+            z_in,
+            ox,
+            oy,
+            oz,
+            float(nb) / extent,
+            nb,
         )
-        if rc_bin != 0:
-            raise MemoryError(
-                f"fast_octree_bin_and_reorder failed allocating {n_cells} counts"
-            )
 
         # Compact non-empty leaf boxes
         cell_counts = np.diff(cell_starts)
@@ -3084,6 +2398,43 @@ class FastNativePointFMM:
         self._leaf_cz = np.ascontiguousarray(
             oz + (iz.astype(np.float64) + 0.5) * self._box_extent, dtype=np.float64
         )
+        self._leaf_starts_ro = np.ascontiguousarray(
+            self._leaf_starts, dtype=np.int32
+        )
+        self._leaf_starts_ro.setflags(write=False)
+
+        (
+            self._tile_coords,
+            self._tile_slot_idx,
+            self._tile_self_starts,
+            self._tile_self_nbrs,
+            self._tile_pair_batches,
+            self._tile_full_starts,
+            self._tile_full_nbrs,
+        ) = _build_leaf_p2p_tiles(
+            n,
+            n_leaves,
+            nb,
+            self._leaf_starts,
+            self._cell_to_leaf,
+            self._leaf_ix,
+            self._leaf_iy,
+            self._leaf_iz,
+            self._x_soa,
+            self._y_soa,
+            self._z_soa,
+        )
+        from volumential.fmm._fast_native_kernels import (
+            compute_miller_start,
+            miller_cf_coefficients,
+            schmidt_2d_tables,
+            select_yukawa_squaring_steps,
+        )
+
+        max_list1_kr = kap * 2.0 * math.sqrt(3.0) * self._box_extent
+        self._p2p_n_sq: int = (
+            select_yukawa_squaring_steps(max_list1_kr) if knl == "yukawa" else 0
+        )
 
         if lev >= 2:
             max_kappa_b = kap * extent * (0.5 ** min(2, lev))
@@ -3106,18 +2457,25 @@ class FastNativePointFMM:
                 m2m_mode=self.config.m2m_mode,
             )
             self.order: int = self._hierarchy.order
-            a_nm, b_nm, _, sec_c, sub_c = laplace_3d_recurrence_tables(self.order)
-            self._a_nm = np.ascontiguousarray(a_nm, dtype=np.float64)
-            self._b_nm = np.ascontiguousarray(b_nm, dtype=np.float64)
-            self._sec_c = np.ascontiguousarray(sec_c, dtype=np.float64)
-            self._sub_c = np.ascontiguousarray(sub_c, dtype=np.float64)
+            (
+                self._a_mat,
+                self._b_mat,
+                self._sec_shift,
+                self._sh_cos_idx,
+                self._sh_sin_idx,
+            ) = schmidt_2d_tables(self.order)
+            max_z = kap * 0.5 * math.sqrt(3.0) * self._box_extent
+            n_mil = compute_miller_start(self.order, max_z)
+            self._miller_c = miller_cf_coefficients(n_mil)
         else:
             self._hierarchy = None
             self.order = 0
-            self._a_nm = np.empty(0, dtype=np.float64)
-            self._b_nm = np.empty(0, dtype=np.float64)
-            self._sec_c = np.empty(0, dtype=np.float64)
-            self._sub_c = np.empty(0, dtype=np.float64)
+            self._a_mat = np.empty((0, 0), dtype=np.float64)
+            self._b_mat = np.empty((0, 0), dtype=np.float64)
+            self._sec_shift = np.empty(0, dtype=np.float64)
+            self._sh_cos_idx = np.empty((0, 0), dtype=np.int32)
+            self._sh_sin_idx = np.empty((0, 0), dtype=np.int32)
+            self._miller_c = np.empty(0, dtype=np.float64)
 
         self.setup_time_s: float = time.perf_counter() - t0
 
@@ -3148,41 +2506,21 @@ class FastNativePointFMM:
             t_near = 0.0
             if include_near:
                 t0 = time.perf_counter()
-                if self.kernel == "laplace":
-                    self._lib.fast_p2p_list1_laplace(
-                        self.n_points,
-                        self.n_leaves,
-                        self.nb,
-                        _i32p(self._cell_to_leaf),
-                        _i32p(self._leaf_starts),
-                        _i32p(self._leaf_ix),
-                        _i32p(self._leaf_iy),
-                        _i32p(self._leaf_iz),
-                        _dp(self._x_soa),
-                        _dp(self._y_soa),
-                        _dp(self._z_soa),
-                        _dp(q_soa),
-                        self._near_scale,
-                        _dp(u_near),
-                    )
-                else:
-                    self._lib.fast_p2p_list1_yukawa(
-                        self.n_points,
-                        self.n_leaves,
-                        self.nb,
-                        _i32p(self._cell_to_leaf),
-                        _i32p(self._leaf_starts),
-                        _i32p(self._leaf_ix),
-                        _i32p(self._leaf_iy),
-                        _i32p(self._leaf_iz),
-                        _dp(self._x_soa),
-                        _dp(self._y_soa),
-                        _dp(self._z_soa),
-                        _dp(q_soa),
-                        self.kappa,
-                        self._near_scale,
-                        _dp(u_near),
-                    )
+                u_near = _run_p2p_list1_loopty(
+                    self._tile_coords,
+                    self._tile_slot_idx,
+                    self._tile_self_starts,
+                    self._tile_self_nbrs,
+                    self._tile_pair_batches,
+                    self._tile_full_starts,
+                    self._tile_full_nbrs,
+                    q_soa,
+                    kernel=self.kernel,
+                    kappa=self.kappa,
+                    n_sq=self._p2p_n_sq,
+                    scale=self._near_scale,
+                    ws_owner=self,
+                )
                 t_near = time.perf_counter() - t0
 
             t_p2m = t_m2m = t_m2l = t_l2l = t_l2p = 0.0
@@ -3216,31 +2554,26 @@ class FastNativePointFMM:
                     leaf_mpoles_f64 = np.empty(
                         (self.n_leaves, n_sh), dtype=np.float64
                     )
-                    rc_p2m = int(
-                        self._lib.fast_p2m_schmidt_3d(
-                            self.n_leaves,
-                            self.order,
-                            inv_b,
-                            self.kappa,
-                            _i32p(self._leaf_starts),
-                            _dp(self._leaf_cx),
-                            _dp(self._leaf_cy),
-                            _dp(self._leaf_cz),
-                            _dp(self._x_soa),
-                            _dp(self._y_soa),
-                            _dp(self._z_soa),
-                            _dp(q_for_p2m),
-                            _dp(self._a_nm),
-                            _dp(self._b_nm),
-                            _dp(self._sec_c),
-                            _dp(self._sub_c),
-                            _dp(leaf_mpoles_f64),
-                        )
+                    _run_p2m_schmidt_loopty(
+                        is_yukawa=(self.kernel == "yukawa"),
+                        inv_b=inv_b,
+                        kappa=self.kappa,
+                        leaf_starts=self._leaf_starts_ro,
+                        cx=self._leaf_cx,
+                        cy=self._leaf_cy,
+                        cz=self._leaf_cz,
+                        x_soa=self._x_soa,
+                        y_soa=self._y_soa,
+                        z_soa=self._z_soa,
+                        q_soa=q_for_p2m,
+                        a_mat=self._a_mat,
+                        b_mat=self._b_mat,
+                        sec_shift=self._sec_shift,
+                        miller_c=self._miller_c,
+                        sh_cos_idx=self._sh_cos_idx,
+                        sh_sin_idx=self._sh_sin_idx,
+                        mp_out=leaf_mpoles_f64,
                     )
-                    if rc_p2m != 0:
-                        raise MemoryError(
-                            "fast_p2m_schmidt_3d failed to allocate scratch memory"
-                        )
                     t_p2m = time.perf_counter() - t0
 
                     mp_scale = 1.0
@@ -3263,31 +2596,26 @@ class FastNativePointFMM:
 
                     t0 = time.perf_counter()
                     u_far = np.empty(self.n_points, dtype=np.float64)
-                    rc_l2p = int(
-                        self._lib.fast_l2p_schmidt_3d(
-                            self.n_leaves,
-                            self.order,
-                            inv_b,
-                            self.kappa,
-                            _i32p(self._leaf_starts),
-                            _dp(self._leaf_cx),
-                            _dp(self._leaf_cy),
-                            _dp(self._leaf_cz),
-                            _dp(self._x_soa),
-                            _dp(self._y_soa),
-                            _dp(self._z_soa),
-                            _dp(leaf_locals_f64),
-                            _dp(self._a_nm),
-                            _dp(self._b_nm),
-                            _dp(self._sec_c),
-                            _dp(self._sub_c),
-                            _dp(u_far),
-                        )
+                    _run_l2p_schmidt_loopty(
+                        is_yukawa=(self.kernel == "yukawa"),
+                        inv_b=inv_b,
+                        kappa=self.kappa,
+                        leaf_starts=self._leaf_starts_ro,
+                        cx=self._leaf_cx,
+                        cy=self._leaf_cy,
+                        cz=self._leaf_cz,
+                        x_soa=self._x_soa,
+                        y_soa=self._y_soa,
+                        z_soa=self._z_soa,
+                        loc_in=leaf_locals_f64,
+                        a_mat=self._a_mat,
+                        b_mat=self._b_mat,
+                        sec_shift=self._sec_shift,
+                        miller_c=self._miller_c,
+                        sh_cos_idx=self._sh_cos_idx,
+                        sh_sin_idx=self._sh_sin_idx,
+                        u_out=u_far,
                     )
-                    if rc_l2p != 0:
-                        raise MemoryError(
-                            "fast_l2p_schmidt_3d failed to allocate scratch memory"
-                        )
                     t_l2p = time.perf_counter() - t0
                     if mp_scale != 1.0:
                         u_far *= mp_scale
@@ -3335,19 +2663,17 @@ class FastNativePointFMM:
             return np.empty(0, dtype=np.float64)
         q_soa = np.ascontiguousarray(q_in[self._perm], dtype=np.float64)
         if target_indices is None:
-            out_soa = np.empty(self.n_points, dtype=np.float64)
-            self._lib.fast_direct_eval_3d(
-                self.n_points,
-                self.n_points,
-                _dp(self._x_soa),
-                _dp(self._y_soa),
-                _dp(self._z_soa),
-                _dp(q_soa),
-                None,
-                1 if self.kernel == "yukawa" else 0,
-                self.kappa,
-                self._near_scale,
-                _dp(out_soa),
+            out_soa = _run_direct_eval_loopty(
+                self._x_soa,
+                self._y_soa,
+                self._z_soa,
+                q_soa,
+                self._x_soa,
+                self._y_soa,
+                self._z_soa,
+                is_yukawa=(self.kernel == "yukawa"),
+                kappa=self.kappa,
+                scale=self._near_scale,
             )
             return np.ascontiguousarray(out_soa[self._inv_perm], dtype=np.float64)
 
@@ -3357,21 +2683,18 @@ class FastNativePointFMM:
         ):
             raise IndexError("target_indices out of range [0, N)")
         t_soa = np.ascontiguousarray(self._inv_perm[t_in], dtype=np.int64)
-        out = np.empty(int(t_soa.size), dtype=np.float64)
-        self._lib.fast_direct_eval_3d(
-            self.n_points,
-            int(t_soa.size),
-            _dp(self._x_soa),
-            _dp(self._y_soa),
-            _dp(self._z_soa),
-            _dp(q_soa),
-            _i64p(t_soa),
-            1 if self.kernel == "yukawa" else 0,
-            self.kappa,
-            self._near_scale,
-            _dp(out),
+        return _run_direct_eval_loopty(
+            self._x_soa,
+            self._y_soa,
+            self._z_soa,
+            q_soa,
+            np.ascontiguousarray(self._x_soa[t_soa], dtype=np.float64),
+            np.ascontiguousarray(self._y_soa[t_soa], dtype=np.float64),
+            np.ascontiguousarray(self._z_soa[t_soa], dtype=np.float64),
+            is_yukawa=(self.kernel == "yukawa"),
+            kappa=self.kappa,
+            scale=self._near_scale,
         )
-        return out
 
 
 def make_fast_native_point_fmm(
@@ -3774,7 +3097,6 @@ class FastNativeVolumeFMM:
         self.root_extent: float = b_dom - a_dom
         self.box_extent: float = self.root_extent / float(self.nb)
         self._box_vol: float = self.box_extent**3
-        self._lib = _get_fast_native_clib()
         # Arrays and bound calls that stay from one solve to the next.
         self._solver_calls = SolverCalls()
 
@@ -3886,6 +3208,11 @@ class FastNativeVolumeFMM:
         self._oct_par_signs_f64 = np.ascontiguousarray(
             table._oct_par_signs, dtype=np.float64
         )
+        for arr_p in self._src_perm_i32:
+            arr_p.setflags(write=False)
+        for arr_p in self._node_perm_i32.values():
+            arr_p.setflags(write=False)
+        self._oct_node_idx_i32.setflags(write=False)
         # Reused per-offset L3-friendly scratch buffers
         n_rows = 0 if self.uses_folded_list1 else self.n_boxes
         self._l1_x_buf = np.empty((n_rows, table.n_src_active), dtype=np.float64)
@@ -3947,6 +3274,7 @@ class FastNativeVolumeFMM:
         # 1. O(q^4) separable Chebyshev encode + muted-mode stripping
         src_act, cheb_raw = fl1.encode_source_boxes(f_grid)
         src_act_c = np.ascontiguousarray(src_act, dtype=np.float64)
+        src_act_2d = src_act_c.reshape(self.n_boxes, m_src)
         u_fold = (
             fl1.apply_folded_grid_modes(src_act_c, cheb_raw)
             if self.uses_folded_list1
@@ -3962,8 +3290,9 @@ class FastNativeVolumeFMM:
                 else u_fold,
                 dtype=np.float64,
             )
+            u_modes_2d = u_modes.reshape(self.n_boxes, m_tgt)
 
-            # 2. Per-offset L3-resident C99 gather -> BLAS DGEMM -> C99 scatter-add
+            # 2. Per-offset L3-resident Loopty gather -> BLAS DGEMM -> scatter-add
             for oid in range(3) if u_fold is None else ():
                 orb = fl1.orbit_factors[oid]
                 for delta in fl1._offsets_by_orbit[oid]:
@@ -3979,48 +3308,44 @@ class FastNativeVolumeFMM:
                     if n_pairs <= 0:
                         continue
                     x_view = self._l1_x_buf[:n_pairs]
-                    refl_ptr = (
-                        _dp(self._src_refl_f64[refl_mask])
-                        if refl_mask != 0
-                        else None
+                    refl_arr = (
+                        self._src_refl_f64[refl_mask] if refl_mask != 0 else None
                     )
-                    self._lib.fast_list1_gather_b3_src(
+                    _run_b3_gather_loopty(
                         nb,
-                        m_src,
                         sx0,
                         sx1,
                         sy0,
                         sy1,
                         sz0,
                         sz1,
-                        _dp(src_act_c),
-                        _i32p(self._src_perm_i32[perm_idx]),
-                        refl_ptr,
-                        _dp(x_view),
+                        src_act_2d,
+                        self._src_perm_i32[perm_idx],
+                        refl_arr,
+                        x_view,
                     )
                     y_canon = np.ascontiguousarray(
                         orb.apply(x_view), dtype=np.float64
                     )
                     blocks_pi = fl1._a_perm_blocks[perm_idx]
                     if blocks_pi is None:
-                        tgt_refl_ptr = (
-                            _dp(self._tgt_refl_f64[refl_mask])
+                        tgt_refl_arr = (
+                            self._tgt_refl_f64[refl_mask]
                             if refl_mask != 0
                             else None
                         )
-                        self._lib.fast_list1_scatter_add_grid(
+                        _run_b3_scatter_add_loopty(
                             nb,
-                            m_tgt,
                             tx0,
                             tx1,
                             ty0,
                             ty1,
                             tz0,
                             tz1,
-                            _dp(y_canon),
+                            y_canon,
                             None,
-                            tgt_refl_ptr,
-                            _dp(u_modes),
+                            tgt_refl_arr,
+                            u_modes_2d,
                         )
                     else:
                         if refl_mask != 0:
@@ -4028,22 +3353,21 @@ class FastNativeVolumeFMM:
                         y_perm = self._l1_y_tmp[:n_pairs]
                         for rows_out, cols_in, blk_t in blocks_pi:
                             y_perm[:, rows_out] = y_canon[:, cols_in] @ blk_t
-                        self._lib.fast_list1_scatter_add_grid(
+                        _run_b3_scatter_add_loopty(
                             nb,
-                            m_tgt,
                             tx0,
                             tx1,
                             ty0,
                             ty1,
                             tz0,
                             tz1,
-                            _dp(y_perm),
+                            y_perm,
                             None,
                             None,
-                            _dp(u_modes),
+                            u_modes_2d,
                         )
 
-            # 3. Fused 8-parity octant butterfly decode in a single C99/OpenMP pass
+            # 3. Fused 8-parity octant butterfly decode in a single Loopty pass
             n_oct = int(fl1._u_oct_by_par[0].shape[0])
             u_flat = u_modes.reshape(self.n_boxes, m_tgt)
             c_flat = cheb_raw.reshape(self.n_boxes, self.n_q)
@@ -4059,14 +3383,11 @@ class FastNativeVolumeFMM:
                             c_flat[:, c_cols_p] @ fl1._s_raw_oct_by_par[p].T
                         )
             out = np.empty((self.n_boxes, self.n_q), dtype=np.float64)
-            self._lib.fast_list1_octant_decode(
-                self.n_boxes,
-                n_oct,
-                self.n_q,
-                _dp(oct_all),
-                _i32p(self._oct_node_idx_i32),
-                _dp(self._oct_par_signs_f64),
-                _dp(out),
+            _run_octant_decode_loopty(
+                oct_all,
+                self._oct_node_idx_i32,
+                self._oct_par_signs_f64,
+                out,
             )
             return out.reshape(nb, nb, nb, self.n_q)
 
@@ -4080,6 +3401,7 @@ class FastNativeVolumeFMM:
             ),
             dtype=np.float64,
         )
+        out_2d = out.reshape(self.n_boxes, self.n_q)
         for oid in range(3):
             orb = fl1.orbit_factors[oid]
             for delta in fl1._offsets_by_orbit[oid]:
@@ -4095,37 +3417,35 @@ class FastNativeVolumeFMM:
                 if n_pairs <= 0:
                     continue
                 x_view = self._l1_x_buf[:n_pairs]
-                refl_ptr = (
-                    _dp(self._src_refl_f64[refl_mask]) if refl_mask != 0 else None
+                refl_arr = (
+                    self._src_refl_f64[refl_mask] if refl_mask != 0 else None
                 )
-                self._lib.fast_list1_gather_b3_src(
+                _run_b3_gather_loopty(
                     nb,
-                    m_src,
                     sx0,
                     sx1,
                     sy0,
                     sy1,
                     sz0,
                     sz1,
-                    _dp(src_act_c),
-                    _i32p(self._src_perm_i32[perm_idx]),
-                    refl_ptr,
-                    _dp(x_view),
+                    src_act_2d,
+                    self._src_perm_i32[perm_idx],
+                    refl_arr,
+                    x_view,
                 )
                 y_canon = np.ascontiguousarray(orb.apply(x_view), dtype=np.float64)
-                self._lib.fast_list1_scatter_add_grid(
+                _run_b3_scatter_add_loopty(
                     nb,
-                    self.n_q,
                     tx0,
                     tx1,
                     ty0,
                     ty1,
                     tz0,
                     tz1,
-                    _dp(y_canon),
-                    _i32p(self._node_perm_i32[delta]),
+                    y_canon,
+                    self._node_perm_i32[delta],
                     None,
-                    _dp(out),
+                    out_2d,
                 )
         return out
 

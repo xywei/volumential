@@ -40,7 +40,6 @@ from volumential._runtime.native_c_backend import (
     NativeCKernel,
     compile_native_c_kernel,
 )
-from volumential.fmm._unequal_lists_kernels import made_loop
 
 
 # n_task_w, n_src_w: target and source tasks; n_box_w: boxes; n_val_w: numbers per
@@ -193,8 +192,8 @@ def _tiled_factor(
     """
     sched = sched.expand_reduction(kern.y, into="acc", over=(kern.t, kern.lane))
     sched = sched.assume(kern.n_task_w % rows == 0)
-    zero, add = made_loop(sched, "t_zero"), made_loop(sched, "t_acc")
-    lane_zero, lane_add = made_loop(sched, "lane_zero"), made_loop(sched, "lane_acc")
+    zero, add = sched.loop("t_zero"), sched.loop("t_acc")
+    lane_zero, lane_add = sched.loop("lane_zero"), sched.loop("lane_acc")
     for loop in (zero, add, kern.t):
         sched = sched.split(loop, rows)
     sched = (

@@ -466,7 +466,12 @@ def _bind_fixed(kern: NativeCKernel, kwargs: dict[str, Any]) -> Callable[[], Non
             continue
         own = _read_only if name in checked else _view
         if isinstance(val, Rows):
-            fixed[name] = Rows(own(val.values), offsets=_read_only(val.offsets))
+            offsets = _read_only(val.offsets)
+            if offsets.dtype != np.int64 or not offsets.flags.c_contiguous:
+                offsets = _read_only(
+                    np.ascontiguousarray(val.offsets, dtype=np.int64)
+                )
+            fixed[name] = Rows(own(val.values), offsets=offsets)
         else:
             fixed[name] = own(val)
     return kern.bind(**fixed)
@@ -1656,7 +1661,7 @@ _T_gather = DType("T_gather")
 
 @kernel
 def zero_u64_kernel(
-    out: Arr[Fin[_n_zero], np.uint64],  # pyright: ignore[reportInvalidTypeForm]
+    out: Arr[Fin[_n_zero], np.uint64],  # pyright: ignore[reportInvalidTypeForm, reportInvalidTypeArguments]
 ):
     """Zero a 1D ``uint64`` buffer in parallel."""
     for i in out.dom:
@@ -1665,9 +1670,9 @@ def zero_u64_kernel(
 
 @kernel
 def gather_channels_1d_kernel(
-    src: Arr[Fin[_n_ch_g], Fin[_n_src_g], _T_gather],  # pyright: ignore[reportInvalidTypeForm]
-    indices: Arr[Fin[_n_out_g], Fin[_n_src_g]],  # pyright: ignore[reportInvalidTypeForm]
-    out: Arr[Fin[_n_ch_g], Fin[_n_out_g], _T_gather],  # pyright: ignore[reportInvalidTypeForm]
+    src: Arr[Fin[_n_ch_g], Fin[_n_src_g], _T_gather],  # pyright: ignore[reportInvalidTypeForm, reportInvalidTypeArguments]
+    indices: Arr[Fin[_n_out_g], Fin[_n_src_g]],  # pyright: ignore[reportInvalidTypeForm, reportInvalidTypeArguments]
+    out: Arr[Fin[_n_ch_g], Fin[_n_out_g], _T_gather],  # pyright: ignore[reportInvalidTypeForm, reportInvalidTypeArguments]
 ):
     """Gather channel-major 1D entries ``out[c, i] = src[c, indices[i]]``."""
     for c in out.dom:

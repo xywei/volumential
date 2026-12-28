@@ -1812,7 +1812,7 @@ def _launch_ocl_schedule(
     if not force_direct and sched.term.access_check_sizes == ():
         sched.launch(queue, **kwargs)
         return
-    from loopty.contract import resolve_sizes
+    from loopty.ir.contract import resolve_sizes
 
     kern, _fn_name, params, wg_x = _compile_ocl_schedule(sched, queue.context)
     sizes = resolve_sizes(dict(sched.term.params), kwargs)

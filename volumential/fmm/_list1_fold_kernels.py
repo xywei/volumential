@@ -175,11 +175,8 @@ _KERNELS: dict[str, Any] = {
 
 
 def _made(sched: Schedule, name: str) -> Any:
-    """Return the handle of a loop that ``expand_reduction`` made.
-
-    Loopty 0.16 names these loops but has no public way to reach them.
-    """
-    return sched._handle_of(name)
+    """Return the handle of a loop that ``expand_reduction`` made."""
+    return sched.loop(name)
 
 
 def _tiled_products(

@@ -633,10 +633,18 @@ def test_uint8_input_promotion_yukawa_laplace_limit_and_helmholtz_kh8(
     rel_kh8 = float(np.max(np.abs(g_approx - g_exact) / np.abs(g_exact)))
     assert rel_kh8 < 1.0e-10, f"Helmholtz kh=8 error {rel_kh8:.2e} >= 1e-10"
 
-    # 4. Unusable cache path falls back cleanly to None (no uncaught OSError)
-    import volumential.fmm.list1_sog_table as sog_mod
+    # 4. Multi-target (c/opencl/wasm) symbolic Loopty schedules (even/odd q,
+    #    f32/f64/c128)
+    from volumential.fmm._list1_sog_kernels import sog_schedule
 
-    blocker_file = tmp_path / "not_a_dir"
-    blocker_file.write_text("blocker", encoding="utf-8")
-    monkeypatch.setenv("VOLUMENTIAL_SOG_CACHE_DIR", str(blocker_file))
-    assert sog_mod._resolve_cache_root() is None
+    for tgt in ("c", "opencl", "wasm"):
+        for dt in ("<f4", "<f8", "<c16"):
+            sched_p = sog_schedule("parity_axis", dt, target=tgt)
+            assert sched_p.buildable == (True, ""), (tgt, dt, sched_p.buildable)
+            sched_d = sog_schedule("coupled_dense_write", dt, target=tgt)
+            assert sched_d.buildable == (True, ""), (tgt, dt, sched_d.buildable)
+        for is_odd in (False, True):
+            sched_s = sog_schedule(
+                "self_rot_write", "<f8", target=tgt, is_odd=is_odd
+            )
+            assert sched_s.buildable == (True, ""), (tgt, is_odd, sched_s.buildable)

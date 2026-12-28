@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Generic device-resident tensor and particle primitives on ``loopty 0.11``.
+"""Generic device-resident tensor and particle primitives on ``loopty``.
 
-Provides clean top-level polymorphic ``loopty.kernel`` and ``loopty.program``
-definitions and device-resident OpenCL wrappers shared by wranglers and DMK:
+Provides clean top-level polymorphic ``loopty.kernel`` (single-stage and
+multi-stage) definitions and device-resident OpenCL wrappers shared by
+wranglers and DMK:
 
 - :func:`contract_axis` and fused ``__local``/private :func:`tensor_contract_nd`,
 - :func:`gather_boxes` and :func:`scatter_boxes`,
@@ -36,7 +37,6 @@ from loopty import (
     dims,
     kernel,
     let,
-    program,
     reduce_max,
     reduce_sum,
     scratch,
@@ -422,7 +422,7 @@ def contract_2d_s1_fwd(
             out[b, i0, i1] = val
 
 
-@program
+@kernel
 def contract_2d_fwd_program(
     x,
     a0,
@@ -482,7 +482,7 @@ def contract_2d_s1_rev(
             out[b, i0, i1] = val
 
 
-@program
+@kernel
 def contract_2d_rev_program(
     x,
     a0,
@@ -593,7 +593,7 @@ def contract_3d_s2_fwd_t(
             out[b, i0, i1, i2] = val
 
 
-@program
+@kernel
 def contract_3d_slab_fwd_program(
     x,
     a0,
@@ -786,7 +786,7 @@ def contract_3d_box_fused(
                                             ]
 
 
-@program
+@kernel
 def contract_3d_fwd_program(
     x,
     a0,
@@ -882,7 +882,7 @@ def contract_3d_s2_rev(
             out[b, i0, i1, i2] = val
 
 
-@program
+@kernel
 def contract_3d_rev_program(
     x,
     a0,
