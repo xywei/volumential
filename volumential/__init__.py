@@ -124,16 +124,48 @@ __all__ = [
 ]
 
 
+_OPTIONAL_DEPENDENCY_EXTRAS: dict[str, str] = {
+    "pyopencl": "gpu",
+    "loopy": "gpu",
+    "boxtree": "gpu",
+    "meshmode": "bie",
+    "arraycontext": "bie",
+    "pytential": "bie",
+    "sumpy": "bie",
+    "pymbolic": "bie",
+    "pytools": "bie",
+    "gmsh_interop": "bie",
+    "pyfmmlib": "fmmlib",
+}
+
+
+def _import_with_extra_hint(mod_name: str, symbol: str | None = None) -> Any:
+    """Import *mod_name*, adding an install hint if an optional extra is absent."""
+    try:
+        return importlib.import_module(mod_name)
+    except ModuleNotFoundError as exc:
+        root_pkg = (exc.name or "").split(".")[0]
+        extra = _OPTIONAL_DEPENDENCY_EXTRAS.get(root_pkg)
+        if extra is not None:
+            target_label = f"{mod_name}.{symbol}" if symbol else mod_name
+            bundle_hint = "" if extra == "fmmlib" else " (or volumential[inducer])"
+            raise ImportError(
+                f"{target_label!r} requires optional dependency {root_pkg!r}. "
+                f"Install volumential[{extra}]{bundle_hint}."
+            ) from exc
+        raise
+
+
 def __getattr__(name: str) -> Any:
     """Lazily resolve top-level subpackages and re-exported public symbols."""
     if name in _LAZY_SUBMODULES:
-        mod = importlib.import_module(f"volumential.{name}")
+        mod = _import_with_extra_hint(f"volumential.{name}")
         globals()[name] = mod
         return mod
     target = _LAZY_ATTRS.get(name)
     if target is not None:
         mod_name, attr_name = target
-        val = getattr(importlib.import_module(mod_name), attr_name)
+        val = getattr(_import_with_extra_hint(mod_name, attr_name), attr_name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

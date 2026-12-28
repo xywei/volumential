@@ -10,14 +10,16 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Schedule
 
-import pyopencl as cl
-
 from volumential._runtime.device import choose_gpu_2d_wg, resolve_transform_kind
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
 
 
 def parallel_1d(

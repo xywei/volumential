@@ -51,23 +51,16 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss, legvander
 from scipy.linalg import solve_triangular
 from scipy.optimize import minimize
 
-from volumential.fmm.taylor_m2l.basis import _canonical_full_multi_indices
-from volumential.fmm.taylor_m2l.legendre_basis import (
-    LegendreBasisSpec,
-    _qr_nullspace_trailing,
-    adjoint_pde_terms,
-    build_legendre_all_orthant_m2m,
-    build_legendre_pde_basis,
-    eval_legendre_basis,
-    legendre_shift_matrix_1d,
-)
+
+if TYPE_CHECKING:
+    from volumential.fmm.taylor_m2l.legendre_basis import LegendreBasisSpec
 
 
 # ---------------------------------------------------------------------------
@@ -843,6 +836,9 @@ def build_navier_orthonormal_basis(
     lam_f = 2.0 * mu_f * nu_f / (1.0 - 2.0 * nu_f)
     c1 = _mono_to_leg_1d(p)
 
+    from volumential.fmm.taylor_m2l.basis import _canonical_full_multi_indices
+    from volumential.fmm.taylor_m2l.legendre_basis import _qr_nullspace_trailing
+
     full_ids_raw = _canonical_full_multi_indices(p, dim=3)
     full_ids = tuple((int(a), int(b), int(g)) for a, b, g in full_ids_raw)
     ids_arr = np.asarray(full_ids, dtype=np.int32)
@@ -1035,6 +1031,8 @@ def build_navier_all_orthant_m2m(
     nf = basis.n_full_scalar
     nm = basis.n_modes
     fi = np.asarray(basis.full_ids, dtype=np.int32)
+    from volumential.fmm.taylor_m2l.legendre_basis import legendre_shift_matrix_1d
+
     s_pos = legendre_shift_matrix_1d(p, p, half_sign=1.0)
 
     # Compute only octant 0 (+1/4, +1/4, +1/4) once
@@ -1099,12 +1097,16 @@ class OrthonormalPDEBasis:
         """Evaluate target basis at dimensionless coordinates ``pts (N, 3)``."""
         if isinstance(self.target_basis, VectorLegendrePDEBasis):
             return eval_navier_orthonormal_basis(self.target_basis, pts)
+        from volumential.fmm.taylor_m2l.legendre_basis import eval_legendre_basis
+
         return eval_legendre_basis(self.target_basis, pts)
 
     def eval_source(self, pts: np.ndarray) -> np.ndarray:
         """Evaluate source basis at dimensionless coordinates ``pts (N, 3)``."""
         if isinstance(self.source_basis, VectorLegendrePDEBasis):
             return eval_navier_orthonormal_basis(self.source_basis, pts)
+        from volumential.fmm.taylor_m2l.legendre_basis import eval_legendre_basis
+
         return eval_legendre_basis(self.source_basis, pts)
 
 
@@ -1135,6 +1137,11 @@ def build_orthonormal_pde_basis(
             source_basis=vec_bas,
         )
     assert pde.pde_terms_phys is not None
+    from volumential.fmm.taylor_m2l.legendre_basis import (
+        adjoint_pde_terms,
+        build_legendre_pde_basis,
+    )
+
     eff_ext = 1.0 if pde.is_homogeneous else b_ext
     tgt_bas = build_legendre_pde_basis(
         p, pde_terms=pde.pde_terms_phys, box_extent=eff_ext, dim=3
@@ -1232,7 +1239,7 @@ def _extract_mode_parities(
     basis_obj: LegendreBasisSpec | VectorLegendrePDEBasis,
 ) -> np.ndarray | None:
     """Return ``(n_modes,)`` 3-bit parity codes if *basis_obj* is full-parity."""
-    if isinstance(basis_obj, LegendreBasisSpec):
+    if not isinstance(basis_obj, VectorLegendrePDEBasis):
         if not basis_obj.has_full_orthant_parity:
             return None
         return np.asarray(basis_obj.parities, dtype=np.int32)
@@ -1304,6 +1311,11 @@ def _build_pde_collocation(
                     n_oct * 3, n_modes
                 )
             else:
+                from volumential.fmm.taylor_m2l.legendre_basis import (
+                    LegendreBasisSpec,
+                    eval_legendre_basis,
+                )
+
                 assert isinstance(basis_obj, LegendreBasisSpec)
                 b_pos = eval_legendre_basis(basis_obj, pts_pos)
 
@@ -1377,6 +1389,11 @@ def _build_pde_collocation(
             v_raw = eval_navier_orthonormal_basis(basis_obj, pts)
             v_mat = v_raw.reshape(-1, n_modes)
         else:
+            from volumential.fmm.taylor_m2l.legendre_basis import (
+                LegendreBasisSpec,
+                eval_legendre_basis,
+            )
+
             assert isinstance(basis_obj, LegendreBasisSpec)
             v_mat = eval_legendre_basis(basis_obj, pts)
         if v_mat.shape[0] < n_modes:
@@ -1409,6 +1426,11 @@ def _build_pde_collocation(
         w_rep = np.repeat(w_all, 3)
         v_pinv = np.ascontiguousarray(v_mat.T * w_rep[None, :], dtype=np.float64)
     else:
+        from volumential.fmm.taylor_m2l.legendre_basis import (
+            LegendreBasisSpec,
+            eval_legendre_basis,
+        )
+
         assert isinstance(basis_obj, LegendreBasisSpec)
         v_mat = eval_legendre_basis(basis_obj, pts)
         v_pinv = np.ascontiguousarray(v_mat.T * w_all[None, :], dtype=np.float64)
@@ -3308,6 +3330,8 @@ def _build_cone_svd_proxy_shell(
     else:
         pts_s, v_pinv_s = _build_pde_collocation(basis.source_basis, pde.pde_order)
 
+    from volumential.fmm.taylor_m2l.legendre_basis import LegendreBasisSpec
+
     assert isinstance(basis.target_basis, LegendreBasisSpec)
     assert isinstance(basis.source_basis, LegendreBasisSpec)
 
@@ -3634,6 +3658,10 @@ class OrthonormalPDEFMM3D:
         if isinstance(bas.target_basis, VectorLegendrePDEBasis):
             t_leg = build_navier_all_orthant_m2m(bas.target_basis)
         else:
+            from volumential.fmm.taylor_m2l.legendre_basis import (
+                build_legendre_all_orthant_m2m,
+            )
+
             t_leg = build_legendre_all_orthant_m2m(
                 bas.target_basis, bas.target_basis
             )
@@ -3667,6 +3695,11 @@ class OrthonormalPDEFMM3D:
             m2m_src: np.ndarray | None = None
             l2l_tgt: np.ndarray | None = None
             if lev < nlev:
+                from volumential.fmm.taylor_m2l.legendre_basis import (
+                    LegendreBasisSpec,
+                    build_legendre_all_orthant_m2m,
+                )
+
                 bas_c = bases[lev + 1]
                 assert isinstance(bas_l.source_basis, LegendreBasisSpec)
                 assert isinstance(bas_c.source_basis, LegendreBasisSpec)
