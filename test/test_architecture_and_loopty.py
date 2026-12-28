@@ -89,8 +89,6 @@ _ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
         "volumential/fmm/fast_volume_pareto.py",
         "volumential/fmm/octree_bie_multigrid.py",
         "volumential/fmm/universal_target_specific.py",
-        "volumential/fmm/wideband_helmholtz_2d.py",
-        "volumential/fmm/wideband_helmholtz_3d.py",
     }
 )
 

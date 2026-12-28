@@ -51,10 +51,10 @@ def test_c99_stockham_fft_3d_accuracy() -> None:
         for sign in (-1, 1):
             rc = lib.test_fft_235_3d_c(
                 n,
-                wh3._ptr_f64(xr),
-                wh3._ptr_f64(xi),
-                wh3._ptr_f64(yr),
-                wh3._ptr_f64(yi),
+                xr,
+                xi,
+                yr,
+                yi,
                 sign,
             )
             assert rc == 0
@@ -384,3 +384,82 @@ def test_reusable_solver_thread_safety_validation_and_memory_ceiling() -> None:
         solver.evaluate(rhs_list[0], pg=3)
     with pytest.raises(ValueError, match="At least one"):
         solver.evaluate()
+
+
+def test_wideband_3d_loopty_multitarget_and_aot_manifest() -> None:
+    """Verify all 3D Loopty kernels across c/opencl/wasm and AOT manifest."""
+    from volumential.fmm import _wideband_3d_kernels as k3d
+
+    for kind in k3d._WIDEBAND_3D_KERNELS:
+        for tgt in ("c", "opencl", "wasm"):
+            sched = k3d.wideband_3d_schedule(kind, target=tgt)
+            ok, why = sched.buildable
+            assert ok, f"{kind} ({tgt}) not buildable: {why}"
+            for fact in sched.facts():
+                status = getattr(fact.status, "name", str(fact.status))
+                assert status not in ("REFUTED", "UNDECIDED"), (
+                    f"{kind} ({tgt}) bad fact status {status}: {fact}"
+                )
+
+    lib = k3d.load_wideband_3d_aot_helpers()
+    assert lib is not None
+    assert len(lib.manifest.external_modules) == 1
+    assert lib.manifest.external_modules[0].evidence == "external-c-unverified"
+    assert len(lib.manifest.artifacts) >= 1
+
+    # Also verify Loopty List-1 P2P kernels numerically against direct reference
+    from loopty import Rows
+
+    rng = np.random.default_rng(909)
+    n_p = 48
+    src_p = rng.uniform(-0.5, 0.5, (3, n_p))
+    chg_p = rng.standard_normal(n_p) + 1j * rng.standard_normal(n_p)
+    sx = np.ascontiguousarray(src_p[0], dtype=np.float64)
+    sy = np.ascontiguousarray(src_p[1], dtype=np.float64)
+    sz = np.ascontiguousarray(src_p[2], dtype=np.float64)
+    cr = np.ascontiguousarray(chg_p.real, dtype=np.float64)
+    ci = np.ascontiguousarray(chg_p.imag, dtype=np.float64)
+    t_ptr = np.array([0, 24, 48], dtype=np.int32)
+    s_idx = np.concatenate(
+        [np.arange(n_p, dtype=np.int32), np.arange(n_p, dtype=np.int32)]
+    )
+    s_ptr = np.array([0, n_p, 2 * n_p], dtype=np.int32)
+    pot_r = np.zeros(n_p, dtype=np.float64)
+    pot_i = np.zeros(n_p, dtype=np.float64)
+    gx_r = np.zeros(n_p, dtype=np.float64)
+    gx_i = np.zeros(n_p, dtype=np.float64)
+    gy_r = np.zeros(n_p, dtype=np.float64)
+    gy_i = np.zeros(n_p, dtype=np.float64)
+    gz_r = np.zeros(n_p, dtype=np.float64)
+    gz_i = np.zeros(n_p, dtype=np.float64)
+    p2p_g = k3d.native_c_wideband_3d_kernel(
+        "p2p_list1_helmholtz_grad", dtype_str="<f8", parallel=False, is_real_k=True
+    )
+    p2p_g(
+        Rows(s_idx, offsets=s_ptr),
+        sx,
+        sy,
+        sz,
+        Rows(sx, offsets=t_ptr),
+        Rows(sy, offsets=t_ptr),
+        Rows(sz, offsets=t_ptr),
+        cr,
+        ci,
+        3.5,
+        0.0,
+        Rows(pot_r, offsets=t_ptr),
+        Rows(pot_i, offsets=t_ptr),
+        Rows(gx_r, offsets=t_ptr),
+        Rows(gx_i, offsets=t_ptr),
+        Rows(gy_r, offsets=t_ptr),
+        Rows(gy_i, offsets=t_ptr),
+        Rows(gz_r, offsets=t_ptr),
+        Rows(gz_i, offsets=t_ptr),
+    )
+    ref_p, ref_g = direct_helmholtz_3d(
+        src_p, chg_p, k=3.5, pg=2, normalization="raw", num_threads=1
+    )
+    assert ref_g is not None
+    assert _rel_l2(pot_r + 1j * pot_i, ref_p) < 1e-13
+    grad_c = np.vstack([gx_r + 1j * gx_i, gy_r + 1j * gy_i, gz_r + 1j * gz_i])
+    assert _rel_l2(grad_c, ref_g) < 1e-13

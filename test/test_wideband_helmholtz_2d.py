@@ -56,12 +56,12 @@ def test_c99_hankel_and_stockham_fft_accuracy() -> None:
     h1i = np.empty_like(zr)
     lib.test_hankel01_batch_c(
         len(zs),
-        wh._ptr_f64(zr),
-        wh._ptr_f64(zi),
-        wh._ptr_f64(h0r),
-        wh._ptr_f64(h0i),
-        wh._ptr_f64(h1r),
-        wh._ptr_f64(h1i),
+        zr,
+        zi,
+        h0r,
+        h0i,
+        h1r,
+        h1i,
     )
     h0_ref = hankel1(0, zs)
     h1_ref = hankel1(1, zs)
@@ -80,10 +80,10 @@ def test_c99_hankel_and_stockham_fft_accuracy() -> None:
         for sign in (-1, 1):
             rc = lib.test_fft_235_c(
                 n,
-                wh._ptr_f64(xr),
-                wh._ptr_f64(xi),
-                wh._ptr_f64(yr),
-                wh._ptr_f64(yi),
+                xr,
+                xi,
+                yr,
+                yi,
                 sign,
             )
             assert rc == 0
@@ -441,3 +441,25 @@ def test_extreme_high_frequency_kd_30k_and_100k() -> None:
         assert max(res_ext.stats["level_orders"].values()) > min_p
         assert _rel_l2(res_ext.potential[tidx_c], ref_ext_p) < 1e-6
         assert np.all(np.isfinite(res_ext.potential))
+
+
+def test_wideband_2d_loopty_multitarget_and_aot_manifest() -> None:
+    """Verify all 2D Loopty kernels across c/opencl/wasm and AOT manifest."""
+    from volumential.fmm import _wideband_2d_kernels as k2d
+
+    for kind in k2d._WIDEBAND_2D_KERNELS:
+        for tgt in ("c", "opencl", "wasm"):
+            sched = k2d.wideband_2d_schedule(kind, target=tgt)
+            ok, why = sched.buildable
+            assert ok, f"{kind} ({tgt}) not buildable: {why}"
+            for fact in sched.facts():
+                status = getattr(fact.status, "name", str(fact.status))
+                assert status not in ("REFUTED", "UNDECIDED"), (
+                    f"{kind} ({tgt}) bad fact status {status}: {fact}"
+                )
+
+    lib = k2d.load_wideband_2d_aot_helpers()
+    assert lib is not None
+    assert len(lib.manifest.external_modules) == 1
+    assert lib.manifest.external_modules[0].evidence == "external-c-unverified"
+    assert len(lib.manifest.artifacts) >= 1
