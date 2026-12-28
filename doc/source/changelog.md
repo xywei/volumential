@@ -11,7 +11,8 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: Compiled calls that are checked once ({ref}`bound-calls`). With compiled C the
+: [#477](https://github.com/xywei/volumential/pull/477): compiled calls that are
+  checked once ({ref}`bound-calls`). With compiled C the
   engines {mod}`volumential.fmm.exp_m2l` and {mod}`volumential.fmm.taylor_m2l` and
   {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` keep their work arrays
   between solves, let Loopty check each kernel call once, and make the checked call
