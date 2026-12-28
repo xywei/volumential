@@ -293,10 +293,11 @@ class WaveTables:
     n_wave: int
     #: ``(panel, 36 transverse shifts, 2, lane)``.
     phase: np.ndarray
-    #: For each axis (z, y, x): small box sends, large leaf receives (List 3).
+    #: Small boxes send and large leaves receive in List 3, one entry for each axis
+    #: in the order z, y, x.
     small_send: tuple[WaveSide, ...]
     large_receive: tuple[WaveSide, ...]
-    #: Large leaf sends, small box receives (List 4).
+    #: Large leaves send and small boxes receive in List 4.
     large_send: tuple[WaveSide, ...]
     small_receive: tuple[WaveSide, ...]
 
@@ -755,7 +756,8 @@ def build_wave_batches(
 ) -> tuple[WaveBatch, ...]:
     """Sort the pairs of a list into batches.
 
-    :arg slot_s, slot_l: numbers of the small box and the large leaf of each pair.
+    :arg slot_s: number of the small box of each pair.
+    :arg slot_l: number of the large leaf of each pair.
     :arg position: ``(refinement, center of the large leaf minus center of the small
         box in half widths of the small box)`` for each pair.
     :arg tile: the number of tasks is filled up to a multiple of this.

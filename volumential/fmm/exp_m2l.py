@@ -5814,8 +5814,9 @@ class ExpM2LConfig:
         ``"symmetric"`` (one matrix per symmetry class of box positions, see
         :mod:`volumential.fmm.unequal_lists`), ``"stored"`` (one matrix per box
         position), or ``"auto"``. With ``backend="loopty-c"``, ``"auto"`` takes
-        plane waves for Laplace from ``quad_order=8`` on and else
-        ``"symmetric"``. With OpenCL it takes ``"stored"``.
+        plane waves for Laplace from ``quad_order=8`` on, if they need few
+        enough operations, and else ``"symmetric"``. With OpenCL it takes
+        ``"stored"``.
     """
 
     tol: float = 1e-9

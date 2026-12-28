@@ -66,9 +66,9 @@ _SYMMETRY_TOL: float = 1.0e-13
 
 #: ``"auto"`` takes plane waves from this many nodes per axis of a leaf, if they need
 #: at most this part of the multiply-adds of dense matrices. A multiply-add of the
-#: plane waves takes three to four times as long as one of a matrix product.
+#: plane waves takes three to five times as long as one of a matrix product.
 _WAVE_MIN_NODES: int = 8
-_WAVE_MAX_WORK: float = 0.3
+_WAVE_MAX_WORK: float = 0.18
 
 
 def check_unequal_lists_route(value: Any) -> str:
@@ -670,8 +670,8 @@ class UnequalLists:
         """Return the plan of the plane-wave route.
 
         ``"auto"`` looks at the pairs of the first list. If the tree is not 2:1
-        balanced, or too few pairs share their waves, both lists take the symmetric
-        route, and the result is None.
+        balanced, or the waves need too many operations, both lists take the
+        symmetric route, and the result is None.
         """
         from volumential.fmm import _unequal_waves_exec as ex
         from volumential.fmm.unequal_waves import (
@@ -713,7 +713,7 @@ class UnequalLists:
         dense = plan.n_pairs * plan.n_in * plan.n_out
         if undecided and plan.work > _WAVE_MAX_WORK * dense:
             self.route = "symmetric"
-            self.reason = "auto: too few box pairs share their plane waves"
+            self.reason = "auto: plane waves need too many operations on this tree"
             return None
         if self._native_c:
             return ex.WaveCRunner(plan)

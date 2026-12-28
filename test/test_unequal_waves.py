@@ -468,7 +468,7 @@ def test_auto_takes_plane_waves_where_they_are_faster(monkeypatch):
         assert _rel(_far_field(eng, w, f), ref) < 1e-13
         rep = eng.unequal_lists_report()
         assert (rep.route, max(rep.n_matrices)) == ("symmetric", 12)
-        assert "too few box pairs" in rep.reason
+        assert "too many operations" in rep.reason
     with monkeypatch.context() as patch:
 
         def unbalanced(offset):
