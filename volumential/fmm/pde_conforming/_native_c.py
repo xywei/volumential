@@ -363,7 +363,7 @@ def _octant_butterfly_knl(
 
 @lru_cache(maxsize=8)
 def _box_disp_mass_knl(val_dt_str: str) -> NativeCKernel:
-    k = pde_box_disp_mass.specialize(T_val_v=np.dtype(val_dt_str))
+    k = pde_box_disp_mass.specialize(T_val=np.dtype(val_dt_str))
     return compile_native_c_schedule(
         Schedule(k, target="c").parallel(k.b).with_host_isa()
     )

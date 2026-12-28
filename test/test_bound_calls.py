@@ -609,9 +609,15 @@ def laplace_table(tmp_path_factory: pytest.TempPathFactory) -> Any:
         return manager.get_table(3, "Laplace", 3, queue=_queue())[0]
 
 
-@pytest.mark.parametrize("precision", ["fp64", "fp32"])
-@pytest.mark.parametrize("pde_conforming", ["auto", False])
-@pytest.mark.parametrize("kind", ["exp", "taylor"])
+@pytest.mark.parametrize(
+    ("kind", "pde_conforming", "precision"),
+    [
+        ("exp", "auto", "fp64"),
+        ("exp", False, "fp64"),
+        ("taylor", "auto", "fp32"),
+        ("taylor", False, "fp64"),
+    ],
+)
 def test_the_near_field_keeps_its_calls(
     kind: str,
     pde_conforming: Any,

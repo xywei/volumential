@@ -11,7 +11,20 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
-: Plane waves for List 3 and List 4 of 3D Laplace
+: Compiled calls that are checked once ({ref}`bound-calls`). With compiled C the
+  engines {mod}`volumential.fmm.exp_m2l` and {mod}`volumential.fmm.taylor_m2l` and
+  {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` keep their work arrays
+  between solves, let Loopty check each kernel call once, and make the checked call
+  again in later solves. On trees with 64 to 3000 leaves a later solve is 1.25 to 4.2
+  times faster on one thread and 1.4 to 7.3 times on 4 threads, small trees most. A
+  program that solves once gains nothing: its first solve takes as long as before or up
+  to a tenth longer. Results are the same to the last bit. A solver keeps more memory
+  between two solves. Index arrays of its plans become read-only in the first solve,
+  and a second thread that uses the same solver waits for the first. OpenCL is
+  unchanged.
+
+: [#473](https://github.com/xywei/volumential/pull/473): plane waves for List 3 and
+  List 4 of 3D Laplace
   ({mod}`volumential.fmm.unequal_waves`). `ExpM2L` can now do these two lists of an
   adaptive tree with the plane waves of its same-level translations, at any order and
   in both precisions. The error stays below `tol`. With compiled C and `quad_order` of
@@ -24,7 +37,8 @@ Tables and numerics
   `"planewave"` forces the route and raises where it does not exist
   ({ref}`unequal-lists-planewave`).
 
-: List 3 and List 4 by symmetry class ({mod}`volumential.fmm.unequal_lists`). On
+: [#469](https://github.com/xywei/volumential/pull/469): List 3 and List 4 by symmetry
+  class ({mod}`volumential.fmm.unequal_lists`). On
   adaptive trees the engines {mod}`volumential.fmm.exp_m2l` and
   {mod}`volumential.fmm.taylor_m2l` kept one dense matrix for each relative position
   of a large leaf and a small box, 152 per list in 3D. With compiled C they now keep

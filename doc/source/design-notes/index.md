@@ -15,6 +15,7 @@ orbit-canonicalization
 windowed-channels
 identity-tables
 unequal-lists
+bound-calls
 ```
 
 - {doc}`loopty-kernels` — the 6-layer acyclic architecture, how to read
@@ -37,6 +38,8 @@ unequal-lists
 - {doc}`unequal-lists`: List 3 and List 4 of an adaptive tree with one matrix per
   symmetry class of box positions and one matrix product per class, or, for 3D
   Laplace at higher order, through plane waves.
+- {doc}`bound-calls`: why the second solve of a solver with compiled C is faster than
+  the first, what is kept between solves, and what is still checked.
 
 Everything on these pages is implemented and tested in the repository; nothing
 here is a plan, except a section titled "Scope of this release", which names

@@ -22,7 +22,7 @@
 #   wave8, wave9, wave10
 #         the kernel performance suites, by the number in the file name:
 #         test_wave2 to 8, test_wave9, and test_wave10 to 19.  wave9 also
-#         has test_unequal_*.py.
+#         has test_unequal_*.py and test_bound_calls.py.
 #   solvers
 #         the files that match SOLVERS_GLOBS below: boundary, cut-cell,
 #         layer-potential, RCIP, singular-lifting, fractional, PDE-conforming,
@@ -60,8 +60,8 @@ DMK_GLOBS=(
 # [2-8], not [1-8]: a 1 would match test_wave10*.py as well.
 WAVE8_GLOBS=('test_wave[2-8]*.py')
 # test_unequal_*.py run here and not in rest: they compile many 3D engines, and
-# this shard has the most memory to spare.
-WAVE9_GLOBS=('test_wave9*.py' 'test_unequal_*.py')
+# this shard has the most memory to spare.  test_bound_calls.py uses the same engines.
+WAVE9_GLOBS=('test_wave9*.py' 'test_unequal_*.py' 'test_bound_calls.py')
 WAVE10_GLOBS=('test_wave1[0-9]*.py')
 SOLVERS_GLOBS=(
   'test_compressed_*.py'
