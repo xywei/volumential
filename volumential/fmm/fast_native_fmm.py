@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
@@ -41,6 +42,7 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from volumential._runtime.native_c_backend import (
+    BoundCalls,
     HostScratchPool,
     NativeCUnavailableError,
     native_c_cache_dir,
@@ -2457,6 +2459,13 @@ class _PureHostExpM2LHierarchy:
             self._par_xor = np.zeros((1, 1), dtype=np.int32)
 
         self._scratch = HostScratchPool()
+        # Level arrays that stay where they are, and the bound calls on them.
+        self._levels: (
+            tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None
+        ) = None
+        self._bound: defaultdict[tuple[str, int], BoundCalls] = defaultdict(
+            BoundCalls
+        )
 
         # Build per-level active integer coordinates from leaves upward to level 2
         self.coords_by_level: dict[int, np.ndarray] = {}
@@ -2515,23 +2524,28 @@ class _PureHostExpM2LHierarchy:
         Returns
         -------
         tuple[np.ndarray, float, float, float]
-            ``(leaf_locals, t_m2m_s, t_m2l_s, t_l2l_s)``.
+            ``(leaf_locals, t_m2m_s, t_m2l_s, t_l2l_s)``. The next call
+            writes to the same ``leaf_locals`` again.
         """
         dt = self.work_dtype
         if self.level < 2:
             return np.zeros_like(leaf_mpoles, dtype=dt), 0.0, 0.0, 0.0
 
-        mpoles: dict[int, np.ndarray] = {
-            self.level: np.ascontiguousarray(leaf_mpoles, dtype=dt)
-        }
-        locals_by_lev: dict[int, np.ndarray] = {}
-        for lev in range(2, self.level):
-            n_b = int(self.coords_by_level[lev].shape[0])
-            mpoles[lev] = np.zeros((n_b, self.n_sh), dtype=dt)
-            locals_by_lev[lev] = np.zeros((n_b, self.n_sh), dtype=dt)
-        locals_by_lev[self.level] = np.zeros(
-            (int(self.coords_by_level[self.level].shape[0]), self.n_sh), dtype=dt
-        )
+        if self._levels is None:
+            shapes = {
+                lev: (int(self.coords_by_level[lev].shape[0]), self.n_sh)
+                for lev in range(2, self.nlevels)
+            }
+            self._levels = (
+                {lev: np.empty(sh, dtype=dt) for lev, sh in shapes.items()},
+                {lev: np.empty(sh, dtype=dt) for lev, sh in shapes.items()},
+            )
+        mpoles, locals_by_lev = self._levels
+        np.copyto(mpoles[self.level], leaf_mpoles, casting="same_kind")
+        for lev in range(2, self.nlevels):
+            if lev < self.level:
+                mpoles[lev].fill(0)
+            locals_by_lev[lev].fill(0)
 
         # Upward pass: M2M
         t0 = time.perf_counter()
@@ -2540,11 +2554,17 @@ class _PureHostExpM2LHierarchy:
             if hplan is None:
                 continue
             if hplan.use_rsr_m2m:
-                run_exp_rsr_m2m_native_c(
-                    None, hplan, mpoles[plev + 1], mpoles[plev], self._scratch
+                self._bound["m2m", plev].run(
+                    run_exp_rsr_m2m_native_c,
+                    None,
+                    hplan,
+                    mpoles[plev + 1],
+                    mpoles[plev],
+                    self._scratch,
                 )
             else:
-                run_exp_m2m_native_c(
+                self._bound["m2m", plev].run(
+                    run_exp_m2m_native_c,
                     None,
                     hplan,
                     self._wh_signs,
@@ -2558,7 +2578,8 @@ class _PureHostExpM2LHierarchy:
         # Far-field: 6-cone merge-and-shift ExpM2L
         t0 = time.perf_counter()
         for lev in range(2, self.nlevels):
-            run_exp_level_m2l_native_c(
+            self._bound["m2l", lev].run(
+                run_exp_level_m2l_native_c,
                 None,
                 self.m2l_plans[lev],
                 mpoles[lev],
@@ -2575,7 +2596,8 @@ class _PureHostExpM2LHierarchy:
             if hplan is None:
                 continue
             if hplan.use_rsr_m2m:
-                run_exp_rsr_l2l_native_c(
+                self._bound["l2l", plev].run(
+                    run_exp_rsr_l2l_native_c,
                     None,
                     hplan,
                     locals_by_lev[plev],
@@ -2583,7 +2605,8 @@ class _PureHostExpM2LHierarchy:
                     self._scratch,
                 )
             else:
-                run_exp_l2l_native_c(
+                self._bound["l2l", plev].run(
+                    run_exp_l2l_native_c,
                     None,
                     hplan,
                     self._wh_signs,

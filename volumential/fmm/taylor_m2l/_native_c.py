@@ -37,8 +37,10 @@ from loopty import (
 
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import (
+    BoundCalls,
     HostScratchPool,
     NativeCKernel,
+    call_directly,
     compile_native_c_kernel,
     per_box_rescale_native_c,
     zero_array_native_c,
@@ -3764,14 +3766,18 @@ def _run_precomp_e2e_csr_native_c(
     v_im: np.ndarray,
     *,
     use_fp16_storage: bool,
+    calls: BoundCalls | None = None,
 ) -> None:
     """Execute precomputed-shift diagonal E2E (FP64, FP32, FP16) in Native-C."""
+    on = call_directly if calls is None else calls.on
     if v_re.size == 0:
         return
     if use_fp16_storage:
+        if calls is not None:
+            calls.do_not_keep()
         wr_b, wr_s = per_box_rescale_native_c(w_re)
         wi_b, wi_s = per_box_rescale_native_c(w_im)
-        _e2e_precomp_fp16_knl()(
+        on(_e2e_precomp_fp16_knl())(
             w_re_bits=wr_b,
             w_im_bits=wi_b,
             w_re_scales=wr_s,
@@ -3784,7 +3790,7 @@ def _run_precomp_e2e_csr_native_c(
             v_im=v_im,
         )
         return
-    _e2e_precomp_knl(np.dtype(v_re.dtype).str)(
+    on(_e2e_precomp_knl(np.dtype(v_re.dtype).str))(
         w_re=w_re,
         w_im=w_im,
         phi_re=phi_re,
@@ -3960,8 +3966,11 @@ def run_taylor_m2m_native_c(
     mp_child: np.ndarray,
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: BoundCalls | None = None,
 ) -> None:
     """Run :math:`2^d` orthant Walsh--Hadamard M2M on host NumPy buffers."""
+    on = call_directly if calls is None else calls.on
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0:
         return
@@ -3969,14 +3978,14 @@ def run_taylor_m2m_native_c(
     n_orth = int(wh_signs.shape[0])
     n_modes_c = int(mp_child.shape[1])
     wh_buf = scratch_pool.get("wh_buf", (hplan.n_parents, n_orth, n_modes_c), dt)
-    _octant_wh_fwd_knl(dt.str)(
+    on(_octant_wh_fwd_knl(dt.str))(
         mpole_child=mp_child,
         child_ids=hplan.child_ids,
         child_valid=hplan.child_valid,
         wh_signs=wh_signs,
         wh_buf=wh_buf,
     )
-    _m2m_wh_knl(dt.str, True)(
+    on(_m2m_wh_knl(dt.str, True))(
         wh_buf=wh_buf,
         t_m2m=hplan.t_m2m,
         par_xor=hplan.par_xor if hplan.par_xor is not None else par_xor,
@@ -3992,8 +4001,11 @@ def run_taylor_l2l_native_c(
     loc_parent: np.ndarray,
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: BoundCalls | None = None,
 ) -> None:
     """Run :math:`2^d` orthant Walsh--Hadamard L2L on host NumPy buffers."""
+    on = call_directly if calls is None else calls.on
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     if hplan.n_parents == 0 or hplan.n_active_children == 0:
         return
@@ -4001,14 +4013,14 @@ def run_taylor_l2l_native_c(
     n_orth = int(wh_signs.shape[0])
     n_modes = int(loc_child.shape[1])
     wh_loc = scratch_pool.get("wh_loc", (hplan.n_parents, n_orth, n_modes), dt)
-    _l2l_wh_knl(dt.str)(
+    on(_l2l_wh_knl(dt.str))(
         loc_parent=loc_parent,
         src_parent=hplan.parent_local_ids,
         t_l2l_val=hplan.t_l2l_val,
         t_l2l_row=hplan.t_l2l_row,
         wh_loc=wh_loc,
     )
-    _octant_wh_bwd_knl(dt.str)(
+    on(_octant_wh_bwd_knl(dt.str))(
         wh_loc=wh_loc,
         wh_signs=wh_signs,
         child_parent_idx=hplan.active_child_parent,
@@ -4024,10 +4036,13 @@ def run_taylor_rsr_m2m_native_c(
     mp_child: np.ndarray,
     mp_parent: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: BoundCalls | None = None,
 ) -> None:
     """Run single-kernel parent-tiled (``tile_p = 8``) AVX-512 Fused Cyclic
     ``8 -> 4 -> 2 -> 1`` ``C · T_z`` RSR M2M on host NumPy buffers (zero
     OpenCL launches, zero global intermediate buffers)."""
+    on = call_directly if calls is None else calls.on
     _ = scratch_pool
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     n_par = int(hplan.n_parents)
@@ -4040,7 +4055,7 @@ def run_taylor_rsr_m2m_native_c(
     n_g8 = n_par // 8
     n_bulk = n_g8 * 8
     if n_g8 > 0:
-        _rsr_cyclic_m2m_knl(dt_str, 8)(
+        on(_rsr_cyclic_m2m_knl(dt_str, 8))(
             mpole_child=mp_child,
             child_ids=hplan.child_ids[:n_bulk].reshape((n_g8, 8, 2, 2, 2)),
             child_valid=hplan.child_valid[:n_bulk].reshape((n_g8, 8, 2, 2, 2)),
@@ -4063,7 +4078,7 @@ def run_taylor_rsr_m2m_native_c(
         )
     if n_bulk < n_par:
         n_tail = n_par - n_bulk
-        _rsr_cyclic_m2m_knl(dt_str, 1)(
+        on(_rsr_cyclic_m2m_knl(dt_str, 1))(
             mpole_child=mp_child,
             child_ids=hplan.child_ids[n_bulk:].reshape((n_tail, 1, 2, 2, 2)),
             child_valid=hplan.child_valid[n_bulk:].reshape((n_tail, 1, 2, 2, 2)),
@@ -4092,10 +4107,13 @@ def run_taylor_rsr_l2l_native_c(
     loc_parent: np.ndarray,
     loc_child: np.ndarray,
     scratch_pool: HostScratchPool,
+    *,
+    calls: BoundCalls | None = None,
 ) -> None:
     """Run single-kernel parent-tiled (``tile_p = 8``) AVX-512 Fused Cyclic
     ``1 -> 2 -> 4 -> 8`` ``C · T_z`` RSR L2L on host NumPy buffers (zero
     OpenCL launches, zero global intermediate buffers)."""
+    on = call_directly if calls is None else calls.on
     _ = scratch_pool
     hplan = _mirror_hierarchy_plan(queue, hplan_dev)
     n_par = int(hplan.n_parents)
@@ -4113,7 +4131,7 @@ def run_taylor_rsr_l2l_native_c(
         and hplan.grp_child_bi_bulk8 is not None
         and hplan.grp_child_oct_bulk8 is not None
     ):
-        _rsr_cyclic_l2l_knl(dt_str, 8)(
+        on(_rsr_cyclic_l2l_knl(dt_str, 8))(
             loc_parent=loc_parent,
             src_parent=hplan.parent_local_ids[:n_bulk].reshape((n_g8, 8)),
             ch_sz=rsr.ch_sz,
@@ -4146,7 +4164,7 @@ def run_taylor_rsr_l2l_native_c(
         and hplan.grp_child_oct_tail1 is not None
     ):
         n_tail = n_par - n_bulk
-        _rsr_cyclic_l2l_knl(dt_str, 1)(
+        on(_rsr_cyclic_l2l_knl(dt_str, 1))(
             loc_parent=loc_parent,
             src_parent=hplan.parent_local_ids[n_bulk:].reshape((n_tail, 1)),
             ch_sz=rsr.ch_sz,
@@ -4636,8 +4654,11 @@ def run_taylor_level_bessel_exp_m2l_native_c(
     n_modes: int,
     use_fp16_e2e: bool,
     scratch_pool: HostScratchPool,
+    calls: BoundCalls | None = None,
 ) -> None:
     """Execute Legendre Spherical Bessel :math:`2d`-cone M2L on host NumPy."""
+    on = call_directly if calls is None else calls.on
+    zero = zero_array_native_c if calls is None else calls.zero
     plan_lv = _mirror_level_m2l_plan(queue, plan_lv_dev)
     if not plan_lv.has_work or plan_lv.n_src_lev == 0:
         return
@@ -4655,13 +4676,13 @@ def run_taylor_level_bessel_exp_m2l_native_c(
     one = 1.0
     g_scale = float(ops.global_scale)
 
-    sparse_ow = _sparse_apply_knl(dt_str, False)
-    sparse_acc = _sparse_apply_knl(dt_str, True)
-    t2e_rad = _t2e_bessel_radial_knl(dt_str)
-    t2e_az = _t2e_azimuthal_knl(dt_str)
-    e2t_az = _e2t_azimuthal_knl(dt_str)
-    e2t_rad_ow = _e2t_bessel_radial_knl(dt_str, False)
-    e2t_rad_acc = _e2t_bessel_radial_knl(dt_str, True)
+    sparse_ow = on(_sparse_apply_knl(dt_str, False))
+    sparse_acc = on(_sparse_apply_knl(dt_str, True))
+    t2e_rad = on(_t2e_bessel_radial_knl(dt_str))
+    t2e_az = on(_t2e_azimuthal_knl(dt_str))
+    e2t_az = on(_e2t_azimuthal_knl(dt_str))
+    e2t_rad_ow = on(_e2t_bessel_radial_knl(dt_str, False))
+    e2t_rad_acc = on(_e2t_bessel_radial_knl(dt_str, True))
 
     rot_tmp = scratch_pool.get("b_rot_tmp", (n_b, n_modes), dt)
     loc_rot = scratch_pool.get("b_loc_rot", (n_b, n_modes), dt)
@@ -4675,13 +4696,13 @@ def run_taylor_level_bessel_exp_m2l_native_c(
         c_neg0_t = scratch_pool.get("b_c_neg0_t", (n_g8, n_lam, n_ch_p, 8), dt)
         d_pos0_t = scratch_pool.get("b_d_pos0_t", (n_g8, n_lam, n_ch_p, 8), dt)
         d_neg0_t = scratch_pool.get("b_d_neg0_t", (n_g8, n_lam, n_ch_p, 8), dt)
-        t2e_rad_t = _bessel_m2e_rad_tiled_knl(dt_str, 8)
-        t2e_az_t = _bessel_m2e_az_tiled_knl(dt_str, 8)
-        e2t_az_t = _bessel_e2l_az_tiled_knl(dt_str, 8)
-        e2t_rad_t_ow = _bessel_e2l_rad_tiled_knl(dt_str, False, 8)
-        e2t_rad_t_acc = _bessel_e2l_rad_tiled_knl(dt_str, True, 8)
-        wig_ow = _bessel_wigner_axpy_knl(dt_str, False)
-        wig_acc = _bessel_wigner_axpy_knl(dt_str, True)
+        t2e_rad_t = on(_bessel_m2e_rad_tiled_knl(dt_str, 8))
+        t2e_az_t = on(_bessel_m2e_az_tiled_knl(dt_str, 8))
+        e2t_az_t = on(_bessel_e2l_az_tiled_knl(dt_str, 8))
+        e2t_rad_t_ow = on(_bessel_e2l_rad_tiled_knl(dt_str, False, 8))
+        e2t_rad_t_acc = on(_bessel_e2l_rad_tiled_knl(dt_str, True, 8))
+        wig_ow = on(_bessel_wigner_axpy_knl(dt_str, False))
+        wig_acc = on(_bessel_wigner_axpy_knl(dt_str, True))
     else:
         c_pos0_t = c_neg0_t = d_pos0_t = d_neg0_t = None
         t2e_rad_t = t2e_az_t = e2t_az_t = e2t_rad_t_ow = e2t_rad_t_acc = None
@@ -4817,11 +4838,11 @@ def run_taylor_level_bessel_exp_m2l_native_c(
         ):
             if not is_active:
                 if use_tiled_bulk and dr0_t is not None:
-                    zero_array_native_c(dr0_t)
+                    zero(dr0_t)
                 if dr0 is not None:
-                    zero_array_native_c(dr0)
+                    zero(dr0)
                 if is_bih and dr1 is not None:
-                    zero_array_native_c(dr1)
+                    zero(dr1)
                 continue
 
             if use_tiled_bulk:
@@ -4886,7 +4907,7 @@ def run_taylor_level_bessel_exp_m2l_native_c(
                     csr_c.pair_sbox_rows is not None
                     and csr_c.pair_cid_rows is not None
                 )
-                _e2e_bih_sep_knl(dt_str)(
+                on(_e2e_bih_sep_knl(dt_str))(
                     w0_re=w0_re,
                     w0_im=w0_im,
                     w1_re=w1_re,
@@ -4925,7 +4946,7 @@ def run_taylor_level_bessel_exp_m2l_native_c(
                     q_im = scratch_pool.get(
                         "ms_q_im", (ms_z.n_tgt_slabs, n_exp_ax), dt
                     )
-                    _e2e_merge_knl(dt_str)(
+                    on(_e2e_merge_knl(dt_str))(
                         w_re=w0_re,
                         w_im=w0_im,
                         slab_children=ms_z.src_children,
@@ -4945,8 +4966,9 @@ def run_taylor_level_bessel_exp_m2l_native_c(
                         q_re,
                         q_im,
                         use_fp16_storage=use_fp16_e2e,
+                        calls=calls,
                     )
-                    _e2e_split_z_knl(dt_str)(
+                    on(_e2e_split_z_knl(dt_str))(
                         q_re=q_re,
                         q_im=q_im,
                         tgt_slab0=ms_z.tgt_slab0,
@@ -4973,7 +4995,7 @@ def run_taylor_level_bessel_exp_m2l_native_c(
                     q_im = scratch_pool.get(
                         "ms_q_im", (ms_y.n_tgt_slabs, n_exp_ax), dt
                     )
-                    _e2e_merge_knl(dt_str)(
+                    on(_e2e_merge_knl(dt_str))(
                         w_re=w0_re,
                         w_im=w0_im,
                         slab_children=ms_y.src_children,
@@ -4993,8 +5015,9 @@ def run_taylor_level_bessel_exp_m2l_native_c(
                         q_re,
                         q_im,
                         use_fp16_storage=use_fp16_e2e,
+                        calls=calls,
                     )
-                    _e2e_split_y_knl(dt_str)(
+                    on(_e2e_split_y_knl(dt_str))(
                         q_re=q_re,
                         q_im=q_im,
                         tgt_slab=ms_y.tgt_slab,
@@ -5020,6 +5043,7 @@ def run_taylor_level_bessel_exp_m2l_native_c(
                         v0_re,
                         v0_im,
                         use_fp16_storage=use_fp16_e2e,
+                        calls=calls,
                     )
 
             if use_tiled_bulk:
@@ -5212,7 +5236,7 @@ def run_taylor_level_bessel_exp_m2l_native_c(
         const_sc = float(
             ops.global_scale * ops.monopole_const * (ops.monopole_b_norm**2)
         )
-        _bih_monopole_knl(dt_str)(
+        on(_bih_monopole_knl(dt_str))(
             mpole=mp_lev,
             pair_sbox=plan_lv.all_cousins_sbox_rows,
             zero_mode=bh.zero_mode,

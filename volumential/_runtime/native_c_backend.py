@@ -21,7 +21,7 @@ import os
 import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Literal
 from weakref import WeakKeyDictionary
@@ -338,6 +338,71 @@ class NativeCKernel:
 
     def __repr__(self) -> str:
         return repr(self._inner)
+
+
+class BoundCalls:
+    """The compiled calls of one stage on fixed arrays, bound in the first run.
+
+    A stage driver takes its kernels through :meth:`on`. The first :meth:`run`
+    executes the driver, binds each call with :meth:`NativeCKernel.bind`, and
+    keeps it. Loopty checks all arguments when a call is bound. A later run with
+    the same arguments makes the same calls again and does not enter the driver.
+    Each of them still compares the address and the layout of its arrays.
+
+    The index arrays of the plan must not change after the first run.
+    """
+
+    def __init__(self) -> None:
+        self._args: tuple[Any, ...] | None = None
+        self._steps: list[Callable[[], Any]] = []
+        self._can_bind = True
+
+    def run(self, driver: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+        """Run *driver* on *args*, from the kept calls if there are any."""
+        if (
+            self._args is not None
+            and len(args) == len(self._args)
+            and all(a is b for a, b in zip(args, self._args, strict=True))
+        ):
+            for step in self._steps:
+                step()
+            return
+        self._args = None
+        self._steps = []
+        self._can_bind = True
+        driver(*args, calls=self, **kwargs)
+        if self._can_bind:
+            self._args = args
+        else:
+            self._steps = []
+
+    def on(self, kern: NativeCKernel) -> Callable[..., None]:
+        """Return *kern* as a function that binds, calls and keeps."""
+
+        def call(**kwargs: Any) -> None:
+            if not self._can_bind:
+                kern(**kwargs)
+                return
+            step = kern.bind(**kwargs)
+            step()
+            self._steps.append(step)
+
+        return call
+
+    def zero(self, arr: np.ndarray) -> None:
+        """Zero *arr* now and in each later run."""
+        step = partial(zero_array_native_c, arr)
+        step()
+        self._steps.append(step)
+
+    def do_not_keep(self) -> None:
+        """Say that the driver does work which is not a call on fixed arrays."""
+        self._can_bind = False
+
+
+def call_directly(kern: NativeCKernel) -> Callable[..., None]:
+    """Return *kern*: what a driver uses in place of :meth:`BoundCalls.on`."""
+    return kern
 
 
 def _wrap_native_c_kernel(inner: _loopty_nc.NativeCKernel) -> NativeCKernel:

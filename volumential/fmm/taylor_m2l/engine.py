@@ -9,7 +9,9 @@ import logging
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace as dataclass_replace
 from functools import lru_cache
 from typing import Any, Literal, cast
@@ -30,6 +32,7 @@ from volumential._runtime.device import (
     to_host,
 )
 from volumential._runtime.native_c_backend import (
+    BoundCalls,
     CPUBackend,
     HostScratchPool,
     NativeCUnavailableError,
@@ -874,7 +877,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             )
 
             t_s = time.perf_counter()
-            mpoles = w.multipole_expansion_zeros()
+            mpoles = w._stage_level_zeros("mpole")
             src_w0_h = np.ascontiguousarray(to_host(w.queue, src_weights[0]))
             src_raw_h, src_act_h = self._encode_src_modes_native_c(
                 src_w0_h, is_weighted=True
@@ -1474,6 +1477,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self.source_extra_kwargs: dict[str, Any] = {}
         self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(self.queue))
         self._nc_scratch: HostScratchPool = HostScratchPool()
+        # During solve() the native-C stages work on level arrays that the engine
+        # keeps, so that their calls are bound once.
+        self._keep_level_arrays = False
+        self._kept_levels: dict[str, _LevelExpansionList] = {}
+        self._bound_calls: defaultdict[tuple[str, int], BoundCalls] = defaultdict(
+            BoundCalls
+        )
 
         # Build or reuse Wave-9c NativeFMMPlan first so spatial dim is known
         if isinstance(tree_or_plan, NativeFMMPlan):
@@ -2293,6 +2303,36 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Allocate per-level zeroed Cartesian Taylor local arrays."""
         return self.multipole_expansion_zeros()
 
+    def _stage_level_zeros(self, name: str) -> _LevelExpansionList:
+        """Return zeroed level arrays: the kept ones in :meth:`solve`, else new."""
+        if not self._keep_level_arrays:
+            return self.multipole_expansion_zeros()
+        levels = self._kept_levels.get(name)
+        if levels is None:
+            levels = self._kept_levels[name] = self.multipole_expansion_zeros()
+        else:
+            for arr in levels:
+                arr.fill(0)
+        return levels
+
+    @contextmanager
+    def _level_arrays_kept(self) -> Iterator[None]:
+        """Let the stages of one real native-C pass share the kept level arrays."""
+        self._keep_level_arrays = self._use_native_c and not self.is_complex
+        try:
+            yield
+        finally:
+            self._keep_level_arrays = False
+
+    def _run_native_c_stage(
+        self, name: str, level: int, driver: Any, *args: Any, **kwargs: Any
+    ) -> None:
+        """Run a native-C stage driver, with bound calls on the kept arrays."""
+        if self._keep_level_arrays:
+            self._bound_calls[name, level].run(driver, *args, **kwargs)
+        else:
+            driver(*args, **kwargs)
+
     def output_zeros(self) -> Any:
         """Allocate zeroed potential output array in tree target order."""
         if self._use_native_c:
@@ -2928,7 +2968,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             from volumential.fmm.taylor_m2l._native_c import run_taylor_p2m_native_c
 
             t_s = time.perf_counter()
-            mpoles = self.multipole_expansion_zeros()
+            mpoles = self._stage_level_zeros("mpole")
             lstarts = (
                 self.traversal._structural_host["level_start_source_box_nrs"]
                 if level_start_source_box_nrs
@@ -3229,7 +3269,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             self._nc_scratch,
                         )
                     else:
-                        run_taylor_rsr_m2m_native_c(
+                        self._run_native_c_stage(
+                            "m2m",
+                            parent_lev,
+                            run_taylor_rsr_m2m_native_c,
                             self.queue,
                             hplan,
                             mpoles[hplan.child_level],
@@ -3272,7 +3315,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         self._nc_scratch,
                     )
                 else:
-                    run_taylor_m2m_native_c(
+                    self._run_native_c_stage(
+                        "m2m",
+                        parent_lev,
+                        run_taylor_m2m_native_c,
                         self.queue,
                         hplan,
                         self._wh_signs_host,
@@ -5124,7 +5170,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
 
             t_s = time.perf_counter()
-            local_exps = self.local_expansion_zeros()
+            local_exps = self._stage_level_zeros("local")
             lstarts = (
                 self.traversal._structural_host[
                     "level_start_target_or_target_parent_box_nrs"
@@ -5144,7 +5190,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     continue
                 nm_lv = self.n_modes_for_level(lev)
                 if plan_lv.bessel_ops is not None:
-                    run_taylor_level_bessel_exp_m2l_native_c(
+                    self._run_native_c_stage(
+                        "m2l",
+                        lev,
+                        run_taylor_level_bessel_exp_m2l_native_c,
                         self.queue,
                         plan_lv,
                         mpole_exps[lev],
@@ -6630,7 +6679,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                             self._nc_scratch,
                         )
                     else:
-                        run_taylor_rsr_l2l_native_c(
+                        self._run_native_c_stage(
+                            "l2l",
+                            parent_lev,
+                            run_taylor_rsr_l2l_native_c,
                             self.queue,
                             hplan,
                             local_exps[parent_lev],
@@ -6673,7 +6725,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                         self._nc_scratch,
                     )
                 else:
-                    run_taylor_l2l_native_c(
+                    self._run_native_c_stage(
+                        "l2l",
+                        parent_lev,
+                        run_taylor_l2l_native_c,
                         self.queue,
                         hplan,
                         self._wh_signs_host,
@@ -7008,7 +7063,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             n_fields=len(sw),
             check_finite=eff_check_finite,
             canonical_src_weights=canonical_src_weights,
-        ):
+        ), self._level_arrays_kept():
             mpole_exps, fut = self.form_multipoles(
                 adapter.level_start_source_box_nrs, adapter.source_boxes, sw
             )
