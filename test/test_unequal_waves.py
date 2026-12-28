@@ -454,17 +454,17 @@ def test_auto_takes_plane_waves_where_they_are_faster(monkeypatch):
         ),
     ]
     for kw, route, reason in cases:
-        eng = _solver(plan, 8, 1e-4, "auto", **kw)
+        eng = _solver(plan, 8, 1e-7, "auto", **kw)
         _far_field(eng, w, f)
         rep = eng.unequal_lists_report()
         assert rep.route == route
         assert reason in rep.reason
         assert min(rep.n_pairs) > 0
 
-    ref = _far_field(_solver(plan, 8, 1e-4, "symmetric"), w, f)
+    ref = _far_field(_solver(plan, 8, 1e-7, "symmetric"), w, f)
     with monkeypatch.context() as patch:
         patch.setattr(ul, "_WAVE_MAX_WORK", 0.0)
-        eng = _solver(plan, 8, 1e-4, "auto")
+        eng = _solver(plan, 8, 1e-7, "auto")
         assert _rel(_far_field(eng, w, f), ref) < 1e-13
         rep = eng.unequal_lists_report()
         assert (rep.route, max(rep.n_matrices)) == ("symmetric", 12)
@@ -475,11 +475,11 @@ def test_auto_takes_plane_waves_where_they_are_faster(monkeypatch):
             raise uw.UnbalancedTreeError
 
         patch.setattr(uw, "wave_directions", unbalanced)
-        eng = _solver(plan, 8, 1e-4, "auto")
+        eng = _solver(plan, 8, 1e-7, "auto")
         assert _rel(_far_field(eng, w, f), ref) < 1e-13
         assert "2:1 balanced" in eng.unequal_lists_report().reason
         with pytest.raises(ValueError, match="2:1 balanced"):
-            _far_field(_solver(plan, 8, 1e-4, "planewave"), w, f)
+            _far_field(_solver(plan, 8, 1e-7, "planewave"), w, f)
 
     route, reason = resolve_unequal_lists_route(
         "auto", backend="loopty-c", waves=True, quad_order=7
