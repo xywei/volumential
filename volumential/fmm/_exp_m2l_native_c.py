@@ -95,11 +95,13 @@ def _unpack_fp16_expr(bits: Any, scale: Any) -> Any:
     _n_ch_im_e,
     _n_exp_e,
     _n_cids_e,
+    _n_ftz_e,
+    _n_one_e,
 ) = dims(
     "n_boxes_e n_g_e n_gp_e n_gp8_e n_par_e n_par8_e n_par_box_e n_ch_box_e "
     "n_act_ch_e n_src_e n_tgt_e n_slabs_e n_merge_k_e n_lam_e n_sh_e "
     "n_sh_ev_e n_sh_od_e n_deg_e n_bw_e k_rad_e "
-    "k_rad_o n_ch_e n_ch_re_e n_ch_im_e n_exp_e n_cids_e"
+    "k_rad_o n_ch_e n_ch_re_e n_ch_im_e n_exp_e n_cids_e n_ftz_e n_one_e"
 )
 
 _pairs_e = Ragged("pairs_e")
@@ -122,6 +124,14 @@ _rsr_slot_e = Ragged("rsr_slot_e")
 #: L1-friendly scratch capacities for even/odd packed radial harmonics.
 _TILED_SH_HALF_BUCKETS: tuple[int, ...] = (64, 160, 320, 600)
 _MAX_TILED_SH_HALF: int = _TILED_SH_HALF_BUCKETS[-1]
+
+#: L1-friendly scratch capacities for real/imag azimuthal channel halves.
+_TILED_CH_HALF_BUCKETS: tuple[int, ...] = (32, 64, 128)
+_DEFAULT_TILED_CH_HALF: int = _TILED_CH_HALF_BUCKETS[0]
+
+#: L1-friendly scratch capacities for box-tiled Wigner axis rotations.
+_WIGNER_SH_BUCKETS: tuple[int, ...] = (128, 400, 700, 1400)
+_DEFAULT_WIGNER_SH: int = _WIGNER_SH_BUCKETS[1]
 
 #: L1/L2-resident per-parent scratch capacities for fused 4-diagonal RSR M2M/L2L.
 _RSR_SH_BUCKETS: tuple[int, ...] = (128, 400, 700, 1400, 2704)
@@ -149,6 +159,24 @@ def _select_tiled_sh_half_cap(n_sh_ev: int, n_sh_od: int) -> int | None:
     """Return the smallest scratch bucket covering *n_sh_ev* and *n_sh_od*."""
     need = max(int(n_sh_ev), int(n_sh_od))
     for cap in _TILED_SH_HALF_BUCKETS:
+        if need <= cap:
+            return cap
+    return None
+
+
+def _select_tiled_ch_half_cap(n_ch_re: int, n_ch_im: int) -> int | None:
+    """Return the smallest scratch bucket covering *n_ch_re* and *n_ch_im*."""
+    need = max(int(n_ch_re), int(n_ch_im))
+    for cap in _TILED_CH_HALF_BUCKETS:
+        if need <= cap:
+            return cap
+    return None
+
+
+def _select_wigner_sh_cap(n_sh: int) -> int | None:
+    """Return the smallest L1 scratch bucket covering *n_sh* for tiled Wigner."""
+    need = int(n_sh)
+    for cap in _WIGNER_SH_BUCKETS:
         if need <= cap:
             return cap
     return None
@@ -1011,6 +1039,77 @@ def exp_wigner_rotate_cpu_kernel(
 
 
 @kernel
+def exp_wigner_rotate_tiled_cpu_kernel(
+    inp: Arr[Fin[_n_g_e], Fin[tile_b], Fin[_n_sh_e], _T_val_e],  # noqa: F821
+    w_val: Arr[Fin[_n_bw_e], Fin[_n_sh_e], _T_mat_e],
+    w_col: Arr[Fin[_n_bw_e], Fin[_n_sh_e], Fin[_n_sh_e]],
+    out: Arr[Fin[_n_g_e], Fin[tile_b], Fin[_n_sh_e], _T_out_e],  # noqa: F821
+    *,
+    tile_b: Const[int] = 8,
+    max_sh: Const[int] = _DEFAULT_WIGNER_SH,
+    accumulate: Const[bool] = False,
+):
+    """Box-tiled gather-free AVX-512 Wigner axis rotation (8x table reuse)."""
+    for g in out.dom:
+        if _n_sh_e <= max_sh:
+            inp_t = scratch((max_sh, tile_b), dtype=_T_val_e)
+            out_t = scratch((max_sh, tile_b), dtype=_T_out_e)
+            for s0 in w_val.dom[0]:
+                for bi_l in out.dom[g]:
+                    inp_t[s0, bi_l] = inp[g, bi_l, s0]
+                    out_t[s0, bi_l] = 0.0
+            for k in w_val.dom:
+                for r in w_val.dom[k]:
+                    wv = let(w_val[k, r])
+                    wc = w_col[k, r]
+                    if wc < max_sh:
+                        for bi in out.dom[g]:
+                            out_t[r, bi] += wv * inp_t[wc, bi]
+            for r_o in w_val.dom[0]:
+                for bi_o in out.dom[g]:
+                    if accumulate:
+                        out[g, bi_o, r_o] += out_t[r_o, bi_o]
+                    else:
+                        out[g, bi_o, r_o] = out_t[r_o, bi_o]
+
+
+@kernel
+def _exp_copy_rows_cpu_kernel(
+    src: Arr[Fin[_n_boxes_e], Fin[_n_sh_e], _T_val_e],
+    dst: Arr[Fin[_n_boxes_e], Fin[_n_sh_e], _T_out_e],
+):
+    """Copy a contiguous ``(n_boxes, n_sh)`` expansion slice in parallel."""
+    for b in dst.dom:
+        for s in dst.dom[b]:
+            dst[b, s] = src[b, s]
+
+
+@kernel
+def _exp_accum_rows_cpu_kernel(
+    src: Arr[Fin[_n_boxes_e], Fin[_n_sh_e], _T_val_e],
+    dst: Arr[Fin[_n_boxes_e], Fin[_n_sh_e], _T_out_e],
+):
+    """Accumulate ``dst += src`` over a contiguous ``(n_boxes, n_sh)`` slice."""
+    for b in dst.dom:
+        for s in dst.dom[b]:
+            dst[b, s] += src[b, s]
+
+
+@kernel
+def flush_fp32_subnormals_cpu_kernel(
+    x: Arr[Fin[_n_ftz_e], _T_val_e],
+    thresh: Arr[Fin[_n_one_e], _T_val_e],
+    out: Arr[Fin[_n_ftz_e], _T_val_e],
+):
+    """Flush float32 values with ``|x[i]| < thresh[0]`` to exact zero."""
+    for i in out.dom:
+        if _n_one_e >= 1:
+            t = let(thresh[0])
+            v = let(x[i])
+            out[i] = 0.0 if abs(v) < t else v
+
+
+@kernel
 def exp_m2e_radial_cpu_kernel(
     mpole: Arr[Fin[_n_boxes_e], Fin[_n_sh_e], _T_val_e],
     rad_even_val: Arr[Fin[_n_lam_e], Fin[_k_rad_e], Fin[_n_ch_e], _T_mat_e],
@@ -1141,30 +1240,66 @@ def exp_m2e_azimuthal_tiled_cpu_kernel(
     w_im: Arr[Fin[_n_g_e], Fin[tile_b], Fin[_n_exp_e], _T_out_e],  # noqa: F821
     *,
     tile_b: Const[int] = 8,
+    max_ch: Const[int] = _DEFAULT_TILED_CH_HALF,
 ):
-    """Box-tiled AVX-512 parity-packed azimuthal M2E (8x az-table reuse)."""
+    """Box-tiled L1-packed parity-packed azimuthal M2E (8x az-table reuse)."""
     for g in w_re.dom:
-        for j in ring_mode_idx.dom:
-            for r in ring_mode_idx.dom[j]:
-                mu = ring_mode_idx[j, r]
-                acc_re = scratch(Fin[tile_b], dtype=_T_out_e)
-                acc_im = scratch(Fin[tile_b], dtype=_T_out_e)
-                for bi0 in acc_re.dom:
-                    acc_re[bi0] = 0.0
-                    acc_im[bi0] = 0.0
-                for ce in ch_re_idx.dom:
-                    c_e = ch_re_idx[ce]
-                    ae = let(az_re_t[mu, ce])
-                    for bi in acc_re.dom:
-                        acc_re[bi] += ae * c_ring_t[g, j, c_e, bi]
-                for co in ch_im_idx.dom:
-                    c_o = ch_im_idx[co]
-                    ao = let(az_im_t[mu, co])
-                    for bi2 in acc_im.dom:
-                        acc_im[bi2] += ao * c_ring_t[g, j, c_o, bi2]
-                for bi_o in acc_re.dom:
-                    w_re[g, bi_o, mu] = acc_re[bi_o]
-                    w_im[g, bi_o, mu] = acc_im[bi_o]
+        if _n_ch_re_e <= max_ch and _n_ch_im_e <= max_ch:
+            c_re_loc = scratch((max_ch, tile_b), dtype=_T_val_e)
+            c_im_loc = scratch((max_ch, tile_b), dtype=_T_val_e)
+            for j in ring_mode_idx.dom:
+                for ce0 in ch_re_idx.dom:
+                    c_e0 = ch_re_idx[ce0]
+                    for bi_l0 in w_re.dom[g]:
+                        c_re_loc[ce0, bi_l0] = c_ring_t[g, j, c_e0, bi_l0]
+                for co0 in ch_im_idx.dom:
+                    c_o0 = ch_im_idx[co0]
+                    for bi_l1 in w_re.dom[g]:
+                        c_im_loc[co0, bi_l1] = c_ring_t[g, j, c_o0, bi_l1]
+                for r in ring_mode_idx.dom[j]:
+                    mu = ring_mode_idx[j, r]
+                    acc_re = scratch(Fin[tile_b], dtype=_T_out_e)
+                    acc_im = scratch(Fin[tile_b], dtype=_T_out_e)
+                    for bi0 in acc_re.dom:
+                        acc_re[bi0] = 0.0
+                        acc_im[bi0] = 0.0
+                    for ce in ch_re_idx.dom:
+                        ae = let(az_re_t[mu, ce])
+                        for bi in acc_re.dom:
+                            acc_re[bi] += ae * c_re_loc[ce, bi]
+                    for co in ch_im_idx.dom:
+                        ao = let(az_im_t[mu, co])
+                        for bi2 in acc_im.dom:
+                            acc_im[bi2] += ao * c_im_loc[co, bi2]
+                    for bi_o in acc_re.dom:
+                        w_re[g, bi_o, mu] = acc_re[bi_o]
+                        w_im[g, bi_o, mu] = acc_im[bi_o]
+        else:
+            for j_fb in ring_mode_idx.dom:
+                for r_fb in ring_mode_idx.dom[j_fb]:
+                    mu_fb = ring_mode_idx[j_fb, r_fb]
+                    acc_re_fb = scratch(Fin[tile_b], dtype=_T_out_e)
+                    acc_im_fb = scratch(Fin[tile_b], dtype=_T_out_e)
+                    for bi0_fb in acc_re_fb.dom:
+                        acc_re_fb[bi0_fb] = 0.0
+                        acc_im_fb[bi0_fb] = 0.0
+                    for ce_fb in ch_re_idx.dom:
+                        c_e_fb = ch_re_idx[ce_fb]
+                        ae_fb = let(az_re_t[mu_fb, ce_fb])
+                        for bi_fb in acc_re_fb.dom:
+                            acc_re_fb[bi_fb] += (
+                                ae_fb * c_ring_t[g, j_fb, c_e_fb, bi_fb]
+                            )
+                    for co_fb in ch_im_idx.dom:
+                        c_o_fb = ch_im_idx[co_fb]
+                        ao_fb = let(az_im_t[mu_fb, co_fb])
+                        for bi2_fb in acc_im_fb.dom:
+                            acc_im_fb[bi2_fb] += (
+                                ao_fb * c_ring_t[g, j_fb, c_o_fb, bi2_fb]
+                            )
+                    for bi_o_fb in acc_re_fb.dom:
+                        w_re[g, bi_o_fb, mu_fb] = acc_re_fb[bi_o_fb]
+                        w_im[g, bi_o_fb, mu_fb] = acc_im_fb[bi_o_fb]
 
 
 @kernel
@@ -1741,6 +1876,38 @@ def _spec_exp_wigner(dt: np.dtype[Any], accumulate: bool) -> tuple[Any, Any]:
     return k, lambda s: s.parallel(k.b).simd(k.r).with_host_isa()
 
 
+def _spec_exp_wigner_tiled(
+    dt: np.dtype[Any],
+    accumulate: bool,
+    tile_b: int = 8,
+    max_sh: int = _DEFAULT_WIGNER_SH,
+) -> tuple[Any, Any]:
+    k = exp_wigner_rotate_tiled_cpu_kernel.specialize(
+        T_val_e=dt,
+        T_mat_e=dt,
+        T_out_e=dt,
+        tile_b=int(tile_b),
+        max_sh=int(max_sh),
+        accumulate=bool(accumulate),
+    )
+    return k, lambda s: s.parallel(k.g).simd(k.bi).with_host_isa()
+
+
+def _spec_exp_copy_rows(dt: np.dtype[Any]) -> tuple[Any, Any]:
+    k = _exp_copy_rows_cpu_kernel.specialize(T_val_e=dt, T_out_e=dt)
+    return k, lambda s: s.parallel(k.b).simd(k.s).with_host_isa()
+
+
+def _spec_exp_accum_rows(dt: np.dtype[Any]) -> tuple[Any, Any]:
+    k = _exp_accum_rows_cpu_kernel.specialize(T_val_e=dt, T_out_e=dt)
+    return k, lambda s: s.parallel(k.b).simd(k.s).with_host_isa()
+
+
+def _spec_flush_fp32_subnormals() -> tuple[Any, Any]:
+    k = flush_fp32_subnormals_cpu_kernel.specialize(T_val_e=np.dtype(np.float32))
+    return k, lambda s: s.parallel(k.i).with_host_isa()
+
+
 def _spec_exp_m2e_radial(dt: np.dtype[Any]) -> tuple[Any, Any]:
     k = exp_m2e_radial_cpu_kernel.specialize(T_val_e=dt, T_mat_e=dt, T_out_e=dt)
     return k, lambda s: s.parallel(k.b).simd(k.c1).simd(k.c2).with_host_isa()
@@ -1782,10 +1949,16 @@ def _spec_exp_m2e_azimuthal_ring(dt: np.dtype[Any]) -> tuple[Any, Any]:
 
 
 def _spec_exp_m2e_azimuthal_tiled(
-    dt: np.dtype[Any], tile_b: int = 8
+    dt: np.dtype[Any],
+    tile_b: int = 8,
+    max_ch: int = _DEFAULT_TILED_CH_HALF,
 ) -> tuple[Any, Any]:
     k = exp_m2e_azimuthal_tiled_cpu_kernel.specialize(
-        T_val_e=dt, T_mat_e=dt, T_out_e=dt, tile_b=int(tile_b)
+        T_val_e=dt,
+        T_mat_e=dt,
+        T_out_e=dt,
+        tile_b=int(tile_b),
+        max_ch=int(max_ch),
     )
     return k, lambda s: s.parallel(k.g).simd(k.bi).simd(k.bi2).with_host_isa()
 
@@ -1928,6 +2101,11 @@ def all_exp_native_c_schedules(dtype: Any = np.float64) -> tuple[Schedule, ...]:
             _spec_exp_rsr_cyclic_l2l(dt, 1, 400),
             _spec_exp_wigner(dt, False),
             _spec_exp_wigner(dt, True),
+            _spec_exp_wigner_tiled(dt, False, 8),
+            _spec_exp_wigner_tiled(dt, True, 8),
+            _spec_exp_copy_rows(dt),
+            _spec_exp_accum_rows(dt),
+            _spec_flush_fp32_subnormals(),
             _spec_exp_m2e_radial(dt),
             _spec_exp_m2e_radial_tiled(dt, 8),
             _spec_exp_m2e_azimuthal(dt),
@@ -2011,6 +2189,35 @@ def _exp_wigner_knl(dt_str: str, accumulate: bool) -> NativeCKernel:
     return _compile_from_spec(_spec_exp_wigner(np.dtype(dt_str), bool(accumulate)))
 
 
+@lru_cache(maxsize=32)
+def _exp_wigner_tiled_knl(
+    dt_str: str,
+    accumulate: bool,
+    tile_b: int = 8,
+    max_sh: int = _DEFAULT_WIGNER_SH,
+) -> NativeCKernel:
+    return _compile_from_spec(
+        _spec_exp_wigner_tiled(
+            np.dtype(dt_str), bool(accumulate), int(tile_b), int(max_sh)
+        )
+    )
+
+
+@lru_cache(maxsize=8)
+def _exp_copy_rows_knl(dt_str: str) -> NativeCKernel:
+    return _compile_from_spec(_spec_exp_copy_rows(np.dtype(dt_str)))
+
+
+@lru_cache(maxsize=8)
+def _exp_accum_rows_knl(dt_str: str) -> NativeCKernel:
+    return _compile_from_spec(_spec_exp_accum_rows(np.dtype(dt_str)))
+
+
+@lru_cache(maxsize=2)
+def _flush_fp32_subnormals_knl() -> NativeCKernel:
+    return _compile_from_spec(_spec_flush_fp32_subnormals())
+
+
 @lru_cache(maxsize=8)
 def _exp_m2e_rad_knl(dt_str: str) -> NativeCKernel:
     return _compile_from_spec(_spec_exp_m2e_radial(np.dtype(dt_str)))
@@ -2035,10 +2242,12 @@ def _exp_m2e_az_ring_knl(dt_str: str) -> NativeCKernel:
     return _compile_from_spec(_spec_exp_m2e_azimuthal_ring(np.dtype(dt_str)))
 
 
-@lru_cache(maxsize=8)
-def _exp_m2e_az_tiled_knl(dt_str: str, tile_b: int = 8) -> NativeCKernel:
+@lru_cache(maxsize=16)
+def _exp_m2e_az_tiled_knl(
+    dt_str: str, tile_b: int = 8, max_ch: int = _DEFAULT_TILED_CH_HALF
+) -> NativeCKernel:
     return _compile_from_spec(
-        _spec_exp_m2e_azimuthal_tiled(np.dtype(dt_str), int(tile_b))
+        _spec_exp_m2e_azimuthal_tiled(np.dtype(dt_str), int(tile_b), int(max_ch))
     )
 
 
@@ -3609,6 +3818,39 @@ def run_exp_list34_csr_native_c(
     )
 
 
+def flush_fp32_subnormals_native_c(
+    x: np.ndarray,
+    *,
+    out: np.ndarray | None = None,
+    thresh_buf: np.ndarray | None = None,
+    rel_tol: float = 1e-12,
+) -> np.ndarray:
+    """Zero float32 entries below ``max(FLT_MIN, rel_tol * max_abs)``.
+
+    Prevents x86-64 microcode subnormal traps on far-tail Gaussian densities
+    during ``fp32`` FMM solves while leaving ``float64``, empty, zero, and
+    non-finite arrays untouched.
+    """
+    if np.dtype(x.dtype) != np.dtype(np.float32) or x.size == 0:
+        return x
+    x_arr = np.ascontiguousarray(x, dtype=np.float32)
+    dst = np.empty_like(x_arr) if out is None else out
+    t_buf = np.empty((1,), dtype=np.float32) if thresh_buf is None else thresh_buf
+    max_abs = max(abs(float(x_arr.min())), abs(float(x_arr.max())))
+    if math.isfinite(max_abs) and max_abs > 0.0:
+        t_buf[0] = np.float32(
+            max(float(np.finfo(np.float32).tiny), float(rel_tol) * max_abs)
+        )
+    else:
+        t_buf[0] = np.float32(0.0)
+    _flush_fp32_subnormals_knl()(
+        x=x_arr.ravel(),
+        thresh=t_buf.ravel(),
+        out=dst.ravel(),
+    )
+    return dst
+
+
 def run_exp_level_m2l_native_c(
     queue: Any,
     plan_lv_dev: Any,
@@ -3645,46 +3887,77 @@ def run_exp_level_m2l_native_c(
     sh_cap = _select_tiled_sh_half_cap(
         int(ops.ev_sh_flat.size), int(ops.od_sh_flat.size)
     )
+    ch_cap = _select_tiled_ch_half_cap(
+        int(ops.ch_re_idx.size), int(ops.ch_im_idx.size)
+    )
+    wig_cap = _select_wigner_sh_cap(n_sh)
     can_tile = n_b >= tile_b and sh_cap is not None
-    n_g = n_b // tile_b if can_tile else 0
-    n_main = n_g * tile_b
-    n_rem = n_b - n_main
-
     if can_tile:
+        n_g = (n_b + tile_b - 1) // tile_b
+        n_b_pad = n_g * tile_b
+        use_pad = n_b_pad > n_b
         assert sh_cap is not None
         m2e_rad_t = on(_exp_m2e_rad_tiled_knl(dt_str, tile_b, sh_cap))
-        m2e_az_t = on(_exp_m2e_az_tiled_knl(dt_str, tile_b))
+        m2e_az_t = on(
+            _exp_m2e_az_tiled_knl(
+                dt_str,
+                tile_b,
+                _DEFAULT_TILED_CH_HALF if ch_cap is None else ch_cap,
+            )
+        )
         e2l_az_t = on(_exp_e2l_az_tiled_knl(dt_str, tile_b))
         e2l_ow_t = on(_exp_e2l_rad_tiled_knl(dt_str, False, tile_b, sh_cap))
         e2l_acc_t = on(_exp_e2l_rad_tiled_knl(dt_str, True, tile_b, sh_cap))
+        wig_ow_t = (
+            on(_exp_wigner_tiled_knl(dt_str, False, tile_b, wig_cap))
+            if wig_cap is not None
+            else None
+        )
+        wig_acc_t = (
+            on(_exp_wigner_tiled_knl(dt_str, True, tile_b, wig_cap))
+            if wig_cap is not None
+            else None
+        )
         c_pos_t = scratch_pool.get("exp_c_pos_t", (n_g, n_lam, n_ch, tile_b), dt)
         c_neg_t = scratch_pool.get("exp_c_neg_t", (n_g, n_lam, n_ch, tile_b), dt)
         d_pos_t = scratch_pool.get("exp_d_pos_t", (n_g, n_lam, n_ch, tile_b), dt)
         d_neg_t = scratch_pool.get("exp_d_neg_t", (n_g, n_lam, n_ch, tile_b), dt)
+        c_pos_rem = None
+        c_neg_rem = None
+        d_pos_rem = None
+        d_neg_rem = None
     else:
+        n_g = 0
+        n_b_pad = n_b
+        use_pad = False
         m2e_rad_t = None
         m2e_az_t = None
         e2l_az_t = None
         e2l_ow_t = None
         e2l_acc_t = None
+        wig_ow_t = None
+        wig_acc_t = None
         c_pos_t = None
         c_neg_t = None
         d_pos_t = None
         d_neg_t = None
+        c_pos_rem = scratch_pool.get("exp_c_pos", (n_b, n_lam, n_ch), dt)
+        c_neg_rem = scratch_pool.get("exp_c_neg", (n_b, n_lam, n_ch), dt)
+        d_pos_rem = scratch_pool.get("exp_d_pos", (n_b, n_lam, n_ch), dt)
+        d_neg_rem = scratch_pool.get("exp_d_neg", (n_b, n_lam, n_ch), dt)
 
-    if n_rem > 0:
-        c_pos_rem = scratch_pool.get("exp_c_pos", (n_rem, n_lam, n_ch), dt)
-        c_neg_rem = scratch_pool.get("exp_c_neg", (n_rem, n_lam, n_ch), dt)
-        d_pos_rem = scratch_pool.get("exp_d_pos", (n_rem, n_lam, n_ch), dt)
-        d_neg_rem = scratch_pool.get("exp_d_neg", (n_rem, n_lam, n_ch), dt)
+    if use_pad:
+        mp_work = scratch_pool.get("exp_mp_pad", (n_b_pad, n_sh), dt)
+        loc_work = scratch_pool.get("exp_loc_pad", (n_b_pad, n_sh), dt)
+        on(_exp_copy_rows_knl(dt_str))(src=mp_lev, dst=mp_work[:n_b])
+        zero(mp_work[n_b:])
+        zero(loc_work)
     else:
-        c_pos_rem = None
-        c_neg_rem = None
-        d_pos_rem = None
-        d_neg_rem = None
+        mp_work = mp_lev
+        loc_work = loc_lev
 
-    rot_tmp = scratch_pool.get("exp_rot_tmp", (n_b, n_sh), dt)
-    loc_rot = scratch_pool.get("exp_loc_rot", (n_b, n_sh), dt)
+    rot_tmp = scratch_pool.get("exp_rot_tmp", (n_b_pad, n_sh), dt)
+    loc_rot = scratch_pool.get("exp_loc_rot", (n_b_pad, n_sh), dt)
 
     for ax in range(3):
         cone_pos = 2 * ax
@@ -3695,17 +3968,25 @@ def run_exp_level_m2l_native_c(
             continue
 
         if ax == 0:
-            mp_frame = mp_lev
+            mp_frame = mp_work
         else:
             w_fwd = ops.w_z2y if ax == 1 else ops.w_z2x
-            wig_ow(inp=mp_lev, w_val=w_fwd, w_col=ops.w_col, out=rot_tmp)
+            if wig_ow_t is not None:
+                wig_ow_t(
+                    inp=mp_work.reshape(n_g, tile_b, n_sh),
+                    w_val=w_fwd,
+                    w_col=ops.w_col,
+                    out=rot_tmp.reshape(n_g, tile_b, n_sh),
+                )
+            else:
+                wig_ow(inp=mp_work, w_val=w_fwd, w_col=ops.w_col, out=rot_tmp)
             mp_frame = rot_tmp
 
         if can_tile:
             assert m2e_rad_t is not None
             assert c_pos_t is not None and c_neg_t is not None
             m2e_rad_t(
-                mpole=mp_frame[:n_main].reshape(n_g, tile_b, n_sh),
+                mpole=mp_frame.reshape(n_g, tile_b, n_sh),
                 ev_id=ops.ev_id_rows,
                 od_id=ops.od_id_rows,
                 ev_sh_flat=ops.ev_sh_flat,
@@ -3715,10 +3996,10 @@ def run_exp_level_m2l_native_c(
                 c_pos_t=c_pos_t,
                 c_neg_t=c_neg_t,
             )
-        if n_rem > 0:
+        else:
             assert c_pos_rem is not None and c_neg_rem is not None
             m2e_rad(
-                mpole=mp_frame[n_main:],
+                mpole=mp_frame,
                 rad_even_val=ops.rad_even_val,
                 rad_even_col=ops.rad_even_col,
                 rad_odd_val=ops.rad_odd_val,
@@ -3728,10 +4009,14 @@ def run_exp_level_m2l_native_c(
             )
 
         n_exp_ax = ops.rule.mode_counts_by_axis[ax]
-        w_re = scratch_pool.get("exp_w_re", (n_b, n_exp_ax), dt)
-        w_im = scratch_pool.get("exp_w_im", (n_b, n_exp_ax), dt)
-        v_re = scratch_pool.get("exp_v_re", (n_b, n_exp_ax), dt)
-        v_im = scratch_pool.get("exp_v_im", (n_b, n_exp_ax), dt)
+        w_re = scratch_pool.get("exp_w_re", (n_b_pad, n_exp_ax), dt)
+        w_im = scratch_pool.get("exp_w_im", (n_b_pad, n_exp_ax), dt)
+        v_re = scratch_pool.get("exp_v_re", (n_b_pad, n_exp_ax), dt)
+        v_im = scratch_pool.get("exp_v_im", (n_b_pad, n_exp_ax), dt)
+        w_re_e2e = w_re[:n_b] if use_pad else w_re
+        w_im_e2e = w_im[:n_b] if use_pad else w_im
+        v_re_e2e = v_re[:n_b] if use_pad else v_re
+        v_im_e2e = v_im[:n_b] if use_pad else v_im
 
         for cone_id, c_t, d_t, c_rem, d_rem, is_active in (
             (cone_pos, c_pos_t, d_pos_t, c_pos_rem, d_pos_rem, has_pos),
@@ -3753,10 +4038,10 @@ def run_exp_level_m2l_native_c(
                     ch_im_idx=ops.ch_im_idx,
                     az_re_t=ops.az_m2e_re_pt[ax],
                     az_im_t=ops.az_m2e_im_pt[ax],
-                    w_re=w_re[:n_main].reshape(n_g, tile_b, n_exp_ax),
-                    w_im=w_im[:n_main].reshape(n_g, tile_b, n_exp_ax),
+                    w_re=w_re.reshape(n_g, tile_b, n_exp_ax),
+                    w_im=w_im.reshape(n_g, tile_b, n_exp_ax),
                 )
-            if n_rem > 0:
+            else:
                 assert c_rem is not None
                 m2e_az_ring(
                     c_ring=c_rem,
@@ -3765,8 +4050,8 @@ def run_exp_level_m2l_native_c(
                     ch_im_idx=ops.ch_im_idx,
                     az_re=ops.az_m2e_re_p[ax],
                     az_im=ops.az_m2e_im_p[ax],
-                    w_re=w_re[n_main:],
-                    w_im=w_im[n_main:],
+                    w_re=w_re,
+                    w_im=w_im,
                 )
 
             ms_z = (
@@ -3793,8 +4078,8 @@ def run_exp_level_m2l_native_c(
                     "exp_ms_q_im", (ms_z.n_tgt_slabs, n_exp_ax), dt
                 )
                 on(_exp_e2e_merge_knl(dt_str))(
-                    w_re=w_re,
-                    w_im=w_im,
+                    w_re=w_re_e2e,
+                    w_im=w_im_e2e,
                     slab_children=ms_z.src_children,
                     slab_valid=ms_z.src_valid,
                     sh_re=ms_z.merge_re,
@@ -3826,8 +4111,8 @@ def run_exp_level_m2l_native_c(
                     decay_one=ms_z.decay_one,
                     xy_re=ms_z.split_xy_re,
                     xy_im=ms_z.split_xy_im,
-                    v_re=v_re,
-                    v_im=v_im,
+                    v_re=v_re_e2e,
+                    v_im=v_im_e2e,
                 )
             elif ms_y is not None:
                 u_re = scratch_pool.get(
@@ -3843,8 +4128,8 @@ def run_exp_level_m2l_native_c(
                     "exp_ms_q_im", (ms_y.n_tgt_slabs, n_exp_ax), dt
                 )
                 on(_exp_e2e_merge_knl(dt_str))(
-                    w_re=w_re,
-                    w_im=w_im,
+                    w_re=w_re_e2e,
+                    w_im=w_im_e2e,
                     slab_children=ms_y.src_children,
                     slab_valid=ms_y.src_valid,
                     sh_re=ms_y.merge_re,
@@ -3872,30 +4157,34 @@ def run_exp_level_m2l_native_c(
                     tgt_x_id=ms_y.tgt_x_id,
                     x_re=ms_y.split_x_re,
                     x_im=ms_y.split_x_im,
-                    v_re=v_re,
-                    v_im=v_im,
+                    v_re=v_re_e2e,
+                    v_im=v_im_e2e,
                 )
             else:
                 csr_c = plan_lv.direct_cones[cone_id]
                 _run_exp_e2e_csr_native_c(
-                    w_re,
-                    w_im,
+                    w_re_e2e,
+                    w_im_e2e,
                     ops.shift_re[cone_id],
                     ops.shift_im[cone_id],
                     csr_c.starts,
                     csr_c.sbox,
                     csr_c.cid,
-                    v_re,
-                    v_im,
+                    v_re_e2e,
+                    v_im_e2e,
                     use_fp16_storage=use_fp16_e2e,
                     calls=calls,
                 )
 
+            if use_pad:
+                zero(v_re[n_b:])
+                zero(v_im[n_b:])
+
             if can_tile:
                 assert e2l_az_t is not None and d_t is not None
                 e2l_az_t(
-                    v_re=v_re[:n_main].reshape(n_g, tile_b, n_exp_ax),
-                    v_im=v_im[:n_main].reshape(n_g, tile_b, n_exp_ax),
+                    v_re=v_re.reshape(n_g, tile_b, n_exp_ax),
+                    v_im=v_im.reshape(n_g, tile_b, n_exp_ax),
                     ring_mode_idx=ops.ring_mode_rows[ax],
                     ch_re_idx=ops.ch_re_idx,
                     ch_im_idx=ops.ch_im_idx,
@@ -3903,11 +4192,11 @@ def run_exp_level_m2l_native_c(
                     az_adj_im_t=ops.az_e2l_im_pt[ax],
                     d_ring_t=d_t,
                 )
-            if n_rem > 0:
+            else:
                 assert d_rem is not None
                 e2l_az_ring(
-                    v_re=v_re[n_main:],
-                    v_im=v_im[n_main:],
+                    v_re=v_re,
+                    v_im=v_im,
                     ring_mode_idx=ops.ring_mode_rows[ax],
                     ch_re_idx=ops.ch_re_idx,
                     ch_im_idx=ops.ch_im_idx,
@@ -3930,9 +4219,9 @@ def run_exp_level_m2l_native_c(
                     ev_sh_flat=ops.ev_sh_flat,
                     od_sh_flat=ops.od_sh_flat,
                     inv_box_ext=inv_b,
-                    loc_out=loc_lev[:n_main].reshape(n_g, tile_b, n_sh),
+                    loc_out=loc_work.reshape(n_g, tile_b, n_sh),
                 )
-            if n_rem > 0:
+            else:
                 assert d_pos_rem is not None and d_neg_rem is not None
                 e2l_acc(
                     d_pos=d_pos_rem,
@@ -3941,7 +4230,7 @@ def run_exp_level_m2l_native_c(
                     sh_to_ch=ops.sh_to_ch,
                     sh_z_par=ops.sh_z_par,
                     inv_box_ext=inv_b,
-                    loc_out=loc_lev[n_main:],
+                    loc_out=loc_work,
                 )
         else:
             if can_tile:
@@ -3957,9 +4246,9 @@ def run_exp_level_m2l_native_c(
                     ev_sh_flat=ops.ev_sh_flat,
                     od_sh_flat=ops.od_sh_flat,
                     inv_box_ext=inv_b,
-                    loc_out=loc_rot[:n_main].reshape(n_g, tile_b, n_sh),
+                    loc_out=loc_rot.reshape(n_g, tile_b, n_sh),
                 )
-            if n_rem > 0:
+            else:
                 assert d_pos_rem is not None and d_neg_rem is not None
                 e2l_ow(
                     d_pos=d_pos_rem,
@@ -3968,10 +4257,21 @@ def run_exp_level_m2l_native_c(
                     sh_to_ch=ops.sh_to_ch,
                     sh_z_par=ops.sh_z_par,
                     inv_box_ext=inv_b,
-                    loc_out=loc_rot[n_main:],
+                    loc_out=loc_rot,
                 )
             w_inv = ops.w_y2z if ax == 1 else ops.w_x2z
-            wig_acc(inp=loc_rot, w_val=w_inv, w_col=ops.w_col, out=loc_lev)
+            if wig_acc_t is not None:
+                wig_acc_t(
+                    inp=loc_rot.reshape(n_g, tile_b, n_sh),
+                    w_val=w_inv,
+                    w_col=ops.w_col,
+                    out=loc_work.reshape(n_g, tile_b, n_sh),
+                )
+            else:
+                wig_acc(inp=loc_rot, w_val=w_inv, w_col=ops.w_col, out=loc_work)
+
+    if use_pad:
+        on(_exp_accum_rows_knl(dt_str))(src=loc_work[:n_b], dst=loc_lev)
 
 
 __all__ = [
@@ -4004,6 +4304,9 @@ __all__ = [
     "exp_rsr_l2l_fused_cpu_kernel",
     "exp_rsr_m2m_fused_cpu_kernel",
     "exp_wigner_rotate_cpu_kernel",
+    "exp_wigner_rotate_tiled_cpu_kernel",
+    "flush_fp32_subnormals_cpu_kernel",
+    "flush_fp32_subnormals_native_c",
     "run_exp_l2l_native_c",
     "run_exp_l2p_native_c",
     "run_exp_level_m2l_native_c",

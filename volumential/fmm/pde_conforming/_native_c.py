@@ -28,6 +28,7 @@ from loopty import (
     Schedule,
     dims,
     kernel,
+    let,
     reduce_max,
     reduce_sum,
     scratch,
@@ -146,6 +147,253 @@ def pde_orbit_gemm_scatter_tail_c(
                     (x_packed[p, m] * t_orb[m, h_offset + h]) * tgt_sgn[h_offset + h]
                     for m in t_orb.dom
                 )
+
+
+#: L1 stack scratch buckets for fused parity-block GEMM input columns ``K_max``.
+_PARITY_FUSED_K_BUCKETS: tuple[int, ...] = (64, 160, 320, 640)
+
+
+def _select_parity_k_cap(k_max: int) -> int | None:
+    """Return the smallest L1 scratch bucket covering *k_max*."""
+    need = int(k_max)
+    for cap in _PARITY_FUSED_K_BUCKETS:
+        if need <= cap:
+            return cap
+    return None
+
+
+(
+    _n_x_pb,
+    _n_in_pb,
+    _n_b_pb,
+    _n_g_pb,
+    _n_blks_pb,
+    _n_k_pb,
+    _n_r_pb,
+    _n_out_pb,
+    _n_ob_pb,
+    _n_z_pb,
+) = dims(
+    "n_x_pb n_in_pb n_b_pb n_g_pb n_blks_pb n_k_pb n_r_pb n_out_pb n_ob_pb n_z_pb"
+)
+_T_pb = DType("T_pb")
+
+
+@kernel
+def pde_parity_fused_gemm_c(
+    n_gr: Nat,  # pyright: ignore[reportInvalidTypeForm]
+    x: Arr[Fin[_n_x_pb], Fin[_n_in_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    src_idx: Arr[Fin[_n_g_pb], Fin[tile_b], Fin[_n_x_pb]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    dst_idx: Arr[Fin[_n_g_pb], Fin[tile_b], Distinct[Fin[_n_ob_pb]]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    blk_col_idx: Arr[Fin[_n_blks_pb], Fin[_n_k_pb], Fin[_n_in_pb]],  # pyright: ignore[reportInvalidTypeForm]
+    blk_mat_t: Arr[Fin[_n_blks_pb], Fin[_n_k_pb], Fin[_n_r_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    blk_row_idx: Arr[Fin[_n_blks_pb], Fin[_n_r_pb], Fin[_n_out_pb]],  # pyright: ignore[reportInvalidTypeForm]
+    blk_r_len: Arr[Fin[_n_blks_pb], Fin[_n_r_pb + 1]],  # pyright: ignore[reportInvalidTypeForm]
+    out: Arr[Fin[_n_ob_pb], Fin[_n_out_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    *,
+    tile_b: Const[int] = 6,  # pyright: ignore[reportInvalidTypeForm]
+    tile_r: Const[int] = 8,  # pyright: ignore[reportInvalidTypeForm]
+    max_k: Const[int] = 64,  # pyright: ignore[reportInvalidTypeForm]
+    accumulate: Const[bool] = False,  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Single-call L1-packed register-tiled parity-block GEMM + scatter."""
+    for g in dst_idx.dom:
+        if _n_k_pb <= max_k:
+            x_blk = scratch((tile_b, max_k), dtype=_T_pb)
+            for blk in blk_mat_t.dom:
+                for bi_l in dst_idx.dom[g]:
+                    sb = src_idx[g, bi_l]
+                    for k_l in blk_col_idx.dom[blk]:
+                        x_blk[bi_l, k_l] = x[sb, blk_col_idx[blk, k_l]]
+                r_lim = blk_r_len[blk]
+                for gr in Fin[n_gr]:
+                    if gr * tile_r + tile_r <= _n_r_pb:
+                        acc = scratch((tile_b, tile_r), dtype=_T_pb)
+                        for bi0 in acc.dom:
+                            for lr0 in acc.dom[bi0]:
+                                acc[bi0, lr0] = 0.0
+                        for k in blk_mat_t.dom[blk]:
+                            for bi in acc.dom:
+                                xv = let(x_blk[bi, k])
+                                for lr in acc.dom[bi]:
+                                    acc[bi, lr] += xv * blk_mat_t[
+                                        blk, k, gr * tile_r + lr
+                                    ]
+                        for bi_o in acc.dom:
+                            db = dst_idx[g, bi_o]
+                            for lr_o in acc.dom[bi_o]:
+                                if gr * tile_r + lr_o < r_lim:
+                                    rr = blk_row_idx[blk, gr * tile_r + lr_o]
+                                    if accumulate:
+                                        out[db, rr] += acc[bi_o, lr_o]
+                                    else:
+                                        out[db, rr] = acc[bi_o, lr_o]
+
+
+@kernel
+def pde_parity_fused_gemm_box_scale_c(
+    n_gr: Nat,  # pyright: ignore[reportInvalidTypeForm]
+    x: Arr[Fin[_n_x_pb], Fin[_n_in_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    src_idx: Arr[Fin[_n_g_pb], Fin[tile_b], Fin[_n_x_pb]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    dst_idx: Arr[Fin[_n_g_pb], Fin[tile_b], Distinct[Fin[_n_ob_pb]]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    box_scale: Arr[Fin[_n_g_pb], Fin[tile_b], _T_pb],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    blk_col_idx: Arr[Fin[_n_blks_pb], Fin[_n_k_pb], Fin[_n_in_pb]],  # pyright: ignore[reportInvalidTypeForm]
+    blk_mat_t: Arr[Fin[_n_blks_pb], Fin[_n_k_pb], Fin[_n_r_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    blk_row_idx: Arr[Fin[_n_blks_pb], Fin[_n_r_pb], Fin[_n_out_pb]],  # pyright: ignore[reportInvalidTypeForm]
+    blk_r_len: Arr[Fin[_n_blks_pb], Fin[_n_r_pb + 1]],  # pyright: ignore[reportInvalidTypeForm]
+    out: Arr[Fin[_n_ob_pb], Fin[_n_out_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    *,
+    tile_b: Const[int] = 6,  # pyright: ignore[reportInvalidTypeForm]
+    tile_r: Const[int] = 8,  # pyright: ignore[reportInvalidTypeForm]
+    max_k: Const[int] = 64,  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Single-call L1-packed parity-block GEMM with per-box input scaling."""
+    for g in dst_idx.dom:
+        if _n_k_pb <= max_k:
+            x_blk = scratch((tile_b, max_k), dtype=_T_pb)
+            for blk in blk_mat_t.dom:
+                for bi_l in dst_idx.dom[g]:
+                    sb = src_idx[g, bi_l]
+                    bs = let(box_scale[g, bi_l])
+                    for k_l in blk_col_idx.dom[blk]:
+                        x_blk[bi_l, k_l] = bs * x[sb, blk_col_idx[blk, k_l]]
+                r_lim = blk_r_len[blk]
+                for gr in Fin[n_gr]:
+                    if gr * tile_r + tile_r <= _n_r_pb:
+                        acc = scratch((tile_b, tile_r), dtype=_T_pb)
+                        for bi0 in acc.dom:
+                            for lr0 in acc.dom[bi0]:
+                                acc[bi0, lr0] = 0.0
+                        for k in blk_mat_t.dom[blk]:
+                            for bi in acc.dom:
+                                xv = let(x_blk[bi, k])
+                                for lr in acc.dom[bi]:
+                                    acc[bi, lr] += xv * blk_mat_t[
+                                        blk, k, gr * tile_r + lr
+                                    ]
+                        for bi_o in acc.dom:
+                            db = dst_idx[g, bi_o]
+                            for lr_o in acc.dom[bi_o]:
+                                if gr * tile_r + lr_o < r_lim:
+                                    rr = blk_row_idx[blk, gr * tile_r + lr_o]
+                                    out[db, rr] = acc[bi_o, lr_o]
+
+
+@kernel
+def pde_parity_fused_gemm_out_scale_c(
+    n_gr: Nat,  # pyright: ignore[reportInvalidTypeForm]
+    x: Arr[Fin[_n_x_pb], Fin[_n_in_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    src_idx: Arr[Fin[_n_g_pb], Fin[tile_b], Fin[_n_x_pb]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    dst_idx: Arr[Fin[_n_g_pb], Fin[tile_b], Distinct[Fin[_n_ob_pb]]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm,reportUndefinedVariable]
+    out_scale: Arr[Fin[_n_out_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    blk_col_idx: Arr[Fin[_n_blks_pb], Fin[_n_k_pb], Fin[_n_in_pb]],  # pyright: ignore[reportInvalidTypeForm]
+    blk_mat_t: Arr[Fin[_n_blks_pb], Fin[_n_k_pb], Fin[_n_r_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    blk_row_idx: Arr[Fin[_n_blks_pb], Fin[_n_r_pb], Fin[_n_out_pb]],  # pyright: ignore[reportInvalidTypeForm]
+    blk_r_len: Arr[Fin[_n_blks_pb], Fin[_n_r_pb + 1]],  # pyright: ignore[reportInvalidTypeForm]
+    out: Arr[Fin[_n_ob_pb], Fin[_n_out_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+    *,
+    tile_b: Const[int] = 6,  # pyright: ignore[reportInvalidTypeForm]
+    tile_r: Const[int] = 8,  # pyright: ignore[reportInvalidTypeForm]
+    max_k: Const[int] = 64,  # pyright: ignore[reportInvalidTypeForm]
+    accumulate: Const[bool] = False,  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Single-call L1-packed parity-block GEMM with per-output-row scaling."""
+    for g in dst_idx.dom:
+        if _n_k_pb <= max_k:
+            x_blk = scratch((tile_b, max_k), dtype=_T_pb)
+            for blk in blk_mat_t.dom:
+                for bi_l in dst_idx.dom[g]:
+                    sb = src_idx[g, bi_l]
+                    for k_l in blk_col_idx.dom[blk]:
+                        x_blk[bi_l, k_l] = x[sb, blk_col_idx[blk, k_l]]
+                r_lim = blk_r_len[blk]
+                for gr in Fin[n_gr]:
+                    if gr * tile_r + tile_r <= _n_r_pb:
+                        acc = scratch((tile_b, tile_r), dtype=_T_pb)
+                        for bi0 in acc.dom:
+                            for lr0 in acc.dom[bi0]:
+                                acc[bi0, lr0] = 0.0
+                        for k in blk_mat_t.dom[blk]:
+                            for bi in acc.dom:
+                                xv = let(x_blk[bi, k])
+                                for lr in acc.dom[bi]:
+                                    acc[bi, lr] += xv * blk_mat_t[
+                                        blk, k, gr * tile_r + lr
+                                    ]
+                        for bi_o in acc.dom:
+                            db = dst_idx[g, bi_o]
+                            for lr_o in acc.dom[bi_o]:
+                                if gr * tile_r + lr_o < r_lim:
+                                    rr = blk_row_idx[blk, gr * tile_r + lr_o]
+                                    if accumulate:
+                                        out[db, rr] += (
+                                            out_scale[rr] * acc[bi_o, lr_o]
+                                        )
+                                    else:
+                                        out[db, rr] = (
+                                            out_scale[rr] * acc[bi_o, lr_o]
+                                        )
+
+
+@kernel
+def pde_parity_zero_rows_c(
+    dst_idx: Arr[Fin[_n_b_pb], Distinct[Fin[_n_ob_pb]]],  # pyright: ignore[reportInvalidTypeForm]
+    zero_rows: Arr[Fin[_n_z_pb], Distinct[Fin[_n_out_pb]]],  # pyright: ignore[reportInvalidTypeForm]
+    out: Arr[Fin[_n_ob_pb], Fin[_n_out_pb], _T_pb],  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Zero structurally empty rows of a parity-blocked matrix on ``dst_idx``."""
+    for b in dst_idx.dom:
+        db = dst_idx[b]
+        for z in zero_rows.dom:
+            out[db, zero_rows[z]] = 0.0
+
+
+@lru_cache(maxsize=64)
+def _parity_fused_gemm_c_knl(
+    val_dt_str: str,
+    tile_b: int,
+    tile_r: int,
+    max_k: int,
+    *,
+    mode: str,
+    accumulate: bool,
+) -> NativeCKernel:
+    """Return compiled single-call L1-packed parity-block GEMM kernel."""
+    dt = np.dtype(val_dt_str)
+    if mode == "box_scale":
+        k = pde_parity_fused_gemm_box_scale_c.specialize(
+            T_pb=dt,
+            tile_b=int(tile_b),
+            tile_r=int(tile_r),
+            max_k=int(max_k),
+        )
+    elif mode == "out_scale":
+        k = pde_parity_fused_gemm_out_scale_c.specialize(
+            T_pb=dt,
+            tile_b=int(tile_b),
+            tile_r=int(tile_r),
+            max_k=int(max_k),
+            accumulate=bool(accumulate),
+        )
+    else:
+        k = pde_parity_fused_gemm_c.specialize(
+            T_pb=dt,
+            tile_b=int(tile_b),
+            tile_r=int(tile_r),
+            max_k=int(max_k),
+            accumulate=bool(accumulate),
+        )
+    sched = Schedule(k, target="c").parallel(k.g).unroll(k.bi).simd(k.lr)
+    return compile_native_c_schedule(sched.with_host_isa())
+
+
+@lru_cache(maxsize=4)
+def _parity_zero_rows_c_knl(val_dt_str: str) -> NativeCKernel:
+    """Return compiled kernel that zeroes structurally empty output rows."""
+    k = pde_parity_zero_rows_c.specialize(T_pb=np.dtype(val_dt_str))
+    return compile_native_c_schedule(
+        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    )
 
 
 _n_act_v, _n_pts_v, n_q = dims("n_act_v n_pts_v n_q")
@@ -396,6 +644,19 @@ def _extract_modes_knl(val_dt_str: str, with_box_scale: bool) -> NativeCKernel:
 
 
 @dataclass(frozen=True)
+class _ParityFusedPackHost:
+    """Fused padded multi-block packing of a parity-blocked CSR matrix."""
+
+    blk_col_idx: np.ndarray
+    blk_mat_t: np.ndarray
+    blk_row_idx: np.ndarray
+    blk_r_len: np.ndarray
+    n_gr: int
+    tile_r: int
+    k_cap: int
+
+
+@dataclass(frozen=True)
 class _ParityMatHost:
     """Host NumPy mirror of :class:`_ParitySparseMatrixDev`."""
 
@@ -404,22 +665,142 @@ class _ParityMatHost:
     mat_vals: np.ndarray
     row_starts: np.ndarray
     col_idx: np.ndarray
+    fused_pack: _ParityFusedPackHost | None = None
+    zero_rows: np.ndarray | None = None
+
+
+def _extract_parity_fused_pack(
+    n_out: int,
+    n_in: int,
+    mat_vals: np.ndarray,
+    row_starts: np.ndarray,
+    col_idx: np.ndarray,
+) -> tuple[_ParityFusedPackHost | None, np.ndarray | None]:
+    """Decompose a real CSR parity matrix into one padded fused GEMM tensor."""
+    val_dt = np.dtype(mat_vals.dtype)
+    n_nnz = int(mat_vals.size)
+    if (
+        val_dt not in (np.dtype(np.float32), np.dtype(np.float64))
+        or n_nnz < 512
+        or n_out <= 0
+        or n_in <= 0
+    ):
+        return None, None
+
+    n_nodes = n_out + n_in
+    parent = list(range(n_nodes))
+
+    def find(u: int) -> int:
+        while parent[u] != u:
+            parent[u] = parent[parent[u]]
+            u = parent[u]
+        return u
+
+    zero_rows_list: list[int] = []
+    active_rows: list[int] = []
+    used_cols: set[int] = set()
+    for r in range(n_out):
+        p0 = int(row_starts[r])
+        p1 = int(row_starts[r + 1])
+        if p0 == p1:
+            zero_rows_list.append(r)
+            continue
+        active_rows.append(r)
+        rr = find(r)
+        for p in range(p0, p1):
+            c = int(col_idx[p])
+            used_cols.add(c)
+            rc = find(n_out + c)
+            if rc != rr:
+                parent[rc] = rr
+
+    if not active_rows:
+        return None, None
+
+    comp_rows: dict[int, list[int]] = {}
+    comp_cols: dict[int, list[int]] = {}
+    for r in active_rows:
+        comp_rows.setdefault(find(r), []).append(r)
+    for c in sorted(used_cols):
+        comp_cols.setdefault(find(n_out + c), []).append(c)
+
+    roots = [
+        root
+        for root in sorted(comp_rows)
+        if comp_rows[root] and comp_cols.get(root)
+    ]
+    if not roots:
+        return None, None
+
+    tile_r = 16 if val_dt == np.dtype(np.float32) else 8
+    k_max = max(len(comp_cols[root]) for root in roots)
+    r_max = max(len(comp_rows[root]) for root in roots)
+    k_cap = _select_parity_k_cap(k_max)
+    if k_cap is None:
+        return None, None
+    n_gr = (r_max + tile_r - 1) // tile_r
+    r_pad = n_gr * tile_r
+    n_blks = len(roots)
+    if n_blks * k_max * r_pad > int(3.0 * n_nnz):
+        return None, None
+
+    blk_col_idx = np.zeros((n_blks, k_max), dtype=np.int32)
+    blk_mat_t = np.zeros((n_blks, k_max, r_pad), dtype=val_dt)
+    blk_row_idx = np.zeros((n_blks, r_pad), dtype=np.int32)
+    blk_r_len = np.zeros((n_blks,), dtype=np.int32)
+    for bi_b, root in enumerate(roots):
+        rows_g = comp_rows[root]
+        cols_g = comp_cols[root]
+        blk_r_len[bi_b] = len(rows_g)
+        blk_col_idx[bi_b, : len(cols_g)] = cols_g
+        blk_row_idx[bi_b, : len(rows_g)] = rows_g
+        col_pos = {c: idx for idx, c in enumerate(cols_g)}
+        for lr, r in enumerate(rows_g):
+            p0 = int(row_starts[r])
+            p1 = int(row_starts[r + 1])
+            for p in range(p0, p1):
+                blk_mat_t[bi_b, col_pos[int(col_idx[p])], lr] = mat_vals[p]
+
+    pack = _ParityFusedPackHost(
+        blk_col_idx=np.ascontiguousarray(blk_col_idx, dtype=np.int32),
+        blk_mat_t=np.ascontiguousarray(blk_mat_t, dtype=val_dt),
+        blk_row_idx=np.ascontiguousarray(blk_row_idx, dtype=np.int32),
+        blk_r_len=np.ascontiguousarray(blk_r_len, dtype=np.int32),
+        n_gr=n_gr,
+        tile_r=tile_r,
+        k_cap=k_cap,
+    )
+    zero_rows = (
+        np.asarray(zero_rows_list, dtype=np.int32) if zero_rows_list else None
+    )
+    return pack, zero_rows
 
 
 def _mirror_parity_mat(queue: Any, pmat: Any) -> _ParityMatHost:
+    """Mirror a device parity-blocked CSR matrix to host NumPy with fused blocks."""
     cached = getattr(pmat, "_native_c_host", None)
     if cached is not None:
         return cached
+    n_out = int(pmat.n_out)
+    n_in = int(pmat.n_in)
+    mat_vals = np.ascontiguousarray(to_host(queue, pmat.mat_vals_dev))
+    row_starts = np.ascontiguousarray(
+        to_host(queue, pmat.row_starts_dev), dtype=np.int32
+    )
+    col_idx = np.ascontiguousarray(
+        to_host(queue, pmat.col_idx_dev), dtype=np.int32
+    )
+    fused_pack, zero_rows = _extract_parity_fused_pack(
+        n_out, n_in, mat_vals, row_starts, col_idx
+    )
     host = _ParityMatHost(
-        n_out=int(pmat.n_out),
-        n_in=int(pmat.n_in),
-        mat_vals=np.ascontiguousarray(to_host(queue, pmat.mat_vals_dev)),
-        row_starts=np.ascontiguousarray(
-            to_host(queue, pmat.row_starts_dev), dtype=np.int32
-        ),
-        col_idx=np.ascontiguousarray(
-            to_host(queue, pmat.col_idx_dev), dtype=np.int32
-        ),
+        n_out=n_out,
+        n_in=n_in,
+        mat_vals=mat_vals,
+        row_starts=row_starts,
+        col_idx=col_idx,
+        fused_pack=fused_pack,
+        zero_rows=zero_rows,
     )
     with contextlib.suppress(Exception):
         object.__setattr__(pmat, "_native_c_host", host)
@@ -825,6 +1206,89 @@ def run_parity_matvec_native_c(
     d_idx = np.ascontiguousarray(dst_idx, dtype=np.int32)
     val_dt = np.dtype(pm.mat_vals.dtype)
     out_dt = np.dtype(out.dtype)
+    n_boxes = int(s_idx.size)
+    tile_b = 6
+    fp = pm.fused_pack
+    if (
+        fp is not None
+        and n_boxes >= tile_b
+        and val_dt == out_dt
+        and np.dtype(x_arr.dtype) == val_dt
+        and val_dt in (np.dtype(np.float32), np.dtype(np.float64))
+    ):
+        eff_acc = False if box_scale is not None else bool(accumulate)
+        mode = (
+            "box_scale"
+            if box_scale is not None
+            else ("out_scale" if out_scale is not None else "plain")
+        )
+        n_g = n_boxes // tile_b
+        n_main = n_g * tile_b
+        s_main = s_idx[:n_main].reshape(n_g, tile_b)
+        d_main = d_idx[:n_main].reshape(n_g, tile_b)
+        knl = _parity_fused_gemm_c_knl(
+            val_dt.str,
+            tile_b,
+            fp.tile_r,
+            fp.k_cap,
+            mode=mode,
+            accumulate=eff_acc,
+        )
+        if pm.zero_rows is not None and not eff_acc:
+            _parity_zero_rows_c_knl(val_dt.str)(
+                dst_idx=d_idx[:n_main],
+                zero_rows=pm.zero_rows,
+                out=out,
+            )
+        if mode == "box_scale":
+            assert box_scale is not None
+            bs_arr = np.ascontiguousarray(box_scale, dtype=val_dt)
+            knl(
+                n_gr=fp.n_gr,
+                x=x_arr,
+                src_idx=s_main,
+                dst_idx=d_main,
+                box_scale=bs_arr[:n_main].reshape(n_g, tile_b),
+                blk_col_idx=fp.blk_col_idx,
+                blk_mat_t=fp.blk_mat_t,
+                blk_row_idx=fp.blk_row_idx,
+                blk_r_len=fp.blk_r_len,
+                out=out,
+            )
+        elif mode == "out_scale":
+            assert out_scale is not None
+            knl(
+                n_gr=fp.n_gr,
+                x=x_arr,
+                src_idx=s_main,
+                dst_idx=d_main,
+                out_scale=np.ascontiguousarray(out_scale, dtype=val_dt),
+                blk_col_idx=fp.blk_col_idx,
+                blk_mat_t=fp.blk_mat_t,
+                blk_row_idx=fp.blk_row_idx,
+                blk_r_len=fp.blk_r_len,
+                out=out,
+            )
+        else:
+            knl(
+                n_gr=fp.n_gr,
+                x=x_arr,
+                src_idx=s_main,
+                dst_idx=d_main,
+                blk_col_idx=fp.blk_col_idx,
+                blk_mat_t=fp.blk_mat_t,
+                blk_row_idx=fp.blk_row_idx,
+                blk_r_len=fp.blk_r_len,
+                out=out,
+            )
+        if n_main == n_boxes:
+            return out
+        # Handle the <= 5 remainder boxes with the existing CSR kernel.
+        s_idx = s_idx[n_main:]
+        d_idx = d_idx[n_main:]
+        if box_scale is not None:
+            box_scale = np.ascontiguousarray(box_scale, dtype=val_dt)[n_main:]
+
     mv_rows = Rows(pm.mat_vals, offsets=pm.row_starts)
     ci_rows = Rows(pm.col_idx, offsets=pm.row_starts)
 

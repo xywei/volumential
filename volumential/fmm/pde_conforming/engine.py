@@ -956,10 +956,17 @@ class BasePDEConformingEngine:
         wrangler_dtype = np.dtype(dtype)
         is_cplx = wrangler_dtype.kind == "c"
         eff_tol = float(cfg.precision_tol) if cfg.precision_tol is not None else (1e-5 if q <= 4 else 1e-9)
+        auto_cpu_native = (
+            cfg.effective_backend == "loopty-c" and cfg.precision == "auto"
+        )
         base_report = resolve_precision(
             cfg.precision,
             eps=eff_tol,
-            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+            has_fp16=(
+                False
+                if auto_cpu_native
+                else device_supports_fp16(getattr(queue, "device", None))
+            ),
             dtype=wrangler_dtype if cfg.precision == "fp64" else None,
             is_complex=is_cplx,
             policy=self._precision_policy,
@@ -2342,6 +2349,7 @@ class BasePDEConformingEngine:
             per_box_unscale_native_c,
             tensor_contract_nd_native_c,
         )
+        from volumential.fmm._exp_m2l_native_c import flush_fp32_subnormals_native_c
         from volumential.fmm.pde_conforming._native_c import (
             run_extract_modes_native_c,
             run_parity_matvec_native_c,
@@ -2395,6 +2403,13 @@ class BasePDEConformingEngine:
             f_flat = hold("leaf f cast", rec_r + 1j * rec_i, np.complex64)
         elif np.dtype(f_flat.dtype) != self.dtype:
             f_flat = hold("leaf f cast", f_flat, self.dtype)
+
+        if self.dtype == np.dtype(np.float32) and n_act > 0:
+            f_flat = flush_fp32_subnormals_native_c(
+                f_flat,
+                out=empty("leaf f ftz", f_flat.shape, np.float32),
+                thresh_buf=empty("leaf f ftz thresh", (1,), np.float32),
+            )
 
         f_nd = f_flat.reshape(n_act, *((self.q,) * self.dim))
         cheb_nd = tensor_contract_nd_native_c(

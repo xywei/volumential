@@ -6813,7 +6813,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         self.precision_report: PrecisionReport = resolve_precision(
             self.config.precision,
             eps=float(self.config.tol),
-            has_fp16=True,
+            has_fp16=not (self._use_native_c and self.config.precision == "auto"),
             dtype=self.dtype,
             is_complex=False,
             policy=policy,
@@ -7436,7 +7436,10 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             )
 
         if self._use_native_c:
-            from volumential.fmm._exp_m2l_native_c import run_exp_p2m_native_c
+            from volumential.fmm._exp_m2l_native_c import (
+                flush_fp32_subnormals_native_c,
+                run_exp_p2m_native_c,
+            )
 
             t_s = time.perf_counter()
             mpoles = self._stage_level_zeros("mpole")
@@ -7468,6 +7471,16 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                         f"casting to {self.work_dtype} (max_abs={max_abs:.3e})"
                     )
             src_w0_h = self._solver_calls.hold("weights", src_w0_h, self.work_dtype)
+            if self.work_dtype == np.dtype(np.float32) and src_w0_h.size > 0:
+                src_w0_h = flush_fp32_subnormals_native_c(
+                    src_w0_h,
+                    out=self._solver_calls.empty(
+                        "weights ftz", src_w0_h.shape, np.float32
+                    ),
+                    thresh_buf=self._solver_calls.empty(
+                        "weights ftz thresh", (1,), np.float32
+                    ),
+                )
             for lev in range(self.nlevels):
                 s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
                 if s0 == s1:
@@ -8666,7 +8679,10 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         boxes.
         """
         if self._use_native_c:
-            from volumential.fmm._exp_m2l_native_c import run_exp_list34_csr_native_c
+            from volumential.fmm._exp_m2l_native_c import (
+                flush_fp32_subnormals_native_c,
+                run_exp_list34_csr_native_c,
+            )
 
             t_s = time.perf_counter()
             n_lists = int(lists.size)
@@ -8680,6 +8696,16 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 strengths_h = self._solver_calls.hold(
                     "weights", to_host(self.queue, src_weights[0]), self.work_dtype
                 )
+                if self.work_dtype == np.dtype(np.float32) and strengths_h.size > 0:
+                    strengths_h = flush_fp32_subnormals_native_c(
+                        strengths_h,
+                        out=self._solver_calls.empty(
+                            "list4 weights ftz", strengths_h.shape, np.float32
+                        ),
+                        thresh_buf=self._solver_calls.empty(
+                            "list4 weights ftz thresh", (1,), np.float32
+                        ),
+                    )
                 self._unequal_lists.list4(
                     target_or_target_parent_boxes,
                     starts,
@@ -8847,6 +8873,16 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 to_host(self.queue, src_weights[0]), dtype=self.work_dtype
             )
             x_src_h = self._solver_calls.hold("list4 nodes", src_w0_h[gather_idx_h])
+            if self.work_dtype == np.dtype(np.float32) and x_src_h.size > 0:
+                x_src_h = flush_fp32_subnormals_native_c(
+                    x_src_h,
+                    out=self._solver_calls.empty(
+                        "list4 nodes ftz", x_src_h.shape, np.float32
+                    ),
+                    thresh_buf=self._solver_calls.empty(
+                        "list4 nodes ftz thresh", (1,), np.float32
+                    ),
+                )
             for tlev, st_h, sb_h, cid_h, sc_h, dst_h in lev_specs_h:
                 run_exp_list34_csr_native_c(
                     x_src_h,
