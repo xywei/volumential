@@ -117,26 +117,33 @@ def _duffy_table_2d(kernel_name, quad_order=2):
 
 
 def test_fused_duffy_program_reuse_and_hashability():
+    from loopty import Schedule
+
     for name in ("laplace", "helmholtz"):
         tbl = _duffy_table_2d(name)
         prog = tbl._get_fused_invariant_duffy_table_program(None, 7, 13)
-        assert {"n_entries", "n_nodes"} <= set(prog.default_entrypoint.arg_dict)
-        assert not {"q_order", "dim"} & set(prog.default_entrypoint.arg_dict)
+        assert isinstance(prog, Schedule)
+        assert prog.buildable == (True, "")
         assert tbl._get_fused_invariant_duffy_table_program(None, 11, 13) is prog
         assert tbl._get_fused_invariant_duffy_table_program(None, 7, 17) is prog
-        assert hash(prog) == hash(tbl._get_fused_invariant_duffy_table_program(None, 9, 13))
+        assert hash(prog) == hash(
+            tbl._get_fused_invariant_duffy_table_program(None, 9, 13)
+        )
 
 
-@pytest.mark.parametrize(("kernel_name", "quad_order", "kernel_kwargs"), [("laplace", 3, None), ("helmholtz", 2, {"k": 1.5})])
-def test_fused_duffy_values_independent_of_entry_count(kernel_name, quad_order, kernel_kwargs, monkeypatch):
-    import loopy as lp
-
+@pytest.mark.parametrize(
+    ("kernel_name", "quad_order", "kernel_kwargs"),
+    [("laplace", 3, None), ("helmholtz", 2, {"k": 1.5})],
+)
+def test_fused_duffy_values_independent_of_entry_count(
+    kernel_name, quad_order, kernel_kwargs, monkeypatch
+):
     try:
         from _opencl_test_utils import create_fp64_context_or_skip
     except ImportError:
         from test._opencl_test_utils import create_fp64_context_or_skip
 
-    # Use an isolated context/queue so prior tests cannot pre-populate the executor cache.
+    # Use an isolated context/queue so prior tests cannot pre-populate caches.
     queue = cl.CommandQueue(create_fp64_context_or_skip())
     tbl = _duffy_table_2d(kernel_name, quad_order)
     info = tbl._get_invariant_entry_info()
@@ -145,28 +152,30 @@ def test_fused_duffy_values_independent_of_entry_count(kernel_name, quad_order, 
 
     def _vals(n):
         return tbl._batched_duffy_values_for_local_indices(
-            queue, info, np.arange(n, dtype=np.int64), "tanh-sinh-fast", 8, 21, 50, kernel_kwargs=kernel_kwargs
+            queue,
+            info,
+            np.arange(n, dtype=np.int64),
+            "tanh-sinh-fast",
+            8,
+            21,
+            50,
+            kernel_kwargs=kernel_kwargs,
         )
 
-    executors = []
-    orig_exec = lp.TranslationUnit.executor
+    npt._DUFFY_NATIVE_C_CACHE.clear()
+    compiles = []
+    orig_compile = npt._compile_duffy_quad_accum_native_c
 
-    def _counting_exec(self, *a, **kw):
-        executors.append(self)
-        return orig_exec(self, *a, **kw)
+    def _counting_compile(*a, **kw):
+        res = orig_compile(*a, **kw)
+        compiles.append(res)
+        return res
 
-    monkeypatch.setattr(lp.TranslationUnit, "executor", _counting_exec)
+    monkeypatch.setattr(npt, "_compile_duffy_quad_accum_native_c", _counting_compile)
     small, full = _vals(5), _vals(n_total)
-    assert len(executors) == 1 and np.all(np.isfinite(full))
+    assert len(compiles) == 2 and compiles[0] is compiles[1]
+    assert np.all(np.isfinite(full))
     np.testing.assert_array_equal(small, full[:5])
-
-    monkeypatch.setattr(
-        npt.NearFieldInteractionTable,
-        "_get_fused_invariant_duffy_table_program",
-        lambda self, q, ne, nn: lp.fix_parameters(self._get_fused_invariant_duffy_table_tunit(), n_entries=ne, n_nodes=nn, q_order=self.quad_order),
-    )
-    np.testing.assert_array_equal(_vals(5), small)
-    np.testing.assert_array_equal(_vals(n_total), full)
 
 
 def test_sumpy_tree_indep_for_queue_preserves_memoized_caches(ctx_factory):

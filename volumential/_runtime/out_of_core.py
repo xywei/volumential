@@ -1121,7 +1121,7 @@ def _event_elapsed_ms(ev: Any) -> float | None:
 
 
 def _try_import_loopty_ooc() -> Any | None:
-    """Lazily import ``loopty.out_of_core`` when available, else ``None``."""
+    """Lazily import ``loopty.pipeline.out_of_core``, or return ``None``."""
     try:
         import loopty.pipeline.out_of_core as loopty_ooc
     except ImportError:

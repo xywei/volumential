@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Near-field interaction table construction and hyperoctahedral orbit symmetry."""
 
+from __future__ import annotations
+
 import cmath
 import hashlib
 import logging
@@ -13,10 +15,21 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace as dataclass_replace
 from itertools import permutations, product
 
-import loopy as lp
 import numpy as np
 import pyopencl as cl
-from pyopencl.tools import context_dependent_memoize
+from loopty import (
+    Arr as _LooptyArr,
+    Const as _LooptyConst,
+    DType as _LooptyDType,
+    Fin as _LooptyFin,
+    Ragged as _LooptyRagged,
+    dims as _loopty_dims,
+    kernel as _loopty_kernel,
+    let as _loopty_let,
+    reduce_sum as _loopty_reduce_sum,
+    scratch as _loopty_scratch,
+)
+from loopty.math import abs as _loopty_abs, where as _loopty_where
 from pytools import memoize_method
 
 import volumential.tables.duffy as squad
@@ -72,7 +85,10 @@ _ORBIT_CANONICAL_CACHE = _BoundedCache(64)
 _ORBIT_STRUCTURE_CACHE = _BoundedCache(128)
 _ORBIT_RECONSTRUCTION_MAPS_CACHE = _BoundedCache(128)
 _ONLINE_SYMMETRY_MAPS_CACHE = _BoundedCache(128)
-_FUSED_DUFFY_TUNIT_CACHE = _BoundedCache(64)
+_FUSED_DUFFY_SCHEDULE_CACHE = _BoundedCache(64)
+_DUFFY_KERNEL_LAMBDA_CACHE = _BoundedCache(128)
+_DUFFY_NATIVE_C_CACHE = _BoundedCache(64)
+_DUFFY_CHUNK_MAX_EVALS = 524_288
 
 #: Environment variable that turns the batched-to-scalar DuffyRadial fallback
 #: into a hard error.
@@ -406,18 +422,435 @@ def sumpy_kernel_to_lambda(sknl, fallback_dim=None, parameter_values=None):
     return func
 
 
-@context_dependent_memoize
-def _memoized_fused_duffy_table_executor(context, program):
-    return program.executor(context)
+# {{{ Idiomatic Loopty Duffy quadrature accumulation @kernels
+
+_n_tgt_df, _n_orth_df, _n_node_df = _loopty_dims("n_tgt_df n_orth_df n_node_df")
+_r_duffy_orth = _LooptyRagged("duffy_orth")
+_r_duffy_mode = _LooptyRagged("duffy_mode")
+_T_duffy_geom = _LooptyDType("T_duffy_geom")
+_T_duffy_acc = _LooptyDType("T_duffy_acc")
 
 
-def _get_fused_duffy_table_executor(context, program):
-    """Return the executor of a fused Duffy table *program* for *context*."""
-    try:
-        hash(program)
-    except TypeError:
-        return program.executor(context)
-    return _memoized_fused_duffy_table_executor(context, program)
+@_loopty_kernel
+def duffy_quad_accum_const_kernel(
+    orth_ids: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_orth, _LooptyFin[_n_orth_df]],  # pyright: ignore[reportInvalidTypeForm]
+    kw: _LooptyArr[_LooptyFin[_n_orth_df], _LooptyFin[_n_node_df], _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    result: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Accumulate weighted Duffy quadrature values for ``quad_order == 1``."""
+    for itgt in result.dom:
+        for im in result.dom[itgt]:
+            result[itgt, im] = 0.0
+        for io in orth_ids.dom[itgt]:
+            iorth = _loopty_let(orth_ids[itgt, io])
+            for inode in kw.dom[0]:
+                w = _loopty_let(kw[iorth, inode])
+                for im in result.dom[itgt]:
+                    result[itgt, im] += w
+
+
+@_loopty_kernel
+def duffy_quad_accum_1d_kernel(
+    decomp_0: _LooptyArr[_LooptyFin[_n_tgt_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_ids: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_orth, _LooptyFin[_n_orth_df]],  # pyright: ignore[reportInvalidTypeForm]
+    orth_s0: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_l0: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    cone_u0: _LooptyArr[_LooptyFin[_n_node_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    kw: _LooptyArr[_LooptyFin[_n_orth_df], _LooptyFin[_n_node_df], _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    interp_nodes: _LooptyArr[_LooptyFin[q_ord], _T_duffy_geom],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    bary_w: _LooptyArr[_LooptyFin[q_ord], _T_duffy_geom],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    interp_tol: _T_duffy_geom,  # pyright: ignore[reportInvalidTypeForm]
+    mode_i0: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _LooptyFin[q_ord]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    result: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    *,
+    q_ord: _LooptyConst[int] = 4,  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Accumulate 1D Duffy barycentric Lagrange integrals per target."""
+    for itgt in result.dom:
+        for im in result.dom[itgt]:
+            result[itgt, im] = 0.0
+        b0 = _loopty_scratch(_LooptyFin[q_ord], _T_duffy_geom)
+        d0_t = _loopty_let(decomp_0[itgt])
+        for io in orth_ids.dom[itgt]:
+            iorth = _loopty_let(orth_ids[itgt, io])
+            s0 = _loopty_let(orth_s0[iorth])
+            l0 = _loopty_let(orth_l0[iorth])
+            for inode in cone_u0.dom:
+                w = _loopty_let(kw[iorth, inode])
+                q0 = _loopty_let(d0_t + s0 * l0 * cone_u0[inode])
+                hit0 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol, 1.0, 0.0
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                den0 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol,
+                            0.0,
+                            bary_w[jq_r]
+                            / _loopty_where(
+                                _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol,
+                                1.0,
+                                q0 - interp_nodes[jq_r],
+                            ),
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                for jq in interp_nodes.dom:
+                    df0 = _loopty_let(q0 - interp_nodes[jq])
+                    n0 = _loopty_let(_loopty_abs(df0) < interp_tol)
+                    b0[jq] = _loopty_where(
+                        hit0 > 0.0,
+                        _loopty_where(n0, 1.0, 0.0),
+                        (bary_w[jq] / _loopty_where(n0, 1.0, df0))
+                        / _loopty_where(hit0 > 0.0, 1.0, den0),
+                    )
+                for im in result.dom[itgt]:
+                    m0 = _loopty_let(mode_i0[itgt, im])
+                    result[itgt, im] += w * b0[m0]
+
+
+@_loopty_kernel
+def duffy_quad_accum_2d_kernel(
+    decomp_0: _LooptyArr[_LooptyFin[_n_tgt_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    decomp_1: _LooptyArr[_LooptyFin[_n_tgt_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_ids: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_orth, _LooptyFin[_n_orth_df]],  # pyright: ignore[reportInvalidTypeForm]
+    orth_s0: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_s1: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_l0: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_l1: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    cone_u0: _LooptyArr[_LooptyFin[_n_node_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    cone_u1: _LooptyArr[_LooptyFin[_n_node_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    kw: _LooptyArr[_LooptyFin[_n_orth_df], _LooptyFin[_n_node_df], _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    interp_nodes: _LooptyArr[_LooptyFin[q_ord], _T_duffy_geom],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    bary_w: _LooptyArr[_LooptyFin[q_ord], _T_duffy_geom],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    interp_tol: _T_duffy_geom,  # pyright: ignore[reportInvalidTypeForm]
+    mode_i0: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _LooptyFin[q_ord]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    mode_i1: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _LooptyFin[q_ord]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    result: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    *,
+    q_ord: _LooptyConst[int] = 4,  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Accumulate 2D Duffy barycentric Lagrange integrals per target."""
+    for itgt in result.dom:
+        for im in result.dom[itgt]:
+            result[itgt, im] = 0.0
+        b0 = _loopty_scratch(_LooptyFin[q_ord], _T_duffy_geom)
+        b1 = _loopty_scratch(_LooptyFin[q_ord], _T_duffy_geom)
+        d0_t = _loopty_let(decomp_0[itgt])
+        d1_t = _loopty_let(decomp_1[itgt])
+        for io in orth_ids.dom[itgt]:
+            iorth = _loopty_let(orth_ids[itgt, io])
+            s0 = _loopty_let(orth_s0[iorth])
+            s1 = _loopty_let(orth_s1[iorth])
+            l0 = _loopty_let(orth_l0[iorth])
+            l1 = _loopty_let(orth_l1[iorth])
+            for inode in cone_u0.dom:
+                w = _loopty_let(kw[iorth, inode])
+                q0 = _loopty_let(d0_t + s0 * l0 * cone_u0[inode])
+                q1 = _loopty_let(d1_t + s1 * l1 * cone_u1[inode])
+                hit0 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol, 1.0, 0.0
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                den0 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol,
+                            0.0,
+                            bary_w[jq_r]
+                            / _loopty_where(
+                                _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol,
+                                1.0,
+                                q0 - interp_nodes[jq_r],
+                            ),
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                hit1 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q1 - interp_nodes[jq_r]) < interp_tol, 1.0, 0.0
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                den1 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q1 - interp_nodes[jq_r]) < interp_tol,
+                            0.0,
+                            bary_w[jq_r]
+                            / _loopty_where(
+                                _loopty_abs(q1 - interp_nodes[jq_r]) < interp_tol,
+                                1.0,
+                                q1 - interp_nodes[jq_r],
+                            ),
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                for jq in interp_nodes.dom:
+                    df0 = _loopty_let(q0 - interp_nodes[jq])
+                    n0 = _loopty_let(_loopty_abs(df0) < interp_tol)
+                    b0[jq] = _loopty_where(
+                        hit0 > 0.0,
+                        _loopty_where(n0, 1.0, 0.0),
+                        (bary_w[jq] / _loopty_where(n0, 1.0, df0))
+                        / _loopty_where(hit0 > 0.0, 1.0, den0),
+                    )
+                    df1 = _loopty_let(q1 - interp_nodes[jq])
+                    n1 = _loopty_let(_loopty_abs(df1) < interp_tol)
+                    b1[jq] = _loopty_where(
+                        hit1 > 0.0,
+                        _loopty_where(n1, 1.0, 0.0),
+                        (bary_w[jq] / _loopty_where(n1, 1.0, df1))
+                        / _loopty_where(hit1 > 0.0, 1.0, den1),
+                    )
+                for im in result.dom[itgt]:
+                    m0 = _loopty_let(mode_i0[itgt, im])
+                    m1 = _loopty_let(mode_i1[itgt, im])
+                    result[itgt, im] += w * (b0[m0] * b1[m1])
+
+
+@_loopty_kernel
+def duffy_quad_accum_3d_kernel(
+    decomp_0: _LooptyArr[_LooptyFin[_n_tgt_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    decomp_1: _LooptyArr[_LooptyFin[_n_tgt_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    decomp_2: _LooptyArr[_LooptyFin[_n_tgt_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_ids: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_orth, _LooptyFin[_n_orth_df]],  # pyright: ignore[reportInvalidTypeForm]
+    orth_s0: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_s1: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_s2: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_l0: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_l1: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    orth_l2: _LooptyArr[_LooptyFin[_n_orth_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    cone_u0: _LooptyArr[_LooptyFin[_n_node_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    cone_u1: _LooptyArr[_LooptyFin[_n_node_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    cone_u2: _LooptyArr[_LooptyFin[_n_node_df], _T_duffy_geom],  # pyright: ignore[reportInvalidTypeForm]
+    kw: _LooptyArr[_LooptyFin[_n_orth_df], _LooptyFin[_n_node_df], _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    interp_nodes: _LooptyArr[_LooptyFin[q_ord], _T_duffy_geom],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    bary_w: _LooptyArr[_LooptyFin[q_ord], _T_duffy_geom],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    interp_tol: _T_duffy_geom,  # pyright: ignore[reportInvalidTypeForm]
+    mode_i0: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _LooptyFin[q_ord]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    mode_i1: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _LooptyFin[q_ord]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    mode_i2: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _LooptyFin[q_ord]],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm, reportUndefinedVariable]
+    result: _LooptyArr[_LooptyFin[_n_tgt_df], _r_duffy_mode, _T_duffy_acc],  # pyright: ignore[reportInvalidTypeForm]
+    *,
+    q_ord: _LooptyConst[int] = 4,  # pyright: ignore[reportInvalidTypeForm]
+):
+    """Accumulate 3D Duffy barycentric Lagrange integrals per target."""
+    for itgt in result.dom:
+        for im in result.dom[itgt]:
+            result[itgt, im] = 0.0
+        b0 = _loopty_scratch(_LooptyFin[q_ord], _T_duffy_geom)
+        b1 = _loopty_scratch(_LooptyFin[q_ord], _T_duffy_geom)
+        b2 = _loopty_scratch(_LooptyFin[q_ord], _T_duffy_geom)
+        d0_t = _loopty_let(decomp_0[itgt])
+        d1_t = _loopty_let(decomp_1[itgt])
+        d2_t = _loopty_let(decomp_2[itgt])
+        for io in orth_ids.dom[itgt]:
+            iorth = _loopty_let(orth_ids[itgt, io])
+            s0 = _loopty_let(orth_s0[iorth])
+            s1 = _loopty_let(orth_s1[iorth])
+            s2 = _loopty_let(orth_s2[iorth])
+            l0 = _loopty_let(orth_l0[iorth])
+            l1 = _loopty_let(orth_l1[iorth])
+            l2 = _loopty_let(orth_l2[iorth])
+            for inode in cone_u0.dom:
+                w = _loopty_let(kw[iorth, inode])
+                q0 = _loopty_let(d0_t + s0 * l0 * cone_u0[inode])
+                q1 = _loopty_let(d1_t + s1 * l1 * cone_u1[inode])
+                q2 = _loopty_let(d2_t + s2 * l2 * cone_u2[inode])
+                hit0 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol, 1.0, 0.0
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                den0 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol,
+                            0.0,
+                            bary_w[jq_r]
+                            / _loopty_where(
+                                _loopty_abs(q0 - interp_nodes[jq_r]) < interp_tol,
+                                1.0,
+                                q0 - interp_nodes[jq_r],
+                            ),
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                hit1 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q1 - interp_nodes[jq_r]) < interp_tol, 1.0, 0.0
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                den1 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q1 - interp_nodes[jq_r]) < interp_tol,
+                            0.0,
+                            bary_w[jq_r]
+                            / _loopty_where(
+                                _loopty_abs(q1 - interp_nodes[jq_r]) < interp_tol,
+                                1.0,
+                                q1 - interp_nodes[jq_r],
+                            ),
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                hit2 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q2 - interp_nodes[jq_r]) < interp_tol, 1.0, 0.0
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                den2 = _loopty_let(
+                    _loopty_reduce_sum(
+                        _loopty_where(
+                            _loopty_abs(q2 - interp_nodes[jq_r]) < interp_tol,
+                            0.0,
+                            bary_w[jq_r]
+                            / _loopty_where(
+                                _loopty_abs(q2 - interp_nodes[jq_r]) < interp_tol,
+                                1.0,
+                                q2 - interp_nodes[jq_r],
+                            ),
+                        )
+                        for jq_r in interp_nodes.dom
+                    )
+                )
+                for jq in interp_nodes.dom:
+                    df0 = _loopty_let(q0 - interp_nodes[jq])
+                    n0 = _loopty_let(_loopty_abs(df0) < interp_tol)
+                    b0[jq] = _loopty_where(
+                        hit0 > 0.0,
+                        _loopty_where(n0, 1.0, 0.0),
+                        (bary_w[jq] / _loopty_where(n0, 1.0, df0))
+                        / _loopty_where(hit0 > 0.0, 1.0, den0),
+                    )
+                    df1 = _loopty_let(q1 - interp_nodes[jq])
+                    n1 = _loopty_let(_loopty_abs(df1) < interp_tol)
+                    b1[jq] = _loopty_where(
+                        hit1 > 0.0,
+                        _loopty_where(n1, 1.0, 0.0),
+                        (bary_w[jq] / _loopty_where(n1, 1.0, df1))
+                        / _loopty_where(hit1 > 0.0, 1.0, den1),
+                    )
+                    df2 = _loopty_let(q2 - interp_nodes[jq])
+                    n2 = _loopty_let(_loopty_abs(df2) < interp_tol)
+                    b2[jq] = _loopty_where(
+                        hit2 > 0.0,
+                        _loopty_where(n2, 1.0, 0.0),
+                        (bary_w[jq] / _loopty_where(n2, 1.0, df2))
+                        / _loopty_where(hit2 > 0.0, 1.0, den2),
+                    )
+                for im in result.dom[itgt]:
+                    m0 = _loopty_let(mode_i0[itgt, im])
+                    m1 = _loopty_let(mode_i1[itgt, im])
+                    m2 = _loopty_let(mode_i2[itgt, im])
+                    result[itgt, im] += w * (b0[m0] * b1[m1] * b2[m2])
+
+
+_DUFFY_LOOPTY_KERNELS = {
+    "const": duffy_quad_accum_const_kernel,
+    1: duffy_quad_accum_1d_kernel,
+    2: duffy_quad_accum_2d_kernel,
+    3: duffy_quad_accum_3d_kernel,
+}
+
+
+def duffy_quad_accum_schedule(
+    dim: int,
+    quad_order: int,
+    geom_dtype_str: str = "<f8",
+    acc_dtype_str: str = "<f8",
+    *,
+    target: str = "c",
+):
+    """Build a checked multi-target Loopty :class:`~loopty.Schedule` for Duffy accumulation."""
+    from loopty import Schedule
+
+    key = (int(dim), int(quad_order), str(geom_dtype_str), str(acc_dtype_str), str(target))
+    cached = _FUSED_DUFFY_SCHEDULE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    g_dt = np.dtype(geom_dtype_str)
+    a_dt = np.dtype(acc_dtype_str)
+    if int(quad_order) == 1:
+        kern = _DUFFY_LOOPTY_KERNELS["const"].specialize(T_duffy_acc=a_dt)
+    else:
+        kern = _DUFFY_LOOPTY_KERNELS[int(dim)].specialize(
+            T_duffy_geom=g_dt, T_duffy_acc=a_dt, q_ord=int(quad_order)
+        )
+    sched = Schedule(kern, target=target)
+    if a_dt.kind == "c":
+        sched = sched.split_complex()
+    if target == "c":
+        sched = sched.parallel(sched.loop("itgt")).with_host_isa()
+    elif target == "opencl":
+        sched = sched.on_groups(sched.loop("itgt"), axis=0)
+    _FUSED_DUFFY_SCHEDULE_CACHE[key] = sched
+    return sched
+
+
+def _compile_duffy_quad_accum_native_c(
+    dim: int,
+    quad_order: int,
+    geom_dtype_str: str,
+    acc_dtype_str: str,
+):
+    """Compile and cache the Native-C Duffy quadrature accumulation kernel."""
+    from volumential._runtime.native_c_backend import compile_native_c_schedule
+
+    key = (int(dim), int(quad_order), str(geom_dtype_str), str(acc_dtype_str))
+    cached = _DUFFY_NATIVE_C_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sched = duffy_quad_accum_schedule(
+        dim, quad_order, geom_dtype_str, acc_dtype_str, target="c"
+    )
+    compiled = compile_native_c_schedule(sched)
+    _DUFFY_NATIVE_C_CACHE[key] = compiled
+    return compiled
+
+
+def _get_duffy_kernel_evaluator(integral_knl, dim: int, kernel_kwargs):
+    """Return a cached vectorized callable evaluating *integral_knl* on displacements."""
+    kw_items = tuple(sorted((str(k), v) for k, v in (kernel_kwargs or {}).items()))
+    key = (_kernel_repr_cached(integral_knl), int(dim), kw_items)
+    cached = _DUFFY_KERNEL_LAMBDA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    fn = sumpy_kernel_to_lambda(
+        integral_knl, fallback_dim=dim, parameter_values=dict(kw_items) if kw_items else None
+    )
+    _DUFFY_KERNEL_LAMBDA_CACHE[key] = fn
+    return fn
+
+
+# }}}
 
 
 # }}}
@@ -1319,27 +1752,6 @@ class NearFieldInteractionTable:
     def _directional_source_component_names(self):
         return tuple(f"{nm}{ax}" for nm in self._directional_source_names() for ax in range(self.dim))
 
-    def _effective_loopy_kernel(self):
-        knl = self.integral_knl
-        if knl is not None and self._has_directional_source_wrapper():
-            get_base = getattr(knl, "get_base_kernel", None)
-            if callable(get_base):
-                try:
-                    return get_base()
-                except Exception:
-                    return knl
-        return knl
-
-    def _get_fused_duffy_expr_maps(self):
-        knl = self._effective_loopy_kernel()
-        get_tf = getattr(knl, "get_code_transformer", None) if knl is not None else None
-        return [get_tf()] if callable(get_tf) else []
-
-    def _prepare_loopy_kernel_for_integral_kernel(self, loopy_knl):
-        knl = self._effective_loopy_kernel()
-        prepare = getattr(knl, "prepare_loopy_kernel", None) if knl is not None else None
-        return loopy_knl if prepare is None else prepare(loopy_knl)
-
     def _extract_integral_kernel_runtime_kwargs(self, kwargs):
         get_args = getattr(self.integral_knl, "get_args", None) if self.integral_knl is not None else None
         if get_args is None:
@@ -1429,181 +1841,19 @@ class NearFieldInteractionTable:
             )
         return kernel_kwargs
 
-    @memoize_method
-    def _get_fused_invariant_duffy_table_tunit(self):
-        from sumpy.assignment_collection import SymbolicAssignmentCollection
-        from sumpy.codegen import to_loopy_insns
-        from sumpy.symbolic import make_sym_vector
-
-        geom_dtype = self._get_geom_dtype()
-        acc_dtype = self._get_batched_accumulation_dtype()
-        dvec = make_sym_vector("d", self.dim)
-        sac = SymbolicAssignmentCollection()
-        res_name = sac.assign_unique(
-            "knl_val",
-            self.integral_knl.postprocess_at_target(
-                self.integral_knl.postprocess_at_source(
-                    self.integral_knl.get_expression(dvec), dvec
-                ),
-                dvec,
-            ),
-        )
-        sac.run_global_cse()
-        loopy_insns = to_loopy_insns(
-            sac.assignments.items(),
-            vector_names=set(),
-            pymbolic_expr_maps=self._get_fused_duffy_expr_maps(),
-            retain_names=[res_name],
-            complex_dtype=np.complex128,
-        )
-        quad_inames = frozenset(("itgt", "iorth", "inode"))
-        quad_insns = [
-            insn.copy(
-                within_inames=insn.within_inames | quad_inames,
-                predicates=frozenset(getattr(insn, "predicates", frozenset())) | frozenset(("active",)),
-            )
-            for insn in loopy_insns
-        ]
-        scaling_insn = lp.Assignment(
-            id=None,
-            assignee="knl_scaling",
-            expression=kernel_global_scaling_const_to_pymbolic(self.integral_knl),
-            temp_var_type=lp.Optional(),
-            within_inames=quad_inames,
-        )
-
-        karg_types, karg_names = [], set()
-        get_args = getattr(self.integral_knl, "get_args", None) if self.integral_knl is not None else None
-        if get_args is not None:
-            for ka in get_args():
-                la = getattr(ka, "loopy_arg", None)
-                if la is not None:
-                    karg_names.add(la.name)
-                    karg_types.append(la)
-        for cname in self._directional_source_component_names():
-            if cname not in karg_names:
-                karg_names.add(cname)
-                karg_types.append(lp.ValueArg(cname, geom_dtype))
-
-        t_minus_s = _kernel_uses_target_minus_source_displacement(self.integral_knl)
-        interp_eps = 8 * np.finfo(np.dtype(geom_dtype)).eps
-        orth_setup, node_setup, basis_setup = [], [], []
-        len_terms, dist_terms, basis_terms, basis_temps = [], [], [], []
-        for ax in range(self.dim):
-            ln, sn, qn, dn = f"len{ax}", f"sgn{ax}", f"q{ax}", f"d{ax}"
-            orth_setup.extend([f"<> {ln} = orth_lens[{ax}, iorth]", f"<> {sn} = orth_signs[{ax}, iorth]"])
-            node_setup.extend([
-                f"<> {qn} = decomposition_targets[{ax}, itgt] + {sn} * {ln} * cone_u[{ax}, inode]",
-                f"<> {dn} = {'target_points[' + str(ax) + ', itgt] - ' + qn if t_minus_s else qn + ' - target_points[' + str(ax) + ', itgt]'}",
-            ])
-            len_terms.append(ln)
-            dist_terms.append(dn)
-            if self.quad_order == 1:
-                basis_terms.append("1")
-            else:
-                tol, hit, den, barr = f"interp_tol{ax}", f"hit_any{ax}", f"den{ax}", f"basis{ax}"
-                basis_temps.append(
-                    lp.TemporaryVariable(barr, dtype=geom_dtype, shape=("q_order",), address_space=lp.AddressSpace.PRIVATE)
-                )
-                basis_setup.extend([
-                    f"<> {tol} = {interp_eps} * source_box_extent",
-                    f"<> {hit} = sum(jq, (1 if abs({qn} - interp_nodes[jq]) < {tol} else 0))",
-                    f"<> {den} = sum(jq, (0 if abs({qn} - interp_nodes[jq]) < {tol} else bary_w[jq] / ({qn} - interp_nodes[jq])))",
-                    "for jq2",
-                    f"    {barr}[jq2] = ((1 if abs({qn} - interp_nodes[jq2]) < {tol} else 0) if {hit} > 0 else (bary_w[jq2] / ({qn} - interp_nodes[jq2])) / {den})",
-                    "end",
-                ])
-                basis_terms.append(f"{barr}[mode_i[{ax}, imode]]")
-
-        orth_body = "\n".join(f"                    {s}" for s in orth_setup)
-        node_body = "\n".join(f"                        {s}" for s in node_setup)
-        basis_body = "\n".join(f"                        {s}" for s in basis_setup)
-        tunit = lp.make_kernel(
-            [
-                "{[itgt, inode, jq, jq2]: 0<=itgt<n_targets and 0<=inode<n_nodes and 0<=jq<q_order and 0<=jq2<q_order}",
-                "{[imode_init]: mode_beg<=imode_init<mode_end}",
-                "{[iorth, imode]: orth_beg<=iorth<orth_end and mode_beg<=imode<mode_end}",
-            ],
-            [
-                f"""
-            for itgt
-                <> mode_beg = tgt_mode_starts[itgt]
-                <> mode_end = tgt_mode_starts[itgt + 1]
-                <> orth_beg = tgt_orth_starts[itgt]
-                <> orth_end = tgt_orth_starts[itgt + 1]
-                for imode_init
-                    result[imode_init] = 0 {{id=init_res}}
-                end
-                for iorth
-{orth_body}
-                    <> orth_vol = {' * '.join(len_terms)}
-                    for inode
-{node_body}
-                        <> active = ({' + '.join(f'{d} * {d}' for d in dist_terms)} > 0)
-                        <> quad_w = cone_jac_base[inode] * orth_vol
-{basis_body}
-                    end
-                end
-            end"""
-            ]
-            + quad_insns
-            + [scaling_insn]
-            + [
-                f"""
-            for itgt, iorth, inode
-                <> kw = (knl_val * knl_scaling * quad_w if active else 0)
-                for imode
-                    result[imode] = result[imode] + kw * ({' * '.join(basis_terms)}) {{id=accum_res, dep=init_res, nosync=init_res}}
-                end
-            end"""
-            ],
-            [
-                lp.ValueArg("dim,n_targets,n_entries,n_orthants,n_nodes,q_order", np.int32),
-                lp.ValueArg("source_box_extent", geom_dtype),
-                lp.GlobalArg("target_points", geom_dtype, "dim,n_targets"),
-                lp.GlobalArg("decomposition_targets", geom_dtype, "dim,n_targets"),
-                lp.GlobalArg("tgt_mode_starts", np.int32, "n_targets + 1"),
-                lp.GlobalArg("tgt_orth_starts", np.int32, "n_targets + 1"),
-                lp.GlobalArg("orth_signs", geom_dtype, "dim,n_orthants"),
-                lp.GlobalArg("orth_lens", geom_dtype, "dim,n_orthants"),
-                lp.GlobalArg("cone_u", geom_dtype, "dim,n_nodes"),
-                lp.GlobalArg("cone_jac_base", geom_dtype, "n_nodes"),
-                lp.GlobalArg("interp_nodes", geom_dtype, "q_order"),
-                lp.GlobalArg("bary_w", geom_dtype, "q_order"),
-                lp.GlobalArg("mode_i", np.int32, "dim,n_entries"),
-                *karg_types,
-                *basis_temps,
-                lp.GlobalArg("result", acc_dtype, "n_entries", is_input=False, is_output=True),
-                lp.TemporaryVariable("knl_scaling", acc_dtype),
-            ],
-            name="duffy_invariant_fused_table",
-            silenced_warnings=["write_race(init_res)", "write_race(accum_res)"],
-            lang_version=(2018, 2),
-        )
-        tunit = lp.fix_parameters(tunit, dim=self.dim)
-        tunit = self._prepare_loopy_kernel_for_integral_kernel(tunit)
-        tunit = lp.set_options(tunit, return_dict=True, no_numpy=True)
-        tunit = lp.split_iname(tunit, "itgt", 32, outer_tag="g.0", inner_tag="l.0")
-        tunit = lp.tag_inames(tunit, {"jq": "unr", "jq2": "unr"})
-        return lp.remove_unused_inames(tunit)
-
     def _get_fused_invariant_duffy_table_program(self, queue, n_entries, n_nodes):
         del queue, n_entries, n_nodes
         return self._get_fused_invariant_duffy_table_program_cached()
 
     @memoize_method
-    def _get_fused_invariant_duffy_table_program_cached(self):
-        key = (
-            self.dim, self.quad_order, repr(self.integral_knl),
+    def _get_fused_invariant_duffy_table_program_cached(self, target: str = "c"):
+        return duffy_quad_accum_schedule(
+            self.dim,
+            self.quad_order,
             np.dtype(self._get_geom_dtype()).str,
             np.dtype(self._get_batched_accumulation_dtype()).str,
+            target=target,
         )
-        cached = _FUSED_DUFFY_TUNIT_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prg = lp.fix_parameters(self._get_fused_invariant_duffy_table_tunit(), q_order=self.quad_order)
-        _FUSED_DUFFY_TUNIT_CACHE[key] = prg
-        return prg
 
     @memoize_method
     def _get_duffy_radial_node_data(self, radial_rule, regular_quad_order, radial_quad_order, mp_dps):
@@ -1653,11 +1903,16 @@ class NearFieldInteractionTable:
         self, queue, invariant_info, local_entry_indices,
         radial_rule, regular_quad_order, radial_quad_order, mp_dps, kernel_kwargs=None,
     ):
+        from loopty import Rows
+
+        from volumential._runtime.native_c_backend import native_c_available
+
         idx = np.asarray(local_entry_indices, dtype=np.int64)
         if idx.size == 0:
             return np.empty(0, dtype=self.dtype)
         nd = self._get_duffy_radial_node_data(radial_rule, regular_quad_order, radial_quad_order, mp_dps)
-        dt = self._get_geom_dtype()
+        dt = np.dtype(self._get_geom_dtype())
+        acc_dt = np.dtype(self._get_batched_accumulation_dtype())
         cases = invariant_info["case_indices"][idx]
         tpts = invariant_info["target_point_indices"][idx]
         mode_axes = invariant_info["mode_axes"][idx]
@@ -1673,7 +1928,7 @@ class NearFieldInteractionTable:
             self._get_case_target_points()[:, cases[first], tpts[first]], dtype=dt
         )
         decomp = np.ascontiguousarray(np.clip(target_points, 0.0, self.source_box_extent), dtype=dt)
-        extent = dt(self.source_box_extent)
+        extent = dt.type(self.source_box_extent)
         svecs = nd["sign_vectors"]
         lens_all = np.where(svecs[None, :, :] < 0, decomp.T[:, None, :], extent - decomp.T[:, None, :])
         active_orth = np.all(lens_all > 0, axis=2)
@@ -1681,38 +1936,192 @@ class NearFieldInteractionTable:
         tgt_orth_starts[1:] = np.cumsum(np.sum(active_orth, axis=1, dtype=np.int32), dtype=np.int32)
         ti, si = np.nonzero(active_orth)
         xi, bw = self._get_barycentric_data()
+        xi = np.ascontiguousarray(xi, dtype=dt)
+        bw = np.ascontiguousarray(bw, dtype=dt)
+        interp_tol = dt.type(8.0 * np.finfo(dt).eps * float(self.source_box_extent))
 
-        prg = self._get_fused_invariant_duffy_table_program(queue, int(idx.size), nd["n_cone_nodes"])
-        is_cl = isinstance(queue, cl.CommandQueue)
-        prg_exec = (
-            (_get_fused_duffy_table_executor(queue.context, prg) if is_cl else prg.executor())
-            if hasattr(prg, "executor")
-            else prg
+        orth_signs_all = np.ascontiguousarray(svecs[si].T, dtype=dt)
+        orth_lens_all = np.ascontiguousarray(lens_all[ti, si].T, dtype=dt)
+        cone_u = np.ascontiguousarray(nd["cone_u"], dtype=dt)
+        cone_jac = np.ascontiguousarray(nd["cone_jac_base"], dtype=dt)
+        mode_i_sorted = np.ascontiguousarray(mode_axes[order].T, dtype=np.int32)
+
+        n_targets = len(tgt_mode_starts) - 1
+        n_nodes = int(cone_u.shape[1])
+        t_minus_s = _kernel_uses_target_minus_source_displacement(self.integral_knl)
+        kfunc = _get_duffy_kernel_evaluator(self.integral_knl, self.dim, kernel_kwargs)
+
+        # Prefer Loopty Native-C on CPU/host; fall back to OpenCL on non-CPU queues
+        # or native NumPy if no C compiler is present.
+        is_gpu_cl = (
+            isinstance(queue, cl.CommandQueue)
+            and hasattr(queue, "device")
+            and not bool(queue.device.type & cl.device_type.CPU)
         )
-        if is_cl:
-            import pyopencl.array as cla
-
-            wrap = lambda a, d=dt: cla.to_device(queue, np.ascontiguousarray(a, dtype=d))
+        use_native_c = native_c_available() and not is_gpu_cl
+        use_opencl = (not use_native_c) and isinstance(queue, cl.CommandQueue)
+        if use_native_c:
+            knl_exec = _compile_duffy_quad_accum_native_c(
+                self.dim, self.quad_order, dt.str, acc_dt.str
+            )
+            sched_ocl = None
+        elif use_opencl:
+            knl_exec = None
+            sched_ocl = duffy_quad_accum_schedule(
+                self.dim, self.quad_order, dt.str, acc_dt.str, target="opencl"
+            )
         else:
-            wrap = lambda a, d=dt: np.ascontiguousarray(a, dtype=d)
+            knl_exec = None
+            sched_ocl = duffy_quad_accum_schedule(
+                self.dim, self.quad_order, dt.str, acc_dt.str, target="c"
+            )
 
-        kw = dict(
-            source_box_extent=extent,
-            target_points=wrap(target_points),
-            decomposition_targets=wrap(decomp),
-            tgt_mode_starts=wrap(tgt_mode_starts, np.int32),
-            tgt_orth_starts=wrap(tgt_orth_starts, np.int32),
-            orth_signs=wrap(svecs[si].T),
-            orth_lens=wrap(lens_all[ti, si].T),
-            cone_u=wrap(nd["cone_u"]),
-            cone_jac_base=wrap(nd["cone_jac_base"]),
-            interp_nodes=wrap(xi),
-            bary_w=wrap(bw),
-            mode_i=wrap(mode_axes[order].T, np.int32),
-            **(kernel_kwargs or {}),
-        )
-        _, res = prg_exec(queue, **kw) if is_cl else prg_exec(**kw)
-        out_sorted = res["result"].get() if hasattr(res["result"], "get") else res["result"]
+        out_sorted = np.empty(int(idx.size), dtype=acc_dt)
+        max_orth_per_chunk = max(1, _DUFFY_CHUNK_MAX_EVALS // max(1, n_nodes))
+        t_beg = 0
+        while t_beg < n_targets:
+            t_end = t_beg + 1
+            while t_end < n_targets and (
+                int(tgt_orth_starts[t_end + 1]) - int(tgt_orth_starts[t_beg])
+                <= max_orth_per_chunk
+            ):
+                t_end += 1
+
+            o_beg = int(tgt_orth_starts[t_beg])
+            o_end = int(tgt_orth_starts[t_end])
+            m_beg = int(tgt_mode_starts[t_beg])
+            m_end = int(tgt_mode_starts[t_end])
+            n_orth_c = o_end - o_beg
+            n_entries_c = m_end - m_beg
+
+            if n_orth_c == 0:
+                out_sorted[m_beg:m_end] = 0
+                t_beg = t_end
+                continue
+
+            orth_off = np.ascontiguousarray(
+                tgt_orth_starts[t_beg : t_end + 1] - o_beg, dtype=np.int64
+            )
+            mode_off = np.ascontiguousarray(
+                tgt_mode_starts[t_beg : t_end + 1] - m_beg, dtype=np.int64
+            )
+            orth_ids_vals = np.arange(n_orth_c, dtype=np.int32)
+            orth_signs_c = orth_signs_all[:, o_beg:o_end]
+            orth_lens_c = orth_lens_all[:, o_beg:o_end]
+            ti_c = ti[o_beg:o_end] - t_beg
+
+            # Evaluate the symbolic sumpy kernel on active quadrature displacements.
+            orth_vol = np.prod(orth_lens_c, axis=0)
+            disp_axes = []
+            r2 = np.zeros((n_orth_c, n_nodes), dtype=dt)
+            for ax in range(self.dim):
+                q_ax = (
+                    decomp[ax, t_beg + ti_c, None]
+                    + (orth_signs_c[ax] * orth_lens_c[ax])[:, None] * cone_u[ax, None, :]
+                )
+                tp_ax = target_points[ax, t_beg + ti_c, None]
+                d_ax = (tp_ax - q_ax) if t_minus_s else (q_ax - tp_ax)
+                disp_axes.append(d_ax)
+                r2 += d_ax * d_ax
+            active = r2 > 0
+            kw_chunk = np.zeros((n_orth_c, n_nodes), dtype=acc_dt)
+            if np.any(active):
+                raw_k = kfunc(*(d_ax[active] for d_ax in disp_axes))
+                kvals = np.broadcast_to(np.asarray(raw_k), (int(np.count_nonzero(active)),))
+                if np.issubdtype(acc_dt, np.floating) and np.iscomplexobj(kvals):
+                    imag_max = float(np.max(np.abs(np.imag(kvals))))
+                    real_scale = max(1.0, float(np.max(np.abs(np.real(kvals)))))
+                    if imag_max > 256.0 * np.finfo(np.float64).eps * real_scale:
+                        raise RuntimeError(
+                            f"Batched DuffyRadial kernel produced complex values "
+                            f"(max imag {imag_max:.3e}) for real dtype {acc_dt}"
+                        )
+                    kvals = np.real(kvals)
+                w_all = orth_vol[:, None] * cone_jac[None, :]
+                kw_chunk[active] = kvals.astype(acc_dt, copy=False) * w_all[active]
+
+            is_complex_acc = acc_dt.kind == "c"
+            if is_complex_acc:
+                real_acc_dt = np.real(np.empty(0, dtype=acc_dt)).dtype
+                res_re = np.empty(n_entries_c, dtype=real_acc_dt)
+                res_im = np.empty(n_entries_c, dtype=real_acc_dt)
+                call_kw = {
+                    "orth_ids": Rows(orth_ids_vals, offsets=orth_off),
+                    "kw_re": np.ascontiguousarray(kw_chunk.real, dtype=real_acc_dt),
+                    "kw_im": np.ascontiguousarray(kw_chunk.imag, dtype=real_acc_dt),
+                    "result_re": Rows(res_re, offsets=mode_off),
+                    "result_im": Rows(res_im, offsets=mode_off),
+                }
+            else:
+                res_chunk = np.empty(n_entries_c, dtype=acc_dt)
+                call_kw = {
+                    "orth_ids": Rows(orth_ids_vals, offsets=orth_off),
+                    "kw": np.ascontiguousarray(kw_chunk, dtype=acc_dt),
+                    "result": Rows(res_chunk, offsets=mode_off),
+                }
+            if self.quad_order > 1:
+                call_kw.update(
+                    {
+                        "interp_nodes": xi,
+                        "bary_w": bw,
+                        "interp_tol": interp_tol,
+                    }
+                )
+                for ax in range(self.dim):
+                    call_kw[f"decomp_{ax}"] = np.ascontiguousarray(decomp[ax, t_beg:t_end], dtype=dt)
+                    call_kw[f"orth_s{ax}"] = np.ascontiguousarray(orth_signs_c[ax], dtype=dt)
+                    call_kw[f"orth_l{ax}"] = np.ascontiguousarray(orth_lens_c[ax], dtype=dt)
+                    call_kw[f"cone_u{ax}"] = np.ascontiguousarray(cone_u[ax], dtype=dt)
+                    call_kw[f"mode_i{ax}"] = Rows(
+                        np.ascontiguousarray(mode_i_sorted[ax, m_beg:m_end], dtype=np.int32),
+                        offsets=mode_off,
+                    )
+
+            if knl_exec is not None:
+                knl_exec(**call_kw)
+                if is_complex_acc:
+                    res_chunk = res_re + 1j * res_im
+            elif use_opencl and sched_ocl is not None:
+                import pyopencl.array as cla
+
+                cl_kw = {}
+                for k_arg, v_arg in call_kw.items():
+                    if isinstance(v_arg, Rows):
+                        cl_kw[k_arg] = Rows(
+                            cla.to_device(queue, v_arg.values),
+                            offsets=cla.to_device(queue, v_arg.offsets),
+                        )
+                    elif isinstance(v_arg, np.ndarray):
+                        cl_kw[k_arg] = cla.to_device(queue, v_arg)
+                    else:
+                        cl_kw[k_arg] = v_arg
+                sched_ocl.launch(queue, **cl_kw)
+                if is_complex_acc:
+                    res_chunk = (
+                        cl_kw["result_re"].values.get(queue)
+                        + 1j * cl_kw["result_im"].values.get(queue)
+                    )
+                else:
+                    res_chunk = cl_kw["result"].values.get(queue)
+            else:
+                assert sched_ocl is not None
+                if is_complex_acc:
+                    # Direct NumPy fallback invokes the unsplit @kernel.
+                    np_kw = {
+                        k_arg: v_arg
+                        for k_arg, v_arg in call_kw.items()
+                        if k_arg not in ("kw_re", "kw_im", "result_re", "result_im")
+                    }
+                    res_chunk = np.empty(n_entries_c, dtype=acc_dt)
+                    np_kw["kw"] = np.ascontiguousarray(kw_chunk, dtype=acc_dt)
+                    np_kw["result"] = Rows(res_chunk, offsets=mode_off)
+                    sched_ocl.kernel(**np_kw)
+                else:
+                    sched_ocl.kernel(**call_kw)
+
+            out_sorted[m_beg:m_end] = res_chunk
+            t_beg = t_end
+
         out = np.empty_like(out_sorted)
         out[order] = out_sorted
         return self._entry_values_in_table_dtype(out, "Batched DuffyRadial kernel")
