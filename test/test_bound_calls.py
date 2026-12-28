@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import copy
 import gc
+import linecache
 import pickle
+import sys
 import threading
 import weakref
 from functools import lru_cache
@@ -179,6 +181,22 @@ def test_a_failed_later_run_drops_the_steps() -> None:
     assert log == ["driver"] * 2
 
 
+def test_a_bound_method_counts_with_its_object() -> None:
+    class Writer:
+        def __init__(self, value: float) -> None:
+            self.value, self.entered = value, 0
+
+        def fill(self, out: np.ndarray, *, calls: Any = ncb.DIRECT_CALLS) -> None:
+            self.entered += 1
+            calls.do(out.fill, self.value)
+
+    calls, a, b, out = ncb.BoundCalls(), Writer(1.0), Writer(2.0), np.empty(3)
+    for writer, entered in ((a, 1), (a, 1), (b, 1), (b, 1), (a, 2)):
+        calls.run(writer.fill, out)
+        np.testing.assert_array_equal(out, writer.value)
+        assert writer.entered == entered
+
+
 def test_index_arrays_cannot_change_after_binding() -> None:
     calls = ncb.BoundCalls()
     src = np.arange(5.0).reshape(1, 5)
@@ -284,19 +302,86 @@ def test_copies_of_what_is_kept_start_empty() -> None:
     assert not copy.deepcopy(ncb.SolverCalls(enabled=False)).enabled
 
 
-def test_a_second_thread_waits() -> None:
+def _interrupt_solve(calls: Any, at: int) -> bool:
+    """Interrupt an empty solve at its line number *at*; False if it has fewer.
+
+    The lines ``try:`` and ``with ...:`` are left out. There, a trace function can
+    raise between the instructions that a block protects, where Python itself looks
+    for no signals.
+    """
+    lines = 0
+
+    def local(frame: Any, event: str, arg: Any) -> Any:
+        nonlocal lines
+        text = linecache.getline(ncb.__file__, frame.f_lineno).strip()
+        if event == "line" and not text.startswith(("try:", "with ")):
+            lines += 1
+            if lines == at:
+                raise KeyboardInterrupt
+        return local
+
+    def trace(frame: Any, event: str, arg: Any) -> Any:
+        code = frame.f_code
+        ours = code.co_filename == ncb.__file__ and code.co_name == "solving"
+        return local if ours else None
+
+    before = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        with calls.solving():
+            pass
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(before)
+    return False
+
+
+def test_an_interrupt_at_any_line_of_a_solve_leaves_no_state() -> None:
+    calls, at = ncb.SolverCalls(), 1
+    while _interrupt_solve(calls, at):
+        assert calls._thread is None, at
+        assert getattr(ncb._KEEPING, "calls", None) is None, at
+        assert _is_free(calls), at
+        n_solve = calls._n_solve
+        with calls.solving():
+            assert calls.active
+        assert calls._n_solve == n_solve + 1, at
+        at += 1
+    assert at > 9
+
+
+def _is_free(calls: Any) -> bool:
+    """Whether another thread could enter ``calls.solving()`` now."""
+    free: list[bool] = []
+
+    def attempt() -> None:
+        free.append(calls._lock.acquire(blocking=False))
+        if free[0]:
+            calls._lock.release()
+
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    thread.join(30.0)
+    return free[0]
+
+
+@pytest.mark.parametrize("keep", [(True, True), (True, False), (False, True)])
+def test_a_second_thread_waits(keep: tuple[bool, bool]) -> None:
     calls = ncb.SolverCalls()
     inside, order = threading.Event(), []
 
     def second() -> None:
         inside.set()
-        with calls.solving():
+        with calls.solving(keep=keep[1]):
             order.append("second")
 
-    with calls.solving():
+    with calls.solving(keep=keep[0]):
+        assert calls.active == keep[0]
         thread = threading.Thread(target=second)
         thread.start()
         assert inside.wait(30.0)
+        assert not _is_free(calls)
         order.append("first")
     thread.join(30.0)
     assert order == ["first", "second"]
@@ -474,10 +559,18 @@ ENGINES: dict[str, tuple[str, int, dict[str, Any]]] = {
 }
 
 
-def _engine(name: str, corner: float = 0.3, *, keep: bool = True, **kw: Any) -> Any:
+def _engine(
+    name: str,
+    corner: float = 0.3,
+    *,
+    keep: bool = True,
+    plan_options: dict[str, Any] | None = None,
+    **kw: Any,
+) -> Any:
     import sumpy.kernel as sk
 
     from volumential.fmm.exp_m2l import make_exp_m2l_solver
+    from volumential.fmm.native_driver import build_native_fmm_plan
     from volumential.fmm.taylor_m2l import make_taylor_m2l_solver
 
     kind, dim, options = ENGINES[name]
@@ -485,7 +578,12 @@ def _engine(name: str, corner: float = 0.3, *, keep: bool = True, **kw: Any) -> 
     if kind == "taylor" and "kernel_type" not in options:
         options["kernel"] = sk.LaplaceKernel(dim)
     make = make_exp_m2l_solver if kind == "exp" else make_taylor_m2l_solver
-    engine = make(_queue(), _problem(dim, corner)[0], quad_order=3, **options)
+    plan = _problem(dim, corner)[0]
+    if plan_options:
+        plan = build_native_fmm_plan(
+            plan.traversal.tree, queue=_queue(), **plan_options
+        )
+    engine = make(_queue(), plan, quad_order=3, **options)
     engine._solver_calls.enabled &= keep
     return engine
 
@@ -653,6 +751,74 @@ def test_the_near_field_keeps_its_calls(
     np.testing.assert_array_equal(first, kept)
     np.testing.assert_array_equal(solve(plain, f), first)
     np.testing.assert_array_equal(solve(plain, 2.0 - f), second)
+
+
+#: Solves that keep nothing: the engine, options of the plan and of the solve.
+PLAIN_ROUTES: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {
+    "exp-list1": ("exp", {}, {"list1_only": True}),
+    "exp-csr": ("exp", {"traversal_mode": "explicit_csr"}, {}),
+    "exp-streamed": ("exp", {"out_of_core": True}, {}),
+    "taylor-list1": ("taylor", {}, {"list1_only": True}),
+    "taylor-streamed": ("taylor", {"out_of_core": True}, {}),
+}
+
+
+@pytest.mark.parametrize("route", PLAIN_ROUTES)
+def test_two_threads_in_solves_that_keep_nothing(
+    route: str, laplace_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One thread takes the route, the other one the usual solve if there is one."""
+    from volumential.fmm.native_driver import to_host
+
+    kind, plan_options, solve_options = PLAIN_ROUTES[route]
+    _, w, f = _problem(3, 0.3)
+    engine = _engine(
+        kind, near_field_table=laplace_table, plan_options=plan_options, tol=1e-4
+    )
+    mode = engine.native_plan.resolved_mode
+    assert mode == plan_options.get("traversal_mode", "implicit_morton")
+
+    def solve(x: np.ndarray, **kw: Any) -> np.ndarray:
+        return np.array(to_host(_queue(), engine.solve(w * x, x, **kw)))
+
+    jobs = [(f, solve_options), (f**2 - 0.4, {})]
+    refs = [solve(x, **kw) for x, kw in jobs]
+    wrong: list[Any] = []
+
+    def work(i: int) -> None:
+        x, kw = jobs[i]
+        for _ in range(8):
+            try:
+                if not np.array_equal(solve(x, **kw), refs[i]):
+                    wrong.append(i)
+            except Exception as exc:
+                wrong.append((i, exc))
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-4)
+    try:
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(300.0)
+    finally:
+        sys.setswitchinterval(interval)
+    assert not wrong
+
+    # The race above may be won by chance, so look at the lock as well.
+    free: list[bool] = []
+    validate = engine.validate_source_fields
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        free.append(_is_free(engine._solver_calls))
+        return validate(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "validate_source_fields", spy)
+    solve(f, **solve_options)
+    assert free
+    assert not any(free)
+    assert _is_free(engine._solver_calls)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

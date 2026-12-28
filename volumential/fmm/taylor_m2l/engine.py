@@ -7021,23 +7021,25 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         Taylor M2L.
         """
         if list1_only or self.native_plan.out_of_core:
-            return drive_native_fmm(
-                self.native_plan,
-                self,
-                src_weights,
-                src_func,
-                traversal_mode=self.native_plan.requested_mode,
-                out_of_core=self.native_plan.out_of_core,
-                timing_data=timing_data,
-                memory_stats=memory_stats,
-                reorder_sources=reorder_sources,
-                reorder_potentials=reorder_potentials,
-                list1_only=list1_only,
-                exclude_list1=exclude_list1,
-                check_finite=check_finite,
-                canonical_src_weights=canonical_src_weights,
-                transform=self.config.transform,
-            )
+            # Nothing is kept here, but a second thread has to wait.
+            with self._solver_calls.solving(keep=False):
+                return drive_native_fmm(
+                    self.native_plan,
+                    self,
+                    src_weights,
+                    src_func,
+                    traversal_mode=self.native_plan.requested_mode,
+                    out_of_core=self.native_plan.out_of_core,
+                    timing_data=timing_data,
+                    memory_stats=memory_stats,
+                    reorder_sources=reorder_sources,
+                    reorder_potentials=reorder_potentials,
+                    list1_only=list1_only,
+                    exclude_list1=exclude_list1,
+                    check_finite=check_finite,
+                    canonical_src_weights=canonical_src_weights,
+                    transform=self.config.transform,
+                )
 
         with self._solver_calls.solving():
             result = self._solve_in_memory(

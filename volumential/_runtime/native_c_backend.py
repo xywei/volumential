@@ -23,6 +23,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import lru_cache, partial
 from pathlib import Path
+from types import MethodType
 from typing import Any, Literal
 from weakref import WeakKeyDictionary, WeakSet, ref
 
@@ -504,7 +505,8 @@ def _same_arguments(a: Any, b: Any) -> bool:
         return bool(_layout(a) == _layout(b))
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(map(_same_arguments, a, b))
-    plain = (bool, int, float, complex, str, np.generic, np.dtype)
+    # Bound methods are equal if function and object are the same.
+    plain = (bool, int, float, complex, str, np.generic, np.dtype, MethodType)
     return isinstance(a, plain) and bool(a == b)
 
 
@@ -533,8 +535,8 @@ class BoundCalls:
 
     Arrays are the same if they are the same memory with the same layout, plans
     and other objects if they are identical, numbers and strings if they are equal.
-    Positional and keyword arguments count, and so does the driver. Anything else
-    is a new first run.
+    Positional and keyword arguments count, and so does the driver, for a bound
+    method with its object. Anything else is a new first run.
 
     Values may change between two runs, except in index arrays. Those are made
     read-only when a call is bound, with the arrays they are views of, so that
@@ -556,8 +558,7 @@ class BoundCalls:
 
     def run(self, driver: Callable[..., None], *args: Any, **kwargs: Any) -> None:
         """Run *driver* on these arguments, from the kept steps if there are any."""
-        func = getattr(driver, "__func__", driver)
-        given = [func, *args, *kwargs.keys(), *kwargs.values()]
+        given = [driver, *args, *kwargs.keys(), *kwargs.values()]
         steps, kept = self._steps, self._args
         # Set again at the end, so that a run that fails leaves nothing.
         self._steps, self._args = [], None
@@ -568,8 +569,8 @@ class BoundCalls:
             return
         record = _Recording()
         outer = getattr(_KEEPING, "record", None)
-        _KEEPING.record = record
         try:
+            _KEEPING.record = record
             driver(*args, calls=record, **kwargs)
         finally:
             _KEEPING.record = outer
@@ -603,9 +604,10 @@ class SolverCalls:
     then bound again in the second solve, and the third one binds nothing.
 
     A result for the caller must pass :meth:`release`, which copies it if it is in
-    a kept array. A second thread that uses the same solver waits for the first
-    one. A copy of this object, also by :mod:`copy` or :mod:`pickle` of a solver,
-    starts empty.
+    a kept array. A second thread that enters :meth:`solving` of the same object
+    waits for the first one, also if one of them keeps nothing. It does not wait if
+    *enabled* is false. A copy of this object by :mod:`copy` or :mod:`pickle` starts
+    empty. A shallow copy of a solver has the same object, and shares what it keeps.
     """
 
     #: Solves after which a call that was not used is dropped.
@@ -646,26 +648,38 @@ class SolverCalls:
     def solving(self, keep: bool = True) -> Iterator[None]:
         """Keep arrays and calls in this block, unless *keep* is false.
 
-        Blocks of a thread may be nested.
+        Other threads wait at their block until this one ends, with either value
+        of *keep*, since a solver has working arrays of its own as well. Blocks of a
+        thread may be nested.
         """
-        if not (keep and self.enabled):
+        if not self.enabled:
             yield
             return
         with self._lock:
-            outermost = self._thread is None
-            before = getattr(_KEEPING, "calls", None)
-            self._thread = threading.get_ident()
-            _KEEPING.calls = self
-            self._n_solve += outermost
-            try:
+            if not keep:
                 yield
+                return
+            outer = self._thread, getattr(_KEEPING, "calls", None)
+            # An interrupt can come between any two lines, also in a finally block.
+            # The outer block then does what the inner one left.
+            try:
+                try:
+                    self._thread = threading.get_ident()
+                    _KEEPING.calls = self
+                    self._n_solve += outer[0] is None
+                    yield
+                finally:
+                    self._thread, _KEEPING.calls = outer
             finally:
-                _KEEPING.calls = before
-                if outermost:
-                    self._thread = None
-                    oldest = self._n_solve - self.KEEP_SOLVES
-                    for key in [k for k, c in self._calls.items() if c[2] < oldest]:
-                        del self._calls[key]
+                self._thread, _KEEPING.calls = outer
+            if outer[0] is None:
+                self._drop_unused()
+
+    def _drop_unused(self) -> None:
+        """Drop the calls that the last solves did not use."""
+        oldest = self._n_solve - self.KEEP_SOLVES
+        for key in [k for k, c in self._calls.items() if c[2] < oldest]:
+            del self._calls[key]
 
     def clear(self) -> None:
         """Drop all arrays and calls. The next solve is like the first one."""

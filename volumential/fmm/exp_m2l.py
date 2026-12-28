@@ -9355,23 +9355,25 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         # ephemeral List-2 CSR rebuilds by invoking drive_native_fmm when
         # list1_only / explicit_csr or directly driving our cached stages.
         if list1_only or self.native_plan.resolved_mode == "explicit_csr":
-            return drive_native_fmm(
-                self.native_plan,
-                self,
-                src_weights,
-                src_func,
-                traversal_mode=self.native_plan.requested_mode,
-                out_of_core=self.native_plan.out_of_core,
-                timing_data=timing_data,
-                memory_stats=memory_stats,
-                reorder_sources=reorder_sources,
-                reorder_potentials=reorder_potentials,
-                list1_only=list1_only,
-                exclude_list1=exclude_list1,
-                check_finite=check_finite,
-                canonical_src_weights=canonical_src_weights,
-                transform=self.config.transform,
-            )
+            # Nothing is kept here, but a second thread has to wait.
+            with self._solver_calls.solving(keep=False):
+                return drive_native_fmm(
+                    self.native_plan,
+                    self,
+                    src_weights,
+                    src_func,
+                    traversal_mode=self.native_plan.requested_mode,
+                    out_of_core=self.native_plan.out_of_core,
+                    timing_data=timing_data,
+                    memory_stats=memory_stats,
+                    reorder_sources=reorder_sources,
+                    reorder_potentials=reorder_potentials,
+                    list1_only=list1_only,
+                    exclude_list1=exclude_list1,
+                    check_finite=check_finite,
+                    canonical_src_weights=canonical_src_weights,
+                    transform=self.config.transform,
+                )
 
         with self._solver_calls.solving(keep=not self.native_plan.out_of_core):
             result = self._solve_in_memory(
