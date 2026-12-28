@@ -2047,7 +2047,7 @@ class BasePDEConformingEngine:
         self._tgt_pos_by_lev_dev = tgt_pos_by_lev_dev
         self._tgt_act_by_lev_dev = tgt_act_by_lev_dev
         self._tgt_gidx_by_lev_dev = tgt_gidx_by_lev_dev
-        self._tgt_gidx_c_host = tgt_gidx_c
+        self._tgt_gidx_c_host = _compact_index_array(tgt_gidx_c)
         self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
         self._tgt_gidx_c_dev = (
             self._box_gidx_c_dev if np.array_equal(tgt_gidx_c, box_gidx_c) else cla.to_device(queue, tgt_gidx_c)
@@ -2192,6 +2192,12 @@ class BasePDEConformingEngine:
         )
         self._nc_inv_w_unit_f64_host = np.ascontiguousarray(
             1.0 / self._w_c_unit_host, dtype=np.float64
+        )
+        self._nc_oct_idx_host = np.ascontiguousarray(
+            self._oct_meta.node_oct_idx_host, dtype=np.int32
+        )
+        self._nc_par_signs_host = np.ascontiguousarray(
+            self._oct_meta.node_par_signs_host, dtype=self.dtype
         )
         self._nc_tbox_active_host = np.ascontiguousarray(
             to_host(q, self._tbox_active_dev), dtype=np.int32
@@ -2470,8 +2476,8 @@ class BasePDEConformingEngine:
                     )
             run_octant_butterfly_scatter_native_c(
                 y_oct_h,
-                om.node_oct_idx_host,
-                om.node_par_signs_host,
+                self._nc_oct_idx_host,
+                self._nc_par_signs_host,
                 self._tgt_gidx_c_host,
                 pot_host,
                 accumulate=accumulate,
@@ -2512,8 +2518,8 @@ class BasePDEConformingEngine:
                 )
             run_octant_butterfly_scatter_native_c(
                 y_oct_lv,
-                om.node_oct_idx_host,
-                om.node_par_signs_host,
+                self._nc_oct_idx_host,
+                self._nc_par_signs_host,
                 tgt_gidx_lv,
                 pot_host,
                 accumulate=accumulate,
@@ -2565,8 +2571,8 @@ class BasePDEConformingEngine:
             )
             run_octant_butterfly_scatter_native_c(
                 y_oct_up,
-                om.node_oct_idx_host,
-                om.node_par_signs_host,
+                self._nc_oct_idx_host,
+                self._nc_par_signs_host,
                 self._tgt_gidx_c_host,
                 pot_host,
                 accumulate=False,
@@ -2590,8 +2596,8 @@ class BasePDEConformingEngine:
                 )
                 run_octant_butterfly_scatter_native_c(
                     y_oct_up,
-                    om.node_oct_idx_host,
-                    om.node_par_signs_host,
+                    self._nc_oct_idx_host,
+                    self._nc_par_signs_host,
                     tgt_gidx_lv,
                     pot_host,
                     accumulate=False,

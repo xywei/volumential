@@ -5193,8 +5193,8 @@ def _run_chunk_solve_batch_native_c(
                 is_narrow = np.dtype(pde_eng.dtype) == np.dtype(np.float32)
                 for k_chk in range(n_rhs):
                     diff_max, ref_max = run_verify_canonical_weights_native_c(
-                        np.ascontiguousarray(sw_tree[:, k_chk]),
-                        np.ascontiguousarray(sf_tree[:, k_chk]),
+                        packed(sw_tree[:, k_chk]),
+                        packed(sf_tree[:, k_chk]),
                         pde_eng._box_gidx_c_host,
                         pde_eng._nc_inv_w_unit_f64_host,
                         pde_eng._act_inv_vol_host,

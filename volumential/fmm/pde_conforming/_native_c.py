@@ -10,6 +10,7 @@ zero ``cl_mem`` bounce during warm apply, OpenMP + AVX-512 SIMD).
 from __future__ import annotations
 
 import contextlib
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -22,10 +23,12 @@ from loopty import (
     DType,
     Fin,
     Nat,
+    Real,
     Rows,
     Schedule,
     dims,
     kernel,
+    reduce_max,
     reduce_sum,
     scratch,
 )
@@ -37,6 +40,7 @@ from volumential._runtime.native_c_backend import (
     compile_native_c_schedule,
     keep_pool,
     packed,
+    temporary_for,
     zero_array_native_c,
 )
 from volumential.fmm.pde_conforming.kernels import (
@@ -142,6 +146,53 @@ def pde_orbit_gemm_scatter_tail_c(
                     (x_packed[p, m] * t_orb[m, h_offset + h]) * tgt_sgn[h_offset + h]
                     for m in t_orb.dom
                 )
+
+
+_n_act_v, _n_pts_v, n_q = dims("n_act_v n_pts_v n_q")
+_T_val_v = DType("T_val_v")
+
+
+@kernel
+def pde_verify_canonical_weights_by_box(
+    n_q: Nat,
+    src_w: Arr[Fin[_n_pts_v], _T_val_v],
+    src_f: Arr[Fin[_n_pts_v], _T_val_v],
+    box_gidx: Arr[Fin[_n_act_v], Fin[n_q], Fin[_n_pts_v]],
+    inv_w_unit: Arr[Fin[n_q], Real],
+    inv_box_vol: Arr[Fin[_n_act_v], Real],
+    diff_max: Arr[Fin[_n_act_v], Real],
+    diff_sum: Arr[Fin[_n_act_v], Real],
+    ref_max: Arr[Fin[_n_act_v], Real],
+):
+    """Compare unweighted ``src_w`` with ``src_f`` box by box.
+
+    The sum is there because a maximum may pass over a NaN.
+    """
+    for b in diff_max.dom:
+        if n_q > 0:
+            diff_max[b] = reduce_max(
+                abs(
+                    src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
+                    - src_f[box_gidx[b, t]]
+                )
+                for t in Fin[n_q]
+            )
+            diff_sum[b] = reduce_sum(
+                abs(
+                    src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
+                    - src_f[box_gidx[b, t]]
+                )
+                for t in Fin[n_q]
+            )
+            ref_max[b] = reduce_max(abs(src_f[box_gidx[b, t]]) for t in Fin[n_q])
+
+
+@lru_cache(maxsize=4)
+def _verify_weights_knl(val_dt_str: str) -> NativeCKernel:
+    k = pde_verify_canonical_weights_by_box.specialize(T_val_v=np.dtype(val_dt_str))
+    return compile_native_c_schedule(
+        Schedule(k, target="c").parallel(k.b).with_host_isa()
+    )
 
 
 @lru_cache(maxsize=16)
@@ -312,7 +363,7 @@ def _octant_butterfly_knl(
 
 @lru_cache(maxsize=8)
 def _box_disp_mass_knl(val_dt_str: str) -> NativeCKernel:
-    k = pde_box_disp_mass.specialize(T_val=np.dtype(val_dt_str))
+    k = pde_box_disp_mass.specialize(T_val_v=np.dtype(val_dt_str))
     return compile_native_c_schedule(
         Schedule(k, target="c").parallel(k.b).with_host_isa()
     )
@@ -722,6 +773,27 @@ def run_verify_canonical_weights_native_c(
     """Compute ``(max_abs_diff, max_abs_ref)`` for canonical weights on host."""
     if box_gidx.size == 0:
         return 0.0, 0.0
+    if (
+        src_w.dtype == src_f.dtype
+        and src_w.dtype.kind == "f"
+        and src_w.flags.c_contiguous
+        and src_f.flags.c_contiguous
+    ):
+        n_box = int(box_gidx.shape[0])
+        found = temporary_for("weights check", src_w, (3, n_box), np.float64)
+        _verify_weights_knl(src_w.dtype.str)(
+            n_q=int(box_gidx.shape[1]),
+            src_w=src_w,
+            src_f=src_f,
+            box_gidx=box_gidx,
+            inv_w_unit=inv_w_unit,
+            inv_box_vol=inv_box_vol,
+            diff_max=found[0],
+            diff_sum=found[1],
+            ref_max=found[2],
+        )
+        diff_max, diff_sum, ref_max = (float(x) for x in found.max(axis=1))
+        return (math.nan if math.isnan(diff_sum) else diff_max), ref_max
     w_leaf = np.asarray(src_w)[box_gidx]
     f_leaf = np.asarray(src_f)[box_gidx]
     unweighted = w_leaf * (inv_box_vol[:, None] * inv_w_unit[None, :])

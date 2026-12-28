@@ -457,7 +457,17 @@ def _consume_stage_zero(wrangler: Any) -> bool:
     return False
 
 
-def _add_obj_arrays(lhs: Any, rhs: Any, *, inplace: bool = False) -> Any:
+def _add_obj_arrays(
+    lhs: Any,
+    rhs: Any,
+    *,
+    inplace: bool = False,
+    empty: Callable[..., np.ndarray] | None = None,
+) -> Any:
+    """Add two potentials, in the arrays of *lhs* if *inplace* and they are fit.
+
+    A new host array for a sum comes from ``empty(name, shape, dtype)`` if given.
+    """
     lhs_oa, rhs_oa = _as_obj_array(lhs), _as_obj_array(rhs)
     if len(lhs_oa) != len(rhs_oa):
         raise ValueError("incompatible potential vector lengths")
@@ -473,6 +483,23 @@ def _add_obj_arrays(lhs: Any, rhs: Any, *, inplace: bool = False) -> Any:
             acc = left
             acc += right
             added.append(acc)
+        elif (
+            inplace
+            and isinstance(left, np.ndarray)
+            and isinstance(right, np.ndarray)
+            and left.dtype == np.result_type(left.dtype, right.dtype)
+            and left.shape == right.shape
+        ):
+            added.append(np.add(left, right, out=left))
+        elif (
+            empty is not None
+            and isinstance(left, np.ndarray)
+            and isinstance(right, np.ndarray)
+            and left.shape == right.shape
+        ):
+            dtype = np.result_type(left.dtype, right.dtype)
+            total = empty(f"potential {len(added)}", left.shape, dtype)
+            added.append(np.add(left, right, out=total))
         else:
             added.append(left + right)
     if len(added) == 1 and not (_is_obj_array(lhs) or _is_obj_array(rhs)):

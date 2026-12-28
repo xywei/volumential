@@ -598,6 +598,84 @@ def test_batches_keep_their_calls(name: str, unbound: list[str]) -> None:
     np.testing.assert_array_equal(solve(engine, fs), first)
 
 
+@pytest.fixture(scope="module")
+def laplace_table(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    from volumential.tables.cache import NearFieldInteractionTableManager
+
+    path = tmp_path_factory.mktemp("tables") / "bound_calls.sqlite"
+    with NearFieldInteractionTableManager(
+        str(path), root_extent=1.0, queue=_queue()
+    ) as manager:
+        return manager.get_table(3, "Laplace", 3, queue=_queue())[0]
+
+
+@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+@pytest.mark.parametrize("pde_conforming", ["auto", False])
+@pytest.mark.parametrize("kind", ["exp", "taylor"])
+def test_the_near_field_keeps_its_calls(
+    kind: str,
+    pde_conforming: Any,
+    precision: str,
+    laplace_table: Any,
+    unbound: list[str],
+) -> None:
+    """With List 1 the fourth solve checks nothing again."""
+    _, w, f = _problem(3, 0.3)
+    options = {
+        "near_field_table": laplace_table,
+        "pde_conforming": pde_conforming,
+        "precision": precision,
+        "tol": 1e-4,
+    }
+    engine, plain = _engine(kind, **options), _engine(kind, keep=False, **options)
+
+    def solve(eng: Any, x: np.ndarray) -> np.ndarray:
+        x = x.astype(eng.dtype)
+        order = {"reorder_sources": False, "reorder_potentials": False}
+        return np.asarray(eng.solve(w * x, x, **order))
+
+    for x in (f, f + 1.0):
+        solve(engine, x)
+    first = solve(engine, f)
+    kept = first.copy()
+    n_calls = len(engine._solver_calls._calls)
+    unbound.clear()
+    second = solve(engine, 2.0 - f)
+    # The near field has its own bound calls and clears its array by a plain one.
+    assert set(unbound) <= {"zero_u64_kernel"}
+    assert len(engine._solver_calls._calls) == n_calls
+    np.testing.assert_array_equal(first, kept)
+    np.testing.assert_array_equal(solve(plain, f), first)
+    np.testing.assert_array_equal(solve(plain, 2.0 - f), second)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_the_check_of_the_weights_sees_every_node(dtype: type) -> None:
+    """The near field uses the encoded far-field sources only if they fit."""
+    from volumential.fmm.pde_conforming._native_c import (
+        run_verify_canonical_weights_native_c as verify,
+    )
+
+    rng = np.random.default_rng(3)
+    n_box, n_q = 5, 27
+    nodes = rng.permutation(n_box * n_q).astype(np.int32).reshape(n_box, n_q)
+    inv_w, inv_vol = 1.0 + rng.random(n_q), 1.0 + rng.random(n_box)
+    f = rng.standard_normal(n_box * n_q).astype(dtype)
+    w = np.empty_like(f)
+    w[nodes] = f[nodes] / (inv_vol[:, None] * inv_w)
+    diff, ref = verify(w, f, nodes, inv_w, inv_vol)
+    assert ref == np.max(np.abs(f))
+    assert diff <= 8 * np.finfo(dtype).eps * ref
+    for at in (0, n_box * n_q - 1):
+        for arr in (w, f):
+            old = arr[at]
+            arr[at] = old + 1.0
+            assert verify(w, f, nodes, inv_w, inv_vol)[0] > 0.1
+            arr[at] = np.nan
+            assert np.isnan(verify(w, f, nodes, inv_w, inv_vol)[0])
+            arr[at] = old
+
+
 def test_opencl_engines_keep_nothing() -> None:
     _, w, f = _problem(2, 0.3)
     engine = _engine("taylor-monomial", backend="opencl")

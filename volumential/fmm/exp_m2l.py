@@ -9531,7 +9531,12 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             if fut is not None:
                 recorder.add("eval_multipoles", fut)
             if not _consume_stage_zero(self) and mpole_res is not None:
-                potentials = _add_obj_arrays(potentials, mpole_res, inplace=True)
+                potentials = _add_obj_arrays(
+                    potentials,
+                    mpole_res,
+                    inplace=True,
+                    empty=self._solver_calls.empty,
+                )
             del mpole_res
 
             if self._use_native_c:
@@ -9595,7 +9600,12 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             del local_exps
             recorder.add("eval_locals", fut)
             if local_pot is not potentials:
-                potentials = _add_obj_arrays(potentials, local_pot, inplace=True)
+                potentials = _add_obj_arrays(
+                    potentials,
+                    local_pot,
+                    inplace=True,
+                    empty=self._solver_calls.empty,
+                )
             del local_pot
 
         result = (
