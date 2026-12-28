@@ -65,7 +65,8 @@ without it. OpenCL is not touched.
   solves that keep nothing: `list1_only`, `traversal_mode="explicit_csr"` and lists that
   are streamed from outside main memory. Two solvers do not wait for each other. Single
   stages called by hand, and a solver given to
-  {func}`~volumential.fmm.native_driver.drive_native_fmm` directly, do not wait.
+  {func}`~volumential.fmm.native_driver.drive_native_fmm` directly, do not wait. They
+  must not run at the same time as a solve of the same solver.
 - **Interrupts.** After a `KeyboardInterrupt` in a solve the next solve is right.
 - **Copies.** A shallow copy (`copy.copy`) of a solver shares the kept calls and the
   lock with the original, so the two wait for each other. These solvers cannot be
