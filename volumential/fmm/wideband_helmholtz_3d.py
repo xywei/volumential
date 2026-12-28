@@ -46,7 +46,6 @@ to high-frequency multi-wavelength regimes (:math:`k D \\ge 128+`):
 
 from __future__ import annotations
 
-import ctypes
 import itertools
 import math
 import time
@@ -57,12 +56,6 @@ from typing import Any, Literal
 import numpy as np
 from scipy.special import jv, roots_legendre
 
-from volumential._runtime.native_compile import (
-    DEFAULT_OPENMP_FAST_FLAGS,
-    CachedNativeLibrary,
-    as_f64_ptr as _ptr_f64,
-    as_i32_ptr as _ptr_i32,
-)
 from volumential.kernels.special_functions import (
     eval_scaled_sph_bessel_j_scalar as _scaled_jn_hat,
     eval_schmidt_pnm as _schmidt_pnm,
@@ -500,4894 +493,58 @@ def _get_evanescent_ggq(digits: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 # ---------------------------------------------------------------------------
-# 2. Compiled C99 + OpenMP Kernels
+# 2. Loopty @kernel + Verified AOT Helper Loader
 # ---------------------------------------------------------------------------
 
-_C_SOURCE: str = r"""
-#include <math.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846264338327950288
-#endif
-
-static inline int _resolve_threads(int num_threads) {
-#ifdef _OPENMP
-    if (num_threads > 0)
-        return num_threads;
-    return omp_get_max_threads();
-#else
-    (void)num_threads;
-    return 1;
-#endif
-}
-
-static inline void _sincos_d(double x, double *s, double *c) {
-    /* Branchless FP64 Cody-Waite + degree-13/14 minimax polynomial (error < 2e-16
-     * for |x| <= 1e5). Auto-vectorizes cleanly with AVX2/AVX-512 FMA without scalar
-     * libm calls. */
-    if (fabs(x) > 1.0e5) {
-        *s = sin(x);
-        *c = cos(x);
-        return;
-    }
-    const double inv_pio2 = 0.636619772367581343075535053490057448;
-    const double pio2_hi = 1.57079632673412561417e+00;
-    const double pio2_lo = 6.07710050650619224932e-11;
-    const double kf = floor(x * inv_pio2 + 0.5);
-    const double t = (x - kf * pio2_hi) - kf * pio2_lo;
-    const double t2 = t * t;
-    const double st =
-        t *
-        (1.0 + t2 * (-1.66666666666666657415e-01 +
-                     t2 * (8.33333333333333321769e-03 +
-                           t2 * (-1.98412698412698412525e-04 +
-                                 t2 * (2.75573192239858925106e-06 +
-                                       t2 * (-2.50521083854417202242e-08 +
-                                             t2 * 1.60590438368216133409e-10))))));
-    const double ct =
-        1.0 +
-        t2 * (-5.00000000000000000000e-01 +
-              t2 * (4.16666666666666643537e-02 +
-                    t2 * (-1.38888888888888894192e-03 +
-                          t2 * (2.48015873015873015657e-05 +
-                                t2 * (-2.75573192239858882740e-07 +
-                                      t2 * (2.08767569878680999850e-09 -
-                                            t2 * 1.14707455977297247139e-11))))));
-    const int q = (int)((int64_t)kf) & 3;
-    const double s0 = (q & 1) ? ct : st;
-    const double c0 = (q & 1) ? st : ct;
-    *s = (q & 2) ? -s0 : s0;
-    *c = ((q + 1) & 2) ? -c0 : c0;
-}
-
-/* -------------------------------------------------------------------------
- * A. Mixed-Radix 2/3/4/5 Stockham 1D FFT (sign = -1 forward, +1 unnorm inv)
- * ------------------------------------------------------------------------- */
-
-static int _is_5smooth_c(int n) {
-    if (n <= 0)
-        return 0;
-    while ((n % 2) == 0)
-        n /= 2;
-    while ((n % 3) == 0)
-        n /= 3;
-    while ((n % 5) == 0)
-        n /= 5;
-    return n == 1;
-}
-
-static void _fft_235_stockham(int n, const double *in_r, const double *in_i,
-                              double *out_r, double *out_i, double *tmp_r,
-                              double *tmp_i, int sign) {
-    if (n <= 1) {
-        if (n == 1) {
-            out_r[0] = in_r[0];
-            out_i[0] = in_i[0];
-        }
-        return;
-    }
-    double *src_r = out_r;
-    double *src_i = out_i;
-    double *dst_r = tmp_r;
-    double *dst_i = tmp_i;
-    memcpy(src_r, in_r, (size_t)n * sizeof(double));
-    memcpy(src_i, in_i, (size_t)n * sizeof(double));
-
-    int s = 1;
-    int m = n;
-    const double sgn = (sign < 0) ? -1.0 : 1.0;
-
-    while (m > 1) {
-        int r = 0;
-        if ((m % 4) == 0)
-            r = 4;
-        else if ((m % 2) == 0)
-            r = 2;
-        else if ((m % 3) == 0)
-            r = 3;
-        else if ((m % 5) == 0)
-            r = 5;
-        else
-            break;
-
-        int q = m / r;
-        const double ang_base = sgn * 2.0 * M_PI / (double)(r * s);
-
-        if (r == 2) {
-            for (int k = 0; k < s; ++k) {
-                double tw_i, tw_r;
-                _sincos_d(ang_base * (double)k, &tw_i, &tw_r);
-                for (int j = 0; j < q; ++j) {
-                    int i0 = j * s + k;
-                    int i1 = (j + q) * s + k;
-                    double a_r = src_r[i0], a_i = src_i[i0];
-                    double b_r = src_r[i1], b_i = src_i[i1];
-                    double tb_r = tw_r * b_r - tw_i * b_i;
-                    double tb_i = tw_r * b_i + tw_i * b_r;
-                    int o0 = (2 * j) * s + k;
-                    int o1 = (2 * j + 1) * s + k;
-                    dst_r[o0] = a_r + tb_r;
-                    dst_i[o0] = a_i + tb_i;
-                    dst_r[o1] = a_r - tb_r;
-                    dst_i[o1] = a_i - tb_i;
-                }
-            }
-        } else if (r == 4) {
-            for (int k = 0; k < s; ++k) {
-                double w1_i, w1_r, w2_i, w2_r, w3_i, w3_r;
-                _sincos_d(ang_base * (double)k, &w1_i, &w1_r);
-                w2_r = w1_r * w1_r - w1_i * w1_i;
-                w2_i = 2.0 * w1_r * w1_i;
-                w3_r = w2_r * w1_r - w2_i * w1_i;
-                w3_i = w2_r * w1_i + w2_i * w1_r;
-                for (int j = 0; j < q; ++j) {
-                    int i0 = j * s + k;
-                    int i1 = (j + q) * s + k;
-                    int i2 = (j + 2 * q) * s + k;
-                    int i3 = (j + 3 * q) * s + k;
-                    double x0r = src_r[i0], x0i = src_i[i0];
-                    double b1r = src_r[i1], b1i = src_i[i1];
-                    double b2r = src_r[i2], b2i = src_i[i2];
-                    double b3r = src_r[i3], b3i = src_i[i3];
-                    double x1r = w1_r * b1r - w1_i * b1i;
-                    double x1i = w1_r * b1i + w1_i * b1r;
-                    double x2r = w2_r * b2r - w2_i * b2i;
-                    double x2i = w2_r * b2i + w2_i * b2r;
-                    double x3r = w3_r * b3r - w3_i * b3i;
-                    double x3i = w3_r * b3i + w3_i * b3r;
-
-                    double t0r = x0r + x2r, t0i = x0i + x2i;
-                    double t1r = x0r - x2r, t1i = x0i - x2i;
-                    double t2r = x1r + x3r, t2i = x1i + x3i;
-                    double t3r = x1r - x3r, t3i = x1i - x3i;
-                    /* sgn * i * t3 = (-sgn * t3i, +sgn * t3r) */
-                    double j3r = -sgn * t3i;
-                    double j3i = sgn * t3r;
-
-                    int o0 = (4 * j) * s + k;
-                    int o1 = (4 * j + 1) * s + k;
-                    int o2 = (4 * j + 2) * s + k;
-                    int o3 = (4 * j + 3) * s + k;
-                    dst_r[o0] = t0r + t2r;
-                    dst_i[o0] = t0i + t2i;
-                    dst_r[o1] = t1r + j3r;
-                    dst_i[o1] = t1i + j3i;
-                    dst_r[o2] = t0r - t2r;
-                    dst_i[o2] = t0i - t2i;
-                    dst_r[o3] = t1r - j3r;
-                    dst_i[o3] = t1i - j3i;
-                }
-            }
-        } else if (r == 3) {
-            const double c1 = -0.5;
-            const double s1 = sgn * 0.86602540378443864676372317075294;
-            for (int k = 0; k < s; ++k) {
-                double w1_i, w1_r, w2_i, w2_r;
-                _sincos_d(ang_base * (double)k, &w1_i, &w1_r);
-                w2_r = w1_r * w1_r - w1_i * w1_i;
-                w2_i = 2.0 * w1_r * w1_i;
-                for (int j = 0; j < q; ++j) {
-                    int i0 = j * s + k;
-                    int i1 = (j + q) * s + k;
-                    int i2 = (j + 2 * q) * s + k;
-                    double x0r = src_r[i0], x0i = src_i[i0];
-                    double b1r = src_r[i1], b1i = src_i[i1];
-                    double b2r = src_r[i2], b2i = src_i[i2];
-                    double x1r = w1_r * b1r - w1_i * b1i;
-                    double x1i = w1_r * b1i + w1_i * b1r;
-                    double x2r = w2_r * b2r - w2_i * b2i;
-                    double x2i = w2_r * b2i + w2_i * b2r;
-                    double sr = x1r + x2r, si = x1i + x2i;
-                    double dr = x1r - x2r, di = x1i - x2i;
-                    double m1r = x0r + c1 * sr, m1i = x0i + c1 * si;
-                    double m2r = -s1 * di, m2i = s1 * dr;
-                    int o0 = (3 * j) * s + k;
-                    int o1 = (3 * j + 1) * s + k;
-                    int o2 = (3 * j + 2) * s + k;
-                    dst_r[o0] = x0r + sr;
-                    dst_i[o0] = x0i + si;
-                    dst_r[o1] = m1r + m2r;
-                    dst_i[o1] = m1i + m2i;
-                    dst_r[o2] = m1r - m2r;
-                    dst_i[o2] = m1i - m2i;
-                }
-            }
-        } else { /* r == 5 */
-            const double c1 = 0.30901699437494742410229341718282;
-            const double c2 = -0.80901699437494742410229341718282;
-            const double s1 = sgn * 0.95105651629515357211643933337938;
-            const double s2 = sgn * 0.58778525229247312916870595463907;
-            for (int k = 0; k < s; ++k) {
-                double w1_i, w1_r, w2_i, w2_r, w3_i, w3_r, w4_i, w4_r;
-                _sincos_d(ang_base * (double)k, &w1_i, &w1_r);
-                w2_r = w1_r * w1_r - w1_i * w1_i;
-                w2_i = 2.0 * w1_r * w1_i;
-                w3_r = w2_r * w1_r - w2_i * w1_i;
-                w3_i = w2_r * w1_i + w2_i * w1_r;
-                w4_r = w2_r * w2_r - w2_i * w2_i;
-                w4_i = 2.0 * w2_r * w2_i;
-                for (int j = 0; j < q; ++j) {
-                    int i0 = j * s + k;
-                    int i1 = (j + q) * s + k;
-                    int i2 = (j + 2 * q) * s + k;
-                    int i3 = (j + 3 * q) * s + k;
-                    int i4 = (j + 4 * q) * s + k;
-                    double x0r = src_r[i0], x0i = src_i[i0];
-                    double x1r = w1_r * src_r[i1] - w1_i * src_i[i1];
-                    double x1i = w1_r * src_i[i1] + w1_i * src_r[i1];
-                    double x2r = w2_r * src_r[i2] - w2_i * src_i[i2];
-                    double x2i = w2_r * src_i[i2] + w2_i * src_r[i2];
-                    double x3r = w3_r * src_r[i3] - w3_i * src_i[i3];
-                    double x3i = w3_r * src_i[i3] + w3_i * src_r[i3];
-                    double x4r = w4_r * src_r[i4] - w4_i * src_i[i4];
-                    double x4i = w4_r * src_i[i4] + w4_i * src_r[i4];
-
-                    double s14r = x1r + x4r, s14i = x1i + x4i;
-                    double d14r = x1r - x4r, d14i = x1i - x4i;
-                    double s23r = x2r + x3r, s23i = x2i + x3i;
-                    double d23r = x2r - x3r, d23i = x2i - x3i;
-
-                    int o0 = (5 * j) * s + k;
-                    int o1 = (5 * j + 1) * s + k;
-                    int o2 = (5 * j + 2) * s + k;
-                    int o3 = (5 * j + 3) * s + k;
-                    int o4 = (5 * j + 4) * s + k;
-
-                    dst_r[o0] = x0r + s14r + s23r;
-                    dst_i[o0] = x0i + s14i + s23i;
-
-                    double a1r = x0r + c1 * s14r + c2 * s23r;
-                    double a1i = x0i + c1 * s14i + c2 * s23i;
-                    double b1r = -(s1 * d14i + s2 * d23i);
-                    double b1i = (s1 * d14r + s2 * d23r);
-                    dst_r[o1] = a1r + b1r;
-                    dst_i[o1] = a1i + b1i;
-                    dst_r[o4] = a1r - b1r;
-                    dst_i[o4] = a1i - b1i;
-
-                    double a2r = x0r + c2 * s14r + c1 * s23r;
-                    double a2i = x0i + c2 * s14i + c1 * s23i;
-                    double b2r = -(s2 * d14i - s1 * d23i);
-                    double b2i = (s2 * d14r - s1 * d23r);
-                    dst_r[o2] = a2r + b2r;
-                    dst_i[o2] = a2i + b2i;
-                    dst_r[o3] = a2r - b2r;
-                    dst_i[o3] = a2i - b2i;
-                }
-            }
-        }
-        double *tr = src_r;
-        src_r = dst_r;
-        dst_r = tr;
-        double *ti = src_i;
-        src_i = dst_i;
-        dst_i = ti;
-        s *= r;
-        m = q;
-    }
-
-    if (src_r != out_r) {
-        memcpy(out_r, src_r, (size_t)n * sizeof(double));
-        memcpy(out_i, src_i, (size_t)n * sizeof(double));
-    }
-}
-
-int test_fft_235_3d_c(int n, const double *in_r, const double *in_i, double *out_r,
-                      double *out_i, int sign) {
-    if (!_is_5smooth_c(n))
-        return -1;
-    double *tr = (double *)malloc((size_t)n * sizeof(double));
-    double *ti = (double *)malloc((size_t)n * sizeof(double));
-    if (!tr || !ti) {
-        free(tr);
-        free(ti);
-        return -2;
-    }
-    _fft_235_stockham(n, in_r, in_i, out_r, out_i, tr, ti, sign);
-    free(tr);
-    free(ti);
-    return 0;
-}
-
-/* -------------------------------------------------------------------------
- * B. Adaptive 3D Octree Builder & Exact Carrier-Greengard-Rokhlin Lists 1-4
- * ------------------------------------------------------------------------- */
-
-typedef struct {
-    int32_t parent;
-    int32_t level;
-    int32_t ix, iy, iz;
-    int32_t children[8];
-    int32_t is_leaf;
-    int32_t src_start, src_end;
-    int32_t tgt_start, tgt_end;
-    double cx, cy, cz, size;
-} Box3D;
-
-typedef struct {
-    Box3D *boxes;
-    int32_t n_boxes;
-    int32_t max_level;
-} Tree3D;
-
-int build_octree_3d_c(int32_t n_src, const double *sx, const double *sy,
-                      const double *sz, int32_t n_tgt, const double *tx,
-                      const double *ty, const double *tz, int32_t same_src_tgt,
-                      double root_cx, double root_cy, double root_cz,
-                      double root_size, int32_t ncrit, int32_t max_level,
-                      int32_t *src_perm, int32_t *tgt_perm, int32_t *out_n_boxes,
-                      int32_t *out_n_leaves, int32_t *out_max_level,
-                      void **out_tree_ptr) {
-    if (max_level < 0)
-        max_level = 0;
-    if (max_level > 20)
-        max_level = 20;
-    if (ncrit < 1)
-        ncrit = 1;
-
-    for (int32_t i = 0; i < n_src; ++i)
-        src_perm[i] = i;
-    if (!same_src_tgt) {
-        for (int32_t i = 0; i < n_tgt; ++i)
-            tgt_perm[i] = i;
-    }
-
-    int32_t cap = 1024;
-    Box3D *boxes = (Box3D *)malloc((size_t)cap * sizeof(Box3D));
-    int32_t *s_tmp =
-        (int32_t *)malloc((size_t)(n_src > 0 ? n_src : 1) * sizeof(int32_t));
-    int32_t *t_tmp =
-        same_src_tgt
-            ? NULL
-            : (int32_t *)malloc((size_t)(n_tgt > 0 ? n_tgt : 1) * sizeof(int32_t));
-    if (!boxes || !s_tmp || (!same_src_tgt && !t_tmp)) {
-        free(boxes);
-        free(s_tmp);
-        free(t_tmp);
-        return -1;
-    }
-
-    /* Root box 0 */
-    boxes[0].parent = -1;
-    boxes[0].level = 0;
-    boxes[0].ix = 0;
-    boxes[0].iy = 0;
-    boxes[0].iz = 0;
-    for (int c = 0; c < 8; ++c)
-        boxes[0].children[c] = -1;
-    boxes[0].is_leaf = 1;
-    boxes[0].src_start = 0;
-    boxes[0].src_end = n_src;
-    boxes[0].tgt_start = 0;
-    boxes[0].tgt_end = same_src_tgt ? n_src : n_tgt;
-    boxes[0].cx = root_cx;
-    boxes[0].cy = root_cy;
-    boxes[0].cz = root_cz;
-    boxes[0].size = root_size;
-
-    int32_t n_boxes = 1;
-    int32_t lvl_start = 0;
-    int32_t lvl_end = 1;
-    int32_t deepest = 0;
-
-    for (int32_t lvl = 0; lvl < max_level && lvl_start < lvl_end; ++lvl) {
-        int32_t next_start = n_boxes;
-        for (int32_t b = lvl_start; b < lvl_end; ++b) {
-            int32_t ns = boxes[b].src_end - boxes[b].src_start;
-            int32_t nt = boxes[b].tgt_end - boxes[b].tgt_start;
-            int32_t nmax = (ns > nt) ? ns : nt;
-            if (nmax <= ncrit) {
-                boxes[b].is_leaf = 1;
-                continue;
-            }
-            boxes[b].is_leaf = 0;
-            const double cx = boxes[b].cx;
-            const double cy = boxes[b].cy;
-            const double cz = boxes[b].cz;
-            const double h_child = 0.5 * boxes[b].size;
-            const double h_q = 0.25 * boxes[b].size;
-
-            int32_t scnt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            int32_t tcnt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            const int32_t ss = boxes[b].src_start;
-            const int32_t se = boxes[b].src_end;
-            for (int32_t i = ss; i < se; ++i) {
-                int32_t p = src_perm[i];
-                int oct = (sx[p] >= cx ? 1 : 0) | (sy[p] >= cy ? 2 : 0) |
-                          (sz[p] >= cz ? 4 : 0);
-                scnt[oct]++;
-            }
-            int32_t soff[8], sptr[8];
-            soff[0] = ss;
-            for (int c = 1; c < 8; ++c)
-                soff[c] = soff[c - 1] + scnt[c - 1];
-            for (int c = 0; c < 8; ++c)
-                sptr[c] = soff[c];
-            for (int32_t i = ss; i < se; ++i) {
-                int32_t p = src_perm[i];
-                int oct = (sx[p] >= cx ? 1 : 0) | (sy[p] >= cy ? 2 : 0) |
-                          (sz[p] >= cz ? 4 : 0);
-                s_tmp[sptr[oct]++ - ss] = p;
-            }
-            memcpy(src_perm + ss, s_tmp, (size_t)ns * sizeof(int32_t));
-
-            int32_t toff[8], tptr[8];
-            if (same_src_tgt) {
-                for (int c = 0; c < 8; ++c) {
-                    tcnt[c] = scnt[c];
-                    toff[c] = soff[c];
-                }
-            } else {
-                const int32_t ts = boxes[b].tgt_start;
-                const int32_t te = boxes[b].tgt_end;
-                for (int32_t i = ts; i < te; ++i) {
-                    int32_t p = tgt_perm[i];
-                    int oct = (tx[p] >= cx ? 1 : 0) | (ty[p] >= cy ? 2 : 0) |
-                              (tz[p] >= cz ? 4 : 0);
-                    tcnt[oct]++;
-                }
-                toff[0] = ts;
-                for (int c = 1; c < 8; ++c)
-                    toff[c] = toff[c - 1] + tcnt[c - 1];
-                for (int c = 0; c < 8; ++c)
-                    tptr[c] = toff[c];
-                for (int32_t i = ts; i < te; ++i) {
-                    int32_t p = tgt_perm[i];
-                    int oct = (tx[p] >= cx ? 1 : 0) | (ty[p] >= cy ? 2 : 0) |
-                              (tz[p] >= cz ? 4 : 0);
-                    t_tmp[tptr[oct]++ - ts] = p;
-                }
-                memcpy(tgt_perm + ts, t_tmp, (size_t)nt * sizeof(int32_t));
-            }
-
-            if (n_boxes + 8 > cap) {
-                int32_t new_cap = cap * 2;
-                Box3D *nb =
-                    (Box3D *)realloc(boxes, (size_t)new_cap * sizeof(Box3D));
-                if (!nb) {
-                    free(boxes);
-                    free(s_tmp);
-                    free(t_tmp);
-                    return -1;
-                }
-                boxes = nb;
-                cap = new_cap;
-            }
-
-            const int32_t pix = boxes[b].ix;
-            const int32_t piy = boxes[b].iy;
-            const int32_t piz = boxes[b].iz;
-            for (int c = 0; c < 8; ++c) {
-                if (scnt[c] == 0 && tcnt[c] == 0) {
-                    boxes[b].children[c] = -1;
-                    continue;
-                }
-                int32_t cid = n_boxes++;
-                boxes[b].children[c] = cid;
-                int ox = c & 1;
-                int oy = (c >> 1) & 1;
-                int oz = (c >> 2) & 1;
-                boxes[cid].parent = b;
-                boxes[cid].level = lvl + 1;
-                boxes[cid].ix = (pix << 1) | ox;
-                boxes[cid].iy = (piy << 1) | oy;
-                boxes[cid].iz = (piz << 1) | oz;
-                for (int k = 0; k < 8; ++k)
-                    boxes[cid].children[k] = -1;
-                boxes[cid].is_leaf = 1;
-                boxes[cid].src_start = soff[c];
-                boxes[cid].src_end = soff[c] + scnt[c];
-                boxes[cid].tgt_start = toff[c];
-                boxes[cid].tgt_end = toff[c] + tcnt[c];
-                boxes[cid].cx = cx + (ox ? h_q : -h_q);
-                boxes[cid].cy = cy + (oy ? h_q : -h_q);
-                boxes[cid].cz = cz + (oz ? h_q : -h_q);
-                boxes[cid].size = h_child;
-            }
-        }
-        if (n_boxes > next_start)
-            deepest = lvl + 1;
-        lvl_start = next_start;
-        lvl_end = n_boxes;
-    }
-
-    free(s_tmp);
-    free(t_tmp);
-
-    if (same_src_tgt) {
-        memcpy(tgt_perm, src_perm, (size_t)n_src * sizeof(int32_t));
-    }
-
-    int32_t n_leaves = 0;
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        if (boxes[b].is_leaf)
-            n_leaves++;
-    }
-
-    Tree3D *tree = (Tree3D *)malloc(sizeof(Tree3D));
-    if (!tree) {
-        free(boxes);
-        return -1;
-    }
-    tree->boxes = boxes;
-    tree->n_boxes = n_boxes;
-    tree->max_level = deepest;
-
-    *out_n_boxes = n_boxes;
-    *out_n_leaves = n_leaves;
-    *out_max_level = deepest;
-    *out_tree_ptr = (void *)tree;
-    return 0;
-}
-
-void export_octree_3d_c(void *tree_ptr, int32_t *parent, int32_t *level,
-                        int32_t *ix, int32_t *iy, int32_t *iz, int32_t *children,
-                        int32_t *is_leaf, int32_t *src_start, int32_t *src_end,
-                        int32_t *tgt_start, int32_t *tgt_end, double *cx,
-                        double *cy, double *cz, double *size) {
-    Tree3D *tree = (Tree3D *)tree_ptr;
-    const int32_t n = tree->n_boxes;
-    for (int32_t b = 0; b < n; ++b) {
-        const Box3D *bx = &tree->boxes[b];
-        parent[b] = bx->parent;
-        level[b] = bx->level;
-        ix[b] = bx->ix;
-        iy[b] = bx->iy;
-        iz[b] = bx->iz;
-        for (int c = 0; c < 8; ++c)
-            children[b * 8 + c] = bx->children[c];
-        is_leaf[b] = bx->is_leaf;
-        src_start[b] = bx->src_start;
-        src_end[b] = bx->src_end;
-        tgt_start[b] = bx->tgt_start;
-        tgt_end[b] = bx->tgt_end;
-        cx[b] = bx->cx;
-        cy[b] = bx->cy;
-        cz[b] = bx->cz;
-        size[b] = bx->size;
-    }
-}
-
-void free_octree_3d_c(void *tree_ptr) {
-    if (!tree_ptr)
-        return;
-    Tree3D *tree = (Tree3D *)tree_ptr;
-    free(tree->boxes);
-    free(tree);
-}
-
-/* Open-addressing hash table for (level, ix, iy, iz) -> box_id */
-typedef struct {
-    uint64_t key;
-    int32_t val;
-} HashSlot3D;
-
-static inline uint64_t _pack_key_3d(int32_t lvl, int32_t ix, int32_t iy,
-                                    int32_t iz) {
-    /* 5 bits level (0..20) + 19 bits each for ix, iy, iz (0..524287) = 62 bits */
-    return (((uint64_t)(lvl & 31)) << 57) | (((uint64_t)(ix & 0x7FFFF)) << 38) |
-           (((uint64_t)(iy & 0x7FFFF)) << 19) | ((uint64_t)(iz & 0x7FFFF));
-}
-
-static inline uint64_t _hash_u64(uint64_t x) {
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebULL;
-    x ^= x >> 31;
-    return x;
-}
-
-typedef struct {
-    int32_t *l1_tgt, *l1_src;
-    int32_t n1, cap1;
-    int32_t *l2_tgt, *l2_src;
-    int32_t n2, cap2;
-    int32_t *l3_tgt, *l3_src;
-    int32_t n3, cap3;
-    int32_t *l4_tgt, *l4_src;
-    int32_t n4, cap4;
-} Lists3D;
-
-static int _push_pair(int32_t **ta, int32_t **sa, int32_t *n, int32_t *cap,
-                      int32_t t, int32_t s) {
-    if (*n >= *cap) {
-        int32_t nc = (*cap > 0) ? (*cap * 2) : 1024;
-        int32_t *nt = (int32_t *)realloc(*ta, (size_t)nc * sizeof(int32_t));
-        int32_t *ns = (int32_t *)realloc(*sa, (size_t)nc * sizeof(int32_t));
-        if (!nt || !ns) {
-            if (nt)
-                *ta = nt;
-            if (ns)
-                *sa = ns;
-            return -1;
-        }
-        *ta = nt;
-        *sa = ns;
-        *cap = nc;
-    }
-    (*ta)[*n] = t;
-    (*sa)[*n] = s;
-    (*n)++;
-    return 0;
-}
-
-static inline int _boxes_touch_3d(const Box3D *a, const Box3D *b) {
-    const double tol = 0.5 * (a->size + b->size) + 1e-12 * (a->size + b->size);
-    return (fabs(a->cx - b->cx) <= tol) && (fabs(a->cy - b->cy) <= tol) &&
-           (fabs(a->cz - b->cz) <= tol);
-}
-
-static int _descend_l1_l3_3d(const Box3D *boxes, int32_t t_leaf, int32_t s_box,
-                             Lists3D *L) {
-    const Box3D *bt = &boxes[t_leaf];
-    const Box3D *bs = &boxes[s_box];
-    if (bs->src_end <= bs->src_start)
-        return 0;
-    if (!_boxes_touch_3d(bt, bs)) {
-        return _push_pair(&L->l3_tgt, &L->l3_src, &L->n3, &L->cap3, t_leaf, s_box);
-    }
-    if (bs->is_leaf) {
-        return _push_pair(&L->l1_tgt, &L->l1_src, &L->n1, &L->cap1, t_leaf, s_box);
-    }
-    for (int c = 0; c < 8; ++c) {
-        int32_t ch = bs->children[c];
-        if (ch >= 0) {
-            if (_descend_l1_l3_3d(boxes, t_leaf, ch, L) != 0)
-                return -1;
-        }
-    }
-    return 0;
-}
-
-static int _descend_l4_3d(const Box3D *boxes, int32_t t_box, int32_t s_leaf,
-                          Lists3D *L) {
-    const Box3D *bt = &boxes[t_box];
-    const Box3D *bs = &boxes[s_leaf];
-    if (bt->tgt_end <= bt->tgt_start)
-        return 0;
-    if (!_boxes_touch_3d(bt, bs)) {
-        return _push_pair(&L->l4_tgt, &L->l4_src, &L->n4, &L->cap4, t_box, s_leaf);
-    }
-    if (bt->is_leaf) {
-        return _push_pair(&L->l1_tgt, &L->l1_src, &L->n1, &L->cap1, t_box, s_leaf);
-    }
-    for (int c = 0; c < 8; ++c) {
-        int32_t ch = bt->children[c];
-        if (ch >= 0) {
-            if (_descend_l4_3d(boxes, ch, s_leaf, L) != 0)
-                return -1;
-        }
-    }
-    return 0;
-}
-
-void *build_lists_3d_c(void *tree_ptr) {
-    Tree3D *tree = (Tree3D *)tree_ptr;
-    const Box3D *boxes = tree->boxes;
-    const int32_t n = tree->n_boxes;
-
-    /* Build hash map */
-    size_t hcap = 16;
-    while (hcap < (size_t)n * 3)
-        hcap <<= 1;
-    HashSlot3D *htab = (HashSlot3D *)malloc(hcap * sizeof(HashSlot3D));
-    if (!htab)
-        return NULL;
-    for (size_t i = 0; i < hcap; ++i)
-        htab[i].val = -1;
-    const size_t hmask = hcap - 1;
-    for (int32_t b = 0; b < n; ++b) {
-        uint64_t k =
-            _pack_key_3d(boxes[b].level, boxes[b].ix, boxes[b].iy, boxes[b].iz);
-        size_t slot = (size_t)_hash_u64(k) & hmask;
-        while (htab[slot].val >= 0)
-            slot = (slot + 1) & hmask;
-        htab[slot].key = k;
-        htab[slot].val = b;
-    }
-
-    Lists3D *L = (Lists3D *)calloc(1, sizeof(Lists3D));
-    if (!L) {
-        free(htab);
-        return NULL;
-    }
-
-/* Helper lambda-style lookup */
-#define LOOKUP_BOX(lvl_, ix_, iy_, iz_, out_id_)                                   \
-    do {                                                                           \
-        int32_t _lim = (1 << (lvl_));                                              \
-        if ((ix_) < 0 || (iy_) < 0 || (iz_) < 0 || (ix_) >= _lim ||                \
-            (iy_) >= _lim || (iz_) >= _lim) {                                      \
-            (out_id_) = -1;                                                        \
-        } else {                                                                   \
-            uint64_t _kk = _pack_key_3d((lvl_), (ix_), (iy_), (iz_));              \
-            size_t _sl = (size_t)_hash_u64(_kk) & hmask;                           \
-            int32_t _res = -1;                                                     \
-            while (htab[_sl].val >= 0) {                                           \
-                if (htab[_sl].key == _kk) {                                        \
-                    _res = htab[_sl].val;                                          \
-                    break;                                                         \
-                }                                                                  \
-                _sl = (_sl + 1) & hmask;                                           \
-            }                                                                      \
-            (out_id_) = _res;                                                      \
-        }                                                                          \
-    } while (0)
-
-    for (int32_t b = 0; b < n; ++b) {
-        const Box3D *bx = &boxes[b];
-        const int32_t has_tgt = (bx->tgt_end > bx->tgt_start);
-        const int32_t has_src = (bx->src_end > bx->src_start);
-        const int32_t lvl = bx->level;
-
-        /* List 2: non-colleague children of parent's colleagues */
-        if (has_tgt && lvl >= 2) {
-            const Box3D *par = &boxes[bx->parent];
-            const int32_t plvl = par->level;
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int32_t pcol = -1;
-                        LOOKUP_BOX(plvl, par->ix + dx, par->iy + dy, par->iz + dz,
-                                   pcol);
-                        if (pcol < 0 || boxes[pcol].is_leaf)
-                            continue;
-                        for (int c = 0; c < 8; ++c) {
-                            int32_t s = boxes[pcol].children[c];
-                            if (s < 0 || boxes[s].src_end <= boxes[s].src_start)
-                                continue;
-                            int32_t ddx = abs(boxes[s].ix - bx->ix);
-                            int32_t ddy = abs(boxes[s].iy - bx->iy);
-                            int32_t ddz = abs(boxes[s].iz - bx->iz);
-                            if (ddx > 1 || ddy > 1 || ddz > 1) {
-                                if (_push_pair(&L->l2_tgt, &L->l2_src, &L->n2,
-                                               &L->cap2, b, s) != 0)
-                                    goto fail;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        /* For target leaves: colleagues -> List 1 (if leaf) or descend for List 1 &
-         * List 3 */
-        if (bx->is_leaf && has_tgt) {
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int32_t col = -1;
-                        LOOKUP_BOX(lvl, bx->ix + dx, bx->iy + dy, bx->iz + dz, col);
-                        if (col < 0 || boxes[col].src_end <= boxes[col].src_start)
-                            continue;
-                        if (boxes[col].is_leaf) {
-                            if (_push_pair(&L->l1_tgt, &L->l1_src, &L->n1, &L->cap1,
-                                           b, col) != 0)
-                                goto fail;
-                        } else {
-                            for (int c = 0; c < 8; ++c) {
-                                int32_t ch = boxes[col].children[c];
-                                if (ch >= 0) {
-                                    if (_descend_l1_l3_3d(boxes, b, ch, L) != 0)
-                                        goto fail;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        /* For source leaves: non-leaf colleagues -> descend for List 4 (and List 1
-         * for touching descendant leaves) */
-        if (bx->is_leaf && has_src) {
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0 && dz == 0)
-                            continue;
-                        int32_t col = -1;
-                        LOOKUP_BOX(lvl, bx->ix + dx, bx->iy + dy, bx->iz + dz, col);
-                        if (col < 0 || boxes[col].is_leaf ||
-                            boxes[col].tgt_end <= boxes[col].tgt_start)
-                            continue;
-                        for (int c = 0; c < 8; ++c) {
-                            int32_t ch = boxes[col].children[c];
-                            if (ch >= 0) {
-                                if (_descend_l4_3d(boxes, ch, b, L) != 0)
-                                    goto fail;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-#undef LOOKUP_BOX
-    free(htab);
-    return (void *)L;
-
-fail:
-    free(htab);
-    free(L->l1_tgt);
-    free(L->l1_src);
-    free(L->l2_tgt);
-    free(L->l2_src);
-    free(L->l3_tgt);
-    free(L->l3_src);
-    free(L->l4_tgt);
-    free(L->l4_src);
-    free(L);
-    return NULL;
-}
-
-void get_list_counts_3d_c(void *lists_ptr, int32_t *n1, int32_t *n2, int32_t *n3,
-                          int32_t *n4) {
-    Lists3D *L = (Lists3D *)lists_ptr;
-    *n1 = L->n1;
-    *n2 = L->n2;
-    *n3 = L->n3;
-    *n4 = L->n4;
-}
-
-void export_lists_3d_c(void *lists_ptr, int32_t *l1_tgt, int32_t *l1_src,
-                       int32_t *l2_tgt, int32_t *l2_src, int32_t *l3_tgt,
-                       int32_t *l3_src, int32_t *l4_tgt, int32_t *l4_src) {
-    Lists3D *L = (Lists3D *)lists_ptr;
-    if (L->n1 > 0) {
-        memcpy(l1_tgt, L->l1_tgt, (size_t)L->n1 * sizeof(int32_t));
-        memcpy(l1_src, L->l1_src, (size_t)L->n1 * sizeof(int32_t));
-    }
-    if (L->n2 > 0) {
-        memcpy(l2_tgt, L->l2_tgt, (size_t)L->n2 * sizeof(int32_t));
-        memcpy(l2_src, L->l2_src, (size_t)L->n2 * sizeof(int32_t));
-    }
-    if (L->n3 > 0) {
-        memcpy(l3_tgt, L->l3_tgt, (size_t)L->n3 * sizeof(int32_t));
-        memcpy(l3_src, L->l3_src, (size_t)L->n3 * sizeof(int32_t));
-    }
-    if (L->n4 > 0) {
-        memcpy(l4_tgt, L->l4_tgt, (size_t)L->n4 * sizeof(int32_t));
-        memcpy(l4_src, L->l4_src, (size_t)L->n4 * sizeof(int32_t));
-    }
-}
-
-void free_lists_3d_c(void *lists_ptr) {
-    if (!lists_ptr)
-        return;
-    Lists3D *L = (Lists3D *)lists_ptr;
-    free(L->l1_tgt);
-    free(L->l1_src);
-    free(L->l2_tgt);
-    free(L->l2_src);
-    free(L->l3_tgt);
-    free(L->l3_src);
-    free(L->l4_tgt);
-    free(L->l4_src);
-    free(L);
-}
-
-/* -------------------------------------------------------------------------
- * C. Fast 3D Helmholtz P2P (List 1) & Direct Reference Kernel
- *    Raw kernel: K(x, y) = exp(i k r) / r, r = |x - y|
- *    Dipole: p . grad_y K = (exp(ikr) / r^3) (1 - i k r) (r_vec . p)
- * ------------------------------------------------------------------------- */
-
-static inline void _p2p_pair_accumulate(
-    double dx, double dy, double dz, double r2, double kr, double ki, int is_real_k,
-    int has_chg, double qr, double qi, int has_dip, double pxr, double pxi,
-    double pyr, double pyi, double pzr, double pzi, int pg, double *pr, double *pi,
-    double *gxr, double *gxi, double *gyr, double *gyi, double *gzr, double *gzi) {
-    const double r = sqrt(r2);
-    const double inv_r = 1.0 / r;
-    const double inv_r2 = 1.0 / r2;
-    double sr, cr;
-    _sincos_d(kr * r, &sr, &cr);
-    double damp = is_real_k ? inv_r : (exp(-ki * r) * inv_r);
-    /* e^{ikr} / r = damp * (cr + i sr) */
-    const double er = damp * cr;
-    const double ei = damp * sr;
-
-    if (has_chg) {
-        *pr += er * qr - ei * qi;
-        *pi += er * qi + ei * qr;
-        if (pg == 2) {
-            /* grad_x (e^{ikr}/r) = (e^{ikr}/r^3) * (i k r - 1) * r_vec
-             * i*k*r - 1 = (-ki*r - 1) + i*(kr*r) */
-            const double ar = (-ki * r - 1.0) * inv_r2;
-            const double ai = (kr * r) * inv_r2;
-            const double fr = er * ar - ei * ai;
-            const double fi = er * ai + ei * ar;
-            const double fqr = fr * qr - fi * qi;
-            const double fqi = fr * qi + fi * qr;
-            *gxr += fqr * dx;
-            *gxi += fqi * dx;
-            *gyr += fqr * dy;
-            *gyi += fqi * dy;
-            *gzr += fqr * dz;
-            *gzi += fqi * dz;
-        }
-    }
-    if (has_dip) {
-        /* f(r) = (e^{ikr}/r^3) * (1 - i k r) = (e^{ikr}/r) * ((1 + ki*r) -
-         * i*(kr*r)) / r^2 */
-        const double br = (1.0 + ki * r) * inv_r2;
-        const double bi = (-kr * r) * inv_r2;
-        const double fr = er * br - ei * bi;
-        const double fi = er * bi + ei * br;
-        const double rdp_r = dx * pxr + dy * pyr + dz * pzr;
-        const double rdp_i = dx * pxi + dy * pyi + dz * pzi;
-        *pr += fr * rdp_r - fi * rdp_i;
-        *pi += fr * rdp_i + fi * rdp_r;
-        if (pg == 2) {
-            /* grad_x u_d = f(r) * p + (f'(r)/r) * (r.p) * r
-             * f'(r)/r = (e^{ikr}/r^5) * ((k r)^2 - 3(1 - i k r))
-             * (k r)^2 = (kr^2 - ki^2)*r^2 + i*(2*kr*ki*r^2) */
-            const double inv_r4 = inv_r2 * inv_r2;
-            const double kr2_r = (kr * kr - ki * ki) * r2 - 3.0 * (1.0 + ki * r);
-            const double kr2_i = (2.0 * kr * ki) * r2 + 3.0 * (kr * r);
-            const double dr_ = (er * kr2_r - ei * kr2_i) * inv_r4;
-            const double di_ = (er * kr2_i + ei * kr2_r) * inv_r4;
-            const double cr_ = dr_ * rdp_r - di_ * rdp_i;
-            const double ci_ = dr_ * rdp_i + di_ * rdp_r;
-            *gxr += (fr * pxr - fi * pxi) + cr_ * dx;
-            *gxi += (fr * pxi + fi * pxr) + ci_ * dx;
-            *gyr += (fr * pyr - fi * pyi) + cr_ * dy;
-            *gyi += (fr * pyi + fi * pyr) + ci_ * dy;
-            *gzr += (fr * pzr - fi * pzi) + cr_ * dz;
-            *gzi += (fr * pzi + fi * pzr) + ci_ * dz;
-        }
-    }
-}
-
-void eval_p2p_list1_3d_c(
-    int32_t n_tgt_leaves, const int32_t *tgt_leaf_ids, const int32_t *l1_ptr,
-    const int32_t *l1_src_boxes, const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end, const double *sx,
-    const double *sy, const double *sz, const double *tx, const double *ty,
-    const double *tz, int has_chg, const double *cr, const double *ci, int has_dip,
-    const double *pxr, const double *pxi, const double *pyr, const double *pyi,
-    const double *pzr, const double *pzi, double kr, double ki, int same_src_tgt,
-    int pg, int num_threads, double *pot_r, double *pot_i, double *gx_r,
-    double *gx_i, double *gy_r, double *gy_i, double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int is_real_k = (ki == 0.0);
-    const int fast_chg_p1 = (has_chg && !has_dip && pg == 1 && is_real_k);
-
-#pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-    for (int32_t li = 0; li < n_tgt_leaves; ++li) {
-        const int32_t tb = tgt_leaf_ids[li];
-        const int32_t ts = tgt_start[tb];
-        const int32_t te = tgt_end[tb];
-        const int32_t p0 = l1_ptr[li];
-        const int32_t p1 = l1_ptr[li + 1];
-        if (ts >= te || p0 >= p1)
-            continue;
-
-        if (fast_chg_p1) {
-            for (int32_t i = ts; i < te; ++i) {
-                const double x = tx[i], y = ty[i], z = tz[i];
-                double acc_r = 0.0, acc_i = 0.0;
-                for (int32_t k = p0; k < p1; ++k) {
-                    const int32_t sb = l1_src_boxes[k];
-                    const int32_t ss = src_start[sb];
-                    const int32_t se = src_end[sb];
-                    if (same_src_tgt && sb == tb) {
-                        for (int32_t j = ss; j < i; ++j) {
-                            const double dx = x - sx[j];
-                            const double dy = y - sy[j];
-                            const double dz = z - sz[j];
-                            const double r2 = dx * dx + dy * dy + dz * dz;
-                            if (r2 == 0.0)
-                                continue;
-                            const double r = sqrt(r2);
-                            const double inv_r = 1.0 / r;
-                            double s_, c_;
-                            _sincos_d(kr * r, &s_, &c_);
-                            const double er = c_ * inv_r;
-                            const double ei = s_ * inv_r;
-                            acc_r += er * cr[j] - ei * ci[j];
-                            acc_i += er * ci[j] + ei * cr[j];
-                        }
-                        for (int32_t j = i + 1; j < se; ++j) {
-                            const double dx = x - sx[j];
-                            const double dy = y - sy[j];
-                            const double dz = z - sz[j];
-                            const double r2 = dx * dx + dy * dy + dz * dz;
-                            if (r2 == 0.0)
-                                continue;
-                            const double r = sqrt(r2);
-                            const double inv_r = 1.0 / r;
-                            double s_, c_;
-                            _sincos_d(kr * r, &s_, &c_);
-                            const double er = c_ * inv_r;
-                            const double ei = s_ * inv_r;
-                            acc_r += er * cr[j] - ei * ci[j];
-                            acc_i += er * ci[j] + ei * cr[j];
-                        }
-                    } else {
-                        for (int32_t j = ss; j < se; ++j) {
-                            const double dx = x - sx[j];
-                            const double dy = y - sy[j];
-                            const double dz = z - sz[j];
-                            const double r2 = dx * dx + dy * dy + dz * dz;
-                            if (r2 == 0.0)
-                                continue;
-                            const double r = sqrt(r2);
-                            const double inv_r = 1.0 / r;
-                            double s_, c_;
-                            _sincos_d(kr * r, &s_, &c_);
-                            const double er = c_ * inv_r;
-                            const double ei = s_ * inv_r;
-                            acc_r += er * cr[j] - ei * ci[j];
-                            acc_i += er * ci[j] + ei * cr[j];
-                        }
-                    }
-                }
-                pot_r[i] += acc_r;
-                pot_i[i] += acc_i;
-            }
-        } else {
-            for (int32_t i = ts; i < te; ++i) {
-                const double x = tx[i], y = ty[i], z = tz[i];
-                double pr = 0.0, pi = 0.0;
-                double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0, gzr = 0.0,
-                       gzi = 0.0;
-                for (int32_t k = p0; k < p1; ++k) {
-                    const int32_t sb = l1_src_boxes[k];
-                    const int32_t ss = src_start[sb];
-                    const int32_t se = src_end[sb];
-                    for (int32_t j = ss; j < se; ++j) {
-                        if (same_src_tgt && sb == tb && j == i)
-                            continue;
-                        const double dx = x - sx[j];
-                        const double dy = y - sy[j];
-                        const double dz = z - sz[j];
-                        const double r2 = dx * dx + dy * dy + dz * dz;
-                        if (r2 == 0.0)
-                            continue;
-                        _p2p_pair_accumulate(
-                            dx, dy, dz, r2, kr, ki, is_real_k, has_chg,
-                            has_chg ? cr[j] : 0.0, has_chg ? ci[j] : 0.0, has_dip,
-                            has_dip ? pxr[j] : 0.0, has_dip ? pxi[j] : 0.0,
-                            has_dip ? pyr[j] : 0.0, has_dip ? pyi[j] : 0.0,
-                            has_dip ? pzr[j] : 0.0, has_dip ? pzi[j] : 0.0, pg, &pr,
-                            &pi, &gxr, &gxi, &gyr, &gyi, &gzr, &gzi);
-                    }
-                }
-                pot_r[i] += pr;
-                pot_i[i] += pi;
-                if (pg == 2) {
-                    gx_r[i] += gxr;
-                    gx_i[i] += gxi;
-                    gy_r[i] += gyr;
-                    gy_i[i] += gyi;
-                    gz_r[i] += gzr;
-                    gz_i[i] += gzi;
-                }
-            }
-        }
-    }
-}
-
-void eval_direct_3d_c(int32_t n_src, const double *sx, const double *sy,
-                      const double *sz, int32_t n_tgt, const double *tx,
-                      const double *ty, const double *tz, const int32_t *self_skip,
-                      int has_chg, const double *cr, const double *ci, int has_dip,
-                      const double *pxr, const double *pxi, const double *pyr,
-                      const double *pyi, const double *pzr, const double *pzi,
-                      double kr, double ki, int pg, int num_threads, double *pot_r,
-                      double *pot_i, double *gx_r, double *gx_i, double *gy_r,
-                      double *gy_i, double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int is_real_k = (ki == 0.0);
-    const int fast_chg_p1 = (has_chg && !has_dip && pg == 1 && is_real_k);
-
-#pragma omp parallel for schedule(static) num_threads(nt)
-    for (int32_t i = 0; i < n_tgt; ++i) {
-        const double x = tx[i], y = ty[i], z = tz[i];
-        const int32_t skip = self_skip ? self_skip[i] : -1;
-        if (fast_chg_p1) {
-            double acc_r = 0.0, acc_i = 0.0;
-            for (int32_t j = 0; j < n_src; ++j) {
-                if (j == skip)
-                    continue;
-                const double dx = x - sx[j];
-                const double dy = y - sy[j];
-                const double dz = z - sz[j];
-                const double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 == 0.0)
-                    continue;
-                const double r = sqrt(r2);
-                const double inv_r = 1.0 / r;
-                double s_, c_;
-                _sincos_d(kr * r, &s_, &c_);
-                const double er = c_ * inv_r;
-                const double ei = s_ * inv_r;
-                acc_r += er * cr[j] - ei * ci[j];
-                acc_i += er * ci[j] + ei * cr[j];
-            }
-            pot_r[i] = acc_r;
-            pot_i[i] = acc_i;
-        } else {
-            double pr = 0.0, pi = 0.0;
-            double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0, gzr = 0.0, gzi = 0.0;
-            for (int32_t j = 0; j < n_src; ++j) {
-                if (j == skip)
-                    continue;
-                const double dx = x - sx[j];
-                const double dy = y - sy[j];
-                const double dz = z - sz[j];
-                const double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 == 0.0)
-                    continue;
-                _p2p_pair_accumulate(dx, dy, dz, r2, kr, ki, is_real_k, has_chg,
-                                     has_chg ? cr[j] : 0.0, has_chg ? ci[j] : 0.0,
-                                     has_dip, has_dip ? pxr[j] : 0.0,
-                                     has_dip ? pxi[j] : 0.0, has_dip ? pyr[j] : 0.0,
-                                     has_dip ? pyi[j] : 0.0, has_dip ? pzr[j] : 0.0,
-                                     has_dip ? pzi[j] : 0.0, pg, &pr, &pi, &gxr,
-                                     &gxi, &gyr, &gyi, &gzr, &gzi);
-            }
-            pot_r[i] = pr;
-            pot_i[i] = pi;
-            if (pg == 2) {
-                gx_r[i] = gxr;
-                gx_i[i] = gxi;
-                gy_r[i] = gyr;
-                gy_i[i] = gyi;
-                gz_r[i] = gzr;
-                gz_i[i] = gzi;
-            }
-        }
-    }
-}
-"""
-
-_C_SOURCE += r"""
-/* -------------------------------------------------------------------------
- * D. Low-Frequency Scaled Spherical Harmonics (P2M, L2P, List 3, List 4)
- *    Mode indexing: idx(n, m) = n * n + n + m, 0 <= n <= p, -n <= m <= n
- *    Total modes: (p + 1) * (p + 1)
- * ------------------------------------------------------------------------- */
-
-static inline int _sh_idx(int n, int m) { return n * n + n + m; }
-
-static void _eval_schmidt_pnm(int p, double u, double *P) {
-    /* P[n * (p + 1) + m] = tilde_P_n^m(u) for 0 <= m <= n <= p (no CS phase) */
-    const int ld = p + 1;
-    const double s2 = 1.0 - u * u;
-    const double s = (s2 > 0.0) ? sqrt(s2) : 0.0;
-    P[0] = 1.0;
-    for (int m = 1; m <= p; ++m) {
-        double fac = sqrt((double)(2 * m - 1) / (double)(2 * m));
-        P[m * ld + m] = fac * s * P[(m - 1) * ld + (m - 1)];
-    }
-    for (int m = 0; m < p; ++m) {
-        P[(m + 1) * ld + m] = sqrt((double)(2 * m + 1)) * u * P[m * ld + m];
-        for (int n = m + 2; n <= p; ++n) {
-            double denom = sqrt((double)(n * n - m * m));
-            double c1 = (double)(2 * n - 1) / denom;
-            double c2 = sqrt((double)((n - 1) * (n - 1) - m * m)) / denom;
-            P[n * ld + m] = c1 * u * P[(n - 1) * ld + m] - c2 * P[(n - 2) * ld + m];
-        }
-    }
-}
-
-static void _eval_scaled_jn_hat(int p, double zr, double zi, double *jr,
-                                double *ji) {
-    /* j_hat_n(z) = (2n+1)!! j_n(z) / z^n, accurate for all complex z including z ->
-     * 0 */
-    const double zabs = hypot(zr, zi);
-    const double z2r = zr * zr - zi * zi;
-    const double z2i = 2.0 * zr * zi;
-
-    if (zabs < 0.5) {
-        for (int n = 0; n <= p; ++n) {
-            double tr = 1.0, ti = 0.0;
-            double ar = 1.0, ai = 0.0;
-            for (int r = 1; r <= 32; ++r) {
-                double inv_d = -0.5 / (double)(r * (2 * n + 2 * r + 1));
-                double ntr = (tr * z2r - ti * z2i) * inv_d;
-                double nti = (tr * z2i + ti * z2r) * inv_d;
-                tr = ntr;
-                ti = nti;
-                ar += tr;
-                ai += ti;
-                if (fabs(tr) + fabs(ti) < 1e-16 * (fabs(ar) + fabs(ai)))
-                    break;
-            }
-            jr[n] = ar;
-            ji[n] = ai;
-        }
-        return;
-    }
-
-    int m_top = p + 25;
-    int z_top = (int)ceil(zabs) + 30;
-    if (z_top > m_top)
-        m_top = z_top;
-
-    /* Backward ratio recurrence: r_n = 1 / (1 - z^2 / ((2n+3)(2n+5)) * r_{n+1}) */
-    double rr = 1.0, ri = 0.0;
-    /* Store ratios in jr[1..p], ji[1..p] temporarily */
-    for (int n = m_top; n >= 0; --n) {
-        double sc = 1.0 / (double)((2 * n + 3) * (2 * n + 5));
-        double prod_r = (z2r * rr - z2i * ri) * sc;
-        double prod_i = (z2r * ri + z2i * rr) * sc;
-        double dr = 1.0 - prod_r;
-        double di = -prod_i;
-        double inv_d2 = 1.0 / (dr * dr + di * di);
-        rr = dr * inv_d2;
-        ri = -di * inv_d2;
-        if (n < p) {
-            jr[n + 1] = rr;
-            ji[n + 1] = ri;
-        }
-    }
-
-    /* j_hat_0(z) = sin(z) / z = (sin(zr)cosh(zi) + i cos(zr)sinh(zi)) / (zr + i zi)
-     */
-    double sin_zr, cos_zr;
-    _sincos_d(zr, &sin_zr, &cos_zr);
-    double num_r, num_i;
-    if (zi == 0.0) {
-        num_r = sin_zr;
-        num_i = 0.0;
-    } else {
-        num_r = sin_zr * cosh(zi);
-        num_i = cos_zr * sinh(zi);
-    }
-    double inv_z2 = 1.0 / (zr * zr + zi * zi);
-    jr[0] = (num_r * zr + num_i * zi) * inv_z2;
-    ji[0] = (num_i * zr - num_r * zi) * inv_z2;
-
-    for (int n = 0; n < p; ++n) {
-        double cr = jr[n], ci = ji[n];
-        double r_r = jr[n + 1], r_i = ji[n + 1];
-        jr[n + 1] = cr * r_r - ci * r_i;
-        ji[n + 1] = cr * r_i + ci * r_r;
-    }
-}
-
-static void _eval_scaled_hn(int p, double r, double kr, double ki, double s,
-                            double *hr, double *hi) {
-    /* H_n(kr; s) = i k (k s)^n / (2n-1)!! * h_n^(1)(kr) */
-    const double inv_r = 1.0 / r;
-    double sr, cr;
-    _sincos_d(kr * r, &sr, &cr);
-    double damp = (ki == 0.0) ? inv_r : (exp(-ki * r) * inv_r);
-    hr[0] = damp * cr;
-    hi[0] = damp * sr;
-    if (p == 0)
-        return;
-
-    const double sr_rat = s * inv_r;
-    /* 1 - i k r = (1 + ki*r) - i*(kr*r) */
-    const double f1r = sr_rat * (1.0 + ki * r);
-    const double f1i = sr_rat * (-kr * r);
-    hr[1] = f1r * hr[0] - f1i * hi[0];
-    hi[1] = f1r * hi[0] + f1i * hr[0];
-
-    const double ks2r = (kr * kr - ki * ki) * s * s;
-    const double ks2i = (2.0 * kr * ki) * s * s;
-    for (int n = 2; n <= p; ++n) {
-        const double sc = 1.0 / (double)((2 * n - 1) * (2 * n - 3));
-        const double tr = (ks2r * hr[n - 2] - ks2i * hi[n - 2]) * sc;
-        const double ti = (ks2r * hi[n - 2] + ks2i * hr[n - 2]) * sc;
-        hr[n] = sr_rat * hr[n - 1] - tr;
-        hi[n] = sr_rat * hi[n - 1] - ti;
-    }
-}
-
-/* Evaluate Psi_tilde_n^m(dx, dy, dz; s) = (r/s)^n j_hat_n(kr) tilde_Y_n^m(r_hat)
- * into out_r, out_i of size (p+1)^2 */
-static void _eval_psi_tilde_point(int p, double dx, double dy, double dz, double kr,
-                                  double ki, double s, double *P_buf,
-                                  double *jr_buf, double *ji_buf, double *cm_buf,
-                                  double *sm_buf, double *out_r, double *out_i) {
-    const double r = sqrt(dx * dx + dy * dy + dz * dz);
-    const double u = (r > 0.0) ? (dz / r) : 1.0;
-    const double rho = hypot(dx, dy);
-    const double cphi = (rho > 0.0) ? (dx / rho) : 1.0;
-    const double sphi = (rho > 0.0) ? (dy / rho) : 0.0;
-
-    cm_buf[0] = 1.0;
-    sm_buf[0] = 0.0;
-    for (int m = 1; m <= p; ++m) {
-        cm_buf[m] = cm_buf[m - 1] * cphi - sm_buf[m - 1] * sphi;
-        sm_buf[m] = sm_buf[m - 1] * cphi + cm_buf[m - 1] * sphi;
-    }
-
-    _eval_schmidt_pnm(p, u, P_buf);
-    _eval_scaled_jn_hat(p, kr * r, ki * r, jr_buf, ji_buf);
-
-    const int ld = p + 1;
-    const double inv_s = 1.0 / s;
-    double rp = 1.0;
-    for (int n = 0; n <= p; ++n) {
-        const double fr = rp * jr_buf[n];
-        const double fi = rp * ji_buf[n];
-        const int base = n * n + n;
-        const double p0 = P_buf[n * ld];
-        out_r[base] = fr * p0;
-        out_i[base] = fi * p0;
-        for (int m = 1; m <= n; ++m) {
-            const double pm = P_buf[n * ld + m];
-            const double ar = fr * pm;
-            const double ai = fi * pm;
-            const double cm = cm_buf[m];
-            const double sm = sm_buf[m];
-            /* +m: (ar + i ai)(cm + i sm) */
-            out_r[base + m] = ar * cm - ai * sm;
-            out_i[base + m] = ar * sm + ai * cm;
-            /* -m: (ar + i ai)(cm - i sm) */
-            out_r[base - m] = ar * cm + ai * sm;
-            out_i[base - m] = ai * cm - ar * sm;
-        }
-        rp *= r * inv_s;
-    }
-}
-
-static void _eval_phi_tilde_point(int p, double dx, double dy, double dz, double kr,
-                                  double ki, double s, double *P_buf,
-                                  double *hr_buf, double *hi_buf, double *cm_buf,
-                                  double *sm_buf, double *out_r, double *out_i) {
-    const double r = sqrt(dx * dx + dy * dy + dz * dz);
-    const double u = dz / r;
-    const double rho = hypot(dx, dy);
-    const double cphi = (rho > 0.0) ? (dx / rho) : 1.0;
-    const double sphi = (rho > 0.0) ? (dy / rho) : 0.0;
-
-    cm_buf[0] = 1.0;
-    sm_buf[0] = 0.0;
-    for (int m = 1; m <= p; ++m) {
-        cm_buf[m] = cm_buf[m - 1] * cphi - sm_buf[m - 1] * sphi;
-        sm_buf[m] = sm_buf[m - 1] * cphi + cm_buf[m - 1] * sphi;
-    }
-
-    _eval_schmidt_pnm(p, u, P_buf);
-    _eval_scaled_hn(p, r, kr, ki, s, hr_buf, hi_buf);
-
-    const int ld = p + 1;
-    for (int n = 0; n <= p; ++n) {
-        const double fr = hr_buf[n];
-        const double fi = hi_buf[n];
-        const int base = n * n + n;
-        const double p0 = P_buf[n * ld];
-        out_r[base] = fr * p0;
-        out_i[base] = fi * p0;
-        for (int m = 1; m <= n; ++m) {
-            const double pm = P_buf[n * ld + m];
-            const double ar = fr * pm;
-            const double ai = fi * pm;
-            const double cm = cm_buf[m];
-            const double sm = sm_buf[m];
-            out_r[base + m] = ar * cm - ai * sm;
-            out_i[base + m] = ar * sm + ai * cm;
-            out_r[base - m] = ar * cm + ai * sm;
-            out_i[base - m] = ai * cm - ar * sm;
-        }
-    }
-}
-
-/* Exact singularity-free modal derivative of Psi_tilde (kind=0) or Phi_tilde
- * (kind=1): Given moments A(n, m) for n <= p+1 (in Psi/Phi basis, NOT flipped),
- * compute (Dx A, Dy A, Dz A) at (n, m) for n <= p. */
-static void _apply_modal_deriv(int p, int kind, double kr, double ki, double s,
-                               const double *ar, const double *ai, double *dxr,
-                               double *dxi, double *dyr, double *dyi, double *dzr,
-                               double *dzi) {
-    const double inv_s = 1.0 / s;
-    const double ks2r = (kr * kr - ki * ki) * s * s;
-    const double ks2i = (2.0 * kr * ki) * s * s;
-
-    for (int n = 0; n <= p; ++n) {
-        double cdn_r, cdn_i, cup_r, cup_i;
-        if (kind == 0) {
-            /* Psi_tilde */
-            cdn_r = inv_s;
-            cdn_i = 0.0;
-            double sc = inv_s / (double)((2 * n + 1) * (2 * n + 3));
-            cup_r = ks2r * sc;
-            cup_i = ks2i * sc;
-        } else {
-            /* Phi_tilde */
-            if (n >= 1) {
-                double sc = inv_s / (double)((2 * n - 1) * (2 * n + 1));
-                cdn_r = ks2r * sc;
-                cdn_i = ks2i * sc;
-            } else {
-                cdn_r = 0.0;
-                cdn_i = 0.0;
-            }
-            cup_r = inv_s;
-            cup_i = 0.0;
-        }
-
-        for (int m = -n; m <= n; ++m) {
-            const int idx = _sh_idx(n, m);
-
-            /* dz */
-            double zr = 0.0, zi = 0.0;
-            if (n >= 1 && abs(m) <= n - 1) {
-                double w = sqrt((double)(n * n - m * m));
-                int id_dn = _sh_idx(n - 1, m);
-                zr += w * (cdn_r * ar[id_dn] - cdn_i * ai[id_dn]);
-                zi += w * (cdn_r * ai[id_dn] + cdn_i * ar[id_dn]);
-            }
-            {
-                double w = sqrt((double)((n + 1) * (n + 1) - m * m));
-                int id_up = _sh_idx(n + 1, m);
-                zr -= w * (cup_r * ar[id_up] - cup_i * ai[id_up]);
-                zi -= w * (cup_r * ai[id_up] + cup_i * ar[id_up]);
-            }
-            dzr[idx] = zr;
-            dzi[idx] = zi;
-
-            /* d_plus = dx + i dy (shifts m -> m + 1) */
-            double a_dn, a_up;
-            if (m >= 0) {
-                int v = (n - m - 1) * (n - m);
-                a_dn = (v > 0) ? -sqrt((double)v) : 0.0;
-                a_up = sqrt((double)((n + m + 1) * (n + m + 2)));
-            } else {
-                int mm = -m;
-                a_dn = sqrt((double)((n + mm - 1) * (n + mm)));
-                a_up = -sqrt((double)((n - mm + 1) * (n - mm + 2)));
-            }
-            double dpr = 0.0, dpi = 0.0;
-            if (n >= 1 && abs(m + 1) <= n - 1 && a_dn != 0.0) {
-                int id_dn = _sh_idx(n - 1, m + 1);
-                dpr += a_dn * (cdn_r * ar[id_dn] - cdn_i * ai[id_dn]);
-                dpi += a_dn * (cdn_r * ai[id_dn] + cdn_i * ar[id_dn]);
-            }
-            {
-                int id_up = _sh_idx(n + 1, m + 1);
-                dpr -= a_up * (cup_r * ar[id_up] - cup_i * ai[id_up]);
-                dpi -= a_up * (cup_r * ai[id_up] + cup_i * ar[id_up]);
-            }
-
-            /* d_minus = dx - i dy (shifts m -> m - 1) */
-            double b_dn, b_up;
-            if (m <= 0) {
-                int mm = -m;
-                int v = (n - mm - 1) * (n - mm);
-                b_dn = (v > 0) ? -sqrt((double)v) : 0.0;
-                b_up = sqrt((double)((n + mm + 1) * (n + mm + 2)));
-            } else {
-                b_dn = sqrt((double)((n + m - 1) * (n + m)));
-                b_up = -sqrt((double)((n - m + 1) * (n - m + 2)));
-            }
-            double dmr = 0.0, dmi = 0.0;
-            if (n >= 1 && abs(m - 1) <= n - 1 && b_dn != 0.0) {
-                int id_dn = _sh_idx(n - 1, m - 1);
-                dmr += b_dn * (cdn_r * ar[id_dn] - cdn_i * ai[id_dn]);
-                dmi += b_dn * (cdn_r * ai[id_dn] + cdn_i * ar[id_dn]);
-            }
-            {
-                int id_up = _sh_idx(n + 1, m - 1);
-                dmr -= b_up * (cup_r * ar[id_up] - cup_i * ai[id_up]);
-                dmi -= b_up * (cup_r * ai[id_up] + cup_i * ar[id_up]);
-            }
-
-            dxr[idx] = 0.5 * (dpr + dmr);
-            dxi[idx] = 0.5 * (dpi + dmi);
-            /* dy = -0.5i * (dp - dm) = 0.5 * ((dpi - dmi) - i*(dpr - dmr)) */
-            dyr[idx] = 0.5 * (dpi - dmi);
-            dyi[idx] = -0.5 * (dpr - dmr);
-        }
-    }
-}
-
-/* Adjoint (transpose, unconjugated) of _apply_modal_deriv:
- * Given coefficients C(n, m) for n <= p, computes C_x, C_y, C_z for n <= p+1
- * such that sum_{n<=p} C * grad(Basis) == sum_{n<=p+1} (C_x, C_y, C_z) * Basis. */
-static void _apply_modal_deriv_transpose(int p, int kind, double kr, double ki,
-                                         double s, const double *cr,
-                                         const double *ci, double *cxr, double *cxi,
-                                         double *cyr, double *cyi, double *czr,
-                                         double *czi) {
-    const int nmodes1 = (p + 2) * (p + 2);
-    memset(cxr, 0, (size_t)nmodes1 * sizeof(double));
-    memset(cxi, 0, (size_t)nmodes1 * sizeof(double));
-    memset(cyr, 0, (size_t)nmodes1 * sizeof(double));
-    memset(cyi, 0, (size_t)nmodes1 * sizeof(double));
-    memset(czr, 0, (size_t)nmodes1 * sizeof(double));
-    memset(czi, 0, (size_t)nmodes1 * sizeof(double));
-
-    const double inv_s = 1.0 / s;
-    const double ks2r = (kr * kr - ki * ki) * s * s;
-    const double ks2i = (2.0 * kr * ki) * s * s;
-
-    for (int n = 0; n <= p; ++n) {
-        double cdn_r, cdn_i, cup_r, cup_i;
-        if (kind == 0) {
-            cdn_r = inv_s;
-            cdn_i = 0.0;
-            double sc = inv_s / (double)((2 * n + 1) * (2 * n + 3));
-            cup_r = ks2r * sc;
-            cup_i = ks2i * sc;
-        } else {
-            if (n >= 1) {
-                double sc = inv_s / (double)((2 * n - 1) * (2 * n + 1));
-                cdn_r = ks2r * sc;
-                cdn_i = ks2i * sc;
-            } else {
-                cdn_r = 0.0;
-                cdn_i = 0.0;
-            }
-            cup_r = inv_s;
-            cup_i = 0.0;
-        }
-
-        for (int m = -n; m <= n; ++m) {
-            const int idx = _sh_idx(n, m);
-            const double vr = cr[idx], vi = ci[idx];
-            if (vr == 0.0 && vi == 0.0)
-                continue;
-
-            const double dn_r = cdn_r * vr - cdn_i * vi;
-            const double dn_i = cdn_r * vi + cdn_i * vr;
-            const double up_r = cup_r * vr - cup_i * vi;
-            const double up_i = cup_r * vi + cup_i * vr;
-
-            /* dz */
-            if (n >= 1 && abs(m) <= n - 1) {
-                double w = sqrt((double)(n * n - m * m));
-                int id = _sh_idx(n - 1, m);
-                czr[id] += w * dn_r;
-                czi[id] += w * dn_i;
-            }
-            {
-                double w = sqrt((double)((n + 1) * (n + 1) - m * m));
-                int id = _sh_idx(n + 1, m);
-                czr[id] -= w * up_r;
-                czi[id] -= w * up_i;
-            }
-
-            /* dp contributes +0.5 to dx and -0.5i to dy:
-             * -0.5i * (r + i*i_) = 0.5*i_ - 0.5i*r */
-            double a_dn, a_up;
-            if (m >= 0) {
-                int v = (n - m - 1) * (n - m);
-                a_dn = (v > 0) ? -sqrt((double)v) : 0.0;
-                a_up = sqrt((double)((n + m + 1) * (n + m + 2)));
-            } else {
-                int mm = -m;
-                a_dn = sqrt((double)((n + mm - 1) * (n + mm)));
-                a_up = -sqrt((double)((n - mm + 1) * (n - mm + 2)));
-            }
-            if (n >= 1 && abs(m + 1) <= n - 1 && a_dn != 0.0) {
-                int id = _sh_idx(n - 1, m + 1);
-                double tr = 0.5 * a_dn * dn_r, ti = 0.5 * a_dn * dn_i;
-                cxr[id] += tr;
-                cxi[id] += ti;
-                cyr[id] += ti;
-                cyi[id] -= tr;
-            }
-            {
-                int id = _sh_idx(n + 1, m + 1);
-                double tr = -0.5 * a_up * up_r, ti = -0.5 * a_up * up_i;
-                cxr[id] += tr;
-                cxi[id] += ti;
-                cyr[id] += ti;
-                cyi[id] -= tr;
-            }
-
-            /* dm contributes +0.5 to dx and +0.5i to dy:
-             * +0.5i * (r + i*i_) = -0.5*i_ + 0.5i*r */
-            double b_dn, b_up;
-            if (m <= 0) {
-                int mm = -m;
-                int v = (n - mm - 1) * (n - mm);
-                b_dn = (v > 0) ? -sqrt((double)v) : 0.0;
-                b_up = sqrt((double)((n + mm + 1) * (n + mm + 2)));
-            } else {
-                b_dn = sqrt((double)((n + m - 1) * (n + m)));
-                b_up = -sqrt((double)((n - m + 1) * (n - m + 2)));
-            }
-            if (n >= 1 && abs(m - 1) <= n - 1 && b_dn != 0.0) {
-                int id = _sh_idx(n - 1, m - 1);
-                double tr = 0.5 * b_dn * dn_r, ti = 0.5 * b_dn * dn_i;
-                cxr[id] += tr;
-                cxi[id] += ti;
-                cyr[id] -= ti;
-                cyi[id] += tr;
-            }
-            {
-                int id = _sh_idx(n + 1, m - 1);
-                double tr = -0.5 * b_up * up_r, ti = -0.5 * b_up * up_i;
-                cxr[id] += tr;
-                cxi[id] += ti;
-                cyr[id] -= ti;
-                cyi[id] += tr;
-            }
-        }
-    }
-}
-
-int eval_p2m_low_3d_c(int32_t n_leaves, const int32_t *leaf_box_ids,
-                      const int32_t *leaf_loc_ids, const int32_t *src_start,
-                      const int32_t *src_end, const double *cx, const double *cy,
-                      const double *cz, const double *sx, const double *sy,
-                      const double *sz, int has_chg, const double *cr,
-                      const double *ci, int has_dip, const double *pxr,
-                      const double *pxi, const double *pyr, const double *pyi,
-                      const double *pzr, const double *pzi, double kr, double ki,
-                      int p, double rscale, int num_threads, double *m_r,
-                      double *m_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes = (p + 1) * (p + 1);
-    const int p1 = has_dip ? (p + 1) : p;
-    const int nmodes1 = (p1 + 1) * (p1 + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *P_buf =
-            (double *)malloc((size_t)(p1 + 1) * (p1 + 1) * sizeof(double));
-        double *jr = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *ji = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *cm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *sm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *psi_r = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *psi_i = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *axr =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *axi =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *ayr =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *ayi =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *azr =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *azi =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *dxr =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dxi =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dyr =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dyi =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dzr =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dzi =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-
-        if (!P_buf || !jr || !ji || !cm || !sm || !psi_r || !psi_i ||
-            (has_dip && (!axr || !axi || !ayr || !ayi || !azr || !azi || !dxr ||
-                         !dxi || !dyr || !dyi || !dzr || !dzi))) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 4)
-            for (int32_t li = 0; li < n_leaves; ++li) {
-                const int32_t b = leaf_box_ids[li];
-                const int32_t ss = src_start[b];
-                const int32_t se = src_end[b];
-                if (ss >= se)
-                    continue;
-                const int32_t loc = leaf_loc_ids[li];
-                double *mr = m_r + (size_t)loc * nmodes;
-                double *mi = m_i + (size_t)loc * nmodes;
-                const double bx = cx[b], by = cy[b], bz = cz[b];
-
-                if (has_dip) {
-                    memset(axr, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(axi, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(ayr, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(ayi, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(azr, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(azi, 0, (size_t)nmodes1 * sizeof(double));
-                }
-
-                for (int32_t j = ss; j < se; ++j) {
-                    _eval_psi_tilde_point(p1, sx[j] - bx, sy[j] - by, sz[j] - bz,
-                                          kr, ki, rscale, P_buf, jr, ji, cm, sm,
-                                          psi_r, psi_i);
-                    if (has_chg) {
-                        const double qr = cr[j], qi = ci[j];
-                        for (int n = 0; n <= p; ++n) {
-                            const int base = n * n + n;
-                            for (int m = -n; m <= n; ++m) {
-                                /* M_tilde(n, m) += q * Psi_tilde(n, -m) */
-                                const double pr = psi_r[base - m];
-                                const double pi = psi_i[base - m];
-                                mr[base + m] += qr * pr - qi * pi;
-                                mi[base + m] += qr * pi + qi * pr;
-                            }
-                        }
-                    }
-                    if (has_dip) {
-                        const double x0 = pxr[j], x1 = pxi[j];
-                        const double y0 = pyr[j], y1 = pyi[j];
-                        const double z0 = pzr[j], z1 = pzi[j];
-                        for (int k = 0; k < nmodes1; ++k) {
-                            const double pr = psi_r[k], pi = psi_i[k];
-                            axr[k] += x0 * pr - x1 * pi;
-                            axi[k] += x0 * pi + x1 * pr;
-                            ayr[k] += y0 * pr - y1 * pi;
-                            ayi[k] += y0 * pi + y1 * pr;
-                            azr[k] += z0 * pr - z1 * pi;
-                            azi[k] += z0 * pi + z1 * pr;
-                        }
-                    }
-                }
-
-                if (has_dip) {
-                    /* Apply Dx to ax, Dy to ay, Dz to az and scatter (n, -m) ->
-                     * M(n, m) */
-                    _apply_modal_deriv(p, 0, kr, ki, rscale, axr, axi, dxr, dxi,
-                                       dyr, dyi, dzr, dzi);
-                    for (int n = 0; n <= p; ++n) {
-                        const int base = n * n + n;
-                        for (int m = -n; m <= n; ++m) {
-                            mr[base + m] += dxr[base - m];
-                            mi[base + m] += dxi[base - m];
-                        }
-                    }
-                    _apply_modal_deriv(p, 0, kr, ki, rscale, ayr, ayi, dxr, dxi,
-                                       dyr, dyi, dzr, dzi);
-                    for (int n = 0; n <= p; ++n) {
-                        const int base = n * n + n;
-                        for (int m = -n; m <= n; ++m) {
-                            mr[base + m] += dyr[base - m];
-                            mi[base + m] += dyi[base - m];
-                        }
-                    }
-                    _apply_modal_deriv(p, 0, kr, ki, rscale, azr, azi, dxr, dxi,
-                                       dyr, dyi, dzr, dzi);
-                    for (int n = 0; n <= p; ++n) {
-                        const int base = n * n + n;
-                        for (int m = -n; m <= n; ++m) {
-                            mr[base + m] += dzr[base - m];
-                            mi[base + m] += dzi[base - m];
-                        }
-                    }
-                }
-            }
-        }
-        free(P_buf);
-        free(jr);
-        free(ji);
-        free(cm);
-        free(sm);
-        free(psi_r);
-        free(psi_i);
-        free(axr);
-        free(axi);
-        free(ayr);
-        free(ayi);
-        free(azr);
-        free(azi);
-        free(dxr);
-        free(dxi);
-        free(dyr);
-        free(dyi);
-        free(dzr);
-        free(dzi);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-int eval_l2p_low_3d_c(int32_t n_leaves, const int32_t *leaf_box_ids,
-                      const int32_t *leaf_loc_ids, const int32_t *tgt_start,
-                      const int32_t *tgt_end, const double *cx, const double *cy,
-                      const double *cz, const double *tx, const double *ty,
-                      const double *tz, double kr, double ki, int p, double rscale,
-                      int pg, int num_threads, const double *l_r, const double *l_i,
-                      double *pot_r, double *pot_i, double *gx_r, double *gx_i,
-                      double *gy_r, double *gy_i, double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes = (p + 1) * (p + 1);
-    const int p1 = (pg == 2) ? (p + 1) : p;
-    const int nmodes1 = (p1 + 1) * (p1 + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *P_buf =
-            (double *)malloc((size_t)(p1 + 1) * (p1 + 1) * sizeof(double));
-        double *jr = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *ji = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *cm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *sm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *psi_r = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *psi_i = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *lxr =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *lxi =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *lyr =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *lyi =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *lzr =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *lzi =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-
-        if (!P_buf || !jr || !ji || !cm || !sm || !psi_r || !psi_i ||
-            (pg == 2 && (!lxr || !lxi || !lyr || !lyi || !lzr || !lzi))) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 4)
-            for (int32_t li = 0; li < n_leaves; ++li) {
-                const int32_t b = leaf_box_ids[li];
-                const int32_t ts = tgt_start[b];
-                const int32_t te = tgt_end[b];
-                if (ts >= te)
-                    continue;
-                const int32_t loc = leaf_loc_ids[li];
-                const double *lr = l_r + (size_t)loc * nmodes;
-                const double *li_ = l_i + (size_t)loc * nmodes;
-                const double bx = cx[b], by = cy[b], bz = cz[b];
-
-                if (pg == 2) {
-                    _apply_modal_deriv_transpose(p, 0, kr, ki, rscale, lr, li_, lxr,
-                                                 lxi, lyr, lyi, lzr, lzi);
-                }
-
-                for (int32_t i = ts; i < te; ++i) {
-                    _eval_psi_tilde_point(p1, tx[i] - bx, ty[i] - by, tz[i] - bz,
-                                          kr, ki, rscale, P_buf, jr, ji, cm, sm,
-                                          psi_r, psi_i);
-                    double pr = 0.0, pi = 0.0;
-                    for (int k = 0; k < nmodes; ++k) {
-                        pr += lr[k] * psi_r[k] - li_[k] * psi_i[k];
-                        pi += lr[k] * psi_i[k] + li_[k] * psi_r[k];
-                    }
-                    pot_r[i] += pr;
-                    pot_i[i] += pi;
-
-                    if (pg == 2) {
-                        double xr = 0.0, xi = 0.0, yr = 0.0, yi = 0.0, zr = 0.0,
-                               zi = 0.0;
-                        for (int k = 0; k < nmodes1; ++k) {
-                            const double wr = psi_r[k], wi = psi_i[k];
-                            xr += lxr[k] * wr - lxi[k] * wi;
-                            xi += lxr[k] * wi + lxi[k] * wr;
-                            yr += lyr[k] * wr - lyi[k] * wi;
-                            yi += lyr[k] * wi + lyi[k] * wr;
-                            zr += lzr[k] * wr - lzi[k] * wi;
-                            zi += lzr[k] * wi + lzi[k] * wr;
-                        }
-                        gx_r[i] += xr;
-                        gx_i[i] += xi;
-                        gy_r[i] += yr;
-                        gy_i[i] += yi;
-                        gz_r[i] += zr;
-                        gz_i[i] += zi;
-                    }
-                }
-            }
-        }
-        free(P_buf);
-        free(jr);
-        free(ji);
-        free(cm);
-        free(sm);
-        free(psi_r);
-        free(psi_i);
-        free(lxr);
-        free(lxi);
-        free(lyr);
-        free(lyi);
-        free(lzr);
-        free(lzi);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* List 3 (M2P) from low-frequency source boxes at one level to target leaves */
-int eval_list3_low_3d_c(int32_t n_tgt_leaves, const int32_t *tgt_leaf_ids,
-                        const int32_t *l3_ptr, const int32_t *l3_src_box_ids,
-                        const int32_t *l3_src_loc_ids, const int32_t *tgt_start,
-                        const int32_t *tgt_end, const double *cx, const double *cy,
-                        const double *cz, const double *tx, const double *ty,
-                        const double *tz, double kr, double ki, int p,
-                        double rscale, int pg, int num_threads, const double *m_r,
-                        const double *m_i, double *pot_r, double *pot_i,
-                        double *gx_r, double *gx_i, double *gy_r, double *gy_i,
-                        double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes = (p + 1) * (p + 1);
-    const int p1 = (pg == 2) ? (p + 1) : p;
-    const int nmodes1 = (p1 + 1) * (p1 + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *P_buf =
-            (double *)malloc((size_t)(p1 + 1) * (p1 + 1) * sizeof(double));
-        double *hr = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *hi = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *cm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *sm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *phi_r = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *phi_i = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *mxr =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *mxi =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *myr =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *myi =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *mzr =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *mzi =
-            (pg == 2) ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-
-        if (!P_buf || !hr || !hi || !cm || !sm || !phi_r || !phi_i ||
-            (pg == 2 && (!mxr || !mxi || !myr || !myi || !mzr || !mzi))) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t ti = 0; ti < n_tgt_leaves; ++ti) {
-                const int32_t tb = tgt_leaf_ids[ti];
-                const int32_t ts = tgt_start[tb];
-                const int32_t te = tgt_end[tb];
-                const int32_t p0 = l3_ptr[ti];
-                const int32_t p1_ = l3_ptr[ti + 1];
-                if (ts >= te || p0 >= p1_)
-                    continue;
-
-                for (int32_t e = p0; e < p1_; ++e) {
-                    const int32_t sb = l3_src_box_ids[e];
-                    const int32_t sloc = l3_src_loc_ids[e];
-                    const double bx = cx[sb], by = cy[sb], bz = cz[sb];
-                    const double *mr = m_r + (size_t)sloc * nmodes;
-                    const double *mi = m_i + (size_t)sloc * nmodes;
-
-                    if (pg == 2) {
-                        _apply_modal_deriv_transpose(p, 1, kr, ki, rscale, mr, mi,
-                                                     mxr, mxi, myr, myi, mzr, mzi);
-                    }
-
-                    for (int32_t i = ts; i < te; ++i) {
-                        _eval_phi_tilde_point(p1, tx[i] - bx, ty[i] - by,
-                                              tz[i] - bz, kr, ki, rscale, P_buf, hr,
-                                              hi, cm, sm, phi_r, phi_i);
-                        double pr = 0.0, pi = 0.0;
-                        for (int k = 0; k < nmodes; ++k) {
-                            pr += mr[k] * phi_r[k] - mi[k] * phi_i[k];
-                            pi += mr[k] * phi_i[k] + mi[k] * phi_r[k];
-                        }
-                        pot_r[i] += pr;
-                        pot_i[i] += pi;
-
-                        if (pg == 2) {
-                            double xr = 0.0, xi = 0.0, yr = 0.0, yi = 0.0, zr = 0.0,
-                                   zi = 0.0;
-                            for (int k = 0; k < nmodes1; ++k) {
-                                const double wr = phi_r[k], wi = phi_i[k];
-                                xr += mxr[k] * wr - mxi[k] * wi;
-                                xi += mxr[k] * wi + mxi[k] * wr;
-                                yr += myr[k] * wr - myi[k] * wi;
-                                yi += myr[k] * wi + myi[k] * wr;
-                                zr += mzr[k] * wr - mzi[k] * wi;
-                                zi += mzr[k] * wi + mzi[k] * wr;
-                            }
-                            gx_r[i] += xr;
-                            gx_i[i] += xi;
-                            gy_r[i] += yr;
-                            gy_i[i] += yi;
-                            gz_r[i] += zr;
-                            gz_i[i] += zi;
-                        }
-                    }
-                }
-            }
-        }
-        free(P_buf);
-        free(hr);
-        free(hi);
-        free(cm);
-        free(sm);
-        free(phi_r);
-        free(phi_i);
-        free(mxr);
-        free(mxi);
-        free(myr);
-        free(myi);
-        free(mzr);
-        free(mzi);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* List 4 (P2L) from coarser source leaves into low-frequency target boxes at one
- * level */
-int eval_list4_low_3d_c(int32_t n_tgt_boxes, const int32_t *tgt_box_ids,
-                        const int32_t *tgt_loc_ids, const int32_t *l4_ptr,
-                        const int32_t *l4_src_box_ids, const int32_t *src_start,
-                        const int32_t *src_end, const double *cx, const double *cy,
-                        const double *cz, const double *sx, const double *sy,
-                        const double *sz, int has_chg, const double *cr,
-                        const double *ci, int has_dip, const double *pxr,
-                        const double *pxi, const double *pyr, const double *pyi,
-                        const double *pzr, const double *pzi, double kr, double ki,
-                        int p, double rscale, int num_threads, double *l_r,
-                        double *l_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes = (p + 1) * (p + 1);
-    const int p1 = has_dip ? (p + 1) : p;
-    const int nmodes1 = (p1 + 1) * (p1 + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *P_buf =
-            (double *)malloc((size_t)(p1 + 1) * (p1 + 1) * sizeof(double));
-        double *hr = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *hi = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *cm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *sm = (double *)malloc((size_t)(p1 + 1) * sizeof(double));
-        double *phi_r = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *phi_i = (double *)malloc((size_t)nmodes1 * sizeof(double));
-        double *axr =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *axi =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *ayr =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *ayi =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *azr =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *azi =
-            has_dip ? (double *)malloc((size_t)nmodes1 * sizeof(double)) : NULL;
-        double *dxr =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dxi =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dyr =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dyi =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dzr =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *dzi =
-            has_dip ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-
-        if (!P_buf || !hr || !hi || !cm || !sm || !phi_r || !phi_i ||
-            (has_dip && (!axr || !axi || !ayr || !ayi || !azr || !azi || !dxr ||
-                         !dxi || !dyr || !dyi || !dzr || !dzi))) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t ti = 0; ti < n_tgt_boxes; ++ti) {
-                const int32_t p0 = l4_ptr[ti];
-                const int32_t p1_ = l4_ptr[ti + 1];
-                if (p0 >= p1_)
-                    continue;
-                const int32_t tb = tgt_box_ids[ti];
-                const int32_t tloc = tgt_loc_ids[ti];
-                const double bx = cx[tb], by = cy[tb], bz = cz[tb];
-                double *lr = l_r + (size_t)tloc * nmodes;
-                double *li_ = l_i + (size_t)tloc * nmodes;
-
-                if (has_dip) {
-                    memset(axr, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(axi, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(ayr, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(ayi, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(azr, 0, (size_t)nmodes1 * sizeof(double));
-                    memset(azi, 0, (size_t)nmodes1 * sizeof(double));
-                }
-
-                for (int32_t e = p0; e < p1_; ++e) {
-                    const int32_t sb = l4_src_box_ids[e];
-                    const int32_t ss = src_start[sb];
-                    const int32_t se = src_end[sb];
-                    for (int32_t j = ss; j < se; ++j) {
-                        _eval_phi_tilde_point(p1, sx[j] - bx, sy[j] - by,
-                                              sz[j] - bz, kr, ki, rscale, P_buf, hr,
-                                              hi, cm, sm, phi_r, phi_i);
-                        if (has_chg) {
-                            const double qr = cr[j], qi = ci[j];
-                            for (int n = 0; n <= p; ++n) {
-                                const int base = n * n + n;
-                                for (int m = -n; m <= n; ++m) {
-                                    const double pr = phi_r[base - m];
-                                    const double pi = phi_i[base - m];
-                                    lr[base + m] += qr * pr - qi * pi;
-                                    li_[base + m] += qr * pi + qi * pr;
-                                }
-                            }
-                        }
-                        if (has_dip) {
-                            const double x0 = pxr[j], x1 = pxi[j];
-                            const double y0 = pyr[j], y1 = pyi[j];
-                            const double z0 = pzr[j], z1 = pzi[j];
-                            for (int k = 0; k < nmodes1; ++k) {
-                                const double pr = phi_r[k], pi = phi_i[k];
-                                axr[k] += x0 * pr - x1 * pi;
-                                axi[k] += x0 * pi + x1 * pr;
-                                ayr[k] += y0 * pr - y1 * pi;
-                                ayi[k] += y0 * pi + y1 * pr;
-                                azr[k] += z0 * pr - z1 * pi;
-                                azi[k] += z0 * pi + z1 * pr;
-                            }
-                        }
-                    }
-                }
-
-                if (has_dip) {
-                    _apply_modal_deriv(p, 1, kr, ki, rscale, axr, axi, dxr, dxi,
-                                       dyr, dyi, dzr, dzi);
-                    for (int n = 0; n <= p; ++n) {
-                        const int base = n * n + n;
-                        for (int m = -n; m <= n; ++m) {
-                            lr[base + m] += dxr[base - m];
-                            li_[base + m] += dxi[base - m];
-                        }
-                    }
-                    _apply_modal_deriv(p, 1, kr, ki, rscale, ayr, ayi, dxr, dxi,
-                                       dyr, dyi, dzr, dzi);
-                    for (int n = 0; n <= p; ++n) {
-                        const int base = n * n + n;
-                        for (int m = -n; m <= n; ++m) {
-                            lr[base + m] += dyr[base - m];
-                            li_[base + m] += dyi[base - m];
-                        }
-                    }
-                    _apply_modal_deriv(p, 1, kr, ki, rscale, azr, azi, dxr, dxi,
-                                       dyr, dyi, dzr, dzi);
-                    for (int n = 0; n <= p; ++n) {
-                        const int base = n * n + n;
-                        for (int m = -n; m <= n; ++m) {
-                            lr[base + m] += dzr[base - m];
-                            li_[base + m] += dzi[base - m];
-                        }
-                    }
-                }
-            }
-        }
-        free(P_buf);
-        free(hr);
-        free(hi);
-        free(cm);
-        free(sm);
-        free(phi_r);
-        free(phi_i);
-        free(axr);
-        free(axi);
-        free(ayr);
-        free(ayi);
-        free(azr);
-        free(azi);
-        free(dxr);
-        free(dxi);
-        free(dyr);
-        free(dyi);
-        free(dzr);
-        free(dzi);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* -------------------------------------------------------------------------
- * E. Low-Frequency Point-and-Shoot Coaxial M2M & L2L (Real Wigner d-matrices)
- * ------------------------------------------------------------------------- */
-
-/* Apply block-diagonal real Wigner d-matrix D[n] (size (2n+1)x(2n+1)) or D[n]^T
- * packed sequentially in d_flat with offsets d_off[n]. */
-static void _apply_real_wigner(int p, const double *d_flat, const int32_t *d_off,
-                               int transpose, const double *in_r,
-                               const double *in_i, double *out_r, double *out_i) {
-    for (int n = 0; n <= p; ++n) {
-        const int sz = 2 * n + 1;
-        const int base = n * n;
-        const double *Dn = d_flat + d_off[n];
-        const double *xr = in_r + base;
-        const double *xi = in_i + base;
-        double *yr = out_r + base;
-        double *yi = out_i + base;
-        if (!transpose) {
-            for (int i = 0; i < sz; ++i) {
-                const double *row = Dn + i * sz;
-                double sr = 0.0, si = 0.0;
-                for (int j = 0; j < sz; ++j) {
-                    const double v = row[j];
-                    sr += v * xr[j];
-                    si += v * xi[j];
-                }
-                yr[i] = sr;
-                yi[i] = si;
-            }
-        } else {
-            for (int i = 0; i < sz; ++i) {
-                yr[i] = 0.0;
-                yi[i] = 0.0;
-            }
-            for (int j = 0; j < sz; ++j) {
-                const double *row = Dn + j * sz;
-                const double xrj = xr[j], xij = xi[j];
-                for (int i = 0; i < sz; ++i) {
-                    const double v = row[i];
-                    yr[i] += v * xrj;
-                    yi[i] += v * xij;
-                }
-            }
-        }
-    }
-}
-
-/* Apply block-diagonal complex unitary rotation D_conj (conj(D) or D^T) */
-static void _apply_complex_wigner(int p, const double *dr_flat,
-                                  const double *di_flat, const int32_t *d_off,
-                                  int adjoint, const double *in_r,
-                                  const double *in_i, double *out_r,
-                                  double *out_i) {
-    for (int n = 0; n <= p; ++n) {
-        const int sz = 2 * n + 1;
-        const int base = n * n;
-        const double *Dr = dr_flat + d_off[n];
-        const double *Di = di_flat + d_off[n];
-        const double *xr = in_r + base;
-        const double *xi = in_i + base;
-        double *yr = out_r + base;
-        double *yi = out_i + base;
-        if (!adjoint) {
-            /* y = D * x */
-            for (int i = 0; i < sz; ++i) {
-                const double *rr = Dr + i * sz;
-                const double *ri = Di + i * sz;
-                double sr = 0.0, si = 0.0;
-                for (int j = 0; j < sz; ++j) {
-                    sr += rr[j] * xr[j] - ri[j] * xi[j];
-                    si += rr[j] * xi[j] + ri[j] * xr[j];
-                }
-                yr[i] = sr;
-                yi[i] = si;
-            }
-        } else {
-            /* y = D^H * x */
-            for (int i = 0; i < sz; ++i) {
-                yr[i] = 0.0;
-                yi[i] = 0.0;
-            }
-            for (int j = 0; j < sz; ++j) {
-                const double *rr = Dr + j * sz;
-                const double *ri = Di + j * sz;
-                const double xrj = xr[j], xij = xi[j];
-                for (int i = 0; i < sz; ++i) {
-                    /* conj(D_{j,i}) * x_j = (rr - i ri)(xr + i xi) */
-                    yr[i] += rr[i] * xrj + ri[i] * xij;
-                    yi[i] += rr[i] * xij - ri[i] * xrj;
-                }
-            }
-        }
-    }
-}
-
-/* Azimuthal twist: out(n, m) = in(n, m) * exp(i * sign * m * phi_q) */
-static void _apply_z_twist(int p, int sign, const double *c_phi,
-                           const double *s_phi, const double *in_r,
-                           const double *in_i, double *out_r, double *out_i) {
-    for (int n = 0; n <= p; ++n) {
-        const int base = n * n + n;
-        out_r[base] = in_r[base];
-        out_i[base] = in_i[base];
-        for (int m = 1; m <= n; ++m) {
-            const double cm = c_phi[m];
-            const double sm = (sign > 0) ? s_phi[m] : -s_phi[m];
-            /* +m */
-            double xr = in_r[base + m], xi = in_i[base + m];
-            out_r[base + m] = xr * cm - xi * sm;
-            out_i[base + m] = xr * sm + xi * cm;
-            /* -m: angle is -m * sign * phi */
-            xr = in_r[base - m];
-            xi = in_i[base - m];
-            out_r[base - m] = xr * cm + xi * sm;
-            out_i[base - m] = xi * cm - xr * sm;
-        }
-    }
-}
-
-/* Generic coaxial point-and-shoot shift for M2M (dir=0) or L2L (dir=1):
- * Loops over parent boxes (M2M) or child boxes (L2L) in parallel! */
-int eval_m2m_low_3d_c(
-    int32_t n_parents,
-    const int32_t *parent_children_loc, /* (n_parents, 8), -1 if absent */
-    int p_p, int p_c, int phi_stride, const double *d_pos_flat,
-    const double *d_neg_flat, const int32_t *d_off, const double *c_phi_tab,
-    const double *s_phi_tab, /* (4, phi_stride) */
-    const double *coax_r,
-    const double *coax_i, /* ((min(p_p,p_c)+1), (p_p+1), (p_c+1)) */
-    const double *mc_r, const double *mc_i, double *mp_r, double *mp_i,
-    int num_threads) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes_p = (p_p + 1) * (p_p + 1);
-    const int nmodes_c = (p_c + 1) * (p_c + 1);
-    const int p_min = (p_p < p_c) ? p_p : p_c;
-    const int stride_m = (p_p + 1) * (p_c + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *t1r = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t1i = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t2r = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t2i = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t3r = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t3i = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t4r = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t4i = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        if (!t1r || !t1i || !t2r || !t2i || !t3r || !t3i || !t4r || !t4i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 4)
-            for (int32_t pi = 0; pi < n_parents; ++pi) {
-                double *pr = mp_r + (size_t)pi * nmodes_p;
-                double *pi_ = mp_i + (size_t)pi * nmodes_p;
-                const int32_t *ch = parent_children_loc + (size_t)pi * 8;
-                for (int oct = 0; oct < 8; ++oct) {
-                    const int32_t cloc = ch[oct];
-                    if (cloc < 0)
-                        continue;
-                    const int q_xy = oct & 3;
-                    const int oz = (oct >> 2) & 1;
-                    const double *cf = c_phi_tab + (size_t)q_xy * phi_stride;
-                    const double *sf = s_phi_tab + (size_t)q_xy * phi_stride;
-                    const double *D_use = oz ? d_pos_flat : d_neg_flat;
-
-                    /* 1. Rotate child to align offset delta along +z: Rz(-phi) then
-                     * Ry(-theta) Remember M transforms by conj(D(R)), and
-                     * conj(D(Rz(-phi))) = exp(+i m phi) */
-                    _apply_z_twist(p_c, +1, cf, sf, mc_r + (size_t)cloc * nmodes_c,
-                                   mc_i + (size_t)cloc * nmodes_c, t1r, t1i);
-                    _apply_real_wigner(p_c, D_use, d_off, 0, t1r, t1i, t2r, t2i);
-
-                    /* 2. Coaxial +z shift: t3(np, m) = sum_{nc=|m|}^{p_c} C[|m|,
-                     * np, nc] * t2(nc, m) */
-                    memset(t3r, 0, (size_t)nmodes_p * sizeof(double));
-                    memset(t3i, 0, (size_t)nmodes_p * sizeof(double));
-                    for (int m = -p_min; m <= p_min; ++m) {
-                        const int am = abs(m);
-                        const double *Cr = coax_r + (size_t)am * stride_m;
-                        const double *Ci = coax_i + (size_t)am * stride_m;
-                        for (int np_ = am; np_ <= p_p; ++np_) {
-                            const double *row_r = Cr + np_ * (p_c + 1);
-                            const double *row_i = Ci + np_ * (p_c + 1);
-                            double sr = 0.0, si = 0.0;
-                            for (int nc = am; nc <= p_c; ++nc) {
-                                const int id_c = _sh_idx(nc, m);
-                                const double xr = t2r[id_c], xi = t2i[id_c];
-                                sr += row_r[nc] * xr - row_i[nc] * xi;
-                                si += row_r[nc] * xi + row_i[nc] * xr;
-                            }
-                            const int id_p = _sh_idx(np_, m);
-                            t3r[id_p] = sr;
-                            t3i[id_p] = si;
-                        }
-                    }
-
-                    /* 3. Rotate back: Ry(+theta) (D^T) then Rz(+phi) (exp(-i m
-                     * phi)) */
-                    _apply_real_wigner(p_p, D_use, d_off, 1, t3r, t3i, t4r, t4i);
-                    _apply_z_twist(p_p, -1, cf, sf, t4r, t4i, t3r, t3i);
-
-                    for (int k = 0; k < nmodes_p; ++k) {
-                        pr[k] += t3r[k];
-                        pi_[k] += t3i[k];
-                    }
-                }
-            }
-        }
-        free(t1r);
-        free(t1i);
-        free(t2r);
-        free(t2i);
-        free(t3r);
-        free(t3i);
-        free(t4r);
-        free(t4i);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-int eval_l2l_low_3d_c(
-    int32_t n_children, const int32_t *child_parent_loc, const int32_t *child_oct,
-    int p_p, int p_c, int phi_stride, const double *d_pos_flat,
-    const double *d_neg_flat, const int32_t *d_off, const double *c_phi_tab,
-    const double *s_phi_tab, const double *coax_r,
-    const double *coax_i, /* ((min(p_p,p_c)+1), (p_c+1), (p_p+1)) */
-    const double *lp_r, const double *lp_i, double *lc_r, double *lc_i,
-    int num_threads) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes_p = (p_p + 1) * (p_p + 1);
-    const int nmodes_c = (p_c + 1) * (p_c + 1);
-    const int p_min = (p_p < p_c) ? p_p : p_c;
-    const int stride_m = (p_c + 1) * (p_p + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *t1r = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t1i = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t2r = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t2i = (double *)malloc((size_t)nmodes_p * sizeof(double));
-        double *t3r = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t3i = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t4r = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        double *t4i = (double *)malloc((size_t)nmodes_c * sizeof(double));
-        if (!t1r || !t1i || !t2r || !t2i || !t3r || !t3i || !t4r || !t4i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 4)
-            for (int32_t ci = 0; ci < n_children; ++ci) {
-                const int32_t ploc = child_parent_loc[ci];
-                if (ploc < 0)
-                    continue;
-                const int oct = child_oct[ci];
-                const int q_xy = oct & 3;
-                const int oz = (oct >> 2) & 1;
-                const double *cf = c_phi_tab + (size_t)q_xy * phi_stride;
-                const double *sf = s_phi_tab + (size_t)q_xy * phi_stride;
-                const double *D_use = oz ? d_pos_flat : d_neg_flat;
-
-                _apply_z_twist(p_p, +1, cf, sf, lp_r + (size_t)ploc * nmodes_p,
-                               lp_i + (size_t)ploc * nmodes_p, t1r, t1i);
-                _apply_real_wigner(p_p, D_use, d_off, 0, t1r, t1i, t2r, t2i);
-
-                memset(t3r, 0, (size_t)nmodes_c * sizeof(double));
-                memset(t3i, 0, (size_t)nmodes_c * sizeof(double));
-                for (int m = -p_min; m <= p_min; ++m) {
-                    const int am = abs(m);
-                    const double *Cr = coax_r + (size_t)am * stride_m;
-                    const double *Ci = coax_i + (size_t)am * stride_m;
-                    for (int nc = am; nc <= p_c; ++nc) {
-                        const double *row_r = Cr + nc * (p_p + 1);
-                        const double *row_i = Ci + nc * (p_p + 1);
-                        double sr = 0.0, si = 0.0;
-                        for (int np_ = am; np_ <= p_p; ++np_) {
-                            const int id_p = _sh_idx(np_, m);
-                            const double xr = t2r[id_p], xi = t2i[id_p];
-                            sr += row_r[np_] * xr - row_i[np_] * xi;
-                            si += row_r[np_] * xi + row_i[np_] * xr;
-                        }
-                        const int id_c = _sh_idx(nc, m);
-                        t3r[id_c] = sr;
-                        t3i[id_c] = si;
-                    }
-                }
-
-                _apply_real_wigner(p_c, D_use, d_off, 1, t3r, t3i, t4r, t4i);
-                _apply_z_twist(p_c, -1, cf, sf, t4r, t4i, t3r, t3i);
-
-                double *cr_out = lc_r + (size_t)ci * nmodes_c;
-                double *ci_out = lc_i + (size_t)ci * nmodes_c;
-                for (int k = 0; k < nmodes_c; ++k) {
-                    cr_out[k] += t3r[k];
-                    ci_out[k] += t3i[k];
-                }
-            }
-        }
-        free(t1r);
-        free(t1i);
-        free(t2r);
-        free(t2i);
-        free(t3r);
-        free(t3i);
-        free(t4r);
-        free(t4i);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* -------------------------------------------------------------------------
- * F. Low-Frequency Streaming 6-Cone Plane-Wave Diagonal M2L (One Axis Pair)
- *    Processes (+axis, -axis) simultaneously using even/odd parity in n - |m|
- * ------------------------------------------------------------------------- */
-
-static inline void _acc_cmul_add(int n, double *restrict acc_r,
-                                 double *restrict acc_i, const double *restrict tr,
-                                 const double *restrict ti,
-                                 const double *restrict wr,
-                                 const double *restrict wi) {
-    for (int d = 0; d < n; ++d) {
-        acc_r[d] += tr[d] * wr[d] - ti[d] * wi[d];
-        acc_i[d] += tr[d] * wi[d] + ti[d] * wr[d];
-    }
-}
-
-int eval_m2l_pw_axis_3d_c(
-    int32_t n_boxes, int p, int use_rot, const double *rot_r, const double *rot_i,
-    const int32_t *rot_off, int n_rad, int n_dir,
-    const int32_t *ring_off,                      /* (n_rad + 1) */
-    const int32_t *ring_M,                        /* (n_rad) */
-    const double *cos_phi, const double *sin_phi, /* (n_dir) */
-    const double *qm2e_r,
-    const double *qm2e_i, /* ((p+1) * n_rad * (p+1)): [m, j, n] */
-    const double *qe2l_r,
-    const double *qe2l_i, /* ((p+1) * n_rad * (p+1)): [m, j, n] */
-    const double *t_uv_r,
-    const double *t_uv_i, /* (49 * n_dir): [(du+3)*7 + (dv+3), d] */
-    const double *t_w_r, const double *t_w_i, /* (2 * n_dir): [dw-2, d] */
-    /* +axis CSR per target box */
-    const int32_t *pos_ptr, const int32_t *pos_src, const int32_t *pos_uv,
-    const int32_t *pos_dw,
-    /* -axis CSR per target box */
-    const int32_t *neg_ptr, const int32_t *neg_src, const int32_t *neg_uv,
-    const int32_t *neg_dw, const double *m_r, const double *m_i, double *l_r,
-    double *l_i, int num_threads) {
-    if (n_boxes <= 0 || n_dir <= 0)
-        return 0;
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes = (p + 1) * (p + 1);
-    const size_t total_pw = (size_t)n_boxes * (size_t)n_dir;
-
-    /* Allocate ONLY W_pos and W_neg (source plane waves for this single axis pair).
-     * Target V_pos and V_neg are accumulated directly on thread-local stack/heap
-     * buffers and immediately converted via E2L -> ZERO global V allocation (2x
-     * less memory)! */
-    double *wp_r = (double *)malloc(total_pw * sizeof(double));
-    double *wp_i = (double *)malloc(total_pw * sizeof(double));
-    double *wn_r = (double *)malloc(total_pw * sizeof(double));
-    double *wn_i = (double *)malloc(total_pw * sizeof(double));
-    if (!wp_r || !wp_i || !wn_r || !wn_i) {
-        free(wp_r);
-        free(wp_i);
-        free(wn_r);
-        free(wn_i);
-        return -1;
-    }
-
-    int max_M = 1;
-    for (int j = 0; j < n_rad; ++j)
-        if (ring_M[j] > max_M)
-            max_M = ring_M[j];
-
-    /* Precompute contiguous per-ring cosine/sine DFT matrices for k = 1..k_lim
-     * where k_lim = min(p, M/2) -> enables AVX2 auto-vectorization and 2x-4x less
-     * DFT work! */
-    size_t dft_size = 0;
-    int32_t *dft_off = (int32_t *)malloc((size_t)(n_rad + 1) * sizeof(int32_t));
-    int32_t *dft_klim = (int32_t *)malloc((size_t)n_rad * sizeof(int32_t));
-    if (!dft_off || !dft_klim) {
-        free(dft_off);
-        free(dft_klim);
-        free(wp_r);
-        free(wp_i);
-        free(wn_r);
-        free(wn_i);
-        return -1;
-    }
-    for (int j = 0; j < n_rad; ++j) {
-        dft_off[j] = (int32_t)dft_size;
-        const int M = ring_M[j];
-        int kl = M / 2;
-        if (kl > p)
-            kl = p;
-        dft_klim[j] = kl;
-        dft_size += (size_t)(kl + 1) * (size_t)M;
-    }
-    dft_off[n_rad] = (int32_t)dft_size;
-    double *dft_c =
-        (double *)malloc((dft_size > 0 ? dft_size : 1) * sizeof(double));
-    double *dft_s =
-        (double *)malloc((dft_size > 0 ? dft_size : 1) * sizeof(double));
-    if (!dft_c || !dft_s) {
-        free(dft_c);
-        free(dft_s);
-        free(dft_off);
-        free(dft_klim);
-        free(wp_r);
-        free(wp_i);
-        free(wn_r);
-        free(wn_i);
-        return -1;
-    }
-    for (int j = 0; j < n_rad; ++j) {
-        const int M = ring_M[j];
-        const int kl = dft_klim[j];
-        const int d0 = ring_off[j];
-        const double *cp = cos_phi + d0;
-        const double *sp = sin_phi + d0;
-        double *cr_j = dft_c + dft_off[j];
-        double *sr_j = dft_s + dft_off[j];
-        for (int k = 0; k <= kl; ++k) {
-            double *cr_k = cr_j + (size_t)k * M;
-            double *sr_k = sr_j + (size_t)k * M;
-            int idx_a = 0;
-            for (int q = 0; q < M; ++q) {
-                cr_k[q] = cp[idx_a];
-                sr_k[q] = sp[idx_a];
-                idx_a += k;
-                if (idx_a >= M)
-                    idx_a -= M;
-            }
-        }
-    }
-
-    int alloc_err = 0;
-
-/* Stage 1: M2E for all source boxes (both +axis and -axis simultaneously!) */
-#pragma omp parallel num_threads(nt)
-    {
-        double *mrot_r =
-            use_rot ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *mrot_i =
-            use_rot ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *fp_r = (double *)malloc((size_t)max_M * sizeof(double));
-        double *fp_i = (double *)malloc((size_t)max_M * sizeof(double));
-        double *fn_r = (double *)malloc((size_t)max_M * sizeof(double));
-        double *fn_i = (double *)malloc((size_t)max_M * sizeof(double));
-        double *wp_hat_r = (double *)malloc((size_t)(2 * p + 1) * sizeof(double));
-        double *wp_hat_i = (double *)malloc((size_t)(2 * p + 1) * sizeof(double));
-        double *wn_hat_r = (double *)malloc((size_t)(2 * p + 1) * sizeof(double));
-        double *wn_hat_i = (double *)malloc((size_t)(2 * p + 1) * sizeof(double));
-
-        if ((use_rot && (!mrot_r || !mrot_i)) || !fp_r || !fp_i || !fn_r || !fn_i ||
-            !wp_hat_r || !wp_hat_i || !wn_hat_r || !wn_hat_i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(static)
-            for (int32_t b = 0; b < n_boxes; ++b) {
-                const double *mb_r = m_r + (size_t)b * nmodes;
-                const double *mb_i = m_i + (size_t)b * nmodes;
-                if (use_rot) {
-                    _apply_complex_wigner(p, rot_r, rot_i, rot_off, 0, mb_r, mb_i,
-                                          mrot_r, mrot_i);
-                    mb_r = mrot_r;
-                    mb_i = mrot_i;
-                }
-                double *out_pr = wp_r + (size_t)b * n_dir;
-                double *out_pi = wp_i + (size_t)b * n_dir;
-                double *out_nr = wn_r + (size_t)b * n_dir;
-                double *out_ni = wn_i + (size_t)b * n_dir;
-
-                for (int j = 0; j < n_rad; ++j) {
-                    const int M = ring_M[j];
-                    const int d0 = ring_off[j];
-                    const int kl = dft_klim[j];
-                    const double *cr_j = dft_c + dft_off[j];
-                    const double *sr_j = dft_s + dft_off[j];
-
-                    for (int m = -p; m <= p; ++m) {
-                        const int am = abs(m);
-                        const double *Qr =
-                            qm2e_r + ((size_t)am * n_rad + j) * (p + 1);
-                        const double *Qi =
-                            qm2e_i + ((size_t)am * n_rad + j) * (p + 1);
-                        double ev_r = 0.0, ev_i = 0.0, od_r = 0.0, od_i = 0.0;
-                        for (int n = am; n <= p; n += 2) {
-                            const int id = _sh_idx(n, m);
-                            ev_r += Qr[n] * mb_r[id] - Qi[n] * mb_i[id];
-                            ev_i += Qr[n] * mb_i[id] + Qi[n] * mb_r[id];
-                        }
-                        for (int n = am + 1; n <= p; n += 2) {
-                            const int id = _sh_idx(n, m);
-                            od_r += Qr[n] * mb_r[id] - Qi[n] * mb_i[id];
-                            od_i += Qr[n] * mb_i[id] + Qi[n] * mb_r[id];
-                        }
-                        wp_hat_r[m + p] = ev_r + od_r;
-                        wp_hat_i[m + p] = ev_i + od_i;
-                        wn_hat_r[m + p] = ev_r - od_r;
-                        wn_hat_i[m + p] = ev_i - od_i;
-                    }
-
-                    /* Fold modes m in [-p, p] into k in [0, M-1] */
-                    memset(fp_r, 0, (size_t)M * sizeof(double));
-                    memset(fp_i, 0, (size_t)M * sizeof(double));
-                    memset(fn_r, 0, (size_t)M * sizeof(double));
-                    memset(fn_i, 0, (size_t)M * sizeof(double));
-                    for (int m = -p; m <= p; ++m) {
-                        int k = m % M;
-                        if (k < 0)
-                            k += M;
-                        fp_r[k] += wp_hat_r[m + p];
-                        fp_i[k] += wp_hat_i[m + p];
-                        fn_r[k] += wn_hat_r[m + p];
-                        fn_i[k] += wn_hat_i[m + p];
-                    }
-
-                    /* Vectorized +/-k paired synthesis over q = 0..M-1 */
-                    double *restrict opr = out_pr + d0;
-                    double *restrict opi = out_pi + d0;
-                    double *restrict onr = out_nr + d0;
-                    double *restrict oni = out_ni + d0;
-                    const double f0pr = fp_r[0], f0pi = fp_i[0];
-                    const double f0nr = fn_r[0], f0ni = fn_i[0];
-                    for (int q = 0; q < M; ++q) {
-                        opr[q] = f0pr;
-                        opi[q] = f0pi;
-                        onr[q] = f0nr;
-                        oni[q] = f0ni;
-                    }
-                    const int k_pair_end = (kl < (M - 1) / 2) ? kl : ((M - 1) / 2);
-                    for (int k = 1; k <= k_pair_end; ++k) {
-                        const int km = M - k;
-                        /* f[k]*e^{+i k phi} + f[M-k]*e^{-i k phi}
-                         * = (f[k]+f[M-k])*cos(k phi) + i*(f[k]-f[M-k])*sin(k phi)
-                         */
-                        const double p_sr = fp_r[k] + fp_r[km],
-                                     p_si = fp_i[k] + fp_i[km];
-                        const double p_dr = -(fp_i[k] - fp_i[km]),
-                                     p_di = fp_r[k] - fp_r[km];
-                        const double n_sr = fn_r[k] + fn_r[km],
-                                     n_si = fn_i[k] + fn_i[km];
-                        const double n_dr = -(fn_i[k] - fn_i[km]),
-                                     n_di = fn_r[k] - fn_r[km];
-                        const double *restrict ck = cr_j + (size_t)k * M;
-                        const double *restrict sk = sr_j + (size_t)k * M;
-                        for (int q = 0; q < M; ++q) {
-                            opr[q] += p_sr * ck[q] + p_dr * sk[q];
-                            opi[q] += p_si * ck[q] + p_di * sk[q];
-                            onr[q] += n_sr * ck[q] + n_dr * sk[q];
-                            oni[q] += n_si * ck[q] + n_di * sk[q];
-                        }
-                    }
-                    /* Nyquist mode if M is even and M/2 <= kl */
-                    if ((M & 1) == 0 && (M / 2) <= kl) {
-                        const int kh = M / 2;
-                        const double p_r = fp_r[kh], p_i = fp_i[kh];
-                        const double n_r = fn_r[kh], n_i = fn_i[kh];
-                        const double *restrict ck = cr_j + (size_t)kh * M;
-                        for (int q = 0; q < M; ++q) {
-                            const double c_ = ck[q];
-                            opr[q] += p_r * c_;
-                            opi[q] += p_i * c_;
-                            onr[q] += n_r * c_;
-                            oni[q] += n_i * c_;
-                        }
-                    }
-                }
-            }
-        }
-        free(mrot_r);
-        free(mrot_i);
-        free(fp_r);
-        free(fp_i);
-        free(fn_r);
-        free(fn_i);
-        free(wp_hat_r);
-        free(wp_hat_i);
-        free(wn_hat_r);
-        free(wn_hat_i);
-    }
-
-    if (alloc_err) {
-        free(dft_c);
-        free(dft_s);
-        free(dft_off);
-        free(dft_klim);
-        free(wp_r);
-        free(wp_i);
-        free(wn_r);
-        free(wn_i);
-        return -1;
-    }
-
-    /* Stage 2: Fused E2E + E2L per target box (zero global V memory, zero atomics!)
-     */
-    const double *tw2_r = t_w_r;
-    const double *tw2_i = t_w_i;
-    const double *tw3_r = t_w_r + n_dir;
-    const double *tw3_i = t_w_i + n_dir;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *a2_r = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *a2_i = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *a3_r = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *a3_i = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *vp_r = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *vp_i = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *vn_r = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *vn_i = (double *)malloc((size_t)n_dir * sizeof(double));
-        double *hp_r = (double *)malloc((size_t)max_M * sizeof(double));
-        double *hp_i = (double *)malloc((size_t)max_M * sizeof(double));
-        double *hn_r = (double *)malloc((size_t)max_M * sizeof(double));
-        double *hn_i = (double *)malloc((size_t)max_M * sizeof(double));
-        double *lrot_r = (double *)malloc((size_t)nmodes * sizeof(double));
-        double *lrot_i = (double *)malloc((size_t)nmodes * sizeof(double));
-        double *lout_r =
-            use_rot ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-        double *lout_i =
-            use_rot ? (double *)malloc((size_t)nmodes * sizeof(double)) : NULL;
-
-        if (!a2_r || !a2_i || !a3_r || !a3_i || !vp_r || !vp_i || !vn_r || !vn_i ||
-            !hp_r || !hp_i || !hn_r || !hn_i || !lrot_r || !lrot_i ||
-            (use_rot && (!lout_r || !lout_i))) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 4)
-            for (int32_t t = 0; t < n_boxes; ++t) {
-                const int32_t pp0 = pos_ptr[t], pp1 = pos_ptr[t + 1];
-                const int32_t np0 = neg_ptr[t], np1 = neg_ptr[t + 1];
-                if (pp0 >= pp1 && np0 >= np1)
-                    continue;
-
-                const int has_pos = (pp0 < pp1);
-                const int has_neg = (np0 < np1);
-
-                /* Accumulate +axis */
-                if (has_pos) {
-                    memset(a2_r, 0, (size_t)n_dir * sizeof(double));
-                    memset(a2_i, 0, (size_t)n_dir * sizeof(double));
-                    memset(a3_r, 0, (size_t)n_dir * sizeof(double));
-                    memset(a3_i, 0, (size_t)n_dir * sizeof(double));
-                    int used2 = 0, used3 = 0;
-                    for (int32_t e = pp0; e < pp1; ++e) {
-                        const int32_t s = pos_src[e];
-                        const int32_t uv = pos_uv[e];
-                        const double *wr = wp_r + (size_t)s * n_dir;
-                        const double *wi = wp_i + (size_t)s * n_dir;
-                        const double *tr = t_uv_r + (size_t)uv * n_dir;
-                        const double *ti = t_uv_i + (size_t)uv * n_dir;
-                        if (pos_dw[e] == 2) {
-                            used2 = 1;
-                            _acc_cmul_add(n_dir, a2_r, a2_i, tr, ti, wr, wi);
-                        } else {
-                            used3 = 1;
-                            _acc_cmul_add(n_dir, a3_r, a3_i, tr, ti, wr, wi);
-                        }
-                    }
-                    if (used2 && used3) {
-                        for (int d = 0; d < n_dir; ++d) {
-                            vp_r[d] = (tw2_r[d] * a2_r[d] - tw2_i[d] * a2_i[d]) +
-                                      (tw3_r[d] * a3_r[d] - tw3_i[d] * a3_i[d]);
-                            vp_i[d] = (tw2_r[d] * a2_i[d] + tw2_i[d] * a2_r[d]) +
-                                      (tw3_r[d] * a3_i[d] + tw3_i[d] * a3_r[d]);
-                        }
-                    } else if (used2) {
-                        for (int d = 0; d < n_dir; ++d) {
-                            vp_r[d] = tw2_r[d] * a2_r[d] - tw2_i[d] * a2_i[d];
-                            vp_i[d] = tw2_r[d] * a2_i[d] + tw2_i[d] * a2_r[d];
-                        }
-                    } else {
-                        for (int d = 0; d < n_dir; ++d) {
-                            vp_r[d] = tw3_r[d] * a3_r[d] - tw3_i[d] * a3_i[d];
-                            vp_i[d] = tw3_r[d] * a3_i[d] + tw3_i[d] * a3_r[d];
-                        }
-                    }
-                }
-
-                /* Accumulate -axis */
-                if (has_neg) {
-                    memset(a2_r, 0, (size_t)n_dir * sizeof(double));
-                    memset(a2_i, 0, (size_t)n_dir * sizeof(double));
-                    memset(a3_r, 0, (size_t)n_dir * sizeof(double));
-                    memset(a3_i, 0, (size_t)n_dir * sizeof(double));
-                    int used2 = 0, used3 = 0;
-                    for (int32_t e = np0; e < np1; ++e) {
-                        const int32_t s = neg_src[e];
-                        const int32_t uv = neg_uv[e];
-                        const double *wr = wn_r + (size_t)s * n_dir;
-                        const double *wi = wn_i + (size_t)s * n_dir;
-                        const double *tr = t_uv_r + (size_t)uv * n_dir;
-                        const double *ti = t_uv_i + (size_t)uv * n_dir;
-                        if (neg_dw[e] == 2) {
-                            used2 = 1;
-                            _acc_cmul_add(n_dir, a2_r, a2_i, tr, ti, wr, wi);
-                        } else {
-                            used3 = 1;
-                            _acc_cmul_add(n_dir, a3_r, a3_i, tr, ti, wr, wi);
-                        }
-                    }
-                    if (used2 && used3) {
-                        for (int d = 0; d < n_dir; ++d) {
-                            vn_r[d] = (tw2_r[d] * a2_r[d] - tw2_i[d] * a2_i[d]) +
-                                      (tw3_r[d] * a3_r[d] - tw3_i[d] * a3_i[d]);
-                            vn_i[d] = (tw2_r[d] * a2_i[d] + tw2_i[d] * a2_r[d]) +
-                                      (tw3_r[d] * a3_i[d] + tw3_i[d] * a3_r[d]);
-                        }
-                    } else if (used2) {
-                        for (int d = 0; d < n_dir; ++d) {
-                            vn_r[d] = tw2_r[d] * a2_r[d] - tw2_i[d] * a2_i[d];
-                            vn_i[d] = tw2_r[d] * a2_i[d] + tw2_i[d] * a2_r[d];
-                        }
-                    } else {
-                        for (int d = 0; d < n_dir; ++d) {
-                            vn_r[d] = tw3_r[d] * a3_r[d] - tw3_i[d] * a3_i[d];
-                            vn_i[d] = tw3_r[d] * a3_i[d] + tw3_i[d] * a3_r[d];
-                        }
-                    }
-                }
-
-                /* E2L: project V_pos and V_neg directly into lrot */
-                memset(lrot_r, 0, (size_t)nmodes * sizeof(double));
-                memset(lrot_i, 0, (size_t)nmodes * sizeof(double));
-
-                for (int j = 0; j < n_rad; ++j) {
-                    const int M = ring_M[j];
-                    const int d0 = ring_off[j];
-                    const int kl = dft_klim[j];
-                    const double *cr_j = dft_c + dft_off[j];
-                    const double *sr_j = dft_s + dft_off[j];
-                    const double *restrict vpr = vp_r + d0;
-                    const double *restrict vpi = vp_i + d0;
-                    const double *restrict vnr = vn_r + d0;
-                    const double *restrict vni = vn_i + d0;
-
-                    /* Vectorized +/-k paired forward azimuthal DFT only for k in
-                     * [0..kl] & [M-kl..M-1] */
-                    {
-                        double p0r = 0.0, p0i = 0.0, n0r = 0.0, n0i = 0.0;
-                        if (has_pos) {
-                            for (int q = 0; q < M; ++q) {
-                                p0r += vpr[q];
-                                p0i += vpi[q];
-                            }
-                        }
-                        if (has_neg) {
-                            for (int q = 0; q < M; ++q) {
-                                n0r += vnr[q];
-                                n0i += vni[q];
-                            }
-                        }
-                        hp_r[0] = p0r;
-                        hp_i[0] = p0i;
-                        hn_r[0] = n0r;
-                        hn_i[0] = n0i;
-                    }
-                    const int k_pair_end = (kl < (M - 1) / 2) ? kl : ((M - 1) / 2);
-                    for (int k = 1; k <= k_pair_end; ++k) {
-                        const int km = M - k;
-                        const double *restrict ck = cr_j + (size_t)k * M;
-                        const double *restrict sk = sr_j + (size_t)k * M;
-                        double pcr = 0.0, pci = 0.0, psr = 0.0, psi = 0.0;
-                        double ncr = 0.0, nci = 0.0, nsr = 0.0, nsi = 0.0;
-                        if (has_pos) {
-                            for (int q = 0; q < M; ++q) {
-                                pcr += vpr[q] * ck[q];
-                                pci += vpi[q] * ck[q];
-                                psr += vpr[q] * sk[q];
-                                psi += vpi[q] * sk[q];
-                            }
-                        }
-                        if (has_neg) {
-                            for (int q = 0; q < M; ++q) {
-                                ncr += vnr[q] * ck[q];
-                                nci += vni[q] * ck[q];
-                                nsr += vnr[q] * sk[q];
-                                nsi += vni[q] * sk[q];
-                            }
-                        }
-                        /* +k: sum V*(c - i s) = (cr + si) + i*(ci - sr)
-                         * -k: sum V*(c + i s) = (cr - si) + i*(ci + sr) */
-                        hp_r[k] = pcr + psi;
-                        hp_i[k] = pci - psr;
-                        hp_r[km] = pcr - psi;
-                        hp_i[km] = pci + psr;
-                        hn_r[k] = ncr + nsi;
-                        hn_i[k] = nci - nsr;
-                        hn_r[km] = ncr - nsi;
-                        hn_i[km] = nci + nsr;
-                    }
-                    if ((M & 1) == 0 && (M / 2) <= kl) {
-                        const int kh = M / 2;
-                        const double *restrict ck = cr_j + (size_t)kh * M;
-                        double pcr = 0.0, pci = 0.0, ncr = 0.0, nci = 0.0;
-                        if (has_pos) {
-                            for (int q = 0; q < M; ++q) {
-                                pcr += vpr[q] * ck[q];
-                                pci += vpi[q] * ck[q];
-                            }
-                        }
-                        if (has_neg) {
-                            for (int q = 0; q < M; ++q) {
-                                ncr += vnr[q] * ck[q];
-                                nci += vni[q] * ck[q];
-                            }
-                        }
-                        hp_r[kh] = pcr;
-                        hp_i[kh] = pci;
-                        hn_r[kh] = ncr;
-                        hn_i[kh] = nci;
-                    }
-
-                    for (int m = -p; m <= p; ++m) {
-                        const int am = abs(m);
-                        int k = m % M;
-                        if (k < 0)
-                            k += M;
-                        const double ev_r = hp_r[k] + hn_r[k];
-                        const double ev_i = hp_i[k] + hn_i[k];
-                        const double od_r = hp_r[k] - hn_r[k];
-                        const double od_i = hp_i[k] - hn_i[k];
-                        const double *Qr =
-                            qe2l_r + ((size_t)am * n_rad + j) * (p + 1);
-                        const double *Qi =
-                            qe2l_i + ((size_t)am * n_rad + j) * (p + 1);
-                        for (int n = am; n <= p; n += 2) {
-                            const int id = _sh_idx(n, m);
-                            lrot_r[id] += Qr[n] * ev_r - Qi[n] * ev_i;
-                            lrot_i[id] += Qr[n] * ev_i + Qi[n] * ev_r;
-                        }
-                        for (int n = am + 1; n <= p; n += 2) {
-                            const int id = _sh_idx(n, m);
-                            lrot_r[id] += Qr[n] * od_r - Qi[n] * od_i;
-                            lrot_i[id] += Qr[n] * od_i + Qi[n] * od_r;
-                        }
-                    }
-                }
-
-                double *lt_r = l_r + (size_t)t * nmodes;
-                double *lt_i = l_i + (size_t)t * nmodes;
-                if (use_rot) {
-                    _apply_complex_wigner(p, rot_r, rot_i, rot_off, 1, lrot_r,
-                                          lrot_i, lout_r, lout_i);
-                    for (int k = 0; k < nmodes; ++k) {
-                        lt_r[k] += lout_r[k];
-                        lt_i[k] += lout_i[k];
-                    }
-                } else {
-                    for (int k = 0; k < nmodes; ++k) {
-                        lt_r[k] += lrot_r[k];
-                        lt_i[k] += lrot_i[k];
-                    }
-                }
-            }
-        }
-        free(a2_r);
-        free(a2_i);
-        free(a3_r);
-        free(a3_i);
-        free(vp_r);
-        free(vp_i);
-        free(vn_r);
-        free(vn_i);
-        free(hp_r);
-        free(hp_i);
-        free(hn_r);
-        free(hn_i);
-        free(lrot_r);
-        free(lrot_i);
-        free(lout_r);
-        free(lout_i);
-    }
-
-    free(dft_c);
-    free(dft_s);
-    free(dft_off);
-    free(dft_klim);
-    free(wp_r);
-    free(wp_i);
-    free(wn_r);
-    free(wn_i);
-    return alloc_err ? -1 : 0;
-}
-
-/* -------------------------------------------------------------------------
- * G. High-Frequency Rokhlin 3D Spherical Signatures
- *    - Zero-table L1-resident Clenshaw T_L diagonal M2L
- *    - Exact Stockham azimuthal FFT + Equatorial-Symmetric Legendre M2M / L2L
- *    - Exact Low-to-High & High-to-Low Crossover Bridge
- *    - High-Freq P2M, L2P, List 3, and List 4
- * ------------------------------------------------------------------------- */
-
-int eval_m2l_rokhlin_3d_c(int32_t n_active_cousins, const int32_t *cousin_rad,
-                          const double *cousin_dx, const double *cousin_dy,
-                          const double *cousin_dz, const int32_t *cousin_ptr,
-                          const int32_t *pair_src, const int32_t *pair_tgt, int L,
-                          int n_dir, const double *sx, const double *sy,
-                          const double *sz, const double *c_rev_r,
-                          const double *c_rev_i, /* (15, L+1) reversed ell = L..0 */
-                          const double *a_rev,
-                          const double *b_rev, /* (L+1) Clenshaw coeffs */
-                          const double *f_r, const double *f_i, double *g_r,
-                          double *g_i, int num_threads) {
-    if (n_active_cousins <= 0 || n_dir <= 0)
-        return 0;
-    const int nt = _resolve_threads(num_threads);
-    const int n_ell = L + 1;
-    int alloc_err = 0;
-
-/* Partition directions [0..n_dir) across OpenMP threads ->
- * ZERO atomics, ZERO barriers between cousins, 100% L1-resident T_L! */
-#pragma omp parallel num_threads(nt)
-    {
-        int tid = 0, nthr = 1;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-        nthr = omp_get_num_threads();
-#endif
-        const int d0 = (int)(((int64_t)n_dir * tid) / nthr);
-        const int d1 = (int)(((int64_t)n_dir * (tid + 1)) / nthr);
-        const int dlen = d1 - d0;
-
-        if (dlen > 0) {
-            /* Tile direction slice in blocks of 64 to keep T_L strictly in L1 cache
-             */
-            double tr_blk[64], ti_blk[64];
-            for (int blk0 = d0; blk0 < d1; blk0 += 64) {
-                const int blen = (blk0 + 64 <= d1) ? 64 : (d1 - blk0);
-                for (int32_t c = 0; c < n_active_cousins; ++c) {
-                    const int32_t p0 = cousin_ptr[c];
-                    const int32_t p1 = cousin_ptr[c + 1];
-                    if (p0 >= p1)
-                        continue;
-
-                    const int rad = cousin_rad[c];
-                    const double cdx = cousin_dx[c];
-                    const double cdy = cousin_dy[c];
-                    const double cdz = cousin_dz[c];
-                    const double *cr = c_rev_r + (size_t)rad * n_ell;
-                    const double *ci = c_rev_i + (size_t)rad * n_ell;
-
-                    /* Clenshaw synthesis of T_L(s . d_hat) for this 64-lane block
-                     */
-                    for (int k = 0; k < blen; ++k) {
-                        const int d = blk0 + k;
-                        const double mu = sx[d] * cdx + sy[d] * cdy + sz[d] * cdz;
-                        double b1r = 0.0, b1i = 0.0, b2r = 0.0, b2i = 0.0;
-                        for (int idx = 0; idx < n_ell; ++idx) {
-                            const double am = a_rev[idx] * mu;
-                            const double bv = b_rev[idx];
-                            const double b0r = cr[idx] + am * b1r - bv * b2r;
-                            const double b0i = ci[idx] + am * b1i - bv * b2i;
-                            b2r = b1r;
-                            b2i = b1i;
-                            b1r = b0r;
-                            b1i = b0i;
-                        }
-                        tr_blk[k] = b1r;
-                        ti_blk[k] = b1i;
-                    }
-
-                    /* Stream all box pairs sharing this cousin */
-                    for (int32_t e = p0; e < p1; ++e) {
-                        const double *fsr =
-                            f_r + (size_t)pair_src[e] * n_dir + blk0;
-                        const double *fsi =
-                            f_i + (size_t)pair_src[e] * n_dir + blk0;
-                        double *gtr = g_r + (size_t)pair_tgt[e] * n_dir + blk0;
-                        double *gti = g_i + (size_t)pair_tgt[e] * n_dir + blk0;
-                        for (int k = 0; k < blen; ++k) {
-                            const double fr = fsr[k], fi = fsi[k];
-                            const double tr = tr_blk[k], ti = ti_blk[k];
-                            gtr[k] += tr * fr - ti * fi;
-                            gti[k] += tr * fi + ti * fr;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* High-frequency M2M: child signature (n_th_c, n_ph_c) -> parent signature (n_th_p,
- * n_ph_p) Uses exact 5-smooth Stockham azimuthal FFT + equatorial-symmetric
- * Legendre polar interp
- * + 8-child phase shift exp(-i k s_hat . delta_c). */
-int eval_m2m_high_3d_c(int32_t n_parents, const int32_t *parent_children_loc,
-                       int L_c, int n_th_c, int n_ph_c, int n_th_p, int n_ph_p,
-                       const double *i_even,
-                       const double *i_odd, /* (L_c+1, half_p, half_c) */
-                       const double *sh_r,
-                       const double *sh_i, /* (8, n_dir_p): exp(-i k s . delta) */
-                       const double *fc_r, const double *fc_i, double *fp_r,
-                       double *fp_i, int num_threads) {
-    const int nt = _resolve_threads(num_threads);
-    const int half_c = n_th_c / 2;
-    const int half_p = n_th_p / 2;
-    const int n_dir_c = n_th_c * n_ph_c;
-    const int n_dir_p = n_th_p * n_ph_p;
-    const int stride_m = half_p * half_c;
-    const double inv_nph_c = 1.0 / (double)n_ph_c;
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *spec_c_r =
-            (double *)malloc((size_t)n_th_c * n_ph_c * sizeof(double));
-        double *spec_c_i =
-            (double *)malloc((size_t)n_th_c * n_ph_c * sizeof(double));
-        double *spec_p_r =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *spec_p_i =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *row_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *row_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *ev_r = (double *)malloc((size_t)half_c * sizeof(double));
-        double *ev_i = (double *)malloc((size_t)half_c * sizeof(double));
-        double *od_r = (double *)malloc((size_t)half_c * sizeof(double));
-        double *od_i = (double *)malloc((size_t)half_c * sizeof(double));
-
-        if (!spec_c_r || !spec_c_i || !spec_p_r || !spec_p_i || !row_r || !row_i ||
-            !tmp_r || !tmp_i || !ev_r || !ev_i || !od_r || !od_i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t pi = 0; pi < n_parents; ++pi) {
-                double *out_pr = fp_r + (size_t)pi * n_dir_p;
-                double *out_pi = fp_i + (size_t)pi * n_dir_p;
-                const int32_t *ch = parent_children_loc + (size_t)pi * 8;
-
-                for (int oct = 0; oct < 8; ++oct) {
-                    const int32_t cloc = ch[oct];
-                    if (cloc < 0)
-                        continue;
-                    const double *src_r = fc_r + (size_t)cloc * n_dir_c;
-                    const double *src_i = fc_i + (size_t)cloc * n_dir_c;
-
-                    /* 1. Forward azimuthal FFT per child theta row */
-                    for (int it = 0; it < n_th_c; ++it) {
-                        _fft_235_stockham(n_ph_c, src_r + it * n_ph_c,
-                                          src_i + it * n_ph_c,
-                                          spec_c_r + it * n_ph_c,
-                                          spec_c_i + it * n_ph_c, tmp_r, tmp_i, -1);
-                    }
-
-                    /* 2. Exact Legendre polar interpolation per azimuthal mode m in
-                     * [-L_c, L_c] */
-                    memset(spec_p_r, 0, (size_t)n_th_p * n_ph_p * sizeof(double));
-                    memset(spec_p_i, 0, (size_t)n_th_p * n_ph_p * sizeof(double));
-                    for (int m = -L_c; m <= L_c; ++m) {
-                        const int am = abs(m);
-                        const int bc = (m >= 0) ? m : (n_ph_c + m);
-                        const int bp = (m >= 0) ? m : (n_ph_p + m);
-                        for (int j = 0; j < half_c; ++j) {
-                            const double ar = spec_c_r[j * n_ph_c + bc] * inv_nph_c;
-                            const double ai = spec_c_i[j * n_ph_c + bc] * inv_nph_c;
-                            const double br =
-                                spec_c_r[(n_th_c - 1 - j) * n_ph_c + bc] *
-                                inv_nph_c;
-                            const double bi =
-                                spec_c_i[(n_th_c - 1 - j) * n_ph_c + bc] *
-                                inv_nph_c;
-                            ev_r[j] = 0.5 * (ar + br);
-                            ev_i[j] = 0.5 * (ai + bi);
-                            od_r[j] = 0.5 * (ar - br);
-                            od_i[j] = 0.5 * (ai - bi);
-                        }
-                        const double *Ie = i_even + (size_t)am * stride_m;
-                        const double *Io = i_odd + (size_t)am * stride_m;
-                        for (int i = 0; i < half_p; ++i) {
-                            const double *re = Ie + i * half_c;
-                            const double *ro = Io + i * half_c;
-                            double yer = 0.0, yei = 0.0, yor = 0.0, yoi = 0.0;
-                            for (int j = 0; j < half_c; ++j) {
-                                yer += re[j] * ev_r[j];
-                                yei += re[j] * ev_i[j];
-                                yor += ro[j] * od_r[j];
-                                yoi += ro[j] * od_i[j];
-                            }
-                            spec_p_r[i * n_ph_p + bp] = yer + yor;
-                            spec_p_i[i * n_ph_p + bp] = yei + yoi;
-                            spec_p_r[(n_th_p - 1 - i) * n_ph_p + bp] = yer - yor;
-                            spec_p_i[(n_th_p - 1 - i) * n_ph_p + bp] = yei - yoi;
-                        }
-                    }
-
-                    /* 3. Unnormalized inverse azimuthal FFT + octant phase shift &
-                     * accumulate */
-                    const double *shr = sh_r + (size_t)oct * n_dir_p;
-                    const double *shi = sh_i + (size_t)oct * n_dir_p;
-                    for (int it = 0; it < n_th_p; ++it) {
-                        _fft_235_stockham(n_ph_p, spec_p_r + it * n_ph_p,
-                                          spec_p_i + it * n_ph_p, row_r, row_i,
-                                          tmp_r, tmp_i, +1);
-                        const int base = it * n_ph_p;
-                        for (int q = 0; q < n_ph_p; ++q) {
-                            const double xr = row_r[q], xi = row_i[q];
-                            const double sr = shr[base + q], si = shi[base + q];
-                            out_pr[base + q] += xr * sr - xi * si;
-                            out_pi[base + q] += xr * si + xi * sr;
-                        }
-                    }
-                }
-            }
-        }
-        free(spec_c_r);
-        free(spec_c_i);
-        free(spec_p_r);
-        free(spec_p_i);
-        free(row_r);
-        free(row_i);
-        free(tmp_r);
-        free(tmp_i);
-        free(ev_r);
-        free(ev_i);
-        free(od_r);
-        free(od_i);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* High-frequency L2L (exact algebraic adjoint of M2M):
- * parent signature G_p -> child signature G_c.
- * Note: an_even/an_odd are (L_c+1, half_c, half_p) = (I_even/w_c)^T, (I_odd/w_c)^T
- * scaled by w_th_p / n_ph_p so no extra weights needed inside inner loop! */
-int eval_l2l_high_3d_c(int32_t n_children, const int32_t *child_parent_loc,
-                       const int32_t *child_oct, int L_c, int n_th_c, int n_ph_c,
-                       int n_th_p, int n_ph_p, const double *an_even,
-                       const double *an_odd, /* (L_c+1, half_c, half_p) */
-                       const double *sh_r,
-                       const double *sh_i, /* (8, n_dir_p): exp(+i k s . delta) */
-                       const double *gp_r, const double *gp_i, double *gc_r,
-                       double *gc_i, int num_threads) {
-    const int nt = _resolve_threads(num_threads);
-    const int half_c = n_th_c / 2;
-    const int half_p = n_th_p / 2;
-    const int n_dir_c = n_th_c * n_ph_c;
-    const int n_dir_p = n_th_p * n_ph_p;
-    const int stride_m = half_c * half_p;
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *spec_p_r =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *spec_p_i =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *spec_c_r =
-            (double *)malloc((size_t)n_th_c * n_ph_c * sizeof(double));
-        double *spec_c_i =
-            (double *)malloc((size_t)n_th_c * n_ph_c * sizeof(double));
-        double *row_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *row_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *ev_r = (double *)malloc((size_t)half_p * sizeof(double));
-        double *ev_i = (double *)malloc((size_t)half_p * sizeof(double));
-        double *od_r = (double *)malloc((size_t)half_p * sizeof(double));
-        double *od_i = (double *)malloc((size_t)half_p * sizeof(double));
-
-        if (!spec_p_r || !spec_p_i || !spec_c_r || !spec_c_i || !row_r || !row_i ||
-            !tmp_r || !tmp_i || !ev_r || !ev_i || !od_r || !od_i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t ci = 0; ci < n_children; ++ci) {
-                const int32_t ploc = child_parent_loc[ci];
-                if (ploc < 0)
-                    continue;
-                const int oct = child_oct[ci];
-                const double *src_r = gp_r + (size_t)ploc * n_dir_p;
-                const double *src_i = gp_i + (size_t)ploc * n_dir_p;
-                const double *shr = sh_r + (size_t)oct * n_dir_p;
-                const double *shi = sh_i + (size_t)oct * n_dir_p;
-
-                /* 1. Multiply parent G_p by exp(+i k s . delta) and run azimuthal
-                 * IFFT (+1) */
-                for (int it = 0; it < n_th_p; ++it) {
-                    const int base = it * n_ph_p;
-                    for (int q = 0; q < n_ph_p; ++q) {
-                        const double gr = src_r[base + q], gi = src_i[base + q];
-                        const double sr = shr[base + q], si = shi[base + q];
-                        row_r[q] = gr * sr - gi * si;
-                        row_i[q] = gr * si + gi * sr;
-                    }
-                    _fft_235_stockham(n_ph_p, row_r, row_i, spec_p_r + base,
-                                      spec_p_i + base, tmp_r, tmp_i, +1);
-                }
-
-                /* 2. Exact transpose Legendre polar anterpolation */
-                memset(spec_c_r, 0, (size_t)n_th_c * n_ph_c * sizeof(double));
-                memset(spec_c_i, 0, (size_t)n_th_c * n_ph_c * sizeof(double));
-                for (int m = -L_c; m <= L_c; ++m) {
-                    const int am = abs(m);
-                    const int bp = (m >= 0) ? m : (n_ph_p + m);
-                    const int bc = (m >= 0) ? m : (n_ph_c + m);
-                    for (int i = 0; i < half_p; ++i) {
-                        const double ar = spec_p_r[i * n_ph_p + bp];
-                        const double ai = spec_p_i[i * n_ph_p + bp];
-                        const double br = spec_p_r[(n_th_p - 1 - i) * n_ph_p + bp];
-                        const double bi = spec_p_i[(n_th_p - 1 - i) * n_ph_p + bp];
-                        ev_r[i] = 0.5 * (ar + br);
-                        ev_i[i] = 0.5 * (ai + bi);
-                        od_r[i] = 0.5 * (ar - br);
-                        od_i[i] = 0.5 * (ai - bi);
-                    }
-                    const double *Ae = an_even + (size_t)am * stride_m;
-                    const double *Ao = an_odd + (size_t)am * stride_m;
-                    for (int j = 0; j < half_c; ++j) {
-                        const double *re = Ae + j * half_p;
-                        const double *ro = Ao + j * half_p;
-                        double yer = 0.0, yei = 0.0, yor = 0.0, yoi = 0.0;
-                        for (int i = 0; i < half_p; ++i) {
-                            yer += re[i] * ev_r[i];
-                            yei += re[i] * ev_i[i];
-                            yor += ro[i] * od_r[i];
-                            yoi += ro[i] * od_i[i];
-                        }
-                        spec_c_r[j * n_ph_c + bc] = yer + yor;
-                        spec_c_i[j * n_ph_c + bc] = yei + yoi;
-                        spec_c_r[(n_th_c - 1 - j) * n_ph_c + bc] = yer - yor;
-                        spec_c_i[(n_th_c - 1 - j) * n_ph_c + bc] = yei - yoi;
-                    }
-                }
-
-                /* 3. Forward azimuthal FFT (-1) into child G_c */
-                double *out_r = gc_r + (size_t)ci * n_dir_c;
-                double *out_i = gc_i + (size_t)ci * n_dir_c;
-                for (int it = 0; it < n_th_c; ++it) {
-                    const int base = it * n_ph_c;
-                    _fft_235_stockham(n_ph_c, spec_c_r + base, spec_c_i + base,
-                                      row_r, row_i, tmp_r, tmp_i, -1);
-                    for (int q = 0; q < n_ph_c; ++q) {
-                        out_r[base + q] += row_r[q];
-                        out_i[base + q] += row_i[q];
-                    }
-                }
-            }
-        }
-        free(spec_p_r);
-        free(spec_p_i);
-        free(spec_c_r);
-        free(spec_c_i);
-        free(row_r);
-        free(row_i);
-        free(tmp_r);
-        free(tmp_i);
-        free(ev_r);
-        free(ev_i);
-        free(od_r);
-        free(od_i);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* Exact Upward Crossover Bridge: low-freq child M_tilde -> high-freq parent F_p
- * B_r/i[m, i, n] = (-i)^n * (k * s_c)^n / (2n-1)!! * tilde_P_n^m(cos theta_p[i])
- * for i = 0..half_p-1, n = 0..p_c. */
-int eval_low_to_high_m2m_3d_c(
-    int32_t n_parents, const int32_t *parent_children_loc, int p_c, int n_th_p,
-    int n_ph_p, const double *b_r,
-    const double *b_i,                      /* ((p_c+1) * half_p * (p_c+1)) */
-    const double *sh_r, const double *sh_i, /* (8, n_dir_p): exp(-i k s . delta) */
-    const double *mc_r, const double *mc_i, double *fp_r, double *fp_i,
-    int num_threads) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes_c = (p_c + 1) * (p_c + 1);
-    const int half_p = n_th_p / 2;
-    const int n_dir_p = n_th_p * n_ph_p;
-    const int stride_m = half_p * (p_c + 1);
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *spec_p_r =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *spec_p_i =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *row_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *row_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-
-        if (!spec_p_r || !spec_p_i || !row_r || !row_i || !tmp_r || !tmp_i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t pi = 0; pi < n_parents; ++pi) {
-                double *out_pr = fp_r + (size_t)pi * n_dir_p;
-                double *out_pi = fp_i + (size_t)pi * n_dir_p;
-                const int32_t *ch = parent_children_loc + (size_t)pi * 8;
-
-                for (int oct = 0; oct < 8; ++oct) {
-                    const int32_t cloc = ch[oct];
-                    if (cloc < 0)
-                        continue;
-                    const double *mr = mc_r + (size_t)cloc * nmodes_c;
-                    const double *mi = mc_i + (size_t)cloc * nmodes_c;
-
-                    memset(spec_p_r, 0, (size_t)n_th_p * n_ph_p * sizeof(double));
-                    memset(spec_p_i, 0, (size_t)n_th_p * n_ph_p * sizeof(double));
-
-                    for (int m = -p_c; m <= p_c; ++m) {
-                        const int am = abs(m);
-                        int bp = m % n_ph_p;
-                        if (bp < 0)
-                            bp += n_ph_p;
-                        const double *Br = b_r + (size_t)am * stride_m;
-                        const double *Bi = b_i + (size_t)am * stride_m;
-                        for (int i = 0; i < half_p; ++i) {
-                            const double *rr = Br + i * (p_c + 1);
-                            const double *ri = Bi + i * (p_c + 1);
-                            double ev_r = 0.0, ev_i = 0.0, od_r = 0.0, od_i = 0.0;
-                            for (int n = am; n <= p_c; n += 2) {
-                                const int id = _sh_idx(n, m);
-                                ev_r += rr[n] * mr[id] - ri[n] * mi[id];
-                                ev_i += rr[n] * mi[id] + ri[n] * mr[id];
-                            }
-                            for (int n = am + 1; n <= p_c; n += 2) {
-                                const int id = _sh_idx(n, m);
-                                od_r += rr[n] * mr[id] - ri[n] * mi[id];
-                                od_i += rr[n] * mi[id] + ri[n] * mr[id];
-                            }
-                            spec_p_r[i * n_ph_p + bp] += ev_r + od_r;
-                            spec_p_i[i * n_ph_p + bp] += ev_i + od_i;
-                            spec_p_r[(n_th_p - 1 - i) * n_ph_p + bp] += ev_r - od_r;
-                            spec_p_i[(n_th_p - 1 - i) * n_ph_p + bp] += ev_i - od_i;
-                        }
-                    }
-
-                    const double *shr = sh_r + (size_t)oct * n_dir_p;
-                    const double *shi = sh_i + (size_t)oct * n_dir_p;
-                    for (int it = 0; it < n_th_p; ++it) {
-                        const int base = it * n_ph_p;
-                        _fft_235_stockham(n_ph_p, spec_p_r + base, spec_p_i + base,
-                                          row_r, row_i, tmp_r, tmp_i, +1);
-                        for (int q = 0; q < n_ph_p; ++q) {
-                            const double xr = row_r[q], xi = row_i[q];
-                            const double sr = shr[base + q], si = shi[base + q];
-                            out_pr[base + q] += xr * sr - xi * si;
-                            out_pi[base + q] += xr * si + xi * sr;
-                        }
-                    }
-                }
-            }
-        }
-        free(spec_p_r);
-        free(spec_p_i);
-        free(row_r);
-        free(row_i);
-        free(tmp_r);
-        free(tmp_i);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* Exact Downward Crossover Bridge: high-freq parent G_p -> low-freq child L_tilde_c
- * A_r/i[m, n, i] = i^n * (k * s_c)^n / (2n-1)!! * w_th_p[i] * (2pi/n_ph_p) *
- * tilde_P_n^m(cos theta_p[i]) */
-int eval_high_to_low_l2l_3d_c(
-    int32_t n_children, const int32_t *child_parent_loc, const int32_t *child_oct,
-    int p_c, int n_th_p, int n_ph_p, const double *a_r,
-    const double *a_i,                      /* ((p_c+1) * (p_c+1) * half_p) */
-    const double *sh_r, const double *sh_i, /* (8, n_dir_p): exp(+i k s . delta) */
-    const double *gp_r, const double *gp_i, double *lc_r, double *lc_i,
-    int num_threads) {
-    const int nt = _resolve_threads(num_threads);
-    const int nmodes_c = (p_c + 1) * (p_c + 1);
-    const int half_p = n_th_p / 2;
-    const int n_dir_p = n_th_p * n_ph_p;
-    const int stride_m = (p_c + 1) * half_p;
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *spec_p_r =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *spec_p_i =
-            (double *)malloc((size_t)n_th_p * n_ph_p * sizeof(double));
-        double *row_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *row_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_r = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *tmp_i = (double *)malloc((size_t)n_ph_p * sizeof(double));
-        double *ev_r = (double *)malloc((size_t)half_p * sizeof(double));
-        double *ev_i = (double *)malloc((size_t)half_p * sizeof(double));
-        double *od_r = (double *)malloc((size_t)half_p * sizeof(double));
-        double *od_i = (double *)malloc((size_t)half_p * sizeof(double));
-
-        if (!spec_p_r || !spec_p_i || !row_r || !row_i || !tmp_r || !tmp_i ||
-            !ev_r || !ev_i || !od_r || !od_i) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t ci = 0; ci < n_children; ++ci) {
-                const int32_t ploc = child_parent_loc[ci];
-                if (ploc < 0)
-                    continue;
-                const int oct = child_oct[ci];
-                const double *src_r = gp_r + (size_t)ploc * n_dir_p;
-                const double *src_i = gp_i + (size_t)ploc * n_dir_p;
-                const double *shr = sh_r + (size_t)oct * n_dir_p;
-                const double *shi = sh_i + (size_t)oct * n_dir_p;
-
-                for (int it = 0; it < n_th_p; ++it) {
-                    const int base = it * n_ph_p;
-                    for (int q = 0; q < n_ph_p; ++q) {
-                        const double gr = src_r[base + q], gi = src_i[base + q];
-                        const double sr = shr[base + q], si = shi[base + q];
-                        row_r[q] = gr * sr - gi * si;
-                        row_i[q] = gr * si + gi * sr;
-                    }
-                    /* Forward azimuthal FFT (-1): sum_q exp(-i m phi_q) * (exp(+ik
-                     * s.delta) G_p) */
-                    _fft_235_stockham(n_ph_p, row_r, row_i, spec_p_r + base,
-                                      spec_p_i + base, tmp_r, tmp_i, -1);
-                }
-
-                double *out_r = lc_r + (size_t)ci * nmodes_c;
-                double *out_i = lc_i + (size_t)ci * nmodes_c;
-
-                for (int m = -p_c; m <= p_c; ++m) {
-                    const int am = abs(m);
-                    int bp = m % n_ph_p;
-                    if (bp < 0)
-                        bp += n_ph_p;
-                    for (int i = 0; i < half_p; ++i) {
-                        const double ar = spec_p_r[i * n_ph_p + bp];
-                        const double ai = spec_p_i[i * n_ph_p + bp];
-                        const double br = spec_p_r[(n_th_p - 1 - i) * n_ph_p + bp];
-                        const double bi = spec_p_i[(n_th_p - 1 - i) * n_ph_p + bp];
-                        ev_r[i] = ar + br;
-                        ev_i[i] = ai + bi;
-                        od_r[i] = ar - br;
-                        od_i[i] = ai - bi;
-                    }
-                    const double *Ar = a_r + (size_t)am * stride_m;
-                    const double *Ai = a_i + (size_t)am * stride_m;
-                    for (int n = am; n <= p_c; ++n) {
-                        const double *rr = Ar + n * half_p;
-                        const double *ri = Ai + n * half_p;
-                        const double *vr = (((n - am) & 1) == 0) ? ev_r : od_r;
-                        const double *vi = (((n - am) & 1) == 0) ? ev_i : od_i;
-                        double sr = 0.0, si = 0.0;
-                        for (int i = 0; i < half_p; ++i) {
-                            sr += rr[i] * vr[i] - ri[i] * vi[i];
-                            si += rr[i] * vi[i] + ri[i] * vr[i];
-                        }
-                        const int id = _sh_idx(n, m);
-                        out_r[id] += sr;
-                        out_i[id] += si;
-                    }
-                }
-            }
-        }
-        free(spec_p_r);
-        free(spec_p_i);
-        free(row_r);
-        free(row_i);
-        free(tmp_r);
-        free(tmp_i);
-        free(ev_r);
-        free(ev_i);
-        free(od_r);
-        free(od_i);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* High-Frequency Leaf P2M: F(s_j) += (q - i k (s_j . p)) * exp(-i k s_j . (y - c))
- */
-void eval_p2m_high_3d_c(int32_t n_leaves, const int32_t *leaf_box_ids,
-                        const int32_t *leaf_loc_ids, const int32_t *src_start,
-                        const int32_t *src_end, const double *cx, const double *cy,
-                        const double *cz, const double *sx, const double *sy,
-                        const double *sz, int has_chg, const double *cr,
-                        const double *ci, int has_dip, const double *pxr,
-                        const double *pxi, const double *pyr, const double *pyi,
-                        const double *pzr, const double *pzi, double kr, double ki,
-                        int n_dir, const double *dir_x, const double *dir_y,
-                        const double *dir_z, int num_threads, double *f_r,
-                        double *f_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int is_real_k = (ki == 0.0);
-
-#pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        const int32_t b = leaf_box_ids[li];
-        const int32_t ss = src_start[b];
-        const int32_t se = src_end[b];
-        if (ss >= se)
-            continue;
-        const int32_t loc = leaf_loc_ids[li];
-        double *fr = f_r + (size_t)loc * n_dir;
-        double *fi = f_i + (size_t)loc * n_dir;
-        const double bx = cx[b], by = cy[b], bz = cz[b];
-
-        for (int32_t j = ss; j < se; ++j) {
-            const double rx = sx[j] - bx;
-            const double ry = sy[j] - by;
-            const double rz = sz[j] - bz;
-            const double qr = has_chg ? cr[j] : 0.0;
-            const double qi = has_chg ? ci[j] : 0.0;
-            const double x0 = has_dip ? pxr[j] : 0.0, x1 = has_dip ? pxi[j] : 0.0;
-            const double y0 = has_dip ? pyr[j] : 0.0, y1 = has_dip ? pyi[j] : 0.0;
-            const double z0 = has_dip ? pzr[j] : 0.0, z1 = has_dip ? pzi[j] : 0.0;
-
-            for (int d = 0; d < n_dir; ++d) {
-                const double dot = dir_x[d] * rx + dir_y[d] * ry + dir_z[d] * rz;
-                double s_, c_;
-                _sincos_d(-kr * dot, &s_, &c_);
-                double amp = is_real_k ? 1.0 : exp(ki * dot);
-                const double er = amp * c_;
-                const double ei = amp * s_;
-
-                double wr = qr, wi = qi;
-                if (has_dip) {
-                    const double sdp_r =
-                        dir_x[d] * x0 + dir_y[d] * y0 + dir_z[d] * z0;
-                    const double sdp_i =
-                        dir_x[d] * x1 + dir_y[d] * y1 + dir_z[d] * z1;
-                    /* -i * (kr + i ki) = ki - i kr */
-                    wr += ki * sdp_r + kr * sdp_i;
-                    wi += ki * sdp_i - kr * sdp_r;
-                }
-                fr[d] += wr * er - wi * ei;
-                fi[d] += wr * ei + wi * er;
-            }
-        }
-    }
-}
-
-/* High-Frequency Leaf L2P: u(x) += sum_d w_d exp(+i k s_d . (x - c)) G(s_d) */
-void eval_l2p_high_3d_c(int32_t n_leaves, const int32_t *leaf_box_ids,
-                        const int32_t *leaf_loc_ids, const int32_t *tgt_start,
-                        const int32_t *tgt_end, const double *cx, const double *cy,
-                        const double *cz, const double *tx, const double *ty,
-                        const double *tz, double kr, double ki, int n_dir,
-                        const double *dir_x, const double *dir_y,
-                        const double *dir_z, const double *weights, int pg,
-                        int num_threads, const double *g_r, const double *g_i,
-                        double *pot_r, double *pot_i, double *gx_r, double *gx_i,
-                        double *gy_r, double *gy_i, double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int is_real_k = (ki == 0.0);
-
-#pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        const int32_t b = leaf_box_ids[li];
-        const int32_t ts = tgt_start[b];
-        const int32_t te = tgt_end[b];
-        if (ts >= te)
-            continue;
-        const int32_t loc = leaf_loc_ids[li];
-        const double *gr = g_r + (size_t)loc * n_dir;
-        const double *gi = g_i + (size_t)loc * n_dir;
-        const double bx = cx[b], by = cy[b], bz = cz[b];
-
-        for (int32_t i = ts; i < te; ++i) {
-            const double rx = tx[i] - bx;
-            const double ry = ty[i] - by;
-            const double rz = tz[i] - bz;
-            double pr = 0.0, pi = 0.0;
-            double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0, gzr = 0.0, gzi = 0.0;
-
-            for (int d = 0; d < n_dir; ++d) {
-                const double dot = dir_x[d] * rx + dir_y[d] * ry + dir_z[d] * rz;
-                double s_, c_;
-                _sincos_d(kr * dot, &s_, &c_);
-                double amp = (is_real_k ? 1.0 : exp(-ki * dot)) * weights[d];
-                const double er = amp * c_;
-                const double ei = amp * s_;
-                const double vr = er * gr[d] - ei * gi[d];
-                const double vi = er * gi[d] + ei * gr[d];
-                pr += vr;
-                pi += vi;
-                if (pg == 2) {
-                    /* i * (kr + i ki) = -ki + i kr */
-                    const double ikv_r = -ki * vr - kr * vi;
-                    const double ikv_i = -ki * vi + kr * vr;
-                    gxr += dir_x[d] * ikv_r;
-                    gxi += dir_x[d] * ikv_i;
-                    gyr += dir_y[d] * ikv_r;
-                    gyi += dir_y[d] * ikv_i;
-                    gzr += dir_z[d] * ikv_r;
-                    gzi += dir_z[d] * ikv_i;
-                }
-            }
-            pot_r[i] += pr;
-            pot_i[i] += pi;
-            if (pg == 2) {
-                gx_r[i] += gxr;
-                gx_i[i] += gxi;
-                gy_r[i] += gyr;
-                gy_i[i] += gyi;
-                gz_r[i] += gzr;
-                gz_i[i] += gzi;
-            }
-        }
-    }
-}
-
-/* Helper: upward spherical Hankel h_ell^(1)(z) for ell = 0..L_max */
-static void _eval_sph_hankel1_up(int L, double zr, double zi, double *hr,
-                                 double *hi) {
-    /* h_0^(1)(z) = -i * exp(i z) / z */
-    double sr, cr;
-    _sincos_d(zr, &sr, &cr);
-    double damp = (zi == 0.0) ? 1.0 : exp(-zi);
-    /* -i * (cr + i sr) = sr - i cr */
-    const double nr = damp * sr;
-    const double ni = -damp * cr;
-    const double inv_z2 = 1.0 / (zr * zr + zi * zi);
-    const double inv_zr = zr * inv_z2;
-    const double inv_zi = -zi * inv_z2;
-    hr[0] = nr * inv_zr - ni * inv_zi;
-    hi[0] = nr * inv_zi + ni * inv_zr;
-    if (L == 0)
-        return;
-    /* h_1^(1)(z) = h_0^(1)(z) * (1/z - i) */
-    const double f1r = inv_zr;
-    const double f1i = inv_zi - 1.0;
-    hr[1] = hr[0] * f1r - hi[0] * f1i;
-    hi[1] = hr[0] * f1i + hi[0] * f1r;
-    for (int ell = 2; ell <= L; ++ell) {
-        const double m = (double)(2 * ell - 1);
-        const double cr_ = m * inv_zr;
-        const double ci_ = m * inv_zi;
-        hr[ell] = (cr_ * hr[ell - 1] - ci_ * hi[ell - 1]) - hr[ell - 2];
-        hi[ell] = (cr_ * hi[ell - 1] + ci_ * hr[ell - 1]) - hi[ell - 2];
-    }
-}
-
-/* High-frequency List 3 (M2P) from high-freq source box F_S to target leaf points
- * Uses Clenshaw T_{L_eff} with automatic P2P fallback if |h_{L_eff}(k d)| > 1e4 */
-int eval_list3_high_3d_c(
-    int32_t n_tgt_leaves, const int32_t *tgt_leaf_ids, const int32_t *l3_ptr,
-    const int32_t *l3_src_box_ids, const int32_t *l3_src_loc_ids,
-    const int32_t *src_start, const int32_t *src_end, const int32_t *tgt_start,
-    const int32_t *tgt_end, const double *cx, const double *cy, const double *cz,
-    const double *sx, const double *sy, const double *sz, const double *tx,
-    const double *ty, const double *tz, int has_chg, const double *cr_s,
-    const double *ci_s, int has_dip, const double *pxr, const double *pxi,
-    const double *pyr, const double *pyi, const double *pzr, const double *pzi,
-    double kr, double ki, int L_eff, int n_dir, const double *dir_x,
-    const double *dir_y, const double *dir_z, const double *weights, int pg,
-    int num_threads, const double *f_r, const double *f_i, double *pot_r,
-    double *pot_i, double *gx_r, double *gx_i, double *gy_r, double *gy_i,
-    double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int is_real_k = (ki == 0.0);
-    const int n_ell = L_eff + 1;
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *hr = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *hi = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *cr = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *ci = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *ar = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *br = (double *)malloc((size_t)n_ell * sizeof(double));
-        if (!hr || !hi || !cr || !ci || !ar || !br) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-            for (int idx = 0; idx < n_ell; ++idx) {
-                int ell = L_eff - idx;
-                ar[idx] = (double)(2 * ell + 1) / (double)(ell + 1);
-                br[idx] = (double)(ell + 1) / (double)(ell + 2);
-            }
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t ti = 0; ti < n_tgt_leaves; ++ti) {
-                const int32_t tb = tgt_leaf_ids[ti];
-                const int32_t ts = tgt_start[tb];
-                const int32_t te = tgt_end[tb];
-                const int32_t p0 = l3_ptr[ti];
-                const int32_t p1 = l3_ptr[ti + 1];
-                if (ts >= te || p0 >= p1)
-                    continue;
-
-                for (int32_t e = p0; e < p1; ++e) {
-                    const int32_t sb = l3_src_box_ids[e];
-                    const int32_t sloc = l3_src_loc_ids[e];
-                    const double bx = cx[sb], by = cy[sb], bz = cz[sb];
-                    const double *fsr = f_r + (size_t)sloc * n_dir;
-                    const double *fsi = f_i + (size_t)sloc * n_dir;
-
-                    for (int32_t i = ts; i < te; ++i) {
-                        const double dx = tx[i] - bx;
-                        const double dy = ty[i] - by;
-                        const double dz = tz[i] - bz;
-                        const double dist = sqrt(dx * dx + dy * dy + dz * dz);
-                        _eval_sph_hankel1_up(L_eff, kr * dist, ki * dist, hr, hi);
-                        double max_h = fabs(hr[L_eff]) + fabs(hi[L_eff]);
-                        if (max_h > 1e4 || !isfinite(max_h)) {
-                            /* Safe exact P2P fallback when target is inside Hankel
-                             * turning point */
-                            double pr = 0.0, pi = 0.0;
-                            double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0,
-                                   gzr = 0.0, gzi = 0.0;
-                            const int32_t ss = src_start[sb], se = src_end[sb];
-                            for (int32_t j = ss; j < se; ++j) {
-                                const double rx = tx[i] - sx[j];
-                                const double ry = ty[i] - sy[j];
-                                const double rz = tz[i] - sz[j];
-                                const double r2 = rx * rx + ry * ry + rz * rz;
-                                if (r2 == 0.0)
-                                    continue;
-                                _p2p_pair_accumulate(
-                                    rx, ry, rz, r2, kr, ki, is_real_k, has_chg,
-                                    has_chg ? cr_s[j] : 0.0,
-                                    has_chg ? ci_s[j] : 0.0, has_dip,
-                                    has_dip ? pxr[j] : 0.0, has_dip ? pxi[j] : 0.0,
-                                    has_dip ? pyr[j] : 0.0, has_dip ? pyi[j] : 0.0,
-                                    has_dip ? pzr[j] : 0.0, has_dip ? pzi[j] : 0.0,
-                                    pg, &pr, &pi, &gxr, &gxi, &gyr, &gyi, &gzr,
-                                    &gzi);
-                            }
-                            pot_r[i] += pr;
-                            pot_i[i] += pi;
-                            if (pg == 2) {
-                                gx_r[i] += gxr;
-                                gx_i[i] += gxi;
-                                gy_r[i] += gyr;
-                                gy_i[i] += gyi;
-                                gz_r[i] += gzr;
-                                gz_i[i] += gzi;
-                            }
-                            continue;
-                        }
-
-                        /* Build reversed Clenshaw coeffs c_ell = (ik/(4pi)) * i^ell
-                         * * (2ell+1) * h_ell */
-                        const double inv_4pi =
-                            0.079577471545947667884441881686257181;
-                        const double ikr = -ki * inv_4pi;
-                        const double iki = kr * inv_4pi;
-                        for (int idx = 0; idx < n_ell; ++idx) {
-                            int ell = L_eff - idx;
-                            double w_ = (double)(2 * ell + 1);
-                            /* i^ell * (hr + i hi) */
-                            double pr_, pi_;
-                            int rem = ell & 3;
-                            if (rem == 0) {
-                                pr_ = hr[ell];
-                                pi_ = hi[ell];
-                            } else if (rem == 1) {
-                                pr_ = -hi[ell];
-                                pi_ = hr[ell];
-                            } else if (rem == 2) {
-                                pr_ = -hr[ell];
-                                pi_ = -hi[ell];
-                            } else {
-                                pr_ = hi[ell];
-                                pi_ = -hr[ell];
-                            }
-                            cr[idx] = w_ * (ikr * pr_ - iki * pi_);
-                            ci[idx] = w_ * (ikr * pi_ + iki * pr_);
-                        }
-
-                        const double inv_d = 1.0 / dist;
-                        const double dxh = dx * inv_d, dyh = dy * inv_d,
-                                     dzh = dz * inv_d;
-                        double pr = 0.0, pi = 0.0;
-                        double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0,
-                               gzr = 0.0, gzi = 0.0;
-
-                        for (int d = 0; d < n_dir; ++d) {
-                            const double mu =
-                                dir_x[d] * dxh + dir_y[d] * dyh + dir_z[d] * dzh;
-                            double b1r = 0.0, b1i = 0.0, b2r = 0.0, b2i = 0.0;
-                            for (int idx = 0; idx < n_ell; ++idx) {
-                                const double am = ar[idx] * mu;
-                                const double bv = br[idx];
-                                const double b0r = cr[idx] + am * b1r - bv * b2r;
-                                const double b0i = ci[idx] + am * b1i - bv * b2i;
-                                b2r = b1r;
-                                b2i = b1i;
-                                b1r = b0r;
-                                b1i = b0i;
-                            }
-                            const double wt = weights[d];
-                            const double vr = wt * (b1r * fsr[d] - b1i * fsi[d]);
-                            const double vi = wt * (b1r * fsi[d] + b1i * fsr[d]);
-                            pr += vr;
-                            pi += vi;
-                            if (pg == 2) {
-                                const double ikv_r = -ki * vr - kr * vi;
-                                const double ikv_i = -ki * vi + kr * vr;
-                                gxr += dir_x[d] * ikv_r;
-                                gxi += dir_x[d] * ikv_i;
-                                gyr += dir_y[d] * ikv_r;
-                                gyi += dir_y[d] * ikv_i;
-                                gzr += dir_z[d] * ikv_r;
-                                gzi += dir_z[d] * ikv_i;
-                            }
-                        }
-                        pot_r[i] += pr;
-                        pot_i[i] += pi;
-                        if (pg == 2) {
-                            gx_r[i] += gxr;
-                            gx_i[i] += gxi;
-                            gy_r[i] += gyr;
-                            gy_i[i] += gyi;
-                            gz_r[i] += gzr;
-                            gz_i[i] += gzi;
-                        }
-                    }
-                }
-            }
-        }
-        free(hr);
-        free(hi);
-        free(cr);
-        free(ci);
-        free(ar);
-        free(br);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-/* High-frequency List 4 (P2L) from coarser source leaves to high-freq target box
- * G_T Any source too close for L_eff (|h_{L_eff}| > 1e4) is evaluated directly at
- * targets in T! */
-int eval_list4_high_3d_c(
-    int32_t n_tgt_boxes, const int32_t *tgt_box_ids, const int32_t *tgt_loc_ids,
-    const int32_t *l4_ptr, const int32_t *l4_src_box_ids, const int32_t *src_start,
-    const int32_t *src_end, const int32_t *tgt_start, const int32_t *tgt_end,
-    const double *cx, const double *cy, const double *cz, const double *sx,
-    const double *sy, const double *sz, const double *tx, const double *ty,
-    const double *tz, int has_chg, const double *cr_s, const double *ci_s,
-    int has_dip, const double *pxr, const double *pxi, const double *pyr,
-    const double *pyi, const double *pzr, const double *pzi, double kr, double ki,
-    int L_eff, int n_dir, const double *dir_x, const double *dir_y,
-    const double *dir_z, int pg, int num_threads, double *g_r, double *g_i,
-    double *pot_r, double *pot_i, double *gx_r, double *gx_i, double *gy_r,
-    double *gy_i, double *gz_r, double *gz_i) {
-    const int nt = _resolve_threads(num_threads);
-    const int is_real_k = (ki == 0.0);
-    const int n_ell = L_eff + 1;
-    int alloc_err = 0;
-
-#pragma omp parallel num_threads(nt)
-    {
-        double *hr = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *hi = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *cr = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *ci = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *ar = (double *)malloc((size_t)n_ell * sizeof(double));
-        double *br = (double *)malloc((size_t)n_ell * sizeof(double));
-        if (!hr || !hi || !cr || !ci || !ar || !br) {
-#pragma omp atomic write
-            alloc_err = 1;
-        } else {
-            for (int idx = 0; idx < n_ell; ++idx) {
-                int ell = L_eff - idx;
-                ar[idx] = (double)(2 * ell + 1) / (double)(ell + 1);
-                br[idx] = (double)(ell + 1) / (double)(ell + 2);
-            }
-#pragma omp for schedule(dynamic, 2)
-            for (int32_t ti = 0; ti < n_tgt_boxes; ++ti) {
-                const int32_t p0 = l4_ptr[ti];
-                const int32_t p1 = l4_ptr[ti + 1];
-                if (p0 >= p1)
-                    continue;
-                const int32_t tb = tgt_box_ids[ti];
-                const int32_t tloc = tgt_loc_ids[ti];
-                const double bx = cx[tb], by = cy[tb], bz = cz[tb];
-                double *gtr = g_r + (size_t)tloc * n_dir;
-                double *gti = g_i + (size_t)tloc * n_dir;
-
-                for (int32_t e = p0; e < p1; ++e) {
-                    const int32_t sb = l4_src_box_ids[e];
-                    const int32_t ss = src_start[sb], se = src_end[sb];
-                    for (int32_t j = ss; j < se; ++j) {
-                        /* d = c_T - y */
-                        const double dx = bx - sx[j];
-                        const double dy = by - sy[j];
-                        const double dz = bz - sz[j];
-                        const double dist = sqrt(dx * dx + dy * dy + dz * dz);
-                        _eval_sph_hankel1_up(L_eff, kr * dist, ki * dist, hr, hi);
-                        double max_h = fabs(hr[L_eff]) + fabs(hi[L_eff]);
-                        if (max_h > 1e4 || !isfinite(max_h)) {
-                            const int32_t ts = tgt_start[tb], te = tgt_end[tb];
-                            for (int32_t i = ts; i < te; ++i) {
-                                const double rx = tx[i] - sx[j];
-                                const double ry = ty[i] - sy[j];
-                                const double rz = tz[i] - sz[j];
-                                const double r2 = rx * rx + ry * ry + rz * rz;
-                                if (r2 == 0.0)
-                                    continue;
-                                double pr = 0.0, pi = 0.0;
-                                double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0,
-                                       gzr = 0.0, gzi = 0.0;
-                                _p2p_pair_accumulate(
-                                    rx, ry, rz, r2, kr, ki, is_real_k, has_chg,
-                                    has_chg ? cr_s[j] : 0.0,
-                                    has_chg ? ci_s[j] : 0.0, has_dip,
-                                    has_dip ? pxr[j] : 0.0, has_dip ? pxi[j] : 0.0,
-                                    has_dip ? pyr[j] : 0.0, has_dip ? pyi[j] : 0.0,
-                                    has_dip ? pzr[j] : 0.0, has_dip ? pzi[j] : 0.0,
-                                    pg, &pr, &pi, &gxr, &gxi, &gyr, &gyi, &gzr,
-                                    &gzi);
-#pragma omp atomic
-                                pot_r[i] += pr;
-#pragma omp atomic
-                                pot_i[i] += pi;
-                                if (pg == 2) {
-#pragma omp atomic
-                                    gx_r[i] += gxr;
-#pragma omp atomic
-                                    gx_i[i] += gxi;
-#pragma omp atomic
-                                    gy_r[i] += gyr;
-#pragma omp atomic
-                                    gy_i[i] += gyi;
-#pragma omp atomic
-                                    gz_r[i] += gzr;
-#pragma omp atomic
-                                    gz_i[i] += gzi;
-                                }
-                            }
-                            continue;
-                        }
-
-                        const double inv_4pi =
-                            0.079577471545947667884441881686257181;
-                        const double ikr = -ki * inv_4pi;
-                        const double iki = kr * inv_4pi;
-                        for (int idx = 0; idx < n_ell; ++idx) {
-                            int ell = L_eff - idx;
-                            double w_ = (double)(2 * ell + 1);
-                            double pr_, pi_;
-                            int rem = ell & 3;
-                            if (rem == 0) {
-                                pr_ = hr[ell];
-                                pi_ = hi[ell];
-                            } else if (rem == 1) {
-                                pr_ = -hi[ell];
-                                pi_ = hr[ell];
-                            } else if (rem == 2) {
-                                pr_ = -hr[ell];
-                                pi_ = -hi[ell];
-                            } else {
-                                pr_ = hi[ell];
-                                pi_ = -hr[ell];
-                            }
-                            cr[idx] = w_ * (ikr * pr_ - iki * pi_);
-                            ci[idx] = w_ * (ikr * pi_ + iki * pr_);
-                        }
-
-                        const double inv_d = 1.0 / dist;
-                        const double dxh = dx * inv_d, dyh = dy * inv_d,
-                                     dzh = dz * inv_d;
-                        const double qr = has_chg ? cr_s[j] : 0.0;
-                        const double qi = has_chg ? ci_s[j] : 0.0;
-                        const double x0 = has_dip ? pxr[j] : 0.0,
-                                     x1 = has_dip ? pxi[j] : 0.0;
-                        const double y0 = has_dip ? pyr[j] : 0.0,
-                                     y1 = has_dip ? pyi[j] : 0.0;
-                        const double z0 = has_dip ? pzr[j] : 0.0,
-                                     z1 = has_dip ? pzi[j] : 0.0;
-
-                        for (int d = 0; d < n_dir; ++d) {
-                            const double mu =
-                                dir_x[d] * dxh + dir_y[d] * dyh + dir_z[d] * dzh;
-                            double b1r = 0.0, b1i = 0.0, b2r = 0.0, b2i = 0.0;
-                            for (int idx = 0; idx < n_ell; ++idx) {
-                                const double am = ar[idx] * mu;
-                                const double bv = br[idx];
-                                const double b0r = cr[idx] + am * b1r - bv * b2r;
-                                const double b0i = ci[idx] + am * b1i - bv * b2i;
-                                b2r = b1r;
-                                b2i = b1i;
-                                b1r = b0r;
-                                b1i = b0i;
-                            }
-                            double wr = qr, wi = qi;
-                            if (has_dip) {
-                                const double sdp_r =
-                                    dir_x[d] * x0 + dir_y[d] * y0 + dir_z[d] * z0;
-                                const double sdp_i =
-                                    dir_x[d] * x1 + dir_y[d] * y1 + dir_z[d] * z1;
-                                wr += ki * sdp_r + kr * sdp_i;
-                                wi += ki * sdp_i - kr * sdp_r;
-                            }
-                            gtr[d] += wr * b1r - wi * b1i;
-                            gti[d] += wr * b1i + wi * b1r;
-                        }
-                    }
-                }
-            }
-        }
-        free(hr);
-        free(hi);
-        free(cr);
-        free(ci);
-        free(ar);
-        free(br);
-    }
-    return alloc_err ? -1 : 0;
-}
-"""
-
-
-# ---------------------------------------------------------------------------
-# 3. Compiled C99+OpenMP Loader & Private Cache
-# ---------------------------------------------------------------------------
-
-def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
-    """Attach exact ``ctypes`` argument and return types to all C99 entry points."""
-    c_i32 = ctypes.c_int32
-    c_int = ctypes.c_int
-    c_dbl = ctypes.c_double
-    c_vp = ctypes.c_void_p
-    p_i32 = ctypes.POINTER(c_i32)
-    p_dbl = ctypes.POINTER(c_dbl)
-
-    lib.test_fft_235_3d_c.argtypes = [c_int, p_dbl, p_dbl, p_dbl, p_dbl, c_int]
-    lib.test_fft_235_3d_c.restype = c_int
-
-    lib.build_octree_3d_c.argtypes = [
-        c_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_i32,
-        c_dbl,
-        c_dbl,
-        c_dbl,
-        c_dbl,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        ctypes.POINTER(c_vp),
-    ]
-    lib.build_octree_3d_c.restype = c_int
-
-    lib.export_octree_3d_c.argtypes = [
-        c_vp,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.export_octree_3d_c.restype = None
-
-    lib.free_octree_3d_c.argtypes = [c_vp]
-    lib.free_octree_3d_c.restype = None
-
-    lib.build_lists_3d_c.argtypes = [c_vp]
-    lib.build_lists_3d_c.restype = c_vp
-
-    lib.get_list_counts_3d_c.argtypes = [c_vp, p_i32, p_i32, p_i32, p_i32]
-    lib.get_list_counts_3d_c.restype = None
-
-    lib.export_lists_3d_c.argtypes = [
-        c_vp,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-    ]
-    lib.export_lists_3d_c.restype = None
-
-    lib.free_lists_3d_c.argtypes = [c_vp]
-    lib.free_lists_3d_c.restype = None
-
-    lib.eval_p2p_list1_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_p2p_list1_3d_c.restype = None
-
-    lib.eval_direct_3d_c.argtypes = [
-        c_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_direct_3d_c.restype = None
-
-    lib.eval_p2m_low_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_p2m_low_3d_c.restype = c_int
-
-    lib.eval_l2p_low_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_l2p_low_3d_c.restype = c_int
-
-    lib.eval_list3_low_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_list3_low_3d_c.restype = c_int
-
-    lib.eval_list4_low_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_list4_low_3d_c.restype = c_int
-
-    lib.eval_m2m_low_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_m2m_low_3d_c.restype = c_int
-
-    lib.eval_l2l_low_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_l2l_low_3d_c.restype = c_int
-
-    lib.eval_m2l_pw_axis_3d_c.argtypes = [
-        c_i32,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        c_int,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_m2l_pw_axis_3d_c.restype = c_int
-
-    lib.eval_m2l_rokhlin_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_m2l_rokhlin_3d_c.restype = c_int
-
-    lib.eval_m2m_high_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_m2m_high_3d_c.restype = c_int
-
-    lib.eval_l2l_high_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_l2l_high_3d_c.restype = c_int
-
-    lib.eval_low_to_high_m2m_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_low_to_high_m2m_3d_c.restype = c_int
-
-    lib.eval_high_to_low_l2l_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        c_int,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-    ]
-    lib.eval_high_to_low_l2l_3d_c.restype = c_int
-
-    lib.eval_p2m_high_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_p2m_high_3d_c.restype = None
-
-    lib.eval_l2p_high_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_l2p_high_3d_c.restype = None
-
-    lib.eval_list3_high_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_list3_high_3d_c.restype = c_int
-
-    lib.eval_list4_high_3d_c.argtypes = [
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_dbl,
-        c_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.eval_list4_high_3d_c.restype = c_int
-
-
-_NATIVE_LIB = CachedNativeLibrary(
-    source=_C_SOURCE,
-    lib_prefix="libwideband_h3d",
-    cache_namespace="wideband_helmholtz_3d",
-    bind_signatures=_bind_c_prototypes,
-    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
-)
-
-
-def _load_c_lib() -> ctypes.CDLL | None:
-    """Compile (if needed) and load the C99+OpenMP 3D wideband Helmholtz library."""
-    return _NATIVE_LIB.load()
+_DUMMY_F64: np.ndarray = np.zeros(1, dtype=np.float64)
+_DUMMY_I32: np.ndarray = np.zeros(1, dtype=np.int32)
+_DUMMY_F64.setflags(write=False)
+_DUMMY_I32.setflags(write=False)
+ROKHLIN_TILE_WIDTH: int = 64
+
+
+def _rows(values: np.ndarray, *, offsets: np.ndarray) -> Any:
+    """Lazily construct a :class:`loopty.Rows` wrapper without top-level import."""
+    from loopty import Rows
+
+    return Rows(values, offsets=offsets)
+
+
+def native_c_wideband_3d_kernel(
+    kind: str,
+    dtype_str: str = "<c16",
+    *,
+    parallel: bool = True,
+    is_real_k: bool = True,
+) -> Any:
+    """Lazily load and compile one Native-C 3D wideband Loopty kernel."""
+    from volumential.fmm._wideband_3d_kernels import (
+        native_c_wideband_3d_kernel as _get_knl,
+    )
+
+    return _get_knl(kind, dtype_str, parallel=parallel, is_real_k=is_real_k)
+
+
+def _load_c_lib() -> Any | None:
+    """Compile (if needed) and load the SHA-256 verified 3D wideband AOT helpers."""
+    try:
+        from volumential.fmm._wideband_3d_kernels import (
+            load_wideband_3d_aot_helpers,
+        )
+    except ImportError:
+        return None
+    return load_wideband_3d_aot_helpers()
 
 
 def wideband_helmholtz_3d_c_available() -> bool:
-    """Return ``True`` if the compiled C99+OpenMP 3D wideband kernel is available."""
-    return _NATIVE_LIB.is_available()
-
+    """Return ``True`` if the compiled Loopty/AOT 3D wideband backend works."""
+    try:
+        from volumential.fmm._wideband_3d_kernels import (
+            wideband_3d_aot_helpers_available,
+        )
+    except ImportError:
+        return False
+    return wideband_3d_aot_helpers_available()
 
 # ---------------------------------------------------------------------------
 # 4. Mathematical Operators, Quadratures & Order/Crossover Selectors
@@ -6605,6 +1762,22 @@ class _LevelOp3D:
     sh_dn_r: np.ndarray | None = None
     sh_dn_i: np.ndarray | None = None
     l_eff_list34: int = 0
+    # Precomputed Loopty high-frequency descriptors
+    rokhlin_n_dir_pad: int = 0
+    rokhlin_sx_t: np.ndarray | None = None
+    rokhlin_sy_t: np.ndarray | None = None
+    rokhlin_sz_t: np.ndarray | None = None
+    rokhlin_p_src_rows: Any | None = None
+    rokhlin_p_tgt_rows: Any | None = None
+    p2m_leaf_cx: np.ndarray | None = None
+    p2m_leaf_cy: np.ndarray | None = None
+    p2m_leaf_cz: np.ndarray | None = None
+    p2m_leaf_src_rows: Any | None = None
+    l2p_tgt_idx: np.ndarray | None = None
+    l2p_tgt_loc: np.ndarray | None = None
+    l2p_rx: np.ndarray | None = None
+    l2p_ry: np.ndarray | None = None
+    l2p_rz: np.ndarray | None = None
 
 
 class WidebandHelmholtz3DFMM:
@@ -6687,39 +1860,42 @@ class WidebandHelmholtz3DFMM:
         if self._lib is not None and (self._n_src > 0 or self._n_tgt > 0):
             src_perm = np.empty(max(self._n_src, 1), dtype=np.int32)
             tgt_perm = np.empty(max(self._n_tgt, 1), dtype=np.int32)
-            nb_c = ctypes.c_int32(0)
-            nl_c = ctypes.c_int32(0)
-            ml_c = ctypes.c_int32(0)
-            tree_ptr = ctypes.c_void_p(0)
-            rc = self._lib.build_octree_3d_c(
-                self._n_src,
-                _ptr_f64(sx),
-                _ptr_f64(sy),
-                _ptr_f64(sz),
-                self._n_tgt,
-                _ptr_f64(tx),
-                _ptr_f64(ty),
-                _ptr_f64(tz),
-                1 if self._same_src_tgt else 0,
-                root_cx,
-                root_cy,
-                root_cz,
-                root_size,
-                self._ncrit,
-                self._cfg.max_level,
-                _ptr_i32(src_perm),
-                _ptr_i32(tgt_perm),
-                ctypes.byref(nb_c),
-                ctypes.byref(nl_c),
-                ctypes.byref(ml_c),
-                ctypes.byref(tree_ptr),
+            nb_arr = np.zeros(1, dtype=np.int32)
+            nl_arr = np.zeros(1, dtype=np.int32)
+            ml_arr = np.zeros(1, dtype=np.int32)
+            tree_h = np.zeros(1, dtype=np.int64)
+            rc = int(
+                self._lib.build_octree_3d_c(
+                    self._n_src,
+                    sx,
+                    sy,
+                    sz,
+                    self._n_tgt,
+                    tx,
+                    ty,
+                    tz,
+                    1 if self._same_src_tgt else 0,
+                    root_cx,
+                    root_cy,
+                    root_cz,
+                    root_size,
+                    self._ncrit,
+                    self._cfg.max_level,
+                    src_perm,
+                    tgt_perm,
+                    nb_arr,
+                    nl_arr,
+                    ml_arr,
+                    tree_h,
+                )
             )
             if rc != 0:
-                raise MemoryError("C99 3D octree allocation failed")
-            n_boxes = int(nb_c.value)
+                raise MemoryError("3D octree allocation failed")
+            tree_handle = int(tree_h[0])
+            n_boxes = int(nb_arr[0])
             self._n_boxes = n_boxes
-            self._n_leaves = int(nl_c.value)
-            self._max_level = int(ml_c.value)
+            self._n_leaves = int(nl_arr[0])
+            self._max_level = int(ml_arr[0])
             self._parent = np.empty(n_boxes, dtype=np.int32)
             self._level = np.empty(n_boxes, dtype=np.int32)
             self._ix = np.empty(n_boxes, dtype=np.int32)
@@ -6737,43 +1913,45 @@ class WidebandHelmholtz3DFMM:
             self._size = np.empty(n_boxes, dtype=np.float64)
             try:
                 self._lib.export_octree_3d_c(
-                    tree_ptr,
-                    _ptr_i32(self._parent),
-                    _ptr_i32(self._level),
-                    _ptr_i32(self._ix),
-                    _ptr_i32(self._iy),
-                    _ptr_i32(self._iz),
-                    _ptr_i32(self._children),
-                    _ptr_i32(self._is_leaf),
-                    _ptr_i32(self._src_start),
-                    _ptr_i32(self._src_end),
-                    _ptr_i32(self._tgt_start),
-                    _ptr_i32(self._tgt_end),
-                    _ptr_f64(self._cx),
-                    _ptr_f64(self._cy),
-                    _ptr_f64(self._cz),
-                    _ptr_f64(self._size),
+                    tree_handle,
+                    self._parent,
+                    self._level,
+                    self._ix,
+                    self._iy,
+                    self._iz,
+                    self._children.ravel(),
+                    self._is_leaf,
+                    self._src_start,
+                    self._src_end,
+                    self._tgt_start,
+                    self._tgt_end,
+                    self._cx,
+                    self._cy,
+                    self._cz,
+                    self._size,
                 )
-                lists_ptr = self._lib.build_lists_3d_c(tree_ptr)
-                if not lists_ptr:
-                    raise MemoryError("C99 3D interaction list allocation failed")
+                lists_h = np.zeros(1, dtype=np.int64)
+                rc_l = int(self._lib.build_lists_3d_c(tree_handle, lists_h))
+                lists_handle = int(lists_h[0])
+                if rc_l != 0 or lists_handle == 0:
+                    raise MemoryError("3D interaction list allocation failed")
                 try:
-                    n1_c = ctypes.c_int32(0)
-                    n2_c = ctypes.c_int32(0)
-                    n3_c = ctypes.c_int32(0)
-                    n4_c = ctypes.c_int32(0)
+                    n1_arr = np.zeros(1, dtype=np.int32)
+                    n2_arr = np.zeros(1, dtype=np.int32)
+                    n3_arr = np.zeros(1, dtype=np.int32)
+                    n4_arr = np.zeros(1, dtype=np.int32)
                     self._lib.get_list_counts_3d_c(
-                        lists_ptr,
-                        ctypes.byref(n1_c),
-                        ctypes.byref(n2_c),
-                        ctypes.byref(n3_c),
-                        ctypes.byref(n4_c),
+                        lists_handle,
+                        n1_arr,
+                        n2_arr,
+                        n3_arr,
+                        n4_arr,
                     )
                     n1, n2, n3, n4 = (
-                        int(n1_c.value),
-                        int(n2_c.value),
-                        int(n3_c.value),
-                        int(n4_c.value),
+                        int(n1_arr[0]),
+                        int(n2_arr[0]),
+                        int(n3_arr[0]),
+                        int(n4_arr[0]),
                     )
                     l1_t = np.empty(max(n1, 1), dtype=np.int32)
                     l1_s = np.empty(max(n1, 1), dtype=np.int32)
@@ -6784,24 +1962,24 @@ class WidebandHelmholtz3DFMM:
                     l4_t = np.empty(max(n4, 1), dtype=np.int32)
                     l4_s = np.empty(max(n4, 1), dtype=np.int32)
                     self._lib.export_lists_3d_c(
-                        lists_ptr,
-                        _ptr_i32(l1_t),
-                        _ptr_i32(l1_s),
-                        _ptr_i32(l2_t),
-                        _ptr_i32(l2_s),
-                        _ptr_i32(l3_t),
-                        _ptr_i32(l3_s),
-                        _ptr_i32(l4_t),
-                        _ptr_i32(l4_s),
+                        lists_handle,
+                        l1_t,
+                        l1_s,
+                        l2_t,
+                        l2_s,
+                        l3_t,
+                        l3_s,
+                        l4_t,
+                        l4_s,
                     )
                     l1_t, l1_s = l1_t[:n1], l1_s[:n1]
                     l2_t, l2_s = l2_t[:n2], l2_s[:n2]
                     l3_t, l3_s = l3_t[:n3], l3_s[:n3]
                     l4_t, l4_s = l4_t[:n4], l4_s[:n4]
                 finally:
-                    self._lib.free_lists_3d_c(lists_ptr)
+                    self._lib.free_lists_3d_c(lists_handle)
             finally:
-                self._lib.free_octree_3d_c(tree_ptr)
+                self._lib.free_octree_3d_c(tree_handle)
             self._src_perm = src_perm[: self._n_src]
             self._tgt_perm = tgt_perm[: self._n_tgt]
         else:
@@ -6902,10 +2080,13 @@ class WidebandHelmholtz3DFMM:
             l1_t = np.concatenate([l1_t, *extra_l1_t])
             l1_s = np.concatenate([l1_s, *extra_l1_s])
 
-        # List 1 CSR grouped by target leaf
+        # List 1 CSR grouped by target leaf (sorted by tgt_start so leaves
+        # partition [0, n_tgt) contiguously for zero-copy Loopty Rows views).
         tgt_leaves = np.flatnonzero(
             (self._is_leaf == 1) & (self._tgt_end > self._tgt_start)
         ).astype(np.int32)
+        if tgt_leaves.size > 0:
+            tgt_leaves = tgt_leaves[np.argsort(self._tgt_start[tgt_leaves])]
         self._l1_tgt_leaves = np.ascontiguousarray(tgt_leaves, dtype=np.int32)
         leaf_to_l1 = np.full(self._n_boxes, -1, dtype=np.int32)
         leaf_to_l1[tgt_leaves] = np.arange(tgt_leaves.size, dtype=np.int32)
@@ -7220,6 +2401,91 @@ class WidebandHelmholtz3DFMM:
                     c_ptr,
                     np.ascontiguousarray(src_s, dtype=np.int32),
                     np.ascontiguousarray(tgt_s, dtype=np.int32),
+                )
+                assert op.grid is not None
+                n_dir = op.grid.n_dir
+                n_dir_pad = (
+                    (n_dir + ROKHLIN_TILE_WIDTH - 1) // ROKHLIN_TILE_WIDTH
+                ) * ROKHLIN_TILE_WIDTH
+                n_tiles = n_dir_pad // ROKHLIN_TILE_WIDTH
+                op.rokhlin_n_dir_pad = n_dir_pad
+                sx_pad = np.zeros(n_dir_pad, dtype=np.float64)
+                sy_pad = np.zeros(n_dir_pad, dtype=np.float64)
+                sz_pad = np.zeros(n_dir_pad, dtype=np.float64)
+                sx_pad[:n_dir] = op.grid.dir_x
+                sy_pad[:n_dir] = op.grid.dir_y
+                sz_pad[:n_dir] = op.grid.dir_z
+                op.rokhlin_sx_t = sx_pad.reshape(n_tiles, ROKHLIN_TILE_WIDTH)
+                op.rokhlin_sy_t = sy_pad.reshape(n_tiles, ROKHLIN_TILE_WIDTH)
+                op.rokhlin_sz_t = sz_pad.reshape(n_tiles, ROKHLIN_TILE_WIDTH)
+                if self._lib is not None:
+                    op.rokhlin_p_src_rows = _rows(
+                        np.ascontiguousarray(src_s, dtype=np.int32), offsets=c_ptr
+                    )
+                    op.rokhlin_p_tgt_rows = _rows(
+                        np.ascontiguousarray(tgt_s, dtype=np.int32), offsets=c_ptr
+                    )
+
+        # 4b. Precompute Loopty high-frequency leaf P2M & L2P descriptors
+        for ell, op in self._level_ops.items():
+            if not op.is_high:
+                continue
+            sl_ids, _sl_locs = self._level_src_leaves[ell]
+            if sl_ids.size > 0:
+                op.p2m_leaf_cx = np.ascontiguousarray(
+                    self._cx[sl_ids], dtype=np.float64
+                )
+                op.p2m_leaf_cy = np.ascontiguousarray(
+                    self._cy[sl_ids], dtype=np.float64
+                )
+                op.p2m_leaf_cz = np.ascontiguousarray(
+                    self._cz[sl_ids], dtype=np.float64
+                )
+                sl_cnts = (self._src_end[sl_ids] - self._src_start[sl_ids]).astype(
+                    np.int32
+                )
+                sl_ptr = np.zeros(sl_ids.size + 1, dtype=np.int32)
+                np.cumsum(sl_cnts, out=sl_ptr[1:])
+                sl_vals = np.concatenate(
+                    [
+                        np.arange(
+                            int(self._src_start[b_id]),
+                            int(self._src_end[b_id]),
+                            dtype=np.int32,
+                        )
+                        for b_id in sl_ids
+                    ]
+                )
+                if self._lib is not None:
+                    op.p2m_leaf_src_rows = _rows(sl_vals, offsets=sl_ptr)
+
+            tl_ids, tl_locs = self._level_tgt_leaves[ell]
+            if tl_ids.size > 0:
+                tl_cnts = (self._tgt_end[tl_ids] - self._tgt_start[tl_ids]).astype(
+                    np.int32
+                )
+                tgt_idx = np.concatenate(
+                    [
+                        np.arange(
+                            int(self._tgt_start[b_id]),
+                            int(self._tgt_end[b_id]),
+                            dtype=np.int32,
+                        )
+                        for b_id in tl_ids
+                    ]
+                )
+                tgt_loc = np.repeat(tl_locs, tl_cnts).astype(np.int32)
+                tgt_box = np.repeat(tl_ids, tl_cnts)
+                op.l2p_tgt_idx = np.ascontiguousarray(tgt_idx, dtype=np.int32)
+                op.l2p_tgt_loc = np.ascontiguousarray(tgt_loc, dtype=np.int32)
+                op.l2p_rx = np.ascontiguousarray(
+                    self._tx_ord[tgt_idx] - self._cx[tgt_box], dtype=np.float64
+                )
+                op.l2p_ry = np.ascontiguousarray(
+                    self._ty_ord[tgt_idx] - self._cy[tgt_box], dtype=np.float64
+                )
+                op.l2p_rz = np.ascontiguousarray(
+                    self._tz_ord[tgt_idx] - self._cz[tgt_box], dtype=np.float64
                 )
 
         # 5. Build inter-level M2M/L2L transfer operators (stored on parent ell).
@@ -8393,50 +3659,56 @@ class WidebandHelmholtz3DFMM:
 
         lib = self._lib
         nt = self._num_threads
+        if lib is not None and nt > 0:
+            lib.set_omp_threads_3d_c(nt)
+        use_par = nt != 1
         kr, ki = self._k.real, self._k.imag
+        is_real_k = ki == 0.0
 
         # ---- 1. Near-Field List 1 P2P ----
         t_near0 = time.perf_counter()
         if self._l1_src_boxes.size > 0:
             if lib is not None:
+                # Verified AOT List-1 P2P uses branchless AVX2 polynomial
+                # sincos for maximum CPU throughput on near-field clusters.
                 lib.eval_p2p_list1_3d_c(
                     self._l1_tgt_leaves.size,
-                    _ptr_i32(self._l1_tgt_leaves),
-                    _ptr_i32(self._l1_ptr),
-                    _ptr_i32(self._l1_src_boxes),
-                    _ptr_i32(self._src_start),
-                    _ptr_i32(self._src_end),
-                    _ptr_i32(self._tgt_start),
-                    _ptr_i32(self._tgt_end),
-                    _ptr_f64(self._sx_ord),
-                    _ptr_f64(self._sy_ord),
-                    _ptr_f64(self._sz_ord),
-                    _ptr_f64(self._tx_ord),
-                    _ptr_f64(self._ty_ord),
-                    _ptr_f64(self._tz_ord),
+                    self._l1_tgt_leaves,
+                    self._l1_ptr,
+                    self._l1_src_boxes,
+                    self._src_start,
+                    self._src_end,
+                    self._tgt_start,
+                    self._tgt_end,
+                    self._sx_ord,
+                    self._sy_ord,
+                    self._sz_ord,
+                    self._tx_ord,
+                    self._ty_ord,
+                    self._tz_ord,
                     1 if has_chg else 0,
-                    _ptr_f64(cr),
-                    _ptr_f64(ci),
+                    cr,
+                    ci,
                     1 if has_dip else 0,
-                    _ptr_f64(pxr),
-                    _ptr_f64(pxi),
-                    _ptr_f64(pyr),
-                    _ptr_f64(pyi),
-                    _ptr_f64(pzr),
-                    _ptr_f64(pzi),
+                    pxr,
+                    pxi,
+                    pyr,
+                    pyi,
+                    pzr,
+                    pzi,
                     kr,
                     ki,
                     1 if self._same_src_tgt else 0,
                     pg,
                     nt,
-                    _ptr_f64(pot_r),
-                    _ptr_f64(pot_i),
-                    _ptr_f64(gx_r),
-                    _ptr_f64(gx_i),
-                    _ptr_f64(gy_r),
-                    _ptr_f64(gy_i),
-                    _ptr_f64(gz_r),
-                    _ptr_f64(gz_i),
+                    pot_r,
+                    pot_i,
+                    gx_r,
+                    gx_i,
+                    gy_r,
+                    gy_i,
+                    gz_r,
+                    gz_i,
                 )
             else:
                 pot_c = np.zeros(n_tgt, dtype=np.complex128)
@@ -8527,72 +3799,117 @@ class WidebandHelmholtz3DFMM:
                 if sl_ids.size > 0:
                     if lib is not None:
                         if not op.is_high:
-                            rc = lib.eval_p2m_low_3d_c(
-                                sl_ids.size,
-                                _ptr_i32(sl_ids),
-                                _ptr_i32(sl_locs),
-                                _ptr_i32(self._src_start),
-                                _ptr_i32(self._src_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._sx_ord),
-                                _ptr_f64(self._sy_ord),
-                                _ptr_f64(self._sz_ord),
-                                1 if has_chg else 0,
-                                _ptr_f64(cr),
-                                _ptr_f64(ci),
-                                1 if has_dip else 0,
-                                _ptr_f64(pxr),
-                                _ptr_f64(pxi),
-                                _ptr_f64(pyr),
-                                _ptr_f64(pyi),
-                                _ptr_f64(pzr),
-                                _ptr_f64(pzi),
-                                kr,
-                                ki,
-                                op.p,
-                                op.rscale,
-                                nt,
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
+                            rc = int(
+                                lib.eval_p2m_low_3d_c(
+                                    sl_ids.size,
+                                    sl_ids,
+                                    sl_locs,
+                                    self._src_start,
+                                    self._src_end,
+                                    self._cx,
+                                    self._cy,
+                                    self._cz,
+                                    self._sx_ord,
+                                    self._sy_ord,
+                                    self._sz_ord,
+                                    1 if has_chg else 0,
+                                    cr,
+                                    ci,
+                                    1 if has_dip else 0,
+                                    pxr,
+                                    pxi,
+                                    pyr,
+                                    pyi,
+                                    pzr,
+                                    pzi,
+                                    kr,
+                                    ki,
+                                    op.p,
+                                    op.rscale,
+                                    nt,
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                )
                             )
                             if rc != 0:
-                                raise MemoryError("C99 low-freq P2M failed")
+                                raise MemoryError("Low-freq P2M failed")
                         else:
-                            assert op.grid is not None
-                            lib.eval_p2m_high_3d_c(
-                                sl_ids.size,
-                                _ptr_i32(sl_ids),
-                                _ptr_i32(sl_locs),
-                                _ptr_i32(self._src_start),
-                                _ptr_i32(self._src_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._sx_ord),
-                                _ptr_f64(self._sy_ord),
-                                _ptr_f64(self._sz_ord),
-                                1 if has_chg else 0,
-                                _ptr_f64(cr),
-                                _ptr_f64(ci),
-                                1 if has_dip else 0,
-                                _ptr_f64(pxr),
-                                _ptr_f64(pxi),
-                                _ptr_f64(pyr),
-                                _ptr_f64(pyi),
-                                _ptr_f64(pzr),
-                                _ptr_f64(pzi),
-                                kr,
-                                ki,
-                                op.grid.n_dir,
-                                _ptr_f64(op.grid.dir_x),
-                                _ptr_f64(op.grid.dir_y),
-                                _ptr_f64(op.grid.dir_z),
-                                nt,
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
+                            assert (
+                                op.grid is not None
+                                and op.p2m_leaf_cx is not None
+                                and op.p2m_leaf_cy is not None
+                                and op.p2m_leaf_cz is not None
+                                and op.p2m_leaf_src_rows is not None
                             )
+                            if not has_dip:
+                                p2m_knl = native_c_wideband_3d_kernel(
+                                    "p2m_high",
+                                    dtype_str="<f8",
+                                    parallel=use_par,
+                                    is_real_k=is_real_k,
+                                )
+                                p2m_knl(
+                                    sl_locs,
+                                    op.p2m_leaf_src_rows,
+                                    op.p2m_leaf_cx,
+                                    op.p2m_leaf_cy,
+                                    op.p2m_leaf_cz,
+                                    self._sx_ord,
+                                    self._sy_ord,
+                                    self._sz_ord,
+                                    cr,
+                                    ci,
+                                    kr,
+                                    ki,
+                                    op.grid.dir_x,
+                                    op.grid.dir_y,
+                                    op.grid.dir_z,
+                                    mr,
+                                    mi,
+                                )
+                            else:
+                                cr_use = (
+                                    cr
+                                    if has_chg
+                                    else np.zeros(self._n_src, dtype=np.float64)
+                                )
+                                ci_use = (
+                                    ci
+                                    if has_chg
+                                    else np.zeros(self._n_src, dtype=np.float64)
+                                )
+                                p2m_dip_knl = native_c_wideband_3d_kernel(
+                                    "p2m_high_dip",
+                                    dtype_str="<f8",
+                                    parallel=use_par,
+                                    is_real_k=is_real_k,
+                                )
+                                p2m_dip_knl(
+                                    sl_locs,
+                                    op.p2m_leaf_src_rows,
+                                    op.p2m_leaf_cx,
+                                    op.p2m_leaf_cy,
+                                    op.p2m_leaf_cz,
+                                    self._sx_ord,
+                                    self._sy_ord,
+                                    self._sz_ord,
+                                    cr_use,
+                                    ci_use,
+                                    pxr,
+                                    pxi,
+                                    pyr,
+                                    pyi,
+                                    pzr,
+                                    pzi,
+                                    1.0 if has_chg else 0.0,
+                                    kr,
+                                    ki,
+                                    op.grid.dir_x,
+                                    op.grid.dir_y,
+                                    op.grid.dir_z,
+                                    mr,
+                                    mi,
+                                )
                     else:
                         assert mc_arr is not None
                         self._p2m_level_numpy(
@@ -8624,24 +3941,26 @@ class WidebandHelmholtz3DFMM:
                                 op.coax_m2m_r is not None
                                 and op.coax_m2m_i is not None
                             )
-                            rc = lib.eval_m2m_low_3d_c(
-                                n_lvl,
-                                _ptr_i32(pc_loc),
-                                op.p,
-                                op_c.p,
-                                self._max_low_p + 1,
-                                _ptr_f64(self._d_pos),
-                                _ptr_f64(self._d_neg),
-                                _ptr_i32(self._d_off),
-                                _ptr_f64(self._c_phi_tab),
-                                _ptr_f64(self._s_phi_tab),
-                                _ptr_f64(op.coax_m2m_r),
-                                _ptr_f64(op.coax_m2m_i),
-                                _ptr_f64(prev_mr),
-                                _ptr_f64(prev_mi),
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
-                                nt,
+                            rc = int(
+                                lib.eval_m2m_low_3d_c(
+                                    n_lvl,
+                                    pc_loc.ravel(),
+                                    op.p,
+                                    op_c.p,
+                                    self._max_low_p + 1,
+                                    self._d_pos,
+                                    self._d_neg,
+                                    self._d_off,
+                                    self._c_phi_tab.ravel(),
+                                    self._s_phi_tab.ravel(),
+                                    op.coax_m2m_r.ravel(),
+                                    op.coax_m2m_i.ravel(),
+                                    prev_mr.ravel(),
+                                    prev_mi.ravel(),
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                    nt,
+                                )
                             )
                         elif op.is_high and op_c.is_high:
                             assert (
@@ -8652,23 +3971,25 @@ class WidebandHelmholtz3DFMM:
                                 and op.sh_up_r is not None
                                 and op.sh_up_i is not None
                             )
-                            rc = lib.eval_m2m_high_3d_c(
-                                n_lvl,
-                                _ptr_i32(pc_loc),
-                                op_c.grid.L,
-                                op_c.grid.n_th,
-                                op_c.grid.n_ph,
-                                op.grid.n_th,
-                                op.grid.n_ph,
-                                _ptr_f64(op.i_even),
-                                _ptr_f64(op.i_odd),
-                                _ptr_f64(op.sh_up_r),
-                                _ptr_f64(op.sh_up_i),
-                                _ptr_f64(prev_mr),
-                                _ptr_f64(prev_mi),
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
-                                nt,
+                            rc = int(
+                                lib.eval_m2m_high_3d_c(
+                                    n_lvl,
+                                    pc_loc.ravel(),
+                                    op_c.grid.L,
+                                    op_c.grid.n_th,
+                                    op_c.grid.n_ph,
+                                    op.grid.n_th,
+                                    op.grid.n_ph,
+                                    op.i_even.ravel(),
+                                    op.i_odd.ravel(),
+                                    op.sh_up_r.ravel(),
+                                    op.sh_up_i.ravel(),
+                                    prev_mr.ravel(),
+                                    prev_mi.ravel(),
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                    nt,
+                                )
                             )
                         else:
                             assert (
@@ -8678,24 +3999,26 @@ class WidebandHelmholtz3DFMM:
                                 and op.sh_up_r is not None
                                 and op.sh_up_i is not None
                             )
-                            rc = lib.eval_low_to_high_m2m_3d_c(
-                                n_lvl,
-                                _ptr_i32(pc_loc),
-                                op_c.p,
-                                op.grid.n_th,
-                                op.grid.n_ph,
-                                _ptr_f64(op.bridge_b_r),
-                                _ptr_f64(op.bridge_b_i),
-                                _ptr_f64(op.sh_up_r),
-                                _ptr_f64(op.sh_up_i),
-                                _ptr_f64(prev_mr),
-                                _ptr_f64(prev_mi),
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
-                                nt,
+                            rc = int(
+                                lib.eval_low_to_high_m2m_3d_c(
+                                    n_lvl,
+                                    pc_loc.ravel(),
+                                    op_c.p,
+                                    op.grid.n_th,
+                                    op.grid.n_ph,
+                                    op.bridge_b_r.ravel(),
+                                    op.bridge_b_i.ravel(),
+                                    op.sh_up_r.ravel(),
+                                    op.sh_up_i.ravel(),
+                                    prev_mr.ravel(),
+                                    prev_mi.ravel(),
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                    nt,
+                                )
                             )
                         if rc != 0:
-                            raise MemoryError("C99 upward M2M failed")
+                            raise MemoryError("Upward M2M failed")
                     else:
                         assert prev_mc is not None and mc_arr is not None
                         self._m2m_numpy(ell, op, op_c, prev_mc, mc_arr)
@@ -8710,91 +4033,95 @@ class WidebandHelmholtz3DFMM:
                     if lib is not None:
                         t_leaves, l3_ptr, s_boxes, s_locs = self._l3_by_level[ell]
                         if not op.is_high:
-                            rc = lib.eval_list3_low_3d_c(
-                                t_leaves.size,
-                                _ptr_i32(t_leaves),
-                                _ptr_i32(l3_ptr),
-                                _ptr_i32(s_boxes),
-                                _ptr_i32(s_locs),
-                                _ptr_i32(self._tgt_start),
-                                _ptr_i32(self._tgt_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._tx_ord),
-                                _ptr_f64(self._ty_ord),
-                                _ptr_f64(self._tz_ord),
-                                kr,
-                                ki,
-                                op.p,
-                                op.rscale,
-                                pg,
-                                nt,
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
-                                _ptr_f64(pot_r),
-                                _ptr_f64(pot_i),
-                                _ptr_f64(gx_r),
-                                _ptr_f64(gx_i),
-                                _ptr_f64(gy_r),
-                                _ptr_f64(gy_i),
-                                _ptr_f64(gz_r),
-                                _ptr_f64(gz_i),
+                            rc = int(
+                                lib.eval_list3_low_3d_c(
+                                    t_leaves.size,
+                                    t_leaves,
+                                    l3_ptr,
+                                    s_boxes,
+                                    s_locs,
+                                    self._tgt_start,
+                                    self._tgt_end,
+                                    self._cx,
+                                    self._cy,
+                                    self._cz,
+                                    self._tx_ord,
+                                    self._ty_ord,
+                                    self._tz_ord,
+                                    kr,
+                                    ki,
+                                    op.p,
+                                    op.rscale,
+                                    pg,
+                                    nt,
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                    pot_r,
+                                    pot_i,
+                                    gx_r,
+                                    gx_i,
+                                    gy_r,
+                                    gy_i,
+                                    gz_r,
+                                    gz_i,
+                                )
                             )
                         else:
                             assert op.grid is not None
-                            rc = lib.eval_list3_high_3d_c(
-                                t_leaves.size,
-                                _ptr_i32(t_leaves),
-                                _ptr_i32(l3_ptr),
-                                _ptr_i32(s_boxes),
-                                _ptr_i32(s_locs),
-                                _ptr_i32(self._src_start),
-                                _ptr_i32(self._src_end),
-                                _ptr_i32(self._tgt_start),
-                                _ptr_i32(self._tgt_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._sx_ord),
-                                _ptr_f64(self._sy_ord),
-                                _ptr_f64(self._sz_ord),
-                                _ptr_f64(self._tx_ord),
-                                _ptr_f64(self._ty_ord),
-                                _ptr_f64(self._tz_ord),
-                                1 if has_chg else 0,
-                                _ptr_f64(cr),
-                                _ptr_f64(ci),
-                                1 if has_dip else 0,
-                                _ptr_f64(pxr),
-                                _ptr_f64(pxi),
-                                _ptr_f64(pyr),
-                                _ptr_f64(pyi),
-                                _ptr_f64(pzr),
-                                _ptr_f64(pzi),
-                                kr,
-                                ki,
-                                op.l_eff_list34,
-                                op.grid.n_dir,
-                                _ptr_f64(op.grid.dir_x),
-                                _ptr_f64(op.grid.dir_y),
-                                _ptr_f64(op.grid.dir_z),
-                                _ptr_f64(op.grid.weights),
-                                pg,
-                                nt,
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
-                                _ptr_f64(pot_r),
-                                _ptr_f64(pot_i),
-                                _ptr_f64(gx_r),
-                                _ptr_f64(gx_i),
-                                _ptr_f64(gy_r),
-                                _ptr_f64(gy_i),
-                                _ptr_f64(gz_r),
-                                _ptr_f64(gz_i),
+                            rc = int(
+                                lib.eval_list3_high_3d_c(
+                                    t_leaves.size,
+                                    t_leaves,
+                                    l3_ptr,
+                                    s_boxes,
+                                    s_locs,
+                                    self._src_start,
+                                    self._src_end,
+                                    self._tgt_start,
+                                    self._tgt_end,
+                                    self._cx,
+                                    self._cy,
+                                    self._cz,
+                                    self._sx_ord,
+                                    self._sy_ord,
+                                    self._sz_ord,
+                                    self._tx_ord,
+                                    self._ty_ord,
+                                    self._tz_ord,
+                                    1 if has_chg else 0,
+                                    cr,
+                                    ci,
+                                    1 if has_dip else 0,
+                                    pxr,
+                                    pxi,
+                                    pyr,
+                                    pyi,
+                                    pzr,
+                                    pzi,
+                                    kr,
+                                    ki,
+                                    op.l_eff_list34,
+                                    op.grid.n_dir,
+                                    op.grid.dir_x,
+                                    op.grid.dir_y,
+                                    op.grid.dir_z,
+                                    op.grid.weights,
+                                    pg,
+                                    nt,
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                    pot_r,
+                                    pot_i,
+                                    gx_r,
+                                    gx_i,
+                                    gy_r,
+                                    gy_i,
+                                    gz_r,
+                                    gz_i,
+                                )
                             )
                         if rc != 0:
-                            raise MemoryError("C99 List 3 M2P failed")
+                            raise MemoryError("List 3 M2P failed")
                     else:
                         assert mc_arr is not None
                         pot_c = np.zeros(n_tgt, dtype=np.complex128)
@@ -8857,33 +4184,31 @@ class WidebandHelmholtz3DFMM:
 
                 if not op.is_high and op.m2l_cones is not None:
                     if lib is not None:
-                        null_d = ctypes.cast(0, ctypes.POINTER(ctypes.c_double))
-                        null_i = ctypes.cast(0, ctypes.POINTER(ctypes.c_int32))
                         axis_calls = [
                             (
                                 op.pw_z,
                                 0,
-                                null_d,
-                                null_d,
-                                null_i,
+                                _DUMMY_F64,
+                                _DUMMY_F64,
+                                _DUMMY_I32,
                                 op.m2l_cones["+z"],
                                 op.m2l_cones["-z"],
                             ),
                             (
                                 op.pw_y,
                                 1,
-                                _ptr_f64(self._rot_y_r),
-                                _ptr_f64(self._rot_y_i),
-                                _ptr_i32(self._rot_off),
+                                self._rot_y_r,
+                                self._rot_y_i,
+                                self._rot_off,
                                 op.m2l_cones["+y"],
                                 op.m2l_cones["-y"],
                             ),
                             (
                                 op.pw_x,
                                 1,
-                                _ptr_f64(self._rot_x_r),
-                                _ptr_f64(self._rot_x_i),
-                                _ptr_i32(self._rot_off),
+                                self._rot_x_r,
+                                self._rot_x_i,
+                                self._rot_off,
                                 op.m2l_cones["+x"],
                                 op.m2l_cones["-x"],
                             ),
@@ -8903,44 +4228,46 @@ class WidebandHelmholtz3DFMM:
                                 continue
                             pw_bytes = 2 * n_lvl * plan.n_dir * 16
                             _track_add(pw_bytes)
-                            rc = lib.eval_m2l_pw_axis_3d_c(
-                                n_lvl,
-                                op.p,
-                                use_r,
-                                rr_p,
-                                ri_p,
-                                ro_p,
-                                plan.n_rad,
-                                plan.n_dir,
-                                _ptr_i32(plan.ring_off),
-                                _ptr_i32(plan.ring_m),
-                                _ptr_f64(plan.cos_phi),
-                                _ptr_f64(plan.sin_phi),
-                                _ptr_f64(plan.qm2e_r),
-                                _ptr_f64(plan.qm2e_i),
-                                _ptr_f64(plan.qe2l_r),
-                                _ptr_f64(plan.qe2l_i),
-                                _ptr_f64(plan.t_uv_r),
-                                _ptr_f64(plan.t_uv_i),
-                                _ptr_f64(plan.t_w_r),
-                                _ptr_f64(plan.t_w_i),
-                                _ptr_i32(pos_c[0]),
-                                _ptr_i32(pos_c[1]),
-                                _ptr_i32(pos_c[2]),
-                                _ptr_i32(pos_c[3]),
-                                _ptr_i32(neg_c[0]),
-                                _ptr_i32(neg_c[1]),
-                                _ptr_i32(neg_c[2]),
-                                _ptr_i32(neg_c[3]),
-                                _ptr_f64(mr),
-                                _ptr_f64(mi),
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                nt,
+                            rc = int(
+                                lib.eval_m2l_pw_axis_3d_c(
+                                    n_lvl,
+                                    op.p,
+                                    use_r,
+                                    rr_p,
+                                    ri_p,
+                                    ro_p,
+                                    plan.n_rad,
+                                    plan.n_dir,
+                                    plan.ring_off,
+                                    plan.ring_m,
+                                    plan.cos_phi,
+                                    plan.sin_phi,
+                                    plan.qm2e_r.ravel(),
+                                    plan.qm2e_i.ravel(),
+                                    plan.qe2l_r.ravel(),
+                                    plan.qe2l_i.ravel(),
+                                    plan.t_uv_r.ravel(),
+                                    plan.t_uv_i.ravel(),
+                                    plan.t_w_r.ravel(),
+                                    plan.t_w_i.ravel(),
+                                    pos_c[0],
+                                    pos_c[1],
+                                    pos_c[2],
+                                    pos_c[3],
+                                    neg_c[0],
+                                    neg_c[1],
+                                    neg_c[2],
+                                    neg_c[3],
+                                    mr.ravel(),
+                                    mi.ravel(),
+                                    lr.ravel(),
+                                    li.ravel(),
+                                    nt,
+                                )
                             )
                             _track_sub(pw_bytes)
                             if rc != 0:
-                                raise MemoryError("C99 plane-wave M2L failed")
+                                raise MemoryError("Plane-wave M2L failed")
                     else:
                         assert mc_arr is not None
                         self._m2l_pw_level_numpy(op, mc_arr, l_bufs_c[ell])
@@ -8950,35 +4277,78 @@ class WidebandHelmholtz3DFMM:
                     and op.grid is not None
                 ):
                     if lib is not None:
-                        c_rad, c_dx, c_dy, c_dz, c_ptr, p_src, p_tgt = (
+                        c_rad, c_dx, c_dy, c_dz, _c_ptr, _p_src, _p_tgt = (
                             op.rokhlin_cousins
                         )
-                        rc = lib.eval_m2l_rokhlin_3d_c(
-                            c_rad.size,
-                            _ptr_i32(c_rad),
-                            _ptr_f64(c_dx),
-                            _ptr_f64(c_dy),
-                            _ptr_f64(c_dz),
-                            _ptr_i32(c_ptr),
-                            _ptr_i32(p_src),
-                            _ptr_i32(p_tgt),
-                            op.grid.L,
-                            op.grid.n_dir,
-                            _ptr_f64(op.grid.dir_x),
-                            _ptr_f64(op.grid.dir_y),
-                            _ptr_f64(op.grid.dir_z),
-                            _ptr_f64(op.grid.c_rev_r),
-                            _ptr_f64(op.grid.c_rev_i),
-                            _ptr_f64(op.grid.a_rev),
-                            _ptr_f64(op.grid.b_rev),
-                            _ptr_f64(mr),
-                            _ptr_f64(mi),
-                            _ptr_f64(lr),
-                            _ptr_f64(li),
-                            nt,
+                        assert (
+                            op.rokhlin_sx_t is not None
+                            and op.rokhlin_sy_t is not None
+                            and op.rokhlin_sz_t is not None
+                            and op.rokhlin_p_src_rows is not None
+                            and op.rokhlin_p_tgt_rows is not None
                         )
-                        if rc != 0:
-                            raise MemoryError("C99 Rokhlin M2L failed")
+                        n_dir = op.grid.n_dir
+                        n_dir_pad = op.rokhlin_n_dir_pad
+                        n_tiles = n_dir_pad // ROKHLIN_TILE_WIDTH
+                        rok_knl = native_c_wideband_3d_kernel(
+                            "m2l_rokhlin",
+                            dtype_str="<c16",
+                            parallel=use_par,
+                        )
+                        if n_dir == n_dir_pad:
+                            rok_knl(
+                                c_rad,
+                                c_dx,
+                                c_dy,
+                                c_dz,
+                                op.rokhlin_p_src_rows,
+                                op.rokhlin_p_tgt_rows,
+                                op.rokhlin_sx_t,
+                                op.rokhlin_sy_t,
+                                op.rokhlin_sz_t,
+                                op.grid.c_rev_r,
+                                op.grid.c_rev_i,
+                                op.grid.a_rev,
+                                op.grid.b_rev,
+                                mr.reshape(n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                mi.reshape(n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                lr.reshape(n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                li.reshape(n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                            )
+                        else:
+                            fr_pad = np.zeros((n_lvl, n_dir_pad), dtype=np.float64)
+                            fi_pad = np.zeros((n_lvl, n_dir_pad), dtype=np.float64)
+                            fr_pad[:, :n_dir] = mr
+                            fi_pad[:, :n_dir] = mi
+                            gr_pad = np.zeros(
+                                (n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                dtype=np.float64,
+                            )
+                            gi_pad = np.zeros(
+                                (n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                dtype=np.float64,
+                            )
+                            rok_knl(
+                                c_rad,
+                                c_dx,
+                                c_dy,
+                                c_dz,
+                                op.rokhlin_p_src_rows,
+                                op.rokhlin_p_tgt_rows,
+                                op.rokhlin_sx_t,
+                                op.rokhlin_sy_t,
+                                op.rokhlin_sz_t,
+                                op.grid.c_rev_r,
+                                op.grid.c_rev_i,
+                                op.grid.a_rev,
+                                op.grid.b_rev,
+                                fr_pad.reshape(n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                fi_pad.reshape(n_lvl, n_tiles, ROKHLIN_TILE_WIDTH),
+                                gr_pad,
+                                gi_pad,
+                            )
+                            lr += gr_pad.reshape(n_lvl, n_dir_pad)[:, :n_dir]
+                            li += gi_pad.reshape(n_lvl, n_dir_pad)[:, :n_dir]
                     else:
                         assert mc_arr is not None
                         self._m2l_rokhlin_level_numpy(op, mc_arr, l_bufs_c[ell])
@@ -9008,91 +4378,95 @@ class WidebandHelmholtz3DFMM:
                         t_boxes, t_locs, l4_ptr, s_boxes = self._l4_by_level[ell]
                         lr, li = l_bufs_r[ell], l_bufs_i[ell]
                         if not op.is_high:
-                            rc = lib.eval_list4_low_3d_c(
-                                t_boxes.size,
-                                _ptr_i32(t_boxes),
-                                _ptr_i32(t_locs),
-                                _ptr_i32(l4_ptr),
-                                _ptr_i32(s_boxes),
-                                _ptr_i32(self._src_start),
-                                _ptr_i32(self._src_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._sx_ord),
-                                _ptr_f64(self._sy_ord),
-                                _ptr_f64(self._sz_ord),
-                                1 if has_chg else 0,
-                                _ptr_f64(cr),
-                                _ptr_f64(ci),
-                                1 if has_dip else 0,
-                                _ptr_f64(pxr),
-                                _ptr_f64(pxi),
-                                _ptr_f64(pyr),
-                                _ptr_f64(pyi),
-                                _ptr_f64(pzr),
-                                _ptr_f64(pzi),
-                                kr,
-                                ki,
-                                op.p,
-                                op.rscale,
-                                nt,
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
+                            rc = int(
+                                lib.eval_list4_low_3d_c(
+                                    t_boxes.size,
+                                    t_boxes,
+                                    t_locs,
+                                    l4_ptr,
+                                    s_boxes,
+                                    self._src_start,
+                                    self._src_end,
+                                    self._cx,
+                                    self._cy,
+                                    self._cz,
+                                    self._sx_ord,
+                                    self._sy_ord,
+                                    self._sz_ord,
+                                    1 if has_chg else 0,
+                                    cr,
+                                    ci,
+                                    1 if has_dip else 0,
+                                    pxr,
+                                    pxi,
+                                    pyr,
+                                    pyi,
+                                    pzr,
+                                    pzi,
+                                    kr,
+                                    ki,
+                                    op.p,
+                                    op.rscale,
+                                    nt,
+                                    lr.ravel(),
+                                    li.ravel(),
+                                )
                             )
                         else:
                             assert op.grid is not None
-                            rc = lib.eval_list4_high_3d_c(
-                                t_boxes.size,
-                                _ptr_i32(t_boxes),
-                                _ptr_i32(t_locs),
-                                _ptr_i32(l4_ptr),
-                                _ptr_i32(s_boxes),
-                                _ptr_i32(self._src_start),
-                                _ptr_i32(self._src_end),
-                                _ptr_i32(self._tgt_start),
-                                _ptr_i32(self._tgt_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._sx_ord),
-                                _ptr_f64(self._sy_ord),
-                                _ptr_f64(self._sz_ord),
-                                _ptr_f64(self._tx_ord),
-                                _ptr_f64(self._ty_ord),
-                                _ptr_f64(self._tz_ord),
-                                1 if has_chg else 0,
-                                _ptr_f64(cr),
-                                _ptr_f64(ci),
-                                1 if has_dip else 0,
-                                _ptr_f64(pxr),
-                                _ptr_f64(pxi),
-                                _ptr_f64(pyr),
-                                _ptr_f64(pyi),
-                                _ptr_f64(pzr),
-                                _ptr_f64(pzi),
-                                kr,
-                                ki,
-                                op.l_eff_list34,
-                                op.grid.n_dir,
-                                _ptr_f64(op.grid.dir_x),
-                                _ptr_f64(op.grid.dir_y),
-                                _ptr_f64(op.grid.dir_z),
-                                pg,
-                                nt,
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                _ptr_f64(pot_r),
-                                _ptr_f64(pot_i),
-                                _ptr_f64(gx_r),
-                                _ptr_f64(gx_i),
-                                _ptr_f64(gy_r),
-                                _ptr_f64(gy_i),
-                                _ptr_f64(gz_r),
-                                _ptr_f64(gz_i),
+                            rc = int(
+                                lib.eval_list4_high_3d_c(
+                                    t_boxes.size,
+                                    t_boxes,
+                                    t_locs,
+                                    l4_ptr,
+                                    s_boxes,
+                                    self._src_start,
+                                    self._src_end,
+                                    self._tgt_start,
+                                    self._tgt_end,
+                                    self._cx,
+                                    self._cy,
+                                    self._cz,
+                                    self._sx_ord,
+                                    self._sy_ord,
+                                    self._sz_ord,
+                                    self._tx_ord,
+                                    self._ty_ord,
+                                    self._tz_ord,
+                                    1 if has_chg else 0,
+                                    cr,
+                                    ci,
+                                    1 if has_dip else 0,
+                                    pxr,
+                                    pxi,
+                                    pyr,
+                                    pyi,
+                                    pzr,
+                                    pzi,
+                                    kr,
+                                    ki,
+                                    op.l_eff_list34,
+                                    op.grid.n_dir,
+                                    op.grid.dir_x,
+                                    op.grid.dir_y,
+                                    op.grid.dir_z,
+                                    pg,
+                                    nt,
+                                    lr.ravel(),
+                                    li.ravel(),
+                                    pot_r,
+                                    pot_i,
+                                    gx_r,
+                                    gx_i,
+                                    gy_r,
+                                    gy_i,
+                                    gz_r,
+                                    gz_i,
+                                )
                             )
                         if rc != 0:
-                            raise MemoryError("C99 List 4 P2L failed")
+                            raise MemoryError("List 4 P2L failed")
                     else:
                         pot_c = np.zeros(n_tgt, dtype=np.complex128)
                         gx_c = (
@@ -9147,71 +4521,102 @@ class WidebandHelmholtz3DFMM:
                     if lib is not None:
                         lr, li = l_bufs_r[ell], l_bufs_i[ell]
                         if not op.is_high:
-                            rc = lib.eval_l2p_low_3d_c(
-                                tl_ids.size,
-                                _ptr_i32(tl_ids),
-                                _ptr_i32(tl_locs),
-                                _ptr_i32(self._tgt_start),
-                                _ptr_i32(self._tgt_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._tx_ord),
-                                _ptr_f64(self._ty_ord),
-                                _ptr_f64(self._tz_ord),
-                                kr,
-                                ki,
-                                op.p,
-                                op.rscale,
-                                pg,
-                                nt,
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                _ptr_f64(pot_r),
-                                _ptr_f64(pot_i),
-                                _ptr_f64(gx_r),
-                                _ptr_f64(gx_i),
-                                _ptr_f64(gy_r),
-                                _ptr_f64(gy_i),
-                                _ptr_f64(gz_r),
-                                _ptr_f64(gz_i),
+                            rc = int(
+                                lib.eval_l2p_low_3d_c(
+                                    tl_ids.size,
+                                    tl_ids,
+                                    tl_locs,
+                                    self._tgt_start,
+                                    self._tgt_end,
+                                    self._cx,
+                                    self._cy,
+                                    self._cz,
+                                    self._tx_ord,
+                                    self._ty_ord,
+                                    self._tz_ord,
+                                    kr,
+                                    ki,
+                                    op.p,
+                                    op.rscale,
+                                    pg,
+                                    nt,
+                                    lr.ravel(),
+                                    li.ravel(),
+                                    pot_r,
+                                    pot_i,
+                                    gx_r,
+                                    gx_i,
+                                    gy_r,
+                                    gy_i,
+                                    gz_r,
+                                    gz_i,
+                                )
                             )
                             if rc != 0:
-                                raise MemoryError("C99 low-freq L2P failed")
+                                raise MemoryError("Low-freq L2P failed")
                         else:
-                            assert op.grid is not None
-                            lib.eval_l2p_high_3d_c(
-                                tl_ids.size,
-                                _ptr_i32(tl_ids),
-                                _ptr_i32(tl_locs),
-                                _ptr_i32(self._tgt_start),
-                                _ptr_i32(self._tgt_end),
-                                _ptr_f64(self._cx),
-                                _ptr_f64(self._cy),
-                                _ptr_f64(self._cz),
-                                _ptr_f64(self._tx_ord),
-                                _ptr_f64(self._ty_ord),
-                                _ptr_f64(self._tz_ord),
-                                kr,
-                                ki,
-                                op.grid.n_dir,
-                                _ptr_f64(op.grid.dir_x),
-                                _ptr_f64(op.grid.dir_y),
-                                _ptr_f64(op.grid.dir_z),
-                                _ptr_f64(op.grid.weights),
-                                pg,
-                                nt,
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                _ptr_f64(pot_r),
-                                _ptr_f64(pot_i),
-                                _ptr_f64(gx_r),
-                                _ptr_f64(gx_i),
-                                _ptr_f64(gy_r),
-                                _ptr_f64(gy_i),
-                                _ptr_f64(gz_r),
-                                _ptr_f64(gz_i),
+                            assert (
+                                op.grid is not None
+                                and op.l2p_tgt_idx is not None
+                                and op.l2p_tgt_loc is not None
+                                and op.l2p_rx is not None
+                                and op.l2p_ry is not None
+                                and op.l2p_rz is not None
                             )
+                            if pg == 1:
+                                l2p_knl = native_c_wideband_3d_kernel(
+                                    "l2p_high",
+                                    dtype_str="<f8",
+                                    parallel=use_par,
+                                    is_real_k=is_real_k,
+                                )
+                                l2p_knl(
+                                    op.l2p_tgt_idx,
+                                    op.l2p_tgt_loc,
+                                    op.l2p_rx,
+                                    op.l2p_ry,
+                                    op.l2p_rz,
+                                    kr,
+                                    ki,
+                                    op.grid.dir_x,
+                                    op.grid.dir_y,
+                                    op.grid.dir_z,
+                                    op.grid.weights,
+                                    lr,
+                                    li,
+                                    pot_r,
+                                    pot_i,
+                                )
+                            else:
+                                l2p_g_knl = native_c_wideband_3d_kernel(
+                                    "l2p_high_grad",
+                                    dtype_str="<f8",
+                                    parallel=use_par,
+                                    is_real_k=is_real_k,
+                                )
+                                l2p_g_knl(
+                                    op.l2p_tgt_idx,
+                                    op.l2p_tgt_loc,
+                                    op.l2p_rx,
+                                    op.l2p_ry,
+                                    op.l2p_rz,
+                                    kr,
+                                    ki,
+                                    op.grid.dir_x,
+                                    op.grid.dir_y,
+                                    op.grid.dir_z,
+                                    op.grid.weights,
+                                    lr,
+                                    li,
+                                    pot_r,
+                                    pot_i,
+                                    gx_r,
+                                    gx_i,
+                                    gy_r,
+                                    gy_i,
+                                    gz_r,
+                                    gz_i,
+                                )
                     else:
                         pot_c = np.zeros(n_tgt, dtype=np.complex128)
                         gx_c = (
@@ -9255,25 +4660,27 @@ class WidebandHelmholtz3DFMM:
                                 op.coax_l2l_r is not None
                                 and op.coax_l2l_i is not None
                             )
-                            rc = lib.eval_l2l_low_3d_c(
-                                par_loc.size,
-                                _ptr_i32(par_loc),
-                                _ptr_i32(oct_c),
-                                op.p,
-                                op_c.p,
-                                self._max_low_p + 1,
-                                _ptr_f64(self._d_pos),
-                                _ptr_f64(self._d_neg),
-                                _ptr_i32(self._d_off),
-                                _ptr_f64(self._c_phi_tab),
-                                _ptr_f64(self._s_phi_tab),
-                                _ptr_f64(op.coax_l2l_r),
-                                _ptr_f64(op.coax_l2l_i),
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                _ptr_f64(lcr),
-                                _ptr_f64(lci),
-                                nt,
+                            rc = int(
+                                lib.eval_l2l_low_3d_c(
+                                    par_loc.size,
+                                    par_loc,
+                                    oct_c,
+                                    op.p,
+                                    op_c.p,
+                                    self._max_low_p + 1,
+                                    self._d_pos,
+                                    self._d_neg,
+                                    self._d_off,
+                                    self._c_phi_tab.ravel(),
+                                    self._s_phi_tab.ravel(),
+                                    op.coax_l2l_r.ravel(),
+                                    op.coax_l2l_i.ravel(),
+                                    lr.ravel(),
+                                    li.ravel(),
+                                    lcr.ravel(),
+                                    lci.ravel(),
+                                    nt,
+                                )
                             )
                         elif op.is_high and op_c.is_high:
                             assert (
@@ -9284,24 +4691,26 @@ class WidebandHelmholtz3DFMM:
                                 and op.sh_dn_r is not None
                                 and op.sh_dn_i is not None
                             )
-                            rc = lib.eval_l2l_high_3d_c(
-                                par_loc.size,
-                                _ptr_i32(par_loc),
-                                _ptr_i32(oct_c),
-                                op_c.grid.L,
-                                op_c.grid.n_th,
-                                op_c.grid.n_ph,
-                                op.grid.n_th,
-                                op.grid.n_ph,
-                                _ptr_f64(op.an_even),
-                                _ptr_f64(op.an_odd),
-                                _ptr_f64(op.sh_dn_r),
-                                _ptr_f64(op.sh_dn_i),
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                _ptr_f64(lcr),
-                                _ptr_f64(lci),
-                                nt,
+                            rc = int(
+                                lib.eval_l2l_high_3d_c(
+                                    par_loc.size,
+                                    par_loc,
+                                    oct_c,
+                                    op_c.grid.L,
+                                    op_c.grid.n_th,
+                                    op_c.grid.n_ph,
+                                    op.grid.n_th,
+                                    op.grid.n_ph,
+                                    op.an_even.ravel(),
+                                    op.an_odd.ravel(),
+                                    op.sh_dn_r.ravel(),
+                                    op.sh_dn_i.ravel(),
+                                    lr.ravel(),
+                                    li.ravel(),
+                                    lcr.ravel(),
+                                    lci.ravel(),
+                                    nt,
+                                )
                             )
                         else:
                             assert (
@@ -9311,25 +4720,27 @@ class WidebandHelmholtz3DFMM:
                                 and op.sh_dn_r is not None
                                 and op.sh_dn_i is not None
                             )
-                            rc = lib.eval_high_to_low_l2l_3d_c(
-                                par_loc.size,
-                                _ptr_i32(par_loc),
-                                _ptr_i32(oct_c),
-                                op_c.p,
-                                op.grid.n_th,
-                                op.grid.n_ph,
-                                _ptr_f64(op.bridge_a_r),
-                                _ptr_f64(op.bridge_a_i),
-                                _ptr_f64(op.sh_dn_r),
-                                _ptr_f64(op.sh_dn_i),
-                                _ptr_f64(lr),
-                                _ptr_f64(li),
-                                _ptr_f64(lcr),
-                                _ptr_f64(lci),
-                                nt,
+                            rc = int(
+                                lib.eval_high_to_low_l2l_3d_c(
+                                    par_loc.size,
+                                    par_loc,
+                                    oct_c,
+                                    op_c.p,
+                                    op.grid.n_th,
+                                    op.grid.n_ph,
+                                    op.bridge_a_r.ravel(),
+                                    op.bridge_a_i.ravel(),
+                                    op.sh_dn_r.ravel(),
+                                    op.sh_dn_i.ravel(),
+                                    lr.ravel(),
+                                    li.ravel(),
+                                    lcr.ravel(),
+                                    lci.ravel(),
+                                    nt,
+                                )
                             )
                         if rc != 0:
-                            raise MemoryError("C99 downward L2L failed")
+                            raise MemoryError("Downward L2L failed")
                     else:
                         self._l2l_numpy(
                             ell, op, op_c, l_bufs_c[ell], l_bufs_c[ell + 1]
@@ -9651,45 +5062,95 @@ def direct_helmholtz_3d(
             if pg == 2
             else np.empty(1, dtype=np.float64)
         )
-        skip_ptr = (
-            _ptr_i32(self_skip)
-            if self_skip is not None
-            else ctypes.cast(0, ctypes.POINTER(ctypes.c_int32))
-        )
         nt = int(num_threads) if num_threads is not None else 0
-        lib.eval_direct_3d_c(
-            n_src,
-            _ptr_f64(sx),
-            _ptr_f64(sy),
-            _ptr_f64(sz),
-            n_eval,
-            _ptr_f64(tx),
-            _ptr_f64(ty),
-            _ptr_f64(tz),
-            skip_ptr,
-            1 if has_chg else 0,
-            _ptr_f64(cr),
-            _ptr_f64(ci),
-            1 if has_dip else 0,
-            _ptr_f64(pxr),
-            _ptr_f64(pxi),
-            _ptr_f64(pyr),
-            _ptr_f64(pyi),
-            _ptr_f64(pzr),
-            _ptr_f64(pzi),
-            kc.real,
-            kc.imag,
-            pg,
-            nt,
-            _ptr_f64(pot_r),
-            _ptr_f64(pot_i),
-            _ptr_f64(gx_r),
-            _ptr_f64(gx_i),
-            _ptr_f64(gy_r),
-            _ptr_f64(gy_i),
-            _ptr_f64(gz_r),
-            _ptr_f64(gz_i),
-        )
+        if nt > 0:
+            lib.set_omp_threads_3d_c(nt)
+        if has_chg and not has_dip:
+            if pg == 1:
+                dir_knl = native_c_wideband_3d_kernel(
+                    "direct_helmholtz",
+                    dtype_str="<f8",
+                    parallel=(nt != 1),
+                    is_real_k=(kc.imag == 0.0),
+                )
+                dir_knl(
+                    sx,
+                    sy,
+                    sz,
+                    tx,
+                    ty,
+                    tz,
+                    cr,
+                    ci,
+                    kc.real,
+                    kc.imag,
+                    pot_r,
+                    pot_i,
+                )
+            else:
+                dir_g_knl = native_c_wideband_3d_kernel(
+                    "direct_helmholtz_grad",
+                    dtype_str="<f8",
+                    parallel=(nt != 1),
+                    is_real_k=(kc.imag == 0.0),
+                )
+                dir_g_knl(
+                    sx,
+                    sy,
+                    sz,
+                    tx,
+                    ty,
+                    tz,
+                    cr,
+                    ci,
+                    kc.real,
+                    kc.imag,
+                    pot_r,
+                    pot_i,
+                    gx_r,
+                    gx_i,
+                    gy_r,
+                    gy_i,
+                    gz_r,
+                    gz_i,
+                )
+        else:
+            has_skip = 1 if self_skip is not None else 0
+            skip_arr = self_skip if self_skip is not None else _DUMMY_I32
+            lib.eval_direct_3d_c(
+                n_src,
+                sx,
+                sy,
+                sz,
+                n_eval,
+                tx,
+                ty,
+                tz,
+                has_skip,
+                skip_arr,
+                1 if has_chg else 0,
+                cr,
+                ci,
+                1 if has_dip else 0,
+                pxr,
+                pxi,
+                pyr,
+                pyi,
+                pzr,
+                pzi,
+                kc.real,
+                kc.imag,
+                pg,
+                nt,
+                pot_r,
+                pot_i,
+                gx_r,
+                gx_i,
+                gy_r,
+                gy_i,
+                gz_r,
+                gz_i,
+            )
         pot = (pot_r + 1j * pot_i) * alpha
         if pg == 2:
             grad = np.empty((3, n_eval), dtype=np.complex128)
