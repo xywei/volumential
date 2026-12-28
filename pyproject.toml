@@ -27,6 +27,9 @@ classifiers = [
   "Topic :: Utilities",
 ]
 dependencies = [
+  # Loopty 0.16 sets no upper bound on Lanky, and Lanky 0.14 cannot trace
+  # some kernels written for it. Lift together with the Loopty pin.
+  "lanky>=0.12.1,<0.14",
   "loopty>=0.16.3,<0.17",
   "modepy>=2026.1",
   "numpy",
