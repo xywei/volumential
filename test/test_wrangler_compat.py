@@ -166,7 +166,13 @@ def test_list1_chains_events_without_finishing_queue(ctx_factory, monkeypatch):
         raise AssertionError("execute_list1_loopy must not call queue.finish()")
 
     monkeypatch.setattr(Schedule, "launch", _spy_launch)
-    monkeypatch.setattr(loopty_compiled, "_dedup_events", _spy_dedup)
+    for mod in (
+        loopty_compiled,
+        getattr(loopty_compiled, "core", None),
+        getattr(loopty_compiled, "polymorphic", None),
+    ):
+        if mod is not None and hasattr(mod, "_dedup_events"):
+            monkeypatch.setattr(mod, "_dedup_events", _spy_dedup)
     monkeypatch.setattr(cl.CommandQueue, "finish", _forbid_finish)
     out, evt = execute_list1_loopy(
         wrangler=SimpleNamespace(queue=queue),

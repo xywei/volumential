@@ -273,7 +273,26 @@ class NativeCKernel:
         """Bind fixed host arrays once and return a zero-overhead callable."""
         if self._int_narrow_checks:
             self._check_int_narrowing(args, kwargs)
-        return self._inner.bind(*args, **kwargs)
+        bound: _loopty_nc.BoundNativeCKernel | None = None
+        try:
+            bound = self._inner.bind(*args, **kwargs)
+            return bound
+        finally:
+            # loopty 0.19.0 stashes temporary bind metadata on the compiled
+            # kernel (or dtype-override variant) during _prepare_invocation
+            # without clearing it, which would keep bound arrays alive after
+            # the bound call and its solver are destroyed.
+            owners: list[Any] = [self._inner]
+            if bound is not None:
+                owners.append(getattr(bound, "_kernel", None))
+            for variant in getattr(self._inner, "_variants", {}).values():
+                owners.append(variant)
+            for owner in owners:
+                if (
+                    owner is not None
+                    and getattr(owner, "_last_bind_meta", None) is not None
+                ):
+                    owner._last_bind_meta = None
 
     def checking_once(self, *names: str) -> NativeCKernel:
         """Return a view checking *names* once per live buffer."""
