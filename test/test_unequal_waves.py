@@ -181,7 +181,7 @@ def _run(kind, q, tol, dtype, backend="loopty-c", order=None):
         tables=tables,
         dtype=dt,
         tile=ex.TILE_TASKS,
-        max_tasks=ex.max_tasks(tables, dt, native_c=backend == "loopty-c"),
+        max_tasks=ex.max_tasks(tables, kind, dt, native_c=backend == "loopty-c"),
     )
     reg = eval_regular_solid_harmonics(order, *pts.reshape(-1, 3).T)
     reg = np.asarray(reg).reshape(n_small, -1, (order + 1) ** 2)
@@ -276,13 +276,16 @@ def test_smallest_orders(kind, q):
 # {{{ batches and memory
 
 
-def _random_pairs(n_large: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return small boxes, leaves and positions; each leaf has all 152 of them."""
+def _random_pairs(
+    n_large: int, every: int = 1
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return small boxes, leaves and positions; a leaf has 152 / *every* of them."""
     coords, _ = _model_boxes(3)
     offset = 2 * (2 * coords[:1] + 1) - (2 * coords[1:] + 1)
-    large = np.repeat(np.arange(n_large), 152)
+    offset = offset[::every]
+    large = np.repeat(np.arange(n_large), len(offset))
     # Neighbouring leaves share half of their small boxes.
-    small = np.arange(large.size) - 76 * large
+    small = np.arange(large.size) - len(offset) // 2 * large
     pos = np.concatenate(
         [np.ones((large.size, 1), dtype=int), np.tile(offset, (n_large, 1))], axis=1
     )
@@ -291,7 +294,7 @@ def _random_pairs(n_large: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 @pytest.mark.parametrize("kind", [3, 4])
 @pytest.mark.parametrize("n_large", [1, 7, 120])
-@pytest.mark.parametrize("most", [36, 200])
+@pytest.mark.parametrize("most", [(36, 6), (200, 36), (60, 200), (200, 200)])
 def test_batches(kind, n_large, most):
     """Each pair is in one batch, and no batch has more tasks than allowed."""
     small, large, pos = _random_pairs(n_large)
@@ -299,7 +302,8 @@ def test_batches(kind, n_large, most):
     offset = pos[:, 1:] if kind == 3 else -pos[:, 1:]
     seen = []
     for bat in batches:
-        assert max(bat.src_box.size, bat.n_tgt) <= most + 5
+        assert bat.src_box.size <= most[0] // 6 * 6
+        assert bat.n_tgt <= most[1] // 6 * 6
         assert bat.src_box.size % 6 == bat.n_tgt % 6 == 0
         box = np.full(bat.n_tgt, -1)
         side = np.zeros(bat.n_tgt, dtype=int)
@@ -330,30 +334,47 @@ def test_batches(kind, n_large, most):
 
 @pytest.mark.parametrize("native_c", [True, False])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_wave_memory_does_not_grow_with_the_tree(native_c, dtype, monkeypatch):
-    """The waves of a batch stay below a limit, however many pairs there are."""
+@pytest.mark.parametrize("kind", [3, 4])
+@pytest.mark.parametrize(
+    ("q", "tol", "order"), [(4, 1e-4, 9), (20, 1e-4, 9), (16, 1e-10, 20)]
+)
+def test_work_memory_does_not_grow_with_the_tree(
+    native_c, dtype, kind, q, tol, order, monkeypatch
+):
+    """Each work array stays below the limit, however many pairs there are.
+
+    At high order the largest arrays are not the waves but those between two steps
+    of a leaf. Leaves with few small boxes each make batches with many leaves.
+    """
     monkeypatch.setattr(ex, "host_threads", lambda: 4)
     monkeypatch.setattr(ex, "_DEVICE_WAVE_BYTES", 4 * ex._WAVE_BYTES)
+    limit = 4 * ex._WAVE_BYTES
     dt = np.dtype(dtype)
-    tables = uw.build_wave_tables(9, 4, 1e-4, ex.wave_panel_width(dt), dt.str)
-    most = ex.max_tasks(tables, dt, native_c=native_c)
-    assert most > 36
-    sizes = []
-    for n_large in (40, 160):
-        small, large, pos = _random_pairs(n_large)
+    tables = uw.build_wave_tables(order, q, tol, ex.wave_panel_width(dt), dt.str)
+    most = ex.max_tasks(tables, kind, dt, native_c=native_c)
+    assert min(most) >= 36
+    totals = []
+    for n_large in (5000, 15000):
+        small, large, pos = _random_pairs(n_large, every=19)
         batches = uw.build_wave_batches(
-            3, small, large, pos, tile=ex.TILE_TASKS, max_tasks=most
+            kind, small, large, pos, tile=ex.TILE_TASKS, max_tasks=most
         )
+        ends = [(small.max() + 1, (order + 1) ** 2), (n_large, q**3)]
+        (n_src, n_in), (n_tgt, n_out) = ends if kind == 3 else ends[::-1]
         plan = uw.WavePlan(
-            3, dt, small.size, small.max() + 1, n_large, 100, 64,
-            np.zeros((n_large, 64), np.int32), (), np.zeros(0), tables, batches,
+            kind, dt, small.size, n_src, n_tgt, n_in, n_out,
+            np.zeros((1, 1), np.int32), (), np.zeros(0), tables, batches,
         )  # fmt: skip
         work = ex._work_sizes(plan)
-        waves = {k: n * dt.itemsize for k, n in work.items() if k not in "xy"}
-        assert max(waves["w"], waves["v"]) <= 1.05 * 4 * ex._WAVE_BYTES
-        sizes.append(sum(waves.values()))
-    assert sizes[1] <= 1.02 * sizes[0]
-    assert sizes[1] <= 5 * 4 * ex._WAVE_BYTES
+        used = {k: n * dt.itemsize for k, n in work.items() if k not in "xy"}
+        assert set(used) == {"w", "v", "a", "b"}
+        assert max(used.values()) <= limit
+        totals.append(sum(used.values()))
+    assert totals[1] <= 1.05 * totals[0]
+    if q == 20 and dt == np.float64:
+        # The leaves fill the arrays between two steps, but not half of their waves.
+        assert used["a"] > 0.9 * limit
+        assert used["v" if kind == 3 else "w"] < 0.5 * limit
 
 
 # }}}

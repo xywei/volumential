@@ -5790,7 +5790,8 @@ class ExpM2LConfig:
         Wave-9c native traversal strategy: ``"auto"``, ``"implicit_morton"``,
         ``"dual_tree"``, or ``"explicit_csr"``.
     list4_upsampling:
-        List-4 source upsampling factor (``None`` uses default ``1.5``).
+        List-4 source upsampling factor (``None`` uses default ``1.5``). It has
+        no effect where ``unequal_lists`` takes plane waves, also by ``"auto"``.
     kernel_type:
         Kernel family: ``"laplace"`` or ``"yukawa"``.
     kappa:

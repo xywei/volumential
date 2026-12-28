@@ -703,7 +703,7 @@ class UnequalLists:
                 tables=tables,
                 dtype=dt,
                 tile=ex.TILE_TASKS,
-                max_tasks=ex.max_tasks(tables, dt, native_c=self._native_c),
+                max_tasks=ex.max_tasks(tables, kind, dt, native_c=self._native_c),
             )
         except UnbalancedTreeError:
             if not undecided:

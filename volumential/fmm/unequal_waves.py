@@ -261,6 +261,13 @@ class WaveSide:
             n_panel = step.panels_after(n_panel)
         return total
 
+    def panels(self, n_panel: int) -> list[int]:
+        """Return the panels of a task before the steps and after each of them."""
+        out = [n_panel]
+        for step in self.steps:
+            out.append(step.panels_after(out[-1]))
+        return out
+
     @cached_property
     def index_panels(self) -> np.ndarray:
         """Return :attr:`index` with axes (side, panel, lane)."""
@@ -311,6 +318,17 @@ class WaveTables:
         if kind == 3:
             return self.small_send[axis], self.large_receive[axis]
         return self.large_send[axis], self.small_receive[axis]
+
+    def panels(self, kind: int, axis: int) -> tuple[list[int], list[int]]:
+        """Return the panels of a source task and of a target task at each step.
+
+        The last entry of a source task and the first of a target task are waves.
+        """
+        send, receive = self.sides(kind, axis)
+        return (
+            send.panels(send.index_panels.shape[1]),
+            receive.panels(4 * self.n_wave),
+        )
 
     def nbytes(self, kind: int) -> int:
         """Bytes that List 3 or List 4 uses. Shared steps count once."""
@@ -714,11 +732,14 @@ def wave_directions(offset: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndar
     return axis, side, np.stack(shift, axis=1)
 
 
-def _cuts(src: np.ndarray, tgt: np.ndarray, most: int) -> list[int]:
-    """Cut pairs, sorted by target task, into runs with at most *most* tasks.
+def _cuts(
+    src: np.ndarray, tgt: np.ndarray, most_src: int, most_tgt: int
+) -> list[int]:
+    """Cut pairs, sorted by target task, into runs with a limited number of tasks.
 
-    No run has more than *most* source tasks or target tasks, and no target task is
-    in two runs. *most* must be 36 or more, which one target task may need.
+    No run has more than *most_src* source tasks or *most_tgt* target tasks, and no
+    target task is in two runs. *most_src* must be 36 or more, which one target task
+    may need.
     """
     n = src.size
     order = np.lexsort((np.arange(n), src))
@@ -728,12 +749,12 @@ def _cuts(src: np.ndarray, tgt: np.ndarray, most: int) -> list[int]:
     new_tgt = np.r_[True, tgt[1:] != tgt[:-1]]
     cuts, a = [0], 0
     while a < n:
-        size = 16 * most
+        size = 16 * max(most_src, most_tgt)
         while True:
             b = min(n, a + size)
             n_src = np.cumsum(last[a:b] < a)
             n_tgt = np.cumsum(new_tgt[a:b])
-            over = np.flatnonzero((n_src > most) | (n_tgt > most))
+            over = np.flatnonzero((n_src > most_src) | (n_tgt > most_tgt))
             if over.size or b == n:
                 break
             size *= 2
@@ -752,7 +773,7 @@ def build_wave_batches(
     position: np.ndarray,
     *,
     tile: int,
-    max_tasks: int,
+    max_tasks: tuple[int, int],
 ) -> tuple[WaveBatch, ...]:
     """Sort the pairs of a list into batches.
 
@@ -761,12 +782,17 @@ def build_wave_batches(
     :arg position: ``(refinement, center of the large leaf minus center of the small
         box in half widths of the small box)`` for each pair.
     :arg tile: the number of tasks is filled up to a multiple of this.
-    :arg max_tasks: most source tasks, and most target tasks, in a batch. It bounds
-        the memory of the waves, however large the tree is.
+    :arg max_tasks: most source tasks and most target tasks in a batch, filled up to
+        whole tiles. They bound the memory of the work arrays, however large the tree
+        is. A batch always has room for the 36 sources that one target may have, and
+        for one tile of targets.
     """
     if np.any(position[:, 0] != 1):
         raise UnbalancedTreeError
-    most = max(int(max_tasks), _MAX_FAN)
+    most_src, most_tgt = (
+        max(int(n) // tile * tile, _up(least, tile))
+        for n, least in zip(max_tasks, (_MAX_FAN, 1), strict=True)
+    )
     offset = position[:, 1:] if kind == 3 else -position[:, 1:]
     axis, side, shift = wave_directions(offset)
     src, tgt = (slot_s, slot_l) if kind == 3 else (slot_l, slot_s)
@@ -778,7 +804,7 @@ def build_wave_batches(
         rows = rows[np.lexsort((src[rows], tgt[rows]))]
         if not rows.size:
             continue
-        cuts = _cuts(src[rows], tgt[rows], most)
+        cuts = _cuts(src[rows], tgt[rows], most_src, most_tgt)
         for a, b in pairwise(cuts):
             run = rows[a:b]
             src_task, src_no = np.unique(src[run], return_inverse=True)
@@ -877,7 +903,7 @@ def build_wave_plan(
     tables: WaveTables,
     dtype: Any,
     tile: int,
-    max_tasks: int,
+    max_tasks: tuple[int, int],
 ) -> WavePlan:
     """Build the plane-wave plan of List 3 or List 4.
 

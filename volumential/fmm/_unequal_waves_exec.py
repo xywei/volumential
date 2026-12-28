@@ -42,8 +42,8 @@ if TYPE_CHECKING:
 #: Tasks of a register tile.
 TILE_TASKS: int = 6
 
-#: Bytes of the source waves of a batch, for each thread in C and in total on an
-#: OpenCL device. The target waves take at most as much.
+#: Most bytes of each of the four work arrays of a batch, for each thread in C and in
+#: total on an OpenCL device.
 _WAVE_BYTES: int = 2 * 1024 * 1024
 _DEVICE_WAVE_BYTES: int = 64 * 1024 * 1024
 
@@ -62,11 +62,21 @@ def wave_panel_width(dtype: Any) -> int:
     return 64 // np.dtype(dtype).itemsize
 
 
-def max_tasks(tables: WaveTables, dtype: Any, *, native_c: bool) -> int:
-    """Return the tasks per batch that keep its waves within the byte limits."""
-    per_task = 4 * tables.n_wave * tables.width * np.dtype(dtype).itemsize
+def max_tasks(
+    tables: WaveTables, kind: int, dtype: Any, *, native_c: bool
+) -> tuple[int, int]:
+    """Return the most source tasks and target tasks of a batch.
+
+    They keep the waves and the arrays between two steps within the byte limit. A
+    leaf of high order needs more room between two steps than for its waves.
+    """
     budget = _WAVE_BYTES * host_threads() if native_c else _DEVICE_WAVE_BYTES
-    return budget // per_task
+    budget //= tables.width * np.dtype(dtype).itemsize
+    per_axis = [tables.panels(kind, axis) for axis in range(3)]
+    n_src, n_tgt = (
+        budget // max(map(max, end)) for end in zip(*per_axis, strict=True)
+    )
+    return n_src, n_tgt
 
 
 def _work_sizes(plan: WavePlan) -> dict[str, int]:
@@ -79,22 +89,13 @@ def _work_sizes(plan: WavePlan) -> dict[str, int]:
     size = {"x": plan.n_src * plan.n_in, "y": plan.n_tgt * plan.n_out}
     size |= {"w": 1, "v": 1, "a": 1, "b": 1}
     for batch in plan.batches:
-        sides = tabs.sides(plan.kind, batch.axis)
-        waves = 4 * tabs.n_wave * tabs.width
+        send, receive = tabs.panels(plan.kind, batch.axis)
         n_src, n_tgt = batch.src_box.size, batch.n_tgt
-        size["w"] = max(size["w"], waves * n_src)
-        size["v"] = max(size["v"], waves * n_tgt)
-        between = [1]
-        n_pan = sides[0].index.shape[1] // tabs.width
-        for step in sides[0].steps:
-            between.append(n_pan * n_src)
-            n_pan = step.panels_after(n_pan)
-        n_pan = 4 * tabs.n_wave
-        for step in sides[1].steps:
-            n_pan = step.panels_after(n_pan)
-            between.append(n_pan * n_tgt)
-        most = max(between) * tabs.width
-        size["a"], size["b"] = max(size["a"], most), max(size["b"], most)
+        between = max(max(send[:-1]) * n_src, max(receive[1:]) * n_tgt)
+        size["w"] = max(size["w"], send[-1] * tabs.width * n_src)
+        size["v"] = max(size["v"], receive[0] * tabs.width * n_tgt)
+        for name in ("a", "b"):
+            size[name] = max(size[name], between * tabs.width)
     return size
 
 
