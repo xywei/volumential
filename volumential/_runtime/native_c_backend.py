@@ -447,7 +447,7 @@ def _read_only(arr: np.ndarray) -> np.ndarray:
     view = arr[...]
     owner: Any = arr
     while isinstance(owner, np.ndarray):
-        owner.flags.writeable = False
+        owner.setflags(write=False)
         owner = owner.base
     return view
 
