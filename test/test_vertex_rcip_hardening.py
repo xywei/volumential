@@ -37,6 +37,9 @@ import pytest
 
 from volumential.fmm.vertex_rcip_hardening import (
     TARGET_DISTANCE_BANDS,
+    _build_kite_core_faces,
+    _build_kite_core_step_ops,
+    _build_kite_shell_quads,
     _closest_point_flat_quad,
     _make_flat_parallelogram_face,
     build_orthogonal_kite_polyhedron_domain,
@@ -544,3 +547,153 @@ def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
             res.cost.equiv_fine_matvecs_single_rhs
             < res.cost.uncompressed_fine_solve_equiv_matvecs
         )
+
+
+def test_composite_polar_sinh_quad_gauss_law_skewed_apex_interior_exterior() -> None:
+    """Gauss-law D[1] holds to <1e-10 inside and <1e-12 outside at 1e-6 from apex."""
+    for builder in (
+        wrap_cube_hardened_domain,
+        make_skewed_tetrahedron_domain,
+        make_unseen_asymmetric_4face_pyramid_domain,
+        make_unseen_oblique_triangular_prism_domain,
+    ):
+        hdom = builder()
+        dom = hdom.domain
+        v0 = dom.clusters[0].anchor
+        in_dir = dom.interior_target - v0
+        in_dir = in_dir / float(np.linalg.norm(in_dir))
+        pts = np.vstack(
+            [
+                dom.interior_target[None, :],
+                (v0 + 1e-6 * in_dir)[None, :],
+                (v0 - 1e-6 * in_dir)[None, :],
+                (v0 - 0.20 * in_dir)[None, :],
+            ]
+        )
+        u = np.zeros(len(pts), dtype=float)
+        for cl in dom.clusters:
+            for face in cl.faces:
+                blk = eval_face_quad_block_hardened(
+                    pts,
+                    face,
+                    0.0,
+                    1.0,
+                    0.0,
+                    1.0,
+                    8,
+                    "laplace",
+                    0.0,
+                    high_accuracy_close=True,
+                )
+                u += np.sum(blk, axis=1)
+        assert abs(u[0] + 1.0) < 1e-13
+        assert abs(u[1] + 1.0) < 1e-10
+        assert abs(u[2]) < 1e-12
+        assert abs(u[3]) < 1e-14
+
+
+def test_kite_vertex_prolongation_restriction_conditioning_high_core() -> None:
+    """Matched smooth-shell kite order keeps PW@P=I and max|PW| conditioned."""
+    hdom = make_skewed_tetrahedron_domain()
+    assert hdom.kite_cluster_specs is not None
+    for vid in range(4):
+        fdatas = hdom.kite_cluster_specs[vid]["fdatas"]
+        e_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for fi, fd in enumerate(fdatas):
+            e_map.setdefault(fd["e1"], []).append((fi, 1))
+            e_map.setdefault(fd["e2"], []).append((fi, 2))
+        edge_pairs = []
+        for ek, lst in sorted(e_map.items()):
+            (fa, wa), (fb, wb) = lst
+            fda, fdb = fdatas[fa], fdatas[fb]
+            ang = math.acos(
+                float(np.clip(-np.dot(fda["n_out"], fdb["n_out"]), -1.0, 1.0))
+            )
+            dih = (
+                (2.0 * math.pi - ang)
+                if float(np.dot(fdb[f"m{wb}"], fda["n_out"])) > 0.0
+                else ang
+            )
+            h_in = 0.5 * min(fda["h_k"], fdb["h_k"])
+            edge_pairs.append((ek, fa, wa, fb, wb, dih, h_in))
+        for p_sh, p_co, p_ed in ((5, 8, 10), (6, 9, 12)):
+            c1 = _build_kite_core_faces(1.0, fdatas=fdatas)
+            ch = _build_kite_core_faces(0.5, fdatas=fdatas)
+            sh = _build_kite_shell_quads(
+                0.5,
+                1.0,
+                fdatas=fdatas,
+                edge_pairs_k=edge_pairs,
+                p=p_sh,
+                p_edge=p_ed,
+                p_smooth=p_co,
+            )
+            p_step, pw_step = _build_kite_core_step_ops(c1, ch, sh, p_co)
+            err_id = float(
+                np.max(np.abs(pw_step @ p_step - np.eye(p_step.shape[1])))
+            )
+            assert err_id < 1e-12
+            assert float(np.max(np.abs(pw_step))) < 25.0
+
+
+def test_vertex_rcip_very_close_to_surface_accuracy_upgrade() -> None:
+    """Anisotropic edge + exact multilevel RHS closes 3D vertex close-eval gap."""
+    h_cube = wrap_cube_hardened_domain()
+    srcs_c = make_five_exterior_sources(h_cube)[:2]
+    res_plain = solve_hardened_3d_vertex_rcip(
+        h_cube,
+        pde="laplace",
+        param=0.0,
+        p_shell=4,
+        p_core=6,
+        p_edge=4,
+        l_rhs_exact=0,
+        n_sub=16,
+        sources=srcs_c[:1],
+        n_targets_per_band=3,
+    )
+    res_up = solve_hardened_3d_vertex_rcip(
+        h_cube,
+        pde="laplace",
+        param=0.0,
+        p_shell=5,
+        p_core=8,
+        p_edge=10,
+        l_rhs_exact=4,
+        n_sub=16,
+        sources=srcs_c,
+        n_targets_per_band=3,
+    )
+    assert res_up.metadata["p_edge"] == 10
+    assert res_up.metadata["l_rhs_exact"] == 4
+    assert res_up.err_interior_mean < 1e-10
+    assert res_up.err_near_vertex_max < 2e-7
+    assert res_up.per_source_summary[0]["err_near_vertex"] < (
+        0.01 * res_plain.per_source_summary[0]["err_near_vertex"]
+    )
+    assert res_up.overall_median_err < 1e-7
+    assert res_up.overall_max_err < 2e-5
+    assert res_up.cost.equiv_fine_matvecs_single_rhs < 0.5
+
+    h_tet = make_skewed_tetrahedron_domain()
+    srcs_t = make_five_exterior_sources(h_tet)[:1]
+    res_tet = solve_hardened_3d_vertex_rcip(
+        h_tet,
+        pde="laplace",
+        param=0.0,
+        p_shell=4,
+        p_core=6,
+        p_edge=10,
+        l_rhs_exact=4,
+        n_sub=16,
+        sources=srcs_t,
+        n_targets_per_band=3,
+    )
+    assert res_tet.err_interior_mean < 2e-8
+    assert res_tet.err_near_vertex_max < 1e-5
+    assert res_tet.overall_median_err < 1e-6
+    assert res_tet.overall_max_err < 1e-4
+    assert (
+        res_tet.cost.equiv_fine_matvecs_single_rhs
+        < res_tet.cost.uncompressed_fine_solve_equiv_matvecs
+    )
