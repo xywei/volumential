@@ -518,8 +518,9 @@ linkcheck_ignore = [
     # The same for the reference in ``volumential.fmm.list1_fold``: the DOI
     # resolves, and the publisher then answers a CI runner with 403.
     r"https?://doi\.org/10\.1177/1094342020964857/?$",
-    # The same for a reference in the design note on List 3 and List 4.
+    # The same for two references in the design note on List 3 and List 4.
     r"https?://doi\.org/10\.1145/2898349/?$",
+    r"https?://doi\.org/10\.1137/23M1572453/?$",
     # The sphinx-autobuild preview server, which exists only while a
     # contributor is running it.
     r"https?://(127\.0\.0\.1|localhost)(:\d+)?/?.*",
