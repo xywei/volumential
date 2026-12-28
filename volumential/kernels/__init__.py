@@ -4,30 +4,20 @@
 Contains zero imports from :mod:`volumential.mesh`, :mod:`volumential.tables`,
 :mod:`volumential.fmm`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.
+
+Pure-CPU modules (:mod:`~volumential.kernels.gaussian`,
+:mod:`~volumential.kernels.greens`,
+:mod:`~volumential.kernels.special_functions`) load with core dependencies
+only. Symbolic :mod:`sumpy`/:mod:`pymbolic`/:mod:`pyopencl` helpers
+(:mod:`~volumential.kernels.free_space`, :mod:`~volumential.kernels.symmetry`)
+are resolved lazily so core-only installs stay lightweight.
 """
 
-from volumential.kernels.free_space import (
-    CahnHilliardKernel,
-    ConstantKernel,
-    FractionalLaplacianExterior,
-    FractionalLaplacianKernel,
-    RieszPotentialKernel,
-    _CahnHilliardLaplacianKernel,
-    _Component,
-    _FractionalOffDiagonalKernel,
-    biot_savart,
-    fractional_laplacian_constant,
-    kelvin_displacement,
-    kelvin_stress,
-    maxwell_curl,
-    maxwell_vector_potential,
-    radial_basis,
-    riesz_potential_constant,
-    stokes_pressure,
-    stokes_stress,
-    stokes_velocity,
-    sum_of_gaussians,
-)
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
 from volumential.kernels.gaussian import (
     GaussianComponent,
     GaussianMixture,
@@ -69,16 +59,47 @@ from volumential.kernels.special_functions import (
     schmidt_recurrence_tables,
     total_degree_multi_indices,
 )
-from volumential.kernels.symmetry import (
-    CASE_ENCODING_BIAS_DEFAULT,
-    KernelScalingPolicy,
-    check_single_table_source_levels,
-    get_kernel_scaling_policy,
-    inferred_scaling_spec,
-    scaling_power_and_log_flag,
-    warn_case_encoding_drift,
+
+
+_FREE_SPACE_EXPORTS = (
+    "CahnHilliardKernel",
+    "ConstantKernel",
+    "FractionalLaplacianExterior",
+    "FractionalLaplacianKernel",
+    "RieszPotentialKernel",
+    "_CahnHilliardLaplacianKernel",
+    "_Component",
+    "_FractionalOffDiagonalKernel",
+    "biot_savart",
+    "fractional_laplacian_constant",
+    "kelvin_displacement",
+    "kelvin_stress",
+    "maxwell_curl",
+    "maxwell_vector_potential",
+    "radial_basis",
+    "riesz_potential_constant",
+    "stokes_pressure",
+    "stokes_stress",
+    "stokes_velocity",
+    "sum_of_gaussians",
 )
 
+_SYMMETRY_EXPORTS = (
+    "CASE_ENCODING_BIAS_DEFAULT",
+    "KernelScalingPolicy",
+    "check_single_table_source_levels",
+    "get_kernel_scaling_policy",
+    "inferred_scaling_spec",
+    "scaling_power_and_log_flag",
+    "warn_case_encoding_drift",
+)
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset({"free_space", "symmetry"})
+
+_LAZY_EXPORTS: dict[str, str] = {
+    **dict.fromkeys(_FREE_SPACE_EXPORTS, "volumential.kernels.free_space"),
+    **dict.fromkeys(_SYMMETRY_EXPORTS, "volumential.kernels.symmetry"),
+}
 
 __all__ = [
     "CASE_ENCODING_BIAS_DEFAULT",
@@ -141,3 +162,22 @@ __all__ = [
     "total_degree_multi_indices",
     "warn_case_encoding_drift",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional symbolic/OpenCL kernel submodules and symbols."""
+    if name in _LAZY_SUBMODULES:
+        mod = importlib.import_module(f"volumential.kernels.{name}")
+        globals()[name] = mod
+        return mod
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is not None:
+        val = getattr(importlib.import_module(mod_name), name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Return sorted module attributes including lazy re-exports."""
+    return sorted({*globals(), *__all__, *_LAZY_SUBMODULES})

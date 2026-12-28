@@ -16,9 +16,17 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array
-from sumpy.kernel import AxisSourceDerivative, DirectionalSourceDerivative
+
+try:
+    import pyopencl as cl
+    import pyopencl.array
+    from sumpy.kernel import AxisSourceDerivative, DirectionalSourceDerivative
+except ImportError as exc:
+    raise ImportError(
+        "volumential.kernels.symmetry requires optional GPU/BIE kernel "
+        "dependencies ('pyopencl' and 'sumpy'). "
+        "Install volumential[inducer] (or volumential[gpu] and volumential[bie])."
+    ) from exc
 
 from volumential._runtime.device import (
     _array_layout_cache_token,

@@ -13,11 +13,44 @@ import os
 import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+class _MissingOptionalModule:
+    """Lazy placeholder that raises an actionable ImportError when accessed."""
+
+    def __init__(self, package: str, extra: str) -> None:
+        self._package = package
+        self._extra = extra
+
+    def __getattr__(self, name: str) -> Any:
+        raise ImportError(
+            f"Optional dependency {self._package!r} is required for OpenCL/GPU "
+            f"functionality (missing attribute {name!r}). "
+            f"Install volumential[{self._extra}] (or volumential[inducer])."
+        )
+
+
+try:
+    import pyopencl as _cl_mod
+    import pyopencl.array as _cla_mod
+except ImportError:
+    _HAS_PYOPENCL = False
+    cl: Any = _MissingOptionalModule("pyopencl", "gpu")
+    cla: Any = _MissingOptionalModule("pyopencl", "gpu")
+    _CL_ARRAY_TYPE: tuple[type, ...] | type = ()
+else:
+    _HAS_PYOPENCL = True
+    cl = _cl_mod
+    cla = _cla_mod
+    _CL_ARRAY_TYPE = _cla_mod.Array
 
 
 DEFAULT_GPU_WG_SIZE = 64
@@ -33,7 +66,7 @@ def to_host(queue: cl.CommandQueue | None, ary: Any) -> np.ndarray:
     ``.get``), copies it to host via *queue* (or the array's own queue when
     *queue* is ``None``). Otherwise returns ``np.asarray(ary)``.
     """
-    if isinstance(ary, cla.Array):
+    if isinstance(ary, _CL_ARRAY_TYPE):
         return np.asarray(ary.get(queue=queue))
     if hasattr(ary, "with_queue") and queue is not None:
         return np.asarray(ary.with_queue(queue).get())
@@ -57,7 +90,7 @@ def to_device(
     If *ary* is already a :class:`pyopencl.array.Array`, returns it without
     copying when *dtype* and contiguity already match.
     """
-    if isinstance(ary, cla.Array):
+    if isinstance(ary, _CL_ARRAY_TYPE):
         if ary.context != queue.context:
             host = np.asarray(ary.get(queue=ary.queue), dtype=dtype)
             if contiguous:
@@ -82,7 +115,12 @@ def require_cl_array(
     contiguous: bool = False,
 ) -> cla.Array:
     """Validate that *ary* is a :class:`pyopencl.array.Array` (optionally C-contiguous)."""
-    if not isinstance(ary, cla.Array):
+    if not _HAS_PYOPENCL:
+        raise ImportError(
+            "Optional dependency 'pyopencl' is required for OpenCL/GPU arrays. "
+            "Install volumential[gpu] (or volumential[inducer])."
+        )
+    if not isinstance(ary, _CL_ARRAY_TYPE):
         raise TypeError(
             f"{name} must be a pyopencl.array.Array, got {type(ary).__name__}"
         )
@@ -98,7 +136,7 @@ def ensure_contiguous_device(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cla.Array:
     """Return *arr* as a C-contiguous device array, preserving offset views."""
-    if isinstance(arr, cla.Array):
+    if isinstance(arr, _CL_ARRAY_TYPE):
         if arr.flags.c_contiguous:
             return arr
         if not arr.flags.forc:
@@ -135,7 +173,7 @@ def _array_layout_cache_token(
     *queue* is given its identity is part of the token as well. Any other
     object is identified by ``id``.
     """
-    if isinstance(ary, cla.Array):
+    if isinstance(ary, _CL_ARRAY_TYPE):
         base_data = getattr(ary, "base_data", None)
         int_ptr = getattr(base_data, "int_ptr", None)
         if int_ptr is not None:
@@ -286,7 +324,7 @@ def collect_events(
     if wait_for:
         events.extend(evt for evt in wait_for if evt is not None)
     for arr in arrays:
-        if isinstance(arr, cla.Array):
+        if isinstance(arr, _CL_ARRAY_TYPE):
             events.extend(getattr(arr, "events", ()))
     return events
 
@@ -405,8 +443,10 @@ def device_supports_fp64(device: Any) -> bool:
     return has_khr_fp64 or has_double_config
 
 
-def select_fp64_device(cl_module: Any = cl) -> Any:
+def select_fp64_device(cl_module: Any = None) -> Any:
     """Select an fp64-capable OpenCL device, preferring native GPUs then CPUs."""
+    if cl_module is None:
+        cl_module = cl
     try:
         platforms = cl_module.get_platforms()
     except cl_module.LogicError as exc:
@@ -429,7 +469,7 @@ def select_fp64_device(cl_module: Any = cl) -> Any:
     raise RuntimeError("No OpenCL GPU/CPU device with fp64 support found")
 
 
-def create_fp64_context(cl_module: Any = cl) -> Any:
+def create_fp64_context(cl_module: Any = None) -> Any:
     """Create a single-device fp64 OpenCL context, honoring ``PYOPENCL_CTX``.
 
     When ``PYOPENCL_CTX`` is set, creates a context for exactly the one device
@@ -437,6 +477,8 @@ def create_fp64_context(cl_module: Any = cl) -> Any:
     fp64-capable GPU (preferring native platforms over PoCL) and falls back to
     an fp64-capable CPU.
     """
+    if cl_module is None:
+        cl_module = cl
     if not os.environ.get("PYOPENCL_CTX"):
         return cl_module.Context([select_fp64_device(cl_module)])
 
@@ -477,7 +519,7 @@ def inverse_id_map(
     queue: cl.CommandQueue, mapped_ids: np.ndarray | cla.Array
 ) -> np.ndarray | cla.Array:
     """Return the inverse permutation of *mapped_ids*, preserving host/device kind."""
-    if isinstance(mapped_ids, cla.Array):
+    if isinstance(mapped_ids, _CL_ARRAY_TYPE):
         if mapped_ids.ndim == 1 and int(mapped_ids.size) < (1 << 31):
             from volumential._runtime.tensor_ops import invert_permutation
 
@@ -506,7 +548,7 @@ def tree_order_self_map(
     A device array already uses tree ordering. A value of ``-1`` includes every
     source for that target.
     """
-    is_dev = isinstance(mapping, cla.Array)
+    is_dev = isinstance(mapping, _CL_ARRAY_TYPE)
     arr = mapping if is_dev else np.asarray(mapping)
     if arr.shape != (tree.ntargets,) or arr.dtype.kind not in "iu":
         raise ValueError(
@@ -551,12 +593,12 @@ def direct_self_map(
 
 def _queue_from_array_like(ary: Any) -> cl.CommandQueue | None:
     """Command queue carried by *ary*, looking inside object arrays."""
-    if isinstance(ary, cla.Array):
+    if isinstance(ary, _CL_ARRAY_TYPE):
         return ary.queue
 
     if isinstance(ary, np.ndarray) and ary.dtype == object:
         for entry in ary.flat:
-            if isinstance(entry, cla.Array):
+            if isinstance(entry, _CL_ARRAY_TYPE):
                 return entry.queue
 
     return None

@@ -11,13 +11,21 @@ from itertools import permutations, product
 from math import atan2, cos, exp, expm1, isfinite, lgamma, log, log1p, pi
 
 import numpy as np
-from pymbolic import var
-from pymbolic.mapper import WalkMapper
-from pymbolic.mapper.substitutor import substitute
-from pymbolic.primitives import make_sym_vector
 from scipy.integrate import quad
-from sumpy.kernel import ExpressionKernel
-from sumpy.symbolic import pymbolic_real_norm_2
+
+try:
+    from pymbolic import var
+    from pymbolic.mapper import WalkMapper
+    from pymbolic.mapper.substitutor import substitute
+    from pymbolic.primitives import make_sym_vector
+    from sumpy.kernel import ExpressionKernel
+    from sumpy.symbolic import pymbolic_real_norm_2
+except ImportError as exc:
+    raise ImportError(
+        "volumential.kernels.free_space requires optional symbolic kernel "
+        "dependencies ('pymbolic' and 'sumpy'). "
+        "Install volumential[bie] or volumential[inducer]."
+    ) from exc
 
 
 @dataclass(frozen=True, repr=False)
