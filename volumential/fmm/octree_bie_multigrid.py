@@ -773,6 +773,99 @@ void mg_compute_block_norms_f64(
     }
 }
 
+static int mg_blocked_lu_f64(double *lu, int64_t *piv, int64_t n) {
+    const int64_t nb = 32;
+    const int64_t jb_col = 128;
+    for (int64_t jb = 0; jb < n; jb += nb) {
+        int64_t j_end = (jb + nb < n) ? (jb + nb) : n;
+        /* 1. Panel factorization on cols jb .. j_end - 1 */
+        for (int64_t col = jb; col < j_end; ++col) {
+            int64_t p_row = col;
+            double max_a = fabs(lu[(size_t)col * (size_t)n + (size_t)col]);
+            for (int64_t r = col + 1; r < n; ++r) {
+                double v = fabs(lu[(size_t)r * (size_t)n + (size_t)col]);
+                if (v > max_a) {
+                    max_a = v;
+                    p_row = r;
+                }
+            }
+            if (!(max_a > 1e-13)) {
+                return 1;
+            }
+            if (p_row != col) {
+                double *r1 = lu + (size_t)col * (size_t)n;
+                double *r2 = lu + (size_t)p_row * (size_t)n;
+                for (int64_t j = 0; j < n; ++j) {
+                    double t = r1[j]; r1[j] = r2[j]; r2[j] = t;
+                }
+                int64_t tp = piv[col]; piv[col] = piv[p_row]; piv[p_row] = tp;
+            }
+            const double *rc = lu + (size_t)col * (size_t)n;
+            double inv_p = 1.0 / rc[col];
+            for (int64_t r = col + 1; r < n; ++r) {
+                double *rr = lu + (size_t)r * (size_t)n;
+                double f = rr[col] * inv_p;
+                rr[col] = f;
+                if (f != 0.0) {
+                    for (int64_t j = col + 1; j < j_end; ++j) {
+                        rr[j] -= f * rc[j];
+                    }
+                }
+            }
+        }
+        if (j_end >= n) break;
+        /* 2. Right panel TRSM: L11 * U12 = A12 */
+        for (int64_t i = jb + 1; i < j_end; ++i) {
+            double *ri = lu + (size_t)i * (size_t)n;
+            for (int64_t k = jb; k < i; ++k) {
+                double lik = ri[k];
+                if (lik == 0.0) continue;
+                const double *rk = lu + (size_t)k * (size_t)n;
+                for (int64_t j = j_end; j < n; ++j) {
+                    ri[j] -= lik * rk[j];
+                }
+            }
+        }
+        /* 3. L1-tiled 4-row-unrolled trailing GEMM: A22 -= L21 * U12 */
+        for (int64_t j0 = j_end; j0 < n; j0 += jb_col) {
+            int64_t j1 = (j0 + jb_col < n) ? (j0 + jb_col) : n;
+            int64_t r = j_end;
+            for (; r + 4 <= n; r += 4) {
+                double *a0 = lu + (size_t)(r + 0) * (size_t)n;
+                double *a1 = lu + (size_t)(r + 1) * (size_t)n;
+                double *a2 = lu + (size_t)(r + 2) * (size_t)n;
+                double *a3 = lu + (size_t)(r + 3) * (size_t)n;
+                for (int64_t k = jb; k < j_end; ++k) {
+                    double l0 = a0[k];
+                    double l1 = a1[k];
+                    double l2 = a2[k];
+                    double l3 = a3[k];
+                    const double *uk = lu + (size_t)k * (size_t)n;
+                    for (int64_t j = j0; j < j1; ++j) {
+                        double u = uk[j];
+                        a0[j] -= l0 * u;
+                        a1[j] -= l1 * u;
+                        a2[j] -= l2 * u;
+                        a3[j] -= l3 * u;
+                    }
+                }
+            }
+            for (; r < n; ++r) {
+                double *ar = lu + (size_t)r * (size_t)n;
+                for (int64_t k = jb; k < j_end; ++k) {
+                    double lr = ar[k];
+                    if (lr == 0.0) continue;
+                    const double *uk = lu + (size_t)k * (size_t)n;
+                    for (int64_t j = j0; j < j1; ++j) {
+                        ar[j] -= lr * uk[j];
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 void mg_batch_invert_blocks_f64(
     int n_blocks,
     const int64_t *sizes,
@@ -793,7 +886,9 @@ void mg_batch_invert_blocks_f64(
     #pragma omp parallel
     {
         size_t lu_cap = 0;
+        size_t piv_cap = 0;
         double *lu = NULL;
+        int64_t *piv = NULL;
         #pragma omp for schedule(dynamic, 16)
         for (int b = 0; b < n_blocks; ++b) {
             int64_t n = sizes[b];
@@ -811,6 +906,15 @@ void mg_batch_invert_blocks_f64(
                 lu = nlu;
                 lu_cap = nn;
             }
+            if ((size_t)n > piv_cap) {
+                int64_t *npiv = (int64_t *)realloc(piv, (size_t)n * sizeof(int64_t));
+                if (!npiv) {
+                    status_flags[b] = 1;
+                    continue;
+                }
+                piv = npiv;
+                piv_cap = (size_t)n;
+            }
             const double *src = in_blocks + (size_t)offsets[b];
             double *inv = out_inv + (size_t)offsets[b];
             if (symmetrize) {
@@ -825,78 +929,200 @@ void mg_batch_invert_blocks_f64(
             } else {
                 memcpy(lu, src, nn * sizeof(double));
             }
-            memset(inv, 0, nn * sizeof(double));
             for (int64_t i = 0; i < n; ++i) {
-                inv[(size_t)i * (size_t)n + (size_t)i] = 1.0;
+                piv[i] = i;
             }
-            /* Gauss-Jordan with partial pivoting */
-            int fail = 0;
-            for (int64_t col = 0; col < n; ++col) {
-                int64_t piv = col;
-                double max_a = fabs(lu[(size_t)col * (size_t)n + (size_t)col]);
-                for (int64_t r = col + 1; r < n; ++r) {
-                    double v = fabs(lu[(size_t)r * (size_t)n + (size_t)col]);
-                    if (v > max_a) {
-                        max_a = v;
-                        piv = r;
-                    }
-                }
-                if (!(max_a > 1e-13)) {
-                    fail = 1;
-                    break;
-                }
-                if (piv != col) {
-                    double *r1 = lu + (size_t)col * (size_t)n;
-                    double *r2 = lu + (size_t)piv * (size_t)n;
-                    double *i1 = inv + (size_t)col * (size_t)n;
-                    double *i2 = inv + (size_t)piv * (size_t)n;
-                    for (int64_t j = col; j < n; ++j) {
-                        double t = r1[j]; r1[j] = r2[j]; r2[j] = t;
-                    }
-                    for (int64_t j = 0; j < n; ++j) {
-                        double t = i1[j]; i1[j] = i2[j]; i2[j] = t;
-                    }
-                }
-                double *rc = lu + (size_t)col * (size_t)n;
-                double *ic = inv + (size_t)col * (size_t)n;
-                double inv_p = 1.0 / rc[col];
-                rc[col] = 1.0;
-                for (int64_t j = col + 1; j < n; ++j) {
-                    rc[j] *= inv_p;
-                }
-                for (int64_t j = 0; j < n; ++j) {
-                    ic[j] *= inv_p;
-                }
-                for (int64_t r = 0; r < n; ++r) {
-                    if (r == col) continue;
-                    double *rr = lu + (size_t)r * (size_t)n;
-                    double f = rr[col];
-                    if (f == 0.0) continue;
-                    rr[col] = 0.0;
-                    for (int64_t j = col + 1; j < n; ++j) {
-                        rr[j] -= f * rc[j];
-                    }
-                    double *ir = inv + (size_t)r * (size_t)n;
-                    for (int64_t j = 0; j < n; ++j) {
-                        ir[j] -= f * ic[j];
-                    }
-                }
-            }
-            if (!fail && symmetrize) {
+            /* Blocked partial-pivoted LU factorization (P * A = L * U) */
+            int fail = mg_blocked_lu_f64(lu, piv, n);
+            if (!fail) {
+                memset(inv, 0, nn * sizeof(double));
                 for (int64_t i = 0; i < n; ++i) {
-                    for (int64_t j = i + 1; j < n; ++j) {
-                        double avg = 0.5 * (
-                            inv[(size_t)i * (size_t)n + (size_t)j]
-                            + inv[(size_t)j * (size_t)n + (size_t)i]
-                        );
-                        inv[(size_t)i * (size_t)n + (size_t)j] = avg;
-                        inv[(size_t)j * (size_t)n + (size_t)i] = avg;
+                    inv[(size_t)i * (size_t)n + (size_t)piv[i]] = 1.0;
+                }
+                /* Forward solve L * Y = P * I */
+                for (int64_t i = 1; i < n; ++i) {
+                    const double *lrow = lu + (size_t)i * (size_t)n;
+                    double *irow = inv + (size_t)i * (size_t)n;
+                    for (int64_t k = 0; k < i; ++k) {
+                        double lik = lrow[k];
+                        if (lik == 0.0) continue;
+                        const double *krow = inv + (size_t)k * (size_t)n;
+                        for (int64_t j = 0; j < n; ++j) {
+                            irow[j] -= lik * krow[j];
+                        }
+                    }
+                }
+                /* Backward solve U * X = Y */
+                for (int64_t i = n - 1; i >= 0; --i) {
+                    const double *urow = lu + (size_t)i * (size_t)n;
+                    double *irow = inv + (size_t)i * (size_t)n;
+                    for (int64_t k = i + 1; k < n; ++k) {
+                        double uik = urow[k];
+                        if (uik == 0.0) continue;
+                        const double *krow = inv + (size_t)k * (size_t)n;
+                        for (int64_t j = 0; j < n; ++j) {
+                            irow[j] -= uik * krow[j];
+                        }
+                    }
+                    double inv_d = 1.0 / urow[i];
+                    for (int64_t j = 0; j < n; ++j) {
+                        irow[j] *= inv_d;
+                    }
+                }
+                if (symmetrize) {
+                    for (int64_t i = 0; i < n; ++i) {
+                        for (int64_t j = i + 1; j < n; ++j) {
+                            double avg = 0.5 * (
+                                inv[(size_t)i * (size_t)n + (size_t)j]
+                                + inv[(size_t)j * (size_t)n + (size_t)i]
+                            );
+                            inv[(size_t)i * (size_t)n + (size_t)j] = avg;
+                            inv[(size_t)j * (size_t)n + (size_t)i] = avg;
+                        }
                     }
                 }
             }
             status_flags[b] = fail;
         }
         free(lu);
+        free(piv);
+    }
+}
+
+void mg_batch_ras_own_rows_f64(
+    int n_patches,
+    const int64_t *sizes,
+    const int64_t *own_starts,
+    const int64_t *own_ends,
+    const int64_t *in_offsets,
+    const int64_t *out_offsets,
+    const double *in_mats,
+    double *out_rows,
+    int32_t *status_flags,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel
+    {
+        size_t lu_cap = 0;
+        size_t rhs_cap = 0;
+        size_t piv_cap = 0;
+        double *lu = NULL;
+        double *rhs = NULL;
+        int64_t *piv = NULL;
+        #pragma omp for schedule(dynamic, 1)
+        for (int p = 0; p < n_patches; ++p) {
+            int64_t n = sizes[p];
+            int64_t o0 = own_starts[p];
+            int64_t o1 = own_ends[p];
+            int64_t n_own = o1 - o0;
+            if (n <= 0 || n_own <= 0) {
+                status_flags[p] = 0;
+                continue;
+            }
+            size_t nn = (size_t)n * (size_t)n;
+            size_t nr = (size_t)n * (size_t)n_own;
+            if (nn > lu_cap) {
+                double *nlu = (double *)realloc(lu, nn * sizeof(double));
+                if (!nlu) {
+                    status_flags[p] = 1;
+                    continue;
+                }
+                lu = nlu;
+                lu_cap = nn;
+            }
+            if (nr > rhs_cap) {
+                double *nrhs = (double *)realloc(rhs, nr * sizeof(double));
+                if (!nrhs) {
+                    status_flags[p] = 1;
+                    continue;
+                }
+                rhs = nrhs;
+                rhs_cap = nr;
+            }
+            if ((size_t)n > piv_cap) {
+                int64_t *npiv = (int64_t *)realloc(piv, (size_t)n * sizeof(int64_t));
+                if (!npiv) {
+                    status_flags[p] = 1;
+                    continue;
+                }
+                piv = npiv;
+                piv_cap = (size_t)n;
+            }
+            /* Transpose A into lu so we solve A^T X = E_own */
+            const double *src = in_mats + (size_t)in_offsets[p];
+            for (int64_t i = 0; i < n; ++i) {
+                for (int64_t j = 0; j < n; ++j) {
+                    lu[(size_t)i * (size_t)n + (size_t)j] =
+                        src[(size_t)j * (size_t)n + (size_t)i];
+                }
+                piv[i] = i;
+            }
+            int fail = mg_blocked_lu_f64(lu, piv, n);
+            if (!fail) {
+                memset(rhs, 0, nr * sizeof(double));
+                int64_t first_nz = n;
+                for (int64_t i = 0; i < n; ++i) {
+                    int64_t orig_r = piv[i];
+                    if (orig_r >= o0 && orig_r < o1) {
+                        rhs[(size_t)i * (size_t)n_own + (size_t)(orig_r - o0)] = 1.0;
+                        if (i < first_nz) first_nz = i;
+                    }
+                }
+                /* Forward solve L * Y = P * E_own (skip leading zero rows) */
+                for (int64_t i = first_nz + 1; i < n; ++i) {
+                    const double *lrow = lu + (size_t)i * (size_t)n;
+                    double *rrow = rhs + (size_t)i * (size_t)n_own;
+                    for (int64_t k = first_nz; k < i; ++k) {
+                        double lik = lrow[k];
+                        if (lik == 0.0) continue;
+                        const double *krow = rhs + (size_t)k * (size_t)n_own;
+                        for (int64_t c = 0; c < n_own; ++c) {
+                            rrow[c] -= lik * krow[c];
+                        }
+                    }
+                }
+                /* Backward solve U * X = Y */
+                for (int64_t i = n - 1; i >= 0; --i) {
+                    const double *urow = lu + (size_t)i * (size_t)n;
+                    double *rrow = rhs + (size_t)i * (size_t)n_own;
+                    for (int64_t k = i + 1; k < n; ++k) {
+                        double uik = urow[k];
+                        if (uik == 0.0) continue;
+                        const double *krow = rhs + (size_t)k * (size_t)n_own;
+                        for (int64_t c = 0; c < n_own; ++c) {
+                            rrow[c] -= uik * krow[c];
+                        }
+                    }
+                    double inv_d = 1.0 / urow[i];
+                    for (int64_t c = 0; c < n_own; ++c) {
+                        rrow[c] *= inv_d;
+                    }
+                }
+                /* Transpose X (n x n_own) into out_rows (n_own x n) */
+                double *dst = out_rows + (size_t)out_offsets[p];
+                for (int64_t c = 0; c < n_own; ++c) {
+                    double *drow = dst + (size_t)c * (size_t)n;
+                    for (int64_t i = 0; i < n; ++i) {
+                        double val = rhs[(size_t)i * (size_t)n_own + (size_t)c];
+                        if (!isfinite(val)) {
+                            fail = 1;
+                        }
+                        drow[i] = val;
+                    }
+                }
+            }
+            status_flags[p] = fail;
+        }
+        free(lu);
+        free(rhs);
+        free(piv);
     }
 }
 
@@ -955,7 +1181,10 @@ void mg_project_maue_leaf_list1_f64(
     int r_pad,
     const int64_t *list1_tgt,
     const int64_t *list1_src,
+    const int64_t *rev_pair_idx,
     const int64_t *leaf_ranks,
+    const int64_t *leaf_starts,
+    const int64_t *leaf_ends,
     const int64_t *aq_starts,
     const int64_t *aq_ends,
     const double *aq_xyz,
@@ -963,6 +1192,16 @@ void mg_project_maue_leaf_list1_f64(
     const double *cproj0,
     const double *cproj1,
     const double *cproj2,
+    int has_delta_csr,
+    const int32_t *d_indptr,
+    const int32_t *d_indices,
+    const double *d_data,
+    const double *q_flat,
+    const int64_t *q_offsets,
+    int r1_n_comp,
+    double stab_alpha,
+    const double *sv_proj_flat,
+    const int64_t *sv_proj_offsets,
     double *list1_out,
     int n_threads
 ) {
@@ -978,14 +1217,22 @@ void mg_project_maue_leaf_list1_f64(
     #pragma omp parallel
     {
         size_t tmp_cap = 0;
+        size_t xs_cap = 0;
         double *tmp0 = NULL;
         double *tmp1 = NULL;
         double *tmp2 = NULL;
+        double *xs_x = NULL;
+        double *xs_y = NULL;
+        double *xs_z = NULL;
 
         #pragma omp for schedule(dynamic, 8)
         for (int kp = 0; kp < n_pairs; ++kp) {
             int64_t bt = list1_tgt[kp];
             int64_t bs = list1_src[kp];
+            int64_t rev_kp = (rev_pair_idx != NULL) ? rev_pair_idx[kp] : -1;
+            if (rev_kp >= 0 && bt > bs) {
+                continue;
+            }
             int64_t rt = leaf_ranks[bt];
             int64_t rs = leaf_ranks[bs];
             int64_t q0_t = aq_starts[bt];
@@ -996,77 +1243,206 @@ void mg_project_maue_leaf_list1_f64(
             int64_t nqs = q1_s - q0_s;
             double *out_b = list1_out + (size_t)kp * rp_sq;
             memset(out_b, 0, rp_sq * sizeof(double));
-            if (nqt <= 0 || nqs <= 0 || rt <= 0 || rs <= 0) {
+            if (rt <= 0 || rs <= 0) {
+                if (rev_kp >= 0 && bt < bs) {
+                    double *orv = list1_out + (size_t)rev_kp * rp_sq;
+                    memset(orv, 0, rp_sq * sizeof(double));
+                }
                 continue;
             }
-            size_t need = (size_t)nqt * (size_t)rs;
-            if (need > tmp_cap) {
-                double *t0 = (double *)realloc(tmp0, need * sizeof(double));
-                double *t1 = (double *)realloc(tmp1, need * sizeof(double));
-                double *t2 = (double *)realloc(tmp2, need * sizeof(double));
-                if (!t0 || !t1 || !t2) {
-                    if (t0) tmp0 = t0;
-                    if (t1) tmp1 = t1;
-                    if (t2) tmp2 = t2;
-                    continue;
-                }
-                tmp0 = t0; tmp1 = t1; tmp2 = t2;
-                tmp_cap = need;
-            }
-            const double *xt = aq_xyz + (size_t)q0_t * 3;
-            const double *xs = aq_xyz + (size_t)q0_s * 3;
-            const double *ct0 = cproj0 + (size_t)cproj_offsets[bt];
-            const double *ct1 = cproj1 + (size_t)cproj_offsets[bt];
-            const double *ct2 = cproj2 + (size_t)cproj_offsets[bt];
-            const double *cs0 = cproj0 + (size_t)cproj_offsets[bs];
-            const double *cs1 = cproj1 + (size_t)cproj_offsets[bs];
-            const double *cs2 = cproj2 + (size_t)cproj_offsets[bs];
-
-            /* tmp_a[i, c] = sum_j G(xt[i], xs[j]) * cs_a[j, c] */
-            for (int64_t i = 0; i < nqt; ++i) {
-                double ax = xt[3 * i + 0];
-                double ay = xt[3 * i + 1];
-                double az = xt[3 * i + 2];
-                double *r0 = tmp0 + (size_t)i * (size_t)rs;
-                double *r1 = tmp1 + (size_t)i * (size_t)rs;
-                double *r2 = tmp2 + (size_t)i * (size_t)rs;
-                for (int64_t c = 0; c < rs; ++c) {
-                    r0[c] = 0.0; r1[c] = 0.0; r2[c] = 0.0;
-                }
-                for (int64_t j = 0; j < nqs; ++j) {
-                    double dx = ax - xs[3 * j + 0];
-                    double dy = ay - xs[3 * j + 1];
-                    double dz = az - xs[3 * j + 2];
-                    double r2v = dx * dx + dy * dy + dz * dz;
-                    if (r2v <= 1e-28) {
+            if (nqt > 0 && nqs > 0) {
+                size_t need = (size_t)nqt * (size_t)rs;
+                if (need > tmp_cap) {
+                    double *t0 = (double *)realloc(tmp0, need * sizeof(double));
+                    double *t1 = (double *)realloc(tmp1, need * sizeof(double));
+                    double *t2 = (double *)realloc(tmp2, need * sizeof(double));
+                    if (!t0 || !t1 || !t2) {
+                        if (t0) tmp0 = t0;
+                        if (t1) tmp1 = t1;
+                        if (t2) tmp2 = t2;
                         continue;
                     }
-                    double g = inv_4pi / sqrt(r2v);
-                    const double *s0 = cs0 + (size_t)j * (size_t)rs;
-                    const double *s1 = cs1 + (size_t)j * (size_t)rs;
-                    const double *s2 = cs2 + (size_t)j * (size_t)rs;
-                    for (int64_t c = 0; c < rs; ++c) {
-                        r0[c] += g * s0[c];
-                        r1[c] += g * s1[c];
-                        r2[c] += g * s2[c];
+                    tmp0 = t0; tmp1 = t1; tmp2 = t2;
+                    tmp_cap = need;
+                }
+                if ((size_t)nqs > xs_cap) {
+                    size_t nsz = (size_t)nqs * sizeof(double);
+                    double *nx = (double *)realloc(xs_x, nsz);
+                    double *ny = (double *)realloc(xs_y, nsz);
+                    double *nz = (double *)realloc(xs_z, nsz);
+                    if (!nx || !ny || !nz) {
+                        if (nx) xs_x = nx;
+                        if (ny) xs_y = ny;
+                        if (nz) xs_z = nz;
+                        continue;
+                    }
+                    xs_x = nx; xs_y = ny; xs_z = nz;
+                    xs_cap = (size_t)nqs;
+                }
+                const double *xt = aq_xyz + (size_t)q0_t * 3;
+                const double *xs = aq_xyz + (size_t)q0_s * 3;
+                for (int64_t j = 0; j < nqs; ++j) {
+                    xs_x[j] = xs[3 * j + 0];
+                    xs_y[j] = xs[3 * j + 1];
+                    xs_z[j] = xs[3 * j + 2];
+                }
+                const double *ct0 = cproj0 + (size_t)cproj_offsets[bt];
+                const double *ct1 = cproj1 + (size_t)cproj_offsets[bt];
+                const double *ct2 = cproj2 + (size_t)cproj_offsets[bt];
+                const double *cs0 = cproj0 + (size_t)cproj_offsets[bs];
+                const double *cs1 = cproj1 + (size_t)cproj_offsets[bs];
+                const double *cs2 = cproj2 + (size_t)cproj_offsets[bs];
+
+                /* tmp_a[i, c] = sum_j G(xt[i], xs[j]) * cs_a[j, c] */
+                for (int64_t i = 0; i < nqt; ++i) {
+                    double ax = xt[3 * i + 0];
+                    double ay = xt[3 * i + 1];
+                    double az = xt[3 * i + 2];
+                    double *r0 = tmp0 + (size_t)i * (size_t)rs;
+                    double *r1 = tmp1 + (size_t)i * (size_t)rs;
+                    double *r2 = tmp2 + (size_t)i * (size_t)rs;
+                    if (rs == 8) {
+                        double a0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        double a1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        double a2[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        for (int64_t j0 = 0; j0 < nqs; j0 += 64) {
+                            int64_t jb = (nqs - j0 < 64) ? (nqs - j0) : 64;
+                            double g_buf[64];
+                            for (int64_t jj = 0; jj < jb; ++jj) {
+                                double dx = ax - xs_x[j0 + jj];
+                                double dy = ay - xs_y[j0 + jj];
+                                double dz = az - xs_z[j0 + jj];
+                                double r2v = dx * dx + dy * dy + dz * dz;
+                                double r2s = (r2v > 1e-28) ? r2v : 1.0;
+                                double gv = inv_4pi / sqrt(r2s);
+                                g_buf[jj] = (r2v > 1e-28) ? gv : 0.0;
+                            }
+                            for (int64_t jj = 0; jj < jb; ++jj) {
+                                double g = g_buf[jj];
+                                const double *s0 = cs0 + (size_t)(j0 + jj) * 8;
+                                const double *s1 = cs1 + (size_t)(j0 + jj) * 8;
+                                const double *s2 = cs2 + (size_t)(j0 + jj) * 8;
+                                for (int c = 0; c < 8; ++c) {
+                                    a0[c] += g * s0[c];
+                                    a1[c] += g * s1[c];
+                                    a2[c] += g * s2[c];
+                                }
+                            }
+                        }
+                        for (int c = 0; c < 8; ++c) {
+                            r0[c] = a0[c];
+                            r1[c] = a1[c];
+                            r2[c] = a2[c];
+                        }
+                    } else {
+                        for (int64_t c = 0; c < rs; ++c) {
+                            r0[c] = 0.0; r1[c] = 0.0; r2[c] = 0.0;
+                        }
+                        for (int64_t j0 = 0; j0 < nqs; j0 += 64) {
+                            int64_t jb = (nqs - j0 < 64) ? (nqs - j0) : 64;
+                            double g_buf[64];
+                            for (int64_t jj = 0; jj < jb; ++jj) {
+                                double dx = ax - xs_x[j0 + jj];
+                                double dy = ay - xs_y[j0 + jj];
+                                double dz = az - xs_z[j0 + jj];
+                                double r2v = dx * dx + dy * dy + dz * dz;
+                                double r2s = (r2v > 1e-28) ? r2v : 1.0;
+                                double gv = inv_4pi / sqrt(r2s);
+                                g_buf[jj] = (r2v > 1e-28) ? gv : 0.0;
+                            }
+                            for (int64_t jj = 0; jj < jb; ++jj) {
+                                double g = g_buf[jj];
+                                size_t off = (size_t)(j0 + jj) * (size_t)rs;
+                                const double *s0 = cs0 + off;
+                                const double *s1 = cs1 + off;
+                                const double *s2 = cs2 + off;
+                                for (int64_t c = 0; c < rs; ++c) {
+                                    r0[c] += g * s0[c];
+                                    r1[c] += g * s1[c];
+                                    r2[c] += g * s2[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                /* out_b[r, c] = sum_{a,i} ct_a[i, r] * tmp_a[i, c] */
+                for (int64_t i = 0; i < nqt; ++i) {
+                    const double *t0r = tmp0 + (size_t)i * (size_t)rs;
+                    const double *t1r = tmp1 + (size_t)i * (size_t)rs;
+                    const double *t2r = tmp2 + (size_t)i * (size_t)rs;
+                    const double *p0r = ct0 + (size_t)i * (size_t)rt;
+                    const double *p1r = ct1 + (size_t)i * (size_t)rt;
+                    const double *p2r = ct2 + (size_t)i * (size_t)rt;
+                    for (int64_t r = 0; r < rt; ++r) {
+                        double q0v = p0r[r];
+                        double q1v = p1r[r];
+                        double q2v = p2r[r];
+                        double *orow = out_b + (size_t)r * (size_t)r_pad;
+                        for (int64_t c = 0; c < rs; ++c) {
+                            orow[c] += q0v * t0r[c] + q1v * t1r[c]
+                                     + q2v * t2r[c];
+                        }
                     }
                 }
             }
-            /* out_b[r, c] = sum_{a,i} ct_a[i, r] * tmp_a[i, c] */
-            for (int64_t i = 0; i < nqt; ++i) {
-                const double *t0r = tmp0 + (size_t)i * (size_t)rs;
-                const double *t1r = tmp1 + (size_t)i * (size_t)rs;
-                const double *t2r = tmp2 + (size_t)i * (size_t)rs;
-                const double *p0r = ct0 + (size_t)i * (size_t)rt;
-                const double *p1r = ct1 + (size_t)i * (size_t)rt;
-                const double *p2r = ct2 + (size_t)i * (size_t)rt;
+            /* Inline sparse delta_perm projection */
+            if (has_delta_csr && leaf_starts != NULL && leaf_ends != NULL
+                && q_flat != NULL && q_offsets != NULL) {
+                int64_t s0_t = leaf_starts[bt];
+                int64_t s1_t = leaf_ends[bt];
+                int64_t s0_s = leaf_starts[bs];
+                int64_t s1_s = leaf_ends[bs];
+                int32_t s0_s32 = (int32_t)s0_s;
+                int32_t s1_s32 = (int32_t)s1_s;
+                const double *qt = q_flat + (size_t)q_offsets[bt];
+                const double *qs = q_flat + (size_t)q_offsets[bs];
+                for (int64_t i = s0_t; i < s1_t; ++i) {
+                    int32_t p0 = d_indptr[i];
+                    int32_t p1 = d_indptr[i + 1];
+                    int32_t pos = lower_bound_i32(d_indices, p0, p1, s0_s32);
+                    if (pos >= p1 || d_indices[pos] >= s1_s32) {
+                        continue;
+                    }
+                    const double *qti = qt + (size_t)(i - s0_t) * (size_t)rt;
+                    while (pos < p1 && d_indices[pos] < s1_s32) {
+                        double dv = d_data[pos];
+                        size_t j_off = (size_t)(d_indices[pos] - s0_s32);
+                        const double *qsj = qs + j_off * (size_t)rs;
+                        for (int64_t r = 0; r < rt; ++r) {
+                            double qv = qti[r] * dv;
+                            double *orow = out_b + (size_t)r * (size_t)r_pad;
+                            for (int64_t c = 0; c < rs; ++c) {
+                                orow[c] += qv * qsj[c];
+                            }
+                        }
+                        ++pos;
+                    }
+                }
+            }
+            /* Inline rank-1 stabilization */
+            if (r1_n_comp > 0 && stab_alpha != 0.0 && sv_proj_flat != NULL) {
+                const double *svt = sv_proj_flat + (size_t)sv_proj_offsets[bt];
+                const double *svs = sv_proj_flat + (size_t)sv_proj_offsets[bs];
+                for (int k = 0; k < r1_n_comp; ++k) {
+                    const double *vt = svt + (size_t)k * (size_t)rt;
+                    const double *vs = svs + (size_t)k * (size_t)rs;
+                    for (int64_t r = 0; r < rt; ++r) {
+                        double vtr = stab_alpha * vt[r];
+                        double *orow = out_b + (size_t)r * (size_t)r_pad;
+                        for (int64_t c = 0; c < rs; ++c) {
+                            orow[c] += vtr * vs[c];
+                        }
+                    }
+                }
+            }
+            /* Mirror symmetric transpose partner (bs, bt) */
+            if (rev_kp >= 0 && bt < bs) {
+                double *out_rev = list1_out + (size_t)rev_kp * rp_sq;
+                memset(out_rev, 0, rp_sq * sizeof(double));
                 for (int64_t r = 0; r < rt; ++r) {
-                    double q0v = p0r[r];
-                    double q1v = p1r[r];
-                    double q2v = p2r[r];
-                    double *orow = out_b + (size_t)r * (size_t)r_pad;
+                    const double *orow = out_b + (size_t)r * (size_t)r_pad;
                     for (int64_t c = 0; c < rs; ++c) {
-                        orow[c] += q0v * t0r[c] + q1v * t1r[c] + q2v * t2r[c];
+                        out_rev[(size_t)c * (size_t)r_pad + (size_t)r] = orow[c];
                     }
                 }
             }
@@ -1074,6 +1450,209 @@ void mg_project_maue_leaf_list1_f64(
         free(tmp0);
         free(tmp1);
         free(tmp2);
+        free(xs_x);
+        free(xs_y);
+        free(xs_z);
+    }
+}
+
+void mg_project_maue_leaf_diag_sparse_f64(
+    int n_leaves,
+    const int64_t *leaf_starts,
+    const int64_t *leaf_ends,
+    const int64_t *aq_starts,
+    const int64_t *aq_ends,
+    const double *aq_xyz,
+    const int64_t *c_row_ptr,
+    const int32_t *c_col_idx,
+    const double *c_v0,
+    const double *c_v1,
+    const double *c_v2,
+    const int32_t *d_indptr,
+    const int32_t *d_indices,
+    const double *d_data,
+    int r1_n_comp,
+    double stab_alpha,
+    const double *sv_leaf_flat,
+    const int64_t *sv_leaf_offsets,
+    const int64_t *diag_offsets,
+    double *diag_out,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    double inv_4pi = 1.0 / (4.0 * M_PI);
+    #pragma omp parallel
+    {
+        size_t q_cap = 0;
+        size_t nb_cap = 0;
+        double *qx = NULL;
+        double *qy = NULL;
+        double *qz = NULL;
+        double *g_row = NULL;
+        double *acc0 = NULL;
+        double *acc1 = NULL;
+        double *acc2 = NULL;
+
+        #pragma omp for schedule(dynamic, 4)
+        for (int b = 0; b < n_leaves; ++b) {
+            int64_t s0 = leaf_starts[b];
+            int64_t s1 = leaf_ends[b];
+            int64_t nb = s1 - s0;
+            if (nb <= 0) continue;
+            double *mat = diag_out + (size_t)diag_offsets[b];
+            size_t nn = (size_t)nb * (size_t)nb;
+            memset(mat, 0, nn * sizeof(double));
+
+            int64_t q0 = aq_starts[b];
+            int64_t q1 = aq_ends[b];
+            int64_t nq = q1 - q0;
+            if (nq > 0) {
+                if ((size_t)nq > q_cap) {
+                    size_t nsz = (size_t)nq * sizeof(double);
+                    double *nx = (double *)realloc(qx, nsz);
+                    double *ny = (double *)realloc(qy, nsz);
+                    double *nz = (double *)realloc(qz, nsz);
+                    double *ng = (double *)realloc(g_row, nsz);
+                    if (!nx || !ny || !nz || !ng) {
+                        if (nx) qx = nx;
+                        if (ny) qy = ny;
+                        if (nz) qz = nz;
+                        if (ng) g_row = ng;
+                        continue;
+                    }
+                    qx = nx; qy = ny; qz = nz; g_row = ng;
+                    q_cap = (size_t)nq;
+                }
+                if ((size_t)nb > nb_cap) {
+                    size_t bsz = (size_t)nb * sizeof(double);
+                    double *a0 = (double *)realloc(acc0, bsz);
+                    double *a1 = (double *)realloc(acc1, bsz);
+                    double *a2 = (double *)realloc(acc2, bsz);
+                    if (!a0 || !a1 || !a2) {
+                        if (a0) acc0 = a0;
+                        if (a1) acc1 = a1;
+                        if (a2) acc2 = a2;
+                        continue;
+                    }
+                    acc0 = a0; acc1 = a1; acc2 = a2;
+                    nb_cap = (size_t)nb;
+                }
+                const double *xyz = aq_xyz + (size_t)q0 * 3;
+                for (int64_t iq = 0; iq < nq; ++iq) {
+                    qx[iq] = xyz[3 * iq + 0];
+                    qy[iq] = xyz[3 * iq + 1];
+                    qz[iq] = xyz[3 * iq + 2];
+                }
+                /* Two-step upper-triangle accumulation: M + M^T */
+                for (int64_t iq = 0; iq < nq - 1; ++iq) {
+                    int64_t pt0 = c_row_ptr[q0 + iq];
+                    int64_t pt1 = c_row_ptr[q0 + iq + 1];
+                    if (pt0 >= pt1) continue;
+                    double ax = qx[iq];
+                    double ay = qy[iq];
+                    double az = qz[iq];
+                    for (int64_t jq = iq + 1; jq < nq; ++jq) {
+                        double dx = ax - qx[jq];
+                        double dy = ay - qy[jq];
+                        double dz = az - qz[jq];
+                        double r2v = dx * dx + dy * dy + dz * dz;
+                        double r2s = (r2v > 1e-28) ? r2v : 1.0;
+                        double gv = inv_4pi / sqrt(r2s);
+                        g_row[jq] = (r2v > 1e-28) ? gv : 0.0;
+                    }
+                    for (int64_t c = 0; c < nb; ++c) {
+                        acc0[c] = 0.0; acc1[c] = 0.0; acc2[c] = 0.0;
+                    }
+                    for (int64_t jq = iq + 1; jq < nq; ++jq) {
+                        double g = g_row[jq];
+                        if (g == 0.0) continue;
+                        int64_t ps0 = c_row_ptr[q0 + jq];
+                        int64_t ps1 = c_row_ptr[q0 + jq + 1];
+                        for (int64_t is = ps0; is < ps1; ++is) {
+                            int32_t cs = c_col_idx[is];
+                            acc0[cs] += g * c_v0[is];
+                            acc1[cs] += g * c_v1[is];
+                            acc2[cs] += g * c_v2[is];
+                        }
+                    }
+                    for (int64_t it = pt0; it < pt1; ++it) {
+                        int32_t ct = c_col_idx[it];
+                        double v0 = c_v0[it];
+                        double v1 = c_v1[it];
+                        double v2 = c_v2[it];
+                        double *mrow = mat + (size_t)ct * (size_t)nb;
+                        for (int64_t c = 0; c < nb; ++c) {
+                            mrow[c] += v0 * acc0[c] + v1 * acc1[c]
+                                     + v2 * acc2[c];
+                        }
+                    }
+                }
+                /* Symmetrize M -> M + M^T */
+                for (int64_t r = 0; r < nb; ++r) {
+                    mat[(size_t)r * (size_t)nb + (size_t)r] *= 2.0;
+                    for (int64_t c = r + 1; c < nb; ++c) {
+                        double v = mat[(size_t)r * (size_t)nb + (size_t)c]
+                                 + mat[(size_t)c * (size_t)nb + (size_t)r];
+                        mat[(size_t)r * (size_t)nb + (size_t)c] = v;
+                        mat[(size_t)c * (size_t)nb + (size_t)r] = v;
+                    }
+                }
+            }
+            /* Add sparse delta_perm[s0:s1, s0:s1] */
+            if (d_indptr != NULL) {
+                int32_t s0_32 = (int32_t)s0;
+                int32_t s1_32 = (int32_t)s1;
+                for (int64_t i = 0; i < nb; ++i) {
+                    int64_t gi = s0 + i;
+                    int32_t p0 = d_indptr[gi];
+                    int32_t p1 = d_indptr[gi + 1];
+                    int32_t pos = lower_bound_i32(d_indices, p0, p1, s0_32);
+                    double *mrow = mat + (size_t)i * (size_t)nb;
+                    while (pos < p1 && d_indices[pos] < s1_32) {
+                        mrow[d_indices[pos] - s0_32] += d_data[pos];
+                        ++pos;
+                    }
+                }
+            }
+            /* Add rank-1 stabilization */
+            if (r1_n_comp > 0 && stab_alpha != 0.0 && sv_leaf_flat != NULL) {
+                const double *sv = sv_leaf_flat + (size_t)sv_leaf_offsets[b];
+                for (int k = 0; k < r1_n_comp; ++k) {
+                    const double *vk = sv + (size_t)k * (size_t)nb;
+                    for (int64_t r = 0; r < nb; ++r) {
+                        double vr = stab_alpha * vk[r];
+                        double *mrow = mat + (size_t)r * (size_t)nb;
+                        for (int64_t c = 0; c < nb; ++c) {
+                            mrow[c] += vr * vk[c];
+                        }
+                    }
+                }
+            }
+            /* Exact symmetrization */
+            for (int64_t i = 0; i < nb; ++i) {
+                for (int64_t j = i + 1; j < nb; ++j) {
+                    double avg = 0.5 * (
+                        mat[(size_t)i * (size_t)nb + (size_t)j]
+                        + mat[(size_t)j * (size_t)nb + (size_t)i]
+                    );
+                    mat[(size_t)i * (size_t)nb + (size_t)j] = avg;
+                    mat[(size_t)j * (size_t)nb + (size_t)i] = avg;
+                }
+            }
+        }
+        free(qx);
+        free(qy);
+        free(qz);
+        free(g_row);
+        free(acc0);
+        free(acc1);
+        free(acc2);
     }
 }
 
@@ -1529,6 +2108,2253 @@ int mg_project_vec_leaf_list1_f64(
     }
     return err;
 }
+
+static void eval_1d_ortho_legendre(double x, int deg, double *out) {
+    out[0] = 1.0;
+    if (deg >= 1) {
+        out[1] = x;
+    }
+    for (int k = 2; k <= deg; ++k) {
+        double c1 = (double)(2 * k - 1) * x * out[k - 1];
+        double c2 = (double)(k - 1) * out[k - 2];
+        out[k] = (c1 - c2) / (double)k;
+    }
+    for (int k = 0; k <= deg; ++k) {
+        out[k] *= sqrt(0.5 * (double)(2 * k + 1));
+    }
+}
+
+static int factor_piv_and_solve_t(
+    int64_t m,
+    int64_t n_pts,
+    int64_t rank,
+    const double *a0_cm,
+    const int64_t *piv,
+    double *work_cm,
+    double *t_rm,
+    double *out_min_d,
+    double *out_max_d,
+    double *out_log_det
+) {
+    /* Copy A0[:, piv[:n_pts]] into column-major work_cm (m x n_pts) */
+    for (int64_t j = 0; j < n_pts; ++j) {
+        memcpy(
+            work_cm + (size_t)j * (size_t)m,
+            a0_cm + (size_t)piv[j] * (size_t)m,
+            (size_t)m * sizeof(double)
+        );
+    }
+    /* Apply rank Householder reflections to all columns */
+    for (int64_t k = 0; k < rank; ++k) {
+        double *ck = work_cm + (size_t)k * (size_t)m;
+        double n2 = 0.0;
+        for (int64_t i = k; i < m; ++i) {
+            n2 += ck[i] * ck[i];
+        }
+        double nrm = sqrt(n2);
+        if (nrm <= 1e-300) {
+            *out_min_d = 0.0;
+            *out_max_d = 0.0;
+            *out_log_det = -1e300;
+            return 1;
+        }
+        double alpha = (ck[k] >= 0.0) ? -nrm : nrm;
+        double v0 = ck[k] - alpha;
+        ck[k] = alpha;
+        double inv_v0 = 1.0 / v0;
+        double vn2 = 1.0;
+        for (int64_t i = k + 1; i < m; ++i) {
+            ck[i] *= inv_v0;
+            vn2 += ck[i] * ck[i];
+        }
+        double beta = 2.0 / vn2;
+        for (int64_t j = k + 1; j < n_pts; ++j) {
+            double *cj = work_cm + (size_t)j * (size_t)m;
+            double dot = cj[k];
+            for (int64_t i = k + 1; i < m; ++i) {
+                dot += ck[i] * cj[i];
+            }
+            double s = beta * dot;
+            cj[k] -= s;
+            for (int64_t i = k + 1; i < m; ++i) {
+                cj[i] -= s * ck[i];
+            }
+        }
+    }
+    double min_d = 1e300;
+    double max_d = 0.0;
+    double ldet = 0.0;
+    for (int64_t k = 0; k < rank; ++k) {
+        double d = fabs(work_cm[(size_t)k * (size_t)m + (size_t)k]);
+        if (d < min_d) min_d = d;
+        if (d > max_d) max_d = d;
+        ldet += log(d > 1e-300 ? d : 1e-300);
+    }
+    *out_min_d = min_d;
+    *out_max_d = max_d;
+    *out_log_det = ldet;
+    if (min_d <= 1e-13 * (max_d > 1e-30 ? max_d : 1e-30)) {
+        return 1;
+    }
+    /* Back-substitute R11 * T = R12 into row-major t_rm (rank x n_rem) */
+    int64_t n_rem = n_pts - rank;
+    for (int64_t j = 0; j < n_rem; ++j) {
+        const double *r12_col = work_cm + (size_t)(rank + j) * (size_t)m;
+        for (int64_t i = rank - 1; i >= 0; --i) {
+            double acc = r12_col[i];
+            for (int64_t k = i + 1; k < rank; ++k) {
+                acc -= work_cm[(size_t)k * (size_t)m + (size_t)i]
+                     * t_rm[(size_t)k * (size_t)n_rem + (size_t)j];
+            }
+            double diag = work_cm[(size_t)i * (size_t)m + (size_t)i];
+            if (fabs(diag) <= 1e-300) return 1;
+            t_rm[(size_t)i * (size_t)n_rem + (size_t)j] = acc / diag;
+        }
+    }
+    return 0;
+}
+
+void mg_batched_bounded_skel_id_f64(
+    int n_boxes,
+    int dim,
+    int s_deg,
+    int n_poly,
+    const int32_t *multi_idx,
+    const int64_t *pts_starts,
+    const int64_t *pts_ends,
+    const double *pts_xyz,
+    double tol,
+    double max_entry,
+    int max_rank,
+    int s_pad_cap,
+    int64_t *out_ranks,
+    int64_t *out_skel_idx,
+    const int64_t *interp_offsets,
+    double *out_interp,
+    double *out_max_entry,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    double f_bound = (max_entry > 1.05) ? max_entry : 1.05;
+    double global_max_e = 0.0;
+
+    #pragma omp parallel
+    {
+        size_t a_cap = 0;
+        size_t w_cap = 0;
+        size_t p_cap = 0;
+        double *a0 = NULL;
+        double *work = NULL;
+        double *t_mat = NULL;
+        double *t_cand = NULL;
+        double *cn2 = NULL;
+        double *cn2_orig = NULL;
+        int64_t *piv = NULL;
+        int64_t *piv_init = NULL;
+        int64_t *cand_piv = NULL;
+        double leg_buf[3][24];
+        double local_max_e = 0.0;
+
+        #pragma omp for schedule(dynamic, 4)
+        for (int b = 0; b < n_boxes; ++b) {
+            int64_t p0 = pts_starts[b];
+            int64_t p1 = pts_ends[b];
+            int64_t n_pts = p1 - p0;
+            int64_t *sk_out = out_skel_idx + (size_t)b * (size_t)s_pad_cap;
+            double *ip_out = out_interp + (size_t)interp_offsets[b];
+            if (n_pts <= 0) {
+                out_ranks[b] = 0;
+                continue;
+            }
+            if (n_pts == 1 || n_poly <= 0) {
+                out_ranks[b] = 1;
+                sk_out[0] = 0;
+                for (int64_t i = 0; i < n_pts; ++i) {
+                    ip_out[i] = 1.0;
+                }
+                if (1.0 > local_max_e) local_max_e = 1.0;
+                continue;
+            }
+            int64_t m = (int64_t)n_poly;
+            size_t mn = (size_t)m * (size_t)n_pts;
+            if (mn > a_cap) {
+                double *na0 = (double *)realloc(a0, mn * sizeof(double));
+                double *nw = (double *)realloc(work, mn * sizeof(double));
+                if (!na0 || !nw) {
+                    if (na0) a0 = na0;
+                    if (nw) work = nw;
+                    out_ranks[b] = 0;
+                    continue;
+                }
+                a0 = na0;
+                work = nw;
+                a_cap = mn;
+            }
+            if (mn > w_cap) {
+                double *nt1 = (double *)realloc(t_mat, mn * sizeof(double));
+                double *nt2 = (double *)realloc(t_cand, mn * sizeof(double));
+                if (!nt1 || !nt2) {
+                    if (nt1) t_mat = nt1;
+                    if (nt2) t_cand = nt2;
+                    out_ranks[b] = 0;
+                    continue;
+                }
+                t_mat = nt1;
+                t_cand = nt2;
+                w_cap = mn;
+            }
+            if ((size_t)n_pts > p_cap) {
+                size_t pd = (size_t)n_pts * sizeof(double);
+                size_t pi = (size_t)n_pts * sizeof(int64_t);
+                double *nc1 = (double *)realloc(cn2, pd);
+                double *nc2 = (double *)realloc(cn2_orig, pd);
+                int64_t *np1 = (int64_t *)realloc(piv, pi);
+                int64_t *np2 = (int64_t *)realloc(piv_init, pi);
+                int64_t *np3 = (int64_t *)realloc(cand_piv, pi);
+                if (!nc1 || !nc2 || !np1 || !np2 || !np3) {
+                    if (nc1) cn2 = nc1;
+                    if (nc2) cn2_orig = nc2;
+                    if (np1) piv = np1;
+                    if (np2) piv_init = np2;
+                    if (np3) cand_piv = np3;
+                    out_ranks[b] = 0;
+                    continue;
+                }
+                cn2 = nc1;
+                cn2_orig = nc2;
+                piv = np1;
+                piv_init = np2;
+                cand_piv = np3;
+                p_cap = (size_t)n_pts;
+            }
+
+            /* 1. Isotropic tight-bbox scaling */
+            const double *xb = pts_xyz + (size_t)p0 * (size_t)dim;
+            double pmin[3] = {
+                xb[0], (dim > 1) ? xb[1] : 0.0, (dim > 2) ? xb[2] : 0.0
+            };
+            double pmax[3] = {pmin[0], pmin[1], pmin[2]};
+            for (int64_t i = 1; i < n_pts; ++i) {
+                for (int a = 0; a < dim; ++a) {
+                    double v = xb[(size_t)i * (size_t)dim + (size_t)a];
+                    if (v < pmin[a]) pmin[a] = v;
+                    if (v > pmax[a]) pmax[a] = v;
+                }
+            }
+            double ctr[3] = {0.0, 0.0, 0.0};
+            double half_iso = 1e-12;
+            for (int a = 0; a < dim; ++a) {
+                ctr[a] = 0.5 * (pmin[a] + pmax[a]);
+                double h = 0.5 * (pmax[a] - pmin[a]);
+                if (h > half_iso) half_iso = h;
+            }
+            double inv_h = 1.0 / half_iso;
+
+            /* 2. Build column-major A0 = V^T (m x n_pts) */
+            for (int64_t j = 0; j < n_pts; ++j) {
+                const double *xj = xb + (size_t)j * (size_t)dim;
+                for (int a = 0; a < dim; ++a) {
+                    double xi = (xj[a] - ctr[a]) * inv_h;
+                    eval_1d_ortho_legendre(xi, s_deg, leg_buf[a]);
+                }
+                double *col = a0 + (size_t)j * (size_t)m;
+                double s2 = 0.0;
+                if (dim == 2) {
+                    for (int64_t c = 0; c < m; ++c) {
+                        double val = leg_buf[0][multi_idx[2 * c + 0]]
+                                   * leg_buf[1][multi_idx[2 * c + 1]];
+                        col[c] = val;
+                        s2 += val * val;
+                    }
+                } else {
+                    for (int64_t c = 0; c < m; ++c) {
+                        double val = leg_buf[0][multi_idx[3 * c + 0]]
+                                   * leg_buf[1][multi_idx[3 * c + 1]]
+                                   * leg_buf[2][multi_idx[3 * c + 2]];
+                        col[c] = val;
+                        s2 += val * val;
+                    }
+                }
+                cn2[j] = s2;
+                cn2_orig[j] = s2;
+                piv[j] = j;
+            }
+
+            /* 3. Column-pivoted Householder QR on work = copy(a0) */
+            memcpy(work, a0, mn * sizeof(double));
+            int64_t k_max = (m < n_pts) ? m : n_pts;
+            int64_t k_done = 0;
+            for (int64_t k = 0; k < k_max; ++k) {
+                int64_t best_j = k;
+                double best_n2 = cn2[k];
+                for (int64_t j = k + 1; j < n_pts; ++j) {
+                    if (cn2[j] > best_n2) {
+                        best_n2 = cn2[j];
+                        best_j = j;
+                    }
+                }
+                if (best_j != k) {
+                    double *c1 = work + (size_t)k * (size_t)m;
+                    double *c2 = work + (size_t)best_j * (size_t)m;
+                    for (int64_t i = 0; i < m; ++i) {
+                        double t = c1[i]; c1[i] = c2[i]; c2[i] = t;
+                    }
+                    int64_t tp = piv[k]; piv[k] = piv[best_j]; piv[best_j] = tp;
+                    double tc = cn2[k]; cn2[k] = cn2[best_j]; cn2[best_j] = tc;
+                    double to = cn2_orig[k];
+                    cn2_orig[k] = cn2_orig[best_j];
+                    cn2_orig[best_j] = to;
+                }
+                double *ck = work + (size_t)k * (size_t)m;
+                double n2 = 0.0;
+                for (int64_t i = k; i < m; ++i) {
+                    n2 += ck[i] * ck[i];
+                }
+                double nrm = sqrt(n2);
+                if (nrm <= 1e-300) {
+                    break;
+                }
+                double alpha = (ck[k] >= 0.0) ? -nrm : nrm;
+                double v0 = ck[k] - alpha;
+                ck[k] = alpha;
+                double inv_v0 = 1.0 / v0;
+                double vn2 = 1.0;
+                for (int64_t i = k + 1; i < m; ++i) {
+                    ck[i] *= inv_v0;
+                    vn2 += ck[i] * ck[i];
+                }
+                double beta = 2.0 / vn2;
+                for (int64_t j = k + 1; j < n_pts; ++j) {
+                    double *cj = work + (size_t)j * (size_t)m;
+                    double dot = cj[k];
+                    for (int64_t i = k + 1; i < m; ++i) {
+                        dot += ck[i] * cj[i];
+                    }
+                    double s = beta * dot;
+                    cj[k] -= s;
+                    for (int64_t i = k + 1; i < m; ++i) {
+                        cj[i] -= s * ck[i];
+                    }
+                    double rem = cn2[j] - cj[k] * cj[k];
+                    if (rem <= 1e-6 * cn2_orig[j]) {
+                        double exact = 0.0;
+                        for (int64_t i = k + 1; i < m; ++i) {
+                            exact += cj[i] * cj[i];
+                        }
+                        cn2[j] = exact;
+                    } else {
+                        cn2[j] = rem;
+                    }
+                }
+                k_done = k + 1;
+            }
+
+            double r00 = (k_done > 0) ? fabs(work[0]) : 0.0;
+            if (r00 <= 0.0) {
+                out_ranks[b] = 1;
+                sk_out[0] = 0;
+                for (int64_t i = 0; i < n_pts; ++i) {
+                    ip_out[i] = 1.0;
+                }
+                if (1.0 > local_max_e) local_max_e = 1.0;
+                continue;
+            }
+            int64_t rank = 0;
+            for (int64_t i = 0; i < k_done; ++i) {
+                if (fabs(work[(size_t)i * (size_t)m + (size_t)i]) > tol * r00) {
+                    ++rank;
+                }
+            }
+            if (rank < 1) rank = 1;
+            if (max_rank > 0 && rank > (int64_t)max_rank) rank = (int64_t)max_rank;
+            if (rank > (int64_t)s_pad_cap) rank = (int64_t)s_pad_cap;
+            if (rank > n_pts) rank = n_pts;
+            if (rank > m) rank = m;
+
+            if (rank >= n_pts) {
+                out_ranks[b] = n_pts;
+                memset(ip_out, 0, (size_t)n_pts * (size_t)n_pts * sizeof(double));
+                for (int64_t i = 0; i < n_pts; ++i) {
+                    sk_out[i] = i;
+                    ip_out[(size_t)i * (size_t)n_pts + (size_t)i] = 1.0;
+                }
+                if (1.0 > local_max_e) local_max_e = 1.0;
+                continue;
+            }
+
+            memcpy(piv_init, piv, (size_t)n_pts * sizeof(int64_t));
+
+            /* Fast path: solve R11 * T = R12 directly from initial QRCP */
+            int64_t n_rem = n_pts - rank;
+            double max_t = 0.0;
+            int need_rrqr = 0;
+            double min_d0 = 1e300;
+            double max_d0 = 0.0;
+            double log_det_cur = 0.0;
+            for (int64_t i = 0; i < rank; ++i) {
+                double d = fabs(work[(size_t)i * (size_t)m + (size_t)i]);
+                if (d < min_d0) min_d0 = d;
+                if (d > max_d0) max_d0 = d;
+                log_det_cur += log(d > 1e-300 ? d : 1e-300);
+            }
+            if (min_d0 <= 1e-13 * (max_d0 > 1e-30 ? max_d0 : 1e-30)) {
+                need_rrqr = 1;
+            } else {
+                for (int64_t j = 0; j < n_rem; ++j) {
+                    const double *r12_col = work + (size_t)(rank + j) * (size_t)m;
+                    for (int64_t i = rank - 1; i >= 0; --i) {
+                        double acc = r12_col[i];
+                        for (int64_t k = i + 1; k < rank; ++k) {
+                            acc -= work[(size_t)k * (size_t)m + (size_t)i]
+                                 * t_mat[(size_t)k * (size_t)n_rem + (size_t)j];
+                        }
+                        double val = acc / work[(size_t)i * (size_t)m + (size_t)i];
+                        t_mat[(size_t)i * (size_t)n_rem + (size_t)j] = val;
+                        double av = fabs(val);
+                        if (av > max_t) max_t = av;
+                    }
+                }
+                if (max_t > f_bound) {
+                    need_rrqr = 1;
+                }
+            }
+
+            if (need_rrqr) {
+                int first_iter = 1;
+                while (rank >= 1) {
+                    if (rank >= n_pts) {
+                        break;
+                    }
+                    n_rem = n_pts - rank;
+                    if (!first_iter) {
+                        memcpy(piv, piv_init, (size_t)n_pts * sizeof(int64_t));
+                        double md = 0.0, xd = 0.0;
+                        int rc_f = factor_piv_and_solve_t(
+                            m, n_pts, rank, a0, piv, work, t_mat,
+                            &md, &xd, &log_det_cur
+                        );
+                        if (rc_f != 0) {
+                            --rank;
+                            continue;
+                        }
+                        max_t = 0.0;
+                        for (int64_t idx = 0; idx < rank * n_rem; ++idx) {
+                            double av = fabs(t_mat[idx]);
+                            if (av > max_t) max_t = av;
+                        }
+                        if (max_t <= f_bound) {
+                            break;
+                        }
+                    } else if (min_d0 <= 1e-13 * (max_d0 > 1e-30 ? max_d0 : 1e-30)) {
+                        first_iter = 0;
+                        --rank;
+                        continue;
+                    }
+                    first_iter = 0;
+
+                    int swapped_ok = 0;
+                    int64_t max_swaps = (4 * rank > 8) ? (4 * rank) : 8;
+                    for (int64_t sw = 0; sw < max_swaps; ++sw) {
+                        int64_t best_i = 0, best_j = 0;
+                        double cur_max = 0.0;
+                        for (int64_t i = 0; i < rank; ++i) {
+                            const double *tr = t_mat + (size_t)i * (size_t)n_rem;
+                            for (int64_t j = 0; j < n_rem; ++j) {
+                                double av = fabs(tr[j]);
+                                if (av > cur_max) {
+                                    cur_max = av;
+                                    best_i = i;
+                                    best_j = j;
+                                }
+                            }
+                        }
+                        if (cur_max <= f_bound) {
+                            swapped_ok = 1;
+                            max_t = cur_max;
+                            break;
+                        }
+                        memcpy(cand_piv, piv, (size_t)n_pts * sizeof(int64_t));
+                        int64_t tmp_p = cand_piv[best_i];
+                        cand_piv[best_i] = cand_piv[rank + best_j];
+                        cand_piv[rank + best_j] = tmp_p;
+
+                        double md_n = 0.0, xd_n = 0.0, ldet_n = 0.0;
+                        int rc_c = factor_piv_and_solve_t(
+                            m, n_pts, rank, a0, cand_piv, work, t_cand,
+                            &md_n, &xd_n, &ldet_n
+                        );
+                        if (rc_c != 0 || ldet_n <= log_det_cur + 1e-10) {
+                            break;
+                        }
+                        memcpy(piv, cand_piv, (size_t)n_pts * sizeof(int64_t));
+                        size_t t_nb = (size_t)rank * (size_t)n_rem;
+                        memcpy(t_mat, t_cand, t_nb * sizeof(double));
+                        log_det_cur = ldet_n;
+                        cur_max = 0.0;
+                        for (int64_t idx = 0; idx < rank * n_rem; ++idx) {
+                            double av = fabs(t_mat[idx]);
+                            if (av > cur_max) cur_max = av;
+                        }
+                        max_t = cur_max;
+                        if (cur_max <= f_bound) {
+                            swapped_ok = 1;
+                            break;
+                        }
+                    }
+                    if (swapped_ok || max_t <= f_bound) {
+                        break;
+                    }
+                    --rank;
+                }
+            }
+
+            if (rank < 1) rank = 1;
+            out_ranks[b] = rank;
+            if (rank >= n_pts) {
+                memset(ip_out, 0, (size_t)n_pts * (size_t)n_pts * sizeof(double));
+                for (int64_t i = 0; i < n_pts; ++i) {
+                    sk_out[i] = i;
+                    ip_out[(size_t)i * (size_t)n_pts + (size_t)i] = 1.0;
+                }
+                if (1.0 > local_max_e) local_max_e = 1.0;
+            } else {
+                memset(ip_out, 0, (size_t)n_pts * (size_t)rank * sizeof(double));
+                for (int64_t i = 0; i < rank; ++i) {
+                    sk_out[i] = piv[i];
+                    ip_out[(size_t)piv[i] * (size_t)rank + (size_t)i] = 1.0;
+                }
+                n_rem = n_pts - rank;
+                double box_max = 1.0;
+                for (int64_t j = 0; j < n_rem; ++j) {
+                    double *dst_r = ip_out + (size_t)piv[rank + j] * (size_t)rank;
+                    for (int64_t i = 0; i < rank; ++i) {
+                        double val = t_mat[(size_t)i * (size_t)n_rem + (size_t)j];
+                        dst_r[i] = val;
+                        double av = fabs(val);
+                        if (av > box_max) box_max = av;
+                    }
+                }
+                if (box_max > local_max_e) local_max_e = box_max;
+            }
+        }
+        #pragma omp critical
+        {
+            if (local_max_e > global_max_e) {
+                global_max_e = local_max_e;
+            }
+        }
+        free(a0);
+        free(work);
+        free(t_mat);
+        free(t_cand);
+        free(cn2);
+        free(cn2_orig);
+        free(piv);
+        free(piv_init);
+        free(cand_piv);
+    }
+    if (out_max_entry != NULL) {
+        *out_max_entry = global_max_e;
+    }
+}
+
+void mg_eval_list2_scalar_f64(
+    int dim,
+    int family_code,
+    double param,
+    const double *a_inv,
+    double aniso_pref,
+    double beta,
+    double gamma,
+    int use_hyper,
+    int r1_n_comp,
+    double r1_alpha,
+    int n_pairs,
+    int r_pad,
+    int s_pad,
+    const int64_t *tgt_idx,
+    const int64_t *src_idx,
+    const int64_t *rev_pair_idx,
+    const double *skel_coords,
+    const double *mono_tgt,
+    const double *mono_src,
+    const double *dip_src,
+    const double *curl_m,
+    const double *r1_vecs,
+    double *out_blocks,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    double inv_4pi = 1.0 / (4.0 * M_PI);
+    double inv_2pi = 1.0 / (2.0 * M_PI);
+    size_t rp_sq = (size_t)r_pad * (size_t)r_pad;
+    size_t sp_sq = (size_t)s_pad * (size_t)s_pad;
+    size_t rs_sz = (size_t)r_pad * (size_t)s_pad;
+    int use_sl = (gamma != 0.0);
+    int use_dl = (beta != 0.0);
+
+    #pragma omp parallel
+    {
+        double *k_sl = (use_sl || use_hyper)
+            ? (double *)malloc(sp_sq * sizeof(double))
+            : NULL;
+        double *k_dl = use_dl
+            ? (double *)malloc((size_t)dim * sp_sq * sizeof(double))
+            : NULL;
+        double *tmp = (double *)malloc(rs_sz * sizeof(double));
+
+        #pragma omp for schedule(dynamic, 16)
+        for (int kp = 0; kp < n_pairs; ++kp) {
+            int64_t bt = tgt_idx[kp];
+            int64_t bs = src_idx[kp];
+            int64_t rev_kp = (rev_pair_idx != NULL) ? rev_pair_idx[kp] : -1;
+            if (rev_kp >= 0 && bt > bs) {
+                continue;
+            }
+            double *out_b = out_blocks + (size_t)kp * rp_sq;
+            memset(out_b, 0, rp_sq * sizeof(double));
+
+            size_t sk_str = (size_t)s_pad * (size_t)dim;
+            const double *xt = skel_coords + (size_t)bt * sk_str;
+            const double *ys = skel_coords + (size_t)bs * sk_str;
+
+            if (use_sl || use_hyper || use_dl) {
+                for (int is = 0; is < s_pad; ++is) {
+                    const double *xi = xt + (size_t)is * (size_t)dim;
+                    for (int js = 0; js < s_pad; ++js) {
+                        const double *yj = ys + (size_t)js * (size_t)dim;
+                        double dx = xi[0] - yj[0];
+                        double dy = xi[1] - yj[1];
+                        double dz = (dim == 3) ? (xi[2] - yj[2]) : 0.0;
+                        double r2 = dx * dx + dy * dy + dz * dz;
+                        double sl_v = 0.0;
+                        double dl_f = 0.0;
+                        if (r2 > 1e-28) {
+                            if (dim == 3) {
+                                if (family_code == 3) {
+                                    double qx = a_inv[0] * dx + a_inv[1] * dy
+                                              + a_inv[2] * dz;
+                                    double qy = a_inv[3] * dx + a_inv[4] * dy
+                                              + a_inv[5] * dz;
+                                    double qz = a_inv[6] * dx + a_inv[7] * dy
+                                              + a_inv[8] * dz;
+                                    double q = dx * qx + dy * qy + dz * qz;
+                                    if (q > 1e-28) {
+                                        double inv_sq = 1.0 / sqrt(q);
+                                        sl_v = aniso_pref * inv_sq;
+                                        dl_f = aniso_pref * inv_sq / q;
+                                    }
+                                } else {
+                                    double r = sqrt(r2);
+                                    double base = inv_4pi / r;
+                                    if (family_code == 0) {
+                                        sl_v = base;
+                                        dl_f = base / r2;
+                                    } else if (family_code == 1) {
+                                        double kr = param * r;
+                                        double e = exp(-kr);
+                                        sl_v = base * e;
+                                        dl_f = (base / r2) * (1.0 + kr) * e;
+                                    }
+                                }
+                            } else {
+                                /* dim == 2, laplace */
+                                double r = sqrt(r2);
+                                sl_v = -log(r) * inv_2pi;
+                                dl_f = inv_2pi / r2;
+                            }
+                        }
+                        if (k_sl != NULL) {
+                            k_sl[(size_t)is * (size_t)s_pad + (size_t)js] = sl_v;
+                        }
+                        if (k_dl != NULL) {
+                            size_t off_ij = (size_t)is * (size_t)s_pad + (size_t)js;
+                            k_dl[0 * sp_sq + off_ij] = dx * dl_f;
+                            k_dl[1 * sp_sq + off_ij] = dy * dl_f;
+                            if (dim == 3) {
+                                k_dl[2 * sp_sq + off_ij] = dz * dl_f;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (use_sl && k_sl != NULL) {
+                const double *mt = mono_tgt + (size_t)bt * rs_sz;
+                const double *ms = mono_src + (size_t)bs * rs_sz;
+                for (int r = 0; r < r_pad; ++r) {
+                    const double *mtr = mt + (size_t)r * (size_t)s_pad;
+                    double *tr = tmp + (size_t)r * (size_t)s_pad;
+                    for (int js = 0; js < s_pad; ++js) tr[js] = 0.0;
+                    for (int is = 0; is < s_pad; ++is) {
+                        double mv = mtr[is];
+                        if (mv == 0.0) continue;
+                        const double *kr = k_sl + (size_t)is * (size_t)s_pad;
+                        for (int js = 0; js < s_pad; ++js) {
+                            tr[js] += mv * kr[js];
+                        }
+                    }
+                    double *orow = out_b + (size_t)r * (size_t)r_pad;
+                    for (int c = 0; c < r_pad; ++c) {
+                        const double *msr = ms + (size_t)c * (size_t)s_pad;
+                        double acc = 0.0;
+                        for (int js = 0; js < s_pad; ++js) {
+                            acc += tr[js] * msr[js];
+                        }
+                        orow[c] += gamma * acc;
+                    }
+                }
+            }
+
+            if (use_hyper && k_sl != NULL && curl_m != NULL) {
+                for (int a = 0; a < dim; ++a) {
+                    size_t ot = ((size_t)bt * (size_t)dim + (size_t)a) * rs_sz;
+                    size_t os = ((size_t)bs * (size_t)dim + (size_t)a) * rs_sz;
+                    const double *cmt = curl_m + ot;
+                    const double *cms = curl_m + os;
+                    for (int r = 0; r < r_pad; ++r) {
+                        const double *mtr = cmt + (size_t)r * (size_t)s_pad;
+                        double *tr = tmp + (size_t)r * (size_t)s_pad;
+                        for (int js = 0; js < s_pad; ++js) tr[js] = 0.0;
+                        for (int is = 0; is < s_pad; ++is) {
+                            double mv = mtr[is];
+                            if (mv == 0.0) continue;
+                            const double *kr = k_sl + (size_t)is * (size_t)s_pad;
+                            for (int js = 0; js < s_pad; ++js) {
+                                tr[js] += mv * kr[js];
+                            }
+                        }
+                        double *orow = out_b + (size_t)r * (size_t)r_pad;
+                        for (int c = 0; c < r_pad; ++c) {
+                            const double *msr = cms + (size_t)c * (size_t)s_pad;
+                            double acc = 0.0;
+                            for (int js = 0; js < s_pad; ++js) {
+                                acc += tr[js] * msr[js];
+                            }
+                            orow[c] += acc;
+                        }
+                    }
+                }
+            }
+
+            if (use_dl && k_dl != NULL && dip_src != NULL) {
+                const double *mt = mono_tgt + (size_t)bt * rs_sz;
+                for (int a = 0; a < dim; ++a) {
+                    const double *ka = k_dl + (size_t)a * sp_sq;
+                    size_t ods = ((size_t)bs * (size_t)dim + (size_t)a) * rs_sz;
+                    const double *ds = dip_src + ods;
+                    for (int r = 0; r < r_pad; ++r) {
+                        const double *mtr = mt + (size_t)r * (size_t)s_pad;
+                        double *tr = tmp + (size_t)r * (size_t)s_pad;
+                        for (int js = 0; js < s_pad; ++js) tr[js] = 0.0;
+                        for (int is = 0; is < s_pad; ++is) {
+                            double mv = mtr[is];
+                            if (mv == 0.0) continue;
+                            const double *kr = ka + (size_t)is * (size_t)s_pad;
+                            for (int js = 0; js < s_pad; ++js) {
+                                tr[js] += mv * kr[js];
+                            }
+                        }
+                        double *orow = out_b + (size_t)r * (size_t)r_pad;
+                        for (int c = 0; c < r_pad; ++c) {
+                            const double *dsr = ds + (size_t)c * (size_t)s_pad;
+                            double acc = 0.0;
+                            for (int js = 0; js < s_pad; ++js) {
+                                acc += tr[js] * dsr[js];
+                            }
+                            orow[c] += beta * acc;
+                        }
+                    }
+                }
+            }
+
+            if (r1_n_comp > 0 && r1_alpha != 0.0 && r1_vecs != NULL) {
+                size_t r1_str = (size_t)r1_n_comp * (size_t)r_pad;
+                const double *vt = r1_vecs + (size_t)bt * r1_str;
+                const double *vs = r1_vecs + (size_t)bs * r1_str;
+                for (int k = 0; k < r1_n_comp; ++k) {
+                    const double *vtk = vt + (size_t)k * (size_t)r_pad;
+                    const double *vsk = vs + (size_t)k * (size_t)r_pad;
+                    for (int r = 0; r < r_pad; ++r) {
+                        double vtr = r1_alpha * vtk[r];
+                        double *orow = out_b + (size_t)r * (size_t)r_pad;
+                        for (int c = 0; c < r_pad; ++c) {
+                            orow[c] += vtr * vsk[c];
+                        }
+                    }
+                }
+            }
+
+            if (rev_kp >= 0 && bt < bs) {
+                double *out_rev = out_blocks + (size_t)rev_kp * rp_sq;
+                for (int r = 0; r < r_pad; ++r) {
+                    const double *orow = out_b + (size_t)r * (size_t)r_pad;
+                    for (int c = 0; c < r_pad; ++c) {
+                        out_rev[(size_t)c * (size_t)r_pad + (size_t)r] = orow[c];
+                    }
+                }
+            }
+        }
+        free(k_sl);
+        free(k_dl);
+        free(tmp);
+    }
+}
+
+void mg_eval_list2_vec_f64(
+    int vec_family,
+    double mu,
+    double nu,
+    double beta,
+    double gamma,
+    int use_vec_m,
+    int r1_n_comp,
+    double r1_alpha,
+    int n_pairs,
+    int r_vec,
+    int r_sc,
+    int s_pad,
+    const int64_t *tgt_idx,
+    const int64_t *src_idx,
+    const double *skel_coords,
+    const double *mono_sc_tgt,
+    const double *mono_sc_src,
+    const double *dip_sc_src,
+    const double *vec_mono_tgt,
+    const double *vec_mono_src,
+    const double *r1_vecs,
+    double *out_blocks,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t rv_sq = (size_t)r_vec * (size_t)r_vec;
+    size_t rs_sc = (size_t)r_sc * (size_t)s_pad;
+    size_t rs_vec = (size_t)r_vec * (size_t)s_pad;
+    size_t sp_sq = (size_t)s_pad * (size_t)s_pad;
+    int use_sl = (gamma != 0.0);
+    int use_dl = (beta != 0.0);
+
+    double c_sl_stokes = gamma / (8.0 * M_PI * mu);
+    double om = 1.0 - nu;
+    double om2 = 1.0 - 2.0 * nu;
+    double c_sl_nav = gamma / (16.0 * M_PI * mu * om);
+    double kap_nav = 3.0 - 4.0 * nu;
+    double c_dl_stokes = beta * (3.0 / (4.0 * M_PI));
+    double c_dl_nav = beta / (8.0 * M_PI * om);
+
+    #pragma omp parallel
+    {
+        size_t s_rv = (size_t)s_pad * (size_t)r_vec;
+        size_t g_dl_sz = 9 * (size_t)s_pad * (size_t)r_sc;
+        double *k_sl = use_sl
+            ? (double *)malloc(sp_sq * 9 * sizeof(double))
+            : NULL;
+        double *tmp_vec = (use_sl && use_vec_m)
+            ? (double *)malloc(s_rv * sizeof(double))
+            : NULL;
+        double *tmp_sc = (use_sl && !use_vec_m)
+            ? (double *)malloc(rs_sc * sizeof(double))
+            : NULL;
+        double *g_dl = use_dl
+            ? (double *)malloc(g_dl_sz * sizeof(double))
+            : NULL;
+
+        #pragma omp for schedule(dynamic, 8)
+        for (int kp = 0; kp < n_pairs; ++kp) {
+            int64_t bt = tgt_idx[kp];
+            int64_t bs = src_idx[kp];
+            double *out_b = out_blocks + (size_t)kp * rv_sq;
+            memset(out_b, 0, rv_sq * sizeof(double));
+            const double *xt = skel_coords + (size_t)bt * (size_t)s_pad * 3;
+            const double *ys = skel_coords + (size_t)bs * (size_t)s_pad * 3;
+
+            if (use_sl && k_sl != NULL) {
+                for (int is = 0; is < s_pad; ++is) {
+                    double ax = xt[3 * is + 0];
+                    double ay = xt[3 * is + 1];
+                    double az = xt[3 * is + 2];
+                    for (int js = 0; js < s_pad; ++js) {
+                        double dx = ax - ys[3 * js + 0];
+                        double dy = ay - ys[3 * js + 1];
+                        double dz = az - ys[3 * js + 2];
+                        size_t off_k = ((size_t)is * (size_t)s_pad + (size_t)js) * 9;
+                        double *k9 = k_sl + off_k;
+                        double r2 = dx * dx + dy * dy + dz * dz;
+                        if (r2 <= 1e-28) {
+                            for (int q = 0; q < 9; ++q) k9[q] = 0.0;
+                            continue;
+                        }
+                        double ir = 1.0 / sqrt(r2);
+                        double ir3 = ir / r2;
+                        double rv[3] = {dx, dy, dz};
+                        if (vec_family == 0) {
+                            for (int ci = 0; ci < 3; ++ci) {
+                                for (int cj = 0; cj < 3; ++cj) {
+                                    double v = rv[ci] * rv[cj] * ir3;
+                                    if (ci == cj) v += ir;
+                                    k9[3 * ci + cj] = c_sl_stokes * v;
+                                }
+                            }
+                        } else {
+                            for (int ci = 0; ci < 3; ++ci) {
+                                for (int cj = 0; cj < 3; ++cj) {
+                                    double v = rv[ci] * rv[cj] * ir3;
+                                    if (ci == cj) v += kap_nav * ir;
+                                    k9[3 * ci + cj] = c_sl_nav * v;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (use_vec_m && tmp_vec != NULL) {
+                    const double *vmt = vec_mono_tgt + (size_t)bt * 3 * rs_vec;
+                    const double *vms = vec_mono_src + (size_t)bs * 3 * rs_vec;
+                    for (int ci = 0; ci < 3; ++ci) {
+                        memset(tmp_vec, 0, s_rv * sizeof(double));
+                        for (int is = 0; is < s_pad; ++is) {
+                            double *trow = tmp_vec + (size_t)is * (size_t)r_vec;
+                            for (int js = 0; js < s_pad; ++js) {
+                                size_t ko = (size_t)is * (size_t)s_pad + (size_t)js;
+                                const double *k9 = k_sl + ko * 9;
+                                double k0 = k9[3 * ci + 0];
+                                double k1 = k9[3 * ci + 1];
+                                double k2 = k9[3 * ci + 2];
+                                const double *s0 = vms + 0 * rs_vec;
+                                const double *s1 = vms + 1 * rs_vec;
+                                const double *s2 = vms + 2 * rs_vec;
+                                for (int c = 0; c < r_vec; ++c) {
+                                    size_t co = (size_t)c * (size_t)s_pad
+                                              + (size_t)js;
+                                    trow[c] += k0 * s0[co] + k1 * s1[co]
+                                             + k2 * s2[co];
+                                }
+                            }
+                        }
+                        const double *mt_ci = vmt + (size_t)ci * rs_vec;
+                        for (int r = 0; r < r_vec; ++r) {
+                            const double *mtr = mt_ci + (size_t)r * (size_t)s_pad;
+                            double *orow = out_b + (size_t)r * (size_t)r_vec;
+                            for (int is = 0; is < s_pad; ++is) {
+                                double mv = mtr[is];
+                                if (mv == 0.0) continue;
+                                const double *trv = tmp_vec
+                                    + (size_t)is * (size_t)r_vec;
+                                for (int c = 0; c < r_vec; ++c) {
+                                    orow[c] += mv * trv[c];
+                                }
+                            }
+                        }
+                    }
+                } else if (tmp_sc != NULL) {
+                    const double *mt = mono_sc_tgt + (size_t)bt * rs_sc;
+                    const double *ms = mono_sc_src + (size_t)bs * rs_sc;
+                    for (int ci = 0; ci < 3; ++ci) {
+                        for (int cj = 0; cj < 3; ++cj) {
+                            int kij = 3 * ci + cj;
+                            for (int r = 0; r < r_sc; ++r) {
+                                const double *mtr = mt + (size_t)r * (size_t)s_pad;
+                                double *tr = tmp_sc + (size_t)r * (size_t)s_pad;
+                                for (int js = 0; js < s_pad; ++js) tr[js] = 0.0;
+                                for (int is = 0; is < s_pad; ++is) {
+                                    double mv = mtr[is];
+                                    if (mv == 0.0) continue;
+                                    size_t kof = (size_t)is * (size_t)s_pad * 9
+                                               + (size_t)kij;
+                                    const double *krow = k_sl + kof;
+                                    for (int js = 0; js < s_pad; ++js) {
+                                        tr[js] += mv * krow[(size_t)js * 9];
+                                    }
+                                }
+                                size_t ro = (size_t)(3 * r + ci) * (size_t)r_vec;
+                                double *orow = out_b + ro;
+                                for (int c = 0; c < r_sc; ++c) {
+                                    const double *msr =
+                                        ms + (size_t)c * (size_t)s_pad;
+                                    double acc = 0.0;
+                                    for (int js = 0; js < s_pad; ++js) {
+                                        acc += tr[js] * msr[js];
+                                    }
+                                    orow[3 * c + cj] += acc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (use_dl && g_dl != NULL && dip_sc_src != NULL) {
+                const double *mt = mono_sc_tgt + (size_t)bt * rs_sc;
+                const double *ds0 = dip_sc_src + ((size_t)bs * 3 + 0) * rs_sc;
+                const double *ds1 = dip_sc_src + ((size_t)bs * 3 + 1) * rs_sc;
+                const double *ds2 = dip_sc_src + ((size_t)bs * 3 + 2) * rs_sc;
+                size_t g_stride = (size_t)s_pad * (size_t)r_sc;
+                memset(g_dl, 0, 9 * g_stride * sizeof(double));
+                for (int is = 0; is < s_pad; ++is) {
+                    double ax = xt[3 * is + 0];
+                    double ay = xt[3 * is + 1];
+                    double az = xt[3 * is + 2];
+                    for (int js = 0; js < s_pad; ++js) {
+                        double dx = ax - ys[3 * js + 0];
+                        double dy = ay - ys[3 * js + 1];
+                        double dz = az - ys[3 * js + 2];
+                        double r2 = dx * dx + dy * dy + dz * dz;
+                        if (r2 <= 1e-28) continue;
+                        double ir = 1.0 / sqrt(r2);
+                        double ir3 = ir / r2;
+                        double ir5 = ir3 / r2;
+                        double rv[3] = {dx, dy, dz};
+                        if (vec_family == 0) {
+                            double fac5 = c_dl_stokes * ir5;
+                            for (int c = 0; c < r_sc; ++c) {
+                                size_t co = (size_t)c * (size_t)s_pad + (size_t)js;
+                                double ddot = dx * ds0[co] + dy * ds1[co]
+                                            + dz * ds2[co];
+                                double f = fac5 * ddot;
+                                size_t ic = (size_t)is * (size_t)r_sc + (size_t)c;
+                                for (int ci = 0; ci < 3; ++ci) {
+                                    double f_i = f * rv[ci];
+                                    for (int cj = 0; cj < 3; ++cj) {
+                                        size_t go = (size_t)(3 * ci + cj)
+                                                  * g_stride + ic;
+                                        g_dl[go] += f_i * rv[cj];
+                                    }
+                                }
+                            }
+                        } else {
+                            double f5 = c_dl_nav * 3.0 * ir5;
+                            double f3 = c_dl_nav * om2 * ir3;
+                            for (int c = 0; c < r_sc; ++c) {
+                                size_t co = (size_t)c * (size_t)s_pad + (size_t)js;
+                                double d0 = ds0[co];
+                                double d1 = ds1[co];
+                                double d2 = ds2[co];
+                                double dv[3] = {d0, d1, d2};
+                                double rdot = dx * d0 + dy * d1 + dz * d2;
+                                double c_diag = f3 * rdot;
+                                double c_rr = f5 * rdot;
+                                size_t ic = (size_t)is * (size_t)r_sc + (size_t)c;
+                                for (int ci = 0; ci < 3; ++ci) {
+                                    for (int cj = 0; cj < 3; ++cj) {
+                                        double asy = dv[ci] * rv[cj]
+                                                   - rv[ci] * dv[cj];
+                                        double val = c_rr * rv[ci] * rv[cj]
+                                                   + f3 * asy;
+                                        if (ci == cj) val += c_diag;
+                                        size_t go = (size_t)(3 * ci + cj)
+                                                  * g_stride + ic;
+                                        g_dl[go] += val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (int ci = 0; ci < 3; ++ci) {
+                    for (int cj = 0; cj < 3; ++cj) {
+                        const double *gij = g_dl + (size_t)(3 * ci + cj) * g_stride;
+                        for (int r = 0; r < r_sc; ++r) {
+                            const double *mtr = mt + (size_t)r * (size_t)s_pad;
+                            size_t ro = (size_t)(3 * r + ci) * (size_t)r_vec;
+                            double *orow = out_b + ro;
+                            for (int is = 0; is < s_pad; ++is) {
+                                double mv = mtr[is];
+                                if (mv == 0.0) continue;
+                                const double *grow = gij + (size_t)is * (size_t)r_sc;
+                                for (int c = 0; c < r_sc; ++c) {
+                                    orow[3 * c + cj] += mv * grow[c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (r1_n_comp > 0 && r1_alpha != 0.0 && r1_vecs != NULL) {
+                size_t r1_str = (size_t)r1_n_comp * (size_t)r_vec;
+                const double *vt = r1_vecs + (size_t)bt * r1_str;
+                const double *vs = r1_vecs + (size_t)bs * r1_str;
+                for (int k = 0; k < r1_n_comp; ++k) {
+                    const double *vtk = vt + (size_t)k * (size_t)r_vec;
+                    const double *vsk = vs + (size_t)k * (size_t)r_vec;
+                    for (int r = 0; r < r_vec; ++r) {
+                        double vtr = r1_alpha * vtk[r];
+                        double *orow = out_b + (size_t)r * (size_t)r_vec;
+                        for (int c = 0; c < r_vec; ++c) {
+                            orow[c] += vtr * vsk[c];
+                        }
+                    }
+                }
+            }
+        }
+        free(k_sl);
+        free(tmp_vec);
+        free(tmp_sc);
+        free(g_dl);
+    }
+}
+
+void mg_eval_vec_leaf_pairs_f64(
+    int vec_family,
+    double mu,
+    double nu,
+    double beta,
+    double gamma,
+    int use_weight_scaling,
+    int r1_n_comp,
+    double r1_alpha,
+    int n_pairs,
+    const int64_t *pair_tgt,
+    const int64_t *pair_src,
+    const int64_t *leaf_starts,
+    const int64_t *leaf_ends,
+    const double *xyz_p,
+    const double *nrm_p,
+    const double *w_p,
+    const double *sw_p,
+    const double *isw_p,
+    const double *r1_vecs_p,
+    int64_t n_fine_dofs,
+    const int64_t *out_offsets,
+    double *out_flat,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel for schedule(dynamic, 8)
+    for (int kp = 0; kp < n_pairs; ++kp) {
+        int64_t bt = pair_tgt[kp];
+        int64_t bs = pair_src[kp];
+        int64_t s0_t = leaf_starts[bt];
+        int64_t s1_t = leaf_ends[bt];
+        int64_t s0_s = leaf_starts[bs];
+        int64_t s1_s = leaf_ends[bs];
+        int64_t nt = s1_t - s0_t;
+        int64_t ns = s1_s - s0_s;
+        int64_t nt3 = 3 * nt;
+        int64_t ns3 = 3 * ns;
+        double *mat = out_flat + (size_t)out_offsets[kp];
+        for (int64_t i = 0; i < nt; ++i) {
+            int64_t gi = s0_t + i;
+            double ax = xyz_p[3 * gi + 0];
+            double ay = xyz_p[3 * gi + 1];
+            double az = xyz_p[3 * gi + 2];
+            double swt = use_weight_scaling ? sw_p[gi] : 1.0;
+            double *r0 = mat + (size_t)(3 * i + 0) * (size_t)ns3;
+            double *r1 = mat + (size_t)(3 * i + 1) * (size_t)ns3;
+            double *r2 = mat + (size_t)(3 * i + 2) * (size_t)ns3;
+            for (int64_t j = 0; j < ns; ++j) {
+                int64_t gj = s0_s + j;
+                double dx = ax - xyz_p[3 * gj + 0];
+                double dy = ay - xyz_p[3 * gj + 1];
+                double dz = az - xyz_p[3 * gj + 2];
+                double k9[9];
+                eval_vec_kernel_pair_f64(
+                    vec_family, mu, nu, beta, gamma,
+                    dx, dy, dz,
+                    nrm_p[3 * gj + 0], nrm_p[3 * gj + 1], nrm_p[3 * gj + 2],
+                    k9
+                );
+                double sw_f = use_weight_scaling ? (swt * isw_p[gj]) : 1.0;
+                double fac = w_p[gj] * sw_f;
+                r0[3 * j + 0] = k9[0] * fac;
+                r0[3 * j + 1] = k9[1] * fac;
+                r0[3 * j + 2] = k9[2] * fac;
+                r1[3 * j + 0] = k9[3] * fac;
+                r1[3 * j + 1] = k9[4] * fac;
+                r1[3 * j + 2] = k9[5] * fac;
+                r2[3 * j + 0] = k9[6] * fac;
+                r2[3 * j + 1] = k9[7] * fac;
+                r2[3 * j + 2] = k9[8] * fac;
+            }
+        }
+        if (r1_n_comp > 0 && r1_alpha != 0.0 && r1_vecs_p != NULL) {
+            int64_t ds0_t = 3 * s0_t;
+            int64_t ds0_s = 3 * s0_s;
+            for (int k = 0; k < r1_n_comp; ++k) {
+                const double *vk = r1_vecs_p + (size_t)k * (size_t)n_fine_dofs;
+                for (int64_t rt = 0; rt < nt3; ++rt) {
+                    double swt = use_weight_scaling ? sw_p[s0_t + (rt / 3)] : 1.0;
+                    double vtr = r1_alpha * vk[ds0_t + rt] * swt;
+                    double *mrow = mat + (size_t)rt * (size_t)ns3;
+                    for (int64_t cs = 0; cs < ns3; ++cs) {
+                        double sws = use_weight_scaling
+                            ? sw_p[s0_s + (cs / 3)]
+                            : 1.0;
+                        mrow[cs] += vtr * vk[ds0_s + cs] * sws;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void mg_galerkin_upward_l1_f64(
+    int n_parent_pairs,
+    int r_p,
+    int r_c,
+    const int64_t *group_ptr,
+    const int64_t *child_tgt,
+    const int64_t *child_src,
+    const int64_t *child_blk_idx,
+    const double *t_mat,
+    const double *c_blocks,
+    double *p_l1_out,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t rp_sq = (size_t)r_p * (size_t)r_p;
+    size_t rc_sq = (size_t)r_c * (size_t)r_c;
+    size_t tr_sz = (size_t)r_p * (size_t)r_c;
+
+    #pragma omp parallel
+    {
+        double *tmp = (double *)malloc(tr_sz * sizeof(double));
+        #pragma omp for schedule(dynamic, 16)
+        for (int pidx = 0; pidx < n_parent_pairs; ++pidx) {
+            int64_t g0 = group_ptr[pidx];
+            int64_t g1 = group_ptr[pidx + 1];
+            double *out_b = p_l1_out + (size_t)pidx * rp_sq;
+            for (int64_t g = g0; g < g1; ++g) {
+                int64_t ct = child_tgt[g];
+                int64_t cs = child_src[g];
+                int64_t bk = child_blk_idx[g];
+                const double *tt = t_mat + (size_t)ct * tr_sz;
+                const double *ts = t_mat + (size_t)cs * tr_sz;
+                const double *cb = c_blocks + (size_t)bk * rc_sq;
+                /* tmp = tt (r_p x r_c) @ cb (r_c x r_c) */
+                for (int r = 0; r < r_p; ++r) {
+                    const double *ttr = tt + (size_t)r * (size_t)r_c;
+                    double *tr = tmp + (size_t)r * (size_t)r_c;
+                    for (int j = 0; j < r_c; ++j) tr[j] = 0.0;
+                    for (int k = 0; k < r_c; ++k) {
+                        double tv = ttr[k];
+                        if (tv == 0.0) continue;
+                        const double *cbr = cb + (size_t)k * (size_t)r_c;
+                        for (int j = 0; j < r_c; ++j) {
+                            tr[j] += tv * cbr[j];
+                        }
+                    }
+                    double *orow = out_b + (size_t)r * (size_t)r_p;
+                    for (int c = 0; c < r_p; ++c) {
+                        const double *tsr = ts + (size_t)c * (size_t)r_c;
+                        double acc = 0.0;
+                        for (int j = 0; j < r_c; ++j) {
+                            acc += tr[j] * tsr[j];
+                        }
+                        orow[c] += acc;
+                    }
+                }
+            }
+        }
+        free(tmp);
+    }
+}
+
+void mg_apply_vertex_sheet_block_f64(
+    int n_verts,
+    int n_unsplit,
+    const int32_t *unsplit_idx,
+    const double *unsplit_diag_inv,
+    int n_split,
+    const int32_t *split_grp_offsets,
+    const int32_t *split_grp_vids,
+    const int64_t *split_inv_offsets,
+    const double *split_inv_data,
+    double omega,
+    const double *rhs,
+    double *out
+) {
+    memset(out, 0, (size_t)n_verts * sizeof(double));
+    for (int i = 0; i < n_unsplit; ++i) {
+        int32_t v = unsplit_idx[i];
+        out[v] = omega * unsplit_diag_inv[i] * rhs[v];
+    }
+    for (int g = 0; g < n_split; ++g) {
+        int32_t o0 = split_grp_offsets[g];
+        int32_t o1 = split_grp_offsets[g + 1];
+        int32_t kv = o1 - o0;
+        const int32_t *vids = split_grp_vids + o0;
+        const double *inv = split_inv_data + (size_t)split_inv_offsets[g];
+        for (int32_t i = 0; i < kv; ++i) {
+            const double *irow = inv + (size_t)i * (size_t)kv;
+            double acc = 0.0;
+            for (int32_t j = 0; j < kv; ++j) {
+                acc += irow[j] * rhs[vids[j]];
+            }
+            out[vids[i]] = omega * acc;
+        }
+    }
+}
+
+void mg_apply_leaf_block_jacobi_f64(
+    int n_leaves,
+    const int64_t *starts,
+    const int64_t *ends,
+    const int64_t *inv_offsets,
+    const double *inv_data,
+    double omega,
+    const double *rhs,
+    double *out,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel for schedule(dynamic, 4) if(n_leaves >= 16)
+    for (int b = 0; b < n_leaves; ++b) {
+        int64_t s0 = starts[b];
+        int64_t s1 = ends[b];
+        int64_t nb = s1 - s0;
+        const double *inv = inv_data + (size_t)inv_offsets[b];
+        const double *rb = rhs + s0;
+        double *ob = out + s0;
+        int64_t i = 0;
+        for (; i + 4 <= nb; i += 4) {
+            const double *r0 = inv + (size_t)(i + 0) * (size_t)nb;
+            const double *r1 = inv + (size_t)(i + 1) * (size_t)nb;
+            const double *r2 = inv + (size_t)(i + 2) * (size_t)nb;
+            const double *r3 = inv + (size_t)(i + 3) * (size_t)nb;
+            double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            for (int64_t j = 0; j < nb; ++j) {
+                double xj = rb[j];
+                a0 += r0[j] * xj;
+                a1 += r1[j] * xj;
+                a2 += r2[j] * xj;
+                a3 += r3[j] * xj;
+            }
+            ob[i + 0] = omega * a0;
+            ob[i + 1] = omega * a1;
+            ob[i + 2] = omega * a2;
+            ob[i + 3] = omega * a3;
+        }
+        for (; i < nb; ++i) {
+            const double *irow = inv + (size_t)i * (size_t)nb;
+            double acc = 0.0;
+            for (int64_t j = 0; j < nb; ++j) {
+                acc += irow[j] * rb[j];
+            }
+            ob[i] = omega * acc;
+        }
+    }
+}
+
+void mg_apply_leaf_ras_f64(
+    int n_leaves,
+    const int64_t *starts,
+    const int64_t *ends,
+    const int32_t *is_coupled,
+    const int64_t *d0_inv_offsets,
+    const double *d0_inv_data,
+    const int64_t *patch_idx_offsets,
+    const int64_t *patch_idx_data,
+    const int64_t *patch_inv_offsets,
+    const double *patch_inv_data,
+    double omega,
+    const double *rhs,
+    double *out,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel if(n_leaves >= 8)
+    {
+        size_t r_cap = 0;
+        double *tmp_r = NULL;
+        #pragma omp for schedule(dynamic, 2)
+        for (int b = 0; b < n_leaves; ++b) {
+            int64_t s0 = starts[b];
+            int64_t s1 = ends[b];
+            int64_t nb = s1 - s0;
+            double *ob = out + s0;
+            if (is_coupled[b]) {
+                int64_t p0 = patch_idx_offsets[b];
+                int64_t p1 = patch_idx_offsets[b + 1];
+                int64_t np = p1 - p0;
+                const int64_t *pidx = patch_idx_data + p0;
+                const double *inv =
+                    patch_inv_data + (size_t)patch_inv_offsets[b];
+                if ((size_t)np > r_cap) {
+                    double *nr = (double *)realloc(
+                        tmp_r, (size_t)np * sizeof(double)
+                    );
+                    if (!nr) continue;
+                    tmp_r = nr;
+                    r_cap = (size_t)np;
+                }
+                for (int64_t j = 0; j < np; ++j) {
+                    tmp_r[j] = rhs[pidx[j]];
+                }
+                int64_t i = 0;
+                for (; i + 4 <= nb; i += 4) {
+                    const double *r0 = inv + (size_t)(i + 0) * (size_t)np;
+                    const double *r1 = inv + (size_t)(i + 1) * (size_t)np;
+                    const double *r2 = inv + (size_t)(i + 2) * (size_t)np;
+                    const double *r3 = inv + (size_t)(i + 3) * (size_t)np;
+                    double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                    for (int64_t j = 0; j < np; ++j) {
+                        double xj = tmp_r[j];
+                        a0 += r0[j] * xj;
+                        a1 += r1[j] * xj;
+                        a2 += r2[j] * xj;
+                        a3 += r3[j] * xj;
+                    }
+                    ob[i + 0] = omega * a0;
+                    ob[i + 1] = omega * a1;
+                    ob[i + 2] = omega * a2;
+                    ob[i + 3] = omega * a3;
+                }
+                for (; i < nb; ++i) {
+                    const double *irow = inv + (size_t)i * (size_t)np;
+                    double acc = 0.0;
+                    for (int64_t j = 0; j < np; ++j) {
+                        acc += irow[j] * tmp_r[j];
+                    }
+                    ob[i] = omega * acc;
+                }
+            } else {
+                const double *inv = d0_inv_data + (size_t)d0_inv_offsets[b];
+                const double *rb = rhs + s0;
+                int64_t i = 0;
+                for (; i + 4 <= nb; i += 4) {
+                    const double *r0 = inv + (size_t)(i + 0) * (size_t)nb;
+                    const double *r1 = inv + (size_t)(i + 1) * (size_t)nb;
+                    const double *r2 = inv + (size_t)(i + 2) * (size_t)nb;
+                    const double *r3 = inv + (size_t)(i + 3) * (size_t)nb;
+                    double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                    for (int64_t j = 0; j < nb; ++j) {
+                        double xj = rb[j];
+                        a0 += r0[j] * xj;
+                        a1 += r1[j] * xj;
+                        a2 += r2[j] * xj;
+                        a3 += r3[j] * xj;
+                    }
+                    ob[i + 0] = omega * a0;
+                    ob[i + 1] = omega * a1;
+                    ob[i + 2] = omega * a2;
+                    ob[i + 3] = omega * a3;
+                }
+                for (; i < nb; ++i) {
+                    const double *irow = inv + (size_t)i * (size_t)nb;
+                    double acc = 0.0;
+                    for (int64_t j = 0; j < nb; ++j) {
+                        acc += irow[j] * rb[j];
+                    }
+                    ob[i] = omega * acc;
+                }
+            }
+        }
+        free(tmp_r);
+    }
+}
+
+void mg_apply_bsr_matvec_f64(
+    int n_row_boxes,
+    int r_row,
+    int r_col,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const double *x,
+    double *y,
+    int add_to_y,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t blk_sz = (size_t)r_row * (size_t)r_col;
+    #pragma omp parallel for schedule(dynamic, 16) if(n_row_boxes >= 32)
+    for (int b = 0; b < n_row_boxes; ++b) {
+        double *yb = y + (size_t)b * (size_t)r_row;
+        if (!add_to_y) {
+            for (int r = 0; r < r_row; ++r) yb[r] = 0.0;
+        }
+        int32_t p0 = indptr[b];
+        int32_t p1 = indptr[b + 1];
+        for (int32_t p = p0; p < p1; ++p) {
+            const double *xb = x + (size_t)indices[p] * (size_t)r_col;
+            const double *blk = data + (size_t)p * blk_sz;
+            for (int r = 0; r < r_row; ++r) {
+                const double *brow = blk + (size_t)r * (size_t)r_col;
+                double acc = 0.0;
+                for (int c = 0; c < r_col; ++c) {
+                    acc += brow[c] * xb[c];
+                }
+                yb[r] += acc;
+            }
+        }
+    }
+}
+
+void mg_apply_box_l12_f64(
+    int n_boxes,
+    int r_pad,
+    const int64_t *ranks,
+    const int32_t *l1_indptr,
+    const int32_t *l1_indices,
+    const double *l1_data,
+    const int32_t *l2_indptr,
+    const int32_t *l2_indices,
+    const double *l2_data,
+    const double *u_box,
+    double *y_box,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t blk_sz = (size_t)r_pad * (size_t)r_pad;
+    #pragma omp parallel for schedule(dynamic, 16) if(n_boxes >= 32)
+    for (int b = 0; b < n_boxes; ++b) {
+        double *yb = y_box + (size_t)b * (size_t)r_pad;
+        for (int r = 0; r < r_pad; ++r) yb[r] = 0.0;
+        int rt = (ranks != NULL) ? (int)ranks[b] : r_pad;
+        if (rt <= 0) continue;
+        int32_t p0 = l1_indptr[b];
+        int32_t p1 = l1_indptr[b + 1];
+        for (int32_t p = p0; p < p1; ++p) {
+            int32_t bs = l1_indices[p];
+            int rs = (ranks != NULL) ? (int)ranks[bs] : r_pad;
+            const double *xb = u_box + (size_t)bs * (size_t)r_pad;
+            const double *blk = l1_data + (size_t)p * blk_sz;
+            for (int r = 0; r < rt; ++r) {
+                const double *brow = blk + (size_t)r * (size_t)r_pad;
+                double acc = 0.0;
+                for (int c = 0; c < rs; ++c) {
+                    acc += brow[c] * xb[c];
+                }
+                yb[r] += acc;
+            }
+        }
+        if (l2_indptr != NULL) {
+            int32_t q0 = l2_indptr[b];
+            int32_t q1 = l2_indptr[b + 1];
+            for (int32_t p = q0; p < q1; ++p) {
+                int32_t bs = l2_indices[p];
+                int rs = (ranks != NULL) ? (int)ranks[bs] : r_pad;
+                const double *xb = u_box + (size_t)bs * (size_t)r_pad;
+                const double *blk = l2_data + (size_t)p * blk_sz;
+                for (int r = 0; r < rt; ++r) {
+                    const double *brow = blk + (size_t)r * (size_t)r_pad;
+                    double acc = 0.0;
+                    for (int c = 0; c < rs; ++c) {
+                        acc += brow[c] * xb[c];
+                    }
+                    yb[r] += acc;
+                }
+            }
+        }
+    }
+}
+
+void mg_apply_hat_local_op_f64(
+    int n_boxes,
+    int r_pad,
+    int n_verts,
+    const int64_t *ranks,
+    const int64_t *box_vert_ids,
+    const int32_t *l1_indptr,
+    const int32_t *l1_indices,
+    const double *l1_data,
+    const int32_t *l2_indptr,
+    const int32_t *l2_indices,
+    const double *l2_data,
+    const double *u_vert,
+    double *u_box_buf,
+    double *y_box_buf,
+    double *y_vert_out,
+    int scatter_to_vert,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    /* 1. Gather u_box[b, m] = u_vert[box_vert_ids[b, m]] */
+    size_t tot_bm = (size_t)n_boxes * (size_t)r_pad;
+    for (size_t idx = 0; idx < tot_bm; ++idx) {
+        int64_t vid = box_vert_ids[idx];
+        u_box_buf[idx] = (vid >= 0) ? u_vert[vid] : 0.0;
+    }
+    /* 2. Apply rank-aware L1 + L2 in OpenMP parallel */
+    mg_apply_box_l12_f64(
+        n_boxes, r_pad, ranks,
+        l1_indptr, l1_indices, l1_data,
+        l2_indptr, l2_indices, l2_data,
+        u_box_buf, y_box_buf, n_threads
+    );
+    /* 3. Optional scatter-add y_box -> y_vert_out */
+    if (scatter_to_vert && y_vert_out != NULL) {
+        memset(y_vert_out, 0, (size_t)n_verts * sizeof(double));
+        for (size_t idx = 0; idx < tot_bm; ++idx) {
+            int64_t vid = box_vert_ids[idx];
+            if (vid >= 0) {
+                y_vert_out[vid] += y_box_buf[idx];
+            }
+        }
+    }
+}
+
+void mg_hat_scatter_add_f64(
+    int n_boxes,
+    int r_pad,
+    int n_verts,
+    const int64_t *box_vert_ids,
+    const double *y_box,
+    double *y_vert_out
+) {
+    memset(y_vert_out, 0, (size_t)n_verts * sizeof(double));
+    size_t tot_bm = (size_t)n_boxes * (size_t)r_pad;
+    for (size_t idx = 0; idx < tot_bm; ++idx) {
+        int64_t vid = box_vert_ids[idx];
+        if (vid >= 0) {
+            y_vert_out[vid] += y_box[idx];
+        }
+    }
+}
+
+void mg_apply_bsr_matvec_k_f64(
+    int k_ch,
+    int n_row_boxes,
+    int n_col_boxes,
+    int r_row,
+    int r_col,
+    const int64_t *row_ranks,
+    const int64_t *col_ranks,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const double *x_ch,
+    double *y_ch,
+    int add_to_y,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t blk_sz = (size_t)r_row * (size_t)r_col;
+    size_t x_stride = (size_t)n_col_boxes * (size_t)r_col;
+    size_t y_stride = (size_t)n_row_boxes * (size_t)r_row;
+    #pragma omp parallel for schedule(dynamic, 8) if(n_row_boxes >= 16)
+    for (int b = 0; b < n_row_boxes; ++b) {
+        int rt = (row_ranks != NULL) ? (int)row_ranks[b] : r_row;
+        if (!add_to_y) {
+            for (int ch = 0; ch < k_ch; ++ch) {
+                double *yb = y_ch + (size_t)ch * y_stride
+                           + (size_t)b * (size_t)r_row;
+                for (int r = 0; r < r_row; ++r) yb[r] = 0.0;
+            }
+        }
+        if (rt <= 0) continue;
+        int32_t p0 = indptr[b];
+        int32_t p1 = indptr[b + 1];
+        if (k_ch == 3) {
+            double *y0 = y_ch + (size_t)b * (size_t)r_row;
+            double *y1 = y0 + y_stride;
+            double *y2 = y1 + y_stride;
+            for (int32_t p = p0; p < p1; ++p) {
+                int32_t bs = indices[p];
+                int rs = (col_ranks != NULL) ? (int)col_ranks[bs] : r_col;
+                const double *x0 = x_ch + (size_t)bs * (size_t)r_col;
+                const double *x1 = x0 + x_stride;
+                const double *x2 = x1 + x_stride;
+                const double *blk = data + (size_t)p * blk_sz;
+                for (int r = 0; r < rt; ++r) {
+                    const double *brow = blk + (size_t)r * (size_t)r_col;
+                    double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+                    for (int c = 0; c < rs; ++c) {
+                        double bv = brow[c];
+                        a0 += bv * x0[c];
+                        a1 += bv * x1[c];
+                        a2 += bv * x2[c];
+                    }
+                    y0[r] += a0;
+                    y1[r] += a1;
+                    y2[r] += a2;
+                }
+            }
+        } else {
+            for (int32_t p = p0; p < p1; ++p) {
+                int32_t bs = indices[p];
+                int rs = (col_ranks != NULL) ? (int)col_ranks[bs] : r_col;
+                const double *blk = data + (size_t)p * blk_sz;
+                for (int ch = 0; ch < k_ch; ++ch) {
+                    const double *xb = x_ch + (size_t)ch * x_stride
+                                     + (size_t)bs * (size_t)r_col;
+                    double *yb = y_ch + (size_t)ch * y_stride
+                               + (size_t)b * (size_t)r_row;
+                    for (int r = 0; r < rt; ++r) {
+                        const double *brow = blk + (size_t)r * (size_t)r_col;
+                        double acc = 0.0;
+                        for (int c = 0; c < rs; ++c) {
+                            acc += brow[c] * xb[c];
+                        }
+                        yb[r] += acc;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void mg_csr_matvec_f64(
+    int n_rows,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const double *x,
+    double *y,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel for schedule(static) if(n_rows >= 4096)
+    for (int r = 0; r < n_rows; ++r) {
+        int32_t p0 = indptr[r];
+        int32_t p1 = indptr[r + 1];
+        double acc = 0.0;
+        for (int32_t p = p0; p < p1; ++p) {
+            acc += data[p] * x[indices[p]];
+        }
+        y[r] = acc;
+    }
+}
+
+void mg_symmetrize_box_pairs_inplace_f64(
+    int n_pairs,
+    int r_pad,
+    const int64_t *rev_idx,
+    double *blocks,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t rp_sq = (size_t)r_pad * (size_t)r_pad;
+    #pragma omp parallel for schedule(static) if(n_pairs >= 64)
+    for (int kp = 0; kp < n_pairs; ++kp) {
+        int64_t rk = rev_idx[kp];
+        if (rk < kp) continue;
+        double *b1 = blocks + (size_t)kp * rp_sq;
+        if (rk == kp) {
+            for (int r = 0; r < r_pad; ++r) {
+                for (int c = r + 1; c < r_pad; ++c) {
+                    size_t i1 = (size_t)r * (size_t)r_pad + (size_t)c;
+                    size_t i2 = (size_t)c * (size_t)r_pad + (size_t)r;
+                    double v = 0.5 * (b1[i1] + b1[i2]);
+                    b1[i1] = v;
+                    b1[i2] = v;
+                }
+            }
+        } else {
+            double *b2 = blocks + (size_t)rk * rp_sq;
+            for (int r = 0; r < r_pad; ++r) {
+                for (int c = 0; c < r_pad; ++c) {
+                    size_t i1 = (size_t)r * (size_t)r_pad + (size_t)c;
+                    size_t i2 = (size_t)c * (size_t)r_pad + (size_t)r;
+                    double v = 0.5 * (b1[i1] + b2[i2]);
+                    b1[i1] = v;
+                    b2[i2] = v;
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    uint64_t key;
+    double v0;
+    double v1;
+    double v2;
+} mg_curl_entry_t;
+
+static void mg_heapsort_curl_entries(mg_curl_entry_t *arr, int64_t n) {
+    for (int64_t start = (n - 2) / 2; start >= 0; --start) {
+        int64_t root = start;
+        while (2 * root + 1 < n) {
+            int64_t child = 2 * root + 1;
+            int64_t sw = root;
+            if (arr[sw].key < arr[child].key) sw = child;
+            if (child + 1 < n && arr[sw].key < arr[child + 1].key) {
+                sw = child + 1;
+            }
+            if (sw == root) break;
+            mg_curl_entry_t tmp = arr[root];
+            arr[root] = arr[sw];
+            arr[sw] = tmp;
+            root = sw;
+        }
+    }
+    for (int64_t end = n - 1; end > 0; --end) {
+        mg_curl_entry_t tmp = arr[end];
+        arr[end] = arr[0];
+        arr[0] = tmp;
+        int64_t root = 0;
+        while (2 * root + 1 < end) {
+            int64_t child = 2 * root + 1;
+            int64_t sw = root;
+            if (arr[sw].key < arr[child].key) sw = child;
+            if (child + 1 < end && arr[sw].key < arr[child + 1].key) {
+                sw = child + 1;
+            }
+            if (sw == root) break;
+            mg_curl_entry_t t2 = arr[root];
+            arr[root] = arr[sw];
+            arr[sw] = t2;
+            root = sw;
+        }
+    }
+}
+
+void mg_extract_leaf_curl_csr_f64(
+    int phase,
+    int same_pattern,
+    int n_leaves,
+    const int64_t *leaf_starts,
+    const int64_t *leaf_ends,
+    const int64_t *perm,
+    const int32_t *c0_ip,
+    const int32_t *c0_ix,
+    const double *c0_dt,
+    const int32_t *c1_ip,
+    const int32_t *c1_ix,
+    const double *c1_dt,
+    const int32_t *c2_ip,
+    const int32_t *c2_ix,
+    const double *c2_dt,
+    int64_t *aq_starts,
+    int64_t *aq_ends,
+    int64_t *nnz_starts,
+    int64_t *nnz_ends,
+    int64_t *out_aq_idx,
+    int64_t *out_row_counts,
+    int32_t *out_col_idx,
+    double *out_v0,
+    double *out_v1,
+    double *out_v2,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel
+    {
+        size_t cap = 0;
+        mg_curl_entry_t *buf = NULL;
+        #pragma omp for schedule(dynamic, 8)
+        for (int b = 0; b < n_leaves; ++b) {
+            int64_t s0 = leaf_starts[b];
+            int64_t s1 = leaf_ends[b];
+            int64_t nb = s1 - s0;
+            int64_t raw_cnt = 0;
+            for (int64_t j = 0; j < nb; ++j) {
+                int64_t gc = perm[s0 + j];
+                raw_cnt += (int64_t)(c0_ip[gc + 1] - c0_ip[gc]);
+                if (!same_pattern) {
+                    raw_cnt += (int64_t)(c1_ip[gc + 1] - c1_ip[gc]);
+                    raw_cnt += (int64_t)(c2_ip[gc + 1] - c2_ip[gc]);
+                }
+            }
+            if (raw_cnt == 0) {
+                if (phase == 0) {
+                    aq_starts[b] = 0;
+                    nnz_starts[b] = 0;
+                }
+                continue;
+            }
+            if ((size_t)raw_cnt > cap) {
+                mg_curl_entry_t *nbuf = (mg_curl_entry_t *)realloc(
+                    buf, (size_t)raw_cnt * sizeof(mg_curl_entry_t)
+                );
+                if (!nbuf) continue;
+                buf = nbuf;
+                cap = (size_t)raw_cnt;
+            }
+            int64_t pos = 0;
+            if (same_pattern) {
+                for (int64_t j = 0; j < nb; ++j) {
+                    int64_t gc = perm[s0 + j];
+                    int32_t p0 = c0_ip[gc];
+                    int32_t p1 = c0_ip[gc + 1];
+                    uint64_t ju = (uint64_t)(uint32_t)j;
+                    for (int32_t p = p0; p < p1; ++p) {
+                        uint64_t ru = (uint64_t)(uint32_t)c0_ix[p];
+                        buf[pos].key = (ru << 32) | ju;
+                        buf[pos].v0 = c0_dt[p];
+                        buf[pos].v1 = c1_dt[p];
+                        buf[pos].v2 = c2_dt[p];
+                        ++pos;
+                    }
+                }
+            } else {
+                for (int64_t j = 0; j < nb; ++j) {
+                    int64_t gc = perm[s0 + j];
+                    uint64_t ju = (uint64_t)(uint32_t)j;
+                    for (int32_t p = c0_ip[gc]; p < c0_ip[gc + 1]; ++p) {
+                        uint64_t ru = (uint64_t)(uint32_t)c0_ix[p];
+                        buf[pos].key = (ru << 32) | ju;
+                        buf[pos].v0 = c0_dt[p];
+                        buf[pos].v1 = 0.0;
+                        buf[pos].v2 = 0.0;
+                        ++pos;
+                    }
+                    for (int32_t p = c1_ip[gc]; p < c1_ip[gc + 1]; ++p) {
+                        uint64_t ru = (uint64_t)(uint32_t)c1_ix[p];
+                        buf[pos].key = (ru << 32) | ju;
+                        buf[pos].v0 = 0.0;
+                        buf[pos].v1 = c1_dt[p];
+                        buf[pos].v2 = 0.0;
+                        ++pos;
+                    }
+                    for (int32_t p = c2_ip[gc]; p < c2_ip[gc + 1]; ++p) {
+                        uint64_t ru = (uint64_t)(uint32_t)c2_ix[p];
+                        buf[pos].key = (ru << 32) | ju;
+                        buf[pos].v0 = 0.0;
+                        buf[pos].v1 = 0.0;
+                        buf[pos].v2 = c2_dt[p];
+                        ++pos;
+                    }
+                }
+            }
+            mg_heapsort_curl_entries(buf, pos);
+            /* Merge duplicate keys & count unique rows/entries */
+            int64_t n_u = 0;
+            int64_t n_rows = 0;
+            int64_t prev_r = -1;
+            int64_t q_base = (phase == 1) ? aq_starts[b] : 0;
+            int64_t z_base = (phase == 1) ? nnz_starts[b] : 0;
+            int64_t i = 0;
+            while (i < pos) {
+                uint64_t k = buf[i].key;
+                double a0 = buf[i].v0;
+                double a1 = buf[i].v1;
+                double a2 = buf[i].v2;
+                ++i;
+                while (i < pos && buf[i].key == k) {
+                    a0 += buf[i].v0;
+                    a1 += buf[i].v1;
+                    a2 += buf[i].v2;
+                    ++i;
+                }
+                if (a0 == 0.0 && a1 == 0.0 && a2 == 0.0) continue;
+                int64_t r_id = (int64_t)(k >> 32);
+                int32_t c_id = (int32_t)(k & 0xFFFFFFFFULL);
+                if (r_id != prev_r) {
+                    if (phase == 1) {
+                        out_aq_idx[q_base + n_rows] = r_id;
+                        out_row_counts[q_base + n_rows] = 0;
+                    }
+                    prev_r = r_id;
+                    ++n_rows;
+                }
+                if (phase == 1) {
+                    out_row_counts[q_base + n_rows - 1] += 1;
+                    out_col_idx[z_base + n_u] = c_id;
+                    out_v0[z_base + n_u] = a0;
+                    out_v1[z_base + n_u] = a1;
+                    out_v2[z_base + n_u] = a2;
+                }
+                ++n_u;
+            }
+            if (phase == 0) {
+                aq_starts[b] = n_rows;
+                nnz_starts[b] = n_u;
+            } else {
+                (void)aq_ends;
+                (void)nnz_ends;
+            }
+        }
+        free(buf);
+    }
+}
+
+void mg_leaf_curl_spmm_f64(
+    int n_leaves,
+    const int64_t *aq_starts,
+    const int64_t *aq_ends,
+    const int64_t *c_row_ptr,
+    const int32_t *c_col_idx,
+    const double *c_v0,
+    const double *c_v1,
+    const double *c_v2,
+    const int64_t *leaf_ranks,
+    const int64_t *q_offsets,
+    const double *q_flat,
+    const int64_t *cproj_offsets,
+    double *cp0_out,
+    double *cp1_out,
+    double *cp2_out,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    #pragma omp parallel for schedule(dynamic, 8)
+    for (int b = 0; b < n_leaves; ++b) {
+        int64_t q0 = aq_starts[b];
+        int64_t q1 = aq_ends[b];
+        int64_t rb = leaf_ranks[b];
+        if (q1 <= q0 || rb <= 0) continue;
+        const double *qb = q_flat + (size_t)q_offsets[b];
+        double *o0 = cp0_out + (size_t)cproj_offsets[b];
+        double *o1 = cp1_out + (size_t)cproj_offsets[b];
+        double *o2 = cp2_out + (size_t)cproj_offsets[b];
+        for (int64_t iq = q0; iq < q1; ++iq) {
+            size_t roff = (size_t)(iq - q0) * (size_t)rb;
+            double *r0 = o0 + roff;
+            double *r1 = o1 + roff;
+            double *r2 = o2 + roff;
+            for (int64_t c = 0; c < rb; ++c) {
+                r0[c] = 0.0; r1[c] = 0.0; r2[c] = 0.0;
+            }
+            int64_t p0 = c_row_ptr[iq];
+            int64_t p1 = c_row_ptr[iq + 1];
+            for (int64_t p = p0; p < p1; ++p) {
+                const double *qrow = qb + (size_t)c_col_idx[p] * (size_t)rb;
+                double v0 = c_v0[p];
+                double v1 = c_v1[p];
+                double v2 = c_v2[p];
+                for (int64_t c = 0; c < rb; ++c) {
+                    double qv = qrow[c];
+                    r0[c] += v0 * qv;
+                    r1[c] += v1 * qv;
+                    r2[c] += v2 * qv;
+                }
+            }
+        }
+    }
+}
+
+void mg_batched_leaf_topo_bfs_i32(
+    int n_leaves,
+    int n_entities,
+    const int64_t *leaf_starts,
+    const int64_t *leaf_ends,
+    const int64_t *perm,
+    const int32_t *nbr_indptr,
+    const int32_t *nbr_indices,
+    const int64_t *node_elem,
+    const int64_t *comp_ids,
+    const int8_t *straddling_flags,
+    int32_t *out_sheet_id,
+    int32_t *out_leaf_n_sheets,
+    int8_t *out_is_boundary
+) {
+    int32_t *stamp = (int32_t *)calloc((size_t)n_entities, sizeof(int32_t));
+    int32_t *ent_label = (int32_t *)malloc((size_t)n_entities * sizeof(int32_t));
+    int32_t *ent_comp = (int32_t *)malloc((size_t)n_entities * sizeof(int32_t));
+    int32_t *queue = (int32_t *)malloc((size_t)n_entities * sizeof(int32_t));
+    int32_t *loc_ents = (int32_t *)malloc((size_t)n_entities * sizeof(int32_t));
+    if (!stamp || !ent_label || !ent_comp || !queue || !loc_ents) {
+        free(stamp); free(ent_label); free(ent_comp);
+        free(queue); free(loc_ents);
+        return;
+    }
+    for (int b = 0; b < n_leaves; ++b) {
+        int64_t s0 = leaf_starts[b];
+        int64_t s1 = leaf_ends[b];
+        int64_t m = s1 - s0;
+        int32_t st = b + 1;
+        int32_t n_loc_e = 0;
+        for (int64_t p = 0; p < m; ++p) {
+            int64_t gi = perm[s0 + p];
+            int32_t ent = (node_elem != NULL) ? (int32_t)node_elem[gi] : (int32_t)gi;
+            if (stamp[ent] != st) {
+                stamp[ent] = st;
+                ent_label[ent] = -1;
+                ent_comp[ent] = (comp_ids != NULL) ? (int32_t)comp_ids[gi] : -1;
+                loc_ents[n_loc_e++] = ent;
+            }
+        }
+        int32_t cur_sh = 0;
+        for (int32_t idx = 0; idx < n_loc_e; ++idx) {
+            int32_t e0 = loc_ents[idx];
+            if (ent_label[e0] != -1) continue;
+            ent_label[e0] = cur_sh;
+            int32_t c0 = ent_comp[e0];
+            int32_t qh = 0, qt = 0;
+            queue[qt++] = e0;
+            while (qh < qt) {
+                int32_t ec = queue[qh++];
+                int32_t p0 = nbr_indptr[ec];
+                int32_t p1 = nbr_indptr[ec + 1];
+                for (int32_t p = p0; p < p1; ++p) {
+                    int32_t en = nbr_indices[p];
+                    if (stamp[en] != st || ent_label[en] != -1) continue;
+                    if (comp_ids != NULL && ent_comp[en] != c0) continue;
+                    ent_label[en] = cur_sh;
+                    queue[qt++] = en;
+                }
+            }
+            ++cur_sh;
+        }
+        out_leaf_n_sheets[b] = cur_sh;
+        for (int64_t p = 0; p < m; ++p) {
+            int64_t gi = perm[s0 + p];
+            int32_t ent = (node_elem != NULL) ? (int32_t)node_elem[gi] : (int32_t)gi;
+            int32_t lbl = ent_label[ent];
+            out_sheet_id[s0 + p] = lbl;
+            int8_t is_b = (straddling_flags != NULL && straddling_flags[ent])
+                ? 1
+                : 0;
+            if (!is_b) {
+                int32_t p0 = nbr_indptr[ent];
+                int32_t p1 = nbr_indptr[ent + 1];
+                for (int32_t q = p0; q < p1; ++q) {
+                    int32_t en = nbr_indices[q];
+                    if (stamp[en] != st || ent_label[en] != lbl) {
+                        is_b = 1;
+                        break;
+                    }
+                }
+            }
+            out_is_boundary[s0 + p] = is_b;
+        }
+    }
+    free(stamp);
+    free(ent_label);
+    free(ent_comp);
+    free(queue);
+    free(loc_ents);
+}
+
+void mg_modal_to_skel_f64(
+    int n_boxes,
+    int r_pad,
+    int s_pad,
+    const double *m_arr,
+    const double *u_box,
+    double *q_skel,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t rs = (size_t)r_pad * (size_t)s_pad;
+    #pragma omp parallel for schedule(static) if(n_boxes >= 64)
+    for (int b = 0; b < n_boxes; ++b) {
+        const double *mb = m_arr + (size_t)b * rs;
+        const double *ub = u_box + (size_t)b * (size_t)r_pad;
+        double *qb = q_skel + (size_t)b * (size_t)s_pad;
+        for (int s = 0; s < s_pad; ++s) qb[s] = 0.0;
+        for (int r = 0; r < r_pad; ++r) {
+            double uv = ub[r];
+            if (uv == 0.0) continue;
+            const double *mr = mb + (size_t)r * (size_t)s_pad;
+            for (int s = 0; s < s_pad; ++s) {
+                qb[s] += mr[s] * uv;
+            }
+        }
+    }
+}
+
+void mg_skel_to_modal_add_f64(
+    int n_boxes,
+    int r_pad,
+    int s_pad,
+    double scale,
+    const double *m_arr,
+    const double *loc_skel,
+    double *y_box,
+    int n_threads
+) {
+#ifdef _OPENMP
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+#else
+    (void)n_threads;
+#endif
+    size_t rs = (size_t)r_pad * (size_t)s_pad;
+    #pragma omp parallel for schedule(static) if(n_boxes >= 64)
+    for (int b = 0; b < n_boxes; ++b) {
+        const double *mb = m_arr + (size_t)b * rs;
+        const double *lb = loc_skel + (size_t)b * (size_t)s_pad;
+        double *yb = y_box + (size_t)b * (size_t)r_pad;
+        for (int r = 0; r < r_pad; ++r) {
+            const double *mr = mb + (size_t)r * (size_t)s_pad;
+            double acc = 0.0;
+            for (int s = 0; s < s_pad; ++s) {
+                acc += mr[s] * lb[s];
+            }
+            yb[r] += scale * acc;
+        }
+    }
+}
 """
 
 def _configure_mg_c_signatures(lib: ctypes.CDLL) -> None:
@@ -1571,16 +4397,31 @@ def _configure_mg_c_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.mg_batch_invert_blocks_f64.restype = None
 
+    lib.mg_batch_ras_own_rows_f64.argtypes = [
+        c_int, p_i64, p_i64, p_i64, p_i64, p_i64, p_f64, p_f64, p_i32, c_int,
+    ]
+    lib.mg_batch_ras_own_rows_f64.restype = None
+
     lib.mg_csr_gs_sweep_f64.argtypes = [
         c_int, p_i32, p_i32, p_f64, p_f64, c_f64, c_int, p_f64, p_f64,
     ]
     lib.mg_csr_gs_sweep_f64.restype = None
 
     lib.mg_project_maue_leaf_list1_f64.argtypes = [
-        c_int, c_int, p_i64, p_i64, p_i64, p_i64, p_i64,
-        p_f64, p_i64, p_f64, p_f64, p_f64, p_f64, c_int,
+        c_int, c_int, p_i64, p_i64, p_i64, p_i64, p_i64, p_i64,
+        p_i64, p_i64, p_f64, p_i64, p_f64, p_f64, p_f64,
+        c_int, p_i32, p_i32, p_f64, p_f64, p_i64,
+        c_int, c_f64, p_f64, p_i64, p_f64, c_int,
     ]
     lib.mg_project_maue_leaf_list1_f64.restype = None
+
+    lib.mg_project_maue_leaf_diag_sparse_f64.argtypes = [
+        c_int, p_i64, p_i64, p_i64, p_i64, p_f64,
+        p_i64, p_i32, p_f64, p_f64, p_f64,
+        p_i32, p_i32, p_f64,
+        c_int, c_f64, p_f64, p_i64, p_i64, p_f64, c_int,
+    ]
+    lib.mg_project_maue_leaf_diag_sparse_f64.restype = None
 
     lib.mg_eval_vec_tri_near_pairs_f64.argtypes = [
         c_int, c_f64, c_f64, c_f64, c_f64, c_int, c_int, c_int,
@@ -1604,6 +4445,131 @@ def _configure_mg_c_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.mg_project_vec_leaf_list1_f64.restype = c_int
 
+    lib.mg_batched_bounded_skel_id_f64.argtypes = [
+        c_int, c_int, c_int, c_int, p_i32,
+        p_i64, p_i64, p_f64, c_f64, c_f64, c_int, c_int,
+        p_i64, p_i64, p_i64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_batched_bounded_skel_id_f64.restype = None
+
+    lib.mg_eval_list2_scalar_f64.argtypes = [
+        c_int, c_int, c_f64, p_f64, c_f64, c_f64, c_f64, c_int,
+        c_int, c_f64, c_int, c_int, c_int,
+        p_i64, p_i64, p_i64,
+        p_f64, p_f64, p_f64, p_f64, p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_eval_list2_scalar_f64.restype = None
+
+    lib.mg_eval_list2_vec_f64.argtypes = [
+        c_int, c_f64, c_f64, c_f64, c_f64, c_int,
+        c_int, c_f64, c_int, c_int, c_int, c_int,
+        p_i64, p_i64, p_f64, p_f64, p_f64, p_f64, p_f64, p_f64, p_f64,
+        p_f64, c_int,
+    ]
+    lib.mg_eval_list2_vec_f64.restype = None
+
+    lib.mg_eval_vec_leaf_pairs_f64.argtypes = [
+        c_int, c_f64, c_f64, c_f64, c_f64, c_int, c_int, c_f64,
+        c_int, p_i64, p_i64, p_i64, p_i64,
+        p_f64, p_f64, p_f64, p_f64, p_f64, p_f64, ctypes.c_int64,
+        p_i64, p_f64, c_int,
+    ]
+    lib.mg_eval_vec_leaf_pairs_f64.restype = None
+
+    lib.mg_galerkin_upward_l1_f64.argtypes = [
+        c_int, c_int, c_int, p_i64, p_i64, p_i64, p_i64,
+        p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_galerkin_upward_l1_f64.restype = None
+
+    lib.mg_apply_vertex_sheet_block_f64.argtypes = [
+        c_int, c_int, p_i32, p_f64,
+        c_int, p_i32, p_i32, p_i64, p_f64,
+        c_f64, p_f64, p_f64,
+    ]
+    lib.mg_apply_vertex_sheet_block_f64.restype = None
+
+    lib.mg_apply_leaf_block_jacobi_f64.argtypes = [
+        c_int, p_i64, p_i64, p_i64, p_f64, c_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_apply_leaf_block_jacobi_f64.restype = None
+
+    lib.mg_apply_leaf_ras_f64.argtypes = [
+        c_int, p_i64, p_i64, p_i32, p_i64, p_f64,
+        p_i64, p_i64, p_i64, p_f64, c_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_apply_leaf_ras_f64.restype = None
+
+    lib.mg_apply_bsr_matvec_f64.argtypes = [
+        c_int, c_int, c_int, p_i32, p_i32, p_f64, p_f64, p_f64, c_int, c_int,
+    ]
+    lib.mg_apply_bsr_matvec_f64.restype = None
+
+    p_i8 = ctypes.POINTER(ctypes.c_int8)
+    lib.mg_apply_box_l12_f64.argtypes = [
+        c_int, c_int, p_i64, p_i32, p_i32, p_f64, p_i32, p_i32, p_f64,
+        p_f64, p_f64, c_int,
+    ]
+    lib.mg_apply_box_l12_f64.restype = None
+
+    lib.mg_apply_hat_local_op_f64.argtypes = [
+        c_int, c_int, c_int, p_i64, p_i64,
+        p_i32, p_i32, p_f64, p_i32, p_i32, p_f64,
+        p_f64, p_f64, p_f64, p_f64, c_int, c_int,
+    ]
+    lib.mg_apply_hat_local_op_f64.restype = None
+
+    lib.mg_hat_scatter_add_f64.argtypes = [
+        c_int, c_int, c_int, p_i64, p_f64, p_f64,
+    ]
+    lib.mg_hat_scatter_add_f64.restype = None
+
+    lib.mg_apply_bsr_matvec_k_f64.argtypes = [
+        c_int, c_int, c_int, c_int, c_int, p_i64, p_i64,
+        p_i32, p_i32, p_f64, p_f64, p_f64, c_int, c_int,
+    ]
+    lib.mg_apply_bsr_matvec_k_f64.restype = None
+
+    lib.mg_csr_matvec_f64.argtypes = [
+        c_int, p_i32, p_i32, p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_csr_matvec_f64.restype = None
+
+    lib.mg_symmetrize_box_pairs_inplace_f64.argtypes = [
+        c_int, c_int, p_i64, p_f64, c_int,
+    ]
+    lib.mg_symmetrize_box_pairs_inplace_f64.restype = None
+
+    lib.mg_extract_leaf_curl_csr_f64.argtypes = [
+        c_int, c_int, c_int, p_i64, p_i64, p_i64,
+        p_i32, p_i32, p_f64, p_i32, p_i32, p_f64, p_i32, p_i32, p_f64,
+        p_i64, p_i64, p_i64, p_i64, p_i64, p_i64, p_i32,
+        p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_extract_leaf_curl_csr_f64.restype = None
+
+    lib.mg_leaf_curl_spmm_f64.argtypes = [
+        c_int, p_i64, p_i64, p_i64, p_i32, p_f64, p_f64, p_f64,
+        p_i64, p_i64, p_f64, p_i64, p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_leaf_curl_spmm_f64.restype = None
+
+    lib.mg_batched_leaf_topo_bfs_i32.argtypes = [
+        c_int, c_int, p_i64, p_i64, p_i64, p_i32, p_i32,
+        p_i64, p_i64, p_i8, p_i32, p_i32, p_i8,
+    ]
+    lib.mg_batched_leaf_topo_bfs_i32.restype = None
+
+    lib.mg_modal_to_skel_f64.argtypes = [
+        c_int, c_int, c_int, p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_modal_to_skel_f64.restype = None
+
+    lib.mg_skel_to_modal_add_f64.argtypes = [
+        c_int, c_int, c_int, c_f64, p_f64, p_f64, p_f64, c_int,
+    ]
+    lib.mg_skel_to_modal_add_f64.restype = None
+
 
 _MG_NATIVE_LIB = CachedNativeLibrary(
     source=_MG_C99_SOURCE,
@@ -1618,6 +4584,13 @@ _MG_NATIVE_LIB = CachedNativeLibrary(
 def _get_mg_compiled_lib() -> ctypes.CDLL | None:
     """Compile (or load from private ``0o700`` cache) the C99+OpenMP MG library."""
     return _MG_NATIVE_LIB.load()
+
+
+def _mg_as_i8_ptr(arr: np.ndarray | None) -> Any:
+    """Return a ``ctypes.POINTER(c_int8)`` view or ``None`` for ``None``."""
+    if arr is None:
+        return None
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
 
 
 # ---------------------------------------------------------------------------
@@ -2002,7 +4975,22 @@ def _bounded_skeleton_id(
 
     f_bound = max(1.05, float(max_entry))
     t_mat = np.zeros((rank, n_pts - rank), dtype=np.float64)
-    while rank >= 1:
+    # Fast path: solve R[:rank, :rank] T = R[:rank, rank:] directly from r_init
+    r11_0 = r_init[:rank, :rank]
+    diag11_0 = np.abs(np.diag(r11_0))
+    fast_done = False
+    if float(np.min(diag11_0)) > 1e-13 * max(float(diag11_0[0]), 1e-30):
+        try:
+            t_try = sla.solve_triangular(
+                r11_0, r_init[:rank, rank:], lower=False, check_finite=False
+            )
+            if t_try.size == 0 or float(np.max(np.abs(t_try))) <= f_bound:
+                t_mat = t_try
+                fast_done = True
+        except sla.LinAlgError:
+            pass
+
+    while (not fast_done) and rank >= 1:
         if rank >= n_pts:
             idx = np.arange(n_pts, dtype=np.int64)
             return idx, np.eye(n_pts, dtype=np.float64)
@@ -2087,6 +5075,116 @@ def _bounded_skeleton_id(
     if rank < n_pts:
         interp[piv[rank:], :] = t_mat.T
     return skel, np.ascontiguousarray(interp, dtype=np.float64)
+
+
+def _batched_bounded_skeleton_id(
+    pts_list: Sequence[np.ndarray],
+    s_idx: tuple[tuple[int, ...], ...],
+    s_deg: int,
+    *,
+    tol: float = 1e-4,
+    max_entry: float = 2.0,
+    max_rank: int | None = None,
+    use_compiled_c: bool = True,
+    n_threads: int = 0,
+) -> tuple[list[np.ndarray], list[np.ndarray], float]:
+    """Run Strong-RRQR bounded-weight skeleton ID across a batch of boxes.
+
+    Uses the compiled C99+OpenMP kernel ``mg_batched_bounded_skel_id_f64``
+    when available, falling back seamlessly to :func:`_bounded_skeleton_id`.
+    """
+    n_b = len(pts_list)
+    if n_b == 0:
+        return [], [], 0.0
+    dim = int(pts_list[0].shape[1]) if pts_list[0].ndim == 2 else 3
+    n_poly = len(s_idx)
+    eff_max_r = n_poly if max_rank is None else min(int(max_rank), n_poly)
+    lib_c = (
+        _get_mg_compiled_lib()
+        if (use_compiled_c and s_deg <= 20 and dim in (2, 3) and n_b >= 4)
+        else None
+    )
+    if lib_c is not None:
+        counts = np.array([int(p.shape[0]) for p in pts_list], dtype=np.int64)
+        pts_starts = np.zeros(n_b, dtype=np.int64)
+        if n_b > 1:
+            np.cumsum(counts[:-1], out=pts_starts[1:])
+        pts_ends = pts_starts + counts
+        tot_pts = int(pts_ends[-1])
+        pts_xyz = (
+            np.ascontiguousarray(
+                np.vstack([p for p in pts_list if p.shape[0] > 0]),
+                dtype=np.float64,
+            )
+            if tot_pts > 0
+            else np.zeros((1, dim), dtype=np.float64)
+        )
+        s_pad_cap = max(1, eff_max_r)
+        interp_sizes = counts * np.minimum(counts, s_pad_cap)
+        interp_offsets = np.zeros(n_b, dtype=np.int64)
+        if n_b > 1:
+            np.cumsum(interp_sizes[:-1], out=interp_offsets[1:])
+        tot_interp = int(np.sum(interp_sizes))
+        out_interp = np.zeros(max(1, tot_interp), dtype=np.float64)
+        out_ranks = np.zeros(n_b, dtype=np.int64)
+        out_skel = np.zeros((n_b, s_pad_cap), dtype=np.int64)
+        multi_arr = np.ascontiguousarray(s_idx, dtype=np.int32).ravel()
+        max_e_buf = np.zeros(1, dtype=np.float64)
+
+        lib_c.mg_batched_bounded_skel_id_f64(
+            int(n_b),
+            int(dim),
+            int(s_deg),
+            int(n_poly),
+            _mg_as_i32_ptr(multi_arr),
+            _mg_as_i64_ptr(pts_starts),
+            _mg_as_i64_ptr(pts_ends),
+            _mg_as_f64_ptr(pts_xyz),
+            float(tol),
+            float(max_entry),
+            int(eff_max_r),
+            int(s_pad_cap),
+            _mg_as_i64_ptr(out_ranks),
+            _mg_as_i64_ptr(out_skel),
+            _mg_as_i64_ptr(interp_offsets),
+            _mg_as_f64_ptr(out_interp),
+            _mg_as_f64_ptr(max_e_buf),
+            int(n_threads),
+        )
+        sk_list: list[np.ndarray] = []
+        ip_list: list[np.ndarray] = []
+        for b in range(n_b):
+            nb = int(counts[b])
+            rb = int(out_ranks[b])
+            if nb == 0 or rb == 0:
+                sk_list.append(np.zeros(0, dtype=np.int64))
+                ip_list.append(np.zeros((0, 0), dtype=np.float64))
+            else:
+                sk_list.append(out_skel[b, :rb].copy())
+                o0 = int(interp_offsets[b])
+                ip_list.append(
+                    out_interp[o0 : o0 + nb * rb].reshape(nb, rb).copy()
+                )
+        return sk_list, ip_list, float(max_e_buf[0])
+
+    sk_out: list[np.ndarray] = []
+    ip_out: list[np.ndarray] = []
+    max_e = 0.0
+    for xb in pts_list:
+        if xb.shape[0] == 0:
+            sk_out.append(np.zeros(0, dtype=np.int64))
+            ip_out.append(np.zeros((0, 0), dtype=np.float64))
+            continue
+        xi_b = _scale_points_isotropically(xb)
+        v_b = _eval_legendre_poly_basis(xi_b, s_idx, s_deg)
+        sk, ip = _bounded_skeleton_id(
+            v_b, tol=tol, max_entry=max_entry, max_rank=eff_max_r
+        )
+        if ip.size > 0:
+            max_e = max(max_e, float(np.max(np.abs(ip))))
+        sk_out.append(sk)
+        ip_out.append(ip)
+    return sk_out, ip_out, max_e
 
 
 def _select_qr_skeletons(u_basis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -2728,6 +5826,12 @@ class TrilinearHatLevel:
     unsplit_diag_inv: np.ndarray | None = None
     n_split_verts: int = 0
     max_sheets_per_vert: int = 1
+    # Packed contiguous views for compiled C99 vertex_sheet_block smoother
+    vs_unsplit_idx_i32: np.ndarray | None = None
+    vs_split_grp_offsets: np.ndarray | None = None
+    vs_split_grp_vids: np.ndarray | None = None
+    vs_split_inv_offsets: np.ndarray | None = None
+    vs_split_inv_data: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -2793,6 +5897,15 @@ def _partition_normal_sheets(
                 next_groups.append(g)
                 continue
             ng = u_nrm[g]
+            mean_n = np.sum(ng, axis=0)
+            mean_norm = float(np.linalg.norm(mean_n))
+            if mean_norm > 1e-14:
+                cos_cap = (
+                    math.sqrt(max(0.0, 0.5 * (1.0 + float(threshold)))) + 1e-12
+                )
+                if float(np.min(ng @ (mean_n / mean_norm))) >= cos_cap:
+                    next_groups.append(g)
+                    continue
             dots = ng @ ng.T
             flat_min = int(np.argmin(dots))
             i0, j0 = divmod(flat_min, int(g.size))
@@ -2851,10 +5964,113 @@ class _LocalSheetMeta:
     mean_nrm: np.ndarray
     w_sum: float
     elem_ids: frozenset[int] = frozenset()
+    boundary_elem_ids: frozenset[int] = frozenset()
     comp_id: int = -1
     node_idx: np.ndarray | None = None
     spacing: float = 0.0
     dn_cap: float = math.inf
+
+
+def _prefilter_entity_neighbors_csr(
+    entity_neighbors: Sequence[Sequence[int]],
+    entity_normals: np.ndarray | None,
+    crease_cos: float,
+) -> tuple[Sequence[Sequence[int]], np.ndarray, np.ndarray]:
+    """Pre-filter mesh entity adjacency by crease alignment into tuple + CSR.
+
+    Returns ``(filtered_neighbors, indptr_i32, indices_i32)`` while avoiding
+    per-edge Python loops on large meshes.
+    """
+    n_ent = len(entity_neighbors)
+    deg = np.fromiter(
+        (len(nbrs) for nbrs in entity_neighbors), dtype=np.int64, count=n_ent
+    )
+    tot_e = int(np.sum(deg))
+    if tot_e == 0:
+        empty_t = tuple(() for _ in range(n_ent))
+        return (
+            empty_t,
+            np.zeros(n_ent + 1, dtype=np.int32),
+            np.zeros(0, dtype=np.int32),
+        )
+    dst_e = np.fromiter(
+        (int(nb) for nbrs in entity_neighbors for nb in nbrs),
+        dtype=np.int32,
+        count=tot_e,
+    )
+    if entity_normals is None:
+        indptr = np.zeros(n_ent + 1, dtype=np.int32)
+        np.cumsum(deg, out=indptr[1:])
+        nbrs_t = (
+            entity_neighbors
+            if (
+                isinstance(entity_neighbors, tuple)
+                and (n_ent == 0 or isinstance(entity_neighbors[0], tuple))
+            )
+            else tuple(tuple(int(nb) for nb in r) for r in entity_neighbors)
+        )
+        return nbrs_t, indptr, np.ascontiguousarray(dst_e, dtype=np.int32)
+    src_e = np.repeat(np.arange(n_ent, dtype=np.int64), deg)
+    dots = np.einsum("ij,ij->i", entity_normals[src_e], entity_normals[dst_e])
+    keep = dots >= float(crease_cos)
+    if bool(np.all(keep)):
+        indptr = np.zeros(n_ent + 1, dtype=np.int32)
+        np.cumsum(deg, out=indptr[1:])
+        nbrs_t = (
+            entity_neighbors
+            if (
+                isinstance(entity_neighbors, tuple)
+                and (n_ent == 0 or isinstance(entity_neighbors[0], tuple))
+            )
+            else tuple(tuple(int(nb) for nb in r) for r in entity_neighbors)
+        )
+        return nbrs_t, indptr, np.ascontiguousarray(dst_e, dtype=np.int32)
+    kept_src = src_e[keep]
+    kept_dst = np.ascontiguousarray(dst_e[keep], dtype=np.int32)
+    counts = np.bincount(kept_src, minlength=n_ent)
+    indptr = np.zeros(n_ent + 1, dtype=np.int32)
+    np.cumsum(counts, out=indptr[1:])
+    dst_list = kept_dst.tolist()
+    ip_list = indptr.tolist()
+    nbrs_out = tuple(
+        tuple(dst_list[ip_list[i] : ip_list[i + 1]]) for i in range(n_ent)
+    )
+    return nbrs_out, indptr, kept_dst
+
+
+def _prefilter_entity_neighbors(
+    entity_neighbors: Sequence[Sequence[int]],
+    entity_normals: np.ndarray | None,
+    crease_cos: float,
+) -> Sequence[Sequence[int]]:
+    """Pre-filter mesh entity adjacency by crease normal alignment once.
+
+    Eliminates millions of repeated Python ``np.dot`` calls during leaf sheet
+    BFS, upward child-sheet merging, and sheet-split vertex connectivity.
+    """
+    return _prefilter_entity_neighbors_csr(
+        entity_neighbors, entity_normals, crease_cos
+    )[0]
+
+
+def _compute_boundary_entities(
+    elem_ids: frozenset[int],
+    filtered_neighbors: Sequence[Sequence[int]] | None,
+    straddling_entities: frozenset[int] = frozenset(),
+) -> frozenset[int]:
+    """Return subset of ``elem_ids`` adjacent to entities outside the sheet."""
+    if not elem_ids or filtered_neighbors is None:
+        return elem_ids
+    b_ids: list[int] = []
+    for e_id in elem_ids:
+        if e_id in straddling_entities:
+            b_ids.append(e_id)
+            continue
+        for nb in filtered_neighbors[e_id]:
+            if nb not in elem_ids:
+                b_ids.append(e_id)
+                break
+    return frozenset(b_ids)
 
 
 def _compute_element_normals(
@@ -3174,14 +6390,17 @@ def _group_child_sheets_topology(
     adj_list: list[set[int]] = [set() for _ in range(n_ent)]
 
     if has_mesh_adj and entity_neighbors is not None:
-        # O(sum |E_c| * deg) cross-child-face mesh adjacency
+        # O(sum |dE_c| * deg) cross-child-face mesh adjacency on boundary entities
         ent_to_sheets: dict[int, list[int]] = {}
+        b_sets: list[frozenset[int]] = []
         for ei, (_, meta) in enumerate(child_entries):
-            for ent_id in meta.elem_ids:
+            be = meta.boundary_elem_ids if meta.boundary_elem_ids else meta.elem_ids
+            b_sets.append(be)
+            for ent_id in be:
                 ent_to_sheets.setdefault(ent_id, []).append(ei)
 
         for ei, (ci, meta_i) in enumerate(child_entries):
-            for ent_id in meta_i.elem_ids:
+            for ent_id in b_sets[ei]:
                 # Shared straddling element across child-box boundary
                 for ej in ent_to_sheets.get(ent_id, ()):
                     if ej <= ei:
@@ -3195,13 +6414,12 @@ def _group_child_sheets_topology(
                     adj_list[ej].add(ei)
                 # Touching neighbor elements across child-box boundary
                 for nb_ent in entity_neighbors[ent_id]:
-                    nb_i = int(nb_ent)
-                    targets = ent_to_sheets.get(nb_i)
+                    targets = ent_to_sheets.get(nb_ent)
                     if not targets:
                         continue
                     if entity_normals is not None:
                         dot_e = float(
-                            np.dot(entity_normals[ent_id], entity_normals[nb_i])
+                            np.dot(entity_normals[ent_id], entity_normals[nb_ent])
                         )
                         if dot_e < crease_cos:
                             continue
@@ -3367,6 +6585,74 @@ def _safe_ras_own_rows(
         pass
     inv = np.asarray(sla.pinv(mat, rtol=1e-12, check_finite=False))
     return np.ascontiguousarray(inv[own_start:own_end, :])
+
+
+def _batch_ras_own_rows(
+    mats: Sequence[np.ndarray],
+    own_slices: Sequence[tuple[int, int]],
+    *,
+    use_compiled_c: bool = True,
+    n_threads: int = 0,
+) -> list[np.ndarray]:
+    """Compute ``inv(mat)[o0:o1, :]`` for a batch of patches via C99+OpenMP."""
+    n_p = len(mats)
+    if n_p == 0:
+        return []
+    is_real_f64 = all(
+        (not np.iscomplexobj(m)) and m.ndim == 2 and m.shape[0] == m.shape[1]
+        for m in mats
+    )
+    lib_c = _get_mg_compiled_lib() if (use_compiled_c and is_real_f64) else None
+    if lib_c is not None and n_p >= 2:
+        sizes = np.array([int(m.shape[0]) for m in mats], dtype=np.int64)
+        own_s = np.array([int(sl[0]) for sl in own_slices], dtype=np.int64)
+        own_e = np.array([int(sl[1]) for sl in own_slices], dtype=np.int64)
+        n_owns = np.maximum(own_e - own_s, 0)
+        in_offs = np.zeros(n_p, dtype=np.int64)
+        out_offs = np.zeros(n_p, dtype=np.int64)
+        if n_p > 1:
+            np.cumsum(sizes[:-1] * sizes[:-1], out=in_offs[1:])
+            np.cumsum(n_owns[:-1] * sizes[:-1], out=out_offs[1:])
+        tot_in = int(np.sum(sizes * sizes))
+        tot_out = int(np.sum(n_owns * sizes))
+        in_flat = np.empty(max(1, tot_in), dtype=np.float64)
+        for p, m in enumerate(mats):
+            sz = int(sizes[p])
+            if sz > 0:
+                o0 = int(in_offs[p])
+                in_flat[o0 : o0 + sz * sz] = np.ascontiguousarray(
+                    m, dtype=np.float64
+                ).ravel()
+        out_flat = np.empty(max(1, tot_out), dtype=np.float64)
+        flags = np.zeros(n_p, dtype=np.int32)
+        lib_c.mg_batch_ras_own_rows_f64(
+            int(n_p),
+            _mg_as_i64_ptr(sizes),
+            _mg_as_i64_ptr(own_s),
+            _mg_as_i64_ptr(own_e),
+            _mg_as_i64_ptr(in_offs),
+            _mg_as_i64_ptr(out_offs),
+            _mg_as_f64_ptr(in_flat),
+            _mg_as_f64_ptr(out_flat),
+            _mg_as_i32_ptr(flags),
+            int(n_threads),
+        )
+        out: list[np.ndarray] = []
+        for p, m in enumerate(mats):
+            sz = int(sizes[p])
+            no = int(n_owns[p])
+            if sz == 0 or no == 0:
+                out.append(np.zeros((no, sz), dtype=np.float64))
+            elif int(flags[p]) == 0:
+                o0 = int(out_offs[p])
+                out.append(out_flat[o0 : o0 + no * sz].reshape(no, sz).copy())
+            else:
+                out.append(_safe_ras_own_rows(m, int(own_s[p]), int(own_e[p])))
+        return out
+    return [
+        _safe_ras_own_rows(m, sl[0], sl[1])
+        for m, sl in zip(mats, own_slices, strict=True)
+    ]
 
 
 def _safe_invert_small_block(
@@ -3816,24 +7102,33 @@ def _sheets_connected_at_vertex(
     if sheet_mode == "normal":
         return True
     if has_mesh_adj and entity_neighbors is not None:
-        if not meta_i.elem_ids or not meta_j.elem_ids:
+        bi_e = (
+            meta_i.boundary_elem_ids
+            if meta_i.boundary_elem_ids
+            else meta_i.elem_ids
+        )
+        bj_e = (
+            meta_j.boundary_elem_ids
+            if meta_j.boundary_elem_ids
+            else meta_j.elem_ids
+        )
+        if not bi_e or not bj_e:
             return False
         # Fast overlap check (shared straddling entity)
-        if not meta_i.elem_ids.isdisjoint(meta_j.elem_ids):
+        if not bi_e.isdisjoint(bj_e):
             return True
-        # Iterate over the smaller entity set for O(min(|E_i|, |E_j|) * deg)
-        if len(meta_i.elem_ids) <= len(meta_j.elem_ids):
-            small_e, other_e = meta_i.elem_ids, meta_j.elem_ids
+        # Iterate over the smaller boundary entity set for O(min(|dE|) * deg)
+        if len(bi_e) <= len(bj_e):
+            small_e, other_e = bi_e, bj_e
         else:
-            small_e, other_e = meta_j.elem_ids, meta_i.elem_ids
+            small_e, other_e = bj_e, bi_e
         for ent_id in small_e:
             for nb_ent in entity_neighbors[ent_id]:
-                nb_i = int(nb_ent)
-                if nb_i not in other_e:
+                if nb_ent not in other_e:
                     continue
                 if entity_normals is not None:
                     dot_e = float(
-                        np.dot(entity_normals[ent_id], entity_normals[nb_i])
+                        np.dot(entity_normals[ent_id], entity_normals[nb_ent])
                     )
                     if dot_e < crease_cos:
                         continue
@@ -3964,6 +7259,7 @@ def _build_sheet_split_trilinear_hat_topology(
                     lst.append((b, s_i, c_i))
 
         nat_map: dict[tuple[int, int, int], int] = {}
+        pair_conn_cache: dict[tuple[int, int, int, int], bool] = {}
         for inc in v_inc.values():
             m_inc = len(inc)
             if m_inc == 1:
@@ -3978,21 +7274,30 @@ def _build_sheet_split_trilinear_hat_topology(
                     if bi == bj:
                         # Distinct sheets inside the same box never glue
                         continue
-                    mj = sheets_l[bj][sj]
-                    if _sheets_connected_at_vertex(
-                        mi,
-                        mj,
-                        sheet_mode=sheet_mode,
-                        box_extent=box_ext,
-                        pts_p=pts_p,
-                        nrms_p=nrms_p,
-                        has_mesh_adj=has_mesh_adj,
-                        entity_neighbors=entity_neighbors,
-                        entity_normals=entity_normals,
-                        has_comp_ids=has_comp_ids,
-                        crease_cos=crease_cos,
-                        normal_threshold=normal_threshold,
-                    ):
+                    pk = (
+                        (bi, si, bj, sj)
+                        if (bi, si) < (bj, sj)
+                        else (bj, sj, bi, si)
+                    )
+                    conn = pair_conn_cache.get(pk)
+                    if conn is None:
+                        mj = sheets_l[bj][sj]
+                        conn = _sheets_connected_at_vertex(
+                            mi,
+                            mj,
+                            sheet_mode=sheet_mode,
+                            box_extent=box_ext,
+                            pts_p=pts_p,
+                            nrms_p=nrms_p,
+                            has_mesh_adj=has_mesh_adj,
+                            entity_neighbors=entity_neighbors,
+                            entity_normals=entity_normals,
+                            has_comp_ids=has_comp_ids,
+                            crease_cos=crease_cos,
+                            normal_threshold=normal_threshold,
+                        )
+                        pair_conn_cache[pk] = conn
+                    if conn:
                         adj[i].append(j)
                         adj[j].append(i)
             comp_id_cur = 0
@@ -4252,33 +7557,75 @@ def _estimate_spd_smoother_omega(
     return float(min(omega_req, 1.6 / lam_bound))
 
 
+def _build_reverse_pair_map(
+    tgt_idx: np.ndarray,
+    src_idx: np.ndarray,
+) -> np.ndarray:
+    """Return ``rev[k] = index of (src[k], tgt[k])`` or ``-1`` if absent."""
+    n_p = int(tgt_idx.size)
+    if n_p == 0:
+        return np.zeros(0, dtype=np.int64)
+    t_arr = np.asarray(tgt_idx, dtype=np.int64)
+    s_arr = np.asarray(src_idx, dtype=np.int64)
+    stride = int(max(int(np.max(t_arr)), int(np.max(s_arr)))) + 1
+    keys = t_arr * stride + s_arr
+    order = np.argsort(keys)
+    sorted_keys = keys[order]
+    rev_keys = s_arr * stride + t_arr
+    pos = np.searchsorted(sorted_keys, rev_keys)
+    valid = (pos < n_p) & (sorted_keys[np.minimum(pos, n_p - 1)] == rev_keys)
+    rev = np.full(n_p, -1, dtype=np.int64)
+    rev[valid] = order[pos[valid]]
+    return rev
+
+
 def _symmetrize_box_pair_blocks(
     tgt_idx: np.ndarray,
     src_idx: np.ndarray,
     blocks: np.ndarray,
+    *,
+    in_place: bool = False,
+    use_compiled_c: bool = True,
+    n_threads: int = 0,
 ) -> np.ndarray:
     """Enforce exact block symmetry ``B(t, s) = 0.5 * (B(t, s) + B(s, t)^T)``."""
+    n_p = int(tgt_idx.size)
+    if n_p == 0:
+        return blocks if in_place else blocks.copy()
+    rev = _build_reverse_pair_map(tgt_idx, src_idx)
+    lib_c = (
+        _get_mg_compiled_lib()
+        if (
+            use_compiled_c
+            and not np.iscomplexobj(blocks)
+            and blocks.dtype == np.float64
+            and blocks.ndim == 3
+            and blocks.shape[1] == blocks.shape[2]
+        )
+        else None
+    )
+    if lib_c is not None:
+        out_c = (
+            np.ascontiguousarray(blocks, dtype=np.float64)
+            if in_place
+            else np.ascontiguousarray(blocks, dtype=np.float64).copy()
+        )
+        lib_c.mg_symmetrize_box_pairs_inplace_f64(
+            n_p,
+            int(out_c.shape[1]),
+            _mg_as_i64_ptr(rev),
+            _mg_as_f64_ptr(out_c),
+            int(n_threads),
+        )
+        return out_c
     out = blocks.copy()
-    pair_map: dict[tuple[int, int], int] = {
-        (int(t), int(s)): idx
-        for idx, (t, s) in enumerate(zip(tgt_idx, src_idx, strict=True))
-    }
-    visited: set[int] = set()
-    for idx, (t_raw, s_raw) in enumerate(zip(tgt_idx, src_idx, strict=True)):
-        if idx in visited:
-            continue
-        t, s = int(t_raw), int(s_raw)
-        if t == s:
-            out[idx] = 0.5 * (out[idx] + out[idx].T)
-            visited.add(idx)
-        else:
-            rev = pair_map.get((s, t))
-            if rev is not None:
-                avg = 0.5 * (out[idx] + out[rev].T)
-                out[idx] = avg
-                out[rev] = avg.T
-                visited.add(idx)
-                visited.add(rev)
+    has_rev = rev >= 0
+    if np.any(has_rev):
+        idx_v = np.nonzero(has_rev)[0]
+        rev_v = rev[idx_v]
+        out[idx_v] = 0.5 * (
+            blocks[idx_v] + np.swapaxes(blocks[rev_v], -1, -2)
+        )
     return out
 
 
@@ -4378,8 +7725,10 @@ def _eval_list2_blocks_batched(
     hypersingular_curl_m: np.ndarray | None = None,
     rank1_vec_levels: np.ndarray | None = None,
     rank1_alpha: float = 0.0,
+    use_compiled_c: bool = True,
+    n_threads: int = 0,
 ) -> np.ndarray:
-    """Evaluate List-2 blocks ``(P, r_pad, r_pad)`` in vectorized chunks."""
+    """Evaluate List-2 blocks ``(P, r_pad, r_pad)`` in C99+OpenMP or chunks."""
     n_pairs = int(tgt_idx.size)
     r_pad = int(monopole_tgt_m.shape[1])
     out = np.zeros((n_pairs, r_pad, r_pad), dtype=dt)
@@ -4392,6 +7741,79 @@ def _eval_list2_blocks_batched(
 
     use_dl = abs(beta) > 0.0
     use_sl = abs(gamma) > 0.0
+    c_fam_map = {"laplace": 0, "yukawa": 1, "anisotropic_diffusion": 3}
+    c_ok = (
+        use_compiled_c
+        and (not np.issubdtype(dt, np.complexfloating))
+        and spec.family in c_fam_map
+        and (spec.dim == 3 or (spec.dim == 2 and spec.family == "laplace"))
+    )
+    lib_c = _get_mg_compiled_lib() if c_ok else None
+    if lib_c is not None:
+        s_pad = int(skel_coords.shape[1])
+        sc_c = np.ascontiguousarray(skel_coords, dtype=np.float64)
+        mt_c = np.ascontiguousarray(monopole_tgt_m, dtype=np.float64)
+        ms_c = np.ascontiguousarray(monopole_src_m, dtype=np.float64)
+        dp_c = (
+            np.ascontiguousarray(dipole_m, dtype=np.float64)
+            if use_dl
+            else None
+        )
+        cm_c = (
+            np.ascontiguousarray(hypersingular_curl_m, dtype=np.float64)
+            if use_hyper and hypersingular_curl_m is not None
+            else None
+        )
+        r1_c = (
+            np.ascontiguousarray(rank1_vec_levels, dtype=np.float64)
+            if use_r1 and rank1_vec_levels is not None
+            else None
+        )
+        r1_nc = (
+            int(rank1_vec_levels.shape[1])
+            if (r1_c is not None and rank1_vec_levels is not None)
+            else 0
+        )
+        a_inv_c: np.ndarray | None = None
+        aniso_pref = 0.0
+        if spec.family == "anisotropic_diffusion":
+            a_inv_mat, aniso_pref = _aniso_inv_and_pref(spec)
+            a_inv_c = np.ascontiguousarray(a_inv_mat.ravel(), dtype=np.float64)
+        ti_c = np.ascontiguousarray(tgt_idx, dtype=np.int64)
+        si_c = np.ascontiguousarray(src_idx, dtype=np.int64)
+        # Exploit exact (bt, bs) <-> (bs, bt) transpose symmetry when symmetric
+        can_sym = (not use_dl) and (
+            (not use_sl) or bool(np.array_equal(mt_c, ms_c))
+        )
+        rev_c = _build_reverse_pair_map(ti_c, si_c) if can_sym else None
+        lib_c.mg_eval_list2_scalar_f64(
+            int(spec.dim),
+            int(c_fam_map[spec.family]),
+            float(spec.param),
+            _mg_as_f64_ptr(a_inv_c),
+            float(aniso_pref),
+            float(beta.real),
+            float(gamma.real),
+            1 if use_hyper else 0,
+            int(r1_nc),
+            float(rank1_alpha),
+            int(n_pairs),
+            int(r_pad),
+            int(s_pad),
+            _mg_as_i64_ptr(ti_c),
+            _mg_as_i64_ptr(si_c),
+            _mg_as_i64_ptr(rev_c),
+            _mg_as_f64_ptr(sc_c),
+            _mg_as_f64_ptr(mt_c),
+            _mg_as_f64_ptr(ms_c),
+            _mg_as_f64_ptr(dp_c),
+            _mg_as_f64_ptr(cm_c),
+            _mg_as_f64_ptr(r1_c),
+            _mg_as_f64_ptr(out),
+            int(n_threads),
+        )
+        return out
+
     b_val: Any = beta if np.issubdtype(dt, np.complexfloating) else float(beta.real)
     g_val: Any = (
         gamma if np.issubdtype(dt, np.complexfloating) else float(gamma.real)
@@ -4492,8 +7914,10 @@ def _eval_vec_list2_blocks_batched(
     rank1_vec_levels: np.ndarray | None = None,
     rank1_alpha: float = 0.0,
     chunk_size: int = 512,
+    use_compiled_c: bool = True,
+    n_threads: int = 0,
 ) -> np.ndarray:
-    """Evaluate 3D vector List-2 blocks ``(P, r_vec_pad, r_vec_pad)`` in chunks.
+    """Evaluate 3D vector List-2 blocks ``(P, r_vec, r_vec)`` in C99 or chunks.
 
     Supports both component-replicated bases ``Q_scalar kron I_3`` (fast path
     using scalar moments) and coupled ``energy_orthonormal`` bases (using
@@ -4501,11 +7925,11 @@ def _eval_vec_list2_blocks_batched(
     """
     n_pairs = int(tgt_idx.size)
     use_vec_m = vec_mono_tgt is not None and vec_mono_src is not None
+    r_sc = int(mono_sc_tgt.shape[1])
     if use_vec_m:
         assert vec_mono_tgt is not None
         r_vec = int(vec_mono_tgt.shape[2])
     else:
-        r_sc = int(mono_sc_tgt.shape[1])
         r_vec = 3 * r_sc
     out = np.zeros((n_pairs, r_vec, r_vec), dtype=np.float64)
     use_r1 = rank1_vec_levels is not None and abs(rank1_alpha) > 0.0
@@ -4514,6 +7938,68 @@ def _eval_vec_list2_blocks_batched(
 
     use_sl = abs(gamma) > 0.0
     use_dl = abs(beta) > 0.0
+    lib_c = _get_mg_compiled_lib() if use_compiled_c else None
+    if lib_c is not None:
+        s_pad = int(skel_coords.shape[1])
+        vec_fam = 0 if spec.family == "stokes" else 1
+        mu_v = (
+            float(spec.viscosity)
+            if spec.family == "stokes"
+            else float(spec.shear_modulus)
+        )
+        nu_v = float(spec.poisson_ratio)
+        sc_c = np.ascontiguousarray(skel_coords, dtype=np.float64)
+        mt_c = np.ascontiguousarray(mono_sc_tgt, dtype=np.float64)
+        ms_c = np.ascontiguousarray(mono_sc_src, dtype=np.float64)
+        dp_c = np.ascontiguousarray(dip_sc, dtype=np.float64) if use_dl else None
+        vmt_c = (
+            np.ascontiguousarray(vec_mono_tgt, dtype=np.float64)
+            if use_vec_m and vec_mono_tgt is not None
+            else None
+        )
+        vms_c = (
+            np.ascontiguousarray(vec_mono_src, dtype=np.float64)
+            if use_vec_m and vec_mono_src is not None
+            else None
+        )
+        r1_c = (
+            np.ascontiguousarray(rank1_vec_levels, dtype=np.float64)
+            if use_r1 and rank1_vec_levels is not None
+            else None
+        )
+        r1_nc = (
+            int(rank1_vec_levels.shape[1])
+            if (r1_c is not None and rank1_vec_levels is not None)
+            else 0
+        )
+        ti_c = np.ascontiguousarray(tgt_idx, dtype=np.int64)
+        si_c = np.ascontiguousarray(src_idx, dtype=np.int64)
+        lib_c.mg_eval_list2_vec_f64(
+            int(vec_fam),
+            float(mu_v),
+            float(nu_v),
+            float(beta),
+            float(gamma),
+            1 if use_vec_m else 0,
+            int(r1_nc),
+            float(rank1_alpha),
+            int(n_pairs),
+            int(r_vec),
+            int(r_sc),
+            int(s_pad),
+            _mg_as_i64_ptr(ti_c),
+            _mg_as_i64_ptr(si_c),
+            _mg_as_f64_ptr(sc_c),
+            _mg_as_f64_ptr(mt_c),
+            _mg_as_f64_ptr(ms_c),
+            _mg_as_f64_ptr(dp_c),
+            _mg_as_f64_ptr(vmt_c),
+            _mg_as_f64_ptr(vms_c),
+            _mg_as_f64_ptr(r1_c),
+            _mg_as_f64_ptr(out),
+            int(n_threads),
+        )
+        return out
 
     for c0 in range(0, n_pairs, chunk_size):
         c1 = min(n_pairs, c0 + chunk_size)
@@ -4754,6 +8240,193 @@ class OctreeBIEMultigrid:
             float(config.omega) for _ in self.levels
         ]
 
+        # Precompute whether any strictly coarser level k > lev has List-2 pairs
+        n_levs_tot = len(self.levels)
+        has_far = [False] * n_levs_tot
+        seen_l2 = False
+        for k in range(n_levs_tot - 1, -1, -1):
+            has_far[k] = seen_l2
+            if int(self.levels[k].list2_tgt.size) > 0:
+                seen_l2 = True
+        self._has_far_list2: tuple[bool, ...] = tuple(has_far)
+
+        # Cache contiguous BSR views & flat leaf smoother buffers for C99 apply
+        self._c_lib: ctypes.CDLL | None = (
+            _get_mg_compiled_lib()
+            if (config.use_compiled_c and not self.is_complex)
+            else None
+        )
+        self._leaf_d0_inv_offsets: np.ndarray | None = None
+        self._leaf_d0_inv_flat: np.ndarray | None = None
+        self._leaf_ras_coupled_i32: np.ndarray | None = None
+        self._leaf_ras_idx_offsets: np.ndarray | None = None
+        self._leaf_ras_idx_flat: np.ndarray | None = None
+        self._leaf_ras_inv_offsets: np.ndarray | None = None
+        self._leaf_ras_inv_flat: np.ndarray | None = None
+        if self._c_lib is not None and self._leaf_d0_inv:
+            n_lf = len(self._leaf_d0_inv)
+            lf_ns = self._dof_leaf_ends - self._dof_leaf_starts
+            d0_offs = np.zeros(n_lf, dtype=np.int64)
+            if n_lf > 1:
+                np.cumsum(lf_ns[:-1] * lf_ns[:-1], out=d0_offs[1:])
+            tot_d0 = int(np.sum(lf_ns * lf_ns))
+            d0_flat = np.empty(max(1, tot_d0), dtype=np.float64)
+            for b, inv_b in enumerate(self._leaf_d0_inv):
+                nb = int(lf_ns[b])
+                if nb > 0 and inv_b.shape == (nb, nb):
+                    o0 = int(d0_offs[b])
+                    d0_flat[o0 : o0 + nb * nb] = np.ascontiguousarray(
+                        inv_b, dtype=np.float64
+                    ).ravel()
+            self._leaf_d0_inv_offsets = d0_offs
+            self._leaf_d0_inv_flat = d0_flat
+
+            if (
+                config.smoother == "list1_strong_coupling"
+                and self._leaf_schwarz_mode == "ras"
+                and self._leaf_coupled_mask is not None
+                and len(self._leaf_schwarz_patches) == n_lf
+            ):
+                coup_i32 = np.ascontiguousarray(
+                    self._leaf_coupled_mask.astype(np.int32)
+                )
+                p_lens = np.array(
+                    [
+                        int(self._leaf_schwarz_patches[b].size)
+                        if coup_i32[b]
+                        else 0
+                        for b in range(n_lf)
+                    ],
+                    dtype=np.int64,
+                )
+                p_idx_offs = np.zeros(n_lf + 1, dtype=np.int64)
+                np.cumsum(p_lens, out=p_idx_offs[1:])
+                p_inv_sizes = lf_ns * p_lens
+                p_inv_offs = np.zeros(n_lf, dtype=np.int64)
+                if n_lf > 1:
+                    np.cumsum(p_inv_sizes[:-1], out=p_inv_offs[1:])
+                p_idx_flat = np.empty(max(1, int(p_idx_offs[-1])), dtype=np.int64)
+                p_inv_flat = np.empty(
+                    max(1, int(np.sum(p_inv_sizes))), dtype=np.float64
+                )
+                for b in range(n_lf):
+                    if coup_i32[b]:
+                        p0, p1 = int(p_idx_offs[b]), int(p_idx_offs[b + 1])
+                        p_idx_flat[p0:p1] = self._leaf_schwarz_patches[b]
+                        io0 = int(p_inv_offs[b])
+                        isz = int(p_inv_sizes[b])
+                        p_inv_flat[io0 : io0 + isz] = np.ascontiguousarray(
+                            self._leaf_schwarz_inv_blocks[b], dtype=np.float64
+                        ).ravel()
+                self._leaf_ras_coupled_i32 = coup_i32
+                self._leaf_ras_idx_offsets = p_idx_offs
+                self._leaf_ras_idx_flat = p_idx_flat
+                self._leaf_ras_inv_offsets = p_inv_offs
+                self._leaf_ras_inv_flat = p_inv_flat
+
+        # Precompute contiguous BSR & skeleton views per level for C99 matvecs
+        self._level_bsr_c: list[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray | None,
+                np.ndarray | None,
+                np.ndarray | None,
+                np.ndarray,
+            ]
+        ] = []
+        self._level_skel_c: list[
+            tuple[
+                tuple[np.ndarray, ...] | None,
+                tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+                tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+                tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+                np.ndarray,
+            ]
+        ] = []
+        if self._c_lib is not None:
+            for lv in self.levels:
+                l1_ip = np.ascontiguousarray(lv.list1_bsr.indptr, dtype=np.int32)
+                l1_ix = np.ascontiguousarray(lv.list1_bsr.indices, dtype=np.int32)
+                l1_dt = np.ascontiguousarray(lv.list1_bsr.data, dtype=np.float64)
+                if lv.list2_bsr.nnz > 0:
+                    l2_ip: np.ndarray | None = np.ascontiguousarray(
+                        lv.list2_bsr.indptr, dtype=np.int32
+                    )
+                    l2_ix: np.ndarray | None = np.ascontiguousarray(
+                        lv.list2_bsr.indices, dtype=np.int32
+                    )
+                    l2_dt: np.ndarray | None = np.ascontiguousarray(
+                        lv.list2_bsr.data, dtype=np.float64
+                    )
+                else:
+                    l2_ip, l2_ix, l2_dt = None, None, None
+                rk_c = np.ascontiguousarray(lv.ranks, dtype=np.int64)
+                self._level_bsr_c.append(
+                    (l1_ip, l1_ix, l1_dt, l2_ip, l2_ix, l2_dt, rk_c)
+                )
+                cm_c: tuple[np.ndarray, ...] | None = (
+                    tuple(
+                        np.ascontiguousarray(
+                            lv.curl_m[:, a, :, :], dtype=np.float64
+                        )
+                        for a in range(self.spec.dim)
+                    )
+                    if lv.curl_m is not None
+                    else None
+                )
+                sr_c: tuple[np.ndarray, np.ndarray, np.ndarray] | None = (
+                    (
+                        np.ascontiguousarray(
+                            lv.skel_restrict_bsr.indptr, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(
+                            lv.skel_restrict_bsr.indices, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(
+                            lv.skel_restrict_bsr.data, dtype=np.float64
+                        ),
+                    )
+                    if lv.skel_restrict_bsr is not None
+                    else None
+                )
+                sp_c: tuple[np.ndarray, np.ndarray, np.ndarray] | None = (
+                    (
+                        np.ascontiguousarray(
+                            lv.skel_prolong_bsr.indptr, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(
+                            lv.skel_prolong_bsr.indices, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(
+                            lv.skel_prolong_bsr.data, dtype=np.float64
+                        ),
+                    )
+                    if lv.skel_prolong_bsr is not None
+                    else None
+                )
+                sl_c: tuple[np.ndarray, np.ndarray, np.ndarray] | None = (
+                    (
+                        np.ascontiguousarray(
+                            lv.list2_skel_sl_bsr.indptr, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(
+                            lv.list2_skel_sl_bsr.indices, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(
+                            lv.list2_skel_sl_bsr.data, dtype=np.float64
+                        ),
+                    )
+                    if (
+                        lv.list2_skel_sl_bsr is not None
+                        and lv.list2_skel_sl_bsr.nnz > 0
+                    )
+                    else None
+                )
+                sk_cnt = np.ascontiguousarray(lv.skel_counts, dtype=np.int64)
+                self._level_skel_c.append((cm_c, sr_c, sp_c, sl_c, sk_cnt))
+
         self.total_apply_ms: float = 0.0
         self.n_applies: int = 0
 
@@ -4809,6 +8482,203 @@ class OctreeBIEMultigrid:
         out_flat = p_bsr @ u_parent.ravel()
         return out_flat.reshape(child_lev.n_boxes, child_lev.r_pad)
 
+    def _apply_skel_far_curl_c(
+        self, lev: int, u_box_c: np.ndarray, y_box_c: np.ndarray
+    ) -> None:
+        """Accumulate multi-level hypersingular curl far-field in C99+OpenMP.
+
+        Batches all ``dim`` curl channels together in ``mg_apply_bsr_matvec_k_f64``
+        so every List-2 skeleton block is read from DRAM once instead of ``dim``
+        times.
+        """
+        lib_c = self._c_lib
+        assert lib_c is not None
+        n_levs = len(self.levels)
+        l_base = self.levels[lev]
+        dim = self.spec.dim
+        n_th = int(self.config.n_threads)
+        cm_c = self._level_skel_c[lev][0]
+        assert cm_c is not None
+        q_cur = np.empty((dim, l_base.n_boxes, l_base.s_pad), dtype=np.float64)
+        for a in range(dim):
+            lib_c.mg_modal_to_skel_f64(
+                int(l_base.n_boxes),
+                int(l_base.r_pad),
+                int(l_base.s_pad),
+                _mg_as_f64_ptr(cm_c[a]),
+                _mg_as_f64_ptr(u_box_c),
+                _mg_as_f64_ptr(q_cur[a]),
+                n_th,
+            )
+        up_q: list[np.ndarray] = [q_cur]
+        for k in range(lev, n_levs - 1):
+            lk = self.levels[k]
+            lp = self.levels[k + 1]
+            sr_c = self._level_skel_c[k + 1][1]
+            assert sr_c is not None
+            q_nxt = np.empty((dim, lp.n_boxes, lp.s_pad), dtype=np.float64)
+            lib_c.mg_apply_bsr_matvec_k_f64(
+                int(dim),
+                int(lp.n_boxes),
+                int(lk.n_boxes),
+                int(lp.s_pad),
+                int(lk.s_pad),
+                _mg_as_i64_ptr(self._level_skel_c[k + 1][4]),
+                _mg_as_i64_ptr(self._level_skel_c[k][4]),
+                _mg_as_i32_ptr(sr_c[0]),
+                _mg_as_i32_ptr(sr_c[1]),
+                _mg_as_f64_ptr(sr_c[2]),
+                _mg_as_f64_ptr(q_cur),
+                _mg_as_f64_ptr(q_nxt),
+                0,
+                n_th,
+            )
+            q_cur = q_nxt
+            up_q.append(q_cur)
+
+        top = self.levels[n_levs - 1]
+        sl_top = self._level_skel_c[n_levs - 1][3]
+        loc_f = np.zeros((dim, top.n_boxes, top.s_pad), dtype=np.float64)
+        if sl_top is not None:
+            sk_top = self._level_skel_c[n_levs - 1][4]
+            lib_c.mg_apply_bsr_matvec_k_f64(
+                int(dim),
+                int(top.n_boxes),
+                int(top.n_boxes),
+                int(top.s_pad),
+                int(top.s_pad),
+                _mg_as_i64_ptr(sk_top),
+                _mg_as_i64_ptr(sk_top),
+                _mg_as_i32_ptr(sl_top[0]),
+                _mg_as_i32_ptr(sl_top[1]),
+                _mg_as_f64_ptr(sl_top[2]),
+                _mg_as_f64_ptr(up_q[-1]),
+                _mg_as_f64_ptr(loc_f),
+                0,
+                n_th,
+            )
+
+        for k in range(n_levs - 2, lev, -1):
+            lk = self.levels[k]
+            lp = self.levels[k + 1]
+            sp_c = self._level_skel_c[k + 1][2]
+            assert sp_c is not None
+            loc_nxt = np.empty((dim, lk.n_boxes, lk.s_pad), dtype=np.float64)
+            lib_c.mg_apply_bsr_matvec_k_f64(
+                int(dim),
+                int(lk.n_boxes),
+                int(lp.n_boxes),
+                int(lk.s_pad),
+                int(lp.s_pad),
+                _mg_as_i64_ptr(self._level_skel_c[k][4]),
+                _mg_as_i64_ptr(self._level_skel_c[k + 1][4]),
+                _mg_as_i32_ptr(sp_c[0]),
+                _mg_as_i32_ptr(sp_c[1]),
+                _mg_as_f64_ptr(sp_c[2]),
+                _mg_as_f64_ptr(loc_f),
+                _mg_as_f64_ptr(loc_nxt),
+                0,
+                n_th,
+            )
+            sl_k = self._level_skel_c[k][3]
+            if sl_k is not None:
+                sk_k = self._level_skel_c[k][4]
+                lib_c.mg_apply_bsr_matvec_k_f64(
+                    int(dim),
+                    int(lk.n_boxes),
+                    int(lk.n_boxes),
+                    int(lk.s_pad),
+                    int(lk.s_pad),
+                    _mg_as_i64_ptr(sk_k),
+                    _mg_as_i64_ptr(sk_k),
+                    _mg_as_i32_ptr(sl_k[0]),
+                    _mg_as_i32_ptr(sl_k[1]),
+                    _mg_as_f64_ptr(sl_k[2]),
+                    _mg_as_f64_ptr(up_q[k - lev]),
+                    _mg_as_f64_ptr(loc_nxt),
+                    1,
+                    n_th,
+                )
+            loc_f = loc_nxt
+
+        sp0 = self._level_skel_c[lev + 1][2]
+        assert sp0 is not None
+        lp0 = self.levels[lev + 1]
+        loc_base = np.empty((dim, l_base.n_boxes, l_base.s_pad), dtype=np.float64)
+        lib_c.mg_apply_bsr_matvec_k_f64(
+            int(dim),
+            int(l_base.n_boxes),
+            int(lp0.n_boxes),
+            int(l_base.s_pad),
+            int(lp0.s_pad),
+            _mg_as_i64_ptr(self._level_skel_c[lev][4]),
+            _mg_as_i64_ptr(self._level_skel_c[lev + 1][4]),
+            _mg_as_i32_ptr(sp0[0]),
+            _mg_as_i32_ptr(sp0[1]),
+            _mg_as_f64_ptr(sp0[2]),
+            _mg_as_f64_ptr(loc_f),
+            _mg_as_f64_ptr(loc_base),
+            0,
+            n_th,
+        )
+        for a in range(dim):
+            lib_c.mg_skel_to_modal_add_f64(
+                int(l_base.n_boxes),
+                int(l_base.r_pad),
+                int(l_base.s_pad),
+                1.0,
+                _mg_as_f64_ptr(cm_c[a]),
+                _mg_as_f64_ptr(loc_base[a]),
+                _mg_as_f64_ptr(y_box_c),
+                n_th,
+            )
+
+    def _apply_rank1_far_add(
+        self, lev: int, u_lev: np.ndarray, y_box: np.ndarray
+    ) -> np.ndarray:
+        """Add coarser-level rank-1 stabilization far-field term to ``y_box``."""
+        l_base = self.levels[lev]
+        if l_base.rank1_v is None or abs(self._rank1_stab_alpha) == 0.0:
+            return y_box
+        n_levs = len(self.levels)
+        dt_u = u_lev.dtype
+        s_cur = np.einsum("bkr,br->bk", l_base.rank1_v, u_lev)
+        up_s: list[np.ndarray] = [s_cur]
+        for k in range(lev, n_levs - 1):
+            p_of = self.tree.levels[k].parent_of
+            assert p_of is not None
+            s_nxt = np.zeros(
+                (self.levels[k + 1].n_boxes, s_cur.shape[1]), dtype=dt_u
+            )
+            np.add.at(s_nxt, p_of, s_cur)
+            s_cur = s_nxt
+            up_s.append(s_cur)
+        top = self.levels[n_levs - 1]
+        loc_r1 = np.asarray(
+            self._rank1_stab_alpha * (top.list2_adj_csr @ up_s[-1])
+            if top.list2_adj_csr is not None
+            else np.zeros_like(up_s[-1]),
+            dtype=dt_u,
+        )
+        for k in range(n_levs - 2, lev, -1):
+            p_of = self.tree.levels[k].parent_of
+            assert p_of is not None
+            lk = self.levels[k]
+            if lk.list2_adj_csr is not None:
+                add_k = np.asarray(
+                    self._rank1_stab_alpha
+                    * (lk.list2_adj_csr @ up_s[k - lev]),
+                    dtype=dt_u,
+                )
+                loc_r1 = loc_r1[p_of] + add_k
+            else:
+                loc_r1 = loc_r1[p_of]
+        p_of0 = self.tree.levels[lev].parent_of
+        assert p_of0 is not None
+        loc_r1_lev = loc_r1[p_of0]
+        y_box += np.einsum("bkr,bk->br", l_base.rank1_v, loc_r1_lev)
+        return y_box
+
     def apply_level_operator(self, lev: int, u_lev: np.ndarray) -> np.ndarray:
         """Apply the exact hierarchical :math:`O(N_\\ell)` operator :math:`A_\\ell`.
 
@@ -4843,11 +8713,47 @@ class OctreeBIEMultigrid:
                         out_e[b, :rb] = y_act[s0 : s0 + rb]
                 return out_e
             # Local List-1 + same-level List-2
-            out = (
-                (l_base.list1_bsr @ u_lev.ravel())
-                + (l_base.list2_bsr @ u_lev.ravel())
-            ).reshape(l_base.n_boxes, l_base.r_pad)
-            if lev == n_levs - 1:
+            lib_c = (
+                self._c_lib
+                if (
+                    self._c_lib is not None
+                    and not np.iscomplexobj(u_lev)
+                    and lev < len(self._level_bsr_c)
+                )
+                else None
+            )
+            if lib_c is not None:
+                (
+                    l1_ip,
+                    l1_ix,
+                    l1_dt,
+                    l2_ip,
+                    l2_ix,
+                    l2_dt,
+                    rk_c,
+                ) = self._level_bsr_c[lev]
+                u_c = np.ascontiguousarray(u_lev, dtype=np.float64)
+                out = np.empty((l_base.n_boxes, l_base.r_pad), dtype=np.float64)
+                lib_c.mg_apply_box_l12_f64(
+                    int(l_base.n_boxes),
+                    int(l_base.r_pad),
+                    _mg_as_i64_ptr(rk_c),
+                    _mg_as_i32_ptr(l1_ip),
+                    _mg_as_i32_ptr(l1_ix),
+                    _mg_as_f64_ptr(l1_dt),
+                    _mg_as_i32_ptr(l2_ip),
+                    _mg_as_i32_ptr(l2_ix),
+                    _mg_as_f64_ptr(l2_dt),
+                    _mg_as_f64_ptr(u_c),
+                    _mg_as_f64_ptr(out),
+                    int(self.config.n_threads),
+                )
+            else:
+                out = (
+                    (l_base.list1_bsr @ u_lev.ravel())
+                    + (l_base.list2_bsr @ u_lev.ravel())
+                ).reshape(l_base.n_boxes, l_base.r_pad)
+            if lev == n_levs - 1 or not self._has_far_list2[lev]:
                 return out
             # Exact skeleton-space M2M -> M2L -> L2L for all coarser levels k > lev
             dt_u = u_lev.dtype
@@ -4880,21 +8786,25 @@ class OctreeBIEMultigrid:
                 )
 
             if l_base.curl_m is not None:
-                for a in range(dim):
-                    q_a = np.einsum(
-                        "brs,br->bs", l_base.curl_m[:, a, :, :], u_lev
-                    ).ravel()
-                    loc_a = _run_skel_far_channel(
-                        q_a,
-                        lambda lv_k, qv: (
-                            np.asarray(lv_k.list2_skel_sl_bsr @ qv, dtype=dt_u)
-                            if lv_k.list2_skel_sl_bsr is not None
-                            else np.zeros_like(qv)
-                        ),
-                    )
-                    out = out + np.einsum(
-                        "brs,bs->br", l_base.curl_m[:, a, :, :], loc_a
-                    )
+                if lib_c is not None and lev < len(self._level_skel_c):
+                    u_c_f = np.ascontiguousarray(u_lev, dtype=np.float64)
+                    self._apply_skel_far_curl_c(lev, u_c_f, out)
+                else:
+                    for a in range(dim):
+                        q_a = np.einsum(
+                            "brs,br->bs", l_base.curl_m[:, a, :, :], u_lev
+                        ).ravel()
+                        loc_a = _run_skel_far_channel(
+                            q_a,
+                            lambda lv_k, qv: (
+                                np.asarray(lv_k.list2_skel_sl_bsr @ qv, dtype=dt_u)
+                                if lv_k.list2_skel_sl_bsr is not None
+                                else np.zeros_like(qv)
+                            ),
+                        )
+                        out = out + np.einsum(
+                            "brs,bs->br", l_base.curl_m[:, a, :, :], loc_a
+                        )
 
             if (
                 self.n_components == 3
@@ -4998,43 +8908,7 @@ class OctreeBIEMultigrid:
                 l_base.rank1_v is not None
                 and abs(self._rank1_stab_alpha) > 0.0
             ):
-                s_cur = np.einsum("bkr,br->bk", l_base.rank1_v, u_lev)
-                up_s: list[np.ndarray] = [s_cur]
-                for k in range(lev, n_levs - 1):
-                    p_of = self.tree.levels[k].parent_of
-                    assert p_of is not None
-                    s_nxt = np.zeros(
-                        (self.levels[k + 1].n_boxes, s_cur.shape[1]), dtype=dt_u
-                    )
-                    np.add.at(s_nxt, p_of, s_cur)
-                    s_cur = s_nxt
-                    up_s.append(s_cur)
-                top = self.levels[n_levs - 1]
-                loc_r1 = np.asarray(
-                    self._rank1_stab_alpha * (top.list2_adj_csr @ up_s[-1])
-                    if top.list2_adj_csr is not None
-                    else np.zeros_like(up_s[-1]),
-                    dtype=dt_u,
-                )
-                for k in range(n_levs - 2, lev, -1):
-                    p_of = self.tree.levels[k].parent_of
-                    assert p_of is not None
-                    lk = self.levels[k]
-                    if lk.list2_adj_csr is not None:
-                        add_k = np.asarray(
-                            self._rank1_stab_alpha
-                            * (lk.list2_adj_csr @ up_s[k - lev]),
-                            dtype=dt_u,
-                        )
-                        loc_r1 = loc_r1[p_of] + add_k
-                    else:
-                        loc_r1 = loc_r1[p_of]
-                p_of0 = self.tree.levels[lev].parent_of
-                assert p_of0 is not None
-                loc_r1_lev = loc_r1[p_of0]
-                out = out + np.einsum(
-                    "bkr,bk->br", l_base.rank1_v, loc_r1_lev
-                )
+                out = self._apply_rank1_far_add(lev, u_lev, out)
             return out
 
         # 1. Upward M2M pass from lev to n_levs - 1 (L2-orthonormal: R P = I)
@@ -5070,9 +8944,76 @@ class OctreeBIEMultigrid:
         """
         hl = self.hat_levels[lev]
         lv = self.levels[lev]
-        u_box = np.asarray(hl.e_mat @ np.asarray(u_vert)).reshape(
-            hl.n_boxes, lv.r_pad
+        u_arr = np.asarray(u_vert)
+        lib_c = (
+            self._c_lib
+            if (
+                self._c_lib is not None
+                and not np.iscomplexobj(u_arr)
+                and lv.exact_dense_op is None
+                and lev < len(self._level_bsr_c)
+            )
+            else None
         )
+        can_c_far = bool(
+            (not self._has_far_list2[lev])
+            or (
+                self._use_skel_far
+                and lv.curl_m is not None
+                and abs(self.gamma) == 0.0
+                and abs(self.beta) == 0.0
+                and lev < len(self._level_skel_c)
+            )
+        )
+        if lib_c is not None and can_c_far:
+            # Fast fused C99+OpenMP path: gather -> (L1 + L2 + far) -> scatter
+            (
+                l1_ip,
+                l1_ix,
+                l1_dt,
+                l2_ip,
+                l2_ix,
+                l2_dt,
+                rk_c,
+            ) = self._level_bsr_c[lev]
+            u_c = np.ascontiguousarray(u_arr, dtype=np.float64)
+            u_box_c = np.empty((hl.n_boxes, lv.r_pad), dtype=np.float64)
+            y_box_c = np.empty((hl.n_boxes, lv.r_pad), dtype=np.float64)
+            y_vert_c = np.empty(hl.n_verts, dtype=np.float64)
+            has_far = self._has_far_list2[lev] and lev < len(self.levels) - 1
+            lib_c.mg_apply_hat_local_op_f64(
+                int(hl.n_boxes),
+                int(lv.r_pad),
+                int(hl.n_verts),
+                _mg_as_i64_ptr(rk_c),
+                _mg_as_i64_ptr(hl.box_vert_ids),
+                _mg_as_i32_ptr(l1_ip),
+                _mg_as_i32_ptr(l1_ix),
+                _mg_as_f64_ptr(l1_dt),
+                _mg_as_i32_ptr(l2_ip),
+                _mg_as_i32_ptr(l2_ix),
+                _mg_as_f64_ptr(l2_dt),
+                _mg_as_f64_ptr(u_c),
+                _mg_as_f64_ptr(u_box_c),
+                _mg_as_f64_ptr(y_box_c),
+                _mg_as_f64_ptr(y_vert_c),
+                0 if has_far else 1,
+                int(self.config.n_threads),
+            )
+            if has_far:
+                self._apply_skel_far_curl_c(lev, u_box_c, y_box_c)
+                if lv.rank1_v is not None and abs(self._rank1_stab_alpha) > 0.0:
+                    y_box_c = self._apply_rank1_far_add(lev, u_box_c, y_box_c)
+                lib_c.mg_hat_scatter_add_f64(
+                    int(hl.n_boxes),
+                    int(lv.r_pad),
+                    int(hl.n_verts),
+                    _mg_as_i64_ptr(hl.box_vert_ids),
+                    _mg_as_f64_ptr(y_box_c),
+                    _mg_as_f64_ptr(y_vert_c),
+                )
+            return y_vert_c
+        u_box = np.asarray(hl.e_mat @ u_arr).reshape(hl.n_boxes, lv.r_pad)
         y_box = self.apply_level_operator(lev, u_box)
         return np.asarray(hl.e_mat_t @ y_box.ravel(), dtype=y_box.dtype)
 
@@ -5095,6 +9036,33 @@ class OctreeBIEMultigrid:
         if self.config.smoother == "vertex_sheet_block":
             if not hl.vertex_sheet_groups:
                 return w * (hl.diag_inv * r_vert)
+            if (
+                self._c_lib is not None
+                and not np.iscomplexobj(r_vert)
+                and hl.vs_unsplit_idx_i32 is not None
+                and hl.unsplit_diag_inv is not None
+                and hl.vs_split_grp_offsets is not None
+                and hl.vs_split_grp_vids is not None
+                and hl.vs_split_inv_offsets is not None
+                and hl.vs_split_inv_data is not None
+            ):
+                r_c = np.ascontiguousarray(r_vert, dtype=np.float64)
+                out_c = np.empty(hl.n_verts, dtype=np.float64)
+                self._c_lib.mg_apply_vertex_sheet_block_f64(
+                    int(hl.n_verts),
+                    int(hl.vs_unsplit_idx_i32.size),
+                    _mg_as_i32_ptr(hl.vs_unsplit_idx_i32),
+                    _mg_as_f64_ptr(hl.unsplit_diag_inv),
+                    int(hl.n_split_verts),
+                    _mg_as_i32_ptr(hl.vs_split_grp_offsets),
+                    _mg_as_i32_ptr(hl.vs_split_grp_vids),
+                    _mg_as_i64_ptr(hl.vs_split_inv_offsets),
+                    _mg_as_f64_ptr(hl.vs_split_inv_data),
+                    float(w),
+                    _mg_as_f64_ptr(r_c),
+                    _mg_as_f64_ptr(out_c),
+                )
+                return out_c
             out = np.zeros_like(r_vert)
             if (
                 hl.unsplit_vert_idx is not None
@@ -5228,6 +9196,26 @@ class OctreeBIEMultigrid:
             )
             return w * z2
         if sm in ("block_jacobi", "vertex_sheet_block") and self._leaf_d0_inv:
+            if (
+                self._c_lib is not None
+                and not np.iscomplexobj(r_tilde_perm)
+                and self._leaf_d0_inv_offsets is not None
+                and self._leaf_d0_inv_flat is not None
+            ):
+                r_c = np.ascontiguousarray(r_tilde_perm, dtype=np.float64)
+                out_c = np.empty_like(r_c)
+                self._c_lib.mg_apply_leaf_block_jacobi_f64(
+                    len(self._leaf_d0_inv),
+                    _mg_as_i64_ptr(self._dof_leaf_starts),
+                    _mg_as_i64_ptr(self._dof_leaf_ends),
+                    _mg_as_i64_ptr(self._leaf_d0_inv_offsets),
+                    _mg_as_f64_ptr(self._leaf_d0_inv_flat),
+                    float(w),
+                    _mg_as_f64_ptr(r_c),
+                    _mg_as_f64_ptr(out_c),
+                    int(self.config.n_threads),
+                )
+                return out_c
             out = np.empty_like(r_tilde_perm)
             starts = self._dof_leaf_starts
             ends = self._dof_leaf_ends
@@ -5488,6 +9476,36 @@ class OctreeBIEMultigrid:
                         s0, s1 = int(starts[b]), int(ends[b])
                         out[s0:s1] += inv_b @ r_s[s0:s1]
                 return w * (out * ov)
+            if (
+                self._c_lib is not None
+                and not np.iscomplexobj(r_tilde_perm)
+                and self._leaf_d0_inv_offsets is not None
+                and self._leaf_d0_inv_flat is not None
+                and self._leaf_ras_coupled_i32 is not None
+                and self._leaf_ras_idx_offsets is not None
+                and self._leaf_ras_idx_flat is not None
+                and self._leaf_ras_inv_offsets is not None
+                and self._leaf_ras_inv_flat is not None
+            ):
+                r_c = np.ascontiguousarray(r_tilde_perm, dtype=np.float64)
+                out_c = np.empty_like(r_c)
+                self._c_lib.mg_apply_leaf_ras_f64(
+                    len(self._leaf_d0_inv),
+                    _mg_as_i64_ptr(self._dof_leaf_starts),
+                    _mg_as_i64_ptr(self._dof_leaf_ends),
+                    _mg_as_i32_ptr(self._leaf_ras_coupled_i32),
+                    _mg_as_i64_ptr(self._leaf_d0_inv_offsets),
+                    _mg_as_f64_ptr(self._leaf_d0_inv_flat),
+                    _mg_as_i64_ptr(self._leaf_ras_idx_offsets),
+                    _mg_as_i64_ptr(self._leaf_ras_idx_flat),
+                    _mg_as_i64_ptr(self._leaf_ras_inv_offsets),
+                    _mg_as_f64_ptr(self._leaf_ras_inv_flat),
+                    float(w),
+                    _mg_as_f64_ptr(r_c),
+                    _mg_as_f64_ptr(out_c),
+                    int(self.config.n_threads),
+                )
+                return out_c
             out = np.empty_like(r_tilde_perm)
             for b, inv_b in enumerate(self._leaf_d0_inv):
                 s0, s1 = int(starts[b]), int(ends[b])
@@ -5541,6 +9559,26 @@ class OctreeBIEMultigrid:
             return self._apply_leaf_gs_backward(mid, w_gs)
 
         # Default block_jacobi
+        if (
+            self._c_lib is not None
+            and not np.iscomplexobj(r_tilde_perm)
+            and self._leaf_d0_inv_offsets is not None
+            and self._leaf_d0_inv_flat is not None
+        ):
+            r_c = np.ascontiguousarray(r_tilde_perm, dtype=np.float64)
+            out_c = np.empty_like(r_c)
+            self._c_lib.mg_apply_leaf_block_jacobi_f64(
+                len(self._leaf_d0_inv),
+                _mg_as_i64_ptr(self._dof_leaf_starts),
+                _mg_as_i64_ptr(self._dof_leaf_ends),
+                _mg_as_i64_ptr(self._leaf_d0_inv_offsets),
+                _mg_as_f64_ptr(self._leaf_d0_inv_flat),
+                float(w),
+                _mg_as_f64_ptr(r_c),
+                _mg_as_f64_ptr(out_c),
+                int(self.config.n_threads),
+            )
+            return out_c
         out = np.empty_like(r_tilde_perm)
         for b, inv_b in enumerate(self._leaf_d0_inv):
             s0, s1 = int(starts[b]), int(ends[b])
@@ -6376,22 +10414,101 @@ class OctreeBIEMultigrid:
 
         entity_neighbors: Sequence[Sequence[int]] | None = None
         entity_normals: np.ndarray | None = None
+        ent_nbr_ip: np.ndarray | None = None
+        ent_nbr_ix: np.ndarray | None = None
+        straddling_entities: frozenset[int] = frozenset()
+        straddling_flags: np.ndarray | None = None
         if do_sheet_split and sheet_mode == "topology":
             if has_elem_adj:
                 assert node_elem is not None and element_neighbors is not None
-                entity_neighbors = element_neighbors
-                if nrms is not None:
-                    entity_normals = _compute_element_normals(
+                raw_ent_nbrs: Sequence[Sequence[int]] = element_neighbors
+                raw_ent_nrms = (
+                    _compute_element_normals(
                         node_elem, nrms, wts, len(element_neighbors)
                     )
+                    if nrms is not None
+                    else None
+                )
+                entity_neighbors, ent_nbr_ip, ent_nbr_ix = (
+                    _prefilter_entity_neighbors_csr(
+                        raw_ent_nbrs, raw_ent_nrms, config.sheet_crease_cos
+                    )
+                )
+                entity_normals = None
+                # Identify elements whose nodes span >1 leaf box (straddling)
+                box_of_node = np.empty(n_nodes_tot, dtype=np.int64)
+                for b_id in range(tree.levels[0].n_boxes):
+                    box_of_node[
+                        tree.perm[
+                            int(tree.leaf_starts[b_id]) : int(tree.leaf_ends[b_id])
+                        ]
+                    ] = b_id
+                n_el_tot = len(element_neighbors)
+                min_b = np.full(n_el_tot, n_nodes_tot + 1, dtype=np.int64)
+                max_b = np.full(n_el_tot, -1, dtype=np.int64)
+                np.minimum.at(min_b, node_elem, box_of_node)
+                np.maximum.at(max_b, node_elem, box_of_node)
+                strad_mask = max_b > min_b
+                straddling_flags = np.ascontiguousarray(strad_mask, dtype=np.int8)
+                straddling_entities = frozenset(np.nonzero(strad_mask)[0].tolist())
             elif has_node_adj:
                 assert node_neighbors is not None
-                entity_neighbors = node_neighbors
+                raw_ent_nrms_n: np.ndarray | None = None
                 if nrms is not None:
                     n_len = np.maximum(
                         np.linalg.norm(nrms, axis=1, keepdims=True), 1e-30
                     )
-                    entity_normals = nrms / n_len
+                    raw_ent_nrms_n = nrms / n_len
+                entity_neighbors, ent_nbr_ip, ent_nbr_ix = (
+                    _prefilter_entity_neighbors_csr(
+                        node_neighbors, raw_ent_nrms_n, config.sheet_crease_cos
+                    )
+                )
+                entity_normals = None
+
+        # Pre-run batched C99 leaf topology BFS once for all leaves
+        c_bfs_sheet_id: np.ndarray | None = None
+        c_bfs_n_sheets: np.ndarray | None = None
+        c_bfs_is_bnd: np.ndarray | None = None
+        if (
+            do_sheet_split
+            and sheet_mode == "topology"
+            and has_mesh_adj
+            and ent_nbr_ip is not None
+            and ent_nbr_ix is not None
+            and config.use_compiled_c
+        ):
+            lib_c_bfs = _get_mg_compiled_lib()
+            if lib_c_bfs is not None:
+                n_ent_bfs = int(ent_nbr_ip.size) - 1
+                c_bfs_sheet_id = np.empty(n_nodes_tot, dtype=np.int32)
+                c_bfs_n_sheets = np.empty(tree.levels[0].n_boxes, dtype=np.int32)
+                c_bfs_is_bnd = np.empty(n_nodes_tot, dtype=np.int8)
+                ne_c = (
+                    np.ascontiguousarray(node_elem, dtype=np.int64)
+                    if (has_elem_adj and node_elem is not None)
+                    else None
+                )
+                cid_c = (
+                    np.ascontiguousarray(surface_component_ids, dtype=np.int64)
+                    if (has_comp_ids and surface_component_ids is not None)
+                    else None
+                )
+                lib_c_bfs.mg_batched_leaf_topo_bfs_i32(
+                    int(tree.levels[0].n_boxes),
+                    n_ent_bfs,
+                    _mg_as_i64_ptr(tree.leaf_starts),
+                    _mg_as_i64_ptr(tree.leaf_ends),
+                    _mg_as_i64_ptr(tree.perm),
+                    _mg_as_i32_ptr(ent_nbr_ip),
+                    _mg_as_i32_ptr(ent_nbr_ix),
+                    _mg_as_i64_ptr(ne_c),
+                    _mg_as_i64_ptr(cid_c),
+                    _mg_as_i8_ptr(straddling_flags),
+                    _mg_as_i32_ptr(c_bfs_sheet_id),
+                    _mg_as_i32_ptr(c_bfs_n_sheets),
+                    _mg_as_i8_ptr(c_bfs_is_bnd),
+                )
 
         # ------------------------------------------------------------------
         # Stage 1: Exact nested bases (orthonormal box or C^0 trilinear-hat)
@@ -6433,15 +10550,27 @@ class OctreeBIEMultigrid:
             xb = pts_p[s0:s1]
             swb = sqrt_w_p[s0:s1]
             wb = wts_p[s0:s1]
-            xi_b = (xb - lev0_tree.centers[b][None, :]) / h0_half
-            v_b = _eval_legendre_poly_basis(xi_b, m_idx, deg)
+            v_b = (
+                np.empty((0, 0), dtype=np.float64)
+                if use_hat
+                else _eval_legendre_poly_basis(
+                    (xb - lev0_tree.centers[b][None, :]) / h0_half, m_idx, deg
+                )
+            )
             nb_loc = None if nrms_p is None else nrms_p[s0:s1]
             orig_b = tree.perm[s0:s1]
 
             # Partition leaf nodes into k_B >= 1 local surface sheets
             # (shared by BOTH box_legendre and C^0 trilinear_hat bases!)
             sheet_specs: list[
-                tuple[np.ndarray, frozenset[int], int, float, float]
+                tuple[
+                    np.ndarray,
+                    frozenset[int],
+                    frozenset[int] | None,
+                    int,
+                    float,
+                    float,
+                ]
             ] = []
             if do_sheet_split and n_loc >= 2:
                 if sheet_mode == "normal":
@@ -6452,18 +10581,75 @@ class OctreeBIEMultigrid:
                         max_splits=config.max_sheet_splits,
                     )
                     sheet_specs = [
-                        (g, frozenset(), -1, 0.0, math.inf) for g in n_grps
+                        (g, frozenset(), None, -1, 0.0, math.inf) for g in n_grps
                     ]
+                elif (
+                    has_mesh_adj
+                    and c_bfs_sheet_id is not None
+                    and c_bfs_n_sheets is not None
+                    and c_bfs_is_bnd is not None
+                ):
+                    sh_ids_b = c_bfs_sheet_id[s0:s1]
+                    bnd_b = c_bfs_is_bnd[s0:s1]
+                    n_sh_b = int(c_bfs_n_sheets[b])
+                    u_nrm_b: np.ndarray | None = None
+                    if nb_loc is not None:
+                        nrm_len = np.linalg.norm(nb_loc, axis=1, keepdims=True)
+                        u_nrm_b = nb_loc / np.maximum(nrm_len, 1e-30)
+                    ent_of_pos = (
+                        node_elem[orig_b]
+                        if (has_elem_adj and node_elem is not None)
+                        else orig_b
+                    )
+                    for sid in range(n_sh_b):
+                        pos_arr = (
+                            np.arange(n_loc, dtype=np.int64)
+                            if n_sh_b == 1
+                            else np.nonzero(sh_ids_b == sid)[0].astype(np.int64)
+                        )
+                        if pos_arr.size == 0:
+                            continue
+                        cid_s = (
+                            int(surface_component_ids[orig_b[int(pos_arr[0])]])
+                            if (has_comp_ids and surface_component_ids is not None)
+                            else -1
+                        )
+                        sub_g = _refine_component_normal_wrap(
+                            pos_arr,
+                            u_nrm_b,
+                            normal_threshold=config.sheet_normal_threshold,
+                            max_splits=config.max_sheet_splits,
+                        )
+                        if len(sub_g) == 1:
+                            ent_s = frozenset(ent_of_pos[pos_arr].tolist())
+                            bnd_s = frozenset(
+                                ent_of_pos[pos_arr[bnd_b[pos_arr] != 0]].tolist()
+                            )
+                            sheet_specs.append(
+                                (pos_arr, ent_s, bnd_s, cid_s, 0.0, math.inf)
+                            )
+                        else:
+                            for sg in sub_g:
+                                sg_ent = frozenset(ent_of_pos[sg].tolist())
+                                sheet_specs.append(
+                                    (sg, sg_ent, None, cid_s, 0.0, math.inf)
+                                )
+                    if len(sheet_specs) > 1:
+                        sheet_specs.sort(
+                            key=lambda it: int(it[0][0]) if it[0].size > 0 else -1
+                        )
                 elif has_mesh_adj or has_comp_ids:
                     topo_grps = _partition_mesh_topology_sheets(
                         orig_b,
                         nb_loc,
                         node_elem=node_elem,
-                        element_neighbors=element_neighbors,
-                        elem_normals=(
-                            entity_normals if has_elem_adj else None
+                        element_neighbors=(
+                            entity_neighbors if has_elem_adj else None
                         ),
-                        node_neighbors=node_neighbors,
+                        elem_normals=None,
+                        node_neighbors=(
+                            entity_neighbors if has_node_adj else None
+                        ),
                         surface_component_ids=surface_component_ids,
                         crease_cos=config.sheet_crease_cos,
                         normal_threshold=config.sheet_normal_threshold,
@@ -6487,11 +10673,11 @@ class OctreeBIEMultigrid:
                             )
                             for sg in sub_g:
                                 sheet_specs.append(
-                                    (g_c[sg], ent_c, cid_c, sp_c, cap_c)
+                                    (g_c[sg], ent_c, None, cid_c, sp_c, cap_c)
                                 )
                     else:
                         sheet_specs = [
-                            (g_c, ent_c, cid_c, 0.0, math.inf)
+                            (g_c, ent_c, None, cid_c, 0.0, math.inf)
                             for g_c, ent_c, cid_c in topo_grps
                         ]
                 else:
@@ -6505,7 +10691,7 @@ class OctreeBIEMultigrid:
                         max_splits=config.max_sheet_splits,
                     )
                     sheet_specs = [
-                        (g, frozenset(), -1, sp_b, cap_b) for g in pc_grps
+                        (g, frozenset(), None, -1, sp_b, cap_b) for g in pc_grps
                     ]
             else:
                 ent_all = (
@@ -6528,6 +10714,7 @@ class OctreeBIEMultigrid:
                     (
                         np.arange(n_loc, dtype=np.int64),
                         ent_all,
+                        None,
                         cid_all,
                         0.25 * h0_full,
                         math.inf,
@@ -6553,9 +10740,14 @@ class OctreeBIEMultigrid:
                     n_leaf_split += 1
                 q_b_sc = np.zeros((n_loc, k_b * n_corners), dtype=np.float64)
                 box_sheets_h: list[_LocalSheetMeta] = []
-                for s_idx_b, (g_idx, ent_g, cid_g, sp_g, cap_g) in enumerate(
-                    sheet_specs
-                ):
+                for s_idx_b, (
+                    g_idx,
+                    ent_g,
+                    bnd_g,
+                    cid_g,
+                    sp_g,
+                    cap_g,
+                ) in enumerate(sheet_specs):
                     c0_s = s_idx_b * n_corners
                     c1_s = c0_s + n_corners
                     q_b_sc[g_idx, c0_s:c1_s] = q_tri_all[g_idx]
@@ -6578,6 +10770,13 @@ class OctreeBIEMultigrid:
                             mean_nrm=mean_n,
                             w_sum=w_g,
                             elem_ids=ent_g,
+                            boundary_elem_ids=(
+                                bnd_g
+                                if bnd_g is not None
+                                else _compute_boundary_entities(
+                                    ent_g, entity_neighbors, straddling_entities
+                                )
+                            ),
                             comp_id=cid_g,
                             node_idx=(
                                 (s0 + g_idx).astype(np.int64)
@@ -6597,7 +10796,7 @@ class OctreeBIEMultigrid:
                     q_parts: list[tuple[np.ndarray, np.ndarray]] = []
                     box_sheets: list[_LocalSheetMeta] = []
                     col_cur = 0
-                    for g_idx, ent_g, cid_g, sp_g, cap_g in sheet_specs:
+                    for g_idx, ent_g, bnd_g, cid_g, sp_g, cap_g in sheet_specs:
                         q_g = _rank_revealing_orthonormal_basis(
                             wv_b[g_idx], tol=config.basis_tol
                         )
@@ -6627,6 +10826,15 @@ class OctreeBIEMultigrid:
                                 mean_nrm=mean_n,
                                 w_sum=w_g,
                                 elem_ids=ent_g,
+                                boundary_elem_ids=(
+                                    bnd_g
+                                    if bnd_g is not None
+                                    else _compute_boundary_entities(
+                                        ent_g,
+                                        entity_neighbors,
+                                        straddling_entities,
+                                    )
+                                ),
                                 comp_id=cid_g,
                                 node_idx=(
                                     (s0 + g_idx).astype(np.int64)
@@ -6647,7 +10855,14 @@ class OctreeBIEMultigrid:
                     cur_sheets.append(box_sheets)
                     k_b = len(box_sheets)
                 else:
-                    g_only, ent_only, cid_only, sp_only, cap_only = sheet_specs[0]
+                    (
+                        g_only,
+                        ent_only,
+                        bnd_only,
+                        cid_only,
+                        sp_only,
+                        cap_only,
+                    ) = sheet_specs[0]
                     q_b_sc = _rank_revealing_orthonormal_basis(
                         wv_b, tol=config.basis_tol
                     )
@@ -6671,6 +10886,15 @@ class OctreeBIEMultigrid:
                                 mean_nrm=mean_n,
                                 w_sum=w_b,
                                 elem_ids=ent_only,
+                                boundary_elem_ids=(
+                                    bnd_only
+                                    if bnd_only is not None
+                                    else _compute_boundary_entities(
+                                        ent_only,
+                                        entity_neighbors,
+                                        straddling_entities,
+                                    )
+                                ),
                                 comp_id=cid_only,
                                 node_idx=(
                                     (s0 + g_only).astype(np.int64)
@@ -6700,65 +10924,79 @@ class OctreeBIEMultigrid:
             leaf_ranks[b] = r_b
             leaf_sc_ranks[b] = r_b_sc
 
-            # Skeleton quadrature basis for List-2 far interactions
-            # (un-whitened Strong-RRQR bounded-weight ID on isotropically
-            # scaled box coordinates; prevents thin-cluster weight blow-up)
-            xi_s = _scale_points_isotropically(xb)
-            v_s = _eval_legendre_poly_basis(xi_s, s_idx, s_deg)
-            skel_idx, interp_b = _bounded_skeleton_id(
-                v_s,
+        # Batched skeleton quadrature basis for List-2 far interactions
+        # (skip unused DOF-node ID when leaf_hypersingular_curl_builder overrides)
+        if leaf_hypersingular_curl_builder is None:
+            leaf_pts_batch = [
+                pts_p[int(tree.leaf_starts[b]) : int(tree.leaf_ends[b])]
+                for b in range(n_leaves)
+            ]
+            sk_l0_list, ip_l0_list, max_e_l0 = _batched_bounded_skeleton_id(
+                leaf_pts_batch,
+                s_idx,
+                s_deg,
                 tol=skel_tol_eff,
                 max_entry=2.0,
                 max_rank=n_skel_poly,
+                use_compiled_c=config.use_compiled_c,
+                n_threads=config.n_threads,
             )
-            if interp_b.size > 0:
-                max_skel_interp_entry = max(
-                    max_skel_interp_entry, float(np.max(np.abs(interp_b)))
+            max_skel_interp_entry = max(max_skel_interp_entry, max_e_l0)
+            for b in range(n_leaves):
+                s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
+                xb = leaf_pts_batch[b]
+                swb = sqrt_w_p[s0:s1]
+                wb = wts_p[s0:s1]
+                q_b_sc = leaf_q_sc_list[b]
+                r_b_sc = int(q_b_sc.shape[1])
+                skel_idx = sk_l0_list[b]
+                interp_b = ip_l0_list[b]
+                s_b = int(skel_idx.size)
+                leaf_skel_counts[b] = s_b
+                leaf_skel_coords_list.append(xb[skel_idx])
+                leaf_interp_list.append(interp_b)
+
+                q_w_tgt = (
+                    (q_b_sc.T * swb[None, :])
+                    if config.use_weight_scaling
+                    else q_b_sc.T
                 )
-            s_b = int(skel_idx.size)
-            leaf_skel_counts[b] = s_b
-            leaf_skel_coords_list.append(xb[skel_idx])
-            leaf_interp_list.append(interp_b)
+                mono_b = q_w_tgt @ interp_b  # (r_b_sc, s_b)
+                leaf_mono_list.append(mono_b)
 
-            q_w_tgt = (
-                (q_b_sc.T * swb[None, :])
-                if config.use_weight_scaling
-                else q_b_sc.T
-            )
-            mono_b = q_w_tgt @ interp_b  # (r_b_sc, s_b)
-            leaf_mono_list.append(mono_b)
-
-            if r_rcip_leaf_blocks is not None:
-                r_blk = r_rcip_leaf_blocks[b]
-                p_unscaled = inv_sqrt_w_p[s0:s1, None] * q_b_sc
-                rp = r_blk @ p_unscaled  # (n_b, r_b_sc)
-                mono_src_b = (rp.T * wb[None, :]) @ interp_b
-            elif config.use_weight_scaling:
-                mono_src_b = mono_b.astype(dt, copy=False)
-            else:
-                mono_src_b = ((q_b_sc.T * wb[None, :]) @ interp_b).astype(
-                    dt, copy=False
-                )
-            leaf_mono_src_list.append(mono_src_b)
-
-            dip_b = np.zeros((dim, r_b_sc, s_b), dtype=dt)
-            if nrms_p is not None:
-                nb = nrms_p[s0:s1]
                 if r_rcip_leaf_blocks is not None:
                     r_blk = r_rcip_leaf_blocks[b]
                     p_unscaled = inv_sqrt_w_p[s0:s1, None] * q_b_sc
                     rp = r_blk @ p_unscaled  # (n_b, r_b_sc)
-                    for a in range(dim):
-                        dip_b[a] = (rp.T * (wb * nb[:, a])[None, :]) @ interp_b
+                    mono_src_b = (rp.T * wb[None, :]) @ interp_b
+                elif config.use_weight_scaling:
+                    mono_src_b = mono_b.astype(dt, copy=False)
                 else:
-                    for a in range(dim):
-                        q_wa = (
-                            q_b_sc.T * (swb * nb[:, a])[None, :]
-                            if config.use_weight_scaling
-                            else q_b_sc.T * (wb * nb[:, a])[None, :]
-                        )
-                        dip_b[a] = q_wa @ interp_b
-            leaf_dip_list.append(dip_b)
+                    mono_src_b = ((q_b_sc.T * wb[None, :]) @ interp_b).astype(
+                        dt, copy=False
+                    )
+                leaf_mono_src_list.append(mono_src_b)
+
+                dip_b = np.zeros((dim, r_b_sc, s_b), dtype=dt)
+                if nrms_p is not None:
+                    nb = nrms_p[s0:s1]
+                    if r_rcip_leaf_blocks is not None:
+                        r_blk = r_rcip_leaf_blocks[b]
+                        p_unscaled = inv_sqrt_w_p[s0:s1, None] * q_b_sc
+                        rp = r_blk @ p_unscaled  # (n_b, r_b_sc)
+                        for a in range(dim):
+                            dip_b[a] = (
+                                rp.T * (wb * nb[:, a])[None, :]
+                            ) @ interp_b
+                    else:
+                        for a in range(dim):
+                            q_wa = (
+                                q_b_sc.T * (swb * nb[:, a])[None, :]
+                                if config.use_weight_scaling
+                                else q_b_sc.T * (wb * nb[:, a])[None, :]
+                            )
+                            dip_b[a] = q_wa @ interp_b
+                leaf_dip_list.append(dip_b)
 
         all_level_sheets.append(cur_sheets)
         n_split_per_level.append(n_leaf_split)
@@ -6768,7 +11006,9 @@ class OctreeBIEMultigrid:
         # Pack level-0 padded skeleton & moment arrays
         r_pad_list: list[int] = [max(1, int(np.max(leaf_ranks)))]
         r_sc_pad_list: list[int] = [max(1, int(np.max(leaf_sc_ranks)))]
-        s_pad_list: list[int] = [max(1, int(np.max(leaf_skel_counts)))]
+        s_pad_list: list[int] = [
+            max(1, int(np.max(leaf_skel_counts))) if leaf_skel_counts.size > 0 else 1
+        ]
         ranks_list: list[np.ndarray] = [leaf_ranks]
         sc_ranks_list: list[np.ndarray] = [leaf_sc_ranks]
         skel_counts_list: list[np.ndarray] = [leaf_skel_counts]
@@ -6785,34 +11025,35 @@ class OctreeBIEMultigrid:
         )
         vec_mono_levels: list[np.ndarray] | None = None
         vec_mono_src_levels: list[np.ndarray] | None = None
-        if is_vec and use_energy_ortho:
-            vm_0 = np.zeros(
-                (n_leaves, n_comp, r_pad_list[0], s_pad_list[0]),
-                dtype=np.float64,
-            )
-            vms_0 = np.zeros(
-                (n_leaves, n_comp, r_pad_list[0], s_pad_list[0]),
-                dtype=np.float64,
-            )
+        if leaf_hypersingular_curl_builder is None:
+            if is_vec and use_energy_ortho:
+                vm_0 = np.zeros(
+                    (n_leaves, n_comp, r_pad_list[0], s_pad_list[0]),
+                    dtype=np.float64,
+                )
+                vms_0 = np.zeros(
+                    (n_leaves, n_comp, r_pad_list[0], s_pad_list[0]),
+                    dtype=np.float64,
+                )
+                for b in range(n_leaves):
+                    rb_sc = int(leaf_sc_ranks[b])
+                    sb = int(leaf_skel_counts[b])
+                    for ci in range(n_comp):
+                        vm_0[b, ci, ci : n_comp * rb_sc : n_comp, :sb] = (
+                            leaf_mono_list[b]
+                        )
+                        vms_0[b, ci, ci : n_comp * rb_sc : n_comp, :sb] = (
+                            leaf_mono_src_list[b]
+                        )
+                vec_mono_levels = [vm_0]
+                vec_mono_src_levels = [vms_0]
             for b in range(n_leaves):
                 rb_sc = int(leaf_sc_ranks[b])
                 sb = int(leaf_skel_counts[b])
-                for ci in range(n_comp):
-                    vm_0[b, ci, ci : n_comp * rb_sc : n_comp, :sb] = (
-                        leaf_mono_list[b]
-                    )
-                    vms_0[b, ci, ci : n_comp * rb_sc : n_comp, :sb] = (
-                        leaf_mono_src_list[b]
-                    )
-            vec_mono_levels = [vm_0]
-            vec_mono_src_levels = [vms_0]
-        for b in range(n_leaves):
-            rb_sc = int(leaf_sc_ranks[b])
-            sb = int(leaf_skel_counts[b])
-            skel_coords_0[b, :sb, :] = leaf_skel_coords_list[b]
-            mono_0[b, :rb_sc, :sb] = leaf_mono_list[b]
-            mono_src_0[b, :rb_sc, :sb] = leaf_mono_src_list[b]
-            dip_0[b, :, :rb_sc, :sb] = leaf_dip_list[b]
+                skel_coords_0[b, :sb, :] = leaf_skel_coords_list[b]
+                mono_0[b, :rb_sc, :sb] = leaf_mono_list[b]
+                mono_src_0[b, :rb_sc, :sb] = leaf_mono_src_list[b]
+                dip_0[b, :, :rb_sc, :sb] = leaf_dip_list[b]
 
         skel_coords_levels: list[np.ndarray] = [skel_coords_0]
         mono_levels: list[np.ndarray] = [mono_0]
@@ -6927,6 +11168,34 @@ class OctreeBIEMultigrid:
             prev_curl = None if curl_levels is None else curl_levels[lev - 1]
             prev_r1 = None if r1_levels is None else r1_levels[lev - 1]
 
+            # Pre-batch all parent skeleton IDs at level lev via C99+OpenMP
+            p_all_c_pts_l: list[np.ndarray] = []
+            for p_s in range(n_p):
+                kids_s = c_ids[int(c_ptr[p_s]) : int(c_ptr[p_s + 1])]
+                k_pts_s = [
+                    prev_sc[int(c_i), : int(prev_skc[c_i]), :]
+                    for c_i in kids_s
+                    if int(prev_skc[c_i]) > 0
+                ]
+                p_all_c_pts_l.append(
+                    np.vstack(k_pts_s)
+                    if k_pts_s
+                    else np.zeros((0, dim), dtype=np.float64)
+                )
+            p_sk_idx_batch, p_j_all_batch, p_max_e_lev = (
+                _batched_bounded_skeleton_id(
+                    p_all_c_pts_l,
+                    s_idx,
+                    s_deg,
+                    tol=skel_tol_eff,
+                    max_entry=2.0,
+                    max_rank=n_skel_poly,
+                    use_compiled_c=config.use_compiled_c,
+                    n_threads=config.n_threads,
+                )
+            )
+            max_skel_interp_entry = max(max_skel_interp_entry, p_max_e_lev)
+
             n_p_split = 0
             p_max_k = 0
             p_k_counts: dict[int, int] = {}
@@ -7005,6 +11274,7 @@ class OctreeBIEMultigrid:
                     ] = child_sheet_entries,
                 ) -> _LocalSheetMeta:
                     elem_u: set[int] = set()
+                    bnd_cand: set[int] = set()
                     node_parts: list[np.ndarray] = []
                     sp_max = 0.0
                     cap_min = math.inf
@@ -7017,10 +11287,28 @@ class OctreeBIEMultigrid:
                         sh_m = entries[int(ei_m)][5]
                         if sh_m.elem_ids:
                             elem_u.update(sh_m.elem_ids)
+                        if sh_m.boundary_elem_ids:
+                            bnd_cand.update(sh_m.boundary_elem_ids)
+                        elif sh_m.elem_ids:
+                            bnd_cand.update(sh_m.elem_ids)
                         if sh_m.node_idx is not None:
                             node_parts.append(sh_m.node_idx)
                         sp_max = max(sp_max, sh_m.spacing)
                         cap_min = min(cap_min, sh_m.dn_cap)
+                    elem_f = frozenset(elem_u)
+                    if entity_neighbors is not None and bnd_cand:
+                        bnd_keep: list[int] = []
+                        for e_id in bnd_cand:
+                            if e_id in straddling_entities:
+                                bnd_keep.append(e_id)
+                                continue
+                            for nb in entity_neighbors[e_id]:
+                                if nb not in elem_f:
+                                    bnd_keep.append(e_id)
+                                    break
+                        bnd_f = frozenset(bnd_keep)
+                    else:
+                        bnd_f = frozenset(bnd_cand)
                     merged_nodes = (
                         np.concatenate(node_parts) if node_parts else None
                     )
@@ -7030,7 +11318,8 @@ class OctreeBIEMultigrid:
                         m_poly=m_poly_m,
                         mean_nrm=mean_n_m,
                         w_sum=w_m,
-                        elem_ids=frozenset(elem_u),
+                        elem_ids=elem_f,
+                        boundary_elem_ids=bnd_f,
                         comp_id=cid_m,
                         node_idx=merged_nodes,
                         spacing=sp_max,
@@ -7193,33 +11482,14 @@ class OctreeBIEMultigrid:
                 p_ranks[p] = rp
                 p_q_blocks.append((kids, q_p_sc))
 
-                # Select parent skeletons from union of children's skeletons
-                # using isotropic tight-bbox scaling and bounded Strong-RRQR ID
-                kid_pts = [
-                    prev_sc[int(c), : int(prev_skc[c]), :]
-                    for c in kids
-                    if int(prev_skc[c]) > 0
-                ]
-                if kid_pts:
-                    all_c_pts = np.vstack(kid_pts)
-                    xi_p = _scale_points_isotropically(all_c_pts)
-                    v_ps = _eval_legendre_poly_basis(xi_p, s_idx, s_deg)
-                    sk_idx, j_all = _bounded_skeleton_id(
-                        v_ps,
-                        tol=skel_tol_eff,
-                        max_entry=2.0,
-                        max_rank=n_skel_poly,
-                    )
-                    if j_all.size > 0:
-                        max_skel_interp_entry = max(
-                            max_skel_interp_entry,
-                            float(np.max(np.abs(j_all))),
-                        )
-                    sp = int(sk_idx.size)
+                # Retrieve batched parent skeleton ID for box p
+                all_c_pts = p_all_c_pts_l[p]
+                sk_idx = p_sk_idx_batch[p]
+                j_all = p_j_all_batch[p]
+                sp = int(sk_idx.size)
+                if sp > 0:
                     p_skel_coords_l.append(all_c_pts[sk_idx])
                 else:
-                    j_all = np.zeros((0, 0), dtype=np.float64)
-                    sp = 0
                     p_skel_coords_l.append(np.zeros((0, dim), dtype=np.float64))
                 p_skel_counts[p] = sp
 
@@ -7588,7 +11858,12 @@ class OctreeBIEMultigrid:
         )
         if sym_enforce:
             list1_blocks_0 = _symmetrize_box_pair_blocks(
-                tree.levels[0].list1_tgt, tree.levels[0].list1_src, list1_blocks_0
+                tree.levels[0].list1_tgt,
+                tree.levels[0].list1_src,
+                list1_blocks_0,
+                in_place=True,
+                use_compiled_c=config.use_compiled_c,
+                n_threads=config.n_threads,
             )
             leaf_d0_blocks = [0.5 * (blk + blk.T) for blk in leaf_d0_blocks]
             if leaf_l1_fine is not None:
@@ -7679,7 +11954,12 @@ class OctreeBIEMultigrid:
                     list1_blocks_0[kp_d, :rt_d, :rs_d] = blk_e
             if sym_enforce:
                 list1_blocks_0 = _symmetrize_box_pair_blocks(
-                    lev0_t_e.list1_tgt, lev0_t_e.list1_src, list1_blocks_0
+                    lev0_t_e.list1_tgt,
+                    lev0_t_e.list1_src,
+                    list1_blocks_0,
+                    in_place=True,
+                    use_compiled_c=config.use_compiled_c,
+                    n_threads=config.n_threads,
                 )
             if n_eff_levels > 1 and transfer_levels[1] is not None:
                 t1 = transfer_levels[1].copy()
@@ -7742,6 +12022,18 @@ class OctreeBIEMultigrid:
                     )
                 }
                 p_l1 = np.zeros((t_lev.n_list1_pairs, r_p, r_p), dtype=dt)
+                lib_c_up = (
+                    _get_mg_compiled_lib()
+                    if (config.use_compiled_c and not is_complex)
+                    else None
+                )
+                n_p_boxes = int(t_lev.n_boxes)
+                p_pair_keys = (
+                    t_lev.list1_tgt.astype(np.int64) * n_p_boxes
+                    + t_lev.list1_src.astype(np.int64)
+                )
+                p_pair_ord = np.argsort(p_pair_keys)
+                p_pair_sorted = p_pair_keys[p_pair_ord]
 
                 for c_tgts, c_srcs, c_blks in (
                     (c_lev.list1_tgt, c_lev.list1_src, list1_blocks_levels[lev - 1]),
@@ -7751,16 +12043,50 @@ class OctreeBIEMultigrid:
                         continue
                     pt = p_of[c_tgts]
                     ps = p_of[c_srcs]
-                    proj = np.matmul(
-                        np.matmul(t_mat[c_tgts], c_blks),
-                        np.swapaxes(t_mat[c_srcs], -1, -2),
-                    )
-                    for k_p in range(c_tgts.size):
-                        pidx = pair_to_idx[(int(pt[k_p]), int(ps[k_p]))]
-                        p_l1[pidx] += proj[k_p]
+                    c_pkeys = pt.astype(np.int64) * n_p_boxes + ps.astype(np.int64)
+                    pidx_arr = p_pair_ord[np.searchsorted(p_pair_sorted, c_pkeys)]
+                    if lib_c_up is not None:
+                        ord_g = np.argsort(pidx_arr, kind="mergesort")
+                        pidx_s = pidx_arr[ord_g]
+                        counts_g = np.bincount(
+                            pidx_s, minlength=int(t_lev.n_list1_pairs)
+                        )
+                        g_ptr = np.zeros(
+                            int(t_lev.n_list1_pairs) + 1, dtype=np.int64
+                        )
+                        np.cumsum(counts_g, out=g_ptr[1:])
+                        ct_g = np.ascontiguousarray(c_tgts[ord_g], dtype=np.int64)
+                        cs_g = np.ascontiguousarray(c_srcs[ord_g], dtype=np.int64)
+                        bk_g = np.ascontiguousarray(ord_g, dtype=np.int64)
+                        t_mat_c = np.ascontiguousarray(t_mat, dtype=np.float64)
+                        c_blks_c = np.ascontiguousarray(c_blks, dtype=np.float64)
+                        lib_c_up.mg_galerkin_upward_l1_f64(
+                            int(t_lev.n_list1_pairs),
+                            int(r_p),
+                            int(r_pad_list[lev - 1]),
+                            _mg_as_i64_ptr(g_ptr),
+                            _mg_as_i64_ptr(ct_g),
+                            _mg_as_i64_ptr(cs_g),
+                            _mg_as_i64_ptr(bk_g),
+                            _mg_as_f64_ptr(t_mat_c),
+                            _mg_as_f64_ptr(c_blks_c),
+                            _mg_as_f64_ptr(p_l1),
+                            int(config.n_threads),
+                        )
+                    else:
+                        proj = np.matmul(
+                            np.matmul(t_mat[c_tgts], c_blks),
+                            np.swapaxes(t_mat[c_srcs], -1, -2),
+                        )
+                        np.add.at(p_l1, pidx_arr, proj)
                 if sym_enforce:
                     p_l1 = _symmetrize_box_pair_blocks(
-                        t_lev.list1_tgt, t_lev.list1_src, p_l1
+                        t_lev.list1_tgt,
+                        t_lev.list1_src,
+                        p_l1,
+                        in_place=True,
+                        use_compiled_c=config.use_compiled_c,
+                        n_threads=config.n_threads,
                     )
                 if use_energy_ortho:
                     # Energy-orthonormalize parent box bases at level lev via
@@ -7858,7 +12184,12 @@ class OctreeBIEMultigrid:
                             p_l1[kp_e, :rt_e, :rs_e] = blk_pe
                     if sym_enforce:
                         p_l1 = _symmetrize_box_pair_blocks(
-                            t_lev.list1_tgt, t_lev.list1_src, p_l1
+                            t_lev.list1_tgt,
+                            t_lev.list1_src,
+                            p_l1,
+                            in_place=True,
+                            use_compiled_c=config.use_compiled_c,
+                            n_threads=config.n_threads,
                         )
                     t_nxt_raw = (
                         transfer_levels[lev + 1]
@@ -7920,7 +12251,12 @@ class OctreeBIEMultigrid:
                     l2_blks[k_p, :rt, :rs] = qt.T @ sub @ qs
                 if sym_enforce:
                     l2_blks = _symmetrize_box_pair_blocks(
-                        t_lev.list2_tgt, t_lev.list2_src, l2_blks
+                        t_lev.list2_tgt,
+                        t_lev.list2_src,
+                        l2_blks,
+                        in_place=True,
+                        use_compiled_c=config.use_compiled_c,
+                        n_threads=config.n_threads,
                     )
                 list2_blocks_levels.append(l2_blks)
             elif is_vec:
@@ -7948,10 +12284,17 @@ class OctreeBIEMultigrid:
                         None if r1_levels is None else r1_levels[lev]
                     ),
                     rank1_alpha=rank1_stab_alpha,
+                    use_compiled_c=config.use_compiled_c,
+                    n_threads=config.n_threads,
                 )
                 if sym_enforce:
                     l2_blks = _symmetrize_box_pair_blocks(
-                        t_lev.list2_tgt, t_lev.list2_src, l2_blks
+                        t_lev.list2_tgt,
+                        t_lev.list2_src,
+                        l2_blks,
+                        in_place=True,
+                        use_compiled_c=config.use_compiled_c,
+                        n_threads=config.n_threads,
                     )
                 list2_blocks_levels.append(l2_blks)
             else:
@@ -7973,10 +12316,17 @@ class OctreeBIEMultigrid:
                         None if r1_levels is None else r1_levels[lev]
                     ),
                     rank1_alpha=rank1_stab_alpha,
+                    use_compiled_c=config.use_compiled_c,
+                    n_threads=config.n_threads,
                 )
                 if sym_enforce:
                     l2_blks = _symmetrize_box_pair_blocks(
-                        t_lev.list2_tgt, t_lev.list2_src, l2_blks
+                        t_lev.list2_tgt,
+                        t_lev.list2_src,
+                        l2_blks,
+                        in_place=True,
+                        use_compiled_c=config.use_compiled_c,
+                        n_threads=config.n_threads,
                     )
                 list2_blocks_levels.append(l2_blks)
 
@@ -8246,15 +12596,11 @@ class OctreeBIEMultigrid:
             leaf_coupled_mask = np.zeros(n_leaves, dtype=bool)
             ov_counts_f = np.zeros(n_fine_dofs_tot, dtype=np.float64)
             cap_f = int(config.leaf_schwarz_max_dofs) * n_comp
+            chosen_per_b: list[list[int] | None] = [None] * n_leaves
             for b in range(n_leaves):
                 ds0, ds1 = int(dof_leaf_starts[b]), int(dof_leaf_ends[b])
                 sn = strong_neigh_f[b]
                 if not sn:
-                    # Smooth box: ZERO patch assembly, reuse single-box A_{BB}^{-1}!
-                    leaf_schwarz_patches.append(np.empty(0, dtype=np.int64))
-                    leaf_schwarz_invs.append(np.empty((0, 0), dtype=dt))
-                    if schwarz_mode == "as":
-                        ov_counts_f[ds0:ds1] += 1.0
                     continue
                 leaf_coupled_mask[b] = True
                 sn.sort(key=lambda item: (-item[0], item[1]))
@@ -8265,6 +12611,99 @@ class OctreeBIEMultigrid:
                     if cur_sz + nsz <= cap_f or len(chosen) == 1:
                         chosen.append(nb)
                         cur_sz += nsz
+                chosen_per_b[b] = chosen
+
+            # Batch-evaluate missing off-List-1 3D vector leaf pairs in C99
+            if (
+                is_vec
+                and config.use_compiled_c
+                and not is_complex
+                and a_tilde_perm is None
+                and leaf_far_pair_eval is None
+                and nrms_p is not None
+            ):
+                missing_pairs_set: set[tuple[int, int]] = set()
+                for chosen in chosen_per_b:
+                    if chosen is None:
+                        continue
+                    for bt_n in chosen:
+                        for bs_n in chosen:
+                            if bt_n != bs_n and (bt_n, bs_n) not in leaf_l1_fine:
+                                missing_pairs_set.add((bt_n, bs_n))
+                lib_c_vp = _get_mg_compiled_lib() if missing_pairs_set else None
+                if lib_c_vp is not None and missing_pairs_set:
+                    mp_list = sorted(missing_pairs_set)
+                    n_mp = len(mp_list)
+                    mp_t = np.array([p[0] for p in mp_list], dtype=np.int64)
+                    mp_s = np.array([p[1] for p in mp_list], dtype=np.int64)
+                    lf_ns3 = 3 * (tree.leaf_ends - tree.leaf_starts)
+                    mp_sz = lf_ns3[mp_t] * lf_ns3[mp_s]
+                    mp_offs = np.zeros(n_mp, dtype=np.int64)
+                    if n_mp > 1:
+                        np.cumsum(mp_sz[:-1], out=mp_offs[1:])
+                    mp_flat = np.empty(max(1, int(np.sum(mp_sz))), dtype=np.float64)
+                    pts_p_c = np.ascontiguousarray(pts_p, dtype=np.float64)
+                    nrms_p_c = np.ascontiguousarray(nrms_p, dtype=np.float64)
+                    wts_p_c = np.ascontiguousarray(wts_p, dtype=np.float64)
+                    sw_p_c = np.ascontiguousarray(sqrt_w_p, dtype=np.float64)
+                    isw_p_c = np.ascontiguousarray(inv_sqrt_w_p, dtype=np.float64)
+                    r1_p_c = (
+                        np.ascontiguousarray(r1_vecs_p, dtype=np.float64)
+                        if (r1_vecs_p is not None and abs(rank1_stab_alpha) > 0.0)
+                        else None
+                    )
+                    vec_fam = 0 if spec.family == "stokes" else 1
+                    mu_v = (
+                        float(spec.viscosity)
+                        if spec.family == "stokes"
+                        else float(spec.shear_modulus)
+                    )
+                    lib_c_vp.mg_eval_vec_leaf_pairs_f64(
+                        int(vec_fam),
+                        float(mu_v),
+                        float(spec.poisson_ratio),
+                        float(complex(beta).real),
+                        float(complex(gamma).real),
+                        1 if config.use_weight_scaling else 0,
+                        int(r1_n_comp) if r1_p_c is not None else 0,
+                        float(rank1_stab_alpha),
+                        int(n_mp),
+                        _mg_as_i64_ptr(mp_t),
+                        _mg_as_i64_ptr(mp_s),
+                        _mg_as_i64_ptr(tree.leaf_starts),
+                        _mg_as_i64_ptr(tree.leaf_ends),
+                        _mg_as_f64_ptr(pts_p_c),
+                        _mg_as_f64_ptr(nrms_p_c),
+                        _mg_as_f64_ptr(wts_p_c),
+                        _mg_as_f64_ptr(sw_p_c),
+                        _mg_as_f64_ptr(isw_p_c),
+                        _mg_as_f64_ptr(r1_p_c),
+                        int(n_fine_dofs_tot),
+                        _mg_as_i64_ptr(mp_offs),
+                        _mg_as_f64_ptr(mp_flat),
+                        int(config.n_threads),
+                    )
+                    for idx_mp, (bt_n, bs_n) in enumerate(mp_list):
+                        o0 = int(mp_offs[idx_mp])
+                        nt3 = int(lf_ns3[bt_n])
+                        ns3 = int(lf_ns3[bs_n])
+                        leaf_l1_fine[(bt_n, bs_n)] = mp_flat[
+                            o0 : o0 + nt3 * ns3
+                        ].reshape(nt3, ns3)
+
+            ras_b_ids: list[int] = []
+            ras_mats: list[np.ndarray] = []
+            ras_owns: list[tuple[int, int]] = []
+            for b in range(n_leaves):
+                ds0, ds1 = int(dof_leaf_starts[b]), int(dof_leaf_ends[b])
+                chosen = chosen_per_b[b]
+                if chosen is None:
+                    # Smooth box: ZERO patch assembly, reuse single-box A_{BB}^{-1}!
+                    leaf_schwarz_patches.append(np.empty(0, dtype=np.int64))
+                    leaf_schwarz_invs.append(np.empty((0, 0), dtype=dt))
+                    if schwarz_mode == "as":
+                        ov_counts_f[ds0:ds1] += 1.0
+                    continue
                 p_idx, a_patch, own_slice = _assemble_leaf_patch_matrix(
                     chosen, b
                 )
@@ -8278,9 +12717,19 @@ class OctreeBIEMultigrid:
                     leaf_schwarz_invs.append(inv_p)
                     ov_counts_f[p_idx] += 1.0
                 else:
-                    leaf_schwarz_invs.append(
-                        _safe_ras_own_rows(a_patch, own_slice[0], own_slice[1])
-                    )
+                    leaf_schwarz_invs.append(np.empty((0, 0), dtype=dt))
+                    ras_b_ids.append(b)
+                    ras_mats.append(a_patch)
+                    ras_owns.append(own_slice)
+            if ras_mats:
+                ras_sols = _batch_ras_own_rows(
+                    ras_mats,
+                    ras_owns,
+                    use_compiled_c=config.use_compiled_c,
+                    n_threads=config.n_threads,
+                )
+                for b_id, sol_r in zip(ras_b_ids, ras_sols, strict=True):
+                    leaf_schwarz_invs[b_id] = sol_r
             if schwarz_mode == "as":
                 leaf_schwarz_ov_scale = 1.0 / np.sqrt(np.maximum(ov_counts_f, 1.0))
             leaf_coupled_frac = (
@@ -8420,24 +12869,61 @@ class OctreeBIEMultigrid:
 
                 strong_c: list[list[int]] = [[] for _ in range(n_b)]
                 if want_strong_l1:
-                    diag_nrm_c = np.array(
-                        [
-                            _compute_block_norm(
-                                d_blks[b_i, : int(ranks[b_i]), : int(ranks[b_i])],
-                                strong_norm,
-                            )
-                            for b_i in range(n_b)
-                        ],
-                        dtype=np.float64,
+                    n_l1_c = int(t_lev.n_list1_pairs)
+                    c_pair_norms = np.zeros(n_l1_c, dtype=np.float64)
+                    lib_c_cn = (
+                        _get_mg_compiled_lib()
+                        if (config.use_compiled_c and not is_complex)
+                        else None
                     )
-                    c_nrm_map: dict[tuple[int, int], float] = {}
-                    for k_p in range(t_lev.n_list1_pairs):
-                        bt_c = int(t_lev.list1_tgt[k_p])
-                        bs_c = int(t_lev.list1_src[k_p])
-                        if bt_c != bs_c:
-                            c_nrm_map[(bt_c, bs_c)] = _compute_block_norm(
+                    if lib_c_cn is not None and n_l1_c > 0:
+                        cn_rows = np.empty(n_l1_c, dtype=np.int64)
+                        cn_cols = np.empty(n_l1_c, dtype=np.int64)
+                        cn_offs = np.zeros(n_l1_c, dtype=np.int64)
+                        cn_parts: list[np.ndarray] = []
+                        cn_cur = 0
+                        for k_p in range(n_l1_c):
+                            bt_c = int(t_lev.list1_tgt[k_p])
+                            bs_c = int(t_lev.list1_src[k_p])
+                            blk_c = np.ascontiguousarray(
+                                l1_map[(bt_c, bs_c)], dtype=np.float64
+                            )
+                            cn_rows[k_p] = blk_c.shape[0]
+                            cn_cols[k_p] = blk_c.shape[1]
+                            cn_offs[k_p] = cn_cur
+                            cn_parts.append(blk_c.ravel())
+                            cn_cur += int(blk_c.size)
+                        cn_data = (
+                            np.concatenate(cn_parts)
+                            if cn_parts
+                            else np.zeros(1, dtype=np.float64)
+                        )
+                        lib_c_cn.mg_compute_block_norms_f64(
+                            int(n_l1_c),
+                            _mg_as_i64_ptr(cn_rows),
+                            _mg_as_i64_ptr(cn_cols),
+                            _mg_as_i64_ptr(cn_offs),
+                            _mg_as_f64_ptr(cn_data),
+                            0 if strong_norm == "frobenius" else 1,
+                            _mg_as_f64_ptr(c_pair_norms),
+                            int(config.n_threads),
+                        )
+                    else:
+                        for k_p in range(n_l1_c):
+                            bt_c = int(t_lev.list1_tgt[k_p])
+                            bs_c = int(t_lev.list1_src[k_p])
+                            c_pair_norms[k_p] = _compute_block_norm(
                                 l1_map[(bt_c, bs_c)], strong_norm
                             )
+                    diag_nrm_c = np.zeros(n_b, dtype=np.float64)
+                    c_nrm_map: dict[tuple[int, int], float] = {}
+                    for k_p in range(n_l1_c):
+                        bt_c = int(t_lev.list1_tgt[k_p])
+                        bs_c = int(t_lev.list1_src[k_p])
+                        if bt_c == bs_c:
+                            diag_nrm_c[bt_c] = float(c_pair_norms[k_p])
+                        else:
+                            c_nrm_map[(bt_c, bs_c)] = float(c_pair_norms[k_p])
                     for (bt_c, bs_c), nrm_off in c_nrm_map.items():
                         r_fwd = nrm_off / max(diag_nrm_c[bt_c], 1e-30)
                         r_rev = c_nrm_map.get((bs_c, bt_c), 0.0) / max(
@@ -8448,6 +12934,9 @@ class OctreeBIEMultigrid:
                     c_coupled_mask = np.zeros(n_b, dtype=bool)
 
                 ov_c = np.zeros((n_b, r_p), dtype=np.float64)
+                c_ras_b_ids: list[int] = []
+                c_ras_mats: list[np.ndarray] = []
+                c_ras_owns: list[tuple[int, int]] = []
                 for b in range(n_b):
                     if want_strong_l1:
                         assert c_coupled_mask is not None
@@ -8576,9 +13065,19 @@ class OctreeBIEMultigrid:
                         c_sw_invs.append(inv_p)
                         ov_c[b_arr, m_arr] += 1.0
                     else:
-                        c_sw_invs.append(
-                            _safe_ras_own_rows(a_p, own_sl[0], own_sl[1])
-                        )
+                        c_sw_invs.append(np.empty((0, 0), dtype=dt))
+                        c_ras_b_ids.append(b)
+                        c_ras_mats.append(a_p)
+                        c_ras_owns.append(own_sl)
+                if c_ras_mats:
+                    c_ras_sols = _batch_ras_own_rows(
+                        c_ras_mats,
+                        c_ras_owns,
+                        use_compiled_c=config.use_compiled_c,
+                        n_threads=config.n_threads,
+                    )
+                    for b_id, sol_r in zip(c_ras_b_ids, c_ras_sols, strict=True):
+                        c_sw_invs[b_id] = sol_r
                 if schwarz_mode == "as":
                     c_sw_ov = 1.0 / np.sqrt(np.maximum(ov_c, 1.0))
                 if want_strong_l1 and c_coupled_mask is not None:
@@ -8690,45 +13189,99 @@ class OctreeBIEMultigrid:
                 )
 
                 # Group sheet-tagged vertices sharing each geometric corner v
-                # for the coupled per-vertex k_v x k_v SPD sheet-block smoother
+                # via vectorized integer-key sorting and direct CSR extraction
                 vc_l = hat_vert_coords[lev]
                 n_v_l = int(vc_l.shape[0])
-                geom_groups: dict[tuple[int, ...], list[int]] = {}
-                for vi_g in range(n_v_l):
-                    if dim == 2:
-                        gk: tuple[int, ...] = (
-                            int(vc_l[vi_g, 0]),
-                            int(vc_l[vi_g, 1]),
-                        )
-                    else:
-                        gk = (
-                            int(vc_l[vi_g, 0]),
-                            int(vc_l[vi_g, 1]),
-                            int(vc_l[vi_g, 2]),
-                        )
-                    geom_groups.setdefault(gk, []).append(vi_g)
-                unsplit_l: list[int] = []
                 vs_groups: list[np.ndarray] = []
                 vs_invs: list[np.ndarray] = []
                 max_kv = 1
-                for vids_g in geom_groups.values():
-                    kv = len(vids_g)
-                    if kv == 1:
-                        unsplit_l.append(vids_g[0])
+                nh_ip = np.ascontiguousarray(near_hat.indptr, dtype=np.int32)
+                nh_ix = np.ascontiguousarray(near_hat.indices, dtype=np.int32)
+                nh_dt = np.ascontiguousarray(near_hat.data, dtype=np.float64)
+                if n_v_l > 0:
+                    vc_min = np.min(vc_l, axis=0)
+                    vc_sh = vc_l - vc_min[None, :]
+                    base_g = int(np.max(vc_sh)) + 2
+                    if dim == 2:
+                        v_keys = vc_sh[:, 0] * base_g + vc_sh[:, 1]
                     else:
+                        v_keys = (
+                            vc_sh[:, 0] * base_g + vc_sh[:, 1]
+                        ) * base_g + vc_sh[:, 2]
+                    ord_v = np.argsort(v_keys, kind="mergesort")
+                    sk_v = v_keys[ord_v]
+                    splits = np.nonzero(np.diff(sk_v) != 0)[0] + 1
+                    starts_g = np.concatenate(([0], splits))
+                    ends_g = np.concatenate((splits, [n_v_l]))
+                    sizes_g = ends_g - starts_g
+                    singles = np.nonzero(sizes_g == 1)[0]
+                    if singles.size > 0:
+                        unsplit_arr = np.sort(
+                            ord_v[starts_g[singles]].astype(np.int64)
+                        )
+                    else:
+                        unsplit_arr = np.zeros(0, dtype=np.int64)
+                    multis = np.nonzero(sizes_g > 1)[0]
+                    for m_i in multis:
+                        grp_arr = np.sort(
+                            ord_v[int(starts_g[m_i]) : int(ends_g[m_i])].astype(
+                                np.int64
+                            )
+                        )
+                        kv = int(grp_arr.size)
                         max_kv = max(max_kv, kv)
-                        grp_arr = np.asarray(vids_g, dtype=np.int64)
-                        blk_v = near_hat[grp_arr, :][:, grp_arr].toarray()
+                        blk_v = np.zeros((kv, kv), dtype=np.float64)
+                        for ri_v in range(kv):
+                            row_id = int(grp_arr[ri_v])
+                            p0_v = int(nh_ip[row_id])
+                            p1_v = int(nh_ip[row_id + 1])
+                            row_cols = nh_ix[p0_v:p1_v]
+                            pos_v = np.searchsorted(row_cols, grp_arr)
+                            n_rc = p1_v - p0_v
+                            if n_rc > 0:
+                                ok_v = (pos_v < n_rc) & (
+                                    row_cols[np.minimum(pos_v, n_rc - 1)]
+                                    == grp_arr
+                                )
+                                blk_v[ri_v, ok_v] = nh_dt[p0_v + pos_v[ok_v]]
                         blk_v = 0.5 * (blk_v + blk_v.T)
                         inv_v = _safe_invert_spd_pinv_block(blk_v, rtol=1e-8)
                         vs_groups.append(grp_arr)
                         vs_invs.append(inv_v)
-                unsplit_arr = np.asarray(unsplit_l, dtype=np.int64)
+                else:
+                    unsplit_arr = np.zeros(0, dtype=np.int64)
                 unsplit_inv = (
-                    dg_inv_v[unsplit_arr]
+                    np.ascontiguousarray(dg_inv_v[unsplit_arr], dtype=np.float64)
                     if unsplit_arr.size > 0
                     else np.zeros(0, dtype=np.float64)
                 )
+                # Pack contiguous arrays for compiled C99 vertex_sheet_block smoother
+                vs_unsplit_i32 = np.ascontiguousarray(unsplit_arr, dtype=np.int32)
+                n_sp_v = len(vs_groups)
+                if n_sp_v > 0:
+                    sp_lens = np.array(
+                        [int(g.size) for g in vs_groups], dtype=np.int32
+                    )
+                    sp_grp_offs = np.zeros(n_sp_v + 1, dtype=np.int32)
+                    np.cumsum(sp_lens, out=sp_grp_offs[1:])
+                    sp_grp_vids = np.ascontiguousarray(
+                        np.concatenate(vs_groups), dtype=np.int32
+                    )
+                    sp_inv_offs = np.zeros(n_sp_v, dtype=np.int64)
+                    if n_sp_v > 1:
+                        np.cumsum(
+                            sp_lens[:-1].astype(np.int64) ** 2,
+                            out=sp_inv_offs[1:],
+                        )
+                    sp_inv_data = np.ascontiguousarray(
+                        np.concatenate([inv.ravel() for inv in vs_invs]),
+                        dtype=np.float64,
+                    )
+                else:
+                    sp_grp_offs = np.zeros(1, dtype=np.int32)
+                    sp_grp_vids = np.zeros(0, dtype=np.int32)
+                    sp_inv_offs = np.zeros(0, dtype=np.int64)
+                    sp_inv_data = np.zeros(0, dtype=np.float64)
 
                 hat_levels_out.append(
                     TrilinearHatLevel(
@@ -8745,22 +13298,21 @@ class OctreeBIEMultigrid:
                         near_csr=near_hat,
                         diag_vals=dg_v,
                         diag_inv=dg_inv_v,
-                        near_indptr=np.ascontiguousarray(
-                            near_hat.indptr, dtype=np.int32
-                        ),
-                        near_indices=np.ascontiguousarray(
-                            near_hat.indices, dtype=np.int32
-                        ),
-                        near_data=np.ascontiguousarray(
-                            near_hat.data, dtype=np.float64
-                        ),
+                        near_indptr=nh_ip,
+                        near_indices=nh_ix,
+                        near_data=nh_dt,
                         r_pad=r_p,
                         vertex_sheet_groups=tuple(vs_groups),
                         vertex_sheet_inv_blocks=tuple(vs_invs),
                         unsplit_vert_idx=unsplit_arr,
                         unsplit_diag_inv=unsplit_inv,
-                        n_split_verts=len(vs_groups),
+                        n_split_verts=n_sp_v,
                         max_sheets_per_vert=max_kv,
+                        vs_unsplit_idx_i32=vs_unsplit_i32,
+                        vs_split_grp_offsets=sp_grp_offs,
+                        vs_split_grp_vids=sp_grp_vids,
+                        vs_split_inv_offsets=sp_inv_offs,
+                        vs_split_inv_data=sp_inv_data,
                     )
                 )
 
@@ -9018,9 +13570,14 @@ class OctreeBIEMultigrid:
             and abs(complex(gamma)) > 0.0
         )
 
-        # Fallback fine sparse CSR from leaf_d0_blocks if hat + SymGS
+        # Fallback fine sparse CSR from leaf_d0_blocks only if hat + SGS/Jacobi
         fine_near_perm_csr: sps.csr_matrix | None = fine_near_csr
-        if use_hat and fine_near_perm_csr is None and leaf_d0_blocks:
+        if (
+            use_hat
+            and config.smoother in ("sym_gauss_seidel", "damped_jacobi")
+            and fine_near_perm_csr is None
+            and leaf_d0_blocks
+        ):
             blk_mats = [
                 sps.csr_matrix(blk)
                 for blk in leaf_d0_blocks
@@ -13433,26 +17990,322 @@ class TriangularHypersingularBIEOperator:
             "sym_gauss_seidel",
         )
 
-        # Cache per-leaf incident quadrature indices and sparse curl matrices
+        # Cache per-leaf incident quadrature indices & curl submatrices.
+        # Fast path: C99+OpenMP compact CSR extraction (zero dense n_aq x nb!)
+        lev0_t = tree.levels[0]
+        n_lf_t = int(lev0_t.n_boxes)
+        c0_ip = np.ascontiguousarray(c_csc[0].indptr, dtype=np.int32)
+        c0_ix = np.ascontiguousarray(c_csc[0].indices, dtype=np.int32)
+        c0_dt = np.ascontiguousarray(c_csc[0].data, dtype=np.float64)
+        c1_ip = np.ascontiguousarray(c_csc[1].indptr, dtype=np.int32)
+        c1_ix = np.ascontiguousarray(c_csc[1].indices, dtype=np.int32)
+        c1_dt = np.ascontiguousarray(c_csc[1].data, dtype=np.float64)
+        c2_ip = np.ascontiguousarray(c_csc[2].indptr, dtype=np.int32)
+        c2_ix = np.ascontiguousarray(c_csc[2].indices, dtype=np.int32)
+        c2_dt = np.ascontiguousarray(c_csc[2].data, dtype=np.float64)
+        lib_c_hyp = (
+            _get_mg_compiled_lib()
+            if (cfg.use_compiled_c and not need_fine_l1 and n_lf_t > 0)
+            else None
+        )
         leaf_q_idx: list[np.ndarray] = []
         leaf_c_sub: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        lev0_t = tree.levels[0]
-        for b in range(lev0_t.n_boxes):
-            s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
-            orig_b = tree.perm[s0:s1]
-            c0_b = c_csc[0][:, orig_b]
-            c1_b = c_csc[1][:, orig_b]
-            c2_b = c_csc[2][:, orig_b]
-            active_q = np.unique(
-                np.concatenate([c0_b.indices, c1_b.indices, c2_b.indices])
+        c_csr_pack: (
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+            ]
+            | None
+        ) = None
+        if lib_c_hyp is not None:
+            same_pat = int(
+                np.array_equal(c0_ip, c1_ip)
+                and np.array_equal(c0_ip, c2_ip)
+                and np.array_equal(c0_ix, c1_ix)
+                and np.array_equal(c0_ix, c2_ix)
             )
-            leaf_q_idx.append(active_q)
-            leaf_c_sub.append(
-                (
-                    c0_b[active_q, :].toarray(),
-                    c1_b[active_q, :].toarray(),
-                    c2_b[active_q, :].toarray(),
+            aq_counts = np.zeros(n_lf_t, dtype=np.int64)
+            nnz_counts = np.zeros(n_lf_t, dtype=np.int64)
+            dummy_i64 = np.zeros(1, dtype=np.int64)
+            dummy_i32 = np.zeros(1, dtype=np.int32)
+            dummy_f64 = np.zeros(1, dtype=np.float64)
+            lib_c_hyp.mg_extract_leaf_curl_csr_f64(
+                0,
+                same_pat,
+                n_lf_t,
+                _mg_as_i64_ptr(tree.leaf_starts),
+                _mg_as_i64_ptr(tree.leaf_ends),
+                _mg_as_i64_ptr(tree.perm),
+                _mg_as_i32_ptr(c0_ip),
+                _mg_as_i32_ptr(c0_ix),
+                _mg_as_f64_ptr(c0_dt),
+                _mg_as_i32_ptr(c1_ip),
+                _mg_as_i32_ptr(c1_ix),
+                _mg_as_f64_ptr(c1_dt),
+                _mg_as_i32_ptr(c2_ip),
+                _mg_as_i32_ptr(c2_ix),
+                _mg_as_f64_ptr(c2_dt),
+                _mg_as_i64_ptr(aq_counts),
+                _mg_as_i64_ptr(dummy_i64),
+                _mg_as_i64_ptr(nnz_counts),
+                _mg_as_i64_ptr(dummy_i64),
+                _mg_as_i64_ptr(dummy_i64),
+                _mg_as_i64_ptr(dummy_i64),
+                _mg_as_i32_ptr(dummy_i32),
+                _mg_as_f64_ptr(dummy_f64),
+                _mg_as_f64_ptr(dummy_f64),
+                _mg_as_f64_ptr(dummy_f64),
+                int(cfg.n_threads),
+            )
+            aq_ends_c = np.cumsum(aq_counts, dtype=np.int64)
+            aq_starts_c = aq_ends_c - aq_counts
+            nnz_ends_c = np.cumsum(nnz_counts, dtype=np.int64)
+            nnz_starts_c = nnz_ends_c - nnz_counts
+            tot_aq_c = int(aq_ends_c[-1])
+            tot_nnz_c = int(nnz_ends_c[-1])
+            aq_gidx_c = np.empty(max(1, tot_aq_c), dtype=np.int64)
+            c_rcnt_c = np.zeros(max(1, tot_aq_c), dtype=np.int64)
+            c_cidx_c = np.empty(max(1, tot_nnz_c), dtype=np.int32)
+            c_v0_c = np.empty(max(1, tot_nnz_c), dtype=np.float64)
+            c_v1_c = np.empty(max(1, tot_nnz_c), dtype=np.float64)
+            c_v2_c = np.empty(max(1, tot_nnz_c), dtype=np.float64)
+            if tot_nnz_c > 0:
+                lib_c_hyp.mg_extract_leaf_curl_csr_f64(
+                    1,
+                    same_pat,
+                    n_lf_t,
+                    _mg_as_i64_ptr(tree.leaf_starts),
+                    _mg_as_i64_ptr(tree.leaf_ends),
+                    _mg_as_i64_ptr(tree.perm),
+                    _mg_as_i32_ptr(c0_ip),
+                    _mg_as_i32_ptr(c0_ix),
+                    _mg_as_f64_ptr(c0_dt),
+                    _mg_as_i32_ptr(c1_ip),
+                    _mg_as_i32_ptr(c1_ix),
+                    _mg_as_f64_ptr(c1_dt),
+                    _mg_as_i32_ptr(c2_ip),
+                    _mg_as_i32_ptr(c2_ix),
+                    _mg_as_f64_ptr(c2_dt),
+                    _mg_as_i64_ptr(aq_starts_c),
+                    _mg_as_i64_ptr(aq_ends_c),
+                    _mg_as_i64_ptr(nnz_starts_c),
+                    _mg_as_i64_ptr(nnz_ends_c),
+                    _mg_as_i64_ptr(aq_gidx_c),
+                    _mg_as_i64_ptr(c_rcnt_c),
+                    _mg_as_i32_ptr(c_cidx_c),
+                    _mg_as_f64_ptr(c_v0_c),
+                    _mg_as_f64_ptr(c_v1_c),
+                    _mg_as_f64_ptr(c_v2_c),
+                    int(cfg.n_threads),
                 )
+            c_rptr_c = np.zeros(tot_aq_c + 1, dtype=np.int64)
+            if tot_aq_c > 0:
+                np.cumsum(c_rcnt_c[:tot_aq_c], out=c_rptr_c[1:])
+                aq_xyz_c = np.ascontiguousarray(
+                    q_nodes[aq_gidx_c[:tot_aq_c]], dtype=np.float64
+                )
+            else:
+                aq_xyz_c = np.zeros((1, 3), dtype=np.float64)
+            c_csr_pack = (
+                aq_starts_c,
+                aq_ends_c,
+                aq_xyz_c,
+                c_rptr_c,
+                c_cidx_c,
+                c_v0_c,
+                c_v1_c,
+                c_v2_c,
+            )
+            leaf_q_idx = [
+                aq_gidx_c[int(aq_starts_c[b]) : int(aq_ends_c[b])]
+                for b in range(n_lf_t)
+            ]
+        else:
+            for b in range(n_lf_t):
+                s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
+                nb = s1 - s0
+                orig_b = tree.perm[s0:s1]
+                rows0_l: list[np.ndarray] = []
+                vals0_l: list[np.ndarray] = []
+                cnt0 = np.empty(nb, dtype=np.int64)
+                rows1_l: list[np.ndarray] = []
+                vals1_l: list[np.ndarray] = []
+                cnt1 = np.empty(nb, dtype=np.int64)
+                rows2_l: list[np.ndarray] = []
+                vals2_l: list[np.ndarray] = []
+                cnt2 = np.empty(nb, dtype=np.int64)
+                for loc_j, g_col in enumerate(orig_b.tolist()):
+                    p0_0, p1_0 = int(c0_ip[g_col]), int(c0_ip[g_col + 1])
+                    cnt0[loc_j] = p1_0 - p0_0
+                    if p1_0 > p0_0:
+                        rows0_l.append(c0_ix[p0_0:p1_0])
+                        vals0_l.append(c0_dt[p0_0:p1_0])
+                    p0_1, p1_1 = int(c1_ip[g_col]), int(c1_ip[g_col + 1])
+                    cnt1[loc_j] = p1_1 - p0_1
+                    if p1_1 > p0_1:
+                        rows1_l.append(c1_ix[p0_1:p1_1])
+                        vals1_l.append(c1_dt[p0_1:p1_1])
+                    p0_2, p1_2 = int(c2_ip[g_col]), int(c2_ip[g_col + 1])
+                    cnt2[loc_j] = p1_2 - p0_2
+                    if p1_2 > p0_2:
+                        rows2_l.append(c2_ix[p0_2:p1_2])
+                        vals2_l.append(c2_dt[p0_2:p1_2])
+                r0_cat = (
+                    np.concatenate(rows0_l)
+                    if rows0_l
+                    else np.zeros(0, dtype=np.int64)
+                )
+                r1_cat = (
+                    np.concatenate(rows1_l)
+                    if rows1_l
+                    else np.zeros(0, dtype=np.int64)
+                )
+                r2_cat = (
+                    np.concatenate(rows2_l)
+                    if rows2_l
+                    else np.zeros(0, dtype=np.int64)
+                )
+                active_q = np.unique(np.concatenate([r0_cat, r1_cat, r2_cat]))
+                n_aq = int(active_q.size)
+                leaf_q_idx.append(active_q)
+                m0 = np.zeros((n_aq, nb), dtype=np.float64)
+                m1 = np.zeros((n_aq, nb), dtype=np.float64)
+                m2 = np.zeros((n_aq, nb), dtype=np.float64)
+                loc_rng = np.arange(nb, dtype=np.int64)
+                if r0_cat.size > 0:
+                    m0[
+                        np.searchsorted(active_q, r0_cat),
+                        np.repeat(loc_rng, cnt0),
+                    ] = np.concatenate(vals0_l)
+                if r1_cat.size > 0:
+                    m1[
+                        np.searchsorted(active_q, r1_cat),
+                        np.repeat(loc_rng, cnt1),
+                    ] = np.concatenate(vals1_l)
+                if r2_cat.size > 0:
+                    m2[
+                        np.searchsorted(active_q, r2_cat),
+                        np.repeat(loc_rng, cnt2),
+                    ] = np.concatenate(vals2_l)
+                leaf_c_sub.append((m0, m1, m2))
+
+        cproj_cache: dict[
+            str,
+            tuple[
+                tuple[int, ...],
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+            ],
+        ] = {}
+
+        def _compute_leaf_cproj_c(
+            q_list: list[np.ndarray],
+        ) -> tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ]:
+            assert lib_c_hyp is not None and c_csr_pack is not None
+            q_ids = tuple(id(q) for q in q_list)
+            cached = cproj_cache.get("cur")
+            if cached is not None and cached[0] == q_ids:
+                return (
+                    cached[1],
+                    cached[2],
+                    cached[3],
+                    cached[4],
+                    cached[5],
+                    cached[6],
+                    cached[7],
+                )
+            (
+                aq_st,
+                aq_en,
+                _aq_xyz,
+                c_rp,
+                c_ci,
+                c_v0,
+                c_v1,
+                c_v2,
+            ) = c_csr_pack
+            n_b = len(q_list)
+            l_ranks = np.array(
+                [int(q.shape[1]) for q in q_list], dtype=np.int64
+            )
+            q_sizes = np.array([int(q.size) for q in q_list], dtype=np.int64)
+            q_offs = np.zeros(n_b, dtype=np.int64)
+            if n_b > 1:
+                np.cumsum(q_sizes[:-1], out=q_offs[1:])
+            q_flat = (
+                np.concatenate(
+                    [
+                        np.ascontiguousarray(q, dtype=np.float64).ravel()
+                        for q in q_list
+                    ]
+                )
+                if n_b > 0
+                else np.zeros(1, dtype=np.float64)
+            )
+            aq_lens = aq_en - aq_st
+            cp_sizes = aq_lens * l_ranks
+            cp_offs = np.zeros(n_b, dtype=np.int64)
+            if n_b > 1:
+                np.cumsum(cp_sizes[:-1], out=cp_offs[1:])
+            tot_cp = max(1, int(np.sum(cp_sizes)))
+            cp0_flat = np.empty(tot_cp, dtype=np.float64)
+            cp1_flat = np.empty(tot_cp, dtype=np.float64)
+            cp2_flat = np.empty(tot_cp, dtype=np.float64)
+            lib_c_hyp.mg_leaf_curl_spmm_f64(
+                n_b,
+                _mg_as_i64_ptr(aq_st),
+                _mg_as_i64_ptr(aq_en),
+                _mg_as_i64_ptr(c_rp),
+                _mg_as_i32_ptr(c_ci),
+                _mg_as_f64_ptr(c_v0),
+                _mg_as_f64_ptr(c_v1),
+                _mg_as_f64_ptr(c_v2),
+                _mg_as_i64_ptr(l_ranks),
+                _mg_as_i64_ptr(q_offs),
+                _mg_as_f64_ptr(q_flat),
+                _mg_as_i64_ptr(cp_offs),
+                _mg_as_f64_ptr(cp0_flat),
+                _mg_as_f64_ptr(cp1_flat),
+                _mg_as_f64_ptr(cp2_flat),
+                int(cfg.n_threads),
+            )
+            cproj_cache["cur"] = (
+                q_ids,
+                l_ranks,
+                q_offs,
+                q_flat,
+                cp_offs,
+                cp0_flat,
+                cp1_flat,
+                cp2_flat,
+            )
+            return (
+                l_ranks,
+                q_offs,
+                q_flat,
+                cp_offs,
+                cp0_flat,
+                cp1_flat,
+                cp2_flat,
             )
 
         def _build_leaf_curl_moments(
@@ -13466,47 +18319,86 @@ class TriangularHypersingularBIEOperator:
             n_b = lv0.n_boxes
             r_pad = max(1, max((int(q.shape[1]) for q in q_list), default=1))
             n_skel_max = len(s_idx_in)
-            curl_skel_coords_l: list[np.ndarray] = []
-            curl_j_l: list[np.ndarray] = []
-            max_j_entry = 0.0
-            for b in range(n_b):
-                aq = leaf_q_idx[b]
-                if aq.size == 0:
-                    curl_skel_coords_l.append(
-                        np.zeros((0, 3), dtype=np.float64)
-                    )
-                    curl_j_l.append(np.zeros((0, 0), dtype=np.float64))
-                    continue
-                xq = q_nodes[aq]
-                xi_q = _scale_points_isotropically(xq)
-                v_q = _eval_legendre_poly_basis(xi_q, s_idx_in, s_deg_in)
-                sk_q, j_q = _bounded_skeleton_id(
-                    v_q,
-                    tol=skel_tol_in,
-                    max_entry=2.0,
-                    max_rank=n_skel_max,
+            if c_csr_pack is not None:
+                aq_st, aq_en, aq_xyz_all = (
+                    c_csr_pack[0],
+                    c_csr_pack[1],
+                    c_csr_pack[2],
                 )
-                if j_q.size > 0:
-                    max_j_entry = max(
-                        max_j_entry, float(np.max(np.abs(j_q)))
-                    )
-                curl_skel_coords_l.append(np.ascontiguousarray(xq[sk_q]))
-                curl_j_l.append(j_q)
+                xq_batch = [
+                    aq_xyz_all[int(aq_st[b]) : int(aq_en[b])]
+                    if int(aq_en[b]) > int(aq_st[b])
+                    else np.zeros((0, 3), dtype=np.float64)
+                    for b in range(n_b)
+                ]
+            else:
+                xq_batch = [
+                    q_nodes[leaf_q_idx[b]]
+                    if leaf_q_idx[b].size > 0
+                    else np.zeros((0, 3), dtype=np.float64)
+                    for b in range(n_b)
+                ]
+            sk_q_list, curl_j_l, max_j_entry = _batched_bounded_skeleton_id(
+                xq_batch,
+                s_idx_in,
+                s_deg_in,
+                tol=skel_tol_in,
+                max_entry=2.0,
+                max_rank=n_skel_max,
+                use_compiled_c=cfg.use_compiled_c,
+                n_threads=cfg.n_threads,
+            )
+            curl_skel_coords_l = [
+                np.ascontiguousarray(xq_batch[b][sk_q_list[b]])
+                if sk_q_list[b].size > 0
+                else np.zeros((0, 3), dtype=np.float64)
+                for b in range(n_b)
+            ]
             s_pad = max(
                 1,
                 max((int(sc.shape[0]) for sc in curl_skel_coords_l), default=1),
             )
             curl_0 = np.zeros((n_b, 3, r_pad, s_pad), dtype=np.float64)
-            for b in range(n_b):
-                j_q = curl_j_l[b]
-                sb = int(j_q.shape[1])
-                if sb == 0:
-                    continue
-                qb = q_list[b]
-                rb = int(qb.shape[1])
-                c0_s, c1_s, c2_s = leaf_c_sub[b]
-                for a, ca_s in enumerate((c0_s, c1_s, c2_s)):
-                    curl_0[b, a, :rb, :sb] = (ca_s @ qb).T @ j_q
+            if c_csr_pack is not None and lib_c_hyp is not None:
+                (
+                    l_ranks,
+                    _q_offs,
+                    _q_flat,
+                    cp_offs,
+                    cp0_f,
+                    cp1_f,
+                    cp2_f,
+                ) = _compute_leaf_cproj_c(q_list)
+                aq_st, aq_en = c_csr_pack[0], c_csr_pack[1]
+                for b in range(n_b):
+                    j_q = curl_j_l[b]
+                    sb = int(j_q.shape[1])
+                    rb = int(l_ranks[b])
+                    n_aq_b = int(aq_en[b] - aq_st[b])
+                    if sb == 0 or rb == 0 or n_aq_b == 0:
+                        continue
+                    o0 = int(cp_offs[b])
+                    o1 = o0 + n_aq_b * rb
+                    curl_0[b, 0, :rb, :sb] = (
+                        cp0_f[o0:o1].reshape(n_aq_b, rb).T @ j_q
+                    )
+                    curl_0[b, 1, :rb, :sb] = (
+                        cp1_f[o0:o1].reshape(n_aq_b, rb).T @ j_q
+                    )
+                    curl_0[b, 2, :rb, :sb] = (
+                        cp2_f[o0:o1].reshape(n_aq_b, rb).T @ j_q
+                    )
+            else:
+                for b in range(n_b):
+                    j_q = curl_j_l[b]
+                    sb = int(j_q.shape[1])
+                    if sb == 0:
+                        continue
+                    qb = q_list[b]
+                    rb = int(qb.shape[1])
+                    c0_s, c1_s, c2_s = leaf_c_sub[b]
+                    for a, ca_s in enumerate((c0_s, c1_s, c2_s)):
+                        curl_0[b, a, :rb, :sb] = (ca_s @ qb).T @ j_q
             return curl_0, curl_skel_coords_l, max_j_entry
 
         def _build_leaf_near(
@@ -13525,73 +18417,69 @@ class TriangularHypersingularBIEOperator:
             lv0 = tr.levels[0]
             n_leaves = lv0.n_boxes
             delta_perm = delta_csr[tr.perm][:, tr.perm].tocsr()
-            lib_c = (
-                _get_mg_compiled_lib()
-                if (cfg.use_compiled_c and not need_fine_l1)
-                else None
-            )
-            if lib_c is not None and n_leaves > 0:
-                # Compiled C99+OpenMP fast path using pre-projected C_a @ Q_b
-                aq_starts = np.zeros(n_leaves, dtype=np.int64)
-                aq_ends = np.zeros(n_leaves, dtype=np.int64)
-                l_ranks = np.zeros(n_leaves, dtype=np.int64)
-                cp_offs = np.zeros(n_leaves, dtype=np.int64)
-                xyz_parts: list[np.ndarray] = []
-                cp0_parts: list[np.ndarray] = []
-                cp1_parts: list[np.ndarray] = []
-                cp2_parts: list[np.ndarray] = []
-                q_pos = 0
-                c_pos = 0
-                for b in range(n_leaves):
-                    aq = leaf_q_idx[b]
-                    qb = np.ascontiguousarray(q_list[b], dtype=np.float64)
-                    rb = int(qb.shape[1])
-                    l_ranks[b] = rb
-                    aq_starts[b] = q_pos
-                    q_pos += int(aq.size)
-                    aq_ends[b] = q_pos
-                    cp_offs[b] = c_pos
-                    if aq.size > 0:
-                        xyz_parts.append(q_nodes[aq])
-                        c0_s, c1_s, c2_s = leaf_c_sub[b]
-                        p0 = np.ascontiguousarray(c0_s @ qb, dtype=np.float64)
-                        p1 = np.ascontiguousarray(c1_s @ qb, dtype=np.float64)
-                        p2 = np.ascontiguousarray(c2_s @ qb, dtype=np.float64)
-                        cp0_parts.append(p0.ravel())
-                        cp1_parts.append(p1.ravel())
-                        cp2_parts.append(p2.ravel())
-                        c_pos += int(p0.size)
-                aq_xyz = (
-                    np.ascontiguousarray(np.vstack(xyz_parts), dtype=np.float64)
-                    if xyz_parts
-                    else np.zeros((1, 3), dtype=np.float64)
+            delta_perm.sort_indices()
+            if lib_c_hyp is not None and c_csr_pack is not None and n_leaves > 0:
+                # Compiled C99+OpenMP fast path: zero dense leaf_c_sub,
+                # cached C_a @ Q_b, 2x pair symmetry, sparse CSR diag
+                (
+                    aq_starts,
+                    aq_ends,
+                    aq_xyz,
+                    c_row_ptr,
+                    c_col_idx,
+                    c_v0_f,
+                    c_v1_f,
+                    c_v2_f,
+                ) = c_csr_pack
+                (
+                    l_ranks,
+                    q_offs,
+                    q_flat,
+                    cp_offs,
+                    cp0_flat,
+                    cp1_flat,
+                    cp2_flat,
+                ) = _compute_leaf_cproj_c(q_list)
+                r1_nc = int(s_vecs.shape[0]) if stab_a != 0.0 else 0
+                sv_proj_offs = np.zeros(n_leaves, dtype=np.int64)
+                sv_proj_parts: list[np.ndarray] = []
+                svp_pos = 0
+                if r1_nc > 0:
+                    for b in range(n_leaves):
+                        sv_proj_offs[b] = svp_pos
+                        s0_b, s1_b = (
+                            int(tr.leaf_starts[b]),
+                            int(tr.leaf_ends[b]),
+                        )
+                        svp = np.ascontiguousarray(
+                            s_vecs[:, tr.perm[s0_b:s1_b]] @ q_list[b],
+                            dtype=np.float64,
+                        )
+                        sv_proj_parts.append(svp.ravel())
+                        svp_pos += int(svp.size)
+                sv_proj_flat = (
+                    np.concatenate(sv_proj_parts) if sv_proj_parts else None
                 )
-                cp0_flat = (
-                    np.concatenate(cp0_parts)
-                    if cp0_parts
-                    else np.zeros(1, dtype=np.float64)
+                d_indptr = np.ascontiguousarray(delta_perm.indptr, dtype=np.int32)
+                d_indices = np.ascontiguousarray(
+                    delta_perm.indices, dtype=np.int32
                 )
-                cp1_flat = (
-                    np.concatenate(cp1_parts)
-                    if cp1_parts
-                    else np.zeros(1, dtype=np.float64)
-                )
-                cp2_flat = (
-                    np.concatenate(cp2_parts)
-                    if cp2_parts
-                    else np.zeros(1, dtype=np.float64)
-                )
+                d_data = np.ascontiguousarray(delta_perm.data, dtype=np.float64)
                 l1_out = np.zeros(
                     (lv0.n_list1_pairs, r_pad, r_pad), dtype=np.float64
                 )
                 l1_t_c = np.ascontiguousarray(lv0.list1_tgt, dtype=np.int64)
                 l1_s_c = np.ascontiguousarray(lv0.list1_src, dtype=np.int64)
-                lib_c.mg_project_maue_leaf_list1_f64(
+                rev_l1 = _build_reverse_pair_map(l1_t_c, l1_s_c)
+                lib_c_hyp.mg_project_maue_leaf_list1_f64(
                     int(lv0.n_list1_pairs),
                     int(r_pad),
                     _mg_as_i64_ptr(l1_t_c),
                     _mg_as_i64_ptr(l1_s_c),
+                    _mg_as_i64_ptr(rev_l1),
                     _mg_as_i64_ptr(l_ranks),
+                    _mg_as_i64_ptr(tr.leaf_starts),
+                    _mg_as_i64_ptr(tr.leaf_ends),
                     _mg_as_i64_ptr(aq_starts),
                     _mg_as_i64_ptr(aq_ends),
                     _mg_as_f64_ptr(aq_xyz),
@@ -13599,33 +18487,22 @@ class TriangularHypersingularBIEOperator:
                     _mg_as_f64_ptr(cp0_flat),
                     _mg_as_f64_ptr(cp1_flat),
                     _mg_as_f64_ptr(cp2_flat),
+                    1 if delta_perm.nnz > 0 else 0,
+                    _mg_as_i32_ptr(d_indptr),
+                    _mg_as_i32_ptr(d_indices),
+                    _mg_as_f64_ptr(d_data),
+                    _mg_as_f64_ptr(q_flat),
+                    _mg_as_i64_ptr(q_offs),
+                    int(r1_nc),
+                    float(stab_a),
+                    _mg_as_f64_ptr(sv_proj_flat),
+                    _mg_as_i64_ptr(sv_proj_offs),
                     _mg_as_f64_ptr(l1_out),
                     int(cfg.n_threads),
                 )
-                # Add sparse delta_perm and rank-1 stabilization projections
-                sv_proj: list[np.ndarray] = []
-                for b in range(n_leaves):
-                    s0_b, s1_b = int(tr.leaf_starts[b]), int(tr.leaf_ends[b])
-                    orig_b = tr.perm[s0_b:s1_b]
-                    sv_proj.append(s_vecs[:, orig_b] @ q_list[b])
-                for k_p in range(lv0.n_list1_pairs):
-                    bt = int(lv0.list1_tgt[k_p])
-                    bs = int(lv0.list1_src[k_p])
-                    s0_t, s1_t = int(tr.leaf_starts[bt]), int(tr.leaf_ends[bt])
-                    s0_s, s1_s = int(tr.leaf_starts[bs]), int(tr.leaf_ends[bs])
-                    qt = q_list[bt]
-                    qs = q_list[bs]
-                    rt = int(qt.shape[1])
-                    rs = int(qs.shape[1])
-                    d_sub = delta_perm[s0_t:s1_t, s0_s:s1_s]
-                    if d_sub.nnz > 0:
-                        l1_out[k_p, :rt, :rs] += qt.T @ (d_sub @ qs)
-                    if stab_a != 0.0:
-                        l1_out[k_p, :rt, :rs] += stab_a * (
-                            sv_proj[bt].T @ sv_proj[bs]
-                        )
 
-                # Build diagonal leaf blocks (skip dense when hat + Jacobi/SGS)
+                # Build diagonal leaf blocks via 2-step sparse+symmetric C99
+                # (skip dense when hat + Jacobi/SGS)
                 d0_list_c: list[np.ndarray] = []
                 if cfg.basis == "trilinear_hat" and cfg.smoother in (
                     "damped_jacobi",
@@ -13637,68 +18514,59 @@ class TriangularHypersingularBIEOperator:
                     ]
                 else:
                     leaf_ns = tr.leaf_ends - tr.leaf_starts
-                    max_n_loc = max(1, int(np.max(leaf_ns)))
-                    u_offs = np.zeros(n_leaves, dtype=np.int64)
-                    u0_p: list[np.ndarray] = []
-                    u1_p: list[np.ndarray] = []
-                    u2_p: list[np.ndarray] = []
-                    u_pos = 0
-                    for b in range(n_leaves):
-                        u_offs[b] = u_pos
-                        if leaf_q_idx[b].size > 0:
-                            c0_s, c1_s, c2_s = leaf_c_sub[b]
-                            u0_p.append(np.ascontiguousarray(c0_s).ravel())
-                            u1_p.append(np.ascontiguousarray(c1_s).ravel())
-                            u2_p.append(np.ascontiguousarray(c2_s).ravel())
-                            u_pos += int(c0_s.size)
-                    u0_f = (
-                        np.concatenate(u0_p)
-                        if u0_p
-                        else np.zeros(1, dtype=np.float64)
+                    diag_offs = np.zeros(n_leaves, dtype=np.int64)
+                    if n_leaves > 1:
+                        np.cumsum(leaf_ns[:-1] * leaf_ns[:-1], out=diag_offs[1:])
+                    diag_flat = np.zeros(
+                        max(1, int(np.sum(leaf_ns * leaf_ns))), dtype=np.float64
                     )
-                    u1_f = (
-                        np.concatenate(u1_p)
-                        if u1_p
-                        else np.zeros(1, dtype=np.float64)
+                    sv_lf_offs = np.zeros(n_leaves, dtype=np.int64)
+                    sv_lf_parts: list[np.ndarray] = []
+                    svl_pos = 0
+                    if r1_nc > 0:
+                        for b in range(n_leaves):
+                            sv_lf_offs[b] = svl_pos
+                            s0_b, s1_b = (
+                                int(tr.leaf_starts[b]),
+                                int(tr.leaf_ends[b]),
+                            )
+                            svb = np.ascontiguousarray(
+                                s_vecs[:, tr.perm[s0_b:s1_b]], dtype=np.float64
+                            )
+                            sv_lf_parts.append(svb.ravel())
+                            svl_pos += int(svb.size)
+                    sv_lf_flat = (
+                        np.concatenate(sv_lf_parts) if sv_lf_parts else None
                     )
-                    u2_f = (
-                        np.concatenate(u2_p)
-                        if u2_p
-                        else np.zeros(1, dtype=np.float64)
-                    )
-                    self_ids = np.arange(n_leaves, dtype=np.int64)
-                    d0_pad = np.zeros(
-                        (n_leaves, max_n_loc, max_n_loc), dtype=np.float64
-                    )
-                    lib_c.mg_project_maue_leaf_list1_f64(
+                    lib_c_hyp.mg_project_maue_leaf_diag_sparse_f64(
                         int(n_leaves),
-                        int(max_n_loc),
-                        _mg_as_i64_ptr(self_ids),
-                        _mg_as_i64_ptr(self_ids),
-                        _mg_as_i64_ptr(leaf_ns),
+                        _mg_as_i64_ptr(tr.leaf_starts),
+                        _mg_as_i64_ptr(tr.leaf_ends),
                         _mg_as_i64_ptr(aq_starts),
                         _mg_as_i64_ptr(aq_ends),
                         _mg_as_f64_ptr(aq_xyz),
-                        _mg_as_i64_ptr(u_offs),
-                        _mg_as_f64_ptr(u0_f),
-                        _mg_as_f64_ptr(u1_f),
-                        _mg_as_f64_ptr(u2_f),
-                        _mg_as_f64_ptr(d0_pad),
+                        _mg_as_i64_ptr(c_row_ptr),
+                        _mg_as_i32_ptr(c_col_idx),
+                        _mg_as_f64_ptr(c_v0_f),
+                        _mg_as_f64_ptr(c_v1_f),
+                        _mg_as_f64_ptr(c_v2_f),
+                        _mg_as_i32_ptr(d_indptr) if delta_perm.nnz > 0 else None,
+                        _mg_as_i32_ptr(d_indices) if delta_perm.nnz > 0 else None,
+                        _mg_as_f64_ptr(d_data) if delta_perm.nnz > 0 else None,
+                        int(r1_nc),
+                        float(stab_a),
+                        _mg_as_f64_ptr(sv_lf_flat),
+                        _mg_as_i64_ptr(sv_lf_offs),
+                        _mg_as_i64_ptr(diag_offs),
+                        _mg_as_f64_ptr(diag_flat),
                         int(cfg.n_threads),
                     )
                     for b in range(n_leaves):
-                        s0_b, s1_b = int(tr.leaf_starts[b]), int(tr.leaf_ends[b])
-                        nb = s1_b - s0_b
-                        orig_b = tr.perm[s0_b:s1_b]
-                        mat_b = (
-                            d0_pad[b, :nb, :nb]
-                            + delta_perm[s0_b:s1_b, s0_b:s1_b].toarray()
+                        nb = int(leaf_ns[b])
+                        o0 = int(diag_offs[b])
+                        d0_list_c.append(
+                            diag_flat[o0 : o0 + nb * nb].reshape(nb, nb).copy()
                         )
-                        if stab_a != 0.0:
-                            mat_b += stab_a * (
-                                s_vecs[:, orig_b].T @ s_vecs[:, orig_b]
-                            )
-                        d0_list_c.append(0.5 * (mat_b + mat_b.T))
                 return l1_out, d0_list_c, None, True
 
             l1_out = np.zeros((lv0.n_list1_pairs, r_pad, r_pad), dtype=dt_use)
@@ -13739,6 +18607,23 @@ class TriangularHypersingularBIEOperator:
                 l1_out[k_p, : qt.shape[1], : qs.shape[1]] = qt.T @ mat @ qs
             return l1_out, d0_list, fine_l1, False
 
+        def _get_leaf_c_csr_pair(
+            b: int,
+        ) -> tuple[sps.csr_matrix, sps.csr_matrix, sps.csr_matrix]:
+            assert c_csr_pack is not None
+            aq_st, aq_en, _xyz, c_rp, c_ci, c_v0, c_v1, c_v2 = c_csr_pack
+            q0, q1 = int(aq_st[b]), int(aq_en[b])
+            nb = int(tree.leaf_ends[b] - tree.leaf_starts[b])
+            p0, p1 = int(c_rp[q0]), int(c_rp[q1])
+            ip_loc = (c_rp[q0 : q1 + 1] - p0).astype(np.int32)
+            ix_loc = c_ci[p0:p1]
+            sh = (q1 - q0, nb)
+            return (
+                sps.csr_matrix((c_v0[p0:p1], ix_loc, ip_loc), shape=sh),
+                sps.csr_matrix((c_v1[p0:p1], ix_loc, ip_loc), shape=sh),
+                sps.csr_matrix((c_v2[p0:p1], ix_loc, ip_loc), shape=sh),
+            )
+
         def _eval_leaf_far_pair(bt: int, bs: int) -> np.ndarray:
             s0_t, s1_t = int(tree.leaf_starts[bt]), int(tree.leaf_ends[bt])
             s0_s, s1_s = int(tree.leaf_starts[bs]), int(tree.leaf_ends[bs])
@@ -13751,30 +18636,49 @@ class TriangularHypersingularBIEOperator:
                 g_ts = eval_multigrid_sl_kernel(
                     q_nodes[aq_t], q_nodes[aq_s], self.spec
                 )
-                ct0, ct1, ct2 = leaf_c_sub[bt]
-                cs0, cs1, cs2 = leaf_c_sub[bs]
-                mat += ct0.T @ g_ts @ cs0
-                mat += ct1.T @ g_ts @ cs1
-                mat += ct2.T @ g_ts @ cs2
+                if leaf_c_sub:
+                    ct0, ct1, ct2 = leaf_c_sub[bt]
+                    cs0, cs1, cs2 = leaf_c_sub[bs]
+                    mat += ct0.T @ g_ts @ cs0
+                    mat += ct1.T @ g_ts @ cs1
+                    mat += ct2.T @ g_ts @ cs2
+                else:
+                    ct0_s, ct1_s, ct2_s = _get_leaf_c_csr_pair(bt)
+                    cs0_s, cs1_s, cs2_s = _get_leaf_c_csr_pair(bs)
+                    mat += ct0_s.T @ (g_ts @ cs0_s.toarray())
+                    mat += ct1_s.T @ (g_ts @ cs1_s.toarray())
+                    mat += ct2_s.T @ (g_ts @ cs2_s.toarray())
             if stab_a != 0.0:
                 mat += stab_a * (s_vecs[:, orig_t].T @ s_vecs[:, orig_s])
             return mat
 
         near_perm_csr = (
             self.near_exact_csr[tree.perm][:, tree.perm].tocsr()
-            if cfg.basis == "trilinear_hat"
+            if (
+                cfg.basis == "trilinear_hat"
+                and cfg.smoother in ("sym_gauss_seidel", "damped_jacobi")
+            )
             else None
         )
-        dof_adj_sets: list[set[int]] = [set() for _ in range(self.n_dofs)]
-        for ti in range(self.n_triangles):
-            d_row = self.elem_dofs[ti]
-            for a_i in range(self.n_loc):
-                da = int(d_row[a_i])
-                for b_i in range(a_i + 1, self.n_loc):
-                    db = int(d_row[b_i])
-                    dof_adj_sets[da].add(db)
-                    dof_adj_sets[db].add(da)
-        dof_neighbors = tuple(tuple(sorted(s)) for s in dof_adj_sets)
+        # Vectorized DOF adjacency graph from elem_dofs (zero Python double loop)
+        rr_adj = np.repeat(self.elem_dofs, self.n_loc, axis=1).ravel()
+        cc_adj = np.tile(self.elem_dofs, (1, self.n_loc)).ravel()
+        off_d = rr_adj != cc_adj
+        adj_csr = sps.csr_matrix(
+            (
+                np.ones(int(np.count_nonzero(off_d)), dtype=np.int8),
+                (rr_adj[off_d], cc_adj[off_d]),
+            ),
+            shape=(self.n_dofs, self.n_dofs),
+        )
+        adj_csr.sum_duplicates()
+        adj_csr.sort_indices()
+        adj_ip = adj_csr.indptr
+        adj_ix = adj_csr.indices
+        dof_neighbors = tuple(
+            tuple(adj_ix[int(adj_ip[i]) : int(adj_ip[i + 1])].tolist())
+            for i in range(self.n_dofs)
+        )
         return OctreeBIEMultigrid._assemble_from_leaf_near_blocks(
             nodes=self.dof_nodes,
             normals=self.dof_normals,

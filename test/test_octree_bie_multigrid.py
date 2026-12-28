@@ -2085,3 +2085,235 @@ def test_bounded_skeleton_id_two_spheres_strict_spd_and_galerkin_accuracy() -> N
                 hop.matvec, rhs, preconditioner=mg, tol=1e-7, maxiter=100
             )
             assert res.converged and res.n_iterations <= 22
+
+
+def test_compiled_c_vertex_sheet_block_smoother_and_hat_op_parity() -> None:
+    """Verify compiled C99 ``vertex_sheet_block`` smoother & hat op match Python.
+
+    Checks on a close sheet-split 2-sphere (``gap=0.01``) and a 2x2 perforated
+    plate (with ``max_leaf_nodes=24`` to exercise multi-level List-2 far-field
+    ``curl_m`` batched BSR matvecs):
+    - ``_apply_hat_smoother`` C99 vs pure-Python parity ``< 1e-13``,
+    - ``apply_hat_level_operator`` C99 vs pure-Python parity ``< 1e-12``,
+    - full ``mg.apply`` C99 vs pure-Python parity ``< 1e-12``,
+    - strict SPD (``verify_symmetry() < 1e-13``), exact Galerkin nesting
+      (``< 1e-14``), and bounded skeleton interpolation (``<= 2.5``).
+    """
+    m_two = make_two_spheres_tri_mesh(gap=0.01, subdivisions=2, quad_order=2)
+    op_two = TriangularHypersingularBIEOperator(
+        m_two,
+        fe_order=1,
+        stab_alpha=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        near_distance_factor=1.5,
+        n_threads=2,
+    )
+    m_plate = make_perforated_plate_tri_mesh(n_holes_x=2, n_holes_y=2, quad_order=2)
+    op_plate = TriangularHypersingularBIEOperator(
+        m_plate,
+        fe_order=1,
+        stab_alpha=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        near_distance_factor=1.5,
+        n_threads=2,
+    )
+    rng = np.random.default_rng(2026)
+
+    for op_h, max_lf in ((op_two, 24), (op_plate, 24)):
+        cfg_c = OctreeMultigridConfig(
+            basis="trilinear_hat",
+            cycle="symmetric_vcycle",
+            smoother="vertex_sheet_block",
+            sheet_split="topology",
+            max_leaf_nodes=max_lf,
+            max_bottom_dofs=80,
+            min_coarse_levels=2,
+            use_compiled_c=True,
+            n_threads=2,
+        )
+        cfg_py = OctreeMultigridConfig(
+            **{**cfg_c.__dict__, "use_compiled_c": False}
+        )
+        mg_c = op_h.build_multigrid(cfg_c)
+        mg_py = op_h.build_multigrid(cfg_py)
+
+        assert mg_c.stats.compiled_c_used
+        assert mg_c.stats.max_skel_interp_entry <= 2.5
+        assert mg_c.stats.galerkin_nesting_err < 1e-14
+        assert mg_c.verify_symmetry() < 1e-13
+        assert len(mg_c.hat_levels) == len(mg_py.hat_levels)
+        assert any(hl.n_split_verts > 0 for hl in mg_c.hat_levels)
+
+        # Direct C99 vs pure-Python parity on smoother & hat level operator
+        for lev, (hl_c, hl_py) in enumerate(
+            zip(mg_c.hat_levels, mg_py.hat_levels, strict=True)
+        ):
+            assert hl_c.n_verts == hl_py.n_verts
+            v_lev = rng.standard_normal(hl_c.n_verts)
+            # Same-hierarchy C vs Python smoother check (exact < 1e-13)
+            sm_c = mg_c._apply_hat_smoother(lev, v_lev, direction="sym")
+            saved_lib = mg_c._c_lib
+            try:
+                mg_c._c_lib = None
+                sm_ref = mg_c._apply_hat_smoother(lev, v_lev, direction="sym")
+                op_ref = mg_c.apply_hat_level_operator(lev, v_lev)
+            finally:
+                mg_c._c_lib = saved_lib
+            op_c = mg_c.apply_hat_level_operator(lev, v_lev)
+            assert _rel_l2(sm_c, sm_ref) < 1e-13
+            assert _rel_l2(op_c, op_ref) < 1e-12
+            # Exact near-field List-1 parity (C99 CSR+SpMM+Maue vs Python)
+            assert (
+                float(
+                    np.max(
+                        np.abs(
+                            mg_c.levels[0].list1_blocks
+                            - mg_py.levels[0].list1_blocks
+                        )
+                    )
+                )
+                < 1e-12
+            )
+            # Also check end-to-end against pure-Python built MG (within skel_tol)
+            op_py = mg_py.apply_hat_level_operator(lev, v_lev)
+            assert _rel_l2(op_c, op_py) < 5e-4
+
+        r_fine = rng.standard_normal(op_h.n_dofs)
+        y_c = mg_c.apply(r_fine)
+        saved_lib = mg_c._c_lib
+        try:
+            mg_c._c_lib = None
+            y_ref = mg_c.apply(r_fine)
+        finally:
+            mg_c._c_lib = saved_lib
+        assert _rel_l2(y_c, y_ref) < 1e-12
+        assert _rel_l2(y_c, mg_py.apply(r_fine)) < 5e-4
+
+
+def test_multilevel_sphere_and_vector_auto_strict_spd_and_c_parity() -> None:
+    """Verify multi-level hypersingular sphere & 3D vector C99 setup/apply.
+
+    Exercises multi-level ``_has_far_list2=True`` curl far-field BSR matvecs,
+    compact C99 leaf curl CSR extraction + SpMM, C99 batched leaf topology BFS,
+    and 3D vector Stokes/Navier List-2 + RAS C99 fast paths.
+    """
+    m_sph = make_icosphere_tri_mesh(subdivisions=2, quad_order=2)
+    op_sph = TriangularHypersingularBIEOperator(
+        m_sph,
+        fe_order=2,
+        stab_alpha=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_sph = OctreeBIEMultigrid.auto(
+        op_sph, max_leaf_nodes=8, max_bottom_dofs=64, n_threads=2
+    )
+    assert mg_sph.stats.compiled_c_used
+    assert mg_sph.stats.n_coarse_levels >= 3
+    assert mg_sph._has_far_list2[0]
+    assert mg_sph.stats.max_skel_interp_entry <= 2.5
+    assert mg_sph.stats.galerkin_nesting_err < 1e-14
+    assert mg_sph.verify_symmetry() < 1e-13
+
+    rng = np.random.default_rng(77)
+    for lev, hl in enumerate(mg_sph.hat_levels):
+        nv = hl.n_verts
+        v_lev = rng.standard_normal(nv)
+        y_c = mg_sph.apply_hat_level_operator(lev, v_lev)
+        saved_lib = mg_sph._c_lib
+        try:
+            mg_sph._c_lib = None
+            y_py = mg_sph.apply_hat_level_operator(lev, v_lev)
+        finally:
+            mg_sph._c_lib = saved_lib
+        assert _rel_l2(y_c, y_py) < 1e-12
+
+        a_l = np.column_stack(
+            [
+                mg_sph.apply_hat_level_operator(lev, np.eye(1, nv, j).ravel())
+                for j in range(nv)
+            ]
+        )
+        a_l = 0.5 * (a_l + a_l.T)
+        ev = sla.eigvalsh(a_l, check_finite=False)
+        assert int(np.sum(ev < -1e-12)) == 0
+
+    f_sph = 1.0 + 0.5 * op_sph.dof_nodes[:, 2] - 0.3 * op_sph.dof_nodes[:, 0] ** 2
+    rhs_sph = op_sph.rhs_from_nodal_function(f_sph)
+    res_sph = solve_bie_pcg_mg(
+        op_sph.matvec, rhs_sph, preconditioner=mg_sph, tol=1e-7, maxiter=80
+    )
+    assert res_sph.converged and res_sph.n_iterations <= 16
+
+    # 3D vector Stokes & Navier SLP (strict SPD) + DLP (C99 vs Python parity)
+    m_ell = make_icosphere_tri_mesh(
+        subdivisions=1, quad_order=2, axes=(1.0, 1.3, 1.7)
+    )
+    x_ext = np.array([[3.5, -2.5, 2.8]])
+    f0 = np.array([1.0, -0.5, 0.8])
+    for fam in ("stokes", "navier_elasticity"):
+        spec = MultigridKernelSpec(family=fam, dim=3)
+        rhs_v = (
+            eval_multigrid_vec_sl_kernel(m_ell.nodes, x_ext, spec)[:, 0] @ f0
+        ).ravel()
+        r1_a = 1.0 if fam == "stokes" else 0.0
+        op_sl = TriangularVectorSurfaceBIEOperator(
+            m_ell,
+            spec,
+            alpha=0.0,
+            beta=0.0,
+            gamma=1.0,
+            rank1_normal_alpha=r1_a,
+            symmetrize=True,
+            n_duffy_gl=4,
+            near_subdiv_gl=4,
+            n_threads=2,
+        )
+        mg_sl = OctreeBIEMultigrid.auto(
+            op_sl, max_leaf_nodes=24, max_bottom_dofs=128, n_threads=2
+        )
+        assert mg_sl.stats.compiled_c_used
+        assert mg_sl.stats.galerkin_nesting_err < 1e-14
+        assert mg_sl.verify_symmetry() < 1e-13
+        res_sl = solve_bie_pcg_mg(
+            op_sl.matvec,
+            rhs_v,
+            preconditioner=mg_sl,
+            weights=op_sl.dof_weights,
+            tol=1e-7,
+            maxiter=60,
+        )
+        assert res_sl.converged and res_sl.n_iterations <= 15
+
+        op_dl = TriangularVectorSurfaceBIEOperator(
+            m_ell,
+            spec,
+            alpha=-0.5,
+            beta=1.0,
+            gamma=0.0,
+            rank1_normal_alpha=r1_a,
+            n_duffy_gl=4,
+            near_subdiv_gl=4,
+            n_threads=2,
+        )
+        mg_dl_c = OctreeBIEMultigrid.auto(
+            op_dl, max_leaf_nodes=24, max_bottom_dofs=128, n_threads=2
+        )
+        assert mg_dl_c.stats.compiled_c_used
+        assert mg_dl_c.stats.galerkin_nesting_err < 1e-14
+        v_p = rng.standard_normal(op_dl.n_dofs)
+        y_dl_c = mg_dl_c.apply(v_p)
+        saved_lib = mg_dl_c._c_lib
+        try:
+            mg_dl_c._c_lib = None
+            y_dl_ref = mg_dl_c.apply(v_p)
+        finally:
+            mg_dl_c._c_lib = saved_lib
+        assert _rel_l2(y_dl_c, y_dl_ref) < 1e-12
+        res_dl = solve_bie_gmres_mg(
+            op_dl.matvec, rhs_v, preconditioner=mg_dl_c, tol=1e-7, maxiter=4
+        )
+        assert res_dl.converged and res_dl.n_iterations <= 10
