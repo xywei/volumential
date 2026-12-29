@@ -66,9 +66,8 @@ def cl_queue(fp64_queue: cl.CommandQueue) -> cl.CommandQueue:
 
 @pytest.fixture(autouse=True)
 def _wave14d_test_cleanup():
-    """Trim cached operator tables and heap arenas between heavy tests."""
+    """Trim heap arenas between heavy tests without evicting compiled C caches."""
     yield
-    clear_taylor_native_c_cache()
     gc.collect()
     _malloc_trim()
 
@@ -600,7 +599,6 @@ def test_taylor_m2l_end_to_end_3d_q6_q8_parity_after_l2p_fix(
                 f"3D {ktype} q={q_ord} leg vs exp: {_rel_l2(p_leg_h, p_exp_h):.3e}"
             )
             del eng_auto, eng_leg, eng_exp, p_auto, p_leg, p_exp
-            clear_taylor_native_c_cache()
             gc.collect()
             _malloc_trim()
         del mesh, tree
@@ -684,7 +682,6 @@ def test_unified_boxcode_recurrence_scattered_far_field_parity(
                     s_proxy.solve_points(pts_in, wts_in).potential, copy=True
                 )
                 del s_proxy, r_proxy
-                clear_taylor_native_c_cache()
                 gc.collect()
                 _malloc_trim()
 
@@ -706,7 +703,6 @@ def test_unified_boxcode_recurrence_scattered_far_field_parity(
                     s_rec.solve_points(pts_in, wts_in).potential, copy=True
                 )
                 del s_rec, r_rec
-                clear_taylor_native_c_cache()
                 gc.collect()
                 _malloc_trim()
 

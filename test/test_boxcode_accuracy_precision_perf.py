@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
 import math
+import sys
 
 import numpy as np
 import pytest
@@ -29,6 +33,23 @@ from volumential.fmm.pde_conforming.basis import (
     _solid_harmonic_axis_parities_3d,
     build_bd_equivariant_target_basis,
 )
+
+
+def _malloc_trim() -> None:
+    """Return freed glibc heap arenas to the OS on Linux."""
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(Exception):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_boxcode_module_memory():
+    """Keep worker RSS bounded after heavy high-order boxcode tests."""
+    yield
+    clear_near_field_cache()
+    gc.collect()
+    _malloc_trim()
 
 
 def _exact_gaussian_laplace(
@@ -311,6 +332,9 @@ def test_3d_adaptive_high_order_compressed_matches_plain(
     )
     u_plain = np.asarray(s_plain.solve(sw_d, f_d).get(fp64_queue))
     plain_err = float(np.max(np.abs(u_plain - u_ex))) / u_max
+    del s_plain
+    gc.collect()
+    _malloc_trim()
 
     for maker in (make_exp_m2l_solver, make_taylor_m2l_solver):
         s_pde = maker(
@@ -332,6 +356,14 @@ def test_3d_adaptive_high_order_compressed_matches_plain(
         assert vs_plain < max(2.0 * plain_err, 5e-8), (
             f"{maker.__name__}: vs_plain={vs_plain:.3e}, plain_err={plain_err:.3e}"
         )
+        del s_pde, u_pde
+        gc.collect()
+        _malloc_trim()
+
+    del tbl, trav, tree, mesh, f_d, sw_d, u_plain
+    clear_near_field_cache()
+    gc.collect()
+    _malloc_trim()
 
 
 @pytest.mark.slow
@@ -395,6 +427,9 @@ def test_3d_adaptive_q16_compressed_matches_plain_exact(
         pde_conforming=False,
     )
     u_plain = np.asarray(s_plain.solve(sw_d, f_d).get(fp64_queue))
+    del s_plain
+    gc.collect()
+    _malloc_trim()
 
     for maker in (make_exp_m2l_solver, make_taylor_m2l_solver):
         s_pde = maker(
@@ -414,6 +449,14 @@ def test_3d_adaptive_q16_compressed_matches_plain_exact(
         assert err_c <= 5e-9, f"{maker.__name__}: coarse err={err_c:.3e}"
         assert err_f <= 2e-8, f"{maker.__name__}: fine err={err_f:.3e}"
         assert vs_plain <= 5e-9, f"{maker.__name__}: vs_plain={vs_plain:.3e}"
+        del s_pde, u_pde
+        gc.collect()
+        _malloc_trim()
+
+    del tbl, trav, tree, mesh, f_d, sw_d, u_plain
+    clear_near_field_cache()
+    gc.collect()
+    _malloc_trim()
 
 
 @pytest.mark.slow
@@ -442,3 +485,7 @@ def test_uniform_8cube_q16_tight_tol_reaches_1e12() -> None:
     rel_l2 = float(np.linalg.norm(u_num - u_ex) / np.linalg.norm(u_ex))
     assert rel_l2 < 1e-12, f"8^3 q=16 rel_l2={rel_l2:.3e}"
     assert rel_inf < 2e-12, f"8^3 q=16 rel_inf={rel_inf:.3e}"
+    del fmm, pts, f_val, u_ex, u_num
+    clear_near_field_cache()
+    gc.collect()
+    _malloc_trim()

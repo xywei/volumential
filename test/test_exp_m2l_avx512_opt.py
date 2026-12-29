@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import gc
 import math
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -37,6 +38,63 @@ pytestmark = pytest.mark.skipif(
     not native_c_available(),
     reason="No working C99 compiler available for backend='loopty-c'",
 )
+FULL = pytest.mark.full_accuracy
+
+
+_END_TO_END_PLAN_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+
+
+@lru_cache(maxsize=8)
+def _cached_wigner_rotations(order: int):
+    return em.build_wigner_axis_rotations(order)
+
+
+@lru_cache(maxsize=16)
+def _cached_quad_and_ops(q_tol: float, kappa_b: float, order: int):
+    rule = em.build_exp_m2l_quadrature(q_tol, kappa_b=kappa_b)
+    ops_h = em.build_m2e_e2l_operators(order, rule)
+    return rule, ops_h
+
+
+@lru_cache(maxsize=16)
+def _cached_rsr_and_octant(order: int, kappa_b_child: float):
+    rsr_ops = em.build_exp_rsr_m2m_operators(order, kappa_b_child=kappa_b_child)
+    t_m2m = em.build_octant_m2m_matrix(order, kappa_b_child=kappa_b_child)
+    return rsr_ops, t_m2m
+
+
+def _cached_3d_mesh_plan(
+    cl_ctx: Any, *, q_order: int, nlevels: int, adaptive: bool
+) -> tuple[Any, Any, np.ndarray, np.ndarray]:
+    key = (id(cl_ctx), q_order, nlevels, adaptive)
+    if key in _END_TO_END_PLAN_CACHE:
+        return _END_TO_END_PLAN_CACHE[key]
+    import pyopencl as cl
+    from sumpy.array_context import PyOpenCLArrayContext
+
+    from volumential.fmm.native_driver import build_native_fmm_plan
+    from volumential.mesh.meshgen import MeshGen3D
+    from volumential.mesh.tree import build_particle_tree_from_box_tree
+
+    queue = cl.CommandQueue(cl_ctx)
+    actx = PyOpenCLArrayContext(queue)
+    mesh = MeshGen3D(q_order, nlevels, a=-1.0, b=1.0, queue=queue)
+    if adaptive:
+        ctrs = mesh.get_cell_centers()
+        r = np.linalg.norm(ctrs, axis=1)
+        mesh.update_mesh(
+            -r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
+        )
+    q_pts_h = mesh.get_q_points()
+    w_np = np.asarray(mesh.get_q_weights(), dtype=np.float64)
+    tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
+    plan = build_native_fmm_plan(tree, traversal_mode="implicit_morton", queue=queue)
+    pts = np.asarray(q_pts_h, dtype=np.float64)
+    if pts.shape[0] == 3 and pts.shape[1] != 3:
+        pts = pts.T
+    res = (queue, plan, pts, w_np)
+    _END_TO_END_PLAN_CACHE[key] = res
+    return res
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -59,6 +117,10 @@ def _release_heavy_exp_m2l_caches_after_module() -> Any:
         if fn is not None and hasattr(fn, "cache_clear"):
             fn.cache_clear()
     enc._GPU_CYCLIC_CL_CACHE.clear()
+    _END_TO_END_PLAN_CACHE.clear()
+    _cached_wigner_rotations.cache_clear()
+    _cached_quad_and_ops.cache_clear()
+    _cached_rsr_and_octant.cache_clear()
     gc.collect()
 
 
@@ -182,7 +244,9 @@ def _build_host_radial_pack(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize(
+    "dtype", [np.float64, pytest.param(np.float32, marks=FULL)]
+)
 def test_exp_m2l_avx512_schedules_zero_refuted(dtype: Any) -> None:
     """Every ExpM2L Native-C schedule and scratch bucket has 0 REFUTED ISL facts."""
     dt = np.dtype(dtype)
@@ -197,6 +261,21 @@ def test_exp_m2l_avx512_schedules_zero_refuted(dtype: Any) -> None:
         )
         _assert_zero_refuted(enc._build_exp_e2l_radial_tiled_sched(dt, True, 8, cap))
     del scheds
+    gc.collect()
+
+
+def test_exp_m2l_avx512_schedules_zero_refuted_fp32_smoke() -> None:
+    """Representative fp32 ExpM2L schedules & boundary buckets discharge ISL."""
+    dt = np.dtype(np.float32)
+    for spec in (
+        enc._spec_exp_p2m(dt),
+        enc._spec_exp_wigner_tiled(dt, False, 8),
+        enc._spec_exp_rsr_cyclic_m2m(dt, 8, 400),
+    ):
+        _assert_zero_refuted(enc._sched_from_spec(spec))
+    for cap in (enc._TILED_SH_HALF_BUCKETS[0], enc._TILED_SH_HALF_BUCKETS[-1]):
+        _assert_zero_refuted(enc._build_exp_m2e_radial_tiled_sched(dt, 8, cap))
+        _assert_zero_refuted(enc._build_exp_e2l_radial_tiled_sched(dt, True, 8, cap))
     gc.collect()
 
 
@@ -215,7 +294,7 @@ def test_wigner_axpy_cpu_kernel_parity(dtype: Any, order: int) -> None:
     n_b = 19
     n_sh = (order + 1) ** 2
 
-    w_z2y, w_z2x, w_y2z, w_x2z = em.build_wigner_axis_rotations(order)
+    w_z2y, w_z2x, w_y2z, w_x2z = _cached_wigner_rotations(order)
     inp = np.ascontiguousarray(rng.normal(size=(n_b, n_sh)), dtype=dt)
     base = np.ascontiguousarray(rng.normal(size=(n_b, n_sh)), dtype=dt)
 
@@ -249,8 +328,7 @@ def test_radial_m2e_and_e2l_tiled_and_untiled_parity(
     rng = np.random.default_rng(200 + order + int(10 * kappa_b))
 
     q_tol = 1e-6 if order <= 10 else 1e-9
-    rule = em.build_exp_m2l_quadrature(q_tol, kappa_b=kappa_b)
-    ops_h = em.build_m2e_e2l_operators(order, rule)
+    _rule, ops_h = _cached_quad_and_ops(q_tol, kappa_b, order)
     pack = _build_host_radial_pack(ops_h, dt)
     n_sh = ops_h.n_sh
     n_ch = ops_h.n_ch
@@ -420,8 +498,7 @@ def test_azimuthal_m2e_and_e2l_tiled_and_ring_parity(
     rng = np.random.default_rng(300 + order + int(10 * kappa_b))
 
     q_tol = 1e-6 if order <= 10 else 1e-9
-    rule = em.build_exp_m2l_quadrature(q_tol, kappa_b=kappa_b)
-    ops_h = em.build_m2e_e2l_operators(order, rule)
+    rule, ops_h = _cached_quad_and_ops(q_tol, kappa_b, order)
     n_b = 19  # exercises 2 full tiles (16) + 3-box remainder tail
     tile_b = 8
     n_g = n_b // tile_b
@@ -569,38 +646,17 @@ def test_exp_m2l_avx512_end_to_end_opencl_parity(
     parity_bound: float,
 ) -> None:
     """Optimized AVX-512 Native-C ExpM2L matches OpenCL across trees & kernels."""
-    import pyopencl as cl
     import pyopencl.array as cla
     import sumpy.kernel as sk
-    from sumpy.array_context import PyOpenCLArrayContext
 
     from volumential._runtime.device import to_host
     from volumential.fmm.exp_m2l import make_exp_m2l_solver
-    from volumential.fmm.native_driver import build_native_fmm_plan
-    from volumential.mesh.meshgen import MeshGen3D
-    from volumential.mesh.tree import build_particle_tree_from_box_tree
-
-    queue = cl.CommandQueue(_shared_fp64_cl_ctx)
-    actx = PyOpenCLArrayContext(queue)
 
     q_order = 4
     nlevels = 2 if adaptive else 3
-    mesh = MeshGen3D(q_order, nlevels, a=-1.0, b=1.0, queue=queue)
-    if adaptive:
-        ctrs = mesh.get_cell_centers()
-        r = np.linalg.norm(ctrs, axis=1)
-        mesh.update_mesh(
-            -r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
-        )
-
-    q_pts_h = mesh.get_q_points()
-    w_np = np.asarray(mesh.get_q_weights(), dtype=np.float64)
-    tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
-    plan = build_native_fmm_plan(tree, traversal_mode="implicit_morton", queue=queue)
-
-    pts = np.asarray(q_pts_h, dtype=np.float64)
-    if pts.shape[0] == 3 and pts.shape[1] != 3:
-        pts = pts.T
+    queue, plan, pts, w_np = _cached_3d_mesh_plan(
+        _shared_fp64_cl_ctx, q_order=q_order, nlevels=nlevels, adaptive=adaptive
+    )
     r2 = (pts[:, 0] - 0.12) ** 2 + (pts[:, 1] + 0.08) ** 2 + (pts[:, 2] - 0.05) ** 2
     in_dt = np.float64 if precision == "fp64" else np.float32
     f_user = np.ascontiguousarray(
@@ -657,7 +713,7 @@ def test_exp_m2l_avx512_end_to_end_opencl_parity(
         f"adaptive={adaptive}, kernel={kernel_kind}, precision={precision}: "
         f"rel_l2={rel:.3e} >= {parity_bound:.1e}"
     )
-    del s_ocl, s_nc, plan, tree, mesh, out_ocl, out_nc
+    del s_ocl, s_nc, out_ocl, out_nc
     gc.collect()
 
 
@@ -683,9 +739,27 @@ def test_exp_m2l_m2m_mode_resolution_and_validation() -> None:
         em.ExpM2LConfig(m2m_mode="bogus")
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("kappa_b_child", [0.0, 1.0])
-@pytest.mark.parametrize("order", [6, 10, 14, 18, 24])
+_RSR_DEFAULT_CASES = frozenset({
+    (np.float64, 0.0, 10),
+    (np.float64, 0.0, 18),
+    (np.float64, 1.0, 10),
+    (np.float64, 1.0, 18),
+    (np.float32, 0.0, 10),
+    (np.float32, 1.0, 10),
+})
+
+
+@pytest.mark.parametrize(
+    ("dtype", "kappa_b_child", "order"),
+    [
+        (dt, kb, order)
+        if (dt, kb, order) in _RSR_DEFAULT_CASES
+        else pytest.param(dt, kb, order, marks=FULL)
+        for dt in (np.float64, np.float32)
+        for kb in (0.0, 1.0)
+        for order in (6, 10, 14, 18, 24)
+    ],
+)
 def test_exp_rsr_m2m_l2l_native_c_parity_and_adjoint(
     dtype: Any, kappa_b_child: float, order: int
 ) -> None:
@@ -722,9 +796,8 @@ def test_exp_rsr_m2m_l2l_native_c_parity_and_adjoint(
     ac_o = np.asarray(ac_o_list, dtype=np.int32)
     ac_d = np.asarray(ac_d_list, dtype=np.int32)
 
-    rsr_ops = em.build_exp_rsr_m2m_operators(order, kappa_b_child=kappa_b_child)
+    rsr_ops, t_m2m = _cached_rsr_and_octant(order, kappa_b_child)
     assert rsr_ops.is_cyclic == (kappa_b_child == 0.0)
-    t_m2m = em.build_octant_m2m_matrix(order, kappa_b_child=kappa_b_child)
     if order >= 14:
         assert rsr_ops.table_bytes_f64 < t_m2m.nbytes
 
@@ -863,7 +936,7 @@ def test_exp_rsr_gpu_shared_mem_schedules_zero_refuted_and_perf_budget(
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("order", [10, 14, 18])
+@pytest.mark.parametrize("order", [10, pytest.param(14, marks=FULL), 18])
 def test_exp_rsr_cyclic_opencl_shared_mem_parity(
     _shared_fp64_cl_ctx: Any, dtype: Any, order: int
 ) -> None:
@@ -913,8 +986,7 @@ def test_exp_rsr_cyclic_opencl_shared_mem_parity(
     ac_o = np.asarray(ac_o_list, dtype=np.int32)
     ac_d = np.asarray(ac_d_list, dtype=np.int32)
 
-    rsr_ops = em.build_exp_rsr_m2m_operators(order, kappa_b_child=0.0)
-    t_m2m = em.build_octant_m2m_matrix(order, kappa_b_child=0.0)
+    rsr_ops, t_m2m = _cached_rsr_and_octant(order, 0.0)
     wh_h = np.ascontiguousarray(em._walsh_hadamard_8(), dtype=dt)
     pars = em._sh_mode_parities(order)
     par_xor = np.ascontiguousarray(
@@ -1013,41 +1085,20 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
     parity_bound: float,
 ) -> None:
     """End-to-end 3D ExpM2L RSR matches dense_wh on uniform & adaptive trees."""
-    import pyopencl as cl
     import pyopencl.array as cla
     import sumpy.kernel as sk
-    from sumpy.array_context import PyOpenCLArrayContext
 
     from volumential._runtime.device import to_host
     from volumential.fmm.exp_m2l import make_exp_m2l_solver
-    from volumential.fmm.native_driver import build_native_fmm_plan
-    from volumential.mesh.meshgen import MeshGen3D
-    from volumential.mesh.tree import build_particle_tree_from_box_tree
-
-    queue = cl.CommandQueue(_shared_fp64_cl_ctx)
-    actx = PyOpenCLArrayContext(queue)
 
     q_order = 3
     # MeshGen3D(..., nlevels=4) creates levels 0..3 so uniform M2M
     # (range(nlevels-2, 1, -1)) and L2L (range(2, nlevels-1)) execute;
     # adaptive=True starts at nlevels=3 and refines 25% of cells to level 3.
     nlevels = 3 if adaptive else 4
-    mesh = MeshGen3D(q_order, nlevels, a=-1.0, b=1.0, queue=queue)
-    if adaptive:
-        ctrs = mesh.get_cell_centers()
-        r = np.linalg.norm(ctrs, axis=1)
-        mesh.update_mesh(
-            -r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
-        )
-
-    q_pts_h = mesh.get_q_points()
-    w_np = np.asarray(mesh.get_q_weights(), dtype=np.float64)
-    tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
-    plan = build_native_fmm_plan(tree, traversal_mode="implicit_morton", queue=queue)
-
-    pts = np.asarray(q_pts_h, dtype=np.float64)
-    if pts.shape[0] == 3 and pts.shape[1] != 3:
-        pts = pts.T
+    queue, plan, pts, w_np = _cached_3d_mesh_plan(
+        _shared_fp64_cl_ctx, q_order=q_order, nlevels=nlevels, adaptive=adaptive
+    )
     r2 = (pts[:, 0] - 0.12) ** 2 + (pts[:, 1] + 0.08) ** 2 + (pts[:, 2] - 0.05) ** 2
     in_dt = np.float64 if precision == "fp64" else np.float32
     f_user = np.ascontiguousarray(
@@ -1123,7 +1174,7 @@ def test_exp_m2l_rsr_vs_dense_wh_end_to_end_parity(
         f"RSR vs dense_wh adaptive={adaptive}, kernel={kernel_kind}, "
         f"p={order}, prec={precision}: rel_l2={rel:.3e} >= {parity_bound:.1e}"
     )
-    del s_wh, s_rsr, plan, tree, mesh, out_wh, out_rsr
+    del s_wh, s_rsr, out_wh, out_rsr
     gc.collect()
 
 

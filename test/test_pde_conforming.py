@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 import pyopencl.array as cla
 import pytest
@@ -62,28 +64,61 @@ def _make_laplace_tree_indep(ctx, dim: int, *, conforming: bool = True):
     )
 
 
-def _build_mesh_and_table(ctx, queue, tmp_path, *, dim: int, q: int, level: int, adaptive: bool = False):
+_MESH_CACHE: dict[tuple, tuple] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_pde_conforming_module_caches():
+    yield
+    _MESH_CACHE.clear()
+    gc.collect()
+
+
+def _build_mesh(
+    ctx,
+    queue,
+    *,
+    dim: int,
+    q: int,
+    level: int,
+    adaptive: bool = False,
+    n_refine: int = 2,
+):
+    key = (id(queue), dim, q, level, adaptive, n_refine if adaptive else 0)
+    if key in _MESH_CACHE:
+        return _MESH_CACHE[key]
     a, b = -1.0, 1.0
     mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
     mesh = mesh_cls(q, level, a=a, b=b, queue=queue)
     if adaptive:
-        for _ in range(2):
+        for _ in range(n_refine):
             ctrs = mesh.get_cell_centers()
             r = np.linalg.norm(ctrs, axis=1)
-            mesh.update_mesh(-r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0)
+            mesh.update_mesh(
+                -r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
+            )
     q_pts, q_w, tree, trav = build_geometry_info(ctx, queue, dim, q, mesh, a=a, b=b)
     pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
     w_np = q_w.get(queue)
+    res = (pts_np, w_np, tree, trav)
+    _MESH_CACHE[key] = res
+    return res
 
-    tm = NearFieldInteractionTableManager(
-        str(tmp_path / f"nft_pde_{dim}d_q{q}.sqlite"), root_extent=2.0, queue=queue
+
+def _build_mesh_and_table(
+    ctx,
+    queue,
+    shared_table_cache,
+    *,
+    dim: int,
+    q: int,
+    level: int,
+    adaptive: bool = False,
+):
+    pts_np, w_np, tree, trav = _build_mesh(
+        ctx, queue, dim=dim, q=q, level=level, adaptive=adaptive
     )
-    cfg = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=16 if dim == 2 else 8,
-        radial_quad_order=35 if dim == 2 else 15,
-    )
-    tbl, _ = tm.get_table(dim, "Laplace", q_order=q, queue=queue, build_config=cfg)
+    tbl = shared_table_cache(dim, "Laplace", q, root_extent=2.0, queue=queue)
     return pts_np, w_np, tree, trav, tbl
 
 
@@ -169,12 +204,12 @@ def test_oblique_muted_bubble_stripping_properties(dim: int, q: int, expected_mu
 # ---------------------------------------------------------------------------
 
 
-def test_2d_uniform_exact_stage_parity_and_options(fp64_queue, tmp_path):
+def test_2d_uniform_exact_stage_parity_and_options(fp64_queue, shared_table_cache):
     queue = fp64_queue
     ctx = queue.context
     dim, q, level, p_fmm = 2, 6, 4, 10
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
-        ctx, queue, tmp_path, dim=dim, q=q, level=level
+        ctx, queue, shared_table_cache, dim=dim, q=q, level=level
     )
     f_np, u_ex = _exact_gaussian(dim, pts_np, alpha=20.0)
     f_dev = cla.to_device(queue, f_np)
@@ -298,12 +333,12 @@ def test_2d_uniform_exact_stage_parity_and_options(fp64_queue, tmp_path):
     assert np.linalg.norm(u_cf - u_cpu) / np.linalg.norm(u_cpu) < 1e-13
 
 
-def test_2d_adaptive_multilevel_log_displacement(fp64_queue, tmp_path):
+def test_2d_adaptive_multilevel_log_displacement(fp64_queue, shared_table_cache):
     queue = fp64_queue
     ctx = queue.context
     dim, q, level, p_fmm = 2, 4, 3, 8
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
-        ctx, queue, tmp_path, dim=dim, q=q, level=level, adaptive=True
+        ctx, queue, shared_table_cache, dim=dim, q=q, level=level, adaptive=True
     )
     assert tree.nlevels >= 5
     f_np, u_ex = _exact_gaussian(dim, pts_np, alpha=20.0)
@@ -323,13 +358,13 @@ def test_2d_adaptive_multilevel_log_displacement(fp64_queue, tmp_path):
 
 
 @pytest.mark.parametrize(("q", "level", "adaptive"), [(3, 3, False), (4, 3, False), (3, 2, True)])
-def test_3d_uniform_and_adaptive_even_and_odd_q(fp64_queue, tmp_path, q: int, level: int, adaptive: bool):
+def test_3d_uniform_and_adaptive_even_and_odd_q(fp64_queue, shared_table_cache, q: int, level: int, adaptive: bool):
     queue = fp64_queue
     ctx = queue.context
     dim = 3
     p_fmm = q + 2
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
-        ctx, queue, tmp_path, dim=dim, q=q, level=level, adaptive=adaptive
+        ctx, queue, shared_table_cache, dim=dim, q=q, level=level, adaptive=adaptive
     )
     f_np, u_ex = _exact_gaussian(dim, pts_np, alpha=15.0)
     f_dev = cla.to_device(queue, f_np)
@@ -363,12 +398,12 @@ def test_3d_uniform_and_adaptive_even_and_odd_q(fp64_queue, tmp_path, q: int, le
     assert err_pde < max(2.5 * err_base, 1e-3)
 
 
-def test_incompatible_configurations_fall_back_cleanly(fp64_queue, tmp_path):
+def test_incompatible_configurations_fall_back_cleanly(fp64_queue, shared_table_cache):
     queue = fp64_queue
     ctx = queue.context
     dim, q, level = 2, 4, 3
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
-        ctx, queue, tmp_path, dim=dim, q=q, level=level
+        ctx, queue, shared_table_cache, dim=dim, q=q, level=level
     )
     f_np, u_ex = _exact_gaussian(dim, pts_np, alpha=20.0)
     f_dev = cla.to_device(queue, f_np)
@@ -453,12 +488,12 @@ def test_incompatible_configurations_fall_back_cleanly(fp64_queue, tmp_path):
     assert w_custom._pde_conforming_engine is None
 
 
-def test_2d_q2_and_use_rscale_false(fp64_queue, tmp_path):
+def test_2d_q2_and_use_rscale_false(fp64_queue, shared_table_cache):
     queue = fp64_queue
     ctx = queue.context
     dim, q, level, p_fmm = 2, 2, 4, 6
     pts_np, w_np, tree, trav, tbl = _build_mesh_and_table(
-        ctx, queue, tmp_path, dim=dim, q=q, level=level
+        ctx, queue, shared_table_cache, dim=dim, q=q, level=level
     )
     f_np, u_ex = _exact_gaussian(dim, pts_np, alpha=15.0)
     f_dev = cla.to_device(queue, f_np)
@@ -593,17 +628,15 @@ def test_inhomogeneous_particular_solver_and_muted_bubbles(dim: int, q: int, sig
 
 @pytest.mark.parametrize(("dim", "q", "level", "p_fmm"), [(2, 4, 3, 10), (3, 3, 3, 6)])
 def test_laplace_derivatives_multi_kernel_source_and_second_order(
-    fp64_queue, tmp_path, dim: int, q: int, level: int, p_fmm: int
+    fp64_queue, shared_table_cache, tmp_path, dim: int, q: int, level: int, p_fmm: int
 ):
     """Multi-kernel [Laplace, grad], source derivative, and 2D 2nd-order mixed derivative."""
     queue = fp64_queue
     ctx = queue.context
-    a, b = -1.0, 1.0
     alpha = 12.0
-    mesh = (MeshGen2D if dim == 2 else MeshGen3D)(q, level, a=a, b=b, queue=queue)
-    q_pts, q_w, tree, trav = build_geometry_info(ctx, queue, dim, q, mesh, a=a, b=b)
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
+    pts_np, w_np, tree, trav = _build_mesh(
+        ctx, queue, dim=dim, q=q, level=level, adaptive=False
+    )
     f_np, u_ex, grad_ex = _exact_screened_gaussian(dim, pts_np, sigma=0.0, alpha=alpha)
     f_dev = cla.to_device(queue, f_np)
     sw_dev = cla.to_device(queue, f_np * w_np)
@@ -620,12 +653,12 @@ def test_laplace_derivatives_multi_kernel_source_and_second_order(
     axis_names = ("Dx", "Dy", "Dz")[:dim]
     tgt_knls = [base] + [sk.AxisTargetDerivative(ax, base) for ax in range(dim)]
     tbl_dict = {
-        repr(base): tm.get_table(dim, "Laplace", q_order=q, queue=queue, build_config=cfg)[0],
+        repr(base): shared_table_cache(dim, "Laplace", q, root_extent=2.0, queue=queue),
     }
     for ax, ax_name in enumerate(axis_names):
-        tbl_dict[repr(tgt_knls[1 + ax])] = tm.get_table(
-            dim, f"Laplace-{ax_name}", q_order=q, queue=queue, build_config=cfg
-        )[0]
+        tbl_dict[repr(tgt_knls[1 + ax])] = shared_table_cache(
+            dim, f"Laplace-{ax_name}", q, root_extent=2.0, queue=queue
+        )
 
     l2o = lambda k, o, t, lev: p_fmm
     ti_multi = _make_pde_tree_indep(ctx, base, tgt_knls)
@@ -779,14 +812,9 @@ def test_yukawa_2d_and_3d_uniform_adaptive_and_derivative(
     """2D/3D Yukawa (uniform, adaptive per-level, and target derivative) parity and accuracy."""
     queue = fp64_queue
     ctx = queue.context
-    a, b = -1.0, 1.0
-    mesh = (MeshGen2D if dim == 2 else MeshGen3D)(q, level, a=a, b=b, queue=queue)
-    if adaptive:
-        ctrs = mesh.get_cell_centers()
-        mesh.update_mesh(-np.linalg.norm(ctrs, axis=1), top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0)
-    q_pts, q_w, tree, trav = build_geometry_info(ctx, queue, dim, q, mesh, a=a, b=b)
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
+    pts_np, w_np, tree, trav = _build_mesh(
+        ctx, queue, dim=dim, q=q, level=level, adaptive=adaptive, n_refine=1
+    )
     f_np, u_ex, grad_ex = _exact_screened_gaussian(dim, pts_np, sigma=lam**2, alpha=12.0)
     f_dev = cla.to_device(queue, f_np.astype(np.complex128))
     sw_dev = cla.to_device(queue, (f_np * w_np).astype(np.complex128))
@@ -895,14 +923,9 @@ def test_helmholtz_2d_and_3d_uniform_adaptive_derivative_and_fallback(
     """2D/3D Helmholtz (complex128, uniform, adaptive, target derivative, ord < harm_deg, fallback)."""
     queue = fp64_queue
     ctx = queue.context
-    a, b = -1.0, 1.0
-    mesh = (MeshGen2D if dim == 2 else MeshGen3D)(q, level, a=a, b=b, queue=queue)
-    if adaptive:
-        ctrs = mesh.get_cell_centers()
-        mesh.update_mesh(-np.linalg.norm(ctrs, axis=1), top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0)
-    q_pts, q_w, tree, trav = build_geometry_info(ctx, queue, dim, q, mesh, a=a, b=b)
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
+    pts_np, w_np, tree, trav = _build_mesh(
+        ctx, queue, dim=dim, q=q, level=level, adaptive=adaptive, n_refine=1
+    )
     f_np, u_ex, grad_ex = _exact_screened_gaussian(dim, pts_np, sigma=-(k_val**2), alpha=12.0)
     f_dev = cla.to_device(queue, f_np.astype(np.complex128))
     sw_dev = cla.to_device(queue, (f_np * w_np).astype(np.complex128))

@@ -9,6 +9,7 @@ two tests here do the same for the folded path.
 from __future__ import annotations
 
 import copy
+import gc
 import pickle
 import threading
 
@@ -247,7 +248,33 @@ def test_plan_rejects_wrong_shapes_and_dtypes() -> None:
 # {{{ orbit-resident tables: every case of the three size relations
 
 
+_ORBIT_FIXTURE_CACHE: dict[tuple, tuple] = {}
+_TREE_CACHE: dict[tuple, tuple] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_list1_fold_module_caches():
+    yield
+    _ORBIT_FIXTURE_CACHE.clear()
+    _TREE_CACHE.clear()
+    gc.collect()
+
+
 def _orbit_fixture(queue, **kwargs):
+    key = (
+        id(queue),
+        tuple(
+            (
+                k,
+                v
+                if isinstance(v, (int, float, str, bool, type(None)))
+                else repr(v),
+            )
+            for k, v in sorted(kwargs.items())
+        ),
+    )
+    if key in _ORBIT_FIXTURE_CACHE:
+        return _ORBIT_FIXTURE_CACHE[key]
     try:
         from test_wave9d_pde_orbit_vram import _build_problem_fixture
     except ImportError:
@@ -263,6 +290,7 @@ def _orbit_fixture(queue, **kwargs):
         fix["orbit_tables"],
         tile_b=4,
     )
+    _ORBIT_FIXTURE_CACHE[key] = (fix, plan)
     return fix, plan
 
 
@@ -400,7 +428,7 @@ def test_opencl_fold_waits_for_earlier_events(fp64_queue) -> None:
     run_folded_orbit_list1(loose, given, tables, plan, out).wait()
     gate = cl.UserEvent(loose.context)
     timer = threading.Timer(
-        1.0, gate.set_status, (cl.command_execution_status.COMPLETE,)
+        0.2, gate.set_status, (cl.command_execution_status.COMPLETE,)
     )
     timer.start()
     late = cl.enqueue_copy(loose, src.base_data, given.base_data, wait_for=[gate])
@@ -419,6 +447,9 @@ def test_opencl_fold_waits_for_earlier_events(fp64_queue) -> None:
 
 def _tree(queue, q: int, nlevels: int, n_refine: int):
     """Uniform mesh on the unit cube, then *n_refine* rounds near a point."""
+    key = (id(queue), q, nlevels, n_refine)
+    if key in _TREE_CACHE:
+        return _TREE_CACHE[key]
     mesh = MeshGen3D(q, nlevels, a=-0.5, b=0.5, queue=queue)
     for _ in range(n_refine):
         dist = np.linalg.norm(mesh.get_cell_centers() - 0.11, axis=1)
@@ -429,7 +460,9 @@ def _tree(queue, q: int, nlevels: int, n_refine: int):
         queue.context, queue, 3, q, mesh, a=-0.5, b=0.5
     )
     pts = np.stack([ax.get(queue) for ax in q_pts], axis=0)
-    return pts, q_w.get(queue), tree, trav
+    res = (pts, q_w.get(queue), tree, trav)
+    _TREE_CACHE[key] = res
+    return res
 
 
 def _solver(

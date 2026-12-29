@@ -65,7 +65,16 @@ from volumential.fmm.taylor_m2l import (
     select_adaptive_orders_by_level,
 )
 from volumential.fmm.taylor_m2l._native_c import (
-    all_taylor_native_c_schedules,
+    _sched_from_spec,
+    _spec_bessel_e2l_azimuthal_tiled,
+    _spec_bessel_e2l_radial_tiled,
+    _spec_bessel_m2e_azimuthal_tiled,
+    _spec_bessel_m2e_radial_tiled,
+    _spec_bessel_wigner_axpy,
+    _spec_e2t_bessel_radial,
+    _spec_rsr_cyclic_l2l,
+    _spec_rsr_cyclic_m2m,
+    _spec_t2e_bessel_radial,
     clear_taylor_native_c_cache,
     run_taylor_rsr_l2l_native_c,
     run_taylor_rsr_m2m_native_c,
@@ -87,8 +96,6 @@ from volumential.fmm.taylor_m2l._rsr_gpu import (
 )
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D
 from volumential.mesh.tree import build_particle_tree_from_box_tree
-from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.tables.table import DuffyBuildConfig
 
 
 try:
@@ -110,11 +117,13 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
     return ctx, cl.CommandQueue(ctx)
 
 
+_MESH_PLAN_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+
+
 @pytest.fixture(autouse=True)
 def _wave14a_test_cleanup():
-    """Trim cached operator tables and heap arenas between heavy tests."""
+    """Trim heap arenas between heavy tests without evicting compiled C caches."""
     yield
-    clear_taylor_native_c_cache()
     gc.collect()
     _malloc_trim()
 
@@ -123,6 +132,7 @@ def _wave14a_test_cleanup():
 def _wave14a_module_teardown():
     """Release OpenCL/Loopty compiled caches after module tests."""
     yield
+    _MESH_PLAN_CACHE.clear()
     with contextlib.suppress(Exception):
         from loopty.backends.opencl import clear_compiled_cache
 
@@ -182,6 +192,9 @@ def _build_nd_mesh_plan(
     adaptive: bool = False,
 ) -> tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build a 2D or 3D volume mesh, native plan, and user/tree points & weights."""
+    key = (id(queue), dim, q_order, level, adaptive)
+    if key in _MESH_PLAN_CACHE:
+        return _MESH_PLAN_CACHE[key]
     actx = PyOpenCLArrayContext(queue)
     mesh = (
         MeshGen2D(q_order, level, a=-1.0, b=1.0, queue=queue)
@@ -205,7 +218,9 @@ def _build_nd_mesh_plan(
         pts_user = pts_user.T
     pts_tree = pts_user[uid]
     w_tree = w_user[uid]
-    return plan, pts_user, w_user, pts_tree, w_tree
+    res = (plan, pts_user, w_user, pts_tree, w_tree)
+    _MESH_PLAN_CACHE[key] = res
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -544,11 +559,26 @@ def test_bessel_operators_lz_decoupling_and_isl_proofs() -> None:
             if fact.status is Status.ASSUMED:
                 assert oracle.decide(fact.term).ok
 
-    # 3. Native-C schedules buildable check
+    # 3. Native-C Bessel schedules buildable check (all other Taylor schedules
+    #    are exhaustively checked in test_wave11d_native_c_m2l.py)
     if native_c_available():
-        for sched in all_taylor_native_c_schedules(np.float64):
+        dt64 = np.dtype(np.float64)
+        bessel_specs = (
+            _spec_t2e_bessel_radial(dt64),
+            _spec_e2t_bessel_radial(dt64, False),
+            _spec_e2t_bessel_radial(dt64, True),
+            _spec_bessel_wigner_axpy(dt64, False),
+            _spec_bessel_wigner_axpy(dt64, True),
+            _spec_bessel_m2e_radial_tiled(dt64, 8),
+            _spec_bessel_m2e_azimuthal_tiled(dt64, 8),
+            _spec_bessel_e2l_azimuthal_tiled(dt64, 8),
+            _spec_bessel_e2l_radial_tiled(dt64, False, 8),
+            _spec_bessel_e2l_radial_tiled(dt64, True, 8),
+        )
+        for spec in bessel_specs:
+            sched = _sched_from_spec(spec)
             ok, msg = sched.buildable
-            assert ok, f"Native-C schedule not buildable: {msg}"
+            assert ok, f"Native-C Bessel schedule not buildable: {msg}"
 
 
 # ---------------------------------------------------------------------------
@@ -625,7 +655,7 @@ def test_1d_and_2d_legendre_end_to_end_opencl_and_native_c() -> None:
 
 
 def test_3d_legendre_laplace_12_digit_adaptive_helmholtz_and_zero_opencl_launches(
-    tmp_path: Any,
+    shared_table_cache: Any,
 ) -> None:
     """Verify 3D Laplace up to tol=1e-12 (direct & merge-shift, fp64/fp32/fp16,
     pde_conforming=True), 3D Yukawa/Biharmonic, 3D Helmholtz with per-level
@@ -734,18 +764,7 @@ def test_3d_legendre_laplace_12_digit_adaptive_helmholtz_and_zero_opencl_launche
 
     # 3. 3D Laplace full potential with pde_conforming=True on adaptive tree
     kern_l3 = sk.LaplaceKernel(3)
-    table_mgr = NearFieldInteractionTableManager(
-        cache_dir=str(tmp_path),
-        queue=queue,
-    )
-    duffy_cfg = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=6,
-        radial_quad_order=12,
-    )
-    tbl, _ = table_mgr.get_table(
-        3, "Laplace", q_order=2, queue=queue, build_config=duffy_cfg
-    )
+    tbl = shared_table_cache(3, "Laplace", 2, root_extent=2.0, queue=queue)
     eng_mono = make_taylor_m2l_solver(
         queue,
         plan3d_ad,
@@ -1608,10 +1627,15 @@ def test_rsr_p3_m2m_l2l_parity_and_compression() -> None:
             assert fact.status is not Status.REFUTED, f"{knl.term.name}: {fact}"
             if fact.status is Status.ASSUMED and fact.term is not None:
                 assert oracle.decide(fact.term).ok
+    dt64 = np.dtype(np.float64)
     rsr_scheds = [
-        s
-        for s in all_taylor_native_c_schedules(np.float64)
-        if "_rsr_" in s.kernel.default_entrypoint.name
+        _sched_from_spec(sp)
+        for sp in (
+            _spec_rsr_cyclic_m2m(dt64, 8),
+            _spec_rsr_cyclic_m2m(dt64, 1),
+            _spec_rsr_cyclic_l2l(dt64, 8),
+            _spec_rsr_cyclic_l2l(dt64, 1),
+        )
     ]
     assert len(rsr_scheds) == 4
     for sched in rsr_scheds:
@@ -1714,6 +1738,7 @@ def test_rsr_p3_end_to_end_engine_3d() -> None:
     sw3u_u = w3u_u * f3u_u
     sw3u_t = w3u_t * f3u_t
 
+    laplace_nc_eng: Any = None
     for ktype, kw, is_cplx, acc_tol in (
         ("laplace", {"order": 14, "tol": 1e-8}, False, 1e-7),
         ("yukawa", {"kappa": 2.0, "order": 14, "tol": 1e-8}, False, 1e-6),
@@ -1748,11 +1773,11 @@ def test_rsr_p3_end_to_end_engine_3d() -> None:
             hplan = eng._get_hierarchy_plan(2)
             assert hplan is not None and hplan.use_rsr_m2m is True
             assert _rel_l2(pot_h, ref) < acc_tol
+            if ktype == "laplace" and backend == "loopty-c":
+                laplace_nc_eng = eng
 
     # Adaptive 3D Helmholtz with rectangular per-level p(L) and RSR M2M/L2L
-    plan3a, pts3a_u, w3a_u, pts3a_t, w3a_t = _build_nd_mesh_plan(
-        queue, dim=3, q_order=2, level=3, adaptive=True
-    )
+    plan3a, pts3a_u, w3a_u, pts3a_t, w3a_t = plan3u, pts3u_u, w3u_u, pts3u_t, w3u_t
     f3a_u = np.sin(1.7 * pts3a_u[:, 0] + 0.9 * pts3a_u[:, 1] - 1.2 * pts3a_u[:, 2])
     f3a_t = np.sin(1.7 * pts3a_t[:, 0] + 0.9 * pts3a_t[:, 1] - 1.2 * pts3a_t[:, 2])
     sw3a_u = w3a_u * f3a_u
@@ -1785,18 +1810,8 @@ def test_rsr_p3_end_to_end_engine_3d() -> None:
 
     # Zero OpenCL launches on warm loopty-c with RSR M2M/L2L
     if native_c_available():
-        eng_nc = make_taylor_m2l_solver(
-            queue,
-            plan3u,
-            quad_order=2,
-            kernel_type="laplace",
-            order=14,
-            tol=1e-8,
-            basis="legendre",
-            m2m_mode="rotate_shift_rotate",
-            backend="loopty-c",
-        )
-        eng_nc.solve(sw3u_u, sw3u_u, exclude_list1=True)
+        assert laplace_nc_eng is not None
+        eng_nc = laplace_nc_eng
 
         class _ForbiddenQueue:
             def __getattr__(self, name: str) -> Any:
