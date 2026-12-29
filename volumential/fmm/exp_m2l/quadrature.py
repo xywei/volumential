@@ -525,8 +525,8 @@ def select_exp_m2l_order(tol: float, *, kappa_b: float = 0.0) -> int:
     if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
         raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")
     # Measured 3D volume FMM List-2 error scales as ~0.02 * (0.525)^p across
-    # p = 7..36 (1e-2->4, 1e-3->7, 1e-5->12, 1e-6->16, 1e-7->19, 1e-8->23,
-    # 1e-9->26, 1e-10->30, 1e-11->33, 1e-12->36).
+    # p = 4..36 (1e-2->4, 1e-3->5, 1e-4->9, 1e-5->12, 1e-6->16, 1e-7->19,
+    # 1e-8->23, 1e-9->27, 1e-10->30, 1e-11->34, 1e-12->36).
     base_p = math.ceil(math.log(50.0 * tol_f) / math.log(0.525))
     extra = math.ceil(0.35 * max(0.0, float(kappa_b)))
     return max(4, min(36, base_p + extra))

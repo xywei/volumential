@@ -18,6 +18,7 @@ from pytools.obj_array import new_1d as obj_array_1d
 from volumential._runtime.device import resolve_transform_kind
 from volumential._runtime.precision import (
     PrecisionReport,
+    auto_precision_tol_for_quad_order,
     device_supports_fp16,
     per_box_rescale,
     resolve_precision,
@@ -216,7 +217,29 @@ def _resolve_precision_state_impl(
     cfg = self.config
     wrangler_dtype = np.dtype(dtype)
     is_cplx = wrangler_dtype.kind == "c"
-    eff_tol = float(cfg.precision_tol) if cfg.precision_tol is not None else (1e-5 if q <= 4 else 1e-9)
+    req_tol = (
+        float(cfg.precision_tol)
+        if cfg.precision_tol is not None
+        else (1e-5 if q <= 4 else 1e-9)
+    )
+    dim_w = int(
+        getattr(
+            getattr(self.wrangler, "geometry", None),
+            "dim",
+            getattr(getattr(self.wrangler, "tree", None), "dimensions", 3),
+        )
+    )
+    eff_tol = (
+        auto_precision_tol_for_quad_order(
+            req_tol,
+            quad_order=q,
+            dim=dim_w,
+            pde_conforming=True,
+            fp64_max_tol=self._precision_policy.fp64_max_tol,
+        )
+        if cfg.precision == "auto"
+        else req_tol
+    )
     auto_cpu_native = (
         cfg.effective_backend == "loopty-c" and cfg.precision == "auto"
     )
@@ -232,6 +255,11 @@ def _resolve_precision_state_impl(
         is_complex=is_cplx,
         policy=self._precision_policy,
     )
+    fb_reason = base_report.fallback_reason
+    rep_eps = base_report.eps
+    if eff_tol < req_tol and base_report.resolved == "fp64":
+        rep_eps = req_tol
+        fb_reason = "high_order_fp32_conditioning"
     resolved_mode = base_report.resolved
     if wrangler_dtype in (np.dtype(np.float32), np.dtype(np.complex64)) and resolved_mode == "fp64":
         resolved_mode = "fp32"
@@ -265,10 +293,10 @@ def _resolve_precision_state_impl(
         storage_dtype=base_report.storage_dtype,
         vram_ratio_vs_fp64=vram_ratios[resolved_mode],
         stage_dtypes=pde_stages,
-        eps=base_report.eps,
+        eps=rep_eps,
         source=base_report.source,
         dynamic_range_safety_margin=base_report.dynamic_range_safety_margin,
-        fallback_reason=base_report.fallback_reason,
+        fallback_reason=fb_reason,
     )
     self.precision_mode = resolved_mode
     self.wrangler_dtype = wrangler_dtype
@@ -1271,6 +1299,26 @@ def _setup_common_impl(
         device_kind=tf_kind_svd,
         orbit_resident=use_orbit_resident,
     )
+    if eff_svd_tol is not None and cfg.orbit_svd_tol == "auto":
+        # Scale the automatic modal SVD cutoff by the exact 2->inf nodal
+        # amplification norm ||V_H||_{2->inf} of the target basis (which
+        # grows as ~0.15*q^3 in 3D, e.g. ~164 at q=10) so pointwise L^inf
+        # error stays within the requested tolerance on multi-scale sources.
+        v_mats = (
+            (V_H_base_unit,)
+            if (is_homogeneous and V_H_base_unit is not None)
+            else tuple(V_H_base_by_lev.values())
+        )
+        vh_2_to_inf = max(
+            (
+                float(np.max(np.linalg.norm(vm, axis=1)))
+                for vm in v_mats
+                if vm.size
+            ),
+            default=1.0,
+        )
+        if vh_2_to_inf > 1.0:
+            eff_svd_tol = max(eff_svd_tol / vh_2_to_inf, 1e-15)
     self.resolved_orbit_svd_tol: float | None = eff_svd_tol
     use_svd_attempt = eff_svd_tol is not None
     R_H_base_unit = (

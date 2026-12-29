@@ -538,34 +538,41 @@ def _solve_impl(
                 return [np.asarray(to_host(self.queue, x)) for x in val]
             return [np.asarray(to_host(self.queue, val))]
 
-        def _scale_field(val: Any, factor: float) -> Any:
+        def _scale_field(val: Any, factor: float, *, divide: bool = False) -> Any:
             if isinstance(val, np.ndarray) and val.dtype == object:
-                return obj_array_1d([_scale_field(x, factor) for x in val])
-            if isinstance(val, (list, tuple)):
-                return type(val)(_scale_field(x, factor) for x in val)
-            if isinstance(val, cla.Array):
-                return cla.to_device(
-                    self.queue,
-                    np.ascontiguousarray(
-                        np.asarray(to_host(self.queue, val), dtype=self.dtype)
-                        * factor
-                    ),
+                return obj_array_1d(
+                    [_scale_field(x, factor, divide=divide) for x in val]
                 )
-            return np.ascontiguousarray(
-                np.asarray(val, dtype=self.dtype) * factor
+            if isinstance(val, (list, tuple)):
+                return type(val)(
+                    _scale_field(x, factor, divide=divide) for x in val
+                )
+            is_dev = isinstance(val, cla.Array)
+            arr_h = np.asarray(to_host(self.queue, val) if is_dev else val)
+            work_dt = (
+                np.complex128
+                if arr_h.dtype.kind == "c" or self.dtype.kind == "c"
+                else np.float64
             )
+            scaled = (
+                arr_h.astype(work_dt, copy=False) / factor
+                if divide
+                else arr_h.astype(work_dt, copy=False) * factor
+            )
+            out_h = np.ascontiguousarray(scaled, dtype=self.dtype)
+            return cla.to_device(self.queue, out_h) if is_dev else out_h
 
         host_inputs = _as_host_list(src_weights)
         if src_func is not src_weights:
             host_inputs.extend(_as_host_list(src_func))
-        if any(np.dtype(a.dtype).itemsize > 4 for a in host_inputs):
-            global_scale = compute_linear_rescale_factor(host_inputs)
+        global_scale = compute_linear_rescale_factor(host_inputs)
         if global_scale != 1.0:
-            inv_scale = 1.0 / global_scale
             same_obj = src_func is src_weights
-            src_weights = _scale_field(src_weights, inv_scale)
+            src_weights = _scale_field(src_weights, global_scale, divide=True)
             src_func = (
-                src_weights if same_obj else _scale_field(src_func, inv_scale)
+                src_weights
+                if same_obj
+                else _scale_field(src_func, global_scale, divide=True)
             )
 
     if list1_only or self.native_plan.out_of_core:
