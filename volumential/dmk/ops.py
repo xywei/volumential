@@ -30,11 +30,9 @@ import math
 import weakref
 from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
 from loopty import (
     Arr,
     Const,
@@ -78,6 +76,24 @@ from volumential._runtime.tensor_ops import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL DMK ops."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
+
+
 T_val = DType("T_val", default=Real, kind="inexact")
 T_src = DType("T_src", default=Real, kind="inexact")
 T_sym = DType("T_sym", default=Real, kind="inexact")
@@ -104,6 +120,7 @@ _SOG_TRANSPOSE_PERM_CACHE: dict[int, dict[int, cla.Array]] = {}
 
 def _get_sog_transpose_perm_dev(queue: cl.CommandQueue, q: int) -> cla.Array:
     """Return cached device int32 transpose permutation for ``(q, q)`` matrices."""
+    _, cla = _require_pyopencl()
     ctx = queue.context
     cid = id(ctx)
     ctx_cache = _SOG_TRANSPOSE_PERM_CACHE.get(cid)
@@ -1669,6 +1686,7 @@ def _resolve_out_buffer(
     allocate_now: bool = True,
 ) -> cla.Array | None:
     """Validate a caller-supplied output buffer or allocate a fresh one."""
+    _, cla = _require_pyopencl()
     if out_dev is not None:
         if not isinstance(out_dev, cla.Array):
             raise TypeError(f"{name} must be a pyopencl.array.Array")
@@ -1703,6 +1721,7 @@ def _finish_empty_out(
     fill_zero: bool,
 ) -> tuple[cla.Array, cl.Event]:
     """Finalize an empty/zero-work kernel launch with optional zero-fill."""
+    cl, _ = _require_pyopencl()
     if fill_zero:
         out_arr.fill(0, queue=queue, wait_for=events or None)
         events = collect_events(None, out_arr)
@@ -1746,6 +1765,7 @@ def _prepare_directional_neighbors(
     allocator: Any | None,
 ) -> tuple[list[cla.Array], list[cla.Array], list[cl.Event]]:
     """Return ``(safe_indices, has_masks, events)`` for directional neighbor passes."""
+    cl, cla = _require_pyopencl()
     if len(nbr_seq) != dim:
         raise ValueError(f"expected {dim} neighbor arrays, got {len(nbr_seq)}")
     safe_list: list[cla.Array] = []
@@ -1818,6 +1838,7 @@ def _prepare_pair_shift_ids(
     wait_for: Sequence[cl.Event] | None,
 ) -> tuple[list[cla.Array], list[cl.Event]]:
     """Return ``dim`` contiguous 1D integer shift-ID arrays of shape ``(n_pairs_val,)``."""
+    cl, cla = _require_pyopencl()
     if isinstance(pair_shift_ids_dev, (cla.Array, np.ndarray)):
         shape = pair_shift_ids_dev.shape
         if pair_shift_ids_dev.ndim != 2 or int(shape[1]) != dim:
@@ -1883,6 +1904,7 @@ def _run_chunked_sog_sweeps(
     has_p: list[cla.Array] | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Run chunked directional or self-only Box-DMK SOG sweeps + final reduction."""
+    _, cla = _require_pyopencl()
     is_dir = am_arr is not None
     bytes_per_m = max(1, n_leaves_val * n_rhs_val * n_q_val * val_dtype.itemsize)
     m_chunk = max(1, min(n_m_val, max(1, int(max_batch_bytes) // (2 * bytes_per_m))))
@@ -2024,6 +2046,7 @@ def pw_colleague_translate(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate diagonal colleague plane-wave translation on device."""
+    _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, _, n_out_val, pw_shape, n_k = _validate_pw_src_sym(
         queue, src_pw_dev, symbol_dev, wait_for
     )
@@ -2124,6 +2147,7 @@ def pw_directional_colleague_translate(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Factored 1D directional plane-wave colleague translation on a complete grid."""
+    _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, n_in_val, n_out_val, pw_shape, n_k = _validate_pw_src_sym(
         queue, src_pw_dev, symbol_dev, wait_for
     )
@@ -2357,6 +2381,7 @@ def box_dmk_sog_self(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate self-only Box-DMK Sum-of-Gaussians modes with zero neighbor reads."""
+    cl, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     a0_arr = ensure_contiguous_device(queue, a0_dev, wait_for=wait_for)
     cw_arr = ensure_contiguous_device(queue, c_weights_dev, wait_for=wait_for)
@@ -2505,6 +2530,7 @@ def box_dmk_csr_sog(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate adaptive 2:1 CSR Box-DMK Sum-of-Gaussians completely on device."""
+    _, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     mats_arr = ensure_contiguous_device(queue, mats_1d_dev, wait_for=wait_for)
     lw_arr = ensure_contiguous_device(queue, lev_weights_dev, wait_for=wait_for)
@@ -2639,6 +2665,7 @@ def box_dmk_apply_laplacian_tail(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Accumulate heat-semigroup tail ``sum_{n=0}^{N} gamma_n * (Delta^n f)`` on device."""
+    _, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     d2_arr = ensure_contiguous_device(queue, d2_dev, wait_for=wait_for)
     ih2_arr = ensure_contiguous_device(queue, inv_h2_dev, wait_for=wait_for)
@@ -2708,6 +2735,7 @@ def dmk_verify_uniform_leaf_axis(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Verify on device that every leaf's *ax* coordinates match *perm0* within *tol*."""
+    _, cla = _require_pyopencl()
     bad_counts_dev = cla.empty(queue, (int(leaf_block_dev.size),), dtype=np.int32)
     events = collect_events(
         wait_for, src_ax_2d_dev, leaf_block_dev, perm0_dev,
@@ -2738,6 +2766,7 @@ def dmk_fill_uniform_leaf_gather(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Fill ``(n_leaves, n_q)`` gather indices ``leaf_starts[b] + perm0[k]`` on device."""
+    _, cla = _require_pyopencl()
     n_leaves_val, n_q_val = int(leaf_starts_dev.size), int(perm0_dev.size)
     out_dev = cla.empty(queue, (n_leaves_val, n_q_val), dtype=np.dtype(idx_dtype), allocator=allocator)
     events = collect_events(wait_for, leaf_starts_dev, perm0_dev, out_dev)
@@ -2762,6 +2791,7 @@ def dmk_fill_contiguous_leaf_weights(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Fill contiguous 1D tree-order leaf quadrature weights directly on device."""
+    _, cla = _require_pyopencl()
     n_leaves_val, n_q_val = int(dfs_leaf_scales_dev.size), int(w_raw_order_dev.size)
     out_flat = cla.empty(
         queue, (n_leaves_val * n_q_val,), dtype=np.dtype(dfs_leaf_scales_dev.dtype), allocator=allocator
@@ -2795,6 +2825,7 @@ def pw_colleague_translate_batch(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate batched multi-RHS CSR colleague plane-wave translation on device."""
+    _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, n_rhs_val, _, n_out_val, pw_shape, n_k = _validate_pw_src_sym_batch(
         queue, src_pw_dev, symbol_dev, wait_for
     )
@@ -2895,6 +2926,7 @@ def pw_directional_colleague_translate_batch(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Batched multi-RHS factored 1D directional plane-wave colleague translation."""
+    _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, n_rhs_val, n_in_val, n_out_val, pw_shape, n_k = (
         _validate_pw_src_sym_batch(queue, src_pw_dev, symbol_dev, wait_for)
     )
@@ -3184,6 +3216,7 @@ def box_dmk_csr_sog_batch(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate batched multi-RHS adaptive 2:1 CSR Box-DMK SOG on ``(n_leaves, n_rhs, *q_shape)``."""
+    _, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     mats_arr = ensure_contiguous_device(queue, mats_1d_dev, wait_for=wait_for)
     lw_arr = ensure_contiguous_device(queue, lev_weights_dev, wait_for=wait_for)
@@ -3320,6 +3353,7 @@ def box_dmk_apply_laplacian_tail_batch(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Accumulate batched multi-RHS heat-semigroup tail on ``(n_leaves, n_rhs, *q_shape)``."""
+    _, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
     d2_arr = ensure_contiguous_device(queue, d2_dev, wait_for=wait_for)
     ih2_arr = ensure_contiguous_device(queue, inv_h2_dev, wait_for=wait_for)
@@ -3403,6 +3437,7 @@ def dmk_permute_channels(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Permute ``(n_ch, n_pts)`` along axis 1 on device in one launch."""
+    _, cla = _require_pyopencl()
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
     perm_arr = ensure_contiguous_device(queue, perm_dev, wait_for=wait_for)
     if src_arr.ndim != 2 or perm_arr.ndim != 1 or int(src_arr.shape[1]) != int(perm_arr.shape[0]):

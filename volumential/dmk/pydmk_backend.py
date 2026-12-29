@@ -35,13 +35,10 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.special import k0
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import to_host
 from volumential.dmk.kernels import (
@@ -49,11 +46,35 @@ from volumential.dmk.kernels import (
     StokesDMKKernel,
     YukawaDMKKernel,
 )
-from volumential.tables.list1 import FusedPointQuadList1Correction
-from volumential.tables.table import (
-    _extract_table_kernel_provenance,
-    _normalize_table_list,
-)
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL device transfers."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
+
+
+def _require_tables_opencl() -> tuple[Any, Any]:
+    """Lazily import ``volumential.tables`` OpenCL helpers with an actionable error."""
+    try:
+        from volumential.tables import list1 as tables_list1, table as tables_table
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(required by PyDMKVolumeSolver near-field table helpers)."
+        ) from exc
+    return tables_list1, tables_table
 
 
 #: Standard Flatiron ``dmk`` 1.0.0 ``ikernel`` integer identifiers.
@@ -452,7 +473,8 @@ def _validate_pydmk_table_provenance(
                 f"near_field_table[{idx}] has complex dtype {tbl_dtype} for "
                 f"real pydmk kernel {kernel_name!r}"
             )
-        tbl_family, tbl_params = _extract_table_kernel_provenance(tbl)
+        _, tables_table = _require_tables_opencl()
+        tbl_family, tbl_params = tables_table._extract_table_kernel_provenance(tbl)
         if expected_family is not None:
             if tbl_family is None:
                 raise ValueError(
@@ -1172,7 +1194,8 @@ class PyDMKVolumeSolver:
             inv[self.user_source_ids] = np.arange(self.n_pts, dtype=np.int64)
             self.sorted_target_ids = inv
 
-        tables = _normalize_table_list(near_field_table)
+        tables_list1, tables_table = _require_tables_opencl()
+        tables = tables_table._normalize_table_list(near_field_table)
         _validate_pydmk_table_provenance(tables, kernel_name, lam=lam_val)
 
         scale_cfg = {
@@ -1183,7 +1206,7 @@ class PyDMKVolumeSolver:
         }
         scale_rule, scaling_power, log_coeff = scale_cfg.get((kernel_name, k_dim), ("none", 0.0, 0.0))
 
-        self._list1_corr = FusedPointQuadList1Correction(
+        self._list1_corr = tables_list1.FusedPointQuadList1Correction(
             queue,
             tree,
             trav,
@@ -1258,14 +1281,15 @@ class PyDMKVolumeSolver:
             else self.particle_solver.evaluate(self.sources_tree, weighted)
         )
 
-        out_dev = cla.to_device(queue, np.ascontiguousarray(u_pt, dtype=np.float64))
-        f_dev = cla.to_device(queue, np.ascontiguousarray(f_tree, dtype=np.float64))
+        cla_mod = _require_pyopencl_array()
+        out_dev = cla_mod.to_device(queue, np.ascontiguousarray(u_pt, dtype=np.float64))
+        f_dev = cla_mod.to_device(queue, np.ascontiguousarray(f_tree, dtype=np.float64))
         self._list1_corr.accumulate(f_dev, out_dev, queue=queue).wait()
         if in_tree_order and return_device:
             return out_dev
         out_tree = out_dev.get(queue)
         out_final = out_tree if in_tree_order else out_tree[self.sorted_target_ids]
-        return cla.to_device(queue, np.ascontiguousarray(out_final)) if return_device else out_final
+        return cla_mod.to_device(queue, np.ascontiguousarray(out_final)) if return_device else out_final
 
 
 def make_pydmk_volume_solver(

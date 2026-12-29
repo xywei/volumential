@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import ref as weak_ref
 
 import numpy as np
@@ -41,9 +41,6 @@ from loopty import (
 )
 from loopty.math import cos, exp, log, rint, sin, sqrt, where
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import collect_events, inner_opencl_context
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
@@ -55,6 +52,24 @@ from volumential._runtime.schedule import (
     select_2d_schedule,
     specialize_schedule,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL ops."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 (
@@ -2578,6 +2593,7 @@ def _launch_compiled_opencl(
     args: dict[str, Any],
 ) -> cl.Event:
     """Compile (in a bounded LRU cache keyed by context + schedule) and launch."""
+    _, cla = _require_pyopencl()
     dev_arrays: list[Any] = []
     for val in args.values():
         if isinstance(val, cla.Array):
@@ -2617,6 +2633,7 @@ def launch_opencl_2d(
     args: dict[str, Any],
 ) -> cl.Event:
     """Launch a checked 2D OpenCL schedule from this module on *queue*."""
+    _require_pyopencl()
     sched = select_2d_schedule(
         sched_fn, queue, transform, int(inner_len), int(outer_len)
     )
@@ -2631,12 +2648,14 @@ def launch_opencl_1d(
     args: dict[str, Any],
 ) -> cl.Event:
     """Launch a checked 1D OpenCL schedule from this module on *queue*."""
+    _require_pyopencl()
     sp = specialize_schedule(sched, ("T_val", np.dtype(dtype)))
     return _launch_compiled_opencl(sp, queue, args)
 
 
 def to_cl(queue: cl.CommandQueue, ary: np.ndarray) -> cla.Array:
     """Upload a contiguous NumPy array onto *queue*."""
+    _, cla = _require_pyopencl()
     return cla.to_device(queue, np.ascontiguousarray(ary))
 
 

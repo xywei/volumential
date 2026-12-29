@@ -24,14 +24,11 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 from loopty import Rows
-
-import pyopencl as cl
-import pyopencl.array as cla
-from sumpy.array_context import PyOpenCLArrayContext
+from numpy.polynomial.legendre import leggauss
 
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import (
@@ -50,13 +47,6 @@ from volumential.fmm.pde_recurrence import (
     p2m_laplace_2d,
     p2m_laplace_3d,
     p2m_yukawa_3d,
-)
-from volumential.fmm.taylor_m2l import (
-    R_CUBE_CIRCUM,
-    SO3BasisSpec,
-    TaylorM2LConfig,
-    TaylorM2LFarFieldEngine,
-    build_1d_dyadic_plan,
 )
 from volumential.fmm.unified_boxcode.kernels import (
     compile_anterpolate_tab_c,
@@ -87,10 +77,26 @@ from volumential.fmm.unified_boxcode.windows import (
     VALID_WINDOW_KINDS,
     KernelKind,
     WindowKind,
+    eval_free_space_kernel,
     select_window_parameters,
 )
-from volumential.mesh.meshgen import MeshGen2D, MeshGen3D
-from volumential.mesh.tree import build_particle_tree_from_box_tree
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL ops."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 BackendChoice = Literal["auto", "opencl", "loopty-c"]
@@ -318,6 +324,18 @@ class _TaylorFarFieldBridge:
         h = partition.h
         n_side = partition.n_side
 
+        try:
+            from volumential.fmm.taylor_m2l import (
+                TaylorM2LConfig,
+                TaylorM2LFarFieldEngine,
+                build_1d_dyadic_plan,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "Install volumential[gpu] for OpenCL support "
+                "(required by TaylorM2LFarFieldEngine far-field bridge)."
+            ) from exc
+
         if self.dim == 1:
             plan_1d, _, _ = build_1d_dyadic_plan(
                 queue,
@@ -328,6 +346,16 @@ class _TaylorFarFieldBridge:
             )
             tree_or_plan: Any = plan_1d
         elif self.dim == 2:
+            try:
+                from sumpy.array_context import PyOpenCLArrayContext
+
+                from volumential.mesh.meshgen import MeshGen2D
+                from volumential.mesh.tree import build_particle_tree_from_box_tree
+            except ImportError as exc:
+                raise ImportError(
+                    "Install volumential[gpu,bie] (or volumential[inducer]) "
+                    "for OpenCL/boxtree support required by _TaylorFarFieldBridge."
+                ) from exc
             actx = PyOpenCLArrayContext(queue)
             mesh2 = MeshGen2D(
                 self.q_far,
@@ -340,6 +368,16 @@ class _TaylorFarFieldBridge:
                 actx, mesh2.boxtree, mesh2.get_q_points()
             )
         else:
+            try:
+                from sumpy.array_context import PyOpenCLArrayContext
+
+                from volumential.mesh.meshgen import MeshGen3D
+                from volumential.mesh.tree import build_particle_tree_from_box_tree
+            except ImportError as exc:
+                raise ImportError(
+                    "Install volumential[gpu,bie] (or volumential[inducer]) "
+                    "for OpenCL/boxtree support required by _TaylorFarFieldBridge."
+                ) from exc
             actx = PyOpenCLArrayContext(queue)
             mesh3 = MeshGen3D(
                 self.q_far,
@@ -436,6 +474,8 @@ class _TaylorFarFieldBridge:
         """Compute diagonal scaling mapping Wave-14d scattered recurrence
         modes directly into the leaf basis of :attr:`engine`.
         """
+        from volumential.fmm.taylor_m2l import R_CUBE_CIRCUM, SO3BasisSpec
+
         bas = self.engine.basis_for_level(self.level)
         if not isinstance(bas, SO3BasisSpec):
             return np.ones(bas.n_modes, dtype=np.float64)
@@ -827,6 +867,7 @@ class _TaylorFarFieldBridge:
                 )
             return q_c
 
+        _, cla = _require_pyopencl()
         dt = np.dtype(np.float64)
         offs_dev = to_cl(self.queue, partition.box_offsets)
         q_dev = cla.empty(self.queue, (nb, nq), dtype=dt)
@@ -931,6 +972,7 @@ class _TaylorFarFieldBridge:
             for a in range(dim)
         ]
 
+        _, cla = _require_pyopencl()
         dt = np.dtype(np.float64)
         offs_dev = to_cl(self.queue, partition.box_offsets)
         pot_dev = cla.empty(self.queue, (n_pts,), dtype=dt)
@@ -976,6 +1018,7 @@ class _TaylorFarFieldBridge:
             out = np.empty((m_rows, n_cols), dtype=np.float64)
             compile_dense_gemm_c("float64")(mat_a, mat_b, out)
             return out
+        _, cla = _require_pyopencl()
         c_dev = cla.empty(self.queue, (m_rows, n_cols), dtype=np.float64)
         evt = launch_opencl_2d(
             unified_dense_gemm_schedule,
@@ -1013,11 +1056,11 @@ class _TaylorFarFieldBridge:
                 s0 = int(self.leaf_src_starts[ti])
                 src_flat[s0 : s0 + n_q] = q_gl_chan[oi]
 
-        src_arg: Any = (
-            src_flat
-            if self.backend == "loopty-c"
-            else cla.to_device(self.queue, src_flat)
-        )
+        if self.backend == "loopty-c":
+            src_arg: Any = src_flat
+        else:
+            _, cla = _require_pyopencl()
+            src_arg = cla.to_device(self.queue, src_flat)
         ad = self.engine.traversal
         mp, _ = self.engine.form_multipoles(
             ad.level_start_source_box_nrs, ad.source_boxes, (src_arg,)
@@ -1148,6 +1191,229 @@ class _TaylorFarFieldBridge:
         return pot_far, (time.perf_counter() - t0) * 1e3
 
 
+class _NativeCPUFarFieldBridge:
+    """Pure-CPU Loopty-C List-2+ far-field bridge without OpenCL or boxtree."""
+
+    def __init__(
+        self,
+        partition: BoxPartition,
+        *,
+        q_far: int,
+        config: UnifiedBoxCodeConfig,
+    ) -> None:
+        self.dim = partition.dim
+        self.level = partition.level
+        self.q_far = int(q_far)
+        self.n_q_far = int(self.q_far**self.dim)
+        self.kernel_type: KernelKind = config.kernel_type
+        self.kernel_param: float = config.kernel_param
+        self.is_complex_kernel = self.kernel_type == "helmholtz"
+
+        gl_x, _ = leggauss(self.q_far)
+        grids = np.meshgrid(*([gl_x] * self.dim), indexing="ij")
+        self.xi_gl = np.ascontiguousarray(
+            np.stack([g.ravel() for g in grids], axis=-1), dtype=np.float64
+        )
+        m_c2g, full_modes = _cheb_to_gl_transfer_matrix(
+            self.xi_gl, self.dim, self.q_far
+        )
+        self.m_c2g_t = np.ascontiguousarray(m_c2g.T, dtype=np.float64)
+        self.m_g2c_t = np.ascontiguousarray(m_c2g, dtype=np.float64)
+        self.mode_axes = tuple(
+            np.ascontiguousarray(full_modes[:, a], dtype=np.int32)
+            for a in range(self.dim)
+        )
+
+    def _run_anterp_far(
+        self,
+        partition: BoxPartition,
+        w_real: np.ndarray,
+        cheb_tables: tuple[np.ndarray, ...],
+    ) -> np.ndarray:
+        """Anterpolate real point weights to full ``q_far^d`` Chebyshev modes."""
+        nb = partition.n_boxes
+        nq = self.n_q_far
+        dim = self.dim
+        knl = compile_anterpolate_tab_c(dim, np.dtype(np.float64))
+        q_c = np.empty((nb, nq), dtype=np.float64)
+        w_rows = Rows(
+            np.ascontiguousarray(w_real, dtype=np.float64),
+            offsets=partition.box_offsets,
+        )
+        zero = np.float64(0.0)
+        if dim == 1:
+            knl(
+                cheb_tables[0],
+                w_rows,
+                partition.box_pids,
+                self.mode_axes[0],
+                zero,
+                q_c,
+            )
+        elif dim == 2:
+            knl(
+                cheb_tables[0],
+                cheb_tables[1],
+                w_rows,
+                partition.box_pids,
+                self.mode_axes[0],
+                self.mode_axes[1],
+                zero,
+                q_c,
+            )
+        else:
+            knl(
+                cheb_tables[0],
+                cheb_tables[1],
+                cheb_tables[2],
+                w_rows,
+                partition.box_pids,
+                self.mode_axes[0],
+                self.mode_axes[1],
+                self.mode_axes[2],
+                zero,
+                q_c,
+            )
+        return q_c
+
+    def _run_interp_far(
+        self,
+        partition: BoxPartition,
+        u_c: np.ndarray,
+        cheb_tables: tuple[np.ndarray, ...],
+    ) -> np.ndarray:
+        """Interpolate full ``q_far^d`` Chebyshev far-field potentials to points."""
+        dim = self.dim
+        n_pts = len(partition.pts_sorted)
+        knl = compile_interpolate_tab_c(dim, np.dtype(np.float64))
+        pot = np.empty(n_pts, dtype=np.float64)
+        p_rows = Rows(pot, offsets=partition.box_offsets)
+        w_zero = Rows(
+            np.zeros(n_pts, dtype=np.float64), offsets=partition.box_offsets
+        )
+        kz = np.float64(0.0)
+        u_contig = np.ascontiguousarray(u_c, dtype=np.float64)
+        if dim == 1:
+            knl(
+                cheb_tables[0],
+                w_zero,
+                partition.box_pids,
+                self.mode_axes[0],
+                kz,
+                u_contig,
+                p_rows,
+            )
+        elif dim == 2:
+            knl(
+                cheb_tables[0],
+                cheb_tables[1],
+                w_zero,
+                partition.box_pids,
+                self.mode_axes[0],
+                self.mode_axes[1],
+                kz,
+                u_contig,
+                p_rows,
+            )
+        else:
+            knl(
+                cheb_tables[0],
+                cheb_tables[1],
+                cheb_tables[2],
+                w_zero,
+                partition.box_pids,
+                self.mode_axes[0],
+                self.mode_axes[1],
+                self.mode_axes[2],
+                kz,
+                u_contig,
+                p_rows,
+            )
+        return pot
+
+    def _run_gemm(self, mat_a: np.ndarray, mat_b: np.ndarray) -> np.ndarray:
+        """Apply transfer GEMM via Loopty-C."""
+        knl = compile_dense_gemm_c(np.dtype(np.float64))
+        out = np.empty((mat_a.shape[0], mat_b.shape[1]), dtype=np.float64)
+        knl(
+            np.ascontiguousarray(mat_a, dtype=np.float64),
+            np.ascontiguousarray(mat_b, dtype=np.float64),
+            out,
+        )
+        return out
+
+    def evaluate(
+        self, partition: BoxPartition, w_sorted: np.ndarray
+    ) -> tuple[np.ndarray, float]:
+        """Evaluate exact List-2+ far field on *partition* purely on CPU."""
+        t0 = time.perf_counter()
+        is_cplx_w = bool(np.iscomplexobj(w_sorted))
+        is_cplx_out = self.is_complex_kernel or is_cplx_w
+        cheb_tabs = build_cheb_tables_c(partition, self.q_far)
+
+        w_re = np.ascontiguousarray(np.real(w_sorted), dtype=np.float64)
+        q_gl_re = self._run_gemm(
+            self._run_anterp_far(partition, w_re, cheb_tabs), self.m_c2g_t
+        )
+        if is_cplx_w:
+            w_im = np.ascontiguousarray(np.imag(w_sorted), dtype=np.float64)
+            q_gl_im = self._run_gemm(
+                self._run_anterp_far(partition, w_im, cheb_tabs), self.m_c2g_t
+            )
+            q_gl: np.ndarray = q_gl_re + 1j * q_gl_im
+        else:
+            q_gl = q_gl_re
+
+        nb = partition.n_boxes
+        nq = self.n_q_far
+        dim = self.dim
+        x_gl = (
+            partition.box_centers[:, None, :]
+            + (0.5 * partition.h) * self.xi_gl[None, :, :]
+        )
+        ijk = partition.box_ijk
+        u_gl = np.zeros(
+            (nb, nq), dtype=np.complex128 if is_cplx_out else np.float64
+        )
+
+        for bt in range(nb):
+            far_src = np.flatnonzero(
+                np.max(np.abs(ijk - ijk[bt]), axis=1) >= 2
+            )
+            if far_src.size == 0:
+                continue
+            src_pts = x_gl[far_src].reshape(-1, dim)
+            diff = x_gl[bt][:, None, :] - src_pts[None, :, :]
+            dist = np.linalg.norm(diff, axis=-1)
+            k_mat = eval_free_space_kernel(
+                dist,
+                dim=dim,
+                kernel_type=self.kernel_type,
+                param=self.kernel_param,
+            )
+            u_gl[bt] = k_mat @ q_gl[far_src].ravel()
+
+        if is_cplx_out:
+            u_c_re = self._run_gemm(
+                np.ascontiguousarray(np.real(u_gl), dtype=np.float64),
+                self.m_g2c_t,
+            )
+            u_c_im = self._run_gemm(
+                np.ascontiguousarray(np.imag(u_gl), dtype=np.float64),
+                self.m_g2c_t,
+            )
+            pot_far: np.ndarray = self._run_interp_far(
+                partition, u_c_re, cheb_tabs
+            ) + 1j * self._run_interp_far(partition, u_c_im, cheb_tabs)
+        else:
+            u_c = self._run_gemm(
+                np.ascontiguousarray(u_gl, dtype=np.float64), self.m_g2c_t
+            )
+            pot_far = self._run_interp_far(partition, u_c, cheb_tabs)
+
+        return pot_far, (time.perf_counter() - t0) * 1e3
+
+
 # ---------------------------------------------------------------------------
 # 2. Unified Box-Code Engine (Point, Layer, and Volume Potentials)
 # ---------------------------------------------------------------------------
@@ -1159,7 +1425,9 @@ class UnifiedBoxCodeSolver:
     Parameters
     ----------
     queue:
-        PyOpenCL command queue (used for tree setup and ``backend="opencl"``).
+        Optional PyOpenCL command queue (required for ``backend="opencl"`` and
+        OpenCL/``TaylorM2L`` tree bridges; may be ``None`` for pure-CPU
+        ``backend="loopty-c"`` solves).
     config:
         :class:`UnifiedBoxCodeConfig` controlling dimension, kernel, tolerance,
         window family, List-1 mode, and execution backend.
@@ -1167,13 +1435,20 @@ class UnifiedBoxCodeSolver:
 
     def __init__(
         self,
-        queue: cl.CommandQueue,
+        queue: cl.CommandQueue | None = None,
         config: UnifiedBoxCodeConfig | None = None,
     ) -> None:
-        self.queue = queue
         self.config = UnifiedBoxCodeConfig() if config is None else config
+        if self.config.effective_backend == "opencl":
+            _require_pyopencl()
+            if queue is None:
+                raise ValueError(
+                    "UnifiedBoxCodeSolver(backend='opencl') requires an OpenCL "
+                    "command queue; pass queue=... or use backend='loopty-c'."
+                )
+        self.queue = queue
         self._far_bridge_cache: dict[
-            tuple[int, int, float], _TaylorFarFieldBridge
+            tuple[int, int, float], _TaylorFarFieldBridge | _NativeCPUFarFieldBridge
         ] = {}
 
     def _choose_level(self, n_pts: int) -> int:
@@ -1187,13 +1462,18 @@ class UnifiedBoxCodeSolver:
 
     def _get_far_bridge(
         self, partition: BoxPartition, q_far: int
-    ) -> _TaylorFarFieldBridge:
-        """Return cached :class:`_TaylorFarFieldBridge` for ``(level, q_far, w)``."""
+    ) -> _TaylorFarFieldBridge | _NativeCPUFarFieldBridge:
+        """Return cached far-field bridge for ``(level, q_far, w)``."""
         key = (partition.level, int(q_far), round(partition.domain_width, 12))
         if key not in self._far_bridge_cache:
-            self._far_bridge_cache[key] = _TaylorFarFieldBridge(
-                self.queue, partition, q_far=q_far, config=self.config
-            )
+            if self.queue is None:
+                self._far_bridge_cache[key] = _NativeCPUFarFieldBridge(
+                    partition, q_far=q_far, config=self.config
+                )
+            else:
+                self._far_bridge_cache[key] = _TaylorFarFieldBridge(
+                    self.queue, partition, q_far=q_far, config=self.config
+                )
         return self._far_bridge_cache[key]
 
     def solve_points(
@@ -1413,6 +1693,16 @@ class UnifiedBoxCodeSolver:
                 )
             t0 = time.perf_counter()
             backend = self.config.effective_backend
+            try:
+                from volumential.fmm.taylor_m2l import (
+                    TaylorM2LConfig,
+                    TaylorM2LFarFieldEngine,
+                )
+            except ImportError as exc:
+                raise ImportError(
+                    "Install volumential[gpu] for OpenCL support "
+                    "(required by solve_volume(..., tree=..., quad_order=...))."
+                ) from exc
             is_cplx_k = self.config.kernel_type == "helmholtz"
             t_cfg = TaylorM2LConfig(
                 tol=self.config.tol,
@@ -1423,6 +1713,11 @@ class UnifiedBoxCodeSolver:
                 backend=backend,
                 use_native_c=(backend == "loopty-c"),
             )
+            if self.queue is None:
+                raise ValueError(
+                    "solve_volume(..., tree=..., quad_order=...) requires an "
+                    "OpenCL command queue."
+                )
             engine = TaylorM2LFarFieldEngine(
                 self.queue,
                 tree,
@@ -1439,12 +1734,13 @@ class UnifiedBoxCodeSolver:
             )
 
             def _run_native_channel(wc: np.ndarray, fc: np.ndarray) -> np.ndarray:
-                w_arg: Any = (
-                    wc if backend == "loopty-c" else cla.to_device(self.queue, wc)
-                )
-                f_arg: Any = (
-                    fc if backend == "loopty-c" else cla.to_device(self.queue, fc)
-                )
+                if backend == "loopty-c":
+                    w_arg: Any = wc
+                    f_arg: Any = fc
+                else:
+                    _, cla_mod = _require_pyopencl()
+                    w_arg = cla_mod.to_device(self.queue, wc)
+                    f_arg = cla_mod.to_device(self.queue, fc)
                 return np.asarray(to_host(self.queue, engine.solve(w_arg, f_arg)))
 
             if not is_cplx_k and (np.iscomplexobj(w_arr) or np.iscomplexobj(f_arr)):
@@ -1482,7 +1778,7 @@ class UnifiedBoxCodeSolver:
 
 
 def make_unified_boxcode_solver(
-    queue: cl.CommandQueue,
+    queue: cl.CommandQueue | None = None,
     *,
     dim: int = 3,
     tol: float = 1e-6,

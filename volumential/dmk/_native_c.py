@@ -9,15 +9,18 @@ directly on host NumPy arrays via :mod:`volumential._runtime.native_c_backend`
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows
 
-import pyopencl.array as cla
+
+if TYPE_CHECKING:
+    import pyopencl.array as cla
 
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import (
@@ -1791,6 +1794,27 @@ def eval_box_dmk_local_native_c(
 # {{{ Full 7-stage Native-C DMKBoxTreeSolver evaluation driver
 
 
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl.array.Array`` lazily."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL device transfers."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
+
+
 def _coerce_to_tree_host(
     solver: Any,
     st: _DMKNativeCState,
@@ -1805,7 +1829,7 @@ def _coerce_to_tree_host(
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Coerce *arr* to contiguous host tree-order ndarray without OpenCL launches."""
     host = (
-        to_host(solver.queue, arr) if isinstance(arr, cla.Array) else np.asarray(arr)
+        to_host(solver.queue, arr) if _is_cl_array(arr) else np.asarray(arr)
     )
     if flatten_1d:
         host = host.ravel()
@@ -2133,7 +2157,7 @@ def eval_dmk_solver_native_c(
     )
 
     is_1d_input = False
-    q_in: Any = charges if isinstance(charges, cla.Array) else np.asarray(charges)
+    q_in: Any = charges if _is_cl_array(charges) else np.asarray(charges)
     in_dtype_orig = np.dtype(q_in.dtype)
     if q_in.ndim == 1:
         if solver.n_in != 1:
@@ -2143,7 +2167,7 @@ def eval_dmk_solver_native_c(
 
     # Dynamic-range / overflow safety guard for host inputs in narrow modes
     if (
-        not isinstance(q_in, cla.Array)
+        not _is_cl_array(q_in)
         and solver.precision_mode in ("fp16", "fp32", "mixed")
         and _stage_snapshots is None
     ):
@@ -3110,14 +3134,20 @@ def eval_dmk_solver_native_c(
                     )
             else:
                 # Generic external OpenCL local_evaluator callback fallback
+                cla_mod = _require_pyopencl_array()
                 q = solver.queue
-                out_dev = cla.to_device(q, out_pot_tree)
+                if q is None:
+                    raise ValueError(
+                        "An OpenCL command queue is required for an external OpenCL "
+                        "local_evaluator callback."
+                    )
+                out_dev = cla_mod.to_device(q, out_pot_tree)
                 weighted = (
                     local_charges
                     if local_weights is None
                     else np.ascontiguousarray(local_charges * local_weights[None, :])
                 )
-                w_dev = cla.to_device(q, weighted)
+                w_dev = cla_mod.to_device(q, weighted)
                 solver.local_evaluator(solver, w_dev, out_dev, q)
                 out_pot_tree = np.ascontiguousarray(out_dev.get(queue=q))
         else:
@@ -3164,7 +3194,12 @@ def eval_dmk_solver_native_c(
     if is_1d_input and solver.n_out == 1:
         pot_out = pot_out.reshape(solver.n_pts)
     if return_device:
-        return cla.to_device(solver.queue, np.ascontiguousarray(pot_out))
+        cla_mod = _require_pyopencl_array()
+        if solver.queue is None:
+            raise ValueError(
+                "return_device=True requires an OpenCL command queue."
+            )
+        return cla_mod.to_device(solver.queue, np.ascontiguousarray(pot_out))
     return pot_out
 
 

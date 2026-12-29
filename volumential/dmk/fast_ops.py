@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import (
@@ -59,9 +59,6 @@ from loopty.math import (
     where,
 )
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import (
     attach_event,
     choose_gpu_2d_wg,
@@ -74,6 +71,24 @@ from volumential._runtime.tensor_ops import (
     _launch_with_wg_fallback,
     contract_axis,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL DMK ops."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 T_val = DType("T_val", default=Real, kind="inexact")
@@ -1783,6 +1798,7 @@ def dmk_sym_proxy2pw_3d(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate 3D real -> complex symmetric Proxy2PW via even/odd real splitting."""
+    cl, cla = _require_pyopencl()
     n_b, n_ch_val = int(src_proxy_dev.shape[0]), int(src_proxy_dev.shape[1])
     n_p_val = int(src_proxy_dev.shape[2])
     n_full_val, _, n_nh_val = pw_shape
@@ -1952,6 +1968,7 @@ def dmk_sym_pw2proxy_3d(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Evaluate 3D complex -> real symmetric PW2Proxy via even/odd real splitting."""
+    cl, cla = _require_pyopencl()
     n_b, n_ch_val = int(loc_pw_dev.shape[0]), int(loc_pw_dev.shape[1])
     n_full_val = int(loc_pw_dev.shape[2])
     n_nh_val = int(loc_pw_dev.shape[4])
@@ -2128,6 +2145,7 @@ def scatter_pack_fp16_boxes(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Fused indexed box FP16 (optionally accumulating) rescale and scatter."""
+    cl, _ = _require_pyopencl()
     src_arr = ensure_contiguous_device(queue, src_dev)
     idx_arr = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for)
     n_sel_val, n_ch_val = int(src_arr.shape[0]), int(src_arr.shape[1])
@@ -2169,6 +2187,7 @@ def transpose_3d_batch(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Transpose a batch of ``(M, q, q)`` matrices on device without host sync."""
+    cl, cla = _require_pyopencl()
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
     n_m_val, q0, q1 = (
         int(src_arr.shape[0]),
@@ -2216,6 +2235,7 @@ def dmk_real_contract_axis(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Batched real 1D contraction (vectorized CPU or GPU ``contract_axis``)."""
+    _, cla = _require_pyopencl()
     transform_kind, _ = resolve_transform_kind(queue, transform)
     if transform_kind == "gpu":
         return contract_axis(
@@ -2277,6 +2297,7 @@ def dmk_gather_octants_3d(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Gather 8 octant children for a parent batch into ``(nb, ch, 2,p,2,p,2,p)``."""
+    _, cla = _require_pyopencl()
     n_b = int(oct_slots_dev.shape[0])
     n_ch_val = int(src_proxy_dev.shape[1])
     n_p_val = int(src_proxy_dev.shape[2])
@@ -2397,6 +2418,7 @@ def dmk_gather_octant_leaves_3d(
     allocator: Any | None = None,
 ) -> tuple[cla.Array, cl.Event]:
     """Gather 8 octant leaves for a parent chunk into ``(nb, ch, 2,q,2,q,2,q)``."""
+    _, cla = _require_pyopencl()
     n_b = int(oct_gidx_dev.shape[0])
     n_ch_val = int(charges_tree_dev.shape[0])
     q = int(q_order)

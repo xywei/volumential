@@ -11,12 +11,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.precision import (
     PrecisionPolicy,
@@ -31,19 +28,25 @@ from volumential.dmk.kernels import (
 )
 from volumential.dmk.solver import DMKBoxTreeSolver, _resolve_plan_sigma
 from volumential.dmk.splitting import DMKPlanSpec, select_dmk_parameters
-from volumential.tables.list1 import (
-    _extract_list1_tree_host,
-    _finalize_fused_list1_orbit_plan,
-    _validate_near_field_tables,
-    execute_list1_loopy,
-    execute_list1_loopy_batch,
-)
-from volumential.tables.table import (
-    NearFieldInteractionTable,
-    _extract_table_kernel_provenance,
-    _normalize_table_list,
-    _unpack_raw_orbit_matrices,
-)
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+    from volumential.tables.table import NearFieldInteractionTable
+
+
+def _require_tables_opencl() -> tuple[Any, Any]:
+    """Lazily import ``volumential.tables`` OpenCL helpers with an actionable error."""
+    try:
+        from volumential.tables import list1 as tables_list1, table as tables_table
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(required by VolumeDMKList1Evaluator near-field table helpers)."
+        ) from exc
+    return tables_list1, tables_table
 
 
 def _validate_table_kernel_match(
@@ -71,7 +74,8 @@ def _validate_table_kernel_match(
         if expected_family is None:
             continue
 
-        tbl_family, tbl_params = _extract_table_kernel_provenance(tbl)
+        _, tables_table = _require_tables_opencl()
+        tbl_family, tbl_params = tables_table._extract_table_kernel_provenance(tbl)
         if tbl_family is None:
             raise ValueError(
                 f"near_field_table[{idx}] does not carry kernel provenance metadata; "
@@ -134,9 +138,14 @@ class VolumeDMKList1Evaluator:
         if transform not in ("auto", "cpu", "gpu"):
             raise ValueError(f"unknown transform={transform!r}; expected 'auto', 'cpu', or 'gpu'")
 
-        tables, tbl_dim, q_order, table0_extent = _validate_near_field_tables(
-            near_field_table, quad_order=quad_order, potential_kind=potential_kind,
-            caller="VolumeDMKList1Evaluator",
+        tables_list1, tables_table = _require_tables_opencl()
+        tables, tbl_dim, q_order, table0_extent = (
+            tables_list1._validate_near_field_tables(
+                near_field_table,
+                quad_order=quad_order,
+                potential_kind=potential_kind,
+                caller="VolumeDMKList1Evaluator",
+            )
         )
         table0 = tables[0]
         dim = int(dmk_kernel.dim)
@@ -168,12 +177,12 @@ class VolumeDMKList1Evaluator:
             else:
                 raise ValueError(f"unsupported real dtype={dtype!r}")
 
-        raw_orbit = _unpack_raw_orbit_matrices(tables, build_dtype)
+        raw_orbit = tables_table._unpack_raw_orbit_matrices(tables, build_dtype)
         canon_cases = raw_orbit.canon_cases
         assert canon_cases is not None
 
         root_extent = float(tree.root_extent)
-        th = _extract_list1_tree_host(queue, tree, trav)
+        th = tables_list1._extract_list1_tree_host(queue, tree, trav)
         max_tree_lev, min_src_lev, max_src_lev = th["max_tree_lev"], th["min_src_lev"], th["max_src_lev"]
         table_starting_level = int(round(math.log2(root_extent / table0_extent)))
         sigma_levels = [
@@ -261,11 +270,22 @@ class VolumeDMKList1Evaluator:
             fused_mode_nmlz = np.ascontiguousarray(fused_mode_nmlz.astype(self.eval_dtype))
             fused_ext_nmlz = np.ascontiguousarray(fused_ext_nmlz.astype(self.eval_dtype))
 
-        self.orbit_data, self.orbit_dev, self.list1_plan = _finalize_fused_list1_orbit_plan(
-            queue, tree, raw_orbit, th,
-            fused_mats=fused_mats, fused_mode_nmlz=fused_mode_nmlz, fused_ext_nmlz=fused_ext_nmlz,
-            n_q=self.n_q, dim=dim, root_extent=root_extent, potential_kind=self.potential_kind,
-            case_encoding_bias=case_encoding_bias, caller="VolumeDMKList1Evaluator",
+        self.orbit_data, self.orbit_dev, self.list1_plan = (
+            tables_list1._finalize_fused_list1_orbit_plan(
+                queue,
+                tree,
+                raw_orbit,
+                th,
+                fused_mats=fused_mats,
+                fused_mode_nmlz=fused_mode_nmlz,
+                fused_ext_nmlz=fused_ext_nmlz,
+                n_q=self.n_q,
+                dim=dim,
+                root_extent=root_extent,
+                potential_kind=self.potential_kind,
+                case_encoding_bias=case_encoding_bias,
+                caller="VolumeDMKList1Evaluator",
+            )
         )
 
     def __call__(
@@ -279,7 +299,8 @@ class VolumeDMKList1Evaluator:
         active_tf = getattr(solver, "_active_transform", None)
         tf = self.transform if self.transform != "auto" else (solver.transform if active_tf is None else active_tf)
         n_pts = int(solver.n_pts)
-        _, evt = execute_list1_loopy(
+        tables_list1, _ = _require_tables_opencl()
+        _, evt = tables_list1.execute_list1_loopy(
             wrangler=self, queue=queue, orbit_data=self.orbit_data, orbit_dev=self.orbit_dev,
             plan=self.list1_plan, mode_coefs=weighted_charges_dev.reshape(n_pts),
             out_pot=out_pot_dev.reshape(n_pts), transform=tf, accumulate=True,
@@ -301,7 +322,8 @@ class VolumeDMKList1Evaluator:
         _ = wait_for
         active_tf = getattr(solver, "_active_transform", None)
         tf = self.transform if self.transform != "auto" else (solver.transform if active_tf is None else active_tf)
-        _, evt = execute_list1_loopy_batch(
+        tables_list1, _ = _require_tables_opencl()
+        _, evt = tables_list1.execute_list1_loopy_batch(
             wrangler=self,
             queue=queue,
             orbit_data=self.orbit_data,
@@ -339,7 +361,8 @@ def make_volume_dmk_solver(
     max_workspace_bytes: int | None = None,
 ) -> DMKBoxTreeSolver:
     """Build a volume-integral :class:`~volumential.dmk.solver.DMKBoxTreeSolver` wired to *near_field_table*."""
-    tables = _normalize_table_list(near_field_table)
+    _, tables_table = _require_tables_opencl()
+    tables = tables_table._normalize_table_list(near_field_table)
     q_order = int(tables[0].quad_order) if quad_order is None else int(quad_order)
     if plan is None:
         max_lev = int(np.max(tree.box_levels.get(queue)))

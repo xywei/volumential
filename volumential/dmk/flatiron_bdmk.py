@@ -29,17 +29,31 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import to_host
 from volumential.dmk.kernels import LaplaceDMKKernel, YukawaDMKKernel
 from volumential.dmk.solver import _build_leaf_gather_indices
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for device output wrapping."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
 
 
 #: Flatiron ``BoxDMK`` ``ikernel`` integer identifiers.
@@ -570,7 +584,10 @@ class FlatironBoxDMKSolver:
         self, arr: np.ndarray, *, return_device: bool
     ) -> np.ndarray | cla.Array:
         arr_c = np.ascontiguousarray(arr, dtype=np.float64)
-        return cla.to_device(self.queue, arr_c) if return_device else arr_c
+        if not return_device:
+            return arr_c
+        cla_mod = _require_pyopencl_array()
+        return cla_mod.to_device(self.queue, arr_c)
 
     def evaluate_full(
         self,

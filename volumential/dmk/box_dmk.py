@@ -14,14 +14,11 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.special import gammainc
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import attach_event, to_host
 from volumential._runtime.precision import (
@@ -59,6 +56,33 @@ from volumential.dmk.solver import (
 )
 from volumential.dmk.splitting import select_dmk_parameters
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL Box-DMK ops."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
+
+
+def _to_dev_or_host(queue: cl.CommandQueue | None, arr: np.ndarray) -> Any:
+    """Upload *arr* to *queue* when given, or return a contiguous host ndarray."""
+    arr_c = np.ascontiguousarray(arr)
+    if queue is None:
+        return arr_c
+    _, cla_mod = _require_pyopencl()
+    return cla_mod.to_device(queue, arr_c)
 
 
 _SAME_SHIFTS = (-1.0, 0.0, 1.0)
@@ -422,7 +446,7 @@ class BoxDMKLocalEvaluator:
 
     def __init__(
         self,
-        queue: cl.CommandQueue,
+        queue: cl.CommandQueue | None,
         tree: Any,
         dmk_kernel: DMKKernel,
         plan: Any,
@@ -528,10 +552,13 @@ class BoxDMKLocalEvaluator:
                 self_mask = np.zeros(0, dtype=bool)
             self_ids, nbr_ids = np.flatnonzero(self_mask), np.flatnonzero(~self_mask)
             self._n_self_modes, self._n_nbr_modes = int(self_ids.size), int(nbr_ids.size)
-            def _upload_3d_with_t_cache(arr_3d: np.ndarray) -> cla.Array:
+            def _upload_3d_with_t_cache(arr_3d: np.ndarray) -> Any:
                 arr_c = np.ascontiguousarray(arr_3d, dtype=real_dtype)
-                dev = cla.to_device(queue, arr_c)
-                dev._vol_cached_t3d_dev = cla.to_device(
+                if queue is None:
+                    return arr_c
+                _, cla_mod = _require_pyopencl()
+                dev = cla_mod.to_device(queue, arr_c)
+                dev._vol_cached_t3d_dev = cla_mod.to_device(
                     queue, np.ascontiguousarray(arr_c.transpose(0, 2, 1))
                 )
                 return dev
@@ -542,14 +569,14 @@ class BoxDMKLocalEvaluator:
                 else None
             )
             self._self_c_weights_dev = (
-                cla.to_device(queue, np.ascontiguousarray(c_uni[self_ids], dtype=real_dtype))
+                _to_dev_or_host(queue, np.ascontiguousarray(c_uni[self_ids], dtype=real_dtype))
                 if self._n_self_modes > 0
                 else None
             )
             self._a0_dev = _upload_3d_with_t_cache(mats_host[nbr_ids, 1])
             self._am_dev = _upload_3d_with_t_cache(mats_host[nbr_ids, 2])
             self._ap_dev = _upload_3d_with_t_cache(mats_host[nbr_ids, 0])
-            self._c_weights_dev = cla.to_device(queue, np.ascontiguousarray(c_uni[nbr_ids], dtype=real_dtype))
+            self._c_weights_dev = _to_dev_or_host(queue, np.ascontiguousarray(c_uni[nbr_ids], dtype=real_dtype))
             self._nbr_minus_dev, self._has_minus_dev = _upload_split_neighbors(queue, nm_list)
             self._nbr_plus_dev, self._has_plus_dev = _upload_split_neighbors(queue, np_list)
         else:
@@ -568,18 +595,18 @@ class BoxDMKLocalEvaluator:
                 ],
                 axis=1,
             )
-            self._mats_1d_dev = cla.to_device(queue, np.ascontiguousarray(mats_host, dtype=real_dtype))
-            self._lev_weights_dev = cla.to_device(queue, np.ascontiguousarray(lev_weights, dtype=real_dtype))
-            self._csr_starts_dev = cla.to_device(queue, csr_starts)
-            self._pair_sbox_dev = cla.to_device(queue, pair_sbox)
-            self._pair_lev_dev = cla.to_device(queue, pair_lev)
-            self._pair_mat_ids_dev = cla.to_device(queue, pair_mat_ids)
-            self._pair_ids_dev = cla.to_device(queue, np.arange(pair_sbox.size, dtype=np.int32))
+            self._mats_1d_dev = _to_dev_or_host(queue, np.ascontiguousarray(mats_host, dtype=real_dtype))
+            self._lev_weights_dev = _to_dev_or_host(queue, np.ascontiguousarray(lev_weights, dtype=real_dtype))
+            self._csr_starts_dev = _to_dev_or_host(queue, csr_starts)
+            self._pair_sbox_dev = _to_dev_or_host(queue, pair_sbox)
+            self._pair_lev_dev = _to_dev_or_host(queue, pair_lev)
+            self._pair_mat_ids_dev = _to_dev_or_host(queue, pair_mat_ids)
+            self._pair_ids_dev = _to_dev_or_host(queue, np.arange(pair_sbox.size, dtype=np.int32))
 
-        self._d2_dev = cla.to_device(
+        self._d2_dev = _to_dev_or_host(
             queue, np.ascontiguousarray(_build_1d_d2_cached(self.q_order), dtype=real_dtype)
         )
-        self._inv_h2_dev = cla.to_device(
+        self._inv_h2_dev = _to_dev_or_host(
             queue, np.ascontiguousarray((1.0 / (leaf_extents * leaf_extents)).astype(real_dtype))
         )
 
@@ -590,7 +617,7 @@ class BoxDMKLocalEvaluator:
                 ((root_extent * (0.5**lev)) ** 2) * self.sog.t_min_unit, self.lam, n_tail
             ).astype(real_dtype, copy=False)
         self._tail_gammas_dev = tuple(
-            cla.to_device(queue, np.ascontiguousarray(tail_lut[order, leaf_levels]))
+            _to_dev_or_host(queue, np.ascontiguousarray(tail_lut[order, leaf_levels]))
             for order in range(n_tail + 1)
         )
 
@@ -600,12 +627,12 @@ class BoxDMKLocalEvaluator:
             w_nd = np.multiply.outer(w_nd, w_1d)
         self._inv_leaf_vol_scales_host = (1.0 / ((0.5 * leaf_extents) ** self.dim)).astype(real_dtype)
         self._inv_w_nd_flat_host = (1.0 / w_nd.ravel()).astype(real_dtype)
-        self._inv_gl_weights_tree_dev: cla.Array | None = None
+        self._inv_gl_weights_tree_dev: Any | None = None
         self._inv_gl_weights_tree_owner_id: int | None = None
 
     def _get_inv_gl_weights_tree_dev(
-        self, solver: DMKBoxTreeSolver, queue: cl.CommandQueue
-    ) -> cla.Array:
+        self, solver: DMKBoxTreeSolver, queue: cl.CommandQueue | None
+    ) -> Any:
         """Build and cache tree-order inverse canonical GL weights for *solver*."""
         owner_id = id(solver)
         if self._inv_gl_weights_tree_dev is not None and self._inv_gl_weights_tree_owner_id == owner_id:
@@ -616,15 +643,16 @@ class BoxDMKLocalEvaluator:
             dfs_inv_scales = np.empty(self.n_leaves, dtype=self.real_dtype)
             dfs_inv_scales[leaf_blocks] = self._inv_leaf_vol_scales_host
             inv_w_raw = np.ascontiguousarray(self._inv_w_nd_flat_host[inv_perm0], dtype=self.real_dtype)
-            if self.n_leaves < _SMALL_TREE_LEAF_THRESHOLD:
-                inv_w_dev = cla.to_device(
+            if queue is None or self.n_leaves < _SMALL_TREE_LEAF_THRESHOLD:
+                inv_w_dev = _to_dev_or_host(
                     queue,
                     np.ascontiguousarray((dfs_inv_scales[:, None] * inv_w_raw[None, :]).ravel(), dtype=self.real_dtype),
                 )
             else:
+                _, cla_mod = _require_pyopencl()
                 tf = getattr(solver, "_active_transform", solver.transform) if self.transform == "auto" else self.transform
                 inv_w_dev, _ = dmk_fill_contiguous_leaf_weights(
-                    queue, cla.to_device(queue, dfs_inv_scales), cla.to_device(queue, inv_w_raw), transform=tf
+                    queue, cla_mod.to_device(queue, dfs_inv_scales), cla_mod.to_device(queue, inv_w_raw), transform=tf
                 )
             self._inv_gl_weights_tree_dev = inv_w_dev
         else:
@@ -632,7 +660,7 @@ class BoxDMKLocalEvaluator:
             inv_w_tree[solver.leaf_gather_idx_host] = (
                 self._inv_leaf_vol_scales_host[:, None] * self._inv_w_nd_flat_host[None, :]
             )
-            self._inv_gl_weights_tree_dev = cla.to_device(queue, np.ascontiguousarray(inv_w_tree))
+            self._inv_gl_weights_tree_dev = _to_dev_or_host(queue, np.ascontiguousarray(inv_w_tree))
         self._inv_gl_weights_tree_owner_id = owner_id
         return self._inv_gl_weights_tree_dev
 
@@ -649,6 +677,7 @@ class BoxDMKLocalEvaluator:
         wait_for: Sequence[cl.Event] | None = None,
     ) -> cla.Array:
         """Evaluate the Box-DMK List 1 local residual and accumulate into *out_pot_dev*."""
+        cl, _ = _require_pyopencl()
         tf = getattr(solver, "_active_transform", solver.transform) if self.transform == "auto" else self.transform
         alloc = getattr(solver, "_mem_pool", None)
         max_batch = int(getattr(solver, "max_workspace_bytes", 256 << 20))
@@ -736,6 +765,7 @@ class BoxDMKLocalEvaluator:
         wait_for: Sequence[cl.Event] | None = None,
     ) -> cla.Array:
         """Evaluate batched multi-RHS Box-DMK List 1 local residual into *out_pot_dev*."""
+        cl, cla = _require_pyopencl()
         n_rhs = int(weighted_charges_dev.shape[0])
         if n_rhs == 1:
             return self(
@@ -903,7 +933,7 @@ class BoxDMKLocalEvaluator:
 
 
 def make_box_dmk_solver(
-    queue: cl.CommandQueue,
+    queue: cl.CommandQueue | None,
     tree: Any,
     dmk_kernel: DMKKernel,
     *,
@@ -930,7 +960,7 @@ def make_box_dmk_solver(
             "DMKBoxTreeSolver for other kernel families"
         )
     if plan is None:
-        box_levels = np.asarray(tree.box_levels.get(queue), dtype=np.int32)
+        box_levels = np.asarray(to_host(queue, tree.box_levels), dtype=np.int32)
         n_levels = int(np.max(box_levels)) + 1 if box_levels.size else 1
         plan = select_dmk_parameters(
             dmk_kernel.dim, dmk_kernel, eps=eps, root_extent=float(tree.root_extent), nlevels=n_levels
