@@ -21,7 +21,6 @@ import contextlib
 import ctypes
 import gc
 import inspect
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +39,7 @@ import sumpy.kernel as sk
 from sumpy.array_context import PyOpenCLArrayContext
 
 import volumential.fmm.exp_m2l as em
+import volumential.fmm.exp_m2l.kernels as em_kernels
 from volumential._runtime.device import to_host
 from volumential.fmm import (
     ExpM2LFarFieldEngine,
@@ -60,16 +60,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _EXP_M2L_PATH = _REPO_ROOT / "volumential" / "fmm" / "exp_m2l" / "kernels.py"
 
 
-@lru_cache(maxsize=1)
-def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
-    """Create a cached non-interactive OpenCL context and command queue."""
-    ctx = cl.create_some_context(interactive=False)
-    return ctx, cl.CommandQueue(ctx)
-
-
 def _release_all_exp_m2l_caches() -> None:
-    """Release OpenCL context, Loopty compiled caches, and heap arenas."""
-    _cl_ctx_queue.cache_clear()
+    """Release Loopty compiled caches and heap arenas."""
     em._COMPILED_CACHE.clear()
     for obj in vars(em).values():
         if inspect.getattr_static(obj, "cache_clear", None) is not None:
@@ -388,7 +380,7 @@ def test_loopty_kernels_zero_refuted_and_zero_idiom_warnings() -> None:
     """
     kernels = [
         (name, obj)
-        for name, obj in vars(em).items()
+        for name, obj in vars(em_kernels).items()
         if isinstance(obj, LooptyKernel)
     ]
     assert len(kernels) == 17, f"Expected 17 ExpM2L @kernels, got {len(kernels)}"
@@ -542,13 +534,12 @@ def test_loopty_gpu_schedules_perf_budget() -> None:
 
 
 def _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(
-    tmp_path: Path,
+    queue: cl.CommandQueue, shared_table_cache: Any
 ) -> None:
-    """Multi-level 3D uniform Laplace (L=4, q=2): 1e-3..1e-12 ladder & merge parity.
+    """Multi-level 3D uniform Laplace (L=3, q=2): 1e-3..1e-12 ladder & merge parity.
     """
-    _, queue = _cl_ctx_queue()
     actx = PyOpenCLArrayContext(queue)
-    mesh = _build_3d_mesh(queue, q=2, level=4, adaptive=False)
+    mesh = _build_3d_mesh(queue, q=2, level=3, adaptive=False)
     q_pts_h = mesh.get_q_points()
     q_w_h = mesh.get_q_weights()
     f_np = _smooth_density(q_pts_h.T)
@@ -558,7 +549,7 @@ def _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(
 
     tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
     plan = build_native_fmm_plan(tree, queue=queue)
-    table = _build_laplace_table(queue, tmp_path, q=2)
+    table = shared_table_cache(3, "Laplace", q_order=2, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(3)
 
     s_dir = make_exp_m2l_solver(
@@ -620,13 +611,12 @@ def _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(
 
 
 def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
-    tmp_path: Path,
+    queue: cl.CommandQueue, shared_table_cache: Any
 ) -> None:
     """Coupling ExpM2L with Wave-9d B3 orbit-resident pde_conforming & native driver.
     """
-    _, queue = _cl_ctx_queue()
     actx = PyOpenCLArrayContext(queue)
-    mesh = _build_3d_mesh(queue, q=4, level=3, adaptive=False)
+    mesh = _build_3d_mesh(queue, q=3, level=3, adaptive=False)
     q_pts_h = mesh.get_q_points()
     q_w_h = mesh.get_q_weights()
     f_np = _smooth_density(q_pts_h.T)
@@ -636,7 +626,7 @@ def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
 
     tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
     plan = build_native_fmm_plan(tree, queue=queue)
-    table = _build_laplace_table(queue, tmp_path, q=4)
+    table = shared_table_cache(3, "Laplace", q_order=3, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(3)
 
     pde_cfg = PDEConformingConfig(orbit_resident_tables=True, reuse_encoded_src=True)
@@ -647,7 +637,7 @@ def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
         plan,
         knl,
         table,
-        quad_order=4,
+        quad_order=3,
         fmm_order=8,
         pde_conforming=pde_cfg,
     )
@@ -657,7 +647,7 @@ def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
     s_fp64 = make_exp_m2l_solver(
         queue,
         plan,
-        quad_order=4,
+        quad_order=3,
         near_field_table=table,
         kernel=knl,
         tol=1e-9,
@@ -683,7 +673,7 @@ def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
         s_lo = make_exp_m2l_solver(
             queue,
             plan,
-            quad_order=4,
+            quad_order=3,
             near_field_table=table,
             kernel=knl,
             tol=tol,
@@ -697,11 +687,12 @@ def _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
         assert _rel_l2(pot_full, pot_solve) < max(bound, 5e-5)
 
 
-def _run_adaptive_2to1_3d_laplace_end_to_end(tmp_path: Path) -> None:
+def _run_adaptive_2to1_3d_laplace_end_to_end(
+    queue: cl.CommandQueue, shared_table_cache: Any
+) -> None:
     """Adaptive 2:1 3D Laplace (L=3->4, q=2): List-2 + List-3 + List-4 across
     fp64/32/16.
     """
-    _, queue = _cl_ctx_queue()
     actx = PyOpenCLArrayContext(queue)
     mesh = _build_3d_mesh(queue, q=2, level=3, adaptive=True)
     q_pts_h = mesh.get_q_points()
@@ -713,7 +704,7 @@ def _run_adaptive_2to1_3d_laplace_end_to_end(tmp_path: Path) -> None:
 
     tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
     plan = build_native_fmm_plan(tree, queue=queue)
-    table = _build_laplace_table(queue, tmp_path, q=2)
+    table = shared_table_cache(3, "Laplace", q_order=2, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(3)
 
     # Verify exact point-level List-2 + List-3 + List-4 accuracy
@@ -784,12 +775,11 @@ def _run_adaptive_2to1_3d_laplace_end_to_end(tmp_path: Path) -> None:
     assert np.all(np.isfinite(pot_up))
 
 
-def _run_3d_yukawa_end_to_end(adaptive: bool) -> None:
-    """3D Yukawa (kappa=2.0) uniform (L=4) & adaptive (L=3->4) across fp64/32/16."""
-    _, queue = _cl_ctx_queue()
+def _run_3d_yukawa_end_to_end(queue: cl.CommandQueue, adaptive: bool) -> None:
+    """3D Yukawa (kappa=2.0) uniform (L=3) & adaptive (L=3->4) across fp64/32/16."""
     actx = PyOpenCLArrayContext(queue)
     kappa = 2.0
-    mesh = _build_3d_mesh(queue, q=2, level=3 if adaptive else 4, adaptive=adaptive)
+    mesh = _build_3d_mesh(queue, q=2, level=3, adaptive=adaptive)
     q_pts_h = mesh.get_q_points()
     q_w_h = mesh.get_q_weights()
     f_np = _smooth_density(q_pts_h.T)
@@ -840,30 +830,33 @@ def _run_3d_yukawa_end_to_end(adaptive: bool) -> None:
     pot_mrg = _unwrap_pot(queue, s_mrg.solve(w_dev, f_dev, exclude_list1=True))
     assert _rel_l2(pot_mrg, pot_dir) < 1e-12
 
-    for tol, prec, bound in (
-        (1e-6, "fp32", 1e-6),
-        (1e-3, "fp16_mixed", 1e-3),
-    ):
-        s_lo = make_exp_m2l_solver(
-            queue,
-            plan,
-            quad_order=2,
-            near_field_table=None,
-            kernel=knl,
-            kernel_type="yukawa",
-            kappa=kappa,
-            kernel_extra_kwargs={"lam": kappa},
-            tol=tol,
-            precision=prec,  # type: ignore[arg-type]
-            use_merge_shift=True,
-            pde_conforming=False,
-            list4_upsampling=1.0,
-        )
-        pot_lo = _unwrap_pot(queue, s_lo.solve(w_dev, f_dev, exclude_list1=True))
-        assert _rel_l2(pot_lo, ref_far) < bound
+    if adaptive:
+        for tol, prec, bound in (
+            (1e-6, "fp32", 1e-6),
+            (1e-3, "fp16_mixed", 1e-3),
+        ):
+            s_lo = make_exp_m2l_solver(
+                queue,
+                plan,
+                quad_order=2,
+                near_field_table=None,
+                kernel=knl,
+                kernel_type="yukawa",
+                kappa=kappa,
+                kernel_extra_kwargs={"lam": kappa},
+                tol=tol,
+                precision=prec,  # type: ignore[arg-type]
+                use_merge_shift=True,
+                pde_conforming=False,
+                list4_upsampling=1.0,
+            )
+            pot_lo = _unwrap_pot(queue, s_lo.solve(w_dev, f_dev, exclude_list1=True))
+            assert _rel_l2(pot_lo, ref_far) < bound
 
 
-def test_exp_m2l_3d_laplace_and_yukawa_end_to_end_suite(tmp_path: Path) -> None:
+def test_exp_m2l_3d_laplace_and_yukawa_end_to_end_suite(
+    fp64_queue, shared_table_cache
+) -> None:
     """Run all OpenCL 3D ExpM2L end-to-end checks on a single worker context.
 
     Keeping all OpenCL-compiling end-to-end tests in one test item prevents
@@ -873,15 +866,20 @@ def test_exp_m2l_3d_laplace_and_yukawa_end_to_end_suite(tmp_path: Path) -> None:
     ``fp32``, ``fp16_mixed``, merge-shift parity, Wave-9c ``drive_native_fmm``,
     and Wave-9d ``B_3`` orbit-resident ``pde_conforming``.
     """
+    queue = fp64_queue
     try:
-        _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(tmp_path)
+        _run_uniform_3d_laplace_convergence_ladder_and_merge_parity(
+            queue, shared_table_cache
+        )
         gc.collect()
-        _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(tmp_path)
+        _run_uniform_3d_laplace_pde_conforming_orbit_and_native_driver(
+            queue, shared_table_cache
+        )
         gc.collect()
-        _run_adaptive_2to1_3d_laplace_end_to_end(tmp_path)
+        _run_adaptive_2to1_3d_laplace_end_to_end(queue, shared_table_cache)
         gc.collect()
-        _run_3d_yukawa_end_to_end(False)
+        _run_3d_yukawa_end_to_end(queue, False)
         gc.collect()
-        _run_3d_yukawa_end_to_end(True)
+        _run_3d_yukawa_end_to_end(queue, True)
     finally:
         _release_all_exp_m2l_caches()

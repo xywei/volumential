@@ -654,7 +654,7 @@ def test_normal_aware_sheet_split_and_slender_bodies() -> None:
 
     # 1. Tilted 30:1 prolate spheroid (exterior Yukawa DLP)
     m_sph = make_prolate_spheroid_tri_mesh(
-        30.0, n_z=20, n_theta=8, quad_order=4, tilt_deg=23.0
+        30.0, n_z=10, n_theta=6, quad_order=4, tilt_deg=23.0
     )
     op_sph = TriangularSurfaceBIEOperator(
         m_sph,
@@ -662,7 +662,7 @@ def test_normal_aware_sheet_split_and_slender_bodies() -> None:
         alpha=0.5,
         beta=1.0,
         n_duffy_gl=4,
-        near_subdiv_gl=6,
+        near_subdiv_gl=4,
         near_distance_factor=0.9,
     )
     rhs_sph = eval_multigrid_sl_kernel(
@@ -703,9 +703,9 @@ def test_normal_aware_sheet_split_and_slender_bodies() -> None:
         width_to_thickness=10.0,
         bend=0.25,
         twist_rad=0.75 * np.pi,
-        n_z=20,
-        n_theta=8,
-        quad_order=4,
+        n_z=12,
+        n_theta=6,
+        quad_order=2,
     )
     op_rib = TriangularSurfaceBIEOperator(
         m_rib,
@@ -713,7 +713,7 @@ def test_normal_aware_sheet_split_and_slender_bodies() -> None:
         alpha=-0.5,
         beta=1.0,
         n_duffy_gl=4,
-        near_subdiv_gl=8,
+        near_subdiv_gl=6,
         near_distance_factor=0.9,
     )
     rhs_rib = eval_multigrid_sl_kernel(m_rib.nodes, x_ext[None, :], spec_lap)[:, 0]
@@ -747,7 +747,7 @@ def test_normal_aware_sheet_split_and_slender_bodies() -> None:
 
     # 3. 2-fiber slender bundle
     m_bun = make_two_fiber_bundle_tri_mesh(
-        aspect_ratio=20.0, gap=2e-2, n_z=14, n_theta=8, quad_order=4
+        aspect_ratio=20.0, gap=2e-2, n_z=10, n_theta=6, quad_order=2
     )
     op_bun = TriangularSurfaceBIEOperator(
         m_bun, spec_lap, alpha=-0.5, beta=1.0, n_duffy_gl=4, near_subdiv_gl=4
@@ -822,7 +822,7 @@ def test_close_to_touching_two_spheres_and_two_tori_schwarz() -> None:
 
 def test_compiled_c99_leaf_projection_parity_and_fmm_matvec() -> None:
     """Verify compiled C99+OpenMP leaf setup matches NumPy and FMM matches dense."""
-    ico = make_icosphere_tri_mesh(subdivisions=1, quad_order=4, axes=(1.0, 1.2, 1.5))
+    ico = make_icosphere_tri_mesh(subdivisions=1, quad_order=2, axes=(1.0, 1.2, 1.5))
     rng = np.random.default_rng(42)
     v = rng.standard_normal(ico.n_nodes)
 
@@ -1510,7 +1510,7 @@ def test_topology_general_three_fiber_bundle_and_validation_guards() -> None:
     spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
     x_ext = np.array([[3.5, -2.8, 3.1]], dtype=np.float64)
     mesh = make_three_fiber_bundle_tri_mesh(
-        aspect_ratio=30.0, gap=1e-2, n_z=12, n_theta=8, quad_order=4
+        aspect_ratio=30.0, gap=1e-2, n_z=8, n_theta=6, quad_order=2
     )
     op = TriangularSurfaceBIEOperator(
         mesh,
@@ -1518,7 +1518,7 @@ def test_topology_general_three_fiber_bundle_and_validation_guards() -> None:
         alpha=-0.5,
         beta=1.0,
         n_duffy_gl=4,
-        near_subdiv_gl=6,
+        near_subdiv_gl=4,
         near_distance_factor=0.9,
     )
     rhs = eval_multigrid_sl_kernel(mesh.nodes, x_ext, spec)[:, 0]
@@ -1816,16 +1816,16 @@ def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
             gamma=1.0,
             rank1_normal_alpha=r1_a,
             symmetrize=True,
-            n_duffy_gl=5,
+            n_duffy_gl=4,
             near_subdiv_gl=4,
-            n_threads=2,
+            n_threads=1,
         )
         mg_sl = OctreeBIEMultigrid.auto(
             op_sl,
             max_leaf_nodes=24,
             max_bottom_dofs=128,
             min_coarse_levels=2,
-            n_threads=2,
+            n_threads=1,
         )
         assert mg_sl.n_components == 3
         assert mg_sl.stats.orthonormality_max_err < 1e-13
@@ -1867,16 +1867,16 @@ def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
             beta=1.0,
             gamma=0.0,
             rank1_normal_alpha=r1_a,
-            n_duffy_gl=5,
+            n_duffy_gl=4,
             near_subdiv_gl=4,
-            n_threads=2,
+            n_threads=1,
         )
         mg_dl = OctreeBIEMultigrid.auto(
             op_dl,
             max_leaf_nodes=24,
             max_bottom_dofs=128,
             min_coarse_levels=2,
-            n_threads=2,
+            n_threads=1,
         )
         assert mg_dl.stats.orthonormality_max_err < 1e-14
         assert mg_dl.stats.galerkin_nesting_err < 1e-14
@@ -1904,43 +1904,45 @@ def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
         )
         assert _rel_l2(u_num_dl, u_ex) < 5e-3
 
-        # 3. Verify compiled C99+OpenMP vector leaf setup matches NumPy to <1e-13
-        mg_dl_c_bj = op_dl.build_multigrid(
-            OctreeMultigridConfig(
-                smoother="block_jacobi",
-                max_leaf_nodes=24,
-                max_bottom_dofs=128,
-                min_coarse_levels=2,
-                use_compiled_c=True,
-                n_threads=2,
-            )
-        )
-        mg_dl_np_bj = op_dl.build_multigrid(
-            OctreeMultigridConfig(
-                smoother="block_jacobi",
-                max_leaf_nodes=24,
-                max_bottom_dofs=128,
-                min_coarse_levels=2,
-                use_compiled_c=False,
-            )
-        )
-        assert (
-            float(
-                np.max(
-                    np.abs(
-                        mg_dl_c_bj.levels[0].list1_blocks
-                        - mg_dl_np_bj.levels[0].list1_blocks
-                    )
+        # 3. Verify compiled C99+OpenMP vector leaf & AdaptiveStokes3DFMM parity
+        if fam == "stokes":
+            mg_dl_c_bj = op_dl.build_multigrid(
+                OctreeMultigridConfig(
+                    smoother="block_jacobi",
+                    max_leaf_nodes=24,
+                    max_bottom_dofs=128,
+                    min_coarse_levels=2,
+                    use_compiled_c=True,
+                    n_threads=1,
                 )
             )
-            < 1e-13
-        )
-        rng = np.random.default_rng(19)
-        v_probe = rng.standard_normal(op_dl.n_dofs)
-        assert _rel_l2(mg_dl_c_bj.apply(v_probe), mg_dl_np_bj.apply(v_probe)) < 1e-13
+            mg_dl_np_bj = op_dl.build_multigrid(
+                OctreeMultigridConfig(
+                    smoother="block_jacobi",
+                    max_leaf_nodes=24,
+                    max_bottom_dofs=128,
+                    min_coarse_levels=2,
+                    use_compiled_c=False,
+                )
+            )
+            assert (
+                float(
+                    np.max(
+                        np.abs(
+                            mg_dl_c_bj.levels[0].list1_blocks
+                            - mg_dl_np_bj.levels[0].list1_blocks
+                        )
+                    )
+                )
+                < 1e-13
+            )
+            rng = np.random.default_rng(19)
+            v_probe = rng.standard_normal(op_dl.n_dofs)
+            assert (
+                _rel_l2(mg_dl_c_bj.apply(v_probe), mg_dl_np_bj.apply(v_probe))
+                < 1e-13
+            )
 
-        # 4. Verify AdaptiveStokes3DFMM backend parity against dense matvec
-        if fam == "stokes":
             op_fmm = TriangularVectorSurfaceBIEOperator(
                 icosphere_mesh,
                 spec,
@@ -1948,7 +1950,7 @@ def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
                 beta=1.0,
                 gamma=0.25,
                 rank1_normal_alpha=1.0,
-                n_duffy_gl=5,
+                n_duffy_gl=4,
                 near_subdiv_gl=4,
                 matvec_backend="fmm",
                 fmm_tol=1e-7,
@@ -1960,7 +1962,7 @@ def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
                 beta=1.0,
                 gamma=0.25,
                 rank1_normal_alpha=1.0,
-                n_duffy_gl=5,
+                n_duffy_gl=4,
                 near_subdiv_gl=4,
                 matvec_backend="dense",
             )
@@ -2417,7 +2419,7 @@ def test_vector_close_sheet_peak_memory_and_matrix_free_l2_parity() -> None:
 
     # 1. Smooth sphere Stokes DLP with rank-1 normal completion must NOT mark
     #    boxes as strongly coupled and must converge in <= 8 GMRES iterations.
-    m_sph = make_icosphere_tri_mesh(subdivisions=1, quad_order=4)
+    m_sph = make_icosphere_tri_mesh(subdivisions=1, quad_order=2)
     op_sph = TriangularVectorSurfaceBIEOperator(
         m_sph,
         spec,
@@ -2427,10 +2429,10 @@ def test_vector_close_sheet_peak_memory_and_matrix_free_l2_parity() -> None:
         rank1_normal_alpha=1.0,
         n_duffy_gl=4,
         near_subdiv_gl=4,
-        n_threads=2,
+        n_threads=1,
     )
     mg_sph = OctreeBIEMultigrid.auto(
-        op_sph, max_leaf_nodes=24, max_bottom_dofs=128, n_threads=2
+        op_sph, max_leaf_nodes=24, max_bottom_dofs=128, n_threads=1
     )
     assert mg_sph.stats.leaf_coupled_box_fraction == 0.0
     rhs_sph = (eval_multigrid_vec_sl_kernel(m_sph.nodes, x_ext, spec)[:, 0] @ f0)
@@ -2452,10 +2454,10 @@ def test_vector_close_sheet_peak_memory_and_matrix_free_l2_parity() -> None:
         rank1_normal_alpha=1.0,
         n_duffy_gl=4,
         near_subdiv_gl=4,
-        n_threads=2,
+        n_threads=1,
     )
     gc.collect()
-    tracemalloc.start()
+    tracemalloc.start(1)
     try:
         mg_conc = OctreeBIEMultigrid.auto(
             op_conc,

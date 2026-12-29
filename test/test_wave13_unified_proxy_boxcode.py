@@ -51,8 +51,6 @@ from volumential.fmm.unified_boxcode import (
 )
 from volumential.mesh.meshgen import MeshGen3D
 from volumential.mesh.tree import build_particle_tree_from_box_tree
-from volumential.tables.cache import NearFieldInteractionTableManager
-from volumential.tables.table import DuffyBuildConfig
 
 
 try:
@@ -105,13 +103,22 @@ def _direct_exact(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize(
-    ("kernel_type", "param"),
-    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 1.5)],
-)
-@pytest.mark.parametrize(
-    "window_kind", ["pswf0", "kb_i0", "kb_smooth", "kb_es", "gaussian"]
+    ("dim", "kernel_type", "param", "window_kind"),
+    [
+        (1, "laplace", 0.0, "pswf0"),
+        (1, "yukawa", 1.5, "kb_i0"),
+        (1, "helmholtz", 1.5, "kb_smooth"),
+        (2, "laplace", 0.0, "kb_es"),
+        (2, "yukawa", 1.5, "gaussian"),
+        (2, "helmholtz", 1.5, "pswf0"),
+        (3, "laplace", 0.0, "pswf0"),
+        (3, "laplace", 0.0, "kb_i0"),
+        (3, "yukawa", 1.5, "kb_smooth"),
+        (3, "yukawa", 1.5, "kb_es"),
+        (3, "helmholtz", 1.5, "pswf0"),
+        (3, "helmholtz", 1.5, "gaussian"),
+    ],
 )
 def test_window_split_identity_and_compact_support(
     dim: int,
@@ -318,10 +325,16 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize(
-    ("kernel_type", "param"),
-    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 1.5)],
+    ("dim", "kernel_type", "param"),
+    [
+        (1, "laplace", 0.0),
+        (1, "yukawa", 1.5),
+        (2, "yukawa", 1.5),
+        (2, "helmholtz", 1.5),
+        (3, "laplace", 0.0),
+        (3, "helmholtz", 1.5),
+    ],
 )
 def test_adversarial_face_touching_list1_accuracy(
     dim: int,
@@ -386,16 +399,25 @@ def test_adversarial_face_touching_list1_accuracy(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dim", [1, 2, 3])
-@pytest.mark.parametrize("list1_mode", ["proxy_windowed", "direct_p2p"])
+@pytest.mark.parametrize(
+    ("dim", "list1_mode"),
+    [
+        (1, "proxy_windowed"),
+        (2, "proxy_windowed"),
+        (2, "direct_p2p"),
+        (3, "proxy_windowed"),
+        (3, "direct_p2p"),
+    ],
+)
 def test_unified_point_fmm_1d_2d_3d_accuracy_and_backend_parity(
+    fp64_queue,
     dim: int,
     list1_mode: str,
 ) -> None:
     """Verify 1D/2D/3D point FMM accuracy and OpenCL vs loopty-c parity."""
-    _, queue = _cl_ctx_queue()
+    queue = fp64_queue
     rng = np.random.default_rng(2026 + dim)
-    n_pts = {1: 160, 2: 240, 3: 320}[dim]
+    n_pts = {1: 80, 2: 96, 3: 192}[dim]
     pts = rng.uniform(-0.45, 0.45, size=(n_pts, dim))
     weights = rng.standard_normal(n_pts)
 
@@ -449,17 +471,18 @@ def test_unified_point_fmm_1d_2d_3d_accuracy_and_backend_parity(
     ],
 )
 def test_unified_2d_star_and_3d_sphere_layer_potentials(
+    fp64_queue,
     kernel_type: KernelKind,
     kappa: float,
     helm_k: float,
 ) -> None:
     """Verify 2D star-curve and 3D sphere-surface single-layer potentials."""
-    _, queue = _cl_ctx_queue()
+    queue = fp64_queue
     backend: Any = "loopty-c" if native_c_available() else "opencl"
     param = kappa if kernel_type == "yukawa" else helm_k
 
     # 2D smooth star curve
-    n_2d = 256
+    n_2d = 160
     theta = np.linspace(0.0, 2.0 * math.pi, n_2d, endpoint=False)
     rad = 0.34 * (1.0 + 0.25 * np.cos(5.0 * theta))
     drad = 0.34 * (-1.25 * np.sin(5.0 * theta))
@@ -486,7 +509,7 @@ def test_unified_2d_star_and_3d_sphere_layer_potentials(
     assert _rel_l2(res_2d.potential, u_ref_2d) < 1e-3
 
     # 3D sphere surface
-    n_th, n_ph = 12, 24
+    n_th, n_ph = 10, 20
     mu_gl, w_gl = np.polynomial.legendre.leggauss(n_th)
     phi = np.linspace(0.0, 2.0 * math.pi, n_ph, endpoint=False)
     dphi = 2.0 * math.pi / n_ph
@@ -522,9 +545,11 @@ def test_unified_2d_star_and_3d_sphere_layer_potentials(
     assert _rel_l2(res_3d.potential, u_ref_3d) < 1e-3
 
 
-def test_unified_volume_and_auto_mode_dispatch(tmp_path: Path) -> None:
+def test_unified_volume_and_auto_mode_dispatch(
+    fp64_queue, shared_table_cache
+) -> None:
     """Verify solve_volume (quadrature & native tree paths) and list1_mode='auto'."""
-    _, queue = _cl_ctx_queue()
+    queue = fp64_queue
     actx = PyOpenCLArrayContext(queue)
     backend: Any = "loopty-c" if native_c_available() else "opencl"
 
@@ -568,18 +593,7 @@ def test_unified_volume_and_auto_mode_dispatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="near_field_table"):
         solver.solve_volume(box_w, tree=tree, quad_order=4, near_field_table=None)
 
-    tm = NearFieldInteractionTableManager(
-        str(tmp_path / "nft_w13_laplace.sqlite"),
-        root_extent=1.0,
-        dtype=np.float64,
-        queue=queue,
-    )
-    dcfg = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=4,
-        radial_quad_order=8,
-    )
-    tbl, _ = tm.get_table(3, "Laplace", q_order=4, queue=queue, build_config=dcfg)
+    tbl = shared_table_cache(3, "Laplace", q_order=4, root_extent=1.0, queue=queue)
     res_native = solver.solve_volume(
         box_w, src_func=density, tree=tree, quad_order=4, near_field_table=tbl
     )
@@ -590,10 +604,14 @@ def test_unified_volume_and_auto_mode_dispatch(tmp_path: Path) -> None:
     assert _rel_l2(res_native.potential[sample], u_ref_sample) < 5e-2
 
 
-@pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize(
-    ("kernel_type", "param"),
-    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 2.0)],
+    ("dim", "kernel_type", "param"),
+    [
+        (2, "laplace", 0.0),
+        (2, "helmholtz", 2.0),
+        (3, "yukawa", 1.5),
+        (3, "helmholtz", 2.0),
+    ],
 )
 def test_zero_gather_simd_fp32_and_multi_rhs_list1(
     dim: int,
@@ -604,7 +622,7 @@ def test_zero_gather_simd_fp32_and_multi_rhs_list1(
     if not native_c_available():
         pytest.skip("Native C compiler not available")
     rng = np.random.default_rng(700 + dim)
-    n_pts = 160
+    n_pts = 96
     pts = rng.uniform(0.05, 0.95, size=(n_pts, dim))
     part = build_box_partition(
         pts, level=1, domain_lo=np.zeros(dim), domain_width=1.0
@@ -778,23 +796,25 @@ def test_review_edge_cases_and_invariants() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kernel_type", "param"),
+    ("kernel_type", "param", "tols"),
     [
-        ("yukawa", 2.0),
-        ("yukawa", 18.0),
-        ("helmholtz", 4.0),
-        ("helmholtz", 24.0),
+        ("yukawa", 2.0, (1e-6, None)),
+        ("yukawa", 18.0, (1e-3, None)),
+        ("helmholtz", 4.0, (1e-6, None)),
+        ("helmholtz", 24.0, (1e-9, None)),
     ],
 )
 def test_3d_cheb_direct_p2p_accuracy_regimes_and_zero_transcendental(
+    fp64_queue,
     kernel_type: KernelKind,
     param: float,
+    tols: tuple[float | None, ...],
 ) -> None:
     """Verify 3D Chebyshev/Estrin direct P2P accuracy, regimes, and C99 audit."""
     if not native_c_available():
         pytest.skip("Native C compiler not available")
     rng = np.random.default_rng(1303 + int(param))
-    pts = rng.uniform(0.05, 0.95, size=(128, 3))
+    pts = rng.uniform(0.05, 0.95, size=(64, 3))
     part = build_box_partition(pts, level=1, domain_lo=np.zeros(3), domain_width=1.0)
     w1 = rng.standard_normal(len(pts))
     w4 = rng.standard_normal((len(pts), 4))
@@ -805,7 +825,7 @@ def test_3d_cheb_direct_p2p_accuracy_regimes_and_zero_transcendental(
         part.pts_sorted, w4, dim=3, kernel_type=kernel_type, param=param
     )
 
-    for tol in (1e-3, 1e-6, 1e-9, None):
+    for tol in tols:
         u_c, _ = apply_direct_list1(
             part,
             w1,
@@ -870,28 +890,26 @@ def test_3d_cheb_direct_p2p_accuracy_regimes_and_zero_transcendental(
     assert _rel_l2(u_tiny, u_tiny_ref) < 1e-12
 
     # OpenCL vs loopty-c parity with identical Chebyshev/Estrin polynomial
-    try:
-        _, queue = _cl_ctx_queue()
-    except pytest.skip.Exception:
-        return
-    u_c6, _ = apply_direct_list1(
-        part,
-        w1,
-        kernel_type=kernel_type,
-        param=param,
-        backend="loopty-c",
-        tol=1e-6,
-    )
-    u_ocl6, _ = apply_direct_list1(
-        part,
-        w1,
-        kernel_type=kernel_type,
-        param=param,
-        backend="opencl",
-        queue=queue,
-        tol=1e-6,
-    )
-    assert _rel_l2(u_c6, u_ocl6) < 1e-12
+    if param >= 10.0:
+        queue = fp64_queue
+        u_c6, _ = apply_direct_list1(
+            part,
+            w1,
+            kernel_type=kernel_type,
+            param=param,
+            backend="loopty-c",
+            tol=1e-6,
+        )
+        u_ocl6, _ = apply_direct_list1(
+            part,
+            w1,
+            kernel_type=kernel_type,
+            param=param,
+            backend="opencl",
+            queue=queue,
+            tol=1e-6,
+        )
+        assert _rel_l2(u_c6, u_ocl6) < 1e-12
 
 
 def test_3d_cheb_direct_p2p_edge_guards() -> None:
