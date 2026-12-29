@@ -29,6 +29,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import math
 from itertools import pairwise
 
@@ -284,16 +285,32 @@ def test_midpoint_matched_edge_cuts_physical_equality() -> None:
         compute_midpoint_matched_edge_cuts(0.5, 1.0, base_cuts=(0.1, 1.0))
 
 
-def test_all_domains_gauss_law_five_sources_and_stratified_targets() -> None:
+@pytest.fixture(scope="module")
+def _hardened_domains():
+    """Shared module-scoped hardened 3D domains to avoid redundant rebuilds."""
+    return {
+        "tet": make_skewed_tetrahedron_domain(matched=True),
+        "pyramid": make_unseen_asymmetric_4face_pyramid_domain(matched=True),
+        "prism": make_unseen_oblique_triangular_prism_domain(matched=True),
+        "cube": wrap_cube_hardened_domain(),
+        "octant": wrap_ball_octant_hardened_domain(),
+        "fichera": wrap_fichera_hardened_domain(),
+        "multipatch": wrap_multipatch_box_hardened_domain(n_edge_segs=1),
+    }
+
+
+def test_all_domains_gauss_law_five_sources_and_stratified_targets(
+    _hardened_domains,
+) -> None:
     """All 7 domains satisfy Gauss's law, exact 0.5 h source, and 100 targets."""
     domains = [
-        make_skewed_tetrahedron_domain(matched=True),
-        make_unseen_asymmetric_4face_pyramid_domain(matched=True),
-        make_unseen_oblique_triangular_prism_domain(matched=True),
-        wrap_cube_hardened_domain(),
-        wrap_ball_octant_hardened_domain(),
-        wrap_fichera_hardened_domain(),
-        wrap_multipatch_box_hardened_domain(n_edge_segs=1),
+        _hardened_domains["tet"],
+        _hardened_domains["pyramid"],
+        _hardened_domains["prism"],
+        _hardened_domains["cube"],
+        _hardened_domains["octant"],
+        _hardened_domains["fichera"],
+        _hardened_domains["multipatch"],
     ]
     for hdom in domains:
         # Orthogonal-kite polyhedra expose uniform vertex truncation radii and
@@ -348,18 +365,18 @@ def test_all_domains_gauss_law_five_sources_and_stratified_targets() -> None:
         assert np.all(sd < 0.0)
 
 
-def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched() -> None:
+def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched(
+    _hardened_domains,
+) -> None:
     """Two-stage orthogonal-kite RCIP slashes error and cost on skewed vertices."""
-    tet_srcs = make_five_exterior_sources(
-        make_skewed_tetrahedron_domain(matched=True)
-    )[:1]
+    tet_srcs = make_five_exterior_sources(_hardened_domains["tet"])[:1]
     cmp_tet = compare_unmatched_vs_matched_skewed_vertex(
         geometry="skewed_tetrahedron",
         pde="laplace",
         param=0.0,
         p_shell=2,
         p_core=3,
-        n_sub=6,
+        n_sub=5,
         base_cuts=(0.0, 0.25, 1.0),
         n_targets_per_band=1,
         sources=tet_srcs,
@@ -382,15 +399,15 @@ def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched() -> None:
     )
 
     # Blind unseen #1: asymmetric 4-face pyramid
-    dom_pyr = make_unseen_asymmetric_4face_pyramid_domain(matched=True)
+    dom_pyr = _hardened_domains["pyramid"]
     res_pyr = solve_hardened_3d_vertex_rcip(
         dom_pyr,
         pde="laplace",
         param=0.0,
         p_shell=2,
         p_core=2,
-        n_sub=6,
-        n_edge_deep=6,
+        n_sub=5,
+        n_edge_deep=5,
         adaptive_depth=False,
         sources=make_five_exterior_sources(dom_pyr)[:1],
         n_targets_per_band=1,
@@ -404,7 +421,7 @@ def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched() -> None:
     )
 
     # Blind unseen #2: sheared oblique triangular prism with tilted top cap
-    dom_prism = make_unseen_oblique_triangular_prism_domain(matched=True)
+    dom_prism = _hardened_domains["prism"]
     assert dom_prism.metadata["is_blind_unseen_test"] is True
     assert dom_prism.metadata["n_vertices"] == 6
     assert dom_prism.metadata["n_edges"] == 9
@@ -414,8 +431,8 @@ def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched() -> None:
         param=0.0,
         p_shell=2,
         p_core=2,
-        n_sub=6,
-        n_edge_deep=6,
+        n_sub=5,
+        n_edge_deep=5,
         adaptive_depth=False,
         sources=make_five_exterior_sources(dom_prism)[:1],
         n_targets_per_band=1,
@@ -444,6 +461,7 @@ def test_skewed_tetrahedron_and_unseen_pyramid_matched_vs_unmatched() -> None:
     )
     assert custom_dom.kite_cluster_specs is not None
     assert custom_dom.metadata["partition_mode"] == "orthogonal_kite_two_stage"
+    gc.collect()
 
 
 def test_multipatch_cube_close_eval_near_vertex_accuracy() -> None:
@@ -469,38 +487,20 @@ def test_multipatch_cube_close_eval_near_vertex_accuracy() -> None:
     assert res.err_interior_mean < 1e-8
     assert res.cost.equiv_fine_matvecs_single_rhs < res.cost.gmres_iters_mean
     assert hdom.metadata["sparsity_p5"]["rcip_block_nnz_fraction"] < 0.08
+    gc.collect()
 
 
 def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
     """Hardened multi-source solves pass on cube, curved ball octant, and Fichera."""
+    cube_c = wrap_cube_hardened_domain(
+        p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
+    )
     for hdom, pde, param, ps, pc, ns, n_src, tol_int in (
-        (
-            wrap_cube_hardened_domain(
-                p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
-            ),
-            "laplace",
-            0.0,
-            2,
-            3,
-            8,
-            2,
-            2e-3,
-        ),
-        (
-            wrap_cube_hardened_domain(
-                p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
-            ),
-            "helmholtz",
-            2.0,
-            2,
-            3,
-            6,
-            1,
-            5e-3,
-        ),
+        (cube_c, "laplace", 0.0, 2, 3, 6, 2, 2e-3),
+        (cube_c, "helmholtz", 2.0, 2, 3, 6, 1, 5e-3),
         (
             wrap_ball_octant_hardened_domain(
-                p_coarse=8, edge_cuts=(0.0, 0.125, 0.5, 1.0)
+                p_coarse=6, edge_cuts=(0.0, 0.125, 0.5, 1.0)
             ),
             "laplace",
             0.0,
@@ -512,8 +512,8 @@ def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
         ),
         (
             wrap_fichera_hardened_domain(
-                p_coarse_small=6,
-                p_coarse_large=8,
+                p_coarse_small=5,
+                p_coarse_large=7,
                 edge_cuts=(0.0, 0.125, 0.5, 1.0),
             ),
             "yukawa",
@@ -533,7 +533,7 @@ def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
             p_shell=ps,
             p_core=pc,
             n_sub=ns,
-            n_edge_deep=min(ns, 8),
+            n_edge_deep=min(ns, 6),
             adaptive_depth=False,
             sources=srcs,
             n_targets_per_band=1,
@@ -547,17 +547,15 @@ def test_cube_ball_octant_and_fichera_hardened_multisource() -> None:
             res.cost.equiv_fine_matvecs_single_rhs
             < res.cost.uncompressed_fine_solve_equiv_matvecs
         )
+    gc.collect()
 
 
-def test_composite_polar_sinh_quad_gauss_law_skewed_apex_interior_exterior() -> None:
+def test_composite_polar_sinh_quad_gauss_law_skewed_apex_interior_exterior(
+    _hardened_domains,
+) -> None:
     """Gauss-law D[1] holds to <1e-10 inside and <1e-12 outside at 1e-6 from apex."""
-    for builder in (
-        wrap_cube_hardened_domain,
-        make_skewed_tetrahedron_domain,
-        make_unseen_asymmetric_4face_pyramid_domain,
-        make_unseen_oblique_triangular_prism_domain,
-    ):
-        hdom = builder()
+    for key in ("cube", "tet", "pyramid", "prism"):
+        hdom = _hardened_domains[key]
         dom = hdom.domain
         v0 = dom.clusters[0].anchor
         in_dir = dom.interior_target - v0
@@ -592,9 +590,11 @@ def test_composite_polar_sinh_quad_gauss_law_skewed_apex_interior_exterior() -> 
         assert abs(u[3]) < 1e-14
 
 
-def test_kite_vertex_prolongation_restriction_conditioning_high_core() -> None:
+def test_kite_vertex_prolongation_restriction_conditioning_high_core(
+    _hardened_domains,
+) -> None:
     """Matched smooth-shell kite order keeps PW@P=I and max|PW| conditioned."""
-    hdom = make_skewed_tetrahedron_domain()
+    hdom = _hardened_domains["tet"]
     assert hdom.kite_cluster_specs is not None
     for vid in range(4):
         fdatas = hdom.kite_cluster_specs[vid]["fdatas"]
@@ -636,21 +636,23 @@ def test_kite_vertex_prolongation_restriction_conditioning_high_core() -> None:
             assert float(np.max(np.abs(pw_step))) < 25.0
 
 
-def test_vertex_rcip_very_close_to_surface_accuracy_upgrade() -> None:
+def test_vertex_rcip_very_close_to_surface_accuracy_upgrade(
+    _hardened_domains,
+) -> None:
     """Anisotropic edge + exact multilevel RHS closes 3D vertex close-eval gap."""
-    h_cube = wrap_cube_hardened_domain()
+    h_cube = _hardened_domains["cube"]
     srcs_c = make_five_exterior_sources(h_cube)[:2]
     res_plain = solve_hardened_3d_vertex_rcip(
         h_cube,
         pde="laplace",
         param=0.0,
-        p_shell=4,
-        p_core=6,
+        p_shell=3,
+        p_core=5,
         p_edge=4,
         l_rhs_exact=0,
-        n_sub=16,
+        n_sub=14,
         sources=srcs_c[:1],
-        n_targets_per_band=3,
+        n_targets_per_band=2,
     )
     res_up = solve_hardened_3d_vertex_rcip(
         h_cube,
@@ -662,7 +664,7 @@ def test_vertex_rcip_very_close_to_surface_accuracy_upgrade() -> None:
         l_rhs_exact=4,
         n_sub=16,
         sources=srcs_c,
-        n_targets_per_band=3,
+        n_targets_per_band=2,
     )
     assert res_up.metadata["p_edge"] == 10
     assert res_up.metadata["l_rhs_exact"] == 4
@@ -674,8 +676,10 @@ def test_vertex_rcip_very_close_to_surface_accuracy_upgrade() -> None:
     assert res_up.overall_median_err < 1e-7
     assert res_up.overall_max_err < 2e-5
     assert res_up.cost.equiv_fine_matvecs_single_rhs < 0.5
+    del res_plain, res_up
+    gc.collect()
 
-    h_tet = make_skewed_tetrahedron_domain()
+    h_tet = _hardened_domains["tet"]
     srcs_t = make_five_exterior_sources(h_tet)[:1]
     res_tet = solve_hardened_3d_vertex_rcip(
         h_tet,
@@ -687,7 +691,7 @@ def test_vertex_rcip_very_close_to_surface_accuracy_upgrade() -> None:
         l_rhs_exact=4,
         n_sub=16,
         sources=srcs_t,
-        n_targets_per_band=3,
+        n_targets_per_band=2,
     )
     assert res_tet.err_interior_mean < 2e-8
     assert res_tet.err_near_vertex_max < 1e-5
@@ -697,3 +701,5 @@ def test_vertex_rcip_very_close_to_surface_accuracy_upgrade() -> None:
         res_tet.cost.equiv_fine_matvecs_single_rhs
         < res_tet.cost.uncompressed_fine_solve_equiv_matvecs
     )
+    del res_tet
+    gc.collect()

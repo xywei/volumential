@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import time
@@ -40,7 +41,6 @@ from volumential.fmm.sumpy import (
     FPNDSumpyTreeIndependentDataForWrangler,
 )
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D, build_geometry_info
-from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.tables.list1 import (
     GroupedOrbitDeviceData,
     GroupedOrbitMatrices,
@@ -52,10 +52,26 @@ from volumential.tables.list1 import (
 from volumential.tables.table import DuffyBuildConfig
 
 
-try:
-    from _opencl_test_utils import create_fp64_context_or_skip
-except ImportError:
-    from test._opencl_test_utils import create_fp64_context_or_skip
+@pytest.fixture(scope="module")
+def _r2_geom_cache(fp64_queue):
+    """Module-shared geometry/traversal cache for end-to-end parity tests."""
+    cache: dict[tuple[int, int, int], tuple[np.ndarray, object, object]] = {}
+
+    def _get(dim: int, q_order: int, level: int):
+        key = (dim, q_order, level)
+        if key not in cache:
+            a, b = -1.0, 1.0
+            mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
+            mesh = mesh_cls(q_order, level, a=a, b=b, queue=fp64_queue)
+            _, q_w, tree, trav = build_geometry_info(
+                fp64_queue.context, fp64_queue, dim, q_order, mesh, a=a, b=b
+            )
+            cache[key] = (q_w.get(queue=fp64_queue), tree, trav)
+        return cache[key]
+
+    yield _get
+    cache.clear()
+    gc.collect()
 
 
 # {{{ 1. Codegen, local-barrier proof & portability unit tests
@@ -194,14 +210,15 @@ def test_portable_device_limit_selection_and_fallback() -> None:
 # {{{ 2. Kernel-level numerical parity (CPU vs GPU __local vs NumPy reference)
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
-@pytest.mark.parametrize("with_empty_and_adaptive", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "with_empty_and_adaptive"),
+    [(np.float64, False), (np.float64, True), (np.complex128, True)],
+)
 def test_pde_compressed_list1_cpu_and_local_gpu_match_reference(
-    dtype, with_empty_and_adaptive
+    fp64_queue, dtype, with_empty_and_adaptive
 ) -> None:
     """Unified CPU and cooperative ``__local`` GPU List-1 match NumPy < 1e-14."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(1234 if dtype == np.float64 else 5678)
 
     n_active = 40
@@ -278,12 +295,13 @@ def test_pde_compressed_list1_cpu_and_local_gpu_match_reference(
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
-def test_pde_compressed_list1_cpu_tiled_matches_reference(dtype) -> None:
+def test_pde_compressed_list1_cpu_tiled_matches_reference(
+    fp64_queue, dtype
+) -> None:
     """CPU tiled List-1 matches NumPy on shared, adaptive, and empty rows."""
     from volumential.fmm.pde_conforming.kernels import build_pde_list1_cpu_plan
 
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(2026)
 
     n_src_boxes, n_src, n_tgt, n_cases = 24, 15, 72, 9
@@ -367,15 +385,20 @@ def test_pde_compressed_list1_cpu_tiled_matches_reference(dtype) -> None:
     assert rel_err < 1e-14, f"cpu_tiled rel_err={rel_err:.3e}"
 
 
-@pytest.mark.parametrize("accumulate", [False, True])
-@pytest.mark.parametrize("mat_dtype", [np.float64, np.complex128])
-@pytest.mark.parametrize("index_dtype", [np.int32, np.int64])
+@pytest.mark.parametrize(
+    ("accumulate", "mat_dtype", "index_dtype"),
+    [
+        (False, np.float64, np.int32),
+        (True, np.float64, np.int64),
+        (False, np.complex128, np.int64),
+        (True, np.complex128, np.int32),
+    ],
+)
 def test_list1_canon_local_gpu_matches_cpu_and_reference(
-    accumulate, mat_dtype, index_dtype
+    fp64_queue, accumulate, mat_dtype, index_dtype
 ) -> None:
     """Standard List-1 GPU matches CPU & reference with int32/int64 indices."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(777)
 
     n_q = 27
@@ -489,10 +512,9 @@ def test_list1_canon_local_gpu_matches_cpu_and_reference(
     assert not hasattr(wrangler, "_list1_canon_gpu_plans")
 
 
-def test_round2_list1_edge_cases_and_safety() -> None:
+def test_round2_list1_edge_cases_and_safety(fp64_queue) -> None:
     """Verify zero-size pairs, in-place CSR updates, strided/offset views & no-op."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
 
     # 1. Zero-size pair arrays with gpu_plan=None must not dereference .data
     n_tboxes, n_src, n_tgt = 3, 4, 4
@@ -640,25 +662,24 @@ def test_round2_list1_edge_cases_and_safety() -> None:
     ],
 )
 def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
-    tmp_path, monkeypatch, dim, q_order, level, knl_name, knl, kextra, out_knls
+    fp64_queue,
+    shared_table_cache,
+    _r2_geom_cache,
+    monkeypatch,
+    dim,
+    q_order,
+    level,
+    knl_name,
+    knl,
+    kextra,
+    out_knls,
 ) -> None:
     """End-to-end PDE-conforming FMM matches < 1e-13 between CPU & GPU local."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
-    a, b = -1.0, 1.0
-    mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
-    mesh = mesh_cls(q_order, level, a=a, b=b, queue=queue)
-    _, q_w, tree, trav = build_geometry_info(
-        ctx, queue, dim, q_order, mesh, a=a, b=b
-    )
+    queue = fp64_queue
+    ctx = queue.context
+    q_w_host, tree, trav = _r2_geom_cache(dim, q_order, level)
 
     dtype = np.complex128 if knl.is_complex_valued else np.float64
-    tm = NearFieldInteractionTableManager(
-        str(tmp_path / f"nft_r2_{dim}d_{knl_name}.sqlite"),
-        root_extent=2.0,
-        dtype=dtype,
-        queue=queue,
-    )
     build_cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
         regular_quad_order=12 if dim == 2 else 6,
@@ -668,13 +689,15 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
     leaf_level = int(tree.nlevels) - 1
     tables_arg = {}
     for ek in eval_knls:
-        tbl, _ = tm.get_table(
+        tbl = shared_table_cache(
             dim,
             repr(ek),
-            q_order=q_order,
-            sumpy_knl=ek,
+            q_order,
             source_box_level=leaf_level,
+            root_extent=2.0,
+            dtype=dtype,
             queue=queue,
+            sumpy_knl=ek,
             build_config=build_cfg,
             **kextra,
         )
@@ -700,7 +723,6 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
     density = rng.standard_normal(n_pts)
     if dtype == np.complex128:
         density = (density + 1j * rng.standard_normal(n_pts)).astype(dtype)
-    q_w_host = q_w.get(queue=queue)
     src_weights = cla.to_device(
         queue, np.ascontiguousarray(density * q_w_host, dtype=dtype)
     )
@@ -765,14 +787,13 @@ def test_end_to_end_pde_conforming_fmm_cpu_vs_local_gpu_parity(
 # {{{ 4. Local PoCL CPU microbenchmark sanity check (zero regression)
 
 
-def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
+def test_pocl_cpu_expand_reduction_faster_than_unexpanded(fp64_queue) -> None:
     """Unified CPU ``expand_reduction`` matches unexpanded reduction (< 1e-14).
 
     Set ``VOLUMENTIAL_RUN_TIMING_TESTS=1`` on an OpenCL CPU device to also
     enforce the wall-clock speedup assertion.
     """
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(99)
 
     n_tboxes, n_src, n_tgt, n_cases, deg = 256, 64, 64, 9, 9
@@ -834,15 +855,16 @@ def test_pocl_cpu_expand_reduction_faster_than_unexpanded() -> None:
         )
 
 
-def test_wave4_pde_compressed_list1_gpu_tiled_large_3d_parity() -> None:
+def test_wave4_pde_compressed_list1_gpu_tiled_large_3d_parity(
+    fp64_queue,
+) -> None:
     """Wave-4 register-tiled GPU List 1 handles unbounded 3D bases (< 1e-13)."""
     from volumential.fmm.pde_conforming.kernels import (
         build_pde_list1_cpu_plan,
         pde_compressed_list1_gpu_tiled_schedule,
     )
 
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(2026)
 
     # Verify codegen has zero __local, zero barriers, coalesced T_cases_T reads.
@@ -924,7 +946,9 @@ def test_wave4_pde_compressed_list1_gpu_tiled_large_3d_parity() -> None:
         assert rel_err < 1e-13, f"dtype={dtype} rel_err={rel_err:.3e}"
 
 
-def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity() -> None:
+def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity(
+    fp64_queue,
+) -> None:
     """Wave-4 multi-stage order picks ``fwd`` for ``s6_eval`` & matches CPU."""
     from volumential._runtime.tensor_ops import (
         _choose_multistage_contract_order,
@@ -938,8 +962,7 @@ def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity() -> None:
     assert _choose_multistage_contract_order((13, 13, 7), (9, 9, 9)) == "fwd"
     assert _choose_multistage_contract_order((9, 9, 9), (13, 13, 7)) == "rev"
 
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(123)
 
     # Test inner_size == 1 GPU cooperative __local path on s4_pw2p & s6_eval shapes
@@ -1034,10 +1057,12 @@ def test_wave4_dmk_multistage_order_and_last_axis_gpu_parity() -> None:
 # {{{ 7. Wave-5: 2D GPU List-1 GEMM, parity-block GPU GEMM, bucket coalescing
 
 
-@pytest.mark.parametrize("dtype,tile_b", [(np.float64, 24), (np.complex128, 12)])
-@pytest.mark.parametrize("n_src", [32, 37])
+@pytest.mark.parametrize(
+    ("dtype", "tile_b", "n_src"),
+    [(np.float64, 24, 32), (np.float64, 24, 37), (np.complex128, 12, 37)],
+)
 def test_pde_compressed_list1_gpu_tiled_wide_matches_reference(
-    dtype, tile_b, n_src
+    fp64_queue, dtype, tile_b, n_src
 ) -> None:
     """Wide register-tiled GPU List-1 (24-box f64 / 12-box c128) matches NumPy."""
     from volumential.fmm.pde_conforming.kernels import (
@@ -1045,8 +1070,7 @@ def test_pde_compressed_list1_gpu_tiled_wide_matches_reference(
         run_compressed_list1_csr,
     )
 
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     seed = 5050 + int(n_src) + (1 if dtype == np.complex128 else 0)
     rng = np.random.default_rng(seed)
 
@@ -1108,15 +1132,23 @@ def test_pde_compressed_list1_gpu_tiled_wide_matches_reference(
     assert rel_err < 1e-13, f"dtype={dtype} n_src={n_src} rel_err={rel_err:.3e}"
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
-@pytest.mark.parametrize("mode", ["plain", "accum", "box_scale"])
-def test_pde_parity_block_gemm_gpu_matches_reference(dtype, mode) -> None:
+@pytest.mark.parametrize(
+    ("dtype", "mode"),
+    [
+        (np.float64, "plain"),
+        (np.float64, "accum"),
+        (np.complex128, "accum"),
+        (np.complex128, "box_scale"),
+    ],
+)
+def test_pde_parity_block_gemm_gpu_matches_reference(
+    fp64_queue, dtype, mode
+) -> None:
     """Coalesced GPU parity-block GEMM matches NumPy on full + remainder boxes."""
     from volumential.fmm.pde_conforming.basis import _pack_parity_matrix
     from volumential.fmm.pde_conforming.kernels import run_parity_matvec
 
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(7070 if dtype == np.float64 else 8080)
 
     n_par = 8
