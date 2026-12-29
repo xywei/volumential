@@ -24,6 +24,7 @@ from volumential._runtime.native_c_backend import (
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionReport,
+    auto_precision_tol_for_quad_order,
     resolve_precision,
 )
 from volumential._runtime.traversal import NativeTreeGeometry
@@ -203,23 +204,45 @@ def _init_engine_impl(
         if self.config.precision_policy is None
         else self.config.precision_policy
     )
-    self.precision_report: PrecisionReport = resolve_precision(
+    req_tol = float(self.config.tol)
+    uses_pde_near = (
+        near_field_table is not None and self.config.pde_conforming is not False
+    )
+    eff_prec_tol = (
+        auto_precision_tol_for_quad_order(
+            req_tol,
+            quad_order=self.quad_order,
+            dim=3,
+            pde_conforming=uses_pde_near,
+            fp64_max_tol=policy.fp64_max_tol,
+        )
+        if self.config.precision == "auto"
+        else req_tol
+    )
+    prec_report = resolve_precision(
         self.config.precision,
-        eps=float(self.config.tol),
+        eps=eff_prec_tol,
         has_fp16=not (self._use_native_c and self.config.precision == "auto"),
         dtype=self.dtype,
         is_complex=False,
         policy=policy,
     )
-    self._use_fp16_e2e: bool = self.precision_report.resolved in (
-        "fp16",
-        "mixed",
-    ) or self.config.precision in ("fp16_mixed", "fp16", "mixed")
-    if self.precision_report.resolved == "fp64" and not self._use_fp16_e2e:
+    if eff_prec_tol < req_tol and prec_report.resolved == "fp64":
+        prec_report = dataclass_replace(
+            prec_report,
+            eps=req_tol,
+            fallback_reason="high_order_fp32_conditioning",
+        )
+    self.precision_report: PrecisionReport = prec_report
+    self._use_fp16_e2e: bool = self.precision_report.resolved == "fp16"
+    if self.precision_report.resolved == "fp64":
         self.precision_mode: str = "fp64"
         self.work_dtype: np.dtype[Any] = np.dtype(np.float64)
     elif self._use_fp16_e2e:
         self.precision_mode = "fp16_mixed"
+        self.work_dtype = np.dtype(np.float32)
+    elif self.precision_report.resolved == "mixed":
+        self.precision_mode = "mixed"
         self.work_dtype = np.dtype(np.float32)
     else:
         self.precision_mode = "fp32"

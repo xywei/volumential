@@ -25,6 +25,7 @@ from volumential._runtime.native_c_backend import (
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionReport,
+    auto_precision_tol_for_quad_order,
     resolve_precision,
 )
 from volumential._runtime.traversal import NativeTreeGeometry
@@ -300,10 +301,11 @@ def _init_far_field_engine_impl(
         if self.config.precision_policy is None
         else self.config.precision_policy
     )
+    req_tol = float(self.config.tol)
     # 3D Biharmonic monomial_exp subtracts C_const ~ 150 from r ~ 2 (~2.5
     # digits of cancellation), so auto-precision tightens its tol by 1e-2.
     eff_prec_tol = (
-        float(self.config.tol) * 1e-2
+        req_tol * 1e-2
         if (
             self.m2l_mode == "monomial_exp"
             and self.dim == 3
@@ -316,31 +318,56 @@ def _init_far_field_engine_impl(
             )
             and self.config.precision == "auto"
         )
-        else float(self.config.tol)
+        else req_tol
     )
+    uses_pde_near = (
+        near_field_table is not None and self.config.pde_conforming is not False
+    )
+    high_order_tightened = False
+    if self.config.precision == "auto":
+        q_tol = auto_precision_tol_for_quad_order(
+            eff_prec_tol,
+            quad_order=self.quad_order,
+            dim=self.dim,
+            pde_conforming=uses_pde_near,
+            fp64_max_tol=policy.fp64_max_tol,
+        )
+        if q_tol < eff_prec_tol:
+            eff_prec_tol = q_tol
+            high_order_tightened = True
     supports_fp16_e2e = (
         not self.is_complex
         and self.m2l_mode == "monomial_exp"
         and self._lifting_spec is None
         and not (self.dim == 3 and self.parsed_kernel.kind == "biharmonic")
     )
-    self.precision_report: PrecisionReport = resolve_precision(
+    auto_cpu_native = self._use_native_c and self.config.precision == "auto"
+    prec_report = resolve_precision(
         self.config.precision,
         eps=eff_prec_tol,
-        has_fp16=supports_fp16_e2e,
+        has_fp16=supports_fp16_e2e and not auto_cpu_native,
         dtype=self.real_dtype,
         is_complex=self.is_complex,
         policy=policy,
     )
-    self._use_fp16_e2e: bool = supports_fp16_e2e and (
-        self.precision_report.resolved in ("fp16", "mixed")
-        or self.config.precision in ("fp16_mixed", "fp16", "mixed")
+    if high_order_tightened and prec_report.resolved == "fp64":
+        prec_report = dataclass_replace(
+            prec_report,
+            eps=req_tol,
+            fallback_reason="high_order_fp32_conditioning",
+        )
+    self.precision_report: PrecisionReport = prec_report
+    self._use_fp16_e2e: bool = (
+        supports_fp16_e2e and self.precision_report.resolved == "fp16"
     )
-    if self.precision_report.resolved == "fp64" and not self._use_fp16_e2e:
+    if self.precision_report.resolved == "fp64":
         self.precision_mode: str = "fp64"
         self.work_dtype: np.dtype[Any] = np.dtype(np.float64)
     elif self._use_fp16_e2e:
         self.precision_mode = "fp16_mixed"
+        self.work_dtype = np.dtype(np.float32)
+    elif self.precision_report.resolved == "mixed":
+        self.precision_mode = "mixed"
         self.work_dtype = np.dtype(np.float32)
     else:
         self.precision_mode = "fp32"

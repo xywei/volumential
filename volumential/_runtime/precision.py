@@ -69,6 +69,12 @@ FP32_MAX_NORMAL: float = float(np.finfo(np.float32).max)
 #: Smallest positive IEEE-754 binary32 normal value.
 FP32_MIN_NORMAL: float = float(np.finfo(np.float32).tiny)
 
+#: Lower magnitude below which narrow-precision linear solves rescale inputs.
+LINEAR_RESCALE_MIN_ABS: float = 1e-12
+
+#: Upper magnitude above which narrow-precision linear solves rescale inputs.
+LINEAR_RESCALE_MAX_ABS: float = 1e12
+
 
 @dataclass(frozen=True)
 class DynamicRangeCheck:
@@ -1129,31 +1135,87 @@ def per_box_unscale_device(
     )
 
 
+def auto_precision_tol_for_quad_order(
+    tol: float,
+    *,
+    quad_order: int | None,
+    dim: int = 3,
+    pde_conforming: bool = True,
+    fp64_max_tol: float = AUTO_FP64_MAX_EPS,
+) -> float:
+    """Tighten auto-precision *tol* when high-order 3D basis conditioning
+    prevents ``fp32`` from meeting *tol*.
+
+    In 3D PDE-conforming solvers, the :math:`L^2(w)`-orthonormal harmonic
+    target basis :math:`V_H` has degree :math:`3q - 5` and nodal amplification
+    :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3`, amplifying
+    ``float32`` unit roundoff (:math:`u_{32} = 2^{-24}`) to
+    :math:`\\sim 2.5\\times 10^{-5}` at ``q = 14`` and
+    :math:`\\sim 3.8\\times 10^{-5}` at ``q = 16``.  When ``quad_order >= 14``
+    in 3D and ``tol`` lies within a ``2x`` safety margin of that ``fp32``
+    nodal floor, this returns a tolerance below *fp64_max_tol* so
+    ``precision="auto"`` promotes cleanly to ``fp64``.
+    """
+    tol_f = float(tol)
+    if not pde_conforming or quad_order is None or int(dim) != 3:
+        return tol_f
+    q_i = int(quad_order)
+    if q_i < 14:
+        return tol_f
+    u_fp32 = 0.5 * float(np.finfo(np.float32).eps)
+    fp32_nodal_floor = 0.15 * float(q_i**3) * u_fp32
+    if tol_f <= 2.0 * fp32_nodal_floor:
+        return min(tol_f, 0.5 * float(fp64_max_tol))
+    return tol_f
+
+
 def compute_linear_rescale_factor(
     arrays: Sequence[np.ndarray],
     *,
     policy: PrecisionPolicy = DEFAULT_PRECISION_POLICY,
+    min_safe_abs: float | None = None,
+    max_safe_abs: float | None = None,
 ) -> float:
     """Return a positive global rescale factor for narrow-precision linear solves.
 
-    Returns ``1.0`` when every array is already within
-    ``[policy.fp32_scale_min_abs, policy.fp32_scale_max_abs]``, all-zero, or
-    non-finite. Otherwise returns the peak finite magnitude ``obs_max`` so
-    dividing linear inputs by ``obs_max`` and multiplying outputs by
-    ``obs_max`` prevents FP32/FP16 underflow and overflow.
+    Returns ``1.0`` when every non-empty array is all-zero, non-finite, or
+    every nonzero array peak already lies inside the safe normal exponent
+    window ``[lo, hi]`` (defaulting to
+    ``[max(1e-12, policy.fp32_scale_min_abs),
+    min(1e12, policy.fp32_scale_max_abs)]``). Otherwise returns a positive
+    scale factor (the global peak ``obs_max`` when ``obs_max`` lies outside
+    ``[lo, hi]``, or the geometric mean ``sqrt(obs_max * min_arr_max)`` when
+    a secondary weighted array falls below ``lo`` while ``obs_max`` is
+    in-range) so dividing linear inputs by the factor and multiplying outputs
+    by it prevents FP32/FP16 subnormal underflow and overflow.
     """
+    lo = (
+        max(LINEAR_RESCALE_MIN_ABS, float(policy.fp32_scale_min_abs))
+        if min_safe_abs is None
+        else float(min_safe_abs)
+    )
+    hi = (
+        min(LINEAR_RESCALE_MAX_ABS, float(policy.fp32_scale_max_abs))
+        if max_safe_abs is None
+        else float(max_safe_abs)
+    )
     obs_max = 0.0
+    min_nonzero_arr_max = float("inf")
     for arr in arrays:
         if arr.size == 0:
             continue
         a_max = float(np.max(np.abs(arr)))
         if not math.isfinite(a_max):
             return 1.0
-        obs_max = max(obs_max, a_max)
+        if a_max > 0.0:
+            obs_max = max(obs_max, a_max)
+            min_nonzero_arr_max = min(min_nonzero_arr_max, a_max)
     if obs_max == 0.0:
         return 1.0
-    if obs_max < policy.fp32_scale_min_abs or obs_max > policy.fp32_scale_max_abs:
+    if obs_max < lo or obs_max > hi:
         return obs_max
+    if min_nonzero_arr_max < lo:
+        return math.sqrt(obs_max * min_nonzero_arr_max)
     return 1.0
 
 
@@ -1181,6 +1243,8 @@ __all__ = [
     "FP16_MIN_NORMAL",
     "FP32_MAX_NORMAL",
     "FP32_MIN_NORMAL",
+    "LINEAR_RESCALE_MAX_ABS",
+    "LINEAR_RESCALE_MIN_ABS",
     "VALID_PRECISION_MODES",
     "DynamicRangeCheck",
     "PrecisionMode",
@@ -1190,6 +1254,7 @@ __all__ = [
     "PrecisionTier",
     "PrecisionTrace",
     "ResolvedPrecisionMode",
+    "auto_precision_tol_for_quad_order",
     "compute_linear_rescale_factor",
     "compute_stage_rel_l2",
     "device_supports_fp16",
