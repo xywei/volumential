@@ -1,8 +1,7 @@
-# A pip entry point for a development checkout, kept for tools that look for
-# this file. It names no dependency itself: pyproject.toml declares them all,
-# the Git dependencies as direct references pinned to a commit, so pip
-# installs the same commits from here as from a release tag.
-# Prefer `uv sync --extra test --extra doc`, which installs what uv.lock
-# records; see DEVELOPMENT.md.
+# Convenience entry point for tools that look for a requirements.txt file.
+# Note that plain ``pip`` does not read ``[tool.uv.sources]`` in pyproject.toml
+# (where the optional ``inducer`` Git commit pins live so PyPI distributions
+# carry zero direct URLs). For a full development environment with the pinned
+# optional stack, use ``uv sync --extra test --extra doc``; see DEVELOPMENT.md.
 
 -e .[test,doc]

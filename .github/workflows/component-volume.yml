@@ -45,8 +45,9 @@ jobs:
         run: |
           set -euo pipefail
           export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
+          export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
           python -m pip install uv
-          uv pip install --system -e '.[test]'
+          uv sync --locked --inexact --no-install-package numpy --no-install-package scipy --extra test
           case "$FAMILY_GROUP" in
             mechanics) families="biharmonic kelvin kelvin-stress stokes stokes-pressure stokes-stress" ;;
             radial) families="radial multiquadric inverse-multiquadric thin-plate-spline signed-gaussians" ;;

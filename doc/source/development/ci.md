@@ -123,22 +123,19 @@ were added in [#151](https://github.com/xywei/volumential/issues/151):
   commit of its `v2026.1` tag, the first release with the batched
   `{l,h}{2,3}dformmp_imany` entry points that `test/test_fmmlib_batched_stages.py`
   exercises; without them eight of its tests skip and the batched-P2M path has
-  no CI coverage (see {doc}`../getting-started/installation`). The pin is a Git
-  requirement, so uv **builds `pyfmmlib` from source**, with the Fortran
-  compiler `.test-conda-env-py3.yml` installs, and replaces the conda-forge
-  build the environment also carries (for the jobs that install no `fmmlib`
-  extra). The step then imports the four wrappers, because
-  `FPNDFMMLibExpansionWrangler` falls back to the serial per-box path
-  *without complaining* when they are missing: an environment that ended up
-  without them has to fail rather than quietly reduce the suite to what it
-  covered before. And it checks that the installed `pyfmmlib` is what a user
-  of the extra gets: its `direct_url.json` names the pinned commit, so it is
-  the build of the pin and not the conda-forge one, and its extension links an
-  OpenMP runtime.
+  no CI coverage (see {doc}`../getting-started/installation`). The `fmmlib`
+  extra requires `pyfmmlib>=2026.1` from PyPI, whose Linux x86_64 wheels ship
+  with the batched wrappers and link `libgomp` (conda-forge also ships
+  `2026.1`). The step then imports the eight charge and dipole batched
+  wrappers, because `FPNDFMMLibExpansionWrangler` falls back to the serial
+  per-box path *without complaining* when they are missing: an environment
+  that ended up without them has to fail rather than quietly reduce the suite
+  to what it covered before. It also verifies that the installed `pyfmmlib`
+  meets the `>=2026.1` floor and that its extension links an OpenMP runtime.
 
 Every job that installs Volumential also replaces the conda environment's
 `pyopencl`. `pyproject.toml` asks for `2026.1.4` or later, and conda-forge has
-nothing that recent yet, so `uv pip install` takes PyPI's wheel. On Linux the
+nothing that recent yet, so `uv sync` takes PyPI's wheel. On Linux the
 wheel's ICD loader reads `/etc/OpenCL/vendors` unless `OCL_ICD_VENDORS` names
 another directory, so the jobs that run OpenCL export
 `OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"`; without it the loader
@@ -147,14 +144,14 @@ would look only in `/etc/OpenCL/vendors`, not at the environment's PoCL.
 (below).
 
 Every job that installs Volumential tests the commits `pyproject.toml` pins
-the Git dependencies to. `uv pip install` does not read `uv.lock` — only
-`uv sync` does, and an exact sync would uninstall the conda-provided half of
-the environment — but the pins are direct references in the package
-metadata, so `uv pip install --editable .` installs them as they stand, and
-the `Lock` job checks that `uv.lock` records the same commits. Before the
-pins, the Git dependencies were `[tool.uv.sources]` entries that named a
-repository but no commit, so these jobs installed whatever upstream `main`
-was on the day, whatever `uv.lock` said.
+in `[tool.uv.sources]` and records in `uv.lock`. Each job sets
+`UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"` and runs `uv sync --locked --inexact`
+for its extras: `--locked` installs the exact locked commits from `uv.lock`,
+`--inexact` preserves the conda-provided packages in the micromamba
+environment, and keeping the Git pins in `[tool.uv.sources]` rather than
+`[project.optional-dependencies]` keeps built wheels and sdists free of
+`git+` direct references so releases upload cleanly to PyPI. The `Lock` job
+checks that `uv.lock` agrees with `pyproject.toml`.
 
 The link check runs last on purpose: it is the only step whose outcome depends
 on hosts nobody here controls, so a rate-limited or unreachable third party
@@ -247,13 +244,13 @@ minutes; the runners had different CPUs. The full size is for a manual run.
 
 The dependency-heads job answers a question no other job asks: would the
 next bump of the Git pins break anything? It runs
-`.github/scripts/bump_git_pins.py --no-lock`, which rewrites the pins in the runner's
-copy of `pyproject.toml` to the commits `git ls-remote` reports for each
-repository's default branch — every pin, `pyfmmlib`'s in the `fmmlib` extra
-included, so the job builds `pyfmmlib`'s head — then installs
-`.[test,fmmlib]`, makes the checks of `Testing (Linux)` on the `pyfmmlib` it
-built, and runs the pull-request suite with the script, the shards and the
-timeout of `Testing (Linux)`. The
+`.github/scripts/bump_git_pins.py --no-lock`, which rewrites the
+`[tool.uv.sources]` pins in the runner's copy of `pyproject.toml` to the
+commits `git ls-remote` reports for each repository's default branch, then
+runs `uv sync --inexact --extra test --extra fmmlib` (without `--locked`, so
+`uv` resolves against the moved pins), makes the checks of `Testing (Linux)`
+on `pyfmmlib`, and runs the pull-request suite with the script, the shards
+and the timeout of `Testing (Linux)`. The
 job summary lists each pin it moved, with a compare link, and the list is in
 its diagnostics artifact too. A red run means upstream has moved in a way the
 next bump will have to deal with; the pins on `main`, and every other job,

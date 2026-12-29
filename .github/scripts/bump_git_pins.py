@@ -1,12 +1,11 @@
-"""Move the Git pins of Volumential's dependencies, then relock.
+"""Move the Git pins of Volumential's optional dependencies, then relock.
 
-Most of the inducer packages Volumential needs have no usable release, so
-``pyproject.toml`` declares each of them as a direct reference pinned to a
-commit, ``name @ git+https://github.com/inducer/<repo>.git@<commit>``, and
-pins ``pyfmmlib`` in the ``fmmlib`` extra the same way. That pin is what an
-install of Volumential gets, ``uv.lock`` records the same commit, and CI tests
-it. This script is how the pins move: every Git requirement of
-``[project]``, in ``dependencies`` and in each extra, is a pin it moves.
+Core Volumential stays 100% PyPI-installable, while the optional ``inducer``
+GPU/BIE stack is pinned to tested Git commits in ``[tool.uv.sources]`` (keeping
+``[project.optional-dependencies]`` free of ``git+`` direct references so
+distributions upload cleanly to PyPI).  ``uv.lock`` records the same commits
+and CI installs them via ``uv sync``.  This script moves every Git pin in
+``[tool.uv.sources]``.
 
 With no package named, every pin moves to the head of its repository's
 default branch, as ``git ls-remote <url> HEAD`` reports it. Name packages to
@@ -25,8 +24,7 @@ Usage::
 
 ``--dry-run`` writes nothing. ``--no-lock`` rewrites ``pyproject.toml`` and
 leaves ``uv.lock`` alone, which is what the weekly dependency-heads job of
-``CI Full`` uses: it installs the result with ``uv pip install``, which does
-not read the lock.
+``CI Full`` uses before resolving with ``uv sync``.
 """
 
 import argparse
@@ -39,14 +37,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
-# A pinned Git requirement: ``name @ git+<url>@<rev>``, optionally followed by
-# an environment marker.  Only a full commit hash counts as a pin; a branch or
-# tag name would move under the package without a change here.
-_GIT_REQUIREMENT = re.compile(
-    r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*@\s*"
-    r"git\+(?P<url>[^@\s;]+?)(?:@(?P<rev>[^\s;@]+))?"
-    r"\s*(?:;.*)?$"
-)
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -57,7 +47,7 @@ class Pin:
     name: str
     url: str
     rev: str
-    #: Where the requirement occurs: ``dependencies`` or ``extra <name>``.
+    #: Where the pin occurs in ``pyproject.toml`` (``tool.uv.sources``).
     places: list[str] = field(default_factory=list)
 
 
@@ -68,42 +58,37 @@ def normalize(name: str) -> str:
 
 
 def read_pins(pyproject: dict) -> dict[str, Pin]:
-    """Collect the Git pins of ``[project]``, keyed by normalized name.
+    """Collect the Git pins of ``[tool.uv.sources]``, keyed by normalized name.
 
-    Raises :exc:`SystemExit` for a Git requirement that is not pinned to a
-    full commit, or for a package pinned to two different commits.
+    Raises :exc:`SystemExit` for a Git source that is not pinned to a full
+    40-character commit hash, or for a package pinned to two different commits.
     """
 
-    project = pyproject["project"]
-    groups = [("dependencies", project.get("dependencies", []))]
-    groups += [
-        (f"extra {extra}", requirements)
-        for extra, requirements in project.get(
-            "optional-dependencies", {}).items()
-    ]
-
+    sources = pyproject.get("tool", {}).get("uv", {}).get("sources", {})
     pins: dict[str, Pin] = {}
-    for place, requirements in groups:
-        for requirement in requirements:
-            if "git+" not in requirement:
+    for name, raw_entry in sources.items():
+        entries = raw_entry if isinstance(raw_entry, list) else [raw_entry]
+        for entry in entries:
+            if not isinstance(entry, dict) or "git" not in entry:
                 continue
-            match = _GIT_REQUIREMENT.match(requirement)
-            if match is None:
-                raise SystemExit(f"cannot parse the Git requirement "
-                                 f"{requirement!r} ({place})")
-            rev = match["rev"] or ""
-            if not _COMMIT.match(rev):
-                raise SystemExit(f"{requirement!r} ({place}) is not pinned to "
-                                 "a full commit hash")
+            url = entry["git"]
+            rev = entry.get("rev", "")
+            if not isinstance(rev, str) or not _COMMIT.match(rev):
+                raise SystemExit(
+                    f"[tool.uv.sources].{name} ({url}) is not pinned to "
+                    "a full 40-character commit hash"
+                )
+            key = normalize(name)
+            pin = pins.setdefault(key, Pin(name, url, rev))
+            if (pin.url, pin.rev) != (url, rev):
+                raise SystemExit(
+                    f"{name} is pinned twice, to {pin.url}@{pin.rev} and "
+                    f"{url}@{rev}"
+                )
+            pin.places.append(f"tool.uv.sources.{name}")
 
-            key = normalize(match["name"])
-            pin = pins.setdefault(
-                key, Pin(match["name"], match["url"], rev))
-            if (pin.url, pin.rev) != (match["url"], rev):
-                raise SystemExit(f"{match['name']} is pinned twice, to "
-                                 f"{pin.url}@{pin.rev} and "
-                                 f"{match['url']}@{rev}")
-            pin.places.append(place)
+    if not pins:
+        raise SystemExit("no Git pins found in [tool.uv.sources]")
 
     return pins
 
@@ -151,6 +136,27 @@ def compare_url(pin: Pin, new_rev: str) -> str:
     return base
 
 
+def _replace_source_rev(text: str, pin: Pin, new_rev: str, path: Path) -> str:
+    """Replace ``rev`` in the ``[tool.uv.sources]`` entry for ``pin``."""
+
+    pattern = re.compile(
+        rf'(?m)^(?P<prefix>{re.escape(pin.name)}\s*=\s*\{{[^}}\n]*'
+        rf'git\s*=\s*"{re.escape(pin.url)}"[^}}\n]*'
+        rf'rev\s*=\s*")'
+        rf'{re.escape(pin.rev)}'
+        rf'(?P<suffix>"[^}}\n]*\}})'
+    )
+    updated, count = pattern.subn(
+        rf"\g<prefix>{new_rev}\g<suffix>", text
+    )
+    if count != len(pin.places):
+        raise SystemExit(
+            f"{path}: expected {len(pin.places)} [tool.uv.sources] entry/entries "
+            f"for {pin.name} ({pin.url} @ {pin.rev}), found {count}"
+        )
+    return updated
+
+
 def main() -> None:
     """Move the pins named on the command line and relock."""
 
@@ -191,11 +197,7 @@ def main() -> None:
             continue
         print(f"{pin.name:<{width}}  {pin.rev[:12]} -> {new_rev[:12]}  "
               f"{compare_url(pin, new_rev)}")
-        old = f"git+{pin.url}@{pin.rev}"
-        if text.count(old) != len(pin.places):
-            raise SystemExit(f"{args.pyproject}: expected {len(pin.places)} "
-                             f"occurrence(s) of {old}, found {text.count(old)}")
-        text = text.replace(old, f"git+{pin.url}@{new_rev}")
+        text = _replace_source_rev(text, pin, new_rev, args.pyproject)
 
     if args.dry_run:
         print("dry run: nothing written")

@@ -171,6 +171,7 @@ jobs:
           export CFLAGS="${CFLAGS:-} -I${CI_TEST_CONDA_PREFIX}/include"
           export LDFLAGS="${LDFLAGS:-} -L${CI_TEST_CONDA_PREFIX}/lib"
 
+          export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
           python -m pip install --upgrade pip
           python -m pip install uv
           # pyproject.toml asks for a pyopencl newer than conda-forge has
@@ -181,7 +182,7 @@ jobs:
           # there, as conda-forge's pyopencl does, which finds the
           # environment's PoCL.  Once conda-forge catches up, uv keeps its
           # build and the flag does nothing.
-          uv pip install --system --no-binary pyopencl --editable ".[test]"
+          uv sync --locked --inexact --no-install-package numpy --no-install-package scipy --no-binary-package pyopencl --extra test
 
           # The interposer of the step before, checked here, in the
           # environment the tests run in: a work-group that needs 1 MiB of
@@ -266,9 +267,10 @@ jobs:
           # test/test_volume_fmm.py.  Leave it unset for the full size.
           export VOLUMENTIAL_FULL_ACCURACY_REDUCED=1
 
+          export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
           python -m pip install --upgrade pip
           python -m pip install uv
-          uv pip install --system --editable ".[benchmark,test]"
+          uv sync --locked --inexact --no-install-package numpy --no-install-package scipy --extra benchmark --extra test
 
           # Name the device in the log, and stop before the long run if it
           # is not the fp64 PoCL CPU.
@@ -332,7 +334,7 @@ jobs:
     name: Testing (Linux, dependency heads, ${{ matrix.shard }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     # The six shards of Testing (Linux) in CI.
     strategy:
       fail-fast: false
@@ -355,8 +357,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # --no-lock: uv pip install reads the pins from pyproject.toml, not
-          # from uv.lock, so there is nothing to relock for.
+          # --no-lock: uv sync below re-resolves from the updated
+          # [tool.uv.sources] pins in pyproject.toml without requiring a
+          # pre-committed uv.lock update.
           python .github/scripts/bump_git_pins.py --no-lock | tee dependency-heads.txt
           {
             echo "### Dependency heads under test"
@@ -371,41 +374,39 @@ jobs:
           set -euxo pipefail
 
           export PY_EXE=python
+          export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
 
           python -m pip install --upgrade pip
           python -m pip install uv
-          # The same install and checks as in Testing (Linux) of CI, from the
-          # moved pins, pyfmmlib's among them.
-          uv pip install --system --editable ".[test,fmmlib]"
+          # Resolve against the moved [tool.uv.sources] pins (no --locked).
+          uv sync --inexact --no-install-package numpy --no-install-package scipy --extra test --extra fmmlib
           uv pip install --system pytest-xdist pytest-github-actions-annotate-failures
 
           python -c "from pyfmmlib import \
-              h2dformmp_imany, h3dformmp_imany, l2dformmp_imany, l3dformmp_imany"
+              h2dformmp_imany, h3dformmp_imany, l2dformmp_imany, l3dformmp_imany, \
+              h2dformmp_dp_imany, h3dformmp_dp_imany, l2dformmp_dp_imany, l3dformmp_dp_imany"
 
           python - <<'PYEOF'
-          import json
           import subprocess
-          import tomllib
           from importlib.metadata import distribution
           from pathlib import Path
 
+          from packaging.version import Version
+
           import pyfmmlib
 
-          (requirement,) = tomllib.loads(Path("pyproject.toml").read_text())[
-              "project"]["optional-dependencies"]["fmmlib"]
-          pinned = requirement.rpartition("@")[2]
           dist = distribution("pyfmmlib")
-          direct_url = json.loads(dist.read_text("direct_url.json") or "{}")
-          if direct_url.get("vcs_info", {}).get("commit_id") != pinned:
-              raise SystemExit(f"pyfmmlib {dist.version} is not the build of "
-                               f"{pinned}: direct_url.json is {direct_url}")
+          if Version(dist.version) < Version("2026.1"):
+              raise SystemExit(
+                  f"pyfmmlib {dist.version} is older than required >=2026.1"
+              )
           so = next(Path(pyfmmlib.__file__).parent.glob("_internal*.so"))
           ldd = subprocess.run(["ldd", so], capture_output=True, text=True,
                                check=True).stdout
           # Any OpenMP runtime will do; the name follows the compiler.
           if not any(rt in ldd for rt in ("libgomp", "libomp", "libiomp")):
               raise SystemExit(f"{so.name} links no OpenMP runtime:\n{ldd}")
-          print(f"pyfmmlib {dist.version}, built from {pinned}, with OpenMP")
+          print(f"pyfmmlib {dist.version} with batched wrappers and OpenMP")
           PYEOF
 
       - name: Run pytest shard (guarded)
@@ -461,9 +462,10 @@ jobs:
           # in CI).
           export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
 
+          export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
           python -m pip install --upgrade pip
           python -m pip install uv
-          uv pip install --system --editable ".[test]"
+          uv sync --locked --inexact --no-install-package numpy --no-install-package scipy --extra test
 
           curl -L -O https://tiker.net/ci-support-v0
           . ./ci-support-v0
