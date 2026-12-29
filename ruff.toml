@@ -170,9 +170,6 @@ line-ending = "lf"
 "volumential/fmm/fmmlib.py" = ["E501", "I001"]
 "volumential/fmm/list4.py" = ["E501", "I001"]
 "volumential/fmm/pde_conforming/__init__.py" = ["I001"]
-"volumential/fmm/pde_conforming/basis.py" = [
-    "E501", "I001", "N803", "N806", "PLR1730", "RUF046", "SIM102",
-]
 "volumential/fmm/pde_conforming/config.py" = ["E501", "I001"]
 "volumential/fmm/pde_conforming/engine/_base.py" = ["E501", "N802", "N803"]
 "volumential/fmm/pde_conforming/engine/_base_eval.py" = [

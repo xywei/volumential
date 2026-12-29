@@ -649,6 +649,8 @@ def test_3d_edge_and_corner_real_flop_and_byte_reduction(
     )
     eng_def = w_def._pde_conforming_engine
     assert eng_def is not None and eng_def.ensure_ready()
+    assert eng_def.uses_orbit_resident_list1 is False
+    assert eng_def.resolved_orbit_svd_tol == pytest.approx(1e-12)
     assert eng_def.uses_svd_list1 is True
     assert eng_def.table_bytes < eng_def.table_dense_bytes
     dense_flops, eff_flops = _list1_pair_flops(eng_def)

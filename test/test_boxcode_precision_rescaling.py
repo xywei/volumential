@@ -341,6 +341,11 @@ def test_cpu_auto_prefers_fp32_and_fp16_multiscale_orbit_svd_accurate(
             u_fp16 = s_fp16.solve(f_tot * w, f_tot)
             if hasattr(u_fp16, "get"):
                 u_fp16 = u_fp16.get(fp64_queue)
+            eng_fp16 = s_fp16._pde_conforming_engine
+            assert eng_fp16 is not None
+            assert eng_fp16.uses_orbit_resident_list1 is True
+            assert eng_fp16.resolved_orbit_svd_tol is not None
+            assert eng_fp16.resolved_orbit_svd_tol < 0.05 * tol
             linf_fp16 = float(np.max(np.abs(np.asarray(u_fp16) - u_tot))) / u_max
             assert linf_fp16 < 2.0 * tol, (
                 f"{maker.__name__} fp16_mixed tol={tol:.0e}: linf={linf_fp16:.3e}"
