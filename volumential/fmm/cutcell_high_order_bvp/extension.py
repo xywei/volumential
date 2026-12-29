@@ -127,7 +127,10 @@ def _find_inscribed_host_cube(
         if d2_nb[oi] < 1e-14 * h * h or d2_nb[oi] > (1.55 * h) ** 2:
             continue
         cand_c = nb[oi]
-        if np.all(domain.phi(cand_c[None, :] + (0.5 * h) * probe) < -1e-12):
+        pts_nb = cand_c[None, :] + (0.5 * h) * probe
+        phi_nb = domain.phi(pts_nb)
+        g_nb = np.linalg.norm(domain.grad_phi(pts_nb), axis=1)
+        if np.all(phi_nb < -1e-12 * h * np.maximum(g_nb, 1e-30)):
             return cand_c, 0.5 * h
 
     # 3. Walk inward along -grad_phi from deepest interior point in 1.5*K
@@ -139,7 +142,7 @@ def _find_inscribed_host_cube(
     for _ in range(10):
         g = domain.grad_phi(cur[None, :])[0]
         gn = float(np.linalg.norm(g))
-        if gn < 1e-12:
+        if gn < 1e-30:
             break
         nxt = cur - 0.14 * h * (g / gn)
         if float(domain.phi(nxt[None, :])[0]) < float(domain.phi(cur[None, :])[0]):
@@ -151,7 +154,10 @@ def _find_inscribed_host_cube(
         hc = (1.0 - alpha) * c + alpha * cur
         for s_frac in (0.5, 0.42, 0.34, 0.27, 0.20, 0.14):
             s = s_frac * h
-            if np.all(domain.phi(hc[None, :] + s * probe) < -1e-12):
+            pts_hc = hc[None, :] + s * probe
+            phi_hc = domain.phi(pts_hc)
+            g_hc = np.linalg.norm(domain.grad_phi(pts_hc), axis=1)
+            if np.all(phi_hc < -1e-12 * h * np.maximum(g_hc, 1e-30)):
                 return hc, s
 
     return cur, 0.14 * h
@@ -557,7 +563,7 @@ def fit_legendre_agglomerated_extension(
     else:
         g_mean = domain.grad_phi(c[None, :])[0]
     g_norm = float(np.linalg.norm(g_mean))
-    if g_norm < 1e-12:
+    if g_norm < 1e-30:
         g_mean = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         g_norm = 1.0
     n_out = g_mean / g_norm
@@ -590,15 +596,13 @@ def fit_legendre_agglomerated_extension(
         w_cur = w_max
         for _ in range(5):
             pv = float(domain.phi(p_probe[None, :])[0])
-            if pv >= -1e-13:
-                break
             gv = domain.grad_phi(p_probe[None, :])[0]
             dg = float(np.dot(gv, n_out))
-            if dg <= 1e-12:
+            if dg <= 1e-30 or pv >= -1e-13 * h * dg:
                 break
             step = float(np.clip(-pv / dg, 0.0, 0.25 * h))
             p_next = p_probe + step * n_out
-            if np.any(np.abs(p_next - c) > 0.5 * h + 1e-12):
+            if np.any(np.abs(p_next - c) > (0.5 + 1e-12) * h):
                 break
             w_cur += step
             p_probe = p_next
@@ -613,11 +617,11 @@ def fit_legendre_agglomerated_extension(
             pv = float(domain.phi(cur[None, :])[0])
             gv = domain.grad_phi(cur[None, :])[0]
             dg = float(np.dot(gv, n_out))
-            if abs(dg) < 1e-12:
+            if abs(dg) < 1e-30:
                 break
             s_wall -= float(np.clip(pv / dg, -0.5 * h, 0.5 * h))
             cur = c + s_wall * n_out
-            if abs(pv) < 1e-14:
+            if abs(pv) < 1e-14 * h * abs(dg):
                 break
         w_max = s_wall
         w_min = s_wall

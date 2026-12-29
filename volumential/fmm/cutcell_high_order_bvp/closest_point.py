@@ -57,7 +57,7 @@ _FP64_UNIT_ROUNDOFF: float = 2.0**-53
 def _sqdist_rounding_tolerance(q_old: float, coord_scale: float) -> float:
     """Return FP64 rounding-aware upper bound ``eps_q`` on squared distance."""
     u = _FP64_UNIT_ROUNDOFF
-    eta_x = 16.0 * u * max(float(coord_scale), 1.0)
+    eta_x = 16.0 * u * max(float(coord_scale), 1e-30)
     s = math.sqrt(max(float(q_old), 0.0)) * (1.0 + 4.0 * u) + eta_x
     return 2.02 * (
         2.0 * eta_x * s + eta_x * eta_x + 6.0 * u * (s + eta_x) ** 2
@@ -117,7 +117,9 @@ def _refine_torus_newton_2d(
             math.sqrt(g22), 1e-30
         )
         coord_s = max(
-            float(np.linalg.norm(pt)), float(np.linalg.norm(target)), 1.0
+            float(np.linalg.norm(pt)),
+            float(np.linalg.norm(target)),
+            abs(major_radius),
         )
         if grad_rel <= 1e-14 * dist + 1e-15 * coord_s:
             break
@@ -211,7 +213,11 @@ def _refine_torus_newton_2d(
 
     # Post-convergence tangential miss check + absolute-eigenvalue Hessian fallback
     dist = math.sqrt(max(q_cur, 0.0))
-    coord_s = max(float(np.linalg.norm(pt)), float(np.linalg.norm(target)), 1.0)
+    coord_s = max(
+        float(np.linalg.norm(pt)),
+        float(np.linalg.norm(target)),
+        abs(major_radius),
+    )
     cur_miss = _tang_miss(res, nrm)
     if cur_miss > 1e-13 * dist + 1e-14 * coord_s:
         for _ in range(12):
@@ -269,7 +275,7 @@ def _refine_torus_newton_2d(
                     coord_s = max(
                         float(np.linalg.norm(pt)),
                         float(np.linalg.norm(target)),
-                        1.0,
+                        abs(major_radius),
                     )
                     accepted = True
                     break
@@ -665,14 +671,32 @@ def validate_closest_points(
     tgts_safe = np.where(finite_mask[:, None], tgts, 0.0)
     fps_safe = np.where(finite_mask[:, None], fps, 0.0)
 
+    bbox_span = float(np.max(domain.bbox_max - domain.bbox_min))
+    domain_scale = (
+        0.5 * bbox_span
+        if math.isfinite(bbox_span) and bbox_span > 0.0
+        else 1.0
+    )
+    coord_norm = np.maximum(
+        np.linalg.norm(tgts_safe, axis=1), np.linalg.norm(fps_safe, axis=1)
+    )
+    coord_scale = np.maximum(coord_norm, domain_scale)
+    eps_fp64 = 2.0 * _FP64_UNIT_ROUNDOFF
+    surf_limit = tol_surf * domain_scale + 64.0 * eps_fp64 * coord_norm
+    dist_eps_eff = dist_eps * domain_scale
+    phi_eps_eff = phi_eps * domain_scale + 16.0 * eps_fp64 * coord_norm
+    tol_global_abs_eff = (
+        tol_global_abs * domain_scale + 64.0 * eps_fp64 * coord_norm
+    )
+
     # 1. On-surface level-set (and optional parametric consistency) check
     phi_fp = domain.phi(fps_safe)
     grad_fp = domain.grad_phi(fps_safe)
     grad_mag = np.linalg.norm(grad_fp, axis=1)
     phi_abs = np.where(finite_mask, np.abs(phi_fp), np.inf)
     surf_res = np.where(
-        finite_mask & (grad_mag >= 1e-14),
-        np.abs(phi_fp) / np.maximum(grad_mag, 1e-30),
+        finite_mask & (grad_mag >= 1e-30),
+        np.abs(phi_fp) / np.maximum(grad_mag, 1e-300),
         np.inf,
     )
     if uv_in is not None and domain.surface_parametrization is not None:
@@ -684,25 +708,27 @@ def validate_closest_points(
         surf_fail = (
             (~finite_mask)
             | (~np.isfinite(surf_res))
-            | (surf_res > tol_surf)
+            | (surf_res > surf_limit)
             | (~np.isfinite(param_res))
-            | (param_res > tol_surf)
+            | (param_res > surf_limit)
         )
     else:
         param_res = np.zeros(n_pts, dtype=np.float64)
-        surf_fail = (~finite_mask) | (~np.isfinite(surf_res)) | (surf_res > tol_surf)
+        surf_fail = (
+            (~finite_mask) | (~np.isfinite(surf_res)) | (surf_res > surf_limit)
+        )
 
     # Unit outward normal at x*
-    n_dom = grad_fp / np.maximum(grad_mag[:, None], 1e-30)
+    n_dom = grad_fp / np.maximum(grad_mag[:, None], 1e-300)
     if nrm_in is None:
         n_hat = n_dom
-        n_valid_mag = grad_mag >= 1e-14
+        n_valid_mag = grad_mag >= 1e-30
         normal_align_viol = np.zeros(n_pts, dtype=np.float64)
     else:
         nrm_safe = np.where(finite_mask[:, None], nrm_in, 0.0)
         n_sup_mag = np.linalg.norm(nrm_safe, axis=1)
-        n_hat = nrm_safe / np.maximum(n_sup_mag[:, None], 1e-30)
-        n_valid_mag = (n_sup_mag >= 1e-14) & (grad_mag >= 1e-14)
+        n_hat = nrm_safe / np.maximum(n_sup_mag[:, None], 1e-300)
+        n_valid_mag = (n_sup_mag >= 1e-30) & (grad_mag >= 1e-30)
         normal_align_viol = np.where(
             finite_mask & n_valid_mag,
             np.maximum(0.0, 1.0 - np.sum(n_hat * n_dom, axis=1)),
@@ -715,13 +741,7 @@ def validate_closest_points(
     proj_n = np.sum(diff * n_hat, axis=1)
     tang = diff - proj_n[:, None] * n_hat
     tang_norm = np.linalg.norm(tang, axis=1)
-    coord_scale = np.maximum(
-        np.maximum(
-            np.linalg.norm(tgts_safe, axis=1), np.linalg.norm(fps_safe, axis=1)
-        ),
-        1.0,
-    )
-    active_orth = finite_mask & (dist > dist_eps)
+    active_orth = finite_mask & (dist > dist_eps_eff)
     orth_rel = np.where(active_orth, tang_norm / np.maximum(dist, 1e-300), 0.0)
     orth_rel = np.where(finite_mask, orth_rel, np.inf)
     orth_limit = tol_orth * dist + tol_orth_abs * coord_scale
@@ -740,9 +760,9 @@ def validate_closest_points(
             delta = tgts_safe[s0:s1, None, :] - ref_nodes[None, :, :]
             d2 = np.sum(delta * delta, axis=2)
             min_node_dist[s0:s1] = np.sqrt(np.maximum(np.min(d2, axis=1), 0.0))
-        dist_limit = (1.0 + tol_global) * min_node_dist + tol_global_abs
+        dist_limit = (1.0 + tol_global) * min_node_dist + tol_global_abs_eff
         global_fail = (~finite_mask) | (dist > dist_limit)
-        denom_g = np.maximum(min_node_dist, max(tol_global_abs, 1e-30))
+        denom_g = np.maximum(min_node_dist, np.maximum(tol_global_abs_eff, 1e-30))
         global_excess = np.where(
             finite_mask, np.maximum(0.0, (dist - min_node_dist) / denom_g), np.inf
         )
@@ -754,9 +774,9 @@ def validate_closest_points(
     # 4. Consistency / inside-outside sign check
     phi_t = domain.phi(tgts_safe)
     grad_t_mag = np.linalg.norm(domain.grad_phi(tgts_safe), axis=1)
-    signed_est = phi_t / np.maximum(grad_t_mag, 1e-30)
-    is_int_t = finite_mask & (signed_est < -phi_eps) & (dist > dist_eps)
-    is_ext_t = finite_mask & (signed_est > phi_eps) & (dist > dist_eps)
+    signed_est = phi_t / np.maximum(grad_t_mag, 1e-300)
+    is_int_t = finite_mask & (signed_est < -phi_eps_eff) & (dist > dist_eps_eff)
+    is_ext_t = finite_mask & (signed_est > phi_eps_eff) & (dist > dist_eps_eff)
     sign_tol_eff = tol_sign * dist + tol_orth_abs * coord_scale
     int_viol = np.where(is_int_t, np.maximum(0.0, proj_n), 0.0)
     ext_viol = np.where(is_ext_t, np.maximum(0.0, -proj_n), 0.0)
@@ -872,22 +892,29 @@ def _project_general_kkt_newton(
 ) -> np.ndarray:
     """Solve closest-point KKT system on an arbitrary smooth implicit surface."""
     y = np.asarray(seed, dtype=np.float64).copy()
+    bbox_span = float(np.max(domain.bbox_max - domain.bbox_min))
+    dom_s = (
+        0.5 * bbox_span
+        if math.isfinite(bbox_span) and bbox_span > 0.0
+        else 1.0
+    )
 
     # Initial normal projection onto phi = 0
     for _ in range(12):
         pv = float(domain.phi(y[None, :])[0])
         g = domain.grad_phi(y[None, :])[0]
         g2 = float(np.dot(g, g))
-        if g2 < 1e-24:
+        if g2 < 1e-60:
             break
         gn = math.sqrt(g2)
-        if abs(pv) <= 1e-13 * gn:
+        y_s = max(float(np.linalg.norm(y)), dom_s)
+        if abs(pv) <= (1e-13 * dom_s + 1e-14 * y_s) * gn:
             break
         y = y - (pv / g2) * g
 
     g = domain.grad_phi(y[None, :])[0]
     g2 = float(np.dot(g, g))
-    lam = -float(np.dot(y - target, g)) / max(g2, 1e-30)
+    lam = -float(np.dot(y - target, g)) / max(g2, 1e-300)
 
     def _kkt_residual(
         yc: np.ndarray, lc: float
@@ -904,22 +931,22 @@ def _project_general_kkt_newton(
     for _ in range(25):
         f_vec, pv, g = _kkt_residual(y, lam)
         g2 = float(np.dot(g, g))
-        if g2 < 1e-24:
+        if g2 < 1e-60:
             break
         gn = math.sqrt(g2)
         n_vec = g / gn
         r_vec = y - target
         r_tan = r_vec - float(np.dot(r_vec, n_vec)) * n_vec
         dist = float(np.linalg.norm(r_vec))
-        y_scale = max(float(np.linalg.norm(y)), 1.0)
+        y_scale = max(float(np.linalg.norm(y)), float(np.linalg.norm(target)), dom_s)
         if (
-            abs(pv) <= 1e-14 * gn
+            abs(pv) <= (1e-14 * dom_s + 1e-15 * y_scale) * gn
             and float(np.linalg.norm(r_tan)) <= 1e-14 * dist + 1e-15 * y_scale
         ):
             break
 
         # Central finite-difference Hessian of phi in one vectorized batch call
-        eps_fd = 1e-6 * max(float(np.linalg.norm(y)), 1.0)
+        eps_fd = 1e-6 * dom_s
         probe = np.repeat(y[None, :], 6, axis=0)
         for ax in range(3):
             probe[2 * ax, ax] += eps_fd
@@ -943,7 +970,7 @@ def _project_general_kkt_newton(
 
         dy = step[:3]
         dlam = float(step[3])
-        max_dy = max(0.5 * dist, 0.2 * y_scale)
+        max_dy = max(0.5 * dist, 0.2 * dom_s)
         dy_norm = float(np.linalg.norm(dy))
         if dy_norm > max_dy:
             scale_dy = max_dy / dy_norm
@@ -966,14 +993,14 @@ def _project_general_kkt_newton(
             # Fallback safeguarded normal + damped tangential descent step
             tan_norm = float(np.linalg.norm(r_tan))
             tan_step = (
-                r_tan * min(0.5, max_dy / max(tan_norm, 1e-30))
+                r_tan * min(0.5, max_dy / max(tan_norm, 1e-300))
                 if tan_norm > 0.0
                 else r_tan
             )
             y = y - (pv / g2) * g - tan_step
             g_new = domain.grad_phi(y[None, :])[0]
             g2_new = float(np.dot(g_new, g_new))
-            lam = -float(np.dot(y - target, g_new)) / max(g2_new, 1e-30)
+            lam = -float(np.dot(y - target, g_new)) / max(g2_new, 1e-300)
 
     # Final pure normal polish if needed
     def _normal_polish(yc: np.ndarray) -> np.ndarray:
@@ -982,7 +1009,10 @@ def _project_general_kkt_newton(
             pvp = float(domain.phi(yp[None, :])[0])
             gp = domain.grad_phi(yp[None, :])[0]
             gp2 = float(np.dot(gp, gp))
-            if gp2 < 1e-24 or abs(pvp) <= 1e-14 * math.sqrt(gp2):
+            ys_p = max(float(np.linalg.norm(yp)), dom_s)
+            if gp2 < 1e-60 or abs(pvp) <= (
+                1e-14 * dom_s + 1e-15 * ys_p
+            ) * math.sqrt(gp2):
                 break
             yp = yp - (pvp / gp2) * gp
         return yp
@@ -992,7 +1022,7 @@ def _project_general_kkt_newton(
     # Post-convergence tangential miss check + absolute-eigenvalue Hessian fallback
     g = domain.grad_phi(y[None, :])[0]
     g2 = float(np.dot(g, g))
-    if g2 >= 1e-24:
+    if g2 >= 1e-60:
         gn = math.sqrt(g2)
         n_vec = g / gn
         r_vec = y - target
@@ -1002,20 +1032,20 @@ def _project_general_kkt_newton(
         q_cur = float(np.dot(r_vec, r_vec))
         dist = math.sqrt(max(q_cur, 0.0))
         coord_s = max(
-            float(np.linalg.norm(y)), float(np.linalg.norm(target)), 1.0
+            float(np.linalg.norm(y)), float(np.linalg.norm(target)), dom_s
         )
         if cur_miss > 1e-13 * dist + 1e-14 * coord_s:
             for _ in range(30):
                 g = domain.grad_phi(y[None, :])[0]
                 g2 = float(np.dot(g, g))
-                if g2 < 1e-24:
+                if g2 < 1e-60:
                     break
                 gn = math.sqrt(g2)
                 n_vec = g / gn
                 frame = _orthonormal_frame_from_normal(n_vec)
                 t_basis = frame[:, 1:3]
                 lam = -float(np.dot(y - target, g)) / g2
-                eps_fd = 1e-6 * max(float(np.linalg.norm(y)), 1.0)
+                eps_fd = 1e-6 * dom_s
                 probe = np.repeat(y[None, :], 6, axis=0)
                 for ax in range(3):
                     probe[2 * ax, ax] += eps_fd
@@ -1038,7 +1068,7 @@ def _project_general_kkt_newton(
                     1e-12,
                 )
                 dy_tan = dt1 * t_basis[:, 0] + dt2 * t_basis[:, 1]
-                max_tstep = max(0.35 * dist, 0.1 * coord_s)
+                max_tstep = max(0.35 * dist, 0.1 * dom_s)
                 dy_t_norm = float(np.linalg.norm(dy_tan))
                 if dy_t_norm > max_tstep:
                     dy_tan = dy_tan * (max_tstep / dy_t_norm)
@@ -1058,7 +1088,7 @@ def _project_general_kkt_newton(
                         y_try = _normal_polish(y + alpha * cand_dir)
                         g_t = domain.grad_phi(y_try[None, :])[0]
                         g2_t = float(np.dot(g_t, g_t))
-                        if g2_t < 1e-24:
+                        if g2_t < 1e-60:
                             alpha *= 0.5
                             continue
                         n_t = g_t / math.sqrt(g2_t)
@@ -1075,7 +1105,7 @@ def _project_general_kkt_newton(
                             coord_s = max(
                                 float(np.linalg.norm(y)),
                                 float(np.linalg.norm(target)),
-                                1.0,
+                                dom_s,
                             )
                             accepted = True
                             break
@@ -1173,6 +1203,12 @@ def _closest_point_on_surface(
             idx0 = int(np.argmin(np.sum((ref_nodes - tgt[None, :]) ** 2, axis=1)))
             seeds.append(ref_nodes[idx0].copy())
 
+        bbox_span_g = float(np.max(domain.bbox_max - domain.bbox_min))
+        dom_s_g = (
+            0.5 * bbox_span_g
+            if math.isfinite(bbox_span_g) and bbox_span_g > 0.0
+            else 1.0
+        )
         best_y: np.ndarray | None = None
         best_dist = math.inf
         best_miss = math.inf
@@ -1181,14 +1217,17 @@ def _closest_point_on_surface(
             pv_c = abs(float(domain.phi(cand[None, :])[0]))
             g_c = domain.grad_phi(cand[None, :])[0]
             gn_c = float(np.linalg.norm(g_c))
-            if gn_c < 1e-14 or pv_c > 1e-8 * gn_c:
+            cand_lim = (
+                1e-8 * dom_s_g + 1e-13 * float(np.linalg.norm(cand))
+            ) * gn_c
+            if gn_c < 1e-30 or pv_c > cand_lim:
                 continue
             r_c = cand - tgt
             d_c = float(np.linalg.norm(r_c))
             n_c = g_c / gn_c
             miss_c = float(
                 np.linalg.norm(r_c - float(np.dot(r_c, n_c)) * n_c)
-            ) / max(d_c, 1e-14)
+            ) / max(d_c, 1e-14 * dom_s_g)
             if (
                 miss_c <= 1e-9 and (best_miss > 1e-9 or d_c < best_dist)
             ) or (best_miss > 1e-9 and miss_c < best_miss):

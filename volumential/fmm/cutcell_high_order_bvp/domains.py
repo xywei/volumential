@@ -367,12 +367,13 @@ def _verify_analytic_geometry(
 
     Never inspects ``domain.name``: dispatches strictly on
     ``domain.geometry_kind`` and checks that sample points on the analytic
-    boundary satisfy ``|phi(x)| / ||grad_phi(x)|| <= tol * scale`` with
-    matching outward normal orientation.
+    boundary satisfy
+    ``|phi(x)| / ||grad_phi(x)|| <= tol * domain_size + 64 * eps * coord_norm``
+    with matching outward normal orientation.
     """
     kind = domain.geometry_kind
     params = domain.geometry_params
-    geom_scale = 1.0
+    domain_size = 1.0
     if kind == "halfspace" and "normal" in params and "offset" in params:
         n_vec = np.asarray(params["normal"], dtype=np.float64)
         n_mag = float(np.linalg.norm(n_vec))
@@ -382,12 +383,9 @@ def _verify_analytic_geometry(
         n_hat = n_vec / n_mag
         frame = _orthonormal_frame_from_normal(n_hat)
         t1, t2 = frame[:, 1], frame[:, 2]
-        scale = max(float(np.max(domain.bbox_max - domain.bbox_min)) * 0.1, 1.0)
-        geom_scale = max(
-            float(np.max(domain.bbox_max - domain.bbox_min)),
-            abs(float(off_raw)),
-            1.0,
-        )
+        bbox_span = float(np.max(domain.bbox_max - domain.bbox_min))
+        domain_size = max(bbox_span, 1e-30)
+        scale = max(bbox_span * 0.1, 1e-12)
         p0 = float(off_raw) * n_hat
         pts = np.vstack(
             [
@@ -408,7 +406,7 @@ def _verify_analytic_geometry(
         ctr = np.asarray(params["center"], dtype=np.float64)
         if ctr.shape != (3,):
             return None
-        geom_scale = max(rad, float(np.linalg.norm(ctr)), 1.0)
+        domain_size = rad
         pts = ctr[None, :] + rad * _SPHERE_VERIFY_DIRS
         nrms = _SPHERE_VERIFY_DIRS
     elif (
@@ -432,10 +430,9 @@ def _verify_analytic_geometry(
         ctr = np.asarray(params.get("center", (0.0, 0.0, 0.0)), dtype=np.float64)
         if ctr.shape != (3,):
             return None
-        geom_scale = max(
+        domain_size = max(
             abs(float(rmaj_raw)) + abs(float(rmin_raw)) + abs(float(amp_raw)),
-            float(np.linalg.norm(ctr)),
-            1.0,
+            1e-30,
         )
         p_ang = np.linspace(0.13, 2.0 * math.pi - 0.19, 4)
         t_ang = np.linspace(0.21, 2.0 * math.pi - 0.17, 4)
@@ -456,10 +453,13 @@ def _verify_analytic_geometry(
     phi_v = domain.phi(pts)
     grad_v = domain.grad_phi(pts)
     grad_m = np.linalg.norm(grad_v, axis=1)
-    if not bool(np.all(np.isfinite(phi_v))) or not bool(np.all(grad_m > 1e-14)):
+    if not bool(np.all(np.isfinite(phi_v))) or not bool(np.all(grad_m > 1e-30)):
         return None
     surf_err = np.abs(phi_v) / grad_m
-    if float(np.max(surf_err)) > tol * geom_scale:
+    coord_norm = float(np.max(np.linalg.norm(pts, axis=1)))
+    eps_fp64 = float(np.finfo(np.float64).eps)
+    err_limit = tol * domain_size + 64.0 * eps_fp64 * coord_norm
+    if float(np.max(surf_err)) > err_limit:
         return None
     cos_align = np.sum((grad_v / grad_m[:, None]) * nrms, axis=1)
     if float(np.min(cos_align)) < 1.0 - 1e-6:
@@ -478,23 +478,25 @@ def _validate_bie_boundary_points(
     if len(pts) == 0:
         return
     bbox_span = float(np.max(domain.bbox_max - domain.bbox_min))
-    coord_scale = float(np.max(np.abs(pts)))
-    scale = max(bbox_span, coord_scale, 1.0)
+    domain_size = max(0.5 * bbox_span, 1e-30)
+    coord_norm = float(np.max(np.linalg.norm(pts, axis=1)))
+    eps_fp64 = float(np.finfo(np.float64).eps)
+    err_limit = tol * domain_size + 64.0 * eps_fp64 * coord_norm
     phi_v = domain.phi(pts)
     grad_v = domain.grad_phi(pts)
     grad_m = np.linalg.norm(grad_v, axis=1)
-    if not bool(np.all(np.isfinite(phi_v))) or not bool(np.all(grad_m > 1e-14)):
+    if not bool(np.all(np.isfinite(phi_v))) or not bool(np.all(grad_m > 1e-30)):
         raise ValueError(
             "domain.phi/grad_phi invalid on generated BIE boundary points "
             f"(geometry_kind={domain.geometry_kind!r}, name={domain.name!r})"
         )
     surf_err = np.abs(phi_v) / grad_m
     max_err = float(np.max(surf_err))
-    if max_err > tol * scale:
+    if max_err > err_limit:
         raise ValueError(
             "domain.phi does not match analytic BIE surface on generated "
             f"boundary points: max |phi| / ||grad_phi|| = {max_err:.2e} "
-            f"(limit {tol * scale:.2e}, geometry_kind={domain.geometry_kind!r}, "
+            f"(limit {err_limit:.2e}, geometry_kind={domain.geometry_kind!r}, "
             f"name={domain.name!r})"
         )
 

@@ -32,15 +32,41 @@ def _solve_1d_root_vec(
     """Vectorized safeguarded Newton-bisection root solver on ``[lo, hi]``."""
     a = lo.astype(np.float64, copy=True)
     b = hi.astype(np.float64, copy=True)
+    n_tot = len(a)
+    if n_tot == 0:
+        return a
     fa = f(a)
-    x = 0.5 * (a + b)
+    fb = f(b)
+    init_span = np.abs(b - a)
+    x_scale = np.maximum(init_span, np.maximum(np.abs(a), np.abs(b)))
+    f_scale = np.maximum(np.abs(fa), np.abs(fb))
+    eff_ftol = max(tol, 8e-15)
+    eff_xtol = max(tol, 4e-15)
+    f_tol = eff_ftol * np.maximum(f_scale, 1e-300)
+    x_tol = eff_xtol * np.maximum(x_scale, 1e-300)
+    step_ftol = 1e-11 * np.maximum(f_scale, 1e-300)
+
+    x = np.where(
+        np.abs(fa) <= f_tol,
+        a,
+        np.where(np.abs(fb) <= f_tol, b, 0.5 * (a + b)),
+    )
+    converged = (
+        (np.abs(fa) <= f_tol)
+        | (np.abs(fb) <= f_tol)
+        | ((b - a) <= x_tol)
+    )
     for _ in range(max_iter):
-        fx = f(x)
-        converged = (np.abs(fx) <= tol) | ((b - a) <= tol * (1.0 + np.abs(x)))
         if np.all(converged):
-            # One final un-bracketed Newton polish step for sub-tol sliver accuracy
+            break
+        fx = f(x)
+        newly_conv = (~converged) & (
+            (np.abs(fx) <= f_tol) | ((b - a) <= x_tol)
+        )
+        converged = converged | newly_conv
+        if np.all(converged):
             dfx = df(x)
-            valid_n = np.abs(dfx) > 1e-15
+            valid_n = np.abs(dfx) > 0.0
             x_pol = np.where(valid_n, x - fx / np.where(valid_n, dfx, 1.0), x)
             in_b = (x_pol >= a) & (x_pol <= b)
             x = np.where(in_b, x_pol, x)
@@ -50,13 +76,119 @@ def _solve_1d_root_vec(
         fa = np.where(~converged & same_as_a, fx, fa)
         b = np.where(~converged & ~same_as_a, x, b)
         dfx = df(x)
-        valid_n = np.abs(dfx) > 1e-15
-        x_new = np.where(
-            valid_n, x - fx / np.where(valid_n, dfx, 1.0), 0.5 * (a + b)
-        )
+        valid_n = np.abs(dfx) > 0.0
+        dx_n = np.where(valid_n, fx / np.where(valid_n, dfx, 1.0), np.inf)
+        x_new = x - dx_n
         in_bracket = (x_new > a) & (x_new < b)
-        x_step = np.where(in_bracket, x_new, 0.5 * (a + b))
+        step_conv = (
+            (~converged)
+            & valid_n
+            & (np.abs(dx_n) <= x_tol)
+            & (np.abs(fx) <= step_ftol)
+        )
+        x_clamped = np.clip(x_new, a, b)
+        x_step = np.where(
+            step_conv,
+            x_clamped,
+            np.where(in_bracket, x_new, 0.5 * (a + b)),
+        )
         x = np.where(converged, x, x_step)
+        converged = converged | step_conv
+    return x
+
+
+def _solve_1d_root_indexed(
+    f_idx: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    df_idx: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    lo: np.ndarray,
+    hi: np.ndarray,
+    *,
+    tol: float = 1e-15,
+    max_iter: int = 60,
+) -> np.ndarray:
+    """Active-masked Newton-bisection solver passing ``(active_idx, x_sub)``."""
+    a = lo.astype(np.float64, copy=True)
+    b = hi.astype(np.float64, copy=True)
+    n_tot = len(a)
+    if n_tot == 0:
+        return a
+    all_idx = np.arange(n_tot)
+    fa = f_idx(all_idx, a)
+    fb = f_idx(all_idx, b)
+    init_span = np.abs(b - a)
+    x_scale = np.maximum(init_span, np.maximum(np.abs(a), np.abs(b)))
+    f_scale = np.maximum(np.abs(fa), np.abs(fb))
+    eff_ftol = max(tol, 8e-15)
+    eff_xtol = max(tol, 4e-15)
+    f_tol = eff_ftol * np.maximum(f_scale, 1e-300)
+    x_tol = eff_xtol * np.maximum(x_scale, 1e-300)
+    step_ftol = 1e-11 * np.maximum(f_scale, 1e-300)
+
+    x = np.where(
+        np.abs(fa) <= f_tol,
+        a,
+        np.where(np.abs(fb) <= f_tol, b, 0.5 * (a + b)),
+    )
+    active = (
+        (np.abs(fa) > f_tol)
+        & (np.abs(fb) > f_tol)
+        & ((b - a) > x_tol)
+    )
+    for _ in range(max_iter):
+        if not np.any(active):
+            break
+        idx = np.nonzero(active)[0]
+        xa = x[idx]
+        fx = f_idx(idx, xa)
+        aa = a[idx]
+        ba = b[idx]
+        faa = fa[idx]
+        conv = (np.abs(fx) <= f_tol[idx]) | ((ba - aa) <= x_tol[idx])
+        if np.any(conv):
+            c_idx = idx[conv]
+            xc = xa[conv]
+            fxc = fx[conv]
+            dfxc = df_idx(c_idx, xc)
+            valid_c = np.abs(dfxc) > 0.0
+            x_pol = np.where(
+                valid_c, xc - fxc / np.where(valid_c, dfxc, 1.0), xc
+            )
+            in_b = (x_pol >= a[c_idx]) & (x_pol <= b[c_idx])
+            x[c_idx] = np.where(in_b, x_pol, xc)
+            active[c_idx] = False
+        rem = ~conv
+        if not np.any(rem):
+            break
+        r_idx = idx[rem]
+        xr = xa[rem]
+        fxr = fx[rem]
+        ar = aa[rem]
+        br = ba[rem]
+        far = faa[rem]
+        same_as_a = (far > 0.0) == (fxr > 0.0)
+        ar = np.where(same_as_a, xr, ar)
+        far = np.where(same_as_a, fxr, far)
+        br = np.where(~same_as_a, xr, br)
+        a[r_idx] = ar
+        fa[r_idx] = far
+        b[r_idx] = br
+        dfxr = df_idx(r_idx, xr)
+        valid_n = np.abs(dfxr) > 0.0
+        dx_n = np.where(valid_n, fxr / np.where(valid_n, dfxr, 1.0), np.inf)
+        x_new = xr - dx_n
+        in_bracket = (x_new > ar) & (x_new < br)
+        step_conv = (
+            valid_n
+            & (np.abs(dx_n) <= x_tol[r_idx])
+            & (np.abs(fxr) <= step_ftol[r_idx])
+        )
+        x[r_idx] = np.where(
+            step_conv,
+            np.clip(x_new, ar, br),
+            np.where(in_bracket, x_new, 0.5 * (ar + br)),
+        )
+        if np.any(step_conv):
+            active[r_idx[step_conv]] = False
     return x
 
 
@@ -71,20 +203,25 @@ def _solve_1d_root_secant_vec(
     """Vectorized safeguarded Illinois-secant/bisection solver on ``[lo, hi]``."""
     a = lo.astype(np.float64, copy=True)
     b = hi.astype(np.float64, copy=True)
+    n_tot = len(a)
+    if n_tot == 0:
+        return a
     fa = f(a)
     fb = f(b)
-    f_scale = np.maximum(np.maximum(np.abs(fa), np.abs(fb)), 1.0)
+    init_span = np.abs(b - a)
+    x_scale = np.maximum(init_span, np.abs(a) + np.abs(b))
+    f_scale = np.maximum(np.abs(fa), np.abs(fb))
+    f_tol = tol * np.maximum(f_scale, 1e-300)
+    x_tol = tol * np.maximum(x_scale, 1e-300)
+    denom_tol = 1e-30 * np.maximum(f_scale, 1e-300)
     fa_w = fa.copy()
     fb_w = fb.copy()
-    last_side = np.zeros(len(a), dtype=np.int8)
+    last_side = np.zeros(n_tot, dtype=np.int8)
     x_best = np.where(np.abs(fa) <= np.abs(fb), a, b)
     f_best = np.minimum(np.abs(fa), np.abs(fb))
     for it in range(max_iter):
         span = b - a
-        converged = (
-            (span <= tol * (1.0 + np.abs(a) + np.abs(b)))
-            | (f_best <= tol * f_scale)
-        )
+        converged = (span <= x_tol) | (f_best <= f_tol)
         if np.all(converged):
             break
         mid = 0.5 * (a + b)
@@ -92,10 +229,9 @@ def _solve_1d_root_secant_vec(
             x = mid
         else:
             denom = fb_w - fa_w
-            safe_d = np.where(np.abs(denom) > 1e-30, denom, 1.0)
-            x_sec = np.where(
-                np.abs(denom) > 1e-30, a - fa_w * span / safe_d, mid
-            )
+            good_d = np.abs(denom) > denom_tol
+            safe_d = np.where(good_d, denom, 1.0)
+            x_sec = np.where(good_d, a - fa_w * span / safe_d, mid)
             margin = 0.02 * span
             in_b = (x_sec > a + margin) & (x_sec < b - margin)
             x = np.where(in_b, x_sec, mid)
@@ -119,6 +255,80 @@ def _solve_1d_root_secant_vec(
     return x_best
 
 
+def _solve_1d_root_secant_2d(
+    f2: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    u_fixed: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    *,
+    tol: float = 1e-14,
+    max_iter: int = 40,
+) -> np.ndarray:
+    """Active-masked Illinois-secant solver for ``f2(u_fixed, v) = 0``."""
+    a = lo.astype(np.float64, copy=True)
+    b = hi.astype(np.float64, copy=True)
+    n_tot = len(a)
+    if n_tot == 0:
+        return a
+    fa = f2(u_fixed, a)
+    fb = f2(u_fixed, b)
+    init_span = np.abs(b - a)
+    x_scale = np.maximum(init_span, np.abs(a) + np.abs(b))
+    f_scale = np.maximum(np.abs(fa), np.abs(fb))
+    f_tol = tol * np.maximum(f_scale, 1e-300)
+    x_tol = tol * np.maximum(x_scale, 1e-300)
+    denom_tol = 1e-30 * np.maximum(f_scale, 1e-300)
+    fa_w = fa.copy()
+    fb_w = fb.copy()
+    last_side = np.zeros(n_tot, dtype=np.int8)
+    x_best = np.where(np.abs(fa) <= np.abs(fb), a, b)
+    f_best = np.minimum(np.abs(fa), np.abs(fb))
+    active = ((b - a) > x_tol) & (f_best > f_tol)
+    for it in range(max_iter):
+        if not np.any(active):
+            break
+        idx = np.nonzero(active)[0]
+        aa = a[idx]
+        ba = b[idx]
+        span = ba - aa
+        mid = 0.5 * (aa + ba)
+        if it % 6 == 5:
+            xa = mid
+        else:
+            faw = fa_w[idx]
+            fbw = fb_w[idx]
+            denom = fbw - faw
+            good_d = np.abs(denom) > denom_tol[idx]
+            safe_d = np.where(good_d, denom, 1.0)
+            x_sec = np.where(good_d, aa - faw * span / safe_d, mid)
+            margin = 0.02 * span
+            in_b = (x_sec > aa + margin) & (x_sec < ba - margin)
+            xa = np.where(in_b, x_sec, mid)
+        fx = f2(u_fixed[idx], xa)
+        abs_fx = np.abs(fx)
+        fb_cur = f_best[idx]
+        better = abs_fx < fb_cur
+        x_best[idx] = np.where(better, xa, x_best[idx])
+        new_fb = np.where(better, abs_fx, fb_cur)
+        f_best[idx] = new_fb
+        same_a = (fa[idx] > 0.0) == (fx > 0.0)
+        same_b = ~same_a
+        ls = last_side[idx]
+        a[idx] = np.where(same_a, xa, aa)
+        fa[idx] = np.where(same_a, fx, fa[idx])
+        fa_w[idx] = np.where(
+            same_a, fx, np.where(same_b & (ls == 1), 0.5 * fa_w[idx], fa_w[idx])
+        )
+        b[idx] = np.where(same_b, xa, ba)
+        fb[idx] = np.where(same_b, fx, fb[idx])
+        fb_w[idx] = np.where(
+            same_b, fx, np.where(same_a & (ls == -1), 0.5 * fb_w[idx], fb_w[idx])
+        )
+        last_side[idx] = np.where(same_a, -1, 1)
+        active[idx] = ((b[idx] - a[idx]) > x_tol[idx]) & (new_fb > f_tol[idx])
+    return x_best
+
+
 def _find_1d_roots_with_extrema_vec(
     f: Callable[[np.ndarray], np.ndarray],
     df: Callable[[np.ndarray], np.ndarray],
@@ -133,14 +343,17 @@ def _find_1d_roots_with_extrema_vec(
     # Solve extrema (df = 0) to machine precision so narrow ridges/slivers are
     # always bracketed cleanly on both sides, ignoring pure roundoff flips
     # along a flat/constant ridge where |df| ~ 1e-16.
-    df_scale = max(float(np.max(np.abs(dfs))), 1.0)
-    df_sc = np.nonzero(
-        (dfs[:-1] * dfs[1:] < 0.0)
-        & (np.maximum(np.abs(dfs[:-1]), np.abs(dfs[1:])) > 1e-12 * df_scale)
-    )[0]
-    if len(df_sc) > 0:
-        ext_pts = _solve_1d_root_secant_vec(df, xs[df_sc], xs[df_sc + 1])
-        cand_pts.extend(float(v) for v in ext_pts)
+    df_scale = float(np.max(np.abs(dfs)))
+    if df_scale > 0.0:
+        df_sc = np.nonzero(
+            (dfs[:-1] * dfs[1:] < 0.0)
+            & (np.maximum(np.abs(dfs[:-1]), np.abs(dfs[1:])) > 1e-12 * df_scale)
+        )[0]
+        if len(df_sc) > 0:
+            ext_pts = _solve_1d_root_secant_vec(
+                df, xs[df_sc], xs[df_sc + 1], tol=1e-8, max_iter=16
+            )
+            cand_pts.extend(float(v) for v in ext_pts)
     cand_pts.extend(float(v) for v in xs[1:])
     grid = np.array(sorted(cand_pts), dtype=np.float64)
     fg = f(grid)
@@ -190,7 +403,7 @@ def _sinh_1d_composite_scalar(
         t, w = _cached_leggauss(n_per)
         return 0.5 * span * t + 0.5 * (a + b), 0.5 * span * w
 
-    d_eff = max(float(delta), 1e-13 * max(span, 1.0))
+    d_eff = max(float(delta), 1e-13 * span)
     s_lo = math.asinh((a - x_star) / d_eff)
     s_hi = math.asinh((b - x_star) / d_eff)
 
@@ -234,7 +447,7 @@ def _sinh_1d_bucketed(
     dist_outside = np.maximum(np.maximum(a_arr - x_star, 0.0), x_star - b_arr)
     d_eff = np.maximum(
         np.maximum(delta_arr, 0.5 * dist_outside),
-        1e-12 * np.maximum(spans, 1.0),
+        1e-12 * np.maximum(spans, 1e-300),
     )
     # Intervals where delta >= 0.9 * span just use plain GL!
     plain_mask = d_eff >= 0.9 * spans
@@ -352,7 +565,7 @@ def _is_unimodal_axis(
         float(np.max(np.abs(dgu))), float(np.max(np.abs(dgv))), 1e-30
     )
     gmax = float(np.max(np.hypot(gu, gv)))
-    if max_d <= 1e-12 * max(gmax, 1.0):
+    if max_d <= 1e-12 * max(gmax, 1e-300):
         return False, 0.0
     if min_d <= 0.20 * max_d or min_d <= 0.15 * max_d2:
         return False, 0.0
@@ -376,6 +589,7 @@ def _quad_2d_implicit_domain(
     sinh_n_per: int = 14,
     depth: int = 0,
     max_depth: int = 6,
+    hit_max_depth: list[bool] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """High-order quadrature on ``{(u,v) in [u0,u1]x[v0,v1] : psi(u,v) >= 0}``.
 
@@ -403,8 +617,9 @@ def _quad_2d_implicit_domain(
         vals = fn(uf, vf)
         gu, gv = gfn(uf, vf)
         gmax = float(np.max(np.hypot(gu, gv)))
-        if gmax <= 1e-14:
-            if float(np.mean(vals)) < -1e-15:
+        val_max = float(np.max(np.abs(vals)))
+        if gmax * diag_step <= 1e-14 * max(val_max, 1e-300):
+            if float(np.mean(vals)) < -1e-15 * max(val_max, 1e-300):
                 return np.empty(0), np.empty(0), np.empty(0)
             continue
         has_crit_sign = (
@@ -414,7 +629,9 @@ def _quad_2d_implicit_domain(
             and bool(np.any(gv < 0.0))
         )
         margin_fac = 3.0 if has_crit_sign else 1.6
-        margin = margin_fac * gmax * diag_step + 1e-14
+        margin = margin_fac * gmax * diag_step + 1e-14 * max(
+            val_max, gmax * diag_step
+        )
         if np.all(vals < -margin):
             return np.empty(0), np.empty(0), np.empty(0)
         if np.all(vals > margin):
@@ -507,6 +724,7 @@ def _quad_2d_implicit_domain(
                     sinh_n_per=sinh_n_per,
                     depth=depth + 1,
                     max_depth=max_depth,
+                    hit_max_depth=hit_max_depth,
                 )
                 if len(wq) > 0:
                     us.append(uq)
@@ -515,6 +733,15 @@ def _quad_2d_implicit_domain(
         if not ws:
             return np.empty(0), np.empty(0), np.empty(0)
         return np.concatenate(us), np.concatenate(vs), np.concatenate(ws)
+
+    if (
+        not mono_v
+        and not mono_u
+        and not can_uni_v
+        and not can_uni_u
+        and hit_max_depth is not None
+    ):
+        hit_max_depth[0] = True
 
     swap = False
     if mono_v or mono_u:
@@ -570,6 +797,7 @@ def _quad_2d_implicit_domain(
             sinh_n_per=sinh_n_per,
             depth=depth,
             max_depth=max_depth,
+            hit_max_depth=hit_max_depth,
         )
         return vq, uq, wq
 
@@ -607,7 +835,13 @@ def _quad_2d_implicit_domain(
             v_lo_b: float,
             v_hi_b: float,
         ) -> Callable[[np.ndarray], np.ndarray]:
+            cache: list[tuple[np.ndarray, np.ndarray]] = []
+
             def _v_ext(uu: np.ndarray) -> np.ndarray:
+                if cache and cache[0][0].shape == uu.shape and np.array_equal(
+                    cache[0][0], uu
+                ):
+                    return cache[0][1]
                 n_uu = len(uu)
                 gv0 = g_local(uu, np.full(n_uu, v_lo_b))[1]
                 gv1 = g_local(uu, np.full(n_uu, v_hi_b))[1]
@@ -631,11 +865,16 @@ def _quad_2d_implicit_domain(
                     mid_m = (gv0 > 0.0) & (gv1 < 0.0)
                 if np.any(mid_m):
                     um = uu[mid_m]
-                    ve[mid_m] = _solve_1d_root_secant_vec(
-                        lambda vv, u_m=um, g=g_local: g(u_m, vv)[1],
+                    ve[mid_m] = _solve_1d_root_secant_2d(
+                        lambda u_a, vv, g=g_local: g(u_a, vv)[1],
+                        um,
                         np.full(len(um), v_lo_b),
                         np.full(len(um), v_hi_b),
+                        tol=1e-9,
+                        max_iter=16,
                     )
+                cache.clear()
+                cache.append((uu.copy(), ve))
                 return ve
 
             return _v_ext
@@ -653,13 +892,16 @@ def _quad_2d_implicit_domain(
                     )[1],
                     xs_scan[sc_e],
                     xs_scan[sc_e + 1],
+                    tol=1e-9,
+                    max_iter=16,
                 )
                 breaks_u.extend(float(r) for r in rc if u0 < r < u1)
         ve_scan = v_ext_fn(xs_scan)
         hr_scan = fn(xs_scan, ve_scan)
         hr_span = float(np.max(hr_scan) - np.min(hr_scan))
         hr_min_abs = float(np.min(np.abs(hr_scan)))
-        if hr_span > 1e-12 * max(float(np.max(np.abs(hr_scan))), 1.0) and (
+        hr_scale = max(float(np.max(np.abs(hr_scan))), 1e-300)
+        if hr_span > 1e-12 * hr_scale and (
             hr_min_abs <= 1.5 * hr_span
             or bool(np.any(hr_scan[:-1] * hr_scan[1:] <= 0.0))
         ):
@@ -673,21 +915,31 @@ def _quad_2d_implicit_domain(
             tan_roots.extend(r_tan)
             du_pad = 0.2 * (u1 - u0)
             dv_pad = 0.25 * (v1 - v0)
-            v_ext_ext = _make_v_ext(gfn, s2, v0 - dv_pad, v1 + dv_pad)
-            for ua_out, ub_out in ((u0 - du_pad, u0), (u1, u1 + du_pad)):
-                u_pair = np.array([ua_out, ub_out], dtype=np.float64)
-                f_ab = fn(u_pair, v_ext_ext(u_pair))
-                if float(f_ab[0]) * float(f_ab[1]) <= 0.0:
-                    rt_out = float(
-                        _solve_1d_root_secant_vec(
-                            lambda uu, f=fn, ve_fn=v_ext_ext: f(
-                                uu, ve_fn(uu)
-                            ),
-                            np.array([ua_out]),
-                            np.array([ub_out]),
-                        )[0]
-                    )
-                    tan_roots.append(rt_out)
+            need_left = abs(float(hr_scan[0])) <= 0.6 * hr_span
+            need_right = abs(float(hr_scan[-1])) <= 0.6 * hr_span
+            if need_left or need_right:
+                v_ext_ext = _make_v_ext(gfn, s2, v0 - dv_pad, v1 + dv_pad)
+                ext_pairs: list[tuple[float, float]] = []
+                if need_left:
+                    ext_pairs.append((u0 - du_pad, u0))
+                if need_right:
+                    ext_pairs.append((u1, u1 + du_pad))
+                for ua_out, ub_out in ext_pairs:
+                    u_pair = np.array([ua_out, ub_out], dtype=np.float64)
+                    f_ab = fn(u_pair, v_ext_ext(u_pair))
+                    if float(f_ab[0]) * float(f_ab[1]) <= 0.0:
+                        rt_out = float(
+                            _solve_1d_root_secant_vec(
+                                lambda uu, f=fn, ve_fn=v_ext_ext: f(
+                                    uu, ve_fn(uu)
+                                ),
+                                np.array([ua_out]),
+                                np.array([ub_out]),
+                                tol=1e-10,
+                                max_iter=18,
+                            )[0]
+                        )
+                        tan_roots.append(rt_out)
 
     breaks_u = sorted(breaks_u)
     uniq_u = [breaks_u[0]]
@@ -817,9 +1069,9 @@ def _quad_2d_implicit_domain(
                     need = (f0 < 0.0) & (f1 > 0.0)
                     if np.any(need):
                         u_need = ug[need]
-                        c_lo[need] = _solve_1d_root_vec(
-                            lambda vv, uu=u_need, f=fn: f(uu, vv),
-                            lambda vv, uu=u_need, g=gfn: g(uu, vv)[1],
+                        c_lo[need] = _solve_1d_root_indexed(
+                            lambda idx_s, vv, uu=u_need, f=fn: f(uu[idx_s], vv),
+                            lambda idx_s, vv, uu=u_need, g=gfn: g(uu[idx_s], vv)[1],
                             np.full(len(u_need), v0),
                             np.full(len(u_need), v1),
                         )
@@ -828,9 +1080,9 @@ def _quad_2d_implicit_domain(
                     need = (f0 > 0.0) & (f1 < 0.0)
                     if np.any(need):
                         u_need = ug[need]
-                        c_hi[need] = _solve_1d_root_vec(
-                            lambda vv, uu=u_need, f=fn: f(uu, vv),
-                            lambda vv, uu=u_need, g=gfn: g(uu, vv)[1],
+                        c_hi[need] = _solve_1d_root_indexed(
+                            lambda idx_s, vv, uu=u_need, f=fn: f(uu[idx_s], vv),
+                            lambda idx_s, vv, uu=u_need, g=gfn: g(uu[idx_s], vv)[1],
                             np.full(len(u_need), v0),
                             np.full(len(u_need), v1),
                         )
@@ -849,18 +1101,18 @@ def _quad_2d_implicit_domain(
                 need_lo = (f_ext > 0.0) & (f0 < 0.0)
                 if np.any(need_lo):
                     u_nl = ug[need_lo]
-                    c_lo[need_lo] = _solve_1d_root_vec(
-                        lambda vv, uu=u_nl, f=fn: f(uu, vv),
-                        lambda vv, uu=u_nl, g=gfn: g(uu, vv)[1],
+                    c_lo[need_lo] = _solve_1d_root_indexed(
+                        lambda idx_s, vv, uu=u_nl, f=fn: f(uu[idx_s], vv),
+                        lambda idx_s, vv, uu=u_nl, g=gfn: g(uu[idx_s], vv)[1],
                         np.full(len(u_nl), v0),
                         v_ext[need_lo],
                     )
                 need_hi = (f_ext > 0.0) & (f1 < 0.0)
                 if np.any(need_hi):
                     u_nh = ug[need_hi]
-                    c_hi[need_hi] = _solve_1d_root_vec(
-                        lambda vv, uu=u_nh, f=fn: f(uu, vv),
-                        lambda vv, uu=u_nh, g=gfn: g(uu, vv)[1],
+                    c_hi[need_hi] = _solve_1d_root_indexed(
+                        lambda idx_s, vv, uu=u_nh, f=fn: f(uu[idx_s], vv),
+                        lambda idx_s, vv, uu=u_nh, g=gfn: g(uu[idx_s], vv)[1],
                         v_ext[need_hi],
                         np.full(len(u_nh), v1),
                     )
@@ -880,9 +1132,9 @@ def _quad_2d_implicit_domain(
                 need_1 = (f_ext < 0.0) & (f0 > 0.0)
                 if np.any(need_1):
                     u_n1 = ug[need_1]
-                    c1_hi[need_1] = _solve_1d_root_vec(
-                        lambda vv, uu=u_n1, f=fn: f(uu, vv),
-                        lambda vv, uu=u_n1, g=gfn: g(uu, vv)[1],
+                    c1_hi[need_1] = _solve_1d_root_indexed(
+                        lambda idx_s, vv, uu=u_n1, f=fn: f(uu[idx_s], vv),
+                        lambda idx_s, vv, uu=u_n1, g=gfn: g(uu[idx_s], vv)[1],
                         np.full(len(u_n1), v0),
                         v_ext[need_1],
                     )
@@ -890,9 +1142,9 @@ def _quad_2d_implicit_domain(
                 need_2 = (f_ext < 0.0) & (f1 > 0.0)
                 if np.any(need_2):
                     u_n2 = ug[need_2]
-                    c2_lo[need_2] = _solve_1d_root_vec(
-                        lambda vv, uu=u_n2, f=fn: f(uu, vv),
-                        lambda vv, uu=u_n2, g=gfn: g(uu, vv)[1],
+                    c2_lo[need_2] = _solve_1d_root_indexed(
+                        lambda idx_s, vv, uu=u_n2, f=fn: f(uu[idx_s], vv),
+                        lambda idx_s, vv, uu=u_n2, g=gfn: g(uu[idx_s], vv)[1],
                         v_ext[need_2],
                         np.full(len(u_n2), v1),
                     )
@@ -964,8 +1216,8 @@ def _duffy_rect_quadrature(
     ws_ref = 0.5 * w
     u_side = max(u1 - u0, 1e-30)
     v_side = max(v1 - v0, 1e-30)
-    du_tol = max(1e-13 * u_side, 1e-13 * max(abs(u0), abs(u1), 1.0))
-    dv_tol = max(1e-13 * v_side, 1e-13 * max(abs(v0), abs(v1), 1.0))
+    du_tol = max(1e-13 * u_side, 1e-13 * max(abs(u0), abs(u1)))
+    dv_tol = max(1e-13 * v_side, 1e-13 * max(abs(v0), abs(v1)))
     area_tol = 1e-26 * u_side * v_side
 
     us, vs, ws = [], [], []

@@ -9,12 +9,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy.linalg import lu_factor, lu_solve
 from scipy.special import sph_harm_y, spherical_in, spherical_jn
 
 from volumential.fmm.cutcell_high_order_bvp._basis import (
     _cached_leggauss,
     _composite_gl,
+)
+from volumential.fmm.cutcell_high_order_bvp._bie_symmetry import (
+    _build_toroidal_symmetry_solver,
+    _estimate_toroidal_bie_peak_gb,
+    _torus_spectral_tail_ratio,
 )
 from volumential.fmm.cutcell_high_order_bvp.closest_point import (
     _project_torus_closest_point,
@@ -180,7 +184,9 @@ class IntrinsicBIEOperator:
     boundary_points: np.ndarray
     n_dof: int
     gauss_identity_error: float
-    _solve_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, float]]
+    _solve_fn: Callable[
+        [np.ndarray, np.ndarray, float | None], tuple[np.ndarray, float]
+    ]
     offnode_boundary_points: np.ndarray = field(
         default_factory=lambda: np.empty((0, 3), dtype=np.float64)
     )
@@ -189,7 +195,11 @@ class IntrinsicBIEOperator:
     ) = None
 
     def solve_and_evaluate(
-        self, boundary_data: np.ndarray, targets: np.ndarray
+        self,
+        boundary_data: np.ndarray,
+        targets: np.ndarray,
+        *,
+        warn_tol: float | None = 1e-8,
     ) -> tuple[np.ndarray, float]:
         """Solve ``L u_bie = 0``, ``u_bie|_{dOmega} = boundary_data`` at ``targets``.
 
@@ -197,6 +207,9 @@ class IntrinsicBIEOperator:
             boundary_data: Dirichlet values of shape ``(n_dof,)`` on
                 :attr:`boundary_points`.
             targets: Interior evaluation points ``(m, 3)``.
+            warn_tol: Relative high-frequency spectral tail threshold above
+                which a :class:`UserWarning` is emitted to flag unresolved
+                local boundary data or density features (``None`` disables).
 
         Returns:
             Tuple ``(u_bie, boundary_residual)``, where ``boundary_residual``
@@ -205,7 +218,9 @@ class IntrinsicBIEOperator:
             to measure inter-node and quadrature boundary error).
         """
         return self._solve_fn(
-            boundary_data, np.atleast_2d(np.asarray(targets, dtype=np.float64))
+            boundary_data,
+            np.atleast_2d(np.asarray(targets, dtype=np.float64)),
+            warn_tol,
         )
 
     def evaluate_offnode_residual(
@@ -310,17 +325,37 @@ def _build_ball_bie_operator(
         y_surf[idx] = sph_harm_y(ell, m_ord, tt_f, pp_f)
         y_off[idx] = sph_harm_y(ell, m_ord, t_om_f, p_om_f)
     y_conj_w = np.conj(y_surf) * w_2d[None, :]
+    l_tail_min = max(1, l_max - (l_max // 12)) if l_max >= 12 else l_max
     last_shell_mask = np.array(
-        [ell == l_max for ell, _ in lm_list], dtype=bool
+        [ell >= l_tail_min for ell, _ in lm_list], dtype=bool
     )
+    y_surf_tail = y_surf[last_shell_mask]
+
+    def _ball_tail_ratio(coeffs: np.ndarray, g_vals: np.ndarray) -> float:
+        denom_t = max(float(np.max(np.abs(g_vals))), 1e-30)
+        u_tail = coeffs[last_shell_mask] @ y_surf_tail
+        return float(np.max(np.abs(u_tail)) / denom_t)
 
     def _solve_fn(
-        g_vals: np.ndarray, targets: np.ndarray
+        g_vals: np.ndarray,
+        targets: np.ndarray,
+        warn_tol: float | None = 1e-8,
     ) -> tuple[np.ndarray, float]:
         coeffs = y_conj_w @ g_vals
         u_surf_recon = coeffs @ y_surf
         denom = max(float(np.max(np.abs(g_vals))), 1e-30)
         b_res = float(np.max(np.abs(u_surf_recon - g_vals)) / denom)
+        if warn_tol is not None:
+            tail_res = _ball_tail_ratio(coeffs, g_vals)
+            if tail_res > warn_tol:
+                warnings.warn(
+                    f"BIE spectral tail resolution indicator "
+                    f"bie_spectral_tail={tail_res:.2e} exceeds {warn_tol:.1e}; "
+                    "boundary data has unresolved local features — increase "
+                    "bie_order.",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
         rel = targets - center[None, :]
         r_tgt = np.linalg.norm(rel, axis=1)
@@ -353,6 +388,7 @@ def _build_ball_bie_operator(
         g_vals: np.ndarray, offnode_data: np.ndarray | None
     ) -> float:
         coeffs = y_conj_w @ g_vals
+        tail_res = _ball_tail_ratio(coeffs, g_vals)
         u_off = coeffs @ y_off
         if kern != "helmholtz":
             u_off = np.real(u_off)
@@ -363,9 +399,9 @@ def _build_ball_bie_operator(
                 float(np.max(np.abs(ref))),
                 1e-30,
             )
-            return float(np.max(np.abs(u_off - ref)) / denom)
-        c_norm = max(float(np.linalg.norm(coeffs)), 1e-30)
-        return float(np.linalg.norm(coeffs[last_shell_mask]) / c_norm)
+            bdy_res = float(np.max(np.abs(u_off - ref)) / denom)
+            return max(bdy_res, tail_res)
+        return tail_res
 
     return IntrinsicBIEOperator(
         domain_name="ball",
@@ -415,10 +451,12 @@ def _build_toroidal_bie_operator(
     hole_scale = min(2.0, 0.85 * math.sqrt(hole_ratio)) if hole_ratio > 1.5 else 1.0
     rel_amp = abs(amp) / max(r_min, 1e-30)
 
+    m_abs = abs(m_mode)
+    n_phi_auto = n_phi is None
     if n_phi is None:
         base_phi = 48 if amp == 0.0 else 60
-        if amp != 0.0 and abs(m_mode) > 0:
-            wave_phi = math.ceil(abs(m_mode) * (13.5 + 52.0 * rel_amp))
+        if amp != 0.0 and m_abs > 0:
+            wave_phi = math.ceil(m_abs * (13.5 + 52.0 * rel_amp))
             base_phi = max(base_phi, wave_phi)
         n_phi = max(base_phi, 2 * round(0.5 * base_phi * hole_scale))
     if n_theta is None:
@@ -429,16 +467,27 @@ def _build_toroidal_bie_operator(
             )
             base_th = max(base_th, wave_th)
         n_theta = max(base_th, 2 * round(0.5 * base_th * hole_scale))
-    # Ensure n_phi is divisible by m_mode for rotational symmetry acceleration
-    if amp != 0.0 and m_mode > 1 and (n_phi % m_mode) != 0:
-        n_phi = math.ceil(n_phi / m_mode) * m_mode
+    # Ensure n_phi is divisible by m_abs for rotational symmetry acceleration
+    if amp != 0.0 and m_abs > 1 and (n_phi % m_abs) != 0:
+        n_phi = math.ceil(n_phi / m_abs) * m_abs
+    if n_phi_auto and n_phi % 2 != 0 and (amp == 0.0 or m_abs <= 1):
+        n_phi += 1
 
+    # Axisymmetric whenever amp == 0 or m_mode == 0; otherwise m_abs-fold.
     n_sym = (
         n_phi
-        if amp == 0.0
-        else (m_mode if (m_mode > 0 and n_phi % m_mode == 0) else 1)
+        if (amp == 0.0 or m_abs == 0)
+        else (m_abs if (n_phi % m_abs == 0) else 1)
     )
     n_phi_u = n_phi // n_sym
+
+    # Exact z -> -z (theta -> -theta) reflection symmetry for all even n_theta,
+    # plus y -> -y (phi -> -phi) mirror symmetry when n_sym == 1 and n_phi even.
+    use_th_mirror = (n_theta % 2 == 0) and (n_theta >= 4)
+    use_phi_mirror = (
+        (n_sym == 1) and use_th_mirror and (n_phi % 2 == 0) and (n_phi >= 4)
+    )
+    is_real_kern = kern != "helmholtz"
 
     h_phi = 2.0 * math.pi / float(n_phi)
     h_th = 2.0 * math.pi / float(n_theta)
@@ -450,7 +499,6 @@ def _build_toroidal_bie_operator(
     phi_f = pp.ravel()
     th_f = tt.ravel()
     n_dof = n_phi * n_theta
-    n_u = n_phi_u * n_theta
     pts, _, _, _, _ = _eval_torus_surface(
         phi_f, th_f, r_maj, r_min, amp, m_mode, n_mode, center
     )
@@ -469,6 +517,28 @@ def _build_toroidal_bie_operator(
         off_phi, off_th, r_maj, r_min, amp, m_mode, n_mode, center
     )
     _validate_bie_boundary_points(domain, np.vstack([pts, off_pts]))
+
+    # Pre-allocation peak-memory check (warn if dense operator exceeds 2 GB)
+    n_phi_src = (n_phi // 2 + 1) if use_phi_mirror else n_phi_u
+    n_th_src = (n_theta // 2 + 1) if use_th_mirror else n_theta
+    n_src = n_phi_src * n_th_src
+    est_peak_gb = _estimate_toroidal_bie_peak_gb(
+        n_phi,
+        n_theta,
+        n_sym,
+        is_real_kern=is_real_kern,
+        use_th_mirror=use_th_mirror,
+        use_phi_mirror=use_phi_mirror,
+    )
+    if est_peak_gb > 2.0:
+        warnings.warn(
+            f"Toroidal BIE operator (n_phi={n_phi}, n_theta={n_theta}, "
+            f"n_dof={n_dof}, n_sym={n_sym}) estimated peak memory "
+            f"{est_peak_gb:.2f} GB exceeds 2.0 GB; pass a smaller bie_order "
+            "if memory is constrained.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     r_q, wr_q = _composite_gl(r_breaks, d_ord)
     a_phi_q, wa_phi_q = _composite_gl(a_phi_breaks, d_ord)
@@ -520,118 +590,115 @@ def _build_toroidal_bie_operator(
             )
         return dg_q * q_jac * w_row[None, :]
 
-    # Separable Duffy tensor contraction: along each of the 4 triangles one
-    # angular shift depends only on r_q, factoring the O(n_u * Q * n_dof)
-    # matrix product into O(n_u * Q * (n_phi + n_theta)) with O(n_r * n_dof)
-    # peak memory (eliminating multi-GB m_2d tensors).
+    # Separable BLAS-contracted Duffy assembly on the fundamental symmetry
+    # slice (n_phi_src x n_th_src): accumulate per-chunk (n_r, m_s*n_theta)
+    # and (n_r, m_s*n_phi) buffers and contract over r via BLAS GEMM instead
+    # of streaming a_rel_src n_r times through 3D NumPy broadcasts.
     n_r_tot = len(r_q)
-    w_phi_rp = _periodic_interp_weights(math.pi * r_q, n_phi)
-    w_phi_rm = _periodic_interp_weights(-math.pi * r_q, n_phi)
-    w_th_rp = _periodic_interp_weights(math.pi * r_q, n_theta)
-    w_th_rm = _periodic_interp_weights(-math.pi * r_q, n_theta)
-
-    a_rel_u_3d = np.zeros((n_u, n_phi, n_theta), dtype=dtype)
-    s_chunk = 128
+    w_phi_rp_t = np.ascontiguousarray(
+        _periodic_interp_weights(math.pi * r_q, n_phi).T
+    )
+    w_phi_rm_t = np.ascontiguousarray(
+        _periodic_interp_weights(-math.pi * r_q, n_phi).T
+    )
+    w_th_rp_t = np.ascontiguousarray(
+        _periodic_interp_weights(math.pi * r_q, n_theta).T
+    )
+    w_th_rm_t = np.ascontiguousarray(
+        _periodic_interp_weights(-math.pi * r_q, n_theta).T
+    )
     wr_r = (math.pi * math.pi) * wr_q * r_q
+    w_th_1_list = [
+        _periodic_interp_weights(math.pi * float(r_q[ir]) * a_phi_q, n_theta)
+        for ir in range(n_r_tot)
+    ]
+    w_phi_2_list = [
+        _periodic_interp_weights(math.pi * float(r_q[ir]) * a_th_q, n_phi)
+        for ir in range(n_r_tot)
+    ]
 
-    for ir in range(n_r_tot):
-        r_val = float(r_q[ir])
-        w_r_val = float(wr_r[ir])
-        dp_1 = math.pi * r_val
-        dt_1 = dp_1 * a_phi_q
-        w_row_1 = w_r_val * wa_phi_q
-        w_th_1 = _periodic_interp_weights(dt_1, n_theta)
-        wp_p = w_phi_rp[ir]
-        wp_m = w_phi_rm[ir]
+    src_pp, src_tt = np.meshgrid(
+        np.arange(n_phi_src, dtype=np.float64) * h_phi,
+        np.arange(n_th_src, dtype=np.float64) * h_th,
+        indexing="ij",
+    )
+    src_phi_f = src_pp.ravel()
+    src_th_f = src_tt.ravel()
+    pts_grid = pts.reshape(n_phi, n_theta, 3)
+    src_pts_all = pts_grid[:n_phi_src, :n_th_src, :].reshape(n_src, 3)
 
-        dt_2 = math.pi * r_val
-        dp_2 = dt_2 * a_th_q
-        w_row_2 = w_r_val * wa_th_q
-        w_phi_2 = _periodic_interp_weights(dp_2, n_phi)
-        wt_p = w_th_rp[ir]
-        wt_m = w_th_rm[ir]
+    a_rel_src = np.empty((n_src, n_phi, n_theta), dtype=dtype)
+    s_chunk = 64
 
-        for s0 in range(0, n_u, s_chunk):
-            s1 = min(n_u, s0 + s_chunk)
-            p_s = phi_f[s0:s1, None]
-            t_s = th_f[s0:s1, None]
-            pts_s = pts[s0:s1]
+    for s0 in range(0, n_src, s_chunk):
+        s1 = min(n_src, s0 + s_chunk)
+        m_s = s1 - s0
+        p_s = src_phi_f[s0:s1, None]
+        t_s = src_th_f[s0:s1, None]
+        pts_s = src_pts_all[s0:s1]
 
-            # Triangles 1 & 2: dphi = +/- pi * r, dth = pi * r * a_phi
+        buf_1p = np.empty((n_r_tot, m_s * n_theta), dtype=dtype)
+        buf_1m = np.empty((n_r_tot, m_s * n_theta), dtype=dtype)
+        buf_2p = np.empty((n_r_tot, m_s * n_phi), dtype=dtype)
+        buf_2m = np.empty((n_r_tot, m_s * n_phi), dtype=dtype)
+
+        for ir in range(n_r_tot):
+            r_val = float(r_q[ir])
+            w_r_val = float(wr_r[ir])
+            dp_1 = math.pi * r_val
+            dt_1 = dp_1 * a_phi_q
+            w_row_1 = w_r_val * wa_phi_q
+            w_th_1 = w_th_1_list[ir]
+
             kw_1p = _eval_dl_kernel_block(
                 pts_s, p_s + dp_1, t_s + dt_1[None, :], w_row_1
             )
             kw_1m = _eval_dl_kernel_block(
                 pts_s, p_s - dp_1, t_s + dt_1[None, :], w_row_1
             )
-            a_rel_u_3d[s0:s1] += (
-                wp_p[None, :, None] * (kw_1p @ w_th_1)[:, None, :]
-                + wp_m[None, :, None] * (kw_1m @ w_th_1)[:, None, :]
-            )
+            buf_1p[ir] = (kw_1p @ w_th_1).ravel()
+            buf_1m[ir] = (kw_1m @ w_th_1).ravel()
 
-            # Triangles 3 & 4: dth = +/- pi * r, dphi = pi * r * a_th
+            dt_2 = math.pi * r_val
+            dp_2 = dt_2 * a_th_q
+            w_row_2 = w_r_val * wa_th_q
+            w_phi_2 = w_phi_2_list[ir]
+
             kw_2p = _eval_dl_kernel_block(
                 pts_s, p_s + dp_2[None, :], t_s + dt_2, w_row_2
             )
             kw_2m = _eval_dl_kernel_block(
                 pts_s, p_s + dp_2[None, :], t_s - dt_2, w_row_2
             )
-            a_rel_u_3d[s0:s1] += (
-                (kw_2p @ w_phi_2)[:, :, None] * wt_p[None, None, :]
-                + (kw_2m @ w_phi_2)[:, :, None] * wt_m[None, None, :]
-            )
+            buf_2p[ir] = (kw_2p @ w_phi_2).ravel()
+            buf_2m[ir] = (kw_2m @ w_phi_2).ravel()
 
-    a_rel_u_4d = a_rel_u_3d.reshape(n_phi_u, n_theta, n_phi, n_theta)
-    src_mt = (np.arange(n_theta)[None, :] - np.arange(n_theta)[:, None]) % n_theta
+        c12 = (w_phi_rp_t @ buf_1p + w_phi_rm_t @ buf_1m).reshape(
+            n_phi, m_s, n_theta
+        )
+        c34 = (w_th_rp_t @ buf_2p + w_th_rm_t @ buf_2m).reshape(
+            n_theta, m_s, n_phi
+        )
+        a_rel_src[s0:s1] = c12.transpose(1, 0, 2) + c34.transpose(1, 2, 0)
 
-    # Exploit exact n_sym-fold rotational symmetry: the (n_dof, n_dof) matrix
-    # is block-circulant across the n_sym sectors of size n_u = n_phi_u*n_theta,
-    # so DFT along the sector axis diagonalizes it into n_sym independent
-    # (n_u, n_u) blocks (exact to machine precision, O(n_sym)x less memory and
-    # O(n_sym^2)x faster factorization).
-    r_idx = np.arange(n_phi_u)
-    c_idx = np.arange(n_phi_u)
-    d_idx = np.arange(n_sym)
-    dp_blk = (
-        d_idx[:, None, None] * n_phi_u + c_idx[None, None, :] - r_idx[None, :, None]
-    ) % n_phi
-    # b_blocks[d_sym, r_u, it, c_u, jt] = A[0, r_u, it; d_sym, c_u, jt]
-    b_blocks = np.empty(
-        (n_sym, n_phi_u, n_theta, n_phi_u, n_theta), dtype=dtype
-    )
-    for ds in range(n_sym):
-        for ru in range(n_phi_u):
-            b_blocks[ds, ru] = a_rel_u_4d[ru][
-                np.arange(n_theta)[:, None, None],
-                dp_blk[ds, ru][None, :, None],
-                src_mt[:, None, :],
-            ]
-    b_blocks_3d = b_blocks.reshape(n_sym, n_u, n_u)
+    a_rel_4d = a_rel_src.reshape(n_phi_src, n_th_src, n_phi, n_theta)
     gauss_err = (
-        float(np.max(np.abs(np.sum(b_blocks_3d, axis=(0, 2)) - 0.5)))
+        float(np.max(np.abs(np.sum(a_rel_4d, axis=(2, 3)) - 0.5)))
         if kern == "laplace"
         else 0.0
     )
-    b_blocks_3d[0, np.arange(n_u), np.arange(n_u)] += 0.5
-    b_hat = float(n_sym) * np.fft.ifft(b_blocks_3d, axis=0)
-    lu_blocks = [lu_factor(b_hat[ks]) for ks in range(n_sym)]
+    a_rel_4d[:, :, 0, 0] += 0.5
 
-    def _solve_circulant(g_vec: np.ndarray) -> tuple[np.ndarray, float]:
-        g_2d = g_vec.reshape(n_sym, n_u)
-        g_hat = np.fft.fft(g_2d, axis=0)
-        sig_hat_blk = np.empty_like(g_hat)
-        res_hat_blk = np.empty_like(g_hat)
-        for ks in range(n_sym):
-            sol_k = lu_solve(lu_blocks[ks], g_hat[ks])
-            sig_hat_blk[ks] = sol_k
-            res_hat_blk[ks] = b_hat[ks] @ sol_k - g_hat[ks]
-        sig_out = np.fft.ifft(sig_hat_blk, axis=0).reshape(n_dof)
-        res_out = np.fft.ifft(res_hat_blk, axis=0).reshape(n_dof)
-        if kern != "helmholtz":
-            sig_out = np.real(sig_out)
-            res_out = np.real(res_out)
-        denom_s = max(float(np.max(np.abs(g_vec))), 1e-30)
-        return sig_out, float(np.max(np.abs(res_out)) / denom_s)
+    _solve_circulant = _build_toroidal_symmetry_solver(
+        a_rel_4d,
+        n_phi,
+        n_theta,
+        n_sym,
+        is_real_kern=is_real_kern,
+        use_th_mirror=use_th_mirror,
+        use_phi_mirror=use_phi_mirror,
+    )
+    del a_rel_src, a_rel_4d
 
     def _trig_basis_1d(angles: np.ndarray, n_grid: int) -> np.ndarray:
         """Build ``(len(angles), n_grid)`` Fourier basis via unit recurrence."""
@@ -685,12 +752,29 @@ def _build_toroidal_bie_operator(
     s_th_arc = r_min + (1.0 + abs(n_mode)) * abs(amp)
 
     def _solve_fn(
-        g_vals: np.ndarray, targets: np.ndarray
+        g_vals: np.ndarray,
+        targets: np.ndarray,
+        warn_tol: float | None = 1e-8,
     ) -> tuple[np.ndarray, float]:
         g_arr = np.asarray(g_vals, dtype=dtype)
         sigma, b_res = _solve_circulant(g_arr)
+        sig_2d = sigma.reshape(n_phi, n_theta)
+        if warn_tol is not None:
+            tail_res = max(
+                _torus_spectral_tail_ratio(g_arr.reshape(n_phi, n_theta)),
+                _torus_spectral_tail_ratio(sig_2d),
+            )
+            if tail_res > warn_tol:
+                warnings.warn(
+                    f"BIE spectral tail resolution indicator "
+                    f"bie_spectral_tail={tail_res:.2e} exceeds {warn_tol:.1e}; "
+                    "boundary data or solved density has unresolved local "
+                    "features — increase bie_order.",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
-        sig_hat = np.fft.fft2(sigma.reshape(n_phi, n_theta)) / float(n_dof)
+        sig_hat = np.fft.fft2(sig_2d) / float(n_dof)
 
         # Precompute angular panels for sinh-Duffy target evaluation
         a1, wa1 = _composite_gl(a_phi_breaks, d_ord)
@@ -827,7 +911,7 @@ def _build_toroidal_bie_operator(
                 sp_mag = float(np.linalg.norm(tp0[0]))
                 st_mag = float(np.linalg.norm(tt0[0]))
                 # Sinh-stretched radial Duffy on [0, 1] for near-wall targets.
-                denom_r = max(math.pi * min(sp_mag, st_mag), 1e-12)
+                denom_r = max(math.pi * min(sp_mag, st_mag), 1e-30)
                 delta_r = max(dist_w / denom_r, 1e-10)
                 s_max = math.asinh(1.0 / delta_r)
                 n_seg = max(2, math.ceil(s_max / s_step))
@@ -1088,7 +1172,11 @@ def _build_toroidal_bie_operator(
             )
             near_res = max(near_res, float(abs(u_user - u_ref) / denom))
 
-        return max(bdy_res, near_res)
+        tail_res = max(
+            _torus_spectral_tail_ratio(g_arr.reshape(n_phi, n_theta)),
+            _torus_spectral_tail_ratio(sigma.reshape(n_phi, n_theta)),
+        )
+        return max(bdy_res, near_res, tail_res)
 
     return IntrinsicBIEOperator(
         domain_name=domain.geometry_kind,
