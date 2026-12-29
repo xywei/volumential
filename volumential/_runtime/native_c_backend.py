@@ -70,6 +70,25 @@ _ENV_LOCK = threading.Lock()
 _COMPILED_BY_KEY: dict[tuple[Any, ...], NativeCKernel] = {}
 _SCHEDULE_KERNEL_CACHE: dict[tuple[Any, ...], NativeCKernel] = {}
 
+#: Cap per-call heap scratch for whole-stage 2D/3D contractions before chunking
+#: ``lead_size`` (bounds persistent per-thread scratch while keeping single-call
+#: dispatch for typical box counts).
+_STAGE_SCRATCH_MAX_BYTES: int = 32 * 1024 * 1024
+
+_STAGE_SCRATCH_TLS = threading.local()
+_STAGE_SCRATCH_POOLS: WeakSet[HostScratchPool] = WeakSet()
+
+
+def _stage_scratch_pool() -> HostScratchPool:
+    """Return the current thread's reusable aligned stage scratch pool."""
+    pool: HostScratchPool | None = getattr(_STAGE_SCRATCH_TLS, "pool", None)
+    if pool is None:
+        pool = HostScratchPool()
+        _STAGE_SCRATCH_TLS.pool = pool
+        with _CACHE_LOCK:
+            _STAGE_SCRATCH_POOLS.add(pool)
+    return pool
+
 
 @contextlib.contextmanager
 def _with_volumential_cache_dir() -> Iterator[None]:
@@ -154,6 +173,8 @@ def clear_native_c_cache(*, remove_disk: bool = False) -> None:
     with _CACHE_LOCK:
         _COMPILED_BY_KEY.clear()
         _SCHEDULE_KERNEL_CACHE.clear()
+        for pool in tuple(_STAGE_SCRATCH_POOLS):
+            pool.clear()
     _contract_axis_native_c_kernel.cache_clear()
     with _with_volumential_cache_dir():
         _loopty_nc.clear_native_c_cache(remove_disk=remove_disk)
@@ -941,30 +962,61 @@ def _parallelize_batch_loops(sched: Schedule, names: tuple[str, ...]) -> Schedul
     return sched.with_host_isa()
 
 
+def _tensor_contract_2d_stage_schedule(
+    kern: Any, backend: NativeCBackendKind
+) -> Schedule:
+    """Build a Native-C schedule for :func:`tensor_contract_2d_stage_kernel`."""
+    sched = Schedule(kern, target="c")
+    if backend == "loopy":
+        sched = sched.expand_reduction(kern.t1)
+        sched = sched.fuse(sched.loop("bi"), sched.loop("bi_0"))
+        return (
+            sched.parallel(sched.loop("bi")).simd(sched.loop("j")).with_host_isa()
+        )
+    return _parallelize_batch_loops(sched, ("bi",))
+
+
+def _tensor_contract_3d_stage_schedule(
+    kern: Any, backend: NativeCBackendKind
+) -> Schedule:
+    """Build a Native-C schedule for :func:`tensor_contract_3d_stage_kernel`."""
+    sched = Schedule(kern, target="c")
+    if backend == "loopy":
+        sched = sched.expand_reduction(kern.t1).expand_reduction(kern.t2)
+        sched = sched.fuse(sched.loop("bi"), sched.loop("bi_0"), sched.loop("bi_1"))
+        return (
+            sched.parallel(sched.loop("bi"))
+            .simd(sched.loop("k"))
+            .simd(sched.loop("k_0"))
+            .with_host_isa()
+        )
+    return _parallelize_batch_loops(sched, ("bi",))
+
+
 def _tensor_contract_2d_stage_native_c_kernel(
-    dt_str: str, backend: NativeCBackendKind = "lir"
+    dt_str: str, backend: NativeCBackendKind = "loopy"
 ) -> NativeCKernel:
-    return _cached_kernel(
-        ("_tc2_stage", dt_str, backend),
-        lambda: compile_native_c_stage(
-            tensor_contract_2d_stage_kernel.specialize(T_tc=np.dtype(dt_str)),
-            lambda s: _parallelize_batch_loops(s, ("bi",)),
+    def _build() -> NativeCKernel:
+        kern = tensor_contract_2d_stage_kernel.specialize(T_tc=np.dtype(dt_str))
+        return compile_native_c_stage(
+            _tensor_contract_2d_stage_schedule(kern, backend),
             backend=backend,
-        ),
-    )
+        )
+
+    return _cached_kernel(("_tc2_stage", dt_str, backend), _build)
 
 
 def _tensor_contract_3d_stage_native_c_kernel(
-    dt_str: str, backend: NativeCBackendKind = "lir"
+    dt_str: str, backend: NativeCBackendKind = "loopy"
 ) -> NativeCKernel:
-    return _cached_kernel(
-        ("_tc3_stage", dt_str, backend),
-        lambda: compile_native_c_stage(
-            tensor_contract_3d_stage_kernel.specialize(T_tc=np.dtype(dt_str)),
-            lambda s: _parallelize_batch_loops(s, ("bi",)),
+    def _build() -> NativeCKernel:
+        kern = tensor_contract_3d_stage_kernel.specialize(T_tc=np.dtype(dt_str))
+        return compile_native_c_stage(
+            _tensor_contract_3d_stage_schedule(kern, backend),
             backend=backend,
-        ),
-    )
+        )
+
+    return _cached_kernel(("_tc3_stage", dt_str, backend), _build)
 
 
 def contract_axis_native_c_schedule(
@@ -1116,8 +1168,11 @@ def tensor_contract_nd_native_c(
     """Apply separable nD tensor contraction along trailing axes in Native-C.
 
     For uniform real 2D/3D contractions without accumulation, dispatches the
-    whole-stage ``LIRTarget`` compiled :func:`tensor_contract_2d_stage_kernel`
-    or :func:`tensor_contract_3d_stage_kernel` in a single C99 call.
+    fused whole-stage :func:`tensor_contract_2d_stage_kernel` or
+    :func:`tensor_contract_3d_stage_kernel` with heap-backed
+    :class:`HostScratchPool` temporaries (avoiding C99 stack VLAs) and bounded
+    batch chunking when intermediate scratch exceeds
+    ``_STAGE_SCRATCH_MAX_BYTES``.
     """
     ndim = len(mats)
     if ndim < 1:
@@ -1169,21 +1224,63 @@ def tensor_contract_nd_native_c(
                 else empty(f"axis {ndim - 1}", expected_shape, eff_out_dt)
             )
         )
+        x_in = x_arr.reshape(lead_size, *in_axes)
+        y_out = out_arr.reshape(lead_size, *out_axes)
+        pool = _stage_scratch_pool()
         if ndim == 2:
-            _tensor_contract_2d_stage_native_c_kernel(eff_out_dt.str)(
-                x=x_arr.reshape(lead_size, *in_axes),
-                mat0=m_arrs[0],
-                mat1=m_arrs[1],
-                out=out_arr.reshape(lead_size, *out_axes),
+            kern = _tensor_contract_2d_stage_native_c_kernel(eff_out_dt.str)
+            box_elems = int(out_axes[0]) * int(in_axes[1])
+            box_bytes = max(1, box_elems * eff_out_dt.itemsize)
+            chunk_b = max(
+                1, min(lead_size, _STAGE_SCRATCH_MAX_BYTES // box_bytes)
             )
+            for start in range(0, lead_size, chunk_b):
+                stop = min(lead_size, start + chunk_b)
+                cb = stop - start
+                t1 = pool.get(
+                    "tc2_t1", (cb, out_axes[0], in_axes[1]), eff_out_dt
+                )
+                whole = start == 0 and stop == lead_size
+                kern(
+                    x=x_in if whole else x_in[start:stop],
+                    mat0=m_arrs[0],
+                    mat1=m_arrs[1],
+                    out=y_out if whole else y_out[start:stop],
+                    t1=t1,
+                )
         else:
-            _tensor_contract_3d_stage_native_c_kernel(eff_out_dt.str)(
-                x=x_arr.reshape(lead_size, *in_axes),
-                mat0=m_arrs[0],
-                mat1=m_arrs[1],
-                mat2=m_arrs[2],
-                out=out_arr.reshape(lead_size, *out_axes),
+            kern = _tensor_contract_3d_stage_native_c_kernel(eff_out_dt.str)
+            box_elems = (
+                int(out_axes[0]) * int(in_axes[1]) * int(in_axes[2])
+                + int(out_axes[0]) * int(out_axes[1]) * int(in_axes[2])
             )
+            box_bytes = max(1, box_elems * eff_out_dt.itemsize)
+            chunk_b = max(
+                1, min(lead_size, _STAGE_SCRATCH_MAX_BYTES // box_bytes)
+            )
+            for start in range(0, lead_size, chunk_b):
+                stop = min(lead_size, start + chunk_b)
+                cb = stop - start
+                t1 = pool.get(
+                    "tc3_t1",
+                    (cb, out_axes[0], in_axes[1], in_axes[2]),
+                    eff_out_dt,
+                )
+                t2 = pool.get(
+                    "tc3_t2",
+                    (cb, out_axes[0], out_axes[1], in_axes[2]),
+                    eff_out_dt,
+                )
+                whole = start == 0 and stop == lead_size
+                kern(
+                    x=x_in if whole else x_in[start:stop],
+                    mat0=m_arrs[0],
+                    mat1=m_arrs[1],
+                    mat2=m_arrs[2],
+                    out=y_out if whole else y_out[start:stop],
+                    t1=t1,
+                    t2=t2,
+                )
         return out_arr
 
     axis_order = (
