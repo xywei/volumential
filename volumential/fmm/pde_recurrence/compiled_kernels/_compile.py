@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any, Literal
 
 import numpy as np
+from loopty import Schedule
 
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
@@ -80,6 +82,22 @@ def _select_p2m_cap(order: int) -> int:
     return 36 if int(order) <= 36 else MAX_FUSED_BESSEL_ORDER
 
 
+def _parallel_simd_schedule(par_loop: Any) -> Callable[[Schedule], Schedule]:
+    """Build a checked Loopty schedule parallelizing *par_loop* and tagging
+    every inner elementwise ``v`` lane loop for SIMD vectorization in a single
+    checked ``Schedule.tag`` pass.
+    """
+
+    def _build(sched: Schedule) -> Schedule:
+        tags: dict[Any, str] = {par_loop: "threads"}
+        for name in sched.loop_names():
+            if name == "v" or name.startswith("v_"):
+                tags[sched.loop(name)] = "lanes"
+        return sched.tag(tags).with_host_isa()
+
+    return _build
+
+
 @lru_cache(maxsize=16)
 def _compile_p2m_laplace_3d_c(
     dtype_str: str, vec_w: int, p_cap: int = 36
@@ -88,7 +106,7 @@ def _compile_p2m_laplace_3d_c(
     k = p2m_laplace_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), p_cap=int(p_cap)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.mp.b))
 
 
 @lru_cache(maxsize=16)
@@ -97,7 +115,7 @@ def _compile_l2p_laplace_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_laplace_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.pot.ch))
 
 
 @lru_cache(maxsize=16)
@@ -106,7 +124,7 @@ def _compile_p2m_laplace_3d_mrhs_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = p2m_laplace_3d_mrhs_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.mp.b))
 
 
 @lru_cache(maxsize=16)
@@ -115,7 +133,7 @@ def _compile_l2p_laplace_3d_mrhs_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_laplace_3d_mrhs_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.pot.ch))
 
 
 @lru_cache(maxsize=16)
@@ -126,9 +144,7 @@ def _compile_miller_bessel_3d_c(
     k = miller_bessel_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), is_yukawa=int(is_yukawa)
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.fn_out.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.fn_out.ch))
 
 
 @lru_cache(maxsize=16)
@@ -139,7 +155,7 @@ def _compile_p2m_weighted_3d_c(
     k = p2m_weighted_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), p_cap=int(p_cap)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.mp.b))
 
 
 @lru_cache(maxsize=16)
@@ -148,7 +164,7 @@ def _compile_l2p_weighted_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_weighted_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.pot.ch))
 
 
 @lru_cache(maxsize=16)
@@ -157,9 +173,7 @@ def _compile_affine_gauge_3d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = affine_gauge_3d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.xt_out.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.xt_out.ch))
 
 
 @lru_cache(maxsize=16)
@@ -168,7 +182,7 @@ def _compile_p2m_laplace_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = p2m_laplace_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.mp.b))
 
 
 @lru_cache(maxsize=16)
@@ -177,7 +191,7 @@ def _compile_l2p_laplace_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_laplace_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.pot.ch))
 
 
 @lru_cache(maxsize=16)
@@ -186,9 +200,7 @@ def _compile_miller_bessel_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = miller_bessel_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w), h_cap=96
     )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.fn_out.ch).with_host_isa()
-    )
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.fn_out.ch))
 
 
 @lru_cache(maxsize=16)
@@ -197,7 +209,7 @@ def _compile_p2m_weighted_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = p2m_weighted_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.mp.b).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.mp.b))
 
 
 @lru_cache(maxsize=16)
@@ -206,4 +218,4 @@ def _compile_l2p_weighted_2d_c(dtype_str: str, vec_w: int) -> NativeCKernel:
     k = l2p_weighted_2d_loopty_kernel.specialize(
         T_val=np.dtype(dtype_str), vec_w=int(vec_w)
     )
-    return compile_native_c_kernel(k, lambda s: s.parallel(k.pot.ch).with_host_isa())
+    return compile_native_c_kernel(k, _parallel_simd_schedule(k.pot.ch))

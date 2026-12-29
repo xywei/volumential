@@ -73,7 +73,6 @@ from volumential.fmm.pde_recurrence.compiled_kernels._kernels_3d import (
     _p_p1 as _p_p1,
     _t_ch as _t_ch,
     _T_val as _T_val,
-    _tree_sum as _tree_sum,
     affine_gauge_3d_loopty_kernel,
     apply_2term_stencil_loopty_kernel as apply_2term_stencil_loopty_kernel,
     l2p_laplace_3d_loopty_kernel,

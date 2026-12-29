@@ -57,7 +57,7 @@ def p2m_laplace_2d_loopty_kernel(
             sn = scratch((vec_w,), dtype=_T_val)
             t0 = scratch((vec_w,), dtype=_T_val)
             t1 = scratch((vec_w,), dtype=_T_val)
-            for v in Fin[vec_w]:
+            for v in Fin.loop(vec_w):
                 x[v] = (px[ch, v] - cxb) * ir
                 y[v] = (py[ch, v] - cyb) * ir
                 qv[v] = q[ch, v]
@@ -66,20 +66,20 @@ def p2m_laplace_2d_loopty_kernel(
             for n in Fin[_p_p1]:
                 if n == 0:
                     mp[b, idx_c[0]] += w_modes[idx_c[0]] * reduce_sum(
-                        qv[v] for v in Fin[vec_w]
+                        qv[vr] for vr in Fin.loop(vec_w)
                     )
                 else:
-                    for v in Fin[vec_w]:
+                    for v in Fin.loop(vec_w):
                         t0[v] = x[v] * cn[v] - y[v] * sn[v]
                         t1[v] = y[v] * cn[v] + x[v] * sn[v]
-                    for v in Fin[vec_w]:
+                    for v in Fin.loop(vec_w):
                         cn[v] = t0[v]
                         sn[v] = t1[v]
                     mp[b, idx_c[n]] += w_modes[idx_c[n]] * reduce_sum(
-                        qv[v] * cn[v] for v in Fin[vec_w]
+                        qv[vr] * cn[vr] for vr in Fin.loop(vec_w)
                     )
                     mp[b, idx_s[n]] += w_modes[idx_s[n]] * reduce_sum(
-                        qv[v] * sn[v] for v in Fin[vec_w]
+                        qv[vr] * sn[vr] for vr in Fin.loop(vec_w)
                     )
 
 
@@ -112,7 +112,7 @@ def l2p_laplace_2d_loopty_kernel(
         sn = scratch((vec_w,), dtype=_T_val)
         t0 = scratch((vec_w,), dtype=_T_val)
         t1 = scratch((vec_w,), dtype=_T_val)
-        for v in Fin[vec_w]:
+        for v in Fin.loop(vec_w):
             x[v] = (px[ch, v] - cxb) * ir
             y[v] = (py[ch, v] - cyb) * ir
             acc[v] = 0.0
@@ -121,19 +121,19 @@ def l2p_laplace_2d_loopty_kernel(
         for n in Fin[_p_p1]:
             if n == 0:
                 l0 = loc[b, idx_c[0]] * w_modes[idx_c[0]]
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     acc[v] += l0
             else:
                 lc = loc[b, idx_c[n]] * w_modes[idx_c[n]]
                 ls = loc[b, idx_s[n]] * w_modes[idx_s[n]]
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     t0[v] = x[v] * cn[v] - y[v] * sn[v]
                     t1[v] = y[v] * cn[v] + x[v] * sn[v]
                     acc[v] += lc * t0[v] + ls * t1[v]
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     cn[v] = t0[v]
                     sn[v] = t1[v]
-        for v in Fin[vec_w]:
+        for v in Fin.loop(vec_w):
             pot[ch, v] = acc[v]
 
 
@@ -165,7 +165,7 @@ def miller_bessel_2d_loopty_kernel(
         q_curr = scratch((vec_w,), dtype=_T_val)
         q_prev = scratch((vec_w,), dtype=_T_val)
         neumann = scratch((vec_w,), dtype=_T_val)
-        for v in Fin[vec_w]:
+        for v in Fin.loop(vec_w):
             dxv = px[ch, v] - cxb
             dyv = py[ch, v] - cyb
             z2_b[v] = (k_val * k_val) * (dxv * dxv + dyv * dyv)
@@ -177,41 +177,41 @@ def miller_bessel_2d_loopty_kernel(
             k1 = kk + 1
             if k1 < h_cap:
                 c_ev = 0.25 / ((2.0 * k1 - 1.0) * (2.0 * k1))
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     w_ev[k1, v] = w_ev[kk, v] * (c_ev * z2_b[v])
         for s_step in Fin[n_half]:
             k_cur = n_half - s_step
             n_ev = 2 * k_cur
             n_od = 2 * k_cur - 1
             if n_ev < _p_p1:
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     fn_out[ch, n_ev, v] = q_curr[v]
             if k_cur < h_cap:
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     neumann[v] += 2.0 * w_ev[k_cur, v] * q_curr[v]
             c_e = 0.25 / (n_ev * (n_ev + 1.0))
-            for v in Fin[vec_w]:
+            for v in Fin.loop(vec_w):
                 q_prev[v] = q_curr[v] - (c_e * z2_b[v]) * q_next[v]
-            for v in Fin[vec_w]:
+            for v in Fin.loop(vec_w):
                 q_next[v] = q_curr[v]
                 q_curr[v] = q_prev[v]
             if n_od < _p_p1:
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     fn_out[ch, n_od, v] = q_curr[v]
             c_o = 0.25 / (n_od * (n_od + 1.0))
-            for v in Fin[vec_w]:
+            for v in Fin.loop(vec_w):
                 q_prev[v] = q_curr[v] - (c_o * z2_b[v]) * q_next[v]
-            for v in Fin[vec_w]:
+            for v in Fin.loop(vec_w):
                 q_next[v] = q_curr[v]
                 q_curr[v] = q_prev[v]
-        for v in Fin[vec_w]:
+        for v in Fin.loop(vec_w):
             neumann[v] = 1.0 / (neumann[v] + q_curr[v])
         for n_s in Fin[_p_p1]:
             if n_s == 0:
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     fn_out[ch, 0, v] = q_curr[v] * neumann[v]
             else:
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     fn_out[ch, n_s, v] = fn_out[ch, n_s, v] * neumann[v]
 
 
@@ -248,7 +248,7 @@ def p2m_weighted_2d_loopty_kernel(
             sn = scratch((vec_w,), dtype=_T_val)
             t0 = scratch((vec_w,), dtype=_T_val)
             t1 = scratch((vec_w,), dtype=_T_val)
-            for v in Fin[vec_w]:
+            for v in Fin.loop(vec_w):
                 x[v] = (px[ch, v] - cxb) * ir
                 y[v] = (py[ch, v] - cyb) * ir
                 qv[v] = q[ch, v]
@@ -257,20 +257,20 @@ def p2m_weighted_2d_loopty_kernel(
             for n in Fin[_p_p1]:
                 if n == 0:
                     mp[b, idx_c[0]] += w_n[0] * reduce_sum(
-                        qv[v] * fn_in[ch, 0, v] for v in Fin[vec_w]
+                        qv[vr] * fn_in[ch, 0, vr] for vr in Fin.loop(vec_w)
                     )
                 else:
-                    for v in Fin[vec_w]:
+                    for v in Fin.loop(vec_w):
                         t0[v] = x[v] * cn[v] - y[v] * sn[v]
                         t1[v] = y[v] * cn[v] + x[v] * sn[v]
-                    for v in Fin[vec_w]:
+                    for v in Fin.loop(vec_w):
                         cn[v] = t0[v]
                         sn[v] = t1[v]
                     mp[b, idx_c[n]] += w_n[n] * reduce_sum(
-                        qv[v] * fn_in[ch, n, v] * cn[v] for v in Fin[vec_w]
+                        qv[vr] * fn_in[ch, n, vr] * cn[vr] for vr in Fin.loop(vec_w)
                     )
                     mp[b, idx_s[n]] += w_n[n] * reduce_sum(
-                        qv[v] * fn_in[ch, n, v] * sn[v] for v in Fin[vec_w]
+                        qv[vr] * fn_in[ch, n, vr] * sn[vr] for vr in Fin.loop(vec_w)
                     )
 
 
@@ -304,7 +304,7 @@ def l2p_weighted_2d_loopty_kernel(
         sn = scratch((vec_w,), dtype=_T_val)
         t0 = scratch((vec_w,), dtype=_T_val)
         t1 = scratch((vec_w,), dtype=_T_val)
-        for v in Fin[vec_w]:
+        for v in Fin.loop(vec_w):
             x[v] = (px[ch, v] - cxb) * ir
             y[v] = (py[ch, v] - cyb) * ir
             acc[v] = 0.0
@@ -313,17 +313,17 @@ def l2p_weighted_2d_loopty_kernel(
         for n in Fin[_p_p1]:
             if n == 0:
                 l0 = loc[b, idx_c[0]] * w_n[0]
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     acc[v] += l0 * fn_in[ch, 0, v]
             else:
                 lc = loc[b, idx_c[n]] * w_n[n]
                 ls = loc[b, idx_s[n]] * w_n[n]
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     t0[v] = x[v] * cn[v] - y[v] * sn[v]
                     t1[v] = y[v] * cn[v] + x[v] * sn[v]
                     acc[v] += fn_in[ch, n, v] * (lc * t0[v] + ls * t1[v])
-                for v in Fin[vec_w]:
+                for v in Fin.loop(vec_w):
                     cn[v] = t0[v]
                     sn[v] = t1[v]
-        for v in Fin[vec_w]:
+        for v in Fin.loop(vec_w):
             pot[ch, v] = acc[v]
