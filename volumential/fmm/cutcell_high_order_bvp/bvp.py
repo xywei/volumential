@@ -240,7 +240,7 @@ def solve_cutcell_bvp_3d(
         u_part_tgt = vol_all.potentials[:n_t]
         u_part_surf = vol_all.potentials[n_t : n_t + n_s]
         g_res = dirichlet_bc_fn(surf_pts) - u_part_surf
-        u_bie, b_res = op.solve_and_evaluate(g_res, tgts)
+        u_bie, b_res = op.solve_and_evaluate(g_res, tgts, warn_tol=None)
         if n_off > 0:
             u_part_off = vol_all.potentials[n_t + n_s :]
             g_off_res = dirichlet_bc_fn(off_pts) - u_part_off
@@ -371,7 +371,7 @@ def solve_cutcell_bvp_3d(
     u_part_surf = u_part_all[n_t : n_t + n_s]
 
     g_res = dirichlet_bc_fn(surf_pts) - u_part_surf
-    u_bie, b_res = op.solve_and_evaluate(g_res, tgts)
+    u_bie, b_res = op.solve_and_evaluate(g_res, tgts, warn_tol=None)
     if n_off > 0:
         u_part_off = u_part_all[n_t + n_s :]
         g_off_res = dirichlet_bc_fn(off_pts) - u_part_off

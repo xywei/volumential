@@ -26,6 +26,9 @@ from volumential.fmm.cutcell_high_order_bvp import (
     solve_cutcell_bvp_3d,
     solve_cutcell_volume_potential_3d,
 )
+from volumential.fmm.cutcell_high_order_bvp._bie_symmetry import (
+    _estimate_toroidal_bie_peak_gb,
+)
 
 
 def test_toroidal_bie_evaluation_switch_continuity_between_nodes() -> None:
@@ -887,3 +890,282 @@ def test_analytic_geometry_validation_large_scale_and_local_dent() -> None:
     )
     with pytest.raises(ValueError, match="boundary points"):
         build_intrinsic_bie_operator(dented)
+
+
+def test_bie_spectral_tail_warns_on_local_poles_without_smooth_false_alarms() -> (
+    None
+):
+    """Spectral tail warns on localized near-surface poles, silent on smooth data."""
+    dom = make_wavy_torus_domain(1.0, 0.25, 0.05, 5, 2)
+    assert dom.surface_parametrization is not None
+    op = build_intrinsic_bie_operator(dom)
+    rng = np.random.default_rng(3)
+
+    # Check localized near-surface poles (0.2 outside wall) that can sit between
+    # coarse 4x4 off-node points: both solve_and_evaluate and
+    # evaluate_offnode_residual must detect and warn on every unresolved pole.
+    for k in range(6):
+        q = rng.uniform(0.0, 1.0, (1, 2))
+        y_p, nu_p, _ = dom.surface_parametrization(q[:, 0], q[:, 1])
+        pole = y_p[0] + 0.2 * nu_p[0]
+
+        def u_pole(pts: np.ndarray, p: np.ndarray = pole) -> np.ndarray:
+            return 1.0 / np.linalg.norm(pts - p[None, :], axis=1)
+
+        s = q + 0.02 * rng.normal(size=(4, 2))
+        z_t, n_t, _ = dom.surface_parametrization(s[:, 0], s[:, 1])
+        x_t = z_t - 0.004 * n_t
+        if k not in (0, 1, 4, 5):
+            continue
+        g_p = u_pole(op.boundary_points)
+        with pytest.warns(UserWarning, match="bie_spectral_tail"):
+            u_eval, b_res = op.solve_and_evaluate(g_p, x_t)
+        assert b_res < 1e-13
+        rel_err = float(
+            np.max(np.abs(u_eval - u_pole(x_t))) / np.max(np.abs(g_p))
+        )
+        assert rel_err > 1e-8
+        with pytest.warns(UserWarning, match="bie_offnode_residual"):
+            off_res = op.evaluate_offnode_residual(
+                g_p, u_pole(op.offnode_boundary_points)
+            )
+        assert off_res > 1e-8
+
+    # Smooth harmonic data on the same wavy torus must emit zero warnings
+    def u_smooth(pts: np.ndarray) -> np.ndarray:
+        return (
+            np.exp(1.3 * pts[:, 2]) * np.sin(1.3 * pts[:, 0])
+            + 0.4 * pts[:, 0] * pts[:, 1]
+        )
+
+    g_s = u_smooth(op.boundary_points)
+    x_in = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.02]], dtype=np.float64)
+    with warnings.catch_warnings(record=True) as w_smooth:
+        warnings.simplefilter("always")
+        u_s, b_res_s = op.solve_and_evaluate(g_s, x_in)
+        r_s = op.evaluate_offnode_residual(
+            g_s, u_smooth(op.offnode_boundary_points)
+        )
+    assert b_res_s < 1e-13
+    assert r_s < 1e-8
+    assert float(np.max(np.abs(u_s - u_smooth(x_in))) / np.max(np.abs(g_s))) < 1e-10
+    assert len(w_smooth) == 0
+
+    # Spectral ball: localized near-pole warns; smooth harmonic data stays silent
+    ball = make_ball_domain(1.0)
+    op_b = build_intrinsic_bie_operator(ball, bie_order=16)
+    p_near = np.array([1.15, 0.0, 0.0], dtype=np.float64)
+    g_bp = 1.0 / np.linalg.norm(op_b.boundary_points - p_near[None, :], axis=1)
+    with pytest.warns(UserWarning, match="bie_spectral_tail"):
+        op_b.solve_and_evaluate(g_bp, np.array([[0.5, 0.0, 0.0]]))
+    g_bs = u_smooth(op_b.boundary_points)
+    x_bs = np.array([[0.5, 0.1, -0.2]])
+    with warnings.catch_warnings(record=True) as w_bs:
+        warnings.simplefilter("always")
+        u_bs, _ = op_b.solve_and_evaluate(g_bs, x_bs)
+    assert float(np.max(np.abs(u_bs - u_smooth(x_bs)))) < 1e-12
+    assert len(w_bs) == 0
+
+
+def test_analytic_geometry_tolerance_scale_and_distance_aware() -> None:
+    """Shape validation refuses small and far-shifted mismatched geometries."""
+    bad_cases = (
+        (1.0, 0.0, 1e-6),
+        (1e-3, 0.0, 5e-7),
+        (1e-6, 0.0, 5e-4),
+        (1e-9, 0.0, 0.2),
+        (1.0, 1e3, 5e-7),
+        (1.0, 1e5, 5e-5),
+        (1.0, 1e7, 5e-3),
+    )
+    for size, cx, rel in bad_cases:
+        ctr = (cx, 0.0, 0.0)
+        dom = make_ball_domain(size, ctr)
+        bad_dom = dataclasses.replace(
+            dom, geometry_params={"radius": size * (1.0 + rel), "center": ctr}
+        )
+        with pytest.raises(ValueError):
+            build_intrinsic_bie_operator(bad_dom, bie_order=8)
+
+    # Valid scaled and far-from-origin balls pass cleanly with full accuracy
+    for size, cx, tol in (
+        (1e-9, 0.0, 1e-12),
+        (1e-6, 0.0, 1e-12),
+        (1.0, 1e7, 1e-9),
+        (1e6, 3e7, 1e-12),
+    ):
+        ctr = np.array([cx, 0.0, 0.0], dtype=np.float64)
+        op = build_intrinsic_bie_operator(
+            make_ball_domain(size, tuple(ctr)), bie_order=8
+        )
+        nrm = op.boundary_points - ctr[None, :]
+        g = nrm[:, 2] / np.linalg.norm(nrm, axis=1)
+        val, _ = op.solve_and_evaluate(
+            g, ctr[None, :] + size * np.array([[0.0, 0.0, 0.9]])
+        )
+        assert abs(float(val[0]) - 0.9) < tol
+
+
+def test_strongly_wavy_coarse_box_bounded_retry_and_closure_warning() -> None:
+    """Coarse boxes with many sub-box waves cap retry cost and emit warning."""
+    dom = make_wavy_torus_domain(1.0, 0.25, 0.075, 3, 7)
+    centers, h_box, _, is_cut = _classify_grid_boxes(dom, 4)
+    cut_c = centers[is_cut]
+
+    with warnings.catch_warnings(record=True) as w0:
+        warnings.simplefilter("always")
+        q0 = build_cutcell_boundary_quadrature(cut_c[0], h_box, dom, quad_order=20)
+    n_pts0 = len(q0.cap_weights) + len(q0.in_face_weights)
+    assert n_pts0 < 250_000, f"coarse wavy box point blowup: {n_pts0}"
+    if q0.divergence_defect > 1e-9:
+        assert any("divergence_defect" in str(w.message) for w in w0)
+
+    q1 = build_cutcell_boundary_quadrature(cut_c[1], h_box, dom, quad_order=20)
+    assert q1.divergence_defect < 1e-12
+    assert len(q1.cap_weights) + len(q1.in_face_weights) < 50_000
+
+
+def test_toroidal_bie_symmetry_memory_reduction_and_m0_axisymmetry() -> None:
+    """m=0 axisymmetry, mirror symmetries, and RFFT slash dense BIE memory."""
+    # Pre-allocation peak-memory bounds for high-wave default wavy tori
+    est_17 = _estimate_toroidal_bie_peak_gb(
+        60,
+        168,
+        1,
+        is_real_kern=True,
+        use_th_mirror=True,
+        use_phi_mirror=True,
+    )
+    est_65 = _estimate_toroidal_bie_peak_gb(
+        192,
+        160,
+        6,
+        is_real_kern=True,
+        use_th_mirror=True,
+        use_phi_mirror=False,
+    )
+    est_04 = _estimate_toroidal_bie_peak_gb(
+        60,
+        124,
+        60,
+        is_real_kern=True,
+        use_th_mirror=True,
+        use_phi_mirror=False,
+    )
+    assert est_17 < 0.6, f"(1,7) est peak={est_17:.2f} GB"
+    assert est_65 < 1.5, f"(6,5) est peak={est_65:.2f} GB"
+    assert est_04 < 0.02, f"(0,4) est peak={est_04:.3f} GB"
+
+    # Non-symmetric harmonic data (asymmetric across x, y, z and all sectors)
+    pole = np.array([2.3, -1.7, 1.4], dtype=np.float64)
+
+    def u_asym(pts: np.ndarray, kernel: str, param: float) -> np.ndarray:
+        r = np.linalg.norm(pts - pole[None, :], axis=1)
+        if kernel == "laplace":
+            return 1.0 / r
+        if kernel == "yukawa":
+            return np.exp(-param * r) / r
+        return np.exp(1j * param * r) / r
+
+    tgts = np.array(
+        [[1.02, 0.05, 0.07], [-0.71, 0.72, -0.09], [0.15, -0.98, 0.11]],
+        dtype=np.float64,
+    )
+    # Test m=0 (axisymmetric), m=1 (phi+theta mirror), and m=3 (sector+theta)
+    # across Laplace, Yukawa, and Helmholtz kernels.
+    cases = (
+        (make_wavy_torus_domain(1.0, 0.30, 0.03, 0, 4), "laplace", 0.0, None),
+        (make_wavy_torus_domain(1.0, 0.30, 0.04, 1, 2), "laplace", 0.0, 48),
+        (make_wavy_torus_domain(1.0, 0.30, 0.04, 1, 2), "yukawa", 1.2, 48),
+        (make_wavy_torus_domain(1.0, 0.30, 0.04, 1, 2), "helmholtz", 1.2, 48),
+        (make_wavy_torus_domain(1.0, 0.30, 0.04, 3, 2), "laplace", 0.0, 48),
+        (make_wavy_torus_domain(1.0, 0.30, 0.04, 3, 2), "helmholtz", 1.2, 48),
+    )
+    for dom, kern, param, b_ord in cases:
+        op = build_intrinsic_bie_operator(dom, kern, param, bie_order=b_ord)
+        g = u_asym(op.boundary_points, kern, param)
+        val, b_res = op.solve_and_evaluate(g, tgts)
+        ref = u_asym(tgts, kern, param)
+        err = float(np.max(np.abs(val - ref)) / np.max(np.abs(g)))
+        assert b_res < 1e-13, f"{dom.geometry_params} {kern}: b_res={b_res:.2e}"
+        assert err < 1e-10, f"{dom.geometry_params} {kern}: err={err:.2e}"
+
+
+def test_large_small_and_shifted_bodies_volume_area_and_bie() -> None:
+    """Scale-relative closest-point & root tolerances work from 1e-6 to 1e8."""
+    x_unit = np.array(
+        [[0.3, 0.2, -0.1], [0.6, 0.5, 0.3], [0.0, 0.0, 0.9999]], dtype=np.float64
+    )
+    exact_unit = np.sum(x_unit * x_unit, axis=1) / 6.0 - 0.5
+    for radius in (1e-6, 1.0, 1e6, 1e8):
+        with warnings.catch_warnings(record=True) as w_b:
+            warnings.simplefilter("always")
+            res = solve_cutcell_volume_potential_3d(
+                make_ball_domain(radius),
+                lambda pts: np.ones(len(pts), dtype=np.float64),
+                radius * x_unit,
+                n_per_axis=6,
+                degree=4,
+            )
+        err = float(np.max(np.abs(res.potentials / (radius**2) - exact_unit)) / 0.5)
+        assert err < 1e-11, f"ball r={radius:.0e}: vol err={err:.2e}"
+        assert len(w_b) == 0, f"ball r={radius:.0e}: unexpected warnings {w_b}"
+
+    # Small torus (1e-6) surface area via cut-cell quadrature
+    s_small = 1e-6
+    t_small = make_torus_domain(s_small, 0.35 * s_small)
+    c_s, h_s, _, cut_s = _classify_grid_boxes(t_small, 6)
+    with warnings.catch_warnings(record=True) as w_ts:
+        warnings.simplefilter("always")
+        area_s = sum(
+            float(
+                np.sum(
+                    build_cutcell_boundary_quadrature(
+                        b, h_s, t_small, quad_order=12
+                    ).cap_weights
+                )
+            )
+            for b in c_s[cut_s]
+        )
+    exact_area = 4.0 * math.pi * math.pi * s_small * (0.35 * s_small)
+    assert abs(area_s - exact_area) / exact_area < 1e-11
+    assert len(w_ts) == 0
+
+    # Large and far-shifted tori boundary solves (1e-6, 1e6, 1e7, 1e8, shifted 30x)
+    def u_harm(pts: np.ndarray) -> np.ndarray:
+        return (
+            np.exp(1.3 * pts[:, 2]) * np.sin(1.3 * pts[:, 0])
+            + 0.4 * pts[:, 0] * pts[:, 1]
+        )
+
+    z_unit = np.array(
+        [[1.1, 0.2, 0.05], [-0.4, 0.9, -0.2], [1.3499, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    for scale, shift_mult in (
+        (1e-6, 0.0),
+        (1e6, 0.0),
+        (1e7, 0.0),
+        (1e8, 0.0),
+        (1e6, 30.0),
+    ):
+        ctr = np.array(
+            [
+                shift_mult * scale,
+                -0.5 * shift_mult * scale,
+                0.25 * shift_mult * scale,
+            ],
+            dtype=np.float64,
+        )
+        op_t = build_intrinsic_bie_operator(
+            make_torus_domain(scale, 0.35 * scale, tuple(ctr))
+        )
+        val_t, b_res_t = op_t.solve_and_evaluate(
+            u_harm((op_t.boundary_points - ctr[None, :]) / scale),
+            ctr[None, :] + scale * z_unit,
+        )
+        err_t = float(np.max(np.abs(val_t - u_harm(z_unit))))
+        assert b_res_t < 1e-13
+        assert err_t < 1e-11, (
+            f"torus s={scale:.0e} shift={shift_mult}: err={err_t:.2e}"
+        )

@@ -16,7 +16,7 @@ from volumential.fmm.cutcell_high_order_bvp._quad_2d import (
     _quad_2d_implicit_domain,
     _sinh_1d_bucketed,
     _sinh_1d_composite_scalar,
-    _solve_1d_root_vec,
+    _solve_1d_root_indexed,
 )
 from volumential.fmm.cutcell_high_order_bvp.closest_point import (
     _closest_point_on_surface,
@@ -36,6 +36,7 @@ def _face_quadrature(
     target: np.ndarray | None = None,
     sinh_n_per: int = 14,
     max_depth_2d: int = 6,
+    hit_max_depth: list[bool] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """High-order quadrature on one clipped box face ``region_sign * phi >= 0``.
 
@@ -78,6 +79,7 @@ def _face_quadrature(
         sinh_center=sinh_center,
         sinh_n_per=sinh_n_per,
         max_depth=max_depth_2d,
+        hit_max_depth=hit_max_depth,
     )
     if len(wq) == 0:
         return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
@@ -164,6 +166,12 @@ def _curved_cap_quadrature(
     max_depth: int = 4,
     max_depth_2d: int = 6,
     root_max: np.ndarray | None = None,
+    unresolved_out: (
+        list[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ]
+        | None
+    ) = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """High-order quadrature on curved surface cap ``partial Omega cap K``.
 
@@ -179,7 +187,9 @@ def _curved_cap_quadrature(
     grads = domain.grad_phi(sample_pts)
     gnorm = np.linalg.norm(grads, axis=1)
     step = 0.5 * float(np.linalg.norm(box_max - box_min)) / 3.0
-    margin = 1.6 * float(np.max(gnorm)) * step + 1e-14
+    val_max = float(np.max(np.abs(vals)))
+    gmax_s = float(np.max(gnorm))
+    margin = 1.6 * gmax_s * step + 1e-14 * max(val_max, gmax_s * step)
 
     if np.all(vals > margin) or np.all(vals < -margin):
         return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
@@ -189,12 +199,13 @@ def _curved_cap_quadrature(
     for ax in range(3):
         ga = grads[:, ax]
         if np.all(ga > 0.0) or np.all(ga < 0.0):
-            score = float(np.min(np.abs(ga)) / (np.max(gnorm) + 1e-30))
+            score = float(np.min(np.abs(ga)) / (gmax_s + 1e-300))
             if score > best_score:
                 best_score = score
                 best_axis = ax
 
-    if (best_axis < 0 or best_score < 0.25) and depth < max_depth:
+    needs_split = best_axis < 0 or best_score < 0.25
+    if needs_split and depth < max_depth:
         mid = 0.5 * (box_min + box_max)
         p_all, n_all, w_all = [], [], []
         for ix in range(2):
@@ -227,6 +238,7 @@ def _curved_cap_quadrature(
                         max_depth=max_depth,
                         max_depth_2d=max_depth_2d,
                         root_max=r_max,
+                        unresolved_out=unresolved_out,
                     )
                     if len(wq) > 0:
                         p_all.append(pq)
@@ -247,7 +259,8 @@ def _curved_cap_quadrature(
 
     sgn_lo = -1.0 if inc else 1.0
     sgn_hi = 1.0 if inc else -1.0
-    is_internal_hi = w1 < float(r_max[best_axis]) - 1e-14
+    r_max_ax = float(r_max[best_axis])
+    is_internal_hi = w1 < r_max_ax - 1e-14 * max(w1 - w0, abs(w1), abs(r_max_ax))
     hi_eps = 1e-13 * (w1 - w0) if is_internal_hi else 0.0
 
     def psi_lo(u: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -304,11 +317,13 @@ def _curved_cap_quadrature(
     if len(wq) == 0:
         return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
 
-    w_root = _solve_1d_root_vec(
-        lambda ww: domain.phi(_assemble_3d_points(best_axis, ww, uq, vq)),
-        lambda ww: domain.grad_phi(_assemble_3d_points(best_axis, ww, uq, vq))[
-            :, best_axis
-        ],
+    w_root = _solve_1d_root_indexed(
+        lambda idx_s, ww: domain.phi(
+            _assemble_3d_points(best_axis, ww, uq[idx_s], vq[idx_s])
+        ),
+        lambda idx_s, ww: domain.grad_phi(
+            _assemble_3d_points(best_axis, ww, uq[idx_s], vq[idx_s])
+        )[:, best_axis],
         np.full(len(uq), w0),
         np.full(len(uq), w1),
     )
@@ -321,8 +336,13 @@ def _curved_cap_quadrature(
     pts = _assemble_3d_points(best_axis, w_root, uq, vq)
     g_surf = domain.grad_phi(pts)
     g_mag = np.linalg.norm(g_surf, axis=1)
-    nrm = g_surf / np.maximum(g_mag[:, None], 1e-30)
-    surf_w = wq * (g_mag / np.maximum(np.abs(g_surf[:, best_axis]), 1e-30))
+    nrm = g_surf / np.maximum(g_mag[:, None], 1e-300)
+    surf_w = wq * (g_mag / np.maximum(np.abs(g_surf[:, best_axis]), 1e-300))
+    if needs_split and unresolved_out is not None:
+        unresolved_out.append(
+            (box_min.copy(), box_max.copy(), pts, nrm, surf_w)
+        )
+        return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
     return pts, nrm, surf_w
 
 
@@ -421,8 +441,8 @@ def build_cutcell_boundary_quadrature(
     )
     ng_cap = int(cap_quad_order) if cap_quad_order is not None else int(quad_order)
 
-    def _assemble_boundary_quad(
-        nf_ord: int, nc_ord: int, md_2d: int, md_3d: int
+    def _assemble_faces(
+        nf_ord: int, md_2d: int, *, include_ext: bool = True
     ) -> tuple[
         np.ndarray,
         np.ndarray,
@@ -430,17 +450,15 @@ def build_cutcell_boundary_quadrature(
         np.ndarray,
         np.ndarray,
         np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
         list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]],
         list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]],
-        float,
+        bool,
     ]:
         in_p, in_n, in_w = [], [], []
         ex_p, ex_n, ex_w = [], [], []
         in_fl: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]] = []
         ex_fl: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]] = []
+        hit_flag = [False]
         for axis in range(3):
             for side in (-1, 1):
                 pi, ni, wi = _face_quadrature(
@@ -452,27 +470,29 @@ def build_cutcell_boundary_quadrature(
                     -1.0,
                     nf_ord,
                     max_depth_2d=md_2d,
+                    hit_max_depth=hit_flag,
                 )
                 if len(wi) > 0:
                     in_p.append(pi)
                     in_n.append(ni)
                     in_w.append(wi)
                     in_fl.append((axis, side, pi, ni, wi))
-                pe, ne, we = _face_quadrature(
-                    bmin,
-                    bmax,
-                    axis,
-                    side,
-                    domain,
-                    +1.0,
-                    nf_ord,
-                    max_depth_2d=md_2d,
-                )
-                if len(we) > 0:
-                    ex_p.append(pe)
-                    ex_n.append(ne)
-                    ex_w.append(we)
-                    ex_fl.append((axis, side, pe, ne, we))
+                if include_ext:
+                    pe, ne, we = _face_quadrature(
+                        bmin,
+                        bmax,
+                        axis,
+                        side,
+                        domain,
+                        +1.0,
+                        nf_ord,
+                        max_depth_2d=md_2d,
+                    )
+                    if len(we) > 0:
+                        ex_p.append(pe)
+                        ex_n.append(ne)
+                        ex_w.append(we)
+                        ex_fl.append((axis, side, pe, ne, we))
 
         ip = np.vstack(in_p) if in_p else np.empty((0, 3), dtype=np.float64)
         inn = np.vstack(in_n) if in_n else np.empty((0, 3), dtype=np.float64)
@@ -480,16 +500,17 @@ def build_cutcell_boundary_quadrature(
         ep = np.vstack(ex_p) if ex_p else np.empty((0, 3), dtype=np.float64)
         en = np.vstack(ex_n) if ex_n else np.empty((0, 3), dtype=np.float64)
         ew = np.concatenate(ex_w) if ex_w else np.empty(0, dtype=np.float64)
-        cp, cn, cw = _curved_cap_quadrature(
-            bmin, bmax, domain, nc_ord, max_depth=md_3d, max_depth_2d=md_2d
-        )
+        return ip, inn, iw, ep, en, ew, in_fl, ex_fl, hit_flag[0]
+
+    def _calc_div_defect(
+        iw: np.ndarray, inn: np.ndarray, cw: np.ndarray, cn: np.ndarray
+    ) -> float:
         s_div = np.zeros(3, dtype=np.float64)
         if len(iw) > 0:
             s_div += np.sum(iw[:, None] * inn, axis=0)
         if len(cw) > 0:
             s_div += np.sum(cw[:, None] * cn, axis=0)
-        d_def = float(np.linalg.norm(s_div) / max(h * h, 1e-30))
-        return ip, inn, iw, ep, en, ew, cp, cn, cw, in_fl, ex_fl, d_def
+        return float(np.linalg.norm(s_div) / max(h * h, 1e-300))
 
     (
         in_pts,
@@ -498,37 +519,171 @@ def build_cutcell_boundary_quadrature(
         ex_pts,
         ex_nrm,
         ex_wts,
-        cap_pts,
-        cap_nrm,
-        cap_wts,
         in_faces_list,
         ext_faces_list,
-        div_defect,
-    ) = _assemble_boundary_quad(ng_face, ng_cap, 6, 4)
+        face_hit_depth,
+    ) = _assemble_faces(ng_face, 6, include_ext=True)
 
-    # Free per-box Gauss divergence closure check: retry with deeper
-    # subdivision and higher quadrature order if a tiny cap or seam caused
-    # a closure defect.
+    unresolved_leaves: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ] = []
+    cap_res_p, cap_res_n, cap_res_w = _curved_cap_quadrature(
+        bmin,
+        bmax,
+        domain,
+        ng_cap,
+        max_depth=4,
+        max_depth_2d=6,
+        unresolved_out=unresolved_leaves,
+    )
+    if unresolved_leaves:
+        p_parts = ([cap_res_p] if len(cap_res_w) > 0 else []) + [
+            item[2] for item in unresolved_leaves
+        ]
+        n_parts = ([cap_res_n] if len(cap_res_w) > 0 else []) + [
+            item[3] for item in unresolved_leaves
+        ]
+        w_parts = ([cap_res_w] if len(cap_res_w) > 0 else []) + [
+            item[4] for item in unresolved_leaves
+        ]
+        cap_pts = np.vstack(p_parts)
+        cap_nrm = np.vstack(n_parts)
+        cap_wts = np.concatenate(w_parts)
+    else:
+        cap_pts, cap_nrm, cap_wts = cap_res_p, cap_res_n, cap_res_w
+
+    div_defect = _calc_div_defect(in_wts, in_nrm, cap_wts, cap_nrm)
+
+    # Free per-box Gauss divergence closure check: first refine only the
+    # unresolved 3D cap leaves (avoiding redundant work on already-resolved
+    # faces and cap sub-boxes); cap retry point budget on severely under-
+    # resolved coarse boxes (where pass 1 already exceeds the point budget)
+    # and fall back to bumping order/depth only when low base order or
+    # unresolved 2D faces caused the defect.
     closure_tol = 1e-9
-    if div_defect > closure_tol:
-        cand_q = _assemble_boundary_quad(
-            max(ng_face + 8, 20), max(ng_cap + 8, 20), 10, 5
-        )
-        if cand_q[11] < div_defect:
-            (
-                in_pts,
-                in_nrm,
-                in_wts,
-                ex_pts,
-                ex_nrm,
-                ex_wts,
-                cap_pts,
-                cap_nrm,
-                cap_wts,
-                in_faces_list,
-                ext_faces_list,
-                div_defect,
-            ) = cand_q
+    pass1_pts = len(in_wts) + len(cap_wts)
+    retry_pts_budget = 160_000
+    retry_order_budget = 80_000
+    retry_leaf_budget = 24
+    if (
+        div_defect > closure_tol
+        and pass1_pts <= retry_pts_budget
+        and len(unresolved_leaves) <= retry_leaf_budget
+    ):
+        if (
+            unresolved_leaves
+            and ng_cap >= 16
+            and ng_face >= 16
+            and not face_hit_depth
+        ):
+            ref_p = [cap_res_p] if len(cap_res_w) > 0 else []
+            ref_n = [cap_res_n] if len(cap_res_w) > 0 else []
+            ref_w = [cap_res_w] if len(cap_res_w) > 0 else []
+            for lo_l, hi_l, _, _, _ in unresolved_leaves:
+                pq, nq, wq = _curved_cap_quadrature(
+                    lo_l,
+                    hi_l,
+                    domain,
+                    ng_cap,
+                    max_depth=1,
+                    max_depth_2d=8,
+                    root_max=bmax,
+                )
+                if len(wq) > 0:
+                    ref_p.append(pq)
+                    ref_n.append(nq)
+                    ref_w.append(wq)
+            cand_cp = (
+                np.vstack(ref_p) if ref_p else np.empty((0, 3), dtype=np.float64)
+            )
+            cand_cn = (
+                np.vstack(ref_n) if ref_n else np.empty((0, 3), dtype=np.float64)
+            )
+            cand_cw = (
+                np.concatenate(ref_w) if ref_w else np.empty(0, dtype=np.float64)
+            )
+            cand_def = _calc_div_defect(in_wts, in_nrm, cand_cw, cand_cn)
+            if cand_def < div_defect:
+                cap_pts, cap_nrm, cap_wts = cand_cp, cand_cn, cand_cw
+                div_defect = cand_def
+        if div_defect > closure_tol and (
+            ng_face < 16
+            or ng_cap < 16
+            or face_hit_depth
+            or pass1_pts <= retry_order_budget
+        ):
+            bump_order = (
+                ng_face < 16
+                or ng_cap < 16
+                or pass1_pts <= retry_order_budget
+            )
+            retry_nf = max(ng_face + 8, 20) if bump_order else ng_face
+            retry_nc = max(ng_cap + 8, 20) if bump_order else ng_cap
+            retry_md_2d = 10 if (face_hit_depth or unresolved_leaves) else 6
+            retry_md_3d = 5 if unresolved_leaves else 4
+            need_face_retry = face_hit_depth or (retry_nf != ng_face)
+            if need_face_retry:
+                c_ip, c_inn, c_iw, _, _, _, c_ifl, _, _ = _assemble_faces(
+                    retry_nf, retry_md_2d, include_ext=False
+                )
+            else:
+                c_ip, c_inn, c_iw, c_ifl = (
+                    in_pts,
+                    in_nrm,
+                    in_wts,
+                    in_faces_list,
+                )
+            c_cp, c_cn, c_cw = _curved_cap_quadrature(
+                bmin,
+                bmax,
+                domain,
+                retry_nc,
+                max_depth=retry_md_3d,
+                max_depth_2d=retry_md_2d,
+            )
+            cand_def = _calc_div_defect(c_iw, c_inn, c_cw, c_cn)
+            if cand_def < div_defect:
+                in_pts, in_nrm, in_wts, in_faces_list = c_ip, c_inn, c_iw, c_ifl
+                cap_pts, cap_nrm, cap_wts = c_cp, c_cn, c_cw
+                div_defect = cand_def
+                if need_face_retry:
+                    ex_p2, ex_n2, ex_w2 = [], [], []
+                    ex_fl2: list[
+                        tuple[int, int, np.ndarray, np.ndarray, np.ndarray]
+                    ] = []
+                    for axis in range(3):
+                        for side in (-1, 1):
+                            pe, ne, we = _face_quadrature(
+                                bmin,
+                                bmax,
+                                axis,
+                                side,
+                                domain,
+                                +1.0,
+                                retry_nf,
+                                max_depth_2d=retry_md_2d,
+                            )
+                            if len(we) > 0:
+                                ex_p2.append(pe)
+                                ex_n2.append(ne)
+                                ex_w2.append(we)
+                                ex_fl2.append((axis, side, pe, ne, we))
+                    ex_pts = (
+                        np.vstack(ex_p2)
+                        if ex_p2
+                        else np.empty((0, 3), dtype=np.float64)
+                    )
+                    ex_nrm = (
+                        np.vstack(ex_n2)
+                        if ex_n2
+                        else np.empty((0, 3), dtype=np.float64)
+                    )
+                    ex_wts = (
+                        np.concatenate(ex_w2)
+                        if ex_w2
+                        else np.empty(0, dtype=np.float64)
+                    )
+                    ext_faces_list = ex_fl2
     if warn_on_defect and div_defect > closure_tol:
         warnings.warn(
             f"Cut-cell boundary quadrature closure defect "
