@@ -16,6 +16,7 @@ from functools import lru_cache
 
 import numpy as np
 from scipy import linalg as sla
+from scipy.linalg import blas as sblas
 from scipy.spatial import KDTree as cKDTree
 
 from volumential.fmm.cutcell_local_fit.basis import (
@@ -31,6 +32,8 @@ from volumential.fmm.cutcell_local_fit.basis import (
     _TEST_DIRECTIONS,
     _cached_leggauss,
     _eval_interpolated_basis_on_leaf,
+    _eval_poly_on_leaf_nodes,
+    _interp_leaf_nodes_to_points,
     eval_legendre_product_basis,
 )
 from volumential.fmm.cutcell_local_fit.surface import ParametricSurface3D
@@ -462,6 +465,30 @@ def _family_error_from_sq(
     return e1, e2
 
 
+_DTPSV: Callable[..., np.ndarray] = sblas.get_blas_funcs(
+    ("tpsv",), dtype=np.float64
+)[0]
+
+
+@lru_cache(maxsize=16)
+def _tril_indices_cached(nb: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached lower-triangular index arrays for Fortran upper packing."""
+    return np.tril_indices(int(nb))
+
+
+def _pack_upper_tri(r_mat: np.ndarray) -> np.ndarray:
+    """Pack an upper-triangular ``(nb, nb)`` matrix in LAPACK column-major order."""
+    nb = int(r_mat.shape[0])
+    return np.ascontiguousarray(r_mat.T[_tril_indices_cached(nb)], dtype=np.float64)
+
+
+def _unpack_upper_tri(packed: np.ndarray, nb: int) -> np.ndarray:
+    """Unpack a LAPACK upper-packed triangle into a dense ``(nb, nb)`` array."""
+    out = np.zeros((nb, nb), dtype=np.float64)
+    out.T[_tril_indices_cached(nb)] = packed
+    return out
+
+
 def _qr_factor_design(
     design: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float] | None:
@@ -479,8 +506,10 @@ def _qr_factor_design(
                 q_mat = sla.solve_triangular(
                     r2.T, q1.T, lower=True, check_finite=False
                 ).T
+                del q1
                 r_mat = r2 @ r1
                 return q_mat, r_mat, float(diag_r1.min() / diag_r1.max())
+            del q1
     except np.linalg.LinAlgError:
         pass
 
@@ -494,7 +523,14 @@ def _qr_factor_design(
 
 @dataclass
 class CutCellFitRecord:
-    """Geometry-only stored least-squares fit for a single cut leaf."""
+    """Geometry-only stored least-squares fit for a single cut leaf.
+
+    Stores only compact factors (packed upper-triangular ``R`` and per-degree
+    QR factors of the interpolated quadrature basis) so multi-worker setups at
+    fine resolutions remain memory-bounded; dense ``r_tri``, ``design_v``,
+    ``phi_interp_weighted``, and ``phi_alias_weighted`` are available on demand
+    as properties.
+    """
 
     leaf_index: int
     degree: int
@@ -503,8 +539,7 @@ class CutCellFitRecord:
     box_upper: np.ndarray
     node_indices: np.ndarray  # global node indices into flattened (n_leaves * 512,)
     node_coords: np.ndarray  # (m, 3)
-    r_tri: np.ndarray  # (nb, nb) upper triangular R
-    design_v: np.ndarray  # (m, nb)
+    _r_tri_packed: np.ndarray  # (nb * (nb + 1) // 2,) LAPACK upper-packed R
     singular_ratio: float
     noise_gain_s: float
     s_prime_by_deg: np.ndarray  # (degree + 1,) interpolated noise gain S'(n)
@@ -515,13 +550,65 @@ class CutCellFitRecord:
     volume: float
     share: float
     piece: CutPieceGeometry
-    # Stored factors for fast degree selection and eta computation
-    phi_interp_weighted: np.ndarray  # (nq, nb) sqrt(W_K) * I_K Phi(Y_K)
-    phi_alias_weighted: np.ndarray  # (nq, n_hi) sqrt(W_K) * (I_K E_hi - E_hi)
+    # Compact per-degree QR R-factors of sqrt(W_K) * I_K Phi_l(Y_K)
+    phi_interp_degree_r: tuple[np.ndarray, ...]
     s_n_by_deg: np.ndarray  # (degree + 1,) ordinary leaf noise gain s_n
     g_n_outside_by_deg: (
         np.ndarray
     )  # (degree + 1,) max ||Phi_{<=n}(y)||_2 on outside nodes of leaf
+
+    @property
+    def n_basis(self) -> int:
+        """Total number of Legendre product basis functions."""
+        return int(_DEG_NB[self.degree])
+
+    @property
+    def r_tri(self) -> np.ndarray:
+        """Dense ``(nb, nb)`` upper-triangular QR factor ``R``."""
+        return _unpack_upper_tri(self._r_tri_packed, self.n_basis)
+
+    @property
+    def design_v(self) -> np.ndarray:
+        """Legendre design matrix ``(m, nb)`` evaluated on demand."""
+        return eval_legendre_product_basis(
+            self.node_coords, self.box_lower, self.box_upper, self.degree
+        )
+
+    @property
+    def phi_interp_weighted(self) -> np.ndarray:
+        """Weighted interpolated orthonormal basis ``sqrt(W_K) * I_K Phi(Y_K)``."""
+        iey = _eval_interpolated_basis_on_leaf(
+            self.piece.points,
+            self.piece.leaf_lower,
+            self.piece.leaf_h,
+            self.box_lower,
+            self.box_upper,
+            self.degree,
+        )
+        r_mat = self.r_tri
+        iphi = sla.solve_triangular(r_mat.T, iey.T, lower=True, check_finite=False).T
+        return iphi * np.sqrt(self.piece.weights)[:, None]
+
+    @property
+    def phi_alias_weighted(self) -> np.ndarray:
+        """Weighted aliasing block ``sqrt(W_K) * (I_K E_hi - E_hi)``."""
+        hi_start = int(_DEG_OFFS[8])
+        if self.degree < 8:
+            return np.zeros((len(self.piece.points), 0), dtype=np.float64)
+        ey = eval_legendre_product_basis(
+            self.piece.points, self.box_lower, self.box_upper, self.degree
+        )
+        iey = _eval_interpolated_basis_on_leaf(
+            self.piece.points,
+            self.piece.leaf_lower,
+            self.piece.leaf_h,
+            self.box_lower,
+            self.box_upper,
+            self.degree,
+        )
+        return (iey[:, hi_start:] - ey[:, hi_start:]) * np.sqrt(
+            self.piece.weights
+        )[:, None]
 
     def solve_source(
         self, f_flat: np.ndarray, *, passes: int = 3
@@ -535,26 +622,30 @@ class CutCellFitRecord:
         squared energy, and ``rms`` is the root-mean-square residual.
         """
         y_data = f_flat[self.node_indices]
-        nb = len(self.r_tri)
+        nb = self.n_basis
         m = len(y_data)
+        v_mat = eval_legendre_product_basis(
+            self.node_coords, self.box_lower, self.box_upper, self.degree
+        )
         c = np.zeros(nb, dtype=np.float64)
         d = np.zeros(nb, dtype=np.float64)
         res = y_data.copy()
         rms = 0.0
         for it in range(max(1, int(passes))):
             if it > 0:
-                res = y_data - self.design_v @ c
+                res = y_data - v_mat @ c
             if it == passes - 1:
                 rms = math.sqrt(float(np.dot(res, res)) / float(max(m, 1)))
-            rhs = self.design_v.T @ res
-            y_step = sla.solve_triangular(
-                self.r_tri.T, rhs, lower=True, check_finite=False
+            rhs = v_mat.T @ res
+            y_step = _DTPSV(
+                nb, self._r_tri_packed, rhs, lower=0, trans=1, diag=0
             )
             d += y_step
-            c += sla.solve_triangular(
-                self.r_tri, y_step, lower=False, check_finite=False
+            c += _DTPSV(
+                nb, self._r_tri_packed, y_step, lower=0, trans=0, diag=0
             )
-        res_final = y_data - self.design_v @ c
+        res_final = y_data - v_mat @ c
+        del v_mat
         dof = max(m - nb, 1)
         sig2 = float(np.dot(res_final, res_final)) / float(dof)
         sig = math.sqrt(max(sig2, 0.0))
@@ -580,9 +671,14 @@ class CutCellFitRecord:
     def truncated_coefficients(self, d_full: np.ndarray, degree: int) -> np.ndarray:
         """Return basis coefficients for the polynomial truncated to *degree*."""
         nb_n = int(_DEG_NB[degree])
-        out = np.zeros(len(self.r_tri), dtype=np.float64)
-        out[:nb_n] = sla.solve_triangular(
-            self.r_tri[:nb_n, :nb_n], d_full[:nb_n], lower=False, check_finite=False
+        out = np.zeros(self.n_basis, dtype=np.float64)
+        out[:nb_n] = _DTPSV(
+            nb_n,
+            self._r_tri_packed[: nb_n * (nb_n + 1) // 2],
+            d_full[:nb_n],
+            lower=0,
+            trans=0,
+            diag=0,
         )
         return out
 
@@ -601,8 +697,9 @@ class CutCellFitRecord:
         ey = eval_legendre_product_basis(
             self.piece.points, self.box_lower, self.box_upper, deg
         )
+        r_mat = self.r_tri
         phi_y = sla.solve_triangular(
-            self.r_tri.T, ey.T, lower=True, check_finite=False
+            r_mat.T, ey.T, lower=True, check_finite=False
         ).T
         sw = np.sqrt(self.piece.weights)
         norm_n = float(
@@ -613,11 +710,27 @@ class CutCellFitRecord:
         )
         g_n, g_nm1, g_r = self.tail_multipliers
         hi_start = int(_DEG_OFFS[8])
-        alias_norm = (
-            float(np.linalg.norm(self.phi_alias_weighted @ c_full[hi_start:]))
-            if self.phi_alias_weighted.shape[1] > 0
-            else 0.0
-        )
+        if deg >= 8 and hi_start < len(c_full):
+            c_hi = np.zeros_like(c_full)
+            c_hi[hi_start:] = c_full[hi_start:]
+            hi_nodes = _eval_poly_on_leaf_nodes(
+                c_hi,
+                deg,
+                self.box_lower,
+                self.box_upper,
+                self.piece.leaf_lower,
+                self.piece.leaf_h,
+            )
+            iey_c = _interp_leaf_nodes_to_points(
+                hi_nodes,
+                self.piece.leaf_lower,
+                self.piece.leaf_h,
+                self.piece.points,
+            )
+            ey_c = ey[:, hi_start:] @ c_full[hi_start:]
+            alias_norm = float(np.linalg.norm(sw * (iey_c - ey_c)))
+        else:
+            alias_norm = 0.0
         return self.w_k * (
             1.5 * max(g_n * norm_n, g_nm1 * norm_nm1, g_r * rms) + alias_norm
         )
@@ -642,8 +755,6 @@ def _fit_single_cut_leaf(
             float,
             int,
             int,
-            np.ndarray,
-            np.ndarray,
             np.ndarray,
             np.ndarray,
             np.ndarray,
@@ -719,6 +830,7 @@ def _fit_single_cut_leaf(
                 pass
 
         factored = _qr_factor_design(v_mat)
+        del v_mat
         if factored is None:
             continue
         q_mat, r_mat, s_ratio = factored
@@ -812,53 +924,118 @@ def _fit_single_cut_leaf(
             witness_dirs = witness_dirs[-3:]
             continue
 
-        # Full 48-direction family error test
+        # Full 48-direction family error test (chunked to bound per-worker scratch)
         nd = len(_TEST_DIRECTIONS)
-        f1_x, f2_x = _eval_test_family(
-            piece, node_xyz, 1.0 / piece.leaf_h, body_scale, _TEST_DIRECTIONS
-        )
-        f1_y, f2_y = _eval_test_family(
-            piece, piece.points, 1.0 / piece.leaf_h, body_scale, _TEST_DIRECTIONS
-        )
-        fx_all = np.concatenate([f1_x, f2_x], axis=1)
-        fy_all = np.concatenate([f1_y, f2_y], axis=1)
-        d_fam = q_mat.T @ fx_all
-        err_fam = phi_y @ d_fam - fy_all
-        sq_all = piece.weights @ (err_fam * err_fam)
-        e1_sq, e2_sq = _family_error_from_sq(sq_all[: 4 * nd], sq_all[4 * nd :], nd)
-        e1 = np.sqrt(np.maximum(e1_sq, 0.0))
-        e2 = np.sqrt(np.maximum(e2_sq, 0.0))
+        dir_chunk = 16
+        e1_chunks: list[np.ndarray] = []
+        e1_exp_chunks: list[np.ndarray] = []
+        e2_chunks: list[np.ndarray] = []
+        q_tail_top_1: list[np.ndarray] = []
+        q_tail_top_1e: list[np.ndarray] = []
+        q_tail_top_2: list[np.ndarray] = []
+        q_tail_sub_1: list[np.ndarray] = []
+        q_tail_sub_1e: list[np.ndarray] = []
+        q_tail_sub_2: list[np.ndarray] = []
+        res_r1_chunks: list[np.ndarray] = []
+        res_r1e_chunks: list[np.ndarray] = []
+        res_r2_chunks: list[np.ndarray] = []
+
+        s0_top, s1_top = int(_DEG_OFFS[deg]), int(_DEG_NB[deg])
+        s0_sub, s1_sub = int(_DEG_OFFS[deg - 1]), int(_DEG_NB[deg - 1])
+        gram_top = gram[s0_top:s1_top, s0_top:s1_top]
+        gram_sub = gram[s0_sub:s1_sub, s0_sub:s1_sub]
+
+        for d_start in range(0, nd, dir_chunk):
+            dirs_c = _TEST_DIRECTIONS[d_start : d_start + dir_chunk]
+            nc = len(dirs_c)
+            f1_x, f2_x = _eval_test_family(
+                piece, node_xyz, 1.0 / piece.leaf_h, body_scale, dirs_c
+            )
+            f1_y, f2_y = _eval_test_family(
+                piece, piece.points, 1.0 / piece.leaf_h, body_scale, dirs_c
+            )
+            fx_c = np.concatenate([f1_x, f2_x], axis=1)
+            del f1_x, f2_x
+            fy_c = np.concatenate([f1_y, f2_y], axis=1)
+            del f1_y, f2_y
+            d_c = q_mat.T @ fx_c
+            err_c = phi_y @ d_c
+            err_c -= fy_c
+            err_c *= err_c
+            sq_c = piece.weights @ err_c
+            del err_c, fy_c
+            e1_sq_c, e2_sq_c = _family_error_from_sq(
+                sq_c[: 4 * nc], sq_c[4 * nc :], nc
+            )
+            e1_c = np.sqrt(np.maximum(e1_sq_c, 0.0))
+            e2_c = np.sqrt(np.maximum(e2_sq_c, 0.0))
+            e1_chunks.append(e1_c[:nc])
+            e1_exp_chunks.append(e1_c[nc:])
+            e2_chunks.append(e2_c)
+
+            dt_top = d_c[s0_top:s1_top]
+            qt_sq = np.sum(dt_top * (gram_top @ dt_top), axis=0)
+            qt1, qt2 = _family_error_from_sq(qt_sq[: 4 * nc], qt_sq[4 * nc :], nc)
+            q_tail_top_1.append(qt1[:nc])
+            q_tail_top_1e.append(qt1[nc:])
+            q_tail_top_2.append(qt2)
+
+            dt_sub = d_c[s0_sub:s1_sub]
+            qs_sq = np.sum(dt_sub * (gram_sub @ dt_sub), axis=0)
+            qs1, qs2 = _family_error_from_sq(qs_sq[: 4 * nc], qs_sq[4 * nc :], nc)
+            q_tail_sub_1.append(qs1[:nc])
+            q_tail_sub_1e.append(qs1[nc:])
+            q_tail_sub_2.append(qs2)
+
+            res_tmp = q_mat @ d_c
+            res_tmp -= fx_c
+            del fx_c
+            res_tmp *= res_tmp
+            res_sq_c = np.mean(res_tmp, axis=0)
+            del res_tmp, d_c
+            r1_c, r2_c = _family_error_from_sq(
+                res_sq_c[: 4 * nc], res_sq_c[4 * nc :], nc
+            )
+            res_r1_chunks.append(r1_c[:nc])
+            res_r1e_chunks.append(r1_c[nc:])
+            res_r2_chunks.append(r2_c)
+
+        e1 = np.concatenate(e1_chunks + e1_exp_chunks)
+        e2 = np.concatenate(e2_chunks)
         fam_err = piece.w_k * max(float(e1.max()), float(e2.max()))
 
         def _tail_mults(
-            _deg: int,
-            _d_fam: np.ndarray,
-            _gram: np.ndarray,
-            _nd: int,
-            _e1: np.ndarray,
-            _e2: np.ndarray,
-            _fx_all: np.ndarray,
-            _q_mat: np.ndarray,
+            _e1: np.ndarray = e1,
+            _e2: np.ndarray = e2,
+            _q1_t: list[np.ndarray] = q_tail_top_1,
+            _q1e_t: list[np.ndarray] = q_tail_top_1e,
+            _q2_t: list[np.ndarray] = q_tail_top_2,
+            _q1_s: list[np.ndarray] = q_tail_sub_1,
+            _q1e_s: list[np.ndarray] = q_tail_sub_1e,
+            _q2_s: list[np.ndarray] = q_tail_sub_2,
+            _r1: list[np.ndarray] = res_r1_chunks,
+            _r1e: list[np.ndarray] = res_r1e_chunks,
+            _r2: list[np.ndarray] = res_r2_chunks,
         ) -> tuple[float, float, float]:
-            out_g: list[float] = []
-            for d_tail in (_deg, _deg - 1):
-                s0, s1 = int(_DEG_OFFS[d_tail]), int(_DEG_NB[d_tail])
-                dt = _d_fam[s0:s1]
-                q_sq = np.sum(dt * (_gram[s0:s1, s0:s1] @ dt), axis=0)
-                q1, q2 = _family_error_from_sq(q_sq[: 4 * _nd], q_sq[4 * _nd :], _nd)
-                g_val = max(
-                    float(np.max(_e1 / np.sqrt(np.maximum(q1, 1.0e-300)))),
-                    float(np.max(_e2 / np.sqrt(np.maximum(q2, 1.0e-300)))),
-                )
-                out_g.append(g_val)
-            res_sq = np.mean((_fx_all - _q_mat @ _d_fam) ** 2, axis=0)
-            r1, r2 = _family_error_from_sq(res_sq[: 4 * _nd], res_sq[4 * _nd :], _nd)
-            g_r = max(
-                float(np.max(_e1 / np.sqrt(np.maximum(r1, 1.0e-300)))),
-                float(np.max(_e2 / np.sqrt(np.maximum(r2, 1.0e-300)))),
+            q1_top = np.concatenate(_q1_t + _q1e_t)
+            q2_top = np.concatenate(_q2_t)
+            g_top = max(
+                float(np.max(_e1 / np.sqrt(np.maximum(q1_top, 1.0e-300)))),
+                float(np.max(_e2 / np.sqrt(np.maximum(q2_top, 1.0e-300)))),
             )
-            out_g.append(g_r)
-            return (out_g[0], out_g[1], out_g[2])
+            q1_sub = np.concatenate(_q1_s + _q1e_s)
+            q2_sub = np.concatenate(_q2_s)
+            g_sub = max(
+                float(np.max(_e1 / np.sqrt(np.maximum(q1_sub, 1.0e-300)))),
+                float(np.max(_e2 / np.sqrt(np.maximum(q2_sub, 1.0e-300)))),
+            )
+            r1_all = np.concatenate(_r1 + _r1e)
+            r2_all = np.concatenate(_r2)
+            g_r = max(
+                float(np.max(_e1 / np.sqrt(np.maximum(r1_all, 1.0e-300)))),
+                float(np.max(_e2 / np.sqrt(np.maximum(r2_all, 1.0e-300)))),
+            )
+            return (g_top, g_sub, g_r)
 
         def _compute_s_prime(
             r_m: np.ndarray,
@@ -868,7 +1045,7 @@ def _fit_single_cut_leaf(
             iey_m: np.ndarray | None,
             ip_w_m: np.ndarray | None,
             ns_m: float,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ) -> tuple[np.ndarray, np.ndarray]:
             if iey_m is None or ip_w_m is None:
                 iey_arr = _eval_interpolated_basis_on_leaf(
                     piece.points, piece.leaf_lower, piece.leaf_h, bl_m, bh_m, d_m
@@ -876,9 +1053,9 @@ def _fit_single_cut_leaf(
                 iphi_m = sla.solve_triangular(
                     r_m.T, iey_arr.T, lower=True, check_finite=False
                 ).T
+                del iey_arr
                 ip_w_arr = iphi_m * w_sqrt[:, None]
             else:
-                iey_arr = iey_m
                 ip_w_arr = ip_w_m
             igram_m = ip_w_arr.T @ ip_w_arr
             sp_arr = np.full(d_m + 1, ns_m, dtype=np.float64)
@@ -902,11 +1079,11 @@ def _fit_single_cut_leaf(
                     * math.sqrt(ev_d)
                     / (_FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h)
                 )
-            return sp_arr, iey_arr, ip_w_arr
+            return sp_arr, ip_w_arr
 
         if fam_err <= _FIT_TOLERANCE:
-            g_mults = _tail_mults(deg, d_fam, gram, nd, e1, e2, fx_all, q_mat)
-            s_prime, iey, ip_w = _compute_s_prime(
+            g_mults = _tail_mults()
+            s_prime, ip_w = _compute_s_prime(
                 r_mat, bl, bh, deg, iey_cached, ip_w_cached, noise_s
             )
             return _finalize_fit_record(
@@ -918,7 +1095,6 @@ def _fit_single_cut_leaf(
                 node_idx=node_idx,
                 node_xyz=node_xyz,
                 r_mat=r_mat,
-                v_mat=v_mat,
                 s_ratio=s_ratio,
                 noise_s=noise_s,
                 s_prime=s_prime,
@@ -926,14 +1102,12 @@ def _fit_single_cut_leaf(
                 leaf_geo=False,
                 g_mults=g_mults,
                 piece=piece,
-                ey=ey,
-                iey=iey,
                 ip_w=ip_w,
                 outside_leaf_nodes=outside_leaf_nodes,
             )
 
         if best_fallback is None or fam_err < best_fallback[0]:
-            s_prime_fb, _, _ = _compute_s_prime(
+            s_prime_fb, _ = _compute_s_prime(
                 r_mat, bl, bh, deg, iey_cached, ip_w_cached, noise_s
             )
             best_fallback = (
@@ -945,13 +1119,11 @@ def _fit_single_cut_leaf(
                 node_idx,
                 node_xyz,
                 r_mat,
-                v_mat,
-                ey,
                 s_ratio,
                 noise_s,
                 s_prime_fb,
                 fam_err,
-                _tail_mults(deg, d_fam, gram, nd, e1, e2, fx_all, q_mat),
+                _tail_mults(),
             )
         # Update 3-direction witness list
         worst_d = (
@@ -973,8 +1145,6 @@ def _fit_single_cut_leaf(
         node_idx,
         node_xyz,
         r_mat,
-        v_mat,
-        ey,
         s_ratio,
         noise_s,
         s_prime,
@@ -985,6 +1155,7 @@ def _fit_single_cut_leaf(
         piece.points, piece.leaf_lower, piece.leaf_h, bl, bh, deg
     )
     iphi_y = sla.solve_triangular(r_mat.T, iey.T, lower=True, check_finite=False).T
+    del iey
     ip_w = iphi_y * w_sqrt[:, None]
     return _finalize_fit_record(
         leaf_idx=leaf_idx,
@@ -995,7 +1166,6 @@ def _fit_single_cut_leaf(
         node_idx=node_idx,
         node_xyz=node_xyz,
         r_mat=r_mat,
-        v_mat=v_mat,
         s_ratio=s_ratio,
         noise_s=noise_s,
         s_prime=s_prime,
@@ -1003,8 +1173,6 @@ def _fit_single_cut_leaf(
         leaf_geo=True,
         g_mults=g_mults,
         piece=piece,
-        ey=ey,
-        iey=iey,
         ip_w=ip_w,
         outside_leaf_nodes=outside_leaf_nodes,
     )
@@ -1020,7 +1188,6 @@ def _finalize_fit_record(
     node_idx: np.ndarray,
     node_xyz: np.ndarray,
     r_mat: np.ndarray,
-    v_mat: np.ndarray,
     s_ratio: float,
     noise_s: float,
     s_prime: np.ndarray,
@@ -1028,15 +1195,20 @@ def _finalize_fit_record(
     leaf_geo: bool,
     g_mults: tuple[float, float, float],
     piece: CutPieceGeometry,
-    ey: np.ndarray,
-    iey: np.ndarray,
     ip_w: np.ndarray,
     outside_leaf_nodes: np.ndarray,
 ) -> CutCellFitRecord:
-    """Precompute Frobenius noise gains, aliasing block, and exterior growth."""
-    w_sqrt = np.sqrt(piece.weights)
-    hi_start = int(_DEG_OFFS[8])
-    alias_w = (iey[:, hi_start:] - ey[:, hi_start:]) * w_sqrt[:, None]
+    """Precompute compact per-degree QR factors, noise gains, and exterior growth."""
+    # Compact per-degree QR R-factors: ||R_l d_l||_2 == ||ip_w[:, s0:s1] d_l||_2
+    deg_r: list[np.ndarray] = []
+    for ell in range(deg + 1):
+        s0, s1 = int(_DEG_OFFS[ell]), int(_DEG_NB[ell])
+        blk = ip_w[:, s0:s1]
+        if blk.shape[0] > blk.shape[1]:
+            r_blk = np.linalg.qr(blk, mode="r")
+        else:
+            r_blk = blk.copy()
+        deg_r.append(np.ascontiguousarray(r_blk, dtype=np.float64))
 
     # s_n = (sum_{l<=n} w_K^2 ||W^{1/2} I Phi_l||_F^2)^{1/2}
     col_sq = np.sum(ip_w * ip_w, axis=0)
@@ -1059,6 +1231,8 @@ def _finalize_fit_record(
         deg_o_sq = np.add.reduceat(phi_o_sq, offs, axis=1)
         g_n = np.sqrt(np.cumsum(deg_o_sq, axis=1)).max(axis=0)
 
+    r_packed = _pack_upper_tri(r_mat)
+
     return CutCellFitRecord(
         leaf_index=leaf_idx,
         degree=deg,
@@ -1067,8 +1241,7 @@ def _finalize_fit_record(
         box_upper=bh,
         node_indices=node_idx,
         node_coords=node_xyz,
-        r_tri=r_mat,
-        design_v=v_mat,
+        _r_tri_packed=r_packed,
         singular_ratio=s_ratio,
         noise_gain_s=noise_s,
         s_prime_by_deg=s_prime,
@@ -1079,8 +1252,7 @@ def _finalize_fit_record(
         volume=piece.volume,
         share=piece.share,
         piece=piece,
-        phi_interp_weighted=ip_w,
-        phi_alias_weighted=alias_w,
+        phi_interp_degree_r=tuple(deg_r),
         s_n_by_deg=s_n,
         g_n_outside_by_deg=g_n,
     )
@@ -1124,7 +1296,7 @@ def select_ordinary_leaf_degree(
     for ell in range(deg + 1):
         s0, s1 = int(_DEG_OFFS[ell]), int(_DEG_NB[ell])
         p_l[ell] = fit.w_k * float(
-            np.linalg.norm(fit.phi_interp_weighted[:, s0:s1] @ d_full[s0:s1])
+            np.linalg.norm(fit.phi_interp_degree_r[ell] @ d_full[s0:s1])
         )
     weighted_p = t_factor * p_l
     dropped = np.cumsum(weighted_p[::-1])[::-1] - weighted_p

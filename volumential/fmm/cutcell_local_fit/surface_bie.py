@@ -117,19 +117,21 @@ def _duffy_4triangle_panel_weights(
     return k_weights, interp
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=8)
 def _canonical_self_panel_duffy_rule(
     panel_order: int, duffy_order: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Precompute canonical ``[-1, 1]^2`` sinh-edge Polar-Duffy rule for all nodes.
 
     Uses a Gudermannian (``sinh``) parametrization along each of the four panel
     edges split at the perpendicular projection of ``(xi0, eta0)`` so sliver
     triangles near outer Gauss nodes are integrated to machine precision.
 
-    Returns ``(xi_all, eta_all, ref_w, ref_interp)`` with shapes
-    ``(p^2, n_q)``, ``(p^2, n_q)``, ``(p^2, n_q)``, and ``(p^2, n_q, p^2)``
-    where ``n_q = 8 * duffy_order**2``.
+    Returns ``(xi_all, eta_all, ref_w, lu, lv)`` with shapes
+    ``(p^2, n_q)``, ``(p^2, n_q)``, ``(p^2, n_q)``, ``(p^2, n_q, p)``, and
+    ``(p^2, n_q, p)`` where ``n_q = 8 * duffy_order**2``. Keeping the 1D
+    Lagrange factors ``lu`` and ``lv`` separable avoids materializing the
+    ``(p^2, n_q, p^2)`` tensor.
     """
     p = int(panel_order)
     p2 = p * p
@@ -184,14 +186,14 @@ def _canonical_self_panel_duffy_rule(
 
     lu = _lagrange_matrix_1d(g_p, xi_all.ravel()).reshape(p2, n_q, p)
     lv = _lagrange_matrix_1d(g_p, eta_all.ravel()).reshape(p2, n_q, p)
-    ref_interp = (lu[:, :, :, None] * lv[:, :, None, :]).reshape(p2, n_q, p2)
-    for arr in (xi_all, eta_all, ref_w, ref_interp):
+    for arr in (xi_all, eta_all, ref_w, lu, lv):
         arr.setflags(write=False)
-    return xi_all, eta_all, ref_w, ref_interp
+    return xi_all, eta_all, ref_w, lu, lv
 
 
 _SELF_PANEL_DUFFY_CACHE: dict[tuple[int, int, int, bytes, bytes], np.ndarray] = {}
 _NEAR_PANEL_BIE_CACHE: dict[tuple[int, int, bytes, bytes], csr_matrix] = {}
+_MAX_BIE_CACHE_ENTRIES = 4
 
 
 def _build_self_panel_duffy_matrices(
@@ -219,7 +221,7 @@ def _build_self_panel_duffy_matrices(
     n_pan = mesh.n_panels
     p = mesh.order
     p2 = p * p
-    xi_all, eta_all, ref_w, ref_interp = _canonical_self_panel_duffy_rule(
+    xi_all, eta_all, ref_w, lu, lv = _canonical_self_panel_duffy_rule(
         p, int(duffy_order)
     )
     n_q = xi_all.shape[1]
@@ -262,12 +264,12 @@ def _build_self_panel_duffy_matrices(
             4.0 * math.pi * (np.maximum(r2_q, 1.0e-300) ** 1.5)
         )
         kw = k_q * area_q * (hu * hv) * ref_w  # (p2, n_q)
-        m_duffy = np.einsum("iq,iqj->ij", kw, ref_interp)
+        m_duffy = ((lu * kw[:, :, None]).transpose(0, 2, 1) @ lv).reshape(p2, p2)
         m_duffy[np.arange(p2), np.arange(p2)] -= kw.sum(axis=1)
         corr[e] = m_duffy - m_naive
 
-    if len(_SELF_PANEL_DUFFY_CACHE) > 16:
-        _SELF_PANEL_DUFFY_CACHE.clear()
+    if len(_SELF_PANEL_DUFFY_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
+        _SELF_PANEL_DUFFY_CACHE.pop(next(iter(_SELF_PANEL_DUFFY_CACHE)))
     _SELF_PANEL_DUFFY_CACHE[cache_key] = corr
     return corr
 
@@ -525,8 +527,8 @@ def _build_near_panel_bie_correction(
         )
     else:
         near_csr = csr_matrix((n_tot, n_tot), dtype=np.float64)
-    if len(_NEAR_PANEL_BIE_CACHE) > 16:
-        _NEAR_PANEL_BIE_CACHE.clear()
+    if len(_NEAR_PANEL_BIE_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
+        _NEAR_PANEL_BIE_CACHE.pop(next(iter(_NEAR_PANEL_BIE_CACHE)))
     _NEAR_PANEL_BIE_CACHE[cache_key] = near_csr
     return near_csr
 

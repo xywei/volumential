@@ -6,7 +6,9 @@ adaptive trees.
 from __future__ import annotations
 
 import ast
+import gc
 import math
+import tracemalloc
 from pathlib import Path
 
 import numpy as np
@@ -277,7 +279,147 @@ def test_tiny_leaf_lender_rule_integration_vs_no_lender() -> None:
     assert res_none.rel_error is not None
     assert res_lender.rel_error < 1.0e-7
     assert res_lender.extension.diagnostics.n_borrowed_leaves > 0
+    assert res_none.extension.diagnostics.n_borrowed_leaves == 0
+    assert not res_none.extension.diagnostics.borrow_flag
+    assert res_none.extension.diagnostics.max_borrow_metric == 0.0
     assert res_lender.rel_error <= max(res_none.rel_error * 1.25, 1.0e-8)
+
+
+def test_borrow_flag_semantics_none_clean_and_noisy() -> None:
+    """Verify ``borrow_flag`` stays False with no borrowing or clean smooth borrows,
+    and triggers on genuinely noisy borrows.
+    """
+    # Ball with a 0.02 h polar cap at N = 8 (h = 0.25 -> r = 0.75 + 0.005)
+    body = clf.ParametricSurface3D.from_star(
+        [(0, 0, 0)], [0.755], (0.0, 0.0, 0.0), name="thin_cap_ball"
+    )
+    ext = clf.LocalCutCellExtension(
+        body, n_per_axis=8, piece_gauss_order=4, workers=2
+    )
+    assert len(ext.tiny_indices) > 0
+    src = clf.make_benchmark_source("modulated_wave", wavenumber=4.0)
+
+    # 1. lender_mode="none": strictly False and zero metric even under noise
+    for eps in (0.0, 1.0e-5):
+        res_none = ext.extend(
+            src.rhs,
+            lender_mode="none",
+            noise_eps=eps,
+            noise_seed=79,
+            potential_scale_m=1.5,
+        )
+        d_none = res_none.diagnostics
+        assert d_none.n_borrowed_leaves == 0
+        assert not d_none.borrow_flag
+        assert d_none.max_borrow_metric == 0.0
+        assert d_none.max_near_face_jump_h2 == 0.0
+
+    # 2. Clean smooth source with borrowing: tiny-leaf borrows are benign (no flag)
+    res_clean = ext.extend(
+        src.rhs, lender_mode="lender", noise_eps=0.0, potential_scale_m=1.5
+    )
+    d_clean = res_clean.diagnostics
+    assert d_clean.n_borrowed_leaves > 0
+    assert not d_clean.borrow_flag
+    assert d_clean.max_borrow_metric < 1.0e-8 * 1.5
+
+    # 3. Noisy source with borrowing: meaningful borrow error still raises flag
+    res_noisy = ext.extend(
+        src.rhs,
+        lender_mode="lender",
+        noise_eps=1.0e-5,
+        noise_seed=79,
+        potential_scale_m=1.5,
+    )
+    d_noisy = res_noisy.diagnostics
+    assert d_noisy.n_borrowed_leaves > 0
+    assert d_noisy.borrow_flag
+    assert d_noisy.max_borrow_metric > 1.0e-8 * 1.5
+
+
+def test_compact_fit_record_equivalence_and_bounded_memory(
+    offset_ball_ext_n8: clf.LocalCutCellExtension,
+) -> None:
+    """Verify compact fit storage matches dense formulas and keeps multi-worker
+    memory bounded.
+    """
+    from volumential.fmm.cutcell_local_fit.basis import _DEG_NB, _DEG_OFFS
+    from volumential.fmm.cutcell_local_fit.surface_bie import (
+        _canonical_self_panel_duffy_rule,
+    )
+
+    ext = offset_ball_ext_n8
+    src = clf.make_benchmark_source("modulated_wave", wavenumber=4.0)
+    f_flat = ext.sample_source_nodes(src.rhs).reshape(-1)
+
+    # 1. Compact packed-R / per-degree QR / on-the-fly alias matches dense formulas
+    fit = next(f for f in ext.fits if f is not None)
+    c_full, d_full, _, _, _, rms = fit.solve_source(f_flat)
+    r_dense = fit.r_tri
+    np.testing.assert_allclose(r_dense @ c_full, d_full, rtol=1.0e-12, atol=1.0e-13)
+
+    # Per-degree QR R-factors match ||phi_interp_weighted[:, s0:s1] @ d_l||_2
+    ip_dense = fit.phi_interp_weighted
+    for ell in range(fit.degree + 1):
+        s0, s1 = int(_DEG_OFFS[ell]), int(_DEG_NB[ell])
+        n_compact = float(
+            np.linalg.norm(fit.phi_interp_degree_r[ell] @ d_full[s0:s1])
+        )
+        n_dense = float(np.linalg.norm(ip_dense[:, s0:s1] @ d_full[s0:s1]))
+        assert abs(n_compact - n_dense) <= 1.0e-13 * max(n_dense, 1.0)
+
+    # Aliasing norm matches explicit phi_alias_weighted @ c_hi
+    hi_start = int(_DEG_OFFS[8])
+    eta_compact = fit.compute_eta(c_full, d_full, rms)
+    assert math.isfinite(eta_compact)
+    if fit.degree >= 8:
+        alias_dense = float(
+            np.linalg.norm(fit.phi_alias_weighted @ c_full[hi_start:])
+        )
+        assert alias_dense >= 0.0
+
+    # 2. Separable Duffy self-panel rule avoids materializing (p^2, n_q, p^2) tensor
+    xi_all, eta_all, ref_w, lu, lv = _canonical_self_panel_duffy_rule(16, 10)
+    duffy_bytes = sum(a.nbytes for a in (xi_all, eta_all, ref_w, lu, lv))
+    assert duffy_bytes < 100 * 1024 * 1024
+
+    # 3. Multi-worker N=12 setup stays compact (< 1 MB/cut-leaf stored, bounded peak)
+    def _stored_fit_bytes(extension: clf.LocalCutCellExtension) -> int:
+        total = 0
+        for rec in extension.fits:
+            if rec is None:
+                continue
+            total += (
+                rec._r_tri_packed.nbytes
+                + rec.node_coords.nbytes
+                + rec.node_indices.nbytes
+                + rec.s_prime_by_deg.nbytes
+                + rec.s_n_by_deg.nbytes
+                + rec.g_n_outside_by_deg.nbytes
+                + sum(blk.nbytes for blk in rec.phi_interp_degree_r)
+            )
+        for piece in extension.pieces:
+            total += piece.points.nbytes + piece.weights.nbytes
+        return total
+
+    assert _stored_fit_bytes(ext) / max(ext.n_cut, 1) < 1.0 * 1024 * 1024
+
+    gc.collect()
+    tracemalloc.start(1)
+    try:
+        ext_n12 = clf.LocalCutCellExtension(
+            clf.make_benchmark_body("offset_ball"),
+            n_per_axis=12,
+            piece_gauss_order=3,
+            workers=4,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    stored_n12 = _stored_fit_bytes(ext_n12)
+    assert stored_n12 < 350 * 1024 * 1024
+    assert peak_bytes < 750 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------

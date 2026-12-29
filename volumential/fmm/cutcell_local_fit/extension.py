@@ -117,6 +117,7 @@ def _compute_lender_reach(
         f_j = fits[j]
         assert f_j is not None
         deg_j = f_j.degree
+        r_j_t = f_j.r_tri.T
         blocks: list[np.ndarray] = []
         if len(y_in) > 0:
             # Inside points MUST be read through K's 8^3 nodal interpolant
@@ -125,7 +126,7 @@ def _compute_lender_reach(
             )
             blocks.append(
                 sla.solve_triangular(
-                    f_j.r_tri.T, e_in.T, lower=True, check_finite=False
+                    r_j_t, e_in.T, lower=True, check_finite=False
                 ).T
             )
         if len(y_out) > 0:
@@ -135,7 +136,7 @@ def _compute_lender_reach(
             )
             blocks.append(
                 sla.solve_triangular(
-                    f_j.r_tri.T, e_out.T, lower=True, check_finite=False
+                    r_j_t, e_out.T, lower=True, check_finite=False
                 ).T
             )
         phi_all = np.concatenate(blocks, axis=0)
@@ -352,9 +353,6 @@ class LocalCutCellExtension:
 
         lat_9 = _tensor_points(np.linspace(0.0, 1.0, 9))
         inside_mask = np.repeat((cls == 2)[:, None], _NODES_PER_BOX, axis=1)
-        node_depths = np.full(
-            (len(all_ijk), _NODES_PER_BOX), np.nan, dtype=np.float64
-        )
         self.body_scale = max(float(np.max(center_depth)), 0.5 * self.h)
 
         for start in range(0, len(near), 256):
@@ -372,7 +370,6 @@ class LocalCutCellExtension:
                 x_lat, sample_spacing=self.sample_spacing
             ).reshape(len(batch), len(lat_9))
             inside_mask[batch] = d_nod >= 0.0
-            node_depths[batch] = d_nod
             self.body_scale = max(self.body_scale, float(np.max(d_nod)))
             mn = np.minimum(d_nod.min(axis=1), d_lat.min(axis=1))
             mx = np.maximum(d_nod.max(axis=1), d_lat.max(axis=1))
@@ -407,7 +404,7 @@ class LocalCutCellExtension:
             [inside_mask[self.inner_grid_ids], inside_mask[self.cut_grid_ids]],
             axis=0,
         )
-        self._cut_node_depths = node_depths[self.cut_grid_ids]
+        del inside_mask
 
         # 2. Compute cut pieces and fit candidate boxes
         def _build_one_cut(
@@ -464,6 +461,7 @@ class LocalCutCellExtension:
         self.filled_lo = np.concatenate(
             [self._active_lo, all_lo[self.outside_grid_ids]], axis=0
         )
+        del all_ijk, all_lo, cls, center_depth
         self.filled_h = np.full(self.n_filled, self.h, dtype=np.float64)
         # Donor cut-leaf index for every cut and outside-layer leaf
         self.layer_donor_cut = np.concatenate(
@@ -837,17 +835,19 @@ class LocalCutCellExtension:
         # 2. Choose (lender, degree) for every cut leaf
         chosen_lender = np.arange(self.n_cut, dtype=np.int64)
         chosen_degree = own_deg.copy()
+        lender_cost = np.full(self.n_cut, math.inf, dtype=np.float64)
 
         if lender_mode == "lender":
             for k_raw in self.tiny_indices:
                 k = int(k_raw)
                 reach = self.reach_by_tiny[k]
                 if len(reach.candidate_lenders) > 0:
-                    j_sel, n_sel, _ = select_lender_and_degree(
+                    j_sel, n_sel, c_sel = select_lender_and_degree(
                         reach, a_list, sig_arr, sw_arr
                     )
                     chosen_lender[k] = j_sel
                     chosen_degree[k] = n_sel
+                    lender_cost[k] = c_sel
         elif lender_mode == "largest_neighbor_fixed_degree":
             cut_ijk = self._active_ijk[self.n_inner :]
             for k in range(self.n_cut):
@@ -918,48 +918,71 @@ class LocalCutCellExtension:
         )
         m_ref = max(float(potential_scale_m), 1.0e-30)
 
+        borrowed_mask = chosen_lender != np.arange(self.n_cut)
+        n_borrowed = int(np.sum(borrowed_mask))
         max_borrow = 0.0
         max_jump_h2 = 0.0
-        check_borrow = (self.shares < 1.0e-2) | (
-            chosen_lender != np.arange(self.n_cut)
-        )
-        for k in np.flatnonzero(check_borrow):
-            fk = self.fits[int(k)]
-            d_k = d_full_list[int(k)]
-            if fk is None or d_k is None:
-                continue
-            c_own = fk.truncated_coefficients(d_k, int(own_deg[int(k)]))
-            lo_k = self._active_lo[self.n_inner + int(k)]
-            f_own_nodes = _eval_poly_on_leaf_nodes(
-                c_own, fk.degree, fk.box_lower, fk.box_upper, lo_k, self.h
-            )
-            diff_nodes = density[self.n_inner + int(k)] - f_own_nodes
-            if len(fk.piece.points) > 0:
-                val_diff = _interp_leaf_nodes_to_points(
-                    diff_nodes, lo_k, self.h, fk.piece.points
-                )
-                l2_diff = fk.w_k * float(
-                    np.linalg.norm(np.sqrt(fk.piece.weights) * val_diff)
-                )
-            else:
-                l2_diff = 0.0
-            max_borrow = max(max_borrow, float(own_eta[int(k)]) + l2_diff)
+        borrow_metric = 0.0
 
-        # Near-boundary face jumps for borrow flag
-        face_idx = FaceJumpIndex(self.filled_ijk, self.filled_lo, self.h)
-        if len(face_idx.axis) > 0:
-            near_faces = np.flatnonzero(
-                np.abs(
-                    self.surface.find_foot_points(
-                        face_idx.centers, sample_spacing=self.sample_spacing
-                    ).depth
-                )
-                <= 0.8 * self.h
-            )
-            if len(near_faces) > 0:
-                j_vals = face_idx.jumps(density, near_faces)
-                max_jump_h2 = float(np.max(j_vals)) * (self.h * self.h)
-        borrow_metric = max_borrow + 1.0e-4 * max_jump_h2
+        if lender_mode != "none" and n_borrowed > 0:
+            for k_raw in np.flatnonzero(borrowed_mask):
+                k = int(k_raw)
+                fk = self.fits[k]
+                d_k = d_full_list[k]
+                own_bound = math.inf
+                if fk is not None and d_k is not None:
+                    c_own = fk.truncated_coefficients(d_k, int(own_deg[k]))
+                    lo_k = self._active_lo[self.n_inner + k]
+                    f_own_nodes = _eval_poly_on_leaf_nodes(
+                        c_own, fk.degree, fk.box_lower, fk.box_upper, lo_k, self.h
+                    )
+                    diff_nodes = density[self.n_inner + k] - f_own_nodes
+                    if len(fk.piece.points) > 0:
+                        val_diff = _interp_leaf_nodes_to_points(
+                            diff_nodes, lo_k, self.h, fk.piece.points
+                        )
+                        l2_diff = fk.w_k * float(
+                            np.linalg.norm(np.sqrt(fk.piece.weights) * val_diff)
+                        )
+                    else:
+                        l2_diff = 0.0
+                    own_bound = float(own_eta[k]) + l2_diff
+                est_k = min(own_bound, float(lender_cost[k]))
+                if math.isfinite(est_k):
+                    max_borrow = max(max_borrow, est_k)
+
+            # Bernstein-weighted near-boundary face jumps incident to borrowed leaves
+            borrowed_filled = np.zeros(self.n_filled, dtype=bool)
+            borrowed_filled[self.n_inner :] = borrowed_mask[self.layer_donor_cut]
+            face_idx = FaceJumpIndex(self.filled_ijk, self.filled_lo, self.h)
+            if len(face_idx.axis) > 0:
+                both_filled = (face_idx.left >= 0) & (face_idx.right >= 0)
+                if both_filled.any():
+                    bf_ids = np.flatnonzero(both_filled)
+                    cand_faces = bf_ids[
+                        borrowed_filled[face_idx.left[bf_ids]]
+                        | borrowed_filled[face_idx.right[bf_ids]]
+                    ]
+                    if len(cand_faces) > 0:
+                        c_depths = self.surface.find_foot_points(
+                            face_idx.centers[cand_faces],
+                            sample_spacing=self.sample_spacing,
+                        ).depth
+                        near_faces = cand_faces[np.abs(c_depths) <= 1.5 * self.h]
+                        if len(near_faces) > 0:
+                            f_pts = face_idx.face_points(near_faces)
+                            pt_depths = self.surface.find_foot_points(
+                                f_pts.reshape(-1, 3),
+                                sample_spacing=self.sample_spacing,
+                            ).depth.reshape(len(near_faces), 64)
+                            decay = (
+                                _rho_bernstein(np.abs(pt_depths) / self.h) ** -16.0
+                            )
+                            j_vals = face_idx.jumps(density, near_faces)
+                            max_jump_h2 = float(np.max(j_vals * decay)) * (
+                                self.h * self.h
+                            )
+            borrow_metric = max_borrow + 1.0e-4 * max_jump_h2
 
         max_sprime_used = 0.0
         for k in range(self.n_cut):
@@ -985,7 +1008,11 @@ class LocalCutCellExtension:
 
         diag = ExtensionDiagnostics(
             leaf_eta_flag=bool(np.any(leaf_eta_total > 1.0e-8 * m_ref)),
-            borrow_flag=borrow_metric > 1.0e-8 * m_ref,
+            borrow_flag=(
+                lender_mode != "none"
+                and n_borrowed > 0
+                and borrow_metric > 1.0e-8 * m_ref
+            ),
             leaf_geo_flag=any(f is None or f.leaf_geo for f in self.fits),
             sprime_flag=max_sprime_used > _MAX_NOISE_GAIN,
             noisy_flag=noisy_flag,
@@ -997,7 +1024,7 @@ class LocalCutCellExtension:
             max_near_face_jump_h2=max_jump_h2,
             max_sprime_used=max_sprime_used,
             n_tiny_leaves=len(self.tiny_indices),
-            n_borrowed_leaves=int(np.sum(chosen_lender != np.arange(self.n_cut))),
+            n_borrowed_leaves=n_borrowed,
         )
 
         nodes_filled = (

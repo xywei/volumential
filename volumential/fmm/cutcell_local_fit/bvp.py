@@ -128,6 +128,8 @@ def _eval_volume_potential_multilevel(
             normalization="green",
         )
         out[:] = fmm.evaluate(charges=charges, pg=1).pot
+        del fmm
+    del src_pts, charges
 
     # 2. Box-grouped near-field correction using a spatial tree on targets
     tgt_tree = cKDTree(tgt)
@@ -340,8 +342,10 @@ def solve_cutcell_laplace_bvp(
         all_eval,
         workers=workers,
     )
-    v_surf = v_all[: len(surf_pts)]
-    v_tgt = v_all[len(surf_pts) :]
+    del all_eval
+    v_surf = v_all[: len(surf_pts)].copy()
+    v_tgt = v_all[len(surf_pts) :].copy()
+    del v_all
 
     b_surf = np.asarray(boundary_fn(surf_pts), dtype=np.float64).reshape(-1)
     g_rhs = b_surf - v_surf
