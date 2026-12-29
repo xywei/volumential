@@ -226,9 +226,6 @@ line-ending = "lf"
 "volumential/tables/list1/_orbits.py" = ["E501", "N806", "N815"]
 "volumential/tables/mixed.py" = ["E501", "I001"]
 "volumential/tables/orbits.py" = ["E501"]
-"volumential/tables/table.py" = [
-    "B010", "B905", "E501", "E731", "F841", "I001", "RUF005", "RUF046", "SIM108",
-]
 "volumential/tables/windowed_rke.py" = ["E501", "I001", "N806", "RUF002"]
 
 # }}}
