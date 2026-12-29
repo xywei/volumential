@@ -158,12 +158,12 @@ def test_uniform_harm_deg_and_exp_m2l_order_calibration() -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize(
     ("m", "k", "n"),
-    [(16, 20, 32), (128, 256, 128), (19, 17, 29)],
+    [(16, 20, 32), (128, 256, 128), (256, 256, 256), (19, 17, 29)],
 )
 def test_parallel_matmul_matches_numpy(
     dtype: type[np.floating], m: int, k: int, n: int
 ) -> None:
-    """Row-sharded parallel BLAS matmul matches NumPy across shapes and dtypes."""
+    """Loopty BLIS-packed GEMM matmul matches NumPy across shapes and dtypes."""
     rng = np.random.default_rng(1234 + m + k + n)
     a = rng.standard_normal((m, k)).astype(dtype)
     b = rng.standard_normal((k, n)).astype(dtype)
@@ -175,6 +175,10 @@ def test_parallel_matmul_matches_numpy(
     assert np.allclose(res, a @ b, rtol=tol, atol=tol)
     res2 = _parallel_matmul(a, b)
     assert np.allclose(res2, a @ b, rtol=tol, atol=tol)
+    # Also exercise zero-copy right-transposed (F-contiguous) B path
+    b_t = np.ascontiguousarray(b.T).T
+    res3 = _parallel_matmul(a, b_t)
+    assert np.allclose(res3, a @ b, rtol=tol, atol=tol)
 
 
 def test_near_field_manager_projected_disk_cache_roundtrip(
