@@ -1,0 +1,1146 @@
+# SPDX-License-Identifier: MIT
+"""Cut-leaf piece quadrature, local least-squares fit, and degree selection.
+
+Constructs quadrature rules on body-leaf intersections ``K = leaf & body``,
+screens normal-aligned candidate boxes by noise amplification and a
+48-direction test-function family, and selects the ordinary leaf truncation
+degree subject to the interpolated noise-gain bound.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+from scipy import linalg as sla
+from scipy.spatial import KDTree as cKDTree
+
+from volumential.fmm.cutcell_local_fit.basis import (
+    _CANDIDATE_SCHEDULE,
+    _DEG_N_L,
+    _DEG_NB,
+    _DEG_OFFS,
+    _FIT_TOLERANCE,
+    _FULL_LEAF_NOISE_UNIT,
+    _MAX_NOISE_GAIN,
+    _MIN_FIT_NODES,
+    _MIN_SINGULAR_RATIO,
+    _TEST_DIRECTIONS,
+    _cached_leggauss,
+    _eval_interpolated_basis_on_leaf,
+    eval_legendre_product_basis,
+)
+from volumential.fmm.cutcell_local_fit.surface import ParametricSurface3D
+
+
+@dataclass(frozen=True)
+class CutPieceGeometry:
+    """Geometry and quadrature rule of the body intersection ``K = leaf & body``."""
+
+    leaf_lower: np.ndarray
+    leaf_h: float
+    extent: np.ndarray  # (3, 2)
+    reaches: np.ndarray  # (3, 2) bool
+    points: np.ndarray  # (nq, 3)
+    weights: np.ndarray  # (nq,)
+    volume: float
+    share: float
+    centroid: np.ndarray  # (3,)
+    foot: np.ndarray  # (3,)
+    normal: np.ndarray  # (3,)
+    shape: np.ndarray  # (3, 3)
+    w_k: float
+
+
+def _vectorized_line_intervals(
+    depth_fn: Callable[[np.ndarray], np.ndarray],
+    lo_i: float,
+    hi_i: float,
+    axis: int,
+    transverse_pts: np.ndarray,
+    n_scan: int = 11,
+    n_bisect: int = 16,
+) -> list[list[tuple[float, float]]]:
+    """Find interior intervals ``[a, b]`` along *axis* using safeguarded
+    secant-bisection.
+    """
+    n_rays = len(transverse_pts)
+    if n_rays == 0 or hi_i <= lo_i:
+        return [[] for _ in range(n_rays)]
+    j_ax = (axis + 1) % 3
+    k_ax = (axis + 2) % 3
+    z_grid = np.linspace(lo_i, hi_i, n_scan)
+    pts = np.empty((n_rays, n_scan, 3), dtype=np.float64)
+    pts[:, :, axis] = z_grid[None, :]
+    pts[:, :, j_ax] = transverse_pts[:, 0:1]
+    pts[:, :, k_ax] = transverse_pts[:, 1:2]
+    vals = depth_fn(pts.reshape(-1, 3)).reshape(n_rays, n_scan)
+    ins = vals >= 0.0
+
+    # Identify all sign-change brackets across all rays
+    changes = ins[:, :-1] != ins[:, 1:]
+    ray_idx, seg_idx = np.nonzero(changes)
+    roots = np.empty(len(ray_idx), dtype=np.float64)
+    if len(ray_idx) > 0:
+        p_lo = z_grid[seg_idx].copy()
+        p_hi = z_grid[seg_idx + 1].copy()
+        f_lo = vals[ray_idx, seg_idx].copy()
+        f_hi = vals[ray_idx, seg_idx + 1].copy()
+        start_in = ins[ray_idx, seg_idx]
+        t_j = transverse_pts[ray_idx, 0]
+        t_k = transverse_pts[ray_idx, 1]
+        probe = np.empty((len(ray_idx), 3), dtype=np.float64)
+        probe[:, j_ax] = t_j
+        probe[:, k_ax] = t_k
+        tol = 1.0e-14 * max(hi_i - lo_i, 1.0)
+        for it in range(n_bisect):
+            if float(np.max(p_hi - p_lo)) <= tol:
+                break
+            # Safeguarded secant on odd iterations, bisection on even/ill-conditioned
+            mid = 0.5 * (p_lo + p_hi)
+            if it % 2 == 1:
+                denom = f_hi - f_lo
+                safe = np.abs(denom) > 1.0e-14 * (
+                    np.abs(f_lo) + np.abs(f_hi) + 1.0e-30
+                )
+                sec = p_lo - f_lo * (p_hi - p_lo) / np.where(safe, denom, 1.0)
+                margin = 0.05 * (p_hi - p_lo)
+                use_sec = safe & (sec > p_lo + margin) & (sec < p_hi - margin)
+                cand = np.where(use_sec, sec, mid)
+            else:
+                cand = mid
+            probe[:, axis] = cand
+            f_c = depth_fn(probe)
+            same = (f_c >= 0.0) == start_in
+            p_lo = np.where(same, cand, p_lo)
+            f_lo = np.where(same, f_c, f_lo)
+            p_hi = np.where(same, p_hi, cand)
+            f_hi = np.where(same, f_hi, f_c)
+        # Final linear interpolation inside converged bracket
+        denom = f_hi - f_lo
+        safe = np.abs(denom) > 1.0e-30
+        lin = p_lo - f_lo * (p_hi - p_lo) / np.where(safe, denom, 1.0)
+        roots = np.clip(np.where(safe, lin, 0.5 * (p_lo + p_hi)), p_lo, p_hi)
+
+    # Group brackets back per ray
+    intervals: list[list[tuple[float, float]]] = [[] for _ in range(n_rays)]
+    # Build per-ray root lists via searchsorted since ray_idx is sorted
+    starts = np.searchsorted(ray_idx, np.arange(n_rays), side="left")
+    ends = np.searchsorted(ray_idx, np.arange(n_rays), side="right")
+    for r in range(n_rays):
+        on = bool(ins[r, 0])
+        cur_start = lo_i if on else 0.0
+        for pos in range(int(starts[r]), int(ends[r])):
+            z_root = float(roots[pos])
+            if on:
+                if z_root > cur_start:
+                    intervals[r].append((cur_start, z_root))
+                on = False
+            else:
+                cur_start = z_root
+                on = True
+        if on and hi_i > cur_start:
+            intervals[r].append((cur_start, hi_i))
+    return intervals
+
+
+def compute_cut_piece(
+    surface: ParametricSurface3D,
+    leaf_lower: np.ndarray,
+    leaf_h: float,
+    *,
+    n_gauss: int = 6,
+    n_extent_lines: int = 5,
+    n_scan: int = 11,
+    sample_spacing: float | None = None,
+) -> CutPieceGeometry:
+    """Compute extents, reached faces, and Gauss quadrature on ``K = leaf & body``.
+
+    Cuts along the axis with the largest surface normal component at the foot
+    of the piece centroid, subdivides the transverse face ``2 x 2``, and places
+    ``2 * n_gauss`` Gauss--Legendre points per interior interval along the cut
+    axis (Section 2 Step 1).
+    """
+    lo = np.asarray(leaf_lower, dtype=np.float64).reshape(3)
+    hi = lo + float(leaf_h)
+    sp = 0.15 * float(leaf_h) if sample_spacing is None else float(sample_spacing)
+    surface.ensure_samples(sp)
+
+    if surface.kind == "star":
+
+        def _depth_fast(x: np.ndarray) -> np.ndarray:
+            return surface.eval_inside_indicator(x, sample_spacing=sp)
+    else:
+        assert surface._sample_tree is not None
+        assert surface._sample_points is not None
+        assert surface._sample_charts is not None
+        assert surface._sample_params is not None
+        loc_ids = surface._sample_tree.query_ball_point(
+            lo + 0.5 * leaf_h, 1.6 * leaf_h + 2.0 * sp
+        )
+        if loc_ids:
+            loc_pts = surface._sample_points[loc_ids]
+            loc_ch = surface._sample_charts[loc_ids]
+            loc_uv = surface._sample_params[loc_ids]
+            loc_tree = cKDTree(loc_pts)
+
+            def _depth_fast(x: np.ndarray) -> np.ndarray:
+                x_arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+                _, nn = loc_tree.query(x_arr)
+                _, _, jet = surface._newton_batch(
+                    x_arr, loc_ch[nn], loc_uv[nn, 0], loc_uv[nn, 1], max_iter=8
+                )
+                nrms, _ = surface.eval_normals_and_area(jet)
+                return np.sum((jet[:, 0, :] - x_arr) * nrms, axis=1)
+        else:
+
+            def _depth_fast(x: np.ndarray) -> np.ndarray:
+                return surface.find_foot_points(
+                    x, sample_spacing=sp, enable_saddle_recovery=False
+                ).depth
+
+    # 1. Extents per axis from a coarse line scan along all three axes
+    extent = np.empty((3, 2), dtype=np.float64)
+    extent[:, 0] = math.inf
+    extent[:, 1] = -math.inf
+    t_lin = np.linspace(0.0, 1.0, n_extent_lines)
+    ta, tb = np.meshgrid(t_lin, t_lin, indexing="ij")
+    ta_f, tb_f = ta.ravel(), tb.ravel()
+
+    for ax in range(3):
+        j_ax = (ax + 1) % 3
+        k_ax = (ax + 2) % 3
+        trans = np.stack(
+            [lo[j_ax] + leaf_h * ta_f, lo[k_ax] + leaf_h * tb_f], axis=1
+        )
+        ivs = _vectorized_line_intervals(
+            _depth_fast, float(lo[ax]), float(hi[ax]), ax, trans, n_scan=n_scan
+        )
+        for r_idx, ray_ivs in enumerate(ivs):
+            if ray_ivs:
+                extent[ax, 0] = min(extent[ax, 0], ray_ivs[0][0])
+                extent[ax, 1] = max(extent[ax, 1], ray_ivs[-1][1])
+                extent[j_ax, 0] = min(extent[j_ax, 0], float(trans[r_idx, 0]))
+                extent[j_ax, 1] = max(extent[j_ax, 1], float(trans[r_idx, 0]))
+                extent[k_ax, 0] = min(extent[k_ax, 0], float(trans[r_idx, 1]))
+                extent[k_ax, 1] = max(extent[k_ax, 1], float(trans[r_idx, 1]))
+
+    # Include any surface sample points inside the leaf to catch ultra-thin slivers
+    assert surface._sample_points is not None
+    assert surface._sample_tree is not None
+    near_s = surface._sample_tree.query_ball_point(
+        lo + 0.5 * leaf_h, 0.5 * math.sqrt(3.0) * leaf_h + sp
+    )
+    if near_s:
+        s_pts = surface._sample_points[near_s]
+        in_leaf = np.all(
+            (s_pts >= lo - 1.0e-12 * leaf_h) & (s_pts <= hi + 1.0e-12 * leaf_h),
+            axis=1,
+        )
+        if in_leaf.any():
+            leaf_s = s_pts[in_leaf]
+            extent[:, 0] = np.minimum(extent[:, 0], leaf_s.min(axis=0))
+            extent[:, 1] = np.maximum(extent[:, 1], leaf_s.max(axis=0))
+
+    if not np.isfinite(extent).all() or (extent[:, 1] < extent[:, 0]).any():
+        mid = lo + 0.5 * leaf_h
+        extent = np.stack([mid, mid], axis=1)
+
+    extent[:, 0] = np.maximum(extent[:, 0], lo)
+    extent[:, 1] = np.minimum(extent[:, 1], hi)
+    reaches = np.stack(
+        [
+            extent[:, 0] <= lo + 1.0e-11 * leaf_h,
+            extent[:, 1] >= hi - 1.0e-11 * leaf_h,
+        ],
+        axis=1,
+    )
+
+    # Initial normal estimate via finite difference of inside indicator (or foot
+    # point)
+    init_ctr = 0.5 * (extent[:, 0] + extent[:, 1])
+    if surface.kind == "star":
+        eps_g = 1.0e-5 * float(leaf_h)
+        probe_g = np.repeat(init_ctr[None, :], 6, axis=0)
+        for ax in range(3):
+            probe_g[2 * ax, ax] += eps_g
+            probe_g[2 * ax + 1, ax] -= eps_g
+        vals_g = surface.eval_inside_indicator(probe_g, sample_spacing=sp)
+        grad_g = np.array(
+            [vals_g[0] - vals_g[1], vals_g[2] - vals_g[3], vals_g[4] - vals_g[5]],
+            dtype=np.float64,
+        )
+        cut_axis = int(np.argmax(np.abs(grad_g)))
+    else:
+        foot_res = surface.find_foot_points(init_ctr[None, :], sample_spacing=sp)
+        cut_axis = int(np.argmax(np.abs(foot_res.normal[0])))
+
+    # 2. Build 2x2 face x 2-interval x n_gauss Gauss-Legendre rule on K
+    j_ax = (cut_axis + 1) % 3
+    k_ax = (cut_axis + 2) % 3
+    g_1d, w_1d = _cached_leggauss(n_gauss)
+    hj = 0.25 * (extent[j_ax, 1] - extent[j_ax, 0])
+    hk = 0.25 * (extent[k_ax, 1] - extent[k_ax, 0])
+    pts_out = np.zeros((0, 3), dtype=np.float64)
+    wts_out = np.zeros(0, dtype=np.float64)
+
+    if (
+        min(hj, hk, float(extent[cut_axis, 1] - extent[cut_axis, 0]))
+        > 1.0e-15 * leaf_h
+    ):
+        sub_j = np.concatenate(
+            [extent[j_ax, 0] + hj * (2 * a + 1.0 + g_1d) for a in range(2)]
+        )
+        sub_wj = np.concatenate([hj * w_1d for _ in range(2)])
+        sub_k = np.concatenate(
+            [extent[k_ax, 0] + hk * (2 * b + 1.0 + g_1d) for b in range(2)]
+        )
+        sub_wk = np.concatenate([hk * w_1d for _ in range(2)])
+        gj, gk = np.meshgrid(sub_j, sub_k, indexing="ij")
+        gwj, gwk = np.meshgrid(sub_wj, sub_wk, indexing="ij")
+        trans_q = np.stack([gj.ravel(), gk.ravel()], axis=1)
+        trans_w = (gwj * gwk).ravel()
+        ray_ivs = _vectorized_line_intervals(
+            _depth_fast,
+            float(extent[cut_axis, 0]),
+            float(extent[cut_axis, 1]),
+            cut_axis,
+            trans_q,
+            n_scan=n_scan,
+        )
+        pts_chunks: list[np.ndarray] = []
+        wts_chunks: list[np.ndarray] = []
+        for r_idx, ivs_r in enumerate(ray_ivs):
+            xj, xk = float(trans_q[r_idx, 0]), float(trans_q[r_idx, 1])
+            w_jk = float(trans_w[r_idx])
+            for a_end, b_end in ivs_r[:4]:
+                hi_seg = 0.25 * (b_end - a_end)
+                if hi_seg <= 0.0:
+                    continue
+                xi_vals = np.concatenate(
+                    [a_end + hi_seg * (2 * e + 1.0 + g_1d) for e in range(2)]
+                )
+                wi_vals = np.concatenate([hi_seg * w_1d for _ in range(2)])
+                chunk = np.empty((len(xi_vals), 3), dtype=np.float64)
+                chunk[:, cut_axis] = xi_vals
+                chunk[:, j_ax] = xj
+                chunk[:, k_ax] = xk
+                pts_chunks.append(chunk)
+                wts_chunks.append(w_jk * wi_vals)
+        if pts_chunks:
+            pts_out = np.concatenate(pts_chunks, axis=0)
+            wts_out = np.concatenate(wts_chunks, axis=0)
+
+    vol = float(np.sum(wts_out))
+    share = vol / (float(leaf_h) ** 3)
+    if vol > 0.0 and len(pts_out) > 0:
+        centroid = (wts_out @ pts_out) / vol
+    else:
+        centroid = init_ctr
+
+    foot_c = surface.find_foot_points(centroid[None, :], sample_spacing=sp)
+    sh_mat, normal = surface.shape_operator(
+        int(foot_c.chart[0]), float(foot_c.params[0, 0]), float(foot_c.params[0, 1])
+    )
+    r_k = (3.0 * max(vol, 0.0) / (4.0 * math.pi)) ** (1.0 / 3.0)
+    w_k = math.sqrt(r_k / (4.0 * math.pi)) if vol > 0.0 else 0.0
+
+    return CutPieceGeometry(
+        leaf_lower=lo,
+        leaf_h=float(leaf_h),
+        extent=extent,
+        reaches=reaches,
+        points=pts_out,
+        weights=wts_out,
+        volume=vol,
+        share=share,
+        centroid=centroid,
+        foot=foot_c.foot[0].copy(),
+        normal=normal,
+        shape=sh_mat,
+        w_k=w_k,
+    )
+
+
+def _candidate_box_bounds(
+    piece: CutPieceGeometry, sides_in_h: tuple[float, float, float]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Place candidate box according to Section 2 Steps 2--3."""
+    order = np.argsort(-np.abs(piece.normal), kind="stable")
+    lengths = np.empty(3, dtype=np.float64)
+    lengths[order] = np.asarray(sides_in_h, dtype=np.float64) * piece.leaf_h
+    lo = np.empty(3, dtype=np.float64)
+    hi = np.empty(3, dtype=np.float64)
+    for a in range(3):
+        r_lo, r_hi = bool(piece.reaches[a, 0]), bool(piece.reaches[a, 1])
+        if r_lo and r_hi:
+            mid = piece.leaf_lower[a] + 0.5 * piece.leaf_h
+            lo[a], hi[a] = mid - 0.5 * lengths[a], mid + 0.5 * lengths[a]
+        elif (not r_lo) and (not r_hi):
+            mid = 0.5 * (piece.extent[a, 0] + piece.extent[a, 1])
+            lo[a], hi[a] = mid - 0.5 * lengths[a], mid + 0.5 * lengths[a]
+        elif r_lo:
+            hi[a] = piece.extent[a, 1]
+            lo[a] = hi[a] - lengths[a]
+        else:
+            lo[a] = piece.extent[a, 0]
+            hi[a] = lo[a] + lengths[a]
+    return lo, hi
+
+
+@lru_cache(maxsize=64)
+def _double_zero_potential_scale(kl: float) -> float:
+    """Minimum over phase of ``max_{[-1, 1]} |(1 - x^2)^2 cos(kl x + phase)|``."""
+    x = np.linspace(-1.0, 1.0, 801)
+    phases = np.arange(16, dtype=np.float64) * (math.pi / 16.0)
+    wave = np.cos(kl * x[:, None] + phases[None, :])
+    return float(
+        np.min(np.max(np.abs(((1.0 - x * x) ** 2)[:, None] * wave), axis=0))
+    )
+
+
+def _eval_test_family(
+    piece: CutPieceGeometry,
+    points: np.ndarray,
+    wavenumber: float,
+    body_scale: float,
+    directions: np.ndarray = _TEST_DIRECTIONS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate the Section 2 Step 7 test-function family at *points*.
+
+    Returns ``(fam_wave_exp, fam_local_quad)`` with shapes ``(m, 4 * nd)`` and
+    ``(m, 2 * nd)``, each normalized by the size of its potential.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    k = float(wavenumber)
+    k2 = k * k
+    cen = piece.leaf_lower + 0.5 * piece.leaf_h
+    t_c = k * ((pts - cen[None, :]) @ directions.T)
+    t_clip = np.clip(t_c, -40.0, 40.0)
+    exp_p = np.exp(t_clip)
+    fam1 = k2 * np.concatenate(
+        [np.cos(t_c), np.sin(t_c), exp_p, 1.0 / exp_p], axis=1
+    )
+
+    v = pts - piece.foot[None, :]
+    n = piece.normal
+    nv = v @ n
+    sv = v @ piece.shape
+    l_s = max(float(body_scale), 0.5 * piece.leaf_h)
+    phi = -2.0 / l_s * nv - np.sum(v * sv, axis=1) / l_s - (nv * nv) / (l_s * l_s)
+    grad_phi = (-2.0 / l_s) * (n[None, :] + sv) - (2.0 / (l_s * l_s)) * nv[
+        :, None
+    ] * n[None, :]
+    lap_phi = (-2.0 / l_s) * float(np.trace(piece.shape)) - 2.0 / (l_s * l_s)
+    a_term = (
+        2.0 * np.sum(grad_phi * grad_phi, axis=1)
+        + 2.0 * phi * lap_phi
+        - k2 * phi * phi
+    )[:, None]
+    b_term = (4.0 * k * phi)[:, None] * (grad_phi @ directions.T)
+    t_f = k * (v @ directions.T)
+    cf, sf = np.cos(t_f), np.sin(t_f)
+    u_scale = _double_zero_potential_scale(round(k * l_s, 10))
+    fam2 = (
+        np.concatenate(
+            [-(cf * a_term - sf * b_term), -(sf * a_term + cf * b_term)], axis=1
+        )
+        / u_scale
+    )
+    return fam1, fam2
+
+
+def _family_error_from_sq(
+    sq1: np.ndarray, sq2: np.ndarray, n_dirs: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Combine cos/sin and Re/Im squared L2 norms into per-member squared norms."""
+    e1 = np.concatenate([sq1[:n_dirs] + sq1[n_dirs : 2 * n_dirs], sq1[2 * n_dirs :]])
+    e2 = sq2[:n_dirs] + sq2[n_dirs:]
+    return e1, e2
+
+
+def _qr_factor_design(
+    design: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """Factor *design* by two-pass Cholesky-QR with Householder QR fallback."""
+    try:
+        g1 = design.T @ design
+        r1 = sla.cholesky(g1, lower=False, check_finite=False)
+        diag_r1 = np.abs(np.diag(r1))
+        if float(diag_r1.min()) > 3.0e-6 * float(diag_r1.max()):
+            q1 = sla.solve_triangular(
+                r1.T, design.T, lower=True, check_finite=False
+            ).T
+            r2 = sla.cholesky(q1.T @ q1, lower=False, check_finite=False)
+            if float(np.max(np.abs(np.triu(r2) - np.eye(len(r2))))) < 1.0e-3:
+                q_mat = sla.solve_triangular(
+                    r2.T, q1.T, lower=True, check_finite=False
+                ).T
+                r_mat = r2 @ r1
+                return q_mat, r_mat, float(diag_r1.min() / diag_r1.max())
+    except np.linalg.LinAlgError:
+        pass
+
+    q_mat, r_mat = np.linalg.qr(design, mode="reduced")
+    sv = sla.svdvals(r_mat, check_finite=False)
+    ratio = float(sv[-1] / max(float(sv[0]), 1.0e-300))
+    if ratio < _MIN_SINGULAR_RATIO:
+        return None
+    return q_mat, r_mat, ratio
+
+
+@dataclass
+class CutCellFitRecord:
+    """Geometry-only stored least-squares fit for a single cut leaf."""
+
+    leaf_index: int
+    degree: int
+    candidate_index: int
+    box_lower: np.ndarray
+    box_upper: np.ndarray
+    node_indices: np.ndarray  # global node indices into flattened (n_leaves * 512,)
+    node_coords: np.ndarray  # (m, 3)
+    r_tri: np.ndarray  # (nb, nb) upper triangular R
+    design_v: np.ndarray  # (m, nb)
+    singular_ratio: float
+    noise_gain_s: float
+    s_prime_by_deg: np.ndarray  # (degree + 1,) interpolated noise gain S'(n)
+    fam_error: float
+    leaf_geo: bool
+    tail_multipliers: tuple[float, float, float]  # (g_N, g_{N-1}, g_r)
+    w_k: float
+    volume: float
+    share: float
+    piece: CutPieceGeometry
+    # Stored factors for fast degree selection and eta computation
+    phi_interp_weighted: np.ndarray  # (nq, nb) sqrt(W_K) * I_K Phi(Y_K)
+    phi_alias_weighted: np.ndarray  # (nq, n_hi) sqrt(W_K) * (I_K E_hi - E_hi)
+    s_n_by_deg: np.ndarray  # (degree + 1,) ordinary leaf noise gain s_n
+    g_n_outside_by_deg: (
+        np.ndarray
+    )  # (degree + 1,) max ||Phi_{<=n}(y)||_2 on outside nodes of leaf
+
+    def solve_source(
+        self, f_flat: np.ndarray, *, passes: int = 3
+    ) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray, float]:
+        """Apply the stored QR triangle to nodal data with iterative refinement.
+
+        Returns ``(c_full, d_full, sig, sw, a_l, rms)`` where ``c_full`` are
+        the Legendre basis coefficients, ``d_full = R @ c_full`` are the
+        orthonormal coefficients, ``sig`` is the unbiased residual std, ``sw``
+        is the white-noise residual estimate, ``a_l`` is the per-degree mean
+        squared energy, and ``rms`` is the root-mean-square residual.
+        """
+        y_data = f_flat[self.node_indices]
+        nb = len(self.r_tri)
+        m = len(y_data)
+        c = np.zeros(nb, dtype=np.float64)
+        d = np.zeros(nb, dtype=np.float64)
+        res = y_data.copy()
+        rms = 0.0
+        for it in range(max(1, int(passes))):
+            if it > 0:
+                res = y_data - self.design_v @ c
+            if it == passes - 1:
+                rms = math.sqrt(float(np.dot(res, res)) / float(max(m, 1)))
+            rhs = self.design_v.T @ res
+            y_step = sla.solve_triangular(
+                self.r_tri.T, rhs, lower=True, check_finite=False
+            )
+            d += y_step
+            c += sla.solve_triangular(
+                self.r_tri, y_step, lower=False, check_finite=False
+            )
+        res_final = y_data - self.design_v @ c
+        dof = max(m - nb, 1)
+        sig2 = float(np.dot(res_final, res_final)) / float(dof)
+        sig = math.sqrt(max(sig2, 0.0))
+
+        # Degree energies a_l = ||d_l||^2 / N_l and white-noise residual sw
+        deg = self.degree
+        a_l = np.zeros(deg + 1, dtype=np.float64)
+        for ell in range(deg + 1):
+            s0 = int(_DEG_OFFS[ell])
+            s1 = int(_DEG_NB[ell])
+            a_l[ell] = float(np.dot(d[s0:s1], d[s0:s1])) / float(_DEG_N_L[ell])
+
+        top = max(a_l[deg], a_l[max(deg - 1, 0)])
+        bot = max(a_l[max(deg - 2, 0)], a_l[max(deg - 3, 0)])
+        ratio = math.sqrt(min(top / max(bot, 1.0e-300), 1.0))
+        tail_x = sum(
+            ((deg + j + 1) * (deg + j + 2) / 2.0) * top * (ratio**j)
+            for j in range(1, 5)
+        )
+        sw2 = max(sig2 - 0.1 * tail_x / float(dof), 0.0)
+        return c, d, sig, math.sqrt(sw2), a_l, rms
+
+    def truncated_coefficients(self, d_full: np.ndarray, degree: int) -> np.ndarray:
+        """Return basis coefficients for the polynomial truncated to *degree*."""
+        nb_n = int(_DEG_NB[degree])
+        out = np.zeros(len(self.r_tri), dtype=np.float64)
+        out[:nb_n] = sla.solve_triangular(
+            self.r_tri[:nb_n, :nb_n], d_full[:nb_n], lower=False, check_finite=False
+        )
+        return out
+
+    def compute_eta(
+        self, c_full: np.ndarray, d_full: np.ndarray, rms: float
+    ) -> float:
+        """Compute the Section 2 Step 8 leaf error estimate ``eta`` in potential
+        units.
+        """
+        if self.volume <= 0.0 or len(self.piece.points) == 0:
+            return 0.0
+        deg = self.degree
+        s_n0, s_n1 = int(_DEG_OFFS[deg]), int(_DEG_NB[deg])
+        s_m0, s_m1 = int(_DEG_OFFS[deg - 1]), int(_DEG_NB[deg - 1])
+        # Use un-interpolated Phi_N d_N and Phi_{N-1} d_{N-1} over K
+        ey = eval_legendre_product_basis(
+            self.piece.points, self.box_lower, self.box_upper, deg
+        )
+        phi_y = sla.solve_triangular(
+            self.r_tri.T, ey.T, lower=True, check_finite=False
+        ).T
+        sw = np.sqrt(self.piece.weights)
+        norm_n = float(
+            np.linalg.norm(sw * (phi_y[:, s_n0:s_n1] @ d_full[s_n0:s_n1]))
+        )
+        norm_nm1 = float(
+            np.linalg.norm(sw * (phi_y[:, s_m0:s_m1] @ d_full[s_m0:s_m1]))
+        )
+        g_n, g_nm1, g_r = self.tail_multipliers
+        hi_start = int(_DEG_OFFS[8])
+        alias_norm = (
+            float(np.linalg.norm(self.phi_alias_weighted @ c_full[hi_start:]))
+            if self.phi_alias_weighted.shape[1] > 0
+            else 0.0
+        )
+        return self.w_k * (
+            1.5 * max(g_n * norm_n, g_nm1 * norm_nm1, g_r * rms) + alias_norm
+        )
+
+
+def _fit_single_cut_leaf(
+    leaf_idx: int,
+    piece: CutPieceGeometry,
+    node_query_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
+    outside_leaf_nodes: np.ndarray,
+    body_scale: float,
+    *,
+    enforce_sprime_on_select: bool = False,
+) -> CutCellFitRecord | None:
+    """Select and factor the best candidate box for one cut leaf (Section 2)."""
+    if len(piece.points) == 0 or piece.volume <= 0.0:
+        return None
+    w_sqrt = np.sqrt(piece.weights)
+    witness_dirs: list[int] = []
+    best_fallback: (
+        tuple[
+            float,
+            int,
+            int,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            float,
+            float,
+            np.ndarray,
+            float,
+            tuple[float, float, float],
+        ]
+        | None
+    ) = None
+    seen_sets: set[tuple[int, int, int]] = set()
+
+    for cand_idx, (sides, deg) in enumerate(_CANDIDATE_SCHEDULE):
+        nb = int(_DEG_NB[deg])
+        box_lo, box_hi = _candidate_box_bounds(piece, sides)
+        node_idx, node_xyz = node_query_fn(box_lo, box_hi)
+        m = len(node_idx)
+        if m < max(_MIN_FIT_NODES, nb + 20):
+            continue
+        sig_key = (deg, m, int(node_idx[0]) * 1315423911 ^ int(node_idx[-1]))
+        if sig_key in seen_sets:
+            continue
+        seen_sets.add(sig_key)
+
+        bl = node_xyz.min(axis=0)
+        bh = node_xyz.max(axis=0)
+        if (bh <= bl).any():
+            continue
+
+        v_mat = eval_legendre_product_basis(node_xyz, bl, bh, deg)
+        # Quick witness refusal before full QR if we already saw failing directions
+        if witness_dirs:
+            try:
+                g_norm = v_mat.T @ v_mat
+                r_cho = sla.cholesky(g_norm, lower=False, check_finite=False)
+                dr = np.abs(np.diag(r_cho))
+                if float(dr.min()) > 3.0e-7 * float(dr.max()):
+                    d_w = _TEST_DIRECTIONS[witness_dirs]
+                    f1_x, f2_x = _eval_test_family(
+                        piece, node_xyz, 1.0 / piece.leaf_h, body_scale, d_w
+                    )
+                    f1_y, f2_y = _eval_test_family(
+                        piece, piece.points, 1.0 / piece.leaf_h, body_scale, d_w
+                    )
+                    fx_all = np.concatenate([f1_x, f2_x], axis=1)
+                    fy_all = np.concatenate([f1_y, f2_y], axis=1)
+                    c_w = sla.cho_solve(
+                        (r_cho, False), v_mat.T @ fx_all, check_finite=False
+                    )
+                    # One refinement step
+                    c_w += sla.cho_solve(
+                        (r_cho, False),
+                        v_mat.T @ (fx_all - v_mat @ c_w),
+                        check_finite=False,
+                    )
+                    ey_w = eval_legendre_product_basis(piece.points, bl, bh, deg)
+                    err_w = ey_w @ c_w - fy_all
+                    sq_w = piece.weights @ (err_w * err_w)
+                    nw = len(d_w)
+                    e1_w, e2_w = _family_error_from_sq(
+                        sq_w[: 4 * nw], sq_w[4 * nw :], nw
+                    )
+                    if (
+                        piece.w_k
+                        * math.sqrt(max(float(e1_w.max()), float(e2_w.max())))
+                        > _FIT_TOLERANCE * 1.001
+                    ):
+                        continue
+            except np.linalg.LinAlgError:
+                pass
+
+        factored = _qr_factor_design(v_mat)
+        if factored is None:
+            continue
+        q_mat, r_mat, s_ratio = factored
+
+        ey = eval_legendre_product_basis(piece.points, bl, bh, deg)
+        phi_y = sla.solve_triangular(r_mat.T, ey.T, lower=True, check_finite=False).T
+        p_w = phi_y * w_sqrt[:, None]
+        gram = p_w.T @ p_w
+        max_eig = max(
+            float(
+                sla.eigh(
+                    gram,
+                    eigvals_only=True,
+                    subset_by_index=[nb - 1, nb - 1],
+                    check_finite=False,
+                )[0]
+            ),
+            0.0,
+        )
+        noise_s = (
+            piece.w_k
+            * math.sqrt(max_eig)
+            / (_FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h)
+        )
+        if noise_s > _MAX_NOISE_GAIN:
+            continue
+
+        # Only compute interpolated S'(deg) during selection if explicitly requested
+        iey_cached: np.ndarray | None = None
+        ip_w_cached: np.ndarray | None = None
+        if enforce_sprime_on_select:
+            iey_loc = _eval_interpolated_basis_on_leaf(
+                piece.points, piece.leaf_lower, piece.leaf_h, bl, bh, deg
+            )
+            iphi_y = sla.solve_triangular(
+                r_mat.T, iey_loc.T, lower=True, check_finite=False
+            ).T
+            ip_w_loc = iphi_y * w_sqrt[:, None]
+            iey_cached = iey_loc
+            ip_w_cached = ip_w_loc
+            igram_full = ip_w_loc.T @ ip_w_loc
+            ev_full = max(
+                float(
+                    sla.eigh(
+                        igram_full,
+                        eigvals_only=True,
+                        subset_by_index=[nb - 1, nb - 1],
+                        check_finite=False,
+                    )[0]
+                ),
+                0.0,
+            )
+            sp_deg = (
+                piece.w_k
+                * math.sqrt(ev_full)
+                / (_FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h)
+            )
+            if sp_deg > _MAX_NOISE_GAIN:
+                continue
+
+        # Fast 8-direction screening before full 48-direction family evaluation
+        screen_dirs = _TEST_DIRECTIONS[::6]
+        ns = len(screen_dirs)
+        s1_x, s2_x = _eval_test_family(
+            piece, node_xyz, 1.0 / piece.leaf_h, body_scale, screen_dirs
+        )
+        s1_y, s2_y = _eval_test_family(
+            piece, piece.points, 1.0 / piece.leaf_h, body_scale, screen_dirs
+        )
+        sx_all = np.concatenate([s1_x, s2_x], axis=1)
+        sy_all = np.concatenate([s1_y, s2_y], axis=1)
+        ds_fam = q_mat.T @ sx_all
+        es_fam = phi_y @ ds_fam - sy_all
+        sqs = piece.weights @ (es_fam * es_fam)
+        es1_sq, es2_sq = _family_error_from_sq(sqs[: 4 * ns], sqs[4 * ns :], ns)
+        screen_err = piece.w_k * math.sqrt(
+            max(float(es1_sq.max()), float(es2_sq.max()), 0.0)
+        )
+        if (
+            screen_err > _FIT_TOLERANCE
+            and best_fallback is not None
+            and screen_err >= best_fallback[0]
+        ):
+            w_loc = (
+                int(np.argmax(es1_sq)) % ns
+                if float(es1_sq.max()) >= float(es2_sq.max())
+                else int(np.argmax(es2_sq))
+            )
+            w_dir = 6 * w_loc
+            witness_dirs = [w for w in witness_dirs if w != w_dir] + [w_dir]
+            witness_dirs = witness_dirs[-3:]
+            continue
+
+        # Full 48-direction family error test
+        nd = len(_TEST_DIRECTIONS)
+        f1_x, f2_x = _eval_test_family(
+            piece, node_xyz, 1.0 / piece.leaf_h, body_scale, _TEST_DIRECTIONS
+        )
+        f1_y, f2_y = _eval_test_family(
+            piece, piece.points, 1.0 / piece.leaf_h, body_scale, _TEST_DIRECTIONS
+        )
+        fx_all = np.concatenate([f1_x, f2_x], axis=1)
+        fy_all = np.concatenate([f1_y, f2_y], axis=1)
+        d_fam = q_mat.T @ fx_all
+        err_fam = phi_y @ d_fam - fy_all
+        sq_all = piece.weights @ (err_fam * err_fam)
+        e1_sq, e2_sq = _family_error_from_sq(sq_all[: 4 * nd], sq_all[4 * nd :], nd)
+        e1 = np.sqrt(np.maximum(e1_sq, 0.0))
+        e2 = np.sqrt(np.maximum(e2_sq, 0.0))
+        fam_err = piece.w_k * max(float(e1.max()), float(e2.max()))
+
+        def _tail_mults(
+            _deg: int,
+            _d_fam: np.ndarray,
+            _gram: np.ndarray,
+            _nd: int,
+            _e1: np.ndarray,
+            _e2: np.ndarray,
+            _fx_all: np.ndarray,
+            _q_mat: np.ndarray,
+        ) -> tuple[float, float, float]:
+            out_g: list[float] = []
+            for d_tail in (_deg, _deg - 1):
+                s0, s1 = int(_DEG_OFFS[d_tail]), int(_DEG_NB[d_tail])
+                dt = _d_fam[s0:s1]
+                q_sq = np.sum(dt * (_gram[s0:s1, s0:s1] @ dt), axis=0)
+                q1, q2 = _family_error_from_sq(q_sq[: 4 * _nd], q_sq[4 * _nd :], _nd)
+                g_val = max(
+                    float(np.max(_e1 / np.sqrt(np.maximum(q1, 1.0e-300)))),
+                    float(np.max(_e2 / np.sqrt(np.maximum(q2, 1.0e-300)))),
+                )
+                out_g.append(g_val)
+            res_sq = np.mean((_fx_all - _q_mat @ _d_fam) ** 2, axis=0)
+            r1, r2 = _family_error_from_sq(res_sq[: 4 * _nd], res_sq[4 * _nd :], _nd)
+            g_r = max(
+                float(np.max(_e1 / np.sqrt(np.maximum(r1, 1.0e-300)))),
+                float(np.max(_e2 / np.sqrt(np.maximum(r2, 1.0e-300)))),
+            )
+            out_g.append(g_r)
+            return (out_g[0], out_g[1], out_g[2])
+
+        def _compute_s_prime(
+            r_m: np.ndarray,
+            bl_m: np.ndarray,
+            bh_m: np.ndarray,
+            d_m: int,
+            iey_m: np.ndarray | None,
+            ip_w_m: np.ndarray | None,
+            ns_m: float,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            if iey_m is None or ip_w_m is None:
+                iey_arr = _eval_interpolated_basis_on_leaf(
+                    piece.points, piece.leaf_lower, piece.leaf_h, bl_m, bh_m, d_m
+                )
+                iphi_m = sla.solve_triangular(
+                    r_m.T, iey_arr.T, lower=True, check_finite=False
+                ).T
+                ip_w_arr = iphi_m * w_sqrt[:, None]
+            else:
+                iey_arr = iey_m
+                ip_w_arr = ip_w_m
+            igram_m = ip_w_arr.T @ ip_w_arr
+            sp_arr = np.full(d_m + 1, ns_m, dtype=np.float64)
+            # Only degrees >= 8 experience aliasing on an 8^3 Gauss leaf
+            for d_cut in range(8, d_m + 1):
+                nb_d = int(_DEG_NB[d_cut])
+                sub_g = igram_m[:nb_d, :nb_d]
+                ev_d = max(
+                    float(
+                        sla.eigh(
+                            sub_g,
+                            eigvals_only=True,
+                            subset_by_index=[nb_d - 1, nb_d - 1],
+                            check_finite=False,
+                        )[0]
+                    ),
+                    0.0,
+                )
+                sp_arr[d_cut] = (
+                    piece.w_k
+                    * math.sqrt(ev_d)
+                    / (_FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h)
+                )
+            return sp_arr, iey_arr, ip_w_arr
+
+        if fam_err <= _FIT_TOLERANCE:
+            g_mults = _tail_mults(deg, d_fam, gram, nd, e1, e2, fx_all, q_mat)
+            s_prime, iey, ip_w = _compute_s_prime(
+                r_mat, bl, bh, deg, iey_cached, ip_w_cached, noise_s
+            )
+            return _finalize_fit_record(
+                leaf_idx=leaf_idx,
+                deg=deg,
+                cand_idx=cand_idx,
+                bl=bl,
+                bh=bh,
+                node_idx=node_idx,
+                node_xyz=node_xyz,
+                r_mat=r_mat,
+                v_mat=v_mat,
+                s_ratio=s_ratio,
+                noise_s=noise_s,
+                s_prime=s_prime,
+                fam_err=fam_err,
+                leaf_geo=False,
+                g_mults=g_mults,
+                piece=piece,
+                ey=ey,
+                iey=iey,
+                ip_w=ip_w,
+                outside_leaf_nodes=outside_leaf_nodes,
+            )
+
+        if best_fallback is None or fam_err < best_fallback[0]:
+            s_prime_fb, _, _ = _compute_s_prime(
+                r_mat, bl, bh, deg, iey_cached, ip_w_cached, noise_s
+            )
+            best_fallback = (
+                fam_err,
+                cand_idx,
+                deg,
+                bl,
+                bh,
+                node_idx,
+                node_xyz,
+                r_mat,
+                v_mat,
+                ey,
+                s_ratio,
+                noise_s,
+                s_prime_fb,
+                fam_err,
+                _tail_mults(deg, d_fam, gram, nd, e1, e2, fx_all, q_mat),
+            )
+        # Update 3-direction witness list
+        worst_d = (
+            int(np.argmax(e1)) % nd
+            if float(e1.max()) >= float(e2.max())
+            else int(np.argmax(e2))
+        )
+        witness_dirs = [w for w in witness_dirs if w != worst_d] + [worst_d]
+        witness_dirs = witness_dirs[-3:]
+
+    if best_fallback is None:
+        return None
+    (
+        _,
+        cand_idx,
+        deg,
+        bl,
+        bh,
+        node_idx,
+        node_xyz,
+        r_mat,
+        v_mat,
+        ey,
+        s_ratio,
+        noise_s,
+        s_prime,
+        fam_err,
+        g_mults,
+    ) = best_fallback
+    iey = _eval_interpolated_basis_on_leaf(
+        piece.points, piece.leaf_lower, piece.leaf_h, bl, bh, deg
+    )
+    iphi_y = sla.solve_triangular(r_mat.T, iey.T, lower=True, check_finite=False).T
+    ip_w = iphi_y * w_sqrt[:, None]
+    return _finalize_fit_record(
+        leaf_idx=leaf_idx,
+        deg=deg,
+        cand_idx=cand_idx,
+        bl=bl,
+        bh=bh,
+        node_idx=node_idx,
+        node_xyz=node_xyz,
+        r_mat=r_mat,
+        v_mat=v_mat,
+        s_ratio=s_ratio,
+        noise_s=noise_s,
+        s_prime=s_prime,
+        fam_err=fam_err,
+        leaf_geo=True,
+        g_mults=g_mults,
+        piece=piece,
+        ey=ey,
+        iey=iey,
+        ip_w=ip_w,
+        outside_leaf_nodes=outside_leaf_nodes,
+    )
+
+
+def _finalize_fit_record(
+    *,
+    leaf_idx: int,
+    deg: int,
+    cand_idx: int,
+    bl: np.ndarray,
+    bh: np.ndarray,
+    node_idx: np.ndarray,
+    node_xyz: np.ndarray,
+    r_mat: np.ndarray,
+    v_mat: np.ndarray,
+    s_ratio: float,
+    noise_s: float,
+    s_prime: np.ndarray,
+    fam_err: float,
+    leaf_geo: bool,
+    g_mults: tuple[float, float, float],
+    piece: CutPieceGeometry,
+    ey: np.ndarray,
+    iey: np.ndarray,
+    ip_w: np.ndarray,
+    outside_leaf_nodes: np.ndarray,
+) -> CutCellFitRecord:
+    """Precompute Frobenius noise gains, aliasing block, and exterior growth."""
+    w_sqrt = np.sqrt(piece.weights)
+    hi_start = int(_DEG_OFFS[8])
+    alias_w = (iey[:, hi_start:] - ey[:, hi_start:]) * w_sqrt[:, None]
+
+    # s_n = (sum_{l<=n} w_K^2 ||W^{1/2} I Phi_l||_F^2)^{1/2}
+    col_sq = np.sum(ip_w * ip_w, axis=0)
+    deg_sq = np.array(
+        [
+            float(np.sum(col_sq[int(_DEG_OFFS[ell]) : int(_DEG_NB[ell])]))
+            for ell in range(deg + 1)
+        ],
+        dtype=np.float64,
+    )
+    s_n = piece.w_k * np.sqrt(np.cumsum(deg_sq))
+
+    # g_n = max_{y in outside nodes of leaf} ||Phi_{<=n}(y)||_2
+    g_n = np.zeros(deg + 1, dtype=np.float64)
+    if len(outside_leaf_nodes) > 0:
+        eo = eval_legendre_product_basis(outside_leaf_nodes, bl, bh, deg)
+        phi_o = sla.solve_triangular(r_mat.T, eo.T, lower=True, check_finite=False).T
+        phi_o_sq = phi_o * phi_o
+        offs = _DEG_OFFS[: deg + 1]
+        deg_o_sq = np.add.reduceat(phi_o_sq, offs, axis=1)
+        g_n = np.sqrt(np.cumsum(deg_o_sq, axis=1)).max(axis=0)
+
+    return CutCellFitRecord(
+        leaf_index=leaf_idx,
+        degree=deg,
+        candidate_index=cand_idx,
+        box_lower=bl,
+        box_upper=bh,
+        node_indices=node_idx,
+        node_coords=node_xyz,
+        r_tri=r_mat,
+        design_v=v_mat,
+        singular_ratio=s_ratio,
+        noise_gain_s=noise_s,
+        s_prime_by_deg=s_prime,
+        fam_error=fam_err,
+        leaf_geo=leaf_geo,
+        tail_multipliers=g_mults,
+        w_k=piece.w_k,
+        volume=piece.volume,
+        share=piece.share,
+        piece=piece,
+        phi_interp_weighted=ip_w,
+        phi_alias_weighted=alias_w,
+        s_n_by_deg=s_n,
+        g_n_outside_by_deg=g_n,
+    )
+
+
+def select_ordinary_leaf_degree(
+    fit: CutCellFitRecord,
+    d_full: np.ndarray,
+    a_l: np.ndarray,
+    sig: float,
+    sw: float,
+    *,
+    min_degree: int = 3,
+    max_sprime: float = _MAX_NOISE_GAIN,
+) -> tuple[int, float, float]:
+    """Select truncation degree ``n in [min_degree, N]`` for an ordinary cut leaf.
+
+    Implements Section 3:
+
+    .. math::
+
+       \\operatorname{cost}(n) = \\sum_{\\ell > n} t_\\ell P_\\ell
+       + \\sigma s_n + 1.5 \\times 10^{-6} h^2 \\sigma_w g_n,
+
+    where :math:`t_\\ell = 0` for :math:`a_\\ell \\le 4\\sigma^2` else
+    :math:`\\sqrt{1 - \\sigma^2 / a_\\ell}`,
+    :math:`P_\\ell = w_K \\|W^{1/2} I \\Phi_\\ell d_\\ell\\|_2`, and degrees
+    :math:`n \\ge 8` are admissible only if :math:`S'(n) \\le 10`. Ties prefer
+    the larger degree.
+
+    Returns ``(chosen_degree, best_cost, dropped_signal)``.
+    """
+    deg = fit.degree
+    sig2 = sig * sig
+    t_factor = np.where(
+        a_l <= 4.0 * sig2,
+        0.0,
+        np.sqrt(np.maximum(1.0 - sig2 / np.maximum(a_l, 1.0e-300), 0.0)),
+    )
+    p_l = np.zeros(deg + 1, dtype=np.float64)
+    for ell in range(deg + 1):
+        s0, s1 = int(_DEG_OFFS[ell]), int(_DEG_NB[ell])
+        p_l[ell] = fit.w_k * float(
+            np.linalg.norm(fit.phi_interp_weighted[:, s0:s1] @ d_full[s0:s1])
+        )
+    weighted_p = t_factor * p_l
+    dropped = np.cumsum(weighted_p[::-1])[::-1] - weighted_p
+    h2 = fit.piece.leaf_h * fit.piece.leaf_h
+
+    best_n = min_degree
+    best_cost = math.inf
+    for n in range(deg, min_degree - 1, -1):
+        if n >= 8 and fit.s_prime_by_deg[n] > max_sprime:
+            continue
+        cost = (
+            float(dropped[n])
+            + sig * float(fit.s_n_by_deg[n])
+            + 1.5e-6 * h2 * sw * float(fit.g_n_outside_by_deg[n])
+        )
+        if cost < best_cost:
+            best_cost = cost
+            best_n = n
+    return best_n, best_cost, float(dropped[best_n])

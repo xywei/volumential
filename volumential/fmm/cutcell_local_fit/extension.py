@@ -1,0 +1,1018 @@
+# SPDX-License-Identifier: MIT
+"""Tiny-leaf lender rule and uniform-grid curved-cell local extension.
+
+Evaluates geometry-only reach numbers for tiny cut leaves, chooses the
+neighbor lender and truncation degree at the borrowing leaf, and performs
+uniform-grid curved-cell local polynomial source extension with diagnostic
+monitoring.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+from scipy import linalg as sla
+from scipy.ndimage import label as ndimage_label
+
+from volumential.fmm.cutcell_local_fit.basis import (
+    _DEG_OFFS,
+    _LENDER_SEARCH_LIMIT,
+    _MAX_NOISE_GAIN,
+    _NEIGHBOR_OFFSETS_26,
+    _SUB_NODES_64_IDX,
+    _estimate_inner_leaf_eta,
+    _eval_interpolated_basis_on_leaf,
+    _eval_poly_on_leaf_nodes,
+    _interp_leaf_nodes_to_points,
+    _rho_bernstein,
+    eval_legendre_product_basis,
+)
+from volumential.fmm.cutcell_local_fit.benchmarks import add_nodal_noise
+from volumential.fmm.cutcell_local_fit.local_fit import (
+    CutCellFitRecord,
+    CutPieceGeometry,
+    _fit_single_cut_leaf,
+    compute_cut_piece,
+    select_ordinary_leaf_degree,
+)
+from volumential.fmm.cutcell_local_fit.panels import FaceJumpIndex
+from volumential.fmm.cutcell_local_fit.surface import ParametricSurface3D
+from volumential.mesh._uniform_boxes import (
+    BOX_NODES as _BOX_NODES,
+    NODES_PER_BOX as _NODES_PER_BOX,
+    UNIT_NODES as _UNIT_NODES,
+    Q as _Q,
+    tensor_points as _tensor_points,
+)
+
+
+@dataclass(frozen=True)
+class LenderReachData:
+    """Geometry-only reach numbers ``r_l(K, j)`` and ``R_n(K, j)`` for tiny leaf
+    ``K``.
+    """
+
+    leaf_index: int
+    candidate_lenders: (
+        np.ndarray
+    )  # (n_cand,) cut-leaf indices, own fit first if available
+    candidate_degrees: np.ndarray  # (n_cand,) N_j
+    r_l: np.ndarray  # (n_cand, 13) reach per degree
+    r_cum: np.ndarray  # (n_cand, 13) cumulative noise reach R_n
+
+
+def _compute_lender_reach(
+    leaf_idx: int,
+    leaf_lower: np.ndarray,
+    leaf_h: float,
+    piece: CutPieceGeometry,
+    outside_points: np.ndarray,
+    outside_depths: np.ndarray,
+    candidate_lenders: Sequence[int],
+    fits: Sequence[CutCellFitRecord | None],
+    *,
+    n_inside_points: int = 16,
+) -> LenderReachData:
+    """Precompute geometry-only reach arrays ``r_l(K, j)`` and ``R_n(K, j)`` (Section
+    4).
+    """
+    cands = [int(j) for j in candidate_lenders if fits[int(j)] is not None]
+    n_cand = len(cands)
+    r_l = np.zeros((n_cand, 13), dtype=np.float64)
+    r_cum = np.zeros((n_cand, 13), dtype=np.float64)
+    c_degs = np.array(
+        [f.degree for f in (fits[j] for j in cands) if f is not None],
+        dtype=np.int64,
+    )
+
+    if len(piece.points) > 0:
+        in_idx = np.unique(
+            np.linspace(0, len(piece.points) - 1, n_inside_points).astype(np.int64)
+        )
+        y_in = piece.points[in_idx]
+    else:
+        y_in = np.zeros((0, 3), dtype=np.float64)
+    y_out = np.asarray(outside_points, dtype=np.float64).reshape(-1, 3)
+    d_out = np.asarray(outside_depths, dtype=np.float64).reshape(-1)
+
+    h2 = float(leaf_h) * float(leaf_h)
+    w_in = np.full(len(y_in), h2, dtype=np.float64)
+    w_out = h2 * (_rho_bernstein(np.abs(d_out) / float(leaf_h)) ** -16.0)
+    weights = np.concatenate([w_in, w_out], axis=0)
+    if len(weights) == 0 or n_cand == 0:
+        return LenderReachData(
+            leaf_index=leaf_idx,
+            candidate_lenders=np.asarray(cands, dtype=np.int64),
+            candidate_degrees=c_degs,
+            r_l=r_l,
+            r_cum=r_cum,
+        )
+
+    for c_idx, j in enumerate(cands):
+        f_j = fits[j]
+        assert f_j is not None
+        deg_j = f_j.degree
+        blocks: list[np.ndarray] = []
+        if len(y_in) > 0:
+            # Inside points MUST be read through K's 8^3 nodal interpolant
+            e_in = _eval_interpolated_basis_on_leaf(
+                y_in, leaf_lower, leaf_h, f_j.box_lower, f_j.box_upper, deg_j
+            )
+            blocks.append(
+                sla.solve_triangular(
+                    f_j.r_tri.T, e_in.T, lower=True, check_finite=False
+                ).T
+            )
+        if len(y_out) > 0:
+            # Outside points read Phi directly
+            e_out = eval_legendre_product_basis(
+                y_out, f_j.box_lower, f_j.box_upper, deg_j
+            )
+            blocks.append(
+                sla.solve_triangular(
+                    f_j.r_tri.T, e_out.T, lower=True, check_finite=False
+                ).T
+            )
+        phi_all = np.concatenate(blocks, axis=0)
+        offs = _DEG_OFFS[: deg_j + 1]
+        r2 = np.add.reduceat(phi_all * phi_all, offs, axis=1)
+        rl_pts = np.sqrt(r2)
+        rn_pts = np.sqrt(np.cumsum(r2, axis=1))
+        r_l[c_idx, : deg_j + 1] = np.max(weights[:, None] * rl_pts, axis=0)
+        r_cum[c_idx, : deg_j + 1] = np.max(weights[:, None] * rn_pts, axis=0)
+
+    return LenderReachData(
+        leaf_index=leaf_idx,
+        candidate_lenders=np.asarray(cands, dtype=np.int64),
+        candidate_degrees=c_degs,
+        r_l=r_l,
+        r_cum=r_cum,
+    )
+
+
+def select_lender_and_degree(
+    reach: LenderReachData,
+    a_by_leaf: Sequence[np.ndarray | None],
+    sig_by_leaf: np.ndarray,
+    sw_by_leaf: np.ndarray,
+    *,
+    min_degree: int = 3,
+    tie_rel_tol: float = 1.0e-6,
+) -> tuple[int, int, float]:
+    """Choose ``(lender_leaf, degree, cost)`` for a tiny leaf AT the borrowing leaf.
+
+    Implements Section 4 Steps 4--5:
+
+    .. math::
+
+       c(K, j, n) = \\sum_{\\ell = n+1}^{N_j} t_\\ell r_\\ell(K, j)
+                    + \\sigma_j R_n(K, j) + U_j,
+
+    with :math:`t_\\ell = \\sqrt{a_\\ell - \\sigma_j^2}` for
+    :math:`a_\\ell > 4\\sigma_j^2` else :math:`0`, and
+    :math:`U_j = \\sqrt{\\max(\\sigma_j^2 - \\sigma_{w,j}^2, 0)}\\,
+    r_{N_j}\\max(1, r_{N_j} / r_{N_j - 1})`.
+
+    Crucially, the truncation degree :math:`n` is optimized *at the borrowing
+    leaf* :math:`K` rather than taking the lender's own degree. Ties within
+    relative ``1e-6`` prefer the leaf's own fit first, then candidate order,
+    then the larger degree.
+    """
+    best_cost = math.inf
+    best_lender = reach.leaf_index
+    best_deg = min_degree
+
+    for c_idx, j_raw in enumerate(reach.candidate_lenders):
+        j = int(j_raw)
+        a_j = a_by_leaf[j]
+        if a_j is None:
+            continue
+        deg_j = int(reach.candidate_degrees[c_idx])
+        sig_j = float(sig_by_leaf[j])
+        sw_j = float(sw_by_leaf[j])
+        sig2 = sig_j * sig_j
+
+        t_amp = np.where(
+            a_j[: deg_j + 1] > 4.0 * sig2,
+            np.sqrt(np.maximum(a_j[: deg_j + 1] - sig2, 0.0)),
+            0.0,
+        )
+        rl_j = reach.r_l[c_idx, : deg_j + 1]
+        rn_j = reach.r_cum[c_idx, : deg_j + 1]
+        r_prev = float(rl_j[deg_j - 1]) if deg_j >= 1 else 0.0
+        ratio = float(rl_j[deg_j]) / r_prev if r_prev > 0.0 else 1.0
+        u_tail = (
+            math.sqrt(max(sig2 - sw_j * sw_j, 0.0))
+            * float(rl_j[deg_j])
+            * max(1.0, ratio)
+        )
+        terms = t_amp * rl_j
+        dropped = np.cumsum(terms[::-1])[::-1] - terms
+
+        for n in range(deg_j, min_degree - 1, -1):
+            cost = float(dropped[n]) + sig_j * float(rn_j[n]) + u_tail
+            if cost < best_cost * (1.0 - tie_rel_tol):
+                best_cost = cost
+                best_lender = j
+                best_deg = n
+
+    return best_lender, best_deg, best_cost
+
+
+@dataclass(frozen=True)
+class ExtensionDiagnostics:
+    """Section 8.2 diagnostic flags and measured quantities for an extension."""
+
+    leaf_eta_flag: bool
+    borrow_flag: bool
+    leaf_geo_flag: bool
+    sprime_flag: bool
+    noisy_flag: bool
+    unresolved_flag: bool
+    max_leaf_eta: float
+    max_borrow_metric: float
+    max_near_face_jump_h2: float
+    max_sprime_used: float
+    n_tiny_leaves: int
+    n_borrowed_leaves: int
+
+    @property
+    def any_flagged(self) -> bool:
+        """Whether any diagnostic flag was raised."""
+        return (
+            self.leaf_eta_flag
+            or self.borrow_flag
+            or self.leaf_geo_flag
+            or self.sprime_flag
+            or self.noisy_flag
+            or self.unresolved_flag
+        )
+
+
+@dataclass(frozen=True)
+class LocalExtensionResult:
+    """Output of :meth:`LocalCutCellExtension.extend`."""
+
+    #: Nodal density on all filled leaves (inner, cut, outside layer), shape
+    #: ``(n_filled, 512)``.
+    density_filled: np.ndarray
+    #: Lower corners of all filled leaves, shape ``(n_filled, 3)``.
+    leaf_lower: np.ndarray
+    #: Side length of every filled leaf, shape ``(n_filled,)``.
+    leaf_h: np.ndarray
+    #: Integer grid coordinates ``(ix, iy, iz)`` of all filled leaves, shape
+    #: ``(n_filled, 3)``.
+    leaf_grid_ijk: np.ndarray
+    #: Flattened 3D coordinates of all filled-leaf Gauss nodes, shape ``(n_filled *
+    #: 512, 3)``.
+    nodes_filled: np.ndarray
+    #: Chosen lender cut-leaf index per cut leaf, shape ``(n_cut,)``.
+    chosen_lender: np.ndarray
+    #: Chosen truncation degree per cut leaf, shape ``(n_cut,)``.
+    chosen_degree: np.ndarray
+    #: Absolute leaf error estimate ``eta + dropped`` per cut leaf, shape
+    #: ``(n_cut,)``.
+    leaf_eta_total: np.ndarray
+    #: Global absolute source error estimate ``eta_abs`` across all leaves.
+    eta_abs: float
+    #: Diagnostic flags and summary statistics (Section 8.2).
+    diagnostics: ExtensionDiagnostics
+
+
+class LocalCutCellExtension:
+    """Uniform-grid curved-cell local polynomial extension with tiny-leaf lender
+    rule.
+
+    Performs the geometry-only setup once per smooth body and uniform grid
+    resolution ``N`` on ``[-1, 1]^3`` (leaf side ``h = 2 / N``), and then
+    extends arbitrary clean or noisy sources ``f`` rapidly via :meth:`extend`.
+    """
+
+    def __init__(
+        self,
+        surface: ParametricSurface3D,
+        n_per_axis: int = 16,
+        *,
+        outside_layer_width: float = 1.75,
+        lender_search_limit: float = _LENDER_SEARCH_LIMIT,
+        margin: int = 2,
+        piece_gauss_order: int = 6,
+        enforce_sprime_on_select: bool = False,
+        workers: int = 1,
+    ) -> None:
+        self.surface = surface
+        self.n_per_axis = int(n_per_axis)
+        self.h = 2.0 / float(self.n_per_axis)
+        self.origin = np.array([-1.0, -1.0, -1.0], dtype=np.float64)
+        self.margin = int(margin)
+        self.outside_layer_width = float(outside_layer_width)
+        self.lender_search_limit = float(lender_search_limit)
+        self.sample_spacing = 0.15 * self.h
+        self.surface.ensure_samples(self.sample_spacing)
+
+        # 1. Classify leaves on [-1 - margin*h, 1 + margin*h]^3
+        grid_n = self.n_per_axis + 2 * self.margin
+        self._grid_n = grid_n
+        coords = np.arange(
+            -self.margin, self.n_per_axis + self.margin, dtype=np.int64
+        )
+        gi, gj, gk = np.meshgrid(coords, coords, coords, indexing="ij")
+        all_ijk = np.stack([gi.ravel(), gj.ravel(), gk.ravel()], axis=1)
+        all_lo = self.origin[None, :] + self.h * all_ijk
+
+        if self.surface.kind == "star":
+            center_depth = self.surface.eval_inside_indicator(
+                all_lo + 0.5 * self.h, sample_spacing=self.sample_spacing
+            )
+            # Conservative radius bound using linear_map singular values
+            sv_min = float(sla.svdvals(self.surface.linear_map)[-1])
+            reach_r = (0.5 * math.sqrt(3.0) / max(sv_min, 0.1) + 0.25) * self.h
+            cls = np.where(center_depth > 0.0, 2, 0).astype(np.int8)
+            near = np.flatnonzero(np.abs(center_depth) < reach_r)
+        else:
+            center_depth = self.surface.find_foot_points(
+                all_lo + 0.5 * self.h, sample_spacing=self.sample_spacing
+            ).depth
+            cls = np.where(center_depth > 0.0, 2, 0).astype(np.int8)
+            reach_r = (0.5 * math.sqrt(3.0) + 1.0e-9) * self.h
+            near = np.flatnonzero(np.abs(center_depth) < reach_r)
+
+        assert self.surface._sample_points is not None
+        s_ijk = np.floor(
+            (self.surface._sample_points - self.origin[None, :]) / self.h
+        ).astype(np.int64)
+        has_wall = np.zeros(len(all_ijk), dtype=bool)
+        has_wall[self._key(s_ijk)] = True
+        near = np.union1d(near, np.flatnonzero(has_wall))
+
+        lat_9 = _tensor_points(np.linspace(0.0, 1.0, 9))
+        inside_mask = np.repeat((cls == 2)[:, None], _NODES_PER_BOX, axis=1)
+        node_depths = np.full(
+            (len(all_ijk), _NODES_PER_BOX), np.nan, dtype=np.float64
+        )
+        self.body_scale = max(float(np.max(center_depth)), 0.5 * self.h)
+
+        for start in range(0, len(near), 256):
+            batch = near[start : start + 256]
+            x_nod = (
+                all_lo[batch][:, None, :] + self.h * _BOX_NODES[None, :, :]
+            ).reshape(-1, 3)
+            d_nod = self.surface.eval_inside_indicator(
+                x_nod, sample_spacing=self.sample_spacing
+            ).reshape(len(batch), _NODES_PER_BOX)
+            x_lat = (all_lo[batch][:, None, :] + self.h * lat_9[None, :, :]).reshape(
+                -1, 3
+            )
+            d_lat = self.surface.eval_inside_indicator(
+                x_lat, sample_spacing=self.sample_spacing
+            ).reshape(len(batch), len(lat_9))
+            inside_mask[batch] = d_nod >= 0.0
+            node_depths[batch] = d_nod
+            self.body_scale = max(self.body_scale, float(np.max(d_nod)))
+            mn = np.minimum(d_nod.min(axis=1), d_lat.min(axis=1))
+            mx = np.maximum(d_nod.max(axis=1), d_lat.max(axis=1))
+            cls[batch] = np.where(
+                has_wall[batch] | ((mn < 0.0) & (mx > 0.0)),
+                1,
+                np.where(mx > 0.0, 2, 0),
+            )
+
+        self.inner_grid_ids = np.flatnonzero(cls == 2)
+        self.cut_grid_ids = np.flatnonzero(cls == 1)
+        self.n_inner = len(self.inner_grid_ids)
+        self.n_cut = len(self.cut_grid_ids)
+
+        # Build lookup from grid key to active row index (inner: 0..n_inner-1, cut:
+        # n_inner..n_inner+n_cut-1)
+        self._grid_to_active = np.full(len(all_ijk), -1, dtype=np.int64)
+        self._grid_to_active[self.inner_grid_ids] = np.arange(
+            self.n_inner, dtype=np.int64
+        )
+        self._grid_to_active[self.cut_grid_ids] = self.n_inner + np.arange(
+            self.n_cut, dtype=np.int64
+        )
+
+        self._active_ijk = np.concatenate(
+            [all_ijk[self.inner_grid_ids], all_ijk[self.cut_grid_ids]], axis=0
+        )
+        self._active_lo = np.concatenate(
+            [all_lo[self.inner_grid_ids], all_lo[self.cut_grid_ids]], axis=0
+        )
+        self.active_inside = np.concatenate(
+            [inside_mask[self.inner_grid_ids], inside_mask[self.cut_grid_ids]],
+            axis=0,
+        )
+        self._cut_node_depths = node_depths[self.cut_grid_ids]
+
+        # 2. Compute cut pieces and fit candidate boxes
+        def _build_one_cut(
+            k: int,
+        ) -> tuple[CutPieceGeometry, CutCellFitRecord | None]:
+            lo_k = self._active_lo[self.n_inner + k]
+            piece = compute_cut_piece(
+                self.surface,
+                lo_k,
+                self.h,
+                n_gauss=piece_gauss_order,
+                sample_spacing=self.sample_spacing,
+            )
+            out_mask = ~self.active_inside[self.n_inner + k]
+            out_nodes = lo_k[None, :] + self.h * _BOX_NODES[out_mask]
+
+            def _query_nodes(
+                b_lo: np.ndarray,
+                b_hi: np.ndarray,
+            ) -> tuple[np.ndarray, np.ndarray]:
+                return self._connected_inside_nodes(k, piece, b_lo, b_hi)
+
+            fit_k = _fit_single_cut_leaf(
+                k,
+                piece,
+                _query_nodes,
+                out_nodes,
+                self.body_scale,
+                enforce_sprime_on_select=enforce_sprime_on_select,
+            )
+            return piece, fit_k
+
+        if int(workers) > 1 and self.n_cut > 4:
+            with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+                built = list(pool.map(_build_one_cut, range(self.n_cut)))
+        else:
+            built = [_build_one_cut(k) for k in range(self.n_cut)]
+
+        self.pieces: list[CutPieceGeometry] = [item[0] for item in built]
+        self.fits: list[CutCellFitRecord | None] = [item[1] for item in built]
+        self.shares = np.array([p.share for p in self.pieces], dtype=np.float64)
+        self.volumes = np.array([p.volume for p in self.pieces], dtype=np.float64)
+
+        # 3. Build outside layer (Section 5)
+        self.outside_grid_ids, self.outside_donors = self._build_outside_layer(
+            all_ijk, all_lo, cls, center_depth
+        )
+        self.n_outside = len(self.outside_grid_ids)
+        self.n_filled = self.n_inner + self.n_cut + self.n_outside
+
+        self.filled_ijk = np.concatenate(
+            [self._active_ijk, all_ijk[self.outside_grid_ids]], axis=0
+        )
+        self.filled_lo = np.concatenate(
+            [self._active_lo, all_lo[self.outside_grid_ids]], axis=0
+        )
+        self.filled_h = np.full(self.n_filled, self.h, dtype=np.float64)
+        # Donor cut-leaf index for every cut and outside-layer leaf
+        self.layer_donor_cut = np.concatenate(
+            [np.arange(self.n_cut, dtype=np.int64), self.outside_donors], axis=0
+        )
+
+        # 4. Precompute 26-neighbor cut-leaf lists & geometry-only lender reach for
+        # tiny leaves
+        self.tiny_indices = np.flatnonzero(
+            (self.shares < self.lender_search_limit)
+            | np.array([f is None for f in self.fits], dtype=bool)
+        )
+        self.neighbor_cuts: list[np.ndarray] = self._build_cut_neighbors()
+        self.reach_by_tiny: dict[int, LenderReachData] = (
+            self._precompute_tiny_reach()
+        )
+
+    def _key(self, ijk: np.ndarray) -> np.ndarray:
+        """Convert integer cell coordinates ``(..., 3)`` to flat grid index."""
+        j = np.asarray(ijk, dtype=np.int64) + self.margin
+        n = self._grid_n
+        return (j[..., 0] * n + j[..., 1]) * n + j[..., 2]
+
+    def _connected_inside_nodes(
+        self,
+        cut_idx: int,
+        piece: CutPieceGeometry,
+        box_lo: np.ndarray,
+        box_hi: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Collect inside Gauss nodes in ``[box_lo, box_hi]`` linked to *piece*."""
+        x_axes: list[np.ndarray] = []
+        cell_axes: list[np.ndarray] = []
+        loc_axes: list[np.ndarray] = []
+        for a in range(3):
+            c_min = max(
+                math.floor((box_lo[a] - self.origin[a]) / self.h) - 1, -self.margin
+            )
+            c_max = min(
+                math.floor((box_hi[a] - self.origin[a]) / self.h) + 1,
+                self.n_per_axis + self.margin - 1,
+            )
+            if c_max < c_min:
+                return np.zeros(0, dtype=np.int64), np.zeros(
+                    (0, 3), dtype=np.float64
+                )
+            c_arr = np.arange(c_min, c_max + 1, dtype=np.int64)
+            z = self.origin[a] + self.h * (c_arr[:, None] + _UNIT_NODES[None, :])
+            keep = (z >= box_lo[a]) & (z <= box_hi[a])
+            if not keep.any():
+                return np.zeros(0, dtype=np.int64), np.zeros(
+                    (0, 3), dtype=np.float64
+                )
+            x_axes.append(z[keep])
+            cell_axes.append(np.repeat(c_arr, _Q).reshape(-1, _Q)[keep])
+            loc_axes.append(
+                np.tile(np.arange(_Q, dtype=np.int64), (len(c_arr), 1))[keep]
+            )
+
+        ci, cj, ck = np.meshgrid(
+            cell_axes[0], cell_axes[1], cell_axes[2], indexing="ij"
+        )
+        li, lj, lk = np.meshgrid(
+            loc_axes[0], loc_axes[1], loc_axes[2], indexing="ij"
+        )
+        g_keys = (
+            (ci + self.margin) * self._grid_n + (cj + self.margin)
+        ) * self._grid_n + (ck + self.margin)
+        act_rows = self._grid_to_active[g_keys]
+        loc_idx = (li * _Q + lj) * _Q + lk
+        used = act_rows >= 0
+        flat_num = np.where(used, act_rows * _NODES_PER_BOX + loc_idx, -1)
+        used[used] = self.active_inside.reshape(-1)[flat_num[used]]
+        if not used.any():
+            return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
+
+        lbl_res = ndimage_label(used, np.ones((3, 3, 3), dtype=np.int8))
+        assert isinstance(lbl_res, tuple)
+        parts = np.asarray(lbl_res[0], dtype=np.int64)
+        n_parts = int(lbl_res[1])
+        if n_parts > 1:
+            own_row = self.n_inner + cut_idx
+            own_counts = np.bincount(
+                parts[used & (act_rows == own_row)], minlength=n_parts + 1
+            )[1:]
+            if own_counts.any():
+                keep_part = 1 + int(np.argmax(own_counts))
+            else:
+                gx, gy, gz = np.meshgrid(
+                    x_axes[0], x_axes[1], x_axes[2], indexing="ij"
+                )
+                d2 = (
+                    (gx - piece.centroid[0]) ** 2
+                    + (gy - piece.centroid[1]) ** 2
+                    + (gz - piece.centroid[2]) ** 2
+                )
+                d2_masked = np.where(used, d2, math.inf)
+                keep_part = int(parts.ravel()[int(np.argmin(d2_masked))])
+            used &= parts == keep_part
+
+        ii, jj, kk = np.nonzero(used)
+        coords = np.stack([x_axes[0][ii], x_axes[1][jj], x_axes[2][kk]], axis=1)
+        indices = flat_num[ii, jj, kk].astype(np.int64)
+        return indices, coords
+
+    def _build_outside_layer(
+        self,
+        all_ijk: np.ndarray,
+        all_lo: np.ndarray,
+        cls: np.ndarray,
+        center_depth: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Select outside-layer leaves and assign each to a donor cut leaf (Section
+        5).
+        """
+        assert self.surface._sample_points is not None
+        assert self.surface._sample_tree is not None
+
+        h = self.h
+        delta = self.outside_layer_width
+        out_cand = np.flatnonzero(
+            (cls == 0)
+            & (
+                np.abs(center_depth)
+                < (0.5 * math.sqrt(3.0) + delta + 1.0) * h + self.sample_spacing
+            )
+        )
+        grid_to_cut = np.full(len(all_ijk), -1, dtype=np.int64)
+        grid_to_cut[self.cut_grid_ids] = np.arange(self.n_cut, dtype=np.int64)
+
+        selected_grid: list[int] = []
+        selected_donor: list[int] = []
+
+        # Map each outside candidate to 26-neighbors
+        max_c = self.n_per_axis + self.margin - 1
+        min_c = -self.margin
+
+        for g_id in out_cand:
+            lo_g = all_lo[g_id]
+            ctr_g = lo_g + 0.5 * h
+            ijk_g = all_ijk[g_id]
+
+            # Distance to nearest boundary sample
+            near_s = self.surface._sample_tree.query_ball_point(
+                ctr_g, (0.5 * math.sqrt(3.0) + delta) * h + self.sample_spacing
+            )
+            donor = -1
+            within_delta = False
+            if near_s:
+                pts_s = self.surface._sample_points[near_s]
+                gap = np.maximum(np.maximum(lo_g - pts_s, pts_s - (lo_g + h)), 0.0)
+                dist = np.linalg.norm(gap, axis=1)
+                k_min = int(np.argmin(dist))
+                if float(dist[k_min]) < delta * h:
+                    within_delta = True
+                    s_pt = pts_s[k_min]
+                    c_ijk = np.floor((s_pt - self.origin) / h).astype(np.int64)
+                    if np.all(c_ijk >= min_c) and np.all(c_ijk <= max_c):
+                        c_key = int(self._key(c_ijk))
+                        donor = int(grid_to_cut[c_key])
+
+            # Check whether it touches an inner or cut leaf
+            nbr_ijk = ijk_g[None, :] + _NEIGHBOR_OFFSETS_26
+            valid = np.all((nbr_ijk >= min_c) & (nbr_ijk <= max_c), axis=1)
+            nbr_keys = self._key(nbr_ijk[valid])
+            touches_active = bool(np.any(cls[nbr_keys] > 0))
+
+            if not (within_delta or touches_active):
+                continue
+
+            if donor < 0:
+                nbr_cuts = grid_to_cut[nbr_keys]
+                nbr_cuts = nbr_cuts[nbr_cuts >= 0]
+                if len(nbr_cuts) > 0:
+                    # Largest-volume touching cut leaf, lowest index on ties
+                    vols = self.volumes[nbr_cuts]
+                    best_local = int(np.argmax(vols))
+                    donor = int(nbr_cuts[best_local])
+                elif near_s:
+                    # Fallback to nearest cut leaf by centre
+                    cut_ctrs = self._active_lo[self.n_inner :] + 0.5 * h
+                    donor = int(
+                        np.argmin(np.sum((cut_ctrs - ctr_g[None, :]) ** 2, axis=1))
+                    )
+                else:
+                    continue
+
+            selected_grid.append(int(g_id))
+            selected_donor.append(donor)
+
+        return (
+            np.asarray(selected_grid, dtype=np.int64),
+            np.asarray(selected_donor, dtype=np.int64),
+        )
+
+    def _build_cut_neighbors(self) -> list[np.ndarray]:
+        """Return sorted 26-neighbor cut-leaf indices for every cut leaf."""
+        grid_to_cut = np.full(self._grid_n**3, -1, dtype=np.int64)
+        grid_to_cut[self.cut_grid_ids] = np.arange(self.n_cut, dtype=np.int64)
+        min_c = -self.margin
+        max_c = self.n_per_axis + self.margin - 1
+        cut_ijk = self._active_ijk[self.n_inner :]
+        out: list[np.ndarray] = []
+        for k in range(self.n_cut):
+            nbr = cut_ijk[k][None, :] + _NEIGHBOR_OFFSETS_26
+            ok = np.all((nbr >= min_c) & (nbr <= max_c), axis=1)
+            c_ids = grid_to_cut[self._key(nbr[ok])]
+            c_ids = np.sort(c_ids[c_ids >= 0])
+            out.append(c_ids)
+        return out
+
+    def _precompute_tiny_reach(self) -> dict[int, LenderReachData]:
+        """Precompute reach arrays for every tiny leaf (``share < L_s``)."""
+        reach_map: dict[int, LenderReachData] = {}
+        if len(self.tiny_indices) == 0:
+            return reach_map
+
+        # Collect outside sub-nodes (0, 2, 5, 7)^3 for each tiny leaf and its outside
+        # children
+        sub_box_nodes = _BOX_NODES[_SUB_NODES_64_IDX]
+        for k_raw in self.tiny_indices:
+            k = int(k_raw)
+            child_rows = np.flatnonzero(
+                self.layer_donor_cut == k
+            )  # indices into [cut, outside]
+            if len(child_rows) > 0:
+                los = self.filled_lo[self.n_inner + child_rows]
+                z_out = (
+                    los[:, None, :] + self.h * sub_box_nodes[None, :, :]
+                ).reshape(-1, 3)
+                d_out = self.surface.find_foot_points(
+                    z_out, sample_spacing=self.sample_spacing
+                ).depth
+                keep = (d_out < 0.0) & (d_out > -0.3 * self.h)
+                z_out, d_out = z_out[keep], d_out[keep]
+            else:
+                z_out = np.zeros((0, 3), dtype=np.float64)
+                d_out = np.zeros(0, dtype=np.float64)
+
+            cands: list[int] = []
+            if self.fits[k] is not None:
+                cands.append(k)
+            for nb_j in self.neighbor_cuts[k]:
+                if self.fits[int(nb_j)] is not None:
+                    cands.append(int(nb_j))
+
+            reach_map[k] = _compute_lender_reach(
+                leaf_idx=k,
+                leaf_lower=self._active_lo[self.n_inner + k],
+                leaf_h=self.h,
+                piece=self.pieces[k],
+                outside_points=z_out,
+                outside_depths=d_out,
+                candidate_lenders=cands,
+                fits=self.fits,
+            )
+        return reach_map
+
+    def sample_source_nodes(
+        self,
+        rhs_fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        noise_eps: float = 0.0,
+        noise_seed: int = 79,
+    ) -> np.ndarray:
+        """Evaluate *rhs_fn* on all interior nodes (inner then cut) with optional
+        noise.
+        """
+        n_act = self.n_inner + self.n_cut
+        f_act = np.zeros((n_act, _NODES_PER_BOX), dtype=np.float64)
+        coords_act = (
+            self._active_lo[:, None, :] + self.h * _BOX_NODES[None, :, :]
+        ).reshape(-1, 3)
+        in_flat = self.active_inside.reshape(-1)
+        f_in = np.asarray(rhs_fn(coords_act[in_flat]), dtype=np.float64).reshape(-1)
+        if noise_eps > 0.0:
+            f_in = add_nodal_noise(f_in, noise_eps, noise_seed)
+        f_act.reshape(-1)[in_flat] = f_in
+        return f_act
+
+    def extend(
+        self,
+        rhs_fn_or_values: Callable[[np.ndarray], np.ndarray] | np.ndarray,
+        *,
+        lender_mode: Literal[
+            "lender", "none", "largest_neighbor_fixed_degree"
+        ] = "lender",
+        noise_eps: float = 0.0,
+        noise_seed: int = 79,
+        exact_on_tiny: bool = False,
+        legacy_limit: float = _LENDER_SEARCH_LIMIT,
+        potential_scale_m: float = 1.0,
+    ) -> LocalExtensionResult:
+        """Extend a source to all filled leaves using the local fit and lender rule.
+
+        Parameters
+        ----------
+        rhs_fn_or_values:
+            Either a callable ``f(x)`` taking ``(m, 3)`` points or a pre-sampled
+            array of shape ``(n_inner + n_cut, 512)`` holding interior node values.
+        lender_mode:
+            - ``"lender"`` (default): Section 4 tiny-leaf lender rule with
+              degree chosen AT the borrowing leaf.
+            - ``"none"``: negative control where every tiny leaf keeps its own fit.
+            - ``"largest_neighbor_fixed_degree"``: older rule of Section 8.1
+              where a leaf with share below *legacy_limit* adopts the polynomial
+              and degree of its largest-volume neighbor cut leaf (face neighbors
+              first).
+        noise_eps:
+            Relative Gaussian noise amplitude (Section 10.3) when *rhs_fn_or_values*
+            is callable.
+        noise_seed:
+            Random seed for nodal noise (default ``79``).
+        exact_on_tiny:
+            If ``True`` (requires callable *rhs_fn_or_values*), replace density on
+            tiny leaves (``share < L_s``) and their outside children with exact
+            ``f`` values (reference benchmark).
+        legacy_limit:
+            Share threshold used only when
+            ``lender_mode="largest_neighbor_fixed_degree"``.
+        potential_scale_m:
+            Reference potential scale :math:`M` for Section 8.2 diagnostic flags.
+
+        Returns
+        -------
+        LocalExtensionResult
+            Extended nodal density on all filled leaves, chosen lenders/degrees,
+            leaf error estimates, and diagnostics.
+        """
+        if callable(rhs_fn_or_values):
+            rhs_callable: Callable[[np.ndarray], np.ndarray] | None = (
+                rhs_fn_or_values
+            )
+            f_act = self.sample_source_nodes(
+                rhs_fn_or_values, noise_eps=noise_eps, noise_seed=noise_seed
+            )
+        else:
+            rhs_callable = None
+            f_act = np.asarray(rhs_fn_or_values, dtype=np.float64).reshape(
+                self.n_inner + self.n_cut, _NODES_PER_BOX
+            )
+        f_flat = f_act.reshape(-1)
+
+        # 1. Solve least-squares fit on every cut leaf that has an admissible box
+        c_full_list: list[np.ndarray | None] = [None] * self.n_cut
+        d_full_list: list[np.ndarray | None] = [None] * self.n_cut
+        a_list: list[np.ndarray | None] = [None] * self.n_cut
+        sig_arr = np.zeros(self.n_cut, dtype=np.float64)
+        sw_arr = np.zeros(self.n_cut, dtype=np.float64)
+        rms_arr = np.zeros(self.n_cut, dtype=np.float64)
+        own_deg = np.full(self.n_cut, 3, dtype=np.int64)
+        own_eta = np.zeros(self.n_cut, dtype=np.float64)
+        own_dropped = np.zeros(self.n_cut, dtype=np.float64)
+
+        for k in range(self.n_cut):
+            fk = self.fits[k]
+            if fk is None:
+                continue
+            c_k, d_k, sig_k, sw_k, a_k, rms_k = fk.solve_source(f_flat)
+            c_full_list[k] = c_k
+            d_full_list[k] = d_k
+            a_list[k] = a_k
+            sig_arr[k] = sig_k
+            sw_arr[k] = sw_k
+            rms_arr[k] = rms_k
+            deg_k, _, drop_k = select_ordinary_leaf_degree(fk, d_k, a_k, sig_k, sw_k)
+            own_deg[k] = deg_k
+            own_eta[k] = fk.compute_eta(c_k, d_k, rms_k)
+            own_dropped[k] = drop_k
+
+        # 2. Choose (lender, degree) for every cut leaf
+        chosen_lender = np.arange(self.n_cut, dtype=np.int64)
+        chosen_degree = own_deg.copy()
+
+        if lender_mode == "lender":
+            for k_raw in self.tiny_indices:
+                k = int(k_raw)
+                reach = self.reach_by_tiny[k]
+                if len(reach.candidate_lenders) > 0:
+                    j_sel, n_sel, _ = select_lender_and_degree(
+                        reach, a_list, sig_arr, sw_arr
+                    )
+                    chosen_lender[k] = j_sel
+                    chosen_degree[k] = n_sel
+        elif lender_mode == "largest_neighbor_fixed_degree":
+            cut_ijk = self._active_ijk[self.n_inner :]
+            for k in range(self.n_cut):
+                if self.shares[k] < legacy_limit or self.fits[k] is None:
+                    nbrs = [
+                        int(j)
+                        for j in self.neighbor_cuts[k]
+                        if self.fits[int(j)] is not None
+                    ]
+                    if not nbrs:
+                        continue
+                    face_nbrs = [
+                        j
+                        for j in nbrs
+                        if int(np.sum(np.abs(cut_ijk[j] - cut_ijk[k]))) == 1
+                    ]
+                    pool = face_nbrs if face_nbrs else nbrs
+                    best_j = max(pool, key=lambda j: (self.volumes[j], -j))
+                    chosen_lender[k] = best_j
+                    chosen_degree[k] = own_deg[best_j]
+        elif lender_mode != "none":
+            raise ValueError(f"unsupported lender_mode {lender_mode!r}")
+
+        # 3. Evaluate polynomial density on cut leaves and outside-layer leaves
+        density = np.zeros((self.n_filled, _NODES_PER_BOX), dtype=np.float64)
+        density[: self.n_inner] = f_act[: self.n_inner]
+
+        trunc_coeffs: list[np.ndarray | None] = [None] * self.n_cut
+        for k in range(self.n_cut):
+            j = int(chosen_lender[k])
+            fj = self.fits[j]
+            dj = d_full_list[j]
+            if fj is None or dj is None:
+                continue
+            trunc_coeffs[k] = fj.truncated_coefficients(dj, int(chosen_degree[k]))
+
+        for row_off, donor_k in enumerate(self.layer_donor_cut):
+            k = int(donor_k)
+            j = int(chosen_lender[k])
+            fj = self.fits[j]
+            ck = trunc_coeffs[k]
+            if fj is None or ck is None:
+                continue
+            lo_leaf = self.filled_lo[self.n_inner + row_off]
+            density[self.n_inner + row_off] = _eval_poly_on_leaf_nodes(
+                ck, fj.degree, fj.box_lower, fj.box_upper, lo_leaf, self.h
+            )
+
+        if exact_on_tiny:
+            if rhs_callable is None:
+                raise ValueError("exact_on_tiny=True requires a callable rhs_fn")
+            tiny_mask = self.shares < self.lender_search_limit
+            for row_off, donor_k in enumerate(self.layer_donor_cut):
+                if tiny_mask[int(donor_k)]:
+                    lo_leaf = self.filled_lo[self.n_inner + row_off]
+                    pts = lo_leaf[None, :] + self.h * _BOX_NODES
+                    density[self.n_inner + row_off] = np.asarray(
+                        rhs_callable(pts), dtype=np.float64
+                    ).reshape(_NODES_PER_BOX)
+
+        # 4. Compute Section 8.2 diagnostic flags and global eta_abs
+        leaf_eta_total = own_eta + own_dropped
+        # Inner leaf truncation error estimate from 8^3 Legendre tail
+        inner_eta_max = _estimate_inner_leaf_eta(density[: self.n_inner], self.h)
+        eta_abs = max(
+            float(np.max(leaf_eta_total)) if len(leaf_eta_total) else 0.0,
+            inner_eta_max,
+        )
+        m_ref = max(float(potential_scale_m), 1.0e-30)
+
+        max_borrow = 0.0
+        max_jump_h2 = 0.0
+        check_borrow = (self.shares < 1.0e-2) | (
+            chosen_lender != np.arange(self.n_cut)
+        )
+        for k in np.flatnonzero(check_borrow):
+            fk = self.fits[int(k)]
+            d_k = d_full_list[int(k)]
+            if fk is None or d_k is None:
+                continue
+            c_own = fk.truncated_coefficients(d_k, int(own_deg[int(k)]))
+            lo_k = self._active_lo[self.n_inner + int(k)]
+            f_own_nodes = _eval_poly_on_leaf_nodes(
+                c_own, fk.degree, fk.box_lower, fk.box_upper, lo_k, self.h
+            )
+            diff_nodes = density[self.n_inner + int(k)] - f_own_nodes
+            if len(fk.piece.points) > 0:
+                val_diff = _interp_leaf_nodes_to_points(
+                    diff_nodes, lo_k, self.h, fk.piece.points
+                )
+                l2_diff = fk.w_k * float(
+                    np.linalg.norm(np.sqrt(fk.piece.weights) * val_diff)
+                )
+            else:
+                l2_diff = 0.0
+            max_borrow = max(max_borrow, float(own_eta[int(k)]) + l2_diff)
+
+        # Near-boundary face jumps for borrow flag
+        face_idx = FaceJumpIndex(self.filled_ijk, self.filled_lo, self.h)
+        if len(face_idx.axis) > 0:
+            near_faces = np.flatnonzero(
+                np.abs(
+                    self.surface.find_foot_points(
+                        face_idx.centers, sample_spacing=self.sample_spacing
+                    ).depth
+                )
+                <= 0.8 * self.h
+            )
+            if len(near_faces) > 0:
+                j_vals = face_idx.jumps(density, near_faces)
+                max_jump_h2 = float(np.max(j_vals)) * (self.h * self.h)
+        borrow_metric = max_borrow + 1.0e-4 * max_jump_h2
+
+        max_sprime_used = 0.0
+        for k in range(self.n_cut):
+            j = int(chosen_lender[k])
+            fj = self.fits[j]
+            if fj is not None:
+                max_sprime_used = max(
+                    max_sprime_used, float(fj.s_prime_by_deg[int(chosen_degree[k])])
+                )
+
+        f_scale = max(float(np.max(np.abs(f_act))), 1.0e-30)
+        noisy_flag = bool(np.any(sig_arr > 1.0e-4 * f_scale))
+        unresolved_flag = False
+        for k in range(self.n_cut):
+            ak = a_list[k]
+            fk = self.fits[k]
+            if ak is not None and fk is not None and fk.degree >= 3:
+                top_e = max(float(ak[fk.degree]), float(ak[fk.degree - 1]))
+                low_e = max(float(ak[0]), float(ak[1]), 1.0e-300)
+                if top_e > 1.0e-6 * low_e and top_e > 16.0 * sig_arr[k] * sig_arr[k]:
+                    unresolved_flag = True
+                    break
+
+        diag = ExtensionDiagnostics(
+            leaf_eta_flag=bool(np.any(leaf_eta_total > 1.0e-8 * m_ref)),
+            borrow_flag=borrow_metric > 1.0e-8 * m_ref,
+            leaf_geo_flag=any(f is None or f.leaf_geo for f in self.fits),
+            sprime_flag=max_sprime_used > _MAX_NOISE_GAIN,
+            noisy_flag=noisy_flag,
+            unresolved_flag=unresolved_flag,
+            max_leaf_eta=float(np.max(leaf_eta_total))
+            if len(leaf_eta_total)
+            else 0.0,
+            max_borrow_metric=borrow_metric,
+            max_near_face_jump_h2=max_jump_h2,
+            max_sprime_used=max_sprime_used,
+            n_tiny_leaves=len(self.tiny_indices),
+            n_borrowed_leaves=int(np.sum(chosen_lender != np.arange(self.n_cut))),
+        )
+
+        nodes_filled = (
+            self.filled_lo[:, None, :] + self.h * _BOX_NODES[None, :, :]
+        ).reshape(-1, 3)
+
+        return LocalExtensionResult(
+            density_filled=density,
+            leaf_lower=self.filled_lo.copy(),
+            leaf_h=self.filled_h.copy(),
+            leaf_grid_ijk=self.filled_ijk.copy(),
+            nodes_filled=nodes_filled,
+            chosen_lender=chosen_lender,
+            chosen_degree=chosen_degree,
+            leaf_eta_total=leaf_eta_total,
+            eta_abs=eta_abs,
+            diagnostics=diag,
+        )
