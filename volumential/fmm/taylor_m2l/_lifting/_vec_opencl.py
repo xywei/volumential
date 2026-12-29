@@ -22,7 +22,7 @@ from volumential.fmm.taylor_m2l.kernels import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
     from volumential.fmm.taylor_m2l._lifting._engine import (
         VectorLiftedTaylorM2LEngine,
@@ -32,8 +32,8 @@ if TYPE_CHECKING:
 def _run_level_vec_m2l_opencl_impl(
     self: VectorLiftedTaylorM2LEngine,
     level: int,
-    mp_list: Sequence[cla.Array],
-    loc_list: Sequence[cla.Array],
+    mp_list: Sequence[pyopencl.array.Array],
+    loc_list: Sequence[pyopencl.array.Array],
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Run shared-``T2E``/``E2E`` vector lifted M2L on OpenCL for *level*."""
@@ -229,25 +229,25 @@ def _run_level_vec_m2l_opencl_impl(
             for _ in range(self.n_out)
         ]
         if is_bih:
-            w1_re: cla.Array | None = cla.empty(
+            w1_re: pyopencl.array.Array | None = cla.empty(
                 queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc
             )
-            w1_im: cla.Array | None = cla.empty(
+            w1_im: pyopencl.array.Array | None = cla.empty(
                 queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc
             )
-            v1_re_src: list[cla.Array] | None = [
+            v1_re_src: list[pyopencl.array.Array] | None = [
                 cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
                 for _ in range(self.n_src)
             ]
-            v1_im_src: list[cla.Array] | None = [
+            v1_im_src: list[pyopencl.array.Array] | None = [
                 cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
                 for _ in range(self.n_src)
             ]
-            o1_re_out: list[cla.Array] | None = [
+            o1_re_out: list[pyopencl.array.Array] | None = [
                 cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
                 for _ in range(self.n_out)
             ]
-            o1_im_out: list[cla.Array] | None = [
+            o1_im_out: list[pyopencl.array.Array] | None = [
                 cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
                 for _ in range(self.n_out)
             ]
@@ -288,7 +288,7 @@ def _run_level_vec_m2l_opencl_impl(
             (cone_neg, c_neg0_l, c_neg1_l, d_neg0_out, d_neg1_out, has_neg),
         ):
             if not is_active:
-                fills: list[cla.Array] = []
+                fills: list[pyopencl.array.Array] = []
                 for i in range(self.n_out):
                     d0_list[i].fill(0, queue=queue)
                     fills.append(d0_list[i])

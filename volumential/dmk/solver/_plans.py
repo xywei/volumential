@@ -24,7 +24,7 @@ from volumential.dmk.splitting import DMKPlanSpec
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 @runtime_checkable
@@ -68,15 +68,15 @@ class DMKKernelProtocol(Protocol):
 class _PWSlabPlan:
     """Precomputed axis-0 slab descriptor for memory-bounded directional PW pass."""
 
-    halo_proxy_slots_dev: cla.Array
-    tgt_proxy_slots_dev: cla.Array
+    halo_proxy_slots_dev: pyopencl.array.Array
+    tgt_proxy_slots_dev: pyopencl.array.Array
     inner_offset: int
     inner_count: int
-    nbr_self_0_dev: cla.Array
-    nbr_minus_dev: tuple[cla.Array, ...]
-    has_minus_dev: tuple[cla.Array, ...]
-    nbr_plus_dev: tuple[cla.Array, ...]
-    has_plus_dev: tuple[cla.Array, ...]
+    nbr_self_0_dev: pyopencl.array.Array
+    nbr_minus_dev: tuple[pyopencl.array.Array, ...]
+    has_minus_dev: tuple[pyopencl.array.Array, ...]
+    nbr_plus_dev: tuple[pyopencl.array.Array, ...]
+    has_plus_dev: tuple[pyopencl.array.Array, ...]
     halo_start: int = 0
     halo_stop: int = 0
     plane_size: int = 0
@@ -87,11 +87,11 @@ class _PWSlabPlan:
 class _PWCSRChunkPlan:
     """Precomputed target-box chunk descriptor for memory-bounded CSR PW pass."""
 
-    src_proxy_slots_dev: cla.Array
-    tgt_proxy_slots_dev: cla.Array
-    csr_starts_dev: cla.Array
-    pair_sbox_dev: cla.Array
-    pair_sids_1d_dev: tuple[cla.Array, ...]
+    src_proxy_slots_dev: pyopencl.array.Array
+    tgt_proxy_slots_dev: pyopencl.array.Array
+    csr_starts_dev: pyopencl.array.Array
+    pair_sbox_dev: pyopencl.array.Array
+    pair_sids_1d_dev: tuple[pyopencl.array.Array, ...]
 
 
 @dataclass(frozen=True)
@@ -103,28 +103,28 @@ class _LevelPWPlan:
     n_active: int
     n_pairs: int
     active_boxes_host: np.ndarray
-    active_boxes_dev: cla.Array
-    csr_starts_dev: cla.Array
-    pair_sbox_dev: cla.Array
-    pair_sids_1d_dev: tuple[cla.Array, ...]
-    shifts_1d_dev: tuple[cla.Array, ...]
-    symbol_dev: cla.Array
-    proxy2pw_mats_dev: tuple[cla.Array, ...]
-    pw2proxy_mats_dev: tuple[cla.Array, ...]
+    active_boxes_dev: pyopencl.array.Array
+    csr_starts_dev: pyopencl.array.Array
+    pair_sbox_dev: pyopencl.array.Array
+    pair_sids_1d_dev: tuple[pyopencl.array.Array, ...]
+    shifts_1d_dev: tuple[pyopencl.array.Array, ...]
+    symbol_dev: pyopencl.array.Array
+    proxy2pw_mats_dev: tuple[pyopencl.array.Array, ...]
+    pw2proxy_mats_dev: tuple[pyopencl.array.Array, ...]
     zero_val_host: np.ndarray
-    nbr_minus_dev: tuple[cla.Array, ...] | None = None
-    has_minus_dev: tuple[cla.Array, ...] | None = None
-    nbr_plus_dev: tuple[cla.Array, ...] | None = None
-    has_plus_dev: tuple[cla.Array, ...] | None = None
-    shifts_minus_dev: tuple[cla.Array, ...] | None = None
-    shifts_plus_dev: tuple[cla.Array, ...] | None = None
+    nbr_minus_dev: tuple[pyopencl.array.Array, ...] | None = None
+    has_minus_dev: tuple[pyopencl.array.Array, ...] | None = None
+    nbr_plus_dev: tuple[pyopencl.array.Array, ...] | None = None
+    has_plus_dev: tuple[pyopencl.array.Array, ...] | None = None
+    shifts_minus_dev: tuple[pyopencl.array.Array, ...] | None = None
+    shifts_plus_dev: tuple[pyopencl.array.Array, ...] | None = None
     grid_spans: tuple[int, ...] | None = None
     csr_starts_host: np.ndarray | None = None
     pair_sbox_host: np.ndarray | None = None
     pair_shift_ids_host: np.ndarray | None = None
     slabs: tuple[_PWSlabPlan, ...] | None = None
     csr_chunks: tuple[_PWCSRChunkPlan, ...] | None = None
-    sym_real_mats_dev: tuple[cla.Array, ...] | None = None
+    sym_real_mats_dev: tuple[pyopencl.array.Array, ...] | None = None
     active_slice: tuple[int, int] | None = None
 
 
@@ -133,11 +133,11 @@ class _OctantLevelMap:
     """Per-octant child/parent index arrays at a tree level."""
 
     level: int
-    slot_children_dev: tuple[cla.Array | None, ...]
-    slot_parents_dev: tuple[cla.Array | None, ...]
-    shared_parents_dev: cla.Array | None = None
+    slot_children_dev: tuple[pyopencl.array.Array | None, ...]
+    slot_parents_dev: tuple[pyopencl.array.Array | None, ...]
+    shared_parents_dev: pyopencl.array.Array | None = None
     shared_parents_slice: tuple[int, int] | None = None
-    oct_children_dev: cla.Array | None = None
+    oct_children_dev: pyopencl.array.Array | None = None
 
 
 def _normalize_kernel_eval(
@@ -764,8 +764,8 @@ def _build_list1_leaf_pairs(
 
 
 def _dedup_shared_parent_devs(
-    pa_hosts: list[np.ndarray | None], pa_devs: list[cla.Array | None]
-) -> cla.Array | None:
+    pa_hosts: list[np.ndarray | None], pa_devs: list[pyopencl.array.Array | None]
+) -> pyopencl.array.Array | None:
     """Return shared parent-slot device array if all active octants share identical
     parents.
     """

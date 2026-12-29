@@ -17,7 +17,7 @@ from volumential._runtime.device import cl, cla
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _pkg_attr(name: str, default: Any) -> Any:
@@ -138,11 +138,11 @@ def _compute_aligned_chunk_boxes(
 
 def _sub_buffer_chunk_view(
     queue: cl.CommandQueue,
-    arr: cla.Array,
+    arr: pyopencl.array.Array,
     box_start: int,
     box_count: int,
     row_shape: tuple[int, ...],
-) -> cla.Array | None:
+) -> pyopencl.array.Array | None:
     """Create a zero-copy ``offset == 0`` OpenCL sub-buffer view at 64-bit offset."""
     row_elems = int(math.prod(row_shape)) if row_shape else 1
     itemsize = int(arr.dtype.itemsize)

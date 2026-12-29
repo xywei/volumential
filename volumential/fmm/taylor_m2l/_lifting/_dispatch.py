@@ -29,6 +29,7 @@ from volumential.fmm.taylor_m2l.kernels import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
+    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
@@ -54,12 +55,12 @@ class MonomialLiftingDeviceOps:
     cone_symbols: tuple[ConeLiftingSymbol, ...]
     monopole_const_by_cone: tuple[float, ...]
     # Device arrays indexed by cone_id in 0..2d-1
-    s00_re_dev: tuple[cla.Array, ...]
-    s00_im_dev: tuple[cla.Array, ...]
-    s01_re_dev: tuple[cla.Array | None, ...]
-    s01_im_dev: tuple[cla.Array | None, ...]
-    s11_re_dev: tuple[cla.Array | None, ...]
-    s11_im_dev: tuple[cla.Array | None, ...]
+    s00_re_dev: tuple[pyopencl.array.Array, ...]
+    s00_im_dev: tuple[pyopencl.array.Array, ...]
+    s01_re_dev: tuple[pyopencl.array.Array | None, ...]
+    s01_im_dev: tuple[pyopencl.array.Array | None, ...]
+    s11_re_dev: tuple[pyopencl.array.Array | None, ...]
+    s11_im_dev: tuple[pyopencl.array.Array | None, ...]
     # Contiguous host arrays in work_dtype for Native-C dispatch
     s00_re_host: tuple[np.ndarray, ...]
     s00_im_host: tuple[np.ndarray, ...]
@@ -86,12 +87,12 @@ def upload_monomial_lifting_ops(
     n_cones = 2 * spec.dim
     cone_syms: list[ConeLiftingSymbol] = []
     mono_consts: list[float] = []
-    s00_r_d: list[cla.Array] = []
-    s00_i_d: list[cla.Array] = []
-    s01_r_d: list[cla.Array | None] = []
-    s01_i_d: list[cla.Array | None] = []
-    s11_r_d: list[cla.Array | None] = []
-    s11_i_d: list[cla.Array | None] = []
+    s00_r_d: list[pyopencl.array.Array] = []
+    s00_i_d: list[pyopencl.array.Array] = []
+    s01_r_d: list[pyopencl.array.Array | None] = []
+    s01_i_d: list[pyopencl.array.Array | None] = []
+    s11_r_d: list[pyopencl.array.Array | None] = []
+    s11_i_d: list[pyopencl.array.Array | None] = []
     s00_r_h: list[np.ndarray] = []
     s00_i_h: list[np.ndarray] = []
     s01_r_h: list[np.ndarray | None] = []
@@ -166,15 +167,15 @@ def apply_cone_lifting_opencl(
     cone_id: int,
     transform: str,
     dt: np.dtype[Any],
-    v0_re: cla.Array,
-    v0_im: cla.Array,
-    out0_re: cla.Array,
-    out0_im: cla.Array,
+    v0_re: pyopencl.array.Array,
+    v0_im: pyopencl.array.Array,
+    out0_re: pyopencl.array.Array,
+    out0_im: pyopencl.array.Array,
     *,
-    v1_re: cla.Array | None = None,
-    v1_im: cla.Array | None = None,
-    out1_re: cla.Array | None = None,
-    out1_im: cla.Array | None = None,
+    v1_re: pyopencl.array.Array | None = None,
+    v1_im: pyopencl.array.Array | None = None,
+    out1_re: pyopencl.array.Array | None = None,
+    out1_im: pyopencl.array.Array | None = None,
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Apply per-cone symbolic lifting on OpenCL between E2E and E2T."""
@@ -305,8 +306,8 @@ def apply_cone_monopole_opencl(
     lifting_ops: MonomialLiftingDeviceOps,
     plan_lv: Any,
     mdev: Any,
-    mp_lev: cla.Array,
-    loc_lev: cla.Array,
+    mp_lev: pyopencl.array.Array,
+    loc_lev: pyopencl.array.Array,
     *,
     transform: str,
     dt: np.dtype[Any],
@@ -383,12 +384,12 @@ class _VectorConeLiftingTables:
     global_scale: float
     monopole_const_by_cone: tuple[np.ndarray, ...]  # each (n_out, n_src)
     # Per-cone 0-offset 1D OpenCL symbol arrays indexed [cone_id][i][j]
-    s00_re_dev_grid: tuple[tuple[tuple[cla.Array, ...], ...], ...]
-    s00_im_dev_grid: tuple[tuple[tuple[cla.Array, ...], ...], ...]
-    s01_re_dev_grid: tuple[tuple[tuple[cla.Array, ...], ...] | None, ...]
-    s01_im_dev_grid: tuple[tuple[tuple[cla.Array, ...], ...] | None, ...]
-    s11_re_dev_grid: tuple[tuple[tuple[cla.Array, ...], ...] | None, ...]
-    s11_im_dev_grid: tuple[tuple[tuple[cla.Array, ...], ...] | None, ...]
+    s00_re_dev_grid: tuple[tuple[tuple[pyopencl.array.Array, ...], ...], ...]
+    s00_im_dev_grid: tuple[tuple[tuple[pyopencl.array.Array, ...], ...], ...]
+    s01_re_dev_grid: tuple[tuple[tuple[pyopencl.array.Array, ...], ...] | None, ...]
+    s01_im_dev_grid: tuple[tuple[tuple[pyopencl.array.Array, ...], ...] | None, ...]
+    s11_re_dev_grid: tuple[tuple[tuple[pyopencl.array.Array, ...], ...] | None, ...]
+    s11_im_dev_grid: tuple[tuple[tuple[pyopencl.array.Array, ...], ...] | None, ...]
     # Contiguous 3D (n_out, n_src, n_exp) host tensors for fused Native-C
     s00_re_host: tuple[np.ndarray, ...]
     s00_im_host: tuple[np.ndarray, ...]
@@ -417,12 +418,12 @@ def _build_vector_lifting_tables(
     if abs(ref_scale) < 1e-300:
         ref_scale = 1.0
 
-    s00_rd: list[tuple[tuple[cla.Array, ...], ...]] = []
-    s00_id: list[tuple[tuple[cla.Array, ...], ...]] = []
-    s01_rd: list[tuple[tuple[cla.Array, ...], ...] | None] = []
-    s01_id: list[tuple[tuple[cla.Array, ...], ...] | None] = []
-    s11_rd: list[tuple[tuple[cla.Array, ...], ...] | None] = []
-    s11_id: list[tuple[tuple[cla.Array, ...], ...] | None] = []
+    s00_rd: list[tuple[tuple[pyopencl.array.Array, ...], ...]] = []
+    s00_id: list[tuple[tuple[pyopencl.array.Array, ...], ...]] = []
+    s01_rd: list[tuple[tuple[pyopencl.array.Array, ...], ...] | None] = []
+    s01_id: list[tuple[tuple[pyopencl.array.Array, ...], ...] | None] = []
+    s11_rd: list[tuple[tuple[pyopencl.array.Array, ...], ...] | None] = []
+    s11_id: list[tuple[tuple[pyopencl.array.Array, ...], ...] | None] = []
     s00_rh: list[np.ndarray] = []
     s00_ih: list[np.ndarray] = []
     s01_rh: list[np.ndarray | None] = []

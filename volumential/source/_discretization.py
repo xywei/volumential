@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from arraycontext import PyOpenCLArrayContext, flatten
 
 import modepy as mp
-import pyopencl.array as cla
 from meshmode.discretization import Discretization
 from meshmode.discretization.poly_element import (
     GaussLegendreTensorProductElementGroup,
@@ -24,6 +23,10 @@ from volumential.mesh.tree import (
     QuadratureOnBoxTree,
     _tree_of_boxes_from_leaf_keys,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl.array
 
 
 # {{{ BoxTree <-> meshmode Discretization geometry bridge
@@ -328,8 +331,8 @@ class _TargetRoutingEntry:
     n_targets: int
     in_box_indices: np.ndarray
     out_box_indices: np.ndarray
-    in_box_indices_dev: cla.Array | None
-    out_box_indices_dev: cla.Array | None
+    in_box_indices_dev: pyopencl.array.Array | None
+    out_box_indices_dev: pyopencl.array.Array | None
     in_box_coords_dev: Any
     out_box_coords_dev: Any
     area_starts_dev: Any

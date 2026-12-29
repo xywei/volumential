@@ -58,7 +58,7 @@ from volumential.dmk.splitting import DMKPlanSpec
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 class _DMKSolverSetupBase:
@@ -244,7 +244,7 @@ class _DMKSolverSetupBase:
 
         q_nodes_1d, q_weights_1d = _cached_q_quad_1d(self.q_order)
         self._leaf_gather_idx_host_cache: np.ndarray | None = None
-        self._leaf_gather_idx_dev_cache: cla.Array | None = None
+        self._leaf_gather_idx_dev_cache: pyopencl.array.Array | None = None
         self._uniform_leaf_meta = _try_build_leaf_gather_indices_device(
             queue,
             tree,
@@ -270,8 +270,8 @@ class _DMKSolverSetupBase:
                 self.root_extent,
                 q_nodes_1d,
             )
-        self._user_source_ids_dev_cache: cla.Array | None = None
-        self._sorted_target_ids_dev_cache: cla.Array | None = None
+        self._user_source_ids_dev_cache: pyopencl.array.Array | None = None
+        self._sorted_target_ids_dev_cache: pyopencl.array.Array | None = None
         self.leaf_boxes_dev = _upload_host(queue, self.leaf_boxes_host)
 
         self.sigma_levels: list[float] = [
@@ -565,7 +565,7 @@ class _DMKSolverSetupBase:
             for s in range(n_octants)
         )
 
-        self._default_gl_weights_tree_dev: cla.Array | None = None
+        self._default_gl_weights_tree_dev: pyopencl.array.Array | None = None
         if self.volume_projection:
             w_nd_unit = q_weights_1d
             for _ in range(self.dim - 1):
@@ -609,7 +609,7 @@ class _DMKSolverSetupBase:
 
     def _slice_leaf_gather_dev(
         self, queue: cl.CommandQueue, pos_arr: np.ndarray
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Build device ``(len(pos_arr), n_q)`` leaf gather indices (NumPy fast path
         for small slices).
         """
@@ -685,9 +685,9 @@ class _DMKSolverSetupBase:
                 continue
             kp_slots, kp_cslots = v_slots[keep], v_cslots[keep]
             kp_pslots = box_to_proxy_slot[v_pids[keep]]
-            slot_ch_dev: list[cla.Array | None] = []
+            slot_ch_dev: list[pyopencl.array.Array | None] = []
             slot_ch_host: list[np.ndarray | None] = []
-            slot_pa_dev: list[cla.Array | None] = []
+            slot_pa_dev: list[pyopencl.array.Array | None] = []
             slot_pa_host: list[np.ndarray | None] = []
             for s in range(n_octants):
                 m_s = kp_slots == s
@@ -705,7 +705,7 @@ class _DMKSolverSetupBase:
                     slot_pa_dev.append(None)
             shared_pa_dev = _dedup_shared_parent_devs(slot_pa_host, slot_pa_dev)
             shared_pa_slice: tuple[int, int] | None = None
-            oct_ch_dev: cla.Array | None = None
+            oct_ch_dev: pyopencl.array.Array | None = None
             if shared_pa_dev is not None:
                 first_pa_h = next(p for p in slot_pa_host if p is not None)
                 shared_pa_slice = _detect_contiguous_slot_slice(first_pa_h)
@@ -758,45 +758,52 @@ class _DMKSolverSetupBase:
 
         self._n_stored_leaves = int(stored_pos.size)
         if stored_pos.size > 0:
-            self._stored_leaf_gather_idx_dev: cla.Array | None = (
+            self._stored_leaf_gather_idx_dev: pyopencl.array.Array | None = (
                 self._slice_leaf_gather_dev(queue, stored_pos)
             )
-            self._stored_leaf_pos_dev: cla.Array | None = (
+            self._stored_leaf_pos_dev: pyopencl.array.Array | None = (
                 _upload_host(queue, np.ascontiguousarray(stored_pos, dtype=np.int32))
                 if self._use_fp16_storage
                 else None
             )
-            self._stored_leaf_proxy_slots_dev: cla.Array | None = _upload_host(
-                queue, np.ascontiguousarray(leaf_pslots[stored_pos], dtype=np.int32)
+            self._stored_leaf_proxy_slots_dev: pyopencl.array.Array | None = (
+                _upload_host(
+                    queue,
+                    np.ascontiguousarray(leaf_pslots[stored_pos], dtype=np.int32),
+                )
             )
         else:
             self._stored_leaf_gather_idx_dev = None
             self._stored_leaf_pos_dev = None
             self._stored_leaf_proxy_slots_dev = None
 
-        self._streamed_slot_gather_idx_dev: tuple[cla.Array | None, ...] = tuple(
+        self._streamed_slot_gather_idx_dev: tuple[
+            pyopencl.array.Array | None, ...
+        ] = tuple(
             self._slice_leaf_gather_dev(queue, p) if p.size > 0 else None
             for p in streamed_pos_by_slot
         )
-        self._streamed_slot_leaf_pos_dev: tuple[cla.Array | None, ...] = tuple(
+        self._streamed_slot_leaf_pos_dev: tuple[
+            pyopencl.array.Array | None, ...
+        ] = tuple(
             _upload_host(queue, np.ascontiguousarray(p, dtype=np.int32))
             if (self._use_fp16_storage and p.size > 0)
             else None
             for p in streamed_pos_by_slot
         )
-        streamed_pa_devs: list[cla.Array | None] = [
+        streamed_pa_devs: list[pyopencl.array.Array | None] = [
             _upload_host(queue, pa) if pa is not None else None
             for pa in streamed_pa_by_slot
         ]
         self._streamed_shared_parent_slots_dev = _dedup_shared_parent_devs(
             streamed_pa_by_slot, streamed_pa_devs
         )
-        self._streamed_slot_parent_slots_dev: tuple[cla.Array | None, ...] = tuple(
-            streamed_pa_devs
-        )
+        self._streamed_slot_parent_slots_dev: tuple[
+            pyopencl.array.Array | None, ...
+        ] = tuple(streamed_pa_devs)
         self._streamed_shared_parent_slice: tuple[int, int] | None = None
-        self._streamed_oct_gidx_dev: cla.Array | None = None
-        self._streamed_oct_lpos_dev: cla.Array | None = None
+        self._streamed_oct_gidx_dev: pyopencl.array.Array | None = None
+        self._streamed_oct_lpos_dev: pyopencl.array.Array | None = None
         if self._streamed_shared_parent_slots_dev is not None:
             first_spa = next(p for p in streamed_pa_by_slot if p is not None)
             self._streamed_shared_parent_slice = _detect_contiguous_slot_slice(
@@ -829,15 +836,16 @@ class _DMKSolverSetupBase:
         active).
         """
         self._proxy_shard_plan_cache: dict[
-            tuple[int, int, int], list[tuple[int, cla.Array, cla.Array]]
+            tuple[int, int, int],
+            list[tuple[int, pyopencl.array.Array, pyopencl.array.Array]],
         ] = {}
         self._batch_proxy_cache: (
             tuple[
                 int,
-                tuple[cla.Array, ...],
-                tuple[cla.Array, ...],
-                tuple[cla.Array, ...] | None,
-                tuple[cla.Array, ...] | None,
+                tuple[pyopencl.array.Array, ...],
+                tuple[pyopencl.array.Array, ...],
+                tuple[pyopencl.array.Array, ...] | None,
+                tuple[pyopencl.array.Array, ...] | None,
             ]
             | None
         ) = None
@@ -895,7 +903,7 @@ class _DMKSolverSetupBase:
             for cnt in counts
         )
         if self._use_fp16_storage:
-            self._proxy_q_scales: tuple[cla.Array, ...] | None = tuple(
+            self._proxy_q_scales: tuple[pyopencl.array.Array, ...] | None = tuple(
                 cla.empty(
                     queue,
                     (cnt, self.n_in),
@@ -904,7 +912,7 @@ class _DMKSolverSetupBase:
                 )
                 for cnt in counts
             )
-            self._proxy_u_scales: tuple[cla.Array, ...] | None = tuple(
+            self._proxy_u_scales: tuple[pyopencl.array.Array, ...] | None = tuple(
                 cla.empty(
                     queue,
                     (cnt, self.n_out),

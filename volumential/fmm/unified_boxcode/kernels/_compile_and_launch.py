@@ -78,7 +78,7 @@ from volumential.fmm.unified_boxcode.kernels._proxy_kernels import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _sched_1d_opencl(
@@ -544,7 +544,7 @@ def launch_opencl_1d(
     return _launch_compiled_opencl(sp, queue, args)
 
 
-def to_cl(queue: cl.CommandQueue, ary: np.ndarray) -> cla.Array:
+def to_cl(queue: cl.CommandQueue, ary: np.ndarray) -> pyopencl.array.Array:
     """Upload a contiguous NumPy array onto *queue*."""
     _, cla = _require_pyopencl()
     return cla.to_device(queue, np.ascontiguousarray(ary))

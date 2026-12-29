@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from volumential.solvers.mixed_precision.fgmres import (
+from volumential.solvers.mixed_precision._fgmres import (
     MixedPrecisionSolveResult,
     _is_cl_array,
 )

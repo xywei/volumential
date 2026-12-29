@@ -52,15 +52,15 @@ from volumential.dmk.ops.schedules import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _run_chunked_sog_sweeps(
     queue: cl.CommandQueue,
-    f_arr: cla.Array,
-    a0_arr: cla.Array,
-    cw_arr: cla.Array,
-    out_arr: cla.Array,
+    f_arr: pyopencl.array.Array,
+    a0_arr: pyopencl.array.Array,
+    cw_arr: pyopencl.array.Array,
+    out_arr: pyopencl.array.Array,
     *,
     dim: int,
     n_leaves_val: int,
@@ -76,13 +76,13 @@ def _run_chunked_sog_sweeps(
     events: list[cl.Event],
     allocator: Any | None,
     n_rhs_val: int = 1,
-    am_arr: cla.Array | None = None,
-    ap_arr: cla.Array | None = None,
-    nb_m_safe: list[cla.Array] | None = None,
-    has_m: list[cla.Array] | None = None,
-    nb_p_safe: list[cla.Array] | None = None,
-    has_p: list[cla.Array] | None = None,
-) -> tuple[cla.Array, cl.Event]:
+    am_arr: pyopencl.array.Array | None = None,
+    ap_arr: pyopencl.array.Array | None = None,
+    nb_m_safe: list[pyopencl.array.Array] | None = None,
+    has_m: list[pyopencl.array.Array] | None = None,
+    nb_p_safe: list[pyopencl.array.Array] | None = None,
+    has_p: list[pyopencl.array.Array] | None = None,
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Run chunked directional or self-only Box-DMK SOG sweeps + final reduction."""
     _, cla = _require_pyopencl()
     is_dir = am_arr is not None
@@ -100,7 +100,9 @@ def _run_chunked_sog_sweeps(
         else None
     )
 
-    def _get_or_transpose_dev(arr: cla.Array) -> tuple[cla.Array, cl.Event | None]:
+    def _get_or_transpose_dev(
+        arr: pyopencl.array.Array,
+    ) -> tuple[pyopencl.array.Array, cl.Event | None]:
         cached_t = getattr(arr, "_vol_cached_t3d_dev", None)
         if (
             isinstance(cached_t, cla.Array)
@@ -147,7 +149,7 @@ def _run_chunked_sog_sweeps(
     for m_start in range(0, n_m_val, m_chunk):
         m_end = min(n_m_val, m_start + m_chunk)
         mc = m_end - m_start
-        cur: cla.Array = f_arr
+        cur: pyopencl.array.Array = f_arr
 
         for ax in range(dim - 1):
             is_first = ax == 0
@@ -233,23 +235,23 @@ def _run_chunked_sog_sweeps(
 
 def box_dmk_directional_sog(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    a0_dev: cla.Array | np.ndarray,
-    am_dev: cla.Array | np.ndarray,
-    ap_dev: cla.Array | np.ndarray,
-    c_weights_dev: cla.Array | np.ndarray,
-    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
-    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    a0_dev: pyopencl.array.Array | np.ndarray,
+    am_dev: pyopencl.array.Array | np.ndarray,
+    ap_dev: pyopencl.array.Array | np.ndarray,
+    c_weights_dev: pyopencl.array.Array | np.ndarray,
+    nbr_minus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    nbr_plus_dev: Sequence[pyopencl.array.Array | np.ndarray],
     *,
-    has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
-    has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
-    out_leaf_dev: cla.Array | None = None,
+    has_minus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
+    has_plus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
+    out_leaf_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate uniform-grid Box-DMK Sum-of-Gaussians via ``dim`` directional sweeps.
     """
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
@@ -369,17 +371,17 @@ def box_dmk_directional_sog(
 
 def box_dmk_sog_self(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    a0_dev: cla.Array | np.ndarray,
-    c_weights_dev: cla.Array | np.ndarray,
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    a0_dev: pyopencl.array.Array | np.ndarray,
+    c_weights_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_leaf_dev: cla.Array | None = None,
+    out_leaf_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate self-only Box-DMK Sum-of-Gaussians modes with zero neighbor reads."""
     cl, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
@@ -580,22 +582,22 @@ def box_dmk_sog_self(
 
 def box_dmk_csr_sog(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    mats_1d_dev: cla.Array | np.ndarray,
-    lev_weights_dev: cla.Array | np.ndarray,
-    csr_starts_dev: cla.Array | np.ndarray,
-    pair_sbox_dev: cla.Array | np.ndarray,
-    pair_lev_dev: cla.Array | np.ndarray,
-    pair_mat_ids_dev: cla.Array | np.ndarray,
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    mats_1d_dev: pyopencl.array.Array | np.ndarray,
+    lev_weights_dev: pyopencl.array.Array | np.ndarray,
+    csr_starts_dev: pyopencl.array.Array | np.ndarray,
+    pair_sbox_dev: pyopencl.array.Array | np.ndarray,
+    pair_lev_dev: pyopencl.array.Array | np.ndarray,
+    pair_mat_ids_dev: pyopencl.array.Array | np.ndarray,
     *,
-    pair_ids_dev: cla.Array | None = None,
-    out_leaf_dev: cla.Array | None = None,
+    pair_ids_dev: pyopencl.array.Array | None = None,
+    out_leaf_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate adaptive 2:1 CSR Box-DMK Sum-of-Gaussians completely on device."""
     _, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)
@@ -696,7 +698,7 @@ def box_dmk_csr_sog(
         m_end = min(n_m_val, m_start + m_chunk)
         mc = m_end - m_start
         mats_sub, lw_sub = mats_arr[m_start:m_end], lw_arr[m_start:m_end]
-        cur: cla.Array = f_arr
+        cur: pyopencl.array.Array = f_arr
 
         for ax in range(dim):
             is_first = ax == 0
@@ -762,16 +764,16 @@ def box_dmk_csr_sog(
 
 def box_dmk_apply_laplacian_tail(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    d2_dev: cla.Array | np.ndarray,
-    inv_h2_dev: cla.Array | np.ndarray,
-    tail_gammas_dev: Sequence[cla.Array | np.ndarray],
-    u_leaf_dev: cla.Array,
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    d2_dev: pyopencl.array.Array | np.ndarray,
+    inv_h2_dev: pyopencl.array.Array | np.ndarray,
+    tail_gammas_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    u_leaf_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Accumulate heat-semigroup tail ``sum_{n=0}^{N} gamma_n * Delta^n f``."""
     _, cla = _require_pyopencl()
     f_arr = ensure_contiguous_device(queue, f_leaf_dev, wait_for=wait_for)

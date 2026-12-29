@@ -34,7 +34,7 @@ from volumential.dmk.solver._solver_setup import _DMKSolverSetupBase
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 class _DMKSolverShardsBase(_DMKSolverSetupBase):
@@ -120,7 +120,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         return self._list1_leaf_pairs_cache
 
     @property
-    def leaf_gather_idx_dev(self) -> cla.Array:
+    def leaf_gather_idx_dev(self) -> pyopencl.array.Array:
         """Device ``(n_leaves, n_q)`` gather-index table (uploaded lazily on first
         access).
         """
@@ -222,7 +222,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         tree_attr: str,
         cache_attr: str,
         host_fallback: Callable[[], np.ndarray],
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Return cached device permutation array for zero-host-sync input/output
         reordering.
         """
@@ -250,7 +250,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
             setattr(self, cache_attr, cached)
         return cached
 
-    def _get_user_source_ids_dev(self) -> cla.Array:
+    def _get_user_source_ids_dev(self) -> pyopencl.array.Array:
         """Return cached device ``user_source_ids`` for zero-host-sync input
         permutation.
         """
@@ -260,7 +260,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
             lambda: self.user_source_ids_host,
         )
 
-    def _get_sorted_target_ids_dev(self) -> cla.Array:
+    def _get_sorted_target_ids_dev(self) -> pyopencl.array.Array:
         """Return cached device ``sorted_target_ids`` for zero-host-sync output
         permutation.
         """
@@ -272,14 +272,14 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
 
     def _permute_channels_device(
         self,
-        src_dev: cla.Array,
-        perm_dev: cla.Array,
+        src_dev: pyopencl.array.Array,
+        perm_dev: pyopencl.array.Array,
         *,
         out_dtype: np.dtype,
         transform: str,
         allocator: Any | None = None,
         wait_for: list[cl.Event] | None = None,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Permute ``(n_ch, n_pts)`` device array along axis 1 completely on device.
         """
         queue = self.queue
@@ -296,8 +296,8 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         )
 
     def _get_shard_partition(
-        self, slots_dev: cla.Array
-    ) -> list[tuple[int, cla.Array, cla.Array]]:
+        self, slots_dev: pyopencl.array.Array
+    ) -> list[tuple[int, pyopencl.array.Array, pyopencl.array.Array]]:
         """Partition *slots_dev* by proxy buffer shard (cached per slice)."""
         _, cla = _require_pyopencl()
         key = (
@@ -327,13 +327,13 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
 
     def _gather_raw_shards(
         self,
-        shards: tuple[cla.Array, ...],
-        slots_dev: cla.Array,
+        shards: tuple[pyopencl.array.Array, ...],
+        slots_dev: pyopencl.array.Array,
         *,
         transform: str,
         wait_for: list[cl.Event],
         allocator: Any,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Gather raw boxes across one or more shards without FP16 unpacking."""
         cl, cla = _require_pyopencl()
         if len(shards) == 1:
@@ -387,9 +387,9 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
 
     def _scatter_raw_shards(
         self,
-        src_dev: cla.Array,
-        slots_dev: cla.Array,
-        shards: tuple[cla.Array, ...],
+        src_dev: pyopencl.array.Array,
+        slots_dev: pyopencl.array.Array,
+        shards: tuple[pyopencl.array.Array, ...],
         *,
         accumulate: bool,
         transform: str,
@@ -444,8 +444,8 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         return last_evt
 
     def _scales_for_shards(
-        self, shards: tuple[cla.Array, ...]
-    ) -> tuple[cla.Array, ...] | None:
+        self, shards: tuple[pyopencl.array.Array, ...]
+    ) -> tuple[pyopencl.array.Array, ...] | None:
         """Return matching per-box FP16 scale shards for *shards*, if any."""
         if not self._use_fp16_storage:
             return None
@@ -457,13 +457,13 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
 
     def _gather_proxy(
         self,
-        shards: tuple[cla.Array, ...],
-        slots_dev: cla.Array,
+        shards: tuple[pyopencl.array.Array, ...],
+        slots_dev: pyopencl.array.Array,
         *,
         transform: str,
         wait_for: list[cl.Event],
         allocator: Any,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Gather selected proxy boxes across one or more proxy buffer shards."""
         scale_shards = self._scales_for_shards(shards)
         if scale_shards is None:
@@ -519,9 +519,9 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
 
     def _scatter_proxy(
         self,
-        src_dev: cla.Array,
-        slots_dev: cla.Array,
-        shards: tuple[cla.Array, ...],
+        src_dev: pyopencl.array.Array,
+        slots_dev: pyopencl.array.Array,
+        shards: tuple[pyopencl.array.Array, ...],
         *,
         accumulate: bool,
         transform: str,
@@ -638,7 +638,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
 
     def _dump_proxy_shards_host(
         self,
-        shards: tuple[cla.Array, ...],
+        shards: tuple[pyopencl.array.Array, ...],
         *,
         transform: str,
         wait_for: list[cl.Event],

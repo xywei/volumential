@@ -41,6 +41,7 @@ from volumential.fmm.taylor_m2l.kernels import launch_2d
 
 if TYPE_CHECKING:
     import pyopencl as cl
+    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
@@ -54,10 +55,10 @@ else:
 def run_helmholtz_prop_m2l_opencl(
     queue: cl.CommandQueue,
     plan_lv: Any,
-    mp_re: cla.Array,
-    mp_im: cla.Array,
-    loc_re: cla.Array,
-    loc_im: cla.Array,
+    mp_re: pyopencl.array.Array,
+    mp_im: pyopencl.array.Array,
+    loc_re: pyopencl.array.Array,
+    loc_im: pyopencl.array.Array,
     *,
     dim: int,
     n_modes: int,

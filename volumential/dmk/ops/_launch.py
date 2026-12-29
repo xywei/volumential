@@ -28,11 +28,11 @@ from volumential.dmk.ops.schedules import split_optional_index_schedule
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _validate_leaf_cube(
-    f_arr: cla.Array,
+    f_arr: pyopencl.array.Array,
 ) -> tuple[int, int, tuple[int, ...], int, int, np.dtype]:
     """Validate ``(n_leaves, *q_shape)`` leaf tensor and return ``(dim, n_leaves,
     q_shape, q, n_q, dtype)``.
@@ -54,7 +54,7 @@ def _validate_leaf_cube(
 
 
 def _validate_leaf_cube_batch(
-    f_arr: cla.Array,
+    f_arr: pyopencl.array.Array,
 ) -> tuple[int, int, int, tuple[int, ...], int, int, np.dtype]:
     """Validate ``(n_leaves, n_rhs, *q_shape)`` leaf batch tensor."""
     if f_arr.ndim not in (4, 5):
@@ -76,10 +76,19 @@ def _validate_leaf_cube_batch(
 
 def _validate_pw_src_sym_batch(
     queue: cl.CommandQueue,
-    src_pw_dev: cla.Array | np.ndarray,
-    symbol_dev: cla.Array | np.ndarray,
+    src_pw_dev: pyopencl.array.Array | np.ndarray,
+    symbol_dev: pyopencl.array.Array | np.ndarray,
     wait_for: Sequence[cl.Event] | None,
-) -> tuple[cla.Array, cla.Array, int, int, int, int, tuple[int, ...], int]:
+) -> tuple[
+    pyopencl.array.Array,
+    pyopencl.array.Array,
+    int,
+    int,
+    int,
+    int,
+    tuple[int, ...],
+    int,
+]:
     """Validate and upload batched multi-RHS PW source and symbol arrays."""
     src_arr = ensure_contiguous_device(queue, src_pw_dev, wait_for=wait_for)
     sym_arr = ensure_contiguous_device(queue, symbol_dev, wait_for=wait_for)
@@ -115,10 +124,18 @@ def _validate_pw_src_sym_batch(
 
 def _validate_pw_src_sym(
     queue: cl.CommandQueue,
-    src_pw_dev: cla.Array | np.ndarray,
-    symbol_dev: cla.Array | np.ndarray,
+    src_pw_dev: pyopencl.array.Array | np.ndarray,
+    symbol_dev: pyopencl.array.Array | np.ndarray,
     wait_for: Sequence[cl.Event] | None,
-) -> tuple[cla.Array, cla.Array, int, int, int, tuple[int, ...], int]:
+) -> tuple[
+    pyopencl.array.Array,
+    pyopencl.array.Array,
+    int,
+    int,
+    int,
+    tuple[int, ...],
+    int,
+]:
     """Validate and upload PW source and symbol arrays."""
     src_arr = ensure_contiguous_device(queue, src_pw_dev, wait_for=wait_for)
     sym_arr = ensure_contiguous_device(queue, symbol_dev, wait_for=wait_for)
@@ -152,7 +169,7 @@ def _validate_pw_src_sym(
 
 def _resolve_out_buffer(
     queue: cl.CommandQueue,
-    out_dev: cla.Array | None,
+    out_dev: pyopencl.array.Array | None,
     expected_shape: tuple[int, ...],
     out_dtype: np.dtype | None,
     *,
@@ -162,7 +179,7 @@ def _resolve_out_buffer(
     check_dtype: bool = False,
     alias_arrays: Sequence[Any] = (),
     allocate_now: bool = True,
-) -> cla.Array | None:
+) -> pyopencl.array.Array | None:
     """Validate a caller-supplied output buffer or allocate a fresh one."""
     _, cla = _require_pyopencl()
     if out_dev is not None:
@@ -196,11 +213,11 @@ def _resolve_out_buffer(
 
 def _finish_empty_out(
     queue: cl.CommandQueue,
-    out_arr: cla.Array,
+    out_arr: pyopencl.array.Array,
     events: list[cl.Event],
     *,
     fill_zero: bool,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Finalize an empty/zero-work kernel launch with optional zero-fill."""
     cl, _ = _require_pyopencl()
     if fill_zero:
@@ -241,8 +258,8 @@ def _launch_2d(
 
 def _prepare_directional_neighbors(
     queue: cl.CommandQueue,
-    nbr_seq: Sequence[cla.Array | np.ndarray],
-    has_seq: Sequence[cla.Array | np.ndarray] | None,
+    nbr_seq: Sequence[pyopencl.array.Array | np.ndarray],
+    has_seq: Sequence[pyopencl.array.Array | np.ndarray] | None,
     *,
     dim: int,
     n_boxes_val: int,
@@ -250,14 +267,14 @@ def _prepare_directional_neighbors(
     wg_size: int,
     wait_for: Sequence[cl.Event] | None,
     allocator: Any | None,
-) -> tuple[list[cla.Array], list[cla.Array], list[cl.Event]]:
+) -> tuple[list[pyopencl.array.Array], list[pyopencl.array.Array], list[cl.Event]]:
     """Return ``(safe_indices, has_masks, events)`` for directional neighbor passes.
     """
     cl, cla = _require_pyopencl()
     if len(nbr_seq) != dim:
         raise ValueError(f"expected {dim} neighbor arrays, got {len(nbr_seq)}")
-    safe_list: list[cla.Array] = []
-    has_list: list[cla.Array] = []
+    safe_list: list[pyopencl.array.Array] = []
+    has_list: list[pyopencl.array.Array] = []
     if has_seq is not None:
         if len(has_seq) != dim:
             raise ValueError(
@@ -330,12 +347,16 @@ def _prepare_directional_neighbors(
 
 def _prepare_pair_shift_ids(
     queue: cl.CommandQueue,
-    pair_shift_ids_dev: cla.Array | np.ndarray | Sequence[cla.Array | np.ndarray],
+    pair_shift_ids_dev: (
+        pyopencl.array.Array
+        | np.ndarray
+        | Sequence[pyopencl.array.Array | np.ndarray]
+    ),
     *,
     dim: int,
     n_pairs_val: int,
     wait_for: Sequence[cl.Event] | None,
-) -> tuple[list[cla.Array], list[cl.Event]]:
+) -> tuple[list[pyopencl.array.Array], list[cl.Event]]:
     """Return ``dim`` contiguous 1D integer shift-ID arrays of length ``n_pairs``."""
     cl, cla = _require_pyopencl()
     if isinstance(pair_shift_ids_dev, (cla.Array, np.ndarray)):

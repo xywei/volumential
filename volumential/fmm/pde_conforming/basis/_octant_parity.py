@@ -16,7 +16,7 @@ from volumential.fmm.pde_conforming.basis._chebyshev import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 @dataclass(frozen=True)
@@ -31,8 +31,8 @@ class _OctantButterflyMeta:
     oct_flat_idx: np.ndarray
     node_oct_idx_host: np.ndarray
     node_par_signs_host: np.ndarray
-    node_oct_idx_dev: cla.Array
-    node_par_signs_dev: cla.Array
+    node_oct_idx_dev: pyopencl.array.Array
+    node_par_signs_dev: pyopencl.array.Array
 
 
 def _build_octant_butterfly_meta(
@@ -205,13 +205,13 @@ class _ParitySparseMatrixDev:
     n_out: int
     n_in: int
     n_nnz: int
-    mat_vals_dev: cla.Array
-    row_starts_dev: cla.Array
-    col_idx_dev: cla.Array
+    mat_vals_dev: pyopencl.array.Array
+    row_starts_dev: pyopencl.array.Array
+    col_idx_dev: pyopencl.array.Array
     n_par_blocks: int = 0
     n_block_rows: int = 0
-    block_mat_t_dev: cla.Array | None = None
-    block_col_idx_dev: cla.Array | None = None
+    block_mat_t_dev: pyopencl.array.Array | None = None
+    block_col_idx_dev: pyopencl.array.Array | None = None
 
 
 def _sparsify_projected_matrix(
@@ -271,8 +271,8 @@ def _pack_parity_matrix(
     cols_arr = np.ascontiguousarray(nz_c, dtype=np.int32)
 
     blk_par, blk_rows = 0, 0
-    block_mat_t_dev: cla.Array | None = None
-    block_col_idx_dev: cla.Array | None = None
+    block_mat_t_dev: pyopencl.array.Array | None = None
+    block_col_idx_dev: pyopencl.array.Array | None = None
     if (
         n_par_blocks is not None
         and n_par_blocks > 0

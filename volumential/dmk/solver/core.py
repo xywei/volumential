@@ -27,7 +27,7 @@ from volumential.dmk.solver._solver_stages import _DMKSolverStagesBase
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 class DMKBoxTreeSolver(_DMKSolverStagesBase):
@@ -40,9 +40,9 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
 
     def evaluate(
         self,
-        charges: cla.Array | np.ndarray,
+        charges: pyopencl.array.Array | np.ndarray,
         *,
-        q_weights: cla.Array | np.ndarray | None = None,
+        q_weights: pyopencl.array.Array | np.ndarray | None = None,
         in_tree_order: bool = False,
         include_local: bool = True,
         transform: str | None = None,
@@ -50,7 +50,7 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
         return_work_dtype: bool | None = None,
         trace_precision: bool | None = None,
         _stage_snapshots: dict[str, np.ndarray] | None = None,
-    ) -> cla.Array | np.ndarray:
+    ) -> pyopencl.array.Array | np.ndarray:
         """Evaluate the DMK potential for input *charges*."""
         if self.backend == "loopty-c":
             from volumential.dmk._native_c import eval_dmk_solver_native_c
@@ -88,7 +88,7 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
 
         # Normalize input shape to (n_in, n_pts) and resolve output dtype
         is_1d_input = False
-        q_in: cla.Array | np.ndarray = (
+        q_in: pyopencl.array.Array | np.ndarray = (
             charges if isinstance(charges, cla.Array) else np.asarray(charges)
         )
         in_dtype_orig = np.dtype(q_in.dtype)
@@ -190,8 +190,8 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
             name="charges",
         )
 
-        weights_tree_dev: cla.Array | None = None
-        weights_local_tree_dev: cla.Array | None = None
+        weights_tree_dev: pyopencl.array.Array | None = None
+        weights_local_tree_dev: pyopencl.array.Array | None = None
         if q_weights is not None:
             weights_tree_dev, weights_local_tree_dev = self._coerce_to_tree_dev(
                 q_weights,
@@ -364,15 +364,15 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
 
     def _run_batch_chunk(
         self,
-        charges_tree_chunk: cla.Array,
-        charges_local_chunk: cla.Array | None,
-        weights_tree_dev: cla.Array | None,
-        weights_local_tree_dev: cla.Array | None,
+        charges_tree_chunk: pyopencl.array.Array,
+        charges_local_chunk: pyopencl.array.Array | None,
+        weights_tree_dev: pyopencl.array.Array | None,
+        weights_local_tree_dev: pyopencl.array.Array | None,
         *,
         k_batch: int,
         include_local: bool,
         tf: str,
-    ) -> tuple[cla.Array | None, np.ndarray | None, cl.Event]:
+    ) -> tuple[pyopencl.array.Array | None, np.ndarray | None, cl.Event]:
         """Execute Stages 1-7 for a contiguous ``(k_batch * n_in, n_pts)`` batch
         chunk.
         """
@@ -495,17 +495,17 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
 
     def evaluate_batch(
         self,
-        charges_batch: cla.Array | np.ndarray,
+        charges_batch: pyopencl.array.Array | np.ndarray,
         *,
         rhs_axis: int = 0,
-        q_weights: cla.Array | np.ndarray | None = None,
+        q_weights: pyopencl.array.Array | np.ndarray | None = None,
         in_tree_order: bool = False,
         include_local: bool = True,
         transform: str | None = None,
         return_device: bool = False,
         return_work_dtype: bool | None = None,
         max_k_chunk: int | None = None,
-    ) -> cla.Array | np.ndarray:
+    ) -> pyopencl.array.Array | np.ndarray:
         """Evaluate the DMK potential simultaneously for ``K`` source densities.
 
         Accepted shapes for *charges_batch*:
@@ -579,7 +579,7 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
         )
 
         is_dev_in = isinstance(charges_batch, cla.Array)
-        q_raw: cla.Array | np.ndarray = (
+        q_raw: pyopencl.array.Array | np.ndarray = (
             charges_batch if is_dev_in else np.asarray(charges_batch)
         )
         in_dtype_orig = np.dtype(q_raw.dtype)
@@ -714,7 +714,7 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
             assert isinstance(q_raw, cla.Array)
             if trailing_rhs:
                 q_host_tmp = np.moveaxis(q_raw.get(queue=queue), -1, 0)
-                q_2d: cla.Array | np.ndarray = np.ascontiguousarray(
+                q_2d: pyopencl.array.Array | np.ndarray = np.ascontiguousarray(
                     q_host_tmp.reshape(n_rhs * self.n_in, self.n_pts)
                 )
             else:
@@ -777,8 +777,8 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
             name="charges_batch",
         )
 
-        weights_tree_dev: cla.Array | None = None
-        weights_local_tree_dev: cla.Array | None = None
+        weights_tree_dev: pyopencl.array.Array | None = None
+        weights_local_tree_dev: pyopencl.array.Array | None = None
         if q_weights is not None:
             weights_tree_dev, weights_local_tree_dev = self._coerce_to_tree_dev(
                 q_weights,
@@ -911,17 +911,17 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
 
     def solve_batch(
         self,
-        charges_batch: cla.Array | np.ndarray,
+        charges_batch: pyopencl.array.Array | np.ndarray,
         *,
         rhs_axis: int = 0,
-        q_weights: cla.Array | np.ndarray | None = None,
+        q_weights: pyopencl.array.Array | np.ndarray | None = None,
         in_tree_order: bool = False,
         include_local: bool = True,
         transform: str | None = None,
         return_device: bool = False,
         return_work_dtype: bool | None = None,
         max_k_chunk: int | None = None,
-    ) -> cla.Array | np.ndarray:
+    ) -> pyopencl.array.Array | np.ndarray:
         """Alias for :meth:`evaluate_batch`."""
         return self.evaluate_batch(
             charges_batch,
@@ -937,9 +937,9 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
 
     def __call__(
         self,
-        charges: cla.Array | np.ndarray,
+        charges: pyopencl.array.Array | np.ndarray,
         **kwargs: Any,
-    ) -> cla.Array | np.ndarray:
+    ) -> pyopencl.array.Array | np.ndarray:
         """Evaluate single-RHS or batched multi-RHS source densities.
 
         Dispatches to :meth:`evaluate` for single-RHS inputs (1D ``(n_pts,)``
@@ -961,9 +961,9 @@ class DMKBoxTreeSolver(_DMKSolverStagesBase):
     def _record_precision_trace(
         self,
         snaps: dict[str, np.ndarray],
-        charges: cla.Array | np.ndarray,
+        charges: pyopencl.array.Array | np.ndarray,
         *,
-        q_weights: cla.Array | np.ndarray | None,
+        q_weights: pyopencl.array.Array | np.ndarray | None,
         in_tree_order: bool,
         include_local: bool,
         transform: str,

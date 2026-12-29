@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty.backends.known_faults import FaultyCompilerError
@@ -44,12 +44,16 @@ from volumential._runtime.tensor_ops.schedules import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl.array
+
+
 def _cast_mats_for_fused(
     queue: cl.CommandQueue,
-    mats: Sequence[cla.Array],
+    mats: Sequence[pyopencl.array.Array],
     tf_dtype: np.dtype,
     wait_for: Sequence[cl.Event] | None,
-) -> list[cla.Array]:
+) -> list[pyopencl.array.Array]:
     """Promote factor matrices to common *tf_dtype* on *queue* when needed."""
     if any(np.dtype(m.dtype) != tf_dtype for m in mats):
         cast_deps = collect_events(wait_for, *mats)
@@ -63,12 +67,12 @@ def _cast_mats_for_fused(
 
 def _get_or_transpose_a2(
     queue: cl.CommandQueue,
-    m2_arr: cla.Array,
+    m2_arr: pyopencl.array.Array,
     tf_dtype: np.dtype,
     transform_kind: str,
     wait_for: Sequence[cl.Event] | None,
     allocator: Any | None,
-) -> tuple[cla.Array, cl.Event | None]:
+) -> tuple[pyopencl.array.Array, cl.Event | None]:
     """Return cached C-contiguous transpose of *m2_arr* or compute it on device."""
     cached_t = getattr(m2_arr, "_vol_cached_t_dev", None)
     if (
@@ -90,20 +94,20 @@ def _get_or_transpose_a2(
 
 def contract_axis(
     queue: cl.CommandQueue,
-    x_dev: cla.Array | np.ndarray,
-    mat_dev: cla.Array | np.ndarray,
+    x_dev: pyopencl.array.Array | np.ndarray,
+    mat_dev: pyopencl.array.Array | np.ndarray,
     outer_size: int,
     n_in: int,
     n_out: int,
     inner_size: int,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     out_dtype: np.dtype | type | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Apply a 1D contraction ``(outer, n_in, inner) -> (outer, n_out, inner)``.
 
     :arg queue: OpenCL command queue.
@@ -258,9 +262,9 @@ def contract_axis(
 
 def _try_launch_fused_3d_box(
     queue: cl.CommandQueue,
-    cur: cla.Array,
-    mats: Sequence[cla.Array],
-    out_arr: cla.Array,
+    cur: pyopencl.array.Array,
+    mats: Sequence[pyopencl.array.Array],
+    out_arr: pyopencl.array.Array,
     batch_size: int,
     in_axes: tuple[int, ...],
     out_axes: tuple[int, ...],
@@ -355,16 +359,16 @@ def _try_launch_fused_3d_box(
 
 def tensor_contract_nd(
     queue: cl.CommandQueue,
-    x_dev: cla.Array | np.ndarray,
-    mats_dev: Sequence[cla.Array | np.ndarray],
+    x_dev: pyopencl.array.Array | np.ndarray,
+    mats_dev: Sequence[pyopencl.array.Array | np.ndarray],
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     out_dtype: np.dtype | type | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Separable N-D tensor contraction along the trailing ``len(mats_dev)`` axes.
 
     Given ``x_dev`` of shape ``(*batch, n_in_0, ..., n_in_{d-1})`` and 1D
@@ -416,7 +420,7 @@ def tensor_contract_nd(
     order = _choose_contract_order(in_axes, out_axes) if dim in (2, 3) else "fwd"
 
     # Fused single-kernel fast path for 2D & 3D contractions within portable budget.
-    fallback_out_dev: cla.Array | None = out_dev
+    fallback_out_dev: pyopencl.array.Array | None = out_dev
     if (
         dim in (2, 3)
         and batch_size > 0
