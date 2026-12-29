@@ -1717,8 +1717,12 @@ def build_orbit_resident_projected_tables(
         if mat_p is not None:
             n_out = int(mat_p.shape[0])
             if mat_p.size:
-                col_thresh = 1e-13 * np.max(np.abs(mat_p), axis=0)
-                nnz = int(np.count_nonzero(np.abs(mat_p) > col_thresh[None, :]))
+                abs_m = np.abs(mat_p)
+                row_max = np.max(abs_m, axis=1, keepdims=True)
+                col_max = np.max(abs_m, axis=0, keepdims=True)
+                nnz = int(
+                    np.count_nonzero(abs_m > (1e-14 * np.minimum(row_max, col_max)))
+                )
             else:
                 nnz = 0
             post_mat_bytes += nnz * (int(out_dt.itemsize) + 4) + (n_out + 1) * 4

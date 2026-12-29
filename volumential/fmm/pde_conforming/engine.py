@@ -1946,7 +1946,7 @@ class BasePDEConformingEngine:
             if is_homogeneous:
                 v_u, p_u, q_orth_u, p_orth_u, q_par_u = _make_vh_raw_and_orth(None, None)
                 raw_amp_u = float(np.max(np.abs(v_u))) * float(np.max(np.abs(p_u)))
-                if raw_amp_u > 1e6 or q_orth_u.shape[1] < n_tgt_H:
+                if raw_amp_u > 1e3 or q_orth_u.shape[1] < n_tgt_H:
                     n_tgt_H = int(q_orth_u.shape[1])
                     tgt_par_eff = list(q_par_u)
                     V_H_base_unit, P_H_base_unit = q_orth_u, p_orth_u
@@ -1966,7 +1966,7 @@ class BasePDEConformingEngine:
                     for lv in active_tgt_levels
                 }
                 need_orth = any(
-                    float(np.max(np.abs(v_lv))) * float(np.max(np.abs(p_lv))) > 1e6
+                    float(np.max(np.abs(v_lv))) * float(np.max(np.abs(p_lv))) > 1e3
                     or q_orth_lv.shape[1] < n_tgt_H
                     for v_lv, p_lv, q_orth_lv, _, _ in lev_entries.values()
                 )
