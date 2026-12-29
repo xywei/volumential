@@ -3539,8 +3539,58 @@ def wideband_2d_aot_helpers_available() -> bool:
     return load_wideband_2d_aot_helpers() is not None
 
 
+#: Explicit audit rationale for every external C99 symbol retained in
+#: :class:`~loopty.backends.aot.AOTExternalCModule` (all pure array/loop
+#: translation stages live as multi-target Loopty ``@kernel``s above).
+EXTERNAL_C_HELPER_RATIONALE: dict[str, str] = {
+    "set_omp_threads_2d_c": "OpenMP runtime omp_set_num_threads control.",
+    "build_quadtree_2d_c": (
+        "Dynamic heap-allocated adaptive quadtree builder returning opaque C handle."
+    ),
+    "free_boxes_2d_c": "Frees opaque heap-allocated C quadtree box handle.",
+    "export_boxes_2d_c": (
+        "Exports dynamic C struct arrays from opaque quadtree handle."
+    ),
+    "build_lists_2d_c": (
+        "Dynamic pointer/hash 4-list builder returning opaque C handle."
+    ),
+    "get_list_counts_2d_c": "Reads dynamic 4-list counts from opaque C handle.",
+    "export_lists_2d_c": "Exports dynamic 4-list CSR buffers from opaque C handle.",
+    "free_lists_2d_c": "Frees opaque heap-allocated 4-list handle.",
+    "eval_p2p_list1_2d_c": (
+        "Complex Hankel H0^(1)/H1^(1) piecewise Chebyshev + Watson + power series."
+    ),
+    "eval_direct_2d_c": (
+        "Complex Hankel H0^(1)/H1^(1) direct evaluation with piecewise branches."
+    ),
+    "eval_p2m_level_2d_c": (
+        "Downward Miller Bessel J_n(z) recurrence with dynamic M(p, |z|) rescaling."
+    ),
+    "eval_l2p_level_2d_c": (
+        "Downward Miller Bessel J_n(z) recurrence with dynamic M(p, |z|) rescaling."
+    ),
+    "eval_list3_m2p_grouped_2d_c": (
+        "Upward Hankel H_n^(1)(z) recurrence with turning-point scaling (List 3)."
+    ),
+    "eval_list4_p2l_grouped_2d_c": (
+        "Upward Hankel H_n^(1)(z) recurrence with turning-point scaling (List 4)."
+    ),
+    "build_rokhlin_tables_7_c": (
+        "Upward Hankel H_n^(1)(z) table generator for 7 D4 Rokhlin orbits."
+    ),
+    "fft_235_batch_2d_c": (
+        "Mixed-radix 2/3/4/5 Stockham FFT with runtime factorization & plan cache."
+    ),
+    "test_hankel01_batch_c": (
+        "Test entrypoint for piecewise complex Hankel H0^(1)/H1^(1) evaluation."
+    ),
+    "test_fft_235_c": "Test entrypoint for mixed-radix 2/3/4/5 Stockham FFT.",
+}
+
+
 __all__ = [
     "D4_QUADRANT_MAP",
+    "EXTERNAL_C_HELPER_RATIONALE",
     "ROKHLIN_CHILD_SX",
     "ROKHLIN_CHILD_SY",
     "build_rokhlin_shifts_2d_kernel",

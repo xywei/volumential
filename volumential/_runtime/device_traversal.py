@@ -1792,6 +1792,39 @@ def _extract_ocl_buffer(val: Any, ctype: str, queue: Any) -> Any:
     return arr.data if hasattr(arr, "data") else arr
 
 
+def _resolve_ocl_sizes(
+    term_params: Sequence[tuple[str, Any]], kwargs: dict[str, Any]
+) -> dict[str, int]:
+    """Resolve symbolic Loopty dimension sizes from OpenCL launch *kwargs*."""
+    sizes: dict[str, int] = {}
+    for pname, ptyp in term_params:
+        val = kwargs.get(pname)
+        if val is None:
+            continue
+        axes = getattr(ptyp, "axes", None)
+        if axes is None:
+            if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+                sizes.setdefault(pname, int(val))
+            continue
+        ragged = getattr(ptyp, "ragged", None) or (False,) * len(axes)
+        if isinstance(val, Rows):
+            if axes and not ragged[0]:
+                ax0_name = getattr(axes[0], "name", None)
+                if isinstance(ax0_name, str) and val.offsets is not None:
+                    sizes.setdefault(ax0_name, int(val.offsets.shape[0]) - 1)
+            continue
+        shape = getattr(val, "shape", None)
+        if shape is None:
+            continue
+        for ax_expr, is_rag, ext in zip(axes, ragged, shape, strict=False):
+            if is_rag:
+                continue
+            ax_name = getattr(ax_expr, "name", None)
+            if isinstance(ax_name, str):
+                sizes.setdefault(ax_name, int(ext))
+    return sizes
+
+
 def _launch_ocl_schedule(
     sched: Schedule,
     queue: Any,
@@ -1812,10 +1845,9 @@ def _launch_ocl_schedule(
     if not force_direct and sched.term.access_check_sizes == ():
         sched.launch(queue, **kwargs)
         return
-    from loopty.ir.contract import resolve_sizes
 
     kern, _fn_name, params, wg_x = _compile_ocl_schedule(sched, queue.context)
-    sizes = resolve_sizes(dict(sched.term.params), kwargs)
+    sizes = _resolve_ocl_sizes(sched.term.params, kwargs)
     if n_groups is not None:
         if n_groups <= 0:
             return

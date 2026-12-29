@@ -65,8 +65,9 @@ _LAYER_MAP: dict[str, tuple[int, str]] = {
     "__main__": (6, "cli"),
 }
 
-# Only this file is permitted to import raw ``loopy`` or call ``make_kernel``.
-_ALLOWED_RAW_LOOPY_FILES = frozenset({"volumential/tables/table.py"})
+# Zero files under volumential/ are permitted to import raw ``loopy`` or call
+# ``make_kernel`` (volumential/tables/table.py migrated to Loopty @kernel).
+_ALLOWED_RAW_LOOPY_FILES: frozenset[str] = frozenset()
 
 # Sanctioned Layer-0 native/AOT runtime homes permitted to invoke compilers or CDLL.
 _SANCTIONED_NATIVE_RUNTIME_FILES = frozenset(
@@ -224,7 +225,7 @@ def test_strict_acyclic_layering() -> None:
 
 
 def test_zero_raw_loopy_across_volumential() -> None:
-    """Only ``volumential/tables/table.py`` may use raw ``loopy``."""
+    """Zero modules in ``volumential/`` may import ``loopy`` or ``make_kernel``."""
     py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
     assert py_files
 
@@ -252,9 +253,159 @@ def test_zero_raw_loopy_across_volumential() -> None:
                 violations.append(f"{rel}:{node.lineno}: .make_kernel reference")
 
     assert not violations, (
-        "Disallowed raw loopy usage outside volumential/tables/table.py:\n"
+        "Disallowed raw loopy or make_kernel usage under volumential/:\n"
         + "\n".join(violations)
     )
+
+
+def test_zero_private_loopty_imports_across_volumential() -> None:
+    """Zero modules in ``volumential/`` may import ``loopty.*._*`` internals."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    assert py_files
+
+    forbidden_internal_modules = frozenset(
+        {
+            "loopty.ir.contract",
+            "loopty.backends.c_isa_simd",
+        }
+    )
+    violations: list[str] = []
+    for path in py_files:
+        rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if not alias.name.startswith("loopty."):
+                        continue
+                    parts = alias.name.split(".")
+                    if any(p.startswith("_") for p in parts) or (
+                        alias.name in forbidden_internal_modules
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno}: import {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                if mod != "loopty" and not mod.startswith("loopty."):
+                    continue
+                mod_parts = mod.split(".")
+                if any(p.startswith("_") for p in mod_parts) or (
+                    mod in forbidden_internal_modules
+                ):
+                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+                for alias in node.names:
+                    if alias.name.startswith("_"):
+                        violations.append(
+                            f"{rel}:{node.lineno}: from {mod} import {alias.name}"
+                        )
+
+    assert not violations, (
+        "Disallowed private/internal loopty imports under volumential/:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_duffy_multistage_and_wideband_rationale() -> None:
+    """Verify Duffy @kernels, LIR/Loopy multi-stage kernels, and wideband audit."""
+    from volumential._runtime import native_c_backend as ncb
+    from volumential.fmm import (
+        _wideband_2d_kernels as wb2,
+        _wideband_3d_kernels as wb3,
+    )
+    from volumential.tables import table as tbl_mod
+
+    oracle = IslOracle()
+
+    # 1. All 4 Duffy Loopty @kernels discharge across c/opencl/wasm (real & complex).
+    checked_duffy: set[str] = set()
+    for acc_dt in ("<f8", "<c16"):
+        s_c = tbl_mod.duffy_quad_accum_schedule(2, 1, "<f8", acc_dt, target="c")
+        s_cl = tbl_mod.duffy_quad_accum_schedule(
+            2, 1, "<f8", acc_dt, target="opencl"
+        )
+        s_w = tbl_mod.duffy_quad_accum_schedule(2, 1, "<f8", acc_dt, target="wasm")
+        assert s_c.buildable == (True, ""), (1, acc_dt, "c", s_c.buildable)
+        assert s_cl.buildable == (True, ""), (1, acc_dt, "opencl", s_cl.buildable)
+        assert s_w.buildable == (True, ""), (1, acc_dt, "wasm", s_w.buildable)
+        if acc_dt == "<f8":
+            _assert_all_obligations_decided(
+                oracle,
+                tbl_mod.duffy_quad_accum_const_kernel.specialize(
+                    T_duffy_acc=np.dtype(acc_dt)
+                ),
+                [s_c],
+                checked_duffy,
+                base_name=tbl_mod.duffy_quad_accum_const_kernel.term.name,
+            )
+        else:
+            for fact in s_c.facts():
+                assert fact.status is not Status.REFUTED, fact
+        for dim, knl in (
+            (1, tbl_mod.duffy_quad_accum_1d_kernel),
+            (2, tbl_mod.duffy_quad_accum_2d_kernel),
+            (3, tbl_mod.duffy_quad_accum_3d_kernel),
+        ):
+            sc = tbl_mod.duffy_quad_accum_schedule(
+                dim, 3, "<f8", acc_dt, target="c"
+            )
+            scl = tbl_mod.duffy_quad_accum_schedule(
+                dim, 3, "<f8", acc_dt, target="opencl"
+            )
+            sw = tbl_mod.duffy_quad_accum_schedule(
+                dim, 3, "<f8", acc_dt, target="wasm"
+            )
+            assert sc.buildable == (True, ""), (dim, acc_dt, "c", sc.buildable)
+            assert scl.buildable == (True, ""), (
+                dim,
+                acc_dt,
+                "opencl",
+                scl.buildable,
+            )
+            assert sw.buildable == (True, ""), (dim, acc_dt, "wasm", sw.buildable)
+            if acc_dt == "<f8":
+                _assert_all_obligations_decided(
+                    oracle,
+                    knl.specialize(
+                        T_duffy_geom=np.float64,
+                        T_duffy_acc=np.dtype(acc_dt),
+                        q_ord=3,
+                    ),
+                    [sc],
+                    checked_duffy,
+                    base_name=knl.term.name,
+                )
+            else:
+                for fact in sc.facts():
+                    assert fact.status is not Status.REFUTED, fact
+
+    # 2. Multi-stage 2D/3D separable tensor contraction compiles and matches
+    #    reference parity under both loopy and lir backends.
+    if ncb.native_c_available():
+        rng = np.random.default_rng(42)
+        x2 = rng.standard_normal((8, 3, 4))
+        mats2 = [rng.standard_normal((4, s)) for s in (3, 4)]
+        ref2 = np.einsum("oi,pj,bij->bop", mats2[0], mats2[1], x2)
+        x3 = rng.standard_normal((8, 3, 4, 3))
+        mats3 = [rng.standard_normal((4, s)) for s in (3, 4, 3)]
+        ref3 = np.einsum("oi,pj,qk,bijk->bopq", mats3[0], mats3[1], mats3[2], x3)
+        for backend in ("loopy", "lir"):
+            stage2 = ncb._tensor_contract_2d_stage_native_c_kernel("<f8", backend)
+            out2 = np.empty((8, 4, 4), dtype=np.float64)
+            stage2(x=x2, mat0=mats2[0], mat1=mats2[1], out=out2)
+            np.testing.assert_allclose(out2, ref2, rtol=1e-13, atol=1e-13)
+            stage3 = ncb._tensor_contract_3d_stage_native_c_kernel("<f8", backend)
+            out3 = np.empty((8, 4, 4, 4), dtype=np.float64)
+            stage3(x=x3, mat0=mats3[0], mat1=mats3[1], mat2=mats3[2], out=out3)
+            np.testing.assert_allclose(out3, ref3, rtol=1e-13, atol=1e-13)
+
+    # 3. Every wideband AOTExternalCFunc carries an explicit audit rationale.
+    specs_2d = {spec["name"] for spec in wb2._wideband_2d_ext_func_specs()}
+    specs_3d = {spec["name"] for spec in wb3._wideband_3d_ext_func_specs()}
+    assert specs_2d == set(wb2.EXTERNAL_C_HELPER_RATIONALE)
+    assert specs_3d == set(wb3.EXTERNAL_C_HELPER_RATIONALE)
+    assert all(v.strip() for v in wb2.EXTERNAL_C_HELPER_RATIONALE.values())
+    assert all(v.strip() for v in wb3.EXTERNAL_C_HELPER_RATIONALE.values())
 
 
 def test_zero_raw_reduction_kernel_across_volumential() -> None:

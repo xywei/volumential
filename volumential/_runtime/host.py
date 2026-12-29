@@ -8,16 +8,44 @@ than rounding.
 from __future__ import annotations
 
 import os
+import platform
+import subprocess
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 
+@lru_cache(maxsize=1)
+def _host_cpu_flags() -> frozenset[str]:
+    """Return lowercase CPU ISA feature tokens detected on the active host."""
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        try:
+            text = cpuinfo.read_text(encoding="utf-8", errors="ignore")
+            for line in text.splitlines():
+                lower = line.lower()
+                if lower.startswith(("flags", "features")) and ":" in lower:
+                    return frozenset(lower.split(":", 1)[1].split())
+        except OSError:
+            pass
+    if platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.leaf7_features"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            return frozenset(out.lower().split())
+        except Exception:
+            return frozenset()
+    return frozenset()
+
+
 def host_has_avx512() -> bool:
     """Tell whether this host has AVX-512, with its 32 registers of 64 bytes."""
-    from loopty.backends.c_isa_simd import detect_host_c_isa
-
-    return bool(detect_host_c_isa().avx512f)
+    return "avx512f" in _host_cpu_flags()
 
 
 def host_threads() -> int:

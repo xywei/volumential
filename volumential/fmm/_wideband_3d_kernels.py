@@ -5930,7 +5930,79 @@ def wideband_3d_aot_helpers_available() -> bool:
     return load_wideband_3d_aot_helpers() is not None
 
 
+#: Explicit audit rationale for every external C99 symbol retained in
+#: :class:`~loopty.backends.aot.AOTExternalCModule` (all pure array/loop
+#: translation stages live as multi-target Loopty ``@kernel``s above).
+EXTERNAL_C_HELPER_RATIONALE: dict[str, str] = {
+    "test_fft_235_3d_c": (
+        "Test entrypoint for mixed-radix 2/3/4/5 Stockham azimuthal FFT."
+    ),
+    "build_octree_3d_c": (
+        "Dynamic heap-allocated adaptive octree builder returning opaque C handle."
+    ),
+    "export_octree_3d_c": (
+        "Exports dynamic C struct arrays from opaque octree handle."
+    ),
+    "free_octree_3d_c": "Frees opaque heap-allocated C octree handle.",
+    "build_lists_3d_c": (
+        "Dynamic 64-bit hash-table 4-list builder returning opaque C handle."
+    ),
+    "get_list_counts_3d_c": "Reads dynamic 4-list counts from opaque C handle.",
+    "export_lists_3d_c": "Exports dynamic 4-list CSR buffers from opaque C handle.",
+    "free_lists_3d_c": "Frees opaque heap-allocated 4-list handle.",
+    "eval_p2p_list1_3d_c": (
+        "Dipole+charge List-1 P2P with Cody-Waite polynomial sincos "
+        "(charge-only paths run via Loopty @kernel)."
+    ),
+    "eval_direct_3d_c": (
+        "Dipole+charge direct 3D Helmholtz with Cody-Waite sincos "
+        "(charge-only paths run via Loopty @kernel)."
+    ),
+    "eval_p2m_low_3d_c": (
+        "Spherical Bessel Miller j_n(kr) + associated Legendre P_n^m recurrence."
+    ),
+    "eval_l2p_low_3d_c": (
+        "Spherical Bessel Miller j_n(kr) + P_n^m + gradient derivative recurrence."
+    ),
+    "eval_list3_low_3d_c": (
+        "Spherical Hankel h_n^(1)(kr) turning-point + P_n^m recurrence (List 3)."
+    ),
+    "eval_list4_low_3d_c": (
+        "Spherical Hankel h_n^(1)(kr) turning-point + P_n^m recurrence (List 4)."
+    ),
+    "eval_m2m_low_3d_c": (
+        "Quadratic SH indexing n^2+n+m with variable Wigner d_off[n] + malloc."
+    ),
+    "eval_l2l_low_3d_c": (
+        "Quadratic SH indexing n^2+n+m with variable Wigner d_off[n] + malloc."
+    ),
+    "eval_m2l_pw_axis_3d_c": (
+        "Fused 3-axis Wigner rotation + variable-ring plane-wave transfer + malloc."
+    ),
+    "eval_m2m_high_3d_c": (
+        "Fused mixed-radix 2/3/4/5 Stockham FFT + Legendre interpolation + cache."
+    ),
+    "eval_l2l_high_3d_c": (
+        "Fused mixed-radix 2/3/4/5 Stockham FFT + Legendre anterpolation + cache."
+    ),
+    "eval_low_to_high_m2m_3d_c": (
+        "Quadratic SH to high-freq signature bridge via Stockham FFT + malloc."
+    ),
+    "eval_high_to_low_l2l_3d_c": (
+        "High-freq signature to quadratic SH bridge via Stockham FFT + malloc."
+    ),
+    "eval_list3_high_3d_c": (
+        "Adaptive List-3 high-frequency Hankel turning-point recurrence + fallback."
+    ),
+    "eval_list4_high_3d_c": (
+        "Adaptive List-4 high-frequency Hankel turning-point recurrence + fallback."
+    ),
+    "set_omp_threads_3d_c": "OpenMP runtime omp_set_num_threads control.",
+}
+
+
 __all__ = [
+    "EXTERNAL_C_HELPER_RATIONALE",
     "ROKHLIN_TILE_WIDTH",
     "direct_helmholtz_3d_kernel",
     "direct_helmholtz_grad_3d_kernel",

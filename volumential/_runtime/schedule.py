@@ -266,9 +266,13 @@ def iter_csr_degree_buckets(
 
 def nat_size_handle(kern: Any, name: str) -> Any:
     """Return a Loopty ``Size`` handle for ``Nat``-promoted dimension *name*."""
-    from loopty.ir.handles import Size, _index
+    from loopty import scope
+    from loopty.ir.handles import Size
 
-    return Size(_index(kern), name)
+    root = scope(kern)
+    if name in kern.term.sizes:
+        return getattr(root.sizes, name)
+    return Size(root._index, name)
 
 
 __all__ = [
