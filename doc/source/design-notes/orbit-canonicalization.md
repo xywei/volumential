@@ -263,10 +263,10 @@ source modes once into a body-local `scratch(...)` window `x_s` that
 (`.contract(kern.x_s, lambda ti, p, s: s, memory="private")`), reusing the
 gathered source vector across all $q^d$ target nodes in the target box:
 
-```{literalinclude} ../../../volumential/tables/list1.py
+```{literalinclude} ../../../volumential/tables/list1/_kernels.py
 :language: python
 :pyobject: list1_canon_csr_cpu_staged
-:caption: volumential/tables/list1.py — list1_canon_csr_cpu_staged
+:caption: volumential/tables/list1/_kernels.py — list1_canon_csr_cpu_staged
 ```
 
 ### GPU count-free Ragged CSR kernel (`list1_canon_csr_gpu`)
@@ -276,10 +276,10 @@ On GPUs, `list1_canon_csr_gpu_schedule` assigns one workgroup per target box
 over each box's variable-length neighbor list via count-free `Ragged["pairs"]`
 CSR without allocating per-thread scratch arrays:
 
-```{literalinclude} ../../../volumential/tables/list1.py
+```{literalinclude} ../../../volumential/tables/list1/_kernels.py
 :language: python
 :pyobject: list1_canon_csr_gpu
-:caption: volumential/tables/list1.py — list1_canon_csr_gpu
+:caption: volumential/tables/list1/_kernels.py — list1_canon_csr_gpu
 ```
 
 ### 2D Laplace rank-1 $\ln(h)$ displacement factorization
@@ -292,16 +292,16 @@ factors this shift as a rank-1 pass: `list1_box_disp_mass` computes one scalar
 weighted mass per active source box, and `list1_add_disp` accumulates the
 neighbor masses across every target box's `Ragged["pairs"]` list:
 
-```{literalinclude} ../../../volumential/tables/list1.py
+```{literalinclude} ../../../volumential/tables/list1/_kernels.py
 :language: python
 :pyobject: list1_box_disp_mass
-:caption: volumential/tables/list1.py — list1_box_disp_mass
+:caption: volumential/tables/list1/_kernels.py — list1_box_disp_mass
 ```
 
-```{literalinclude} ../../../volumential/tables/list1.py
+```{literalinclude} ../../../volumential/tables/list1/_kernels.py
 :language: python
 :pyobject: list1_add_disp
-:caption: volumential/tables/list1.py — list1_add_disp
+:caption: volumential/tables/list1/_kernels.py — list1_add_disp
 ```
 
 ## Where to look
