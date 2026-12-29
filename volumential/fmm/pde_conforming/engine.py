@@ -61,6 +61,7 @@ from volumential.fmm.pde_conforming._projected_cache import (
     build_orbit_resident_projected_tables,
 )
 from volumential.fmm.pde_conforming.basis import (
+    _MAX_3D_SECOND_ORDER_HARM_DEG,
     _OctantButterflyMeta,
     _ParitySparseMatrixDev,
     _build_1d_gl_to_cheb,
@@ -68,6 +69,7 @@ from volumential.fmm.pde_conforming.basis import (
     _build_octant_butterfly_meta,
     _build_particular_solver_derivatives,
     _default_harm_deg,
+    _eval_3d_recurrence_target_basis,
     _eval_conforming_taylor_basis_numpy,
     _fmmlib_expansion_degrees,
     _fold_general_to_octant_matrix,
@@ -78,6 +80,7 @@ from volumential.fmm.pde_conforming.basis import (
     _pack_parity_matrix,
     _required_harm_deg,
     _residual_fold_tol,
+    _solid_harmonic_axis_parities_3d,
     _sparsify_projected_matrix,
     _strip_muted_bubbles_basis,
     _whole_density_particular_operator,
@@ -1758,9 +1761,35 @@ class BasePDEConformingEngine:
         )
         use_orbit_resident = use_orbit_resident or self.uses_folded_list1
 
-        # Build undifferentiated LinearPDEConformingVolumeTaylor target basis H_{deg_H}
-        deg_H = _default_harm_deg(dim, q, ref0.pde_order) if cfg.harm_deg is None else int(cfg.harm_deg)
-        required_hd = _required_harm_deg(dim, q, ref0.pde_order)
+        # Build undifferentiated target basis H_{deg_H}.
+        # For 3D Laplace/Yukawa and real-k 3D Helmholtz with deg_H > 28 (where
+        # Sumpy's monomial Taylor basis loses float64 conditioning), evaluate
+        # via the exact L^2(B^3)-orthonormal solid-harmonic / Miller
+        # spherical-Bessel recurrences.
+        can_use_recurrence_3d = (
+            dim == 3
+            and ref0.pde_order == 2
+            and (
+                ref0.pde_kind == "laplace"
+                or (
+                    ref0.pde_kind == "yukawa"
+                    and abs(complex(sigma).imag) == 0.0
+                    and float(np.real(sigma)) >= 0.0
+                )
+                or (
+                    ref0.pde_kind == "helmholtz"
+                    and abs(complex(sigma).imag) == 0.0
+                    and float(np.real(sigma)) <= 0.0
+                )
+            )
+        )
+        eff_pde_kind = ref0.pde_kind if can_use_recurrence_3d else None
+        deg_H = (
+            _default_harm_deg(dim, q, ref0.pde_order, pde_kind=eff_pde_kind)
+            if cfg.harm_deg is None
+            else int(cfg.harm_deg)
+        )
+        required_hd = _required_harm_deg(dim, q, ref0.pde_order, pde_kind=eff_pde_kind)
         if required_hd is not None and deg_H < required_hd:
             warnings.warn(
                 f"PDE-conforming harm_deg={deg_H} is below the {dim}D accuracy "
@@ -1770,20 +1799,57 @@ class BasePDEConformingEngine:
                 UserWarning,
                 skip_file_prefixes=(_PACKAGE_DIR,),
             )
-        loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(base_knl, deg_H, use_rscale=True)
-        n_tgt_H = len(loc_H)
-        if n_tgt_H > n_q:
-            raise ValueError(
-                f"PDE-conforming basis H_{deg_H} has {n_tgt_H} modes, exceeding "
-                f"{q}^{dim}={n_q} Gauss-Legendre nodes; reduce harm_deg."
+        use_recurrence_3d = (
+            can_use_recurrence_3d and deg_H > _MAX_3D_SECOND_ORDER_HARM_DEG
+        )
+        basis_dt = (
+            np.dtype(np.complex128)
+            if np.dtype(dtype).kind == "c"
+            else np.dtype(np.float64)
+        )
+        if use_recurrence_3d:
+            loc_H = None
+            n_tgt_H_raw = (deg_H + 1) * (deg_H + 1)
+            n_tgt_H = n_tgt_H_raw
+            if n_tgt_H > n_q:
+                raise ValueError(
+                    f"PDE-conforming basis H_{deg_H} has {n_tgt_H} modes, exceeding "
+                    f"{q}^{dim}={n_q} Gauss-Legendre nodes; reduce harm_deg."
+                )
+            h_ids: list[tuple[int, ...]] = []
+            h_par = _solid_harmonic_axis_parities_3d(deg_H)
+        else:
+            loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
+                base_knl, deg_H, use_rscale=True
             )
-        h_ids = list(loc_H.get_coefficient_identifiers())
-        h_par = [_mode_parity(mi) for mi in h_ids]
+            n_tgt_H_raw = len(loc_H)
+            n_tgt_H = n_tgt_H_raw
+            if n_tgt_H > n_q:
+                raise ValueError(
+                    f"PDE-conforming basis H_{deg_H} has {n_tgt_H} modes, exceeding "
+                    f"{q}^{dim}={n_q} Gauss-Legendre nodes; reduce harm_deg."
+                )
+            h_ids = list(loc_H.get_coefficient_identifiers())
+            h_par = [_mode_parity(mi) for mi in h_ids]
+
+        def _probe_raw_vh(b_l: float | None, lv: int | None) -> np.ndarray:
+            if use_recurrence_3d:
+                return _eval_3d_recurrence_target_basis(
+                    pts_c_unit,
+                    deg_H,
+                    ref0.pde_kind,
+                    sigma=sigma,
+                    box_extent=b_l,
+                    out_dtype=basis_dt,
+                )
+            return probe_conforming_basis(
+                loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H_raw, b_l, lv
+            )
 
         def _make_vh_raw_and_orth(
             b_l: float | None, lv: int | None
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int]]:
-            v_mat = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv)
+            v_mat = _probe_raw_vh(b_l, lv)
             p_mat, q_orth, p_orth, q_par = _build_equilibrated_projector_with_orthonormal(
                 v_mat, w_c_unit, deg_H, q, dim, col_parities=h_par
             )
@@ -1830,7 +1896,7 @@ class BasePDEConformingEngine:
 
         if use_orbit_resident:
             if is_homogeneous:
-                v_raw_u = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, None, None)
+                v_raw_u = _probe_raw_vh(None, None)
                 bd_u = build_bd_equivariant_target_basis(v_raw_u, w_c_unit, q, dim, h_par)
                 self._check_node_projection(bd_u.Q_H, bd_u.P_Q, deg_H, n_basis_cols=v_raw_u.shape[1])
                 n_tgt_H = bd_u.n_orth
@@ -1844,7 +1910,7 @@ class BasePDEConformingEngine:
                 bd_by_lev = {}
                 for lv in active_tgt_levels:
                     b_l = float(root_extent) * (0.5**lv)
-                    v_raw_lv = probe_conforming_basis(loc_H, base_knl, pts_c_unit, deg_H, n_tgt_H, b_l, lv)
+                    v_raw_lv = _probe_raw_vh(b_l, lv)
                     bd_by_lev[lv] = build_bd_equivariant_target_basis(v_raw_lv, w_c_unit, q, dim, h_par)
                 par_sigs = {(bd_lv.n_orth, bd_lv.q_par) for bd_lv in bd_by_lev.values()}
                 if len(par_sigs) <= 1 and bd_by_lev:
@@ -1854,7 +1920,7 @@ class BasePDEConformingEngine:
                     for lv in active_tgt_levels:
                         b_l = float(root_extent) * (0.5**lv)
                         bd_lv = bd_by_lev[lv]
-                        self._check_node_projection(bd_lv.Q_H, bd_lv.P_Q, deg_H, n_basis_cols=len(h_ids))
+                        self._check_node_projection(bd_lv.Q_H, bd_lv.P_Q, deg_H, n_basis_cols=n_tgt_H_raw)
                         V_H_base_by_lev[lv], P_H_base_by_lev[lv] = bd_lv.Q_H, bd_lv.P_Q
                         V_H_oct_by_lev_dev[lv] = self._fold_and_pack_octant(
                             bd_lv.Q_H, tgt_par_eff, self.dtype, oct_meta=oct_meta
@@ -2095,6 +2161,7 @@ class BasePDEConformingEngine:
             "w_c_unit": w_c_unit,
             "V_src": V_src,
             "h_ids": h_ids,
+            "target_basis_is_sumpy_taylor": not use_recurrence_3d,
             "tgt_par": tgt_par_eff,
             "m_h_to_q_unit": m_h_to_q_unit,
             "m_h_to_q_by_lev": m_h_to_q_by_lev,
@@ -2369,6 +2436,14 @@ class BasePDEConformingEngine:
         def rounded(name: str, x: np.ndarray) -> np.ndarray:
             """Return *x* after a round trip through binary16."""
             x_f32 = hold(f"leaf {name} f32", x, np.float32)
+            # Flush float32 subnormals before per-box FP16 rescaling so a
+            # dynamically negligible tail box never produces a subnormal scale
+            # whose reciprocal 1/scale overflows to +inf / NaN.
+            x_f32 = flush_fp32_subnormals_native_c(
+                x_f32,
+                out=empty(f"leaf {name} f32 ftz", x_f32.shape, np.float32),
+                thresh_buf=empty(f"leaf {name} f32 ftz thresh", (1,), np.float32),
+            )
             bits, scales = per_box_rescale_native_c(x_f32, temporary=True)
             return per_box_unscale_native_c(
                 bits, scales, out=empty(f"leaf {name} f16", x.shape, np.float32)
@@ -2773,8 +2848,12 @@ class BasePDEConformingEngine:
                     )
                     evt = cl.enqueue_marker(queue)
                 else:
+                    f32_tiny = float(np.finfo(np.float32).tiny)
+                    f_f32_h = np.where(
+                        np.abs(f_host) >= f32_tiny, f_host, 0.0
+                    ).astype(np.float32)
                     f_f32 = cla.to_device(
-                        queue, np.ascontiguousarray(f_host.astype(np.float32))
+                        queue, np.ascontiguousarray(f_f32_h)
                     )
                     bits_f, sc_f, evt = per_box_rescale_device(
                         queue, f_f32.reshape(n_act, self.n_q), transform=tf, allocator=alloc
@@ -3241,8 +3320,12 @@ class BasePDEConformingEngine:
                     )
                     evt = cl.enqueue_marker(queue)
                 else:
+                    f32_tiny = float(np.finfo(np.float32).tiny)
+                    f_f32_h = np.where(
+                        np.abs(f_host) >= f32_tiny, f_host, 0.0
+                    ).astype(np.float32)
                     f_f32 = cla.to_device(
-                        queue, np.ascontiguousarray(f_host.astype(np.float32))
+                        queue, np.ascontiguousarray(f_f32_h)
                     )
                     bits_f, sc_f, evt = per_box_rescale_device(
                         queue,
@@ -4008,7 +4091,11 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 b_l = float(tree.root_extent) * (0.5**lv)
                 rs_l = float(w.level_to_rscale(lv)) if bool(getattr(loc_exp, "use_rscale", True)) else 1.0
 
-                if t_ord == 0 and (self.is_homogeneous or ord_lv >= deg_H):
+                if (
+                    common.get("target_basis_is_sumpy_taylor", True)
+                    and t_ord == 0
+                    and (self.is_homogeneous or ord_lv >= deg_H)
+                ):
                     n_copy = min(n_loc, n_raw_H)
                     if loc_ids[:n_copy] != h_ids[:n_copy]:
                         raise RuntimeError("Sumpy local expansion prefix does not match LinearPDEConforming basis")

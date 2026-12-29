@@ -521,7 +521,9 @@ def test_memory_limit_is_kept(q, level, limit, density, monkeypatch) -> None:
 def test_memory_limit_counts_the_whole_table() -> None:
     """A table keeps no dense operator of its build next to its factors."""
     clear_fast_native_volume_table_cache()
-    q, limit = 12, 23_000_000
+    # At q=12 (harm_deg=24) the factored table estimates ~26.7 MB, whereas
+    # retaining any dense q^3 x q^3 operator adds ~24 MB (~50 MB total).
+    q, limit = 12, 28_000_000
     solver = FastNativeVolumeFMM(
         level=1, quad_order=q, near_field="pde", near_field_max_bytes=limit
     )

@@ -3367,21 +3367,37 @@ class FastNativeVolumeFMM:
                             u_modes_2d,
                         )
 
-            # 3. Fused 8-parity octant butterfly decode in a single Loopty pass
+            # 3. Fused 8-parity octant butterfly decode (parallel across parities)
+            from volumential.fmm.list1_factored_table import (
+                _get_blas_thread_pool,
+            )
+
             n_oct = int(fl1._u_oct_by_par[0].shape[0])
             u_flat = u_modes.reshape(self.n_boxes, m_tgt)
             c_flat = cheb_raw.reshape(self.n_boxes, self.n_q)
             oct_all = np.zeros((8, self.n_boxes, n_oct), dtype=np.float64)
-            for p in range(8):
+            u_oct_by_par = fl1._u_oct_by_par
+            s_oct_by_par = fl1._s_raw_oct_by_par
+
+            def _decode_parity(p: int) -> None:
                 cols_p = fl1._tgt_par_indices[p]
                 if cols_p.size:
-                    oct_all[p] = u_flat[:, cols_p] @ fl1._u_oct_by_par[p].T
-                if fl1._s_raw_oct_by_par is not None:
+                    np.matmul(
+                        u_flat[:, cols_p], u_oct_by_par[p].T, out=oct_all[p]
+                    )
+                if s_oct_by_par is not None:
                     c_cols_p = fl1._cheb_par_indices[p]
                     if c_cols_p.size:
-                        oct_all[p] += (
-                            c_flat[:, c_cols_p] @ fl1._s_raw_oct_by_par[p].T
-                        )
+                        oct_all[p] += c_flat[:, c_cols_p] @ s_oct_by_par[p].T
+
+            _n_workers, pool = _get_blas_thread_pool()
+            if pool is not None and self.n_boxes * n_oct >= 4096:
+                futs = [pool.submit(_decode_parity, p) for p in range(8)]
+                for fut in futs:
+                    fut.result()
+            else:
+                for p in range(8):
+                    _decode_parity(p)
             out = np.empty((self.n_boxes, self.n_q), dtype=np.float64)
             _run_octant_decode_loopty(
                 oct_all,
@@ -3541,23 +3557,27 @@ class FastNativeVolumeFMM:
                     else:
                         f_boxes_w = f_boxes
 
-                    # Single BLAS GEMM P2M (unit GL weights folded into _p2m_w_mat)
+                    # Parallel row-sharded BLAS GEMM P2M
+                    from volumential.fmm.list1_factored_table import (
+                        _parallel_matmul,
+                    )
+
                     t0 = time.perf_counter()
                     leaf_mpoles = self._solver_calls.empty(
                         f"mpole {self.level}",
                         (self.n_boxes, self._p2m_w_mat.shape[1]),
                         w_dt,
                     )
-                    np.matmul(f_boxes_w, self._p2m_w_mat, out=leaf_mpoles)
+                    _parallel_matmul(f_boxes_w, self._p2m_w_mat, out=leaf_mpoles)
                     t_p2m = time.perf_counter() - t0
 
                     leaf_locals, t_m2m, t_m2l, t_l2l = (
                         self._hierarchy.run_m2m_m2l_l2l(leaf_mpoles)
                     )
 
-                    # Single BLAS GEMM L2P + FP64 rescaling by f_scale * box_vol
+                    # Parallel row-sharded BLAS GEMM L2P + FP64 rescaling
                     t0 = time.perf_counter()
-                    u_far_2d = leaf_locals @ self._l2p_mat_t
+                    u_far_2d = _parallel_matmul(leaf_locals, self._l2p_mat_t)
                     t_l2p = time.perf_counter() - t0
                     u_far_f64 = np.asarray(u_far_2d, dtype=np.float64)
                     if self._box_vol != 1.0:

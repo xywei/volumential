@@ -2108,19 +2108,20 @@ def select_exp_m2l_order(tol: float, *, kappa_b: float = 0.0) -> int:
     """Select spherical-harmonic expansion order :math:`p` achieving relative error
     ``< tol``.
 
-    Uses the 3D FMM multipole convergence rate :math:`(\\sqrt{3}/3)^p = 3^{-p/2}`
-    (tightened slightly for safety across corner List-2/List-3/List-4 boxes and
-    moderate Yukawa screening).
+    Calibrated to the 3D cubic-box List-2 multipole/local convergence rate
+    (~``0.525`` per harmonic degree across ``tol = 1e-2 .. 1e-12``, capped at
+    ``p = 36`` so ``(p + 1)^2 = 1369`` stays within the compiled SH buckets
+    while reaching ``< 1e-12`` on order-16 volume grids).
     """
     tol_f = float(tol)
     if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
         raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")
-    # Calibrated 3D volume FMM multipole convergence rate (~0.305 effective
-    # geometric factor across L=2..7, giving >10x safety margin at 1e-2..1e-12:
-    # 1e-2->5, 1e-3->7, 1e-5->11, 1e-6->13, 1e-9->18, 1e-12->24).
-    base_p = math.ceil(math.log(0.5 * tol_f) / math.log(0.305))
+    # Measured 3D volume FMM List-2 error scales as ~0.02 * (0.525)^p across
+    # p = 7..36 (1e-2->4, 1e-3->7, 1e-5->12, 1e-6->16, 1e-7->19, 1e-8->23,
+    # 1e-9->26, 1e-10->30, 1e-11->33, 1e-12->36).
+    base_p = math.ceil(math.log(50.0 * tol_f) / math.log(0.525))
     extra = math.ceil(0.35 * max(0.0, float(kappa_b)))
-    return max(4, min(26, base_p + extra))
+    return max(4, min(36, base_p + extra))
 
 
 # }}}
@@ -9387,13 +9388,57 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         if src_func is None:
             src_func = src_weights
 
+        # For narrow-precision (FP32 / FP16) linear solves, rescale globally
+        # extreme inputs (outside [1e-34, 1e34]) to unit peak magnitude so
+        # neither far-field nor near-field stages underflow or overflow.
+        global_scale = 1.0
+        if self.work_dtype == np.dtype(np.float32):
+            from volumential._runtime.precision import compute_linear_rescale_factor
+
+            def _as_host_list(val: Any) -> list[np.ndarray]:
+                if isinstance(val, np.ndarray) and val.dtype == object:
+                    return [np.asarray(to_host(self.queue, x)) for x in val]
+                if isinstance(val, (list, tuple)):
+                    return [np.asarray(to_host(self.queue, x)) for x in val]
+                return [np.asarray(to_host(self.queue, val))]
+
+            def _scale_field(val: Any, factor: float) -> Any:
+                if isinstance(val, np.ndarray) and val.dtype == object:
+                    return obj_array_1d([_scale_field(x, factor) for x in val])
+                if isinstance(val, (list, tuple)):
+                    return type(val)(_scale_field(x, factor) for x in val)
+                if isinstance(val, cla.Array):
+                    return cla.to_device(
+                        self.queue,
+                        np.ascontiguousarray(
+                            np.asarray(to_host(self.queue, val), dtype=self.dtype)
+                            * factor
+                        ),
+                    )
+                return np.ascontiguousarray(
+                    np.asarray(val, dtype=self.dtype) * factor
+                )
+
+            host_inputs = _as_host_list(src_weights)
+            if src_func is not src_weights:
+                host_inputs.extend(_as_host_list(src_func))
+            if any(np.dtype(a.dtype).itemsize > 4 for a in host_inputs):
+                global_scale = compute_linear_rescale_factor(host_inputs)
+            if global_scale != 1.0:
+                inv_scale = 1.0 / global_scale
+                same_obj = src_func is src_weights
+                src_weights = _scale_field(src_weights, inv_scale)
+                src_func = (
+                    src_weights if same_obj else _scale_field(src_func, inv_scale)
+                )
+
         # When running with cached per-level ExpM2L plans, avoid per-solve
         # ephemeral List-2 CSR rebuilds by invoking drive_native_fmm when
         # list1_only / explicit_csr or directly driving our cached stages.
         if list1_only or self.native_plan.resolved_mode == "explicit_csr":
             # Nothing is kept here, but a second thread has to wait.
             with self._solver_calls.solving(keep=False):
-                return drive_native_fmm(
+                out = drive_native_fmm(
                     self.native_plan,
                     self,
                     src_weights,
@@ -9410,6 +9455,9 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                     canonical_src_weights=canonical_src_weights,
                     transform=self.config.transform,
                 )
+            if global_scale != 1.0:
+                out = _scale_field(out, global_scale)
+            return out
 
         with self._solver_calls.solving(keep=not self.native_plan.out_of_core):
             result = self._solve_in_memory(
@@ -9423,7 +9471,10 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 check_finite=check_finite,
                 canonical_src_weights=canonical_src_weights,
             )
-            return self._solver_calls.release(result)
+            out = self._solver_calls.release(result)
+            if global_scale != 1.0:
+                out = _scale_field(out, global_scale)
+            return out
 
     def _solve_in_memory(
         self,

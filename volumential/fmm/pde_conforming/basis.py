@@ -194,18 +194,103 @@ def _add_deriv_axes(alpha: tuple[int, ...], *axes: int) -> tuple[int, ...]:
 
 
 _MAX_3D_SECOND_ORDER_HARM_DEG = 28
+_MAX_3D_RECURRENCE_HARM_DEG = 48
+_RECURRENCE_3D_PDE_KINDS = frozenset({"laplace", "yukawa", "helmholtz"})
 
 
-def _required_harm_deg(dim: int, q: int, pde_order: int) -> int | None:
-    """Return the 3D target-degree rule ``min(3*q - 5, 28)``, or ``None``."""
+def _solid_harmonic_axis_parities_3d(order: int) -> list[int]:
+    """Return 3-bit ``(x, y, z)`` parity masks for 3D solid harmonics ``n=0..order``.
+
+    Matches the ``idx(n, m) = n * (n + 1) + m`` ordering of
+    :func:`volumential.fmm.pde_recurrence.recurrences.eval_laplace_3d`,
+    :func:`~volumential.fmm.pde_recurrence.recurrences.eval_yukawa_3d`, and
+    :func:`~volumential.fmm.pde_recurrence.recurrences.eval_helmholtz_3d`.
+    """
+    p = int(order)
+    parities = [0] * ((p + 1) * (p + 1))
+    for n in range(p + 1):
+        for m in range(-n, n + 1):
+            am = abs(m)
+            z_par = (n - am) & 1
+            if m >= 0:
+                x_par = am & 1
+                y_par = 0
+            else:
+                x_par = (am + 1) & 1
+                y_par = 1
+            parities[n * (n + 1) + m] = x_par | (y_par << 1) | (z_par << 2)
+    return parities
+
+
+def _eval_3d_recurrence_target_basis(
+    pts_c_unit: np.ndarray,
+    deg_h: int,
+    pde_kind: str,
+    *,
+    sigma: float | complex = 0.0,
+    box_extent: float | None = None,
+    out_dtype: np.dtype[Any] | None = None,
+) -> np.ndarray:
+    """Evaluate a well-conditioned 3D second-order PDE basis on ``[-1/2, 1/2]^3``.
+
+    Uses the :math:`L^2(\\hat{B}^3)`-orthonormal solid-harmonic and Miller
+    spherical-Bessel recurrences in
+    :mod:`volumential.fmm.pde_recurrence.recurrences`, avoiding the high-degree
+    monomial Taylor conditioning limit above degree 28.
+    """
+    from volumential.fmm.pde_recurrence.recurrences import (
+        eval_helmholtz_3d,
+        eval_laplace_3d,
+        eval_yukawa_3d,
+    )
+
+    dt = np.dtype(np.float64) if out_dtype is None else np.dtype(out_dtype)
+    pts_t = np.ascontiguousarray(pts_c_unit.T, dtype=np.float64)
+    rad = 0.5 * math.sqrt(3.0)
+    if pde_kind == "laplace":
+        v_mat = eval_laplace_3d(pts_t, int(deg_h), radius=rad, equilibrate=True)
+    elif pde_kind == "yukawa":
+        b_l = 1.0 if box_extent is None else float(box_extent)
+        kappa_unit = math.sqrt(max(0.0, float(np.real(sigma)))) * b_l
+        v_mat = eval_yukawa_3d(
+            pts_t, int(deg_h), kappa_unit, radius=rad, equilibrate=True
+        )
+    elif pde_kind == "helmholtz":
+        b_l = 1.0 if box_extent is None else float(box_extent)
+        k_unit = math.sqrt(max(0.0, -float(np.real(sigma)))) * b_l
+        v_mat = eval_helmholtz_3d(
+            pts_t, int(deg_h), k_unit, radius=rad, equilibrate=True
+        )
+    else:
+        raise ValueError(f"Unsupported 3D recurrence pde_kind={pde_kind!r}")
+    assert isinstance(v_mat, np.ndarray)
+    return np.ascontiguousarray(v_mat, dtype=dt)
+
+
+def _required_harm_deg(
+    dim: int, q: int, pde_order: int, *, pde_kind: str | None = None
+) -> int | None:
+    """Return the 3D target-degree rule ``min(3*q - 5, max_deg)``, or ``None``.
+
+    For 3D Laplace/Yukawa/Helmholtz (which use stable spherical-harmonic /
+    spherical-Bessel recurrences), ``max_deg = 48`` so ``3*q - 5`` is preserved
+    up to ``q = 17``; generic Sumpy monomial Taylor bases cap at ``28``.
+    """
     if dim == 3 and pde_order == 2 and q >= 3:
-        return min(3 * q - 5, _MAX_3D_SECOND_ORDER_HARM_DEG)
+        max_deg = (
+            _MAX_3D_RECURRENCE_HARM_DEG
+            if pde_kind in _RECURRENCE_3D_PDE_KINDS
+            else _MAX_3D_SECOND_ORDER_HARM_DEG
+        )
+        return min(3 * q - 5, max_deg)
     return None
 
 
-def _default_harm_deg(dim: int, q: int, pde_order: int) -> int:
+def _default_harm_deg(
+    dim: int, q: int, pde_order: int, *, pde_kind: str | None = None
+) -> int:
     """Return default conforming target degree :math:`p` for (*dim*, *q*, *pde_order*)."""
-    required = _required_harm_deg(dim, q, pde_order)
+    required = _required_harm_deg(dim, q, pde_order, pde_kind=pde_kind)
     if required is not None:
         return required
     if pde_order == 2:
