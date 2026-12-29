@@ -1299,9 +1299,16 @@ def _setup_common_impl(
         device_kind=tf_kind_svd,
         orbit_resident=use_orbit_resident,
     )
-    if eff_svd_tol is not None and cfg.orbit_svd_tol == "auto":
-        # Scale the automatic modal SVD cutoff by the exact 2->inf nodal
-        # amplification norm ||V_H||_{2->inf} of the target basis (which
+    if (
+        eff_svd_tol is not None
+        and cfg.orbit_svd_tol == "auto"
+        and use_orbit_resident
+    ):
+        # Orbit-resident SVD compresses the modal matrix T_orb directly
+        # (unlike the expanded-case path, which already weights by the
+        # Euclidean QR factor R_H of V_H so nodal L^2/L^inf error is bounded
+        # directly). Scale the automatic modal SVD cutoff by the exact 2->inf
+        # nodal amplification norm ||V_H||_{2->inf} of the target basis (which
         # grows as ~0.15*q^3 in 3D, e.g. ~164 at q=10) so pointwise L^inf
         # error stays within the requested tolerance on multi-scale sources.
         v_mats = (
