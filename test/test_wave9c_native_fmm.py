@@ -51,7 +51,7 @@ from volumential.tables.table import DuffyBuildConfig
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_NATIVE_DRIVER_PATH = _REPO_ROOT / "volumential" / "fmm" / "native_driver.py"
+_NATIVE_DRIVER_DIR = _REPO_ROOT / "volumential" / "fmm" / "native_driver"
 
 
 @lru_cache(maxsize=1)
@@ -187,25 +187,30 @@ def _make_sumpy_point_wrangler(
 
 
 def test_native_driver_zero_boxtree_and_loopy_imports() -> None:
-    """``native_driver.py`` has zero imports of ``boxtree`` or raw ``loopy``."""
-    src = _NATIVE_DRIVER_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(_NATIVE_DRIVER_PATH))
+    """``native_driver`` package has zero imports of ``boxtree`` or raw ``loopy``."""
+    py_files = sorted(_NATIVE_DRIVER_DIR.glob("*.py"))
+    assert py_files, f"No Python files found in {_NATIVE_DRIVER_DIR}"
     forbidden = {"boxtree", "loopy"}
     violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".")[0]
+    for path in py_files:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in forbidden:
+                        violations.append(
+                            f"{path.name}:{node.lineno}: import {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
                 if root in forbidden:
-                    violations.append(f"line {node.lineno}: import {alias.name}")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".")[0]
-            if root in forbidden:
-                violations.append(
-                    f"line {node.lineno}: from {node.module} import ..."
-                )
-    assert not violations, "Forbidden imports in native_driver.py:\n" + "\n".join(
-        violations
+                    violations.append(
+                        f"{path.name}:{node.lineno}: from {node.module} import ..."
+                    )
+    assert not violations, (
+        "Forbidden imports in native_driver subpackage:\n" + "\n".join(violations)
     )
 
 

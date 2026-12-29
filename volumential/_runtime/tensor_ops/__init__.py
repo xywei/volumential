@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: MIT
+"""Generic device-resident tensor and particle primitives on ``loopty``.
+
+Provides clean top-level polymorphic ``loopty.kernel`` (single-stage and
+multi-stage) definitions and device-resident OpenCL wrappers shared by
+wranglers and DMK:
+
+- :func:`contract_axis` and fused ``__local``/private :func:`tensor_contract_nd`,
+- :func:`gather_boxes` and :func:`scatter_boxes`,
+- :func:`gather_leaf_particles` and :func:`scatter_add_leaf_particles`,
+- :func:`copy_2d_contiguous`, :func:`invert_permutation`,
+  :func:`count_out_of_range`, :func:`count_indexed_mismatch`,
+  :func:`modulo_int`, :func:`expand_csr_row_ids`, and :func:`permute_leaf_dofs`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+
+from volumential._runtime.device import cl as cl, cla as cla
+from volumential._runtime.tensor_ops._common import (
+    _DEFAULT_3D_BOX_MAX_WG as _DEFAULT_3D_BOX_MAX_WG,
+    _DEFAULT_GPU_MAX_WG as _DEFAULT_GPU_MAX_WG,
+    _DEFAULT_LOCAL_MEM_CAP as _DEFAULT_LOCAL_MEM_CAP,
+    _DEFAULT_PRIVATE_SLICE_CAP as _DEFAULT_PRIVATE_SLICE_CAP,
+    _MAX_I32_ELEMS as _MAX_I32_ELEMS,
+    T_any as T_any,
+    T_int as T_int,
+    T_mat as T_mat,
+    T_out as T_out,
+    T_w as T_w,
+    T_work as T_work,
+    T_x as T_x,
+    _choose_contract_order as _choose_contract_order,
+    _choose_multistage_contract_order as _choose_multistage_contract_order,
+    _compute_aligned_chunk_boxes as _compute_aligned_chunk_boxes,
+    _contract_axis_flops as _contract_axis_flops,
+    _decode_fp16_bits as _decode_fp16_bits,
+    _device_3d_box_wg_limits as _device_3d_box_wg_limits,
+    _device_wg_limits as _device_wg_limits,
+    _is_complex_dtype as _is_complex_dtype,
+    _local_mem_budget_bytes as _local_mem_budget_bytes,
+    _maybe_real as _maybe_real,
+    _prev_pow2 as _prev_pow2,
+    _query_device_wg_limits as _query_device_wg_limits,
+    _sub_buffer_chunk_view as _sub_buffer_chunk_view,
+    blk as blk,
+    boxes_per_wg as boxes_per_wg,
+    entries as entries,
+    inner as inner,
+    m0 as m0,
+    m1 as m1,
+    m2 as m2,
+    n as n,
+    n0 as n0,
+    n1 as n1,
+    n2 as n2,
+    n_blocks as n_blocks,
+    n_ch as n_ch,
+    n_dst as n_dst,
+    n_in as n_in,
+    n_leaves as n_leaves,
+    n_out as n_out,
+    n_pts as n_pts,
+    n_q as n_q,
+    n_rows as n_rows,
+    n_sel as n_sel,
+    n_src as n_src,
+    n_values as n_values,
+    nb as nb,
+    ncols as ncols,
+    nrows as nrows,
+    outer as outer,
+    stride as stride,
+)
+from volumential._runtime.tensor_ops.contract import (
+    _cast_mats_for_fused as _cast_mats_for_fused,
+    _get_or_transpose_a2 as _get_or_transpose_a2,
+    _try_launch_fused_3d_box as _try_launch_fused_3d_box,
+    contract_axis as contract_axis,
+    tensor_contract_nd as tensor_contract_nd,
+)
+from volumential._runtime.tensor_ops.kernels_contract import (
+    contract_2d_fwd_program as contract_2d_fwd_program,
+    contract_2d_rev_program as contract_2d_rev_program,
+    contract_2d_s0_fwd as contract_2d_s0_fwd,
+    contract_2d_s0_rev as contract_2d_s0_rev,
+    contract_2d_s1_fwd as contract_2d_s1_fwd,
+    contract_2d_s1_rev as contract_2d_s1_rev,
+    contract_3d_box_fused as contract_3d_box_fused,
+    contract_3d_fwd_program as contract_3d_fwd_program,
+    contract_3d_rev_program as contract_3d_rev_program,
+    contract_3d_s0_fwd as contract_3d_s0_fwd,
+    contract_3d_s0_rev as contract_3d_s0_rev,
+    contract_3d_s1_fwd as contract_3d_s1_fwd,
+    contract_3d_s1_rev as contract_3d_s1_rev,
+    contract_3d_s2_fwd as contract_3d_s2_fwd,
+    contract_3d_s2_fwd_t as contract_3d_s2_fwd_t,
+    contract_3d_s2_rev as contract_3d_s2_rev,
+    contract_3d_slab_fwd_program as contract_3d_slab_fwd_program,
+    contract_axis_kernel as contract_axis_kernel,
+    contract_last_axis_gpu_kernel as contract_last_axis_gpu_kernel,
+    pack_int_to_inexact_kernel as pack_int_to_inexact_kernel,
+    transpose_2d_kernel as transpose_2d_kernel,
+)
+from volumential._runtime.tensor_ops.kernels_ops import (
+    copy_2d_contiguous_kernel as copy_2d_contiguous_kernel,
+    count_indexed_mismatch_kernel as count_indexed_mismatch_kernel,
+    count_nonfinite_kernel as count_nonfinite_kernel,
+    count_out_of_range_kernel as count_out_of_range_kernel,
+    expand_csr_row_ids_kernel as expand_csr_row_ids_kernel,
+    gather_boxes_kernel as gather_boxes_kernel,
+    gather_leaf_particles_kernel as gather_leaf_particles_kernel,
+    gather_leaf_particles_weighted_kernel as gather_leaf_particles_weighted_kernel,
+    gather_unpack_fp16_boxes_kernel as gather_unpack_fp16_boxes_kernel,
+    invert_permutation_kernel as invert_permutation_kernel,
+    modulo_int_kernel as modulo_int_kernel,
+    per_box_absmax_tiled_kernel as per_box_absmax_tiled_kernel,
+    per_box_quantize_fp16_kernel as per_box_quantize_fp16_kernel,
+    per_box_unpack_fp16_kernel as per_box_unpack_fp16_kernel,
+    permute_leaf_factored_kernel as permute_leaf_factored_kernel,
+    permute_leaf_local_kernel as permute_leaf_local_kernel,
+    scatter_add_leaf_particles_kernel as scatter_add_leaf_particles_kernel,
+    scatter_boxes_kernel as scatter_boxes_kernel,
+)
+from volumential._runtime.tensor_ops.ops import (
+    _chunk_offsets as _chunk_offsets,
+    _is_wg_logic_error as _is_wg_logic_error,
+    _launch_1d as _launch_1d,
+    _launch_2d as _launch_2d,
+    _launch_with_wg_fallback as _launch_with_wg_fallback,
+    _resolve_out_array as _resolve_out_array,
+    _run_block_count as _run_block_count,
+    attach_transposed_2d_cache as attach_transposed_2d_cache,
+    contains_nonfinite as contains_nonfinite,
+    copy_2d_contiguous as copy_2d_contiguous,
+    count_indexed_mismatch as count_indexed_mismatch,
+    count_out_of_range as count_out_of_range,
+    expand_csr_row_ids as expand_csr_row_ids,
+    gather_boxes as gather_boxes,
+    gather_leaf_particles as gather_leaf_particles,
+    gather_unpack_fp16_boxes as gather_unpack_fp16_boxes,
+    invert_permutation as invert_permutation,
+    modulo_int as modulo_int,
+    pack_int_to_inexact as pack_int_to_inexact,
+    per_box_pack_fp16 as per_box_pack_fp16,
+    per_box_unpack_fp16 as per_box_unpack_fp16,
+    permute_leaf_dofs as permute_leaf_dofs,
+    scatter_add_leaf_particles as scatter_add_leaf_particles,
+    scatter_boxes as scatter_boxes,
+)
+from volumential._runtime.tensor_ops.schedules import (
+    _choose_3d_box_bpw as _choose_3d_box_bpw,
+    _choose_3d_box_params as _choose_3d_box_params,
+    _choose_last_axis_gpu_params as _choose_last_axis_gpu_params,
+    _fuse_3d_explicit as _fuse_3d_explicit,
+    _fuse_stages_gpu_local as _fuse_stages_gpu_local,
+    _fused_3d_box_contract_plan_cached as _fused_3d_box_contract_plan_cached,
+    _fused_3d_slab_contract_schedule_cached as _fused_3d_slab_contract_schedule_cached,  # noqa: E501
+    _fused_tensor_contract_schedule_cached as _fused_tensor_contract_schedule_cached,
+    _make_1d_sched as _make_1d_sched,
+    _make_2d_sched as _make_2d_sched,
+    _pack_int_to_inexact_schedule as _pack_int_to_inexact_schedule,
+    _prepare_fused_contract_args as _prepare_fused_contract_args,
+    _specialize_contract_program as _specialize_contract_program,
+    _warp_tail_waste as _warp_tail_waste,
+    contract_axis_schedule as contract_axis_schedule,
+    contract_last_axis_gpu_schedule as contract_last_axis_gpu_schedule,
+    copy_2d_contiguous_schedule as copy_2d_contiguous_schedule,
+    count_indexed_mismatch_schedule as count_indexed_mismatch_schedule,
+    count_nonfinite_schedule as count_nonfinite_schedule,
+    count_out_of_range_schedule as count_out_of_range_schedule,
+    expand_csr_row_ids_schedule as expand_csr_row_ids_schedule,
+    fused_3d_box_contract_plan as fused_3d_box_contract_plan,
+    fused_3d_box_contract_schedule as fused_3d_box_contract_schedule,
+    fused_3d_box_contract_spec as fused_3d_box_contract_spec,
+    fused_3d_slab_contract_schedule as fused_3d_slab_contract_schedule,
+    fused_tensor_contract_schedule as fused_tensor_contract_schedule,
+    gather_boxes_schedule as gather_boxes_schedule,
+    gather_leaf_particles_schedule as gather_leaf_particles_schedule,
+    gather_unpack_fp16_boxes_schedule as gather_unpack_fp16_boxes_schedule,
+    invert_permutation_schedule as invert_permutation_schedule,
+    modulo_int_schedule as modulo_int_schedule,
+    per_box_absmax_schedule as per_box_absmax_schedule,
+    per_box_quantize_fp16_schedule as per_box_quantize_fp16_schedule,
+    per_box_unpack_fp16_schedule as per_box_unpack_fp16_schedule,
+    permute_leaf_factored_schedule as permute_leaf_factored_schedule,
+    permute_leaf_local_schedule as permute_leaf_local_schedule,
+    scatter_add_leaf_particles_schedule as scatter_add_leaf_particles_schedule,
+    scatter_boxes_schedule as scatter_boxes_schedule,
+    transpose_2d_schedule as transpose_2d_schedule,
+)
+
+
+for _export_name, _export_obj in list(globals().items()):
+    if (
+        not _export_name.startswith("_")
+        and _export_obj is not None
+        and getattr(_export_obj, "__module__", "").startswith(f"{__name__}.")
+    ):
+        with contextlib.suppress(AttributeError, TypeError):
+            _export_obj.__module__ = __name__
+del _export_name, _export_obj
