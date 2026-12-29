@@ -16,6 +16,7 @@ from volumential.fmm.cutcell_high_order_bvp import (
     _closest_point_on_surface,
     _eval_monomial_3d,
     _resolve_cutcell_quadrature_orders,
+    _toroidal_duffy_config,
     build_cutcell_boundary_quadrature,
     build_intrinsic_bie_operator,
     fit_legendre_agglomerated_extension,
@@ -229,7 +230,9 @@ def test_fallback_host_nearer_fit_and_distant_warning() -> None:
         f"worst-misfit host dist={worst_misfit_host_dist_h:.2f} h"
     )
 
-    # Distant host_agglomeration fallback must emit a UserWarning
+    # Distant host_agglomeration fallback must emit a UserWarning when
+    # extrapolating a non-trivial oscillatory source, but stay silent on a
+    # constant source where extrapolation error is machine zero.
     thin_torus = make_torus_domain(1.0, 0.18)
     c_t, h_t, is_int_t, is_cut_t = _classify_grid_boxes(thin_torus, 6)
     with pytest.warns(UserWarning, match="distant host_agglomeration"):
@@ -238,7 +241,7 @@ def test_fallback_host_nearer_fit_and_distant_warning() -> None:
                 bc_t,
                 h_t,
                 thin_torus,
-                lambda pts: np.ones(len(pts), dtype=np.float64),
+                lambda pts: np.cos(8.0 * pts[:, 0]),
                 8,
                 interior_box_centers=c_t[is_int_t],
             )
@@ -247,6 +250,21 @@ def test_fallback_host_nearer_fit_and_distant_warning() -> None:
                 and float(np.linalg.norm(fit_t.host_center - bc_t) / h_t) > 0.75
             ):
                 break
+
+    with warnings.catch_warnings(record=True) as caught_const:
+        warnings.simplefilter("always")
+        for bc_t in c_t[is_cut_t][:12]:
+            fit_legendre_agglomerated_extension(
+                bc_t,
+                h_t,
+                thin_torus,
+                lambda pts: np.ones(len(pts), dtype=np.float64),
+                8,
+                interior_box_centers=c_t[is_int_t],
+            )
+    assert not any(
+        "distant host_agglomeration" in str(w.message) for w in caught_const
+    )
 
 
 def test_bvp_default_mode_and_noise_regularization_in_fused_cap_bie() -> None:
@@ -492,6 +510,32 @@ def test_unresolved_source_fit_residual_and_warning() -> None:
     assert res_lo.max_fit_residual < 1e-12
     assert not any("max_fit_residual" in str(w.message) for w in caught)
 
+    # Moderate-frequency ball: k=4 stays silent, k=6 warns on residual > 5e-5
+    with warnings.catch_warnings(record=True) as caught_k4:
+        warnings.simplefilter("always")
+        res_k4 = solve_cutcell_volume_potential_3d(
+            ball,
+            lambda pts: np.cos(4.0 * pts[:, 0]),
+            tgts,
+            n_per_axis=8,
+            degree=8,
+            quad_order=10,
+            sinh_n_per=10,
+        )
+    assert res_k4.max_fit_residual < 5e-5
+    assert not any("max_fit_residual" in str(w.message) for w in caught_k4)
+    with pytest.warns(UserWarning, match="max_fit_residual"):
+        res_k6 = solve_cutcell_volume_potential_3d(
+            ball,
+            lambda pts: np.cos(6.0 * pts[:, 0]),
+            tgts,
+            n_per_axis=8,
+            degree=8,
+            quad_order=10,
+            sinh_n_per=10,
+        )
+    assert res_k6.max_fit_residual > 5e-5
+
 
 def test_domain_name_is_not_geometry_dispatch_switch() -> None:
     """Geometry dispatch uses validated geometry_kind, never SmoothDomain3D.name."""
@@ -547,3 +591,299 @@ def test_domain_name_is_not_geometry_dispatch_switch() -> None:
     renamed_ball = dataclasses.replace(make_ball_domain(1.0), name="custom_sphere")
     op = build_intrinsic_bie_operator(renamed_ball, bie_order=8)
     assert op.domain_name == "ball"
+
+
+def test_grazing_torus_ring_area_potential_and_bounded_cost() -> None:
+    """1D critical ridge (torus top circle grazing faces) is accurate and fast."""
+    dom = make_torus_domain(1.0, 0.35)
+    span = float(np.max(dom.bbox_max - dom.bbox_min))
+    h_grid = 1.16 * span / 8.0
+    exact_area = 4.0 * math.pi * math.pi * 1.0 * 0.35
+    exact_vol = 2.0 * math.pi * math.pi * 1.0 * (0.35**2)
+
+    for t_frac in (1e-4, 1e-5, 1e-8):
+        off = np.mod(
+            np.array([1.0, 0.0, 0.35], dtype=np.float64)
+            - np.array([0.31, 0.43, t_frac], dtype=np.float64) * h_grid
+            - (dom.bbox_min - 0.08 * span),
+            h_grid,
+        )
+        centers, hb, is_int, is_cut = _classify_grid_boxes(
+            dom, 8, grid_offset=off
+        )
+        tot_area = 0.0
+        tot_vol = float(is_int.sum()) * (hb**3)
+        max_box_pts = 0
+        max_def = 0.0
+        for bc in centers[is_cut]:
+            bq = build_cutcell_boundary_quadrature(bc, hb, dom, quad_order=12)
+            tot_area += float(np.sum(bq.cap_weights))
+            tot_vol += bq.volume_fraction * (hb**3)
+            npts = (
+                len(bq.in_face_weights)
+                + len(bq.ext_face_weights)
+                + len(bq.cap_weights)
+            )
+            max_box_pts = max(max_box_pts, npts)
+            max_def = max(max_def, bq.divergence_defect)
+
+        area_rel = abs(tot_area - exact_area) / exact_area
+        assert area_rel < 1e-10, f"t={t_frac:.0e}: area rel err={area_rel:.2e}"
+        assert abs(tot_vol - exact_vol) / exact_vol < 1e-9
+        assert max_def < 1e-9, f"t={t_frac:.0e}: max_def={max_def:.2e}"
+        assert max_box_pts < 60_000, (
+            f"t={t_frac:.0e}: ridge point explosion max_box_pts={max_box_pts}"
+        )
+
+    # Full volume potential invariance across grazing ring heights
+    k_vec = np.array([0.7, 0.5, -0.4], dtype=np.float64)
+
+    def src_fn(pts: np.ndarray) -> np.ndarray:
+        return np.cos(pts @ k_vec)
+
+    tgts = np.array(
+        [[0.0, 1.0, 0.1], [-1.0, 0.1, 0.1], [0.7, 0.7, 0.0]], dtype=np.float64
+    )
+    u_ref_0 = -0.181413946944
+    for t_frac in (1e-4, 1e-5):
+        off = np.mod(
+            np.array([1.0, 0.0, 0.35], dtype=np.float64)
+            - np.array([0.31, 0.43, t_frac], dtype=np.float64) * h_grid
+            - (dom.bbox_min - 0.08 * span),
+            h_grid,
+        )
+        res = solve_cutcell_volume_potential_3d(
+            dom, src_fn, tgts, n_per_axis=8, grid_offset=off
+        )
+        rel_err = abs(float(res.potentials[0]) - u_ref_0) / abs(u_ref_0)
+        assert rel_err < 1e-9, (
+            f"ring potential t={t_frac:.0e}: got {res.potentials[0]:.12f}, "
+            f"rel_err={rel_err:.2e}"
+        )
+        assert res.max_divergence_defect < 1e-9
+
+
+def test_wavy_torus_default_bie_resolution_and_offnode_warning() -> None:
+    """Default BIE nodes scale with wave count and warn on off-node residual."""
+
+    def u_smooth(pts: np.ndarray) -> np.ndarray:
+        return (
+            np.exp(1.3 * pts[:, 2]) * np.sin(1.3 * pts[:, 0])
+            + 0.4 * pts[:, 0] * pts[:, 1]
+        )
+
+    rng = np.random.default_rng(1)
+    q_uv = rng.uniform(0.0, 1.0, size=(24, 2))
+    depths = np.concatenate(
+        [
+            10.0 ** rng.uniform(-5.0, math.log10(0.15), size=16),
+            rng.uniform(0.15, 0.95, size=8),
+        ]
+    )
+
+    for r_min, amp, m_w, n_w in ((0.15, 0.015, 6, 2), (0.35, 0.07, 5, 3)):
+        dom = make_wavy_torus_domain(1.0, r_min, amp, m_w, n_w)
+        assert dom.surface_parametrization is not None
+        y_s, nu_s, _ = dom.surface_parametrization(q_uv[:, 0], q_uv[:, 1])
+        x_t = y_s - ((r_min - amp) * depths)[:, None] * nu_s
+
+        op = build_intrinsic_bie_operator(dom)
+        g_vals = u_smooth(op.boundary_points)
+        u_eval, _ = op.solve_and_evaluate(g_vals, x_t)
+        rel_err = float(
+            np.max(np.abs(u_eval - u_smooth(x_t))) / np.max(np.abs(g_vals))
+        )
+        with warnings.catch_warnings(record=True) as caught_ok:
+            warnings.simplefilter("always")
+            off_res = op.evaluate_offnode_residual(
+                g_vals, u_smooth(op.offnode_boundary_points)
+            )
+        assert rel_err < 1e-9, f"({r_min},{amp},{m_w},{n_w}) err={rel_err:.2e}"
+        assert off_res < 1e-8
+        assert not any("bie_offnode_residual" in str(w.message) for w in caught_ok)
+
+        # Unresolved near-pole boundary data must emit UserWarning
+        pole = (1.3 + r_min + amp) * np.array(
+            [math.cos(1.0), math.sin(1.0), 0.0], dtype=np.float64
+        )
+
+        def u_pole(pts: np.ndarray, p: np.ndarray = pole) -> np.ndarray:
+            return 1.0 / np.linalg.norm(pts - p[None, :], axis=1)
+
+        g_pole = u_pole(op.boundary_points)
+        with pytest.warns(UserWarning, match="bie_offnode_residual"):
+            off_pole = op.evaluate_offnode_residual(
+                g_pole, u_pole(op.offnode_boundary_points)
+            )
+        assert off_pole > 1e-8
+
+    # solve_cutcell_bvp_3d must also warn when bie_offnode_residual > 1e-8
+    torus = make_torus_domain(1.0, 0.35)
+    pole_bvp = np.array([1.55, 0.0, 0.0], dtype=np.float64)
+
+    def u_near_pole(pts: np.ndarray) -> np.ndarray:
+        return 1.0 / np.linalg.norm(pts - pole_bvp[None, :], axis=1)
+
+    with pytest.warns(UserWarning, match="bie_offnode_residual"):
+        res_bvp = solve_cutcell_bvp_3d(
+            torus,
+            lambda pts: np.zeros(len(pts), dtype=np.float64),
+            u_near_pole,
+            np.array([[1.0, 0.0, 0.0]], dtype=np.float64),
+            n_per_axis=4,
+            degree=4,
+            mode="extension_only",
+            bie_order=16,
+            duffy_order=16,
+            quad_order=8,
+            sinh_n_per=8,
+        )
+    assert res_bvp.bie_offnode_residual > 1e-8
+
+
+def test_wavy_torus_auto_duffy_and_offnode_near_wall_sensitivity() -> None:
+    """Auto duffy_order scales with wave curvature; offnode sees near-wall err."""
+    d_plain, _, a_phi_plain, r_plain, _ = _toroidal_duffy_config(
+        "auto", 1.0, 0.35, 0.0, 0, 0
+    )
+    d_53, _, _, _, _ = _toroidal_duffy_config("auto", 1.0, 0.35, 0.07, 5, 3)
+    d_84, _, a_phi_84, r_84, _ = _toroidal_duffy_config(
+        "auto", 1.0, 0.35, 0.05, 8, 4
+    )
+    assert d_plain == 24
+    assert d_53 >= 40
+    assert d_84 >= 40
+    assert len(a_phi_84) > len(a_phi_plain)
+    assert len(r_84) > len(r_plain)
+
+    # With an artificially low duffy_order=16 on a fine wavy-torus mesh,
+    # evaluate_offnode_residual must detect the near-wall Duffy quadrature error
+    # (not hide behind a higher-order boundary-only rule).
+    dom = make_wavy_torus_domain(1.0, 0.35, 0.07, 5, 3)
+    assert dom.surface_parametrization is not None
+
+    def u_smooth(pts: np.ndarray) -> np.ndarray:
+        return (
+            np.exp(1.3 * pts[:, 2]) * np.sin(1.3 * pts[:, 0])
+            + 0.4 * pts[:, 0] * pts[:, 1]
+        )
+
+    op_low = build_intrinsic_bie_operator(dom, bie_order=80, duffy_order=16)
+    g_low = u_smooth(op_low.boundary_points)
+    y_s, nu_s, _ = dom.surface_parametrization(
+        np.linspace(0.05, 0.95, 8), np.linspace(0.1, 0.9, 8)
+    )
+    x_near = y_s - (1e-3 * 0.28) * nu_s
+    u_near, _ = op_low.solve_and_evaluate(g_low, x_near)
+    near_err = float(
+        np.max(np.abs(u_near - u_smooth(x_near))) / np.max(np.abs(g_low))
+    )
+    with pytest.warns(UserWarning, match="bie_offnode_residual"):
+        off_low = op_low.evaluate_offnode_residual(
+            g_low, u_smooth(op_low.offnode_boundary_points)
+        )
+    assert near_err > 1e-6
+    assert off_low > 0.05 * near_err, (
+        f"offnode residual {off_low:.2e} is blind to near_err={near_err:.2e}"
+    )
+
+
+def test_cutcell_closure_defect_reporting_and_warning() -> None:
+    """Thin wavy torus closes at high order and warns when defect stays > 1e-9."""
+    dom = make_wavy_torus_domain(1.0, 0.2, 0.04, 3, 2)
+    off = np.array(
+        [0.10141904782736261, 0.04390659871439693, 0.29937683634474604],
+        dtype=np.float64,
+    )
+    centers, h_box, is_int, is_cut = _classify_grid_boxes(dom, 8, grid_offset=off)
+    vol = float(is_int.sum()) * (h_box**3)
+    max_def = 0.0
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for bc in centers[is_cut]:
+            bq = build_cutcell_boundary_quadrature(bc, h_box, dom, quad_order=20)
+            vol += bq.volume_fraction * (h_box**3)
+            max_def = max(max_def, bq.divergence_defect)
+    exact_vol = 2.0 * math.pi * math.pi * (0.2**2 + 0.04**2 / 4.0)
+    assert max_def < 1e-9, f"expected closure defect < 1e-9, got {max_def:.2e}"
+    assert abs(vol / exact_vol - 1.0) < 1e-10
+    assert len(caught) == 0
+
+    # Verify max_divergence_defect on VolumePotentialResult3D and BVPResult3D
+    ball = make_ball_domain(1.0)
+    tgts = np.array([[0.1, 0.2, -0.1]], dtype=np.float64)
+    vol_res = solve_cutcell_volume_potential_3d(
+        ball,
+        lambda pts: np.ones(len(pts), dtype=np.float64),
+        tgts,
+        n_per_axis=4,
+        degree=4,
+        quad_order=8,
+        sinh_n_per=8,
+    )
+    assert vol_res.max_divergence_defect < 1e-9
+    bvp_res = solve_cutcell_bvp_3d(
+        ball,
+        lambda pts: np.zeros(len(pts), dtype=np.float64),
+        lambda pts: pts[:, 0],
+        tgts,
+        n_per_axis=4,
+        degree=4,
+        bie_order=8,
+        quad_order=8,
+        sinh_n_per=8,
+    )
+    assert bvp_res.max_divergence_defect < 1e-9
+
+    # Force a leftover closure defect > 1e-9 on a corrugated box at very low order
+    corrugated = make_wavy_torus_domain(1.0, 0.25, 0.08, 8, 5)
+    c_w, h_w, _, cut_w = _classify_grid_boxes(corrugated, 4)
+    warned = False
+    for bc in c_w[cut_w][:16]:
+        with warnings.catch_warnings(record=True) as w_box:
+            warnings.simplefilter("always")
+            bq_w = build_cutcell_boundary_quadrature(
+                bc, h_w, corrugated, quad_order=4
+            )
+        if bq_w.divergence_defect > 1e-9:
+            assert any("divergence_defect" in str(w.message) for w in w_box)
+            warned = True
+            break
+    assert warned, "expected closure defect warning on under-resolved wavy box"
+
+
+def test_analytic_geometry_validation_large_scale_and_local_dent() -> None:
+    """Scale-relative checks accept large balls; boundary check rejects dents."""
+
+    def u_harm(pts: np.ndarray) -> np.ndarray:
+        return (
+            np.exp(1.3 * pts[:, 2]) * np.sin(1.3 * pts[:, 0])
+            + 0.4 * pts[:, 0] * pts[:, 1]
+        )
+
+    x_unit = np.array([[0.3, 0.2, -0.1], [0.6, 0.5, 0.3]], dtype=np.float64)
+    for radius in (1.0, 1e6, 1e7, 1e8):
+        op = build_intrinsic_bie_operator(make_ball_domain(radius))
+        u_eval, _ = op.solve_and_evaluate(
+            u_harm(op.boundary_points / radius), radius * x_unit
+        )
+        err = float(np.max(np.abs(u_eval - u_harm(x_unit))))
+        assert err < 1e-13, f"radius={radius:.0e}: err={err:.2e}"
+
+    # Narrow Gaussian dent between the 14 coarse verification directions must be
+    # rejected immediately by build_intrinsic_bie_operator.
+    ball = make_ball_domain(1.0)
+    y_dent = np.array([2.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(5.0)
+
+    def bump(pts: np.ndarray) -> np.ndarray:
+        d2 = np.sum((pts - y_dent[None, :]) ** 2, axis=1)
+        return 0.05 * np.exp(-d2 / (0.08**2))
+
+    dented = dataclasses.replace(
+        ball,
+        phi=lambda pts: ball.phi(pts) + bump(pts),
+        grad_phi=lambda pts: ball.grad_phi(pts)
+        - 2.0 * (pts - y_dent[None, :]) / (0.08**2) * bump(pts)[:, None],
+    )
+    with pytest.raises(ValueError, match="boundary points"):
+        build_intrinsic_bie_operator(dented)
