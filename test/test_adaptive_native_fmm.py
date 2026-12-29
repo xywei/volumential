@@ -422,10 +422,17 @@ def test_zero_legacy_native_c_and_raw_loopy_tokens() -> None:
         "import loopy",
         "from loopy",
     )
-    for fname in ("adaptive_native_fmm.py", "_adaptive_fmm_kernels.py"):
-        text = (root / fname).read_text(encoding="utf-8")
+    targets = [
+        *sorted((root / "adaptive_native_fmm").glob("*.py")),
+        root / "_adaptive_fmm_kernels.py",
+    ]
+    assert len(targets) >= 2
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
         for token in forbidden:
-            assert token not in text, f"Forbidden token {token!r} found in {fname}"
+            assert token not in text, (
+                f"Forbidden token {token!r} found in {path.relative_to(root)}"
+            )
 
 
 def test_adaptive_fmm_loopty_kernels_registry_and_multitarget_isl() -> None:
