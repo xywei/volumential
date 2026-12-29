@@ -58,12 +58,8 @@ hyperoctahedral group :math:`B_3`:
 
 from __future__ import annotations
 
-import atexit
 import math
-import os
-import threading
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -72,6 +68,10 @@ from numpy.polynomial.chebyshev import chebvander
 from numpy.polynomial.legendre import leggauss
 
 from volumential.fmm._array_memory import retained_bytes
+from volumential.fmm._list1_factored_kernels import (
+    loopty_matmul,
+    loopty_separable_3d,
+)
 from volumential.fmm.list1_fold import (
     List1Fold,
     folds_uniform_grid,
@@ -214,79 +214,18 @@ def _solid_harmonic_axis_parities_3d(order: int) -> list[int]:
     return parities
 
 
-_BLAS_POOL_LOCK = threading.Lock()
-_BLAS_POOLS: dict[int, ThreadPoolExecutor] = {}
-
-
-def _omp_worker_count() -> int:
-    """Return active OpenMP thread count from ``OMP_NUM_THREADS`` or affinity."""
-    first = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
-    if first.isdigit() and int(first) > 0:
-        return int(first)
-    try:
-        return len(os.sched_getaffinity(0))
-    except AttributeError:
-        return os.cpu_count() or 1
-
-
-def _get_blas_thread_pool() -> tuple[int, ThreadPoolExecutor | None]:
-    """Return ``(n_workers, pool)`` for parallel BLAS fan-out across threads."""
-    n_workers = _omp_worker_count()
-    if n_workers <= 1:
-        return 1, None
-    with _BLAS_POOL_LOCK:
-        pool = _BLAS_POOLS.get(n_workers)
-        if pool is None:
-            pool = ThreadPoolExecutor(
-                max_workers=n_workers, thread_name_prefix="vol_blas"
-            )
-            _BLAS_POOLS[n_workers] = pool
-            atexit.register(pool.shutdown, wait=False)
-    return n_workers, pool
-
-
 def _parallel_matmul(
     mat_a: np.ndarray,
     mat_b: np.ndarray,
     out: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Row-sharded ``out = mat_a @ mat_b`` fanning out across OpenMP threads.
+    """Compute ``out = mat_a @ mat_b`` via compiled BLIS-packed Loopty GEMM.
 
-    Avoids the single-threaded NumPy/BLAS bottleneck when ``OMP_NUM_THREADS > 1``
-    and BLAS runs single-threaded (e.g. ``OPENBLAS_NUM_THREADS=1``).
+    Delegates to :func:`volumential.fmm._list1_factored_kernels.loopty_matmul`,
+    providing OpenMP 2D panel parallelism and host SIMD FMA without Python
+    thread pools when BLAS runs single-threaded (e.g. ``OPENBLAS_NUM_THREADS=1``).
     """
-    m_rows, k_cols = mat_a.shape
-    _, n_cols = mat_b.shape
-    dt = np.result_type(mat_a.dtype, mat_b.dtype)
-    out_arr = np.empty((m_rows, n_cols), dtype=dt) if out is None else out
-    if m_rows == 0 or n_cols == 0:
-        return out_arr
-    if k_cols == 0:
-        out_arr.fill(0)
-        return out_arr
-
-    n_workers, pool = _get_blas_thread_pool()
-    if (
-        pool is None
-        or m_rows < 2 * n_workers
-        or m_rows * k_cols * n_cols < 2_000_000
-    ):
-        np.matmul(mat_a, mat_b, out=out_arr)
-        return out_arr
-
-    step = (m_rows + n_workers - 1) // n_workers
-    futs = [
-        pool.submit(
-            np.matmul,
-            mat_a[i0 : min(i0 + step, m_rows)],
-            mat_b,
-            out=out_arr[i0 : min(i0 + step, m_rows)],
-        )
-        for i0 in range(0, m_rows, step)
-    ]
-    for fut in futs:
-        fut.result()
-    return out_arr
+    return loopty_matmul(mat_a, mat_b, out=out)
 
 
 def _default_harm_deg_3d(q_order: int) -> int:
@@ -395,37 +334,11 @@ def _apply_separable_3d(arr: np.ndarray, mat_1d: np.ndarray) -> np.ndarray:
     """Apply identical 1D operator ``mat_1d (q_out, q_in)`` along all 3 tensor axes.
 
     Input *arr* has shape ``(..., q_in**3)``; output has shape ``(..., q_out**3)``.
-    Cost is :math:`3 q^4` FLOPs per box via BLAS GEMM instead of :math:`q^6`.
+    Executes in :math:`3 q^4` FLOPs per box via the fused L1/L2-resident Loopty
+    separable 3D kernel
+    (:func:`~volumential.fmm._list1_factored_kernels.loopty_separable_3d`).
     """
-    lead = arr.shape[:-1]
-    q_out, q_in = mat_1d.shape
-    mt = np.ascontiguousarray(mat_1d.T)
-    n_batch = int(math.prod(lead)) if lead else 1
-    if n_batch == 0:
-        return np.empty(
-            (*lead, q_out**3), dtype=np.result_type(arr.dtype, mat_1d.dtype)
-        )
-    # (B, i, j, k) -> contract k -> (B, i, j, c)
-    y = (arr.reshape(n_batch * q_in * q_in, q_in) @ mt).reshape(
-        n_batch, q_in, q_in, q_out
-    )
-    # (B, i, c, j) -> contract j -> (B, i, c, b)
-    y = (
-        np.ascontiguousarray(np.swapaxes(y, 2, 3)).reshape(
-            n_batch * q_in * q_out, q_in
-        )
-        @ mt
-    ).reshape(n_batch, q_in, q_out, q_out)
-    # (B, c, b, i) -> contract i -> (B, c, b, a) -> transpose -> (B, a, b, c)
-    y = (
-        np.ascontiguousarray(np.moveaxis(y, 1, 3)).reshape(
-            n_batch * q_out * q_out, q_in
-        )
-        @ mt
-    ).reshape(n_batch, q_out, q_out, q_out)
-    return np.ascontiguousarray(np.transpose(y, (0, 3, 2, 1))).reshape(
-        *lead, q_out**3
-    )
+    return loopty_separable_3d(arr, mat_1d)
 
 
 def _evaluate_windowed_rke_rows(
@@ -827,12 +740,16 @@ def _eval_3d_pde_conforming_basis(
     """Evaluate the 3D :math:`L^2(\\hat{B}^3)`-orthonormal PDE basis on a cube."""
     r_ball = 0.5 * math.sqrt(3.0)
     if kernel == "laplace":
-        return eval_laplace_3d(pts_centered, harm_deg, radius=r_ball)
+        return np.asarray(eval_laplace_3d(pts_centered, harm_deg, radius=r_ball))
     scaled_param = float(param) * float(box_extent)
     if kernel == "yukawa":
-        return eval_yukawa_3d(pts_centered, harm_deg, scaled_param, radius=r_ball)
+        return np.asarray(
+            eval_yukawa_3d(pts_centered, harm_deg, scaled_param, radius=r_ball)
+        )
     if kernel == "helmholtz":
-        return eval_helmholtz_3d(pts_centered, harm_deg, scaled_param, radius=r_ball)
+        return np.asarray(
+            eval_helmholtz_3d(pts_centered, harm_deg, scaled_param, radius=r_ball)
+        )
     raise ValueError(f"unsupported kernel={kernel!r}")
 
 
@@ -1379,56 +1296,14 @@ class List1FactoredTable:
                 f"Expected trailing axis {self.n_q}, got shape {f_arr.shape}"
             )
         lead = f_arr.shape[:-1]
-        n_boxes = int(math.prod(lead)) if lead else 1
-        n_workers, pool = _get_blas_thread_pool()
-        c1d = self.c_gl_to_cheb_1d
-        use_par = (
-            pool is not None
-            and n_boxes >= 2 * n_workers
-            and n_boxes * self.n_q >= 8192
-        )
-        if use_par:
-            assert pool is not None
-            f_flat = f_arr.reshape(n_boxes, self.n_q)
-            out_dt = np.result_type(f_arr.dtype, c1d.dtype)
-            c_flat = np.empty((n_boxes, self.n_q), dtype=out_dt)
-            step = (n_boxes + n_workers - 1) // n_workers
-
-            def _sep_chunk(i0: int, i1: int) -> None:
-                c_flat[i0:i1] = _apply_separable_3d(f_flat[i0:i1], c1d)
-
-            futs = [
-                pool.submit(_sep_chunk, i0, min(i0 + step, n_boxes))
-                for i0 in range(0, n_boxes, step)
-            ]
-            for fut in futs:
-                fut.result()
-            cheb_raw = c_flat.reshape(*lead, self.n_q)
-        else:
-            cheb_raw = _apply_separable_3d(f_arr, c1d)
+        cheb_raw = _apply_separable_3d(f_arr, self.c_gl_to_cheb_1d)
         if self.n_muted_removed == 0:
             return cheb_raw, cheb_raw
         c_flat = cheb_raw.reshape(-1, self.n_q)
         src_act = np.ascontiguousarray(c_flat[:, self.act_col_indices])
-        if use_par:
-            assert pool is not None
-
-            def _strip_parity(
-                a_rows: np.ndarray, m_cols: np.ndarray, blk: np.ndarray
-            ) -> None:
-                src_act[:, a_rows] += c_flat[:, m_cols] @ blk.T
-
-            futs = [
-                pool.submit(_strip_parity, a_rows, m_cols, blk)
-                for a_rows, m_cols, blk in self._p_act_mut_blocks
-                if a_rows.size and m_cols.size
-            ]
-            for fut in futs:
-                fut.result()
-        else:
-            for a_rows, m_cols, blk in self._p_act_mut_blocks:
-                if a_rows.size and m_cols.size:
-                    src_act[:, a_rows] += c_flat[:, m_cols] @ blk.T
+        for a_rows, m_cols, blk in self._p_act_mut_blocks:
+            if a_rows.size and m_cols.size:
+                src_act[:, a_rows] += _parallel_matmul(c_flat[:, m_cols], blk.T)
         return src_act.reshape(*lead, self.n_src_active), cheb_raw
 
     def decode_target_modes(

@@ -852,3 +852,186 @@ def test_factor_near_field_table_bridge() -> None:
     u_dict_ex = ft_ex.apply_stencil_27(stencil_dict)
     assert np.linalg.norm(u_ref - u_dict_pde) / np.linalg.norm(u_ref) < 1e-13
     assert np.linalg.norm(u_ref - u_dict_ex) / np.linalg.norm(u_ref) < 1e-13
+
+
+# ---------------------------------------------------------------------------
+# 8. Multi-target Loopty GEMM & 3D separable kernels (ISL discharge & parity)
+# ---------------------------------------------------------------------------
+
+
+def test_list1_factored_loopty_kernels_discharged_and_multitarget() -> None:
+    """Verify ISL discharge (0 REFUTED/UNDECIDED) & c/opencl/wasm buildability."""
+    from pathlib import Path
+
+    from lanky.ledger import Status
+    from loopty import decided_facts
+
+    from volumential.fmm import _list1_factored_kernels as l1k
+
+    for knl in (
+        l1k.list1_gemm_nn_kernel,
+        l1k.list1_gemm_nt_kernel,
+        l1k.list1_separable_3d_kernel,
+    ):
+        for dt in (np.float32, np.float64):
+            spec = knl.specialize(T_l1=dt)
+            facts = decided_facts(spec.term)
+            assert facts, f"expected non-empty ISL facts for {knl.term.name}"
+            for fact in facts:
+                assert fact.status is Status.DECIDED, (knl.term.name, dt, fact)
+
+    for dt_str in ("<f4", "<f8"):
+        for target in ("c", "opencl", "wasm"):
+            for kind in ("nn", "nt"):
+                for parallel in (True, False) if target == "c" else (True,):
+                    sched = l1k.list1_gemm_schedule(
+                        kind, dt_str, target=target, parallel=parallel
+                    )
+                    assert sched.buildable == (True, ""), (
+                        kind,
+                        dt_str,
+                        target,
+                        sched.buildable,
+                    )
+                    for fact in sched.facts():
+                        assert fact.status is Status.DECIDED, (
+                            kind,
+                            dt_str,
+                            target,
+                            fact,
+                        )
+            for parallel in (True, False) if target == "c" else (True,):
+                sched_s = l1k.list1_separable_3d_schedule(
+                    dt_str, target=target, parallel=parallel
+                )
+                assert sched_s.buildable == (True, ""), (
+                    "sep3d",
+                    dt_str,
+                    target,
+                    sched_s.buildable,
+                )
+                for fact in sched_s.facts():
+                    assert fact.status in (Status.DECIDED, Status.ASSUMED), (
+                        "sep3d",
+                        dt_str,
+                        target,
+                        fact,
+                    )
+
+    # Confirm zero Python ThreadPoolExecutor / _get_blas_thread_pool glue remains
+    fmm_dir = Path(l1k.__file__).resolve().parent
+    for fname in ("list1_factored_table.py", "fast_native_fmm.py"):
+        src = (fmm_dir / fname).read_text(encoding="utf-8")
+        assert "ThreadPoolExecutor" not in src, fname
+        assert "_get_blas_thread_pool" not in src, fname
+
+
+def test_loopty_matmul_and_separable_3d_edge_cases_and_bind() -> None:
+    """Verify loopty_matmul, loopty_separable_3d, .bind()/.replace(), and GC."""
+    import gc
+    import weakref
+
+    from volumential.fmm._list1_factored_kernels import (
+        loopty_matmul,
+        loopty_separable_3d,
+        native_c_list1_gemm_kernel,
+    )
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Exact parity across dtypes, C/F layouts, odd tails, and OpenMP threshold
+    for dt, tol in (
+        (np.float64, 1e-14),
+        (np.float32, 1e-5),
+        (np.complex128, 1e-14),
+        (np.complex64, 1e-5),
+    ):
+        for m, k, n in ((19, 17, 29), (256, 256, 256)):
+            if np.issubdtype(dt, np.complexfloating):
+                a = (
+                    rng.standard_normal((m, k)) + 1j * rng.standard_normal((m, k))
+                ).astype(dt)
+                b = (
+                    rng.standard_normal((k, n)) + 1j * rng.standard_normal((k, n))
+                ).astype(dt)
+            else:
+                a = rng.standard_normal((m, k)).astype(dt)
+                b = rng.standard_normal((k, n)).astype(dt)
+            ref = a @ b
+            ref_norm = float(np.max(np.abs(ref)))
+
+            # C-contiguous B (nn) and F-contiguous B (zero-copy nt)
+            res_nn = loopty_matmul(a, b)
+            assert float(np.max(np.abs(res_nn - ref))) / ref_norm <= tol
+
+            b_f = np.ascontiguousarray(b.T).T
+            assert b_f.flags.f_contiguous
+            res_nt = loopty_matmul(a, b_f)
+            assert float(np.max(np.abs(res_nt - ref))) / ref_norm <= tol
+
+    # 2. Empty, zero-k, non-contiguous out, and aliased out edge cases
+    assert loopty_matmul(np.empty((0, 4)), np.empty((4, 3))).shape == (0, 3)
+    assert loopty_matmul(np.empty((4, 3)), np.empty((3, 0))).shape == (4, 0)
+    z_out = np.full((5, 6), np.nan)
+    assert loopty_matmul(np.empty((5, 0)), np.empty((0, 6)), out=z_out) is z_out
+    assert np.all(z_out == 0.0)
+
+    a_sq = rng.standard_normal((13, 13))
+    b_sq = rng.standard_normal((13, 13))
+    ref_sq = a_sq @ b_sq
+    alias_buf = a_sq.copy()
+    res_alias = loopty_matmul(alias_buf, b_sq, out=alias_buf)
+    assert res_alias is alias_buf
+    assert float(np.max(np.abs(alias_buf - ref_sq))) / float(
+        np.max(np.abs(ref_sq))
+    ) <= 1e-14
+
+    strided_parent = np.full((13, 26), np.nan)
+    strided_out = strided_parent[:, ::2]
+    assert not strided_out.flags.c_contiguous
+    res_strided = loopty_matmul(a_sq, b_sq, out=strided_out)
+    assert res_strided is strided_out
+    assert float(np.max(np.abs(strided_out - ref_sq))) / float(
+        np.max(np.abs(ref_sq))
+    ) <= 1e-14
+
+    # 3. CallPlan .bind() + zero-copy .replace() + zero leaked array refs
+    knl = native_c_list1_gemm_kernel("nn", "<f8", parallel=False)
+    a1 = np.ascontiguousarray(rng.standard_normal((24, 32)), dtype=np.float64)
+    a2 = np.ascontiguousarray(rng.standard_normal((24, 32)), dtype=np.float64)
+    b1 = np.ascontiguousarray(rng.standard_normal((32, 20)), dtype=np.float64)
+    c_buf = np.full((24, 20), np.nan, dtype=np.float64)
+    bound = knl.bind(a=a1, b=b1, c=c_buf)
+    bound()
+    ref1 = a1 @ b1
+    assert float(np.max(np.abs(c_buf - ref1))) / float(np.max(np.abs(ref1))) <= 1e-14
+    bound2 = bound.replace(a=a2)
+    bound2()
+    ref2 = a2 @ b1
+    assert float(np.max(np.abs(c_buf - ref2))) / float(np.max(np.abs(ref2))) <= 1e-14
+    c_buf.fill(np.nan)
+    bound(a=a2)
+    assert float(np.max(np.abs(c_buf - ref2))) / float(np.max(np.abs(ref2))) <= 1e-14
+    w_a2 = weakref.ref(a2)
+    del bound, bound2, a1, a2, b1, c_buf
+    gc.collect()
+    assert w_a2() is None
+
+    # 4. loopty_separable_3d parity (real, complex, rectangular, zero-batch)
+    for dt, tol in ((np.float64, 1e-14), (np.float32, 1e-5), (np.complex128, 1e-14)):
+        q_in, q_out, nb = 6, 8, 12
+        if np.issubdtype(dt, np.complexfloating):
+            x = (
+                rng.standard_normal((nb, q_in**3))
+                + 1j * rng.standard_normal((nb, q_in**3))
+            ).astype(dt)
+            m1d = rng.standard_normal((q_out, q_in)).astype(np.float64)
+        else:
+            x = rng.standard_normal((nb, q_in**3)).astype(dt)
+            m1d = rng.standard_normal((q_out, q_in)).astype(dt)
+        y = loopty_separable_3d(x, m1d)
+        ref_y = np.einsum(
+            "ai,bj,ck,nijk->nabc", m1d, m1d, m1d, x.reshape(nb, q_in, q_in, q_in)
+        ).reshape(nb, q_out**3)
+        assert float(np.max(np.abs(y - ref_y))) / float(np.max(np.abs(ref_y))) <= tol
+    assert loopty_separable_3d(np.empty((0, 8)), np.eye(2)).shape == (0, 8)
