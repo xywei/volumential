@@ -446,8 +446,16 @@ def test_real_1t_dof_multi_brick_window_execution_and_exactness() -> None:
     assert summary["max_morton_key"] * 1000 > (1 << 39)
     assert np.isfinite(summary["l2_norm"]) and summary["l2_norm"] > 0.0
     assert tel.mdof_per_sec > 0.0
-    # Strict O(1) RSS check: RSS growth must remain well under 512 MiB!
-    assert tel.rss_delta_bytes < 512 * 1024 * 1024
+    # Strict O(1) RSS check: cold first execution (which may trigger one-time
+    # lazy imports and Loopty/Loopy kernel compilation depending on xdist worker
+    # ordering) must stay well under 1 GiB, and a warm repeat execution must
+    # stay strictly under 128 MiB on the 1.074T-DOF (~17 TiB) tree.
+    assert tel.rss_delta_bytes < 1024 * 1024 * 1024
+    _, tel_warm = eng.execute_brick_window(
+        target_bricks, provider, ReducingOutputSink(keep_samples=False),
+        run_coarse_solve=True,
+    )
+    assert tel_warm.rss_delta_bytes < 128 * 1024 * 1024
 
     # Independently verify exact algebraic L2L+M2L+L2P on the high-offset brick!
     # Check deterministic reproducibility: re-running single brick window matches
