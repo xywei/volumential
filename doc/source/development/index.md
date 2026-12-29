@@ -31,7 +31,7 @@ for the parts that only matter once you are producing evidence:
 ## Lint and types
 
 `ruff.toml` at the repository root is the single lint configuration — 85
-columns, Python 3.11 target — and it replaced the former
+columns, Python 3.12 target — and it replaced the former
 `[flake8]`/`[isort]`/`[pycodestyle]` sections of `setup.cfg`.
 
 ```bash
