@@ -77,7 +77,7 @@ except ImportError:
     from test._opencl_test_utils import create_fp64_context_or_skip
 
 
-_HELM_EXP_PATH = Path(he.__file__).resolve()
+_HELM_EXP_DIR = Path(he.__file__).resolve().parent
 
 
 def _malloc_trim() -> None:
@@ -450,9 +450,12 @@ def test_helmholtz_exp_formal_verification_and_perf_budget() -> None:
                 verdict = oracle.decide(fact.term)
                 assert verdict.ok, f"{knl.term.name} undecided: {fact}"
 
-    report = check_path(_HELM_EXP_PATH)
-    refuted = list(report.by_status(Status.REFUTED))
-    assert not refuted, f"lanky refuted facts: {refuted[:5]}"
+    helm_files = sorted(_HELM_EXP_DIR.glob("*.py"))
+    assert helm_files, f"no files found in {_HELM_EXP_DIR}"
+    for helm_file in helm_files:
+        report = check_path(helm_file)
+        refuted = list(report.by_status(Status.REFUTED))
+        assert not refuted, f"lanky refuted facts in {helm_file.name}: {refuted[:5]}"
 
     spec_f64: dict[str, Any] = {
         "T_val": np.float64,
