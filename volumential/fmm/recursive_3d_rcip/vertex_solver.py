@@ -16,6 +16,7 @@ from volumential.fmm.recursive_3d_rcip._vertex_compress import (
     _compress_cluster_3d,
 )
 from volumential.fmm.recursive_3d_rcip._vertex_quad import (
+    _cluster_at_origin,
     _cluster_shell_quads,
     _eval_face_quad_block,
     _eval_face_quad_nodes,
@@ -386,6 +387,12 @@ def solve_3d_vertex_recursive_rcip(
     # Exact consistent downward reconstruction on target vertex cluster v_idx
     cl_v = domain.clusters[v_idx]
     comp_v = comps[v_idx]
+    targets_v = targets
+    if comp_v.pb_vertex_expand is not None:
+        cl_o = _cluster_at_origin(cl_v)
+        if cl_o is not cl_v:
+            targets_v = targets - cl_v.anchor
+            cl_v = cl_o
     n_f_v = len(cl_v.faces)
     sl_v = slice(offsets[v_idx], offsets[v_idx] + comp_v.n_per)
 
@@ -397,7 +404,7 @@ def solve_3d_vertex_recursive_rcip(
         for fs, ua, ub, va, vb, qo in qs:
             n_q = qo * qo
             blk = _eval_face_quad_block(
-                targets,
+                targets_v,
                 cl_v.faces[fs],
                 ua,
                 ub,
@@ -552,7 +559,7 @@ def solve_3d_vertex_recursive_rcip(
             ):
                 sig_q = e_q @ y_face
                 blk = _eval_face_quad_block(
-                    targets,
+                    targets_v,
                     cl_v.faces[fs],
                     ua,
                     ub,

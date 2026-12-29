@@ -28,6 +28,8 @@ class VertexFace3D:
             closest-point projection.
         plane_info: Optional ``(point_on_plane, unit_normal)`` for fast exact
             coplanar skip on non-parallelogram flat faces (e.g., quarter-disks).
+        at_origin: Optional factory returning the same face with its vertex at
+            the origin, so that positions are offsets from the vertex.
     """
 
     eval_fn: Callable[
@@ -36,6 +38,7 @@ class VertexFace3D:
     plane_id: int = -1
     flat_geom: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     plane_info: tuple[np.ndarray, np.ndarray] | None = None
+    at_origin: Callable[[], VertexFace3D] | None = None
 
 
 @dataclass(frozen=True)
@@ -184,6 +187,9 @@ def _make_flat_vertex_face(
         eval_fn=_eval,
         plane_id=plane_id,
         flat_geom=(o_v, e1_v, e2_v, n_v),
+        at_origin=lambda: _make_flat_vertex_face(
+            np.zeros(3), e1_v, e2_v, n_v, plane_id
+        ),
     )
 
 
@@ -865,6 +871,9 @@ def _make_bilinear_flat_face(
         plane_id=plane_id,
         flat_geom=None,
         plane_info=(p00, n_v),
+        at_origin=lambda: _make_bilinear_flat_face(
+            np.zeros(3), e1, p11 - p00, e2, n_v, plane_id
+        ),
     )
 
 

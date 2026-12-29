@@ -14,6 +14,7 @@ from scipy.linalg import lu_factor, lu_solve
 
 from volumential.fmm.recursive_3d_rcip._vertex_quad import (
     _build_cluster_step_ops,
+    _cluster_at_origin,
     _cluster_shell_quads,
     _edge_cluster_dihedral_and_ratio,
     _eval_face_quad_block,
@@ -109,6 +110,11 @@ def _build_3d_vertex_power_band_base(
         n_fine_levels=n_fine_lvls,
     )
     n_r = pb.num_nodes
+    # The innermost square must be smaller than the smallest radial node.
+    # Otherwise the near rule meets a target far closer than its panel is wide.
+    n_fine_lvls = max(
+        n_fine_lvls, 2 + math.ceil(-math.log2(float(pb.nodes.min())))
+    )
     p_ang = max(2, min(p_shell, 4))
     ang_panels = list(pairwise(edge_cuts))
     gx_e, _ = gl_panel(p_ang, 0.0, 1.0)
@@ -144,33 +150,54 @@ def _build_3d_vertex_power_band_base(
         r_cur = r_nxt
 
     # Precompute interpolation E_quad (q^2, n_in_f) for every fine sub-quad
-    e_quads: list[np.ndarray] = []
     u_gl, _ = gl_panel(p_shell, 0.0, 1.0)
-    for ua, ub, va, vb, qo in fine_quads_1f:
+    n_q_fine = p_shell * p_shell
+    n_quads_1f = len(fine_quads_1f)
+    rf_all = np.empty((n_quads_1f, n_q_fine), dtype=float)
+    ef_all = np.empty((n_quads_1f, n_q_fine), dtype=float)
+    sec_all = np.empty((n_quads_1f, n_q_fine), dtype=bool)
+    for iq, (ua, ub, va, vb, _qo) in enumerate(fine_quads_1f):
         uq = ua + (ub - ua) * u_gl
         vq = va + (vb - va) * u_gl
         uu, vv = np.meshgrid(uq, vq, indexing="ij")
         uf = uu.ravel()
         vf = vv.ravel()
-        rf = np.maximum(np.maximum(uf, vf) / r_tip, 1e-30)
-        ef = np.minimum(uf, vf) / np.maximum(np.maximum(uf, vf), 1e-30)
-        sec_is_1 = uf < vf
-        e_rad = pb.interpolation_matrix(rf)  # (nq, n_r)
-        e_mat = np.zeros((qo * qo, 2, n_eta, n_r), dtype=float)
-        for q_idx in range(qo * qo):
-            sec_q = 1 if sec_is_1[q_idx] else 0
-            ev = float(ef[q_idx])
-            ip_sel = len(ang_panels) - 1
-            for ip_k, (_ea, eb) in enumerate(ang_panels):
-                if ev <= eb + 1e-14:
-                    ip_sel = ip_k
-                    break
-            l_ang = barycentric_lagrange_matrix(
-                eta_panels[ip_sel], np.array([ev])
-            )[0]
+        uv_max = np.maximum(uf, vf)
+        rf_all[iq] = np.maximum(uv_max / r_tip, 1e-30)
+        ef_all[iq] = np.minimum(uf, vf) / np.maximum(uv_max, 1e-30)
+        sec_all[iq] = uf < vf
+
+    # Evaluate the power-band radial basis once per unique radius across all L-shells
+    rf_uniq, rf_inv = np.unique(rf_all.ravel(), return_inverse=True)
+    e_rad_all = pb.interpolation_matrix(rf_uniq)[rf_inv].reshape(
+        n_quads_1f, n_q_fine, n_r
+    )
+
+    ef_flat = ef_all.ravel()
+    ip_all = np.full(ef_flat.shape, len(ang_panels) - 1, dtype=int)
+    for ip_k in range(len(ang_panels) - 2, -1, -1):
+        ip_all[ef_flat <= ang_panels[ip_k][1] + 1e-14] = ip_k
+    l_ang_flat = np.zeros((len(ef_flat), p_ang), dtype=float)
+    for ip_k, eta_p in enumerate(eta_panels):
+        m_ip = ip_all == ip_k
+        if np.any(m_ip):
+            l_ang_flat[m_ip] = barycentric_lagrange_matrix(
+                eta_p, ef_flat[m_ip]
+            )
+    ip_2d = ip_all.reshape(n_quads_1f, n_q_fine)
+    l_ang_3d = l_ang_flat.reshape(n_quads_1f, n_q_fine, p_ang)
+
+    e_quads: list[np.ndarray] = []
+    for iq in range(n_quads_1f):
+        e_mat = np.zeros((n_q_fine, 2, n_eta, n_r), dtype=float)
+        for q_idx in range(n_q_fine):
+            sec_q = 1 if sec_all[iq, q_idx] else 0
+            ip_sel = int(ip_2d[iq, q_idx])
             sl_e = slice(ip_sel * p_ang, (ip_sel + 1) * p_ang)
-            e_mat[q_idx, sec_q, sl_e, :] = l_ang[:, None] * e_rad[q_idx][None, :]
-        e_quads.append(e_mat.reshape(qo * qo, n_in_f))
+            e_mat[q_idx, sec_q, sl_e, :] = (
+                l_ang_3d[iq, q_idx, :, None] * e_rad_all[iq, q_idx, None, :]
+            )
+        e_quads.append(e_mat.reshape(n_q_fine, n_in_f))
 
     # Outer L-shell [r_tip, 2*r_tip]^2
     q_o = _cluster_shell_quads(
@@ -649,6 +676,7 @@ def _compress_cluster_3d(
             )
 
         if cluster.kind == "vertex":
+            cluster = _cluster_at_origin(cluster)
             m_v = max(0, int(power_outer_shells))
             h0_pb = 0.5 * (2.0 ** (-m_v))
             r_base_pb, exp_rec_pb = _build_3d_vertex_power_band_base(

@@ -65,14 +65,21 @@ def _eval_face_quad_block(
 
     if face.plane_info is not None:
         p_pl, n_pl = face.plane_info
-        if float(np.max(np.abs((pos_t - p_pl[None, :]) @ n_pl))) < 1e-14:
+        hp_pl = np.abs((pos_t - p_pl[None, :]) @ n_pl)
+        ref_pl = np.maximum(
+            np.linalg.norm(pos_t, axis=-1), float(np.linalg.norm(p_pl))
+        )
+        if bool(np.all(hp_pl <= 1e-14 * ref_pl)):
             return np.zeros((n_t, n_s), dtype=dtype)
 
     if face.flat_geom is not None:
         o_s, e1_s, e2_s, n_s_vec = face.flat_geom
         rel_all = pos_t - o_s[None, :]
         hp_all = np.abs(rel_all @ n_s_vec)
-        if float(np.max(hp_all)) < 1e-14:
+        ref_fl = np.maximum(
+            np.linalg.norm(pos_t, axis=-1), float(np.linalg.norm(o_s))
+        )
+        if bool(np.all(hp_all <= 1e-14 * ref_fl)):
             return np.zeros((n_t, n_s), dtype=dtype)
         e1_sq = float(np.dot(e1_s, e1_s))
         e2_sq = float(np.dot(e2_s, e2_s))
@@ -88,7 +95,8 @@ def _eval_face_quad_block(
         scale_u_flat = math.sqrt(e1_sq)
         scale_v_flat = math.sqrt(e2_sq)
         diam = max(
-            math.hypot((ub - ua) * scale_u_flat, (vb - va) * scale_v_flat), 1e-14
+            math.hypot((ub - ua) * scale_u_flat, (vb - va) * scale_v_flat),
+            1e-14,
         )
     else:
         ps_chk, _, _ = _eval_face_quad_nodes(face, ua, ub, va, vb, order)
@@ -271,6 +279,19 @@ def _eval_face_quad_block(
         res = np.matmul(np.swapaxes(l_u, -1, -2), np.matmul(kv, l_v))
         k_mat[mask] = res.reshape(-1, n_s)
     return k_mat
+
+
+def _cluster_at_origin(cluster: VertexCluster3D) -> VertexCluster3D:
+    """Return ``cluster`` moved so that its vertex is the origin, if possible."""
+    if any(f.at_origin is None for f in cluster.faces):
+        return cluster
+    return VertexCluster3D(
+        kind=cluster.kind,
+        faces=tuple(f.at_origin() for f in cluster.faces if f.at_origin),
+        anchor=np.zeros(3),
+        congruence_key=cluster.congruence_key,
+        scale_invariant=cluster.scale_invariant,
+    )
 
 
 def _build_cluster_step_ops(
