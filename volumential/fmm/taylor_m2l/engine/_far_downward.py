@@ -6,12 +6,10 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import (
@@ -27,7 +25,9 @@ from volumential.fmm.native_driver import (
 from volumential.fmm.taylor_m2l.engine._schedules import (
     _engine_to_host as to_host,
     _HostTimingFuture,
+    _is_cl_array,
     _l2p_ow_sched,
+    _require_pyopencl,
     _SplitComplexLevel,
 )
 from volumential.fmm.taylor_m2l.kernels import (
@@ -41,6 +41,11 @@ from volumential.fmm.taylor_m2l.plans import (
 from volumential.fmm.taylor_m2l.rsr_m2m import (
     apply_rsr_l2l_numpy,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 def _run_l2l_general_host_impl(
@@ -73,12 +78,13 @@ def _run_l2l_general_host_impl(
 def _run_l2l_real_array_impl(
     self,
     hplan: LevelHierarchyPlan,
-    loc_parent: cla.Array,
-    loc_child: cla.Array,
+    loc_parent: pyopencl.array.Array,
+    loc_child: pyopencl.array.Array,
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Apply 8x octant Walsh--Hadamard (or general per-orthant / RSR) L2L to
     one real array pair."""
+    cl, cla = _require_pyopencl()
     if hplan.use_rsr_m2m:
         from volumential.fmm.taylor_m2l._rsr_gpu import (
             can_run_rsr_cyclic_opencl,
@@ -270,6 +276,7 @@ def _refine_locals_impl(
                 )
         return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, _ = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     evt = t0
     for parent_lev in range(2, self.nlevels - 1):
@@ -400,6 +407,7 @@ def _eval_locals_impl(
             time.perf_counter() - t_s
         )
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     n_q = self.quad_order**self.dim
     dt = self.work_dtype
@@ -547,7 +555,7 @@ def _solve_impl(
                 return type(val)(
                     _scale_field(x, factor, divide=divide) for x in val
                 )
-            is_dev = isinstance(val, cla.Array)
+            is_dev = _is_cl_array(val)
             arr_h = np.asarray(to_host(self.queue, val) if is_dev else val)
             work_dt = (
                 np.complex128
@@ -560,7 +568,10 @@ def _solve_impl(
                 else arr_h.astype(work_dt, copy=False) * factor
             )
             out_h = np.ascontiguousarray(scaled, dtype=self.dtype)
-            return cla.to_device(self.queue, out_h) if is_dev else out_h
+            if is_dev:
+                _, cla = _require_pyopencl()
+                return cla.to_device(self.queue, out_h)
+            return out_h
 
         host_inputs = _as_host_list(src_weights)
         if src_func is not src_weights:

@@ -23,9 +23,6 @@ from __future__ import annotations
 
 import contextlib
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential.mesh.interpolation._helpers import (
     _as_meshmode_actx as _as_meshmode_actx,
     _compute_leaves_to_nodes_lookup_tol as _compute_leaves_to_nodes_lookup_tol,
@@ -154,5 +151,3 @@ for _export_name, _export_obj in list(globals().items()):
         with contextlib.suppress(AttributeError, TypeError):
             _export_obj.__module__ = __name__
 del _export_name, _export_obj, contextlib
-_cl_refs = (cl, cla)
-del _cl_refs

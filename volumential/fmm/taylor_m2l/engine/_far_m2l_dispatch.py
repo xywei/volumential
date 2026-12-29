@@ -5,12 +5,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import (
     SumpyTimingFuture,
@@ -24,6 +21,7 @@ from volumential.fmm.taylor_m2l.engine._schedules import (
     _dense_ow_sched,
     _engine_to_host as to_host,
     _HostTimingFuture,
+    _require_pyopencl,
     _sparse_acc_sched,
     _sparse_ow_sched,
 )
@@ -37,6 +35,10 @@ from volumential.fmm.taylor_m2l.plans import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+
 def _run_level_svd_m2l_impl(
     self,
     plan_lv: LevelM2LPlan,
@@ -45,6 +47,7 @@ def _run_level_svd_m2l_impl(
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Execute universal 6-cone SVD M2L (real or split-complex Helmholtz)."""
+    cl, cla = _require_pyopencl()
     assert plan_lv.svd_ops is not None
     sdev = plan_lv.svd_ops
     queue = self.queue
@@ -464,6 +467,7 @@ def _multipole_to_local_impl(
                 )
         return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, _ = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     local_exps = self.local_expansion_zeros()
     lstarts = np.asarray(

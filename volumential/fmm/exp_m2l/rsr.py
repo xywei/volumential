@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
@@ -11,8 +12,6 @@ from typing import Any, Literal
 import numpy as np
 from scipy.linalg import eigh_tridiagonal
 from scipy.special import roots_legendre
-
-import pyopencl as cl
 
 from volumential.fmm.exp_m2l.harmonics import (
     _scaled_spherical_in_ratio,
@@ -60,7 +59,10 @@ def resolve_exp_m2m_mode(
             return "dense_wh"
         if str(backend).strip().lower() == "opencl" and device is not None:
             dev_type = int(getattr(device, "type", 0))
-            is_gpu = bool(dev_type & int(cl.device_type.GPU))
+            cl_mod = sys.modules.get("pyopencl")
+            is_gpu = bool(
+                cl_mod is not None and (dev_type & int(cl_mod.device_type.GPU))
+            )
             if is_gpu:
                 if float(kappa) > 0.0:
                     return "dense_wh"

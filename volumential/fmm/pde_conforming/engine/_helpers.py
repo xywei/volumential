@@ -9,12 +9,9 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential.fmm.pde_conforming._orbit_fold import wants_orbit_fold
 from volumential.fmm.pde_conforming._projected_cache import (
@@ -32,9 +29,35 @@ from volumential.fmm.pde_conforming.kernels import (
     pad_2d_host_for_gemm,
     run_dense_gemm_gpu,
 )
-from volumential.kernels.symmetry import _extract_symmetry_source_direction
 from volumential.tables.list1 import _list1_eval_dtype
 from volumential.tables.table import _table_data_fingerprint
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl`` array without importing it."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for PDE-conforming OpenCL."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL PDE-conforming engine support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 logger = logging.getLogger("volumential.fmm.pde_conforming.engine")
@@ -82,8 +105,8 @@ class _PDEList1Plan:
     n_active_boxes: int
     n_tboxes: int
     n_pairs: int
-    csr_starts_dev: cla.Array | None
-    pair_sbox_dev: cla.Array | None
+    csr_starts_dev: pyopencl.array.Array | None
+    pair_sbox_dev: pyopencl.array.Array | None
 
 
 @dataclass
@@ -93,22 +116,22 @@ class _TargetKernelState:
     parsed: _ParsedPDEKernel
     plan: _PDEList1Plan
     n_comp_cases: int
-    T_cases_T_dev: cla.Array | dict[int, cla.Array] | None
+    T_cases_T_dev: pyopencl.array.Array | dict[int, pyopencl.array.Array] | None
     T_cases_T_host: np.ndarray | dict[int, np.ndarray] | None
-    pair_cid_dev: cla.Array | None
-    pair_scale_dev: cla.Array | None
-    disp_w_src_dev: cla.Array | None
-    disp_source_factor_dev: cla.Array | None
+    pair_cid_dev: pyopencl.array.Array | None
+    pair_scale_dev: pyopencl.array.Array | None
+    disp_w_src_dev: pyopencl.array.Array | None
+    disp_source_factor_dev: pyopencl.array.Array | None
     S_up_oct_unit: _ParitySparseMatrixDev | None
-    tbox_up_scale_dev: cla.Array | None
+    tbox_up_scale_dev: pyopencl.array.Array | None
     S_up_oct_by_lev: dict[int, _ParitySparseMatrixDev]
     l2p_by_lev: dict[int, dict[str, Any]]
     gpu_plan: PDEList1GPUPlan | None = None
     cpu_plan: PDEList1CPUPlan | None = None
     stream_plan: PDEList1StreamPlan | None = None
     svd_factors: PDEList1SVDFactors | None = None
-    T_cases_fp16_bits: dict[int, cla.Array | np.ndarray] | None = None
-    T_cases_fp16_scales: dict[int, cla.Array | np.ndarray] | None = None
+    T_cases_fp16_bits: dict[int, pyopencl.array.Array | np.ndarray] | None = None
+    T_cases_fp16_scales: dict[int, pyopencl.array.Array | np.ndarray] | None = None
     orbit_tables: OrbitResidentProjectedTables | None = None
     orbit_plan: PDEList1OrbitPlan | None = None
 
@@ -118,7 +141,7 @@ def _resolve_list1_traversal_arrays(
     tree: Any,
     queue: cl.CommandQueue,
     traversal_mode: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, cla.Array]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, pyopencl.array.Array]:
     """Extract List 1 CSR arrays from *trav* or native :mod:`volumential._runtime.traversal`.
 
     When *trav* is a :class:`~volumential.fmm.native_driver.NativeTraversalAdapter`
@@ -132,6 +155,8 @@ def _resolve_list1_traversal_arrays(
         build_traversal_plan,
     )
     from volumential.fmm.native_driver import NativeTraversalAdapter
+
+    _, cla = _require_pyopencl()
 
     if isinstance(trav, NativeTraversalAdapter):
         tboxes_host = np.ascontiguousarray(
@@ -170,7 +195,7 @@ def _resolve_list1_traversal_arrays(
         nstarts_raw.get(queue) if hasattr(nstarts_raw, "get") else np.asarray(nstarts_raw),
         dtype=np.int64,
     )
-    if isinstance(nlists_raw, cla.Array):
+    if _is_cl_array(nlists_raw):
         nlists_host = np.ascontiguousarray(nlists_raw.get(queue), dtype=np.int32)
         nlists_dev = nlists_raw
     else:
@@ -387,6 +412,10 @@ def _project_orbit_cases(
     gpu_enabled = bool(use_gpu_gemm) and n_q >= 216
     used_gpu = False
     gemm_params: tuple[int, int, int, int, int] | None = None
+    if use_gpu_gemm:
+        cl, cla = _require_pyopencl()
+    else:
+        cl = cla = None
     tile = 0
     orbit_dt: np.dtype[Any] | None = None
     gpu_bufs: dict[str, Any] = {}
@@ -590,7 +619,16 @@ def _nearfield_payload_for_kernel(
         and all(not np.iscomplexobj(t.data) for t in tables)
     ):
         eval_dtype = np.dtype(wrangler.dtype)
-    sym_dir = _extract_symmetry_source_direction(out_knl, wrangler.source_extra_kwargs, queue)
+    try:
+        from volumential.kernels.symmetry import (
+            _extract_symmetry_source_direction,
+        )
+
+        sym_dir = _extract_symmetry_source_direction(
+            out_knl, wrangler.source_extra_kwargs, queue
+        )
+    except ImportError:
+        sym_dir = None
     for tbl in tables:
         tbl.symmetry_source_direction = sym_dir
     cache_key = (

@@ -4,12 +4,10 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import SumpyTimingFuture, collect_events, to_host
@@ -17,6 +15,7 @@ from volumential.fmm.exp_m2l.harmonics import (
     _sh_mode_parities,
     eval_regular_solid_harmonics,
 )
+from volumential.fmm.exp_m2l.kernels import _is_cl_array, _require_pyopencl
 from volumential.fmm.exp_m2l.plans import _HostTimingFuture
 from volumential.fmm.pde_conforming.basis import (
     _eval_conforming_taylor_basis_numpy,
@@ -34,6 +33,10 @@ from volumential.fmm.pde_conforming.engine import (
     _resolve_list1_traversal_arrays,
 )
 from volumential.fmm.pde_conforming.kernels import run_verify_canonical_weights
+
+
+if TYPE_CHECKING:
+    import pyopencl.array
 
 
 class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
@@ -57,13 +60,23 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
         self._cached_src_w0_dev: Any = None
         self._p2m_by_lev: dict[int, Any] = {}
         self._p2m_box_cache: dict[
-            int, tuple[cla.Array, cla.Array, cla.Array | None]
+            int,
+            tuple[
+                pyopencl.array.Array,
+                pyopencl.array.Array,
+                pyopencl.array.Array | None,
+            ],
         ] = {}
         self._p2m_box_host_cache: dict[
             int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
         ] = {}
         self._l2p_box_cache: dict[
-            int, tuple[cla.Array, cla.Array, cla.Array | None]
+            int,
+            tuple[
+                pyopencl.array.Array,
+                pyopencl.array.Array,
+                pyopencl.array.Array | None,
+            ],
         ] = {}
         self._l2p_box_host_cache: dict[
             int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
@@ -338,6 +351,7 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                 )
             return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
+        cl, cla = _require_pyopencl()
         queue = w.queue
         t0 = cl.enqueue_marker(queue)
         mpoles = w.multipole_expansion_zeros()
@@ -479,6 +493,7 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
                 time.perf_counter() - t_s
             )
 
+        cl, cla = _require_pyopencl()
         queue = w.queue
         t0 = cl.enqueue_marker(queue)
 
@@ -491,7 +506,7 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
         )
         f_dev = (
             mode_coefs.with_queue(queue)
-            if isinstance(mode_coefs, cla.Array)
+            if _is_cl_array(mode_coefs)
             else cla.to_device(
                 queue, np.ascontiguousarray(mode_coefs, dtype=w.dtype)
             )
@@ -680,6 +695,7 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
             )
             return pot, _HostTimingFuture(time.perf_counter() - t_s)
 
+        cl, cla = _require_pyopencl()
         queue = w.queue
         alloc = self._mem_pool
         plan = self.plan
@@ -719,7 +735,7 @@ class ExpM2LPDEConformingEngine(BasePDEConformingEngine):
         )
         evt = cl.enqueue_marker(queue, wait_for=collect_events(None, u_h) or None)
         extra_tail_by_lev: dict[int, Any] = {}
-        keep_alive: list[cla.Array] = []
+        keep_alive: list[pyopencl.array.Array] = []
 
         for lev in range(w.nlevels):
             s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])

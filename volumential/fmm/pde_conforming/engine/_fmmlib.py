@@ -3,14 +3,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
-from sumpy.array_context import PyOpenCLArrayContext as SumpyPyOpenCLArrayContext
 
 from volumential._runtime import SumpyTimingFuture
 from volumential.fmm.pde_conforming.basis import (
@@ -28,9 +25,16 @@ from volumential.fmm.pde_conforming.config import (
 )
 from volumential.fmm.pde_conforming.engine._base import BasePDEConformingEngine
 from volumential.fmm.pde_conforming.engine._helpers import (
+    _is_cl_array,
+    _require_pyopencl,
     _resolve_list1_traversal_arrays,
 )
 from volumential.fmm.pde_conforming.kernels import run_gather_scale_slice
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 class FMMLibPDEConformingEngine(BasePDEConformingEngine):
@@ -48,9 +52,9 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._p2m_setup_done = False
         self._l2p_setup_done = False
         self._cached_p2m_f_host: np.ndarray | None = None
-        self._cached_src_raw_im: cla.Array | None = None
-        self._cached_src_act_im: cla.Array | None = None
-        self._pending_h_accum_im: list[cla.Array | None] | None = None
+        self._cached_src_raw_im: pyopencl.array.Array | None = None
+        self._cached_src_act_im: pyopencl.array.Array | None = None
+        self._pending_h_accum_im: list[pyopencl.array.Array | None] | None = None
         self._oct_meta_expn: _OctantButterflyMeta | None = None
 
     def clear_transient_state(self) -> None:
@@ -93,6 +97,16 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self, loc_exp: Any, base_knl: Any, pts_c_unit: np.ndarray, b_ext: float, rscale: float
     ) -> np.ndarray:
         """Probe Sumpy's ``LinearPDEConformingVolumeTaylorLocalExpansion`` basis."""
+        try:
+            from sumpy.array_context import (
+                PyOpenCLArrayContext as SumpyPyOpenCLArrayContext,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "FMMLibPDEConformingEngine._probe_sumpy_e2p requires optional "
+                "BIE/GPU dependencies ('sumpy', 'pyopencl'). "
+                "Install volumential[inducer] (or volumential[gpu,bie])."
+            ) from exc
         probe_dt = np.complex128 if base_knl.is_complex_valued else np.float64
         return self._probe_sumpy_e2p_basis(
             SumpyPyOpenCLArrayContext(self.wrangler.queue),
@@ -248,9 +262,18 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._pts_c_unit, self._w_c_unit, self._V_src = common["pts_c_unit"], common["w_c_unit"], common["V_src"]
         self._V_H_base_unit, self._P_H_base_unit = common["V_H_base_unit"], common["P_H_base_unit"]
         self._V_H_base_by_lev, self._P_H_base_by_lev = common["V_H_base_by_lev"], common["P_H_base_by_lev"]
-        self._p2m_by_lev: dict[int, tuple[_ParitySparseMatrixDev, cla.Array | None]] = {}
-        self._p2m_level_cache: dict[int, tuple[cla.Array, np.ndarray]] = {}
-        self._l2p_box_cache: dict[int, tuple[cla.Array, np.ndarray, cla.Array | None]] = {}
+        self._p2m_by_lev: dict[
+            int, tuple[_ParitySparseMatrixDev, pyopencl.array.Array | None]
+        ] = {}
+        self._p2m_level_cache: dict[
+            int, tuple[pyopencl.array.Array, np.ndarray]
+        ] = {}
+        self._l2p_box_cache: dict[
+            int,
+            tuple[
+                pyopencl.array.Array, np.ndarray, pyopencl.array.Array | None
+            ],
+        ] = {}
         self._setup_done = True
 
     def _ensure_p2m_setup(self) -> None:
@@ -258,6 +281,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._ensure_setup()
         if self._p2m_setup_done:
             return
+        _, cla = _require_pyopencl()
         w, queue, dtype = self.wrangler, self.wrangler.queue, self._expn_dtype
         unit_cache: dict[int, tuple[np.ndarray, _ParitySparseMatrixDev, np.ndarray]] = {}
         for lv in self._active_src_levels:
@@ -287,6 +311,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self._ensure_setup()
         if self._l2p_setup_done:
             return
+        _, cla = _require_pyopencl()
         w, cfg, queue, dtype = self.wrangler, self.config, self.wrangler.queue, self._expn_dtype
         tgt_deriv_orders = [pk.tgt_deriv_order for pk in self._parsed_tgts]
         unit_probe: dict[int, tuple[list[np.ndarray], np.ndarray]] = {}
@@ -350,19 +375,23 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             st.l2p_by_lev = l2p_by_lev
         self._l2p_setup_done = True
 
-    def _to_device_1d(self, ary: Any) -> cla.Array:
+    def _to_device_1d(self, ary: Any) -> pyopencl.array.Array:
+        _, cla = _require_pyopencl()
         queue = self.wrangler.queue
-        if isinstance(ary, cla.Array):
+        if _is_cl_array(ary):
             dev = ary.with_queue(queue)
             return dev if dev.dtype == self.dtype else dev.astype(self.dtype, queue=queue)
         return cla.to_device(queue, np.ascontiguousarray(ary, dtype=self.dtype))
 
-    def _split_input_to_device_1d(self, ary: Any) -> tuple[cla.Array, cla.Array | None]:
+    def _split_input_to_device_1d(
+        self, ary: Any
+    ) -> tuple[pyopencl.array.Array, pyopencl.array.Array | None]:
         """Convert *ary* into ``(re_dev, im_dev)`` matching ``self.dtype``."""
+        _, cla = _require_pyopencl()
         queue = self.wrangler.queue
         if not self._is_real_pde:
             return self._to_device_1d(ary), None
-        is_dev = isinstance(ary, cla.Array)
+        is_dev = _is_cl_array(ary)
         if is_dev and not np.issubdtype(ary.dtype, np.complexfloating):
             return self._to_device_1d(ary), None
         ary_np = ary.get(queue=queue) if is_dev else np.asarray(ary)
@@ -385,6 +414,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self, level_start_source_box_nrs: Any, source_boxes: Any, src_weights: Any
     ) -> tuple[np.ndarray, SumpyTimingFuture]:
         """Form FMMLib multipole expansions via Chebyshev modal P2M."""
+        cl, cla = _require_pyopencl()
         self._ensure_p2m_setup()
         w, queue, alloc = self.wrangler, self.wrangler.queue, self._mem_pool
         t0 = cl.enqueue_marker(queue)
@@ -408,7 +438,11 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             self._cached_src_raw, self._cached_src_act = src_raw_dev, src_act_dev
             self._cached_src_raw_im, self._cached_src_act_im = src_raw_im_dev, src_act_im_dev
             if self.config.verify_reuse_encoded_src:
-                w0_h = src_w0_raw.get(queue=queue) if isinstance(src_w0_raw, cla.Array) else np.asarray(src_w0_raw)
+                w0_h = (
+                    src_w0_raw.get(queue=queue)
+                    if _is_cl_array(src_w0_raw)
+                    else np.asarray(src_w0_raw)
+                )
                 self._cached_p2m_f_host = (w0_h * self._inv_w_tree_host).astype(self._expn_dtype, copy=False)
 
         if self.dtype != self._expn_dtype:
@@ -458,6 +492,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
 
     def eval_direct(self, mode_coefs: Any, *, defer_decode: bool = False) -> tuple[Any, SumpyTimingFuture]:
         """Evaluate near-field List 1 via compressed :math:`\\mathcal{H}_p` CSR and online :math:`u_p`."""
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w, queue, alloc = self.wrangler, self.wrangler.queue, self._mem_pool
         t0 = cl.enqueue_marker(queue)
@@ -478,7 +513,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
             else:
                 mc_h = (
                     mode_coefs.get(queue=queue).astype(self._expn_dtype, copy=False)
-                    if isinstance(mode_coefs, cla.Array)
+                    if _is_cl_array(mode_coefs)
                     else np.asarray(mode_coefs, dtype=self._expn_dtype)
                 )
                 active_mask = self._inv_w_tree_host != 0
@@ -508,8 +543,8 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
 
         ntargets = int(w.tree.ntargets)
         host_pots: list[np.ndarray] = []
-        pending_list: list[cla.Array] = []
-        pending_im_list: list[cla.Array | None] = []
+        pending_list: list[pyopencl.array.Array] = []
+        pending_im_list: list[pyopencl.array.Array | None] = []
 
         for st in self._target_states:
             pot_dev = cla.zeros(queue, (ntargets,), dtype=self.dtype, allocator=alloc)
@@ -550,6 +585,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         rhs_axis: int = 0,
     ) -> tuple[Any, SumpyTimingFuture]:
         """Evaluate near-field List 1 across ``K`` simultaneous RHSs for FMMLib wrangler."""
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w, queue, alloc = self.wrangler, self.wrangler.queue, self._mem_pool
         t0 = cl.enqueue_marker(queue)
@@ -568,7 +604,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         f_h = f_kn_dev.get(queue=queue)
         if self._is_real_pde and np.iscomplexobj(f_h):
             f_re_dev = cla.to_device(queue, np.ascontiguousarray(f_h.real, dtype=self.dtype))
-            f_im_dev: cla.Array | None = cla.to_device(
+            f_im_dev: pyopencl.array.Array | None = cla.to_device(
                 queue, np.ascontiguousarray(f_h.imag, dtype=self.dtype)
             )
         else:
@@ -631,6 +667,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
         self, level_start_target_box_nrs: Any, target_boxes: Any, local_exps: Any
     ) -> tuple[Any, SumpyTimingFuture]:
         """Project FMMLib local expansions into :math:`\\mathcal{H}_p` and decode once."""
+        cl, cla = _require_pyopencl()
         self._ensure_l2p_setup()
         w, queue, alloc, plan, tf = self.wrangler, self.wrangler.queue, self._mem_pool, self.plan, self.config.transform
         t0 = cl.enqueue_marker(queue)
@@ -674,7 +711,7 @@ class FMMLibPDEConformingEngine(BasePDEConformingEngine):
                 else cl.enqueue_marker(queue, wait_for=u_H_evts)
             )
             extra_tail_by_lev = {}
-            keep_alive: list[cla.Array] = []
+            keep_alive: list[pyopencl.array.Array] = []
 
             for lev, loc_lv_dev, tgt_pos_dev, tgt_gidx_lv_dev in lev_uploads:
                 info = st.l2p_by_lev[lev]

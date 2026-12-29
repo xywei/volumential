@@ -5,13 +5,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
-import pyopencl.tools as cl_tools
 
 from volumential._runtime.native_c_backend import SolverCalls
 from volumential._runtime.precision import (
@@ -51,23 +47,19 @@ from volumential.fmm.pde_conforming.engine._base_native_c import (
     _eval_direct_target_native_c_impl,
     _nc_calls_impl,
 )
-from volumential.fmm.pde_conforming.engine._base_setup import (
-    _build_per_kernel_raw_plans_impl,
-    _build_target_kernel_state_impl,
-    _check_common_compatibility_impl,
-    _check_node_projection_impl,
-    _fold_and_pack_octant_impl,
-    _probe_sumpy_e2p_basis_impl,
-    _resolve_precision_state_impl,
-    _setup_common_impl,
-)
 from volumential.fmm.pde_conforming.engine._helpers import (
     _PDEConformingFallbackError,
+    _require_pyopencl,
     _TargetKernelState,
     logger,
 )
 from volumential.fmm.pde_conforming.kernels import _compact_index_array
 from volumential.tables.list1 import List1CanonicalCSRPlan
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 class BasePDEConformingEngine:
@@ -83,7 +75,15 @@ class BasePDEConformingEngine:
         """Bind *wrangler* and *config* with a per-engine OpenCL memory pool."""
         self.wrangler = wrangler
         self.config = config
-        self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(wrangler.queue))
+        if getattr(wrangler, "queue", None) is not None:
+            _require_pyopencl()
+            import pyopencl.tools as cl_tools
+
+            self._mem_pool: Any = cl_tools.MemoryPool(
+                cl_tools.ImmediateAllocator(wrangler.queue)
+            )
+        else:
+            self._mem_pool = None
         self._setup_done = False
         #: Seconds that the set-up took, ``None`` before it.
         self.setup_s: float | None = None
@@ -105,8 +105,8 @@ class BasePDEConformingEngine:
         self._pending_h_accum_batch: list[Any] | None = None
         self._cached_src_raw_batch: Any = None
         self._cached_src_act_batch: Any = None
-        self._batch_idx_cache: dict[tuple[Any, ...], cla.Array] = {}
-        self._batch_scale_cache: dict[tuple[Any, ...], cla.Array] = {}
+        self._batch_idx_cache: dict[tuple[Any, ...], pyopencl.array.Array] = {}
+        self._batch_scale_cache: dict[tuple[Any, ...], pyopencl.array.Array] = {}
         self._nc_host_ready: bool = False
         self._nc_scratch: Any = None
         self._nc_own_calls = SolverCalls()
@@ -201,6 +201,10 @@ class BasePDEConformingEngine:
         check_custom_table_extent: bool = False,
     ) -> tuple[bool, str, list[_ParsedPDEKernel]]:
         """Run compatibility checks shared by Sumpy and FMMLib engines."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _check_common_compatibility_impl,
+        )
+
         return _check_common_compatibility_impl(
             wrangler,
             device_tree=device_tree,
@@ -221,6 +225,10 @@ class BasePDEConformingEngine:
         n_basis_cols: int | None = None,
     ) -> None:
         """Record rank and Lebesgue constant of ``V_H P_H``; reject an unstable one."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _check_node_projection_impl,
+        )
+
         return _check_node_projection_impl(
             self,
             V_H,
@@ -233,6 +241,10 @@ class BasePDEConformingEngine:
         self, dtype: np.dtype, q: int, queue: cl.CommandQueue
     ) -> None:
         """Resolve per-stage dtypes and populate ``precision_report`` and dtype attributes."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _resolve_precision_state_impl,
+        )
+
         return _resolve_precision_state_impl(self, dtype, q, queue)
 
     def _build_per_kernel_raw_plans(
@@ -249,10 +261,14 @@ class BasePDEConformingEngine:
         trav_tboxes_host: np.ndarray,
         trav_nstarts_host: np.ndarray,
         trav_nlists_host: np.ndarray,
-        nlists_dev: cla.Array,
+        nlists_dev: pyopencl.array.Array,
         engine_name: str,
     ) -> list[tuple[list[Any], Any, Callable[[int, int], np.ndarray], Any, List1CanonicalCSRPlan, bool]]:
         """Validate tables and construct canonical List 1 CSR plans for each target kernel."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _build_per_kernel_raw_plans_impl,
+        )
+
         return _build_per_kernel_raw_plans_impl(
             self,
             target_kernels,
@@ -280,6 +296,10 @@ class BasePDEConformingEngine:
         verify_tol: float = 1e-11,
     ) -> _ParitySparseMatrixDev:
         """Fold *mat* into positive-octant parity sectors and pack to device."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _fold_and_pack_octant_impl,
+        )
+
         return _fold_and_pack_octant_impl(
             self,
             mat,
@@ -304,6 +324,10 @@ class BasePDEConformingEngine:
         out_dtype: np.dtype[Any],
     ) -> np.ndarray:
         """Evaluate or probe Sumpy ``E2PFromSingleBox`` on a box of extent *b_ext*."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _probe_sumpy_e2p_basis_impl,
+        )
+
         return _probe_sumpy_e2p_basis_impl(
             self,
             actx,
@@ -356,6 +380,10 @@ class BasePDEConformingEngine:
         tgt_perm_mats_by_lev: dict[int, Sequence[np.ndarray | None]] | None = None,
     ) -> tuple[_TargetKernelState, int, int, int]:
         """Build compressed List 1 and ``S_up`` state for a single target kernel."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _build_target_kernel_state_impl,
+        )
+
         return _build_target_kernel_state_impl(
             self,
             pk,
@@ -410,13 +438,17 @@ class BasePDEConformingEngine:
         trav_tboxes_host: np.ndarray,
         trav_nstarts_host: np.ndarray,
         trav_nlists_host: np.ndarray,
-        nlists_dev: cla.Array,
+        nlists_dev: pyopencl.array.Array,
         probe_conforming_basis: Callable[
             [Any, Any, np.ndarray, int, int, float | None, int | None], np.ndarray
         ],
         engine_name: str,
     ) -> dict[str, Any]:
         """Build shared geometry, Chebyshev/bubble bases, ``H_{deg_H}``, and List 1 state."""
+        from volumential.fmm.pde_conforming.engine._base_setup import (
+            _setup_common_impl,
+        )
+
         return _setup_common_impl(
             self,
             device_tree=device_tree,
@@ -450,12 +482,13 @@ class BasePDEConformingEngine:
             self._inv_w_tree_host_cache = inv_w_tree
         return self._inv_w_tree_host_cache
 
-    def _get_box_range(self, n: int) -> cla.Array:
+    def _get_box_range(self, n: int) -> pyopencl.array.Array:
         """Return cached ``arange(n, dtype=int32)`` slice on device."""
         n_int = int(n)
         sl = self._box_range_slices.get(n_int)
         if sl is None:
             if n_int > int(self._box_range_dev.size):
+                _, cla = _require_pyopencl()
                 self._box_range_dev = cla.to_device(
                     self.wrangler.queue, np.arange(n_int, dtype=np.int32)
                 )
@@ -470,8 +503,9 @@ class BasePDEConformingEngine:
         tgt_lev_start_ibox: int,
         *,
         loc_ids_on_device: bool,
-    ) -> tuple[cla.Array, Any, cla.Array | None]:
+    ) -> tuple[pyopencl.array.Array, Any, pyopencl.array.Array | None]:
         """Build cached ``(tgt_pos_dev, loc_ids, tgt_gidx_lv_dev)`` for one L2P level."""
+        _, cla = _require_pyopencl()
         queue = self.wrangler.queue
         tboxes = lev_tboxes.astype(np.int32)
         tgt_pos = self._box_to_tgt_pos[tboxes].astype(np.int32)
@@ -563,22 +597,22 @@ class BasePDEConformingEngine:
         )
 
     def _encode_src_modes(
-        self, values_tree_dev: cla.Array, *, is_weighted: bool
-    ) -> tuple[cla.Array, cla.Array, cl.Event]:
+        self, values_tree_dev: pyopencl.array.Array, *, is_weighted: bool
+    ) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
         """Separable :math:`O(q^{d+1})` 1D Chebyshev transform returning ``(src_raw, src_act, evt)``."""
         return _encode_src_modes_impl(self, values_tree_dev, is_weighted=is_weighted)
 
     def _run_parity_matvec(
         self,
-        x_dev: cla.Array,
+        x_dev: pyopencl.array.Array,
         pmat: _ParitySparseMatrixDev,
-        out_dev: cla.Array,
+        out_dev: pyopencl.array.Array,
         *,
         n_boxes: int,
-        src_idx_dev: cla.Array | None = None,
-        dst_idx_dev: cla.Array | None = None,
-        box_scale_dev: cla.Array | None = None,
-        out_scale_dev: cla.Array | None = None,
+        src_idx_dev: pyopencl.array.Array | None = None,
+        dst_idx_dev: pyopencl.array.Array | None = None,
+        box_scale_dev: pyopencl.array.Array | None = None,
+        out_scale_dev: pyopencl.array.Array | None = None,
         accumulate: bool = False,
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
@@ -599,11 +633,11 @@ class BasePDEConformingEngine:
 
     def _run_octant_butterfly_scatter(
         self,
-        y_oct_dev: cla.Array,
-        pot_dev: cla.Array,
+        y_oct_dev: pyopencl.array.Array,
+        pot_dev: pyopencl.array.Array,
         *,
         accumulate: bool,
-        tgt_gidx_dev: cla.Array | None = None,
+        tgt_gidx_dev: pyopencl.array.Array | None = None,
         oct_meta: _OctantButterflyMeta | None = None,
         wait_for: list[cl.Event] | None = None,
     ) -> cl.Event:
@@ -620,12 +654,12 @@ class BasePDEConformingEngine:
 
     def _decode_u_H_to_pot(
         self,
-        u_H: cla.Array,
-        pot_dev: cla.Array,
+        u_H: pyopencl.array.Array,
+        pot_dev: pyopencl.array.Array,
         *,
         accumulate: bool,
         extra_tail_by_lev: dict[
-            int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]
+            int, tuple[pyopencl.array.Array, _ParitySparseMatrixDev, pyopencl.array.Array, pyopencl.array.Array | None]
         ] | None,
         wait_for: list[cl.Event],
     ) -> cl.Event:
@@ -641,8 +675,8 @@ class BasePDEConformingEngine:
 
     def _decode_extra_tail(
         self,
-        extra_tail_by_lev: dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]],
-        pot_dev: cla.Array,
+        extra_tail_by_lev: dict[int, tuple[pyopencl.array.Array, _ParitySparseMatrixDev, pyopencl.array.Array, pyopencl.array.Array | None]],
+        pot_dev: pyopencl.array.Array,
         oct_meta: _OctantButterflyMeta,
         *,
         dtype: np.dtype,
@@ -661,13 +695,13 @@ class BasePDEConformingEngine:
     def _eval_direct_target(
         self,
         st: _TargetKernelState,
-        src_raw_dev: cla.Array,
-        src_act_dev: cla.Array,
-        pot_dev: cla.Array,
+        src_raw_dev: pyopencl.array.Array,
+        src_act_dev: pyopencl.array.Array,
+        pot_dev: pyopencl.array.Array,
         *,
         defer_decode: bool,
         evt: cl.Event,
-    ) -> tuple[cla.Array | None, cl.Event]:
+    ) -> tuple[pyopencl.array.Array | None, cl.Event]:
         """Evaluate online ``u_p`` + compressed List 1 CSR for one target kernel."""
         return _eval_direct_target_impl(
             self,
@@ -690,26 +724,26 @@ class BasePDEConformingEngine:
         self._mem_pool.free_held()
 
     def _get_batch_box_indices(
-        self, base_idx_dev: cla.Array | None, n_boxes: int, n_rhs: int
-    ) -> cla.Array:
+        self, base_idx_dev: pyopencl.array.Array | None, n_boxes: int, n_rhs: int
+    ) -> pyopencl.array.Array:
         """Expand box index map ``base_idx`` to interleaved ``(b, k) -> base_idx[b]*K + k``."""
         return _get_batch_box_indices_impl(self, base_idx_dev, n_boxes, n_rhs)
 
     def _get_batch_box_scales(
-        self, base_scale_dev: cla.Array, n_rhs: int
-    ) -> cla.Array:
+        self, base_scale_dev: pyopencl.array.Array, n_rhs: int
+    ) -> pyopencl.array.Array:
         """Repeat per-box scale vector across ``n_rhs`` contiguous RHS slots."""
         return _get_batch_box_scales_impl(self, base_scale_dev, n_rhs)
 
     def _normalize_batch_rhs_input(
         self, arr: Any, *, rhs_axis: int
-    ) -> tuple[cla.Array, bool, bool]:
+    ) -> tuple[pyopencl.array.Array, bool, bool]:
         """Normalize a 2D multi-RHS density array to contiguous ``(K, n_pts)`` on device."""
         return _normalize_batch_rhs_input_impl(self, arr, rhs_axis=rhs_axis)
 
     def _encode_src_modes_batch(
-        self, values_kn_dev: cla.Array, *, is_weighted: bool
-    ) -> tuple[cla.Array, cla.Array, cl.Event]:
+        self, values_kn_dev: pyopencl.array.Array, *, is_weighted: bool
+    ) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
         """Batched separable :math:`O(K q^{d+1})` Chebyshev encode returning ``(n_act, K, n_src)``."""
         return _encode_src_modes_batch_impl(
             self,
@@ -719,12 +753,12 @@ class BasePDEConformingEngine:
 
     def _decode_u_H_to_pot_batch(
         self,
-        u_H_batch: cla.Array,
-        pot_kn_dev: cla.Array,
+        u_H_batch: pyopencl.array.Array,
+        pot_kn_dev: pyopencl.array.Array,
         *,
         accumulate: bool,
         extra_tail_by_lev: dict[
-            int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]
+            int, tuple[pyopencl.array.Array, _ParitySparseMatrixDev, pyopencl.array.Array, pyopencl.array.Array | None]
         ]
         | None,
         wait_for: list[cl.Event],
@@ -742,13 +776,13 @@ class BasePDEConformingEngine:
     def _eval_direct_target_batch(
         self,
         st: _TargetKernelState,
-        src_raw_batch: cla.Array,
-        src_act_batch: cla.Array,
-        pot_kn_dev: cla.Array,
+        src_raw_batch: pyopencl.array.Array,
+        src_act_batch: pyopencl.array.Array,
+        pot_kn_dev: pyopencl.array.Array,
         *,
         defer_decode: bool,
         evt: cl.Event,
-    ) -> tuple[cla.Array | None, cl.Event]:
+    ) -> tuple[pyopencl.array.Array | None, cl.Event]:
         """Evaluate batched online ``u_p`` + orbit-resident/case List 1 for one target kernel."""
         return _eval_direct_target_batch_impl(
             self,

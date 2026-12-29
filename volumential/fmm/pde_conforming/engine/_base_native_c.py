@@ -7,12 +7,13 @@ from typing import Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import SolverCalls
 from volumential.fmm.pde_conforming.basis import _ParitySparseMatrixDev
+from volumential.fmm.pde_conforming.engine._helpers import (
+    _is_cl_array,
+    _require_pyopencl,
+)
 from volumential.fmm.pde_conforming.kernels import _compact_index_array
 
 
@@ -129,7 +130,7 @@ def _ensure_native_c_host_state_impl(self) -> None:
                         np.ascontiguousarray(
                             to_host(q, st.T_cases_T_dev), dtype=self.dtype
                         )
-                        if isinstance(st.T_cases_T_dev, cla.Array)
+                        if _is_cl_array(st.T_cases_T_dev)
                         else (
                             {
                                 int(c): np.ascontiguousarray(
@@ -558,6 +559,7 @@ def _eval_direct_target_native_c_impl(
         )
     else:
         # Defensive fallback for custom plan types
+        cl, cla = _require_pyopencl()
         src_raw_d = cla.to_device(q, np.ascontiguousarray(src_raw_host))
         src_act_d = cla.to_device(q, np.ascontiguousarray(src_act_host))
         pot_d = cla.to_device(q, np.ascontiguousarray(pot_host))

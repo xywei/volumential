@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import sys
 import weakref
 from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import (
@@ -27,15 +28,39 @@ from loopty import (
 )
 from loopty.math import bit_and, exp2, rshift, where
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import collect_events, inner_opencl_context
 from volumential._runtime.schedule import (
     parallel_2d,
     select_2d_schedule,
     specialize_schedule,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl`` array without importing it."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for ExpM2L OpenCL."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL ExpM2L support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 T_val = DType("T_val", default=Real, kind="inexact")
@@ -909,7 +934,7 @@ def _launch_2d(
     dev_arrays: list[Any] = []
     static_idx_names: list[str] = []
     for k, v in args.items():
-        if isinstance(v, cla.Array):
+        if _is_cl_array(v):
             dev_arrays.append(v)
             if v.dtype.kind in ("i", "u") and k not in (
                 "w_re_bits",
@@ -920,9 +945,9 @@ def _launch_2d(
                 static_idx_names.append(k)
         elif isinstance(v, Rows):
             static_idx_names.append(k)
-            if isinstance(v.values, cla.Array):
+            if _is_cl_array(v.values):
                 dev_arrays.append(v.values)
-            if isinstance(v.offsets, cla.Array):
+            if _is_cl_array(v.offsets):
                 dev_arrays.append(v.offsets)
 
     once_key = tuple(static_idx_names)
@@ -951,15 +976,15 @@ def _launch_2d(
 
 def _run_e2e_csr(
     queue: cl.CommandQueue,
-    w_re: cla.Array,
-    w_im: cla.Array,
-    phi_re: cla.Array,
-    phi_im: cla.Array,
-    starts_dev: cla.Array,
-    sbox_dev: cla.Array,
-    cid_dev: cla.Array,
-    v_re: cla.Array,
-    v_im: cla.Array,
+    w_re: pyopencl.array.Array,
+    w_im: pyopencl.array.Array,
+    phi_re: pyopencl.array.Array,
+    phi_im: pyopencl.array.Array,
+    starts_dev: pyopencl.array.Array,
+    sbox_dev: pyopencl.array.Array,
+    cid_dev: pyopencl.array.Array,
+    v_re: pyopencl.array.Array,
+    v_im: pyopencl.array.Array,
     *,
     use_fp16_storage: bool,
     transform: str,
@@ -967,6 +992,7 @@ def _run_e2e_csr(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Execute diagonal E2E CSR shift-and-accumulate in FP64, FP32, or FP16-mixed."""
+    cl, _ = _require_pyopencl()
     n_tgt, n_exp_val = int(v_re.shape[0]), int(v_re.shape[1])
     if n_tgt == 0 or n_exp_val == 0:
         return cl.enqueue_marker(queue, wait_for=list(wait_for or ()))

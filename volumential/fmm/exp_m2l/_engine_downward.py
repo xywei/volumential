@@ -6,12 +6,10 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import SumpyTimingFuture, to_host
@@ -19,13 +17,19 @@ from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm.driver import BoxIndexArray, FMMArray, StageResult
 from volumential.fmm.exp_m2l.kernels import (
     _exp_l2p_volume_overwrite_schedule,
+    _is_cl_array,
     _launch_2d,
+    _require_pyopencl,
     exp_l2l_apply_wh_schedule,
     exp_octant_wh_backward_schedule,
 )
 from volumential.fmm.exp_m2l.plans import _HostTimingFuture
 from volumential.fmm.exp_m2l.rsr import apply_exp_rsr_l2l_numpy
 from volumential.fmm.native_driver import drive_native_fmm
+
+
+if TYPE_CHECKING:
+    import pyopencl.array
 
 
 logger = logging.getLogger("volumential.fmm.exp_m2l")
@@ -78,6 +82,7 @@ def _refine_locals_impl(
                 )
         return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     evt = t0
     spec_3 = (
@@ -196,7 +201,7 @@ def _eval_locals_impl(
     self,
     level_start_target_box_nrs: BoxIndexArray,
     target_boxes: BoxIndexArray,
-    local_exps: list[cla.Array],
+    local_exps: list[pyopencl.array.Array],
 ) -> StageResult:
     """L2P: evaluate local expansions at leaf nodes (or fused into
     PDE-conforming).
@@ -255,6 +260,7 @@ def _eval_locals_impl(
             time.perf_counter() - t_s
         )
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     pot_arr = cla.zeros(
         self.queue,
@@ -354,7 +360,7 @@ def _solve_impl(
                 return type(val)(
                     _scale_field(x, factor, divide=divide) for x in val
                 )
-            is_dev = isinstance(val, cla.Array)
+            is_dev = _is_cl_array(val)
             arr_h = np.asarray(to_host(self.queue, val) if is_dev else val)
             work_dt = (
                 np.complex128
@@ -367,7 +373,10 @@ def _solve_impl(
                 else arr_h.astype(work_dt, copy=False) * factor
             )
             out_h = np.ascontiguousarray(scaled, dtype=self.dtype)
-            return cla.to_device(self.queue, out_h) if is_dev else out_h
+            if is_dev:
+                _, cla = _require_pyopencl()
+                return cla.to_device(self.queue, out_h)
+            return out_h
 
         host_inputs = _as_host_list(src_weights)
         if src_func is not src_weights:

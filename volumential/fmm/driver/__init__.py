@@ -12,9 +12,6 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
-import pyopencl as cl
-import pyopencl.array
-
 from volumential.fmm.driver._drive import drive_volume_fmm
 from volumential.fmm.driver._factory import (
     _resolve_wrangler_near_field as _resolve_wrangler_near_field,
@@ -83,5 +80,3 @@ for _export_name, _export_obj in list(globals().items()):
         with contextlib.suppress(AttributeError, TypeError):
             _export_obj.__module__ = __name__
 del _export_name, _export_obj, contextlib
-_cl_mod = cl
-del _cl_mod

@@ -11,13 +11,6 @@ from dataclasses import is_dataclass
 
 import numpy as np
 
-from volumential.kernels.free_space import (
-    CahnHilliardKernel,
-    ConstantKernel,
-    _CahnHilliardLaplacianKernel,
-    _extract_cahn_hilliard_coefficients,
-    maxwell_wave_number,
-)
 from volumential.tables import table as _table_mod
 from volumential.tables.cache._payload import (
     _describe_slot,
@@ -43,6 +36,30 @@ from volumential.tables.cache._types import (
     _WindowedRequest,
 )
 from volumential.tables.table import EXTERNAL_TABLE_BUILD_METHOD, DuffyBuildConfig
+
+
+def _maxwell_wave_number_lazy(sknl):
+    """Return the Maxwell wave number for *sknl*, or ``None``."""
+    if sknl is None:
+        return None
+    try:
+        from volumential.kernels.free_space import maxwell_wave_number
+    except ImportError:
+        return None
+    return maxwell_wave_number(sknl)
+
+
+def _require_sumpy_kernel_mod():
+    """Lazily import ``sumpy.kernel`` with an actionable ``[bie]`` hint."""
+    try:
+        import sumpy.kernel as sknl_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Symbolic near-field kernel lookup requires optional BIE "
+            "dependencies ('sumpy'). Install volumential[bie] "
+            "(or volumential[inducer])."
+        ) from exc
+    return sknl_mod
 
 
 class _TableCacheRoutingMixin:
@@ -122,7 +139,7 @@ class _TableCacheRoutingMixin:
             ckw["build_config_json"] = cfg_json
             ckw.pop("build_config", None)
         # a Maxwell component carries its wave number itself
-        wave_number = maxwell_wave_number(kwargs.get("sumpy_knl"))
+        wave_number = _maxwell_wave_number_lazy(kwargs.get("sumpy_knl"))
         if wave_number is not None:
             ckw[_MAXWELL_WAVE_NUMBER_KEY] = wave_number
         return ckw
@@ -291,14 +308,16 @@ class _TableCacheRoutingMixin:
             )
 
         if kernel_type == "Constant":
+            from volumential.kernels.free_space import ConstantKernel
+
             return ConstantKernel(dim)
         if kernel_type in ("Laplace", "Biharmonic", "Yukawa"):
-            from sumpy.kernel import BiharmonicKernel, LaplaceKernel, YukawaKernel
+            sknl_mod = _require_sumpy_kernel_mod()
 
             return {
-                "Laplace": LaplaceKernel,
-                "Biharmonic": BiharmonicKernel,
-                "Yukawa": YukawaKernel,
+                "Laplace": sknl_mod.LaplaceKernel,
+                "Biharmonic": sknl_mod.BiharmonicKernel,
+                "Yukawa": sknl_mod.YukawaKernel,
             }[kernel_type](dim)
 
         base_name, _, suffix = kernel_type.rpartition("-")
@@ -307,14 +326,16 @@ class _TableCacheRoutingMixin:
             "SrcDy",
             "SrcDz",
         ):
-            from sumpy.kernel import AxisSourceDerivative
+            sknl_mod = _require_sumpy_kernel_mod()
 
             axis = ("SrcDx", "SrcDy", "SrcDz").index(suffix)
             if axis >= dim:
                 raise ValueError(
                     f"{kernel_type} requires dimension at least {axis + 1}"
                 )
-            return AxisSourceDerivative(axis, self.get_sumpy_kernel(dim, base_name))
+            return sknl_mod.AxisSourceDerivative(
+                axis, self.get_sumpy_kernel(dim, base_name)
+            )
 
         if suffix in ("Dx", "Dy", "Dz") and base_name in (
             "Laplace",
@@ -323,19 +344,19 @@ class _TableCacheRoutingMixin:
             "Cahn-Hilliard",
             "Cahn-Hilliard-Laplacian",
         ):
-            from sumpy.kernel import AxisTargetDerivative
+            sknl_mod = _require_sumpy_kernel_mod()
 
             axis = ("Dx", "Dy", "Dz").index(suffix)
             if axis >= dim:
                 raise ValueError(
                     f"{kernel_type} requires dimension at least {axis + 1}"
                 )
-            return AxisTargetDerivative(
+            return sknl_mod.AxisTargetDerivative(
                 axis, self.get_sumpy_kernel(dim, base_name, **kwargs)
             )
 
         if kernel_type in _INTERNAL_KERNELS:
-            from sumpy.kernel import AxisTargetDerivative
+            sknl_mod = _require_sumpy_kernel_mod()
 
             axes = ["xyz".index(axis) for axis in suffix[1:]]
             if max(axes) >= dim:
@@ -344,15 +365,21 @@ class _TableCacheRoutingMixin:
                 )
             sknl = self.get_sumpy_kernel(dim, base_name)
             for axis in reversed(axes):
-                sknl = AxisTargetDerivative(axis, sknl)
+                sknl = sknl_mod.AxisTargetDerivative(axis, sknl)
             return sknl
 
         if kernel_type.startswith("Cahn-Hilliard"):
+            from volumential.kernels.free_space import (
+                CahnHilliardKernel,
+                _CahnHilliardLaplacianKernel,
+                _extract_cahn_hilliard_coefficients,
+            )
+
             coeffs = _extract_cahn_hilliard_coefficients(ch_kw, "get_sumpy_kernel")
             if coeffs is None:
-                from sumpy.kernel import FactorizedBiharmonicKernel
+                sknl_mod = _require_sumpy_kernel_mod()
 
-                base_knl = FactorizedBiharmonicKernel(dim)
+                base_knl = sknl_mod.FactorizedBiharmonicKernel(dim)
             else:
                 if kernel_type == "Cahn-Hilliard-Laplacian":
                     return _CahnHilliardLaplacianKernel(
@@ -362,9 +389,9 @@ class _TableCacheRoutingMixin:
             if kernel_type == "Cahn-Hilliard":
                 return base_knl
             if kernel_type == "Cahn-Hilliard-Laplacian":
-                from sumpy.kernel import LaplacianTargetDerivative
+                sknl_mod = _require_sumpy_kernel_mod()
 
-                return LaplacianTargetDerivative(base_knl)
+                return sknl_mod.LaplacianTargetDerivative(base_knl)
 
         raise NotImplementedError(f"Kernel type {kernel_type!r} not supported.")
 

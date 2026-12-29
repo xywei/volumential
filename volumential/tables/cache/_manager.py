@@ -17,12 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from volumential.kernels.free_space import (
-    CahnHilliardKernel,
-    _uses_screened_derivative_table,
-    _uses_tensor_component_symmetry,
-    maxwell_wave_number,
-)
 from volumential.tables.cache._payload import (
     _build_table_payload_dict,
     _coerce_sqlite_int,
@@ -61,6 +55,50 @@ from volumential.tables.table import (
     NearFieldInteractionTable,
     _require_integrable_duffy_kernel,
 )
+
+
+def _uses_screened_derivative_table_lazy(sknl) -> bool:
+    """Return ``True`` when *sknl* uses screened derivative table routing."""
+    if sknl is None:
+        return False
+    try:
+        from volumential.kernels.free_space import _uses_screened_derivative_table
+    except ImportError:
+        return False
+    return bool(_uses_screened_derivative_table(sknl))
+
+
+def _uses_tensor_component_symmetry_lazy(sknl) -> bool:
+    """Return ``True`` when *sknl* uses tensor-component symmetry rules."""
+    if sknl is None:
+        return False
+    try:
+        from volumential.kernels.free_space import _uses_tensor_component_symmetry
+    except ImportError:
+        return False
+    return bool(_uses_tensor_component_symmetry(sknl))
+
+
+def _maxwell_wave_number_lazy(sknl):
+    """Return the Maxwell wave number for *sknl*, or ``None``."""
+    if sknl is None:
+        return None
+    try:
+        from volumential.kernels.free_space import maxwell_wave_number
+    except ImportError:
+        return None
+    return maxwell_wave_number(sknl)
+
+
+def _is_cahn_hilliard_kernel(base_knl) -> bool:
+    """Return ``True`` when *base_knl* is a ``CahnHilliardKernel`` instance."""
+    if base_knl is None:
+        return False
+    try:
+        from volumential.kernels.free_space import CahnHilliardKernel
+    except ImportError:
+        return False
+    return isinstance(base_knl, CahnHilliardKernel)
 
 
 def _current_serialize_table_payload():
@@ -615,14 +653,14 @@ class NearFieldInteractionTableManager(
         if bm != EXTERNAL_TABLE_BUILD_METHOD:
             _require_integrable_duffy_kernel(sknl)
             if (
-                _uses_screened_derivative_table(sknl)
+                _uses_screened_derivative_table_lazy(sknl)
                 and loaded_kwargs.get("screened_derivative_version") != 1
             ):
                 raise KeyError(
                     "cached 2D screened derivative predates corrected build"
                 )
             if (
-                _uses_tensor_component_symmetry(sknl)
+                _uses_tensor_component_symmetry_lazy(sknl)
                 and loaded_kwargs.get("tensor_symmetry_version") != 1
             ):
                 raise KeyError(
@@ -632,7 +670,7 @@ class NearFieldInteractionTableManager(
 
         if (
             "reduced_entry_ids" in payload
-            and _uses_tensor_component_symmetry(sknl)
+            and _uses_tensor_component_symmetry_lazy(sknl)
             and not table.has_entry_data_for_full_indices(
                 table._get_invariant_entry_ids()
             )
@@ -705,7 +743,7 @@ class NearFieldInteractionTableManager(
                 raise KeyError(f"cached kernel parameter {pname!r} mismatch")
         self._require_windowed_parameter(req, loaded_kwargs, kwargs)
         wave_number = scalar_kernel_parameter(
-            maxwell_wave_number(kwargs.get("sumpy_knl"))
+            _maxwell_wave_number_lazy(kwargs.get("sumpy_knl"))
         )
         recorded = scalar_kernel_parameter(
             loaded_kwargs.get(_MAXWELL_WAVE_NUMBER_KEY)
@@ -742,7 +780,7 @@ class NearFieldInteractionTableManager(
             if sknl is not None and hasattr(sknl, "get_base_kernel")
             else sknl
         )
-        if isinstance(base_knl, CahnHilliardKernel):
+        if _is_cahn_hilliard_kernel(base_knl):
             for ch_key in ("b", "c", "approx_at_origin"):
                 rp = kwargs.get(ch_key) is not None
                 lp_ = loaded_kwargs.get(ch_key) is not None
@@ -1088,9 +1126,9 @@ class NearFieldInteractionTableManager(
         assert table.is_built
 
         ckw = self._kwargs_for_cache_storage(kwargs)
-        if _uses_screened_derivative_table(bundle.sumpy_kernel):
+        if _uses_screened_derivative_table_lazy(bundle.sumpy_kernel):
             ckw["screened_derivative_version"] = 1
-        if _uses_tensor_component_symmetry(bundle.sumpy_kernel):
+        if _uses_tensor_component_symmetry_lazy(bundle.sumpy_kernel):
             ckw["tensor_symmetry_version"] = 1
 
         if self._keeps_record_from_duffy_build(req, kwargs):

@@ -7,13 +7,10 @@ import logging
 import sys
 from collections.abc import Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import (
     to_host as _runtime_to_host,
@@ -30,6 +27,33 @@ from volumential.fmm.taylor_m2l.kernels import (
     taylor_m2m_apply_wh_schedule,
     taylor_sparse_apply_schedule,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl`` array without importing it."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for TaylorM2L OpenCL."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL TaylorM2L support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 def _engine_to_host(queue: Any, ary: Any) -> Any:
@@ -122,7 +146,7 @@ class _HostTimingFuture:
 class _SplitComplexLevel:
     """Split-complex SoA ``(re, im)`` expansion buffer for one tree level."""
 
-    def __init__(self, re: cla.Array, im: cla.Array) -> None:
+    def __init__(self, re: pyopencl.array.Array, im: pyopencl.array.Array) -> None:
         """Store real and imaginary device arrays."""
         self.re = re
         self.im = im
@@ -180,12 +204,13 @@ class _TaylorTreeIndepProxy:
 
 def _quantize_fp16_box_rows(
     queue: cl.CommandQueue,
-    arr_dev: cla.Array,
+    arr_dev: pyopencl.array.Array,
     allocator: Any,
-) -> tuple[cla.Array, cla.Array]:
+) -> tuple[pyopencl.array.Array, pyopencl.array.Array]:
     """Per-box rescale *arr_dev* ``(n_b, n_exp)`` into IEEE-754 binary16 ``uint16`` +
     FP32 scale.
     """
+    _, cla = _require_pyopencl()
     host = np.asarray(_engine_to_host(queue, arr_dev), dtype=np.float32)
     row_max = np.max(np.abs(host), axis=1)
     scales = np.where(
@@ -205,22 +230,22 @@ def _quantize_fp16_box_rows(
 
 def _run_sep_e2e_csr(
     queue: cl.CommandQueue,
-    w_re: cla.Array,
-    w_im: cla.Array,
-    dec_pow: cla.Array,
-    u_re_pow: cla.Array,
-    u_im_pow: cla.Array,
-    v_re_pow: cla.Array,
-    v_im_pow: cla.Array,
-    cid_du_abs: cla.Array,
-    cid_du_sgn: cla.Array,
-    cid_dv_abs: cla.Array,
-    cid_dv_sgn: cla.Array,
-    cid_dd_idx: cla.Array,
+    w_re: pyopencl.array.Array,
+    w_im: pyopencl.array.Array,
+    dec_pow: pyopencl.array.Array,
+    u_re_pow: pyopencl.array.Array,
+    u_im_pow: pyopencl.array.Array,
+    v_re_pow: pyopencl.array.Array,
+    v_im_pow: pyopencl.array.Array,
+    cid_du_abs: pyopencl.array.Array,
+    cid_du_sgn: pyopencl.array.Array,
+    cid_dv_abs: pyopencl.array.Array,
+    cid_dv_sgn: pyopencl.array.Array,
+    cid_dd_idx: pyopencl.array.Array,
     pair_sbox_rows: Rows,
     pair_cid_rows: Rows,
-    v_re: cla.Array,
-    v_im: cla.Array,
+    v_re: pyopencl.array.Array,
+    v_im: pyopencl.array.Array,
     *,
     use_fp16_storage: bool,
     transform: str,

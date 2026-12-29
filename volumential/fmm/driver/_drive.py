@@ -8,8 +8,6 @@ from typing import Any, Literal
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential.fmm.driver._helpers import (
@@ -21,8 +19,10 @@ from volumential.fmm.driver._helpers import (
     _contains_nonfinite,
     _env_flag_enabled,
     _get_extent_close_lists,
+    _is_cl_array,
     _maybe_guard_coincident_source_target_tree,
     _normalize_source_fields,
+    _require_pyopencl,
 )
 from volumential.fmm.driver._protocols import (
     ExpansionWranglerInterface,
@@ -183,9 +183,9 @@ def drive_volume_fmm(
 
     queue = (
         src_func[0].queue
-        if isinstance(src_func[0], cl.array.Array)
+        if _is_cl_array(src_func[0])
         else src_weights[0].queue
-        if isinstance(src_weights[0], cl.array.Array)
+        if _is_cl_array(src_weights[0])
         else getattr(wrangler, "queue", None)
     )
     prepare_fn = getattr(wrangler, "prepare_driver_inputs", None)
@@ -324,8 +324,16 @@ def drive_volume_fmm(
                         f"tree_indep.target_kernels (got {type(wrangler).__name__})"
                     )
 
-                from sumpy import P2P
+                try:
+                    from sumpy import P2P
+                except ImportError as exc:
+                    raise ImportError(
+                        "direct_evaluation=True requires optional BIE/symbolic "
+                        "dependencies ('sumpy'). Install volumential[bie] "
+                        "(or volumential[inducer])."
+                    ) from exc
 
+                cl, cla = _require_pyopencl()
                 from volumential._runtime.device import (
                     _resolve_queue,
                     direct_self_map,
@@ -362,9 +370,9 @@ def drive_volume_fmm(
                 if (
                     t2s is not None
                     and isinstance(p2p_queue, cl.CommandQueue)
-                    and not isinstance(t2s, cl.array.Array)
+                    and not isinstance(t2s, cla.Array)
                 ):
-                    t2s = cl.array.to_device(p2p_queue, np.ascontiguousarray(t2s))
+                    t2s = cla.to_device(p2p_queue, np.ascontiguousarray(t2s))
 
                 p2p = P2P(
                     tree_indep.target_kernels,
@@ -383,26 +391,26 @@ def drive_volume_fmm(
                 p2p_sources = traversal.tree.sources
                 p2p_weights = src_weights[0]
                 if isinstance(p2p_queue, cl.CommandQueue):
-                    if not isinstance(p2p_targets[0], cl.array.Array):
+                    if not isinstance(p2p_targets[0], cla.Array):
                         p2p_targets = obj_array_1d(
                             [
-                                cl.array.to_device(
+                                cla.to_device(
                                     p2p_queue, np.ascontiguousarray(ax)
                                 )
                                 for ax in p2p_targets
                             ]
                         )
-                    if not isinstance(p2p_sources[0], cl.array.Array):
+                    if not isinstance(p2p_sources[0], cla.Array):
                         p2p_sources = obj_array_1d(
                             [
-                                cl.array.to_device(
+                                cla.to_device(
                                     p2p_queue, np.ascontiguousarray(ax)
                                 )
                                 for ax in p2p_sources
                             ]
                         )
-                    if not isinstance(p2p_weights, cl.array.Array):
-                        p2p_weights = cl.array.to_device(
+                    if not isinstance(p2p_weights, cla.Array):
+                        p2p_weights = cla.to_device(
                             p2p_queue, np.ascontiguousarray(p2p_weights)
                         )
 
@@ -518,8 +526,8 @@ def drive_volume_fmm(
                 recorder.add("form_locals", fut)
             if not _consume_stage_zero(wrangler):
                 if (
-                    isinstance(local_exps, cl.array.Array)
-                    and isinstance(local_res, cl.array.Array)
+                    _is_cl_array(local_exps)
+                    and _is_cl_array(local_res)
                     and local_exps.dtype
                     == np.result_type(local_exps.dtype, local_res.dtype)
                     and local_exps.shape == local_res.shape

@@ -162,6 +162,61 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential.fmm.recursive_3d_rcip",
     "volumential.fmm.unified_bbq",
     "volumential.fmm.vertex_rcip_hardening",
+    # Wave 4: driver, exp_m2l, taylor_m2l (engine + _rsr_gpu + plans),
+    # pde_conforming (basis, _projected_cache, engine minus _base_setup),
+    # singular_lifting, mesh.interpolation, and tables.{cache,windowed_rke}.
+    "volumential.fmm._base",
+    "volumential.fmm.driver",
+    "volumential.fmm.driver._drive",
+    "volumential.fmm.driver._factory",
+    "volumential.fmm.driver._helpers",
+    "volumential.fmm.driver._protocols",
+    "volumential.fmm.exp_m2l",
+    "volumential.fmm.exp_m2l._engine_downward",
+    "volumential.fmm.exp_m2l._engine_far",
+    "volumential.fmm.exp_m2l._engine_setup",
+    "volumential.fmm.exp_m2l._engine_unequal",
+    "volumential.fmm.exp_m2l.engine",
+    "volumential.fmm.exp_m2l.kernels",
+    "volumential.fmm.exp_m2l.pde_conforming",
+    "volumential.fmm.exp_m2l.plans",
+    "volumential.fmm.exp_m2l.rsr",
+    "volumential.fmm.pde_conforming.basis",
+    "volumential.fmm.pde_conforming._projected_cache",
+    "volumential.fmm.pde_conforming.engine",
+    "volumential.fmm.pde_conforming.engine._base",
+    "volumential.fmm.pde_conforming.engine._base_eval",
+    "volumential.fmm.pde_conforming.engine._base_native_c",
+    "volumential.fmm.pde_conforming.engine._boxcode",
+    "volumential.fmm.pde_conforming.engine._fmmlib",
+    "volumential.fmm.pde_conforming.engine._helpers",
+    "volumential.fmm.singular_lifting",
+    "volumential.fmm.taylor_m2l._helmholtz_exp",
+    "volumential.fmm.taylor_m2l._rsr_gpu",
+    "volumential.fmm.taylor_m2l.plans",
+    "volumential.fmm.taylor_m2l.engine",
+    "volumential.fmm.taylor_m2l.engine._far_downward",
+    "volumential.fmm.taylor_m2l.engine._far_engine",
+    "volumential.fmm.taylor_m2l.engine._far_m2l_bessel",
+    "volumential.fmm.taylor_m2l.engine._far_m2l_dispatch",
+    "volumential.fmm.taylor_m2l.engine._far_m2l_monomial",
+    "volumential.fmm.taylor_m2l.engine._far_setup",
+    "volumential.fmm.taylor_m2l.engine._far_unequal",
+    "volumential.fmm.taylor_m2l.engine._far_upward",
+    "volumential.fmm.taylor_m2l.engine._pde_engine",
+    "volumential.fmm.taylor_m2l.engine._schedules",
+    "volumential.mesh.interpolation",
+    "volumential.mesh.interpolation._helpers",
+    "volumential.mesh.interpolation._kernels",
+    "volumential.mesh.interpolation._meshmode",
+    "volumential.mesh.interpolation._volume",
+    "volumential.tables.cache",
+    "volumential.tables.cache._manager",
+    "volumential.tables.cache._payload",
+    "volumential.tables.cache._routing_mixin",
+    "volumential.tables.cache._sqlite_mixin",
+    "volumential.tables.cache._types",
+    "volumential.tables.windowed_rke",
 )
 
 
@@ -410,6 +465,69 @@ checks = (
             "volumential.fmm.native_driver._helpers"
         )._to_dev_if_queue([1.0], object()),
         "volumential[gpu]",
+    ),
+    (
+        "fmm.driver.make_volume_fmm_wrangler",
+        lambda: importlib.import_module(
+            "volumential.fmm.driver"
+        ).make_volume_fmm_wrangler(None, None, [], None, 2),
+        "volumential[inducer]",
+    ),
+    (
+        "fmm.exp_m2l.kernels._run_e2e_csr",
+        lambda: importlib.import_module(
+            "volumential.fmm.exp_m2l.kernels"
+        )._run_e2e_csr(
+            None, None, None, None, None, None, None, None, None, None,
+            use_fp16_storage=False, transform="cpu", allocator=None,
+        ),
+        "volumential[gpu]",
+    ),
+    (
+        "fmm.taylor_m2l._rsr_gpu.run_rsr_cyclic_m2m_opencl",
+        lambda: importlib.import_module(
+            "volumential.fmm.taylor_m2l._rsr_gpu"
+        ).run_rsr_cyclic_m2m_opencl(None, None, None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "fmm.taylor_m2l.engine._schedules._quantize_fp16_box_rows",
+        lambda: importlib.import_module(
+            "volumential.fmm.taylor_m2l.engine._schedules"
+        )._quantize_fp16_box_rows(None, None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "fmm.pde_conforming.engine._helpers._resolve_list1_traversal_arrays",
+        lambda: importlib.import_module(
+            "volumential.fmm.pde_conforming.engine._helpers"
+        )._resolve_list1_traversal_arrays(None, None, None, "boxtree"),
+        "volumential[gpu]",
+    ),
+    (
+        "mesh.interpolation.ElementsToSourcesLookup",
+        lambda: importlib.import_module(
+            "volumential.mesh.interpolation"
+        ).ElementsToSourcesLookup(),
+        "volumential[inducer]",
+    ),
+    (
+        "mesh.interpolation.interpolate_to_meshmode",
+        lambda: importlib.import_module(
+            "volumential.mesh.interpolation"
+        ).interpolate_to_meshmode(None, None, None),
+        "volumential[bie]",
+    ),
+    (
+        "tables.cache.NearFieldInteractionTableManager.get_sumpy_kernel",
+        lambda: importlib.import_module(
+            "volumential.tables.cache"
+        ).NearFieldInteractionTableManager.__new__(
+            importlib.import_module(
+                "volumential.tables.cache"
+            ).NearFieldInteractionTableManager
+        ).get_sumpy_kernel(3, "Laplace"),
+        "volumential[bie]",
     ),
 )
 for label, fn, expected_hint in checks:
@@ -953,3 +1071,100 @@ print("WAVE3_CPU_SMOKE_OK")
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "WAVE3_CPU_SMOKE_OK" in proc.stdout
+
+
+def test_core_only_subprocess_wave4_driver_m2l_interp_cache_smoke() -> None:
+    """Wave 4 unlocked driver, exp_m2l, taylor_m2l, interpolation, and cache."""
+    script = f"""
+import sys
+import tempfile
+from pathlib import Path
+
+for mod_name in {_BLOCKED_OPTIONAL_MODULES!r}:
+    sys.modules[mod_name] = None
+
+import numpy as np
+
+from volumential.fmm.driver import (
+    ExpansionWranglerInterface,
+    TimingRecorder,
+    WranglerProtocol,
+)
+from volumential.fmm.exp_m2l import (
+    ExpM2LConfig,
+    build_exp_m2l_quadrature,
+    build_exp_rsr_m2m_operators,
+    build_m2e_e2l_operators,
+    resolve_exp_m2m_mode,
+)
+from volumential.fmm.pde_conforming.engine import (
+    BasePDEConformingEngine,
+    FMMLibPDEConformingEngine,
+    PDEConformingBoxcodeEngine,
+)
+from volumential.fmm.taylor_m2l.engine import (
+    TaylorM2LConfig,
+    TaylorM2LFarFieldEngine,
+    TaylorM2LPDEConformingEngine,
+)
+from volumential.mesh.interpolation import (
+    compute_barycentric_lagrange_params,
+    simplex_lookup_schedule,
+)
+from volumential.tables.cache import (
+    NearFieldInteractionTableManager,
+    TableRequest,
+)
+
+# 1. ExpM2L pure-CPU quadrature, M2E/E2L, and O(p^3) RSR operators
+rule = build_exp_m2l_quadrature(1e-4, kappa_b=0.0)
+ops = build_m2e_e2l_operators(4, rule)
+rsr = build_exp_rsr_m2m_operators(4)
+assert rule.n_lam > 0 and rule.max_mode_count > 0 and ops.n_ch > 0 and rsr.order == 4
+assert resolve_exp_m2m_mode("auto", 12, backend="loopty-c") == "rotate_shift_rotate"
+assert ExpM2LConfig(tol=1e-6).tol == 1e-6
+
+# 2. TaylorM2L, driver, and PDE-conforming engine classes import cleanly
+assert TaylorM2LConfig(tol=1e-6).tol == 1e-6
+assert TaylorM2LFarFieldEngine is not None
+assert TaylorM2LPDEConformingEngine is not None
+assert BasePDEConformingEngine is not None
+assert PDEConformingBoxcodeEngine is not None
+assert FMMLibPDEConformingEngine is not None
+rec = TimingRecorder()
+rec.add("stage", lambda: 0.25)
+assert rec.summarize() == {{"stage": 0.25}}
+assert ExpansionWranglerInterface is not None and WranglerProtocol is not None
+
+# 3. Mesh interpolation pure-CPU barycentric params & Loopty schedules
+pts, wts = compute_barycentric_lagrange_params(4)
+assert pts.shape == (4,) and wts.shape == (4,)
+assert np.all(np.isfinite(wts)) and np.isclose(np.sum(wts), 0.0, atol=1e-12)
+assert simplex_lookup_schedule(2, "cpu") is not None
+
+# 4. SQLite NearFieldInteractionTableManager pure-CPU initialization
+req = TableRequest.from_args(3, "Laplace", 3, 2)
+assert req.dim == 3 and req.q_order == 3
+with tempfile.TemporaryDirectory() as tmpdir:
+    db_path = str(Path(tmpdir) / "wave4_smoke.sqlite")
+    mgr = NearFieldInteractionTableManager(dataset_filename=db_path)
+    assert mgr.filename == db_path and not mgr._read_only
+    mgr.close()
+
+assert sys.modules.get("pyopencl") is None
+assert sys.modules.get("sumpy") is None
+assert sys.modules.get("boxtree") is None
+assert sys.modules.get("meshmode") is None
+print("WAVE4_CPU_SMOKE_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Core-only Wave 4 CPU smoke failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "WAVE4_CPU_SMOKE_OK" in proc.stdout

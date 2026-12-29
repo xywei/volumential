@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import to_host
@@ -49,6 +47,7 @@ from volumential.fmm.exp_m2l.harmonics import (
     l2p_particles_exp,
     p2m_particles_exp,
 )
+from volumential.fmm.exp_m2l.kernels import _is_cl_array, _require_pyopencl
 from volumential.fmm.exp_m2l.plans import (
     ExpM2LConfig,
     _LevelHierarchyPlan,
@@ -63,6 +62,11 @@ from volumential.fmm.native_driver import NativeFMMPlan, NativeTraversalAdapter
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
 from volumential.fmm.pde_recurrence import KernelBackend, ScatteredBoxChunks
 from volumential.fmm.unequal_lists import LevelModes, UnequalListsReport
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 class ExpM2LFarFieldEngine(_FPNDWranglerBase):
@@ -136,6 +140,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 )
                 out.append(np.zeros((n_lev, self.n_sh), dtype=self.work_dtype))
             return out
+        _, cla = _require_pyopencl()
         for lev in range(self.nlevels):
             n_lev = int(
                 self._level_start_box_nrs[lev + 1] - self._level_start_box_nrs[lev]
@@ -173,6 +178,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             return obj_array_1d(
                 [np.zeros((int(self.tree.ntargets),), dtype=self.dtype)]
             )
+        _, cla = _require_pyopencl()
         return obj_array_1d(
             [
                 cla.zeros(
@@ -195,9 +201,10 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 to_host(self.queue, source_array), dtype=self.dtype
             )
             return np.ascontiguousarray(arr_h[self._user_source_ids_host])
+        _, cla = _require_pyopencl()
         dev = (
             source_array.with_queue(self.queue)
-            if isinstance(source_array, cla.Array)
+            if _is_cl_array(source_array)
             else cla.to_device(
                 self.queue, np.ascontiguousarray(source_array, dtype=self.dtype)
             )
@@ -223,6 +230,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             return np.ascontiguousarray(
                 to_host(self.queue, potentials)[self._sorted_target_ids_host]
             )
+        _, cla = _require_pyopencl()
         sids = self.tree.sorted_target_ids.with_queue(self.queue)
         if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             return obj_array_1d([p.with_queue(self.queue)[sids] for p in potentials])
@@ -243,6 +251,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
             return np.ascontiguousarray(
                 to_host(self.queue, potentials), dtype=self.dtype
             )
+        _, cla = _require_pyopencl()
         if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             res = []
             for p in potentials:
@@ -280,10 +289,11 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
                 ]
             )
             return traversal, sw_h, sf_h, q
+        _, cla = _require_pyopencl()
         sw_dev = obj_array_1d(
             [
                 s.with_queue(q)
-                if isinstance(s, cla.Array)
+                if _is_cl_array(s)
                 else cla.to_device(q, np.ascontiguousarray(s, dtype=self.dtype))
                 for s in src_weights
             ]
@@ -291,7 +301,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         sf_dev = obj_array_1d(
             [
                 s.with_queue(q)
-                if isinstance(s, cla.Array)
+                if _is_cl_array(s)
                 else cla.to_device(q, np.ascontiguousarray(s, dtype=self.dtype))
                 for s in src_func
             ]
@@ -300,7 +310,12 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
 
     def _get_leaf_box_gather_and_mats(
         self, lev: int, lev_boxes_host: np.ndarray
-    ) -> tuple[cla.Array, cla.Array, cla.Array, cla.Array]:
+    ) -> tuple[
+        pyopencl.array.Array,
+        pyopencl.array.Array,
+        pyopencl.array.Array,
+        pyopencl.array.Array,
+    ]:
         """Build cached ``(box_gidx, dst_local_ids, p2m_mat, l2p_mat)`` for *lev*."""
         return _get_leaf_box_gather_and_mats_impl(self, lev, lev_boxes_host)
 
@@ -387,8 +402,8 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
     def _run_level_exp_m2l(
         self,
         plan_lv: _LevelM2LPlan,
-        mp_lev: cla.Array,
-        loc_lev: cla.Array,
+        mp_lev: pyopencl.array.Array,
+        loc_lev: pyopencl.array.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
         """Execute ``M2E -> E2E (6 cones) -> E2L`` on one tree level."""
@@ -522,7 +537,7 @@ class ExpM2LFarFieldEngine(_FPNDWranglerBase):
         self,
         level_start_target_box_nrs: BoxIndexArray,
         target_boxes: BoxIndexArray,
-        local_exps: list[cla.Array],
+        local_exps: list[pyopencl.array.Array],
     ) -> StageResult:
         """L2P: evaluate local expansions at leaf nodes (or fused into
         PDE-conforming).
