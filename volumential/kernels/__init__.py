@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: MIT
-"""Layer-1 free-space kernels, symmetry/scaling introspection, and Gaussian fixtures.
+"""Layer-1 free-space kernels, special functions, scaling policies, and fixtures.
+
+Install tiers
+-------------
+- **Pure-PyPI CPU core** (always loaded eagerly):
+  :mod:`~volumential.kernels.greens` (analytical 2D/3D scalar and vector
+  Green's functions and addition theorems),
+  :mod:`~volumential.kernels.special_functions` (Schmidt-normalized solid
+  harmonics, reduced spherical Bessel/Hankel recurrences, Chebyshev and
+  Legendre operators), and :mod:`~volumential.kernels.gaussian` (smooth
+  Gaussian test densities and exact reference potentials).
+- **Optional symbolic helpers** (loaded lazily; require ``volumential[bie]``
+  / ``volumential[gpu]``): :mod:`~volumential.kernels.free_space` (``sumpy``
+  free-space kernel adapters) and :mod:`~volumential.kernels.symmetry`
+  (kernel scaling and case-encoding introspection).
 
 Contains zero imports from :mod:`volumential.mesh`, :mod:`volumential.tables`,
 :mod:`volumential.fmm`, :mod:`volumential.dmk`, or
 :mod:`volumential.extensions`.
-
-Pure-CPU modules (:mod:`~volumential.kernels.gaussian`,
-:mod:`~volumential.kernels.greens`,
-:mod:`~volumential.kernels.special_functions`) load with core dependencies
-only. Symbolic :mod:`sumpy`/:mod:`pymbolic`/:mod:`pyopencl` helpers
-(:mod:`~volumential.kernels.free_space`, :mod:`~volumential.kernels.symmetry`)
-are resolved lazily so core-only installs stay lightweight.
 """
 
 from __future__ import annotations

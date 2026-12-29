@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: MIT
 """First-class :mod:`pytential` interoperability for volume potentials.
 
+Requires the optional ``volumential[bie]`` (or ``volumential[inducer]``) extra.
 Provides :class:`VolumePotentialSource`, a subclass of
 :class:`pytential.source.LayerPotentialSourceBase` backed by a vertex-free
 tensor-product :class:`meshmode.discretization.Discretization` over a
 Volumential :class:`~volumential.mesh.tree.BoxTree`, together with the
-symbolic volume-potential helper :func:`V` and the optemplate preprocessor
-:class:`VolumePotentialPreprocessor`.
+symbolic volume-potential helper :func:`V`, the optemplate preprocessor
+:class:`VolumePotentialPreprocessor`, and :func:`create_array_context`.
 
-After ``import volumential``, users can mix :class:`VolumePotentialSource`
-and :class:`~pytential.qbx.QBXLayerPotentialSource` inside a single
-:class:`~pytential.collection.GeometryCollection`, compose standard
+Use this package when mixing :class:`VolumePotentialSource` and
+:class:`~pytential.qbx.QBXLayerPotentialSource` inside one
+:class:`~pytential.collection.GeometryCollection`, composing standard
 :mod:`pytential` symbolic expressions (``sym.IntG``, ``sym.S``, ``sym.grad``,
-:func:`V`), bind them, and solve coupled volume-boundary integral equations with
+:func:`V`), and solving coupled volume-boundary integral equations with
 ``BoundExpression.scipy_op`` and ``pytential.linalg.gmres.gmres``.
 """
 

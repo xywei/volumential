@@ -1,11 +1,33 @@
 # SPDX-License-Identifier: MIT
-"""Layer-3 near-field interaction tables, Duffy quadrature, identity-built
-tables, recipes, orbits, caching, and List 1.
+"""Layer-3 near-field interaction tables, orbit symmetry, caching, and List 1.
+
+Table construction routes
+-------------------------
+- :mod:`volumential.tables.identity` — fast CPU-only dimension-reducing
+  Legendre identity builder for 2D/3D Laplace and Biharmonic (and target
+  derivatives) without OpenCL.
+- :mod:`volumential.tables.windowed_rke` — separable windowed reduced kernel
+  expansion (RKE) assembly for parameterized Helmholtz, Yukawa, and damped
+  kernels with unit-box caching.
+- :mod:`volumential.tables.recipes` — linear-combination table assembly for
+  source derivatives, Biot-Savart, Stokeslet, Kelvin displacement, stresses,
+  and constant kernels.
+- :mod:`volumential.tables.table` and :mod:`volumential.tables.duffy` —
+  general target-grouped Duffy radial-desingularization quadrature and
+  fractional-Laplacian cell-constant tables.
+
+Symmetry, caching, and evaluation
+---------------------------------
+- :mod:`volumential.tables.orbits` and :mod:`volumential.tables.orbit_kernels`
+  — hyperoctahedral :math:`B_d` orbit canonicalization and mode folding.
+- :mod:`volumential.tables.cache` — content-addressed SQLite v5.0 cache
+  (:class:`~volumential.tables.cache.NearFieldInteractionTableManager`).
+- :mod:`volumential.tables.list1` — portable Loopty canonical-orbit List 1
+  evaluation on CPU and GPU.
 
 May import from ``volumential._runtime``, :mod:`volumential.kernels`, and
-:mod:`volumential.mesh`; contains zero imports from
-:mod:`volumential.fmm`, :mod:`volumential.dmk`, or
-:mod:`volumential.extensions`.
+:mod:`volumential.mesh`; contains zero imports from :mod:`volumential.fmm`,
+:mod:`volumential.dmk`, or :mod:`volumential.extensions`.
 """
 
 from __future__ import annotations

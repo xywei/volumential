@@ -1,9 +1,23 @@
-"""Dual-Space Multilevel Kernel-Splitting (DMK) mathematical core.
+"""Layer-4B Dual-Space Multilevel Kernel-Splitting (DMK) and table-free Box-DMK.
 
-Exports the kernel-splitting families (Laplace, Yukawa, Stokes, Helmholtz,
-and Maxwell) together with multilevel scale and plane-wave parameter
-selection, native Loopty DMK / Box-DMK solvers, and optional Flatiron
-``dmk`` (``pdmk``) and ``BoxDMK`` (``libboxdmk``) backends.
+When to use this package
+------------------------
+- **Zero-table 2D/3D Laplace or Yukawa volume potentials** (single-shot solves,
+  sweeps over changing parameters, or high quadrature orders where building
+  :math:`q^d \\times q^d` List 1 Duffy tables dominates runtime): use
+  :func:`~volumential.dmk.box_dmk.make_box_dmk_solver` (``box_dmk``).
+- **General multilevel kernel splittings** (Laplace, Yukawa, Stokes, Helmholtz,
+  and 3D Maxwell) or compact ``fp32`` / ``fp16_mixed`` inner preconditioners
+  inside :func:`~volumential.solvers.mixed_precision.mixed_precision_fgmres`:
+  use :class:`~volumential.dmk.solver.DMKBoxTreeSolver` or
+  :func:`~volumential.dmk.volume_list1.make_volume_dmk_solver`.
+- **External reference bridges**: optional Flatiron ``dmk`` (``pdmk``) and
+  ``BoxDMK`` (``libboxdmk``) wrappers live in
+  :mod:`volumential.dmk.pydmk_backend` and
+  :mod:`volumential.dmk.flatiron_bdmk`.
+
+All exports resolve lazily so pure-CPU ``loopty-c`` paths load without
+requiring ``volumential[gpu]``.
 """
 
 from __future__ import annotations

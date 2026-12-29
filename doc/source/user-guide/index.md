@@ -1,11 +1,13 @@
 # User guide
 
-How the volume FMM is put together, what each part costs, and how to pick the
-right table builder and wrangler.
+How Volumential's volume FMM, DMK, surface BIE, cut-cell, and RCIP solvers fit
+together, what each one costs, and how to pick the right engine, precision
+tier, and near-field table builder.
 
 ```{toctree}
 :maxdepth: 1
 
+choosing-a-solver
 volume-fmm-workflow
 near-field-anatomy
 choosing-a-wrangler
@@ -26,9 +28,12 @@ pytential-interop
 supported-kernels
 ```
 
-Start with {doc}`volume-fmm-workflow` for the full pipeline from box mesh to
-potential and the modules behind each stage, or {doc}`near-field-anatomy` for a
-visual walkthrough of Lists 1–4 and adaptive List 4 upsampling.
+Start with {doc}`choosing-a-solver` for a fast decision matrix covering volume
+potentials, surface BIE / cut-cell / corner-RCIP solvers, precision & threading
+rules, install profiles, and Loopty kernel authoring conventions. Read
+{doc}`volume-fmm-workflow` for the full pipeline from box mesh to potential and
+the modules behind each stage, or {doc}`near-field-anatomy` for a visual
+walkthrough of Lists 1–4 and adaptive List 4 upsampling.
 
 - {doc}`choosing-a-wrangler` compares the `sumpy`, `pyfmmlib`, Flatiron,
   DMK/Box-DMK, and directional M2L far-field backends alongside PDE-conforming

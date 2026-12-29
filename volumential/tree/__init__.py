@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: MIT
-"""Layer-1 dimension-generic 2D/3D tree geometry, Morton codes, and list builders.
+"""Layer-1 pure-CPU 2D/3D tree geometry, Morton codes, and interaction lists.
+
+Requires only core PyPI dependencies (no OpenCL or ``boxtree`` needed):
+
+- :mod:`volumential.tree.geometry` — bounding cubes, Morton encoding/decoding,
+  and canonical List-2 cone offset tables.
+- :mod:`volumential.tree.adaptive` — flat-array 2:1 balanced adaptive
+  quadtree/octree builder and List-1/2/3/4 / 3D cone CSR plan builders.
+- :mod:`volumential.tree.occupied` — sparse occupied box-tree hierarchies
+  (:class:`~volumential.tree.occupied.OccupiedBoxTree`) used by octree BIE
+  multigrid and surface/point FMMs.
 
 Contains zero imports from :mod:`volumential.mesh`, :mod:`volumential.tables`,
 :mod:`volumential.fmm`, :mod:`volumential.dmk`, or
