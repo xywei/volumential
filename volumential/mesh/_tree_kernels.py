@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import (
@@ -41,9 +41,6 @@ from loopty import (
 )
 from loopty.math import where
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import (
     attach_event,
     collect_events,
@@ -51,6 +48,24 @@ from volumential._runtime.device import (
 )
 from volumential._runtime.schedule import parallel_1d
 from volumential._runtime.tensor_ops import gather_boxes
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL tree kernels."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 T_id = DType("T_id", default=Int, kind="integer")
@@ -368,12 +383,13 @@ def tree_level_accumulate_bbox_schedule(
 
 def _pad_2d_axis1_device(
     queue: cl.CommandQueue,
-    src_dev: cla.Array,
+    src_dev: pyopencl.array.Array,
     aligned_cols: int,
     *,
     wait_for: Sequence[cl.Event] | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Zero-pad a 2D ``(rows, cols)`` array to ``(rows, aligned_cols)``."""
+    cl, cla = _require_pyopencl()
     rows, cols = int(src_dev.shape[0]), int(src_dev.shape[1])
     deps = collect_events(wait_for, src_dev)
     if aligned_cols == cols:
@@ -425,6 +441,7 @@ def build_particle_tree_arrays_device(
     target_extent_factor: float = 0.0,
 ) -> dict[str, Any]:
     """Run all Loopty 0.8 kernels for ``build_particle_tree_from_box_tree``."""
+    cl, cla = _require_pyopencl()
     tf, wg_size = resolve_transform_kind(queue, "auto", wg_size=128)
     n_children = int(old_child_ids_host.shape[0])
     n_boxes = int(old_child_ids_host.shape[1])
@@ -461,15 +478,15 @@ def build_particle_tree_arrays_device(
     cnt_dtype = np.dtype(np.int64)
 
     def _cast_dev(
-        arr_dev: cla.Array, target_dtype: np.dtype, wait: cl.Event
-    ) -> cla.Array:
+        arr_dev: pyopencl.array.Array, target_dtype: np.dtype, wait: cl.Event
+    ) -> pyopencl.array.Array:
         attach_event(arr_dev, wait)
         if np.dtype(arr_dev.dtype) == target_dtype:
             return arr_dev
         cl.enqueue_barrier(queue, wait_for=[wait])
         return arr_dev.with_queue(queue).astype(target_dtype, queue=queue)
 
-    def _upload(arr: np.ndarray, dt: np.dtype) -> cla.Array:
+    def _upload(arr: np.ndarray, dt: np.dtype) -> pyopencl.array.Array:
         return cla.to_device(queue, np.ascontiguousarray(arr, dtype=dt))
 
     old_child_ids_dev = _upload(old_child_ids_host, fin_dtype)
@@ -600,7 +617,7 @@ def build_particle_tree_arrays_device(
     )
 
     reorder_axis_sched = tree_reorder_leaf_axis_schedule(tf, wg_size)
-    source_axes_2d: list[cla.Array] = []
+    source_axes_2d: list[pyopencl.array.Array] = []
     for ax in range(dim):
         q_ax = _upload(
             q_points_host[:, ax].reshape(n_leaves, n_q_points), coord_dtype

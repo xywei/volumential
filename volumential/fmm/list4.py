@@ -26,20 +26,38 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise, product
 from numbers import Real
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
 from loopty import Arr, Distinct, Fin, Ragged, Rows, Schedule, kernel, reduce_sum
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential._runtime.device import resolve_transform_kind, to_device
+from volumential._runtime.device import (
+    _array_layout_cache_token,
+    resolve_transform_kind,
+    to_device,
+)
 from volumential._runtime.tensor_ops import tensor_contract_nd
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
-from volumential.mesh.meshgen import _array_layout_cache_token
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 logger = logging.getLogger(__name__)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL List 4 paths."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 #: The upsampling factor wranglers use where it is on by default
@@ -168,11 +186,11 @@ class List4UpsampledSources:
     box_source_counts_nonchild: np.ndarray
     #: 1D separable upsampling operator ``(fine_q_order, q_order)`` when known.
     matrix_1d: np.ndarray | None = None
-    _u1_dev_cache: dict[Any, cla.Array] = field(
+    _u1_dev_cache: dict[Any, pyopencl.array.Array] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
 
-    def _get_u1_dev(self, queue: cl.CommandQueue) -> cla.Array:
+    def _get_u1_dev(self, queue: cl.CommandQueue) -> pyopencl.array.Array:
         """Return ``matrix_1d`` on *queue*'s device, cached once per OpenCL context."""
         ctx = queue.context
         cached = self._u1_dev_cache.get(ctx)
@@ -229,6 +247,7 @@ class List4UpsampledSources:
         nbox = self.gather.shape[0]
         dim = self.sources.shape[0]
         if nbox == 0:
+            _, cla = _require_pyopencl()
             out_dtype = np.result_type(strengths.dtype, self.matrix.dtype)
             return cla.empty(queue, (0,), dtype=out_dtype)
         if self.matrix_1d is not None and dim in (1, 2, 3):
@@ -565,13 +584,13 @@ class _LevelPlan:
     lev_start: int
     lev_stop: int
     n_lev_boxes: int
-    dst_box: cla.Array
-    starts: cla.Array
-    matrix_ids: cla.Array
-    octant_ids: cla.Array
-    source_rows: cla.Array
-    matrices: cla.Array
-    signs: cla.Array
+    dst_box: pyopencl.array.Array
+    starts: pyopencl.array.Array
+    matrix_ids: pyopencl.array.Array
+    octant_ids: pyopencl.array.Array
+    source_rows: pyopencl.array.Array
+    matrices: pyopencl.array.Array
+    signs: pyopencl.array.Array
 
 
 @dataclass(frozen=True)
@@ -598,6 +617,7 @@ class _HostLevelPlan:
 
 def _unit_columns(wrangler, level, nodes, center, *, rscale=None):
     """Evaluate sumpy P2L on one unit source per synthetic target."""
+    _, cla = _require_pyopencl()
     queue = wrangler.queue
 
     def upload(x):
@@ -1080,6 +1100,7 @@ def build_geometry_groups(
     )
 
     def upload_i32(x):
+        _, cla = _require_pyopencl()
         return cla.to_device(q, np.ascontiguousarray(x, dtype=np.int32))
 
     for level, (lo, hi) in enumerate(pairwise(level_starts)):
@@ -1209,6 +1230,7 @@ def build_geometry_groups(
                 )
             )
         else:
+            _, cla = _require_pyopencl()
             row_starts = np.r_[0, np.flatnonzero(target[1:] != target[:-1]) + 1]
             starts_level = np.r_[row_starts, len(target)]
             dst_box = target[row_starts] - wrangler.tree_level_start_box_nrs[level]
@@ -1239,10 +1261,11 @@ def build_geometry_groups(
     return upload_i32(layout.gather), upload_i32(permutations), plans
 
 
-def _cla_to_host_1d_f64(queue: cl.CommandQueue, ary: cla.Array) -> np.ndarray:
+def _cla_to_host_1d_f64(queue: cl.CommandQueue, ary: pyopencl.array.Array) -> np.ndarray:
     """Copy a 1-D PyOpenCL array (contiguous or strided) to host float64."""
     if ary.flags.c_contiguous:
         return np.asarray(ary.get(queue), dtype=np.float64)
+    cl, cla = _require_pyopencl()
     n = int(ary.shape[0])
     if n == 0:
         return np.empty(0, dtype=np.float64)

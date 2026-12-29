@@ -5,18 +5,10 @@ from __future__ import annotations
 
 from math import pi
 from numbers import Integral
+from typing import Any
 
 import numpy as np
-from sumpy.kernel import (
-    AxisSourceDerivative,
-    AxisTargetDerivative,
-    DirectionalSourceDerivative,
-    HelmholtzKernel,
-    LaplaceKernel,
-    YukawaKernel,
-)
 
-from volumential.kernels.symmetry import _extract_symmetry_source_direction
 from volumential.mesh.lagrange import (
     barycentric_lagrange_weights,
     evaluate_lagrange_basis_1d,
@@ -28,6 +20,19 @@ from volumential.tables.table import (
 )
 
 
+def _require_sumpy_kernel() -> Any:
+    """Lazily import ``sumpy.kernel`` for symbolic mixed-derivative tables."""
+    try:
+        import sumpy.kernel as sknl
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[bie] (or volumential[inducer]) for symbolic "
+            "mixed-derivative table support (optional dependency 'sumpy' is "
+            "not installed)."
+        ) from exc
+    return sknl
+
+
 def _full_table_data(table):
     return (
         table.reconstruct_full_table_from_symmetry()
@@ -37,16 +42,28 @@ def _full_table_data(table):
 
 
 def _is_2d_screened_mixed_kernel(k):
+    sknl = _require_sumpy_kernel()
     return (
-        isinstance(k, AxisTargetDerivative)
+        isinstance(k, sknl.AxisTargetDerivative)
         and k.dim == 2
-        and isinstance(k.inner_kernel, (AxisSourceDerivative, DirectionalSourceDerivative))
-        and isinstance(k.inner_kernel.inner_kernel, (HelmholtzKernel, YukawaKernel))
+        and isinstance(
+            k.inner_kernel,
+            (sknl.AxisSourceDerivative, sknl.DirectionalSourceDerivative),
+        )
+        and isinstance(
+            k.inner_kernel.inner_kernel,
+            (sknl.HelmholtzKernel, sknl.YukawaKernel),
+        )
     )
 
 
 def _screened_param_name(base):
-    return base.helmholtz_k_name if isinstance(base, HelmholtzKernel) else base.yukawa_lambda_name
+    sknl = _require_sumpy_kernel()
+    return (
+        base.helmholtz_k_name
+        if isinstance(base, sknl.HelmholtzKernel)
+        else base.yukawa_lambda_name
+    )
 
 
 def _differentiation(nodes, weights):
@@ -96,8 +113,11 @@ def mixed_laplace_table(
     direction.  Integration by parts includes the diagonal contact coefficient
     ``+delta_ij / 2`` together with the zero-extension boundary term.
     """
+    sknl = _require_sumpy_kernel()
     first = gradient_table.integral_knl
-    if not isinstance(first, AxisTargetDerivative) or not isinstance(first.inner_kernel, LaplaceKernel):
+    if not isinstance(first, sknl.AxisTargetDerivative) or not isinstance(
+        first.inner_kernel, sknl.LaplaceKernel
+    ):
         raise ValueError("a built 2D first target-derivative Laplace table is required")
     return _mixed_table(
         gradient_table, source_axis, source_direction, direction_name,
@@ -117,7 +137,10 @@ def build_mixed_screened_table(
     """
     from scipy.special import hankel1, k1
 
-    if kernel.dim != 2 or not isinstance(kernel, (HelmholtzKernel, YukawaKernel)):
+    sknl = _require_sumpy_kernel()
+    if kernel.dim != 2 or not isinstance(
+        kernel, (sknl.HelmholtzKernel, sknl.YukawaKernel)
+    ):
         raise ValueError("expected a 2D Helmholtz or Yukawa kernel")
     if not np.isscalar(parameter) or not np.isrealobj(parameter) or not np.isfinite(parameter) or parameter <= 0:
         raise ValueError("parameter must be finite, real and positive")
@@ -128,7 +151,7 @@ def build_mixed_screened_table(
     if laplace_mixed is not None and not split:
         raise ValueError("supplying a Laplace mixed table requires split=True")
 
-    helmholtz = isinstance(kernel, HelmholtzKernel)
+    helmholtz = isinstance(kernel, sknl.HelmholtzKernel)
     dtype = np.complex128 if helmholtz else np.float64
     name = _screened_param_name(kernel)
     if build_config is None:
@@ -139,7 +162,7 @@ def build_mixed_screened_table(
     def _first_table(base, tbl_dtype, params):
         tbl = NearFieldInteractionTable(
             q, dim=2, dtype=tbl_dtype, source_box_extent=extent,
-            sumpy_kernel=AxisTargetDerivative(target_axis, base),
+            sumpy_kernel=sknl.AxisTargetDerivative(target_axis, base),
             derive_kernel_func=False, progress_bar=False,
         )
         tbl.build_table(queue=queue, build_config=build_config, **params)
@@ -154,7 +177,7 @@ def build_mixed_screened_table(
     )
 
     if split:
-        laplace = _first_table(LaplaceKernel(2), np.float64, {})
+        laplace = _first_table(sknl.LaplaceKernel(2), np.float64, {})
         if laplace_mixed is None:
             singular = mixed_laplace_table(
                 laplace, source_axis, source_direction=source_direction,
@@ -162,14 +185,17 @@ def build_mixed_screened_table(
             )
         else:
             src = (
-                AxisSourceDerivative(source_axis, LaplaceKernel(2))
+                sknl.AxisSourceDerivative(source_axis, sknl.LaplaceKernel(2))
                 if source_axis is not None
-                else DirectionalSourceDerivative(LaplaceKernel(2), direction_name)
+                else sknl.DirectionalSourceDerivative(
+                    sknl.LaplaceKernel(2), direction_name
+                )
             )
             if (
                 not laplace_mixed.is_built
                 or laplace_mixed.quad_order != q
-                or laplace_mixed.integral_knl != AxisTargetDerivative(target_axis, src)
+                or laplace_mixed.integral_knl
+                != sknl.AxisTargetDerivative(target_axis, src)
                 or not np.allclose(
                     laplace_mixed.q_points / laplace_mixed.source_box_extent,
                     laplace.q_points / extent,
@@ -198,6 +224,9 @@ def build_mixed_screened_table(
 
 def validate_screened_mixed_tables(tables_by_name, parameters, tree, traversal, queue, source_kwargs):
     """Check physical level coverage and the direction of regularized screened inputs."""
+    sknl = _require_sumpy_kernel()
+    from volumential.kernels.symmetry import _extract_symmetry_source_direction
+
     extents = None
     for tables in tables_by_name.values():
         first = getattr(tables[0], "integral_knl", None)
@@ -216,7 +245,7 @@ def validate_screened_mixed_tables(tables_by_name, parameters, tree, traversal, 
         for tbl in tables:
             if hasattr(tbl, name) and getattr(tbl, name) != parameter:
                 raise ValueError(f"screened mixed table parameter {name} differs from the FMM parameter")
-            if isinstance(first.inner_kernel, DirectionalSourceDerivative) and (
+            if isinstance(first.inner_kernel, sknl.DirectionalSourceDerivative) and (
                 direction is None
                 or tbl.symmetry_source_direction is None
                 or not np.allclose(tbl.symmetry_source_direction, direction)
@@ -228,6 +257,7 @@ def _mixed_table(
     gradient_table, source_axis, source_direction, direction_name,
     boundary_tolerance, radial_factor, subtract_gradient=None,
 ):
+    sknl = _require_sumpy_kernel()
     first = gradient_table.integral_knl
     if not gradient_table.is_built or gradient_table.dim != 2:
         raise ValueError("a built 2D first target-derivative table is required")
@@ -239,17 +269,17 @@ def _mixed_table(
         direction = np.asarray(source_direction, dtype=np.float64)
         if direction.shape != (2,) or not np.all(np.isfinite(direction)):
             raise ValueError("source_direction must contain two finite components")
-        source = DirectionalSourceDerivative(first.inner_kernel, direction_name)
+        source = sknl.DirectionalSourceDerivative(first.inner_kernel, direction_name)
     else:
         if not isinstance(source_axis, Integral) or source_axis not in (0, 1):
             raise ValueError("source_axis must be 0 or 1 in 2D")
         direction = np.eye(2)[source_axis]
-        source = AxisSourceDerivative(source_axis, first.inner_kernel)
+        source = sknl.AxisSourceDerivative(source_axis, first.inner_kernel)
 
     q, extent = gradient_table.quad_order, gradient_table.source_box_extent
     table = NearFieldInteractionTable(
         q, dim=2, dtype=gradient_table.dtype, source_box_extent=extent,
-        sumpy_kernel=AxisTargetDerivative(first.axis, source),
+        sumpy_kernel=sknl.AxisTargetDerivative(first.axis, source),
         derive_kernel_func=False, precomputed_q_points=gradient_table.q_points,
         symmetry_source_direction=source_direction, progress_bar=False,
     )
@@ -293,22 +323,25 @@ def _mixed_table(
 
 def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, parameters):
     """Assemble physical 2D mixed screened tables from Laplace mixed base tables."""
+    sknl = _require_sumpy_kernel()
+    from volumential.kernels.symmetry import _extract_symmetry_source_direction
+
     outputs = wrangler.tree_indep.target_kernels
     is_mixed = all(
         _is_2d_screened_mixed_kernel(k)
         and getattr(wrangler.near_field_table[repr(k)][0], "integral_knl", None)
-        == k.replace_base_kernel(LaplaceKernel(2))
+        == k.replace_base_kernel(sknl.LaplaceKernel(2))
         for k in outputs
     )
     if not is_mixed:
         for k in outputs:
             base = k.get_base_kernel() if hasattr(k, "get_base_kernel") else k
-            if not isinstance(base, (HelmholtzKernel, YukawaKernel)):
+            if not isinstance(base, (sknl.HelmholtzKernel, sknl.YukawaKernel)):
                 continue
             for tbl in wrangler.near_field_table.get(repr(k), ()):
                 tknl = getattr(tbl, "integral_knl", None)
                 tbase = tknl.get_base_kernel() if tknl is not None and hasattr(tknl, "get_base_kernel") else tknl
-                if isinstance(tbase, LaplaceKernel) or getattr(tbl, "kernel_type", None) in ("log", "inv_power"):
+                if isinstance(tbase, sknl.LaplaceKernel) or getattr(tbl, "kernel_type", None) in ("log", "inv_power"):
                     raise ValueError(
                         f"Laplace proxy near-field table cannot be used for {base!r}; "
                         "supply physical per-level screened tables (for example via "
@@ -323,7 +356,7 @@ def assemble_mixed_screened_tables_for_wrangler(wrangler, source_extra_kwargs, p
         base = k.get_base_kernel()
         name = _screened_param_name(base)
         src = k.inner_kernel
-        if isinstance(src, AxisSourceDerivative):
+        if isinstance(src, sknl.AxisSourceDerivative):
             kw = {"source_axis": src.axis}
         else:
             direction = _extract_symmetry_source_direction(k, source_extra_kwargs, wrangler.queue)

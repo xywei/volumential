@@ -105,6 +105,63 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential.fmm._list1_fold_exec",
     "volumential.fmm.list1_sog_table",
     "volumential.fmm._list1_sog_kernels",
+    # Wave 3: pure-CPU & lazy-OpenCL/Inducer modules across extensions, tables,
+    # mesh, and FMM (list4, unequal_lists, flatiron, fast_native_fmm,
+    # list1_factored_table, near_field_manager, native_driver, and BIE solvers).
+    "volumential.extensions",
+    "volumential.extensions.mixed_laplace",
+    "volumential.extensions.source_extension_3d",
+    "volumential.mesh",
+    "volumential.mesh._tree_kernels",
+    "volumential.mesh.tree",
+    "volumential.mesh.meshgen",
+    "volumential.tables",
+    "volumential.tables.table",
+    "volumential.tables.table._covariant",
+    "volumential.tables.table._duffy_build",
+    "volumential.tables.table._duffy_kernels",
+    "volumential.tables.table._marshalling",
+    "volumential.tables.table._nearfield_table",
+    "volumential.tables.table._symmetry",
+    "volumential.tables.orbit_kernels",
+    "volumential.tables.mixed",
+    "volumential.tables.list1",
+    "volumential.tables.list1._batch_execute",
+    "volumential.tables.list1._batch_kernels",
+    "volumential.tables.list1._execute",
+    "volumential.tables.list1._fused",
+    "volumential.tables.list1._implicit_bd",
+    "volumential.tables.list1._kernels",
+    "volumential.tables.list1._orbits",
+    "volumential.fmm.list4",
+    "volumential.fmm.unequal_lists",
+    "volumential.fmm.flatiron",
+    "volumential.fmm.fast_native_fmm",
+    "volumential.fmm.fast_native_fmm._host_hierarchy",
+    "volumential.fmm.fast_native_fmm._loopty_ops",
+    "volumential.fmm.fast_native_fmm._point_fmm",
+    "volumential.fmm.fast_native_fmm._types",
+    "volumential.fmm.fast_native_fmm._volume_fmm",
+    "volumential.fmm.list1_factored_table",
+    "volumential.fmm.list1_factored_table._serialization",
+    "volumential.fmm.list1_factored_table._symmetry",
+    "volumential.fmm.list1_factored_table._table",
+    "volumential.fmm.list1_factored_table._types",
+    "volumential.fmm.near_field_manager",
+    "volumential.fmm.native_driver",
+    "volumential.fmm.native_driver._helpers",
+    "volumential.fmm.native_driver._m2l",
+    "volumential.fmm.native_driver._near_lists",
+    "volumential.fmm.native_driver.batch",
+    "volumential.fmm.native_driver.driver",
+    "volumential.fmm.native_driver.plan",
+    "volumential.fmm.composite_ls_solver",
+    "volumential.fmm.cutcell_high_order_bvp",
+    "volumential.fmm.cutcell_local_fit",
+    "volumential.fmm.fast_surface_bie",
+    "volumential.fmm.recursive_3d_rcip",
+    "volumential.fmm.unified_bbq",
+    "volumential.fmm.vertex_rcip_hardening",
 )
 
 
@@ -301,6 +358,57 @@ checks = (
         lambda: importlib.import_module(
             "volumential.fmm.taylor_m2l.kernels"
         ).launch_1d(None, None, "auto", (), {{}}),
+        "volumential[gpu]",
+    ),
+    (
+        "extensions.compute_harmonic_extension",
+        lambda: getattr(
+            importlib.import_module("volumential.extensions"),
+            "compute_harmonic_extension",
+        ),
+        "volumential[inducer]",
+    ),
+    (
+        "tables.mixed.mixed_laplace_table",
+        lambda: importlib.import_module(
+            "volumential.tables.mixed"
+        ).mixed_laplace_table(None, 0),
+        "volumential[bie]",
+    ),
+    (
+        "tables.orbit_kernels.fold_on_queue",
+        lambda: importlib.import_module(
+            "volumential.tables.orbit_kernels"
+        ).fold_on_queue(None, None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "tables.list1.upload_grouped_orbit_matrices",
+        lambda: importlib.import_module(
+            "volumential.tables.list1"
+        ).upload_grouped_orbit_matrices(None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "mesh.meshgen.make_uniform_cubic_grid",
+        lambda: importlib.import_module(
+            "volumential.mesh.meshgen"
+        ).make_uniform_cubic_grid(2),
+        "volumential[gpu]",
+    ),
+    (
+        "mesh.meshgen.make_tree_of_boxes_root",
+        lambda: getattr(
+            importlib.import_module("volumential.mesh.meshgen"),
+            "make_tree_of_boxes_root",
+        ),
+        "volumential[gpu]",
+    ),
+    (
+        "fmm.native_driver._helpers._to_dev_if_queue",
+        lambda: importlib.import_module(
+            "volumential.fmm.native_driver._helpers"
+        )._to_dev_if_queue([1.0], object()),
         "volumential[gpu]",
     ),
 )
@@ -767,3 +875,81 @@ print(
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "NATIVE_C_FMM_OK" in proc.stdout
+
+
+def test_core_only_subprocess_wave3_tables_mesh_list4_extension_smoke() -> None:
+    """Wave 3 unlocked tables, mesh, list4, native_driver, and extensions on CPU."""
+    script = f"""
+import sys
+
+for mod_name in {_BLOCKED_OPTIONAL_MODULES!r}:
+    sys.modules[mod_name] = None
+
+import numpy as np
+
+from volumential.extensions import BoxFlag, CurvedBody, SourceExtension3D
+from volumential.fmm.fast_native_fmm import FastNativeVolumeFMMConfig
+from volumential.fmm.list1_factored_table import List1FactoredConfig
+from volumential.fmm.list4 import (
+    default_list4_upsampling,
+    list4_upsampled_q_order,
+    list4_upsampling_matrix,
+)
+from volumential.fmm.native_driver import validate_traversal_mode
+from volumential.fmm.near_field_manager import NearFieldManager
+from volumential.fmm.unequal_lists import check_unequal_lists_route
+from volumential.tables.orbit_kernels import b2_transform_box_modes_schedule
+from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
+
+# 1. List 4 CPU upsampling operator (exact integral-weight preservation)
+factor = default_list4_upsampling(3)
+q_fine = list4_upsampled_q_order(3, factor)
+ref_nodes, u_mat = list4_upsampling_matrix(3, q_fine, 2)
+assert ref_nodes.shape == (2, q_fine ** 2) and u_mat.shape == (q_fine ** 2, 9)
+assert np.allclose(u_mat.sum(axis=0), np.ones(9), atol=1e-13)
+assert check_unequal_lists_route("symmetric") == "symmetric"
+
+# 2. Pure-CPU NearFieldInteractionTable instantiation & DuffyBuildConfig
+cfg = DuffyBuildConfig(regular_quad_order=8, radial_quad_order=17)
+tbl = NearFieldInteractionTable(
+    2,
+    dim=2,
+    dtype=np.float64,
+    source_box_extent=1.0,
+    kernel_func=lambda x, y: -np.log(np.hypot(x, y)) / (2.0 * np.pi),
+    progress_bar=False,
+)
+assert tbl.dim == 2 and tbl.quad_order == 2 and cfg.regular_quad_order == 8
+
+# 3. Orbit Loopty schedule, native_driver mode validator, configs, and 3D extension
+sched = b2_transform_box_modes_schedule(3, "cpu")
+assert sched is not None
+assert (
+    validate_traversal_mode("implicit_morton", allow_boxtree=False)
+    == "implicit_morton"
+)
+assert FastNativeVolumeFMMConfig(tol=1e-6).tol == 1e-6
+assert List1FactoredConfig(quad_order=4).quad_order == 4
+assert NearFieldManager is not None
+assert (
+    len(list(BoxFlag)) > 0
+    and CurvedBody is not None
+    and SourceExtension3D is not None
+)
+
+assert sys.modules.get("pyopencl") is None
+assert sys.modules.get("sumpy") is None
+assert sys.modules.get("boxtree") is None
+print("WAVE3_CPU_SMOKE_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Core-only Wave 3 CPU smoke failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "WAVE3_CPU_SMOKE_OK" in proc.stdout

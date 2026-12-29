@@ -8,13 +8,10 @@ batched canonical-orbit and implicit-:math:`B_d` CSR execution, and the shared
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import (
     _array_layout_cache_token,
@@ -26,14 +23,6 @@ from volumential._runtime.device import (
 )
 from volumential._runtime.schedule import specialize_schedule
 from volumential._runtime.tensor_ops import pack_int_to_inexact
-from volumential.kernels.symmetry import (
-    CASE_ENCODING_BIAS_DEFAULT,
-    _extract_symmetry_source_direction,
-    check_single_table_source_levels,
-    get_kernel_scaling_policy,
-    scaling_power_and_log_flag,
-)
-from volumential.mesh.meshgen import _compute_box_local_ids
 from volumential.tables.list1._batch_kernels import (
     list1_add_disp_batch_schedule,
     list1_add_ext_batch_schedule,
@@ -59,9 +48,15 @@ from volumential.tables.list1._orbits import (
     GroupedOrbitDeviceData,
     GroupedOrbitMatrices,
     List1CanonicalCSRPlan,
+    _require_pyopencl,
     _resolve_orbit_mats_dev,
     upload_grouped_orbit_matrices,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 from volumential.tables.table import _table_data_fingerprint
 
 
@@ -78,11 +73,12 @@ def _choose_list1_batch_tile_k(n_rhs_val: int, transform_kind: str) -> int:
 
 def _normalize_batch_rhs_axis(
     arr: Any, queue: cl.CommandQueue, *, rhs_axis: int, name: str
-) -> tuple[cla.Array, bool, bool]:
+) -> tuple[pyopencl.array.Array, bool, bool]:
     """Normalize a 2D multi-RHS array to contiguous ``(K, N)`` on *queue*.
 
     Returns ``(dev_kn, was_device, transposed_rhs_axis)``.
     """
+    _, cla = _require_pyopencl()
     if rhs_axis not in (0, 1, -1):
         raise ValueError(f"rhs_axis must be 0 or -1 (or 1), got {rhs_axis!r}")
     is_dev = isinstance(arr, cla.Array)
@@ -104,7 +100,7 @@ def _normalize_batch_rhs_axis(
 
 def _copy_back_batch_output(
     queue: cl.CommandQueue,
-    out_kn_dev: cla.Array,
+    out_kn_dev: pyopencl.array.Array,
     orig_out: Any,
     *,
     out_is_dev: bool,
@@ -112,6 +108,7 @@ def _copy_back_batch_output(
     evt: cl.Event,
 ) -> tuple[Any, cl.Event]:
     """Write back normalized ``(K, N)`` output into *orig_out* preserving layout."""
+    cl, _ = _require_pyopencl()
     if out_is_dev and not transposed_rhs_axis and out_kn_dev is orig_out:
         if evt not in out_kn_dev.events:
             out_kn_dev.add_event(evt)
@@ -192,6 +189,7 @@ def execute_list1_loopy_batch(
     (``rhs_axis=0``) or ``(n_pts, K)`` (``rhs_axis=-1``) and shares every
     canonical matrix and CSR pair metadata load across ``tile_k`` RHSs.
     """
+    cl, cla = _require_pyopencl()
     mode_kn_dev, _, _ = _normalize_batch_rhs_axis(
         mode_coefs_batch, queue, rhs_axis=rhs_axis, name="mode_coefs_batch"
     )
@@ -456,6 +454,7 @@ def execute_list1_implicit_bd_batch(
     rhs_axis: int = 0,
 ) -> tuple[Any, cl.Event]:
     """Execute batched multi-RHS implicit-:math:`B_d` List 1 CSR evaluation."""
+    cl, cla = _require_pyopencl()
     mode_kn_dev, _, _ = _normalize_batch_rhs_axis(
         mode_coefs_batch, queue, rhs_axis=rhs_axis, name="mode_coefs_batch"
     )
@@ -688,6 +687,16 @@ def apply_list1_tables_batch(
     Shares all near-field table validation, canonical-orbit payloads, CSR plans,
     and canonical table memory loads across all ``K`` right-hand sides.
     """
+    _, cla = _require_pyopencl()
+    from volumential.kernels.symmetry import (
+        CASE_ENCODING_BIAS_DEFAULT,
+        _extract_symmetry_source_direction,
+        check_single_table_source_levels,
+        get_kernel_scaling_policy,
+        scaling_power_and_log_flag,
+    )
+    from volumential.mesh.meshgen import _compute_box_local_ids
+
     extra_kwargs = dict(list1_extra_kwargs) if list1_extra_kwargs else {}
     list1_transform = extra_kwargs.get("list1_transform", "auto")
     if list1_transform not in ("auto", "cpu", "gpu"):

@@ -5,12 +5,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field as dataclass_field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.out_of_core import (
     OutOfCoreSubtreeDriver,
@@ -34,11 +31,16 @@ from volumential.fmm.native_driver._helpers import (
     _canonical_list2_offsets,
     _encode_list2_edge_classes,
     _extract_structural_box_lists,
+    _is_cl_array,
     _to_dev_if_queue,
     _to_host_np,
     _tree_to_host,
     validate_traversal_mode,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
 
 
 @dataclass(frozen=True)
@@ -466,7 +468,7 @@ class NativeTraversalAdapter:
     def get(self, queue: cl.CommandQueue | None = None) -> NativeTraversalAdapter:
         """Return a host NumPy view of this adapter (for CPU/FMMLib wranglers)."""
         if self.queue is None and not any(
-            isinstance(getattr(self.tree, attr, None), cla.Array)
+            _is_cl_array(getattr(self.tree, attr, None))
             for attr in ("box_centers", "box_levels")
         ):
             return self

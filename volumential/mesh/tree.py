@@ -10,28 +10,55 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import warnings
 from collections import deque
 from collections.abc import Callable
 from itertools import product
-from typing import NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
-
-from boxtree import (
-    Tree,
-    box_flags_enum,
-    make_tree_of_boxes_root,
-    refine_and_coarsen_tree_of_boxes,
-)
 
 from volumential.mesh._tree_kernels import build_particle_tree_arrays_device
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+
 logger = logging.getLogger(__name__)
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl.array.Array`` without importing ``pyopencl``."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL box-tree device buffers."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
+
+
+def _require_boxtree() -> Any:
+    """Lazily import ``boxtree`` for OpenCL/Inducer box-tree construction."""
+    try:
+        import boxtree as bt_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] (or volumential[inducer]) for boxtree "
+            "support (optional dependency 'boxtree' is not installed)."
+        ) from exc
+    return bt_mod
 
 
 def _leaf_boxes_numpy(tob) -> np.ndarray:
@@ -104,6 +131,7 @@ def _leaf_keys_from_tob(tob) -> set[tuple[int, tuple[int, ...]]]:
 
 
 def _compute_box_flags(box_child_ids):
+    box_flags_enum = _require_boxtree().box_flags_enum
     box_flags = np.full(
         box_child_ids.shape[1],
         box_flags_enum.IS_SOURCE_BOX | box_flags_enum.IS_TARGET_BOX,
@@ -121,12 +149,13 @@ def _make_tree_of_boxes(
     template_tob, *, box_centers, box_parent_ids, box_child_ids, box_levels, level_start_box_nrs
 ):
     """Build a :class:`boxtree.tree.TreeOfBoxes` inheriting metadata from *template_tob*."""
+    bt = _require_boxtree()
     from boxtree.tree import TreeOfBoxes
 
     return TreeOfBoxes(
         box_centers=box_centers, root_extent=template_tob.root_extent,
         box_parent_ids=box_parent_ids, box_child_ids=box_child_ids, box_levels=box_levels,
-        box_flags=np.asarray(_compute_box_flags(box_child_ids), dtype=box_flags_enum.dtype),
+        box_flags=np.asarray(_compute_box_flags(box_child_ids), dtype=bt.box_flags_enum.dtype),
         level_start_box_nrs=level_start_box_nrs, box_id_dtype=template_tob.box_id_dtype,
         box_level_dtype=template_tob.box_level_dtype, coord_dtype=template_tob.coord_dtype,
         sources_have_extent=template_tob.sources_have_extent,
@@ -503,7 +532,7 @@ def _build_uniform_tree_of_boxes(
     dim = int(root_vertex.size)
     nlevels = max(1, int(nlevels))
     nchildren = 1 << dim
-    template = make_tree_of_boxes_root(
+    template = _require_boxtree().make_tree_of_boxes_root(
         (root_vertex, root_vertex + coord_dtype(root_extent))
     )
 
@@ -617,9 +646,9 @@ class BoxTree:
         self, refine_flags, coarsen_flags, error_on_ignored_flags: bool = False
     ) -> None:
         """Refine and coarsen the tree in place, then restore 2:1 level restriction."""
-        if isinstance(refine_flags, cl.array.Array):
+        if _is_cl_array(refine_flags):
             refine_flags = refine_flags.get()
-        if isinstance(coarsen_flags, cl.array.Array):
+        if _is_cl_array(coarsen_flags):
             coarsen_flags = coarsen_flags.get()
 
         tree = self._require_tree()
@@ -637,7 +666,7 @@ class BoxTree:
                     tree_before, coarsen_flags
                 )
 
-            tree = refine_and_coarsen_tree_of_boxes(
+            tree = _require_boxtree().refine_and_coarsen_tree_of_boxes(
                 tree,
                 refine_flags=refine_flags,
                 coarsen_flags=None,
@@ -684,11 +713,12 @@ class BoxTree:
 
     def _build_device_views(self, tob):
         assert self.queue is not None
+        cla = _require_pyopencl_array()
         box_levels = np.asarray(tob.box_levels, dtype=self.box_level_dtype)
         nlevels = int(box_levels.max()) + 1 if box_levels.size else 0
         level_boxes_dev = obj_array_1d(
             [
-                cl.array.to_device(
+                cla.to_device(
                     self.queue,
                     np.where(box_levels == lv)[0].astype(self.box_id_dtype),
                 )
@@ -696,11 +726,11 @@ class BoxTree:
             ]
         )
         return (
-            cl.array.to_device(self.queue, box_levels),
-            cl.array.to_device(
+            cla.to_device(self.queue, box_levels),
+            cla.to_device(
                 self.queue, np.asarray(tob.box_centers, dtype=self.coord_dtype)
             ),
-            cl.array.to_device(
+            cla.to_device(
                 self.queue, np.asarray(tob.leaf_boxes, dtype=self.box_id_dtype)
             ),
             level_boxes_dev,
@@ -829,11 +859,11 @@ class BoxTree:
         leaf_boxes = self.leaf_boxes
         n_leaves = len(leaf_boxes)
 
-        def _expand_mask(mask: np.ndarray | None, name: str) -> np.ndarray:
+        def _expand_mask(mask: Any, name: str) -> np.ndarray:
             flags = np.zeros(self.nboxes, dtype=bool)
             if mask is None:
                 return flags
-            if isinstance(mask, cl.array.Array):
+            if _is_cl_array(mask):
                 mask = mask.get()
             arr = np.asarray(mask, dtype=bool)
             if arr.ndim != 1 or arr.shape[0] != n_leaves:
@@ -853,7 +883,7 @@ class BoxTree:
 
     def get_box_extent(self, ibox) -> tuple[np.ndarray, np.ndarray]:
         """Return the (low, high) corners of box *ibox*."""
-        if isinstance(ibox, cl.array.Array):
+        if _is_cl_array(ibox):
             ibox = int(ibox.get())
         tob = self._require_tree()
         half = 0.5 * (self.root_extent / (2 ** int(tob.box_levels[ibox])))
@@ -968,8 +998,9 @@ class QuadratureOnBoxTree:
 
     def get_q_points(self, queue):
         """Return the quadrature nodes as device arrays, one per axis."""
+        cla = _require_pyopencl_array()
         pts_t = self.get_q_points_host().T
-        return obj_array_1d([cl.array.to_device(queue, np.ascontiguousarray(c)) for c in pts_t])
+        return obj_array_1d([cla.to_device(queue, np.ascontiguousarray(c)) for c in pts_t])
 
     def get_q_weights_host(self) -> np.ndarray:
         """Return leaf-scaled quadrature weights on the host."""
@@ -983,7 +1014,8 @@ class QuadratureOnBoxTree:
 
     def get_q_weights(self, queue):
         """Return the quadrature weights, scaled by each leaf box measure."""
-        return cl.array.to_device(queue, self.get_q_weights_host())
+        cla = _require_pyopencl_array()
+        return cla.to_device(queue, self.get_q_weights_host())
 
     def get_cell_centers_host(self) -> np.ndarray:
         """Return leaf box centers on the host with shape ``(ncells, dim)``."""
@@ -992,8 +1024,9 @@ class QuadratureOnBoxTree:
 
     def get_cell_centers(self, queue):
         """Return the leaf box centers as device arrays, one per axis."""
+        cla = _require_pyopencl_array()
         centers, _ = self._leaf_geometry()
-        return obj_array_1d([cl.array.to_device(queue, np.ascontiguousarray(c)) for c in centers])
+        return obj_array_1d([cla.to_device(queue, np.ascontiguousarray(c)) for c in centers])
 
     def get_cell_measures_host(self) -> np.ndarray:
         """Return leaf box volumes on the host."""
@@ -1002,7 +1035,8 @@ class QuadratureOnBoxTree:
 
     def get_cell_measures(self, queue):
         """Return the leaf box measures (volumes) as a device array."""
-        return cl.array.to_device(queue, self.get_cell_measures_host())
+        cla = _require_pyopencl_array()
+        return cla.to_device(queue, self.get_cell_measures_host())
 
 
 def _leaf_dfs_order(box_child_ids, ibox: int = 0) -> list[int]:
@@ -1178,6 +1212,9 @@ def build_particle_tree_from_box_tree(
     level_start_box_nrs = np.zeros(len(level_counts) + 1, dtype=box_id_dtype)
     level_start_box_nrs[1:] = np.cumsum(level_counts)
 
+    bt = _require_boxtree()
+    cla = _require_pyopencl_array()
+    box_flags_enum = bt.box_flags_enum
     leaf_flag = int(box_flags_enum.IS_SOURCE_BOX | box_flags_enum.IS_TARGET_BOX)
     parent_flag = int(
         box_flags_enum.HAS_SOURCE_CHILD_BOXES | box_flags_enum.HAS_TARGET_CHILD_BOXES
@@ -1202,12 +1239,12 @@ def build_particle_tree_from_box_tree(
 
     aligned_nboxes = int(dev["aligned_nboxes"])
     zeros_bbox = obj_array_1d(
-        [cl.array.zeros(actx.queue, (aligned_nboxes,), dtype=coord_dtype) for _ in range(dim)]
+        [cla.zeros(actx.queue, (aligned_nboxes,), dtype=coord_dtype) for _ in range(dim)]
     )
     sources = obj_array_1d(dev["sources"])
     starts_dev, nonchild_dev, cumul_dev = dev["box_starts"], dev["box_nonchild"], dev["box_cumul"]
     return actx.freeze(
-        Tree(
+        bt.Tree(
             root_extent=box_tree.root_extent, box_centers=dev["box_centers"],
             box_parent_ids=dev["box_parent_ids"], box_child_ids=dev["box_child_ids"],
             box_levels=dev["box_levels"], box_flags=dev["box_flags"],

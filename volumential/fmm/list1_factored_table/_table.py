@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -39,18 +39,11 @@ from volumential.fmm.list1_factored_table._types import (
     _validate_kernel_and_param,
 )
 from volumential.fmm.list1_fold import List1Fold, folds_uniform_grid
-from volumential.fmm.pde_conforming.basis import (
-    BDEquivariantTargetBasis,
-    _build_particular_solver_derivatives,
-    _mode_parity,
-    _octant_host_tables,
-    _strip_muted_bubbles_basis,
-    _whole_density_particular_operator,
-    build_bd_equivariant_target_basis,
-    build_bd_source_mode_maps,
-    select_chebyshev_mode_indices,
-)
 from volumential.tables.orbits import b_code_node_permutation, reduced_entry_map
+
+
+if TYPE_CHECKING:
+    from volumential.fmm.pde_conforming.basis import BDEquivariantTargetBasis
 
 
 class List1FactoredTable:
@@ -120,6 +113,12 @@ class List1FactoredTable:
         # dense form (reconstruct_*, u_pde, p_pde) rebuild it from them.
 
         # Precompute sparse parity-blocked muted-column mixing for fast O(q^4) encode
+        from volumential.fmm.pde_conforming.basis import (
+            _mode_parity,
+            _octant_host_tables,
+            select_chebyshev_mode_indices,
+        )
+
         all_modes = select_chebyshev_mode_indices(3, self.quad_order, "max")
         cheb_par = np.asarray([_mode_parity(m) for m in all_modes], dtype=np.int32)
         self._cheb_par_indices = tuple(
@@ -269,6 +268,16 @@ class List1FactoredTable:
                     f"{(n_q, n_q)}, got {arr.shape}"
                 )
             canon_mats.append(arr)
+
+        from volumential.fmm.pde_conforming.basis import (
+            _build_particular_solver_derivatives,
+            _octant_host_tables,
+            _strip_muted_bubbles_basis,
+            _whole_density_particular_operator,
+            build_bd_equivariant_target_basis,
+            build_bd_source_mode_maps,
+            select_chebyshev_mode_indices,
+        )
 
         pts_c, _, w3, v_1d, c_1d = _unit_box_gl_grid_3d(q)
         modes_src = select_chebyshev_mode_indices(3, q, "max")

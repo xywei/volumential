@@ -4,18 +4,43 @@
 from __future__ import annotations
 
 import logging
+import sys
 from functools import lru_cache
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import to_host
 from volumential._runtime.traversal import NativeTreeGeometry
-from volumential.fmm.driver import ExpansionWranglerInterface
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl`` array without importing it."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL native driver."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 logger = logging.getLogger(__name__)
@@ -68,7 +93,7 @@ def _to_host_np(arr: Any, queue: cl.CommandQueue | None = None) -> np.ndarray:
     """Return *arr* as a NumPy ``ndarray`` without mutating the source."""
     if isinstance(arr, np.ndarray):
         return arr
-    if queue is not None and isinstance(arr, cla.Array):
+    if queue is not None and _is_cl_array(arr):
         return np.asarray(to_host(queue, arr))
     if hasattr(arr, "get"):
         return np.asarray(arr.get(queue) if queue is not None else arr.get())
@@ -82,7 +107,7 @@ def _tree_to_host(tree: Any, queue: cl.CommandQueue) -> Any:
     def _conv(val: Any) -> Any:
         if val is None:
             return None
-        if isinstance(val, cla.Array):
+        if _is_cl_array(val):
             return val.get(queue=queue)
         if isinstance(val, np.ndarray) and val.dtype == object:
             return obj_array_1d([_conv(x) for x in val.flat])
@@ -102,11 +127,12 @@ def _tree_to_host(tree: Any, queue: cl.CommandQueue) -> Any:
 
 def _to_dev_if_queue(
     arr: np.ndarray, queue: cl.CommandQueue | None
-) -> np.ndarray | cla.Array:
+) -> np.ndarray | pyopencl.array.Array:
     """Upload *arr* to *queue* if given, else return a contiguous host array."""
     host = np.ascontiguousarray(arr)
     if queue is None:
         return host
+    _, cla = _require_pyopencl()
     return cla.to_device(queue, host)
 
 
@@ -312,9 +338,14 @@ def _extract_structural_box_lists(
 
 def _is_boxtree_style_wrangler(wrangler: Any) -> bool:
     """Return ``True`` for raw ``sumpy``/``boxtree`` wranglers taking ``actx``."""
-    return not isinstance(wrangler, ExpansionWranglerInterface) and hasattr(
-        wrangler, "tree_indep"
+    drv_mod = sys.modules.get("volumential.fmm.driver")
+    iface_cls = (
+        getattr(drv_mod, "ExpansionWranglerInterface", None)
+        if drv_mod is not None
+        else None
     )
+    is_vol_wrangler = iface_cls is not None and isinstance(wrangler, iface_cls)
+    return not is_vol_wrangler and hasattr(wrangler, "tree_indep")
 
 
 def _resolve_wrangler_actx(wrangler: Any, queue: cl.CommandQueue | None) -> Any:

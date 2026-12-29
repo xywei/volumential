@@ -20,10 +20,6 @@ from volumential.fmm.list1_factored_table._types import (
     _unit_box_gl_grid_3d,
     _validate_kernel_and_param,
 )
-from volumential.fmm.pde_conforming.basis import (
-    decode_bd_code,
-    infer_bd_code_from_node_perm,
-)
 from volumential.fmm.pde_recurrence.recurrences import (
     eval_helmholtz_3d,
     eval_laplace_3d,
@@ -68,6 +64,11 @@ def _decode_orbit_b_code(
         (int(canon_key[0]), int(canon_key[1]), int(canon_key[2]))
     ]
     b_code = int(b_code_u8)
+    from volumential.fmm.pde_conforming.basis import (
+        decode_bd_code,
+        infer_bd_code_from_node_perm,
+    )
+
     fwd_2 = b_code_node_permutation(b_code, 2, 3)
     bd_code = infer_bd_code_from_node_perm(fwd_2, 2, 3)
     perm_t, refl_mask = decode_bd_code(bd_code, 3)

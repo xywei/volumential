@@ -9,15 +9,9 @@ evaluation.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array
-from boxtree import (  # noqa: F401
-    make_tree_of_boxes_root,
-    refine_and_coarsen_tree_of_boxes,
-    uniformly_refine_tree_of_boxes,
-)
 from modepy import LegendreGaussQuadrature
 from pytools.obj_array import new_1d as obj_array_1d
 
@@ -30,10 +24,48 @@ from volumential._runtime.tensor_ops import count_indexed_mismatch, modulo_int
 from volumential.mesh.tree import (
     BoxTree,
     QuadratureOnBoxTree,
+    _is_cl_array,
+    _require_boxtree,
+    _require_pyopencl_array,
     build_particle_tree_from_box_tree,
 )
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
 logger = logging.getLogger(__name__)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL mesh generation."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
+
+
+_BOXTREE_LAZY_EXPORTS = frozenset(
+    {
+        "make_tree_of_boxes_root",
+        "refine_and_coarsen_tree_of_boxes",
+        "uniformly_refine_tree_of_boxes",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional ``boxtree`` re-exports."""
+    if name in _BOXTREE_LAZY_EXPORTS:
+        val = getattr(_require_boxtree(), name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # {{{ Box mesh generators
@@ -81,7 +113,11 @@ class MeshGenBase:
         self.dim = len(self.bound_a)
         self.root_vertex = self.bound_a
         self.root_extent = np.max(self.bound_b - self.bound_a)
-        self.queue = cl.CommandQueue(create_fp64_context()) if queue is None else queue
+        if queue is None:
+            cl_mod, _ = _require_pyopencl()
+            self.queue = cl_mod.CommandQueue(create_fp64_context())
+        else:
+            self.queue = queue
 
         self.dimension_specific_setup()
         self.n_q_points = self.degree**self.dim
@@ -242,7 +278,8 @@ def make_uniform_cubic_grid(
 ) -> tuple[np.ndarray, np.ndarray, None]:
     """Uniform cubic grid in ``[-1, 1]^dim``."""
     if queue is None:
-        queue = cl.CommandQueue(create_fp64_context())
+        cl_mod, _ = _require_pyopencl()
+        queue = cl_mod.CommandQueue(create_fp64_context())
     nlevels = kwargs.get("level", nlevels)
     mesh = {1: MeshGen1D, 2: MeshGen2D, 3: MeshGen3D}[dim](
         degree, nlevels, a=-1, b=1, queue=queue
@@ -297,15 +334,17 @@ def build_geometry_info(
             f"({max_pid}); reduce refinement level or quadrature order"
         )
 
+    cla = _require_pyopencl_array()
     q_points_host = mesh.get_q_points()
     q_weights_host = mesh.get_q_weights()
     q_points = obj_array_1d(
-        [cl.array.to_device(queue, np.ascontiguousarray(q_points_host[:, i])) for i in range(dim)]
+        [cla.to_device(queue, np.ascontiguousarray(q_points_host[:, i])) for i in range(dim)]
     )
-    q_weights = cl.array.to_device(queue, q_weights_host)
+    q_weights = cla.to_device(queue, q_weights_host)
 
     _ = (ctx, q_order, bbox, a, b)
 
+    _require_boxtree()
     from boxtree.array_context import PyOpenCLArrayContext
     from boxtree.traversal import FMMTraversalBuilder
 
@@ -323,7 +362,7 @@ def build_geometry_info(
 # {{{ Box/particle layout validation for near-field tables
 
 
-def _compute_box_local_ids(queue, tree, n_q_points: int) -> cl.array.Array:
+def _compute_box_local_ids(queue, tree, n_q_points: int) -> pyopencl.array.Array:
     """Index of each particle within its own box, in tree particle order."""
     if not getattr(tree, "sources_are_targets", False):
         raise ValueError(
@@ -339,12 +378,13 @@ def _compute_box_local_ids(queue, tree, n_q_points: int) -> cl.array.Array:
         raise ValueError("particle count is not divisible by box-local quadrature size")
 
     sorted_ids = tree.sorted_target_ids
-    if queue is not None and isinstance(sorted_ids, cl.array.Array):
+    if queue is not None and _is_cl_array(sorted_ids):
         local_ids, _ = modulo_int(queue, sorted_ids, n_q, out_dtype=np.int32)
         return local_ids
 
+    cla_mod = _require_pyopencl_array()
     sorted_host = sorted_ids.get(queue) if hasattr(sorted_ids, "get") else np.asarray(sorted_ids)
-    return cl.array.to_device(queue, np.ascontiguousarray(sorted_host % n_q, dtype=np.int32))
+    return cla_mod.to_device(queue, np.ascontiguousarray(sorted_host % n_q, dtype=np.int32))
 
 
 def _validate_table_box_particle_layout(
@@ -356,9 +396,7 @@ def _validate_table_box_particle_layout(
 ) -> None:
     """Raise unless every active box holds exactly *n_q_points* particles."""
     n_q = int(n_q_points)
-    if queue is not None and isinstance(
-        tree.box_target_counts_nonchild, cl.array.Array
-    ):
+    if queue is not None and _is_cl_array(tree.box_target_counts_nonchild):
         bad_t = count_indexed_mismatch(
             queue, tree.box_target_counts_nonchild, target_boxes, n_q
         )

@@ -11,14 +11,29 @@ from __future__ import annotations
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import resolve_transform_kind
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL List 1 execution."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 # {{{ Data containers & canonical-orbit unpacking
@@ -79,13 +94,13 @@ class GroupedOrbitDeviceData:
     SIMD dot products) on CPUs.
     """
 
-    canon_mats_T_dev: cla.Array | None  # (n_mats, n_q, n_q) [mat, t, s] (CPU)
-    case_inv_perm_dev: cla.Array  # (n_cases, n_q) int32
-    case_fwd_perm_dev: cla.Array  # (n_cases, n_q) int32
-    mode_nmlz0_dev: cla.Array  # (n_q,)
-    exterior_mode_nmlz_dev: cla.Array  # (n_tables, n_q)
-    canon_mats_dev: cla.Array | None = None  # (n_mats, n_q, n_q) [mat, s, t] (GPU)
-    _lazy_alt_mats: dict[str, cla.Array] = field(
+    canon_mats_T_dev: pyopencl.array.Array | None  # (n_mats, n_q, n_q) [mat, t, s] (CPU)
+    case_inv_perm_dev: pyopencl.array.Array  # (n_cases, n_q) int32
+    case_fwd_perm_dev: pyopencl.array.Array  # (n_cases, n_q) int32
+    mode_nmlz0_dev: pyopencl.array.Array  # (n_q,)
+    exterior_mode_nmlz_dev: pyopencl.array.Array  # (n_tables, n_q)
+    canon_mats_dev: pyopencl.array.Array | None = None  # (n_mats, n_q, n_q) [mat, s, t] (GPU)
+    _lazy_alt_mats: dict[str, pyopencl.array.Array] = field(
         default_factory=dict,
         init=False,
         repr=False,
@@ -100,24 +115,24 @@ class List1CanonicalCSRPlan:
     n_active_boxes: int
     n_tboxes: int
     n_pairs: int
-    box_gather_idx_dev: cla.Array  # (n_active_boxes, n_q) int64
-    target_gather_idx_dev: cla.Array  # (n_tboxes, n_q) int64
-    csr_starts_dev: cla.Array  # (n_tboxes + 1,) int32
-    pair_sbox_dev: cla.Array  # (max(n_pairs, 1),) int32
-    pair_mat_id_dev: cla.Array  # (max(n_pairs, 1),) int32
-    pair_case_dev: cla.Array  # (max(n_pairs, 1),) int32
-    pair_scale_dev: cla.Array  # (max(n_pairs, 1),) float64
-    disp_source_factor_dev: cla.Array | None  # (n_active_boxes,) float64
-    target_ext_table_lev_dev: cla.Array | None  # (n_tboxes,) int32
-    target_ext_scale_dev: cla.Array | None  # (n_tboxes,) float64
-    box_gather_idx_i32_dev: cla.Array | None = None  # (n_active_boxes, n_q) int32
-    target_gather_idx_i32_dev: cla.Array | None = None  # (n_tboxes, n_q) int32
-    csr_counts_i32_dev: cla.Array | None = None  # (n_tboxes,) int32 (CPU staged only)
+    box_gather_idx_dev: pyopencl.array.Array  # (n_active_boxes, n_q) int64
+    target_gather_idx_dev: pyopencl.array.Array  # (n_tboxes, n_q) int64
+    csr_starts_dev: pyopencl.array.Array  # (n_tboxes + 1,) int32
+    pair_sbox_dev: pyopencl.array.Array  # (max(n_pairs, 1),) int32
+    pair_mat_id_dev: pyopencl.array.Array  # (max(n_pairs, 1),) int32
+    pair_case_dev: pyopencl.array.Array  # (max(n_pairs, 1),) int32
+    pair_scale_dev: pyopencl.array.Array  # (max(n_pairs, 1),) float64
+    disp_source_factor_dev: pyopencl.array.Array | None  # (n_active_boxes,) float64
+    target_ext_table_lev_dev: pyopencl.array.Array | None  # (n_tboxes,) int32
+    target_ext_scale_dev: pyopencl.array.Array | None  # (n_tboxes,) float64
+    box_gather_idx_i32_dev: pyopencl.array.Array | None = None  # (n_active_boxes, n_q) int32
+    target_gather_idx_i32_dev: pyopencl.array.Array | None = None  # (n_tboxes, n_q) int32
+    csr_counts_i32_dev: pyopencl.array.Array | None = None  # (n_tboxes,) int32 (CPU staged only)
     max_pairs: int = 0
-    pair_sbox_rows_dev: cla.Array | None = None  # (n_pairs,) int32
-    pair_mat_id_rows_dev: cla.Array | None = None  # (n_pairs,) int32
-    pair_case_rows_dev: cla.Array | None = None  # (n_pairs,) int32
-    pair_scale_rows_dev: cla.Array | None = None  # (n_pairs,) float64
+    pair_sbox_rows_dev: pyopencl.array.Array | None = None  # (n_pairs,) int32
+    pair_mat_id_rows_dev: pyopencl.array.Array | None = None  # (n_pairs,) int32
+    pair_case_rows_dev: pyopencl.array.Array | None = None  # (n_pairs,) int32
+    pair_scale_rows_dev: pyopencl.array.Array | None = None  # (n_pairs,) float64
     _gpu_plan_cache: Any = field(
         default_factory=weakref.WeakKeyDictionary,
         init=False,
@@ -416,7 +431,7 @@ def build_grouped_orbit_matrices(
     )
 
 
-def _to_device_transposed(queue: cl.CommandQueue, cm_flat: np.ndarray) -> cla.Array:
+def _to_device_transposed(queue: cl.CommandQueue, cm_flat: np.ndarray) -> pyopencl.array.Array:
     """Upload ``(n_mats, n, n)`` matrices transposed, a window of matrices at a time.
 
     The same device array as uploading ``swapaxes(cm_flat, -1, -2)`` made
@@ -427,6 +442,7 @@ def _to_device_transposed(queue: cl.CommandQueue, cm_flat: np.ndarray) -> cla.Ar
     """
     from volumential.tables.orbits import ORBIT_BLOCK_WINDOW_ENTRIES
 
+    cl, cla = _require_pyopencl()
     n_mats = int(cm_flat.shape[0])
     per_mat = int(cm_flat.shape[1]) * int(cm_flat.shape[2])
     out = cla.empty(queue, cm_flat.shape, cm_flat.dtype)
@@ -456,14 +472,15 @@ def upload_grouped_orbit_matrices(
     ``canon_mats_T_dev`` (``[mat, t, s]``) on CPUs for contiguous SIMD dot
     products in source ``s``.
     """
+    _, cla = _require_pyopencl()
     n_q_val = orbit_data.n_q_points
     kind, _ = resolve_transform_kind(queue, transform)
     cm_flat = np.ascontiguousarray(
         orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
     )
     if kind == "gpu":
-        canon_mats_dev: cla.Array | None = cla.to_device(queue, cm_flat)
-        canon_mats_T_dev: cla.Array | None = None
+        canon_mats_dev: pyopencl.array.Array | None = cla.to_device(queue, cm_flat)
+        canon_mats_T_dev: pyopencl.array.Array | None = None
     else:
         canon_mats_dev = None
         canon_mats_T_dev = _to_device_transposed(queue, cm_flat)
@@ -487,7 +504,7 @@ def _resolve_orbit_mats_dev(
     orbit_dev: GroupedOrbitDeviceData,
     *,
     transposed: bool,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Return device canonical matrices in ``[mat, t, s]`` or ``[mat, s, t]`` layout.
 
     Uses the primary device buffer when it matches *transposed*; only uploads
@@ -501,10 +518,12 @@ def _resolve_orbit_mats_dev(
     cached = orbit_dev._lazy_alt_mats.get(key)
     if cached is not None:
         return cached
+    _, cla = _require_pyopencl()
     n_q_val = orbit_data.n_q_points
     cm_flat = np.ascontiguousarray(
         orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
     )
+    _, cla = _require_pyopencl()
     buf = _to_device_transposed(queue, cm_flat) if transposed else cla.to_device(queue, cm_flat)
     orbit_dev._lazy_alt_mats[key] = buf
     return buf

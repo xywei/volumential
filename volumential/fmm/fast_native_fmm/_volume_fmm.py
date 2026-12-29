@@ -11,7 +11,6 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from volumential._runtime.native_c_backend import SolverCalls
-from volumential.fmm.exp_m2l import eval_regular_solid_harmonics
 from volumential.fmm.fast_native_fmm._host_hierarchy import _PureHostExpM2LHierarchy
 from volumential.fmm.fast_native_fmm._loopty_ops import (
     _run_b3_gather_loopty,
@@ -360,6 +359,8 @@ class FastNativeVolumeFMM:
             )
             self.order: int = self._hierarchy.order
             w_dt = self._hierarchy.work_dtype
+            from volumential.fmm.exp_m2l import eval_regular_solid_harmonics
+
             r_mat = eval_regular_solid_harmonics(
                 self.order,
                 self._unit_pts[:, 0],

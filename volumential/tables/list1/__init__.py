@@ -33,9 +33,6 @@ from typing import Any as Any
 import numpy as np  # noqa: F401
 from loopty import Schedule as Schedule
 
-import pyopencl as cl  # noqa: F401
-import pyopencl.array as cla  # noqa: F401
-
 from volumential.tables.list1._batch_execute import (
     _choose_list1_batch_tile_k as _choose_list1_batch_tile_k,
     _copy_back_batch_output as _copy_back_batch_output,
