@@ -22,6 +22,7 @@ Covers:
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -475,3 +476,201 @@ def test_3d_cube_and_multipatch_box_power_band_opt_in_and_validation() -> None:
         )
     with pytest.raises(ValueError, match="basis must be"):
         r3d.solve_3d_vertex_recursive_rcip(cube, p_shell=3, n_sub=4, basis="invalid")
+
+
+def _solid_angle_parallelogram(
+    x: np.ndarray, a: np.ndarray, b: np.ndarray
+) -> float:
+    """Exact unsigned solid angle of parallelogram ``(0, a, a + b, b)`` at ``x``."""
+    tot = 0.0
+    zero = np.zeros_like(a)
+    for p, q, s in ((zero, a, a + b), (zero, a + b, b)):
+        pv, qv, sv = p - x, q - x, s - x
+        lp = float(np.linalg.norm(pv))
+        lq = float(np.linalg.norm(qv))
+        ls = float(np.linalg.norm(sv))
+        num = abs(float(pv @ np.cross(qv, sv)))
+        den = (
+            lp * lq * ls
+            + float(pv @ qv) * ls
+            + float(qv @ sv) * lp
+            + float(pv @ sv) * lq
+        )
+        tot += 2.0 * math.atan2(num, den)
+    return tot
+
+
+def _eval_graded_solid_angle_row_sum(
+    targets: np.ndarray,
+    face: r3d.VertexFace3D,
+    *,
+    levels: int = 60,
+    order: int = 4,
+    cuts: tuple[float, ...] = (0.0, 0.125, 0.5, 1.0),
+) -> np.ndarray:
+    """Sum DLP row weights over graded L-shells on ``[0, 1/8]^2``."""
+    h = 0.125 * (2.0 ** (-levels))
+    row_sum = r3d._eval_face_quad_block(
+        targets, face, 0.0, h, 0.0, h, order, "laplace", 0.0
+    ).sum(axis=1)
+    for _ in range(levels):
+        for ca, cb in pairwise(cuts):
+            row_sum += r3d._eval_face_quad_block(
+                targets, face, h * ca, h * cb, h, 2.0 * h, order, "laplace", 0.0
+            ).sum(axis=1)
+            row_sum += r3d._eval_face_quad_block(
+                targets, face, h, 2.0 * h, h * ca, h * cb, order, "laplace", 0.0
+            ).sum(axis=1)
+        row_sum += r3d._eval_face_quad_block(
+            targets, face, h, 2.0 * h, h, 2.0 * h, order, "laplace", 0.0
+        ).sum(axis=1)
+        h *= 2.0
+    return row_sum
+
+
+def test_3d_vertex_solid_angle_row_sum_smallest_radial_node() -> None:
+    """Graded DLP row sum matches exact solid angle down to ``r = 5e-18``."""
+    eye = np.eye(3)
+    face = r3d._make_flat_vertex_face(
+        np.zeros(3), 0.5 * eye[0], 0.5 * eye[1], -eye[2], 0
+    )
+    ts = np.array([1e-2, 1e-6, 1e-8, 1e-11, 5e-18])
+    targets = 0.125 * ts[:, None] * np.array([[1.0, 0.0, 0.3]])
+
+    row_sum = _eval_graded_solid_angle_row_sum(targets, face, levels=60, order=4)
+    for i, t_val in enumerate(ts):
+        exact = _solid_angle_parallelogram(
+            targets[i], 0.0625 * eye[0], 0.0625 * eye[1]
+        ) / (4.0 * math.pi)
+        rel_err = abs(abs(float(row_sum[i])) - exact) / exact
+        assert rel_err < 1e-8, f"t={t_val:.1e}: rel_err={rel_err:.2e}"
+        if t_val <= 1e-17:
+            assert rel_err < 1e-10, f"t={t_val:.1e}: rel_err={rel_err:.2e}"
+
+    # Single-target evaluation at r = 5e-18 must not trip the coplanar skip
+    single_sum = _eval_graded_solid_angle_row_sum(
+        targets[-1:], face, levels=60, order=4
+    )
+    exact_min = _solid_angle_parallelogram(
+        targets[-1], 0.0625 * eye[0], 0.0625 * eye[1]
+    ) / (4.0 * math.pi)
+    single_err = abs(abs(float(single_sum[0])) - exact_min) / exact_min
+    assert single_err < 1e-10
+
+    # A genuinely coplanar point at r = 5e-18 still skips to exact zero
+    coplanar_blk = r3d._eval_face_quad_block(
+        np.array([[5e-18, 3e-18, 0.0]]),
+        face,
+        0.0,
+        0.125,
+        0.0,
+        0.125,
+        4,
+        "laplace",
+        0.0,
+    )
+    assert float(np.max(np.abs(coplanar_blk))) == 0.0
+
+
+@pytest.fixture(scope="module")
+def _cube_p5_origin_results() -> tuple[
+    r3d.RecursiveRCIP3DVertexResult, r3d.RecursiveRCIP3DVertexResult
+]:
+    """Shared p_shell=5 cube solves at the origin for power-band regression tests."""
+    dom = r3d.make_recursive_cube_domain()
+    res_rc = r3d.solve_3d_vertex_recursive_rcip(
+        dom, p_shell=5, basis="dyadic_rcip"
+    )
+    res_pb = r3d.solve_3d_vertex_recursive_rcip(
+        dom, p_shell=5, basis="power_band"
+    )
+    return res_rc, res_pb
+
+
+def test_3d_vertex_power_band_off_origin_shifted_cube(
+    _cube_p5_origin_results: tuple[
+        r3d.RecursiveRCIP3DVertexResult, r3d.RecursiveRCIP3DVertexResult
+    ],
+) -> None:
+    """Shifted cube off the origin matches origin-centered power_band accuracy."""
+    _res_orig_rc, res_orig_pb = _cube_p5_origin_results
+    shift = np.array([0.7, -1.3, 2.1], dtype=float)
+    dom = r3d.make_recursive_cube_domain()
+    shifted_clusters = tuple(
+        r3d.VertexCluster3D(
+            c.kind,
+            tuple(
+                r3d._make_flat_vertex_face(
+                    f.flat_geom[0] + shift, *f.flat_geom[1:], f.plane_id
+                )
+                for f in c.faces
+                if f.flat_geom is not None
+            ),
+            c.anchor + shift,
+            c.congruence_key,
+            c.scale_invariant,
+        )
+        for c in dom.clusters
+    )
+    dom_shifted = r3d.RecursiveVertexDomain3D(
+        name=f"{dom.name}_shifted",
+        clusters=shifted_clusters,
+        coarse_patches=dom.coarse_patches,
+        interior_target=dom.interior_target + shift,
+        near_vertex_target=dom.near_vertex_target + shift,
+        near_vertex_cluster_idx=dom.near_vertex_cluster_idx,
+        exterior_source=dom.exterior_source + shift,
+        window_rho=dom.window_rho,
+        edge_cuts=dom.edge_cuts,
+    )
+
+    res_shift_rc = r3d.solve_3d_vertex_recursive_rcip(
+        dom_shifted, p_shell=5, basis="dyadic_rcip"
+    )
+    res_shift_pb = r3d.solve_3d_vertex_recursive_rcip(
+        dom_shifted, p_shell=5, basis="power_band"
+    )
+    assert res_shift_pb.err_interior < 1e-8
+    assert res_shift_pb.err_near_vertex < 1e-5
+    assert res_shift_pb.err_near_vertex <= res_shift_rc.err_near_vertex
+    assert res_shift_pb.err_near_vertex == pytest.approx(
+        res_orig_pb.err_near_vertex, rel=1e-2, abs=1e-8
+    )
+    assert res_shift_pb.err_interior == pytest.approx(
+        res_orig_pb.err_interior, rel=1e-2, abs=1e-10
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["cube", "skewed_tetrahedron", "fichera"],
+)
+def test_3d_vertex_power_band_beats_dyadic_rcip_near_vertex(
+    body: str,
+    _cube_p5_origin_results: tuple[
+        r3d.RecursiveRCIP3DVertexResult, r3d.RecursiveRCIP3DVertexResult
+    ],
+) -> None:
+    """3D vertex power_band beats dyadic_rcip near the vertex on all 3 bodies."""
+    if body == "cube":
+        res_rc, res_pb = _cube_p5_origin_results
+    elif body == "skewed_tetrahedron":
+        dom = r3d.make_recursive_tetrahedron_domain()
+        res_rc = r3d.solve_3d_vertex_recursive_rcip(
+            dom, p_shell=5, basis="dyadic_rcip"
+        )
+        res_pb = r3d.solve_3d_vertex_recursive_rcip(
+            dom, p_shell=5, basis="power_band"
+        )
+    else:
+        dom = r3d.make_recursive_fichera_domain()
+        res_rc = r3d.solve_3d_vertex_recursive_rcip(
+            dom, p_shell=5, basis="dyadic_rcip"
+        )
+        res_pb = r3d.solve_3d_vertex_recursive_rcip(
+            dom, p_shell=5, basis="power_band"
+        )
+
+    assert res_pb.err_near_vertex < res_rc.err_near_vertex
+    assert res_pb.err_near_vertex < 2e-5
+    assert res_pb.err_interior < 1e-7

@@ -48,7 +48,9 @@ exponent search:
 
 from __future__ import annotations
 
-from collections.abc import Callable  # noqa: F401 (get_type_hints on rebound dataclasses)
+from collections.abc import (
+    Callable,  # noqa: F401 (get_type_hints on rebound dataclasses)
+)
 
 import numpy as np  # noqa: F401 (get_type_hints on rebound dataclasses)
 
@@ -68,6 +70,7 @@ from volumential.fmm.recursive_3d_rcip._vertex_compress import (
 )
 from volumential.fmm.recursive_3d_rcip._vertex_quad import (
     _build_cluster_step_ops as _build_cluster_step_ops,
+    _cluster_at_origin as _cluster_at_origin,
     _cluster_shell_quads as _cluster_shell_quads,
     _edge_cluster_dihedral_and_ratio as _edge_cluster_dihedral_and_ratio,
     _eval_face_quad_block as _eval_face_quad_block,

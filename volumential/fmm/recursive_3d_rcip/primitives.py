@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from itertools import pairwise
 
 import numpy as np
@@ -14,6 +15,15 @@ from scipy.special import erf, erfc, erfcx, hankel1, kn
 # ---------------------------------------------------------------------------
 # Quadrature, interpolation, and kernel primitives
 # ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=64)
+def _leggauss_cached(order: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached read-only 1D Gauss-Legendre nodes and weights on ``[-1, 1]``."""
+    t, w = leggauss(order)
+    t.setflags(write=False)
+    w.setflags(write=False)
+    return t, w
 
 
 def gl_panel(order: int, a: float, b: float) -> tuple[np.ndarray, np.ndarray]:
@@ -27,7 +37,7 @@ def gl_panel(order: int, a: float, b: float) -> tuple[np.ndarray, np.ndarray]:
     Returns:
         Tuple ``(nodes, weights)`` of 1D arrays of length ``order``.
     """
-    t, w = leggauss(order)
+    t, w = _leggauss_cached(order)
     half = 0.5 * (b - a)
     mid = 0.5 * (a + b)
     return half * t + mid, half * w
@@ -180,7 +190,7 @@ def sinh_quad_1d(
     Returns:
         Tuple ``(nodes, weights)`` of 1D arrays of length ``nq``.
     """
-    d_eff = max(float(delta), 1e-14)
+    d_eff = max(float(delta), 1e-14 * (b - a))
     xi_a = math.asinh((a - x0) / d_eff)
     xi_b = math.asinh((b - x0) / d_eff)
     if xi_a < -1e-12 and xi_b > 1e-12:
@@ -218,7 +228,7 @@ def sinh_quad_1d_batch(
     n2 = nq - n1
     t1, w1 = gl_panel(n1, 0.0, 1.0)
     t2, w2 = gl_panel(n2, 0.0, 1.0)
-    delta = np.maximum(delta_arr, 1e-14)
+    delta = np.maximum(delta_arr, 1e-14 * (b - a))
     xi_a = np.arcsinh((a - x0_arr) / delta)
     xi_b = np.arcsinh((b - x0_arr) / delta)
     xi_left = xi_a[:, None] * (1.0 - t1[None, :])
