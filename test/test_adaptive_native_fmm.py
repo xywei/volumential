@@ -404,3 +404,227 @@ def test_flat_arena_memory_budget_and_validation() -> None:
         AdaptiveNativeFMM(src, kernel="yukawa", kappa=0.0)
     with pytest.raises(ValueError, match="pg"):
         AdaptiveNativeFMM(src).evaluate(charges=np.ones(500), pg=3)
+
+
+def test_zero_legacy_native_c_and_raw_loopy_tokens() -> None:
+    """Verify adaptive FMM modules have zero legacy C99 harness or raw loopy."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "volumential" / "fmm"
+    forbidden = (
+        "CachedNativeLibrary",
+        "compile_and_load_c99_library",
+        "find_c99_compiler",
+        "probe_c99_compiler",
+        "ctypes.CDLL",
+        "CDLL(",
+        "import subprocess",
+        "import loopy",
+        "from loopy",
+    )
+    for fname in ("adaptive_native_fmm.py", "_adaptive_fmm_kernels.py"):
+        text = (root / fname).read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in text, f"Forbidden token {token!r} found in {fname}"
+
+
+def test_adaptive_fmm_loopty_kernels_registry_and_multitarget_isl() -> None:
+    """Verify kernel registry completeness, multi-target buildable, and ISL facts."""
+    from loopty.ir.kernel import Kernel as LooptyKernel
+
+    import volumential.fmm._adaptive_fmm_kernels as af_k
+
+    discovered = {
+        name: obj
+        for name, obj in vars(af_k).items()
+        if isinstance(obj, LooptyKernel)
+    }
+    registered_objs = set(af_k._ADAPTIVE_FMM_KERNELS.values())
+    assert set(discovered.values()) == registered_objs
+    assert len(af_k._ADAPTIVE_FMM_KERNELS) >= 33
+
+    # Check representative kernels spanning all 5 families across c, opencl, wasm
+    sample_kinds = (
+        "direct_p2p_3d",
+        "direct_p2p_2d_laplace",
+        "list1_p2p_2d_laplace_chg_pg2",
+        "list1_p2p_3d_laplace_chg_pg2",
+        "fmm3d_p2m_laplace_chg",
+        "fmm3d_apply_diff_add",
+        "fmm3d_m2m_level",
+        "fmm3d_l2l_level",
+        "fmm3d_wigner_rot",
+        "fmm3d_m2e_rad",
+        "fmm3d_m2e_az",
+        "fmm3d_e2e_cone",
+        "fmm3d_e2l_az",
+        "fmm3d_e2l_rad",
+        "fmm3d_diff_t_pack",
+        "fmm3d_l2p_laplace_pg1",
+        "bessel2d_m2m_l2l_level",
+        "bessel2d_m2l_level",
+    )
+    for kind in sample_kinds:
+        for tgt in ("c", "opencl", "wasm"):
+            sched = af_k.adaptive_fmm_schedule(kind, "<f8", target=tgt)
+            ok, msg = sched.buildable
+            assert ok, f"{kind} target={tgt} not buildable: {msg}"
+        sc = af_k.adaptive_fmm_schedule(kind, "<f8", target="c")
+        facts = sc.facts()
+        refuted = [
+            f for f in facts if getattr(f.status, "name", "") == "REFUTED"
+        ]
+        undecided = [
+            f
+            for f in facts
+            if f.kind != "assumption"
+            and getattr(f.status, "name", "") != "DECIDED"
+        ]
+        assert not refuted, f"{kind} has REFUTED facts: {refuted}"
+        assert not undecided, f"{kind} has UNDECIDED facts: {undecided}"
+
+
+def test_adaptive_fmm_aot_bundle_native_c_and_wasm(tmp_path) -> None:
+    """Verify dense AOT schedules + external C modules build for C and WASM."""
+    from loopty.backends.aot import AOTLibrary, build_library
+
+    import volumential.fmm._adaptive_fmm_kernels as af_k
+    from volumential._native.builder import verify_bundle_manifest
+    from volumential.fmm.adaptive_native_fmm import _get_adaptive_aot_lib
+
+    # Native-C AOT library (cached & SHA-256 verified)
+    if adaptive_native_c_available():
+        lib = _get_adaptive_aot_lib()
+        assert hasattr(lib, "adaptive_direct_3d_lap")
+        assert hasattr(lib, "adaptive_direct_2d_lap")
+        assert hasattr(lib, "adaptive_bessel2d_trans_q0")
+        assert hasattr(lib, "adaptive_tree_build_handle")
+        assert hasattr(lib, "af_bessel2d_direct_p2p")
+
+    # WebAssembly AOT target emission + manifest verification
+    from loopty.backends.wasm import detect_wasm_toolchain
+
+    wasm_tc = detect_wasm_toolchain()
+    wasm_flags = (
+        ("-Wl,--allow-undefined",)
+        if wasm_tc is not None and wasm_tc.kind in ("clang+wasm-ld", "zig")
+        else ()
+    )
+    wasm_dir = tmp_path / "adaptive_wasm"
+    art = build_library(
+        af_k.build_adaptive_fmm_aot_kernels("wasm"),
+        wasm_dir,
+        name="adaptive_native_fmm_wasm",
+        target="wasm",
+        build_shared=False,
+        external_modules=af_k.build_adaptive_fmm_external_modules("wasm"),
+        extra_flags=wasm_flags,
+    )
+    assert art.manifest_path.is_file()
+    verify_bundle_manifest(art.manifest_path)
+    assert AOTLibrary is not None
+
+
+def test_shared_fmm3d_helpers_contract() -> None:
+    """Verify the 4 shared 3D far-field NumPy dispatch helpers work cleanly."""
+    if not adaptive_native_c_available():
+        pytest.skip("Loopty Native-C unavailable")
+
+    from volumential.fmm.adaptive_native_fmm import (
+        _build_3d_cone_plans,
+        _build_m2l_3d_ops_cached,
+        _build_octant_m2m_matrix_cached,
+        _run_adaptive_fmm3d_l2l_level,
+        _run_adaptive_fmm3d_m2l_axis_pair,
+        _run_adaptive_fmm3d_m2m_level,
+        _run_adaptive_fmm3d_p2m,
+        _schmidt_diff_csr,
+        _schmidt_mode_parities,
+        _schmidt_recurrence_tables,
+    )
+
+    rng = np.random.default_rng(707)
+    src = _clustered_points(3, 220, seed=708)
+    q = rng.normal(size=(1, 220))
+    tree = build_adaptive_tree(src, max_leaf_size=16, max_level=8, backend="c")
+    q_soa = np.ascontiguousarray(q[:, tree.src_perm])
+    order = 8
+    n_sh = (order + 1) ** 2
+    mp = np.zeros((tree.n_boxes, 1, n_sh), dtype=np.float64)
+    loc = np.zeros((tree.n_boxes, 1, n_sh), dtype=np.float64)
+    a_nm, b_nm, sec_c, sub_c = _schmidt_recurrence_tables(order)
+    ox, cx_d, vx, oy, cy_d, vy, oz, cz_d, vz = _schmidt_diff_csr(order)
+    pars = _schmidt_mode_parities(order)
+    t_m2m = _build_octant_m2m_matrix_cached(order, 0.0)
+
+    _run_adaptive_fmm3d_p2m(
+        order,
+        1,
+        1,
+        0,
+        0.0,
+        tree.root_extent,
+        tree,
+        tree.src_soa[0],
+        tree.src_soa[1],
+        tree.src_soa[2],
+        q_soa,
+        None,
+        a_nm,
+        b_nm,
+        sec_c,
+        sub_c,
+        ox,
+        cx_d,
+        vx,
+        oy,
+        cy_d,
+        vy,
+        oz,
+        cz_d,
+        vz,
+        mp,
+    )
+    assert np.all(np.isfinite(mp))
+    assert float(np.linalg.norm(mp)) > 0.0
+
+    for lv in range(tree.max_depth - 1, 1, -1):
+        b0 = int(tree.level_box_starts[lv])
+        b1 = int(tree.level_box_starts[lv + 1])
+        _run_adaptive_fmm3d_m2m_level(order, 1, 1, b0, b1, tree, pars, t_m2m, mp)
+
+    cone_plans = _build_3d_cone_plans(tree)
+    ops = _build_m2l_3d_ops_cached(order, 0.0, 1.0e-6)
+    for cp in cone_plans:
+        inv_h = float(1 << cp.level) / tree.root_extent
+        for ax in range(3):
+            entry = cp.axes[ax]
+            if entry is None:
+                continue
+            act_s, act_t, ps, psi, pci, ns_a, nsi, nci = entry
+            rc = _run_adaptive_fmm3d_m2l_axis_pair(
+                ax,
+                order,
+                1,
+                inv_h,
+                ops,
+                act_s,
+                act_t,
+                ps,
+                psi,
+                pci,
+                ns_a,
+                nsi,
+                nci,
+                mp,
+                loc,
+            )
+            assert rc == 0
+
+    for lv in range(2, tree.max_depth):
+        b0 = int(tree.level_box_starts[lv])
+        b1 = int(tree.level_box_starts[lv + 1])
+        _run_adaptive_fmm3d_l2l_level(order, 1, 1, b0, b1, tree, pars, t_m2m, loc)
+
+    assert np.all(np.isfinite(loc))
+    assert float(np.linalg.norm(loc)) > 0.0

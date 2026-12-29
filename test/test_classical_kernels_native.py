@@ -713,3 +713,145 @@ def test_validation_layouts_and_private_cache_permissions() -> None:
         cdir = _classical_cache_dir()
         mode = stat.S_IMODE(cdir.stat().st_mode)
         assert mode == 0o700
+
+
+# ---------------------------------------------------------------------------
+# 6. Loopty Migration, Multi-Target ISL Verification, and AOT Bundle
+# ---------------------------------------------------------------------------
+
+
+def test_classical_zero_legacy_native_c_and_raw_loopy_tokens() -> None:
+    """Verify classical FMM modules have zero legacy C99 harness or raw loopy."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "volumential" / "fmm"
+    forbidden = (
+        "CachedNativeLibrary",
+        "compile_and_load_c99_library",
+        "find_c99_compiler",
+        "probe_c99_compiler",
+        "ctypes.CDLL",
+        "CDLL(",
+        "import subprocess",
+        "import loopy",
+        "from loopy",
+    )
+    for fname in ("classical_kernels_native.py", "_classical_kernels.py"):
+        text = (root / fname).read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in text, f"Forbidden token {token!r} found in {fname}"
+
+
+def test_classical_loopty_kernels_registry_and_multitarget_isl() -> None:
+    """Verify kernel registry completeness, multi-target buildable, and ISL facts."""
+    from loopty.ir.kernel import Kernel as LooptyKernel
+
+    import volumential.fmm._classical_kernels as ck
+
+    discovered = {
+        name: obj
+        for name, obj in vars(ck).items()
+        if isinstance(obj, LooptyKernel)
+    }
+    registered_objs = set(ck._CLASSICAL_KERNELS.values())
+    assert set(discovered.values()) == registered_objs
+    assert len(ck._CLASSICAL_KERNELS) == 39
+
+    # Check representative kernels spanning all families across c, opencl, wasm
+    sample_specs: list[tuple[str, dict[str, object]]] = [
+        ("direct_2d_laplace", {"has_chg": True, "has_dip": True}),
+        ("direct_3d_real", {"has_chg": True, "has_dip": True}),
+        ("direct_3d_helm", {"has_chg": True, "has_dip": True}),
+        ("direct_stokes3d", {}),
+        ("direct_maxwell3d", {}),
+        ("direct_stokes2d", {}),
+        ("direct_bh2d_scalar", {"has_chg": True, "has_dip": True}),
+        ("direct_bh2d_goursat", {}),
+        ("list1_2d_laplace", {"has_chg": True, "has_dip": True}),
+        ("list1_stokes2d", {}),
+        ("list1_bh2d_scalar", {}),
+        ("fmm3d_lap_l2p_dot", {}),
+        ("fmm3d_real_m2p_contract", {}),
+        ("fmm3d_real_p2l_accum", {}),
+        ("fmm3d_real_wrot_nd", {}),
+        ("fmm3d_real_m2e_nd", {}),
+        ("fmm3d_real_e2e_nd", {}),
+        ("fmm3d_real_e2l_nd", {}),
+        ("fmm3d_helm_m2m", {}),
+        ("fmm3d_helm_l2l", {}),
+        ("fmm3d_helm_wigner_rot", {}),
+        ("fmm3d_helm_e2e_shift", {}),
+        ("fmm3d_helm_e2l_rad", {}),
+        ("fmm3d_helm_p2m_accum", {}),
+        ("fmm3d_helm_l2p_accum", {}),
+        ("fmm2d_lap_p2m", {"has_chg": True, "has_dip": True}),
+        ("fmm2d_cauchy_p2m", {}),
+        ("fmm2d_lap_m2m", {}),
+        ("fmm2d_lap_m2l", {}),
+        ("fmm2d_lap_m2l_ragged", {}),
+        ("fmm2d_lap_l2l", {}),
+        ("fmm2d_lap_l2p", {}),
+        ("fmm2d_lap_l2p_indexed", {}),
+        ("fmm2d_bessel_matvec", {}),
+    ]
+    for kind, kw in sample_specs:
+        for tgt in ("c", "opencl", "wasm"):
+            sched = ck.classical_schedule(kind, "<f8", target=tgt, **kw)
+            ok, msg = sched.buildable
+            assert ok, f"{kind} target={tgt} not buildable: {msg}"
+        sc = ck.classical_schedule(kind, "<f8", target="c", **kw)
+        facts = sc.facts()
+        refuted = [
+            f for f in facts if getattr(f.status, "name", "") == "REFUTED"
+        ]
+        undecided = [
+            f
+            for f in facts
+            if f.kind != "assumption"
+            and getattr(f.status, "name", "") != "DECIDED"
+        ]
+        assert not refuted, f"{kind} has REFUTED facts: {refuted}"
+        assert not undecided, f"{kind} has UNDECIDED facts: {undecided}"
+
+
+def test_classical_aot_bundle_native_c_and_wasm(tmp_path) -> None:
+    """Verify dense AOT schedules + external C modules build for C and WASM."""
+    from loopty.backends.aot import AOTLibrary, build_library
+
+    import volumential.fmm._classical_kernels as ck
+    from volumential._native.builder import verify_bundle_manifest
+    from volumential.fmm.classical_kernels_native import _get_classical_aot_lib
+
+    if adaptive_native_c_available():
+        lib = _get_classical_aot_lib()
+        assert hasattr(lib, "classical_direct_3d_lap_all_pg3_f64")
+        assert hasattr(lib, "classical_direct_stokes3d_f64")
+        assert hasattr(lib, "classical_direct_maxwell3d_m0_f64")
+        assert hasattr(lib, "classical_direct_stokes2d_f64")
+        assert hasattr(lib, "classical_direct_bh2d_scalar_f64")
+        assert hasattr(lib, "classical_fmm3d_helm_m2m_f64")
+        assert hasattr(lib, "classical_ext_fmm3d_helm_p2m")
+        assert hasattr(lib, "classical_fmm2d_lap_m2m_f64")
+        assert hasattr(lib, "classical_ext_bessel2d_far_eval")
+
+    from loopty.backends.wasm import detect_wasm_toolchain
+
+    wasm_tc = detect_wasm_toolchain()
+    wasm_flags = (
+        ("-Wl,--allow-undefined",)
+        if wasm_tc is not None and wasm_tc.kind in ("clang+wasm-ld", "zig")
+        else ()
+    )
+    wasm_dir = tmp_path / "classical_wasm"
+    art = build_library(
+        ck.build_classical_aot_kernels("wasm", dtypes=(("f64", "<f8"),)),
+        wasm_dir,
+        name="classical_kernels_wasm",
+        target="wasm",
+        build_shared=False,
+        external_modules=ck.build_classical_external_modules("wasm"),
+        extra_flags=wasm_flags,
+    )
+    assert art.manifest_path.is_file()
+    verify_bundle_manifest(art.manifest_path)
+    assert AOTLibrary is not None

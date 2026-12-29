@@ -385,3 +385,59 @@ def test_select_pareto_volume_config() -> None:
         select_pareto_volume_config(0.0)
     with pytest.raises(ValueError, match="tol"):
         select_pareto_volume_config(1.5)
+
+
+def test_pareto_loopty_kernels_multi_target_and_fp32() -> None:
+    """Verify Pareto Loopty kernels target c/opencl/wasm and support FP32/FP64."""
+    from lanky.ledger import Status
+
+    from volumential.fmm._pareto_kernels import (
+        build_pareto_aot_kernels,
+        native_c_pareto_kernel,
+        pareto_schedule,
+    )
+
+    sample_kinds = (
+        "batched_matmul",
+        "sog_parity_rot_even",
+        "sog_accum_modes",
+        "dmk_axis0_contract_rot",
+        "dmk_p2pw_z",
+        "dmk_p2pw_axis",
+        "dmk_pw2p_axis",
+        "dmk_pw2p_z",
+    )
+    for kind in sample_kinds:
+        for dt_str in ("<f4", "<f8"):
+            for tgt in ("c", "opencl", "wasm"):
+                sched = pareto_schedule(kind, dt_str, target=tgt)
+                assert sched.buildable == (True, ""), (kind, dt_str, tgt)
+                if tgt == "c":
+                    for fact in sched.facts():
+                        assert fact.status is not Status.REFUTED, (kind, fact)
+
+    aot_c = build_pareto_aot_kernels("c")
+    aot_w = build_pareto_aot_kernels("wasm")
+    assert set(aot_c) == set(aot_w)
+    assert len(aot_c) >= 24
+
+    if pareto_native_c_available():
+        rng = np.random.default_rng(7)
+        a32 = rng.standard_normal((8, 12)).astype(np.float32)
+        b32 = rng.standard_normal((12, 10)).astype(np.float32)
+        c32 = np.empty((8, 10), dtype=np.float32)
+        k32 = native_c_pareto_kernel(
+            "batched_matmul", "<f4", accumulate=False, parallel=False
+        )
+        k32(a32, b32, c32)
+        np.testing.assert_allclose(c32, a32 @ b32, rtol=1e-5, atol=1e-5)
+
+
+def test_pareto_zero_legacy_c99_symbols() -> None:
+    """Verify fast_volume_pareto no longer carries inline C99 or CDLL state."""
+    from volumential.fmm import fast_volume_pareto as fvp
+
+    assert not hasattr(fvp, "_C99_PARETO_SOURCE")
+    assert not hasattr(fvp, "_PARETO_NATIVE_LIB")
+    assert not hasattr(fvp, "_get_pareto_clib")
+
