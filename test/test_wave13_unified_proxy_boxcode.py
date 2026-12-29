@@ -62,7 +62,7 @@ except ImportError:
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_KERNELS_PATH = _REPO_ROOT / "volumential" / "fmm" / "unified_boxcode" / "kernels.py"
+_KERNELS_DIR = _REPO_ROOT / "volumential" / "fmm" / "unified_boxcode" / "kernels"
 
 
 @lru_cache(maxsize=1)
@@ -238,9 +238,17 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
                 verdict = oracle.decide(fact.term)
                 assert verdict.ok, f"{knl.term.name} undecided: {fact}"
 
-    report = check_path(_KERNELS_PATH)
-    refuted = list(report.by_status(Status.REFUTED))
-    assert not refuted, f"lanky refuted facts: {refuted[:5]}"
+    kernel_files = sorted(_KERNELS_DIR.glob("*.py"))
+    assert kernel_files, f"No kernel modules found under {_KERNELS_DIR}"
+    total_facts = 0
+    for kernel_file in kernel_files:
+        report = check_path(kernel_file)
+        total_facts += len(list(report))
+        refuted = list(report.by_status(Status.REFUTED))
+        assert not refuted, (
+            f"lanky refuted facts in {kernel_file.name}: {refuted[:5]}"
+        )
+    assert total_facts > 0, f"Expected lanky facts across {_KERNELS_DIR}"
 
     # Static GPU performance budget gate (0 strided R/W, 0 barriers, 0 tail waste)
     gpu_schedules = [
