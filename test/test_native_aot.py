@@ -30,9 +30,9 @@ from volumential._native import (
     register_aot_kernel_group,
     verify_bundle_manifest,
 )
+from volumential._runtime.native_c_backend import find_c_compiler
 from volumential._runtime.native_compile import (
     compile_external_c_aot_library,
-    find_c99_compiler,
     load_verified_aot_library,
 )
 
@@ -47,7 +47,7 @@ def test_build_and_load_native_bundle_dual_mode_and_sha256_tamper(
     tmp_path: Path,
 ) -> None:
     """Build ``core`` native ``.so``, execute kernels, and catch tampering."""
-    if find_c99_compiler() is None:
+    if find_c_compiler() is None:
         pytest.skip("No C99 compiler available")
 
     out_dir = tmp_path / "native_core"
@@ -118,7 +118,7 @@ def test_external_c_aot_module_bridge_and_unverified_provenance(
     tmp_path: Path,
 ) -> None:
     """Bundle an external C99 helper via ``AOTExternalCModule`` with honest tags."""
-    if find_c99_compiler() is None:
+    if find_c_compiler() is None:
         pytest.skip("No C99 compiler available")
 
     c_src = (
@@ -195,7 +195,7 @@ def test_cli_build_and_verify(
     assert rc_v == 0
     assert "OK:" in capsys.readouterr().out
 
-    if find_c99_compiler() is not None:
+    if find_c_compiler() is not None:
         nat_dir = tmp_path / "cli_native"
         rc_n = cli_main(
             [
