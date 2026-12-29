@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import inspect
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -56,7 +57,7 @@ from volumential.tables.table import DuffyBuildConfig
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_EXP_M2L_PATH = _REPO_ROOT / "volumential" / "fmm" / "exp_m2l.py"
+_EXP_M2L_PATH = _REPO_ROOT / "volumential" / "fmm" / "exp_m2l" / "kernels.py"
 
 
 @lru_cache(maxsize=1)
@@ -71,9 +72,10 @@ def _release_all_exp_m2l_caches() -> None:
     _cl_ctx_queue.cache_clear()
     em._COMPILED_CACHE.clear()
     for obj in vars(em).values():
-        cache_clear = getattr(obj, "cache_clear", None)
-        if callable(cache_clear):
-            cache_clear()
+        if inspect.getattr_static(obj, "cache_clear", None) is not None:
+            cache_clear = getattr(obj, "cache_clear", None)
+            if callable(cache_clear):
+                cache_clear()
     gc.collect()
     with contextlib.suppress(OSError):
         ctypes.CDLL("libc.so.6").malloc_trim(0)
