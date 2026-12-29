@@ -69,18 +69,14 @@ _LAYER_MAP: dict[str, tuple[int, str]] = {
 # ``make_kernel`` (volumential/tables/table.py migrated to Loopty @kernel).
 _ALLOWED_RAW_LOOPY_FILES: frozenset[str] = frozenset()
 
-# Sanctioned Layer-0 native/AOT runtime homes permitted to invoke compilers or CDLL.
-_SANCTIONED_NATIVE_RUNTIME_FILES = frozenset(
-    {
-        "volumential/_runtime/__init__.py",
-        "volumential/_runtime/native_compile.py",
-        "volumential/_runtime/native_c_backend.py",
-    }
-)
+# Zero Layer-0 runtime files are exempted from the ad-hoc C99 / CDLL ratchet:
+# all native compilation goes through Loopty (`loopty.backends.native_c` /
+# `loopty.backends.aot`), and `volumential/_runtime/native_compile.py` retains
+# only private cache, ISA fingerprint, and verified AOT loader helpers.
+_SANCTIONED_NATIVE_RUNTIME_FILES: frozenset[str] = frozenset()
 
-# Locked ratchet allowlist of remaining legacy native-C99 files.
-# Removing files from this allowlist as they migrate to Loopty @kernel / _native
-# is encouraged; adding any new file is strictly forbidden.
+# Locked ratchet allowlist of remaining external FFI CDLL bridges.
+# Only Flatiron Fortran BoxDMK FFI remains; adding any new file is forbidden.
 _ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
     {
         "volumential/dmk/flatiron_bdmk.py",
@@ -431,28 +427,43 @@ def test_zero_raw_reduction_kernel_across_volumential() -> None:
 
 def test_legacy_native_c_allowlist_ratchet() -> None:
     """Lock legacy raw-C99/CDLL harnesses so no new ad-hoc compiler glue is added."""
+    import volumential._runtime as rt_mod
+    from volumential._runtime import native_compile as nc_mod
+
     py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
     assert py_files
     assert (_VOLUMENTIAL_ROOT / "AGENTS.md").is_file()
 
-    forbidden_symbols = frozenset(
+    retired_c99_harness_symbols = frozenset(
         {
-            "CDLL",
             "CachedNativeLibrary",
+            "DEFAULT_OPENMP_FAST_FLAGS",
+            "DEFAULT_OPENMP_UNROLL_FLAGS",
+            "NativeLibraryInfo",
             "compile_and_load_c99_library",
+            "compiler_version_banner",
             "find_c99_compiler",
             "probe_c99_compiler",
         }
     )
+    for sym in sorted(retired_c99_harness_symbols):
+        assert not hasattr(nc_mod, sym), (
+            f"Retired ad-hoc C99 harness symbol {sym!r} must not exist on "
+            "volumential._runtime.native_compile"
+        )
+        assert not hasattr(rt_mod, sym), (
+            f"Retired ad-hoc C99 harness symbol {sym!r} must not be exported "
+            "from volumential._runtime"
+        )
+
+    forbidden_symbols = retired_c99_harness_symbols | {"CDLL"}
     compiler_tokens = ("gcc", "clang", "-shared", "-std=c99")
     found_legacy: set[str] = set()
     violations: list[str] = []
 
     for path in py_files:
         rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
-        if rel in _SANCTIONED_NATIVE_RUNTIME_FILES or rel.startswith(
-            "volumential/_native/"
-        ):
+        if rel in _SANCTIONED_NATIVE_RUNTIME_FILES:
             continue
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=rel)
@@ -481,8 +492,7 @@ def test_legacy_native_c_allowlist_ratchet() -> None:
                 violations.append(f"{rel}: {', '.join(hits[:4])}")
 
     assert not violations, (
-        "Disallowed ad-hoc raw C99 / ctypes.CDLL harness outside "
-        "volumential/_native/ and volumential/_runtime/native_compile.py:\n"
+        "Disallowed ad-hoc raw C99 / ctypes.CDLL harness under volumential/:\n"
         + "\n".join(violations)
     )
     stale = _ALLOWED_LEGACY_NATIVE_C_FILES - found_legacy

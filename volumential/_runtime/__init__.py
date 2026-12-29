@@ -149,23 +149,11 @@ _NATIVE_C_EXPORTS = (
 )
 
 _NATIVE_COMPILE_EXPORTS = (
-    "DEFAULT_CC_ENV_VARS",
-    "DEFAULT_OPENMP_FAST_FLAGS",
-    "DEFAULT_OPENMP_UNROLL_FLAGS",
-    "CachedNativeLibrary",
-    "NativeLibraryInfo",
-    "as_f64_ptr",
-    "as_i32_ptr",
-    "as_i64_ptr",
-    "as_u8_ptr",
-    "compile_and_load_c99_library",
-    "compiler_version_banner",
+    "compile_external_c_aot_library",
     "cpu_isa_fingerprint",
-    "find_c99_compiler",
     "is_trusted_cache_dir",
-    "is_trusted_shared_lib",
+    "load_verified_aot_library",
     "private_native_cache_dir",
-    "probe_c99_compiler",
 )
 
 _DEVICE_TRAVERSAL_EXPORTS = (

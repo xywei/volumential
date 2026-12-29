@@ -2,9 +2,9 @@
 """Unit tests for shared Layer-0 native compiler runtime, Layer-1 tree, and kernels.
 
 Covers:
-- :mod:`volumential._runtime.native_compile` (compiler probing, ISA fingerprint,
-  ``0o700`` private cache security checks, symlink rejection, SHA-256 atomic
-  compilation, :class:`CachedNativeLibrary`, and ``ctypes`` pointer helpers),
+- :mod:`volumential._runtime.native_compile` (neutral ISA fingerprint,
+  ``0o700`` private cache security checks, symlink rejection, and retirement
+  of dead ad-hoc C99 compiler/CDLL harness symbols),
 - :mod:`volumential.tree` (point normalization, bounding cube, 2D/3D Morton
   codecs, multi-level box adjacency, canonical List-2 offsets & 6-cone tables,
   dimension-generic adaptive tree + Lists 1--4 partition completeness, pair-dict
@@ -18,7 +18,6 @@ Covers:
 
 from __future__ import annotations
 
-import ctypes
 import math
 import os
 from pathlib import Path
@@ -27,19 +26,11 @@ import numpy as np
 import pytest
 from scipy.special import spherical_in, spherical_jn, spherical_kn, spherical_yn
 
+import volumential._runtime.native_compile as native_compile_mod
 from volumential._runtime.native_compile import (
-    CachedNativeLibrary,
-    as_f64_ptr,
-    as_i32_ptr,
-    as_i64_ptr,
-    as_u8_ptr,
-    compile_and_load_c99_library,
     cpu_isa_fingerprint,
-    find_c99_compiler,
     is_trusted_cache_dir,
-    is_trusted_shared_lib,
     private_native_cache_dir,
-    probe_c99_compiler,
 )
 from volumential.kernels.greens import (
     direct_scalar_eval_numpy,
@@ -94,26 +85,32 @@ from volumential.tree import (
 # ---------------------------------------------------------------------------
 
 
-def test_native_compile_pointer_helpers_and_fingerprint() -> None:
-    """Verify ctypes pointer helpers and neutral ISA fingerprinting."""
-    assert as_f64_ptr(None) is None
-    assert as_i32_ptr(None) is None
-    assert as_i64_ptr(None) is None
-    assert as_u8_ptr(None) is None
-
-    a64 = np.array([1.0, 2.0], dtype=np.float64)
-    a32 = np.array([1, 2], dtype=np.int32)
-    ai64 = np.array([1, 2], dtype=np.int64)
-    au8 = np.array([0, 1], dtype=np.uint8)
-    assert ctypes.cast(as_f64_ptr(a64), ctypes.c_void_p).value == a64.ctypes.data
-    assert ctypes.cast(as_i32_ptr(a32), ctypes.c_void_p).value == a32.ctypes.data
-    assert ctypes.cast(as_i64_ptr(ai64), ctypes.c_void_p).value == ai64.ctypes.data
-    assert ctypes.cast(as_u8_ptr(au8), ctypes.c_void_p).value == au8.ctypes.data
-
+def test_native_compile_isa_fingerprint_and_retired_c99_harness() -> None:
+    """Verify neutral ISA fingerprinting and retirement of ad-hoc C99 helpers."""
     fp = cpu_isa_fingerprint()
     fp_all = cpu_isa_fingerprint(include_all_flags=True)
     assert "ptr" in fp and "|" in fp
     assert len(fp_all) >= len(fp)
+
+    for retired in (
+        "CachedNativeLibrary",
+        "NativeLibraryInfo",
+        "DEFAULT_CC_ENV_VARS",
+        "DEFAULT_OPENMP_FAST_FLAGS",
+        "DEFAULT_OPENMP_UNROLL_FLAGS",
+        "as_f64_ptr",
+        "as_i32_ptr",
+        "as_i64_ptr",
+        "as_u8_ptr",
+        "compile_and_load_c99_library",
+        "compiler_version_banner",
+        "find_c99_compiler",
+        "is_trusted_shared_lib",
+        "probe_c99_compiler",
+    ):
+        assert not hasattr(native_compile_mod, retired), (
+            f"Retired C99 harness symbol {retired!r} unexpectedly present"
+        )
 
 
 def test_private_cache_dir_trust_and_symlink_rejection(
@@ -136,54 +133,6 @@ def test_private_cache_dir_trust_and_symlink_rejection(
     sym_dir.symlink_to(real_dir)
     with pytest.raises(PermissionError, match="symlinked"):
         private_native_cache_dir("sym_ns")
-
-
-def test_compile_and_load_cached_c99_library(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Compile a tiny C99 library via CachedNativeLibrary and verify caching."""
-    if find_c99_compiler() is None:
-        pytest.skip("No C99 compiler available")
-    ok, cc_path, _, _ = probe_c99_compiler()
-    assert ok and cc_path is not None
-
-    monkeypatch.setenv("VOLUMENTIAL_NATIVE_C_CACHE_DIR", str(tmp_path))
-    c_src = (
-        "#include <stdint.h>\n"
-        "double add_scaled_f64(double a, double b, double scale) {\n"
-        "    return (a + b) * scale;\n"
-        "}\n"
-    )
-
-    def _bind(lib: ctypes.CDLL) -> None:
-        lib.add_scaled_f64.argtypes = [
-            ctypes.c_double,
-            ctypes.c_double,
-            ctypes.c_double,
-        ]
-        lib.add_scaled_f64.restype = ctypes.c_double
-
-    res = compile_and_load_c99_library(
-        c_src,
-        lib_prefix="libtest_add",
-        cache_namespace="unit_test_add",
-        bind_signatures=_bind,
-        raise_on_error=True,
-    )
-    assert res is not None
-    lib, info = res
-    assert is_trusted_shared_lib(info.so_path)
-    assert lib.add_scaled_f64(2.5, 3.5, 4.0) == pytest.approx(24.0)
-
-    holder = CachedNativeLibrary(
-        source=c_src,
-        lib_prefix="libtest_add",
-        cache_namespace="unit_test_add",
-        bind_signatures=_bind,
-    )
-    assert holder.is_available()
-    assert holder.info["available"] is True
-    assert holder.require().add_scaled_f64(1.0, 2.0, 3.0) == pytest.approx(9.0)
 
 
 # ---------------------------------------------------------------------------
