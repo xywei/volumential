@@ -107,7 +107,7 @@ line-ending = "lf"
 "*.ipynb" = ["E402"]
 "doc/source/conf.py" = ["E501"]
 "test/_duffy_test_utils.py" = ["E501", "I001"]
-"test/conftest.py" = ["E501", "SIM117"]
+"test/conftest.py" = ["SIM117"]
 "test/test_box_dmk.py" = ["E501", "I001"]
 "test/test_component_validation_matrix.py" = ["E501", "I001"]
 "test/test_component_volume_accuracy.py" = ["E501", "I001", "PLW0108", "RUF007"]
@@ -157,26 +157,15 @@ line-ending = "lf"
 "test/test_windowed_rke.py" = [
     "E501", "E731", "I001", "N801", "N806", "RUF012", "RUF059",
 ]
-"test/test_wrangler_compat.py" = ["E501", "F401", "I001"]
-# OPT_ENABLED/CACHING_ENABLED are module-level switches in the public
-# API, so their setters have to rebind globals.
-"volumential/__init__.py" = ["PLW0603"]
-"volumential/_runtime/__init__.py" = ["F401"]
-"volumential/_runtime/device.py" = ["E501", "I001"]
-"volumential/_runtime/tensor_ops.py" = ["E501", "I001"]
-"volumential/dmk/__init__.py" = ["I001", "RUF022"]
+"test/test_wrangler_compat.py" = ["E501", "I001"]
+"volumential/_runtime/device.py" = ["E501"]
 "volumential/dmk/box_dmk.py" = ["E501", "RUF007", "RUF046"]
 "volumential/dmk/kernels.py" = ["E501"]
-"volumential/dmk/ops.py" = ["B023", "E501", "I001"]
-"volumential/dmk/pydmk_backend.py" = ["B009", "B010", "E501", "I001", "RUF022"]
-"volumential/dmk/solver.py" = ["E501", "F841", "RUF046"]
-"volumential/dmk/volume_list1.py" = ["E501", "I001", "PLR5501", "RUF046"]
+"volumential/dmk/pydmk_backend.py" = ["E501"]
+"volumential/dmk/volume_list1.py" = ["E501", "RUF046"]
 "volumential/extensions/function_extension.py" = ["E501", "I001"]
 "volumential/extensions/mixed_laplace.py" = ["E501", "I001"]
-"volumential/fmm/_base.py" = ["E501", "I001", "SIM103"]
-"volumential/fmm/driver.py" = [
-    "E501", "I001", "PLW0603", "RUF100", "SIM102", "UP040",
-]
+"volumential/fmm/_base.py" = ["E501", "I001"]
 "volumential/fmm/flatiron.py" = ["E501", "I001"]
 "volumential/fmm/fmmlib.py" = ["E501", "I001"]
 "volumential/fmm/list4.py" = ["E501", "I001"]
@@ -201,18 +190,12 @@ line-ending = "lf"
     "E501", "N803", "N806", "RUF046",
 ]
 "volumential/fmm/pde_conforming/kernels.py" = ["E501", "I001", "N803"]
-"volumential/fmm/sumpy.py" = ["B026", "C408", "E501", "I001"]
-"volumential/kernels/__init__.py" = ["F401"]
 "volumential/kernels/free_space.py" = ["E501", "I001"]
 "volumential/kernels/gaussian.py" = ["E501"]
 "volumential/kernels/symmetry.py" = ["E501", "I001"]
-"volumential/mesh/__init__.py" = ["F401"]
-"volumential/mesh/interpolation.py" = ["E501", "I001", "RUF046"]
 "volumential/mesh/lagrange.py" = ["E501"]
 "volumential/mesh/meshgen.py" = ["E501", "I001", "RUF100"]
 "volumential/mesh/tree.py" = ["E501", "I001"]
-"volumential/tables/__init__.py" = ["E501"]
-"volumential/tables/cache.py" = ["B010", "E501", "F401", "I001", "SIM105"]
 "volumential/tables/duffy.py" = ["E501", "I001"]
 # F821: ruff does not see that a kernel's bare annotation ``x: Arr[...]``
 # declares a work array.
@@ -225,8 +208,6 @@ line-ending = "lf"
 "volumential/tables/list1/_kernels.py" = ["E501", "N803"]
 "volumential/tables/list1/_orbits.py" = ["E501", "N806", "N815"]
 "volumential/tables/mixed.py" = ["E501", "I001"]
-"volumential/tables/orbits.py" = ["E501"]
-"volumential/tables/windowed_rke.py" = ["E501", "I001", "N806", "RUF002"]
 
 # }}}
 
