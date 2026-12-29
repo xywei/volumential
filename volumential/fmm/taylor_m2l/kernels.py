@@ -19,7 +19,7 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import (
@@ -40,15 +40,16 @@ from loopty import (
 )
 from loopty.math import bit_and, exp2, rshift, where
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import collect_events, inner_opencl_context
 from volumential._runtime.schedule import (
     parallel_2d,
     select_2d_schedule,
     specialize_schedule,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
 
 
 # Symbolic dimensions and polymorphic floating dtypes
@@ -1884,6 +1885,18 @@ _NON_INDEX_INT_ARGS: frozenset[str] = frozenset(
 )
 
 
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL kernel launches."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
+
+
 def launch_2d(
     sched_fn: Callable[..., Schedule],
     queue: cl.CommandQueue,
@@ -1897,6 +1910,7 @@ def launch_2d(
 ) -> cl.Event:
     """Select, specialize, cache-compile, and launch a 2D Loopty kernel on
     *queue*."""
+    cla = _require_pyopencl_array()
     dev_arrays: list[Any] = []
     static_idx_names: list[str] = []
     for k, v in args.items():
@@ -1947,6 +1961,7 @@ def launch_1d(
     *queue*."""
     from volumential._runtime.schedule import select_1d_schedule
 
+    cla = _require_pyopencl_array()
     dev_arrays: list[Any] = []
     static_idx_names: list[str] = []
     for k, v in args.items():

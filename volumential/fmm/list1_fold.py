@@ -715,6 +715,14 @@ class List1FoldPlan:
         :arg src: device array ``(n_sbox, n_rhs, n_src)``.
         :arg out: device array ``(n_tbox, n_rhs, n_tgt)``, overwritten.
         """
+        try:
+            import pyopencl as _cl  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "Install volumential[gpu] for OpenCL support "
+                "(optional dependency 'pyopencl' is not installed)."
+            ) from exc
+
         from volumential._runtime.device import resolve_transform_kind
         from volumential.fmm._list1_fold_exec import OpenCLRunner
 

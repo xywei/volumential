@@ -49,7 +49,6 @@ from volumential._runtime.native_c_backend import (
     tensor_contract_nd_native_c,
     zero_array_native_c,
 )
-from volumential.fmm._base import warn_missing_near_field
 from volumential.fmm.taylor_m2l._native_c import (
     _mirror_hierarchy_plan,
     _mirror_level_m2l_plan,
@@ -5227,6 +5226,8 @@ def _run_chunk_solve_batch_native_c(
                 )
                 pot_tree[:, k_i] += _unwrap_single_pot(engine.queue, res_k, dt)
         else:
+            from volumential.fmm._base import warn_missing_near_field
+
             warn_missing_near_field(type(engine).__name__)
         _rec("eval_direct", time.perf_counter() - t0)
 

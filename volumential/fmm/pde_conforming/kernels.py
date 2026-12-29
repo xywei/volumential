@@ -12,11 +12,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array as cla
 from loopty import (
     Arr,
     Const,
@@ -55,10 +53,15 @@ from volumential._runtime.schedule import (
     specialize_schedule,
 )
 from volumential._runtime.tensor_ops import scatter_boxes
-from volumential.fmm.pde_conforming.basis import (
-    _OctantButterflyMeta,
-    _ParitySparseMatrixDev,
-)
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+    from volumential.fmm.pde_conforming.basis import (
+        _OctantButterflyMeta,
+        _ParitySparseMatrixDev,
+    )
 
 
 T_val = DType("T_val", default=Real, kind="inexact")
@@ -2053,7 +2056,21 @@ def _dev_max_wg_l0(queue: cl.CommandQueue) -> int:
     return min(max_wg, int(wi_sizes[0])) if wi_sizes else max_wg
 
 
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL paths."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
+
+
 def _is_wg_error(exc: cl.LogicError) -> bool:
+    cl, _ = _require_pyopencl()
     return exc.code in (
         cl.status_code.INVALID_WORK_GROUP_SIZE,
         cl.status_code.INVALID_WORK_ITEM_SIZE,
@@ -2066,6 +2083,7 @@ def _noop_marker(
     wait_for: Sequence[cl.Event] | None,
     *arrays: Any,
 ) -> cl.Event:
+    cl, _ = _require_pyopencl()
     deps = collect_events(wait_for, *arrays, target_dev)
     evt = cl.enqueue_marker(queue, wait_for=deps or None)
     target_dev.add_event(evt)
@@ -2115,6 +2133,7 @@ def _choose_gpu_gemm_list1_params(
     allow_small_gpu: bool = False,
 ) -> tuple[int, int, int, int, int] | None:
     """Return ``(reg_m, wg_m, reg_n, wg_n, bk)`` for 2D ``__local`` case-GEMM, or ``None``."""
+    cl, _ = _require_pyopencl()
     dev = queue.device
     is_gpu = bool(int(getattr(dev, "type", 0)) & int(cl.device_type.GPU))
     max_wg = int(getattr(dev, "max_work_group_size", 64))
@@ -2207,6 +2226,7 @@ def build_pde_list1_stream_plan(
     tile_b: int = 1,
 ) -> PDEList1StreamPlan:
     """Group List 1 CSR pairs by ``case_id`` into conflict-free ``Distinct`` rounds."""
+    _, cla = _require_pyopencl()
     tb = int(tile_b)
     if tb < 1:
         raise ValueError(f"tile_b must be >= 1, got {tile_b!r}")
@@ -2405,6 +2425,7 @@ def build_pde_list1_gpu_plan(
     pair_scale_host: np.ndarray,
 ) -> PDEList1GPUPlan:
     """Pack CSR List 1 pairs into vectorized degree buckets on *queue*."""
+    _, cla = _require_pyopencl()
     starts = np.asarray(csr_starts_host, dtype=np.int64)
     counts = np.diff(starts)
     has_empty = bool(np.any(counts == 0))
@@ -2441,6 +2462,7 @@ def build_pde_list1_cpu_plan(
     tile_b: int = 4,
 ) -> PDEList1CPUPlan | None:
     """Pack CSR List 1 pairs into shared-stencil ``tile_b``-box buckets."""
+    _, cla = _require_pyopencl()
     tb = int(tile_b)
     if tb < 2:
         raise ValueError(f"tile_b must be >= 2, got {tile_b!r}")
@@ -2533,6 +2555,7 @@ def _build_gpu_plan_from_dev(
     n_pairs: int,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> PDEList1GPUPlan:
+    cl, _ = _require_pyopencl()
     deps = collect_events(wait_for, csr_starts_dev, sbox_vals, cid_vals, scale_vals)
     if deps:
         cl.wait_for_events(deps)
@@ -2588,6 +2611,7 @@ def run_verify_canonical_weights(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> tuple[float, float]:
     """Return ``(diff_max, ref_max)`` verifying ``src_w == src_f * w`` with O(1) temp memory."""
+    _, cla = _require_pyopencl()
     n_act, n_q_val = int(box_gidx_dev.shape[0]), int(box_gidx_dev.shape[1])
     if n_act == 0 or n_q_val == 0:
         return 0.0, 0.0
@@ -2818,6 +2842,7 @@ def _zero_device_buffer(
     *,
     transform: str = "auto",
 ) -> cl.Event:
+    cl, _ = _require_pyopencl()
     deps = collect_events(wait_for, arr) or None
     if arr.flags.c_contiguous:
         evt = cl.enqueue_fill_buffer(
@@ -3039,6 +3064,7 @@ def run_svd_list1_steps(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Accumulate low-rank SVD List 1 *steps* into ``u_H_dev`` (resident or streamed)."""
+    cl, cla = _require_pyopencl()
     active_steps = tuple(s for s in steps if int(svd_factors.ranks.get(s.case_id, 0)) > 0)
     if not active_steps or u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev)
@@ -3180,6 +3206,7 @@ def _run_case_grouped_list1(
     extra_noop_arrays: tuple[Any, ...] = (),
 ) -> cl.Event:
     """Shared parameterized case-grouped List 1 dispatch engine (streamed, resident, hybrid, fp16)."""
+    cl, _ = _require_pyopencl()
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev, *extra_noop_arrays)
 
@@ -3361,6 +3388,7 @@ def run_streamed_list1(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Execute double-buffered host-streamed compressed List 1 via ``loopty.stream_batches``."""
+    cl, _ = _require_pyopencl()
     use_pinned = bool(queue.device.type & cl.device_type.GPU)
 
     def _dispatch(sched: Any, steps: Sequence[PDEList1StreamStep], step_kw: list[dict[str, Any]], fixed_kw: dict[str, Any], evt: cl.Event, host_h_start: int | None) -> cl.Event:
@@ -3465,6 +3493,7 @@ def run_fp16_case_list1(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Execute List 1 from per-column rescaled IEEE-754 binary16 ``uint16`` case tables."""
+    _, cla = _require_pyopencl()
     n_src_val, n_tgt_val = int(src_l2_dev.shape[1]), int(u_H_dev.shape[1])
 
     def _dispatch(sched: Any, steps: Sequence[PDEList1StreamStep], step_kw: list[dict[str, Any]], fixed_kw: dict[str, Any], evt: cl.Event, _h: int | None) -> cl.Event:
@@ -3546,6 +3575,7 @@ def _run_cpu_plan_remainder(
 ) -> cl.Event | None:
     if cpu_plan.rem_tbox_idx_dev is None:
         return None
+    _, cla = _require_pyopencl()
     assert cpu_plan.rem_csr_starts_dev is not None and cpu_plan.rem_pair_sbox_dev is not None
     assert cpu_plan.rem_pair_case_idx_dev is not None and cpu_plan.rem_pair_scale_dev is not None
     n_rem = int(cpu_plan.rem_tbox_idx_dev.size)
@@ -3588,6 +3618,7 @@ def run_compressed_list1_csr(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Launch compressed List 1 (and optional displacement add) on *queue*."""
+    cl, _ = _require_pyopencl()
     if u_H_dev.size == 0:
         return _noop_marker(
             queue, u_H_dev, wait_for, src_l2_dev, T_cases_T_dev,
@@ -3765,6 +3796,7 @@ def build_pde_list1_orbit_plan(
     reuses :func:`build_pde_list1_stream_plan` ordered by
     ``(tgt_transform_id, orbit_id, case_id)``.
     """
+    _, cla = _require_pyopencl()
     case_oid = orbit_tables.case_orbit_id
     case_bc = orbit_tables.case_b_code_u8
     case_tf = orbit_tables.case_tgt_transform_id
@@ -3935,6 +3967,7 @@ def run_orbit_resident_list1(
     With ``fold=True`` mirrored neighbours share their products on either backend
     (:mod:`volumential.fmm.list1_fold`).
     """
+    cl, cla = _require_pyopencl()
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
 
@@ -5586,6 +5619,7 @@ def run_orbit_resident_list1_batch(
     (:mod:`volumential.fmm.list1_fold`), one right-hand side after the other, in
     compiled C if ``backend="loopty-c"`` and else on *queue*.
     """
+    _, cla = _require_pyopencl()
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
 
@@ -6024,6 +6058,7 @@ def run_case_list1_batch(
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
     """Execute batched multi-RHS dense case-grouped List 1 sharing ``T_case`` across ``K`` RHSs."""
+    _, cla = _require_pyopencl()
     if u_H_dev.size == 0:
         return _noop_marker(queue, u_H_dev, wait_for, src_l2_dev, box_disp_mass_dev)
     val_dt = np.dtype(u_H_dev.dtype)

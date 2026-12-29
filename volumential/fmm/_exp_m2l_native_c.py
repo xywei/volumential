@@ -3450,6 +3450,18 @@ _GPU_CYCLIC_CL_CACHE: WeakKeyDictionary[Any, dict[tuple[Any, ...], Any]] = (
 )
 
 
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL GPU cyclic RSR execution."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
+
+
 def _get_gpu_cyclic_device_state(
     queue: Any, hplan_dev: Any, dt: np.dtype[Any]
 ) -> dict[str, Any]:
@@ -3457,7 +3469,7 @@ def _get_gpu_cyclic_device_state(
     cached = getattr(hplan_dev, "_rsr_gpu_cl_state", None)
     if cached is not None and cached["ctx"] is queue.context and cached["dt"] == dt:
         return cached
-    import pyopencl.array as cla
+    cla = _require_pyopencl_array()
 
     ops = hplan_dev.rsr_ops
     state = {
@@ -3561,7 +3573,7 @@ def run_exp_rsr_cyclic_m2m_opencl(
     Returns the completion ``cl.Event``, or ``None`` if *order* exceeds the
     ``< 48 KiB`` shared-memory bucket or device work-group/local-memory limits.
     """
-    import pyopencl.array as cla
+    cla = _require_pyopencl_array()
 
     from volumential._runtime.device import collect_events
 
@@ -3667,7 +3679,7 @@ def run_exp_rsr_cyclic_l2l_opencl(
     Returns the completion ``cl.Event``, or ``None`` if *order* exceeds the
     ``< 48 KiB`` shared-memory bucket capacity.
     """
-    import pyopencl.array as cla
+    cla = _require_pyopencl_array()
 
     from volumential._runtime.device import collect_events
 
