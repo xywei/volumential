@@ -1,13 +1,27 @@
 # SPDX-License-Identifier: MIT
 """Mixed-precision Flexible GMRES (FGMRES) and Iterative Refinement solvers.
 
-Exports:
+Accelerates second-kind volume integral equations (Lippmann-Schwinger,
+screened Poisson, variable-coefficient Helmholtz) to full 12-14 digit ``FP64``
+accuracy in typically 2-5 outer ``FP64`` operator applies by preconditioning
+with fast ``fp32`` or ``fp16_mixed`` inner DMK / PDE-conforming FMM solvers.
 
-- :class:`~volumential.solvers.mixed_precision.MixedPrecisionSolveResult`
-- :func:`~volumential.solvers.mixed_precision.fgmres`
-- :func:`~volumential.solvers.mixed_precision.mixed_precision_iterative_refinement`
-- :func:`~volumential.solvers.mixed_precision.mixed_precision_fgmres`
+Choosing an entry point
+-----------------------
 - :func:`~volumential.solvers.mixed_precision.solve_volume_ie_mixed_precision`
+  — high-level driver building paired ``FP64`` and narrow-precision operators
+  on one tree geometry.
+- :func:`~volumential.solvers.mixed_precision.mixed_precision_fgmres` —
+  recommended default for general operator pairs ``(A_fp64, A_low)`` or
+  multi-tier cascades ``{"fp16_mixed": A16, "fp32": A32}``.
+- :func:`~volumential.solvers.mixed_precision.mixed_precision_iterative_refinement`
+  — safeguarded ``FP64`` outer defect correction with automatic precision
+  escalation for well-conditioned systems.
+- :func:`~volumential.solvers.mixed_precision.fgmres` — standalone
+  right-preconditioned FGMRES with DGKS reorthogonalization (host NumPy or
+  device-resident OpenCL arrays).
+- :class:`~volumential.solvers.mixed_precision.MixedPrecisionSolveResult` —
+  structured convergence, escalation, and timing telemetry.
 """
 
 from __future__ import annotations

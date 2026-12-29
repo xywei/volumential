@@ -160,6 +160,8 @@ release and versioning.
 
 - Never run Volumential before: {doc}`getting-started/installation`, then
   {doc}`getting-started/first-volume-potential`.
+- Picking a solver, precision mode, threading setup, or install extra:
+  {doc}`user-guide/choosing-a-solver`.
 - Looking for a program close to your problem: {doc}`examples/gallery`, then
   {doc}`examples/index` for run/cost/cache details.
 - Want to understand the machinery: {doc}`user-guide/volume-fmm-workflow`,

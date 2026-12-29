@@ -1,31 +1,70 @@
 # SPDX-License-Identifier: MIT
-"""Layer-4A volume FMM driver, expansion wranglers, and PDE-conforming acceleration.
+"""Layer-4A volume FMM, surface BIE, cut-cell, and RCIP solver engines.
 
-Provides the unified two-pass volume FMM driver
-(:func:`~volumential.fmm.driver.drive_volume_fmm`), the zero-``boxtree.traversal``
-native FMM driver (:mod:`volumential.fmm.native_driver`,
-:func:`~volumential.fmm.native_driver.drive_native_fmm`,
-:class:`~volumential.fmm.native_driver.NativeFMMPlan`, and
-:class:`~volumential.fmm.native_driver.NativeTraversalAdapter`),
-the wrangler protocol (:class:`~volumential.fmm.driver.WranglerProtocol` and
-:class:`~volumential.fmm.driver.ExpansionWranglerInterface`), List 4 upsampling
-and geometry groups (:mod:`volumential.fmm.list4`), and concrete FMM backends:
+Start with :func:`~volumential.fmm.engine_selection.select_far_field_engine`
+for deterministic far-field routing, or pick a solver family directly:
 
-* :mod:`volumential.fmm.sumpy` — :mod:`sumpy`-based ``fpnd`` wrangler
-  (:class:`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler`, aliased as
-  ``FPNDExpansionWrangler``).
-* :mod:`volumential.fmm.fmmlib` — :mod:`pyfmmlib`-based ``fpnd`` wrangler
-  (:class:`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler`).
-* :mod:`volumential.fmm.flatiron` — Flatiron ``fmm2dpy`` / ``fmm3dpy``
-  volume-FMM bridge (:class:`~volumential.fmm.flatiron.FlatironFMMVolumeSolver`).
-* :mod:`volumential.fmm.pde_conforming` — PDE-conforming and modal-compressed
-  leaf-stage acceleration
-  (:class:`~volumential.fmm.pde_conforming.config.PDEConformingConfig`,
-  :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
-  :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`).
-* :mod:`volumential.fmm.point_potential`: 3D Laplace volume potential at arbitrary
-  points by direct sums
+Volume potential engines
+------------------------
+* :mod:`volumential.fmm.exp_m2l` — 3D spherical-harmonic 6-cone diagonal
+  exponential M2L (fastest production 3D Laplace and weakly/moderately
+  screened Yukawa on CPU and GPU).
+* :mod:`volumential.fmm.taylor_m2l` — 1D/2D/3D symbolic PDE-compressed
+  Cartesian Taylor :math:`2d`-cone M2L (``monomial_exp``, universal ``svd``,
+  and unit-conditioned ``basis="legendre"`` for ``tol <= 1e-10``,
+  mid-frequency Helmholtz, and non-classical PDEs).
+* :mod:`volumential.fmm.pde_conforming` — leaf-stage particular-solution
+  splitting, muted-bubble stripping (:math:`O(q^6) \\to O(q^4)` in 3D),
+  :math:`2^d`-way parity blocking, and fused L2P paired with ``ExpM2L``,
+  ``TaylorM2L``, ``sumpy``, or ``pyfmmlib``.
+* :mod:`volumential.fmm.unified_boxcode` — unified 1D/2D/3D Loopty engine for
+  point clouds, boundary layer potentials, and volume potentials via leaf-scale
+  mollifiers and proxy-volume List 1.
+* :mod:`volumential.fmm.wideband_helmholtz_2d` and
+  :mod:`volumential.fmm.wideband_helmholtz_3d` — wideband / high-frequency
+  (:math:`kH \\ge 4`) CPU Helmholtz FMMs.
+* :mod:`volumential.fmm.native_driver` and :mod:`volumential.fmm.driver` —
+  zero-``boxtree.traversal`` native FMM driver
+  (:func:`~volumential.fmm.native_driver.drive_native_fmm`,
+  :class:`~volumential.fmm.native_driver.NativeFMMPlan`), unified two-pass
+  driver (:func:`~volumential.fmm.driver.drive_volume_fmm`),
+  :class:`~volumential.fmm.driver.WranglerProtocol`, and List 4 upsampling
+  (:mod:`volumential.fmm.list4`).
+* :mod:`volumential.fmm.ooc_far_field` — hierarchical out-of-core far-field
+  streaming for VRAM-constrained GPU runs.
+* :mod:`volumential.fmm.point_potential` — direct 3D Laplace volume potential
+  at arbitrary target points
   (:func:`~volumential.fmm.point_potential.potential_at_points`).
+
+Surface BIE, cut-cell, and corner/vertex engines
+------------------------------------------------
+* :mod:`volumential.fmm.bbq_fast_eval` — compiled C99+OpenMP Fast BBQ
+  (Ball + RKE) 3D curved-surface evaluators
+  (:class:`~volumential.fmm.bbq_fast_eval.FastBBQEvaluator`).
+* :mod:`volumential.fmm.universal_target_specific` — universal :math:`O(p)`
+  zonal addition-theorem local expansions across scalar, vector, anisotropic,
+  and black-box radial 3D PDEs.
+* :mod:`volumential.fmm.octree_bie_multigrid` — coarse-mesh-free :math:`O(N)`
+  octree BIE multigrid across orders :math:`2s \\in \\{-1, 0, +1\\}`.
+* :mod:`volumential.fmm.cutcell_high_order_bvp` and
+  :mod:`volumential.fmm.cutcell_local_fit` — high-order 3D curved cut-cell
+  volume potentials and Dirichlet BVPs (implicit smooth domains vs. parametric
+  surfaces and 2:1 adaptive octrees).
+* :mod:`volumential.fmm.recursive_3d_rcip`,
+  :mod:`volumential.fmm.vertex_rcip_hardening`, and
+  :mod:`volumential.fmm.corner_power_band` — kernel-agnostic dyadic /
+  Redheffer-doubled 2D/3D RCIP for corners, curved ridges, and skewed 3D
+  vertices, plus 2D Laplace universal power-band corner operators.
+
+Optional external / symbolic wranglers
+--------------------------------------
+* :mod:`volumential.fmm.sumpy` — :mod:`sumpy`-based ``fpnd`` wrangler for
+  arbitrary symbolic kernels and :mod:`pytential` interop
+  (``volumential[bie]``).
+* :mod:`volumential.fmm.fmmlib` — Fortran/OpenMP :mod:`pyfmmlib` wrangler
+  (``volumential[fmmlib]``).
+* :mod:`volumential.fmm.flatiron` — optional Flatiron ``fmm2dpy`` /
+  ``fmm3dpy`` bridge.
 """
 
 from __future__ import annotations

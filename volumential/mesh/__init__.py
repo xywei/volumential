@@ -1,6 +1,19 @@
 # SPDX-License-Identifier: MIT
 """Layer-2 box-tree mesh generation, Lagrange basis helpers, and interpolation.
 
+- :mod:`volumential.mesh.meshgen` — 1D/2D/3D uniform and graded box-mesh
+  generators (``MeshGen1D``, ``MeshGen2D``, ``MeshGen3D``) and tensor-product
+  Gauss-Legendre volume quadrature nodes.
+- :mod:`volumential.mesh.tree` — 2:1 balanced adaptive
+  :class:`~volumential.mesh.tree.BoxTree` refinement and coarsening
+  (:func:`~volumential.mesh.tree.adapt_boxtree`).
+- :mod:`volumential.mesh.lagrange` — 1D barycentric Lagrange weights and
+  evaluation (pure CPU).
+- :mod:`volumential.mesh.interpolation` — Loopty volume-potential
+  interpolation to arbitrary targets and optional :mod:`meshmode`
+  discretizations (OpenCL / ``meshmode`` paths require ``volumential[gpu]`` /
+  ``volumential[bie]``).
+
 May import from ``volumential._runtime`` and :mod:`volumential.kernels`;
 contains zero imports from :mod:`volumential.tables`,
 :mod:`volumential.fmm`, :mod:`volumential.dmk`, or

@@ -1,16 +1,60 @@
 # SPDX-License-Identifier: MIT
-"""Volumential computes 2D and 3D volume potentials using the fast multipole
-method and Dual-Space Multilevel Kernel-Splitting (DMK).
+"""Fast volume potentials, DMK, surface BIEs, cut-cell BVPs, and RCIP solvers.
 
-This module is the package entry point.  It owns
+This module is the lazy top-level entry point for ``volumential``.  Core
+dependencies (``loopty``, ``modepy``, ``numpy``, ``scipy``) provide pure-CPU
+execution via compiled Loopty-C across nearly all subpackages; optional extras
+enable GPU/OpenCL (``volumential[gpu]``), symbolic :mod:`pytential` coupled
+volume-boundary integral equations (``volumential[bie]`` or
+``volumential[inducer]``), and external Fortran FMMLib
+(``volumential[fmmlib]``).
 
-- the re-exported top-level names and subpackages listed in ``__all__``
-  (:mod:`~volumential.kernels`, :mod:`~volumential.mesh`,
-  :mod:`~volumential.tables`, :mod:`~volumential.fmm`,
-  :mod:`~volumential.dmk`, :mod:`~volumential.solvers`,
-  :mod:`~volumential.source`, :mod:`~volumential.extensions`), and
-- the package version metadata (``VERSION``, ``VERSION_TEXT``,
-  ``volumential_version``).
+Quick routing
+-------------
+- **Pick a volume-potential engine**: call
+  :func:`~volumential.fmm.engine_selection.select_far_field_engine` or browse
+  :mod:`volumential.fmm` (``ExpM2L``, ``TaylorM2L``, ``PDE-conforming``,
+  ``UnifiedBoxCode``, wideband Helmholtz, Fast BBQ, universal target-specific
+  :math:`O(p)`, octree BIE multigrid, curved cut-cells, and 2D/3D RCIP).
+- **Table-free volume potentials & kernel splitting**: use
+  :mod:`volumential.dmk` (:func:`~volumential.dmk.box_dmk.make_box_dmk_solver`
+  for zero-table single-shot or high-order solves;
+  :class:`~volumential.dmk.solver.DMKBoxTreeSolver` for general splittings).
+- **Second-kind volume integral equations**: use :mod:`volumential.solvers`
+  (:func:`~volumential.solvers.mixed_precision.solve_volume_ie_mixed_precision`,
+  :func:`~volumential.solvers.mixed_precision.mixed_precision_fgmres`).
+- **Coupled volume-boundary symbolic workflows**: use
+  :mod:`volumential.source` (:class:`~volumential.source.VolumePotentialSource`,
+  :func:`~volumential.source.V`; requires ``volumential[bie]``).
+- **Precision & threading**: ``precision="auto"`` handles tolerance routing,
+  automatic linear rescaling across ``1e-38..1e38``, ``fp64`` promotion at
+  high 3D quadrature order (``q >= 14``), and CPU avoidance of emulated
+  ``fp16``.  For clean OpenMP scaling on CPU, pair ``OMP_NUM_THREADS=N`` with
+  ``OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1``.
+
+Subpackage map
+--------------
+All subpackages and top-level symbols in ``__all__`` resolve lazily:
+
+- :mod:`~volumential.tree` — 2D/3D Morton geometry, adaptive trees, and
+  occupied box trees (CPU-ready).
+- :mod:`~volumential.kernels` — free-space Green's functions, special
+  functions, Gaussian fixtures, and lazy symbolic kernel helpers.
+- :mod:`~volumential.mesh` — box-mesh generators, 2:1 adaptive
+  :class:`~volumential.mesh.tree.BoxTree`, and Loopty interpolation.
+- :mod:`~volumential.tables` — Duffy, identity, windowed RKE, and recipe
+  near-field tables, hyperoctahedral orbits, SQLite cache, and List 1.
+- :mod:`~volumential.fmm` — volume FMM, surface BIE, cut-cell, and RCIP
+  engines.
+- :mod:`~volumential.dmk` — Dual-Space Multilevel Kernel-Splitting and
+  table-free Box-DMK.
+- :mod:`~volumential.solvers` — mixed-precision FGMRES and iterative
+  refinement.
+- :mod:`~volumential.source` — :mod:`pytential` volume-potential interop
+  (``volumential[bie]``).
+- :mod:`~volumential.extensions` — 2D/3D curved-body source extension and
+  mixed-derivative tables.
+- Version metadata: ``VERSION``, ``VERSION_TEXT``, ``volumential_version``.
 """
 
 from __future__ import annotations

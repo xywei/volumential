@@ -1,5 +1,18 @@
 # SPDX-License-Identifier: MIT
-"""Layer-5B domain-extension operators and distributional mixed-derivative tables."""
+"""Layer-5B curved-body density extension and mixed-derivative table helpers.
+
+- :mod:`volumential.extensions.source_extension_3d` — pure-CPU high-order
+  extension of a source known only inside a smooth curved 3D body onto a
+  bounding box mesh
+  (:class:`~volumential.extensions.source_extension_3d.SourceExtension3D`,
+  with per-box trust flags via
+  :class:`~volumential.extensions.source_extension_3d.BoxFlag`).
+- :mod:`volumential.extensions.mixed_laplace` — regularized mixed
+  second-derivative Laplace and screened near-field table builders.
+- :mod:`volumential.extensions.function_extension` — optional 2D boundary
+  integral function-extension helpers (loaded lazily; requires
+  ``volumential[inducer]``).
+"""
 
 from __future__ import annotations
 
