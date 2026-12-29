@@ -37,11 +37,12 @@ and automatically fall back to pure-NumPy/SciPy when no C99 compiler is present.
 
 from __future__ import annotations
 
-import ctypes
+import contextlib
 import itertools
 import math
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -50,8 +51,6 @@ import numpy as np
 from scipy.special import hankel1, iv, jv, kv, roots_legendre
 
 from volumential._runtime.native_compile import (
-    DEFAULT_OPENMP_FAST_FLAGS,
-    CachedNativeLibrary,
     private_native_cache_dir,
 )
 from volumential.fmm.adaptive_native_fmm import (
@@ -70,12 +69,9 @@ from volumential.fmm.adaptive_native_fmm import (
     _build_wigner_axis_rotations_cached,
     _canonical_list2_cone_tables,
     _default_max_leaf_size,
-    _dp,
     _eval_reduced_bessel_i_np,
     _eval_reduced_bessel_k_np,
     _eval_schmidt_solid_harmonics_np,
-    _get_adaptive_clib,
-    _i32p,
     _kernel_scale,
     _Level3DConePlan,
     _normalize_densities,
@@ -85,7 +81,6 @@ from volumential.fmm.adaptive_native_fmm import (
     _schmidt_diff_csr,
     _schmidt_mode_parities,
     _schmidt_recurrence_tables,
-    _u8p,
     adaptive_native_c_available,
     build_adaptive_tree,
 )
@@ -720,6652 +715,1518 @@ def _build_m2l_3d_helm_ops_cached(
 
 
 # ---------------------------------------------------------------------------
-# 3. Compiled C99 + OpenMP Classical Kernels, Hessian & Composite P2P Library
+# 3. Private 0o700 Cache, Loopty AOT Library & Native-C Kernel Dispatchers
 # ---------------------------------------------------------------------------
 
-_CLASSICAL_C_SOURCE: str = r"""
-#define _POSIX_C_SOURCE 200809L
-#include <math.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
+_P2P_W: int = 4
+_EMPTY_F64: np.ndarray = np.zeros(1, dtype=np.float64)
+_EMPTY_I32: np.ndarray = np.zeros(1, dtype=np.int32)
+_EMPTY_U8: np.ndarray = np.zeros(1, dtype=np.uint8)
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+_CLASSICAL_AOT_HOLDER: list[Any] = [None]
+_CLASSICAL_AOT_LOCK = threading.Lock()
 
-#if defined(__AVX2__) && defined(__FMA__)
-#include <immintrin.h>
-#endif
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-static inline double now_sec(void) {
-#ifdef _OPENMP
-    return omp_get_wtime();
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1.0e-9 * (double)ts.tv_nsec;
-#endif
-}
-
-static inline double pow_int_pos(double base, int32_t e) {
-    double r = 1.0;
-    double b = base;
-    int32_t k = e;
-    while (k > 0) {
-        if (k & 1) r *= b;
-        b *= b;
-        k >>= 1;
-    }
-    return r;
-}
-
-/* -------------------------------------------------------------------------
- * Special Functions (2D K0/K1, 2D H0/H1, 2D Scaled I/K/J/H,
- *                    3D Reduced i/k/j/h, 3D Schmidt Solid Harmonics + Diff)
- * ------------------------------------------------------------------------- */
-
-static const double K0_LO[17] = {
-    1.21178026048336029e+00, -2.23565260569979912e-02, 7.73418115469336242e-04,
-    -4.28100668886981648e-05, 3.08170017373879882e-06, -2.63936721942189618e-07,
-    2.56371303010345912e-08, -2.74270584021962804e-09, 3.16942811864732073e-10,
-    -3.90233727684704599e-11, 5.06727992899413948e-12, -6.88299090925551497e-13,
-    9.75690116935284556e-14, -1.41520782021336129e-14, 2.50126716724373482e-15,
-    5.32253979452648559e-16, 6.77562581205058730e-16
-};
-static const double K0_HI[17] = {
-    1.24399065086846194e+00, -9.17485269102552917e-03, 1.44455093177430681e-04,
-    -4.01361417520947914e-06, 1.56783181104458436e-07, -7.77011033292751563e-09,
-    4.61118176322289044e-10, -3.15861585253220664e-11, 2.43492807616054460e-12,
-    -2.07232923631796858e-13, 1.85995010243085051e-14, -1.22777605076193780e-15,
-    3.52659078410343822e-16, 2.28575328599296912e-16, 4.04904867804468847e-16,
-    9.11035952560054845e-16, 5.11029127511285249e-16
-};
-static const double K1_LO[17] = {
-    1.38721567034869420e+00, 7.57198995319939422e-02, -1.44105155647541506e-03,
-    6.65011695515099364e-05, -4.36998470975571178e-06, 3.54027750226748594e-07,
-    -3.31116378498814586e-08, 3.44597715068777467e-09, -3.89893450858380675e-10,
-    4.72083287494275691e-11, -6.04875626710482322e-12, 8.13571432445314713e-13,
-    -1.13791329300404286e-13, 1.66402839220288161e-14, -2.04411651004514100e-15,
-    1.25063358362186741e-15, 3.86945377700238388e-16
-};
-static const double K1_HI[17] = {
-    1.28189654171869516e+00, 2.83288781304973890e-02, -2.47537067390524840e-04,
-    5.77197245189107451e-06, -2.06893922125192033e-07, 9.73998353865781897e-09,
-    -5.58533689886577544e-10, 3.73296687678917160e-11, -2.82520412293465853e-12,
-    2.37326498322812860e-13, -2.24134436500796301e-14, 2.86045696932834459e-15,
-    -9.14301314397187696e-17, 1.24083749811046910e-16, 3.72251249433140731e-16,
-    8.78382334188726827e-16, 4.55517976280027422e-16
-};
-
-static inline double eval_cheb16(const double *c, double u) {
-    double b1 = 0.0, b2 = 0.0;
-    for (int k = 16; k >= 1; --k) {
-        double b0 = 2.0 * u * b1 - b2 + c[k];
-        b2 = b1;
-        b1 = b0;
-    }
-    return u * b1 - b2 + c[0];
-}
-
-static inline void bessel_k01_scalar(double x, double *k0_out, double *k1_out) {
-    if (x <= 2.0) {
-        const double euler = 0.57721566490153286061;
-        double lx = log(0.5 * x) + euler;
-        double y = 0.25 * x * x;
-        double term = 1.0;
-        double i0 = 1.0, k0_s = 0.0;
-        double i1 = 1.0, k1_s = 1.0;
-        double hk = 0.0;
-        for (int k = 1; k <= 14; ++k) {
-            double inv_k = 1.0 / (double)k;
-            hk += inv_k;
-            double term_i0 = term * y * inv_k * inv_k;
-            i0 += term_i0;
-            k0_s += term_i0 * hk;
-            double term_i1 = term_i0 / (double)(k + 1);
-            i1 += term_i1;
-            k1_s += term_i1 * (2.0 * hk + 1.0 / (double)(k + 1));
-            term = term_i0;
-            if (term_i0 < 1.0e-18) break;
-        }
-        *k0_out = -lx * i0 + k0_s;
-        *k1_out = 1.0 / x + (0.5 * x) * (lx * i1 - 0.5 * k1_s);
-        return;
-    }
-    if (x > 700.0) {
-        *k0_out = 0.0;
-        *k1_out = 0.0;
-        return;
-    }
-    double sc = exp(-x) / sqrt(x);
-    double inv_x2 = 2.0 / x;
-    if (x <= 8.0) {
-        double u = (inv_x2 - 0.625) * (1.0 / 0.375);
-        *k0_out = sc * eval_cheb16(K0_LO, u);
-        *k1_out = sc * eval_cheb16(K1_LO, u);
-    } else {
-        double u = (inv_x2 - 0.125) * 8.0;
-        *k0_out = sc * eval_cheb16(K0_HI, u);
-        *k1_out = sc * eval_cheb16(K1_HI, u);
-    }
-}
-
-static const double H_S2[28] = {
-    1.55033838013672105e-04, 4.28225240807438880e-03, 2.56296142551324553e-02,
-    8.71928813879458836e-02, 2.20313989892874373e-01, 4.62747139562180332e-01,
-    8.56294695852853116e-01, 1.44413377250267660e+00, 2.26797078663298368e+00,
-    3.36517089381337575e+00, 4.76601159696936794e+00, 6.49120485602404163e+00,
-    8.54981993335039903e+00, 1.09377205679742477e+01, 1.36366057722919241e+01,
-    1.66137147578860578e+01, 1.98222246101477602e+01, 2.32023358853342216e+01,
-    2.66830079166141658e+01, 3.01842739053916738e+01, 3.36200373804070551e+01,
-    3.69012277185208220e+01, 3.99391743145039655e+01, 4.26490475960382298e+01,
-    4.49532111746024228e+01, 4.67843343650731001e+01, 4.80881373555808409e+01,
-    4.88258374149617822e+01
-};
-static const double H_WS[28] = {
-    3.19300384556674352e-02, 7.36463456171695396e-02, 1.12241119365467240e-01,
-    1.42016553383304045e-01, 1.54737789106630108e-01, 1.43824403969025849e-01,
-    1.10966469800132861e-01, 6.86372467999949165e-02, 3.28165996488834974e-02,
-    1.17234127442774529e-02, 3.04296112993053623e-03, 5.62999331549861792e-04,
-    7.36550764793106490e-05, 6.84627935632562241e-06, 4.60620926605125766e-07,
-    2.31791582137979610e-08, 9.13943949046350366e-10, 2.99572883581621846e-11,
-    8.75479752500078356e-13, 2.46715922743036143e-14, 7.29025077047311710e-16,
-    2.46079965727367346e-17, 1.03142604929997742e-18, 5.79470735517306692e-20,
-    4.64809289147657931e-21, 5.53483316995751383e-22, 9.65157659911883849e-23,
-    1.99285182322151276e-23
-};
-
-static inline void csqrt_principal(double ar, double ai, double *rr, double *ri) {
-    double mag = hypot(ar, ai);
-    if (ar >= 0.0) {
-        double u = sqrt(0.5 * (mag + ar));
-        *rr = u;
-        *ri = (u > 0.0) ? (0.5 * ai / u) : 0.0;
-    } else {
-        double v = sqrt(0.5 * (mag - ar));
-        if (ai < 0.0) v = -v;
-        *rr = (v != 0.0) ? (0.5 * ai / v) : 0.0;
-        *ri = v;
-    }
-}
-
-static inline void hankel1_01_complex(
-    double zr, double zi,
-    double *h0r, double *h0i,
-    double *h1r, double *h1i
-) {
-    double zmag = hypot(zr, zi);
-    if (zmag <= 6.0) {
-        const double euler = 0.57721566490153286061;
-        const double two_over_pi = 2.0 / M_PI;
-        double yr = -0.25 * (zr * zr - zi * zi);
-        double yi = -0.5 * zr * zi;
-        double tr = 1.0, ti = 0.0;
-        double j0r = 1.0, j0i = 0.0;
-        double s0r = 0.0, s0i = 0.0;
-        double j1r = 1.0, j1i = 0.0;
-        double s1r = 1.0, s1i = 0.0;
-        double hk = 0.0;
-        for (int k = 1; k <= 26; ++k) {
-            double inv_k = 1.0 / (double)k;
-            hk += inv_k;
-            double nr = (tr * yr - ti * yi) * (inv_k * inv_k);
-            double ni = (tr * yi + ti * yr) * (inv_k * inv_k);
-            j0r += nr; j0i += ni;
-            s0r += nr * hk; s0i += ni * hk;
-            double inv_kp1 = 1.0 / (double)(k + 1);
-            double n1r = nr * inv_kp1, n1i = ni * inv_kp1;
-            j1r += n1r; j1i += n1i;
-            double h_sum = 2.0 * hk + inv_kp1;
-            s1r += n1r * h_sum; s1i += n1i * h_sum;
-            tr = nr; ti = ni;
-            if (fabs(tr) + fabs(ti) < 1.0e-18) break;
-        }
-        double half_zr = 0.5 * zr, half_zi = 0.5 * zi;
-        double J1r = half_zr * j1r - half_zi * j1i;
-        double J1i = half_zr * j1i + half_zi * j1r;
-        double lr = log(0.5 * zmag) + euler;
-        double li = atan2(zi, zr);
-        double y0r = two_over_pi * (lr * j0r - li * j0i - s0r);
-        double y0i = two_over_pi * (lr * j0i + li * j0r - s0i);
-        double inv_z2 = 1.0 / (zr * zr + zi * zi);
-        double izr = zr * inv_z2, izi = -zi * inv_z2;
-        double q1r = 0.25 * (zr * s1r - zi * s1i);
-        double q1i = 0.25 * (zr * s1i + zi * s1r);
-        double y1r = two_over_pi * (-izr + lr * J1r - li * J1i - q1r);
-        double y1i = two_over_pi * (-izi + lr * J1i + li * J1r - q1i);
-        *h0r = j0r - y0i;
-        *h0i = j0i + y0r;
-        *h1r = J1r - y1i;
-        *h1i = J1i + y1r;
-        return;
-    }
-    if (zi > 700.0) {
-        *h0r = 0.0; *h0i = 0.0; *h1r = 0.0; *h1i = 0.0;
-        return;
-    }
-    double inv_z2 = 1.0 / (zr * zr + zi * zi);
-    double iz2r = 0.5 * zi * inv_z2;
-    double iz2i = 0.5 * zr * inv_z2;
-    double sum0r = 0.0, sum0i = 0.0;
-    double sum1r = 0.0, sum1i = 0.0;
-    for (int q = 0; q < 28; ++q) {
-        double s2 = H_S2[q];
-        double ws = H_WS[q];
-        double ar = 1.0 + s2 * iz2r;
-        double ai = s2 * iz2i;
-        double sr, si;
-        csqrt_principal(ar, ai, &sr, &si);
-        double inv_sm2 = 1.0 / (sr * sr + si * si);
-        sum0r += ws * (sr * inv_sm2);
-        sum0i += ws * (-si * inv_sm2);
-        double ws2 = ws * s2;
-        sum1r += ws2 * sr;
-        sum1i += ws2 * si;
-    }
-    double fac_z_r = (2.0 / M_PI) * zr * inv_z2;
-    double fac_z_i = -(2.0 / M_PI) * zi * inv_z2;
-    double sqr, sqi;
-    csqrt_principal(fac_z_r, fac_z_i, &sqr, &sqi);
-    double em = exp(-zi);
-    double ph0 = zr - 0.25 * M_PI;
-    double e0r = em * cos(ph0), e0i = em * sin(ph0);
-    double p0r = sqr * e0r - sqi * e0i;
-    double p0i = sqr * e0i + sqi * e0r;
-    double c0 = 2.0 / sqrt(M_PI);
-    *h0r = c0 * (p0r * sum0r - p0i * sum0i);
-    *h0i = c0 * (p0r * sum0i + p0i * sum0r);
-    double p1r = p0i, p1i = -p0r;
-    double c1 = 4.0 / sqrt(M_PI);
-    *h1r = c1 * (p1r * sum1r - p1i * sum1i);
-    *h1i = c1 * (p1r * sum1i + p1i * sum1r);
-}
-
-static inline void eval_scaled_bessel_i_2d(
-    int32_t p, double x, double s, double *rn_out
-) {
-    if (x == 0.0) {
-        rn_out[0] = 1.0;
-        for (int32_t n = 1; n <= p; ++n) rn_out[n] = 0.0;
-        return;
-    }
-    double x_over_s = x / s;
-    double s2 = s * s;
-    int32_t n_start = p + 32;
-    int32_t nx = (int32_t)ceil(x + 5.0 * sqrt(x > 1.0 ? x : 1.0) + 32.0);
-    if (nx > n_start) n_start = nx;
-    double q_next = 0.0, q_curr = 1.0;
-    double stack_buf[160];
-    double *tmp = (p + 1 <= 160) ? stack_buf : (double *)malloc((size_t)(p + 1) * sizeof(double));
-    for (int32_t n = n_start; n >= 1; --n) {
-        if (n <= p) tmp[n] = q_curr;
-        double q_prev = (2.0 * (double)n / x_over_s) * q_curr + s2 * q_next;
-        q_next = q_curr;
-        q_curr = q_prev;
-        if ((n & 15) == 0 && q_curr > 1.0e100) {
-            double sc = 1.0 / q_curr;
-            q_curr *= sc; q_next *= sc;
-            for (int32_t k = n; k <= p; ++k) tmp[k] *= sc;
-        }
-    }
-    tmp[0] = q_curr;
-    double sum_e = tmp[0];
-    double sp = s;
-    for (int32_t k = 1; k <= p; ++k) {
-        sum_e += 2.0 * sp * tmp[k];
-        sp *= s;
-    }
-    double sc = exp(x) / sum_e;
-    for (int32_t n = 0; n <= p; ++n) rn_out[n] = tmp[n] * sc;
-    if (tmp != stack_buf) free(tmp);
-}
-
-static inline void eval_scaled_bessel_k_2d(
-    int32_t p, double x, double s, double *un_out
-) {
-    double k0, k1;
-    bessel_k01_scalar(x, &k0, &k1);
-    un_out[0] = k0;
-    if (p >= 1) un_out[1] = s * k1;
-    double inv_xs = s / x;
-    double s2 = s * s;
-    for (int32_t n = 1; n < p; ++n) {
-        un_out[n + 1] = s2 * un_out[n - 1] + (2.0 * (double)n * inv_xs) * un_out[n];
-    }
-}
-
-static inline void eval_scaled_bessel_j_2d_cplx(
-    int32_t p, double zr, double zi, double s, double *rr_out, double *ri_out
-) {
-    double zmag = hypot(zr, zi);
-    if (zmag == 0.0) {
-        rr_out[0] = 1.0; ri_out[0] = 0.0;
-        for (int32_t n = 1; n <= p; ++n) { rr_out[n] = 0.0; ri_out[n] = 0.0; }
-        return;
-    }
-    double inv_z2 = 1.0 / (zr * zr + zi * zi);
-    double szr = s * zr * inv_z2;
-    double szi = -s * zi * inv_z2;
-    double s2 = s * s;
-    int32_t n_start = p + 36;
-    int32_t nz = (int32_t)ceil(zmag + 5.0 * sqrt(zmag > 1.0 ? zmag : 1.0) + 36.0);
-    if (nz > n_start) n_start = nz;
-    double qnr = 0.0, qni = 0.0;
-    double qcr = 1.0, qci = 0.0;
-    for (int32_t n = n_start; n >= 1; --n) {
-        if (n <= p) { rr_out[n] = qcr; ri_out[n] = qci; }
-        double fac = 2.0 * (double)n;
-        double pr = fac * (szr * qcr - szi * qci) - s2 * qnr;
-        double pi = fac * (szr * qci + szi * qcr) - s2 * qni;
-        qnr = qcr; qni = qci;
-        qcr = pr;  qci = pi;
-        if ((n & 15) == 0 && (fabs(qcr) + fabs(qci)) > 1.0e100) {
-            double sc = 1.0 / (fabs(qcr) + fabs(qci));
-            qcr *= sc; qci *= sc; qnr *= sc; qni *= sc;
-            for (int32_t k = n; k <= p; ++k) { rr_out[k] *= sc; ri_out[k] *= sc; }
-        }
-    }
-    rr_out[0] = qcr; ri_out[0] = qci;
-    double norm_r = rr_out[0], norm_i = ri_out[0];
-    double s2m = s2;
-    for (int32_t m = 2; m <= p; m += 2) {
-        norm_r += 2.0 * s2m * rr_out[m];
-        norm_i += 2.0 * s2m * ri_out[m];
-        s2m *= s2;
-    }
-    double inv_n2 = 1.0 / (norm_r * norm_r + norm_i * norm_i);
-    double scr = norm_r * inv_n2, sci = -norm_i * inv_n2;
-    for (int32_t n = 0; n <= p; ++n) {
-        double tr = rr_out[n], ti = ri_out[n];
-        rr_out[n] = tr * scr - ti * sci;
-        ri_out[n] = tr * sci + ti * scr;
-    }
-}
-
-static inline void eval_scaled_hankel1_2d_cplx(
-    int32_t p, double zr, double zi, double s, double *ur_out, double *ui_out
-) {
-    double h0r, h0i, h1r, h1i;
-    hankel1_01_complex(zr, zi, &h0r, &h0i, &h1r, &h1i);
-    ur_out[0] = h0r; ui_out[0] = h0i;
-    if (p >= 1) { ur_out[1] = s * h1r; ui_out[1] = s * h1i; }
-    double inv_z2 = 1.0 / (zr * zr + zi * zi);
-    double szr = s * zr * inv_z2, szi = -s * zi * inv_z2;
-    double s2 = s * s;
-    for (int32_t n = 1; n < p; ++n) {
-        double fac = 2.0 * (double)n;
-        double ur = ur_out[n], ui = ui_out[n];
-        ur_out[n + 1] = fac * (szr * ur - szi * ui) - s2 * ur_out[n - 1];
-        ui_out[n + 1] = fac * (szr * ui + szi * ur) - s2 * ui_out[n - 1];
-    }
-}
-
-static inline void eval_reduced_bessel_i_3d(int32_t p, double z, double *fn_out) {
-    const double z2 = z * z;
-    int32_t n_start = p + 28;
-    if (z > 0.0) {
-        int32_t nz = (int32_t)ceil(z + 4.5 * sqrt(z > 1.0 ? z : 1.0) + 28.0);
-        if (nz > n_start) n_start = nz;
-    }
-    double q_next = 0.0, q_curr = 1.0;
-    for (int32_t n = n_start; n >= 1; --n) {
-        if (n <= p) fn_out[n] = q_curr;
-        double coef = 1.0 / (double)((2 * n + 1) * (2 * n + 3));
-        double q_prev = q_curr + (coef * z2) * q_next;
-        q_next = q_curr; q_curr = q_prev;
-        if ((n & 31) == 0 && q_curr > 1.0e100) {
-            double sc = 1.0 / q_curr;
-            q_curr *= sc; q_next *= sc;
-            for (int32_t k = n; k <= p; ++k) fn_out[k] *= sc;
-        }
-    }
-    fn_out[0] = q_curr;
-    double f0 = (z < 1.0e-3)
-        ? (1.0 + z2 * (1.0 / 6.0 + z2 * (1.0 / 120.0 + z2 / 5040.0)))
-        : (sinh(z) / z);
-    double sc = f0 / fn_out[0];
-    for (int32_t n = 0; n <= p; ++n) fn_out[n] *= sc;
-}
-
-static inline void eval_reduced_bessel_k_3d(int32_t p, double z, double *gn_out) {
-    double ez = exp(-z);
-    gn_out[0] = ez;
-    if (p >= 1) gn_out[1] = ez * (1.0 + z);
-    double z2 = z * z;
-    for (int32_t n = 1; n < p; ++n) {
-        double coef = 1.0 / (double)((2 * n + 1) * (2 * n - 1));
-        gn_out[n + 1] = gn_out[n] + (coef * z2) * gn_out[n - 1];
-    }
-}
-
-static inline void eval_reduced_bessel_j_3d_cplx(
-    int32_t p, double zr, double zi, double *fr_out, double *fi_out
-) {
-    double az = hypot(zr, zi);
-    if (az < 1.0e-14) {
-        for (int32_t n = 0; n <= p; ++n) { fr_out[n] = 1.0; fi_out[n] = 0.0; }
-        return;
-    }
-    double z2r = zr * zr - zi * zi;
-    double z2i = 2.0 * zr * zi;
-    int32_t n_start = p + 36 + (int32_t)ceil(2.0 * az);
-    double qnr = 0.0, qni = 0.0;
-    double qcr = 1.0, qci = 0.0;
-    for (int32_t n = n_start; n >= 1; --n) {
-        if (n <= p) { fr_out[n] = qcr; fi_out[n] = qci; }
-        double coef = 1.0 / (double)((2 * n + 1) * (2 * n + 3));
-        double czr = coef * z2r, czi = coef * z2i;
-        double pr = qcr - (czr * qnr - czi * qni);
-        double pi = qci - (czr * qni + czi * qnr);
-        qnr = qcr; qni = qci;
-        qcr = pr;  qci = pi;
-        if ((n & 15) == 0 && (fabs(qcr) + fabs(qci)) > 1.0e100) {
-            double sc = 1.0 / (fabs(qcr) + fabs(qci));
-            qcr *= sc; qci *= sc; qnr *= sc; qni *= sc;
-            for (int32_t k = n; k <= p; ++k) { fr_out[k] *= sc; fi_out[k] *= sc; }
-        }
-    }
-    fr_out[0] = qcr; fi_out[0] = qci;
-
-    double f0r, f0i, f1r, f1i;
-    if (az < 0.05) {
-        double z4r = z2r * z2r - z2i * z2i, z4i = 2.0 * z2r * z2i;
-        double z6r = z4r * z2r - z4i * z2i, z6i = z4r * z2i + z4i * z2r;
-        f0r = 1.0 - z2r / 6.0 + z4r / 120.0 - z6r / 5040.0;
-        f0i =     - z2i / 6.0 + z4i / 120.0 - z6i / 5040.0;
-        f1r = 1.0 - z2r / 10.0 + z4r / 280.0 - z6r / 15120.0;
-        f1i =     - z2i / 10.0 + z4i / 280.0 - z6i / 15120.0;
-    } else {
-        /* sin(zr + i*zi) = sin(zr)*cosh(zi) + i*cos(zr)*sinh(zi) */
-        double s_r = sin(zr), c_r = cos(zr);
-        double sh_i = sinh(zi), ch_i = cosh(zi);
-        double szr = s_r * ch_i, szi = c_r * sh_i;
-        double czr = c_r * ch_i, czi = -s_r * sh_i;
-        double inv_z2 = 1.0 / (zr * zr + zi * zi);
-        double izr = zr * inv_z2, izi = -zi * inv_z2;
-        f0r = szr * izr - szi * izi;
-        f0i = szr * izi + szi * izr;
-        /* f1 = 3*(sin(z)/z - cos(z)) / z^2 */
-        double dr = f0r - czr, di = f0i - czi;
-        double inv_z2_m2 = 1.0 / (z2r * z2r + z2i * z2i);
-        double iz2r = z2r * inv_z2_m2, iz2i = -z2i * inv_z2_m2;
-        f1r = 3.0 * (dr * iz2r - di * iz2i);
-        f1i = 3.0 * (dr * iz2i + di * iz2r);
-    }
-    double n0 = f0r * f0r + f0i * f0i;
-    double n1 = f1r * f1r + f1i * f1i;
-    double scr, sci;
-    if (n0 >= n1 || p < 1) {
-        double d2 = fr_out[0] * fr_out[0] + fi_out[0] * fi_out[0];
-        scr = (f0r * fr_out[0] + f0i * fi_out[0]) / d2;
-        sci = (f0i * fr_out[0] - f0r * fi_out[0]) / d2;
-    } else {
-        double d2 = fr_out[1] * fr_out[1] + fi_out[1] * fi_out[1];
-        scr = (f1r * fr_out[1] + f1i * fi_out[1]) / d2;
-        sci = (f1i * fr_out[1] - f1r * fi_out[1]) / d2;
-    }
-    for (int32_t n = 0; n <= p; ++n) {
-        double tr = fr_out[n], ti = fi_out[n];
-        fr_out[n] = tr * scr - ti * sci;
-        fi_out[n] = tr * sci + ti * scr;
-    }
-}
-
-static inline void eval_reduced_bessel_h_3d_cplx(
-    int32_t p, double zr, double zi, double *gr_out, double *gi_out
-) {
-    double em = exp(-zi);
-    double ezr = em * cos(zr), ezi = em * sin(zr);
-    gr_out[0] = ezr; gi_out[0] = ezi;
-    if (p >= 1) {
-        /* 1 - i*(zr + i*zi) = (1 + zi) - i*zr */
-        double a = 1.0 + zi, b = -zr;
-        gr_out[1] = ezr * a - ezi * b;
-        gi_out[1] = ezr * b + ezi * a;
-    }
-    double z2r = zr * zr - zi * zi;
-    double z2i = 2.0 * zr * zi;
-    for (int32_t n = 1; n < p; ++n) {
-        double coef = 1.0 / (double)((2 * n + 1) * (2 * n - 1));
-        double czr = coef * z2r, czi = coef * z2i;
-        double pr = gr_out[n - 1], pi = gi_out[n - 1];
-        gr_out[n + 1] = gr_out[n] - (czr * pr - czi * pi);
-        gi_out[n + 1] = gi_out[n] - (czr * pi + czi * pr);
-    }
-}
-
-static inline void eval_laplace_sh_3d(
-    int32_t p, double x, double y, double z,
-    const double *a_nm, const double *b_nm,
-    const double *sec_c, const double *sub_c,
-    double *out
-) {
-    const double sqrt2 = 1.41421356237309504880;
-    const double r2 = x * x + y * y + z * z;
-    double cm = 1.0, sm = 0.0;
-    for (int32_t m = 0; m <= p; ++m) {
-        if (m > 0) {
-            double sc = sec_c[m];
-            double nc = sc * (x * cm - y * sm);
-            double ns = sc * (y * cm + x * sm);
-            cm = nc; sm = ns;
-        }
-        double c2 = cm, s2 = sm;
-        if (m == 0) {
-            out[0] = c2;
-        } else {
-            int32_t base = m * m + 2 * m - 1;
-            out[base] = sqrt2 * c2;
-            out[base + 1] = sqrt2 * s2;
-        }
-        if (m + 1 <= p) {
-            double sb = sub_c[m] * z;
-            double c1 = sb * c2, s1 = sb * s2;
-            int32_t n1 = m + 1;
-            if (m == 0) {
-                out[n1 * n1] = c1;
-            } else {
-                int32_t base = n1 * n1 + 2 * m - 1;
-                out[base] = sqrt2 * c1;
-                out[base + 1] = sqrt2 * s1;
-            }
-            for (int32_t n = m + 2; n <= p; ++n) {
-                int32_t idx_p = n * (n + 1) + m;
-                double an_z = a_nm[idx_p] * z;
-                double bn_r2 = b_nm[idx_p] * r2;
-                double c0 = an_z * c1 - bn_r2 * c2;
-                if (m == 0) {
-                    out[n * n] = c0;
-                } else {
-                    double s0 = an_z * s1 - bn_r2 * s2;
-                    int32_t base = n * n + 2 * m - 1;
-                    out[base] = sqrt2 * c0;
-                    out[base + 1] = sqrt2 * s0;
-                    s2 = s1; s1 = s0;
-                }
-                c2 = c1; c1 = c0;
-            }
-        }
-    }
-}
-
-static inline void apply_diff_csr(
-    int32_t n_sh, const int32_t *offs, const int32_t *cols, const double *vals,
-    const double *in, double *out
-) {
-    for (int32_t r = 0; r < n_sh; ++r) {
-        double acc = 0.0;
-        for (int32_t k = offs[r]; k < offs[r + 1]; ++k) {
-            acc += vals[k] * in[cols[k]];
-        }
-        out[r] = acc;
-    }
-}
-
-static inline void apply_diff_csr_t(
-    int32_t n_sh, const int32_t *offs, const int32_t *cols, const double *vals,
-    const double *in, double *out
-) {
-    memset(out, 0, (size_t)n_sh * sizeof(double));
-    for (int32_t r = 0; r < n_sh; ++r) {
-        double v = in[r];
-        if (v == 0.0) continue;
-        for (int32_t k = offs[r]; k < offs[r + 1]; ++k) {
-            out[cols[k]] += vals[k] * v;
-        }
-    }
-}
-
-/* -------------------------------------------------------------------------
- * 2D Scalar P2P & Direct Kernels (Laplace, Yukawa, Helmholtz; pg = 1, 2, 3)
- * ------------------------------------------------------------------------- */
-
-static inline void p2p_2d_real_range_pg3(
-    int32_t kernel_id, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty,
-    const double *sx, const double *sy,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const double k2 = kappa * kappa;
-    const double k3 = k2 * kappa;
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *qd = has_chg ? (q + (int64_t)d * ns_l) : NULL;
-        const double *dpx = has_dip ? (dip + (int64_t)d * 2 * ns_l) : NULL;
-        const double *dpy = has_dip ? (dpx + ns_l) : NULL;
-        double *pd = pot + (int64_t)d * nt_l;
-        double *gxd = (pg >= 2) ? (grad + (int64_t)d * 2 * nt_l) : NULL;
-        double *gyd = (pg >= 2) ? (gxd + nt_l) : NULL;
-        double *hxxd = (pg == 3) ? (hess + (int64_t)d * 3 * nt_l) : NULL;
-        double *hxyd = (pg == 3) ? (hxxd + nt_l) : NULL;
-        double *hyyd = (pg == 3) ? (hxxd + 2 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i];
-            double up = 0.0, gx = 0.0, gy = 0.0;
-            double hxx = 0.0, hxy = 0.0, hyy = 0.0;
-
-            if (kernel_id == 0) {
-                for (int32_t j = s0; j < s1; ++j) {
-                    double dx = txi - sx[j], dy = tyi - sy[j];
-                    double r2 = dx * dx + dy * dy;
-                    if (r2 == 0.0) continue;
-                    double inv_r2 = 1.0 / r2;
-                    double a0 = 0.5 * log(r2);
-                    double a1 = inv_r2;
-                    double a2 = -2.0 * inv_r2 * inv_r2;
-                    double a3 = 8.0 * inv_r2 * inv_r2 * inv_r2;
-                    if (has_chg) {
-                        double qj = qd[j];
-                        up += qj * a0;
-                        if (pg >= 2) {
-                            gx += qj * a1 * dx;
-                            gy += qj * a1 * dy;
-                        }
-                        if (pg == 3) {
-                            hxx += qj * (a1 + a2 * dx * dx);
-                            hxy += qj * (a2 * dx * dy);
-                            hyy += qj * (a1 + a2 * dy * dy);
-                        }
-                    }
-                    if (has_dip) {
-                        double px = dpx[j], py = dpy[j];
-                        double alpha = px * dx + py * dy;
-                        up -= a1 * alpha;
-                        if (pg >= 2) {
-                            gx -= a1 * px + a2 * alpha * dx;
-                            gy -= a1 * py + a2 * alpha * dy;
-                        }
-                        if (pg == 3) {
-                            hxx -= a2 * (alpha + 2.0 * px * dx) + a3 * alpha * dx * dx;
-                            hxy -= a2 * (px * dy + py * dx) + a3 * alpha * dx * dy;
-                            hyy -= a2 * (alpha + 2.0 * py * dy) + a3 * alpha * dy * dy;
-                        }
-                    }
-                }
-            } else {
-                for (int32_t j = s0; j < s1; ++j) {
-                    double dx = txi - sx[j], dy = tyi - sy[j];
-                    double r2 = dx * dx + dy * dy;
-                    if (r2 == 0.0) continue;
-                    double r = sqrt(r2);
-                    double inv_r = 1.0 / r;
-                    double inv_r2 = inv_r * inv_r;
-                    double kr = kappa * r;
-                    double k0, k1;
-                    bessel_k01_scalar(kr, &k0, &k1);
-                    double a0 = k0;
-                    double a1 = -kappa * k1 * inv_r;
-                    double a2 = 0.0, a3 = 0.0;
-                    if (pg >= 2 || has_dip) {
-                        double kv2 = k0 + (2.0 / kr) * k1;
-                        a2 = k2 * kv2 * inv_r2;
-                        if (pg == 3 && has_dip) {
-                            double kv3 = k1 + (4.0 / kr) * kv2;
-                            a3 = -k3 * kv3 * inv_r2 * inv_r;
-                        }
-                    }
-                    if (has_chg) {
-                        double qj = qd[j];
-                        up += qj * a0;
-                        if (pg >= 2) {
-                            gx += qj * a1 * dx;
-                            gy += qj * a1 * dy;
-                        }
-                        if (pg == 3) {
-                            hxx += qj * (a1 + a2 * dx * dx);
-                            hxy += qj * (a2 * dx * dy);
-                            hyy += qj * (a1 + a2 * dy * dy);
-                        }
-                    }
-                    if (has_dip) {
-                        double px = dpx[j], py = dpy[j];
-                        double alpha = px * dx + py * dy;
-                        up -= a1 * alpha;
-                        if (pg >= 2) {
-                            gx -= a1 * px + a2 * alpha * dx;
-                            gy -= a1 * py + a2 * alpha * dy;
-                        }
-                        if (pg == 3) {
-                            hxx -= a2 * (alpha + 2.0 * px * dx) + a3 * alpha * dx * dx;
-                            hxy -= a2 * (px * dy + py * dx) + a3 * alpha * dx * dy;
-                            hyy -= a2 * (alpha + 2.0 * py * dy) + a3 * alpha * dy * dy;
-                        }
-                    }
-                }
-            }
-            pd[i] += scale * up;
-            if (pg >= 2) {
-                gxd[i] += scale * gx;
-                gyd[i] += scale * gy;
-            }
-            if (pg == 3) {
-                hxxd[i] += scale * hxx;
-                hxyd[i] += scale * hxy;
-                hyyd[i] += scale * hyy;
-            }
-        }
-    }
-}
-
-void classical_list1_p2p_2d_real(
-    int32_t kernel_id, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki = l1_offs[b]; ki < l1_offs[b + 1]; ++ki) {
-            int32_t sb = l1_boxes[ki];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_2d_real_range_pg3(
-                kernel_id, nd, has_chg, has_dip, pg, kappa, scale,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, sx, sy, q, dip,
-                pot, grad, hess
-            );
-        }
-    }
-}
-
-void classical_direct_2d_real(
-    int32_t kernel_id, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block;
-        int32_t t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_2d_real_range_pg3(
-            kernel_id, nd, has_chg, has_dip, pg, kappa, scale,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, sx, sy, q, dip,
-            pot, grad, hess
-        );
-    }
-}
-
-static inline void p2p_2d_helm_range_pg3(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double sc_r, double sc_i,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty,
-    const double *sx, const double *sy,
-    const double *qr, const double *qi,
-    const double *dr, const double *di,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const double k2r = kr * kr - ki * ki, k2i = 2.0 * kr * ki;
-    const double k3r = k2r * kr - k2i * ki, k3i = k2r * ki + k2i * kr;
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *qrd = has_chg ? (qr + (int64_t)d * ns_l) : NULL;
-        const double *qid = has_chg ? (qi + (int64_t)d * ns_l) : NULL;
-        const double *dxrd = has_dip ? (dr + (int64_t)d * 2 * ns_l) : NULL;
-        const double *dyrd = has_dip ? (dxrd + ns_l) : NULL;
-        const double *dxid = has_dip ? (di + (int64_t)d * 2 * ns_l) : NULL;
-        const double *dyid = has_dip ? (dxid + ns_l) : NULL;
-        double *prd = pr + (int64_t)d * nt_l;
-        double *pid = pi + (int64_t)d * nt_l;
-        double *gxrd = (pg >= 2) ? (gr + (int64_t)d * 2 * nt_l) : NULL;
-        double *gyrd = (pg >= 2) ? (gxrd + nt_l) : NULL;
-        double *gxid = (pg >= 2) ? (gi + (int64_t)d * 2 * nt_l) : NULL;
-        double *gyid = (pg >= 2) ? (gxid + nt_l) : NULL;
-        double *hxxr = (pg == 3) ? (hr + (int64_t)d * 3 * nt_l) : NULL;
-        double *hxyr = (pg == 3) ? (hxxr + nt_l) : NULL;
-        double *hyyr = (pg == 3) ? (hxxr + 2 * nt_l) : NULL;
-        double *hxxi = (pg == 3) ? (hi + (int64_t)d * 3 * nt_l) : NULL;
-        double *hxyi = (pg == 3) ? (hxxi + nt_l) : NULL;
-        double *hyyi = (pg == 3) ? (hxxi + 2 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i];
-            double upr = 0.0, upi = 0.0;
-            double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0;
-            double xxr = 0.0, xxi = 0.0, xyr = 0.0, xyi = 0.0, yyr = 0.0, yyi = 0.0;
-
-            for (int32_t j = s0; j < s1; ++j) {
-                double dx = txi - sx[j], dy = tyi - sy[j];
-                double r2 = dx * dx + dy * dy;
-                if (r2 == 0.0) continue;
-                double r = sqrt(r2);
-                double inv_r = 1.0 / r, inv_r2 = inv_r * inv_r;
-                double zr = kr * r, zi = ki * r;
-                double h0r, h0i, h1r, h1i;
-                hankel1_01_complex(zr, zi, &h0r, &h0i, &h1r, &h1i);
-                /* A0 = H0, A1 = -(k/r)*H1 */
-                double a0r = h0r, a0i = h0i;
-                double a1r = -(kr * h1r - ki * h1i) * inv_r;
-                double a1i = -(kr * h1i + ki * h1r) * inv_r;
-                double a2r = 0.0, a2i = 0.0, a3r = 0.0, a3i = 0.0;
-                if (pg >= 2 || has_dip) {
-                    double inv_z2 = 1.0 / (zr * zr + zi * zi);
-                    double izr = zr * inv_z2, izi = -zi * inv_z2;
-                    /* H2 = (2/z)*H1 - H0 */
-                    double h2r = 2.0 * (izr * h1r - izi * h1i) - h0r;
-                    double h2i = 2.0 * (izr * h1i + izi * h1r) - h0i;
-                    a2r = (k2r * h2r - k2i * h2i) * inv_r2;
-                    a2i = (k2r * h2i + k2i * h2r) * inv_r2;
-                    if (pg == 3 && has_dip) {
-                        /* H3 = (4/z)*H2 - H1 */
-                        double h3r = 4.0 * (izr * h2r - izi * h2i) - h1r;
-                        double h3i = 4.0 * (izr * h2i + izi * h2r) - h1i;
-                        double ir3 = inv_r2 * inv_r;
-                        a3r = -(k3r * h3r - k3i * h3i) * ir3;
-                        a3i = -(k3r * h3i + k3i * h3r) * ir3;
-                    }
-                }
-                if (has_chg) {
-                    double qjr = qrd[j], qji = qid[j];
-                    upr += qjr * a0r - qji * a0i;
-                    upi += qjr * a0i + qji * a0r;
-                    if (pg >= 2) {
-                        double qa1r = qjr * a1r - qji * a1i;
-                        double qa1i = qjr * a1i + qji * a1r;
-                        gxr += qa1r * dx; gxi += qa1i * dx;
-                        gyr += qa1r * dy; gyi += qa1i * dy;
-                    }
-                    if (pg == 3) {
-                        double qa1r = qjr * a1r - qji * a1i;
-                        double qa1i = qjr * a1i + qji * a1r;
-                        double qa2r = qjr * a2r - qji * a2i;
-                        double qa2i = qjr * a2i + qji * a2r;
-                        xxr += qa1r + qa2r * dx * dx;
-                        xxi += qa1i + qa2i * dx * dx;
-                        xyr += qa2r * dx * dy;
-                        xyi += qa2i * dx * dy;
-                        yyr += qa1r + qa2r * dy * dy;
-                        yyi += qa1i + qa2i * dy * dy;
-                    }
-                }
-                if (has_dip) {
-                    double pxr = dxrd[j], pxi = dxid[j];
-                    double pyr = dyrd[j], pyi = dyid[j];
-                    double alr = pxr * dx + pyr * dy;
-                    double ali = pxi * dx + pyi * dy;
-                    upr -= a1r * alr - a1i * ali;
-                    upi -= a1r * ali + a1i * alr;
-                    if (pg >= 2) {
-                        double a2alr = a2r * alr - a2i * ali;
-                        double a2ali = a2r * ali + a2i * alr;
-                        gxr -= (a1r * pxr - a1i * pxi) + a2alr * dx;
-                        gxi -= (a1r * pxi + a1i * pxr) + a2ali * dx;
-                        gyr -= (a1r * pyr - a1i * pyi) + a2alr * dy;
-                        gyi -= (a1r * pyi + a1i * pyr) + a2ali * dy;
-                    }
-                    if (pg == 3) {
-                        double a3alr = a3r * alr - a3i * ali;
-                        double a3ali = a3r * ali + a3i * alr;
-                        double txxr = alr + 2.0 * pxr * dx, txxi = ali + 2.0 * pxi * dx;
-                        double txyr = pxr * dy + pyr * dx, txyi = pxi * dy + pyi * dx;
-                        double tyyr = alr + 2.0 * pyr * dy, tyyi = ali + 2.0 * pyi * dy;
-                        xxr -= (a2r * txxr - a2i * txxi) + a3alr * dx * dx;
-                        xxi -= (a2r * txxi + a2i * txxr) + a3ali * dx * dx;
-                        xyr -= (a2r * txyr - a2i * txyi) + a3alr * dx * dy;
-                        xyi -= (a2r * txyi + a2i * txyr) + a3ali * dx * dy;
-                        yyr -= (a2r * tyyr - a2i * tyyi) + a3alr * dy * dy;
-                        yyi -= (a2r * tyyi + a2i * tyyr) + a3ali * dy * dy;
-                    }
-                }
-            }
-            prd[i] += sc_r * upr - sc_i * upi;
-            pid[i] += sc_r * upi + sc_i * upr;
-            if (pg >= 2) {
-                gxrd[i] += sc_r * gxr - sc_i * gxi;
-                gxid[i] += sc_r * gxi + sc_i * gxr;
-                gyrd[i] += sc_r * gyr - sc_i * gyi;
-                gyid[i] += sc_r * gyi + sc_i * gyr;
-            }
-            if (pg == 3) {
-                hxxr[i] += sc_r * xxr - sc_i * xxi;
-                hxxi[i] += sc_r * xxi + sc_i * xxr;
-                hxyr[i] += sc_r * xyr - sc_i * xyi;
-                hxyi[i] += sc_r * xyi + sc_i * xyr;
-                hyyr[i] += sc_r * yyr - sc_i * yyi;
-                hyyi[i] += sc_r * yyi + sc_i * yyr;
-            }
-        }
-    }
-}
-
-void classical_list1_p2p_2d_helm(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double sc_r, double sc_i,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki_i = l1_offs[b]; ki_i < l1_offs[b + 1]; ++ki_i) {
-            int32_t sb = l1_boxes[ki_i];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_2d_helm_range_pg3(
-                nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, sx, sy,
-                qr, qi, dr, di, pr, pi, gr, gi, hr, hi
-            );
-        }
-    }
-}
-
-void classical_direct_2d_helm(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double sc_r, double sc_i, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block;
-        int32_t t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_2d_helm_range_pg3(
-            nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, sx, sy,
-            qr, qi, dr, di, pr, pi, gr, gi, hr, hi
-        );
-    }
-}
-
-/* -------------------------------------------------------------------------
- * 2D Laplace Far-Field Engine (pg = 1, 2, 3)
- * ------------------------------------------------------------------------- */
-
-int32_t classical_lap2d_far_eval(
-    int32_t p, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double scale, double root_extent,
-    int32_t n_boxes, int32_t n_leaves, int32_t max_depth,
-    int32_t n_src, int32_t n_tgt,
-    int32_t list3_p2p_thresh, int32_t list4_p2p_thresh,
-    const int32_t *level, const int32_t *children, const uint8_t *is_leaf,
-    const double *centers, const int32_t *level_box_starts,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l2_offs, const int32_t *l2_boxes,
-    const int32_t *l3_offs, const int32_t *l3_boxes,
-    const int32_t *l4_offs, const int32_t *l4_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess, double *timings_out
-) {
-    const int32_t stride = p + 1;
-    const int64_t box_stride = (int64_t)nd * (int64_t)stride;
-    const int64_t total_coeffs = (int64_t)n_boxes * box_stride;
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-
-    double *mp_re = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *mp_im = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *lc_re = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *lc_im = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    const int32_t bn_dim = 2 * p + 2;
-    double *binom = (double *)calloc((size_t)bn_dim * (size_t)bn_dim, sizeof(double));
-    if (!mp_re || !mp_im || !lc_re || !lc_im || !binom) {
-        free(mp_re); free(mp_im); free(lc_re); free(lc_im); free(binom);
-        return -1;
-    }
-    for (int32_t n = 0; n < bn_dim; ++n) {
-        binom[n * bn_dim + 0] = 1.0;
-        for (int32_t k = 1; k <= n; ++k) {
-            binom[n * bn_dim + k] = binom[(n - 1) * bn_dim + (k - 1)]
-                                  + binom[(n - 1) * bn_dim + k];
-        }
-    }
-    double r_lvl[32];
-    for (int32_t lv = 0; lv <= max_depth + 1; ++lv) {
-        r_lvl[lv] = 0.5 * root_extent / (double)(1LL << lv);
-    }
-
-    /* 1. P2M */
-    double t0 = now_sec();
-    #pragma omp parallel for schedule(dynamic, 8)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t s0 = src_start[b], s1 = src_end[b];
-        if (s1 <= s0) continue;
-        double cx = centers[2 * b], cy = centers[2 * b + 1];
-        double inv_r = 1.0 / r_lvl[level[b]];
-        for (int32_t i = s0; i < s1; ++i) {
-            double wr = (sx[i] - cx) * inv_r, wi = (sy[i] - cy) * inv_r;
-            for (int32_t d = 0; d < nd; ++d) {
-                double *mr = mp_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                double *mi = mp_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                double qj = has_chg ? q[(int64_t)d * ns_l + i] : 0.0;
-                double dpx = 0.0, dpy = 0.0;
-                if (has_dip) {
-                    const double *dp = dip + (int64_t)d * 2 * ns_l;
-                    dpx = dp[i] * inv_r; dpy = dp[ns_l + i] * inv_r;
-                }
-                mr[0] += qj;
-                double pr = 1.0, pi = 0.0;
-                for (int32_t k = 1; k <= p; ++k) {
-                    double npr = pr * wr - pi * wi;
-                    double npi = pr * wi + pi * wr;
-                    if (has_chg) {
-                        double fac = -qj / (double)k;
-                        mr[k] += fac * npr;
-                        mi[k] += fac * npi;
-                    }
-                    if (has_dip) {
-                        mr[k] -= dpx * pr - dpy * pi;
-                        mi[k] -= dpx * pi + dpy * pr;
-                    }
-                    pr = npr; pi = npi;
-                }
-            }
-        }
-    }
-    double t1 = now_sec(); timings_out[0] = t1 - t0;
-
-    /* 2. M2M */
-    for (int32_t lv = max_depth - 1; lv >= 2; --lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        double inv_rb = 1.0 / r_lvl[lv];
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            if (is_leaf[b] || src_end[b] <= src_start[b]) continue;
-            double cx = centers[2 * b], cy = centers[2 * b + 1];
-            for (int32_t ch = 0; ch < 4; ++ch) {
-                int32_t c = children[4 * b + ch];
-                if (c < 0 || src_end[c] <= src_start[c]) continue;
-                double zr = (centers[2 * c] - cx) * inv_rb;
-                double zi = (centers[2 * c + 1] - cy) * inv_rb;
-                double zpow_r[76], zpow_i[76], rpow[76];
-                zpow_r[0] = 1.0; zpow_i[0] = 0.0; rpow[0] = 1.0;
-                for (int32_t k = 1; k <= p; ++k) {
-                    zpow_r[k] = zpow_r[k - 1] * zr - zpow_i[k - 1] * zi;
-                    zpow_i[k] = zpow_r[k - 1] * zi + zpow_i[k - 1] * zr;
-                    rpow[k] = rpow[k - 1] * 0.5;
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *cmr = mp_re + (int64_t)c * box_stride + (int64_t)d * stride;
-                    const double *cmi = mp_im + (int64_t)c * box_stride + (int64_t)d * stride;
-                    double *pmr = mp_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double *pmi = mp_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double a0 = cmr[0];
-                    pmr[0] += a0;
-                    for (int32_t k = 1; k <= p; ++k) {
-                        double acc_r = -(a0 / (double)k) * zpow_r[k];
-                        double acc_i = -(a0 / (double)k) * zpow_i[k];
-                        for (int32_t m = 1; m <= k; ++m) {
-                            double cf = binom[(k - 1) * bn_dim + (m - 1)] * rpow[m];
-                            double sr = cmr[m] * cf, si = cmi[m] * cf;
-                            double tr = zpow_r[k - m], ti = zpow_i[k - m];
-                            acc_r += sr * tr - si * ti;
-                            acc_i += sr * ti + si * tr;
-                        }
-                        pmr[k] += acc_r;
-                        pmi[k] += acc_i;
-                    }
-                }
-            }
-        }
-    }
-    double t2 = now_sec(); timings_out[1] = t2 - t1;
-
-    /* 3. List-2 M2L */
-    #pragma omp parallel for schedule(dynamic, 8)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l2_offs[b], le = l2_offs[b + 1];
-        if (le <= ls) continue;
-        double bx = centers[2 * b], by = centers[2 * b + 1];
-        double rb = r_lvl[level[b]];
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l2_boxes[ki];
-            double z0r = bx - centers[2 * s], z0i = by - centers[2 * s + 1];
-            double r02 = z0r * z0r + z0i * z0i;
-            double log_r0 = 0.5 * log(r02);
-            double ur = rb * z0r / r02, ui = -rb * z0i / r02;
-            double up_r[76], up_i[76];
-            up_r[0] = 1.0; up_i[0] = 0.0;
-            for (int32_t k = 1; k <= p; ++k) {
-                up_r[k] = up_r[k - 1] * ur - up_i[k - 1] * ui;
-                up_i[k] = up_r[k - 1] * ui + up_i[k - 1] * ur;
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * stride;
-                const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * stride;
-                double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                double amu_r[76], amu_i[76];
-                for (int32_t m = 1; m <= p; ++m) {
-                    amu_r[m] = smr[m] * up_r[m] - smi[m] * up_i[m];
-                    amu_i[m] = smr[m] * up_i[m] + smi[m] * up_r[m];
-                }
-                double a0 = smr[0];
-                double b0r = a0 * log_r0, b0i = 0.0;
-                for (int32_t m = 1; m <= p; ++m) { b0r += amu_r[m]; b0i += amu_i[m]; }
-                tlr[0] += b0r; tli[0] += b0i;
-                double neg = -1.0;
-                for (int32_t l = 1; l <= p; ++l) {
-                    double sr = 0.0, si = 0.0;
-                    for (int32_t m = 1; m <= p; ++m) {
-                        double c = binom[(m + l - 1) * bn_dim + l];
-                        sr += c * amu_r[m]; si += c * amu_i[m];
-                    }
-                    double f0 = -neg / (double)l;
-                    sr = a0 * f0 + neg * sr;
-                    si = neg * si;
-                    tlr[l] += sr * up_r[l] - si * up_i[l];
-                    tli[l] += sr * up_i[l] + si * up_r[l];
-                    neg = -neg;
-                }
-            }
-        }
-    }
-    double t3 = now_sec(); timings_out[2] = t3 - t2;
-
-    /* 4. List-3 M2P (pg = 1, 2, 3) */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t ls = l3_offs[b], le = l3_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l3_boxes[ki];
-            int32_t s0 = src_start[s], s1 = src_end[s];
-            if (s1 - s0 <= list3_p2p_thresh) {
-                p2p_2d_real_range_pg3(
-                    0, nd, has_chg, has_dip, pg, 0.0, scale,
-                    t0_b, t1_b, s0, s1, n_src, n_tgt, tx, ty, sx, sy, q, dip,
-                    pot, grad, hess
-                );
-                continue;
-            }
-            double scx = centers[2 * s], scy = centers[2 * s + 1];
-            double rs = r_lvl[level[s]];
-            double inv_rs = 1.0 / rs, inv_rs2 = inv_rs * inv_rs;
-            for (int32_t i = t0_b; i < t1_b; ++i) {
-                double dx = tx[i] - scx, dy = ty[i] - scy;
-                double r2 = dx * dx + dy * dy;
-                double log_r = 0.5 * log(r2);
-                double izr = dx / r2, izi = -dy / r2;
-                double iz2r = izr * izr - izi * izi, iz2i = 2.0 * izr * izi;
-                double wr = rs * izr, wi = rs * izi;
-                double w2r = wr * wr - wi * wi, w2i = 2.0 * wr * wi;
-                double w3r = w2r * wr - w2i * wi, w3i = w2r * wi + w2i * wr;
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * stride;
-                    const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * stride;
-                    double pr = smr[p], pi = smi[p];
-                    double dr = (double)p * smr[p], di = (double)p * smi[p];
-                    double hr = (double)(p * (p + 1)) * smr[p];
-                    double hi = (double)(p * (p + 1)) * smi[p];
-                    for (int32_t k = p - 1; k >= 1; --k) {
-                        double npr = pr * wr - pi * wi + smr[k];
-                        double npi = pr * wi + pi * wr + smi[k];
-                        pr = npr; pi = npi;
-                        if (pg >= 2) {
-                            double ndr = dr * wr - di * wi + (double)k * smr[k];
-                            double ndi = dr * wi + di * wr + (double)k * smi[k];
-                            dr = ndr; di = ndi;
-                        }
-                        if (pg == 3) {
-                            double kk1 = (double)(k * (k + 1));
-                            double nhr = hr * wr - hi * wi + kk1 * smr[k];
-                            double nhi = hr * wi + hi * wr + kk1 * smi[k];
-                            hr = nhr; hi = nhi;
-                        }
-                    }
-                    double val_r = pr * wr - pi * wi;
-                    pot[(int64_t)d * nt_l + i] += scale * (smr[0] * log_r + val_r);
-                    if (pg >= 2) {
-                        double fpr = smr[0] * izr - inv_rs * (dr * w2r - di * w2i);
-                        double fpi = smr[0] * izi - inv_rs * (dr * w2i + di * w2r);
-                        double *gp = grad + (int64_t)d * 2 * nt_l;
-                        gp[i] += scale * fpr;
-                        gp[nt_l + i] += scale * (-fpi);
-                    }
-                    if (pg == 3) {
-                        double fppr = -smr[0] * iz2r + inv_rs2 * (hr * w3r - hi * w3i);
-                        double fppi = -smr[0] * iz2i + inv_rs2 * (hr * w3i + hi * w3r);
-                        double *hp = hess + (int64_t)d * 3 * nt_l;
-                        hp[i] += scale * fppr;
-                        hp[nt_l + i] += scale * (-fppi);
-                        hp[2 * nt_l + i] += scale * (-fppr);
-                    }
-                }
-            }
-        }
-    }
-    double t4 = now_sec(); timings_out[3] = t4 - t3;
-
-    /* 5. List-4 P2L */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l4_offs[b], le = l4_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (is_leaf[b] && (t1_b - t0_b) <= list4_p2p_thresh) {
-            for (int32_t ki = ls; ki < le; ++ki) {
-                int32_t s = l4_boxes[ki];
-                p2p_2d_real_range_pg3(
-                    0, nd, has_chg, has_dip, pg, 0.0, scale,
-                    t0_b, t1_b, src_start[s], src_end[s],
-                    n_src, n_tgt, tx, ty, sx, sy, q, dip, pot, grad, hess
-                );
-            }
-            continue;
-        }
-        double bx = centers[2 * b], by = centers[2 * b + 1];
-        double rb = r_lvl[level[b]], inv_rb = 1.0 / rb;
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l4_boxes[ki];
-            for (int32_t j = src_start[s]; j < src_end[s]; ++j) {
-                double z0r = bx - sx[j], z0i = by - sy[j];
-                double r2 = z0r * z0r + z0i * z0i;
-                double log_r = 0.5 * log(r2);
-                double ur = rb * z0r / r2, ui = -rb * z0i / r2;
-                for (int32_t d = 0; d < nd; ++d) {
-                    double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double qj = has_chg ? q[(int64_t)d * ns_l + j] : 0.0;
-                    double dpx = 0.0, dpy = 0.0;
-                    if (has_dip) {
-                        const double *dp = dip + (int64_t)d * 2 * ns_l;
-                        dpx = dp[j] * inv_rb; dpy = dp[ns_l + j] * inv_rb;
-                    }
-                    if (has_chg) tlr[0] += qj * log_r;
-                    if (has_dip) {
-                        tlr[0] -= dpx * ur - dpy * ui;
-                        tli[0] -= dpx * ui + dpy * ur;
-                    }
-                    double pr = ur, pi = ui, neg = 1.0;
-                    for (int32_t l = 1; l <= p; ++l) {
-                        if (has_chg) {
-                            double fc = qj * neg / (double)l;
-                            tlr[l] += fc * pr; tli[l] += fc * pi;
-                        }
-                        double npr = pr * ur - pi * ui;
-                        double npi = pr * ui + pi * ur;
-                        if (has_dip) {
-                            tlr[l] += neg * (dpx * npr - dpy * npi);
-                            tli[l] += neg * (dpx * npi + dpy * npr);
-                        }
-                        pr = npr; pi = npi; neg = -neg;
-                    }
-                }
-            }
-        }
-    }
-    double t5 = now_sec(); timings_out[4] = t5 - t4;
-
-    /* 6. L2L */
-    for (int32_t lv = 2; lv < max_depth; ++lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        double inv_rb = 1.0 / r_lvl[lv];
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            if (is_leaf[b] || tgt_end[b] <= tgt_start[b]) continue;
-            double cx = centers[2 * b], cy = centers[2 * b + 1];
-            for (int32_t ch = 0; ch < 4; ++ch) {
-                int32_t c = children[4 * b + ch];
-                if (c < 0 || tgt_end[c] <= tgt_start[c]) continue;
-                double er = (centers[2 * c] - cx) * inv_rb;
-                double ei = (centers[2 * c + 1] - cy) * inv_rb;
-                double ep_r[76], ep_i[76], rpow[76];
-                ep_r[0] = 1.0; ep_i[0] = 0.0; rpow[0] = 1.0;
-                for (int32_t k = 1; k <= p; ++k) {
-                    ep_r[k] = ep_r[k - 1] * er - ep_i[k - 1] * ei;
-                    ep_i[k] = ep_r[k - 1] * ei + ep_i[k - 1] * er;
-                    rpow[k] = rpow[k - 1] * 0.5;
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *plr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                    const double *pli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double *clr = lc_re + (int64_t)c * box_stride + (int64_t)d * stride;
-                    double *cli = lc_im + (int64_t)c * box_stride + (int64_t)d * stride;
-                    for (int32_t l = 0; l <= p; ++l) {
-                        double acc_r = 0.0, acc_i = 0.0;
-                        for (int32_t k = l; k <= p; ++k) {
-                            double cf = binom[k * bn_dim + l];
-                            double tr = ep_r[k - l], ti = ep_i[k - l];
-                            acc_r += cf * (plr[k] * tr - pli[k] * ti);
-                            acc_i += cf * (plr[k] * ti + pli[k] * tr);
-                        }
-                        clr[l] += rpow[l] * acc_r;
-                        cli[l] += rpow[l] * acc_i;
-                    }
-                }
-            }
-        }
-    }
-    double t6 = now_sec(); timings_out[5] = t6 - t5;
-
-    /* 7. L2P (pg = 1, 2, 3) */
-    #pragma omp parallel for schedule(dynamic, 8)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        double cx = centers[2 * b], cy = centers[2 * b + 1];
-        double inv_rb = 1.0 / r_lvl[level[b]], inv_rb2 = inv_rb * inv_rb;
-        for (int32_t i = t0_b; i < t1_b; ++i) {
-            double wr = (tx[i] - cx) * inv_rb, wi = (ty[i] - cy) * inv_rb;
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                const double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                double pr = tlr[p], pi = tli[p];
-                double dr = (double)p * tlr[p], di = (double)p * tli[p];
-                double hr = (double)(p * (p - 1)) * tlr[p];
-                double hi = (double)(p * (p - 1)) * tli[p];
-                for (int32_t l = p - 1; l >= 0; --l) {
-                    double npr = pr * wr - pi * wi + tlr[l];
-                    double npi = pr * wi + pi * wr + tli[l];
-                    pr = npr; pi = npi;
-                    if (pg >= 2 && l >= 1) {
-                        double ndr = dr * wr - di * wi + (double)l * tlr[l];
-                        double ndi = dr * wi + di * wr + (double)l * tli[l];
-                        dr = ndr; di = ndi;
-                    }
-                    if (pg == 3 && l >= 2) {
-                        double ll1 = (double)(l * (l - 1));
-                        double nhr = hr * wr - hi * wi + ll1 * tlr[l];
-                        double nhi = hr * wi + hi * wr + ll1 * tli[l];
-                        hr = nhr; hi = nhi;
-                    }
-                }
-                pot[(int64_t)d * nt_l + i] += scale * pr;
-                if (pg >= 2) {
-                    double *gp = grad + (int64_t)d * 2 * nt_l;
-                    gp[i] += scale * inv_rb * dr;
-                    gp[nt_l + i] += scale * inv_rb * (-di);
-                }
-                if (pg == 3) {
-                    double *hp = hess + (int64_t)d * 3 * nt_l;
-                    double fxx = scale * inv_rb2 * hr;
-                    double fxy = scale * inv_rb2 * (-hi);
-                    hp[i] += fxx;
-                    hp[nt_l + i] += fxy;
-                    hp[2 * nt_l + i] += -fxx;
-                }
-            }
-        }
-    }
-    double t7 = now_sec(); timings_out[6] = t7 - t6;
-
-    free(binom); free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-    return 0;
-}
-
-/* -------------------------------------------------------------------------
- * 2D Holomorphic Cauchy Far-Field Engine:
- * F(z) = sum_j [ a_j / (z - z_j) + b_j / (z - z_j)^2 ], returns (F, F', F'')
- * Used by AdaptiveBiharmonic2DFMM.evaluate_goursat (zero branch cuts!).
- * ------------------------------------------------------------------------- */
-
-int32_t classical_cauchy2d_far_eval(
-    int32_t p, int32_t nd, int32_t has_a, int32_t has_b, int32_t pg,
-    double root_extent,
-    int32_t n_boxes, int32_t n_leaves, int32_t max_depth,
-    int32_t n_src, int32_t n_tgt,
-    int32_t list3_p2p_thresh, int32_t list4_p2p_thresh,
-    const int32_t *level, const int32_t *children, const uint8_t *is_leaf,
-    const double *centers, const int32_t *level_box_starts,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l2_offs, const int32_t *l2_boxes,
-    const int32_t *l3_offs, const int32_t *l3_boxes,
-    const int32_t *l4_offs, const int32_t *l4_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *ar, const double *ai, const double *br, const double *bi,
-    double *f0r, double *f0i,
-    double *f1r, double *f1i,
-    double *f2r, double *f2i,
-    double *timings_out
-) {
-    /* Multipole: F(z) = sum_{k=1..p} M_k * (r_b / (z - c))^k
-     *   a_j / (z - z_j) = (a_j / r_b) * sum_{k>=1} w_j^{k-1} * (r_b/(z-c))^k
-     *   b_j / (z - z_j)^2 = (b_j / r_b^2) * sum_{k>=2} (k-1) w_j^{k-2} * (r_b/(z-c))^k
-     * Local: F(z) = sum_{l=0..p} L_l * ((z - c) / r_b)^l
-     */
-    const int32_t stride = p + 1;
-    const int64_t box_stride = (int64_t)nd * (int64_t)stride;
-    const int64_t total_coeffs = (int64_t)n_boxes * box_stride;
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-
-    double *mp_re = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *mp_im = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *lc_re = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *lc_im = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    const int32_t bn_dim = 2 * p + 2;
-    double *binom = (double *)calloc((size_t)bn_dim * (size_t)bn_dim, sizeof(double));
-    if (!mp_re || !mp_im || !lc_re || !lc_im || !binom) {
-        free(mp_re); free(mp_im); free(lc_re); free(lc_im); free(binom);
-        return -1;
-    }
-    for (int32_t n = 0; n < bn_dim; ++n) {
-        binom[n * bn_dim + 0] = 1.0;
-        for (int32_t k = 1; k <= n; ++k) {
-            binom[n * bn_dim + k] = binom[(n - 1) * bn_dim + (k - 1)]
-                                  + binom[(n - 1) * bn_dim + k];
-        }
-    }
-    double r_lvl[32];
-    for (int32_t lv = 0; lv <= max_depth + 1; ++lv) {
-        r_lvl[lv] = 0.5 * root_extent / (double)(1LL << lv);
-    }
-
-    /* 1. P2M */
-    double t0 = now_sec();
-    #pragma omp parallel for schedule(dynamic, 8)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t s0 = src_start[b], s1 = src_end[b];
-        if (s1 <= s0) continue;
-        double cx = centers[2 * b], cy = centers[2 * b + 1];
-        double inv_r = 1.0 / r_lvl[level[b]], inv_r2 = inv_r * inv_r;
-        for (int32_t i = s0; i < s1; ++i) {
-            double wr = (sx[i] - cx) * inv_r, wi = (sy[i] - cy) * inv_r;
-            double wp_r[76], wp_i[76];
-            wp_r[0] = 1.0; wp_i[0] = 0.0;
-            for (int32_t k = 1; k <= p; ++k) {
-                wp_r[k] = wp_r[k - 1] * wr - wp_i[k - 1] * wi;
-                wp_i[k] = wp_r[k - 1] * wi + wp_i[k - 1] * wr;
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                double *mr = mp_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                double *mi = mp_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                double ajr = has_a ? (ar[(int64_t)d * ns_l + i] * inv_r) : 0.0;
-                double aji = has_a ? (ai[(int64_t)d * ns_l + i] * inv_r) : 0.0;
-                double bjr = has_b ? (br[(int64_t)d * ns_l + i] * inv_r2) : 0.0;
-                double bji = has_b ? (bi[(int64_t)d * ns_l + i] * inv_r2) : 0.0;
-                for (int32_t k = 1; k <= p; ++k) {
-                    if (has_a) {
-                        mr[k] += ajr * wp_r[k - 1] - aji * wp_i[k - 1];
-                        mi[k] += ajr * wp_i[k - 1] + aji * wp_r[k - 1];
-                    }
-                    if (has_b && k >= 2) {
-                        double km1 = (double)(k - 1);
-                        mr[k] += km1 * (bjr * wp_r[k - 2] - bji * wp_i[k - 2]);
-                        mi[k] += km1 * (bjr * wp_i[k - 2] + bji * wp_r[k - 2]);
-                    }
-                }
-            }
-        }
-    }
-    double t1 = now_sec(); timings_out[0] = t1 - t0;
-
-    /* 2. M2M (identical to Laplace with a0 = 0!) */
-    for (int32_t lv = max_depth - 1; lv >= 2; --lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        double inv_rb = 1.0 / r_lvl[lv];
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            if (is_leaf[b] || src_end[b] <= src_start[b]) continue;
-            double cx = centers[2 * b], cy = centers[2 * b + 1];
-            for (int32_t ch = 0; ch < 4; ++ch) {
-                int32_t c = children[4 * b + ch];
-                if (c < 0 || src_end[c] <= src_start[c]) continue;
-                double zr = (centers[2 * c] - cx) * inv_rb;
-                double zi = (centers[2 * c + 1] - cy) * inv_rb;
-                double zpow_r[76], zpow_i[76], rpow[76];
-                zpow_r[0] = 1.0; zpow_i[0] = 0.0; rpow[0] = 1.0;
-                for (int32_t k = 1; k <= p; ++k) {
-                    zpow_r[k] = zpow_r[k - 1] * zr - zpow_i[k - 1] * zi;
-                    zpow_i[k] = zpow_r[k - 1] * zi + zpow_i[k - 1] * zr;
-                    rpow[k] = rpow[k - 1] * 0.5;
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *cmr = mp_re + (int64_t)c * box_stride + (int64_t)d * stride;
-                    const double *cmi = mp_im + (int64_t)c * box_stride + (int64_t)d * stride;
-                    double *pmr = mp_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double *pmi = mp_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                    for (int32_t k = 1; k <= p; ++k) {
-                        double acc_r = 0.0, acc_i = 0.0;
-                        for (int32_t m = 1; m <= k; ++m) {
-                            double cf = binom[(k - 1) * bn_dim + (m - 1)] * rpow[m];
-                            double sr = cmr[m] * cf, si = cmi[m] * cf;
-                            double tr = zpow_r[k - m], ti = zpow_i[k - m];
-                            acc_r += sr * tr - si * ti;
-                            acc_i += sr * ti + si * tr;
-                        }
-                        pmr[k] += acc_r; pmi[k] += acc_i;
-                    }
-                }
-            }
-        }
-    }
-    double t2 = now_sec(); timings_out[1] = t2 - t1;
-
-    /* 3. List-2 M2L (identical to Laplace with a0 = 0!) */
-    #pragma omp parallel for schedule(dynamic, 8)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l2_offs[b], le = l2_offs[b + 1];
-        if (le <= ls) continue;
-        double bx = centers[2 * b], by = centers[2 * b + 1];
-        double rb = r_lvl[level[b]];
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l2_boxes[ki];
-            double z0r = bx - centers[2 * s], z0i = by - centers[2 * s + 1];
-            double r02 = z0r * z0r + z0i * z0i;
-            double ur = rb * z0r / r02, ui = -rb * z0i / r02;
-            double up_r[76], up_i[76];
-            up_r[0] = 1.0; up_i[0] = 0.0;
-            for (int32_t k = 1; k <= p; ++k) {
-                up_r[k] = up_r[k - 1] * ur - up_i[k - 1] * ui;
-                up_i[k] = up_r[k - 1] * ui + up_i[k - 1] * ur;
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * stride;
-                const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * stride;
-                double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                double amu_r[76], amu_i[76];
-                for (int32_t m = 1; m <= p; ++m) {
-                    amu_r[m] = smr[m] * up_r[m] - smi[m] * up_i[m];
-                    amu_i[m] = smr[m] * up_i[m] + smi[m] * up_r[m];
-                }
-                double b0r = 0.0, b0i = 0.0;
-                for (int32_t m = 1; m <= p; ++m) { b0r += amu_r[m]; b0i += amu_i[m]; }
-                tlr[0] += b0r; tli[0] += b0i;
-                double neg = -1.0;
-                for (int32_t l = 1; l <= p; ++l) {
-                    double sr = 0.0, si = 0.0;
-                    for (int32_t m = 1; m <= p; ++m) {
-                        double c = binom[(m + l - 1) * bn_dim + l];
-                        sr += c * amu_r[m]; si += c * amu_i[m];
-                    }
-                    sr *= neg; si *= neg;
-                    tlr[l] += sr * up_r[l] - si * up_i[l];
-                    tli[l] += sr * up_i[l] + si * up_r[l];
-                    neg = -neg;
-                }
-            }
-        }
-    }
-    double t3 = now_sec(); timings_out[2] = t3 - t2;
-
-    /* 4. List-3 M2P */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t ls = l3_offs[b], le = l3_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l3_boxes[ki];
-            int32_t s0 = src_start[s], s1 = src_end[s];
-            if (s1 - s0 <= list3_p2p_thresh) {
-                for (int32_t d = 0; d < nd; ++d) {
-                    for (int32_t i = t0_b; i < t1_b; ++i) {
-                        double u0r = 0.0, u0i = 0.0, u1r = 0.0, u1i = 0.0, u2r = 0.0, u2i = 0.0;
-                        for (int32_t j = s0; j < s1; ++j) {
-                            double dx = tx[i] - sx[j], dy = ty[i] - sy[j];
-                            double r2 = dx * dx + dy * dy;
-                            if (r2 == 0.0) continue;
-                            double z1r = dx / r2, z1i = -dy / r2;
-                            double z2r = z1r * z1r - z1i * z1i, z2i = 2.0 * z1r * z1i;
-                            double z3r = z2r * z1r - z2i * z1i, z3i = z2r * z1i + z2i * z1r;
-                            double z4r = z2r * z2r - z2i * z2i, z4i = 2.0 * z2r * z2i;
-                            if (has_a) {
-                                double ajr = ar[(int64_t)d * ns_l + j], aji = ai[(int64_t)d * ns_l + j];
-                                u0r += ajr * z1r - aji * z1i; u0i += ajr * z1i + aji * z1r;
-                                if (pg >= 2) { u1r -= ajr * z2r - aji * z2i; u1i -= ajr * z2i + aji * z2r; }
-                                if (pg == 3) { u2r += 2.0 * (ajr * z3r - aji * z3i); u2i += 2.0 * (ajr * z3i + aji * z3r); }
-                            }
-                            if (has_b) {
-                                double bjr = br[(int64_t)d * ns_l + j], bji = bi[(int64_t)d * ns_l + j];
-                                u0r += bjr * z2r - bji * z2i; u0i += bjr * z2i + bji * z2r;
-                                if (pg >= 2) { u1r -= 2.0 * (bjr * z3r - bji * z3i); u1i -= 2.0 * (bjr * z3i + bji * z3r); }
-                                if (pg == 3) { u2r += 6.0 * (bjr * z4r - bji * z4i); u2i += 6.0 * (bjr * z4i + bji * z4r); }
-                            }
-                        }
-                        int64_t oid = (int64_t)d * nt_l + i;
-                        f0r[oid] += u0r; f0i[oid] += u0i;
-                        if (pg >= 2) { f1r[oid] += u1r; f1i[oid] += u1i; }
-                        if (pg == 3) { f2r[oid] += u2r; f2i[oid] += u2i; }
-                    }
-                }
-                continue;
-            }
-            double scx = centers[2 * s], scy = centers[2 * s + 1];
-            double rs = r_lvl[level[s]], inv_rs = 1.0 / rs, inv_rs2 = inv_rs * inv_rs;
-            for (int32_t i = t0_b; i < t1_b; ++i) {
-                double dx = tx[i] - scx, dy = ty[i] - scy;
-                double r2 = dx * dx + dy * dy;
-                double wr = rs * dx / r2, wi = -rs * dy / r2;
-                double w2r = wr * wr - wi * wi, w2i = 2.0 * wr * wi;
-                double w3r = w2r * wr - w2i * wi, w3i = w2r * wi + w2i * wr;
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * stride;
-                    const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * stride;
-                    double pr = smr[p], pi = smi[p];
-                    double dr = (double)p * smr[p], di = (double)p * smi[p];
-                    double hr = (double)(p * (p + 1)) * smr[p], hi = (double)(p * (p + 1)) * smi[p];
-                    for (int32_t k = p - 1; k >= 1; --k) {
-                        double npr = pr * wr - pi * wi + smr[k];
-                        double npi = pr * wi + pi * wr + smi[k];
-                        pr = npr; pi = npi;
-                        if (pg >= 2) {
-                            double ndr = dr * wr - di * wi + (double)k * smr[k];
-                            double ndi = dr * wi + di * wr + (double)k * smi[k];
-                            dr = ndr; di = ndi;
-                        }
-                        if (pg == 3) {
-                            double kk1 = (double)(k * (k + 1));
-                            double nhr = hr * wr - hi * wi + kk1 * smr[k];
-                            double nhi = hr * wi + hi * wr + kk1 * smi[k];
-                            hr = nhr; hi = nhi;
-                        }
-                    }
-                    int64_t oid = (int64_t)d * nt_l + i;
-                    f0r[oid] += pr * wr - pi * wi;
-                    f0i[oid] += pr * wi + pi * wr;
-                    if (pg >= 2) {
-                        f1r[oid] -= inv_rs * (dr * w2r - di * w2i);
-                        f1i[oid] -= inv_rs * (dr * w2i + di * w2r);
-                    }
-                    if (pg == 3) {
-                        f2r[oid] += inv_rs2 * (hr * w3r - hi * w3i);
-                        f2i[oid] += inv_rs2 * (hr * w3i + hi * w3r);
-                    }
-                }
-            }
-        }
-    }
-    double t4 = now_sec(); timings_out[3] = t4 - t3;
-
-    /* 5. List-4 P2L */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l4_offs[b], le = l4_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (is_leaf[b] && (t1_b - t0_b) <= list4_p2p_thresh) {
-            for (int32_t ki = ls; ki < le; ++ki) {
-                int32_t s = l4_boxes[ki];
-                int32_t s0 = src_start[s], s1 = src_end[s];
-                for (int32_t d = 0; d < nd; ++d) {
-                    for (int32_t i = t0_b; i < t1_b; ++i) {
-                        double u0r = 0.0, u0i = 0.0, u1r = 0.0, u1i = 0.0, u2r = 0.0, u2i = 0.0;
-                        for (int32_t j = s0; j < s1; ++j) {
-                            double dx = tx[i] - sx[j], dy = ty[i] - sy[j];
-                            double r2 = dx * dx + dy * dy;
-                            if (r2 == 0.0) continue;
-                            double z1r = dx / r2, z1i = -dy / r2;
-                            double z2r = z1r * z1r - z1i * z1i, z2i = 2.0 * z1r * z1i;
-                            double z3r = z2r * z1r - z2i * z1i, z3i = z2r * z1i + z2i * z1r;
-                            double z4r = z2r * z2r - z2i * z2i, z4i = 2.0 * z2r * z2i;
-                            if (has_a) {
-                                double ajr = ar[(int64_t)d * ns_l + j], aji = ai[(int64_t)d * ns_l + j];
-                                u0r += ajr * z1r - aji * z1i; u0i += ajr * z1i + aji * z1r;
-                                if (pg >= 2) { u1r -= ajr * z2r - aji * z2i; u1i -= ajr * z2i + aji * z2r; }
-                                if (pg == 3) { u2r += 2.0 * (ajr * z3r - aji * z3i); u2i += 2.0 * (ajr * z3i + aji * z3r); }
-                            }
-                            if (has_b) {
-                                double bjr = br[(int64_t)d * ns_l + j], bji = bi[(int64_t)d * ns_l + j];
-                                u0r += bjr * z2r - bji * z2i; u0i += bjr * z2i + bji * z2r;
-                                if (pg >= 2) { u1r -= 2.0 * (bjr * z3r - bji * z3i); u1i -= 2.0 * (bjr * z3i + bji * z3r); }
-                                if (pg == 3) { u2r += 6.0 * (bjr * z4r - bji * z4i); u2i += 6.0 * (bjr * z4i + bji * z4r); }
-                            }
-                        }
-                        int64_t oid = (int64_t)d * nt_l + i;
-                        f0r[oid] += u0r; f0i[oid] += u0i;
-                        if (pg >= 2) { f1r[oid] += u1r; f1i[oid] += u1i; }
-                        if (pg == 3) { f2r[oid] += u2r; f2i[oid] += u2i; }
-                    }
-                }
-            }
-            continue;
-        }
-        double bx = centers[2 * b], by = centers[2 * b + 1];
-        double rb = r_lvl[level[b]], inv_rb = 1.0 / rb, inv_rb2 = inv_rb * inv_rb;
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l4_boxes[ki];
-            for (int32_t j = src_start[s]; j < src_end[s]; ++j) {
-                double z0r = bx - sx[j], z0i = by - sy[j];
-                double r2 = z0r * z0r + z0i * z0i;
-                double ur = rb * z0r / r2, ui = -rb * z0i / r2;
-                double up_r[78], up_i[78];
-                up_r[0] = 1.0; up_i[0] = 0.0;
-                for (int32_t k = 1; k <= p + 2; ++k) {
-                    up_r[k] = up_r[k - 1] * ur - up_i[k - 1] * ui;
-                    up_i[k] = up_r[k - 1] * ui + up_i[k - 1] * ur;
-                }
-                /* a / (z0 + w*rb) = (a/rb) * sum_{l>=0} (-1)^l u^{l+1} w^l
-                 * b / (z0 + w*rb)^2 = (b/rb^2) * sum_{l>=0} (-1)^l (l+1) u^{l+2} w^l */
-                for (int32_t d = 0; d < nd; ++d) {
-                    double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double ajr = has_a ? (ar[(int64_t)d * ns_l + j] * inv_rb) : 0.0;
-                    double aji = has_a ? (ai[(int64_t)d * ns_l + j] * inv_rb) : 0.0;
-                    double bjr = has_b ? (br[(int64_t)d * ns_l + j] * inv_rb2) : 0.0;
-                    double bji = has_b ? (bi[(int64_t)d * ns_l + j] * inv_rb2) : 0.0;
-                    double neg = 1.0;
-                    for (int32_t l = 0; l <= p; ++l) {
-                        if (has_a) {
-                            tlr[l] += neg * (ajr * up_r[l + 1] - aji * up_i[l + 1]);
-                            tli[l] += neg * (ajr * up_i[l + 1] + aji * up_r[l + 1]);
-                        }
-                        if (has_b) {
-                            double f = neg * (double)(l + 1);
-                            tlr[l] += f * (bjr * up_r[l + 2] - bji * up_i[l + 2]);
-                            tli[l] += f * (bjr * up_i[l + 2] + bji * up_r[l + 2]);
-                        }
-                        neg = -neg;
-                    }
-                }
-            }
-        }
-    }
-    double t5 = now_sec(); timings_out[4] = t5 - t4;
-
-    /* 6. L2L */
-    for (int32_t lv = 2; lv < max_depth; ++lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        double inv_rb = 1.0 / r_lvl[lv];
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            if (is_leaf[b] || tgt_end[b] <= tgt_start[b]) continue;
-            double cx = centers[2 * b], cy = centers[2 * b + 1];
-            for (int32_t ch = 0; ch < 4; ++ch) {
-                int32_t c = children[4 * b + ch];
-                if (c < 0 || tgt_end[c] <= tgt_start[c]) continue;
-                double er = (centers[2 * c] - cx) * inv_rb;
-                double ei = (centers[2 * c + 1] - cy) * inv_rb;
-                double ep_r[76], ep_i[76], rpow[76];
-                ep_r[0] = 1.0; ep_i[0] = 0.0; rpow[0] = 1.0;
-                for (int32_t k = 1; k <= p; ++k) {
-                    ep_r[k] = ep_r[k - 1] * er - ep_i[k - 1] * ei;
-                    ep_i[k] = ep_r[k - 1] * ei + ep_i[k - 1] * er;
-                    rpow[k] = rpow[k - 1] * 0.5;
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *plr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                    const double *pli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                    double *clr = lc_re + (int64_t)c * box_stride + (int64_t)d * stride;
-                    double *cli = lc_im + (int64_t)c * box_stride + (int64_t)d * stride;
-                    for (int32_t l = 0; l <= p; ++l) {
-                        double acc_r = 0.0, acc_i = 0.0;
-                        for (int32_t k = l; k <= p; ++k) {
-                            double cf = binom[k * bn_dim + l];
-                            double tr = ep_r[k - l], ti = ep_i[k - l];
-                            acc_r += cf * (plr[k] * tr - pli[k] * ti);
-                            acc_i += cf * (plr[k] * ti + pli[k] * tr);
-                        }
-                        clr[l] += rpow[l] * acc_r;
-                        cli[l] += rpow[l] * acc_i;
-                    }
-                }
-            }
-        }
-    }
-    double t6 = now_sec(); timings_out[5] = t6 - t5;
-
-    /* 7. L2P */
-    #pragma omp parallel for schedule(dynamic, 8)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        double cx = centers[2 * b], cy = centers[2 * b + 1];
-        double inv_rb = 1.0 / r_lvl[level[b]], inv_rb2 = inv_rb * inv_rb;
-        for (int32_t i = t0_b; i < t1_b; ++i) {
-            double wr = (tx[i] - cx) * inv_rb, wi = (ty[i] - cy) * inv_rb;
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * stride;
-                const double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * stride;
-                double pr = tlr[p], pi = tli[p];
-                double dr = (double)p * tlr[p], di = (double)p * tli[p];
-                double hr = (double)(p * (p - 1)) * tlr[p];
-                double hi = (double)(p * (p - 1)) * tli[p];
-                for (int32_t l = p - 1; l >= 0; --l) {
-                    double npr = pr * wr - pi * wi + tlr[l];
-                    double npi = pr * wi + pi * wr + tli[l];
-                    pr = npr; pi = npi;
-                    if (pg >= 2 && l >= 1) {
-                        double ndr = dr * wr - di * wi + (double)l * tlr[l];
-                        double ndi = dr * wi + di * wr + (double)l * tli[l];
-                        dr = ndr; di = ndi;
-                    }
-                    if (pg == 3 && l >= 2) {
-                        double ll1 = (double)(l * (l - 1));
-                        double nhr = hr * wr - hi * wi + ll1 * tlr[l];
-                        double nhi = hr * wi + hi * wr + ll1 * tli[l];
-                        hr = nhr; hi = nhi;
-                    }
-                }
-                int64_t oid = (int64_t)d * nt_l + i;
-                f0r[oid] += pr; f0i[oid] += pi;
-                if (pg >= 2) { f1r[oid] += inv_rb * dr; f1i[oid] += inv_rb * di; }
-                if (pg == 3) { f2r[oid] += inv_rb2 * hr; f2i[oid] += inv_rb2 * hi; }
-            }
-        }
-    }
-    double t7 = now_sec(); timings_out[6] = t7 - t6;
-
-    free(binom); free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-    return 0;
-}
-
-/* -------------------------------------------------------------------------
- * 2D Yukawa & Helmholtz Far-Field Engine (pg = 1, 2, 3; Wirtinger Hessian!)
- * ------------------------------------------------------------------------- */
-
-int32_t classical_bessel2d_far_eval(
-    int32_t is_helm, int32_t p, int32_t nd,
-    int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr_val, double ki_val, double scale_re, double scale_im,
-    double root_extent,
-    int32_t n_boxes, int32_t n_leaves, int32_t max_depth,
-    int32_t n_src, int32_t n_tgt,
-    int32_t list3_p2p_thresh, int32_t list4_p2p_thresh,
-    const int32_t *level, const int32_t *children, const uint8_t *is_leaf,
-    const int32_t *coords_int, const double *centers,
-    const int32_t *level_box_starts, const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l2_offs, const int32_t *l2_boxes,
-    const int32_t *l3_offs, const int32_t *l3_boxes,
-    const int32_t *l4_offs, const int32_t *l4_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *qr, const double *qi, const double *dip_r, const double *dip_i,
-    double *pot_r, double *pot_i, double *grad_r, double *grad_i,
-    double *hess_r, double *hess_i, double *timings_out
-) {
-    const int32_t n_m = 2 * p + 1;
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_m;
-    const int64_t total_coeffs = (int64_t)n_boxes * box_stride;
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const double kmag = hypot(kr_val, ki_val);
-    /* k^2 / 4 and laplacian/2 = (-k^2/2 for helm, +kappa^2/2 for yukawa) */
-    const double k2r = kr_val * kr_val - ki_val * ki_val;
-    const double k2i = 2.0 * kr_val * ki_val;
-    const double lap2_r = is_helm ? (-0.5 * k2r) : (0.5 * k2r);
-    const double lap2_i = is_helm ? (-0.5 * k2i) : 0.0;
-
-    double *mp_re = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *mp_im = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *lc_re = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    double *lc_im = (double *)calloc((size_t)total_coeffs, sizeof(double));
-    if (!mp_re || !mp_im || !lc_re || !lc_im) {
-        free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-        return -1;
-    }
-
-    double r_lvl[32], s_lvl[32];
-    for (int32_t lv = 0; lv <= max_depth + 1; ++lv) {
-        r_lvl[lv] = 0.5 * root_extent / (double)(1LL << lv);
-        double ks = kmag * r_lvl[lv];
-        if (ks < 1.0e-12) ks = 1.0e-12;
-        s_lvl[lv] = (ks < 1.0) ? ks : 1.0;
-    }
-
-    /* 1. P2M */
-    double t0 = now_sec();
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t s0 = src_start[b], s1 = src_end[b];
-        if (s1 <= s0) continue;
-        double cx = centers[2 * b], cy = centers[2 * b + 1];
-        double sb = s_lvl[level[b]], inv_sb = 1.0 / sb;
-        double kds_r = kr_val * inv_sb, kds_i = ki_val * inv_sb;
-        double kms_r = kr_val * sb, kms_i = ki_val * sb;
-        double rr_buf[76], ri_buf[76], cr_buf[76], sr_buf[76];
-        double fr[160], fi[160];
-        int32_t off = p + 1;
-        for (int32_t i = s0; i < s1; ++i) {
-            double dx = sx[i] - cx, dy = sy[i] - cy;
-            double rho = hypot(dx, dy);
-            double c1 = (rho > 0.0) ? (dx / rho) : 1.0;
-            double s1_a = (rho > 0.0) ? (dy / rho) : 0.0;
-            cr_buf[0] = 1.0; sr_buf[0] = 0.0;
-            for (int32_t n = 1; n <= p + 1; ++n) {
-                cr_buf[n] = cr_buf[n - 1] * c1 - sr_buf[n - 1] * s1_a;
-                sr_buf[n] = sr_buf[n - 1] * c1 + cr_buf[n - 1] * s1_a;
-            }
-            if (!is_helm) {
-                eval_scaled_bessel_i_2d(p + 1, kr_val * rho, sb, rr_buf);
-                for (int32_t n = 0; n <= p + 1; ++n) ri_buf[n] = 0.0;
-            } else {
-                eval_scaled_bessel_j_2d_cplx(p + 1, kr_val * rho, ki_val * rho, sb, rr_buf, ri_buf);
-            }
-            for (int32_t n = -(p + 1); n <= p + 1; ++n) {
-                int32_t an = n < 0 ? -n : n;
-                double sg = (is_helm && n < 0 && (an & 1)) ? -1.0 : 1.0;
-                double er = cr_buf[an], ei = (n >= 0) ? (-sr_buf[an]) : sr_buf[an];
-                double br = sg * rr_buf[an], bi = sg * ri_buf[an];
-                fr[n + off] = br * er - bi * ei;
-                fi[n + off] = br * ei + bi * er;
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                double *mr = mp_re + (int64_t)b * box_stride + (int64_t)d * n_m;
-                double *mi = mp_im + (int64_t)b * box_stride + (int64_t)d * n_m;
-                if (has_chg) {
-                    double qjr = qr[(int64_t)d * ns_l + i];
-                    double qji = (is_helm && qi) ? qi[(int64_t)d * ns_l + i] : 0.0;
-                    for (int32_t n = -p; n <= p; ++n) {
-                        double vr = fr[n + off], vi = fi[n + off];
-                        mr[n + p] += qjr * vr - qji * vi;
-                        mi[n + p] += qjr * vi + qji * vr;
-                    }
-                }
-                if (has_dip) {
-                    const double *dpr = dip_r + (int64_t)d * 2 * ns_l;
-                    const double *dpi = (is_helm && dip_i) ? (dip_i + (int64_t)d * 2 * ns_l) : NULL;
-                    double dxr = dpr[i], dyr = dpr[ns_l + i];
-                    double dxi = dpi ? dpi[i] : 0.0, dyi = dpi ? dpi[ns_l + i] : 0.0;
-                    double dpr_p = 0.5 * (dxr - dyi), dpi_p = 0.5 * (dxi + dyr);
-                    double dpr_m = 0.5 * (dxr + dyi), dpi_m = 0.5 * (dxi - dyr);
-                    double sign_p = is_helm ? -1.0 : 1.0;
-                    for (int32_t n = -p; n <= p; ++n) {
-                        int32_t an = n < 0 ? -n : n;
-                        int32_t am1 = (n - 1) < 0 ? -(n - 1) : (n - 1);
-                        int32_t ap1 = (n + 1) < 0 ? -(n + 1) : (n + 1);
-                        double km_r = (am1 < an) ? kds_r : kms_r;
-                        double km_i = (am1 < an) ? kds_i : kms_i;
-                        double kp_r = (ap1 < an) ? kds_r : kms_r;
-                        double kp_i = (ap1 < an) ? kds_i : kms_i;
-                        double vm_r = dpr_m * fr[n - 1 + off] - dpi_m * fi[n - 1 + off];
-                        double vm_i = dpr_m * fi[n - 1 + off] + dpi_m * fr[n - 1 + off];
-                        double vp_r = sign_p * (dpr_p * fr[n + 1 + off] - dpi_p * fi[n + 1 + off]);
-                        double vp_i = sign_p * (dpr_p * fi[n + 1 + off] + dpi_p * fr[n + 1 + off]);
-                        mr[n + p] += (km_r * vm_r - km_i * vm_i) + (kp_r * vp_r - kp_i * vp_i);
-                        mi[n + p] += (km_r * vm_i + km_i * vm_r) + (kp_r * vp_i + kp_i * vp_r);
-                    }
-                }
-            }
-        }
-    }
-    double t1 = now_sec(); timings_out[0] = t1 - t0;
-
-    /* 2. M2M */
-    for (int32_t lv = max_depth - 1; lv >= 2; --lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        double rp = r_lvl[lv], sp = s_lvl[lv], sc = s_lvl[lv + 1];
-        double rho = 0.5 * sqrt(2.0) * rp;
-        double rr_m[152], ri_m[152];
-        if (!is_helm) {
-            eval_scaled_bessel_i_2d(2 * p, kr_val * rho, sp, rr_m);
-            for (int32_t k = 0; k <= 2 * p; ++k) ri_m[k] = 0.0;
-        } else {
-            eval_scaled_bessel_j_2d_cplx(2 * p, kr_val * rho, ki_val * rho, sp, rr_m, ri_m);
-        }
-        double *tr_m2m = (double *)malloc((size_t)(4 * n_m * n_m) * sizeof(double));
-        double *ti_m2m = (double *)malloc((size_t)(4 * n_m * n_m) * sizeof(double));
-        if (!tr_m2m || !ti_m2m) {
-            free(tr_m2m); free(ti_m2m); free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-            return -1;
-        }
-        double ratio = sc / sp;
-        for (int32_t ch = 0; ch < 4; ++ch) {
-            double dx = (ch & 1) ? 0.5 * rp : -0.5 * rp;
-            double dy = (ch & 2) ? 0.5 * rp : -0.5 * rp;
-            double phi = atan2(dy, dx);
-            for (int32_t n = -p; n <= p; ++n) {
-                int32_t an = n < 0 ? -n : n;
-                for (int32_t m = -p; m <= p; ++m) {
-                    int32_t am = m < 0 ? -m : m;
-                    int32_t dnm = n - m;
-                    int32_t ad = dnm < 0 ? -dnm : dnm;
-                    double sg = (is_helm && dnm < 0 && (ad & 1)) ? -1.0 : 1.0;
-                    double sc_f = pow_int_pos(ratio, am) * pow_int_pos(sp, am + ad - an) * sg;
-                    double ang = -(double)dnm * phi;
-                    double ca = cos(ang), sa = sin(ang);
-                    double br = sc_f * rr_m[ad], bi = sc_f * ri_m[ad];
-                    int32_t idx = (ch * n_m + (n + p)) * n_m + (m + p);
-                    tr_m2m[idx] = br * ca - bi * sa;
-                    ti_m2m[idx] = br * sa + bi * ca;
-                }
-            }
-        }
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            if (is_leaf[b] || src_end[b] <= src_start[b]) continue;
-            for (int32_t ch = 0; ch < 4; ++ch) {
-                int32_t c = children[4 * b + ch];
-                if (c < 0 || src_end[c] <= src_start[c]) continue;
-                const double *tr = tr_m2m + ch * n_m * n_m;
-                const double *ti = ti_m2m + ch * n_m * n_m;
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *cmr = mp_re + (int64_t)c * box_stride + (int64_t)d * n_m;
-                    const double *cmi = mp_im + (int64_t)c * box_stride + (int64_t)d * n_m;
-                    double *pmr = mp_re + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    double *pmi = mp_im + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    for (int32_t n = 0; n < n_m; ++n) {
-                        const double *tr_r = tr + n * n_m, *ti_r = ti + n * n_m;
-                        double ar = 0.0, ai = 0.0;
-                        for (int32_t m = 0; m < n_m; ++m) {
-                            ar += tr_r[m] * cmr[m] - ti_r[m] * cmi[m];
-                            ai += tr_r[m] * cmi[m] + ti_r[m] * cmr[m];
-                        }
-                        pmr[n] += ar; pmi[n] += ai;
-                    }
-                }
-            }
-        }
-        free(tr_m2m); free(ti_m2m);
-    }
-    double t2 = now_sec(); timings_out[1] = t2 - t1;
-
-    /* 3. List-2 M2L */
-    for (int32_t lv = 2; lv <= max_depth; ++lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        if (b1 <= b0) continue;
-        double h_lv = 2.0 * r_lvl[lv], sl = s_lvl[lv];
-        double *m2l_r = (double *)calloc((size_t)(49 * n_m * n_m), sizeof(double));
-        double *m2l_i = (double *)calloc((size_t)(49 * n_m * n_m), sizeof(double));
-        if (!m2l_r || !m2l_i) {
-            free(m2l_r); free(m2l_i); free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-            return -1;
-        }
-        double ur[152], ui[152];
-        for (int32_t dx_i = -3; dx_i <= 3; ++dx_i) {
-            for (int32_t dy_i = -3; dy_i <= 3; ++dy_i) {
-                if (dx_i >= -1 && dx_i <= 1 && dy_i >= -1 && dy_i <= 1) continue;
-                int32_t slot = (dx_i + 3) * 7 + (dy_i + 3);
-                double rx = (double)dx_i * h_lv, ry = (double)dy_i * h_lv;
-                double R = hypot(rx, ry), alpha = atan2(ry, rx);
-                if (!is_helm) {
-                    eval_scaled_bessel_k_2d(2 * p, kr_val * R, sl, ur);
-                    for (int32_t k = 0; k <= 2 * p; ++k) ui[k] = 0.0;
-                } else {
-                    eval_scaled_hankel1_2d_cplx(2 * p, kr_val * R, ki_val * R, sl, ur, ui);
-                }
-                double *tr = m2l_r + slot * n_m * n_m, *ti = m2l_i + slot * n_m * n_m;
-                for (int32_t l = -p; l <= p; ++l) {
-                    int32_t al = l < 0 ? -l : l;
-                    double lsgn = (!is_helm && (al & 1)) ? -1.0 : 1.0;
-                    for (int32_t n = -p; n <= p; ++n) {
-                        int32_t an = n < 0 ? -n : n;
-                        int32_t dnl = n - l, ad = dnl < 0 ? -dnl : dnl;
-                        double sg = (is_helm && dnl < 0 && (ad & 1)) ? -1.0 : 1.0;
-                        double cf = lsgn * sg * pow_int_pos(sl, al + an - ad);
-                        double ang = (double)dnl * alpha;
-                        double ca = cos(ang), sa = sin(ang);
-                        double br = cf * ur[ad], bi = cf * ui[ad];
-                        tr[(l + p) * n_m + (n + p)] = br * ca - bi * sa;
-                        ti[(l + p) * n_m + (n + p)] = br * sa + bi * ca;
-                    }
-                }
-            }
-        }
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            int32_t ls = l2_offs[b], le = l2_offs[b + 1];
-            if (le <= ls) continue;
-            int32_t bix = coords_int[2 * b], biy = coords_int[2 * b + 1];
-            for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-                int32_t s = l2_boxes[ki_i];
-                int32_t dx_i = bix - coords_int[2 * s], dy_i = biy - coords_int[2 * s + 1];
-                int32_t slot = (dx_i + 3) * 7 + (dy_i + 3);
-                const double *tr = m2l_r + slot * n_m * n_m, *ti = m2l_i + slot * n_m * n_m;
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * n_m;
-                    const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * n_m;
-                    double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    for (int32_t l = 0; l < n_m; ++l) {
-                        const double *tr_r = tr + l * n_m, *ti_r = ti + l * n_m;
-                        double ar = 0.0, ai = 0.0;
-                        for (int32_t n = 0; n < n_m; ++n) {
-                            ar += tr_r[n] * smr[n] - ti_r[n] * smi[n];
-                            ai += tr_r[n] * smi[n] + ti_r[n] * smr[n];
-                        }
-                        tlr[l] += ar; tli[l] += ai;
-                    }
-                }
-            }
-        }
-        free(m2l_r); free(m2l_i);
-    }
-    double t3 = now_sec(); timings_out[2] = t3 - t2;
-
-    /* 4. List-3 M2P (pg = 1, 2, 3) */
-    const int32_t pad = (pg == 3) ? 2 : 1;
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t ls = l3_offs[b], le = l3_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-            int32_t s = l3_boxes[ki_i];
-            int32_t s0 = src_start[s], s1 = src_end[s];
-            if (s1 - s0 <= list3_p2p_thresh) {
-                if (!is_helm) {
-                    p2p_2d_real_range_pg3(
-                        1, nd, has_chg, has_dip, pg, kr_val, scale_re,
-                        t0_b, t1_b, s0, s1, n_src, n_tgt, tx, ty, sx, sy,
-                        qr, dip_r, pot_r, grad_r, hess_r
-                    );
-                } else {
-                    p2p_2d_helm_range_pg3(
-                        nd, has_chg, has_dip, pg, kr_val, ki_val, scale_re, scale_im,
-                        t0_b, t1_b, s0, s1, n_src, n_tgt, tx, ty, sx, sy,
-                        qr, qi, dip_r, dip_i, pot_r, pot_i, grad_r, grad_i, hess_r, hess_i
-                    );
-                }
-                continue;
-            }
-            double scx = centers[2 * s], scy = centers[2 * s + 1];
-            double ss = s_lvl[level[s]], inv_ss = 1.0 / ss;
-            double ss2 = ss * ss, inv_ss2 = inv_ss * inv_ss;
-            double kds_r = 0.5 * kr_val * inv_ss, kds_i = 0.5 * ki_val * inv_ss;
-            double kms_r = 0.5 * kr_val * ss, kms_i = 0.5 * ki_val * ss;
-            double qk2_r = 0.25 * k2r, qk2_i = 0.25 * k2i;
-            double ur[78], ui[78], cr_b[78], sr_b[78];
-            double fr[164], fi[164];
-            int32_t off = p + pad;
-            for (int32_t i = t0_b; i < t1_b; ++i) {
-                double dx = tx[i] - scx, dy = ty[i] - scy;
-                double r = hypot(dx, dy);
-                double c1 = dx / r, s1_a = dy / r;
-                cr_b[0] = 1.0; sr_b[0] = 0.0;
-                for (int32_t n = 1; n <= p + pad; ++n) {
-                    cr_b[n] = cr_b[n - 1] * c1 - sr_b[n - 1] * s1_a;
-                    sr_b[n] = sr_b[n - 1] * c1 + cr_b[n - 1] * s1_a;
-                }
-                if (!is_helm) {
-                    eval_scaled_bessel_k_2d(p + pad, kr_val * r, ss, ur);
-                    for (int32_t n = 0; n <= p + pad; ++n) ui[n] = 0.0;
-                } else {
-                    eval_scaled_hankel1_2d_cplx(p + pad, kr_val * r, ki_val * r, ss, ur, ui);
-                }
-                for (int32_t n = -(p + pad); n <= p + pad; ++n) {
-                    int32_t an = n < 0 ? -n : n;
-                    double sg = (is_helm && n < 0 && (an & 1)) ? -1.0 : 1.0;
-                    double er = cr_b[an], ei = (n >= 0) ? sr_b[an] : -sr_b[an];
-                    double br = sg * ur[an], bi = sg * ui[an];
-                    fr[n + off] = br * er - bi * ei;
-                    fi[n + off] = br * ei + bi * er;
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * n_m;
-                    const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * n_m;
-                    double upr = 0.0, upi = 0.0;
-                    double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0;
-                    double dz2r = 0.0, dz2i = 0.0, dzb2r = 0.0, dzb2i = 0.0;
-                    for (int32_t n = -p; n <= p; ++n) {
-                        double mr = smr[n + p], mi = smi[n + p];
-                        double vr = fr[n + off], vi = fi[n + off];
-                        upr += mr * vr - mi * vi;
-                        upi += mr * vi + mi * vr;
-                        if (pg >= 2) {
-                            int32_t an = n < 0 ? -n : n;
-                            int32_t am1 = (n - 1) < 0 ? -(n - 1) : (n - 1);
-                            int32_t ap1 = (n + 1) < 0 ? -(n + 1) : (n + 1);
-                            double fm_r = (am1 > an) ? kds_r : kms_r;
-                            double fm_i = (am1 > an) ? kds_i : kms_i;
-                            double fp_r = (ap1 > an) ? kds_r : kms_r;
-                            double fp_i = (ap1 > an) ? kds_i : kms_i;
-                            double tm_r = fm_r * fr[n - 1 + off] - fm_i * fi[n - 1 + off];
-                            double tm_i = fm_r * fi[n - 1 + off] + fm_i * fr[n - 1 + off];
-                            double tp_r = fp_r * fr[n + 1 + off] - fp_i * fi[n + 1 + off];
-                            double tp_i = fp_r * fi[n + 1 + off] + fp_i * fr[n + 1 + off];
-                            double dx_fr, dx_fi, dy_fr, dy_fi;
-                            if (is_helm) {
-                                dx_fr = tm_r - tp_r; dx_fi = tm_i - tp_i;
-                                dy_fr = -(tm_i + tp_i); dy_fi = tm_r + tp_r;
-                            } else {
-                                dx_fr = -(tm_r + tp_r); dx_fi = -(tm_i + tp_i);
-                                dy_fr = -(tp_i - tm_i); dy_fi = tp_r - tm_r;
-                            }
-                            gxr += mr * dx_fr - mi * dx_fi;
-                            gxi += mr * dx_fi + mi * dx_fr;
-                            gyr += mr * dy_fr - mi * dy_fi;
-                            gyi += mr * dy_fi + mi * dy_fr;
-                        }
-                        if (pg == 3) {
-                            int32_t an = n < 0 ? -n : n;
-                            int32_t am2 = (n - 2) < 0 ? -(n - 2) : (n - 2);
-                            int32_t ap2 = (n + 2) < 0 ? -(n + 2) : (n + 2);
-                            double sm2 = (am2 == an) ? 1.0 : ((am2 > an) ? inv_ss2 : ss2);
-                            double sp2 = (ap2 == an) ? 1.0 : ((ap2 > an) ? inv_ss2 : ss2);
-                            double wm_r = sm2 * (qk2_r * fr[n - 2 + off] - qk2_i * fi[n - 2 + off]);
-                            double wm_i = sm2 * (qk2_r * fi[n - 2 + off] + qk2_i * fr[n - 2 + off]);
-                            double wp_r = sp2 * (qk2_r * fr[n + 2 + off] - qk2_i * fi[n + 2 + off]);
-                            double wp_i = sp2 * (qk2_r * fi[n + 2 + off] + qk2_i * fr[n + 2 + off]);
-                            dz2r += mr * wm_r - mi * wm_i;
-                            dz2i += mr * wm_i + mi * wm_r;
-                            dzb2r += mr * wp_r - mi * wp_i;
-                            dzb2i += mr * wp_i + mi * wp_r;
-                        }
-                    }
-                    pot_r[(int64_t)d * nt_l + i] += scale_re * upr - scale_im * upi;
-                    if (is_helm && pot_i) pot_i[(int64_t)d * nt_l + i] += scale_re * upi + scale_im * upr;
-                    if (pg >= 2) {
-                        double *gpr = grad_r + (int64_t)d * 2 * nt_l;
-                        gpr[i] += scale_re * gxr - scale_im * gxi;
-                        gpr[nt_l + i] += scale_re * gyr - scale_im * gyi;
-                        if (is_helm && grad_i) {
-                            double *gpi = grad_i + (int64_t)d * 2 * nt_l;
-                            gpi[i] += scale_re * gxi + scale_im * gxr;
-                            gpi[nt_l + i] += scale_re * gyi + scale_im * gyr;
-                        }
-                    }
-                    if (pg == 3) {
-                        double l2u_r = lap2_r * upr - lap2_i * upi;
-                        double l2u_i = lap2_r * upi + lap2_i * upr;
-                        double s_r = dz2r + dzb2r, s_i = dz2i + dzb2i;
-                        double d_r = dz2r - dzb2r, d_i = dz2i - dzb2i;
-                        double hxx_r = s_r + l2u_r, hxx_i = s_i + l2u_i;
-                        double hyy_r = -s_r + l2u_r, hyy_i = -s_i + l2u_i;
-                        double hxy_r = -d_i, hxy_i = d_r;
-                        double *hpr = hess_r + (int64_t)d * 3 * nt_l;
-                        hpr[i] += scale_re * hxx_r - scale_im * hxx_i;
-                        hpr[nt_l + i] += scale_re * hxy_r - scale_im * hxy_i;
-                        hpr[2 * nt_l + i] += scale_re * hyy_r - scale_im * hyy_i;
-                        if (is_helm && hess_i) {
-                            double *hpi = hess_i + (int64_t)d * 3 * nt_l;
-                            hpi[i] += scale_re * hxx_i + scale_im * hxx_r;
-                            hpi[nt_l + i] += scale_re * hxy_i + scale_im * hxy_r;
-                            hpi[2 * nt_l + i] += scale_re * hyy_i + scale_im * hyy_r;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    double t4 = now_sec(); timings_out[3] = t4 - t3;
-
-    /* 5. List-4 P2L */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l4_offs[b], le = l4_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (is_leaf[b] && (t1_b - t0_b) <= list4_p2p_thresh) {
-            for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-                int32_t s = l4_boxes[ki_i];
-                if (!is_helm) {
-                    p2p_2d_real_range_pg3(
-                        1, nd, has_chg, has_dip, pg, kr_val, scale_re,
-                        t0_b, t1_b, src_start[s], src_end[s],
-                        n_src, n_tgt, tx, ty, sx, sy, qr, dip_r, pot_r, grad_r, hess_r
-                    );
-                } else {
-                    p2p_2d_helm_range_pg3(
-                        nd, has_chg, has_dip, pg, kr_val, ki_val, scale_re, scale_im,
-                        t0_b, t1_b, src_start[s], src_end[s],
-                        n_src, n_tgt, tx, ty, sx, sy,
-                        qr, qi, dip_r, dip_i, pot_r, pot_i, grad_r, grad_i, hess_r, hess_i
-                    );
-                }
-            }
-            continue;
-        }
-        double bx = centers[2 * b], by = centers[2 * b + 1];
-        double sb = s_lvl[level[b]], inv_sb = 1.0 / sb;
-        double kds_r = kr_val * inv_sb, kds_i = ki_val * inv_sb;
-        double kms_r = kr_val * sb, kms_i = ki_val * sb;
-        double ur[76], ui[76], cr_b[76], sr_b[76];
-        double hr[160], hi[160];
-        int32_t off = p + 1;
-        for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-            int32_t s = l4_boxes[ki_i];
-            for (int32_t j = src_start[s]; j < src_end[s]; ++j) {
-                double dx = bx - sx[j], dy = by - sy[j];
-                double R = hypot(dx, dy);
-                double c1 = dx / R, s1_a = dy / R;
-                cr_b[0] = 1.0; sr_b[0] = 0.0;
-                for (int32_t n = 1; n <= p + 1; ++n) {
-                    cr_b[n] = cr_b[n - 1] * c1 - sr_b[n - 1] * s1_a;
-                    sr_b[n] = sr_b[n - 1] * c1 + cr_b[n - 1] * s1_a;
-                }
-                if (!is_helm) {
-                    eval_scaled_bessel_k_2d(p + 1, kr_val * R, sb, ur);
-                    for (int32_t n = 0; n <= p + 1; ++n) ui[n] = 0.0;
-                } else {
-                    eval_scaled_hankel1_2d_cplx(p + 1, kr_val * R, ki_val * R, sb, ur, ui);
-                }
-                for (int32_t m = -(p + 1); m <= p + 1; ++m) {
-                    int32_t am = m < 0 ? -m : m;
-                    double sg = (is_helm && m < 0 && (am & 1)) ? -1.0 : 1.0;
-                    double er = cr_b[am], ei = (m >= 0) ? sr_b[am] : -sr_b[am];
-                    double br = sg * ur[am], bi = sg * ui[am];
-                    hr[m + off] = br * er - bi * ei;
-                    hi[m + off] = br * ei + bi * er;
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    if (has_chg) {
-                        double qjr = qr[(int64_t)d * ns_l + j];
-                        double qji = (is_helm && qi) ? qi[(int64_t)d * ns_l + j] : 0.0;
-                        for (int32_t l = -p; l <= p; ++l) {
-                            int32_t al = l < 0 ? -l : l;
-                            double lsgn = (!is_helm && (al & 1)) ? -1.0 : 1.0;
-                            double vr = lsgn * hr[-l + off], vi = lsgn * hi[-l + off];
-                            tlr[l + p] += qjr * vr - qji * vi;
-                            tli[l + p] += qjr * vi + qji * vr;
-                        }
-                    }
-                    if (has_dip) {
-                        const double *dpr = dip_r + (int64_t)d * 2 * ns_l;
-                        const double *dpi = (is_helm && dip_i) ? (dip_i + (int64_t)d * 2 * ns_l) : NULL;
-                        double dxr = dpr[j], dyr = dpr[ns_l + j];
-                        double dxi = dpi ? dpi[j] : 0.0, dyi = dpi ? dpi[ns_l + j] : 0.0;
-                        double dpr_p = 0.5 * (dxr - dyi), dpi_p = 0.5 * (dxi + dyr);
-                        double dpr_m = 0.5 * (dxr + dyi), dpi_m = 0.5 * (dxi - dyr);
-                        double sign_p = is_helm ? -1.0 : 1.0;
-                        for (int32_t l = -p; l <= p; ++l) {
-                            int32_t al = l < 0 ? -l : l;
-                            double lsgn = (!is_helm && (al & 1)) ? -1.0 : 1.0;
-                            int32_t m1 = 1 - l, m2 = -1 - l;
-                            int32_t a1 = m1 < 0 ? -m1 : m1, a2 = m2 < 0 ? -m2 : m2;
-                            double f1r = (a1 > al) ? kds_r : kms_r;
-                            double f1i = (a1 > al) ? kds_i : kms_i;
-                            double f2r = (a2 > al) ? kds_r : kms_r;
-                            double f2i = (a2 > al) ? kds_i : kms_i;
-                            double t1r = dpr_m * hr[m1 + off] - dpi_m * hi[m1 + off];
-                            double t1i = dpr_m * hi[m1 + off] + dpi_m * hr[m1 + off];
-                            double t2r = sign_p * (dpr_p * hr[m2 + off] - dpi_p * hi[m2 + off]);
-                            double t2i = sign_p * (dpr_p * hi[m2 + off] + dpi_p * hr[m2 + off]);
-                            tlr[l + p] += lsgn * ((f1r * t1r - f1i * t1i) + (f2r * t2r - f2i * t2i));
-                            tli[l + p] += lsgn * ((f1r * t1i + f1i * t1r) + (f2r * t2i + f2i * t2r));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    double t5 = now_sec(); timings_out[4] = t5 - t4;
-
-    /* 6. L2L */
-    for (int32_t lv = 2; lv < max_depth; ++lv) {
-        int32_t b0 = level_box_starts[lv], b1 = level_box_starts[lv + 1];
-        double rp = r_lvl[lv], sp = s_lvl[lv], sc = s_lvl[lv + 1];
-        double rho = 0.5 * sqrt(2.0) * rp;
-        double rr_l[152], ri_l[152];
-        if (!is_helm) {
-            eval_scaled_bessel_i_2d(2 * p, kr_val * rho, sp, rr_l);
-            for (int32_t k = 0; k <= 2 * p; ++k) ri_l[k] = 0.0;
-        } else {
-            eval_scaled_bessel_j_2d_cplx(2 * p, kr_val * rho, ki_val * rho, sp, rr_l, ri_l);
-        }
-        double *tr_l2l = (double *)malloc((size_t)(4 * n_m * n_m) * sizeof(double));
-        double *ti_l2l = (double *)malloc((size_t)(4 * n_m * n_m) * sizeof(double));
-        if (!tr_l2l || !ti_l2l) {
-            free(tr_l2l); free(ti_l2l); free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-            return -1;
-        }
-        double ratio = sc / sp;
-        for (int32_t ch = 0; ch < 4; ++ch) {
-            double dx = (ch & 1) ? 0.5 * rp : -0.5 * rp;
-            double dy = (ch & 2) ? 0.5 * rp : -0.5 * rp;
-            double phi = atan2(dy, dx);
-            for (int32_t l = -p; l <= p; ++l) {
-                int32_t al = l < 0 ? -l : l;
-                for (int32_t m = -p; m <= p; ++m) {
-                    int32_t am = m < 0 ? -m : m;
-                    int32_t dml = m - l, ad = dml < 0 ? -dml : dml;
-                    double sg = (is_helm && dml < 0 && (ad & 1)) ? -1.0 : 1.0;
-                    double sc_f = pow_int_pos(ratio, al) * pow_int_pos(sp, al + ad - am) * sg;
-                    double ang = (double)dml * phi;
-                    double ca = cos(ang), sa = sin(ang);
-                    double br = sc_f * rr_l[ad], bi = sc_f * ri_l[ad];
-                    int32_t idx = (ch * n_m + (l + p)) * n_m + (m + p);
-                    tr_l2l[idx] = br * ca - bi * sa;
-                    ti_l2l[idx] = br * sa + bi * ca;
-                }
-            }
-        }
-        #pragma omp parallel for schedule(dynamic, 8)
-        for (int32_t b = b0; b < b1; ++b) {
-            if (is_leaf[b] || tgt_end[b] <= tgt_start[b]) continue;
-            for (int32_t ch = 0; ch < 4; ++ch) {
-                int32_t c = children[4 * b + ch];
-                if (c < 0 || tgt_end[c] <= tgt_start[c]) continue;
-                const double *tr = tr_l2l + ch * n_m * n_m, *ti = ti_l2l + ch * n_m * n_m;
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *plr = lc_re + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    const double *pli = lc_im + (int64_t)b * box_stride + (int64_t)d * n_m;
-                    double *clr = lc_re + (int64_t)c * box_stride + (int64_t)d * n_m;
-                    double *cli = lc_im + (int64_t)c * box_stride + (int64_t)d * n_m;
-                    for (int32_t l = 0; l < n_m; ++l) {
-                        const double *tr_r = tr + l * n_m, *ti_r = ti + l * n_m;
-                        double ar = 0.0, ai = 0.0;
-                        for (int32_t m = 0; m < n_m; ++m) {
-                            ar += tr_r[m] * plr[m] - ti_r[m] * pli[m];
-                            ai += tr_r[m] * pli[m] + ti_r[m] * plr[m];
-                        }
-                        clr[l] += ar; cli[l] += ai;
-                    }
-                }
-            }
-        }
-        free(tr_l2l); free(ti_l2l);
-    }
-    double t6 = now_sec(); timings_out[5] = t6 - t5;
-
-    /* 7. L2P (pg = 1, 2, 3) */
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        double cx = centers[2 * b], cy = centers[2 * b + 1];
-        double sb = s_lvl[level[b]], inv_sb = 1.0 / sb;
-        double sb2 = sb * sb, inv_sb2 = inv_sb * inv_sb;
-        double kds_r = 0.5 * kr_val * inv_sb, kds_i = 0.5 * ki_val * inv_sb;
-        double kms_r = 0.5 * kr_val * sb, kms_i = 0.5 * ki_val * sb;
-        double qk2_r = 0.25 * k2r, qk2_i = 0.25 * k2i;
-        double rr_b[78], ri_b[78], cr_b[78], sr_b[78];
-        double fr[164], fi[164];
-        int32_t off = p + pad;
-        for (int32_t i = t0_b; i < t1_b; ++i) {
-            double dx = tx[i] - cx, dy = ty[i] - cy;
-            double r = hypot(dx, dy);
-            double c1 = (r > 0.0) ? (dx / r) : 1.0;
-            double s1_a = (r > 0.0) ? (dy / r) : 0.0;
-            cr_b[0] = 1.0; sr_b[0] = 0.0;
-            for (int32_t n = 1; n <= p + pad; ++n) {
-                cr_b[n] = cr_b[n - 1] * c1 - sr_b[n - 1] * s1_a;
-                sr_b[n] = sr_b[n - 1] * c1 + cr_b[n - 1] * s1_a;
-            }
-            if (!is_helm) {
-                eval_scaled_bessel_i_2d(p + pad, kr_val * r, sb, rr_b);
-                for (int32_t n = 0; n <= p + pad; ++n) ri_b[n] = 0.0;
-            } else {
-                eval_scaled_bessel_j_2d_cplx(p + pad, kr_val * r, ki_val * r, sb, rr_b, ri_b);
-            }
-            for (int32_t l = -(p + pad); l <= p + pad; ++l) {
-                int32_t al = l < 0 ? -l : l;
-                double sg = (is_helm && l < 0 && (al & 1)) ? -1.0 : 1.0;
-                double er = cr_b[al], ei = (l >= 0) ? sr_b[al] : -sr_b[al];
-                double br = sg * rr_b[al], bi = sg * ri_b[al];
-                fr[l + off] = br * er - bi * ei;
-                fi[l + off] = br * ei + bi * er;
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *tlr = lc_re + (int64_t)b * box_stride + (int64_t)d * n_m;
-                const double *tli = lc_im + (int64_t)b * box_stride + (int64_t)d * n_m;
-                double upr = 0.0, upi = 0.0;
-                double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0;
-                double dz2r = 0.0, dz2i = 0.0, dzb2r = 0.0, dzb2i = 0.0;
-                for (int32_t l = -p; l <= p; ++l) {
-                    double lr = tlr[l + p], li_v = tli[l + p];
-                    double vr = fr[l + off], vi = fi[l + off];
-                    upr += lr * vr - li_v * vi;
-                    upi += lr * vi + li_v * vr;
-                    if (pg >= 2) {
-                        int32_t al = l < 0 ? -l : l;
-                        int32_t am1 = (l - 1) < 0 ? -(l - 1) : (l - 1);
-                        int32_t ap1 = (l + 1) < 0 ? -(l + 1) : (l + 1);
-                        double fm_r = (am1 < al) ? kds_r : kms_r;
-                        double fm_i = (am1 < al) ? kds_i : kms_i;
-                        double fp_r = (ap1 < al) ? kds_r : kms_r;
-                        double fp_i = (ap1 < al) ? kds_i : kms_i;
-                        double tm_r = fm_r * fr[l - 1 + off] - fm_i * fi[l - 1 + off];
-                        double tm_i = fm_r * fi[l - 1 + off] + fm_i * fr[l - 1 + off];
-                        double tp_r = fp_r * fr[l + 1 + off] - fp_i * fi[l + 1 + off];
-                        double tp_i = fp_r * fi[l + 1 + off] + fp_i * fr[l + 1 + off];
-                        double dx_fr, dx_fi, dy_fr, dy_fi;
-                        if (is_helm) {
-                            dx_fr = tm_r - tp_r; dx_fi = tm_i - tp_i;
-                            dy_fr = -(tm_i + tp_i); dy_fi = tm_r + tp_r;
-                        } else {
-                            dx_fr = tm_r + tp_r; dx_fi = tm_i + tp_i;
-                            dy_fr = -(tm_i - tp_i); dy_fi = tm_r - tp_r;
-                        }
-                        gxr += lr * dx_fr - li_v * dx_fi;
-                        gxi += lr * dx_fi + li_v * dx_fr;
-                        gyr += lr * dy_fr - li_v * dy_fi;
-                        gyi += lr * dy_fi + li_v * dy_fr;
-                    }
-                    if (pg == 3) {
-                        int32_t al = l < 0 ? -l : l;
-                        int32_t am2 = (l - 2) < 0 ? -(l - 2) : (l - 2);
-                        int32_t ap2 = (l + 2) < 0 ? -(l + 2) : (l + 2);
-                        /* r_{|l|} = J/I / s^{|l|}; need s^{|m|-|l|} * r_{|m|} */
-                        double sm2 = (am2 == al) ? 1.0 : ((am2 < al) ? inv_sb2 : sb2);
-                        double sp2 = (ap2 == al) ? 1.0 : ((ap2 < al) ? inv_sb2 : sb2);
-                        double wm_r = sm2 * (qk2_r * fr[l - 2 + off] - qk2_i * fi[l - 2 + off]);
-                        double wm_i = sm2 * (qk2_r * fi[l - 2 + off] + qk2_i * fr[l - 2 + off]);
-                        double wp_r = sp2 * (qk2_r * fr[l + 2 + off] - qk2_i * fi[l + 2 + off]);
-                        double wp_i = sp2 * (qk2_r * fi[l + 2 + off] + qk2_i * fr[l + 2 + off]);
-                        dz2r += lr * wm_r - li_v * wm_i;
-                        dz2i += lr * wm_i + li_v * wm_r;
-                        dzb2r += lr * wp_r - li_v * wp_i;
-                        dzb2i += lr * wp_i + li_v * wp_r;
-                    }
-                }
-                pot_r[(int64_t)d * nt_l + i] += scale_re * upr - scale_im * upi;
-                if (is_helm && pot_i) pot_i[(int64_t)d * nt_l + i] += scale_re * upi + scale_im * upr;
-                if (pg >= 2) {
-                    double *gpr = grad_r + (int64_t)d * 2 * nt_l;
-                    gpr[i] += scale_re * gxr - scale_im * gxi;
-                    gpr[nt_l + i] += scale_re * gyr - scale_im * gyi;
-                    if (is_helm && grad_i) {
-                        double *gpi = grad_i + (int64_t)d * 2 * nt_l;
-                        gpi[i] += scale_re * gxi + scale_im * gxr;
-                        gpi[nt_l + i] += scale_re * gyi + scale_im * gyr;
-                    }
-                }
-                if (pg == 3) {
-                    double l2u_r = lap2_r * upr - lap2_i * upi;
-                    double l2u_i = lap2_r * upi + lap2_i * upr;
-                    double s_r = dz2r + dzb2r, s_i = dz2i + dzb2i;
-                    double d_r = dz2r - dzb2r, d_i = dz2i - dzb2i;
-                    double hxx_r = s_r + l2u_r, hxx_i = s_i + l2u_i;
-                    double hyy_r = -s_r + l2u_r, hyy_i = -s_i + l2u_i;
-                    double hxy_r = -d_i, hxy_i = d_r;
-                    double *hpr = hess_r + (int64_t)d * 3 * nt_l;
-                    hpr[i] += scale_re * hxx_r - scale_im * hxx_i;
-                    hpr[nt_l + i] += scale_re * hxy_r - scale_im * hxy_i;
-                    hpr[2 * nt_l + i] += scale_re * hyy_r - scale_im * hyy_i;
-                    if (is_helm && hess_i) {
-                        double *hpi = hess_i + (int64_t)d * 3 * nt_l;
-                        hpi[i] += scale_re * hxx_i + scale_im * hxx_r;
-                        hpi[nt_l + i] += scale_re * hxy_i + scale_im * hxy_r;
-                        hpi[2 * nt_l + i] += scale_re * hyy_i + scale_im * hyy_r;
-                    }
-                }
-            }
-        }
-    }
-    double t7 = now_sec(); timings_out[6] = t7 - t6;
-
-    free(mp_re); free(mp_im); free(lc_re); free(lc_im);
-    return 0;
-}
-
-/* -------------------------------------------------------------------------
- * 3D Scalar P2P & Direct Kernels (Laplace, Yukawa, Helmholtz; pg = 1, 2, 3)
- * ------------------------------------------------------------------------- */
-
-static inline void fast_sincos_vec(double x, double *s_out, double *c_out) {
-    /* Cody-Waite range reduction to [-pi/4, pi/4] + degree-13/14 minimax
-     * polynomials (accurate to < 3e-16 for |x| < 1e5, fully SIMD-vectorizable). */
-    const double inv_pio2 = 0.636619772367581343075535053490057448;
-    const double pio2_hi  = 1.57079632673412561417e+00;
-    const double pio2_mid = 6.07710050650619224932e-11;
-    const double pio2_lo  = 2.02226624879595063154e-21;
-    double fn = rint(x * inv_pio2);
-    int64_t q = (int64_t)fn;
-    double r = ((x - fn * pio2_hi) - fn * pio2_mid) - fn * pio2_lo;
-    double r2 = r * r;
-    double sp = r * (1.0 + r2 * (-1.66666666666666324348e-01
-                    + r2 * ( 8.33333333332248946124e-03
-                    + r2 * (-1.98412698298579493134e-04
-                    + r2 * ( 2.75573137070700676789e-06
-                    + r2 * (-2.50507602534068634195e-08
-                    + r2 *   1.58969099521155010221e-10))))));
-    double cp = 1.0 + r2 * (-5.00000000000000000000e-01
-                    + r2 * ( 4.16666666666666019037e-02
-                    + r2 * (-1.38888888888741095749e-03
-                    + r2 * ( 2.48015872894767294178e-05
-                    + r2 * (-2.75573143513906633035e-07
-                    + r2 * ( 2.08757232129817482790e-09
-                    + r2 * (-1.13596475577881948265e-11)))))));
-    int64_t q0 = q & 1;
-    int64_t q1 = q & 2;
-    double sv = q0 ? cp : sp;
-    double cv = q0 ? -sp : cp;
-    double sgn = q1 ? -1.0 : 1.0;
-    *s_out = sgn * sv;
-    *c_out = sgn * cv;
-}
-
-static inline void p2p_3d_real_range_pg3(
-    int32_t is_yukawa, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *tz,
-    const double *sx, const double *sy, const double *sz,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-
-    if (!is_yukawa && has_chg && !has_dip && pg == 3) {
-        for (int32_t d = 0; d < nd; ++d) {
-            const double *qd = q + (int64_t)d * ns_l;
-            double *pd = pot + (int64_t)d * nt_l;
-            double *gxd = grad + (int64_t)d * 3 * nt_l;
-            double *gyd = gxd + nt_l;
-            double *gzd = gxd + 2 * nt_l;
-            double *hxxd = hess + (int64_t)d * 6 * nt_l;
-            double *hxyd = hxxd + nt_l;
-            double *hxzd = hxxd + 2 * nt_l;
-            double *hyyd = hxxd + 3 * nt_l;
-            double *hyzd = hxxd + 4 * nt_l;
-            double *hzzd = hxxd + 5 * nt_l;
-            for (int32_t i = t0; i < t1; ++i) {
-                double txi = tx[i], tyi = ty[i], tzi = tz[i];
-                double up = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-                double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                #pragma omp simd reduction(+:up,gx,gy,gz,hxx,hxy,hxz,hyy,hyz,hzz)
-                for (int32_t j = s0; j < s1; ++j) {
-                    double dx = txi - sx[j], dy = tyi - sy[j], dz = tzi - sz[j];
-                    double r2 = dx * dx + dy * dy + dz * dz;
-                    double mask = (r2 > 0.0) ? 1.0 : 0.0;
-                    double safe_r2 = (r2 > 0.0) ? r2 : 1.0;
-                    double inv_r = mask / sqrt(safe_r2);
-                    double inv_r2 = inv_r * inv_r;
-                    double qj = qd[j];
-                    double qa0 = qj * inv_r;
-                    double qa1 = -qa0 * inv_r2;
-                    double qa2 = -3.0 * qa1 * inv_r2;
-                    up += qa0;
-                    gx += qa1 * dx;
-                    gy += qa1 * dy;
-                    gz += qa1 * dz;
-                    hxx += qa1 + qa2 * dx * dx;
-                    hxy += qa2 * dx * dy;
-                    hxz += qa2 * dx * dz;
-                    hyy += qa1 + qa2 * dy * dy;
-                    hyz += qa2 * dy * dz;
-                    hzz += qa1 + qa2 * dz * dz;
-                }
-                pd[i] += scale * up;
-                gxd[i] += scale * gx;
-                gyd[i] += scale * gy;
-                gzd[i] += scale * gz;
-                hxxd[i] += scale * hxx;
-                hxyd[i] += scale * hxy;
-                hxzd[i] += scale * hxz;
-                hyyd[i] += scale * hyy;
-                hyzd[i] += scale * hyz;
-                hzzd[i] += scale * hzz;
-            }
-        }
-        return;
-    }
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *qd = has_chg ? (q + (int64_t)d * ns_l) : NULL;
-        const double *dpx = has_dip ? (dip + (int64_t)d * 3 * ns_l) : NULL;
-        const double *dpy = has_dip ? (dpx + ns_l) : NULL;
-        const double *dpz = has_dip ? (dpx + 2 * ns_l) : NULL;
-        double *pd = pot + (int64_t)d * nt_l;
-        double *gxd = (pg >= 2) ? (grad + (int64_t)d * 3 * nt_l) : NULL;
-        double *gyd = (pg >= 2) ? (gxd + nt_l) : NULL;
-        double *gzd = (pg >= 2) ? (gxd + 2 * nt_l) : NULL;
-        double *hxxd = (pg == 3) ? (hess + (int64_t)d * 6 * nt_l) : NULL;
-        double *hxyd = (pg == 3) ? (hxxd + nt_l) : NULL;
-        double *hxzd = (pg == 3) ? (hxxd + 2 * nt_l) : NULL;
-        double *hyyd = (pg == 3) ? (hxxd + 3 * nt_l) : NULL;
-        double *hyzd = (pg == 3) ? (hxxd + 4 * nt_l) : NULL;
-        double *hzzd = (pg == 3) ? (hxxd + 5 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i], tzi = tz[i];
-            double up = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-            double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-
-            #pragma omp simd reduction(+:up,gx,gy,gz,hxx,hxy,hxz,hyy,hyz,hzz)
-            for (int32_t j = s0; j < s1; ++j) {
-                double dx = txi - sx[j], dy = tyi - sy[j], dz = tzi - sz[j];
-                double r2 = dx * dx + dy * dy + dz * dz;
-                double mask = (r2 > 0.0) ? 1.0 : 0.0;
-                double safe_r2 = (r2 > 0.0) ? r2 : 1.0;
-                double r = sqrt(safe_r2);
-                double inv_r = mask / r;
-                double inv_r2 = inv_r * inv_r;
-                double inv_r3 = inv_r2 * inv_r;
-                double inv_r5 = inv_r3 * inv_r2;
-                double inv_r7 = inv_r5 * inv_r2;
-                double a0, a1, a2, a3;
-                if (!is_yukawa) {
-                    a0 = inv_r;
-                    a1 = -inv_r3;
-                    a2 = 3.0 * inv_r5;
-                    a3 = -15.0 * inv_r7;
-                } else {
-                    double kr = kappa * r;
-                    double em = exp(-kr);
-                    double kr2 = kr * kr;
-                    a0 = em * inv_r;
-                    a1 = -(1.0 + kr) * em * inv_r3;
-                    a2 = (3.0 + 3.0 * kr + kr2) * em * inv_r5;
-                    a3 = -(15.0 + 15.0 * kr + 6.0 * kr2 + kr2 * kr) * em * inv_r7;
-                }
-                if (has_chg) {
-                    double qj = qd[j];
-                    up += qj * a0;
-                    if (pg >= 2) {
-                        gx += qj * a1 * dx;
-                        gy += qj * a1 * dy;
-                        gz += qj * a1 * dz;
-                    }
-                    if (pg == 3) {
-                        double qa2 = qj * a2;
-                        hxx += qj * a1 + qa2 * dx * dx;
-                        hxy += qa2 * dx * dy;
-                        hxz += qa2 * dx * dz;
-                        hyy += qj * a1 + qa2 * dy * dy;
-                        hyz += qa2 * dy * dz;
-                        hzz += qj * a1 + qa2 * dz * dz;
-                    }
-                }
-                if (has_dip) {
-                    double px = dpx[j], py = dpy[j], pz = dpz[j];
-                    double al = px * dx + py * dy + pz * dz;
-                    up -= a1 * al;
-                    if (pg >= 2) {
-                        double a2al = a2 * al;
-                        gx -= a1 * px + a2al * dx;
-                        gy -= a1 * py + a2al * dy;
-                        gz -= a1 * pz + a2al * dz;
-                    }
-                    if (pg == 3) {
-                        double a3al = a3 * al;
-                        hxx -= a2 * (al + 2.0 * px * dx) + a3al * dx * dx;
-                        hxy -= a2 * (px * dy + py * dx) + a3al * dx * dy;
-                        hxz -= a2 * (px * dz + pz * dx) + a3al * dx * dz;
-                        hyy -= a2 * (al + 2.0 * py * dy) + a3al * dy * dy;
-                        hyz -= a2 * (py * dz + pz * dy) + a3al * dy * dz;
-                        hzz -= a2 * (al + 2.0 * pz * dz) + a3al * dz * dz;
-                    }
-                }
-            }
-            pd[i] += scale * up;
-            if (pg >= 2) {
-                gxd[i] += scale * gx;
-                gyd[i] += scale * gy;
-                gzd[i] += scale * gz;
-            }
-            if (pg == 3) {
-                hxxd[i] += scale * hxx;
-                hxyd[i] += scale * hxy;
-                hxzd[i] += scale * hxz;
-                hyyd[i] += scale * hyy;
-                hyzd[i] += scale * hyz;
-                hzzd[i] += scale * hzz;
-            }
-        }
-    }
-}
-
-void classical_list1_p2p_3d_real(
-    int32_t is_yukawa, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki = l1_offs[b]; ki < l1_offs[b + 1]; ++ki) {
-            int32_t sb = l1_boxes[ki];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_3d_real_range_pg3(
-                is_yukawa, nd, has_chg, has_dip, pg, kappa, scale,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-                q, dip, pot, grad, hess
-            );
-        }
-    }
-}
-
-void classical_direct_3d_real(
-    int32_t is_yukawa, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block;
-        int32_t t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_3d_real_range_pg3(
-            is_yukawa, nd, has_chg, has_dip, pg, kappa, scale,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-            q, dip, pot, grad, hess
-        );
-    }
-}
-
-static inline void p2p_3d_helm_range_pg3(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double sc,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *tz,
-    const double *sx, const double *sy, const double *sz,
-    const double *qr, const double *qi,
-    const double *dr, const double *di,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *qrd = has_chg ? (qr + (int64_t)d * ns_l) : NULL;
-        const double *qid = has_chg ? (qi + (int64_t)d * ns_l) : NULL;
-        const double *dxrd = has_dip ? (dr + (int64_t)d * 3 * ns_l) : NULL;
-        const double *dyrd = has_dip ? (dxrd + ns_l) : NULL;
-        const double *dzrd = has_dip ? (dxrd + 2 * ns_l) : NULL;
-        const double *dxid = has_dip ? (di + (int64_t)d * 3 * ns_l) : NULL;
-        const double *dyid = has_dip ? (dxid + ns_l) : NULL;
-        const double *dzid = has_dip ? (dxid + 2 * ns_l) : NULL;
-        double *prd = pr + (int64_t)d * nt_l;
-        double *pid = pi + (int64_t)d * nt_l;
-        double *gxrd = (pg >= 2) ? (gr + (int64_t)d * 3 * nt_l) : NULL;
-        double *gyrd = (pg >= 2) ? (gxrd + nt_l) : NULL;
-        double *gzrd = (pg >= 2) ? (gxrd + 2 * nt_l) : NULL;
-        double *gxid = (pg >= 2) ? (gi + (int64_t)d * 3 * nt_l) : NULL;
-        double *gyid = (pg >= 2) ? (gxid + nt_l) : NULL;
-        double *gzid = (pg >= 2) ? (gxid + 2 * nt_l) : NULL;
-        double *hxxr = (pg == 3) ? (hr + (int64_t)d * 6 * nt_l) : NULL;
-        double *hxyr = (pg == 3) ? (hxxr + nt_l) : NULL;
-        double *hxzr = (pg == 3) ? (hxxr + 2 * nt_l) : NULL;
-        double *hyyr = (pg == 3) ? (hxxr + 3 * nt_l) : NULL;
-        double *hyzr = (pg == 3) ? (hxxr + 4 * nt_l) : NULL;
-        double *hzzr = (pg == 3) ? (hxxr + 5 * nt_l) : NULL;
-        double *hxxi = (pg == 3) ? (hi + (int64_t)d * 6 * nt_l) : NULL;
-        double *hxyi = (pg == 3) ? (hxxi + nt_l) : NULL;
-        double *hxzi = (pg == 3) ? (hxxi + 2 * nt_l) : NULL;
-        double *hyyi = (pg == 3) ? (hxxi + 3 * nt_l) : NULL;
-        double *hyzi = (pg == 3) ? (hxxi + 4 * nt_l) : NULL;
-        double *hzzi = (pg == 3) ? (hxxi + 5 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i], tzi = tz[i];
-            double upr = 0.0, upi = 0.0;
-            double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0, gzr = 0.0, gzi = 0.0;
-            double xxr = 0.0, xxi = 0.0, xyr = 0.0, xyi = 0.0, xzr = 0.0, xzi = 0.0;
-            double yyr = 0.0, yyi = 0.0, yzr = 0.0, yzi = 0.0, zzr = 0.0, zzi = 0.0;
-
-            for (int32_t j = s0; j < s1; ++j) {
-                double dx = txi - sx[j], dy = tyi - sy[j], dz = tzi - sz[j];
-                double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 == 0.0) continue;
-                double r = sqrt(r2);
-                double inv_r = 1.0 / r, inv_r2 = inv_r * inv_r;
-                double inv_r3 = inv_r2 * inv_r;
-                double inv_r5 = inv_r3 * inv_r2;
-                double inv_r7 = inv_r5 * inv_r2;
-                /* w = -i*k*r = ki*r - i*(kr*r) */
-                double wr = ki * r, wi = -kr * r;
-                double em = exp(-wr);
-                double ezr = em * cos(kr * r), ezi = em * sin(kr * r);
-                double a0r = ezr * inv_r, a0i = ezi * inv_r;
-                /* 1 + w */
-                double p1r = 1.0 + wr, p1i = wi;
-                double a1r = -(p1r * ezr - p1i * ezi) * inv_r3;
-                double a1i = -(p1r * ezi + p1i * ezr) * inv_r3;
-                double w2r = wr * wr - wi * wi, w2i = 2.0 * wr * wi;
-                double p2r = 3.0 + 3.0 * wr + w2r, p2i = 3.0 * wi + w2i;
-                double a2r = (p2r * ezr - p2i * ezi) * inv_r5;
-                double a2i = (p2r * ezi + p2i * ezr) * inv_r5;
-                double w3r = w2r * wr - w2i * wi, w3i = w2r * wi + w2i * wr;
-                double p3r = 15.0 + 15.0 * wr + 6.0 * w2r + w3r;
-                double p3i = 15.0 * wi + 6.0 * w2i + w3i;
-                double a3r = -(p3r * ezr - p3i * ezi) * inv_r7;
-                double a3i = -(p3r * ezi + p3i * ezr) * inv_r7;
-
-                if (has_chg) {
-                    double qjr = qrd[j], qji = qid[j];
-                    upr += qjr * a0r - qji * a0i;
-                    upi += qjr * a0i + qji * a0r;
-                    if (pg >= 2) {
-                        double qa1r = qjr * a1r - qji * a1i;
-                        double qa1i = qjr * a1i + qji * a1r;
-                        gxr += qa1r * dx; gxi += qa1i * dx;
-                        gyr += qa1r * dy; gyi += qa1i * dy;
-                        gzr += qa1r * dz; gzi += qa1i * dz;
-                    }
-                    if (pg == 3) {
-                        double qa1r = qjr * a1r - qji * a1i;
-                        double qa1i = qjr * a1i + qji * a1r;
-                        double qa2r = qjr * a2r - qji * a2i;
-                        double qa2i = qjr * a2i + qji * a2r;
-                        xxr += qa1r + qa2r * dx * dx; xxi += qa1i + qa2i * dx * dx;
-                        xyr += qa2r * dx * dy;        xyi += qa2i * dx * dy;
-                        xzr += qa2r * dx * dz;        xzi += qa2i * dx * dz;
-                        yyr += qa1r + qa2r * dy * dy; yyi += qa1i + qa2i * dy * dy;
-                        yzr += qa2r * dy * dz;        yzi += qa2i * dy * dz;
-                        zzr += qa1r + qa2r * dz * dz; zzi += qa1i + qa2i * dz * dz;
-                    }
-                }
-                if (has_dip) {
-                    double pxr = dxrd[j], pxi = dxid[j];
-                    double pyr = dyrd[j], pyi = dyid[j];
-                    double pzr = dzrd[j], pzi = dzid[j];
-                    double alr = pxr * dx + pyr * dy + pzr * dz;
-                    double ali = pxi * dx + pyi * dy + pzi * dz;
-                    upr -= a1r * alr - a1i * ali;
-                    upi -= a1r * ali + a1i * alr;
-                    if (pg >= 2) {
-                        double a2alr = a2r * alr - a2i * ali;
-                        double a2ali = a2r * ali + a2i * alr;
-                        gxr -= (a1r * pxr - a1i * pxi) + a2alr * dx;
-                        gxi -= (a1r * pxi + a1i * pxr) + a2ali * dx;
-                        gyr -= (a1r * pyr - a1i * pyi) + a2alr * dy;
-                        gyi -= (a1r * pyi + a1i * pyr) + a2ali * dy;
-                        gzr -= (a1r * pzr - a1i * pzi) + a2alr * dz;
-                        gzi -= (a1r * pzi + a1i * pzr) + a2ali * dz;
-                    }
-                    if (pg == 3) {
-                        double a3alr = a3r * alr - a3i * ali;
-                        double a3ali = a3r * ali + a3i * alr;
-                        double txxr = alr + 2.0 * pxr * dx, txxi = ali + 2.0 * pxi * dx;
-                        double txyr = pxr * dy + pyr * dx,  txyi = pxi * dy + pyi * dx;
-                        double txzr = pxr * dz + pzr * dx,  txzi = pxi * dz + pzi * dx;
-                        double tyyr = alr + 2.0 * pyr * dy, tyyi = ali + 2.0 * pyi * dy;
-                        double tyzr = pyr * dz + pzr * dy,  tyzi = pyi * dz + pzi * dy;
-                        double tzzr = alr + 2.0 * pzr * dz, tzzi = ali + 2.0 * pzi * dz;
-                        xxr -= (a2r * txxr - a2i * txxi) + a3alr * dx * dx;
-                        xxi -= (a2r * txxi + a2i * txxr) + a3ali * dx * dx;
-                        xyr -= (a2r * txyr - a2i * txyi) + a3alr * dx * dy;
-                        xyi -= (a2r * txyi + a2i * txyr) + a3ali * dx * dy;
-                        xzr -= (a2r * txzr - a2i * txzi) + a3alr * dx * dz;
-                        xzi -= (a2r * txzi + a2i * txzr) + a3ali * dx * dz;
-                        yyr -= (a2r * tyyr - a2i * tyyi) + a3alr * dy * dy;
-                        yyi -= (a2r * tyyi + a2i * tyyr) + a3ali * dy * dy;
-                        yzr -= (a2r * tyzr - a2i * tyzi) + a3alr * dy * dz;
-                        yzi -= (a2r * tyzi + a2i * tyzr) + a3ali * dy * dz;
-                        zzr -= (a2r * tzzr - a2i * tzzi) + a3alr * dz * dz;
-                        zzi -= (a2r * tzzi + a2i * tzzr) + a3ali * dz * dz;
-                    }
-                }
-            }
-            prd[i] += sc * upr; pid[i] += sc * upi;
-            if (pg >= 2) {
-                gxrd[i] += sc * gxr; gxid[i] += sc * gxi;
-                gyrd[i] += sc * gyr; gyid[i] += sc * gyi;
-                gzrd[i] += sc * gzr; gzid[i] += sc * gzi;
-            }
-            if (pg == 3) {
-                hxxr[i] += sc * xxr; hxxi[i] += sc * xxi;
-                hxyr[i] += sc * xyr; hxyi[i] += sc * xyi;
-                hxzr[i] += sc * xzr; hxzi[i] += sc * xzi;
-                hyyr[i] += sc * yyr; hyyi[i] += sc * yyi;
-                hyzr[i] += sc * yzr; hyzi[i] += sc * yzi;
-                hzzr[i] += sc * zzr; hzzi[i] += sc * zzi;
-            }
-        }
-    }
-}
-
-void classical_list1_p2p_3d_helm(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double sc,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki_i = l1_offs[b]; ki_i < l1_offs[b + 1]; ++ki_i) {
-            int32_t sb = l1_boxes[ki_i];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_3d_helm_range_pg3(
-                nd, has_chg, has_dip, pg, kr, ki, sc,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-                qr, qi, dr, di, pr, pi, gr, gi, hr, hi
-            );
-        }
-    }
-}
-
-void classical_direct_3d_helm(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double sc, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block;
-        int32_t t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_3d_helm_range_pg3(
-            nd, has_chg, has_dip, pg, kr, ki, sc,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-            qr, qi, dr, di, pr, pi, gr, gi, hr, hi
-        );
-    }
-}
-
-/* -------------------------------------------------------------------------
- * 3D Real (Laplace & Yukawa) pg = 1, 2, 3 List-3 M2P, List-4 P2L, L2P
- * (P2M, M2M, M2L, L2L are shared directly with adaptive_native_fmm!)
- * ------------------------------------------------------------------------- */
-
-void classical_fmm3d_list3_m2p_real(
-    int32_t p, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale, double root_extent,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt, int32_t list3_p2p_thresh,
-    const int32_t *leaf_boxes, const int32_t *level, const double *centers,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l3_offs, const int32_t *l3_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *q, const double *dip, const double *mp,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *pot, double *grad, double *hess
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t ls = l3_offs[b], le = l3_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-
-        double H[1600], dHx[1600], dHy[1600], dHz[1600];
-        double dHxx[1600], dHxy[1600], dHxz[1600], dHyy[1600], dHyz[1600], dHzz[1600];
-        double gn[48];
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l3_boxes[ki];
-            int32_t s0 = src_start[s], s1 = src_end[s];
-            if (s1 - s0 <= list3_p2p_thresh) {
-                p2p_3d_real_range_pg3(
-                    is_yukawa, nd, has_chg, has_dip, pg, kappa, scale,
-                    t0_b, t1_b, s0, s1, n_src, n_tgt,
-                    tx, ty, tz, sx, sy, sz, q, dip, pot, grad, hess
-                );
-                continue;
-            }
-            double hs = root_extent / (double)(1LL << level[s]);
-            double inv_hs = 1.0 / hs;
-            double scx = centers[3 * s], scy = centers[3 * s + 1], scz = centers[3 * s + 2];
-            double fac_pot = scale * inv_hs;
-            double fac_grad = fac_pot * inv_hs;
-            double fac_hess = fac_grad * inv_hs;
-
-            for (int32_t i = t0_b; i < t1_b; ++i) {
-                double dx = tx[i] - scx, dy = ty[i] - scy, dz = tz[i] - scz;
-                double xh = dx * inv_hs, yh = dy * inv_hs, zh = dz * inv_hs;
-                double r = sqrt(xh * xh + yh * yh + zh * zh);
-                double inv_r = 1.0 / r;
-                double ux = xh * inv_r, uy = yh * inv_r, uz = zh * inv_r;
-                eval_laplace_sh_3d(p, ux, uy, uz, a_nm, b_nm, sec_c, sub_c, H);
-                if (pg >= 2) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-                }
-                if (pg == 3) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, dHx, dHxx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHx, dHxy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHx, dHxz);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHy, dHyy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHy, dHyz);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHz, dHzz);
-                }
-                if (is_yukawa) {
-                    eval_reduced_bessel_k_3d(p + (pg - 1), kappa * sqrt(dx * dx + dy * dy + dz * dz), gn);
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *sm = mp + (int64_t)s * box_stride + (int64_t)d * n_sh;
-                    double up = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-                    double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                    double rp = inv_r;
-                    for (int32_t n = 0; n <= p; ++n) {
-                        double g_n = is_yukawa ? gn[n] : 1.0;
-                        double g_np1 = (pg >= 2) ? (is_yukawa ? gn[n + 1] : 1.0) : 0.0;
-                        double g_np2 = (pg == 3) ? (is_yukawa ? gn[n + 2] : 1.0) : 0.0;
-                        double rp_g = rp * inv_r;
-                        double rp_h = rp_g * inv_r;
-                        double c1 = -(double)(2 * n + 1) * g_np1;
-                        double c2 = (double)((2 * n + 1) * (2 * n + 3)) * g_np2;
-                        int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                        double sh = 0.0, sdx = 0.0, sdy = 0.0, sdz = 0.0;
-                        double sxx = 0.0, sxy = 0.0, sxz = 0.0, syy = 0.0, syz = 0.0, szz = 0.0;
-                        for (int32_t mu = s_i; mu < e_i; ++mu) {
-                            double mv = sm[mu];
-                            sh += mv * H[mu];
-                            if (pg >= 2) {
-                                sdx += mv * dHx[mu]; sdy += mv * dHy[mu]; sdz += mv * dHz[mu];
-                            }
-                            if (pg == 3) {
-                                sxx += mv * dHxx[mu]; sxy += mv * dHxy[mu]; sxz += mv * dHxz[mu];
-                                syy += mv * dHyy[mu]; syz += mv * dHyz[mu]; szz += mv * dHzz[mu];
-                            }
-                        }
-                        up += (g_n * rp) * sh;
-                        if (pg >= 2) {
-                            gx += rp_g * (g_n * sdx + c1 * sh * ux);
-                            gy += rp_g * (g_n * sdy + c1 * sh * uy);
-                            gz += rp_g * (g_n * sdz + c1 * sh * uz);
-                        }
-                        if (pg == 3) {
-                            hxx += rp_h * (g_n * sxx + c1 * (2.0 * ux * sdx + sh) + c2 * ux * ux * sh);
-                            hxy += rp_h * (g_n * sxy + c1 * (ux * sdy + uy * sdx) + c2 * ux * uy * sh);
-                            hxz += rp_h * (g_n * sxz + c1 * (ux * sdz + uz * sdx) + c2 * ux * uz * sh);
-                            hyy += rp_h * (g_n * syy + c1 * (2.0 * uy * sdy + sh) + c2 * uy * uy * sh);
-                            hyz += rp_h * (g_n * syz + c1 * (uy * sdz + uz * sdy) + c2 * uy * uz * sh);
-                            hzz += rp_h * (g_n * szz + c1 * (2.0 * uz * sdz + sh) + c2 * uz * uz * sh);
-                        }
-                        rp = rp_g;
-                    }
-                    pot[(int64_t)d * nt_l + i] += fac_pot * up;
-                    if (pg >= 2) {
-                        double *gp = grad + (int64_t)d * 3 * nt_l;
-                        gp[i] += fac_grad * gx;
-                        gp[nt_l + i] += fac_grad * gy;
-                        gp[2 * nt_l + i] += fac_grad * gz;
-                    }
-                    if (pg == 3) {
-                        double *hp = hess + (int64_t)d * 6 * nt_l;
-                        hp[i] += fac_hess * hxx;
-                        hp[nt_l + i] += fac_hess * hxy;
-                        hp[2 * nt_l + i] += fac_hess * hxz;
-                        hp[3 * nt_l + i] += fac_hess * hyy;
-                        hp[4 * nt_l + i] += fac_hess * hyz;
-                        hp[5 * nt_l + i] += fac_hess * hzz;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void classical_fmm3d_list4_p2l_real(
-    int32_t p, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kappa, double scale, double root_extent,
-    int32_t n_boxes, int32_t n_src, int32_t n_tgt, int32_t list4_p2p_thresh,
-    const int32_t *level, const uint8_t *is_leaf, const double *centers,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l4_offs, const int32_t *l4_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *q, const double *dip,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *loc, double *pot, double *grad, double *hess
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t ns_l = (int64_t)n_src;
-    const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l4_offs[b], le = l4_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (is_leaf[b] && (t1_b - t0_b) <= list4_p2p_thresh) {
-            for (int32_t ki = ls; ki < le; ++ki) {
-                int32_t s = l4_boxes[ki];
-                p2p_3d_real_range_pg3(
-                    is_yukawa, nd, has_chg, has_dip, pg, kappa, scale,
-                    t0_b, t1_b, src_start[s], src_end[s], n_src, n_tgt,
-                    tx, ty, tz, sx, sy, sz, q, dip, pot, grad, hess
-                );
-            }
-            continue;
-        }
-        double hb = root_extent / (double)(1LL << level[b]);
-        double inv_hb = 1.0 / hb;
-        double bx = centers[3 * b], by = centers[3 * b + 1], bz = centers[3 * b + 2];
-
-        double H[1600], dHx[1600], dHy[1600], dHz[1600], gn[48];
-        for (int32_t ki = ls; ki < le; ++ki) {
-            int32_t s = l4_boxes[ki];
-            for (int32_t j = src_start[s]; j < src_end[s]; ++j) {
-                double dx = sx[j] - bx, dy = sy[j] - by, dz = sz[j] - bz;
-                double xh = dx * inv_hb, yh = dy * inv_hb, zh = dz * inv_hb;
-                double r = sqrt(xh * xh + yh * yh + zh * zh);
-                double inv_r = 1.0 / r;
-                double ux = xh * inv_r, uy = yh * inv_r, uz = zh * inv_r;
-                eval_laplace_sh_3d(p, ux, uy, uz, a_nm, b_nm, sec_c, sub_c, H);
-                if (has_dip) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-                }
-                if (is_yukawa) {
-                    eval_reduced_bessel_k_3d(p + (has_dip ? 1 : 0), kappa * sqrt(dx * dx + dy * dy + dz * dz), gn);
-                }
-                for (int32_t d = 0; d < nd; ++d) {
-                    double *tl = loc + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                    double qj = has_chg ? (q[(int64_t)d * ns_l + j] * inv_hb) : 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    if (has_dip) {
-                        const double *dp = dip + (int64_t)d * 3 * ns_l;
-                        double ih2 = inv_hb * inv_hb;
-                        dpx = dp[j] * ih2; dpy = dp[ns_l + j] * ih2; dpz = dp[2 * ns_l + j] * ih2;
-                    }
-                    double ddotu = dpx * ux + dpy * uy + dpz * uz;
-                    double rp = inv_r;
-                    for (int32_t n = 0; n <= p; ++n) {
-                        double g_n = is_yukawa ? gn[n] : 1.0;
-                        double w_q = qj * g_n * rp;
-                        double rp_g = rp * inv_r;
-                        double g_np1 = has_dip ? (is_yukawa ? gn[n + 1] : 1.0) : 0.0;
-                        double w_dh = g_n * rp_g;
-                        double w_dr = -(double)(2 * n + 1) * g_np1 * rp_g * ddotu;
-                        int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                        for (int32_t mu = s_i; mu < e_i; ++mu) {
-                            double acc = 0.0;
-                            if (has_chg) acc += w_q * H[mu];
-                            if (has_dip) {
-                                acc += w_dh * (dpx * dHx[mu] + dpy * dHy[mu] + dpz * dHz[mu])
-                                     + w_dr * H[mu];
-                            }
-                            tl[mu] += acc;
-                        }
-                        rp = rp_g;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void classical_fmm3d_l2p_real(
-    int32_t p, int32_t nd, int32_t pg,
-    double kappa, double scale, double root_extent,
-    int32_t n_leaves, int32_t n_tgt,
-    const int32_t *leaf_boxes, const int32_t *level, const double *centers,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const double *tx, const double *ty, const double *tz,
-    const double *loc,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *pot, double *grad, double *hess
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const int32_t is_yukawa = (kappa > 0.0) ? 1 : 0;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        double hb = root_extent / (double)(1LL << level[b]);
-        double inv_h = 1.0 / hb;
-        double gamma = kappa * hb, gamma2 = gamma * gamma, gamma4 = gamma2 * gamma2;
-        double cx = centers[3 * b], cy = centers[3 * b + 1], cz = centers[3 * b + 2];
-        double sc_g = scale * inv_h;
-        double sc_h = sc_g * inv_h;
-
-        double H[1600];
-        if (!is_yukawa && pg >= 2) {
-            /* Pre-differentiate loc ONCE per box -> O(n_sh) dot products per target! */
-            int32_t n_deriv = (pg == 3) ? 9 : 3;
-            double *ld = (double *)malloc((size_t)(n_deriv * nd * n_sh) * sizeof(double));
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *tl = loc + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                double *base = ld + (int64_t)(n_deriv * d) * n_sh;
-                double *lx = base;
-                double *ly = base + n_sh;
-                double *lz = base + 2 * n_sh;
-                apply_diff_csr_t(n_sh, dx_o, dx_c, dx_v, tl, lx);
-                apply_diff_csr_t(n_sh, dy_o, dy_c, dy_v, tl, ly);
-                apply_diff_csr_t(n_sh, dz_o, dz_c, dz_v, tl, lz);
-                if (pg == 3) {
-                    apply_diff_csr_t(n_sh, dx_o, dx_c, dx_v, lx, base + 3 * n_sh);
-                    apply_diff_csr_t(n_sh, dy_o, dy_c, dy_v, lx, base + 4 * n_sh);
-                    apply_diff_csr_t(n_sh, dz_o, dz_c, dz_v, lx, base + 5 * n_sh);
-                    apply_diff_csr_t(n_sh, dy_o, dy_c, dy_v, ly, base + 6 * n_sh);
-                    apply_diff_csr_t(n_sh, dz_o, dz_c, dz_v, ly, base + 7 * n_sh);
-                    apply_diff_csr_t(n_sh, dz_o, dz_c, dz_v, lz, base + 8 * n_sh);
-                }
-            }
-            for (int32_t i = t0_b; i < t1_b; ++i) {
-                double xh = (tx[i] - cx) * inv_h;
-                double yh = (ty[i] - cy) * inv_h;
-                double zh = (tz[i] - cz) * inv_h;
-                eval_laplace_sh_3d(p, xh, yh, zh, a_nm, b_nm, sec_c, sub_c, H);
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *tl = loc + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                    const double *base = ld + (int64_t)(n_deriv * d) * n_sh;
-                    const double *lx = base, *ly = base + n_sh, *lz = base + 2 * n_sh;
-                    if (pg == 2) {
-                        double up = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-                        #pragma omp simd reduction(+:up,gx,gy,gz)
-                        for (int32_t mu = 0; mu < n_sh; ++mu) {
-                            double hv = H[mu];
-                            up += tl[mu] * hv; gx += lx[mu] * hv;
-                            gy += ly[mu] * hv; gz += lz[mu] * hv;
-                        }
-                        pot[(int64_t)d * nt_l + i] += scale * up;
-                        double *gp = grad + (int64_t)d * 3 * nt_l;
-                        gp[i] += sc_g * gx; gp[nt_l + i] += sc_g * gy; gp[2 * nt_l + i] += sc_g * gz;
-                    } else {
-                        const double *lxx = base + 3 * n_sh, *lxy = base + 4 * n_sh;
-                        const double *lxz = base + 5 * n_sh, *lyy = base + 6 * n_sh;
-                        const double *lyz = base + 7 * n_sh, *lzz = base + 8 * n_sh;
-                        double up = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-                        double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                        #pragma omp simd reduction(+:up,gx,gy,gz,hxx,hxy,hxz,hyy,hyz,hzz)
-                        for (int32_t mu = 0; mu < n_sh; ++mu) {
-                            double hv = H[mu];
-                            up += tl[mu] * hv;
-                            gx += lx[mu] * hv; gy += ly[mu] * hv; gz += lz[mu] * hv;
-                            hxx += lxx[mu] * hv; hxy += lxy[mu] * hv; hxz += lxz[mu] * hv;
-                            hyy += lyy[mu] * hv; hyz += lyz[mu] * hv; hzz += lzz[mu] * hv;
-                        }
-                        pot[(int64_t)d * nt_l + i] += scale * up;
-                        double *gp = grad + (int64_t)d * 3 * nt_l;
-                        gp[i] += sc_g * gx; gp[nt_l + i] += sc_g * gy; gp[2 * nt_l + i] += sc_g * gz;
-                        double *hp = hess + (int64_t)d * 6 * nt_l;
-                        hp[i] += sc_h * hxx; hp[nt_l + i] += sc_h * hxy;
-                        hp[2 * nt_l + i] += sc_h * hxz; hp[3 * nt_l + i] += sc_h * hyy;
-                        hp[4 * nt_l + i] += sc_h * hyz; hp[5 * nt_l + i] += sc_h * hzz;
-                    }
-                }
-            }
-            free(ld);
-            continue;
-        }
-
-        double dHx[1600], dHy[1600], dHz[1600];
-        double dHxx[1600], dHxy[1600], dHxz[1600], dHyy[1600], dHyz[1600], dHzz[1600];
-        double fn[48];
-        for (int32_t i = t0_b; i < t1_b; ++i) {
-            double dx = tx[i] - cx, dy = ty[i] - cy, dz = tz[i] - cz;
-            double xh = dx * inv_h, yh = dy * inv_h, zh = dz * inv_h;
-            eval_laplace_sh_3d(p, xh, yh, zh, a_nm, b_nm, sec_c, sub_c, H);
-            if (is_yukawa) {
-                eval_reduced_bessel_i_3d(p + (pg - 1), kappa * sqrt(dx * dx + dy * dy + dz * dz), fn);
-                if (pg >= 2) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-                }
-                if (pg == 3) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, dHx, dHxx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHx, dHxy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHx, dHxz);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHy, dHyy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHy, dHyz);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHz, dHzz);
-                }
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *tl = loc + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                if (!is_yukawa) {
-                    double up = 0.0;
-                    #pragma omp simd reduction(+:up)
-                    for (int32_t mu = 0; mu < n_sh; ++mu) up += tl[mu] * H[mu];
-                    pot[(int64_t)d * nt_l + i] += scale * up;
-                } else {
-                    double up = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-                    double hxx = 0.0, hxy = 0.0, hxz = 0.0, hyy = 0.0, hyz = 0.0, hzz = 0.0;
-                    for (int32_t n = 0; n <= p; ++n) {
-                        double fn_n = fn[n];
-                        double c1 = (pg >= 2) ? (gamma2 / (double)(2 * n + 3)) * fn[n + 1] : 0.0;
-                        double c2 = (pg == 3) ? (gamma4 / (double)((2 * n + 3) * (2 * n + 5))) * fn[n + 2] : 0.0;
-                        int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                        double sh = 0.0, sdx = 0.0, sdy = 0.0, sdz = 0.0;
-                        double sxx = 0.0, sxy = 0.0, sxz = 0.0, syy = 0.0, syz = 0.0, szz = 0.0;
-                        for (int32_t mu = s_i; mu < e_i; ++mu) {
-                            double lv = tl[mu];
-                            sh += lv * H[mu];
-                            if (pg >= 2) {
-                                sdx += lv * dHx[mu]; sdy += lv * dHy[mu]; sdz += lv * dHz[mu];
-                            }
-                            if (pg == 3) {
-                                sxx += lv * dHxx[mu]; sxy += lv * dHxy[mu]; sxz += lv * dHxz[mu];
-                                syy += lv * dHyy[mu]; syz += lv * dHyz[mu]; szz += lv * dHzz[mu];
-                            }
-                        }
-                        up += fn_n * sh;
-                        if (pg >= 2) {
-                            gx += fn_n * sdx + c1 * sh * xh;
-                            gy += fn_n * sdy + c1 * sh * yh;
-                            gz += fn_n * sdz + c1 * sh * zh;
-                        }
-                        if (pg == 3) {
-                            hxx += fn_n * sxx + c1 * (2.0 * xh * sdx + sh) + c2 * xh * xh * sh;
-                            hxy += fn_n * sxy + c1 * (xh * sdy + yh * sdx) + c2 * xh * yh * sh;
-                            hxz += fn_n * sxz + c1 * (xh * sdz + zh * sdx) + c2 * xh * zh * sh;
-                            hyy += fn_n * syy + c1 * (2.0 * yh * sdy + sh) + c2 * yh * yh * sh;
-                            hyz += fn_n * syz + c1 * (yh * sdz + zh * sdy) + c2 * yh * zh * sh;
-                            hzz += fn_n * szz + c1 * (2.0 * zh * sdz + sh) + c2 * zh * zh * sh;
-                        }
-                    }
-                    pot[(int64_t)d * nt_l + i] += scale * up;
-                    if (pg >= 2) {
-                        double *gp = grad + (int64_t)d * 3 * nt_l;
-                        gp[i] += sc_g * gx; gp[nt_l + i] += sc_g * gy; gp[2 * nt_l + i] += sc_g * gz;
-                    }
-                    if (pg == 3) {
-                        double *hp = hess + (int64_t)d * 6 * nt_l;
-                        hp[i] += sc_h * hxx; hp[nt_l + i] += sc_h * hxy;
-                        hp[2 * nt_l + i] += sc_h * hxz; hp[3 * nt_l + i] += sc_h * hyy;
-                        hp[4 * nt_l + i] += sc_h * hyz; hp[5 * nt_l + i] += sc_h * hzz;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* -------------------------------------------------------------------------
- * 3D Complex Helmholtz Far-Field Engine (P2M, M2M, 6-Cone M2L, L3, L4, L2L, L2P)
- * Real & complex k (Im k >= 0), pg = 1, 2, 3, ZERO z-axis singularity!
- * ------------------------------------------------------------------------- */
-
-void classical_fmm3d_helm_p2m(
-    int32_t p, int32_t nd, int32_t has_chg, int32_t has_dip,
-    double kr, double ki, double root_extent,
-    int32_t n_leaves, int32_t n_src,
-    const int32_t *leaf_boxes, const int32_t *level, const double *centers,
-    const int32_t *src_start, const int32_t *src_end,
-    const double *sx, const double *sy, const double *sz,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *mp_re, double *mp_im
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t ns_l = (int64_t)n_src;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t s0 = src_start[b], s1 = src_end[b];
-        if (s1 <= s0) continue;
-        double hb = root_extent / (double)(1LL << level[b]);
-        double inv_h = 1.0 / hb;
-        double kh_r = kr * hb, kh_i = ki * hb;
-        double neg_kh2_r = -(kh_r * kh_r - kh_i * kh_i);
-        double neg_kh2_i = -(2.0 * kh_r * kh_i);
-        double cx = centers[3 * b], cy = centers[3 * b + 1], cz = centers[3 * b + 2];
-
-        double H[1600], dHx[1600], dHy[1600], dHz[1600], fnr[48], fni[48];
-        for (int32_t i = s0; i < s1; ++i) {
-            double dx = sx[i] - cx, dy = sy[i] - cy, dz = sz[i] - cz;
-            double xh = dx * inv_h, yh = dy * inv_h, zh = dz * inv_h;
-            double r_phys = sqrt(dx * dx + dy * dy + dz * dz);
-            eval_laplace_sh_3d(p, xh, yh, zh, a_nm, b_nm, sec_c, sub_c, H);
-            eval_reduced_bessel_j_3d_cplx(p + (has_dip ? 1 : 0), kr * r_phys, ki * r_phys, fnr, fni);
-            if (has_dip) {
-                apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                double *mr = mp_re + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                double *mi = mp_im + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                double qjr = has_chg ? qr[(int64_t)d * ns_l + i] : 0.0;
-                double qji = has_chg ? qi[(int64_t)d * ns_l + i] : 0.0;
-                double dpxr = 0.0, dpxi = 0.0, dpyr = 0.0, dpyi = 0.0, dpzr = 0.0, dpzi = 0.0;
-                if (has_dip) {
-                    const double *dpr = dr + (int64_t)d * 3 * ns_l;
-                    const double *dpi = di + (int64_t)d * 3 * ns_l;
-                    dpxr = dpr[i] * inv_h; dpyr = dpr[ns_l + i] * inv_h; dpzr = dpr[2 * ns_l + i] * inv_h;
-                    dpxi = dpi[i] * inv_h; dpyi = dpi[ns_l + i] * inv_h; dpzi = dpi[2 * ns_l + i] * inv_h;
-                }
-                double ddotr = dpxr * xh + dpyr * yh + dpzr * zh;
-                double ddoti = dpxi * xh + dpyi * yh + dpzi * zh;
-                for (int32_t n = 0; n <= p; ++n) {
-                    double fr_n = fnr[n], fi_n = fni[n];
-                    double rfr = 0.0, rfi = 0.0;
-                    if (has_dip) {
-                        double c = 1.0 / (double)(2 * n + 3);
-                        double kfnr = c * (neg_kh2_r * fnr[n + 1] - neg_kh2_i * fni[n + 1]);
-                        double kfni = c * (neg_kh2_r * fni[n + 1] + neg_kh2_i * fnr[n + 1]);
-                        rfr = kfnr * ddotr - kfni * ddoti;
-                        rfi = kfnr * ddoti + kfni * ddotr;
-                    }
-                    double qfr = qjr * fr_n - qji * fi_n + rfr;
-                    double qfi = qjr * fi_n + qji * fr_n + rfi;
-                    int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                    for (int32_t mu = s_i; mu < e_i; ++mu) {
-                        double hv = H[mu];
-                        double ar = qfr * hv, ai = qfi * hv;
-                        if (has_dip) {
-                            double gdr = dpxr * dHx[mu] + dpyr * dHy[mu] + dpzr * dHz[mu];
-                            double gdi = dpxi * dHx[mu] + dpyi * dHy[mu] + dpzi * dHz[mu];
-                            ar += fr_n * gdr - fi_n * gdi;
-                            ai += fr_n * gdi + fi_n * gdr;
-                        }
-                        mr[mu] += ar;
-                        mi[mu] += ai;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void classical_fmm3d_helm_m2m_level(
-    int32_t p, int32_t nd, int32_t b0, int32_t b1,
-    const int32_t *children, const uint8_t *is_leaf,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *pars, const double *t_re, const double *t_im,
-    double *mp_re, double *mp_im
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = b0; b < b1; ++b) {
-        if (is_leaf[b] || src_end[b] <= src_start[b]) continue;
-        double fr[8 * 1600], fi[8 * 1600];
-        for (int32_t d = 0; d < nd; ++d) {
-            memset(fr, 0, (size_t)(8 * n_sh) * sizeof(double));
-            memset(fi, 0, (size_t)(8 * n_sh) * sizeof(double));
-            for (int32_t q = 0; q < 8; ++q) {
-                int32_t c = children[8 * b + q];
-                if (c < 0 || src_end[c] <= src_start[c]) continue;
-                const double *cr = mp_re + (int64_t)c * box_stride + (int64_t)d * n_sh;
-                const double *ci = mp_im + (int64_t)c * box_stride + (int64_t)d * n_sh;
-                int32_t neg_mask = q ^ 7;
-                double *or_q = fr + neg_mask * n_sh, *oi_q = fi + neg_mask * n_sh;
-                for (int32_t mu = 0; mu < n_sh; ++mu) {
-                    int32_t bits = pars[mu] & neg_mask;
-                    int32_t par = (bits & 1) ^ ((bits >> 1) & 1) ^ ((bits >> 2) & 1);
-                    double sgn = par ? -1.0 : 1.0;
-                    or_q[mu] = sgn * cr[mu];
-                    oi_q[mu] = sgn * ci[mu];
-                }
-            }
-            /* Walsh-Hadamard 3-axis butterfly */
-            for (int32_t step = 0; step < 3; ++step) {
-                int32_t bit = 1 << step;
-                for (int32_t q = 0; q < 8; ++q) {
-                    if (q & bit) continue;
-                    double *ar = fr + q * n_sh, *br = fr + (q | bit) * n_sh;
-                    double *ai = fi + q * n_sh, *bi = fi + (q | bit) * n_sh;
-                    for (int32_t mu = 0; mu < n_sh; ++mu) {
-                        double u = ar[mu], v = br[mu]; ar[mu] = u + v; br[mu] = u - v;
-                        u = ai[mu]; v = bi[mu]; ai[mu] = u + v; bi[mu] = u - v;
-                    }
-                }
-            }
-            double *pmr = mp_re + (int64_t)b * box_stride + (int64_t)d * n_sh;
-            double *pmi = mp_im + (int64_t)b * box_stride + (int64_t)d * n_sh;
-            for (int32_t r = 0; r < n_sh; ++r) {
-                int32_t r_par = pars[r];
-                const double *sr = fr + r_par * n_sh, *si = fi + r_par * n_sh;
-                const double *tr = t_re + (int64_t)r * n_sh;
-                const double *ti = t_im + (int64_t)r * n_sh;
-                double acc_r = 0.0, acc_i = 0.0;
-                #pragma omp simd reduction(+:acc_r,acc_i)
-                for (int32_t c = 0; c < n_sh; ++c) {
-                    acc_r += tr[c] * sr[c] - ti[c] * si[c];
-                    acc_i += tr[c] * si[c] + ti[c] * sr[c];
-                }
-                pmr[r] += acc_r; pmi[r] += acc_i;
-            }
-        }
-    }
-}
-
-void classical_fmm3d_helm_l2l_level(
-    int32_t p, int32_t nd, int32_t b0, int32_t b1,
-    const int32_t *children, const uint8_t *is_leaf,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *pars, const double *t_re, const double *t_im,
-    double *loc_re, double *loc_im
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = b0; b < b1; ++b) {
-        if (is_leaf[b] || tgt_end[b] <= tgt_start[b]) continue;
-        double fr[8 * 1600], fi[8 * 1600];
-        for (int32_t d = 0; d < nd; ++d) {
-            const double *plr = loc_re + (int64_t)b * box_stride + (int64_t)d * n_sh;
-            const double *pli = loc_im + (int64_t)b * box_stride + (int64_t)d * n_sh;
-            memset(fr, 0, (size_t)(8 * n_sh) * sizeof(double));
-            memset(fi, 0, (size_t)(8 * n_sh) * sizeof(double));
-            for (int32_t r = 0; r < n_sh; ++r) {
-                double vr = plr[r], vi = pli[r];
-                if (vr == 0.0 && vi == 0.0) continue;
-                int32_t r_par = pars[r];
-                double *dr = fr + r_par * n_sh, *di = fi + r_par * n_sh;
-                const double *tr = t_re + (int64_t)r * n_sh;
-                const double *ti = t_im + (int64_t)r * n_sh;
-                #pragma omp simd
-                for (int32_t c = 0; c < n_sh; ++c) {
-                    dr[c] += tr[c] * vr - ti[c] * vi;
-                    di[c] += tr[c] * vi + ti[c] * vr;
-                }
-            }
-            for (int32_t step = 0; step < 3; ++step) {
-                int32_t bit = 1 << step;
-                for (int32_t q = 0; q < 8; ++q) {
-                    if (q & bit) continue;
-                    double *ar = fr + q * n_sh, *br = fr + (q | bit) * n_sh;
-                    double *ai = fi + q * n_sh, *bi = fi + (q | bit) * n_sh;
-                    for (int32_t mu = 0; mu < n_sh; ++mu) {
-                        double u = ar[mu], v = br[mu]; ar[mu] = u + v; br[mu] = u - v;
-                        u = ai[mu]; v = bi[mu]; ai[mu] = u + v; bi[mu] = u - v;
-                    }
-                }
-            }
-            for (int32_t q = 0; q < 8; ++q) {
-                int32_t c = children[8 * b + q];
-                if (c < 0 || tgt_end[c] <= tgt_start[c]) continue;
-                double *clr = loc_re + (int64_t)c * box_stride + (int64_t)d * n_sh;
-                double *cli = loc_im + (int64_t)c * box_stride + (int64_t)d * n_sh;
-                int32_t neg_mask = q ^ 7;
-                const double *sr = fr + neg_mask * n_sh, *si = fi + neg_mask * n_sh;
-                for (int32_t mu = 0; mu < n_sh; ++mu) {
-                    int32_t bits = pars[mu] & neg_mask;
-                    int32_t par = (bits & 1) ^ ((bits >> 1) & 1) ^ ((bits >> 2) & 1);
-                    double sgn = par ? -1.0 : 1.0;
-                    clr[mu] += sgn * sr[mu];
-                    cli[mu] += sgn * si[mu];
-                }
-            }
-        }
-    }
-}
-
-static inline void wigner_rotate_sh_cplx(
-    int32_t n_sh, int32_t n_bw, const double *w_mat, const int32_t *deg_meta,
-    const double *in_r, const double *in_i, double *out_r, double *out_i
-) {
-    for (int32_t r = 0; r < n_sh; ++r) {
-        int32_t s0 = deg_meta[2 * r], w = deg_meta[2 * r + 1];
-        const double *wr = w_mat + (int64_t)r * n_bw;
-        const double *ir = in_r + s0, *ii = in_i + s0;
-        double ar = 0.0, ai = 0.0;
-        for (int32_t k = 0; k < w; ++k) {
-            double wv = wr[k];
-            ar += wv * ir[k];
-            ai += wv * ii[k];
-        }
-        out_r[r] = ar;
-        out_i[r] = ai;
-    }
-}
-
-int32_t classical_fmm3d_helm_m2l_axis_pair(
-    int32_t ax, int32_t p, int32_t nd, double inv_h,
-    int32_t n_ch, int32_t n_ch_even, int32_t n_ch_odd,
-    int32_t n_lam, int32_t k_rad_even, int32_t k_rad_odd, int32_t n_exp,
-    int32_t n_act_s, int32_t n_act_t,
-    const int32_t *act_s, const int32_t *act_t,
-    const int32_t *pos_starts, const int32_t *pos_src_idx, const int32_t *pos_cid,
-    const int32_t *neg_starts, const int32_t *neg_src_idx, const int32_t *neg_cid,
-    const double *w_fwd, const double *w_bwd, const int32_t *deg_meta,
-    const double *rad_even_re, const double *rad_even_im, const int32_t *rad_even_col,
-    const double *rad_odd_re, const double *rad_odd_im, const int32_t *rad_odd_col,
-    const double *rad_e2l_re, const double *rad_e2l_im,
-    const int32_t *sh_to_ch, const double *sh_z_par,
-    const int32_t *ring_starts,
-    const double *az_even, const double *az_odd,
-    const double *az_w_re, const double *az_w_im,
-    const double *sp_pos_re, const double *sp_pos_im,
-    const double *sp_neg_re, const double *sp_neg_im,
-    const double *sn_pos_re, const double *sn_pos_im,
-    const double *sn_neg_re, const double *sn_neg_im,
-    const double *mp_re, const double *mp_im,
-    double *loc_re, double *loc_im
-) {
-    /* Each active source box has 2 cones (+z, -z), each with 2 half-circle
-     * arrays (alpha and alpha+pi) of length n_exp -> stride = 2*n_exp per cone. */
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int32_t n_bw = 2 * p + 1;
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t exp_stride = (int64_t)(2 * n_exp);
-
-    /* Stream one density at a time to keep working set 7x smaller and L3-hot! */
-    double *ep_re = (double *)malloc((size_t)n_act_s * (size_t)exp_stride * sizeof(double));
-    double *ep_im = (double *)malloc((size_t)n_act_s * (size_t)exp_stride * sizeof(double));
-    double *en_re = (double *)malloc((size_t)n_act_s * (size_t)exp_stride * sizeof(double));
-    double *en_im = (double *)malloc((size_t)n_act_s * (size_t)exp_stride * sizeof(double));
-    if (!ep_re || !ep_im || !en_re || !en_im) {
-        free(ep_re); free(ep_im); free(en_re); free(en_im);
-        return -1;
-    }
-
-    for (int32_t d = 0; d < nd; ++d) {
-        /* Phase 1: M2E on active source boxes (per-thread scratch!) */
-        #pragma omp parallel
-        {
-            double rot_r[1600], rot_i[1600];
-            double *up_r = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double *up_i = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double *dn_r = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double *dn_i = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            #pragma omp for schedule(dynamic, 4)
-            for (int32_t si = 0; si < n_act_s; ++si) {
-                int32_t sb = act_s[si];
-                const double *src_r = mp_re + (int64_t)sb * box_stride + (int64_t)d * n_sh;
-                const double *src_i = mp_im + (int64_t)sb * box_stride + (int64_t)d * n_sh;
-                if (ax != 0) {
-                    wigner_rotate_sh_cplx(n_sh, n_bw, w_fwd, deg_meta, src_r, src_i, rot_r, rot_i);
-                    src_r = rot_r; src_i = rot_i;
-                }
-                for (int32_t ch = 0; ch < n_ch; ++ch) {
-                    const int32_t *ce = rad_even_col + (int64_t)ch * k_rad_even;
-                    const int32_t *co = rad_odd_col + (int64_t)ch * k_rad_odd;
-                    for (int32_t j = 0; j < n_lam; ++j) {
-                        const double *rer = rad_even_re + ((int64_t)ch * n_lam + j) * k_rad_even;
-                        const double *rei = rad_even_im + ((int64_t)ch * n_lam + j) * k_rad_even;
-                        const double *ror = rad_odd_re + ((int64_t)ch * n_lam + j) * k_rad_odd;
-                        const double *roi = rad_odd_im + ((int64_t)ch * n_lam + j) * k_rad_odd;
-                        double ev_r = 0.0, ev_i = 0.0, od_r = 0.0, od_i = 0.0;
-                        for (int32_t k = 0; k < k_rad_even; ++k) {
-                            int32_t col = ce[k];
-                            ev_r += rer[k] * src_r[col] - rei[k] * src_i[col];
-                            ev_i += rer[k] * src_i[col] + rei[k] * src_r[col];
-                        }
-                        for (int32_t k = 0; k < k_rad_odd; ++k) {
-                            int32_t col = co[k];
-                            od_r += ror[k] * src_r[col] - roi[k] * src_i[col];
-                            od_i += ror[k] * src_i[col] + roi[k] * src_r[col];
-                        }
-                        int32_t idx = ch * n_lam + j;
-                        up_r[idx] = ev_r + od_r; up_i[idx] = ev_i + od_i;
-                        dn_r[idx] = ev_r - od_r; dn_i[idx] = ev_i - od_i;
-                    }
-                }
-                double *opr = ep_re + (int64_t)si * exp_stride;
-                double *opi = ep_im + (int64_t)si * exp_stride;
-                double *onr = en_re + (int64_t)si * exp_stride;
-                double *oni = en_im + (int64_t)si * exp_stride;
-                for (int32_t j = 0; j < n_lam; ++j) {
-                    int32_t p0 = ring_starts[j], p1 = ring_starts[j + 1];
-                    for (int32_t m = p0; m < p1; ++m) {
-                        const double *aev = az_even + (int64_t)m * n_ch_even;
-                        const double *aod = az_odd + (int64_t)m * n_ch_odd;
-                        double peu_r = 0.0, peu_i = 0.0, pou_r = 0.0, pou_i = 0.0;
-                        double ped_r = 0.0, ped_i = 0.0, pod_r = 0.0, pod_i = 0.0;
-                        for (int32_t c = 0; c < n_ch_even; ++c) {
-                            double a = aev[c]; int32_t idx = c * n_lam + j;
-                            peu_r += a * up_r[idx]; peu_i += a * up_i[idx];
-                            ped_r += a * dn_r[idx]; ped_i += a * dn_i[idx];
-                        }
-                        for (int32_t c = 0; c < n_ch_odd; ++c) {
-                            double a = aod[c]; int32_t idx = (n_ch_even + c) * n_lam + j;
-                            pou_r += a * up_r[idx]; pou_i += a * up_i[idx];
-                            pod_r += a * dn_r[idx]; pod_i += a * dn_i[idx];
-                        }
-                        opr[m] = peu_r + pou_r; opi[m] = peu_i + pou_i;
-                        opr[n_exp + m] = peu_r - pou_r; opi[n_exp + m] = peu_i - pou_i;
-                        onr[m] = ped_r + pod_r; oni[m] = ped_i + pod_i;
-                        onr[n_exp + m] = ped_r - pod_r; oni[n_exp + m] = ped_i - pod_i;
-                    }
-                }
-            }
-            free(up_r); free(up_i); free(dn_r); free(dn_i);
-        }
-
-        /* Phase 2: E2E + E2L on active target boxes (per-thread scratch!) */
-        #pragma omp parallel
-        {
-            double *ap_r = (double *)malloc((size_t)(2 * n_exp) * sizeof(double));
-            double *ap_i = (double *)malloc((size_t)(2 * n_exp) * sizeof(double));
-            double *an_r = (double *)malloc((size_t)(2 * n_exp) * sizeof(double));
-            double *an_i = (double *)malloc((size_t)(2 * n_exp) * sizeof(double));
-            double *cp_r = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double *cp_i = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double *cn_r = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double *cn_i = (double *)malloc((size_t)(n_ch * n_lam) * sizeof(double));
-            double l_r[1600], l_i[1600], r_r[1600], r_i[1600];
-
-            #pragma omp for schedule(dynamic, 4)
-            for (int32_t ti = 0; ti < n_act_t; ++ti) {
-                int32_t tb = act_t[ti];
-                int32_t ps0 = pos_starts[ti], ps1 = pos_starts[ti + 1];
-                int32_t ns0 = neg_starts[ti], ns1 = neg_starts[ti + 1];
-                if (ps1 <= ps0 && ns1 <= ns0) continue;
-
-                memset(ap_r, 0, (size_t)(2 * n_exp) * sizeof(double));
-                memset(ap_i, 0, (size_t)(2 * n_exp) * sizeof(double));
-                memset(an_r, 0, (size_t)(2 * n_exp) * sizeof(double));
-                memset(an_i, 0, (size_t)(2 * n_exp) * sizeof(double));
-
-                for (int32_t k = ps0; k < ps1; ++k) {
-                    int32_t si = pos_src_idx[k], cid = pos_cid[k];
-                    const double *sr = ep_re + (int64_t)si * exp_stride;
-                    const double *si_p = ep_im + (int64_t)si * exp_stride;
-                    const double *trp = sp_pos_re + (int64_t)cid * n_exp;
-                    const double *tip = sp_pos_im + (int64_t)cid * n_exp;
-                    const double *trn = sp_neg_re + (int64_t)cid * n_exp;
-                    const double *tin = sp_neg_im + (int64_t)cid * n_exp;
-                    #pragma omp simd
-                    for (int32_t m = 0; m < n_exp; ++m) {
-                        ap_r[m] += trp[m] * sr[m] - tip[m] * si_p[m];
-                        ap_i[m] += trp[m] * si_p[m] + tip[m] * sr[m];
-                        ap_r[n_exp + m] += trn[m] * sr[n_exp + m] - tin[m] * si_p[n_exp + m];
-                        ap_i[n_exp + m] += trn[m] * si_p[n_exp + m] + tin[m] * sr[n_exp + m];
-                    }
-                }
-                for (int32_t k = ns0; k < ns1; ++k) {
-                    int32_t si = neg_src_idx[k], cid = neg_cid[k];
-                    const double *sr = en_re + (int64_t)si * exp_stride;
-                    const double *si_p = en_im + (int64_t)si * exp_stride;
-                    const double *trp = sn_pos_re + (int64_t)cid * n_exp;
-                    const double *tip = sn_pos_im + (int64_t)cid * n_exp;
-                    const double *trn = sn_neg_re + (int64_t)cid * n_exp;
-                    const double *tin = sn_neg_im + (int64_t)cid * n_exp;
-                    #pragma omp simd
-                    for (int32_t m = 0; m < n_exp; ++m) {
-                        an_r[m] += trp[m] * sr[m] - tip[m] * si_p[m];
-                        an_i[m] += trp[m] * si_p[m] + tip[m] * sr[m];
-                        an_r[n_exp + m] += trn[m] * sr[n_exp + m] - tin[m] * si_p[n_exp + m];
-                        an_i[n_exp + m] += trn[m] * si_p[n_exp + m] + tin[m] * sr[n_exp + m];
-                    }
-                }
-
-                memset(cp_r, 0, (size_t)(n_ch * n_lam) * sizeof(double));
-                memset(cp_i, 0, (size_t)(n_ch * n_lam) * sizeof(double));
-                memset(cn_r, 0, (size_t)(n_ch * n_lam) * sizeof(double));
-                memset(cn_i, 0, (size_t)(n_ch * n_lam) * sizeof(double));
-                for (int32_t j = 0; j < n_lam; ++j) {
-                    int32_t p0 = ring_starts[j], p1 = ring_starts[j + 1];
-                    for (int32_t m = p0; m < p1; ++m) {
-                        double wr = az_w_re[m], wi = az_w_im[m];
-                        double pev_r = ap_r[m] + ap_r[n_exp + m], pev_i = ap_i[m] + ap_i[n_exp + m];
-                        double pod_r = ap_r[m] - ap_r[n_exp + m], pod_i = ap_i[m] - ap_i[n_exp + m];
-                        double nev_r = an_r[m] + an_r[n_exp + m], nev_i = an_i[m] + an_i[n_exp + m];
-                        double nod_r = an_r[m] - an_r[n_exp + m], nod_i = an_i[m] - an_i[n_exp + m];
-                        double wpev_r = wr * pev_r - wi * pev_i, wpev_i = wr * pev_i + wi * pev_r;
-                        double wpod_r = wr * pod_r - wi * pod_i, wpod_i = wr * pod_i + wi * pod_r;
-                        double wnev_r = wr * nev_r - wi * nev_i, wnev_i = wr * nev_i + wi * nev_r;
-                        double wnod_r = wr * nod_r - wi * nod_i, wnod_i = wr * nod_i + wi * nod_r;
-                        const double *aev = az_even + (int64_t)m * n_ch_even;
-                        const double *aod = az_odd + (int64_t)m * n_ch_odd;
-                        for (int32_t c = 0; c < n_ch_even; ++c) {
-                            double a = aev[c]; int32_t idx = c * n_lam + j;
-                            cp_r[idx] += a * wpev_r; cp_i[idx] += a * wpev_i;
-                            cn_r[idx] += a * wnev_r; cn_i[idx] += a * wnev_i;
-                        }
-                        for (int32_t c = 0; c < n_ch_odd; ++c) {
-                            double a = aod[c]; int32_t idx = (n_ch_even + c) * n_lam + j;
-                            cp_r[idx] += a * wpod_r; cp_i[idx] += a * wpod_i;
-                            cn_r[idx] += a * wnod_r; cn_i[idx] += a * wnod_i;
-                        }
-                    }
-                }
-
-                for (int32_t mu = 0; mu < n_sh; ++mu) {
-                    int32_t ch = sh_to_ch[mu];
-                    double zp = sh_z_par[mu];
-                    const double *rr = rad_e2l_re + (int64_t)mu * n_lam;
-                    const double *ri = rad_e2l_im + (int64_t)mu * n_lam;
-                    const double *pr_c = cp_r + (int64_t)ch * n_lam;
-                    const double *pi_c = cp_i + (int64_t)ch * n_lam;
-                    const double *nr_c = cn_r + (int64_t)ch * n_lam;
-                    const double *ni_c = cn_i + (int64_t)ch * n_lam;
-                    double acc_r = 0.0, acc_i = 0.0;
-                    for (int32_t j = 0; j < n_lam; ++j) {
-                        double sr = pr_c[j] + zp * nr_c[j];
-                        double si = pi_c[j] + zp * ni_c[j];
-                        acc_r += rr[j] * sr - ri[j] * si;
-                        acc_i += rr[j] * si + ri[j] * sr;
-                    }
-                    l_r[mu] = inv_h * acc_r;
-                    l_i[mu] = inv_h * acc_i;
-                }
-
-                double *dst_r = loc_re + (int64_t)tb * box_stride + (int64_t)d * n_sh;
-                double *dst_i = loc_im + (int64_t)tb * box_stride + (int64_t)d * n_sh;
-                if (ax != 0) {
-                    wigner_rotate_sh_cplx(n_sh, n_bw, w_bwd, deg_meta, l_r, l_i, r_r, r_i);
-                    for (int32_t mu = 0; mu < n_sh; ++mu) { dst_r[mu] += r_r[mu]; dst_i[mu] += r_i[mu]; }
-                } else {
-                    for (int32_t mu = 0; mu < n_sh; ++mu) { dst_r[mu] += l_r[mu]; dst_i[mu] += l_i[mu]; }
-                }
-            }
-            free(ap_r); free(ap_i); free(an_r); free(an_i);
-            free(cp_r); free(cp_i); free(cn_r); free(cn_i);
-        }
-    }
-
-    free(ep_re); free(ep_im); free(en_re); free(en_im);
-    return 0;
-}
-
-void classical_fmm3d_helm_list3_m2p(
-    int32_t p, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double scale, double root_extent,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt, int32_t list3_p2p_thresh,
-    const int32_t *leaf_boxes, const int32_t *level, const double *centers,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l3_offs, const int32_t *l3_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    const double *mp_re, const double *mp_im,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t nt_l = (int64_t)n_tgt;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t ls = l3_offs[b], le = l3_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-
-        double H[1600], dHx[1600], dHy[1600], dHz[1600];
-        double dHxx[1600], dHxy[1600], dHxz[1600], dHyy[1600], dHyz[1600], dHzz[1600];
-        double gnr[48], gni[48];
-        for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-            int32_t s = l3_boxes[ki_i];
-            int32_t s0 = src_start[s], s1 = src_end[s];
-            if (s1 - s0 <= list3_p2p_thresh) {
-                p2p_3d_helm_range_pg3(
-                    nd, has_chg, has_dip, pg, kr, ki, scale,
-                    t0_b, t1_b, s0, s1, n_src, n_tgt,
-                    tx, ty, tz, sx, sy, sz, qr, qi, dr, di, pr, pi, gr, gi, hr, hi
-                );
-                continue;
-            }
-            double hs = root_extent / (double)(1LL << level[s]);
-            double inv_hs = 1.0 / hs;
-            double scx = centers[3 * s], scy = centers[3 * s + 1], scz = centers[3 * s + 2];
-            double fac_pot = scale * inv_hs;
-            double fac_grad = fac_pot * inv_hs;
-            double fac_hess = fac_grad * inv_hs;
-
-            for (int32_t i = t0_b; i < t1_b; ++i) {
-                double dx = tx[i] - scx, dy = ty[i] - scy, dz = tz[i] - scz;
-                double r_phys = sqrt(dx * dx + dy * dy + dz * dz);
-                double xh = dx * inv_hs, yh = dy * inv_hs, zh = dz * inv_hs;
-                double r = r_phys * inv_hs, inv_r = 1.0 / r;
-                double ux = xh * inv_r, uy = yh * inv_r, uz = zh * inv_r;
-                eval_laplace_sh_3d(p, ux, uy, uz, a_nm, b_nm, sec_c, sub_c, H);
-                if (pg >= 2) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-                }
-                if (pg == 3) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, dHx, dHxx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHx, dHxy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHx, dHxz);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHy, dHyy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHy, dHyz);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHz, dHzz);
-                }
-                eval_reduced_bessel_h_3d_cplx(p + (pg - 1), kr * r_phys, ki * r_phys, gnr, gni);
-                for (int32_t d = 0; d < nd; ++d) {
-                    const double *smr = mp_re + (int64_t)s * box_stride + (int64_t)d * n_sh;
-                    const double *smi = mp_im + (int64_t)s * box_stride + (int64_t)d * n_sh;
-                    double upr = 0.0, upi = 0.0;
-                    double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0, gzr = 0.0, gzi = 0.0;
-                    double xxr = 0.0, xxi = 0.0, xyr = 0.0, xyi = 0.0, xzr = 0.0, xzi = 0.0;
-                    double yyr = 0.0, yyi = 0.0, yzr = 0.0, yzi = 0.0, zzr = 0.0, zzi = 0.0;
-                    double rp = inv_r;
-                    for (int32_t n = 0; n <= p; ++n) {
-                        double gnr_n = gnr[n], gni_n = gni[n];
-                        double c1r = (pg >= 2) ? (-(double)(2 * n + 1) * gnr[n + 1]) : 0.0;
-                        double c1i = (pg >= 2) ? (-(double)(2 * n + 1) * gni[n + 1]) : 0.0;
-                        double c2r = (pg == 3) ? ((double)((2 * n + 1) * (2 * n + 3)) * gnr[n + 2]) : 0.0;
-                        double c2i = (pg == 3) ? ((double)((2 * n + 1) * (2 * n + 3)) * gni[n + 2]) : 0.0;
-                        double rp_g = rp * inv_r, rp_h = rp_g * inv_r;
-                        int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                        double shr = 0.0, shi = 0.0;
-                        double sdxr = 0.0, sdxi = 0.0, sdyr = 0.0, sdyi = 0.0, sdzr = 0.0, sdzi = 0.0;
-                        double sxxr = 0.0, sxxi = 0.0, sxyr = 0.0, sxyi = 0.0, sxzr = 0.0, sxzi = 0.0;
-                        double syyr = 0.0, syyi = 0.0, syzr = 0.0, syzi = 0.0, szzr = 0.0, szzi = 0.0;
-                        for (int32_t mu = s_i; mu < e_i; ++mu) {
-                            double mr = smr[mu], mi = smi[mu], hv = H[mu];
-                            shr += mr * hv; shi += mi * hv;
-                            if (pg >= 2) {
-                                sdxr += mr * dHx[mu]; sdxi += mi * dHx[mu];
-                                sdyr += mr * dHy[mu]; sdyi += mi * dHy[mu];
-                                sdzr += mr * dHz[mu]; sdzi += mi * dHz[mu];
-                            }
-                            if (pg == 3) {
-                                sxxr += mr * dHxx[mu]; sxxi += mi * dHxx[mu];
-                                sxyr += mr * dHxy[mu]; sxyi += mi * dHxy[mu];
-                                sxzr += mr * dHxz[mu]; sxzi += mi * dHxz[mu];
-                                syyr += mr * dHyy[mu]; syyi += mi * dHyy[mu];
-                                syzr += mr * dHyz[mu]; syzi += mi * dHyz[mu];
-                                szzr += mr * dHzz[mu]; szzi += mi * dHzz[mu];
-                            }
-                        }
-                        upr += rp * (gnr_n * shr - gni_n * shi);
-                        upi += rp * (gnr_n * shi + gni_n * shr);
-                        if (pg >= 2) {
-                            double c1shr = c1r * shr - c1i * shi, c1shi = c1r * shi + c1i * shr;
-                            gxr += rp_g * (gnr_n * sdxr - gni_n * sdxi + c1shr * ux);
-                            gxi += rp_g * (gnr_n * sdxi + gni_n * sdxr + c1shi * ux);
-                            gyr += rp_g * (gnr_n * sdyr - gni_n * sdyi + c1shr * uy);
-                            gyi += rp_g * (gnr_n * sdyi + gni_n * sdyr + c1shi * uy);
-                            gzr += rp_g * (gnr_n * sdzr - gni_n * sdzi + c1shr * uz);
-                            gzi += rp_g * (gnr_n * sdzi + gni_n * sdzr + c1shi * uz);
-                        }
-                        if (pg == 3) {
-                            double c2shr = c2r * shr - c2i * shi, c2shi = c2r * shi + c2i * shr;
-                            double axxr = 2.0 * ux * sdxr + shr, axxi = 2.0 * ux * sdxi + shi;
-                            double axyr = ux * sdyr + uy * sdxr, axyi = ux * sdyi + uy * sdxi;
-                            double axzr = ux * sdzr + uz * sdxr, axzi = ux * sdzi + uz * sdxi;
-                            double ayyr = 2.0 * uy * sdyr + shr, ayyi = 2.0 * uy * sdyi + shi;
-                            double ayzr = uy * sdzr + uz * sdyr, ayzi = uy * sdzi + uz * sdyi;
-                            double azzr = 2.0 * uz * sdzr + shr, azzi = 2.0 * uz * sdzi + shi;
-                            xxr += rp_h * ((gnr_n * sxxr - gni_n * sxxi) + (c1r * axxr - c1i * axxi) + c2shr * ux * ux);
-                            xxi += rp_h * ((gnr_n * sxxi + gni_n * sxxr) + (c1r * axxi + c1i * axxr) + c2shi * ux * ux);
-                            xyr += rp_h * ((gnr_n * sxyr - gni_n * sxyi) + (c1r * axyr - c1i * axyi) + c2shr * ux * uy);
-                            xyi += rp_h * ((gnr_n * sxyi + gni_n * sxyr) + (c1r * axyi + c1i * axyr) + c2shi * ux * uy);
-                            xzr += rp_h * ((gnr_n * sxzr - gni_n * sxzi) + (c1r * axzr - c1i * axzi) + c2shr * ux * uz);
-                            xzi += rp_h * ((gnr_n * sxzi + gni_n * sxzr) + (c1r * axzi + c1i * axzr) + c2shi * ux * uz);
-                            yyr += rp_h * ((gnr_n * syyr - gni_n * syyi) + (c1r * ayyr - c1i * ayyi) + c2shr * uy * uy);
-                            yyi += rp_h * ((gnr_n * syyi + gni_n * syyr) + (c1r * ayyi + c1i * ayyr) + c2shi * uy * uy);
-                            yzr += rp_h * ((gnr_n * syzr - gni_n * syzi) + (c1r * ayzr - c1i * ayzi) + c2shr * uy * uz);
-                            yzi += rp_h * ((gnr_n * syzi + gni_n * syzr) + (c1r * ayzi + c1i * ayzr) + c2shi * uy * uz);
-                            zzr += rp_h * ((gnr_n * szzr - gni_n * szzi) + (c1r * azzr - c1i * azzi) + c2shr * uz * uz);
-                            zzi += rp_h * ((gnr_n * szzi + gni_n * szzr) + (c1r * azzi + c1i * azzr) + c2shi * uz * uz);
-                        }
-                        rp = rp_g;
-                    }
-                    pr[(int64_t)d * nt_l + i] += fac_pot * upr;
-                    pi[(int64_t)d * nt_l + i] += fac_pot * upi;
-                    if (pg >= 2) {
-                        double *gpr = gr + (int64_t)d * 3 * nt_l, *gpi = gi + (int64_t)d * 3 * nt_l;
-                        gpr[i] += fac_grad * gxr; gpr[nt_l + i] += fac_grad * gyr; gpr[2 * nt_l + i] += fac_grad * gzr;
-                        gpi[i] += fac_grad * gxi; gpi[nt_l + i] += fac_grad * gyi; gpi[2 * nt_l + i] += fac_grad * gzi;
-                    }
-                    if (pg == 3) {
-                        double *hpr = hr + (int64_t)d * 6 * nt_l, *hpi = hi + (int64_t)d * 6 * nt_l;
-                        hpr[i] += fac_hess * xxr; hpr[nt_l + i] += fac_hess * xyr; hpr[2 * nt_l + i] += fac_hess * xzr;
-                        hpr[3 * nt_l + i] += fac_hess * yyr; hpr[4 * nt_l + i] += fac_hess * yzr; hpr[5 * nt_l + i] += fac_hess * zzr;
-                        hpi[i] += fac_hess * xxi; hpi[nt_l + i] += fac_hess * xyi; hpi[2 * nt_l + i] += fac_hess * xzi;
-                        hpi[3 * nt_l + i] += fac_hess * yyi; hpi[4 * nt_l + i] += fac_hess * yzi; hpi[5 * nt_l + i] += fac_hess * zzi;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void classical_fmm3d_helm_list4_p2l(
-    int32_t p, int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    double kr, double ki, double scale, double root_extent,
-    int32_t n_boxes, int32_t n_src, int32_t n_tgt, int32_t list4_p2p_thresh,
-    const int32_t *level, const uint8_t *is_leaf, const double *centers,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l4_offs, const int32_t *l4_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *qr, const double *qi, const double *dr, const double *di,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *loc_re, double *loc_im,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t ns_l = (int64_t)n_src;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t b = 0; b < n_boxes; ++b) {
-        int32_t ls = l4_offs[b], le = l4_offs[b + 1];
-        if (le <= ls) continue;
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (is_leaf[b] && (t1_b - t0_b) <= list4_p2p_thresh) {
-            for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-                int32_t s = l4_boxes[ki_i];
-                p2p_3d_helm_range_pg3(
-                    nd, has_chg, has_dip, pg, kr, ki, scale,
-                    t0_b, t1_b, src_start[s], src_end[s], n_src, n_tgt,
-                    tx, ty, tz, sx, sy, sz, qr, qi, dr, di, pr, pi, gr, gi, hr, hi
-                );
-            }
-            continue;
-        }
-        double hb = root_extent / (double)(1LL << level[b]);
-        double inv_hb = 1.0 / hb;
-        double bx = centers[3 * b], by = centers[3 * b + 1], bz = centers[3 * b + 2];
-
-        double H[1600], dHx[1600], dHy[1600], dHz[1600], gnr[48], gni[48];
-        for (int32_t ki_i = ls; ki_i < le; ++ki_i) {
-            int32_t s = l4_boxes[ki_i];
-            for (int32_t j = src_start[s]; j < src_end[s]; ++j) {
-                double dx = sx[j] - bx, dy = sy[j] - by, dz = sz[j] - bz;
-                double r_phys = sqrt(dx * dx + dy * dy + dz * dz);
-                double xh = dx * inv_hb, yh = dy * inv_hb, zh = dz * inv_hb;
-                double r = r_phys * inv_hb, inv_r = 1.0 / r;
-                double ux = xh * inv_r, uy = yh * inv_r, uz = zh * inv_r;
-                eval_laplace_sh_3d(p, ux, uy, uz, a_nm, b_nm, sec_c, sub_c, H);
-                if (has_dip) {
-                    apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                    apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                    apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-                }
-                eval_reduced_bessel_h_3d_cplx(p + (has_dip ? 1 : 0), kr * r_phys, ki * r_phys, gnr, gni);
-                for (int32_t d = 0; d < nd; ++d) {
-                    double *tlr = loc_re + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                    double *tli = loc_im + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                    double qjr = has_chg ? (qr[(int64_t)d * ns_l + j] * inv_hb) : 0.0;
-                    double qji = has_chg ? (qi[(int64_t)d * ns_l + j] * inv_hb) : 0.0;
-                    double dpxr = 0.0, dpxi = 0.0, dpyr = 0.0, dpyi = 0.0, dpzr = 0.0, dpzi = 0.0;
-                    if (has_dip) {
-                        const double *dpr = dr + (int64_t)d * 3 * ns_l;
-                        const double *dpi = di + (int64_t)d * 3 * ns_l;
-                        double ih2 = inv_hb * inv_hb;
-                        dpxr = dpr[j] * ih2; dpyr = dpr[ns_l + j] * ih2; dpzr = dpr[2 * ns_l + j] * ih2;
-                        dpxi = dpi[j] * ih2; dpyi = dpi[ns_l + j] * ih2; dpzi = dpi[2 * ns_l + j] * ih2;
-                    }
-                    double ddotr = dpxr * ux + dpyr * uy + dpzr * uz;
-                    double ddoti = dpxi * ux + dpyi * uy + dpzi * uz;
-                    double rp = inv_r;
-                    for (int32_t n = 0; n <= p; ++n) {
-                        double gnr_n = gnr[n], gni_n = gni[n];
-                        double rp_g = rp * inv_r;
-                        double wqr = rp * (qjr * gnr_n - qji * gni_n);
-                        double wqi = rp * (qjr * gni_n + qji * gnr_n);
-                        double wdhr = gnr_n * rp_g, wdhi = gni_n * rp_g;
-                        double wdrr = 0.0, wdri = 0.0;
-                        if (has_dip) {
-                            double c = -(double)(2 * n + 1) * rp_g;
-                            double cr = c * gnr[n + 1], ci = c * gni[n + 1];
-                            wdrr = cr * ddotr - ci * ddoti;
-                            wdri = cr * ddoti + ci * ddotr;
-                        }
-                        int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                        for (int32_t mu = s_i; mu < e_i; ++mu) {
-                            double hv = H[mu];
-                            double ar = (wqr + wdrr) * hv, ai = (wqi + wdri) * hv;
-                            if (has_dip) {
-                                double gdr = dpxr * dHx[mu] + dpyr * dHy[mu] + dpzr * dHz[mu];
-                                double gdi = dpxi * dHx[mu] + dpyi * dHy[mu] + dpzi * dHz[mu];
-                                ar += wdhr * gdr - wdhi * gdi;
-                                ai += wdhr * gdi + wdhi * gdr;
-                            }
-                            tlr[mu] += ar; tli[mu] += ai;
-                        }
-                        rp = rp_g;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void classical_fmm3d_helm_l2p(
-    int32_t p, int32_t nd, int32_t pg,
-    double kr, double ki, double scale, double root_extent,
-    int32_t n_leaves, int32_t n_tgt,
-    const int32_t *leaf_boxes, const int32_t *level, const double *centers,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const double *tx, const double *ty, const double *tz,
-    const double *loc_re, const double *loc_im,
-    const double *a_nm, const double *b_nm, const double *sec_c, const double *sub_c,
-    const int32_t *dx_o, const int32_t *dx_c, const double *dx_v,
-    const int32_t *dy_o, const int32_t *dy_c, const double *dy_v,
-    const int32_t *dz_o, const int32_t *dz_c, const double *dz_v,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int32_t n_sh = (p + 1) * (p + 1);
-    const int64_t box_stride = (int64_t)nd * (int64_t)n_sh;
-    const int64_t nt_l = (int64_t)n_tgt;
-
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0_b = tgt_start[b], t1_b = tgt_end[b];
-        if (t1_b <= t0_b) continue;
-        double hb = root_extent / (double)(1LL << level[b]);
-        double inv_h = 1.0 / hb;
-        double kh_r = kr * hb, kh_i = ki * hb;
-        double g2r = -(kh_r * kh_r - kh_i * kh_i), g2i = -(2.0 * kh_r * kh_i);
-        double g4r = g2r * g2r - g2i * g2i, g4i = 2.0 * g2r * g2i;
-        double cx = centers[3 * b], cy = centers[3 * b + 1], cz = centers[3 * b + 2];
-        double sc_g = scale * inv_h, sc_h = sc_g * inv_h;
-
-        double H[1600], dHx[1600], dHy[1600], dHz[1600];
-        double dHxx[1600], dHxy[1600], dHxz[1600], dHyy[1600], dHyz[1600], dHzz[1600];
-        double fnr[48], fni[48];
-        for (int32_t i = t0_b; i < t1_b; ++i) {
-            double dx = tx[i] - cx, dy = ty[i] - cy, dz = tz[i] - cz;
-            double xh = dx * inv_h, yh = dy * inv_h, zh = dz * inv_h;
-            double r_phys = sqrt(dx * dx + dy * dy + dz * dz);
-            eval_laplace_sh_3d(p, xh, yh, zh, a_nm, b_nm, sec_c, sub_c, H);
-            eval_reduced_bessel_j_3d_cplx(p + (pg - 1), kr * r_phys, ki * r_phys, fnr, fni);
-            if (pg >= 2) {
-                apply_diff_csr(n_sh, dx_o, dx_c, dx_v, H, dHx);
-                apply_diff_csr(n_sh, dy_o, dy_c, dy_v, H, dHy);
-                apply_diff_csr(n_sh, dz_o, dz_c, dz_v, H, dHz);
-            }
-            if (pg == 3) {
-                apply_diff_csr(n_sh, dx_o, dx_c, dx_v, dHx, dHxx);
-                apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHx, dHxy);
-                apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHx, dHxz);
-                apply_diff_csr(n_sh, dy_o, dy_c, dy_v, dHy, dHyy);
-                apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHy, dHyz);
-                apply_diff_csr(n_sh, dz_o, dz_c, dz_v, dHz, dHzz);
-            }
-            for (int32_t d = 0; d < nd; ++d) {
-                const double *tlr = loc_re + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                const double *tli = loc_im + (int64_t)b * box_stride + (int64_t)d * n_sh;
-                double upr = 0.0, upi = 0.0;
-                double gxr = 0.0, gxi = 0.0, gyr = 0.0, gyi = 0.0, gzr = 0.0, gzi = 0.0;
-                double xxr = 0.0, xxi = 0.0, xyr = 0.0, xyi = 0.0, xzr = 0.0, xzi = 0.0;
-                double yyr = 0.0, yyi = 0.0, yzr = 0.0, yzi = 0.0, zzr = 0.0, zzi = 0.0;
-                for (int32_t n = 0; n <= p; ++n) {
-                    double fr_n = fnr[n], fi_n = fni[n];
-                    double c1r = 0.0, c1i = 0.0, c2r = 0.0, c2i = 0.0;
-                    if (pg >= 2) {
-                        double c = 1.0 / (double)(2 * n + 3);
-                        c1r = c * (g2r * fnr[n + 1] - g2i * fni[n + 1]);
-                        c1i = c * (g2r * fni[n + 1] + g2i * fnr[n + 1]);
-                    }
-                    if (pg == 3) {
-                        double c = 1.0 / (double)((2 * n + 3) * (2 * n + 5));
-                        c2r = c * (g4r * fnr[n + 2] - g4i * fni[n + 2]);
-                        c2i = c * (g4r * fni[n + 2] + g4i * fnr[n + 2]);
-                    }
-                    int32_t s_i = n * n, e_i = (n + 1) * (n + 1);
-                    double shr = 0.0, shi = 0.0;
-                    double sdxr = 0.0, sdxi = 0.0, sdyr = 0.0, sdyi = 0.0, sdzr = 0.0, sdzi = 0.0;
-                    double sxxr = 0.0, sxxi = 0.0, sxyr = 0.0, sxyi = 0.0, sxzr = 0.0, sxzi = 0.0;
-                    double syyr = 0.0, syyi = 0.0, syzr = 0.0, syzi = 0.0, szzr = 0.0, szzi = 0.0;
-                    for (int32_t mu = s_i; mu < e_i; ++mu) {
-                        double lr = tlr[mu], li_v = tli[mu], hv = H[mu];
-                        shr += lr * hv; shi += li_v * hv;
-                        if (pg >= 2) {
-                            sdxr += lr * dHx[mu]; sdxi += li_v * dHx[mu];
-                            sdyr += lr * dHy[mu]; sdyi += li_v * dHy[mu];
-                            sdzr += lr * dHz[mu]; sdzi += li_v * dHz[mu];
-                        }
-                        if (pg == 3) {
-                            sxxr += lr * dHxx[mu]; sxxi += li_v * dHxx[mu];
-                            sxyr += lr * dHxy[mu]; sxyi += li_v * dHxy[mu];
-                            sxzr += lr * dHxz[mu]; sxzi += li_v * dHxz[mu];
-                            syyr += lr * dHyy[mu]; syyi += li_v * dHyy[mu];
-                            syzr += lr * dHyz[mu]; syzi += li_v * dHyz[mu];
-                            szzr += lr * dHzz[mu]; szzi += li_v * dHzz[mu];
-                        }
-                    }
-                    upr += fr_n * shr - fi_n * shi;
-                    upi += fr_n * shi + fi_n * shr;
-                    if (pg >= 2) {
-                        double c1shr = c1r * shr - c1i * shi, c1shi = c1r * shi + c1i * shr;
-                        gxr += (fr_n * sdxr - fi_n * sdxi) + c1shr * xh;
-                        gxi += (fr_n * sdxi + fi_n * sdxr) + c1shi * xh;
-                        gyr += (fr_n * sdyr - fi_n * sdyi) + c1shr * yh;
-                        gyi += (fr_n * sdyi + fi_n * sdyr) + c1shi * yh;
-                        gzr += (fr_n * sdzr - fi_n * sdzi) + c1shr * zh;
-                        gzi += (fr_n * sdzi + fi_n * sdzr) + c1shi * zh;
-                    }
-                    if (pg == 3) {
-                        double c2shr = c2r * shr - c2i * shi, c2shi = c2r * shi + c2i * shr;
-                        double axxr = 2.0 * xh * sdxr + shr, axxi = 2.0 * xh * sdxi + shi;
-                        double axyr = xh * sdyr + yh * sdxr, axyi = xh * sdyi + yh * sdxi;
-                        double axzr = xh * sdzr + zh * sdxr, axzi = xh * sdzi + zh * sdxi;
-                        double ayyr = 2.0 * yh * sdyr + shr, ayyi = 2.0 * yh * sdyi + shi;
-                        double ayzr = yh * sdzr + zh * sdyr, ayzi = yh * sdzi + zh * sdyi;
-                        double azzr = 2.0 * zh * sdzr + shr, azzi = 2.0 * zh * sdzi + shi;
-                        xxr += (fr_n * sxxr - fi_n * sxxi) + (c1r * axxr - c1i * axxi) + c2shr * xh * xh;
-                        xxi += (fr_n * sxxi + fi_n * sxxr) + (c1r * axxi + c1i * axxr) + c2shi * xh * xh;
-                        xyr += (fr_n * sxyr - fi_n * sxyi) + (c1r * axyr - c1i * axyi) + c2shr * xh * yh;
-                        xyi += (fr_n * sxyi + fi_n * sxyr) + (c1r * axyi + c1i * axyr) + c2shi * xh * yh;
-                        xzr += (fr_n * sxzr - fi_n * sxzi) + (c1r * axzr - c1i * axzi) + c2shr * xh * zh;
-                        xzi += (fr_n * sxzi + fi_n * sxzr) + (c1r * axzi + c1i * axzr) + c2shi * xh * zh;
-                        yyr += (fr_n * syyr - fi_n * syyi) + (c1r * ayyr - c1i * ayyi) + c2shr * yh * yh;
-                        yyi += (fr_n * syyi + fi_n * syyr) + (c1r * ayyi + c1i * ayyr) + c2shi * yh * yh;
-                        yzr += (fr_n * syzr - fi_n * syzi) + (c1r * ayzr - c1i * ayzi) + c2shr * yh * zh;
-                        yzi += (fr_n * syzi + fi_n * syzr) + (c1r * ayzi + c1i * ayzr) + c2shi * yh * zh;
-                        zzr += (fr_n * szzr - fi_n * szzi) + (c1r * azzr - c1i * azzi) + c2shr * zh * zh;
-                        zzi += (fr_n * szzi + fi_n * szzr) + (c1r * azzi + c1i * azzr) + c2shi * zh * zh;
-                    }
-                }
-                pr[(int64_t)d * nt_l + i] += scale * upr;
-                pi[(int64_t)d * nt_l + i] += scale * upi;
-                if (pg >= 2) {
-                    double *gpr = gr + (int64_t)d * 3 * nt_l, *gpi = gi + (int64_t)d * 3 * nt_l;
-                    gpr[i] += sc_g * gxr; gpr[nt_l + i] += sc_g * gyr; gpr[2 * nt_l + i] += sc_g * gzr;
-                    gpi[i] += sc_g * gxi; gpi[nt_l + i] += sc_g * gyi; gpi[2 * nt_l + i] += sc_g * gzi;
-                }
-                if (pg == 3) {
-                    double *hpr = hr + (int64_t)d * 6 * nt_l, *hpi = hi + (int64_t)d * 6 * nt_l;
-                    hpr[i] += sc_h * xxr; hpr[nt_l + i] += sc_h * xyr; hpr[2 * nt_l + i] += sc_h * xzr;
-                    hpr[3 * nt_l + i] += sc_h * yyr; hpr[4 * nt_l + i] += sc_h * yzr; hpr[5 * nt_l + i] += sc_h * zzr;
-                    hpi[i] += sc_h * xxi; hpi[nt_l + i] += sc_h * xyi; hpi[2 * nt_l + i] += sc_h * xzi;
-                    hpi[3 * nt_l + i] += sc_h * yyi; hpi[4 * nt_l + i] += sc_h * yzi; hpi[5 * nt_l + i] += sc_h * zzi;
-                }
-            }
-        }
-    }
-}
-
-/* -------------------------------------------------------------------------
- * Fused Composite List-1 P2P & Direct Kernels (3D Stokes, 3D Maxwell,
- * 2D Stokes, 2D Scalar Biharmonic, 2D Goursat Biharmonic)
- * ------------------------------------------------------------------------- */
-
-static inline void p2p_stokes3d_range(
-    int32_t nd, int32_t has_f, int32_t has_s, int32_t pg, int32_t want_p,
-    double visc,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *tz,
-    const double *sx, const double *sy, const double *sz,
-    const double *forces, const double *doublets, const double *normals,
-    double *vel, double *pres, double *grad
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const double c_f = 1.0 / (8.0 * M_PI * visc);
-    const double c_fp = 1.0 / (4.0 * M_PI);
-    const double c_s = 3.0 / (4.0 * M_PI);
-    const double c_sp = visc / (2.0 * M_PI);
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *fx = has_f ? (forces + (int64_t)d * 3 * ns_l) : NULL;
-        const double *fy = has_f ? (fx + ns_l) : NULL;
-        const double *fz = has_f ? (fx + 2 * ns_l) : NULL;
-        const double *mx = has_s ? (doublets + (int64_t)d * 3 * ns_l) : NULL;
-        const double *my = has_s ? (mx + ns_l) : NULL;
-        const double *mz = has_s ? (mx + 2 * ns_l) : NULL;
-        const double *nx = has_s ? (normals + (int64_t)d * 3 * ns_l) : NULL;
-        const double *ny = has_s ? (nx + ns_l) : NULL;
-        const double *nz = has_s ? (nx + 2 * ns_l) : NULL;
-
-        double *ux = vel + (int64_t)d * 3 * nt_l;
-        double *uy = ux + nt_l;
-        double *uz = ux + 2 * nt_l;
-        double *pd = want_p ? (pres + (int64_t)d * nt_l) : NULL;
-        double *gd = (pg == 2) ? (grad + (int64_t)d * 9 * nt_l) : NULL;
-
-        if (has_f && has_s && want_p && pg == 2) {
-            for (int32_t i = t0; i < t1; ++i) {
-                double txi = tx[i], tyi = ty[i], tzi = tz[i];
-                double vx = 0.0, vy = 0.0, vz = 0.0, pv = 0.0;
-                double g00 = 0.0, g01 = 0.0, g02 = 0.0;
-                double g10 = 0.0, g11 = 0.0, g12 = 0.0;
-                double g20 = 0.0, g21 = 0.0, g22 = 0.0;
-
-                #pragma omp simd reduction(+:vx,vy,vz,pv,g00,g01,g02,g10,g11,g12,g20,g21,g22)
-                for (int32_t j = s0; j < s1; ++j) {
-                    double rx = txi - sx[j], ry = tyi - sy[j], rz = tzi - sz[j];
-                    double r2 = rx * rx + ry * ry + rz * rz;
-                    double mask = (r2 > 0.0) ? 1.0 : 0.0;
-                    double sr2 = (r2 > 0.0) ? r2 : 1.0;
-                    double ir = mask / sqrt(sr2);
-                    double ir2 = ir * ir;
-                    double ir3 = ir2 * ir;
-                    double ir5 = ir3 * ir2;
-                    double ir7 = ir5 * ir2;
-
-                    double s0v = fx[j], s1v = fy[j], s2v = fz[j];
-                    double rdots = rx * s0v + ry * s1v + rz * s2v;
-                    double rdots_ir3 = rdots * ir3;
-                    vx += c_f * (s0v * ir + rdots_ir3 * rx);
-                    vy += c_f * (s1v * ir + rdots_ir3 * ry);
-                    vz += c_f * (s2v * ir + rdots_ir3 * rz);
-                    pv += c_fp * rdots_ir3;
-                    double t5 = -3.0 * rdots * ir5;
-                    g00 += c_f * (rdots_ir3 + t5 * rx * rx);
-                    g01 += c_f * ((-s1v * rx + s0v * ry) * ir3 + t5 * rx * ry);
-                    g02 += c_f * ((-s2v * rx + s0v * rz) * ir3 + t5 * rx * rz);
-                    g10 += c_f * ((-s0v * ry + s1v * rx) * ir3 + t5 * ry * rx);
-                    g11 += c_f * (rdots_ir3 + t5 * ry * ry);
-                    g12 += c_f * ((-s2v * ry + s1v * rz) * ir3 + t5 * ry * rz);
-                    g20 += c_f * ((-s0v * rz + s2v * rx) * ir3 + t5 * rz * rx);
-                    g21 += c_f * ((-s1v * rz + s2v * ry) * ir3 + t5 * rz * ry);
-                    g22 += c_f * (rdots_ir3 + t5 * rz * rz);
-
-                    double m0 = mx[j], m1 = my[j], m2 = mz[j];
-                    double n0 = nx[j], n1 = ny[j], n2 = nz[j];
-                    double a = rx * m0 + ry * m1 + rz * m2;
-                    double b = rx * n0 + ry * n1 + rz * n2;
-                    double ab = a * b;
-                    double ab_ir5 = ab * ir5;
-                    vx += c_s * ab_ir5 * rx;
-                    vy += c_s * ab_ir5 * ry;
-                    vz += c_s * ab_ir5 * rz;
-                    double mdn = m0 * n0 + m1 * n1 + m2 * n2;
-                    pv += c_sp * (-mdn * ir3 + 3.0 * ab_ir5);
-                    double w0 = m0 * b + n0 * a;
-                    double w1 = m1 * b + n1 * a;
-                    double w2 = m2 * b + n2 * a;
-                    double t7 = -5.0 * ab * ir7;
-                    g00 += c_s * ((w0 * rx + ab) * ir5 + t7 * rx * rx);
-                    g01 += c_s * ((w0 * ry) * ir5 + t7 * rx * ry);
-                    g02 += c_s * ((w0 * rz) * ir5 + t7 * rx * rz);
-                    g10 += c_s * ((w1 * rx) * ir5 + t7 * ry * rx);
-                    g11 += c_s * ((w1 * ry + ab) * ir5 + t7 * ry * ry);
-                    g12 += c_s * ((w1 * rz) * ir5 + t7 * ry * rz);
-                    g20 += c_s * ((w2 * rx) * ir5 + t7 * rz * rx);
-                    g21 += c_s * ((w2 * ry) * ir5 + t7 * rz * ry);
-                    g22 += c_s * ((w2 * rz + ab) * ir5 + t7 * rz * rz);
-                }
-                ux[i] += vx; uy[i] += vy; uz[i] += vz;
-                pd[i] += pv;
-                gd[0 * nt_l + i] += g00; gd[1 * nt_l + i] += g01; gd[2 * nt_l + i] += g02;
-                gd[3 * nt_l + i] += g10; gd[4 * nt_l + i] += g11; gd[5 * nt_l + i] += g12;
-                gd[6 * nt_l + i] += g20; gd[7 * nt_l + i] += g21; gd[8 * nt_l + i] += g22;
-            }
-            continue;
-        }
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i], tzi = tz[i];
-            double vx = 0.0, vy = 0.0, vz = 0.0, pv = 0.0;
-            double g00 = 0.0, g01 = 0.0, g02 = 0.0;
-            double g10 = 0.0, g11 = 0.0, g12 = 0.0;
-            double g20 = 0.0, g21 = 0.0, g22 = 0.0;
-
-            #pragma omp simd reduction(+:vx,vy,vz,pv,g00,g01,g02,g10,g11,g12,g20,g21,g22)
-            for (int32_t j = s0; j < s1; ++j) {
-                double rx = txi - sx[j], ry = tyi - sy[j], rz = tzi - sz[j];
-                double r2 = rx * rx + ry * ry + rz * rz;
-                double mask = (r2 > 0.0) ? 1.0 : 0.0;
-                double sr2 = (r2 > 0.0) ? r2 : 1.0;
-                double ir = mask / sqrt(sr2);
-                double ir2 = ir * ir;
-                double ir3 = ir2 * ir;
-                double ir5 = ir3 * ir2;
-                double ir7 = ir5 * ir2;
-
-                if (has_f) {
-                    double s0v = fx[j], s1v = fy[j], s2v = fz[j];
-                    double rdots = rx * s0v + ry * s1v + rz * s2v;
-                    double rdots_ir3 = rdots * ir3;
-                    vx += c_f * (s0v * ir + rdots_ir3 * rx);
-                    vy += c_f * (s1v * ir + rdots_ir3 * ry);
-                    vz += c_f * (s2v * ir + rdots_ir3 * rz);
-                    if (want_p) pv += c_fp * rdots_ir3;
-                    if (pg == 2) {
-                        double t5 = -3.0 * rdots * ir5;
-                        g00 += c_f * ((rdots) * ir3 + t5 * rx * rx);
-                        g01 += c_f * ((-s1v * rx + s0v * ry) * ir3 + t5 * rx * ry);
-                        g02 += c_f * ((-s2v * rx + s0v * rz) * ir3 + t5 * rx * rz);
-                        g10 += c_f * ((-s0v * ry + s1v * rx) * ir3 + t5 * ry * rx);
-                        g11 += c_f * ((rdots) * ir3 + t5 * ry * ry);
-                        g12 += c_f * ((-s2v * ry + s1v * rz) * ir3 + t5 * ry * rz);
-                        g20 += c_f * ((-s0v * rz + s2v * rx) * ir3 + t5 * rz * rx);
-                        g21 += c_f * ((-s1v * rz + s2v * ry) * ir3 + t5 * rz * ry);
-                        g22 += c_f * ((rdots) * ir3 + t5 * rz * rz);
-                    }
-                }
-                if (has_s) {
-                    double m0 = mx[j], m1 = my[j], m2 = mz[j];
-                    double n0 = nx[j], n1 = ny[j], n2 = nz[j];
-                    double a = rx * m0 + ry * m1 + rz * m2;
-                    double b = rx * n0 + ry * n1 + rz * n2;
-                    double ab = a * b;
-                    double ab_ir5 = ab * ir5;
-                    vx += c_s * ab_ir5 * rx;
-                    vy += c_s * ab_ir5 * ry;
-                    vz += c_s * ab_ir5 * rz;
-                    if (want_p) {
-                        double mdn = m0 * n0 + m1 * n1 + m2 * n2;
-                        pv += c_sp * (-mdn * ir3 + 3.0 * ab_ir5);
-                    }
-                    if (pg == 2) {
-                        double w0 = m0 * b + n0 * a;
-                        double w1 = m1 * b + n1 * a;
-                        double w2 = m2 * b + n2 * a;
-                        double t7 = -5.0 * ab * ir7;
-                        g00 += c_s * ((w0 * rx + ab) * ir5 + t7 * rx * rx);
-                        g01 += c_s * ((w0 * ry) * ir5 + t7 * rx * ry);
-                        g02 += c_s * ((w0 * rz) * ir5 + t7 * rx * rz);
-                        g10 += c_s * ((w1 * rx) * ir5 + t7 * ry * rx);
-                        g11 += c_s * ((w1 * ry + ab) * ir5 + t7 * ry * ry);
-                        g12 += c_s * ((w1 * rz) * ir5 + t7 * ry * rz);
-                        g20 += c_s * ((w2 * rx) * ir5 + t7 * rz * rx);
-                        g21 += c_s * ((w2 * ry) * ir5 + t7 * rz * ry);
-                        g22 += c_s * ((w2 * rz + ab) * ir5 + t7 * rz * rz);
-                    }
-                }
-            }
-            ux[i] += vx; uy[i] += vy; uz[i] += vz;
-            if (want_p) pd[i] += pv;
-            if (pg == 2) {
-                gd[0 * nt_l + i] += g00; gd[1 * nt_l + i] += g01; gd[2 * nt_l + i] += g02;
-                gd[3 * nt_l + i] += g10; gd[4 * nt_l + i] += g11; gd[5 * nt_l + i] += g12;
-                gd[6 * nt_l + i] += g20; gd[7 * nt_l + i] += g21; gd[8 * nt_l + i] += g22;
-            }
-        }
-    }
-}
-
-void classical_stokes3d_list1_p2p(
-    int32_t nd, int32_t has_f, int32_t has_s, int32_t pg, int32_t want_p,
-    double visc, int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *forces, const double *doublets, const double *normals,
-    double *vel, double *pres, double *grad
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki = l1_offs[b]; ki < l1_offs[b + 1]; ++ki) {
-            int32_t sb = l1_boxes[ki];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_stokes3d_range(
-                nd, has_f, has_s, pg, want_p, visc,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-                forces, doublets, normals, vel, pres, grad
-            );
-        }
-    }
-}
-
-void classical_stokes3d_direct(
-    int32_t nd, int32_t has_f, int32_t has_s, int32_t pg, int32_t want_p,
-    double visc, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *forces, const double *doublets, const double *normals,
-    double *vel, double *pres, double *grad
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block, t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_stokes3d_range(
-            nd, has_f, has_s, pg, want_p, visc,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-            forces, doublets, normals, vel, pres, grad
-        );
-    }
-}
-
-/* Fused 3D Maxwell P2P:
- * mode == 0 (physical E, H):
- *   E = i*k*S[J] - grad S[rho_e] - curl S[M]
- *   H = i*k*S[M] - grad S[rho_m] + curl S[J]
- * mode == 1 (emfmm3d parity):
- *   E = curl S[M] + S[J] + grad S[rho_e]
- *   curlE = curl(E), divE = div(E) */
-static inline void p2p_maxwell3d_range(
-    int32_t mode, int32_t nd,
-    int32_t has_j, int32_t has_m, int32_t has_qe, int32_t has_qm,
-    int32_t want_e, int32_t want_h_or_curl, int32_t want_div,
-    double kr, double ki, double sc,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *tz,
-    const double *sx, const double *sy, const double *sz,
-    const double *jr, const double *ji,
-    const double *mr, const double *mi,
-    const double *qer, const double *qei,
-    const double *qmr, const double *qmi,
-    double *er, double *ei,
-    double *hr, double *hi,
-    double *divr, double *divi
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const int32_t is_static = (kr == 0.0 && ki == 0.0) ? 1 : 0;
-    const double k2r = kr * kr - ki * ki, k2i = 2.0 * kr * ki;
-    /* i*k = -ki + i*kr */
-    const double ikr = -ki, iki = kr;
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *jxr = has_j ? (jr + (int64_t)d * 3 * ns_l) : NULL;
-        const double *jyr = has_j ? (jxr + ns_l) : NULL;
-        const double *jzr = has_j ? (jxr + 2 * ns_l) : NULL;
-        const double *jxi = has_j ? (ji + (int64_t)d * 3 * ns_l) : NULL;
-        const double *jyi = has_j ? (jxi + ns_l) : NULL;
-        const double *jzi = has_j ? (jxi + 2 * ns_l) : NULL;
-
-        const double *mxr = has_m ? (mr + (int64_t)d * 3 * ns_l) : NULL;
-        const double *myr = has_m ? (mxr + ns_l) : NULL;
-        const double *mzr = has_m ? (mxr + 2 * ns_l) : NULL;
-        const double *mxi = has_m ? (mi + (int64_t)d * 3 * ns_l) : NULL;
-        const double *myi = has_m ? (mxi + ns_l) : NULL;
-        const double *mzi = has_m ? (mxi + 2 * ns_l) : NULL;
-
-        const double *qerd = has_qe ? (qer + (int64_t)d * ns_l) : NULL;
-        const double *qeid = has_qe ? (qei + (int64_t)d * ns_l) : NULL;
-        const double *qmrd = has_qm ? (qmr + (int64_t)d * ns_l) : NULL;
-        const double *qmid = has_qm ? (qmi + (int64_t)d * ns_l) : NULL;
-
-        double *exr = want_e ? (er + (int64_t)d * 3 * nt_l) : NULL;
-        double *eyr = want_e ? (exr + nt_l) : NULL;
-        double *ezr = want_e ? (exr + 2 * nt_l) : NULL;
-        double *exi = want_e ? (ei + (int64_t)d * 3 * nt_l) : NULL;
-        double *eyi = want_e ? (exi + nt_l) : NULL;
-        double *ezi = want_e ? (exi + 2 * nt_l) : NULL;
-
-        double *hxr = want_h_or_curl ? (hr + (int64_t)d * 3 * nt_l) : NULL;
-        double *hyr = want_h_or_curl ? (hxr + nt_l) : NULL;
-        double *hzr = want_h_or_curl ? (hxr + 2 * nt_l) : NULL;
-        double *hxi = want_h_or_curl ? (hi + (int64_t)d * 3 * nt_l) : NULL;
-        double *hyi = want_h_or_curl ? (hxi + nt_l) : NULL;
-        double *hzi = want_h_or_curl ? (hxi + 2 * nt_l) : NULL;
-
-        double *dvr = want_div ? (divr + (int64_t)d * nt_l) : NULL;
-        double *dvi = want_div ? (divi + (int64_t)d * nt_l) : NULL;
-
-        if (mode == 1 && !is_static && ki == 0.0 && has_j && has_m && has_qe && want_e && want_h_or_curl && want_div) {
-            for (int32_t i = t0; i < t1; ++i) {
-                double txi = tx[i], tyi = ty[i], tzi = tz[i];
-                double e0r = 0.0, e0i = 0.0, e1r = 0.0, e1i = 0.0, e2r = 0.0, e2i = 0.0;
-                double h0r = 0.0, h0i = 0.0, h1r = 0.0, h1i = 0.0, h2r = 0.0, h2i = 0.0;
-                double dv_r = 0.0, dv_i = 0.0;
-                #pragma omp simd reduction(+:e0r,e0i,e1r,e1i,e2r,e2i,h0r,h0i,h1r,h1i,h2r,h2i,dv_r,dv_i)
-                for (int32_t j = s0; j < s1; ++j) {
-                    double rx = txi - sx[j], ry = tyi - sy[j], rz = tzi - sz[j];
-                    double r2 = rx * rx + ry * ry + rz * rz;
-                    double mask = (r2 > 0.0) ? 1.0 : 0.0;
-                    double sr2 = (r2 > 0.0) ? r2 : 1.0;
-                    double r = sqrt(sr2);
-                    double ir = mask / r, ir2 = ir * ir, ir3 = ir2 * ir, ir5 = ir3 * ir2;
-                    double krr = kr * r;
-                    double sn, cs;
-                    fast_sincos_vec(krr, &sn, &cs);
-                    double ezr_v = sc * cs, ezi_v = sc * sn;
-                    double a0r = ezr_v * ir, a0i = ezi_v * ir;
-                    double wi = -krr;
-                    double a1r = -(ezr_v - wi * ezi_v) * ir3;
-                    double a1i = -(ezi_v + wi * ezr_v) * ir3;
-                    double p2r = 3.0 - krr * krr, p2i = 3.0 * wi;
-                    double a2r = (p2r * ezr_v - p2i * ezi_v) * ir5;
-                    double a2i = (p2r * ezi_v + p2i * ezr_v) * ir5;
-
-                    double j0r = jxr[j], j0i = jxi[j];
-                    double j1r = jyr[j], j1i = jyi[j];
-                    double j2r = jzr[j], j2i = jzi[j];
-                    e0r += a0r * j0r - a0i * j0i; e0i += a0r * j0i + a0i * j0r;
-                    e1r += a0r * j1r - a0i * j1i; e1i += a0r * j1i + a0i * j1r;
-                    e2r += a0r * j2r - a0i * j2i; e2i += a0r * j2i + a0i * j2r;
-                    double jcxr = ry * j2r - rz * j1r, jcxi = ry * j2i - rz * j1i;
-                    double jcyr = rz * j0r - rx * j2r, jcyi = rz * j0i - rx * j2i;
-                    double jczr = rx * j1r - ry * j0r, jczi = rx * j1i - ry * j0i;
-                    h0r += a1r * jcxr - a1i * jcxi; h0i += a1r * jcxi + a1i * jcxr;
-                    h1r += a1r * jcyr - a1i * jcyi; h1i += a1r * jcyi + a1i * jcyr;
-                    h2r += a1r * jczr - a1i * jczi; h2i += a1r * jczi + a1i * jczr;
-                    double rjr = rx * j0r + ry * j1r + rz * j2r;
-                    double rji = rx * j0i + ry * j1i + rz * j2i;
-                    dv_r += a1r * rjr - a1i * rji;
-                    dv_i += a1r * rji + a1i * rjr;
-
-                    double m0r = mxr[j], m0i = mxi[j];
-                    double m1r = myr[j], m1i = myi[j];
-                    double m2r = mzr[j], m2i = mzi[j];
-                    double mcxr = ry * m2r - rz * m1r, mcxi = ry * m2i - rz * m1i;
-                    double mcyr = rz * m0r - rx * m2r, mcyi = rz * m0i - rx * m2i;
-                    double mczr = rx * m1r - ry * m0r, mczi = rx * m1i - ry * m0i;
-                    e0r += a1r * mcxr - a1i * mcxi; e0i += a1r * mcxi + a1i * mcxr;
-                    e1r += a1r * mcyr - a1i * mcyi; e1i += a1r * mcyi + a1i * mcyr;
-                    e2r += a1r * mczr - a1i * mczi; e2i += a1r * mczi + a1i * mczr;
-                    double br = a1r + k2r * a0r, bi = a1i + k2r * a0i;
-                    double rmr = rx * m0r + ry * m1r + rz * m2r;
-                    double rmi = rx * m0i + ry * m1i + rz * m2i;
-                    double a2rmr = a2r * rmr - a2i * rmi;
-                    double a2rmi = a2r * rmi + a2i * rmr;
-                    h0r += (br * m0r - bi * m0i) + a2rmr * rx;
-                    h0i += (br * m0i + bi * m0r) + a2rmi * rx;
-                    h1r += (br * m1r - bi * m1i) + a2rmr * ry;
-                    h1i += (br * m1i + bi * m1r) + a2rmi * ry;
-                    h2r += (br * m2r - bi * m2i) + a2rmr * rz;
-                    h2i += (br * m2i + bi * m2r) + a2rmi * rz;
-
-                    double qr_v = qerd[j], qi_v = qeid[j];
-                    double f_r = a1r * qr_v - a1i * qi_v;
-                    double f_i = a1r * qi_v + a1i * qr_v;
-                    e0r += f_r * rx; e0i += f_i * rx;
-                    e1r += f_r * ry; e1i += f_i * ry;
-                    e2r += f_r * rz; e2i += f_i * rz;
-                    double qa0r = a0r * qr_v - a0i * qi_v;
-                    double qa0i = a0r * qi_v + a0i * qr_v;
-                    dv_r -= k2r * qa0r;
-                    dv_i -= k2r * qa0i;
-                }
-                exr[i] += e0r; exi[i] += e0i;
-                eyr[i] += e1r; eyi[i] += e1i;
-                ezr[i] += e2r; ezi[i] += e2i;
-                hxr[i] += h0r; hxi[i] += h0i;
-                hyr[i] += h1r; hyi[i] += h1i;
-                hzr[i] += h2r; hzi[i] += h2i;
-                dvr[i] += dv_r; dvi[i] += dv_i;
-            }
-            continue;
-        }
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i], tzi = tz[i];
-            double e0r = 0.0, e0i = 0.0, e1r = 0.0, e1i = 0.0, e2r = 0.0, e2i = 0.0;
-            double h0r = 0.0, h0i = 0.0, h1r = 0.0, h1i = 0.0, h2r = 0.0, h2i = 0.0;
-            double dv_r = 0.0, dv_i = 0.0;
-
-            for (int32_t j = s0; j < s1; ++j) {
-                double rx = txi - sx[j], ry = tyi - sy[j], rz = tzi - sz[j];
-                double r2 = rx * rx + ry * ry + rz * rz;
-                if (r2 == 0.0) continue;
-                double r = sqrt(r2);
-                double ir = 1.0 / r, ir2 = ir * ir, ir3 = ir2 * ir, ir5 = ir3 * ir2;
-                double a0r, a0i, a1r, a1i, a2r, a2i;
-                if (is_static) {
-                    a0r = sc * ir; a0i = 0.0;
-                    a1r = -sc * ir3; a1i = 0.0;
-                    a2r = 3.0 * sc * ir5; a2i = 0.0;
-                } else {
-                    double wr = ki * r, wi = -kr * r;
-                    double em = (ki == 0.0) ? sc : (sc * exp(-wr));
-                    double sn, cs;
-                    fast_sincos_vec(kr * r, &sn, &cs);
-                    double ezr_v = em * cs, ezi_v = em * sn;
-                    a0r = ezr_v * ir; a0i = ezi_v * ir;
-                    double p1r = 1.0 + wr, p1i = wi;
-                    a1r = -(p1r * ezr_v - p1i * ezi_v) * ir3;
-                    a1i = -(p1r * ezi_v + p1i * ezr_v) * ir3;
-                    double w2r = wr * wr - wi * wi, w2i = 2.0 * wr * wi;
-                    double p2r = 3.0 + 3.0 * wr + w2r, p2i = 3.0 * wi + w2i;
-                    a2r = (p2r * ezr_v - p2i * ezi_v) * ir5;
-                    a2i = (p2r * ezi_v + p2i * ezr_v) * ir5;
-                }
-
-                if (mode == 0) {
-                    /* Physical (E, H) */
-                    double ika0r = ikr * a0r - iki * a0i;
-                    double ika0i = ikr * a0i + iki * a0r;
-                    if (has_j) {
-                        double j0r = jxr[j], j0i = jxi[j];
-                        double j1r = jyr[j], j1i = jyi[j];
-                        double j2r = jzr[j], j2i = jzi[j];
-                        if (want_e && !is_static) {
-                            e0r += ika0r * j0r - ika0i * j0i; e0i += ika0r * j0i + ika0i * j0r;
-                            e1r += ika0r * j1r - ika0i * j1i; e1i += ika0r * j1i + ika0i * j1r;
-                            e2r += ika0r * j2r - ika0i * j2i; e2i += ika0r * j2i + ika0i * j2r;
-                        }
-                        if (want_h_or_curl) {
-                            /* + A1 * (r x J) */
-                            double cxr = ry * j2r - rz * j1r, cxi = ry * j2i - rz * j1i;
-                            double cyr = rz * j0r - rx * j2r, cyi = rz * j0i - rx * j2i;
-                            double czr = rx * j1r - ry * j0r, czi = rx * j1i - ry * j0i;
-                            h0r += a1r * cxr - a1i * cxi; h0i += a1r * cxi + a1i * cxr;
-                            h1r += a1r * cyr - a1i * cyi; h1i += a1r * cyi + a1i * cyr;
-                            h2r += a1r * czr - a1i * czi; h2i += a1r * czi + a1i * czr;
-                        }
-                    }
-                    if (has_m) {
-                        double m0r = mxr[j], m0i = mxi[j];
-                        double m1r = myr[j], m1i = myi[j];
-                        double m2r = mzr[j], m2i = mzi[j];
-                        if (want_e) {
-                            /* - A1 * (r x M) */
-                            double cxr = ry * m2r - rz * m1r, cxi = ry * m2i - rz * m1i;
-                            double cyr = rz * m0r - rx * m2r, cyi = rz * m0i - rx * m2i;
-                            double czr = rx * m1r - ry * m0r, czi = rx * m1i - ry * m0i;
-                            e0r -= a1r * cxr - a1i * cxi; e0i -= a1r * cxi + a1i * cxr;
-                            e1r -= a1r * cyr - a1i * cyi; e1i -= a1r * cyi + a1i * cyr;
-                            e2r -= a1r * czr - a1i * czi; e2i -= a1r * czi + a1i * czr;
-                        }
-                        if (want_h_or_curl && !is_static) {
-                            h0r += ika0r * m0r - ika0i * m0i; h0i += ika0r * m0i + ika0i * m0r;
-                            h1r += ika0r * m1r - ika0i * m1i; h1i += ika0r * m1i + ika0i * m1r;
-                            h2r += ika0r * m2r - ika0i * m2i; h2i += ika0r * m2i + ika0i * m2r;
-                        }
-                    }
-                    if (has_qe && want_e) {
-                        double qr_v = qerd[j], qi_v = qeid[j];
-                        double f_r = a1r * qr_v - a1i * qi_v;
-                        double f_i = a1r * qi_v + a1i * qr_v;
-                        e0r -= f_r * rx; e0i -= f_i * rx;
-                        e1r -= f_r * ry; e1i -= f_i * ry;
-                        e2r -= f_r * rz; e2i -= f_i * rz;
-                    }
-                    if (has_qm && want_h_or_curl) {
-                        double qr_v = qmrd[j], qi_v = qmid[j];
-                        double f_r = a1r * qr_v - a1i * qi_v;
-                        double f_i = a1r * qi_v + a1i * qr_v;
-                        h0r -= f_r * rx; h0i -= f_i * rx;
-                        h1r -= f_r * ry; h1i -= f_i * ry;
-                        h2r -= f_r * rz; h2i -= f_i * rz;
-                    }
-                } else {
-                    /* FMM3D emfmm3d mode: E = curl S[M] + S[J] + grad S[qe] */
-                    if (has_j) {
-                        double j0r = jxr[j], j0i = jxi[j];
-                        double j1r = jyr[j], j1i = jyi[j];
-                        double j2r = jzr[j], j2i = jzi[j];
-                        if (want_e) {
-                            e0r += a0r * j0r - a0i * j0i; e0i += a0r * j0i + a0i * j0r;
-                            e1r += a0r * j1r - a0i * j1i; e1i += a0r * j1i + a0i * j1r;
-                            e2r += a0r * j2r - a0i * j2i; e2i += a0r * j2i + a0i * j2r;
-                        }
-                        if (want_h_or_curl) {
-                            double cxr = ry * j2r - rz * j1r, cxi = ry * j2i - rz * j1i;
-                            double cyr = rz * j0r - rx * j2r, cyi = rz * j0i - rx * j2i;
-                            double czr = rx * j1r - ry * j0r, czi = rx * j1i - ry * j0i;
-                            h0r += a1r * cxr - a1i * cxi; h0i += a1r * cxi + a1i * cxr;
-                            h1r += a1r * cyr - a1i * cyi; h1i += a1r * cyi + a1i * cyr;
-                            h2r += a1r * czr - a1i * czi; h2i += a1r * czi + a1i * czr;
-                        }
-                        if (want_div) {
-                            double rjr = rx * j0r + ry * j1r + rz * j2r;
-                            double rji = rx * j0i + ry * j1i + rz * j2i;
-                            dv_r += a1r * rjr - a1i * rji;
-                            dv_i += a1r * rji + a1i * rjr;
-                        }
-                    }
-                    if (has_m) {
-                        double m0r = mxr[j], m0i = mxi[j];
-                        double m1r = myr[j], m1i = myi[j];
-                        double m2r = mzr[j], m2i = mzi[j];
-                        if (want_e) {
-                            double cxr = ry * m2r - rz * m1r, cxi = ry * m2i - rz * m1i;
-                            double cyr = rz * m0r - rx * m2r, cyi = rz * m0i - rx * m2i;
-                            double czr = rx * m1r - ry * m0r, czi = rx * m1i - ry * m0i;
-                            e0r += a1r * cxr - a1i * cxi; e0i += a1r * cxi + a1i * cxr;
-                            e1r += a1r * cyr - a1i * cyi; e1i += a1r * cyi + a1i * cyr;
-                            e2r += a1r * czr - a1i * czi; e2i += a1r * czi + a1i * czr;
-                        }
-                        if (want_h_or_curl) {
-                            /* (A1 + k^2 A0) M + A2 (r.M) r */
-                            double br = a1r + (k2r * a0r - k2i * a0i);
-                            double bi = a1i + (k2r * a0i + k2i * a0r);
-                            double rmr = rx * m0r + ry * m1r + rz * m2r;
-                            double rmi = rx * m0i + ry * m1i + rz * m2i;
-                            double a2rmr = a2r * rmr - a2i * rmi;
-                            double a2rmi = a2r * rmi + a2i * rmr;
-                            h0r += (br * m0r - bi * m0i) + a2rmr * rx;
-                            h0i += (br * m0i + bi * m0r) + a2rmi * rx;
-                            h1r += (br * m1r - bi * m1i) + a2rmr * ry;
-                            h1i += (br * m1i + bi * m1r) + a2rmi * ry;
-                            h2r += (br * m2r - bi * m2i) + a2rmr * rz;
-                            h2i += (br * m2i + bi * m2r) + a2rmi * rz;
-                        }
-                    }
-                    if (has_qe) {
-                        double qr_v = qerd[j], qi_v = qeid[j];
-                        if (want_e) {
-                            double f_r = a1r * qr_v - a1i * qi_v;
-                            double f_i = a1r * qi_v + a1i * qr_v;
-                            e0r += f_r * rx; e0i += f_i * rx;
-                            e1r += f_r * ry; e1i += f_i * ry;
-                            e2r += f_r * rz; e2i += f_i * rz;
-                        }
-                        if (want_div && !is_static) {
-                            double k2a0r = k2r * a0r - k2i * a0i;
-                            double k2a0i = k2r * a0i + k2i * a0r;
-                            dv_r -= k2a0r * qr_v - k2a0i * qi_v;
-                            dv_i -= k2a0r * qi_v + k2a0i * qr_v;
-                        }
-                    }
-                }
-            }
-            if (want_e) {
-                exr[i] += e0r; exi[i] += e0i;
-                eyr[i] += e1r; eyi[i] += e1i;
-                ezr[i] += e2r; ezi[i] += e2i;
-            }
-            if (want_h_or_curl) {
-                hxr[i] += h0r; hxi[i] += h0i;
-                hyr[i] += h1r; hyi[i] += h1i;
-                hzr[i] += h2r; hzi[i] += h2i;
-            }
-            if (want_div) {
-                dvr[i] += dv_r; dvi[i] += dv_i;
-            }
-        }
-    }
-}
-
-void classical_maxwell3d_list1_p2p(
-    int32_t mode, int32_t nd,
-    int32_t has_j, int32_t has_m, int32_t has_qe, int32_t has_qm,
-    int32_t want_e, int32_t want_h_or_curl, int32_t want_div,
-    double kr, double ki, double sc,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *jr, const double *ji, const double *mr, const double *mi,
-    const double *qer, const double *qei, const double *qmr, const double *qmi,
-    double *er, double *ei, double *hr, double *hi, double *divr, double *divi
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki_i = l1_offs[b]; ki_i < l1_offs[b + 1]; ++ki_i) {
-            int32_t sb = l1_boxes[ki_i];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_maxwell3d_range(
-                mode, nd, has_j, has_m, has_qe, has_qm,
-                want_e, want_h_or_curl, want_div, kr, ki, sc,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-                jr, ji, mr, mi, qer, qei, qmr, qmi, er, ei, hr, hi, divr, divi
-            );
-        }
-    }
-}
-
-void classical_maxwell3d_direct(
-    int32_t mode, int32_t nd,
-    int32_t has_j, int32_t has_m, int32_t has_qe, int32_t has_qm,
-    int32_t want_e, int32_t want_h_or_curl, int32_t want_div,
-    double kr, double ki, double sc, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *sz,
-    const double *tx, const double *ty, const double *tz,
-    const double *jr, const double *ji, const double *mr, const double *mi,
-    const double *qer, const double *qei, const double *qmr, const double *qmi,
-    double *er, double *ei, double *hr, double *hi, double *divr, double *divi
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block, t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_maxwell3d_range(
-            mode, nd, has_j, has_m, has_qe, has_qm,
-            want_e, want_h_or_curl, want_div, kr, ki, sc,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, tz, sx, sy, sz,
-            jr, ji, mr, mi, qer, qei, qmr, qmi, er, ei, hr, hi, divr, divi
-        );
-    }
-}
-
-/* Fused 2D Stokes P2P (Stokeslet + Stresslet -> vel, pressure, grad_u) */
-static inline void p2p_stokes2d_range(
-    int32_t nd, int32_t has_f, int32_t has_s, int32_t pg, int32_t want_p,
-    double visc, double scale,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *sx, const double *sy,
-    const double *forces, const double *doublets, const double *normals,
-    double *vel, double *pres, double *grad
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const double c_f = 0.5 * scale / visc;
-    const double c_fp = scale;
-    const double c_s = -2.0 * scale;
-    const double c_sp = 2.0 * scale * visc;
-
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *fx = has_f ? (forces + (int64_t)d * 2 * ns_l) : NULL;
-        const double *fy = has_f ? (fx + ns_l) : NULL;
-        const double *mx = has_s ? (doublets + (int64_t)d * 2 * ns_l) : NULL;
-        const double *my = has_s ? (mx + ns_l) : NULL;
-        const double *nx = has_s ? (normals + (int64_t)d * 2 * ns_l) : NULL;
-        const double *ny = has_s ? (nx + ns_l) : NULL;
-
-        double *ux = vel + (int64_t)d * 2 * nt_l;
-        double *uy = ux + nt_l;
-        double *pd = want_p ? (pres + (int64_t)d * nt_l) : NULL;
-        double *gd = (pg == 2) ? (grad + (int64_t)d * 4 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i];
-            double vx = 0.0, vy = 0.0, pv = 0.0;
-            double g00 = 0.0, g01 = 0.0, g10 = 0.0, g11 = 0.0;
-
-            for (int32_t j = s0; j < s1; ++j) {
-                double rx = txi - sx[j], ry = tyi - sy[j];
-                double r2 = rx * rx + ry * ry;
-                if (r2 == 0.0) continue;
-                double ir2 = 1.0 / r2, ir4 = ir2 * ir2, ir6 = ir4 * ir2;
-                if (has_f) {
-                    double s0v = fx[j], s1v = fy[j];
-                    double rdots = rx * s0v + ry * s1v;
-                    double logr = 0.5 * log(r2);
-                    vx += c_f * (-s0v * logr + rdots * rx * ir2);
-                    vy += c_f * (-s1v * logr + rdots * ry * ir2);
-                    if (want_p) pv += c_fp * rdots * ir2;
-                    if (pg == 2) {
-                        double t4 = -2.0 * rdots * ir4;
-                        g00 += c_f * (rdots * ir2 + t4 * rx * rx);
-                        g01 += c_f * ((-s1v * rx + s0v * ry) * ir2 + t4 * rx * ry);
-                        g10 += c_f * ((-s0v * ry + s1v * rx) * ir2 + t4 * ry * rx);
-                        g11 += c_f * (rdots * ir2 + t4 * ry * ry);
-                    }
-                }
-                if (has_s) {
-                    double m0 = mx[j], m1 = my[j], n0 = nx[j], n1 = ny[j];
-                    double a = rx * m0 + ry * m1;
-                    double b = rx * n0 + ry * n1;
-                    double ab = a * b;
-                    double ab_ir4 = ab * ir4;
-                    vx += c_s * ab_ir4 * rx;
-                    vy += c_s * ab_ir4 * ry;
-                    if (want_p) {
-                        double mdn = m0 * n0 + m1 * n1;
-                        pv += c_sp * (mdn * ir2 - 2.0 * ab_ir4);
-                    }
-                    if (pg == 2) {
-                        double w0 = m0 * b + n0 * a;
-                        double w1 = m1 * b + n1 * a;
-                        double t6 = -4.0 * ab * ir6;
-                        g00 += c_s * ((w0 * rx + ab) * ir4 + t6 * rx * rx);
-                        g01 += c_s * ((w0 * ry) * ir4 + t6 * rx * ry);
-                        g10 += c_s * ((w1 * rx) * ir4 + t6 * ry * rx);
-                        g11 += c_s * ((w1 * ry + ab) * ir4 + t6 * ry * ry);
-                    }
-                }
-            }
-            ux[i] += vx; uy[i] += vy;
-            if (want_p) pd[i] += pv;
-            if (pg == 2) {
-                gd[0 * nt_l + i] += g00; gd[1 * nt_l + i] += g01;
-                gd[2 * nt_l + i] += g10; gd[3 * nt_l + i] += g11;
-            }
-        }
-    }
-}
-
-void classical_stokes2d_list1_p2p(
-    int32_t nd, int32_t has_f, int32_t has_s, int32_t pg, int32_t want_p,
-    double visc, double scale, int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *forces, const double *doublets, const double *normals,
-    double *vel, double *pres, double *grad
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki = l1_offs[b]; ki < l1_offs[b + 1]; ++ki) {
-            int32_t sb = l1_boxes[ki];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_stokes2d_range(
-                nd, has_f, has_s, pg, want_p, visc, scale,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, sx, sy,
-                forces, doublets, normals, vel, pres, grad
-            );
-        }
-    }
-}
-
-void classical_stokes2d_direct(
-    int32_t nd, int32_t has_f, int32_t has_s, int32_t pg, int32_t want_p,
-    double visc, double scale, int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *forces, const double *doublets, const double *normals,
-    double *vel, double *pres, double *grad
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block, t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_stokes2d_range(
-            nd, has_f, has_s, pg, want_p, visc, scale,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, sx, sy,
-            forces, doublets, normals, vel, pres, grad
-        );
-    }
-}
-
-/* Fused 2D Scalar Biharmonic P2P: B(r) = scale * r^2 log r + dipoles */
-static inline void p2p_bh2d_scalar_range(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg,
-    int32_t include_dip_lin, double scale,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *sx, const double *sy,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    const double dip_c = include_dip_lin ? 1.0 : 0.0;
-    for (int32_t d = 0; d < nd; ++d) {
-        const double *qd = has_chg ? (q + (int64_t)d * ns_l) : NULL;
-        const double *dpx = has_dip ? (dip + (int64_t)d * 2 * ns_l) : NULL;
-        const double *dpy = has_dip ? (dpx + ns_l) : NULL;
-        double *pd = pot + (int64_t)d * nt_l;
-        double *gxd = (pg >= 2) ? (grad + (int64_t)d * 2 * nt_l) : NULL;
-        double *gyd = (pg >= 2) ? (gxd + nt_l) : NULL;
-        double *hxxd = (pg == 3) ? (hess + (int64_t)d * 3 * nt_l) : NULL;
-        double *hxyd = (pg == 3) ? (hxxd + nt_l) : NULL;
-        double *hyyd = (pg == 3) ? (hxxd + 2 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i];
-            double up = 0.0, gx = 0.0, gy = 0.0, hxx = 0.0, hxy = 0.0, hyy = 0.0;
-            for (int32_t j = s0; j < s1; ++j) {
-                double dx = txi - sx[j], dy = tyi - sy[j];
-                double r2 = dx * dx + dy * dy;
-                if (r2 == 0.0) {
-                    if (!include_dip_lin && has_dip && pg >= 2) {
-                        gx += dpx[j];
-                        gy += dpy[j];
-                    }
-                    continue;
-                }
-                double lr = 0.5 * log(r2);
-                double ir2 = 1.0 / r2;
-                double a0 = r2 * lr;
-                double a1 = 2.0 * lr + 1.0;
-                double a1_d = 2.0 * lr + dip_c;
-                double a2 = 2.0 * ir2;
-                double a3 = -4.0 * ir2 * ir2;
-                if (has_chg) {
-                    double qj = qd[j];
-                    up += qj * a0;
-                    if (pg >= 2) { gx += qj * a1 * dx; gy += qj * a1 * dy; }
-                    if (pg == 3) {
-                        hxx += qj * (a1 + a2 * dx * dx);
-                        hxy += qj * (a2 * dx * dy);
-                        hyy += qj * (a1 + a2 * dy * dy);
-                    }
-                }
-                if (has_dip) {
-                    double px = dpx[j], py = dpy[j];
-                    double al = px * dx + py * dy;
-                    up -= a1_d * al;
-                    if (pg >= 2) {
-                        gx -= a1_d * px + a2 * al * dx;
-                        gy -= a1_d * py + a2 * al * dy;
-                    }
-                    if (pg == 3) {
-                        hxx -= a2 * (al + 2.0 * px * dx) + a3 * al * dx * dx;
-                        hxy -= a2 * (px * dy + py * dx) + a3 * al * dx * dy;
-                        hyy -= a2 * (al + 2.0 * py * dy) + a3 * al * dy * dy;
-                    }
-                }
-            }
-            pd[i] += scale * up;
-            if (pg >= 2) { gxd[i] += scale * gx; gyd[i] += scale * gy; }
-            if (pg == 3) {
-                hxxd[i] += scale * hxx; hxyd[i] += scale * hxy; hyyd[i] += scale * hyy;
-            }
-        }
-    }
-}
-
-void classical_biharmonic2d_list1_p2p(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg, double scale,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki = l1_offs[b]; ki < l1_offs[b + 1]; ++ki) {
-            int32_t sb = l1_boxes[ki];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_bh2d_scalar_range(
-                nd, has_chg, has_dip, pg, 0, scale,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, sx, sy, q, dip, pot, grad, hess
-            );
-        }
-    }
-}
-
-void classical_biharmonic2d_direct(
-    int32_t nd, int32_t has_chg, int32_t has_dip, int32_t pg, double scale,
-    int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *q, const double *dip,
-    double *pot, double *grad, double *hess
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block, t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_bh2d_scalar_range(
-            nd, has_chg, has_dip, pg, 1, scale,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, sx, sy, q, dip, pot, grad, hess
-        );
-    }
-}
-
-/* Fused 2D Goursat Biharmonic P2P (FMM2D bhfmm2d parity + Hessian!) */
-static inline void p2p_bh2d_goursat_range(
-    int32_t nd, int32_t has_c1, int32_t has_c2,
-    int32_t has_d1, int32_t has_d2, int32_t has_d3, int32_t pg,
-    int32_t t0, int32_t t1, int32_t s0, int32_t s1,
-    int32_t n_src, int32_t n_tgt,
-    const double *tx, const double *ty, const double *sx, const double *sy,
-    const double *c1r, const double *c1i, const double *c2r, const double *c2i,
-    const double *d1r, const double *d1i, const double *d2r, const double *d2i,
-    const double *d3r, const double *d3i,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int64_t ns_l = (int64_t)n_src;
-    const int64_t nt_l = (int64_t)n_tgt;
-    for (int32_t d = 0; d < nd; ++d) {
-        int64_t s_off = (int64_t)d * ns_l;
-        double *prd = pr + (int64_t)d * nt_l, *pid = pi + (int64_t)d * nt_l;
-        double *grd = (pg >= 2) ? (gr + (int64_t)d * 3 * nt_l) : NULL;
-        double *gid = (pg >= 2) ? (gi + (int64_t)d * 3 * nt_l) : NULL;
-        double *hrd = (pg == 3) ? (hr + (int64_t)d * 3 * nt_l) : NULL;
-        double *hid = (pg == 3) ? (hi + (int64_t)d * 3 * nt_l) : NULL;
-
-        for (int32_t i = t0; i < t1; ++i) {
-            double txi = tx[i], tyi = ty[i];
-            double vr = 0.0, vi = 0.0;
-            double g0r = 0.0, g0i = 0.0, g1r = 0.0, g1i = 0.0, g2r = 0.0, g2i = 0.0;
-            double zzr = 0.0, zzi = 0.0, zbr = 0.0, zbi = 0.0, bbr = 0.0, bbi = 0.0;
-
-            for (int32_t j = s0; j < s1; ++j) {
-                double dx = txi - sx[j], dy = tyi - sy[j];
-                double r2 = dx * dx + dy * dy;
-                if (r2 == 0.0) continue;
-                /* z = dx + i*dy, z1 = 1/z = (dx - i*dy)/r2, zb1 = 1/zbar = (dx + i*dy)/r2 */
-                double z1r = dx / r2, z1i = -dy / r2;
-                double zb1r = z1r, zb1i = -z1i;
-                double z2r = z1r * z1r - z1i * z1i, z2i = 2.0 * z1r * z1i;
-                double zb2r = z2r, zb2i = -z2i;
-                double z3r = z2r * z1r - z2i * z1i, z3i = z2r * z1i + z2i * z1r;
-                double zb3r = z3r, zb3i = -z3i;
-                double zb4r = zb2r * zb2r - zb2i * zb2i, zb4i = 2.0 * zb2r * zb2i;
-                /* z / zbar = z * zb1 */
-                double z_zb1r = dx * zb1r - dy * zb1i, z_zb1i = dx * zb1i + dy * zb1r;
-                double z_zb2r = dx * zb2r - dy * zb2i, z_zb2i = dx * zb2i + dy * zb2r;
-                double z_zb3r = dx * zb3r - dy * zb3i, z_zb3i = dx * zb3i + dy * zb3r;
-                double z_zb4r = dx * zb4r - dy * zb4i, z_zb4i = dx * zb4i + dy * zb4r;
-
-                if (has_c1) {
-                    double a = c1r[s_off + j], b = c1i[s_off + j];
-                    double two_lr = log(r2);
-                    vr += a * two_lr; vi += b * two_lr;
-                    if (pg >= 2) {
-                        g0r += a * z1r - b * z1i; g0i += a * z1i + b * z1r;
-                        g2r += a * zb1r - b * zb1i; g2i += a * zb1i + b * zb1r;
-                    }
-                    if (pg == 3) {
-                        zzr -= a * z2r - b * z2i; zzi -= a * z2i + b * z2r;
-                        bbr -= a * zb2r - b * zb2i; bbi -= a * zb2i + b * zb2r;
-                    }
-                }
-                if (has_c2) {
-                    double a = c2r[s_off + j], b = c2i[s_off + j];
-                    vr += a * z_zb1r - b * z_zb1i; vi += a * z_zb1i + b * z_zb1r;
-                    if (pg >= 2) {
-                        g1r += a * zb1r - b * zb1i; g1i += a * zb1i + b * zb1r;
-                        g2r -= a * z_zb2r - b * z_zb2i; g2i -= a * z_zb2i + b * z_zb2r;
-                    }
-                    if (pg == 3) {
-                        zbr -= a * zb2r - b * zb2i; zbi -= a * zb2i + b * zb2r;
-                        bbr += 2.0 * (a * z_zb3r - b * z_zb3i);
-                        bbi += 2.0 * (a * z_zb3i + b * z_zb3r);
-                    }
-                }
-                if (has_d1) {
-                    double a = d1r[s_off + j], b = d1i[s_off + j];
-                    vr += a * z1r - b * z1i; vi += a * z1i + b * z1r;
-                    if (pg >= 2) {
-                        g0r -= a * z2r - b * z2i; g0i -= a * z2i + b * z2r;
-                    }
-                    if (pg == 3) {
-                        zzr += 2.0 * (a * z3r - b * z3i); zzi += 2.0 * (a * z3i + b * z3r);
-                    }
-                }
-                if (has_d2) {
-                    double a = d2r[s_off + j], b = d2i[s_off + j];
-                    vr += a * z_zb2r - b * z_zb2i; vi += a * z_zb2i + b * z_zb2r;
-                    if (pg >= 2) {
-                        g1r += a * zb2r - b * zb2i; g1i += a * zb2i + b * zb2r;
-                        g2r -= 2.0 * (a * z_zb3r - b * z_zb3i);
-                        g2i -= 2.0 * (a * z_zb3i + b * z_zb3r);
-                    }
-                    if (pg == 3) {
-                        zbr -= 2.0 * (a * zb3r - b * zb3i);
-                        zbi -= 2.0 * (a * zb3i + b * zb3r);
-                        bbr += 6.0 * (a * z_zb4r - b * z_zb4i);
-                        bbi += 6.0 * (a * z_zb4i + b * z_zb4r);
-                    }
-                }
-                if (has_d3) {
-                    double a = d3r[s_off + j], b = d3i[s_off + j];
-                    vr += a * zb1r - b * zb1i; vi += a * zb1i + b * zb1r;
-                    if (pg >= 2) {
-                        g2r -= a * zb2r - b * zb2i; g2i -= a * zb2i + b * zb2r;
-                    }
-                    if (pg == 3) {
-                        bbr += 2.0 * (a * zb3r - b * zb3i);
-                        bbi += 2.0 * (a * zb3i + b * zb3r);
-                    }
-                }
-            }
-            prd[i] += vr; pid[i] += vi;
-            if (pg >= 2) {
-                grd[0 * nt_l + i] += g0r; gid[0 * nt_l + i] += g0i;
-                grd[1 * nt_l + i] += g1r; gid[1 * nt_l + i] += g1i;
-                grd[2 * nt_l + i] += g2r; gid[2 * nt_l + i] += g2i;
-            }
-            if (pg == 3) {
-                /* v_xx = zz + 2*zb + bb, v_yy = -zz + 2*zb - bb, v_xy = i*(zz - bb) */
-                hrd[0 * nt_l + i] += zzr + 2.0 * zbr + bbr;
-                hid[0 * nt_l + i] += zzi + 2.0 * zbi + bbi;
-                hrd[1 * nt_l + i] += -(zzi - bbi);
-                hid[1 * nt_l + i] += (zzr - bbr);
-                hrd[2 * nt_l + i] += -zzr + 2.0 * zbr - bbr;
-                hid[2 * nt_l + i] += -zzi + 2.0 * zbi - bbi;
-            }
-        }
-    }
-}
-
-void classical_bh2d_goursat_list1_p2p(
-    int32_t nd, int32_t has_c1, int32_t has_c2,
-    int32_t has_d1, int32_t has_d2, int32_t has_d3, int32_t pg,
-    int32_t n_leaves, int32_t n_src, int32_t n_tgt,
-    const int32_t *leaf_boxes,
-    const int32_t *src_start, const int32_t *src_end,
-    const int32_t *tgt_start, const int32_t *tgt_end,
-    const int32_t *l1_offs, const int32_t *l1_boxes,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *c1r, const double *c1i, const double *c2r, const double *c2i,
-    const double *d1r, const double *d1i, const double *d2r, const double *d2i,
-    const double *d3r, const double *d3i,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int32_t li = 0; li < n_leaves; ++li) {
-        int32_t b = leaf_boxes[li];
-        int32_t t0 = tgt_start[b], t1 = tgt_end[b];
-        if (t1 <= t0) continue;
-        for (int32_t ki = l1_offs[b]; ki < l1_offs[b + 1]; ++ki) {
-            int32_t sb = l1_boxes[ki];
-            int32_t s0 = src_start[sb], s1 = src_end[sb];
-            if (s1 <= s0) continue;
-            p2p_bh2d_goursat_range(
-                nd, has_c1, has_c2, has_d1, has_d2, has_d3, pg,
-                t0, t1, s0, s1, n_src, n_tgt, tx, ty, sx, sy,
-                c1r, c1i, c2r, c2i, d1r, d1i, d2r, d2i, d3r, d3i,
-                pr, pi, gr, gi, hr, hi
-            );
-        }
-    }
-}
-
-void classical_bh2d_goursat_direct(
-    int32_t nd, int32_t has_c1, int32_t has_c2,
-    int32_t has_d1, int32_t has_d2, int32_t has_d3, int32_t pg,
-    int32_t n_src, int32_t n_tgt,
-    const double *sx, const double *sy, const double *tx, const double *ty,
-    const double *c1r, const double *c1i, const double *c2r, const double *c2i,
-    const double *d1r, const double *d1i, const double *d2r, const double *d2i,
-    const double *d3r, const double *d3i,
-    double *pr, double *pi, double *gr, double *gi, double *hr, double *hi
-) {
-    const int32_t block = 64;
-    const int32_t n_blk = (n_tgt + block - 1) / block;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int32_t bi = 0; bi < n_blk; ++bi) {
-        int32_t t0 = bi * block, t1 = t0 + block;
-        if (t1 > n_tgt) t1 = n_tgt;
-        p2p_bh2d_goursat_range(
-            nd, has_c1, has_c2, has_d1, has_d2, has_d3, pg,
-            t0, t1, 0, n_src, n_src, n_tgt, tx, ty, sx, sy,
-            c1r, c1i, c2r, c2i, d1r, d1i, d2r, d2i, d3r, d3i,
-            pr, pi, gr, gi, hr, hi
-        );
-    }
-}
-"""
-
-
-# ---------------------------------------------------------------------------
-# 4. Private 0o700 Compiler Cache & C Library Loader
-# ---------------------------------------------------------------------------
 
 def _classical_cache_dir() -> Path:
-    """Return private ``0o700`` disk cache dir for classical kernels C library."""
+    """Return private ``0o700`` disk cache dir for classical kernels AOT library."""
     return private_native_cache_dir(
         "classical_kernels_native", prefer_home_cache=True
     )
 
 
 def classical_kernels_c_available() -> bool:
-    """Return ``True`` when a working C99 compiler is available."""
+    """Return ``True`` when a working C99 compiler / Loopty Native-C backend is available."""
     return adaptive_native_c_available()
 
 
-def _get_classical_clib() -> ctypes.CDLL:
-    """Compile (or load cached) C99+OpenMP classical kernels shared library."""
-    return _CLASSICAL_NATIVE_LIB.require()
+def _get_classical_aot_lib() -> Any:
+    """Lazily build/load the SHA-256 verified Loopty AOT classical library."""
+    lib = _CLASSICAL_AOT_HOLDER[0]
+    if lib is not None:
+        return lib
+    with _CLASSICAL_AOT_LOCK:
+        lib = _CLASSICAL_AOT_HOLDER[0]
+        if lib is None:
+            from volumential.fmm._classical_kernels import load_classical_aot_library
+
+            lib = load_classical_aot_library(
+                _classical_cache_dir(), auto_build=True, verify_sha256=True
+            )
+            _CLASSICAL_AOT_HOLDER[0] = lib
+    return lib
 
 
-def _bind_classical_clib_signatures(lib: ctypes.CDLL) -> None:
-    """Attach exact ``argtypes`` and ``restype`` to every C symbol."""
-    c_i32 = ctypes.c_int32
-    c_d = ctypes.c_double
-    p_d = ctypes.POINTER(ctypes.c_double)
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
-    p_u8 = ctypes.POINTER(ctypes.c_uint8)
+def _get_classical_native_kernel(kind: str, **kwargs: Any) -> Any:
+    """Lazily fetch a compiled Loopty Native-C kernel from ``_classical_kernels``."""
+    from volumential.fmm._classical_kernels import native_c_classical_kernel
 
-    lib.classical_list1_p2p_2d_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
+    return native_c_classical_kernel(kind, "<f8", **kwargs)
+
+
+def _f64(arr: np.ndarray | None) -> np.ndarray:
+    """Return a C-contiguous ``float64`` array (or 1-element dummy when ``None``)."""
+    if arr is None or arr.size == 0:
+        return _EMPTY_F64
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _i32(arr: np.ndarray | None) -> np.ndarray:
+    """Return a C-contiguous ``int32`` array (or 1-element dummy when ``None``)."""
+    if arr is None or arr.size == 0:
+        return _EMPTY_I32
+    return np.ascontiguousarray(arr, dtype=np.int32)
+
+
+def _u8(arr: np.ndarray | None) -> np.ndarray:
+    """Return a C-contiguous ``uint8`` array (or 1-element dummy when ``None``)."""
+    if arr is None or arr.size == 0:
+        return _EMPTY_U8
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _pad_targets_w4(coords: np.ndarray, dim: int) -> tuple[list[np.ndarray], int]:
+    """Pad target coordinate arrays of shape ``(dim, n_tgt)`` to ``(n_tt, 4)``."""
+    n_tgt = int(coords.shape[1])
+    n_tt = (n_tgt + _P2P_W - 1) // _P2P_W
+    pad_n = n_tt * _P2P_W
+    out: list[np.ndarray] = []
+    for ax in range(dim):
+        buf = np.zeros(pad_n, dtype=np.float64)
+        if n_tgt > 0:
+            buf[:n_tgt] = coords[ax]
+            if pad_n > n_tgt:
+                buf[n_tgt:] = coords[ax, n_tgt - 1]
+        out.append(buf.reshape(n_tt, _P2P_W))
+    return out, n_tt
+
+
+@dataclass(frozen=True)
+class _List1TilePlan:
+    """Cached ``W = 4`` SIMD tile plan for ragged Loopty List-1 P2P kernels."""
+
+    n_tt: int
+    n_st: int
+    tx: np.ndarray
+    ty: np.ndarray
+    tz: np.ndarray | None
+    sx: np.ndarray
+    sy: np.ndarray
+    sz: np.ndarray | None
+    tgt_lane_of_pt: np.ndarray
+    src_lane_of_pt: np.ndarray
+    nbr_tiles_rows: Any
+    has_pairs: bool
+    is_all_to_all: bool = False
+    bound_cache: dict[Any, Any] = field(default_factory=dict)
+
+
+def _get_list1_tile_plan(tree: AdaptiveTree) -> _List1TilePlan:
+    """Build (and cache on *tree*) a ``W = 4`` List-1 SIMD tile plan."""
+    cached = getattr(tree, "_classical_l1_tile_plan", None)
+    if cached is not None:
+        return cached
+
+    from loopty import Rows
+
+    dim = int(tree.dim)
+    n_boxes = int(tree.n_boxes)
+    n_src = int(tree.n_src)
+    n_tgt = int(tree.n_tgt)
+
+    # 1. Assign source tiles per leaf box
+    src_box_t0 = np.zeros(n_boxes, dtype=np.int32)
+    src_box_t1 = np.zeros(n_boxes, dtype=np.int32)
+    src_lane_of_pt = np.zeros(n_src, dtype=np.intp)
+    st_cursor = 0
+    for b_val in tree.leaf_boxes:
+        bi = int(b_val)
+        s0, s1 = int(tree.src_start[bi]), int(tree.src_end[bi])
+        cnt = s1 - s0
+        if cnt <= 0:
+            continue
+        nt = (cnt + _P2P_W - 1) // _P2P_W
+        src_box_t0[bi] = st_cursor
+        src_box_t1[bi] = st_cursor + nt
+        src_lane_of_pt[s0:s1] = np.arange(cnt, dtype=np.intp) + st_cursor * _P2P_W
+        st_cursor += nt
+    n_st = st_cursor
+
+    sx_flat = np.zeros(max(1, n_st) * _P2P_W, dtype=np.float64)
+    sy_flat = np.zeros(max(1, n_st) * _P2P_W, dtype=np.float64)
+    sz_flat = np.zeros(max(1, n_st) * _P2P_W, dtype=np.float64) if dim == 3 else None
+    if n_src > 0 and n_st > 0:
+        sx_flat[src_lane_of_pt] = tree.src_soa[0]
+        sy_flat[src_lane_of_pt] = tree.src_soa[1]
+        if sz_flat is not None:
+            sz_flat[src_lane_of_pt] = tree.src_soa[2]
+
+    # 2. Assign target tiles per leaf box and build ragged tile neighbor CSR
+    tgt_lane_of_pt = np.zeros(n_tgt, dtype=np.intp)
+    tt_cursor = 0
+    nbr_chunks: list[np.ndarray] = []
+    nbr_lens: list[int] = []
+    for b_val in tree.leaf_boxes:
+        bi = int(b_val)
+        t0, t1 = int(tree.tgt_start[bi]), int(tree.tgt_end[bi])
+        cnt = t1 - t0
+        if cnt <= 0:
+            continue
+        nt = (cnt + _P2P_W - 1) // _P2P_W
+        tgt_lane_of_pt[t0:t1] = np.arange(cnt, dtype=np.intp) + tt_cursor * _P2P_W
+        tt_cursor += nt
+        ls, le = int(tree.list1_offsets[bi]), int(tree.list1_offsets[bi + 1])
+        box_st_list: list[np.ndarray] = []
+        for ki in range(ls, le):
+            sb = int(tree.list1_boxes[ki])
+            st0, st1 = int(src_box_t0[sb]), int(src_box_t1[sb])
+            if st1 > st0:
+                box_st_list.append(np.arange(st0, st1, dtype=np.int32))
+        row_arr = (
+            np.concatenate(box_st_list)
+            if box_st_list
+            else np.empty(0, dtype=np.int32)
+        )
+        for _ in range(nt):
+            nbr_chunks.append(row_arr)
+            nbr_lens.append(int(row_arr.size))
+    n_tt = tt_cursor
+
+    tx_flat = np.zeros(max(1, n_tt) * _P2P_W, dtype=np.float64)
+    ty_flat = np.zeros(max(1, n_tt) * _P2P_W, dtype=np.float64)
+    tz_flat = np.zeros(max(1, n_tt) * _P2P_W, dtype=np.float64) if dim == 3 else None
+    if n_tgt > 0 and n_tt > 0:
+        tx_flat[tgt_lane_of_pt] = tree.tgt_soa[0]
+        ty_flat[tgt_lane_of_pt] = tree.tgt_soa[1]
+        if tz_flat is not None:
+            tz_flat[tgt_lane_of_pt] = tree.tgt_soa[2]
+
+    nbr_offsets = np.zeros(n_tt + 1, dtype=np.int64)
+    if nbr_lens:
+        np.cumsum(nbr_lens, out=nbr_offsets[1:])
+    nbr_tiles = (
+        np.concatenate(nbr_chunks) if nbr_chunks else np.empty(0, dtype=np.int32)
+    )
+    nbr_tiles = np.ascontiguousarray(nbr_tiles, dtype=np.int32)
+    nbr_tiles.setflags(write=False)
+    nbr_offsets.setflags(write=False)
+    has_pairs = bool(n_tt > 0 and n_st > 0 and nbr_tiles.size > 0)
+    nbr_rows = Rows(nbr_tiles, offsets=nbr_offsets) if has_pairs else None
+    is_all_to_all = False
+    if (
+        has_pairs
+        and n_src > 0
+        and n_tgt > 0
+        and tree.list2_boxes.size == 0
+        and tree.list3_boxes.size == 0
+        and tree.list4_boxes.size == 0
+    ):
+        l1_pt_pairs = 0
+        for b_val in tree.leaf_boxes:
+            bi = int(b_val)
+            t_cnt = int(tree.tgt_end[bi]) - int(tree.tgt_start[bi])
+            if t_cnt <= 0:
+                continue
+            for ki in range(
+                int(tree.list1_offsets[bi]), int(tree.list1_offsets[bi + 1])
+            ):
+                sb = int(tree.list1_boxes[ki])
+                l1_pt_pairs += t_cnt * (
+                    int(tree.src_end[sb]) - int(tree.src_start[sb])
+                )
+        is_all_to_all = l1_pt_pairs == n_src * n_tgt
+
+    plan = _List1TilePlan(
+        n_tt=n_tt,
+        n_st=n_st,
+        tx=tx_flat[: n_tt * _P2P_W].reshape(n_tt, _P2P_W)
+        if n_tt > 0
+        else np.zeros((0, _P2P_W), dtype=np.float64),
+        ty=ty_flat[: n_tt * _P2P_W].reshape(n_tt, _P2P_W)
+        if n_tt > 0
+        else np.zeros((0, _P2P_W), dtype=np.float64),
+        tz=(
+            tz_flat[: n_tt * _P2P_W].reshape(n_tt, _P2P_W)
+            if (tz_flat is not None and n_tt > 0)
+            else (np.zeros((0, _P2P_W), dtype=np.float64) if dim == 3 else None)
+        ),
+        sx=sx_flat[: n_st * _P2P_W].reshape(n_st, _P2P_W)
+        if n_st > 0
+        else np.zeros((0, _P2P_W), dtype=np.float64),
+        sy=sy_flat[: n_st * _P2P_W].reshape(n_st, _P2P_W)
+        if n_st > 0
+        else np.zeros((0, _P2P_W), dtype=np.float64),
+        sz=(
+            sz_flat[: n_st * _P2P_W].reshape(n_st, _P2P_W)
+            if (sz_flat is not None and n_st > 0)
+            else (np.zeros((0, _P2P_W), dtype=np.float64) if dim == 3 else None)
+        ),
+        tgt_lane_of_pt=tgt_lane_of_pt,
+        src_lane_of_pt=src_lane_of_pt,
+        nbr_tiles_rows=nbr_rows,
+        has_pairs=has_pairs,
+        is_all_to_all=is_all_to_all,
+    )
+    with contextlib.suppress(AttributeError, TypeError):
+        tree._classical_l1_tile_plan = plan  # type: ignore[attr-defined]
+    return plan
+
+
+def _pack_src_tiles(
+    plan: _List1TilePlan, nd: int, n_comp: int, arrays: list[tuple[int, np.ndarray]]
+) -> np.ndarray:
+    """Pack ``(nd, n_src)`` density slices into zero-padded ``(nd, n_comp, n_st, 4)``."""
+    buf = np.zeros((nd, n_comp, plan.n_st * _P2P_W), dtype=np.float64)
+    lane = plan.src_lane_of_pt
+    for slot, arr in arrays:
+        buf[:, slot, lane] = arr
+    return buf.reshape(nd, n_comp, plan.n_st, _P2P_W)
+
+
+def _pack_src_tiles_into(
+    plan: _List1TilePlan,
+    buf_4d: np.ndarray,
+    arrays: list[tuple[int, np.ndarray]],
+) -> None:
+    """Pack ``(nd, n_src)`` density slices in-place into pre-bound ``buf_4d``."""
+    buf_4d.fill(0.0)
+    flat = buf_4d.reshape(buf_4d.shape[0], buf_4d.shape[1], plan.n_st * _P2P_W)
+    lane = plan.src_lane_of_pt
+    for slot, arr in arrays:
+        flat[:, slot, lane] = arr
+
+
+@dataclass(frozen=True)
+class _Stream2DList1Plan:
+    """Cached load-balanced unpadded streaming List-1 plan for 2D Loopty kernels."""
+
+    n_chunks: int
+    n_tgt_active: int
+    n_nbr_total: int
+    tgt_idx: np.ndarray
+    tgt_offs: np.ndarray
+    nbr_src_idx: np.ndarray
+    nbr_offs: np.ndarray
+    tx_rows: Any
+    ty_rows: Any
+    sx_nbr_rows: Any
+    sy_nbr_rows: Any
+    has_pairs: bool
+    bound_cache: dict[Any, Any] = field(default_factory=dict)
+
+
+def _get_stream2d_list1_plan(
+    tree: AdaptiveTree, *, chunk_size: int = 16
+) -> _Stream2DList1Plan:
+    """Build (and cache on *tree*) an unpadded streaming List-1 plan for 2D."""
+    cached = getattr(tree, "_classical_stream2d_l1_plan", None)
+    if cached is not None:
+        return cached
+
+    from loopty import Rows
+
+    tgt_idx_chunks: list[np.ndarray] = []
+    tgt_lens: list[int] = []
+    nbr_idx_chunks: list[np.ndarray] = []
+    nbr_lens: list[int] = []
+    for b_val in tree.leaf_boxes:
+        bi = int(b_val)
+        t0, t1 = int(tree.tgt_start[bi]), int(tree.tgt_end[bi])
+        if t1 <= t0:
+            continue
+        ls, le = int(tree.list1_offsets[bi]), int(tree.list1_offsets[bi + 1])
+        if le <= ls:
+            continue
+        src_parts: list[np.ndarray] = []
+        for ki in range(ls, le):
+            sb = int(tree.list1_boxes[ki])
+            s0, s1 = int(tree.src_start[sb]), int(tree.src_end[sb])
+            if s1 > s0:
+                src_parts.append(np.arange(s0, s1, dtype=np.intp))
+        if not src_parts:
+            continue
+        leaf_nbrs = (
+            src_parts[0] if len(src_parts) == 1 else np.concatenate(src_parts)
+        )
+        for c0 in range(t0, t1, chunk_size):
+            c1 = min(c0 + chunk_size, t1)
+            tgt_idx_chunks.append(np.arange(c0, c1, dtype=np.intp))
+            tgt_lens.append(c1 - c0)
+            nbr_idx_chunks.append(leaf_nbrs)
+            nbr_lens.append(int(leaf_nbrs.size))
+
+    n_chunks = len(tgt_lens)
+    has_pairs = n_chunks > 0
+    tgt_offs = np.zeros(n_chunks + 1, dtype=np.int64)
+    nbr_offs = np.zeros(n_chunks + 1, dtype=np.int64)
+    if has_pairs:
+        np.cumsum(tgt_lens, out=tgt_offs[1:])
+        np.cumsum(nbr_lens, out=nbr_offs[1:])
+        tgt_idx = np.ascontiguousarray(np.concatenate(tgt_idx_chunks), dtype=np.intp)
+        nbr_src_idx = np.ascontiguousarray(
+            np.concatenate(nbr_idx_chunks), dtype=np.intp
+        )
+        tx_cat = np.ascontiguousarray(tree.tgt_soa[0][tgt_idx], dtype=np.float64)
+        ty_cat = np.ascontiguousarray(tree.tgt_soa[1][tgt_idx], dtype=np.float64)
+        sx_cat = np.ascontiguousarray(tree.src_soa[0][nbr_src_idx], dtype=np.float64)
+        sy_cat = np.ascontiguousarray(tree.src_soa[1][nbr_src_idx], dtype=np.float64)
+        tgt_offs.setflags(write=False)
+        nbr_offs.setflags(write=False)
+        tx_rows = Rows(tx_cat, offsets=tgt_offs)
+        ty_rows = Rows(ty_cat, offsets=tgt_offs)
+        sx_nbr_rows = Rows(sx_cat, offsets=nbr_offs)
+        sy_nbr_rows = Rows(sy_cat, offsets=nbr_offs)
+    else:
+        tgt_idx = np.empty(0, dtype=np.intp)
+        nbr_src_idx = np.empty(0, dtype=np.intp)
+        tx_rows = ty_rows = sx_nbr_rows = sy_nbr_rows = None
+
+    plan = _Stream2DList1Plan(
+        n_chunks=n_chunks,
+        n_tgt_active=int(tgt_idx.size),
+        n_nbr_total=int(nbr_src_idx.size),
+        tgt_idx=tgt_idx,
+        tgt_offs=tgt_offs,
+        nbr_src_idx=nbr_src_idx,
+        nbr_offs=nbr_offs,
+        tx_rows=tx_rows,
+        ty_rows=ty_rows,
+        sx_nbr_rows=sx_nbr_rows,
+        sy_nbr_rows=sy_nbr_rows,
+        has_pairs=has_pairs,
+    )
+    with contextlib.suppress(AttributeError, TypeError):
+        tree._classical_stream2d_l1_plan = plan  # type: ignore[attr-defined]
+    return plan
+
+
+@lru_cache(maxsize=64)
+def _helm3d_wh_tables(order: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached ``(sgn_tbl, wh_m2m, wh_l2l, par_mask)`` for 3D Helmholtz M2M/L2L."""
+    pars = _schmidt_mode_parities(order)
+    n_sh = int(pars.size)
+    sgn_tbl = np.ones((8, n_sh), dtype=np.float64)
+    for q in range(8):
+        neg = q ^ 7
+        bits = pars & neg
+        par = (bits & 1) ^ ((bits >> 1) & 1) ^ ((bits >> 2) & 1)
+        sgn_tbl[q] = np.where(par != 0, -1.0, 1.0)
+    wh_m2m = np.ones((8, 8), dtype=np.float64)
+    for p_o in range(8):
+        for q_o in range(8):
+            bits = p_o & (q_o ^ 7)
+            par = (bits & 1) ^ ((bits >> 1) & 1) ^ ((bits >> 2) & 1)
+            wh_m2m[p_o, q_o] = -1.0 if par else 1.0
+    wh_l2l = np.ascontiguousarray(wh_m2m.T, dtype=np.float64)
+    par_mask = np.zeros((8, n_sh), dtype=np.float64)
+    for p_o in range(8):
+        par_mask[p_o, pars == p_o] = 1.0
+    return sgn_tbl, wh_m2m, wh_l2l, par_mask
+
+
+@lru_cache(maxsize=64)
+def _binom_table_2d(
+    order: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Return cached Pascal/index tables for 2D Laplace & Cauchy Loopty far-field."""
+    p = int(order)
+    bn = 2 * p + 2
+    binom = np.zeros((bn, bn), dtype=np.float64)
+    for n in range(bn):
+        binom[n, 0] = 1.0
+        for k in range(1, n + 1):
+            binom[n, k] = binom[n - 1, k - 1] + binom[n - 1, k]
+    binom_p = np.ascontiguousarray(binom[: p + 1, : p + 1], dtype=np.float64)
+    binom_m2l = np.zeros((p + 1, p + 1), dtype=np.float64)
+    for m in range(1, p + 1):
+        for ell in range(1, p + 1):
+            binom_m2l[m, ell] = binom[m + ell - 1, ell]
+    inv_k = np.zeros(p + 1, dtype=np.float64)
+    inv_k[1:] = 1.0 / np.arange(1, p + 1, dtype=np.float64)
+    alt_sgn = np.where((np.arange(p + 1) & 1) == 1, -1.0, 1.0).astype(np.float64)
+    rpow = (0.5 ** np.arange(p + 1, dtype=np.float64)).astype(np.float64)
+    k_val = np.arange(p + 1, dtype=np.float64)
+    k2_val = np.maximum(0.0, k_val * (k_val - 1.0))
+    km1_val = np.maximum(0.0, k_val - 1.0)
+    return binom_p, binom_m2l, inv_k, alt_sgn, rpow, k_val, k2_val, km1_val
+
+
+@dataclass(frozen=True)
+class _Lap2DTreePlan:
+    """Cached 2D tree CSR & geometry tables for Loopty 2D Laplace/Cauchy far-field."""
+
+    r_lvl: tuple[float, ...]
+    cx: np.ndarray
+    cy: np.ndarray
+    rb: np.ndarray
+    # Active leaf sources for P2M
+    src_leaves: np.ndarray
+    leaf_cx: np.ndarray
+    leaf_cy: np.ndarray
+    leaf_inv_r: np.ndarray
+    leaf_sx_rows: Any
+    leaf_sy_rows: Any
+    leaf_idx_rows: Any
+    # List-2 CSR for M2L
+    list2_rows: Any
+    has_list2: bool
+    # Level parent-child edge tables for M2M & L2L
+    m2m_levels: tuple[tuple[int, np.ndarray, np.ndarray, np.ndarray], ...]
+    l2l_levels: tuple[tuple[int, np.ndarray, np.ndarray, np.ndarray], ...]
+    # Target-indexed L2P tables
+    tgt_box: np.ndarray
+    tgt_wr: np.ndarray
+    tgt_wi: np.ndarray
+    tgt_inv_rb: np.ndarray
+    bound_cache: dict[Any, Any] = field(default_factory=dict)
+
+
+def _get_lap2d_tree_plan(tree: AdaptiveTree) -> _Lap2DTreePlan:
+    """Build (and cache on *tree*) 2D Laplace/Cauchy Loopty far-field tables."""
+    cached = getattr(tree, "_classical_lap2d_plan", None)
+    if cached is not None:
+        return cached
+
+    from loopty import Rows
+
+    r_lvl = tuple(
+        0.5 * tree.root_extent / float(1 << lv) for lv in range(tree.max_depth + 2)
+    )
+    r_lvl_arr = np.asarray(r_lvl, dtype=np.float64)
+    cx = np.ascontiguousarray(tree.centers[:, 0], dtype=np.float64)
+    cy = np.ascontiguousarray(tree.centers[:, 1], dtype=np.float64)
+    rb = np.ascontiguousarray(r_lvl_arr[tree.level], dtype=np.float64)
+
+    # Active source leaves for P2M
+    src_leaves_list: list[int] = []
+    sx_chunks: list[np.ndarray] = []
+    sy_chunks: list[np.ndarray] = []
+    idx_chunks: list[np.ndarray] = []
+    lens: list[int] = []
+    sx, sy = tree.src_soa[0], tree.src_soa[1]
+    for b_val in tree.leaf_boxes:
+        bi = int(b_val)
+        s0, s1 = int(tree.src_start[bi]), int(tree.src_end[bi])
+        if s1 <= s0:
+            continue
+        src_leaves_list.append(bi)
+        sx_chunks.append(sx[s0:s1])
+        sy_chunks.append(sy[s0:s1])
+        idx_chunks.append(np.arange(s0, s1, dtype=np.int32))
+        lens.append(s1 - s0)
+    src_leaves = np.asarray(src_leaves_list, dtype=np.intp)
+    offs = np.zeros(len(lens) + 1, dtype=np.int64)
+    if lens:
+        np.cumsum(lens, out=offs[1:])
+    offs.setflags(write=False)
+    if src_leaves.size > 0:
+        sx_cat = np.ascontiguousarray(np.concatenate(sx_chunks), dtype=np.float64)
+        sy_cat = np.ascontiguousarray(np.concatenate(sy_chunks), dtype=np.float64)
+        idx_cat = np.ascontiguousarray(np.concatenate(idx_chunks), dtype=np.int32)
+        idx_cat.setflags(write=False)
+        leaf_sx_rows = Rows(sx_cat, offsets=offs)
+        leaf_sy_rows = Rows(sy_cat, offsets=offs)
+        leaf_idx_rows = Rows(idx_cat, offsets=offs)
+        leaf_cx = np.ascontiguousarray(cx[src_leaves], dtype=np.float64)
+        leaf_cy = np.ascontiguousarray(cy[src_leaves], dtype=np.float64)
+        leaf_inv_r = np.ascontiguousarray(1.0 / rb[src_leaves], dtype=np.float64)
+    else:
+        leaf_sx_rows = leaf_sy_rows = leaf_idx_rows = None
+        leaf_cx = leaf_cy = leaf_inv_r = np.empty(0, dtype=np.float64)
+
+    # List-2 CSR for M2L
+    has_list2 = bool(tree.list2_boxes.size > 0)
+    if has_list2:
+        l2_b = np.ascontiguousarray(tree.list2_boxes, dtype=np.int32)
+        l2_o = np.ascontiguousarray(tree.list2_offsets, dtype=np.int64)
+        l2_b.setflags(write=False)
+        l2_o.setflags(write=False)
+        list2_rows = Rows(l2_b, offsets=l2_o)
+    else:
+        list2_rows = None
+
+    # Per-level parent-child edges for M2M & L2L
+    m2m_levels: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+    for lv in range(tree.max_depth - 1, 1, -1):
+        b0, b1 = int(tree.level_box_starts[lv]), int(tree.level_box_starts[lv + 1])
+        inv_rb_lv = 1.0 / r_lvl[lv]
+        p_list: list[int] = []
+        c_list: list[int] = []
+        for bi in range(b0, b1):
+            if tree.is_leaf[bi] or tree.src_end[bi] <= tree.src_start[bi]:
+                continue
+            for ch in range(4):
+                ci = int(tree.children[bi, ch])
+                if ci >= 0 and tree.src_end[ci] > tree.src_start[ci]:
+                    p_list.append(bi)
+                    c_list.append(ci)
+        if p_list:
+            pa = np.asarray(p_list, dtype=np.intp)
+            ca = np.asarray(c_list, dtype=np.intp)
+            z0 = ((cx[ca] - cx[pa]) + 1j * (cy[ca] - cy[pa])) * inv_rb_lv
+            m2m_levels.append((lv, pa, ca, z0))
+
+    l2l_levels: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+    for lv in range(2, tree.max_depth):
+        b0, b1 = int(tree.level_box_starts[lv]), int(tree.level_box_starts[lv + 1])
+        inv_rb_lv = 1.0 / r_lvl[lv]
+        p_list = []
+        c_list = []
+        for bi in range(b0, b1):
+            if tree.is_leaf[bi] or tree.tgt_end[bi] <= tree.tgt_start[bi]:
+                continue
+            for ch in range(4):
+                ci = int(tree.children[bi, ch])
+                if ci >= 0 and tree.tgt_end[ci] > tree.tgt_start[ci]:
+                    p_list.append(bi)
+                    c_list.append(ci)
+        if p_list:
+            pa = np.asarray(p_list, dtype=np.intp)
+            ca = np.asarray(c_list, dtype=np.intp)
+            e0 = ((cx[ca] - cx[pa]) + 1j * (cy[ca] - cy[pa])) * inv_rb_lv
+            l2l_levels.append((lv, pa, ca, e0))
+
+    # Target-indexed L2P tables
+    n_tgt = int(tree.n_tgt)
+    tgt_box = np.zeros(n_tgt, dtype=np.int32)
+    tgt_wr = np.zeros(n_tgt, dtype=np.float64)
+    tgt_wi = np.zeros(n_tgt, dtype=np.float64)
+    tgt_inv_rb = np.zeros(n_tgt, dtype=np.float64)
+    tx, ty = tree.tgt_soa[0], tree.tgt_soa[1]
+    for b_val in tree.leaf_boxes:
+        bi = int(b_val)
+        t0, t1 = int(tree.tgt_start[bi]), int(tree.tgt_end[bi])
+        if t1 <= t0:
+            continue
+        ir = 1.0 / rb[bi]
+        tgt_box[t0:t1] = bi
+        tgt_inv_rb[t0:t1] = ir
+        tgt_wr[t0:t1] = (tx[t0:t1] - cx[bi]) * ir
+        tgt_wi[t0:t1] = (ty[t0:t1] - cy[bi]) * ir
+    tgt_box.setflags(write=False)
+
+    plan = _Lap2DTreePlan(
+        r_lvl=r_lvl,
+        cx=cx,
+        cy=cy,
+        rb=rb,
+        src_leaves=src_leaves,
+        leaf_cx=leaf_cx,
+        leaf_cy=leaf_cy,
+        leaf_inv_r=leaf_inv_r,
+        leaf_sx_rows=leaf_sx_rows,
+        leaf_sy_rows=leaf_sy_rows,
+        leaf_idx_rows=leaf_idx_rows,
+        list2_rows=list2_rows,
+        has_list2=has_list2,
+        m2m_levels=tuple(m2m_levels),
+        l2l_levels=tuple(l2l_levels),
+        tgt_box=tgt_box,
+        tgt_wr=tgt_wr,
+        tgt_wi=tgt_wi,
+        tgt_inv_rb=tgt_inv_rb,
+    )
+    with contextlib.suppress(AttributeError, TypeError):
+        tree._classical_lap2d_plan = plan  # type: ignore[attr-defined]
+    return plan
+
+
+def _group_m2m_parent_slots(pa: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Partition child-to-parent indices into disjoint slots (no ``np.add.at``)."""
+    slots_pa: list[list[int]] = []
+    slots_idx: list[list[int]] = []
+    seen_counts: dict[int, int] = {}
+    for idx, p_raw in enumerate(pa.tolist()):
+        p_id = int(p_raw)
+        slot = seen_counts.get(p_id, 0)
+        seen_counts[p_id] = slot + 1
+        if slot == len(slots_pa):
+            slots_pa.append([])
+            slots_idx.append([])
+        slots_pa[slot].append(p_id)
+        slots_idx[slot].append(idx)
+    return [
+        (np.asarray(p_l, dtype=np.intp), np.asarray(i_l, dtype=np.intp))
+        for p_l, i_l in zip(slots_pa, slots_idx, strict=True)
     ]
-    lib.classical_list1_p2p_2d_real.restype = None
-
-    lib.classical_direct_2d_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_direct_2d_real.restype = None
-
-    lib.classical_list1_p2p_2d_helm.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_list1_p2p_2d_helm.restype = None
-
-    lib.classical_direct_2d_helm.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_direct_2d_helm.restype = None
-
-    lib.classical_lap2d_far_eval.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_u8,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_lap2d_far_eval.restype = c_i32
-
-    lib.classical_cauchy2d_far_eval.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_u8,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_cauchy2d_far_eval.restype = c_i32
-
-    lib.classical_bessel2d_far_eval.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_u8,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_bessel2d_far_eval.restype = c_i32
-
-    lib.classical_list1_p2p_3d_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_list1_p2p_3d_real.restype = None
-
-    lib.classical_direct_3d_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_direct_3d_real.restype = None
-
-    lib.classical_list1_p2p_3d_helm.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_list1_p2p_3d_helm.restype = None
-
-    lib.classical_direct_3d_helm.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_direct_3d_helm.restype = None
-
-    lib.classical_fmm3d_list3_m2p_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_list3_m2p_real.restype = None
-
-    lib.classical_fmm3d_list4_p2l_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_u8,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_list4_p2l_real.restype = None
-
-    lib.classical_fmm3d_l2p_real.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_l2p_real.restype = None
-
-    lib.classical_fmm3d_helm_p2m.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_p2m.restype = None
-
-    lib.classical_fmm3d_helm_m2m_level.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_u8,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_m2m_level.restype = None
-
-    lib.classical_fmm3d_helm_l2l_level.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_u8,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_l2l_level.restype = None
-
-    lib.classical_fmm3d_helm_m2l_axis_pair.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_i32,
-        p_d,
-        p_d,
-        p_i32,
-        p_d,
-        p_d,
-        p_i32,
-        p_d,
-        p_d,
-        p_i32,
-        p_d,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_m2l_axis_pair.restype = c_i32
-
-    lib.classical_fmm3d_helm_list3_m2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_list3_m2p.restype = None
-
-    lib.classical_fmm3d_helm_list4_p2l.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_u8,
-        p_d,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_list4_p2l.restype = None
-
-    lib.classical_fmm3d_helm_l2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_fmm3d_helm_l2p.restype = None
-
-    lib.classical_stokes3d_list1_p2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_stokes3d_list1_p2p.restype = None
-
-    lib.classical_stokes3d_direct.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_stokes3d_direct.restype = None
-
-    lib.classical_maxwell3d_list1_p2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_maxwell3d_list1_p2p.restype = None
-
-    lib.classical_maxwell3d_direct.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_maxwell3d_direct.restype = None
-
-    lib.classical_stokes2d_list1_p2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_stokes2d_list1_p2p.restype = None
-
-    lib.classical_stokes2d_direct.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_stokes2d_direct.restype = None
-
-    lib.classical_biharmonic2d_list1_p2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_biharmonic2d_list1_p2p.restype = None
-
-    lib.classical_biharmonic2d_direct.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_d,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_biharmonic2d_direct.restype = None
-
-    lib.classical_bh2d_goursat_list1_p2p.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_bh2d_goursat_list1_p2p.restype = None
-
-    lib.classical_bh2d_goursat_direct.argtypes = [
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-        p_d,
-    ]
-    lib.classical_bh2d_goursat_direct.restype = None
 
 
-_CLASSICAL_NATIVE_LIB = CachedNativeLibrary(
-    source=_CLASSICAL_C_SOURCE,
-    lib_prefix="libclassical_kernels",
-    cache_namespace="classical_kernels_native",
-    bind_signatures=_bind_classical_clib_signatures,
-    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
-    prefer_home_cache=True,
-    raise_on_error=True,
-)
+def _get_lap2d_far_workspace(
+    tree: AdaptiveTree,
+    plan: _Lap2DTreePlan,
+    p: int,
+    nd: int,
+    scale: float,
+    *,
+    has_chg: bool = True,
+    has_dip: bool = True,
+) -> dict[str, Any]:
+    """Return cached pre-bound 2D Laplace far-field Loopty kernel workspace."""
+    key = ("lap2d", int(p), int(nd), float(scale), bool(has_chg), bool(has_dip))
+    ws = plan.bound_cache.get(key)
+    if ws is not None:
+        return ws
+
+    binom, binom_m2l, inv_k, alt_sgn, rpow, k_val, k2_val, _ = _binom_table_2d(p)
+    mp_r = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    mp_i = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    loc_r = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    loc_i = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+
+    src_den = np.zeros((nd, 3, tree.n_src), dtype=np.float64)
+    mp_lr = np.zeros((plan.src_leaves.size, nd, p + 1), dtype=np.float64)
+    mp_li = np.zeros((plan.src_leaves.size, nd, p + 1), dtype=np.float64)
+    b_p2m = None
+    if plan.src_leaves.size > 0:
+        p2m_kern = _get_classical_native_kernel(
+            "fmm2d_lap_p2m",
+            has_chg=True,
+            has_dip=bool(has_dip),
+            parallel=plan.src_leaves.size >= 128,
+        )
+        b_p2m = p2m_kern.bind(
+            cx=plan.leaf_cx,
+            cy=plan.leaf_cy,
+            inv_r=plan.leaf_inv_r,
+            sx=plan.leaf_sx_rows,
+            sy=plan.leaf_sy_rows,
+            q_idx=plan.leaf_idx_rows,
+            src_den=src_den,
+            inv_k=inv_k,
+            mp_r=mp_lr,
+            mp_i=mp_li,
+        )
+
+    b_m2l = None
+    if plan.has_list2:
+        m2l_kern = _get_classical_native_kernel(
+            "fmm2d_lap_m2l_ragged",
+            is_cauchy=False,
+            parallel=tree.n_boxes >= 32,
+        )
+        b_m2l = m2l_kern.bind(
+            cx=plan.cx,
+            cy=plan.cy,
+            rb=plan.rb,
+            list2_src=plan.list2_rows,
+            mp_r=mp_r,
+            mp_i=mp_i,
+            inv_k=inv_k,
+            alt_sgn=alt_sgn,
+            binom_m2l=binom_m2l,
+            loc_r=loc_r,
+            loc_i=loc_i,
+        )
+
+    out_l2p = np.zeros((nd, 6, tree.n_tgt), dtype=np.float64)
+    b_l2p = None
+    if tree.n_tgt > 0:
+        l2p_kern = _get_classical_native_kernel(
+            "fmm2d_lap_l2p_indexed", parallel=tree.n_tgt >= 4096
+        )
+        b_l2p = l2p_kern.bind(
+            wr=plan.tgt_wr,
+            wi=plan.tgt_wi,
+            inv_rb=plan.tgt_inv_rb,
+            tgt_box=plan.tgt_box,
+            loc_r=loc_r,
+            loc_i=loc_i,
+            k_val=k_val,
+            k2_val=k2_val,
+            scale=float(scale),
+            out=out_l2p,
+        )
+
+    exps = np.arange(p + 1, dtype=np.int32)
+    m2m_seq_kern = _get_classical_native_kernel(
+        "fmm2d_lap_m2m", is_cauchy=False, parallel=False
+    )
+    l2l_seq_kern = _get_classical_native_kernel("fmm2d_lap_l2l", parallel=False)
+    m2m_steps = []
+    for _lv, pa, ca, z0 in plan.m2m_levels:
+        zp = np.power(z0[:, None], exps[None, :])
+        zp_r = np.ascontiguousarray(np.real(zp), dtype=np.float64)
+        zp_i = np.ascontiguousarray(np.imag(zp), dtype=np.float64)
+        in_r = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        in_i = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        out_r = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        out_i = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        b_m2m = (
+            m2m_seq_kern.bind(
+                in_r, in_i, zp_r, zp_i, rpow, inv_k, binom, out_r, out_i
+            )
+            if ca.size < 128
+            else None
+        )
+        slots = _group_m2m_parent_slots(pa)
+        m2m_steps.append((slots, ca, zp_r, zp_i, in_r, in_i, out_r, out_i, b_m2m))
+    l2l_steps = []
+    for _lv, pa, ca, e0 in plan.l2l_levels:
+        ep = np.power(e0[:, None], exps[None, :])
+        ep_r = np.ascontiguousarray(np.real(ep), dtype=np.float64)
+        ep_i = np.ascontiguousarray(np.imag(ep), dtype=np.float64)
+        in_r = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        in_i = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        out_r = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        out_i = np.empty((ca.size, nd, p + 1), dtype=np.float64)
+        b_l2l = (
+            l2l_seq_kern.bind(in_r, in_i, ep_r, ep_i, rpow, binom, out_r, out_i)
+            if ca.size < 128
+            else None
+        )
+        l2l_steps.append((pa, ca, ep_r, ep_i, in_r, in_i, out_r, out_i, b_l2l))
+
+    ws = {
+        "binom": binom,
+        "inv_k": inv_k,
+        "rpow": rpow,
+        "mp_r": mp_r,
+        "mp_i": mp_i,
+        "loc_r": loc_r,
+        "loc_i": loc_i,
+        "src_den": src_den,
+        "mp_lr": mp_lr,
+        "mp_li": mp_li,
+        "out_l2p": out_l2p,
+        "b_p2m": b_p2m,
+        "b_m2l": b_m2l,
+        "b_l2p": b_l2p,
+        "m2m_steps": m2m_steps,
+        "l2l_steps": l2l_steps,
+    }
+    plan.bound_cache[key] = ws
+    return ws
+
+
+def _eval_lap2d_far_loopty(
+    tree: AdaptiveTree,
+    q_soa: np.ndarray | None,
+    d_soa: np.ndarray | None,
+    *,
+    order: int,
+    scale: float,
+    pg: int,
+    pot: np.ndarray,
+    grad: np.ndarray | None,
+    hess: np.ndarray | None,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Run 2D Laplace far-field (P2M/M2M/M2L/L3/L4/L2L/L2P) via pre-bound Loopty kernels."""
+    p = max(2, int(order))
+    nd = int(q_soa.shape[0]) if q_soa is not None else int(d_soa.shape[0])  # type: ignore[union-attr]
+    plan = _get_lap2d_tree_plan(tree)
+    aot_lib = _get_classical_aot_lib()
+    ws = _get_lap2d_far_workspace(
+        tree,
+        plan,
+        p,
+        nd,
+        float(scale),
+        has_chg=(q_soa is not None),
+        has_dip=(d_soa is not None),
+    )
+    mp_r = ws["mp_r"]
+    mp_i = ws["mp_i"]
+    loc_r = ws["loc_r"]
+    loc_i = ws["loc_i"]
+    binom = ws["binom"]
+    inv_k = ws["inv_k"]
+    rpow = ws["rpow"]
+    mp_r.fill(0.0)
+    mp_i.fill(0.0)
+    loc_r.fill(0.0)
+    loc_i.fill(0.0)
+
+    # 1. P2M (pre-bound Loopty Native-C)
+    t0 = time.perf_counter()
+    if ws["b_p2m"] is not None:
+        src_den = ws["src_den"]
+        src_den.fill(0.0)
+        if q_soa is not None:
+            src_den[:, 0, :] = q_soa
+        if d_soa is not None:
+            src_den[:, 1, :] = d_soa[:, 0, :]
+            src_den[:, 2, :] = d_soa[:, 1, :]
+        ws["mp_lr"].fill(0.0)
+        ws["mp_li"].fill(0.0)
+        ws["b_p2m"]()
+        mp_r[plan.src_leaves] = ws["mp_lr"]
+        mp_i[plan.src_leaves] = ws["mp_li"]
+    t1 = time.perf_counter()
+
+    # 2. M2M (pre-bound sequential Loopty for small levels; LIR-AOT for large)
+    for slots, ca, zp_r, zp_i, in_r, in_i, out_r, out_i, b_m2m in ws["m2m_steps"]:
+        in_r[:] = mp_r[ca]
+        in_i[:] = mp_i[ca]
+        out_r.fill(0.0)
+        out_i.fill(0.0)
+        if b_m2m is not None:
+            b_m2m()
+        else:
+            aot_lib.classical_fmm2d_lap_m2m_f64(
+                in_r, in_i, zp_r, zp_i, rpow, inv_k, binom, out_r, out_i
+            )
+        for pa_s, idx_s in slots:
+            mp_r[pa_s] += out_r[idx_s]
+            mp_i[pa_s] += out_i[idx_s]
+    t2 = time.perf_counter()
+
+    # 3. M2L (pre-bound Loopty Native-C ragged, zero temporaries)
+    if ws["b_m2l"] is not None:
+        ws["b_m2l"]()
+    t3 = time.perf_counter()
+
+    # 4. List-3 M2P (only on adaptive non-uniform trees)
+    sx, sy = tree.src_soa[0], tree.src_soa[1]
+    tx, ty = tree.tgt_soa[0], tree.tgt_soa[1]
+    ks = np.arange(1, p + 1, dtype=np.float64)
+    if tree.list3_boxes.size > 0:
+        mp_c = mp_r + 1j * mp_i
+        for b_val in tree.leaf_boxes:
+            bi = int(b_val)
+            ls, le = int(tree.list3_offsets[bi]), int(tree.list3_offsets[bi + 1])
+            t0_b, t1_b = int(tree.tgt_start[bi]), int(tree.tgt_end[bi])
+            if le <= ls or t1_b <= t0_b:
+                continue
+            zt = tx[t0_b:t1_b] + 1j * ty[t0_b:t1_b]
+            for ki in range(ls, le):
+                s = int(tree.list3_boxes[ki])
+                rs = plan.r_lvl[int(tree.level[s])]
+                inv_rs = 1.0 / rs
+                zd = zt - (plan.cx[s] + 1j * plan.cy[s])
+                w = rs / zd
+                wp = np.power(w[:, None], np.arange(1, p + 1)[None, :])
+                a0 = mp_c[s, :, 0]
+                val = a0[:, None] * np.log(np.abs(zd))[None, :] + (mp_c[s, :, 1:] @ wp.T)
+                pot[:, t0_b:t1_b] += scale * np.real(val)
+                if grad is not None:
+                    wp_m1 = np.power(w[:, None], np.arange(0, p)[None, :])
+                    df = (mp_c[s, :, 1:] * ks[None, :]) @ wp_m1.T
+                    fp = a0[:, None] / zd[None, :] - inv_rs * (w * w)[None, :] * df
+                    grad[:, 0, t0_b:t1_b] += scale * np.real(fp)
+                    grad[:, 1, t0_b:t1_b] += scale * (-np.imag(fp))
+                if hess is not None:
+                    wp_m1 = np.power(w[:, None], np.arange(0, p)[None, :])
+                    d2f = (mp_c[s, :, 1:] * (ks * (ks + 1.0))[None, :]) @ wp_m1.T
+                    fpp = (
+                        -a0[:, None] / (zd * zd)[None, :]
+                        + (inv_rs * inv_rs) * (w**3)[None, :] * d2f
+                    )
+                    fxx = scale * np.real(fpp)
+                    fxy = scale * (-np.imag(fpp))
+                    hess[:, 0, t0_b:t1_b] += fxx
+                    hess[:, 1, t0_b:t1_b] += fxy
+                    hess[:, 2, t0_b:t1_b] += -fxx
+    t4 = time.perf_counter()
+
+    # 5. List-4 P2L (only on adaptive non-uniform trees)
+    if tree.list4_boxes.size > 0:
+        sgn_l4 = np.where((np.arange(1, p + 1) & 1) == 1, 1.0, -1.0)
+        for bi in range(tree.n_boxes):
+            ls, le = int(tree.list4_offsets[bi]), int(tree.list4_offsets[bi + 1])
+            if le <= ls:
+                continue
+            rb_i = plan.r_lvl[int(tree.level[bi])]
+            inv_rb_i = 1.0 / rb_i
+            zb = plan.cx[bi] + 1j * plan.cy[bi]
+            for ki in range(ls, le):
+                s = int(tree.list4_boxes[ki])
+                s0, s1 = int(tree.src_start[s]), int(tree.src_end[s])
+                z0 = zb - (sx[s0:s1] + 1j * sy[s0:s1])
+                u = rb_i / z0
+                up = np.power(u[:, None], np.arange(1, p + 2)[None, :])
+                if q_soa is not None:
+                    qs = q_soa[:, s0:s1]
+                    c0_add = qs @ np.log(np.abs(z0))
+                    ck_add = (qs @ up[:, :p]) * (sgn_l4 / ks)[None, :]
+                    loc_r[bi, :, 0] += c0_add
+                    loc_r[bi, :, 1:] += np.real(ck_add)
+                    loc_i[bi, :, 1:] += np.imag(ck_add)
+                if d_soa is not None:
+                    dc = (d_soa[:, 0, s0:s1] + 1j * d_soa[:, 1, s0:s1]) * inv_rb_i
+                    c0_d = dc @ u
+                    ck_d = (dc @ up[:, 1 : p + 1]) * sgn_l4[None, :]
+                    loc_r[bi, :, 0] -= np.real(c0_d)
+                    loc_i[bi, :, 0] -= np.imag(c0_d)
+                    loc_r[bi, :, 1:] += np.real(ck_d)
+                    loc_i[bi, :, 1:] += np.imag(ck_d)
+    t5 = time.perf_counter()
+
+    # 6. L2L (pre-bound sequential Loopty for small levels; LIR-AOT for large)
+    for pa, ca, ep_r, ep_i, in_r, in_i, out_r, out_i, b_l2l in ws["l2l_steps"]:
+        in_r[:] = loc_r[pa]
+        in_i[:] = loc_i[pa]
+        out_r.fill(0.0)
+        out_i.fill(0.0)
+        if b_l2l is not None:
+            b_l2l()
+        else:
+            aot_lib.classical_fmm2d_lap_l2l_f64(
+                in_r, in_i, ep_r, ep_i, rpow, binom, out_r, out_i
+            )
+        loc_r[ca] += out_r
+        loc_i[ca] += out_i
+    t6 = time.perf_counter()
+
+    # 7. L2P (pre-bound Loopty Native-C zero-copy indexed Horner)
+    if ws["b_l2p"] is not None:
+        out_l2p = ws["out_l2p"]
+        out_l2p.fill(0.0)
+        ws["b_l2p"]()
+        pot += out_l2p[:, 0, :]
+        if grad is not None:
+            grad[:, 0, :] += out_l2p[:, 2, :]
+            grad[:, 1, :] -= out_l2p[:, 3, :]
+        if hess is not None:
+            hess[:, 0, :] += out_l2p[:, 4, :]
+            hess[:, 1, :] -= out_l2p[:, 5, :]
+            hess[:, 2, :] -= out_l2p[:, 4, :]
+    t7 = time.perf_counter()
+    return (t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, t7 - t6)
+
+
+def _eval_cauchy2d_far_loopty(
+    tree: AdaptiveTree,
+    a_flat: np.ndarray,
+    b_flat: np.ndarray,
+    *,
+    order: int,
+    pg: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+    tuple[float, float, float, float, float, float, float],
+]:
+    """Run 2D holomorphic Cauchy far-field via Loopty kernels."""
+    p = max(2, int(order))
+    nd = int(a_flat.shape[0])
+    plan = _get_lap2d_tree_plan(tree)
+    aot_lib = _get_classical_aot_lib()
+    binom, binom_m2l, inv_k, alt_sgn, rpow, k_val, k2_val, km1_val = _binom_table_2d(p)
+    mp_r = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    mp_i = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    loc_r = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    loc_i = np.zeros((tree.n_boxes, nd, p + 1), dtype=np.float64)
+    f0 = np.zeros((nd, tree.n_tgt), dtype=np.complex128)
+    f1 = np.zeros((nd, tree.n_tgt), dtype=np.complex128) if pg >= 2 else None
+    f2 = np.zeros((nd, tree.n_tgt), dtype=np.complex128) if pg == 3 else None
+
+    # 1. P2M
+    t0 = time.perf_counter()
+    if plan.src_leaves.size > 0:
+        den_r = np.zeros((nd, 2, tree.n_src), dtype=np.float64)
+        den_i = np.zeros((nd, 2, tree.n_src), dtype=np.float64)
+        den_r[:, 0, :] = np.real(a_flat)
+        den_i[:, 0, :] = np.imag(a_flat)
+        den_r[:, 1, :] = np.real(b_flat)
+        den_i[:, 1, :] = np.imag(b_flat)
+        mp_lr = np.zeros((plan.src_leaves.size, nd, p + 1), dtype=np.float64)
+        mp_li = np.zeros((plan.src_leaves.size, nd, p + 1), dtype=np.float64)
+        p2m_kern = _get_classical_native_kernel("fmm2d_cauchy_p2m")
+        p2m_kern(
+            cx=plan.leaf_cx,
+            cy=plan.leaf_cy,
+            inv_r=plan.leaf_inv_r,
+            sx=plan.leaf_sx_rows,
+            sy=plan.leaf_sy_rows,
+            q_idx=plan.leaf_idx_rows,
+            den_r=den_r,
+            den_i=den_i,
+            km1_val=km1_val,
+            mp_r=mp_lr,
+            mp_i=mp_li,
+        )
+        mp_r[plan.src_leaves] = mp_lr
+        mp_i[plan.src_leaves] = mp_li
+    t1 = time.perf_counter()
+
+    # 2. M2M
+    exps = np.arange(p + 1, dtype=np.int32)
+    for _lv, pa, ca, z0 in plan.m2m_levels:
+        zp = np.power(z0[:, None], exps[None, :])
+        out_r = np.zeros((ca.size, nd, p + 1), dtype=np.float64)
+        out_i = np.zeros((ca.size, nd, p + 1), dtype=np.float64)
+        aot_lib.classical_fmm2d_cauchy_m2m_f64(
+            np.ascontiguousarray(mp_r[ca]),
+            np.ascontiguousarray(mp_i[ca]),
+            np.ascontiguousarray(np.real(zp)),
+            np.ascontiguousarray(np.imag(zp)),
+            rpow,
+            inv_k,
+            binom,
+            out_r,
+            out_i,
+        )
+        np.add.at(mp_r, pa, out_r)
+        np.add.at(mp_i, pa, out_i)
+    t2 = time.perf_counter()
+
+    # 3. M2L
+    if plan.has_list2:
+        m2l_kern = _get_classical_native_kernel(
+            "fmm2d_lap_m2l_ragged", is_cauchy=True
+        )
+        m2l_kern(
+            cx=plan.cx,
+            cy=plan.cy,
+            rb=plan.rb,
+            list2_src=plan.list2_rows,
+            mp_r=mp_r,
+            mp_i=mp_i,
+            inv_k=inv_k,
+            alt_sgn=alt_sgn,
+            binom_m2l=binom_m2l,
+            loc_r=loc_r,
+            loc_i=loc_i,
+        )
+    t3 = time.perf_counter()
+
+    # 4. List-3 M2P
+    sx, sy = tree.src_soa[0], tree.src_soa[1]
+    tx, ty = tree.tgt_soa[0], tree.tgt_soa[1]
+    ks = np.arange(1, p + 1, dtype=np.float64)
+    if tree.list3_boxes.size > 0:
+        mp_c = mp_r + 1j * mp_i
+        for b_val in tree.leaf_boxes:
+            bi = int(b_val)
+            ls, le = int(tree.list3_offsets[bi]), int(tree.list3_offsets[bi + 1])
+            t0_b, t1_b = int(tree.tgt_start[bi]), int(tree.tgt_end[bi])
+            if le <= ls or t1_b <= t0_b:
+                continue
+            zt = tx[t0_b:t1_b] + 1j * ty[t0_b:t1_b]
+            for ki in range(ls, le):
+                s = int(tree.list3_boxes[ki])
+                rs = plan.r_lvl[int(tree.level[s])]
+                inv_rs = 1.0 / rs
+                zd = zt - (plan.cx[s] + 1j * plan.cy[s])
+                w = rs / zd
+                wp = np.power(w[:, None], np.arange(1, p + 1)[None, :])
+                f0[:, t0_b:t1_b] += mp_c[s, :, 1:] @ wp.T
+                if f1 is not None:
+                    wp_m1 = np.power(w[:, None], np.arange(0, p)[None, :])
+                    f1[:, t0_b:t1_b] -= (
+                        inv_rs
+                        * (w * w)[None, :]
+                        * ((mp_c[s, :, 1:] * ks[None, :]) @ wp_m1.T)
+                    )
+                if f2 is not None:
+                    wp_m1 = np.power(w[:, None], np.arange(0, p)[None, :])
+                    f2[:, t0_b:t1_b] += (
+                        (inv_rs * inv_rs)
+                        * (w**3)[None, :]
+                        * ((mp_c[s, :, 1:] * (ks * (ks + 1.0))[None, :]) @ wp_m1.T)
+                    )
+    t4 = time.perf_counter()
+
+    # 5. List-4 P2L
+    if tree.list4_boxes.size > 0:
+        ls_arr = np.arange(0, p + 1, dtype=np.float64)
+        sgn_l4 = np.where((np.arange(0, p + 1) & 1) == 0, 1.0, -1.0)
+        for bi in range(tree.n_boxes):
+            ls, le = int(tree.list4_offsets[bi]), int(tree.list4_offsets[bi + 1])
+            if le <= ls:
+                continue
+            rb_i = plan.r_lvl[int(tree.level[bi])]
+            inv_rb_i = 1.0 / rb_i
+            zb = plan.cx[bi] + 1j * plan.cy[bi]
+            for ki in range(ls, le):
+                s = int(tree.list4_boxes[ki])
+                s0, s1 = int(tree.src_start[s]), int(tree.src_end[s])
+                z0 = zb - (sx[s0:s1] + 1j * sy[s0:s1])
+                u = rb_i / z0
+                up = np.power(u[:, None], np.arange(1, p + 3)[None, :])
+                add_c = ((a_flat[:, s0:s1] * inv_rb_i) @ up[:, : p + 1]) * sgn_l4[None, :]
+                add_c += (
+                    (b_flat[:, s0:s1] * (inv_rb_i * inv_rb_i)) @ up[:, 1 : p + 2]
+                ) * (sgn_l4 * (ls_arr + 1.0))[None, :]
+                loc_r[bi] += np.real(add_c)
+                loc_i[bi] += np.imag(add_c)
+    t5 = time.perf_counter()
+
+    # 6. L2L
+    for _lv, pa, ca, e0 in plan.l2l_levels:
+        ep = np.power(e0[:, None], exps[None, :])
+        out_r = np.zeros((ca.size, nd, p + 1), dtype=np.float64)
+        out_i = np.zeros((ca.size, nd, p + 1), dtype=np.float64)
+        aot_lib.classical_fmm2d_lap_l2l_f64(
+            np.ascontiguousarray(loc_r[pa]),
+            np.ascontiguousarray(loc_i[pa]),
+            np.ascontiguousarray(np.real(ep)),
+            np.ascontiguousarray(np.imag(ep)),
+            rpow,
+            binom,
+            out_r,
+            out_i,
+        )
+        loc_r[ca] += out_r
+        loc_i[ca] += out_i
+    t6 = time.perf_counter()
+
+    # 7. L2P
+    if tree.n_tgt > 0:
+        out_l2p = np.zeros((nd, 6, tree.n_tgt), dtype=np.float64)
+        l2p_kern = _get_classical_native_kernel("fmm2d_lap_l2p_indexed")
+        l2p_kern(
+            wr=plan.tgt_wr,
+            wi=plan.tgt_wi,
+            inv_rb=plan.tgt_inv_rb,
+            tgt_box=plan.tgt_box,
+            loc_r=loc_r,
+            loc_i=loc_i,
+            k_val=k_val,
+            k2_val=k2_val,
+            scale=1.0,
+            out=out_l2p,
+        )
+        f0 += out_l2p[:, 0, :] + 1j * out_l2p[:, 1, :]
+        if f1 is not None:
+            f1 += out_l2p[:, 2, :] + 1j * out_l2p[:, 3, :]
+        if f2 is not None:
+            f2 += out_l2p[:, 4, :] + 1j * out_l2p[:, 5, :]
+    t7 = time.perf_counter()
+    return f0, f1, f2, (t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, t7 - t6)
+
+
+def _run_list1_3d_real_loopty(
+    tree: AdaptiveTree,
+    q_soa: np.ndarray | None,
+    d_soa: np.ndarray | None,
+    *,
+    is_yukawa: bool,
+    kappa: float,
+    scale: float,
+    pg: int,
+    pot: np.ndarray,
+    grad: np.ndarray | None,
+    hess: np.ndarray | None,
+) -> None:
+    """Execute 3D Laplace/Yukawa List-1 P2P on our pre-bound ragged ``W = 4`` Loopty kernel."""
+    del pg
+    plan = _get_list1_tile_plan(tree)
+    if not plan.has_pairs:
+        return
+    assert plan.tz is not None and plan.sz is not None
+    nd = int(pot.shape[0])
+    has_dip = d_soa is not None
+    entries: list[tuple[int, np.ndarray]] = []
+    if q_soa is not None:
+        entries.append((0, q_soa))
+    if d_soa is not None:
+        entries.append((1, d_soa[:, 0, :]))
+        entries.append((2, d_soa[:, 1, :]))
+        entries.append((3, d_soa[:, 2, :]))
+    bkey = (
+        "list1_3d_real",
+        nd,
+        bool(is_yukawa),
+        has_dip,
+        float(kappa),
+        float(scale),
+    )
+    cached = plan.bound_cache.get(bkey)
+    if cached is None:
+        src_den = np.zeros((nd, 4, plan.n_st, _P2P_W), dtype=np.float64)
+        out_tile = np.zeros((nd, 10, plan.n_tt, _P2P_W), dtype=np.float64)
+        kern = _get_classical_native_kernel(
+            "list1_3d_real",
+            is_yukawa=is_yukawa,
+            has_chg=True,
+            has_dip=has_dip,
+            pg=3,
+            parallel=plan.n_tt >= 32,
+        )
+        bound = kern.bind(
+            tx=plan.tx,
+            ty=plan.ty,
+            tz=plan.tz,
+            sx=plan.sx,
+            sy=plan.sy,
+            sz=plan.sz,
+            src_den=src_den,
+            nbr_tile=plan.nbr_tiles_rows,
+            kappa=float(kappa),
+            scale=float(scale),
+            out=out_tile,
+        )
+        cached = (src_den, out_tile, bound)
+        plan.bound_cache[bkey] = cached
+    src_den, out_tile, bound = cached
+    _pack_src_tiles_into(plan, src_den, entries)
+    out_tile.fill(0.0)
+    bound()
+    flat = out_tile.reshape(nd, 10, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+    pot += flat[:, 0, :]
+    if grad is not None:
+        grad += flat[:, 1:4, :]
+    if hess is not None:
+        hess += flat[:, 4:10, :]
+
+
+def _run_list1_2d_lap_loopty(
+    tree: AdaptiveTree,
+    q_soa: np.ndarray | None,
+    d_soa: np.ndarray | None,
+    *,
+    scale: float,
+    pg: int,
+    pot: np.ndarray,
+    grad: np.ndarray | None,
+    hess: np.ndarray | None,
+) -> None:
+    """Execute 2D Laplace List-1 P2P on our pre-bound ragged ``W = 4`` Loopty kernel."""
+    del pg
+    plan = _get_list1_tile_plan(tree)
+    if not plan.has_pairs:
+        return
+    nd = int(pot.shape[0])
+    entries: list[tuple[int, np.ndarray]] = []
+    if q_soa is not None:
+        entries.append((0, q_soa))
+    if d_soa is not None:
+        entries.append((1, d_soa[:, 0, :]))
+        entries.append((2, d_soa[:, 1, :]))
+    bkey = ("list1_2d_laplace", nd, float(scale))
+    cached = plan.bound_cache.get(bkey)
+    if cached is None:
+        src_den = np.zeros((nd, 3, plan.n_st, _P2P_W), dtype=np.float64)
+        out_tile = np.zeros((nd, 6, plan.n_tt, _P2P_W), dtype=np.float64)
+        kern = _get_classical_native_kernel(
+            "list1_2d_laplace",
+            has_chg=True,
+            has_dip=True,
+            pg=3,
+            parallel=plan.n_tt >= 32,
+        )
+        bound = kern.bind(
+            tx=plan.tx,
+            ty=plan.ty,
+            sx=plan.sx,
+            sy=plan.sy,
+            src_den=src_den,
+            nbr_tile=plan.nbr_tiles_rows,
+            scale=float(scale),
+            out=out_tile,
+        )
+        cached = (src_den, out_tile, bound)
+        plan.bound_cache[bkey] = cached
+    src_den, out_tile, bound = cached
+    _pack_src_tiles_into(plan, src_den, entries)
+    out_tile.fill(0.0)
+    bound()
+    flat = out_tile.reshape(nd, 6, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+    pot += flat[:, 0, :]
+    if grad is not None:
+        grad += flat[:, 1:3, :]
+    if hess is not None:
+        hess += flat[:, 3:6, :]
+
+
+def _run_list1_3d_helm_loopty(
+    tree: AdaptiveTree,
+    qr: np.ndarray | None,
+    qi: np.ndarray | None,
+    dr: np.ndarray | None,
+    di: np.ndarray | None,
+    *,
+    kr: float,
+    ki: float,
+    scale: float,
+    pg: int,
+    pot_r: np.ndarray,
+    pot_i: np.ndarray,
+    grad_r: np.ndarray | None,
+    grad_i: np.ndarray | None,
+    hess_r: np.ndarray | None,
+    hess_i: np.ndarray | None,
+) -> None:
+    """Execute 3D Helmholtz List-1 P2P on our pre-bound ragged ``W = 4`` Loopty kernel."""
+    del pg
+    plan = _get_list1_tile_plan(tree)
+    if not plan.has_pairs:
+        return
+    assert plan.tz is not None and plan.sz is not None
+    nd = int(pot_r.shape[0])
+    has_dip = dr is not None
+    er_list: list[tuple[int, np.ndarray]] = []
+    ei_list: list[tuple[int, np.ndarray]] = []
+    if qr is not None and qi is not None:
+        er_list.append((0, qr))
+        ei_list.append((0, qi))
+    if dr is not None and di is not None:
+        for ax in range(3):
+            er_list.append((1 + ax, dr[:, ax, :]))
+            ei_list.append((1 + ax, di[:, ax, :]))
+    bkey = (
+        "list1_3d_helm",
+        nd,
+        has_dip,
+        float(kr),
+        float(ki),
+        float(scale),
+    )
+    cached = plan.bound_cache.get(bkey)
+    if cached is None:
+        den_r = np.zeros((nd, 4, plan.n_st, _P2P_W), dtype=np.float64)
+        den_i = np.zeros((nd, 4, plan.n_st, _P2P_W), dtype=np.float64)
+        out_r = np.zeros((nd, 10, plan.n_tt, _P2P_W), dtype=np.float64)
+        out_i = np.zeros((nd, 10, plan.n_tt, _P2P_W), dtype=np.float64)
+        kern = _get_classical_native_kernel(
+            "list1_3d_helm",
+            has_chg=True,
+            has_dip=has_dip,
+            pg=3,
+            is_real_k=(float(ki) == 0.0),
+            parallel=plan.n_tt >= 32,
+        )
+        bound = kern.bind(
+            tx=plan.tx,
+            ty=plan.ty,
+            tz=plan.tz,
+            sx=plan.sx,
+            sy=plan.sy,
+            sz=plan.sz,
+            den_r=den_r,
+            den_i=den_i,
+            nbr_tile=plan.nbr_tiles_rows,
+            kr=float(kr),
+            ki=float(ki),
+            scale=float(scale),
+            out_r=out_r,
+            out_i=out_i,
+        )
+        cached = (den_r, den_i, out_r, out_i, bound)
+        plan.bound_cache[bkey] = cached
+    den_r, den_i, out_r, out_i, bound = cached
+    _pack_src_tiles_into(plan, den_r, er_list)
+    _pack_src_tiles_into(plan, den_i, ei_list)
+    out_r.fill(0.0)
+    out_i.fill(0.0)
+    bound()
+    fr = out_r.reshape(nd, 10, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+    fi = out_i.reshape(nd, 10, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+    pot_r += fr[:, 0, :]
+    pot_i += fi[:, 0, :]
+    if grad_r is not None and grad_i is not None:
+        grad_r += fr[:, 1:4, :]
+        grad_i += fi[:, 1:4, :]
+    if hess_r is not None and hess_i is not None:
+        hess_r += fr[:, 4:10, :]
+        hess_i += fi[:, 4:10, :]
+
+
+def _run_adaptive_fmm3d_p2m_compat(
+    order: int,
+    nd: int,
+    has_chg: int,
+    has_dip: int,
+    kappa: float,
+    root_extent: float,
+    tree: AdaptiveTree,
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sz: np.ndarray,
+    q_soa: np.ndarray | None,
+    d_soa: np.ndarray | None,
+    a_nm: np.ndarray,
+    b_nm: np.ndarray,
+    sec_c: np.ndarray,
+    sub_c: np.ndarray,
+    ox: np.ndarray,
+    cx_d: np.ndarray,
+    vx: np.ndarray,
+    oy: np.ndarray,
+    cy_d: np.ndarray,
+    vy: np.ndarray,
+    oz: np.ndarray,
+    cz_d: np.ndarray,
+    vz: np.ndarray,
+    mp: np.ndarray,
+) -> None:
+    """Delegate 3D real P2M to ``adaptive_native_fmm._run_adaptive_fmm3d_p2m``."""
+    from volumential.fmm.adaptive_native_fmm import _run_adaptive_fmm3d_p2m
+
+    _run_adaptive_fmm3d_p2m(
+        order, nd, has_chg, has_dip, kappa, root_extent, tree,
+        sx, sy, sz, q_soa, d_soa,
+        a_nm, b_nm, sec_c, sub_c,
+        ox, cx_d, vx, oy, cy_d, vy, oz, cz_d, vz, mp,
+    )
+
+
+def _run_adaptive_fmm3d_m2m_compat(
+    order: int,
+    nd: int,
+    is_laplace: int,
+    b0: int,
+    b1: int,
+    tree: AdaptiveTree,
+    pars: np.ndarray,
+    t_m2m: np.ndarray,
+    mp: np.ndarray,
+) -> None:
+    """Delegate 3D real M2M level to ``adaptive_native_fmm._run_adaptive_fmm3d_m2m_level``."""
+    from volumential.fmm.adaptive_native_fmm import _run_adaptive_fmm3d_m2m_level
+
+    _run_adaptive_fmm3d_m2m_level(
+        order, nd, is_laplace, b0, b1, tree, pars, t_m2m, mp
+    )
+
+
+def _run_adaptive_fmm3d_l2l_compat(
+    order: int,
+    nd: int,
+    is_laplace: int,
+    b0: int,
+    b1: int,
+    tree: AdaptiveTree,
+    pars: np.ndarray,
+    t_m2m: np.ndarray,
+    loc: np.ndarray,
+) -> None:
+    """Delegate 3D real L2L level to ``adaptive_native_fmm._run_adaptive_fmm3d_l2l_level``."""
+    from volumential.fmm.adaptive_native_fmm import _run_adaptive_fmm3d_l2l_level
+
+    _run_adaptive_fmm3d_l2l_level(
+        order, nd, is_laplace, b0, b1, tree, pars, t_m2m, loc
+    )
+
+
+def _run_adaptive_fmm3d_m2l_compat(
+    ax: int,
+    order: int,
+    nd: int,
+    inv_h: float,
+    ops: Any,
+    act_s: np.ndarray,
+    act_t: np.ndarray,
+    ps: np.ndarray,
+    psi: np.ndarray,
+    pci: np.ndarray,
+    ns_a: np.ndarray,
+    nsi: np.ndarray,
+    nci: np.ndarray,
+    mp: np.ndarray,
+    loc: np.ndarray,
+) -> int:
+    """Delegate 3D real M2L axis pair to ``adaptive_native_fmm._run_adaptive_fmm3d_m2l_axis_pair``."""
+    from volumential.fmm.adaptive_native_fmm import (
+        _run_adaptive_fmm3d_m2l_axis_pair,
+    )
+
+    return int(
+        _run_adaptive_fmm3d_m2l_axis_pair(
+            ax, order, nd, inv_h, ops,
+            act_s, act_t, ps, psi, pci, ns_a, nsi, nci, mp, loc,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -8996,6 +3857,382 @@ class AdaptiveClassicalFMM:
             self._cone_plans_3d = _build_3d_cone_plans(self.tree)
         else:
             self._cone_plans_3d = None
+        self._fmm3d_far_ws_cache: dict[Any, dict[str, Any]] = {}
+
+    def _get_fmm3d_far_workspace(self, order: int, nd: int) -> dict[str, Any]:
+        """Build or return cached batched multi-``nd`` 3D real FMM far-field workspace."""
+        key = (int(order), int(nd))
+        cached = self._fmm3d_far_ws_cache.get(key)
+        if cached is not None:
+            return cached
+
+        from loopty import Rows
+
+        from volumential.fmm.adaptive_native_fmm import _get_adaptive_kernels_mod
+
+        af_k = _get_adaptive_kernels_mod()
+        tree = self.tree
+        n_sh = (order + 1) ** 2
+        is_yuk = 1 if self.kappa > 0.0 else 0
+        pars_i32 = np.ascontiguousarray(_schmidt_mode_parities(order), dtype=np.int32)
+        wh8, xor8 = af_k.wh8_and_xor8_tables()
+
+        mp_d = np.zeros((tree.n_boxes, n_sh), dtype=np.float64)
+        mp_src = np.zeros((tree.n_boxes, n_sh), dtype=np.float64)
+        loc_d = np.zeros((tree.n_boxes, n_sh), dtype=np.float64)
+
+        # 1. M2M levels (pre-bound per-d; skipped automatically when empty)
+        m2m_levels: list[Any] = []
+        for lv in range(tree.max_depth - 1, 1, -1):
+            b0 = int(tree.level_box_starts[lv])
+            b1 = int(tree.level_box_starts[lv + 1])
+            if b1 <= b0:
+                continue
+            cands = np.arange(b0, b1, dtype=np.int32)
+            par_boxes = np.ascontiguousarray(
+                cands[
+                    (tree.is_leaf[cands] == 0)
+                    & (tree.src_end[cands] > tree.src_start[cands])
+                ],
+                dtype=np.int32,
+            )
+            if par_boxes.size == 0:
+                continue
+            ch = tree.children[par_boxes]
+            valid = ch >= 0
+            ch_safe = np.where(valid, ch, 0).astype(np.int32, copy=False)
+            has_src = valid & (tree.src_end[ch_safe] > tree.src_start[ch_safe])
+            if not np.any(has_src):
+                continue
+            h_c = tree.root_extent / float(1 << (lv + 1))
+            g_c = 0.0 if is_yuk == 0 else float(f"{self.kappa * h_c:.12g}")
+            t_mat = np.ascontiguousarray(
+                _build_octant_m2m_matrix_cached(order, g_c), dtype=np.float64
+            )
+            kn_m2m = af_k.native_c_adaptive_fmm_kernel(
+                "fmm3d_m2m_level", "<f8", parallel=par_boxes.size >= 32
+            )
+            m2m_levels.append(
+                kn_m2m.bind(
+                    par_boxes,
+                    np.ascontiguousarray(ch_safe, dtype=np.int32),
+                    np.ascontiguousarray(has_src.astype(np.float64)),
+                    wh8,
+                    xor8,
+                    pars_i32,
+                    t_mat,
+                    mp_src,
+                    mp_d,
+                )
+            )
+
+        # 2. List-2 M2L steps (W=4 SIMD-batched, L1-hot, branchless Loopty!)
+        m2l_steps: list[dict[str, Any]] = []
+        assert self._cone_plans_3d is not None
+        for cone_plan in self._cone_plans_3d:
+            h_lv = tree.root_extent / float(1 << cone_plan.level)
+            inv_h_f = 1.0 / h_lv
+            g_k = 0.0 if is_yuk == 0 else float(f"{self.kappa * h_lv:.12g}")
+            ops = _build_m2l_3d_ops_cached(order, g_k, self.tol)
+            n_ch_re = int(ops.n_ch_re)
+            n_ch_im = int(ops.n_ch) - n_ch_re
+            rad_ev_re = np.ascontiguousarray(
+                ops.rad_even_val[:n_ch_re].transpose(1, 0, 2), dtype=np.float64
+            )
+            rad_ec_re = np.ascontiguousarray(ops.rad_even_col[:n_ch_re], dtype=np.int32)
+            rad_ov_re = np.ascontiguousarray(
+                ops.rad_odd_val[:n_ch_re].transpose(1, 0, 2), dtype=np.float64
+            )
+            rad_oc_re = np.ascontiguousarray(ops.rad_odd_col[:n_ch_re], dtype=np.int32)
+            rad_ev_im = np.ascontiguousarray(
+                ops.rad_even_val[n_ch_re:].transpose(1, 0, 2), dtype=np.float64
+            )
+            rad_ec_im = np.ascontiguousarray(ops.rad_even_col[n_ch_re:], dtype=np.int32)
+            rad_ov_im = np.ascontiguousarray(
+                ops.rad_odd_val[n_ch_re:].transpose(1, 0, 2), dtype=np.float64
+            )
+            rad_oc_im = np.ascontiguousarray(ops.rad_odd_col[n_ch_re:], dtype=np.int32)
+            is_im_sh = ops.ch_is_imag[ops.sh_to_ch] >= 0.5
+            is_odd_sh = ops.sh_z_par <= 0.0
+            sh_slot = np.ascontiguousarray(
+                is_im_sh.astype(np.int32) * 2 + is_odd_sh.astype(np.int32),
+                dtype=np.int32,
+            )
+            sh_c = np.ascontiguousarray(
+                np.where(is_im_sh, ops.sh_to_ch - n_ch_re, ops.sh_to_ch),
+                dtype=np.int32,
+            )
+            # Pack block-diagonal Wigner matrices as exact ragged Rows (zero padding!)
+            w_offs = np.empty(n_sh + 1, dtype=np.int64)
+            w_offs[0] = 0
+            w_cols_list: list[np.ndarray] = []
+            for r_i in range(n_sh):
+                s0_i = int(ops.deg_meta[r_i, 0])
+                w_i = int(ops.deg_meta[r_i, 1])
+                w_offs[r_i + 1] = w_offs[r_i] + w_i
+                w_cols_list.append(np.arange(s0_i, s0_i + w_i, dtype=np.int32))
+            w_col_rows = Rows(
+                np.ascontiguousarray(np.concatenate(w_cols_list), dtype=np.int32),
+                offsets=w_offs,
+            )
+
+            def _pack_w_rows(
+                w_dense: np.ndarray,
+                deg_meta: np.ndarray = ops.deg_meta,
+                offs: np.ndarray = w_offs,
+            ) -> Any:
+                vals = [
+                    w_dense[r_i, : int(deg_meta[r_i, 1])]
+                    for r_i in range(n_sh)
+                ]
+                return Rows(
+                    np.ascontiguousarray(np.concatenate(vals), dtype=np.float64),
+                    offsets=offs,
+                )
+
+            w_rows_fwd = (None, _pack_w_rows(ops.w_z2y), _pack_w_rows(ops.w_z2x))
+            w_rows_bwd = (None, _pack_w_rows(ops.w_y2z), _pack_w_rows(ops.w_x2z))
+
+            for ax in range(3):
+                entry = cone_plan.axes[ax]
+                if entry is None:
+                    continue
+                act_s, act_t, ps, psi, pci, ns_a, nsi, nci = entry
+                n_act_s = int(act_s.size)
+                n_act_t = int(act_t.size)
+                if n_act_s == 0 or n_act_t == 0:
+                    continue
+                n_act_s_pad = ((n_act_s + 3) // 4) * 4
+                n_bt_s_per_d = n_act_s_pad // 4
+                n_bt_s = nd * n_bt_s_per_d
+                par_s = n_bt_s >= 8
+                kn_wrot_s = _get_classical_native_kernel(
+                    "fmm3d_real_wrot_nd", parallel=par_s
+                )
+                kn_m2e = _get_classical_native_kernel(
+                    "fmm3d_real_m2e_nd", parallel=par_s
+                )
+                n_exp = int(ops.mode_counts[ax])
+                w_fwd_r = w_rows_fwd[ax]
+                w_bwd_r = w_rows_bwd[ax]
+                ring_modes_rows = Rows(
+                    np.arange(n_exp, dtype=np.int32),
+                    offsets=np.ascontiguousarray(
+                        ops.ring_starts[ax], dtype=np.int64
+                    ),
+                )
+                n_ch_pad = max(n_ch_re, n_ch_im)
+                az_e2l_re_pad = np.zeros((n_exp, n_ch_pad), dtype=np.float64)
+                az_e2l_re_pad[:, :n_ch_re] = ops.az_e2l[ax][:, :n_ch_re]
+                az_e2l_im_pad = np.zeros((n_exp, n_ch_pad), dtype=np.float64)
+                az_e2l_im_pad[:, :n_ch_im] = ops.az_e2l[ax][:, n_ch_re:]
+
+                m_pad = (
+                    np.zeros((n_act_s_pad, nd, n_sh), dtype=np.float64)
+                    if n_act_s_pad != n_act_s
+                    else None
+                )
+                m_sub = np.empty((n_bt_s, n_sh, 4), dtype=np.float64)
+                m_rot = (
+                    np.empty((n_bt_s, n_sh, 4), dtype=np.float64)
+                    if ax != 0
+                    else None
+                )
+                b_wrot_fwd = (
+                    kn_wrot_s.bind(w_fwd_r, w_col_rows, m_sub, m_rot)
+                    if ax != 0
+                    else None
+                )
+                m_use = m_rot if m_rot is not None else m_sub
+                ep_re = np.empty((nd, n_act_s_pad, n_exp), dtype=np.float64)
+                ep_im = np.empty((nd, n_act_s_pad, n_exp), dtype=np.float64)
+                en_re = np.empty((nd, n_act_s_pad, n_exp), dtype=np.float64)
+                en_im = np.empty((nd, n_act_s_pad, n_exp), dtype=np.float64)
+                b_m2e = kn_m2e.bind(
+                    m_use,
+                    rad_ev_re,
+                    rad_ec_re,
+                    rad_ov_re,
+                    rad_oc_re,
+                    rad_ev_im,
+                    rad_ec_im,
+                    rad_ov_im,
+                    rad_oc_im,
+                    ring_modes_rows,
+                    ops.az_m2e_re[ax],
+                    ops.az_m2e_im[ax],
+                    ep_re.reshape(n_bt_s, 4, n_exp),
+                    ep_im.reshape(n_bt_s, 4, n_exp),
+                    en_re.reshape(n_bt_s, 4, n_exp),
+                    en_im.reshape(n_bt_s, 4, n_exp),
+                )
+                sh_pos_re = ops.shift_re[2 * ax]
+                sh_pos_im = ops.shift_im[2 * ax]
+                sh_neg_re = ops.shift_re[2 * ax + 1]
+                sh_neg_im = ops.shift_im[2 * ax + 1]
+                chunks: list[dict[str, Any]] = []
+                chunk_t = min(n_act_t, 256)
+                for t0 in range(0, n_act_t, chunk_t):
+                    t1 = min(t0 + chunk_t, n_act_t)
+                    nt_c = t1 - t0
+                    nt_c_pad = ((nt_c + 3) // 4) * 4
+                    n_bt_t_per_d = nt_c_pad // 4
+                    n_bt_t = nd * n_bt_t_per_d
+                    par_t_e2e = (nt_c_pad * nd) >= 32
+                    par_t_w4 = n_bt_t >= 8
+                    kn_e2e = _get_classical_native_kernel(
+                        "fmm3d_real_e2e_nd", parallel=par_t_e2e
+                    )
+                    kn_e2l = _get_classical_native_kernel(
+                        "fmm3d_real_e2l_nd", parallel=par_t_w4
+                    )
+                    kn_wrot_t = _get_classical_native_kernel(
+                        "fmm3d_real_wrot_nd", parallel=par_t_w4
+                    )
+                    ps0, ps1 = int(ps[t0]), int(ps[t1])
+                    ns0, ns1 = int(ns_a[t0]), int(ns_a[t1])
+                    ps_loc_raw = np.ascontiguousarray(
+                        ps[t0 : t1 + 1] - ps0, dtype=np.int64
+                    )
+                    ns_loc_raw = np.ascontiguousarray(
+                        ns_a[t0 : t1 + 1] - ns0, dtype=np.int64
+                    )
+                    if nt_c_pad != nt_c:
+                        pad_n = nt_c_pad - nt_c
+                        ps_loc = np.concatenate(
+                            [ps_loc_raw, np.full(pad_n, ps_loc_raw[-1], dtype=np.int64)]
+                        )
+                        ns_loc = np.concatenate(
+                            [ns_loc_raw, np.full(pad_n, ns_loc_raw[-1], dtype=np.int64)]
+                        )
+                    else:
+                        ps_loc = ps_loc_raw
+                        ns_loc = ns_loc_raw
+                    psi_loc = np.ascontiguousarray(psi[ps0:ps1], dtype=np.int32)
+                    pci_loc = np.ascontiguousarray(pci[ps0:ps1], dtype=np.int32)
+                    nsi_loc = np.ascontiguousarray(nsi[ns0:ns1], dtype=np.int32)
+                    nci_loc = np.ascontiguousarray(nci[ns0:ns1], dtype=np.int32)
+                    vp_r = np.empty((nd, nt_c_pad, n_exp), dtype=np.float64)
+                    vp_i = np.empty((nd, nt_c_pad, n_exp), dtype=np.float64)
+                    vn_r = np.empty((nd, nt_c_pad, n_exp), dtype=np.float64)
+                    vn_i = np.empty((nd, nt_c_pad, n_exp), dtype=np.float64)
+                    l_rot = np.empty((n_bt_t, n_sh, 4), dtype=np.float64)
+                    l_out = (
+                        np.empty((n_bt_t, n_sh, 4), dtype=np.float64)
+                        if ax != 0
+                        else None
+                    )
+                    b_e2e = kn_e2e.bind(
+                        ep_re,
+                        ep_im,
+                        en_re,
+                        en_im,
+                        sh_pos_re,
+                        sh_pos_im,
+                        sh_neg_re,
+                        sh_neg_im,
+                        Rows(psi_loc, offsets=ps_loc),
+                        Rows(pci_loc, offsets=ps_loc),
+                        Rows(nsi_loc, offsets=ns_loc),
+                        Rows(nci_loc, offsets=ns_loc),
+                        vp_r,
+                        vp_i,
+                        vn_r,
+                        vn_i,
+                    )
+                    b_e2l = kn_e2l.bind(
+                        vp_r.reshape(n_bt_t, 4, n_exp),
+                        vp_i.reshape(n_bt_t, 4, n_exp),
+                        vn_r.reshape(n_bt_t, 4, n_exp),
+                        vn_i.reshape(n_bt_t, 4, n_exp),
+                        ring_modes_rows,
+                        az_e2l_re_pad,
+                        az_e2l_im_pad,
+                        ops.rad_e2l_val,
+                        sh_slot,
+                        sh_c,
+                        l_rot,
+                    )
+                    b_wrot_bwd = (
+                        kn_wrot_t.bind(w_bwd_r, w_col_rows, l_rot, l_out)
+                        if ax != 0
+                        else None
+                    )
+                    chunks.append(
+                        {
+                            "b_e2e": b_e2e,
+                            "b_e2l": b_e2l,
+                            "b_wrot_bwd": b_wrot_bwd,
+                            "out_buf": l_out if l_out is not None else l_rot,
+                            "act_t": act_t[t0:t1],
+                            "nt_c": nt_c,
+                            "nt_c_pad": nt_c_pad,
+                            "n_bt_t_per_d": n_bt_t_per_d,
+                        }
+                    )
+                m2l_steps.append(
+                    {
+                        "act_s": act_s,
+                        "n_act_s": n_act_s,
+                        "n_bt_s_per_d": n_bt_s_per_d,
+                        "n_bt_s": n_bt_s,
+                        "inv_h": inv_h_f,
+                        "m_pad": m_pad,
+                        "m_sub": m_sub,
+                        "b_wrot_fwd": b_wrot_fwd,
+                        "b_m2e": b_m2e,
+                        "chunks": chunks,
+                    }
+                )
+
+        # 3. L2L levels (pre-bound per-d; skipped automatically when empty)
+        l2l_levels: list[tuple[np.ndarray, np.ndarray, np.ndarray, Any]] = []
+        for lv in range(2, tree.max_depth):
+            b0 = int(tree.level_box_starts[lv])
+            b1 = int(tree.level_box_starts[lv + 1])
+            if b1 <= b0:
+                continue
+            cands = np.arange(b0, b1, dtype=np.int32)
+            par_boxes = np.ascontiguousarray(
+                cands[
+                    (tree.is_leaf[cands] == 0)
+                    & (tree.tgt_end[cands] > tree.tgt_start[cands])
+                ],
+                dtype=np.int32,
+            )
+            if par_boxes.size == 0:
+                continue
+            ch = tree.children[par_boxes]
+            valid = ch >= 0
+            ch_safe = np.where(valid, ch, 0).astype(np.int32, copy=False)
+            has_tgt = valid & (tree.tgt_end[ch_safe] > tree.tgt_start[ch_safe])
+            if not np.any(has_tgt):
+                continue
+            h_c = tree.root_extent / float(1 << (lv + 1))
+            g_c = 0.0 if is_yuk == 0 else float(f"{self.kappa * h_c:.12g}")
+            t_mat = np.ascontiguousarray(
+                _build_octant_m2m_matrix_cached(order, g_c), dtype=np.float64
+            )
+            ch_out = np.empty((par_boxes.size, 8, n_sh), dtype=np.float64)
+            valid_c = ch_safe[has_tgt]
+            kn_l2l = af_k.native_c_adaptive_fmm_kernel(
+                "fmm3d_l2l_level", "<f8", parallel=par_boxes.size >= 32
+            )
+            b_l2l = kn_l2l.bind(
+                par_boxes, wh8, xor8, pars_i32, t_mat, loc_d, ch_out
+            )
+            l2l_levels.append((valid_c, has_tgt, ch_out, b_l2l))
+
+        ws = {
+            "mp_d": mp_d,
+            "mp_src": mp_src,
+            "loc_d": loc_d,
+            "m2m_levels": m2m_levels,
+            "m2l_steps": m2l_steps,
+            "l2l_levels": l2l_levels,
+        }
+        self._fmm3d_far_ws_cache[key] = ws
+        return ws
 
     def evaluate(
         self,
@@ -9268,8 +4505,8 @@ class AdaptiveClassicalFMM:
         list4_p2p_threshold: int | None,
         skip_list1: bool,
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, tuple[float, ...]]:
-        """Execute all stages in compiled C99+OpenMP."""
-        clib = _get_classical_clib()
+        """Execute all stages via verified Loopty AOT / Native-C kernels."""
+        aot_lib = _get_classical_aot_lib()
         tree = self.tree
         has_chg = 1 if q_soa is not None else 0
         has_dip = 1 if d_soa is not None else 0
@@ -9336,96 +4573,45 @@ class AdaptiveClassicalFMM:
                 near_s = 0.0
                 if not skip_list1:
                     tn0 = time.perf_counter()
-                    clib.classical_list1_p2p_2d_helm(
-                        nd,
-                        has_chg,
-                        has_dip,
-                        pg,
-                        float(self.helmholtz_k.real),
-                        float(self.helmholtz_k.imag),
-                        float(self.scale.real),
-                        float(self.scale.imag),
-                        tree.n_leaves,
-                        tree.n_src,
-                        tree.n_tgt,
-                        _i32p(tree.leaf_boxes),
-                        _i32p(tree.src_start),
-                        _i32p(tree.src_end),
-                        _i32p(tree.tgt_start),
-                        _i32p(tree.tgt_end),
-                        _i32p(tree.list1_offsets),
-                        _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                        _dp(sx),
-                        _dp(sy),
-                        _dp(tx),
-                        _dp(ty),
-                        _dp(qr),
-                        _dp(qi),
-                        _dp(dr),
-                        _dp(di),
-                        _dp(pot_r),
-                        _dp(pot_i),
-                        _dp(grad_r),
-                        _dp(grad_i),
-                        _dp(hess_r),
-                        _dp(hess_i),
+                    aot_lib.classical_ext_list1_2d_helm(
+                        nd, has_chg, has_dip, pg,
+                        float(self.helmholtz_k.real), float(self.helmholtz_k.imag),
+                        float(self.scale.real), float(self.scale.imag),
+                        tree.n_leaves, tree.n_src, tree.n_tgt,
+                        _i32(tree.leaf_boxes), _i32(tree.src_start), _i32(tree.src_end),
+                        _i32(tree.tgt_start), _i32(tree.tgt_end),
+                        _i32(tree.list1_offsets), _i32(tree.list1_boxes),
+                        _f64(sx), _f64(sy), _f64(tx), _f64(ty),
+                        _f64(qr), _f64(qi), _f64(dr), _f64(di),
+                        _f64(pot_r), _f64(pot_i),
+                        _f64(grad_r), _f64(grad_i),
+                        _f64(hess_r), _f64(hess_i),
                     )
                     near_s = time.perf_counter() - tn0
 
-                rc = clib.classical_bessel2d_far_eval(
-                    1,
-                    order,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    float(self.helmholtz_k.real),
-                    float(self.helmholtz_k.imag),
-                    float(self.scale.real),
-                    float(self.scale.imag),
-                    tree.root_extent,
-                    tree.n_boxes,
-                    tree.n_leaves,
-                    tree.max_depth,
-                    tree.n_src,
-                    tree.n_tgt,
-                    l3_th,
-                    l4_th,
-                    _i32p(tree.level),
-                    _i32p(tree.children),
-                    _u8p(tree.is_leaf),
-                    _i32p(tree.coords_int),
-                    _dp(tree.centers),
-                    _i32p(tree.level_box_starts),
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list2_offsets),
-                    _i32p(tree.list2_boxes) if tree.list2_boxes.size else None,
-                    _i32p(tree.list3_offsets),
-                    _i32p(tree.list3_boxes) if tree.list3_boxes.size else None,
-                    _i32p(tree.list4_offsets),
-                    _i32p(tree.list4_boxes) if tree.list4_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(qr),
-                    _dp(qi),
-                    _dp(dr),
-                    _dp(di),
-                    _dp(pot_r),
-                    _dp(pot_i),
-                    _dp(grad_r),
-                    _dp(grad_i),
-                    _dp(hess_r),
-                    _dp(hess_i),
-                    _dp(t_arr),
+                rc = aot_lib.classical_ext_bessel2d_far_eval(
+                    1, order, nd, has_chg, has_dip, pg,
+                    float(self.helmholtz_k.real), float(self.helmholtz_k.imag),
+                    float(self.scale.real), float(self.scale.imag),
+                    tree.root_extent, tree.n_boxes, tree.n_leaves,
+                    tree.max_depth, tree.n_src, tree.n_tgt, l3_th, l4_th,
+                    _i32(tree.level), _i32(tree.children), _i32(tree.is_leaf),
+                    _i32(tree.coords_int), _f64(tree.centers),
+                    _i32(tree.level_box_starts), _i32(tree.leaf_boxes),
+                    _i32(tree.src_start), _i32(tree.src_end),
+                    _i32(tree.tgt_start), _i32(tree.tgt_end),
+                    _i32(tree.list2_offsets), _i32(tree.list2_boxes),
+                    _i32(tree.list3_offsets), _i32(tree.list3_boxes),
+                    _i32(tree.list4_offsets), _i32(tree.list4_boxes),
+                    _f64(sx), _f64(sy), _f64(tx), _f64(ty),
+                    _f64(qr), _f64(qi), _f64(dr), _f64(di),
+                    _f64(pot_r), _f64(pot_i),
+                    _f64(grad_r), _f64(grad_i),
+                    _f64(hess_r), _f64(hess_i),
+                    t_arr,
                 )
                 if rc != 0:
-                    raise MemoryError("2D Helmholtz C far-field allocation failed")
+                    raise MemoryError("2D Helmholtz AOT far-field allocation failed")
                 pot_out = pot_r + 1j * pot_i
                 grad_out = None if pg == 1 else (grad_r + 1j * grad_i)  # type: ignore[operator]
                 hess_out = None if pg < 3 else (hess_r + 1j * hess_i)  # type: ignore[operator]
@@ -9444,139 +4630,56 @@ class AdaptiveClassicalFMM:
             hess = (
                 np.zeros((nd, 3, tree.n_tgt), dtype=np.float64) if pg == 3 else None
             )
-            kid = 0 if self.kernel == "laplace" else 1
             sc = float(self.scale.real)
             near_s = 0.0
+            if self.kernel == "laplace":
+                if not skip_list1:
+                    tn0 = time.perf_counter()
+                    _run_list1_2d_lap_loopty(
+                        tree, q_soa, d_soa,
+                        scale=sc, pg=pg, pot=pot, grad=grad, hess=hess,
+                    )
+                    near_s = time.perf_counter() - tn0
+                far_t = _eval_lap2d_far_loopty(
+                    tree, q_soa, d_soa,
+                    order=order, scale=sc, pg=pg, pot=pot, grad=grad, hess=hess,
+                )
+                return pot, grad, hess, (*far_t, near_s)
+
+            # 2D Yukawa (special-function K0/K1 + scaled I/K Miller recurrence via AOT)
             if not skip_list1:
                 tn0 = time.perf_counter()
-                clib.classical_list1_p2p_2d_real(
-                    kid,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    self.kappa,
-                    sc,
-                    tree.n_leaves,
-                    tree.n_src,
-                    tree.n_tgt,
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list1_offsets),
-                    _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(q_soa),
-                    _dp(d_soa),
-                    _dp(pot),
-                    _dp(grad),
-                    _dp(hess),
+                aot_lib.classical_ext_list1_2d_yukawa(
+                    1, nd, has_chg, has_dip, pg, self.kappa, sc,
+                    tree.n_leaves, tree.n_src, tree.n_tgt,
+                    _i32(tree.leaf_boxes), _i32(tree.src_start), _i32(tree.src_end),
+                    _i32(tree.tgt_start), _i32(tree.tgt_end),
+                    _i32(tree.list1_offsets), _i32(tree.list1_boxes),
+                    _f64(sx), _f64(sy), _f64(tx), _f64(ty),
+                    _f64(q_soa), _f64(d_soa),
+                    _f64(pot), _f64(grad), _f64(hess),
                 )
                 near_s = time.perf_counter() - tn0
-
-            if kid == 0:
-                rc = clib.classical_lap2d_far_eval(
-                    order,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    sc,
-                    tree.root_extent,
-                    tree.n_boxes,
-                    tree.n_leaves,
-                    tree.max_depth,
-                    tree.n_src,
-                    tree.n_tgt,
-                    l3_th,
-                    l4_th,
-                    _i32p(tree.level),
-                    _i32p(tree.children),
-                    _u8p(tree.is_leaf),
-                    _dp(tree.centers),
-                    _i32p(tree.level_box_starts),
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list2_offsets),
-                    _i32p(tree.list2_boxes) if tree.list2_boxes.size else None,
-                    _i32p(tree.list3_offsets),
-                    _i32p(tree.list3_boxes) if tree.list3_boxes.size else None,
-                    _i32p(tree.list4_offsets),
-                    _i32p(tree.list4_boxes) if tree.list4_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(q_soa),
-                    _dp(d_soa),
-                    _dp(pot),
-                    _dp(grad),
-                    _dp(hess),
-                    _dp(t_arr),
-                )
-            else:
-                rc = clib.classical_bessel2d_far_eval(
-                    0,
-                    order,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    self.kappa,
-                    0.0,
-                    sc,
-                    0.0,
-                    tree.root_extent,
-                    tree.n_boxes,
-                    tree.n_leaves,
-                    tree.max_depth,
-                    tree.n_src,
-                    tree.n_tgt,
-                    l3_th,
-                    l4_th,
-                    _i32p(tree.level),
-                    _i32p(tree.children),
-                    _u8p(tree.is_leaf),
-                    _i32p(tree.coords_int),
-                    _dp(tree.centers),
-                    _i32p(tree.level_box_starts),
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list2_offsets),
-                    _i32p(tree.list2_boxes) if tree.list2_boxes.size else None,
-                    _i32p(tree.list3_offsets),
-                    _i32p(tree.list3_boxes) if tree.list3_boxes.size else None,
-                    _i32p(tree.list4_offsets),
-                    _i32p(tree.list4_boxes) if tree.list4_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(q_soa),
-                    None,
-                    _dp(d_soa),
-                    None,
-                    _dp(pot),
-                    None,
-                    _dp(grad),
-                    None,
-                    _dp(hess),
-                    None,
-                    _dp(t_arr),
-                )
+            rc = aot_lib.classical_ext_bessel2d_far_eval(
+                0, order, nd, has_chg, has_dip, pg,
+                self.kappa, 0.0, sc, 0.0,
+                tree.root_extent, tree.n_boxes, tree.n_leaves,
+                tree.max_depth, tree.n_src, tree.n_tgt, l3_th, l4_th,
+                _i32(tree.level), _i32(tree.children), _i32(tree.is_leaf),
+                _i32(tree.coords_int), _f64(tree.centers),
+                _i32(tree.level_box_starts), _i32(tree.leaf_boxes),
+                _i32(tree.src_start), _i32(tree.src_end),
+                _i32(tree.tgt_start), _i32(tree.tgt_end),
+                _i32(tree.list2_offsets), _i32(tree.list2_boxes),
+                _i32(tree.list3_offsets), _i32(tree.list3_boxes),
+                _i32(tree.list4_offsets), _i32(tree.list4_boxes),
+                _f64(sx), _f64(sy), _f64(tx), _f64(ty),
+                _f64(q_soa), _EMPTY_F64, _f64(d_soa), _EMPTY_F64,
+                _f64(pot), _EMPTY_F64, _f64(grad), _EMPTY_F64,
+                _f64(hess), _EMPTY_F64, t_arr,
+            )
             if rc != 0:
-                raise MemoryError("2D C far-field allocation failed")
+                raise MemoryError("2D Yukawa AOT far-field allocation failed")
             return pot, grad, hess, (*[float(v) for v in t_arr], near_s)
 
         # 3D Kernels
@@ -9596,7 +4699,6 @@ class AdaptiveClassicalFMM:
         sc = float(self.scale.real)
         a_nm, b_nm, sec_c, sub_c = _schmidt_recurrence_tables(order)
         ox, cx_d, vx, oy, cy_d, vy, oz, cz_d, vz = _schmidt_diff_csr(order)
-        pars = _schmidt_mode_parities(order)
         assert self._cone_plans_3d is not None
 
         if self.kernel == "helmholtz":
@@ -9637,42 +4739,56 @@ class AdaptiveClassicalFMM:
             )
 
             near_s = 0.0
+            l1_plan = _get_list1_tile_plan(tree)
+            if l1_plan.is_all_to_all:
+                if not skip_list1:
+                    tn0 = time.perf_counter()
+                    (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tree.tgt_soa, 3)
+                    den_r = np.zeros((nd, 4, tree.n_src), dtype=np.float64)
+                    den_i = np.zeros((nd, 4, tree.n_src), dtype=np.float64)
+                    if qr is not None and qi is not None:
+                        den_r[:, 0, :] = qr
+                        den_i[:, 0, :] = qi
+                    if dr is not None and di is not None:
+                        den_r[:, 1:4, :] = dr
+                        den_i[:, 1:4, :] = di
+                    out_r = np.zeros((nd, 10, n_tt, _P2P_W), dtype=np.float64)
+                    out_i = np.zeros((nd, 10, n_tt, _P2P_W), dtype=np.float64)
+                    aot_lib.classical_direct_3d_helm_all_pg3_f64(
+                        tx_t, ty_t, tz_t,
+                        np.ascontiguousarray(sx, dtype=np.float64),
+                        np.ascontiguousarray(sy, dtype=np.float64),
+                        np.ascontiguousarray(sz, dtype=np.float64),
+                        den_r, den_i, kr, ki, sc, out_r, out_i,
+                    )
+                    fr = out_r.reshape(nd, 10, n_tt * _P2P_W)[:, :, : tree.n_tgt]
+                    fi = out_i.reshape(nd, 10, n_tt * _P2P_W)[:, :, : tree.n_tgt]
+                    pot_r[:] = fr[:, 0, :]
+                    pot_i[:] = fi[:, 0, :]
+                    if grad_r is not None and grad_i is not None:
+                        grad_r[:] = fr[:, 1:4, :]
+                        grad_i[:] = fi[:, 1:4, :]
+                    if hess_r is not None and hess_i is not None:
+                        hess_r[:] = fr[:, 4:10, :]
+                        hess_i[:] = fi[:, 4:10, :]
+                    near_s = time.perf_counter() - tn0
+                pot_out = pot_r + 1j * pot_i
+                grad_out = None if pg == 1 else (grad_r + 1j * grad_i)  # type: ignore[operator]
+                hess_out = None if pg < 3 else (hess_r + 1j * hess_i)  # type: ignore[operator]
+                return (
+                    pot_out,
+                    grad_out,
+                    hess_out,
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, near_s),
+                )
             if not skip_list1:
                 tn0 = time.perf_counter()
-                clib.classical_list1_p2p_3d_helm(
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    kr,
-                    ki,
-                    sc,
-                    tree.n_leaves,
-                    tree.n_src,
-                    tree.n_tgt,
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list1_offsets),
-                    _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(qr),
-                    _dp(qi),
-                    _dp(dr),
-                    _dp(di),
-                    _dp(pot_r),
-                    _dp(pot_i),
-                    _dp(grad_r),
-                    _dp(grad_i),
-                    _dp(hess_r),
-                    _dp(hess_i),
+                _run_list1_3d_helm_loopty(
+                    tree, qr, qi, dr, di,
+                    kr=kr, ki=ki, scale=sc, pg=pg,
+                    pot_r=pot_r, pot_i=pot_i,
+                    grad_r=grad_r, grad_i=grad_i,
+                    hess_r=hess_r, hess_i=hess_i,
                 )
                 near_s = time.perf_counter() - tn0
 
@@ -9688,47 +4804,24 @@ class AdaptiveClassicalFMM:
             loc_im = np.zeros((tree.n_boxes, nd, n_sh), dtype=np.float64)
 
             tp0 = time.perf_counter()
-            clib.classical_fmm3d_helm_p2m(
-                order,
-                nd,
-                has_chg,
-                has_dip,
-                kr,
-                ki,
-                tree.root_extent,
-                tree.n_leaves,
-                tree.n_src,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.level),
-                _dp(tree.centers),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _dp(sx),
-                _dp(sy),
-                _dp(sz),
-                _dp(qr),
-                _dp(qi),
-                _dp(dr),
-                _dp(di),
-                _dp(a_nm),
-                _dp(b_nm),
-                _dp(sec_c),
-                _dp(sub_c),
-                _i32p(ox),
-                _i32p(cx_d),
-                _dp(vx),
-                _i32p(oy),
-                _i32p(cy_d),
-                _dp(vy),
-                _i32p(oz),
-                _i32p(cz_d),
-                _dp(vz),
-                _dp(mp_re),
-                _dp(mp_im),
+            aot_lib.classical_ext_fmm3d_helm_p2m(
+                order, nd, has_chg, has_dip, kr, ki, tree.root_extent,
+                tree.n_leaves, tree.n_src,
+                _i32(tree.leaf_boxes), _i32(tree.level), _f64(tree.centers),
+                _i32(tree.src_start), _i32(tree.src_end),
+                _f64(sx), _f64(sy), _f64(sz),
+                _f64(qr), _f64(qi), _f64(dr), _f64(di),
+                _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+                _i32(ox), _i32(cx_d), _f64(vx),
+                _i32(oy), _i32(cy_d), _f64(vy),
+                _i32(oz), _i32(cz_d), _f64(vz),
+                mp_re, mp_im,
             )
             p2m_s = time.perf_counter() - tp0
 
+            # 3D Helmholtz M2M via verified Loopty LIR-AOT Walsh-Hadamard kernel
             tm0 = time.perf_counter()
+            sgn_tbl, wh_m2m, wh_l2l, par_mask = _helm3d_wh_tables(order)
             for lv in range(tree.max_depth - 1, 1, -1):
                 b0, b1 = (
                     int(tree.level_box_starts[lv]),
@@ -9736,26 +4829,36 @@ class AdaptiveClassicalFMM:
                 )
                 if b1 <= b0:
                     continue
+                act_p = [
+                    bi
+                    for bi in range(b0, b1)
+                    if not tree.is_leaf[bi] and tree.src_end[bi] > tree.src_start[bi]
+                ]
+                if not act_p:
+                    continue
                 h_c = tree.root_extent / float(1 << (lv + 1))
                 kh_c = self.helmholtz_k * h_c
                 t_re, t_im = _build_octant_m2m_helm3d_cached(
                     order, float(f"{kh_c.real:.12g}"), float(f"{kh_c.imag:.12g}")
                 )
-                clib.classical_fmm3d_helm_m2m_level(
-                    order,
-                    nd,
-                    b0,
-                    b1,
-                    _i32p(tree.children),
-                    _u8p(tree.is_leaf),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(pars),
-                    _dp(t_re),
-                    _dp(t_im),
-                    _dp(mp_re),
-                    _dp(mp_im),
+                n_ap = len(act_p)
+                ch_r = np.zeros((n_ap, 8, nd, n_sh), dtype=np.float64)
+                ch_i = np.zeros((n_ap, 8, nd, n_sh), dtype=np.float64)
+                for idx_p, bi in enumerate(act_p):
+                    for q_o in range(8):
+                        ci = int(tree.children[bi, q_o])
+                        if ci >= 0 and tree.src_end[ci] > tree.src_start[ci]:
+                            ch_r[idx_p, q_o] = mp_re[ci]
+                            ch_i[idx_p, q_o] = mp_im[ci]
+                out_pr = np.zeros((n_ap, nd, n_sh), dtype=np.float64)
+                out_pi = np.zeros((n_ap, nd, n_sh), dtype=np.float64)
+                aot_lib.classical_fmm3d_helm_m2m_f64(
+                    ch_r, ch_i, sgn_tbl, wh_m2m, par_mask,
+                    _f64(t_re), _f64(t_im), out_pr, out_pi,
                 )
+                act_p_arr = np.asarray(act_p, dtype=np.intp)
+                mp_re[act_p_arr] += out_pr
+                mp_im[act_p_arr] += out_pi
             m2m_s = time.perf_counter() - tm0
 
             tml0 = time.perf_counter()
@@ -9784,58 +4887,27 @@ class AdaptiveClassicalFMM:
                         if ax == 0
                         else (ops_h.w_y2z if ax == 1 else ops_h.w_x2z)
                     )
-                    rc = clib.classical_fmm3d_helm_m2l_axis_pair(
-                        ax,
-                        order,
-                        nd,
-                        inv_h,
-                        ops_h.n_ch,
-                        ops_h.n_ch_even,
-                        ops_h.n_ch_odd,
-                        ops_h.n_lam,
-                        ops_h.k_rad_even,
-                        ops_h.k_rad_odd,
-                        ops_h.mode_counts[ax],
-                        int(act_s.size),
-                        int(act_t.size),
-                        _i32p(act_s),
-                        _i32p(act_t),
-                        _i32p(ps),
-                        _i32p(psi) if psi.size else None,
-                        _i32p(pci) if pci.size else None,
-                        _i32p(ns_a),
-                        _i32p(nsi) if nsi.size else None,
-                        _i32p(nci) if nci.size else None,
-                        _dp(w_fwd),
-                        _dp(w_bwd),
-                        _i32p(ops_h.deg_meta),
-                        _dp(ops_h.rad_even_re),
-                        _dp(ops_h.rad_even_im),
-                        _i32p(ops_h.rad_even_col),
-                        _dp(ops_h.rad_odd_re),
-                        _dp(ops_h.rad_odd_im),
-                        _i32p(ops_h.rad_odd_col),
-                        _dp(ops_h.rad_e2l_re),
-                        _dp(ops_h.rad_e2l_im),
-                        _i32p(ops_h.sh_to_ch),
-                        _dp(ops_h.sh_z_par),
-                        _i32p(ops_h.ring_starts[ax]),
-                        _dp(ops_h.az_even[ax]),
-                        _dp(ops_h.az_odd[ax]),
-                        _dp(ops_h.az_w_re[ax]),
-                        _dp(ops_h.az_w_im[ax]),
-                        _dp(ops_h.shift_pos_re[2 * ax]),
-                        _dp(ops_h.shift_pos_im[2 * ax]),
-                        _dp(ops_h.shift_neg_re[2 * ax]),
-                        _dp(ops_h.shift_neg_im[2 * ax]),
-                        _dp(ops_h.shift_pos_re[2 * ax + 1]),
-                        _dp(ops_h.shift_pos_im[2 * ax + 1]),
-                        _dp(ops_h.shift_neg_re[2 * ax + 1]),
-                        _dp(ops_h.shift_neg_im[2 * ax + 1]),
-                        _dp(mp_re),
-                        _dp(mp_im),
-                        _dp(loc_re),
-                        _dp(loc_im),
+                    rc = aot_lib.classical_ext_fmm3d_helm_m2l_axis_pair(
+                        ax, order, nd, inv_h,
+                        ops_h.n_ch, ops_h.n_ch_even, ops_h.n_ch_odd, ops_h.n_lam,
+                        ops_h.k_rad_even, ops_h.k_rad_odd, ops_h.mode_counts[ax],
+                        int(act_s.size), int(act_t.size),
+                        _i32(act_s), _i32(act_t),
+                        _i32(ps), _i32(psi), _i32(pci),
+                        _i32(ns_a), _i32(nsi), _i32(nci),
+                        _f64(w_fwd), _f64(w_bwd), _i32(ops_h.deg_meta),
+                        _f64(ops_h.rad_even_re), _f64(ops_h.rad_even_im), _i32(ops_h.rad_even_col),
+                        _f64(ops_h.rad_odd_re), _f64(ops_h.rad_odd_im), _i32(ops_h.rad_odd_col),
+                        _f64(ops_h.rad_e2l_re), _f64(ops_h.rad_e2l_im),
+                        _i32(ops_h.sh_to_ch), _f64(ops_h.sh_z_par),
+                        _i32(ops_h.ring_starts[ax]),
+                        _f64(ops_h.az_even[ax]), _f64(ops_h.az_odd[ax]),
+                        _f64(ops_h.az_w_re[ax]), _f64(ops_h.az_w_im[ax]),
+                        _f64(ops_h.shift_pos_re[2 * ax]), _f64(ops_h.shift_pos_im[2 * ax]),
+                        _f64(ops_h.shift_neg_re[2 * ax]), _f64(ops_h.shift_neg_im[2 * ax]),
+                        _f64(ops_h.shift_pos_re[2 * ax + 1]), _f64(ops_h.shift_pos_im[2 * ax + 1]),
+                        _f64(ops_h.shift_neg_re[2 * ax + 1]), _f64(ops_h.shift_neg_im[2 * ax + 1]),
+                        mp_re, mp_im, loc_re, loc_im,
                     )
                     if rc != 0:
                         raise MemoryError(
@@ -9845,122 +4917,44 @@ class AdaptiveClassicalFMM:
 
             tl3_0 = time.perf_counter()
             if tree.list3_boxes.size > 0:
-                clib.classical_fmm3d_helm_list3_m2p(
-                    order,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    kr,
-                    ki,
-                    sc,
-                    tree.root_extent,
-                    tree.n_leaves,
-                    tree.n_src,
-                    tree.n_tgt,
-                    l3_th,
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.level),
-                    _dp(tree.centers),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list3_offsets),
-                    _i32p(tree.list3_boxes),
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(qr),
-                    _dp(qi),
-                    _dp(dr),
-                    _dp(di),
-                    _dp(mp_re),
-                    _dp(mp_im),
-                    _dp(a_nm),
-                    _dp(b_nm),
-                    _dp(sec_c),
-                    _dp(sub_c),
-                    _i32p(ox),
-                    _i32p(cx_d),
-                    _dp(vx),
-                    _i32p(oy),
-                    _i32p(cy_d),
-                    _dp(vy),
-                    _i32p(oz),
-                    _i32p(cz_d),
-                    _dp(vz),
-                    _dp(pot_r),
-                    _dp(pot_i),
-                    _dp(grad_r),
-                    _dp(grad_i),
-                    _dp(hess_r),
-                    _dp(hess_i),
+                aot_lib.classical_ext_fmm3d_helm_list3_m2p(
+                    order, nd, has_chg, has_dip, pg, kr, ki, sc, tree.root_extent,
+                    tree.n_leaves, tree.n_src, tree.n_tgt, l3_th,
+                    _i32(tree.leaf_boxes), _i32(tree.level), _f64(tree.centers),
+                    _i32(tree.src_start), _i32(tree.src_end),
+                    _i32(tree.tgt_start), _i32(tree.tgt_end),
+                    _i32(tree.list3_offsets), _i32(tree.list3_boxes),
+                    _f64(sx), _f64(sy), _f64(sz), _f64(tx), _f64(ty), _f64(tz),
+                    _f64(qr), _f64(qi), _f64(dr), _f64(di), mp_re, mp_im,
+                    _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+                    _i32(ox), _i32(cx_d), _f64(vx),
+                    _i32(oy), _i32(cy_d), _f64(vy),
+                    _i32(oz), _i32(cz_d), _f64(vz),
+                    pot_r, pot_i, _f64(grad_r), _f64(grad_i), _f64(hess_r), _f64(hess_i),
                 )
             list3_s = time.perf_counter() - tl3_0
 
             tl4_0 = time.perf_counter()
             if tree.list4_boxes.size > 0:
-                clib.classical_fmm3d_helm_list4_p2l(
-                    order,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    kr,
-                    ki,
-                    sc,
-                    tree.root_extent,
-                    tree.n_boxes,
-                    tree.n_src,
-                    tree.n_tgt,
-                    l4_th,
-                    _i32p(tree.level),
-                    _u8p(tree.is_leaf),
-                    _dp(tree.centers),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list4_offsets),
-                    _i32p(tree.list4_boxes),
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(qr),
-                    _dp(qi),
-                    _dp(dr),
-                    _dp(di),
-                    _dp(a_nm),
-                    _dp(b_nm),
-                    _dp(sec_c),
-                    _dp(sub_c),
-                    _i32p(ox),
-                    _i32p(cx_d),
-                    _dp(vx),
-                    _i32p(oy),
-                    _i32p(cy_d),
-                    _dp(vy),
-                    _i32p(oz),
-                    _i32p(cz_d),
-                    _dp(vz),
-                    _dp(loc_re),
-                    _dp(loc_im),
-                    _dp(pot_r),
-                    _dp(pot_i),
-                    _dp(grad_r),
-                    _dp(grad_i),
-                    _dp(hess_r),
-                    _dp(hess_i),
+                aot_lib.classical_ext_fmm3d_helm_list4_p2l(
+                    order, nd, has_chg, has_dip, pg, kr, ki, sc, tree.root_extent,
+                    tree.n_boxes, tree.n_src, tree.n_tgt, l4_th,
+                    _i32(tree.level), _i32(tree.is_leaf), _f64(tree.centers),
+                    _i32(tree.src_start), _i32(tree.src_end),
+                    _i32(tree.tgt_start), _i32(tree.tgt_end),
+                    _i32(tree.list4_offsets), _i32(tree.list4_boxes),
+                    _f64(sx), _f64(sy), _f64(sz), _f64(tx), _f64(ty), _f64(tz),
+                    _f64(qr), _f64(qi), _f64(dr), _f64(di),
+                    _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+                    _i32(ox), _i32(cx_d), _f64(vx),
+                    _i32(oy), _i32(cy_d), _f64(vy),
+                    _i32(oz), _i32(cz_d), _f64(vz),
+                    loc_re, loc_im,
+                    pot_r, pot_i, _f64(grad_r), _f64(grad_i), _f64(hess_r), _f64(hess_i),
                 )
             list4_s = time.perf_counter() - tl4_0
 
+            # 3D Helmholtz L2L via verified Loopty LIR-AOT Walsh-Hadamard kernel
             tl2l_0 = time.perf_counter()
             for lv in range(2, tree.max_depth):
                 b0, b1 = (
@@ -9969,68 +4963,49 @@ class AdaptiveClassicalFMM:
                 )
                 if b1 <= b0:
                     continue
+                act_p = [
+                    bi
+                    for bi in range(b0, b1)
+                    if not tree.is_leaf[bi] and tree.tgt_end[bi] > tree.tgt_start[bi]
+                ]
+                if not act_p:
+                    continue
                 h_c = tree.root_extent / float(1 << (lv + 1))
                 kh_c = self.helmholtz_k * h_c
                 t_re, t_im = _build_octant_m2m_helm3d_cached(
                     order, float(f"{kh_c.real:.12g}"), float(f"{kh_c.imag:.12g}")
                 )
-                clib.classical_fmm3d_helm_l2l_level(
-                    order,
-                    nd,
-                    b0,
-                    b1,
-                    _i32p(tree.children),
-                    _u8p(tree.is_leaf),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(pars),
-                    _dp(t_re),
-                    _dp(t_im),
-                    _dp(loc_re),
-                    _dp(loc_im),
+                n_ap = len(act_p)
+                act_p_arr = np.asarray(act_p, dtype=np.intp)
+                par_r = np.ascontiguousarray(loc_re[act_p_arr])
+                par_i = np.ascontiguousarray(loc_im[act_p_arr])
+                ch_r = np.zeros((n_ap, 8, nd, n_sh), dtype=np.float64)
+                ch_i = np.zeros((n_ap, 8, nd, n_sh), dtype=np.float64)
+                aot_lib.classical_fmm3d_helm_l2l_f64(
+                    par_r, par_i, sgn_tbl, wh_l2l, par_mask,
+                    _f64(t_re), _f64(t_im), ch_r, ch_i,
                 )
+                for idx_p, bi in enumerate(act_p):
+                    for q_o in range(8):
+                        ci = int(tree.children[bi, q_o])
+                        if ci >= 0 and tree.tgt_end[ci] > tree.tgt_start[ci]:
+                            loc_re[ci] += ch_r[idx_p, q_o]
+                            loc_im[ci] += ch_i[idx_p, q_o]
             l2l_s = time.perf_counter() - tl2l_0
 
             tl2p_0 = time.perf_counter()
-            clib.classical_fmm3d_helm_l2p(
-                order,
-                nd,
-                pg,
-                kr,
-                ki,
-                sc,
-                tree.root_extent,
-                tree.n_leaves,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.level),
-                _dp(tree.centers),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _dp(tx),
-                _dp(ty),
-                _dp(tz),
-                _dp(loc_re),
-                _dp(loc_im),
-                _dp(a_nm),
-                _dp(b_nm),
-                _dp(sec_c),
-                _dp(sub_c),
-                _i32p(ox),
-                _i32p(cx_d),
-                _dp(vx),
-                _i32p(oy),
-                _i32p(cy_d),
-                _dp(vy),
-                _i32p(oz),
-                _i32p(cz_d),
-                _dp(vz),
-                _dp(pot_r),
-                _dp(pot_i),
-                _dp(grad_r),
-                _dp(grad_i),
-                _dp(hess_r),
-                _dp(hess_i),
+            aot_lib.classical_ext_fmm3d_helm_l2p(
+                order, nd, pg, kr, ki, sc, tree.root_extent,
+                tree.n_leaves, tree.n_tgt,
+                _i32(tree.leaf_boxes), _i32(tree.level), _f64(tree.centers),
+                _i32(tree.tgt_start), _i32(tree.tgt_end),
+                _f64(tx), _f64(ty), _f64(tz),
+                loc_re, loc_im,
+                _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+                _i32(ox), _i32(cx_d), _f64(vx),
+                _i32(oy), _i32(cy_d), _f64(vy),
+                _i32(oz), _i32(cz_d), _f64(vz),
+                pot_r, pot_i, _f64(grad_r), _f64(grad_i), _f64(hess_r), _f64(hess_i),
             )
             l2p_s = time.perf_counter() - tl2p_0
             pot_out = pot_r + 1j * pot_i
@@ -10043,8 +5018,7 @@ class AdaptiveClassicalFMM:
                 (p2m_s, m2m_s, m2l_s, list3_s, list4_s, l2l_s, l2p_s, near_s),
             )
 
-        # 3D Laplace & 3D Yukawa (reusing adaptive_native_fmm's compiled P2M/M2M/M2L/L2L!)
-        alib = _get_adaptive_clib()
+        # 3D Laplace & 3D Yukawa (Loopty List-1 P2P + adaptive_native_fmm far-field)
         is_yuk = 1 if self.kappa > 0.0 else 0
         pot = np.zeros((nd, tree.n_tgt), dtype=np.float64)
         grad = np.zeros((nd, 3, tree.n_tgt), dtype=np.float64) if pg >= 2 else None
@@ -10053,67 +5027,11 @@ class AdaptiveClassicalFMM:
         near_s = 0.0
         if not skip_list1:
             tn0 = time.perf_counter()
-            if pg < 3:
-                alib.adaptive_list1_p2p_3d(
-                    is_yuk,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    self.kappa,
-                    sc,
-                    tree.n_leaves,
-                    tree.n_src,
-                    tree.n_tgt,
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list1_offsets),
-                    _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(q_soa),
-                    _dp(d_soa),
-                    _dp(pot),
-                    _dp(grad),
-                )
-            else:
-                clib.classical_list1_p2p_3d_real(
-                    is_yuk,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    self.kappa,
-                    sc,
-                    tree.n_leaves,
-                    tree.n_src,
-                    tree.n_tgt,
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list1_offsets),
-                    _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(q_soa),
-                    _dp(d_soa),
-                    _dp(pot),
-                    _dp(grad),
-                    _dp(hess),
-                )
+            _run_list1_3d_real_loopty(
+                tree, q_soa, d_soa,
+                is_yukawa=bool(is_yuk), kappa=self.kappa, scale=sc, pg=pg,
+                pot=pot, grad=grad, hess=hess,
+            )
             near_s = time.perf_counter() - tn0
 
         coeff_bytes = 2 * tree.n_boxes * nd * n_sh * 8
@@ -10124,300 +5042,130 @@ class AdaptiveClassicalFMM:
             )
         mp = np.zeros((tree.n_boxes, nd, n_sh), dtype=np.float64)
         loc = np.zeros((tree.n_boxes, nd, n_sh), dtype=np.float64)
+        ws = self._get_fmm3d_far_workspace(order, nd)
 
         tp0 = time.perf_counter()
-        alib.adaptive_fmm3d_p2m(
-            order,
-            nd,
-            has_chg,
-            has_dip,
-            self.kappa,
-            tree.root_extent,
-            tree.n_leaves,
-            tree.n_src,
-            _i32p(tree.leaf_boxes),
-            _i32p(tree.level),
-            _dp(tree.centers),
-            _i32p(tree.src_start),
-            _i32p(tree.src_end),
-            _dp(sx),
-            _dp(sy),
-            _dp(sz),
-            _dp(q_soa),
-            _dp(d_soa),
-            _dp(a_nm),
-            _dp(b_nm),
-            _dp(sec_c),
-            _dp(sub_c),
-            _i32p(ox),
-            _i32p(cx_d),
-            _dp(vx),
-            _i32p(oy),
-            _i32p(cy_d),
-            _dp(vy),
-            _i32p(oz),
-            _i32p(cz_d),
-            _dp(vz),
-            _dp(mp),
+        aot_lib.classical_ext_fmm3d_p2m_real(
+            order, nd, has_chg, has_dip, self.kappa, tree.root_extent,
+            tree.n_leaves, tree.n_src,
+            _i32(tree.leaf_boxes), _i32(tree.level), _f64(tree.centers),
+            _i32(tree.src_start), _i32(tree.src_end),
+            _f64(sx), _f64(sy), _f64(sz),
+            _f64(q_soa), _f64(d_soa),
+            _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+            _i32(ox), _i32(cx_d), _f64(vx),
+            _i32(oy), _i32(cy_d), _f64(vy),
+            _i32(oz), _i32(cz_d), _f64(vz),
+            mp,
         )
         p2m_s = time.perf_counter() - tp0
 
         tm0 = time.perf_counter()
-        is_lap_i = 1 if is_yuk == 0 else 0
-        for lv in range(tree.max_depth - 1, 1, -1):
-            b0, b1 = (
-                int(tree.level_box_starts[lv]),
-                int(tree.level_box_starts[lv + 1]),
-            )
-            if b1 <= b0:
-                continue
-            h_c = tree.root_extent / float(1 << (lv + 1))
-            g_c = 0.0 if is_yuk == 0 else float(f"{self.kappa * h_c:.12g}")
-            t_m2m = _build_octant_m2m_matrix_cached(order, g_c)
-            alib.adaptive_fmm3d_m2m_level(
-                order,
-                nd,
-                is_lap_i,
-                b0,
-                b1,
-                _i32p(tree.children),
-                _u8p(tree.is_leaf),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(pars),
-                _dp(t_m2m),
-                _dp(mp),
-            )
+        if ws["m2m_levels"]:
+            mp_d = ws["mp_d"]
+            mp_src = ws["mp_src"]
+            for d in range(nd):
+                mp_d[:] = mp[:, d, :]
+                for b_m2m in ws["m2m_levels"]:
+                    mp_src[:] = mp_d
+                    b_m2m()
+                mp[:, d, :] = mp_d
         m2m_s = time.perf_counter() - tm0
 
         tml0 = time.perf_counter()
-        for plan in self._cone_plans_3d:
-            h_lv = tree.root_extent / float(1 << plan.level)
-            inv_h = 1.0 / h_lv
-            g_k = 0.0 if is_yuk == 0 else float(f"{self.kappa * h_lv:.12g}")
-            ops = _build_m2l_3d_ops_cached(order, g_k, self.tol)
-            for ax in range(3):
-                entry = plan.axes[ax]
-                if entry is None:
-                    continue
-                act_s, act_t, ps, psi, pci, ns_a, nsi, nci = entry
-                w_fwd = None if ax == 0 else (ops.w_z2y if ax == 1 else ops.w_z2x)
-                w_bwd = None if ax == 0 else (ops.w_y2z if ax == 1 else ops.w_x2z)
-                rc = alib.adaptive_fmm3d_m2l_axis_pair(
-                    ax,
-                    order,
-                    nd,
-                    inv_h,
-                    ops.n_ch,
-                    ops.n_ch_re,
-                    ops.n_ch_im,
-                    ops.n_lam,
-                    ops.k_rad_even,
-                    ops.k_rad_odd,
-                    ops.mode_counts[ax],
-                    int(act_s.size),
-                    int(act_t.size),
-                    _i32p(act_s),
-                    _i32p(act_t),
-                    _i32p(ps),
-                    _i32p(psi) if psi.size else None,
-                    _i32p(pci) if pci.size else None,
-                    _i32p(ns_a),
-                    _i32p(nsi) if nsi.size else None,
-                    _i32p(nci) if nci.size else None,
-                    _dp(w_fwd),
-                    _dp(w_bwd),
-                    _i32p(ops.deg_meta),
-                    _dp(ops.rad_even_val),
-                    _i32p(ops.rad_even_col),
-                    _dp(ops.rad_odd_val),
-                    _i32p(ops.rad_odd_col),
-                    _dp(ops.rad_e2l_val),
-                    _i32p(ops.sh_to_ch),
-                    _dp(ops.sh_z_par),
-                    _i32p(ops.ch_is_imag),
-                    _i32p(ops.ring_of_mode[ax]),
-                    _i32p(ops.ring_starts[ax]),
-                    _dp(ops.az_m2e_re[ax]),
-                    _dp(ops.az_m2e_im[ax]),
-                    _dp(ops.az_e2l[ax]),
-                    _dp(ops.shift_re[2 * ax]),
-                    _dp(ops.shift_im[2 * ax]),
-                    _dp(ops.shift_re[2 * ax + 1]),
-                    _dp(ops.shift_im[2 * ax + 1]),
-                    _dp(mp),
-                    _dp(loc),
+        for step in ws["m2l_steps"]:
+            n_bt_s_per_d = step["n_bt_s_per_d"]
+            n_bt_s = step["n_bt_s"]
+            m_pad = step["m_pad"]
+            if m_pad is not None:
+                m_pad[: step["n_act_s"]] = mp[step["act_s"]]
+                m_src_blk = m_pad
+            else:
+                m_src_blk = mp[step["act_s"]]
+            step["m_sub"][:] = (
+                m_src_blk.reshape(n_bt_s_per_d, 4, nd, n_sh)
+                .transpose(2, 0, 3, 1)
+                .reshape(n_bt_s, n_sh, 4)
+            )
+            if step["b_wrot_fwd"] is not None:
+                step["b_wrot_fwd"]()
+            step["b_m2e"]()
+            inv_h_f = step["inv_h"]
+            for ch_step in step["chunks"]:
+                ch_step["b_e2e"]()
+                ch_step["b_e2l"]()
+                if ch_step["b_wrot_bwd"] is not None:
+                    ch_step["b_wrot_bwd"]()
+                out_unpacked = (
+                    ch_step["out_buf"]
+                    .reshape(nd, ch_step["n_bt_t_per_d"], n_sh, 4)
+                    .transpose(1, 3, 0, 2)
+                    .reshape(ch_step["nt_c_pad"], nd, n_sh)[: ch_step["nt_c"]]
                 )
-                if rc != 0:
-                    raise MemoryError("3D plane-wave M2L host allocation failed")
+                loc[ch_step["act_t"]] += inv_h_f * out_unpacked
         m2l_s = time.perf_counter() - tml0
 
         tl3_0 = time.perf_counter()
         if tree.list3_boxes.size > 0:
-            clib.classical_fmm3d_list3_m2p_real(
-                order,
-                nd,
-                has_chg,
-                has_dip,
-                pg,
-                self.kappa,
-                sc,
-                tree.root_extent,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                l3_th,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.level),
-                _dp(tree.centers),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list3_offsets),
-                _i32p(tree.list3_boxes),
-                _dp(sx),
-                _dp(sy),
-                _dp(sz),
-                _dp(tx),
-                _dp(ty),
-                _dp(tz),
-                _dp(q_soa),
-                _dp(d_soa),
-                _dp(mp),
-                _dp(a_nm),
-                _dp(b_nm),
-                _dp(sec_c),
-                _dp(sub_c),
-                _i32p(ox),
-                _i32p(cx_d),
-                _dp(vx),
-                _i32p(oy),
-                _i32p(cy_d),
-                _dp(vy),
-                _i32p(oz),
-                _i32p(cz_d),
-                _dp(vz),
-                _dp(pot),
-                _dp(grad),
-                _dp(hess),
+            aot_lib.classical_ext_fmm3d_list3_m2p_real(
+                order, nd, has_chg, has_dip, pg, self.kappa, sc, tree.root_extent,
+                tree.n_leaves, tree.n_src, tree.n_tgt, l3_th,
+                _i32(tree.leaf_boxes), _i32(tree.level), _f64(tree.centers),
+                _i32(tree.src_start), _i32(tree.src_end),
+                _i32(tree.tgt_start), _i32(tree.tgt_end),
+                _i32(tree.list3_offsets), _i32(tree.list3_boxes),
+                _f64(sx), _f64(sy), _f64(sz), _f64(tx), _f64(ty), _f64(tz),
+                _f64(q_soa), _f64(d_soa), mp,
+                _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+                _i32(ox), _i32(cx_d), _f64(vx),
+                _i32(oy), _i32(cy_d), _f64(vy),
+                _i32(oz), _i32(cz_d), _f64(vz),
+                pot, _f64(grad), _f64(hess),
             )
         list3_s = time.perf_counter() - tl3_0
 
         tl4_0 = time.perf_counter()
         if tree.list4_boxes.size > 0:
-            clib.classical_fmm3d_list4_p2l_real(
-                order,
-                nd,
-                has_chg,
-                has_dip,
-                pg,
-                self.kappa,
-                sc,
-                tree.root_extent,
-                tree.n_boxes,
-                tree.n_src,
-                tree.n_tgt,
-                l4_th,
-                _i32p(tree.level),
-                _u8p(tree.is_leaf),
-                _dp(tree.centers),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list4_offsets),
-                _i32p(tree.list4_boxes),
-                _dp(sx),
-                _dp(sy),
-                _dp(sz),
-                _dp(tx),
-                _dp(ty),
-                _dp(tz),
-                _dp(q_soa),
-                _dp(d_soa),
-                _dp(a_nm),
-                _dp(b_nm),
-                _dp(sec_c),
-                _dp(sub_c),
-                _i32p(ox),
-                _i32p(cx_d),
-                _dp(vx),
-                _i32p(oy),
-                _i32p(cy_d),
-                _dp(vy),
-                _i32p(oz),
-                _i32p(cz_d),
-                _dp(vz),
-                _dp(loc),
-                _dp(pot),
-                _dp(grad),
-                _dp(hess),
+            aot_lib.classical_ext_fmm3d_list4_p2l_real(
+                order, nd, has_chg, has_dip, pg, self.kappa, sc, tree.root_extent,
+                tree.n_boxes, tree.n_src, tree.n_tgt, l4_th,
+                _i32(tree.level), _i32(tree.is_leaf), _f64(tree.centers),
+                _i32(tree.src_start), _i32(tree.src_end),
+                _i32(tree.tgt_start), _i32(tree.tgt_end),
+                _i32(tree.list4_offsets), _i32(tree.list4_boxes),
+                _f64(sx), _f64(sy), _f64(sz), _f64(tx), _f64(ty), _f64(tz),
+                _f64(q_soa), _f64(d_soa),
+                _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+                _i32(ox), _i32(cx_d), _f64(vx),
+                _i32(oy), _i32(cy_d), _f64(vy),
+                _i32(oz), _i32(cz_d), _f64(vz),
+                loc, pot, _f64(grad), _f64(hess),
             )
         list4_s = time.perf_counter() - tl4_0
 
         tl2l_0 = time.perf_counter()
-        for lv in range(2, tree.max_depth):
-            b0, b1 = (
-                int(tree.level_box_starts[lv]),
-                int(tree.level_box_starts[lv + 1]),
-            )
-            if b1 <= b0:
-                continue
-            h_c = tree.root_extent / float(1 << (lv + 1))
-            g_c = 0.0 if is_yuk == 0 else float(f"{self.kappa * h_c:.12g}")
-            t_m2m = _build_octant_m2m_matrix_cached(order, g_c)
-            alib.adaptive_fmm3d_l2l_level(
-                order,
-                nd,
-                is_lap_i,
-                b0,
-                b1,
-                _i32p(tree.children),
-                _u8p(tree.is_leaf),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(pars),
-                _dp(t_m2m),
-                _dp(loc),
-            )
+        if ws["l2l_levels"]:
+            loc_d = ws["loc_d"]
+            for d in range(nd):
+                loc_d[:] = loc[:, d, :]
+                for valid_c, has_tgt, ch_out, b_l2l in ws["l2l_levels"]:
+                    b_l2l()
+                    loc_d[valid_c] += ch_out[has_tgt]
+                loc[:, d, :] = loc_d
         l2l_s = time.perf_counter() - tl2l_0
 
         tl2p_0 = time.perf_counter()
-        clib.classical_fmm3d_l2p_real(
-            order,
-            nd,
-            pg,
-            self.kappa,
-            sc,
-            tree.root_extent,
-            tree.n_leaves,
-            tree.n_tgt,
-            _i32p(tree.leaf_boxes),
-            _i32p(tree.level),
-            _dp(tree.centers),
-            _i32p(tree.tgt_start),
-            _i32p(tree.tgt_end),
-            _dp(tx),
-            _dp(ty),
-            _dp(tz),
-            _dp(loc),
-            _dp(a_nm),
-            _dp(b_nm),
-            _dp(sec_c),
-            _dp(sub_c),
-            _i32p(ox),
-            _i32p(cx_d),
-            _dp(vx),
-            _i32p(oy),
-            _i32p(cy_d),
-            _dp(vy),
-            _i32p(oz),
-            _i32p(cz_d),
-            _dp(vz),
-            _dp(pot),
-            _dp(grad),
-            _dp(hess),
+        aot_lib.classical_ext_fmm3d_l2p_real(
+            order, nd, pg, self.kappa, sc, tree.root_extent,
+            tree.n_leaves, tree.n_tgt,
+            _i32(tree.leaf_boxes), _i32(tree.level), _f64(tree.centers),
+            _i32(tree.tgt_start), _i32(tree.tgt_end),
+            _f64(tx), _f64(ty), _f64(tz), loc,
+            _f64(a_nm), _f64(b_nm), _f64(sec_c), _f64(sub_c),
+            _i32(ox), _i32(cx_d), _f64(vx),
+            _i32(oy), _i32(cy_d), _f64(vy),
+            _i32(oz), _i32(cz_d), _f64(vz),
+            pot, _f64(grad), _f64(hess),
         )
         l2p_s = time.perf_counter() - tl2p_0
         return (
@@ -10508,201 +5256,139 @@ def classical_direct_eval(
             pg=pg,
         )
     else:
-        clib = _get_classical_clib()
+        aot_lib = _get_classical_aot_lib()
         has_chg = 1 if q_in is not None else 0
         has_dip = 1 if d_in is not None else 0
         if dim == 2:
-            sx, sy = (
-                np.ascontiguousarray(src_arr[0]),
-                np.ascontiguousarray(src_arr[1]),
-            )
-            tx, ty = (
-                np.ascontiguousarray(tgt_arr[0]),
-                np.ascontiguousarray(tgt_arr[1]),
-            )
+            sx = np.ascontiguousarray(src_arr[0], dtype=np.float64)
+            sy = np.ascontiguousarray(src_arr[1], dtype=np.float64)
+            tx = np.ascontiguousarray(tgt_arr[0], dtype=np.float64)
+            ty = np.ascontiguousarray(tgt_arr[1], dtype=np.float64)
             if is_cplx:
                 k_c = complex(helmholtz_k)
-                qr = (
-                    None
-                    if q_in is None
-                    else np.ascontiguousarray(np.real(q_in), dtype=np.float64)
-                )
-                qi = (
-                    None
-                    if q_in is None
-                    else np.ascontiguousarray(np.imag(q_in), dtype=np.float64)
-                )
-                dr = (
-                    None
-                    if d_in is None
-                    else np.ascontiguousarray(np.real(d_in), dtype=np.float64)
-                )
-                di = (
-                    None
-                    if d_in is None
-                    else np.ascontiguousarray(np.imag(d_in), dtype=np.float64)
-                )
+                qr = None if q_in is None else np.ascontiguousarray(np.real(q_in), dtype=np.float64)
+                qi = None if q_in is None else np.ascontiguousarray(np.imag(q_in), dtype=np.float64)
+                dr = None if d_in is None else np.ascontiguousarray(np.real(d_in), dtype=np.float64)
+                di = None if d_in is None else np.ascontiguousarray(np.imag(d_in), dtype=np.float64)
                 pr = np.zeros((nd, n_tgt), dtype=np.float64)
                 pi = np.zeros((nd, n_tgt), dtype=np.float64)
                 gr = np.zeros((nd, 2, n_tgt), dtype=np.float64) if pg >= 2 else None
                 gi = np.zeros((nd, 2, n_tgt), dtype=np.float64) if pg >= 2 else None
                 hr = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
                 hi = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
-                clib.classical_direct_2d_helm(
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    float(k_c.real),
-                    float(k_c.imag),
-                    float(scale.real),
-                    float(scale.imag),
-                    n_src,
-                    n_tgt,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(qr),
-                    _dp(qi),
-                    _dp(dr),
-                    _dp(di),
-                    _dp(pr),
-                    _dp(pi),
-                    _dp(gr),
-                    _dp(gi),
-                    _dp(hr),
-                    _dp(hi),
+                aot_lib.classical_ext_direct_2d_helm(
+                    nd, has_chg, has_dip, pg,
+                    float(k_c.real), float(k_c.imag),
+                    float(scale.real), float(scale.imag),
+                    n_src, n_tgt,
+                    sx, sy, tx, ty,
+                    _f64(qr), _f64(qi), _f64(dr), _f64(di),
+                    pr, pi, _f64(gr), _f64(gi), _f64(hr), _f64(hi),
                 )
                 pot = pr + 1j * pi
                 grad = None if pg == 1 else (gr + 1j * gi)  # type: ignore[operator]
                 hess = None if pg < 3 else (hr + 1j * hi)  # type: ignore[operator]
+            elif kernel == "laplace":
+                pot = np.zeros((nd, n_tgt), dtype=np.float64)
+                grad = np.zeros((nd, 2, n_tgt), dtype=np.float64) if pg >= 2 else None
+                hess = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
+                if n_src > 0 and n_tgt > 0:
+                    (tx_t, ty_t), n_tt = _pad_targets_w4(tgt_arr, 2)
+                    src_den = np.zeros((nd, 3, n_src), dtype=np.float64)
+                    if q_in is not None:
+                        src_den[:, 0, :] = q_in
+                    if d_in is not None:
+                        src_den[:, 1, :] = d_in[:, 0, :]
+                        src_den[:, 2, :] = d_in[:, 1, :]
+                    out_t = np.zeros((nd, 6, n_tt, _P2P_W), dtype=np.float64)
+                    aot_lib.classical_direct_2d_lap_pg3_f64(
+                        tx_t, ty_t, sx, sy, src_den, float(scale.real), out_t
+                    )
+                    flat = out_t.reshape(nd, 6, n_tt * _P2P_W)[:, :, :n_tgt]
+                    pot[:] = flat[:, 0, :]
+                    if grad is not None:
+                        grad[:] = flat[:, 1:3, :]
+                    if hess is not None:
+                        hess[:] = flat[:, 3:6, :]
             else:
                 pot = np.zeros((nd, n_tgt), dtype=np.float64)
-                grad = (
-                    np.zeros((nd, 2, n_tgt), dtype=np.float64) if pg >= 2 else None
-                )
-                hess = (
-                    np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
-                )
-                kid = 0 if kernel == "laplace" else 1
-                clib.classical_direct_2d_real(
-                    kid,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    float(kappa),
-                    float(scale.real),
-                    n_src,
-                    n_tgt,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(q_in),
-                    _dp(d_in),
-                    _dp(pot),
-                    _dp(grad),
-                    _dp(hess),
+                grad = np.zeros((nd, 2, n_tgt), dtype=np.float64) if pg >= 2 else None
+                hess = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
+                aot_lib.classical_ext_direct_2d_yukawa(
+                    1, nd, has_chg, has_dip, pg, float(kappa), float(scale.real),
+                    n_src, n_tgt, sx, sy, tx, ty,
+                    _f64(q_in), _f64(d_in), pot, _f64(grad), _f64(hess),
                 )
         else:
-            sx = np.ascontiguousarray(src_arr[0])
-            sy = np.ascontiguousarray(src_arr[1])
-            sz = np.ascontiguousarray(src_arr[2])
-            tx = np.ascontiguousarray(tgt_arr[0])
-            ty = np.ascontiguousarray(tgt_arr[1])
-            tz = np.ascontiguousarray(tgt_arr[2])
+            sx = np.ascontiguousarray(src_arr[0], dtype=np.float64)
+            sy = np.ascontiguousarray(src_arr[1], dtype=np.float64)
+            sz = np.ascontiguousarray(src_arr[2], dtype=np.float64)
             if is_cplx:
                 k_c = complex(helmholtz_k)
-                qr = (
-                    None
-                    if q_in is None
-                    else np.ascontiguousarray(np.real(q_in), dtype=np.float64)
-                )
-                qi = (
-                    None
-                    if q_in is None
-                    else np.ascontiguousarray(np.imag(q_in), dtype=np.float64)
-                )
-                dr = (
-                    None
-                    if d_in is None
-                    else np.ascontiguousarray(np.real(d_in), dtype=np.float64)
-                )
-                di = (
-                    None
-                    if d_in is None
-                    else np.ascontiguousarray(np.imag(d_in), dtype=np.float64)
-                )
-                pr = np.zeros((nd, n_tgt), dtype=np.float64)
-                pi = np.zeros((nd, n_tgt), dtype=np.float64)
-                gr = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg >= 2 else None
-                gi = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg >= 2 else None
-                hr = np.zeros((nd, 6, n_tgt), dtype=np.float64) if pg == 3 else None
-                hi = np.zeros((nd, 6, n_tgt), dtype=np.float64) if pg == 3 else None
-                clib.classical_direct_3d_helm(
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    float(k_c.real),
-                    float(k_c.imag),
-                    float(scale.real),
-                    n_src,
-                    n_tgt,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(qr),
-                    _dp(qi),
-                    _dp(dr),
-                    _dp(di),
-                    _dp(pr),
-                    _dp(pi),
-                    _dp(gr),
-                    _dp(gi),
-                    _dp(hr),
-                    _dp(hi),
-                )
-                pot = pr + 1j * pi
-                grad = None if pg == 1 else (gr + 1j * gi)  # type: ignore[operator]
-                hess = None if pg < 3 else (hr + 1j * hi)  # type: ignore[operator]
+                pot = np.zeros((nd, n_tgt), dtype=np.complex128)
+                grad = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if pg >= 2 else None
+                hess = np.zeros((nd, 6, n_tgt), dtype=np.complex128) if pg == 3 else None
+                if n_src > 0 and n_tgt > 0:
+                    (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tgt_arr, 3)
+                    den_r = np.zeros((nd, 4, n_src), dtype=np.float64)
+                    den_i = np.zeros((nd, 4, n_src), dtype=np.float64)
+                    if q_in is not None:
+                        den_r[:, 0, :] = np.real(q_in)
+                        den_i[:, 0, :] = np.imag(q_in)
+                    if d_in is not None:
+                        den_r[:, 1:4, :] = np.real(d_in)
+                        den_i[:, 1:4, :] = np.imag(d_in)
+                    out_r = np.zeros((nd, 10, n_tt, _P2P_W), dtype=np.float64)
+                    out_i = np.zeros((nd, 10, n_tt, _P2P_W), dtype=np.float64)
+                    aot_lib.classical_direct_3d_helm_all_pg3_f64(
+                        tx_t, ty_t, tz_t, sx, sy, sz, den_r, den_i,
+                        float(k_c.real), float(k_c.imag), float(scale.real),
+                        out_r, out_i,
+                    )
+                    fr = out_r.reshape(nd, 10, n_tt * _P2P_W)[:, :, :n_tgt]
+                    fi = out_i.reshape(nd, 10, n_tt * _P2P_W)[:, :, :n_tgt]
+                    pot[:] = fr[:, 0, :] + 1j * fi[:, 0, :]
+                    if grad is not None:
+                        grad[:] = fr[:, 1:4, :] + 1j * fi[:, 1:4, :]
+                    if hess is not None:
+                        hess[:] = fr[:, 4:10, :] + 1j * fi[:, 4:10, :]
             else:
                 pot = np.zeros((nd, n_tgt), dtype=np.float64)
-                grad = (
-                    np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg >= 2 else None
-                )
-                hess = (
-                    np.zeros((nd, 6, n_tgt), dtype=np.float64) if pg == 3 else None
-                )
-                is_yuk = 1 if kernel == "yukawa" else 0
-                clib.classical_direct_3d_real(
-                    is_yuk,
-                    nd,
-                    has_chg,
-                    has_dip,
-                    pg,
-                    float(kappa),
-                    float(scale.real),
-                    n_src,
-                    n_tgt,
-                    _dp(sx),
-                    _dp(sy),
-                    _dp(sz),
-                    _dp(tx),
-                    _dp(ty),
-                    _dp(tz),
-                    _dp(q_in),
-                    _dp(d_in),
-                    _dp(pot),
-                    _dp(grad),
-                    _dp(hess),
-                )
-
+                grad = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg >= 2 else None
+                hess = np.zeros((nd, 6, n_tgt), dtype=np.float64) if pg == 3 else None
+                if n_src > 0 and n_tgt > 0:
+                    (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tgt_arr, 3)
+                    src_den = np.zeros((nd, 4, n_src), dtype=np.float64)
+                    if q_in is not None:
+                        src_den[:, 0, :] = q_in
+                    if d_in is not None:
+                        src_den[:, 1:4, :] = d_in
+                    out_t = np.zeros((nd, 10, n_tt, _P2P_W), dtype=np.float64)
+                    fn = (
+                        aot_lib.classical_direct_3d_yuk_all_pg3_f64
+                        if kernel == "yukawa"
+                        else aot_lib.classical_direct_3d_lap_all_pg3_f64
+                    )
+                    fn_kwargs: dict[str, Any] = {
+                        "tx": tx_t,
+                        "ty": ty_t,
+                        "tz": tz_t,
+                        "sx": sx,
+                        "sy": sy,
+                        "sz": sz,
+                        "src_den": src_den,
+                        "scale": float(scale.real),
+                        "out": out_t,
+                    }
+                    if kernel == "yukawa":
+                        fn_kwargs["kappa"] = float(kappa)
+                    fn(**fn_kwargs)
+                    flat = out_t.reshape(nd, 10, n_tt * _P2P_W)[:, :, :n_tgt]
+                    pot[:] = flat[:, 0, :]
+                    if grad is not None:
+                        grad[:] = flat[:, 1:4, :]
+                    if hess is not None:
+                        hess[:] = flat[:, 4:10, :]
     if squeezed:
         pot = pot[0]
         if grad is not None:
@@ -11098,40 +5784,55 @@ class AdaptiveStokes3DFMM:
                     )
             grad_soa = g_arr
 
-        # Fused List-1 P2P directly in C99+OpenMP (or NumPy fallback)
+        # Fused List-1 P2P directly via pre-bound Loopty Native-C (or NumPy fallback)
         tn0 = time.perf_counter()
         if self.backend == "c":
-            clib = _get_classical_clib()
-            clib.classical_stokes3d_list1_p2p(
-                nd,
-                1 if f_soa is not None else 0,
-                1 if m_soa is not None else 0,
-                pg,
-                1 if want_p else 0,
-                self.viscosity,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list1_offsets),
-                _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                _dp(tree.src_soa[0]),
-                _dp(tree.src_soa[1]),
-                _dp(tree.src_soa[2]),
-                _dp(tree.tgt_soa[0]),
-                _dp(tree.tgt_soa[1]),
-                _dp(tree.tgt_soa[2]),
-                _dp(f_soa),
-                _dp(m_soa),
-                _dp(n_soa),
-                _dp(vel_soa),
-                _dp(pres_soa),
-                _dp(grad_soa),
-            )
+            plan = _get_list1_tile_plan(tree)
+            if plan.has_pairs:
+                assert plan.tz is not None and plan.sz is not None
+                entries: list[tuple[int, np.ndarray]] = []
+                if f_soa is not None:
+                    for ax in range(3):
+                        entries.append((ax, f_soa[:, ax, :]))
+                if m_soa is not None and n_soa is not None:
+                    for ax in range(3):
+                        entries.append((3 + ax, m_soa[:, ax, :]))
+                        entries.append((6 + ax, n_soa[:, ax, :]))
+                c_f = 1.0 / (8.0 * math.pi * self.viscosity)
+                c_fp = _INV_4PI
+                c_s = 3.0 * _INV_4PI
+                c_sp = self.viscosity * _INV_2PI
+                bkey = ("list1_stokes3d", nd, c_f, c_fp, c_s, c_sp)
+                cached = plan.bound_cache.get(bkey)
+                if cached is None:
+                    src_den = np.zeros((nd, 9, plan.n_st, _P2P_W), dtype=np.float64)
+                    out_t = np.zeros((nd, 13, plan.n_tt, _P2P_W), dtype=np.float64)
+                    kern = _get_classical_native_kernel(
+                        "list1_stokes3d",
+                        has_f=True,
+                        has_s=True,
+                        pg=2,
+                        want_p=True,
+                        parallel=plan.n_tt >= 32,
+                    )
+                    bound = kern.bind(
+                        tx=plan.tx, ty=plan.ty, tz=plan.tz,
+                        sx=plan.sx, sy=plan.sy, sz=plan.sz,
+                        src_den=src_den, nbr_tile=plan.nbr_tiles_rows,
+                        c_f=c_f, c_fp=c_fp, c_s=c_s, c_sp=c_sp, out=out_t,
+                    )
+                    cached = (src_den, out_t, bound)
+                    plan.bound_cache[bkey] = cached
+                src_den, out_t, bound = cached
+                _pack_src_tiles_into(plan, src_den, entries)
+                out_t.fill(0.0)
+                bound()
+                flat = out_t.reshape(nd, 13, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                vel_soa += flat[:, 0:3, :]
+                if pres_soa is not None:
+                    pres_soa += flat[:, 3, :]
+                if grad_soa is not None:
+                    grad_soa += flat[:, 4:13, :].reshape(nd, 3, 3, tree.n_tgt)
         else:
             for b in tree.leaf_boxes:
                 bi = int(b)
@@ -11259,32 +5960,35 @@ def stokes3d_direct_eval(
             want_p=want_p,
         )
     else:
-        clib = _get_classical_clib()
+        aot_lib = _get_classical_aot_lib()
         vel = np.zeros((nd, 3, n_tgt), dtype=np.float64)
         pres = np.zeros((nd, n_tgt), dtype=np.float64) if want_p else None
         grad = np.zeros((nd, 3, 3, n_tgt), dtype=np.float64) if pg == 2 else None
-        clib.classical_stokes3d_direct(
-            nd,
-            1 if f_in is not None else 0,
-            1 if m_in is not None else 0,
-            pg,
-            1 if want_p else 0,
-            float(viscosity),
-            n_src,
-            n_tgt,
-            _dp(np.ascontiguousarray(src_arr[0])),
-            _dp(np.ascontiguousarray(src_arr[1])),
-            _dp(np.ascontiguousarray(src_arr[2])),
-            _dp(np.ascontiguousarray(tgt_arr[0])),
-            _dp(np.ascontiguousarray(tgt_arr[1])),
-            _dp(np.ascontiguousarray(tgt_arr[2])),
-            _dp(f_in),
-            _dp(m_in),
-            _dp(n_in),
-            _dp(vel),
-            _dp(pres),
-            _dp(grad),
-        )
+        if n_src > 0 and n_tgt > 0:
+            (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tgt_arr, 3)
+            src_den = np.zeros((nd, 9, n_src), dtype=np.float64)
+            if f_in is not None:
+                src_den[:, 0:3, :] = f_in
+            if m_in is not None and n_in is not None:
+                src_den[:, 3:6, :] = m_in
+                src_den[:, 6:9, :] = n_in
+            out_t = np.zeros((nd, 13, n_tt, _P2P_W), dtype=np.float64)
+            visc_f = float(viscosity)
+            aot_lib.classical_direct_stokes3d_f64(
+                tx_t, ty_t, tz_t,
+                np.ascontiguousarray(src_arr[0], dtype=np.float64),
+                np.ascontiguousarray(src_arr[1], dtype=np.float64),
+                np.ascontiguousarray(src_arr[2], dtype=np.float64),
+                src_den,
+                1.0 / (8.0 * math.pi * visc_f), _INV_4PI,
+                3.0 * _INV_4PI, visc_f * _INV_2PI, out_t,
+            )
+            flat = out_t.reshape(nd, 13, n_tt * _P2P_W)[:, :, :n_tgt]
+            vel[:] = flat[:, 0:3, :]
+            if pres is not None:
+                pres[:] = flat[:, 3, :]
+            if grad is not None:
+                grad[:] = flat[:, 4:13, :].reshape(nd, 3, 3, n_tgt)
     if squeezed:
         vel = vel[0]
         if pres is not None:
@@ -11676,6 +6380,84 @@ class AdaptiveMaxwell3DFMM:
                 d_pack[:, off_h + 2, 1, :] += j_soa[:, 0, :]
                 has_d = True
 
+        l1_plan_mx = _get_list1_tile_plan(tree) if self.backend == "c" else None
+        if (
+            l1_plan_mx is not None
+            and l1_plan_mx.is_all_to_all
+            and not self.is_static
+        ):
+            tn0 = time.perf_counter()
+            aot_lib = _get_classical_aot_lib()
+            (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tree.tgt_soa, 3)
+            den_r = np.zeros((nd, 8, tree.n_src), dtype=np.float64)
+            den_i = np.zeros((nd, 8, tree.n_src), dtype=np.float64)
+            if j_soa is not None:
+                den_r[:, 0:3, :] = np.real(j_soa)
+                den_i[:, 0:3, :] = np.imag(j_soa)
+            if m_soa is not None:
+                den_r[:, 3:6, :] = np.real(m_soa)
+                den_i[:, 3:6, :] = np.imag(m_soa)
+            if qe_soa is not None:
+                den_r[:, 6, :] = np.real(qe_soa)
+                den_i[:, 6, :] = np.imag(qe_soa)
+            if qm_soa is not None:
+                den_r[:, 7, :] = np.real(qm_soa)
+                den_i[:, 7, :] = np.imag(qm_soa)
+            out_r = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            out_i = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            aot_lib.classical_direct_maxwell3d_m0_f64(
+                tx_t, ty_t, tz_t,
+                np.ascontiguousarray(tree.src_soa[0], dtype=np.float64),
+                np.ascontiguousarray(tree.src_soa[1], dtype=np.float64),
+                np.ascontiguousarray(tree.src_soa[2], dtype=np.float64),
+                den_r, den_i,
+                float(self.helmholtz_k.real), float(self.helmholtz_k.imag),
+                self.scale, out_r, out_i,
+            )
+            fr = out_r.reshape(nd, 7, n_tt * _P2P_W)[:, :, : tree.n_tgt]
+            fi = out_i.reshape(nd, 7, n_tt * _P2P_W)[:, :, : tree.n_tgt]
+            e_soa = (
+                np.ascontiguousarray(fr[:, 0:3, :] + 1j * fi[:, 0:3, :])
+                if compute_e
+                else None
+            )
+            h_soa = (
+                np.ascontiguousarray(fr[:, 3:6, :] + 1j * fi[:, 3:6, :])
+                if compute_h
+                else None
+            )
+            near_s = time.perf_counter() - tn0
+            e_out = None if e_soa is None else np.ascontiguousarray(e_soa[:, :, tree.tgt_inv_perm])
+            h_out = None if h_soa is None else np.ascontiguousarray(h_soa[:, :, tree.tgt_inv_perm])
+            if squeezed:
+                if e_out is not None:
+                    e_out = e_out[0]
+                if h_out is not None:
+                    h_out = h_out[0]
+            timing = AdaptiveFMMTiming(
+                tree.tree_build_s,
+                tree.list_build_s,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                near_s,
+                time.perf_counter() - t0,
+                near_s,
+                _peak_rss_mb(),
+                tree.n_boxes,
+                tree.n_leaves,
+                tree.max_depth,
+                0,
+                self.backend,
+            )
+            return MaxwellFMMResult(
+                e_field=e_out, h_field=h_out, curl_e=None, div_e=None, timing=timing
+            )
+
         if has_q or has_d:
             far_res = self._eval_scalar_cplx_far(
                 q_pack.reshape(n_comp * nd, tree.n_src) if has_q else None,
@@ -11719,115 +6501,62 @@ class AdaptiveMaxwell3DFMM:
         # Fused List-1 P2P
         tn0 = time.perf_counter()
         if self.backend == "c":
-            clib = _get_classical_clib()
-            er = (
-                np.ascontiguousarray(np.real(e_soa), dtype=np.float64)
-                if e_soa is not None
-                else None
-            )
-            ei = (
-                np.ascontiguousarray(np.imag(e_soa), dtype=np.float64)
-                if e_soa is not None
-                else None
-            )
-            hr = (
-                np.ascontiguousarray(np.real(h_soa), dtype=np.float64)
-                if h_soa is not None
-                else None
-            )
-            hi = (
-                np.ascontiguousarray(np.imag(h_soa), dtype=np.float64)
-                if h_soa is not None
-                else None
-            )
-            jr = (
-                np.ascontiguousarray(np.real(j_soa), dtype=np.float64)
-                if j_soa is not None
-                else None
-            )
-            ji = (
-                np.ascontiguousarray(np.imag(j_soa), dtype=np.float64)
-                if j_soa is not None
-                else None
-            )
-            mr = (
-                np.ascontiguousarray(np.real(m_soa), dtype=np.float64)
-                if m_soa is not None
-                else None
-            )
-            mi = (
-                np.ascontiguousarray(np.imag(m_soa), dtype=np.float64)
-                if m_soa is not None
-                else None
-            )
-            qer = (
-                np.ascontiguousarray(np.real(qe_soa), dtype=np.float64)
-                if qe_soa is not None
-                else None
-            )
-            qei = (
-                np.ascontiguousarray(np.imag(qe_soa), dtype=np.float64)
-                if qe_soa is not None
-                else None
-            )
-            qmr = (
-                np.ascontiguousarray(np.real(qm_soa), dtype=np.float64)
-                if qm_soa is not None
-                else None
-            )
-            qmi = (
-                np.ascontiguousarray(np.imag(qm_soa), dtype=np.float64)
-                if qm_soa is not None
-                else None
-            )
-            clib.classical_maxwell3d_list1_p2p(
-                0,
-                nd,
-                1 if j_soa is not None else 0,
-                1 if m_soa is not None else 0,
-                1 if qe_soa is not None else 0,
-                1 if qm_soa is not None else 0,
-                1 if compute_e else 0,
-                1 if compute_h else 0,
-                0,
-                float(self.helmholtz_k.real),
-                float(self.helmholtz_k.imag),
-                self.scale,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list1_offsets),
-                _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                _dp(tree.src_soa[0]),
-                _dp(tree.src_soa[1]),
-                _dp(tree.src_soa[2]),
-                _dp(tree.tgt_soa[0]),
-                _dp(tree.tgt_soa[1]),
-                _dp(tree.tgt_soa[2]),
-                _dp(jr),
-                _dp(ji),
-                _dp(mr),
-                _dp(mi),
-                _dp(qer),
-                _dp(qei),
-                _dp(qmr),
-                _dp(qmi),
-                _dp(er),
-                _dp(ei),
-                _dp(hr),
-                _dp(hi),
-                None,
-                None,
-            )
-            if e_soa is not None:
-                e_soa = er + 1j * ei  # type: ignore[operator]
-            if h_soa is not None:
-                h_soa = hr + 1j * hi  # type: ignore[operator]
+            plan = _get_list1_tile_plan(tree)
+            if plan.has_pairs:
+                assert plan.tz is not None and plan.sz is not None
+                er_list: list[tuple[int, np.ndarray]] = []
+                ei_list: list[tuple[int, np.ndarray]] = []
+                if j_soa is not None:
+                    for ax in range(3):
+                        er_list.append((ax, np.real(j_soa[:, ax, :])))
+                        ei_list.append((ax, np.imag(j_soa[:, ax, :])))
+                if m_soa is not None:
+                    for ax in range(3):
+                        er_list.append((3 + ax, np.real(m_soa[:, ax, :])))
+                        ei_list.append((3 + ax, np.imag(m_soa[:, ax, :])))
+                if qe_soa is not None:
+                    er_list.append((6, np.real(qe_soa)))
+                    ei_list.append((6, np.imag(qe_soa)))
+                if qm_soa is not None:
+                    er_list.append((7, np.real(qm_soa)))
+                    ei_list.append((7, np.imag(qm_soa)))
+                kr_f = float(self.helmholtz_k.real)
+                ki_f = float(self.helmholtz_k.imag)
+                bkey = ("list1_maxwell3d", nd, 0, kr_f, ki_f, float(self.scale))
+                cached = plan.bound_cache.get(bkey)
+                if cached is None:
+                    den_r = np.zeros((nd, 8, plan.n_st, _P2P_W), dtype=np.float64)
+                    den_i = np.zeros((nd, 8, plan.n_st, _P2P_W), dtype=np.float64)
+                    out_r = np.zeros((nd, 7, plan.n_tt, _P2P_W), dtype=np.float64)
+                    out_i = np.zeros((nd, 7, plan.n_tt, _P2P_W), dtype=np.float64)
+                    kern = _get_classical_native_kernel(
+                        "list1_maxwell3d",
+                        mode=0,
+                        is_static=False,
+                        is_real_k=(ki_f == 0.0),
+                        parallel=plan.n_tt >= 32,
+                    )
+                    bound = kern.bind(
+                        tx=plan.tx, ty=plan.ty, tz=plan.tz,
+                        sx=plan.sx, sy=plan.sy, sz=plan.sz,
+                        den_r=den_r, den_i=den_i, nbr_tile=plan.nbr_tiles_rows,
+                        kr=kr_f, ki=ki_f,
+                        scale=self.scale, out_r=out_r, out_i=out_i,
+                    )
+                    cached = (den_r, den_i, out_r, out_i, bound)
+                    plan.bound_cache[bkey] = cached
+                den_r, den_i, out_r, out_i, bound = cached
+                _pack_src_tiles_into(plan, den_r, er_list)
+                _pack_src_tiles_into(plan, den_i, ei_list)
+                out_r.fill(0.0)
+                out_i.fill(0.0)
+                bound()
+                fr = out_r.reshape(nd, 7, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                fi = out_i.reshape(nd, 7, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                if e_soa is not None:
+                    e_soa += fr[:, 0:3, :] + 1j * fi[:, 0:3, :]
+                if h_soa is not None:
+                    h_soa += fr[:, 3:6, :] + 1j * fi[:, 3:6, :]
         else:
             for b in tree.leaf_boxes:
                 bi = int(b)
@@ -12005,117 +6734,47 @@ class AdaptiveMaxwell3DFMM:
 
         tn0 = time.perf_counter()
         if self.backend == "c":
-            clib = _get_classical_clib()
-            er = (
-                np.ascontiguousarray(np.real(e_soa), dtype=np.float64)
-                if e_soa is not None
-                else None
-            )
-            ei = (
-                np.ascontiguousarray(np.imag(e_soa), dtype=np.float64)
-                if e_soa is not None
-                else None
-            )
-            cr = (
-                np.ascontiguousarray(np.real(curl_soa), dtype=np.float64)
-                if curl_soa is not None
-                else None
-            )
-            ci = (
-                np.ascontiguousarray(np.imag(curl_soa), dtype=np.float64)
-                if curl_soa is not None
-                else None
-            )
-            dr = (
-                np.ascontiguousarray(np.real(div_soa), dtype=np.float64)
-                if div_soa is not None
-                else None
-            )
-            di = (
-                np.ascontiguousarray(np.imag(div_soa), dtype=np.float64)
-                if div_soa is not None
-                else None
-            )
-            jr = (
-                np.ascontiguousarray(np.real(j_soa), dtype=np.float64)
-                if j_soa is not None
-                else None
-            )
-            ji = (
-                np.ascontiguousarray(np.imag(j_soa), dtype=np.float64)
-                if j_soa is not None
-                else None
-            )
-            mr = (
-                np.ascontiguousarray(np.real(m_soa), dtype=np.float64)
-                if m_soa is not None
-                else None
-            )
-            mi = (
-                np.ascontiguousarray(np.imag(m_soa), dtype=np.float64)
-                if m_soa is not None
-                else None
-            )
-            qer = (
-                np.ascontiguousarray(np.real(qe_soa), dtype=np.float64)
-                if qe_soa is not None
-                else None
-            )
-            qei = (
-                np.ascontiguousarray(np.imag(qe_soa), dtype=np.float64)
-                if qe_soa is not None
-                else None
-            )
-            clib.classical_maxwell3d_list1_p2p(
-                1,
-                nd,
-                1 if j_soa is not None else 0,
-                1 if m_soa is not None else 0,
-                1 if qe_soa is not None else 0,
-                0,
-                1 if compute_e else 0,
-                1 if compute_curl_e else 0,
-                1 if compute_div_e else 0,
-                float(self.helmholtz_k.real),
-                float(self.helmholtz_k.imag),
-                self.scale,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list1_offsets),
-                _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                _dp(tree.src_soa[0]),
-                _dp(tree.src_soa[1]),
-                _dp(tree.src_soa[2]),
-                _dp(tree.tgt_soa[0]),
-                _dp(tree.tgt_soa[1]),
-                _dp(tree.tgt_soa[2]),
-                _dp(jr),
-                _dp(ji),
-                _dp(mr),
-                _dp(mi),
-                _dp(qer),
-                _dp(qei),
-                None,
-                None,
-                _dp(er),
-                _dp(ei),
-                _dp(cr),
-                _dp(ci),
-                _dp(dr),
-                _dp(di),
-            )
-            if e_soa is not None:
-                e_soa = er + 1j * ei  # type: ignore[operator]
-            if curl_soa is not None:
-                curl_soa = cr + 1j * ci  # type: ignore[operator]
-            if div_soa is not None:
-                div_soa = dr + 1j * di  # type: ignore[operator]
+            plan = _get_list1_tile_plan(tree)
+            if plan.has_pairs:
+                assert plan.tz is not None and plan.sz is not None
+                er_list: list[tuple[int, np.ndarray]] = []
+                ei_list: list[tuple[int, np.ndarray]] = []
+                if j_soa is not None:
+                    for ax in range(3):
+                        er_list.append((ax, np.real(j_soa[:, ax, :])))
+                        ei_list.append((ax, np.imag(j_soa[:, ax, :])))
+                if m_soa is not None:
+                    for ax in range(3):
+                        er_list.append((3 + ax, np.real(m_soa[:, ax, :])))
+                        ei_list.append((3 + ax, np.imag(m_soa[:, ax, :])))
+                if qe_soa is not None:
+                    er_list.append((6, np.real(qe_soa)))
+                    ei_list.append((6, np.imag(qe_soa)))
+                den_r = _pack_src_tiles(plan, nd, 8, er_list)
+                den_i = _pack_src_tiles(plan, nd, 8, ei_list)
+                out_r = np.zeros((nd, 7, plan.n_tt, _P2P_W), dtype=np.float64)
+                out_i = np.zeros((nd, 7, plan.n_tt, _P2P_W), dtype=np.float64)
+                kern = _get_classical_native_kernel(
+                    "list1_maxwell3d",
+                    mode=1,
+                    is_static=False,
+                    is_real_k=(float(self.helmholtz_k.imag) == 0.0),
+                )
+                kern(
+                    tx=plan.tx, ty=plan.ty, tz=plan.tz,
+                    sx=plan.sx, sy=plan.sy, sz=plan.sz,
+                    den_r=den_r, den_i=den_i, nbr_tile=plan.nbr_tiles_rows,
+                    kr=float(self.helmholtz_k.real), ki=float(self.helmholtz_k.imag),
+                    scale=self.scale, out_r=out_r, out_i=out_i,
+                )
+                fr = out_r.reshape(nd, 7, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                fi = out_i.reshape(nd, 7, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                if e_soa is not None:
+                    e_soa += fr[:, 0:3, :] + 1j * fi[:, 0:3, :]
+                if curl_soa is not None:
+                    curl_soa += fr[:, 3:6, :] + 1j * fi[:, 3:6, :]
+                if div_soa is not None:
+                    div_soa += fr[:, 6, :] + 1j * fi[:, 6, :]
         else:
             for b in tree.leaf_boxes:
                 bi = int(b)
@@ -12266,89 +6925,40 @@ def maxwell3d_direct_eval(
             want_div=False,
         )
     else:
-        clib = _get_classical_clib()
-        er = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_e else None
-        ei = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_e else None
-        hr = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_h else None
-        hi = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_h else None
-        jr = (
-            None
-            if j_in is None
-            else np.ascontiguousarray(np.real(j_in), dtype=np.float64)
-        )
-        ji = (
-            None
-            if j_in is None
-            else np.ascontiguousarray(np.imag(j_in), dtype=np.float64)
-        )
-        mr = (
-            None
-            if m_in is None
-            else np.ascontiguousarray(np.real(m_in), dtype=np.float64)
-        )
-        mi = (
-            None
-            if m_in is None
-            else np.ascontiguousarray(np.imag(m_in), dtype=np.float64)
-        )
-        qer = (
-            None
-            if qe_in is None
-            else np.ascontiguousarray(np.real(qe_in), dtype=np.float64)
-        )
-        qei = (
-            None
-            if qe_in is None
-            else np.ascontiguousarray(np.imag(qe_in), dtype=np.float64)
-        )
-        qmr = (
-            None
-            if qm_in is None
-            else np.ascontiguousarray(np.real(qm_in), dtype=np.float64)
-        )
-        qmi = (
-            None
-            if qm_in is None
-            else np.ascontiguousarray(np.imag(qm_in), dtype=np.float64)
-        )
-        clib.classical_maxwell3d_direct(
-            0,
-            nd,
-            1 if j_in is not None else 0,
-            1 if m_in is not None else 0,
-            1 if qe_in is not None else 0,
-            1 if qm_in is not None else 0,
-            1 if compute_e else 0,
-            1 if compute_h else 0,
-            0,
-            float(k_c.real),
-            float(k_c.imag),
-            sc,
-            n_src,
-            n_tgt,
-            _dp(np.ascontiguousarray(src_arr[0])),
-            _dp(np.ascontiguousarray(src_arr[1])),
-            _dp(np.ascontiguousarray(src_arr[2])),
-            _dp(np.ascontiguousarray(tgt_arr[0])),
-            _dp(np.ascontiguousarray(tgt_arr[1])),
-            _dp(np.ascontiguousarray(tgt_arr[2])),
-            _dp(jr),
-            _dp(ji),
-            _dp(mr),
-            _dp(mi),
-            _dp(qer),
-            _dp(qei),
-            _dp(qmr),
-            _dp(qmi),
-            _dp(er),
-            _dp(ei),
-            _dp(hr),
-            _dp(hi),
-            None,
-            None,
-        )
-        e_out = None if not compute_e else (er + 1j * ei)  # type: ignore[operator]
-        h_out = None if not compute_h else (hr + 1j * hi)  # type: ignore[operator]
+        aot_lib = _get_classical_aot_lib()
+        e_out = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if compute_e else None
+        h_out = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if compute_h else None
+        if n_src > 0 and n_tgt > 0:
+            (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tgt_arr, 3)
+            den_r = np.zeros((nd, 8, n_src), dtype=np.float64)
+            den_i = np.zeros((nd, 8, n_src), dtype=np.float64)
+            if j_in is not None:
+                den_r[:, 0:3, :] = np.real(j_in)
+                den_i[:, 0:3, :] = np.imag(j_in)
+            if m_in is not None:
+                den_r[:, 3:6, :] = np.real(m_in)
+                den_i[:, 3:6, :] = np.imag(m_in)
+            if qe_in is not None:
+                den_r[:, 6, :] = np.real(qe_in)
+                den_i[:, 6, :] = np.imag(qe_in)
+            if qm_in is not None:
+                den_r[:, 7, :] = np.real(qm_in)
+                den_i[:, 7, :] = np.imag(qm_in)
+            out_r = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            out_i = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            aot_lib.classical_direct_maxwell3d_m0_f64(
+                tx_t, ty_t, tz_t,
+                np.ascontiguousarray(src_arr[0], dtype=np.float64),
+                np.ascontiguousarray(src_arr[1], dtype=np.float64),
+                np.ascontiguousarray(src_arr[2], dtype=np.float64),
+                den_r, den_i, float(k_c.real), float(k_c.imag), sc, out_r, out_i,
+            )
+            fr = out_r.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            fi = out_i.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            if e_out is not None:
+                e_out[:] = fr[:, 0:3, :] + 1j * fi[:, 0:3, :]
+            if h_out is not None:
+                h_out[:] = fr[:, 3:6, :] + 1j * fi[:, 3:6, :]
     if squeezed:
         if e_out is not None:
             e_out = e_out[0]
@@ -12411,82 +7021,40 @@ def em3d_direct_eval(
             want_div=compute_div_e,
         )
     else:
-        clib = _get_classical_clib()
-        er = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_e else None
-        ei = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_e else None
-        cr = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_curl_e else None
-        ci = np.zeros((nd, 3, n_tgt), dtype=np.float64) if compute_curl_e else None
-        dr = np.zeros((nd, n_tgt), dtype=np.float64) if compute_div_e else None
-        di = np.zeros((nd, n_tgt), dtype=np.float64) if compute_div_e else None
-        jr = (
-            None
-            if j_in is None
-            else np.ascontiguousarray(np.real(j_in), dtype=np.float64)
-        )
-        ji = (
-            None
-            if j_in is None
-            else np.ascontiguousarray(np.imag(j_in), dtype=np.float64)
-        )
-        mr = (
-            None
-            if m_in is None
-            else np.ascontiguousarray(np.real(m_in), dtype=np.float64)
-        )
-        mi = (
-            None
-            if m_in is None
-            else np.ascontiguousarray(np.imag(m_in), dtype=np.float64)
-        )
-        qer = (
-            None
-            if qe_in is None
-            else np.ascontiguousarray(np.real(qe_in), dtype=np.float64)
-        )
-        qei = (
-            None
-            if qe_in is None
-            else np.ascontiguousarray(np.imag(qe_in), dtype=np.float64)
-        )
-        clib.classical_maxwell3d_direct(
-            1,
-            nd,
-            1 if j_in is not None else 0,
-            1 if m_in is not None else 0,
-            1 if qe_in is not None else 0,
-            0,
-            1 if compute_e else 0,
-            1 if compute_curl_e else 0,
-            1 if compute_div_e else 0,
-            float(k_c.real),
-            float(k_c.imag),
-            sc,
-            n_src,
-            n_tgt,
-            _dp(np.ascontiguousarray(src_arr[0])),
-            _dp(np.ascontiguousarray(src_arr[1])),
-            _dp(np.ascontiguousarray(src_arr[2])),
-            _dp(np.ascontiguousarray(tgt_arr[0])),
-            _dp(np.ascontiguousarray(tgt_arr[1])),
-            _dp(np.ascontiguousarray(tgt_arr[2])),
-            _dp(jr),
-            _dp(ji),
-            _dp(mr),
-            _dp(mi),
-            _dp(qer),
-            _dp(qei),
-            None,
-            None,
-            _dp(er),
-            _dp(ei),
-            _dp(cr),
-            _dp(ci),
-            _dp(dr),
-            _dp(di),
-        )
-        e_out = None if not compute_e else (er + 1j * ei)  # type: ignore[operator]
-        curl_out = None if not compute_curl_e else (cr + 1j * ci)  # type: ignore[operator]
-        div_out = None if not compute_div_e else (dr + 1j * di)  # type: ignore[operator]
+        aot_lib = _get_classical_aot_lib()
+        e_out = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if compute_e else None
+        curl_out = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if compute_curl_e else None
+        div_out = np.zeros((nd, n_tgt), dtype=np.complex128) if compute_div_e else None
+        if n_src > 0 and n_tgt > 0:
+            (tx_t, ty_t, tz_t), n_tt = _pad_targets_w4(tgt_arr, 3)
+            den_r = np.zeros((nd, 8, n_src), dtype=np.float64)
+            den_i = np.zeros((nd, 8, n_src), dtype=np.float64)
+            if j_in is not None:
+                den_r[:, 0:3, :] = np.real(j_in)
+                den_i[:, 0:3, :] = np.imag(j_in)
+            if m_in is not None:
+                den_r[:, 3:6, :] = np.real(m_in)
+                den_i[:, 3:6, :] = np.imag(m_in)
+            if qe_in is not None:
+                den_r[:, 6, :] = np.real(qe_in)
+                den_i[:, 6, :] = np.imag(qe_in)
+            out_r = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            out_i = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            aot_lib.classical_direct_maxwell3d_m1_f64(
+                tx_t, ty_t, tz_t,
+                np.ascontiguousarray(src_arr[0], dtype=np.float64),
+                np.ascontiguousarray(src_arr[1], dtype=np.float64),
+                np.ascontiguousarray(src_arr[2], dtype=np.float64),
+                den_r, den_i, float(k_c.real), float(k_c.imag), sc, out_r, out_i,
+            )
+            fr = out_r.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            fi = out_i.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            if e_out is not None:
+                e_out[:] = fr[:, 0:3, :] + 1j * fi[:, 0:3, :]
+            if curl_out is not None:
+                curl_out[:] = fr[:, 3:6, :] + 1j * fi[:, 3:6, :]
+            if div_out is not None:
+                div_out[:] = fr[:, 6, :] + 1j * fi[:, 6, :]
     if squeezed:
         if e_out is not None:
             e_out = e_out[0]
@@ -12781,36 +7349,84 @@ class AdaptiveStokes2DFMM:
 
         tn0 = time.perf_counter()
         if self.backend == "c":
-            clib = _get_classical_clib()
-            clib.classical_stokes2d_list1_p2p(
-                nd,
-                1 if f_soa is not None else 0,
-                1 if m_soa is not None else 0,
-                pg,
-                1 if want_p else 0,
-                self.viscosity,
-                sc,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list1_offsets),
-                _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                _dp(tree.src_soa[0]),
-                _dp(tree.src_soa[1]),
-                _dp(tree.tgt_soa[0]),
-                _dp(tree.tgt_soa[1]),
-                _dp(f_soa),
-                _dp(m_soa),
-                _dp(n_soa),
-                _dp(vel_soa),
-                _dp(pres_soa),
-                _dp(grad_soa),
-            )
+            splan = _get_stream2d_list1_plan(tree)
+            if splan.has_pairs:
+                from loopty import Rows
+
+                c_f = 0.5 * sc / self.viscosity
+                c_fp = sc
+                c_s = -2.0 * sc
+                c_sp = 2.0 * sc * self.viscosity
+                bkey = ("stream_list1_stokes2d", c_f, c_fp, c_s, c_sp)
+                cached = splan.bound_cache.get(bkey)
+                if cached is None:
+                    n_nb = splan.n_nbr_total
+                    n_ta = splan.n_tgt_active
+                    fx_b = np.zeros(n_nb, dtype=np.float64)
+                    fy_b = np.zeros(n_nb, dtype=np.float64)
+                    mx_b = np.zeros(n_nb, dtype=np.float64)
+                    my_b = np.zeros(n_nb, dtype=np.float64)
+                    nx_b = np.zeros(n_nb, dtype=np.float64)
+                    ny_b = np.zeros(n_nb, dtype=np.float64)
+                    outs = [np.zeros(n_ta, dtype=np.float64) for _ in range(7)]
+                    kern = _get_classical_native_kernel(
+                        "list1_stokes2d", parallel=splan.n_chunks >= 8
+                    )
+                    bound = kern.bind(
+                        tx=splan.tx_rows,
+                        ty=splan.ty_rows,
+                        sx_nbr=splan.sx_nbr_rows,
+                        sy_nbr=splan.sy_nbr_rows,
+                        fx_nbr=Rows(fx_b, offsets=splan.nbr_offs),
+                        fy_nbr=Rows(fy_b, offsets=splan.nbr_offs),
+                        mx_nbr=Rows(mx_b, offsets=splan.nbr_offs),
+                        my_nbr=Rows(my_b, offsets=splan.nbr_offs),
+                        nx_nbr=Rows(nx_b, offsets=splan.nbr_offs),
+                        ny_nbr=Rows(ny_b, offsets=splan.nbr_offs),
+                        c_f=c_f,
+                        c_fp=c_fp,
+                        c_s=c_s,
+                        c_sp=c_sp,
+                        out0=Rows(outs[0], offsets=splan.tgt_offs),
+                        out1=Rows(outs[1], offsets=splan.tgt_offs),
+                        out2=Rows(outs[2], offsets=splan.tgt_offs),
+                        out3=Rows(outs[3], offsets=splan.tgt_offs),
+                        out4=Rows(outs[4], offsets=splan.tgt_offs),
+                        out5=Rows(outs[5], offsets=splan.tgt_offs),
+                        out6=Rows(outs[6], offsets=splan.tgt_offs),
+                    )
+                    cached = (fx_b, fy_b, mx_b, my_b, nx_b, ny_b, outs, bound)
+                    splan.bound_cache[bkey] = cached
+                fx_b, fy_b, mx_b, my_b, nx_b, ny_b, outs, bound = cached
+                n_idx = splan.nbr_src_idx
+                t_idx = splan.tgt_idx
+                for d in range(nd):
+                    if f_soa is not None:
+                        fx_b[:] = f_soa[d, 0, n_idx]
+                        fy_b[:] = f_soa[d, 1, n_idx]
+                    else:
+                        fx_b.fill(0.0)
+                        fy_b.fill(0.0)
+                    if m_soa is not None and n_soa is not None:
+                        mx_b[:] = m_soa[d, 0, n_idx]
+                        my_b[:] = m_soa[d, 1, n_idx]
+                        nx_b[:] = n_soa[d, 0, n_idx]
+                        ny_b[:] = n_soa[d, 1, n_idx]
+                    else:
+                        mx_b.fill(0.0)
+                        my_b.fill(0.0)
+                        nx_b.fill(0.0)
+                        ny_b.fill(0.0)
+                    bound()
+                    vel_soa[d, 0, t_idx] += outs[0]
+                    vel_soa[d, 1, t_idx] += outs[1]
+                    if pres_soa is not None:
+                        pres_soa[d, t_idx] += outs[2]
+                    if grad_soa is not None:
+                        grad_soa[d, 0, 0, t_idx] += outs[3]
+                        grad_soa[d, 0, 1, t_idx] += outs[4]
+                        grad_soa[d, 1, 0, t_idx] += outs[5]
+                        grad_soa[d, 1, 1, t_idx] += outs[6]
         else:
             for b in tree.leaf_boxes:
                 bi = int(b)
@@ -12942,31 +7558,33 @@ def stokes2d_direct_eval(
             want_p=want_p,
         )
     else:
-        clib = _get_classical_clib()
+        aot_lib = _get_classical_aot_lib()
         vel = np.zeros((nd, 2, n_tgt), dtype=np.float64)
         pres = np.zeros((nd, n_tgt), dtype=np.float64) if want_p else None
         grad = np.zeros((nd, 2, 2, n_tgt), dtype=np.float64) if pg == 2 else None
-        clib.classical_stokes2d_direct(
-            nd,
-            1 if f_in is not None else 0,
-            1 if m_in is not None else 0,
-            pg,
-            1 if want_p else 0,
-            float(viscosity),
-            sc,
-            n_src,
-            n_tgt,
-            _dp(np.ascontiguousarray(src_arr[0])),
-            _dp(np.ascontiguousarray(src_arr[1])),
-            _dp(np.ascontiguousarray(tgt_arr[0])),
-            _dp(np.ascontiguousarray(tgt_arr[1])),
-            _dp(f_in),
-            _dp(m_in),
-            _dp(n_in),
-            _dp(vel),
-            _dp(pres),
-            _dp(grad),
-        )
+        if n_src > 0 and n_tgt > 0:
+            (tx_t, ty_t), n_tt = _pad_targets_w4(tgt_arr, 2)
+            src_den = np.zeros((nd, 6, n_src), dtype=np.float64)
+            if f_in is not None:
+                src_den[:, 0:2, :] = f_in
+            if m_in is not None and n_in is not None:
+                src_den[:, 2:4, :] = m_in
+                src_den[:, 4:6, :] = n_in
+            out_t = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            visc_f = float(viscosity)
+            aot_lib.classical_direct_stokes2d_f64(
+                tx_t, ty_t,
+                np.ascontiguousarray(src_arr[0], dtype=np.float64),
+                np.ascontiguousarray(src_arr[1], dtype=np.float64),
+                src_den,
+                0.5 * sc / visc_f, sc, -2.0 * sc, 2.0 * sc * visc_f, out_t,
+            )
+            flat = out_t.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            vel[:] = flat[:, 0:2, :]
+            if pres is not None:
+                pres[:] = flat[:, 2, :]
+            if grad is not None:
+                grad[:] = flat[:, 3:7, :].reshape(nd, 2, 2, n_tgt)
     if squeezed:
         vel = vel[0]
         if pres is not None:
@@ -13335,33 +7953,63 @@ class AdaptiveBiharmonic2DFMM:
         # Fused List-1 P2P (with include_dip_lin=0 since global polynomial covers all pairs!)
         tn0 = time.perf_counter()
         if self.backend == "c":
-            clib = _get_classical_clib()
-            clib.classical_biharmonic2d_list1_p2p(
-                nd,
-                1 if q_soa is not None else 0,
-                1 if d_soa is not None else 0,
-                pg,
-                sc,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list1_offsets),
-                _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                _dp(tree.src_soa[0]),
-                _dp(tree.src_soa[1]),
-                _dp(tree.tgt_soa[0]),
-                _dp(tree.tgt_soa[1]),
-                _dp(q_soa),
-                _dp(d_soa),
-                _dp(pot_soa),
-                _dp(grad_soa),
-                _dp(hess_soa),
-            )
+            splan = _get_stream2d_list1_plan(tree)
+            if splan.has_pairs:
+                from loopty import Rows
+
+                bkey = ("stream_list1_bh2d_scalar", float(sc))
+                cached = splan.bound_cache.get(bkey)
+                if cached is None:
+                    n_nb = splan.n_nbr_total
+                    n_ta = splan.n_tgt_active
+                    q_b = np.zeros(n_nb, dtype=np.float64)
+                    px_b = np.zeros(n_nb, dtype=np.float64)
+                    py_b = np.zeros(n_nb, dtype=np.float64)
+                    outs = [np.zeros(n_ta, dtype=np.float64) for _ in range(6)]
+                    kern = _get_classical_native_kernel(
+                        "list1_bh2d_scalar", parallel=splan.n_chunks >= 8
+                    )
+                    bound = kern.bind(
+                        tx=splan.tx_rows,
+                        ty=splan.ty_rows,
+                        sx_nbr=splan.sx_nbr_rows,
+                        sy_nbr=splan.sy_nbr_rows,
+                        q_nbr=Rows(q_b, offsets=splan.nbr_offs),
+                        px_nbr=Rows(px_b, offsets=splan.nbr_offs),
+                        py_nbr=Rows(py_b, offsets=splan.nbr_offs),
+                        scale=sc,
+                        out0=Rows(outs[0], offsets=splan.tgt_offs),
+                        out1=Rows(outs[1], offsets=splan.tgt_offs),
+                        out2=Rows(outs[2], offsets=splan.tgt_offs),
+                        out3=Rows(outs[3], offsets=splan.tgt_offs),
+                        out4=Rows(outs[4], offsets=splan.tgt_offs),
+                        out5=Rows(outs[5], offsets=splan.tgt_offs),
+                    )
+                    cached = (q_b, px_b, py_b, outs, bound)
+                    splan.bound_cache[bkey] = cached
+                q_b, px_b, py_b, outs, bound = cached
+                n_idx = splan.nbr_src_idx
+                t_idx = splan.tgt_idx
+                for d in range(nd):
+                    if q_soa is not None:
+                        q_b[:] = q_soa[d, n_idx]
+                    else:
+                        q_b.fill(0.0)
+                    if d_soa is not None:
+                        px_b[:] = d_soa[d, 0, n_idx]
+                        py_b[:] = d_soa[d, 1, n_idx]
+                    else:
+                        px_b.fill(0.0)
+                        py_b.fill(0.0)
+                    bound()
+                    pot_soa[d, t_idx] += outs[0]
+                    if grad_soa is not None:
+                        grad_soa[d, 0, t_idx] += outs[1]
+                        grad_soa[d, 1, t_idx] += outs[2]
+                    if hess_soa is not None:
+                        hess_soa[d, 0, t_idx] += outs[3]
+                        hess_soa[d, 1, t_idx] += outs[4]
+                        hess_soa[d, 2, t_idx] += outs[5]
         else:
             for b in tree.leaf_boxes:
                 bi = int(b)
@@ -13571,102 +8219,19 @@ class AdaptiveBiharmonic2DFMM:
             has_a = 1 if np.any(a_flat != 0.0) else 0
             has_b = 1 if np.any(b_flat != 0.0) else 0
             if self.backend == "c":
-                clib = _get_classical_clib()
-                l3_th = (
-                    int(list3_p2p_threshold)
-                    if list3_p2p_threshold is not None
-                    else max(8, order // 2)
+                f0_f, f1_f, f2_f, t_c = _eval_cauchy2d_far_loopty(
+                    tree, a_flat, b_flat, order=order, pg=pg
                 )
-                l4_th = (
-                    int(list4_p2p_threshold)
-                    if list4_p2p_threshold is not None
-                    else max(8, order // 2)
-                )
-                f0r = np.zeros((3 * nd, tree.n_tgt), dtype=np.float64)
-                f0i = np.zeros((3 * nd, tree.n_tgt), dtype=np.float64)
-                f1r = (
-                    np.zeros((3 * nd, tree.n_tgt), dtype=np.float64)
-                    if pg >= 2
-                    else None
-                )
-                f1i = (
-                    np.zeros((3 * nd, tree.n_tgt), dtype=np.float64)
-                    if pg >= 2
-                    else None
-                )
-                f2r = (
-                    np.zeros((3 * nd, tree.n_tgt), dtype=np.float64)
-                    if pg == 3
-                    else None
-                )
-                f2i = (
-                    np.zeros((3 * nd, tree.n_tgt), dtype=np.float64)
-                    if pg == 3
-                    else None
-                )
-                t_arr = np.zeros(7, dtype=np.float64)
-                ar = np.ascontiguousarray(np.real(a_flat), dtype=np.float64)
-                ai = np.ascontiguousarray(np.imag(a_flat), dtype=np.float64)
-                br = np.ascontiguousarray(np.real(b_flat), dtype=np.float64)
-                bi = np.ascontiguousarray(np.imag(b_flat), dtype=np.float64)
-                rc = clib.classical_cauchy2d_far_eval(
-                    order,
-                    3 * nd,
-                    has_a,
-                    has_b,
-                    pg,
-                    tree.root_extent,
-                    tree.n_boxes,
-                    tree.n_leaves,
-                    tree.max_depth,
-                    tree.n_src,
-                    tree.n_tgt,
-                    l3_th,
-                    l4_th,
-                    _i32p(tree.level),
-                    _i32p(tree.children),
-                    _u8p(tree.is_leaf),
-                    _dp(tree.centers),
-                    _i32p(tree.level_box_starts),
-                    _i32p(tree.leaf_boxes),
-                    _i32p(tree.src_start),
-                    _i32p(tree.src_end),
-                    _i32p(tree.tgt_start),
-                    _i32p(tree.tgt_end),
-                    _i32p(tree.list2_offsets),
-                    _i32p(tree.list2_boxes) if tree.list2_boxes.size else None,
-                    _i32p(tree.list3_offsets),
-                    _i32p(tree.list3_boxes) if tree.list3_boxes.size else None,
-                    _i32p(tree.list4_offsets),
-                    _i32p(tree.list4_boxes) if tree.list4_boxes.size else None,
-                    _dp(tree.src_soa[0]),
-                    _dp(tree.src_soa[1]),
-                    _dp(tree.tgt_soa[0]),
-                    _dp(tree.tgt_soa[1]),
-                    _dp(ar),
-                    _dp(ai),
-                    _dp(br),
-                    _dp(bi),
-                    _dp(f0r),
-                    _dp(f0i),
-                    _dp(f1r),
-                    _dp(f1i),
-                    _dp(f2r),
-                    _dp(f2i),
-                    _dp(t_arr),
-                )
-                if rc != 0:
-                    raise MemoryError("2D Cauchy far-field C allocation failed")
-                f0 = (f0r + 1j * f0i).reshape(nd, 3, tree.n_tgt)
-                f1 = None if pg < 2 else (f1r + 1j * f1i).reshape(nd, 3, tree.n_tgt)  # type: ignore[operator]
-                f2 = None if pg < 3 else (f2r + 1j * f2i).reshape(nd, 3, tree.n_tgt)  # type: ignore[operator]
-                p2m_s += float(t_arr[0])
-                m2m_s += float(t_arr[1])
-                m2l_s += float(t_arr[2])
-                list3_s += float(t_arr[3])
-                list4_s += float(t_arr[4])
-                l2l_s += float(t_arr[5])
-                l2p_s += float(t_arr[6])
+                f0 = f0_f.reshape(nd, 3, tree.n_tgt)
+                f1 = None if f1_f is None else f1_f.reshape(nd, 3, tree.n_tgt)
+                f2 = None if f2_f is None else f2_f.reshape(nd, 3, tree.n_tgt)
+                p2m_s += t_c[0]
+                m2m_s += t_c[1]
+                m2l_s += t_c[2]
+                list3_s += t_c[3]
+                list4_s += t_c[4]
+                l2l_s += t_c[5]
+                l2p_s += t_c[6]
             else:
                 f0_f, f1_f, f2_f, tm = _eval_cauchy2d_far_np(
                     tree,
@@ -13718,123 +8283,31 @@ class AdaptiveBiharmonic2DFMM:
         # Fused List-1 Goursat P2P
         tn0 = time.perf_counter()
         if self.backend == "c":
-            clib = _get_classical_clib()
-            pr = np.ascontiguousarray(np.real(pot_soa), dtype=np.float64)
-            pi = np.ascontiguousarray(np.imag(pot_soa), dtype=np.float64)
-            gr = (
-                np.ascontiguousarray(np.real(grad_soa), dtype=np.float64)
-                if grad_soa is not None
-                else None
-            )
-            gi = (
-                np.ascontiguousarray(np.imag(grad_soa), dtype=np.float64)
-                if grad_soa is not None
-                else None
-            )
-            hr = (
-                np.ascontiguousarray(np.real(hess_soa), dtype=np.float64)
-                if hess_soa is not None
-                else None
-            )
-            hi = (
-                np.ascontiguousarray(np.imag(hess_soa), dtype=np.float64)
-                if hess_soa is not None
-                else None
-            )
-            c1r = (
-                None
-                if c1_s is None
-                else np.ascontiguousarray(np.real(c1_s), dtype=np.float64)
-            )
-            c1i = (
-                None
-                if c1_s is None
-                else np.ascontiguousarray(np.imag(c1_s), dtype=np.float64)
-            )
-            c2r = (
-                None
-                if c2_s is None
-                else np.ascontiguousarray(np.real(c2_s), dtype=np.float64)
-            )
-            c2i = (
-                None
-                if c2_s is None
-                else np.ascontiguousarray(np.imag(c2_s), dtype=np.float64)
-            )
-            d1r = (
-                None
-                if d1_s is None
-                else np.ascontiguousarray(np.real(d1_s), dtype=np.float64)
-            )
-            d1i = (
-                None
-                if d1_s is None
-                else np.ascontiguousarray(np.imag(d1_s), dtype=np.float64)
-            )
-            d2r = (
-                None
-                if d2_s is None
-                else np.ascontiguousarray(np.real(d2_s), dtype=np.float64)
-            )
-            d2i = (
-                None
-                if d2_s is None
-                else np.ascontiguousarray(np.imag(d2_s), dtype=np.float64)
-            )
-            d3r = (
-                None
-                if d3_s is None
-                else np.ascontiguousarray(np.real(d3_s), dtype=np.float64)
-            )
-            d3i = (
-                None
-                if d3_s is None
-                else np.ascontiguousarray(np.imag(d3_s), dtype=np.float64)
-            )
-            clib.classical_bh2d_goursat_list1_p2p(
-                nd,
-                1 if c1_s is not None else 0,
-                1 if c2_s is not None else 0,
-                1 if d1_s is not None else 0,
-                1 if d2_s is not None else 0,
-                1 if d3_s is not None else 0,
-                pg,
-                tree.n_leaves,
-                tree.n_src,
-                tree.n_tgt,
-                _i32p(tree.leaf_boxes),
-                _i32p(tree.src_start),
-                _i32p(tree.src_end),
-                _i32p(tree.tgt_start),
-                _i32p(tree.tgt_end),
-                _i32p(tree.list1_offsets),
-                _i32p(tree.list1_boxes) if tree.list1_boxes.size else None,
-                _dp(tree.src_soa[0]),
-                _dp(tree.src_soa[1]),
-                _dp(tree.tgt_soa[0]),
-                _dp(tree.tgt_soa[1]),
-                _dp(c1r),
-                _dp(c1i),
-                _dp(c2r),
-                _dp(c2i),
-                _dp(d1r),
-                _dp(d1i),
-                _dp(d2r),
-                _dp(d2i),
-                _dp(d3r),
-                _dp(d3i),
-                _dp(pr),
-                _dp(pi),
-                _dp(gr),
-                _dp(gi),
-                _dp(hr),
-                _dp(hi),
-            )
-            pot_soa = pr + 1j * pi
-            if grad_soa is not None:
-                grad_soa = gr + 1j * gi  # type: ignore[operator]
-            if hess_soa is not None:
-                hess_soa = hr + 1j * hi  # type: ignore[operator]
+            plan = _get_list1_tile_plan(tree)
+            if plan.has_pairs:
+                er_list = []
+                ei_list = []
+                for slot, arr in enumerate((c1_s, c2_s, d1_s, d2_s, d3_s)):
+                    if arr is not None:
+                        er_list.append((slot, np.real(arr)))
+                        ei_list.append((slot, np.imag(arr)))
+                den_r = _pack_src_tiles(plan, nd, 5, er_list)
+                den_i = _pack_src_tiles(plan, nd, 5, ei_list)
+                out_r = np.zeros((nd, 7, plan.n_tt, _P2P_W), dtype=np.float64)
+                out_i = np.zeros((nd, 7, plan.n_tt, _P2P_W), dtype=np.float64)
+                kern = _get_classical_native_kernel("list1_bh2d_goursat", pg=3)
+                kern(
+                    tx=plan.tx, ty=plan.ty, sx=plan.sx, sy=plan.sy,
+                    den_r=den_r, den_i=den_i, nbr_tile=plan.nbr_tiles_rows,
+                    out_r=out_r, out_i=out_i,
+                )
+                fr = out_r.reshape(nd, 7, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                fi = out_i.reshape(nd, 7, plan.n_tt * _P2P_W)[:, :, plan.tgt_lane_of_pt]
+                pot_soa += fr[:, 0, :] + 1j * fi[:, 0, :]
+                if grad_soa is not None:
+                    grad_soa += fr[:, 1:4, :] + 1j * fi[:, 1:4, :]
+                if hess_soa is not None:
+                    hess_soa += fr[:, 4:7, :] + 1j * fi[:, 4:7, :]
         else:
             for b in tree.leaf_boxes:
                 bi = int(b)
@@ -13940,28 +8413,31 @@ def biharmonic2d_direct_eval(
             src_arr, tgt_arr, q_in, d_in, scale=sc, pg=pg
         )
     else:
-        clib = _get_classical_clib()
+        aot_lib = _get_classical_aot_lib()
         pot = np.zeros((nd, n_tgt), dtype=np.float64)
         grad = np.zeros((nd, 2, n_tgt), dtype=np.float64) if pg >= 2 else None
         hess = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
-        clib.classical_biharmonic2d_direct(
-            nd,
-            1 if q_in is not None else 0,
-            1 if d_in is not None else 0,
-            pg,
-            sc,
-            n_src,
-            n_tgt,
-            _dp(np.ascontiguousarray(src_arr[0])),
-            _dp(np.ascontiguousarray(src_arr[1])),
-            _dp(np.ascontiguousarray(tgt_arr[0])),
-            _dp(np.ascontiguousarray(tgt_arr[1])),
-            _dp(q_in),
-            _dp(d_in),
-            _dp(pot),
-            _dp(grad),
-            _dp(hess),
-        )
+        if n_src > 0 and n_tgt > 0:
+            (tx_t, ty_t), n_tt = _pad_targets_w4(tgt_arr, 2)
+            src_den = np.zeros((nd, 3, n_src), dtype=np.float64)
+            if q_in is not None:
+                src_den[:, 0, :] = q_in
+            if d_in is not None:
+                src_den[:, 1, :] = d_in[:, 0, :]
+                src_den[:, 2, :] = d_in[:, 1, :]
+            out_t = np.zeros((nd, 6, n_tt, _P2P_W), dtype=np.float64)
+            aot_lib.classical_direct_bh2d_scalar_f64(
+                tx_t, ty_t,
+                np.ascontiguousarray(src_arr[0], dtype=np.float64),
+                np.ascontiguousarray(src_arr[1], dtype=np.float64),
+                src_den, sc, out_t,
+            )
+            flat = out_t.reshape(nd, 6, n_tt * _P2P_W)[:, :, :n_tgt]
+            pot[:] = flat[:, 0, :]
+            if grad is not None:
+                grad[:] = flat[:, 1:3, :]
+            if hess is not None:
+                hess[:] = flat[:, 3:6, :]
     if squeezed:
         pot = pot[0]
         if grad is not None:
@@ -14018,97 +8494,33 @@ def biharmonic2d_goursat_direct_eval(
             src_arr, tgt_arr, c1_in, c2_in, d1_in, d2_in, d3_in, pg=pg
         )
     else:
-        clib = _get_classical_clib()
-        pr = np.zeros((nd, n_tgt), dtype=np.float64)
-        pi = np.zeros((nd, n_tgt), dtype=np.float64)
-        gr = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg >= 2 else None
-        gi = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg >= 2 else None
-        hr = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
-        hi = np.zeros((nd, 3, n_tgt), dtype=np.float64) if pg == 3 else None
-        c1r = (
-            None
-            if c1_in is None
-            else np.ascontiguousarray(np.real(c1_in), dtype=np.float64)
-        )
-        c1i = (
-            None
-            if c1_in is None
-            else np.ascontiguousarray(np.imag(c1_in), dtype=np.float64)
-        )
-        c2r = (
-            None
-            if c2_in is None
-            else np.ascontiguousarray(np.real(c2_in), dtype=np.float64)
-        )
-        c2i = (
-            None
-            if c2_in is None
-            else np.ascontiguousarray(np.imag(c2_in), dtype=np.float64)
-        )
-        d1r = (
-            None
-            if d1_in is None
-            else np.ascontiguousarray(np.real(d1_in), dtype=np.float64)
-        )
-        d1i = (
-            None
-            if d1_in is None
-            else np.ascontiguousarray(np.imag(d1_in), dtype=np.float64)
-        )
-        d2r = (
-            None
-            if d2_in is None
-            else np.ascontiguousarray(np.real(d2_in), dtype=np.float64)
-        )
-        d2i = (
-            None
-            if d2_in is None
-            else np.ascontiguousarray(np.imag(d2_in), dtype=np.float64)
-        )
-        d3r = (
-            None
-            if d3_in is None
-            else np.ascontiguousarray(np.real(d3_in), dtype=np.float64)
-        )
-        d3i = (
-            None
-            if d3_in is None
-            else np.ascontiguousarray(np.imag(d3_in), dtype=np.float64)
-        )
-        clib.classical_bh2d_goursat_direct(
-            nd,
-            1 if c1_in is not None else 0,
-            1 if c2_in is not None else 0,
-            1 if d1_in is not None else 0,
-            1 if d2_in is not None else 0,
-            1 if d3_in is not None else 0,
-            pg,
-            n_src,
-            n_tgt,
-            _dp(np.ascontiguousarray(src_arr[0])),
-            _dp(np.ascontiguousarray(src_arr[1])),
-            _dp(np.ascontiguousarray(tgt_arr[0])),
-            _dp(np.ascontiguousarray(tgt_arr[1])),
-            _dp(c1r),
-            _dp(c1i),
-            _dp(c2r),
-            _dp(c2i),
-            _dp(d1r),
-            _dp(d1i),
-            _dp(d2r),
-            _dp(d2i),
-            _dp(d3r),
-            _dp(d3i),
-            _dp(pr),
-            _dp(pi),
-            _dp(gr),
-            _dp(gi),
-            _dp(hr),
-            _dp(hi),
-        )
-        pot = pr + 1j * pi
-        grad = None if pg < 2 else (gr + 1j * gi)  # type: ignore[operator]
-        hess = None if pg < 3 else (hr + 1j * hi)  # type: ignore[operator]
+        aot_lib = _get_classical_aot_lib()
+        pot = np.zeros((nd, n_tgt), dtype=np.complex128)
+        grad = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if pg >= 2 else None
+        hess = np.zeros((nd, 3, n_tgt), dtype=np.complex128) if pg == 3 else None
+        if n_src > 0 and n_tgt > 0:
+            (tx_t, ty_t), n_tt = _pad_targets_w4(tgt_arr, 2)
+            den_r = np.zeros((nd, 5, n_src), dtype=np.float64)
+            den_i = np.zeros((nd, 5, n_src), dtype=np.float64)
+            for slot, arr in enumerate((c1_in, c2_in, d1_in, d2_in, d3_in)):
+                if arr is not None:
+                    den_r[:, slot, :] = np.real(arr)
+                    den_i[:, slot, :] = np.imag(arr)
+            out_r = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            out_i = np.zeros((nd, 7, n_tt, _P2P_W), dtype=np.float64)
+            aot_lib.classical_direct_bh2d_goursat_f64(
+                tx_t, ty_t,
+                np.ascontiguousarray(src_arr[0], dtype=np.float64),
+                np.ascontiguousarray(src_arr[1], dtype=np.float64),
+                den_r, den_i, out_r, out_i,
+            )
+            fr = out_r.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            fi = out_i.reshape(nd, 7, n_tt * _P2P_W)[:, :, :n_tgt]
+            pot[:] = fr[:, 0, :] + 1j * fi[:, 0, :]
+            if grad is not None:
+                grad[:] = fr[:, 1:4, :] + 1j * fi[:, 1:4, :]
+            if hess is not None:
+                hess[:] = fr[:, 4:7, :] + 1j * fi[:, 4:7, :]
     if squeezed:
         pot = pot[0]
         if grad is not None:

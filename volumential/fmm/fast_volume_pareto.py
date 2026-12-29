@@ -38,10 +38,10 @@ potential evaluators across high polynomial orders ``q = 4..16``:
 
 from __future__ import annotations
 
-import ctypes
 import itertools
 import math
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -51,10 +51,6 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.special import erf, erfc, erfcinv, erfcx, gammainc
 
-from volumential._runtime.native_compile import (
-    DEFAULT_OPENMP_FAST_FLAGS,
-    CachedNativeLibrary,
-)
 from volumential.fmm.list1_sog_table import (
     SOGFlopReport,
     SOGKernelExpansion,
@@ -82,8 +78,7 @@ ParetoSolverKind = Literal["sog_fmm", "native_dmk"]
 
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 _MAX_C_Q: int = 64
-_MAX_C_SH_P: int = 32
-_CC_ENV_VARS: tuple[str, ...] = ("VOLUMENTIAL_CC", "LOOPTY_CC", "CC")
+_MAX_C_SH_P: int = 48
 
 #: Canonical 1D cross-level positive center shifts (in coarser-box units).
 CROSS_LEVEL_SHIFTS_POS: tuple[float, ...] = (0.25, 0.75, 1.25)
@@ -145,3483 +140,111 @@ class ParetoVolumeConfig:
 
 
 # ---------------------------------------------------------------------------
-# 2. Compiled C99 + OpenMP + AVX2/FMA Engine Source & Secure Cache Loader
+# 2. Lazy Loopty Native-C / AOT Kernel Dispatch & Cached Table Helpers
 # ---------------------------------------------------------------------------
 
-_C99_PARETO_SOURCE: str = r"""
-#include <math.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
-#if defined(__AVX2__) && defined(__FMA__)
-#include <immintrin.h>
-#endif
-
-#define MAX_Q 64
-#define MAX_SH_P 32
-
-/* =========================================================================
- * 1. L1-blocked register-blocked AVX2+FMA GEMM micro-kernels
- *    Computes row-major C[M, N] = alpha * A[M, K] * B[K, N] + beta * C[M, N]
- *    with portable scalar C99 fallback when AVX2+FMA is unavailable.
- * ========================================================================= */
-
-#if defined(__AVX2__) && defined(__FMA__)
-static inline void gemm_micro_4x12(int K, double alpha, const double *restrict a0,
-                                   const double *restrict a1,
-                                   const double *restrict a2,
-                                   const double *restrict a3,
-                                   const double *restrict B, int ldb, double beta,
-                                   double *restrict r0, double *restrict r1,
-                                   double *restrict r2, double *restrict r3) {
-    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd(),
-            c02 = _mm256_setzero_pd();
-    __m256d c10 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd(),
-            c12 = _mm256_setzero_pd();
-    __m256d c20 = _mm256_setzero_pd(), c21 = _mm256_setzero_pd(),
-            c22 = _mm256_setzero_pd();
-    __m256d c30 = _mm256_setzero_pd(), c31 = _mm256_setzero_pd(),
-            c32 = _mm256_setzero_pd();
-    for (int k = 0; k < K; ++k) {
-        const double *bk = B + (size_t)k * (size_t)ldb;
-        __m256d b0 = _mm256_loadu_pd(bk);
-        __m256d b1 = _mm256_loadu_pd(bk + 4);
-        __m256d b2 = _mm256_loadu_pd(bk + 8);
-        __m256d av;
-        av = _mm256_set1_pd(a0[k]);
-        c00 = _mm256_fmadd_pd(av, b0, c00);
-        c01 = _mm256_fmadd_pd(av, b1, c01);
-        c02 = _mm256_fmadd_pd(av, b2, c02);
-        av = _mm256_set1_pd(a1[k]);
-        c10 = _mm256_fmadd_pd(av, b0, c10);
-        c11 = _mm256_fmadd_pd(av, b1, c11);
-        c12 = _mm256_fmadd_pd(av, b2, c12);
-        av = _mm256_set1_pd(a2[k]);
-        c20 = _mm256_fmadd_pd(av, b0, c20);
-        c21 = _mm256_fmadd_pd(av, b1, c21);
-        c22 = _mm256_fmadd_pd(av, b2, c22);
-        av = _mm256_set1_pd(a3[k]);
-        c30 = _mm256_fmadd_pd(av, b0, c30);
-        c31 = _mm256_fmadd_pd(av, b1, c31);
-        c32 = _mm256_fmadd_pd(av, b2, c32);
-    }
-    if (alpha != 1.0) {
-        __m256d va = _mm256_set1_pd(alpha);
-        c00 = _mm256_mul_pd(c00, va);
-        c01 = _mm256_mul_pd(c01, va);
-        c02 = _mm256_mul_pd(c02, va);
-        c10 = _mm256_mul_pd(c10, va);
-        c11 = _mm256_mul_pd(c11, va);
-        c12 = _mm256_mul_pd(c12, va);
-        c20 = _mm256_mul_pd(c20, va);
-        c21 = _mm256_mul_pd(c21, va);
-        c22 = _mm256_mul_pd(c22, va);
-        c30 = _mm256_mul_pd(c30, va);
-        c31 = _mm256_mul_pd(c31, va);
-        c32 = _mm256_mul_pd(c32, va);
-    }
-    if (beta == 0.0) {
-        _mm256_storeu_pd(r0, c00);
-        _mm256_storeu_pd(r0 + 4, c01);
-        _mm256_storeu_pd(r0 + 8, c02);
-        _mm256_storeu_pd(r1, c10);
-        _mm256_storeu_pd(r1 + 4, c11);
-        _mm256_storeu_pd(r1 + 8, c12);
-        _mm256_storeu_pd(r2, c20);
-        _mm256_storeu_pd(r2 + 4, c21);
-        _mm256_storeu_pd(r2 + 8, c22);
-        _mm256_storeu_pd(r3, c30);
-        _mm256_storeu_pd(r3 + 4, c31);
-        _mm256_storeu_pd(r3 + 8, c32);
-    } else if (beta == 1.0) {
-        _mm256_storeu_pd(r0, _mm256_add_pd(_mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4, _mm256_add_pd(_mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8, _mm256_add_pd(_mm256_loadu_pd(r0 + 8), c02));
-        _mm256_storeu_pd(r1, _mm256_add_pd(_mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1 + 4, _mm256_add_pd(_mm256_loadu_pd(r1 + 4), c11));
-        _mm256_storeu_pd(r1 + 8, _mm256_add_pd(_mm256_loadu_pd(r1 + 8), c12));
-        _mm256_storeu_pd(r2, _mm256_add_pd(_mm256_loadu_pd(r2), c20));
-        _mm256_storeu_pd(r2 + 4, _mm256_add_pd(_mm256_loadu_pd(r2 + 4), c21));
-        _mm256_storeu_pd(r2 + 8, _mm256_add_pd(_mm256_loadu_pd(r2 + 8), c22));
-        _mm256_storeu_pd(r3, _mm256_add_pd(_mm256_loadu_pd(r3), c30));
-        _mm256_storeu_pd(r3 + 4, _mm256_add_pd(_mm256_loadu_pd(r3 + 4), c31));
-        _mm256_storeu_pd(r3 + 8, _mm256_add_pd(_mm256_loadu_pd(r3 + 8), c32));
-    } else {
-        __m256d vb = _mm256_set1_pd(beta);
-        _mm256_storeu_pd(r0, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 8), c02));
-        _mm256_storeu_pd(r1, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1 + 4), c11));
-        _mm256_storeu_pd(r1 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1 + 8), c12));
-        _mm256_storeu_pd(r2, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r2), c20));
-        _mm256_storeu_pd(r2 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r2 + 4), c21));
-        _mm256_storeu_pd(r2 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r2 + 8), c22));
-        _mm256_storeu_pd(r3, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r3), c30));
-        _mm256_storeu_pd(r3 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r3 + 4), c31));
-        _mm256_storeu_pd(r3 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r3 + 8), c32));
-    }
-}
-
-static inline void gemm_micro_3x12(int K, double alpha, const double *restrict a0,
-                                   const double *restrict a1,
-                                   const double *restrict a2,
-                                   const double *restrict B, int ldb, double beta,
-                                   double *restrict r0, double *restrict r1,
-                                   double *restrict r2) {
-    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd(),
-            c02 = _mm256_setzero_pd();
-    __m256d c10 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd(),
-            c12 = _mm256_setzero_pd();
-    __m256d c20 = _mm256_setzero_pd(), c21 = _mm256_setzero_pd(),
-            c22 = _mm256_setzero_pd();
-    for (int k = 0; k < K; ++k) {
-        const double *bk = B + (size_t)k * (size_t)ldb;
-        __m256d b0 = _mm256_loadu_pd(bk);
-        __m256d b1 = _mm256_loadu_pd(bk + 4);
-        __m256d b2 = _mm256_loadu_pd(bk + 8);
-        __m256d av;
-        av = _mm256_set1_pd(a0[k]);
-        c00 = _mm256_fmadd_pd(av, b0, c00);
-        c01 = _mm256_fmadd_pd(av, b1, c01);
-        c02 = _mm256_fmadd_pd(av, b2, c02);
-        av = _mm256_set1_pd(a1[k]);
-        c10 = _mm256_fmadd_pd(av, b0, c10);
-        c11 = _mm256_fmadd_pd(av, b1, c11);
-        c12 = _mm256_fmadd_pd(av, b2, c12);
-        av = _mm256_set1_pd(a2[k]);
-        c20 = _mm256_fmadd_pd(av, b0, c20);
-        c21 = _mm256_fmadd_pd(av, b1, c21);
-        c22 = _mm256_fmadd_pd(av, b2, c22);
-    }
-    if (alpha != 1.0) {
-        __m256d va = _mm256_set1_pd(alpha);
-        c00 = _mm256_mul_pd(c00, va);
-        c01 = _mm256_mul_pd(c01, va);
-        c02 = _mm256_mul_pd(c02, va);
-        c10 = _mm256_mul_pd(c10, va);
-        c11 = _mm256_mul_pd(c11, va);
-        c12 = _mm256_mul_pd(c12, va);
-        c20 = _mm256_mul_pd(c20, va);
-        c21 = _mm256_mul_pd(c21, va);
-        c22 = _mm256_mul_pd(c22, va);
-    }
-    if (beta == 0.0) {
-        _mm256_storeu_pd(r0, c00);
-        _mm256_storeu_pd(r0 + 4, c01);
-        _mm256_storeu_pd(r0 + 8, c02);
-        _mm256_storeu_pd(r1, c10);
-        _mm256_storeu_pd(r1 + 4, c11);
-        _mm256_storeu_pd(r1 + 8, c12);
-        _mm256_storeu_pd(r2, c20);
-        _mm256_storeu_pd(r2 + 4, c21);
-        _mm256_storeu_pd(r2 + 8, c22);
-    } else if (beta == 1.0) {
-        _mm256_storeu_pd(r0, _mm256_add_pd(_mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4, _mm256_add_pd(_mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8, _mm256_add_pd(_mm256_loadu_pd(r0 + 8), c02));
-        _mm256_storeu_pd(r1, _mm256_add_pd(_mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1 + 4, _mm256_add_pd(_mm256_loadu_pd(r1 + 4), c11));
-        _mm256_storeu_pd(r1 + 8, _mm256_add_pd(_mm256_loadu_pd(r1 + 8), c12));
-        _mm256_storeu_pd(r2, _mm256_add_pd(_mm256_loadu_pd(r2), c20));
-        _mm256_storeu_pd(r2 + 4, _mm256_add_pd(_mm256_loadu_pd(r2 + 4), c21));
-        _mm256_storeu_pd(r2 + 8, _mm256_add_pd(_mm256_loadu_pd(r2 + 8), c22));
-    } else {
-        __m256d vb = _mm256_set1_pd(beta);
-        _mm256_storeu_pd(r0, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 8), c02));
-        _mm256_storeu_pd(r1, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1 + 4), c11));
-        _mm256_storeu_pd(r1 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1 + 8), c12));
-        _mm256_storeu_pd(r2, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r2), c20));
-        _mm256_storeu_pd(r2 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r2 + 4), c21));
-        _mm256_storeu_pd(r2 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r2 + 8), c22));
-    }
-}
-
-static inline void gemm_micro_2x12(int K, double alpha, const double *restrict a0,
-                                   const double *restrict a1,
-                                   const double *restrict B, int ldb, double beta,
-                                   double *restrict r0, double *restrict r1) {
-    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd(),
-            c02 = _mm256_setzero_pd();
-    __m256d c10 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd(),
-            c12 = _mm256_setzero_pd();
-    for (int k = 0; k < K; ++k) {
-        const double *bk = B + (size_t)k * (size_t)ldb;
-        __m256d b0 = _mm256_loadu_pd(bk);
-        __m256d b1 = _mm256_loadu_pd(bk + 4);
-        __m256d b2 = _mm256_loadu_pd(bk + 8);
-        __m256d av = _mm256_set1_pd(a0[k]);
-        c00 = _mm256_fmadd_pd(av, b0, c00);
-        c01 = _mm256_fmadd_pd(av, b1, c01);
-        c02 = _mm256_fmadd_pd(av, b2, c02);
-        av = _mm256_set1_pd(a1[k]);
-        c10 = _mm256_fmadd_pd(av, b0, c10);
-        c11 = _mm256_fmadd_pd(av, b1, c11);
-        c12 = _mm256_fmadd_pd(av, b2, c12);
-    }
-    if (alpha != 1.0) {
-        __m256d va = _mm256_set1_pd(alpha);
-        c00 = _mm256_mul_pd(c00, va);
-        c01 = _mm256_mul_pd(c01, va);
-        c02 = _mm256_mul_pd(c02, va);
-        c10 = _mm256_mul_pd(c10, va);
-        c11 = _mm256_mul_pd(c11, va);
-        c12 = _mm256_mul_pd(c12, va);
-    }
-    if (beta == 0.0) {
-        _mm256_storeu_pd(r0, c00);
-        _mm256_storeu_pd(r0 + 4, c01);
-        _mm256_storeu_pd(r0 + 8, c02);
-        _mm256_storeu_pd(r1, c10);
-        _mm256_storeu_pd(r1 + 4, c11);
-        _mm256_storeu_pd(r1 + 8, c12);
-    } else if (beta == 1.0) {
-        _mm256_storeu_pd(r0, _mm256_add_pd(_mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4, _mm256_add_pd(_mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8, _mm256_add_pd(_mm256_loadu_pd(r0 + 8), c02));
-        _mm256_storeu_pd(r1, _mm256_add_pd(_mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1 + 4, _mm256_add_pd(_mm256_loadu_pd(r1 + 4), c11));
-        _mm256_storeu_pd(r1 + 8, _mm256_add_pd(_mm256_loadu_pd(r1 + 8), c12));
-    } else {
-        __m256d vb = _mm256_set1_pd(beta);
-        _mm256_storeu_pd(r0, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 8), c02));
-        _mm256_storeu_pd(r1, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1 + 4), c11));
-        _mm256_storeu_pd(r1 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r1 + 8), c12));
-    }
-}
-
-static inline void gemm_micro_1x12(int K, double alpha, const double *restrict a0,
-                                   const double *restrict B, int ldb, double beta,
-                                   double *restrict r0) {
-    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd(),
-            c02 = _mm256_setzero_pd();
-    for (int k = 0; k < K; ++k) {
-        const double *bk = B + (size_t)k * (size_t)ldb;
-        __m256d av = _mm256_set1_pd(a0[k]);
-        c00 = _mm256_fmadd_pd(av, _mm256_loadu_pd(bk), c00);
-        c01 = _mm256_fmadd_pd(av, _mm256_loadu_pd(bk + 4), c01);
-        c02 = _mm256_fmadd_pd(av, _mm256_loadu_pd(bk + 8), c02);
-    }
-    if (alpha != 1.0) {
-        __m256d va = _mm256_set1_pd(alpha);
-        c00 = _mm256_mul_pd(c00, va);
-        c01 = _mm256_mul_pd(c01, va);
-        c02 = _mm256_mul_pd(c02, va);
-    }
-    if (beta == 0.0) {
-        _mm256_storeu_pd(r0, c00);
-        _mm256_storeu_pd(r0 + 4, c01);
-        _mm256_storeu_pd(r0 + 8, c02);
-    } else if (beta == 1.0) {
-        _mm256_storeu_pd(r0, _mm256_add_pd(_mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4, _mm256_add_pd(_mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8, _mm256_add_pd(_mm256_loadu_pd(r0 + 8), c02));
-    } else {
-        __m256d vb = _mm256_set1_pd(beta);
-        _mm256_storeu_pd(r0, _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0 + 4,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 4), c01));
-        _mm256_storeu_pd(r0 + 8,
-                         _mm256_fmadd_pd(vb, _mm256_loadu_pd(r0 + 8), c02));
-    }
-}
-#endif
-
-static void gemm_rm_f64(int M, int N, int K, double alpha,
-                        const double *restrict A, int lda,
-                        const double *restrict B, int ldb, double beta,
-                        double *restrict C, int ldc) {
-    if (M <= 0 || N <= 0)
-        return;
-    if (K <= 0) {
-        if (beta == 0.0) {
-            for (int i = 0; i < M; ++i) {
-                memset(C + (size_t)i * (size_t)ldc, 0, (size_t)N * sizeof(double));
-            }
-        } else if (beta != 1.0) {
-            for (int i = 0; i < M; ++i) {
-                double *cr = C + (size_t)i * (size_t)ldc;
-                for (int j = 0; j < N; ++j)
-                    cr[j] *= beta;
-            }
-        }
-        return;
-    }
-
-#if defined(__AVX2__) && defined(__FMA__)
-    const int NC = (K <= 16) ? 192 : 96;
-    for (int jc = 0; jc < N; jc += NC) {
-        int nb = (jc + NC <= N) ? NC : (N - jc);
-        int i = 0;
-        for (; i + 4 <= M; i += 4) {
-            const double *a0 = A + (size_t)(i + 0) * (size_t)lda;
-            const double *a1 = A + (size_t)(i + 1) * (size_t)lda;
-            const double *a2 = A + (size_t)(i + 2) * (size_t)lda;
-            const double *a3 = A + (size_t)(i + 3) * (size_t)lda;
-            double *c0 = C + (size_t)(i + 0) * (size_t)ldc + jc;
-            double *c1 = C + (size_t)(i + 1) * (size_t)ldc + jc;
-            double *c2 = C + (size_t)(i + 2) * (size_t)ldc + jc;
-            double *c3 = C + (size_t)(i + 3) * (size_t)ldc + jc;
-            int j = 0;
-            for (; j + 12 <= nb; j += 12) {
-                gemm_micro_4x12(K, alpha, a0, a1, a2, a3, B + jc + j, ldb, beta,
-                                c0 + j, c1 + j, c2 + j, c3 + j);
-            }
-            for (; j + 4 <= nb; j += 4) {
-                __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-                __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
-                for (int k = 0; k < K; ++k) {
-                    __m256d bv =
-                        _mm256_loadu_pd(B + (size_t)k * (size_t)ldb + jc + j);
-                    s0 = _mm256_fmadd_pd(_mm256_set1_pd(a0[k]), bv, s0);
-                    s1 = _mm256_fmadd_pd(_mm256_set1_pd(a1[k]), bv, s1);
-                    s2 = _mm256_fmadd_pd(_mm256_set1_pd(a2[k]), bv, s2);
-                    s3 = _mm256_fmadd_pd(_mm256_set1_pd(a3[k]), bv, s3);
-                }
-                if (alpha != 1.0) {
-                    __m256d va = _mm256_set1_pd(alpha);
-                    s0 = _mm256_mul_pd(s0, va);
-                    s1 = _mm256_mul_pd(s1, va);
-                    s2 = _mm256_mul_pd(s2, va);
-                    s3 = _mm256_mul_pd(s3, va);
-                }
-                if (beta == 0.0) {
-                    _mm256_storeu_pd(c0 + j, s0);
-                    _mm256_storeu_pd(c1 + j, s1);
-                    _mm256_storeu_pd(c2 + j, s2);
-                    _mm256_storeu_pd(c3 + j, s3);
-                } else {
-                    __m256d vb = _mm256_set1_pd(beta);
-                    _mm256_storeu_pd(
-                        c0 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c0 + j), s0));
-                    _mm256_storeu_pd(
-                        c1 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c1 + j), s1));
-                    _mm256_storeu_pd(
-                        c2 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c2 + j), s2));
-                    _mm256_storeu_pd(
-                        c3 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c3 + j), s3));
-                }
-            }
-            for (; j < nb; ++j) {
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                for (int k = 0; k < K; ++k) {
-                    double bv = B[(size_t)k * (size_t)ldb + jc + j];
-                    s0 += a0[k] * bv;
-                    s1 += a1[k] * bv;
-                    s2 += a2[k] * bv;
-                    s3 += a3[k] * bv;
-                }
-                c0[j] = (beta == 0.0) ? alpha * s0 : beta * c0[j] + alpha * s0;
-                c1[j] = (beta == 0.0) ? alpha * s1 : beta * c1[j] + alpha * s1;
-                c2[j] = (beta == 0.0) ? alpha * s2 : beta * c2[j] + alpha * s2;
-                c3[j] = (beta == 0.0) ? alpha * s3 : beta * c3[j] + alpha * s3;
-            }
-        }
-        int rem = M - i;
-        if (rem == 3) {
-            const double *a0 = A + (size_t)(i + 0) * (size_t)lda;
-            const double *a1 = A + (size_t)(i + 1) * (size_t)lda;
-            const double *a2 = A + (size_t)(i + 2) * (size_t)lda;
-            double *c0 = C + (size_t)(i + 0) * (size_t)ldc + jc;
-            double *c1 = C + (size_t)(i + 1) * (size_t)ldc + jc;
-            double *c2 = C + (size_t)(i + 2) * (size_t)ldc + jc;
-            int j = 0;
-            for (; j + 12 <= nb; j += 12) {
-                gemm_micro_3x12(K, alpha, a0, a1, a2, B + jc + j, ldb, beta,
-                                c0 + j, c1 + j, c2 + j);
-            }
-            for (; j + 4 <= nb; j += 4) {
-                __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd(),
-                        s2 = _mm256_setzero_pd();
-                for (int k = 0; k < K; ++k) {
-                    __m256d bv =
-                        _mm256_loadu_pd(B + (size_t)k * (size_t)ldb + jc + j);
-                    s0 = _mm256_fmadd_pd(_mm256_set1_pd(a0[k]), bv, s0);
-                    s1 = _mm256_fmadd_pd(_mm256_set1_pd(a1[k]), bv, s1);
-                    s2 = _mm256_fmadd_pd(_mm256_set1_pd(a2[k]), bv, s2);
-                }
-                if (alpha != 1.0) {
-                    __m256d va = _mm256_set1_pd(alpha);
-                    s0 = _mm256_mul_pd(s0, va);
-                    s1 = _mm256_mul_pd(s1, va);
-                    s2 = _mm256_mul_pd(s2, va);
-                }
-                if (beta == 0.0) {
-                    _mm256_storeu_pd(c0 + j, s0);
-                    _mm256_storeu_pd(c1 + j, s1);
-                    _mm256_storeu_pd(c2 + j, s2);
-                } else {
-                    __m256d vb = _mm256_set1_pd(beta);
-                    _mm256_storeu_pd(
-                        c0 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c0 + j), s0));
-                    _mm256_storeu_pd(
-                        c1 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c1 + j), s1));
-                    _mm256_storeu_pd(
-                        c2 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c2 + j), s2));
-                }
-            }
-            for (; j < nb; ++j) {
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0;
-                for (int k = 0; k < K; ++k) {
-                    double bv = B[(size_t)k * (size_t)ldb + jc + j];
-                    s0 += a0[k] * bv;
-                    s1 += a1[k] * bv;
-                    s2 += a2[k] * bv;
-                }
-                c0[j] = (beta == 0.0) ? alpha * s0 : beta * c0[j] + alpha * s0;
-                c1[j] = (beta == 0.0) ? alpha * s1 : beta * c1[j] + alpha * s1;
-                c2[j] = (beta == 0.0) ? alpha * s2 : beta * c2[j] + alpha * s2;
-            }
-        } else if (rem == 2) {
-            const double *a0 = A + (size_t)(i + 0) * (size_t)lda;
-            const double *a1 = A + (size_t)(i + 1) * (size_t)lda;
-            double *c0 = C + (size_t)(i + 0) * (size_t)ldc + jc;
-            double *c1 = C + (size_t)(i + 1) * (size_t)ldc + jc;
-            int j = 0;
-            for (; j + 12 <= nb; j += 12) {
-                gemm_micro_2x12(K, alpha, a0, a1, B + jc + j, ldb, beta, c0 + j,
-                                c1 + j);
-            }
-            for (; j + 4 <= nb; j += 4) {
-                __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-                for (int k = 0; k < K; ++k) {
-                    __m256d bv =
-                        _mm256_loadu_pd(B + (size_t)k * (size_t)ldb + jc + j);
-                    s0 = _mm256_fmadd_pd(_mm256_set1_pd(a0[k]), bv, s0);
-                    s1 = _mm256_fmadd_pd(_mm256_set1_pd(a1[k]), bv, s1);
-                }
-                if (alpha != 1.0) {
-                    __m256d va = _mm256_set1_pd(alpha);
-                    s0 = _mm256_mul_pd(s0, va);
-                    s1 = _mm256_mul_pd(s1, va);
-                }
-                if (beta == 0.0) {
-                    _mm256_storeu_pd(c0 + j, s0);
-                    _mm256_storeu_pd(c1 + j, s1);
-                } else {
-                    __m256d vb = _mm256_set1_pd(beta);
-                    _mm256_storeu_pd(
-                        c0 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c0 + j), s0));
-                    _mm256_storeu_pd(
-                        c1 + j, _mm256_fmadd_pd(vb, _mm256_loadu_pd(c1 + j), s1));
-                }
-            }
-            for (; j < nb; ++j) {
-                double s0 = 0.0, s1 = 0.0;
-                for (int k = 0; k < K; ++k) {
-                    double bv = B[(size_t)k * (size_t)ldb + jc + j];
-                    s0 += a0[k] * bv;
-                    s1 += a1[k] * bv;
-                }
-                c0[j] = (beta == 0.0) ? alpha * s0 : beta * c0[j] + alpha * s0;
-                c1[j] = (beta == 0.0) ? alpha * s1 : beta * c1[j] + alpha * s1;
-            }
-        } else if (rem == 1) {
-            const double *a0 = A + (size_t)i * (size_t)lda;
-            double *c0 = C + (size_t)i * (size_t)ldc + jc;
-            int j = 0;
-            for (; j + 12 <= nb; j += 12) {
-                gemm_micro_1x12(K, alpha, a0, B + jc + j, ldb, beta, c0 + j);
-            }
-            for (; j + 4 <= nb; j += 4) {
-                __m256d s0 = _mm256_setzero_pd();
-                for (int k = 0; k < K; ++k) {
-                    s0 = _mm256_fmadd_pd(
-                        _mm256_set1_pd(a0[k]),
-                        _mm256_loadu_pd(B + (size_t)k * (size_t)ldb + jc + j), s0);
-                }
-                if (alpha != 1.0)
-                    s0 = _mm256_mul_pd(s0, _mm256_set1_pd(alpha));
-                if (beta == 0.0) {
-                    _mm256_storeu_pd(c0 + j, s0);
-                } else {
-                    _mm256_storeu_pd(c0 + j,
-                                     _mm256_fmadd_pd(_mm256_set1_pd(beta),
-                                                     _mm256_loadu_pd(c0 + j), s0));
-                }
-            }
-            for (; j < nb; ++j) {
-                double s0 = 0.0;
-                for (int k = 0; k < K; ++k)
-                    s0 += a0[k] * B[(size_t)k * (size_t)ldb + jc + j];
-                c0[j] = (beta == 0.0) ? alpha * s0 : beta * c0[j] + alpha * s0;
-            }
-        }
-    }
-#else
-    const int NC = 128;
-    for (int jc = 0; jc < N; jc += NC) {
-        int nb = (jc + NC <= N) ? NC : (N - jc);
-        for (int i = 0; i < M; ++i) {
-            const double *ar = A + (size_t)i * (size_t)lda;
-            double *cr = C + (size_t)i * (size_t)ldc + jc;
-            if (beta == 0.0) {
-                for (int j = 0; j < nb; ++j)
-                    cr[j] = 0.0;
-            } else if (beta != 1.0) {
-                for (int j = 0; j < nb; ++j)
-                    cr[j] *= beta;
-            }
-            for (int k = 0; k < K; ++k) {
-                double aik = alpha * ar[k];
-                const double *bk = B + (size_t)k * (size_t)ldb + jc;
-                for (int j = 0; j < nb; ++j)
-                    cr[j] += aik * bk[j];
-            }
-        }
-    }
-#endif
-}
-
-/* OpenMP row-tiled wrapper around AVX2+FMA gemm_rm_f64 for P2M and L2P */
-void pareto_batched_matmul_f64(int M, int N, int K, const double *restrict A,
-                               const double *restrict B, int accumulate,
-                               double *restrict C) {
-    if (M <= 0 || N <= 0 || K <= 0)
-        return;
-    const double beta = accumulate ? 1.0 : 0.0;
-    const int MB = 16;
-#pragma omp parallel for schedule(static) if (M >= 8)
-    for (int i0 = 0; i0 < M; i0 += MB) {
-        int mb = (i0 + MB <= M) ? MB : (M - i0);
-        gemm_rm_f64(mb, N, K, 1.0, A + (size_t)i0 * (size_t)K, K, B, N, beta,
-                    C + (size_t)i0 * (size_t)N, N);
-    }
-}
-
-/* =========================================================================
- * 2. Fast C99+OpenMP 1D localized Gaussian box-integral quadrature
- *    Computes int_{-0.5}^{0.5} exp(-alpha * (shift + scale_t*xi[i] - scale_s*y)^2)
- *             * L_j(y) * scale_s dy
- * ========================================================================= */
-
-static inline void eval_lagrange_1d_pt(int q, const double *restrict xi,
-                                       const double *restrict bw, double x,
-                                       double *restrict l_out) {
-    double sum_w = 0.0;
-    for (int j = 0; j < q; ++j) {
-        double d = x - xi[j];
-        if (fabs(d) < 1.0e-14) {
-            for (int k = 0; k < q; ++k)
-                l_out[k] = 0.0;
-            l_out[j] = 1.0;
-            return;
-        }
-        double t = bw[j] / d;
-        l_out[j] = t;
-        sum_w += t;
-    }
-    double inv_s = 1.0 / sum_w;
-    for (int j = 0; j < q; ++j)
-        l_out[j] *= inv_s;
-}
-
-void pareto_build_1d_gauss_mats(int q, int n_alphas, const double *restrict alphas,
-                                int n_shifts, const double *restrict shifts,
-                                double scale_t, double scale_s,
-                                const double *restrict xi,
-                                const double *restrict bw, int n_gl,
-                                const double *restrict gx,
-                                const double *restrict gw,
-                                double *restrict out_mats) {
-    /* out_mats has shape (n_shifts, n_alphas, q, q) */
-    const size_t q2 = (size_t)q * (size_t)q;
-    const int total = n_shifts * n_alphas;
-#pragma omp parallel for schedule(dynamic, 2) if (total >= 16)
-    for (int idx = 0; idx < total; ++idx) {
-        const int is = idx / n_alphas;
-        const int m = idx % n_alphas;
-        const double alpha = alphas[m];
-        const double sh = shifts[is];
-        double *mat = out_mats + ((size_t)is * (size_t)n_alphas + (size_t)m) * q2;
-        memset(mat, 0, q2 * sizeof(double));
-        const double eff_alpha = alpha * scale_s * scale_s;
-        const double sigma =
-            (eff_alpha > 1.0e-12) ? (1.0 / sqrt(eff_alpha)) : 1.0e6;
-        const double r_cut = 6.5 * sigma;
-        double lvals[MAX_Q];
-        double cuts[8];
-        for (int i = 0; i < q; ++i) {
-            const double c_y = (sh + scale_t * xi[i]) / scale_s;
-            const double lo = (c_y - r_cut > -0.5) ? (c_y - r_cut) : -0.5;
-            const double hi = (c_y + r_cut < 0.5) ? (c_y + r_cut) : 0.5;
-            if (hi <= lo)
-                continue;
-            int n_cuts = 0;
-            cuts[n_cuts++] = lo;
-            if (eff_alpha > 1.5) {
-                double p0 = c_y - 2.0 * sigma;
-                double p1 = c_y;
-                double p2 = c_y + 2.0 * sigma;
-                if (p0 > lo && p0 < hi)
-                    cuts[n_cuts++] = p0;
-                if (p1 > lo && p1 < hi)
-                    cuts[n_cuts++] = p1;
-                if (p2 > lo && p2 < hi)
-                    cuts[n_cuts++] = p2;
-            }
-            cuts[n_cuts++] = hi;
-            double *row = mat + (size_t)i * (size_t)q;
-            for (int ip = 0; ip < n_cuts - 1; ++ip) {
-                const double a = cuts[ip];
-                const double b = cuts[ip + 1];
-                const double mid = 0.5 * (a + b);
-                const double half = 0.5 * (b - a);
-                for (int ig = 0; ig < n_gl; ++ig) {
-                    const double y = mid + half * gx[ig];
-                    const double diff = (sh + scale_t * xi[i]) - scale_s * y;
-                    const double arg = alpha * diff * diff;
-                    if (arg > 680.0)
-                        continue;
-                    const double w = half * gw[ig] * scale_s * exp(-arg);
-                    if (fabs(w) < 1.0e-300)
-                        continue;
-                    eval_lagrange_1d_pt(q, xi, bw, y, lvals);
-                    for (int j = 0; j < q; ++j) {
-                        row[j] += w * lvals[j];
-                    }
-                }
-            }
-            for (int j = 0; j < q; ++j) {
-                if (fabs(row[j]) < 1.0e-300)
-                    row[j] = 0.0;
-            }
-        }
-    }
-}
-
-/* =========================================================================
- * 3. Batched Parity-Folded + Low-Rank/Dense 1D Separable SOG Sweep Engine
- *    Works on BOTH uniform 3D grids and sparse adaptive octree levels!
- * ========================================================================= */
-
-static inline void fold_parity_batch_f64(int q, int q_ev, int q_od, int N,
-                                         const double *restrict X,
-                                         double *restrict Ve,
-                                         double *restrict Vo) {
-    const int q_half = q >> 1;
-    for (int j = 0; j < q_half; ++j) {
-        const double *xa = X + (size_t)j * (size_t)N;
-        const double *xb = X + (size_t)(q - 1 - j) * (size_t)N;
-        double *ve = Ve + (size_t)j * (size_t)N;
-        double *vo = Vo + (size_t)j * (size_t)N;
-        int p = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-        for (; p + 4 <= N; p += 4) {
-            __m256d va = _mm256_loadu_pd(xa + p);
-            __m256d vb = _mm256_loadu_pd(xb + p);
-            _mm256_storeu_pd(ve + p, _mm256_add_pd(va, vb));
-            _mm256_storeu_pd(vo + p, _mm256_sub_pd(va, vb));
-        }
-#endif
-        for (; p < N; ++p) {
-            ve[p] = xa[p] + xb[p];
-            vo[p] = xa[p] - xb[p];
-        }
-    }
-    if (q & 1) {
-        memcpy(Ve + (size_t)q_half * (size_t)N, X + (size_t)q_half * (size_t)N,
-               (size_t)N * sizeof(double));
-    }
-    (void)q_ev;
-    (void)q_od;
-}
-
-static inline void unfold_parity_batch_f64(int q, int q_ev, int q_od, int N,
-                                           const double *restrict Ye,
-                                           const double *restrict Yo,
-                                           double *restrict Y) {
-    const int q_half = q >> 1;
-    for (int i = 0; i < q_half; ++i) {
-        const double *ye = Ye + (size_t)i * (size_t)N;
-        const double *yo = Yo + (size_t)i * (size_t)N;
-        double *ya = Y + (size_t)i * (size_t)N;
-        double *yb = Y + (size_t)(q - 1 - i) * (size_t)N;
-        int p = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-        for (; p + 4 <= N; p += 4) {
-            __m256d ve = _mm256_loadu_pd(ye + p);
-            __m256d vo = _mm256_loadu_pd(yo + p);
-            _mm256_storeu_pd(ya + p, _mm256_add_pd(ve, vo));
-            _mm256_storeu_pd(yb + p, _mm256_sub_pd(ve, vo));
-        }
-#endif
-        for (; p < N; ++p) {
-            ya[p] = ye[p] + yo[p];
-            yb[p] = ye[p] - yo[p];
-        }
-    }
-    if (q & 1) {
-        memcpy(Y + (size_t)q_half * (size_t)N, Ye + (size_t)q_half * (size_t)N,
-               (size_t)N * sizeof(double));
-    }
-    (void)q_ev;
-    (void)q_od;
-}
-
-static inline void apply_parity_batch_f64(int q, int q_ev, int q_od, int N,
-                                          const double *restrict E,
-                                          const double *restrict O,
-                                          const double *restrict X,
-                                          double *restrict Y, double *restrict Ve,
-                                          double *restrict Vo, double *restrict Ye,
-                                          double *restrict Yo) {
-    fold_parity_batch_f64(q, q_ev, q_od, N, X, Ve, Vo);
-    gemm_rm_f64(q_ev, N, q_ev, 1.0, E, q_ev, Ve, N, 0.0, Ye, N);
-    if (q_od > 0) {
-        gemm_rm_f64(q_od, N, q_od, 1.0, O, q_od, Vo, N, 0.0, Yo, N);
-    }
-    unfold_parity_batch_f64(q, q_ev, q_od, N, Ye, Yo, Y);
-}
-
-/* Single-box cyclic transpose: src[q, q^2] -> dst[q^2, q] with 4x4 AVX2 blocking
- */
-static inline void cyclic_transpose_box_f64(int q, const double *restrict src,
-                                            double *restrict dst) {
-    const int q2 = q * q;
-    int a = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-    for (; a + 4 <= q; a += 4) {
-        const double *r0 = src + (size_t)(a + 0) * (size_t)q2;
-        const double *r1 = src + (size_t)(a + 1) * (size_t)q2;
-        const double *r2 = src + (size_t)(a + 2) * (size_t)q2;
-        const double *r3 = src + (size_t)(a + 3) * (size_t)q2;
-        int p = 0;
-        for (; p + 4 <= q2; p += 4) {
-            __m256d v0 = _mm256_loadu_pd(r0 + p);
-            __m256d v1 = _mm256_loadu_pd(r1 + p);
-            __m256d v2 = _mm256_loadu_pd(r2 + p);
-            __m256d v3 = _mm256_loadu_pd(r3 + p);
-            __m256d t0 = _mm256_unpacklo_pd(v0, v1);
-            __m256d t1 = _mm256_unpackhi_pd(v0, v1);
-            __m256d t2 = _mm256_unpacklo_pd(v2, v3);
-            __m256d t3 = _mm256_unpackhi_pd(v2, v3);
-            _mm256_storeu_pd(dst + (size_t)(p + 0) * (size_t)q + a,
-                             _mm256_permute2f128_pd(t0, t2, 0x20));
-            _mm256_storeu_pd(dst + (size_t)(p + 1) * (size_t)q + a,
-                             _mm256_permute2f128_pd(t1, t3, 0x20));
-            _mm256_storeu_pd(dst + (size_t)(p + 2) * (size_t)q + a,
-                             _mm256_permute2f128_pd(t0, t2, 0x31));
-            _mm256_storeu_pd(dst + (size_t)(p + 3) * (size_t)q + a,
-                             _mm256_permute2f128_pd(t1, t3, 0x31));
-        }
-        for (; p < q2; ++p) {
-            double *dp = dst + (size_t)p * (size_t)q + a;
-            dp[0] = r0[p];
-            dp[1] = r1[p];
-            dp[2] = r2[p];
-            dp[3] = r3[p];
-        }
-    }
-#endif
-    for (; a < q; ++a) {
-        const double *sa = src + (size_t)a * (size_t)q2;
-        for (int p = 0; p < q2; ++p)
-            dst[(size_t)p * (size_t)q + (size_t)a] = sa[p];
-    }
-}
-
-/* Single-box cyclic accumulate: dst[q^2, q] += w * transpose(src[q, q^2]) */
-static inline void cyclic_accum_box_f64(int q, double w,
-                                        const double *restrict src,
-                                        double *restrict dst) {
-    const int q2 = q * q;
-    int a = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-    const __m256d vw = _mm256_set1_pd(w);
-    for (; a + 4 <= q; a += 4) {
-        const double *r0 = src + (size_t)(a + 0) * (size_t)q2;
-        const double *r1 = src + (size_t)(a + 1) * (size_t)q2;
-        const double *r2 = src + (size_t)(a + 2) * (size_t)q2;
-        const double *r3 = src + (size_t)(a + 3) * (size_t)q2;
-        int p = 0;
-        for (; p + 4 <= q2; p += 4) {
-            __m256d v0 = _mm256_loadu_pd(r0 + p);
-            __m256d v1 = _mm256_loadu_pd(r1 + p);
-            __m256d v2 = _mm256_loadu_pd(r2 + p);
-            __m256d v3 = _mm256_loadu_pd(r3 + p);
-            __m256d t0 = _mm256_unpacklo_pd(v0, v1);
-            __m256d t1 = _mm256_unpackhi_pd(v0, v1);
-            __m256d t2 = _mm256_unpacklo_pd(v2, v3);
-            __m256d t3 = _mm256_unpackhi_pd(v2, v3);
-            double *d0 = dst + (size_t)(p + 0) * (size_t)q + a;
-            double *d1 = dst + (size_t)(p + 1) * (size_t)q + a;
-            double *d2 = dst + (size_t)(p + 2) * (size_t)q + a;
-            double *d3 = dst + (size_t)(p + 3) * (size_t)q + a;
-            _mm256_storeu_pd(
-                d0, _mm256_fmadd_pd(vw, _mm256_permute2f128_pd(t0, t2, 0x20),
-                                    _mm256_loadu_pd(d0)));
-            _mm256_storeu_pd(
-                d1, _mm256_fmadd_pd(vw, _mm256_permute2f128_pd(t1, t3, 0x20),
-                                    _mm256_loadu_pd(d1)));
-            _mm256_storeu_pd(
-                d2, _mm256_fmadd_pd(vw, _mm256_permute2f128_pd(t0, t2, 0x31),
-                                    _mm256_loadu_pd(d2)));
-            _mm256_storeu_pd(
-                d3, _mm256_fmadd_pd(vw, _mm256_permute2f128_pd(t1, t3, 0x31),
-                                    _mm256_loadu_pd(d3)));
-        }
-        for (; p < q2; ++p) {
-            double *dp = dst + (size_t)p * (size_t)q + a;
-            dp[0] += w * r0[p];
-            dp[1] += w * r1[p];
-            dp[2] += w * r2[p];
-            dp[3] += w * r3[p];
-        }
-    }
-#endif
-    for (; a < q; ++a) {
-        const double *sa = src + (size_t)a * (size_t)q2;
-        for (int p = 0; p < q2; ++p)
-            dst[(size_t)p * (size_t)q + (size_t)a] += w * sa[p];
-    }
-}
-
-/* Single-box 3D Laplacian directly on contiguous box X[q, q^2] -> dst[q, q^2] */
-static void apply_laplacian_box_f64(int q, int q_ev, int q_od,
-                                    const double *restrict d2_e,
-                                    const double *restrict d2_o,
-                                    const double *restrict X, double *restrict dst,
-                                    double *restrict rot1, double *restrict rot2,
-                                    double *restrict Ve, double *restrict Vo,
-                                    double *restrict Ye, double *restrict Yo) {
-    const int q2 = q * q;
-    /* X-axis: dst = D2_x X */
-    apply_parity_batch_f64(q, q_ev, q_od, q2, d2_e, d2_o, X, dst, Ve, Vo, Ye, Yo);
-    /* Y-axis: rot1[iy, iz, ix] = trans(X), rot2 = D2_y rot1, accum into dst */
-    cyclic_transpose_box_f64(q, X, rot1);
-    apply_parity_batch_f64(q, q_ev, q_od, q2, d2_e, d2_o, rot1, rot2, Ve, Vo, Ye,
-                           Yo);
-    for (int iy = 0; iy < q; ++iy) {
-        const double *ry = rot2 + (size_t)iy * (size_t)q2;
-        for (int iz = 0; iz < q; ++iz) {
-            const double *ryz = ry + (size_t)iz * (size_t)q;
-            for (int ix = 0; ix < q; ++ix) {
-                dst[(size_t)ix * (size_t)q2 + (size_t)(iy * q + iz)] += ryz[ix];
-            }
-        }
-    }
-    /* Z-axis: rot2[iz, ix, iy] = trans(rot1), rot1 = D2_z rot2, accum into dst */
-    cyclic_transpose_box_f64(q, rot1, rot2);
-    apply_parity_batch_f64(q, q_ev, q_od, q2, d2_e, d2_o, rot2, rot1, Ve, Vo, Ye,
-                           Yo);
-    cyclic_accum_box_f64(q, 1.0, rot1, dst);
-}
-
-/* Zero-copy L1-resident single-box 1D sweep stage with 3 neighbor pointers [prev,
- * self, next] */
-static inline void sweep_stage_one_box_f64(
-    int q, int q_ev, int q_od, int32_t ip, int32_t is, int32_t in_,
-    const double *restrict src_all, int mode, int r, const double *restrict Em,
-    const double *restrict Om, const double *restrict Um,
-    const double *restrict Vm, const double *restrict u_rev,
-    const double *restrict v_rev, const double *restrict Gp,
-    const double *restrict gm_buf, double *restrict Ybuf, double *restrict Ve,
-    double *restrict Vo, double *restrict Ye, double *restrict Yo,
-    double *restrict lr_tmp) {
-    const int q2 = q * q;
-    const size_t n_q = (size_t)q * (size_t)q2;
-    int has_y = 0;
-
-    if (is >= 0) {
-        apply_parity_batch_f64(q, q_ev, q_od, q2, Em, Om,
-                               src_all + (size_t)is * n_q, Ybuf, Ve, Vo, Ye, Yo);
-        has_y = 1;
-    }
-    if (ip >= 0) {
-        const double beta_y = has_y ? 1.0 : 0.0;
-        const double *sp = src_all + (size_t)ip * n_q;
-        if (mode == 1) {
-            gemm_rm_f64(r, q2, q, 1.0, Vm, q, sp, q2, 0.0, lr_tmp, q2);
-            gemm_rm_f64(q, q2, r, 1.0, Um, r, lr_tmp, q2, beta_y, Ybuf, q2);
-        } else {
-            gemm_rm_f64(q, q2, q, 1.0, Gp, q, sp, q2, beta_y, Ybuf, q2);
-        }
-        has_y = 1;
-    }
-    if (in_ >= 0) {
-        const double beta_y = has_y ? 1.0 : 0.0;
-        const double *sn = src_all + (size_t)in_ * n_q;
-        if (mode == 1) {
-            gemm_rm_f64(r, q2, q, 1.0, v_rev, q, sn, q2, 0.0, lr_tmp, q2);
-            gemm_rm_f64(q, q2, r, 1.0, u_rev, r, lr_tmp, q2, beta_y, Ybuf, q2);
-        } else {
-            gemm_rm_f64(q, q2, q, 1.0, gm_buf, q, sn, q2, beta_y, Ybuf, q2);
-        }
-        has_y = 1;
-    }
-    if (!has_y) {
-        memset(Ybuf, 0, n_q * sizeof(double));
-    }
-}
-
-/* Main zero-copy L1-resident SOG List-1 kernel supporting uniform & sparse
- * adaptive topologies */
-int pareto_sog_list1_apply_f64(
-    int n_s0, int n_s1, int n_s2, int q,
-    const int32_t *restrict x_nbr, /* (n_s1, 3) indices into S0 */
-    const int32_t *restrict y_nbr, /* (n_s2, 3) indices into S1 */
-    const int32_t *restrict z_nbr, /* (n_s0, 3) indices into S2 */
-    int n_terms, const double *restrict weights, const double *restrict e_blocks,
-    const double *restrict o_blocks, const int32_t *restrict off_mode,
-    const int32_t *restrict off_rank, const int32_t *restrict off_u_pos,
-    const int32_t *restrict off_v_pos, const int32_t *restrict off_d_pos,
-    const double *restrict u_flat, const double *restrict v_flat,
-    const double *restrict d_flat, double c0, double c1, double c2,
-    const double *restrict d2_e, const double *restrict d2_o, double out_scale,
-    const double *restrict f_s0, double *restrict out_s0) {
-    if (q <= 0 || q > MAX_Q)
-        return -1;
-    if (n_s0 <= 0)
-        return 0;
-    const int q2 = q * q;
-    const size_t n_q = (size_t)q2 * (size_t)q;
-    const int q_ev = (q + 1) >> 1;
-    const int q_od = q >> 1;
-    const size_t e_stride = (size_t)q_ev * (size_t)q_ev;
-    const size_t o_stride = (size_t)q_od * (size_t)q_od;
-
-    int n_coupled = 0;
-    for (int m = 0; m < n_terms; ++m) {
-        if (off_mode[m] > 0)
-            ++n_coupled;
-    }
-
-    /* Mode-parallel eliminates all OpenMP barriers for L=1, L=2, and adaptive
-     * levels */
-    const size_t grid_bytes = (size_t)(n_s0 + n_s1 + n_s2) * n_q * sizeof(double);
-    int use_mode_parallel =
-        (n_coupled >= 4 && grid_bytes <= (size_t)(16 * 1024 * 1024) &&
-         n_s0 <= 512);
-
-    /* 1. Fused L1-resident zero-copy box-local pass: tail moments + all self-only
-     * terms */
-    int alloc_err = 0;
-#pragma omp parallel if (n_s0 >= 4)
-    {
-        double *ws = (double *)malloc(9 * n_q * sizeof(double));
-        if (!ws) {
-#pragma omp atomic write
-            alloc_err = 1;
-        }
-        double *acc_b = ws;
-        double *r1_b = ws ? ws + 1 * n_q : NULL;
-        double *r2_b = ws ? ws + 2 * n_q : NULL;
-        double *r3_b = ws ? ws + 3 * n_q : NULL;
-        double *r4_b = ws ? ws + 4 * n_q : NULL;
-        double *ve_b = ws ? ws + 5 * n_q : NULL;
-        double *vo_b = ws ? ws + 6 * n_q : NULL;
-        double *ye_b = ws ? ws + 7 * n_q : NULL;
-        double *yo_b = ws ? ws + 8 * n_q : NULL;
-
-#pragma omp for schedule(static)
-        for (int b = 0; b < n_s0; ++b) {
-            if (!ws)
-                continue;
-            const double *fb = f_s0 + (size_t)b * n_q;
-            memset(acc_b, 0, n_q * sizeof(double));
-
-            if (c0 != 0.0) {
-                for (size_t p = 0; p < n_q; ++p)
-                    acc_b[p] += c0 * fb[p];
-            }
-            if (c1 != 0.0 || c2 != 0.0) {
-                apply_laplacian_box_f64(q, q_ev, q_od, d2_e, d2_o, fb, r1_b, r2_b,
-                                        r3_b, ve_b, vo_b, ye_b, yo_b);
-                if (c1 != 0.0) {
-                    for (size_t p = 0; p < n_q; ++p)
-                        acc_b[p] += c1 * r1_b[p];
-                }
-                if (c2 != 0.0) {
-                    apply_laplacian_box_f64(q, q_ev, q_od, d2_e, d2_o, r1_b, r2_b,
-                                            r3_b, r4_b, ve_b, vo_b, ye_b, yo_b);
-                    for (size_t p = 0; p < n_q; ++p)
-                        acc_b[p] += c2 * r2_b[p];
-                }
-            }
-
-            for (int m = 0; m < n_terms; ++m) {
-                if (off_mode[m] != 0)
-                    continue;
-                const double wm = weights[m];
-                const double *Em = e_blocks + (size_t)m * e_stride;
-                const double *Om = o_blocks + (size_t)m * o_stride;
-                apply_parity_batch_f64(q, q_ev, q_od, q2, Em, Om, fb, r1_b, ve_b,
-                                       vo_b, ye_b, yo_b);
-                cyclic_transpose_box_f64(q, r1_b, r2_b);
-                apply_parity_batch_f64(q, q_ev, q_od, q2, Em, Om, r2_b, r1_b, ve_b,
-                                       vo_b, ye_b, yo_b);
-                cyclic_transpose_box_f64(q, r1_b, r2_b);
-                apply_parity_batch_f64(q, q_ev, q_od, q2, Em, Om, r2_b, r1_b, ve_b,
-                                       vo_b, ye_b, yo_b);
-                cyclic_accum_box_f64(q, wm, r1_b, acc_b);
-            }
-
-            double *ob = out_s0 + (size_t)b * n_q;
-            for (size_t p = 0; p < n_q; ++p)
-                ob[p] += out_scale * acc_b[p];
-        }
-        free(ws);
-    }
-    if (alloc_err)
-        return -2;
-
-    if (n_coupled == 0)
-        return 0;
-
-    /* 2. Coupled 3-stage separable sweep */
-    if (use_mode_parallel) {
-        int n_threads = 1;
-#ifdef _OPENMP
-        n_threads = omp_get_max_threads();
-        if (n_threads > n_coupled)
-            n_threads = n_coupled;
-#endif
-        const size_t s0_tot = (size_t)n_s0 * n_q;
-        double *out_priv_all =
-            (double *)calloc((size_t)n_threads * s0_tot, sizeof(double));
-        if (!out_priv_all)
-            return -2;
-
-#pragma omp parallel num_threads(n_threads)
-        {
-            int tid = 0;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-#endif
-            double *out_p = out_priv_all + (size_t)tid * s0_tot;
-            double *t1 = (double *)malloc((size_t)n_s1 * n_q * sizeof(double));
-            double *t2 = (double *)malloc((size_t)n_s2 * n_q * sizeof(double));
-            double *ws = (double *)malloc(6 * n_q * sizeof(double));
-            if (!t1 || !t2 || !ws) {
-#pragma omp atomic write
-                alloc_err = 1;
-            }
-            double *Ybuf = ws;
-            double *Ve = ws ? ws + 1 * n_q : NULL;
-            double *Vo = ws ? ws + 2 * n_q : NULL;
-            double *Ye = ws ? ws + 3 * n_q : NULL;
-            double *Yo = ws ? ws + 4 * n_q : NULL;
-            double *lrt = ws ? ws + 5 * n_q : NULL;
-            double u_rev[MAX_Q * MAX_Q], v_rev[MAX_Q * MAX_Q],
-                gm_buf[MAX_Q * MAX_Q];
-
-#pragma omp for schedule(dynamic, 1)
-            for (int m = 0; m < n_terms; ++m) {
-                const int mode = off_mode[m];
-                if (mode == 0 || !t1 || !t2 || !ws)
-                    continue;
-                const double wm = weights[m] * out_scale;
-                const double *Em = e_blocks + (size_t)m * e_stride;
-                const double *Om = o_blocks + (size_t)m * o_stride;
-                const int r = off_rank[m];
-                const double *Um = NULL, *Vm = NULL, *Gp = NULL;
-                if (mode == 1) {
-                    Um = u_flat + off_u_pos[m];
-                    Vm = v_flat + off_v_pos[m];
-                    for (int i = 0; i < q; ++i)
-                        for (int k = 0; k < r; ++k)
-                            u_rev[i * r + k] = Um[(q - 1 - i) * r + k];
-                    for (int k = 0; k < r; ++k)
-                        for (int j = 0; j < q; ++j)
-                            v_rev[k * q + j] = Vm[k * q + (q - 1 - j)];
-                } else {
-                    Gp = d_flat + off_d_pos[m];
-                    for (int i = 0; i < q; ++i)
-                        for (int j = 0; j < q; ++j)
-                            gm_buf[i * q + j] = Gp[(q - 1 - i) * q + (q - 1 - j)];
-                }
-
-                for (int b = 0; b < n_s1; ++b) {
-                    sweep_stage_one_box_f64(
-                        q, q_ev, q_od, x_nbr[3 * b + 0], x_nbr[3 * b + 1],
-                        x_nbr[3 * b + 2], f_s0, mode, r, Em, Om, Um, Vm, u_rev,
-                        v_rev, Gp, gm_buf, Ybuf, Ve, Vo, Ye, Yo, lrt);
-                    cyclic_transpose_box_f64(q, Ybuf, t1 + (size_t)b * n_q);
-                }
-                for (int b = 0; b < n_s2; ++b) {
-                    sweep_stage_one_box_f64(q, q_ev, q_od, y_nbr[3 * b + 0],
-                                            y_nbr[3 * b + 1], y_nbr[3 * b + 2], t1,
-                                            mode, r, Em, Om, Um, Vm, u_rev, v_rev,
-                                            Gp, gm_buf, Ybuf, Ve, Vo, Ye, Yo, lrt);
-                    cyclic_transpose_box_f64(q, Ybuf, t2 + (size_t)b * n_q);
-                }
-                for (int b = 0; b < n_s0; ++b) {
-                    sweep_stage_one_box_f64(q, q_ev, q_od, z_nbr[3 * b + 0],
-                                            z_nbr[3 * b + 1], z_nbr[3 * b + 2], t2,
-                                            mode, r, Em, Om, Um, Vm, u_rev, v_rev,
-                                            Gp, gm_buf, Ybuf, Ve, Vo, Ye, Yo, lrt);
-                    cyclic_accum_box_f64(q, wm, Ybuf, out_p + (size_t)b * n_q);
-                }
-            }
-            free(t1);
-            free(t2);
-            free(ws);
-        }
-
-        if (!alloc_err) {
-#pragma omp parallel for schedule(static) if (s0_tot >= 4096)
-            for (size_t i = 0; i < s0_tot; ++i) {
-                double s = 0.0;
-                for (int t = 0; t < n_threads; ++t)
-                    s += out_priv_all[(size_t)t * s0_tot + i];
-                out_s0[i] += s;
-            }
-        }
-        free(out_priv_all);
-        return alloc_err ? -2 : 0;
-    }
-
-    /* Box-parallel path for large box counts (> 512 boxes or > 16 MB) */
-    double *t1 = (double *)malloc((size_t)n_s1 * n_q * sizeof(double));
-    double *t2 = (double *)malloc((size_t)n_s2 * n_q * sizeof(double));
-    if (!t1 || !t2) {
-        free(t1);
-        free(t2);
-        return -2;
-    }
-
-#pragma omp parallel
-    {
-        double *ws = (double *)malloc(6 * n_q * sizeof(double));
-        if (!ws) {
-#pragma omp atomic write
-            alloc_err = 1;
-        }
-        double *Ybuf = ws;
-        double *Ve = ws ? ws + 1 * n_q : NULL;
-        double *Vo = ws ? ws + 2 * n_q : NULL;
-        double *Ye = ws ? ws + 3 * n_q : NULL;
-        double *Yo = ws ? ws + 4 * n_q : NULL;
-        double *lrt = ws ? ws + 5 * n_q : NULL;
-        double u_rev[MAX_Q * MAX_Q], v_rev[MAX_Q * MAX_Q], gm_buf[MAX_Q * MAX_Q];
-
-        for (int m = 0; m < n_terms; ++m) {
-            const int mode = off_mode[m];
-            if (mode == 0)
-                continue;
-            const double wm = weights[m] * out_scale;
-            const double *Em = e_blocks + (size_t)m * e_stride;
-            const double *Om = o_blocks + (size_t)m * o_stride;
-            const int r = off_rank[m];
-            const double *Um = NULL, *Vm = NULL, *Gp = NULL;
-            if (mode == 1) {
-                Um = u_flat + off_u_pos[m];
-                Vm = v_flat + off_v_pos[m];
-                for (int i = 0; i < q; ++i)
-                    for (int k = 0; k < r; ++k)
-                        u_rev[i * r + k] = Um[(q - 1 - i) * r + k];
-                for (int k = 0; k < r; ++k)
-                    for (int j = 0; j < q; ++j)
-                        v_rev[k * q + j] = Vm[k * q + (q - 1 - j)];
-            } else {
-                Gp = d_flat + off_d_pos[m];
-                for (int i = 0; i < q; ++i)
-                    for (int j = 0; j < q; ++j)
-                        gm_buf[i * q + j] = Gp[(q - 1 - i) * q + (q - 1 - j)];
-            }
-
-#pragma omp for schedule(static)
-            for (int b = 0; b < n_s1; ++b) {
-                if (!ws)
-                    continue;
-                sweep_stage_one_box_f64(q, q_ev, q_od, x_nbr[3 * b + 0],
-                                        x_nbr[3 * b + 1], x_nbr[3 * b + 2], f_s0,
-                                        mode, r, Em, Om, Um, Vm, u_rev, v_rev, Gp,
-                                        gm_buf, Ybuf, Ve, Vo, Ye, Yo, lrt);
-                cyclic_transpose_box_f64(q, Ybuf, t1 + (size_t)b * n_q);
-            }
-
-#pragma omp for schedule(static)
-            for (int b = 0; b < n_s2; ++b) {
-                if (!ws)
-                    continue;
-                sweep_stage_one_box_f64(q, q_ev, q_od, y_nbr[3 * b + 0],
-                                        y_nbr[3 * b + 1], y_nbr[3 * b + 2], t1,
-                                        mode, r, Em, Om, Um, Vm, u_rev, v_rev, Gp,
-                                        gm_buf, Ybuf, Ve, Vo, Ye, Yo, lrt);
-                cyclic_transpose_box_f64(q, Ybuf, t2 + (size_t)b * n_q);
-            }
-
-#pragma omp for schedule(static)
-            for (int b = 0; b < n_s0; ++b) {
-                if (!ws)
-                    continue;
-                sweep_stage_one_box_f64(q, q_ev, q_od, z_nbr[3 * b + 0],
-                                        z_nbr[3 * b + 1], z_nbr[3 * b + 2], t2,
-                                        mode, r, Em, Om, Um, Vm, u_rev, v_rev, Gp,
-                                        gm_buf, Ybuf, Ve, Vo, Ye, Yo, lrt);
-                cyclic_accum_box_f64(q, wm, Ybuf, out_s0 + (size_t)b * n_q);
-            }
-        }
-        free(ws);
-    }
-
-    free(t1);
-    free(t2);
-    return alloc_err ? -2 : 0;
-}
-
-/* =========================================================================
- * 4. Zero-OOM 1D Separable Cross-Level SOG Pair Evaluator
- *    Targets grouped by target box (zero races, zero atomics).
- * ========================================================================= */
-
-static inline void
-contract_3d_box_f64(int q, const double *restrict Tx, const double *restrict Ty,
-                    const double *restrict Tz, const double *restrict f_box,
-                    double w, double *restrict out_box, double *restrict tmp1,
-                    double *restrict tmp2) {
-    const int q2 = q * q;
-    /* X-axis: f_box[sx, sy*q+sz] -> tmp1[tx, sy*q+sz] */
-    gemm_rm_f64(q, q2, q, 1.0, Tx, q, f_box, q2, 0.0, tmp1, q2);
-    /* Transpose tmp1[tx, sy, sz] -> tmp2[sy, sz, tx] */
-    for (int tx = 0; tx < q; ++tx) {
-        const double *s = tmp1 + (size_t)tx * (size_t)q2;
-        for (int p = 0; p < q2; ++p)
-            tmp2[(size_t)p * (size_t)q + (size_t)tx] = s[p];
-    }
-    /* Y-axis: tmp2[sy, sz*q+tx] -> tmp1[ty, sz*q+tx] */
-    gemm_rm_f64(q, q2, q, 1.0, Ty, q, tmp2, q2, 0.0, tmp1, q2);
-    /* Transpose tmp1[ty, sz, tx] -> tmp2[sz, tx, ty] */
-    for (int ty = 0; ty < q; ++ty) {
-        const double *s = tmp1 + (size_t)ty * (size_t)q2;
-        for (int p = 0; p < q2; ++p)
-            tmp2[(size_t)p * (size_t)q + (size_t)ty] = s[p];
-    }
-    /* Z-axis: tmp2[sz, tx*q+ty] -> tmp1[tz, tx*q+ty] */
-    gemm_rm_f64(q, q2, q, 1.0, Tz, q, tmp2, q2, 0.0, tmp1, q2);
-    /* Cyclic accum tmp1[tz, tx, ty] -> out_box[tx, ty, tz] += w * tmp1 */
-    for (int tz = 0; tz < q; ++tz) {
-        const double *s = tmp1 + (size_t)tz * (size_t)q2;
-        for (int p = 0; p < q2; ++p) {
-            out_box[(size_t)p * (size_t)q + (size_t)tz] += w * s[p];
-        }
-    }
-}
-
-int pareto_sog_cross_level_apply_f64(
-    int n_tgt_groups, const int32_t *restrict tgt_leaf_ids,
-    const int32_t *restrict group_starts, const int32_t *restrict pair_src_leaf,
-    const int32_t *restrict pair_sx, const int32_t *restrict pair_sy,
-    const int32_t *restrict pair_sz, const double *restrict pair_scale, int q,
-    int n_terms, const double *restrict weights,
-    const double *restrict mats_1d,    /* (6, n_terms, q, q) */
-    const uint8_t *restrict active_1d, /* (6, n_terms) */
-    const double *restrict f_leaves, double *restrict out_leaves) {
-    if (q <= 0 || q > MAX_Q)
-        return -1;
-    if (n_tgt_groups <= 0 || n_terms <= 0)
-        return 0;
-    const size_t q2 = (size_t)q * (size_t)q;
-    const size_t n_q = q2 * (size_t)q;
-
-#pragma omp parallel for schedule(dynamic, 2) if (n_tgt_groups >= 8)
-    for (int g = 0; g < n_tgt_groups; ++g) {
-        double tmp1[MAX_Q * MAX_Q * MAX_Q];
-        double tmp2[MAX_Q * MAX_Q * MAX_Q];
-        const int32_t t_leaf = tgt_leaf_ids[g];
-        double *ob = out_leaves + (size_t)t_leaf * n_q;
-        const int32_t p0 = group_starts[g];
-        const int32_t p1 = group_starts[g + 1];
-        for (int32_t ip = p0; ip < p1; ++ip) {
-            const int32_t s_leaf = pair_src_leaf[ip];
-            const int sx = pair_sx[ip];
-            const int sy = pair_sy[ip];
-            const int sz = pair_sz[ip];
-            const double sc = pair_scale[ip];
-            const double *fb = f_leaves + (size_t)s_leaf * n_q;
-            const uint8_t *ax = active_1d + (size_t)sx * (size_t)n_terms;
-            const uint8_t *ay = active_1d + (size_t)sy * (size_t)n_terms;
-            const uint8_t *az = active_1d + (size_t)sz * (size_t)n_terms;
-            const double *mx_base = mats_1d + (size_t)sx * (size_t)n_terms * q2;
-            const double *my_base = mats_1d + (size_t)sy * (size_t)n_terms * q2;
-            const double *mz_base = mats_1d + (size_t)sz * (size_t)n_terms * q2;
-            for (int m = 0; m < n_terms; ++m) {
-                if (!(ax[m] && ay[m] && az[m]))
-                    continue;
-                contract_3d_box_f64(
-                    q, mx_base + (size_t)m * q2, my_base + (size_t)m * q2,
-                    mz_base + (size_t)m * q2, fb, sc * weights[m], ob, tmp1, tmp2);
-            }
-        }
-    }
-    return 0;
-}
-
-/* =========================================================================
- * 5. Compiled C99+OpenMP Adaptive List-3 M2P, List-4 P2L, & Smooth GL P2P
- *    Matches volumential.fmm.exp_m2l Schmidt solid-harmonic basis exactly.
- * ========================================================================= */
-
-static inline void eval_irregular_sh_point_f64(int p, double dx, double dy,
-                                               double dz, double kappa_b,
-                                               const double *restrict a_nm,
-                                               const double *restrict b_nm,
-                                               const double *restrict sec_c,
-                                               const double *restrict sub_c,
-                                               double *restrict out) {
-    const double r2 = dx * dx + dy * dy + dz * dz;
-    if (r2 <= 0.0) {
-        const int n_sh = (p + 1) * (p + 1);
-        memset(out, 0, (size_t)n_sh * sizeof(double));
-        return;
-    }
-    const double inv_r = 1.0 / sqrt(r2);
-    const double r = 1.0 / inv_r;
-    const double ux = dx * inv_r;
-    const double uy = dy * inv_r;
-    const double uz = dz * inv_r;
-
-    /* Evaluate Schmidt real spherical harmonics S_n^m on the unit sphere */
-    double cm = 1.0, sm = 0.0;
-    const double sqrt2 = 1.414213562373095048801688724209698079;
-    for (int m = 0; m <= p; ++m) {
-        if (m > 0) {
-            double sc = sec_c[m];
-            double nc = sc * (ux * cm - uy * sm);
-            double ns = sc * (uy * cm + ux * sm);
-            cm = nc;
-            sm = ns;
-        }
-        double c2 = cm, s2 = sm;
-        if (m == 0) {
-            out[0] = c2;
-        } else {
-            out[m * m + 2 * m - 1] = sqrt2 * c2;
-            out[m * m + 2 * m] = sqrt2 * s2;
-        }
-        if (m + 1 <= p) {
-            double sb = sub_c[m] * uz;
-            double c1 = sb * c2, s1 = sb * s2;
-            int n1 = m + 1;
-            if (m == 0) {
-                out[n1 * n1] = c1;
-            } else {
-                out[n1 * n1 + 2 * m - 1] = sqrt2 * c1;
-                out[n1 * n1 + 2 * m] = sqrt2 * s1;
-            }
-            for (int n = m + 2; n <= p; ++n) {
-                int idx_ab = n * (n + 1) + m;
-                double an_z = a_nm[idx_ab] * uz;
-                double bn = b_nm[idx_ab];
-                double c0 = an_z * c1 - bn * c2;
-                double s0 = an_z * s1 - bn * s2;
-                if (m == 0) {
-                    out[n * n] = c0;
-                } else {
-                    out[n * n + 2 * m - 1] = sqrt2 * c0;
-                    out[n * n + 2 * m] = sqrt2 * s0;
-                }
-                c2 = c1;
-                c1 = c0;
-                s2 = s1;
-                s1 = s0;
-            }
-        }
-    }
-
-    /* Multiply degree n by inv_r^(n+1) (and scaled spherical k_n for Yukawa) */
-    const double gr = kappa_b * r;
-    const double exp_ngr = (kappa_b > 0.0) ? exp(-gr) : 1.0;
-    double rn1 = inv_r;
-    for (int n = 0; n <= p; ++n) {
-        double rad = rn1;
-        if (kappa_b > 0.0) {
-            double poly = 1.0, term = 1.0;
-            for (int k = 1; k <= n; ++k) {
-                term *= gr * (2.0 * (double)(n - k + 1)) /
-                        ((double)k * (double)(2 * n - k + 1));
-                poly += term;
-            }
-            rad *= exp_ngr * poly;
-        }
-        int base = n * n;
-        int cnt = 2 * n + 1;
-        for (int j = 0; j < cnt; ++j)
-            out[base + j] *= rad;
-        rn1 *= inv_r;
-    }
-}
-
-void pareto_sh_m2p_f64(int n_tgt_groups, const int32_t *restrict tgt_leaf_ids,
-                       const int32_t *restrict group_starts,
-                       const int32_t *restrict pair_src_box, int n_q,
-                       const double *restrict unit_pts, /* (n_q, 3) */
-                       const double *restrict leaf_ctr, /* (n_leaves, 3) */
-                       const double *restrict leaf_h,   /* (n_leaves,) */
-                       const double *restrict box_ctr,  /* (n_boxes, 3) */
-                       const double *restrict box_h,    /* (n_boxes,) */
-                       int p, double kappa, const double *restrict a_nm,
-                       const double *restrict b_nm, const double *restrict sec_c,
-                       const double *restrict sub_c,
-                       const double *restrict mpoles, /* (n_boxes, n_sh) */
-                       double *restrict out_leaves    /* (n_leaves, n_q) */
-) {
-    const int n_sh = (p + 1) * (p + 1);
-    const double inv_4pi = 0.079577471545947667884441881686257181;
-#pragma omp parallel for schedule(dynamic, 2) if (n_tgt_groups >= 8)
-    for (int g = 0; g < n_tgt_groups; ++g) {
-        double o_sh[(MAX_SH_P + 1) * (MAX_SH_P + 1)];
-        const int32_t tl = tgt_leaf_ids[g];
-        const double tcx = leaf_ctr[3 * tl + 0];
-        const double tcy = leaf_ctr[3 * tl + 1];
-        const double tcz = leaf_ctr[3 * tl + 2];
-        const double th = leaf_h[tl];
-        double *ob = out_leaves + (size_t)tl * (size_t)n_q;
-        const int32_t p0 = group_starts[g];
-        const int32_t p1 = group_starts[g + 1];
-        for (int32_t ip = p0; ip < p1; ++ip) {
-            const int32_t sb = pair_src_box[ip];
-            const double scx = box_ctr[3 * sb + 0];
-            const double scy = box_ctr[3 * sb + 1];
-            const double scz = box_ctr[3 * sb + 2];
-            const double sh = box_h[sb];
-            const double inv_sh = 1.0 / sh;
-            const double sc = inv_4pi * inv_sh;
-            const double kb = kappa * sh;
-            const double *mp = mpoles + (size_t)sb * (size_t)n_sh;
-            for (int iq = 0; iq < n_q; ++iq) {
-                const double dx = (tcx + th * unit_pts[3 * iq + 0] - scx) * inv_sh;
-                const double dy = (tcy + th * unit_pts[3 * iq + 1] - scy) * inv_sh;
-                const double dz = (tcz + th * unit_pts[3 * iq + 2] - scz) * inv_sh;
-                eval_irregular_sh_point_f64(p, dx, dy, dz, kb, a_nm, b_nm, sec_c,
-                                            sub_c, o_sh);
-                double acc = 0.0;
-                for (int mu = 0; mu < n_sh; ++mu)
-                    acc += mp[mu] * o_sh[mu];
-                ob[iq] += sc * acc;
-            }
-        }
-    }
-}
-
-void pareto_sh_p2l_f64(int n_tgt_groups, const int32_t *restrict tgt_box_ids,
-                       const int32_t *restrict group_starts,
-                       const int32_t *restrict pair_src_leaf, int n_q,
-                       const double *restrict unit_pts, /* (n_q, 3) */
-                       const double *restrict unit_w,   /* (n_q,) */
-                       const double *restrict leaf_ctr, /* (n_leaves, 3) */
-                       const double *restrict leaf_h,   /* (n_leaves,) */
-                       const double *restrict box_ctr,  /* (n_boxes, 3) */
-                       const double *restrict box_h,    /* (n_boxes,) */
-                       int p, double kappa, const double *restrict a_nm,
-                       const double *restrict b_nm, const double *restrict sec_c,
-                       const double *restrict sub_c,
-                       const double *restrict f_leaves, /* (n_leaves, n_q) */
-                       double *restrict locals          /* (n_boxes, n_sh) */
-) {
-    const int n_sh = (p + 1) * (p + 1);
-    const double inv_4pi = 0.079577471545947667884441881686257181;
-#pragma omp parallel for schedule(dynamic, 2) if (n_tgt_groups >= 8)
-    for (int g = 0; g < n_tgt_groups; ++g) {
-        double o_sh[(MAX_SH_P + 1) * (MAX_SH_P + 1)];
-        const int32_t tb = tgt_box_ids[g];
-        const double tcx = box_ctr[3 * tb + 0];
-        const double tcy = box_ctr[3 * tb + 1];
-        const double tcz = box_ctr[3 * tb + 2];
-        const double th = box_h[tb];
-        const double inv_th = 1.0 / th;
-        const double kb = kappa * th;
-        double *loc = locals + (size_t)tb * (size_t)n_sh;
-        const int32_t p0 = group_starts[g];
-        const int32_t p1 = group_starts[g + 1];
-        for (int32_t ip = p0; ip < p1; ++ip) {
-            const int32_t sl = pair_src_leaf[ip];
-            const double scx = leaf_ctr[3 * sl + 0];
-            const double scy = leaf_ctr[3 * sl + 1];
-            const double scz = leaf_ctr[3 * sl + 2];
-            const double sh = leaf_h[sl];
-            const double vol_sc = sh * sh * sh * inv_4pi * inv_th;
-            const double *fb = f_leaves + (size_t)sl * (size_t)n_q;
-            for (int iq = 0; iq < n_q; ++iq) {
-                const double qj = vol_sc * unit_w[iq] * fb[iq];
-                const double dx = (scx + sh * unit_pts[3 * iq + 0] - tcx) * inv_th;
-                const double dy = (scy + sh * unit_pts[3 * iq + 1] - tcy) * inv_th;
-                const double dz = (scz + sh * unit_pts[3 * iq + 2] - tcz) * inv_th;
-                eval_irregular_sh_point_f64(p, dx, dy, dz, kb, a_nm, b_nm, sec_c,
-                                            sub_c, o_sh);
-                for (int mu = 0; mu < n_sh; ++mu)
-                    loc[mu] += qj * o_sh[mu];
-            }
-        }
-    }
-}
-
-void pareto_smooth_p2p_f64(
-    int n_tgt_groups, const int32_t *restrict tgt_leaf_ids,
-    const int32_t *restrict group_starts, const int32_t *restrict pair_src_leaf,
-    int n_q, const double *restrict unit_pts, const double *restrict unit_w,
-    const double *restrict leaf_ctr, const double *restrict leaf_h, double kappa,
-    const double *restrict f_leaves, double *restrict out_leaves) {
-    const double inv_4pi = 0.079577471545947667884441881686257181;
-#pragma omp parallel for schedule(dynamic, 2) if (n_tgt_groups >= 8)
-    for (int g = 0; g < n_tgt_groups; ++g) {
-        const int32_t tl = tgt_leaf_ids[g];
-        const double tcx = leaf_ctr[3 * tl + 0];
-        const double tcy = leaf_ctr[3 * tl + 1];
-        const double tcz = leaf_ctr[3 * tl + 2];
-        const double th = leaf_h[tl];
-        double *ob = out_leaves + (size_t)tl * (size_t)n_q;
-        const int32_t p0 = group_starts[g];
-        const int32_t p1 = group_starts[g + 1];
-        for (int32_t ip = p0; ip < p1; ++ip) {
-            const int32_t sl = pair_src_leaf[ip];
-            const double scx = leaf_ctr[3 * sl + 0];
-            const double scy = leaf_ctr[3 * sl + 1];
-            const double scz = leaf_ctr[3 * sl + 2];
-            const double sh = leaf_h[sl];
-            const double vol_sc = sh * sh * sh * inv_4pi;
-            const double *fb = f_leaves + (size_t)sl * (size_t)n_q;
-            for (int it = 0; it < n_q; ++it) {
-                const double tx = tcx + th * unit_pts[3 * it + 0];
-                const double ty = tcy + th * unit_pts[3 * it + 1];
-                const double tz = tcz + th * unit_pts[3 * it + 2];
-                double acc = 0.0;
-                if (kappa == 0.0) {
-                    for (int is = 0; is < n_q; ++is) {
-                        const double dx = tx - (scx + sh * unit_pts[3 * is + 0]);
-                        const double dy = ty - (scy + sh * unit_pts[3 * is + 1]);
-                        const double dz = tz - (scz + sh * unit_pts[3 * is + 2]);
-                        const double r = sqrt(dx * dx + dy * dy + dz * dz);
-                        acc += (unit_w[is] * fb[is]) / r;
-                    }
-                } else {
-                    for (int is = 0; is < n_q; ++is) {
-                        const double dx = tx - (scx + sh * unit_pts[3 * is + 0]);
-                        const double dy = ty - (scy + sh * unit_pts[3 * is + 1]);
-                        const double dz = tz - (scz + sh * unit_pts[3 * is + 2]);
-                        const double r = sqrt(dx * dx + dy * dy + dz * dz);
-                        acc += (unit_w[is] * fb[is]) * exp(-kappa * r) / r;
-                    }
-                }
-                ob[it] += vol_sc * acc;
-            }
-        }
-    }
-}
-
-/* =========================================================================
- * 6. Compiled C99+OpenMP+AVX2+FMA 3D Box-DMK Kernels
- *    - Batched separable tensor3d contractions (den2pc, c2p, p2c, pc2pot)
- *    - Real parity-folded half-spectrum 3D proxy<->PW transforms (8x fewer FLOPs!)
- *    - 3-stage separable 1D colleague PW shift + diagonal kernel FT multiply
- * ========================================================================= */
-
-/* Contract single 3D tensor A[nx, ny, nz] -> B[mx, my, mz] via (Mx, My, Mz):
- * B = (Mx x My x Mz) A, with optional add (if_add) and scalar scale. */
-static void tensor3d_one_f64(int n_in, int n_out, const double *restrict Mx,
-                             const double *restrict My, const double *restrict Mz,
-                             double scale, int if_add, const double *restrict fin,
-                             double *restrict fout, double *restrict tmp1,
-                             double *restrict tmp2) {
-    const int n_in_sq = n_in * n_in;
-    const int n_out_in = n_out * n_in;
-    const int n_out_sq = n_out * n_out;
-    /* Axis X: fin[sx, sy*n_in+sz] -> tmp1[tx, sy*n_in+sz] (n_out, n_in^2) */
-    gemm_rm_f64(n_out, n_in_sq, n_in, 1.0, Mx, n_in, fin, n_in_sq, 0.0, tmp1,
-                n_in_sq);
-    /* Transpose tmp1[tx, sy, sz] -> tmp2[sy, sz, tx] (n_in, n_in*n_out) */
-    for (int tx = 0; tx < n_out; ++tx) {
-        const double *s = tmp1 + (size_t)tx * (size_t)n_in_sq;
-        for (int p = 0; p < n_in_sq; ++p) {
-            tmp2[(size_t)p * (size_t)n_out + (size_t)tx] = s[p];
-        }
-    }
-    /* Axis Y: tmp2[sy, sz*n_out+tx] -> tmp1[ty, sz*n_out+tx] (n_out, n_in*n_out) */
-    gemm_rm_f64(n_out, n_out_in, n_in, 1.0, My, n_in, tmp2, n_out_in, 0.0, tmp1,
-                n_out_in);
-    /* Transpose tmp1[ty, sz, tx] -> tmp2[sz, tx, ty] (n_in, n_out^2) */
-    for (int ty = 0; ty < n_out; ++ty) {
-        const double *s = tmp1 + (size_t)ty * (size_t)n_out_in;
-        for (int sz = 0; sz < n_in; ++sz) {
-            const double *ss = s + (size_t)sz * (size_t)n_out;
-            double *d = tmp2 + (size_t)sz * (size_t)n_out_sq + (size_t)ty;
-            for (int tx = 0; tx < n_out; ++tx) {
-                d[(size_t)tx * (size_t)n_out] = ss[tx];
-            }
-        }
-    }
-    /* Axis Z: tmp2[sz, tx*n_out+ty] -> tmp1[tz, tx*n_out+ty] (n_out, n_out^2) */
-    gemm_rm_f64(n_out, n_out_sq, n_in, scale, Mz, n_in, tmp2, n_out_sq, 0.0, tmp1,
-                n_out_sq);
-    /* Transpose tmp1[tz, tx, ty] -> fout[tx, ty, tz] */
-    if (if_add) {
-        for (int tz = 0; tz < n_out; ++tz) {
-            const double *s = tmp1 + (size_t)tz * (size_t)n_out_sq;
-            for (int p = 0; p < n_out_sq; ++p) {
-                fout[(size_t)p * (size_t)n_out + (size_t)tz] += s[p];
-            }
-        }
-    } else {
-        for (int tz = 0; tz < n_out; ++tz) {
-            const double *s = tmp1 + (size_t)tz * (size_t)n_out_sq;
-            for (int p = 0; p < n_out_sq; ++p) {
-                fout[(size_t)p * (size_t)n_out + (size_t)tz] = s[p];
-            }
-        }
-    }
-}
-
-/* Streaming upward pass for one parent level:
- * Each parent receives fused leaf2p from leaf children (5x fewer FLOPs!) or c2p
- * from internal children. */
-int pareto_dmk_upward_level_f64(
-    int n_parents,
-    const int32_t *restrict parent_int_id, /* internal slot of parent */
-    const int32_t *restrict child_is_leaf, /* (n_parents, 8): 1=leaf, 0=internal,
-                                              -1=absent */
-    const int32_t
-        *restrict child_slot, /* (n_parents, 8): leaf_id or internal_id */
-    int q, int P, double leaf_vol,
-    const double *restrict leaf2p_0, /* (P, q) = c2p_0 @ den2pc */
-    const double *restrict leaf2p_1, /* (P, q) = c2p_1 @ den2pc */
-    const double *restrict c2p_0,    /* (P, P) left child */
-    const double *restrict c2p_1,    /* (P, P) right child */
-    const double *restrict f_leaves, /* (n_leaves, q^3) */
-    double *restrict int_pc          /* (n_internal, P^3) */
-) {
-    const size_t n_q = (size_t)q * (size_t)q * (size_t)q;
-    const size_t n_p = (size_t)P * (size_t)P * (size_t)P;
-    const size_t scratch_n = (n_p > n_q) ? n_p : n_q;
-    int alloc_err = 0;
-
-#pragma omp parallel if (n_parents >= 2)
-    {
-        double *t1 = (double *)malloc(scratch_n * sizeof(double));
-        double *t2 = (double *)malloc(scratch_n * sizeof(double));
-        if (!t1 || !t2) {
-#pragma omp atomic write
-            alloc_err = 1;
-        }
-#pragma omp for schedule(dynamic, 1)
-        for (int ip = 0; ip < n_parents; ++ip) {
-            if (!t1 || !t2)
-                continue;
-            double *p_out = int_pc + (size_t)parent_int_id[ip] * n_p;
-            for (int oct = 0; oct < 8; ++oct) {
-                const int32_t kind = child_is_leaf[8 * ip + oct];
-                if (kind < 0)
-                    continue;
-                const int32_t slot = child_slot[8 * ip + oct];
-                if (kind == 1) {
-                    const double *mx = (oct & 4) ? leaf2p_1 : leaf2p_0;
-                    const double *my = (oct & 2) ? leaf2p_1 : leaf2p_0;
-                    const double *mz = (oct & 1) ? leaf2p_1 : leaf2p_0;
-                    tensor3d_one_f64(q, P, mx, my, mz, leaf_vol, 1,
-                                     f_leaves + (size_t)slot * n_q, p_out, t1, t2);
-                } else {
-                    const double *mx = (oct & 4) ? c2p_1 : c2p_0;
-                    const double *my = (oct & 2) ? c2p_1 : c2p_0;
-                    const double *mz = (oct & 1) ? c2p_1 : c2p_0;
-                    tensor3d_one_f64(P, P, mx, my, mz, 1.0, 1,
-                                     int_pc + (size_t)slot * n_p, p_out, t1, t2);
-                }
-            }
-        }
-        free(t1);
-        free(t2);
-    }
-    return alloc_err ? -2 : 0;
-}
-
-/* Streaming downward pass for one parent level:
- * Each parent propagates fused p2leaf directly to leaf children (5x fewer FLOPs!)
- * or p2c to internal children. */
-int pareto_dmk_downward_level_f64(
-    int n_parents, const int32_t *restrict parent_int_id,
-    const int32_t *restrict child_is_leaf, const int32_t *restrict child_slot,
-    int q, int P, const double *restrict p2leaf_0, /* (q, P) = pc2pot @ p2c_0 */
-    const double *restrict p2leaf_1,               /* (q, P) = pc2pot @ p2c_1 */
-    const double *restrict p2c_0,                  /* (P, P) left child */
-    const double *restrict p2c_1,                  /* (P, P) right child */
-    double *restrict int_pp,                       /* (n_internal, P^3) */
-    double *restrict out_leaves                    /* (n_leaves, q^3) */
-) {
-    const size_t n_q = (size_t)q * (size_t)q * (size_t)q;
-    const size_t n_p = (size_t)P * (size_t)P * (size_t)P;
-    const size_t scratch_n = (n_p > n_q) ? n_p : n_q;
-    int alloc_err = 0;
-
-#pragma omp parallel if (n_parents >= 2)
-    {
-        double *t1 = (double *)malloc(scratch_n * sizeof(double));
-        double *t2 = (double *)malloc(scratch_n * sizeof(double));
-        if (!t1 || !t2) {
-#pragma omp atomic write
-            alloc_err = 1;
-        }
-#pragma omp for schedule(dynamic, 1)
-        for (int ip = 0; ip < n_parents; ++ip) {
-            if (!t1 || !t2)
-                continue;
-            const double *p_in = int_pp + (size_t)parent_int_id[ip] * n_p;
-            for (int oct = 0; oct < 8; ++oct) {
-                const int32_t kind = child_is_leaf[8 * ip + oct];
-                if (kind < 0)
-                    continue;
-                const int32_t slot = child_slot[8 * ip + oct];
-                if (kind == 1) {
-                    const double *mx = (oct & 4) ? p2leaf_1 : p2leaf_0;
-                    const double *my = (oct & 2) ? p2leaf_1 : p2leaf_0;
-                    const double *mz = (oct & 1) ? p2leaf_1 : p2leaf_0;
-                    tensor3d_one_f64(P, q, mx, my, mz, 1.0, 1, p_in,
-                                     out_leaves + (size_t)slot * n_q, t1, t2);
-                } else {
-                    const double *mx = (oct & 4) ? p2c_1 : p2c_0;
-                    const double *my = (oct & 2) ? p2c_1 : p2c_0;
-                    const double *mz = (oct & 1) ? p2c_1 : p2c_0;
-                    tensor3d_one_f64(P, P, mx, my, mz, 1.0, 1, p_in,
-                                     int_pp + (size_t)slot * n_p, t1, t2);
-                }
-            }
-        }
-        free(t1);
-        free(t2);
-    }
-    return alloc_err ? -2 : 0;
-}
-
-/* Real parity-folded half-spectrum 3D proxy -> PW transform for one box
- * over a kz slab [kz0, kz0 + nh_z) of the full nh = (npw + 1) / 2 spectrum.
- * Works identically for BOTH internal boxes (N_in = P) and fused leaf boxes
- * (N_in = q, using pre-composed C_leaf_fwd = C_fwd @ den2pc_ev, etc.!). */
-static void proxy2pw_sym_slab_f64(
-    int P, int npw, int nh_full, int kz0, int nh_z,
-    const double *restrict C_fwd, /* (nh_full, P/2) */
-    const double *restrict S_fwd, /* (nh_full, P/2) */
-    double val_scale, const double *restrict pc,
-    double *restrict pw_re, /* (npw, npw, nh_z) */
-    double *restrict pw_im, /* (npw, npw, nh_z) */
-    double *restrict bufA,  /* >= P*P*nh_z */
-    double *restrict bufB,  /* >= P*P*nh_z */
-    double *restrict bufC,  /* >= P*npw*nh_z */
-    double *restrict bufD,  /* >= P*npw*nh_z */
-    double *restrict w_e,   /* >= (P/2) * max(P*P, P*nh_z, npw*nh_z) */
-    double *restrict w_o,
-    double *restrict g_c, /* >= nh_full * max(P*P, P*nh_z, npw*nh_z) */
-    double *restrict g_s) {
-    const int Ph = P >> 1;
-    const int M = nh_full - 1;
-    const int P2 = P * P;
-    const int Pnh = P * nh_z;
-    const int Nnh = npw * nh_z;
-    const double *C_z = C_fwd + (size_t)kz0 * (size_t)Ph;
-    const double *S_z = S_fwd + (size_t)kz0 * (size_t)Ph;
-
-    /* 1. Axis Z: pc[x, y, z] -> Z1_re, Z1_im of shape (P, P, nh_z) */
-    for (int xy = 0; xy < P2; ++xy) {
-        const double *row = pc + (size_t)xy * (size_t)P;
-        for (int j = 0; j < Ph; ++j) {
-            double a = row[j], b = row[P - 1 - j];
-            w_e[(size_t)j * (size_t)P2 + (size_t)xy] = a + b;
-            w_o[(size_t)j * (size_t)P2 + (size_t)xy] = a - b;
-        }
-    }
-    gemm_rm_f64(nh_z, P2, Ph, val_scale, C_z, Ph, w_e, P2, 0.0, g_c, P2);
-    gemm_rm_f64(nh_z, P2, Ph, -val_scale, S_z, Ph, w_o, P2, 0.0, g_s, P2);
-    /* Transpose g_c[kz, x*P+y] -> bufA[y, x*nh_z + kz] */
-    for (int kz = 0; kz < nh_z; ++kz) {
-        const double *rc = g_c + (size_t)kz * (size_t)P2;
-        const double *rs = g_s + (size_t)kz * (size_t)P2;
-        for (int x = 0; x < P; ++x) {
-            for (int y = 0; y < P; ++y) {
-                size_t dst = (size_t)y * (size_t)Pnh + (size_t)x * (size_t)nh_z +
-                             (size_t)kz;
-                size_t src = (size_t)x * (size_t)P + (size_t)y;
-                bufA[dst] = rc[src];
-                bufB[dst] = rs[src];
-            }
-        }
-    }
-
-    /* 2. Axis Y: bufA/bufB[y, x*nh_z+kz] -> bufC/bufD[x, ky*nh_z+kz] */
-    fold_parity_batch_f64(P, Ph, Ph, Pnh, bufA, w_e, w_o);
-    gemm_rm_f64(nh_full, Pnh, Ph, 1.0, C_fwd, Ph, w_e, Pnh, 0.0, g_c, Pnh);
-    gemm_rm_f64(nh_full, Pnh, Ph, 1.0, S_fwd, Ph, w_o, Pnh, 0.0, g_s, Pnh);
-    for (int x = 0; x < P; ++x) {
-        double *cx = bufC + (size_t)x * (size_t)Nnh;
-        double *dx = bufD + (size_t)x * (size_t)Nnh;
-        const double *cr0 = g_c + (size_t)x * (size_t)nh_z;
-        const double *sr0 = g_s + (size_t)x * (size_t)nh_z;
-        double *c_m = cx + (size_t)M * (size_t)nh_z;
-        double *d_m = dx + (size_t)M * (size_t)nh_z;
-        for (int kz = 0; kz < nh_z; ++kz) {
-            c_m[kz] = cr0[kz];
-            d_m[kz] = -sr0[kz];
-        }
-        for (int r = 1; r <= M; ++r) {
-            const double *crr =
-                g_c + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            const double *srr =
-                g_s + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            double *cp = cx + (size_t)(M + r) * (size_t)nh_z;
-            double *cm = cx + (size_t)(M - r) * (size_t)nh_z;
-            double *dp = dx + (size_t)(M + r) * (size_t)nh_z;
-            double *dm = dx + (size_t)(M - r) * (size_t)nh_z;
-            for (int kz = 0; kz < nh_z; ++kz) {
-                cp[kz] = crr[kz];
-                cm[kz] = crr[kz];
-                dp[kz] = -srr[kz];
-                dm[kz] = srr[kz];
-            }
-        }
-    }
-    fold_parity_batch_f64(P, Ph, Ph, Pnh, bufB, w_e, w_o);
-    gemm_rm_f64(nh_full, Pnh, Ph, 1.0, C_fwd, Ph, w_e, Pnh, 0.0, g_c, Pnh);
-    gemm_rm_f64(nh_full, Pnh, Ph, 1.0, S_fwd, Ph, w_o, Pnh, 0.0, g_s, Pnh);
-    for (int x = 0; x < P; ++x) {
-        double *cx = bufC + (size_t)x * (size_t)Nnh;
-        double *dx = bufD + (size_t)x * (size_t)Nnh;
-        const double *ci0 = g_c + (size_t)x * (size_t)nh_z;
-        const double *si0 = g_s + (size_t)x * (size_t)nh_z;
-        double *c_m = cx + (size_t)M * (size_t)nh_z;
-        double *d_m = dx + (size_t)M * (size_t)nh_z;
-        for (int kz = 0; kz < nh_z; ++kz) {
-            c_m[kz] += si0[kz];
-            d_m[kz] += ci0[kz];
-        }
-        for (int r = 1; r <= M; ++r) {
-            const double *cir =
-                g_c + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            const double *sir =
-                g_s + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            double *cp = cx + (size_t)(M + r) * (size_t)nh_z;
-            double *cm = cx + (size_t)(M - r) * (size_t)nh_z;
-            double *dp = dx + (size_t)(M + r) * (size_t)nh_z;
-            double *dm = dx + (size_t)(M - r) * (size_t)nh_z;
-            for (int kz = 0; kz < nh_z; ++kz) {
-                cp[kz] += sir[kz];
-                cm[kz] -= sir[kz];
-                dp[kz] += cir[kz];
-                dm[kz] += cir[kz];
-            }
-        }
-    }
-
-    /* 3. Axis X: bufC/bufD[x, ky*nh_z+kz] -> pw_re/pw_im[kx, ky*nh_z+kz] */
-    fold_parity_batch_f64(P, Ph, Ph, Nnh, bufC, w_e, w_o);
-    gemm_rm_f64(nh_full, Nnh, Ph, 1.0, C_fwd, Ph, w_e, Nnh, 0.0, g_c, Nnh);
-    gemm_rm_f64(nh_full, Nnh, Ph, 1.0, S_fwd, Ph, w_o, Nnh, 0.0, g_s, Nnh);
-    {
-        double *pr0 = pw_re + (size_t)M * (size_t)Nnh;
-        double *pi0 = pw_im + (size_t)M * (size_t)Nnh;
-        for (int p = 0; p < Nnh; ++p) {
-            pr0[p] = g_c[p];
-            pi0[p] = -g_s[p];
-        }
-        for (int r = 1; r <= M; ++r) {
-            const double *crr = g_c + (size_t)r * (size_t)Nnh;
-            const double *srr = g_s + (size_t)r * (size_t)Nnh;
-            double *prp = pw_re + (size_t)(M + r) * (size_t)Nnh;
-            double *prm = pw_re + (size_t)(M - r) * (size_t)Nnh;
-            double *pip = pw_im + (size_t)(M + r) * (size_t)Nnh;
-            double *pim = pw_im + (size_t)(M - r) * (size_t)Nnh;
-            for (int p = 0; p < Nnh; ++p) {
-                prp[p] = crr[p];
-                prm[p] = crr[p];
-                pip[p] = -srr[p];
-                pim[p] = srr[p];
-            }
-        }
-    }
-    fold_parity_batch_f64(P, Ph, Ph, Nnh, bufD, w_e, w_o);
-    gemm_rm_f64(nh_full, Nnh, Ph, 1.0, C_fwd, Ph, w_e, Nnh, 0.0, g_c, Nnh);
-    gemm_rm_f64(nh_full, Nnh, Ph, 1.0, S_fwd, Ph, w_o, Nnh, 0.0, g_s, Nnh);
-    {
-        double *pr0 = pw_re + (size_t)M * (size_t)Nnh;
-        double *pi0 = pw_im + (size_t)M * (size_t)Nnh;
-        for (int p = 0; p < Nnh; ++p) {
-            pr0[p] += g_s[p];
-            pi0[p] += g_c[p];
-        }
-        for (int r = 1; r <= M; ++r) {
-            const double *cir = g_c + (size_t)r * (size_t)Nnh;
-            const double *sir = g_s + (size_t)r * (size_t)Nnh;
-            double *prp = pw_re + (size_t)(M + r) * (size_t)Nnh;
-            double *prm = pw_re + (size_t)(M - r) * (size_t)Nnh;
-            double *pip = pw_im + (size_t)(M + r) * (size_t)Nnh;
-            double *pim = pw_im + (size_t)(M - r) * (size_t)Nnh;
-            for (int p = 0; p < Nnh; ++p) {
-                prp[p] += sir[p];
-                prm[p] -= sir[p];
-                pip[p] += cir[p];
-                pim[p] += cir[p];
-            }
-        }
-    }
-}
-
-/* Real parity-folded half-spectrum 3D PW -> proxy inverse transform for one box
- * over a kz slab [kz0, kz0 + nh_z). Accumulates into pp when if_add != 0. */
-static void pw2proxy_sym_slab_f64(
-    int P, int npw, int nh_full, int kz0, int nh_z,
-    const double *restrict C_inv,                           /* (P/2, nh_full) */
-    const double *restrict S_inv,                           /* (P/2, nh_full) */
-    const double *restrict pw_re,                           /* (npw, npw, nh_z) */
-    const double *restrict pw_im,                           /* (npw, npw, nh_z) */
-    int if_add, double *restrict pp, double *restrict bufA, /* >= P*P*nh_z */
-    double *restrict bufB,                                  /* >= P*P*nh_z */
-    double *restrict bufC,                                  /* >= P*npw*nh_z */
-    double *restrict bufD,                                  /* >= P*npw*nh_z */
-    double *restrict f_e, /* >= nh_full * max(Nnh, Pnh, P2) */
-    double *restrict f_o, double *restrict y_e, /* >= Ph * max(Nnh, Pnh, P2) */
-    double *restrict y_o) {
-    const int Ph = P >> 1;
-    const int M = nh_full - 1;
-    const int P2 = P * P;
-    const int Pnh = P * nh_z;
-    const int Nnh = npw * nh_z;
-
-    /* 1. Axis X inverse: pw_re/im[kx, ky*nh_z+kz] -> bufC/bufD[x, ky*nh_z+kz] */
-    memcpy(f_e, pw_re + (size_t)M * (size_t)Nnh, (size_t)Nnh * sizeof(double));
-    memset(f_o, 0, (size_t)Nnh * sizeof(double));
-    for (int r = 1; r <= M; ++r) {
-        const double *rp = pw_re + (size_t)(M + r) * (size_t)Nnh;
-        const double *rm = pw_re + (size_t)(M - r) * (size_t)Nnh;
-        double *er = f_e + (size_t)r * (size_t)Nnh;
-        double *or_ = f_o + (size_t)r * (size_t)Nnh;
-        for (int p = 0; p < Nnh; ++p) {
-            er[p] = rp[p] + rm[p];
-            or_[p] = rp[p] - rm[p];
-        }
-    }
-    gemm_rm_f64(Ph, Nnh, nh_full, 1.0, C_inv, nh_full, f_e, Nnh, 0.0, y_e, Nnh);
-    gemm_rm_f64(Ph, Nnh, nh_full, 1.0, S_inv, nh_full, f_o, Nnh, 0.0, y_o, Nnh);
-    for (int j = 0; j < Ph; ++j) {
-        memcpy(bufC + (size_t)j * (size_t)Nnh, y_e + (size_t)j * (size_t)Nnh,
-               (size_t)Nnh * sizeof(double));
-        memcpy(bufD + (size_t)j * (size_t)Nnh, y_o + (size_t)j * (size_t)Nnh,
-               (size_t)Nnh * sizeof(double));
-    }
-    memcpy(f_e, pw_im + (size_t)M * (size_t)Nnh, (size_t)Nnh * sizeof(double));
-    memset(f_o, 0, (size_t)Nnh * sizeof(double));
-    for (int r = 1; r <= M; ++r) {
-        const double *ip = pw_im + (size_t)(M + r) * (size_t)Nnh;
-        const double *im = pw_im + (size_t)(M - r) * (size_t)Nnh;
-        double *ei = f_e + (size_t)r * (size_t)Nnh;
-        double *oi = f_o + (size_t)r * (size_t)Nnh;
-        for (int p = 0; p < Nnh; ++p) {
-            ei[p] = ip[p] + im[p];
-            oi[p] = ip[p] - im[p];
-        }
-    }
-    gemm_rm_f64(Ph, Nnh, nh_full, 1.0, C_inv, nh_full, f_e, Nnh, 0.0, y_e, Nnh);
-    gemm_rm_f64(Ph, Nnh, nh_full, -1.0, S_inv, nh_full, f_o, Nnh, 0.0, y_o, Nnh);
-    for (int j = 0; j < Ph; ++j) {
-        double *ra = bufC + (size_t)j * (size_t)Nnh;
-        double *rb = bufC + (size_t)(P - 1 - j) * (size_t)Nnh;
-        double *ia = bufD + (size_t)j * (size_t)Nnh;
-        double *ib = bufD + (size_t)(P - 1 - j) * (size_t)Nnh;
-        const double *re_o = y_o + (size_t)j * (size_t)Nnh;
-        const double *im_e = y_e + (size_t)j * (size_t)Nnh;
-        for (int p = 0; p < Nnh; ++p) {
-            double re_e = ra[p], ro = re_o[p], ie = im_e[p], io = ia[p];
-            ra[p] = re_e + ro;
-            rb[p] = re_e - ro;
-            ia[p] = ie + io;
-            ib[p] = ie - io;
-        }
-    }
-
-    /* 2. Axis Y inverse: bufC/bufD[x, ky, kz] -> bufA/bufB[y, x, kz] */
-    for (int x = 0; x < P; ++x) {
-        const double *rx = bufC + (size_t)x * (size_t)Nnh;
-        memcpy(f_e + (size_t)x * (size_t)nh_z, rx + (size_t)M * (size_t)nh_z,
-               (size_t)nh_z * sizeof(double));
-        memset(f_o + (size_t)x * (size_t)nh_z, 0, (size_t)nh_z * sizeof(double));
-        for (int r = 1; r <= M; ++r) {
-            const double *rp = rx + (size_t)(M + r) * (size_t)nh_z;
-            const double *rm = rx + (size_t)(M - r) * (size_t)nh_z;
-            double *er = f_e + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            double *or_ = f_o + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            for (int kz = 0; kz < nh_z; ++kz) {
-                er[kz] = rp[kz] + rm[kz];
-                or_[kz] = rp[kz] - rm[kz];
-            }
-        }
-    }
-    gemm_rm_f64(Ph, Pnh, nh_full, 1.0, C_inv, nh_full, f_e, Pnh, 0.0, y_e, Pnh);
-    gemm_rm_f64(Ph, Pnh, nh_full, 1.0, S_inv, nh_full, f_o, Pnh, 0.0, y_o, Pnh);
-    for (int j = 0; j < Ph; ++j) {
-        memcpy(bufA + (size_t)j * (size_t)Pnh, y_e + (size_t)j * (size_t)Pnh,
-               (size_t)Pnh * sizeof(double));
-        memcpy(bufB + (size_t)j * (size_t)Pnh, y_o + (size_t)j * (size_t)Pnh,
-               (size_t)Pnh * sizeof(double));
-    }
-    for (int x = 0; x < P; ++x) {
-        const double *ix = bufD + (size_t)x * (size_t)Nnh;
-        memcpy(f_e + (size_t)x * (size_t)nh_z, ix + (size_t)M * (size_t)nh_z,
-               (size_t)nh_z * sizeof(double));
-        memset(f_o + (size_t)x * (size_t)nh_z, 0, (size_t)nh_z * sizeof(double));
-        for (int r = 1; r <= M; ++r) {
-            const double *ip = ix + (size_t)(M + r) * (size_t)nh_z;
-            const double *im = ix + (size_t)(M - r) * (size_t)nh_z;
-            double *ei = f_e + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            double *oi = f_o + (size_t)r * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            for (int kz = 0; kz < nh_z; ++kz) {
-                ei[kz] = ip[kz] + im[kz];
-                oi[kz] = ip[kz] - im[kz];
-            }
-        }
-    }
-    gemm_rm_f64(Ph, Pnh, nh_full, 1.0, C_inv, nh_full, f_e, Pnh, 0.0, y_e, Pnh);
-    gemm_rm_f64(Ph, Pnh, nh_full, -1.0, S_inv, nh_full, f_o, Pnh, 0.0, y_o, Pnh);
-    for (int j = 0; j < Ph; ++j) {
-        double *ra = bufA + (size_t)j * (size_t)Pnh;
-        double *rb = bufA + (size_t)(P - 1 - j) * (size_t)Pnh;
-        double *ia = bufB + (size_t)j * (size_t)Pnh;
-        double *ib = bufB + (size_t)(P - 1 - j) * (size_t)Pnh;
-        const double *re_o = y_o + (size_t)j * (size_t)Pnh;
-        const double *im_e = y_e + (size_t)j * (size_t)Pnh;
-        for (int p = 0; p < Pnh; ++p) {
-            double re_e = ra[p], ro = re_o[p], ie = im_e[p], io = ia[p];
-            ra[p] = re_e + ro;
-            rb[p] = re_e - ro;
-            ia[p] = ie + io;
-            ib[p] = ie - io;
-        }
-    }
-
-    /* 3. Axis Z inverse (real part only) over slab [kz0, kz0 + nh_z) */
-    for (int y = 0; y < P; ++y) {
-        for (int x = 0; x < P; ++x) {
-            const double *ra =
-                bufA + (size_t)y * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            const double *ia =
-                bufB + (size_t)y * (size_t)Pnh + (size_t)x * (size_t)nh_z;
-            const int xy = x * P + y;
-            for (int kz = 0; kz < nh_z; ++kz) {
-                f_e[(size_t)kz * (size_t)P2 + (size_t)xy] = ra[kz];
-                f_o[(size_t)kz * (size_t)P2 + (size_t)xy] = ia[kz];
-            }
-        }
-    }
-    gemm_rm_f64(Ph, P2, nh_z, 1.0, C_inv + kz0, nh_full, f_e, P2, 0.0, y_e, P2);
-    gemm_rm_f64(Ph, P2, nh_z, -1.0, S_inv + kz0, nh_full, f_o, P2, 0.0, y_o, P2);
-    if (if_add) {
-        for (int xy = 0; xy < P2; ++xy) {
-            double *row = pp + (size_t)xy * (size_t)P;
-            for (int j = 0; j < Ph; ++j) {
-                double ve = y_e[(size_t)j * (size_t)P2 + (size_t)xy];
-                double vo = y_o[(size_t)j * (size_t)P2 + (size_t)xy];
-                row[j] += ve + vo;
-                row[P - 1 - j] += ve - vo;
-            }
-        }
-    } else {
-        for (int xy = 0; xy < P2; ++xy) {
-            double *row = pp + (size_t)xy * (size_t)P;
-            for (int j = 0; j < Ph; ++j) {
-                double ve = y_e[(size_t)j * (size_t)P2 + (size_t)xy];
-                double vo = y_o[(size_t)j * (size_t)P2 + (size_t)xy];
-                row[j] = ve + vo;
-                row[P - 1 - j] = ve - vo;
-            }
-        }
-    }
-}
-
-/* Complete level-ell DMK PW pass with:
- * 1. Fused leaf<->PW direct q-point parity transforms (15x faster for leaves!)
- * 2. Automatic kz-slabbing bounding PW working memory to <= 48 MiB with 0% FLOP
- * overhead!
- * 3. In-place internal slot offset support (halves internal proxy memory!). */
-int pareto_dmk_pw_level_pass_f64(
-    int n_s0, int n_s1, int n_s2,
-    const int32_t *restrict box_is_leaf, /* (n_s0,) */
-    const int32_t *restrict box_slot,    /* (n_s0,) leaf_id or internal_id */
-    int int_slot_offset, const int32_t *restrict x_nbr, /* (n_s1, 3) into S0 */
-    const int32_t *restrict y_nbr,                      /* (n_s2, 3) into S1 */
-    const int32_t *restrict z_nbr,                      /* (n_s0, 3) into S2 */
-    int q, int P, int npw, double leaf_vol,
-    const double *restrict den2pc,     /* (P, q) */
-    const double *restrict pc2pot,     /* (q, P) */
-    const double *restrict C_fwd,      /* (nh, P/2) */
-    const double *restrict S_fwd,      /* (nh, P/2) */
-    const double *restrict C_inv,      /* (P/2, nh) */
-    const double *restrict S_inv,      /* (P/2, nh) */
-    const double *restrict C_lfwd,     /* (nh, q/2) when q even, else NULL */
-    const double *restrict S_lfwd,     /* (nh, q/2) when q even, else NULL */
-    const double *restrict C_linv,     /* (q/2, nh) when q even, else NULL */
-    const double *restrict S_linv,     /* (q/2, nh) when q even, else NULL */
-    const double *restrict sh_full_re, /* (npw,) cos(k * b) */
-    const double *restrict sh_full_im, /* (npw,) sin(k * b) */
-    const double *restrict sh_half_re, /* (nh,)  cos(k * b) */
-    const double *restrict sh_half_im, /* (nh,)  sin(k * b) */
-    const double
-        *restrict kernel_ft, /* (npw * npw * nh,) real, half-spec weights folded */
-    const double *restrict f_leaves,
-    const double *restrict int_pc_lev, /* internal proxy charges for this level */
-    double *restrict int_pp,           /* global internal proxy potentials */
-    double *restrict out_leaves) {
-    if (n_s0 <= 0)
-        return 0;
-    const int nh = (npw + 1) >> 1;
-    const size_t n_q = (size_t)q * (size_t)q * (size_t)q;
-    const size_t n_p = (size_t)P * (size_t)P * (size_t)P;
-    const int use_fused_leaf = ((q & 1) == 0 && C_lfwd != NULL && S_lfwd != NULL &&
-                                C_linv != NULL && S_linv != NULL);
-    const int is_single_root =
-        (n_s0 == 1 && n_s1 == 1 && n_s2 == 1 && x_nbr[0] < 0 && x_nbr[2] < 0 &&
-         y_nbr[0] < 0 && y_nbr[2] < 0 && z_nbr[0] < 0 && z_nbr[2] < 0);
-
-    /* Fast path for single root box (level -1 / level 0) */
-    if (is_single_root) {
-        const size_t n_pw3 = (size_t)npw * (size_t)npw * (size_t)nh;
-        const size_t Nnh = (size_t)npw * (size_t)nh;
-        const size_t max_rows =
-            ((size_t)nh > (size_t)(P >> 1)) ? (size_t)nh : (size_t)(P >> 1);
-        const size_t max_mn =
-            ((size_t)P * (size_t)P > Nnh) ? ((size_t)P * (size_t)P) : Nnh;
-        const size_t max_mn2 =
-            (max_mn > (size_t)P * (size_t)nh) ? max_mn : ((size_t)P * (size_t)nh);
-        double *pw_re = (double *)malloc(n_pw3 * sizeof(double));
-        double *pw_im = (double *)malloc(n_pw3 * sizeof(double));
-        double *bufA =
-            (double *)malloc((size_t)P * (size_t)P * (size_t)nh * sizeof(double));
-        double *bufB =
-            (double *)malloc((size_t)P * (size_t)P * (size_t)nh * sizeof(double));
-        double *bufC = (double *)malloc((size_t)P * Nnh * sizeof(double));
-        double *bufD = (double *)malloc((size_t)P * Nnh * sizeof(double));
-        double *w1 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *w2 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *g1 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *g2 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *t1 = (double *)malloc(((n_p > n_q) ? n_p : n_q) * sizeof(double));
-        double *t2 = (double *)malloc(((n_p > n_q) ? n_p : n_q) * sizeof(double));
-        double *lbuf = (double *)malloc(n_p * sizeof(double));
-        if (!pw_re || !pw_im || !bufA || !bufB || !bufC || !bufD || !w1 || !w2 ||
-            !g1 || !g2 || !t1 || !t2 || !lbuf) {
-            free(pw_re);
-            free(pw_im);
-            free(bufA);
-            free(bufB);
-            free(bufC);
-            free(bufD);
-            free(w1);
-            free(w2);
-            free(g1);
-            free(g2);
-            free(t1);
-            free(t2);
-            free(lbuf);
-            return -2;
-        }
-        const int is_leaf = box_is_leaf[0];
-        const int slot = box_slot[0];
-        if (is_leaf && use_fused_leaf) {
-            proxy2pw_sym_slab_f64(q, npw, nh, 0, nh, C_lfwd, S_lfwd, leaf_vol,
-                                  f_leaves + (size_t)slot * n_q, pw_re, pw_im,
-                                  bufA, bufB, bufC, bufD, w1, w2, g1, g2);
-        } else if (is_leaf) {
-            tensor3d_one_f64(q, P, den2pc, den2pc, den2pc, leaf_vol, 0,
-                             f_leaves + (size_t)slot * n_q, lbuf, t1, t2);
-            proxy2pw_sym_slab_f64(P, npw, nh, 0, nh, C_fwd, S_fwd, 1.0, lbuf,
-                                  pw_re, pw_im, bufA, bufB, bufC, bufD, w1, w2, g1,
-                                  g2);
-        } else {
-            proxy2pw_sym_slab_f64(
-                P, npw, nh, 0, nh, C_fwd, S_fwd, 1.0,
-                int_pc_lev + (size_t)(slot - int_slot_offset) * n_p, pw_re, pw_im,
-                bufA, bufB, bufC, bufD, w1, w2, g1, g2);
-        }
-#pragma omp parallel for schedule(static) if (n_pw3 >= 4096)
-        for (size_t k = 0; k < n_pw3; ++k) {
-            double fk = kernel_ft[k];
-            pw_re[k] *= fk;
-            pw_im[k] *= fk;
-        }
-        if (is_leaf && use_fused_leaf) {
-            pw2proxy_sym_slab_f64(q, npw, nh, 0, nh, C_linv, S_linv, pw_re, pw_im,
-                                  1, out_leaves + (size_t)slot * n_q, bufA, bufB,
-                                  bufC, bufD, w1, w2, g1, g2);
-        } else if (is_leaf) {
-            pw2proxy_sym_slab_f64(P, npw, nh, 0, nh, C_inv, S_inv, pw_re, pw_im, 0,
-                                  lbuf, bufA, bufB, bufC, bufD, w1, w2, g1, g2);
-            tensor3d_one_f64(P, q, pc2pot, pc2pot, pc2pot, 1.0, 1, lbuf,
-                             out_leaves + (size_t)slot * n_q, t1, t2);
-        } else {
-            pw2proxy_sym_slab_f64(P, npw, nh, 0, nh, C_inv, S_inv, pw_re, pw_im, 1,
-                                  int_pp + (size_t)slot * n_p, bufA, bufB, bufC,
-                                  bufD, w1, w2, g1, g2);
-        }
-        free(pw_re);
-        free(pw_im);
-        free(bufA);
-        free(bufB);
-        free(bufC);
-        free(bufD);
-        free(w1);
-        free(w2);
-        free(g1);
-        free(g2);
-        free(t1);
-        free(t2);
-        free(lbuf);
-        return 0;
-    }
-
-    /* Multi-box level: choose kz-slab width nh_slab so 4 ping-pong buffers stay <=
-     * 48 MiB */
-    size_t max_b = (size_t)n_s0;
-    if ((size_t)n_s1 > max_b)
-        max_b = (size_t)n_s1;
-    if ((size_t)n_s2 > max_b)
-        max_b = (size_t)n_s2;
-    const size_t bytes_per_kz = 32 * max_b * (size_t)npw * (size_t)npw;
-    int nh_slab =
-        (bytes_per_kz > 0) ? (int)((size_t)(48 * 1024 * 1024) / bytes_per_kz) : nh;
-    if (nh_slab < 1)
-        nh_slab = 1;
-    if (nh_slab > nh)
-        nh_slab = nh;
-    const size_t n_pw3_max = (size_t)npw * (size_t)npw * (size_t)nh_slab;
-
-    double *pwA_re = (double *)malloc(max_b * n_pw3_max * sizeof(double));
-    double *pwA_im = (double *)malloc(max_b * n_pw3_max * sizeof(double));
-    double *pwB_re = (double *)malloc(max_b * n_pw3_max * sizeof(double));
-    double *pwB_im = (double *)malloc(max_b * n_pw3_max * sizeof(double));
-    if (!pwA_re || !pwA_im || !pwB_re || !pwB_im) {
-        free(pwA_re);
-        free(pwA_im);
-        free(pwB_re);
-        free(pwB_im);
-        return -2;
-    }
-
-    int alloc_err = 0;
-    const size_t max_rows =
-        ((size_t)nh > (size_t)(P >> 1)) ? (size_t)nh : (size_t)(P >> 1);
-    const size_t Nnh_max = (size_t)npw * (size_t)nh_slab;
-    const size_t max_mn =
-        ((size_t)P * (size_t)P > Nnh_max) ? ((size_t)P * (size_t)P) : Nnh_max;
-    const size_t max_mn2 = (max_mn > (size_t)P * (size_t)nh_slab)
-                               ? max_mn
-                               : ((size_t)P * (size_t)nh_slab);
-    const int nxy = npw * npw;
-
-#pragma omp parallel
-    {
-        double *bufA = (double *)malloc((size_t)P * (size_t)P * (size_t)nh_slab *
-                                        sizeof(double));
-        double *bufB = (double *)malloc((size_t)P * (size_t)P * (size_t)nh_slab *
-                                        sizeof(double));
-        double *bufC = (double *)malloc((size_t)P * Nnh_max * sizeof(double));
-        double *bufD = (double *)malloc((size_t)P * Nnh_max * sizeof(double));
-        double *w1 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *w2 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *g1 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *g2 = (double *)malloc(max_rows * max_mn2 * sizeof(double));
-        double *t1 = (double *)malloc(((n_p > n_q) ? n_p : n_q) * sizeof(double));
-        double *t2 = (double *)malloc(((n_p > n_q) ? n_p : n_q) * sizeof(double));
-        double *lbuf = (double *)malloc(n_p * sizeof(double));
-        if (!bufA || !bufB || !bufC || !bufD || !w1 || !w2 || !g1 || !g2 || !t1 ||
-            !t2 || !lbuf) {
-#pragma omp atomic write
-            alloc_err = 1;
-        }
-
-        for (int kz0 = 0; kz0 < nh; kz0 += nh_slab) {
-            const int nh_z = (kz0 + nh_slab <= nh) ? nh_slab : (nh - kz0);
-            const size_t Nnh = (size_t)npw * (size_t)nh_z;
-            const size_t n_pw3 = (size_t)nxy * (size_t)nh_z;
-            const double *sh_zr = sh_half_re + kz0;
-            const double *sh_zi = sh_half_im + kz0;
-
-/* Stage 1: proxy/leaf -> PW slab into pwA */
-#pragma omp for schedule(dynamic, 1)
-            for (int b = 0; b < n_s0; ++b) {
-                if (!bufA || !lbuf)
-                    continue;
-                const int is_leaf = box_is_leaf[b];
-                const int slot = box_slot[b];
-                double *pr = pwA_re + (size_t)b * n_pw3;
-                double *pi = pwA_im + (size_t)b * n_pw3;
-                if (is_leaf && use_fused_leaf) {
-                    proxy2pw_sym_slab_f64(q, npw, nh, kz0, nh_z, C_lfwd, S_lfwd,
-                                          leaf_vol, f_leaves + (size_t)slot * n_q,
-                                          pr, pi, bufA, bufB, bufC, bufD, w1, w2,
-                                          g1, g2);
-                } else if (is_leaf) {
-                    tensor3d_one_f64(q, P, den2pc, den2pc, den2pc, leaf_vol, 0,
-                                     f_leaves + (size_t)slot * n_q, lbuf, t1, t2);
-                    proxy2pw_sym_slab_f64(P, npw, nh, kz0, nh_z, C_fwd, S_fwd, 1.0,
-                                          lbuf, pr, pi, bufA, bufB, bufC, bufD, w1,
-                                          w2, g1, g2);
-                } else {
-                    proxy2pw_sym_slab_f64(
-                        P, npw, nh, kz0, nh_z, C_fwd, S_fwd, 1.0,
-                        int_pc_lev + (size_t)(slot - int_slot_offset) * n_p, pr,
-                        pi, bufA, bufB, bufC, bufD, w1, w2, g1, g2);
-                }
-            }
-
-/* Stage 2a: X-shift pwA (S0) -> pwB (S1) */
-#pragma omp for schedule(static)
-            for (int b = 0; b < n_s1; ++b) {
-                const int32_t ip = x_nbr[3 * b + 0];
-                const int32_t is = x_nbr[3 * b + 1];
-                const int32_t in = x_nbr[3 * b + 2];
-                double *dr = pwB_re + (size_t)b * n_pw3;
-                double *di = pwB_im + (size_t)b * n_pw3;
-                if (is >= 0) {
-                    memcpy(dr, pwA_re + (size_t)is * n_pw3,
-                           n_pw3 * sizeof(double));
-                    memcpy(di, pwA_im + (size_t)is * n_pw3,
-                           n_pw3 * sizeof(double));
-                } else {
-                    memset(dr, 0, n_pw3 * sizeof(double));
-                    memset(di, 0, n_pw3 * sizeof(double));
-                }
-                if (ip >= 0) {
-                    const double *sr = pwA_re + (size_t)ip * n_pw3;
-                    const double *si = pwA_im + (size_t)ip * n_pw3;
-                    for (int kx = 0; kx < npw; ++kx) {
-                        const double cr = sh_full_re[kx], ci = sh_full_im[kx];
-                        const size_t off = (size_t)kx * Nnh;
-                        for (size_t p = 0; p < Nnh; ++p) {
-                            double a = sr[off + p], bb = si[off + p];
-                            dr[off + p] += cr * a - ci * bb;
-                            di[off + p] += cr * bb + ci * a;
-                        }
-                    }
-                }
-                if (in >= 0) {
-                    const double *sr = pwA_re + (size_t)in * n_pw3;
-                    const double *si = pwA_im + (size_t)in * n_pw3;
-                    for (int kx = 0; kx < npw; ++kx) {
-                        const double cr = sh_full_re[kx], ci = -sh_full_im[kx];
-                        const size_t off = (size_t)kx * Nnh;
-                        for (size_t p = 0; p < Nnh; ++p) {
-                            double a = sr[off + p], bb = si[off + p];
-                            dr[off + p] += cr * a - ci * bb;
-                            di[off + p] += cr * bb + ci * a;
-                        }
-                    }
-                }
-            }
-
-/* Stage 2b: Y-shift pwB (S1) -> pwA (S2) */
-#pragma omp for schedule(static)
-            for (int b = 0; b < n_s2; ++b) {
-                const int32_t ip = y_nbr[3 * b + 0];
-                const int32_t is = y_nbr[3 * b + 1];
-                const int32_t in = y_nbr[3 * b + 2];
-                double *dr = pwA_re + (size_t)b * n_pw3;
-                double *di = pwA_im + (size_t)b * n_pw3;
-                if (is >= 0) {
-                    memcpy(dr, pwB_re + (size_t)is * n_pw3,
-                           n_pw3 * sizeof(double));
-                    memcpy(di, pwB_im + (size_t)is * n_pw3,
-                           n_pw3 * sizeof(double));
-                } else {
-                    memset(dr, 0, n_pw3 * sizeof(double));
-                    memset(di, 0, n_pw3 * sizeof(double));
-                }
-                if (ip >= 0) {
-                    const double *sr = pwB_re + (size_t)ip * n_pw3;
-                    const double *si = pwB_im + (size_t)ip * n_pw3;
-                    for (int kx = 0; kx < npw; ++kx) {
-                        const size_t ox = (size_t)kx * Nnh;
-                        for (int ky = 0; ky < npw; ++ky) {
-                            const double cr = sh_full_re[ky], ci = sh_full_im[ky];
-                            const size_t off = ox + (size_t)ky * (size_t)nh_z;
-                            for (int kz = 0; kz < nh_z; ++kz) {
-                                double a = sr[off + kz], bb = si[off + kz];
-                                dr[off + kz] += cr * a - ci * bb;
-                                di[off + kz] += cr * bb + ci * a;
-                            }
-                        }
-                    }
-                }
-                if (in >= 0) {
-                    const double *sr = pwB_re + (size_t)in * n_pw3;
-                    const double *si = pwB_im + (size_t)in * n_pw3;
-                    for (int kx = 0; kx < npw; ++kx) {
-                        const size_t ox = (size_t)kx * Nnh;
-                        for (int ky = 0; ky < npw; ++ky) {
-                            const double cr = sh_full_re[ky], ci = -sh_full_im[ky];
-                            const size_t off = ox + (size_t)ky * (size_t)nh_z;
-                            for (int kz = 0; kz < nh_z; ++kz) {
-                                double a = sr[off + kz], bb = si[off + kz];
-                                dr[off + kz] += cr * a - ci * bb;
-                                di[off + kz] += cr * bb + ci * a;
-                            }
-                        }
-                    }
-                }
-            }
-
-/* Stage 2c + Stage 3 fused: Z-shift -> * kernel_ft -> inverse PW slab */
-#pragma omp for schedule(dynamic, 1)
-            for (int b = 0; b < n_s0; ++b) {
-                if (!bufA || !lbuf)
-                    continue;
-                const int32_t ip = z_nbr[3 * b + 0];
-                const int32_t is = z_nbr[3 * b + 1];
-                const int32_t in = z_nbr[3 * b + 2];
-                double *dr = pwB_re + (size_t)b * n_pw3;
-                double *di = pwB_im + (size_t)b * n_pw3;
-                if (is >= 0) {
-                    memcpy(dr, pwA_re + (size_t)is * n_pw3,
-                           n_pw3 * sizeof(double));
-                    memcpy(di, pwA_im + (size_t)is * n_pw3,
-                           n_pw3 * sizeof(double));
-                } else {
-                    memset(dr, 0, n_pw3 * sizeof(double));
-                    memset(di, 0, n_pw3 * sizeof(double));
-                }
-                if (ip >= 0) {
-                    const double *sr = pwA_re + (size_t)ip * n_pw3;
-                    const double *si = pwA_im + (size_t)ip * n_pw3;
-                    for (int xy = 0; xy < nxy; ++xy) {
-                        const size_t off = (size_t)xy * (size_t)nh_z;
-                        for (int kz = 0; kz < nh_z; ++kz) {
-                            const double cr = sh_zr[kz], ci = sh_zi[kz];
-                            double a = sr[off + kz], bb = si[off + kz];
-                            dr[off + kz] += cr * a - ci * bb;
-                            di[off + kz] += cr * bb + ci * a;
-                        }
-                    }
-                }
-                if (in >= 0) {
-                    const double *sr = pwA_re + (size_t)in * n_pw3;
-                    const double *si = pwA_im + (size_t)in * n_pw3;
-                    for (int xy = 0; xy < nxy; ++xy) {
-                        const size_t off = (size_t)xy * (size_t)nh_z;
-                        for (int kz = 0; kz < nh_z; ++kz) {
-                            const double cr = sh_zr[kz], ci = -sh_zi[kz];
-                            double a = sr[off + kz], bb = si[off + kz];
-                            dr[off + kz] += cr * a - ci * bb;
-                            di[off + kz] += cr * bb + ci * a;
-                        }
-                    }
-                }
-                /* Multiply by real kernel_ft[:, :, kz0:kz0+nh_z] */
-                for (int xy = 0; xy < nxy; ++xy) {
-                    const size_t off_s = (size_t)xy * (size_t)nh_z;
-                    const double *kf =
-                        kernel_ft + (size_t)xy * (size_t)nh + (size_t)kz0;
-                    for (int kz = 0; kz < nh_z; ++kz) {
-                        double fk = kf[kz];
-                        dr[off_s + kz] *= fk;
-                        di[off_s + kz] *= fk;
-                    }
-                }
-                /* Inverse PW slab -> proxy / leaf (always accumulates across
-                 * slabs!) */
-                const int is_leaf = box_is_leaf[b];
-                const int slot = box_slot[b];
-                if (is_leaf && use_fused_leaf) {
-                    pw2proxy_sym_slab_f64(q, npw, nh, kz0, nh_z, C_linv, S_linv,
-                                          dr, di, 1,
-                                          out_leaves + (size_t)slot * n_q, bufA,
-                                          bufB, bufC, bufD, w1, w2, g1, g2);
-                } else if (is_leaf) {
-                    pw2proxy_sym_slab_f64(P, npw, nh, kz0, nh_z, C_inv, S_inv, dr,
-                                          di, 0, lbuf, bufA, bufB, bufC, bufD, w1,
-                                          w2, g1, g2);
-                    tensor3d_one_f64(P, q, pc2pot, pc2pot, pc2pot, 1.0, 1, lbuf,
-                                     out_leaves + (size_t)slot * n_q, t1, t2);
-                } else {
-                    pw2proxy_sym_slab_f64(P, npw, nh, kz0, nh_z, C_inv, S_inv, dr,
-                                          di, 1, int_pp + (size_t)slot * n_p, bufA,
-                                          bufB, bufC, bufD, w1, w2, g1, g2);
-                }
-            }
-        }
-
-        free(bufA);
-        free(bufB);
-        free(bufC);
-        free(bufD);
-        free(w1);
-        free(w2);
-        free(g1);
-        free(g2);
-        free(t1);
-        free(t2);
-        free(lbuf);
-    }
-
-    free(pwA_re);
-    free(pwA_im);
-    free(pwB_re);
-    free(pwB_im);
-    return alloc_err ? -2 : 0;
-}
-
-/* =========================================================================
- * 7. Zero-JIT Compiled C99+OpenMP+AVX2 6-Cone Exponential M2L & Cyclic RSR
- *    Eliminates per-process Loopty JIT latency while matching exp_m2l.py
- *    operators identically across Laplace and Yukawa.
- * ========================================================================= */
-
-void pareto_exp_wigner_rot_f64(int n_b, int n_sh, int n_ch,
-                               const double *restrict inp,
-                               const double *restrict w_val,
-                               const int32_t *restrict w_col, int accumulate,
-                               double *restrict out) {
-#pragma omp parallel for schedule(static) if (n_b >= 4)
-    for (int b = 0; b < n_b; ++b) {
-        const double *ib = inp + (size_t)b * (size_t)n_sh;
-        double *ob = out + (size_t)b * (size_t)n_sh;
-        if (!accumulate)
-            memset(ob, 0, (size_t)n_sh * sizeof(double));
-        for (int k = 0; k < n_ch; ++k) {
-            const double *wv = w_val + (size_t)k * (size_t)n_sh;
-            const int32_t *wc = w_col + (size_t)k * (size_t)n_sh;
-            for (int r = 0; r < n_sh; ++r) {
-                ob[r] += wv[r] * ib[wc[r]];
-            }
-        }
-    }
-}
-
-void pareto_exp_m2e_rad_f64(
-    int n_b, int n_sh, int n_lam, int n_ch, int k_ev, int k_od,
-    const double *restrict mpole,
-    const double *restrict rad_ev_val,  /* (n_lam, k_ev, n_ch) */
-    const int32_t *restrict rad_ev_col, /* (k_ev, n_ch) */
-    const double *restrict rad_od_val,  /* (n_lam, k_od, n_ch) */
-    const int32_t *restrict rad_od_col, /* (k_od, n_ch) */
-    double *restrict c_pos,             /* (n_b, n_lam, n_ch) */
-    double *restrict c_neg              /* (n_b, n_lam, n_ch) */
-) {
-    const size_t stride_b = (size_t)n_lam * (size_t)n_ch;
-#pragma omp parallel if (n_b >= 4)
-    {
-        double *ev_mp =
-            (double *)malloc((size_t)k_ev * (size_t)n_ch * sizeof(double));
-        double *od_mp = (double *)malloc((size_t)(k_od > 0 ? k_od : 1) *
-                                         (size_t)n_ch * sizeof(double));
-        double *ev_r = (double *)malloc((size_t)n_ch * sizeof(double));
-        double *od_r = (double *)malloc((size_t)n_ch * sizeof(double));
-#pragma omp for schedule(static)
-        for (int b = 0; b < n_b; ++b) {
-            if (!ev_mp || !od_mp || !ev_r || !od_r)
-                continue;
-            const double *mp = mpole + (size_t)b * (size_t)n_sh;
-            for (int rc = 0; rc < k_ev * n_ch; ++rc)
-                ev_mp[rc] = mp[rad_ev_col[rc]];
-            for (int rc = 0; rc < k_od * n_ch; ++rc)
-                od_mp[rc] = mp[rad_od_col[rc]];
-            double *cp_b = c_pos + (size_t)b * stride_b;
-            double *cn_b = c_neg + (size_t)b * stride_b;
-            for (int j = 0; j < n_lam; ++j) {
-                memset(ev_r, 0, (size_t)n_ch * sizeof(double));
-                memset(od_r, 0, (size_t)n_ch * sizeof(double));
-                const double *rev_j =
-                    rad_ev_val + (size_t)j * (size_t)k_ev * (size_t)n_ch;
-                for (int r = 0; r < k_ev; ++r) {
-                    const double *rv = rev_j + (size_t)r * (size_t)n_ch;
-                    const double *mv = ev_mp + (size_t)r * (size_t)n_ch;
-                    for (int c = 0; c < n_ch; ++c)
-                        ev_r[c] += rv[c] * mv[c];
-                }
-                const double *rod_j =
-                    rad_od_val + (size_t)j * (size_t)k_od * (size_t)n_ch;
-                for (int r = 0; r < k_od; ++r) {
-                    const double *rv = rod_j + (size_t)r * (size_t)n_ch;
-                    const double *mv = od_mp + (size_t)r * (size_t)n_ch;
-                    for (int c = 0; c < n_ch; ++c)
-                        od_r[c] += rv[c] * mv[c];
-                }
-                double *cp = cp_b + (size_t)j * (size_t)n_ch;
-                double *cn = cn_b + (size_t)j * (size_t)n_ch;
-                for (int c = 0; c < n_ch; ++c) {
-                    cp[c] = ev_r[c] + od_r[c];
-                    cn[c] = ev_r[c] - od_r[c];
-                }
-            }
-        }
-        free(ev_mp);
-        free(od_mp);
-        free(ev_r);
-        free(od_r);
-    }
-}
-
-void pareto_exp_m2e_az_f64(int n_b, int n_lam, int n_ch, int n_exp, int n_ch_re,
-                           int n_ch_im,
-                           const double *restrict c_ring, /* (n_b, n_lam, n_ch) */
-                           const int32_t *restrict ring_starts, /* (n_lam + 1,) */
-                           const int32_t *restrict ch_re_idx,   /* (n_ch_re,) */
-                           const int32_t *restrict ch_im_idx,   /* (n_ch_im,) */
-                           const double *restrict az_re, /* (n_ch_re, n_exp) */
-                           const double *restrict az_im, /* (n_ch_im, n_exp) */
-                           double *restrict w_re,        /* (n_b, n_exp) */
-                           double *restrict w_im         /* (n_b, n_exp) */
-) {
-    const size_t stride_b = (size_t)n_lam * (size_t)n_ch;
-#pragma omp parallel for schedule(static) if (n_b >= 4)
-    for (int b = 0; b < n_b; ++b) {
-        const double *cb = c_ring + (size_t)b * stride_b;
-        double *wr = w_re + (size_t)b * (size_t)n_exp;
-        double *wi = w_im + (size_t)b * (size_t)n_exp;
-        memset(wr, 0, (size_t)n_exp * sizeof(double));
-        memset(wi, 0, (size_t)n_exp * sizeof(double));
-        for (int j = 0; j < n_lam; ++j) {
-            const int m0 = ring_starts[j];
-            const int m1 = ring_starts[j + 1];
-            const double *cj = cb + (size_t)j * (size_t)n_ch;
-            for (int e = 0; e < n_ch_re; ++e) {
-                const double cv = cj[ch_re_idx[e]];
-                const double *ar = az_re + (size_t)e * (size_t)n_exp;
-                for (int mu = m0; mu < m1; ++mu)
-                    wr[mu] += cv * ar[mu];
-            }
-            for (int o = 0; o < n_ch_im; ++o) {
-                const double cv = cj[ch_im_idx[o]];
-                const double *ai = az_im + (size_t)o * (size_t)n_exp;
-                for (int mu = m0; mu < m1; ++mu)
-                    wi[mu] += cv * ai[mu];
-            }
-        }
-    }
-}
-
-void pareto_exp_e2e_csr_f64(
-    int n_tgt, int n_exp, const double *restrict w_re, const double *restrict w_im,
-    const double *restrict phi_re, const double *restrict phi_im,
-    const int32_t *restrict starts, const int32_t *restrict sbox,
-    const int32_t *restrict cid, double *restrict v_re, double *restrict v_im) {
-#pragma omp parallel for schedule(dynamic, 1) if (n_tgt >= 4)
-    for (int t = 0; t < n_tgt; ++t) {
-        double *vr = v_re + (size_t)t * (size_t)n_exp;
-        double *vi = v_im + (size_t)t * (size_t)n_exp;
-        memset(vr, 0, (size_t)n_exp * sizeof(double));
-        memset(vi, 0, (size_t)n_exp * sizeof(double));
-        const int32_t j0 = starts[t];
-        const int32_t j1 = starts[t + 1];
-        for (int32_t j = j0; j < j1; ++j) {
-            const double *wr = w_re + (size_t)sbox[j] * (size_t)n_exp;
-            const double *wi = w_im + (size_t)sbox[j] * (size_t)n_exp;
-            const double *pr = phi_re + (size_t)cid[j] * (size_t)n_exp;
-            const double *pi = phi_im + (size_t)cid[j] * (size_t)n_exp;
-            for (int mu = 0; mu < n_exp; ++mu) {
-                const double a = wr[mu], b = wi[mu], cr = pr[mu], ci = pi[mu];
-                vr[mu] += cr * a - ci * b;
-                vi[mu] += cr * b + ci * a;
-            }
-        }
-    }
-}
-
-void pareto_exp_e2e_merge_f64(
-    int n_slabs, int n_merge_k, int n_exp, const double *restrict w_re,
-    const double *restrict w_im, const int32_t *restrict slab_children,
-    const double *restrict slab_valid, const double *restrict sh_re,
-    const double *restrict sh_im, double *restrict u_re, double *restrict u_im) {
-#pragma omp parallel for schedule(static) if (n_slabs >= 4)
-    for (int sl = 0; sl < n_slabs; ++sl) {
-        double *ur = u_re + (size_t)sl * (size_t)n_exp;
-        double *ui = u_im + (size_t)sl * (size_t)n_exp;
-        memset(ur, 0, (size_t)n_exp * sizeof(double));
-        memset(ui, 0, (size_t)n_exp * sizeof(double));
-        for (int c = 0; c < n_merge_k; ++c) {
-            const double val =
-                slab_valid[(size_t)sl * (size_t)n_merge_k + (size_t)c];
-            if (val == 0.0)
-                continue;
-            const int32_t sc =
-                slab_children[(size_t)sl * (size_t)n_merge_k + (size_t)c];
-            const double *wr = w_re + (size_t)sc * (size_t)n_exp;
-            const double *wi = w_im + (size_t)sc * (size_t)n_exp;
-            const double *pr = sh_re + (size_t)c * (size_t)n_exp;
-            const double *pi = sh_im + (size_t)c * (size_t)n_exp;
-            for (int mu = 0; mu < n_exp; ++mu) {
-                const double a = val * wr[mu], b = val * wi[mu];
-                const double cr = pr[mu], ci = pi[mu];
-                ur[mu] += cr * a - ci * b;
-                ui[mu] += cr * b + ci * a;
-            }
-        }
-    }
-}
-
-void pareto_exp_e2e_split_z_f64(
-    int n_tgt, int n_exp, const double *restrict q_re, const double *restrict q_im,
-    const int32_t *restrict tgt_slab0, const int32_t *restrict tgt_slab1,
-    const double *restrict tgt_has1, const int32_t *restrict tgt_use_decay0,
-    const int32_t *restrict tgt_xy_id, const double *restrict decay_one,
-    const double *restrict xy_re, const double *restrict xy_im,
-    double *restrict v_re, double *restrict v_im) {
-#pragma omp parallel for schedule(static) if (n_tgt >= 4)
-    for (int t = 0; t < n_tgt; ++t) {
-        const double *q0r = q_re + (size_t)tgt_slab0[t] * (size_t)n_exp;
-        const double *q0i = q_im + (size_t)tgt_slab0[t] * (size_t)n_exp;
-        const double *q1r = q_re + (size_t)tgt_slab1[t] * (size_t)n_exp;
-        const double *q1i = q_im + (size_t)tgt_slab1[t] * (size_t)n_exp;
-        const double h1 = tgt_has1[t];
-        const int use_d0 = tgt_use_decay0[t];
-        const int xy = tgt_xy_id[t];
-        const double *pr = xy_re + (size_t)xy * (size_t)n_exp;
-        const double *pi = xy_im + (size_t)xy * (size_t)n_exp;
-        double *vr = v_re + (size_t)t * (size_t)n_exp;
-        double *vi = v_im + (size_t)t * (size_t)n_exp;
-        if (use_d0) {
-            for (int mu = 0; mu < n_exp; ++mu) {
-                const double d0 = decay_one[mu];
-                const double ar = d0 * q0r[mu] + h1 * q1r[mu];
-                const double ai = d0 * q0i[mu] + h1 * q1i[mu];
-                vr[mu] = pr[mu] * ar - pi[mu] * ai;
-                vi[mu] = pr[mu] * ai + pi[mu] * ar;
-            }
-        } else {
-            for (int mu = 0; mu < n_exp; ++mu) {
-                const double ar = q0r[mu] + h1 * q1r[mu];
-                const double ai = q0i[mu] + h1 * q1i[mu];
-                vr[mu] = pr[mu] * ar - pi[mu] * ai;
-                vi[mu] = pr[mu] * ai + pi[mu] * ar;
-            }
-        }
-    }
-}
-
-void pareto_exp_e2e_split_y_f64(int n_tgt, int n_exp, const double *restrict q_re,
-                                const double *restrict q_im,
-                                const int32_t *restrict tgt_slab,
-                                const int32_t *restrict tgt_x_id,
-                                const double *restrict x_re,
-                                const double *restrict x_im, double *restrict v_re,
-                                double *restrict v_im) {
-#pragma omp parallel for schedule(static) if (n_tgt >= 4)
-    for (int t = 0; t < n_tgt; ++t) {
-        const double *qr = q_re + (size_t)tgt_slab[t] * (size_t)n_exp;
-        const double *qi = q_im + (size_t)tgt_slab[t] * (size_t)n_exp;
-        const int xi = tgt_x_id[t];
-        const double *pr = x_re + (size_t)xi * (size_t)n_exp;
-        const double *pi = x_im + (size_t)xi * (size_t)n_exp;
-        double *vr = v_re + (size_t)t * (size_t)n_exp;
-        double *vi = v_im + (size_t)t * (size_t)n_exp;
-        for (int mu = 0; mu < n_exp; ++mu) {
-            const double ar = qr[mu], ai = qi[mu];
-            vr[mu] = pr[mu] * ar - pi[mu] * ai;
-            vi[mu] = pr[mu] * ai + pi[mu] * ar;
-        }
-    }
-}
-
-void pareto_exp_e2l_az_f64(int n_b, int n_lam, int n_ch, int n_exp,
-                           const double *restrict v_re,
-                           const double *restrict v_im,
-                           const int32_t *restrict ring_starts,
-                           const double *restrict az_e2l, /* (n_exp, n_ch) */
-                           const int32_t *restrict ch_is_imag,
-                           double *restrict d_ring /* (n_b, n_lam, n_ch) */
-) {
-    const size_t stride_b = (size_t)n_lam * (size_t)n_ch;
-#pragma omp parallel if (n_b >= 4)
-    {
-        double *dr_re = (double *)malloc((size_t)n_ch * sizeof(double));
-        double *dr_im = (double *)malloc((size_t)n_ch * sizeof(double));
-#pragma omp for schedule(static)
-        for (int b = 0; b < n_b; ++b) {
-            if (!dr_re || !dr_im)
-                continue;
-            const double *vr = v_re + (size_t)b * (size_t)n_exp;
-            const double *vi = v_im + (size_t)b * (size_t)n_exp;
-            double *db = d_ring + (size_t)b * stride_b;
-            for (int j = 0; j < n_lam; ++j) {
-                const int m0 = ring_starts[j];
-                const int m1 = ring_starts[j + 1];
-                memset(dr_re, 0, (size_t)n_ch * sizeof(double));
-                memset(dr_im, 0, (size_t)n_ch * sizeof(double));
-                for (int mu = m0; mu < m1; ++mu) {
-                    const double vrm = vr[mu], vim = vi[mu];
-                    const double *arow = az_e2l + (size_t)mu * (size_t)n_ch;
-                    for (int c = 0; c < n_ch; ++c) {
-                        dr_re[c] += vrm * arow[c];
-                        dr_im[c] += vim * arow[c];
-                    }
-                }
-                double *dj = db + (size_t)j * (size_t)n_ch;
-                for (int c = 0; c < n_ch; ++c) {
-                    dj[c] = ch_is_imag[c] ? dr_im[c] : dr_re[c];
-                }
-            }
-        }
-        free(dr_re);
-        free(dr_im);
-    }
-}
-
-void pareto_exp_e2l_rad_f64(int n_b, int n_lam, int n_ch, int n_sh,
-                            const double *restrict d_pos,
-                            const double *restrict d_neg,
-                            const double *restrict rad_adj, /* (n_lam, n_sh) */
-                            const int32_t *restrict sh_to_ch,
-                            const double *restrict sh_z_par, double inv_box_ext,
-                            int accumulate,
-                            double *restrict loc_out /* (n_b, n_sh) */
-) {
-    const size_t stride_b = (size_t)n_lam * (size_t)n_ch;
-#pragma omp parallel if (n_b >= 4)
-    {
-        double *acc = (double *)malloc((size_t)n_sh * sizeof(double));
-#pragma omp for schedule(static)
-        for (int b = 0; b < n_b; ++b) {
-            if (!acc)
-                continue;
-            memset(acc, 0, (size_t)n_sh * sizeof(double));
-            const double *dp_b = d_pos + (size_t)b * stride_b;
-            const double *dn_b = d_neg + (size_t)b * stride_b;
-            for (int j = 0; j < n_lam; ++j) {
-                const double *dp = dp_b + (size_t)j * (size_t)n_ch;
-                const double *dn = dn_b + (size_t)j * (size_t)n_ch;
-                const double *rj = rad_adj + (size_t)j * (size_t)n_sh;
-                for (int sh = 0; sh < n_sh; ++sh) {
-                    const int c = sh_to_ch[sh];
-                    acc[sh] += rj[sh] * (dp[c] + sh_z_par[sh] * dn[c]);
-                }
-            }
-            double *ob = loc_out + (size_t)b * (size_t)n_sh;
-            if (accumulate) {
-                for (int sh = 0; sh < n_sh; ++sh)
-                    ob[sh] += inv_box_ext * acc[sh];
-            } else {
-                for (int sh = 0; sh < n_sh; ++sh)
-                    ob[sh] = inv_box_ext * acc[sh];
-            }
-        }
-        free(acc);
-    }
-}
-
-/* Fused per-parent cyclic 8 -> 4 -> 2 -> 1 RSR M2M (3D Laplace, O(p^3)) */
-static inline void rsr_cyclic_collapse_one_f64(
-    int n_sh, const double *restrict v_pos, const double *restrict v_neg,
-    const double *restrict sz_sign, const int32_t *restrict sz_par,
-    const int32_t *restrict tz_offs, const int32_t *restrict tz_cols,
-    const double *restrict tz_vals, const int32_t *restrict c_offs,
-    const int32_t *restrict c_cols, const double *restrict c_vals,
-    double *restrict w_ev, double *restrict w_od, double *restrict tmp,
-    double *restrict out) {
-    for (int mu = 0; mu < n_sh; ++mu) {
-        double ns = v_neg[mu] * sz_sign[mu];
-        w_ev[mu] = v_pos[mu] + ns;
-        w_od[mu] = v_pos[mu] - ns;
-    }
-    for (int r = 0; r < n_sh; ++r) {
-        const double *src = (sz_par[r] == 0) ? w_ev : w_od;
-        double acc = 0.0;
-        for (int j = tz_offs[r]; j < tz_offs[r + 1]; ++j)
-            acc += tz_vals[j] * src[tz_cols[j]];
-        tmp[r] = acc;
-    }
-    for (int r = 0; r < n_sh; ++r) {
-        double acc = 0.0;
-        for (int j = c_offs[r]; j < c_offs[r + 1]; ++j)
-            acc += c_vals[j] * tmp[c_cols[j]];
-        out[r] = acc;
-    }
-}
-
-void pareto_exp_rsr_cyclic_m2m_f64(
-    int n_par, int n_sh, const double *restrict mp_child,
-    const int32_t *restrict child_ids, const double *restrict child_valid,
-    const int32_t *restrict dst_parent, const double *restrict sz_sign,
-    const int32_t *restrict sz_par, const double *restrict half_pow,
-    const int32_t *restrict tz_offs, const int32_t *restrict tz_cols,
-    const double *restrict tz_vals, const int32_t *restrict c_offs,
-    const int32_t *restrict c_cols, const double *restrict c_vals,
-    double *restrict mp_parent) {
-#pragma omp parallel if (n_par >= 4)
-    {
-        double *ws = (double *)malloc((size_t)(12 * n_sh) * sizeof(double));
-        double *buf4 = ws;
-        double *buf2 = ws ? ws + 4 * n_sh : NULL;
-        double *vp = ws ? ws + 6 * n_sh : NULL;
-        double *vn = ws ? ws + 7 * n_sh : NULL;
-        double *w_ev = ws ? ws + 8 * n_sh : NULL;
-        double *w_od = ws ? ws + 9 * n_sh : NULL;
-        double *tmp = ws ? ws + 10 * n_sh : NULL;
-        double *res = ws ? ws + 11 * n_sh : NULL;
-#pragma omp for schedule(static)
-        for (int p = 0; p < n_par; ++p) {
-            if (!ws)
-                continue;
-            for (int s = 0; s < 4; ++s) {
-                const int32_t cp = child_ids[8 * p + s];
-                const int32_t cn = child_ids[8 * p + s + 4];
-                const double fp = child_valid[8 * p + s];
-                const double fn = child_valid[8 * p + s + 4];
-                const double *mp_p = mp_child + (size_t)cp * (size_t)n_sh;
-                const double *mp_n = mp_child + (size_t)cn * (size_t)n_sh;
-                for (int mu = 0; mu < n_sh; ++mu) {
-                    vp[mu] = fp * half_pow[mu] * mp_p[mu];
-                    vn[mu] = fn * half_pow[mu] * mp_n[mu];
-                }
-                rsr_cyclic_collapse_one_f64(n_sh, vp, vn, sz_sign, sz_par, tz_offs,
-                                            tz_cols, tz_vals, c_offs, c_cols,
-                                            c_vals, w_ev, w_od, tmp,
-                                            buf4 + (size_t)s * (size_t)n_sh);
-            }
-            for (int s = 0; s < 2; ++s) {
-                rsr_cyclic_collapse_one_f64(
-                    n_sh, buf4 + (size_t)s * (size_t)n_sh,
-                    buf4 + (size_t)(s + 2) * (size_t)n_sh, sz_sign, sz_par,
-                    tz_offs, tz_cols, tz_vals, c_offs, c_cols, c_vals, w_ev, w_od,
-                    tmp, buf2 + (size_t)s * (size_t)n_sh);
-            }
-            rsr_cyclic_collapse_one_f64(n_sh, buf2, buf2 + n_sh, sz_sign, sz_par,
-                                        tz_offs, tz_cols, tz_vals, c_offs, c_cols,
-                                        c_vals, w_ev, w_od, tmp, res);
-            double *dp = mp_parent + (size_t)dst_parent[p] * (size_t)n_sh;
-            for (int mu = 0; mu < n_sh; ++mu)
-                dp[mu] += res[mu];
-        }
-        free(ws);
-    }
-}
-
-/* Fused per-parent cyclic 1 -> 2 -> 4 -> 8 RSR L2L (3D Laplace, O(p^3)) */
-static inline void rsr_cyclic_expand_one_f64(
-    int n_sh, const double *restrict u, const double *restrict sz_sign,
-    const int32_t *restrict ct_offs, const int32_t *restrict ct_cols,
-    const double *restrict ct_vals, const int32_t *restrict ev_offs,
-    const int32_t *restrict ev_cols, const double *restrict ev_vals,
-    const int32_t *restrict od_offs, const int32_t *restrict od_cols,
-    const double *restrict od_vals, double *restrict tmp, double *restrict out_p,
-    double *restrict out_n) {
-    for (int r = 0; r < n_sh; ++r) {
-        double acc = 0.0;
-        for (int j = ct_offs[r]; j < ct_offs[r + 1]; ++j)
-            acc += ct_vals[j] * u[ct_cols[j]];
-        tmp[r] = acc;
-    }
-    for (int r = 0; r < n_sh; ++r) {
-        double qe = 0.0, qo = 0.0;
-        for (int j = ev_offs[r]; j < ev_offs[r + 1]; ++j)
-            qe += ev_vals[j] * tmp[ev_cols[j]];
-        for (int j = od_offs[r]; j < od_offs[r + 1]; ++j)
-            qo += od_vals[j] * tmp[od_cols[j]];
-        out_p[r] = qe + qo;
-        out_n[r] = (qe - qo) * sz_sign[r];
-    }
-}
-
-void pareto_exp_rsr_cyclic_l2l_f64(
-    int n_par, int n_sh, const double *restrict loc_parent,
-    const int32_t *restrict src_parent, const int32_t *restrict child_ids,
-    const double *restrict child_valid, const double *restrict sz_sign,
-    const double *restrict half_pow, const int32_t *restrict ct_offs,
-    const int32_t *restrict ct_cols, const double *restrict ct_vals,
-    const int32_t *restrict ev_offs, const int32_t *restrict ev_cols,
-    const double *restrict ev_vals, const int32_t *restrict od_offs,
-    const int32_t *restrict od_cols, const double *restrict od_vals,
-    double *restrict loc_child) {
-#pragma omp parallel if (n_par >= 4)
-    {
-        double *ws = (double *)malloc((size_t)(15 * n_sh) * sizeof(double));
-        double *b2 = ws;
-        double *b4 = ws ? ws + 2 * n_sh : NULL;
-        double *b8 = ws ? ws + 6 * n_sh : NULL;
-        double *tmp = ws ? ws + 14 * n_sh : NULL;
-#pragma omp for schedule(static)
-        for (int p = 0; p < n_par; ++p) {
-            if (!ws)
-                continue;
-            const double *lp = loc_parent + (size_t)src_parent[p] * (size_t)n_sh;
-            rsr_cyclic_expand_one_f64(n_sh, lp, sz_sign, ct_offs, ct_cols, ct_vals,
-                                      ev_offs, ev_cols, ev_vals, od_offs, od_cols,
-                                      od_vals, tmp, b2, b2 + n_sh);
-            rsr_cyclic_expand_one_f64(n_sh, b2, sz_sign, ct_offs, ct_cols, ct_vals,
-                                      ev_offs, ev_cols, ev_vals, od_offs, od_cols,
-                                      od_vals, tmp, b4 + 0 * n_sh, b4 + 2 * n_sh);
-            rsr_cyclic_expand_one_f64(n_sh, b2 + n_sh, sz_sign, ct_offs, ct_cols,
-                                      ct_vals, ev_offs, ev_cols, ev_vals, od_offs,
-                                      od_cols, od_vals, tmp, b4 + 1 * n_sh,
-                                      b4 + 3 * n_sh);
-            for (int s = 0; s < 4; ++s) {
-                rsr_cyclic_expand_one_f64(
-                    n_sh, b4 + (size_t)s * (size_t)n_sh, sz_sign, ct_offs, ct_cols,
-                    ct_vals, ev_offs, ev_cols, ev_vals, od_offs, od_cols, od_vals,
-                    tmp, b8 + (size_t)s * (size_t)n_sh,
-                    b8 + (size_t)(s + 4) * (size_t)n_sh);
-            }
-            for (int oc = 0; oc < 8; ++oc) {
-                if (child_valid[8 * p + oc] == 0.0)
-                    continue;
-                double *lc =
-                    loc_child + (size_t)child_ids[8 * p + oc] * (size_t)n_sh;
-                const double *src = b8 + (size_t)oc * (size_t)n_sh;
-                for (int mu = 0; mu < n_sh; ++mu)
-                    lc[mu] += half_pow[mu] * src[mu];
-            }
-        }
-        free(ws);
-    }
-}
-"""
-
-
-def _bind_pareto_clib(lib: ctypes.CDLL) -> ctypes.CDLL:
-    """Attach exact ctypes signatures to the compiled Pareto C99 library."""
-    p_f64 = ctypes.POINTER(ctypes.c_double)
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
-    p_u8 = ctypes.POINTER(ctypes.c_uint8)
-    c_i = ctypes.c_int
-    c_d = ctypes.c_double
-
-    lib.pareto_build_1d_gauss_mats.argtypes = [
-        c_i,
-        c_i,
-        p_f64,
-        c_i,
-        p_f64,
-        c_d,
-        c_d,
-        p_f64,
-        p_f64,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_build_1d_gauss_mats.restype = None
-
-    lib.pareto_sog_list1_apply_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-        p_f64,
-        c_d,
-        c_d,
-        c_d,
-        p_f64,
-        p_f64,
-        c_d,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_sog_list1_apply_f64.restype = c_i
-
-    lib.pareto_sog_cross_level_apply_f64.argtypes = [
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_f64,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_u8,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_sog_cross_level_apply_f64.restype = c_i
-
-    lib.pareto_sh_m2p_f64.argtypes = [
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        c_i,
-        c_d,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_sh_m2p_f64.restype = None
-
-    lib.pareto_sh_p2l_f64.argtypes = [
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        c_i,
-        c_d,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_sh_p2l_f64.restype = None
-
-    lib.pareto_smooth_p2p_f64.argtypes = [
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        c_d,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_smooth_p2p_f64.restype = None
-
-    lib.pareto_dmk_upward_level_f64.argtypes = [
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        c_i,
-        c_d,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_dmk_upward_level_f64.restype = c_i
-
-    lib.pareto_dmk_downward_level_f64.argtypes = [
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_dmk_downward_level_f64.restype = c_i
-
-    lib.pareto_dmk_pw_level_pass_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        p_i32,
-        p_i32,
-        c_i,
-        p_i32,
-        p_i32,
-        p_i32,
-        c_i,
-        c_i,
-        c_i,
-        c_d,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_dmk_pw_level_pass_f64.restype = c_i
-
-    lib.pareto_batched_matmul_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        c_i,
-        p_f64,
-    ]
-    lib.pareto_batched_matmul_f64.restype = None
-
-    lib.pareto_exp_wigner_rot_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_i32,
-        c_i,
-        p_f64,
-    ]
-    lib.pareto_exp_wigner_rot_f64.restype = None
-
-    lib.pareto_exp_m2e_rad_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_m2e_rad_f64.restype = None
-
-    lib.pareto_exp_m2e_az_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_m2e_az_f64.restype = None
-
-    lib.pareto_exp_e2e_csr_f64.argtypes = [
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_e2e_csr_f64.restype = None
-
-    lib.pareto_exp_e2e_merge_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_e2e_merge_f64.restype = None
-
-    lib.pareto_exp_e2e_split_z_f64.argtypes = [
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_e2e_split_z_f64.restype = None
-
-    lib.pareto_exp_e2e_split_y_f64.argtypes = [
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_e2e_split_y_f64.restype = None
-
-    lib.pareto_exp_e2l_az_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_f64,
-    ]
-    lib.pareto_exp_e2l_az_f64.restype = None
-
-    lib.pareto_exp_e2l_rad_f64.argtypes = [
-        c_i,
-        c_i,
-        c_i,
-        c_i,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_f64,
-        c_d,
-        c_i,
-        p_f64,
-    ]
-    lib.pareto_exp_e2l_rad_f64.restype = None
-
-    lib.pareto_exp_rsr_cyclic_m2m_f64.argtypes = [
-        c_i,
-        c_i,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_rsr_cyclic_m2m_f64.restype = None
-
-    lib.pareto_exp_rsr_cyclic_l2l_f64.argtypes = [
-        c_i,
-        c_i,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_i32,
-        p_i32,
-        p_f64,
-        p_f64,
-    ]
-    lib.pareto_exp_rsr_cyclic_l2l_f64.restype = None
-
-    return lib
-
-
-_PARETO_NATIVE_LIB = CachedNativeLibrary(
-    source=_C99_PARETO_SOURCE,
-    lib_prefix="libpareto_vol",
-    cache_namespace="pareto_c",
-    bind_signatures=_bind_pareto_clib,
-    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
-    cc_env_vars=_CC_ENV_VARS,
-    cache_env_vars=("VOLUMENTIAL_NATIVE_C_CACHE_DIR", "VOLUMENTIAL_CACHE_DIR"),
-)
-
-
-def _get_pareto_clib() -> ctypes.CDLL | None:
-    """Compile (on first use) and return the cached C99+OpenMP+AVX2 library."""
-    return _PARETO_NATIVE_LIB.load()
-
-
+@lru_cache(maxsize=1)
 def pareto_native_c_available() -> bool:
-    """Return ``True`` if the compiled C99+OpenMP+AVX2 backend is available."""
-    return _PARETO_NATIVE_LIB.is_available()
+    """Return ``True`` if Loopty compiled Native-C / AOT kernels are available."""
+    try:
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        native_c_pareto_kernel("sog_accum_modes", "<f8", parallel=False)
+        return True
+    except Exception:
+        return False
 
 
-def _dp(arr: np.ndarray) -> Any:
-    """Return a ``ctypes.POINTER(ctypes.c_double)`` for a contiguous f64 array."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+def _as_ro_i32(arr: np.ndarray) -> np.ndarray:
+    """Return a contiguous, read-only ``int32`` copy for cached Loopty checks."""
+    out = np.ascontiguousarray(arr, dtype=np.int32).copy()
+    out.setflags(write=False)
+    return out
 
 
-def _i32p(arr: np.ndarray) -> Any:
-    """Return a ``ctypes.POINTER(ctypes.c_int32)`` for a contiguous int32 array."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+def _as_ro_f64(arr: np.ndarray) -> np.ndarray:
+    """Return a contiguous, read-only ``float64`` copy for cached Loopty checks."""
+    out = np.ascontiguousarray(arr, dtype=np.float64).copy()
+    out.setflags(write=False)
+    return out
 
 
-def _u8p(arr: np.ndarray) -> Any:
-    """Return a ``ctypes.POINTER(ctypes.c_uint8)`` for a contiguous uint8 array."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+_SplitNbrAxis = tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]
+
+
+def _split_nbr_table(nbr: np.ndarray) -> _SplitNbrAxis:
+    """Split ``(n_dst, 3)`` neighbor table into ``Fin`` indices and 0/1 masks."""
+    p_m = nbr[:, 0] >= 0
+    s_m = nbr[:, 1] >= 0
+    n_m = nbr[:, 2] >= 0
+    p_idx = _as_ro_i32(np.where(p_m, nbr[:, 0], 0))
+    s_idx = _as_ro_i32(np.where(s_m, nbr[:, 1], 0))
+    n_idx = _as_ro_i32(np.where(n_m, nbr[:, 2], 0))
+    p_sc = _as_ro_f64(p_m.astype(np.float64))
+    s_sc = _as_ro_f64(s_m.astype(np.float64))
+    n_sc = _as_ro_f64(n_m.astype(np.float64))
+    return p_idx, p_sc, s_idx, s_sc, n_idx, n_sc
+
+
+_SPLIT_TOPO_CACHE: dict[
+    int,
+    tuple[_SplitNbrAxis, _SplitNbrAxis, _SplitNbrAxis],
+] = {}
+
+
+def _get_split_topo(
+    topology: SparseSweepTopology,
+) -> tuple[_SplitNbrAxis, _SplitNbrAxis, _SplitNbrAxis]:
+    """Return cached read-only split ``(x, y, z)`` neighbor tables for *topology*."""
+    key = id(topology)
+    cached = _SPLIT_TOPO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tables = (
+        _split_nbr_table(topology.x_nbr),
+        _split_nbr_table(topology.y_nbr),
+        _split_nbr_table(topology.z_nbr),
+    )
+    _SPLIT_TOPO_CACHE[key] = tables
+    weakref.finalize(topology, _SPLIT_TOPO_CACHE.pop, key, None)
+    return tables
+
+
+def _build_sh_2d_tables(
+    order: int,
+    a_nm: np.ndarray,
+    b_nm: np.ndarray,
+    sec_c: np.ndarray,
+    sub_c: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack flat 1D Schmidt recurrence tables into dense 2D Loopty lookup tables."""
+    p = int(order)
+    a_mat = np.zeros((p + 1, p + 1), dtype=np.float64)
+    b_mat = np.zeros((p + 1, p + 1), dtype=np.float64)
+    sh_cos = np.zeros((p + 1, p + 1), dtype=np.int32)
+    sh_sin = np.zeros((p + 1, p + 1), dtype=np.int32)
+    for m in range(p):
+        a_mat[m + 1, m] = float(sub_c[m])
+    for n in range(p + 1):
+        sh_cos[n, 0] = n * n
+        for m in range(1, n + 1):
+            sh_cos[n, m] = n * n + 2 * m - 1
+            sh_sin[n, m] = n * n + 2 * m
+        for m in range(n - 1):
+            idx_ab = n * (n + 1) + m
+            a_mat[n, m] = float(a_nm[idx_ab])
+            b_mat[n, m] = float(b_nm[idx_ab])
+    sec_shift = np.ascontiguousarray(sec_c[1 : p + 1], dtype=np.float64)
+    return (
+        _as_ro_f64(a_mat),
+        _as_ro_f64(b_mat),
+        _as_ro_f64(sec_shift),
+        _as_ro_i32(sh_cos),
+        _as_ro_i32(sh_sin),
+    )
 
 
 def _read_vmhwm_mb() -> float:
@@ -3829,22 +452,22 @@ def _build_1d_gauss_mats_fast(
     gx_c = np.ascontiguousarray(gx, dtype=np.float64)
     gw_c = np.ascontiguousarray(gw, dtype=np.float64)
 
-    clib = _get_pareto_clib() if use_c and q <= _MAX_C_Q else None
-    if clib is not None:
-        clib.pareto_build_1d_gauss_mats(
-            q,
-            n_a,
-            _dp(al_arr),
-            n_s,
-            _dp(sh_arr),
+    if use_c and q <= _MAX_C_Q and pareto_native_c_available():
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        kern = native_c_pareto_kernel(
+            "build_1d_gauss_mats", "<f8", parallel=(n_s > 1)
+        )
+        kern(
+            al_arr,
+            sh_arr,
             float(scale_t),
             float(scale_s),
-            _dp(xi),
-            _dp(bw),
-            n_gl,
-            _dp(gx_c),
-            _dp(gw_c),
-            _dp(out),
+            xi,
+            bw,
+            gx_c,
+            gw_c,
+            out,
         )
         return out
 
@@ -4213,6 +836,11 @@ class FastSOGList1Engine:
         self._cross_c2f_act: np.ndarray | None = None
         self._cross_f2c_mats: np.ndarray | None = None
         self._cross_f2c_act: np.ndarray | None = None
+        self._loopty_sog_groups: dict[str, Any] | None = None
+        self._sog_ws_cache: dict[
+            tuple[int, int, int],
+            tuple[np.ndarray, np.ndarray],
+        ] = {}
         if cross_level:
             self._ensure_cross_level_tables()
 
@@ -4482,6 +1110,567 @@ class FastSOGList1Engine:
 
         out_s0 += out_scale * acc.reshape(n0, self.n_q)
 
+    def _get_loopty_sog_groups(self) -> dict[str, Any]:
+        """Pack SOG terms once into contiguous self, dense, and per-rank groups."""
+        if self._loopty_sog_groups is not None:
+            return self._loopty_sog_groups
+        grp = self._group
+        q = self.quad_order
+        self_ids: list[int] = []
+        dense_ids: list[int] = []
+        lr_by_rank: dict[int, list[int]] = {}
+        for m in range(grp.n_terms):
+            mode = int(grp.off_mode[m])
+            if mode == 0:
+                self_ids.append(m)
+            elif mode == 2:
+                dense_ids.append(m)
+            else:
+                r = int(grp.off_rank[m])
+                lr_by_rank.setdefault(r, []).append(m)
+
+        packed: dict[str, Any] = {
+            "self": None,
+            "dense": None,
+            "lowrank": [],
+        }
+        if self_ids:
+            idx = np.asarray(self_ids, dtype=np.int64)
+            packed["self"] = (
+                _as_ro_f64(grp.e_blocks[idx]),
+                _as_ro_f64(grp.o_blocks[idx]),
+                _as_ro_f64(grp.weights[idx]),
+            )
+        if dense_ids:
+            idx = np.asarray(dense_ids, dtype=np.int64)
+            gp = np.empty((len(dense_ids), q, q), dtype=np.float64)
+            gm = np.empty((len(dense_ids), q, q), dtype=np.float64)
+            for ii, m in enumerate(dense_ids):
+                d_pos = int(grp.off_d_pos[m])
+                mat = grp.d_flat[d_pos : d_pos + q * q].reshape(q, q)
+                gp[ii] = mat
+                gm[ii] = mat[::-1, ::-1]
+            packed["dense"] = (
+                _as_ro_f64(grp.e_blocks[idx]),
+                _as_ro_f64(grp.o_blocks[idx]),
+                _as_ro_f64(gp),
+                _as_ro_f64(gm),
+                _as_ro_f64(grp.weights[idx]),
+            )
+        for rank in sorted(lr_by_rank):
+            mids = lr_by_rank[rank]
+            idx = np.asarray(mids, dtype=np.int64)
+            up = np.empty((len(mids), q, rank), dtype=np.float64)
+            vp = np.empty((len(mids), rank, q), dtype=np.float64)
+            un = np.empty((len(mids), q, rank), dtype=np.float64)
+            vn = np.empty((len(mids), rank, q), dtype=np.float64)
+            for ii, m in enumerate(mids):
+                u_pos = int(grp.off_u_pos[m])
+                v_pos = int(grp.off_v_pos[m])
+                u_m = grp.u_flat[u_pos : u_pos + q * rank].reshape(q, rank)
+                v_m = grp.v_flat[v_pos : v_pos + rank * q].reshape(rank, q)
+                up[ii] = u_m
+                vp[ii] = v_m
+                un[ii] = u_m[::-1, :]
+                vn[ii] = v_m[:, ::-1]
+            packed["lowrank"].append(
+                (
+                    rank,
+                    _as_ro_f64(grp.e_blocks[idx]),
+                    _as_ro_f64(grp.o_blocks[idx]),
+                    _as_ro_f64(up),
+                    _as_ro_f64(vp),
+                    _as_ro_f64(un),
+                    _as_ro_f64(vn),
+                    _as_ro_f64(grp.weights[idx]),
+                )
+            )
+        # Also pack a single zero-padded low-rank batch across all ranks so
+        # mode-parallel runs launch 1 OpenMP region instead of 1 per rank.
+        all_lr_ids = [m for r in sorted(lr_by_rank) for m in lr_by_rank[r]]
+        if all_lr_ids:
+            max_r = max(lr_by_rank)
+            idx_a = np.asarray(all_lr_ids, dtype=np.int64)
+            up_a = np.zeros((len(all_lr_ids), q, max_r), dtype=np.float64)
+            vp_a = np.zeros((len(all_lr_ids), max_r, q), dtype=np.float64)
+            un_a = np.zeros((len(all_lr_ids), q, max_r), dtype=np.float64)
+            vn_a = np.zeros((len(all_lr_ids), max_r, q), dtype=np.float64)
+            for ii, m in enumerate(all_lr_ids):
+                r = int(grp.off_rank[m])
+                u_pos = int(grp.off_u_pos[m])
+                v_pos = int(grp.off_v_pos[m])
+                u_m = grp.u_flat[u_pos : u_pos + q * r].reshape(q, r)
+                v_m = grp.v_flat[v_pos : v_pos + r * q].reshape(r, q)
+                up_a[ii, :, :r] = u_m
+                vp_a[ii, :r, :] = v_m
+                un_a[ii, :, :r] = u_m[::-1, :]
+                vn_a[ii, :r, :] = v_m[:, ::-1]
+            packed["lowrank_all"] = (
+                max_r,
+                _as_ro_f64(grp.e_blocks[idx_a]),
+                _as_ro_f64(grp.o_blocks[idx_a]),
+                _as_ro_f64(up_a),
+                _as_ro_f64(vp_a),
+                _as_ro_f64(un_a),
+                _as_ro_f64(vn_a),
+                _as_ro_f64(grp.weights[idx_a]),
+            )
+        else:
+            packed["lowrank_all"] = None
+        self._loopty_sog_groups = packed
+        return packed
+
+    def _apply_laplacian_loopty(self, f_boxes: np.ndarray) -> np.ndarray:
+        """Apply exact 3D box Laplacian via Loopty parity-folded ``D2``."""
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        q = self.quad_order
+        q2 = q * q
+        n0 = int(f_boxes.shape[0])
+        suf = "odd" if (q & 1) else "even"
+        k_rot = native_c_pareto_kernel(
+            f"sog_parity_rot_{suf}", "<f8", accumulate=False, parallel=(n0 >= 4)
+        )
+        f4 = f_boxes.reshape(n0, q, q, q)
+        t_x = np.empty((n0, q2, q), dtype=np.float64)
+        k_rot(f4.reshape(n0, q, q2), self._d2_e, self._d2_o, t_x)
+        lx = t_x.reshape(n0, q, q, q).transpose(0, 3, 1, 2)
+
+        f_y = np.ascontiguousarray(f4.transpose(0, 2, 3, 1)).reshape(n0, q, q2)
+        t_y = np.empty((n0, q2, q), dtype=np.float64)
+        k_rot(f_y, self._d2_e, self._d2_o, t_y)
+        ly = t_y.reshape(n0, q, q, q).transpose(0, 2, 3, 1)
+
+        f_z = np.ascontiguousarray(f4.transpose(0, 3, 1, 2)).reshape(n0, q, q2)
+        t_z = np.empty((n0, q2, q), dtype=np.float64)
+        k_rot(f_z, self._d2_e, self._d2_o, t_z)
+        lz = t_z.reshape(n0, q, q, q)
+        return np.ascontiguousarray((lx + ly + lz).reshape(n0, self.n_q))
+
+    def _apply_sparse_loopty(
+        self,
+        topology: SparseSweepTopology,
+        f_s0: np.ndarray,
+        out_s0: np.ndarray,
+        *,
+        out_scale: float = 1.0,
+    ) -> None:
+        """Execute 3-stage separable SOG List-1 sweep via Loopty Native-C kernels."""
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        q = self.quad_order
+        q2 = q * q
+        q3 = self.n_q
+        n0, n1, n2 = topology.n_s0, topology.n_s1, topology.n_s2
+        suf = "odd" if (q & 1) else "even"
+        f_flat = f_s0.reshape(n0, q, q2)
+
+        # 1. Exact asymptotic tail moments (c0 * I + c1 * Lap + c2 * Lap^2)
+        c0, c1, c2 = self.expansion.tail_moments
+        if c0 != 0.0:
+            out_s0 += (out_scale * c0) * f_s0
+        if c1 != 0.0 or c2 != 0.0:
+            lap1 = self._apply_laplacian_loopty(f_s0)
+            if c1 != 0.0:
+                out_s0 += (out_scale * c1) * lap1
+            if c2 != 0.0:
+                lap2 = self._apply_laplacian_loopty(lap1)
+                out_s0 += (out_scale * c2) * lap2
+
+        groups = self._get_loopty_sog_groups()
+        (xp, xps, xs, xss, xn, xns), (yp, yps, ys, yss, yn, yns), (
+            zp,
+            zps,
+            zs,
+            zss,
+            zn,
+            zns,
+        ) = _get_split_topo(topology)
+
+        # Dual mode-parallel (low box count, avoids OpenMP barriers) vs
+        # box-parallel (large octrees, keeps peak scratch memory tiny < 64 MB).
+        use_mode_par = (
+            (n0 <= 128)
+            and (max(n1, n2) <= 256)
+            and (max(n1, n2) * q3 * 192 <= 64_000_000)
+        )
+        k_accum = native_c_pareto_kernel(
+            "sog_accum_modes", "<f8", parallel=(n0 >= 16)
+        )
+
+        # 2. Self-only Gaussian modes
+        self_grp = groups["self"]
+        if self_grp is not None:
+            e_s, o_s, w_s = self_grp
+            n_ms = int(w_s.size)
+            if use_mode_par and n_ms >= 2:
+                k_sx = native_c_pareto_kernel(
+                    f"sog_self_batch_x_{suf}", "<f8", parallel=True
+                )
+                k_syz = native_c_pareto_kernel(
+                    f"sog_self_batch_yz_{suf}", "<f8", parallel=True
+                )
+                bytes_per_ms = 2 * n0 * q3 * 8
+                ms_blk = max(1, min(n_ms, 16_000_000 // max(bytes_per_ms, 1)))
+                ones_s = np.ones(ms_blk, dtype=np.float64)
+                b1_flat = np.empty(ms_blk * n0 * q3, dtype=np.float64)
+                b2_flat = np.empty(ms_blk * n0 * q3, dtype=np.float64)
+                for m0 in range(0, n_ms, ms_blk):
+                    m1 = min(n_ms, m0 + ms_blk)
+                    nm = m1 - m0
+                    b1 = b1_flat[: nm * n0 * q3].reshape(nm, n0, q2, q)
+                    b2 = b2_flat[: nm * n0 * q3].reshape(nm, n0, q2, q)
+                    es_c = e_s[m0:m1]
+                    os_c = o_s[m0:m1]
+                    k_sx(f_flat, es_c, os_c, b1)
+                    k_syz(
+                        b1.reshape(nm, n0, q, q2),
+                        es_c,
+                        os_c,
+                        ones_s[:nm],
+                        b2,
+                    )
+                    k_syz(
+                        b2.reshape(nm, n0, q, q2),
+                        es_c,
+                        os_c,
+                        w_s[m0:m1],
+                        b1,
+                    )
+                    k_accum(b1.reshape(nm, n0, q3), float(out_scale), out_s0)
+            else:
+                k_rot_w = native_c_pareto_kernel(
+                    f"sog_parity_rot_{suf}",
+                    "<f8",
+                    accumulate=False,
+                    parallel=(n0 >= 4),
+                )
+                k_rot_a = native_c_pareto_kernel(
+                    f"sog_parity_rot_{suf}",
+                    "<f8",
+                    accumulate=True,
+                    parallel=(n0 >= 4),
+                )
+                b1 = np.empty((n0, q2, q), dtype=np.float64)
+                b2 = np.empty((n0, q2, q), dtype=np.float64)
+                out_view = out_s0.reshape(n0, q2, q)
+                for ii in range(n_ms):
+                    sc = float(w_s[ii]) * float(out_scale)
+                    k_rot_w(f_flat, e_s[ii], o_s[ii], b1)
+                    k_rot_w(b1.reshape(n0, q, q2), e_s[ii], o_s[ii], b2)
+                    k_rot_a(
+                        b2.reshape(n0, q, q2),
+                        np.ascontiguousarray(sc * e_s[ii]),
+                        np.ascontiguousarray(sc * o_s[ii]),
+                        out_view,
+                    )
+
+        # 3. Coupled dense modes (2-buffer ping-pong, single launch when <= 48 MB)
+        dense_grp = groups["dense"]
+        if dense_grp is not None:
+            e_d, o_d, gp_d, gm_d, w_d = dense_grp
+            n_md = int(w_d.size)
+            if use_mode_par and n_md >= 2:
+                k_dx = native_c_pareto_kernel(
+                    f"sog_batch_dense_x_{suf}", "<f8", parallel=True
+                )
+                k_dyz = native_c_pareto_kernel(
+                    f"sog_batch_dense_yz_{suf}", "<f8", parallel=True
+                )
+                n_s12 = max(n0, n1)
+                bytes_per_m = (n_s12 + n2) * q3 * 8
+                m_blk = max(1, min(n_md, 16_000_000 // max(bytes_per_m, 1)))
+                ws_key = (m_blk, n_s12, n2)
+                ws = self._sog_ws_cache.get(ws_key)
+                if ws is None:
+                    ws = (
+                        np.empty(m_blk * n_s12 * q3, dtype=np.float64),
+                        np.empty(m_blk * n2 * q3, dtype=np.float64),
+                    )
+                    if (
+                        m_blk * bytes_per_m <= 16_000_000
+                        and len(self._sog_ws_cache) < 2
+                    ):
+                        self._sog_ws_cache[ws_key] = ws
+                t1_flat, t2_flat = ws
+                ones_blk = np.ones(m_blk, dtype=np.float64)
+                for m0 in range(0, n_md, m_blk):
+                    m1 = min(n_md, m0 + m_blk)
+                    nm = m1 - m0
+                    t1 = t1_flat[: nm * n1 * q3].reshape(nm, n1, q2, q)
+                    t2 = t2_flat[: nm * n2 * q3].reshape(nm, n2, q2, q)
+                    t3 = t1_flat[: nm * n0 * q3].reshape(nm, n0, q2, q)
+                    e_s_c = e_d[m0:m1]
+                    o_s_c = o_d[m0:m1]
+                    gp_c = gp_d[m0:m1]
+                    gm_c = gm_d[m0:m1]
+                    w_c = w_d[m0:m1]
+                    k_dx(
+                        f_flat,
+                        xp,
+                        xps,
+                        xs,
+                        xss,
+                        xn,
+                        xns,
+                        e_s_c,
+                        o_s_c,
+                        gp_c,
+                        gm_c,
+                        t1,
+                    )
+                    k_dyz(
+                        t1.reshape(nm, n1, q, q2),
+                        yp,
+                        yps,
+                        ys,
+                        yss,
+                        yn,
+                        yns,
+                        e_s_c,
+                        o_s_c,
+                        gp_c,
+                        gm_c,
+                        ones_blk[:nm],
+                        t2,
+                    )
+                    k_dyz(
+                        t2.reshape(nm, n2, q, q2),
+                        zp,
+                        zps,
+                        zs,
+                        zss,
+                        zn,
+                        zns,
+                        e_s_c,
+                        o_s_c,
+                        gp_c,
+                        gm_c,
+                        w_c,
+                        t3,
+                    )
+                    k_accum(t3.reshape(nm, n0, q3), float(out_scale), out_s0)
+            else:
+                k_dw = native_c_pareto_kernel(
+                    f"sog_stage_dense_{suf}",
+                    "<f8",
+                    accumulate=False,
+                    parallel=(n0 >= 4),
+                )
+                k_da = native_c_pareto_kernel(
+                    f"sog_stage_dense_{suf}",
+                    "<f8",
+                    accumulate=True,
+                    parallel=(n0 >= 4),
+                )
+                t1 = np.empty((n1, q2, q), dtype=np.float64)
+                t2 = np.empty((n2, q2, q), dtype=np.float64)
+                out_view = out_s0.reshape(n0, q2, q)
+                for ii in range(n_md):
+                    sc = float(w_d[ii]) * float(out_scale)
+                    k_dw(
+                        f_flat,
+                        xp,
+                        xps,
+                        xs,
+                        xss,
+                        xn,
+                        xns,
+                        e_d[ii],
+                        o_d[ii],
+                        gp_d[ii],
+                        gm_d[ii],
+                        1.0,
+                        t1,
+                    )
+                    k_dw(
+                        t1.reshape(n1, q, q2),
+                        yp,
+                        yps,
+                        ys,
+                        yss,
+                        yn,
+                        yns,
+                        e_d[ii],
+                        o_d[ii],
+                        gp_d[ii],
+                        gm_d[ii],
+                        1.0,
+                        t2,
+                    )
+                    k_da(
+                        t2.reshape(n2, q, q2),
+                        zp,
+                        zps,
+                        zs,
+                        zss,
+                        zn,
+                        zns,
+                        e_d[ii],
+                        o_d[ii],
+                        gp_d[ii],
+                        gm_d[ii],
+                        sc,
+                        out_view,
+                    )
+
+        # 4. Coupled low-rank modes (single padded batch when mode-parallel!)
+        lr_all = groups["lowrank_all"]
+        if lr_all is not None and use_mode_par and int(lr_all[7].size) >= 2:
+            _mr, e_l, o_l, up_l, vp_l, un_l, vn_l, w_l = lr_all
+            n_ml = int(w_l.size)
+            k_lx = native_c_pareto_kernel(
+                f"sog_batch_lowrank_x_{suf}", "<f8", parallel=True
+            )
+            k_lyz = native_c_pareto_kernel(
+                f"sog_batch_lowrank_yz_{suf}", "<f8", parallel=True
+            )
+            n_s12 = max(n0, n1)
+            bytes_per_m = (n_s12 + n2) * q3 * 8
+            m_blk = max(1, min(n_ml, 16_000_000 // max(bytes_per_m, 1)))
+            ws_key = (m_blk, n_s12, n2)
+            ws = self._sog_ws_cache.get(ws_key)
+            if ws is None:
+                ws = (
+                    np.empty(m_blk * n_s12 * q3, dtype=np.float64),
+                    np.empty(m_blk * n2 * q3, dtype=np.float64),
+                )
+                if (
+                    m_blk * bytes_per_m <= 16_000_000
+                    and len(self._sog_ws_cache) < 2
+                ):
+                    self._sog_ws_cache[ws_key] = ws
+            t1_flat, t2_flat = ws
+            ones_l = np.ones(m_blk, dtype=np.float64)
+            for m0 in range(0, n_ml, m_blk):
+                m1 = min(n_ml, m0 + m_blk)
+                nm = m1 - m0
+                t1 = t1_flat[: nm * n1 * q3].reshape(nm, n1, q2, q)
+                t2 = t2_flat[: nm * n2 * q3].reshape(nm, n2, q2, q)
+                t3 = t1_flat[: nm * n0 * q3].reshape(nm, n0, q2, q)
+                k_lx(
+                    f_flat,
+                    xp,
+                    xps,
+                    xs,
+                    xss,
+                    xn,
+                    xns,
+                    e_l[m0:m1],
+                    o_l[m0:m1],
+                    up_l[m0:m1],
+                    vp_l[m0:m1],
+                    un_l[m0:m1],
+                    vn_l[m0:m1],
+                    t1,
+                )
+                k_lyz(
+                    t1.reshape(nm, n1, q, q2),
+                    yp,
+                    yps,
+                    ys,
+                    yss,
+                    yn,
+                    yns,
+                    e_l[m0:m1],
+                    o_l[m0:m1],
+                    up_l[m0:m1],
+                    vp_l[m0:m1],
+                    un_l[m0:m1],
+                    vn_l[m0:m1],
+                    ones_l[:nm],
+                    t2,
+                )
+                k_lyz(
+                    t2.reshape(nm, n2, q, q2),
+                    zp,
+                    zps,
+                    zs,
+                    zss,
+                    zn,
+                    zns,
+                    e_l[m0:m1],
+                    o_l[m0:m1],
+                    up_l[m0:m1],
+                    vp_l[m0:m1],
+                    un_l[m0:m1],
+                    vn_l[m0:m1],
+                    w_l[m0:m1],
+                    t3,
+                )
+                k_accum(t3.reshape(nm, n0, q3), float(out_scale), out_s0)
+        else:
+            for _rank, e_l, o_l, up_l, vp_l, un_l, vn_l, w_l in groups["lowrank"]:
+                n_ml = int(w_l.size)
+                k_lw = native_c_pareto_kernel(
+                    f"sog_stage_lowrank_{suf}",
+                    "<f8",
+                    accumulate=False,
+                    parallel=(n0 >= 4),
+                )
+                k_la = native_c_pareto_kernel(
+                    f"sog_stage_lowrank_{suf}",
+                    "<f8",
+                    accumulate=True,
+                    parallel=(n0 >= 4),
+                )
+                t1 = np.empty((n1, q2, q), dtype=np.float64)
+                t2 = np.empty((n2, q2, q), dtype=np.float64)
+                out_view = out_s0.reshape(n0, q2, q)
+                for ii in range(n_ml):
+                    sc = float(w_l[ii]) * float(out_scale)
+                    k_lw(
+                        f_flat,
+                        xp,
+                        xps,
+                        xs,
+                        xss,
+                        xn,
+                        xns,
+                        e_l[ii],
+                        o_l[ii],
+                        up_l[ii],
+                        vp_l[ii],
+                        un_l[ii],
+                        vn_l[ii],
+                        1.0,
+                        t1,
+                    )
+                    k_lw(
+                        t1.reshape(n1, q, q2),
+                        yp,
+                        yps,
+                        ys,
+                        yss,
+                        yn,
+                        yns,
+                        e_l[ii],
+                        o_l[ii],
+                        up_l[ii],
+                        vp_l[ii],
+                        un_l[ii],
+                        vn_l[ii],
+                        1.0,
+                        t2,
+                    )
+                    k_la(
+                        t2.reshape(n2, q, q2),
+                        zp,
+                        zps,
+                        zs,
+                        zss,
+                        zn,
+                        zns,
+                        e_l[ii],
+                        o_l[ii],
+                        up_l[ii],
+                        vp_l[ii],
+                        un_l[ii],
+                        vn_l[ii],
+                        sc,
+                        out_view,
+                    )
+
     def apply_sparse_level(
         self,
         topology: SparseSweepTopology,
@@ -4518,56 +1707,21 @@ class FastSOGList1Engine:
         if topology.n_s0 == 0:
             return out_arr
 
-        clib = (
-            _get_pareto_clib()
-            if backend in ("auto", "c") and self.quad_order <= _MAX_C_Q
-            else None
+        use_native = (
+            backend in ("auto", "c")
+            and self.quad_order <= _MAX_C_Q
+            and pareto_native_c_available()
         )
-        if backend == "c" and clib is None:
+        if backend == "c" and not use_native:
             raise RuntimeError(
-                "Compiled C99 Pareto backend requested but unavailable"
+                "Compiled Loopty Pareto backend requested but unavailable"
             )
 
         t0 = time.perf_counter()
-        if clib is not None:
-            grp = self._group
-            c0, c1, c2 = self.expansion.tail_moments
-            u_buf = grp.u_flat if grp.u_flat.size else np.zeros(1, dtype=np.float64)
-            v_buf = grp.v_flat if grp.v_flat.size else np.zeros(1, dtype=np.float64)
-            d_buf = grp.d_flat if grp.d_flat.size else np.zeros(1, dtype=np.float64)
-            rc = int(
-                clib.pareto_sog_list1_apply_f64(
-                    topology.n_s0,
-                    topology.n_s1,
-                    topology.n_s2,
-                    self.quad_order,
-                    _i32p(topology.x_nbr),
-                    _i32p(topology.y_nbr),
-                    _i32p(topology.z_nbr),
-                    grp.n_terms,
-                    _dp(grp.weights),
-                    _dp(grp.e_blocks),
-                    _dp(grp.o_blocks),
-                    _i32p(grp.off_mode),
-                    _i32p(grp.off_rank),
-                    _i32p(grp.off_u_pos),
-                    _i32p(grp.off_v_pos),
-                    _i32p(grp.off_d_pos),
-                    _dp(u_buf),
-                    _dp(v_buf),
-                    _dp(d_buf),
-                    float(c0),
-                    float(c1),
-                    float(c2),
-                    _dp(self._d2_e),
-                    _dp(self._d2_o),
-                    float(out_scale),
-                    _dp(f_c),
-                    _dp(out_arr),
-                )
+        if use_native:
+            self._apply_sparse_loopty(
+                topology, f_c, out_arr, out_scale=out_scale
             )
-            if rc != 0:
-                raise RuntimeError(f"pareto_sog_list1_apply_f64 failed with rc={rc}")
             used = "c"
         else:
             self._apply_sparse_numpy(topology, f_c, out_arr, out_scale=out_scale)
@@ -4638,35 +1792,49 @@ class FastSOGList1Engine:
         act = self._cross_c2f_act if direction == "c2f" else self._cross_f2c_act
         assert mats is not None and act is not None
 
-        clib = (
-            _get_pareto_clib()
-            if backend in ("auto", "c") and self.quad_order <= _MAX_C_Q
-            else None
+        use_native = (
+            backend in ("auto", "c")
+            and self.quad_order <= _MAX_C_Q
+            and pareto_native_c_available()
         )
-        if clib is not None:
-            rc = int(
-                clib.pareto_sog_cross_level_apply_f64(
-                    n_grp,
-                    _i32p(tgt_leaf_ids),
-                    _i32p(group_starts),
-                    _i32p(pair_src_leaf),
-                    _i32p(pair_sx),
-                    _i32p(pair_sy),
-                    _i32p(pair_sz),
-                    _dp(pair_scale),
-                    self.quad_order,
-                    self.n_terms,
-                    _dp(self.unit_expansion.real_weights),
-                    _dp(mats),
-                    _u8p(act),
-                    _dp(f_leaves),
-                    _dp(out_leaves),
-                )
+        if use_native:
+            from loopty import Rows
+
+            from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+            q = self.quad_order
+            n_lv = int(f_leaves.shape[0])
+            kern = native_c_pareto_kernel(
+                "sog_cross_level", "<f8", parallel=True
             )
-            if rc != 0:
-                raise RuntimeError(
-                    f"pareto_sog_cross_level_apply_f64 failed: rc={rc}"
-                )
+            kern(
+                np.ascontiguousarray(tgt_leaf_ids, dtype=np.int32),
+                Rows(
+                    np.ascontiguousarray(pair_src_leaf, dtype=np.int32),
+                    offsets=np.ascontiguousarray(group_starts, dtype=np.int32),
+                ),
+                Rows(
+                    np.ascontiguousarray(pair_sx, dtype=np.int32),
+                    offsets=np.ascontiguousarray(group_starts, dtype=np.int32),
+                ),
+                Rows(
+                    np.ascontiguousarray(pair_sy, dtype=np.int32),
+                    offsets=np.ascontiguousarray(group_starts, dtype=np.int32),
+                ),
+                Rows(
+                    np.ascontiguousarray(pair_sz, dtype=np.int32),
+                    offsets=np.ascontiguousarray(group_starts, dtype=np.int32),
+                ),
+                Rows(
+                    np.ascontiguousarray(pair_scale, dtype=np.float64),
+                    offsets=np.ascontiguousarray(group_starts, dtype=np.int32),
+                ),
+                self.unit_expansion.real_weights,
+                mats,
+                act,
+                f_leaves.reshape(n_lv, q, q, q),
+                out_leaves.reshape(n_lv, q, q, q),
+            )
             return
 
         # Pure-NumPy fallback
@@ -5869,7 +3037,7 @@ class FastSOGVolumeFMM:
 
             max_kb = self.kappa * tree.root_extent * (0.5 ** min(2, tree.max_level))
             order_tol = (
-                (0.01 * self.tol) if self.tol <= 1.0e-9 else (0.05 * self.tol)
+                self.tol if self.tol <= 1.0e-9 else (0.05 * self.tol)
             )
             base_p = select_exp_m2l_order(order_tol, kappa_b=max_kb)
             if self.tol <= 2.0e-9:
@@ -5956,9 +3124,37 @@ class FastSOGVolumeFMM:
                 self._b_nm = np.ascontiguousarray(b_nm, dtype=np.float64)
                 self._sec_c = np.ascontiguousarray(sec_c, dtype=np.float64)
                 self._sub_c = np.ascontiguousarray(sub_c, dtype=np.float64)
+                (
+                    self._a_mat_2d,
+                    self._b_mat_2d,
+                    self._sec_shift_2d,
+                    self._sh_cos_2d,
+                    self._sh_sin_2d,
+                ) = _build_sh_2d_tables(
+                    self.order, self._a_nm, self._b_nm, self._sec_c, self._sub_c
+                )
 
+        self._dmk_buf_pool: dict[
+            tuple[str, tuple[int, ...]], np.ndarray
+        ] = {}
         self.setup_time_s: float = time.perf_counter() - t0
         self.last_timing: ParetoVolumeTiming | None = None
+
+    def _dmk_tmp(self, slot: str, shape: tuple[int, ...]) -> np.ndarray:
+        """Return a reusable scratch buffer for small DMK tensors (<= 1 MiB)."""
+        nbytes = 8
+        for d in shape:
+            nbytes *= d
+        if nbytes <= 1_000_000:
+            key = (slot, shape)
+            arr = self._dmk_buf_pool.get(key)
+            if arr is not None:
+                return arr
+            arr = np.empty(shape, dtype=np.float64)
+            if len(self._dmk_buf_pool) < 12:
+                self._dmk_buf_pool[key] = arr
+            return arr
+        return np.empty(shape, dtype=np.float64)
 
     def _apply_cross_group(
         self,
@@ -6095,6 +3291,10 @@ class FastSOGVolumeFMM:
                 )
                 out[lids] += u_sub
             counted_flops += eng.flop_report().total_flops_per_box * int(lids.size)
+        if self._unit_sog is not None:
+            self._unit_sog._sog_ws_cache.clear()
+        for eng_l in self._sog_by_level.values():
+            eng_l._sog_ws_cache.clear()
         t_near = time.perf_counter() - t0
 
         # 2. Cross-level List-1 & leaf-to-leaf List-3/List-4 (1D separable SOG)
@@ -6113,22 +3313,38 @@ class FastSOGVolumeFMM:
                 "f2c", self.tree.cross_list34_f2c, f_2d, out
             )
             if self.tree.list34_p2p.n_pairs > 0:
-                clib = _get_pareto_clib()
                 p2p = self.tree.list34_p2p
-                if clib is not None and self.backend in ("auto", "c"):
-                    clib.pareto_smooth_p2p_f64(
-                        int(p2p.tgt_ids.size),
-                        _i32p(p2p.tgt_ids),
-                        _i32p(p2p.group_starts),
-                        _i32p(p2p.src_ids),
-                        self.n_q,
-                        _dp(self._unit_pts),
-                        _dp(self._unit_w),
-                        _dp(self.tree.leaf_centers),
-                        _dp(self.tree.leaf_h),
-                        self.kappa,
-                        _dp(f_2d),
-                        _dp(out),
+                use_native_p2p = (
+                    self.backend in ("auto", "c") and pareto_native_c_available()
+                )
+                if use_native_p2p:
+                    from loopty import Rows
+
+                    from volumential.fmm._pareto_kernels import (
+                        native_c_pareto_kernel,
+                    )
+
+                    k_p2p = native_c_pareto_kernel(
+                        "smooth_p2p",
+                        "<f8",
+                        is_yukawa=(self.kappa > 0.0),
+                        parallel=True,
+                    )
+                    k_p2p(
+                        np.ascontiguousarray(p2p.tgt_ids, dtype=np.int32),
+                        Rows(
+                            np.ascontiguousarray(p2p.src_ids, dtype=np.int32),
+                            offsets=np.ascontiguousarray(
+                                p2p.group_starts, dtype=np.int32
+                            ),
+                        ),
+                        self._unit_pts,
+                        self._unit_w,
+                        self.tree.leaf_centers,
+                        self.tree.leaf_h,
+                        float(self.kappa),
+                        f_2d,
+                        out,
                     )
                 else:
                     for g in range(int(p2p.tgt_ids.size)):
@@ -6162,10 +3378,12 @@ class FastSOGVolumeFMM:
         # 3. Far-field List-2 (+ non-leaf List-3 M2P & List-4 P2L)
         t0 = time.perf_counter()
         if self._has_far:
-            clib = _get_pareto_clib() if self.backend in ("auto", "c") else None
-            if self.backend == "c" and clib is None:
+            use_native = (
+                self.backend in ("auto", "c") and pareto_native_c_available()
+            )
+            if self.backend == "c" and not use_native:
                 raise RuntimeError(
-                    "Compiled C99 Pareto backend requested but unavailable"
+                    "Compiled Loopty Pareto backend requested but unavailable"
                 )
 
             mpoles_all = np.zeros((self.tree.n_boxes, self.n_sh), dtype=np.float64)
@@ -6187,17 +3405,19 @@ class FastSOGVolumeFMM:
                     if lids.size == self.n_leaves
                     else np.ascontiguousarray(f_2d[lids])
                 )
-                if clib is not None:
-                    mp_sub = np.empty((int(lids.size), self.n_sh), dtype=np.float64)
-                    clib.pareto_batched_matmul_f64(
-                        int(lids.size),
-                        self.n_sh,
-                        self.n_q,
-                        _dp(f_src),
-                        _dp(p2m_m),
-                        0,
-                        _dp(mp_sub),
+                if use_native:
+                    from volumential.fmm._pareto_kernels import (
+                        native_c_pareto_kernel,
                     )
+
+                    mp_sub = np.empty((int(lids.size), self.n_sh), dtype=np.float64)
+                    k_mm = native_c_pareto_kernel(
+                        "batched_matmul",
+                        "<f8",
+                        accumulate=False,
+                        parallel=(lids.size >= 4),
+                    )
+                    k_mm(f_src, p2m_m, mp_sub)
                     if vol_scale != 1.0:
                         mp_sub *= vol_scale
                     mpoles_all[b_ids] = mp_sub
@@ -6220,7 +3440,7 @@ class FastSOGVolumeFMM:
                 )
                 mp_p = np.ascontiguousarray(mpoles_all[pb0:pb1])
                 mp_c = np.ascontiguousarray(mpoles_all[cb0:cb1])
-                self._run_rsr_m2m(hp, mp_c, mp_p, clib)
+                self._run_rsr_m2m(hp, mp_c, mp_p, use_native)
                 mpoles_all[pb0:pb1] = mp_p
 
             # 3c. List-2 zero-JIT 6-cone ExpM2L at levels 2..max_level
@@ -6231,7 +3451,7 @@ class FastSOGVolumeFMM:
                 )
                 mp_l = np.ascontiguousarray(mpoles_all[b0:b1])
                 loc_l = np.zeros((b1 - b0, self.n_sh), dtype=np.float64)
-                self._run_level_m2l(plan, mp_l, loc_l, clib)
+                self._run_level_m2l(plan, mp_l, loc_l, use_native)
                 locals_all[b0:b1] += loc_l
                 counted_flops += int(plan.n_total_pairs) * self.n_sh * 8
 
@@ -6239,26 +3459,40 @@ class FastSOGVolumeFMM:
             if not self.tree.is_uniform:
                 l3 = self.tree.list3_m2p
                 if l3.n_pairs > 0:
-                    if clib is not None:
-                        clib.pareto_sh_m2p_f64(
-                            int(l3.tgt_ids.size),
-                            _i32p(l3.tgt_ids),
-                            _i32p(l3.group_starts),
-                            _i32p(l3.src_ids),
-                            self.n_q,
-                            _dp(self._unit_pts),
-                            _dp(self.tree.leaf_centers),
-                            _dp(self.tree.leaf_h),
-                            _dp(self.tree.box_centers),
-                            _dp(self.tree.box_h),
-                            self.order,
-                            self.kappa,
-                            _dp(self._a_nm),
-                            _dp(self._b_nm),
-                            _dp(self._sec_c),
-                            _dp(self._sub_c),
-                            _dp(mpoles_all),
-                            _dp(out),
+                    if use_native:
+                        from loopty import Rows
+
+                        from volumential.fmm._pareto_kernels import (
+                            native_c_pareto_kernel,
+                        )
+
+                        k_m2p = native_c_pareto_kernel(
+                            "sh_m2p",
+                            "<f8",
+                            is_yukawa=(self.kappa > 0.0),
+                            parallel=True,
+                        )
+                        k_m2p(
+                            np.ascontiguousarray(l3.tgt_ids, dtype=np.int32),
+                            Rows(
+                                np.ascontiguousarray(l3.src_ids, dtype=np.int32),
+                                offsets=np.ascontiguousarray(
+                                    l3.group_starts, dtype=np.int32
+                                ),
+                            ),
+                            self._unit_pts,
+                            self.tree.leaf_centers,
+                            self.tree.leaf_h,
+                            self.tree.box_centers,
+                            self.tree.box_h,
+                            float(self.kappa),
+                            self._a_mat_2d,
+                            self._b_mat_2d,
+                            self._sec_shift_2d,
+                            self._sh_cos_2d,
+                            self._sh_sin_2d,
+                            mpoles_all,
+                            out,
                         )
                     else:
                         self._eval_m2p_numpy(l3, mpoles_all, out)
@@ -6266,33 +3500,48 @@ class FastSOGVolumeFMM:
 
                 l4 = self.tree.list4_p2l
                 if l4.n_pairs > 0:
-                    if clib is not None:
-                        clib.pareto_sh_p2l_f64(
-                            int(l4.tgt_ids.size),
-                            _i32p(l4.tgt_ids),
-                            _i32p(l4.group_starts),
-                            _i32p(l4.src_ids),
-                            self.n_q,
-                            _dp(self._unit_pts),
-                            _dp(self._unit_w),
-                            _dp(self.tree.leaf_centers),
-                            _dp(self.tree.leaf_h),
-                            _dp(self.tree.box_centers),
-                            _dp(self.tree.box_h),
-                            self.order,
-                            self.kappa,
-                            _dp(self._a_nm),
-                            _dp(self._b_nm),
-                            _dp(self._sec_c),
-                            _dp(self._sub_c),
-                            _dp(f_2d),
-                            _dp(locals_all),
+                    if use_native:
+                        from loopty import Rows
+
+                        from volumential.fmm._pareto_kernels import (
+                            native_c_pareto_kernel,
+                        )
+
+                        k_p2l = native_c_pareto_kernel(
+                            "sh_p2l",
+                            "<f8",
+                            is_yukawa=(self.kappa > 0.0),
+                            parallel=True,
+                        )
+                        k_p2l(
+                            np.ascontiguousarray(l4.tgt_ids, dtype=np.int32),
+                            Rows(
+                                np.ascontiguousarray(l4.src_ids, dtype=np.int32),
+                                offsets=np.ascontiguousarray(
+                                    l4.group_starts, dtype=np.int32
+                                ),
+                            ),
+                            self._unit_pts,
+                            self._unit_w,
+                            self.tree.leaf_centers,
+                            self.tree.leaf_h,
+                            self.tree.box_centers,
+                            self.tree.box_h,
+                            float(self.kappa),
+                            self._a_mat_2d,
+                            self._b_mat_2d,
+                            self._sec_shift_2d,
+                            self._sh_cos_2d,
+                            self._sh_sin_2d,
+                            f_2d,
+                            locals_all,
                         )
                     else:
                         self._eval_p2l_numpy(l4, f_2d, locals_all)
                     counted_flops += l4.n_pairs * self.n_q * self.n_sh * 4
 
             # 3e. Downward O(p^3) RSR L2L from 2 to max_level - 1
+            del mpoles_all
             for plev in range(2, self.tree.max_level):
                 hp = self._hier_plans.get(plev)
                 if hp is None:
@@ -6307,7 +3556,7 @@ class FastSOGVolumeFMM:
                 )
                 loc_p = np.ascontiguousarray(locals_all[pb0:pb1])
                 loc_c = np.ascontiguousarray(locals_all[cb0:cb1])
-                self._run_rsr_l2l(hp, loc_p, loc_c, clib)
+                self._run_rsr_l2l(hp, loc_p, loc_c, use_native)
                 locals_all[cb0:cb1] = loc_c
 
             # 3f. L2P at every leaf level >= 2
@@ -6317,27 +3566,31 @@ class FastSOGVolumeFMM:
                 b_ids = self.tree.leaf_box_ids[lids]
                 l2p_t = self._l2p_mats_t[lev]
                 loc_sub = np.ascontiguousarray(locals_all[b_ids])
-                if clib is not None and lids.size == self.n_leaves:
-                    clib.pareto_batched_matmul_f64(
-                        int(lids.size),
-                        self.n_q,
-                        self.n_sh,
-                        _dp(loc_sub),
-                        _dp(l2p_t),
-                        1,
-                        _dp(out),
+                if use_native and lids.size == self.n_leaves:
+                    from volumential.fmm._pareto_kernels import (
+                        native_c_pareto_kernel,
                     )
-                elif clib is not None:
+
+                    k_mm_a = native_c_pareto_kernel(
+                        "batched_matmul",
+                        "<f8",
+                        accumulate=True,
+                        parallel=(lids.size >= 4),
+                    )
+                    k_mm_a(loc_sub, l2p_t, out)
+                elif use_native:
+                    from volumential.fmm._pareto_kernels import (
+                        native_c_pareto_kernel,
+                    )
+
                     u_sub = np.empty((int(lids.size), self.n_q), dtype=np.float64)
-                    clib.pareto_batched_matmul_f64(
-                        int(lids.size),
-                        self.n_q,
-                        self.n_sh,
-                        _dp(loc_sub),
-                        _dp(l2p_t),
-                        0,
-                        _dp(u_sub),
+                    k_mm_w = native_c_pareto_kernel(
+                        "batched_matmul",
+                        "<f8",
+                        accumulate=False,
+                        parallel=(lids.size >= 4),
                     )
+                    k_mm_w(loc_sub, l2p_t, u_sub)
                     out[lids] += u_sub
                 elif lids.size == self.n_leaves:
                     out += loc_sub @ l2p_t
@@ -6363,31 +3616,85 @@ class FastSOGVolumeFMM:
         return out.reshape(orig_shape)
 
     def _run_rsr_m2m(
-        self, hp: Any, mp_c: np.ndarray, mp_p: np.ndarray, clib: Any
+        self, hp: Any, mp_c: np.ndarray, mp_p: np.ndarray, use_native: bool
     ) -> None:
-        """Execute zero-JIT O(p^3) RSR M2M via compiled C99 or NumPy fallback."""
+        """Execute zero-JIT O(p^3) RSR M2M via Loopty Native-C or NumPy fallback."""
         if hp.n_parents == 0:
             return
         rsr = hp.rsr_ops
-        if clib is not None and rsr.is_cyclic:
-            clib.pareto_exp_rsr_cyclic_m2m_f64(
-                int(hp.n_parents),
-                int(rsr.n_sh),
-                _dp(mp_c),
-                _i32p(hp.child_ids_dev),
-                _dp(hp.child_valid_dev),
-                _i32p(hp.parent_local_ids_dev),
-                _dp(np.ascontiguousarray(rsr.sz_sign, dtype=np.float64)),
-                _i32p(np.ascontiguousarray(rsr.sz_par, dtype=np.int32)),
-                _dp(np.ascontiguousarray(rsr.half_pow, dtype=np.float64)),
-                _i32p(np.ascontiguousarray(rsr.tz_offs, dtype=np.int32)),
-                _i32p(np.ascontiguousarray(rsr.tz_cols, dtype=np.int32)),
-                _dp(np.ascontiguousarray(rsr.tz_vals, dtype=np.float64)),
-                _i32p(np.ascontiguousarray(rsr.c_offs, dtype=np.int32)),
-                _i32p(np.ascontiguousarray(rsr.c_cols, dtype=np.int32)),
-                _dp(np.ascontiguousarray(rsr.c_vals, dtype=np.float64)),
-                _dp(mp_p),
+        if use_native and rsr.is_cyclic:
+            from loopty import Rows
+
+            from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+            n_par = int(hp.n_parents)
+            n_sh = int(rsr.n_sh)
+            c_ids = np.ascontiguousarray(
+                hp.child_ids_dev, dtype=np.int32
+            ).reshape(n_par, 8)
+            c_val = np.ascontiguousarray(
+                hp.child_valid_dev, dtype=np.float64
+            ).reshape(n_par, 8)
+            safe_ids = np.where(c_ids >= 0, c_ids, 0)
+            half_pow = np.ascontiguousarray(rsr.half_pow, dtype=np.float64)
+            sz_sign = np.ascontiguousarray(rsr.sz_sign, dtype=np.float64)
+            sz_par = np.ascontiguousarray(rsr.sz_par, dtype=np.int32)
+            tz_offs = np.ascontiguousarray(rsr.tz_offs, dtype=np.int32)
+            tz_cols = Rows(
+                np.ascontiguousarray(rsr.tz_cols, dtype=np.int32),
+                offsets=tz_offs,
             )
+            tz_vals = Rows(
+                np.ascontiguousarray(rsr.tz_vals, dtype=np.float64),
+                offsets=tz_offs,
+            )
+            c_offs = np.ascontiguousarray(rsr.c_offs, dtype=np.int32)
+            c_cols = Rows(
+                np.ascontiguousarray(rsr.c_cols, dtype=np.int32),
+                offsets=c_offs,
+            )
+            c_vals = Rows(
+                np.ascontiguousarray(rsr.c_vals, dtype=np.float64),
+                offsets=c_offs,
+            )
+            k_col = native_c_pareto_kernel(
+                "exp_rsr_collapse_step", "<f8", parallel=True
+            )
+            vp1 = np.ascontiguousarray(
+                (c_val[:, :4, None] * half_pow[None, None, :])
+                * mp_c[safe_ids[:, :4]],
+                dtype=np.float64,
+            ).reshape(4 * n_par, n_sh)
+            vn1 = np.ascontiguousarray(
+                (c_val[:, 4:, None] * half_pow[None, None, :])
+                * mp_c[safe_ids[:, 4:]],
+                dtype=np.float64,
+            ).reshape(4 * n_par, n_sh)
+            buf4 = np.empty((4 * n_par, n_sh), dtype=np.float64)
+            k_col(
+                vp1, vn1, sz_sign, sz_par, tz_cols, tz_vals, c_cols, c_vals, buf4
+            )
+            b4v = buf4.reshape(n_par, 4, n_sh)
+            vp2 = np.ascontiguousarray(b4v[:, :2, :]).reshape(2 * n_par, n_sh)
+            vn2 = np.ascontiguousarray(b4v[:, 2:, :]).reshape(2 * n_par, n_sh)
+            buf2 = np.empty((2 * n_par, n_sh), dtype=np.float64)
+            k_col(
+                vp2, vn2, sz_sign, sz_par, tz_cols, tz_vals, c_cols, c_vals, buf2
+            )
+            b2v = buf2.reshape(n_par, 2, n_sh)
+            res = np.empty((n_par, n_sh), dtype=np.float64)
+            k_col(
+                np.ascontiguousarray(b2v[:, 0, :]),
+                np.ascontiguousarray(b2v[:, 1, :]),
+                sz_sign,
+                sz_par,
+                tz_cols,
+                tz_vals,
+                c_cols,
+                c_vals,
+                res,
+            )
+            mp_p[hp.parent_local_ids_dev] += res
             return
         from volumential.fmm.exp_m2l import apply_exp_rsr_m2m_numpy
 
@@ -6401,33 +3708,117 @@ class FastSOGVolumeFMM:
         )
 
     def _run_rsr_l2l(
-        self, hp: Any, loc_p: np.ndarray, loc_c: np.ndarray, clib: Any
+        self, hp: Any, loc_p: np.ndarray, loc_c: np.ndarray, use_native: bool
     ) -> None:
-        """Execute zero-JIT O(p^3) RSR L2L via compiled C99 or NumPy fallback."""
+        """Execute zero-JIT O(p^3) RSR L2L via Loopty Native-C or NumPy fallback."""
         if hp.n_parents == 0 or hp.n_active_children == 0:
             return
         rsr = hp.rsr_ops
-        if clib is not None and rsr.is_cyclic:
-            clib.pareto_exp_rsr_cyclic_l2l_f64(
-                int(hp.n_parents),
-                int(rsr.n_sh),
-                _dp(loc_p),
-                _i32p(hp.parent_local_ids_dev),
-                _i32p(hp.child_ids_dev),
-                _dp(hp.child_valid_dev),
-                _dp(np.ascontiguousarray(rsr.sz_sign, dtype=np.float64)),
-                _dp(np.ascontiguousarray(rsr.half_pow, dtype=np.float64)),
-                _i32p(np.ascontiguousarray(rsr.ct_offs, dtype=np.int32)),
-                _i32p(np.ascontiguousarray(rsr.ct_cols, dtype=np.int32)),
-                _dp(np.ascontiguousarray(rsr.ct_vals, dtype=np.float64)),
-                _i32p(np.ascontiguousarray(rsr.tz_l2l_ev_offs, dtype=np.int32)),
-                _i32p(np.ascontiguousarray(rsr.tz_l2l_ev_cols, dtype=np.int32)),
-                _dp(np.ascontiguousarray(rsr.tz_l2l_ev_vals, dtype=np.float64)),
-                _i32p(np.ascontiguousarray(rsr.tz_l2l_od_offs, dtype=np.int32)),
-                _i32p(np.ascontiguousarray(rsr.tz_l2l_od_cols, dtype=np.int32)),
-                _dp(np.ascontiguousarray(rsr.tz_l2l_od_vals, dtype=np.float64)),
-                _dp(loc_c),
+        if use_native and rsr.is_cyclic:
+            from loopty import Rows
+
+            from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+            n_par = int(hp.n_parents)
+            n_sh = int(rsr.n_sh)
+            sz_sign = np.ascontiguousarray(rsr.sz_sign, dtype=np.float64)
+            half_pow = np.ascontiguousarray(rsr.half_pow, dtype=np.float64)
+            ct_offs = np.ascontiguousarray(rsr.ct_offs, dtype=np.int32)
+            ct_cols = Rows(
+                np.ascontiguousarray(rsr.ct_cols, dtype=np.int32),
+                offsets=ct_offs,
             )
+            ct_vals = Rows(
+                np.ascontiguousarray(rsr.ct_vals, dtype=np.float64),
+                offsets=ct_offs,
+            )
+            ev_offs = np.ascontiguousarray(rsr.tz_l2l_ev_offs, dtype=np.int32)
+            ev_cols = Rows(
+                np.ascontiguousarray(rsr.tz_l2l_ev_cols, dtype=np.int32),
+                offsets=ev_offs,
+            )
+            ev_vals = Rows(
+                np.ascontiguousarray(rsr.tz_l2l_ev_vals, dtype=np.float64),
+                offsets=ev_offs,
+            )
+            od_offs = np.ascontiguousarray(rsr.tz_l2l_od_offs, dtype=np.int32)
+            od_cols = Rows(
+                np.ascontiguousarray(rsr.tz_l2l_od_cols, dtype=np.int32),
+                offsets=od_offs,
+            )
+            od_vals = Rows(
+                np.ascontiguousarray(rsr.tz_l2l_od_vals, dtype=np.float64),
+                offsets=od_offs,
+            )
+            k_exp = native_c_pareto_kernel(
+                "exp_rsr_expand_step", "<f8", parallel=True
+            )
+            lp = np.ascontiguousarray(
+                loc_p[hp.parent_local_ids_dev], dtype=np.float64
+            )
+            b2p = np.empty((n_par, n_sh), dtype=np.float64)
+            b2n = np.empty((n_par, n_sh), dtype=np.float64)
+            k_exp(
+                lp,
+                sz_sign,
+                ct_cols,
+                ct_vals,
+                ev_cols,
+                ev_vals,
+                od_cols,
+                od_vals,
+                b2p,
+                b2n,
+            )
+            b2 = np.ascontiguousarray(np.stack([b2p, b2n], axis=1)).reshape(
+                2 * n_par, n_sh
+            )
+            b4p = np.empty((2 * n_par, n_sh), dtype=np.float64)
+            b4n = np.empty((2 * n_par, n_sh), dtype=np.float64)
+            k_exp(
+                b2,
+                sz_sign,
+                ct_cols,
+                ct_vals,
+                ev_cols,
+                ev_vals,
+                od_cols,
+                od_vals,
+                b4p,
+                b4n,
+            )
+            b4 = np.ascontiguousarray(
+                np.concatenate(
+                    [b4p.reshape(n_par, 2, n_sh), b4n.reshape(n_par, 2, n_sh)],
+                    axis=1,
+                )
+            ).reshape(4 * n_par, n_sh)
+            b8p = np.empty((4 * n_par, n_sh), dtype=np.float64)
+            b8n = np.empty((4 * n_par, n_sh), dtype=np.float64)
+            k_exp(
+                b4,
+                sz_sign,
+                ct_cols,
+                ct_vals,
+                ev_cols,
+                ev_vals,
+                od_cols,
+                od_vals,
+                b8p,
+                b8n,
+            )
+            b8 = np.concatenate(
+                [b8p.reshape(n_par, 4, n_sh), b8n.reshape(n_par, 4, n_sh)],
+                axis=1,
+            )
+            c_ids = np.ascontiguousarray(
+                hp.child_ids_dev, dtype=np.int32
+            ).reshape(n_par, 8)
+            c_val = np.ascontiguousarray(
+                hp.child_valid_dev, dtype=np.float64
+            ).reshape(n_par, 8)
+            valid = c_val != 0.0
+            loc_c[c_ids[valid]] += b8[valid] * half_pow[None, :]
             return
         from volumential.fmm.exp_m2l import apply_exp_rsr_l2l_numpy
 
@@ -6442,9 +3833,9 @@ class FastSOGVolumeFMM:
         )
 
     def _run_level_m2l(
-        self, plan: Any, mp_lev: np.ndarray, loc_lev: np.ndarray, clib: Any
+        self, plan: Any, mp_lev: np.ndarray, loc_lev: np.ndarray, use_native: bool
     ) -> None:
-        """Execute zero-JIT 6-cone ExpM2L via compiled C99+OpenMP or NumPy."""
+        """Execute zero-JIT 6-cone ExpM2L via Loopty Native-C or NumPy."""
         if plan.n_total_pairs == 0 or mp_lev.shape[0] == 0:
             return
         ops = plan.ops
@@ -6454,20 +3845,50 @@ class FastSOGVolumeFMM:
         n_lam = int(ops.n_lam)
         inv_b = float(1.0 / (4.0 * math.pi * ops.box_extent))
 
-        if clib is None:
+        if not use_native:
             self._run_level_m2l_numpy(plan, mp_lev, loc_lev)
             return
 
-        k_ev = int(ops.rad_even_col_dev.shape[0])
-        k_od = int(ops.rad_odd_col_dev.shape[0])
-        n_ch_re = int(ops.ch_re_idx_dev.size)
-        n_ch_im = int(ops.ch_im_idx_dev.size)
+        from loopty import Rows
+
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        k_wig_w = native_c_pareto_kernel(
+            "exp_wigner_rot", "<f8", accumulate=False, parallel=True
+        )
+        k_wig_a = native_c_pareto_kernel(
+            "exp_wigner_rot", "<f8", accumulate=True, parallel=True
+        )
+        k_m2e_rad = native_c_pareto_kernel("exp_m2e_rad", "<f8", parallel=True)
+        k_m2e_az = native_c_pareto_kernel("exp_m2e_az", "<f8", parallel=True)
+        k_e2e_csr = native_c_pareto_kernel("exp_e2e_csr", "<f8", parallel=True)
+        k_e2l_az = native_c_pareto_kernel("exp_e2l_az", "<f8", parallel=True)
+        k_e2l_rad_a = native_c_pareto_kernel(
+            "exp_e2l_rad", "<f8", accumulate=True, parallel=True
+        )
+        k_e2l_rad_w = native_c_pareto_kernel(
+            "exp_e2l_rad", "<f8", accumulate=False, parallel=True
+        )
+
         rot_tmp = np.empty((n_b, n_sh), dtype=np.float64)
         loc_rot = np.empty((n_b, n_sh), dtype=np.float64)
         c_pos = np.empty((n_b, n_lam, n_ch), dtype=np.float64)
         c_neg = np.empty((n_b, n_lam, n_ch), dtype=np.float64)
-        d_pos = np.empty((n_b, n_lam, n_ch), dtype=np.float64)
-        d_neg = np.empty((n_b, n_lam, n_ch), dtype=np.float64)
+        # Reuse c_pos/c_neg in-place as d_pos/d_neg after k_m2e_az finishes
+        d_pos = c_pos
+        d_neg = c_neg
+
+        w_col = np.ascontiguousarray(ops.w_col_dev, dtype=np.int32)
+        rad_ev_val = np.ascontiguousarray(ops.rad_even_val_dev, dtype=np.float64)
+        rad_ev_col = np.ascontiguousarray(ops.rad_even_col_dev, dtype=np.int32)
+        rad_od_val = np.ascontiguousarray(ops.rad_odd_val_dev, dtype=np.float64)
+        rad_od_col = np.ascontiguousarray(ops.rad_odd_col_dev, dtype=np.int32)
+        ch_re_idx = np.ascontiguousarray(ops.ch_re_idx_dev, dtype=np.int32)
+        ch_im_idx = np.ascontiguousarray(ops.ch_im_idx_dev, dtype=np.int32)
+        ch_is_imag = np.ascontiguousarray(ops.ch_is_imag_dev, dtype=np.int32)
+        rad_e2l_val = np.ascontiguousarray(ops.rad_e2l_val_dev, dtype=np.float64)
+        sh_to_ch = np.ascontiguousarray(ops.sh_to_ch_dev, dtype=np.int32)
+        sh_z_par = np.ascontiguousarray(ops.sh_z_par_dev, dtype=np.float64)
 
         for ax in range(3):
             cone_pos = 2 * ax
@@ -6480,36 +3901,37 @@ class FastSOGVolumeFMM:
             if ax == 0:
                 mp_frame = mp_lev
             else:
-                w_fwd = ops.w_z2y_dev if ax == 1 else ops.w_z2x_dev
-                clib.pareto_exp_wigner_rot_f64(
-                    n_b,
-                    n_sh,
-                    n_ch,
-                    _dp(mp_lev),
-                    _dp(w_fwd),
-                    _i32p(ops.w_col_dev),
-                    0,
-                    _dp(rot_tmp),
+                w_fwd = np.ascontiguousarray(
+                    ops.w_z2y_dev if ax == 1 else ops.w_z2x_dev, dtype=np.float64
                 )
+                k_wig_w(mp_lev, w_fwd, w_col, rot_tmp)
                 mp_frame = rot_tmp
 
-            clib.pareto_exp_m2e_rad_f64(
-                n_b,
-                n_sh,
-                n_lam,
-                n_ch,
-                k_ev,
-                k_od,
-                _dp(mp_frame),
-                _dp(ops.rad_even_val_dev),
-                _i32p(ops.rad_even_col_dev),
-                _dp(ops.rad_odd_val_dev),
-                _i32p(ops.rad_odd_col_dev),
-                _dp(c_pos),
-                _dp(c_neg),
+            k_m2e_rad(
+                mp_frame,
+                rad_ev_val,
+                rad_ev_col,
+                rad_od_val,
+                rad_od_col,
+                c_pos,
+                c_neg,
             )
 
             n_exp_ax = int(ops.rule.mode_counts_by_axis[ax])
+            ring_starts = np.ascontiguousarray(
+                ops.ring_starts_dev[ax], dtype=np.int32
+            )
+            ring_modes = Rows(
+                np.arange(n_exp_ax, dtype=np.int32), offsets=ring_starts
+            )
+            az_m2e_re = np.ascontiguousarray(
+                ops.az_m2e_re_dev[ax], dtype=np.float64
+            )
+            az_m2e_im = np.ascontiguousarray(
+                ops.az_m2e_im_dev[ax], dtype=np.float64
+            )
+            az_e2l = np.ascontiguousarray(ops.az_e2l_dev[ax], dtype=np.float64)
+
             w_re = np.empty((n_b, n_exp_ax), dtype=np.float64)
             w_im = np.empty((n_b, n_exp_ax), dtype=np.float64)
             v_re = np.empty((n_b, n_exp_ax), dtype=np.float64)
@@ -6522,21 +3944,15 @@ class FastSOGVolumeFMM:
                 if not is_act:
                     d_buf.fill(0.0)
                     continue
-                clib.pareto_exp_m2e_az_f64(
-                    n_b,
-                    n_lam,
-                    n_ch,
-                    n_exp_ax,
-                    n_ch_re,
-                    n_ch_im,
-                    _dp(c_buf),
-                    _i32p(ops.ring_starts_dev[ax]),
-                    _i32p(ops.ch_re_idx_dev),
-                    _i32p(ops.ch_im_idx_dev),
-                    _dp(ops.az_m2e_re_dev[ax]),
-                    _dp(ops.az_m2e_im_dev[ax]),
-                    _dp(w_re),
-                    _dp(w_im),
+                k_m2e_az(
+                    c_buf,
+                    ring_modes,
+                    ch_re_idx,
+                    ch_im_idx,
+                    az_m2e_re,
+                    az_m2e_im,
+                    w_re,
+                    w_im,
                 )
                 ms_z = (
                     plan.merge_z_pos
@@ -6553,160 +3969,199 @@ class FastSOGVolumeFMM:
                     u_im = np.empty((ms_z.n_src_slabs, n_exp_ax), dtype=np.float64)
                     q_re = np.empty((ms_z.n_tgt_slabs, n_exp_ax), dtype=np.float64)
                     q_im = np.empty((ms_z.n_tgt_slabs, n_exp_ax), dtype=np.float64)
-                    clib.pareto_exp_e2e_merge_f64(
-                        ms_z.n_src_slabs,
-                        4,
-                        n_exp_ax,
-                        _dp(w_re),
-                        _dp(w_im),
-                        _i32p(ms_z.src_children_dev),
-                        _dp(ms_z.src_valid_dev),
-                        _dp(ms_z.merge_re_dev),
-                        _dp(ms_z.merge_im_dev),
-                        _dp(u_re),
-                        _dp(u_im),
+                    sc_z = np.ascontiguousarray(
+                        ms_z.src_children_dev, dtype=np.int32
+                    ).reshape(ms_z.n_src_slabs, 4)
+                    sc_z = np.where(sc_z >= 0, sc_z, 0).astype(np.int32)
+                    sv_z = np.ascontiguousarray(
+                        ms_z.src_valid_dev, dtype=np.float64
+                    ).reshape(ms_z.n_src_slabs, 4)
+                    k_e2e_mrg = native_c_pareto_kernel(
+                        "exp_e2e_merge", "<f8", parallel=True
                     )
-                    clib.pareto_exp_e2e_csr_f64(
-                        ms_z.n_tgt_slabs,
-                        n_exp_ax,
-                        _dp(u_re),
-                        _dp(u_im),
-                        _dp(ms_z.slab_phi_re_dev),
-                        _dp(ms_z.slab_phi_im_dev),
-                        _i32p(ms_z.slab_starts_dev),
-                        _i32p(ms_z.slab_sbox_dev),
-                        _i32p(ms_z.slab_cid_dev),
-                        _dp(q_re),
-                        _dp(q_im),
+                    k_e2e_mrg(
+                        w_re,
+                        w_im,
+                        sc_z,
+                        sv_z,
+                        np.ascontiguousarray(ms_z.merge_re_dev, dtype=np.float64),
+                        np.ascontiguousarray(ms_z.merge_im_dev, dtype=np.float64),
+                        u_re,
+                        u_im,
                     )
-                    clib.pareto_exp_e2e_split_z_f64(
-                        n_b,
-                        n_exp_ax,
-                        _dp(q_re),
-                        _dp(q_im),
-                        _i32p(ms_z.tgt_slab0_dev),
-                        _i32p(ms_z.tgt_slab1_dev),
-                        _dp(ms_z.tgt_has1_dev),
-                        _i32p(ms_z.tgt_use_decay0_dev),
-                        _i32p(ms_z.tgt_xy_id_dev),
-                        _dp(ms_z.decay_one_dev),
-                        _dp(ms_z.split_xy_re_dev),
-                        _dp(ms_z.split_xy_im_dev),
-                        _dp(v_re),
-                        _dp(v_im),
+                    st_z = np.ascontiguousarray(
+                        ms_z.slab_starts_dev, dtype=np.int32
                     )
+                    k_e2e_csr(
+                        u_re,
+                        u_im,
+                        np.ascontiguousarray(
+                            ms_z.slab_phi_re_dev, dtype=np.float64
+                        ),
+                        np.ascontiguousarray(
+                            ms_z.slab_phi_im_dev, dtype=np.float64
+                        ),
+                        Rows(
+                            np.ascontiguousarray(
+                                ms_z.slab_sbox_dev, dtype=np.int32
+                            ),
+                            offsets=st_z,
+                        ),
+                        Rows(
+                            np.ascontiguousarray(
+                                ms_z.slab_cid_dev, dtype=np.int32
+                            ),
+                            offsets=st_z,
+                        ),
+                        q_re,
+                        q_im,
+                    )
+                    ts1 = np.ascontiguousarray(ms_z.tgt_slab1_dev, dtype=np.int32)
+                    ts1 = np.where(ts1 >= 0, ts1, 0).astype(np.int32)
+                    k_e2e_spz = native_c_pareto_kernel(
+                        "exp_e2e_split_z", "<f8", parallel=True
+                    )
+                    k_e2e_spz(
+                        q_re,
+                        q_im,
+                        np.ascontiguousarray(ms_z.tgt_slab0_dev, dtype=np.int32),
+                        ts1,
+                        np.ascontiguousarray(ms_z.tgt_has1_dev, dtype=np.float64),
+                        np.ascontiguousarray(
+                            ms_z.tgt_use_decay0_dev, dtype=np.int32
+                        ),
+                        np.ascontiguousarray(ms_z.tgt_xy_id_dev, dtype=np.int32),
+                        np.ascontiguousarray(ms_z.decay_one_dev, dtype=np.float64),
+                        np.ascontiguousarray(
+                            ms_z.split_xy_re_dev, dtype=np.float64
+                        ),
+                        np.ascontiguousarray(
+                            ms_z.split_xy_im_dev, dtype=np.float64
+                        ),
+                        v_re,
+                        v_im,
+                    )
+                    del u_re, u_im, q_re, q_im
                 elif ms_y is not None:
                     u_re = np.empty((ms_y.n_src_slabs, n_exp_ax), dtype=np.float64)
                     u_im = np.empty((ms_y.n_src_slabs, n_exp_ax), dtype=np.float64)
                     q_re = np.empty((ms_y.n_tgt_slabs, n_exp_ax), dtype=np.float64)
                     q_im = np.empty((ms_y.n_tgt_slabs, n_exp_ax), dtype=np.float64)
-                    clib.pareto_exp_e2e_merge_f64(
-                        ms_y.n_src_slabs,
-                        2,
-                        n_exp_ax,
-                        _dp(w_re),
-                        _dp(w_im),
-                        _i32p(ms_y.src_children_dev),
-                        _dp(ms_y.src_valid_dev),
-                        _dp(ms_y.merge_re_dev),
-                        _dp(ms_y.merge_im_dev),
-                        _dp(u_re),
-                        _dp(u_im),
+                    sc_y = np.ascontiguousarray(
+                        ms_y.src_children_dev, dtype=np.int32
+                    ).reshape(ms_y.n_src_slabs, 2)
+                    sc_y = np.where(sc_y >= 0, sc_y, 0).astype(np.int32)
+                    sv_y = np.ascontiguousarray(
+                        ms_y.src_valid_dev, dtype=np.float64
+                    ).reshape(ms_y.n_src_slabs, 2)
+                    k_e2e_mrg = native_c_pareto_kernel(
+                        "exp_e2e_merge", "<f8", parallel=True
                     )
-                    clib.pareto_exp_e2e_csr_f64(
-                        ms_y.n_tgt_slabs,
-                        n_exp_ax,
-                        _dp(u_re),
-                        _dp(u_im),
-                        _dp(ms_y.slab_phi_re_dev),
-                        _dp(ms_y.slab_phi_im_dev),
-                        _i32p(ms_y.slab_starts_dev),
-                        _i32p(ms_y.slab_sbox_dev),
-                        _i32p(ms_y.slab_cid_dev),
-                        _dp(q_re),
-                        _dp(q_im),
+                    k_e2e_mrg(
+                        w_re,
+                        w_im,
+                        sc_y,
+                        sv_y,
+                        np.ascontiguousarray(ms_y.merge_re_dev, dtype=np.float64),
+                        np.ascontiguousarray(ms_y.merge_im_dev, dtype=np.float64),
+                        u_re,
+                        u_im,
                     )
-                    clib.pareto_exp_e2e_split_y_f64(
-                        n_b,
-                        n_exp_ax,
-                        _dp(q_re),
-                        _dp(q_im),
-                        _i32p(ms_y.tgt_slab_dev),
-                        _i32p(ms_y.tgt_x_id_dev),
-                        _dp(ms_y.split_x_re_dev),
-                        _dp(ms_y.split_x_im_dev),
-                        _dp(v_re),
-                        _dp(v_im),
+                    st_y = np.ascontiguousarray(
+                        ms_y.slab_starts_dev, dtype=np.int32
                     )
+                    k_e2e_csr(
+                        u_re,
+                        u_im,
+                        np.ascontiguousarray(
+                            ms_y.slab_phi_re_dev, dtype=np.float64
+                        ),
+                        np.ascontiguousarray(
+                            ms_y.slab_phi_im_dev, dtype=np.float64
+                        ),
+                        Rows(
+                            np.ascontiguousarray(
+                                ms_y.slab_sbox_dev, dtype=np.int32
+                            ),
+                            offsets=st_y,
+                        ),
+                        Rows(
+                            np.ascontiguousarray(
+                                ms_y.slab_cid_dev, dtype=np.int32
+                            ),
+                            offsets=st_y,
+                        ),
+                        q_re,
+                        q_im,
+                    )
+                    k_e2e_spy = native_c_pareto_kernel(
+                        "exp_e2e_split_y", "<f8", parallel=True
+                    )
+                    k_e2e_spy(
+                        q_re,
+                        q_im,
+                        np.ascontiguousarray(ms_y.tgt_slab_dev, dtype=np.int32),
+                        np.ascontiguousarray(ms_y.tgt_x_id_dev, dtype=np.int32),
+                        np.ascontiguousarray(
+                            ms_y.split_x_re_dev, dtype=np.float64
+                        ),
+                        np.ascontiguousarray(
+                            ms_y.split_x_im_dev, dtype=np.float64
+                        ),
+                        v_re,
+                        v_im,
+                    )
+                    del u_re, u_im, q_re, q_im
                 else:
                     csr_c = plan.direct_cones[cone_id]
-                    clib.pareto_exp_e2e_csr_f64(
-                        n_b,
-                        n_exp_ax,
-                        _dp(w_re),
-                        _dp(w_im),
-                        _dp(ops.shift_re_dev[cone_id]),
-                        _dp(ops.shift_im_dev[cone_id]),
-                        _i32p(csr_c.starts_dev),
-                        _i32p(csr_c.sbox_dev),
-                        _i32p(csr_c.cid_dev),
-                        _dp(v_re),
-                        _dp(v_im),
+                    st_d = np.ascontiguousarray(csr_c.starts_dev, dtype=np.int32)
+                    k_e2e_csr(
+                        w_re,
+                        w_im,
+                        np.ascontiguousarray(
+                            ops.shift_re_dev[cone_id], dtype=np.float64
+                        ),
+                        np.ascontiguousarray(
+                            ops.shift_im_dev[cone_id], dtype=np.float64
+                        ),
+                        Rows(
+                            np.ascontiguousarray(csr_c.sbox_dev, dtype=np.int32),
+                            offsets=st_d,
+                        ),
+                        Rows(
+                            np.ascontiguousarray(csr_c.cid_dev, dtype=np.int32),
+                            offsets=st_d,
+                        ),
+                        v_re,
+                        v_im,
                     )
-                clib.pareto_exp_e2l_az_f64(
-                    n_b,
-                    n_lam,
-                    n_ch,
-                    n_exp_ax,
-                    _dp(v_re),
-                    _dp(v_im),
-                    _i32p(ops.ring_starts_dev[ax]),
-                    _dp(ops.az_e2l_dev[ax]),
-                    _i32p(ops.ch_is_imag_dev),
-                    _dp(d_buf),
-                )
+                k_e2l_az(v_re, v_im, ring_modes, az_e2l, ch_is_imag, d_buf)
+            del w_re, w_im, v_re, v_im
 
             if ax == 0:
-                clib.pareto_exp_e2l_rad_f64(
-                    n_b,
-                    n_lam,
-                    n_ch,
-                    n_sh,
-                    _dp(d_pos),
-                    _dp(d_neg),
-                    _dp(ops.rad_e2l_val_dev),
-                    _i32p(ops.sh_to_ch_dev),
-                    _dp(ops.sh_z_par_dev),
+                k_e2l_rad_a(
+                    d_pos,
+                    d_neg,
+                    rad_e2l_val,
+                    sh_to_ch,
+                    sh_z_par,
                     inv_b,
-                    1,
-                    _dp(loc_lev),
+                    loc_lev,
                 )
             else:
-                clib.pareto_exp_e2l_rad_f64(
-                    n_b,
-                    n_lam,
-                    n_ch,
-                    n_sh,
-                    _dp(d_pos),
-                    _dp(d_neg),
-                    _dp(ops.rad_e2l_val_dev),
-                    _i32p(ops.sh_to_ch_dev),
-                    _dp(ops.sh_z_par_dev),
+                k_e2l_rad_w(
+                    d_pos,
+                    d_neg,
+                    rad_e2l_val,
+                    sh_to_ch,
+                    sh_z_par,
                     inv_b,
-                    0,
-                    _dp(loc_rot),
+                    loc_rot,
                 )
-                w_inv = ops.w_y2z_dev if ax == 1 else ops.w_x2z_dev
-                clib.pareto_exp_wigner_rot_f64(
-                    n_b,
-                    n_sh,
-                    n_ch,
-                    _dp(loc_rot),
-                    _dp(w_inv),
-                    _i32p(ops.w_col_dev),
-                    1,
-                    _dp(loc_lev),
+                w_inv = np.ascontiguousarray(
+                    ops.w_y2z_dev if ax == 1 else ops.w_x2z_dev, dtype=np.float64
                 )
+                k_wig_a(loc_rot, w_inv, w_col, loc_lev)
 
     def _run_level_m2l_numpy(
         self, plan: Any, mp_lev: np.ndarray, loc_lev: np.ndarray
@@ -7677,8 +5132,27 @@ class FastNativeBoxDMK:
                     custom_expansion=exp_crs,
                 )
 
+        self._dmk_buf_pool: dict[
+            tuple[str, tuple[int, ...]], np.ndarray
+        ] = {}
         self.setup_time_s: float = time.perf_counter() - t0
         self.last_timing: ParetoVolumeTiming | None = None
+
+    def _dmk_tmp(self, slot: str, shape: tuple[int, ...]) -> np.ndarray:
+        """Return a reusable scratch buffer for small DMK tensors (<= 1 MiB)."""
+        nbytes = 8
+        for d in shape:
+            nbytes *= d
+        if nbytes <= 1_000_000:
+            key = (slot, shape)
+            arr = self._dmk_buf_pool.get(key)
+            if arr is not None:
+                return arr
+            arr = np.empty(shape, dtype=np.float64)
+            if len(self._dmk_buf_pool) < 12:
+                self._dmk_buf_pool[key] = arr
+            return arr
+        return np.empty(shape, dtype=np.float64)
 
     def _build_half_kft(
         self,
@@ -7828,6 +5302,680 @@ class FastNativeBoxDMK:
             else:
                 int_pp[int(slot[b])] += pp.ravel()
 
+    def _run_dmk_upward_loopty(
+        self,
+        p_int_ids: np.ndarray,
+        ch_isl: np.ndarray,
+        ch_slot: np.ndarray,
+        leaf_vol: float,
+        f_2d: np.ndarray,
+        int_buf: np.ndarray,
+    ) -> None:
+        """Execute DMK upward child->parent proxy pass via Loopty Native-C."""
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        q = self.quad_order
+        p_ord = self.proxy_order
+        n_p_lev = int(p_int_ids.size)
+        if n_p_lev == 0:
+            return
+        p_idx_2d = np.broadcast_to(p_int_ids[:, None], (n_p_lev, 8))
+        oct_2d = np.broadcast_to(np.arange(8, dtype=np.int32)[None, :], (n_p_lev, 8))
+
+        def _apply_octant_3d(
+            m0: np.ndarray,
+            m1: np.ndarray,
+            src_3d: np.ndarray,
+            octs: np.ndarray,
+            scale: float,
+            n_in: int,
+            n_out: int,
+        ) -> np.ndarray:
+            nb = int(src_3d.shape[0])
+            k_oct = native_c_pareto_kernel(
+                "dmk_axis0_octant_select_rot", "<f8", parallel=(nb >= 4)
+            )
+            ux = np.ascontiguousarray((octs >> 2) & 1, dtype=np.int32)
+            uy = np.ascontiguousarray((octs >> 1) & 1, dtype=np.int32)
+            uz = np.ascontiguousarray(octs & 1, dtype=np.int32)
+            t1 = self._dmk_tmp("u_t1", (nb, n_in * n_in, n_out))
+            t2 = self._dmk_tmp("u_t2", (nb, n_in * n_out, n_out))
+            t3 = self._dmk_tmp("u_t3", (nb, n_out * n_out, n_out))
+            k_oct(
+                m0, m1, ux, float(scale), src_3d.reshape(nb, n_in, n_in * n_in), t1
+            )
+            k_oct(m0, m1, uy, 1.0, t1.reshape(nb, n_in, n_in * n_out), t2)
+            k_oct(m0, m1, uz, 1.0, t2.reshape(nb, n_in, n_out * n_out), t3)
+            return t3.reshape(nb, n_out**3)
+
+        # Stream in bounded chunks (<= ~16 MiB per chunk) so leaf proxy
+        # scratch stays tiny even at high proxy_order P = 44..50.
+        bytes_per_p3 = max(1, max(q, p_ord) ** 3 * 8)
+        b_chunk = max(8, 4_000_000 // bytes_per_p3)
+
+        # Leaf children (fused leaf->parent 1D operators)
+        leaf_mask = ch_isl == 1
+        if np.any(leaf_mask):
+            l_slots = ch_slot[leaf_mask]
+            l_octs = oct_2d[leaf_mask]
+            l_pars = p_idx_2d[leaf_mask]
+            n_lc = int(l_slots.size)
+            all_l = (n_lc == n_p_lev * 8) and bool(np.all(leaf_mask))
+            if all_l and n_lc <= b_chunk:
+                l_src = np.ascontiguousarray(f_2d[l_slots], dtype=np.float64)
+                l_res = _apply_octant_3d(
+                    self._leaf2p_0,
+                    self._leaf2p_1,
+                    l_src,
+                    l_octs,
+                    leaf_vol,
+                    q,
+                    p_ord,
+                )
+                int_buf[p_int_ids] += l_res.reshape(n_p_lev, 8, self.n_p).sum(
+                    axis=1
+                )
+            else:
+                for c0 in range(0, n_lc, b_chunk):
+                    c1 = min(n_lc, c0 + b_chunk)
+                    l_src = np.ascontiguousarray(
+                        f_2d[l_slots[c0:c1]], dtype=np.float64
+                    )
+                    l_res = _apply_octant_3d(
+                        self._leaf2p_0,
+                        self._leaf2p_1,
+                        l_src,
+                        l_octs[c0:c1],
+                        leaf_vol,
+                        q,
+                        p_ord,
+                    )
+                    np.add.at(int_buf, l_pars[c0:c1], l_res)
+                    del l_src, l_res
+
+        # Internal children (c2p 1D operators)
+        int_mask = ch_isl == 0
+        if np.any(int_mask):
+            i_slots = ch_slot[int_mask]
+            i_octs = oct_2d[int_mask]
+            i_pars = p_idx_2d[int_mask]
+            n_ic = int(i_slots.size)
+            all_i = (n_ic == n_p_lev * 8) and bool(np.all(int_mask))
+            if all_i and n_ic <= b_chunk:
+                i_src = np.ascontiguousarray(int_buf[i_slots], dtype=np.float64)
+                i_res = _apply_octant_3d(
+                    self._c2p_0,
+                    self._c2p_1,
+                    i_src,
+                    i_octs,
+                    1.0,
+                    p_ord,
+                    p_ord,
+                )
+                int_buf[p_int_ids] += i_res.reshape(n_p_lev, 8, self.n_p).sum(
+                    axis=1
+                )
+            else:
+                for c0 in range(0, n_ic, b_chunk):
+                    c1 = min(n_ic, c0 + b_chunk)
+                    i_src = np.ascontiguousarray(
+                        int_buf[i_slots[c0:c1]], dtype=np.float64
+                    )
+                    i_res = _apply_octant_3d(
+                        self._c2p_0,
+                        self._c2p_1,
+                        i_src,
+                        i_octs[c0:c1],
+                        1.0,
+                        p_ord,
+                        p_ord,
+                    )
+                    np.add.at(int_buf, i_pars[c0:c1], i_res)
+                    del i_src, i_res
+
+    def _run_dmk_downward_loopty(
+        self,
+        p_int_ids: np.ndarray,
+        ch_isl: np.ndarray,
+        ch_slot: np.ndarray,
+        int_buf: np.ndarray,
+        out: np.ndarray,
+    ) -> None:
+        """Execute DMK downward parent->child proxy pass via Loopty Native-C."""
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        q = self.quad_order
+        p_ord = self.proxy_order
+        n_p_lev = int(p_int_ids.size)
+        if n_p_lev == 0:
+            return
+        p_idx_2d = np.broadcast_to(p_int_ids[:, None], (n_p_lev, 8))
+        oct_2d = np.broadcast_to(np.arange(8, dtype=np.int32)[None, :], (n_p_lev, 8))
+
+        def _apply_octant_3d(
+            m0: np.ndarray,
+            m1: np.ndarray,
+            src_3d: np.ndarray,
+            octs: np.ndarray,
+            n_in: int,
+            n_out: int,
+        ) -> np.ndarray:
+            nb = int(src_3d.shape[0])
+            k_oct = native_c_pareto_kernel(
+                "dmk_axis0_octant_select_rot", "<f8", parallel=(nb >= 4)
+            )
+            ux = np.ascontiguousarray((octs >> 2) & 1, dtype=np.int32)
+            uy = np.ascontiguousarray((octs >> 1) & 1, dtype=np.int32)
+            uz = np.ascontiguousarray(octs & 1, dtype=np.int32)
+            t1 = self._dmk_tmp("d_t1", (nb, n_in * n_in, n_out))
+            t2 = self._dmk_tmp("d_t2", (nb, n_in * n_out, n_out))
+            t3 = self._dmk_tmp("d_t3", (nb, n_out * n_out, n_out))
+            k_oct(m0, m1, ux, 1.0, src_3d.reshape(nb, n_in, n_in * n_in), t1)
+            k_oct(m0, m1, uy, 1.0, t1.reshape(nb, n_in, n_in * n_out), t2)
+            k_oct(m0, m1, uz, 1.0, t2.reshape(nb, n_in, n_out * n_out), t3)
+            return t3.reshape(nb, n_out**3)
+
+        # Stream in bounded chunks (<= ~16 MiB per chunk) for < 500 MB RSS
+        bytes_per_p3 = max(1, max(q, p_ord) ** 3 * 8)
+        b_chunk = max(8, 4_000_000 // bytes_per_p3)
+
+        # Leaf children (fused parent->leaf 1D operators; leaf slots are distinct)
+        leaf_mask = ch_isl == 1
+        if np.any(leaf_mask):
+            l_slots = ch_slot[leaf_mask]
+            l_octs = oct_2d[leaf_mask]
+            l_pars = p_idx_2d[leaf_mask]
+            n_lc = int(l_slots.size)
+            for c0 in range(0, n_lc, b_chunk):
+                c1 = min(n_lc, c0 + b_chunk)
+                p_src = np.ascontiguousarray(
+                    int_buf[l_pars[c0:c1]], dtype=np.float64
+                )
+                out[l_slots[c0:c1]] += _apply_octant_3d(
+                    self._p2leaf_0,
+                    self._p2leaf_1,
+                    p_src,
+                    l_octs[c0:c1],
+                    p_ord,
+                    q,
+                )
+                del p_src
+
+        # Internal children (p2c 1D operators; child slots are distinct)
+        int_mask = ch_isl == 0
+        if np.any(int_mask):
+            i_slots = ch_slot[int_mask]
+            i_octs = oct_2d[int_mask]
+            i_pars = p_idx_2d[int_mask]
+            n_ic = int(i_slots.size)
+            for c0 in range(0, n_ic, b_chunk):
+                c1 = min(n_ic, c0 + b_chunk)
+                p_src = np.ascontiguousarray(
+                    int_buf[i_pars[c0:c1]], dtype=np.float64
+                )
+                int_buf[i_slots[c0:c1]] += _apply_octant_3d(
+                    self._p2c_0,
+                    self._p2c_1,
+                    p_src,
+                    i_octs[c0:c1],
+                    p_ord,
+                    p_ord,
+                )
+                del p_src
+
+    def _run_pw_level_loopty(
+        self,
+        topo: SparseSweepTopology,
+        isl: np.ndarray,
+        slot: np.ndarray,
+        i0_l: int,
+        leaf_vol: float,
+        pw_mats: tuple[np.ndarray, ...],
+        lf_mats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+        kft: np.ndarray,
+        f_2d: np.ndarray,
+        pc_lev: np.ndarray,
+        int_buf: np.ndarray,
+        out: np.ndarray,
+    ) -> None:
+        """Execute one DMK plane-wave level pass via Loopty Native-C kernels."""
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+        c_f, s_f, c_i, s_i, sfr, sfi, shr, shi = pw_mats
+        q = self.quad_order
+        p_ord = self.proxy_order
+        n_pw = int(sfr.size)
+        nh = int(shr.size)
+        n0, n1, n2 = topo.n_s0, topo.n_s1, topo.n_s2
+        if n0 == 0:
+            return
+
+        def _fwd_batch(
+            arr_3d: np.ndarray,
+            n_ax: int,
+            cz: np.ndarray,
+            sz: np.ndarray,
+            cf: np.ndarray,
+            sf: np.ndarray,
+            nh_s: int,
+            scale: float,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            nb = int(arr_3d.shape[0])
+            k_z = native_c_pareto_kernel(
+                "dmk_p2pw_z", "<f8", parallel=(nb >= 4)
+            )
+            k_ay = native_c_pareto_kernel(
+                "dmk_p2pw_axis", "<f8", parallel=(nb * n_ax >= 8)
+            )
+            k_ax = native_c_pareto_kernel(
+                "dmk_p2pw_axis", "<f8", parallel=(nb >= 4)
+            )
+            t1_r = self._dmk_tmp("f_t1r", (nb, n_ax * n_ax, nh_s))
+            t1_i = self._dmk_tmp("f_t1i", (nb, n_ax * n_ax, nh_s))
+            k_z(
+                cz,
+                sz,
+                float(scale),
+                arr_3d.reshape(nb, n_ax * n_ax, n_ax),
+                t1_r,
+                t1_i,
+            )
+            t2_r = self._dmk_tmp("f_t2r", (nb * n_ax, n_pw, nh_s))
+            t2_i = self._dmk_tmp("f_t2i", (nb * n_ax, n_pw, nh_s))
+            k_ay(
+                cf,
+                sf,
+                t1_r.reshape(nb * n_ax, n_ax, nh_s),
+                t1_i.reshape(nb * n_ax, n_ax, nh_s),
+                t2_r,
+                t2_i,
+            )
+            del t1_r, t1_i
+            pw_r = self._dmk_tmp("f_pwr", (nb, n_pw, n_pw * nh_s))
+            pw_i = self._dmk_tmp("f_pwi", (nb, n_pw, n_pw * nh_s))
+            k_ax(
+                cf,
+                sf,
+                t2_r.reshape(nb, n_ax, n_pw * nh_s),
+                t2_i.reshape(nb, n_ax, n_pw * nh_s),
+                pw_r,
+                pw_i,
+            )
+            del t2_r, t2_i
+            return pw_r.reshape(nb, n_pw, n_pw, nh_s), pw_i.reshape(
+                nb, n_pw, n_pw, nh_s
+            )
+
+        def _bwd_batch(
+            loc_r: np.ndarray,
+            loc_i: np.ndarray,
+            n_ax: int,
+            czi: np.ndarray,
+            szi: np.ndarray,
+            ci: np.ndarray,
+            si: np.ndarray,
+            nh_s: int,
+            dst_3d: np.ndarray | None = None,
+            *,
+            accumulate: bool = False,
+        ) -> np.ndarray:
+            nb = int(loc_r.shape[0])
+            k_ax = native_c_pareto_kernel(
+                "dmk_pw2p_axis", "<f8", parallel=(nb >= 4)
+            )
+            k_ay = native_c_pareto_kernel(
+                "dmk_pw2p_axis", "<f8", parallel=(nb * n_ax >= 8)
+            )
+            k_z = native_c_pareto_kernel(
+                "dmk_pw2p_z",
+                "<f8",
+                accumulate=accumulate,
+                parallel=(nb >= 4),
+            )
+            b1_r = self._dmk_tmp("b_b1r", (nb, n_ax, n_pw * nh_s))
+            b1_i = self._dmk_tmp("b_b1i", (nb, n_ax, n_pw * nh_s))
+            k_ax(
+                ci,
+                si,
+                loc_r.reshape(nb, n_pw, n_pw * nh_s),
+                loc_i.reshape(nb, n_pw, n_pw * nh_s),
+                b1_r,
+                b1_i,
+            )
+            b2_r = self._dmk_tmp("b_b2r", (nb * n_ax, n_ax, nh_s))
+            b2_i = self._dmk_tmp("b_b2i", (nb * n_ax, n_ax, nh_s))
+            k_ay(
+                ci,
+                si,
+                b1_r.reshape(nb * n_ax, n_pw, nh_s),
+                b1_i.reshape(nb * n_ax, n_pw, nh_s),
+                b2_r,
+                b2_i,
+            )
+            del b1_r, b1_i
+            if dst_3d is None:
+                out_3d = np.empty((nb, n_ax * n_ax, n_ax), dtype=np.float64)
+            else:
+                out_3d = dst_3d.reshape(nb, n_ax * n_ax, n_ax)
+            k_z(
+                czi,
+                szi,
+                b2_r.reshape(nb, n_ax * n_ax, nh_s),
+                b2_i.reshape(nb, n_ax * n_ax, nh_s),
+                out_3d,
+            )
+            del b2_r, b2_i
+            return out_3d.reshape(nb, n_ax**3)
+
+        def _contract_3d(
+            mat: np.ndarray, src_3d: np.ndarray, scale: float, n_in: int, n_out: int
+        ) -> np.ndarray:
+            nb = int(src_3d.shape[0])
+            k_c = native_c_pareto_kernel(
+                "dmk_axis0_contract_rot", "<f8", accumulate=False, parallel=(nb >= 4)
+            )
+            t1 = np.empty((nb, n_in * n_in, n_out), dtype=np.float64)
+            t2 = np.empty((nb, n_in * n_out, n_out), dtype=np.float64)
+            t3 = np.empty((nb, n_out * n_out, n_out), dtype=np.float64)
+            k_c(mat, float(scale), src_3d.reshape(nb, n_in, n_in * n_in), t1)
+            k_c(mat, 1.0, t1.reshape(nb, n_in, n_in * n_out), t2)
+            k_c(mat, 1.0, t2.reshape(nb, n_in, n_out * n_out), t3)
+            return t3.reshape(nb, n_out**3)
+
+        leaf_idx = np.flatnonzero(isl == 1)
+        int_idx = np.flatnonzero(isl == 0)
+        all_int = int_idx.size == n0
+        all_leaf = leaf_idx.size == n0
+        int_contig = all_int and np.array_equal(
+            slot - i0_l, np.arange(n0, dtype=np.int32)
+        )
+        leaf_contig = (
+            all_leaf
+            and lf_mats is not None
+            and np.array_equal(slot, np.arange(n0, dtype=np.int32))
+        )
+
+        # Prepare hoisted source buffers once across all Z-frequency slabs
+        src_int_buf: np.ndarray | None = None
+        src_leaf_buf: np.ndarray | None = None
+        src_leaf_pc_odd: np.ndarray | None = None
+        if int_contig:
+            src_int_buf = pc_lev
+        elif int_idx.size > 0:
+            rel_int = slot[int_idx] - i0_l
+            if np.array_equal(rel_int, np.arange(int_idx.size, dtype=np.int32)):
+                src_int_buf = pc_lev
+            else:
+                src_int_buf = np.ascontiguousarray(
+                    pc_lev[rel_int], dtype=np.float64
+                )
+        if leaf_contig:
+            src_leaf_buf = f_2d
+        elif leaf_idx.size > 0:
+            f_sub = np.ascontiguousarray(f_2d[slot[leaf_idx]], dtype=np.float64)
+            if lf_mats is not None:
+                src_leaf_buf = f_sub
+            else:
+                src_leaf_pc_odd = _contract_3d(
+                    self._den2pc, f_sub, leaf_vol, q, p_ord
+                )
+
+        (xp, xps, xs, xss, xn, xns), (yp, yps, ys, yss, yn, yns), (
+            zp,
+            zps,
+            zs,
+            zss,
+            zn,
+            zns,
+        ) = _get_split_topo(topo)
+        k_sx = native_c_pareto_kernel(
+            "dmk_pw_shift_x", "<f8", parallel=(n1 >= 4)
+        )
+        k_sy = native_c_pareto_kernel(
+            "dmk_pw_shift_y", "<f8", parallel=(n2 >= 4)
+        )
+        k_sz = native_c_pareto_kernel(
+            "dmk_pw_shift_z_mul", "<f8", parallel=(n0 >= 4)
+        )
+
+        # Stream over Z-frequency slabs so peak PW scratch stays <= ~16 MiB
+        max_nb = max(n0, n1, n2, 1)
+        bytes_per_kz = 32 * max_nb * n_pw * n_pw
+        hz_chunk = max(1, min(nh, 4_000_000 // max(bytes_per_kz, 1)))
+        int_b_chunk = max(4, 2_000_000 // max(1, p_ord**3 * 8))
+        leaf_b_chunk = max(8, 1_000_000 // max(1, 16 * n_pw * n_pw))
+
+        for kz0 in range(0, nh, hz_chunk):
+            kz1 = min(nh, kz0 + hz_chunk)
+            nh_s = kz1 - kz0
+            cz_f = np.ascontiguousarray(c_f[kz0:kz1])
+            sz_f = np.ascontiguousarray(s_f[kz0:kz1])
+            cz_i = np.ascontiguousarray(c_i[:, kz0:kz1])
+            sz_i = np.ascontiguousarray(s_i[:, kz0:kz1])
+            if lf_mats is not None:
+                lcz_f = np.ascontiguousarray(lf_mats[0][kz0:kz1])
+                lsz_f = np.ascontiguousarray(lf_mats[1][kz0:kz1])
+                lcz_i = np.ascontiguousarray(lf_mats[2][:, kz0:kz1])
+                lsz_i = np.ascontiguousarray(lf_mats[3][:, kz0:kz1])
+            else:
+                lcz_f = lsz_f = lcz_i = lsz_i = cz_f
+
+            # Stage 1: proxy / leaf -> PW slab
+            if all_int:
+                assert src_int_buf is not None
+                pw0_r, pw0_i = _fwd_batch(
+                    src_int_buf, p_ord, cz_f, sz_f, c_f, s_f, nh_s, 1.0
+                )
+            elif all_leaf and lf_mats is not None:
+                assert src_leaf_buf is not None
+                pw0_r, pw0_i = _fwd_batch(
+                    src_leaf_buf,
+                    q,
+                    lcz_f,
+                    lsz_f,
+                    lf_mats[0],
+                    lf_mats[1],
+                    nh_s,
+                    leaf_vol,
+                )
+            else:
+                pw0_r = np.empty((n0, n_pw, n_pw, nh_s), dtype=np.float64)
+                pw0_i = np.empty((n0, n_pw, n_pw, nh_s), dtype=np.float64)
+                if src_int_buf is not None:
+                    n_ii = int(int_idx.size)
+                    for c0 in range(0, n_ii, int_b_chunk):
+                        c1 = min(n_ii, c0 + int_b_chunk)
+                        r_i, i_i = _fwd_batch(
+                            src_int_buf[c0:c1],
+                            p_ord,
+                            cz_f,
+                            sz_f,
+                            c_f,
+                            s_f,
+                            nh_s,
+                            1.0,
+                        )
+                        pw0_r[int_idx[c0:c1]] = r_i
+                        pw0_i[int_idx[c0:c1]] = i_i
+                        del r_i, i_i
+                if src_leaf_buf is not None and lf_mats is not None:
+                    n_li = int(leaf_idx.size)
+                    for c0 in range(0, n_li, leaf_b_chunk):
+                        c1 = min(n_li, c0 + leaf_b_chunk)
+                        r_l, i_l = _fwd_batch(
+                            src_leaf_buf[c0:c1],
+                            q,
+                            lcz_f,
+                            lsz_f,
+                            lf_mats[0],
+                            lf_mats[1],
+                            nh_s,
+                            leaf_vol,
+                        )
+                        pw0_r[leaf_idx[c0:c1]] = r_l
+                        pw0_i[leaf_idx[c0:c1]] = i_l
+                        del r_l, i_l
+                elif src_leaf_pc_odd is not None:
+                    n_li = int(leaf_idx.size)
+                    for c0 in range(0, n_li, int_b_chunk):
+                        c1 = min(n_li, c0 + int_b_chunk)
+                        r_l, i_l = _fwd_batch(
+                            src_leaf_pc_odd[c0:c1],
+                            p_ord,
+                            cz_f,
+                            sz_f,
+                            c_f,
+                            s_f,
+                            nh_s,
+                            1.0,
+                        )
+                        pw0_r[leaf_idx[c0:c1]] = r_l
+                        pw0_i[leaf_idx[c0:c1]] = i_l
+                        del r_l, i_l
+
+            # Stage 2: 3-stage colleague PW shifts + kft multiply (freeing stages)
+            pw1_r = self._dmk_tmp("s_pw1r", (n1, n_pw, n_pw * nh_s))
+            pw1_i = self._dmk_tmp("s_pw1i", (n1, n_pw, n_pw * nh_s))
+            k_sx(
+                pw0_r.reshape(n0, n_pw, n_pw * nh_s),
+                pw0_i.reshape(n0, n_pw, n_pw * nh_s),
+                xp,
+                xps,
+                xs,
+                xss,
+                xn,
+                xns,
+                sfr,
+                sfi,
+                pw1_r,
+                pw1_i,
+            )
+            del pw0_r, pw0_i
+            pw2_r = self._dmk_tmp("s_pw2r", (n2, n_pw, n_pw, nh_s))
+            pw2_i = self._dmk_tmp("s_pw2i", (n2, n_pw, n_pw, nh_s))
+            k_sy(
+                pw1_r.reshape(n1, n_pw, n_pw, nh_s),
+                pw1_i.reshape(n1, n_pw, n_pw, nh_s),
+                yp,
+                yps,
+                ys,
+                yss,
+                yn,
+                yns,
+                sfr,
+                sfi,
+                pw2_r,
+                pw2_i,
+            )
+            del pw1_r, pw1_i
+            loc_r = self._dmk_tmp("s_locr", (n0, n_pw * n_pw, nh_s))
+            loc_i = self._dmk_tmp("s_loci", (n0, n_pw * n_pw, nh_s))
+            shr_s = np.ascontiguousarray(shr[kz0:kz1])
+            shi_s = np.ascontiguousarray(shi[kz0:kz1])
+            kft_s = np.ascontiguousarray(kft[:, :, kz0:kz1]).reshape(
+                n_pw * n_pw, nh_s
+            )
+            k_sz(
+                pw2_r.reshape(n2, n_pw * n_pw, nh_s),
+                pw2_i.reshape(n2, n_pw * n_pw, nh_s),
+                zp,
+                zps,
+                zs,
+                zss,
+                zn,
+                zns,
+                shr_s,
+                shi_s,
+                kft_s,
+                loc_r,
+                loc_i,
+            )
+            del pw2_r, pw2_i
+
+            # Stage 3: PW slab -> proxy / leaf potential accumulation
+            if int_contig:
+                _bwd_batch(
+                    loc_r,
+                    loc_i,
+                    p_ord,
+                    cz_i,
+                    sz_i,
+                    c_i,
+                    s_i,
+                    nh_s,
+                    dst_3d=int_buf[i0_l : i0_l + n0],
+                    accumulate=True,
+                )
+            elif leaf_contig and lf_mats is not None:
+                _bwd_batch(
+                    loc_r,
+                    loc_i,
+                    q,
+                    lcz_i,
+                    lsz_i,
+                    lf_mats[2],
+                    lf_mats[3],
+                    nh_s,
+                    dst_3d=out,
+                    accumulate=True,
+                )
+            else:
+                if int_idx.size > 0:
+                    n_ii = int(int_idx.size)
+                    for c0 in range(0, n_ii, int_b_chunk):
+                        c1 = min(n_ii, c0 + int_b_chunk)
+                        sub_i = int_idx[c0:c1]
+                        lr_i = np.ascontiguousarray(loc_r[sub_i], dtype=np.float64)
+                        li_i = np.ascontiguousarray(loc_i[sub_i], dtype=np.float64)
+                        pp_i = _bwd_batch(
+                            lr_i,
+                            li_i,
+                            p_ord,
+                            cz_i,
+                            sz_i,
+                            c_i,
+                            s_i,
+                            nh_s,
+                            accumulate=False,
+                        )
+                        int_buf[slot[sub_i]] += pp_i
+                        del lr_i, li_i, pp_i
+                if leaf_idx.size > 0:
+                    n_li = int(leaf_idx.size)
+                    for c0 in range(0, n_li, leaf_b_chunk):
+                        c1 = min(n_li, c0 + leaf_b_chunk)
+                        sub_l = leaf_idx[c0:c1]
+                        lr_l = np.ascontiguousarray(loc_r[sub_l], dtype=np.float64)
+                        li_l = np.ascontiguousarray(loc_i[sub_l], dtype=np.float64)
+                        if lf_mats is not None:
+                            u_l = _bwd_batch(
+                                lr_l,
+                                li_l,
+                                q,
+                                lcz_i,
+                                lsz_i,
+                                lf_mats[2],
+                                lf_mats[3],
+                                nh_s,
+                                accumulate=False,
+                            )
+                        else:
+                            pp_l = _bwd_batch(
+                                lr_l,
+                                li_l,
+                                p_ord,
+                                cz_i,
+                                sz_i,
+                                c_i,
+                                s_i,
+                                nh_s,
+                                accumulate=False,
+                            )
+                            u_l = _contract_3d(self._pc2pot, pp_l, 1.0, p_ord, q)
+                        out[slot[sub_l]] += u_l
+                        del lr_l, li_l, u_l
+            del loc_r, loc_i
+
     def solve(self, f_leaves: np.ndarray) -> np.ndarray:
         """Evaluate the 3D volume potential on leaf densities *f_leaves*.
 
@@ -7851,10 +5999,12 @@ class FastNativeBoxDMK:
 
         t_tot0 = time.perf_counter()
         out = np.zeros((self.n_leaves, self.n_q), dtype=np.float64)
-        clib = _get_pareto_clib() if self.backend in ("auto", "c") else None
-        if self.backend == "c" and clib is None:
+        use_native = (
+            self.backend in ("auto", "c") and pareto_native_c_available()
+        )
+        if self.backend == "c" and not use_native:
             raise RuntimeError(
-                "Compiled C99 Pareto backend requested but unavailable"
+                "Compiled Loopty Pareto backend requested but unavailable"
             )
 
         counted_flops = 0
@@ -7874,28 +6024,10 @@ class FastNativeBoxDMK:
                 continue
             p_int_ids, ch_isl, ch_slot = meta
             leaf_vol = (self.tree.root_extent * (0.5 ** (plev + 1))) ** 3
-            if clib is not None:
-                rc = int(
-                    clib.pareto_dmk_upward_level_f64(
-                        int(p_int_ids.size),
-                        _i32p(p_int_ids),
-                        _i32p(ch_isl),
-                        _i32p(ch_slot),
-                        q,
-                        p_ord,
-                        leaf_vol,
-                        _dp(self._leaf2p_0),
-                        _dp(self._leaf2p_1),
-                        _dp(self._c2p_0),
-                        _dp(self._c2p_1),
-                        _dp(f_2d),
-                        _dp(int_buf),
-                    )
+            if use_native:
+                self._run_dmk_upward_loopty(
+                    p_int_ids, ch_isl, ch_slot, leaf_vol, f_2d, int_buf
                 )
-                if rc != 0:
-                    raise RuntimeError(
-                        f"pareto_dmk_upward_level_f64 failed: rc={rc}"
-                    )
             else:
                 for ip in range(int(p_int_ids.size)):
                     p_out = int_buf[int(p_int_ids[ip])].reshape(p_ord, p_ord, p_ord)
@@ -7926,8 +6058,6 @@ class FastNativeBoxDMK:
             )
             counted_flops += n_ch_int * 6 * (p_ord**4)
 
-        null_dp = ctypes.POINTER(ctypes.c_double)()
-
         # 1b. Root-level PW pass (G_root(sigma_root) on root box 0)
         root_topo = self._all_topos[0]
         i0_0, i1_0 = self._level_int_ranges[0]
@@ -7938,49 +6068,21 @@ class FastNativeBoxDMK:
         )
         if i1_0 > i0_0:
             int_buf[i0_0:i1_0] = 0.0
-        if clib is not None:
-            c_f, s_f, c_i, s_i, sfr, sfi, shr, shi = self._root_pw_mats
-            lf = self._root_leaf_pw
-            rc = int(
-                clib.pareto_dmk_pw_level_pass_f64(
-                    root_topo.n_s0,
-                    root_topo.n_s1,
-                    root_topo.n_s2,
-                    _i32p(self._level_box_is_leaf[0]),
-                    _i32p(self._level_box_slot[0]),
-                    i0_0,
-                    _i32p(root_topo.x_nbr),
-                    _i32p(root_topo.y_nbr),
-                    _i32p(root_topo.z_nbr),
-                    q,
-                    p_ord,
-                    self.plan.root_level.n_pw,
-                    self.tree.root_extent**3,
-                    _dp(self._den2pc),
-                    _dp(self._pc2pot),
-                    _dp(c_f),
-                    _dp(s_f),
-                    _dp(c_i),
-                    _dp(s_i),
-                    _dp(lf[0]) if lf is not None else null_dp,
-                    _dp(lf[1]) if lf is not None else null_dp,
-                    _dp(lf[2]) if lf is not None else null_dp,
-                    _dp(lf[3]) if lf is not None else null_dp,
-                    _dp(sfr),
-                    _dp(sfi),
-                    _dp(shr),
-                    _dp(shi),
-                    _dp(self._root_kft),
-                    _dp(f_2d),
-                    _dp(pc_lev0),
-                    _dp(int_buf),
-                    _dp(out),
-                )
+        if use_native:
+            self._run_pw_level_loopty(
+                root_topo,
+                self._level_box_is_leaf[0],
+                self._level_box_slot[0],
+                i0_0,
+                self.tree.root_extent**3,
+                self._root_pw_mats,
+                self._root_leaf_pw,
+                self._root_kft,
+                f_2d,
+                pc_lev0,
+                int_buf,
+                out,
             )
-            if rc != 0:
-                raise RuntimeError(
-                    f"pareto_dmk_pw_level_pass_f64 (root) failed: rc={rc}"
-                )
         else:
             self._run_pw_level_numpy(
                 -1,
@@ -8012,49 +6114,21 @@ class FastNativeBoxDMK:
                 )
                 if i1_l > i0_l:
                     int_buf[i0_l:i1_l] = 0.0
-            if clib is not None:
-                c_f, s_f, c_i, s_i, sfr, sfi, shr, shi = self._diff_pw_mats[lev]
-                lf = self._diff_leaf_pw[lev]
-                rc = int(
-                    clib.pareto_dmk_pw_level_pass_f64(
-                        topo.n_s0,
-                        topo.n_s1,
-                        topo.n_s2,
-                        _i32p(self._level_box_is_leaf[lev]),
-                        _i32p(self._level_box_slot[lev]),
-                        i0_l,
-                        _i32p(topo.x_nbr),
-                        _i32p(topo.y_nbr),
-                        _i32p(topo.z_nbr),
-                        q,
-                        p_ord,
-                        dspec.n_pw,
-                        leaf_vol,
-                        _dp(self._den2pc),
-                        _dp(self._pc2pot),
-                        _dp(c_f),
-                        _dp(s_f),
-                        _dp(c_i),
-                        _dp(s_i),
-                        _dp(lf[0]) if lf is not None else null_dp,
-                        _dp(lf[1]) if lf is not None else null_dp,
-                        _dp(lf[2]) if lf is not None else null_dp,
-                        _dp(lf[3]) if lf is not None else null_dp,
-                        _dp(sfr),
-                        _dp(sfi),
-                        _dp(shr),
-                        _dp(shi),
-                        _dp(self._diff_kft[lev]),
-                        _dp(f_2d),
-                        _dp(pc_lev),
-                        _dp(int_buf),
-                        _dp(out),
-                    )
+            if use_native:
+                self._run_pw_level_loopty(
+                    topo,
+                    self._level_box_is_leaf[lev],
+                    self._level_box_slot[lev],
+                    i0_l,
+                    leaf_vol,
+                    self._diff_pw_mats[lev],
+                    self._diff_leaf_pw[lev],
+                    self._diff_kft[lev],
+                    f_2d,
+                    pc_lev,
+                    int_buf,
+                    out,
                 )
-                if rc != 0:
-                    raise RuntimeError(
-                        f"pareto_dmk_pw_level_pass_f64 (lev {lev}) failed: rc={rc}"
-                    )
             else:
                 # Reconstruct full-index view for NumPy reference
                 pc_full = np.zeros_like(int_buf)
@@ -8070,6 +6144,9 @@ class FastNativeBoxDMK:
                     int_buf,
                     out,
                 )
+            if lev != 0:
+                del pc_lev
+            self._dmk_buf_pool.clear()
             npw_d = dspec.n_pw
             n_l_lev = int(np.sum(self._level_box_is_leaf[lev] == 1))
             n_i_lev = topo.n_s0 - n_l_lev
@@ -8089,27 +6166,10 @@ class FastNativeBoxDMK:
             if meta is None:
                 continue
             p_int_ids, ch_isl, ch_slot = meta
-            if clib is not None:
-                rc = int(
-                    clib.pareto_dmk_downward_level_f64(
-                        int(p_int_ids.size),
-                        _i32p(p_int_ids),
-                        _i32p(ch_isl),
-                        _i32p(ch_slot),
-                        q,
-                        p_ord,
-                        _dp(self._p2leaf_0),
-                        _dp(self._p2leaf_1),
-                        _dp(self._p2c_0),
-                        _dp(self._p2c_1),
-                        _dp(int_buf),
-                        _dp(out),
-                    )
+            if use_native:
+                self._run_dmk_downward_loopty(
+                    p_int_ids, ch_isl, ch_slot, int_buf, out
                 )
-                if rc != 0:
-                    raise RuntimeError(
-                        f"pareto_dmk_downward_level_f64 failed: rc={rc}"
-                    )
             else:
                 for ip in range(int(p_int_ids.size)):
                     p_in = int_buf[int(p_int_ids[ip])].reshape(p_ord, p_ord, p_ord)
@@ -8142,6 +6202,9 @@ class FastNativeBoxDMK:
             )
             counted_flops += n_ch_int * 6 * (p_ord**4)
         t_far = time.perf_counter() - t_far0
+        # Release internal proxy buffers before local SOG residual allocation
+        del int_buf, pc_lev0
+        self._dmk_buf_pool.clear()
 
         # 2. Local List-1 residual (same-level via FastSOGList1Engine)
         t_near0 = time.perf_counter()

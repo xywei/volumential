@@ -8,11 +8,24 @@ additional kernel groups lazily via :func:`register_aot_kernel_group`.
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+
+def _lazy_bundle_callable(
+    module_name: str, attr_name: str
+) -> Callable[[str], Any]:
+    """Resolve a higher-layer AOT builder dynamically to keep Layer 0 acyclic."""
+
+    def _call(target: str) -> Any:
+        mod = importlib.import_module(module_name)
+        return getattr(mod, attr_name)(target)
+
+    return _call
 
 
 @dataclass(frozen=True)
@@ -59,6 +72,47 @@ _REGISTRY: dict[str, NativeBundleSpec] = {
             "(1D permutation and multi-channel gather in FP32/FP64)."
         ),
         build_kernels=_build_core_kernels,
+    ),
+    "adaptive_fmm": NativeBundleSpec(
+        name="adaptive_fmm",
+        description=(
+            "Adaptive 2D/3D Laplace/Yukawa/Helmholtz FMM Loopty AOT kernels "
+            "and external algorithmic tree/FFT helpers."
+        ),
+        build_kernels=_lazy_bundle_callable(
+            "volumential.fmm._adaptive_fmm_kernels",
+            "build_adaptive_fmm_aot_kernels",
+        ),
+        build_external_modules=_lazy_bundle_callable(
+            "volumential.fmm._adaptive_fmm_kernels",
+            "build_adaptive_fmm_external_modules",
+        ),
+    ),
+    "classical_fmm": NativeBundleSpec(
+        name="classical_fmm",
+        description=(
+            "Classical 2D/3D Laplace/Helmholtz/Yukawa/Stokes/Maxwell/"
+            "Biharmonic FMM Loopty AOT kernels and special-function helpers."
+        ),
+        build_kernels=_lazy_bundle_callable(
+            "volumential.fmm._classical_kernels",
+            "build_classical_aot_kernels",
+        ),
+        build_external_modules=_lazy_bundle_callable(
+            "volumential.fmm._classical_kernels",
+            "build_classical_external_modules",
+        ),
+    ),
+    "pareto_volume": NativeBundleSpec(
+        name="pareto_volume",
+        description=(
+            "Pareto 3D volume SOG List-1, ExpM2L, and Box-DMK dense Loopty "
+            "AOT kernels in FP32/FP64."
+        ),
+        build_kernels=_lazy_bundle_callable(
+            "volumential.fmm._pareto_kernels",
+            "build_pareto_aot_kernels",
+        ),
     ),
 }
 

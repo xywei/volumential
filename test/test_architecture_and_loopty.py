@@ -84,9 +84,6 @@ _SANCTIONED_NATIVE_RUNTIME_FILES = frozenset(
 _ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
     {
         "volumential/dmk/flatiron_bdmk.py",
-        "volumential/fmm/adaptive_native_fmm.py",
-        "volumential/fmm/classical_kernels_native.py",
-        "volumential/fmm/fast_volume_pareto.py",
     }
 )
 
@@ -638,6 +635,95 @@ def test_wave_r2e_surface_bie_uts_and_bbq_kernels_discharged() -> None:
         if isinstance(obj, LooptyKernel)
     }
     assert bbq_discovered == bbq_checked
+
+
+def test_wave_r2c_adaptive_classical_pareto_kernels_discharged() -> None:
+    """Every Wave-R2c adaptive, classical, and pareto ``@kernel`` discharges."""
+    from volumential.fmm import (
+        _adaptive_fmm_kernels as afmm_knls,
+        _classical_kernels as cls_knls,
+        _pareto_kernels as par_knls,
+    )
+
+    def _check_sched(sched_c: Any, label: Any) -> None:
+        for fact in sched_c.facts():
+            assert fact.status is not Status.REFUTED, (label, fact)
+            if fact.kind != "assumption":
+                assert fact.status in (
+                    Status.DECIDED,
+                    Status.ASSUMED,
+                    Status.TESTED,
+                ), (label, fact)
+
+    # 1. All 33 adaptive native FMM Loopty kernels (100% C discharge + multi-target)
+    afmm_checked: set[str] = set()
+    afmm_mt = (
+        "direct_p2p_3d",
+        "list1_p2p_3d_laplace_chg_pg2",
+        "fmm3d_p2m_real",
+        "bessel2d_m2m_l2l_level",
+    )
+    for kind, base_kern in afmm_knls._ADAPTIVE_FMM_KERNELS.items():
+        s_c = afmm_knls.adaptive_fmm_schedule(kind, "<f8", target="c")
+        assert s_c.buildable == (True, ""), (kind, "c", s_c.buildable)
+        _check_sched(s_c, ("adaptive", kind))
+        if kind in afmm_mt:
+            s_cl = afmm_knls.adaptive_fmm_schedule(kind, "<f8", target="opencl")
+            s_w = afmm_knls.adaptive_fmm_schedule(kind, "<f8", target="wasm")
+            assert s_cl.buildable == (True, ""), (kind, "opencl", s_cl.buildable)
+            assert s_w.buildable == (True, ""), (kind, "wasm", s_w.buildable)
+        afmm_checked.add(base_kern.term.name)
+    afmm_discovered = {
+        obj.term.name
+        for obj in vars(afmm_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert afmm_discovered == afmm_checked
+
+    # 2. All 39 classical kernels (100% C discharge + multi-target)
+    cls_checked: set[str] = set()
+    cls_mt = (
+        "direct_2d_laplace",
+        "direct_3d_laplace_hess",
+        "direct_3d_stokes",
+        "direct_3d_maxwell",
+    )
+    for kind, base_kern in cls_knls._CLASSICAL_KERNELS.items():
+        s_c = cls_knls.classical_schedule(kind, "<f8", target="c")
+        assert s_c.buildable == (True, ""), (kind, "c", s_c.buildable)
+        _check_sched(s_c, ("classical", kind))
+        if kind in cls_mt:
+            s_cl = cls_knls.classical_schedule(kind, "<f8", target="opencl")
+            s_w = cls_knls.classical_schedule(kind, "<f8", target="wasm")
+            assert s_cl.buildable == (True, ""), (kind, "opencl", s_cl.buildable)
+            assert s_w.buildable == (True, ""), (kind, "wasm", s_w.buildable)
+        cls_checked.add(base_kern.term.name)
+    cls_discovered = {
+        obj.term.name
+        for obj in vars(cls_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert cls_discovered == cls_checked
+
+    # 3. All 45 Pareto volume FMM / BoxDMK kernels (100% C discharge + multi-target)
+    par_checked: set[str] = set()
+    par_mt = ("sog_1d_mats", "sog_accum_modes", "dmk_p2pw_axis", "sh_m2p")
+    for kind, base_kern in par_knls._PARETO_KERNELS.items():
+        s_c = par_knls.pareto_schedule(kind, "<f8", target="c")
+        assert s_c.buildable == (True, ""), (kind, "c", s_c.buildable)
+        _check_sched(s_c, ("pareto", kind))
+        if kind in par_mt:
+            s_cl = par_knls.pareto_schedule(kind, "<f8", target="opencl")
+            s_w = par_knls.pareto_schedule(kind, "<f8", target="wasm")
+            assert s_cl.buildable == (True, ""), (kind, "opencl", s_cl.buildable)
+            assert s_w.buildable == (True, ""), (kind, "wasm", s_w.buildable)
+        par_checked.add(base_kern.term.name)
+    par_discovered = {
+        obj.term.name
+        for obj in vars(par_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert par_discovered == par_checked
 
 
 def _assert_all_obligations_decided(
