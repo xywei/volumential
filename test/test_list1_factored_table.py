@@ -920,10 +920,15 @@ def test_list1_factored_loopty_kernels_discharged_and_multitarget() -> None:
 
     # Confirm zero Python ThreadPoolExecutor / _get_blas_thread_pool glue remains
     fmm_dir = Path(l1k.__file__).resolve().parent
-    for fname in ("list1_factored_table.py", "fast_native_fmm.py"):
-        src = (fmm_dir / fname).read_text(encoding="utf-8")
-        assert "ThreadPoolExecutor" not in src, fname
-        assert "_get_blas_thread_pool" not in src, fname
+    targets = [
+        *sorted((fmm_dir / "list1_factored_table").glob("*.py")),
+        *sorted((fmm_dir / "fast_native_fmm").glob("*.py")),
+    ]
+    assert len(targets) >= 2
+    for path in targets:
+        src = path.read_text(encoding="utf-8")
+        assert "ThreadPoolExecutor" not in src, path.relative_to(fmm_dir)
+        assert "_get_blas_thread_pool" not in src, path.relative_to(fmm_dir)
 
 
 def test_loopty_matmul_and_separable_3d_edge_cases_and_bind() -> None:
