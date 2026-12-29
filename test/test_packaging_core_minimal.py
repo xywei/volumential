@@ -86,6 +86,25 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential.fmm.unified_boxcode.proxy_list1",
     "volumential.fmm.unified_boxcode.solver",
     "volumential.fmm.unified_boxcode.local_ball_layer",
+    "volumential.fmm._exp_m2l_native_c",
+    "volumential.fmm.pde_conforming",
+    "volumential.fmm.pde_conforming.config",
+    "volumential.fmm.pde_conforming.kernels",
+    "volumential.fmm.pde_conforming._native_c",
+    "volumential.fmm.taylor_m2l",
+    "volumential.fmm.taylor_m2l.basis",
+    "volumential.fmm.taylor_m2l.legendre_basis",
+    "volumential.fmm.taylor_m2l.operators",
+    "volumential.fmm.taylor_m2l.recurrence_basis",
+    "volumential.fmm.taylor_m2l.rsr_m2m",
+    "volumential.fmm.taylor_m2l.kernels",
+    "volumential.fmm.taylor_m2l._native_c",
+    "volumential.fmm.taylor_m2l._batch_native_c",
+    "volumential.fmm.list1_fold",
+    "volumential.fmm._list1_fold_kernels",
+    "volumential.fmm._list1_fold_exec",
+    "volumential.fmm.list1_sog_table",
+    "volumential.fmm._list1_sog_kernels",
 )
 
 
@@ -252,6 +271,36 @@ checks = (
         lambda: importlib.import_module(
             "volumential.dmk.ops"
         ).dmk_permute_channels(None, None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "_exp_m2l_native_c.run_exp_rsr_cyclic_m2m_opencl",
+        lambda: importlib.import_module(
+            "volumential.fmm._exp_m2l_native_c"
+        ).run_exp_rsr_cyclic_m2m_opencl(None, None, None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "list1_fold.List1FoldPlan.apply_opencl",
+        lambda: importlib.import_module(
+            "volumential.fmm.list1_fold"
+        ).List1FoldPlan(
+            [], [0], [0], n_sbox=1, n_tbox=1, dtype="float64"
+        ).apply_opencl(None, None, None),
+        "volumential[gpu]",
+    ),
+    (
+        "pde_conforming.kernels.build_pde_list1_stream_plan",
+        lambda: importlib.import_module(
+            "volumential.fmm.pde_conforming.kernels"
+        ).build_pde_list1_stream_plan(None, [0], [], [], []),
+        "volumential[gpu]",
+    ),
+    (
+        "taylor_m2l.kernels.launch_1d",
+        lambda: importlib.import_module(
+            "volumential.fmm.taylor_m2l.kernels"
+        ).launch_1d(None, None, "auto", (), {{}}),
         "volumential[gpu]",
     ),
 )
@@ -590,3 +639,131 @@ print(
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "DMK_UB_CPU_OK" in proc.stdout
+
+
+def test_core_only_subprocess_native_c_fmm_and_sog_fold_cpu_smoke() -> None:
+    """Native-C FMM, List1SOGTable, and List1Fold run CPU Loopty-C sans GPU."""
+    script = f"""
+import sys
+
+for mod_name in {_BLOCKED_OPTIONAL_MODULES!r}:
+    sys.modules[mod_name] = None
+
+import numpy as np
+
+from volumential.fmm._exp_m2l_native_c import (
+    all_exp_native_c_schedules,
+    run_exp_rsr_cyclic_l2l_opencl,
+)
+from volumential.fmm.list1_fold import (
+    FoldPattern,
+    List1FoldPlan,
+    parity_sign,
+)
+from volumential.fmm.list1_sog_table import (
+    List1SOGConfig,
+    build_list1_sog_table,
+)
+from volumential.fmm.pde_conforming._native_c import (
+    run_extract_modes_native_c,
+)
+from volumential.fmm.taylor_m2l import (
+    build_monomial_exp_operators,
+    build_taylor_basis,
+    build_taylor_octant_m2m,
+)
+from volumential.fmm.taylor_m2l._batch_native_c import (
+    taylor_batch_p2m_tiled_cpu_kernel,
+)
+from volumential.fmm.taylor_m2l._native_c import (
+    all_taylor_native_c_schedules,
+)
+
+# 1. List1SOGTable 3D Laplace CPU Loopty-C vs NumPy reference
+rng = np.random.default_rng(2026)
+sog_cfg = List1SOGConfig(
+    quad_order=3, kernel="laplace", param=0.0, box_extent=1.0, tol=1e-6
+)
+sog_tbl = build_list1_sog_table(sog_cfg)
+f_grid = rng.standard_normal((2, 2, 2, 27))
+u_sog_c = sog_tbl.apply_grid(f_grid, backend="c")
+u_sog_np = sog_tbl.apply_grid(f_grid, backend="numpy")
+sog_err = float(np.max(np.abs(u_sog_c - u_sog_np)))
+assert np.all(np.isfinite(u_sog_c)), "List1SOGTable C backend produced non-finite"
+assert sog_err < 1e-12, f"List1SOGTable C vs NumPy diff too large: {{sog_err:.3e}}"
+
+# 2. List1FoldPlan CPU Loopty-C vs exact direct reflection formula
+n_s, n_t = 12, 10
+src_par = np.arange(n_s, dtype=np.int64) & 7
+tgt_par = np.arange(n_t, dtype=np.int64) & 7
+mat = rng.standard_normal((n_s, n_t))
+tbox = np.array([0, 0, 1, 1], dtype=np.int64)
+sbox = np.array([0, 1, 0, 1], dtype=np.int64)
+code = np.array([0, 3, 5, 6], dtype=np.int64)
+scale = np.array([1.0, -0.5, 0.75, 1.25], dtype=np.float64)
+plan = List1FoldPlan(
+    [FoldPattern(matrix=mat, tbox=tbox, sbox=sbox, code=code, scale=scale)],
+    src_par,
+    tgt_par,
+    n_sbox=2,
+    n_tbox=2,
+    dtype=np.float64,
+)
+x_fold = rng.standard_normal((2, n_s))
+y_fold = plan.apply(x_fold)
+y_ref = np.zeros((2, n_t), dtype=np.float64)
+for tb, sb, cd, sc in zip(tbox, sbox, code, scale, strict=True):
+    ds = parity_sign(cd, src_par)
+    dt = parity_sign(cd, tgt_par)
+    y_ref[tb] += sc * ((x_fold[sb] * ds) @ mat) * dt
+fold_err = float(np.max(np.abs(y_fold - y_ref)))
+assert fold_err < 1e-12, f"List1FoldPlan C vs ref diff too large: {{fold_err:.3e}}"
+
+# 3. PDE-conforming Native-C mode extraction kernel
+x_modes = rng.standard_normal((4, 16))
+mode_idx = np.array([0, 3, 5, 9, 12, 15], dtype=np.int32)
+box_scale = np.array([1.0, 2.0, -0.5, 0.25], dtype=np.float64)
+out_modes = np.empty((4, mode_idx.size), dtype=np.float64)
+run_extract_modes_native_c(x_modes, mode_idx, out_modes, box_scale=box_scale)
+modes_ref = x_modes[:, mode_idx] * box_scale[:, None]
+modes_err = float(np.max(np.abs(out_modes - modes_ref)))
+assert modes_err < 1e-13, (
+    f"PDE-conforming extract_modes diff too large: {{modes_err:.3e}}"
+)
+
+# 4. TaylorM2L + ExpM2L Native-C pure-CPU setup & kernel surfaces
+basis = build_taylor_basis(3, dim=3)
+m2m_op = build_taylor_octant_m2m(3, dim=3)
+mexp_op = build_monomial_exp_operators(3, kind="laplace", tol=1e-4, dim=3)
+assert basis.n_modes > 0 and m2m_op.shape == (basis.n_modes, basis.n_modes)
+assert mexp_op.n_ch > 0 and mexp_op.basis.n_modes == basis.n_modes
+assert callable(all_taylor_native_c_schedules)
+assert callable(all_exp_native_c_schedules)
+assert taylor_batch_p2m_tiled_cpu_kernel is not None
+
+# Verify OpenCL helper raises actionable ImportError with pyopencl blocked
+try:
+    run_exp_rsr_cyclic_l2l_opencl(None, None, None, None)
+except ImportError as exc:
+    assert "volumential[gpu]" in str(exc), f"Missing extra hint: {{exc}}"
+else:
+    raise AssertionError("run_exp_rsr_cyclic_l2l_opencl unexpectedly succeeded")
+
+assert sys.modules.get("pyopencl") is None
+print(
+    f"NATIVE_C_FMM_OK sog_err={{sog_err:.2e}} "
+    f"fold_err={{fold_err:.2e}} modes_err={{modes_err:.2e}}"
+)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Core-only native-C FMM / SOG / fold smoke failed "
+        f"(rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "NATIVE_C_FMM_OK" in proc.stdout
