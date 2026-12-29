@@ -286,16 +286,16 @@ statically in bounds (`Fin[n_boxes]`). Intermediate axes apply
 scalar or matrix/dyadic Fourier symbol multiplication in
 `pw_axis_shift_symbol_kernel`:
 
-```{literalinclude} ../../../volumential/dmk/ops.py
+```{literalinclude} ../../../volumential/dmk/ops/_kernels_pw.py
 :language: python
 :pyobject: pw_axis_shift_kernel
-:caption: volumential/dmk/ops.py — pw_axis_shift_kernel
+:caption: volumential/dmk/ops/_kernels_pw.py — pw_axis_shift_kernel
 ```
 
-```{literalinclude} ../../../volumential/dmk/ops.py
+```{literalinclude} ../../../volumential/dmk/ops/_kernels_pw.py
 :language: python
 :pyobject: pw_axis_shift_symbol_kernel
-:caption: volumential/dmk/ops.py — pw_axis_shift_symbol_kernel
+:caption: volumential/dmk/ops/_kernels_pw.py — pw_axis_shift_symbol_kernel
 ```
 
 ### Count-free Ragged CSR colleague plane-wave translation
@@ -307,10 +307,10 @@ scalar (`1x1`) and dyadic (`n_out x n_in` Stokes/Maxwell) symbols in 2D
 (`pw_colleague_translate_2d_kernel`, shown below) and 3D
 (`pw_colleague_translate_3d_kernel`):
 
-```{literalinclude} ../../../volumential/dmk/ops.py
+```{literalinclude} ../../../volumential/dmk/ops/_kernels_pw.py
 :language: python
 :pyobject: pw_colleague_translate_2d_kernel
-:caption: volumential/dmk/ops.py — pw_colleague_translate_2d_kernel
+:caption: volumential/dmk/ops/_kernels_pw.py — pw_colleague_translate_2d_kernel
 ```
 
 ### Table-free Box-DMK Sum-of-Gaussians (SOG) separable sweep
@@ -329,16 +329,16 @@ across $m$ along the first axis, `box_dmk_sog_sweep_mid_kernel` sweeps
 intermediate axes (in 3D), and `box_dmk_sog_reduce_kernel` fuses the final-axis
 3-neighbor sweep with the weighted reduction over $m$:
 
-```{literalinclude} ../../../volumential/dmk/ops.py
+```{literalinclude} ../../../volumential/dmk/ops/_kernels_sog.py
 :language: python
 :pyobject: box_dmk_sog_sweep_first_kernel
-:caption: volumential/dmk/ops.py — box_dmk_sog_sweep_first_kernel
+:caption: volumential/dmk/ops/_kernels_sog.py — box_dmk_sog_sweep_first_kernel
 ```
 
-```{literalinclude} ../../../volumential/dmk/ops.py
+```{literalinclude} ../../../volumential/dmk/ops/_kernels_sog.py
 :language: python
 :pyobject: box_dmk_sog_reduce_kernel
-:caption: volumential/dmk/ops.py — box_dmk_sog_reduce_kernel
+:caption: volumential/dmk/ops/_kernels_sog.py — box_dmk_sog_reduce_kernel
 ```
 
 On 2:1-graded adaptive trees, {func}`~volumential.dmk.ops.box_dmk_csr_sog` runs
@@ -357,10 +357,10 @@ $\gamma_0 f$ with $\gamma_1 \Delta f$; subsequent orders iterate
 `box_dmk_laplacian_2d_step_kernel` / `box_dmk_laplacian_3d_step_kernel`
 (with `box_dmk_scaled_add_kernel` handling $N = 0$):
 
-```{literalinclude} ../../../volumential/dmk/ops.py
+```{literalinclude} ../../../volumential/dmk/ops/_kernels_sog.py
 :language: python
 :pyobject: box_dmk_laplacian_2d_self_kernel
-:caption: volumential/dmk/ops.py — box_dmk_laplacian_2d_self_kernel
+:caption: volumential/dmk/ops/_kernels_sog.py — box_dmk_laplacian_2d_self_kernel
 ```
 
 ## DMK backend comparison and Flatiron integration
