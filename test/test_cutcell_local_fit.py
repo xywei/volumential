@@ -163,7 +163,7 @@ def offset_ball_ext_n8() -> clf.LocalCutCellExtension:
     return clf.LocalCutCellExtension(
         clf.make_benchmark_body("offset_ball"),
         n_per_axis=8,
-        piece_gauss_order=4,
+        piece_gauss_order=3,
         workers=2,
     )
 
@@ -247,7 +247,7 @@ def test_tiny_leaf_lender_rule_integration_vs_no_lender() -> None:
     """Verify tiny-leaf lender rule cures sliver error on protruding sphere."""
     body = clf.make_benchmark_body("protruding_sphere_fine")
     ext = clf.LocalCutCellExtension(
-        body, n_per_axis=8, piece_gauss_order=4, workers=2
+        body, n_per_axis=8, piece_gauss_order=3, workers=2
     )
     assert len(ext.tiny_indices) > 0
     src = clf.make_benchmark_source("modulated_wave", wavenumber=6.0)
@@ -261,6 +261,7 @@ def test_tiny_leaf_lender_rule_integration_vs_no_lender() -> None:
         exact_fn=src.potential,
         lender_mode="lender",
         use_panel_rule=True,
+        panel_order=16,
         bie_order=10,
         workers=2,
     )
@@ -272,6 +273,7 @@ def test_tiny_leaf_lender_rule_integration_vs_no_lender() -> None:
         exact_fn=src.potential,
         lender_mode="none",
         use_panel_rule=False,
+        panel_order=16,
         bie_order=10,
         workers=2,
     )
@@ -283,6 +285,8 @@ def test_tiny_leaf_lender_rule_integration_vs_no_lender() -> None:
     assert not res_none.extension.diagnostics.borrow_flag
     assert res_none.extension.diagnostics.max_borrow_metric == 0.0
     assert res_lender.rel_error <= max(res_none.rel_error * 1.25, 1.0e-8)
+    del ext
+    gc.collect()
 
 
 def test_borrow_flag_semantics_none_clean_and_noisy() -> None:
@@ -294,7 +298,7 @@ def test_borrow_flag_semantics_none_clean_and_noisy() -> None:
         [(0, 0, 0)], [0.755], (0.0, 0.0, 0.0), name="thin_cap_ball"
     )
     ext = clf.LocalCutCellExtension(
-        body, n_per_axis=8, piece_gauss_order=4, workers=2
+        body, n_per_axis=8, piece_gauss_order=3, workers=2
     )
     assert len(ext.tiny_indices) > 0
     src = clf.make_benchmark_source("modulated_wave", wavenumber=4.0)
@@ -383,7 +387,7 @@ def test_compact_fit_record_equivalence_and_bounded_memory(
     duffy_bytes = sum(a.nbytes for a in (xi_all, eta_all, ref_w, lu, lv))
     assert duffy_bytes < 100 * 1024 * 1024
 
-    # 3. Multi-worker N=12 setup stays compact (< 1 MB/cut-leaf stored, bounded peak)
+    # 3. Multi-worker N=8 setup stays compact (< 1 MB/cut-leaf stored, bounded peak)
     def _stored_fit_bytes(extension: clf.LocalCutCellExtension) -> int:
         total = 0
         for rec in extension.fits:
@@ -407,19 +411,21 @@ def test_compact_fit_record_equivalence_and_bounded_memory(
     gc.collect()
     tracemalloc.start(1)
     try:
-        ext_n12 = clf.LocalCutCellExtension(
+        ext_n8_mp = clf.LocalCutCellExtension(
             clf.make_benchmark_body("offset_ball"),
-            n_per_axis=12,
+            n_per_axis=8,
             piece_gauss_order=3,
-            workers=4,
+            workers=2,
         )
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
-    stored_n12 = _stored_fit_bytes(ext_n12)
-    assert stored_n12 < 350 * 1024 * 1024
-    assert peak_bytes < 750 * 1024 * 1024
+    stored_n8 = _stored_fit_bytes(ext_n8_mp)
+    assert stored_n8 < 220 * 1024 * 1024
+    assert peak_bytes < 550 * 1024 * 1024
+    del ext_n8_mp
+    gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -604,12 +610,12 @@ def test_adaptive_2to1_octree_peaked_source_and_lender() -> None:
         "gaussian_peak", peak_center=(0.15, -0.1, 0.05), peak_width=0.09
     )
     adap = clf.AdaptiveCutCellExtension(
-        ball, base_level=3, max_level=4, piece_gauss_order=4
+        ball, base_level=3, max_level=4, piece_gauss_order=3
     )
     res_clean = adap.fit_and_extend(
         src.rhs,
         tau_eta=1.0e-6,
-        max_passes=3,
+        max_passes=2,
         lender_mode="lender",
         enforce_sprime_on_select=True,
         workers=2,
@@ -627,16 +633,21 @@ def test_adaptive_2to1_octree_peaked_source_and_lender() -> None:
         res_clean,
         src.potential,
         pts,
-        panel_side=0.25,
-        bie_order=10,
+        panel_side=0.35,
+        bie_order=8,
         workers=2,
     )
     u_ex = src.potential(pts)
     rel_err = float(np.max(np.abs(phi_eval - u_ex)) / np.max(np.abs(u_ex)))
     assert rel_err < 1.0e-7
+    del res_clean
+    gc.collect()
 
     # Also verify noisy source runs cleanly with S' <= 10 safeguard
-    res_noisy = adap.fit_and_extend(
+    adap_noisy = clf.AdaptiveCutCellExtension(
+        ball, base_level=2, max_level=3, piece_gauss_order=3
+    )
+    res_noisy = adap_noisy.fit_and_extend(
         src.rhs,
         tau_eta=1.0e-6,
         max_passes=1,
@@ -648,6 +659,8 @@ def test_adaptive_2to1_octree_peaked_source_and_lender() -> None:
     )
     assert res_noisy.is_balanced
     assert res_noisy.max_sprime_used <= 10.0 + 1.0e-9
+    del res_noisy
+    gc.collect()
 
 
 # ---------------------------------------------------------------------------

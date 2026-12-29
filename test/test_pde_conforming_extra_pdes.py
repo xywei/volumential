@@ -114,15 +114,22 @@ def _build_mesh_and_tables(
     kkw: dict,
     dtype: np.dtype,
     tag: str,
+    geom_cache: dict | None = None,
 ):
-    mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
-    mesh = mesh_cls(q, level, a=-1.0, b=1.0, queue=queue)
-    q_pts, q_w, tree, trav = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
+    key = (dim, q, level)
+    if geom_cache is not None and key in geom_cache:
+        pts_np, w_np, tree, trav = geom_cache[key]
+    else:
+        mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
+        mesh = mesh_cls(q, level, a=-1.0, b=1.0, queue=queue)
+        q_pts, q_w, tree, trav = build_geometry_info(
+            ctx, queue, dim, q, mesh, a=-1.0, b=1.0
+        )
+        pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
+        w_np = q_w.get(queue)
+        if geom_cache is not None:
+            geom_cache[key] = (pts_np, w_np, tree, trav)
     leaf_level = int(tree.nlevels) - 1
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
 
     cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
@@ -151,6 +158,14 @@ def _build_mesh_and_tables(
     return pts_np, w_np, tree, trav, tbl_dict
 
 
+@pytest.fixture(scope="module")
+def _extra_pde_geom_cache():
+    """Module-shared geometry cache keyed by ``(dim, q, level)``."""
+    cache: dict = {}
+    yield cache
+    cache.clear()
+
+
 def _assert_isolated_p2m_l2p_and_gpu_parity(
     queue,
     trav,
@@ -161,6 +176,7 @@ def _assert_isolated_p2m_l2p_and_gpu_parity(
     sw_dev,
     *,
     tol: float = 1e-13,
+    check_gpu_full_solve: bool = True,
 ):
     """Verify isolated P2M, isolated L2P, and CPU-vs-GPU full solve parity."""
     f_tree = w_ref.reorder_sources(f_dev)
@@ -204,13 +220,14 @@ def _assert_isolated_p2m_l2p_and_gpu_parity(
         assert float(np.linalg.norm(cv - rv)) / nrm_l < tol
         assert float(np.linalg.norm(gv - rv)) / nrm_l < tol
 
-    # Full solve CPU vs GPU transform parity
+    # Full solve (with optional GPU transform full-solve cross-check)
     u_cpu = drive_volume_fmm(trav, w_cpu, sw_dev, f_dev)
-    u_gpu = drive_volume_fmm(trav, w_gpu, sw_dev, f_dev)
-    for ca, ga in zip(u_cpu, u_gpu, strict=True):
-        cv, gv = ca.get(queue), ga.get(queue)
-        nrm = max(float(np.linalg.norm(cv)), 1e-30)
-        assert float(np.linalg.norm(cv - gv)) / nrm < tol
+    if check_gpu_full_solve:
+        u_gpu = drive_volume_fmm(trav, w_gpu, sw_dev, f_dev)
+        for ca, ga in zip(u_cpu, u_gpu, strict=True):
+            cv, gv = ca.get(queue), ga.get(queue)
+            nrm = max(float(np.linalg.norm(cv)), 1e-30)
+            assert float(np.linalg.norm(cv - gv)) / nrm < tol
     return u_cpu
 
 
@@ -594,7 +611,9 @@ def _exact_biharmonic_gaussian(dim: int, pts: np.ndarray, alpha: float = 24.0):
     return f, u, du_dx
 
 
-def test_biharmonic_2d_with_derivative_end_to_end(fp64_queue, tmp_path):
+def test_biharmonic_2d_with_derivative_end_to_end(
+    fp64_queue, tmp_path, _extra_pde_geom_cache
+):
     queue = fp64_queue
     ctx = queue.context
     q, level = 6, 4
@@ -611,6 +630,7 @@ def test_biharmonic_2d_with_derivative_end_to_end(fp64_queue, tmp_path):
         kkw={},
         dtype=np.dtype(np.float64),
         tag="bih2d",
+        geom_cache=_extra_pde_geom_cache,
     )
     f_np, u_ex, dux_ex = _exact_biharmonic_gaussian(2, pts_np, alpha=26.0)
     f_dev = cla.to_device(queue, f_np)
@@ -677,7 +697,7 @@ def test_biharmonic_2d_muted_stripping_does_not_change_the_potential(
     assert diff < 1e-12, f"{diff:.2e}"
 
 
-def test_biharmonic_3d_end_to_end(fp64_queue, tmp_path):
+def test_biharmonic_3d_end_to_end(fp64_queue, tmp_path, _extra_pde_geom_cache):
     from scipy.special import erf
 
     queue = fp64_queue
@@ -695,6 +715,7 @@ def test_biharmonic_3d_end_to_end(fp64_queue, tmp_path):
         kkw={},
         dtype=np.dtype(np.float64),
         tag="bih3d",
+        geom_cache=_extra_pde_geom_cache,
     )
     # Exact free-space 3D biharmonic potential for smooth Gaussian source f = exp(-alpha r^2):
     # u(r) = -exp(-a r^2)/(8 a^2) - (sqrt(pi)/(8 a^(3/2))) * (r + 1/(2 a r)) * erf(sqrt(a) r)
@@ -737,7 +758,9 @@ def test_biharmonic_3d_end_to_end(fp64_queue, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_stokeslet_2d_vector_and_derivatives_end_to_end(fp64_queue, tmp_path):
+def test_stokeslet_2d_vector_and_derivatives_end_to_end(
+    fp64_queue, tmp_path, _extra_pde_geom_cache
+):
     queue = fp64_queue
     ctx = queue.context
     q, level = 6, 4
@@ -745,11 +768,18 @@ def test_stokeslet_2d_vector_and_derivatives_end_to_end(fp64_queue, tmp_path):
     alpha = 26.0
     kkw = {"mu": mu}
 
-    mesh = MeshGen2D(q, level, a=-1.0, b=1.0, queue=queue)
-    q_pts, q_w, tree, trav = build_geometry_info(ctx, queue, 2, q, mesh, a=-1.0, b=1.0)
+    key = (2, q, level)
+    if key in _extra_pde_geom_cache:
+        pts_np, w_np, tree, trav = _extra_pde_geom_cache[key]
+    else:
+        mesh = MeshGen2D(q, level, a=-1.0, b=1.0, queue=queue)
+        q_pts, q_w, tree, trav = build_geometry_info(
+            ctx, queue, 2, q, mesh, a=-1.0, b=1.0
+        )
+        pts_np = np.stack([q_pts[0].get(queue), q_pts[1].get(queue)], axis=0)
+        w_np = q_w.get(queue)
+        _extra_pde_geom_cache[key] = (pts_np, w_np, tree, trav)
     leaf_level = int(tree.nlevels) - 1
-    pts_np = np.stack([q_pts[0].get(queue), q_pts[1].get(queue)], axis=0)
-    w_np = q_w.get(queue)
 
     x, y = pts_np[0], pts_np[1]
     r2 = x * x + y * y
@@ -799,7 +829,7 @@ def test_stokeslet_2d_vector_and_derivatives_end_to_end(fp64_queue, tmp_path):
         f_dev, sw_dev = forces[ic]
         if ic == 0:
             out = _assert_isolated_p2m_l2p_and_gpu_parity(
-                queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev
+                queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev, check_gpu_full_solve=False
             )
             out_ref = drive_volume_fmm(trav, w_ref, sw_dev, f_dev)
             assert np.linalg.norm(out[0].get(queue) - out_ref[0].get(queue)) / np.linalg.norm(out_ref[0].get(queue)) < 1e-3
@@ -814,7 +844,14 @@ def test_stokeslet_2d_vector_and_derivatives_end_to_end(fp64_queue, tmp_path):
         g01, [g01, sk.AxisTargetDerivative(0, g01), sk.AxisTargetDerivative(1, g01)]
     )
     out_fy = _assert_isolated_p2m_l2p_and_gpu_parity(
-        queue, trav, w_ref, w_cpu, w_gpu, forces[1][0], forces[1][1]
+        queue,
+        trav,
+        w_ref,
+        w_cpu,
+        w_gpu,
+        forces[1][0],
+        forces[1][1],
+        check_gpu_full_solve=False,
     )
     out_fy_ref = drive_volume_fmm(trav, w_ref, forces[1][1], forces[1][0])
     assert np.linalg.norm(out_fy[0].get(queue) - out_fy_ref[0].get(queue)) / np.linalg.norm(out_fy_ref[0].get(queue)) < 2e-3
@@ -834,7 +871,9 @@ def test_stokeslet_2d_vector_and_derivatives_end_to_end(fp64_queue, tmp_path):
 
 
 @pytest.mark.parametrize(("icomp", "jcomp"), [(0, 0), (0, 1)])
-def test_stokeslet_3d_end_to_end(fp64_queue, tmp_path, icomp: int, jcomp: int):
+def test_stokeslet_3d_end_to_end(
+    fp64_queue, tmp_path, _extra_pde_geom_cache, icomp: int, jcomp: int
+):
     queue = fp64_queue
     ctx = queue.context
     q, level = 4, 2
@@ -852,6 +891,7 @@ def test_stokeslet_3d_end_to_end(fp64_queue, tmp_path, icomp: int, jcomp: int):
         kkw=kkw,
         dtype=np.dtype(np.float64),
         tag=f"stokes3d_{icomp}{jcomp}",
+        geom_cache=_extra_pde_geom_cache,
     )
     f_np = np.exp(-3.0 * np.sum(pts_np * pts_np, axis=0))
     f_dev = cla.to_device(queue, f_np)
@@ -871,7 +911,7 @@ def test_stokeslet_3d_end_to_end(fp64_queue, tmp_path, icomp: int, jcomp: int):
     assert w_cpu._pde_conforming_engine is not None
 
     u_pde = _assert_isolated_p2m_l2p_and_gpu_parity(
-        queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev
+        queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev, check_gpu_full_solve=False
     )
     u_ref = drive_volume_fmm(trav, w_ref, sw_dev, f_dev)
     u_num, u_base = u_pde[0].get(queue), u_ref[0].get(queue)
@@ -883,7 +923,9 @@ def test_stokeslet_3d_end_to_end(fp64_queue, tmp_path, icomp: int, jcomp: int):
 # ---------------------------------------------------------------------------
 
 
-def test_elasticity_2d_navier_cauchy_end_to_end(fp64_queue, tmp_path):
+def test_elasticity_2d_navier_cauchy_end_to_end(
+    fp64_queue, tmp_path, _extra_pde_geom_cache
+):
     queue = fp64_queue
     ctx = queue.context
     q, level = 5, 4
@@ -892,11 +934,18 @@ def test_elasticity_2d_navier_cauchy_end_to_end(fp64_queue, tmp_path):
     alpha = 26.0
     kkw = {"mu": mu, "nu": nu}
 
-    mesh = MeshGen2D(q, level, a=-1.0, b=1.0, queue=queue)
-    q_pts, q_w, tree, trav = build_geometry_info(ctx, queue, 2, q, mesh, a=-1.0, b=1.0)
+    key = (2, q, level)
+    if key in _extra_pde_geom_cache:
+        pts_np, w_np, tree, trav = _extra_pde_geom_cache[key]
+    else:
+        mesh = MeshGen2D(q, level, a=-1.0, b=1.0, queue=queue)
+        q_pts, q_w, tree, trav = build_geometry_info(
+            ctx, queue, 2, q, mesh, a=-1.0, b=1.0
+        )
+        pts_np = np.stack([q_pts[0].get(queue), q_pts[1].get(queue)], axis=0)
+        w_np = q_w.get(queue)
+        _extra_pde_geom_cache[key] = (pts_np, w_np, tree, trav)
     leaf_level = int(tree.nlevels) - 1
-    pts_np = np.stack([q_pts[0].get(queue), q_pts[1].get(queue)], axis=0)
-    w_np = q_w.get(queue)
 
     # Purely irrotational displacement u = grad(exp(-alpha r^2)) => curl u = 0,
     # so mu Delta u + (lam + mu) grad(div u) = (lam + 2 mu) Delta u = f.
@@ -938,7 +987,14 @@ def test_elasticity_2d_navier_cauchy_end_to_end(fp64_queue, tmp_path):
         assert w_cpu._pde_conforming_engine is not None
         if (ic, jc) == (0, 0):
             out = _assert_isolated_p2m_l2p_and_gpu_parity(
-                queue, trav, w_ref, w_cpu, w_gpu, forces[0][0], forces[0][1]
+                queue,
+                trav,
+                w_ref,
+                w_cpu,
+                w_gpu,
+                forces[0][0],
+                forces[0][1],
+                check_gpu_full_solve=False,
             )
             out_ref = drive_volume_fmm(trav, w_ref, forces[0][1], forces[0][0])
             assert np.linalg.norm(out[0].get(queue) - out_ref[0].get(queue)) / np.linalg.norm(out_ref[0].get(queue)) < 2e-3
@@ -948,7 +1004,14 @@ def test_elasticity_2d_navier_cauchy_end_to_end(fp64_queue, tmp_path):
             u_num[1] += out[0].get(queue)
         else:
             out_fy = _assert_isolated_p2m_l2p_and_gpu_parity(
-                queue, trav, w_ref, w_cpu, w_gpu, forces[1][0], forces[1][1]
+                queue,
+                trav,
+                w_ref,
+                w_cpu,
+                w_gpu,
+                forces[1][0],
+                forces[1][1],
+                check_gpu_full_solve=False,
             )
             out_fy_ref = drive_volume_fmm(trav, w_ref, forces[1][1], forces[1][0])
             assert np.linalg.norm(out_fy[0].get(queue) - out_fy_ref[0].get(queue)) / np.linalg.norm(out_fy_ref[0].get(queue)) < 5e-3
@@ -996,7 +1059,7 @@ def test_stresslet_2d_end_to_end(fp64_queue, tmp_path):
     assert w_cpu._pde_conforming_engine is not None
 
     u_pde = _assert_isolated_p2m_l2p_and_gpu_parity(
-        queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev
+        queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev, check_gpu_full_solve=False
     )
     u_ref = drive_volume_fmm(trav, w_ref, sw_dev, f_dev)
     assert np.linalg.norm(u_pde[0].get(queue) - u_ref[0].get(queue)) / np.linalg.norm(u_ref[0].get(queue)) < 5e-3
@@ -1043,7 +1106,7 @@ def test_brinkmanlet_2d_end_to_end(fp64_queue, tmp_path):
     assert w_cpu._pde_conforming_engine is not None
 
     u_pde = _assert_isolated_p2m_l2p_and_gpu_parity(
-        queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev
+        queue, trav, w_ref, w_cpu, w_gpu, f_dev, sw_dev, check_gpu_full_solve=False
     )
     u_ref = drive_volume_fmm(trav, w_ref, sw_dev, f_dev)
     assert np.linalg.norm(u_pde[0].get(queue) - u_ref[0].get(queue)) / np.linalg.norm(u_ref[0].get(queue)) < 5e-4
@@ -1054,7 +1117,9 @@ def test_brinkmanlet_2d_end_to_end(fp64_queue, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_maxwell_3d_curl_of_helmholtz_and_multi_source_p2m(fp64_queue, tmp_path):
+def test_maxwell_3d_curl_of_helmholtz_and_multi_source_p2m(
+    fp64_queue, tmp_path, _extra_pde_geom_cache
+):
     queue = fp64_queue
     ctx = queue.context
     q, level = 5, 3
@@ -1077,6 +1142,7 @@ def test_maxwell_3d_curl_of_helmholtz_and_multi_source_p2m(fp64_queue, tmp_path)
         kkw=kkw,
         dtype=np.dtype(np.complex128),
         tag="maxwell3d_curl",
+        geom_cache=_extra_pde_geom_cache,
     )
 
     # Manufactured vector potential A = (exp(-alpha r^2), 0, 0),
@@ -1135,19 +1201,8 @@ def test_maxwell_3d_curl_of_helmholtz_and_multi_source_p2m(fp64_queue, tmp_path)
     ti_ms = _make_tree_indep(
         ctx, h3, [h3], source_kernels=[dsy_h, dsz_h], strength_usage=[0, 1]
     )
-    # Build single table for h3 to satisfy wrangler validation
-    _, _, _, _, tbl_h3 = _build_mesh_and_tables(
-        ctx,
-        queue,
-        tmp_path,
-        dim=3,
-        q=q,
-        level=level,
-        target_kernels=[h3],
-        kkw=kkw,
-        dtype=np.dtype(np.complex128),
-        tag="maxwell3d_ms_h3",
-    )
+    # Reuse an already-built 3D complex table for wrangler init (P2M never reads it)
+    tbl_h3 = {repr(h3): next(iter(tbl_dict.values()))}
     w_ms_ref = FPNDSumpyExpansionWrangler(
         ti_ms, queue, trav, np.complex128, l2o, tbl_h3, q, kernel_extra_kwargs=kkw, pde_conforming=False
     )

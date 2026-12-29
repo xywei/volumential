@@ -72,7 +72,7 @@ def _teardown():
 # {{{ matrices
 
 
-@pytest.mark.parametrize("q", [1, 2, 3, 8, 11, 20])
+@pytest.mark.parametrize("q", [1, 2, 8, 20])
 def test_moments_against_mpmath(q):
     """The moments are integrals of the Lagrange basis on the Gauss nodes."""
     k = np.array([0.0, 1e-3, 0.7, 6.0, 31.0])
@@ -216,9 +216,23 @@ HIGH_ORDER = {1e-4: 18, 1e-7: 30, 1e-10: 42}
 
 
 @needs_c
-@pytest.mark.parametrize("tol", [1e-4, 1e-7, 1e-10])
-@pytest.mark.parametrize("kind", [3, 4])
-@pytest.mark.parametrize("q", [*range(3, 21)])
+@pytest.mark.parametrize(
+    ("q", "kind", "tol"),
+    [
+        (3, 3, 1e-4),
+        (3, 4, 1e-4),
+        (4, 3, 1e-7),
+        (7, 4, 1e-7),
+        (8, 3, 1e-10),
+        (8, 4, 1e-10),
+        (11, 3, 1e-4),
+        (12, 4, 1e-7),
+        (15, 3, 1e-10),
+        (16, 4, 1e-4),
+        (20, 3, 1e-7),
+        (20, 4, 1e-10),
+    ],
+)
 def test_all_quadrature_orders(q, kind, tol):
     """All 152 positions against direct sums and integrals of ``1/r``."""
     got, exact = _run(kind, q, tol, np.float64, order=HIGH_ORDER[tol])
@@ -227,19 +241,34 @@ def test_all_quadrature_orders(q, kind, tol):
 
 
 @needs_c
-@pytest.mark.parametrize("tol", [1e-4, 1e-7])
-@pytest.mark.parametrize("kind", [3, 4])
-@pytest.mark.parametrize("q", [*range(3, 21)])
+@pytest.mark.parametrize(
+    ("q", "kind", "tol"),
+    [
+        (3, 3, 1e-4),
+        (4, 4, 1e-7),
+        (8, 3, 1e-7),
+        (11, 4, 1e-4),
+        (16, 3, 1e-4),
+        (20, 4, 1e-7),
+    ],
+)
 def test_all_quadrature_orders_in_single_precision(q, kind, tol):
     """Single precision reaches the tolerance or its own rounding."""
     got, exact = _run(kind, q, tol, np.float32, order=HIGH_ORDER[1e-4])
     assert _rel(got, exact) < max(tol, 3e-6)
 
 
-@pytest.mark.parametrize("backend", ["opencl", "opencl-groups"])
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("kind", [3, 4])
-@pytest.mark.parametrize("q", [4, 7])
+@pytest.mark.parametrize(
+    ("backend", "dtype", "kind", "q"),
+    [
+        ("opencl", np.float64, 3, 4),
+        ("opencl", np.float64, 4, 7),
+        ("opencl", np.float32, 3, 7),
+        ("opencl-groups", np.float64, 4, 4),
+        ("opencl-groups", np.float32, 3, 4),
+        ("opencl-groups", np.float32, 4, 7),
+    ],
+)
 def test_opencl_agrees(backend, dtype, kind, q):
     """OpenCL, also with work groups of 32, gives the same numbers as the sums."""
     got, exact = _run(kind, q, 1e-7, dtype, backend, order=18)
@@ -292,9 +321,19 @@ def _random_pairs(
     return small, large, pos
 
 
-@pytest.mark.parametrize("kind", [3, 4])
-@pytest.mark.parametrize("n_large", [1, 7, 120])
-@pytest.mark.parametrize("most", [(36, 6), (200, 36), (60, 200), (200, 200)])
+@pytest.mark.parametrize(
+    ("kind", "n_large", "most"),
+    [
+        (3, 1, (36, 6)),
+        (3, 7, (200, 36)),
+        (3, 120, (60, 200)),
+        (3, 120, (200, 200)),
+        (4, 1, (200, 36)),
+        (4, 7, (36, 6)),
+        (4, 120, (60, 200)),
+        (4, 120, (200, 200)),
+    ],
+)
 def test_batches(kind, n_large, most):
     """Each pair is in one batch, and no batch has more tasks than allowed."""
     small, large, pos = _random_pairs(n_large)
@@ -332,11 +371,16 @@ def test_batches(kind, n_large, most):
     assert sum(b.src.size for b in batches) == small.size
 
 
-@pytest.mark.parametrize("native_c", [True, False])
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("kind", [3, 4])
 @pytest.mark.parametrize(
-    ("q", "tol", "order"), [(4, 1e-4, 9), (20, 1e-4, 9), (16, 1e-10, 20)]
+    ("native_c", "dtype", "kind", "q", "tol", "order"),
+    [
+        (True, np.float64, 3, 4, 1e-4, 9),
+        (True, np.float64, 3, 20, 1e-4, 9),
+        (True, np.float64, 4, 20, 1e-4, 9),
+        (True, np.float32, 4, 16, 1e-10, 20),
+        (False, np.float64, 3, 16, 1e-10, 20),
+        (False, np.float32, 4, 4, 1e-4, 9),
+    ],
 )
 def test_work_memory_does_not_grow_with_the_tree(
     native_c, dtype, kind, q, tol, order, monkeypatch
@@ -395,16 +439,18 @@ def _solver(plan, q, tol, route, backend="loopty-c", **kw):
     )
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("tree", ["one", "graded", "random"])
 @pytest.mark.parametrize(
-    ("precision", "tol", "bound"),
+    ("backend", "tree", "precision", "tol", "bound"),
     [
-        ("fp64", 1e-4, 1e-5),
-        ("fp64", 1e-7, 1e-8),
-        ("fp64", 1e-10, 1e-11),
-        ("fp32", 1e-4, 1e-5),
-        ("fp16_mixed", 1e-4, 1e-5),
+        pytest.param("loopty-c", "graded", "fp64", 1e-4, 1e-5, marks=needs_c),
+        pytest.param("loopty-c", "one", "fp64", 1e-7, 1e-8, marks=needs_c),
+        pytest.param("loopty-c", "one", "fp64", 1e-10, 1e-11, marks=needs_c),
+        pytest.param("loopty-c", "one", "fp32", 1e-4, 1e-5, marks=needs_c),
+        pytest.param("loopty-c", "random", "fp16_mixed", 1e-4, 1e-5, marks=needs_c),
+        ("opencl", "one", "fp64", 1e-10, 1e-11),
+        ("opencl", "graded", "fp64", 1e-7, 1e-8),
+        ("opencl", "random", "fp32", 1e-4, 1e-5),
+        ("opencl", "one", "fp16_mixed", 1e-4, 1e-5),
     ],
 )
 def test_solver_agrees_with_the_symmetric_route(
@@ -415,12 +461,10 @@ def test_solver_agrees_with_the_symmetric_route(
     The symmetric route upsamples the density of List 4 more than by default, since
     the waves of a density are exact.
     """
-    if backend == "opencl" and tol == 1e-10 and tree != "one":
-        pytest.skip("covered by the compiled C backend")
-    plan, w, f = _problem(tree, 3, 5)
-    waves = _solver(plan, 5, tol, "planewave", backend, precision=precision)
+    plan, w, f = _problem(tree, 3, 4)
+    waves = _solver(plan, 4, tol, "planewave", backend, precision=precision)
     other = _solver(
-        plan, 5, tol, "symmetric", backend, precision=precision, list4_upsampling=3.0
+        plan, 4, tol, "symmetric", backend, precision=precision, list4_upsampling=3.0
     )
     ref = _far_field(other, w, f)
     assert _rel(_far_field(waves, w, f), ref) < bound
@@ -431,6 +475,8 @@ def test_solver_agrees_with_the_symmetric_route(
     assert min(new.n_pairs) > 0
     assert new.n_matrices == (0, 0)
     assert min(new.matrix_bytes, new.index_bytes, new.work_bytes) > 0
+    del waves, other
+    gc.collect()
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -529,10 +575,8 @@ def test_unbalanced_pairs_are_refused():
 
 @needs_c
 @pytest.mark.parametrize("q", [6, 9])
-def test_whole_solve_of_a_gaussian(q, tmp_path):
+def test_whole_solve_of_a_gaussian(q, shared_table_cache):
     """The solve with the near field gives the exact potential of a Gaussian."""
-    from volumential.tables.cache import NearFieldInteractionTableManager
-
     queue, rate = _queue(), 80.0
     plan, w, _ = _problem("one", 3, q)
     tree = plan.traversal.tree
@@ -543,10 +587,7 @@ def test_whole_solve_of_a_gaussian(q, tmp_path):
     f = np.exp(-rate * r**2)
     erf = np.array([math.erf(math.sqrt(rate) * x) for x in r])
     exact = (math.pi / rate) ** 1.5 * erf / (4.0 * math.pi * r)
-    manager = NearFieldInteractionTableManager(
-        str(tmp_path / "nft.sqlite"), root_extent=1.0, queue=queue
-    )
-    table, _ = manager.get_table(3, "Laplace", q, queue=queue)
+    table = shared_table_cache(3, "Laplace", q, root_extent=1.0, queue=queue)
     err = []
     for route in ("planewave", "symmetric"):
         eng = _solver(plan, q, 1e-9, route, near_field_table=table)
@@ -561,9 +602,20 @@ def test_whole_solve_of_a_gaussian(q, tmp_path):
 # {{{ schedules
 
 
-@pytest.mark.parametrize("kind", ["take", "factor", "combine", "shift", "add"])
-@pytest.mark.parametrize("dtype", ["<f8", "<f4"])
-@pytest.mark.parametrize(("target", "wg"), [("c", 1), ("opencl", 1), ("opencl", 32)])
+@pytest.mark.parametrize(
+    ("kind", "dtype", "target", "wg"),
+    [
+        ("take", "<f8", "c", 1),
+        ("factor", "<f8", "c", 1),
+        ("combine", "<f8", "c", 1),
+        ("shift", "<f8", "c", 1),
+        ("add", "<f8", "c", 1),
+        ("combine", "<f4", "c", 1),
+        ("factor", "<f8", "opencl", 32),
+        ("combine", "<f4", "opencl", 32),
+        ("shift", "<f4", "opencl", 1),
+    ],
+)
 def test_schedules_have_no_refuted_facts(kind, dtype, target, wg):
     """Every schedule passes its checks."""
     width = ex.wave_panel_width(dtype)

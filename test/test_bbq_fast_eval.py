@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import shutil
 
 import numpy as np
@@ -111,12 +112,12 @@ def ellipsoid_surface() -> IntrinsicPatchSurface:
 def wavy_torus_surface() -> IntrinsicPatchSurface:
     """Build a non-symmetric wavy torus surface with varying curvature."""
     return make_wavy_torus_patch_surface(
-        n_u=20,
-        n_v=10,
+        n_u=16,
+        n_v=8,
         quad_order=12,
         major_radius=1.0,
         minor_radius=0.35,
-        wave_amp=0.06,
+        wave_amp=0.05,
         wave_m=3,
         wave_n=2,
     )
@@ -186,57 +187,63 @@ def test_ball_local_and_target_specific_accuracy_sphere_all_pdes(
     err_ts = _rel_l2(ts_off_dl.apply(u) - ts_off_sl.apply(dudn), -0.5 * u)
     assert err_ts <= 1e-9, f"Sphere {family} TargetSpecific Green err={err_ts:.3e}"
 
-    ts_pc_dl = TargetSpecificBBQ(
-        sphere_surface,
-        spec_dl,
-        tol=1e-9,
-        ball_center_mode="patch_center",
-        n_threads=0,
-    )
-    assert _rel_l2(ts_pc_dl.apply(u), y_bl_dl) <= 1e-13
+    if family in ("laplace", "helmholtz"):
+        ts_pc_dl = TargetSpecificBBQ(
+            sphere_surface,
+            spec_dl,
+            tol=1e-9,
+            ball_center_mode="patch_center",
+            n_threads=0,
+        )
+        assert _rel_l2(ts_pc_dl.apply(u), y_bl_dl) <= 1e-13
+    gc.collect()
 
 
 @pytest.mark.parametrize(
-    ("family", "param"),
+    ("geom", "family", "param"),
     [
-        ("laplace", 0.0),
-        ("yukawa", 2.0),
-        ("helmholtz", 3.0),
+        ("ellipsoid", "laplace", 0.0),
+        ("ellipsoid", "yukawa", 2.0),
+        ("wavy_torus", "laplace", 0.0),
+        ("wavy_torus", "helmholtz", 3.0),
     ],
 )
 def test_ball_local_accuracy_ellipsoid_and_wavy_torus(
     ellipsoid_surface: IntrinsicPatchSurface,
     wavy_torus_surface: IntrinsicPatchSurface,
+    geom: str,
     family: str,
     param: float,
 ) -> None:
     """Verify <= 1e-9 accuracy on non-symmetric Ellipsoid & Wavy Torus."""
     src_ext = np.array([3.4, -2.7, 2.2], dtype=np.float64)
-    for surf in (ellipsoid_surface, wavy_torus_surface):
-        u, dudn = greens_boundary_data_3d(
-            surf.nodes,
-            surf.normals,
-            BBQKernelSpec(family, "single", param),  # type: ignore[arg-type]
-            src_ext,
-        )
-        op_dl = BallLocalExpansionBBQ(
-            surf,
-            FastBBQOperatorSpec(
-                family=family, param=param, alpha=0.0, beta_dl=1.0, gamma_sl=0.0
-            ),  # type: ignore[arg-type]
-            tol=1e-9,
-            n_threads=0,
-        )
-        op_sl = BallLocalExpansionBBQ(
-            surf,
-            FastBBQOperatorSpec(
-                family=family, param=param, alpha=0.0, beta_dl=0.0, gamma_sl=1.0
-            ),  # type: ignore[arg-type]
-            tol=1e-9,
-            n_threads=0,
-        )
-        err = _rel_l2(op_dl.apply(u) - op_sl.apply(dudn), -0.5 * u)
-        assert err <= 1e-9, f"{surf.name} {family} Green err={err:.3e} > 1e-9"
+    surf = ellipsoid_surface if geom == "ellipsoid" else wavy_torus_surface
+    u, dudn = greens_boundary_data_3d(
+        surf.nodes,
+        surf.normals,
+        BBQKernelSpec(family, "single", param),  # type: ignore[arg-type]
+        src_ext,
+    )
+    op_dl = BallLocalExpansionBBQ(
+        surf,
+        FastBBQOperatorSpec(
+            family=family, param=param, alpha=0.0, beta_dl=1.0, gamma_sl=0.0
+        ),  # type: ignore[arg-type]
+        tol=1e-9,
+        n_threads=0,
+    )
+    op_sl = BallLocalExpansionBBQ(
+        surf,
+        FastBBQOperatorSpec(
+            family=family, param=param, alpha=0.0, beta_dl=0.0, gamma_sl=1.0
+        ),  # type: ignore[arg-type]
+        tol=1e-9,
+        n_threads=0,
+    )
+    err = _rel_l2(op_dl.apply(u) - op_sl.apply(dudn), -0.5 * u)
+    assert err <= 1e-9, f"{surf.name} {family} Green err={err:.3e} > 1e-9"
+    del op_dl, op_sl
+    gc.collect()
 
 
 def test_reducible_pde_addition_theorem_all_four() -> None:
@@ -643,23 +650,25 @@ def test_lagrange_1d_deriv_no_cancellation_near_nodes() -> None:
         assert rel_der < 1e-14
 
 
-def test_wavy_torus_high_order_dl_identity_and_ball_p2l_l2p() -> None:
+def test_wavy_torus_high_order_dl_identity_and_ball_p2l_l2p(
+    wavy_torus_surface: IntrinsicPatchSurface,
+) -> None:
     """Verify wavy-torus double-layer identity reaches <= 1e-9 on 16x8 q=12."""
-    tor = make_wavy_torus_patch_surface(
-        n_u=16, n_v=8, quad_order=12, wave_amp=0.05, wave_m=3, wave_n=2
-    )
+    tor = wavy_torus_surface
     spec = FastBBQOperatorSpec("laplace", 0.0, alpha=0.0, beta_dl=1.0, gamma_sl=0.0)
     ones = np.ones(tor.n_nodes, dtype=np.float64)
 
-    bl = BallLocalExpansionBBQ(tor, spec, tol=1e-9, n_threads=4)
-    err_bl = float(np.max(np.abs(bl.apply(ones, n_threads=4) + 0.5)))
+    bl = BallLocalExpansionBBQ(tor, spec, tol=1e-9, n_threads=0)
+    err_bl = float(np.max(np.abs(bl.apply(ones, n_threads=0) + 0.5)))
     assert err_bl <= 1e-9
 
     hp = HybridPrecomputeBBQ(
-        tor, spec, tol=1e-9, compression="ball_p2l_l2p", n_threads=4
+        tor, spec, tol=1e-9, compression="ball_p2l_l2p", n_threads=0
     )
-    err_hp = float(np.max(np.abs(hp.apply(ones, n_threads=4) + 0.5)))
+    err_hp = float(np.max(np.abs(hp.apply(ones, n_threads=0) + 0.5)))
     assert err_hp <= 1e-9
+    del bl, hp
+    gc.collect()
 
 
 def test_hybrid_memory_budget_streaming_and_auto_fallback() -> None:

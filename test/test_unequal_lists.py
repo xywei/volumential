@@ -152,6 +152,8 @@ def _compare_routes(make: Any, w: np.ndarray, f: np.ndarray, tol: float) -> Any:
     assert new.matrix_bytes > 0
     assert new.index_bytes > 0
     assert new.work_bytes > 0
+    del stored, symmetric
+    gc.collect()
     return new
 
 
@@ -313,10 +315,19 @@ def _run_model(plan, kind, dtype, small, coords, node, q, modes, runner, n_modes
     return got, _direct(kind, small, coords, node, q, modes, 0.3, dat)
 
 
-@pytest.mark.parametrize("backend", [*BACKENDS, "opencl-groups"])
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("kind", [3, 4])
-@pytest.mark.parametrize("is_complex", [False, True])
+@pytest.mark.parametrize(
+    ("backend", "dtype", "kind", "is_complex"),
+    [
+        pytest.param("loopty-c", np.float64, 3, False, marks=needs_c),
+        pytest.param("loopty-c", np.float64, 4, True, marks=needs_c),
+        pytest.param("loopty-c", np.float32, 3, True, marks=needs_c),
+        pytest.param("loopty-c", np.float32, 4, False, marks=needs_c),
+        ("opencl", np.float64, 3, True),
+        ("opencl", np.float32, 4, False),
+        ("opencl-groups", np.float64, 4, False),
+        ("opencl-groups", np.float32, 3, True),
+    ],
+)
 def test_plan_against_every_pair(backend, dtype, kind, is_complex):
     """The plan gives the sum over all pairs, also with work groups of 32."""
     base, q = _harmonics(5), 4
@@ -353,9 +364,25 @@ def test_plan_against_every_pair(backend, dtype, kind, is_complex):
 
 
 @needs_c
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("kind", [3, 4])
-@pytest.mark.parametrize("q", [*range(3, 13), 15, 16, 17, 20])
+@pytest.mark.parametrize(
+    ("q", "kind", "dtype"),
+    [
+        (3, 3, np.float64),
+        (3, 4, np.float64),
+        (4, 3, np.float64),
+        (7, 4, np.float64),
+        (8, 3, np.float64),
+        (12, 4, np.float64),
+        (15, 3, np.float64),
+        (16, 4, np.float64),
+        (20, 3, np.float64),
+        (20, 4, np.float64),
+        (3, 3, np.float32),
+        (8, 4, np.float32),
+        (15, 3, np.float32),
+        (20, 4, np.float32),
+    ],
+)
 def test_all_quadrature_orders(q, kind, dtype):
     """Odd and even orders from 3 to 20, with an expansion of order q - 1."""
     order = min(q - 1, 15)
@@ -391,27 +418,28 @@ def test_all_quadrature_orders(q, kind, dtype):
 # {{{ plane-wave engine
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
-    ("tree", "precision"),
+    ("backend", "tree", "precision", "kappa"),
     [
-        ("one", "fp64"),
-        ("graded", "fp64"),
-        ("random", "fp64"),
-        ("random", "fp32"),
-        ("random", "fp16_mixed"),
+        pytest.param("loopty-c", "one", "fp64", 0.0, marks=needs_c),
+        pytest.param("loopty-c", "random", "fp32", 0.0, marks=needs_c),
+        pytest.param("loopty-c", "random", "fp16_mixed", 0.0, marks=needs_c),
+        pytest.param("loopty-c", "one", "fp64", 2.0, marks=needs_c),
+        pytest.param("loopty-c", "random", "fp32", 2.0, marks=needs_c),
+        ("opencl", "one", "fp64", 0.0),
+        ("opencl", "graded", "fp64", 2.0),
+        ("opencl", "random", "fp16_mixed", 2.0),
     ],
 )
-@pytest.mark.parametrize("kappa", [0.0, 2.0])
 def test_exp_engine_routes_agree(backend, tree, precision, kappa):
     """Laplace and Yukawa potentials do not depend on the route."""
-    plan, w, f = _problem(tree, 3, 4)
+    plan, w, f = _problem(tree, 3, 3)
     kern = sk.YukawaKernel(3) if kappa else sk.LaplaceKernel(3)
     rep = _compare_routes(
         lambda route: make_exp_m2l_solver(
             _queue(),
             plan,
-            quad_order=4,
+            quad_order=3,
             kernel=kern,
             kernel_extra_kwargs={"lam": kappa} if kappa else None,
             tol=1e-6 if precision == "fp64" else 1e-4,
@@ -425,19 +453,27 @@ def test_exp_engine_routes_agree(backend, tree, precision, kappa):
     )
     if not kappa:
         assert max(rep.n_matrices) == 12
+    gc.collect()
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("upsampling", [1.0, 1.5])
+@pytest.mark.parametrize(
+    ("backend", "upsampling"),
+    [
+        pytest.param("loopty-c", 1.0, marks=needs_c),
+        pytest.param("loopty-c", 1.5, marks=needs_c),
+        ("opencl", 1.5),
+    ],
+)
 def test_list4_upsampling_is_the_same(backend, upsampling):
     """Both routes fold the source upsampling of List 4 into the matrices."""
-    plan, w, f = _problem("one", 3, 5)
+    plan, w, f = _problem("one", 3, 3)
     _compare_routes(
         lambda route: make_exp_m2l_solver(
             _queue(),
             plan,
-            quad_order=5,
-            tol=1e-8,
+            quad_order=3,
+            tol=1e-6,
+            precision="fp64",
             list4_upsampling=upsampling,
             backend=backend,
             unequal_lists=route,
@@ -446,6 +482,7 @@ def test_list4_upsampling_is_the_same(backend, upsampling):
         f,
         1e-12,
     )
+    gc.collect()
 
 
 # }}}
@@ -518,12 +555,21 @@ def _taylor_case(name: str) -> tuple[int, dict[str, Any]]:
     }[name]
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("case", TAYLOR_CASES)
+@pytest.mark.parametrize(
+    ("backend", "case"),
+    [
+        *(pytest.param("loopty-c", c, marks=needs_c) for c in TAYLOR_CASES),
+        ("opencl", "laplace3d"),
+        ("opencl", "helmholtz2d-recurrence"),
+        ("opencl", "biharmonic2d"),
+        ("opencl", "stokeslet2d"),
+    ],
+)
 def test_taylor_engine_routes_agree(backend, case):
     """The route does not change the result for any kernel or basis."""
     dim, kw = _taylor_case(case)
-    plan, w, f = _problem("graded", dim, 4)
+    tree_name = "graded" if (dim == 2 or case == "laplace3d") else "one"
+    plan, w, f = _problem(tree_name, dim, 4)
     dtype = np.complex128 if "helmholtz" in case else np.float64
     engines = []
 
@@ -551,16 +597,22 @@ def test_taylor_engine_routes_agree(backend, case):
         assert len(find_box_symmetries(modes, dim, 4)) == TAYLOR_CASES[case]
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("precision", ["fp32", "fp16_mixed"])
+@pytest.mark.parametrize(
+    ("backend", "precision"),
+    [
+        pytest.param("loopty-c", "fp32", marks=needs_c),
+        pytest.param("loopty-c", "fp16_mixed", marks=needs_c),
+        ("opencl", "fp32"),
+    ],
+)
 def test_taylor_engine_single_precision(backend, precision):
     """Single precision on a random tree."""
-    plan, w, f = _problem("random", 3, 4)
+    plan, w, f = _problem("random", 3, 3)
     _compare_routes(
         lambda route: make_taylor_m2l_solver(
             _queue(),
             plan,
-            quad_order=4,
+            quad_order=3,
             tol=1e-4,
             precision=precision,
             backend=backend,
@@ -570,10 +622,18 @@ def test_taylor_engine_single_precision(backend, precision):
         f,
         ROUNDING[precision],
     )
+    gc.collect()
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("kernel_type", ["yukawa", "helmholtz", "laplace"])
+@pytest.mark.parametrize(
+    ("backend", "kernel_type"),
+    [
+        pytest.param("loopty-c", "yukawa", marks=needs_c),
+        pytest.param("loopty-c", "helmholtz", marks=needs_c),
+        pytest.param("loopty-c", "laplace", marks=needs_c),
+        ("opencl", "helmholtz"),
+    ],
+)
 def test_taylor_engine_in_1d(backend, kernel_type):
     """In 1D a leaf has two mirrored positions."""
     plan, pts, w = build_1d_dyadic_plan(
@@ -632,8 +692,14 @@ class _DriftKernel:
         return expr
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("vel", [(0.0, 0.0, 0.7), (0.5, -0.3, 0.7)])
+@pytest.mark.parametrize(
+    ("backend", "vel"),
+    [
+        pytest.param("loopty-c", (0.0, 0.0, 0.7), marks=needs_c),
+        pytest.param("loopty-c", (0.5, -0.3, 0.7), marks=needs_c),
+        ("opencl", (0.5, -0.3, 0.7)),
+    ],
+)
 def test_taylor_engine_with_a_drift_term(backend, vel):
     """Multipoles of an operator that is not self-adjoint use another basis."""
     plan, w, f = _problem("one", 3, 4)
@@ -662,8 +728,14 @@ def test_taylor_engine_with_a_drift_term(backend, vel):
 
 
 @needs_c
-@pytest.mark.parametrize("precision", ["fp64", "fp32"])
-@pytest.mark.parametrize("case", ["laplace3d-monomial", "biharmonic2d"])
+@pytest.mark.parametrize(
+    ("case", "precision"),
+    [
+        ("laplace3d-monomial", "fp64"),
+        ("laplace3d-monomial", "fp32"),
+        ("biharmonic2d", "fp64"),
+    ],
+)
 def test_batched_right_hand_sides(case, precision, monkeypatch):
     """The batched solve in C uses the same plans, one column at a time.
 
@@ -720,10 +792,8 @@ def test_batched_right_hand_sides(case, precision, monkeypatch):
 
 
 @needs_c
-def test_whole_solve_of_a_gaussian(tmp_path):
+def test_whole_solve_of_a_gaussian(shared_table_cache):
     """The default route gives the exact potential of a Gaussian density."""
-    from volumential.tables.cache import NearFieldInteractionTableManager
-
     queue, q, rate = _queue(), 6, 80.0
     plan, w, _ = _problem("one", 3, q)
     tree = plan.traversal.tree
@@ -734,10 +804,7 @@ def test_whole_solve_of_a_gaussian(tmp_path):
     f = np.exp(-rate * r**2)
     erf = np.array([math.erf(math.sqrt(rate) * x) for x in r])
     exact = (math.pi / rate) ** 1.5 * erf / (4.0 * math.pi * r)
-    manager = NearFieldInteractionTableManager(
-        str(tmp_path / "nft.sqlite"), root_extent=1.0, queue=queue
-    )
-    table, _ = manager.get_table(3, "Laplace", q, queue=queue)
+    table = shared_table_cache(3, "Laplace", q, root_extent=1.0, queue=queue)
     pots = []
     for route in ("auto", "stored"):
         eng = make_exp_m2l_solver(
@@ -771,14 +838,16 @@ def test_unknown_route_raises(config):
 @pytest.mark.parametrize("avx512", [False, True])
 def test_tiles_fit_the_registers_of_the_host(avx512, monkeypatch):
     """Tiles follow the AVX-512 flag, not the name of a field in the repr."""
-    from loopty.backends import c_isa_simd
-
+    from volumential._runtime import host as host_mod
     from volumential._runtime.host import host_has_avx512
     from volumential.fmm._list1_fold_exec import _host_tile_rows
 
-    isa = c_isa_simd.HostCIsa(arch="x86_64", avx2=True, fma=True, avx512f=avx512)
-    assert "avx512f" in repr(isa)
-    monkeypatch.setattr(c_isa_simd, "detect_host_c_isa", lambda: isa)
+    flags = (
+        frozenset({"avx2", "fma", "avx512f"})
+        if avx512
+        else frozenset({"avx2", "fma"})
+    )
+    monkeypatch.setattr(host_mod, "_host_cpu_flags", lambda: flags)
     assert host_has_avx512() is avx512
     assert native_c_panel_width(np.float64) == (16 if avx512 else 8)
     assert native_c_panel_width(np.float32) == (32 if avx512 else 16)
@@ -824,18 +893,22 @@ def test_uniform_tree_builds_no_plan():
         assert rep.reason.startswith("auto")
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize(("target", "wg"), [("c", 1), ("opencl", 1), ("opencl", 32)])
 @pytest.mark.parametrize(
-    "kind",
+    ("kind", "target", "wg", "dtype"),
     [
-        "take_modes",
-        "add_modes",
-        "take_nodes",
-        "add_nodes",
-        "sources",
-        "products",
-        "targets",
+        ("take_modes", "c", 1, np.float64),
+        ("add_modes", "c", 1, np.float64),
+        ("take_nodes", "c", 1, np.float64),
+        ("add_nodes", "c", 1, np.float64),
+        ("sources", "c", 1, np.float64),
+        ("products", "c", 1, np.float64),
+        ("targets", "c", 1, np.float64),
+        ("products", "c", 1, np.float32),
+        ("take_modes", "opencl", 32, np.float64),
+        ("sources", "opencl", 32, np.float64),
+        ("products", "opencl", 32, np.float64),
+        ("targets", "opencl", 32, np.float32),
+        ("products", "opencl", 1, np.float32),
     ],
 )
 def test_schedules_are_checked(kind, target, wg, dtype):

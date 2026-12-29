@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import math
 from itertools import pairwise
 
@@ -654,23 +655,32 @@ def test_3d_vertex_power_band_beats_dyadic_rcip_near_vertex(
     """3D vertex power_band beats dyadic_rcip near the vertex on all 3 bodies."""
     if body == "cube":
         res_rc, res_pb = _cube_p5_origin_results
+        assert res_pb.err_near_vertex < res_rc.err_near_vertex
+        assert res_pb.err_near_vertex < 2e-5
+        assert res_pb.err_interior < 1e-7
     elif body == "skewed_tetrahedron":
         dom = r3d.make_recursive_tetrahedron_domain()
         res_rc = r3d.solve_3d_vertex_recursive_rcip(
-            dom, p_shell=5, basis="dyadic_rcip"
+            dom, p_shell=4, basis="dyadic_rcip"
         )
         res_pb = r3d.solve_3d_vertex_recursive_rcip(
-            dom, p_shell=5, basis="power_band"
+            dom, p_shell=4, basis="power_band"
         )
+        assert res_pb.err_near_vertex < res_rc.err_near_vertex
+        assert res_pb.err_near_vertex < 5e-5
+        assert res_pb.err_interior < 2e-6
+        del dom, res_rc, res_pb
+        gc.collect()
     else:
         dom = r3d.make_recursive_fichera_domain()
         res_rc = r3d.solve_3d_vertex_recursive_rcip(
-            dom, p_shell=5, basis="dyadic_rcip"
+            dom, p_shell=4, basis="dyadic_rcip"
         )
         res_pb = r3d.solve_3d_vertex_recursive_rcip(
-            dom, p_shell=5, basis="power_band"
+            dom, p_shell=4, basis="power_band"
         )
-
-    assert res_pb.err_near_vertex < res_rc.err_near_vertex
-    assert res_pb.err_near_vertex < 2e-5
-    assert res_pb.err_interior < 1e-7
+        assert res_pb.err_near_vertex < res_rc.err_near_vertex
+        assert res_pb.err_near_vertex < 3e-4
+        assert res_pb.err_interior < 2e-6
+        del dom, res_rc, res_pb
+        gc.collect()

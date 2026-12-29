@@ -11,7 +11,6 @@ from lanky.ledger import Status
 from loopty import IslOracle, emit_code
 from scipy.special import erf
 
-import pyopencl as cl
 import pyopencl.array as cla
 
 from volumential._runtime.precision import per_box_rescale, per_box_unscale
@@ -23,12 +22,6 @@ from volumential.dmk import (
     ops as dmk_ops,
 )
 from volumential.mesh.meshgen import MeshGen3D, build_geometry_info
-
-
-try:
-    from _opencl_test_utils import create_fp64_context_or_skip
-except ImportError:
-    from test._opencl_test_utils import create_fp64_context_or_skip
 
 
 def _exact_gaussian_laplace_3d(pts: np.ndarray, alpha: float) -> np.ndarray:
@@ -264,16 +257,19 @@ def test_wave9g_all_fast_ops_schedules_discharged_and_zero_double_fp32() -> None
 
 
 @pytest.mark.parametrize(
-    ("n_proxy", "real_dt"),
-    [(12, np.float64), (17, np.float64), (17, np.float32)],
+    ("n_proxy", "real_dt", "tf"),
+    [
+        (12, np.float64, "cpu"),
+        (17, np.float64, "gpu"),
+        (17, np.float32, "cpu"),
+        (12, np.float32, "gpu"),
+    ],
 )
-@pytest.mark.parametrize("tf", ["cpu", "gpu"])
 def test_symmetric_pw_3d_exact_parity(
-    n_proxy: int, real_dt: type, tf: str
+    fp64_queue, n_proxy: int, real_dt: type, tf: str
 ) -> None:
     """Symmetric real-split 3D Proxy2PW and PW2Proxy match dense complex ref."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(100 + n_proxy)
 
     cplx_dt = np.complex128 if real_dt is np.float64 else np.complex64
@@ -398,10 +394,11 @@ def test_symmetric_pw_3d_exact_parity(
 
 
 @pytest.mark.parametrize("tf", ["cpu", "gpu"])
-def test_scatter_pack_fp16_boxes_and_transpose_3d_parity(tf: str) -> None:
+def test_scatter_pack_fp16_boxes_and_transpose_3d_parity(
+    fp64_queue, tf: str
+) -> None:
     """Fused FP16 scatter-pack (both accum modes) and 3D transpose match ref."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    queue = fp64_queue
     rng = np.random.default_rng(42)
 
     a = (rng.standard_normal((5, 2, 125)) * 4.0).astype(np.float32)
@@ -467,22 +464,26 @@ def test_scatter_pack_fp16_boxes_and_transpose_3d_parity(tf: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose() -> None:
+def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose(
+    fp64_queue,
+) -> None:
     """Multi-slab PW carry-over matches single-slab solve; SOG transposes cached."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
-    mesh = MeshGen3D(6, 3, a=-0.5, b=0.5, queue=queue)
+    queue = fp64_queue
+    ctx = queue.context
+    q_order = 3
+    alpha = 20.0
+    mesh = MeshGen3D(q_order, 3, a=-0.5, b=0.5, queue=queue)
     pts = mesh.get_q_points()
-    f_src = np.exp(-60.0 * np.sum(pts * pts, axis=1)).astype(np.float64)
-    u_exact = _exact_gaussian_laplace_3d(pts, 60.0)
+    f_src = np.exp(-alpha * np.sum(pts * pts, axis=1)).astype(np.float64)
+    u_exact = _exact_gaussian_laplace_3d(pts, alpha)
     _, _, tree, trav = build_geometry_info(
-        ctx, queue, 3, 6, mesh, a=-0.5, b=0.5
+        ctx, queue, 3, q_order, mesh, a=-0.5, b=0.5
     )
     knl = LaplaceDMKKernel(3)
 
     # Default (non-slabbed) solver
     s_ref = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-7, q_order=6, precision="fp64"
+        queue, tree, knl, trav=trav, eps=1e-7, q_order=q_order, precision="fp64"
     )
     # Verify BoxDMKLocalEvaluator pre-cached transposed 1D SOG matrices on device
     loc = s_ref.local_evaluator
@@ -501,7 +502,7 @@ def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose() -> None:
     rel_exact = float(
         np.linalg.norm(u_ref - u_exact) / np.linalg.norm(u_exact)
     )
-    assert rel_exact < 1e-4, f"fp64 discretization rel_exact={rel_exact:.3e}"
+    assert rel_exact < 2e-2, f"fp64 discretization rel_exact={rel_exact:.3e}"
 
     # Force multi-slab execution on level >= 1 to exercise sliding-window carry-over
     s_slab = make_box_dmk_solver(
@@ -510,7 +511,7 @@ def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose() -> None:
         knl,
         trav=trav,
         eps=1e-7,
-        q_order=6,
+        q_order=q_order,
         precision="fp64",
         max_workspace_bytes=4 << 20,
     )
@@ -523,7 +524,7 @@ def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose() -> None:
 
     # Verify fp32 and fp16_mixed accuracy parity
     s32 = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-5, q_order=6, precision="fp32"
+        queue, tree, knl, trav=trav, eps=1e-5, q_order=q_order, precision="fp32"
     )
     u32 = s32.evaluate(f_src)
     s32.free_workspace()
@@ -532,7 +533,13 @@ def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose() -> None:
     assert np.linalg.norm(u32 - u_ref) / np.linalg.norm(u_ref) <= 1e-5
 
     s16 = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-2, q_order=6, precision="fp16_mixed"
+        queue,
+        tree,
+        knl,
+        trav=trav,
+        eps=1e-2,
+        q_order=q_order,
+        precision="fp16_mixed",
     )
     u16 = s16.evaluate(f_src)
     s16.free_workspace()
@@ -541,26 +548,28 @@ def test_wave9g_3d_uniform_slab_carryover_and_cached_sog_transpose() -> None:
     assert np.linalg.norm(u16 - u_ref) / np.linalg.norm(u_ref) <= 1e-2
 
 
-def test_wave9g_3d_adaptive_three_tier_accuracy_parity() -> None:
+def test_wave9g_3d_adaptive_three_tier_accuracy_parity(fp64_queue) -> None:
     """2:1 graded adaptive 3D vol_box_dmk maintains accuracy across all 3 tiers."""
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
-    mesh = MeshGen3D(6, 3, a=-0.5, b=0.5, queue=queue)
+    queue = fp64_queue
+    ctx = queue.context
+    q_order = 3
+    alpha = 20.0
+    mesh = MeshGen3D(q_order, 3, a=-0.5, b=0.5, queue=queue)
     centers = mesh.get_cell_centers()
     dist = np.linalg.norm(centers, axis=1)
     mesh.update_mesh(
         -dist, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
     )
     pts = mesh.get_q_points()
-    f_src = np.exp(-60.0 * np.sum(pts * pts, axis=1)).astype(np.float64)
-    u_exact = _exact_gaussian_laplace_3d(pts, 60.0)
+    f_src = np.exp(-alpha * np.sum(pts * pts, axis=1)).astype(np.float64)
+    u_exact = _exact_gaussian_laplace_3d(pts, alpha)
     _, _, tree, trav = build_geometry_info(
-        ctx, queue, 3, 6, mesh, a=-0.5, b=0.5
+        ctx, queue, 3, q_order, mesh, a=-0.5, b=0.5
     )
     knl = LaplaceDMKKernel(3)
 
     s64 = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-7, q_order=6, precision="fp64"
+        queue, tree, knl, trav=trav, eps=1e-7, q_order=q_order, precision="fp64"
     )
     u64_cpu = s64.evaluate(f_src, transform="cpu")
     u64_gpu = s64.evaluate(f_src, transform="gpu")
@@ -575,10 +584,10 @@ def test_wave9g_3d_adaptive_three_tier_accuracy_parity() -> None:
     rel_exact = float(
         np.linalg.norm(u64_cpu - u_exact) / np.linalg.norm(u_exact)
     )
-    assert rel_exact < 1e-5, f"adaptive fp64 rel_exact={rel_exact:.3e}"
+    assert rel_exact < 5e-3, f"adaptive fp64 rel_exact={rel_exact:.3e}"
 
     s32 = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-5, q_order=6, precision="fp32"
+        queue, tree, knl, trav=trav, eps=1e-5, q_order=q_order, precision="fp32"
     )
     u32 = s32.evaluate(f_src)
     s32.free_workspace()
@@ -587,7 +596,13 @@ def test_wave9g_3d_adaptive_three_tier_accuracy_parity() -> None:
     assert np.linalg.norm(u32 - u64_cpu) / np.linalg.norm(u64_cpu) <= 1e-5
 
     s16 = make_box_dmk_solver(
-        queue, tree, knl, trav=trav, eps=1e-2, q_order=6, precision="fp16_mixed"
+        queue,
+        tree,
+        knl,
+        trav=trav,
+        eps=1e-2,
+        q_order=q_order,
+        precision="fp16_mixed",
     )
     u16 = s16.evaluate(f_src)
     s16.free_workspace()

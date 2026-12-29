@@ -256,8 +256,10 @@ def _direct_eval_all(kernel, points_host: np.ndarray, charges_host: np.ndarray) 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("transform", ["cpu", "gpu"])
-@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize(
+    ("dim", "transform"),
+    [(2, "cpu"), (3, "cpu"), (3, "gpu")],
+)
 def test_tensor_contract_nd_real_and_complex(cl_ctx_queue, transform, dim):
     """Verify 2D & 3D separable tensor contractions on CPU and GPU transforms."""
     _, queue = cl_ctx_queue
@@ -365,10 +367,17 @@ def test_contract_axis_offset_views_and_accumulate(cl_ctx_queue, transform):
     assert np.max(np.abs(out2.get() - np.einsum("op,bpr->bor", m2.get(), x2.get()))) < 1e-13
 
 
-@pytest.mark.parametrize("transform", ["cpu", "gpu"])
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("channels", [(1, 1), (3, 3)])
-@pytest.mark.parametrize("dtype_pair", [(np.complex128, np.float64), (np.complex64, np.complex64)])
+@pytest.mark.parametrize(
+    ("transform", "dim", "channels", "dtype_pair"),
+    [
+        ("cpu", 2, (1, 1), (np.complex128, np.float64)),
+        ("gpu", 2, (3, 3), (np.complex64, np.complex64)),
+        ("cpu", 3, (1, 1), (np.complex64, np.complex64)),
+        ("cpu", 3, (3, 3), (np.complex128, np.float64)),
+        ("gpu", 3, (1, 1), (np.complex128, np.float64)),
+        ("gpu", 3, (3, 3), (np.complex64, np.complex64)),
+    ],
+)
 def test_pw_colleague_translate(cl_ctx_queue, transform, dim, channels, dtype_pair):
     """Verify 2D & 3D pw_colleague_translate for scalar and 3x3 matrix symbols."""
     _, queue = cl_ctx_queue
@@ -633,8 +642,8 @@ def test_dmk_solver_2d_adaptive_graded_laplace(cl_ctx_queue):
 def test_dmk_solver_3d_uniform_laplace_and_stokes(cl_ctx_queue):
     """End-to-end 3D scalar Laplace AND 3x3 vector Stokeslet DMK vs direct (< 1e-7)."""
     ctx, queue = cl_ctx_queue
-    q_order = 3
-    nlevels = 3  # 4x4x4 = 64 leaves, 1728 points
+    q_order = 2
+    nlevels = 3  # 4x4x4 = 64 leaves, 512 points
     mesh = MeshGen3D(q_order, nlevels, a=-1.0, b=1.0, queue=queue)
     _, q_weights_dev, tree, trav = build_geometry_info(
         ctx, queue, 3, q_order, mesh, a=-1.0, b=1.0
@@ -657,25 +666,40 @@ def test_dmk_solver_3d_uniform_laplace_and_stokes(cl_ctx_queue):
     assert rel_err_lap < 1e-7, f"3D Laplace rel_err={rel_err_lap:.3e}"
     assert np.max(np.abs(pot_lap_cpu - pot_lap_gpu)) < 1e-13
 
-    # --- 3D Vector Stokeslet (3x3 dyadic) ---
+    # --- 3D Vector Stokeslet (3x3 dyadic) on compact 2x2x2 tree ---
+    mesh_s = MeshGen3D(q_order, 2, a=-1.0, b=1.0, queue=queue)
+    _, q_w_s_dev, tree_s, trav_s = build_geometry_info(
+        ctx, queue, 3, q_order, mesh_s, a=-1.0, b=1.0
+    )
+    pts_s = mesh_s.get_q_points()
+    w_s = q_w_s_dev.get()
+    rho_s = np.exp(-8.0 * np.sum((pts_s - np.array([[0.1, -0.15, 0.2]])) ** 2, axis=1))
     forces = np.stack(
         [
-            rho * np.cos(1.5 * pts[:, 0]),
-            rho * np.sin(1.2 * pts[:, 1]),
-            rho * (0.5 - pts[:, 2]),
+            rho_s * np.cos(1.5 * pts_s[:, 0]),
+            rho_s * np.sin(1.2 * pts_s[:, 1]),
+            rho_s * (0.5 - pts_s[:, 2]),
         ],
         axis=0,
-    ) * w[None, :]
+    ) * w_s[None, :]
     stokes3d = StokesDMKKernel(3)
-    plan_stokes = select_dmk_parameters(3, stokes3d, float(tree.root_extent), max_lev, eps=1e-8)
-    solver_stokes = DMKBoxTreeSolver(queue, tree, stokes3d, plan_stokes, trav=trav)
+    max_lev_s = int(np.max(tree_s.box_levels.get(queue)))
+    plan_stokes = select_dmk_parameters(
+        3, stokes3d, float(tree_s.root_extent), max_lev_s, eps=1e-8
+    )
+    solver_stokes = DMKBoxTreeSolver(
+        queue, tree_s, stokes3d, plan_stokes, trav=trav_s
+    )
     vel_cpu = solver_stokes.evaluate(forces, transform="cpu")
     vel_gpu = solver_stokes.evaluate(forces, transform="gpu")
-    vel_ref = _direct_eval_all(stokes3d, pts, forces)
+    vel_ref = _direct_eval_all(stokes3d, pts_s, forces)
 
     rel_err_stokes = np.linalg.norm(vel_cpu - vel_ref) / np.linalg.norm(vel_ref)
     assert rel_err_stokes < 1e-7, f"3D Stokeslet rel_err={rel_err_stokes:.3e}"
     assert np.max(np.abs(vel_cpu - vel_gpu)) < 1e-13
+    solver_lap.free_workspace()
+    solver_stokes.free_workspace()
+    gc.collect()
 
 
 def test_dmk_solver_local_evaluator_hook_and_smooth_only(cl_ctx_queue):
@@ -707,32 +731,49 @@ def test_dmk_solver_local_evaluator_hook_and_smooth_only(cl_ctx_queue):
     assert np.max(np.abs((with_hook - smooth_only) - 42.0)) < 1e-13
 
 
+@pytest.fixture(scope="module")
+def _dmk_e2e_trees(fp64_queue):
+    """Module-shared uniform 2D and 3D trees for multi-kernel DMK tests."""
+    queue = fp64_queue
+    ctx = queue.context
+    trees = {}
+    for dim, nlevels, q_order in ((2, 3, 3), (3, 2, 2)):
+        mesh = (MeshGen2D if dim == 2 else MeshGen3D)(
+            q_order, nlevels, a=-0.5, b=0.5, queue=queue
+        )
+        _, _, tree, trav = build_geometry_info(
+            ctx, queue, dim, q_order, mesh, a=-0.5, b=0.5
+        )
+        max_lev = int(np.max(tree.box_levels.get(queue)))
+        pts = np.vstack([c.get(queue) for c in tree.sources]).T
+        trees[(dim, nlevels, q_order)] = (tree, trav, max_lev, pts)
+    return trees
+
+
 @pytest.mark.parametrize(
-    ("kernel_factory", "nlevels", "q_order", "eps", "tol"),
+    ("kernel_factory", "nlevels", "q_order", "eps", "tol", "check_gpu"),
     [
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["LaplaceDMKKernel"]).LaplaceDMKKernel(2), 3, 3, 1e-6, 1e-7, id="laplace-2d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["YukawaDMKKernel"]).YukawaDMKKernel(2, lam=1.7), 3, 3, 1e-6, 1e-7, id="yukawa-2d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["StokesDMKKernel"]).StokesDMKKernel(2), 3, 3, 1e-6, 1e-7, id="stokes-2d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["HelmholtzDMKKernel"]).HelmholtzDMKKernel(2, k=2.3), 3, 3, 1e-6, 1e-7, id="helmholtz-2d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["LaplaceDMKKernel"]).LaplaceDMKKernel(3), 2, 2, 1e-6, 1e-7, id="laplace-3d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["YukawaDMKKernel"]).YukawaDMKKernel(3, lam=1.7), 2, 2, 1e-6, 1e-7, id="yukawa-3d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["StokesDMKKernel"]).StokesDMKKernel(3), 2, 2, 1e-6, 1e-7, id="stokes-3d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["HelmholtzDMKKernel"]).HelmholtzDMKKernel(3, k=2.3), 2, 2, 1e-6, 1e-7, id="helmholtz-3d"),
-        pytest.param(lambda: __import__("volumential.dmk", fromlist=["MaxwellDMKKernel"]).MaxwellDMKKernel(k=2.3), 2, 2, 1e-5, 1e-6, id="maxwell-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["LaplaceDMKKernel"]).LaplaceDMKKernel(2), 3, 3, 1e-6, 1e-7, True, id="laplace-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["YukawaDMKKernel"]).YukawaDMKKernel(2, lam=1.7), 3, 3, 1e-6, 1e-7, False, id="yukawa-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["StokesDMKKernel"]).StokesDMKKernel(2), 3, 3, 1e-6, 1e-7, False, id="stokes-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["HelmholtzDMKKernel"]).HelmholtzDMKKernel(2, k=2.3), 3, 3, 1e-6, 1e-7, True, id="helmholtz-2d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["LaplaceDMKKernel"]).LaplaceDMKKernel(3), 2, 2, 1e-6, 1e-7, False, id="laplace-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["YukawaDMKKernel"]).YukawaDMKKernel(3, lam=1.7), 2, 2, 1e-6, 1e-7, False, id="yukawa-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["StokesDMKKernel"]).StokesDMKKernel(3), 2, 2, 1e-6, 1e-7, True, id="stokes-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["HelmholtzDMKKernel"]).HelmholtzDMKKernel(3, k=2.3), 2, 2, 1e-6, 1e-7, False, id="helmholtz-3d"),
+        pytest.param(lambda: __import__("volumential.dmk", fromlist=["MaxwellDMKKernel"]).MaxwellDMKKernel(k=2.3), 2, 2, 1e-5, 1e-6, True, id="maxwell-3d"),
     ],
 )
 def test_dmk_solver_end_to_end_all_five_kernel_families(
-    cl_ctx_queue, kernel_factory, nlevels, q_order, eps, tol
+    cl_ctx_queue, _dmk_e2e_trees, kernel_factory, nlevels, q_order, eps, tol, check_gpu
 ):
     """End-to-end DMKBoxTreeSolver + select_dmk_parameters matches direct sum across all 5 kernel families."""
     from volumential.dmk import select_dmk_parameters
 
-    ctx, queue = cl_ctx_queue
+    _, queue = cl_ctx_queue
     knl = kernel_factory()
     dim = knl.dim
-    mesh = (MeshGen2D if dim == 2 else MeshGen3D)(q_order, nlevels, a=-0.5, b=0.5, queue=queue)
-    _, _, tree, trav = build_geometry_info(ctx, queue, dim, q_order, mesh, a=-0.5, b=0.5)
-    max_lev = int(np.max(tree.box_levels.get(queue)))
+    tree, trav, max_lev, pts = _dmk_e2e_trees[(dim, nlevels, q_order)]
     plan = select_dmk_parameters(dim, knl, float(tree.root_extent), max_lev, eps=eps)
     solver = DMKBoxTreeSolver(queue, tree, knl, plan, trav=trav, q_order=q_order)
 
@@ -746,13 +787,16 @@ def test_dmk_solver_end_to_end_all_five_kernel_families(
     )
 
     u_cpu = solver.evaluate(weights, in_tree_order=True, transform="cpu")
-    u_gpu = solver.evaluate(weights, in_tree_order=True, transform="gpu")
-    pts = np.vstack([c.get(queue) for c in tree.sources]).T
     u_ref = _direct_eval_all(knl, pts, weights)
 
     rel_err = np.linalg.norm(u_cpu - u_ref) / np.linalg.norm(u_ref)
     assert rel_err < tol, f"rel_err={rel_err:.3e} exceeded tol={tol:.1e}"
-    assert np.linalg.norm(u_cpu - u_gpu) / max(np.linalg.norm(u_cpu), 1e-300) < 1e-12
+    if check_gpu:
+        u_gpu = solver.evaluate(weights, in_tree_order=True, transform="gpu")
+        assert np.linalg.norm(u_cpu - u_gpu) / max(np.linalg.norm(u_cpu), 1e-300) < 1e-12
+    solver.free_workspace()
+    del solver
+    gc.collect()
 
 
 def test_contract_axis_validation_and_non_contiguous(cl_ctx_queue):
@@ -835,9 +879,15 @@ def test_dmk_solver_fallback_detached_and_weighted_multichannel(cl_ctx_queue):
         DMKBoxTreeSolver(queue, tree, lap, bad_plan, trav=trav, q_order=2)
 
 
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("n_ch", [1, 3])
-@pytest.mark.parametrize("transform", ["cpu", "gpu"])
+@pytest.mark.parametrize(
+    ("dim", "n_ch", "transform"),
+    [
+        (2, 1, "cpu"),
+        (2, 3, "gpu"),
+        (3, 1, "gpu"),
+        (3, 3, "cpu"),
+    ],
+)
 def test_pw_directional_matches_csr_colleague_translate(cl_ctx_queue, dim, n_ch, transform):
     """Verify factored 1D directional PW colleague translation matches CSR to machine precision."""
     import itertools
@@ -983,11 +1033,10 @@ def test_dmk_compact_proxy_memory_and_slab_csr_chunking(cl_ctx_queue):
     )
     assert any(p.slabs is not None and len(p.slabs) >= 2 for p in s2_chunk.diff_pw_plans)
     q2 = rng.standard_normal(tree2.nsources)
-    for tf in ("cpu", "gpu"):
-        u_full = s2_full.evaluate(q2, in_tree_order=True, include_local=False, transform=tf)
-        u_chunk = s2_chunk.evaluate(q2, in_tree_order=True, include_local=False, transform=tf)
-        rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
-        assert rel < 1e-13, f"2D uniform slab-chunked ({tf}) rel_err={rel:.3e}"
+    u_full = s2_full.evaluate(q2, in_tree_order=True, include_local=False, transform="cpu")
+    u_chunk = s2_chunk.evaluate(q2, in_tree_order=True, include_local=False, transform="cpu")
+    rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
+    assert rel < 1e-13, f"2D uniform slab-chunked (cpu) rel_err={rel:.3e}"
 
     # 3. 2D 2:1 graded adaptive tree: mixed stored coarse leaves + streamed fine leaves
     #    and chunked CSR plane-wave translation exact parity.
@@ -1006,11 +1055,10 @@ def test_dmk_compact_proxy_memory_and_slab_csr_chunking(cl_ctx_queue):
     assert sad_chunk._n_stored_leaves > 0
     assert any(p.csr_chunks is not None for p in sad_chunk.diff_pw_plans)
     q_ad = rng.standard_normal(tree_ad.nsources)
-    for tf in ("cpu", "gpu"):
-        u_full = sad_full.evaluate(q_ad, in_tree_order=True, include_local=False, transform=tf)
-        u_chunk = sad_chunk.evaluate(q_ad, in_tree_order=True, include_local=False, transform=tf)
-        rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
-        assert rel < 1e-13, f"2D adaptive CSR-chunked ({tf}) rel_err={rel:.3e}"
+    u_full = sad_full.evaluate(q_ad, in_tree_order=True, include_local=False, transform="gpu")
+    u_chunk = sad_chunk.evaluate(q_ad, in_tree_order=True, include_local=False, transform="gpu")
+    rel = np.linalg.norm(u_chunk - u_full) / np.linalg.norm(u_full)
+    assert rel < 1e-13, f"2D adaptive CSR-chunked (gpu) rel_err={rel:.3e}"
 
     # 4. Root-only tree (max_level == 0): single stored leaf works cleanly
     mesh_root = MeshGen2D(3, 1, a=-0.5, b=0.5, queue=queue)

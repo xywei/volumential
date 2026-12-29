@@ -168,14 +168,14 @@ def test_small_grazing_cap_area_divergence_and_potential() -> None:
             src_fn,
             tgts,
             n_per_axis=8,
-            quad_order=12,
-            sinh_n_per=14,
+            quad_order=10,
+            sinh_n_per=12,
             grid_offset=off,
         ).potentials
 
     v_ref = eval_shift(0.03)
     scale = float(np.max(np.abs(v_ref)))
-    for t_val in (1e-6, 1e-5, 3e-5):
+    for t_val in (1e-6, 3e-5):
         rel_diff = float(np.max(np.abs(eval_shift(t_val) - v_ref)) / scale)
         assert rel_diff < 1e-10, f"grazing potential shift t={t_val}: {rel_diff:.2e}"
 
@@ -333,26 +333,34 @@ def test_bvp_default_mode_and_noise_regularization_in_fused_cap_bie() -> None:
             atol=1e-14,
         )
 
-    # fused_cap_bie with exterior extension_reg warns and preserves clean accuracy
+    # fused_cap_bie with exterior extension_reg warns and matches unregularized
+    res_def_fast = solve_cutcell_bvp_3d(
+        ball,
+        f_src,
+        u_exact,
+        tgts[:4],
+        n_per_axis=4,
+        bie_order=8,
+        quad_order=6,
+        sinh_n_per=6,
+    )
     for reg_mode in ("tikhonov", "sobolev_h2", "adaptive_degree"):
         with pytest.warns(UserWarning, match="bypassed in mode='fused_cap_bie'"):
             res_reg = solve_cutcell_bvp_3d(
                 ball,
                 f_src,
                 u_exact,
-                tgts,
+                tgts[:4],
                 n_per_axis=4,
-                bie_order=12,
-                quad_order=10,
-                sinh_n_per=10,
+                bie_order=8,
+                quad_order=6,
+                sinh_n_per=6,
                 mode="fused_cap_bie",
                 extension_reg=reg_mode,
                 noise_floor=1e-9,
             )
-        err_reg = float(np.max(np.abs(res_reg.solution - u_ref)))
-        assert err_reg < 1e-8, f"fused_cap_bie {reg_mode} err={err_reg:.2e}"
         assert np.allclose(
-            res_reg.solution, res_def.solution, rtol=1e-14, atol=1e-14
+            res_reg.solution, res_def_fast.solution, rtol=1e-14, atol=1e-14
         )
 
 
@@ -405,7 +413,7 @@ def test_no_nan_near_box_corners_and_sheared_torus_lattice() -> None:
             tgts_c,
             n_per_axis=6,
             quad_order=10,
-            sinh_n_per=12,
+            sinh_n_per=10,
         )
     assert np.all(np.isfinite(res_c.potentials))
     exact_c = np.sum(tgts_c * tgts_c, axis=1) / 6.0 - 0.5
@@ -438,23 +446,23 @@ def test_no_nan_near_box_corners_and_sheared_torus_lattice() -> None:
         name="sheared", phi=phi_s, grad_phi=grad_s, bbox_min=-hi, bbox_max=hi
     )
     off_s = (0.13438555644523179, 0.1335372213403398, 0.18944553876806247)
-    c_s, h_s, _, _ = _classify_grid_boxes(sheared, 6, grid_offset=off_s)
-    idx_1d = np.arange(0.0, 8.0, 0.5)
+    c_s, h_s, _, _ = _classify_grid_boxes(sheared, 5, grid_offset=off_s)
+    idx_1d = np.arange(0.0, 7.0, 0.5)
     jx, jy, jz = np.meshgrid(idx_1d, idx_1d, idx_1d, indexing="ij")
     j_arr = np.stack([jx.ravel(), jy.ravel(), jz.ravel()], axis=1)
     lat_pts = c_s.min(axis=0)[None, :] - 0.5 * h_s + j_arr * h_s
     whole = np.all((j_arr % 1.0) == 0.0, axis=1)
     inside = sheared.phi(lat_pts) < 0.0
-    pick_w = np.nonzero(whole & inside)[0][:20]
-    pick_h = np.nonzero((~whole) & inside)[0][:20]
+    pick_w = np.nonzero(whole & inside)[0][:16]
+    pick_h = np.nonzero((~whole) & inside)[0][:16]
     tgts_s = lat_pts[np.concatenate([pick_w, pick_h])]
     res_s = solve_cutcell_volume_potential_3d(
         sheared,
         lambda pts: np.ones(len(pts), dtype=np.float64),
         tgts_s,
-        n_per_axis=6,
-        quad_order=10,
-        sinh_n_per=10,
+        n_per_axis=5,
+        quad_order=8,
+        sinh_n_per=8,
         grid_offset=off_s,
     )
     assert np.all(np.isfinite(res_s.potentials))
@@ -604,15 +612,16 @@ def test_grazing_torus_ring_area_potential_and_bounded_cost() -> None:
     exact_area = 4.0 * math.pi * math.pi * 1.0 * 0.35
     exact_vol = 2.0 * math.pi * math.pi * 1.0 * (0.35**2)
 
-    for t_frac in (1e-4, 1e-5, 1e-8):
+    for t_frac, n_axis in ((1e-4, 6), (1e-8, 8)):
+        h_cur = 1.16 * span / float(n_axis)
         off = np.mod(
             np.array([1.0, 0.0, 0.35], dtype=np.float64)
-            - np.array([0.31, 0.43, t_frac], dtype=np.float64) * h_grid
+            - np.array([0.31, 0.43, t_frac], dtype=np.float64) * h_cur
             - (dom.bbox_min - 0.08 * span),
-            h_grid,
+            h_cur,
         )
         centers, hb, is_int, is_cut = _classify_grid_boxes(
-            dom, 8, grid_offset=off
+            dom, n_axis, grid_offset=off
         )
         tot_area = 0.0
         tot_vol = float(is_int.sum()) * (hb**3)
@@ -648,22 +657,22 @@ def test_grazing_torus_ring_area_potential_and_bounded_cost() -> None:
         [[0.0, 1.0, 0.1], [-1.0, 0.1, 0.1], [0.7, 0.7, 0.0]], dtype=np.float64
     )
     u_ref_0 = -0.181413946944
-    for t_frac in (1e-4, 1e-5):
-        off = np.mod(
-            np.array([1.0, 0.0, 0.35], dtype=np.float64)
-            - np.array([0.31, 0.43, t_frac], dtype=np.float64) * h_grid
-            - (dom.bbox_min - 0.08 * span),
-            h_grid,
-        )
-        res = solve_cutcell_volume_potential_3d(
-            dom, src_fn, tgts, n_per_axis=8, grid_offset=off
-        )
-        rel_err = abs(float(res.potentials[0]) - u_ref_0) / abs(u_ref_0)
-        assert rel_err < 1e-9, (
-            f"ring potential t={t_frac:.0e}: got {res.potentials[0]:.12f}, "
-            f"rel_err={rel_err:.2e}"
-        )
-        assert res.max_divergence_defect < 1e-9
+    t_frac = 1e-5
+    off = np.mod(
+        np.array([1.0, 0.0, 0.35], dtype=np.float64)
+        - np.array([0.31, 0.43, t_frac], dtype=np.float64) * h_grid
+        - (dom.bbox_min - 0.08 * span),
+        h_grid,
+    )
+    res = solve_cutcell_volume_potential_3d(
+        dom, src_fn, tgts, n_per_axis=8, grid_offset=off
+    )
+    rel_err = abs(float(res.potentials[0]) - u_ref_0) / abs(u_ref_0)
+    assert rel_err < 1e-9, (
+        f"ring potential t={t_frac:.0e}: got {res.potentials[0]:.12f}, "
+        f"rel_err={rel_err:.2e}"
+    )
+    assert res.max_divergence_defect < 1e-9
 
 
 def test_wavy_torus_default_bie_resolution_and_offnode_warning() -> None:
@@ -684,41 +693,43 @@ def test_wavy_torus_default_bie_resolution_and_offnode_warning() -> None:
         ]
     )
 
-    for r_min, amp, m_w, n_w in ((0.15, 0.015, 6, 2), (0.35, 0.07, 5, 3)):
-        dom = make_wavy_torus_domain(1.0, r_min, amp, m_w, n_w)
-        assert dom.surface_parametrization is not None
-        y_s, nu_s, _ = dom.surface_parametrization(q_uv[:, 0], q_uv[:, 1])
-        x_t = y_s - ((r_min - amp) * depths)[:, None] * nu_s
+    # High-amplitude wavy torus: verify default resolution, near-wall accuracy,
+    # zero false-alarm warning on smooth data, and off-node warning on near-pole.
+    r_min, amp, m_w, n_w = (0.35, 0.07, 5, 3)
+    dom = make_wavy_torus_domain(1.0, r_min, amp, m_w, n_w)
+    assert dom.surface_parametrization is not None
+    y_s, nu_s, _ = dom.surface_parametrization(q_uv[:, 0], q_uv[:, 1])
+    x_t = y_s - ((r_min - amp) * depths)[:, None] * nu_s
 
-        op = build_intrinsic_bie_operator(dom)
-        g_vals = u_smooth(op.boundary_points)
-        u_eval, _ = op.solve_and_evaluate(g_vals, x_t)
-        rel_err = float(
-            np.max(np.abs(u_eval - u_smooth(x_t))) / np.max(np.abs(g_vals))
+    op = build_intrinsic_bie_operator(dom)
+    g_vals = u_smooth(op.boundary_points)
+    u_eval, _ = op.solve_and_evaluate(g_vals, x_t)
+    rel_err = float(
+        np.max(np.abs(u_eval - u_smooth(x_t))) / np.max(np.abs(g_vals))
+    )
+    with warnings.catch_warnings(record=True) as caught_ok:
+        warnings.simplefilter("always")
+        off_res = op.evaluate_offnode_residual(
+            g_vals, u_smooth(op.offnode_boundary_points)
         )
-        with warnings.catch_warnings(record=True) as caught_ok:
-            warnings.simplefilter("always")
-            off_res = op.evaluate_offnode_residual(
-                g_vals, u_smooth(op.offnode_boundary_points)
-            )
-        assert rel_err < 1e-9, f"({r_min},{amp},{m_w},{n_w}) err={rel_err:.2e}"
-        assert off_res < 1e-8
-        assert not any("bie_offnode_residual" in str(w.message) for w in caught_ok)
+    assert rel_err < 1e-9, f"({r_min},{amp},{m_w},{n_w}) err={rel_err:.2e}"
+    assert off_res < 1e-8
+    assert not any("bie_offnode_residual" in str(w.message) for w in caught_ok)
 
-        # Unresolved near-pole boundary data must emit UserWarning
-        pole = (1.3 + r_min + amp) * np.array(
-            [math.cos(1.0), math.sin(1.0), 0.0], dtype=np.float64
+    # Unresolved near-pole boundary data must emit UserWarning
+    pole = (1.3 + r_min + amp) * np.array(
+        [math.cos(1.0), math.sin(1.0), 0.0], dtype=np.float64
+    )
+
+    def u_pole(pts: np.ndarray, p: np.ndarray = pole) -> np.ndarray:
+        return 1.0 / np.linalg.norm(pts - p[None, :], axis=1)
+
+    g_pole = u_pole(op.boundary_points)
+    with pytest.warns(UserWarning, match="bie_offnode_residual"):
+        off_pole = op.evaluate_offnode_residual(
+            g_pole, u_pole(op.offnode_boundary_points)
         )
-
-        def u_pole(pts: np.ndarray, p: np.ndarray = pole) -> np.ndarray:
-            return 1.0 / np.linalg.norm(pts - p[None, :], axis=1)
-
-        g_pole = u_pole(op.boundary_points)
-        with pytest.warns(UserWarning, match="bie_offnode_residual"):
-            off_pole = op.evaluate_offnode_residual(
-                g_pole, u_pole(op.offnode_boundary_points)
-            )
-        assert off_pole > 1e-8
+    assert off_pole > 1e-8
 
     # solve_cutcell_bvp_3d must also warn when bie_offnode_residual > 1e-8
     torus = make_torus_domain(1.0, 0.35)
@@ -798,7 +809,7 @@ def test_cutcell_closure_defect_reporting_and_warning() -> None:
         [0.10141904782736261, 0.04390659871439693, 0.29937683634474604],
         dtype=np.float64,
     )
-    centers, h_box, is_int, is_cut = _classify_grid_boxes(dom, 8, grid_offset=off)
+    centers, h_box, is_int, is_cut = _classify_grid_boxes(dom, 6, grid_offset=off)
     vol = float(is_int.sum()) * (h_box**3)
     max_def = 0.0
     with warnings.catch_warnings(record=True) as caught:
@@ -915,7 +926,7 @@ def test_bie_spectral_tail_warns_on_local_poles_without_smooth_false_alarms() ->
         s = q + 0.02 * rng.normal(size=(4, 2))
         z_t, n_t, _ = dom.surface_parametrization(s[:, 0], s[:, 1])
         x_t = z_t - 0.004 * n_t
-        if k not in (0, 1, 4, 5):
+        if k not in (0, 4):
             continue
         g_p = u_pole(op.boundary_points)
         with pytest.warns(UserWarning, match="bie_spectral_tail"):

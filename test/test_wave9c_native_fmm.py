@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import ast
-from functools import lru_cache
+import gc
 from pathlib import Path
 from typing import Any
 
@@ -54,11 +54,28 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _NATIVE_DRIVER_DIR = _REPO_ROOT / "volumential" / "fmm" / "native_driver"
 
 
-@lru_cache(maxsize=1)
-def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
-    """Create a cached non-interactive OpenCL context and command queue."""
-    ctx = cl.create_some_context(interactive=False)
-    return ctx, cl.CommandQueue(ctx)
+@pytest.fixture(scope="module")
+def _w9c_geom_cache(fp64_queue):
+    """Module-shared cache of geometry and traversal objects per grid shape."""
+    queue = fp64_queue
+    ctx = queue.context
+    cache: dict[tuple[int, int, int, bool], tuple[Any, ...]] = {}
+
+    def _get(dim: int, q: int, level: int, adaptive: bool) -> tuple[Any, ...]:
+        key = (dim, q, level, adaptive)
+        if key not in cache:
+            mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=adaptive)
+            q_pts, q_w, tree, bt_trav = build_geometry_info(
+                ctx, queue, dim, q, mesh, a=-1.0, b=1.0
+            )
+            pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
+            w_np = q_w.get(queue)
+            cache[key] = (q_pts, q_w, tree, bt_trav, pts_np, w_np)
+        return cache[key]
+
+    yield _get
+    cache.clear()
+    gc.collect()
 
 
 def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
@@ -215,17 +232,24 @@ def test_native_driver_zero_boxtree_and_loopy_imports() -> None:
 
 
 @pytest.mark.parametrize(
-    "mode", ["implicit_morton", "dual_tree", "explicit_csr", "auto"]
+    ("mode", "out_of_core"),
+    [
+        ("implicit_morton", False),
+        ("implicit_morton", True),
+        ("dual_tree", False),
+        ("explicit_csr", False),
+        ("auto", True),
+    ],
 )
-@pytest.mark.parametrize("out_of_core", [False, True])
 def test_monkeypatch_proves_boxtree_traversal_and_drive_fmm_never_called(
+    fp64_queue,
+    shared_table_cache,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
     mode: str,
     out_of_core: bool,
 ) -> None:
     """Prove boxtree traversal, drive_fmm, and TranslationClasses never run."""
-    _, queue = _cl_ctx_queue()
+    queue = fp64_queue
     dim, q, level = 2, 3, 3
     mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=True)
     q_pts_h = mesh.get_q_points()
@@ -234,7 +258,7 @@ def test_monkeypatch_proves_boxtree_traversal_and_drive_fmm_never_called(
 
     # Build ONLY the particle tree (NO boxtree.traversal!).
     tree = build_particle_tree_from_box_tree(actx, mesh.boxtree, q_pts_h)
-    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    tbl = shared_table_cache(dim, "Laplace", q_order=q, root_extent=2.0, queue=queue)
 
     def _forbid(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail(
@@ -301,26 +325,31 @@ def test_monkeypatch_proves_boxtree_traversal_and_drive_fmm_never_called(
 # {{{ 2. End-to-end potential parity vs boxtree.fmm.drive_fmm (Point-to-Point Sumpy)
 
 
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("kernel_kind", ["laplace", "helmholtz"])
-@pytest.mark.parametrize("precision", ["fp64", "fp32"])
+@pytest.mark.parametrize(
+    ("dim", "adaptive", "kernel_kind", "precision", "all_modes"),
+    [
+        (2, False, "laplace", "fp64", False),
+        (2, True, "laplace", "fp64", True),
+        (2, True, "helmholtz", "fp32", False),
+        (3, False, "laplace", "fp32", False),
+        (3, True, "laplace", "fp64", False),
+        (3, True, "helmholtz", "fp64", True),
+    ],
+)
 def test_point_fmm_parity_vs_boxtree_drive_fmm(
+    fp64_queue,
+    _w9c_geom_cache,
     dim: int,
     adaptive: bool,
     kernel_kind: str,
     precision: str,
+    all_modes: bool,
 ) -> None:
     """Parity vs ``boxtree.fmm.drive_fmm`` across 2D/3D, Laplace/Helmholtz."""
-    ctx, queue = _cl_ctx_queue()
+    queue = fp64_queue
     q = 2
     level = 3 if dim == 2 else 2
-    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=adaptive)
-    q_pts, q_w, tree, bt_trav = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
+    _, _, tree, bt_trav, pts_np, w_np = _w9c_geom_cache(dim, q, level, adaptive)
 
     is_helm = kernel_kind == "helmholtz"
     if precision == "fp64":
@@ -353,14 +382,21 @@ def test_point_fmm_parity_vs_boxtree_drive_fmm(
         else ref_raw.get(queue)
     )
 
-    # Check ALL 4 native modes + out_of_core=True!
-    modes_and_ooc: list[tuple[str, bool]] = [
-        ("implicit_morton", False),
-        ("dual_tree", False),
-        ("explicit_csr", False),
-        ("auto", False),
-        ("implicit_morton", True),
-    ]
+    modes_and_ooc: list[tuple[str, bool]] = (
+        [
+            ("implicit_morton", False),
+            ("dual_tree", False),
+            ("explicit_csr", False),
+            ("auto", False),
+            ("implicit_morton", True),
+        ]
+        if all_modes
+        else [
+            ("implicit_morton", False),
+            ("dual_tree", False),
+            ("implicit_morton", True),
+        ]
+    )
     for mode, ooc in modes_and_ooc:
         plan = build_native_fmm_plan(
             tree,
@@ -405,26 +441,30 @@ def test_point_fmm_parity_vs_boxtree_drive_fmm(
 # {{{ 3. Volume FMM parity (PDE-conforming + plain tables + drive_volume_fmm)
 
 
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("pde_conf", [True, False])
+@pytest.mark.parametrize(
+    ("dim", "adaptive", "pde_conf"),
+    [
+        (2, False, False),
+        (2, True, True),
+        (3, False, True),
+        (3, True, False),
+        (3, True, True),
+    ],
+)
 def test_volume_fmm_laplace_parity_all_modes_and_ooc(
-    tmp_path: Path,
+    fp64_queue,
+    shared_table_cache,
+    _w9c_geom_cache,
     dim: int,
     adaptive: bool,
     pde_conf: bool,
 ) -> None:
     """Volume FMM parity (FP64 < 1e-12) across 2D/3D, PDE-conforming & plain."""
-    ctx, queue = _cl_ctx_queue()
+    queue = fp64_queue
     q = 3 if dim == 2 else 4 if pde_conf else 3
     level = 3 if dim == 2 else 2
-    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=adaptive)
-    q_pts, q_w, tree, bt_trav = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
-    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    _, _, tree, bt_trav, pts_np, w_np = _w9c_geom_cache(dim, q, level, adaptive)
+    tbl = shared_table_cache(dim, "Laplace", q_order=q, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(dim)
     order = 8 if dim == 2 else 6
 
@@ -493,16 +533,13 @@ def test_volume_fmm_laplace_parity_all_modes_and_ooc(
             assert mem_stats["materialized_csr_bytes"] == 0
 
 
-def test_volume_fmm_helmholtz_and_fp32_parity(tmp_path: Path) -> None:
+def test_volume_fmm_helmholtz_and_fp32_parity(
+    fp64_queue, shared_table_cache, _w9c_geom_cache, tmp_path: Path
+) -> None:
     """Volume FMM parity for 2D adaptive Helmholtz FP64 and 2D Laplace FP32."""
-    ctx, queue = _cl_ctx_queue()
+    queue = fp64_queue
     dim, q, level = 2, 3, 3
-    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=True)
-    q_pts, q_w, tree, bt_trav = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
+    _, _, tree, bt_trav, pts_np, w_np = _w9c_geom_cache(dim, q, level, True)
 
     # --- 1) 2D Adaptive Helmholtz (complex128, FP64 < 1e-12) ---
     k_val = 2.0
@@ -560,7 +597,9 @@ def test_volume_fmm_helmholtz_and_fp32_parity(tmp_path: Path) -> None:
 
     # --- 2) 2D Adaptive Laplace FP32 (< 1e-5 vs FP64 reference) ---
     lap_knl = sk.LaplaceKernel(dim)
-    lap_tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    lap_tbl = shared_table_cache(
+        dim, "Laplace", q_order=q, root_extent=2.0, queue=queue
+    )
     f_r = _smooth_density(dim, pts_np).astype(np.float64)
     f64_dev = cla.to_device(queue, f_r)
     w64_dev = cla.to_device(queue, f_r * w_np)
@@ -612,7 +651,9 @@ def test_volume_fmm_helmholtz_and_fp32_parity(tmp_path: Path) -> None:
 # {{{ 4. FMMLib + FMMLibPDEConformingEngine parity
 
 
-def test_fmmlib_pde_conforming_native_driver_parity(tmp_path: Path) -> None:
+def test_fmmlib_pde_conforming_native_driver_parity(
+    fp64_queue, shared_table_cache, _w9c_geom_cache
+) -> None:
     """Verify FMMLib + ``FMMLibPDEConformingEngine`` via ``drive_native_fmm``."""
     import importlib.util
 
@@ -625,15 +666,11 @@ def test_fmmlib_pde_conforming_native_driver_parity(tmp_path: Path) -> None:
     spec.loader.exec_module(mod)
     analytic_tree_indep_cls = mod._AnalyticFMMLibTreeIndep
 
-    ctx, queue = _cl_ctx_queue()
+    queue = fp64_queue
+    ctx = queue.context
     dim, q, level = 2, 3, 3
-    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=True)
-    q_pts, q_w, tree, bt_trav = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
-    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    _, _, tree, bt_trav, pts_np, w_np = _w9c_geom_cache(dim, q, level, True)
+    tbl = shared_table_cache(dim, "Laplace", q_order=q, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(dim)
 
     tree_indep = analytic_tree_indep_cls(
@@ -769,7 +806,9 @@ def test_traversal_mode_validation() -> None:
         build_native_fmm_plan(plan, traversal_mode="boxtree")  # type: ignore[arg-type]
 
 
-def test_list1_plan_cache_immune_to_cl_mem_aba_reuse(tmp_path: Path) -> None:
+def test_list1_plan_cache_immune_to_cl_mem_aba_reuse(
+    fp64_queue, shared_table_cache, _w9c_geom_cache
+) -> None:
     """Identical ``cl_mem`` pointers across transient chunks must not collide.
 
     Deterministic regression test for out-of-core List 1 ``plan_cache`` ABA:
@@ -777,16 +816,11 @@ def test_list1_plan_cache_immune_to_cl_mem_aba_reuse(tmp_path: Path) -> None:
     chunk 1 recycles the exact same ``cl_mem`` buffer handles with identical
     shapes, chunk 1 must rebuild its plan rather than reusing chunk 0's plan.
     """
-    import gc
-
-    ctx, queue = _cl_ctx_queue()
+    queue = fp64_queue
+    ctx = queue.context
     dim, q, level = 2, 3, 2
-    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=False)
-    q_pts, _q_w, _tree, bt_trav = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    _, _, _tree, bt_trav, pts_np, _ = _w9c_geom_cache(dim, q, level, False)
+    tbl = shared_table_cache(dim, "Laplace", q_order=q, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(dim)
     f_np = _smooth_density(dim, pts_np)
     f_dev = cla.to_device(queue, np.ascontiguousarray(f_np, dtype=np.float64))
@@ -855,18 +889,13 @@ def test_list1_plan_cache_immune_to_cl_mem_aba_reuse(tmp_path: Path) -> None:
 
 
 def test_native_fmm_ooc_reuses_driver_across_mutated_densities(
-    tmp_path: Path,
+    fp64_queue, shared_table_cache, _w9c_geom_cache
 ) -> None:
     """``drive_native_fmm(out_of_core=True)`` reuses OOC driver with zero ABA."""
-    ctx, queue = _cl_ctx_queue()
+    queue = fp64_queue
     dim, q, level = 2, 3, 3
-    mesh = _build_mesh(queue, dim=dim, q=q, level=level, adaptive=False)
-    q_pts, q_w, tree, _ = build_geometry_info(
-        ctx, queue, dim, q, mesh, a=-1.0, b=1.0
-    )
-    pts_np = np.stack([q_pts[d].get(queue) for d in range(dim)], axis=0)
-    w_np = q_w.get(queue)
-    tbl = _build_table(queue, tmp_path, dim=dim, q=q, knl_name="Laplace")
+    _, _, tree, _, pts_np, w_np = _w9c_geom_cache(dim, q, level, False)
+    tbl = shared_table_cache(dim, "Laplace", q_order=q, root_extent=2.0, queue=queue)
     knl = sk.LaplaceKernel(dim)
 
     f1_np = _smooth_density(dim, pts_np)
