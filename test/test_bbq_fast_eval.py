@@ -618,3 +618,86 @@ def test_validation_guards() -> None:
             np.ones(2),
             pde="advection_diffusion",
         )
+
+
+def test_lagrange_1d_deriv_no_cancellation_near_nodes() -> None:
+    """Verify 1D Lagrange derivative evaluation avoids catastrophic cancellation."""
+    from volumential.fmm.bbq_fast_eval import _lagrange_1d_val_deriv_safe
+
+    gl_x = np.polynomial.legendre.leggauss(12)[0]
+    f_vals = gl_x**5 - 0.3 * gl_x**3 + 0.7 * gl_x
+    for dist in (1e-2, 1e-6, 1e-11, 1e-12):
+        t = gl_x + dist
+        l_mat, dl_mat = _lagrange_1d_val_deriv_safe(gl_x, t)
+        val_est = l_mat @ f_vals
+        val_exact = t**5 - 0.3 * t**3 + 0.7 * t
+        d_est = dl_mat @ f_vals
+        d_exact = 5.0 * t**4 - 0.9 * t**2 + 0.7
+        rel_val = float(np.max(np.abs(val_est - val_exact))) / float(
+            np.max(np.abs(val_exact))
+        )
+        rel_der = float(np.max(np.abs(d_est - d_exact))) / float(
+            np.max(np.abs(d_exact))
+        )
+        assert rel_val < 1e-14
+        assert rel_der < 1e-14
+
+
+def test_wavy_torus_high_order_dl_identity_and_ball_p2l_l2p() -> None:
+    """Verify wavy-torus double-layer identity reaches <= 1e-9 on 16x8 q=12."""
+    tor = make_wavy_torus_patch_surface(
+        n_u=16, n_v=8, quad_order=12, wave_amp=0.05, wave_m=3, wave_n=2
+    )
+    spec = FastBBQOperatorSpec("laplace", 0.0, alpha=0.0, beta_dl=1.0, gamma_sl=0.0)
+    ones = np.ones(tor.n_nodes, dtype=np.float64)
+
+    bl = BallLocalExpansionBBQ(tor, spec, tol=1e-9, n_threads=4)
+    err_bl = float(np.max(np.abs(bl.apply(ones, n_threads=4) + 0.5)))
+    assert err_bl <= 1e-9
+
+    hp = HybridPrecomputeBBQ(
+        tor, spec, tol=1e-9, compression="ball_p2l_l2p", n_threads=4
+    )
+    err_hp = float(np.max(np.abs(hp.apply(ones, n_threads=4) + 0.5)))
+    assert err_hp <= 1e-9
+
+
+def test_hybrid_memory_budget_streaming_and_auto_fallback() -> None:
+    """Verify explicit memory budget triggers streaming and auto fallback."""
+    tor = make_wavy_torus_patch_surface(
+        n_u=6, n_v=4, quad_order=8, wave_amp=0.05, wave_m=3, wave_n=2
+    )
+    spec = FastBBQOperatorSpec("laplace", 0.0, alpha=0.0, beta_dl=1.0, gamma_sl=0.0)
+    ones = np.ones(tor.n_nodes, dtype=np.float64)
+
+    hp_full = HybridPrecomputeBBQ(
+        tor, spec, tol=1e-8, compression="ball_p2l_l2p", n_threads=2
+    )
+    y_full = hp_full.apply(ones, n_threads=2)
+
+    hp_cap = HybridPrecomputeBBQ(
+        tor,
+        spec,
+        tol=1e-8,
+        compression="ball_p2l_l2p",
+        max_memory_bytes=2 * 1024 * 1024,
+        n_threads=2,
+    )
+    y_cap = hp_cap.apply(ones, n_threads=2)
+    assert hp_cap.memory_capped
+    assert hp_cap.n_streaming_near_pairs > 0
+    assert hp_cap.storage_floats < hp_full.storage_floats
+    assert float(np.max(np.abs(y_cap - y_full))) <= 1e-8
+
+    ev = FastBBQEvaluator(
+        tor,
+        spec,
+        tol=1e-8,
+        mode="auto",
+        expected_evals=50,
+        max_memory_bytes=512 * 1024,
+        n_threads=2,
+    )
+    assert ev.resolved_mode == "ball_local"
+    assert ev.memory_fallback
+

@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import importlib
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from lanky.ledger import Status
@@ -83,12 +84,9 @@ _ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
     {
         "volumential/dmk/flatiron_bdmk.py",
         "volumential/fmm/adaptive_native_fmm.py",
-        "volumential/fmm/bbq_fast_eval.py",
         "volumential/fmm/classical_kernels_native.py",
-        "volumential/fmm/fast_surface_bie.py",
         "volumential/fmm/fast_volume_pareto.py",
         "volumential/fmm/octree_bie_multigrid.py",
-        "volumential/fmm/universal_target_specific.py",
     }
 )
 
@@ -399,6 +397,97 @@ def test_wave_r2b_sog_and_fast_native_kernels_discharged() -> None:
         if isinstance(obj, LooptyKernel)
     }
     assert fn_discovered == fn_checked
+
+
+def test_wave_r2e_surface_bie_uts_and_bbq_kernels_discharged() -> None:
+    """Every Wave-R2e surface-BIE, universal-TS, and BBQ ``@kernel`` discharges."""
+    from volumential.fmm import (
+        _bbq_kernels as bbq_knls,
+        _surface_bie_kernels as sbie_knls,
+        _universal_ts_kernels as uts_knls,
+    )
+
+    def _check_term_and_sched(spec_kern: Any, sched_c: Any, label: Any) -> None:
+        term_facts = decided_facts(spec_kern.term)
+        assert term_facts, f"expected non-empty facts for {label}"
+        for fact in term_facts:
+            assert fact.status is not Status.REFUTED, (label, fact)
+            assert fact.status in (Status.DECIDED, Status.ASSUMED), (label, fact)
+        for fact in sched_c.facts():
+            assert fact.status is not Status.REFUTED, (label, fact)
+            if fact.kind != "assumption":
+                assert fact.status in (
+                    Status.DECIDED,
+                    Status.ASSUMED,
+                    Status.TESTED,
+                ), (label, fact)
+
+    # 1. All 9 surface-BIE Loopty kernels (real & split-complex, c/opencl/wasm)
+    sbie_checked: set[str] = set()
+    for kind, base_kern in sbie_knls._SURFACE_BIE_KERNELS.items():
+        dts = ("<f8", "<c16") if kind in sbie_knls._COMPLEX_ELIGIBLE else ("<f8",)
+        for dt in dts:
+            s_c = sbie_knls.surface_bie_schedule(kind, dt, target="c")
+            s_cl = sbie_knls.surface_bie_schedule(kind, dt, target="opencl")
+            s_w = sbie_knls.surface_bie_schedule(kind, dt, target="wasm")
+            assert s_c.buildable == (True, ""), (kind, dt, "c", s_c.buildable)
+            assert s_cl.buildable == (True, ""), (kind, dt, "opencl", s_cl.buildable)
+            assert s_w.buildable == (True, ""), (kind, dt, "wasm", s_w.buildable)
+            spec_k = sbie_knls._specialize_surface_bie_kernel(kind, dt)
+            _check_term_and_sched(spec_k, s_c, (kind, dt))
+        sbie_checked.add(base_kern.term.name)
+    sbie_discovered = {
+        obj.term.name
+        for obj in vars(sbie_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert sbie_discovered == sbie_checked
+
+    # 2. All 7 universal target-specific O(p) Loopty kernels (c/opencl/wasm)
+    uts_checked: set[str] = set()
+    for kind, base_kern in uts_knls._UNIVERSAL_TS_KERNELS.items():
+        s_c = uts_knls.universal_ts_schedule(kind, "<f8", target="c", has_ord1=True)
+        s_cl = uts_knls.universal_ts_schedule(
+            kind, "<f8", target="opencl", has_ord1=True
+        )
+        s_w = uts_knls.universal_ts_schedule(
+            kind, "<f8", target="wasm", has_ord1=True
+        )
+        assert s_c.buildable == (True, ""), (kind, "c", s_c.buildable)
+        assert s_cl.buildable == (True, ""), (kind, "opencl", s_cl.buildable)
+        assert s_w.buildable == (True, ""), (kind, "wasm", s_w.buildable)
+        spec_k = uts_knls._specialize_uts_kernel(kind, "<f8", has_ord1=True)
+        _check_term_and_sched(spec_k, s_c, kind)
+        uts_checked.add(base_kern.term.name)
+    uts_discovered = {
+        obj.term.name
+        for obj in vars(uts_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert uts_discovered == uts_checked
+
+    # 3. All 7 Fast BBQ Loopty kernels (real & split-complex, c/opencl/wasm)
+    bbq_checked: set[str] = set()
+    for kind, base_kern in bbq_knls._BBQ_KERNELS.items():
+        dts = (
+            ("<f8", "<c16") if kind in bbq_knls._BBQ_COMPLEX_ELIGIBLE else ("<f8",)
+        )
+        for dt in dts:
+            s_c = bbq_knls.bbq_schedule(kind, dt, target="c")
+            s_cl = bbq_knls.bbq_schedule(kind, dt, target="opencl")
+            s_w = bbq_knls.bbq_schedule(kind, dt, target="wasm")
+            assert s_c.buildable == (True, ""), (kind, dt, "c", s_c.buildable)
+            assert s_cl.buildable == (True, ""), (kind, dt, "opencl", s_cl.buildable)
+            assert s_w.buildable == (True, ""), (kind, dt, "wasm", s_w.buildable)
+            spec_k = bbq_knls._specialize_bbq_kernel(kind, dt)
+            _check_term_and_sched(spec_k, s_c, (kind, dt))
+        bbq_checked.add(base_kern.term.name)
+    bbq_discovered = {
+        obj.term.name
+        for obj in vars(bbq_knls).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert bbq_discovered == bbq_checked
 
 
 def _assert_all_obligations_decided(

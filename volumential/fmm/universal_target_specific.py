@@ -66,19 +66,23 @@ Supported PDE families
 
 from __future__ import annotations
 
-import ctypes
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss, legvander
 from scipy import special
 
-from volumential._runtime.native_compile import (
-    DEFAULT_OPENMP_FAST_FLAGS,
-    CachedNativeLibrary,
+from volumential._runtime.native_c_backend import native_c_available
+from volumential.fmm._universal_ts_kernels import (
+    cached_l_tables as _cached_l_tables,
+    load_universal_ts_aot_helpers as _load_uts_aot_helpers,
+    make_uts_rows as _make_uts_rows,
+    native_c_universal_ts_kernel as _uts_kernel,
+    universal_ts_aot_helpers_available as _uts_aot_available,
 )
 from volumential.kernels.greens import eval_vector_sl_greens_3d
 from volumential.kernels.special_functions import (
@@ -180,2728 +184,231 @@ _INV_8PI: float = 1.0 / (8.0 * math.pi)
 
 
 # ---------------------------------------------------------------------------
-# 1. Compiled C99 + OpenMP Kernel Source
+# 1. Loopty Native-C & Verified AOT Backend Helpers
 # ---------------------------------------------------------------------------
 
-_C_SOURCE: str = r"""
-#include <math.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+@lru_cache(maxsize=64)
+def _cached_uts_src_tgt_rows(
+    n_balls: int,
+    n_src_shared: int,
+    s_off_bytes: bytes | None,
+    t_off_bytes: bytes,
+    nt: int,
+) -> tuple[Any, Any]:
+    """Memoize immutable Loopty Rows CSR index tables across repeated calls."""
+    t_off = np.frombuffer(t_off_bytes, dtype=np.int64)
+    tgt_idx = np.arange(nt, dtype=np.int32)
+    tgt_rows = _make_uts_rows(t_off, tgt_idx)
+    if s_off_bytes is not None:
+        s_off = np.frombuffer(s_off_bytes, dtype=np.int64)
+        n_s = int(s_off[-1])
+        src_idx = np.arange(n_s, dtype=np.int32)
+        src_rows = _make_uts_rows(s_off, src_idx)
+    else:
+        s_off_exp = np.arange(
+            0, (n_balls + 1) * n_src_shared, n_src_shared, dtype=np.int64
+        )
+        src_idx = np.tile(np.arange(n_src_shared, dtype=np.int32), n_balls)
+        src_rows = _make_uts_rows(s_off_exp, src_idx)
+    return src_rows, tgt_rows
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846264338327950288
-#endif
 
-#define INV_4PI 0.0795774715459476678844418816862571810
-#define INV_8PI 0.0397887357729738339422209408431285905
-#define MAX_P_STACK 64
+def _build_uts_src_tgt_rows(
+    n_balls: int,
+    n_src_shared: int,
+    s_off: np.ndarray | None,
+    t_off: np.ndarray,
+    nt: int,
+) -> tuple[Any, Any]:
+    """Construct (or retrieve cached) Loopty Rows CSR indices for balls."""
+    if n_balls <= 4096:
+        t_b = np.ascontiguousarray(t_off, dtype=np.int64).tobytes()
+        s_b = (
+            None
+            if s_off is None
+            else np.ascontiguousarray(s_off, dtype=np.int64).tobytes()
+        )
+        return _cached_uts_src_tgt_rows(
+            int(n_balls), int(n_src_shared), s_b, t_b, int(nt)
+        )
+    tgt_idx = np.arange(nt, dtype=np.int32)
+    tgt_rows = _make_uts_rows(t_off, tgt_idx)
+    if s_off is not None:
+        n_s = int(s_off[-1])
+        src_idx = np.arange(n_s, dtype=np.int32)
+        src_rows = _make_uts_rows(s_off, src_idx)
+    else:
+        s_off_exp = np.arange(
+            0, (n_balls + 1) * n_src_shared, n_src_shared, dtype=np.int64
+        )
+        src_idx = np.tile(np.arange(n_src_shared, dtype=np.int32), n_balls)
+        src_rows = _make_uts_rows(s_off_exp, src_idx)
+    return src_rows, tgt_rows
 
-/* =========================================================================
- * Helper: Unconditionally stable Yukawa target ratios r_l(z) = i_l/i_{l-1}
- * and scaled i0_bar(z) = exp(-z) * i_0(z).
- * ========================================================================= */
-static void yukawa_target_ratios(
-    double z, int p, double *r_rat, double *i0_bar_out
-) {
-    if (z <= 1e-14) {
-        *i0_bar_out = 1.0;
-        for (int l = 0; l <= p; ++l) {
-            r_rat[l] = 0.0;
-        }
-        return;
+
+@lru_cache(maxsize=16)
+def _cached_uts_bound_plan(
+    kind: str,
+    parallel: bool,
+    has_ord1: bool,
+    n_balls: int,
+    n_src_shared: int,
+    n_src: int,
+    nt: int,
+    n_rec: int,
+    s_off_bytes: bytes | None,
+    t_off_bytes: bytes,
+    scalars: tuple[tuple[str, float], ...],
+) -> tuple[dict[str, np.ndarray], np.ndarray, Any]:
+    """Bind one Loopty polynomial TS kernel onto reusable staging buffers."""
+    src_rows, tgt_rows = _cached_uts_src_tgt_rows(
+        n_balls, n_src_shared, s_off_bytes, t_off_bytes, nt
+    )
+    l_vals, inv_l, inv_2lp3, inv_2lm1 = _cached_l_tables(n_rec)
+    bufs: dict[str, np.ndarray] = {
+        "centers": np.empty((n_balls, 3), dtype=np.float64),
+        "sources": np.empty((n_src, 3), dtype=np.float64),
+        "targets": np.empty((nt, 3), dtype=np.float64),
     }
-    if (z < 1e-4) {
-        double z2 = z * z;
-        *i0_bar_out = exp(-z) * (1.0 + z2 * (1.0 / 6.0 + z2 / 120.0));
-    } else {
-        *i0_bar_out = (-expm1(-2.0 * z)) / (2.0 * z);
+    is_vec = kind == "ts_elasticity_3d"
+    if is_vec:
+        bufs["forces"] = np.empty((n_src, 3), dtype=np.float64)
+        out_buf = np.empty((nt, 3), dtype=np.float64)
+    else:
+        bufs["charges"] = np.empty(n_src, dtype=np.float64)
+        out_buf = np.empty(nt, dtype=np.float64)
+        if kind.endswith("_full"):
+            bufs["normals"] = np.empty((n_src, 3), dtype=np.float64)
+            bufs["dipoles"] = np.empty(n_src, dtype=np.float64)
+    kw: dict[str, Any] = {
+        **bufs,
+        "src_idx": src_rows,
+        "tgt_idx": tgt_rows,
+        "l_vals": l_vals,
+        "inv_l": inv_l,
+        "out": out_buf,
     }
-    int l_start = p + 36;
-    int z_pad = (int)(1.5 * z) + 36;
-    if (z_pad > l_start) l_start = z_pad;
-    double r_next = 0.0;
-    r_rat[0] = 0.0;
-    for (int l = l_start; l >= 1; --l) {
-        double rl = z / ((double)(2 * l + 1) + z * r_next);
-        if (l <= p) {
-            r_rat[l] = rl;
-        }
-        r_next = rl;
+    if kind in (
+        "ts_biharmonic_3d_mono",
+        "ts_biharmonic_3d_full",
+        "ts_elasticity_3d",
+    ):
+        kw["inv_2lp3"] = inv_2lp3
+        kw["inv_2lm1"] = inv_2lm1
+    for sk, sv in scalars:
+        kw[sk] = sv
+    kern = _uts_kernel(kind, "<f8", parallel=parallel, has_ord1=has_ord1)
+    return bufs, out_buf, kern.bind(**kw)
+
+
+def _run_uts_poly_kernel(
+    kind: str,
+    *,
+    parallel: bool,
+    has_ord1: bool,
+    n_balls: int,
+    n_src_shared: int,
+    s_off: np.ndarray | None,
+    t_off: np.ndarray,
+    n_rec: int,
+    centers: np.ndarray,
+    sources: np.ndarray,
+    targets: np.ndarray,
+    charges: np.ndarray | None = None,
+    forces: np.ndarray | None = None,
+    normals: np.ndarray | None = None,
+    dipoles: np.ndarray | None = None,
+    scalars: tuple[tuple[str, float], ...] = (),
+) -> np.ndarray:
+    """Execute a Loopty polynomial TS kernel via cached bound plan or direct."""
+    n_src = int(sources.shape[0])
+    nt = int(targets.shape[0])
+    if n_balls <= 4096 and n_src <= 131072 and nt <= 131072:
+        t_b = np.ascontiguousarray(t_off, dtype=np.int64).tobytes()
+        s_b = (
+            None
+            if s_off is None
+            else np.ascontiguousarray(s_off, dtype=np.int64).tobytes()
+        )
+        bufs, out_buf, fn = _cached_uts_bound_plan(
+            kind,
+            bool(parallel),
+            bool(has_ord1),
+            int(n_balls),
+            int(n_src_shared),
+            n_src,
+            nt,
+            int(n_rec),
+            s_b,
+            t_b,
+            scalars,
+        )
+        np.copyto(bufs["centers"], centers)
+        np.copyto(bufs["sources"], sources)
+        np.copyto(bufs["targets"], targets)
+        if forces is not None:
+            np.copyto(bufs["forces"], forces)
+        if charges is not None:
+            np.copyto(bufs["charges"], charges)
+        if normals is not None and "normals" in bufs:
+            np.copyto(bufs["normals"], normals)
+        if dipoles is not None and "dipoles" in bufs:
+            np.copyto(bufs["dipoles"], dipoles)
+        fn()
+        return out_buf.copy()
+
+    src_rows, tgt_rows = _build_uts_src_tgt_rows(
+        n_balls, n_src_shared, s_off, t_off, nt
+    )
+    l_vals, inv_l, inv_2lp3, inv_2lm1 = _cached_l_tables(n_rec)
+    out = (
+        np.zeros((nt, 3), dtype=np.float64)
+        if kind == "ts_elasticity_3d"
+        else np.zeros(nt, dtype=np.float64)
+    )
+    kw: dict[str, Any] = {
+        "centers": centers,
+        "sources": sources,
+        "src_idx": src_rows,
+        "targets": targets,
+        "tgt_idx": tgt_rows,
+        "l_vals": l_vals,
+        "inv_l": inv_l,
+        "out": out,
     }
-}
-
-/* =========================================================================
- * Helper: Full-FP64 spherical Bessel j_l(z) via downward Miller recurrence.
- * ========================================================================= */
-static void spherical_jn_all(double z, int p, double *jl) {
-    if (z <= 1e-14) {
-        jl[0] = 1.0;
-        for (int l = 1; l <= p; ++l) jl[l] = 0.0;
-        return;
-    }
-    if (z < 1e-5) {
-        double z2 = z * z;
-        double term = 1.0;
-        for (int l = 0; l <= p; ++l) {
-            if (l > 0) term *= z / (double)(2 * l + 1);
-            double c1 = 2.0 * (double)(2 * l + 3);
-            double c2 = c1 * 4.0 * (double)(2 * l + 5);
-            jl[l] = term * (1.0 - z2 / c1 + (z2 * z2) / c2);
-        }
-        return;
-    }
-    int l_start = p + 32;
-    int z_pad = (int)(1.4 * z) + 32;
-    if (z_pad > l_start) l_start = z_pad;
-
-    double f_next = 0.0;
-    double f_curr = 1e-30;
-    double inv_z = 1.0 / z;
-    double f0 = 0.0, f1 = 0.0;
-
-    for (int l = l_start; l >= 1; --l) {
-        if (l <= p) jl[l] = f_curr;
-        if (l == 1) f1 = f_curr;
-        double f_prev = (double)(2 * l + 1) * inv_z * f_curr - f_next;
-        if (fabs(f_prev) > 1e100) {
-            double sc = 1e-100;
-            f_prev *= sc;
-            f_curr *= sc;
-            f1 *= sc;
-            for (int k = l; k <= p; ++k) jl[k] *= sc;
-        }
-        f_next = f_curr;
-        f_curr = f_prev;
-    }
-    f0 = f_curr;
-    jl[0] = f0;
-
-    double s = sin(z), c = cos(z);
-    double j0 = s * inv_z;
-    double j1 = (s * inv_z - c) * inv_z;
-    double scale = (fabs(f0) >= fabs(f1)) ? (j0 / f0) : (j1 / f1);
-    for (int l = 0; l <= p; ++l) {
-        jl[l] *= scale;
-    }
-}
-
-/* =========================================================================
- * Helper: Full-FP64 spherical Neumann y_l(z) via stable upward recurrence.
- * ========================================================================= */
-static void spherical_yn_all(double z, int p, double *yl) {
-    double inv_z = 1.0 / z;
-    double s = sin(z), c = cos(z);
-    yl[0] = -c * inv_z;
-    if (p == 0) return;
-    yl[1] = (-c * inv_z - s) * inv_z;
-    for (int l = 1; l < p; ++l) {
-        yl[l + 1] = (double)(2 * l + 1) * inv_z * yl[l] - yl[l - 1];
-    }
-}
-
-/* =========================================================================
- * Helper: Real Schmidt semi-normalized solid harmonics Phi_{l,m}(x, y, z)
- * for 0 <= l <= p, packed at index l*l + (l + m), and optional Cartesian
- * gradient grad_Phi via exact index-shift identities.
- * ========================================================================= */
-static void eval_solid_harmonics(
-    double x, double y, double z, int p,
-    double *ar_buf, double *ai_buf,
-    double *phi, double *gx, double *gy, double *gz
-) {
-    int stride = p + 1;
-    double r2 = x * x + y * y + z * z;
-    ar_buf[0] = 1.0;
-    ai_buf[0] = 0.0;
-
-    for (int m = 1; m <= p; ++m) {
-        double c = sqrt((double)(2 * m - 1) / (double)(2 * m));
-        double pr = ar_buf[(m - 1) * stride + (m - 1)];
-        double pi = ai_buf[(m - 1) * stride + (m - 1)];
-        ar_buf[m * stride + m] = c * (x * pr - y * pi);
-        ai_buf[m * stride + m] = c * (x * pi + y * pr);
-    }
-    for (int m = 0; m < p; ++m) {
-        double c = sqrt((double)(2 * m + 1));
-        ar_buf[(m + 1) * stride + m] = c * z * ar_buf[m * stride + m];
-        ai_buf[(m + 1) * stride + m] = c * z * ai_buf[m * stride + m];
-    }
-    for (int m = 0; m < p - 1; ++m) {
-        for (int l = m + 2; l <= p; ++l) {
-            double c1 = (double)(2 * l - 1);
-            double c2 = sqrt((double)((l - 1) * (l - 1) - m * m));
-            double inv_d = 1.0 / sqrt((double)(l * l - m * m));
-            int i0 = l * stride + m;
-            int i1 = (l - 1) * stride + m;
-            int i2 = (l - 2) * stride + m;
-            ar_buf[i0] = (c1 * z * ar_buf[i1] - c2 * r2 * ar_buf[i2]) * inv_d;
-            ai_buf[i0] = (c1 * z * ai_buf[i1] - c2 * r2 * ai_buf[i2]) * inv_d;
-        }
-    }
-
-    const double sq2 = 1.4142135623730950488;
-    for (int l = 0; l <= p; ++l) {
-        int base = l * l + l;
-        phi[base] = ar_buf[l * stride];
-        for (int m = 1; m <= l; ++m) {
-            phi[base + m] = sq2 * ar_buf[l * stride + m];
-            phi[base - m] = sq2 * ai_buf[l * stride + m];
-        }
-    }
-
-    if (gx == NULL) return;
-
-    for (int l = 0; l <= p; ++l) {
-        int base = l * l + l;
-        for (int m = 0; m <= l; ++m) {
-            double azr = 0.0, azi = 0.0;
-            if (l - 1 >= m) {
-                double cz = sqrt((double)(l * l - m * m));
-                azr = cz * ar_buf[(l - 1) * stride + m];
-                azi = cz * ai_buf[(l - 1) * stride + m];
-            }
-            double apr = 0.0, api = 0.0;
-            if (l - m >= 2) {
-                double cp = -sqrt((double)((l - m) * (l - m - 1)));
-                apr = cp * ar_buf[(l - 1) * stride + (m + 1)];
-                api = cp * ai_buf[(l - 1) * stride + (m + 1)];
-            }
-            double amr = 0.0, ami = 0.0;
-            if (m == 0) {
-                if (l >= 2) {
-                    double cm = -sqrt((double)(l * (l - 1)));
-                    amr = cm * ar_buf[(l - 1) * stride + 1];
-                    ami = -cm * ai_buf[(l - 1) * stride + 1];
-                }
-            } else {
-                double cm = sqrt((double)((l + m) * (l + m - 1)));
-                amr = cm * ar_buf[(l - 1) * stride + (m - 1)];
-                ami = cm * ai_buf[(l - 1) * stride + (m - 1)];
-            }
-            double axr = 0.5 * (apr + amr);
-            double axi = 0.5 * (api + ami);
-            /* ay = -0.5i * (ap - am) */
-            double ayr = 0.5 * (api - ami);
-            double ayi = -0.5 * (apr - amr);
-
-            if (m == 0) {
-                gx[base] = axr;
-                gy[base] = ayr;
-                gz[base] = azr;
-            } else {
-                gx[base + m] = sq2 * axr;
-                gy[base + m] = sq2 * ayr;
-                gz[base + m] = sq2 * azr;
-                gx[base - m] = sq2 * axi;
-                gy[base - m] = sq2 * ayi;
-                gz[base - m] = sq2 * azi;
-            }
-        }
-    }
-}
-
-/* Helper to read A_{l,m} for signed m in [-l, l] */
-static inline void get_A_signed(
-    const double *ar, const double *ai, int stride, int l, int m,
-    double *re, double *im
-) {
-    if (l < 0 || m > l || m < -l) {
-        *re = 0.0;
-        *im = 0.0;
-        return;
-    }
-    if (m >= 0) {
-        *re = ar[l * stride + m];
-        *im = ai[l * stride + m];
-    } else {
-        int am = -m;
-        double sgn = (am & 1) ? -1.0 : 1.0;
-        *re = sgn * ar[l * stride + am];
-        *im = -sgn * ai[l * stride + am];
-    }
-}
-
-static inline void get_dz_A(
-    const double *ar, const double *ai, int stride, int l, int m,
-    double *re, double *im
-) {
-    if (l - 1 < abs(m)) { *re = 0.0; *im = 0.0; return; }
-    double c = sqrt((double)(l * l - m * m));
-    double rr, ii;
-    get_A_signed(ar, ai, stride, l - 1, m, &rr, &ii);
-    *re = c * rr;
-    *im = c * ii;
-}
-
-static inline void get_dp_A(
-    const double *ar, const double *ai, int stride, int l, int m,
-    double *re, double *im
-) {
-    if (l - 1 < abs(m + 1)) { *re = 0.0; *im = 0.0; return; }
-    double c = -sqrt((double)((l - m) * (l - m - 1)));
-    double rr, ii;
-    get_A_signed(ar, ai, stride, l - 1, m + 1, &rr, &ii);
-    *re = c * rr;
-    *im = c * ii;
-}
-
-static inline void get_dm_A(
-    const double *ar, const double *ai, int stride, int l, int m,
-    double *re, double *im
-) {
-    if (l - 1 < abs(m - 1)) { *re = 0.0; *im = 0.0; return; }
-    double c = sqrt((double)((l + m) * (l + m - 1)));
-    double rr, ii;
-    get_A_signed(ar, ai, stride, l - 1, m - 1, &rr, &ii);
-    *re = c * rr;
-    *im = c * ii;
-}
-
-static void eval_solid_harmonics_hess(
-    double x, double y, double z, int p,
-    double *ar_buf, double *ai_buf,
-    double *phi, double *gx, double *gy, double *gz,
-    double *hxx, double *hxy, double *hxz,
-    double *hyy, double *hyz, double *hzz
-) {
-    eval_solid_harmonics(x, y, z, p, ar_buf, ai_buf, phi, gx, gy, gz);
-    int stride = p + 1;
-    const double sq2 = 1.4142135623730950488;
-
-    for (int l = 0; l <= p; ++l) {
-        int base = l * l + l;
-        for (int m = 0; m <= l; ++m) {
-            double azzr = 0.0, azzi = 0.0;
-            double apzr = 0.0, apzi = 0.0;
-            double amzr = 0.0, amzi = 0.0;
-            if (l - 1 >= m) {
-                double cz = sqrt((double)(l * l - m * m));
-                double r0, i0;
-                get_dz_A(ar_buf, ai_buf, stride, l - 1, m, &r0, &i0);
-                azzr = cz * r0; azzi = cz * i0;
-                get_dp_A(ar_buf, ai_buf, stride, l - 1, m, &r0, &i0);
-                apzr = cz * r0; apzi = cz * i0;
-                get_dm_A(ar_buf, ai_buf, stride, l - 1, m, &r0, &i0);
-                amzr = cz * r0; amzi = cz * i0;
-            }
-            double axzr = 0.5 * (apzr + amzr);
-            double axzi = 0.5 * (apzi + amzi);
-            double ayzr = 0.5 * (apzi - amzi);
-            double ayzi = -0.5 * (apzr - amzr);
-
-            double appr = 0.0, appi = 0.0;
-            if (l - m >= 2) {
-                double cp = -sqrt((double)((l - m) * (l - m - 1)));
-                double r0, i0;
-                get_dp_A(ar_buf, ai_buf, stride, l - 1, m + 1, &r0, &i0);
-                appr = cp * r0; appi = cp * i0;
-            }
-            double ammr = 0.0, ammi = 0.0;
-            double apmr = 0.0, apmi = 0.0;
-            if (l + m >= 2) {
-                double cm = sqrt((double)((l + m) * (l + m - 1)));
-                double r0, i0;
-                get_dm_A(ar_buf, ai_buf, stride, l - 1, m - 1, &r0, &i0);
-                ammr = cm * r0; ammi = cm * i0;
-                get_dp_A(ar_buf, ai_buf, stride, l - 1, m - 1, &r0, &i0);
-                apmr = cm * r0; apmi = cm * i0;
-            }
-            double axxr = 0.25 * (appr + 2.0 * apmr + ammr);
-            double axxi = 0.25 * (appi + 2.0 * apmi + ammi);
-            double ayyr = -0.25 * (appr - 2.0 * apmr + ammr);
-            double ayyi = -0.25 * (appi - 2.0 * apmi + ammi);
-            /* axy = -0.25i * (app - amm) */
-            double axyr = 0.25 * (appi - ammi);
-            double axyi = -0.25 * (appr - ammr);
-
-            if (m == 0) {
-                hxx[base] = axxr; hxy[base] = axyr; hxz[base] = axzr;
-                hyy[base] = ayyr; hyz[base] = ayzr; hzz[base] = azzr;
-            } else {
-                hxx[base + m] = sq2 * axxr;
-                hxy[base + m] = sq2 * axyr;
-                hxz[base + m] = sq2 * axzr;
-                hyy[base + m] = sq2 * ayyr;
-                hyz[base + m] = sq2 * ayzr;
-                hzz[base + m] = sq2 * azzr;
-                hxx[base - m] = sq2 * axxi;
-                hxy[base - m] = sq2 * axyi;
-                hxz[base - m] = sq2 * axzi;
-                hyy[base - m] = sq2 * ayyi;
-                hyz[base - m] = sq2 * ayzi;
-                hzz[base - m] = sq2 * azzi;
-            }
-        }
-    }
-}
-
-/* =========================================================================
- * 1. Target-Specific O(p): Laplace & Anisotropic Diffusion
- *    aniso_mat != NULL applies whitening u' = M*u, v' = M*v, n' = M*n
- * ========================================================================= */
-void ts_laplace_3d(
-    int n_balls, int order,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    const double *aniso_mat, double prefactor,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int use_aniso = (aniso_mat != NULL);
-    double m00 = 1.0, m01 = 0.0, m02 = 0.0;
-    double m10 = 0.0, m11 = 1.0, m12 = 0.0;
-    double m20 = 0.0, m21 = 0.0, m22 = 1.0;
-    if (use_aniso) {
-        m00 = aniso_mat[0]; m01 = aniso_mat[1]; m02 = aniso_mat[2];
-        m10 = aniso_mat[3]; m11 = aniso_mat[4]; m12 = aniso_mat[5];
-        m20 = aniso_mat[6]; m21 = aniso_mat[7]; m22 = aniso_mat[8];
-    }
-
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        for (int it = t0; it < t1; ++it) {
-            double ux0 = targets[3 * it + 0] - cx;
-            double uy0 = targets[3 * it + 1] - cy;
-            double uz0 = targets[3 * it + 2] - cz;
-            double ux = use_aniso ? (m00 * ux0 + m01 * uy0 + m02 * uz0) : ux0;
-            double uy = use_aniso ? (m10 * ux0 + m11 * uy0 + m12 * uz0) : uy0;
-            double uz = use_aniso ? (m20 * ux0 + m21 * uy0 + m22 * uz0) : uz0;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            double acc = 0.0;
-
-            for (int j = s0; j < s1; ++j) {
-                double vx0 = sources[3 * j + 0] - cx;
-                double vy0 = sources[3 * j + 1] - cy;
-                double vz0 = sources[3 * j + 2] - cz;
-                double vx = use_aniso ? (m00 * vx0 + m01 * vy0 + m02 * vz0) : vx0;
-                double vy = use_aniso ? (m10 * vx0 + m11 * vy0 + m12 * vz0) : vy0;
-                double vz = use_aniso ? (m20 * vx0 + m21 * vy0 + m22 * vz0) : vz0;
-
-                double R2 = vx * vx + vy * vy + vz * vz;
-                double invR2 = 1.0 / R2;
-                double invR = sqrt(invR2);
-                double alpha = (ux * vx + uy * vy + uz * vz) * invR2;
-                double rho2 = r2 * invR2;
-
-                double sm2 = 1.0;
-                double sm1 = alpha;
-                double sum_s = (order >= 1) ? (1.0 + alpha) : 1.0;
-
-                if (!has_dip) {
-                    for (int l = 2; l <= order; ++l) {
-                        double sl = ((double)(2 * l - 1) * alpha * sm1
-                                   - (double)(l - 1) * rho2 * sm2) / (double)l;
-                        sum_s += sl;
-                        sm2 = sm1;
-                        sm1 = sl;
-                    }
-                    acc += charges[j] * invR * sum_s;
-                } else {
-                    double dm1 = 1.0;
-                    double sum_du = (order >= 1) ? 1.0 : 0.0;
-                    double sum_dv = 1.0; /* l=0 has D_1 = 1 */
-                    if (order >= 1) {
-                        double d2 = alpha * 1.0 + 2.0 * alpha;
-                        sum_dv += d2;
-                        dm1 = d2; /* D_2 */
-                    }
-                    for (int l = 2; l <= order; ++l) {
-                        double sl = ((double)(2 * l - 1) * alpha * sm1
-                                   - (double)(l - 1) * rho2 * sm2) / (double)l;
-                        sum_s += sl;
-                        /* dm1 is currently D_l */
-                        sum_du += dm1;
-                        double d_next = alpha * dm1 + (double)(l + 1) * sl;
-                        sum_dv += d_next;
-                        dm1 = d_next;
-                        sm2 = sm1;
-                        sm1 = sl;
-                    }
-                    double nx0 = normals[3 * j + 0];
-                    double ny0 = normals[3 * j + 1];
-                    double nz0 = normals[3 * j + 2];
-                    double nx = use_aniso
-                        ? (m00 * nx0 + m01 * ny0 + m02 * nz0) : nx0;
-                    double ny = use_aniso
-                        ? (m10 * nx0 + m11 * ny0 + m12 * nz0) : ny0;
-                    double nz = use_aniso
-                        ? (m20 * nx0 + m21 * ny0 + m22 * nz0) : nz0;
-                    double nu = nx * ux + ny * uy + nz * uz;
-                    double nv = nx * vx + ny * vy + nz * vz;
-                    double mono = (charges != NULL)
-                        ? (charges[j] * invR * sum_s) : 0.0;
-                    double dip = dipoles[j] * (invR * invR2)
-                        * (sum_du * nu - sum_dv * nv);
-                    acc += mono + dip;
-                }
-            }
-            out[it] = prefactor * acc;
-        }
-    }
-}
-
-/* =========================================================================
- * 2. Target-Specific O(p): Yukawa & Advection-Diffusion
- *    drift != NULL applies gauge exp(b . (u - v)) with kappa = ||b||.
- * ========================================================================= */
-void ts_yukawa_3d(
-    int n_balls, int order, double kappa,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    const double *drift,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int has_drift = (drift != NULL);
-    double bx = has_drift ? drift[0] : 0.0;
-    double by = has_drift ? drift[1] : 0.0;
-    double bz = has_drift ? drift[2] : 0.0;
-
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double r_rat[MAX_P_STACK + 4];
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-            double z = kappa * r;
-            double i0_bar = 1.0;
-            yukawa_target_ratios(z, order, r_rat, &i0_bar);
-
-            double gauge_u = has_drift ? exp(bx * ux + by * uy + bz * uz) : 1.0;
-            double acc = 0.0;
-
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double R = sqrt(vx * vx + vy * vy + vz * vz);
-                double inv_R = 1.0 / R;
-                double vhx = vx * inv_R, vhy = vy * inv_R, vhz = vz * inv_R;
-                double t = uhx * vhx + uhy * vhy + uhz * vhz;
-                double Z = kappa * R;
-                double inv_Z = 1.0 / Z;
-
-                double gauge_v = has_drift
-                    ? exp(-(bx * vx + by * vy + bz * vz)) : 1.0;
-                double w_l = i0_bar * inv_Z * exp(-kappa * (R - r));
-                double q_curr = 1.0 + inv_Z; /* q_1 */
-
-                double p_m2 = 1.0;
-                double p_m1 = t;
-                double pp_m1 = 0.0;
-
-                double sum_m = w_l; /* l = 0: (2*0+1) * w_0 * P_0 */
-                double sum_d = 0.0;
-                double nv = 0.0, nu_perp = 0.0, bn = 0.0;
-                if (has_dip) {
-                    double nx = normals[3 * j + 0];
-                    double ny = normals[3 * j + 1];
-                    double nz = normals[3 * j + 2];
-                    nv = nx * vhx + ny * vhy + nz * vhz;
-                    double nu = nx * uhx + ny * uhy + nz * uhz;
-                    nu_perp = (nu - t * nv) * inv_R;
-                    bn = has_drift ? (bx * nx + by * ny + bz * nz) : 0.0;
-                    sum_d = w_l * (-kappa * q_curr) * nv; /* l = 0 */
-                }
-
-                for (int l = 1; l <= order; ++l) {
-                    double pl = (l == 1) ? t : (((double)(2 * l - 1) * t * p_m1
-                                - (double)(l - 1) * p_m2) / (double)l);
-                    w_l *= r_rat[l] * q_curr;
-                    double q_next = (double)(2 * l + 1) * inv_Z + 1.0 / q_curr;
-                    double term = (double)(2 * l + 1) * w_l;
-                    sum_m += term * pl;
-
-                    if (has_dip) {
-                        double ppl = (l == 1) ? 1.0 : (t * pp_m1 + (double)l * p_m1);
-                        double rad = ((double)l * inv_R - kappa * q_next) * nv;
-                        sum_d += term * (rad * pl + nu_perp * ppl);
-                        pp_m1 = ppl;
-                    }
-                    if (l >= 2) {
-                        p_m2 = p_m1;
-                        p_m1 = pl;
-                    }
-                    q_curr = q_next;
-                }
-                double mono = (charges != NULL) ? (charges[j] * sum_m) : 0.0;
-                double dip = 0.0;
-                if (has_dip) {
-                    dip = dipoles[j] * (sum_d - bn * sum_m);
-                }
-                acc += gauge_v * (mono + dip);
-            }
-            out[it] = (kappa * INV_4PI) * gauge_u * acc;
-        }
-    }
-}
-
-/* =========================================================================
- * 3. Target-Specific O(p): 3D Helmholtz (complex)
- * ========================================================================= */
-void ts_helmholtz_3d(
-    int n_balls, int order, double wavenumber,
-    const double *centers,
-    const double *sources, const double *charges_re, const double *charges_im,
-    const double *normals, const double *dipoles_re, const double *dipoles_im,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out_re, double *out_im
-) {
-    int has_dip = (normals != NULL && dipoles_re != NULL);
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double jl_r[MAX_P_STACK + 4];
-        double jl_R[MAX_P_STACK + 4];
-        double yl_R[MAX_P_STACK + 4];
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-            spherical_jn_all(wavenumber * r, order, jl_r);
-
-            double acc_re = 0.0, acc_im = 0.0;
-            int p_src = has_dip ? (order + 1) : order;
-
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double R = sqrt(vx * vx + vy * vy + vz * vz);
-                double inv_R = 1.0 / R;
-                double vhx = vx * inv_R, vhy = vy * inv_R, vhz = vz * inv_R;
-                double t = uhx * vhx + uhy * vhy + uhz * vhz;
-
-                double Z = wavenumber * R;
-                spherical_jn_all(Z, p_src, jl_R);
-                spherical_yn_all(Z, p_src, yl_R);
-
-                double p_m2 = 1.0, p_m1 = t, pp_m1 = 0.0;
-                double sm_re = jl_r[0] * jl_R[0];
-                double sm_im = jl_r[0] * yl_R[0];
-                double sd_re = 0.0, sd_im = 0.0;
-                double nv = 0.0, nu_perp = 0.0;
-
-                if (has_dip) {
-                    double nx = normals[3 * j + 0];
-                    double ny = normals[3 * j + 1];
-                    double nz = normals[3 * j + 2];
-                    nv = nx * vhx + ny * vhy + nz * vhz;
-                    double nu = nx * uhx + ny * uhy + nz * uhz;
-                    nu_perp = (nu - t * nv) * inv_R;
-                    sd_re = jl_r[0] * (-wavenumber * jl_R[1]) * nv;
-                    sd_im = jl_r[0] * (-wavenumber * yl_R[1]) * nv;
-                }
-
-                for (int l = 1; l <= order; ++l) {
-                    double pl = (l == 1) ? t : (((double)(2 * l - 1) * t * p_m1
-                                - (double)(l - 1) * p_m2) / (double)l);
-                    double fac = (double)(2 * l + 1) * jl_r[l];
-                    sm_re += fac * jl_R[l] * pl;
-                    sm_im += fac * yl_R[l] * pl;
-                    if (has_dip) {
-                        double ppl = (l == 1) ? 1.0 : (t * pp_m1 + (double)l * p_m1);
-                        double dhr = ((double)l * inv_R) * jl_R[l]
-                            - wavenumber * jl_R[l + 1];
-                        double dhi = ((double)l * inv_R) * yl_R[l]
-                            - wavenumber * yl_R[l + 1];
-                        sd_re += fac * (dhr * nv * pl + jl_R[l] * nu_perp * ppl);
-                        sd_im += fac * (dhi * nv * pl + yl_R[l] * nu_perp * ppl);
-                        pp_m1 = ppl;
-                    }
-                    if (l >= 2) {
-                        p_m2 = p_m1;
-                        p_m1 = pl;
-                    }
-                }
-                /* Multiply sum by (i * k / 4pi) => (-k/4pi * im, +k/4pi * re) */
-                if (charges_re != NULL) {
-                    double qr = charges_re[j];
-                    double qi = (charges_im != NULL) ? charges_im[j] : 0.0;
-                    acc_re += qr * (-sm_im) - qi * sm_re;
-                    acc_im += qr * sm_re + qi * (-sm_im);
-                }
-                if (has_dip) {
-                    double dr = dipoles_re[j];
-                    double di = (dipoles_im != NULL) ? dipoles_im[j] : 0.0;
-                    acc_re += dr * (-sd_im) - di * sd_re;
-                    acc_im += dr * sd_re + di * (-sd_im);
-                }
-            }
-            double pref = wavenumber * INV_4PI;
-            out_re[it] = pref * acc_re;
-            out_im[it] = pref * acc_im;
-        }
-    }
-}
-
-/* =========================================================================
- * 4. Target-Specific O(p): 3D Biharmonic (G = -r / (8 pi))
- * ========================================================================= */
-void ts_biharmonic_3d(
-    int n_balls, int order,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            double acc = 0.0;
-
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double R2 = vx * vx + vy * vy + vz * vz;
-                double invR2 = 1.0 / R2;
-                double R = sqrt(R2);
-                double invR = 1.0 / R;
-                double alpha = (ux * vx + uy * vy + uz * vz) * invR2;
-                double rho2 = r2 * invR2;
-
-                double sm2 = 1.0;
-                double sm1 = alpha;
-                /* l = 0: (rho2/3 - 1/(-1)) * 1 = rho2/3 + 1 */
-                double sum_m = rho2 / 3.0 + 1.0;
-                double sum_du = 0.0;
-                /* l = 0 dipole v-term: rho2/3 - 1 */
-                double sum_dv = rho2 / 3.0 - 1.0;
-
-                double d_curr = 1.0; /* D_1 */
-                if (order >= 1) {
-                    double w1 = rho2 / 5.0 - 1.0;
-                    sum_m += w1 * alpha;
-                    if (has_dip) {
-                        double d_next = alpha * d_curr + 2.0 * alpha; /* D_2 */
-                        sum_du += w1 * d_curr;
-                        sum_dv += (rho2 / 5.0) * d_next - (d_next - 2.0 * alpha);
-                        d_curr = d_next;
-                    }
-                }
-                for (int l = 2; l <= order; ++l) {
-                    double sl = ((double)(2 * l - 1) * alpha * sm1
-                               - (double)(l - 1) * rho2 * sm2) / (double)l;
-                    double c_hi = rho2 / (double)(2 * l + 3);
-                    double c_lo = 1.0 / (double)(2 * l - 1);
-                    sum_m += (c_hi - c_lo) * sl;
-                    if (has_dip) {
-                        double d_next = alpha * d_curr + (double)(l + 1) * sl;
-                        sum_du += (c_hi - c_lo) * d_curr;
-                        sum_dv += c_hi * d_next - c_lo * (d_next - 2.0 * sl);
-                        d_curr = d_next;
-                    }
-                    sm2 = sm1;
-                    sm1 = sl;
-                }
-                double mono = (charges != NULL) ? (charges[j] * R * sum_m) : 0.0;
-                double dip = 0.0;
-                if (has_dip) {
-                    double nx = normals[3 * j + 0];
-                    double ny = normals[3 * j + 1];
-                    double nz = normals[3 * j + 2];
-                    double nu = nx * ux + ny * uy + nz * uz;
-                    double nv = nx * vx + ny * vy + nz * vz;
-                    dip = dipoles[j] * invR * (sum_du * nu - sum_dv * nv);
-                }
-                acc += mono + dip;
-            }
-            out[it] = -INV_8PI * acc;
-        }
-    }
-}
-
-/* =========================================================================
- * 5. Target-Specific O(p): 3D Modified Biharmonic (Laplace - Yukawa) / k^2
- * ========================================================================= */
-void ts_modified_biharmonic_3d(
-    int n_balls, int order, double kappa,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    double inv_k2 = 1.0 / (kappa * kappa);
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double r_rat[MAX_P_STACK + 4];
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            double r = sqrt(r2);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-            double i0_bar = 1.0;
-            yukawa_target_ratios(kappa * r, order, r_rat, &i0_bar);
-
-            double acc = 0.0;
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double R2 = vx * vx + vy * vy + vz * vz;
-                double invR2 = 1.0 / R2;
-                double R = sqrt(R2);
-                double invR = 1.0 / R;
-                double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-                double t = uhx * vhx + uhy * vhy + uhz * vhz;
-                double alpha = (ux * vx + uy * vy + uz * vz) * invR2;
-                double rho2 = r2 * invR2;
-
-                double Z = kappa * R;
-                double inv_Z = 1.0 / Z;
-                double w_l = i0_bar * inv_Z * exp(-kappa * (R - r));
-                double q_curr = 1.0 + inv_Z;
-
-                /* Laplace part */
-                double sm2 = 1.0, sm1 = alpha;
-                double lap_m = (order >= 1) ? (1.0 + alpha) : 1.0;
-                double d_curr = 1.0;
-                double lap_du = (order >= 1) ? 1.0 : 0.0;
-                double lap_dv = 1.0;
-                if (has_dip && order >= 1) {
-                    double d2 = 3.0 * alpha;
-                    lap_dv += d2;
-                    d_curr = d2;
-                }
-
-                /* Yukawa part */
-                double p_m2 = 1.0, p_m1 = t, pp_m1 = 0.0;
-                double yuk_m = w_l;
-                double yuk_d = 0.0;
-                double nv_hat = 0.0, nu_perp = 0.0;
-                double nu = 0.0, nv = 0.0;
-                if (has_dip) {
-                    double nx = normals[3 * j + 0];
-                    double ny = normals[3 * j + 1];
-                    double nz = normals[3 * j + 2];
-                    nu = nx * ux + ny * uy + nz * uz;
-                    nv = nx * vx + ny * vy + nz * vz;
-                    nv_hat = nv * invR;
-                    nu_perp = (nx * uhx + ny * uhy + nz * uhz - t * nv_hat) * invR;
-                    yuk_d = w_l * (-kappa * q_curr) * nv_hat;
-                }
-
-                for (int l = 1; l <= order; ++l) {
-                    double pl = (l == 1) ? t : (((double)(2 * l - 1) * t * p_m1
-                                - (double)(l - 1) * p_m2) / (double)l);
-                    w_l *= r_rat[l] * q_curr;
-                    double q_next = (double)(2 * l + 1) * inv_Z + 1.0 / q_curr;
-                    double term = (double)(2 * l + 1) * w_l;
-                    yuk_m += term * pl;
-
-                    if (l >= 2) {
-                        double sl = ((double)(2 * l - 1) * alpha * sm1
-                                   - (double)(l - 1) * rho2 * sm2) / (double)l;
-                        lap_m += sl;
-                        if (has_dip) {
-                            lap_du += d_curr;
-                            double d_next = alpha * d_curr + (double)(l + 1) * sl;
-                            lap_dv += d_next;
-                            d_curr = d_next;
-                        }
-                        sm2 = sm1;
-                        sm1 = sl;
-                    }
-                    if (has_dip) {
-                        double ppl = (l == 1) ? 1.0 : (t * pp_m1 + (double)l * p_m1);
-                        double rad = ((double)l * invR - kappa * q_next) * nv_hat;
-                        yuk_d += term * (rad * pl + nu_perp * ppl);
-                        pp_m1 = ppl;
-                    }
-                    if (l >= 2) {
-                        p_m2 = p_m1;
-                        p_m1 = pl;
-                    }
-                    q_curr = q_next;
-                }
-
-                double mono = (charges != NULL)
-                    ? (charges[j] * (invR * lap_m - kappa * yuk_m))
-                    : 0.0;
-                double dip = 0.0;
-                if (has_dip) {
-                    double lap_dip = (invR * invR2) * (lap_du * nu - lap_dv * nv);
-                    dip = dipoles[j] * (lap_dip - kappa * yuk_d);
-                }
-                acc += mono + dip;
-            }
-            out[it] = (INV_4PI * inv_k2) * acc;
-        }
-    }
-}
-
-/* =========================================================================
- * 6. Target-Specific O(p): 3D Stokeslet & 3D Navier Kelvinlet (3x3)
- *    Exact symmetric 4-scalar-accumulator recurrence (S_l, D_l, E_l).
- * ========================================================================= */
-void ts_elasticity_3d(
-    int n_balls, int order, double c1, double c2,
-    const double *centers,
-    const double *sources, const double *forces,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    double c12 = c1 + c2;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            double ox = 0.0, oy = 0.0, oz = 0.0;
-
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double fx = forces[3 * j + 0];
-                double fy = forces[3 * j + 1];
-                double fz = forces[3 * j + 2];
-
-                double R2 = vx * vx + vy * vy + vz * vz;
-                double invR2 = 1.0 / R2;
-                double invR = sqrt(invR2);
-                double invR3 = invR * invR2;
-                double alpha = (ux * vx + uy * vy + uz * vz) * invR2;
-                double rho2 = r2 * invR2;
-
-                /* l = 0: S_0 = 1, D_0 = 0, E_0 = 0 */
-                double a_I = c12 - (2.0 / 3.0) * c2;
-                double a_vv = 0.0;
-                double a_uv = 0.0;
-                double a_uu = 0.0;
-
-                double s_m2 = 1.0; /* S_0 */
-                double s_m1 = alpha; /* S_1 */
-                double d_m1 = 0.0; /* D_0 */
-                double d_cur = 1.0; /* D_1 */
-                double e_m2 = 0.0; /* E_0 */
-                double e_m1 = 0.0; /* E_1 */
-
-                if (order >= 1) {
-                    /* l = 1: S_1=alpha, D_1=1, D_0=0, E_1=0 */
-                    double coef = c2 / 5.0;
-                    a_I += c12 * alpha - coef * (2.0 * alpha);
-                    a_uv -= coef * 2.0;
-                }
-
-                for (int l = 2; l <= order + 2; ++l) {
-                    double s_cur = ((double)(2 * l - 1) * alpha * s_m1
-                                  - (double)(l - 1) * rho2 * s_m2) / (double)l;
-                    double d_next = alpha * d_cur + (double)l * s_m1; /* D_l */
-                    double e_cur = alpha * e_m1 + (double)(l + 1) * d_cur; /* E_l */
-                    /* d_cur=D_{l-1}, d_next=D_l; e_m1=E_{l-1}, e_m2=E_{l-2} */
-
-                    if (l <= order) {
-                        double c_hi = c2 / (double)(2 * l + 3);
-                        a_I += c12 * s_cur - c_hi * (2.0 * s_cur - rho2 * d_cur);
-                        a_vv -= c_hi * (rho2 * e_cur);
-                        a_uv -= c_hi * (2.0 * d_next - rho2 * e_m1);
-                        a_uu -= c_hi * (rho2 * e_m2 - 4.0 * d_cur);
-                    }
-                    /* Harmonic H(S_l) term active for all l in [2, order + 2] */
-                    double c_lo = c2 / (double)(2 * l - 1);
-                    a_I -= c_lo * d_cur;
-                    a_vv += c_lo * e_cur;
-                    a_uv -= c_lo * e_m1;
-                    a_uu += c_lo * e_m2;
-
-                    s_m2 = s_m1;
-                    s_m1 = s_cur;
-                    d_m1 = d_cur;
-                    d_cur = d_next;
-                    e_m2 = e_m1;
-                    e_m1 = e_cur;
-                }
-                (void)d_m1;
-
-                a_I *= invR;
-                a_vv *= invR3;
-                a_uv *= invR3;
-                a_uu *= invR3;
-
-                double uf = ux * fx + uy * fy + uz * fz;
-                double vf = vx * fx + vy * fy + vz * fz;
-                double cu = a_uu * uf + a_uv * vf;
-                double cv = a_uv * uf + a_vv * vf;
-                ox += a_I * fx + cu * ux + cv * vx;
-                oy += a_I * fy + cu * uy + cv * vy;
-                oz += a_I * fz + cu * uz + cv * vz;
-            }
-            out[3 * it + 0] = ox;
-            out[3 * it + 1] = oy;
-            out[3 * it + 2] = oz;
-        }
-    }
-}
-
-/* =========================================================================
- * 7. Target-Specific O(p): Fractional Laplacian via Gegenbauer C_l^(lambda)
- * ========================================================================= */
-void ts_fractional_laplacian_3d(
-    int n_balls, int order, double lam, double c_s,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    double two_lam = 2.0 * lam;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            double acc = 0.0;
-
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double R2 = vx * vx + vy * vy + vz * vz;
-                double invR2 = 1.0 / R2;
-                double r_pow = pow(R2, -lam);
-                double alpha = (ux * vx + uy * vy + uz * vz) * invR2;
-                double rho2 = r2 * invR2;
-
-                double sm2 = 1.0;
-                double sm1 = two_lam * alpha;
-                double sum_s = (order >= 1) ? (1.0 + sm1) : 1.0;
-
-                if (!has_dip) {
-                    for (int l = 2; l <= order; ++l) {
-                        double sl = (
-                            2.0 * ((double)l + lam - 1.0) * alpha * sm1
-                            - ((double)l + two_lam - 2.0) * rho2 * sm2
-                        ) / (double)l;
-                        sum_s += sl;
-                        sm2 = sm1;
-                        sm1 = sl;
-                    }
-                    acc += charges[j] * r_pow * sum_s;
-                } else {
-                    double d_cur = two_lam; /* D_1 = 2*lam */
-                    double sum_du = (order >= 1) ? d_cur : 0.0;
-                    double sum_dv = d_cur; /* l=0 uses D_1 */
-                    if (order >= 1) {
-                        double d2 = alpha * d_cur + (1.0 + two_lam) * sm1;
-                        sum_dv += d2;
-                        d_cur = d2; /* D_2 */
-                    }
-                    for (int l = 2; l <= order; ++l) {
-                        double sl = (
-                            2.0 * ((double)l + lam - 1.0) * alpha * sm1
-                            - ((double)l + two_lam - 2.0) * rho2 * sm2
-                        ) / (double)l;
-                        sum_s += sl;
-                        sum_du += d_cur;
-                        double d_next = alpha * d_cur + ((double)l + two_lam) * sl;
-                        sum_dv += d_next;
-                        d_cur = d_next;
-                        sm2 = sm1;
-                        sm1 = sl;
-                    }
-                    double nx = normals[3 * j + 0];
-                    double ny = normals[3 * j + 1];
-                    double nz = normals[3 * j + 2];
-                    double nu = nx * ux + ny * uy + nz * uz;
-                    double nv = nx * vx + ny * vy + nz * vz;
-                    double mono = (charges != NULL)
-                        ? (charges[j] * r_pow * sum_s) : 0.0;
-                    double dip = dipoles[j] * (r_pow * invR2)
-                        * (sum_du * nu - sum_dv * nv);
-                    acc += mono + dip;
-                }
-            }
-            out[it] = c_s * acc;
-        }
-    }
-}
-
-/* =========================================================================
- * 8. Target-Specific O(p): Automatic Formula-Free Piecewise-Chebyshev Table
- *    (Scalar monopole + optional normal dipole, ZERO quadrature at runtime!)
- * ========================================================================= */
-void ts_auto_zonal_scalar_3d(
-    int n_balls, int order, int n_panels, int n_r, int n_R, double r_max,
-    const double *panel_edges,
-    const double *coeffs, const double *dcoeffs_dR,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL && dcoeffs_dR != NULL);
-    int n_l = order + 1;
-    int stride_l = n_r * n_R;
-    int stride_k = n_l * stride_l;
-    int a_stride_k = n_l * n_R;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double *A_tab = (double *)malloc(
-            (size_t)(n_panels * a_stride_k) * sizeof(double)
-        );
-        double *dA_tab = has_dip
-            ? (double *)malloc((size_t)(n_panels * a_stride_k) * sizeof(double))
-            : NULL;
-        double *Tr = (double *)malloc((size_t)n_r * sizeof(double));
-        double *TR = (double *)malloc((size_t)n_R * sizeof(double));
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-
-            /* Evaluate Chebyshev basis T_a(2*r/r_max - 1) ONCE for this target */
-            double xr = (2.0 * r / r_max) - 1.0;
-            Tr[0] = 1.0;
-            if (n_r > 1) Tr[1] = xr;
-            for (int a = 2; a < n_r; ++a) {
-                Tr[a] = 2.0 * xr * Tr[a - 1] - Tr[a - 2];
-            }
-
-            /* Contract C[k, l, a, b] along a -> A_tab[k, l, b] ONCE per target */
-            for (int k = 0; k < n_panels; ++k) {
-                for (int l = 0; l < n_l; ++l) {
-                    const double *c_ptr = coeffs + k * stride_k + l * stride_l;
-                    double *a_ptr = A_tab + k * a_stride_k + l * n_R;
-                    for (int bb = 0; bb < n_R; ++bb) {
-                        double s = 0.0;
-                        for (int a = 0; a < n_r; ++a) {
-                            s += c_ptr[a * n_R + bb] * Tr[a];
-                        }
-                        a_ptr[bb] = s;
-                    }
-                    if (has_dip) {
-                        const double *dc_ptr = (
-                            dcoeffs_dR + k * stride_k + l * stride_l
-                        );
-                        double *da_ptr = dA_tab + k * a_stride_k + l * n_R;
-                        for (int bb = 0; bb < n_R; ++bb) {
-                            double s = 0.0;
-                            for (int a = 0; a < n_r; ++a) {
-                                s += dc_ptr[a * n_R + bb] * Tr[a];
-                            }
-                            da_ptr[bb] = s;
-                        }
-                    }
-                }
-            }
-
-            double acc = 0.0;
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double R = sqrt(vx * vx + vy * vy + vz * vz);
-                double invR = 1.0 / R;
-                double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-                double t = uhx * vhx + uhy * vhy + uhz * vhz;
-
-                /* Locate panel via binary search */
-                int lo = 0, hi = n_panels - 1;
-                while (lo < hi) {
-                    int mid = (lo + hi) >> 1;
-                    if (R > panel_edges[2 * mid + 1]) lo = mid + 1;
-                    else hi = mid;
-                }
-                double Ra = panel_edges[2 * lo + 0];
-                double Rb = panel_edges[2 * lo + 1];
-                double xR = (2.0 * R - (Ra + Rb)) / (Rb - Ra);
-                TR[0] = 1.0;
-                if (n_R > 1) TR[1] = xR;
-                for (int bb = 2; bb < n_R; ++bb) {
-                    TR[bb] = 2.0 * xR * TR[bb - 1] - TR[bb - 2];
-                }
-
-                const double *a_panel = A_tab + lo * a_stride_k;
-                const double *da_panel = has_dip ? (dA_tab + lo * a_stride_k) : NULL;
-
-                double p_m2 = 1.0, p_m1 = t, pp_m1 = 0.0;
-                double sum_m = 0.0, sum_d = 0.0;
-                double nv = 0.0, nu_perp = 0.0;
-                if (has_dip) {
-                    double nx = normals[3 * j + 0];
-                    double ny = normals[3 * j + 1];
-                    double nz = normals[3 * j + 2];
-                    nv = nx * vhx + ny * vhy + nz * vhz;
-                    nu_perp = (nx * uhx + ny * uhy + nz * uhz - t * nv) * invR;
-                }
-
-                for (int l = 0; l < n_l; ++l) {
-                    double pl;
-                    if (l == 0) pl = 1.0;
-                    else if (l == 1) pl = t;
-                    else {
-                        pl = ((double)(2 * l - 1) * t * p_m1
-                            - (double)(l - 1) * p_m2) / (double)l;
-                    }
-                    const double *a_row = a_panel + l * n_R;
-                    double gl = 0.0;
-                    for (int bb = 0; bb < n_R; ++bb) gl += a_row[bb] * TR[bb];
-                    sum_m += gl * pl;
-
-                    if (has_dip) {
-                        double ppl;
-                        if (l == 0) ppl = 0.0;
-                        else if (l == 1) ppl = 1.0;
-                        else ppl = t * pp_m1 + (double)l * p_m1;
-                        const double *da_row = da_panel + l * n_R;
-                        double dgl = 0.0;
-                        for (int bb = 0; bb < n_R; ++bb) dgl += da_row[bb] * TR[bb];
-                        sum_d += dgl * nv * pl + gl * nu_perp * ppl;
-                        pp_m1 = ppl;
-                    }
-                    if (l >= 2) {
-                        p_m2 = p_m1;
-                        p_m1 = pl;
-                    }
-                }
-                double mono = (charges != NULL) ? (charges[j] * sum_m) : 0.0;
-                double dip = has_dip ? (dipoles[j] * sum_d) : 0.0;
-                acc += mono + dip;
-            }
-            out[it] = acc;
-        }
-        free(A_tab);
-        free(dA_tab);
-        free(Tr);
-        free(TR);
-    }
-}
-
-/* =========================================================================
- * 9. Target-Specific O(p): Automatic Formula-Free 3x3 Vector 5-Invariant
- * ========================================================================= */
-void ts_auto_zonal_vector_3d(
-    int n_balls, int order, int n_panels, int n_r, int n_R, double r_max,
-    const double *panel_edges,
-    const double *coeffs, /* shape (5, K, p+1, n_r, n_R) */
-    const double *centers,
-    const double *sources, const double *forces,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int n_l = order + 1;
-    int stride_l = n_r * n_R;
-    int stride_k = n_l * stride_l;
-    int stride_inv = n_panels * stride_k;
-    int a_stride_k = n_l * n_R;
-    int a_stride_inv = n_panels * a_stride_k;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double *A_tab = (double *)malloc(
-            (size_t)(5 * a_stride_inv) * sizeof(double)
-        );
-        double *Tr = (double *)malloc((size_t)n_r * sizeof(double));
-        double *TR = (double *)malloc((size_t)n_R * sizeof(double));
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-
-            double xr = (2.0 * r / r_max) - 1.0;
-            Tr[0] = 1.0;
-            if (n_r > 1) Tr[1] = xr;
-            for (int a = 2; a < n_r; ++a) Tr[a] = 2.0 * xr * Tr[a - 1] - Tr[a - 2];
-
-            for (int inv = 0; inv < 5; ++inv) {
-                for (int k = 0; k < n_panels; ++k) {
-                    for (int l = 0; l < n_l; ++l) {
-                        const double *c_ptr = (
-                            coeffs + inv * stride_inv + k * stride_k
-                            + l * stride_l
-                        );
-                        double *a_ptr = (
-                            A_tab + inv * a_stride_inv + k * a_stride_k
-                            + l * n_R
-                        );
-                        for (int bb = 0; bb < n_R; ++bb) {
-                            double s = 0.0;
-                            for (int a = 0; a < n_r; ++a) {
-                                s += c_ptr[a * n_R + bb] * Tr[a];
-                            }
-                            a_ptr[bb] = s;
-                        }
-                    }
-                }
-            }
-
-            double ox = 0.0, oy = 0.0, oz = 0.0;
-            for (int j = s0; j < s1; ++j) {
-                double vx = sources[3 * j + 0] - cx;
-                double vy = sources[3 * j + 1] - cy;
-                double vz = sources[3 * j + 2] - cz;
-                double fx = forces[3 * j + 0];
-                double fy = forces[3 * j + 1];
-                double fz = forces[3 * j + 2];
-                double R = sqrt(vx * vx + vy * vy + vz * vz);
-                double invR = 1.0 / R;
-                double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-                double t = uhx * vhx + uhy * vhy + uhz * vhz;
-
-                int lo = 0, hi = n_panels - 1;
-                while (lo < hi) {
-                    int mid = (lo + hi) >> 1;
-                    if (R > panel_edges[2 * mid + 1]) lo = mid + 1;
-                    else hi = mid;
-                }
-                double Ra = panel_edges[2 * lo + 0];
-                double Rb = panel_edges[2 * lo + 1];
-                double xR = (2.0 * R - (Ra + Rb)) / (Rb - Ra);
-                TR[0] = 1.0;
-                if (n_R > 1) TR[1] = xR;
-                for (int bb = 2; bb < n_R; ++bb) {
-                    TR[bb] = 2.0 * xR * TR[bb - 1] - TR[bb - 2];
-                }
-
-                double p_m2 = 1.0, p_m1 = t;
-                double al[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-                for (int l = 0; l < n_l; ++l) {
-                    double pl;
-                    if (l == 0) pl = 1.0;
-                    else if (l == 1) pl = t;
-                    else {
-                        pl = (
-                            (double)(2 * l - 1) * t * p_m1
-                            - (double)(l - 1) * p_m2
-                        ) / (double)l;
-                    }
-                    for (int inv = 0; inv < 5; ++inv) {
-                        const double *row = (
-                            A_tab + inv * a_stride_inv
-                            + lo * a_stride_k + l * n_R
-                        );
-                        double gl = 0.0;
-                        for (int bb = 0; bb < n_R; ++bb) gl += row[bb] * TR[bb];
-                        al[inv] += gl * pl;
-                    }
-                    if (l >= 2) { p_m2 = p_m1; p_m1 = pl; }
-                }
-                double uf = uhx * fx + uhy * fy + uhz * fz;
-                double vf = vhx * fx + vhy * fy + vhz * fz;
-                /* K = a0 I + a1 u u^T + a2 v v^T + a3 u v^T + a4 v u^T */
-                double cu = al[1] * uf + al[3] * vf;
-                double cv = al[4] * uf + al[2] * vf;
-                ox += al[0] * fx + cu * uhx + cv * vhx;
-                oy += al[0] * fy + cu * uhy + cv * vhy;
-                oz += al[0] * fz + cu * uhz + cv * vhz;
-            }
-            out[3 * it + 0] = ox;
-            out[3 * it + 1] = oy;
-            out[3 * it + 2] = oz;
-        }
-        free(A_tab);
-        free(Tr);
-        free(TR);
-    }
-}
-
-/* =========================================================================
- * SHARED-BALL O(p^2) ORTHONORMAL SPHERE LOCAL EXPANSION BASELINES
- * ========================================================================= */
-
-/* 1. Shared-Ball O(p^2): Laplace & Anisotropic Diffusion */
-void sb_laplace_3d(
-    int n_balls, int order,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    const double *aniso_mat, double prefactor,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int use_aniso = (aniso_mat != NULL);
-    double m00 = 1.0, m01 = 0.0, m02 = 0.0;
-    double m10 = 0.0, m11 = 1.0, m12 = 0.0;
-    double m20 = 0.0, m21 = 0.0, m22 = 1.0;
-    if (use_aniso) {
-        m00 = aniso_mat[0]; m01 = aniso_mat[1]; m02 = aniso_mat[2];
-        m10 = aniso_mat[3]; m11 = aniso_mat[4]; m12 = aniso_mat[5];
-        m20 = aniso_mat[6]; m21 = aniso_mat[7]; m22 = aniso_mat[8];
-    }
-    int n_modes = (order + 1) * (order + 1);
-    int stride = order + 1;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double *L = (double *)calloc((size_t)n_modes, sizeof(double));
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes * sizeof(double));
-        size_t m_bytes = (size_t)n_modes * sizeof(double);
-        double *gx = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gy = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gz = has_dip ? (double *)malloc(m_bytes) : NULL;
-
-        /* P2L: O(N_s * p^2) */
-        for (int j = s0; j < s1; ++j) {
-            double vx0 = sources[3 * j + 0] - cx;
-            double vy0 = sources[3 * j + 1] - cy;
-            double vz0 = sources[3 * j + 2] - cz;
-            double vx = use_aniso ? (m00 * vx0 + m01 * vy0 + m02 * vz0) : vx0;
-            double vy = use_aniso ? (m10 * vx0 + m11 * vy0 + m12 * vz0) : vy0;
-            double vz = use_aniso ? (m20 * vx0 + m21 * vy0 + m22 * vz0) : vz0;
-            double R2 = vx * vx + vy * vy + vz * vz;
-            double invR2 = 1.0 / R2;
-            double invR = sqrt(invR2);
-            double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-
-            /* Evaluate unit-sphere harmonics Phi(v_hat) to stay O(1) */
-            eval_solid_harmonics(vhx, vhy, vhz, order, ar, ai, phi, gx, gy, gz);
-
-            double qj = (charges != NULL) ? charges[j] : 0.0;
-            double dj = has_dip ? dipoles[j] : 0.0;
-            double nx = 0.0, ny = 0.0, nz = 0.0, nv_hat = 0.0;
-            if (has_dip) {
-                double nx0 = normals[3 * j + 0];
-                double ny0 = normals[3 * j + 1];
-                double nz0 = normals[3 * j + 2];
-                nx = use_aniso ? (m00 * nx0 + m01 * ny0 + m02 * nz0) : nx0;
-                ny = use_aniso ? (m10 * nx0 + m11 * ny0 + m12 * nz0) : ny0;
-                nz = use_aniso ? (m20 * nx0 + m21 * ny0 + m22 * nz0) : nz0;
-                nv_hat = nx * vhx + ny * vhy + nz * vhz;
-            }
-            /* R^{-l-1} * Phi(v_hat) = R^{-(2l+1)} * Phi(v) */
-            double invR_lp1 = invR;
-            for (int l = 0; l <= order; ++l) {
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                double invR_lp2 = invR_lp1 * invR;
-                for (int idx = i0; idx < i1; ++idx) {
-                    double contrib = qj * invR_lp1 * phi[idx];
-                    if (has_dip) {
-                        /* grad_v(R^{-(2l+1)} Phi(v)) */
-                        double n_grad = nx * gx[idx] + ny * gy[idx] + nz * gz[idx];
-                        double d_val = invR_lp2 * (
-                            n_grad - (double)(2 * l + 1) * nv_hat * phi[idx]
-                        );
-                        contrib += dj * d_val;
-                    }
-                    L[idx] += contrib;
-                }
-                invR_lp1 = invR_lp2;
-            }
-        }
-
-        /* L2P: O(M * p^2) */
-        for (int it = t0; it < t1; ++it) {
-            double ux0 = targets[3 * it + 0] - cx;
-            double uy0 = targets[3 * it + 1] - cy;
-            double uz0 = targets[3 * it + 2] - cz;
-            double ux = use_aniso ? (m00 * ux0 + m01 * uy0 + m02 * uz0) : ux0;
-            double uy = use_aniso ? (m10 * ux0 + m11 * uy0 + m12 * uz0) : uy0;
-            double uz = use_aniso ? (m20 * ux0 + m21 * uy0 + m22 * uz0) : uz0;
-            eval_solid_harmonics(ux, uy, uz, order, ar, ai, phi, NULL, NULL, NULL);
-            double acc = 0.0;
-            for (int idx = 0; idx < n_modes; ++idx) {
-                acc += phi[idx] * L[idx];
-            }
-            out[it] = prefactor * acc;
-        }
-
-        free(L); free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-    }
-}
-
-/* 2. Shared-Ball O(p^2): Yukawa & Advection-Diffusion */
-void sb_yukawa_3d(
-    int n_balls, int order, double kappa,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    const double *drift,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int has_drift = (drift != NULL);
-    double bx = has_drift ? drift[0] : 0.0;
-    double by = has_drift ? drift[1] : 0.0;
-    double bz = has_drift ? drift[2] : 0.0;
-    int n_modes = (order + 1) * (order + 1);
-    int stride = order + 1;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        /* Choose ball scaling radius r_ref from max target radius */
-        double r_ref = 0.0;
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            if (r > r_ref) r_ref = r;
-        }
-        if (r_ref < 1e-6) r_ref = 0.25;
-
-        double r_rat_ref[MAX_P_STACK + 4];
-        double i0_bar_ref = 1.0;
-        yukawa_target_ratios(kappa * r_ref, order, r_rat_ref, &i0_bar_ref);
-
-        double *L = (double *)calloc((size_t)n_modes, sizeof(double));
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes * sizeof(double));
-        size_t m_bytes = (size_t)n_modes * sizeof(double);
-        double *gx = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gy = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gz = has_dip ? (double *)malloc(m_bytes) : NULL;
-
-        /* P2L: L[l,m] accumulates (2l+1) * (i_l(k r_ref) * k_l(k R)) * Phi(v_hat) */
-        for (int j = s0; j < s1; ++j) {
-            double vx = sources[3 * j + 0] - cx;
-            double vy = sources[3 * j + 1] - cy;
-            double vz = sources[3 * j + 2] - cz;
-            double R = sqrt(vx * vx + vy * vy + vz * vz);
-            double invR = 1.0 / R;
-            double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-            eval_solid_harmonics(vhx, vhy, vhz, order, ar, ai, phi, gx, gy, gz);
-
-            double gauge_v = has_drift ? exp(-(bx * vx + by * vy + bz * vz)) : 1.0;
-            double qj = (charges != NULL) ? charges[j] : 0.0;
-            double dj = has_dip ? dipoles[j] : 0.0;
-            double nx = 0.0, ny = 0.0, nz = 0.0, nv_hat = 0.0, bn = 0.0;
-            if (has_dip) {
-                nx = normals[3 * j + 0];
-                ny = normals[3 * j + 1];
-                nz = normals[3 * j + 2];
-                nv_hat = nx * vhx + ny * vhy + nz * vhz;
-                bn = has_drift ? (bx * nx + by * ny + bz * nz) : 0.0;
-            }
-
-            double Z = kappa * R;
-            double inv_Z = 1.0 / Z;
-            double w_l = i0_bar_ref * inv_Z * exp(-kappa * (R - r_ref));
-            double q_curr = 1.0 + inv_Z;
-
-            for (int l = 0; l <= order; ++l) {
-                if (l > 0) {
-                    w_l *= r_rat_ref[l] * q_curr;
-                    q_curr = (double)(2 * l + 1) * inv_Z + 1.0 / q_curr;
-                }
-                double c_l = (double)(2 * l + 1) * w_l * gauge_v;
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                for (int idx = i0; idx < i1; ++idx) {
-                    double contrib = qj * c_l * phi[idx];
-                    if (has_dip) {
-                        /* grad_v(k_l(kR) Phi(v_hat)) */
-                        double n_grad = nx * gx[idx] + ny * gy[idx] + nz * gz[idx];
-                        double d_val = c_l * (
-                            (-kappa * q_curr * nv_hat - bn) * phi[idx]
-                            + invR * n_grad
-                        );
-                        contrib += dj * d_val;
-                    }
-                    L[idx] += contrib;
-                }
-            }
-        }
-
-        /* L2P: O(M * p^2) */
-        double r_rat_u[MAX_P_STACK + 4];
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-            double gauge_u = has_drift ? exp(bx * ux + by * uy + bz * uz) : 1.0;
-
-            double i0_bar_u = 1.0;
-            yukawa_target_ratios(kappa * r, order, r_rat_u, &i0_bar_u);
-            if (r > 1e-15) {
-                eval_solid_harmonics(
-                    uhx, uhy, uhz, order, ar, ai, phi, NULL, NULL, NULL
-                );
-            } else {
-                phi[0] = 1.0;
-                for (int idx = 1; idx < n_modes; ++idx) phi[idx] = 0.0;
-            }
-
-            /* Ratio i_l(k r) / i_l(k r_ref) */
-            double sc = (i0_bar_u / i0_bar_ref) * exp(kappa * (r - r_ref));
-            double acc = sc * phi[0] * L[0];
-            for (int l = 1; l <= order; ++l) {
-                sc *= (r_rat_ref[l] > 0.0) ? (r_rat_u[l] / r_rat_ref[l]) : 0.0;
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                double s_l = 0.0;
-                for (int idx = i0; idx < i1; ++idx) s_l += phi[idx] * L[idx];
-                acc += sc * s_l;
-            }
-            out[it] = (kappa * INV_4PI) * gauge_u * acc;
-        }
-
-        free(L); free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-    }
-}
-
-/* 3. Shared-Ball O(p^2): 3D Helmholtz (complex) */
-void sb_helmholtz_3d(
-    int n_balls, int order, double wavenumber,
-    const double *centers,
-    const double *sources, const double *charges_re, const double *charges_im,
-    const double *normals, const double *dipoles_re, const double *dipoles_im,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out_re, double *out_im
-) {
-    int has_dip = (normals != NULL && dipoles_re != NULL);
-    int n_modes = (order + 1) * (order + 1);
-    int stride = order + 1;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        double r_ref = 0.0;
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            if (r > r_ref) r_ref = r;
-        }
-        if (r_ref < 1e-6) r_ref = 0.25;
-
-        double scale_l[MAX_P_STACK + 4];
-        scale_l[0] = 1.0;
-        double kr_ref = wavenumber * r_ref;
-        for (int l = 1; l <= order; ++l) {
-            scale_l[l] = scale_l[l - 1] * kr_ref / (double)(2 * l + 1);
-        }
-
-        double *L_re = (double *)calloc((size_t)n_modes, sizeof(double));
-        double *L_im = (double *)calloc((size_t)n_modes, sizeof(double));
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes * sizeof(double));
-        size_t m_bytes = (size_t)n_modes * sizeof(double);
-        double *gx = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gy = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gz = has_dip ? (double *)malloc(m_bytes) : NULL;
-
-        double jl_R[MAX_P_STACK + 4], yl_R[MAX_P_STACK + 4];
-        int p_src = has_dip ? (order + 1) : order;
-
-        for (int j = s0; j < s1; ++j) {
-            double vx = sources[3 * j + 0] - cx;
-            double vy = sources[3 * j + 1] - cy;
-            double vz = sources[3 * j + 2] - cz;
-            double R = sqrt(vx * vx + vy * vy + vz * vz);
-            double invR = 1.0 / R;
-            double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-            eval_solid_harmonics(vhx, vhy, vhz, order, ar, ai, phi, gx, gy, gz);
-
-            double Z = wavenumber * R;
-            spherical_jn_all(Z, p_src, jl_R);
-            spherical_yn_all(Z, p_src, yl_R);
-
-            double qr = (charges_re != NULL) ? charges_re[j] : 0.0;
-            double qi = (charges_im != NULL) ? charges_im[j] : 0.0;
-            double dr = has_dip ? dipoles_re[j] : 0.0;
-            double di = (has_dip && dipoles_im != NULL) ? dipoles_im[j] : 0.0;
-            double nx = 0.0, ny = 0.0, nz = 0.0, nv_hat = 0.0;
-            if (has_dip) {
-                nx = normals[3 * j + 0];
-                ny = normals[3 * j + 1];
-                nz = normals[3 * j + 2];
-                nv_hat = nx * vhx + ny * vhy + nz * vhz;
-            }
-
-            for (int l = 0; l <= order; ++l) {
-                double fac = (double)(2 * l + 1) * scale_l[l];
-                double hr = fac * jl_R[l];
-                double hi = fac * yl_R[l];
-                double dhr = has_dip ? (-wavenumber * fac * jl_R[l + 1]) : 0.0;
-                double dhi = has_dip ? (-wavenumber * fac * yl_R[l + 1]) : 0.0;
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                for (int idx = i0; idx < i1; ++idx) {
-                    double vr = hr * phi[idx];
-                    double vi = hi * phi[idx];
-                    double cr = qr * vr - qi * vi;
-                    double ci = qr * vi + qi * vr;
-                    if (has_dip) {
-                        double n_grad = nx * gx[idx] + ny * gy[idx] + nz * gz[idx];
-                        double dvr = dhr * nv_hat * phi[idx] + hr * invR * n_grad;
-                        double dvi = dhi * nv_hat * phi[idx] + hi * invR * n_grad;
-                        cr += dr * dvr - di * dvi;
-                        ci += dr * dvi + di * dvr;
-                    }
-                    L_re[idx] += cr;
-                    L_im[idx] += ci;
-                }
-            }
-        }
-
-        double jl_r[MAX_P_STACK + 4];
-        double pref = wavenumber * INV_4PI;
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            double uhx = ux * inv_r, uhy = uy * inv_r, uhz = uz * inv_r;
-            spherical_jn_all(wavenumber * r, order, jl_r);
-            if (r > 1e-15) {
-                eval_solid_harmonics(
-                    uhx, uhy, uhz, order, ar, ai, phi, NULL, NULL, NULL
-                );
-            } else {
-                phi[0] = 1.0;
-                for (int idx = 1; idx < n_modes; ++idx) phi[idx] = 0.0;
-            }
-            double sm_re = 0.0, sm_im = 0.0;
-            for (int l = 0; l <= order; ++l) {
-                double sc = jl_r[l] / scale_l[l];
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                double lr = 0.0, li = 0.0;
-                for (int idx = i0; idx < i1; ++idx) {
-                    lr += phi[idx] * L_re[idx];
-                    li += phi[idx] * L_im[idx];
-                }
-                sm_re += sc * lr;
-                sm_im += sc * li;
-            }
-            /* Multiply by i * k / 4pi */
-            out_re[it] = pref * (-sm_im);
-            out_im[it] = pref * sm_re;
-        }
-
-        free(L_re); free(L_im); free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-    }
-}
-
-/* 4. Shared-Ball O(p^2): 3D Biharmonic (2-mode Almansi expansion) */
-void sb_biharmonic_3d(
-    int n_balls, int order,
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int n_modes = (order + 1) * (order + 1);
-    int stride = order + 1;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        /* L1: coeff of r^2 Phi_{lm}(u) (factor R^{-(2l+1)}/(2l+3))
-           L2: coeff of Phi_{lm}(u)     (factor -R^{-(2l-1)}/(2l-1)) */
-        double *L1 = (double *)calloc((size_t)n_modes, sizeof(double));
-        double *L2 = (double *)calloc((size_t)n_modes, sizeof(double));
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes * sizeof(double));
-        size_t m_bytes = (size_t)n_modes * sizeof(double);
-        double *gx = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gy = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gz = has_dip ? (double *)malloc(m_bytes) : NULL;
-
-        for (int j = s0; j < s1; ++j) {
-            double vx = sources[3 * j + 0] - cx;
-            double vy = sources[3 * j + 1] - cy;
-            double vz = sources[3 * j + 2] - cz;
-            double R = sqrt(vx * vx + vy * vy + vz * vz);
-            double invR = 1.0 / R;
-            double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-            eval_solid_harmonics(vhx, vhy, vhz, order, ar, ai, phi, gx, gy, gz);
-
-            double qj = (charges != NULL) ? charges[j] : 0.0;
-            double dj = has_dip ? dipoles[j] : 0.0;
-            double nx = 0.0, ny = 0.0, nz = 0.0, nv_hat = 0.0;
-            if (has_dip) {
-                nx = normals[3 * j + 0];
-                ny = normals[3 * j + 1];
-                nz = normals[3 * j + 2];
-                nv_hat = nx * vhx + ny * vhy + nz * vhz;
-            }
-
-            double invR_lp1 = invR;
-            double invR_lm1 = R;
-            for (int l = 0; l <= order; ++l) {
-                double c_hi = 1.0 / (double)(2 * l + 3);
-                double c_lo = -1.0 / (double)(2 * l - 1);
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                for (int idx = i0; idx < i1; ++idx) {
-                    double p_val = phi[idx];
-                    double v1 = qj * invR_lp1 * p_val;
-                    double v2 = qj * invR_lm1 * p_val;
-                    if (has_dip) {
-                        double n_grad = nx * gx[idx] + ny * gy[idx] + nz * gz[idx];
-                        v1 += dj * (invR_lp1 * invR) * (
-                            n_grad - (double)(2 * l + 1) * nv_hat * p_val
-                        );
-                        v2 += dj * (invR_lm1 * invR) * (
-                            n_grad - (double)(2 * l - 1) * nv_hat * p_val
-                        );
-                    }
-                    L1[idx] += c_hi * v1;
-                    L2[idx] += c_lo * v2;
-                }
-                invR_lm1 *= invR;
-                invR_lp1 *= invR;
-            }
-        }
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            eval_solid_harmonics(ux, uy, uz, order, ar, ai, phi, NULL, NULL, NULL);
-            double s1_acc = 0.0, s2_acc = 0.0;
-            for (int idx = 0; idx < n_modes; ++idx) {
-                s1_acc += phi[idx] * L1[idx];
-                s2_acc += phi[idx] * L2[idx];
-            }
-            out[it] = -INV_8PI * (r2 * s1_acc + s2_acc);
-        }
-
-        free(L1); free(L2); free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-    }
-}
-
-/* 5. Shared-Ball O(p^2): 3D Stokeslet & 3D Navier Kelvinlet (3x3)
- *    Exact P2L + L2P matching ts_elasticity_3d to machine precision! */
-void sb_elasticity_3d(
-    int n_balls, int order, double c1, double c2,
-    const double *centers,
-    const double *sources, const double *forces,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int p2 = order + 2;
-    int n_modes_p = (order + 1) * (order + 1);
-    int n_modes_p2 = (p2 + 1) * (p2 + 1);
-    int stride = p2 + 1;
-    double c12 = c1 + c2;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        /* MA[3 * idx + comp] for l <= p, MB[3 * idx + comp] for 2 <= l <= p+2 */
-        double *MA = (double *)calloc((size_t)(3 * n_modes_p), sizeof(double));
-        double *MA_sc = (double *)calloc((size_t)(3 * n_modes_p), sizeof(double));
-        double *MB_sc = (double *)calloc((size_t)(3 * n_modes_p2), sizeof(double));
-
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *gx = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *gy = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *gz = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *hxx = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *hxy = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *hxz = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *hyy = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *hyz = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-        double *hzz = (double *)malloc((size_t)n_modes_p2 * sizeof(double));
-
-        /* P2L: O(N_s * p^2) */
-        for (int j = s0; j < s1; ++j) {
-            double vx = sources[3 * j + 0] - cx;
-            double vy = sources[3 * j + 1] - cy;
-            double vz = sources[3 * j + 2] - cz;
-            double fx = forces[3 * j + 0];
-            double fy = forces[3 * j + 1];
-            double fz = forces[3 * j + 2];
-            double R = sqrt(vx * vx + vy * vy + vz * vz);
-            double invR = 1.0 / R;
-            eval_solid_harmonics(
-                vx * invR, vy * invR, vz * invR, p2,
-                ar, ai, phi, NULL, NULL, NULL
-            );
-
-            double invR_lp1 = invR;
-            double invR_lm1 = R;
-            for (int l = 0; l <= p2; ++l) {
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                if (l <= order) {
-                    double w_sc = invR_lp1 / (double)(2 * l + 3);
-                    for (int idx = i0; idx < i1; ++idx) {
-                        double pval = phi[idx];
-                        double a = invR_lp1 * pval;
-                        double asc = w_sc * pval;
-                        MA[3 * idx + 0] += a * fx;
-                        MA[3 * idx + 1] += a * fy;
-                        MA[3 * idx + 2] += a * fz;
-                        MA_sc[3 * idx + 0] += asc * fx;
-                        MA_sc[3 * idx + 1] += asc * fy;
-                        MA_sc[3 * idx + 2] += asc * fz;
-                    }
-                }
-                if (l >= 2) {
-                    double w_b = invR_lm1 / (double)(2 * l - 1);
-                    for (int idx = i0; idx < i1; ++idx) {
-                        double bval = w_b * phi[idx];
-                        MB_sc[3 * idx + 0] += bval * fx;
-                        MB_sc[3 * idx + 1] += bval * fy;
-                        MB_sc[3 * idx + 2] += bval * fz;
-                    }
-                }
-                invR_lm1 *= invR;
-                invR_lp1 *= invR;
-            }
-        }
-
-        /* L2P: O(M * p^2) */
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-
-            eval_solid_harmonics_hess(
-                ux, uy, uz, p2, ar, ai, phi, gx, gy, gz,
-                hxx, hxy, hxz, hyy, hyz, hzz
-            );
-
-            double Fx = 0.0, Fy = 0.0, Fz = 0.0;
-            double psi[3] = {0.0, 0.0, 0.0};
-            double gpsi[3][3] = {{0.0}};
-            double h_r2_sum[3] = {0.0, 0.0, 0.0};
-            double h_chi_sum[3] = {0.0, 0.0, 0.0};
-
-            for (int idx = 0; idx < n_modes_p; ++idx) {
-                double pval = phi[idx];
-                Fx += pval * MA[3 * idx + 0];
-                Fy += pval * MA[3 * idx + 1];
-                Fz += pval * MA[3 * idx + 2];
-
-                double m0 = MA_sc[3 * idx + 0];
-                double m1 = MA_sc[3 * idx + 1];
-                double m2 = MA_sc[3 * idx + 2];
-                psi[0] += pval * m0;
-                psi[1] += pval * m1;
-                psi[2] += pval * m2;
-
-                double g0 = gx[idx], g1 = gy[idx], g2 = gz[idx];
-                gpsi[0][0] += g0 * m0; gpsi[0][1] += g1 * m0; gpsi[0][2] += g2 * m0;
-                gpsi[1][0] += g0 * m1; gpsi[1][1] += g1 * m1; gpsi[1][2] += g2 * m1;
-                gpsi[2][0] += g0 * m2; gpsi[2][1] += g1 * m2; gpsi[2][2] += g2 * m2;
-
-                h_r2_sum[0] += hxx[idx] * m0 + hxy[idx] * m1 + hxz[idx] * m2;
-                h_r2_sum[1] += hxy[idx] * m0 + hyy[idx] * m1 + hyz[idx] * m2;
-                h_r2_sum[2] += hxz[idx] * m0 + hyz[idx] * m1 + hzz[idx] * m2;
-            }
-            for (int idx = 4; idx < n_modes_p2; ++idx) {
-                double m0 = MB_sc[3 * idx + 0];
-                double m1 = MB_sc[3 * idx + 1];
-                double m2 = MB_sc[3 * idx + 2];
-                h_chi_sum[0] += hxx[idx] * m0 + hxy[idx] * m1 + hxz[idx] * m2;
-                h_chi_sum[1] += hxy[idx] * m0 + hyy[idx] * m1 + hyz[idx] * m2;
-                h_chi_sum[2] += hxz[idx] * m0 + hyz[idx] * m1 + hzz[idx] * m2;
-            }
-
-            /* Combine harmonic and biharmonic Hessian contributions */
-            double div_psi = gpsi[0][0] + gpsi[1][1] + gpsi[2][2];
-            double u_dot_ga0 = ux * gpsi[0][0] + uy * gpsi[1][0] + uz * gpsi[2][0];
-            double u_dot_ga1 = ux * gpsi[0][1] + uy * gpsi[1][1] + uz * gpsi[2][1];
-            double u_dot_ga2 = ux * gpsi[0][2] + uy * gpsi[1][2] + uz * gpsi[2][2];
-
-            out[3 * it + 0] = c12 * Fx - c2 * (
-                2.0 * psi[0] + 2.0 * ux * div_psi + 2.0 * u_dot_ga0
-                + r2 * h_r2_sum[0] - h_chi_sum[0]
-            );
-            out[3 * it + 1] = c12 * Fy - c2 * (
-                2.0 * psi[1] + 2.0 * uy * div_psi + 2.0 * u_dot_ga1
-                + r2 * h_r2_sum[1] - h_chi_sum[1]
-            );
-            out[3 * it + 2] = c12 * Fz - c2 * (
-                2.0 * psi[2] + 2.0 * uz * div_psi + 2.0 * u_dot_ga2
-                + r2 * h_r2_sum[2] - h_chi_sum[2]
-            );
-        }
-
-        free(MA); free(MA_sc); free(MB_sc);
-        free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-        free(hxx); free(hxy); free(hxz); free(hyy); free(hyz); free(hzz);
-    }
-}
-
-/* 6. Shared-Ball O(p^3) / Ball-Harmonic: Fractional Laplacian
- *    Exact Gegenbauer-to-Legendre expansion matching ts_fractional_laplacian_3d! */
-void sb_fractional_laplacian_3d(
-    int n_balls, int order, double lam, double c_s,
-    const double *gamma_mat, /* (p+1)x(p+1) connection matrix Gamma_{l,k} */
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL);
-    int n_l = order + 1;
-    int n_modes = n_l * n_l;
-    int n_jmax = order / 2 + 1;
-    int stride = n_l;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        /* L[j * n_modes + idx] for 2*j + k <= order */
-        double *L = (double *)calloc((size_t)(n_jmax * n_modes), sizeof(double));
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes * sizeof(double));
-        size_t m_bytes = (size_t)n_modes * sizeof(double);
-        double *gx = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gy = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gz = has_dip ? (double *)malloc(m_bytes) : NULL;
-
-        for (int s = s0; s < s1; ++s) {
-            double vx = sources[3 * s + 0] - cx;
-            double vy = sources[3 * s + 1] - cy;
-            double vz = sources[3 * s + 2] - cz;
-            double R2 = vx * vx + vy * vy + vz * vz;
-            double R = sqrt(R2);
-            double invR = 1.0 / R;
-            double invR2 = invR * invR;
-            double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-            eval_solid_harmonics(vhx, vhy, vhz, order, ar, ai, phi, gx, gy, gz);
-
-            double qj = (charges != NULL) ? charges[s] : 0.0;
-            double dj = has_dip ? dipoles[s] : 0.0;
-            double nx = 0.0, ny = 0.0, nz = 0.0, nv_hat = 0.0;
-            if (has_dip) {
-                nx = normals[3 * s + 0];
-                ny = normals[3 * s + 1];
-                nz = normals[3 * s + 2];
-                nv_hat = nx * vhx + ny * vhy + nz * vhz;
-            }
-
-            double r_base = pow(R2, -lam); /* R^{-2 lam} */
-            double invR_k = 1.0;
-            for (int k = 0; k <= order; ++k) {
-                int i0 = k * k;
-                int i1 = (k + 1) * (k + 1);
-                double invR_2j = 1.0;
-                for (int j = 0; k + 2 * j <= order; ++j) {
-                    int l = k + 2 * j;
-                    double gam = gamma_mat[l * n_l + k];
-                    double r_fac = gam * r_base * invR_k * invR_2j;
-                    double exp_pow = 2.0 * lam + (double)(2 * k + 2 * j);
-                    double *Lj = L + j * n_modes;
-                    for (int idx = i0; idx < i1; ++idx) {
-                        double pval = phi[idx];
-                        double contrib = qj * r_fac * pval;
-                        if (has_dip) {
-                            double n_grad = (
-                                nx * gx[idx] + ny * gy[idx] + nz * gz[idx]
-                            );
-                            contrib += dj * (r_fac * invR) * (
-                                n_grad - exp_pow * nv_hat * pval
-                            );
-                        }
-                        Lj[idx] += contrib;
-                    }
-                    invR_2j *= invR2;
-                }
-                invR_k *= invR;
-            }
-        }
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r2 = ux * ux + uy * uy + uz * uz;
-            eval_solid_harmonics(ux, uy, uz, order, ar, ai, phi, NULL, NULL, NULL);
-
-            double acc = 0.0;
-            double r2_pow = 1.0;
-            for (int j = 0; j < n_jmax; ++j) {
-                int k_max = order - 2 * j;
-                int n_m = (k_max + 1) * (k_max + 1);
-                const double *Lj = L + j * n_modes;
-                double sj = 0.0;
-                for (int idx = 0; idx < n_m; ++idx) {
-                    sj += phi[idx] * Lj[idx];
-                }
-                acc += r2_pow * sj;
-                r2_pow *= r2;
-            }
-            out[it] = c_s * acc;
-        }
-
-        free(L); free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-    }
-}
-
-/* 7. Shared-Ball O(p^2 * rank): Separable SVD Orthonormal Sphere Expansion
- *    for arbitrary smooth radial kernels (e.g. windowed RKE erf(r/sigma)/r). */
-void sb_auto_zonal_scalar_3d(
-    int n_balls, int order, int n_panels, int n_r, int n_R, int max_rank,
-    double r_max,
-    const double *panel_edges,
-    const int32_t *svd_ranks, /* (p+1,) */
-    const double *svd_u,      /* (p+1, max_rank, n_r) Cheb coeffs in r */
-    const double *svd_v,      /* (p+1, max_rank, n_panels, n_R) Cheb coeffs in R */
-    const double *svd_dv,     /* optional d/dR of svd_v */
-    const double *centers,
-    const double *sources, const double *charges,
-    const double *normals, const double *dipoles,
-    const int32_t *src_offsets, int n_src_shared,
-    const double *targets, const int32_t *tgt_offsets,
-    int n_threads, double *out
-) {
-    int has_dip = (normals != NULL && dipoles != NULL && svd_dv != NULL);
-    int n_l = order + 1;
-    int n_modes = n_l * n_l;
-    int stride = n_l;
-    int b;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(n_threads) \
-        if (n_threads > 1 && n_balls >= 2)
-#endif
-    for (b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        int s0 = (src_offsets != NULL) ? src_offsets[b] : 0;
-        int s1 = (src_offsets != NULL) ? src_offsets[b + 1] : n_src_shared;
-        int t0 = tgt_offsets[b];
-        int t1 = tgt_offsets[b + 1];
-
-        /* L[alpha * n_modes + idx] */
-        double *L = (double *)calloc((size_t)(max_rank * n_modes), sizeof(double));
-        double *ar = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *ai = (double *)malloc((size_t)(stride * stride) * sizeof(double));
-        double *phi = (double *)malloc((size_t)n_modes * sizeof(double));
-        size_t m_bytes = (size_t)n_modes * sizeof(double);
-        double *gx = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gy = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *gz = has_dip ? (double *)malloc(m_bytes) : NULL;
-        double *Tr = (double *)malloc((size_t)n_r * sizeof(double));
-        double *TR = (double *)malloc((size_t)n_R * sizeof(double));
-
-        for (int j = s0; j < s1; ++j) {
-            double vx = sources[3 * j + 0] - cx;
-            double vy = sources[3 * j + 1] - cy;
-            double vz = sources[3 * j + 2] - cz;
-            double R = sqrt(vx * vx + vy * vy + vz * vz);
-            double invR = 1.0 / R;
-            double vhx = vx * invR, vhy = vy * invR, vhz = vz * invR;
-            eval_solid_harmonics(vhx, vhy, vhz, order, ar, ai, phi, gx, gy, gz);
-
-            int lo = 0, hi = n_panels - 1;
-            while (lo < hi) {
-                int mid = (lo + hi) >> 1;
-                if (R > panel_edges[2 * mid + 1]) lo = mid + 1;
-                else hi = mid;
-            }
-            double Ra = panel_edges[2 * lo + 0];
-            double Rb = panel_edges[2 * lo + 1];
-            double xR = (2.0 * R - (Ra + Rb)) / (Rb - Ra);
-            TR[0] = 1.0;
-            if (n_R > 1) TR[1] = xR;
-            for (int bb = 2; bb < n_R; ++bb) {
-                TR[bb] = 2.0 * xR * TR[bb - 1] - TR[bb - 2];
-            }
-
-            double qj = (charges != NULL) ? charges[j] : 0.0;
-            double dj = has_dip ? dipoles[j] : 0.0;
-            double nx = 0.0, ny = 0.0, nz = 0.0, nv_hat = 0.0;
-            if (has_dip) {
-                nx = normals[3 * j + 0];
-                ny = normals[3 * j + 1];
-                nz = normals[3 * j + 2];
-                nv_hat = nx * vhx + ny * vhy + nz * vhz;
-            }
-
-            for (int l = 0; l <= order; ++l) {
-                int rk = svd_ranks[l];
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                for (int al = 0; al < rk; ++al) {
-                    const double *v_ptr = (
-                        svd_v + ((l * max_rank + al) * n_panels + lo) * n_R
-                    );
-                    double v_val = 0.0;
-                    for (int bb = 0; bb < n_R; ++bb) v_val += v_ptr[bb] * TR[bb];
-                    double dv_val = 0.0;
-                    if (has_dip) {
-                        const double *dv_ptr = (
-                            svd_dv + ((l * max_rank + al) * n_panels + lo) * n_R
-                        );
-                        for (int bb = 0; bb < n_R; ++bb) {
-                            dv_val += dv_ptr[bb] * TR[bb];
-                        }
-                    }
-                    double *La = L + al * n_modes;
-                    for (int idx = i0; idx < i1; ++idx) {
-                        double pval = phi[idx];
-                        double contrib = qj * v_val * pval;
-                        if (has_dip) {
-                            /* grad_v(v(R) Phi(v_hat)) */
-                            double n_grad = (
-                                nx * gx[idx] + ny * gy[idx] + nz * gz[idx]
-                            );
-                            double rad_d = (
-                                (dv_val - (double)l * v_val * invR) * nv_hat * pval
-                            );
-                            contrib += dj * (rad_d + (v_val * invR) * n_grad);
-                        }
-                        La[idx] += contrib;
-                    }
-                }
-            }
-        }
-
-        for (int it = t0; it < t1; ++it) {
-            double ux = targets[3 * it + 0] - cx;
-            double uy = targets[3 * it + 1] - cy;
-            double uz = targets[3 * it + 2] - cz;
-            double r = sqrt(ux * ux + uy * uy + uz * uz);
-            double inv_r = (r > 1e-15) ? (1.0 / r) : 0.0;
-            if (r > 1e-15) {
-                eval_solid_harmonics(
-                    ux * inv_r, uy * inv_r, uz * inv_r, order,
-                    ar, ai, phi, NULL, NULL, NULL
-                );
-            } else {
-                phi[0] = 1.0;
-                for (int idx = 1; idx < n_modes; ++idx) phi[idx] = 0.0;
-            }
-            double xr = (2.0 * r / r_max) - 1.0;
-            Tr[0] = 1.0;
-            if (n_r > 1) Tr[1] = xr;
-            for (int a = 2; a < n_r; ++a) Tr[a] = 2.0 * xr * Tr[a - 1] - Tr[a - 2];
-
-            double acc = 0.0;
-            for (int l = 0; l <= order; ++l) {
-                int rk = svd_ranks[l];
-                int i0 = l * l;
-                int i1 = (l + 1) * (l + 1);
-                for (int al = 0; al < rk; ++al) {
-                    const double *u_ptr = svd_u + (l * max_rank + al) * n_r;
-                    double u_val = 0.0;
-                    for (int a = 0; a < n_r; ++a) u_val += u_ptr[a] * Tr[a];
-                    const double *La = L + al * n_modes;
-                    double s_lm = 0.0;
-                    for (int idx = i0; idx < i1; ++idx) s_lm += phi[idx] * La[idx];
-                    acc += u_val * s_lm;
-                }
-            }
-            out[it] = acc;
-        }
-
-        free(L); free(ar); free(ai); free(phi);
-        free(gx); free(gy); free(gz);
-        free(Tr); free(TR);
-    }
-}
-"""
-
-
-# ---------------------------------------------------------------------------
-# 2. Private 0o700 C99+OpenMP Compilation & Loader
-# ---------------------------------------------------------------------------
-
-def _bind_c_prototypes(lib: ctypes.CDLL) -> None:
-    """Attach exact ``ctypes`` signatures to all compiled C99 entry points."""
-    c_int = ctypes.c_int
-    c_dbl = ctypes.c_double
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
-    p_dbl = ctypes.POINTER(c_dbl)
-
-    lib.ts_laplace_3d.argtypes = [
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        p_dbl,
-        c_dbl,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_laplace_3d.restype = None
-
-    lib.ts_yukawa_3d.argtypes = [
-        c_int,
-        c_int,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        p_dbl,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_yukawa_3d.restype = None
-
-    lib.ts_helmholtz_3d.argtypes = [
-        c_int,
-        c_int,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_dbl,
-    ]
-    lib.ts_helmholtz_3d.restype = None
-
-    lib.ts_biharmonic_3d.argtypes = [
-        c_int,
-        c_int,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_biharmonic_3d.restype = None
-
-    lib.ts_modified_biharmonic_3d.argtypes = [
-        c_int,
-        c_int,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_modified_biharmonic_3d.restype = None
-
-    lib.ts_elasticity_3d.argtypes = [
-        c_int,
-        c_int,
-        c_dbl,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_elasticity_3d.restype = None
-
-    lib.ts_fractional_laplacian_3d.argtypes = [
-        c_int,
-        c_int,
-        c_dbl,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_fractional_laplacian_3d.restype = None
-
-    lib.ts_auto_zonal_scalar_3d.argtypes = [
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_auto_zonal_scalar_3d.restype = None
-
-    lib.ts_auto_zonal_vector_3d.argtypes = [
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.ts_auto_zonal_vector_3d.restype = None
-
-    lib.sb_laplace_3d.argtypes = lib.ts_laplace_3d.argtypes
-    lib.sb_laplace_3d.restype = None
-
-    lib.sb_yukawa_3d.argtypes = lib.ts_yukawa_3d.argtypes
-    lib.sb_yukawa_3d.restype = None
-
-    lib.sb_helmholtz_3d.argtypes = lib.ts_helmholtz_3d.argtypes
-    lib.sb_helmholtz_3d.restype = None
-
-    lib.sb_biharmonic_3d.argtypes = lib.ts_biharmonic_3d.argtypes
-    lib.sb_biharmonic_3d.restype = None
-
-    lib.sb_elasticity_3d.argtypes = lib.ts_elasticity_3d.argtypes
-    lib.sb_elasticity_3d.restype = None
-
-    lib.sb_fractional_laplacian_3d.argtypes = [
-        c_int,
-        c_int,
-        c_dbl,
-        c_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.sb_fractional_laplacian_3d.restype = None
-
-    lib.sb_auto_zonal_scalar_3d.argtypes = [
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_dbl,
-        p_dbl,
-        p_i32,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-        p_i32,
-        c_int,
-        p_dbl,
-    ]
-    lib.sb_auto_zonal_scalar_3d.restype = None
-
-
-_NATIVE_LIB = CachedNativeLibrary(
-    source=_C_SOURCE,
-    lib_prefix="libuniversal_ts",
-    cache_namespace="universal_target_specific",
-    bind_signatures=_bind_c_prototypes,
-    flag_candidates=DEFAULT_OPENMP_FAST_FLAGS,
-)
-
-
-def _load_c_lib() -> ctypes.CDLL | None:
-    """Compile (once, cached in private ``0o700`` dir) and load C99+OpenMP lib."""
-    return _NATIVE_LIB.load()
+    if forces is not None:
+        kw["forces"] = forces
+    if charges is not None:
+        kw["charges"] = charges
+    if normals is not None and kind.endswith("_full"):
+        kw["normals"] = normals
+    if dipoles is not None and kind.endswith("_full"):
+        kw["dipoles"] = dipoles
+    if kind in (
+        "ts_biharmonic_3d_mono",
+        "ts_biharmonic_3d_full",
+        "ts_elasticity_3d",
+    ):
+        kw["inv_2lp3"] = inv_2lp3
+        kw["inv_2lm1"] = inv_2lm1
+    for sk, sv in scalars:
+        kw[sk] = sv
+    kern = _uts_kernel(kind, "<f8", parallel=parallel, has_ord1=has_ord1)
+    kern(**kw)
+    return out
+
+
+def _set_uts_omp_threads(n_threads: int) -> None:
+    """Configure OpenMP thread count for compiled Loopty/AOT runs."""
+    aot = _load_uts_aot_helpers()
+    if aot is not None and "set_omp_threads_uts_c" in aot.external_function_names:
+        aot["set_omp_threads_uts_c"](max(1, int(n_threads)))
 
 
 def universal_ts_c_available() -> bool:
-    """Return ``True`` when the compiled C99+OpenMP kernel library is available."""
-    return _NATIVE_LIB.is_available()
+    """Return True when the Loopty Native-C and AOT helpers are ready."""
+    return bool(native_c_available() and _uts_aot_available())
 
 
 # ---------------------------------------------------------------------------
@@ -3547,31 +1054,29 @@ class AutomaticZonalExtractor:
             else np.ascontiguousarray(dipoles, dtype=np.float64).ravel()
         )
         out = np.zeros(t_arr.shape[0], dtype=np.float64)
-        lib = _load_c_lib() if use_c else None
-        if lib is not None:
-            p_dbl = ctypes.POINTER(ctypes.c_double)
-            p_i32 = ctypes.POINTER(ctypes.c_int32)
-            lib.ts_auto_zonal_scalar_3d(
+        aot = _load_uts_aot_helpers() if use_c else None
+        if aot is not None:
+            aot["ts_auto_zonal_scalar_3d"](
                 n_balls,
                 table.order,
                 table.n_panels,
                 int(table.coeffs.shape[2]),
                 int(table.coeffs.shape[3]),
                 float(table.r_max),
-                table.panel_edges.ctypes.data_as(p_dbl),
-                table.coeffs.ctypes.data_as(p_dbl),
-                table.dcoeffs_dr.ctypes.data_as(p_dbl),
-                c_arr.ctypes.data_as(p_dbl),
-                s_arr.ctypes.data_as(p_dbl),
-                None if q_arr is None else q_arr.ctypes.data_as(p_dbl),
-                None if n_arr is None else n_arr.ctypes.data_as(p_dbl),
-                None if d_arr is None else d_arr.ctypes.data_as(p_dbl),
-                None if s_off is None else s_off.ctypes.data_as(p_i32),
+                np.ascontiguousarray(table.panel_edges, dtype=np.float64),
+                np.ascontiguousarray(table.coeffs, dtype=np.float64),
+                np.ascontiguousarray(table.dcoeffs_dr, dtype=np.float64),
+                c_arr,
+                s_arr,
+                q_arr,
+                n_arr,
+                d_arr,
+                s_off,
                 n_src_shared,
-                t_arr.ctypes.data_as(p_dbl),
-                t_off.ctypes.data_as(p_i32),
+                t_arr,
+                t_off,
                 max(1, int(n_threads)),
-                out.ctypes.data_as(p_dbl),
+                out,
             )
             return out
 
@@ -3616,11 +1121,9 @@ class AutomaticZonalExtractor:
             else np.ascontiguousarray(dipoles, dtype=np.float64).ravel()
         )
         out = np.zeros(t_arr.shape[0], dtype=np.float64)
-        lib = _load_c_lib() if use_c else None
-        if lib is not None:
-            p_dbl = ctypes.POINTER(ctypes.c_double)
-            p_i32 = ctypes.POINTER(ctypes.c_int32)
-            lib.sb_auto_zonal_scalar_3d(
+        aot = _load_uts_aot_helpers() if use_c else None
+        if aot is not None:
+            aot["sb_auto_zonal_scalar_3d"](
                 n_balls,
                 table.order,
                 table.n_panels,
@@ -3628,22 +1131,22 @@ class AutomaticZonalExtractor:
                 int(table.coeffs.shape[3]),
                 table.max_svd_rank,
                 float(table.r_max),
-                table.panel_edges.ctypes.data_as(p_dbl),
-                table.svd_ranks.ctypes.data_as(p_i32),
-                table.svd_u.ctypes.data_as(p_dbl),
-                table.svd_v.ctypes.data_as(p_dbl),
-                table.svd_dv.ctypes.data_as(p_dbl),
-                c_arr.ctypes.data_as(p_dbl),
-                s_arr.ctypes.data_as(p_dbl),
-                None if q_arr is None else q_arr.ctypes.data_as(p_dbl),
-                None if n_arr is None else n_arr.ctypes.data_as(p_dbl),
-                None if d_arr is None else d_arr.ctypes.data_as(p_dbl),
-                None if s_off is None else s_off.ctypes.data_as(p_i32),
+                np.ascontiguousarray(table.panel_edges, dtype=np.float64),
+                np.ascontiguousarray(table.svd_ranks, dtype=np.int32),
+                np.ascontiguousarray(table.svd_u, dtype=np.float64),
+                np.ascontiguousarray(table.svd_v, dtype=np.float64),
+                np.ascontiguousarray(table.svd_dv, dtype=np.float64),
+                c_arr,
+                s_arr,
+                q_arr,
+                n_arr,
+                d_arr,
+                s_off,
                 n_src_shared,
-                t_arr.ctypes.data_as(p_dbl),
-                t_off.ctypes.data_as(p_i32),
+                t_arr,
+                t_off,
                 max(1, int(n_threads)),
-                out.ctypes.data_as(p_dbl),
+                out,
             )
             return out
 
@@ -3672,28 +1175,26 @@ class AutomaticZonalExtractor:
         )
         f_arr = np.ascontiguousarray(forces, dtype=np.float64).reshape(-1, 3)
         out = np.zeros((t_arr.shape[0], 3), dtype=np.float64)
-        lib = _load_c_lib() if use_c else None
-        if lib is not None:
-            p_dbl = ctypes.POINTER(ctypes.c_double)
-            p_i32 = ctypes.POINTER(ctypes.c_int32)
-            lib.ts_auto_zonal_vector_3d(
+        aot = _load_uts_aot_helpers() if use_c else None
+        if aot is not None:
+            aot["ts_auto_zonal_vector_3d"](
                 n_balls,
                 table.order,
                 int(table.panel_edges.shape[0]),
                 int(table.coeffs.shape[3]),
                 int(table.coeffs.shape[4]),
                 float(table.r_max),
-                table.panel_edges.ctypes.data_as(p_dbl),
-                table.coeffs.ctypes.data_as(p_dbl),
-                c_arr.ctypes.data_as(p_dbl),
-                s_arr.ctypes.data_as(p_dbl),
-                f_arr.ctypes.data_as(p_dbl),
-                None if s_off is None else s_off.ctypes.data_as(p_i32),
+                np.ascontiguousarray(table.panel_edges, dtype=np.float64),
+                np.ascontiguousarray(table.coeffs, dtype=np.float64),
+                c_arr,
+                s_arr,
+                f_arr,
+                s_off,
                 n_src_shared,
-                t_arr.ctypes.data_as(p_dbl),
-                t_off.ctypes.data_as(p_i32),
+                t_arr,
+                t_off,
                 max(1, int(n_threads)),
-                out.ctypes.data_as(p_dbl),
+                out,
             )
             return out
 
@@ -4412,8 +1913,21 @@ def evaluate_target_specific(
             use_c=use_c,
         )
 
-    lib = _load_c_lib() if use_c else None
-    if lib is None:
+    use_loopty = bool(use_c and native_c_available())
+    aot = _load_uts_aot_helpers() if use_c else None
+    is_poly_kind = spec.kind in (
+        "laplace",
+        "anisotropic_diffusion",
+        "biharmonic",
+        "stokes",
+        "navier_elasticity",
+        "fractional_laplacian",
+    ) or (
+        spec.kind == "advection_diffusion"
+        and float(np.linalg.norm(np.asarray(spec.drift, dtype=np.float64))) <= 1e-15
+    )
+
+    if (is_poly_kind and not use_loopty) or (not is_poly_kind and aot is None):
         q_fb = (
             None
             if strengths is None
@@ -4437,19 +1951,14 @@ def evaluate_target_specific(
             spec, p, c_arr, s_arr, q_fb, n_fb, d_fb, s_off, t_arr, t_off, zonal_table
         )
 
-    p_dbl = ctypes.POINTER(ctypes.c_double)
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
     n_arr = (
         None
         if normals is None
         else np.ascontiguousarray(normals, dtype=np.float64).reshape(-1, 3)
     )
-    ptr_c = c_arr.ctypes.data_as(p_dbl)
-    ptr_s = s_arr.ctypes.data_as(p_dbl)
-    ptr_t = t_arr.ctypes.data_as(p_dbl)
-    ptr_so = None if s_off is None else s_off.ctypes.data_as(p_i32)
-    ptr_to = t_off.ctypes.data_as(p_i32)
-    ptr_n = None if n_arr is None else n_arr.ctypes.data_as(p_dbl)
+    par = nt_threads > 1 and n_balls >= 2
+    if par and is_poly_kind:
+        _set_uts_omp_threads(nt_threads)
 
     if spec.is_vector:
         if strengths is None:
@@ -4457,26 +1966,27 @@ def evaluate_target_specific(
                 f"{spec.kind} requires force strengths of shape (N_s, 3)"
             )
         f_arr = np.ascontiguousarray(strengths, dtype=np.float64).reshape(-1, 3)
-        out = np.zeros((nt, 3), dtype=np.float64)
+        if nt == 0 or s_arr.shape[0] == 0:
+            return np.zeros((nt, 3), dtype=np.float64)
         c1, c2 = spec.c1_c2
-        lib.ts_elasticity_3d(
-            n_balls,
-            p,
-            float(c1),
-            float(c2),
-            ptr_c,
-            ptr_s,
-            f_arr.ctypes.data_as(p_dbl),
-            ptr_so,
-            n_src_shared,
-            ptr_t,
-            ptr_to,
-            nt_threads,
-            out.ctypes.data_as(p_dbl),
+        return _run_uts_poly_kernel(
+            "ts_elasticity_3d",
+            parallel=par,
+            has_ord1=(p >= 1),
+            n_balls=n_balls,
+            n_src_shared=n_src_shared,
+            s_off=s_off,
+            t_off=t_off,
+            n_rec=p + 1,
+            centers=c_arr,
+            sources=s_arr,
+            targets=t_arr,
+            forces=f_arr,
+            scalars=(("c1", float(c1)), ("c2", float(c2)), ("ord_f", float(p))),
         )
-        return out
 
     if spec.is_complex:
+        assert aot is not None
         qr = (
             None
             if strengths is None
@@ -4499,24 +2009,24 @@ def evaluate_target_specific(
         )
         out_re = np.zeros(nt, dtype=np.float64)
         out_im = np.zeros(nt, dtype=np.float64)
-        lib.ts_helmholtz_3d(
+        aot["ts_helmholtz_3d"](
             n_balls,
             p,
             float(spec.wavenumber),
-            ptr_c,
-            ptr_s,
-            None if qr is None else qr.ctypes.data_as(p_dbl),
-            None if qi is None else qi.ctypes.data_as(p_dbl),
-            ptr_n,
-            None if dr is None else dr.ctypes.data_as(p_dbl),
-            None if di is None else di.ctypes.data_as(p_dbl),
-            ptr_so,
+            c_arr,
+            s_arr,
+            qr,
+            qi,
+            n_arr,
+            dr,
+            di,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             nt_threads,
-            out_re.ctypes.data_as(p_dbl),
-            out_im.ctypes.data_as(p_dbl),
+            out_re,
+            out_im,
         )
         return out_re + 1j * out_im
 
@@ -4530,155 +2040,153 @@ def evaluate_target_specific(
         if dipoles is None
         else np.ascontiguousarray(dipoles, dtype=np.float64).ravel()
     )
-    ptr_q = None if q_arr is None else q_arr.ctypes.data_as(p_dbl)
-    ptr_d = None if d_arr is None else d_arr.ctypes.data_as(p_dbl)
     out = np.zeros(nt, dtype=np.float64)
-    ptr_out = out.ctypes.data_as(p_dbl)
+    if nt == 0 or s_arr.shape[0] == 0:
+        return out
 
-    if spec.kind == "laplace":
-        lib.ts_laplace_3d(
-            n_balls,
-            p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
-            n_src_shared,
-            ptr_t,
-            ptr_to,
-            None,
-            _INV_4PI,
-            nt_threads,
-            ptr_out,
+    has_dip = n_arr is not None and d_arr is not None
+
+    if spec.kind in ("laplace", "anisotropic_diffusion") or (
+        spec.kind == "advection_diffusion"
+        and float(np.linalg.norm(np.asarray(spec.drift, dtype=np.float64))) <= 1e-15
+    ):
+        if spec.kind == "anisotropic_diffusion":
+            m_mat = spec.whitening_matrix
+            c_use = np.ascontiguousarray(c_arr @ m_mat.T, dtype=np.float64)
+            s_use = np.ascontiguousarray(s_arr @ m_mat.T, dtype=np.float64)
+            t_use = np.ascontiguousarray(t_arr @ m_mat.T, dtype=np.float64)
+            n_use = (
+                None
+                if n_arr is None
+                else np.ascontiguousarray(n_arr @ m_mat.T, dtype=np.float64)
+            )
+            pref = _INV_4PI / spec.det_a_sqrt
+        else:
+            c_use, s_use, t_use, n_use = c_arr, s_arr, t_arr, n_arr
+            pref = _INV_4PI
+        q_use = (
+            np.zeros(s_arr.shape[0], dtype=np.float64) if q_arr is None else q_arr
         )
-    elif spec.kind == "anisotropic_diffusion":
-        m_mat = spec.whitening_matrix
-        lib.ts_laplace_3d(
-            n_balls,
-            p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
-            n_src_shared,
-            ptr_t,
-            ptr_to,
-            m_mat.ctypes.data_as(p_dbl),
-            _INV_4PI / spec.det_a_sqrt,
-            nt_threads,
-            ptr_out,
+        return _run_uts_poly_kernel(
+            "ts_laplace_3d_full" if has_dip else "ts_laplace_3d_mono",
+            parallel=par,
+            has_ord1=(p >= 1),
+            n_balls=n_balls,
+            n_src_shared=n_src_shared,
+            s_off=s_off,
+            t_off=t_off,
+            n_rec=max(0, p - 1),
+            centers=c_use,
+            sources=s_use,
+            targets=t_use,
+            charges=q_use,
+            normals=n_use if has_dip else None,
+            dipoles=d_arr if has_dip else None,
+            scalars=(("prefactor", float(pref)),),
         )
     elif spec.kind == "yukawa":
-        lib.ts_yukawa_3d(
+        assert aot is not None
+        aot["ts_yukawa_3d"](
             n_balls,
             p,
             float(spec.kappa),
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             None,
             nt_threads,
-            ptr_out,
+            out,
         )
     elif spec.kind == "advection_diffusion":
+        assert aot is not None
         b_vec = np.ascontiguousarray(spec.drift, dtype=np.float64)
         b_norm = float(np.linalg.norm(b_vec))
-        if b_norm <= 1e-15:
-            lib.ts_laplace_3d(
-                n_balls,
-                p,
-                ptr_c,
-                ptr_s,
-                ptr_q,
-                ptr_n,
-                ptr_d,
-                ptr_so,
-                n_src_shared,
-                ptr_t,
-                ptr_to,
-                None,
-                _INV_4PI,
-                nt_threads,
-                ptr_out,
-            )
-        else:
-            lib.ts_yukawa_3d(
-                n_balls,
-                p,
-                b_norm,
-                ptr_c,
-                ptr_s,
-                ptr_q,
-                ptr_n,
-                ptr_d,
-                ptr_so,
-                n_src_shared,
-                ptr_t,
-                ptr_to,
-                b_vec.ctypes.data_as(p_dbl),
-                nt_threads,
-                ptr_out,
-            )
-    elif spec.kind == "biharmonic":
-        lib.ts_biharmonic_3d(
+        aot["ts_yukawa_3d"](
             n_balls,
             p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            b_norm,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
+            b_vec,
             nt_threads,
-            ptr_out,
+            out,
+        )
+    elif spec.kind == "biharmonic":
+        q_use = (
+            np.zeros(s_arr.shape[0], dtype=np.float64) if q_arr is None else q_arr
+        )
+        return _run_uts_poly_kernel(
+            "ts_biharmonic_3d_full" if has_dip else "ts_biharmonic_3d_mono",
+            parallel=par,
+            has_ord1=(p >= 1),
+            n_balls=n_balls,
+            n_src_shared=n_src_shared,
+            s_off=s_off,
+            t_off=t_off,
+            n_rec=max(0, p - 1),
+            centers=c_arr,
+            sources=s_arr,
+            targets=t_arr,
+            charges=q_use,
+            normals=n_arr if has_dip else None,
+            dipoles=d_arr if has_dip else None,
         )
     elif spec.kind == "modified_biharmonic":
-        lib.ts_modified_biharmonic_3d(
+        assert aot is not None
+        aot["ts_modified_biharmonic_3d"](
             n_balls,
             p,
             float(spec.kappa),
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             nt_threads,
-            ptr_out,
+            out,
         )
     elif spec.kind == "fractional_laplacian":
-        lib.ts_fractional_laplacian_3d(
-            n_balls,
-            p,
-            spec.fractional_lambda,
-            spec.fractional_prefactor,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
-            n_src_shared,
-            ptr_t,
-            ptr_to,
-            nt_threads,
-            ptr_out,
+        q_use = (
+            np.zeros(s_arr.shape[0], dtype=np.float64) if q_arr is None else q_arr
+        )
+        return _run_uts_poly_kernel(
+            "ts_fractional_laplacian_3d_full"
+            if has_dip
+            else "ts_fractional_laplacian_3d_mono",
+            parallel=par,
+            has_ord1=(p >= 1),
+            n_balls=n_balls,
+            n_src_shared=n_src_shared,
+            s_off=s_off,
+            t_off=t_off,
+            n_rec=max(0, p - 1),
+            centers=c_arr,
+            sources=s_arr,
+            targets=t_arr,
+            charges=q_use,
+            normals=n_arr if has_dip else None,
+            dipoles=d_arr if has_dip else None,
+            scalars=(
+                ("lam", float(spec.fractional_lambda)),
+                ("c_s", float(spec.fractional_prefactor)),
+            ),
         )
     return out
 
@@ -4739,8 +2247,8 @@ def evaluate_shared_ball(
             use_c=use_c,
         )
 
-    lib = _load_c_lib() if use_c else None
-    if lib is None:
+    aot = _load_uts_aot_helpers() if use_c else None
+    if aot is None:
         return evaluate_target_specific(
             spec,
             sources,
@@ -4757,19 +2265,11 @@ def evaluate_shared_ball(
             zonal_table=zonal_table,
         )
 
-    p_dbl = ctypes.POINTER(ctypes.c_double)
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
     n_arr = (
         None
         if normals is None
         else np.ascontiguousarray(normals, dtype=np.float64).reshape(-1, 3)
     )
-    ptr_c = c_arr.ctypes.data_as(p_dbl)
-    ptr_s = s_arr.ctypes.data_as(p_dbl)
-    ptr_t = t_arr.ctypes.data_as(p_dbl)
-    ptr_so = None if s_off is None else s_off.ctypes.data_as(p_i32)
-    ptr_to = t_off.ctypes.data_as(p_i32)
-    ptr_n = None if n_arr is None else n_arr.ctypes.data_as(p_dbl)
 
     if spec.is_vector:
         if strengths is None:
@@ -4779,20 +2279,20 @@ def evaluate_shared_ball(
         f_arr = np.ascontiguousarray(strengths, dtype=np.float64).reshape(-1, 3)
         out = np.zeros((nt, 3), dtype=np.float64)
         c1, c2 = spec.c1_c2
-        lib.sb_elasticity_3d(
+        aot["sb_elasticity_3d"](
             n_balls,
             p,
             float(c1),
             float(c2),
-            ptr_c,
-            ptr_s,
-            f_arr.ctypes.data_as(p_dbl),
-            ptr_so,
+            c_arr,
+            s_arr,
+            f_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             nt_threads,
-            out.ctypes.data_as(p_dbl),
+            out,
         )
         return out
 
@@ -4819,24 +2319,24 @@ def evaluate_shared_ball(
         )
         out_re = np.zeros(nt, dtype=np.float64)
         out_im = np.zeros(nt, dtype=np.float64)
-        lib.sb_helmholtz_3d(
+        aot["sb_helmholtz_3d"](
             n_balls,
             p,
             float(spec.wavenumber),
-            ptr_c,
-            ptr_s,
-            None if qr is None else qr.ctypes.data_as(p_dbl),
-            None if qi is None else qi.ctypes.data_as(p_dbl),
-            ptr_n,
-            None if dr is None else dr.ctypes.data_as(p_dbl),
-            None if di is None else di.ctypes.data_as(p_dbl),
-            ptr_so,
+            c_arr,
+            s_arr,
+            qr,
+            qi,
+            n_arr,
+            dr,
+            di,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             nt_threads,
-            out_re.ctypes.data_as(p_dbl),
-            out_im.ctypes.data_as(p_dbl),
+            out_re,
+            out_im,
         )
         return out_re + 1j * out_im
 
@@ -4850,178 +2350,175 @@ def evaluate_shared_ball(
         if dipoles is None
         else np.ascontiguousarray(dipoles, dtype=np.float64).ravel()
     )
-    ptr_q = None if q_arr is None else q_arr.ctypes.data_as(p_dbl)
-    ptr_d = None if d_arr is None else d_arr.ctypes.data_as(p_dbl)
     out = np.zeros(nt, dtype=np.float64)
-    ptr_out = out.ctypes.data_as(p_dbl)
 
     if spec.kind == "laplace":
-        lib.sb_laplace_3d(
+        aot["sb_laplace_3d"](
             n_balls,
             p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             None,
             _INV_4PI,
             nt_threads,
-            ptr_out,
+            out,
         )
     elif spec.kind == "anisotropic_diffusion":
         m_mat = spec.whitening_matrix
-        lib.sb_laplace_3d(
+        aot["sb_laplace_3d"](
             n_balls,
             p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
-            m_mat.ctypes.data_as(p_dbl),
+            t_arr,
+            t_off,
+            m_mat,
             _INV_4PI / spec.det_a_sqrt,
             nt_threads,
-            ptr_out,
+            out,
         )
     elif spec.kind == "yukawa":
-        lib.sb_yukawa_3d(
+        aot["sb_yukawa_3d"](
             n_balls,
             p,
             float(spec.kappa),
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             None,
             nt_threads,
-            ptr_out,
+            out,
         )
     elif spec.kind == "advection_diffusion":
         b_vec = np.ascontiguousarray(spec.drift, dtype=np.float64)
         b_norm = float(np.linalg.norm(b_vec))
         if b_norm <= 1e-15:
-            lib.sb_laplace_3d(
+            aot["sb_laplace_3d"](
                 n_balls,
                 p,
-                ptr_c,
-                ptr_s,
-                ptr_q,
-                ptr_n,
-                ptr_d,
-                ptr_so,
+                c_arr,
+                s_arr,
+                q_arr,
+                n_arr,
+                d_arr,
+                s_off,
                 n_src_shared,
-                ptr_t,
-                ptr_to,
+                t_arr,
+                t_off,
                 None,
                 _INV_4PI,
                 nt_threads,
-                ptr_out,
+                out,
             )
         else:
-            lib.sb_yukawa_3d(
+            aot["sb_yukawa_3d"](
                 n_balls,
                 p,
                 b_norm,
-                ptr_c,
-                ptr_s,
-                ptr_q,
-                ptr_n,
-                ptr_d,
-                ptr_so,
+                c_arr,
+                s_arr,
+                q_arr,
+                n_arr,
+                d_arr,
+                s_off,
                 n_src_shared,
-                ptr_t,
-                ptr_to,
-                b_vec.ctypes.data_as(p_dbl),
+                t_arr,
+                t_off,
+                b_vec,
                 nt_threads,
-                ptr_out,
+                out,
             )
     elif spec.kind == "biharmonic":
-        lib.sb_biharmonic_3d(
+        aot["sb_biharmonic_3d"](
             n_balls,
             p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             nt_threads,
-            ptr_out,
+            out,
         )
     elif spec.kind == "modified_biharmonic":
         out_lap = np.zeros(nt, dtype=np.float64)
         out_yuk = np.zeros(nt, dtype=np.float64)
-        lib.sb_laplace_3d(
+        aot["sb_laplace_3d"](
             n_balls,
             p,
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             None,
             _INV_4PI,
             nt_threads,
-            out_lap.ctypes.data_as(p_dbl),
+            out_lap,
         )
-        lib.sb_yukawa_3d(
+        aot["sb_yukawa_3d"](
             n_balls,
             p,
             float(spec.kappa),
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             None,
             nt_threads,
-            out_yuk.ctypes.data_as(p_dbl),
+            out_yuk,
         )
         out[:] = (out_lap - out_yuk) / (spec.kappa * spec.kappa)
     elif spec.kind == "fractional_laplacian":
         gam = _gegenbauer_to_legendre_matrix(p, spec.fractional_lambda)
-        lib.sb_fractional_laplacian_3d(
+        aot["sb_fractional_laplacian_3d"](
             n_balls,
             p,
             spec.fractional_lambda,
             spec.fractional_prefactor,
-            gam.ctypes.data_as(p_dbl),
-            ptr_c,
-            ptr_s,
-            ptr_q,
-            ptr_n,
-            ptr_d,
-            ptr_so,
+            gam,
+            c_arr,
+            s_arr,
+            q_arr,
+            n_arr,
+            d_arr,
+            s_off,
             n_src_shared,
-            ptr_t,
-            ptr_to,
+            t_arr,
+            t_off,
             nt_threads,
-            ptr_out,
+            out,
         )
     return out
 

@@ -46,8 +46,8 @@ double-layer, and CFIE operators) on smooth curved intrinsic-patch surfaces:
 
 from __future__ import annotations
 
-import ctypes
 import math
+import os
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -58,12 +58,19 @@ from numpy.polynomial.legendre import leggauss
 from scipy import linalg as sla
 from scipy.sparse.linalg import LinearOperator, gmres
 
-from volumential._runtime.native_compile import (
-    DEFAULT_OPENMP_UNROLL_FLAGS,
-    CachedNativeLibrary,
-    as_f64_ptr as _f64p,
-    as_i32_ptr as _i32p,
-    as_i64_ptr as _i64p,
+from volumential._runtime.native_c_backend import native_c_available
+from volumential.fmm._bbq_aot_helpers import (
+    BBQAOTHelpers,
+    bbq_aot_helpers_available,
+    bbq_aot_helpers_info,
+    load_bbq_aot_helpers,
+)
+from volumential.fmm._bbq_kernels import (
+    make_bbq_rows as _make_bbq_rows,
+    native_c_bbq_kernel as _bbq_kernel,
+)
+from volumential.fmm._surface_bie_kernels import (
+    native_c_surface_bie_kernel as _surface_bie_kernel,
 )
 from volumential.fmm.compressed_bbq import (
     BBQKernelSpec,
@@ -75,7 +82,6 @@ from volumential.fmm.compressed_bbq import (
     eval_bbq_regular_basis,
     eval_intrinsic_patch_chart_batched,
     eval_windowed_kernel,
-    lagrange_1d_val_deriv,
 )
 from volumential.fmm.fast_surface_bie import (
     build_spectral_grid_transfer_1d,
@@ -281,5822 +287,23 @@ class FastBBQGMRESResult:
 
 
 # ---------------------------------------------------------------------------
-# 2. Compiled C99 + OpenMP Shared-Library Kernels
+# 2. Loopty Native-C & Verified AOT Backend Helpers
 # ---------------------------------------------------------------------------
 
-_BBQ_FAST_C99_SOURCE = r"""
-#include <math.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+def _f64p(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous ``float64`` array view/copy for AOT calls."""
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
 
-#define MAX_ORDER 32
-#define MAX_MODES ((MAX_ORDER + 1) * (MAX_ORDER + 1))
-#define MAX_Q 20
-#define MAX_SINH 320
+def _i32p(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous ``int32`` array view/copy for AOT calls."""
+    return np.ascontiguousarray(arr, dtype=np.int32)
 
-/* ---- Spherical Bessel / Modified Spherical Bessel (15-digit accurate) ---- */
 
-static inline void spherical_in_all(int order, double z, double *out) {
-    if (z < 1e-4) {
-        double z2 = z * z;
-        double df = 1.0;
-        double zp = 1.0;
-        for (int ell = 0; ell <= order; ++ell) {
-            if (ell > 0) {
-                df *= (double)(2 * ell + 1);
-                zp *= z;
-            }
-            double t1 = z2 / (2.0 * (double)(2 * ell + 3));
-            double t2 = t1 * z2 / (4.0 * (double)(2 * ell + 5));
-            out[ell] = (zp / df) * (1.0 + t1 + t2);
-        }
-        return;
-    }
-    int extra = 28 + (int)(2.5 * z);
-    if (extra > 220) extra = 220;
-    int top = order + extra;
-    double inv_z = 1.0 / z;
-    double f_next = 0.0;
-    double f_curr = 1.0;
-    for (int ell = top; ell >= 0; --ell) {
-        if (ell <= order) {
-            out[ell] = f_curr;
-        }
-        if (ell == 0) break;
-        double f_prev = f_next + (double)(2 * ell + 1) * inv_z * f_curr;
-        if (fabs(f_prev) > 1e100) {
-            double sc = 1e-100;
-            f_prev *= sc;
-            f_curr *= sc;
-            int lim = (ell - 1 <= order) ? (ell - 1) : order;
-            for (int k = ell; k <= order; ++k) {
-                out[k] *= sc;
-            }
-            (void)lim;
-        }
-        f_next = f_curr;
-        f_curr = f_prev;
-    }
-    double i0 = sinh(z) * inv_z;
-    double scale = i0 / out[0];
-    for (int ell = 0; ell <= order; ++ell) {
-        out[ell] *= scale;
-    }
-}
-
-static inline void spherical_kn_all(int order_plus1, double z, double *out) {
-    double inv_z = 1.0 / z;
-    double k0 = (0.5 * M_PI * inv_z) * exp(-z);
-    out[0] = k0;
-    if (order_plus1 >= 1) {
-        out[1] = k0 * (1.0 + inv_z);
-        for (int ell = 1; ell < order_plus1; ++ell) {
-            out[ell + 1] = out[ell - 1] + (double)(2 * ell + 1) * inv_z * out[ell];
-        }
-    }
-}
-
-static inline void spherical_jn_all(int order_plus1, double z, double *out) {
-    if (z < 1e-4) {
-        double z2 = z * z;
-        double df = 1.0;
-        double zp = 1.0;
-        for (int ell = 0; ell <= order_plus1; ++ell) {
-            if (ell > 0) {
-                df *= (double)(2 * ell + 1);
-                zp *= z;
-            }
-            double t1 = -z2 / (2.0 * (double)(2 * ell + 3));
-            double t2 = -t1 * z2 / (4.0 * (double)(2 * ell + 5));
-            out[ell] = (zp / df) * (1.0 + t1 + t2);
-        }
-        return;
-    }
-    int extra = 28 + (int)(2.5 * z);
-    if (extra > 240) extra = 240;
-    int top = order_plus1 + extra;
-    double inv_z = 1.0 / z;
-    double f_next = 0.0;
-    double f_curr = 1.0;
-    for (int ell = top; ell >= 0; --ell) {
-        if (ell <= order_plus1) {
-            out[ell] = f_curr;
-        }
-        if (ell == 0) break;
-        double f_prev = (double)(2 * ell + 1) * inv_z * f_curr - f_next;
-        if (fabs(f_prev) > 1e100) {
-            double sc = 1e-100;
-            f_prev *= sc;
-            f_curr *= sc;
-            for (int k = ell; k <= order_plus1; ++k) {
-                out[k] *= sc;
-            }
-        }
-        f_next = f_curr;
-        f_curr = f_prev;
-    }
-    double sz = sin(z);
-    double cz = cos(z);
-    double j0 = sz * inv_z;
-    double j1 = (j0 - cz) * inv_z;
-    double scale;
-    if (order_plus1 >= 1 && fabs(j1) > fabs(j0)) {
-        scale = j1 / out[1];
-    } else {
-        scale = j0 / out[0];
-    }
-    for (int ell = 0; ell <= order_plus1; ++ell) {
-        out[ell] *= scale;
-    }
-}
-
-static inline void spherical_yn_all(int order_plus1, double z, double *out) {
-    double inv_z = 1.0 / z;
-    double sz = sin(z);
-    double cz = cos(z);
-    out[0] = -cz * inv_z;
-    if (order_plus1 >= 1) {
-        out[1] = (-cz * inv_z - sz) * inv_z;
-        for (int ell = 1; ell < order_plus1; ++ell) {
-            out[ell + 1] = (double)(2 * ell + 1) * inv_z * out[ell] - out[ell - 1];
-        }
-    }
-}
-
-/* ---- Pole-free Cartesian regular solid harmonics and exact gradients ---- */
-
-static double SH_FAC[MAX_ORDER + 2];
-static double SH_F1[MAX_ORDER + 2];
-static double SH_C1[MAX_ORDER + 2][MAX_ORDER + 2];
-static double SH_C2[MAX_ORDER + 2][MAX_ORDER + 2];
-static int SH_TABLES_READY = 0;
-
-static void init_sh_tables(void) {
-    if (SH_TABLES_READY) return;
-    for (int m = 0; m <= MAX_ORDER; ++m) {
-        SH_FAC[m] = (m > 0) ? sqrt((double)(2 * m + 1) / (2.0 * (double)m)) : 1.0;
-        SH_F1[m] = sqrt((double)(2 * m + 3));
-        for (int ell = m + 2; ell <= MAX_ORDER; ++ell) {
-            double denom = (double)(ell * ell - m * m);
-            SH_C1[ell][m] = sqrt((double)(4 * ell * ell - 1) / denom);
-            SH_C2[ell][m] = sqrt(
-                (double)(2 * ell + 1)
-                * (double)((ell - 1) * (ell - 1) - m * m)
-                / ((double)(2 * ell - 3) * denom)
-            );
-        }
-    }
-    SH_TABLES_READY = 1;
-}
-
-static inline void eval_solid_harm_pt(
-    double dx,
-    double dy,
-    double dz,
-    double inv_r,
-    int order,
-    double *val,
-    double *gx,
-    double *gy,
-    double *gz,
-    int need_grad
-) {
-    const double x = dx * inv_r;
-    const double y = dy * inv_r;
-    const double z = dz * inv_r;
-    const double r2 = x * x + y * y + z * z;
-    const double sqrt2 = 1.41421356237309504880;
-    const double c0 = 0.28209479177387814347; /* 1 / sqrt(4 * pi) */
-
-    double z_re = c0, z_im = 0.0;
-    double dx_re = 0.0, dx_im = 0.0;
-    double dy_re = 0.0, dy_im = 0.0;
-    double dz_re = 0.0, dz_im = 0.0;
-
-    for (int m = 0; m <= order; ++m) {
-        if (m > 0) {
-            double fac = SH_FAC[m];
-            double oz_r = z_re, oz_i = z_im;
-            z_re = fac * (x * oz_r - y * oz_i);
-            z_im = fac * (x * oz_i + y * oz_r);
-            if (need_grad) {
-                double odx_r = dx_re, odx_i = dx_im;
-                double pdy_r = dy_re, pdy_i = dy_im;
-                double odz_r = dz_re, odz_i = dz_im;
-                dx_re = fac * (oz_r + x * odx_r - y * odx_i);
-                dx_im = fac * (oz_i + x * odx_i + y * odx_r);
-                dy_re = fac * (-oz_i + x * pdy_r - y * pdy_i);
-                dy_im = fac * (oz_r + x * pdy_i + y * pdy_r);
-                dz_re = fac * (x * odz_r - y * odz_i);
-                dz_im = fac * (x * odz_i + y * odz_r);
-            }
-        }
-
-        int base = m * m + m;
-        if (m == 0) {
-            val[base] = z_re;
-            if (need_grad) {
-                gx[base] = dx_re * inv_r;
-                gy[base] = dy_re * inv_r;
-                gz[base] = dz_re * inv_r;
-            }
-        } else {
-            val[base + m] = sqrt2 * z_re;
-            val[base - m] = sqrt2 * z_im;
-            if (need_grad) {
-                gx[base + m] = sqrt2 * dx_re * inv_r;
-                gy[base + m] = sqrt2 * dy_re * inv_r;
-                gz[base + m] = sqrt2 * dz_re * inv_r;
-                gx[base - m] = sqrt2 * dx_im * inv_r;
-                gy[base - m] = sqrt2 * dy_im * inv_r;
-                gz[base - m] = sqrt2 * dz_im * inv_r;
-            }
-        }
-
-        double p2_r = z_re, p2_i = z_im;
-        double dx2_r = dx_re, dx2_i = dx_im;
-        double dy2_r = dy_re, dy2_i = dy_im;
-        double dz2_r = dz_re, dz2_i = dz_im;
-
-        if (m + 1 <= order) {
-            double f1 = SH_F1[m];
-            double p1_r = f1 * z * p2_r;
-            double p1_i = f1 * z * p2_i;
-            double dx1_r = 0.0, dx1_i = 0.0;
-            double dy1_r = 0.0, dy1_i = 0.0;
-            double dz1_r = 0.0, dz1_i = 0.0;
-            if (need_grad) {
-                dx1_r = f1 * z * dx2_r;
-                dx1_i = f1 * z * dx2_i;
-                dy1_r = f1 * z * dy2_r;
-                dy1_i = f1 * z * dy2_i;
-                dz1_r = f1 * (p2_r + z * dz2_r);
-                dz1_i = f1 * (p2_i + z * dz2_i);
-            }
-            int ell1 = m + 1;
-            int b1 = ell1 * ell1 + ell1;
-            if (m == 0) {
-                val[b1] = p1_r;
-                if (need_grad) {
-                    gx[b1] = dx1_r * inv_r;
-                    gy[b1] = dy1_r * inv_r;
-                    gz[b1] = dz1_r * inv_r;
-                }
-            } else {
-                val[b1 + m] = sqrt2 * p1_r;
-                val[b1 - m] = sqrt2 * p1_i;
-                if (need_grad) {
-                    gx[b1 + m] = sqrt2 * dx1_r * inv_r;
-                    gy[b1 + m] = sqrt2 * dy1_r * inv_r;
-                    gz[b1 + m] = sqrt2 * dz1_r * inv_r;
-                    gx[b1 - m] = sqrt2 * dx1_i * inv_r;
-                    gy[b1 - m] = sqrt2 * dy1_i * inv_r;
-                    gz[b1 - m] = sqrt2 * dz1_i * inv_r;
-                }
-            }
-
-            for (int ell = m + 2; ell <= order; ++ell) {
-                double c1 = SH_C1[ell][m];
-                double c2 = SH_C2[ell][m];
-                double pl_r = c1 * z * p1_r - c2 * r2 * p2_r;
-                double pl_i = c1 * z * p1_i - c2 * r2 * p2_i;
-                double dxl_r = 0.0, dxl_i = 0.0;
-                double dyl_r = 0.0, dyl_i = 0.0;
-                double dzl_r = 0.0, dzl_i = 0.0;
-                if (need_grad) {
-                    dxl_r = c1 * z * dx1_r - c2 * (2.0 * x * p2_r + r2 * dx2_r);
-                    dxl_i = c1 * z * dx1_i - c2 * (2.0 * x * p2_i + r2 * dx2_i);
-                    dyl_r = c1 * z * dy1_r - c2 * (2.0 * y * p2_r + r2 * dy2_r);
-                    dyl_i = c1 * z * dy1_i - c2 * (2.0 * y * p2_i + r2 * dy2_i);
-                    dzl_r
-                        = c1 * (p1_r + z * dz1_r) - c2 * (2.0 * z * p2_r
-                            + r2 * dz2_r);
-                    dzl_i
-                        = c1 * (p1_i + z * dz1_i) - c2 * (2.0 * z * p2_i
-                            + r2 * dz2_i);
-                }
-                int bl = ell * ell + ell;
-                if (m == 0) {
-                    val[bl] = pl_r;
-                    if (need_grad) {
-                        gx[bl] = dxl_r * inv_r;
-                        gy[bl] = dyl_r * inv_r;
-                        gz[bl] = dzl_r * inv_r;
-                    }
-                } else {
-                    val[bl + m] = sqrt2 * pl_r;
-                    val[bl - m] = sqrt2 * pl_i;
-                    if (need_grad) {
-                        gx[bl + m] = sqrt2 * dxl_r * inv_r;
-                        gy[bl + m] = sqrt2 * dyl_r * inv_r;
-                        gz[bl + m] = sqrt2 * dzl_r * inv_r;
-                        gx[bl - m] = sqrt2 * dxl_i * inv_r;
-                        gy[bl - m] = sqrt2 * dyl_i * inv_r;
-                        gz[bl - m] = sqrt2 * dzl_i * inv_r;
-                    }
-                }
-                p2_r = p1_r; p2_i = p1_i;
-                p1_r = pl_r; p1_i = pl_i;
-                if (need_grad) {
-                    dx2_r = dx1_r; dx2_i = dx1_i;
-                    dy2_r = dy1_r; dy2_i = dy1_i;
-                    dz2_r = dz1_r; dz2_i = dz1_i;
-                    dx1_r = dxl_r; dx1_i = dxl_i;
-                    dy1_r = dyl_r; dy1_i = dyl_i;
-                    dz1_r = dzl_r; dz1_i = dzl_i;
-                }
-            }
-        }
-    }
-}
-
-void bbq_init_tables(void) {
-    init_sh_tables();
-}
-
-/* ---- Regular basis evaluation (purely real for Laplace, Yukawa, Helmholtz) ---- */
-
-static inline void eval_reg_basis_pt(
-    double dx,
-    double dy,
-    double dz,
-    double radius,
-    int order,
-    int kernel_code,
-    double param,
-    const double *reg_scale_ell,
-    double *val_out,
-    double *gx_out,
-    double *gy_out,
-    double *gz_out,
-    int need_grad
-) {
-    const double inv_r = 1.0 / radius;
-    eval_solid_harm_pt(dx, dy, dz, inv_r, order, val_out, gx_out, gy_out, gz_out,
-        need_grad);
-    if (kernel_code == 0) {
-        return;
-    }
-    const double r2 = dx * dx + dy * dy + dz * dz;
-    const double r = sqrt(r2);
-    const double z = param * r;
-    double bes[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order + 1, z, bes);
-    } else {
-        spherical_jn_all(order + 1, z, bes);
-    }
-    const double safe_r = (r > 1e-30) ? r : 1.0;
-    const double rho = safe_r * inv_r;
-    const double ux = dx / safe_r;
-    const double uy = dy / safe_r;
-    const double uz = dz / safe_r;
-    double rho_pow = 1.0;
-    double dfact = 1.0;
-    double pow_zr = 1.0;
-    const double z_r = param * radius;
-
-    for (int ell = 0; ell <= order; ++ell) {
-        if (ell > 0) {
-            rho_pow *= rho;
-            dfact *= (double)(2 * ell + 1);
-            pow_zr *= z_r;
-        }
-        double sc = reg_scale_ell[ell];
-        double ratio, dratio_dr;
-        if (r > 1e-7 * radius) {
-            double bl = bes[ell];
-            double bl1 = bes[ell + 1];
-            ratio = (bl / sc) / rho_pow;
-            /* d/dr (b_l(k r) / (r/R)^l) = +/- k * b_{l+1}(k r) / (r/R)^l */
-            if (kernel_code == 1) {
-                dratio_dr = (param * bl1 / sc) / rho_pow;
-            } else {
-                dratio_dr = (-param * bl1 / sc) / rho_pow;
-            }
-        } else {
-            double lim0 = (kernel_code == 1) ? ((pow_zr / dfact) / sc) : 1.0;
-            ratio = lim0;
-            dratio_dr = 0.0;
-        }
-        int i0 = ell * ell;
-        int i1 = (ell + 1) * (ell + 1);
-        for (int idx = i0; idx < i1; ++idx) {
-            double f = val_out[idx];
-            val_out[idx] = ratio * f;
-            if (need_grad) {
-                double df_r = dratio_dr * f;
-                gx_out[idx] = ratio * gx_out[idx] + df_r * ux;
-                gy_out[idx] = ratio * gy_out[idx] + df_r * uy;
-                gz_out[idx] = ratio * gz_out[idx] + df_r * uz;
-            }
-        }
-    }
-}
-
-void bbq_eval_reg_basis_balls_f64(
-    int n_balls,
-    int m_b,
-    int order,
-    int kernel_code,
-    double param,
-    const double *restrict centers,
-    const double *restrict radii,
-    const double *restrict pts_x,
-    const double *restrict pts_y,
-    const double *restrict pts_z,
-    double *restrict reg_mats,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        double rad = radii[b];
-        double reg_sc[MAX_ORDER + 2];
-        if (kernel_code == 1) {
-            spherical_in_all(order, param * rad, reg_sc);
-            for (int ell = 0; ell <= order; ++ell) {
-                if (reg_sc[ell] < 1e-300) reg_sc[ell] = 1e-300;
-            }
-        } else if (kernel_code == 2) {
-            double df = 1.0, pz = 1.0, zr = param * rad;
-            for (int ell = 0; ell <= order; ++ell) {
-                if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-                reg_sc[ell] = (pz / df > 1e-300) ? (pz / df) : 1e-300;
-            }
-        } else {
-            for (int ell = 0; ell <= order; ++ell) reg_sc[ell] = 1.0;
-        }
-        double *mat = reg_mats + (size_t)b * (size_t)m_b * (size_t)n_modes;
-        int base_pt = b * m_b;
-        for (int a = 0; a < m_b; ++a) {
-            int p = base_pt + a;
-            eval_reg_basis_pt(
-                pts_x[p] - cx, pts_y[p] - cy, pts_z[p] - cz,
-                rad, order, kernel_code, param, reg_sc,
-                mat + (size_t)a * (size_t)n_modes,
-                NULL, NULL, NULL, 0
-            );
-        }
-    }
-}
-
-/* ---- P2L accumulation into ball local expansions (Laplace / Yukawa) ---- */
-
-static inline void accum_outgoing_real_pt(
-    double dx,
-    double dy,
-    double dz,
-    double nx,
-    double ny,
-    double nz,
-    double radius,
-    int order,
-    int kernel_code,
-    double param,
-    const double *out_scale_ell,
-    double w_sl,
-    double w_dl,
-    double *restrict loc
-) {
-    double fval[MAX_MODES];
-    double gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-    const double inv_r = 1.0 / radius;
-    const int need_g = (w_dl != 0.0);
-    eval_solid_harm_pt(dx, dy, dz, inv_r, order, fval, gx, gy, gz, need_g);
-
-    const double r2 = dx * dx + dy * dy + dz * dz;
-    const double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-    const double inv_dist = 1.0 / r;
-    const double inv_r2 = inv_dist * inv_dist;
-    const double ndot_dir = need_g ? (dx * nx + dy * ny + dz * nz) : 0.0;
-
-    if (kernel_code == 0) {
-        double r_over_d = radius * inv_dist;
-        double r2_over_d2 = r_over_d * r_over_d;
-        double pow_b = r_over_d;
-        const double ndot_r2 = ndot_dir * inv_r2;
-        for (int ell = 0; ell <= order; ++ell) {
-            double sc = pow_b * inv_r / (double)(2 * ell + 1);
-            int i0 = ell * ell;
-            int i1 = (ell + 1) * (ell + 1);
-            if (!need_g) {
-                double c_sl = w_sl * sc;
-                for (int idx = i0; idx < i1; ++idx) {
-                    loc[idx] += c_sl * fval[idx];
-                }
-            } else {
-                double c_sl = w_sl * sc;
-                double c_dl = w_dl * sc;
-                double fac_r = -(double)(2 * ell + 1) * ndot_r2;
-                for (int idx = i0; idx < i1; ++idx) {
-                    double fv = fval[idx];
-                    double dn_f = gx[idx] * nx + gy[idx] * ny + gz[idx] * nz;
-                    loc[idx] += c_sl * fv + c_dl * (dn_f + fac_r * fv);
-                }
-            }
-            pow_b *= r2_over_d2;
-        }
-        return;
-    }
-
-    /* Yukawa */
-    double kn[MAX_ORDER + 2];
-    spherical_kn_all(order + 1, param * r, kn);
-    double inv_rho = radius * inv_dist;
-    double inv_rho_pow = 1.0;
-    const double ndot_u = ndot_dir * inv_dist;
-    for (int ell = 0; ell <= order; ++ell) {
-        if (ell > 0) inv_rho_pow *= inv_rho;
-        double sc = out_scale_ell[ell];
-        double ql = sc * kn[ell] * inv_rho_pow;
-        double qpl = -sc * param * kn[ell + 1] * inv_rho_pow;
-        int i0 = ell * ell;
-        int i1 = (ell + 1) * (ell + 1);
-        if (!need_g) {
-            double c_sl = w_sl * ql;
-            for (int idx = i0; idx < i1; ++idx) {
-                loc[idx] += c_sl * fval[idx];
-            }
-        } else {
-            double c_f = w_sl * ql + w_dl * qpl * ndot_u;
-            double c_g = w_dl * ql;
-            for (int idx = i0; idx < i1; ++idx) {
-                double dn_f = gx[idx] * nx + gy[idx] * ny + gz[idx] * nz;
-                loc[idx] += c_f * fval[idx] + c_g * dn_f;
-            }
-        }
-    }
-}
-
-static inline void accum_outgoing_helm_pt(
-    double dx,
-    double dy,
-    double dz,
-    double nx,
-    double ny,
-    double nz,
-    double radius,
-    int order,
-    double param,
-    const double *out_scale_ell,
-    double wsl_r,
-    double wsl_i,
-    double wdl_r,
-    double wdl_i,
-    double *restrict loc_r,
-    double *restrict loc_i
-) {
-    double fval[MAX_MODES];
-    double gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-    const double inv_r = 1.0 / radius;
-    const int need_g = (wdl_r != 0.0 || wdl_i != 0.0);
-    eval_solid_harm_pt(dx, dy, dz, inv_r, order, fval, gx, gy, gz, need_g);
-
-    const double r2 = dx * dx + dy * dy + dz * dz;
-    const double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-    const double inv_dist = 1.0 / r;
-    const double ndot_u = need_g ? ((dx * nx + dy * ny + dz * nz) * inv_dist) : 0.0;
-
-    double jn[MAX_ORDER + 2], yn[MAX_ORDER + 2];
-    spherical_jn_all(order + 1, param * r, jn);
-    spherical_yn_all(order + 1, param * r, yn);
-
-    double inv_rho = radius * inv_dist;
-    double inv_rho_pow = 1.0;
-    for (int ell = 0; ell <= order; ++ell) {
-        if (ell > 0) inv_rho_pow *= inv_rho;
-        /* scale_c = i * param * (k R)^l / (2l+1)!! = i * out_scale_ell[ell] */
-        /* i * (j + i y) = -y + i j */
-        double sc = out_scale_ell[ell] * inv_rho_pow;
-        double ql_r = -sc * yn[ell];
-        double ql_i = sc * jn[ell];
-        double qpl_r = sc * param * yn[ell + 1];
-        double qpl_i = -sc * param * jn[ell + 1];
-
-        int i0 = ell * ell;
-        int i1 = (ell + 1) * (ell + 1);
-        if (!need_g) {
-            double cf_r = wsl_r * ql_r - wsl_i * ql_i;
-            double cf_i = wsl_r * ql_i + wsl_i * ql_r;
-            for (int idx = i0; idx < i1; ++idx) {
-                double fv = fval[idx];
-                loc_r[idx] += cf_r * fv;
-                loc_i[idx] += cf_i * fv;
-            }
-        } else {
-            double cf_r = (wsl_r * ql_r - wsl_i * ql_i)
-                + ndot_u * (wdl_r * qpl_r - wdl_i * qpl_i);
-            double cf_i = (wsl_r * ql_i + wsl_i * ql_r)
-                + ndot_u * (wdl_r * qpl_i + wdl_i * qpl_r);
-            double cg_r = wdl_r * ql_r - wdl_i * ql_i;
-            double cg_i = wdl_r * ql_i + wdl_i * ql_r;
-            for (int idx = i0; idx < i1; ++idx) {
-                double fv = fval[idx];
-                double dn_f = gx[idx] * nx + gy[idx] * ny + gz[idx] * nz;
-                loc_r[idx] += cf_r * fv + cg_r * dn_f;
-                loc_i[idx] += cf_i * fv + cg_i * dn_f;
-            }
-        }
-    }
-}
-
-void bbq_p2l_surface_f64(
-    int n_balls,
-    int n_b,
-    int order,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const double *restrict centers,
-    const double *restrict radii,
-    const int32_t *restrict p2l_row_ptr,
-    const int32_t *restrict p2l_src_panel,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw,
-    double *restrict loc_coeffs,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        int ps = p2l_row_ptr[b];
-        int pe = p2l_row_ptr[b + 1];
-        if (ps >= pe) continue;
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        double rad = radii[b];
-        double out_sc[MAX_ORDER + 2];
-        if (kernel_code == 1) {
-            spherical_in_all(order, param * rad, out_sc);
-            double pref = 2.0 * param / M_PI;
-            for (int ell = 0; ell <= order; ++ell) out_sc[ell] *= pref;
-        } else {
-            for (int ell = 0; ell <= order; ++ell) out_sc[ell] = 1.0;
-        }
-        double *loc = loc_coeffs + (size_t)b * (size_t)n_modes;
-        for (int k = ps; k < pe; ++k) {
-            int j_base = p2l_src_panel[k] * n_b;
-            for (int c = 0; c < n_b; ++c) {
-                int s = j_base + c;
-                double w = sw[s];
-                accum_outgoing_real_pt(
-                    sx[s] - cx, sy[s] - cy, sz[s] - cz,
-                    snx[s], sny[s], snz[s],
-                    rad, order, kernel_code, param, out_sc,
-                    gamma_sl * w, beta_dl * w, loc
-                );
-            }
-        }
-    }
-}
-
-void bbq_p2l_surface_c128(
-    int n_balls,
-    int n_b,
-    int order,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const double *restrict centers,
-    const double *restrict radii,
-    const int32_t *restrict p2l_row_ptr,
-    const int32_t *restrict p2l_src_panel,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw_r,
-    const double *restrict sw_i,
-    double *restrict loc_r,
-    double *restrict loc_i,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        int ps = p2l_row_ptr[b];
-        int pe = p2l_row_ptr[b + 1];
-        if (ps >= pe) continue;
-        double cx = centers[3 * b + 0];
-        double cy = centers[3 * b + 1];
-        double cz = centers[3 * b + 2];
-        double rad = radii[b];
-        double out_sc[MAX_ORDER + 2];
-        double df = 1.0, pz = 1.0, zr = param * rad;
-        for (int ell = 0; ell <= order; ++ell) {
-            if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-            out_sc[ell] = param * (pz / df);
-        }
-        double *lr = loc_r + (size_t)b * (size_t)n_modes;
-        double *li = loc_i + (size_t)b * (size_t)n_modes;
-        for (int k = ps; k < pe; ++k) {
-            int j_base = p2l_src_panel[k] * n_b;
-            for (int c = 0; c < n_b; ++c) {
-                int s = j_base + c;
-                double wr = sw_r[s], wi = sw_i[s];
-                double wsl_r = gamma_r * wr - gamma_i * wi;
-                double wsl_i = gamma_r * wi + gamma_i * wr;
-                double wdl_r = beta_r * wr - beta_i * wi;
-                double wdl_i = beta_r * wi + beta_i * wr;
-                accum_outgoing_helm_pt(
-                    sx[s] - cx, sy[s] - cy, sz[s] - cz,
-                    snx[s], sny[s], snz[s],
-                    rad, order, param, out_sc,
-                    wsl_r, wsl_i, wdl_r, wdl_i, lr, li
-                );
-            }
-        }
-    }
-}
-
-/* ---- Fused L2P evaluation (4x unrolled real basis x real/complex local) ---- */
-
-void bbq_l2p_add_f64(
-    int n_balls,
-    int m_b,
-    int n_modes,
-    const double *restrict reg_mats,
-    const double *restrict loc_coeffs,
-    double *restrict out,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        const double *restrict E
-            = reg_mats + (size_t)b * (size_t)m_b * (size_t)n_modes;
-        const double *restrict L = loc_coeffs + (size_t)b * (size_t)n_modes;
-        double *restrict y = out + (size_t)b * (size_t)m_b;
-        int a = 0;
-        for (; a + 3 < m_b; a += 4) {
-            const double *restrict r0 = E + (size_t)(a + 0) * (size_t)n_modes;
-            const double *restrict r1 = E + (size_t)(a + 1) * (size_t)n_modes;
-            const double *restrict r2 = E + (size_t)(a + 2) * (size_t)n_modes;
-            const double *restrict r3 = E + (size_t)(a + 3) * (size_t)n_modes;
-            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-            for (int c = 0; c < n_modes; ++c) {
-                double lc = L[c];
-                s0 += r0[c] * lc;
-                s1 += r1[c] * lc;
-                s2 += r2[c] * lc;
-                s3 += r3[c] * lc;
-            }
-            y[a + 0] += s0;
-            y[a + 1] += s1;
-            y[a + 2] += s2;
-            y[a + 3] += s3;
-        }
-        for (; a < m_b; ++a) {
-            const double *restrict r0 = E + (size_t)a * (size_t)n_modes;
-            double s0 = 0.0;
-            for (int c = 0; c < n_modes; ++c) s0 += r0[c] * L[c];
-            y[a] += s0;
-        }
-    }
-}
-
-void bbq_l2p_add_c128(
-    int n_balls,
-    int m_b,
-    int n_modes,
-    const double *restrict reg_mats,
-    const double *restrict loc_r,
-    const double *restrict loc_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        const double *restrict E
-            = reg_mats + (size_t)b * (size_t)m_b * (size_t)n_modes;
-        const double *restrict Lr = loc_r + (size_t)b * (size_t)n_modes;
-        const double *restrict Li = loc_i + (size_t)b * (size_t)n_modes;
-        double *restrict yr = out_r + (size_t)b * (size_t)m_b;
-        double *restrict yi = out_i + (size_t)b * (size_t)m_b;
-        int a = 0;
-        for (; a + 1 < m_b; a += 2) {
-            const double *restrict r0 = E + (size_t)(a + 0) * (size_t)n_modes;
-            const double *restrict r1 = E + (size_t)(a + 1) * (size_t)n_modes;
-            double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
-            for (int c = 0; c < n_modes; ++c) {
-                double vr = Lr[c], vi = Li[c];
-                double e0 = r0[c], e1 = r1[c];
-                s0r += e0 * vr; s0i += e0 * vi;
-                s1r += e1 * vr; s1i += e1 * vi;
-            }
-            yr[a + 0] += s0r; yi[a + 0] += s0i;
-            yr[a + 1] += s1r; yi[a + 1] += s1i;
-        }
-        for (; a < m_b; ++a) {
-            const double *restrict r0 = E + (size_t)a * (size_t)n_modes;
-            double s0r = 0.0, s0i = 0.0;
-            for (int c = 0; c < n_modes; ++c) {
-                double e0 = r0[c];
-                s0r += e0 * Lr[c]; s0i += e0 * Li[c];
-            }
-            yr[a] += s0r; yi[a] += s0i;
-        }
-    }
-}
-
-/* ---- Octree Spherical-Harmonic P2M (exact for Laplace, Yukawa, Helmholtz) ---- */
-
-void octree_p2m_sh_f64(
-    int n_boxes,
-    int n_b,
-    int order,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const double *restrict box_centers,
-    double box_radius,
-    const int32_t *restrict box_panel_ptr,
-    const int32_t *restrict box_panels,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw,
-    double *restrict mult_out,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    const int need_g = (beta_dl != 0.0);
-    double reg_sc[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order, param * box_radius, reg_sc);
-        for (int ell = 0; ell <= order; ++ell) {
-            if (reg_sc[ell] < 1e-300) reg_sc[ell] = 1e-300;
-        }
-    } else {
-        for (int ell = 0; ell <= order; ++ell) reg_sc[ell] = 1.0;
-    }
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int b = 0; b < n_boxes; ++b) {
-        double *restrict M = mult_out + (size_t)b * (size_t)n_modes;
-        memset(M, 0, (size_t)n_modes * sizeof(double));
-        int ps = box_panel_ptr[b];
-        int pe = box_panel_ptr[b + 1];
-        if (ps >= pe) continue;
-        double cx = box_centers[3 * b + 0];
-        double cy = box_centers[3 * b + 1];
-        double cz = box_centers[3 * b + 2];
-        double fval[MAX_MODES], gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-        for (int k = ps; k < pe; ++k) {
-            int j_base = box_panels[k] * n_b;
-            for (int c = 0; c < n_b; ++c) {
-                int s = j_base + c;
-                double w = sw[s];
-                eval_reg_basis_pt(
-                    sx[s] - cx, sy[s] - cy, sz[s] - cz,
-                    box_radius, order, kernel_code, param, reg_sc,
-                    fval, gx, gy, gz, need_g
-                );
-                if (!need_g) {
-                    double cw = gamma_sl * w;
-                    for (int m = 0; m < n_modes; ++m) M[m] += cw * fval[m];
-                } else {
-                    double c_sl = gamma_sl * w;
-                    double c_dl = beta_dl * w;
-                    double nx = snx[s], ny = sny[s], nz = snz[s];
-                    for (int m = 0; m < n_modes; ++m) {
-                        double dn = gx[m] * nx + gy[m] * ny + gz[m] * nz;
-                        M[m] += c_sl * fval[m] + c_dl * dn;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void octree_p2m_sh_c128(
-    int n_boxes,
-    int n_b,
-    int order,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const double *restrict box_centers,
-    double box_radius,
-    const int32_t *restrict box_panel_ptr,
-    const int32_t *restrict box_panels,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw_r,
-    const double *restrict sw_i,
-    double *restrict mult_r,
-    double *restrict mult_i,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    const int need_g = (beta_r != 0.0 || beta_i != 0.0);
-    double reg_sc[MAX_ORDER + 2];
-    double df = 1.0, pz = 1.0, zr = param * box_radius;
-    for (int ell = 0; ell <= order; ++ell) {
-        if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-        reg_sc[ell] = (pz / df > 1e-300) ? (pz / df) : 1e-300;
-    }
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int b = 0; b < n_boxes; ++b) {
-        double *restrict Mr = mult_r + (size_t)b * (size_t)n_modes;
-        double *restrict Mi = mult_i + (size_t)b * (size_t)n_modes;
-        memset(Mr, 0, (size_t)n_modes * sizeof(double));
-        memset(Mi, 0, (size_t)n_modes * sizeof(double));
-        int ps = box_panel_ptr[b];
-        int pe = box_panel_ptr[b + 1];
-        if (ps >= pe) continue;
-        double cx = box_centers[3 * b + 0];
-        double cy = box_centers[3 * b + 1];
-        double cz = box_centers[3 * b + 2];
-        double fval[MAX_MODES], gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-        for (int k = ps; k < pe; ++k) {
-            int j_base = box_panels[k] * n_b;
-            for (int c = 0; c < n_b; ++c) {
-                int s = j_base + c;
-                double wr = sw_r[s], wi = sw_i[s];
-                double csl_r = gamma_r * wr - gamma_i * wi;
-                double csl_i = gamma_r * wi + gamma_i * wr;
-                double cdl_r = beta_r * wr - beta_i * wi;
-                double cdl_i = beta_r * wi + beta_i * wr;
-                eval_reg_basis_pt(
-                    sx[s] - cx, sy[s] - cy, sz[s] - cz,
-                    box_radius, order, 2, param, reg_sc,
-                    fval, gx, gy, gz, need_g
-                );
-                if (!need_g) {
-                    for (int m = 0; m < n_modes; ++m) {
-                        double fv = fval[m];
-                        Mr[m] += csl_r * fv;
-                        Mi[m] += csl_i * fv;
-                    }
-                } else {
-                    double nx = snx[s], ny = sny[s], nz = snz[s];
-                    for (int m = 0; m < n_modes; ++m) {
-                        double fv = fval[m];
-                        double dn = gx[m] * nx + gy[m] * ny + gz[m] * nz;
-                        Mr[m] += csl_r * fv + cdl_r * dn;
-                        Mi[m] += csl_i * fv + cdl_i * dn;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* ---- Translation-grouped Spherical-Harmonic M2L (with Robin Helmholtz) ---- */
-
-void octree_m2l_grouped_f64(
-    int n_groups,
-    int n_chk,
-    int order,
-    int kernel_code,
-    double param,
-    double box_radius,
-    const double *restrict chk_dirs,
-    const double *restrict group_shifts,
-    const int32_t *restrict group_ptr,
-    const int32_t *restrict pair_tgt,
-    const int32_t *restrict pair_src,
-    const double *restrict mult_in,
-    double *restrict chk_vals_out,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    double out_sc[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order, param * box_radius, out_sc);
-        double pref = 2.0 * param / M_PI;
-        for (int ell = 0; ell <= order; ++ell) out_sc[ell] *= pref;
-    } else {
-        for (int ell = 0; ell <= order; ++ell) out_sc[ell] = 1.0;
-    }
-
-    /* Group-parallel over unique shifts; accumulate per target box via atomic-free
-       approach: actually parallel over target boxes is cleaner if grouped by target,
-       so we precompute Phi_out per group in parallel first, OR do
-          target-parallel! */
-    /* Here we evaluate Phi_out[g] of shape (n_chk, n_modes) for each unique
-       shift g */
-    double *phi_all = (double *)malloc(
-        (size_t)n_groups * (size_t)n_chk * (size_t)n_modes * sizeof(double)
-    );
-    if (!phi_all) return;
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int g = 0; g < n_groups; ++g) {
-        double sx = group_shifts[3 * g + 0];
-        double sy = group_shifts[3 * g + 1];
-        double sz = group_shifts[3 * g + 2];
-        double *restrict pg = phi_all + (size_t)g * (size_t)n_chk * (size_t)n_modes;
-        const double inv_r = 1.0 / box_radius;
-        for (int q = 0; q < n_chk; ++q) {
-            double dx = sx + box_radius * chk_dirs[3 * q + 0];
-            double dy = sy + box_radius * chk_dirs[3 * q + 1];
-            double dz = sz + box_radius * chk_dirs[3 * q + 2];
-            double *restrict row = pg + (size_t)q * (size_t)n_modes;
-            eval_solid_harm_pt(dx, dy, dz, inv_r, order, row, NULL, NULL, NULL, 0);
-            double r2 = dx * dx + dy * dy + dz * dz;
-            double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-            double inv_d = 1.0 / r;
-            if (kernel_code == 0) {
-                double r_over_d = box_radius * inv_d;
-                double r2_over_d2 = r_over_d * r_over_d;
-                double pow_b = r_over_d;
-                for (int ell = 0; ell <= order; ++ell) {
-                    double sc = pow_b * inv_r / (double)(2 * ell + 1);
-                    int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                    for (int m = i0; m < i1; ++m) row[m] *= sc;
-                    pow_b *= r2_over_d2;
-                }
-            } else {
-                double kn[MAX_ORDER + 2];
-                spherical_kn_all(order, param * r, kn);
-                double inv_rho = box_radius * inv_d;
-                double inv_rho_pow = 1.0;
-                for (int ell = 0; ell <= order; ++ell) {
-                    if (ell > 0) inv_rho_pow *= inv_rho;
-                    double sc = out_sc[ell] * kn[ell] * inv_rho_pow;
-                    int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                    for (int m = i0; m < i1; ++m) row[m] *= sc;
-                }
-            }
-        }
-    }
-
-    /* Apply each group's Phi_out to its pairs; parallelize across target boxes by
-       having caller pass target-grouped (tgt_ptr, pair_src, pair_grp) — see
-          below! */
-    (void)group_ptr;
-    (void)pair_tgt;
-    (void)pair_src;
-    (void)mult_in;
-    (void)chk_vals_out;
-    free(phi_all);
-}
-
-int octree_m2l_target_grouped_f64(
-    int n_tgt_boxes,
-    int n_groups,
-    int n_chk,
-    int order,
-    int kernel_code,
-    double param,
-    double box_radius,
-    const double *restrict chk_dirs,
-    const double *restrict group_shifts,
-    const int32_t *restrict tgt_ptr,
-    const int32_t *restrict pair_src,
-    const int32_t *restrict pair_grp,
-    const double *restrict mult_in,
-    const double *restrict proj_mat,
-    double *restrict loc_out,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    double out_sc[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order, param * box_radius, out_sc);
-        double pref = 2.0 * param / M_PI;
-        for (int ell = 0; ell <= order; ++ell) out_sc[ell] *= pref;
-    } else {
-        for (int ell = 0; ell <= order; ++ell) out_sc[ell] = 1.0;
-    }
-
-    double *phi_all = (double *)malloc(
-        (size_t)n_groups * (size_t)n_chk * (size_t)n_modes * sizeof(double)
-    );
-    if (!phi_all) return -1;
-    int alloc_err = 0;
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int g = 0; g < n_groups; ++g) {
-        double sx = group_shifts[3 * g + 0];
-        double sy = group_shifts[3 * g + 1];
-        double sz = group_shifts[3 * g + 2];
-        double *restrict pg = phi_all + (size_t)g * (size_t)n_chk * (size_t)n_modes;
-        const double inv_r = 1.0 / box_radius;
-        for (int q = 0; q < n_chk; ++q) {
-            double dx = sx + box_radius * chk_dirs[3 * q + 0];
-            double dy = sy + box_radius * chk_dirs[3 * q + 1];
-            double dz = sz + box_radius * chk_dirs[3 * q + 2];
-            double *restrict row = pg + (size_t)q * (size_t)n_modes;
-            eval_solid_harm_pt(dx, dy, dz, inv_r, order, row, NULL, NULL, NULL, 0);
-            double r2 = dx * dx + dy * dy + dz * dz;
-            double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-            double inv_d = 1.0 / r;
-            if (kernel_code == 0) {
-                double r_over_d = box_radius * inv_d;
-                double r2_over_d2 = r_over_d * r_over_d;
-                double pow_b = r_over_d;
-                for (int ell = 0; ell <= order; ++ell) {
-                    double sc = pow_b * inv_r / (double)(2 * ell + 1);
-                    int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                    for (int m = i0; m < i1; ++m) row[m] *= sc;
-                    pow_b *= r2_over_d2;
-                }
-            } else {
-                double kn[MAX_ORDER + 2];
-                spherical_kn_all(order, param * r, kn);
-                double inv_rho = box_radius * inv_d;
-                double inv_rho_pow = 1.0;
-                for (int ell = 0; ell <= order; ++ell) {
-                    if (ell > 0) inv_rho_pow *= inv_rho;
-                    double sc = out_sc[ell] * kn[ell] * inv_rho_pow;
-                    int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                    for (int m = i0; m < i1; ++m) row[m] *= sc;
-                }
-            }
-        }
-    }
-
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int b = 0; b < n_tgt_boxes; ++b) {
-        int ps = tgt_ptr[b];
-        int pe = tgt_ptr[b + 1];
-        if (ps >= pe) continue;
-        double *v_chk = (double *)calloc((size_t)n_chk, sizeof(double));
-        if (!v_chk) continue;
-        for (int k = ps; k < pe; ++k) {
-            int s_box = pair_src[k];
-            int grp = pair_grp[k];
-            const double *restrict M = mult_in + (size_t)s_box * (size_t)n_modes;
-            const double *restrict pg
-                = phi_all + (size_t)grp * (size_t)n_chk * (size_t)n_modes;
-            int q = 0;
-            for (; q + 3 < n_chk; q += 4) {
-                const double *restrict r0 = pg + (size_t)(q + 0) * (size_t)n_modes;
-                const double *restrict r1 = pg + (size_t)(q + 1) * (size_t)n_modes;
-                const double *restrict r2 = pg + (size_t)(q + 2) * (size_t)n_modes;
-                const double *restrict r3 = pg + (size_t)(q + 3) * (size_t)n_modes;
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                for (int m = 0; m < n_modes; ++m) {
-                    double mv = M[m];
-                    s0 += r0[m] * mv;
-                    s1 += r1[m] * mv;
-                    s2 += r2[m] * mv;
-                    s3 += r3[m] * mv;
-                }
-                v_chk[q + 0] += s0;
-                v_chk[q + 1] += s1;
-                v_chk[q + 2] += s2;
-                v_chk[q + 3] += s3;
-            }
-            for (; q < n_chk; ++q) {
-                const double *restrict r0 = pg + (size_t)q * (size_t)n_modes;
-                double s0 = 0.0;
-                for (int m = 0; m < n_modes; ++m) s0 += r0[m] * M[m];
-                v_chk[q] += s0;
-            }
-        }
-        /* Orthogonal projection: loc_out[b] += proj_mat @ v_chk */
-        double *restrict L = loc_out + (size_t)b * (size_t)n_modes;
-        for (int m = 0; m < n_modes; ++m) {
-            const double *restrict prow = proj_mat + (size_t)m * (size_t)n_chk;
-            double acc = 0.0;
-            for (int q = 0; q < n_chk; ++q) acc += prow[q] * v_chk[q];
-            L[m] += acc;
-        }
-        free(v_chk);
-    }
-
-    free(phi_all);
-    return alloc_err;
-}
-
-int octree_m2l_target_grouped_c128(
-    int n_tgt_boxes,
-    int n_groups,
-    int n_chk,
-    int order,
-    double param,
-    double box_radius,
-    int use_robin,
-    const double *restrict chk_dirs,
-    const double *restrict group_shifts,
-    const int32_t *restrict tgt_ptr,
-    const int32_t *restrict pair_src,
-    const int32_t *restrict pair_grp,
-    const double *restrict mult_r,
-    const double *restrict mult_i,
-    const double *restrict proj_r,
-    const double *restrict proj_i,
-    double *restrict loc_r,
-    double *restrict loc_i,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    double out_sc[MAX_ORDER + 2];
-    double df = 1.0, pz = 1.0, zr = param * box_radius;
-    for (int ell = 0; ell <= order; ++ell) {
-        if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-        out_sc[ell] = param * (pz / df);
-    }
-
-    size_t stride = (size_t)n_chk * (size_t)n_modes;
-    double *phi_r = (double *)malloc((size_t)n_groups * stride * sizeof(double));
-    double *phi_i = (double *)malloc((size_t)n_groups * stride * sizeof(double));
-    if (!phi_r || !phi_i) {
-        free(phi_r);
-        free(phi_i);
-        return -1;
-    }
-    int alloc_err = 0;
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int g = 0; g < n_groups; ++g) {
-        double sx = group_shifts[3 * g + 0];
-        double sy = group_shifts[3 * g + 1];
-        double sz = group_shifts[3 * g + 2];
-        double *restrict pgr = phi_r + (size_t)g * stride;
-        double *restrict pgi = phi_i + (size_t)g * stride;
-        const double inv_r = 1.0 / box_radius;
-        const double inv_k = 1.0 / param;
-        double fval[MAX_MODES], gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-        for (int q = 0; q < n_chk; ++q) {
-            double ux = chk_dirs[3 * q + 0];
-            double uy = chk_dirs[3 * q + 1];
-            double uz = chk_dirs[3 * q + 2];
-            double dx = sx + box_radius * ux;
-            double dy = sy + box_radius * uy;
-            double dz = sz + box_radius * uz;
-            eval_solid_harm_pt(dx, dy, dz, inv_r, order, fval, gx, gy, gz,
-                use_robin);
-            double r2 = dx * dx + dy * dy + dz * dz;
-            double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-            double inv_d = 1.0 / r;
-            double ndot_u
-                = use_robin ? ((dx * ux + dy * uy + dz * uz) * inv_d) : 0.0;
-            double jn[MAX_ORDER + 2], yn[MAX_ORDER + 2];
-            spherical_jn_all(order + 1, param * r, jn);
-            spherical_yn_all(order + 1, param * r, yn);
-            double inv_rho = box_radius * inv_d;
-            double inv_rho_pow = 1.0;
-            double *restrict rr = pgr + (size_t)q * (size_t)n_modes;
-            double *restrict ri = pgi + (size_t)q * (size_t)n_modes;
-            for (int ell = 0; ell <= order; ++ell) {
-                if (ell > 0) inv_rho_pow *= inv_rho;
-                double sc = out_sc[ell] * inv_rho_pow;
-                double ql_r = -sc * yn[ell];
-                double ql_i = sc * jn[ell];
-                int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                if (!use_robin) {
-                    for (int m = i0; m < i1; ++m) {
-                        double fv = fval[m];
-                        rr[m] = ql_r * fv;
-                        ri[m] = ql_i * fv;
-                    }
-                } else {
-                    /* Robin combination: v + (i / k) * (u . grad v) */
-                    double qpl_r = sc * param * yn[ell + 1];
-                    double qpl_i = -sc * param * jn[ell + 1];
-                    /* i/k * (dr_r + i dr_i) = (-dr_i/k) + i (dr_r/k) */
-                    for (int m = i0; m < i1; ++m) {
-                        double fv = fval[m];
-                        double dn_f = gx[m] * ux + gy[m] * uy + gz[m] * uz;
-                        double vr = ql_r * fv;
-                        double vi = ql_i * fv;
-                        double dr_r = ql_r * dn_f + qpl_r * fv * ndot_u;
-                        double dr_i = ql_i * dn_f + qpl_i * fv * ndot_u;
-                        rr[m] = vr - inv_k * dr_i;
-                        ri[m] = vi + inv_k * dr_r;
-                    }
-                }
-            }
-        }
-    }
-
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int b = 0; b < n_tgt_boxes; ++b) {
-        int ps = tgt_ptr[b];
-        int pe = tgt_ptr[b + 1];
-        if (ps >= pe) continue;
-        double *vr = (double *)calloc((size_t)n_chk, sizeof(double));
-        double *vi = (double *)calloc((size_t)n_chk, sizeof(double));
-        if (!vr || !vi) { free(vr); free(vi); continue; }
-        for (int k = ps; k < pe; ++k) {
-            int s_box = pair_src[k];
-            int grp = pair_grp[k];
-            const double *restrict Mr = mult_r + (size_t)s_box * (size_t)n_modes;
-            const double *restrict Mi = mult_i + (size_t)s_box * (size_t)n_modes;
-            const double *restrict pgr = phi_r + (size_t)grp * stride;
-            const double *restrict pgi = phi_i + (size_t)grp * stride;
-            for (int q = 0; q < n_chk; ++q) {
-                const double *restrict r_r = pgr + (size_t)q * (size_t)n_modes;
-                const double *restrict r_i = pgi + (size_t)q * (size_t)n_modes;
-                double sr = 0.0, si = 0.0;
-                for (int m = 0; m < n_modes; ++m) {
-                    double ar = r_r[m], ai = r_i[m];
-                    double mr = Mr[m], mi = Mi[m];
-                    sr += ar * mr - ai * mi;
-                    si += ar * mi + ai * mr;
-                }
-                vr[q] += sr;
-                vi[q] += si;
-            }
-        }
-        double *restrict Lr = loc_r + (size_t)b * (size_t)n_modes;
-        double *restrict Li = loc_i + (size_t)b * (size_t)n_modes;
-        for (int m = 0; m < n_modes; ++m) {
-            const double *restrict pr = proj_r + (size_t)m * (size_t)n_chk;
-            const double *restrict pi = proj_i + (size_t)m * (size_t)n_chk;
-            double sr = 0.0, si = 0.0;
-            for (int q = 0; q < n_chk; ++q) {
-                sr += pr[q] * vr[q] - pi[q] * vi[q];
-                si += pr[q] * vi[q] + pi[q] * vr[q];
-            }
-            Lr[m] += sr;
-            Li[m] += si;
-        }
-        free(vr);
-        free(vi);
-    }
-
-    free(phi_r);
-    free(phi_i);
-    return alloc_err;
-}
-
-/* ---- Precomputed M2L translation matrices T_grp = proj @ Phi_out (for GMRES)
-   ---- */
-
-int octree_m2l_build_mats_f64(
-    int n_groups,
-    int n_chk,
-    int order,
-    int kernel_code,
-    double param,
-    double box_radius,
-    const double *restrict chk_dirs,
-    const double *restrict group_shifts,
-    const double *restrict proj_mat,
-    double *restrict t_mats_out,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    double out_sc[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order, param * box_radius, out_sc);
-        double pref = 2.0 * param / M_PI;
-        for (int ell = 0; ell <= order; ++ell) out_sc[ell] *= pref;
-    } else {
-        for (int ell = 0; ell <= order; ++ell) out_sc[ell] = 1.0;
-    }
-
-    int alloc_err = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) reduction(|:alloc_err) num_threads(nt)
-#endif
-    for (int g = 0; g < n_groups; ++g) {
-        double *phi
-            = (double *)malloc((size_t)n_chk * (size_t)n_modes * sizeof(double));
-        if (!phi) { alloc_err = 1; continue; }
-        double sx = group_shifts[3 * g + 0];
-        double sy = group_shifts[3 * g + 1];
-        double sz = group_shifts[3 * g + 2];
-        const double inv_r = 1.0 / box_radius;
-        for (int q = 0; q < n_chk; ++q) {
-            double dx = sx + box_radius * chk_dirs[3 * q + 0];
-            double dy = sy + box_radius * chk_dirs[3 * q + 1];
-            double dz = sz + box_radius * chk_dirs[3 * q + 2];
-            double *restrict row = phi + (size_t)q * (size_t)n_modes;
-            eval_solid_harm_pt(dx, dy, dz, inv_r, order, row, NULL, NULL, NULL, 0);
-            double r2 = dx * dx + dy * dy + dz * dz;
-            double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-            double inv_d = 1.0 / r;
-            if (kernel_code == 0) {
-                double r_over_d = box_radius * inv_d;
-                double r2_over_d2 = r_over_d * r_over_d;
-                double pow_b = r_over_d;
-                for (int ell = 0; ell <= order; ++ell) {
-                    double sc = pow_b * inv_r / (double)(2 * ell + 1);
-                    int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                    for (int m = i0; m < i1; ++m) row[m] *= sc;
-                    pow_b *= r2_over_d2;
-                }
-            } else {
-                double kn[MAX_ORDER + 2];
-                spherical_kn_all(order, param * r, kn);
-                double inv_rho = box_radius * inv_d;
-                double inv_rho_pow = 1.0;
-                for (int ell = 0; ell <= order; ++ell) {
-                    if (ell > 0) inv_rho_pow *= inv_rho;
-                    double sc = out_sc[ell] * kn[ell] * inv_rho_pow;
-                    int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                    for (int m = i0; m < i1; ++m) row[m] *= sc;
-                }
-            }
-        }
-        double *restrict T
-            = t_mats_out + (size_t)g * (size_t)n_modes * (size_t)n_modes;
-        memset(T, 0, (size_t)n_modes * (size_t)n_modes * sizeof(double));
-        for (int a = 0; a < n_modes; ++a) {
-            const double *restrict pr = proj_mat + (size_t)a * (size_t)n_chk;
-            double *restrict tr = T + (size_t)a * (size_t)n_modes;
-            for (int q = 0; q < n_chk; ++q) {
-                double pq = pr[q];
-                const double *restrict phiq = phi + (size_t)q * (size_t)n_modes;
-                for (int b = 0; b < n_modes; ++b) tr[b] += pq * phiq[b];
-            }
-        }
-        free(phi);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-void octree_m2l_apply_mats_f64(
-    int n_tgt_boxes,
-    int n_modes,
-    const int32_t *restrict tgt_ptr,
-    const int32_t *restrict pair_src,
-    const int32_t *restrict pair_grp,
-    const double *restrict t_mats,
-    const double *restrict mult_in,
-    double *restrict loc_out,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int b = 0; b < n_tgt_boxes; ++b) {
-        int ps = tgt_ptr[b], pe = tgt_ptr[b + 1];
-        if (ps >= pe) continue;
-        double *restrict L = loc_out + (size_t)b * (size_t)n_modes;
-        for (int k = ps; k < pe; ++k) {
-            const double *restrict M
-                = mult_in + (size_t)pair_src[k] * (size_t)n_modes;
-            const double *restrict T
-                = t_mats + (size_t)pair_grp[k] * (size_t)n_modes * (size_t)n_modes;
-            int a = 0;
-            for (; a + 3 < n_modes; a += 4) {
-                const double *restrict r0 = T + (size_t)(a + 0) * (size_t)n_modes;
-                const double *restrict r1 = T + (size_t)(a + 1) * (size_t)n_modes;
-                const double *restrict r2 = T + (size_t)(a + 2) * (size_t)n_modes;
-                const double *restrict r3 = T + (size_t)(a + 3) * (size_t)n_modes;
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                for (int c = 0; c < n_modes; ++c) {
-                    double mc = M[c];
-                    s0 += r0[c] * mc; s1 += r1[c] * mc;
-                    s2 += r2[c] * mc; s3 += r3[c] * mc;
-                }
-                L[a + 0] += s0; L[a + 1] += s1;
-                L[a + 2] += s2; L[a + 3] += s3;
-            }
-            for (; a < n_modes; ++a) {
-                const double *restrict r0 = T + (size_t)a * (size_t)n_modes;
-                double s0 = 0.0;
-                for (int c = 0; c < n_modes; ++c) s0 += r0[c] * M[c];
-                L[a] += s0;
-            }
-        }
-    }
-}
-
-int octree_m2l_build_mats_c128(
-    int n_groups,
-    int n_chk,
-    int order,
-    double param,
-    double box_radius,
-    int use_robin,
-    const double *restrict chk_dirs,
-    const double *restrict group_shifts,
-    const double *restrict proj_r,
-    const double *restrict proj_i,
-    double *restrict t_re_out,
-    double *restrict t_im_out,
-    int n_threads
-) {
-    const int n_modes = (order + 1) * (order + 1);
-    double out_sc[MAX_ORDER + 2];
-    double df = 1.0, pz = 1.0, zr = param * box_radius;
-    for (int ell = 0; ell <= order; ++ell) {
-        if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-        out_sc[ell] = param * (pz / df);
-    }
-
-    int alloc_err = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) reduction(|:alloc_err) num_threads(nt)
-#endif
-    for (int g = 0; g < n_groups; ++g) {
-        double *phir
-            = (double *)malloc((size_t)n_chk * (size_t)n_modes * sizeof(double));
-        double *phii
-            = (double *)malloc((size_t)n_chk * (size_t)n_modes * sizeof(double));
-        if (!phir || !phii) { free(phir); free(phii); alloc_err = 1; continue; }
-        double sx = group_shifts[3 * g + 0];
-        double sy = group_shifts[3 * g + 1];
-        double sz = group_shifts[3 * g + 2];
-        const double inv_r = 1.0 / box_radius;
-        const double inv_k = 1.0 / param;
-        double fval[MAX_MODES], gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-        for (int q = 0; q < n_chk; ++q) {
-            double ux = chk_dirs[3 * q + 0];
-            double uy = chk_dirs[3 * q + 1];
-            double uz = chk_dirs[3 * q + 2];
-            double dx = sx + box_radius * ux;
-            double dy = sy + box_radius * uy;
-            double dz = sz + box_radius * uz;
-            eval_solid_harm_pt(dx, dy, dz, inv_r, order, fval, gx, gy, gz,
-                use_robin);
-            double r2 = dx * dx + dy * dy + dz * dz;
-            double r = sqrt((r2 > 1e-30) ? r2 : 1e-30);
-            double inv_d = 1.0 / r;
-            double ndot_u
-                = use_robin ? ((dx * ux + dy * uy + dz * uz) * inv_d) : 0.0;
-            double jn[MAX_ORDER + 2], yn[MAX_ORDER + 2];
-            spherical_jn_all(order + 1, param * r, jn);
-            spherical_yn_all(order + 1, param * r, yn);
-            double inv_rho = box_radius * inv_d;
-            double inv_rho_pow = 1.0;
-            double *restrict rr = phir + (size_t)q * (size_t)n_modes;
-            double *restrict ri = phii + (size_t)q * (size_t)n_modes;
-            for (int ell = 0; ell <= order; ++ell) {
-                if (ell > 0) inv_rho_pow *= inv_rho;
-                double sc = out_sc[ell] * inv_rho_pow;
-                double ql_r = -sc * yn[ell];
-                double ql_i = sc * jn[ell];
-                int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-                if (!use_robin) {
-                    for (int m = i0; m < i1; ++m) {
-                        double fv = fval[m];
-                        rr[m] = ql_r * fv;
-                        ri[m] = ql_i * fv;
-                    }
-                } else {
-                    double qpl_r = sc * param * yn[ell + 1];
-                    double qpl_i = -sc * param * jn[ell + 1];
-                    for (int m = i0; m < i1; ++m) {
-                        double fv = fval[m];
-                        double dn_f = gx[m] * ux + gy[m] * uy + gz[m] * uz;
-                        double vr = ql_r * fv, vi = ql_i * fv;
-                        double dr_r = ql_r * dn_f + qpl_r * fv * ndot_u;
-                        double dr_i = ql_i * dn_f + qpl_i * fv * ndot_u;
-                        rr[m] = vr - inv_k * dr_i;
-                        ri[m] = vi + inv_k * dr_r;
-                    }
-                }
-            }
-        }
-        double *restrict Tr
-            = t_re_out + (size_t)g * (size_t)n_modes * (size_t)n_modes;
-        double *restrict Ti
-            = t_im_out + (size_t)g * (size_t)n_modes * (size_t)n_modes;
-        memset(Tr, 0, (size_t)n_modes * (size_t)n_modes * sizeof(double));
-        memset(Ti, 0, (size_t)n_modes * (size_t)n_modes * sizeof(double));
-        for (int a = 0; a < n_modes; ++a) {
-            const double *restrict pr = proj_r + (size_t)a * (size_t)n_chk;
-            const double *restrict pi = proj_i + (size_t)a * (size_t)n_chk;
-            double *restrict tr = Tr + (size_t)a * (size_t)n_modes;
-            double *restrict ti = Ti + (size_t)a * (size_t)n_modes;
-            for (int q = 0; q < n_chk; ++q) {
-                double pqr = pr[q], pqi = pi[q];
-                const double *restrict phr = phir + (size_t)q * (size_t)n_modes;
-                const double *restrict phi = phii + (size_t)q * (size_t)n_modes;
-                for (int b = 0; b < n_modes; ++b) {
-                    tr[b] += pqr * phr[b] - pqi * phi[b];
-                    ti[b] += pqr * phi[b] + pqi * phr[b];
-                }
-            }
-        }
-        free(phir);
-        free(phii);
-    }
-    return alloc_err ? -1 : 0;
-}
-
-void octree_m2l_apply_mats_c128(
-    int n_tgt_boxes,
-    int n_modes,
-    const int32_t *restrict tgt_ptr,
-    const int32_t *restrict pair_src,
-    const int32_t *restrict pair_grp,
-    const double *restrict t_re,
-    const double *restrict t_im,
-    const double *restrict mult_r,
-    const double *restrict mult_i,
-    double *restrict loc_r,
-    double *restrict loc_i,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int b = 0; b < n_tgt_boxes; ++b) {
-        int ps = tgt_ptr[b], pe = tgt_ptr[b + 1];
-        if (ps >= pe) continue;
-        double *restrict Lr = loc_r + (size_t)b * (size_t)n_modes;
-        double *restrict Li = loc_i + (size_t)b * (size_t)n_modes;
-        for (int k = ps; k < pe; ++k) {
-            const double *restrict Mr
-                = mult_r + (size_t)pair_src[k] * (size_t)n_modes;
-            const double *restrict Mi
-                = mult_i + (size_t)pair_src[k] * (size_t)n_modes;
-            const double *restrict Tr
-                = t_re + (size_t)pair_grp[k] * (size_t)n_modes * (size_t)n_modes;
-            const double *restrict Ti
-                = t_im + (size_t)pair_grp[k] * (size_t)n_modes * (size_t)n_modes;
-            for (int a = 0; a < n_modes; ++a) {
-                const double *restrict rr = Tr + (size_t)a * (size_t)n_modes;
-                const double *restrict ri = Ti + (size_t)a * (size_t)n_modes;
-                double sr = 0.0, si = 0.0;
-                for (int c = 0; c < n_modes; ++c) {
-                    double mr = Mr[c], mi = Mi[c];
-                    sr += rr[c] * mr - ri[c] * mi;
-                    si += rr[c] * mi + ri[c] * mr;
-                }
-                Lr[a] += sr;
-                Li[a] += si;
-            }
-        }
-    }
-}
-
-/* ---- Direct L2L from leaf box local expansion to BBQ ball local expansion ---- */
-
-void octree_l2l_to_ball_f64(
-    int n_balls,
-    int n_chk,
-    int order_fmm,
-    int order_ball,
-    int kernel_code,
-    double param,
-    double box_radius,
-    const int32_t *restrict ball_to_box,
-    const double *restrict box_centers,
-    const double *restrict ball_centers,
-    const double *restrict ball_radii,
-    const double *restrict chk_dirs,
-    const double *restrict chk_wts,
-    const double *restrict y_chk_mat,
-    const double *restrict box_loc,
-    double *restrict ball_loc,
-    int n_threads
-) {
-    const int n_modes_fmm = (order_fmm + 1) * (order_fmm + 1);
-    const int n_modes_ball = (order_ball + 1) * (order_ball + 1);
-    double box_sc[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order_fmm, param * box_radius, box_sc);
-        for (int ell = 0; ell <= order_fmm; ++ell) {
-            if (box_sc[ell] < 1e-300) box_sc[ell] = 1e-300;
-        }
-    } else {
-        for (int ell = 0; ell <= order_fmm; ++ell) box_sc[ell] = 1.0;
-    }
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        int box = ball_to_box[b];
-        const double *restrict Lb = box_loc + (size_t)box * (size_t)n_modes_fmm;
-        double bx = box_centers[3 * box + 0];
-        double by = box_centers[3 * box + 1];
-        double bz = box_centers[3 * box + 2];
-        double cx = ball_centers[3 * b + 0];
-        double cy = ball_centers[3 * b + 1];
-        double cz = ball_centers[3 * b + 2];
-        double rad = ball_radii[b];
-
-        double *v_chk = (double *)malloc((size_t)n_chk * sizeof(double));
-        if (!v_chk) continue;
-        double fval[MAX_MODES];
-        for (int q = 0; q < n_chk; ++q) {
-            double dx = (cx + rad * chk_dirs[3 * q + 0]) - bx;
-            double dy = (cy + rad * chk_dirs[3 * q + 1]) - by;
-            double dz = (cz + rad * chk_dirs[3 * q + 2]) - bz;
-            eval_reg_basis_pt(
-                dx, dy, dz, box_radius, order_fmm, kernel_code, param, box_sc,
-                fval, NULL, NULL, NULL, 0
-            );
-            double acc = 0.0;
-            for (int m = 0; m < n_modes_fmm; ++m) acc += fval[m] * Lb[m];
-            v_chk[q] = acc * chk_wts[q];
-        }
-        /* For Laplace & Yukawa, on |x - c_b| = rad, reg_basis(rad * u) = Y_lm(u)
-           exactly! */
-        double *restrict L_ball = ball_loc + (size_t)b * (size_t)n_modes_ball;
-        for (int m = 0; m < n_modes_ball; ++m) {
-            const double *restrict yrow = y_chk_mat + (size_t)m * (size_t)n_chk;
-            double acc = 0.0;
-            for (int q = 0; q < n_chk; ++q) acc += yrow[q] * v_chk[q];
-            L_ball[m] += acc;
-        }
-        free(v_chk);
-    }
-}
-
-void octree_l2l_to_ball_c128(
-    int n_balls,
-    int n_chk,
-    int order_fmm,
-    int order_ball,
-    double param,
-    double box_radius,
-    const int32_t *restrict ball_to_box,
-    const double *restrict box_centers,
-    const double *restrict ball_centers,
-    const double *restrict ball_radii,
-    const double *restrict chk_dirs,
-    const double *restrict chk_wts,
-    const double *restrict y_chk_mat,
-    const double *restrict box_loc_r,
-    const double *restrict box_loc_i,
-    double *restrict ball_loc_r,
-    double *restrict ball_loc_i,
-    int n_threads
-) {
-    const int n_modes_fmm = (order_fmm + 1) * (order_fmm + 1);
-    const int n_modes_ball = (order_ball + 1) * (order_ball + 1);
-    double box_sc[MAX_ORDER + 2];
-    double df = 1.0, pz = 1.0, zr = param * box_radius;
-    for (int ell = 0; ell <= order_fmm; ++ell) {
-        if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-        box_sc[ell] = (pz / df > 1e-300) ? (pz / df) : 1e-300;
-    }
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int b = 0; b < n_balls; ++b) {
-        int box = ball_to_box[b];
-        const double *restrict Lbr = box_loc_r + (size_t)box * (size_t)n_modes_fmm;
-        const double *restrict Lbi = box_loc_i + (size_t)box * (size_t)n_modes_fmm;
-        double bx = box_centers[3 * box + 0];
-        double by = box_centers[3 * box + 1];
-        double bz = box_centers[3 * box + 2];
-        double cx = ball_centers[3 * b + 0];
-        double cy = ball_centers[3 * b + 1];
-        double cz = ball_centers[3 * b + 2];
-        double rad = ball_radii[b];
-
-        /* Use Robin combination on ball sphere if k * rad >= 2.0 */
-        double krad = param * rad;
-        int use_rob = (krad >= 2.0);
-        double jn_r[MAX_ORDER + 2];
-        spherical_jn_all(order_ball + 1, krad, jn_r);
-        double inv_rad_sc_r[MAX_ORDER + 2];
-        double inv_rad_sc_i[MAX_ORDER + 2];
-        double dfb = 1.0, pzb = 1.0;
-        for (int ell = 0; ell <= order_ball; ++ell) {
-            if (ell > 0) { dfb *= (double)(2 * ell + 1); pzb *= krad; }
-            double sc_b = (pzb / dfb > 1e-300) ? (pzb / dfb) : 1e-300;
-            double c_r = jn_r[ell] / sc_b;
-            if (!use_rob) {
-                inv_rad_sc_r[ell] = 1.0 / c_r;
-                inv_rad_sc_i[ell] = 0.0;
-            } else {
-                /* j_l'(z) = (l/z) j_l(z) - j_{l+1}(z) */
-                double jlp = ((double)ell / krad) * jn_r[ell] - jn_r[ell + 1];
-                double c_i = jlp / sc_b;
-                double d2 = c_r * c_r + c_i * c_i;
-                inv_rad_sc_r[ell] = c_r / d2;
-                inv_rad_sc_i[ell] = -c_i / d2;
-            }
-        }
-
-        double *vr = (double *)malloc((size_t)n_chk * sizeof(double));
-        double *vi = (double *)malloc((size_t)n_chk * sizeof(double));
-        if (!vr || !vi) { free(vr); free(vi); continue; }
-        double fval[MAX_MODES], gx[MAX_MODES], gy[MAX_MODES], gz[MAX_MODES];
-        const double inv_k = 1.0 / param;
-        for (int q = 0; q < n_chk; ++q) {
-            double ux = chk_dirs[3 * q + 0];
-            double uy = chk_dirs[3 * q + 1];
-            double uz = chk_dirs[3 * q + 2];
-            double dx = (cx + rad * ux) - bx;
-            double dy = (cy + rad * uy) - by;
-            double dz = (cz + rad * uz) - bz;
-            eval_reg_basis_pt(
-                dx, dy, dz, box_radius, order_fmm, 2, param, box_sc,
-                fval, gx, gy, gz, use_rob
-            );
-            double sr = 0.0, si = 0.0;
-            if (!use_rob) {
-                for (int m = 0; m < n_modes_fmm; ++m) {
-                    double fv = fval[m];
-                    sr += fv * Lbr[m];
-                    si += fv * Lbi[m];
-                }
-            } else {
-                double gr = 0.0, gi = 0.0;
-                for (int m = 0; m < n_modes_fmm; ++m) {
-                    double fv = fval[m];
-                    double dn = gx[m] * ux + gy[m] * uy + gz[m] * uz;
-                    sr += fv * Lbr[m];
-                    si += fv * Lbi[m];
-                    gr += dn * Lbr[m];
-                    gi += dn * Lbi[m];
-                }
-                sr -= inv_k * gi;
-                si += inv_k * gr;
-            }
-            vr[q] = sr * chk_wts[q];
-            vi[q] = si * chk_wts[q];
-        }
-        double *restrict Lr = ball_loc_r + (size_t)b * (size_t)n_modes_ball;
-        double *restrict Li = ball_loc_i + (size_t)b * (size_t)n_modes_ball;
-        for (int ell = 0; ell <= order_ball; ++ell) {
-            double ir = inv_rad_sc_r[ell];
-            double ii = inv_rad_sc_i[ell];
-            int i0 = ell * ell, i1 = (ell + 1) * (ell + 1);
-            for (int m = i0; m < i1; ++m) {
-                const double *restrict yrow = y_chk_mat + (size_t)m * (size_t)n_chk;
-                double pr = 0.0, pi = 0.0;
-                for (int q = 0; q < n_chk; ++q) {
-                    double yv = yrow[q];
-                    pr += yv * vr[q];
-                    pi += yv * vi[q];
-                }
-                Lr[m] += ir * pr - ii * pi;
-                Li[m] += ir * pi + ii * pr;
-            }
-        }
-        free(vr);
-        free(vi);
-    }
-}
-
-/* ---- Direct leaf-box L2P (for HybridPrecomputeBBQ / QBX far field) ---- */
-
-void octree_leaf_l2p_pts_f64(
-    int n_pts,
-    int order_fmm,
-    int kernel_code,
-    double param,
-    double box_radius,
-    const int32_t *restrict pt_to_box,
-    const double *restrict box_centers,
-    const double *restrict px,
-    const double *restrict py,
-    const double *restrict pz,
-    const double *restrict box_loc,
-    double *restrict out,
-    int n_threads
-) {
-    const int n_modes = (order_fmm + 1) * (order_fmm + 1);
-    double box_sc[MAX_ORDER + 2];
-    if (kernel_code == 1) {
-        spherical_in_all(order_fmm, param * box_radius, box_sc);
-        for (int ell = 0; ell <= order_fmm; ++ell) {
-            if (box_sc[ell] < 1e-300) box_sc[ell] = 1e-300;
-        }
-    } else {
-        for (int ell = 0; ell <= order_fmm; ++ell) box_sc[ell] = 1.0;
-    }
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int t = 0; t < n_pts; ++t) {
-        int box = pt_to_box[t];
-        const double *restrict Lb = box_loc + (size_t)box * (size_t)n_modes;
-        double dx = px[t] - box_centers[3 * box + 0];
-        double dy = py[t] - box_centers[3 * box + 1];
-        double dz = pz[t] - box_centers[3 * box + 2];
-        double fval[MAX_MODES];
-        eval_reg_basis_pt(
-            dx, dy, dz, box_radius, order_fmm, kernel_code, param, box_sc,
-            fval, NULL, NULL, NULL, 0
-        );
-        double acc = 0.0;
-        for (int m = 0; m < n_modes; ++m) acc += fval[m] * Lb[m];
-        out[t] += acc;
-    }
-}
-
-void octree_leaf_l2p_pts_c128(
-    int n_pts,
-    int order_fmm,
-    double param,
-    double box_radius,
-    const int32_t *restrict pt_to_box,
-    const double *restrict box_centers,
-    const double *restrict px,
-    const double *restrict py,
-    const double *restrict pz,
-    const double *restrict box_loc_r,
-    const double *restrict box_loc_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int n_threads
-) {
-    const int n_modes = (order_fmm + 1) * (order_fmm + 1);
-    double box_sc[MAX_ORDER + 2];
-    double df = 1.0, pz_v = 1.0, zr = param * box_radius;
-    for (int ell = 0; ell <= order_fmm; ++ell) {
-        if (ell > 0) { df *= (double)(2 * ell + 1); pz_v *= zr; }
-        box_sc[ell] = (pz_v / df > 1e-300) ? (pz_v / df) : 1e-300;
-    }
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int t = 0; t < n_pts; ++t) {
-        int box = pt_to_box[t];
-        const double *restrict Lr = box_loc_r + (size_t)box * (size_t)n_modes;
-        const double *restrict Li = box_loc_i + (size_t)box * (size_t)n_modes;
-        double dx = px[t] - box_centers[3 * box + 0];
-        double dy = py[t] - box_centers[3 * box + 1];
-        double dz = pz[t] - box_centers[3 * box + 2];
-        double fval[MAX_MODES];
-        eval_reg_basis_pt(
-            dx, dy, dz, box_radius, order_fmm, 2, param, box_sc,
-            fval, NULL, NULL, NULL, 0
-        );
-        double sr = 0.0, si = 0.0;
-        for (int m = 0; m < n_modes; ++m) {
-            double fv = fval[m];
-            sr += fv * Lr[m];
-            si += fv * Li[m];
-        }
-        out_r[t] += sr;
-        out_i[t] += si;
-    }
-}
-
-/* ---- Inline 1D Lagrange evaluation and derivative ---- */
-
-static inline void lagrange_1d_eval_pt(
-    int q,
-    const double *gl_x,
-    const double *bary_w,
-    double t,
-    double *l_out,
-    double *d_out
-) {
-    int hit = -1;
-    for (int j = 0; j < q; ++j) {
-        if (fabs(t - gl_x[j]) < 1e-14) {
-            hit = j;
-            break;
-        }
-    }
-    if (hit >= 0) {
-        for (int j = 0; j < q; ++j) l_out[j] = 0.0;
-        l_out[hit] = 1.0;
-        if (d_out) {
-            double dsum = 0.0;
-            double wb = bary_w[hit];
-            for (int j = 0; j < q; ++j) {
-                if (j == hit) continue;
-                double dj = (bary_w[j] / wb) / (gl_x[hit] - gl_x[j]);
-                d_out[j] = dj;
-                dsum -= dj;
-            }
-            d_out[hit] = dsum;
-        }
-        return;
-    }
-    double denom = 0.0;
-    double tmp[MAX_Q];
-    for (int j = 0; j < q; ++j) {
-        double v = bary_w[j] / (t - gl_x[j]);
-        tmp[j] = v;
-        denom += v;
-    }
-    double inv_d = 1.0 / denom;
-    for (int j = 0; j < q; ++j) l_out[j] = tmp[j] * inv_d;
-    if (d_out) {
-        double d_num = 0.0;
-        for (int j = 0; j < q; ++j) d_num -= tmp[j] / (t - gl_x[j]);
-        double ratio = d_num * inv_d;
-        for (int j = 0; j < q; ++j) {
-            d_out[j] = l_out[j] * (-1.0 / (t - gl_x[j]) - ratio);
-        }
-    }
-}
-
-/* ---- Inline 1D sinh-graded GL rule on [-1, 1] ---- */
-
-static inline int build_sinh_1d_c(
-    double t0,
-    double delta,
-    int n_pts,
-    double panel_width,
-    const double *gl_n,
-    const double *gw_n,
-    double *t_out,
-    double *w_out
-) {
-    double s_min = asinh((-1.0 - t0) / delta);
-    double s_max = asinh((1.0 - t0) / delta);
-    double cuts[16];
-    int n_seg = 0;
-    if (s_min < -0.25 && s_max > 0.25) {
-        int n_lo = (int)ceil(-s_min / panel_width);
-        int n_hi = (int)ceil(s_max / panel_width);
-        if (n_lo < 1) n_lo = 1;
-        if (n_hi < 1) n_hi = 1;
-        if (n_lo + n_hi > 15) {
-            n_lo = 7; n_hi = 7;
-        }
-        for (int k = 0; k < n_lo; ++k) {
-            cuts[n_seg++] = s_min + (0.0 - s_min) * ((double)k / (double)n_lo);
-        }
-        for (int k = 0; k <= n_hi; ++k) {
-            cuts[n_seg++] = 0.0 + (s_max - 0.0) * ((double)k / (double)n_hi);
-        }
-        n_seg -= 1;
-    } else {
-        int n_a = (int)ceil((s_max - s_min) / panel_width);
-        if (n_a < 1) n_a = 1;
-        if (n_a > 15) n_a = 15;
-        for (int k = 0; k <= n_a; ++k) {
-            cuts[k] = s_min + (s_max - s_min) * ((double)k / (double)n_a);
-        }
-        n_seg = n_a;
-    }
-    int pos = 0;
-    for (int seg = 0; seg < n_seg; ++seg) {
-        double mid = 0.5 * (cuts[seg] + cuts[seg + 1]);
-        double half = 0.5 * (cuts[seg + 1] - cuts[seg]);
-        for (int k = 0; k < n_pts; ++k) {
-            if (pos >= MAX_SINH) break;
-            double s = mid + half * gl_n[k];
-            double t = t0 + delta * sinh(s);
-            if (t < -1.0) t = -1.0;
-            if (t > 1.0) t = 1.0;
-            t_out[pos] = t;
-            w_out[pos] = half * gw_n[k] * delta * cosh(s);
-            pos++;
-        }
-    }
-    return pos;
-}
-
-/* ---- Compiled C99+OpenMP Active-Set Projected Gauss-Newton Closest Point ---- */
-
-void bbq_closest_point_pairs_c(
-    int n_pairs,
-    int q,
-    int n_iter,
-    const double *restrict gl_x,
-    const double *restrict bary_w,
-    const int32_t *restrict pair_tgt,
-    const int32_t *restrict pair_src,
-    const double *restrict panel_nodes,
-    double *restrict u_out,
-    double *restrict v_out,
-    double *restrict dist_out,
-    double *restrict delta_out,
-    int n_threads
-) {
-    const int n_b = q * q;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 8) num_threads(nt)
-#endif
-    for (int p = 0; p < n_pairs; ++p) {
-        int i = pair_tgt[p];
-        int j = pair_src[p];
-        const double *restrict pi = panel_nodes + (size_t)i * (size_t)n_b * 3;
-        const double *restrict pj = panel_nodes + (size_t)j * (size_t)n_b * 3;
-        double *restrict u_p = u_out + (size_t)p * (size_t)n_b;
-        double *restrict v_p = v_out + (size_t)p * (size_t)n_b;
-        double *restrict d_p = dist_out + (size_t)p * (size_t)n_b;
-        double *restrict del_p = delta_out + (size_t)p * (size_t)n_b;
-
-        for (int a = 0; a < n_b; ++a) {
-            double xa = pi[3 * a + 0];
-            double ya = pi[3 * a + 1];
-            double za = pi[3 * a + 2];
-            int best = 0;
-            double best_d2 = 1e300;
-            for (int b = 0; b < n_b; ++b) {
-                double dx = xa - pj[3 * b + 0];
-                double dy = ya - pj[3 * b + 1];
-                double dz = za - pj[3 * b + 2];
-                double d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < best_d2) { best_d2 = d2; best = b; }
-            }
-            double u = gl_x[best / q];
-            double v = gl_x[best % q];
-
-            double lu[MAX_Q], du[MAX_Q], lv[MAX_Q], dv[MAX_Q];
-            double yx = 0.0, yy = 0.0, yz = 0.0;
-            double dux = 0.0, duy = 0.0, duz = 0.0;
-            double dvx = 0.0, dvy = 0.0, dvz = 0.0;
-
-            for (int it = 0; it < n_iter; ++it) {
-                lagrange_1d_eval_pt(q, gl_x, bary_w, u, lu, du);
-                lagrange_1d_eval_pt(q, gl_x, bary_w, v, lv, dv);
-                yx = yy = yz = 0.0;
-                dux = duy = duz = 0.0;
-                dvx = dvy = dvz = 0.0;
-                for (int m = 0; m < q; ++m) {
-                    double lm = lu[m], dm = du[m];
-                    double tx = 0.0, ty = 0.0, tz = 0.0;
-                    double tdx = 0.0, tdy = 0.0, tdz = 0.0;
-                    for (int n = 0; n < q; ++n) {
-                        int idx = m * q + n;
-                        double ln = lv[n], dn = dv[n];
-                        double px = pj[3 * idx + 0];
-                        double py = pj[3 * idx + 1];
-                        double pz = pj[3 * idx + 2];
-                        tx += ln * px; ty += ln * py; tz += ln * pz;
-                        tdx += dn * px; tdy += dn * py; tdz += dn * pz;
-                    }
-                    yx += lm * tx; yy += lm * ty; yz += lm * tz;
-                    dux += dm * tx; duy += dm * ty; duz += dm * tz;
-                    dvx += lm * tdx; dvy += lm * tdy; dvz += lm * tdz;
-                }
-                double rx = yx - xa, ry = yy - ya, rz = yz - za;
-                double g11 = dux * dux + duy * duy + duz * duz;
-                double g12 = dux * dvx + duy * dvy + duz * dvz;
-                double g22 = dvx * dvx + dvy * dvy + dvz * dvz;
-                double rhs1 = -(dux * rx + duy * ry + duz * rz);
-                double rhs2 = -(dvx * rx + dvy * ry + dvz * rz);
-                int u_fix = ((u <= -1.0 + 1e-13) && (rhs1 < 0.0)) ||
-                            ((u >=  1.0 - 1e-13) && (rhs1 > 0.0));
-                int v_fix = ((v <= -1.0 + 1e-13) && (rhs2 < 0.0)) ||
-                            ((v >=  1.0 - 1e-13) && (rhs2 > 0.0));
-                double det = g11 * g22 - g12 * g12;
-                double su = 0.0, sv = 0.0;
-                if (u_fix && v_fix) {
-                    su = 0.0; sv = 0.0;
-                } else if (u_fix) {
-                    sv = (g22 > 1e-30) ? (rhs2 / g22) : 0.0;
-                } else if (v_fix) {
-                    su = (g11 > 1e-30) ? (rhs1 / g11) : 0.0;
-                } else if (det > 1e-30) {
-                    su = (g22 * rhs1 - g12 * rhs2) / det;
-                    sv = (-g12 * rhs1 + g11 * rhs2) / det;
-                }
-                double un = u + su;
-                double vn = v + sv;
-                if (un < -1.0) un = -1.0;
-                if (un >  1.0) un =  1.0;
-                if (vn < -1.0) vn = -1.0;
-                if (vn >  1.0) vn =  1.0;
-                double step = fabs(un - u) + fabs(vn - v);
-                u = un; v = vn;
-                if (step < 1e-13) break;
-            }
-            /* Final metric evaluation at converged (u, v) */
-            lagrange_1d_eval_pt(q, gl_x, bary_w, u, lu, du);
-            lagrange_1d_eval_pt(q, gl_x, bary_w, v, lv, dv);
-            yx = yy = yz = 0.0;
-            dux = duy = duz = 0.0;
-            dvx = dvy = dvz = 0.0;
-            for (int m = 0; m < q; ++m) {
-                double lm = lu[m], dm = du[m];
-                double tx = 0.0, ty = 0.0, tz = 0.0;
-                double tdx = 0.0, tdy = 0.0, tdz = 0.0;
-                for (int n = 0; n < q; ++n) {
-                    int idx = m * q + n;
-                    double ln = lv[n], dn = dv[n];
-                    double px = pj[3 * idx + 0];
-                    double py = pj[3 * idx + 1];
-                    double pz = pj[3 * idx + 2];
-                    tx += ln * px; ty += ln * py; tz += ln * pz;
-                    tdx += dn * px; tdy += dn * py; tdz += dn * pz;
-                }
-                yx += lm * tx; yy += lm * ty; yz += lm * tz;
-                dux += dm * tx; duy += dm * ty; duz += dm * tz;
-                dvx += lm * tdx; dvy += lm * tdy; dvz += lm * tdz;
-            }
-            double rx = xa - yx, ry = ya - yy, rz = za - yz;
-            double dist = sqrt(rx * rx + ry * ry + rz * rz);
-            double g11 = dux * dux + duy * duy + duz * duz;
-            double g12 = dux * dvx + duy * dvy + duz * dvz;
-            double g22 = dvx * dvx + dvy * dvy + dvz * dvz;
-            double disc = (g11 - g22) * (g11 - g22) + 4.0 * g12 * g12;
-            if (disc < 0.0) disc = 0.0;
-            double lmax = 0.5 * (g11 + g22 + sqrt(disc));
-            if (lmax < 1e-30) lmax = 1e-30;
-            double smax = sqrt(lmax);
-            u_p[a] = u;
-            v_p[a] = v;
-            d_p[a] = dist;
-            del_p[a] = dist / smax;
-        }
-    }
-}
-
-/* ---- Inline fused kernel evaluation (SL + DL) ---- */
-
-static inline double eval_kernel_f64(
-    double dx,
-    double dy,
-    double dz,
-    double nx,
-    double ny,
-    double nz,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl
-) {
-    double r2 = dx * dx + dy * dy + dz * dz;
-    if (r2 <= 1e-28) return 0.0;
-    double inv_r = 1.0 / sqrt(r2);
-    double inv_r2 = 1.0 / r2;
-    const double inv_4pi = 0.0795774715459476678844;
-    double val = 0.0;
-    if (kernel_code == 0) {
-        if (gamma_sl != 0.0) val += gamma_sl * inv_4pi * inv_r;
-        if (beta_dl != 0.0) {
-            double ndot = dx * nx + dy * ny + dz * nz;
-            val += beta_dl * inv_4pi * ndot * inv_r * inv_r2;
-        }
-    } else {
-        double r = r2 * inv_r;
-        double kr = param * r;
-        double em = exp(-kr) * inv_4pi * inv_r;
-        if (gamma_sl != 0.0) val += gamma_sl * em;
-        if (beta_dl != 0.0) {
-            double ndot = dx * nx + dy * ny + dz * nz;
-            val += beta_dl * em * (1.0 + kr) * ndot * inv_r2;
-        }
-    }
-    return val;
-}
-
-static inline void eval_kernel_c128(
-    double dx,
-    double dy,
-    double dz,
-    double nx,
-    double ny,
-    double nz,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    double *out_r,
-    double *out_i
-) {
-    double r2 = dx * dx + dy * dy + dz * dz;
-    if (r2 <= 1e-28) { *out_r = 0.0; *out_i = 0.0; return; }
-    double inv_r = 1.0 / sqrt(r2);
-    double inv_r2 = 1.0 / r2;
-    double r = r2 * inv_r;
-    double kr = param * r;
-    double cs = cos(kr);
-    double sn = sin(kr);
-    const double inv_4pi = 0.0795774715459476678844;
-    double sc = inv_4pi * inv_r;
-    double vr = 0.0, vi = 0.0;
-    if (gamma_r != 0.0 || gamma_i != 0.0) {
-        double sr = sc * cs, si = sc * sn;
-        vr += gamma_r * sr - gamma_i * si;
-        vi += gamma_r * si + gamma_i * sr;
-    }
-    if (beta_r != 0.0 || beta_i != 0.0) {
-        double ndot = dx * nx + dy * ny + dz * nz;
-        double df = sc * ndot * inv_r2;
-        double dr = df * (cs + kr * sn);
-        double di = df * (sn - kr * cs);
-        vr += beta_r * dr - beta_i * di;
-        vi += beta_r * di + beta_i * dr;
-    }
-    *out_r = vr;
-    *out_i = vi;
-}
-
-/* ---- Matrix-Free Self-Patch Polar-Sinh RKE Apply (Single-Eval Opt 1!) ---- */
-
-void bbq_self_apply_f64(
-    int n_panels,
-    int q,
-    int n_tris,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const int32_t *restrict tri_tgt_node,
-    const int32_t *restrict tri_is_u_perp,
-    const int32_t *restrict tri_n_rad,
-    const int32_t *restrict tri_n_psi,
-    const int64_t *restrict tri_lp_off,
-    const int64_t *restrict tri_lpar_off,
-    const int64_t *restrict tri_w_off,
-    const double *restrict all_l_perp,
-    const double *restrict all_d_perp,
-    const double *restrict all_l_par,
-    const double *restrict all_d_par,
-    const double *restrict all_w_tri,
-    const double *restrict panel_nodes,
-    const double *restrict density,
-    double *restrict out,
-    int n_threads
-) {
-    const int n_b = q * q;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int p = 0; p < n_panels; ++p) {
-        const double *restrict pn = panel_nodes + (size_t)p * (size_t)n_b * 3;
-        const double *restrict sp = density + (size_t)p * (size_t)n_b;
-        double *restrict yp = out + (size_t)p * (size_t)n_b;
-
-        for (int t = 0; t < n_tris; ++t) {
-            int a = tri_tgt_node[t];
-            int is_u = tri_is_u_perp[t];
-            int n_rad = tri_n_rad[t];
-            int n_psi = tri_n_psi[t];
-            const double *restrict lp = all_l_perp + tri_lp_off[t];
-            const double *restrict dp = all_d_perp + tri_lp_off[t];
-            const double *restrict lpar = all_l_par + tri_lpar_off[t];
-            const double *restrict dpar = all_d_par + tri_lpar_off[t];
-            const double *restrict wtri = all_w_tri + tri_w_off[t];
-
-            double xa = pn[3 * a + 0];
-            double ya = pn[3 * a + 1];
-            double za = pn[3 * a + 2];
-            double acc = 0.0;
-
-            for (int r = 0; r < n_rad; ++r) {
-                const double *restrict lr = lp + (size_t)r * (size_t)q;
-                const double *restrict dr = dp + (size_t)r * (size_t)q;
-                double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                double sig_l[MAX_Q];
-                for (int b = 0; b < q; ++b) {
-                    double lx = 0.0, ly = 0.0, lz = 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    double sl = 0.0;
-                    for (int k = 0; k < q; ++k) {
-                        int idx = is_u ? (k * q + b) : (b * q + k);
-                        double lk = lr[k], dk = dr[k];
-                        double px = pn[3 * idx + 0];
-                        double py = pn[3 * idx + 1];
-                        double pz = pn[3 * idx + 2];
-                        lx += lk * px; ly += lk * py; lz += lk * pz;
-                        dpx += dk * px; dpy += dk * py; dpz += dk * pz;
-                        sl += lk * sp[idx];
-                    }
-                    gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                    gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                    sig_l[b] = sl;
-                }
-                for (int s = 0; s < n_psi; ++s) {
-                    const double *restrict lq
-                        = lpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    const double *restrict dq
-                        = dpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    double yx = 0.0, yy = 0.0, yz = 0.0;
-                    double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                    double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                    double sig_q = 0.0;
-                    for (int b = 0; b < q; ++b) {
-                        double lb = lq[b], db = dq[b];
-                        yx += lb * gx_l[b]; yy += lb * gy_l[b]; yz += lb * gz_l[b];
-                        d1x += lb * gx_d[b];
-                        d1y += lb * gy_d[b];
-                        d1z += lb * gz_d[b];
-                        d2x += db * gx_l[b];
-                        d2y += db * gy_l[b];
-                        d2z += db * gz_l[b];
-                        sig_q += lb * sig_l[b];
-                    }
-                    double cx, cy, cz;
-                    if (is_u) {
-                        cx = d1y * d2z - d1z * d2y;
-                        cy = d1z * d2x - d1x * d2z;
-                        cz = d1x * d2y - d1y * d2x;
-                    } else {
-                        cx = d2y * d1z - d2z * d1y;
-                        cy = d2z * d1x - d2x * d1z;
-                        cz = d2x * d1y - d2y * d1x;
-                    }
-                    double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                    double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                    double kv = eval_kernel_f64(
-                        xa - yx, ya - yy, za - yz,
-                        cx * inv_j, cy * inv_j, cz * inv_j,
-                        kernel_code, param, beta_dl, gamma_sl
-                    );
-                    acc += kv * wtri[(size_t)r * (size_t)n_psi
-                        + (size_t)s] * jac * sig_q;
-                }
-            }
-            yp[a] += acc;
-        }
-    }
-}
-
-void bbq_self_apply_c128(
-    int n_panels,
-    int q,
-    int n_tris,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const int32_t *restrict tri_tgt_node,
-    const int32_t *restrict tri_is_u_perp,
-    const int32_t *restrict tri_n_rad,
-    const int32_t *restrict tri_n_psi,
-    const int64_t *restrict tri_lp_off,
-    const int64_t *restrict tri_lpar_off,
-    const int64_t *restrict tri_w_off,
-    const double *restrict all_l_perp,
-    const double *restrict all_d_perp,
-    const double *restrict all_l_par,
-    const double *restrict all_d_par,
-    const double *restrict all_w_tri,
-    const double *restrict panel_nodes,
-    const double *restrict dens_r,
-    const double *restrict dens_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int n_threads
-) {
-    const int n_b = q * q;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int p = 0; p < n_panels; ++p) {
-        const double *restrict pn = panel_nodes + (size_t)p * (size_t)n_b * 3;
-        const double *restrict spr = dens_r + (size_t)p * (size_t)n_b;
-        const double *restrict spi = dens_i + (size_t)p * (size_t)n_b;
-        double *restrict ypr = out_r + (size_t)p * (size_t)n_b;
-        double *restrict ypi = out_i + (size_t)p * (size_t)n_b;
-
-        for (int t = 0; t < n_tris; ++t) {
-            int a = tri_tgt_node[t];
-            int is_u = tri_is_u_perp[t];
-            int n_rad = tri_n_rad[t];
-            int n_psi = tri_n_psi[t];
-            const double *restrict lp = all_l_perp + tri_lp_off[t];
-            const double *restrict dp = all_d_perp + tri_lp_off[t];
-            const double *restrict lpar = all_l_par + tri_lpar_off[t];
-            const double *restrict dpar = all_d_par + tri_lpar_off[t];
-            const double *restrict wtri = all_w_tri + tri_w_off[t];
-
-            double xa = pn[3 * a + 0];
-            double ya = pn[3 * a + 1];
-            double za = pn[3 * a + 2];
-            double acc_r = 0.0, acc_i = 0.0;
-
-            for (int r = 0; r < n_rad; ++r) {
-                const double *restrict lr = lp + (size_t)r * (size_t)q;
-                const double *restrict dr = dp + (size_t)r * (size_t)q;
-                double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                double sr_l[MAX_Q], si_l[MAX_Q];
-                for (int b = 0; b < q; ++b) {
-                    double lx = 0.0, ly = 0.0, lz = 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    double slr = 0.0, sli = 0.0;
-                    for (int k = 0; k < q; ++k) {
-                        int idx = is_u ? (k * q + b) : (b * q + k);
-                        double lk = lr[k], dk = dr[k];
-                        double px = pn[3 * idx + 0];
-                        double py = pn[3 * idx + 1];
-                        double pz = pn[3 * idx + 2];
-                        lx += lk * px; ly += lk * py; lz += lk * pz;
-                        dpx += dk * px; dpy += dk * py; dpz += dk * pz;
-                        slr += lk * spr[idx];
-                        sli += lk * spi[idx];
-                    }
-                    gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                    gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                    sr_l[b] = slr; si_l[b] = sli;
-                }
-                for (int s = 0; s < n_psi; ++s) {
-                    const double *restrict lq
-                        = lpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    const double *restrict dq
-                        = dpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    double yx = 0.0, yy = 0.0, yz = 0.0;
-                    double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                    double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                    double sq_r = 0.0, sq_i = 0.0;
-                    for (int b = 0; b < q; ++b) {
-                        double lb = lq[b], db = dq[b];
-                        yx += lb * gx_l[b]; yy += lb * gy_l[b]; yz += lb * gz_l[b];
-                        d1x += lb * gx_d[b];
-                        d1y += lb * gy_d[b];
-                        d1z += lb * gz_d[b];
-                        d2x += db * gx_l[b];
-                        d2y += db * gy_l[b];
-                        d2z += db * gz_l[b];
-                        sq_r += lb * sr_l[b]; sq_i += lb * si_l[b];
-                    }
-                    double cx, cy, cz;
-                    if (is_u) {
-                        cx = d1y * d2z - d1z * d2y;
-                        cy = d1z * d2x - d1x * d2z;
-                        cz = d1x * d2y - d1y * d2x;
-                    } else {
-                        cx = d2y * d1z - d2z * d1y;
-                        cy = d2z * d1x - d2x * d1z;
-                        cz = d2x * d1y - d2y * d1x;
-                    }
-                    double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                    double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                    double kr_v, ki_v;
-                    eval_kernel_c128(
-                        xa - yx, ya - yy, za - yz,
-                        cx * inv_j, cy * inv_j, cz * inv_j,
-                        param, beta_r, beta_i, gamma_r, gamma_i,
-                        &kr_v, &ki_v
-                    );
-                    double wt = wtri[(size_t)r * (size_t)n_psi + (size_t)s] * jac;
-                    acc_r += wt * (kr_v * sq_r - ki_v * sq_i);
-                    acc_i += wt * (kr_v * sq_i + ki_v * sq_r);
-                }
-            }
-            ypr[a] += acc_r;
-            ypi[a] += acc_i;
-        }
-    }
-}
-
-/* ---- Build Dense Self-Patch Blocks via Semi-Separable Polar-Sinh RKE ---- */
-
-void bbq_build_self_blocks_f64(
-    int n_panels,
-    int q,
-    int n_tris,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const int32_t *restrict tri_tgt_node,
-    const int32_t *restrict tri_is_u_perp,
-    const int32_t *restrict tri_n_rad,
-    const int32_t *restrict tri_n_psi,
-    const int64_t *restrict tri_lp_off,
-    const int64_t *restrict tri_lpar_off,
-    const int64_t *restrict tri_w_off,
-    const double *restrict all_l_perp,
-    const double *restrict all_d_perp,
-    const double *restrict all_l_par,
-    const double *restrict all_d_par,
-    const double *restrict all_w_tri,
-    const double *restrict panel_nodes,
-    double *restrict self_blocks,
-    int n_threads
-) {
-    const int n_b = q * q;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int p = 0; p < n_panels; ++p) {
-        const double *restrict pn = panel_nodes + (size_t)p * (size_t)n_b * 3;
-        double *restrict blk = self_blocks + (size_t)p * (size_t)n_b * (size_t)n_b;
-        memset(blk, 0, (size_t)n_b * (size_t)n_b * sizeof(double));
-
-        for (int t = 0; t < n_tris; ++t) {
-            int a = tri_tgt_node[t];
-            int is_u = tri_is_u_perp[t];
-            int n_rad = tri_n_rad[t];
-            int n_psi = tri_n_psi[t];
-            const double *restrict lp = all_l_perp + tri_lp_off[t];
-            const double *restrict dp = all_d_perp + tri_lp_off[t];
-            const double *restrict lpar = all_l_par + tri_lpar_off[t];
-            const double *restrict dpar = all_d_par + tri_lpar_off[t];
-            const double *restrict wtri = all_w_tri + tri_w_off[t];
-
-            double xa = pn[3 * a + 0];
-            double ya = pn[3 * a + 1];
-            double za = pn[3 * a + 2];
-            double *restrict row = blk + (size_t)a * (size_t)n_b;
-
-            for (int r = 0; r < n_rad; ++r) {
-                const double *restrict lr = lp + (size_t)r * (size_t)q;
-                const double *restrict dr = dp + (size_t)r * (size_t)q;
-                double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                for (int b = 0; b < q; ++b) {
-                    double lx = 0.0, ly = 0.0, lz = 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    for (int k = 0; k < q; ++k) {
-                        int idx = is_u ? (k * q + b) : (b * q + k);
-                        double lk = lr[k], dk = dr[k];
-                        double px = pn[3 * idx + 0];
-                        double py = pn[3 * idx + 1];
-                        double pz = pn[3 * idx + 2];
-                        lx += lk * px; ly += lk * py; lz += lk * pz;
-                        dpx += dk * px; dpy += dk * py; dpz += dk * pz;
-                    }
-                    gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                    gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                }
-                double c_par[MAX_Q];
-                for (int b = 0; b < q; ++b) c_par[b] = 0.0;
-                for (int s = 0; s < n_psi; ++s) {
-                    const double *restrict lq
-                        = lpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    const double *restrict dq
-                        = dpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    double yx = 0.0, yy = 0.0, yz = 0.0;
-                    double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                    double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                    for (int b = 0; b < q; ++b) {
-                        double lb = lq[b], db = dq[b];
-                        yx += lb * gx_l[b]; yy += lb * gy_l[b]; yz += lb * gz_l[b];
-                        d1x += lb * gx_d[b];
-                        d1y += lb * gy_d[b];
-                        d1z += lb * gz_d[b];
-                        d2x += db * gx_l[b];
-                        d2y += db * gy_l[b];
-                        d2z += db * gz_l[b];
-                    }
-                    double cx, cy, cz;
-                    if (is_u) {
-                        cx = d1y * d2z - d1z * d2y;
-                        cy = d1z * d2x - d1x * d2z;
-                        cz = d1x * d2y - d1y * d2x;
-                    } else {
-                        cx = d2y * d1z - d2z * d1y;
-                        cy = d2z * d1x - d2x * d1z;
-                        cz = d2x * d1y - d2y * d1x;
-                    }
-                    double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                    double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                    double kw = eval_kernel_f64(
-                        xa - yx, ya - yy, za - yz,
-                        cx * inv_j, cy * inv_j, cz * inv_j,
-                        kernel_code, param, beta_dl, gamma_sl
-                    ) * wtri[(size_t)r * (size_t)n_psi + (size_t)s] * jac;
-                    for (int b = 0; b < q; ++b) c_par[b] += kw * lq[b];
-                }
-                if (is_u) {
-                    for (int k = 0; k < q; ++k) {
-                        double lk = lr[k];
-                        for (int b = 0; b < q; ++b) row[k * q + b] += lk * c_par[b];
-                    }
-                } else {
-                    for (int b = 0; b < q; ++b) {
-                        double cb = c_par[b];
-                        for (int k = 0; k < q; ++k) row[b * q + k] += lr[k] * cb;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void bbq_build_self_blocks_c128(
-    int n_panels,
-    int q,
-    int n_tris,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const int32_t *restrict tri_tgt_node,
-    const int32_t *restrict tri_is_u_perp,
-    const int32_t *restrict tri_n_rad,
-    const int32_t *restrict tri_n_psi,
-    const int64_t *restrict tri_lp_off,
-    const int64_t *restrict tri_lpar_off,
-    const int64_t *restrict tri_w_off,
-    const double *restrict all_l_perp,
-    const double *restrict all_d_perp,
-    const double *restrict all_l_par,
-    const double *restrict all_d_par,
-    const double *restrict all_w_tri,
-    const double *restrict panel_nodes,
-    double *restrict self_re,
-    double *restrict self_im,
-    int n_threads
-) {
-    const int n_b = q * q;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (int p = 0; p < n_panels; ++p) {
-        const double *restrict pn = panel_nodes + (size_t)p * (size_t)n_b * 3;
-        double *restrict blkr = self_re + (size_t)p * (size_t)n_b * (size_t)n_b;
-        double *restrict blki = self_im + (size_t)p * (size_t)n_b * (size_t)n_b;
-        memset(blkr, 0, (size_t)n_b * (size_t)n_b * sizeof(double));
-        memset(blki, 0, (size_t)n_b * (size_t)n_b * sizeof(double));
-
-        for (int t = 0; t < n_tris; ++t) {
-            int a = tri_tgt_node[t];
-            int is_u = tri_is_u_perp[t];
-            int n_rad = tri_n_rad[t];
-            int n_psi = tri_n_psi[t];
-            const double *restrict lp = all_l_perp + tri_lp_off[t];
-            const double *restrict dp = all_d_perp + tri_lp_off[t];
-            const double *restrict lpar = all_l_par + tri_lpar_off[t];
-            const double *restrict dpar = all_d_par + tri_lpar_off[t];
-            const double *restrict wtri = all_w_tri + tri_w_off[t];
-
-            double xa = pn[3 * a + 0];
-            double ya = pn[3 * a + 1];
-            double za = pn[3 * a + 2];
-            double *restrict rowr = blkr + (size_t)a * (size_t)n_b;
-            double *restrict rowi = blki + (size_t)a * (size_t)n_b;
-
-            for (int r = 0; r < n_rad; ++r) {
-                const double *restrict lr = lp + (size_t)r * (size_t)q;
-                const double *restrict dr = dp + (size_t)r * (size_t)q;
-                double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                for (int b = 0; b < q; ++b) {
-                    double lx = 0.0, ly = 0.0, lz = 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    for (int k = 0; k < q; ++k) {
-                        int idx = is_u ? (k * q + b) : (b * q + k);
-                        double lk = lr[k], dk = dr[k];
-                        double px = pn[3 * idx + 0];
-                        double py = pn[3 * idx + 1];
-                        double pz = pn[3 * idx + 2];
-                        lx += lk * px; ly += lk * py; lz += lk * pz;
-                        dpx += dk * px; dpy += dk * py; dpz += dk * pz;
-                    }
-                    gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                    gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                }
-                double cpr[MAX_Q], cpi[MAX_Q];
-                for (int b = 0; b < q; ++b) { cpr[b] = 0.0; cpi[b] = 0.0; }
-                for (int s = 0; s < n_psi; ++s) {
-                    const double *restrict lq
-                        = lpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    const double *restrict dq
-                        = dpar + ((size_t)r * (size_t)n_psi + (size_t)s) * (size_t)q;
-                    double yx = 0.0, yy = 0.0, yz = 0.0;
-                    double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                    double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                    for (int b = 0; b < q; ++b) {
-                        double lb = lq[b], db = dq[b];
-                        yx += lb * gx_l[b]; yy += lb * gy_l[b]; yz += lb * gz_l[b];
-                        d1x += lb * gx_d[b];
-                        d1y += lb * gy_d[b];
-                        d1z += lb * gz_d[b];
-                        d2x += db * gx_l[b];
-                        d2y += db * gy_l[b];
-                        d2z += db * gz_l[b];
-                    }
-                    double cx, cy, cz;
-                    if (is_u) {
-                        cx = d1y * d2z - d1z * d2y;
-                        cy = d1z * d2x - d1x * d2z;
-                        cz = d1x * d2y - d1y * d2x;
-                    } else {
-                        cx = d2y * d1z - d2z * d1y;
-                        cy = d2z * d1x - d2x * d1z;
-                        cz = d2x * d1y - d2y * d1x;
-                    }
-                    double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                    double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                    double kr_v, ki_v;
-                    eval_kernel_c128(
-                        xa - yx, ya - yy, za - yz,
-                        cx * inv_j, cy * inv_j, cz * inv_j,
-                        param, beta_r, beta_i, gamma_r, gamma_i,
-                        &kr_v, &ki_v
-                    );
-                    double wt = wtri[(size_t)r * (size_t)n_psi + (size_t)s] * jac;
-                    double kwr = kr_v * wt, kwi = ki_v * wt;
-                    for (int b = 0; b < q; ++b) {
-                        cpr[b] += kwr * lq[b];
-                        cpi[b] += kwi * lq[b];
-                    }
-                }
-                if (is_u) {
-                    for (int k = 0; k < q; ++k) {
-                        double lk = lr[k];
-                        for (int b = 0; b < q; ++b) {
-                            rowr[k * q + b] += lk * cpr[b];
-                            rowi[k * q + b] += lk * cpi[b];
-                        }
-                    }
-                } else {
-                    for (int b = 0; b < q; ++b) {
-                        double cr = cpr[b], ci = cpi[b];
-                        for (int k = 0; k < q; ++k) {
-                            rowr[b * q + k] += lr[k] * cr;
-                            rowi[b * q + k] += lr[k] * ci;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* ---- Matrix-Free Close Touching-Row Sinh-Graded RKE Apply ---- */
-
-void bbq_touching_sinh_apply_f64(
-    int n_panels,
-    int q,
-    int n_sinh,
-    double sinh_pw,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const double *restrict gl_x,
-    const double *restrict bary_w,
-    const double *restrict gl_n,
-    const double *restrict gw_n,
-    const int32_t *restrict task_ptr,
-    const int32_t *restrict task_tgt_local,
-    const int32_t *restrict task_src_panel,
-    const double *restrict task_u0,
-    const double *restrict task_v0,
-    const double *restrict task_delta,
-    const double *restrict panel_nodes,
-    const double *restrict density,
-    double *restrict out,
-    int64_t *restrict keval_count_out,
-    int n_threads
-) {
-    const int n_b = q * q;
-    int64_t total_kevals = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) \
-        reduction(+:total_kevals) num_threads(nt)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        int ts = task_ptr[i];
-        int te = task_ptr[i + 1];
-        if (ts >= te) continue;
-        const double *restrict pi = panel_nodes + (size_t)i * (size_t)n_b * 3;
-        double *restrict yi = out + (size_t)i * (size_t)n_b;
-
-        for (int k = ts; k < te; ++k) {
-            int a = task_tgt_local[k];
-            int j = task_src_panel[k];
-            double xa = pi[3 * a + 0];
-            double ya = pi[3 * a + 1];
-            double za = pi[3 * a + 2];
-            const double *restrict pj = panel_nodes + (size_t)j * (size_t)n_b * 3;
-            const double *restrict sj = density + (size_t)j * (size_t)n_b;
-
-            double uq[MAX_SINH], wu[MAX_SINH], vq[MAX_SINH], wv[MAX_SINH];
-            double del = task_delta[k];
-            if (del < 1e-6) del = 1e-6;
-            int nu
-                = build_sinh_1d_c(task_u0[k], del, n_sinh, sinh_pw, gl_n, gw_n, uq,
-                    wu);
-            int nv
-                = build_sinh_1d_c(task_v0[k], del, n_sinh, sinh_pw, gl_n, gw_n, vq,
-                    wv);
-            total_kevals += (int64_t)nu * (int64_t)nv;
-
-            double lv_all[MAX_SINH * MAX_Q];
-            double dv_all[MAX_SINH * MAX_Q];
-            for (int iv = 0; iv < nv; ++iv) {
-                lagrange_1d_eval_pt(
-                    q, gl_x, bary_w, vq[iv],
-                    lv_all + iv * q, dv_all + iv * q
-                );
-            }
-
-            double acc = 0.0;
-            for (int iu = 0; iu < nu; ++iu) {
-                double lu[MAX_Q], du[MAX_Q];
-                lagrange_1d_eval_pt(q, gl_x, bary_w, uq[iu], lu, du);
-                double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                double sig_l[MAX_Q];
-                for (int b = 0; b < q; ++b) {
-                    double lx = 0.0, ly = 0.0, lz = 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    double sl = 0.0;
-                    for (int m = 0; m < q; ++m) {
-                        int idx = m * q + b;
-                        double lm = lu[m], dm = du[m];
-                        double px = pj[3 * idx + 0];
-                        double py = pj[3 * idx + 1];
-                        double pz = pj[3 * idx + 2];
-                        lx += lm * px; ly += lm * py; lz += lm * pz;
-                        dpx += dm * px; dpy += dm * py; dpz += dm * pz;
-                        sl += lm * sj[idx];
-                    }
-                    gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                    gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                    sig_l[b] = sl;
-                }
-                double w_iu = wu[iu];
-                for (int iv = 0; iv < nv; ++iv) {
-                    const double *lv = lv_all + iv * q;
-                    const double *dv = dv_all + iv * q;
-                    double yx = 0.0, yy = 0.0, yz = 0.0;
-                    double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                    double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                    double sig_q = 0.0;
-                    for (int b = 0; b < q; ++b) {
-                        double lb = lv[b], db = dv[b];
-                        yx += lb * gx_l[b]; yy += lb * gy_l[b]; yz += lb * gz_l[b];
-                        d1x += lb * gx_d[b];
-                        d1y += lb * gy_d[b];
-                        d1z += lb * gz_d[b];
-                        d2x += db * gx_l[b];
-                        d2y += db * gy_l[b];
-                        d2z += db * gz_l[b];
-                        sig_q += lb * sig_l[b];
-                    }
-                    double cx = d1y * d2z - d1z * d2y;
-                    double cy = d1z * d2x - d1x * d2z;
-                    double cz = d1x * d2y - d1y * d2x;
-                    double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                    double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                    double kv = eval_kernel_f64(
-                        xa - yx, ya - yy, za - yz,
-                        cx * inv_j, cy * inv_j, cz * inv_j,
-                        kernel_code, param, beta_dl, gamma_sl
-                    );
-                    acc += kv * (w_iu * wv[iv] * jac) * sig_q;
-                }
-            }
-            yi[a] += acc;
-        }
-    }
-    if (keval_count_out) *keval_count_out += total_kevals;
-}
-
-void bbq_touching_sinh_apply_c128(
-    int n_panels,
-    int q,
-    int n_sinh,
-    double sinh_pw,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const double *restrict gl_x,
-    const double *restrict bary_w,
-    const double *restrict gl_n,
-    const double *restrict gw_n,
-    const int32_t *restrict task_ptr,
-    const int32_t *restrict task_tgt_local,
-    const int32_t *restrict task_src_panel,
-    const double *restrict task_u0,
-    const double *restrict task_v0,
-    const double *restrict task_delta,
-    const double *restrict panel_nodes,
-    const double *restrict dens_r,
-    const double *restrict dens_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int64_t *restrict keval_count_out,
-    int n_threads
-) {
-    const int n_b = q * q;
-    int64_t total_kevals = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) \
-        reduction(+:total_kevals) num_threads(nt)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        int ts = task_ptr[i];
-        int te = task_ptr[i + 1];
-        if (ts >= te) continue;
-        const double *restrict pi = panel_nodes + (size_t)i * (size_t)n_b * 3;
-        double *restrict yir = out_r + (size_t)i * (size_t)n_b;
-        double *restrict yii = out_i + (size_t)i * (size_t)n_b;
-
-        for (int k = ts; k < te; ++k) {
-            int a = task_tgt_local[k];
-            int j = task_src_panel[k];
-            double xa = pi[3 * a + 0];
-            double ya = pi[3 * a + 1];
-            double za = pi[3 * a + 2];
-            const double *restrict pj = panel_nodes + (size_t)j * (size_t)n_b * 3;
-            const double *restrict sjr = dens_r + (size_t)j * (size_t)n_b;
-            const double *restrict sji = dens_i + (size_t)j * (size_t)n_b;
-
-            double uq[MAX_SINH], wu[MAX_SINH], vq[MAX_SINH], wv[MAX_SINH];
-            double del = task_delta[k];
-            if (del < 1e-6) del = 1e-6;
-            int nu
-                = build_sinh_1d_c(task_u0[k], del, n_sinh, sinh_pw, gl_n, gw_n, uq,
-                    wu);
-            int nv
-                = build_sinh_1d_c(task_v0[k], del, n_sinh, sinh_pw, gl_n, gw_n, vq,
-                    wv);
-            total_kevals += (int64_t)nu * (int64_t)nv;
-
-            double lv_all[MAX_SINH * MAX_Q];
-            double dv_all[MAX_SINH * MAX_Q];
-            for (int iv = 0; iv < nv; ++iv) {
-                lagrange_1d_eval_pt(
-                    q, gl_x, bary_w, vq[iv],
-                    lv_all + iv * q, dv_all + iv * q
-                );
-            }
-
-            double acc_r = 0.0, acc_i = 0.0;
-            for (int iu = 0; iu < nu; ++iu) {
-                double lu[MAX_Q], du[MAX_Q];
-                lagrange_1d_eval_pt(q, gl_x, bary_w, uq[iu], lu, du);
-                double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                double sr_l[MAX_Q], si_l[MAX_Q];
-                for (int b = 0; b < q; ++b) {
-                    double lx = 0.0, ly = 0.0, lz = 0.0;
-                    double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                    double slr = 0.0, sli = 0.0;
-                    for (int m = 0; m < q; ++m) {
-                        int idx = m * q + b;
-                        double lm = lu[m], dm = du[m];
-                        double px = pj[3 * idx + 0];
-                        double py = pj[3 * idx + 1];
-                        double pz = pj[3 * idx + 2];
-                        lx += lm * px; ly += lm * py; lz += lm * pz;
-                        dpx += dm * px; dpy += dm * py; dpz += dm * pz;
-                        slr += lm * sjr[idx];
-                        sli += lm * sji[idx];
-                    }
-                    gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                    gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                    sr_l[b] = slr; si_l[b] = sli;
-                }
-                double w_iu = wu[iu];
-                for (int iv = 0; iv < nv; ++iv) {
-                    const double *lv = lv_all + iv * q;
-                    const double *dv = dv_all + iv * q;
-                    double yx = 0.0, yy = 0.0, yz = 0.0;
-                    double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                    double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                    double sq_r = 0.0, sq_i = 0.0;
-                    for (int b = 0; b < q; ++b) {
-                        double lb = lv[b], db = dv[b];
-                        yx += lb * gx_l[b]; yy += lb * gy_l[b]; yz += lb * gz_l[b];
-                        d1x += lb * gx_d[b];
-                        d1y += lb * gy_d[b];
-                        d1z += lb * gz_d[b];
-                        d2x += db * gx_l[b];
-                        d2y += db * gy_l[b];
-                        d2z += db * gz_l[b];
-                        sq_r += lb * sr_l[b]; sq_i += lb * si_l[b];
-                    }
-                    double cx = d1y * d2z - d1z * d2y;
-                    double cy = d1z * d2x - d1x * d2z;
-                    double cz = d1x * d2y - d1y * d2x;
-                    double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                    double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                    double kr_v, ki_v;
-                    eval_kernel_c128(
-                        xa - yx, ya - yy, za - yz,
-                        cx * inv_j, cy * inv_j, cz * inv_j,
-                        param, beta_r, beta_i, gamma_r, gamma_i,
-                        &kr_v, &ki_v
-                    );
-                    double wt = w_iu * wv[iv] * jac;
-                    acc_r += wt * (kr_v * sq_r - ki_v * sq_i);
-                    acc_i += wt * (kr_v * sq_i + ki_v * sq_r);
-                }
-            }
-            yir[a] += acc_r;
-            yii[a] += acc_i;
-        }
-    }
-    if (keval_count_out) *keval_count_out += total_kevals;
-}
-
-/* ---- Smooth / Mid-Upsampled Direct Row Apply (Touching Smooth Rows) ---- */
-
-void bbq_smooth_rows_apply_f64(
-    int n_panels,
-    int n_b,
-    int m_src,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const int32_t *restrict task_ptr,
-    const int32_t *restrict task_tgt_local,
-    const int32_t *restrict task_src_panel,
-    const double *restrict tx,
-    const double *restrict ty,
-    const double *restrict tz,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw,
-    double *restrict out,
-    int64_t *restrict keval_count_out,
-    int n_threads
-) {
-    int64_t total_kevals = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) \
-        reduction(+:total_kevals) num_threads(nt)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        int ts = task_ptr[i];
-        int te = task_ptr[i + 1];
-        if (ts >= te) continue;
-        int i_base = i * n_b;
-        for (int k = ts; k < te; ++k) {
-            int a = task_tgt_local[k];
-            int t = i_base + a;
-            int j_base = task_src_panel[k] * m_src;
-            double x0 = tx[t], y0 = ty[t], z0 = tz[t];
-            double acc = 0.0;
-            for (int c = 0; c < m_src; ++c) {
-                int s = j_base + c;
-                acc += eval_kernel_f64(
-                    x0 - sx[s], y0 - sy[s], z0 - sz[s],
-                    snx[s], sny[s], snz[s],
-                    kernel_code, param, beta_dl, gamma_sl
-                ) * sw[s];
-            }
-            out[t] += acc;
-            total_kevals += (int64_t)m_src;
-        }
-    }
-    if (keval_count_out) *keval_count_out += total_kevals;
-}
-
-void bbq_smooth_rows_apply_c128(
-    int n_panels,
-    int n_b,
-    int m_src,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const int32_t *restrict task_ptr,
-    const int32_t *restrict task_tgt_local,
-    const int32_t *restrict task_src_panel,
-    const double *restrict tx,
-    const double *restrict ty,
-    const double *restrict tz,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw_r,
-    const double *restrict sw_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int64_t *restrict keval_count_out,
-    int n_threads
-) {
-    int64_t total_kevals = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) \
-        reduction(+:total_kevals) num_threads(nt)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        int ts = task_ptr[i];
-        int te = task_ptr[i + 1];
-        if (ts >= te) continue;
-        int i_base = i * n_b;
-        for (int k = ts; k < te; ++k) {
-            int a = task_tgt_local[k];
-            int t = i_base + a;
-            int j_base = task_src_panel[k] * m_src;
-            double x0 = tx[t], y0 = ty[t], z0 = tz[t];
-            double acc_r = 0.0, acc_i = 0.0;
-            for (int c = 0; c < m_src; ++c) {
-                int s = j_base + c;
-                double kr_v, ki_v;
-                eval_kernel_c128(
-                    x0 - sx[s], y0 - sy[s], z0 - sz[s],
-                    snx[s], sny[s], snz[s],
-                    param, beta_r, beta_i, gamma_r, gamma_i,
-                    &kr_v, &ki_v
-                );
-                double wr = sw_r[s], wi = sw_i[s];
-                acc_r += kr_v * wr - ki_v * wi;
-                acc_i += kr_v * wi + ki_v * wr;
-            }
-            out_r[t] += acc_r;
-            out_i[t] += acc_i;
-            total_kevals += (int64_t)m_src;
-        }
-    }
-    if (keval_count_out) *keval_count_out += total_kevals;
-}
-
-/* ---- Build Dense Pair Blocks (for HybridPrecomputeBBQ & Polar-Duffy) ---- */
-
-void bbq_build_pair_blocks_f64(
-    int n_pairs,
-    int q,
-    int q_mid,
-    int n_sinh,
-    double sinh_pw,
-    double delta_sinh_cut,
-    double delta_mid_cut,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const double *restrict gl_x,
-    const double *restrict bary_w,
-    const double *restrict gl_n,
-    const double *restrict gw_n,
-    const int32_t *restrict pair_tgt,
-    const int32_t *restrict pair_src,
-    const double *restrict pair_u0,
-    const double *restrict pair_v0,
-    const double *restrict pair_delta,
-    const double *restrict panel_nodes,
-    const double *restrict panel_normals,
-    const double *restrict panel_weights,
-    const double *restrict mid_nodes,
-    const double *restrict mid_normals,
-    const double *restrict mid_weights,
-    const double *restrict mid_l1d,
-    double *restrict blocks_out,
-    int n_threads
-) {
-    const int n_b = q * q;
-    const int m_mid = q_mid * q_mid;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int p = 0; p < n_pairs; ++p) {
-        int i = pair_tgt[p];
-        int j = pair_src[p];
-        const double *restrict pi = panel_nodes + (size_t)i * (size_t)n_b * 3;
-        const double *restrict pj = panel_nodes + (size_t)j * (size_t)n_b * 3;
-        const double *restrict nj = panel_normals + (size_t)j * (size_t)n_b * 3;
-        const double *restrict wj = panel_weights + (size_t)j * (size_t)n_b;
-        const double *restrict mj = mid_nodes + (size_t)j * (size_t)m_mid * 3;
-        const double *restrict mnj = mid_normals + (size_t)j * (size_t)m_mid * 3;
-        const double *restrict mwj = mid_weights + (size_t)j * (size_t)m_mid;
-        double *restrict blk = blocks_out + (size_t)p * (size_t)n_b * (size_t)n_b;
-        const double *restrict u0_p = pair_u0 + (size_t)p * (size_t)n_b;
-        const double *restrict v0_p = pair_v0 + (size_t)p * (size_t)n_b;
-        const double *restrict del_p = pair_delta + (size_t)p * (size_t)n_b;
-
-        for (int a = 0; a < n_b; ++a) {
-            double xa = pi[3 * a + 0];
-            double ya = pi[3 * a + 1];
-            double za = pi[3 * a + 2];
-            double *restrict row = blk + (size_t)a * (size_t)n_b;
-            double del = del_p[a];
-
-            if (del >= delta_mid_cut) {
-                for (int b = 0; b < n_b; ++b) {
-                    row[b] = eval_kernel_f64(
-                        xa - pj[3 * b + 0], ya - pj[3 * b + 1], za - pj[3 * b + 2],
-                        nj[3 * b + 0], nj[3 * b + 1], nj[3 * b + 2],
-                        kernel_code, param, beta_dl, gamma_sl
-                    ) * wj[b];
-                }
-            } else if (del >= delta_sinh_cut) {
-                /* Separable contraction from mid_nodes (q_mid x q_mid) -> (q x q) */
-                double tmp[MAX_Q * MAX_Q];
-                memset(row, 0, (size_t)n_b * sizeof(double));
-                for (int iu = 0; iu < q_mid; ++iu) {
-                    for (int b = 0; b < q; ++b) tmp[b] = 0.0;
-                    for (int iv = 0; iv < q_mid; ++iv) {
-                        int m_idx = iu * q_mid + iv;
-                        double kw = eval_kernel_f64(
-                            xa - mj[3 * m_idx + 0], ya - mj[3 * m_idx + 1],
-                                za - mj[3 * m_idx + 2],
-                            mnj[3 * m_idx + 0], mnj[3 * m_idx + 1],
-                                mnj[3 * m_idx + 2],
-                            kernel_code, param, beta_dl, gamma_sl
-                        ) * mwj[m_idx];
-                        const double *restrict lv = mid_l1d + (size_t)iv * (size_t)q;
-                        for (int b = 0; b < q; ++b) tmp[b] += kw * lv[b];
-                    }
-                    const double *restrict lu = mid_l1d + (size_t)iu * (size_t)q;
-                    for (int k = 0; k < q; ++k) {
-                        double lk = lu[k];
-                        for (int b = 0; b < q; ++b) row[k * q + b] += lk * tmp[b];
-                    }
-                }
-            } else {
-                /* Exact separable sinh-graded quadrature */
-                memset(row, 0, (size_t)n_b * sizeof(double));
-                if (del < 1e-6) del = 1e-6;
-                double uq[MAX_SINH], wu[MAX_SINH], vq[MAX_SINH], wv[MAX_SINH];
-                int nu
-                    = build_sinh_1d_c(u0_p[a], del, n_sinh, sinh_pw, gl_n, gw_n,
-                        uq, wu);
-                int nv
-                    = build_sinh_1d_c(v0_p[a], del, n_sinh, sinh_pw, gl_n, gw_n,
-                        vq, wv);
-                double lv_all[MAX_SINH * MAX_Q];
-                double dv_all[MAX_SINH * MAX_Q];
-                for (int iv = 0; iv < nv; ++iv) {
-                    lagrange_1d_eval_pt(
-                        q, gl_x, bary_w, vq[iv],
-                        lv_all + iv * q, dv_all + iv * q
-                    );
-                }
-                for (int iu = 0; iu < nu; ++iu) {
-                    double lu[MAX_Q], du[MAX_Q];
-                    lagrange_1d_eval_pt(q, gl_x, bary_w, uq[iu], lu, du);
-                    double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                    double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                    for (int b = 0; b < q; ++b) {
-                        double lx = 0.0, ly = 0.0, lz = 0.0;
-                        double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                        for (int m = 0; m < q; ++m) {
-                            int idx = m * q + b;
-                            double lm = lu[m], dm = du[m];
-                            double px = pj[3 * idx + 0];
-                            double py = pj[3 * idx + 1];
-                            double pz = pj[3 * idx + 2];
-                            lx += lm * px; ly += lm * py; lz += lm * pz;
-                            dpx += dm * px; dpy += dm * py; dpz += dm * pz;
-                        }
-                        gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                        gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                    }
-                    double c_v[MAX_Q];
-                    for (int b = 0; b < q; ++b) c_v[b] = 0.0;
-                    double w_iu = wu[iu];
-                    for (int iv = 0; iv < nv; ++iv) {
-                        const double *lv = lv_all + iv * q;
-                        const double *dv = dv_all + iv * q;
-                        double yx = 0.0, yy = 0.0, yz = 0.0;
-                        double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                        double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                        for (int b = 0; b < q; ++b) {
-                            double lb = lv[b], db = dv[b];
-                            yx += lb * gx_l[b];
-                            yy += lb * gy_l[b];
-                            yz += lb * gz_l[b];
-                            d1x += lb * gx_d[b];
-                            d1y += lb * gy_d[b];
-                            d1z += lb * gz_d[b];
-                            d2x += db * gx_l[b];
-                            d2y += db * gy_l[b];
-                            d2z += db * gz_l[b];
-                        }
-                        double cx = d1y * d2z - d1z * d2y;
-                        double cy = d1z * d2x - d1x * d2z;
-                        double cz = d1x * d2y - d1y * d2x;
-                        double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                        double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                        double kw = eval_kernel_f64(
-                            xa - yx, ya - yy, za - yz,
-                            cx * inv_j, cy * inv_j, cz * inv_j,
-                            kernel_code, param, beta_dl, gamma_sl
-                        ) * (w_iu * wv[iv] * jac);
-                        for (int b = 0; b < q; ++b) c_v[b] += kw * lv[b];
-                    }
-                    for (int m = 0; m < q; ++m) {
-                        double lm = lu[m];
-                        for (int b = 0; b < q; ++b) row[m * q + b] += lm * c_v[b];
-                    }
-                }
-            }
-        }
-    }
-}
-
-void bbq_build_pair_blocks_c128(
-    int n_pairs,
-    int q,
-    int q_mid,
-    int n_sinh,
-    double sinh_pw,
-    double delta_sinh_cut,
-    double delta_mid_cut,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const double *restrict gl_x,
-    const double *restrict bary_w,
-    const double *restrict gl_n,
-    const double *restrict gw_n,
-    const int32_t *restrict pair_tgt,
-    const int32_t *restrict pair_src,
-    const double *restrict pair_u0,
-    const double *restrict pair_v0,
-    const double *restrict pair_delta,
-    const double *restrict panel_nodes,
-    const double *restrict panel_normals,
-    const double *restrict panel_weights,
-    const double *restrict mid_nodes,
-    const double *restrict mid_normals,
-    const double *restrict mid_weights,
-    const double *restrict mid_l1d,
-    double *restrict blocks_re,
-    double *restrict blocks_im,
-    int n_threads
-) {
-    const int n_b = q * q;
-    const int m_mid = q_mid * q_mid;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int p = 0; p < n_pairs; ++p) {
-        int i = pair_tgt[p];
-        int j = pair_src[p];
-        const double *restrict pi = panel_nodes + (size_t)i * (size_t)n_b * 3;
-        const double *restrict pj = panel_nodes + (size_t)j * (size_t)n_b * 3;
-        const double *restrict nj = panel_normals + (size_t)j * (size_t)n_b * 3;
-        const double *restrict wj = panel_weights + (size_t)j * (size_t)n_b;
-        const double *restrict mj = mid_nodes + (size_t)j * (size_t)m_mid * 3;
-        const double *restrict mnj = mid_normals + (size_t)j * (size_t)m_mid * 3;
-        const double *restrict mwj = mid_weights + (size_t)j * (size_t)m_mid;
-        double *restrict blkr = blocks_re + (size_t)p * (size_t)n_b * (size_t)n_b;
-        double *restrict blki = blocks_im + (size_t)p * (size_t)n_b * (size_t)n_b;
-        const double *restrict u0_p = pair_u0 + (size_t)p * (size_t)n_b;
-        const double *restrict v0_p = pair_v0 + (size_t)p * (size_t)n_b;
-        const double *restrict del_p = pair_delta + (size_t)p * (size_t)n_b;
-
-        for (int a = 0; a < n_b; ++a) {
-            double xa = pi[3 * a + 0];
-            double ya = pi[3 * a + 1];
-            double za = pi[3 * a + 2];
-            double *restrict rowr = blkr + (size_t)a * (size_t)n_b;
-            double *restrict rowi = blki + (size_t)a * (size_t)n_b;
-            double del = del_p[a];
-
-            if (del >= delta_mid_cut) {
-                for (int b = 0; b < n_b; ++b) {
-                    double kr_v, ki_v;
-                    eval_kernel_c128(
-                        xa - pj[3 * b + 0], ya - pj[3 * b + 1], za - pj[3 * b + 2],
-                        nj[3 * b + 0], nj[3 * b + 1], nj[3 * b + 2],
-                        param, beta_r, beta_i, gamma_r, gamma_i,
-                        &kr_v, &ki_v
-                    );
-                    rowr[b] = kr_v * wj[b];
-                    rowi[b] = ki_v * wj[b];
-                }
-            } else if (del >= delta_sinh_cut) {
-                double tmpr[MAX_Q], tmpi[MAX_Q];
-                memset(rowr, 0, (size_t)n_b * sizeof(double));
-                memset(rowi, 0, (size_t)n_b * sizeof(double));
-                for (int iu = 0; iu < q_mid; ++iu) {
-                    for (int b = 0; b < q; ++b) { tmpr[b] = 0.0; tmpi[b] = 0.0; }
-                    for (int iv = 0; iv < q_mid; ++iv) {
-                        int m_idx = iu * q_mid + iv;
-                        double kr_v, ki_v;
-                        eval_kernel_c128(
-                            xa - mj[3 * m_idx + 0], ya - mj[3 * m_idx + 1],
-                                za - mj[3 * m_idx + 2],
-                            mnj[3 * m_idx + 0], mnj[3 * m_idx + 1],
-                                mnj[3 * m_idx + 2],
-                            param, beta_r, beta_i, gamma_r, gamma_i,
-                            &kr_v, &ki_v
-                        );
-                        double kwr = kr_v * mwj[m_idx];
-                        double kwi = ki_v * mwj[m_idx];
-                        const double *restrict lv = mid_l1d + (size_t)iv * (size_t)q;
-                        for (int b = 0; b < q; ++b) {
-                            tmpr[b] += kwr * lv[b];
-                            tmpi[b] += kwi * lv[b];
-                        }
-                    }
-                    const double *restrict lu = mid_l1d + (size_t)iu * (size_t)q;
-                    for (int k = 0; k < q; ++k) {
-                        double lk = lu[k];
-                        for (int b = 0; b < q; ++b) {
-                            rowr[k * q + b] += lk * tmpr[b];
-                            rowi[k * q + b] += lk * tmpi[b];
-                        }
-                    }
-                }
-            } else {
-                memset(rowr, 0, (size_t)n_b * sizeof(double));
-                memset(rowi, 0, (size_t)n_b * sizeof(double));
-                if (del < 1e-6) del = 1e-6;
-                double uq[MAX_SINH], wu[MAX_SINH], vq[MAX_SINH], wv[MAX_SINH];
-                int nu
-                    = build_sinh_1d_c(u0_p[a], del, n_sinh, sinh_pw, gl_n, gw_n,
-                        uq, wu);
-                int nv
-                    = build_sinh_1d_c(v0_p[a], del, n_sinh, sinh_pw, gl_n, gw_n,
-                        vq, wv);
-                double lv_all[MAX_SINH * MAX_Q];
-                double dv_all[MAX_SINH * MAX_Q];
-                for (int iv = 0; iv < nv; ++iv) {
-                    lagrange_1d_eval_pt(
-                        q, gl_x, bary_w, vq[iv],
-                        lv_all + iv * q, dv_all + iv * q
-                    );
-                }
-                for (int iu = 0; iu < nu; ++iu) {
-                    double lu[MAX_Q], du[MAX_Q];
-                    lagrange_1d_eval_pt(q, gl_x, bary_w, uq[iu], lu, du);
-                    double gx_l[MAX_Q], gy_l[MAX_Q], gz_l[MAX_Q];
-                    double gx_d[MAX_Q], gy_d[MAX_Q], gz_d[MAX_Q];
-                    for (int b = 0; b < q; ++b) {
-                        double lx = 0.0, ly = 0.0, lz = 0.0;
-                        double dpx = 0.0, dpy = 0.0, dpz = 0.0;
-                        for (int m = 0; m < q; ++m) {
-                            int idx = m * q + b;
-                            double lm = lu[m], dm = du[m];
-                            double px = pj[3 * idx + 0];
-                            double py = pj[3 * idx + 1];
-                            double pz = pj[3 * idx + 2];
-                            lx += lm * px; ly += lm * py; lz += lm * pz;
-                            dpx += dm * px; dpy += dm * py; dpz += dm * pz;
-                        }
-                        gx_l[b] = lx; gy_l[b] = ly; gz_l[b] = lz;
-                        gx_d[b] = dpx; gy_d[b] = dpy; gz_d[b] = dpz;
-                    }
-                    double cvr[MAX_Q], cvi[MAX_Q];
-                    for (int b = 0; b < q; ++b) { cvr[b] = 0.0; cvi[b] = 0.0; }
-                    double w_iu = wu[iu];
-                    for (int iv = 0; iv < nv; ++iv) {
-                        const double *lv = lv_all + iv * q;
-                        const double *dv = dv_all + iv * q;
-                        double yx = 0.0, yy = 0.0, yz = 0.0;
-                        double d1x = 0.0, d1y = 0.0, d1z = 0.0;
-                        double d2x = 0.0, d2y = 0.0, d2z = 0.0;
-                        for (int b = 0; b < q; ++b) {
-                            double lb = lv[b], db = dv[b];
-                            yx += lb * gx_l[b];
-                            yy += lb * gy_l[b];
-                            yz += lb * gz_l[b];
-                            d1x += lb * gx_d[b];
-                            d1y += lb * gy_d[b];
-                            d1z += lb * gz_d[b];
-                            d2x += db * gx_l[b];
-                            d2y += db * gy_l[b];
-                            d2z += db * gz_l[b];
-                        }
-                        double cx = d1y * d2z - d1z * d2y;
-                        double cy = d1z * d2x - d1x * d2z;
-                        double cz = d1x * d2y - d1y * d2x;
-                        double jac = sqrt(cx * cx + cy * cy + cz * cz);
-                        double inv_j = (jac > 1e-30) ? (1.0 / jac) : 0.0;
-                        double kr_v, ki_v;
-                        eval_kernel_c128(
-                            xa - yx, ya - yy, za - yz,
-                            cx * inv_j, cy * inv_j, cz * inv_j,
-                            param, beta_r, beta_i, gamma_r, gamma_i,
-                            &kr_v, &ki_v
-                        );
-                        double wt = w_iu * wv[iv] * jac;
-                        double kwr = kr_v * wt, kwi = ki_v * wt;
-                        for (int b = 0; b < q; ++b) {
-                            cvr[b] += kwr * lv[b];
-                            cvi[b] += kwi * lv[b];
-                        }
-                    }
-                    for (int m = 0; m < q; ++m) {
-                        double lm = lu[m];
-                        for (int b = 0; b < q; ++b) {
-                            rowr[m * q + b] += lm * cvr[b];
-                            rowi[m * q + b] += lm * cvi[b];
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* ---- Build Analytic P2L Transfer Matrices T_ij for Hybrid ball_p2l_l2p ---- */
-
-void bbq_build_p2l_transfers_f64(
-    int n_pairs,
-    int n_b,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const int32_t *restrict pair_tgt,
-    const int32_t *restrict pair_src,
-    const int32_t *restrict pair_order,
-    const int64_t *restrict pair_t_off,
-    const double *restrict ball_centers,
-    const double *restrict ball_radii,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw,
-    double *restrict t_data,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int p = 0; p < n_pairs; ++p) {
-        int i = pair_tgt[p];
-        int j = pair_src[p];
-        int ord = pair_order[p];
-        int n_modes = (ord + 1) * (ord + 1);
-        double cx = ball_centers[3 * i + 0];
-        double cy = ball_centers[3 * i + 1];
-        double cz = ball_centers[3 * i + 2];
-        double rad = ball_radii[i];
-        double out_sc[MAX_ORDER + 2];
-        if (kernel_code == 1) {
-            spherical_in_all(ord, param * rad, out_sc);
-            double pref = 2.0 * param / M_PI;
-            for (int ell = 0; ell <= ord; ++ell) out_sc[ell] *= pref;
-        } else {
-            for (int ell = 0; ell <= ord; ++ell) out_sc[ell] = 1.0;
-        }
-        double *restrict T = t_data + pair_t_off[p];
-        memset(T, 0, (size_t)n_modes * (size_t)n_b * sizeof(double));
-        int j_base = j * n_b;
-        double col[MAX_MODES];
-        for (int c = 0; c < n_b; ++c) {
-            int s = j_base + c;
-            memset(col, 0, (size_t)n_modes * sizeof(double));
-            accum_outgoing_real_pt(
-                sx[s] - cx, sy[s] - cy, sz[s] - cz,
-                snx[s], sny[s], snz[s],
-                rad, ord, kernel_code, param, out_sc,
-                gamma_sl * sw[s], beta_dl * sw[s], col
-            );
-            for (int m = 0; m < n_modes; ++m) {
-                T[(size_t)m * (size_t)n_b + (size_t)c] = col[m];
-            }
-        }
-    }
-}
-
-void bbq_build_p2l_transfers_c128(
-    int n_pairs,
-    int n_b,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const int32_t *restrict pair_tgt,
-    const int32_t *restrict pair_src,
-    const int32_t *restrict pair_order,
-    const int64_t *restrict pair_t_off,
-    const double *restrict ball_centers,
-    const double *restrict ball_radii,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw,
-    double *restrict t_re,
-    double *restrict t_im,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
-#endif
-    for (int p = 0; p < n_pairs; ++p) {
-        int i = pair_tgt[p];
-        int j = pair_src[p];
-        int ord = pair_order[p];
-        int n_modes = (ord + 1) * (ord + 1);
-        double cx = ball_centers[3 * i + 0];
-        double cy = ball_centers[3 * i + 1];
-        double cz = ball_centers[3 * i + 2];
-        double rad = ball_radii[i];
-        double out_sc[MAX_ORDER + 2];
-        double df = 1.0, pz = 1.0, zr = param * rad;
-        for (int ell = 0; ell <= ord; ++ell) {
-            if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-            out_sc[ell] = param * (pz / df);
-        }
-        double *restrict Tr = t_re + pair_t_off[p];
-        double *restrict Ti = t_im + pair_t_off[p];
-        memset(Tr, 0, (size_t)n_modes * (size_t)n_b * sizeof(double));
-        memset(Ti, 0, (size_t)n_modes * (size_t)n_b * sizeof(double));
-        int j_base = j * n_b;
-        double col_r[MAX_MODES], col_i[MAX_MODES];
-        for (int c = 0; c < n_b; ++c) {
-            int s = j_base + c;
-            double w = sw[s];
-            memset(col_r, 0, (size_t)n_modes * sizeof(double));
-            memset(col_i, 0, (size_t)n_modes * sizeof(double));
-            accum_outgoing_helm_pt(
-                sx[s] - cx, sy[s] - cy, sz[s] - cz,
-                snx[s], sny[s], snz[s],
-                rad, ord, param, out_sc,
-                gamma_r * w, gamma_i * w, beta_r * w, beta_i * w,
-                col_r, col_i
-            );
-            for (int m = 0; m < n_modes; ++m) {
-                Tr[(size_t)m * (size_t)n_b + (size_t)c] = col_r[m];
-                Ti[(size_t)m * (size_t)n_b + (size_t)c] = col_i[m];
-            }
-        }
-    }
-}
-
-/* ---- Fused Hybrid Near-Field Apply (Dense + UV + Shared-Ball P2L/L2P) ---- */
-
-void bbq_apply_hybrid_near_f64(
-    int n_panels,
-    int n_b,
-    const int32_t *restrict d_ptr,
-    const int32_t *restrict d_src,
-    const double *restrict d_blks,
-    const int32_t *restrict uv_ptr,
-    const int32_t *restrict uv_src,
-    const int32_t *restrict uv_rank,
-    const int64_t *restrict uv_u_off,
-    const int64_t *restrict uv_v_off,
-    const double *restrict uv_u,
-    const double *restrict uv_v,
-    const int32_t *restrict bp_ptr,
-    const int32_t *restrict bp_src,
-    const int32_t *restrict bp_nmodes,
-    const int64_t *restrict bp_t_off,
-    const double *restrict bp_t,
-    const int32_t *restrict ball_max_modes,
-    const int64_t *restrict ball_e_off,
-    const double *restrict ball_e,
-    const double *restrict x,
-    double *restrict y,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        double yi[512];
-        double *acc
-            = (n_b <= 512) ? yi : (double *)calloc((size_t)n_b, sizeof(double));
-        if (!acc) continue;
-        if (n_b <= 512) memset(acc, 0, (size_t)n_b * sizeof(double));
-
-        /* 1. Dense blocks (self + edge + dense fallback) */
-        int ds = d_ptr[i], de = d_ptr[i + 1];
-        for (int k = ds; k < de; ++k) {
-            const double *restrict A
-                = d_blks + (size_t)k * (size_t)n_b * (size_t)n_b;
-            const double *restrict xj = x + (size_t)d_src[k] * (size_t)n_b;
-            int a = 0;
-            for (; a + 3 < n_b; a += 4) {
-                const double *restrict r0 = A + (size_t)(a + 0) * (size_t)n_b;
-                const double *restrict r1 = A + (size_t)(a + 1) * (size_t)n_b;
-                const double *restrict r2 = A + (size_t)(a + 2) * (size_t)n_b;
-                const double *restrict r3 = A + (size_t)(a + 3) * (size_t)n_b;
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                for (int c = 0; c < n_b; ++c) {
-                    double xc = xj[c];
-                    s0 += r0[c] * xc; s1 += r1[c] * xc;
-                    s2 += r2[c] * xc; s3 += r3[c] * xc;
-                }
-                acc[a + 0] += s0; acc[a + 1] += s1;
-                acc[a + 2] += s2; acc[a + 3] += s3;
-            }
-            for (; a < n_b; ++a) {
-                const double *restrict r0 = A + (size_t)a * (size_t)n_b;
-                double s0 = 0.0;
-                for (int c = 0; c < n_b; ++c) s0 += r0[c] * xj[c];
-                acc[a] += s0;
-            }
-        }
-
-        /* 2. Adaptive-SVD low-rank (U_k, V_k) blocks */
-        int us = uv_ptr[i], ue = uv_ptr[i + 1];
-        double tmp_lr[512];
-        for (int k = us; k < ue; ++k) {
-            int r = uv_rank[k];
-            const double *restrict xj = x + (size_t)uv_src[k] * (size_t)n_b;
-            const double *restrict V = uv_v + uv_v_off[k];
-            const double *restrict U = uv_u + uv_u_off[k];
-            for (int m = 0; m < r; ++m) {
-                const double *restrict vr = V + (size_t)m * (size_t)n_b;
-                double s0 = 0.0;
-                for (int c = 0; c < n_b; ++c) s0 += vr[c] * xj[c];
-                tmp_lr[m] = s0;
-            }
-            for (int a = 0; a < n_b; ++a) {
-                const double *restrict ur = U + (size_t)a * (size_t)r;
-                double s0 = 0.0;
-                for (int m = 0; m < r; ++m) s0 += ur[m] * tmp_lr[m];
-                acc[a] += s0;
-            }
-        }
-
-        /* 3. Shared-ball analytic P2L->L2P blocks: accumulate L_i once, single
-           L2P! */
-        int bs = bp_ptr[i], be = bp_ptr[i + 1];
-        if (bs < be) {
-            int mm = ball_max_modes[i];
-            double loc_buf[MAX_MODES];
-            memset(loc_buf, 0, (size_t)mm * sizeof(double));
-            for (int k = bs; k < be; ++k) {
-                int nm = bp_nmodes[k];
-                const double *restrict xj = x + (size_t)bp_src[k] * (size_t)n_b;
-                const double *restrict T = bp_t + bp_t_off[k];
-                for (int m = 0; m < nm; ++m) {
-                    const double *restrict tr = T + (size_t)m * (size_t)n_b;
-                    double s0 = 0.0;
-                    for (int c = 0; c < n_b; ++c) s0 += tr[c] * xj[c];
-                    loc_buf[m] += s0;
-                }
-            }
-            const double *restrict E = ball_e + ball_e_off[i];
-            for (int a = 0; a < n_b; ++a) {
-                const double *restrict er = E + (size_t)a * (size_t)mm;
-                double s0 = 0.0;
-                for (int m = 0; m < mm; ++m) s0 += er[m] * loc_buf[m];
-                acc[a] += s0;
-            }
-        }
-
-        memcpy(y + (size_t)i * (size_t)n_b, acc, (size_t)n_b * sizeof(double));
-        if (n_b > 512) free(acc);
-    }
-}
-
-void bbq_apply_hybrid_near_c128(
-    int n_panels,
-    int n_b,
-    const int32_t *restrict d_ptr,
-    const int32_t *restrict d_src,
-    const double *restrict d_re,
-    const double *restrict d_im,
-    const int32_t *restrict uv_ptr,
-    const int32_t *restrict uv_src,
-    const int32_t *restrict uv_rank,
-    const int64_t *restrict uv_u_off,
-    const int64_t *restrict uv_v_off,
-    const double *restrict uv_ur,
-    const double *restrict uv_ui,
-    const double *restrict uv_vr,
-    const double *restrict uv_vi,
-    const int32_t *restrict bp_ptr,
-    const int32_t *restrict bp_src,
-    const int32_t *restrict bp_nmodes,
-    const int64_t *restrict bp_t_off,
-    const double *restrict bp_tr,
-    const double *restrict bp_ti,
-    const int32_t *restrict ball_max_modes,
-    const int64_t *restrict ball_e_off,
-    const double *restrict ball_e,
-    const double *restrict xr,
-    const double *restrict xi,
-    double *restrict yr,
-    double *restrict yi,
-    int n_threads
-) {
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 2) num_threads(nt)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        double buf_r[512], buf_i[512];
-        double *ar
-            = (n_b <= 512) ? buf_r : (double *)calloc((size_t)n_b, sizeof(double));
-        double *ai
-            = (n_b <= 512) ? buf_i : (double *)calloc((size_t)n_b, sizeof(double));
-        if (!ar || !ai) {
-            if (n_b > 512) { free(ar); free(ai); }
-            continue;
-        }
-        if (n_b <= 512) {
-            memset(ar, 0, (size_t)n_b * sizeof(double));
-            memset(ai, 0, (size_t)n_b * sizeof(double));
-        }
-
-        int ds = d_ptr[i], de = d_ptr[i + 1];
-        for (int k = ds; k < de; ++k) {
-            const double *restrict Ar = d_re + (size_t)k * (size_t)n_b * (size_t)n_b;
-            const double *restrict Ai = d_im + (size_t)k * (size_t)n_b * (size_t)n_b;
-            const double *restrict xjr = xr + (size_t)d_src[k] * (size_t)n_b;
-            const double *restrict xji = xi + (size_t)d_src[k] * (size_t)n_b;
-            for (int a = 0; a < n_b; ++a) {
-                const double *restrict rr = Ar + (size_t)a * (size_t)n_b;
-                const double *restrict ri = Ai + (size_t)a * (size_t)n_b;
-                double sr = 0.0, si = 0.0;
-                for (int c = 0; c < n_b; ++c) {
-                    double vr = xjr[c], vi = xji[c];
-                    sr += rr[c] * vr - ri[c] * vi;
-                    si += rr[c] * vi + ri[c] * vr;
-                }
-                ar[a] += sr;
-                ai[a] += si;
-            }
-        }
-
-        int us = uv_ptr[i], ue = uv_ptr[i + 1];
-        double tr_lr[512], ti_lr[512];
-        for (int k = us; k < ue; ++k) {
-            int r = uv_rank[k];
-            const double *restrict xjr = xr + (size_t)uv_src[k] * (size_t)n_b;
-            const double *restrict xji = xi + (size_t)uv_src[k] * (size_t)n_b;
-            const double *restrict Vr = uv_vr + uv_v_off[k];
-            const double *restrict Vi = uv_vi + uv_v_off[k];
-            const double *restrict Ur = uv_ur + uv_u_off[k];
-            const double *restrict Ui = uv_ui + uv_u_off[k];
-            for (int m = 0; m < r; ++m) {
-                const double *restrict vrr = Vr + (size_t)m * (size_t)n_b;
-                const double *restrict vri = Vi + (size_t)m * (size_t)n_b;
-                double sr = 0.0, si = 0.0;
-                for (int c = 0; c < n_b; ++c) {
-                    double vr = xjr[c], vi = xji[c];
-                    sr += vrr[c] * vr - vri[c] * vi;
-                    si += vrr[c] * vi + vri[c] * vr;
-                }
-                tr_lr[m] = sr;
-                ti_lr[m] = si;
-            }
-            for (int a = 0; a < n_b; ++a) {
-                const double *restrict urr = Ur + (size_t)a * (size_t)r;
-                const double *restrict uri = Ui + (size_t)a * (size_t)r;
-                double sr = 0.0, si = 0.0;
-                for (int m = 0; m < r; ++m) {
-                    double vr = tr_lr[m], vi = ti_lr[m];
-                    sr += urr[m] * vr - uri[m] * vi;
-                    si += urr[m] * vi + uri[m] * vr;
-                }
-                ar[a] += sr;
-                ai[a] += si;
-            }
-        }
-
-        int bs = bp_ptr[i], be = bp_ptr[i + 1];
-        if (bs < be) {
-            int mm = ball_max_modes[i];
-            double lr_buf[MAX_MODES], li_buf[MAX_MODES];
-            memset(lr_buf, 0, (size_t)mm * sizeof(double));
-            memset(li_buf, 0, (size_t)mm * sizeof(double));
-            for (int k = bs; k < be; ++k) {
-                int nm = bp_nmodes[k];
-                const double *restrict xjr = xr + (size_t)bp_src[k] * (size_t)n_b;
-                const double *restrict xji = xi + (size_t)bp_src[k] * (size_t)n_b;
-                const double *restrict Tr = bp_tr + bp_t_off[k];
-                const double *restrict Ti = bp_ti + bp_t_off[k];
-                for (int m = 0; m < nm; ++m) {
-                    const double *restrict trr = Tr + (size_t)m * (size_t)n_b;
-                    const double *restrict tri = Ti + (size_t)m * (size_t)n_b;
-                    double sr = 0.0, si = 0.0;
-                    for (int c = 0; c < n_b; ++c) {
-                        double vr = xjr[c], vi = xji[c];
-                        sr += trr[c] * vr - tri[c] * vi;
-                        si += trr[c] * vi + tri[c] * vr;
-                    }
-                    lr_buf[m] += sr;
-                    li_buf[m] += si;
-                }
-            }
-            /* Note: ball_e is purely real even for Helmholtz! */
-            const double *restrict E = ball_e + ball_e_off[i];
-            for (int a = 0; a < n_b; ++a) {
-                const double *restrict er = E + (size_t)a * (size_t)mm;
-                double sr = 0.0, si = 0.0;
-                for (int m = 0; m < mm; ++m) {
-                    double ev = er[m];
-                    sr += ev * lr_buf[m];
-                    si += ev * li_buf[m];
-                }
-                ar[a] += sr;
-                ai[a] += si;
-            }
-        }
-
-        memcpy(yr + (size_t)i * (size_t)n_b, ar, (size_t)n_b * sizeof(double));
-        memcpy(yi + (size_t)i * (size_t)n_b, ai, (size_t)n_b * sizeof(double));
-        if (n_b > 512) { free(ar); free(ai); }
-    }
-}
-
-/* ---- Compiled C99+OpenMP One-Sided QBX Baseline (Apples-to-Apples!) ---- */
-
-void qbx_near_p2l_eval_f64(
-    int n_targets,
-    int m_up,
-    int order_qbx,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const double *restrict tx,
-    const double *restrict ty,
-    const double *restrict tz,
-    const double *restrict qbx_cx,
-    const double *restrict qbx_cy,
-    const double *restrict qbx_cz,
-    const double *restrict qbx_rad,
-    const int32_t *restrict near_ptr,
-    const int32_t *restrict near_panels,
-    const double *restrict ux,
-    const double *restrict uy,
-    const double *restrict uz,
-    const double *restrict unx,
-    const double *restrict uny,
-    const double *restrict unz,
-    const double *restrict usw,
-    double *restrict out,
-    int n_threads
-) {
-    const int n_modes = (order_qbx + 1) * (order_qbx + 1);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 16) num_threads(nt)
-#endif
-    for (int t = 0; t < n_targets; ++t) {
-        int ps = near_ptr[t];
-        int pe = near_ptr[t + 1];
-        if (ps >= pe) continue;
-        double cx = qbx_cx[t], cy = qbx_cy[t], cz = qbx_cz[t];
-        double rad = qbx_rad[t];
-        double loc[MAX_MODES];
-        memset(loc, 0, (size_t)n_modes * sizeof(double));
-
-        double out_sc[MAX_ORDER + 2], reg_sc[MAX_ORDER + 2];
-        if (kernel_code == 1) {
-            spherical_in_all(order_qbx, param * rad, reg_sc);
-            double pref = 2.0 * param / M_PI;
-            for (int ell = 0; ell <= order_qbx; ++ell) {
-                if (reg_sc[ell] < 1e-300) reg_sc[ell] = 1e-300;
-                out_sc[ell] = pref * reg_sc[ell];
-            }
-        } else {
-            for (int ell = 0; ell <= order_qbx; ++ell) {
-                reg_sc[ell] = 1.0;
-                out_sc[ell] = 1.0;
-            }
-        }
-
-        for (int k = ps; k < pe; ++k) {
-            int j_base = near_panels[k] * m_up;
-            for (int c = 0; c < m_up; ++c) {
-                int s = j_base + c;
-                double w = usw[s];
-                accum_outgoing_real_pt(
-                    ux[s] - cx, uy[s] - cy, uz[s] - cz,
-                    unx[s], uny[s], unz[s],
-                    rad, order_qbx, kernel_code, param, out_sc,
-                    gamma_sl * w, beta_dl * w, loc
-                );
-            }
-        }
-        double fval[MAX_MODES];
-        eval_reg_basis_pt(
-            tx[t] - cx, ty[t] - cy, tz[t] - cz,
-            rad, order_qbx, kernel_code, param, reg_sc,
-            fval, NULL, NULL, NULL, 0
-        );
-        double acc = 0.0;
-        for (int m = 0; m < n_modes; ++m) acc += fval[m] * loc[m];
-        out[t] += acc;
-    }
-}
-
-void qbx_near_p2l_eval_c128(
-    int n_targets,
-    int m_up,
-    int order_qbx,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const double *restrict tx,
-    const double *restrict ty,
-    const double *restrict tz,
-    const double *restrict qbx_cx,
-    const double *restrict qbx_cy,
-    const double *restrict qbx_cz,
-    const double *restrict qbx_rad,
-    const int32_t *restrict near_ptr,
-    const int32_t *restrict near_panels,
-    const double *restrict ux,
-    const double *restrict uy,
-    const double *restrict uz,
-    const double *restrict unx,
-    const double *restrict uny,
-    const double *restrict unz,
-    const double *restrict usw_r,
-    const double *restrict usw_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int n_threads
-) {
-    const int n_modes = (order_qbx + 1) * (order_qbx + 1);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 16) num_threads(nt)
-#endif
-    for (int t = 0; t < n_targets; ++t) {
-        int ps = near_ptr[t];
-        int pe = near_ptr[t + 1];
-        if (ps >= pe) continue;
-        double cx = qbx_cx[t], cy = qbx_cy[t], cz = qbx_cz[t];
-        double rad = qbx_rad[t];
-        double lr[MAX_MODES], li[MAX_MODES];
-        memset(lr, 0, (size_t)n_modes * sizeof(double));
-        memset(li, 0, (size_t)n_modes * sizeof(double));
-
-        double out_sc[MAX_ORDER + 2], reg_sc[MAX_ORDER + 2];
-        double df = 1.0, pz = 1.0, zr = param * rad;
-        for (int ell = 0; ell <= order_qbx; ++ell) {
-            if (ell > 0) { df *= (double)(2 * ell + 1); pz *= zr; }
-            double sc = (pz / df > 1e-300) ? (pz / df) : 1e-300;
-            reg_sc[ell] = sc;
-            out_sc[ell] = param * sc;
-        }
-
-        for (int k = ps; k < pe; ++k) {
-            int j_base = near_panels[k] * m_up;
-            for (int c = 0; c < m_up; ++c) {
-                int s = j_base + c;
-                double wr = usw_r[s], wi = usw_i[s];
-                double wsl_r = gamma_r * wr - gamma_i * wi;
-                double wsl_i = gamma_r * wi + gamma_i * wr;
-                double wdl_r = beta_r * wr - beta_i * wi;
-                double wdl_i = beta_r * wi + beta_i * wr;
-                accum_outgoing_helm_pt(
-                    ux[s] - cx, uy[s] - cy, uz[s] - cz,
-                    unx[s], uny[s], unz[s],
-                    rad, order_qbx, param, out_sc,
-                    wsl_r, wsl_i, wdl_r, wdl_i, lr, li
-                );
-            }
-        }
-        double fval[MAX_MODES];
-        eval_reg_basis_pt(
-            tx[t] - cx, ty[t] - cy, tz[t] - cz,
-            rad, order_qbx, 2, param, reg_sc,
-            fval, NULL, NULL, NULL, 0
-        );
-        double sr = 0.0, si = 0.0;
-        for (int m = 0; m < n_modes; ++m) {
-            double fv = fval[m];
-            sr += fv * lr[m];
-            si += fv * li[m];
-        }
-        out_r[t] += sr;
-        out_i[t] += si;
-    }
-}
-
-/* ---- Compiled C99+OpenMP O(p) Target-Specific Addition-Theorem Kernels ---- */
-
-void bbq_target_specific_addthm_f64(
-    int n_targets,
-    int m_src,
-    int order,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const double *restrict tx,
-    const double *restrict ty,
-    const double *restrict tz,
-    const double *restrict cx_arr,
-    const double *restrict cy_arr,
-    const double *restrict cz_arr,
-    const int32_t *restrict pan_ptr,
-    const int32_t *restrict pan_idx,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw,
-    double *restrict out,
-    int64_t *restrict kernel_eval_count,
-    int n_threads
-) {
-    const double inv_4pi = 0.07957747154594766788;
-    const int has_dl = (fabs(beta_dl) > 0.0);
-    const int has_sl = (fabs(gamma_sl) > 0.0);
-    double inv_l[MAX_ORDER + 2];
-    inv_l[0] = 0.0;
-    for (int ell = 1; ell <= order; ++ell) {
-        inv_l[ell] = 1.0 / (double)ell;
-    }
-    int64_t total_evals = 0;
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 16) \
-        reduction(+:total_evals) num_threads(nt)
-#endif
-    for (int t = 0; t < n_targets; ++t) {
-        int ps = pan_ptr[t];
-        int pe = pan_ptr[t + 1];
-        if (ps >= pe) continue;
-
-        double cx = cx_arr[t], cy = cy_arr[t], cz = cz_arr[t];
-        double ax = tx[t] - cx, ay = ty[t] - cy, az = tz[t] - cz;
-        double rx = sqrt(ax * ax + ay * ay + az * az);
-        double ahx = 0.0, ahy = 0.0, ahz = 0.0;
-        if (rx > 1e-15) {
-            double inv_rx = 1.0 / rx;
-            ahx = ax * inv_rx;
-            ahy = ay * inv_rx;
-            ahz = az * inv_rx;
-        }
-
-        double reg[MAX_ORDER + 2];
-        if (kernel_code == 1) {
-            double il_rx[MAX_ORDER + 2];
-            spherical_in_all(order, param * rx, il_rx);
-            double pref = param / (2.0 * M_PI * M_PI);
-            for (int ell = 0; ell <= order; ++ell) {
-                reg[ell] = pref * (double)(2 * ell + 1) * il_rx[ell];
-            }
-        }
-
-        double acc = 0.0;
-        for (int k = ps; k < pe; ++k) {
-            int j_base = pan_idx[k] * m_src;
-            total_evals += (int64_t)m_src;
-            for (int c = 0; c < m_src; ++c) {
-                int s = j_base + c;
-                double bx = sx[s] - cx;
-                double by = sy[s] - cy;
-                double bz = sz[s] - cz;
-                double ry = sqrt(bx * bx + by * by + bz * bz);
-                double inv_ry = 1.0 / ry;
-                double bhx = bx * inv_ry;
-                double bhy = by * inv_ry;
-                double bhz = bz * inv_ry;
-                double mu = ahx * bhx + ahy * bhy + ahz * bhz;
-                if (mu > 1.0) mu = 1.0;
-                else if (mu < -1.0) mu = -1.0;
-
-                double nu_b = 0.0, nu_perp = 0.0;
-                if (has_dl) {
-                    double nx = snx[s], ny = sny[s], nz = snz[s];
-                    nu_b = bhx * nx + bhy * ny + bhz * nz;
-                    nu_perp = (ahx * nx + ahy * ny + ahz * nz) - mu * nu_b;
-                }
-
-                double val = 0.0;
-                if (kernel_code == 0) {
-                    double rho = rx * inv_ry;
-                    double rhol = 1.0;
-                    double pl_m2 = 0.0, pl_m1 = 1.0;
-                    double dpl_m2 = 0.0, dpl_m1 = 0.0;
-                    double s_sl = 0.0, s_dl = 0.0;
-                    for (int ell = 0; ell <= order; ++ell) {
-                        double pl, dpl;
-                        if (ell == 0) {
-                            pl = 1.0;
-                            dpl = 0.0;
-                        } else if (ell == 1) {
-                            pl = mu;
-                            dpl = 1.0;
-                        } else {
-                            double c2 = (double)(2 * ell - 1);
-                            pl = (c2 * mu * pl_m1 - (double)(ell - 1) * pl_m2)
-                                * inv_l[ell];
-                            dpl = c2 * pl_m1 + dpl_m2;
-                        }
-                        if (has_sl) s_sl += rhol * pl;
-                        if (has_dl) {
-                            s_dl += rhol * (
-                                -(double)(ell + 1) * nu_b * pl + nu_perp * dpl
-                            );
-                        }
-                        rhol *= rho;
-                        pl_m2 = pl_m1;
-                        pl_m1 = pl;
-                        dpl_m2 = dpl_m1;
-                        dpl_m1 = dpl;
-                    }
-                    val = (inv_4pi * inv_ry)
-                        * (gamma_sl * s_sl + beta_dl * inv_ry * s_dl);
-                } else {
-                    double kl_ry[MAX_ORDER + 2];
-                    double w = param * ry;
-                    double inv_w = 1.0 / w;
-                    spherical_kn_all(order + 1, w, kl_ry);
-                    double pl_m2 = 0.0, pl_m1 = 1.0;
-                    double dpl_m2 = 0.0, dpl_m1 = 0.0;
-                    double s_sl = 0.0, s_dl = 0.0;
-                    for (int ell = 0; ell <= order; ++ell) {
-                        double pl, dpl;
-                        if (ell == 0) {
-                            pl = 1.0;
-                            dpl = 0.0;
-                        } else if (ell == 1) {
-                            pl = mu;
-                            dpl = 1.0;
-                        } else {
-                            double c2 = (double)(2 * ell - 1);
-                            pl = (c2 * mu * pl_m1 - (double)(ell - 1) * pl_m2)
-                                * inv_l[ell];
-                            dpl = c2 * pl_m1 + dpl_m2;
-                        }
-                        double rg = reg[ell];
-                        double kl = kl_ry[ell];
-                        if (has_sl) s_sl += rg * kl * pl;
-                        if (has_dl) {
-                            double dkl = -kl_ry[ell + 1]
-                                + (double)ell * inv_w * kl;
-                            s_dl += rg * (
-                                param * dkl * nu_b * pl
-                                + inv_ry * kl * nu_perp * dpl
-                            );
-                        }
-                        pl_m2 = pl_m1;
-                        pl_m1 = pl;
-                        dpl_m2 = dpl_m1;
-                        dpl_m1 = dpl;
-                    }
-                    val = gamma_sl * s_sl + beta_dl * s_dl;
-                }
-                acc += val * sw[s];
-            }
-        }
-        out[t] += acc;
-    }
-    if (kernel_eval_count != NULL) {
-        *kernel_eval_count += total_evals;
-    }
-}
-
-void bbq_target_specific_addthm_c128(
-    int n_targets,
-    int m_src,
-    int order,
-    double param,
-    double beta_r,
-    double beta_i,
-    double gamma_r,
-    double gamma_i,
-    const double *restrict tx,
-    const double *restrict ty,
-    const double *restrict tz,
-    const double *restrict cx_arr,
-    const double *restrict cy_arr,
-    const double *restrict cz_arr,
-    const int32_t *restrict pan_ptr,
-    const int32_t *restrict pan_idx,
-    const double *restrict sx,
-    const double *restrict sy,
-    const double *restrict sz,
-    const double *restrict snx,
-    const double *restrict sny,
-    const double *restrict snz,
-    const double *restrict sw_r,
-    const double *restrict sw_i,
-    double *restrict out_r,
-    double *restrict out_i,
-    int64_t *restrict kernel_eval_count,
-    int n_threads
-) {
-    const double inv_4pi = 0.07957747154594766788;
-    const int has_dl = (fabs(beta_r) + fabs(beta_i) > 0.0);
-    const int has_sl = (fabs(gamma_r) + fabs(gamma_i) > 0.0);
-    double inv_l[MAX_ORDER + 2];
-    inv_l[0] = 0.0;
-    for (int ell = 1; ell <= order; ++ell) {
-        inv_l[ell] = 1.0 / (double)ell;
-    }
-    int64_t total_evals = 0;
-
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(dynamic, 16) \
-        reduction(+:total_evals) num_threads(nt)
-#endif
-    for (int t = 0; t < n_targets; ++t) {
-        int ps = pan_ptr[t];
-        int pe = pan_ptr[t + 1];
-        if (ps >= pe) continue;
-
-        double cx = cx_arr[t], cy = cy_arr[t], cz = cz_arr[t];
-        double ax = tx[t] - cx, ay = ty[t] - cy, az = tz[t] - cz;
-        double rx = sqrt(ax * ax + ay * ay + az * az);
-        double ahx = 0.0, ahy = 0.0, ahz = 0.0;
-        if (rx > 1e-15) {
-            double inv_rx = 1.0 / rx;
-            ahx = ax * inv_rx;
-            ahy = ay * inv_rx;
-            ahz = az * inv_rx;
-        }
-
-        double jl_rx[MAX_ORDER + 2];
-        double reg[MAX_ORDER + 2];
-        spherical_jn_all(order, param * rx, jl_rx);
-        double pref = param * inv_4pi;
-        for (int ell = 0; ell <= order; ++ell) {
-            reg[ell] = pref * (double)(2 * ell + 1) * jl_rx[ell];
-        }
-
-        double acc_r = 0.0, acc_i = 0.0;
-        for (int k = ps; k < pe; ++k) {
-            int j_base = pan_idx[k] * m_src;
-            total_evals += (int64_t)m_src;
-            for (int c = 0; c < m_src; ++c) {
-                int s = j_base + c;
-                double bx = sx[s] - cx;
-                double by = sy[s] - cy;
-                double bz = sz[s] - cz;
-                double ry = sqrt(bx * bx + by * by + bz * bz);
-                double inv_ry = 1.0 / ry;
-                double bhx = bx * inv_ry;
-                double bhy = by * inv_ry;
-                double bhz = bz * inv_ry;
-                double mu = ahx * bhx + ahy * bhy + ahz * bhz;
-                if (mu > 1.0) mu = 1.0;
-                else if (mu < -1.0) mu = -1.0;
-
-                double nu_b = 0.0, nu_perp = 0.0;
-                if (has_dl) {
-                    double nx = snx[s], ny = sny[s], nz = snz[s];
-                    nu_b = bhx * nx + bhy * ny + bhz * nz;
-                    nu_perp = (ahx * nx + ahy * ny + ahz * nz) - mu * nu_b;
-                }
-
-                double w = param * ry;
-                double inv_w = 1.0 / w;
-                double jl_ry[MAX_ORDER + 2];
-                double yl_ry[MAX_ORDER + 2];
-                spherical_jn_all(order + 1, w, jl_ry);
-                spherical_yn_all(order + 1, w, yl_ry);
-
-                double pl_m2 = 0.0, pl_m1 = 1.0;
-                double dpl_m2 = 0.0, dpl_m1 = 0.0;
-                double sl_r = 0.0, sl_i = 0.0;
-                double dl_r = 0.0, dl_i = 0.0;
-                for (int ell = 0; ell <= order; ++ell) {
-                    double pl, dpl;
-                    if (ell == 0) {
-                        pl = 1.0;
-                        dpl = 0.0;
-                    } else if (ell == 1) {
-                        pl = mu;
-                        dpl = 1.0;
-                    } else {
-                        double c2 = (double)(2 * ell - 1);
-                        pl = (c2 * mu * pl_m1 - (double)(ell - 1) * pl_m2)
-                            * inv_l[ell];
-                        dpl = c2 * pl_m1 + dpl_m2;
-                    }
-                    double rg = reg[ell];
-                    double jl = jl_ry[ell];
-                    double yl = yl_ry[ell];
-                    /* i * h_l^(1) = i * (j_l + i * y_l) = -y_l + i * j_l */
-                    if (has_sl) {
-                        sl_r += rg * (-yl) * pl;
-                        sl_i += rg * jl * pl;
-                    }
-                    if (has_dl) {
-                        double djl = -jl_ry[ell + 1] + (double)ell * inv_w * jl;
-                        double dyl = -yl_ry[ell + 1] + (double)ell * inv_w * yl;
-                        double cb = param * nu_b * pl;
-                        double cp = inv_ry * nu_perp * dpl;
-                        dl_r += rg * ((-dyl) * cb + (-yl) * cp);
-                        dl_i += rg * (djl * cb + jl * cp);
-                    }
-                    pl_m2 = pl_m1;
-                    pl_m1 = pl;
-                    dpl_m2 = dpl_m1;
-                    dpl_m1 = dpl;
-                }
-
-                double wr = sw_r[s], wi = sw_i[s];
-                double kr = 0.0, ki = 0.0;
-                if (has_sl) {
-                    kr += gamma_r * sl_r - gamma_i * sl_i;
-                    ki += gamma_r * sl_i + gamma_i * sl_r;
-                }
-                if (has_dl) {
-                    kr += beta_r * dl_r - beta_i * dl_i;
-                    ki += beta_r * dl_i + beta_i * dl_r;
-                }
-                acc_r += kr * wr - ki * wi;
-                acc_i += kr * wi + ki * wr;
-            }
-        }
-        out_r[t] += acc_r;
-        out_i[t] += acc_i;
-    }
-    if (kernel_eval_count != NULL) {
-        *kernel_eval_count += total_evals;
-    }
-}
-
-/* ---- Compiled C99+OpenMP Block-Parallel Column-Pivoted RRQR Compressor ---- */
-
-void bbq_rrqr_compress_blocks_f64(
-    int n_blocks,
-    int n_b,
-    int max_k,
-    double tol,
-    const int32_t *restrict do_compress,
-    const double *restrict ref_norms,
-    const double *restrict blocks,
-    int32_t *restrict out_ranks,
-    double *restrict out_u,
-    double *restrict out_v,
-    int n_threads
-) {
-    const int64_t blk_sz = (int64_t)n_b * (int64_t)n_b;
-    const int64_t uv_stride = (int64_t)n_b * (int64_t)max_k;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt)
-#endif
-    {
-        double *R = (double *)malloc((size_t)blk_sz * sizeof(double));
-        double *Q = (double *)malloc((size_t)uv_stride * sizeof(double));
-        double *V = (double *)malloc((size_t)uv_stride * sizeof(double));
-        double *col_n2 = (double *)malloc((size_t)n_b * sizeof(double));
-        double *qvec = (double *)malloc((size_t)n_b * sizeof(double));
-        double *vrow = (double *)malloc((size_t)n_b * sizeof(double));
-        int ok = (R && Q && V && col_n2 && qvec && vrow);
-
-#ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 4)
-#endif
-        for (int p = 0; p < n_blocks; ++p) {
-            if (!ok || !do_compress[p] || max_k <= 0) {
-                out_ranks[p] = -1;
-                continue;
-            }
-            const double thresh = tol * ref_norms[p];
-            const double thresh2 = thresh * thresh;
-            const double *src = blocks + (int64_t)p * blk_sz;
-            memcpy(R, src, (size_t)blk_sz * sizeof(double));
-
-            for (int j = 0; j < n_b; ++j) col_n2[j] = 0.0;
-            double frob2 = 0.0;
-            for (int r = 0; r < n_b; ++r) {
-                const double *row = R + (int64_t)r * n_b;
-                for (int j = 0; j < n_b; ++j) {
-                    double v = row[j];
-                    col_n2[j] += v * v;
-                }
-            }
-            for (int j = 0; j < n_b; ++j) frob2 += col_n2[j];
-            if (frob2 <= thresh2) {
-                out_ranks[p] = 0;
-                continue;
-            }
-
-            int k_found = -1;
-            for (int k = 0; k < max_k; ++k) {
-                int piv = 0;
-                double max_c = col_n2[0];
-                for (int j = 1; j < n_b; ++j) {
-                    if (col_n2[j] > max_c) {
-                        max_c = col_n2[j];
-                        piv = j;
-                    }
-                }
-                if (max_c <= 1e-300) {
-                    k_found = k;
-                    break;
-                }
-                double inv_n = 1.0 / sqrt(max_c);
-                for (int r = 0; r < n_b; ++r) {
-                    qvec[r] = R[(int64_t)r * n_b + piv] * inv_n;
-                }
-                /* Re-orthogonalize against previous Q columns */
-                for (int s = 0; s < k; ++s) {
-                    const double *qs = Q + (int64_t)s * n_b;
-                    double dot = 0.0;
-                    for (int r = 0; r < n_b; ++r) dot += qs[r] * qvec[r];
-                    for (int r = 0; r < n_b; ++r) qvec[r] -= dot * qs[r];
-                }
-                double qn2 = 0.0;
-                for (int r = 0; r < n_b; ++r) qn2 += qvec[r] * qvec[r];
-                if (qn2 <= 1e-300) {
-                    k_found = k;
-                    break;
-                }
-                double inv_qn = 1.0 / sqrt(qn2);
-                double *qk = Q + (int64_t)k * n_b;
-                for (int r = 0; r < n_b; ++r) {
-                    double val = qvec[r] * inv_qn;
-                    qvec[r] = val;
-                    qk[r] = val;
-                }
-
-                /* vrow = qvec^T @ R */
-                for (int j = 0; j < n_b; ++j) vrow[j] = 0.0;
-                for (int r = 0; r < n_b; ++r) {
-                    double qr = qvec[r];
-                    const double *row = R + (int64_t)r * n_b;
-                    for (int j = 0; j < n_b; ++j) vrow[j] += qr * row[j];
-                }
-                memcpy(V + (int64_t)k * n_b, vrow, (size_t)n_b * sizeof(double));
-
-                /* Rank-1 update R -= qvec * vrow^T and exact column norms */
-                for (int j = 0; j < n_b; ++j) col_n2[j] = 0.0;
-                for (int r = 0; r < n_b; ++r) {
-                    double qr = qvec[r];
-                    double *row = R + (int64_t)r * n_b;
-                    for (int j = 0; j < n_b; ++j) {
-                        double nv = row[j] - qr * vrow[j];
-                        row[j] = nv;
-                        col_n2[j] += nv * nv;
-                    }
-                }
-                frob2 = 0.0;
-                for (int j = 0; j < n_b; ++j) frob2 += col_n2[j];
-                if (frob2 <= thresh2) {
-                    k_found = k + 1;
-                    break;
-                }
-            }
-
-            if (k_found < 0) {
-                out_ranks[p] = -1;
-            } else {
-                out_ranks[p] = k_found;
-                if (k_found > 0) {
-                    double *dst_u = out_u + (int64_t)p * uv_stride;
-                    double *dst_v = out_v + (int64_t)p * uv_stride;
-                    /* Pack U as row-major (n_b, k_found) */
-                    for (int r = 0; r < n_b; ++r) {
-                        double *ur = dst_u + (int64_t)r * k_found;
-                        for (int s = 0; s < k_found; ++s) {
-                            ur[s] = Q[(int64_t)s * n_b + r];
-                        }
-                    }
-                    memcpy(
-                        dst_v,
-                        V,
-                        (size_t)((int64_t)k_found * n_b) * sizeof(double)
-                    );
-                }
-            }
-        }
-        free(R);
-        free(Q);
-        free(V);
-        free(col_n2);
-        free(qvec);
-        free(vrow);
-    }
-}
-
-void bbq_rrqr_compress_blocks_c128(
-    int n_blocks,
-    int n_b,
-    int max_k,
-    double tol,
-    const int32_t *restrict do_compress,
-    const double *restrict ref_norms,
-    const double *restrict blocks_r,
-    const double *restrict blocks_i,
-    int32_t *restrict out_ranks,
-    double *restrict out_ur,
-    double *restrict out_ui,
-    double *restrict out_vr,
-    double *restrict out_vi,
-    int n_threads
-) {
-    const int64_t blk_sz = (int64_t)n_b * (int64_t)n_b;
-    const int64_t uv_stride = (int64_t)n_b * (int64_t)max_k;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt)
-#endif
-    {
-        double *Rr = (double *)malloc((size_t)blk_sz * sizeof(double));
-        double *Ri = (double *)malloc((size_t)blk_sz * sizeof(double));
-        double *Qr = (double *)malloc((size_t)uv_stride * sizeof(double));
-        double *Qi = (double *)malloc((size_t)uv_stride * sizeof(double));
-        double *Vr = (double *)malloc((size_t)uv_stride * sizeof(double));
-        double *Vi = (double *)malloc((size_t)uv_stride * sizeof(double));
-        double *col_n2 = (double *)malloc((size_t)n_b * sizeof(double));
-        double *qvr = (double *)malloc((size_t)n_b * sizeof(double));
-        double *qvi = (double *)malloc((size_t)n_b * sizeof(double));
-        double *vrr = (double *)malloc((size_t)n_b * sizeof(double));
-        double *vri = (double *)malloc((size_t)n_b * sizeof(double));
-        int ok = (
-            Rr && Ri && Qr && Qi && Vr && Vi && col_n2 && qvr && qvi && vrr && vri
-        );
-
-#ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 4)
-#endif
-        for (int p = 0; p < n_blocks; ++p) {
-            if (!ok || !do_compress[p] || max_k <= 0) {
-                out_ranks[p] = -1;
-                continue;
-            }
-            const double thresh = tol * ref_norms[p];
-            const double thresh2 = thresh * thresh;
-            size_t bbytes = (size_t)blk_sz * sizeof(double);
-            memcpy(Rr, blocks_r + (int64_t)p * blk_sz, bbytes);
-            memcpy(Ri, blocks_i + (int64_t)p * blk_sz, bbytes);
-
-            for (int j = 0; j < n_b; ++j) col_n2[j] = 0.0;
-            for (int r = 0; r < n_b; ++r) {
-                const double *rr = Rr + (int64_t)r * n_b;
-                const double *ri = Ri + (int64_t)r * n_b;
-                for (int j = 0; j < n_b; ++j) {
-                    col_n2[j] += rr[j] * rr[j] + ri[j] * ri[j];
-                }
-            }
-            double frob2 = 0.0;
-            for (int j = 0; j < n_b; ++j) frob2 += col_n2[j];
-            if (frob2 <= thresh2) {
-                out_ranks[p] = 0;
-                continue;
-            }
-
-            int k_found = -1;
-            for (int k = 0; k < max_k; ++k) {
-                int piv = 0;
-                double max_c = col_n2[0];
-                for (int j = 1; j < n_b; ++j) {
-                    if (col_n2[j] > max_c) {
-                        max_c = col_n2[j];
-                        piv = j;
-                    }
-                }
-                if (max_c <= 1e-300) {
-                    k_found = k;
-                    break;
-                }
-                double inv_n = 1.0 / sqrt(max_c);
-                for (int r = 0; r < n_b; ++r) {
-                    int64_t idx = (int64_t)r * n_b + piv;
-                    qvr[r] = Rr[idx] * inv_n;
-                    qvi[r] = Ri[idx] * inv_n;
-                }
-                for (int s = 0; s < k; ++s) {
-                    const double *qsr = Qr + (int64_t)s * n_b;
-                    const double *qsi = Qi + (int64_t)s * n_b;
-                    double dr = 0.0, di = 0.0;
-                    for (int r = 0; r < n_b; ++r) {
-                        dr += qsr[r] * qvr[r] + qsi[r] * qvi[r];
-                        di += qsr[r] * qvi[r] - qsi[r] * qvr[r];
-                    }
-                    for (int r = 0; r < n_b; ++r) {
-                        qvr[r] -= qsr[r] * dr - qsi[r] * di;
-                        qvi[r] -= qsr[r] * di + qsi[r] * dr;
-                    }
-                }
-                double qn2 = 0.0;
-                for (int r = 0; r < n_b; ++r) {
-                    qn2 += qvr[r] * qvr[r] + qvi[r] * qvi[r];
-                }
-                if (qn2 <= 1e-300) {
-                    k_found = k;
-                    break;
-                }
-                double inv_qn = 1.0 / sqrt(qn2);
-                double *qkr = Qr + (int64_t)k * n_b;
-                double *qki = Qi + (int64_t)k * n_b;
-                for (int r = 0; r < n_b; ++r) {
-                    qvr[r] *= inv_qn;
-                    qvi[r] *= inv_qn;
-                    qkr[r] = qvr[r];
-                    qki[r] = qvi[r];
-                }
-
-                for (int j = 0; j < n_b; ++j) { vrr[j] = 0.0; vri[j] = 0.0; }
-                for (int r = 0; r < n_b; ++r) {
-                    double qr = qvr[r], qi = qvi[r];
-                    const double *rr = Rr + (int64_t)r * n_b;
-                    const double *ri = Ri + (int64_t)r * n_b;
-                    for (int j = 0; j < n_b; ++j) {
-                        vrr[j] += qr * rr[j] + qi * ri[j];
-                        vri[j] += qr * ri[j] - qi * rr[j];
-                    }
-                }
-                memcpy(Vr + (int64_t)k * n_b, vrr, (size_t)n_b * sizeof(double));
-                memcpy(Vi + (int64_t)k * n_b, vri, (size_t)n_b * sizeof(double));
-
-                for (int j = 0; j < n_b; ++j) col_n2[j] = 0.0;
-                for (int r = 0; r < n_b; ++r) {
-                    double qr = qvr[r], qi = qvi[r];
-                    double *rr = Rr + (int64_t)r * n_b;
-                    double *ri = Ri + (int64_t)r * n_b;
-                    for (int j = 0; j < n_b; ++j) {
-                        double nr = rr[j] - (qr * vrr[j] - qi * vri[j]);
-                        double ni = ri[j] - (qr * vri[j] + qi * vrr[j]);
-                        rr[j] = nr;
-                        ri[j] = ni;
-                        col_n2[j] += nr * nr + ni * ni;
-                    }
-                }
-                frob2 = 0.0;
-                for (int j = 0; j < n_b; ++j) frob2 += col_n2[j];
-                if (frob2 <= thresh2) {
-                    k_found = k + 1;
-                    break;
-                }
-            }
-
-            if (k_found < 0) {
-                out_ranks[p] = -1;
-            } else {
-                out_ranks[p] = k_found;
-                if (k_found > 0) {
-                    double *dur = out_ur + (int64_t)p * uv_stride;
-                    double *dui = out_ui + (int64_t)p * uv_stride;
-                    double *dvr = out_vr + (int64_t)p * uv_stride;
-                    double *dvi = out_vi + (int64_t)p * uv_stride;
-                    for (int r = 0; r < n_b; ++r) {
-                        double *urr = dur + (int64_t)r * k_found;
-                        double *uri = dui + (int64_t)r * k_found;
-                        for (int s = 0; s < k_found; ++s) {
-                            urr[s] = Qr[(int64_t)s * n_b + r];
-                            uri[s] = Qi[(int64_t)s * n_b + r];
-                        }
-                    }
-                    size_t vb = (size_t)((int64_t)k_found * n_b) * sizeof(double);
-                    memcpy(dvr, Vr, vb);
-                    memcpy(dvi, Vi, vb);
-                }
-            }
-        }
-        free(Rr);
-        free(Ri);
-        free(Qr);
-        free(Qi);
-        free(Vr);
-        free(Vi);
-        free(col_n2);
-        free(qvr);
-        free(qvi);
-        free(vrr);
-        free(vri);
-    }
-}
-"""
-
-def _configure_c_signatures(lib: ctypes.CDLL) -> None:
-    """Bind ctypes signatures for all compiled BBQ (Ball + RKE) C99 kernels."""
-    ci = ctypes.c_int
-    cd = ctypes.c_double
-    pi32 = ctypes.POINTER(ctypes.c_int32)
-    pi64 = ctypes.POINTER(ctypes.c_int64)
-    pf64 = ctypes.POINTER(ctypes.c_double)
-
-    lib.bbq_init_tables.argtypes = []
-    lib.bbq_init_tables.restype = None
-
-    lib.bbq_eval_reg_basis_balls_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_eval_reg_basis_balls_f64.restype = None
-
-    lib.bbq_p2l_surface_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_p2l_surface_f64.restype = None
-
-    lib.bbq_p2l_surface_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_p2l_surface_c128.restype = None
-
-    lib.bbq_l2p_add_f64.argtypes = [ci, ci, ci, pf64, pf64, pf64, ci]
-    lib.bbq_l2p_add_f64.restype = None
-
-    lib.bbq_l2p_add_c128.argtypes = [ci, ci, ci, pf64, pf64, pf64, pf64, pf64, ci]
-    lib.bbq_l2p_add_c128.restype = None
-
-    lib.octree_p2m_sh_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pf64,
-        cd,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_p2m_sh_f64.restype = None
-
-    lib.octree_p2m_sh_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pf64,
-        cd,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_p2m_sh_c128.restype = None
-
-    lib.octree_m2l_target_grouped_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_m2l_target_grouped_f64.restype = ci
-
-    lib.octree_m2l_target_grouped_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        ci,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_m2l_target_grouped_c128.restype = ci
-
-    lib.octree_l2l_to_ball_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_l2l_to_ball_f64.restype = None
-
-    lib.octree_l2l_to_ball_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_l2l_to_ball_c128.restype = None
-
-    lib.octree_leaf_l2p_pts_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_leaf_l2p_pts_f64.restype = None
-
-    lib.octree_leaf_l2p_pts_c128.argtypes = [
-        ci,
-        ci,
-        cd,
-        cd,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_leaf_l2p_pts_c128.restype = None
-
-    lib.bbq_self_apply_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pi64,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_self_apply_f64.restype = None
-
-    lib.bbq_self_apply_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pi64,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_self_apply_c128.restype = None
-
-    lib.bbq_build_self_blocks_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pi64,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_build_self_blocks_f64.restype = None
-
-    lib.bbq_build_self_blocks_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pi64,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_build_self_blocks_c128.restype = None
-
-    lib.bbq_touching_sinh_apply_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        ci,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi64,
-        ci,
-    ]
-    lib.bbq_touching_sinh_apply_f64.restype = None
-
-    lib.bbq_touching_sinh_apply_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi64,
-        ci,
-    ]
-    lib.bbq_touching_sinh_apply_c128.restype = None
-
-    lib.bbq_smooth_rows_apply_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi64,
-        ci,
-    ]
-    lib.bbq_smooth_rows_apply_f64.restype = None
-
-    lib.bbq_smooth_rows_apply_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi64,
-        ci,
-    ]
-    lib.bbq_smooth_rows_apply_c128.restype = None
-
-    lib.bbq_build_pair_blocks_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        ci,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_build_pair_blocks_f64.restype = None
-
-    lib.bbq_build_pair_blocks_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_build_pair_blocks_c128.restype = None
-
-    lib.bbq_build_p2l_transfers_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_build_p2l_transfers_f64.restype = None
-
-    lib.bbq_build_p2l_transfers_c128.argtypes = [
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_build_p2l_transfers_c128.restype = None
-
-    lib.bbq_apply_hybrid_near_f64.argtypes = [
-        ci,
-        ci,
-        pi32,
-        pi32,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pi64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pf64,
-        pi32,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_apply_hybrid_near_f64.restype = None
-
-    lib.bbq_apply_hybrid_near_c128.argtypes = [
-        ci,
-        ci,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pi32,
-        pi64,
-        pf64,
-        pf64,
-        pi32,
-        pi64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_apply_hybrid_near_c128.restype = None
-
-    lib.qbx_near_p2l_eval_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.qbx_near_p2l_eval_f64.restype = None
-
-    lib.qbx_near_p2l_eval_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.qbx_near_p2l_eval_c128.restype = None
-
-    lib.bbq_closest_point_pairs_c.argtypes = [
-        ci,
-        ci,
-        ci,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_closest_point_pairs_c.restype = None
-
-    lib.octree_m2l_build_mats_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_m2l_build_mats_f64.restype = ci
-
-    lib.octree_m2l_apply_mats_f64.argtypes = [
-        ci,
-        ci,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_m2l_apply_mats_f64.restype = None
-
-    lib.octree_m2l_build_mats_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        ci,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_m2l_build_mats_c128.restype = ci
-
-    lib.octree_m2l_apply_mats_c128.argtypes = [
-        ci,
-        ci,
-        pi32,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.octree_m2l_apply_mats_c128.restype = None
-
-    lib.bbq_target_specific_addthm_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi64,
-        ci,
-    ]
-    lib.bbq_target_specific_addthm_f64.restype = None
-
-    lib.bbq_target_specific_addthm_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        cd,
-        cd,
-        cd,
-        cd,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        pi64,
-        ci,
-    ]
-    lib.bbq_target_specific_addthm_c128.restype = None
-
-    lib.bbq_rrqr_compress_blocks_f64.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        pi32,
-        pf64,
-        pf64,
-        pi32,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_rrqr_compress_blocks_f64.restype = None
-
-    lib.bbq_rrqr_compress_blocks_c128.argtypes = [
-        ci,
-        ci,
-        ci,
-        cd,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pi32,
-        pf64,
-        pf64,
-        pf64,
-        pf64,
-        ci,
-    ]
-    lib.bbq_rrqr_compress_blocks_c128.restype = None
+def _i64p(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous ``int64`` array view/copy for AOT calls."""
+    return np.ascontiguousarray(arr, dtype=np.int64)
 
 
 def _can_use_compiled(
@@ -6104,37 +311,286 @@ def _can_use_compiled(
     order: int,
     use_compiled: bool,
 ) -> bool:
-    """Return ``True`` iff native C99 kernels are enabled and within bounds."""
+    """Return ``True`` iff compiled Loopty/AOT kernels are enabled and valid."""
     return bool(
         use_compiled and surface.quad_order <= 20 and 0 <= int(order) <= 32
     )
 
 
-_BBQ_NATIVE_LIB = CachedNativeLibrary(
-    source=_BBQ_FAST_C99_SOURCE,
-    lib_prefix="libbbq_fast",
-    cache_namespace="bbq_fast",
-    bind_signatures=_configure_c_signatures,
-    post_load=lambda lib: lib.bbq_init_tables(),
-    flag_candidates=DEFAULT_OPENMP_UNROLL_FLAGS,
-    timeout_s=60.0,
-)
-
-
-def _get_bbq_fast_lib() -> ctypes.CDLL | None:
-    """Compile (or load from disk cache) the C99+OpenMP BBQ shared library."""
-    return _BBQ_NATIVE_LIB.load()
+def _get_bbq_fast_lib() -> BBQAOTHelpers | None:
+    """Load (or compile once with SHA-256 verification) the BBQ AOT helpers."""
+    return load_bbq_aot_helpers()
 
 
 def bbq_fast_backend_available() -> bool:
-    """Return ``True`` when the compiled C99+OpenMP BBQ backend is ready."""
-    return _BBQ_NATIVE_LIB.is_available()
+    """Return ``True`` when the Loopty Native-C and BBQ AOT helpers are ready."""
+    return bool(native_c_available() and bbq_aot_helpers_available())
 
 
 def bbq_fast_backend_info() -> dict[str, Any]:
-    """Return sanitized metadata describing the active C99+OpenMP backend."""
-    return dict(_BBQ_NATIVE_LIB.info)
+    """Return sanitized metadata describing the active Loopty/AOT backend."""
+    return bbq_aot_helpers_info()
 
+
+def _set_bbq_omp_threads(nt: int) -> None:
+    """Configure OpenMP thread count for compiled Loopty/AOT execution."""
+    if nt > 0:
+        aot = load_bbq_aot_helpers()
+        if (
+            aot is not None
+            and "set_omp_threads_bbq_c" in aot.external_function_names
+        ):
+            aot["set_omp_threads_bbq_c"](int(nt))
+
+
+def _loopty_bbq_l2p_add_f64(
+    n_balls: int,
+    m_b: int,
+    n_modes: int,
+    reg_mats: np.ndarray,
+    loc_coeffs: np.ndarray,
+    out: np.ndarray,
+    nt: int,
+) -> None:
+    """Accumulate real ball local expansions via Loopty Native-C."""
+    if n_balls <= 0 or m_b <= 0 or n_modes <= 0:
+        return
+    par = int(nt) != 1 and n_balls >= 2
+    if par and int(nt) > 1:
+        _set_bbq_omp_threads(int(nt))
+    kern = _bbq_kernel("bbq_l2p_add_real", "<f8", parallel=par)
+    kern(
+        reg_mats=np.ascontiguousarray(reg_mats, dtype=np.float64).reshape(
+            n_balls, m_b, n_modes
+        ),
+        loc_coeffs=np.ascontiguousarray(loc_coeffs, dtype=np.float64).reshape(
+            n_balls, n_modes
+        ),
+        out=out.reshape(n_balls, m_b),
+    )
+
+
+def _loopty_bbq_l2p_add_c128(
+    n_balls: int,
+    m_b: int,
+    n_modes: int,
+    reg_mats: np.ndarray,
+    loc_r: np.ndarray,
+    loc_i: np.ndarray,
+    out_r: np.ndarray,
+    out_i: np.ndarray,
+    nt: int,
+) -> None:
+    """Accumulate complex ball local expansions via Loopty Native-C."""
+    if n_balls <= 0 or m_b <= 0 or n_modes <= 0:
+        return
+    par = int(nt) != 1 and n_balls >= 2
+    if par and int(nt) > 1:
+        _set_bbq_omp_threads(int(nt))
+    kern = _bbq_kernel("bbq_l2p_add_complex", "<f8", parallel=par)
+    kern(
+        reg_mats=np.ascontiguousarray(reg_mats, dtype=np.float64).reshape(
+            n_balls, m_b, n_modes
+        ),
+        loc_re=np.ascontiguousarray(loc_r, dtype=np.float64).reshape(
+            n_balls, n_modes
+        ),
+        loc_im=np.ascontiguousarray(loc_i, dtype=np.float64).reshape(
+            n_balls, n_modes
+        ),
+        out_re=out_r.reshape(n_balls, m_b),
+        out_im=out_i.reshape(n_balls, m_b),
+    )
+
+
+def _loopty_octree_m2l_apply_mats_f64(
+    n_tgt_boxes: int,
+    n_modes: int,
+    tgt_ptr: np.ndarray,
+    pair_src: np.ndarray,
+    pair_grp: np.ndarray,
+    t_mats: np.ndarray,
+    mult_in: np.ndarray,
+    loc_out: np.ndarray,
+    nt: int,
+) -> None:
+    """Apply precomputed real octree M2L matrices via Loopty Native-C."""
+    if n_tgt_boxes <= 0 or pair_src.size == 0 or n_modes <= 0:
+        return
+    par = int(nt) != 1 and n_tgt_boxes >= 2
+    if par and int(nt) > 1:
+        _set_bbq_omp_threads(int(nt))
+    kern = _bbq_kernel("octree_m2l_apply_mats", "<f8", parallel=par)
+    kern(
+        pair_src=_make_bbq_rows(tgt_ptr, pair_src),
+        pair_grp=_make_bbq_rows(tgt_ptr, pair_grp),
+        t_mats=np.ascontiguousarray(t_mats, dtype=np.float64).reshape(
+            -1, n_modes, n_modes
+        ),
+        mult_in=np.ascontiguousarray(mult_in, dtype=np.float64).reshape(
+            -1, n_modes
+        ),
+        loc_out=loc_out.reshape(n_tgt_boxes, n_modes),
+    )
+
+
+def _loopty_octree_m2l_apply_mats_c128(
+    n_tgt_boxes: int,
+    n_modes: int,
+    tgt_ptr: np.ndarray,
+    pair_src: np.ndarray,
+    pair_grp: np.ndarray,
+    t_re: np.ndarray,
+    t_im: np.ndarray,
+    mult_r: np.ndarray,
+    mult_i: np.ndarray,
+    loc_r: np.ndarray,
+    loc_i: np.ndarray,
+    nt: int,
+) -> None:
+    """Apply precomputed complex octree M2L matrices via Loopty Native-C."""
+    if n_tgt_boxes <= 0 or pair_src.size == 0 or n_modes <= 0:
+        return
+    par = int(nt) != 1 and n_tgt_boxes >= 2
+    if par and int(nt) > 1:
+        _set_bbq_omp_threads(int(nt))
+    kern = _bbq_kernel("octree_m2l_apply_mats", "<c16", parallel=par)
+    kern(
+        pair_src=_make_bbq_rows(tgt_ptr, pair_src),
+        pair_grp=_make_bbq_rows(tgt_ptr, pair_grp),
+        t_mats_re=np.ascontiguousarray(t_re, dtype=np.float64).reshape(
+            -1, n_modes, n_modes
+        ),
+        t_mats_im=np.ascontiguousarray(t_im, dtype=np.float64).reshape(
+            -1, n_modes, n_modes
+        ),
+        mult_in_re=np.ascontiguousarray(mult_r, dtype=np.float64).reshape(
+            -1, n_modes
+        ),
+        mult_in_im=np.ascontiguousarray(mult_i, dtype=np.float64).reshape(
+            -1, n_modes
+        ),
+        loc_out_re=loc_r.reshape(n_tgt_boxes, n_modes),
+        loc_out_im=loc_i.reshape(n_tgt_boxes, n_modes),
+    )
+
+
+def _loopty_bbq_smooth_rows_apply_f64(
+    n_panels: int,
+    n_b: int,
+    m_src: int,
+    kernel_code: int,
+    param: float,
+    beta_dl: float,
+    gamma_sl: float,
+    task_ptr: np.ndarray,
+    task_tgt_local: np.ndarray,
+    task_src_panel: np.ndarray,
+    tx: np.ndarray,
+    ty: np.ndarray,
+    tz: np.ndarray,
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sz: np.ndarray,
+    snx: np.ndarray,
+    sny: np.ndarray,
+    snz: np.ndarray,
+    sw: np.ndarray,
+    out: np.ndarray,
+    keval_count_out: np.ndarray,
+    nt: int,
+) -> None:
+    """Apply real smooth quadrature rows via Loopty Native-C."""
+    if n_panels <= 0 or task_tgt_local.size == 0 or m_src <= 0:
+        return
+    par = int(nt) != 1 and n_panels >= 4
+    if par and int(nt) > 1:
+        _set_bbq_omp_threads(int(nt))
+    kern = _bbq_kernel(
+        "bbq_smooth_rows_apply_real",
+        "<f8",
+        parallel=par,
+        is_yukawa=(int(kernel_code) == 1),
+    )
+    kern(
+        task_tgt_local=_make_bbq_rows(task_ptr, task_tgt_local),
+        task_src_panel=_make_bbq_rows(task_ptr, task_src_panel),
+        tx=np.ascontiguousarray(tx, dtype=np.float64).reshape(n_panels, n_b),
+        ty=np.ascontiguousarray(ty, dtype=np.float64).reshape(n_panels, n_b),
+        tz=np.ascontiguousarray(tz, dtype=np.float64).reshape(n_panels, n_b),
+        sx=np.ascontiguousarray(sx, dtype=np.float64).reshape(n_panels, m_src),
+        sy=np.ascontiguousarray(sy, dtype=np.float64).reshape(n_panels, m_src),
+        sz=np.ascontiguousarray(sz, dtype=np.float64).reshape(n_panels, m_src),
+        snx=np.ascontiguousarray(snx, dtype=np.float64).reshape(n_panels, m_src),
+        sny=np.ascontiguousarray(sny, dtype=np.float64).reshape(n_panels, m_src),
+        snz=np.ascontiguousarray(snz, dtype=np.float64).reshape(n_panels, m_src),
+        sw=np.ascontiguousarray(sw, dtype=np.float64).reshape(n_panels, m_src),
+        param=float(param),
+        beta_dl=float(beta_dl),
+        gamma_sl=float(gamma_sl),
+        out=out.reshape(n_panels, n_b),
+    )
+    keval_count_out[0] += int(task_tgt_local.size) * int(m_src)
+
+
+def _loopty_bbq_smooth_rows_apply_c128(
+    n_panels: int,
+    n_b: int,
+    m_src: int,
+    param: float,
+    beta_r: float,
+    beta_i: float,
+    gamma_r: float,
+    gamma_i: float,
+    task_ptr: np.ndarray,
+    task_tgt_local: np.ndarray,
+    task_src_panel: np.ndarray,
+    tx: np.ndarray,
+    ty: np.ndarray,
+    tz: np.ndarray,
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sz: np.ndarray,
+    snx: np.ndarray,
+    sny: np.ndarray,
+    snz: np.ndarray,
+    sw_r: np.ndarray,
+    sw_i: np.ndarray,
+    out_r: np.ndarray,
+    out_i: np.ndarray,
+    keval_count_out: np.ndarray,
+    nt: int,
+) -> None:
+    """Apply complex Helmholtz smooth quadrature rows via Loopty Native-C."""
+    if n_panels <= 0 or task_tgt_local.size == 0 or m_src <= 0:
+        return
+    par = int(nt) != 1 and n_panels >= 4
+    if par and int(nt) > 1:
+        _set_bbq_omp_threads(int(nt))
+    kern = _bbq_kernel("bbq_smooth_rows_apply_helmholtz", "<f8", parallel=par)
+    kern(
+        task_tgt_local=_make_bbq_rows(task_ptr, task_tgt_local),
+        task_src_panel=_make_bbq_rows(task_ptr, task_src_panel),
+        tx=np.ascontiguousarray(tx, dtype=np.float64).reshape(n_panels, n_b),
+        ty=np.ascontiguousarray(ty, dtype=np.float64).reshape(n_panels, n_b),
+        tz=np.ascontiguousarray(tz, dtype=np.float64).reshape(n_panels, n_b),
+        sx=np.ascontiguousarray(sx, dtype=np.float64).reshape(n_panels, m_src),
+        sy=np.ascontiguousarray(sy, dtype=np.float64).reshape(n_panels, m_src),
+        sz=np.ascontiguousarray(sz, dtype=np.float64).reshape(n_panels, m_src),
+        snx=np.ascontiguousarray(snx, dtype=np.float64).reshape(n_panels, m_src),
+        sny=np.ascontiguousarray(sny, dtype=np.float64).reshape(n_panels, m_src),
+        snz=np.ascontiguousarray(snz, dtype=np.float64).reshape(n_panels, m_src),
+        sw_re=np.ascontiguousarray(sw_r, dtype=np.float64).reshape(n_panels, m_src),
+        sw_im=np.ascontiguousarray(sw_i, dtype=np.float64).reshape(n_panels, m_src),
+        param=float(param),
+        beta_re=float(beta_r),
+        beta_im=float(beta_i),
+        gamma_re=float(gamma_r),
+        gamma_im=float(gamma_i),
+        out_re=out_r.reshape(n_panels, n_b),
+        out_im=out_i.reshape(n_panels, n_b),
+    )
+    keval_count_out[0] += int(task_tgt_local.size) * int(m_src)
 
 # ---------------------------------------------------------------------------
 # 3. Reference Quadrature Tables and Compiled 3D Octree FMM Far Field
@@ -6166,6 +622,54 @@ class _SelfPolarSinhTable:
 
 
 @lru_cache(maxsize=32)
+def _cached_bary_diff_1d(
+    nodes_bytes: bytes, q: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached ``(gl_x, bary_w, diff_mat)`` for 1D Lagrange interpolation."""
+    x = np.frombuffer(nodes_bytes, dtype=np.float64).copy()
+    diff = x[:, None] - x[None, :]
+    np.fill_diagonal(diff, 1.0)
+    bw = np.ascontiguousarray(1.0 / np.prod(diff, axis=1), dtype=np.float64)
+    d_nod = (bw[None, :] / bw[:, None]) / diff
+    np.fill_diagonal(d_nod, 0.0)
+    np.fill_diagonal(d_nod, -np.sum(d_nod, axis=1))
+    return x, bw, np.ascontiguousarray(d_nod, dtype=np.float64)
+
+
+def _lagrange_1d_val_deriv_safe(
+    src_nodes: np.ndarray, eval_pts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute cancellation-free 1D barycentric Lagrange values and derivatives.
+
+    Evaluates derivatives via ``D(t) = L(t) @ D_nodal``, avoiding catastrophic
+    ``1 / (t - x_j)`` cancellation near interpolation nodes.
+    """
+    x_in = np.ascontiguousarray(src_nodes, dtype=np.float64)
+    x, bw, d_nod = _cached_bary_diff_1d(x_in.tobytes(), len(x_in))
+    t = np.asarray(eval_pts, dtype=np.float64).ravel()
+    if t.size == 0:
+        q = x.size
+        return np.empty((0, q), dtype=np.float64), np.empty((0, q), dtype=np.float64)
+
+    dt = t[:, None] - x[None, :]
+    ex = np.abs(dt) < 1e-14
+    safe = np.where(ex, 1.0, dt)
+    w_over_dt = bw[None, :] / safe
+    s0 = np.sum(w_over_dt, axis=1, keepdims=True)
+    l_mat = w_over_dt / s0
+
+    er = np.any(ex, axis=1)
+    if np.any(er):
+        l_mat[er] = ex[er].astype(np.float64)
+
+    d_mat = l_mat @ d_nod
+    return (
+        np.ascontiguousarray(l_mat, dtype=np.float64),
+        np.ascontiguousarray(d_mat, dtype=np.float64),
+    )
+
+
+@lru_cache(maxsize=32)
 def _build_self_polar_sinh_table(
     quad_order: int,
     n_rad: int,
@@ -6189,10 +693,8 @@ def _build_self_polar_sinh_table(
     tri_u: list[int] = []
     tri_nr: list[int] = []
     tri_np: list[int] = []
-    lp_list: list[np.ndarray] = []
-    dp_list: list[np.ndarray] = []
-    lpar_list: list[np.ndarray] = []
-    dpar_list: list[np.ndarray] = []
+    perp_pts_list: list[np.ndarray] = []
+    par_pts_list: list[np.ndarray] = []
     w_list: list[np.ndarray] = []
     lp_offs: list[int] = []
     lpar_offs: list[int] = []
@@ -6245,8 +747,6 @@ def _build_self_polar_sinh_table(
             w_tri = (t_rad * wt_rad)[:, None] * (h_perp * h_perp * ch * w_psi)[
                 None, :
             ]
-            l_perp, d_perp = lagrange_1d_val_deriv(gl_x, perp_1d)
-            l_par, d_par = lagrange_1d_val_deriv(gl_x, par_2d.ravel())
 
             tri_tgt.append(a)
             tri_u.append(1 if is_u_perp else 0)
@@ -6256,22 +756,23 @@ def _build_self_polar_sinh_table(
             lpar_offs.append(lpar_pos)
             w_offs.append(w_pos)
 
-            lp_f = np.ascontiguousarray(l_perp.ravel(), dtype=np.float64)
-            dp_f = np.ascontiguousarray(d_perp.ravel(), dtype=np.float64)
-            lpar_f = np.ascontiguousarray(l_par.ravel(), dtype=np.float64)
-            dpar_f = np.ascontiguousarray(d_par.ravel(), dtype=np.float64)
+            perp_pts_list.append(perp_1d)
+            par_pts_list.append(par_2d.ravel())
             w_f = np.ascontiguousarray(w_tri.ravel(), dtype=np.float64)
-
-            lp_list.append(lp_f)
-            dp_list.append(dp_f)
-            lpar_list.append(lpar_f)
-            dpar_list.append(dpar_f)
             w_list.append(w_f)
 
-            lp_pos += lp_f.size
-            lpar_pos += lpar_f.size
+            lp_pos += n_rad * q
+            lpar_pos += n_rad * n_psi * q
             w_pos += w_f.size
             total_q += n_rad * n_psi
+
+    # Two batched cancellation-free Lagrange evaluations instead of 2*n_tris calls
+    all_l_perp, all_d_perp = _lagrange_1d_val_deriv_safe(
+        gl_x, np.concatenate(perp_pts_list)
+    )
+    all_l_par, all_d_par = _lagrange_1d_val_deriv_safe(
+        gl_x, np.concatenate(par_pts_list)
+    )
 
     return _SelfPolarSinhTable(
         quad_order=q,
@@ -6286,10 +787,10 @@ def _build_self_polar_sinh_table(
         tri_lp_off=np.ascontiguousarray(lp_offs, dtype=np.int64),
         tri_lpar_off=np.ascontiguousarray(lpar_offs, dtype=np.int64),
         tri_w_off=np.ascontiguousarray(w_offs, dtype=np.int64),
-        all_l_perp=np.ascontiguousarray(np.concatenate(lp_list), dtype=np.float64),
-        all_d_perp=np.ascontiguousarray(np.concatenate(dp_list), dtype=np.float64),
-        all_l_par=np.ascontiguousarray(np.concatenate(lpar_list), dtype=np.float64),
-        all_d_par=np.ascontiguousarray(np.concatenate(dpar_list), dtype=np.float64),
+        all_l_perp=np.ascontiguousarray(all_l_perp.ravel(), dtype=np.float64),
+        all_d_perp=np.ascontiguousarray(all_d_perp.ravel(), dtype=np.float64),
+        all_l_par=np.ascontiguousarray(all_l_par.ravel(), dtype=np.float64),
+        all_d_par=np.ascontiguousarray(all_d_par.ravel(), dtype=np.float64),
         all_w_tri=np.ascontiguousarray(np.concatenate(w_list), dtype=np.float64),
         total_quad_pts_per_panel=int(total_q),
     )
@@ -6324,15 +825,28 @@ def _gl_sphere_quadrature(n_theta: int) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
+@lru_cache(maxsize=32)
+def _cached_check_sphere_basis(
+    order_fmm: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached ``(chk_dirs, chk_wts, y_chk_T)`` for spherical check grids."""
+    dirs, wts = _gl_sphere_quadrature(int(order_fmm) + 1)
+    y_chk, _ = eval_bbq_regular_basis(
+        dirs, 1.0, int(order_fmm), family="laplace", param=0.0
+    )
+    y_chk_t = np.ascontiguousarray(y_chk.T, dtype=np.float64)
+    return dirs, wts, y_chk_t
+
+
 def _build_panel_upsampling_geometry(
     surface: IntrinsicPatchSurface, q_up: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(l_1d, up_nodes, up_normals, up_weights)`` for order ``q_up``."""
     xu, wu = leggauss(q_up)
     gu, gv = np.meshgrid(xu, xu, indexing="ij")
-    lu_1d, _du_1d = lagrange_1d_val_deriv(surface.gl_x, xu)
-    lu_2d, du_2d = lagrange_1d_val_deriv(surface.gl_x, gu.ravel())
-    lv_2d, dv_2d = lagrange_1d_val_deriv(surface.gl_x, gv.ravel())
+    lu_1d, _du_1d = _lagrange_1d_val_deriv_safe(surface.gl_x, xu)
+    lu_2d, du_2d = _lagrange_1d_val_deriv_safe(surface.gl_x, gu.ravel())
+    lv_2d, dv_2d = _lagrange_1d_val_deriv_safe(surface.gl_x, gv.ravel())
     p_grid = surface.panel_nodes.reshape(
         surface.n_panels, surface.quad_order, surface.quad_order, 3
     )
@@ -6357,15 +871,15 @@ def _select_quadrature_params(
     aniso = surface.metric_anisotropy
     if tol <= 5e-10:
         n_rad, n_ang, n_sinh, sinh_pw = max(11, q + 1), 12, max(11, q), 1.95
-        d_sinh_cut = 0.45
+        d_sinh_cut = 0.70
         d_mid_cut = 1.65 if q <= 8 else 1.40
     elif tol <= 5e-8:
         n_rad, n_ang, n_sinh, sinh_pw = max(10, q + 1), 12, max(10, q), 2.05
-        d_sinh_cut = 0.40
+        d_sinh_cut = 0.65
         d_mid_cut = 1.55 if q <= 8 else 1.30
     else:
         n_rad, n_ang, n_sinh, sinh_pw = max(9, q), 9, max(9, q - 1), 2.4
-        d_sinh_cut = 0.30
+        d_sinh_cut = 0.45
         d_mid_cut = 1.15
     psi_pw = min(2.3, max(1.0, 3.0 / max(aniso, 1.0)))
     if aniso > 2.0:
@@ -6437,8 +951,12 @@ class _CompiledOctreeFarField:
             lev = 2
         elif n_p <= 450:
             lev = 3
-        else:
+        elif n_p <= 1800:
             lev = 4
+        elif n_p <= 7200:
+            lev = 5
+        else:
+            lev = 6
         self.level = lev
         self.enabled = lev >= 2
 
@@ -6456,12 +974,10 @@ class _CompiledOctreeFarField:
         self.near_panels: list[tuple[int, ...]] = []
         self.far_panels: list[tuple[int, ...]] = []
         self._levels_data: list[dict[str, Any]] = []
-        self._chk_dirs, self._chk_wts = _gl_sphere_quadrature(self.order_fmm + 1)
-        self._n_chk = int(self._chk_dirs.shape[0])
-        y_chk, _ = eval_bbq_regular_basis(
-            self._chk_dirs, 1.0, self.order_fmm, family="laplace", param=0.0
+        self._chk_dirs, self._chk_wts, self._y_chk_T = _cached_check_sphere_basis(
+            self.order_fmm
         )
-        self._y_chk_T = np.ascontiguousarray(y_chk.T, dtype=np.float64)
+        self._n_chk = int(self._chk_dirs.shape[0])
         self.storage_floats = 0
 
         if not self.enabled:
@@ -6737,11 +1253,99 @@ class _CompiledOctreeFarField:
             use_rob,
         )
 
+    def _eval_outgoing_basis_fast(
+        self, pts: np.ndarray, radius: float
+    ) -> np.ndarray:
+        """Evaluate outgoing multipole basis at ``pts`` using compiled backend."""
+        lib = _get_bbq_fast_lib() if self.use_compiled else None
+        p = self.order_fmm
+        n_pts = int(pts.shape[0])
+        n_m = self.n_modes
+        if lib is not None and not self.spec.is_complex:
+            dx = np.ascontiguousarray(pts[:, 0], dtype=np.float64)
+            dy = np.ascontiguousarray(pts[:, 1], dtype=np.float64)
+            dz = np.ascontiguousarray(pts[:, 2], dtype=np.float64)
+            out = np.empty((n_pts, n_m), dtype=np.float64)
+            lib.bbq_eval_outgoing_pts_f64(
+                n_pts,
+                p,
+                self.spec.kernel_code,
+                float(self.spec.param),
+                float(radius),
+                _f64p(dx),
+                _f64p(dy),
+                _f64p(dz),
+                _f64p(out),
+            )
+            return out
+        if lib is not None and self.spec.family == "helmholtz":
+            dx = np.ascontiguousarray(pts[:, 0], dtype=np.float64)
+            dy = np.ascontiguousarray(pts[:, 1], dtype=np.float64)
+            dz = np.ascontiguousarray(pts[:, 2], dtype=np.float64)
+            out_r = np.empty((n_pts, n_m), dtype=np.float64)
+            out_i = np.empty((n_pts, n_m), dtype=np.float64)
+            lib.bbq_eval_outgoing_pts_c128(
+                n_pts,
+                p,
+                float(self.spec.param),
+                float(radius),
+                _f64p(dx),
+                _f64p(dy),
+                _f64p(dz),
+                _f64p(out_r),
+                _f64p(out_i),
+            )
+            return out_r + 1j * out_i
+        out_py, _ = eval_bbq_outgoing_and_grad(
+            pts,
+            radius,
+            p,
+            family=self.spec.family,
+            param=self.spec.param,
+        )
+        return out_py
+
+    def _eval_reg_basis_fast(self, pts: np.ndarray, radius: float) -> np.ndarray:
+        """Evaluate regular local basis at ``pts`` using compiled backend."""
+        lib = _get_bbq_fast_lib() if self.use_compiled else None
+        p = self.order_fmm
+        n_pts = int(pts.shape[0])
+        n_m = self.n_modes
+        if lib is not None:
+            zero_c = np.zeros((1, 3), dtype=np.float64)
+            rad_a = np.array([float(radius)], dtype=np.float64)
+            px = np.ascontiguousarray(pts[:, 0], dtype=np.float64)
+            py = np.ascontiguousarray(pts[:, 1], dtype=np.float64)
+            pz = np.ascontiguousarray(pts[:, 2], dtype=np.float64)
+            out = np.empty((1, n_pts, n_m), dtype=np.float64)
+            lib.bbq_eval_reg_basis_balls_f64(
+                1,
+                n_pts,
+                p,
+                self.spec.kernel_code,
+                float(self.spec.param),
+                _f64p(zero_c),
+                _f64p(rad_a),
+                _f64p(px),
+                _f64p(py),
+                _f64p(pz),
+                _f64p(out),
+                1,
+            )
+            return out[0]
+        reg_py, _ = eval_bbq_regular_basis(
+            pts,
+            radius,
+            p,
+            family=self.spec.family,
+            param=self.spec.param,
+        )
+        return reg_py
+
     def _build_octant_transfer_matrices(
         self, *, child_side: float, child_rad: float, parent_rad: float
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build the 8 exact octant M2M and L2L translation matrices."""
-        p = self.order_fmm
         n_m = self.n_modes
         u_pts = self._chk_dirs
         u_wts = self._chk_wts
@@ -6753,13 +1357,7 @@ class _CompiledOctreeFarField:
         # M2M: evaluate child outgoing on parent outer check sphere r_out = 2.6 *
         # parent_rad
         r_out = 2.6 * parent_rad
-        out_par, _ = eval_bbq_outgoing_and_grad(
-            r_out * u_pts,
-            parent_rad,
-            p,
-            family=self.spec.family,
-            param=self.spec.param,
-        )
+        out_par = self._eval_outgoing_basis_fast(r_out * u_pts, parent_rad)
         # Diagonal norm on outer check sphere (never vanishes for
         # Laplace/Yukawa/Helmholtz!)
         out_par_diag = np.sum((y_t * u_wts[None, :]) * out_par.T, axis=1)
@@ -6778,53 +1376,25 @@ class _CompiledOctreeFarField:
 
             # M2M: child center is at +shift relative to parent center
             chk_out = r_out * u_pts - shift[None, :]
-            out_ch, _ = eval_bbq_outgoing_and_grad(
-                chk_out,
-                child_rad,
-                p,
-                family=self.spec.family,
-                param=self.spec.param,
-            )
+            out_ch = self._eval_outgoing_basis_fast(chk_out, child_rad)
             m2m[oct_id] = (m2m_proj @ out_ch).astype(dt, copy=False)
 
             # L2L: child check point is at shift + child_rad * u relative to parent
             chk_in = shift[None, :] + child_rad * u_pts
             if self.spec.family == "helmholtz" and use_rob:
-                # Numerical radial derivative via analytic spherical Bessel identity
-                # Evaluate at r_in + eps and r_in - eps (small 1e-6 * child_rad)
                 eps = 1e-6 * child_rad
-                rp, _ = eval_bbq_regular_basis(
-                    shift[None, :] + (child_rad + eps) * u_pts,
-                    parent_rad,
-                    p,
-                    family="helmholtz",
-                    param=self.spec.param,
+                rp = self._eval_reg_basis_fast(
+                    shift[None, :] + (child_rad + eps) * u_pts, parent_rad
                 )
-                rm, _ = eval_bbq_regular_basis(
-                    shift[None, :] + (child_rad - eps) * u_pts,
-                    parent_rad,
-                    p,
-                    family="helmholtz",
-                    param=self.spec.param,
+                rm = self._eval_reg_basis_fast(
+                    shift[None, :] + (child_rad - eps) * u_pts, parent_rad
                 )
-                rc, _ = eval_bbq_regular_basis(
-                    chk_in,
-                    parent_rad,
-                    p,
-                    family="helmholtz",
-                    param=self.spec.param,
-                )
+                rc = self._eval_reg_basis_fast(chk_in, parent_rad)
                 reg_comb: Any = rc + (1j / self.spec.param) * (
                     (rp - rm) / (2.0 * eps)
                 )
             else:
-                reg_comb, _ = eval_bbq_regular_basis(
-                    chk_in,
-                    parent_rad,
-                    p,
-                    family=self.spec.family,
-                    param=self.spec.param,
-                )
+                reg_comb = self._eval_reg_basis_fast(chk_in, parent_rad)
             l2l[oct_id] = (l2l_proj @ reg_comb).astype(dt, copy=False)
 
         return m2m, l2l
@@ -7011,7 +1581,7 @@ class _CompiledOctreeFarField:
                 if ld["n_groups"] > 0:
                     mc = mult_by_lv[ld["level"]]
                     if lib is not None and ld.get("t_mats_r") is not None:
-                        lib.octree_m2l_apply_mats_f64(
+                        _loopty_octree_m2l_apply_mats_f64(
                             ld["n_boxes"],
                             self.n_modes,
                             _i32p(ld["tgt_ptr"]),
@@ -7242,7 +1812,7 @@ class _CompiledOctreeFarField:
                     and ld.get("t_mats_r") is not None
                     and ld.get("t_mats_i") is not None
                 ):
-                    lib.octree_m2l_apply_mats_c128(
+                    _loopty_octree_m2l_apply_mats_c128(
                         ld["n_boxes"],
                         self.n_modes,
                         _i32p(ld["tgt_ptr"]),
@@ -7945,9 +2515,6 @@ class BallLocalExpansionBBQ:
         p_radii = surface.panel_radii
         p_widths = surface.panel_widths
         p_centers = surface.panel_centers
-        c_dist_all = np.linalg.norm(
-            p_centers[:, None, :] - p_centers[None, :, :], axis=-1
-        )
         aniso_scale = max(1.0, min(surface.metric_anisotropy, 3.5))
         near_filter_mult = 0.65 * self._d_mid_cut * aniso_scale
 
@@ -7955,8 +2522,16 @@ class BallLocalExpansionBBQ:
             ci = self._ball_centers[i]
             ri = float(self._ball_radii[i])
             touch_i = set(surface.touching_neighbors[i])
-            for j in self._octree.near_panels[i]:
-                c_dist = float(c_dist_all[i, j])
+            near_i = self._octree.near_panels[i]
+            if near_i:
+                near_arr = np.asarray(near_i, dtype=np.int32)
+                c_dists = np.linalg.norm(
+                    p_centers[near_arr] - p_centers[i][None, :], axis=-1
+                )
+            else:
+                c_dists = np.empty(0, dtype=np.float64)
+            for idx_n, j in enumerate(near_i):
+                c_dist = float(c_dists[idx_n])
                 lb_min = c_dist - float(p_radii[j])
                 if lb_min > 0.0 and (ri / lb_min) <= self.p2l_ratio_cutoff:
                     p2l_src.append(j)
@@ -8141,7 +2716,7 @@ class BallLocalExpansionBBQ:
             )
             if not is_cplx:
                 if lib is not None:
-                    lib.bbq_l2p_add_f64(
+                    _loopty_bbq_l2p_add_f64(
                         n_p,
                         n_b,
                         self.n_modes,
@@ -8160,7 +2735,7 @@ class BallLocalExpansionBBQ:
                     leaf_li[self._octree.panel_to_leaf], dtype=np.float64
                 )
                 if lib is not None:
-                    lib.bbq_l2p_add_c128(
+                    _loopty_bbq_l2p_add_c128(
                         n_p,
                         n_b,
                         self.n_modes,
@@ -8253,7 +2828,7 @@ class BallLocalExpansionBBQ:
         t_l2p0 = time.perf_counter()
         if not is_cplx:
             if lib is not None:
-                lib.bbq_l2p_add_f64(
+                _loopty_bbq_l2p_add_f64(
                     n_p,
                     n_b,
                     self.n_modes,
@@ -8267,7 +2842,7 @@ class BallLocalExpansionBBQ:
         else:
             assert ball_loc_i is not None and out_i is not None
             if lib is not None:
-                lib.bbq_l2p_add_c128(
+                _loopty_bbq_l2p_add_c128(
                     n_p,
                     n_b,
                     self.n_modes,
@@ -8352,7 +2927,7 @@ class BallLocalExpansionBBQ:
                     mid_sw = np.ascontiguousarray(
                         self._upsample_density_mid(d_r).ravel(), dtype=np.float64
                     )
-                    lib.bbq_smooth_rows_apply_f64(
+                    _loopty_bbq_smooth_rows_apply_f64(
                         n_p,
                         n_b,
                         self._m_mid,
@@ -8378,7 +2953,7 @@ class BallLocalExpansionBBQ:
                         nt,
                     )
                 if self._sm_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_f64(
+                    _loopty_bbq_smooth_rows_apply_f64(
                         n_p,
                         n_b,
                         n_b,
@@ -8475,9 +3050,9 @@ class BallLocalExpansionBBQ:
                     )
                 if self._mid_tgt_loc.size > 0:
                     mid_sw_c = self._upsample_density_mid(d_c).ravel()
-                    msw_r = np.ascontiguousarray(mid_sw_c.real, dtype=np.float64)
-                    msw_i = np.ascontiguousarray(mid_sw_c.imag, dtype=np.float64)
-                    lib.bbq_smooth_rows_apply_c128(
+                    msw_r = np.ascontiguousarray(np.real(mid_sw_c), dtype=np.float64)
+                    msw_i = np.ascontiguousarray(np.imag(mid_sw_c), dtype=np.float64)
+                    _loopty_bbq_smooth_rows_apply_c128(
                         n_p,
                         n_b,
                         self._m_mid,
@@ -8506,7 +3081,7 @@ class BallLocalExpansionBBQ:
                         nt,
                     )
                 if self._sm_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_c128(
+                    _loopty_bbq_smooth_rows_apply_c128(
                         n_p,
                         n_b,
                         n_b,
@@ -8783,12 +3358,11 @@ def _select_analytic_ball_order_for_pair(
     Returns ``None`` if the pair is too close for an accurate ball transfer
     within ``max_order``.
     """
-    if rho <= 0.0 or rho >= 0.45:
+    if rho <= 0.0 or rho >= 0.40:
         return None
-    # Calibrated against smooth-surface solid-harmonic/Bessel addition errors:
-    # at rho=0.35, p=12 gives ~5e-10; scales as log(tol)/log(rho) with smooth
-    # prefactor.
-    est = math.ceil(0.60 * (math.log(max(0.25 * tol, 1e-16)) / math.log(rho)))
+    # Calibrated so summed per-pair solid-harmonic/Bessel double-layer errors
+    # stay safely below ``tol`` across all contributing near patches.
+    est = math.ceil(0.80 * (math.log(max(0.10 * tol, 1e-16)) / math.log(rho)))
     p_ord = max(3, int(est))
     if p_ord > max_order:
         return None
@@ -9155,9 +3729,6 @@ class TargetSpecificBBQ:
         p_radii = surface.panel_radii
         p_widths = surface.panel_widths
         p_centers = surface.panel_centers
-        c_dist_all = np.linalg.norm(
-            p_centers[:, None, :] - p_centers[None, :, :], axis=-1
-        )
         aniso_scale = max(1.0, min(surface.metric_anisotropy, 3.5))
         near_filter_mult = 0.65 * self._d_mid_cut * aniso_scale
 
@@ -9171,8 +3742,16 @@ class TargetSpecificBBQ:
             c_i_nodes = centers[i * n_b : (i + 1) * n_b]
             r_i_max = float(np.max(t_rad[i * n_b : (i + 1) * n_b]))
             ri_pan = float(p_radii[i])
-            for j in self._octree.near_panels[i]:
-                c_dist = float(c_dist_all[i, j])
+            near_i = self._octree.near_panels[i]
+            if near_i:
+                near_arr = np.asarray(near_i, dtype=np.int32)
+                c_dists = np.linalg.norm(
+                    p_centers[near_arr] - p_centers[i][None, :], axis=-1
+                )
+            else:
+                c_dists = np.empty(0, dtype=np.float64)
+            for idx_n, j in enumerate(near_i):
+                c_dist = float(c_dists[idx_n])
                 if j not in touch_i:
                     if ball_center_mode == "patch_center":
                         lb_min = c_dist - float(p_radii[j])
@@ -9392,7 +3971,7 @@ class TargetSpecificBBQ:
                     leaf_lr[self._octree.panel_to_leaf], dtype=np.float64
                 )
                 if lib is not None:
-                    lib.bbq_l2p_add_f64(
+                    _loopty_bbq_l2p_add_f64(
                         n_p,
                         n_b,
                         self._octree.n_modes,
@@ -9414,7 +3993,7 @@ class TargetSpecificBBQ:
                     leaf_li[self._octree.panel_to_leaf], dtype=np.float64
                 )
                 if lib is not None:
-                    lib.bbq_l2p_add_c128(
+                    _loopty_bbq_l2p_add_c128(
                         n_p,
                         n_b,
                         self._octree.n_modes,
@@ -9487,7 +4066,7 @@ class TargetSpecificBBQ:
                             self.spec,
                             self.ball_order,
                         )
-                        out_r[i * n_b : (i + 1) * n_b] += val_i.real
+                        out_r[i * n_b : (i + 1) * n_b] += np.real(val_i)
                         ke_counter[0] += n_b * len(s_w)
             else:
                 assert out_i is not None
@@ -9545,8 +4124,8 @@ class TargetSpecificBBQ:
                             self.spec,
                             self.ball_order,
                         )
-                        out_r[i * n_b : (i + 1) * n_b] += val_i.real
-                        out_i[i * n_b : (i + 1) * n_b] += val_i.imag
+                        out_r[i * n_b : (i + 1) * n_b] += np.real(val_i)
+                        out_i[i * n_b : (i + 1) * n_b] += np.imag(val_i)
                         ke_counter[0] += n_b * len(s_w)
         ts_ms = (time.perf_counter() - t_ts0) * 1e3
 
@@ -9611,7 +4190,7 @@ class TargetSpecificBBQ:
                         nt,
                     )
                 if self._mid_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_f64(
+                    _loopty_bbq_smooth_rows_apply_f64(
                         n_p,
                         n_b,
                         self._m_mid,
@@ -9637,7 +4216,7 @@ class TargetSpecificBBQ:
                         nt,
                     )
                 if self._sm_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_f64(
+                    _loopty_bbq_smooth_rows_apply_f64(
                         n_p,
                         n_b,
                         n_b,
@@ -9742,7 +4321,7 @@ class TargetSpecificBBQ:
                         nt,
                     )
                 if self._mid_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_c128(
+                    _loopty_bbq_smooth_rows_apply_c128(
                         n_p,
                         n_b,
                         self._m_mid,
@@ -9771,7 +4350,7 @@ class TargetSpecificBBQ:
                         nt,
                     )
                 if self._sm_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_c128(
+                    _loopty_bbq_smooth_rows_apply_c128(
                         n_p,
                         n_b,
                         n_b,
@@ -9833,6 +4412,65 @@ class TargetSpecificBBQ:
         return res
 
 
+def default_bbq_memory_budget_bytes() -> int:
+    """Return the default RAM budget in bytes for precomputed BBQ tables.
+
+    Honors ``VOLUMENTIAL_BBQ_MAX_MEMORY_MB`` when set; otherwise caps stored
+    near-field tables at ``min(2 GiB, 25% of host RAM)`` with a 256 MiB floor.
+    """
+    env_mb = os.environ.get("VOLUMENTIAL_BBQ_MAX_MEMORY_MB")
+    if env_mb is not None and env_mb.strip():
+        mb = float(env_mb.strip())
+        if mb <= 0.0:
+            return 0
+        return int(mb * 1024.0 * 1024.0)
+    default_cap = 2 * 1024 * 1024 * 1024
+    floor_cap = 256 * 1024 * 1024
+    try:
+        pages = int(os.sysconf("SC_PHYS_PAGES"))
+        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+        if pages > 0 and page_sz > 0:
+            return max(floor_cap, min(default_cap, (pages * page_sz) // 4))
+    except (AttributeError, OSError, ValueError):
+        pass
+    return default_cap
+
+
+def _estimate_hybrid_near_bytes(
+    surface: IntrinsicPatchSurface,
+    spec: FastBBQOperatorSpec,
+    *,
+    compression: HybridCompressionMode = "adaptive_svd",
+) -> int:
+    """Fast upper-bound estimate of stored near-field table bytes."""
+    n_p = int(surface.n_panels)
+    n_b = int(surface.n_b)
+    c_stor = 2 if spec.is_complex else 1
+    blk_bytes = c_stor * n_b * n_b * 8
+    # Approximate near neighbors per panel: ~27-80 for typical 3D surfaces
+    est_near_per_panel = min(max(n_p - 1, 0), 64 if n_p > 64 else max(n_p - 1, 0))
+    if compression == "dense":
+        ratio = 1.0
+    elif compression == "ball_p2l_l2p":
+        ratio = 0.65
+    else:
+        ratio = 0.45
+    return int(n_p * blk_bytes + n_p * est_near_per_panel * blk_bytes * ratio)
+
+
+def _pack_csr_row_tasks(
+    n_panels: int, i_arr: np.ndarray, *payloads: np.ndarray
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Pack per-panel row tasks into contiguous CSR arrays."""
+    ptr = np.zeros(n_panels + 1, dtype=np.int32)
+    if i_arr.size == 0:
+        return ptr, [np.ascontiguousarray(p) for p in payloads]
+    ord_idx = np.argsort(i_arr, kind="stable")
+    cnts = np.bincount(i_arr, minlength=n_panels).astype(np.int32)
+    np.cumsum(cnts, out=ptr[1:])
+    return ptr, [np.ascontiguousarray(p[ord_idx]) for p in payloads]
+
+
 class HybridPrecomputeBBQ:
     """Pair-class-aware precomputed hybrid BBQ (Ball + RKE) evaluator.
 
@@ -9863,6 +4501,7 @@ class HybridPrecomputeBBQ:
         ball_order: int | None = None,
         far_mode: FarFieldMode = "fmm",
         cache_m2l: bool = False,
+        max_memory_bytes: int | None = None,
         n_threads: int = 0,
         use_compiled: bool = True,
     ) -> None:
@@ -9870,6 +4509,8 @@ class HybridPrecomputeBBQ:
             raise ValueError(f"Unsupported compression mode: {compression!r}")
         if far_mode not in ("fmm", "direct"):
             raise ValueError(f"Unsupported far_mode: {far_mode!r}")
+        if max_memory_bytes is not None and int(max_memory_bytes) < 0:
+            raise ValueError("max_memory_bytes must be >= 0 or None")
 
         t_setup0 = time.perf_counter()
         self.surface = surface
@@ -9878,6 +4519,13 @@ class HybridPrecomputeBBQ:
         self.compression: HybridCompressionMode = compression
         self.dense_breakeven = float(dense_breakeven)
         self.far_mode: FarFieldMode = far_mode
+        self.memory_budget_bytes: int = (
+            default_bbq_memory_budget_bytes()
+            if max_memory_bytes is None
+            else int(max_memory_bytes)
+        )
+        self.memory_capped: bool = False
+        self.n_streaming_near_pairs: int = 0
         self.n_threads = int(n_threads)
         self.ball_order = (
             _select_ball_order(tol) if ball_order is None else int(ball_order)
@@ -10138,158 +4786,28 @@ class HybridPrecomputeBBQ:
             bp_accepted = []
             quad_pairs = list(all_near_pairs)
 
-        # 5. Assemble quadrature-built near blocks in compiled C99+OpenMP
+        # 5. Chunked assembly & compression of quadrature-built near blocks
+        #    with strict peak-temporary and stored-table memory budgets.
         q_mid = q + (6 if tol <= 5e-8 else 4)
+        self._q_mid = q_mid
+        self._m_mid = q_mid * q_mid
+        self._n_sinh = n_sinh
+        self._sinh_pw = sinh_pw
+        self._d_sinh_cut = d_sinh_cut
+        self._d_mid_cut = d_mid_cut
+        self._bary_w = bary_w
+        self._gl_n = gl_n
+        self._gw_n = gw_n
         mid_l1d, mid_nodes, mid_nrms, mid_wts = _build_panel_upsampling_geometry(
             surface, q_mid
         )
-        n_qp = len(quad_pairs)
-        qp_tgt = np.ascontiguousarray([p[0] for p in quad_pairs], dtype=np.int32)
-        qp_src = np.ascontiguousarray([p[1] for p in quad_pairs], dtype=np.int32)
-        qp_u0 = np.empty((n_qp, n_b), dtype=np.float64)
-        qp_v0 = np.empty((n_qp, n_b), dtype=np.float64)
-        qp_dist = np.empty((n_qp, n_b), dtype=np.float64)
-        qp_del = np.empty((n_qp, n_b), dtype=np.float64)
-        qp_re = np.empty((n_qp, n_b, n_b), dtype=np.float64)
-        qp_im = (
-            np.empty((n_qp, n_b, n_b), dtype=np.float64)
-            if is_cplx
-            else np.empty(0, dtype=np.float64)
-        )
-
-        if n_qp > 0:
-            if lib is not None:
-                lib.bbq_closest_point_pairs_c(
-                    n_qp,
-                    q,
-                    8,
-                    _f64p(surface.gl_x),
-                    _f64p(bary_w),
-                    _i32p(qp_tgt),
-                    _i32p(qp_src),
-                    _f64p(surface.panel_nodes),
-                    _f64p(qp_u0),
-                    _f64p(qp_v0),
-                    _f64p(qp_dist),
-                    _f64p(qp_del),
-                    self.n_threads,
-                )
-                if not is_cplx:
-                    lib.bbq_build_pair_blocks_f64(
-                        n_qp,
-                        q,
-                        q_mid,
-                        n_sinh,
-                        sinh_pw,
-                        d_sinh_cut,
-                        d_mid_cut,
-                        spec.kernel_code,
-                        float(spec.param),
-                        float(bc.real),
-                        float(gc.real),
-                        _f64p(surface.gl_x),
-                        _f64p(bary_w),
-                        _f64p(gl_n),
-                        _f64p(gw_n),
-                        _i32p(qp_tgt),
-                        _i32p(qp_src),
-                        _f64p(qp_u0),
-                        _f64p(qp_v0),
-                        _f64p(qp_del),
-                        _f64p(surface.panel_nodes),
-                        _f64p(surface.panel_normals),
-                        _f64p(surface.panel_weights),
-                        _f64p(mid_nodes),
-                        _f64p(mid_nrms),
-                        _f64p(mid_wts),
-                        _f64p(mid_l1d),
-                        _f64p(qp_re),
-                        self.n_threads,
-                    )
-                elif spec.family == "helmholtz":
-                    lib.bbq_build_pair_blocks_c128(
-                        n_qp,
-                        q,
-                        q_mid,
-                        n_sinh,
-                        sinh_pw,
-                        d_sinh_cut,
-                        d_mid_cut,
-                        float(spec.param),
-                        float(bc.real),
-                        float(bc.imag),
-                        float(gc.real),
-                        float(gc.imag),
-                        _f64p(surface.gl_x),
-                        _f64p(bary_w),
-                        _f64p(gl_n),
-                        _f64p(gw_n),
-                        _i32p(qp_tgt),
-                        _i32p(qp_src),
-                        _f64p(qp_u0),
-                        _f64p(qp_v0),
-                        _f64p(qp_del),
-                        _f64p(surface.panel_nodes),
-                        _f64p(surface.panel_normals),
-                        _f64p(surface.panel_weights),
-                        _f64p(mid_nodes),
-                        _f64p(mid_nrms),
-                        _f64p(mid_wts),
-                        _f64p(mid_l1d),
-                        _f64p(qp_re),
-                        _f64p(qp_im),
-                        self.n_threads,
-                    )
-                else:
-                    self._build_pair_blocks_numpy(
-                        quad_pairs,
-                        n_sinh,
-                        sinh_pw,
-                        d_sinh_cut,
-                        d_mid_cut,
-                        mid_l1d,
-                        mid_nodes,
-                        mid_nrms,
-                        mid_wts,
-                        qp_u0,
-                        qp_v0,
-                        qp_del,
-                        qp_re,
-                        qp_im,
-                    )
-            else:
-                for p_idx, (i, j, _) in enumerate(quad_pairs):
-                    us, vs, ds, dl = closest_point_on_patch_batch(
-                        surface.panel_nodes[i],
-                        surface.panel_nodes[j],
-                        surface.gl_x,
-                        n_iter=8,
-                    )
-                    qp_u0[p_idx], qp_v0[p_idx], qp_dist[p_idx], qp_del[p_idx] = (
-                        us,
-                        vs,
-                        ds,
-                        dl,
-                    )
-                self._build_pair_blocks_numpy(
-                    quad_pairs,
-                    n_sinh,
-                    sinh_pw,
-                    d_sinh_cut,
-                    d_mid_cut,
-                    mid_l1d,
-                    mid_nodes,
-                    mid_nrms,
-                    mid_wts,
-                    qp_u0,
-                    qp_v0,
-                    qp_del,
-                    qp_re,
-                    qp_im,
-                )
+        self._mid_l1d = mid_l1d
+        self._mid_nodes = mid_nodes
+        self._mid_nrms = mid_nrms
+        self._mid_weights = np.ascontiguousarray(mid_wts, dtype=np.float64)
 
         # 6. Pack target-grouped CSR: Dense (self + edge + dense-fallback) + UV +
-        # Shared-Ball
+        # Shared-Ball + optional on-the-fly streaming overflow pairs
         dense_by_i: list[list[tuple[int, np.ndarray]]] = [
             [(i, self._self_blocks[i])] for i in range(n_p)
         ]
@@ -10308,118 +4826,545 @@ class HybridPrecomputeBBQ:
             "near_non_touching": [],
         }
 
-        if compression == "adaptive_svd" and n_qp > 0 and lib is not None:
-            # Compiled C99+OpenMP block-parallel RRQR low-rank compression
-            # with strict dense-fallback guard (zero BLAS thread contention!)
-            max_k_c = math.floor(self.dense_breakeven * float(n_b) / 2.0)
-            do_comp = np.ascontiguousarray(
-                [0 if pk == "edge_sharing" else 1 for _, _, pk in quad_pairs],
-                dtype=np.int32,
-            )
-            ref_nrms = np.ascontiguousarray(
-                [float(patch_norms[i]) for i, _, _ in quad_pairs],
-                dtype=np.float64,
-            )
-            out_ranks = np.full(n_qp, -1, dtype=np.int32)
-            uv_stride = max(1, n_b * max_k_c)
-            dense_thresh = self.dense_breakeven * (n_b * n_b)
-            if not is_cplx:
-                out_ur = np.empty(n_qp * uv_stride, dtype=np.float64)
-                out_vr = np.empty(n_qp * uv_stride, dtype=np.float64)
-                lib.bbq_rrqr_compress_blocks_f64(
-                    n_qp,
-                    n_b,
-                    max_k_c,
-                    float(0.25 * tol),
-                    _i32p(do_comp),
-                    _f64p(ref_nrms),
-                    _f64p(qp_re),
-                    _i32p(out_ranks),
-                    _f64p(out_ur),
-                    _f64p(out_vr),
+        budget = self.memory_budget_bytes
+        pair_dense_bytes = c_stor * n_b * n_b * 8
+        bp_est_bytes = sum(
+            c_stor * ((p_ij + 1) * (p_ij + 1)) * n_b * 8
+            for _, _, p_ij, _ in bp_accepted
+        )
+        stored_bytes = int(
+            self._self_blocks.nbytes
+            + self._leaf_reg_mats.nbytes
+            + self._octree.storage_floats * 8
+            + bp_est_bytes
+        )
+
+        # Bound temporary chunk allocation to <= 128 MiB (or 25% of budget)
+        tmp_cap = 128 * 1024 * 1024
+        if budget > 0:
+            tmp_cap = min(tmp_cap, max(16 * 1024 * 1024, budget // 4))
+        n_qp = len(quad_pairs)
+        chunk_pairs = (
+            max(1, min(n_qp, tmp_cap // max(pair_dense_bytes, 1)))
+            if n_qp > 0
+            else 0
+        )
+
+        stream_sm_i: list[np.ndarray] = []
+        stream_sm_j: list[np.ndarray] = []
+        stream_sm_a: list[np.ndarray] = []
+        stream_mid_i: list[np.ndarray] = []
+        stream_mid_j: list[np.ndarray] = []
+        stream_mid_a: list[np.ndarray] = []
+        stream_sh_i: list[np.ndarray] = []
+        stream_sh_j: list[np.ndarray] = []
+        stream_sh_a: list[np.ndarray] = []
+        stream_sh_u: list[np.ndarray] = []
+        stream_sh_v: list[np.ndarray] = []
+        stream_sh_d: list[np.ndarray] = []
+
+        max_k_c = math.floor(self.dense_breakeven * float(n_b) / 2.0)
+        uv_stride = max(1, n_b * max_k_c)
+        dense_thresh = self.dense_breakeven * (n_b * n_b)
+        node_idx_1d = np.arange(n_b, dtype=np.int32)
+
+        for c_start in range(0, n_qp, max(1, chunk_pairs)):
+            c_stop = min(n_qp, c_start + chunk_pairs)
+            c_pairs = quad_pairs[c_start:c_stop]
+            nc = len(c_pairs)
+            c_tgt = np.ascontiguousarray([p[0] for p in c_pairs], dtype=np.int32)
+            c_src = np.ascontiguousarray([p[1] for p in c_pairs], dtype=np.int32)
+            c_u0 = np.empty((nc, n_b), dtype=np.float64)
+            c_v0 = np.empty((nc, n_b), dtype=np.float64)
+            c_dist = np.empty((nc, n_b), dtype=np.float64)
+            c_del = np.empty((nc, n_b), dtype=np.float64)
+
+            if lib is not None:
+                lib.bbq_closest_point_pairs_c(
+                    nc,
+                    q,
+                    8,
+                    _f64p(surface.gl_x),
+                    _f64p(bary_w),
+                    _i32p(c_tgt),
+                    _i32p(c_src),
+                    _f64p(surface.panel_nodes),
+                    _f64p(c_u0),
+                    _f64p(c_v0),
+                    _f64p(c_dist),
+                    _f64p(c_del),
                     self.n_threads,
                 )
-                for p_idx, (i, j, pk) in enumerate(quad_pairs):
-                    kr = int(out_ranks[p_idx])
-                    if kr < 0 or kr * (2 * n_b) >= dense_thresh:
-                        dense_by_i[i].append((j, qp_re[p_idx]))
-                        cls_records[pk].append((n_b, c_stor * n_b * n_b, True))
-                    elif kr == 0:
-                        cls_records[pk].append((0, 0, False))
-                    else:
-                        off = p_idx * uv_stride
-                        u_f = out_ur[off : off + n_b * kr].reshape(n_b, kr)
-                        v_f = out_vr[off : off + kr * n_b].reshape(kr, n_b)
-                        uv_by_i[i].append((j, u_f, v_f))
-                        cls_records[pk].append((kr, c_stor * kr * (2 * n_b), False))
             else:
-                out_ur = np.empty(n_qp * uv_stride, dtype=np.float64)
-                out_ui = np.empty(n_qp * uv_stride, dtype=np.float64)
-                out_vr = np.empty(n_qp * uv_stride, dtype=np.float64)
-                out_vi = np.empty(n_qp * uv_stride, dtype=np.float64)
-                lib.bbq_rrqr_compress_blocks_c128(
-                    n_qp,
-                    n_b,
-                    max_k_c,
-                    float(0.25 * tol),
-                    _i32p(do_comp),
-                    _f64p(ref_nrms),
-                    _f64p(qp_re),
-                    _f64p(qp_im),
-                    _i32p(out_ranks),
-                    _f64p(out_ur),
-                    _f64p(out_ui),
-                    _f64p(out_vr),
-                    _f64p(out_vi),
-                    self.n_threads,
-                )
-                for p_idx, (i, j, pk) in enumerate(quad_pairs):
-                    kr = int(out_ranks[p_idx])
-                    if kr < 0 or kr * (2 * n_b) >= dense_thresh:
-                        blk = qp_re[p_idx] + 1j * qp_im[p_idx]
-                        dense_by_i[i].append((j, blk))
-                        cls_records[pk].append((n_b, c_stor * n_b * n_b, True))
-                    elif kr == 0:
-                        cls_records[pk].append((0, 0, False))
-                    else:
-                        off = p_idx * uv_stride
-                        u_f = (
-                            out_ur[off : off + n_b * kr]
-                            + 1j * out_ui[off : off + n_b * kr]
-                        ).reshape(n_b, kr)
-                        v_f = (
-                            out_vr[off : off + kr * n_b]
-                            + 1j * out_vi[off : off + kr * n_b]
-                        ).reshape(kr, n_b)
-                        uv_by_i[i].append((j, u_f, v_f))
-                        cls_records[pk].append((kr, c_stor * kr * (2 * n_b), False))
-        else:
-            for p_idx, (i, j, pk) in enumerate(quad_pairs):
-                blk = (qp_re[p_idx] + 1j * qp_im[p_idx]) if is_cplx else qp_re[p_idx]
-                if (
-                    compression == "dense"
-                    or pk == "edge_sharing"
-                    or compression == "ball_p2l_l2p"
-                ):
-                    dense_by_i[i].append((j, blk))
-                    cls_records[pk].append((n_b, c_stor * n_b * n_b, True))
-                else:
-                    # Pure-NumPy fallback when compiled library is disabled
-                    u_f, v_f, k_r, is_d = _randomized_or_exact_svd_compress(
-                        blk,
-                        tol=0.25 * tol,
-                        ref_norm=float(patch_norms[i]),
-                        dense_breakeven=self.dense_breakeven,
+                for p_idx, (i, j, _) in enumerate(c_pairs):
+                    us, vs, ds, dl = closest_point_on_patch_batch(
+                        surface.panel_nodes[i],
+                        surface.panel_nodes[j],
+                        surface.gl_x,
+                        n_iter=8,
                     )
-                    if is_d or v_f is None:
-                        dense_by_i[i].append((j, blk))
-                        cls_records[pk].append((n_b, c_stor * n_b * n_b, True))
-                    elif k_r == 0:
-                        cls_records[pk].append((0, 0, False))
+                    c_u0[p_idx], c_v0[p_idx], c_dist[p_idx], c_del[p_idx] = (
+                        us,
+                        vs,
+                        ds,
+                        dl,
+                    )
+
+            # If already over memory budget, route entire chunk to matrix-free
+            # streaming without allocating dense (nc, n_b, n_b) block buffers!
+            if budget > 0 and stored_bytes >= budget:
+                self.memory_capped = True
+                self.n_streaming_near_pairs += nc
+                pi_g = np.broadcast_to(c_tgt[:, None], (nc, n_b))
+                pj_g = np.broadcast_to(c_src[:, None], (nc, n_b))
+                na_g = np.broadcast_to(node_idx_1d[None, :], (nc, n_b))
+                m_sm = c_del >= d_mid_cut
+                m_mid = (~m_sm) & (c_del >= d_sinh_cut)
+                m_sh = c_del < d_sinh_cut
+                stream_sm_i.append(pi_g[m_sm])
+                stream_sm_j.append(pj_g[m_sm])
+                stream_sm_a.append(na_g[m_sm])
+                stream_mid_i.append(pi_g[m_mid])
+                stream_mid_j.append(pj_g[m_mid])
+                stream_mid_a.append(na_g[m_mid])
+                stream_sh_i.append(pi_g[m_sh])
+                stream_sh_j.append(pj_g[m_sh])
+                stream_sh_a.append(na_g[m_sh])
+                stream_sh_u.append(c_u0[m_sh])
+                stream_sh_v.append(c_v0[m_sh])
+                stream_sh_d.append(np.maximum(c_del[m_sh], 1e-6))
+                for _, _, pk in c_pairs:
+                    cls_records[pk].append((0, 0, False))
+                continue
+
+            c_re = np.empty((nc, n_b, n_b), dtype=np.float64)
+            c_im = (
+                np.empty((nc, n_b, n_b), dtype=np.float64)
+                if is_cplx
+                else np.empty(0, dtype=np.float64)
+            )
+            if lib is not None:
+                if not is_cplx:
+                    lib.bbq_build_pair_blocks_f64(
+                        nc,
+                        q,
+                        q_mid,
+                        n_sinh,
+                        sinh_pw,
+                        d_sinh_cut,
+                        d_mid_cut,
+                        spec.kernel_code,
+                        float(spec.param),
+                        float(bc.real),
+                        float(gc.real),
+                        _f64p(surface.gl_x),
+                        _f64p(bary_w),
+                        _f64p(gl_n),
+                        _f64p(gw_n),
+                        _i32p(c_tgt),
+                        _i32p(c_src),
+                        _f64p(c_u0),
+                        _f64p(c_v0),
+                        _f64p(c_del),
+                        _f64p(surface.panel_nodes),
+                        _f64p(surface.panel_normals),
+                        _f64p(surface.panel_weights),
+                        _f64p(mid_nodes),
+                        _f64p(mid_nrms),
+                        _f64p(mid_wts),
+                        _f64p(mid_l1d),
+                        _f64p(c_re),
+                        self.n_threads,
+                    )
+                elif spec.family == "helmholtz":
+                    lib.bbq_build_pair_blocks_c128(
+                        nc,
+                        q,
+                        q_mid,
+                        n_sinh,
+                        sinh_pw,
+                        d_sinh_cut,
+                        d_mid_cut,
+                        float(spec.param),
+                        float(bc.real),
+                        float(bc.imag),
+                        float(gc.real),
+                        float(gc.imag),
+                        _f64p(surface.gl_x),
+                        _f64p(bary_w),
+                        _f64p(gl_n),
+                        _f64p(gw_n),
+                        _i32p(c_tgt),
+                        _i32p(c_src),
+                        _f64p(c_u0),
+                        _f64p(c_v0),
+                        _f64p(c_del),
+                        _f64p(surface.panel_nodes),
+                        _f64p(surface.panel_normals),
+                        _f64p(surface.panel_weights),
+                        _f64p(mid_nodes),
+                        _f64p(mid_nrms),
+                        _f64p(mid_wts),
+                        _f64p(mid_l1d),
+                        _f64p(c_re),
+                        _f64p(c_im),
+                        self.n_threads,
+                    )
+                else:
+                    self._build_pair_blocks_numpy(
+                        c_pairs,
+                        n_sinh,
+                        sinh_pw,
+                        d_sinh_cut,
+                        d_mid_cut,
+                        mid_l1d,
+                        mid_nodes,
+                        mid_nrms,
+                        mid_wts,
+                        c_u0,
+                        c_v0,
+                        c_del,
+                        c_re,
+                        c_im,
+                    )
+            else:
+                self._build_pair_blocks_numpy(
+                    c_pairs,
+                    n_sinh,
+                    sinh_pw,
+                    d_sinh_cut,
+                    d_mid_cut,
+                    mid_l1d,
+                    mid_nodes,
+                    mid_nrms,
+                    mid_wts,
+                    c_u0,
+                    c_v0,
+                    c_del,
+                    c_re,
+                    c_im,
+                )
+
+            def _route_pair_to_stream(
+                p_idx_loc: int,
+                i_loc: int,
+                j_loc: int,
+                del_arr: np.ndarray = c_del,
+                u0_arr: np.ndarray = c_u0,
+                v0_arr: np.ndarray = c_v0,
+            ) -> None:
+                self.memory_capped = True
+                self.n_streaming_near_pairs += 1
+                del_row = del_arr[p_idx_loc]
+                m_sm_r = del_row >= d_mid_cut
+                m_mid_r = (~m_sm_r) & (del_row >= d_sinh_cut)
+                m_sh_r = del_row < d_sinh_cut
+                if np.any(m_sm_r):
+                    k_n = int(np.sum(m_sm_r))
+                    stream_sm_i.append(np.full(k_n, i_loc, dtype=np.int32))
+                    stream_sm_j.append(np.full(k_n, j_loc, dtype=np.int32))
+                    stream_sm_a.append(node_idx_1d[m_sm_r])
+                if np.any(m_mid_r):
+                    k_n = int(np.sum(m_mid_r))
+                    stream_mid_i.append(np.full(k_n, i_loc, dtype=np.int32))
+                    stream_mid_j.append(np.full(k_n, j_loc, dtype=np.int32))
+                    stream_mid_a.append(node_idx_1d[m_mid_r])
+                if np.any(m_sh_r):
+                    k_n = int(np.sum(m_sh_r))
+                    stream_sh_i.append(np.full(k_n, i_loc, dtype=np.int32))
+                    stream_sh_j.append(np.full(k_n, j_loc, dtype=np.int32))
+                    stream_sh_a.append(node_idx_1d[m_sh_r])
+                    stream_sh_u.append(u0_arr[p_idx_loc, m_sh_r])
+                    stream_sh_v.append(v0_arr[p_idx_loc, m_sh_r])
+                    stream_sh_d.append(np.maximum(del_row[m_sh_r], 1e-6))
+
+            if compression in ("adaptive_svd", "ball_p2l_l2p") and lib is not None:
+                do_comp = np.ascontiguousarray(
+                    [0 if pk == "edge_sharing" else 1 for _, _, pk in c_pairs],
+                    dtype=np.int32,
+                )
+                ref_nrms = np.ascontiguousarray(
+                    [float(patch_norms[i]) for i, _, _ in c_pairs],
+                    dtype=np.float64,
+                )
+                out_ranks = np.full(nc, -1, dtype=np.int32)
+                if not is_cplx:
+                    out_ur = np.empty(nc * uv_stride, dtype=np.float64)
+                    out_vr = np.empty(nc * uv_stride, dtype=np.float64)
+                    lib.bbq_rrqr_compress_blocks_f64(
+                        nc,
+                        n_b,
+                        max_k_c,
+                        float(0.25 * tol),
+                        _i32p(do_comp),
+                        _f64p(ref_nrms),
+                        _f64p(c_re),
+                        _i32p(out_ranks),
+                        _f64p(out_ur),
+                        _f64p(out_vr),
+                        self.n_threads,
+                    )
+                    for p_idx, (i, j, pk) in enumerate(c_pairs):
+                        kr = int(out_ranks[p_idx])
+                        if kr < 0 or kr * (2 * n_b) >= dense_thresh:
+                            add_b = pair_dense_bytes
+                            if budget > 0 and stored_bytes + add_b > budget:
+                                _route_pair_to_stream(p_idx, i, j)
+                                cls_records[pk].append((0, 0, False))
+                            else:
+                                dense_by_i[i].append((j, c_re[p_idx].copy()))
+                                stored_bytes += add_b
+                                cls_records[pk].append(
+                                    (n_b, c_stor * n_b * n_b, True)
+                                )
+                        elif kr == 0:
+                            cls_records[pk].append((0, 0, False))
+                        else:
+                            add_b = c_stor * kr * (2 * n_b) * 8
+                            if budget > 0 and stored_bytes + add_b > budget:
+                                _route_pair_to_stream(p_idx, i, j)
+                                cls_records[pk].append((0, 0, False))
+                            else:
+                                off = p_idx * uv_stride
+                                u_f = (
+                                    out_ur[off : off + n_b * kr]
+                                    .reshape(n_b, kr)
+                                    .copy()
+                                )
+                                v_f = (
+                                    out_vr[off : off + kr * n_b]
+                                    .reshape(kr, n_b)
+                                    .copy()
+                                )
+                                uv_by_i[i].append((j, u_f, v_f))
+                                stored_bytes += add_b
+                                cls_records[pk].append(
+                                    (kr, c_stor * kr * (2 * n_b), False)
+                                )
+                else:
+                    out_ur = np.empty(nc * uv_stride, dtype=np.float64)
+                    out_ui = np.empty(nc * uv_stride, dtype=np.float64)
+                    out_vr = np.empty(nc * uv_stride, dtype=np.float64)
+                    out_vi = np.empty(nc * uv_stride, dtype=np.float64)
+                    lib.bbq_rrqr_compress_blocks_c128(
+                        nc,
+                        n_b,
+                        max_k_c,
+                        float(0.25 * tol),
+                        _i32p(do_comp),
+                        _f64p(ref_nrms),
+                        _f64p(c_re),
+                        _f64p(c_im),
+                        _i32p(out_ranks),
+                        _f64p(out_ur),
+                        _f64p(out_ui),
+                        _f64p(out_vr),
+                        _f64p(out_vi),
+                        self.n_threads,
+                    )
+                    for p_idx, (i, j, pk) in enumerate(c_pairs):
+                        kr = int(out_ranks[p_idx])
+                        if kr < 0 or kr * (2 * n_b) >= dense_thresh:
+                            add_b = pair_dense_bytes
+                            if budget > 0 and stored_bytes + add_b > budget:
+                                _route_pair_to_stream(p_idx, i, j)
+                                cls_records[pk].append((0, 0, False))
+                            else:
+                                blk = c_re[p_idx] + 1j * c_im[p_idx]
+                                dense_by_i[i].append((j, blk))
+                                stored_bytes += add_b
+                                cls_records[pk].append(
+                                    (n_b, c_stor * n_b * n_b, True)
+                                )
+                        elif kr == 0:
+                            cls_records[pk].append((0, 0, False))
+                        else:
+                            add_b = c_stor * kr * (2 * n_b) * 8
+                            if budget > 0 and stored_bytes + add_b > budget:
+                                _route_pair_to_stream(p_idx, i, j)
+                                cls_records[pk].append((0, 0, False))
+                            else:
+                                off = p_idx * uv_stride
+                                u_f = (
+                                    out_ur[off : off + n_b * kr]
+                                    + 1j * out_ui[off : off + n_b * kr]
+                                ).reshape(n_b, kr)
+                                v_f = (
+                                    out_vr[off : off + kr * n_b]
+                                    + 1j * out_vi[off : off + kr * n_b]
+                                ).reshape(kr, n_b)
+                                uv_by_i[i].append((j, u_f, v_f))
+                                stored_bytes += add_b
+                                cls_records[pk].append(
+                                    (kr, c_stor * kr * (2 * n_b), False)
+                                )
+            else:
+                for p_idx, (i, j, pk) in enumerate(c_pairs):
+                    blk = (
+                        (c_re[p_idx] + 1j * c_im[p_idx])
+                        if is_cplx
+                        else c_re[p_idx].copy()
+                    )
+                    if compression == "dense" or pk == "edge_sharing":
+                        add_b = pair_dense_bytes
+                        if budget > 0 and stored_bytes + add_b > budget:
+                            _route_pair_to_stream(p_idx, i, j)
+                            cls_records[pk].append((0, 0, False))
+                        else:
+                            dense_by_i[i].append((j, blk))
+                            stored_bytes += add_b
+                            cls_records[pk].append((n_b, c_stor * n_b * n_b, True))
                     else:
-                        uv_by_i[i].append((j, u_f, v_f))
-                        fl_uv = c_stor * k_r * (2 * n_b)
-                        cls_records[pk].append((k_r, fl_uv, False))
+                        u_f, v_f, k_r, is_d = _randomized_or_exact_svd_compress(
+                            blk,
+                            tol=0.25 * tol,
+                            ref_norm=float(patch_norms[i]),
+                            dense_breakeven=self.dense_breakeven,
+                        )
+                        if is_d or v_f is None:
+                            add_b = pair_dense_bytes
+                            if budget > 0 and stored_bytes + add_b > budget:
+                                _route_pair_to_stream(p_idx, i, j)
+                                cls_records[pk].append((0, 0, False))
+                            else:
+                                dense_by_i[i].append((j, blk))
+                                stored_bytes += add_b
+                                cls_records[pk].append(
+                                    (n_b, c_stor * n_b * n_b, True)
+                                )
+                        elif k_r == 0:
+                            cls_records[pk].append((0, 0, False))
+                        else:
+                            add_b = c_stor * k_r * (2 * n_b) * 8
+                            if budget > 0 and stored_bytes + add_b > budget:
+                                _route_pair_to_stream(p_idx, i, j)
+                                cls_records[pk].append((0, 0, False))
+                            else:
+                                uv_by_i[i].append((j, u_f, v_f))
+                                stored_bytes += add_b
+                                fl_uv = c_stor * k_r * (2 * n_b)
+                                cls_records[pk].append((k_r, fl_uv, False))
+
+        # Pack optional streaming overflow pairs into compact CSR task lists
+        if self.n_streaming_near_pairs > 0:
+            s_sh_i = (
+                np.concatenate(stream_sh_i)
+                if stream_sh_i
+                else np.empty(0, dtype=np.int32)
+            )
+            s_sh_a = (
+                np.concatenate(stream_sh_a)
+                if stream_sh_a
+                else np.empty(0, dtype=np.int32)
+            )
+            s_sh_j = (
+                np.concatenate(stream_sh_j)
+                if stream_sh_j
+                else np.empty(0, dtype=np.int32)
+            )
+            s_sh_u = (
+                np.concatenate(stream_sh_u)
+                if stream_sh_u
+                else np.empty(0, dtype=np.float64)
+            )
+            s_sh_v = (
+                np.concatenate(stream_sh_v)
+                if stream_sh_v
+                else np.empty(0, dtype=np.float64)
+            )
+            s_sh_d = (
+                np.concatenate(stream_sh_d)
+                if stream_sh_d
+                else np.empty(0, dtype=np.float64)
+            )
+            s_mid_i = (
+                np.concatenate(stream_mid_i)
+                if stream_mid_i
+                else np.empty(0, dtype=np.int32)
+            )
+            s_mid_a = (
+                np.concatenate(stream_mid_a)
+                if stream_mid_a
+                else np.empty(0, dtype=np.int32)
+            )
+            s_mid_j = (
+                np.concatenate(stream_mid_j)
+                if stream_mid_j
+                else np.empty(0, dtype=np.int32)
+            )
+            s_sm_i = (
+                np.concatenate(stream_sm_i)
+                if stream_sm_i
+                else np.empty(0, dtype=np.int32)
+            )
+            s_sm_a = (
+                np.concatenate(stream_sm_a)
+                if stream_sm_a
+                else np.empty(0, dtype=np.int32)
+            )
+            s_sm_j = (
+                np.concatenate(stream_sm_j)
+                if stream_sm_j
+                else np.empty(0, dtype=np.int32)
+            )
+            self._stream_sinh_ptr, sh_p = _pack_csr_row_tasks(
+                n_p, s_sh_i, s_sh_a, s_sh_j, s_sh_u, s_sh_v, s_sh_d
+            )
+            (
+                self._stream_sinh_tgt_loc,
+                self._stream_sinh_src_pan,
+                self._stream_sinh_u0,
+                self._stream_sinh_v0,
+                self._stream_sinh_del,
+            ) = sh_p
+            self._stream_mid_ptr, mid_p = _pack_csr_row_tasks(
+                n_p, s_mid_i, s_mid_a, s_mid_j
+            )
+            self._stream_mid_tgt_loc, self._stream_mid_src_pan = mid_p
+            self._stream_sm_ptr, sm_p = _pack_csr_row_tasks(
+                n_p, s_sm_i, s_sm_a, s_sm_j
+            )
+            self._stream_sm_tgt_loc, self._stream_sm_src_pan = sm_p
+            self._mid_x = np.ascontiguousarray(
+                mid_nodes[:, :, 0].ravel(), dtype=np.float64
+            )
+            self._mid_y = np.ascontiguousarray(
+                mid_nodes[:, :, 1].ravel(), dtype=np.float64
+            )
+            self._mid_z = np.ascontiguousarray(
+                mid_nodes[:, :, 2].ravel(), dtype=np.float64
+            )
+            self._mid_nx = np.ascontiguousarray(
+                mid_nrms[:, :, 0].ravel(), dtype=np.float64
+            )
+            self._mid_ny = np.ascontiguousarray(
+                mid_nrms[:, :, 1].ravel(), dtype=np.float64
+            )
+            self._mid_nz = np.ascontiguousarray(
+                mid_nrms[:, :, 2].ravel(), dtype=np.float64
+            )
+        else:
+            empty_i32 = np.empty(0, dtype=np.int32)
+            empty_f64 = np.empty(0, dtype=np.float64)
+            z_ptr = np.zeros(n_p + 1, dtype=np.int32)
+            self._stream_sinh_ptr = z_ptr
+            self._stream_sinh_tgt_loc = empty_i32
+            self._stream_sinh_src_pan = empty_i32
+            self._stream_sinh_u0 = empty_f64
+            self._stream_sinh_v0 = empty_f64
+            self._stream_sinh_del = empty_f64
+            self._stream_mid_ptr = z_ptr
+            self._stream_mid_tgt_loc = empty_i32
+            self._stream_mid_src_pan = empty_i32
+            self._stream_sm_ptr = z_ptr
+            self._stream_sm_tgt_loc = empty_i32
+            self._stream_sm_src_pan = empty_i32
+            self._mid_x = empty_f64
+            self._mid_y = empty_f64
+            self._mid_z = empty_f64
+            self._mid_nx = empty_f64
+            self._mid_ny = empty_f64
+            self._mid_nz = empty_f64
 
         # Pack accepted analytic ball_p2l_l2p pairs (ZERO SVD!)
         for i, j, p_ij, pk in bp_accepted:
@@ -10581,11 +5526,12 @@ class HybridPrecomputeBBQ:
         for i in range(n_p):
             for j, blk in dense_by_i[i]:
                 d_src_list.append(j)
+                # Store transposed (source-col major) for unit-stride AVX AXPY
                 if is_cplx:
-                    d_re[d_pos] = blk.real
-                    d_im[d_pos] = blk.imag
+                    d_re[d_pos] = np.real(blk).T
+                    d_im[d_pos] = np.imag(blk).T
                 else:
-                    d_re[d_pos] = blk
+                    d_re[d_pos] = blk.T
                 d_pos += 1
             d_ptr[i + 1] = d_pos
         self._d_ptr = d_ptr
@@ -10626,15 +5572,15 @@ class HybridPrecomputeBBQ:
         uv_v_all = (
             np.concatenate(uv_v_chunks) if uv_v_chunks else np.empty(0, dtype=dt)
         )
-        self._uv_ur = np.ascontiguousarray(uv_u_all.real, dtype=np.float64)
+        self._uv_ur = np.ascontiguousarray(np.real(uv_u_all), dtype=np.float64)
         self._uv_ui = (
-            np.ascontiguousarray(uv_u_all.imag, dtype=np.float64)
+            np.ascontiguousarray(np.imag(uv_u_all), dtype=np.float64)
             if is_cplx
             else np.empty(0, dtype=np.float64)
         )
-        self._uv_vr = np.ascontiguousarray(uv_v_all.real, dtype=np.float64)
+        self._uv_vr = np.ascontiguousarray(np.real(uv_v_all), dtype=np.float64)
         self._uv_vi = (
-            np.ascontiguousarray(uv_v_all.imag, dtype=np.float64)
+            np.ascontiguousarray(np.imag(uv_v_all), dtype=np.float64)
             if is_cplx
             else np.empty(0, dtype=np.float64)
         )
@@ -10642,6 +5588,7 @@ class HybridPrecomputeBBQ:
         # Release temporary dense/RRQR assembly buffers cleanly (preconditioner
         # and NumPy fallback read directly from packed CSR arrays)
         self._bp_by_i = bp_by_i
+        self._build_loopty_hybrid_views()
 
         # Compute exact per-pair-class diagnostics
         n_nodes = max(surface.n_nodes, 1)
@@ -10807,6 +5754,651 @@ class HybridPrecomputeBBQ:
         self.total_runtime_near_kernel_evals = 0
         self.n_applies = 0
 
+    def _apply_streaming_near_add(
+        self,
+        dens: np.ndarray,
+        out_r: np.ndarray,
+        out_i: np.ndarray | None,
+        *,
+        nt: int,
+    ) -> int:
+        """Add on-the-fly streaming overflow near pairs when memory-capped."""
+        if self.n_streaming_near_pairs == 0:
+            return 0
+        surf = self.surface
+        n_p, n_b, q = surf.n_panels, surf.n_b, surf.quad_order
+        is_c = out_i is not None
+        lib = _get_bbq_fast_lib() if self.use_compiled else None
+        ke_sinh = np.zeros(1, dtype=np.int64)
+        ke_mid = np.zeros(1, dtype=np.int64)
+        ke_sm = np.zeros(1, dtype=np.int64)
+        sw = dens * surf.quad_weights
+        bc = complex(self.spec.beta_dl)
+        gc = complex(self.spec.gamma_sl)
+
+        def _upsample_mid(d_pan: np.ndarray) -> np.ndarray:
+            grid = d_pan.reshape(n_p, q, q)
+            tmp = np.matmul(self._mid_l1d[None, :, :], grid)
+            out_u = np.matmul(tmp, self._mid_l1d.T[None, :, :])
+            return out_u.reshape(n_p, self._m_mid) * self._mid_weights
+
+        if not is_c and lib is not None:
+            d_r = np.ascontiguousarray(dens, dtype=np.float64)
+            sw_r = np.ascontiguousarray(sw, dtype=np.float64)
+            b_dl = float(bc.real)
+            g_sl = float(gc.real)
+            if self._stream_sinh_tgt_loc.size > 0:
+                lib.bbq_touching_sinh_apply_f64(
+                    n_p,
+                    q,
+                    self._n_sinh,
+                    self._sinh_pw,
+                    self.spec.kernel_code,
+                    float(self.spec.param),
+                    b_dl,
+                    g_sl,
+                    _f64p(surf.gl_x),
+                    _f64p(self._bary_w),
+                    _f64p(self._gl_n),
+                    _f64p(self._gw_n),
+                    _i32p(self._stream_sinh_ptr),
+                    _i32p(self._stream_sinh_tgt_loc),
+                    _i32p(self._stream_sinh_src_pan),
+                    _f64p(self._stream_sinh_u0),
+                    _f64p(self._stream_sinh_v0),
+                    _f64p(self._stream_sinh_del),
+                    _f64p(surf.panel_nodes),
+                    _f64p(d_r),
+                    _f64p(out_r),
+                    _i64p(ke_sinh),
+                    nt,
+                )
+            if self._stream_mid_tgt_loc.size > 0:
+                mid_sw = np.ascontiguousarray(
+                    _upsample_mid(d_r).ravel(), dtype=np.float64
+                )
+                _loopty_bbq_smooth_rows_apply_f64(
+                    n_p,
+                    n_b,
+                    self._m_mid,
+                    self.spec.kernel_code,
+                    float(self.spec.param),
+                    b_dl,
+                    g_sl,
+                    _i32p(self._stream_mid_ptr),
+                    _i32p(self._stream_mid_tgt_loc),
+                    _i32p(self._stream_mid_src_pan),
+                    _f64p(self._octree._sx),
+                    _f64p(self._octree._sy),
+                    _f64p(self._octree._sz),
+                    _f64p(self._mid_x),
+                    _f64p(self._mid_y),
+                    _f64p(self._mid_z),
+                    _f64p(self._mid_nx),
+                    _f64p(self._mid_ny),
+                    _f64p(self._mid_nz),
+                    _f64p(mid_sw),
+                    _f64p(out_r),
+                    _i64p(ke_mid),
+                    nt,
+                )
+            if self._stream_sm_tgt_loc.size > 0:
+                _loopty_bbq_smooth_rows_apply_f64(
+                    n_p,
+                    n_b,
+                    n_b,
+                    self.spec.kernel_code,
+                    float(self.spec.param),
+                    b_dl,
+                    g_sl,
+                    _i32p(self._stream_sm_ptr),
+                    _i32p(self._stream_sm_tgt_loc),
+                    _i32p(self._stream_sm_src_pan),
+                    _f64p(self._octree._sx),
+                    _f64p(self._octree._sy),
+                    _f64p(self._octree._sz),
+                    _f64p(self._octree._sx),
+                    _f64p(self._octree._sy),
+                    _f64p(self._octree._sz),
+                    _f64p(self._octree._snx),
+                    _f64p(self._octree._sny),
+                    _f64p(self._octree._snz),
+                    _f64p(sw_r),
+                    _f64p(out_r),
+                    _i64p(ke_sm),
+                    nt,
+                )
+            return int(ke_sinh[0] + ke_mid[0] + ke_sm[0])
+
+        if is_c and lib is not None and self.spec.family == "helmholtz":
+            assert out_i is not None
+            d_c = np.ascontiguousarray(dens, dtype=np.complex128)
+            d_r = np.ascontiguousarray(d_c.real, dtype=np.float64)
+            d_i = np.ascontiguousarray(d_c.imag, dtype=np.float64)
+            sw_c = np.ascontiguousarray(sw, dtype=np.complex128)
+            sw_r = np.ascontiguousarray(sw_c.real, dtype=np.float64)
+            sw_i = np.ascontiguousarray(sw_c.imag, dtype=np.float64)
+            if self._stream_sinh_tgt_loc.size > 0:
+                lib.bbq_touching_sinh_apply_c128(
+                    n_p,
+                    q,
+                    self._n_sinh,
+                    self._sinh_pw,
+                    float(self.spec.param),
+                    float(bc.real),
+                    float(bc.imag),
+                    float(gc.real),
+                    float(gc.imag),
+                    _f64p(surf.gl_x),
+                    _f64p(self._bary_w),
+                    _f64p(self._gl_n),
+                    _f64p(self._gw_n),
+                    _i32p(self._stream_sinh_ptr),
+                    _i32p(self._stream_sinh_tgt_loc),
+                    _i32p(self._stream_sinh_src_pan),
+                    _f64p(self._stream_sinh_u0),
+                    _f64p(self._stream_sinh_v0),
+                    _f64p(self._stream_sinh_del),
+                    _f64p(surf.panel_nodes),
+                    _f64p(d_r),
+                    _f64p(d_i),
+                    _f64p(out_r),
+                    _f64p(out_i),
+                    _i64p(ke_sinh),
+                    nt,
+                )
+            if self._stream_mid_tgt_loc.size > 0:
+                mid_sw = _upsample_mid(d_c).ravel()
+                mid_sw_r = np.ascontiguousarray(np.real(mid_sw), dtype=np.float64)
+                mid_sw_i = np.ascontiguousarray(np.imag(mid_sw), dtype=np.float64)
+                _loopty_bbq_smooth_rows_apply_c128(
+                    n_p,
+                    n_b,
+                    self._m_mid,
+                    float(self.spec.param),
+                    float(bc.real),
+                    float(bc.imag),
+                    float(gc.real),
+                    float(gc.imag),
+                    _i32p(self._stream_mid_ptr),
+                    _i32p(self._stream_mid_tgt_loc),
+                    _i32p(self._stream_mid_src_pan),
+                    _f64p(self._octree._sx),
+                    _f64p(self._octree._sy),
+                    _f64p(self._octree._sz),
+                    _f64p(self._mid_x),
+                    _f64p(self._mid_y),
+                    _f64p(self._mid_z),
+                    _f64p(self._mid_nx),
+                    _f64p(self._mid_ny),
+                    _f64p(self._mid_nz),
+                    _f64p(mid_sw_r),
+                    _f64p(mid_sw_i),
+                    _f64p(out_r),
+                    _f64p(out_i),
+                    _i64p(ke_mid),
+                    nt,
+                )
+            if self._stream_sm_tgt_loc.size > 0:
+                _loopty_bbq_smooth_rows_apply_c128(
+                    n_p,
+                    n_b,
+                    n_b,
+                    float(self.spec.param),
+                    float(bc.real),
+                    float(bc.imag),
+                    float(gc.real),
+                    float(gc.imag),
+                    _i32p(self._stream_sm_ptr),
+                    _i32p(self._stream_sm_tgt_loc),
+                    _i32p(self._stream_sm_src_pan),
+                    _f64p(self._octree._sx),
+                    _f64p(self._octree._sy),
+                    _f64p(self._octree._sz),
+                    _f64p(self._octree._sx),
+                    _f64p(self._octree._sy),
+                    _f64p(self._octree._sz),
+                    _f64p(self._octree._snx),
+                    _f64p(self._octree._sny),
+                    _f64p(self._octree._snz),
+                    _f64p(sw_r),
+                    _f64p(sw_i),
+                    _f64p(out_r),
+                    _f64p(out_i),
+                    _i64p(ke_sm),
+                    nt,
+                )
+            return int(ke_sinh[0] + ke_mid[0] + ke_sm[0])
+
+        # Pure-NumPy streaming fallback
+        from volumential.fmm.compressed_bbq import _eval_separable_sinh_row
+
+        dt = np.complex128 if is_c else np.float64
+        d_arr = dens.astype(dt, copy=False).reshape(n_p, n_b)
+        sw_pan = sw.astype(dt, copy=False).reshape(n_p, n_b)
+        mid_sw_pan = _upsample_mid(d_arr)
+        b_v: Any = bc if is_c else float(bc.real)
+        g_v: Any = gc if is_c else float(gc.real)
+        tot_ke = 0
+        for i in range(n_p):
+            s0 = int(self._stream_sm_ptr[i])
+            s1 = int(self._stream_sm_ptr[i + 1])
+            for k in range(s0, s1):
+                a = int(self._stream_sm_tgt_loc[k])
+                j = int(self._stream_sm_src_pan[k])
+                xa = surf.panel_nodes[i, a : a + 1]
+                val = 0.0 + 0.0j if is_c else 0.0
+                for coeff, lk in ((b_v, "double"), (g_v, "single")):
+                    if abs(coeff) == 0.0:
+                        continue
+                    ks = BBQKernelSpec(
+                        self.spec.family,
+                        "double" if lk == "double" else "single",
+                        self.spec.param,
+                    )
+                    kv = eval_windowed_kernel(
+                        xa - surf.panel_nodes[j],
+                        surf.panel_normals[j] if lk == "double" else None,
+                        ks,
+                        part="full",
+                    )
+                    val += coeff * np.dot(kv, sw_pan[j])
+                tot_ke += n_b
+                if is_c and out_i is not None:
+                    out_r[i * n_b + a] += float(np.real(val))
+                    out_i[i * n_b + a] += float(np.imag(val))
+                else:
+                    out_r[i * n_b + a] += float(np.real(val))
+            for k in range(
+                int(self._stream_mid_ptr[i]), int(self._stream_mid_ptr[i + 1])
+            ):
+                a = int(self._stream_mid_tgt_loc[k])
+                j = int(self._stream_mid_src_pan[k])
+                xa = surf.panel_nodes[i, a : a + 1]
+                val = 0.0 + 0.0j if is_c else 0.0
+                for coeff, lk in ((b_v, "double"), (g_v, "single")):
+                    if abs(coeff) == 0.0:
+                        continue
+                    ks = BBQKernelSpec(
+                        self.spec.family,
+                        "double" if lk == "double" else "single",
+                        self.spec.param,
+                    )
+                    kv = eval_windowed_kernel(
+                        xa - self._mid_nodes[j],
+                        self._mid_nrms[j] if lk == "double" else None,
+                        ks,
+                        part="full",
+                    )
+                    val += coeff * np.dot(kv, mid_sw_pan[j])
+                tot_ke += self._m_mid
+                if is_c and out_i is not None:
+                    out_r[i * n_b + a] += float(np.real(val))
+                    out_i[i * n_b + a] += float(np.imag(val))
+                else:
+                    out_r[i * n_b + a] += float(np.real(val))
+            for k in range(
+                int(self._stream_sinh_ptr[i]), int(self._stream_sinh_ptr[i + 1])
+            ):
+                a = int(self._stream_sinh_tgt_loc[k])
+                j = int(self._stream_sinh_src_pan[k])
+                y_mat = np.ascontiguousarray(surf.panel_nodes[j].reshape(q, q * 3))
+                val = 0.0 + 0.0j if is_c else 0.0
+                for coeff, lk in ((b_v, "double"), (g_v, "single")):
+                    if abs(coeff) == 0.0:
+                        continue
+                    ks = BBQKernelSpec(
+                        self.spec.family,
+                        "double" if lk == "double" else "single",
+                        self.spec.param,
+                    )
+                    rv, nq_used, _ = _eval_separable_sinh_row(
+                        surf.panel_nodes[i, a],
+                        y_mat,
+                        surf.gl_x,
+                        float(self._stream_sinh_u0[k]),
+                        float(self._stream_sinh_v0[k]),
+                        float(self._stream_sinh_del[k]),
+                        ks,
+                        part="full",
+                        n_pts=self._n_sinh,
+                        panel_width=self._sinh_pw,
+                    )
+                    val += coeff * np.dot(rv, d_arr[j])
+                    tot_ke += int(nq_used)
+                if is_c and out_i is not None:
+                    out_r[i * n_b + a] += float(np.real(val))
+                    out_i[i * n_b + a] += float(np.imag(val))
+                else:
+                    out_r[i * n_b + a] += float(np.real(val))
+        return tot_ke
+
+    def _build_loopty_hybrid_views(self) -> None:
+        """Build zero-copy Loopty CSR views for dense, UV, and ball-P2L stages."""
+        n_p, n_b = self.surface.n_panels, self.surface.n_b
+        is_c = self.spec.is_complex
+
+        # 1. Dense CSR views (zero copy; _d_re/_d_im already stored transposed)
+        self._d_src_rows = _make_bbq_rows(self._d_ptr, self._d_src)
+        self._d_id_rows = _make_bbq_rows(
+            self._d_ptr, np.arange(self._d_src.size, dtype=np.int32)
+        )
+        self._bound_near_plans: dict[
+            tuple[bool, bool, bool, bool, bool], tuple[Any, ...]
+        ] = {}
+
+        # 2. Low-rank UV mode views (transpose U to unit-stride (r, n_b))
+        n_uv_modes = int(np.sum(self._uv_rank)) if self._uv_rank.size > 0 else 0
+        self._n_uv_modes = n_uv_modes
+        if n_uv_modes > 0:
+            uv_mode_src = np.ascontiguousarray(
+                np.repeat(self._uv_src, self._uv_rank), dtype=np.int32
+            )
+            uv_mode_src.setflags(write=False)
+            self._uv_mode_src = uv_mode_src
+            uv_ut_r = np.empty((n_uv_modes, n_b), dtype=np.float64)
+            uv_ut_i = (
+                np.empty((n_uv_modes, n_b), dtype=np.float64)
+                if is_c
+                else np.empty(0, dtype=np.float64)
+            )
+            uv_m_ptr = np.zeros(n_p + 1, dtype=np.int64)
+            pos = 0
+            for i in range(n_p):
+                us, ue = int(self._uv_ptr[i]), int(self._uv_ptr[i + 1])
+                for k in range(us, ue):
+                    r = int(self._uv_rank[k])
+                    u0 = int(self._uv_u_off[k])
+                    uv_ut_r[pos : pos + r] = self._uv_ur[u0 : u0 + n_b * r].reshape(
+                        n_b, r
+                    ).T
+                    if is_c:
+                        uv_ut_i[pos : pos + r] = self._uv_ui[
+                            u0 : u0 + n_b * r
+                        ].reshape(n_b, r).T
+                    pos += r
+                uv_m_ptr[i + 1] = pos
+            self._uv_ut_r = uv_ut_r
+            self._uv_ut_i = uv_ut_i
+            self._uv_mode_id_rows = _make_bbq_rows(
+                uv_m_ptr, np.arange(n_uv_modes, dtype=np.int32)
+            )
+        else:
+            self._uv_mode_src = np.empty(0, dtype=np.int32)
+            self._uv_ut_r = np.empty((0, n_b), dtype=np.float64)
+            self._uv_ut_i = np.empty((0, n_b), dtype=np.float64)
+            self._uv_mode_id_rows = None
+
+        # 3. Shared-ball P2L -> L2P CSR views
+        n_bp_rows = (
+            int(np.sum(self._bp_nmodes)) if self._bp_nmodes.size > 0 else 0
+        )
+        self._n_bp_rows = n_bp_rows
+        if n_bp_rows > 0:
+            bp_row_src = np.ascontiguousarray(
+                np.repeat(self._bp_src, self._bp_nmodes), dtype=np.int32
+            )
+            bp_row_src.setflags(write=False)
+            self._bp_row_src = bp_row_src
+            loc_panel_ptr = np.zeros(n_p + 1, dtype=np.int64)
+            for i in range(n_p):
+                bs, be = int(self._bp_ptr[i]), int(self._bp_ptr[i + 1])
+                mm = int(self._ball_max_modes[i]) if bs < be else 0
+                loc_panel_ptr[i + 1] = loc_panel_ptr[i] + mm
+            n_loc_tot = int(loc_panel_ptr[-1])
+            self._n_bp_loc = n_loc_tot
+            e_t_modes = np.empty((n_loc_tot, n_b), dtype=np.float64)
+            loc_row_lists: list[list[int]] = [[] for _ in range(n_loc_tot)]
+            row_cursor = 0
+            for i in range(n_p):
+                bs, be = int(self._bp_ptr[i]), int(self._bp_ptr[i + 1])
+                l0 = int(loc_panel_ptr[i])
+                l1 = int(loc_panel_ptr[i + 1])
+                mm = l1 - l0
+                if mm > 0:
+                    e0 = int(self._ball_e_off[i])
+                    e_t_modes[l0:l1] = self._ball_e[e0 : e0 + n_b * mm].reshape(
+                        n_b, mm
+                    ).T
+                for k in range(bs, be):
+                    nm = int(self._bp_nmodes[k])
+                    for m in range(nm):
+                        loc_row_lists[l0 + m].append(row_cursor + m)
+                    row_cursor += nm
+            loc_r_ptr = np.zeros(n_loc_tot + 1, dtype=np.int64)
+            loc_r_vals = np.empty(n_bp_rows, dtype=np.int32)
+            rpos = 0
+            for lid in range(n_loc_tot):
+                lst = loc_row_lists[lid]
+                ln = len(lst)
+                loc_r_vals[rpos : rpos + ln] = lst
+                rpos += ln
+                loc_r_ptr[lid + 1] = rpos
+            self._bp_e_t_modes = e_t_modes
+            self._bp_l2p_loc_rows = _make_bbq_rows(
+                loc_panel_ptr, np.arange(n_loc_tot, dtype=np.int32)
+            )
+            self._bp_loc_row_ids_rows = _make_bbq_rows(loc_r_ptr, loc_r_vals)
+        else:
+            self._n_bp_loc = 0
+            self._bp_row_src = np.empty(0, dtype=np.int32)
+            self._bp_e_t_modes = np.empty((0, n_b), dtype=np.float64)
+            self._bp_l2p_loc_rows = None
+            self._bp_loc_row_ids_rows = None
+
+    def _get_bound_near_plan(
+        self,
+        *,
+        is_c: bool,
+        par_p: bool,
+        par_uv: bool,
+        par_bp: bool,
+        par_loc: bool,
+    ) -> tuple[Any, ...]:
+        """Return cached zero-overhead bound Loopty near-field execution plan."""
+        key = (bool(is_c), bool(par_p), bool(par_uv), bool(par_bp), bool(par_loc))
+        plan = self._bound_near_plans.get(key)
+        if plan is not None:
+            return plan
+        n_p, n_b = self.surface.n_panels, self.surface.n_b
+        dt_str = "<c16" if is_c else "<f8"
+        stages: list[Any] = []
+        if not is_c:
+            x_re = np.empty((n_p, n_b), dtype=np.float64)
+            y_re = np.zeros((n_p, n_b), dtype=np.float64)
+            if self._d_src.size > 0:
+                stages.append(
+                    _surface_bie_kernel(
+                        "dense_csr_apply", dt_str, parallel=par_p
+                    ).bind(
+                        blk_src=self._d_src_rows,
+                        blk_id=self._d_id_rows,
+                        blocks_t=self._d_re.reshape(-1, n_b, n_b),
+                        x=x_re,
+                        y=y_re,
+                    )
+                )
+            if self._n_uv_modes > 0:
+                z_r = np.empty(self._n_uv_modes, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", dt_str, parallel=par_uv).bind(
+                        mode_src=self._uv_mode_src,
+                        v_modes=self._uv_vr.reshape(self._n_uv_modes, n_b),
+                        x=x_re,
+                        z=z_r,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "uv_modes_csr_accum", dt_str, parallel=par_p
+                    ).bind(
+                        mode_id=self._uv_mode_id_rows,
+                        u_t_modes=self._uv_ut_r,
+                        z=z_r,
+                        y=y_re,
+                    )
+                )
+            if self._n_bp_rows > 0:
+                z_bp = np.empty(self._n_bp_rows, dtype=np.float64)
+                loc_flat = np.empty(self._n_bp_loc, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", dt_str, parallel=par_bp).bind(
+                        mode_src=self._bp_row_src,
+                        v_modes=self._bp_tr.reshape(self._n_bp_rows, n_b),
+                        x=x_re,
+                        z=z_bp,
+                    )
+                )
+                stages.append(
+                    _bbq_kernel(
+                        "bbq_bp_loc_reduce_csr", dt_str, parallel=par_loc
+                    ).bind(
+                        row_ids=self._bp_loc_row_ids_rows,
+                        z_bp=z_bp,
+                        loc_flat=loc_flat,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "uv_modes_csr_accum", "<f8", parallel=par_p
+                    ).bind(
+                        mode_id=self._bp_l2p_loc_rows,
+                        u_t_modes=self._bp_e_t_modes,
+                        z=loc_flat,
+                        y=y_re,
+                    )
+                )
+            plan = (x_re, None, y_re, None, tuple(stages))
+        else:
+            x_re = np.empty((n_p, n_b), dtype=np.float64)
+            x_im = np.empty((n_p, n_b), dtype=np.float64)
+            y_re = np.zeros((n_p, n_b), dtype=np.float64)
+            y_im = np.zeros((n_p, n_b), dtype=np.float64)
+            if self._d_src.size > 0:
+                stages.append(
+                    _surface_bie_kernel(
+                        "dense_csr_apply", dt_str, parallel=par_p
+                    ).bind(
+                        blk_src=self._d_src_rows,
+                        blk_id=self._d_id_rows,
+                        blocks_t_re=self._d_re.reshape(-1, n_b, n_b),
+                        blocks_t_im=self._d_im.reshape(-1, n_b, n_b),
+                        x_re=x_re,
+                        x_im=x_im,
+                        y_re=y_re,
+                        y_im=y_im,
+                    )
+                )
+            if self._n_uv_modes > 0:
+                z_r = np.empty(self._n_uv_modes, dtype=np.float64)
+                z_i = np.empty(self._n_uv_modes, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", dt_str, parallel=par_uv).bind(
+                        mode_src=self._uv_mode_src,
+                        v_modes_re=self._uv_vr.reshape(self._n_uv_modes, n_b),
+                        v_modes_im=self._uv_vi.reshape(self._n_uv_modes, n_b),
+                        x_re=x_re,
+                        x_im=x_im,
+                        z_re=z_r,
+                        z_im=z_i,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "uv_modes_csr_accum", dt_str, parallel=par_p
+                    ).bind(
+                        mode_id=self._uv_mode_id_rows,
+                        u_t_modes_re=self._uv_ut_r,
+                        u_t_modes_im=self._uv_ut_i,
+                        z_re=z_r,
+                        z_im=z_i,
+                        y_re=y_re,
+                        y_im=y_im,
+                    )
+                )
+            if self._n_bp_rows > 0:
+                z_bp_r = np.empty(self._n_bp_rows, dtype=np.float64)
+                z_bp_i = np.empty(self._n_bp_rows, dtype=np.float64)
+                loc_r = np.empty(self._n_bp_loc, dtype=np.float64)
+                loc_i = np.empty(self._n_bp_loc, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", dt_str, parallel=par_bp).bind(
+                        mode_src=self._bp_row_src,
+                        v_modes_re=self._bp_tr.reshape(self._n_bp_rows, n_b),
+                        v_modes_im=self._bp_ti.reshape(self._n_bp_rows, n_b),
+                        x_re=x_re,
+                        x_im=x_im,
+                        z_re=z_bp_r,
+                        z_im=z_bp_i,
+                    )
+                )
+                stages.append(
+                    _bbq_kernel(
+                        "bbq_bp_loc_reduce_csr", dt_str, parallel=par_loc
+                    ).bind(
+                        row_ids=self._bp_loc_row_ids_rows,
+                        z_bp_re=z_bp_r,
+                        z_bp_im=z_bp_i,
+                        loc_flat_re=loc_r,
+                        loc_flat_im=loc_i,
+                    )
+                )
+                stages.append(
+                    _bbq_kernel(
+                        "bbq_real_e_complex_l2p_csr", "<f8", parallel=par_p
+                    ).bind(
+                        loc_id=self._bp_l2p_loc_rows,
+                        e_t_modes=self._bp_e_t_modes,
+                        loc_re=loc_r,
+                        loc_im=loc_i,
+                        y_re=y_re,
+                        y_im=y_im,
+                    )
+                )
+            plan = (x_re, x_im, y_re, y_im, tuple(stages))
+        self._bound_near_plans[key] = plan
+        return plan
+
+    def _apply_near_loopty(
+        self,
+        xr: np.ndarray,
+        xi: np.ndarray | None,
+        yr: np.ndarray,
+        yi: np.ndarray | None,
+        nt: int,
+    ) -> None:
+        """Apply packed dense + UV + shared-ball near blocks via Loopty."""
+        n_p, n_b = self.surface.n_panels, self.surface.n_b
+        is_c = xi is not None and yi is not None
+        par_p = int(nt) != 1 and n_p >= 4
+        par_uv = int(nt) != 1 and self._n_uv_modes >= 32
+        par_bp = int(nt) != 1 and self._n_bp_rows >= 32
+        par_loc = int(nt) != 1 and self._n_bp_loc >= 32
+        if (par_p or par_uv or par_bp or par_loc) and int(nt) > 1:
+            _set_bbq_omp_threads(int(nt))
+
+        x_re, x_im, y_re, y_im, stages = self._get_bound_near_plan(
+            is_c=is_c,
+            par_p=par_p,
+            par_uv=par_uv,
+            par_bp=par_bp,
+            par_loc=par_loc,
+        )
+        np.copyto(x_re, xr.reshape(n_p, n_b))
+        if is_c:
+            assert xi is not None and yi is not None
+            np.copyto(x_im, xi.reshape(n_p, n_b))
+        if self._d_src.size == 0:
+            y_re.fill(0.0)
+            if is_c:
+                y_im.fill(0.0)
+        for fn in stages:
+            fn()
+        np.copyto(yr.reshape(n_p, n_b), y_re)
+        if is_c:
+            assert yi is not None
+            np.copyto(yi.reshape(n_p, n_b), y_im)
+
     def apply_near(
         self,
         density: np.ndarray,
@@ -10814,96 +6406,59 @@ class HybridPrecomputeBBQ:
         n_threads: int | None = None,
     ) -> np.ndarray:
         """Apply only the precomputed hybrid near-field operator (zero kernel
-        evals)."""
+        evals when under memory budget)."""
         nt = self.n_threads if n_threads is None else int(n_threads)
-        n_p, n_b, n_tot = (
-            self.surface.n_panels,
-            self.surface.n_b,
-            self.surface.n_nodes,
-        )
+        n_tot = self.surface.n_nodes
         vec = np.asarray(density).reshape(n_tot)
         vec_c = bool(np.iscomplexobj(vec))
-        lib = _get_bbq_fast_lib() if self.use_compiled else None
+        use_loopty = bool(self.use_compiled and native_c_available())
+        self._last_stream_kevals = 0
 
         if not self.spec.is_complex and not vec_c:
             x = np.ascontiguousarray(vec, dtype=np.float64)
             y = np.zeros(n_tot, dtype=np.float64)
-            if lib is not None:
-                lib.bbq_apply_hybrid_near_f64(
-                    n_p,
-                    n_b,
-                    _i32p(self._d_ptr),
-                    _i32p(self._d_src),
-                    _f64p(self._d_re),
-                    _i32p(self._uv_ptr),
-                    _i32p(self._uv_src),
-                    _i32p(self._uv_rank),
-                    _i64p(self._uv_u_off),
-                    _i64p(self._uv_v_off),
-                    _f64p(self._uv_ur),
-                    _f64p(self._uv_vr),
-                    _i32p(self._bp_ptr),
-                    _i32p(self._bp_src),
-                    _i32p(self._bp_nmodes),
-                    _i64p(self._bp_t_off),
-                    _f64p(self._bp_tr),
-                    _i32p(self._ball_max_modes),
-                    _i64p(self._ball_e_off),
-                    _f64p(self._ball_e),
-                    _f64p(x),
-                    _f64p(y),
-                    nt,
-                )
+            if use_loopty:
+                self._apply_near_loopty(x, None, y, None, nt)
             else:
                 y = self._apply_near_numpy(x)
+            if self.n_streaming_near_pairs > 0:
+                self._last_stream_kevals = self._apply_streaming_near_add(
+                    x, y, None, nt=nt
+                )
             return y
 
         if not self.spec.is_complex and vec_c:
-            return self.apply_near(
-                np.ascontiguousarray(vec.real, dtype=np.float64), n_threads=nt
-            ) + 1j * self.apply_near(
-                np.ascontiguousarray(vec.imag, dtype=np.float64), n_threads=nt
+            yr_part = self.apply_near(
+                np.ascontiguousarray(np.real(vec), dtype=np.float64), n_threads=nt
             )
+            ke_r = self._last_stream_kevals
+            yi_part = self.apply_near(
+                np.ascontiguousarray(np.imag(vec), dtype=np.float64), n_threads=nt
+            )
+            self._last_stream_kevals += ke_r
+            return yr_part + 1j * yi_part
 
         xc = np.ascontiguousarray(vec, dtype=np.complex128)
         xr = np.ascontiguousarray(xc.real, dtype=np.float64)
         xi = np.ascontiguousarray(xc.imag, dtype=np.float64)
-        if lib is not None:
+        if use_loopty:
             yr = np.zeros(n_tot, dtype=np.float64)
             yi = np.zeros(n_tot, dtype=np.float64)
-            lib.bbq_apply_hybrid_near_c128(
-                n_p,
-                n_b,
-                _i32p(self._d_ptr),
-                _i32p(self._d_src),
-                _f64p(self._d_re),
-                _f64p(self._d_im),
-                _i32p(self._uv_ptr),
-                _i32p(self._uv_src),
-                _i32p(self._uv_rank),
-                _i64p(self._uv_u_off),
-                _i64p(self._uv_v_off),
-                _f64p(self._uv_ur),
-                _f64p(self._uv_ui),
-                _f64p(self._uv_vr),
-                _f64p(self._uv_vi),
-                _i32p(self._bp_ptr),
-                _i32p(self._bp_src),
-                _i32p(self._bp_nmodes),
-                _i64p(self._bp_t_off),
-                _f64p(self._bp_tr),
-                _f64p(self._bp_ti),
-                _i32p(self._ball_max_modes),
-                _i64p(self._ball_e_off),
-                _f64p(self._ball_e),
-                _f64p(xr),
-                _f64p(xi),
-                _f64p(yr),
-                _f64p(yi),
-                nt,
+            self._apply_near_loopty(xr, xi, yr, yi, nt)
+            if self.n_streaming_near_pairs > 0:
+                self._last_stream_kevals = self._apply_streaming_near_add(
+                    xc, yr, yi, nt=nt
+                )
+            return yr + 1j * yi
+        yc = self._apply_near_numpy(xc)
+        if self.n_streaming_near_pairs > 0:
+            yr = np.ascontiguousarray(np.real(yc), dtype=np.float64)
+            yi = np.ascontiguousarray(np.imag(yc), dtype=np.float64)
+            self._last_stream_kevals = self._apply_streaming_near_add(
+                xc, yr, yi, nt=nt
             )
             return yr + 1j * yi
-        return self._apply_near_numpy(xc)
+        return yc
 
     def _apply_near_numpy(self, vec: np.ndarray) -> np.ndarray:
         """Pure-NumPy fallback for hybrid precomputed near-field apply."""
@@ -10921,7 +6476,7 @@ class HybridPrecomputeBBQ:
                     if self.spec.is_complex
                     else self._d_re[k]
                 )
-                yp[i] += blk @ xp[j]
+                yp[i] += xp[j] @ blk
             us, ue = int(self._uv_ptr[i]), int(self._uv_ptr[i + 1])
             for k in range(us, ue):
                 j = int(self._uv_src[k])
@@ -11001,7 +6556,7 @@ class HybridPrecomputeBBQ:
             if not is_c:
                 far_out = np.zeros(n_tot, dtype=np.float64)
                 if lib is not None:
-                    lib.bbq_l2p_add_f64(
+                    _loopty_bbq_l2p_add_f64(
                         n_p,
                         n_b,
                         self.n_modes,
@@ -11023,7 +6578,7 @@ class HybridPrecomputeBBQ:
                 far_r = np.zeros(n_tot, dtype=np.float64)
                 far_i = np.zeros(n_tot, dtype=np.float64)
                 if lib is not None:
-                    lib.bbq_l2p_add_c128(
+                    _loopty_bbq_l2p_add_c128(
                         n_p,
                         n_b,
                         self.n_modes,
@@ -11047,6 +6602,7 @@ class HybridPrecomputeBBQ:
 
         self.total_near_apply_ms += near_ms
         self.total_far_apply_ms += far_ms
+        self.total_runtime_near_kernel_evals += int(self._last_stream_kevals)
         self.n_applies += 1
         self.last_stats = FastBBQApplyStats(
             method=f"hybrid_precompute_bbq_{self.compression}",
@@ -11057,7 +6613,7 @@ class HybridPrecomputeBBQ:
             l2p_apply_ms=0.0,
             singular_apply_ms=0.0,
             near_apply_ms=float(near_ms),
-            runtime_near_kernel_evals=0,
+            runtime_near_kernel_evals=int(self._last_stream_kevals),
             runtime_far_kernel_evals=int(far_kevals),
             n_balls=int(n_p),
             ball_order=int(self.ball_order),
@@ -11111,7 +6667,7 @@ class HybridPrecomputeBBQ:
                 return self.apply(v_p, n_threads=nt)
             return self.apply(v, n_threads=nt)
 
-        linop = LinearOperator((n, n), matvec=_matvec, dtype=dt)
+        linop = LinearOperator((n, n), matvec=_matvec, dtype=dt)  # pyright: ignore[reportCallIssue]
         history: list[float] = []
 
         def _cb(pr_norm: float) -> None:
@@ -11186,9 +6742,7 @@ class TwoLevelSpectralPreconditioner:
         use_compiled: bool = True,
     ) -> None:
         from volumential.fmm.fast_surface_bie import (
-            _as_f64_ptr,
-            _as_i32_ptr,
-            _get_compiled_lib as _get_fsb_lib,
+            _assemble_coarse_far_matrix_loopty,
             _pack_far_csr,
             _sample_coarse_patch_geometry,
         )
@@ -11220,58 +6774,25 @@ class TwoLevelSpectralPreconditioner:
         far_row_ptr, far_src = _pack_far_csr(tuple(op._octree.far_panels))
         a_coarse = np.zeros((self.n_coarse_dofs, self.n_coarse_dofs), dtype=dt)
 
-        fsb_lib = _get_fsb_lib() if use_compiled else None
-        xc = np.ascontiguousarray(c_nodes[:, 0], dtype=np.float64)
-        yc = np.ascontiguousarray(c_nodes[:, 1], dtype=np.float64)
-        zc = np.ascontiguousarray(c_nodes[:, 2], dtype=np.float64)
-        nxc = np.ascontiguousarray(c_nrms[:, 0], dtype=np.float64)
-        nyc = np.ascontiguousarray(c_nrms[:, 1], dtype=np.float64)
-        nzc = np.ascontiguousarray(c_nrms[:, 2], dtype=np.float64)
         bc = complex(op.spec.beta_dl)
         gc = complex(op.spec.gamma_sl)
 
-        if fsb_lib is not None and not self.is_complex:
-            fsb_lib.build_coarse_far_matrix_f64(
-                self.n_panels,
-                self.n_c,
-                op.spec.kernel_code,
-                float(op.spec.param),
-                float(bc.real),
-                float(gc.real),
-                _as_i32_ptr(far_row_ptr),
-                _as_i32_ptr(far_src),
-                _as_f64_ptr(xc),
-                _as_f64_ptr(yc),
-                _as_f64_ptr(zc),
-                _as_f64_ptr(nxc),
-                _as_f64_ptr(nyc),
-                _as_f64_ptr(nzc),
-                _as_f64_ptr(c_weights),
-                _as_f64_ptr(a_coarse),
-                int(n_threads),
-            )
-        elif fsb_lib is not None and op.spec.family == "helmholtz":
-            fsb_lib.build_coarse_far_matrix_c128(
-                self.n_panels,
-                self.n_c,
-                float(op.spec.param),
-                float(bc.real),
-                float(bc.imag),
-                float(gc.real),
-                float(gc.imag),
-                _as_i32_ptr(far_row_ptr),
-                _as_i32_ptr(far_src),
-                _as_f64_ptr(xc),
-                _as_f64_ptr(yc),
-                _as_f64_ptr(zc),
-                _as_f64_ptr(nxc),
-                _as_f64_ptr(nyc),
-                _as_f64_ptr(nzc),
-                _as_f64_ptr(c_weights),
-                _as_f64_ptr(a_coarse.view(np.float64)),
-                int(n_threads),
-            )
-        else:
+        used_loopty = bool(use_compiled) and _assemble_coarse_far_matrix_loopty(
+            self.n_panels,
+            self.n_c,
+            op.spec.family,
+            float(op.spec.param),
+            bc,
+            gc,
+            far_row_ptr,
+            far_src,
+            c_nodes,
+            c_nrms,
+            c_weights,
+            a_coarse,
+            n_threads=n_threads,
+        )
+        if not used_loopty:
             c_pnodes = c_nodes.reshape(self.n_panels, self.n_c, 3)
             c_nr = c_nrms.reshape(self.n_panels, self.n_c, 3)
             c_w = c_weights.reshape(self.n_panels, self.n_c)
@@ -11331,7 +6852,7 @@ class TwoLevelSpectralPreconditioner:
                     if op.spec.is_complex
                     else op._d_re[k]
                 )
-                a_coarse[i0:i1, j0:j1] += (r_2d @ blk) @ p_2d
+                a_coarse[i0:i1, j0:j1] += (r_2d @ blk.T) @ p_2d
             us, ue = int(op._uv_ptr[i]), int(op._uv_ptr[i + 1])
             for k in range(us, ue):
                 j = int(op._uv_src[k])
@@ -11407,8 +6928,8 @@ class TwoLevelSpectralPreconditioner:
 
         r_c = restrict_patch_field(v_in, self.r_1d)
         if is_c and not self.is_complex:
-            z_c = sla.lu_solve(self._lu_piv, r_c.real, check_finite=False) + (
-                1j * sla.lu_solve(self._lu_piv, r_c.imag, check_finite=False)
+            z_c = sla.lu_solve(self._lu_piv, np.real(r_c), check_finite=False) + (
+                1j * sla.lu_solve(self._lu_piv, np.imag(r_c), check_finite=False)
             )
         else:
             z_c = sla.lu_solve(self._lu_piv, r_c, check_finite=False)
@@ -11494,6 +7015,7 @@ class FastBBQEvaluator:
         dense_breakeven: float = 0.85,
         ball_order: int | None = None,
         far_mode: FarFieldMode = "fmm",
+        max_memory_bytes: int | None = None,
         n_threads: int = 0,
         use_compiled: bool = True,
     ) -> None:
@@ -11506,23 +7028,36 @@ class FastBBQEvaluator:
             raise ValueError(f"Unsupported mode: {mode!r}")
         if int(expected_evals) < 1:
             raise ValueError("expected_evals must be >= 1")
+        if max_memory_bytes is not None and int(max_memory_bytes) < 0:
+            raise ValueError("max_memory_bytes must be >= 0 or None")
 
         self.surface = surface
         self.spec = spec
         self.requested_mode: FastBBQMode = mode
         self.expected_evals = int(expected_evals)
+        self.memory_budget_bytes: int = (
+            default_bbq_memory_budget_bytes()
+            if max_memory_bytes is None
+            else int(max_memory_bytes)
+        )
+        self.memory_fallback: bool = False
         self.breakeven_evals = estimate_breakeven_evals(
             surface, spec, tol=tol, compression=compression
         )
 
         if mode == "auto":
-            resolved: Literal[
-                "ball_local", "target_specific", "hybrid_precompute"
-            ] = (
-                "ball_local"
-                if self.expected_evals < self.breakeven_evals
-                else "hybrid_precompute"
-            )
+            if self.expected_evals < self.breakeven_evals:
+                resolved: Literal[
+                    "ball_local", "target_specific", "hybrid_precompute"
+                ] = "ball_local"
+            elif self.memory_budget_bytes > 0 and (
+                _estimate_hybrid_near_bytes(surface, spec, compression=compression)
+                > self.memory_budget_bytes
+            ):
+                resolved = "ball_local"
+                self.memory_fallback = True
+            else:
+                resolved = "hybrid_precompute"
         else:
             resolved = mode
         self.resolved_mode: Literal[
@@ -11566,6 +7101,7 @@ class FastBBQEvaluator:
                 dense_breakeven=dense_breakeven,
                 ball_order=ball_order,
                 far_mode=far_mode,
+                max_memory_bytes=self.memory_budget_bytes,
                 n_threads=n_threads,
                 use_compiled=use_compiled,
             )
@@ -11776,7 +7312,7 @@ class CompiledQBXBaseline:
             sw_r = np.ascontiguousarray(sw, dtype=np.float64)
             if lib is not None:
                 if self._sm_tgt_loc.size > 0:
-                    lib.bbq_smooth_rows_apply_f64(
+                    _loopty_bbq_smooth_rows_apply_f64(
                         n_p,
                         n_b,
                         n_b,
@@ -11874,15 +7410,17 @@ class CompiledQBXBaseline:
                     ps = int(self._near_ptr[i * n_b])
                     pe = int(self._near_ptr[i * n_b + 1])
                     pans = self._near_panels[ps:pe]
-                    out_r[i * n_b : (i + 1) * n_b] += _eval_addthm_numpy_pair(
-                        surf.panel_nodes[i],
-                        centers_all[i * n_b : (i + 1) * n_b],
-                        up_pts[pans].reshape(-1, 3),
-                        up_nrm[pans].reshape(-1, 3),
-                        usw_pan[pans].ravel(),
-                        self.spec,
-                        self.order_qbx,
-                    ).real
+                    out_r[i * n_b : (i + 1) * n_b] += np.real(
+                        _eval_addthm_numpy_pair(
+                            surf.panel_nodes[i],
+                            centers_all[i * n_b : (i + 1) * n_b],
+                            up_pts[pans].reshape(-1, 3),
+                            up_nrm[pans].reshape(-1, 3),
+                            usw_pan[pans].ravel(),
+                            self.spec,
+                            self.order_qbx,
+                        )
+                    )
             # Exterior limit jump correction: D^PV = D^+ - 0.5 * sigma
             corr = float(complex(self.spec.alpha).real) - 0.5 * float(bc.real)
             out_r += corr * dens.astype(np.float64, copy=False)
@@ -11898,7 +7436,7 @@ class CompiledQBXBaseline:
         sw_i = np.ascontiguousarray(sw_c.imag, dtype=np.float64)
         if lib is not None and self.spec.family == "helmholtz":
             if self._sm_tgt_loc.size > 0:
-                lib.bbq_smooth_rows_apply_c128(
+                _loopty_bbq_smooth_rows_apply_c128(
                     n_p,
                     n_b,
                     n_b,
@@ -12012,8 +7550,8 @@ class CompiledQBXBaseline:
                     self.spec,
                     self.order_qbx,
                 )
-                out_r[i * n_b : (i + 1) * n_b] += val_c.real
-                out_i[i * n_b : (i + 1) * n_b] += val_c.imag
+                out_r[i * n_b : (i + 1) * n_b] += np.real(val_c)
+                out_i[i * n_b : (i + 1) * n_b] += np.imag(val_c)
         corr_c = complex(self.spec.alpha) - 0.5 * bc
         res = (out_r + 1j * out_i) + corr_c * dens.astype(np.complex128, copy=False)
         self.last_apply_ms = (time.perf_counter() - t0) * 1e3
