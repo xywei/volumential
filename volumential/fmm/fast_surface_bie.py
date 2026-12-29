@@ -1,22 +1,21 @@
 # SPDX-License-Identifier: MIT
-"""Compiled C99+OpenMP near-field evaluators and two-level BIE preconditioner.
+"""Loopty-compiled near-field evaluators and two-level BIE preconditioner.
 
 Accelerates smooth 3D surface boundary integral equations built on
 :mod:`volumential.fmm.compressed_bbq` with two complementary components:
 
-1. **Compiled C99 + OpenMP Batched Near-Field Evaluators**:
-   Compiles a self-contained C99 + OpenMP shared library (via ``ctypes`` with
-   automatic pure-NumPy fallback) providing apples-to-apples native CPU timing
-   for both:
+1. **Loopty Native-C Batched Near-Field Evaluators**:
+   Compiles symbolic, precision-generic Loopty ``@kernel`` definitions
+   (:mod:`volumential.fmm._surface_bie_kernels`) with automatic pure-NumPy
+   fallback for both:
 
    - :class:`CompiledDenseNearField` — contiguous target-grouped CSR dense
      ``(n_b, n_b)`` near-field blocks (matching uncompressed Polar-Duffy near
      storage and work), and
-   - :class:`CompiledHybridNearField` — fused target-grouped CSR direct
+   - :class:`CompiledHybridNearField` — target-grouped CSR direct
      :math:`G_{\\mathrm{full}}` hybrid blocks combining dense blocks (self
      patches and high-rank edge pairs above break-even) with low-rank Row-ID
-     or :math:`U (V x)` blocks (vertex-sharing and near non-touching pairs)
-     inside a single zero-contention OpenMP loop over target patches.
+     or :math:`U (V x)` blocks (vertex-sharing and near non-touching pairs).
 
 2. **Two-Level Spectral Coarse-Grid Surface BIE Preconditioner**:
    :class:`TwoLevelCoarseBIEPreconditioner` restricts fine patch densities
@@ -31,19 +30,9 @@ Accelerates smooth 3D surface boundary integral equations built on
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
-import hashlib
 import math
-import os
-import platform
-import shutil
-import subprocess
-import tempfile
-import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -51,6 +40,11 @@ from numpy.polynomial.legendre import leggauss, legvander
 from scipy import linalg as sla
 from scipy.sparse.linalg import LinearOperator, gmres
 
+from volumential._runtime.native_c_backend import native_c_available
+from volumential.fmm._surface_bie_kernels import (
+    make_rows as _make_rows,
+    native_c_surface_bie_kernel as _surface_bie_kernel,
+)
 from volumential.fmm.compressed_bbq import (
     BBQKernelSpec,
     CompressedBBQConfig,
@@ -81,1126 +75,134 @@ _FAMILY_TO_CODE: dict[str, int] = {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Self-Contained C99 + OpenMP Shared-Library Runtime
+# 1. Loopty Native-C Backend Introspection & Helpers
 # ---------------------------------------------------------------------------
-
-_C99_SOURCE = r"""
-#include <math.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-#define STACK_NB_CAP 512
-
-static inline void dense_matvec_add_f64(
-    int n_b,
-    const double *restrict A,
-    const double *restrict xj,
-    double *restrict yi
-) {
-    int a = 0;
-    for (; a + 3 < n_b; a += 4) {
-        const double *restrict r0 = A + (size_t)(a + 0) * (size_t)n_b;
-        const double *restrict r1 = A + (size_t)(a + 1) * (size_t)n_b;
-        const double *restrict r2 = A + (size_t)(a + 2) * (size_t)n_b;
-        const double *restrict r3 = A + (size_t)(a + 3) * (size_t)n_b;
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (int c = 0; c < n_b; ++c) {
-            double xc = xj[c];
-            s0 += r0[c] * xc;
-            s1 += r1[c] * xc;
-            s2 += r2[c] * xc;
-            s3 += r3[c] * xc;
-        }
-        yi[a + 0] += s0;
-        yi[a + 1] += s1;
-        yi[a + 2] += s2;
-        yi[a + 3] += s3;
-    }
-    for (; a < n_b; ++a) {
-        const double *restrict r0 = A + (size_t)a * (size_t)n_b;
-        double s0 = 0.0;
-        for (int c = 0; c < n_b; ++c) {
-            s0 += r0[c] * xj[c];
-        }
-        yi[a] += s0;
-    }
-}
-
-static inline void rect_matvec_f64(
-    int m,
-    int n,
-    const double *restrict A,
-    const double *restrict x,
-    double *restrict y
-) {
-    int a = 0;
-    for (; a + 3 < m; a += 4) {
-        const double *restrict r0 = A + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r1 = A + (size_t)(a + 1) * (size_t)n;
-        const double *restrict r2 = A + (size_t)(a + 2) * (size_t)n;
-        const double *restrict r3 = A + (size_t)(a + 3) * (size_t)n;
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double xc = x[c];
-            s0 += r0[c] * xc;
-            s1 += r1[c] * xc;
-            s2 += r2[c] * xc;
-            s3 += r3[c] * xc;
-        }
-        y[a + 0] = s0;
-        y[a + 1] = s1;
-        y[a + 2] = s2;
-        y[a + 3] = s3;
-    }
-    for (; a < m; ++a) {
-        const double *restrict r0 = A + (size_t)a * (size_t)n;
-        double s0 = 0.0;
-        for (int c = 0; c < n; ++c) {
-            s0 += r0[c] * x[c];
-        }
-        y[a] = s0;
-    }
-}
-
-static inline void rect_matvec_add_f64(
-    int m,
-    int n,
-    const double *restrict A,
-    const double *restrict x,
-    double *restrict y
-) {
-    int a = 0;
-    for (; a + 3 < m; a += 4) {
-        const double *restrict r0 = A + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r1 = A + (size_t)(a + 1) * (size_t)n;
-        const double *restrict r2 = A + (size_t)(a + 2) * (size_t)n;
-        const double *restrict r3 = A + (size_t)(a + 3) * (size_t)n;
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double xc = x[c];
-            s0 += r0[c] * xc;
-            s1 += r1[c] * xc;
-            s2 += r2[c] * xc;
-            s3 += r3[c] * xc;
-        }
-        y[a + 0] += s0;
-        y[a + 1] += s1;
-        y[a + 2] += s2;
-        y[a + 3] += s3;
-    }
-    for (; a < m; ++a) {
-        const double *restrict r0 = A + (size_t)a * (size_t)n;
-        double s0 = 0.0;
-        for (int c = 0; c < n; ++c) {
-            s0 += r0[c] * x[c];
-        }
-        y[a] += s0;
-    }
-}
-
-static inline void rect_matvec_scatter_add_f64(
-    int m,
-    int n,
-    const double *restrict A,
-    const double *restrict x,
-    const int32_t *restrict rows,
-    double *restrict y
-) {
-    int a = 0;
-    for (; a + 3 < m; a += 4) {
-        const double *restrict r0 = A + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r1 = A + (size_t)(a + 1) * (size_t)n;
-        const double *restrict r2 = A + (size_t)(a + 2) * (size_t)n;
-        const double *restrict r3 = A + (size_t)(a + 3) * (size_t)n;
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double xc = x[c];
-            s0 += r0[c] * xc;
-            s1 += r1[c] * xc;
-            s2 += r2[c] * xc;
-            s3 += r3[c] * xc;
-        }
-        y[rows[a + 0]] += s0;
-        y[rows[a + 1]] += s1;
-        y[rows[a + 2]] += s2;
-        y[rows[a + 3]] += s3;
-    }
-    for (; a < m; ++a) {
-        const double *restrict r0 = A + (size_t)a * (size_t)n;
-        double s0 = 0.0;
-        for (int c = 0; c < n; ++c) {
-            s0 += r0[c] * x[c];
-        }
-        y[rows[a]] += s0;
-    }
-}
-
-static inline void rect_matvec_c128_split(
-    int m,
-    int n,
-    const double *restrict Ar,
-    const double *restrict Ai,
-    const double *restrict xr,
-    const double *restrict xi,
-    double *restrict yr,
-    double *restrict yi,
-    int accumulate
-) {
-    int a = 0;
-    for (; a + 1 < m; a += 2) {
-        const double *restrict r0r = Ar + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r0i = Ai + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r1r = Ar + (size_t)(a + 1) * (size_t)n;
-        const double *restrict r1i = Ai + (size_t)(a + 1) * (size_t)n;
-        double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double vx = xr[c], vy = xi[c];
-            double a0r = r0r[c], a0i = r0i[c];
-            double a1r = r1r[c], a1i = r1i[c];
-            s0r += a0r * vx - a0i * vy;
-            s0i += a0r * vy + a0i * vx;
-            s1r += a1r * vx - a1i * vy;
-            s1i += a1r * vy + a1i * vx;
-        }
-        if (accumulate) {
-            yr[a + 0] += s0r;
-            yi[a + 0] += s0i;
-            yr[a + 1] += s1r;
-            yi[a + 1] += s1i;
-        } else {
-            yr[a + 0] = s0r;
-            yi[a + 0] = s0i;
-            yr[a + 1] = s1r;
-            yi[a + 1] = s1i;
-        }
-    }
-    for (; a < m; ++a) {
-        const double *restrict r0r = Ar + (size_t)a * (size_t)n;
-        const double *restrict r0i = Ai + (size_t)a * (size_t)n;
-        double s0r = 0.0, s0i = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double vx = xr[c], vy = xi[c];
-            s0r += r0r[c] * vx - r0i[c] * vy;
-            s0i += r0r[c] * vy + r0i[c] * vx;
-        }
-        if (accumulate) {
-            yr[a] += s0r;
-            yi[a] += s0i;
-        } else {
-            yr[a] = s0r;
-            yi[a] = s0i;
-        }
-    }
-}
-
-static inline void rect_matvec_scatter_c128_split(
-    int m,
-    int n,
-    const double *restrict Ar,
-    const double *restrict Ai,
-    const double *restrict xr,
-    const double *restrict xi,
-    const int32_t *restrict rows,
-    double *restrict yr,
-    double *restrict yi
-) {
-    int a = 0;
-    for (; a + 1 < m; a += 2) {
-        const double *restrict r0r = Ar + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r0i = Ai + (size_t)(a + 0) * (size_t)n;
-        const double *restrict r1r = Ar + (size_t)(a + 1) * (size_t)n;
-        const double *restrict r1i = Ai + (size_t)(a + 1) * (size_t)n;
-        double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double vx = xr[c], vy = xi[c];
-            double a0r = r0r[c], a0i = r0i[c];
-            double a1r = r1r[c], a1i = r1i[c];
-            s0r += a0r * vx - a0i * vy;
-            s0i += a0r * vy + a0i * vx;
-            s1r += a1r * vx - a1i * vy;
-            s1i += a1r * vy + a1i * vx;
-        }
-        int32_t i0 = rows[a + 0];
-        int32_t i1 = rows[a + 1];
-        yr[i0] += s0r;
-        yi[i0] += s0i;
-        yr[i1] += s1r;
-        yi[i1] += s1i;
-    }
-    for (; a < m; ++a) {
-        const double *restrict r0r = Ar + (size_t)a * (size_t)n;
-        const double *restrict r0i = Ai + (size_t)a * (size_t)n;
-        double s0r = 0.0, s0i = 0.0;
-        for (int c = 0; c < n; ++c) {
-            double vx = xr[c], vy = xi[c];
-            s0r += r0r[c] * vx - r0i[c] * vy;
-            s0i += r0r[c] * vy + r0i[c] * vx;
-        }
-        int32_t i0 = rows[a];
-        yr[i0] += s0r;
-        yi[i0] += s0i;
-    }
-}
-
-int apply_dense_csr_f64(
-    int n_panels,
-    int n_b,
-    const int32_t *restrict row_ptr,
-    const int32_t *restrict src_panel,
-    const double *restrict blocks,
-    const double *restrict x,
-    double *restrict y,
-    int n_threads
-) {
-    const size_t blk_stride = (size_t)n_b * (size_t)n_b;
-    int oom = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt) reduction(|:oom)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        double stack_yi[STACK_NB_CAP];
-        double *yi = stack_yi;
-        if (n_b > STACK_NB_CAP) {
-            yi = (double *)malloc((size_t)n_b * sizeof(double));
-        }
-        if (!yi) {
-            oom = 1;
-            continue;
-        }
-        memset(yi, 0, (size_t)n_b * sizeof(double));
-        int start = row_ptr[i];
-        int stop = row_ptr[i + 1];
-        for (int b = start; b < stop; ++b) {
-            const double *xj = x + (size_t)src_panel[b] * (size_t)n_b;
-            const double *Ab = blocks + (size_t)b * blk_stride;
-            dense_matvec_add_f64(n_b, Ab, xj, yi);
-        }
-        memcpy(
-            y + (size_t)i * (size_t)n_b, yi, (size_t)n_b * sizeof(double)
-        );
-        if (yi != stack_yi) free(yi);
-    }
-    return oom ? -1 : 0;
-}
-
-int apply_dense_csr_c128_split(
-    int n_panels,
-    int n_b,
-    const int32_t *restrict row_ptr,
-    const int32_t *restrict src_panel,
-    const double *restrict blocks_re,
-    const double *restrict blocks_im,
-    const double *restrict x_re,
-    const double *restrict x_im,
-    double *restrict y_re,
-    double *restrict y_im,
-    int n_threads
-) {
-    const size_t blk_stride = (size_t)n_b * (size_t)n_b;
-    int oom = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(static) num_threads(nt) reduction(|:oom)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        double sr_buf[STACK_NB_CAP], si_buf[STACK_NB_CAP];
-        double *yr = sr_buf;
-        double *yi = si_buf;
-        if (n_b > STACK_NB_CAP) {
-            yr = (double *)malloc((size_t)n_b * sizeof(double));
-            yi = (double *)malloc((size_t)n_b * sizeof(double));
-        }
-        if (!yr || !yi) {
-            if (yr && yr != sr_buf) free(yr);
-            if (yi && yi != si_buf) free(yi);
-            oom = 1;
-            continue;
-        }
-        memset(yr, 0, (size_t)n_b * sizeof(double));
-        memset(yi, 0, (size_t)n_b * sizeof(double));
-        int start = row_ptr[i];
-        int stop = row_ptr[i + 1];
-        for (int b = start; b < stop; ++b) {
-            size_t j_off = (size_t)src_panel[b] * (size_t)n_b;
-            size_t b_off = (size_t)b * blk_stride;
-            rect_matvec_c128_split(
-                n_b, n_b,
-                blocks_re + b_off, blocks_im + b_off,
-                x_re + j_off, x_im + j_off,
-                yr, yi, 1
-            );
-        }
-        size_t i_off = (size_t)i * (size_t)n_b;
-        memcpy(y_re + i_off, yr, (size_t)n_b * sizeof(double));
-        memcpy(y_im + i_off, yi, (size_t)n_b * sizeof(double));
-        if (yr != sr_buf) free(yr);
-        if (yi != si_buf) free(yi);
-    }
-    return oom ? -1 : 0;
-}
-
-int apply_hybrid_csr_f64(
-    int n_panels,
-    int n_b,
-    const int32_t *restrict d_row_ptr,
-    const int32_t *restrict d_src,
-    const double *restrict d_blocks,
-    const int32_t *restrict uv_row_ptr,
-    const int32_t *restrict uv_src,
-    const int32_t *restrict uv_rank,
-    const int64_t *restrict uv_v_off,
-    const int64_t *restrict uv_u_off,
-    const double *restrict uv_v_data,
-    const double *restrict uv_u_data,
-    const int32_t *restrict id_row_ptr,
-    const int32_t *restrict id_src,
-    const int32_t *restrict id_rank,
-    const int64_t *restrict id_v_off,
-    const int64_t *restrict id_t_off,
-    const int64_t *restrict id_idx_off,
-    const double *restrict id_v_data,
-    const double *restrict id_t_data,
-    const int32_t *restrict id_idx_data,
-    const double *restrict x,
-    double *restrict y,
-    int n_threads
-) {
-    const size_t blk_stride = (size_t)n_b * (size_t)n_b;
-    int oom = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(guided) num_threads(nt) reduction(|:oom)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        double stack_yi[STACK_NB_CAP];
-        double stack_z[STACK_NB_CAP];
-        double *yi = stack_yi;
-        double *z = stack_z;
-        if (n_b > STACK_NB_CAP) {
-            yi = (double *)malloc((size_t)n_b * sizeof(double));
-            z = (double *)malloc((size_t)n_b * sizeof(double));
-        }
-        if (!yi || !z) {
-            if (yi && yi != stack_yi) free(yi);
-            if (z && z != stack_z) free(z);
-            oom = 1;
-            continue;
-        }
-        memset(yi, 0, (size_t)n_b * sizeof(double));
-
-        /* 1. Dense blocks (self + promoted high-rank pairs) */
-        int ds = d_row_ptr[i], de = d_row_ptr[i + 1];
-        for (int b = ds; b < de; ++b) {
-            const double *xj = x + (size_t)d_src[b] * (size_t)n_b;
-            const double *Ab = d_blocks + (size_t)b * blk_stride;
-            dense_matvec_add_f64(n_b, Ab, xj, yi);
-        }
-
-        /* 2. Low-rank U @ (V @ x) blocks */
-        int us = uv_row_ptr[i], ue = uv_row_ptr[i + 1];
-        for (int k = us; k < ue; ++k) {
-            int r = uv_rank[k];
-            const double *xj = x + (size_t)uv_src[k] * (size_t)n_b;
-            const double *Vk = uv_v_data + uv_v_off[k];
-            const double *Uk = uv_u_data + uv_u_off[k];
-            rect_matvec_f64(r, n_b, Vk, xj, z);
-            rect_matvec_add_f64(n_b, r, Uk, z, yi);
-        }
-
-        /* 3. Low-rank Row-ID blocks: z = V @ x; y[skel] += z; y[rest] += T @ z */
-        int is_ = id_row_ptr[i], ie = id_row_ptr[i + 1];
-        for (int k = is_; k < ie; ++k) {
-            int r = id_rank[k];
-            int n_rest = n_b - r;
-            const double *xj = x + (size_t)id_src[k] * (size_t)n_b;
-            const double *Vk = id_v_data + id_v_off[k];
-            const double *Tk = id_t_data + id_t_off[k];
-            const int32_t *idx = id_idx_data + id_idx_off[k];
-            const int32_t *skel = idx;
-            const int32_t *rest = idx + r;
-            rect_matvec_f64(r, n_b, Vk, xj, z);
-            for (int m = 0; m < r; ++m) {
-                yi[skel[m]] += z[m];
-            }
-            if (n_rest > 0) {
-                rect_matvec_scatter_add_f64(n_rest, r, Tk, z, rest, yi);
-            }
-        }
-
-        memcpy(
-            y + (size_t)i * (size_t)n_b, yi, (size_t)n_b * sizeof(double)
-        );
-        if (yi != stack_yi) free(yi);
-        if (z != stack_z) free(z);
-    }
-    return oom ? -1 : 0;
-}
-
-int apply_hybrid_csr_c128_split(
-    int n_panels,
-    int n_b,
-    const int32_t *restrict d_row_ptr,
-    const int32_t *restrict d_src,
-    const double *restrict d_blocks_re,
-    const double *restrict d_blocks_im,
-    const int32_t *restrict uv_row_ptr,
-    const int32_t *restrict uv_src,
-    const int32_t *restrict uv_rank,
-    const int64_t *restrict uv_v_off,
-    const int64_t *restrict uv_u_off,
-    const double *restrict uv_v_re,
-    const double *restrict uv_v_im,
-    const double *restrict uv_u_re,
-    const double *restrict uv_u_im,
-    const int32_t *restrict id_row_ptr,
-    const int32_t *restrict id_src,
-    const int32_t *restrict id_rank,
-    const int64_t *restrict id_v_off,
-    const int64_t *restrict id_t_off,
-    const int64_t *restrict id_idx_off,
-    const double *restrict id_v_re,
-    const double *restrict id_v_im,
-    const double *restrict id_t_re,
-    const double *restrict id_t_im,
-    const int32_t *restrict id_idx_data,
-    const double *restrict x_re,
-    const double *restrict x_im,
-    double *restrict y_re,
-    double *restrict y_im,
-    int n_threads
-) {
-    const size_t blk_stride = (size_t)n_b * (size_t)n_b;
-    int oom = 0;
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(guided) num_threads(nt) reduction(|:oom)
-#endif
-    for (int i = 0; i < n_panels; ++i) {
-        double sr_buf[STACK_NB_CAP], si_buf[STACK_NB_CAP];
-        double zr_buf[STACK_NB_CAP], zi_buf[STACK_NB_CAP];
-        double *yr = sr_buf;
-        double *yi = si_buf;
-        double *zr = zr_buf;
-        double *zi = zi_buf;
-        if (n_b > STACK_NB_CAP) {
-            yr = (double *)malloc((size_t)n_b * sizeof(double));
-            yi = (double *)malloc((size_t)n_b * sizeof(double));
-            zr = (double *)malloc((size_t)n_b * sizeof(double));
-            zi = (double *)malloc((size_t)n_b * sizeof(double));
-        }
-        if (!yr || !yi || !zr || !zi) {
-            if (yr && yr != sr_buf) free(yr);
-            if (yi && yi != si_buf) free(yi);
-            if (zr && zr != zr_buf) free(zr);
-            if (zi && zi != zi_buf) free(zi);
-            oom = 1;
-            continue;
-        }
-        memset(yr, 0, (size_t)n_b * sizeof(double));
-        memset(yi, 0, (size_t)n_b * sizeof(double));
-
-        int ds = d_row_ptr[i], de = d_row_ptr[i + 1];
-        for (int b = ds; b < de; ++b) {
-            size_t j_off = (size_t)d_src[b] * (size_t)n_b;
-            size_t b_off = (size_t)b * blk_stride;
-            rect_matvec_c128_split(
-                n_b, n_b,
-                d_blocks_re + b_off, d_blocks_im + b_off,
-                x_re + j_off, x_im + j_off,
-                yr, yi, 1
-            );
-        }
-
-        int us = uv_row_ptr[i], ue = uv_row_ptr[i + 1];
-        for (int k = us; k < ue; ++k) {
-            int r = uv_rank[k];
-            size_t j_off = (size_t)uv_src[k] * (size_t)n_b;
-            int64_t vo = uv_v_off[k], uo = uv_u_off[k];
-            rect_matvec_c128_split(
-                r, n_b,
-                uv_v_re + vo, uv_v_im + vo,
-                x_re + j_off, x_im + j_off,
-                zr, zi, 0
-            );
-            rect_matvec_c128_split(
-                n_b, r,
-                uv_u_re + uo, uv_u_im + uo,
-                zr, zi,
-                yr, yi, 1
-            );
-        }
-
-        int is_ = id_row_ptr[i], ie = id_row_ptr[i + 1];
-        for (int k = is_; k < ie; ++k) {
-            int r = id_rank[k];
-            int n_rest = n_b - r;
-            size_t j_off = (size_t)id_src[k] * (size_t)n_b;
-            int64_t vo = id_v_off[k], to = id_t_off[k];
-            const int32_t *idx = id_idx_data + id_idx_off[k];
-            const int32_t *skel = idx;
-            const int32_t *rest = idx + r;
-            rect_matvec_c128_split(
-                r, n_b,
-                id_v_re + vo, id_v_im + vo,
-                x_re + j_off, x_im + j_off,
-                zr, zi, 0
-            );
-            for (int m = 0; m < r; ++m) {
-                int32_t s_row = skel[m];
-                yr[s_row] += zr[m];
-                yi[s_row] += zi[m];
-            }
-            if (n_rest > 0) {
-                rect_matvec_scatter_c128_split(
-                    n_rest, r,
-                    id_t_re + to, id_t_im + to,
-                    zr, zi,
-                    rest, yr, yi
-                );
-            }
-        }
-
-        size_t i_off = (size_t)i * (size_t)n_b;
-        memcpy(y_re + i_off, yr, (size_t)n_b * sizeof(double));
-        memcpy(y_im + i_off, yi, (size_t)n_b * sizeof(double));
-        if (yr != sr_buf) free(yr);
-        if (yi != si_buf) free(yi);
-        if (zr != zr_buf) free(zr);
-        if (zi != zi_buf) free(zi);
-    }
-    return oom ? -1 : 0;
-}
-
-void apply_far_direct_f64(
-    int n_panels,
-    int n_b,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const int32_t *restrict far_row_ptr,
-    const int32_t *restrict far_src,
-    const double *restrict x_coords,
-    const double *restrict y_coords,
-    const double *restrict z_coords,
-    const double *restrict nx,
-    const double *restrict ny,
-    const double *restrict nz,
-    const double *restrict sw,
-    double *restrict out,
-    int n_threads
-) {
-    const double inv_4pi = 1.0 / (4.0 * M_PI);
-    const int n_total = n_panels * n_b;
-    const int do_dl = (beta_dl != 0.0);
-    const int do_sl = (gamma_sl != 0.0);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(guided) num_threads(nt)
-#endif
-    for (int t = 0; t < n_total; ++t) {
-        int i = t / n_b;
-        double tx = x_coords[t];
-        double ty = y_coords[t];
-        double tz = z_coords[t];
-        double acc = 0.0;
-        int fs = far_row_ptr[i];
-        int fe = far_row_ptr[i + 1];
-        for (int k = fs; k < fe; ++k) {
-            int j_base = far_src[k] * n_b;
-            for (int c = 0; c < n_b; ++c) {
-                int s = j_base + c;
-                double dx = tx - x_coords[s];
-                double dy = ty - y_coords[s];
-                double dz = tz - z_coords[s];
-                double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 <= 1e-28) continue;
-                double inv_r = 1.0 / sqrt(r2);
-                double inv_r2 = 1.0 / r2;
-                double kval = 0.0;
-                if (kernel_code == 0) {
-                    if (do_sl) kval += gamma_sl * inv_4pi * inv_r;
-                    if (do_dl) {
-                        double ndot = dx * nx[s] + dy * ny[s] + dz * nz[s];
-                        kval += beta_dl * inv_4pi * ndot * inv_r * inv_r2;
-                    }
-                } else {
-                    double r = r2 * inv_r;
-                    double kr = param * r;
-                    double em = exp(-kr) * inv_4pi * inv_r;
-                    if (do_sl) kval += gamma_sl * em;
-                    if (do_dl) {
-                        double ndot = dx * nx[s] + dy * ny[s] + dz * nz[s];
-                        kval += beta_dl * em * (1.0 + kr) * ndot * inv_r2;
-                    }
-                }
-                acc += kval * sw[s];
-            }
-        }
-        out[t] = acc;
-    }
-}
-
-void apply_far_direct_c128_split(
-    int n_panels,
-    int n_b,
-    double param,
-    double beta_re,
-    double beta_im,
-    double gamma_re,
-    double gamma_im,
-    const int32_t *restrict far_row_ptr,
-    const int32_t *restrict far_src,
-    const double *restrict x_coords,
-    const double *restrict y_coords,
-    const double *restrict z_coords,
-    const double *restrict nx,
-    const double *restrict ny,
-    const double *restrict nz,
-    const double *restrict sw_re,
-    const double *restrict sw_im,
-    double *restrict out_re,
-    double *restrict out_im,
-    int n_threads
-) {
-    const double inv_4pi = 1.0 / (4.0 * M_PI);
-    const int n_total = n_panels * n_b;
-    const int do_dl = (beta_re != 0.0 || beta_im != 0.0);
-    const int do_sl = (gamma_re != 0.0 || gamma_im != 0.0);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(guided) num_threads(nt)
-#endif
-    for (int t = 0; t < n_total; ++t) {
-        int i = t / n_b;
-        double tx = x_coords[t];
-        double ty = y_coords[t];
-        double tz = z_coords[t];
-        double acc_r = 0.0, acc_i = 0.0;
-        int fs = far_row_ptr[i];
-        int fe = far_row_ptr[i + 1];
-        for (int k = fs; k < fe; ++k) {
-            int j_base = far_src[k] * n_b;
-            for (int c = 0; c < n_b; ++c) {
-                int s = j_base + c;
-                double dx = tx - x_coords[s];
-                double dy = ty - y_coords[s];
-                double dz = tz - z_coords[s];
-                double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 <= 1e-28) continue;
-                double inv_r = 1.0 / sqrt(r2);
-                double inv_r2 = 1.0 / r2;
-                double r = r2 * inv_r;
-                double kr = param * r;
-                double cs = cos(kr);
-                double sn = sin(kr);
-                double scale = inv_4pi * inv_r;
-                double kr_val = 0.0, ki_val = 0.0;
-                if (do_sl) {
-                    double sr = scale * cs;
-                    double si = scale * sn;
-                    kr_val += gamma_re * sr - gamma_im * si;
-                    ki_val += gamma_re * si + gamma_im * sr;
-                }
-                if (do_dl) {
-                    double ndot = dx * nx[s] + dy * ny[s] + dz * nz[s];
-                    double dfac = scale * ndot * inv_r2;
-                    /* (1 - i*kr)*(cos + i*sin) */
-                    double dr = dfac * (cs + kr * sn);
-                    double di = dfac * (sn - kr * cs);
-                    kr_val += beta_re * dr - beta_im * di;
-                    ki_val += beta_re * di + beta_im * dr;
-                }
-                double wr = sw_re[s], wi = sw_im[s];
-                acc_r += kr_val * wr - ki_val * wi;
-                acc_i += kr_val * wi + ki_val * wr;
-            }
-        }
-        out_re[t] = acc_r;
-        out_im[t] = acc_i;
-    }
-}
-
-void build_coarse_far_matrix_f64(
-    int n_panels,
-    int n_c,
-    int kernel_code,
-    double param,
-    double beta_dl,
-    double gamma_sl,
-    const int32_t *restrict far_row_ptr,
-    const int32_t *restrict far_src,
-    const double *restrict x_coords,
-    const double *restrict y_coords,
-    const double *restrict z_coords,
-    const double *restrict nx,
-    const double *restrict ny,
-    const double *restrict nz,
-    const double *restrict weights,
-    double *restrict mat,
-    int n_threads
-) {
-    const double inv_4pi = 1.0 / (4.0 * M_PI);
-    const int n_total = n_panels * n_c;
-    const int do_dl = (beta_dl != 0.0);
-    const int do_sl = (gamma_sl != 0.0);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(guided) num_threads(nt)
-#endif
-    for (int t = 0; t < n_total; ++t) {
-        int i = t / n_c;
-        double tx = x_coords[t];
-        double ty = y_coords[t];
-        double tz = z_coords[t];
-        double *row = mat + (size_t)t * (size_t)n_total;
-        int fs = far_row_ptr[i];
-        int fe = far_row_ptr[i + 1];
-        for (int k = fs; k < fe; ++k) {
-            int j_base = far_src[k] * n_c;
-            for (int c = 0; c < n_c; ++c) {
-                int s = j_base + c;
-                double dx = tx - x_coords[s];
-                double dy = ty - y_coords[s];
-                double dz = tz - z_coords[s];
-                double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 <= 1e-28) continue;
-                double inv_r = 1.0 / sqrt(r2);
-                double inv_r2 = 1.0 / r2;
-                double kval = 0.0;
-                if (kernel_code == 0) {
-                    if (do_sl) kval += gamma_sl * inv_4pi * inv_r;
-                    if (do_dl) {
-                        double ndot = dx * nx[s] + dy * ny[s] + dz * nz[s];
-                        kval += beta_dl * inv_4pi * ndot * inv_r * inv_r2;
-                    }
-                } else {
-                    double r = r2 * inv_r;
-                    double kr = param * r;
-                    double em = exp(-kr) * inv_4pi * inv_r;
-                    if (do_sl) kval += gamma_sl * em;
-                    if (do_dl) {
-                        double ndot = dx * nx[s] + dy * ny[s] + dz * nz[s];
-                        kval += beta_dl * em * (1.0 + kr) * ndot * inv_r2;
-                    }
-                }
-                row[s] = kval * weights[s];
-            }
-        }
-    }
-}
-
-void build_coarse_far_matrix_c128(
-    int n_panels,
-    int n_c,
-    double param,
-    double beta_re,
-    double beta_im,
-    double gamma_re,
-    double gamma_im,
-    const int32_t *restrict far_row_ptr,
-    const int32_t *restrict far_src,
-    const double *restrict x_coords,
-    const double *restrict y_coords,
-    const double *restrict z_coords,
-    const double *restrict nx,
-    const double *restrict ny,
-    const double *restrict nz,
-    const double *restrict weights,
-    double *restrict mat_interleaved,
-    int n_threads
-) {
-    const double inv_4pi = 1.0 / (4.0 * M_PI);
-    const int n_total = n_panels * n_c;
-    const int do_dl = (beta_re != 0.0 || beta_im != 0.0);
-    const int do_sl = (gamma_re != 0.0 || gamma_im != 0.0);
-#ifdef _OPENMP
-    int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel for schedule(guided) num_threads(nt)
-#endif
-    for (int t = 0; t < n_total; ++t) {
-        int i = t / n_c;
-        double tx = x_coords[t];
-        double ty = y_coords[t];
-        double tz = z_coords[t];
-        double *row = mat_interleaved + (size_t)t * (size_t)n_total * 2;
-        int fs = far_row_ptr[i];
-        int fe = far_row_ptr[i + 1];
-        for (int k = fs; k < fe; ++k) {
-            int j_base = far_src[k] * n_c;
-            for (int c = 0; c < n_c; ++c) {
-                int s = j_base + c;
-                double dx = tx - x_coords[s];
-                double dy = ty - y_coords[s];
-                double dz = tz - z_coords[s];
-                double r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 <= 1e-28) continue;
-                double inv_r = 1.0 / sqrt(r2);
-                double inv_r2 = 1.0 / r2;
-                double r = r2 * inv_r;
-                double kr = param * r;
-                double cs = cos(kr);
-                double sn = sin(kr);
-                double scale = inv_4pi * inv_r;
-                double kr_val = 0.0, ki_val = 0.0;
-                if (do_sl) {
-                    double sr = scale * cs;
-                    double si = scale * sn;
-                    kr_val += gamma_re * sr - gamma_im * si;
-                    ki_val += gamma_re * si + gamma_im * sr;
-                }
-                if (do_dl) {
-                    double ndot = dx * nx[s] + dy * ny[s] + dz * nz[s];
-                    double dfac = scale * ndot * inv_r2;
-                    double dr = dfac * (cs + kr * sn);
-                    double di = dfac * (sn - kr * cs);
-                    kr_val += beta_re * dr - beta_im * di;
-                    ki_val += beta_re * di + beta_im * dr;
-                }
-                double w = weights[s];
-                row[2 * s + 0] = kr_val * w;
-                row[2 * s + 1] = ki_val * w;
-            }
-        }
-    }
-}
-"""
-
-_LIB_LOCK = threading.Lock()
-_LIB_STATE: dict[str, Any] = {
-    "initialized": False,
-    "handle": None,
-    "info": {
-        "available": False,
-        "compiler": None,
-        "openmp": False,
-        "flags": [],
-    },
-}
-
-
-def _cpu_isa_fingerprint() -> str:
-    """Return a short hash of host CPU ISA flags for ``-march=native`` keying."""
-    bits = [platform.machine()]
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.exists():
-        with contextlib.suppress(OSError):
-            for line in cpuinfo.read_text(encoding="utf-8").splitlines():
-                if line.startswith("flags"):
-                    bits.append(line.split(":", 1)[1].strip())
-                    break
-    return hashlib.sha256("|".join(bits).encode("utf-8")).hexdigest()[:12]
-
-
-def _find_compiler() -> str | None:
-    """Locate an available C99 compiler executable."""
-    for env_key in ("VOLUMENTIAL_CC", "CC"):
-        val = os.environ.get(env_key)
-        if val:
-            found = shutil.which(val)
-            if found:
-                return found
-    for cand in ("gcc", "cc", "clang"):
-        found = shutil.which(cand)
-        if found:
-            return found
-    return None
-
-
-def _configure_c_signatures(lib: ctypes.CDLL) -> None:
-    """Bind ctypes ``argtypes`` and ``restype`` for all compiled C99 kernels."""
-    c_int = ctypes.c_int
-    c_dbl = ctypes.c_double
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
-    p_i64 = ctypes.POINTER(ctypes.c_int64)
-    p_f64 = ctypes.POINTER(ctypes.c_double)
-
-    lib.apply_dense_csr_f64.argtypes = [
-        c_int, c_int, p_i32, p_i32, p_f64, p_f64, p_f64, c_int,
-    ]
-    lib.apply_dense_csr_f64.restype = c_int
-
-    lib.apply_dense_csr_c128_split.argtypes = [
-        c_int, c_int, p_i32, p_i32, p_f64, p_f64, p_f64, p_f64, p_f64, p_f64, c_int,
-    ]
-    lib.apply_dense_csr_c128_split.restype = c_int
-
-    lib.apply_hybrid_csr_f64.argtypes = [
-        c_int, c_int,
-        p_i32, p_i32, p_f64,
-        p_i32, p_i32, p_i32, p_i64, p_i64, p_f64, p_f64,
-        p_i32, p_i32, p_i32, p_i64, p_i64, p_i64, p_f64, p_f64, p_i32,
-        p_f64, p_f64, c_int,
-    ]
-    lib.apply_hybrid_csr_f64.restype = c_int
-
-    lib.apply_hybrid_csr_c128_split.argtypes = [
-        c_int, c_int,
-        p_i32, p_i32, p_f64, p_f64,
-        p_i32, p_i32, p_i32, p_i64, p_i64, p_f64, p_f64, p_f64, p_f64,
-        p_i32, p_i32, p_i32, p_i64, p_i64, p_i64,
-        p_f64, p_f64, p_f64, p_f64, p_i32,
-        p_f64, p_f64, p_f64, p_f64, c_int,
-    ]
-    lib.apply_hybrid_csr_c128_split.restype = c_int
-
-    lib.apply_far_direct_f64.argtypes = [
-        c_int, c_int, c_int, c_dbl, c_dbl, c_dbl,
-        p_i32, p_i32,
-        p_f64, p_f64, p_f64, p_f64, p_f64, p_f64,
-        p_f64, p_f64, c_int,
-    ]
-    lib.apply_far_direct_f64.restype = None
-
-    lib.apply_far_direct_c128_split.argtypes = [
-        c_int, c_int, c_dbl, c_dbl, c_dbl, c_dbl, c_dbl,
-        p_i32, p_i32,
-        p_f64, p_f64, p_f64, p_f64, p_f64, p_f64,
-        p_f64, p_f64, p_f64, p_f64, c_int,
-    ]
-    lib.apply_far_direct_c128_split.restype = None
-
-    lib.build_coarse_far_matrix_f64.argtypes = [
-        c_int, c_int, c_int, c_dbl, c_dbl, c_dbl,
-        p_i32, p_i32,
-        p_f64, p_f64, p_f64, p_f64, p_f64, p_f64,
-        p_f64, p_f64, c_int,
-    ]
-    lib.build_coarse_far_matrix_f64.restype = None
-
-    lib.build_coarse_far_matrix_c128.argtypes = [
-        c_int, c_int, c_dbl, c_dbl, c_dbl, c_dbl, c_dbl,
-        p_i32, p_i32,
-        p_f64, p_f64, p_f64, p_f64, p_f64, p_f64,
-        p_f64, p_f64, c_int,
-    ]
-    lib.build_coarse_far_matrix_c128.restype = None
-
-
-def _get_compiled_lib() -> ctypes.CDLL | None:
-    """Compile (or load from disk cache) the C99 + OpenMP shared library."""
-    if _LIB_STATE["initialized"]:
-        return _LIB_STATE["handle"]
-    with _LIB_LOCK:
-        if _LIB_STATE["initialized"]:
-            return _LIB_STATE["handle"]
-        cc = _find_compiler()
-        if cc is None:
-            _LIB_STATE["initialized"] = True
-            return None
-
-        cc_name = Path(cc).name
-        try:
-            ver_out = subprocess.check_output(
-                [cc, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10
-            ).splitlines()[0]
-        except (OSError, subprocess.SubprocessError, IndexError):
-            ver_out = cc_name
-
-        uid = getattr(os, "getuid", lambda: 0)()
-        cache_dir = (
-            Path(tempfile.gettempdir()) / f"volumential_fast_surface_bie_{uid}"
-        )
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        isa_fp = _cpu_isa_fingerprint()
-
-        flag_candidates: list[tuple[list[str], bool]] = [
-            (
-                [
-                    "-O3",
-                    "-std=c99",
-                    "-fopenmp",
-                    "-march=native",
-                    "-funroll-loops",
-                    "-shared",
-                    "-fPIC",
-                ],
-                True,
-            ),
-            (["-O3", "-std=c99", "-fopenmp", "-shared", "-fPIC"], True),
-            (["-O3", "-std=c99", "-shared", "-fPIC"], False),
-        ]
-
-        for flags, has_omp in flag_candidates:
-            key_str = f"{ver_out}|{isa_fp}|{' '.join(flags)}|{_C99_SOURCE}"
-            digest = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:24]
-            so_path = cache_dir / f"libfast_surface_bie_{digest}.so"
-            if not so_path.exists():
-                tmp_c = cache_dir / f"src_{digest}_{os.getpid()}.c"
-                tmp_so = cache_dir / f"tmp_{digest}_{os.getpid()}.so"
-                try:
-                    tmp_c.write_text(_C99_SOURCE, encoding="utf-8")
-                    cmd = [cc, *flags, str(tmp_c), "-o", str(tmp_so), "-lm"]
-                    res = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                        check=False,
-                    )
-                    if res.returncode != 0:
-                        continue
-                    os.replace(tmp_so, so_path)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                finally:
-                    for p in (tmp_c, tmp_so):
-                        if p.exists():
-                            with contextlib.suppress(OSError):
-                                p.unlink()
-            try:
-                lib = ctypes.CDLL(str(so_path))
-                _configure_c_signatures(lib)
-                _LIB_STATE["handle"] = lib
-                _LIB_STATE["info"] = {
-                    "available": True,
-                    "compiler": cc_name,
-                    "openmp": has_omp,
-                    "flags": list(flags),
-                }
-                break
-            except OSError:
-                continue
-
-        _LIB_STATE["initialized"] = True
-        return _LIB_STATE["handle"]
 
 
 def compiled_backend_available() -> bool:
-    """Return ``True`` when the C99 (+OpenMP) native backend is ready."""
-    return _get_compiled_lib() is not None
+    """Return ``True`` when the Loopty Native-C backend is ready."""
+    return bool(native_c_available())
 
 
 def compiled_backend_info() -> dict[str, Any]:
-    """Return sanitized metadata describing the active native C99 backend."""
-    _get_compiled_lib()
-    return dict(_LIB_STATE["info"])
+    """Return sanitized metadata describing the active Loopty Native-C backend."""
+    avail = compiled_backend_available()
+    if not avail:
+        return {
+            "available": False,
+            "compiler": None,
+            "openmp": False,
+            "flags": [],
+            "backend": "loopty_native_c",
+        }
+    try:
+        kern = _surface_bie_kernel("dense_csr_apply", "<f8", parallel=True)
+        flags = list(kern.compile_flags)
+        has_omp = any("openmp" in str(fl) for fl in flags)
+        return {
+            "available": True,
+            "compiler": "loopty_native_c",
+            "openmp": has_omp,
+            "flags": flags,
+            "backend": "loopty_native_c",
+        }
+    except Exception:
+        return {
+            "available": False,
+            "compiler": None,
+            "openmp": False,
+            "flags": [],
+            "backend": "loopty_native_c",
+        }
 
 
-def _as_i32_ptr(arr: np.ndarray) -> Any:
-    """Return a ``ctypes`` ``int32*`` pointer to contiguous array *arr*."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+def _assemble_coarse_far_matrix_loopty(
+    n_panels: int,
+    n_c: int,
+    family: KernelFamily,
+    param: float,
+    beta: complex,
+    gamma: complex,
+    far_row_ptr: np.ndarray,
+    far_src: np.ndarray,
+    c_nodes: np.ndarray,
+    c_nrms: np.ndarray,
+    c_weights: np.ndarray,
+    a_coarse: np.ndarray,
+    *,
+    n_threads: int = 0,
+) -> bool:
+    """Fill coarse far-field matrix blocks in-place via Loopty Native-C."""
+    if not compiled_backend_available():
+        return False
+    do_dl = abs(beta) > 0.0
+    do_sl = abs(gamma) > 0.0
+    if not (do_dl or do_sl):
+        return True
+    par = int(n_threads) != 1 and n_panels >= 4
+    px = np.ascontiguousarray(c_nodes[:, 0].reshape(n_panels, n_c), dtype=np.float64)
+    py = np.ascontiguousarray(c_nodes[:, 1].reshape(n_panels, n_c), dtype=np.float64)
+    pz = np.ascontiguousarray(c_nodes[:, 2].reshape(n_panels, n_c), dtype=np.float64)
+    nx = np.ascontiguousarray(c_nrms[:, 0].reshape(n_panels, n_c), dtype=np.float64)
+    ny = np.ascontiguousarray(c_nrms[:, 1].reshape(n_panels, n_c), dtype=np.float64)
+    nz = np.ascontiguousarray(c_nrms[:, 2].reshape(n_panels, n_c), dtype=np.float64)
+    wts = np.ascontiguousarray(c_weights.reshape(n_panels, n_c), dtype=np.float64)
+    far_rows = _make_rows(far_row_ptr, far_src)
 
+    if not np.iscomplexobj(a_coarse):
+        kern = _surface_bie_kernel(
+            "coarse_far_matrix_real",
+            "<f8",
+            parallel=par,
+            is_yukawa=(family == "yukawa"),
+        )
+        kern(
+            far_src=far_rows,
+            px=px,
+            py=py,
+            pz=pz,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            weights=wts,
+            param=float(param),
+            beta_dl=float(beta.real),
+            gamma_sl=float(gamma.real),
+            mat=a_coarse.reshape(n_panels, n_c, n_panels, n_c),
+        )
+        return True
 
-def _as_i64_ptr(arr: np.ndarray) -> Any:
-    """Return a ``ctypes`` ``int64*`` pointer to contiguous array *arr*."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+    if family == "helmholtz":
+        mat_re = np.zeros((n_panels, n_c, n_panels, n_c), dtype=np.float64)
+        mat_im = np.zeros((n_panels, n_c, n_panels, n_c), dtype=np.float64)
+        kern = _surface_bie_kernel(
+            "coarse_far_matrix_helmholtz",
+            "<f8",
+            parallel=par,
+        )
+        kern(
+            far_src=far_rows,
+            px=px,
+            py=py,
+            pz=pz,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            weights=wts,
+            param=float(param),
+            beta_re=float(beta.real),
+            beta_im=float(beta.imag),
+            gamma_re=float(gamma.real),
+            gamma_im=float(gamma.imag),
+            mat_re=mat_re,
+            mat_im=mat_im,
+        )
+        a_coarse[:, :] = (mat_re + 1j * mat_im).reshape(
+            n_panels * n_c, n_panels * n_c
+        )
+        return True
 
-
-def _as_f64_ptr(arr: np.ndarray) -> Any:
-    """Return a ``ctypes`` ``double*`` pointer to contiguous array *arr*."""
-    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    return False
 
 
 def _expand_block_to_dense(
@@ -1283,8 +285,8 @@ class CompiledDenseNearField:
         self.blocks_im: np.ndarray
         self.blocks: np.ndarray | None
         if self.is_complex:
-            self.blocks_re = np.ascontiguousarray(blocks.real, dtype=np.float64)
-            self.blocks_im = np.ascontiguousarray(blocks.imag, dtype=np.float64)
+            self.blocks_re = np.ascontiguousarray(np.real(blocks), dtype=np.float64)
+            self.blocks_im = np.ascontiguousarray(np.imag(blocks), dtype=np.float64)
             self.blocks = None
         else:
             blocks_f64 = np.ascontiguousarray(blocks, dtype=np.float64)
@@ -1293,6 +295,20 @@ class CompiledDenseNearField:
             self.blocks_im = np.empty(0, dtype=np.float64)
 
         n_blks = int(self.src_panel.size)
+        self._blocks_t_re = np.ascontiguousarray(
+            self.blocks_re.transpose(0, 2, 1), dtype=np.float64
+        )
+        self._blocks_t_im = (
+            np.ascontiguousarray(
+                self.blocks_im.transpose(0, 2, 1), dtype=np.float64
+            )
+            if self.is_complex
+            else np.empty(0, dtype=np.float64)
+        )
+        self._blk_id = np.arange(n_blks, dtype=np.int32)
+        self._blk_src_rows = _make_rows(self.row_ptr, self.src_panel)
+        self._blk_id_rows = _make_rows(self.row_ptr, self._blk_id)
+        self._bound_plans: dict[tuple[bool, bool], tuple[Any, ...]] = {}
         c_stor = 2 if self.is_complex else 1
         c_flop = 4 if self.is_complex else 1
         stor_scalars = n_blks * c_stor * self.n_b * self.n_b
@@ -1371,6 +387,49 @@ class CompiledDenseNearField:
         pack_ms = (time.perf_counter() - t0) * 1e3
         return cls(n_p, n_b, row_ptr, src_panel, blocks, pack_ms=pack_ms)
 
+    def _get_bound_plan(
+        self, *, is_cplx: bool, parallel: bool
+    ) -> tuple[Any, ...]:
+        """Return cached zero-overhead bound Loopty callable + staging buffers."""
+        key = (bool(is_cplx), bool(parallel))
+        plan = self._bound_plans.get(key)
+        if plan is not None:
+            return plan
+        n_p, n_b = self.n_panels, self.n_b
+        if not is_cplx:
+            x_re = np.empty((n_p, n_b), dtype=np.float64)
+            y_re = np.empty((n_p, n_b), dtype=np.float64)
+            fn = _surface_bie_kernel(
+                "dense_csr_apply", "<f8", parallel=parallel
+            ).bind(
+                blk_src=self._blk_src_rows,
+                blk_id=self._blk_id_rows,
+                blocks_t=self._blocks_t_re,
+                x=x_re,
+                y=y_re,
+            )
+            plan = (x_re, None, y_re, None, fn)
+        else:
+            x_re = np.empty((n_p, n_b), dtype=np.float64)
+            x_im = np.empty((n_p, n_b), dtype=np.float64)
+            y_re = np.empty((n_p, n_b), dtype=np.float64)
+            y_im = np.empty((n_p, n_b), dtype=np.float64)
+            fn = _surface_bie_kernel(
+                "dense_csr_apply", "<c16", parallel=parallel
+            ).bind(
+                blk_src=self._blk_src_rows,
+                blk_id=self._blk_id_rows,
+                blocks_t_re=self._blocks_t_re,
+                blocks_t_im=self._blocks_t_im,
+                x_re=x_re,
+                x_im=x_im,
+                y_re=y_re,
+                y_im=y_im,
+            )
+            plan = (x_re, x_im, y_re, y_im, fn)
+        self._bound_plans[key] = plan
+        return plan
+
     def apply(
         self,
         density: np.ndarray,
@@ -1383,30 +442,23 @@ class CompiledDenseNearField:
         n_tot = n_p * n_b
         vec = np.asarray(density).reshape(n_tot)
         vec_cplx = bool(np.iscomplexobj(vec))
-        lib = _get_compiled_lib() if use_compiled else None
+        use_c = bool(use_compiled) and compiled_backend_available()
+        par = int(n_threads) != 1 and n_p >= 4
 
         if not self.is_complex and not vec_cplx:
             x = np.ascontiguousarray(vec, dtype=np.float64)
-            if lib is not None:
-                y = np.empty(n_tot, dtype=np.float64)
-                rc = lib.apply_dense_csr_f64(
-                    n_p,
-                    n_b,
-                    _as_i32_ptr(self.row_ptr),
-                    _as_i32_ptr(self.src_panel),
-                    _as_f64_ptr(self.blocks_re),
-                    _as_f64_ptr(x),
-                    _as_f64_ptr(y),
-                    int(n_threads),
+            if use_c and self.src_panel.size > 0:
+                x_re, _, y_re, _, fn = self._get_bound_plan(
+                    is_cplx=False, parallel=par
                 )
-                if rc != 0:
-                    raise MemoryError("Native dense CSR kernel failed to allocate")
-                return y
+                np.copyto(x_re, x.reshape(n_p, n_b))
+                fn()
+                return y_re.reshape(n_tot).copy()
             return self._apply_numpy_real(x)
 
         if not self.is_complex and vec_cplx:
-            xr = np.ascontiguousarray(vec.real, dtype=np.float64)
-            xi = np.ascontiguousarray(vec.imag, dtype=np.float64)
+            xr = np.ascontiguousarray(np.real(vec), dtype=np.float64)
+            xi = np.ascontiguousarray(np.imag(vec), dtype=np.float64)
             return self.apply(xr, n_threads=n_threads, use_compiled=use_compiled) + (
                 1j * self.apply(xi, n_threads=n_threads, use_compiled=use_compiled)
             )
@@ -1414,27 +466,14 @@ class CompiledDenseNearField:
         xc = np.ascontiguousarray(vec, dtype=np.complex128)
         xr = np.ascontiguousarray(xc.real, dtype=np.float64)
         xi = np.ascontiguousarray(xc.imag, dtype=np.float64)
-        if lib is not None:
-            yr = np.empty(n_tot, dtype=np.float64)
-            yi = np.empty(n_tot, dtype=np.float64)
-            rc = lib.apply_dense_csr_c128_split(
-                n_p,
-                n_b,
-                _as_i32_ptr(self.row_ptr),
-                _as_i32_ptr(self.src_panel),
-                _as_f64_ptr(self.blocks_re),
-                _as_f64_ptr(self.blocks_im),
-                _as_f64_ptr(xr),
-                _as_f64_ptr(xi),
-                _as_f64_ptr(yr),
-                _as_f64_ptr(yi),
-                int(n_threads),
+        if use_c and self.src_panel.size > 0:
+            x_re, x_im, y_re, y_im, fn = self._get_bound_plan(
+                is_cplx=True, parallel=par
             )
-            if rc != 0:
-                raise MemoryError(
-                    "Native complex dense CSR kernel failed to allocate"
-                )
-            return yr + 1j * yi
+            np.copyto(x_re, xr.reshape(n_p, n_b))
+            np.copyto(x_im, xi.reshape(n_p, n_b))
+            fn()
+            return (y_re + 1j * y_im).reshape(n_tot)
         return self._apply_numpy_complex(xc)
 
     def _apply_numpy_real(self, x: np.ndarray) -> np.ndarray:
@@ -1595,6 +634,176 @@ class CompiledHybridNearField:
             mean_low_rank=mean_lr,
             pack_ms=float(pack_ms),
         )
+        self._build_loopty_tables()
+
+    def _build_loopty_tables(self) -> None:
+        """Build flat mode-indexed CSR views for Loopty Native-C kernels."""
+        n_p, n_b = self.n_panels, self.n_b
+        n_d = int(self.d_src.size)
+        self._d_blocks_t_re = (
+            np.ascontiguousarray(
+                self.d_blocks_re.transpose(0, 2, 1), dtype=np.float64
+            )
+            if n_d > 0
+            else np.empty((0, n_b, n_b), dtype=np.float64)
+        )
+        self._d_blocks_t_im = (
+            np.ascontiguousarray(
+                self.d_blocks_im.transpose(0, 2, 1), dtype=np.float64
+            )
+            if (n_d > 0 and self.is_complex)
+            else np.empty((0, n_b, n_b), dtype=np.float64)
+        )
+        self._d_blk_id = np.arange(n_d, dtype=np.int32)
+        self._d_src_rows = _make_rows(self.d_row_ptr, self.d_src)
+        self._d_id_rows = _make_rows(self.d_row_ptr, self._d_blk_id)
+        self._bound_plans: dict[tuple[bool, bool, bool, bool], tuple[Any, ...]] = {}
+
+        # Flatten UV blocks into mode-level (V, U^T) tables
+        n_uvm = int(np.sum(self.uv_rank)) if self.uv_rank.size > 0 else 0
+        self._n_uv_modes = n_uvm
+        if n_uvm > 0:
+            uv_mode_ptr = np.zeros(n_p + 1, dtype=np.int32)
+            uv_mode_src = np.empty(n_uvm, dtype=np.int32)
+            uv_ut_re = np.empty((n_uvm, n_b), dtype=np.float64)
+            uv_ut_im = (
+                np.empty((n_uvm, n_b), dtype=np.float64)
+                if self.is_complex
+                else np.empty((0, n_b), dtype=np.float64)
+            )
+            pos = 0
+            for i in range(n_p):
+                uv_mode_ptr[i] = pos
+                for k in range(int(self.uv_row_ptr[i]), int(self.uv_row_ptr[i + 1])):
+                    r = int(self.uv_rank[k])
+                    uo = int(self.uv_u_off[k])
+                    uv_mode_src[pos : pos + r] = int(self.uv_src[k])
+                    uv_ut_re[pos : pos + r] = self.uv_u_re[
+                        uo : uo + n_b * r
+                    ].reshape(n_b, r).T
+                    if self.is_complex:
+                        uv_ut_im[pos : pos + r] = self.uv_u_im[
+                            uo : uo + n_b * r
+                        ].reshape(n_b, r).T
+                    pos += r
+            uv_mode_ptr[n_p] = pos
+            uv_mode_src.setflags(write=False)
+            self._uv_mode_src = uv_mode_src
+            self._uv_mode_id_rows = _make_rows(
+                uv_mode_ptr, np.arange(n_uvm, dtype=np.int32)
+            )
+            self._uv_v_re_2d = np.ascontiguousarray(
+                self.uv_v_re.reshape(n_uvm, n_b), dtype=np.float64
+            )
+            self._uv_v_im_2d = (
+                np.ascontiguousarray(
+                    self.uv_v_im.reshape(n_uvm, n_b), dtype=np.float64
+                )
+                if self.is_complex
+                else np.empty((0, n_b), dtype=np.float64)
+            )
+            self._uv_ut_re_2d = uv_ut_re
+            self._uv_ut_im_2d = uv_ut_im
+        else:
+            self._uv_mode_src = np.empty(0, dtype=np.int32)
+            self._uv_mode_id_rows = None
+            self._uv_v_re_2d = np.empty((0, n_b), dtype=np.float64)
+            self._uv_v_im_2d = np.empty((0, n_b), dtype=np.float64)
+            self._uv_ut_re_2d = np.empty((0, n_b), dtype=np.float64)
+            self._uv_ut_im_2d = np.empty((0, n_b), dtype=np.float64)
+
+        # Flatten Row-ID blocks into mode-projection + skel/rest CSR tables
+        n_idm = int(np.sum(self.id_rank)) if self.id_rank.size > 0 else 0
+        self._n_id_modes = n_idm
+        if n_idm > 0:
+            id_mode_src = np.empty(n_idm, dtype=np.int32)
+            skel_ptr = np.zeros(n_p + 1, dtype=np.int32)
+            skel_row = np.empty(n_idm, dtype=np.int32)
+            rest_ptr = np.zeros(n_p + 1, dtype=np.int32)
+            n_rest_entries = int(self.id_t_re.size)
+            rest_row = np.empty(n_rest_entries, dtype=np.int32)
+            rest_mid = np.empty(n_rest_entries, dtype=np.int32)
+            id_t_t_re = np.empty(n_rest_entries, dtype=np.float64)
+            id_t_t_im = (
+                np.empty(n_rest_entries, dtype=np.float64)
+                if self.is_complex
+                else np.empty(0, dtype=np.float64)
+            )
+            m_pos = 0
+            r_pos = 0
+            for i in range(n_p):
+                skel_ptr[i] = m_pos
+                rest_ptr[i] = r_pos
+                for k in range(int(self.id_row_ptr[i]), int(self.id_row_ptr[i + 1])):
+                    r = int(self.id_rank[k])
+                    n_rest = n_b - r
+                    io = int(self.id_idx_off[k])
+                    to = int(self.id_t_off[k])
+                    id_mode_src[m_pos : m_pos + r] = int(self.id_src[k])
+                    skel_row[m_pos : m_pos + r] = self.id_idx_data[io : io + r]
+                    if n_rest > 0:
+                        r_slice = self.id_idx_data[io + r : io + n_b]
+                        cnt = n_rest * r
+                        # Mode-major order: consecutive entries scatter to distinct
+                        # target rows (eliminates read-modify-write hazard) while
+                        # keeping z[m] resident across all n_rest rows of mode m.
+                        rest_row[r_pos : r_pos + cnt] = np.tile(r_slice, r)
+                        rest_mid[r_pos : r_pos + cnt] = np.repeat(
+                            np.arange(m_pos, m_pos + r, dtype=np.int32), n_rest
+                        )
+                        id_t_t_re[r_pos : r_pos + cnt] = (
+                            self.id_t_re[to : to + cnt]
+                            .reshape(n_rest, r)
+                            .T.ravel()
+                        )
+                        if self.is_complex:
+                            id_t_t_im[r_pos : r_pos + cnt] = (
+                                self.id_t_im[to : to + cnt]
+                                .reshape(n_rest, r)
+                                .T.ravel()
+                            )
+                        r_pos += cnt
+                    m_pos += r
+            skel_ptr[n_p] = m_pos
+            rest_ptr[n_p] = r_pos
+            id_mode_src.setflags(write=False)
+            self._id_mode_src = id_mode_src
+            self._id_v_re_2d = np.ascontiguousarray(
+                self.id_v_re.reshape(n_idm, n_b), dtype=np.float64
+            )
+            self._id_v_im_2d = (
+                np.ascontiguousarray(
+                    self.id_v_im.reshape(n_idm, n_b), dtype=np.float64
+                )
+                if self.is_complex
+                else np.empty((0, n_b), dtype=np.float64)
+            )
+            self._id_skel_row_rows = _make_rows(skel_ptr, skel_row)
+            self._id_skel_mid_rows = _make_rows(
+                skel_ptr, np.arange(n_idm, dtype=np.int32)
+            )
+            self._n_id_rest_entries = n_rest_entries
+            if n_rest_entries > 0:
+                self._id_rest_row_rows = _make_rows(rest_ptr, rest_row)
+                self._id_rest_mid_rows = _make_rows(rest_ptr, rest_mid)
+                self._id_t_re_rows = _make_rows(rest_ptr, id_t_t_re)
+                self._id_t_im_rows = (
+                    _make_rows(rest_ptr, id_t_t_im) if self.is_complex else None
+                )
+            else:
+                self._id_rest_row_rows = None
+                self._id_rest_mid_rows = None
+                self._id_t_re_rows = None
+                self._id_t_im_rows = None
+        else:
+            self._id_mode_src = np.empty(0, dtype=np.int32)
+            self._n_id_rest_entries = 0
+            self._id_skel_row_rows = None
+            self._id_skel_mid_rows = None
+            self._id_rest_row_rows = None
+            self._id_rest_mid_rows = None
+            self._id_t_re_rows = None
+            self._id_t_im_rows = None
 
     @classmethod
     def from_operator(
@@ -1800,8 +1009,8 @@ class CompiledHybridNearField:
         def _split(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if is_cplx:
                 return (
-                    np.ascontiguousarray(arr.real, dtype=np.float64),
-                    np.ascontiguousarray(arr.imag, dtype=np.float64),
+                    np.ascontiguousarray(np.real(arr), dtype=np.float64),
+                    np.ascontiguousarray(np.imag(arr), dtype=np.float64),
                 )
             return (
                 np.ascontiguousarray(arr, dtype=np.float64),
@@ -1848,6 +1057,174 @@ class CompiledHybridNearField:
             pack_ms=pack_ms,
         )
 
+    def _get_bound_plan(
+        self, *, is_cplx: bool, par: bool, par_uv: bool, par_id: bool
+    ) -> tuple[Any, ...]:
+        """Return cached zero-overhead bound Loopty stages + staging buffers."""
+        key = (bool(is_cplx), bool(par), bool(par_uv), bool(par_id))
+        plan = self._bound_plans.get(key)
+        if plan is not None:
+            return plan
+        n_p, n_b = self.n_panels, self.n_b
+        stages: list[Any] = []
+        if not is_cplx:
+            x_re = np.empty((n_p, n_b), dtype=np.float64)
+            y_re = np.zeros((n_p, n_b), dtype=np.float64)
+            if self.d_src.size > 0:
+                stages.append(
+                    _surface_bie_kernel("dense_csr_apply", "<f8", parallel=par).bind(
+                        blk_src=self._d_src_rows,
+                        blk_id=self._d_id_rows,
+                        blocks_t=self._d_blocks_t_re,
+                        x=x_re,
+                        y=y_re,
+                    )
+                )
+            if self._n_uv_modes > 0:
+                z_uv = np.empty(self._n_uv_modes, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", "<f8", parallel=par_uv).bind(
+                        mode_src=self._uv_mode_src,
+                        v_modes=self._uv_v_re_2d,
+                        x=x_re,
+                        z=z_uv,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "uv_modes_csr_accum", "<f8", parallel=par
+                    ).bind(
+                        mode_id=self._uv_mode_id_rows,
+                        u_t_modes=self._uv_ut_re_2d,
+                        z=z_uv,
+                        y=y_re,
+                    )
+                )
+            if self._n_id_modes > 0:
+                z_id = np.empty(self._n_id_modes, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", "<f8", parallel=par_id).bind(
+                        mode_src=self._id_mode_src,
+                        v_modes=self._id_v_re_2d,
+                        x=x_re,
+                        z=z_id,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "row_id_skel_csr_add", "<f8", parallel=par
+                    ).bind(
+                        skel_row=self._id_skel_row_rows,
+                        skel_mid=self._id_skel_mid_rows,
+                        z=z_id,
+                        y=y_re,
+                    )
+                )
+                if self._n_id_rest_entries > 0:
+                    stages.append(
+                        _surface_bie_kernel(
+                            "row_id_rest_csr_add", "<f8", parallel=par
+                        ).bind(
+                            rest_row=self._id_rest_row_rows,
+                            rest_mid=self._id_rest_mid_rows,
+                            t_val=self._id_t_re_rows,
+                            z=z_id,
+                            y=y_re,
+                        )
+                    )
+            plan = (x_re, None, y_re, None, tuple(stages))
+        else:
+            x_re = np.empty((n_p, n_b), dtype=np.float64)
+            x_im = np.empty((n_p, n_b), dtype=np.float64)
+            y_re = np.zeros((n_p, n_b), dtype=np.float64)
+            y_im = np.zeros((n_p, n_b), dtype=np.float64)
+            if self.d_src.size > 0:
+                stages.append(
+                    _surface_bie_kernel(
+                        "dense_csr_apply", "<c16", parallel=par
+                    ).bind(
+                        blk_src=self._d_src_rows,
+                        blk_id=self._d_id_rows,
+                        blocks_t_re=self._d_blocks_t_re,
+                        blocks_t_im=self._d_blocks_t_im,
+                        x_re=x_re,
+                        x_im=x_im,
+                        y_re=y_re,
+                        y_im=y_im,
+                    )
+                )
+            if self._n_uv_modes > 0:
+                zr_uv = np.empty(self._n_uv_modes, dtype=np.float64)
+                zi_uv = np.empty(self._n_uv_modes, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", "<c16", parallel=par_uv).bind(
+                        mode_src=self._uv_mode_src,
+                        v_modes_re=self._uv_v_re_2d,
+                        v_modes_im=self._uv_v_im_2d,
+                        x_re=x_re,
+                        x_im=x_im,
+                        z_re=zr_uv,
+                        z_im=zi_uv,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "uv_modes_csr_accum", "<c16", parallel=par
+                    ).bind(
+                        mode_id=self._uv_mode_id_rows,
+                        u_t_modes_re=self._uv_ut_re_2d,
+                        u_t_modes_im=self._uv_ut_im_2d,
+                        z_re=zr_uv,
+                        z_im=zi_uv,
+                        y_re=y_re,
+                        y_im=y_im,
+                    )
+                )
+            if self._n_id_modes > 0:
+                zr_id = np.empty(self._n_id_modes, dtype=np.float64)
+                zi_id = np.empty(self._n_id_modes, dtype=np.float64)
+                stages.append(
+                    _surface_bie_kernel("mode_v_proj", "<c16", parallel=par_id).bind(
+                        mode_src=self._id_mode_src,
+                        v_modes_re=self._id_v_re_2d,
+                        v_modes_im=self._id_v_im_2d,
+                        x_re=x_re,
+                        x_im=x_im,
+                        z_re=zr_id,
+                        z_im=zi_id,
+                    )
+                )
+                stages.append(
+                    _surface_bie_kernel(
+                        "row_id_skel_csr_add", "<c16", parallel=par
+                    ).bind(
+                        skel_row=self._id_skel_row_rows,
+                        skel_mid=self._id_skel_mid_rows,
+                        z_re=zr_id,
+                        z_im=zi_id,
+                        y_re=y_re,
+                        y_im=y_im,
+                    )
+                )
+                if self._n_id_rest_entries > 0:
+                    stages.append(
+                        _surface_bie_kernel(
+                            "row_id_rest_csr_add", "<c16", parallel=par
+                        ).bind(
+                            rest_row=self._id_rest_row_rows,
+                            rest_mid=self._id_rest_mid_rows,
+                            t_val_re=self._id_t_re_rows,
+                            t_val_im=self._id_t_im_rows,
+                            z_re=zr_id,
+                            z_im=zi_id,
+                            y_re=y_re,
+                            y_im=y_im,
+                        )
+                    )
+            plan = (x_re, x_im, y_re, y_im, tuple(stages))
+        self._bound_plans[key] = plan
+        return plan
+
     def apply(
         self,
         density: np.ndarray,
@@ -1860,46 +1237,28 @@ class CompiledHybridNearField:
         n_tot = n_p * n_b
         vec = np.asarray(density).reshape(n_tot)
         vec_cplx = bool(np.iscomplexobj(vec))
-        lib = _get_compiled_lib() if use_compiled else None
+        use_c = bool(use_compiled) and compiled_backend_available()
+        par = int(n_threads) != 1 and n_p >= 4
+        par_uv = int(n_threads) != 1 and self._n_uv_modes >= 32
+        par_id = int(n_threads) != 1 and self._n_id_modes >= 32
 
         if not self.is_complex and not vec_cplx:
             x = np.ascontiguousarray(vec, dtype=np.float64)
-            if lib is not None:
-                y = np.empty(n_tot, dtype=np.float64)
-                rc = lib.apply_hybrid_csr_f64(
-                    n_p,
-                    n_b,
-                    _as_i32_ptr(self.d_row_ptr),
-                    _as_i32_ptr(self.d_src),
-                    _as_f64_ptr(self.d_blocks_re),
-                    _as_i32_ptr(self.uv_row_ptr),
-                    _as_i32_ptr(self.uv_src),
-                    _as_i32_ptr(self.uv_rank),
-                    _as_i64_ptr(self.uv_v_off),
-                    _as_i64_ptr(self.uv_u_off),
-                    _as_f64_ptr(self.uv_v_re),
-                    _as_f64_ptr(self.uv_u_re),
-                    _as_i32_ptr(self.id_row_ptr),
-                    _as_i32_ptr(self.id_src),
-                    _as_i32_ptr(self.id_rank),
-                    _as_i64_ptr(self.id_v_off),
-                    _as_i64_ptr(self.id_t_off),
-                    _as_i64_ptr(self.id_idx_off),
-                    _as_f64_ptr(self.id_v_re),
-                    _as_f64_ptr(self.id_t_re),
-                    _as_i32_ptr(self.id_idx_data),
-                    _as_f64_ptr(x),
-                    _as_f64_ptr(y),
-                    int(n_threads),
+            if use_c:
+                x_re, _, y_re, _, stages = self._get_bound_plan(
+                    is_cplx=False, par=par, par_uv=par_uv, par_id=par_id
                 )
-                if rc != 0:
-                    raise MemoryError("Native hybrid CSR kernel failed to allocate")
-                return y
+                np.copyto(x_re, x.reshape(n_p, n_b))
+                if self.d_src.size == 0:
+                    y_re.fill(0.0)
+                for fn in stages:
+                    fn()
+                return y_re.reshape(n_tot).copy()
             return self._apply_numpy(x, complex_mode=False)
 
         if not self.is_complex and vec_cplx:
-            xr = np.ascontiguousarray(vec.real, dtype=np.float64)
-            xi = np.ascontiguousarray(vec.imag, dtype=np.float64)
+            xr = np.ascontiguousarray(np.real(vec), dtype=np.float64)
+            xi = np.ascontiguousarray(np.imag(vec), dtype=np.float64)
             return self.apply(xr, n_threads=n_threads, use_compiled=use_compiled) + (
                 1j * self.apply(xi, n_threads=n_threads, use_compiled=use_compiled)
             )
@@ -1907,47 +1266,18 @@ class CompiledHybridNearField:
         xc = np.ascontiguousarray(vec, dtype=np.complex128)
         xr = np.ascontiguousarray(xc.real, dtype=np.float64)
         xi = np.ascontiguousarray(xc.imag, dtype=np.float64)
-        if lib is not None:
-            yr = np.empty(n_tot, dtype=np.float64)
-            yi = np.empty(n_tot, dtype=np.float64)
-            rc = lib.apply_hybrid_csr_c128_split(
-                n_p,
-                n_b,
-                _as_i32_ptr(self.d_row_ptr),
-                _as_i32_ptr(self.d_src),
-                _as_f64_ptr(self.d_blocks_re),
-                _as_f64_ptr(self.d_blocks_im),
-                _as_i32_ptr(self.uv_row_ptr),
-                _as_i32_ptr(self.uv_src),
-                _as_i32_ptr(self.uv_rank),
-                _as_i64_ptr(self.uv_v_off),
-                _as_i64_ptr(self.uv_u_off),
-                _as_f64_ptr(self.uv_v_re),
-                _as_f64_ptr(self.uv_v_im),
-                _as_f64_ptr(self.uv_u_re),
-                _as_f64_ptr(self.uv_u_im),
-                _as_i32_ptr(self.id_row_ptr),
-                _as_i32_ptr(self.id_src),
-                _as_i32_ptr(self.id_rank),
-                _as_i64_ptr(self.id_v_off),
-                _as_i64_ptr(self.id_t_off),
-                _as_i64_ptr(self.id_idx_off),
-                _as_f64_ptr(self.id_v_re),
-                _as_f64_ptr(self.id_v_im),
-                _as_f64_ptr(self.id_t_re),
-                _as_f64_ptr(self.id_t_im),
-                _as_i32_ptr(self.id_idx_data),
-                _as_f64_ptr(xr),
-                _as_f64_ptr(xi),
-                _as_f64_ptr(yr),
-                _as_f64_ptr(yi),
-                int(n_threads),
+        if use_c:
+            x_re, x_im, y_re, y_im, stages = self._get_bound_plan(
+                is_cplx=True, par=par, par_uv=par_uv, par_id=par_id
             )
-            if rc != 0:
-                raise MemoryError(
-                    "Native complex hybrid CSR kernel failed to allocate"
-                )
-            return yr + 1j * yi
+            np.copyto(x_re, xr.reshape(n_p, n_b))
+            np.copyto(x_im, xi.reshape(n_p, n_b))
+            if self.d_src.size == 0:
+                y_re.fill(0.0)
+                y_im.fill(0.0)
+            for fn in stages:
+                fn()
+            return (y_re + 1j * y_im).reshape(n_tot)
         return self._apply_numpy(xc, complex_mode=True)
 
     def _apply_numpy(self, x: np.ndarray, *, complex_mode: bool) -> np.ndarray:
@@ -2086,6 +1416,7 @@ class CompiledFarFieldDirect:
         )
         self.far_neighbors = far_neighbors
         self.far_row_ptr, self.far_src = _pack_far_csr(far_neighbors)
+        self._far_src_rows = _make_rows(self.far_row_ptr, self.far_src)
 
         nodes = surface.nodes
         nrms = surface.normals
@@ -2096,6 +1427,7 @@ class CompiledFarFieldDirect:
         self._ny = np.ascontiguousarray(nrms[:, 1], dtype=np.float64)
         self._nz = np.ascontiguousarray(nrms[:, 2], dtype=np.float64)
         self._weights = np.ascontiguousarray(surface.quad_weights, dtype=np.float64)
+        self._bound_plans: dict[tuple[bool, bool], tuple[Any, ...]] = {}
 
     @classmethod
     def from_operator(
@@ -2123,6 +1455,69 @@ class CompiledFarFieldDirect:
             gamma_sl=0.0 if gamma_sl is None else gamma_sl,
         )
 
+    def _get_bound_plan(
+        self, *, is_helmholtz: bool, parallel: bool
+    ) -> tuple[Any, ...]:
+        """Return cached zero-overhead bound Loopty callable + staging buffers."""
+        key = (bool(is_helmholtz), bool(parallel))
+        plan = self._bound_plans.get(key)
+        if plan is not None:
+            return plan
+        n_p, n_b = self.surface.n_panels, self.surface.n_b
+        if not is_helmholtz:
+            sw_re = np.empty((n_p, n_b), dtype=np.float64)
+            out_re = np.empty((n_p, n_b), dtype=np.float64)
+            fn = _surface_bie_kernel(
+                "far_direct_apply_real",
+                "<f8",
+                parallel=parallel,
+                is_yukawa=(self.kernel_family == "yukawa"),
+            ).bind(
+                far_src=self._far_src_rows,
+                px=self._x.reshape(n_p, n_b),
+                py=self._y.reshape(n_p, n_b),
+                pz=self._z.reshape(n_p, n_b),
+                nx=self._nx.reshape(n_p, n_b),
+                ny=self._ny.reshape(n_p, n_b),
+                nz=self._nz.reshape(n_p, n_b),
+                sw=sw_re,
+                param=float(self.param),
+                beta_dl=float(self.beta_dl.real),
+                gamma_sl=float(self.gamma_sl.real),
+                out=out_re,
+            )
+            plan = (sw_re, None, out_re, None, fn)
+        else:
+            sw_re = np.empty((n_p, n_b), dtype=np.float64)
+            sw_im = np.empty((n_p, n_b), dtype=np.float64)
+            out_re = np.empty((n_p, n_b), dtype=np.float64)
+            out_im = np.empty((n_p, n_b), dtype=np.float64)
+            fn = _surface_bie_kernel(
+                "far_direct_apply_helmholtz",
+                "<f8",
+                parallel=parallel,
+            ).bind(
+                far_src=self._far_src_rows,
+                px=self._x.reshape(n_p, n_b),
+                py=self._y.reshape(n_p, n_b),
+                pz=self._z.reshape(n_p, n_b),
+                nx=self._nx.reshape(n_p, n_b),
+                ny=self._ny.reshape(n_p, n_b),
+                nz=self._nz.reshape(n_p, n_b),
+                sw_re=sw_re,
+                sw_im=sw_im,
+                param=float(self.param),
+                beta_re=float(self.beta_dl.real),
+                beta_im=float(self.beta_dl.imag),
+                gamma_re=float(self.gamma_sl.real),
+                gamma_im=float(self.gamma_sl.imag),
+                out_re=out_re,
+                out_im=out_im,
+            )
+            plan = (sw_re, sw_im, out_re, out_im, fn)
+        self._bound_plans[key] = plan
+        return plan
+
     def apply(
         self,
         density: np.ndarray,
@@ -2136,73 +1531,45 @@ class CompiledFarFieldDirect:
         n_tot = n_p * n_b
         vec = np.asarray(density).reshape(n_tot)
         vec_cplx = bool(np.iscomplexobj(vec))
-        lib = _get_compiled_lib() if use_compiled else None
+        use_c = bool(use_compiled) and compiled_backend_available()
+        do_dl = abs(self.beta_dl) > 0.0
+        do_sl = abs(self.gamma_sl) > 0.0
+        par = int(n_threads) != 1 and n_p >= 4
 
         if not self.is_complex and not vec_cplx:
-            sw = np.ascontiguousarray(
-                vec.astype(np.float64, copy=False) * self._weights,
-                dtype=np.float64,
-            )
-            if lib is not None:
-                out = np.empty(n_tot, dtype=np.float64)
-                lib.apply_far_direct_f64(
-                    n_p,
-                    n_b,
-                    self.kernel_code,
-                    self.param,
-                    float(self.beta_dl.real),
-                    float(self.gamma_sl.real),
-                    _as_i32_ptr(self.far_row_ptr),
-                    _as_i32_ptr(self.far_src),
-                    _as_f64_ptr(self._x),
-                    _as_f64_ptr(self._y),
-                    _as_f64_ptr(self._z),
-                    _as_f64_ptr(self._nx),
-                    _as_f64_ptr(self._ny),
-                    _as_f64_ptr(self._nz),
-                    _as_f64_ptr(sw),
-                    _as_f64_ptr(out),
-                    int(n_threads),
+            if use_c:
+                if not (do_dl or do_sl) or self.far_src.size == 0:
+                    return np.zeros(n_tot, dtype=np.float64)
+                sw_re, _, out_re, _, fn = self._get_bound_plan(
+                    is_helmholtz=False, parallel=par
                 )
-                return out
+                np.multiply(
+                    vec.astype(np.float64, copy=False),
+                    self._weights,
+                    out=sw_re.ravel(),
+                )
+                fn()
+                return out_re.reshape(n_tot).copy()
             return self._apply_numpy(vec)
 
         if not self.is_complex and vec_cplx:
             return self.apply(
-                vec.real, n_threads=n_threads, use_compiled=use_compiled
+                np.real(vec), n_threads=n_threads, use_compiled=use_compiled
             ) + 1j * self.apply(
-                vec.imag, n_threads=n_threads, use_compiled=use_compiled
+                np.imag(vec), n_threads=n_threads, use_compiled=use_compiled
             )
 
-        if self.kernel_family == "helmholtz" and lib is not None:
-            swc = vec.astype(np.complex128, copy=False) * self._weights
-            sw_re = np.ascontiguousarray(swc.real, dtype=np.float64)
-            sw_im = np.ascontiguousarray(swc.imag, dtype=np.float64)
-            out_re = np.empty(n_tot, dtype=np.float64)
-            out_im = np.empty(n_tot, dtype=np.float64)
-            lib.apply_far_direct_c128_split(
-                n_p,
-                n_b,
-                self.param,
-                float(self.beta_dl.real),
-                float(self.beta_dl.imag),
-                float(self.gamma_sl.real),
-                float(self.gamma_sl.imag),
-                _as_i32_ptr(self.far_row_ptr),
-                _as_i32_ptr(self.far_src),
-                _as_f64_ptr(self._x),
-                _as_f64_ptr(self._y),
-                _as_f64_ptr(self._z),
-                _as_f64_ptr(self._nx),
-                _as_f64_ptr(self._ny),
-                _as_f64_ptr(self._nz),
-                _as_f64_ptr(sw_re),
-                _as_f64_ptr(sw_im),
-                _as_f64_ptr(out_re),
-                _as_f64_ptr(out_im),
-                int(n_threads),
+        if self.kernel_family == "helmholtz" and use_c:
+            if not (do_dl or do_sl) or self.far_src.size == 0:
+                return np.zeros(n_tot, dtype=np.complex128)
+            sw_re, sw_im, out_re, out_im, fn = self._get_bound_plan(
+                is_helmholtz=True, parallel=par
             )
-            return out_re + 1j * out_im
+            swc = vec.astype(np.complex128, copy=False) * self._weights
+            np.copyto(sw_re.ravel(), np.real(swc))
+            np.copyto(sw_im.ravel(), np.imag(swc))
+            fn()
+            return (out_re + 1j * out_im).reshape(n_tot)
 
         return self._apply_numpy(vec)
 
@@ -2554,57 +1921,22 @@ class TwoLevelCoarseBIEPreconditioner:
         far_row_ptr, far_src = _pack_far_csr(ref_op._far_neighbors)
         a_coarse = np.zeros((self.n_coarse_dofs, self.n_coarse_dofs), dtype=dt)
 
-        lib = _get_compiled_lib() if use_compiled else None
-        xc = np.ascontiguousarray(c_nodes[:, 0], dtype=np.float64)
-        yc = np.ascontiguousarray(c_nodes[:, 1], dtype=np.float64)
-        zc = np.ascontiguousarray(c_nodes[:, 2], dtype=np.float64)
-        nxc = np.ascontiguousarray(c_nrms[:, 0], dtype=np.float64)
-        nyc = np.ascontiguousarray(c_nrms[:, 1], dtype=np.float64)
-        nzc = np.ascontiguousarray(c_nrms[:, 2], dtype=np.float64)
-
-        if lib is not None and not self.is_complex:
-            lib.build_coarse_far_matrix_f64(
-                self.n_panels,
-                self.n_c,
-                _FAMILY_TO_CODE[ref_op.spec.family],
-                float(ref_op.spec.param),
-                float(self.beta.real),
-                float(self.gamma.real),
-                _as_i32_ptr(far_row_ptr),
-                _as_i32_ptr(far_src),
-                _as_f64_ptr(xc),
-                _as_f64_ptr(yc),
-                _as_f64_ptr(zc),
-                _as_f64_ptr(nxc),
-                _as_f64_ptr(nyc),
-                _as_f64_ptr(nzc),
-                _as_f64_ptr(c_weights),
-                _as_f64_ptr(a_coarse),
-                int(n_threads),
-            )
-        elif lib is not None and ref_op.spec.family == "helmholtz":
-            mat_f64 = a_coarse.view(np.float64)
-            lib.build_coarse_far_matrix_c128(
-                self.n_panels,
-                self.n_c,
-                float(ref_op.spec.param),
-                float(self.beta.real),
-                float(self.beta.imag),
-                float(self.gamma.real),
-                float(self.gamma.imag),
-                _as_i32_ptr(far_row_ptr),
-                _as_i32_ptr(far_src),
-                _as_f64_ptr(xc),
-                _as_f64_ptr(yc),
-                _as_f64_ptr(zc),
-                _as_f64_ptr(nxc),
-                _as_f64_ptr(nyc),
-                _as_f64_ptr(nzc),
-                _as_f64_ptr(c_weights),
-                _as_f64_ptr(mat_f64),
-                int(n_threads),
-            )
-        else:
+        used_loopty = bool(use_compiled) and _assemble_coarse_far_matrix_loopty(
+            self.n_panels,
+            self.n_c,
+            ref_op.spec.family,
+            float(ref_op.spec.param),
+            self.beta,
+            self.gamma,
+            far_row_ptr,
+            far_src,
+            c_nodes,
+            c_nrms,
+            c_weights,
+            a_coarse,
+            n_threads=n_threads,
+        )
+        if not used_loopty:
             # Pure-NumPy fallback
             c_pnodes = c_nodes.reshape(self.n_panels, self.n_c, 3)
             c_pnrms = c_nrms.reshape(self.n_panels, self.n_c, 3)
@@ -2727,8 +2059,8 @@ class TwoLevelCoarseBIEPreconditioner:
         r_c = restrict_patch_field(v_in, self.r_1d)
         if is_cplx and not self.is_complex:
             z_c = sla.lu_solve(
-                self._lu_piv, r_c.real, check_finite=False
-            ) + 1j * sla.lu_solve(self._lu_piv, r_c.imag, check_finite=False)
+                self._lu_piv, np.real(r_c), check_finite=False
+            ) + 1j * sla.lu_solve(self._lu_piv, np.imag(r_c), check_finite=False)
         else:
             z_c = sla.lu_solve(self._lu_piv, r_c, check_finite=False)
 
@@ -2861,7 +2193,7 @@ def solve_surface_bie_gmres(
             return bie_op.matvec(v_p)
         return bie_op.matvec(v)
 
-    linop = LinearOperator((n, n), matvec=_matvec, dtype=dt)
+    linop = LinearOperator((n, n), matvec=_matvec, dtype=dt)  # pyright: ignore[reportCallIssue]
     history: list[float] = []
 
     def _cb(pr_norm: float) -> None:
