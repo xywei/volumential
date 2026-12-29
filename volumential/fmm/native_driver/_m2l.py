@@ -3,23 +3,21 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import SumpyTimingFuture
 from volumential._runtime.tensor_ops import gather_boxes, scatter_boxes
 from volumential._runtime.traversal import TraversalPlan, _pairs_to_csr
-from volumential.fmm.driver import FMMArray, _CombinedTimingFuture
 from volumential.fmm.native_driver._helpers import (
     _array_nbytes,
     _call_stage,
     _encode_list2_edge_classes,
+    _is_cl_array,
     _is_sumpy_preprocessed_m2l,
     _m2l_work_layout,
+    _require_pyopencl,
     _to_dev_if_queue,
     _to_host_np,
 )
@@ -27,6 +25,12 @@ from volumential.fmm.native_driver.plan import (
     NativeFMMPlan,
     NativeTranslationClassesInfo,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+    from volumential.fmm.driver import FMMArray
 
 
 def _query_list2_for_level(
@@ -88,6 +92,7 @@ def _execute_native_m2l_sumpy_preprocessed(
     queue: cl.CommandQueue,
 ) -> tuple[FMMArray, Any, int]:
     """Stream level/chunk preprocessed/FFT M2L with zero global List-2 CSR."""
+    cl, cla = _require_pyopencl()
     timing_start = cl.enqueue_marker(queue)
     adapter = native_plan.traversal
     plan = native_plan.traversal_plan
@@ -547,8 +552,8 @@ def _execute_native_m2l(
         if fut is not None:
             futs.append(fut)
         if (
-            isinstance(local_exps, cla.Array)
-            and isinstance(lev_res, cla.Array)
+            _is_cl_array(local_exps)
+            and _is_cl_array(lev_res)
             and local_exps.shape == lev_res.shape
             and local_exps.dtype == lev_res.dtype
         ):
@@ -556,6 +561,8 @@ def _execute_native_m2l(
         else:
             local_exps = local_exps + lev_res
         del lev_res
+
+    from volumential.fmm.driver import _CombinedTimingFuture
 
     combined_fut = _CombinedTimingFuture(futs) if futs else None
     return local_exps, combined_fut, peak_csr_bytes

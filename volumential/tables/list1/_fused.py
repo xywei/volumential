@@ -10,15 +10,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import to_host
-from volumential.mesh.meshgen import _compute_box_local_ids
 from volumential.tables.list1._execute import (
     build_list1_loopy_plan,
     execute_list1_loopy,
@@ -34,6 +30,11 @@ from volumential.tables.table import (
     _normalize_table_list,
     _unpack_raw_orbit_matrices,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 # {{{ Fused point-quadrature List 1 correction
@@ -164,6 +165,8 @@ def _finalize_fused_list1_orbit_plan(
         dim=dim,
         canon_cases=raw_orbit.canon_cases,
     )
+    from volumential.mesh.meshgen import _compute_box_local_ids
+
     orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)
     particle_local_ids = _compute_box_local_ids(queue, tree, n_q)
     list1_plan = build_list1_loopy_plan(
@@ -441,8 +444,8 @@ class FusedPointQuadList1Correction:
 
     def accumulate(
         self,
-        density_tree_dev: cla.Array,
-        out_pot_dev: cla.Array,
+        density_tree_dev: pyopencl.array.Array,
+        out_pot_dev: pyopencl.array.Array,
         *,
         queue: cl.CommandQueue | None = None,
         transform: str | None = None,

@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.out_of_core import (
@@ -21,17 +19,11 @@ from volumential._runtime.out_of_core import (
     plan_subtree_stream,
 )
 from volumential._runtime.traversal import _pairs_to_csr
-from volumential.fmm.driver import (
-    FMMArray,
-    _add_obj_arrays,
-    _as_obj_array,
-    _CombinedTimingFuture,
-    _contains_nonfinite,
-    _is_obj_array,
-)
 from volumential.fmm.native_driver._helpers import (
     _array_nbytes,
     _call_stage,
+    _is_cl_array,
+    _require_pyopencl,
     _to_dev_if_queue,
     _to_host_np,
 )
@@ -40,6 +32,12 @@ from volumential.fmm.native_driver.plan import (
     _build_list3_by_level_host,
     _plan_auto_ooc_stream,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+    from volumential.fmm.driver import FMMArray
 
 
 def _execute_native_list3(
@@ -186,6 +184,12 @@ def _execute_list1_out_of_core_field(
     boxtree_style: bool,
 ) -> tuple[FMMArray, StreamRunStats, int]:
     """Stream List 1 near-field evaluation via ``OutOfCoreSubtreeDriver``."""
+    from volumential.fmm.driver import (
+        _add_obj_arrays,
+        _as_obj_array,
+        _is_obj_array,
+    )
+
     adapter = native_plan.traversal
     geom = native_plan.geometry
     tree = adapter.tree
@@ -406,7 +410,7 @@ def _execute_list1_out_of_core_field(
     n_out_knls = len(proto_oa)
     out_was_obj = _is_obj_array(proto_pot)
     out_dtypes = [np.dtype(p.dtype) for p in proto_oa]
-    out_on_dev = [isinstance(p, cla.Array) for p in proto_oa]
+    out_on_dev = [_is_cl_array(p) for p in proto_oa]
     del proto_pot, proto_oa
 
     peak_csr_bytes = 0
@@ -441,7 +445,8 @@ def _execute_list1_out_of_core_field(
     ) -> Any:
         nonlocal peak_csr_bytes
         if q_comp is not None and wait_for:
-            cl.wait_for_events(list(wait_for))
+            cl_mod, _ = _require_pyopencl()
+            cl_mod.wait_for_events(list(wait_for))
 
         # Reconstruct host view of ONLY owned + halo source boxes from staged ring.
         if q_comp is not None:
@@ -491,8 +496,8 @@ def _execute_list1_out_of_core_field(
             chunk_field_host[idx_h] = halo_vals
 
         field_arg = (
-            cla.to_device(queue, chunk_field_host)
-            if isinstance(field, cla.Array) and queue is not None
+            _require_pyopencl()[1].to_device(queue, chunk_field_host)
+            if _is_cl_array(field) and queue is not None
             else chunk_field_host
         )
         if use_pde_chunk:
@@ -546,9 +551,10 @@ def _execute_list1_out_of_core_field(
                 )
 
         if q_comp is not None:
+            cl_mod, _ = _require_pyopencl()
             if out_chunk_r.nbytes == 0:
-                return cl.enqueue_marker(q_comp)
-            return cl.enqueue_copy(
+                return cl_mod.enqueue_marker(q_comp)
+            return cl_mod.enqueue_copy(
                 q_comp, out_dev.data, out_chunk_r, is_blocking=True
             )
         np.copyto(out_dev, out_chunk_r)
@@ -561,7 +567,7 @@ def _execute_list1_out_of_core_field(
     if multi_out_host is not None:
         comps = [
             (
-                cla.to_device(queue, arr)
+                _require_pyopencl()[1].to_device(queue, arr)
                 if out_on_dev[k] and queue is not None
                 else arr
             )
@@ -600,7 +606,7 @@ def _execute_list1_out_of_core_field(
         )
         full_pot_host[tgt_box_idx] = out_leaves
     full_pot: Any = (
-        cla.to_device(queue, full_pot_host)
+        _require_pyopencl()[1].to_device(queue, full_pot_host)
         if out_on_dev[0] and queue is not None
         else full_pot_host
     )
@@ -622,6 +628,12 @@ def _execute_native_list1(
     list1_only: bool,
 ) -> tuple[FMMArray, Any, int, StreamRunStats | None]:
     """Execute Stage 3 (List 1 near field) via PDE-conforming, OOC, or native CSR."""
+    from volumential.fmm.driver import (
+        _add_obj_arrays,
+        _CombinedTimingFuture,
+        _contains_nonfinite,
+    )
+
     if exclude_list1 and not list1_only:
         pot = (
             wrangler.output_zeros(actx) if boxtree_style else wrangler.output_zeros()

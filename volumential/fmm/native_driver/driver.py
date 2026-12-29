@@ -4,27 +4,16 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl.array as cla
-
 from volumential._runtime.out_of_core import StreamRunStats, SubtreeStreamConfig
-from volumential.fmm.driver import (
-    ExpansionWranglerInterface,
-    FMMArray,
-    TimingRecorder,
-    WranglerProtocol,
-    _add_obj_arrays,
-    _consume_stage_zero,
-    _env_flag_enabled,
-    _normalize_source_fields,
-)
 from volumential.fmm.native_driver._helpers import (
     NativeTraversalMode,
     _call_stage,
     _is_boxtree_style_wrangler,
+    _is_cl_array,
     _resolve_wrangler_actx,
     logger,
     validate_traversal_mode,
@@ -41,6 +30,14 @@ from volumential.fmm.native_driver.plan import (
     _populate_memory_stats,
     build_native_fmm_plan,
 )
+
+
+if TYPE_CHECKING:
+    from volumential.fmm.driver import (
+        ExpansionWranglerInterface,
+        FMMArray,
+        WranglerProtocol,
+    )
 
 
 def drive_native_fmm(
@@ -131,6 +128,14 @@ def drive_native_fmm(
     FMMArray
         Computed volume or particle potential array(s).
     """
+    from volumential.fmm.driver import (
+        TimingRecorder,
+        _add_obj_arrays,
+        _consume_stage_zero,
+        _env_flag_enabled,
+        _normalize_source_fields,
+    )
+
     validate_traversal_mode(traversal_mode, allow_boxtree=False)
     wrangler: Any = expansion_wrangler
     boxtree_style = _is_boxtree_style_wrangler(wrangler)
@@ -208,9 +213,9 @@ def drive_native_fmm(
 
     queue = (
         src_func[0].queue
-        if isinstance(src_func[0], cla.Array)
+        if _is_cl_array(src_func[0])
         else src_weights[0].queue
-        if isinstance(src_weights[0], cla.Array)
+        if _is_cl_array(src_weights[0])
         else inferred_queue
     )
     prepare_fn = getattr(wrangler, "prepare_driver_inputs", None)
@@ -354,8 +359,8 @@ def drive_native_fmm(
             recorder.add("form_locals", fut)
         if not _consume_stage_zero(wrangler) and local_res is not None:
             if (
-                isinstance(local_exps, cla.Array)
-                and isinstance(local_res, cla.Array)
+                _is_cl_array(local_exps)
+                and _is_cl_array(local_res)
                 and local_exps.dtype
                 == np.result_type(local_exps.dtype, local_res.dtype)
                 and local_exps.shape == local_res.shape

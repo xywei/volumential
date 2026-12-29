@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import numbers
+import sys
 import time
 import warnings
 from collections.abc import Mapping
 from itertools import permutations, product
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-import pyopencl as cl
+
+if TYPE_CHECKING:
+    pass
 
 import volumential.tables.duffy as squad
 from volumential.mesh.lagrange import (
@@ -326,13 +330,20 @@ def _batched_duffy_values_for_local_indices_impl(
 
     # Prefer Loopty Native-C on CPU/host; fall back to OpenCL on non-CPU queues
     # or native NumPy if no C compiler is present.
+    cl_mod = sys.modules.get("pyopencl")
+    is_cl_queue = (
+        cl_mod is not None
+        and hasattr(cl_mod, "CommandQueue")
+        and isinstance(queue, cl_mod.CommandQueue)
+    )
     is_gpu_cl = (
-        isinstance(queue, cl.CommandQueue)
+        cl_mod is not None
+        and is_cl_queue
         and hasattr(queue, "device")
-        and not bool(queue.device.type & cl.device_type.CPU)
+        and not bool(queue.device.type & cl_mod.device_type.CPU)
     )
     use_native_c = native_c_available() and not is_gpu_cl
-    use_opencl = (not use_native_c) and isinstance(queue, cl.CommandQueue)
+    use_opencl = (not use_native_c) and is_cl_queue
     if use_native_c:
         knl_exec = _resolve_table_attr(
             "_compile_duffy_quad_accum_native_c", _compile_duffy_quad_accum_native_c
@@ -465,7 +476,13 @@ def _batched_duffy_values_for_local_indices_impl(
             if is_complex_acc:
                 res_chunk = res_re + 1j * res_im
         elif use_opencl and sched_ocl is not None:
-            import pyopencl.array as cla
+            try:
+                import pyopencl.array as cla
+            except ImportError as exc:
+                raise ImportError(
+                    "Install volumential[gpu] for OpenCL support "
+                    "(optional dependency 'pyopencl' is not installed)."
+                ) from exc
 
             cl_kw = {}
             for k_arg, v_arg in call_kw.items():
@@ -689,7 +706,14 @@ def build_table_via_duffy_radial_impl(
         and cl_ctx is not None
         and self._supports_batched_duffy_builder()
     ):
-        queue = cl.CommandQueue(cl_ctx)
+        try:
+            import pyopencl as cl_mod
+        except ImportError as exc:
+            raise ImportError(
+                "Install volumential[gpu] for OpenCL support "
+                "(optional dependency 'pyopencl' is not installed)."
+            ) from exc
+        queue = cl_mod.CommandQueue(cl_ctx)
 
     merged = dict(kwargs)
     if kernel_extra_kwargs is not None:

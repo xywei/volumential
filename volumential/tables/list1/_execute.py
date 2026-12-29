@@ -11,14 +11,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows, Schedule
 from loopty.backends.known_faults import FaultyCompilerError
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import (
     _array_layout_cache_token,
@@ -36,18 +33,6 @@ from volumential._runtime.schedule import (
     specialize_schedule,
 )
 from volumential._runtime.tensor_ops import pack_int_to_inexact
-from volumential.kernels.symmetry import (
-    CASE_ENCODING_BIAS_DEFAULT,
-    _extract_symmetry_source_direction,
-    check_single_table_source_levels,
-    get_kernel_scaling_policy,
-    scaling_power_and_log_flag,
-    warn_case_encoding_drift,
-)
-from volumential.mesh.meshgen import (
-    _compute_box_local_ids,
-    _validate_table_box_particle_layout_cached,
-)
 from volumential.tables.list1._kernels import (
     list1_add_disp_schedule,
     list1_add_ext_schedule,
@@ -62,9 +47,15 @@ from volumential.tables.list1._orbits import (
     GroupedOrbitMatrices,
     GroupedOrbitMetadata,
     List1CanonicalCSRPlan,
+    _require_pyopencl,
     _resolve_orbit_mats_dev,
     upload_grouped_orbit_matrices,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 from volumential.tables.table import _table_data_fingerprint
 
 
@@ -77,14 +68,15 @@ def _zero_pair_plan(
     *,
     n_active: int = 0,
     n_tboxes: int = 0,
-    box_gather_idx_dev: cla.Array | None = None,
-    target_gather_idx_dev: cla.Array | None = None,
-    box_gather_idx_i32_dev: cla.Array | None = None,
-    target_gather_idx_i32_dev: cla.Array | None = None,
-    target_ext_table_lev_dev: cla.Array | None = None,
-    target_ext_scale_dev: cla.Array | None = None,
+    box_gather_idx_dev: pyopencl.array.Array | None = None,
+    target_gather_idx_dev: pyopencl.array.Array | None = None,
+    box_gather_idx_i32_dev: pyopencl.array.Array | None = None,
+    target_gather_idx_i32_dev: pyopencl.array.Array | None = None,
+    target_ext_table_lev_dev: pyopencl.array.Array | None = None,
+    target_ext_scale_dev: pyopencl.array.Array | None = None,
 ) -> List1CanonicalCSRPlan:
     """Build a :class:`List1CanonicalCSRPlan` with zero neighbor pairs."""
+    _, cla = _require_pyopencl()
     zero_i32 = cla.to_device(queue, np.zeros(1, dtype=np.int32))
     box_g = (
         box_gather_idx_dev
@@ -158,6 +150,7 @@ def build_list1_loopy_plan(
     Returns ``None`` if any active box is only partially populated or exceeds
     ``int32`` particle indexing.
     """
+    _, cla = _require_pyopencl()
     n_q = orbit_data.n_q_points
     dim = orbit_data.dim
     target_boxes_i32 = np.asarray(target_boxes, dtype=np.int32)
@@ -364,11 +357,11 @@ def build_list1_loopy_plan(
 class List1CanonGPUBucket:
     """One dense degree bucket for cooperative ``__local`` standard List 1 on GPU."""
 
-    target_gather_idx_dev: cla.Array  # (n_b, n_q) int32/int64
-    pair_sbox_dev: cla.Array  # (n_b, max_pairs) int32
-    pair_mat_id_dev: cla.Array  # (n_b, max_pairs) int32
-    pair_case_dev: cla.Array  # (n_b, max_pairs) int32
-    pair_scale_dev: cla.Array  # (n_b, max_pairs) float64
+    target_gather_idx_dev: pyopencl.array.Array  # (n_b, n_q) int32/int64
+    pair_sbox_dev: pyopencl.array.Array  # (n_b, max_pairs) int32
+    pair_mat_id_dev: pyopencl.array.Array  # (n_b, max_pairs) int32
+    pair_case_dev: pyopencl.array.Array  # (n_b, max_pairs) int32
+    pair_scale_dev: pyopencl.array.Array  # (n_b, max_pairs) float64
 
 
 @dataclass(frozen=True)
@@ -376,7 +369,7 @@ class List1CanonGPUPlan:
     """Cached degree-bucketed GPU plan for ``list1_canon_local_gpu``."""
 
     buckets: tuple[List1CanonGPUBucket, ...]
-    empty_target_gather_idx_dev: cla.Array | None
+    empty_target_gather_idx_dev: pyopencl.array.Array | None
 
 
 def _choose_list1_local_params(
@@ -409,13 +402,14 @@ def _choose_list1_local_params(
 def build_list1_canon_gpu_plan(
     queue: cl.CommandQueue,
     plan: List1CanonicalCSRPlan,
-    target_gather_dev: cla.Array,
-    pair_sbox_rows: cla.Array,
-    pair_mat_id_rows: cla.Array,
-    pair_case_rows: cla.Array,
-    pair_scale_rows: cla.Array,
+    target_gather_dev: pyopencl.array.Array,
+    pair_sbox_rows: pyopencl.array.Array,
+    pair_mat_id_rows: pyopencl.array.Array,
+    pair_case_rows: pyopencl.array.Array,
+    pair_scale_rows: pyopencl.array.Array,
 ) -> List1CanonGPUPlan:
     """Pack a :class:`List1CanonicalCSRPlan` into degree-bucketed dense GPU arrays."""
+    _, cla = _require_pyopencl()
     starts = np.asarray(plan.csr_starts_dev.get(queue=queue), dtype=np.int64)
     counts = np.diff(starts)
     tgt_gidx_h = np.asarray(target_gather_dev.get(queue=queue))
@@ -459,11 +453,11 @@ def build_list1_canon_gpu_plan(
 def _get_or_build_list1_gpu_plan(
     queue: cl.CommandQueue,
     plan: List1CanonicalCSRPlan,
-    target_gather_dev: cla.Array,
-    pair_sbox_rows: cla.Array,
-    pair_mat_id_rows: cla.Array,
-    pair_case_rows: cla.Array,
-    pair_scale_rows: cla.Array,
+    target_gather_dev: pyopencl.array.Array,
+    pair_sbox_rows: pyopencl.array.Array,
+    pair_mat_id_rows: pyopencl.array.Array,
+    pair_case_rows: pyopencl.array.Array,
+    pair_scale_rows: pyopencl.array.Array,
 ) -> List1CanonGPUPlan:
     """Return a plan-owned :class:`List1CanonGPUPlan`, built lazily per context."""
     ctx = queue.context
@@ -544,6 +538,7 @@ def execute_list1_loopy(
     accumulate: bool = False,
 ) -> tuple[Any, cl.Event]:
     """Execute List 1 near-field evaluation on device via ``loopty 0.9/0.10`` kernels."""
+    cl, cla = _require_pyopencl()
     if plan.n_tboxes == 0:
         marker_wait = collect_events(
             None,
@@ -848,6 +843,20 @@ def apply_list1_tables(
     :returns: ``(result, event)`` from the evaluator.  All inputs must already
         be on the device; *result* is *out_pot* updated in place.
     """
+    _, cla = _require_pyopencl()
+    from volumential.kernels.symmetry import (
+        CASE_ENCODING_BIAS_DEFAULT,
+        _extract_symmetry_source_direction,
+        check_single_table_source_levels,
+        get_kernel_scaling_policy,
+        scaling_power_and_log_flag,
+        warn_case_encoding_drift,
+    )
+    from volumential.mesh.meshgen import (
+        _compute_box_local_ids,
+        _validate_table_box_particle_layout_cached,
+    )
+
     extra_kwargs = dict(list1_extra_kwargs) if list1_extra_kwargs else {}
     list1_backend = extra_kwargs.get("list1_backend", "auto")
     if list1_backend not in ("auto", "loopy"):

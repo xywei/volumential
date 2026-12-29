@@ -6,7 +6,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -23,21 +23,11 @@ from volumential.fmm._exp_m2l_native_c import (
     run_exp_rsr_l2l_native_c,
     run_exp_rsr_m2m_native_c,
 )
-from volumential.fmm.exp_m2l import (
-    ExpM2LQuadratureRule,
-    _pack_wigner_block_diag,
-    _sh_mode_parities,
-    _walsh_hadamard_8,
-    build_exp_m2l_quadrature,
-    build_exp_rsr_m2m_operators,
-    build_m2e_e2l_operators,
-    build_octant_m2m_matrix,
-    build_wigner_axis_rotations,
-    canonical_list2_cone_tables,
-    resolve_exp_m2m_mode,
-    select_exp_m2l_order,
-)
 from volumential.fmm.fast_native_fmm._types import FastKernelKind
+
+
+if TYPE_CHECKING:
+    from volumential.fmm.exp_m2l import ExpM2LQuadratureRule
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +172,13 @@ def _build_host_level_m2l_ops_cached(
     work_dtype_str: str,
 ) -> _HostLevelM2LOps:
     """Build and cache pure-host M2E/E2E/E2L operators for ``(order, kb, tol)``."""
+    from volumential.fmm.exp_m2l import (
+        _pack_wigner_block_diag,
+        build_exp_m2l_quadrature,
+        build_m2e_e2l_operators,
+        build_wigner_axis_rotations,
+    )
+
     dt = np.dtype(work_dtype_str)
     rule = build_exp_m2l_quadrature(float(tol), kappa_b=float(gamma_key))
     ops_h = build_m2e_e2l_operators(int(order), rule)
@@ -605,6 +602,8 @@ def _build_host_level_m2l_plan(
     use_merge_shift: bool = True,
 ) -> _HostLevelM2LPlan:
     """Build pure-host 6-cone M2L plan directly from level integer *coords*."""
+    from volumential.fmm.exp_m2l import canonical_list2_cone_tables
+
     n_lev = int(coords.shape[0])
     _, cone_lut, cid_lut = canonical_list2_cone_tables()
 
@@ -800,6 +799,8 @@ def _build_host_hierarchy_plan(
     b_child = float(root_extent) * (0.5**child_level)
     n_sh = (int(order) + 1) ** 2
     if use_rsr:
+        from volumential.fmm.exp_m2l import build_exp_rsr_m2m_operators
+
         rsr_ops = build_exp_rsr_m2m_operators(
             int(order), kappa_b_child=float(kappa) * b_child
         )
@@ -807,6 +808,11 @@ def _build_host_hierarchy_plan(
         t_l2l_val_h = np.zeros((1, 1, 1), dtype=dt)
         t_l2l_row_h = np.zeros((1, 1, 1), dtype=np.int32)
     else:
+        from volumential.fmm.exp_m2l import (
+            _sh_mode_parities,
+            build_octant_m2m_matrix,
+        )
+
         rsr_ops = None
         t_m2m_raw = build_octant_m2m_matrix(
             int(order), kappa_b_child=float(kappa) * b_child
@@ -900,6 +906,13 @@ class _PureHostExpM2LHierarchy:
             self.work_dtype = np.dtype(np.float64)
         else:
             self.work_dtype = np.dtype(np.float32)
+
+        from volumential.fmm.exp_m2l import (
+            _sh_mode_parities,
+            _walsh_hadamard_8,
+            resolve_exp_m2m_mode,
+            select_exp_m2l_order,
+        )
 
         max_kappa_b = (
             self.kappa * self.root_extent * (0.5 ** min(2, max(0, self.level)))

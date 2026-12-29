@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import time
 from contextlib import nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import SumpyTimingFuture
@@ -21,24 +19,16 @@ from volumential._runtime.out_of_core import (
 )
 from volumential._runtime.tensor_ops import scatter_boxes
 from volumential._runtime.traversal import _pairs_to_csr
-from volumential.fmm.driver import (
-    ExpansionWranglerInterface,
-    TimingRecorder,
-    WranglerProtocol,
-    _as_obj_array,
-    _CombinedTimingFuture,
-    _consume_stage_zero,
-    _contains_nonfinite,
-    _env_flag_enabled,
-)
 from volumential.fmm.native_driver._helpers import (
     NativeTraversalMode,
     _array_nbytes,
     _call_stage,
     _encode_list2_edge_classes,
     _is_boxtree_style_wrangler,
+    _is_cl_array,
     _is_sumpy_preprocessed_m2l,
     _m2l_work_layout,
+    _require_pyopencl,
     _resolve_wrangler_actx,
     _to_dev_if_queue,
     _to_host_np,
@@ -63,6 +53,15 @@ from volumential.fmm.native_driver.plan import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+    from volumential.fmm.driver import (
+        ExpansionWranglerInterface,
+        WranglerProtocol,
+    )
+
+
 def _normalize_batch_field_2d(
     arr: Any,
     dtype: Any,
@@ -75,8 +74,9 @@ def _normalize_batch_field_2d(
     if rhs_axis not in (0, 1, -1):
         raise ValueError(f"rhs_axis must be 0 or -1 (or 1), got {rhs_axis!r}")
     is_trailing = rhs_axis in (1, -1)
-    is_dev = isinstance(arr, cla.Array)
+    is_dev = _is_cl_array(arr)
     if is_dev:
+        _, cla = _require_pyopencl()
         if arr.ndim != 2:
             raise ValueError(
                 f"{field_name} must be 2D of shape (K, N) or (N, K), got {arr.shape}"
@@ -115,7 +115,8 @@ def _stack_batch_rows(
     """Stack 1D rows into a contiguous ``(K, N)`` array without host copies."""
     n_rhs = len(rows)
     r0 = rows[0]
-    if isinstance(r0, cla.Array):
+    if _is_cl_array(r0):
+        cl, cla = _require_pyopencl()
         assert queue is not None
         n_col = int(r0.size)
         row_bytes = int(r0.nbytes)
@@ -145,7 +146,7 @@ def _apply_batch_rows(
     n_rhs = int(arr_kn.shape[0])
     if n_rhs == 0:
         return arr_kn
-    is_dev = isinstance(arr_kn, cla.Array)
+    is_dev = _is_cl_array(arr_kn)
     if is_dev:
         assert queue is not None
         rows = [fn(arr_kn[k].copy(queue=queue)) for k in range(n_rhs)]
@@ -175,6 +176,8 @@ def _execute_native_m2l_batch(
     boxtree_style: bool,
 ) -> tuple[list[Any], Any, int]:
     """Execute Stage 4 (List 2 M2L) for ``K`` RHSs amortizing traversal setup."""
+    from volumential.fmm.driver import _CombinedTimingFuture
+
     n_rhs = len(mpole_exps_list)
     if n_rhs == 0:
         return [], None, 0
@@ -224,6 +227,7 @@ def _execute_native_m2l_batch(
         and actx is not None
         and queue is not None
     ):
+        cl, cla = _require_pyopencl()
         timing_start = cl.enqueue_marker(queue)
         geom = native_plan.geometry
         lstarts_totp = adapter._structural_host[
@@ -509,8 +513,10 @@ def _execute_list1_out_of_core_batch(
     boxtree_style: bool,
 ) -> tuple[Any, StreamRunStats, int]:
     """Stream List 1 across ``K`` RHSs amortizing Morton chunk and CSR setup."""
+    from volumential.fmm.driver import _as_obj_array
+
     n_rhs = int(src_func_kn.shape[0])
-    is_dev = isinstance(src_func_kn, cla.Array)
+    is_dev = _is_cl_array(src_func_kn)
 
     # Reuse the single-RHS out-of-core chunk partition and amortize chunk CSR
     # construction across all K RHSs when chunking directly over List 1.
@@ -548,7 +554,9 @@ def _execute_list1_out_of_core_batch(
         ntargets = int(adapter.tree.ntargets)
         n_tk = len(wrangler.tree_indep.target_kernels)
         pot_arrs = [
-            cla.zeros(queue, (n_rhs, ntargets), dtype=wrangler.dtype)
+            _require_pyopencl()[1].zeros(
+                queue, (n_rhs, ntargets), dtype=wrangler.dtype
+            )
             if is_dev
             else np.zeros((n_rhs, ntargets), dtype=wrangler.dtype)
             for _ in range(n_tk)
@@ -620,7 +628,7 @@ def _execute_list1_out_of_core_batch(
             axis=0,
         )
         stacked_out.append(
-            cla.to_device(queue, np.ascontiguousarray(h_stack))
+            _require_pyopencl()[1].to_device(queue, np.ascontiguousarray(h_stack))
             if (is_dev and queue is not None)
             else np.ascontiguousarray(h_stack)
         )
@@ -689,6 +697,15 @@ def drive_native_fmm_batch(
         for multi-target-kernel wranglers, matching :func:`drive_native_fmm`
         for every ``k in range(K)``.
     """
+    from volumential.fmm.driver import (
+        TimingRecorder,
+        _as_obj_array,
+        _CombinedTimingFuture,
+        _consume_stage_zero,
+        _contains_nonfinite,
+        _env_flag_enabled,
+    )
+
     validate_traversal_mode(traversal_mode, allow_boxtree=False)
     wrangler: Any = expansion_wrangler
     boxtree_style = _is_boxtree_style_wrangler(wrangler)
@@ -772,19 +789,20 @@ def drive_native_fmm_batch(
         )
     queue = (
         src_f_kn.queue
-        if isinstance(src_f_kn, cla.Array)
+        if _is_cl_array(src_f_kn)
         else src_w_kn.queue
-        if isinstance(src_w_kn, cla.Array)
+        if _is_cl_array(src_w_kn)
         else inferred_queue
     )
     actx = _resolve_wrangler_actx(wrangler, queue)
 
     # Ensure device residency for OpenCL wranglers (matching drive_native_fmm).
     if queue is not None and not is_fmmlib_wrangler:
-        if not isinstance(src_w_kn, cla.Array):
-            src_w_kn = cla.to_device(queue, np.ascontiguousarray(src_w_kn))
-        if not isinstance(src_f_kn, cla.Array):
-            src_f_kn = cla.to_device(queue, np.ascontiguousarray(src_f_kn))
+        _, cla_mod = _require_pyopencl()
+        if not _is_cl_array(src_w_kn):
+            src_w_kn = cla_mod.to_device(queue, np.ascontiguousarray(src_w_kn))
+        if not _is_cl_array(src_f_kn):
+            src_f_kn = cla_mod.to_device(queue, np.ascontiguousarray(src_f_kn))
 
     if reorder_sources:
         src_w_kn = _reorder_batch_rows(wrangler, src_w_kn, "reorder_sources", queue)
@@ -837,7 +855,7 @@ def drive_native_fmm_batch(
                 row_obj = obj_array_1d(
                     [
                         f[k_i].copy(queue=queue)
-                        if (isinstance(f, cla.Array) and queue is not None)
+                        if (_is_cl_array(f) and queue is not None)
                         else np.ascontiguousarray(f[k_i])
                         for f in cur_fields
                     ]
@@ -863,8 +881,12 @@ def drive_native_fmm_batch(
                     and queue is not None
                     and not is_fmmlib_wrangler
                 )
-                p_cur = cla.to_device(queue, host_nk) if keep_dev else host_nk
-            elif not (w_is_dev or f_is_dev) and isinstance(p_cur, cla.Array):
+                p_cur = (
+                    _require_pyopencl()[1].to_device(queue, host_nk)
+                    if keep_dev
+                    else host_nk
+                )
+            elif not (w_is_dev or f_is_dev) and _is_cl_array(p_cur):
                 p_cur = _to_host_np(p_cur, queue)
             out_fields.append(p_cur)
         if len(out_fields) == 1:
@@ -889,7 +911,7 @@ def drive_native_fmm_batch(
                 for k_i in range(n_rhs_val):
                     sw_k = (
                         src_w_kn[k_i].copy(queue=queue)
-                        if (isinstance(src_w_kn, cla.Array) and queue is not None)
+                        if (_is_cl_array(src_w_kn) and queue is not None)
                         else np.ascontiguousarray(src_w_kn[k_i])
                     )
                     mp_k, fut_k = _call_stage(
@@ -935,7 +957,9 @@ def drive_native_fmm_batch(
             )
             potentials = obj_array_1d(
                 [
-                    cla.zeros(queue, (n_rhs_val, ntargets), dtype=wrangler.dtype)
+                    _require_pyopencl()[1].zeros(
+                        queue, (n_rhs_val, ntargets), dtype=wrangler.dtype
+                    )
                     if (queue is not None and not is_fmmlib_wrangler)
                     else np.zeros((n_rhs_val, ntargets), dtype=wrangler.dtype)
                     for _ in range(n_tk)
@@ -997,7 +1021,7 @@ def drive_native_fmm_batch(
             for k_i in range(n_rhs_val):
                 sf_k = (
                     src_f_kn[k_i].copy(queue=queue)
-                    if (isinstance(src_f_kn, cla.Array) and queue is not None)
+                    if (_is_cl_array(src_f_kn) and queue is not None)
                     else np.ascontiguousarray(src_f_kn[k_i])
                 )
                 pk, fk = _call_stage(
@@ -1016,7 +1040,7 @@ def drive_native_fmm_batch(
             n_out = len(per_k_p[0])
             potentials = obj_array_1d(
                 [
-                    cla.to_device(
+                    _require_pyopencl()[1].to_device(
                         queue,
                         np.ascontiguousarray(
                             np.stack(
@@ -1088,7 +1112,7 @@ def drive_native_fmm_batch(
             if not _consume_stage_zero(wrangler) and mp_res is not None:
                 mp_arr = _as_obj_array(mp_res)
                 for o_i in range(len(potentials)):
-                    if isinstance(potentials[o_i], cla.Array) and queue is not None:
+                    if _is_cl_array(potentials[o_i]) and queue is not None:
                         potentials[o_i][k_i] += mp_arr[o_i]
                     else:
                         potentials[o_i][k_i] = potentials[o_i][k_i] + _to_host_np(
@@ -1103,7 +1127,7 @@ def drive_native_fmm_batch(
         for k_i in range(n_rhs_val):
             sw_k = (
                 src_w_kn[k_i].copy(queue=queue)
-                if (isinstance(src_w_kn, cla.Array) and queue is not None)
+                if (_is_cl_array(src_w_kn) and queue is not None)
                 else np.ascontiguousarray(src_w_kn[k_i])
             )
             loc_res, fut_k, l4_b = _execute_native_list4(
@@ -1165,7 +1189,7 @@ def drive_native_fmm_batch(
                     futs_l2p.append(fut_k)
                 lp_arr = _as_obj_array(lp_k)
                 for o_i in range(len(potentials)):
-                    if isinstance(potentials[o_i], cla.Array) and queue is not None:
+                    if _is_cl_array(potentials[o_i]) and queue is not None:
                         potentials[o_i][k_i] += lp_arr[o_i]
                     else:
                         potentials[o_i][k_i] = potentials[o_i][k_i] + _to_host_np(

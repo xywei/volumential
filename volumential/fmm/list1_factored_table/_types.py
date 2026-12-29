@@ -11,7 +11,6 @@ import numpy as np
 
 from volumential.fmm._list1_factored_kernels import loopty_matmul
 from volumential.fmm.list1_fold import List1Fold, validate_list1_fold
-from volumential.fmm.pde_conforming.basis import _build_1d_gl_to_cheb
 
 
 #: Supported constant-coefficient 3D elliptic PDE kernel families.
@@ -79,6 +78,8 @@ def _unit_box_gl_grid_3d(
     q = int(q_order)
     if q < 2:
         raise ValueError(f"quad_order must be >= 2, got {q_order!r}")
+    from volumential.fmm.pde_conforming.basis import _build_1d_gl_to_cheb
+
     xi_1d, w_1d, v_1d, c_1d = _build_1d_gl_to_cheb(q)
     gx, gy, gz = np.meshgrid(xi_1d, xi_1d, xi_1d, indexing="ij")
     pts_c = np.ascontiguousarray(

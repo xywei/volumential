@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import (
@@ -56,9 +56,6 @@ from loopty import (
 )
 from loopty.math import where
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.schedule import (
     parallel_1d,
     parallel_2d,
@@ -72,6 +69,23 @@ from volumential.tables.orbits import (
     canonicalize_entries,
     orbit_compact_ranks,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL orbit kernel execution."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
 
 
 T_val = DType("T_val", default=Real, kind="inexact")
@@ -602,8 +616,9 @@ def orbit_kernel_tables(structure: OrbitStructure) -> OrbitKernelTables:
     )
 
 
-def _dev(queue: cl.CommandQueue, ary: np.ndarray) -> cla.Array:
+def _dev(queue: cl.CommandQueue, ary: np.ndarray) -> pyopencl.array.Array:
     """A contiguous ``int64`` device copy of *ary*."""
+    cla = _require_pyopencl_array()
     return cla.to_device(queue, np.ascontiguousarray(ary, dtype=np.int64))
 
 
@@ -616,7 +631,7 @@ def fold_on_queue(
     *,
     tables: OrbitKernelTables | None = None,
     transform_kind: str = "cpu",
-) -> tuple[cla.Array, cla.Array, cla.Array | None]:
+) -> tuple[pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array | None]:
     """Fold the entries of cases *case_ids*, *n_window* pairs from *pair_start*.
 
     :returns: device arrays ``(rep_ids, signs, ranks)``, ``int64`` of shape
@@ -627,6 +642,7 @@ def fold_on_queue(
         :func:`~volumential.tables.orbits.orbit_compact_ranks` bit for bit.
     :raises ValueError: if the window leaves the case.
     """
+    cla = _require_pyopencl_array()
     n_pairs = int(structure.n_pairs)
     start = int(pair_start)
     window = n_pairs - start if n_window is None else int(n_window)
@@ -765,6 +781,7 @@ def unfold_on_queue(
     vals = np.ascontiguousarray(values)
     if np.issubdtype(vals.dtype, np.complexfloating):
         raise TypeError("the device unfold takes real values; use the host copy")
+    cla = _require_pyopencl_array()
     stored = np.ascontiguousarray(stored_ids, dtype=np.int64)
     _check_stored_representatives(structure, stored)
     n_pairs = int(structure.n_pairs)
@@ -963,15 +980,15 @@ def b3_transform_box_modes_schedule(
 
 def apply_bd_box_modes_on_queue(
     queue: cl.CommandQueue,
-    x_boxes: np.ndarray | cla.Array,
-    b_codes: np.ndarray | cla.Array,
+    x_boxes: np.ndarray | pyopencl.array.Array,
+    b_codes: np.ndarray | pyopencl.array.Array,
     dim: int,
     *,
-    scales: np.ndarray | cla.Array | None = None,
+    scales: np.ndarray | pyopencl.array.Array | None = None,
     inverse: bool = False,
     transform_kind: str = "cpu",
     wg_size: int = 32,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Apply 1-byte :math:`B_d` ``b_codes`` to a batch of box tensors on *queue*.
 
     :arg x_boxes: Array of shape ``(n_boxes, q, q)`` (2D) or
@@ -987,6 +1004,7 @@ def apply_bd_box_modes_on_queue(
         raise ValueError(
             f"apply_bd_box_modes_on_queue requires dim 2 or 3, got {dim!r}"
         )
+    cla = _require_pyopencl_array()
     x_dev = (
         x_boxes
         if isinstance(x_boxes, cla.Array)

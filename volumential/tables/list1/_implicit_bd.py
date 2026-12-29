@@ -12,7 +12,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import (
@@ -28,13 +28,9 @@ from loopty import (
     scratch,
 )
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import collect_events, resolve_transform_kind
 from volumential._runtime.schedule import specialize_schedule
 from volumential._runtime.tensor_ops import pack_int_to_inexact
-from volumential.kernels.symmetry import CASE_ENCODING_BIAS_DEFAULT
 from volumential.tables.list1._execute import _launch_checked
 from volumential.tables.list1._kernels import (
     T_coef,
@@ -52,6 +48,7 @@ from volumential.tables.list1._kernels import (
 )
 from volumential.tables.list1._orbits import (
     GroupedOrbitMatrices,
+    _require_pyopencl,
     _to_device_transposed,
 )
 from volumential.tables.orbit_kernels import (
@@ -69,6 +66,13 @@ from volumential.tables.table import (
     NearFieldInteractionTable,
     _unpack_raw_orbit_matrices,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+_CASE_ENCODING_BIAS_DEFAULT = 1.0e-10
 
 
 # {{{ Zero-case_fwd_perm implicit-B_d List 1 kernels, plans & covariant evaluators
@@ -337,17 +341,17 @@ class ImplicitBdOrbitDeviceData:
     permutation are decoded on the fly from each pair's 1-byte ``b_code``.
     """
 
-    canon_mats_T_dev: cla.Array | None  # (n_mats, n_q, n_q) [mat, t, s] (CPU)
-    canon_mats_dev: cla.Array | None  # (n_mats, n_q, n_q) [mat, s, t] (GPU)
-    mode_nmlz0_dev: cla.Array  # (n_q,)
-    exterior_mode_nmlz_dev: cla.Array  # (n_tables, n_q)
+    canon_mats_T_dev: pyopencl.array.Array | None  # (n_mats, n_q, n_q) [mat, t, s] (CPU)
+    canon_mats_dev: pyopencl.array.Array | None  # (n_mats, n_q, n_q) [mat, s, t] (GPU)
+    mode_nmlz0_dev: pyopencl.array.Array  # (n_q,)
+    exterior_mode_nmlz_dev: pyopencl.array.Array  # (n_tables, n_q)
     dim: int
     quad_order: int
     n_q_points: int
     n_tables: int
     n_orbits: int
     _host_canon_mats: np.ndarray | None = field(default=None, repr=False, compare=False)
-    _lazy_alt_mats: dict[str, cla.Array] = field(
+    _lazy_alt_mats: dict[str, pyopencl.array.Array] = field(
         default_factory=dict,
         init=False,
         repr=False,
@@ -374,16 +378,16 @@ class List1ImplicitBdCSRPlan:
     n_active_boxes: int
     n_tboxes: int
     n_pairs: int
-    box_gather_idx_dev: cla.Array  # (n_active_boxes, n_q) int32
-    target_gather_idx_dev: cla.Array  # (n_tboxes, n_q) int32
-    csr_starts_dev: cla.Array  # (n_tboxes + 1,) int32
-    pair_sbox_dev: cla.Array  # (n_pairs,) int32
-    pair_mat_id_dev: cla.Array  # (n_pairs,) int32
-    pair_b_code_dev: cla.Array  # (n_pairs,) uint8
-    pair_scale_dev: cla.Array  # (n_pairs,) float64
-    disp_source_factor_dev: cla.Array | None = None
-    target_ext_table_lev_dev: cla.Array | None = None
-    target_ext_scale_dev: cla.Array | None = None
+    box_gather_idx_dev: pyopencl.array.Array  # (n_active_boxes, n_q) int32
+    target_gather_idx_dev: pyopencl.array.Array  # (n_tboxes, n_q) int32
+    csr_starts_dev: pyopencl.array.Array  # (n_tboxes + 1,) int32
+    pair_sbox_dev: pyopencl.array.Array  # (n_pairs,) int32
+    pair_mat_id_dev: pyopencl.array.Array  # (n_pairs,) int32
+    pair_b_code_dev: pyopencl.array.Array  # (n_pairs,) uint8
+    pair_scale_dev: pyopencl.array.Array  # (n_pairs,) float64
+    disp_source_factor_dev: pyopencl.array.Array | None = None
+    target_ext_table_lev_dev: pyopencl.array.Array | None = None
+    target_ext_scale_dev: pyopencl.array.Array | None = None
 
     def pair_metadata_bytes(self) -> int:
         """Total device memory in bytes of per-pair CSR arrays."""
@@ -403,6 +407,7 @@ def upload_implicit_bd_orbit_matrices(
     transform: str = "auto",
 ) -> ImplicitBdOrbitDeviceData:
     """Upload canonical orbit matrices without ``case_fwd_perm`` or ``case_inv_perm``."""
+    _, cla = _require_pyopencl()
     n_q_val = int(orbit_data.n_q_points)
     dim = int(orbit_data.dim)
     q_val = round(n_q_val ** (1.0 / dim))
@@ -413,8 +418,8 @@ def upload_implicit_bd_orbit_matrices(
         orbit_data.canonical_matrices.reshape(-1, n_q_val, n_q_val)
     )
     if kind == "gpu":
-        canon_mats_dev: cla.Array | None = cla.to_device(queue, cm_flat)
-        canon_mats_T_dev: cla.Array | None = None
+        canon_mats_dev: pyopencl.array.Array | None = cla.to_device(queue, cm_flat)
+        canon_mats_T_dev: pyopencl.array.Array | None = None
     else:
         canon_mats_dev = None
         canon_mats_T_dev = _to_device_transposed(queue, cm_flat)
@@ -441,7 +446,7 @@ def _resolve_implicit_bd_mats_dev(
     orbit_dev: ImplicitBdOrbitDeviceData,
     *,
     transposed: bool,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Return canonical orbit matrices in ``[mat, t, s]`` or ``[mat, s, t]`` layout."""
     primary = orbit_dev.canon_mats_T_dev if transposed else orbit_dev.canon_mats_dev
     if primary is not None:
@@ -458,6 +463,7 @@ def _resolve_implicit_bd_mats_dev(
             cm_flat = np.ascontiguousarray(np.swapaxes(cm_flat, -1, -2))
     else:
         cm_flat = orbit_dev._host_canon_mats
+    _, cla = _require_pyopencl()
     buf = _to_device_transposed(queue, cm_flat) if transposed else cla.to_device(queue, cm_flat)
     orbit_dev._lazy_alt_mats[key] = buf
     return buf
@@ -502,6 +508,7 @@ def build_covariant_orbit_device_data(
     are evaluated on the fly from the canonical matrices via 1-byte ``b_code``
     and covariant sign routing.
     """
+    _, cla = _require_pyopencl()
     dt = np.dtype(eval_dtype)
     spec = table_set.spec
     mats_parts: list[np.ndarray] = []
@@ -533,8 +540,8 @@ def build_covariant_orbit_device_data(
     combined_mats = np.ascontiguousarray(np.concatenate(mats_parts, axis=0), dtype=dt)
     kind, _ = resolve_transform_kind(queue, transform)
     if kind == "gpu":
-        canon_mats_dev: cla.Array | None = cla.to_device(queue, combined_mats)
-        canon_mats_T_dev: cla.Array | None = None
+        canon_mats_dev: pyopencl.array.Array | None = cla.to_device(queue, combined_mats)
+        canon_mats_T_dev: pyopencl.array.Array | None = None
     else:
         canon_mats_dev = None
         canon_mats_T_dev = _to_device_transposed(queue, combined_mats)
@@ -592,7 +599,7 @@ def build_list1_implicit_bd_plan(
     potential_kind: int = 1,
     covariant_bundle: CovariantOrbitDeviceBundle | None = None,
     component: Sequence[int] | None = None,
-    case_encoding_bias: float = CASE_ENCODING_BIAS_DEFAULT,
+    case_encoding_bias: float = _CASE_ENCODING_BIAS_DEFAULT,
 ) -> List1ImplicitBdCSRPlan | None:
     """Build a zero-``case_fwd_perm`` implicit-:math:`B_d` CSR plan.
 
@@ -604,6 +611,7 @@ def build_list1_implicit_bd_plan(
     component tables of *covariant_bundle* via 1-byte ``b_code`` and covariant
     sign folded into ``pair_scale``.
     """
+    _, cla = _require_pyopencl()
     d = int(dim)
     q_val = int(quad_order)
     n_q_val = q_val**d
@@ -861,6 +869,7 @@ def execute_list1_implicit_bd(
     accumulate: bool = False,
 ) -> tuple[Any, cl.Event]:
     """Execute zero-``case_fwd_perm`` implicit-:math:`B_d` List 1 CSR evaluation."""
+    cl, cla = _require_pyopencl()
     if plan.n_tboxes == 0:
         marker_wait = collect_events(
             None,

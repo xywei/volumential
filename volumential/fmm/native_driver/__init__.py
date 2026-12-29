@@ -18,9 +18,6 @@ from typing import Any  # noqa: F401 (runtime namespace for get_type_hints)
 
 import numpy as np  # noqa: F401 (runtime namespace for get_type_hints)
 
-import pyopencl as cl  # noqa: F401 (runtime namespace for get_type_hints)
-import pyopencl.array as cla  # noqa: F401 (runtime namespace for get_type_hints)
-
 from volumential._runtime.device import (
     SumpyTimingFuture as SumpyTimingFuture,
     to_host as to_host,
@@ -37,12 +34,6 @@ from volumential._runtime.traversal import (  # noqa: F401
     TraversalMemoryReport,
     TraversalMode,
     TraversalPlan,
-)
-from volumential.fmm.driver import (  # noqa: F401
-    ExpansionWranglerInterface,
-    FMMArray,
-    TimingRecorder,
-    WranglerProtocol,
 )
 from volumential.fmm.native_driver._helpers import (
     VALID_FMM_TRAVERSAL_MODES,

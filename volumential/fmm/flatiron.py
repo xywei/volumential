@@ -88,8 +88,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from scipy.special import hankel1
 
-import pyopencl as cl
-import pyopencl.array as cla
 from volumential._runtime.device import to_host
 
 from volumential.tables.list1 import FusedPointQuadList1Correction
@@ -100,7 +98,22 @@ from volumential.tables.table import (
 )
 
 if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
     from volumential.tables.cache import NearFieldInteractionTableManager
+
+
+def _require_pyopencl_array() -> Any:
+    """Lazily import ``pyopencl.array`` for OpenCL Flatiron List 1 correction."""
+    try:
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cla_mod
 
 _SUPPORTED_FLATIRON_KERNELS: dict[tuple[str, int], tuple[str, tuple[str, ...]]] = {
     ("laplace", 2): ("fmm2dpy", ("lfmm2d",)),
@@ -1044,12 +1057,12 @@ class FlatironFMMVolumeSolver:
 
     def evaluate(
         self,
-        density: np.ndarray | cla.Array,
-        weights: np.ndarray | cla.Array | None = None,
+        density: np.ndarray | pyopencl.array.Array,
+        weights: np.ndarray | pyopencl.array.Array | None = None,
         *,
         in_tree_order: bool = False,
         return_device: bool = False,
-    ) -> np.ndarray | cla.Array:
+    ) -> np.ndarray | pyopencl.array.Array:
         """Evaluate the volume potential for *density* on the boxtree quadrature nodes.
 
         Parameters
@@ -1104,6 +1117,7 @@ class FlatironFMMVolumeSolver:
         u_pt = self.backend_scale * self._call_backend(self.sources_tree, weighted_f)
 
         # 2. Single fused (M_vol - M_pt_quad) Loopy canonical-orbit List 1 pass
+        cla = _require_pyopencl_array()
         if not self.is_vector:
             assert self._scalar_corr is not None
             out_dev = cla.to_device(

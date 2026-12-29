@@ -17,10 +17,6 @@ from volumential.fmm.list1_factored_table._types import (
     _CanonicalOrbitFactor,
     _ParityBlockDiagSelf,
 )
-from volumential.fmm.pde_conforming.basis import (
-    _mode_parity,
-    select_chebyshev_mode_indices,
-)
 from volumential.tables.orbits import b_code_node_permutation
 
 
@@ -194,6 +190,11 @@ def _unpack_projected_payload(
         )
     else:
         obj._self_weyl = None
+
+    from volumential.fmm.pde_conforming.basis import (
+        _mode_parity,
+        select_chebyshev_mode_indices,
+    )
 
     all_modes = select_chebyshev_mode_indices(3, obj.quad_order, "max")
     cheb_par = np.asarray([_mode_parity(m) for m in all_modes], dtype=np.int32)
