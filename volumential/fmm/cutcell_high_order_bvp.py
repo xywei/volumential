@@ -665,11 +665,12 @@ def _verify_analytic_geometry(
 
     Never inspects ``domain.name``: dispatches strictly on
     ``domain.geometry_kind`` and checks that sample points on the analytic
-    boundary satisfy ``|phi(x)| / ||grad_phi(x)|| <= tol`` with matching
-    outward normal orientation.
+    boundary satisfy ``|phi(x)| / ||grad_phi(x)|| <= tol * scale`` with
+    matching outward normal orientation.
     """
     kind = domain.geometry_kind
     params = domain.geometry_params
+    geom_scale = 1.0
     if kind == "halfspace" and "normal" in params and "offset" in params:
         n_vec = np.asarray(params["normal"], dtype=np.float64)
         n_mag = float(np.linalg.norm(n_vec))
@@ -680,6 +681,11 @@ def _verify_analytic_geometry(
         frame = _orthonormal_frame_from_normal(n_hat)
         t1, t2 = frame[:, 1], frame[:, 2]
         scale = max(float(np.max(domain.bbox_max - domain.bbox_min)) * 0.1, 1.0)
+        geom_scale = max(
+            float(np.max(domain.bbox_max - domain.bbox_min)),
+            abs(float(off_raw)),
+            1.0,
+        )
         p0 = float(off_raw) * n_hat
         pts = np.vstack(
             [
@@ -700,6 +706,7 @@ def _verify_analytic_geometry(
         ctr = np.asarray(params["center"], dtype=np.float64)
         if ctr.shape != (3,):
             return None
+        geom_scale = max(rad, float(np.linalg.norm(ctr)), 1.0)
         pts = ctr[None, :] + rad * _SPHERE_VERIFY_DIRS
         nrms = _SPHERE_VERIFY_DIRS
     elif (
@@ -723,6 +730,11 @@ def _verify_analytic_geometry(
         ctr = np.asarray(params.get("center", (0.0, 0.0, 0.0)), dtype=np.float64)
         if ctr.shape != (3,):
             return None
+        geom_scale = max(
+            abs(float(rmaj_raw)) + abs(float(rmin_raw)) + abs(float(amp_raw)),
+            float(np.linalg.norm(ctr)),
+            1.0,
+        )
         p_ang = np.linspace(0.13, 2.0 * math.pi - 0.19, 4)
         t_ang = np.linspace(0.21, 2.0 * math.pi - 0.17, 4)
         pp, tt = np.meshgrid(p_ang, t_ang, indexing="ij")
@@ -745,12 +757,44 @@ def _verify_analytic_geometry(
     if not bool(np.all(np.isfinite(phi_v))) or not bool(np.all(grad_m > 1e-14)):
         return None
     surf_err = np.abs(phi_v) / grad_m
-    if float(np.max(surf_err)) > tol:
+    if float(np.max(surf_err)) > tol * geom_scale:
         return None
     cos_align = np.sum((grad_v / grad_m[:, None]) * nrms, axis=1)
     if float(np.min(cos_align)) < 1.0 - 1e-6:
         return None
     return kind
+
+
+def _validate_bie_boundary_points(
+    domain: SmoothDomain3D,
+    boundary_points: np.ndarray,
+    *,
+    tol: float = 1e-9,
+) -> None:
+    """Verify all generated BIE boundary points lie on ``domain.phi == 0``."""
+    pts = np.atleast_2d(np.asarray(boundary_points, dtype=np.float64))
+    if len(pts) == 0:
+        return
+    bbox_span = float(np.max(domain.bbox_max - domain.bbox_min))
+    coord_scale = float(np.max(np.abs(pts)))
+    scale = max(bbox_span, coord_scale, 1.0)
+    phi_v = domain.phi(pts)
+    grad_v = domain.grad_phi(pts)
+    grad_m = np.linalg.norm(grad_v, axis=1)
+    if not bool(np.all(np.isfinite(phi_v))) or not bool(np.all(grad_m > 1e-14)):
+        raise ValueError(
+            "domain.phi/grad_phi invalid on generated BIE boundary points "
+            f"(geometry_kind={domain.geometry_kind!r}, name={domain.name!r})"
+        )
+    surf_err = np.abs(phi_v) / grad_m
+    max_err = float(np.max(surf_err))
+    if max_err > tol * scale:
+        raise ValueError(
+            "domain.phi does not match analytic BIE surface on generated "
+            f"boundary points: max |phi| / ||grad_phi|| = {max_err:.2e} "
+            f"(limit {tol * scale:.2e}, geometry_kind={domain.geometry_kind!r}, "
+            f"name={domain.name!r})"
+        )
 
 
 def _eval_torus_surface(
@@ -2676,14 +2720,23 @@ def fit_legendre_agglomerated_extension(
     ):
         return best_reduced_fit
     if host_dist_h > 0.75:
-        warnings.warn(
-            "fit_legendre_agglomerated_extension fell back to distant "
-            f"host_agglomeration (host distance {host_dist_h:.2f} h, "
-            f"fit_residual={fit_res_agg:.2e}, cond={cond_agg:.1f}); "
-            "refine the grid so boxes resolve local feature thickness.",
-            UserWarning,
-            stacklevel=2,
+        exps_q = _total_degree_exponents(q)
+        top_mask = np.sum(exps_q, axis=1) >= max(q - 1, 1)
+        lc_norm = max(float(np.linalg.norm(leg_c)), 1e-30)
+        top_tail = float(np.linalg.norm(leg_c[top_mask]) / lc_norm)
+        extrap_ratio = max(1.0, float(np.linalg.norm(hc - c) / max(sh, 1e-30)))
+        est_extrap_err = max(
+            fit_res_agg, top_tail * min(extrap_ratio * extrap_ratio, 1e4)
         )
+        if est_extrap_err > 1e-6 or cond_agg > cond_target:
+            warnings.warn(
+                "fit_legendre_agglomerated_extension fell back to distant "
+                f"host_agglomeration (host distance {host_dist_h:.2f} h, "
+                f"fit_residual={fit_res_agg:.2e}, cond={cond_agg:.1f}); "
+                "refine the grid so boxes resolve local feature thickness.",
+                UserWarning,
+                stacklevel=2,
+            )
     return agg_fit
 
 
@@ -3164,6 +3217,65 @@ def _solve_1d_root_vec(
     return x
 
 
+def _solve_1d_root_secant_vec(
+    f: Callable[[np.ndarray], np.ndarray],
+    lo: np.ndarray,
+    hi: np.ndarray,
+    *,
+    tol: float = 1e-14,
+    max_iter: int = 40,
+) -> np.ndarray:
+    """Vectorized safeguarded Illinois-secant/bisection solver on ``[lo, hi]``."""
+    a = lo.astype(np.float64, copy=True)
+    b = hi.astype(np.float64, copy=True)
+    fa = f(a)
+    fb = f(b)
+    f_scale = np.maximum(np.maximum(np.abs(fa), np.abs(fb)), 1.0)
+    fa_w = fa.copy()
+    fb_w = fb.copy()
+    last_side = np.zeros(len(a), dtype=np.int8)
+    x_best = np.where(np.abs(fa) <= np.abs(fb), a, b)
+    f_best = np.minimum(np.abs(fa), np.abs(fb))
+    for it in range(max_iter):
+        span = b - a
+        converged = (
+            (span <= tol * (1.0 + np.abs(a) + np.abs(b)))
+            | (f_best <= tol * f_scale)
+        )
+        if np.all(converged):
+            break
+        mid = 0.5 * (a + b)
+        if it % 6 == 5:
+            x = mid
+        else:
+            denom = fb_w - fa_w
+            safe_d = np.where(np.abs(denom) > 1e-30, denom, 1.0)
+            x_sec = np.where(
+                np.abs(denom) > 1e-30, a - fa_w * span / safe_d, mid
+            )
+            margin = 0.02 * span
+            in_b = (x_sec > a + margin) & (x_sec < b - margin)
+            x = np.where(in_b, x_sec, mid)
+        x = np.where(converged, x_best, x)
+        fx = f(x)
+        abs_fx = np.abs(fx)
+        better = (~converged) & (abs_fx < f_best)
+        x_best = np.where(better, x, x_best)
+        f_best = np.where(better, abs_fx, f_best)
+        same_a = (~converged) & ((fa > 0.0) == (fx > 0.0))
+        same_b = (~converged) & (~same_a)
+        a = np.where(same_a, x, a)
+        fa = np.where(same_a, fx, fa)
+        fa_w = np.where(same_a, fx, fa_w)
+        fb_w = np.where(same_a & (last_side == -1), 0.5 * fb_w, fb_w)
+        b = np.where(same_b, x, b)
+        fb = np.where(same_b, fx, fb)
+        fb_w = np.where(same_b, fx, fb_w)
+        fa_w = np.where(same_b & (last_side == 1), 0.5 * fa_w, fa_w)
+        last_side = np.where(same_a, -1, np.where(same_b, 1, last_side))
+    return x_best
+
+
 def _find_1d_roots_with_extrema_vec(
     f: Callable[[np.ndarray], np.ndarray],
     df: Callable[[np.ndarray], np.ndarray],
@@ -3175,21 +3287,17 @@ def _find_1d_roots_with_extrema_vec(
     xs = np.linspace(a, b, n_scan + 1)
     dfs = df(xs)
     cand_pts: list[float] = [float(xs[0])]
-    # Include approximate extrema where df changes sign so brackets split cleanly
-    df_sc = np.nonzero(dfs[:-1] * dfs[1:] < 0.0)[0]
+    # Solve extrema (df = 0) to machine precision so narrow ridges/slivers are
+    # always bracketed cleanly on both sides, ignoring pure roundoff flips
+    # along a flat/constant ridge where |df| ~ 1e-16.
+    df_scale = max(float(np.max(np.abs(dfs))), 1.0)
+    df_sc = np.nonzero(
+        (dfs[:-1] * dfs[1:] < 0.0)
+        & (np.maximum(np.abs(dfs[:-1]), np.abs(dfs[1:])) > 1e-12 * df_scale)
+    )[0]
     if len(df_sc) > 0:
-        for i in df_sc:
-            # 6 bisection steps for extremum
-            lo_e, hi_e = float(xs[i]), float(xs[i + 1])
-            dlo = float(dfs[i])
-            for _ in range(8):
-                mid_e = 0.5 * (lo_e + hi_e)
-                dm = float(df(np.array([mid_e]))[0])
-                if (dlo > 0.0) == (dm > 0.0):
-                    lo_e, dlo = mid_e, dm
-                else:
-                    hi_e = mid_e
-            cand_pts.append(0.5 * (lo_e + hi_e))
+        ext_pts = _solve_1d_root_secant_vec(df, xs[df_sc], xs[df_sc + 1])
+        cand_pts.extend(float(v) for v in ext_pts)
     cand_pts.extend(float(v) for v in xs[1:])
     grid = np.array(sorted(cand_pts), dtype=np.float64)
     fg = f(grid)
@@ -3383,83 +3491,29 @@ def _sinh_1d_bucketed(
     return np.concatenate(idx_out), np.concatenate(x_out), np.concatenate(w_out)
 
 
-def _find_2d_critical_point(
-    gfn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
-    u0: float,
-    u1: float,
-    v0: float,
-    v1: float,
-    uf: np.ndarray,
-    vf: np.ndarray,
-    gu: np.ndarray,
-    gv: np.ndarray,
-    gmax: float,
-) -> tuple[float, float] | None:
-    """Locate an interior tangential stationary point ``(gu, gv) = (0, 0)``."""
-    du_box = u1 - u0
-    dv_box = v1 - v0
-    if du_box <= 0.0 or dv_box <= 0.0 or gmax <= 1e-15:
-        return None
-    idx0 = int(np.argmin(gu * gu + gv * gv))
-    uc = float(uf[idx0])
-    vc = float(vf[idx0])
-    eps_u = max(1e-7 * du_box, 1e-13 * max(abs(u0), abs(u1), 1.0))
-    eps_v = max(1e-7 * dv_box, 1e-13 * max(abs(v0), abs(v1), 1.0))
-
-    gu0_arr, gv0_arr = gfn(np.array([uc]), np.array([vc]))
-    g0u, g0v = float(gu0_arr[0]), float(gv0_arr[0])
-    gn2 = g0u * g0u + g0v * g0v
-    tol_g = 1e-12 * gmax
-
-    for _ in range(12):
-        if math.sqrt(gn2) <= tol_g:
-            break
-        hu = min(eps_u, 0.25 * du_box)
-        hv = min(eps_v, 0.25 * dv_box)
-        pu = np.array([uc + hu, uc - hu, uc, uc], dtype=np.float64)
-        pv = np.array([vc, vc, vc + hv, vc - hv], dtype=np.float64)
-        gpu, gpv = gfn(pu, pv)
-        j00 = float(gpu[0] - gpu[1]) / (2.0 * hu)
-        j10 = float(gpv[0] - gpv[1]) / (2.0 * hu)
-        j01 = float(gpu[2] - gpu[3]) / (2.0 * hv)
-        j11 = float(gpv[2] - gpv[3]) / (2.0 * hv)
-        det = j00 * j11 - j01 * j10
-        j_scale = max(abs(j00) + abs(j11) + abs(j01) + abs(j10), 1e-30)
-        if abs(det) <= 1e-14 * j_scale * j_scale:
-            break
-        step_u = -(j11 * g0u - j01 * g0v) / det
-        step_v = -(-j10 * g0u + j00 * g0v) / det
-        # Clamp single step to half-box to stay in local basin
-        step_u = float(np.clip(step_u, -0.5 * du_box, 0.5 * du_box))
-        step_v = float(np.clip(step_v, -0.5 * dv_box, 0.5 * dv_box))
-        alpha = 1.0
-        accepted = False
-        for _ in range(8):
-            un = float(np.clip(uc + alpha * step_u, u0, u1))
-            vn = float(np.clip(vc + alpha * step_v, v0, v1))
-            gn_u_arr, gn_v_arr = gfn(np.array([un]), np.array([vn]))
-            gnu, gnv = float(gn_u_arr[0]), float(gn_v_arr[0])
-            gn2_new = gnu * gnu + gnv * gnv
-            if gn2_new < gn2:
-                uc, vc = un, vn
-                g0u, g0v, gn2 = gnu, gnv, gn2_new
-                accepted = True
-                break
-            alpha *= 0.5
-        if not accepted or (
-            abs(alpha * step_u) <= 1e-14 * du_box
-            and abs(alpha * step_v) <= 1e-14 * dv_box
-        ):
-            break
-
-    if math.sqrt(gn2) > 1e-6 * gmax:
-        return None
-    if not (
-        u0 + 1e-13 * du_box < uc < u1 - 1e-13 * du_box
-        and v0 + 1e-13 * dv_box < vc < v1 - 1e-13 * dv_box
-    ):
-        return None
-    return uc, vc
+def _is_unimodal_axis(
+    gu: np.ndarray, gv: np.ndarray, *, axis: int
+) -> tuple[bool, float]:
+    """Return ``(True, sign_d2)`` if ``g`` along ``axis`` is strictly monotone."""
+    gu2 = gu.reshape(5, 5)
+    gv2 = gv.reshape(5, 5)
+    dgu = np.diff(gu2, axis=0)
+    dgv = np.diff(gv2, axis=1)
+    target_d = dgu if axis == 0 else dgv
+    if not (np.all(target_d > 0.0) or np.all(target_d < 0.0)):
+        return False, 0.0
+    abs_d = np.abs(target_d)
+    min_d = float(np.min(abs_d))
+    max_d = float(np.max(abs_d))
+    max_d2 = max(
+        float(np.max(np.abs(dgu))), float(np.max(np.abs(dgv))), 1e-30
+    )
+    gmax = float(np.max(np.hypot(gu, gv)))
+    if max_d <= 1e-12 * max(gmax, 1.0):
+        return False, 0.0
+    if min_d <= 0.20 * max_d or min_d <= 0.15 * max_d2:
+        return False, 0.0
+    return True, (1.0 if float(np.mean(target_d)) > 0.0 else -1.0)
 
 
 def _quad_2d_implicit_domain(
@@ -3482,10 +3536,11 @@ def _quad_2d_implicit_domain(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """High-order quadrature on ``{(u,v) in [u0,u1]x[v0,v1] : psi(u,v) >= 0}``.
 
-    When ``sinh_center = (u_star, v_star, d_perp)`` is provided, applies
-    distance-adaptive 2D separable composite-sinh quadrature directly on each
-    smooth curved trapezoid, cancelling both ``1/r`` and ``d/r^3`` near-singular
-    peaks analytically down to ``d_perp = 1e-12``.
+    Handles both monotone constraints and strictly unimodal constraints (0D
+    grazing caps/holes and 1D critical ridges/rings down to ``1e-8 h``) in a
+    single unified slice-quadrature pass, applying ``u = u_tan +/- s^2`` at
+    square-root branch points and distance-adaptive 2D separable composite-sinh
+    quadrature when ``sinh_center = (u_star, v_star, d_perp)`` is provided.
     """
     uf = u0 + (u1 - u0) * _UNIT_5_UF
     vf = v0 + (v1 - v0) * _UNIT_5_VF
@@ -3563,151 +3618,36 @@ def _quad_2d_implicit_domain(
             return False
         return float(np.min(np.abs(g))) > 0.15 * float(np.max(gnorm) + 1e-30)
 
-    mono_v = all(_is_mono(gv, np.hypot(gu, gv)) for _, _, _, gu, gv in active)
-    mono_u = all(_is_mono(gu, np.hypot(gu, gv)) for _, _, _, gu, gv in active)
+    mono_v_flags = [_is_mono(gv, np.hypot(gu, gv)) for _, _, _, gu, gv in active]
+    mono_u_flags = [_is_mono(gu, np.hypot(gu, gv)) for _, _, _, gu, gv in active]
+    mono_v = all(mono_v_flags)
+    mono_u = all(mono_u_flags)
 
-    # Detect isolated small cap or small hole around an interior critical point
-    # (gu = gv = 0) and zoom straight to its scale so tiny grazing caps/holes
-    # (1e-8 h .. 1e-3 h) are never dropped at max_depth.
-    if not mono_v and not mono_u:
-        du_span = u1 - u0
-        dv_span = v1 - v0
-        for fn, gfn, _vals, gu, gv in active:
-            if not (
-                bool(np.any(gu > 0.0))
-                and bool(np.any(gu < 0.0))
-                and bool(np.any(gv > 0.0))
-                and bool(np.any(gv < 0.0))
-            ):
-                continue
-            gmax_c = float(np.max(np.hypot(gu, gv)))
-            crit = _find_2d_critical_point(
-                gfn, u0, u1, v0, v1, uf, vf, gu, gv, gmax_c
-            )
-            if crit is None:
-                continue
-            uc, vc = crit
-            fc = float(fn(np.array([uc]), np.array([vc]))[0])
-            if abs(fc) <= 1e-15 * max(gmax_c * math.hypot(du_span, dv_span), 1.0):
-                continue
-            # Check if peak/trough has opposite sign from at least one boundary edge
-            f_edges = fn(
-                np.array([u0, u1, uc, uc], dtype=np.float64),
-                np.array([vc, vc, v0, v1], dtype=np.float64),
-            )
-            opp_u0 = (fc > 0.0) != (float(f_edges[0]) > 0.0)
-            opp_u1 = (fc > 0.0) != (float(f_edges[1]) > 0.0)
-            opp_v0 = (fc > 0.0) != (float(f_edges[2]) > 0.0)
-            opp_v1 = (fc > 0.0) != (float(f_edges[3]) > 0.0)
-            if not (opp_u0 or opp_u1 or opp_v0 or opp_v1):
-                continue
-            u_a = (
-                float(
-                    _solve_1d_root_vec(
-                        lambda uu, f=fn, vv=vc: f(uu, np.full_like(uu, vv)),
-                        lambda uu, g=gfn, vv=vc: g(uu, np.full_like(uu, vv))[0],
-                        np.array([u0]),
-                        np.array([uc]),
-                    )[0]
-                )
-                if opp_u0
-                else u0
-            )
-            u_b = (
-                float(
-                    _solve_1d_root_vec(
-                        lambda uu, f=fn, vv=vc: f(uu, np.full_like(uu, vv)),
-                        lambda uu, g=gfn, vv=vc: g(uu, np.full_like(uu, vv))[0],
-                        np.array([uc]),
-                        np.array([u1]),
-                    )[0]
-                )
-                if opp_u1
-                else u1
-            )
-            v_a = (
-                float(
-                    _solve_1d_root_vec(
-                        lambda vv, f=fn, uu=uc: f(np.full_like(vv, uu), vv),
-                        lambda vv, g=gfn, uu=uc: g(np.full_like(vv, uu), vv)[1],
-                        np.array([v0]),
-                        np.array([vc]),
-                    )[0]
-                )
-                if opp_v0
-                else v0
-            )
-            v_b = (
-                float(
-                    _solve_1d_root_vec(
-                        lambda vv, f=fn, uu=uc: f(np.full_like(vv, uu), vv),
-                        lambda vv, g=gfn, uu=uc: g(np.full_like(vv, uu), vv)[1],
-                        np.array([vc]),
-                        np.array([v1]),
-                    )[0]
-                )
-                if opp_v1
-                else v1
-            )
-            cap_du = u_b - u_a
-            cap_dv = v_b - v_a
-            if (
-                cap_du > 1e-13 * du_span
-                and cap_dv > 1e-13 * dv_span
-                and (cap_du < 0.45 * du_span or cap_dv < 0.45 * dv_span)
-            ):
-                ua_t = max(u0, uc - 1.25 * (uc - u_a)) if opp_u0 else u0
-                ub_t = min(u1, uc + 1.25 * (u_b - uc)) if opp_u1 else u1
-                va_t = max(v0, vc - 1.25 * (vc - v_a)) if opp_v0 else v0
-                vb_t = min(v1, vc + 1.25 * (v_b - vc)) if opp_v1 else v1
+    # A rectangle is directly slice-integrable along v (or u via transpose)
+    # whenever every active constraint is either monotone or strictly unimodal
+    # along that axis (subsuming both 0D grazing caps/holes and 1D ridges).
+    # Requiring depth >= 1 before invoking the unimodal solver ensures curved
+    # coarse boxes (h ~ r) get at least one 2x2 split so fixed low quad_order
+    # retains spectral accuracy while keeping ridge cost strictly O(1) in t.
+    uni_v_info = [
+        (True, 0.0) if mv else _is_unimodal_axis(gu, gv, axis=1)
+        for mv, (_, _, _, gu, gv) in zip(mono_v_flags, active, strict=True)
+    ]
+    uni_u_info = [
+        (True, 0.0) if mu else _is_unimodal_axis(gu, gv, axis=0)
+        for mu, (_, _, _, gu, gv) in zip(mono_u_flags, active, strict=True)
+    ]
+    allow_uni = depth >= 1 or max_depth == 0
+    can_uni_v = (
+        allow_uni and (not mono_v and not mono_u) and all(ok for ok, _ in uni_v_info)
+    )
+    can_uni_u = (
+        allow_uni and (not mono_v and not mono_u) and all(ok for ok, _ in uni_u_info)
+    )
 
-                u_raw = sorted([u0, ua_t, ub_t, u1])
-                v_raw = sorted([v0, va_t, vb_t, v1])
-                u_edges = [u_raw[0]]
-                for ue in u_raw[1:]:
-                    if ue - u_edges[-1] > 1e-14 * du_span:
-                        u_edges.append(ue)
-                u_edges[-1] = u1
-                v_edges = [v_raw[0]]
-                for ve in v_raw[1:]:
-                    if ve - v_edges[-1] > 1e-14 * dv_span:
-                        v_edges.append(ve)
-                v_edges[-1] = v1
-
-                if len(u_edges) > 2 or len(v_edges) > 2:
-                    us_z, vs_z, ws_z = [], [], []
-                    for ua_s, ub_s in itertools.pairwise(u_edges):
-                        for va_s, vb_s in itertools.pairwise(v_edges):
-                            is_zoomed = (
-                                (ub_s - ua_s) <= 0.35 * du_span
-                                and (vb_s - va_s) <= 0.35 * dv_span
-                            )
-                            next_d = 0 if is_zoomed else depth + 1
-                            uq, vq, wq = _quad_2d_implicit_domain(
-                                psi_list,
-                                ua_s,
-                                ub_s,
-                                va_s,
-                                vb_s,
-                                ng=ng,
-                                sinh_center=sinh_center,
-                                sinh_n_per=sinh_n_per,
-                                depth=next_d,
-                                max_depth=max_depth,
-                            )
-                            if len(wq) > 0:
-                                us_z.append(uq)
-                                vs_z.append(vq)
-                                ws_z.append(wq)
-                    if not ws_z:
-                        return np.empty(0), np.empty(0), np.empty(0)
-                    return (
-                        np.concatenate(us_z),
-                        np.concatenate(vs_z),
-                        np.concatenate(ws_z),
-                    )
-
-    if (not mono_v and not mono_u) and depth < max_depth:
+    if (not mono_v and not mono_u and not can_uni_v and not can_uni_u) and (
+        depth < max_depth
+    ):
         um = 0.5 * (u0 + u1)
         vm = 0.5 * (v0 + v1)
         us, vs, ws = [], [], []
@@ -3734,19 +3674,34 @@ def _quad_2d_implicit_domain(
         return np.concatenate(us), np.concatenate(vs), np.concatenate(ws)
 
     swap = False
-    if not mono_v and mono_u:
-        swap = True
-    elif mono_v and mono_u:
-        sv_score = min(
-            float(np.min(np.abs(gv)) / (np.max(np.hypot(gu, gv)) + 1e-30))
-            for _, _, _, gu, gv in active
-        )
-        su_score = min(
-            float(np.min(np.abs(gu)) / (np.max(np.hypot(gu, gv)) + 1e-30))
-            for _, _, _, gu, gv in active
-        )
-        if su_score > sv_score:
+    if mono_v or mono_u:
+        if not mono_v and mono_u:
             swap = True
+        elif mono_v and mono_u:
+            sv_score = min(
+                float(np.min(np.abs(gv)) / (np.max(np.hypot(gu, gv)) + 1e-30))
+                for _, _, _, gu, gv in active
+            )
+            su_score = min(
+                float(np.min(np.abs(gu)) / (np.max(np.hypot(gu, gv)) + 1e-30))
+                for _, _, _, gu, gv in active
+            )
+            if su_score > sv_score:
+                swap = True
+    elif can_uni_v or can_uni_u:
+        if not can_uni_v and can_uni_u:
+            swap = True
+        elif can_uni_v and can_uni_u:
+            sv_d2 = min(
+                float(np.min(np.abs(np.diff(gv.reshape(5, 5), axis=1))))
+                for _, _, _, _, gv in active
+            )
+            su_d2 = min(
+                float(np.min(np.abs(np.diff(gu.reshape(5, 5), axis=0))))
+                for _, _, _, gu, _ in active
+            )
+            if su_d2 > sv_d2:
+                swap = True
 
     if swap:
         swapped = [
@@ -3775,113 +3730,373 @@ def _quad_2d_implicit_domain(
         )
         return vq, uq, wq
 
-    # Sweep along u, height along v
-    breaks = [u0, u1]
-    for fn, gfn, _, _, _ in active:
+    # Unified slice quadrature along u, integrating height intervals along v
+    # (s2 == 0.0 for monotone constraints, s2 == +/-1.0 for unimodal constraints).
+    s2_list = [
+        (uni_v_info[i][1] if (can_uni_v and uni_v_info[i][0]) else 0.0)
+        for i in range(len(active))
+    ]
+    breaks_u: list[float] = [u0, u1]
+    tan_roots: list[float] = []
+    v_ext_fns: list[Callable[[np.ndarray], np.ndarray] | None] = []
+    for idx_c, (fn, gfn, _, _, _) in enumerate(active):
         for v_edge in (v0, v1):
-            breaks.extend(
+            breaks_u.extend(
                 _find_1d_roots_with_extrema_vec(
                     lambda xs, f=fn, ve=v_edge: f(xs, np.full_like(xs, ve)),
-                    lambda xs, g=gfn, ve=v_edge: g(xs, np.full_like(xs, ve))[0],
+                    lambda xs, g=gfn, ve=v_edge: g(
+                        xs, np.full_like(xs, ve)
+                    )[0],
                     u0,
                     u1,
                 )
             )
-    breaks = sorted(breaks)
-    uniq = [breaks[0]]
-    for b in breaks[1:]:
-        if b - uniq[-1] > 1e-13 * (u1 - u0):
-            uniq.append(b)
-    uniq[-1] = u1
+        s2 = s2_list[idx_c]
+        if s2 == 0.0:
+            v_ext_fns.append(None)
+            continue
 
-    t, w = _cached_leggauss(ng)
-    us, vs, ws = [], [], []
-    for a_sub, b_sub in itertools.pairwise(uniq):
+        def _make_v_ext(
+            g_local: Callable[
+                [np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]
+            ],
+            s2_local: float,
+            v_lo_b: float,
+            v_hi_b: float,
+        ) -> Callable[[np.ndarray], np.ndarray]:
+            def _v_ext(uu: np.ndarray) -> np.ndarray:
+                n_uu = len(uu)
+                gv0 = g_local(uu, np.full(n_uu, v_lo_b))[1]
+                gv1 = g_local(uu, np.full(n_uu, v_hi_b))[1]
+                if s2_local > 0.0:
+                    ve = np.where(
+                        gv0 >= 0.0,
+                        v_lo_b,
+                        np.where(
+                            gv1 <= 0.0, v_hi_b, 0.5 * (v_lo_b + v_hi_b)
+                        ),
+                    )
+                    mid_m = (gv0 < 0.0) & (gv1 > 0.0)
+                else:
+                    ve = np.where(
+                        gv0 <= 0.0,
+                        v_lo_b,
+                        np.where(
+                            gv1 >= 0.0, v_hi_b, 0.5 * (v_lo_b + v_hi_b)
+                        ),
+                    )
+                    mid_m = (gv0 > 0.0) & (gv1 < 0.0)
+                if np.any(mid_m):
+                    um = uu[mid_m]
+                    ve[mid_m] = _solve_1d_root_secant_vec(
+                        lambda vv, u_m=um, g=g_local: g(u_m, vv)[1],
+                        np.full(len(um), v_lo_b),
+                        np.full(len(um), v_hi_b),
+                    )
+                return ve
+
+            return _v_ext
+
+        v_ext_fn = _make_v_ext(gfn, s2, v0, v1)
+        v_ext_fns.append(v_ext_fn)
+        xs_scan = np.linspace(u0, u1, 13)
+        for v_edge in (v0, v1):
+            gve = gfn(xs_scan, np.full_like(xs_scan, v_edge))[1]
+            sc_e = np.nonzero(gve[:-1] * gve[1:] < 0.0)[0]
+            if len(sc_e) > 0:
+                rc = _solve_1d_root_secant_vec(
+                    lambda uu, g=gfn, ve=v_edge: g(
+                        uu, np.full_like(uu, ve)
+                    )[1],
+                    xs_scan[sc_e],
+                    xs_scan[sc_e + 1],
+                )
+                breaks_u.extend(float(r) for r in rc if u0 < r < u1)
+        ve_scan = v_ext_fn(xs_scan)
+        hr_scan = fn(xs_scan, ve_scan)
+        hr_span = float(np.max(hr_scan) - np.min(hr_scan))
+        hr_min_abs = float(np.min(np.abs(hr_scan)))
+        if hr_span > 1e-12 * max(float(np.max(np.abs(hr_scan))), 1.0) and (
+            hr_min_abs <= 1.5 * hr_span
+            or bool(np.any(hr_scan[:-1] * hr_scan[1:] <= 0.0))
+        ):
+            r_tan = _find_1d_roots_with_extrema_vec(
+                lambda uu, f=fn, vf_fn=v_ext_fn: f(uu, vf_fn(uu)),
+                lambda uu, g=gfn, vf_fn=v_ext_fn: g(uu, vf_fn(uu))[0],
+                u0,
+                u1,
+            )
+            breaks_u.extend(r_tan)
+            tan_roots.extend(r_tan)
+            du_pad = 0.2 * (u1 - u0)
+            dv_pad = 0.25 * (v1 - v0)
+            v_ext_ext = _make_v_ext(gfn, s2, v0 - dv_pad, v1 + dv_pad)
+            for ua_out, ub_out in ((u0 - du_pad, u0), (u1, u1 + du_pad)):
+                u_pair = np.array([ua_out, ub_out], dtype=np.float64)
+                f_ab = fn(u_pair, v_ext_ext(u_pair))
+                if float(f_ab[0]) * float(f_ab[1]) <= 0.0:
+                    rt_out = float(
+                        _solve_1d_root_secant_vec(
+                            lambda uu, f=fn, ve_fn=v_ext_ext: f(
+                                uu, ve_fn(uu)
+                            ),
+                            np.array([ua_out]),
+                            np.array([ub_out]),
+                        )[0]
+                    )
+                    tan_roots.append(rt_out)
+
+    breaks_u = sorted(breaks_u)
+    uniq_u = [breaks_u[0]]
+    for b in breaks_u[1:]:
+        if b - uniq_u[-1] > 1e-13 * (u1 - u0):
+            uniq_u.append(b)
+    uniq_u[-1] = u1
+
+    t_gl, w_gl = _cached_leggauss(ng)
+    s_01 = 0.5 * (t_gl + 1.0)
+    ws_01 = 0.5 * w_gl
+    us_u, vs_u, ws_u = [], [], []
+    tan_tol = 1e-11 * (u1 - u0)
+
+    for a_sub, b_sub in itertools.pairwise(uniq_u):
+        span_sub = b_sub - a_sub
+        left_cands = [
+            tr
+            for tr in tan_roots
+            if tr <= a_sub + tan_tol and (a_sub - tr) <= 0.5 * span_sub
+        ]
+        right_cands = [
+            tr
+            for tr in tan_roots
+            if tr >= b_sub - tan_tol and (tr - b_sub) <= 0.5 * span_sub
+        ]
+        left_tr = max(left_cands) if left_cands else None
+        right_tr = min(right_cands) if right_cands else None
+
         use_sinh = False
+        u_s = 0.0
+        delta_u = 1.0
         if sinh_center is not None:
             u_s, v_s, d_p = sinh_center
             du_sub = max(a_sub - u_s, 0.0, u_s - b_sub)
             dv_sub = max(v0 - v_s, 0.0, v_s - v1)
-            dist_sub = math.sqrt(du_sub * du_sub + dv_sub * dv_sub + d_p * d_p)
-            diam_sub = math.hypot(b_sub - a_sub, v1 - v0)
+            dist_sub = math.sqrt(
+                du_sub * du_sub + dv_sub * dv_sub + d_p * d_p
+            )
+            diam_sub = math.hypot(span_sub, v1 - v0)
             if dist_sub < 1.5 * diam_sub:
                 use_sinh = True
                 delta_u = max(
-                    math.hypot(dv_sub, d_p), 0.5 * du_sub, 1e-12 * diam_sub
+                    math.hypot(dv_sub, d_p),
+                    0.5 * du_sub,
+                    1e-12 * diam_sub,
                 )
-                ug, wu = _sinh_1d_composite_scalar(
-                    a_sub, b_sub, u_s, delta_u, n_per=sinh_n_per, ds_max=2.4
+
+        def _quad_s_interval(
+            s_a: float,
+            s_b: float,
+            u_branch: float,
+            sign_u: float,
+            *,
+            sinh_flag: bool = use_sinh,
+            u_star: float = u_s,
+            d_u: float = delta_u,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            if sinh_flag:
+                dist_b = sign_u * (u_star - u_branch)
+                s_star = math.sqrt(max(dist_b, 0.0))
+                d_eff = d_u if dist_b >= 0.0 else math.hypot(d_u, -dist_b)
+                delta_s = math.sqrt(max(dist_b, 0.0) + d_eff) - s_star
+                delta_s = max(delta_s, 1e-12 * max(s_b - s_a, 1e-30))
+                sg, wsg = _sinh_1d_composite_scalar(
+                    s_a, s_b, s_star, delta_s, n_per=sinh_n_per, ds_max=2.4
                 )
             else:
-                ug = 0.5 * (b_sub - a_sub) * t + 0.5 * (a_sub + b_sub)
-                wu = 0.5 * (b_sub - a_sub) * w
+                sg = s_a + (s_b - s_a) * s_01
+                wsg = (s_b - s_a) * ws_01
+            return u_branch + sign_u * sg * sg, 2.0 * sg * wsg
+
+        if left_tr is not None and right_tr is not None:
+            mid_sub = 0.5 * (a_sub + b_sub)
+            ug_l, wu_l = _quad_s_interval(
+                math.sqrt(max(a_sub - left_tr, 0.0)),
+                math.sqrt(max(mid_sub - left_tr, 0.0)),
+                left_tr,
+                +1.0,
+            )
+            ug_r, wu_r = _quad_s_interval(
+                math.sqrt(max(right_tr - b_sub, 0.0)),
+                math.sqrt(max(right_tr - mid_sub, 0.0)),
+                right_tr,
+                -1.0,
+            )
+            ug = np.concatenate([ug_l, ug_r])
+            wu = np.concatenate([wu_l, wu_r])
+        elif left_tr is not None:
+            ug, wu = _quad_s_interval(
+                math.sqrt(max(a_sub - left_tr, 0.0)),
+                math.sqrt(max(b_sub - left_tr, 0.0)),
+                left_tr,
+                +1.0,
+            )
+        elif right_tr is not None:
+            ug, wu = _quad_s_interval(
+                math.sqrt(max(right_tr - b_sub, 0.0)),
+                math.sqrt(max(right_tr - a_sub, 0.0)),
+                right_tr,
+                -1.0,
+            )
+        elif use_sinh:
+            ug, wu = _sinh_1d_composite_scalar(
+                a_sub, b_sub, u_s, delta_u, n_per=sinh_n_per, ds_max=2.4
+            )
         else:
-            ug = 0.5 * (b_sub - a_sub) * t + 0.5 * (a_sub + b_sub)
-            wu = 0.5 * (b_sub - a_sub) * w
+            ug = 0.5 * span_sub * t_gl + 0.5 * (a_sub + b_sub)
+            wu = 0.5 * span_sub * w_gl
 
         n_u = len(ug)
-        v_lo = np.full(n_u, v0, dtype=np.float64)
-        v_hi = np.full(n_u, v1, dtype=np.float64)
-
-        for fn, gfn, _, _, gv in active:
-            inc = float(np.mean(gv)) > 0.0
+        intervals: list[tuple[np.ndarray, np.ndarray]] = [
+            (
+                np.full(n_u, v0, dtype=np.float64),
+                np.full(n_u, v1, dtype=np.float64),
+            )
+        ]
+        for idx_c, (fn, gfn, _, _, gv) in enumerate(active):
+            s2 = s2_list[idx_c]
             f0 = fn(ug, np.full(n_u, v0))
             f1 = fn(ug, np.full(n_u, v1))
-            if inc:
-                need = (f0 < 0.0) & (f1 > 0.0)
-                if np.any(need):
-                    u_need = ug[need]
-                    r = _solve_1d_root_vec(
-                        lambda vv, uu=u_need, f=fn: f(uu, vv),
-                        lambda vv, uu=u_need, g=gfn: g(uu, vv)[1],
-                        np.full(len(u_need), v0),
-                        np.full(len(u_need), v1),
+            if s2 == 0.0:
+                inc = float(np.mean(gv)) > 0.0
+                c_lo = np.full(n_u, v0, dtype=np.float64)
+                c_hi = np.full(n_u, v1, dtype=np.float64)
+                if inc:
+                    need = (f0 < 0.0) & (f1 > 0.0)
+                    if np.any(need):
+                        u_need = ug[need]
+                        c_lo[need] = _solve_1d_root_vec(
+                            lambda vv, uu=u_need, f=fn: f(uu, vv),
+                            lambda vv, uu=u_need, g=gfn: g(uu, vv)[1],
+                            np.full(len(u_need), v0),
+                            np.full(len(u_need), v1),
+                        )
+                    c_lo = np.where(f1 <= 0.0, v1 + 1.0, c_lo)
+                else:
+                    need = (f0 > 0.0) & (f1 < 0.0)
+                    if np.any(need):
+                        u_need = ug[need]
+                        c_hi[need] = _solve_1d_root_vec(
+                            lambda vv, uu=u_need, f=fn: f(uu, vv),
+                            lambda vv, uu=u_need, g=gfn: g(uu, vv)[1],
+                            np.full(len(u_need), v0),
+                            np.full(len(u_need), v1),
+                        )
+                    c_hi = np.where(f0 <= 0.0, v0 - 1.0, c_hi)
+                intervals = [
+                    (np.maximum(lo_i, c_lo), np.minimum(hi_i, c_hi))
+                    for lo_i, hi_i in intervals
+                ]
+            elif s2 < 0.0:
+                v_ext_fn_c = v_ext_fns[idx_c]
+                assert v_ext_fn_c is not None
+                v_ext = v_ext_fn_c(ug)
+                f_ext = fn(ug, v_ext)
+                c_lo = np.full(n_u, v0, dtype=np.float64)
+                c_hi = np.full(n_u, v1, dtype=np.float64)
+                need_lo = (f_ext > 0.0) & (f0 < 0.0)
+                if np.any(need_lo):
+                    u_nl = ug[need_lo]
+                    c_lo[need_lo] = _solve_1d_root_vec(
+                        lambda vv, uu=u_nl, f=fn: f(uu, vv),
+                        lambda vv, uu=u_nl, g=gfn: g(uu, vv)[1],
+                        np.full(len(u_nl), v0),
+                        v_ext[need_lo],
                     )
-                    v_lo[need] = np.maximum(v_lo[need], r)
-                v_lo = np.where(f1 <= 0.0, v1 + 1.0, v_lo)
+                need_hi = (f_ext > 0.0) & (f1 < 0.0)
+                if np.any(need_hi):
+                    u_nh = ug[need_hi]
+                    c_hi[need_hi] = _solve_1d_root_vec(
+                        lambda vv, uu=u_nh, f=fn: f(uu, vv),
+                        lambda vv, uu=u_nh, g=gfn: g(uu, vv)[1],
+                        v_ext[need_hi],
+                        np.full(len(u_nh), v1),
+                    )
+                c_lo = np.where(f_ext <= 0.0, v1 + 1.0, c_lo)
+                intervals = [
+                    (np.maximum(lo_i, c_lo), np.minimum(hi_i, c_hi))
+                    for lo_i, hi_i in intervals
+                ]
             else:
-                need = (f0 > 0.0) & (f1 < 0.0)
-                if np.any(need):
-                    u_need = ug[need]
-                    r = _solve_1d_root_vec(
-                        lambda vv, uu=u_need, f=fn: f(uu, vv),
-                        lambda vv, uu=u_need, g=gfn: g(uu, vv)[1],
-                        np.full(len(u_need), v0),
-                        np.full(len(u_need), v1),
+                v_ext_fn_c = v_ext_fns[idx_c]
+                assert v_ext_fn_c is not None
+                v_ext = v_ext_fn_c(ug)
+                f_ext = fn(ug, v_ext)
+                if np.all(f_ext >= 0.0):
+                    continue
+                c1_hi = np.where(f_ext >= 0.0, v_ext, v0 - 1.0)
+                need_1 = (f_ext < 0.0) & (f0 > 0.0)
+                if np.any(need_1):
+                    u_n1 = ug[need_1]
+                    c1_hi[need_1] = _solve_1d_root_vec(
+                        lambda vv, uu=u_n1, f=fn: f(uu, vv),
+                        lambda vv, uu=u_n1, g=gfn: g(uu, vv)[1],
+                        np.full(len(u_n1), v0),
+                        v_ext[need_1],
                     )
-                    v_hi[need] = np.minimum(v_hi[need], r)
-                v_hi = np.where(f0 <= 0.0, v0 - 1.0, v_hi)
+                c2_lo = np.where(f_ext >= 0.0, v_ext, v1 + 1.0)
+                need_2 = (f_ext < 0.0) & (f1 > 0.0)
+                if np.any(need_2):
+                    u_n2 = ug[need_2]
+                    c2_lo[need_2] = _solve_1d_root_vec(
+                        lambda vv, uu=u_n2, f=fn: f(uu, vv),
+                        lambda vv, uu=u_n2, g=gfn: g(uu, vv)[1],
+                        v_ext[need_2],
+                        np.full(len(u_n2), v1),
+                    )
+                new_ivs: list[tuple[np.ndarray, np.ndarray]] = []
+                for lo_i, hi_i in intervals:
+                    lo1, hi1 = lo_i, np.minimum(hi_i, c1_hi)
+                    if np.any(hi1 > lo1 + 1e-15 * (v1 - v0)):
+                        new_ivs.append((lo1, hi1))
+                    lo2, hi2 = np.maximum(lo_i, c2_lo), hi_i
+                    if np.any(hi2 > lo2 + 1e-15 * (v1 - v0)):
+                        new_ivs.append((lo2, hi2))
+                intervals = new_ivs
+                if not intervals:
+                    break
 
-        valid = v_hi > v_lo + 1e-15 * (v1 - v0)
-        if not np.any(valid):
-            continue
-        ug_v = ug[valid]
-        wu_v = wu[valid]
-        lo_v = v_lo[valid]
-        hi_v = v_hi[valid]
+        for lo_arr, hi_arr in intervals:
+            valid = hi_arr > lo_arr + 1e-15 * (v1 - v0)
+            if not np.any(valid):
+                continue
+            ug_v = ug[valid]
+            wu_v = wu[valid]
+            lo_v = lo_arr[valid]
+            hi_v = hi_arr[valid]
+            if use_sinh and sinh_center is not None:
+                u_s, v_s, d_p = sinh_center
+                dv_arr = np.hypot(ug_v - u_s, d_p)
+                r_idx, vg_f, wv_f = _sinh_1d_bucketed(
+                    lo_v, hi_v, v_s, dv_arr, n_per=sinh_n_per, ds_max=2.4
+                )
+                us_u.append(ug_v[r_idx])
+                vs_u.append(vg_f)
+                ws_u.append(wu_v[r_idx] * wv_f)
+            else:
+                vg_2d = (
+                    0.5 * (hi_v - lo_v)[:, None] * t_gl[None, :]
+                    + 0.5 * (lo_v + hi_v)[:, None]
+                )
+                wv_2d = 0.5 * (hi_v - lo_v)[:, None] * w_gl[None, :]
+                us_u.append(
+                    np.broadcast_to(ug_v[:, None], vg_2d.shape).ravel()
+                )
+                vs_u.append(vg_2d.ravel())
+                ws_u.append((wu_v[:, None] * wv_2d).ravel())
 
-        if use_sinh and sinh_center is not None:
-            u_s, v_s, d_p = sinh_center
-            dv_arr = np.hypot(ug_v - u_s, d_p)
-            r_idx, vg_f, wv_f = _sinh_1d_bucketed(
-                lo_v, hi_v, v_s, dv_arr, n_per=sinh_n_per, ds_max=2.4
-            )
-            us.append(ug_v[r_idx])
-            vs.append(vg_f)
-            ws.append(wu_v[r_idx] * wv_f)
-        else:
-            vg_2d = (
-                0.5 * (hi_v - lo_v)[:, None] * t[None, :]
-                + 0.5 * (lo_v + hi_v)[:, None]
-            )
-            wv_2d = 0.5 * (hi_v - lo_v)[:, None] * w[None, :]
-            us.append(np.broadcast_to(ug_v[:, None], vg_2d.shape).ravel())
-            vs.append(vg_2d.ravel())
-            ws.append((wu_v[:, None] * wv_2d).ravel())
-
-    if not ws:
+    if not ws_u:
         return np.empty(0), np.empty(0), np.empty(0)
-    return np.concatenate(us), np.concatenate(vs), np.concatenate(ws)
+    return np.concatenate(us_u), np.concatenate(vs_u), np.concatenate(ws_u)
 
 
 def _face_quadrature(
@@ -4666,6 +4881,7 @@ def build_cutcell_boundary_quadrature(
     quad_order: int = 10,
     face_quad_order: int | None = None,
     cap_quad_order: int | None = None,
+    warn_on_defect: bool = True,
 ) -> CutCellBoundaryQuadrature:
     """Build boundary quadrature for ``partial K_in`` and ``partial K_ext``.
 
@@ -4680,6 +4896,9 @@ def build_cutcell_boundary_quadrature(
         quad_order: Default 1D Gauss-Legendre order per smooth subpanel.
         face_quad_order: Optional override for clipped planar face order.
         cap_quad_order: Optional override for curved surface cap order.
+        warn_on_defect: When ``True`` (default), emit a :class:`UserWarning`
+            if the normalized Gauss divergence closure defect remains above
+            ``1e-9`` after retry.
 
     Returns:
         A :class:`CutCellBoundaryQuadrature`.
@@ -4781,9 +5000,10 @@ def build_cutcell_boundary_quadrature(
     # Free per-box Gauss divergence closure check: retry with deeper
     # subdivision and higher quadrature order if a tiny cap or seam caused
     # a closure defect.
-    if div_defect > 1e-8:
+    closure_tol = 1e-9
+    if div_defect > closure_tol:
         cand_q = _assemble_boundary_quad(
-            max(ng_face, 16), max(ng_cap, 16), 10, 5
+            max(ng_face + 8, 20), max(ng_cap + 8, 20), 10, 5
         )
         if cand_q[11] < div_defect:
             (
@@ -4800,6 +5020,15 @@ def build_cutcell_boundary_quadrature(
                 ext_faces_list,
                 div_defect,
             ) = cand_q
+    if warn_on_defect and div_defect > closure_tol:
+        warnings.warn(
+            f"Cut-cell boundary quadrature closure defect "
+            f"divergence_defect={div_defect:.2e} exceeds {closure_tol:.1e} "
+            f"after retry on box center {tuple(round(float(v), 4) for v in c)} "
+            f"(h={h:.4g}); refine the grid or increase quad_order.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # Exact volume and centroid via Divergence Theorem on partial K_in:
     # Vol = (1/3) int_{dK_in} (y - c) . n dS
@@ -6114,6 +6343,8 @@ class VolumePotentialResult3D:
         min_volume_fraction: Minimum non-zero volume fraction encountered.
         max_fit_residual: Maximum relative polynomial fit residual across all
             interior and cut boxes (flags under-resolved source functions).
+        max_divergence_defect: Maximum dimensionless Gauss divergence closure
+            defect ``||sum(w * n)|| / h^2`` across all cut boxes.
     """
 
     potentials: np.ndarray
@@ -6125,6 +6356,7 @@ class VolumePotentialResult3D:
     max_condition_number: float
     min_volume_fraction: float
     max_fit_residual: float = 0.0
+    max_divergence_defect: float = 0.0
 
 
 def _classify_grid_boxes(
@@ -6626,13 +6858,20 @@ def solve_cutcell_volume_potential_3d(
     # 2. Cut boxes: orthogonal Legendre + host-box agglomeration + dual switch
     max_cond = 0.0
     min_theta = 1.0
+    max_div_defect = 0.0
+    n_defect_boxes = 0
     n_r1 = 0
     n_r2 = 0
     n_actual_cut = 0
     n_full_cut_interior = 0
 
     for bc in cut_centers:
-        bquad = build_cutcell_boundary_quadrature(bc, h, domain, quad_order=q_ord)
+        bquad = build_cutcell_boundary_quadrature(
+            bc, h, domain, quad_order=q_ord, warn_on_defect=False
+        )
+        max_div_defect = max(max_div_defect, bquad.divergence_defect)
+        if bquad.divergence_defect > 1e-9:
+            n_defect_boxes += 1
         theta = bquad.volume_fraction
         if theta <= 1e-15:
             continue
@@ -6763,7 +7002,16 @@ def solve_cutcell_volume_potential_3d(
             use_flat_sinh=use_flat_sinh,
         )
 
-    res_warn_tol = max(1e-3, 10.0 * float(noise_floor))
+    if max_div_defect > 1e-9:
+        warnings.warn(
+            f"Cut-cell boundary quadrature closure defect "
+            f"max_divergence_defect={max_div_defect:.2e} exceeds 1.0e-9 "
+            f"({n_defect_boxes} box(es)); refine the grid or increase quad_order.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    res_warn_tol = max(5e-5, 10.0 * float(noise_floor))
     if max_fit_res > res_warn_tol:
         warnings.warn(
             f"Source polynomial fit residual max_fit_residual={max_fit_res:.2e} "
@@ -6783,6 +7031,7 @@ def solve_cutcell_volume_potential_3d(
         max_condition_number=max_cond,
         min_volume_fraction=min_theta if n_actual_cut > 0 else 1.0,
         max_fit_residual=max_fit_res,
+        max_divergence_defect=max_div_defect,
     )
 
 
@@ -6806,11 +7055,15 @@ def _build_periodic_duffy_rule(
     n_a: int = 16,
     *,
     a_th_breaks: list[float] | None = None,
+    a_phi_breaks: list[float] | None = None,
+    r_breaks: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Global 4-triangle anisotropic Duffy rule on ``[-pi, pi]^2`` at ``(0, 0)``."""
-    r_q, wr_q = _composite_gl([0.0, 0.35, 1.0], n_r)
-    a_phi, wa_phi = _composite_gl([-1.0, 0.0, 1.0], n_a)
+    r_edges = [0.0, 0.35, 1.0] if r_breaks is None else r_breaks
+    phi_edges = [-1.0, 0.0, 1.0] if a_phi_breaks is None else a_phi_breaks
     th_edges = [-1.0, -0.25, 0.25, 1.0] if a_th_breaks is None else a_th_breaks
+    r_q, wr_q = _composite_gl(r_edges, n_r)
+    a_phi, wa_phi = _composite_gl(phi_edges, n_a)
     a_th, wa_th = _composite_gl(th_edges, n_a)
 
     rr1, aa1 = np.meshgrid(r_q, a_phi, indexing="ij")
@@ -6846,23 +7099,37 @@ def _toroidal_duffy_config(
     r_maj: float,
     r_min: float,
     amp: float,
-) -> tuple[int, list[float]]:
-    """Resolve toroidal Duffy Gauss order and poloidal-triangle breakpoints."""
+    m_mode: int = 0,
+    n_mode: int = 0,
+) -> tuple[int, list[float], list[float], list[float], float]:
+    """Resolve toroidal Duffy Gauss order and angular/radial panel breaks."""
     aspect = r_min / max(r_maj, 1e-30)
-    hole_gap = max(r_maj - r_min - abs(amp), 1e-6 * r_maj)
-    hole_ratio = r_min / hole_gap
+    max_wave = max(abs(int(m_mode)), abs(int(n_mode))) if amp != 0.0 else 0
+    curv_mod = (
+        max(
+            (abs(int(m_mode)) ** 2) * abs(amp) / max(r_maj, 1e-30),
+            (abs(int(n_mode)) ** 2) * abs(amp) / max(r_min, 1e-30),
+        )
+        if amp != 0.0
+        else 0.0
+    )
 
-    if isinstance(duffy_order, str):
+    is_auto = isinstance(duffy_order, str)
+    high_wave_panels = is_auto and amp != 0.0 and (max_wave >= 7 or curv_mod > 2.0)
+
+    if is_auto:
         if duffy_order != "auto":
             raise ValueError(
                 f"duffy_order must be a positive int or 'auto'; got {duffy_order!r}"
             )
-        if aspect <= 0.10:
-            q_ord = 32
-        elif aspect <= 0.25 or amp != 0.0 or hole_ratio >= 1.2:
-            q_ord = 24
-        else:
-            q_ord = 20
+        q_ord = 32 if aspect <= 0.10 else 24
+        if high_wave_panels:
+            q_ord = max(q_ord, 44)
+        elif amp != 0.0 and (max_wave > 4 or curv_mod > 0.8):
+            wave_ord = 4 * math.ceil(
+                (16.0 + 1.5 * max_wave + 11.0 * curv_mod) / 4.0
+            )
+            q_ord = max(q_ord, min(48, wave_ord))
     elif isinstance(duffy_order, int) and not isinstance(duffy_order, bool):
         if duffy_order < 4:
             raise ValueError(f"duffy_order must be >= 4; got {duffy_order}")
@@ -6872,12 +7139,25 @@ def _toroidal_duffy_config(
             f"duffy_order must be an int or 'auto'; got {duffy_order!r}"
         )
 
-    if aspect < 0.22:
-        b_in = max(min(0.6 * aspect, 0.20), 0.02)
-        a_th_breaks = [-1.0, -0.25, -b_in, b_in, 0.25, 1.0]
+    if high_wave_panels:
+        a_phi_breaks = [-1.0, -0.5, 0.0, 0.5, 1.0]
+        r_breaks = [0.0, 0.25, 0.6, 1.0]
+        s_step = 1.35
+        if aspect < 0.22:
+            b_in = max(min(0.6 * aspect, 0.20), 0.02)
+            a_th_breaks = [-1.0, -0.5, -0.25, -b_in, b_in, 0.25, 0.5, 1.0]
+        else:
+            a_th_breaks = [-1.0, -0.5, -0.25, 0.25, 0.5, 1.0]
     else:
-        a_th_breaks = [-1.0, -0.25, 0.25, 1.0]
-    return q_ord, a_th_breaks
+        a_phi_breaks = [-1.0, 0.0, 1.0]
+        r_breaks = [0.0, 0.35, 1.0]
+        s_step = 1.8
+        if aspect < 0.22:
+            b_in = max(min(0.6 * aspect, 0.20), 0.02)
+            a_th_breaks = [-1.0, -0.25, -b_in, b_in, 0.25, 1.0]
+        else:
+            a_th_breaks = [-1.0, -0.25, 0.25, 1.0]
+    return q_ord, a_th_breaks, a_phi_breaks, r_breaks, s_step
 
 
 @dataclass(frozen=True)
@@ -6942,19 +7222,31 @@ class IntrinsicBIEOperator:
         self,
         boundary_data: np.ndarray,
         offnode_data: np.ndarray | None = None,
+        *,
+        warn_tol: float | None = 1e-8,
     ) -> float:
         """Evaluate relative Dirichlet residual at off-node boundary midpoints.
 
         Unlike the discrete nodal linear-solve residual returned by
         :meth:`solve_and_evaluate`, this evaluates the reconstructed BIE
-        solution strictly between collocation nodes (using higher-order
-        singular quadrature on toroidal surfaces) against ``offnode_data``
-        (or against the trigonometric/spectral interpolant when
-        ``offnode_data`` is omitted).
+        solution strictly between collocation nodes using the operator's own
+        quadrature rule and checks near-wall evaluation accuracy against
+        ``offnode_data`` (or against the trigonometric/spectral interpolant
+        when ``offnode_data`` is omitted). Emits a :class:`UserWarning` when
+        the relative residual exceeds ``warn_tol``.
         """
         if self._offnode_fn is None:
             return 0.0
-        return float(self._offnode_fn(boundary_data, offnode_data))
+        res = float(self._offnode_fn(boundary_data, offnode_data))
+        if warn_tol is not None and res > warn_tol:
+            warnings.warn(
+                f"BIE off-node boundary residual bie_offnode_residual={res:.2e} "
+                f"exceeds {warn_tol:.1e}; increase bie_order or duffy_order to "
+                "resolve boundary data and near-wall quadrature.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return res
 
 
 def _build_ball_bie_operator(
@@ -7015,6 +7307,7 @@ def _build_ball_bie_operator(
         axis=-1,
     )
     off_pts = center[None, :] + radius * off_nrm
+    _validate_bie_boundary_points(domain, np.vstack([surf_pts, off_pts]))
 
     l_max = min(n_theta - 1, n_phi // 2 - 1)
     # Precompute spherical harmonic basis matrix Y_surf (n_modes, n_dof)
@@ -7123,17 +7416,28 @@ def _build_toroidal_bie_operator(
     n_mode = int(n_raw) if isinstance(n_raw, int | float) else 0
     center = np.asarray(p_dict.get("center", (0.0, 0.0, 0.0)), dtype=np.float64)
 
-    d_ord, a_th_breaks = _toroidal_duffy_config(duffy_order, r_maj, r_min, amp)
+    d_ord, a_th_breaks, a_phi_breaks, r_breaks, s_step = _toroidal_duffy_config(
+        duffy_order, r_maj, r_min, amp, m_mode, n_mode
+    )
 
     hole_gap = max(r_maj - r_min - abs(amp), 1e-6 * r_maj)
     hole_ratio = r_min / hole_gap
     hole_scale = min(2.0, 0.85 * math.sqrt(hole_ratio)) if hole_ratio > 1.5 else 1.0
+    rel_amp = abs(amp) / max(r_min, 1e-30)
 
     if n_phi is None:
         base_phi = 48 if amp == 0.0 else 60
+        if amp != 0.0 and abs(m_mode) > 0:
+            wave_phi = math.ceil(abs(m_mode) * (13.5 + 52.0 * rel_amp))
+            base_phi = max(base_phi, wave_phi)
         n_phi = max(base_phi, 2 * round(0.5 * base_phi * hole_scale))
     if n_theta is None:
         base_th = 32 if amp == 0.0 else 40
+        if amp != 0.0 and abs(n_mode) > 0:
+            wave_th = 2 * math.ceil(
+                0.5 * abs(n_mode) * (13.5 + 52.0 * rel_amp)
+            )
+            base_th = max(base_th, wave_th)
         n_theta = max(base_th, 2 * round(0.5 * base_th * hole_scale))
     # Ensure n_phi is divisible by m_mode for rotational symmetry acceleration
     if amp != 0.0 and m_mode > 1 and (n_phi % m_mode) != 0:
@@ -7174,27 +7478,32 @@ def _build_toroidal_bie_operator(
     off_pts, _, _, _, _ = _eval_torus_surface(
         off_phi, off_th, r_maj, r_min, amp, m_mode, n_mode, center
     )
+    _validate_bie_boundary_points(domain, np.vstack([pts, off_pts]))
 
+    r_q, wr_q = _composite_gl(r_breaks, d_ord)
+    a_phi_q, wa_phi_q = _composite_gl(a_phi_breaks, d_ord)
+    a_th_q, wa_th_q = _composite_gl(a_th_breaks, d_ord)
     dphi_q, dth_q, w_q = _build_periodic_duffy_rule(
-        d_ord, d_ord, a_th_breaks=a_th_breaks
+        d_ord,
+        d_ord,
+        a_th_breaks=a_th_breaks,
+        a_phi_breaks=a_phi_breaks,
+        r_breaks=r_breaks,
     )
-    q_cnt = len(w_q)
-    w_phi = _periodic_interp_weights(dphi_q, n_phi)
-    w_th = _periodic_interp_weights(dth_q, n_theta)
-    m_2d = (w_phi[:, :, None] * w_th[:, None, :]).reshape(q_cnt, n_dof)
 
     inv_4pi = 1.0 / (4.0 * math.pi)
     dtype = np.complex128 if kern == "helmholtz" else np.float64
-    kw_u = np.empty((n_u, q_cnt), dtype=dtype)
-    chunk = 128
-    for s0 in range(0, n_u, chunk):
-        s1 = min(n_u, s0 + chunk)
-        p_c = phi_f[s0:s1, None] + dphi_q[None, :]
-        t_c = th_f[s0:s1, None] + dth_q[None, :]
+
+    def _eval_dl_kernel_block(
+        src_pts: np.ndarray,
+        p_c: np.ndarray,
+        t_c: np.ndarray,
+        w_row: np.ndarray,
+    ) -> np.ndarray:
         q_pts, q_nrm, q_jac, _, _ = _eval_torus_surface(
             p_c, t_c, r_maj, r_min, amp, m_mode, n_mode, center
         )
-        d = pts[s0:s1, None, :] - q_pts
+        d = src_pts[:, None, :] - q_pts
         rq2 = np.sum(d * d, axis=-1)
         z_q = rq2 <= 1e-290
         rq2_s = np.where(z_q, 1.0, rq2)
@@ -7219,51 +7528,165 @@ def _build_toroidal_bie_operator(
                 * dn
                 * inv_rq3
             )
-        kw_u[s0:s1] = dg_q * q_jac * w_q[None, :]
+        return dg_q * q_jac * w_row[None, :]
 
-    a_rel_u = (kw_u @ m_2d).reshape(n_phi_u, n_theta, n_phi, n_theta)
-    a_rel = np.tile(a_rel_u, (n_sym, 1, 1, 1))
-    src_mp = (np.arange(n_phi)[None, :] - np.arange(n_phi)[:, None]) % n_phi
+    # Separable Duffy tensor contraction: along each of the 4 triangles one
+    # angular shift depends only on r_q, factoring the O(n_u * Q * n_dof)
+    # matrix product into O(n_u * Q * (n_phi + n_theta)) with O(n_r * n_dof)
+    # peak memory (eliminating multi-GB m_2d tensors).
+    n_r_tot = len(r_q)
+    w_phi_rp = _periodic_interp_weights(math.pi * r_q, n_phi)
+    w_phi_rm = _periodic_interp_weights(-math.pi * r_q, n_phi)
+    w_th_rp = _periodic_interp_weights(math.pi * r_q, n_theta)
+    w_th_rm = _periodic_interp_weights(-math.pi * r_q, n_theta)
+
+    a_rel_u_3d = np.zeros((n_u, n_phi, n_theta), dtype=dtype)
+    s_chunk = 128
+    wr_r = (math.pi * math.pi) * wr_q * r_q
+
+    for ir in range(n_r_tot):
+        r_val = float(r_q[ir])
+        w_r_val = float(wr_r[ir])
+        dp_1 = math.pi * r_val
+        dt_1 = dp_1 * a_phi_q
+        w_row_1 = w_r_val * wa_phi_q
+        w_th_1 = _periodic_interp_weights(dt_1, n_theta)
+        wp_p = w_phi_rp[ir]
+        wp_m = w_phi_rm[ir]
+
+        dt_2 = math.pi * r_val
+        dp_2 = dt_2 * a_th_q
+        w_row_2 = w_r_val * wa_th_q
+        w_phi_2 = _periodic_interp_weights(dp_2, n_phi)
+        wt_p = w_th_rp[ir]
+        wt_m = w_th_rm[ir]
+
+        for s0 in range(0, n_u, s_chunk):
+            s1 = min(n_u, s0 + s_chunk)
+            p_s = phi_f[s0:s1, None]
+            t_s = th_f[s0:s1, None]
+            pts_s = pts[s0:s1]
+
+            # Triangles 1 & 2: dphi = +/- pi * r, dth = pi * r * a_phi
+            kw_1p = _eval_dl_kernel_block(
+                pts_s, p_s + dp_1, t_s + dt_1[None, :], w_row_1
+            )
+            kw_1m = _eval_dl_kernel_block(
+                pts_s, p_s - dp_1, t_s + dt_1[None, :], w_row_1
+            )
+            a_rel_u_3d[s0:s1] += (
+                wp_p[None, :, None] * (kw_1p @ w_th_1)[:, None, :]
+                + wp_m[None, :, None] * (kw_1m @ w_th_1)[:, None, :]
+            )
+
+            # Triangles 3 & 4: dth = +/- pi * r, dphi = pi * r * a_th
+            kw_2p = _eval_dl_kernel_block(
+                pts_s, p_s + dp_2[None, :], t_s + dt_2, w_row_2
+            )
+            kw_2m = _eval_dl_kernel_block(
+                pts_s, p_s + dp_2[None, :], t_s - dt_2, w_row_2
+            )
+            a_rel_u_3d[s0:s1] += (
+                (kw_2p @ w_phi_2)[:, :, None] * wt_p[None, None, :]
+                + (kw_2m @ w_phi_2)[:, :, None] * wt_m[None, None, :]
+            )
+
+    a_rel_u_4d = a_rel_u_3d.reshape(n_phi_u, n_theta, n_phi, n_theta)
     src_mt = (np.arange(n_theta)[None, :] - np.arange(n_theta)[:, None]) % n_theta
-    a_mat = a_rel[
-        np.arange(n_phi)[:, None, None, None],
-        np.arange(n_theta)[None, :, None, None],
-        src_mp[:, None, :, None],
-        src_mt[None, :, None, :],
-    ].reshape(n_dof, n_dof)
 
+    # Exploit exact n_sym-fold rotational symmetry: the (n_dof, n_dof) matrix
+    # is block-circulant across the n_sym sectors of size n_u = n_phi_u*n_theta,
+    # so DFT along the sector axis diagonalizes it into n_sym independent
+    # (n_u, n_u) blocks (exact to machine precision, O(n_sym)x less memory and
+    # O(n_sym^2)x faster factorization).
+    r_idx = np.arange(n_phi_u)
+    c_idx = np.arange(n_phi_u)
+    d_idx = np.arange(n_sym)
+    dp_blk = (
+        d_idx[:, None, None] * n_phi_u + c_idx[None, None, :] - r_idx[None, :, None]
+    ) % n_phi
+    # b_blocks[d_sym, r_u, it, c_u, jt] = A[0, r_u, it; d_sym, c_u, jt]
+    b_blocks = np.empty(
+        (n_sym, n_phi_u, n_theta, n_phi_u, n_theta), dtype=dtype
+    )
+    for ds in range(n_sym):
+        for ru in range(n_phi_u):
+            b_blocks[ds, ru] = a_rel_u_4d[ru][
+                np.arange(n_theta)[:, None, None],
+                dp_blk[ds, ru][None, :, None],
+                src_mt[:, None, :],
+            ]
+    b_blocks_3d = b_blocks.reshape(n_sym, n_u, n_u)
     gauss_err = (
-        float(np.max(np.abs(np.sum(a_mat, axis=1) - 0.5)))
+        float(np.max(np.abs(np.sum(b_blocks_3d, axis=(0, 2)) - 0.5)))
         if kern == "laplace"
         else 0.0
     )
-    a_mat[np.arange(n_dof), np.arange(n_dof)] += 0.5
-    lu_piv = lu_factor(a_mat)
+    b_blocks_3d[0, np.arange(n_u), np.arange(n_u)] += 0.5
+    b_hat = float(n_sym) * np.fft.ifft(b_blocks_3d, axis=0)
+    lu_blocks = [lu_factor(b_hat[ks]) for ks in range(n_sym)]
 
-    kp = np.fft.fftfreq(n_phi, d=1.0 / float(n_phi))
-    kt = np.fft.fftfreq(n_theta, d=1.0 / float(n_theta))
+    def _solve_circulant(g_vec: np.ndarray) -> tuple[np.ndarray, float]:
+        g_2d = g_vec.reshape(n_sym, n_u)
+        g_hat = np.fft.fft(g_2d, axis=0)
+        sig_hat_blk = np.empty_like(g_hat)
+        res_hat_blk = np.empty_like(g_hat)
+        for ks in range(n_sym):
+            sol_k = lu_solve(lu_blocks[ks], g_hat[ks])
+            sig_hat_blk[ks] = sol_k
+            res_hat_blk[ks] = b_hat[ks] @ sol_k - g_hat[ks]
+        sig_out = np.fft.ifft(sig_hat_blk, axis=0).reshape(n_dof)
+        res_out = np.fft.ifft(res_hat_blk, axis=0).reshape(n_dof)
+        if kern != "helmholtz":
+            sig_out = np.real(sig_out)
+            res_out = np.real(res_out)
+        denom_s = max(float(np.max(np.abs(g_vec))), 1e-30)
+        return sig_out, float(np.max(np.abs(res_out)) / denom_s)
+
+    def _trig_basis_1d(angles: np.ndarray, n_grid: int) -> np.ndarray:
+        """Build ``(len(angles), n_grid)`` Fourier basis via unit recurrence."""
+        n_a = len(angles)
+        out = np.empty((n_a, n_grid), dtype=np.complex128)
+        out[:, 0] = 1.0
+        if n_grid == 1:
+            return out
+        z = np.exp(1j * angles)
+        half = n_grid // 2
+        if n_grid % 2 == 0:
+            cur = z
+            for k in range(1, half):
+                out[:, k] = cur
+                out[:, n_grid - k] = np.conj(cur)
+                cur = cur * z
+            out[:, half] = np.real(cur)
+        else:
+            cur = z
+            for k in range(1, half + 1):
+                out[:, k] = cur
+                out[:, n_grid - k] = np.conj(cur)
+                if k < half:
+                    cur = cur * z
+        return out
 
     def _eval_trig_from_hat(
         coeff_hat: np.ndarray, phi_q: np.ndarray, th_q: np.ndarray
     ) -> np.ndarray:
-        ep = np.exp(1j * phi_q[:, None] * kp[None, :])
-        if n_phi % 2 == 0:
-            ep[:, n_phi // 2] = np.cos(0.5 * n_phi * phi_q)
-        et = np.exp(1j * th_q[:, None] * kt[None, :])
-        if n_theta % 2 == 0:
-            et[:, n_theta // 2] = np.cos(0.5 * n_theta * th_q)
-        val = np.sum(ep * (et @ coeff_hat.T), axis=1)
-        return val if kern == "helmholtz" else np.real(val)
+        n_q = len(phi_q)
+        out_v = np.empty(n_q, dtype=np.complex128)
+        c_t = coeff_hat.T
+        chunk_q = 8192
+        for q0 in range(0, n_q, chunk_q):
+            q1 = min(n_q, q0 + chunk_q)
+            ep = _trig_basis_1d(phi_q[q0:q1], n_phi)
+            et = _trig_basis_1d(th_q[q0:q1], n_theta)
+            out_v[q0:q1] = np.sum(ep * (et @ c_t), axis=1)
+        return out_v if kern == "helmholtz" else np.real(out_v)
 
     def _eval_trig_grid(
         coeff_hat: np.ndarray, phi_1d: np.ndarray, th_1d: np.ndarray
     ) -> np.ndarray:
-        ep = np.exp(1j * phi_1d[:, None] * kp[None, :])
-        if n_phi % 2 == 0:
-            ep[:, n_phi // 2] = np.cos(0.5 * n_phi * phi_1d)
-        et = np.exp(1j * th_1d[:, None] * kt[None, :])
-        if n_theta % 2 == 0:
-            et[:, n_theta // 2] = np.cos(0.5 * n_theta * th_1d)
+        ep = _trig_basis_1d(phi_1d, n_phi)
+        et = _trig_basis_1d(th_1d, n_theta)
         val = (ep @ coeff_hat) @ et.T
         return val if kern == "helmholtz" else np.real(val)
 
@@ -7275,15 +7698,12 @@ def _build_toroidal_bie_operator(
         g_vals: np.ndarray, targets: np.ndarray
     ) -> tuple[np.ndarray, float]:
         g_arr = np.asarray(g_vals, dtype=dtype)
-        sigma = lu_solve(lu_piv, g_arr)
-        resid_vec = a_mat @ sigma - g_arr
-        denom = max(float(np.max(np.abs(g_arr))), 1e-30)
-        b_res = float(np.max(np.abs(resid_vec)) / denom)
+        sigma, b_res = _solve_circulant(g_arr)
 
         sig_hat = np.fft.fft2(sigma.reshape(n_phi, n_theta)) / float(n_dof)
 
         # Precompute angular panels for sinh-Duffy target evaluation
-        a1, wa1 = _composite_gl([-1.0, 0.0, 1.0], d_ord)
+        a1, wa1 = _composite_gl(a_phi_breaks, d_ord)
         a2, wa2 = _composite_gl(a_th_breaks, d_ord)
 
         n_tgt = len(targets)
@@ -7420,7 +7840,7 @@ def _build_toroidal_bie_operator(
                 denom_r = max(math.pi * min(sp_mag, st_mag), 1e-12)
                 delta_r = max(dist_w / denom_r, 1e-10)
                 s_max = math.asinh(1.0 / delta_r)
-                n_seg = max(2, math.ceil(s_max / 1.8))
+                n_seg = max(2, math.ceil(s_max / s_step))
                 sq, wsq = _composite_gl(
                     np.linspace(0.0, s_max, n_seg + 1), d_ord
                 )
@@ -7492,16 +7912,97 @@ def _build_toroidal_bie_operator(
 
         return out, b_res
 
+    def _eval_sinh_duffy_point(
+        sig_hat: np.ndarray,
+        xt: np.ndarray,
+        ps: float,
+        ts_: float,
+        dist_w: float,
+        sp_mag: float,
+        st_mag: float,
+        sig_star: complex | float,
+        q_duffy: int,
+    ) -> complex | float:
+        """Evaluate near-wall double-layer potential with sinh-Duffy order."""
+        a1_l, wa1_l = _composite_gl(a_phi_breaks, q_duffy)
+        a2_l, wa2_l = _composite_gl(a_th_breaks, q_duffy)
+        denom_r = max(math.pi * min(sp_mag, st_mag), 1e-12)
+        delta_r = max(dist_w / denom_r, 1e-10)
+        s_max = math.asinh(1.0 / delta_r)
+        n_seg = max(2, math.ceil(s_max / s_step))
+        sq, wsq = _composite_gl(np.linspace(0.0, s_max, n_seg + 1), q_duffy)
+        rq = np.clip(delta_r * np.sinh(sq), 0.0, 1.0)
+        wrq = wsq * delta_r * np.cosh(sq) * rq
+
+        rr1, aa1 = np.meshgrid(rq, a1_l, indexing="ij")
+        rr2, aa2 = np.meshgrid(rq, a2_l, indexing="ij")
+        w1 = (math.pi * math.pi) * np.outer(wrq, wa1_l).ravel()
+        w2 = (math.pi * math.pi) * np.outer(wrq, wa2_l).ravel()
+        dp_e = np.concatenate(
+            [
+                math.pi * rr1.ravel(),
+                -math.pi * rr1.ravel(),
+                math.pi * rr2.ravel() * aa2.ravel(),
+                math.pi * rr2.ravel() * aa2.ravel(),
+            ]
+        )
+        dt_e = np.concatenate(
+            [
+                math.pi * rr1.ravel() * aa1.ravel(),
+                math.pi * rr1.ravel() * aa1.ravel(),
+                math.pi * rr2.ravel(),
+                -math.pi * rr2.ravel(),
+            ]
+        )
+        we = np.concatenate([w1, w1, w2, w2])
+        pq, tq = ps + dp_e, ts_ + dt_e
+        qp, qn, qj, _, _ = _eval_torus_surface(
+            pq, tq, r_maj, r_min, amp, m_mode, n_mode, center
+        )
+        sig_q = _eval_trig_from_hat(sig_hat, pq, tq)
+        dq = xt[None, :] - qp
+        rq2 = np.sum(dq * dq, axis=1)
+        z_m = rq2 <= 1e-290
+        rq2_s = np.where(z_m, 1.0, rq2)
+        rq_ = np.sqrt(rq2_s)
+        inv_r3 = np.where(z_m, 0.0, 1.0 / (rq2_s * rq_))
+        dn = np.sum(dq * qn, axis=1)
+        dg_lap = -inv_4pi * dn * inv_r3
+        if kern == "laplace":
+            return sig_star + np.sum(we * qj * dg_lap * (sig_q - sig_star))
+        if kern == "yukawa":
+            kr = param * rq_
+            ek = np.exp(-kr)
+            reg_f = np.where(
+                kr < 1e-3,
+                -0.5 * kr * kr + (kr**3) / 3.0,
+                ek * (1.0 + kr) - 1.0,
+            )
+            dg_reg = -inv_4pi * reg_f * dn * inv_r3
+            return sig_star + np.sum(
+                we * qj * (dg_lap * (sig_q - sig_star) + dg_reg * sig_q)
+            )
+        kr = param * rq_
+        eik = np.exp(1j * kr)
+        reg_f = np.where(
+            kr < 1e-3,
+            0.5 * kr * kr + (1j / 3.0) * (kr**3),
+            eik * (1.0 - 1j * kr) - 1.0,
+        )
+        dg_reg = -inv_4pi * reg_f * dn * inv_r3
+        return sig_star + np.sum(
+            we * qj * (dg_lap * (sig_q - sig_star) + dg_reg * sig_q)
+        )
+
     def _offnode_fn(
         g_vals: np.ndarray, offnode_data: np.ndarray | None
     ) -> float:
         g_arr = np.asarray(g_vals, dtype=dtype)
-        sigma = lu_solve(lu_piv, g_arr)
+        sigma, _ = _solve_circulant(g_arr)
         sig_hat = np.fft.fft2(sigma.reshape(n_phi, n_theta)) / float(n_dof)
-        d_ref = max(d_ord + 8, 32)
-        dp_r, dt_r, w_r = _build_periodic_duffy_rule(
-            d_ref, d_ref, a_th_breaks=a_th_breaks
-        )
+        # 1. On-surface off-node boundary residual evaluated using the operator's
+        # own Duffy order d_ord (not an artificially inflated rule).
+        dp_r, dt_r, w_r = dphi_q, dth_q, w_q
         u_mid = np.empty(len(off_phi), dtype=dtype)
         for ki in range(len(off_phi)):
             pm = float(off_phi[ki])
@@ -7559,7 +8060,45 @@ def _build_toroidal_bie_operator(
             float(np.max(np.abs(ref_mid))),
             1e-30,
         )
-        return float(np.max(np.abs(u_mid - ref_mid)) / denom)
+        bdy_res = float(np.max(np.abs(u_mid - ref_mid)) / denom)
+
+        # 2. Near-wall sinh-Duffy quadrature error probe at interior points
+        # slightly inside the boundary (d ~ 1e-3 * r_eff), comparing the user's
+        # duffy_order against a refined rule so near-wall quadrature errors are
+        # never hidden behind a separate boundary-only rule.
+        r_eff = max(r_min - abs(amp), 0.1 * r_min)
+        d_probe = 1e-3 * r_eff
+        d_ref = min(max(d_ord + 16, round(1.5 * d_ord)), 72)
+        probe_idx = np.linspace(0, len(off_phi) - 1, min(6, len(off_phi)), dtype=int)
+        near_res = 0.0
+        for ki in probe_idx:
+            pm = float(off_phi[ki])
+            tm = float(off_th[ki])
+            p0, n0, _, tp0, tt0 = _eval_torus_surface(
+                np.array([pm]),
+                np.array([tm]),
+                r_maj,
+                r_min,
+                amp,
+                m_mode,
+                n_mode,
+                center,
+            )
+            x_probe = p0[0] - d_probe * n0[0]
+            sig_m = _eval_trig_from_hat(
+                sig_hat, np.array([pm]), np.array([tm])
+            )[0]
+            sp_m = float(np.linalg.norm(tp0[0]))
+            st_m = float(np.linalg.norm(tt0[0]))
+            u_user = _eval_sinh_duffy_point(
+                sig_hat, x_probe, pm, tm, d_probe, sp_m, st_m, sig_m, d_ord
+            )
+            u_ref = _eval_sinh_duffy_point(
+                sig_hat, x_probe, pm, tm, d_probe, sp_m, st_m, sig_m, d_ref
+            )
+            near_res = max(near_res, float(abs(u_user - u_ref) / denom))
+
+        return max(bdy_res, near_res)
 
     return IntrinsicBIEOperator(
         domain_name=domain.geometry_kind,
@@ -7665,6 +8204,9 @@ class BVPResult3D:
             ``|sum_j D_ij - 1/2|`` from the BIE operator (0.0 for spectral ball).
         max_fit_residual: Maximum relative polynomial source fit residual
             across all interior and cut boxes.
+        max_divergence_defect: Maximum dimensionless Gauss divergence closure
+            defect ``||sum(w * n)|| / h^2`` across all cut boxes (``0.0`` in
+            ``mode="extension_only"``).
     """
 
     solution: np.ndarray
@@ -7680,6 +8222,7 @@ class BVPResult3D:
     bie_offnode_residual: float = 0.0
     gauss_identity_error: float = 0.0
     max_fit_residual: float = 0.0
+    max_divergence_defect: float = 0.0
 
 
 def solve_cutcell_bvp_3d(
@@ -7842,9 +8385,19 @@ def solve_cutcell_bvp_3d(
         if n_off > 0:
             u_part_off = vol_all.potentials[n_t + n_s :]
             g_off_res = dirichlet_bc_fn(off_pts) - u_part_off
-            offnode_res = op.evaluate_offnode_residual(g_res, offnode_data=g_off_res)
+            offnode_res = op.evaluate_offnode_residual(
+                g_res, offnode_data=g_off_res, warn_tol=None
+            )
         else:
-            offnode_res = op.evaluate_offnode_residual(g_res)
+            offnode_res = op.evaluate_offnode_residual(g_res, warn_tol=None)
+        if offnode_res > 1e-8:
+            warnings.warn(
+                f"BIE off-node boundary residual "
+                f"bie_offnode_residual={offnode_res:.2e} exceeds 1.0e-8; "
+                "increase bie_order or duffy_order to resolve boundary data.",
+                UserWarning,
+                stacklevel=2,
+            )
         return BVPResult3D(
             solution=u_part_tgt + u_bie,
             particular_potential=u_part_tgt,
@@ -7859,6 +8412,7 @@ def solve_cutcell_bvp_3d(
             bie_offnode_residual=offnode_res,
             gauss_identity_error=op.gauss_identity_error,
             max_fit_residual=vol_all.max_fit_residual,
+            max_divergence_defect=vol_all.max_divergence_defect,
         )
 
     # mode == "extension_only": ZERO exterior-cap subtraction!
@@ -7926,7 +8480,7 @@ def solve_cutcell_bvp_3d(
         active_monos.append(fit.monomial_coeffs)
         active_psols.append(ps)
 
-    res_warn_tol = max(1e-3, 10.0 * float(noise_floor))
+    res_warn_tol = max(5e-5, 10.0 * float(noise_floor))
     if max_fit_res > res_warn_tol:
         warnings.warn(
             f"Source polynomial fit residual max_fit_residual={max_fit_res:.2e} "
@@ -7962,9 +8516,19 @@ def solve_cutcell_bvp_3d(
     if n_off > 0:
         u_part_off = u_part_all[n_t + n_s :]
         g_off_res = dirichlet_bc_fn(off_pts) - u_part_off
-        offnode_res = op.evaluate_offnode_residual(g_res, offnode_data=g_off_res)
+        offnode_res = op.evaluate_offnode_residual(
+            g_res, offnode_data=g_off_res, warn_tol=None
+        )
     else:
-        offnode_res = op.evaluate_offnode_residual(g_res)
+        offnode_res = op.evaluate_offnode_residual(g_res, warn_tol=None)
+    if offnode_res > 1e-8:
+        warnings.warn(
+            f"BIE off-node boundary residual "
+            f"bie_offnode_residual={offnode_res:.2e} exceeds 1.0e-8; "
+            "increase bie_order or duffy_order to resolve boundary data.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return BVPResult3D(
         solution=u_part_tgt + u_bie,
@@ -7980,6 +8544,7 @@ def solve_cutcell_bvp_3d(
         bie_offnode_residual=offnode_res,
         gauss_identity_error=op.gauss_identity_error,
         max_fit_residual=max_fit_res,
+        max_divergence_defect=0.0,
     )
 
 
