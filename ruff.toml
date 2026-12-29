@@ -185,8 +185,20 @@ line-ending = "lf"
     "E501", "I001", "N803", "N806", "PLR1730", "RUF046", "SIM102",
 ]
 "volumential/fmm/pde_conforming/config.py" = ["E501", "I001"]
-"volumential/fmm/pde_conforming/engine.py" = [
-    "E501", "F401", "I001", "N802", "N803", "N806", "RUF046", "SIM102",
+"volumential/fmm/pde_conforming/engine/_base.py" = ["E501", "N802", "N803"]
+"volumential/fmm/pde_conforming/engine/_base_eval.py" = [
+    "E501", "N802", "N803", "N806",
+]
+"volumential/fmm/pde_conforming/engine/_base_native_c.py" = [
+    "E501", "N802", "N803", "N806",
+]
+"volumential/fmm/pde_conforming/engine/_base_setup.py" = [
+    "E501", "N803", "N806", "RUF046",
+]
+"volumential/fmm/pde_conforming/engine/_boxcode.py" = ["E501", "N803", "N806"]
+"volumential/fmm/pde_conforming/engine/_fmmlib.py" = ["E501", "N803", "N806"]
+"volumential/fmm/pde_conforming/engine/_helpers.py" = [
+    "E501", "N803", "N806", "RUF046",
 ]
 "volumential/fmm/pde_conforming/kernels.py" = ["E501", "I001", "N803"]
 "volumential/fmm/sumpy.py" = ["B026", "C408", "E501", "I001"]
@@ -205,9 +217,13 @@ line-ending = "lf"
 # F821: ruff does not see that a kernel's bare annotation ``x: Arr[...]``
 # declares a work array.
 "volumential/tables/identity/family_kernels.py" = ["F821", "N803", "N806"]
-"volumential/tables/list1.py" = [
-    "E501", "I001", "N803", "N806", "N815", "PLR5501", "RUF046",
-]
+"volumential/tables/list1/_batch_execute.py" = ["E501"]
+"volumential/tables/list1/_batch_kernels.py" = ["E501"]
+"volumential/tables/list1/_execute.py" = ["E501"]
+"volumential/tables/list1/_fused.py" = ["E501", "RUF046"]
+"volumential/tables/list1/_implicit_bd.py" = ["E501", "N806", "N815"]
+"volumential/tables/list1/_kernels.py" = ["E501", "N803"]
+"volumential/tables/list1/_orbits.py" = ["E501", "N806", "N815"]
 "volumential/tables/mixed.py" = ["E501", "I001"]
 "volumential/tables/orbits.py" = ["E501"]
 "volumential/tables/table.py" = [
