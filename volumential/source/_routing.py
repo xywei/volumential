@@ -24,6 +24,7 @@ from volumential.source._discretization import _TargetRoutingEntry
 
 
 if TYPE_CHECKING:
+    import pyopencl.array
     from sumpy.kernel import Kernel
 
 
@@ -313,8 +314,8 @@ def _eval_target_from_boxtree_impl(
     target_or_discr: Any,
     target_kernel: Kernel,
     source_kernels: tuple[Kernel, ...],
-    pot_boxtree: cla.Array,
-    densities_boxtree: list[cla.Array],
+    pot_boxtree: pyopencl.array.Array,
+    densities_boxtree: list[pyopencl.array.Array],
     kernel_args: Mapping[str, Any],
 ) -> Any:
     """Route a solved boxtree potential to *target_or_discr*."""
@@ -332,7 +333,7 @@ def _eval_target_from_boxtree_impl(
         if routing.in_box_indices.size > 0
         else None
     )
-    out_pot_dev: cla.Array | None = None
+    out_pot_dev: pyopencl.array.Array | None = None
     if routing.out_box_indices.size > 0:
         if routing.near_boundary_out_box:
             warnings.warn(

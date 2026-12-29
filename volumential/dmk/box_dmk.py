@@ -60,7 +60,7 @@ from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _require_pyopencl() -> tuple[Any, Any]:
@@ -667,15 +667,15 @@ class BoxDMKLocalEvaluator:
     def __call__(
         self,
         solver: DMKBoxTreeSolver,
-        weighted_charges_dev: cla.Array,
-        out_pot_dev: cla.Array,
+        weighted_charges_dev: pyopencl.array.Array,
+        out_pot_dev: pyopencl.array.Array,
         queue: cl.CommandQueue,
         *,
         is_bare_density: bool = False,
-        f_leaf_fp16: tuple[cla.Array, cla.Array] | None = None,
-        weights_tree_dev: cla.Array | None = None,
+        f_leaf_fp16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None = None,
+        weights_tree_dev: pyopencl.array.Array | None = None,
         wait_for: Sequence[cl.Event] | None = None,
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Evaluate the Box-DMK List 1 local residual and accumulate into *out_pot_dev*."""
         cl, _ = _require_pyopencl()
         tf = getattr(solver, "_active_transform", solver.transform) if self.transform == "auto" else self.transform
@@ -714,7 +714,7 @@ class BoxDMKLocalEvaluator:
         f_leaf_nd = f_leaf_flat.reshape(self.n_leaves, *q_shape)
 
         if self.use_directional:
-            u_leaf_nd: cla.Array | None = None
+            u_leaf_nd: pyopencl.array.Array | None = None
             if self._n_self_modes > 0:
                 assert self._self_a0_dev is not None and self._self_c_weights_dev is not None
                 u_leaf_nd, evt = box_dmk_sog_self(
@@ -755,15 +755,15 @@ class BoxDMKLocalEvaluator:
     def evaluate_batch(
         self,
         solver: DMKBoxTreeSolver,
-        weighted_charges_dev: cla.Array,
-        out_pot_dev: cla.Array,
+        weighted_charges_dev: pyopencl.array.Array,
+        out_pot_dev: pyopencl.array.Array,
         queue: cl.CommandQueue,
         *,
         is_bare_density: bool = False,
-        f_leaf_fp16: tuple[cla.Array, cla.Array] | None = None,
-        weights_tree_dev: cla.Array | None = None,
+        f_leaf_fp16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None = None,
+        weights_tree_dev: pyopencl.array.Array | None = None,
         wait_for: Sequence[cl.Event] | None = None,
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Evaluate batched multi-RHS Box-DMK List 1 local residual into *out_pot_dev*."""
         cl, cla = _require_pyopencl()
         n_rhs = int(weighted_charges_dev.shape[0])
@@ -802,7 +802,7 @@ class BoxDMKLocalEvaluator:
                 wait_for=wait_for,
                 allocator=alloc,
             )
-            f_all_nd: cla.Array | None = f_all_2d.reshape(self.n_leaves, n_rhs, *q_shape)
+            f_all_nd: pyopencl.array.Array | None = f_all_2d.reshape(self.n_leaves, n_rhs, *q_shape)
             if not is_bare_density and weights_tree_dev is not None:
                 w_ratio_leaf, evt = gather_leaf_particles(
                     queue,
@@ -821,8 +821,8 @@ class BoxDMKLocalEvaluator:
                 del w_ratio_leaf
             # Run full batch when FP16 leaves are already unpacked in (n_leaves, n_rhs, *q_shape)
             k_chunk = n_rhs
-            src_charges_dev: cla.Array | None = None
-            inv_w_tree_dev: cla.Array | None = None
+            src_charges_dev: pyopencl.array.Array | None = None
+            inv_w_tree_dev: pyopencl.array.Array | None = None
         else:
             f_all_nd = None
             inv_w_tree_dev = None if is_bare_density else self._get_inv_gl_weights_tree_dev(solver, queue)
@@ -853,7 +853,7 @@ class BoxDMKLocalEvaluator:
                 del f_leaf_flat
 
             if self.use_directional:
-                u_leaf_nd: cla.Array | None = None
+                u_leaf_nd: pyopencl.array.Array | None = None
                 if self._n_self_modes > 0:
                     assert self._self_a0_dev is not None and self._self_c_weights_dev is not None
                     u_leaf_nd, evt = box_dmk_sog_self_batch(

@@ -34,7 +34,7 @@ from volumential.dmk.solver._solver_pw_plans import _DMKSolverPWPlansBase
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
@@ -42,21 +42,23 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
 
     def _run_stage1_p2proxy(
         self,
-        charges_tree_dev: cla.Array,
-        weights_tree_dev: cla.Array | None,
+        charges_tree_dev: pyopencl.array.Array,
+        weights_tree_dev: pyopencl.array.Array | None,
         leaf_chunk: int,
         *,
         tf: str,
         alloc: Any,
         n_rhs: int = 1,
-    ) -> tuple[cl.Event, tuple[cla.Array, cla.Array] | None, bool]:
+    ) -> tuple[
+        cl.Event, tuple[pyopencl.array.Array, pyopencl.array.Array] | None, bool
+    ]:
         """Stage 1: Stored leaf P2Proxy + fused streamed Leaf2Parent."""
         queue = self.queue
         n_ch_in = n_rhs * self.n_in
         q_shape = (self.q_order,) * self.dim
         evt = self._fill_shards_zero(self._proxy_q_shards, self._proxy_q_scales, [])
 
-        leaf_f16: tuple[cla.Array, cla.Array] | None = None
+        leaf_f16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None = None
         if self._use_fp16_storage and self.n_leaves > 0:
             raw_leaf_flat, evt = gather_leaf_particles(
                 queue,
@@ -218,7 +220,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                 ]
                 for c0 in range(0, n_sl, leaf_chunk):
                     c1 = min(n_sl, c0 + leaf_chunk)
-                    coarsened_accum: cla.Array | None = None
+                    coarsened_accum: pyopencl.array.Array | None = None
                     for slot, gidx, lpos in active_slots:
                         leaf_q, evt = self._load_leaf_chunk(
                             charges_tree_dev,
@@ -378,7 +380,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                         )
                         del coarsened_pa
             elif oct_map.shared_parents_dev is not None:
-                accum: cla.Array | None = None
+                accum: pyopencl.array.Array | None = None
                 for slot, ch_dev in enumerate(oct_map.slot_children_dev):
                     if ch_dev is None:
                         continue
@@ -461,14 +463,14 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
         )
 
         def _csr_tr(
-            spw: cla.Array,
-            symbol_dev: cla.Array,
-            shifts_1d_dev: tuple[cla.Array, ...],
-            csr_starts_dev: cla.Array,
-            pair_sbox_dev: cla.Array,
-            pair_sids_1d_dev: tuple[cla.Array, ...],
+            spw: pyopencl.array.Array,
+            symbol_dev: pyopencl.array.Array,
+            shifts_1d_dev: tuple[pyopencl.array.Array, ...],
+            csr_starts_dev: pyopencl.array.Array,
+            pair_sbox_dev: pyopencl.array.Array,
+            pair_sids_1d_dev: tuple[pyopencl.array.Array, ...],
             ev: cl.Event,
-        ) -> tuple[cla.Array, cl.Event]:
+        ) -> tuple[pyopencl.array.Array, cl.Event]:
             if n_rhs == 1:
                 return pw_colleague_translate(
                     queue,
@@ -500,19 +502,19 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
             return loc.reshape(n_tgt_b, n_ch_out, *pw_sh), ev_o
 
         def _dir_tr(
-            spw: cla.Array,
-            symbol_dev: cla.Array,
-            shifts_minus_dev: tuple[cla.Array, ...],
-            shifts_plus_dev: tuple[cla.Array, ...],
-            nbr_minus_dev: tuple[cla.Array, ...],
-            nbr_plus_dev: tuple[cla.Array, ...],
-            has_minus_dev: tuple[cla.Array, ...],
-            has_plus_dev: tuple[cla.Array, ...],
+            spw: pyopencl.array.Array,
+            symbol_dev: pyopencl.array.Array,
+            shifts_minus_dev: tuple[pyopencl.array.Array, ...],
+            shifts_plus_dev: tuple[pyopencl.array.Array, ...],
+            nbr_minus_dev: tuple[pyopencl.array.Array, ...],
+            nbr_plus_dev: tuple[pyopencl.array.Array, ...],
+            has_minus_dev: tuple[pyopencl.array.Array, ...],
+            has_plus_dev: tuple[pyopencl.array.Array, ...],
             ev: cl.Event,
             *,
             inner_slice: tuple[int, int] | None = None,
-            nbr_self_0_dev: cla.Array | None = None,
-        ) -> tuple[cla.Array, cl.Event]:
+            nbr_self_0_dev: pyopencl.array.Array | None = None,
+        ) -> tuple[pyopencl.array.Array, cl.Event]:
             if n_rhs == 1:
                 return pw_directional_colleague_translate(
                     queue,
@@ -614,7 +616,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                 box_pw_bytes = (
                     n_ch_in * int(math.prod(pw_shape)) * self.complex_dtype.itemsize
                 )
-                carry_pw: cla.Array | None = None
+                carry_pw: pyopencl.array.Array | None = None
                 prev_slab: _PWSlabPlan | None = None
                 for s_idx, slab in enumerate(eff_slabs):
                     n_halo = int(slab.halo_proxy_slots_dev.size)
@@ -977,7 +979,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
 
     def _run_stage6_proxy2p(
         self, leaf_chunk: int, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Stage 6: Stored leaf Proxy2P + fused streamed Parent2Leaf."""
         cl, cla = _require_pyopencl()
         queue = self.queue
@@ -990,9 +992,9 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
         )
 
         def _eval_and_scatter(
-            parent_u: cla.Array,
-            mats: tuple[cla.Array, ...],
-            gidx_slice: cla.Array,
+            parent_u: pyopencl.array.Array,
+            mats: tuple[pyopencl.array.Array, ...],
+            gidx_slice: pyopencl.array.Array,
             nc: int,
             ev: cl.Event,
         ) -> cl.Event:
@@ -1154,12 +1156,12 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
 
     def _run_stage7_external_local(
         self,
-        out_pot_tree_dev: cla.Array,
-        charges_tree_dev: cla.Array,
-        charges_local_tree_dev: cla.Array | None,
-        weights_tree_dev: cla.Array | None,
-        weights_local_tree_dev: cla.Array | None,
-        leaf_f16: tuple[cla.Array, cla.Array] | None,
+        out_pot_tree_dev: pyopencl.array.Array,
+        charges_tree_dev: pyopencl.array.Array,
+        charges_local_tree_dev: pyopencl.array.Array | None,
+        weights_tree_dev: pyopencl.array.Array | None,
+        weights_local_tree_dev: pyopencl.array.Array | None,
+        leaf_f16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None,
         *,
         heavy_workspace: bool,
         tf: str,
@@ -1198,7 +1200,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
         elif not use_bare and not use_fp16:
             attach_event(out_pot_tree_dev, evt)
 
-        weighted_dev: cla.Array | None = None
+        weighted_dev: pyopencl.array.Array | None = None
         if not use_bare and not use_fp16:
             if local_weights_dev is None:
                 weighted_dev = local_charges_dev

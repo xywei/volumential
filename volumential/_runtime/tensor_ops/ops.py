@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows
@@ -47,6 +47,10 @@ from volumential._runtime.tensor_ops.schedules import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl.array
+
+
 def _launch_with_wg_fallback(
     sched_fn: Any,
     queue: cl.CommandQueue,
@@ -78,7 +82,7 @@ def _launch_with_wg_fallback(
 
 def _resolve_out_array(
     queue: cl.CommandQueue,
-    out_dev: cla.Array | None,
+    out_dev: pyopencl.array.Array | None,
     shape: tuple[int, ...],
     dtype: np.dtype | type,
     *,
@@ -87,7 +91,7 @@ def _resolve_out_array(
     require_dtype: bool = False,
     require_contig: bool = True,
     name: str = "out_dev",
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Validate an existing C-contiguous device output array or allocate one."""
     expected_dt = np.dtype(dtype)
     if out_dev is None:
@@ -112,12 +116,12 @@ def _launch_1d(
     queue: cl.CommandQueue,
     transform: str,
     wait_for: Sequence[cl.Event] | None,
-    out_arr: cla.Array,
+    out_arr: pyopencl.array.Array,
     *,
-    extra_arrays: Sequence[cla.Array | None] = (),
+    extra_arrays: Sequence[pyopencl.array.Array | None] = (),
     checking_once: tuple[str, ...] = (),
     **kwargs: Any,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Resolve 1D WG size, launch *sched_fn* with fallback, and attach event."""
     events = collect_events(wait_for, out_arr, *extra_arrays)
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
@@ -142,12 +146,12 @@ def _launch_2d(
     inner_n: int,
     outer_n: int,
     wait_for: Sequence[cl.Event] | None,
-    out_arr: cla.Array,
+    out_arr: pyopencl.array.Array,
     *,
-    extra_arrays: Sequence[cla.Array | None] = (),
+    extra_arrays: Sequence[pyopencl.array.Array | None] = (),
     checking_once: tuple[str, ...] = (),
     **kwargs: Any,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Resolve 2D WG size, launch *sched_fn* with fallback, and attach event."""
     events = collect_events(wait_for, out_arr, *extra_arrays)
     transform_kind, wg_size = resolve_transform_kind(queue, transform)
@@ -180,12 +184,12 @@ def _is_wg_logic_error(exc: cl.LogicError) -> bool:
 
 def pack_int_to_inexact(
     queue: cl.CommandQueue,
-    src_dev: cla.Array,
+    src_dev: pyopencl.array.Array,
     dtype: np.dtype | type,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Pack and promote a possibly strided 1D integer device array on device."""
     out = cla.empty(queue, (int(src_dev.size),), dtype=np.dtype(dtype))
     out, _ = _launch_1d(
@@ -203,14 +207,14 @@ def pack_int_to_inexact(
 
 def gather_boxes(
     queue: cl.CommandQueue,
-    src_dev: cla.Array | np.ndarray,
-    indices_dev: cla.Array | np.ndarray,
+    src_dev: pyopencl.array.Array | np.ndarray,
+    indices_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Gather selected box slices ``out[i, ...] = src[indices[i], ...]``."""
     src_arr = ensure_contiguous_device(queue, src_dev)
     idx_arr = ensure_contiguous_device(queue, indices_dev, wait_for=wait_for)
@@ -246,14 +250,14 @@ def gather_boxes(
 
 def scatter_boxes(
     queue: cl.CommandQueue,
-    src_dev: cla.Array | np.ndarray,
-    indices_dev: cla.Array | np.ndarray,
-    out_dev: cla.Array,
+    src_dev: pyopencl.array.Array | np.ndarray,
+    indices_dev: pyopencl.array.Array | np.ndarray,
+    out_dev: pyopencl.array.Array,
     *,
     accumulate: bool = True,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Scatter (or add) box slices ``out[indices[i], ...] (+)= src[i, ...]``.
 
     The destination indices in *indices_dev* must be pairwise distinct so no
@@ -291,15 +295,15 @@ def scatter_boxes(
 
 def gather_leaf_particles(
     queue: cl.CommandQueue,
-    values_dev: cla.Array | np.ndarray,
-    gather_idx_dev: cla.Array | np.ndarray,
+    values_dev: pyopencl.array.Array | np.ndarray,
+    gather_idx_dev: pyopencl.array.Array | np.ndarray,
     *,
-    weights_dev: cla.Array | np.ndarray | None = None,
-    out_dev: cla.Array | None = None,
+    weights_dev: pyopencl.array.Array | np.ndarray | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Gather leaf particle values into ``(n_leaves, n_ch, n_q)`` tensor layout.
 
     :arg values_dev: shape ``(n_ch, n_pts)`` particle values.
@@ -367,14 +371,14 @@ def gather_leaf_particles(
 
 def scatter_add_leaf_particles(
     queue: cl.CommandQueue,
-    box_values_dev: cla.Array | np.ndarray,
-    gather_idx_dev: cla.Array | np.ndarray,
-    out_dev: cla.Array,
+    box_values_dev: pyopencl.array.Array | np.ndarray,
+    gather_idx_dev: pyopencl.array.Array | np.ndarray,
+    out_dev: pyopencl.array.Array,
     *,
     accumulate: bool = True,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Scatter (or add) leaf values ``(n_leaves, n_ch, n_q)`` into ``(n_ch, n_pts)``.
 
     Each leaf must own disjoint particle indices in *gather_idx_dev*.
@@ -416,7 +420,7 @@ def scatter_add_leaf_particles(
 
 def _chunk_offsets(
     queue: cl.CommandQueue, n_elems: int, transform_kind: str
-) -> tuple[int, cla.Array]:
+) -> tuple[int, pyopencl.array.Array]:
     """Partition ``0..n_elems`` into balanced block offsets for reductions."""
     n_total = int(n_elems)
     if n_total > (1 << 31) - 1:
@@ -431,13 +435,13 @@ def _chunk_offsets(
 
 def copy_2d_contiguous(
     queue: cl.CommandQueue,
-    src_dev: cla.Array,
+    src_dev: pyopencl.array.Array,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Copy a 2D (e.g. Fortran-contiguous) device array into C-contiguous storage."""
     if not isinstance(src_dev, cla.Array) or src_dev.ndim != 2:
         raise ValueError("copy_2d_contiguous requires a 2D pyopencl.array.Array")
@@ -462,12 +466,12 @@ def copy_2d_contiguous(
 
 def invert_permutation(
     queue: cl.CommandQueue,
-    mapped_ids_dev: cla.Array,
+    mapped_ids_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Invert a 1D device permutation ``inv_ids[mapped_ids[i]] = i`` on device."""
     src_arr = ensure_contiguous_device(queue, mapped_ids_dev, wait_for=wait_for)
     if src_arr.ndim != 1:
@@ -494,11 +498,11 @@ def _run_block_count(
     sched_fn: Any,
     queue: cl.CommandQueue,
     ragged_arg: str,
-    flat: cla.Array,
+    flat: pyopencl.array.Array,
     *,
     transform: str,
     wait_for: Sequence[cl.Event] | None,
-    extra_arrays: tuple[cla.Array, ...] = (),
+    extra_arrays: tuple[pyopencl.array.Array, ...] = (),
     **kwargs: Any,
 ) -> int:
     """Run a ragged per-block ``int64`` reduction and sum block counts on host."""
@@ -523,7 +527,7 @@ def _run_block_count(
 
 def count_out_of_range(
     queue: cl.CommandQueue,
-    values_dev: cla.Array,
+    values_dev: pyopencl.array.Array,
     lo: int,
     hi: int,
     *,
@@ -548,8 +552,8 @@ def count_out_of_range(
 
 def count_indexed_mismatch(
     queue: cl.CommandQueue,
-    values_dev: cla.Array,
-    indices_dev: cla.Array | np.ndarray,
+    values_dev: pyopencl.array.Array,
+    indices_dev: pyopencl.array.Array | np.ndarray,
     expected: int,
     *,
     transform: str = "auto",
@@ -575,7 +579,7 @@ def count_indexed_mismatch(
 
 def contains_nonfinite(
     queue: cl.CommandQueue,
-    values_dev: cla.Array,
+    values_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
@@ -600,14 +604,14 @@ def contains_nonfinite(
 
 def modulo_int(
     queue: cl.CommandQueue,
-    ids_dev: cla.Array,
+    ids_dev: pyopencl.array.Array,
     divisor: int,
     *,
     out_dtype: np.dtype | type = np.int32,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Compute elementwise remainder ``ids_dev % divisor`` on device."""
     divisor_int = int(divisor)
     if divisor_int <= 0:
@@ -659,13 +663,13 @@ def modulo_int(
 
 def expand_csr_row_ids(
     queue: cl.CommandQueue,
-    starts_dev: cla.Array | np.ndarray,
+    starts_dev: pyopencl.array.Array | np.ndarray,
     n_entries: int,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Expand CSR *starts_dev* of length ``n_rows + 1`` into per-entry row IDs."""
     starts_arr = ensure_contiguous_device(
         queue, starts_dev, wait_for=wait_for
@@ -693,15 +697,15 @@ def expand_csr_row_ids(
 
 def permute_leaf_dofs(
     queue: cl.CommandQueue,
-    src_dev: cla.Array | np.ndarray,
-    local_perm_dev: cla.Array | np.ndarray,
+    src_dev: pyopencl.array.Array | np.ndarray,
+    local_perm_dev: pyopencl.array.Array | np.ndarray,
     *,
-    leaf_map_dev: cla.Array | np.ndarray | None = None,
-    out_dev: cla.Array | None = None,
+    leaf_map_dev: pyopencl.array.Array | np.ndarray | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Permute ``(n_leaves, n_q)`` leaf DOFs via ``local_perm`` and ``leaf_map``."""
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
     if src_arr.ndim != 2:
@@ -759,10 +763,10 @@ def permute_leaf_dofs(
 
 def attach_transposed_2d_cache(
     queue: cl.CommandQueue,
-    mat_dev: cla.Array,
+    mat_dev: pyopencl.array.Array,
     *,
     host_mat: np.ndarray | None = None,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Attach a precomputed C-contiguous transpose onto an immutable 2D matrix.
 
     Allows :func:`tensor_contract_nd` to skip per-call ``copy_2d_contiguous``
@@ -785,14 +789,14 @@ def attach_transposed_2d_cache(
 
 def per_box_pack_fp16(
     queue: cl.CommandQueue,
-    x_dev: cla.Array | np.ndarray,
+    x_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_bits_dev: cla.Array | None = None,
-    scales_dev: cla.Array | None = None,
+    out_bits_dev: pyopencl.array.Array | None = None,
+    scales_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
     """Pack a device ``(n_boxes, *box_shape)`` array into per-box IEEE-754 binary16.
 
     Each box ``b`` is rescaled by ``scales[b] = max_j |x[b, j]|`` into ``[-1, 1]``
@@ -845,7 +849,9 @@ def per_box_pack_fp16(
     x_2d, bits_2d = x_arr.reshape(n_boxes, n_elem), bits_arr.reshape(n_boxes, n_elem)
 
     def _launch_absmax(
-        x_slice: cla.Array, sc_slice: cla.Array, wait_evts: list[cl.Event]
+        x_slice: pyopencl.array.Array,
+        sc_slice: pyopencl.array.Array,
+        wait_evts: list[cl.Event],
     ) -> cl.Event:
         try:
             return per_box_absmax_schedule(
@@ -872,7 +878,7 @@ def per_box_pack_fp16(
         max_evts: list[cl.Event] = []
         used_sub = False
         if max_chunk is not None and max_chunk < n_boxes:
-            sub_pairs: list[tuple[cla.Array, cla.Array]] = []
+            sub_pairs: list[tuple[pyopencl.array.Array, pyopencl.array.Array]] = []
             for b0 in range(0, n_boxes, max_chunk):
                 b1 = min(b0 + max_chunk, n_boxes)
                 cb = b1 - b0
@@ -942,15 +948,15 @@ def per_box_pack_fp16(
 
 def per_box_unpack_fp16(
     queue: cl.CommandQueue,
-    in_bits_dev: cla.Array | np.ndarray,
-    scales_dev: cla.Array | np.ndarray,
+    in_bits_dev: pyopencl.array.Array | np.ndarray,
+    scales_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Unpack per-box rescaled binary16 ``uint16`` storage to ``float32``."""
     bits_arr = ensure_contiguous_device(queue, in_bits_dev, wait_for=wait_for)
     if bits_arr.ndim < 2 or np.dtype(bits_arr.dtype) != np.dtype(np.uint16):
@@ -1006,16 +1012,16 @@ def per_box_unpack_fp16(
 
 def gather_unpack_fp16_boxes(
     queue: cl.CommandQueue,
-    in_bits_dev: cla.Array,
-    scales_dev: cla.Array,
-    indices_dev: cla.Array | np.ndarray,
+    in_bits_dev: pyopencl.array.Array,
+    scales_dev: pyopencl.array.Array,
+    indices_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Fused indexed box gather + IEEE-754 binary16 unpack into ``float32``.
 
     Gathers boxes selected by *indices_dev* directly from ``in_bits_dev`` of

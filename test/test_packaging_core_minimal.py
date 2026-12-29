@@ -163,7 +163,7 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential.fmm.unified_bbq",
     "volumential.fmm.vertex_rcip_hardening",
     # Wave 4: driver, exp_m2l, taylor_m2l (engine + _rsr_gpu + plans),
-    # pde_conforming (basis, _projected_cache, engine minus _base_setup),
+    # pde_conforming (basis, _projected_cache, engine including _base_setup),
     # singular_lifting, mesh.interpolation, and tables.{cache,windowed_rke}.
     "volumential.fmm._base",
     "volumential.fmm.driver",
@@ -187,6 +187,7 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential.fmm.pde_conforming.engine._base",
     "volumential.fmm.pde_conforming.engine._base_eval",
     "volumential.fmm.pde_conforming.engine._base_native_c",
+    "volumential.fmm.pde_conforming.engine._base_setup",
     "volumential.fmm.pde_conforming.engine._boxcode",
     "volumential.fmm.pde_conforming.engine._fmmlib",
     "volumential.fmm.pde_conforming.engine._helpers",
@@ -503,6 +504,20 @@ checks = (
             "volumential.fmm.pde_conforming.engine._helpers"
         )._resolve_list1_traversal_arrays(None, None, None, "boxtree"),
         "volumential[gpu]",
+    ),
+    (
+        "fmm.pde_conforming.engine._base_setup._require_sumpy_e2p",
+        lambda: importlib.import_module(
+            "volumential.fmm.pde_conforming.engine._base_setup"
+        )._require_sumpy_e2p(),
+        "volumential[bie]",
+    ),
+    (
+        "fmm.pde_conforming.engine._base_setup._require_sumpy_local",
+        lambda: importlib.import_module(
+            "volumential.fmm.pde_conforming.engine._base_setup"
+        )._require_sumpy_local(),
+        "volumential[bie]",
     ),
     (
         "mesh.interpolation.ElementsToSourcesLookup",

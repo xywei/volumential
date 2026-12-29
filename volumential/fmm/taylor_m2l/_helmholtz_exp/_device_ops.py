@@ -16,6 +16,7 @@ from volumential.fmm.taylor_m2l._helmholtz_exp._quadrature import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
+    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
@@ -32,30 +33,30 @@ class HelmholtzPropDeviceOps:
 
     rule: HelmholtzPropQuadratureRule
     work_dtype: np.dtype[Any]
-    xi_pows_dev: cla.Array
-    kz_rho_dev: cla.Array
-    jm_ring_dev: cla.Array
-    jm_is_odd_dev: cla.Array
-    ring_of_mode_dev: tuple[cla.Array, ...]
-    ring_mode_rev_idx_dev: tuple[cla.Array, ...]
-    ring_valid_dev: tuple[cla.Array, ...]
-    e2t_reinsch_coeff_dev: tuple[cla.Array, ...]
-    e2t_reinsch_sgn_dev: tuple[cla.Array, ...]
-    e2t_half_c_dev: tuple[cla.Array, ...]
-    e2t_sin_c_dev: tuple[cla.Array, ...]
-    e2t_w_scale_dev: tuple[cla.Array, ...]
-    cos_phi_dev: tuple[cla.Array, ...]
-    sin_phi_dev: tuple[cla.Array, ...]
-    c2_mode_dev: tuple[cla.Array, ...]
-    s2_mode_dev: tuple[cla.Array, ...]
-    sgn2_mode_dev: tuple[cla.Array, ...]
-    coef2_mode_dev: tuple[cla.Array, ...]
-    dec_re_pow_dev: tuple[cla.Array, ...]
-    dec_im_pow_dev: tuple[cla.Array, ...]
-    u_re_pow_dev: tuple[cla.Array, ...]
-    u_im_pow_dev: tuple[cla.Array, ...]
-    v_re_pow_dev: tuple[cla.Array, ...]
-    v_im_pow_dev: tuple[cla.Array, ...]
+    xi_pows_dev: pyopencl.array.Array
+    kz_rho_dev: pyopencl.array.Array
+    jm_ring_dev: pyopencl.array.Array
+    jm_is_odd_dev: pyopencl.array.Array
+    ring_of_mode_dev: tuple[pyopencl.array.Array, ...]
+    ring_mode_rev_idx_dev: tuple[pyopencl.array.Array, ...]
+    ring_valid_dev: tuple[pyopencl.array.Array, ...]
+    e2t_reinsch_coeff_dev: tuple[pyopencl.array.Array, ...]
+    e2t_reinsch_sgn_dev: tuple[pyopencl.array.Array, ...]
+    e2t_half_c_dev: tuple[pyopencl.array.Array, ...]
+    e2t_sin_c_dev: tuple[pyopencl.array.Array, ...]
+    e2t_w_scale_dev: tuple[pyopencl.array.Array, ...]
+    cos_phi_dev: tuple[pyopencl.array.Array, ...]
+    sin_phi_dev: tuple[pyopencl.array.Array, ...]
+    c2_mode_dev: tuple[pyopencl.array.Array, ...]
+    s2_mode_dev: tuple[pyopencl.array.Array, ...]
+    sgn2_mode_dev: tuple[pyopencl.array.Array, ...]
+    coef2_mode_dev: tuple[pyopencl.array.Array, ...]
+    dec_re_pow_dev: tuple[pyopencl.array.Array, ...]
+    dec_im_pow_dev: tuple[pyopencl.array.Array, ...]
+    u_re_pow_dev: tuple[pyopencl.array.Array, ...]
+    u_im_pow_dev: tuple[pyopencl.array.Array, ...]
+    v_re_pow_dev: tuple[pyopencl.array.Array, ...]
+    v_im_pow_dev: tuple[pyopencl.array.Array, ...]
 
 
 def upload_helmholtz_prop_ops(
@@ -85,26 +86,26 @@ def upload_helmholtz_prop_ops(
     jm_ring_np = np.repeat(np.arange(n_lam, dtype=np.int32), n_m)
     jm_is_odd_np = np.tile((m_arr & 1).astype(np.int32), n_lam)
 
-    ring_of_devs: list[cla.Array] = []
-    ring_rev_devs: list[cla.Array] = []
-    ring_val_devs: list[cla.Array] = []
-    rc_devs: list[cla.Array] = []
-    rs_devs: list[cla.Array] = []
-    hc_devs: list[cla.Array] = []
-    sc_devs: list[cla.Array] = []
-    ws_devs: list[cla.Array] = []
-    c1_devs: list[cla.Array] = []
-    s1_devs: list[cla.Array] = []
-    c2_devs: list[cla.Array] = []
-    s2_devs: list[cla.Array] = []
-    sgn2_devs: list[cla.Array] = []
-    coef2_devs: list[cla.Array] = []
-    dec_re_devs: list[cla.Array] = []
-    dec_im_devs: list[cla.Array] = []
-    u_re_devs: list[cla.Array] = []
-    u_im_devs: list[cla.Array] = []
-    v_re_devs: list[cla.Array] = []
-    v_im_devs: list[cla.Array] = []
+    ring_of_devs: list[pyopencl.array.Array] = []
+    ring_rev_devs: list[pyopencl.array.Array] = []
+    ring_val_devs: list[pyopencl.array.Array] = []
+    rc_devs: list[pyopencl.array.Array] = []
+    rs_devs: list[pyopencl.array.Array] = []
+    hc_devs: list[pyopencl.array.Array] = []
+    sc_devs: list[pyopencl.array.Array] = []
+    ws_devs: list[pyopencl.array.Array] = []
+    c1_devs: list[pyopencl.array.Array] = []
+    s1_devs: list[pyopencl.array.Array] = []
+    c2_devs: list[pyopencl.array.Array] = []
+    s2_devs: list[pyopencl.array.Array] = []
+    sgn2_devs: list[pyopencl.array.Array] = []
+    coef2_devs: list[pyopencl.array.Array] = []
+    dec_re_devs: list[pyopencl.array.Array] = []
+    dec_im_devs: list[pyopencl.array.Array] = []
+    u_re_devs: list[pyopencl.array.Array] = []
+    u_im_devs: list[pyopencl.array.Array] = []
+    v_re_devs: list[pyopencl.array.Array] = []
+    v_im_devs: list[pyopencl.array.Array] = []
 
     p_idx = np.arange(4, dtype=np.float64)[:, None]
     dd_vals = np.array([[2.0], [3.0]], dtype=np.float64)

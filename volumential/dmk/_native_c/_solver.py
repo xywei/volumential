@@ -52,21 +52,21 @@ from volumential.dmk._native_c._state import (
 
 
 if TYPE_CHECKING:
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def eval_dmk_solver_native_c(
     solver: Any,
-    charges: cla.Array | np.ndarray,
+    charges: pyopencl.array.Array | np.ndarray,
     *,
-    q_weights: cla.Array | np.ndarray | None = None,
+    q_weights: pyopencl.array.Array | np.ndarray | None = None,
     in_tree_order: bool = False,
     include_local: bool = True,
     return_device: bool = False,
     return_work_dtype: bool | None = None,
     trace_precision: bool | None = None,
     _stage_snapshots: dict[str, np.ndarray] | None = None,
-) -> cla.Array | np.ndarray:
+) -> pyopencl.array.Array | np.ndarray:
     """Execute all 7 stages of :class:`DMKBoxTreeSolver` in Loopty Native-C."""
     st = _get_dmk_native_c_state(solver)
     eff_return_work = (

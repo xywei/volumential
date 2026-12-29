@@ -56,7 +56,7 @@ from volumential._runtime.tensor_ops import scatter_boxes
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
     from volumential.fmm.pde_conforming.basis import (
         _OctantButterflyMeta,
@@ -1918,10 +1918,10 @@ def pde_orbit_list1_svd_reconstruct_schedule(
 class PDEList1GPUBucket:
     """One dense degree bucket of target boxes for cooperative ``__local`` GPU List 1."""
 
-    tbox_idx_dev: cla.Array
-    pair_sbox_dev: cla.Array
-    pair_case_idx_dev: cla.Array
-    pair_scale_dev: cla.Array
+    tbox_idx_dev: pyopencl.array.Array
+    pair_sbox_dev: pyopencl.array.Array
+    pair_case_idx_dev: pyopencl.array.Array
+    pair_scale_dev: pyopencl.array.Array
 
 
 @dataclass(frozen=True)
@@ -1936,10 +1936,10 @@ class PDEList1GPUPlan:
 class PDEList1CPUTileBucket:
     """One shared-stencil tile bucket for ``pde_compressed_list1_{cpu,gpu}_tiled``."""
 
-    tbox_idx_dev: cla.Array
-    pair_sbox_dev: cla.Array
-    pair_case_idx_dev: cla.Array
-    pair_scale_dev: cla.Array
+    tbox_idx_dev: pyopencl.array.Array
+    pair_sbox_dev: pyopencl.array.Array
+    pair_case_idx_dev: pyopencl.array.Array
+    pair_scale_dev: pyopencl.array.Array
 
 
 @dataclass(frozen=True)
@@ -1949,11 +1949,11 @@ class PDEList1CPUPlan:
     tile_b: int
     buckets: tuple[PDEList1CPUTileBucket, ...]
     has_empty_boxes: bool
-    rem_tbox_idx_dev: cla.Array | None
-    rem_csr_starts_dev: cla.Array | None
-    rem_pair_sbox_dev: cla.Array | None
-    rem_pair_case_idx_dev: cla.Array | None
-    rem_pair_scale_dev: cla.Array | None
+    rem_tbox_idx_dev: pyopencl.array.Array | None
+    rem_csr_starts_dev: pyopencl.array.Array | None
+    rem_pair_sbox_dev: pyopencl.array.Array | None
+    rem_pair_case_idx_dev: pyopencl.array.Array | None
+    rem_pair_scale_dev: pyopencl.array.Array | None
 
 
 @dataclass(frozen=True)
@@ -1962,12 +1962,12 @@ class PDEList1StreamStep:
 
     case_id: int
     n_pairs: int
-    tbox_idx_dev: cla.Array
-    sbox_idx_dev: cla.Array
-    scale_dev: cla.Array
-    tiled_tbox_idx_dev: cla.Array | None
-    tiled_sbox_idx_dev: cla.Array | None
-    tiled_scale_dev: cla.Array | None
+    tbox_idx_dev: pyopencl.array.Array
+    sbox_idx_dev: pyopencl.array.Array
+    scale_dev: pyopencl.array.Array
+    tiled_tbox_idx_dev: pyopencl.array.Array | None
+    tiled_sbox_idx_dev: pyopencl.array.Array | None
+    tiled_scale_dev: pyopencl.array.Array | None
 
 
 @dataclass(frozen=True)
@@ -1978,9 +1978,9 @@ class PDEList1StreamPlan:
     tile_b: int
     pad_rows: int
     steps: tuple[PDEList1StreamStep, ...]
-    _tbox_buf: cla.Array | None = None
-    _sbox_buf: cla.Array | None = None
-    _scale_buf: cla.Array | None = None
+    _tbox_buf: pyopencl.array.Array | None = None
+    _sbox_buf: pyopencl.array.Array | None = None
+    _scale_buf: pyopencl.array.Array | None = None
 
 
 @dataclass(frozen=True)
@@ -1989,7 +1989,7 @@ class PDEList1SVDFactors:
 
     ranks: dict[int, int]
     factors_host: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
-    factors_dev: dict[int, tuple[cla.Array, cla.Array]] | None = None
+    factors_dev: dict[int, tuple[pyopencl.array.Array, pyopencl.array.Array]] | None = None
     dense_case_ids: frozenset[int] = frozenset()
     n_src: int = 0
     n_tgt: int = 0
@@ -2004,11 +2004,11 @@ class PDEList1OrbitCSRGroup:
     tgt_transform_id: int
     perm_idx: int
     n_pairs: int
-    csr_starts_dev: cla.Array
-    pair_sbox_dev: cla.Array
-    pair_oid_dev: cla.Array
-    pair_bcode_dev: cla.Array
-    pair_scale_dev: cla.Array
+    csr_starts_dev: pyopencl.array.Array
+    pair_sbox_dev: pyopencl.array.Array
+    pair_oid_dev: pyopencl.array.Array
+    pair_bcode_dev: pyopencl.array.Array
+    pair_scale_dev: pyopencl.array.Array
     pair_sbox_rows: Any
     pair_oid_rows: Any
     pair_bcode_rows: Any
@@ -2025,12 +2025,12 @@ class PDEList1OrbitStep:
     perm_idx: int
     tgt_transform_id: int
     n_pairs: int
-    tbox_idx_dev: cla.Array
-    sbox_idx_dev: cla.Array
-    scale_dev: cla.Array
-    tiled_tbox_idx_dev: cla.Array | None
-    tiled_sbox_idx_dev: cla.Array | None
-    tiled_scale_dev: cla.Array | None
+    tbox_idx_dev: pyopencl.array.Array
+    sbox_idx_dev: pyopencl.array.Array
+    scale_dev: pyopencl.array.Array
+    tiled_tbox_idx_dev: pyopencl.array.Array | None
+    tiled_sbox_idx_dev: pyopencl.array.Array | None
+    tiled_scale_dev: pyopencl.array.Array | None
 
 
 @dataclass(frozen=True)
@@ -2042,10 +2042,10 @@ class PDEList1OrbitPlan:
     pad_rows: int
     steps_by_tgt_tf: tuple[tuple[int, tuple[PDEList1OrbitStep, ...]], ...]
     csr_groups: tuple[PDEList1OrbitCSRGroup, ...] = ()
-    box_range_dev: cla.Array | None = None
+    box_range_dev: pyopencl.array.Array | None = None
     _stream_plan: PDEList1StreamPlan | None = None
     _reshaped_cache: dict[
-        tuple[int, int], tuple[cla.Array, cla.Array, cla.Array]
+        tuple[int, int], tuple[pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array]
     ] = field(default_factory=dict, repr=False, compare=False)
 
 
@@ -2079,7 +2079,7 @@ def _is_wg_error(exc: cl.LogicError) -> bool:
 
 def _noop_marker(
     queue: cl.CommandQueue,
-    target_dev: cla.Array,
+    target_dev: pyopencl.array.Array,
     wait_for: Sequence[cl.Event] | None,
     *arrays: Any,
 ) -> cl.Event:
@@ -2548,10 +2548,10 @@ def build_pde_list1_cpu_plan(
 
 def _build_gpu_plan_from_dev(
     queue: cl.CommandQueue,
-    csr_starts_dev: cla.Array,
-    sbox_vals: cla.Array,
-    cid_vals: cla.Array,
-    scale_vals: cla.Array,
+    csr_starts_dev: pyopencl.array.Array,
+    sbox_vals: pyopencl.array.Array,
+    cid_vals: pyopencl.array.Array,
+    scale_vals: pyopencl.array.Array,
     n_pairs: int,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> PDEList1GPUPlan:
@@ -2576,11 +2576,11 @@ def _build_gpu_plan_from_dev(
 
 def run_extract_modes(
     queue: cl.CommandQueue,
-    x_dev: cla.Array,
-    mode_idx_dev: cla.Array,
-    out_dev: cla.Array,
+    x_dev: pyopencl.array.Array,
+    mode_idx_dev: pyopencl.array.Array,
+    out_dev: pyopencl.array.Array,
     *,
-    box_scale_dev: cla.Array | None = None,
+    box_scale_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
@@ -2600,11 +2600,11 @@ def run_extract_modes(
 
 def run_verify_canonical_weights(
     queue: cl.CommandQueue,
-    src_w_dev: cla.Array,
-    src_f_dev: cla.Array,
-    box_gidx_dev: cla.Array,
-    inv_w_unit_dev: cla.Array,
-    inv_box_vol_dev: cla.Array,
+    src_w_dev: pyopencl.array.Array,
+    src_f_dev: pyopencl.array.Array,
+    box_gidx_dev: pyopencl.array.Array,
+    inv_w_unit_dev: pyopencl.array.Array,
+    inv_box_vol_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     allocator: Any = None,
@@ -2661,10 +2661,10 @@ def run_verify_canonical_weights(
 
 def run_box_disp_mass(
     queue: cl.CommandQueue,
-    src_act_dev: cla.Array,
-    disp_w_src_dev: cla.Array,
-    box_scale_dev: cla.Array,
-    out_dev: cla.Array,
+    src_act_dev: pyopencl.array.Array,
+    disp_w_src_dev: pyopencl.array.Array,
+    box_scale_dev: pyopencl.array.Array,
+    out_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
@@ -2683,14 +2683,14 @@ def run_box_disp_mass(
 
 def run_parity_matvec(
     queue: cl.CommandQueue,
-    x_dev: cla.Array,
+    x_dev: pyopencl.array.Array,
     pmat: _ParitySparseMatrixDev,
-    out_dev: cla.Array,
+    out_dev: pyopencl.array.Array,
     *,
-    src_idx_dev: cla.Array,
-    dst_idx_dev: cla.Array,
-    box_scale_dev: cla.Array | None = None,
-    out_scale_dev: cla.Array | None = None,
+    src_idx_dev: pyopencl.array.Array,
+    dst_idx_dev: pyopencl.array.Array,
+    box_scale_dev: pyopencl.array.Array | None = None,
+    out_scale_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
@@ -2807,10 +2807,10 @@ def run_parity_matvec(
 
 def run_octant_butterfly_scatter(
     queue: cl.CommandQueue,
-    y_oct_dev: cla.Array,
+    y_oct_dev: pyopencl.array.Array,
     oct_meta: _OctantButterflyMeta,
-    tgt_gidx_dev: cla.Array,
-    pot_dev: cla.Array,
+    tgt_gidx_dev: pyopencl.array.Array,
+    pot_dev: pyopencl.array.Array,
     *,
     accumulate: bool,
     transform: str = "auto",
@@ -2837,7 +2837,7 @@ def run_octant_butterfly_scatter(
 
 def _zero_device_buffer(
     queue: cl.CommandQueue,
-    arr: cla.Array,
+    arr: pyopencl.array.Array,
     wait_for: Sequence[cl.Event] | None,
     *,
     transform: str = "auto",
@@ -2861,11 +2861,11 @@ def _zero_device_buffer(
 
 def _maybe_add_disp_mass(
     queue: cl.CommandQueue,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     n_tboxes_val: int,
-    box_disp_mass_dev: cla.Array | None,
-    csr_starts_dev: cla.Array | None,
-    pair_sbox_dev: cla.Array | None,
+    box_disp_mass_dev: pyopencl.array.Array | None,
+    csr_starts_dev: pyopencl.array.Array | None,
+    pair_sbox_dev: pyopencl.array.Array | None,
     n_pairs: int,
     transform: str,
     evt: cl.Event,
@@ -2903,12 +2903,12 @@ class _StreamOuterRunner:
         wait_for: Sequence[cl.Event] | None = None,
         checking_once: Sequence[str] = (),
         auto_events: bool = True,
-        src_l2: cla.Array,
-        T_case: cla.Array,
-        tbox_idx: cla.Array,
-        sbox_idx: cla.Array,
-        scale: cla.Array,
-        u_H: cla.Array,
+        src_l2: pyopencl.array.Array,
+        T_case: pyopencl.array.Array,
+        tbox_idx: pyopencl.array.Array,
+        sbox_idx: pyopencl.array.Array,
+        scale: pyopencl.array.Array,
+        u_H: pyopencl.array.Array,
     ) -> cl.Event:
         has_tail = self.tail_sched is not None and self.h_rem > 0
         n_src_v, n_tgt_v = int(src_l2.shape[1]), int(u_H.shape[1])
@@ -2955,14 +2955,14 @@ class _SVDTwoStageRunner:
         wait_for: Sequence[cl.Event] | None = None,
         checking_once: Sequence[str] = (),
         auto_events: bool = True,
-        src_l2: cla.Array,
-        U_case: cla.Array,
-        V_case: cla.Array,
-        sbox_idx: cla.Array,
-        scale: cla.Array,
-        tbox_idx: cla.Array,
-        u_H: cla.Array,
-        tmp_buf: cla.Array,
+        src_l2: pyopencl.array.Array,
+        U_case: pyopencl.array.Array,
+        V_case: pyopencl.array.Array,
+        sbox_idx: pyopencl.array.Array,
+        scale: pyopencl.array.Array,
+        tbox_idx: pyopencl.array.Array,
+        u_H: pyopencl.array.Array,
+        tmp_buf: pyopencl.array.Array,
     ) -> cl.Event:
         n_g_step, rank_step, n_tgt_step = int(sbox_idx.shape[0]), int(U_case.shape[1]), int(u_H.shape[1])
         n_src_step = int(src_l2.shape[1])
@@ -3052,11 +3052,11 @@ def _tiled_step_kwargs(
 
 def run_svd_list1_steps(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
     svd_factors: PDEList1SVDFactors,
     stream_plan: PDEList1StreamPlan,
     steps: Sequence[PDEList1StreamStep],
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     slots: int = 2,
@@ -3183,16 +3183,16 @@ def run_svd_list1_steps(
 
 def _run_case_grouped_list1(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
     stream_plan: PDEList1StreamPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     dispatch_dense: Callable[[Any, Sequence[PDEList1StreamStep], list[dict[str, Any]], dict[str, Any], cl.Event, int | None], cl.Event],
     *,
     resident_tail_offset: bool,
     svd_factors: PDEList1SVDFactors | None = None,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     slots: int = 2,
@@ -3370,15 +3370,15 @@ def _run_case_grouped_list1(
 
 def run_streamed_list1(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
     T_cases_T_host: np.ndarray | Mapping[int, np.ndarray] | None,
     stream_plan: PDEList1StreamPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     svd_factors: PDEList1SVDFactors | None = None,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     slots: int = 2,
@@ -3410,7 +3410,7 @@ def run_streamed_list1(
     )
 
 
-def _make_resident_dispatcher(queue: cl.CommandQueue, T_cases_T_dev: cla.Array | Mapping[int, cla.Array] | None):
+def _make_resident_dispatcher(queue: cl.CommandQueue, T_cases_T_dev: pyopencl.array.Array | Mapping[int, pyopencl.array.Array] | None):
     def _dispatch(sched: Any, steps: Sequence[PDEList1StreamStep], step_kw: list[dict[str, Any]], fixed_kw: dict[str, Any], evt: cl.Event, _h: int | None) -> cl.Event:
         assert T_cases_T_dev is not None
         cur_wait: Sequence[cl.Event] = [evt]
@@ -3426,14 +3426,14 @@ def _make_resident_dispatcher(queue: cl.CommandQueue, T_cases_T_dev: cla.Array |
 
 def run_resident_case_list1_gpu(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
-    T_cases_T_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
+    T_cases_T_dev: pyopencl.array.Array,
     stream_plan: PDEList1StreamPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     force_gemm: bool = False,
     wait_for: Sequence[cl.Event] | None = None,
@@ -3449,15 +3449,15 @@ def run_resident_case_list1_gpu(
 
 def run_resident_hybrid_list1(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
-    T_cases_T_dev: cla.Array | Mapping[int, cla.Array] | None,
+    src_l2_dev: pyopencl.array.Array,
+    T_cases_T_dev: pyopencl.array.Array | Mapping[int, pyopencl.array.Array] | None,
     stream_plan: PDEList1StreamPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     svd_factors: PDEList1SVDFactors | None = None,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     force_gemm: bool = False,
@@ -3477,16 +3477,16 @@ def run_resident_hybrid_list1(
 
 def run_fp16_case_list1(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
-    fp16_bits_cases: Mapping[int, cla.Array | np.ndarray],
-    fp16_scales_cases: Mapping[int, cla.Array | np.ndarray],
+    src_l2_dev: pyopencl.array.Array,
+    fp16_bits_cases: Mapping[int, pyopencl.array.Array | np.ndarray],
+    fp16_scales_cases: Mapping[int, pyopencl.array.Array | np.ndarray],
     stream_plan: PDEList1StreamPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     svd_factors: PDEList1SVDFactors | None = None,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     allocator: Any = None,
@@ -3539,9 +3539,9 @@ def pad_2d_host_for_gemm(
 
 def run_dense_gemm_gpu(
     queue: cl.CommandQueue,
-    a_pad_dev: cla.Array,
-    b_pad_dev: cla.Array,
-    c_pad_dev: cla.Array,
+    a_pad_dev: pyopencl.array.Array,
+    b_pad_dev: pyopencl.array.Array,
+    c_pad_dev: pyopencl.array.Array,
     gemm_params: tuple[int, int, int, int, int],
     *,
     wait_for: Sequence[cl.Event] | None = None,
@@ -3565,9 +3565,9 @@ def run_dense_gemm_gpu(
 def _run_cpu_plan_remainder(
     queue: cl.CommandQueue,
     cpu_plan: PDEList1CPUPlan,
-    src_l2_dev: cla.Array,
-    T_cases_T_dev: cla.Array,
-    u_H_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
+    T_cases_T_dev: pyopencl.array.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     kind: str,
     wg: int,
@@ -3602,16 +3602,16 @@ def _run_cpu_plan_remainder(
 
 def run_compressed_list1_csr(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
-    T_cases_T_dev: cla.Array,
-    csr_starts_dev: cla.Array,
-    pair_sbox_dev: cla.Array,
-    pair_case_idx_dev: cla.Array,
-    pair_scale_dev: cla.Array,
-    u_H_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
+    T_cases_T_dev: pyopencl.array.Array,
+    csr_starts_dev: pyopencl.array.Array,
+    pair_sbox_dev: pyopencl.array.Array,
+    pair_case_idx_dev: pyopencl.array.Array,
+    pair_scale_dev: pyopencl.array.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     n_pairs: int,
-    box_disp_mass_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
     gpu_plan: PDEList1GPUPlan | None = None,
     cpu_plan: PDEList1CPUPlan | None = None,
     transform: str = "auto",
@@ -3940,14 +3940,14 @@ def build_pde_list1_orbit_plan(
 
 def run_orbit_resident_list1(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
     orbit_tables: Any,
     orbit_plan: PDEList1OrbitPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     allocator: Any = None,
@@ -4075,8 +4075,8 @@ def run_orbit_resident_list1(
             evt_c = _zero_device_buffer(queue, u_out, cur_wait, transform=transform)
             cur_wait = [evt_c]
 
-        u_pi_csr: cla.Array | None = None
-        box_range_csr: cla.Array | None = orbit_plan.box_range_dev
+        u_pi_csr: pyopencl.array.Array | None = None
+        box_range_csr: pyopencl.array.Array | None = orbit_plan.box_range_dev
         if has_non_id:
             u_pi_csr = cla.empty(queue, (n_tb, n_tgt_val), dtype=val_dt, allocator=allocator)
             if box_range_csr is None:
@@ -4189,12 +4189,12 @@ def run_orbit_resident_list1(
     fp16_scales_dev = orbit_tables.T_orbits_fp16_scales_dev
 
     # Optional temporary buffers allocated lazily once
-    fp16_unpack_buf: cla.Array | None = None
+    fp16_unpack_buf: pyopencl.array.Array | None = None
     fp16_unpack_sched: Any = None
     last_unpacked_oid: int | None = None
 
     svd_proj_sched = svd_recon_sched = None
-    svd_tmp_buf: cla.Array | None = None
+    svd_tmp_buf: pyopencl.array.Array | None = None
     svd_tb = 1
     if svd_ranks and svd_orbs_dev:
         max_rank = max(svd_ranks.values())
@@ -4221,8 +4221,8 @@ def run_orbit_resident_list1(
             svd_tmp_buf = cla.empty(queue, (max_rows * max_rank,), dtype=val_dt, allocator=allocator)
 
     has_non_id_tf = any(tf_id != 0 for tf_id, _ in orbit_plan.steps_by_tgt_tf)
-    u_pi_dev: cla.Array | None = None
-    box_range_dev: cla.Array | None = orbit_plan.box_range_dev
+    u_pi_dev: pyopencl.array.Array | None = None
+    box_range_dev: pyopencl.array.Array | None = orbit_plan.box_range_dev
     if has_non_id_tf:
         u_pi_dev = cla.empty(queue, u_H_dev.shape, dtype=val_dt, allocator=allocator)
         if box_range_dev is None:
@@ -4234,7 +4234,7 @@ def run_orbit_resident_list1(
 
     def _get_tiled_step_views(
         step_idx: int, step: PDEList1OrbitStep, tb_val: int
-    ) -> tuple[cla.Array, cla.Array, cla.Array]:
+    ) -> tuple[pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array]:
         key_v = (step_idx, tb_val)
         cached = reshaped_cache.get(key_v)
         if cached is not None:
@@ -4258,7 +4258,7 @@ def run_orbit_resident_list1(
         reshaped_cache[key_v] = views
         return views
 
-    def _get_dense_orbit_dev(oid: int, cur_evt: cl.Event) -> tuple[cla.Array, cl.Event]:
+    def _get_dense_orbit_dev(oid: int, cur_evt: cl.Event) -> tuple[pyopencl.array.Array, cl.Event]:
         nonlocal fp16_unpack_buf, fp16_unpack_sched, last_unpacked_oid
         if t_orbs_dev is not None and oid in t_orbs_dev:
             return t_orbs_dev[oid], cur_evt
@@ -4464,11 +4464,11 @@ def run_orbit_resident_list1(
 
 def run_direct_add_l2p(
     queue: cl.CommandQueue,
-    local_exps_dev: cla.Array,
-    tgt_pos_dev: cla.Array,
-    loc_idx_dev: cla.Array,
-    h_scale_dev: cla.Array,
-    u_H_dev: cla.Array,
+    local_exps_dev: pyopencl.array.Array,
+    tgt_pos_dev: pyopencl.array.Array,
+    loc_idx_dev: pyopencl.array.Array,
+    h_scale_dev: pyopencl.array.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     n_copy: int,
     transform: str = "auto",
@@ -4491,10 +4491,10 @@ def run_direct_add_l2p(
 
 def run_gather_scale_slice(
     queue: cl.CommandQueue,
-    local_exps_dev: cla.Array,
-    loc_idx_dev: cla.Array,
-    slice_scale_dev: cla.Array,
-    slice_out_dev: cla.Array,
+    local_exps_dev: pyopencl.array.Array,
+    loc_idx_dev: pyopencl.array.Array,
+    slice_scale_dev: pyopencl.array.Array,
+    slice_out_dev: pyopencl.array.Array,
     *,
     slice_offset: int,
     n_slice: int,
@@ -5327,11 +5327,11 @@ def _choose_pde_batch_tile_k(n_rhs_val: int, kind: str, val_dt: np.dtype[Any]) -
 
 def run_extract_modes_batch(
     queue: cl.CommandQueue,
-    x_dev: cla.Array,
-    mode_idx_dev: cla.Array,
-    out_dev: cla.Array,
+    x_dev: pyopencl.array.Array,
+    mode_idx_dev: pyopencl.array.Array,
+    out_dev: pyopencl.array.Array,
     *,
-    box_scale_dev: cla.Array | None = None,
+    box_scale_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
 ) -> cl.Event:
@@ -5371,10 +5371,10 @@ def run_extract_modes_batch(
 
 def run_octant_butterfly_scatter_batch(
     queue: cl.CommandQueue,
-    y_oct_dev: cla.Array,
+    y_oct_dev: pyopencl.array.Array,
     oct_meta: _OctantButterflyMeta,
-    tgt_gidx_dev: cla.Array,
-    pot_dev: cla.Array,
+    tgt_gidx_dev: pyopencl.array.Array,
+    pot_dev: pyopencl.array.Array,
     *,
     accumulate: bool,
     transform: str = "auto",
@@ -5414,10 +5414,10 @@ def run_octant_butterfly_scatter_batch(
 
 def run_box_disp_mass_batch(
     queue: cl.CommandQueue,
-    src_act_dev: cla.Array,
-    disp_w_src_dev: cla.Array,
-    box_scale_dev: cla.Array,
-    out_dev: cla.Array,
+    src_act_dev: pyopencl.array.Array,
+    disp_w_src_dev: pyopencl.array.Array,
+    box_scale_dev: pyopencl.array.Array,
+    out_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
@@ -5444,11 +5444,11 @@ def run_box_disp_mass_batch(
 
 def _maybe_add_disp_mass_batch(
     queue: cl.CommandQueue,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     n_tboxes_val: int,
-    box_disp_mass_dev: cla.Array | None,
-    csr_starts_dev: cla.Array | None,
-    pair_sbox_dev: cla.Array | None,
+    box_disp_mass_dev: pyopencl.array.Array | None,
+    csr_starts_dev: pyopencl.array.Array | None,
+    pair_sbox_dev: pyopencl.array.Array | None,
     n_pairs: int,
     transform: str,
     evt: cl.Event,
@@ -5481,11 +5481,11 @@ def _maybe_add_disp_mass_batch(
 
 def run_direct_add_l2p_batch(
     queue: cl.CommandQueue,
-    local_exps_dev: cla.Array,
-    tgt_pos_dev: cla.Array,
-    loc_idx_dev: cla.Array,
-    h_scale_dev: cla.Array,
-    u_H_dev: cla.Array,
+    local_exps_dev: pyopencl.array.Array,
+    tgt_pos_dev: pyopencl.array.Array,
+    loc_idx_dev: pyopencl.array.Array,
+    h_scale_dev: pyopencl.array.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
     n_copy: int,
     transform: str = "auto",
@@ -5520,10 +5520,10 @@ def run_direct_add_l2p_batch(
 
 def run_gather_scale_slice_batch(
     queue: cl.CommandQueue,
-    local_exps_dev: cla.Array,
-    loc_idx_dev: cla.Array,
-    slice_scale_dev: cla.Array,
-    slice_out_dev: cla.Array,
+    local_exps_dev: pyopencl.array.Array,
+    loc_idx_dev: pyopencl.array.Array,
+    slice_scale_dev: pyopencl.array.Array,
+    slice_out_dev: pyopencl.array.Array,
     *,
     slice_offset: int,
     n_slice: int,
@@ -5595,14 +5595,14 @@ def _launch_pde_tiled_k(
 
 def run_orbit_resident_list1_batch(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
+    src_l2_dev: pyopencl.array.Array,
     orbit_tables: Any,
     orbit_plan: PDEList1OrbitPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     allocator: Any = None,
@@ -5673,8 +5673,8 @@ def run_orbit_resident_list1_batch(
             evt_c = _zero_device_buffer(queue, u_out, cur_wait, transform=transform)
             cur_wait = [evt_c]
 
-        u_pi_csr: cla.Array | None = None
-        box_range_batch: cla.Array | None = None
+        u_pi_csr: pyopencl.array.Array | None = None
+        box_range_batch: pyopencl.array.Array | None = None
         if has_non_id:
             u_pi_csr = cla.empty(
                 queue, (n_tb, n_rhs_val, n_tgt_val), dtype=val_dt, allocator=allocator
@@ -5768,11 +5768,11 @@ def run_orbit_resident_list1_batch(
     fp16_bits_dev = orbit_tables.T_orbits_fp16_bits_dev
     fp16_scales_dev = orbit_tables.T_orbits_fp16_scales_dev
 
-    fp16_unpack_buf: cla.Array | None = None
+    fp16_unpack_buf: pyopencl.array.Array | None = None
     fp16_unpack_sched: Any = None
     last_unpacked_oid: int | None = None
 
-    svd_tmp_buf: cla.Array | None = None
+    svd_tmp_buf: pyopencl.array.Array | None = None
     if svd_ranks and svd_orbs_dev:
         max_rank = max(svd_ranks.values())
         if max_rank > 0:
@@ -5787,8 +5787,8 @@ def run_orbit_resident_list1_batch(
             )
 
     has_non_id_tf = any(tf_id != 0 for tf_id, _ in orbit_plan.steps_by_tgt_tf)
-    u_pi_dev: cla.Array | None = None
-    box_range_batch_s: cla.Array | None = None
+    u_pi_dev: pyopencl.array.Array | None = None
+    box_range_batch_s: pyopencl.array.Array | None = None
     if has_non_id_tf:
         u_pi_dev = cla.empty(
             queue, (n_tb, n_rhs_val, n_tgt_val), dtype=val_dt, allocator=allocator
@@ -5821,7 +5821,7 @@ def run_orbit_resident_list1_batch(
     h_main_op = n_gh_op * op_bn
     h_rem_op = n_tgt_val - h_main_op
 
-    def _get_dense_orbit_dev(oid: int, cur_evt: cl.Event) -> tuple[cla.Array, cl.Event]:
+    def _get_dense_orbit_dev(oid: int, cur_evt: cl.Event) -> tuple[pyopencl.array.Array, cl.Event]:
         nonlocal fp16_unpack_buf, fp16_unpack_sched, last_unpacked_oid
         if t_orbs_dev is not None and oid in t_orbs_dev:
             return t_orbs_dev[oid], cur_evt
@@ -6043,15 +6043,15 @@ def run_orbit_resident_list1_batch(
 
 def run_case_list1_batch(
     queue: cl.CommandQueue,
-    src_l2_dev: cla.Array,
-    T_cases_T_dev: cla.Array | Mapping[int, cla.Array] | None,
+    src_l2_dev: pyopencl.array.Array,
+    T_cases_T_dev: pyopencl.array.Array | Mapping[int, pyopencl.array.Array] | None,
     T_cases_T_host: Mapping[int, np.ndarray] | None,
     stream_plan: PDEList1StreamPlan,
-    u_H_dev: cla.Array,
+    u_H_dev: pyopencl.array.Array,
     *,
-    box_disp_mass_dev: cla.Array | None = None,
-    csr_starts_dev: cla.Array | None = None,
-    pair_sbox_dev: cla.Array | None = None,
+    box_disp_mass_dev: pyopencl.array.Array | None = None,
+    csr_starts_dev: pyopencl.array.Array | None = None,
+    pair_sbox_dev: pyopencl.array.Array | None = None,
     n_pairs: int = 0,
     transform: str = "auto",
     allocator: Any = None,
@@ -6072,7 +6072,7 @@ def run_case_list1_batch(
 
     for step in stream_plan.steps:
         cid = step.case_id
-        t_case_dev: cla.Array
+        t_case_dev: pyopencl.array.Array
         uploaded = False
         if isinstance(T_cases_T_dev, cla.Array) or (
             T_cases_T_dev is not None and cid in T_cases_T_dev

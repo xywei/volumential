@@ -34,7 +34,7 @@ from typing import Any, Literal  # noqa: F401
 
 import numpy as np  # noqa: F401
 
-from volumential.solvers.mixed_precision.fgmres import (
+from volumential.solvers.mixed_precision._fgmres import (
     MixedPrecisionSolveResult,
     _apply_givens as _apply_givens,
     _as_matvec_callable as _as_matvec_callable,

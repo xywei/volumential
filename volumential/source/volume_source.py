@@ -8,7 +8,7 @@ import os
 import warnings
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, override
 
 import numpy as np
 from arraycontext import PyOpenCLArrayContext, flatten, unflatten
@@ -67,6 +67,10 @@ from volumential.source._routing import (
 from volumential.source._symbolic import V, VolumePotentialPreprocessor
 from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.tables.table import DuffyBuildConfig, NearFieldInteractionTable
+
+
+if TYPE_CHECKING:
+    import pyopencl.array
 
 
 # {{{ VolumePotentialSource
@@ -233,7 +237,12 @@ class VolumePotentialSource(LayerPotentialSourceBase):
 
         def _init_perm(
             perm: np.ndarray,
-        ) -> tuple[bool, cla.Array | None, cla.Array | None, cla.Array | None]:
+        ) -> tuple[
+            bool,
+            pyopencl.array.Array | None,
+            pyopencl.array.Array | None,
+            pyopencl.array.Array | None,
+        ]:
             leaf_map, local_p, ok = _factor_leaf_permutation(
                 perm, self._n_leaves, self._n_q
             )
@@ -515,7 +524,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         return self._q_points_dev
 
     @property
-    def q_weights(self) -> cla.Array:
+    def q_weights(self) -> pyopencl.array.Array:
         """Boxtree quadrature weights on device in boxtree user order."""
         return self._q_weights_dev
 
@@ -655,7 +664,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         self,
         actx: PyOpenCLArrayContext,
         dof_ary: Any,
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Map a :class:`~meshmode.dof_array.DOFArray` (or scalar/flat array)
         on ``density_discr`` into Volumential's boxtree C-order layout.
         """
@@ -1001,10 +1010,10 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         actx: PyOpenCLArrayContext,
         unique_target_kernels: tuple[Kernel, ...],
         source_kernels: tuple[Kernel, ...],
-        densities_boxtree: list[cla.Array],
+        densities_boxtree: list[pyopencl.array.Array],
         kernel_args: Mapping[str, Any],
         output_dtype: np.dtype[Any],
-    ) -> list[cla.Array]:
+    ) -> list[pyopencl.array.Array]:
         """Evaluate *unique_target_kernels* at all boxtree nodes in user order."""
         return _eval_volume_potentials_boxtree_impl(
             self,
@@ -1023,11 +1032,11 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         trav: Any,
         unique_target_kernels: tuple[Kernel, ...],
         source_kernels: tuple[Kernel, ...],
-        densities_boxtree: list[cla.Array],
+        densities_boxtree: list[pyopencl.array.Array],
         scalar_args: dict[str, Any],
         scalar_args_key: tuple[tuple[str, Hashable], ...],
         output_dtype: np.dtype[Any],
-    ) -> list[cla.Array]:
+    ) -> list[pyopencl.array.Array]:
         """Evaluate volume potentials via Sumpy or FMMLib FPND wrangler."""
         return _eval_fmm_wrangler_backend_impl(
             self,
@@ -1049,10 +1058,10 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         tree: Any,
         trav: Any,
         knl: Kernel,
-        density_dev: cla.Array,
+        density_dev: pyopencl.array.Array,
         scalar_args: dict[str, Any],
         scalar_args_key: tuple[tuple[str, Hashable], ...],
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Evaluate scalar volume potential via DMK/Box-DMK/Flatiron/PyDMK."""
         return _eval_scalar_solver_backend_impl(
             self,
@@ -1072,10 +1081,10 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         tree: Any,
         unique_target_kernels: tuple[Kernel, ...],
         source_kernels: tuple[Kernel, ...],
-        densities_boxtree: list[cla.Array],
+        densities_boxtree: list[pyopencl.array.Array],
         scalar_args: dict[str, Any],
         scalar_args_key: tuple[tuple[str, Hashable], ...],
-    ) -> list[cla.Array]:
+    ) -> list[pyopencl.array.Array]:
         """Evaluate volume potentials/gradients via ``make_flatiron_bdmk_solver``."""
         return _eval_flatiron_bdmk_backend_impl(
             self,
@@ -1116,7 +1125,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         self,
         actx: PyOpenCLArrayContext,
         field: Any,
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Normalize a ``DOFArray`` or flat boxtree array into boxtree order."""
         from meshmode.dof_array import DOFArray
 
@@ -1134,7 +1143,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         self,
         actx: PyOpenCLArrayContext,
         discr: Discretization,
-        flat_dev: cla.Array,
+        flat_dev: pyopencl.array.Array,
     ) -> Any:
         """Unflatten a 1D contiguous device array onto *discr* as ``DOFArray``."""
         from meshmode.dof_array import DOFArray
@@ -1157,9 +1166,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         tree: Any,
         trav: Any,
         routing: _TargetRoutingEntry,
-        field_dev: cla.Array,
+        field_dev: pyopencl.array.Array,
         dtype: np.dtype[Any],
-    ) -> cla.Array:
+    ) -> pyopencl.array.Array:
         """Interpolate a boxtree-ordered field onto *routing*'s interior targets."""
         return interpolate_volume_potential(
             routing.in_box_coords_dev, trav, None, field_dev,
@@ -1219,8 +1228,8 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         target_or_discr: Any,
         target_kernel: Kernel,
         source_kernels: tuple[Kernel, ...],
-        pot_boxtree: cla.Array,
-        densities_boxtree: list[cla.Array],
+        pot_boxtree: pyopencl.array.Array,
+        densities_boxtree: list[pyopencl.array.Array],
         kernel_args: Mapping[str, Any],
     ) -> Any:
         """Route a solved boxtree potential to *target_or_discr*."""

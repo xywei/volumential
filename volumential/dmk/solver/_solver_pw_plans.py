@@ -54,7 +54,7 @@ from volumential.dmk.solver._solver_shards import _DMKSolverShardsBase
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
@@ -149,10 +149,10 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
     def _get_batch_proxy_shards(
         self, k_batch: int
     ) -> tuple[
-        tuple[cla.Array, ...],
-        tuple[cla.Array, ...],
-        tuple[cla.Array, ...] | None,
-        tuple[cla.Array, ...] | None,
+        tuple[pyopencl.array.Array, ...],
+        tuple[pyopencl.array.Array, ...],
+        tuple[pyopencl.array.Array, ...] | None,
+        tuple[pyopencl.array.Array, ...] | None,
     ]:
         """Return (and cache) proxy shards sized for *k_batch* simultaneous RHSs."""
         _, cla = _require_pyopencl()
@@ -197,13 +197,13 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
             for cnt in counts
         )
         if self._use_fp16_storage:
-            q_scales: tuple[cla.Array, ...] | None = tuple(
+            q_scales: tuple[pyopencl.array.Array, ...] | None = tuple(
                 cla.empty(
                     queue, (cnt, n_ch_in), dtype=np.float32, allocator=self._mem_pool
                 )
                 for cnt in counts
             )
-            u_scales: tuple[cla.Array, ...] | None = tuple(
+            u_scales: tuple[pyopencl.array.Array, ...] | None = tuple(
                 cla.empty(
                     queue,
                     (cnt, n_ch_out),
@@ -387,9 +387,9 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
     ) -> tuple[
         np.ndarray,
         np.ndarray,
-        cla.Array,
-        tuple[cla.Array, ...],
-        tuple[cla.Array, ...],
+        pyopencl.array.Array,
+        tuple[pyopencl.array.Array, ...],
+        tuple[pyopencl.array.Array, ...],
         np.ndarray,
     ]:
         """Shared PW symbol & cached 1D Proxy2PW/PW2Proxy matrix builder for
@@ -881,7 +881,7 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _coerce_to_tree_dev(
         self,
-        arr: cla.Array | np.ndarray,
+        arr: pyopencl.array.Array | np.ndarray,
         *,
         in_tree_order: bool,
         expected_shape: tuple[int, ...],
@@ -891,7 +891,7 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
         alloc: Any,
         name: str,
         flatten_1d: bool = False,
-    ) -> tuple[cla.Array, cla.Array | None]:
+    ) -> tuple[pyopencl.array.Array, pyopencl.array.Array | None]:
         """Coerce host/device array to tree-ordered device buffer (plus optional
         mixed-FP64 copy).
         """
@@ -899,7 +899,7 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
         queue = self.queue
         need_local = local_dtype is not None and local_dtype != target_dtype
 
-        def _maybe_flat(a: cla.Array) -> cla.Array:
+        def _maybe_flat(a: pyopencl.array.Array) -> pyopencl.array.Array:
             return a.reshape(self.n_pts) if flatten_1d else a
 
         if isinstance(arr, cla.Array):
@@ -987,8 +987,8 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _fill_shards_zero(
         self,
-        shards: tuple[cla.Array, ...],
-        scale_shards: tuple[cla.Array, ...] | None,
+        shards: tuple[pyopencl.array.Array, ...],
+        scale_shards: tuple[pyopencl.array.Array, ...] | None,
         wait_for: list[cl.Event],
     ) -> cl.Event:
         """Zero-fill proxy buffer shards (and optional FP16 scale shards)."""
@@ -1005,16 +1005,16 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _load_leaf_chunk(
         self,
-        charges_tree_dev: cla.Array,
-        weights_tree_dev: cla.Array | None,
-        gidx_slice: cla.Array,
-        leaf_pos_slice: cla.Array | None,
-        leaf_f16: tuple[cla.Array, cla.Array] | None,
+        charges_tree_dev: pyopencl.array.Array,
+        weights_tree_dev: pyopencl.array.Array | None,
+        gidx_slice: pyopencl.array.Array,
+        leaf_pos_slice: pyopencl.array.Array | None,
+        leaf_f16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None,
         *,
         tf: str,
         alloc: Any,
         evt: cl.Event,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Gather a leaf chunk (unpacking from FP16 storage if active) and apply
         weights.
         """
@@ -1076,14 +1076,14 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _eval_proxy2pw(
         self,
-        src_proxy: cla.Array,
+        src_proxy: pyopencl.array.Array,
         lp_plan: _LevelPWPlan,
         *,
-        out_pw_dev: cla.Array | None = None,
+        out_pw_dev: pyopencl.array.Array | None = None,
         tf: str,
         alloc: Any,
         evt: cl.Event,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Transform proxy boxes to plane-wave coefficients using symmetric fast path
         if eligible.
         """
@@ -1120,15 +1120,15 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _eval_pw2proxy(
         self,
-        loc_pw: cla.Array,
+        loc_pw: pyopencl.array.Array,
         lp_plan: _LevelPWPlan,
         *,
-        out_dev: cla.Array | None = None,
+        out_dev: pyopencl.array.Array | None = None,
         accumulate: bool = False,
         tf: str,
         alloc: Any,
         evt: cl.Event,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Transform plane-wave locals to proxy boxes using symmetric fast path if
         eligible.
         """
@@ -1163,16 +1163,16 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _octant_coarsen_3d(
         self,
-        in_oct: cla.Array,
-        mat_dev: cla.Array,
+        in_oct: pyopencl.array.Array,
+        mat_dev: pyopencl.array.Array,
         n_in_ax: int,
         n_out_ax: int,
         *,
-        out_dev: cla.Array | None = None,
+        out_dev: pyopencl.array.Array | None = None,
         tf: str,
         alloc: Any,
         evt: cl.Event,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Tree-factored 3D octant coarsening ``(nb, ch, 2, n_in, 2, n_in, 2, n_in)
         -> (nb, ch, n_out^3)``.
         """
@@ -1235,15 +1235,15 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _octant_refine_3d(
         self,
-        in_parent: cla.Array,
-        mat_dev: cla.Array,
+        in_parent: pyopencl.array.Array,
+        mat_dev: pyopencl.array.Array,
         n_in_ax: int,
         n_out_ax: int,
         *,
         tf: str,
         alloc: Any,
         evt: cl.Event,
-    ) -> tuple[cla.Array, cl.Event]:
+    ) -> tuple[pyopencl.array.Array, cl.Event]:
         """Tree-factored 3D octant refinement ``(nb, ch, n_in^3) -> (nb, ch, 2,
         n_out, 2, n_out, 2, n_out)``.
         """
@@ -1299,10 +1299,12 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
 
     def _run_pw_pass(
         self,
-        src_slots: cla.Array,
-        tgt_slots: cla.Array,
+        src_slots: pyopencl.array.Array,
+        tgt_slots: pyopencl.array.Array,
         lp_plan: _LevelPWPlan,
-        translate_fn: Callable[[cla.Array, cl.Event], tuple[cla.Array, cl.Event]],
+        translate_fn: Callable[
+            [pyopencl.array.Array, cl.Event], tuple[pyopencl.array.Array, cl.Event]
+        ],
         *,
         src_slice: tuple[int, int] | None = None,
         tgt_slice: tuple[int, int] | None = None,

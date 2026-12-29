@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from volumential._runtime.out_of_core import TrackedDeviceAllocator
 from volumential.fmm.ooc_far_field._operators import _build_brick_list2_cone_csrs
+
+
+if TYPE_CHECKING:
+    import pyopencl.array
 
 
 def _event_elapsed_ms_ooc(ev: Any) -> float | None:
@@ -231,7 +235,9 @@ def measure_opencl_m2l_ring_overlap(
     )
 
     def _enqueue_m2l_compute(
-        mp_dev: cla.Array, loc_dev: cla.Array, wait_evs: list[Any]
+        mp_dev: pyopencl.array.Array,
+        loc_dev: pyopencl.array.Array,
+        wait_evs: list[Any],
     ) -> tuple[Any, list[Any]]:
         """Enqueue full 6-cone ExpM2L compute on q_comp."""
         evs_local: list[Any] = []

@@ -12,7 +12,6 @@ import numpy as np
 from arraycontext import PyOpenCLArrayContext
 
 import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import to_device
@@ -32,6 +31,7 @@ from volumential.tables.table import NearFieldInteractionTable
 
 
 if TYPE_CHECKING:
+    import pyopencl.array
     from sumpy.kernel import Kernel
 
 
@@ -232,10 +232,10 @@ def _eval_volume_potentials_boxtree_impl(
     actx: PyOpenCLArrayContext,
     unique_target_kernels: tuple[Kernel, ...],
     source_kernels: tuple[Kernel, ...],
-    densities_boxtree: list[cla.Array],
+    densities_boxtree: list[pyopencl.array.Array],
     kernel_args: Mapping[str, Any],
     output_dtype: np.dtype[Any],
-) -> list[cla.Array]:
+) -> list[pyopencl.array.Array]:
     """Evaluate *unique_target_kernels* at all boxtree nodes in user order."""
     queue = actx.queue
     backend = "sumpy" if self._backend == "auto" else self._backend
@@ -292,11 +292,11 @@ def _eval_fmm_wrangler_backend_impl(
     trav: Any,
     unique_target_kernels: tuple[Kernel, ...],
     source_kernels: tuple[Kernel, ...],
-    densities_boxtree: list[cla.Array],
+    densities_boxtree: list[pyopencl.array.Array],
     scalar_args: dict[str, Any],
     scalar_args_key: tuple[tuple[str, Hashable], ...],
     output_dtype: np.dtype[Any],
-) -> list[cla.Array]:
+) -> list[pyopencl.array.Array]:
     """Evaluate volume potentials via Sumpy or FMMLib FPND wrangler."""
     from volumential.fmm.driver import drive_volume_fmm, make_volume_fmm_wrangler
 
@@ -357,10 +357,10 @@ def _eval_scalar_solver_backend_impl(
     tree: Any,
     trav: Any,
     knl: Kernel,
-    density_dev: cla.Array,
+    density_dev: pyopencl.array.Array,
     scalar_args: dict[str, Any],
     scalar_args_key: tuple[tuple[str, Hashable], ...],
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Evaluate scalar volume potential via DMK/Box-DMK/Flatiron/PyDMK."""
     canon = "pydmk" if backend == "flatiron_pdmk" else backend
     cache_key = (canon, repr(knl), scalar_args_key, self._dmk_eps)
@@ -432,10 +432,10 @@ def _eval_flatiron_bdmk_backend_impl(
     tree: Any,
     unique_target_kernels: tuple[Kernel, ...],
     source_kernels: tuple[Kernel, ...],
-    densities_boxtree: list[cla.Array],
+    densities_boxtree: list[pyopencl.array.Array],
     scalar_args: dict[str, Any],
     scalar_args_key: tuple[tuple[str, Hashable], ...],
-) -> list[cla.Array]:
+) -> list[pyopencl.array.Array]:
     """Evaluate volume potentials/gradients via ``make_flatiron_bdmk_solver``."""
     from sumpy.kernel import (
         AxisTargetDerivative,

@@ -43,24 +43,30 @@ from volumential.dmk.ops.schedules import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def pw_colleague_translate(
     queue: cl.CommandQueue,
-    src_pw_dev: cla.Array | np.ndarray,
-    symbol_dev: cla.Array | np.ndarray,
-    shifts_1d_dev: cla.Array | Sequence[cla.Array | np.ndarray],
-    csr_starts_dev: cla.Array | np.ndarray,
-    pair_sbox_dev: cla.Array | np.ndarray,
-    pair_shift_ids_dev: cla.Array | np.ndarray | Sequence[cla.Array | np.ndarray],
-    out_pw_dev: cla.Array | None = None,
+    src_pw_dev: pyopencl.array.Array | np.ndarray,
+    symbol_dev: pyopencl.array.Array | np.ndarray,
+    shifts_1d_dev: (
+        pyopencl.array.Array | Sequence[pyopencl.array.Array | np.ndarray]
+    ),
+    csr_starts_dev: pyopencl.array.Array | np.ndarray,
+    pair_sbox_dev: pyopencl.array.Array | np.ndarray,
+    pair_shift_ids_dev: (
+        pyopencl.array.Array
+        | np.ndarray
+        | Sequence[pyopencl.array.Array | np.ndarray]
+    ),
+    out_pw_dev: pyopencl.array.Array | None = None,
     *,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate diagonal colleague plane-wave translation on device."""
     _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, _, n_out_val, pw_shape, n_k = _validate_pw_src_sym(
@@ -167,23 +173,23 @@ def pw_colleague_translate(
 
 def pw_directional_colleague_translate(
     queue: cl.CommandQueue,
-    src_pw_dev: cla.Array | np.ndarray,
-    symbol_dev: cla.Array | np.ndarray,
-    shifts_minus_dev: Sequence[cla.Array | np.ndarray],
-    shifts_plus_dev: Sequence[cla.Array | np.ndarray],
-    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
-    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    src_pw_dev: pyopencl.array.Array | np.ndarray,
+    symbol_dev: pyopencl.array.Array | np.ndarray,
+    shifts_minus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    shifts_plus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    nbr_minus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    nbr_plus_dev: Sequence[pyopencl.array.Array | np.ndarray],
     *,
-    has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
-    has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    has_minus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
+    has_plus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
     inner_slice: tuple[int, int] | None = None,
-    nbr_self_0_dev: cla.Array | np.ndarray | None = None,
-    out_pw_dev: cla.Array | None = None,
+    nbr_self_0_dev: pyopencl.array.Array | np.ndarray | None = None,
+    out_pw_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Factored 1D directional plane-wave colleague translation on a complete grid.
     """
     _, cla = _require_pyopencl()
@@ -252,7 +258,7 @@ def pw_directional_colleague_translate(
         allocator=allocator,
     )
 
-    nbr_self_0: cla.Array | None = None
+    nbr_self_0: pyopencl.array.Array | None = None
     if inner_slice is not None:
         if nbr_self_0_dev is not None:
             nbr_self_0 = ensure_contiguous_device(
@@ -391,17 +397,17 @@ def pw_directional_colleague_translate(
 
 def dmk_verify_uniform_leaf_axis(
     queue: cl.CommandQueue,
-    src_ax_2d_dev: cla.Array,
-    leaf_block_dev: cla.Array,
-    perm0_dev: cla.Array,
-    leaf_center_ax_dev: cla.Array,
-    leaf_inv_half_ext_dev: cla.Array,
-    ref_nodes_ax_dev: cla.Array,
+    src_ax_2d_dev: pyopencl.array.Array,
+    leaf_block_dev: pyopencl.array.Array,
+    perm0_dev: pyopencl.array.Array,
+    leaf_center_ax_dev: pyopencl.array.Array,
+    leaf_inv_half_ext_dev: pyopencl.array.Array,
+    ref_nodes_ax_dev: pyopencl.array.Array,
     *,
     tol: float = 1e-6,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Verify on device that leaf *ax* coordinates match *perm0* within *tol*."""
     _, cla = _require_pyopencl()
     bad_counts_dev = cla.empty(queue, (int(leaf_block_dev.size),), dtype=np.int32)
@@ -443,14 +449,14 @@ def dmk_verify_uniform_leaf_axis(
 
 def dmk_fill_uniform_leaf_gather(
     queue: cl.CommandQueue,
-    leaf_starts_dev: cla.Array,
-    perm0_dev: cla.Array,
+    leaf_starts_dev: pyopencl.array.Array,
+    perm0_dev: pyopencl.array.Array,
     *,
     idx_dtype: np.dtype | type = np.int32,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Fill ``(n_leaves, n_q)`` gather indices ``leaf_starts[b] + perm0[k]``."""
     _, cla = _require_pyopencl()
     n_leaves_val, n_q_val = int(leaf_starts_dev.size), int(perm0_dev.size)
@@ -484,13 +490,13 @@ def dmk_fill_uniform_leaf_gather(
 
 def dmk_fill_contiguous_leaf_weights(
     queue: cl.CommandQueue,
-    dfs_leaf_scales_dev: cla.Array,
-    w_raw_order_dev: cla.Array,
+    dfs_leaf_scales_dev: pyopencl.array.Array,
+    w_raw_order_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Fill contiguous 1D tree-order leaf quadrature weights directly on device."""
     _, cla = _require_pyopencl()
     n_leaves_val, n_q_val = int(dfs_leaf_scales_dev.size), int(w_raw_order_dev.size)
@@ -524,19 +530,25 @@ def dmk_fill_contiguous_leaf_weights(
 
 def pw_colleague_translate_batch(
     queue: cl.CommandQueue,
-    src_pw_dev: cla.Array | np.ndarray,
-    symbol_dev: cla.Array | np.ndarray,
-    shifts_1d_dev: cla.Array | Sequence[cla.Array | np.ndarray],
-    csr_starts_dev: cla.Array | np.ndarray,
-    pair_sbox_dev: cla.Array | np.ndarray,
-    pair_shift_ids_dev: cla.Array | np.ndarray | Sequence[cla.Array | np.ndarray],
-    out_pw_dev: cla.Array | None = None,
+    src_pw_dev: pyopencl.array.Array | np.ndarray,
+    symbol_dev: pyopencl.array.Array | np.ndarray,
+    shifts_1d_dev: (
+        pyopencl.array.Array | Sequence[pyopencl.array.Array | np.ndarray]
+    ),
+    csr_starts_dev: pyopencl.array.Array | np.ndarray,
+    pair_sbox_dev: pyopencl.array.Array | np.ndarray,
+    pair_shift_ids_dev: (
+        pyopencl.array.Array
+        | np.ndarray
+        | Sequence[pyopencl.array.Array | np.ndarray]
+    ),
+    out_pw_dev: pyopencl.array.Array | None = None,
     *,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate batched multi-RHS CSR colleague plane-wave translation on device."""
     _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, n_rhs_val, _, n_out_val, pw_shape, n_k = (
@@ -646,23 +658,23 @@ def pw_colleague_translate_batch(
 
 def pw_directional_colleague_translate_batch(
     queue: cl.CommandQueue,
-    src_pw_dev: cla.Array | np.ndarray,
-    symbol_dev: cla.Array | np.ndarray,
-    shifts_minus_dev: Sequence[cla.Array | np.ndarray],
-    shifts_plus_dev: Sequence[cla.Array | np.ndarray],
-    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
-    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    src_pw_dev: pyopencl.array.Array | np.ndarray,
+    symbol_dev: pyopencl.array.Array | np.ndarray,
+    shifts_minus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    shifts_plus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    nbr_minus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    nbr_plus_dev: Sequence[pyopencl.array.Array | np.ndarray],
     *,
-    has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
-    has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
+    has_minus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
+    has_plus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
     inner_slice: tuple[int, int] | None = None,
-    nbr_self_0_dev: cla.Array | np.ndarray | None = None,
-    out_pw_dev: cla.Array | None = None,
+    nbr_self_0_dev: pyopencl.array.Array | np.ndarray | None = None,
+    out_pw_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Batched multi-RHS factored 1D directional plane-wave colleague translation."""
     _, cla = _require_pyopencl()
     src_arr, sym_arr, dim, n_rhs_val, n_in_val, n_out_val, pw_shape, n_k = (
@@ -731,7 +743,7 @@ def pw_directional_colleague_translate_batch(
         allocator=allocator,
     )
 
-    nbr_self_0: cla.Array | None = None
+    nbr_self_0: pyopencl.array.Array | None = None
     if inner_slice is not None:
         if nbr_self_0_dev is not None:
             nbr_self_0 = ensure_contiguous_device(
@@ -875,14 +887,14 @@ def pw_directional_colleague_translate_batch(
 
 def dmk_permute_channels(
     queue: cl.CommandQueue,
-    src_dev: cla.Array,
-    perm_dev: cla.Array,
+    src_dev: pyopencl.array.Array,
+    perm_dev: pyopencl.array.Array,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Permute ``(n_ch, n_pts)`` along axis 1 on device in one launch."""
     _, cla = _require_pyopencl()
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)

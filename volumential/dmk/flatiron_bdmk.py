@@ -41,7 +41,7 @@ from volumential.dmk.solver import _build_leaf_gather_indices
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _require_pyopencl_array() -> Any:
@@ -435,17 +435,17 @@ class BDMKResult:
     """Structured output returned by :meth:`FlatironBoxDMKSolver.evaluate_full`."""
 
     #: Volume potential at leaf nodes with shape ``(n_pts,)`` or ``(nd, n_pts)``.
-    pot: np.ndarray | cla.Array
+    pot: np.ndarray | pyopencl.array.Array
     #: Optional potential gradient at leaf nodes (``ifpgh >= 2``).
-    grad: np.ndarray | cla.Array | None = None
+    grad: np.ndarray | pyopencl.array.Array | None = None
     #: Optional potential Hessian at leaf nodes (``ifpgh >= 3``).
-    hess: np.ndarray | cla.Array | None = None
+    hess: np.ndarray | pyopencl.array.Array | None = None
     #: Optional potential at off-grid targets (``ifpghtarg >= 1``).
-    pote: np.ndarray | cla.Array | None = None
+    pote: np.ndarray | pyopencl.array.Array | None = None
     #: Optional gradient at off-grid targets (``ifpghtarg >= 2``).
-    grade: np.ndarray | cla.Array | None = None
+    grade: np.ndarray | pyopencl.array.Array | None = None
     #: Optional Hessian at off-grid targets (``ifpghtarg >= 3``).
-    hesse: np.ndarray | cla.Array | None = None
+    hesse: np.ndarray | pyopencl.array.Array | None = None
     #: Stage timing breakdown reported by ``boxdmk_bdmk``.
     timeinfo: np.ndarray | None = None
 
@@ -582,7 +582,7 @@ class FlatironBoxDMKSolver:
 
     def _wrap_out(
         self, arr: np.ndarray, *, return_device: bool
-    ) -> np.ndarray | cla.Array:
+    ) -> np.ndarray | pyopencl.array.Array:
         arr_c = np.ascontiguousarray(arr, dtype=np.float64)
         if not return_device:
             return arr_c
@@ -591,10 +591,10 @@ class FlatironBoxDMKSolver:
 
     def evaluate_full(
         self,
-        density: np.ndarray | cla.Array,
+        density: np.ndarray | pyopencl.array.Array,
         *,
         ifpgh: int = 1,
-        targets: np.ndarray | cla.Array | None = None,
+        targets: np.ndarray | pyopencl.array.Array | None = None,
         ifpghtarg: int = 0,
         in_tree_order: bool = False,
         return_device: bool = True,
@@ -698,7 +698,7 @@ class FlatironBoxDMKSolver:
 
         def _scatter_leaf(
             raw: np.ndarray, n_comp: int | None
-        ) -> np.ndarray | cla.Array:
+        ) -> np.ndarray | pyopencl.array.Array:
             if n_comp is None:
                 tree_arr = np.empty((nd, layout.n_pts), dtype=np.float64)
                 tree_arr[:, gather_t] = scale * raw[:, :, leaves]
@@ -721,7 +721,7 @@ class FlatironBoxDMKSolver:
 
         def _wrap_targ(
             raw: np.ndarray, active: bool
-        ) -> np.ndarray | cla.Array | None:
+        ) -> np.ndarray | pyopencl.array.Array | None:
             if not active:
                 return None
             scaled = scale * raw
@@ -741,14 +741,14 @@ class FlatironBoxDMKSolver:
 
     def evaluate(
         self,
-        density: np.ndarray | cla.Array,
+        density: np.ndarray | pyopencl.array.Array,
         *,
         ifpgh: int = 1,
-        targets: np.ndarray | cla.Array | None = None,
+        targets: np.ndarray | pyopencl.array.Array | None = None,
         ifpghtarg: int = 0,
         in_tree_order: bool = False,
         return_device: bool = True,
-    ) -> np.ndarray | cla.Array | BDMKResult:
+    ) -> np.ndarray | pyopencl.array.Array | BDMKResult:
         """Evaluate volume potential (returning ``pot`` or :class:`BDMKResult`)."""
         res = self.evaluate_full(
             density,

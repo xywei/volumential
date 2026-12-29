@@ -34,22 +34,22 @@ from volumential.dmk.ops.sog import _run_chunked_sog_sweeps, box_dmk_sog_self
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def box_dmk_sog_self_batch(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    a0_dev: cla.Array | np.ndarray,
-    c_weights_dev: cla.Array | np.ndarray,
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    a0_dev: pyopencl.array.Array | np.ndarray,
+    c_weights_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_leaf_dev: cla.Array | None = None,
+    out_leaf_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate batched multi-RHS self-only Box-DMK SOG on ``(n_leaves, n_rhs,
     *q_shape)``.
     """
@@ -91,23 +91,23 @@ def box_dmk_sog_self_batch(
 
 def box_dmk_directional_sog_batch(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    a0_dev: cla.Array | np.ndarray,
-    am_dev: cla.Array | np.ndarray,
-    ap_dev: cla.Array | np.ndarray,
-    c_weights_dev: cla.Array | np.ndarray,
-    nbr_minus_dev: Sequence[cla.Array | np.ndarray],
-    nbr_plus_dev: Sequence[cla.Array | np.ndarray],
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    a0_dev: pyopencl.array.Array | np.ndarray,
+    am_dev: pyopencl.array.Array | np.ndarray,
+    ap_dev: pyopencl.array.Array | np.ndarray,
+    c_weights_dev: pyopencl.array.Array | np.ndarray,
+    nbr_minus_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    nbr_plus_dev: Sequence[pyopencl.array.Array | np.ndarray],
     *,
-    has_minus_dev: Sequence[cla.Array | np.ndarray] | None = None,
-    has_plus_dev: Sequence[cla.Array | np.ndarray] | None = None,
-    out_leaf_dev: cla.Array | None = None,
+    has_minus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
+    has_plus_dev: Sequence[pyopencl.array.Array | np.ndarray] | None = None,
+    out_leaf_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate batched multi-RHS directional Box-DMK SOG on ``(n_leaves, n_rhs,
     *q_shape)``.
     """
@@ -235,22 +235,22 @@ def box_dmk_directional_sog_batch(
 
 def box_dmk_csr_sog_batch(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    mats_1d_dev: cla.Array | np.ndarray,
-    lev_weights_dev: cla.Array | np.ndarray,
-    csr_starts_dev: cla.Array | np.ndarray,
-    pair_sbox_dev: cla.Array | np.ndarray,
-    pair_lev_dev: cla.Array | np.ndarray,
-    pair_mat_ids_dev: cla.Array | np.ndarray,
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    mats_1d_dev: pyopencl.array.Array | np.ndarray,
+    lev_weights_dev: pyopencl.array.Array | np.ndarray,
+    csr_starts_dev: pyopencl.array.Array | np.ndarray,
+    pair_sbox_dev: pyopencl.array.Array | np.ndarray,
+    pair_lev_dev: pyopencl.array.Array | np.ndarray,
+    pair_mat_ids_dev: pyopencl.array.Array | np.ndarray,
     *,
-    pair_ids_dev: cla.Array | None = None,
-    out_leaf_dev: cla.Array | None = None,
+    pair_ids_dev: pyopencl.array.Array | None = None,
+    out_leaf_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     max_batch_bytes: int = 128 << 20,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate batched multi-RHS adaptive 2:1 CSR Box-DMK SOG on ``(n_leaves, n_rhs,
     *q_shape)``.
     """
@@ -366,7 +366,7 @@ def box_dmk_csr_sog_batch(
         m_end = min(n_m_val, m_start + m_chunk)
         mc = m_end - m_start
         mats_sub, lw_sub = mats_arr[m_start:m_end], lw_arr[m_start:m_end]
-        cur: cla.Array = f_arr
+        cur: pyopencl.array.Array = f_arr
 
         for ax in range(dim):
             is_first = ax == 0
@@ -432,16 +432,16 @@ def box_dmk_csr_sog_batch(
 
 def box_dmk_apply_laplacian_tail_batch(
     queue: cl.CommandQueue,
-    f_leaf_dev: cla.Array | np.ndarray,
-    d2_dev: cla.Array | np.ndarray,
-    inv_h2_dev: cla.Array | np.ndarray,
-    tail_gammas_dev: Sequence[cla.Array | np.ndarray],
-    u_leaf_dev: cla.Array,
+    f_leaf_dev: pyopencl.array.Array | np.ndarray,
+    d2_dev: pyopencl.array.Array | np.ndarray,
+    inv_h2_dev: pyopencl.array.Array | np.ndarray,
+    tail_gammas_dev: Sequence[pyopencl.array.Array | np.ndarray],
+    u_leaf_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Accumulate batched multi-RHS heat-semigroup tail on ``(n_leaves, n_rhs,
     *q_shape)``.
     """

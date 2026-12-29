@@ -50,7 +50,7 @@ from volumential.dmk.kernels import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _require_pyopencl_array() -> Any:
@@ -1247,12 +1247,12 @@ class PyDMKVolumeSolver:
 
     def evaluate(
         self,
-        density: np.ndarray | cla.Array,
-        weights: np.ndarray | cla.Array | None = None,
+        density: np.ndarray | pyopencl.array.Array,
+        weights: np.ndarray | pyopencl.array.Array | None = None,
         *,
         in_tree_order: bool = False,
         return_device: bool = False,
-    ) -> np.ndarray | cla.Array:
+    ) -> np.ndarray | pyopencl.array.Array:
         """Evaluate the volume potential for *density* on the boxtree nodes."""
         queue = self.queue
         f_host = to_host(queue, density).astype(np.float64, copy=False)
@@ -1320,9 +1320,9 @@ class DMKComparisonResult:
 def compare_with_pydmk(
     volumential_solver: Any,
     pydmk_solver: PyDMKParticleSolver | PyDMKVolumeSolver,
-    density: np.ndarray | cla.Array,
+    density: np.ndarray | pyopencl.array.Array,
     *,
-    weights: np.ndarray | cla.Array | None = None,
+    weights: np.ndarray | pyopencl.array.Array | None = None,
     n_warmup: int = 1,
     n_runs: int = 3,
 ) -> DMKComparisonResult:

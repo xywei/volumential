@@ -45,6 +45,7 @@ from volumential.fmm.taylor_m2l._lifting._vec_opencl import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
+    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
@@ -260,8 +261,8 @@ class VectorLiftedTaylorM2LEngine:
     def _run_level_vec_m2l_opencl(
         self,
         level: int,
-        mp_list: Sequence[cla.Array],
-        loc_list: Sequence[cla.Array],
+        mp_list: Sequence[pyopencl.array.Array],
+        loc_list: Sequence[pyopencl.array.Array],
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
         """Run shared-``T2E``/``E2E`` vector lifted M2L on OpenCL for *level*."""

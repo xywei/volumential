@@ -39,7 +39,7 @@ import numpy as np
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 PrecisionMode = Literal["auto", "fp64", "fp32", "fp16", "fp16_mixed", "mixed"]
@@ -1087,14 +1087,14 @@ def per_box_unscale(
 
 def per_box_rescale_device(
     queue: cl.CommandQueue,
-    x_dev: cla.Array | np.ndarray,
+    x_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_bits_dev: cla.Array | None = None,
-    scales_dev: cla.Array | None = None,
+    out_bits_dev: pyopencl.array.Array | None = None,
+    scales_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
     """Per-box rescale a device box array into binary16 ``uint16`` storage."""
     from volumential._runtime.tensor_ops import per_box_pack_fp16
 
@@ -1111,15 +1111,15 @@ def per_box_rescale_device(
 
 def per_box_unscale_device(
     queue: cl.CommandQueue,
-    bits_dev: cla.Array | np.ndarray,
-    scales_dev: cla.Array | np.ndarray,
+    bits_dev: pyopencl.array.Array | np.ndarray,
+    scales_dev: pyopencl.array.Array | np.ndarray,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Unpack per-box binary16 ``uint16`` device storage back to ``float32``."""
     from volumential._runtime.tensor_ops import per_box_unpack_fp16
 

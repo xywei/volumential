@@ -6,13 +6,11 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.polynomial.chebyshev import chebvander
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import resolve_transform_kind
@@ -64,6 +62,7 @@ from volumential.fmm.pde_conforming.engine._helpers import (
     _PDEConformingFallbackError,
     _PDEList1Plan,
     _project_orbit_cases,
+    _require_pyopencl,
     _TargetKernelState,
     _unwrap_single,
 )
@@ -79,14 +78,39 @@ from volumential.fmm.pde_conforming.kernels import (
     build_pde_list1_orbit_plan,
     build_pde_list1_stream_plan,
 )
-from volumential.kernels.symmetry import (
-    CASE_ENCODING_BIAS_DEFAULT,
-    check_single_table_source_levels,
-    get_kernel_scaling_policy,
-    scaling_power_and_log_flag,
-)
 from volumential.mesh.meshgen import _compute_box_local_ids
 from volumential.tables.list1 import List1CanonicalCSRPlan, build_list1_loopy_plan
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _require_sumpy_local() -> Any:
+    """Lazily import ``sumpy.expansion.local`` for PDE-conforming Taylor bases."""
+    try:
+        import sumpy.expansion.local as sel
+    except ImportError as exc:
+        raise ImportError(
+            "PDE-conforming Sumpy Taylor basis construction requires optional "
+            "BIE dependencies ('sumpy'). Install volumential[bie] "
+            "(or volumential[inducer])."
+        ) from exc
+    return sel
+
+
+def _require_sumpy_e2p() -> Any:
+    """Lazily import ``sumpy.e2p.E2PFromSingleBox`` for Sumpy E2P probing."""
+    try:
+        from sumpy.e2p import E2PFromSingleBox
+    except ImportError as exc:
+        raise ImportError(
+            "PDE-conforming Sumpy E2P probing requires optional BIE "
+            "dependencies ('sumpy'). Install volumential[bie] "
+            "(or volumential[inducer])."
+        ) from exc
+    return E2PFromSingleBox
 
 
 def _check_common_compatibility_impl(
@@ -151,6 +175,11 @@ def _check_common_compatibility_impl(
                 "particular-solver convergence radius",
                 [],
             )
+
+    from volumential.kernels.symmetry import (
+        get_kernel_scaling_policy,
+        scaling_power_and_log_flag,
+    )
 
     for pk, out_knl in zip(parsed_tgts, target_kernels, strict=True):
         tables = wrangler.near_field_table[repr(out_knl)]
@@ -321,10 +350,17 @@ def _build_per_kernel_raw_plans_impl(
     trav_tboxes_host: np.ndarray,
     trav_nstarts_host: np.ndarray,
     trav_nlists_host: np.ndarray,
-    nlists_dev: cla.Array,
+    nlists_dev: pyopencl.array.Array,
     engine_name: str,
 ) -> list[tuple[list[Any], Any, Callable[[int, int], np.ndarray], Any, List1CanonicalCSRPlan, bool]]:
     """Validate tables and construct canonical List 1 CSR plans for each target kernel."""
+    from volumential.kernels.symmetry import (
+        CASE_ENCODING_BIAS_DEFAULT,
+        check_single_table_source_levels,
+        get_kernel_scaling_policy,
+        scaling_power_and_log_flag,
+    )
+
     w = self.wrangler
     queue = w.queue
     counts_host = np.zeros(int(box_centers_host.shape[1]), dtype=np.int32)
@@ -414,7 +450,7 @@ def _probe_sumpy_e2p_basis_impl(
     out_dtype: np.dtype[Any],
 ) -> np.ndarray:
     """Evaluate or probe Sumpy ``E2PFromSingleBox`` on a box of extent *b_ext*."""
-    from sumpy.e2p import E2PFromSingleBox
+    E2PFromSingleBox = _require_sumpy_e2p()
 
     pts_scaled = b_ext * pts_c_unit
     kkw = self.wrangler.kernel_extra_kwargs or {}
@@ -499,6 +535,7 @@ def _build_target_kernel_state_impl(
     tgt_perm_mats_by_lev: dict[int, Sequence[np.ndarray | None]] | None = None,
 ) -> tuple[_TargetKernelState, int, int, int]:
     """Build compressed List 1 and ``S_up`` state for a single target kernel."""
+    cl, cla = _require_pyopencl()
     queue = self.wrangler.queue
     cfg = self.config
     tables, orbit_meta, unpack_orbit_matrix, _policy, plan, _is_per_lev = raw_entry
@@ -509,7 +546,7 @@ def _build_target_kernel_state_impl(
     up_col_par = [p ^ pk.up_parity_flip for p in src_raw_par]
 
     S_up_oct_unit: _ParitySparseMatrixDev | None = None
-    tbox_up_scale_dev: cla.Array | None = None
+    tbox_up_scale_dev: pyopencl.array.Array | None = None
     S_up_oct_by_lev: dict[int, _ParitySparseMatrixDev] = {}
     if is_homogeneous:
         _, s_raw_u = S_up_unit_by_alpha[d_alpha]
@@ -572,8 +609,8 @@ def _build_target_kernel_state_impl(
 
     tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
 
-    disp_w_src_dev: cla.Array | None = None
-    disp_source_factor_dev: cla.Array | None = None
+    disp_w_src_dev: pyopencl.array.Array | None = None
+    disp_source_factor_dev: pyopencl.array.Array | None = None
     if plan.disp_source_factor_dev is not None:
         assert V_H_base_unit is not None
         v0 = complex(V_H_base_unit[0, 0]) if self.dtype.kind == "c" else float(V_H_base_unit[0, 0])
@@ -727,12 +764,12 @@ def _build_target_kernel_state_impl(
     cpu_plan: PDEList1CPUPlan | None = None
     stream_plan: PDEList1StreamPlan | None = None
     svd_factors: PDEList1SVDFactors | None = None
-    T_cases_T_dev: cla.Array | dict[int, cla.Array] | None = None
+    T_cases_T_dev: pyopencl.array.Array | dict[int, pyopencl.array.Array] | None = None
     T_cases_T_keep: np.ndarray | dict[int, np.ndarray] | None = None
-    T_cases_fp16_bits: dict[int, cla.Array | np.ndarray] | None = None
-    T_cases_fp16_scales: dict[int, cla.Array | np.ndarray] | None = None
-    pair_cid_dev: cla.Array | None = None
-    pair_scale_dev: cla.Array | None = None
+    T_cases_fp16_bits: dict[int, pyopencl.array.Array | np.ndarray] | None = None
+    T_cases_fp16_scales: dict[int, pyopencl.array.Array | np.ndarray] | None = None
+    pair_cid_dev: pyopencl.array.Array | None = None
+    pair_scale_dev: pyopencl.array.Array | None = None
     table_dev_bytes_k = 0
 
     def _make_stream_plan(cpu_tile: int) -> PDEList1StreamPlan:
@@ -893,14 +930,14 @@ def _setup_common_impl(
     trav_tboxes_host: np.ndarray,
     trav_nstarts_host: np.ndarray,
     trav_nlists_host: np.ndarray,
-    nlists_dev: cla.Array,
+    nlists_dev: pyopencl.array.Array,
     probe_conforming_basis: Callable[
         [Any, Any, np.ndarray, int, int, float | None, int | None], np.ndarray
     ],
     engine_name: str,
 ) -> dict[str, Any]:
     """Build shared geometry, Chebyshev/bubble bases, ``H_{deg_H}``, and List 1 state."""
-    import sumpy.expansion.local as sel
+    _, cla = _require_pyopencl()
 
     w = self.wrangler
     cfg = self.config
@@ -980,9 +1017,9 @@ def _setup_common_impl(
     active_src_levels = np.unique(box_levels_host[active_bids]).astype(int).tolist() if active_bids.size else []
     active_tgt_levels = np.unique(tbox_levels).astype(int).tolist() if tbox_levels.size else []
 
-    tgt_pos_by_lev_dev: dict[int, cla.Array] = {}
-    tgt_act_by_lev_dev: dict[int, cla.Array] = {}
-    tgt_gidx_by_lev_dev: dict[int, cla.Array] = {}
+    tgt_pos_by_lev_dev: dict[int, pyopencl.array.Array] = {}
+    tgt_act_by_lev_dev: dict[int, pyopencl.array.Array] = {}
+    tgt_gidx_by_lev_dev: dict[int, pyopencl.array.Array] = {}
     if not is_homogeneous:
         for lv in active_tgt_levels:
             pos_lv = np.flatnonzero(tbox_levels == lv).astype(np.int32)
@@ -1110,6 +1147,7 @@ def _setup_common_impl(
         h_ids: list[tuple[int, ...]] = []
         h_par = _solid_harmonic_axis_parities_3d(deg_H)
     else:
+        sel = _require_sumpy_local()
         loc_H = sel.LinearPDEConformingVolumeTaylorLocalExpansion(
             base_knl, deg_H, use_rscale=True
         )
@@ -1431,7 +1469,7 @@ def _setup_common_impl(
     self._tbox_active_dev = cla.to_device(queue, tbox_active_idx)
     max_range = max(compact_plan0.n_tboxes, compact_plan0.n_active_boxes, 1)
     self._box_range_dev = cla.to_device(queue, np.arange(max_range, dtype=np.int32))
-    self._box_range_slices: dict[int, cla.Array] = {
+    self._box_range_slices: dict[int, pyopencl.array.Array] = {
         compact_plan0.n_tboxes: self._box_range_dev[: compact_plan0.n_tboxes],
         compact_plan0.n_active_boxes: self._box_range_dev[: compact_plan0.n_active_boxes],
     }

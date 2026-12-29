@@ -20,7 +20,7 @@ import numpy as np
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 class _MissingOptionalModule:
@@ -84,7 +84,7 @@ def to_device(
     *,
     dtype: np.dtype | type | None = None,
     contiguous: bool = True,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Ensure *ary* resides on *queue*'s OpenCL device.
 
     If *ary* is already a :class:`pyopencl.array.Array`, returns it without
@@ -113,7 +113,7 @@ def require_cl_array(
     name: str = "array",
     *,
     contiguous: bool = False,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Validate that *ary* is a :class:`pyopencl.array.Array` (optionally C-contiguous)."""
     if not _HAS_PYOPENCL:
         raise ImportError(
@@ -131,10 +131,10 @@ def require_cl_array(
 
 def ensure_contiguous_device(
     queue: cl.CommandQueue,
-    arr: cla.Array | np.ndarray,
+    arr: pyopencl.array.Array | np.ndarray,
     *,
     wait_for: Sequence[cl.Event] | None = None,
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Return *arr* as a C-contiguous device array, preserving offset views."""
     if isinstance(arr, _CL_ARRAY_TYPE):
         if arr.flags.c_contiguous:
@@ -155,7 +155,7 @@ def ensure_contiguous_device(
     return cla.to_device(queue, np.ascontiguousarray(arr))
 
 
-def arrays_overlap(a: cla.Array, b: cla.Array) -> bool:
+def arrays_overlap(a: pyopencl.array.Array, b: pyopencl.array.Array) -> bool:
     """Return ``True`` if two device arrays alias overlapping byte ranges."""
     if a.nbytes == 0 or b.nbytes == 0 or a.base_data != b.base_data:
         return False
@@ -329,7 +329,7 @@ def collect_events(
     return events
 
 
-def attach_event(arr: cla.Array, evt: cl.Event | None) -> None:
+def attach_event(arr: pyopencl.array.Array, evt: cl.Event | None) -> None:
     """Attach *evt* to *arr* so downstream OpenCL operations synchronize."""
     if evt is not None and evt not in arr.events:
         arr.add_event(evt)
@@ -516,8 +516,8 @@ def level_to_rscale(tree: Any, level: int) -> float:
 
 
 def inverse_id_map(
-    queue: cl.CommandQueue, mapped_ids: np.ndarray | cla.Array
-) -> np.ndarray | cla.Array:
+    queue: cl.CommandQueue, mapped_ids: np.ndarray | pyopencl.array.Array
+) -> np.ndarray | pyopencl.array.Array:
     """Return the inverse permutation of *mapped_ids*, preserving host/device kind."""
     if isinstance(mapped_ids, _CL_ARRAY_TYPE):
         if mapped_ids.ndim == 1 and int(mapped_ids.size) < (1 << 31):
@@ -542,7 +542,7 @@ def inverse_id_map(
 
 def tree_order_self_map(
     tree: Any, mapping: Any, queue: cl.CommandQueue
-) -> cla.Array:
+) -> pyopencl.array.Array:
     """Convert user target -> user source IDs to the tree ordering used by P2P.
 
     A device array already uses tree ordering. A value of ``-1`` includes every
@@ -578,7 +578,7 @@ def tree_order_self_map(
 
 def direct_self_map(
     tree: Any, self_kwargs: dict[str, Any], queue: cl.CommandQueue
-) -> cla.Array | None:
+) -> pyopencl.array.Array | None:
     """Return tree-order exclusions, or ``None`` when all sources contribute."""
     mapping = self_kwargs.get("target_to_source")
     if mapping is not None:

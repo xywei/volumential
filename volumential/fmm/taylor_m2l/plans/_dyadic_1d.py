@@ -13,6 +13,7 @@ from numpy.polynomial.legendre import leggauss
 
 if TYPE_CHECKING:
     import pyopencl as cl
+    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
@@ -136,17 +137,17 @@ class DyadicTree1D:
     nlevels: int
     nsources: int
     ntargets: int
-    level_start_box_nrs: cla.Array
-    box_centers: cla.Array
-    box_levels: cla.Array
-    box_source_starts: cla.Array
-    box_source_counts_nonchild: cla.Array
-    box_target_starts: cla.Array
-    box_target_counts_nonchild: cla.Array
-    sources: tuple[cla.Array, ...]
-    targets: tuple[cla.Array, ...]
-    user_source_ids: cla.Array
-    sorted_target_ids: cla.Array
+    level_start_box_nrs: pyopencl.array.Array
+    box_centers: pyopencl.array.Array
+    box_levels: pyopencl.array.Array
+    box_source_starts: pyopencl.array.Array
+    box_source_counts_nonchild: pyopencl.array.Array
+    box_target_starts: pyopencl.array.Array
+    box_target_counts_nonchild: pyopencl.array.Array
+    sources: tuple[pyopencl.array.Array, ...]
+    targets: tuple[pyopencl.array.Array, ...]
+    user_source_ids: pyopencl.array.Array
+    sorted_target_ids: pyopencl.array.Array
 
 
 @dataclass
@@ -156,14 +157,14 @@ class DyadicTraversalAdapter1D:
     tree: DyadicTree1D
     queue: cl.CommandQueue
     nlevels: int
-    level_start_source_box_nrs: cla.Array
-    source_boxes: cla.Array
-    level_start_source_parent_box_nrs: cla.Array
-    source_parent_boxes: cla.Array
-    level_start_target_or_target_parent_box_nrs: cla.Array
-    target_or_target_parent_boxes: cla.Array
-    level_start_target_box_nrs: cla.Array
-    target_boxes: cla.Array
+    level_start_source_box_nrs: pyopencl.array.Array
+    source_boxes: pyopencl.array.Array
+    level_start_source_parent_box_nrs: pyopencl.array.Array
+    source_parent_boxes: pyopencl.array.Array
+    level_start_target_or_target_parent_box_nrs: pyopencl.array.Array
+    target_or_target_parent_boxes: pyopencl.array.Array
+    level_start_target_box_nrs: pyopencl.array.Array
+    target_boxes: pyopencl.array.Array
     _structural_host: dict[str, np.ndarray]
 
     @property

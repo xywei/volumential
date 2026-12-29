@@ -33,6 +33,7 @@ from volumential.fmm.taylor_m2l.rsr_m2m import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
+    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
@@ -116,25 +117,25 @@ def upload_monomial_level_ops(
     zero_m = np.asarray([0], dtype=np.int32)
     zero_mode = np.asarray([0], dtype=np.int32)
 
-    ring_of_devs: list[cla.Array] = []
-    ring_rev_idx_devs: list[cla.Array] = []
-    ring_valid_devs: list[cla.Array] = []
-    e2t_rc_devs: list[cla.Array] = []
-    e2t_rs_devs: list[cla.Array] = []
-    e2t_cs_devs: list[cla.Array] = []
-    e2t_ss_devs: list[cla.Array] = []
-    cos_phi_devs: list[cla.Array] = []
-    sin_phi_devs: list[cla.Array] = []
-    c2_mode_devs: list[cla.Array] = []
-    s2_mode_devs: list[cla.Array] = []
-    sgn2_mode_devs: list[cla.Array] = []
-    coef2_mode_devs: list[cla.Array] = []
-    f_dd_devs: list[cla.Array] = []
-    dec_devs: list[cla.Array] = []
-    u_re_devs: list[cla.Array] = []
-    u_im_devs: list[cla.Array] = []
-    v_re_devs: list[cla.Array] = []
-    v_im_devs: list[cla.Array] = []
+    ring_of_devs: list[pyopencl.array.Array] = []
+    ring_rev_idx_devs: list[pyopencl.array.Array] = []
+    ring_valid_devs: list[pyopencl.array.Array] = []
+    e2t_rc_devs: list[pyopencl.array.Array] = []
+    e2t_rs_devs: list[pyopencl.array.Array] = []
+    e2t_cs_devs: list[pyopencl.array.Array] = []
+    e2t_ss_devs: list[pyopencl.array.Array] = []
+    cos_phi_devs: list[pyopencl.array.Array] = []
+    sin_phi_devs: list[pyopencl.array.Array] = []
+    c2_mode_devs: list[pyopencl.array.Array] = []
+    s2_mode_devs: list[pyopencl.array.Array] = []
+    sgn2_mode_devs: list[pyopencl.array.Array] = []
+    coef2_mode_devs: list[pyopencl.array.Array] = []
+    f_dd_devs: list[pyopencl.array.Array] = []
+    dec_devs: list[pyopencl.array.Array] = []
+    u_re_devs: list[pyopencl.array.Array] = []
+    u_im_devs: list[pyopencl.array.Array] = []
+    v_re_devs: list[pyopencl.array.Array] = []
+    v_im_devs: list[pyopencl.array.Array] = []
 
     m_f = m_arr.astype(np.float64)
     jm_ring_np = np.repeat(np.arange(rule.n_lam, dtype=np.int32), n_m)
@@ -438,25 +439,25 @@ def upload_bessel_level_ops(
     zero_m = np.asarray([0], dtype=np.int32)
     zero_mode = np.asarray([0], dtype=np.int32)
 
-    ring_of_devs: list[cla.Array] = []
-    ring_rev_idx_devs: list[cla.Array] = []
-    ring_valid_devs: list[cla.Array] = []
-    e2t_rc_devs: list[cla.Array] = []
-    e2t_rs_devs: list[cla.Array] = []
-    e2t_cs_devs: list[cla.Array] = []
-    e2t_ss_devs: list[cla.Array] = []
-    cos_phi_devs: list[cla.Array] = []
-    sin_phi_devs: list[cla.Array] = []
-    c2_mode_devs: list[cla.Array] = []
-    s2_mode_devs: list[cla.Array] = []
-    sgn2_mode_devs: list[cla.Array] = []
-    coef2_mode_devs: list[cla.Array] = []
-    f_dd_devs: list[cla.Array] = []
-    dec_devs: list[cla.Array] = []
-    u_re_devs: list[cla.Array] = []
-    u_im_devs: list[cla.Array] = []
-    v_re_devs: list[cla.Array] = []
-    v_im_devs: list[cla.Array] = []
+    ring_of_devs: list[pyopencl.array.Array] = []
+    ring_rev_idx_devs: list[pyopencl.array.Array] = []
+    ring_valid_devs: list[pyopencl.array.Array] = []
+    e2t_rc_devs: list[pyopencl.array.Array] = []
+    e2t_rs_devs: list[pyopencl.array.Array] = []
+    e2t_cs_devs: list[pyopencl.array.Array] = []
+    e2t_ss_devs: list[pyopencl.array.Array] = []
+    cos_phi_devs: list[pyopencl.array.Array] = []
+    sin_phi_devs: list[pyopencl.array.Array] = []
+    c2_mode_devs: list[pyopencl.array.Array] = []
+    s2_mode_devs: list[pyopencl.array.Array] = []
+    sgn2_mode_devs: list[pyopencl.array.Array] = []
+    coef2_mode_devs: list[pyopencl.array.Array] = []
+    f_dd_devs: list[pyopencl.array.Array] = []
+    dec_devs: list[pyopencl.array.Array] = []
+    u_re_devs: list[pyopencl.array.Array] = []
+    u_im_devs: list[pyopencl.array.Array] = []
+    v_re_devs: list[pyopencl.array.Array] = []
+    v_im_devs: list[pyopencl.array.Array] = []
 
     m_f = m_arr.astype(np.float64)
     jm_ring_np = np.repeat(np.arange(rule.n_lam, dtype=np.int32), n_m)

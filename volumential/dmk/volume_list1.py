@@ -32,7 +32,7 @@ from volumential.dmk.splitting import DMKPlanSpec, select_dmk_parameters
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
     from volumential.tables.table import NearFieldInteractionTable
 
@@ -291,8 +291,8 @@ class VolumeDMKList1Evaluator:
     def __call__(
         self,
         solver: DMKBoxTreeSolver,
-        weighted_charges_dev: cla.Array,
-        out_pot_dev: cla.Array,
+        weighted_charges_dev: pyopencl.array.Array,
+        out_pot_dev: pyopencl.array.Array,
         queue: cl.CommandQueue,
     ) -> cl.Event:
         """Accumulate the fused List 1 volume correction into *out_pot_dev* on device."""
@@ -312,8 +312,8 @@ class VolumeDMKList1Evaluator:
     def evaluate_batch(
         self,
         solver: DMKBoxTreeSolver,
-        weighted_charges_dev: cla.Array,
-        out_pot_dev: cla.Array,
+        weighted_charges_dev: pyopencl.array.Array,
+        out_pot_dev: pyopencl.array.Array,
         queue: cl.CommandQueue,
         *,
         wait_for: Sequence[cl.Event] | None = None,

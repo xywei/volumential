@@ -45,7 +45,7 @@ from volumential.dmk.fast_ops._schedules import (
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _launch_2d_fast(
@@ -78,18 +78,18 @@ def _launch_2d_fast(
 
 def dmk_sym_proxy2pw_3d(
     queue: cl.CommandQueue,
-    src_proxy_dev: cla.Array,
-    c_fwd_dev: cla.Array,
-    s_fwd_dev: cla.Array,
-    c_fwd_t_dev: cla.Array,
-    s_fwd_t_dev: cla.Array,
+    src_proxy_dev: pyopencl.array.Array,
+    c_fwd_dev: pyopencl.array.Array,
+    s_fwd_dev: pyopencl.array.Array,
+    c_fwd_t_dev: pyopencl.array.Array,
+    s_fwd_t_dev: pyopencl.array.Array,
     *,
     pw_shape: tuple[int, int, int],
-    out_pw_dev: cla.Array | None = None,
+    out_pw_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate 3D real -> complex symmetric Proxy2PW via even/odd real splitting."""
     cl, cla = _require_pyopencl()
     n_b, n_ch_val = int(src_proxy_dev.shape[0]), int(src_proxy_dev.shape[1])
@@ -247,19 +247,19 @@ def dmk_sym_proxy2pw_3d(
 
 def dmk_sym_pw2proxy_3d(
     queue: cl.CommandQueue,
-    loc_pw_dev: cla.Array,
-    c_inv_t_dev: cla.Array,
-    s_inv_t_dev: cla.Array,
-    c_half_dev: cla.Array,
-    s_half_dev: cla.Array,
+    loc_pw_dev: pyopencl.array.Array,
+    c_inv_t_dev: pyopencl.array.Array,
+    s_inv_t_dev: pyopencl.array.Array,
+    c_half_dev: pyopencl.array.Array,
+    s_half_dev: pyopencl.array.Array,
     *,
     n_proxy: int,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Evaluate 3D complex -> real symmetric PW2Proxy via even/odd real splitting."""
     cl, cla = _require_pyopencl()
     n_b, n_ch_val = int(loc_pw_dev.shape[0]), int(loc_pw_dev.shape[1])
@@ -428,10 +428,10 @@ def dmk_sym_pw2proxy_3d(
 
 def scatter_pack_fp16_boxes(
     queue: cl.CommandQueue,
-    src_dev: cla.Array,
-    indices_dev: cla.Array,
-    out_bits_dev: cla.Array,
-    out_scales_dev: cla.Array,
+    src_dev: pyopencl.array.Array,
+    indices_dev: pyopencl.array.Array,
+    out_bits_dev: pyopencl.array.Array,
+    out_scales_dev: pyopencl.array.Array,
     *,
     accumulate: bool = False,
     transform: str = "auto",
@@ -473,12 +473,12 @@ def scatter_pack_fp16_boxes(
 
 def transpose_3d_batch(
     queue: cl.CommandQueue,
-    src_dev: cla.Array,
+    src_dev: pyopencl.array.Array,
     *,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Transpose a batch of ``(M, q, q)`` matrices on device without host sync."""
     cl, cla = _require_pyopencl()
     src_arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
@@ -513,20 +513,20 @@ def transpose_3d_batch(
 
 def dmk_real_contract_axis(
     queue: cl.CommandQueue,
-    x_dev: cla.Array,
-    mat_dev: cla.Array,
-    mat_t_dev: cla.Array | None,
+    x_dev: pyopencl.array.Array,
+    mat_dev: pyopencl.array.Array,
+    mat_t_dev: pyopencl.array.Array | None,
     n_batch: int,
     outer_per_batch: int,
     n_in_val: int,
     n_out_val: int,
     inner_val: int,
     *,
-    out_dev: cla.Array | None = None,
+    out_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Batched real 1D contraction (vectorized CPU or GPU ``contract_axis``)."""
     _, cla = _require_pyopencl()
     transform_kind, _ = resolve_transform_kind(queue, transform)
@@ -581,14 +581,14 @@ def dmk_real_contract_axis(
 
 def dmk_gather_octants_3d(
     queue: cl.CommandQueue,
-    src_proxy_dev: cla.Array,
-    oct_slots_dev: cla.Array,
+    src_proxy_dev: pyopencl.array.Array,
+    oct_slots_dev: pyopencl.array.Array,
     *,
-    src_scales_dev: cla.Array | None = None,
+    src_scales_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Gather 8 octant children for a parent batch into ``(nb, ch, 2,p,2,p,2,p)``."""
     _, cla = _require_pyopencl()
     n_b = int(oct_slots_dev.shape[0])
@@ -635,11 +635,11 @@ def dmk_gather_octants_3d(
 
 def dmk_scatter_octants_3d(
     queue: cl.CommandQueue,
-    in_oct_dev: cla.Array,
-    oct_slots_dev: cla.Array,
-    out_proxy_dev: cla.Array,
+    in_oct_dev: pyopencl.array.Array,
+    oct_slots_dev: pyopencl.array.Array,
+    out_proxy_dev: pyopencl.array.Array,
     *,
-    out_scales_dev: cla.Array | None = None,
+    out_scales_dev: pyopencl.array.Array | None = None,
     accumulate: bool = True,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
@@ -699,17 +699,17 @@ def dmk_scatter_octants_3d(
 
 def dmk_gather_octant_leaves_3d(
     queue: cl.CommandQueue,
-    charges_tree_dev: cla.Array,
-    weights_tree_dev: cla.Array | None,
-    oct_gidx_dev: cla.Array,
+    charges_tree_dev: pyopencl.array.Array,
+    weights_tree_dev: pyopencl.array.Array | None,
+    oct_gidx_dev: pyopencl.array.Array,
     *,
     q_order: int,
-    leaf_f16: tuple[cla.Array, cla.Array] | None = None,
-    oct_lpos_dev: cla.Array | None = None,
+    leaf_f16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None = None,
+    oct_lpos_dev: pyopencl.array.Array | None = None,
     transform: str = "auto",
     wait_for: Sequence[cl.Event] | None = None,
     allocator: Any | None = None,
-) -> tuple[cla.Array, cl.Event]:
+) -> tuple[pyopencl.array.Array, cl.Event]:
     """Gather 8 octant leaves for a parent chunk into ``(nb, ch, 2,q,2,q,2,q)``."""
     _, cla = _require_pyopencl()
     n_b = int(oct_gidx_dev.shape[0])
@@ -820,9 +820,9 @@ def dmk_gather_octant_leaves_3d(
 
 def dmk_scatter_octant_leaves_3d(
     queue: cl.CommandQueue,
-    in_oct_dev: cla.Array,
-    oct_gidx_dev: cla.Array,
-    out_pot_tree_dev: cla.Array,
+    in_oct_dev: pyopencl.array.Array,
+    oct_gidx_dev: pyopencl.array.Array,
+    out_pot_tree_dev: pyopencl.array.Array,
     *,
     q_order: int,
     transform: str = "auto",

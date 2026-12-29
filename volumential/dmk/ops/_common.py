@@ -15,7 +15,7 @@ from volumential._runtime.schedule import parallel_2d
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array as cla
+    import pyopencl.array
 
 
 def _ops_attr(name: str, default: Any) -> Any:
@@ -81,10 +81,12 @@ pairs = Ragged("pairs")
 _CPU_FUSED_SOG_SELF_CAP = 64 * 1024
 
 
-_SOG_TRANSPOSE_PERM_CACHE: dict[int, dict[int, cla.Array]] = {}
+_SOG_TRANSPOSE_PERM_CACHE: dict[int, dict[int, pyopencl.array.Array]] = {}
 
 
-def _get_sog_transpose_perm_dev(queue: cl.CommandQueue, q: int) -> cla.Array:
+def _get_sog_transpose_perm_dev(
+    queue: cl.CommandQueue, q: int
+) -> pyopencl.array.Array:
     """Return cached device int32 transpose permutation for ``(q, q)`` matrices."""
     _, cla = _require_pyopencl()
     ctx = queue.context
