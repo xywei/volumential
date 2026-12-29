@@ -48,8 +48,6 @@ from loopty import (
 )
 from loopty.math import abs as l_abs, exp, fmax, fmin, sqrt, where
 
-from volumential._runtime.native_c_backend import compile_native_c_kernel
-
 
 (
     _m_p,
@@ -79,6 +77,7 @@ from volumential._runtime.native_c_backend import compile_native_c_kernel
     _n_int_p,
     _n_ph_p,
     _n_pw_p,
+    _n_kx_p,
     _n_hf_p,
     _n_hz_p,
     _n_xy_pw_p,
@@ -99,7 +98,7 @@ from volumential._runtime.native_c_backend import compile_native_c_kernel
     "m_p n_p k_p q_p q2_p qo_p n_sh_p n_al_p n_gl_p "
     "n_s0_p n_s1_p n_s2_p n_m_p rank_p n_grp_p n_lv_p n_bx_p n_q3_p "
     "ord_p ord1_p n_in_p n_out_p n_oth_p n_par_p n_int_p "
-    "n_ph_p n_pw_p n_hf_p n_hz_p n_xy_pw_p n_lam_p n_ch_p n_chre_p n_chim_p "
+    "n_ph_p n_pw_p n_kx_p n_hf_p n_hz_p n_xy_pw_p n_lam_p n_ch_p n_chre_p n_chim_p "
     "n_exp_p k_ev_p k_od_p n_sl_p n_mk_p n_tgt_p n_phi_p n_xy_p n_shift_p"
 )
 
@@ -1912,8 +1911,8 @@ def pareto_dmk_pw_shift_x_kernel(
 
 @kernel
 def pareto_dmk_pw_shift_y_kernel(
-    pw_in_re: Arr[Fin[_n_s1_p], Fin[_n_pw_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_in_im: Arr[Fin[_n_s1_p], Fin[_n_pw_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
+    pw_in_re: Arr[Fin[_n_s1_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
+    pw_in_im: Arr[Fin[_n_s1_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
     yp_idx: Arr[Fin[_n_s2_p], Fin[_n_s1_p]],  # pyright: ignore
     yp_sc: Arr[Fin[_n_s2_p], _T_p],  # pyright: ignore
     ys_idx: Arr[Fin[_n_s2_p], Fin[_n_s1_p]],  # pyright: ignore
@@ -1922,8 +1921,8 @@ def pareto_dmk_pw_shift_y_kernel(
     yn_sc: Arr[Fin[_n_s2_p], _T_p],  # pyright: ignore
     sh_re: Arr[Fin[_n_pw_p], _T_p],  # pyright: ignore
     sh_im: Arr[Fin[_n_pw_p], _T_p],  # pyright: ignore
-    pw_out_re: Arr[Fin[_n_s2_p], Fin[_n_pw_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_out_im: Arr[Fin[_n_s2_p], Fin[_n_pw_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
+    pw_out_re: Arr[Fin[_n_s2_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
+    pw_out_im: Arr[Fin[_n_s2_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
 ):
     """DMK Stage-2b 1D plane-wave Y-shift from ``S1`` to ``S2``."""
     for b in yp_idx.dom:
@@ -2644,50 +2643,35 @@ def _get_pareto_aot_lib() -> Any:
     if cached is not None:
         return cached
 
-    from loopty.backends.aot import AOTLibrary, build_library
+    from loopty.backends.aot import build_library
 
-    from volumential._native.builder import verify_bundle_manifest
+    from volumential._native.builder import atomic_build_and_load_aot_library
 
     lib_name = f"volumential_pareto_f64_{digest}"
     out_dir = _pareto_aot_cache_dir() / lib_name
-    manifest_path = out_dir / "manifest.json"
-    so_candidates = [
-        out_dir / f"lib{lib_name}.so",
-        out_dir / f"lib{lib_name}.dylib",
-    ]
-    existing_so = next((p for p in so_candidates if p.is_file()), None)
-    if existing_so is not None and manifest_path.is_file():
-        try:
-            verify_bundle_manifest(manifest_path)
-            lib = AOTLibrary.load(
-                existing_so, manifest_path=manifest_path, verify_sha256=True
-            )
-            _PARETO_AOT_LIB_CACHE[digest] = lib
-            return lib
-        except Exception:
-            pass
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    art = build_library(
-        _build_pareto_runtime_aot_specs(),
+    def _build_into(stage_dir: Path) -> Any:
+        try:
+            return build_library(
+                _build_pareto_runtime_aot_specs(),
+                stage_dir,
+                name=lib_name,
+                target="c",
+                openmp=True,
+                opt_level=3,
+                march_native=True,
+                verify_readback=True,
+                build_shared=True,
+                build_static=False,
+            )
+        finally:
+            pareto_schedule.cache_clear()
+
+    lib = atomic_build_and_load_aot_library(
         out_dir,
-        name=lib_name,
-        target="c",
-        openmp=True,
-        opt_level=3,
-        march_native=True,
-        verify_readback=True,
-        build_shared=True,
-        build_static=False,
-    )
-    verify_bundle_manifest(art.manifest_path)
-    if art.shared_lib_path is None:
-        raise RuntimeError(
-            f"AOT build for {lib_name!r} did not produce a shared library"
-        )
-    lib = AOTLibrary.load(
-        art.shared_lib_path,
-        manifest_path=art.manifest_path,
+        lib_name,
+        _build_into,
+        auto_build=True,
         verify_sha256=True,
     )
     _PARETO_AOT_LIB_CACHE[digest] = lib
@@ -2711,6 +2695,8 @@ def native_c_pareto_kernel(
                 return getattr(_get_pareto_aot_lib(), aot_name)
             except Exception:
                 pass
+
+    from volumential._runtime.native_c_backend import compile_native_c_kernel
 
     kern = _specialize_pareto_kernel(
         kind, dtype_str, accumulate=accumulate, is_yukawa=is_yukawa

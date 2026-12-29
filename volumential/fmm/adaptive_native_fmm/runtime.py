@@ -69,48 +69,33 @@ def _get_adaptive_aot_lib() -> Any:
     if cached is not None:
         return cached
 
-    from loopty.backends.aot import AOTLibrary, build_library
+    from loopty.backends.aot import build_library
 
-    from volumential._native.builder import verify_bundle_manifest
+    from volumential._native.builder import atomic_build_and_load_aot_library
 
     out_dir = _cache_dir() / f"v1_{key}"
-    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lib_name = "adaptive_native_fmm"
-    so_path = out_dir / f"lib{lib_name}{_SHARED_LIB_SUFFIX}"
-    manifest_path = out_dir / "manifest.json"
 
-    if so_path.is_file() and manifest_path.is_file():
-        try:
-            verify_bundle_manifest(manifest_path)
-            lib = AOTLibrary.load(
-                so_path, manifest_path=manifest_path, verify_sha256=True
-            )
-            _ADAPTIVE_AOT_CACHE[key] = lib
-            return lib
-        except Exception:
-            pass
-
-    mod = _get_adaptive_kernels_mod()
-    art = build_library(
-        mod.build_adaptive_fmm_aot_kernels("c"),
-        out_dir,
-        name=lib_name,
-        target="c",
-        openmp=True,
-        opt_level=3,
-        march_native=True,
-        verify_readback=True,
-        build_shared=True,
-        external_modules=mod.build_adaptive_fmm_external_modules("c"),
-    )
-    verify_bundle_manifest(art.manifest_path)
-    if art.shared_lib_path is None:
-        raise RuntimeError(
-            f"AOT build for {lib_name!r} did not produce a shared library"
+    def _build_into(stage_dir: Path) -> Any:
+        mod = _get_adaptive_kernels_mod()
+        return build_library(
+            mod.build_adaptive_fmm_aot_kernels("c"),
+            stage_dir,
+            name=lib_name,
+            target="c",
+            openmp=True,
+            opt_level=3,
+            march_native=True,
+            verify_readback=True,
+            build_shared=True,
+            external_modules=mod.build_adaptive_fmm_external_modules("c"),
         )
-    lib = AOTLibrary.load(
-        art.shared_lib_path,
-        manifest_path=art.manifest_path,
+
+    lib = atomic_build_and_load_aot_library(
+        out_dir,
+        lib_name,
+        _build_into,
+        auto_build=True,
         verify_sha256=True,
     )
     _ADAPTIVE_AOT_CACHE[key] = lib

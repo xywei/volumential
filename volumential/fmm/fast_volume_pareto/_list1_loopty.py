@@ -137,20 +137,23 @@ def _apply_laplacian_loopty_impl(self: Any, f_boxes: np.ndarray) -> np.ndarray:
         f"sog_parity_rot_{suf}", "<f8", accumulate=False, parallel=(n0 >= 4)
     )
     f4 = f_boxes.reshape(n0, q, q, q)
-    t_x = np.empty((n0, q2, q), dtype=np.float64)
-    k_rot(f4.reshape(n0, q, q2), self._d2_e, self._d2_o, t_x)
-    lx = t_x.reshape(n0, q, q, q).transpose(0, 3, 1, 2)
+    tmp = np.empty((n0, q2, q), dtype=np.float64)
+    k_rot(f4.reshape(n0, q, q2), self._d2_e, self._d2_o, tmp)
+    out = np.ascontiguousarray(
+        tmp.reshape(n0, q, q, q).transpose(0, 3, 1, 2)
+    )
 
-    f_y = np.ascontiguousarray(f4.transpose(0, 2, 3, 1)).reshape(n0, q, q2)
-    t_y = np.empty((n0, q2, q), dtype=np.float64)
-    k_rot(f_y, self._d2_e, self._d2_o, t_y)
-    ly = t_y.reshape(n0, q, q, q).transpose(0, 2, 3, 1)
+    f_perm = np.ascontiguousarray(f4.transpose(0, 2, 3, 1)).reshape(n0, q, q2)
+    k_rot(f_perm, self._d2_e, self._d2_o, tmp)
+    del f_perm
+    out += tmp.reshape(n0, q, q, q).transpose(0, 2, 3, 1)
 
-    f_z = np.ascontiguousarray(f4.transpose(0, 3, 1, 2)).reshape(n0, q, q2)
-    t_z = np.empty((n0, q2, q), dtype=np.float64)
-    k_rot(f_z, self._d2_e, self._d2_o, t_z)
-    lz = t_z.reshape(n0, q, q, q)
-    return np.ascontiguousarray((lx + ly + lz).reshape(n0, self.n_q))
+    f_perm = np.ascontiguousarray(f4.transpose(0, 3, 1, 2)).reshape(n0, q, q2)
+    k_rot(f_perm, self._d2_e, self._d2_o, tmp)
+    del f_perm
+    out += tmp.reshape(n0, q, q, q)
+    del tmp
+    return out.reshape(n0, self.n_q)
 
 
 def _apply_sparse_loopty_impl(
@@ -177,11 +180,20 @@ def _apply_sparse_loopty_impl(
         out_s0 += (out_scale * c0) * f_s0
     if c1 != 0.0 or c2 != 0.0:
         lap1 = self._apply_laplacian_loopty(f_s0)
-        if c1 != 0.0:
-            out_s0 += (out_scale * c1) * lap1
         if c2 != 0.0:
             lap2 = self._apply_laplacian_loopty(lap1)
-            out_s0 += (out_scale * c2) * lap2
+            if c1 != 0.0:
+                lap1 *= out_scale * c1
+                out_s0 += lap1
+            del lap1
+            lap2 *= out_scale * c2
+            out_s0 += lap2
+            del lap2
+        else:
+            if c1 != 0.0:
+                lap1 *= out_scale * c1
+                out_s0 += lap1
+            del lap1
 
     groups = self._get_loopty_sog_groups()
     (xp, xps, xs, xss, xn, xns), (yp, yps, ys, yss, yn, yns), (
@@ -217,7 +229,7 @@ def _apply_sparse_loopty_impl(
                 f"sog_self_batch_yz_{suf}", "<f8", parallel=True
             )
             bytes_per_ms = 2 * n0 * q3 * 8
-            ms_blk = max(1, min(n_ms, 16_000_000 // max(bytes_per_ms, 1)))
+            ms_blk = max(1, min(n_ms, 4_000_000 // max(bytes_per_ms, 1)))
             ones_s = np.ones(ms_blk, dtype=np.float64)
             b1_flat = np.empty(ms_blk * n0 * q3, dtype=np.float64)
             b2_flat = np.empty(ms_blk * n0 * q3, dtype=np.float64)
@@ -244,6 +256,7 @@ def _apply_sparse_loopty_impl(
                     b1,
                 )
                 k_accum(b1.reshape(nm, n0, q3), float(out_scale), out_s0)
+            del b1, b2, b1_flat, b2_flat
         else:
             k_rot_w = native_c_pareto_kernel(
                 f"sog_parity_rot_{suf}",
@@ -270,6 +283,10 @@ def _apply_sparse_loopty_impl(
                     np.ascontiguousarray(sc * o_s[ii]),
                     out_view,
                 )
+            del b1, b2
+
+    t1_shared: np.ndarray | None = None
+    t2_shared: np.ndarray | None = None
 
     # 3. Coupled dense modes (2-buffer ping-pong, single launch when <= 48 MB)
     dense_grp = groups["dense"]
@@ -285,7 +302,7 @@ def _apply_sparse_loopty_impl(
             )
             n_s12 = max(n0, n1)
             bytes_per_m = (n_s12 + n2) * q3 * 8
-            m_blk = max(1, min(n_md, 16_000_000 // max(bytes_per_m, 1)))
+            m_blk = max(1, min(n_md, 4_000_000 // max(bytes_per_m, 1)))
             ws_key = (m_blk, n_s12, n2)
             ws = self._sog_ws_cache.get(ws_key)
             if ws is None:
@@ -294,8 +311,8 @@ def _apply_sparse_loopty_impl(
                     np.empty(m_blk * n2 * q3, dtype=np.float64),
                 )
                 if (
-                    m_blk * bytes_per_m <= 16_000_000
-                    and len(self._sog_ws_cache) < 2
+                    m_blk * bytes_per_m <= 4_000_000
+                    and len(self._sog_ws_cache) < 1
                 ):
                     self._sog_ws_cache[ws_key] = ws
             t1_flat, t2_flat = ws
@@ -369,8 +386,10 @@ def _apply_sparse_loopty_impl(
                 accumulate=True,
                 parallel=(n0 >= 4),
             )
-            t1 = np.empty((n1, q2, q), dtype=np.float64)
-            t2 = np.empty((n2, q2, q), dtype=np.float64)
+            t1_shared = np.empty((n1, q2, q), dtype=np.float64)
+            t2_shared = np.empty((n2, q2, q), dtype=np.float64)
+            t1 = t1_shared
+            t2 = t2_shared
             out_view = out_s0.reshape(n0, q2, q)
             for ii in range(n_md):
                 sc = float(w_d[ii]) * float(out_scale)
@@ -433,7 +452,7 @@ def _apply_sparse_loopty_impl(
         )
         n_s12 = max(n0, n1)
         bytes_per_m = (n_s12 + n2) * q3 * 8
-        m_blk = max(1, min(n_ml, 16_000_000 // max(bytes_per_m, 1)))
+        m_blk = max(1, min(n_ml, 4_000_000 // max(bytes_per_m, 1)))
         ws_key = (m_blk, n_s12, n2)
         ws = self._sog_ws_cache.get(ws_key)
         if ws is None:
@@ -442,8 +461,8 @@ def _apply_sparse_loopty_impl(
                 np.empty(m_blk * n2 * q3, dtype=np.float64),
             )
             if (
-                m_blk * bytes_per_m <= 16_000_000
-                and len(self._sog_ws_cache) < 2
+                m_blk * bytes_per_m <= 4_000_000
+                and len(self._sog_ws_cache) < 1
             ):
                 self._sog_ws_cache[ws_key] = ws
         t1_flat, t2_flat = ws
@@ -506,6 +525,14 @@ def _apply_sparse_loopty_impl(
             )
             k_accum(t3.reshape(nm, n0, q3), float(out_scale), out_s0)
     else:
+        if groups["lowrank"]:
+            if t1_shared is None:
+                t1_shared = np.empty((n1, q2, q), dtype=np.float64)
+            if t2_shared is None:
+                t2_shared = np.empty((n2, q2, q), dtype=np.float64)
+            t1 = t1_shared
+            t2 = t2_shared
+            out_view = out_s0.reshape(n0, q2, q)
         for _rank, e_l, o_l, up_l, vp_l, un_l, vn_l, w_l in groups["lowrank"]:
             n_ml = int(w_l.size)
             k_lw = native_c_pareto_kernel(
@@ -520,9 +547,6 @@ def _apply_sparse_loopty_impl(
                 accumulate=True,
                 parallel=(n0 >= 4),
             )
-            t1 = np.empty((n1, q2, q), dtype=np.float64)
-            t2 = np.empty((n2, q2, q), dtype=np.float64)
-            out_view = out_s0.reshape(n0, q2, q)
             for ii in range(n_ml):
                 sc = float(w_l[ii]) * float(out_scale)
                 k_lw(

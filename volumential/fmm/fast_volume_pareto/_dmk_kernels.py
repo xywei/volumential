@@ -662,63 +662,163 @@ def _run_pw_level_loopty_impl(
                     del r_l, i_l
 
         # Stage 2: 3-stage colleague PW shifts + kft multiply (freeing stages)
-        pw1_r = self._dmk_tmp("s_pw1r", (n1, n_pw, n_pw * nh_s))
-        pw1_i = self._dmk_tmp("s_pw1i", (n1, n_pw, n_pw * nh_s))
-        k_sx(
-            pw0_r.reshape(n0, n_pw, n_pw * nh_s),
-            pw0_i.reshape(n0, n_pw, n_pw * nh_s),
-            xp,
-            xps,
-            xs,
-            xss,
-            xn,
-            xns,
-            sfr,
-            sfi,
-            pw1_r,
-            pw1_i,
-        )
-        del pw0_r, pw0_i
-        pw2_r = self._dmk_tmp("s_pw2r", (n2, n_pw, n_pw, nh_s))
-        pw2_i = self._dmk_tmp("s_pw2i", (n2, n_pw, n_pw, nh_s))
-        k_sy(
-            pw1_r.reshape(n1, n_pw, n_pw, nh_s),
-            pw1_i.reshape(n1, n_pw, n_pw, nh_s),
-            yp,
-            yps,
-            ys,
-            yss,
-            yn,
-            yns,
-            sfr,
-            sfi,
-            pw2_r,
-            pw2_i,
-        )
-        del pw1_r, pw1_i
-        loc_r = self._dmk_tmp("s_locr", (n0, n_pw * n_pw, nh_s))
-        loc_i = self._dmk_tmp("s_loci", (n0, n_pw * n_pw, nh_s))
         shr_s = np.ascontiguousarray(shr[kz0:kz1])
         shi_s = np.ascontiguousarray(shi[kz0:kz1])
-        kft_s = np.ascontiguousarray(kft[:, :, kz0:kz1]).reshape(
-            n_pw * n_pw, nh_s
-        )
-        k_sz(
-            pw2_r.reshape(n2, n_pw * n_pw, nh_s),
-            pw2_i.reshape(n2, n_pw * n_pw, nh_s),
-            zp,
-            zps,
-            zs,
-            zss,
-            zn,
-            zns,
-            shr_s,
-            shi_s,
-            kft_s,
-            loc_r,
-            loc_i,
-        )
-        del pw2_r, pw2_i
+        slab_shift_bytes = 32 * max_nb * n_pw * n_pw * nh_s
+        if slab_shift_bytes > 16_000_000 and n_pw > 8:
+            # Chunk Stage-2 shifts over kx and write loc in-place back into
+            # pw0_r/pw0_i so pw0+pw1 never coexist at full n_pw width.
+            bytes_per_kx = max(1, 32 * max_nb * n_pw * nh_s)
+            kx_chunk = max(1, min(n_pw, 4_000_000 // bytes_per_kx))
+            pw0_4r = pw0_r.reshape(n0, n_pw, n_pw, nh_s)
+            pw0_4i = pw0_i.reshape(n0, n_pw, n_pw, nh_s)
+            pw1_rc = np.empty((n1, kx_chunk, n_pw * nh_s), dtype=np.float64)
+            pw1_ic = np.empty((n1, kx_chunk, n_pw * nh_s), dtype=np.float64)
+            pw2_rc = np.empty((n2, kx_chunk, n_pw, nh_s), dtype=np.float64)
+            pw2_ic = np.empty((n2, kx_chunk, n_pw, nh_s), dtype=np.float64)
+            loc_rc = np.empty((n0, kx_chunk * n_pw, nh_s), dtype=np.float64)
+            loc_ic = np.empty((n0, kx_chunk * n_pw, nh_s), dtype=np.float64)
+            for kx0 in range(0, n_pw, kx_chunk):
+                kx1 = min(n_pw, kx0 + kx_chunk)
+                nkx = kx1 - kx0
+                p0_rc = np.ascontiguousarray(
+                    pw0_4r[:, kx0:kx1, :, :]
+                ).reshape(n0, nkx, n_pw * nh_s)
+                p0_ic = np.ascontiguousarray(
+                    pw0_4i[:, kx0:kx1, :, :]
+                ).reshape(n0, nkx, n_pw * nh_s)
+                pw1_rv = pw1_rc[:, :nkx, :]
+                pw1_iv = pw1_ic[:, :nkx, :]
+                if nkx < kx_chunk:
+                    pw1_rv = np.empty((n1, nkx, n_pw * nh_s), dtype=np.float64)
+                    pw1_iv = np.empty((n1, nkx, n_pw * nh_s), dtype=np.float64)
+                k_sx(
+                    p0_rc,
+                    p0_ic,
+                    xp,
+                    xps,
+                    xs,
+                    xss,
+                    xn,
+                    xns,
+                    np.ascontiguousarray(sfr[kx0:kx1]),
+                    np.ascontiguousarray(sfi[kx0:kx1]),
+                    pw1_rv,
+                    pw1_iv,
+                )
+                del p0_rc, p0_ic
+                pw2_rv = pw2_rc[:, :nkx, :, :]
+                pw2_iv = pw2_ic[:, :nkx, :, :]
+                if nkx < kx_chunk:
+                    pw2_rv = np.empty((n2, nkx, n_pw, nh_s), dtype=np.float64)
+                    pw2_iv = np.empty((n2, nkx, n_pw, nh_s), dtype=np.float64)
+                k_sy(
+                    pw1_rv.reshape(n1, nkx, n_pw, nh_s),
+                    pw1_iv.reshape(n1, nkx, n_pw, nh_s),
+                    yp,
+                    yps,
+                    ys,
+                    yss,
+                    yn,
+                    yns,
+                    sfr,
+                    sfi,
+                    pw2_rv,
+                    pw2_iv,
+                )
+                loc_rv = loc_rc[:, : nkx * n_pw, :]
+                loc_iv = loc_ic[:, : nkx * n_pw, :]
+                if nkx < kx_chunk:
+                    loc_rv = np.empty(
+                        (n0, nkx * n_pw, nh_s), dtype=np.float64
+                    )
+                    loc_iv = np.empty(
+                        (n0, nkx * n_pw, nh_s), dtype=np.float64
+                    )
+                kft_c = np.ascontiguousarray(
+                    kft[kx0:kx1, :, kz0:kz1]
+                ).reshape(nkx * n_pw, nh_s)
+                k_sz(
+                    pw2_rv.reshape(n2, nkx * n_pw, nh_s),
+                    pw2_iv.reshape(n2, nkx * n_pw, nh_s),
+                    zp,
+                    zps,
+                    zs,
+                    zss,
+                    zn,
+                    zns,
+                    shr_s,
+                    shi_s,
+                    kft_c,
+                    loc_rv,
+                    loc_iv,
+                )
+                pw0_4r[:, kx0:kx1, :, :] = loc_rv.reshape(
+                    n0, nkx, n_pw, nh_s
+                )
+                pw0_4i[:, kx0:kx1, :, :] = loc_iv.reshape(
+                    n0, nkx, n_pw, nh_s
+                )
+            del pw1_rc, pw1_ic, pw2_rc, pw2_ic, loc_rc, loc_ic
+            loc_r = pw0_4r.reshape(n0, n_pw * n_pw, nh_s)
+            loc_i = pw0_4i.reshape(n0, n_pw * n_pw, nh_s)
+            del pw0_r, pw0_i, pw0_4r, pw0_4i
+        else:
+            pw1_r = self._dmk_tmp("s_pw1r", (n1, n_pw, n_pw * nh_s))
+            pw1_i = self._dmk_tmp("s_pw1i", (n1, n_pw, n_pw * nh_s))
+            k_sx(
+                pw0_r.reshape(n0, n_pw, n_pw * nh_s),
+                pw0_i.reshape(n0, n_pw, n_pw * nh_s),
+                xp,
+                xps,
+                xs,
+                xss,
+                xn,
+                xns,
+                sfr,
+                sfi,
+                pw1_r,
+                pw1_i,
+            )
+            del pw0_r, pw0_i
+            pw2_r = self._dmk_tmp("s_pw2r", (n2, n_pw, n_pw, nh_s))
+            pw2_i = self._dmk_tmp("s_pw2i", (n2, n_pw, n_pw, nh_s))
+            k_sy(
+                pw1_r.reshape(n1, n_pw, n_pw, nh_s),
+                pw1_i.reshape(n1, n_pw, n_pw, nh_s),
+                yp,
+                yps,
+                ys,
+                yss,
+                yn,
+                yns,
+                sfr,
+                sfi,
+                pw2_r,
+                pw2_i,
+            )
+            del pw1_r, pw1_i
+            loc_r = self._dmk_tmp("s_locr", (n0, n_pw * n_pw, nh_s))
+            loc_i = self._dmk_tmp("s_loci", (n0, n_pw * n_pw, nh_s))
+            kft_s = np.ascontiguousarray(kft[:, :, kz0:kz1]).reshape(
+                n_pw * n_pw, nh_s
+            )
+            k_sz(
+                pw2_r.reshape(n2, n_pw * n_pw, nh_s),
+                pw2_i.reshape(n2, n_pw * n_pw, nh_s),
+                zp,
+                zps,
+                zs,
+                zss,
+                zn,
+                zns,
+                shr_s,
+                shi_s,
+                kft_s,
+                loc_r,
+                loc_i,
+            )
+            del pw2_r, pw2_i
 
         # Stage 3: PW slab -> proxy / leaf potential accumulation
         if int_contig:
