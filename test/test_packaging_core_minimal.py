@@ -59,6 +59,17 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential._runtime.precision",
     "volumential.solvers",
     "volumential.solvers.mixed_precision",
+    "volumential.dmk",
+    "volumential.dmk.kernels",
+    "volumential.dmk.splitting",
+    "volumential.dmk._native_c",
+    "volumential.dmk.ops",
+    "volumential.dmk.fast_ops",
+    "volumential.dmk.box_dmk",
+    "volumential.dmk.solver",
+    "volumential.dmk.volume_list1",
+    "volumential.dmk.flatiron_bdmk",
+    "volumential.dmk.pydmk_backend",
     "volumential.fmm",
     "volumential.fmm.adaptive_native_fmm",
     "volumential.fmm.classical_kernels_native",
@@ -68,6 +79,13 @@ _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential.fmm.fast_volume_pareto",
     "volumential.fmm.bbq_fast_eval",
     "volumential.fmm.universal_target_specific",
+    "volumential.fmm.unified_boxcode",
+    "volumential.fmm.unified_boxcode.windows",
+    "volumential.fmm.unified_boxcode._local_ball_kernels",
+    "volumential.fmm.unified_boxcode.kernels",
+    "volumential.fmm.unified_boxcode.proxy_list1",
+    "volumential.fmm.unified_boxcode.solver",
+    "volumential.fmm.unified_boxcode.local_ball_layer",
 )
 
 
@@ -222,6 +240,20 @@ checks = (
         lambda: getattr(volumential, "VolumePotentialSource"),
         "volumential[",
     ),
+    (
+        "unified_boxcode.UnifiedBoxCodeSolver(backend='opencl')",
+        lambda: importlib.import_module(
+            "volumential.fmm.unified_boxcode"
+        ).make_unified_boxcode_solver(None, dim=2, backend="opencl"),
+        "volumential[gpu]",
+    ),
+    (
+        "dmk.ops.dmk_permute_channels",
+        lambda: importlib.import_module(
+            "volumential.dmk.ops"
+        ).dmk_permute_channels(None, None, None),
+        "volumential[gpu]",
+    ),
 )
 for label, fn, expected_hint in checks:
     try:
@@ -353,3 +385,208 @@ print(
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "SMOKE_OK" in proc.stdout
+
+
+def test_core_only_subprocess_dmk_and_unified_boxcode_cpu_smoke() -> None:
+    """Box-DMK and Unified Boxcode run CPU ``loopty-c`` without optional libs."""
+    script = f"""
+import itertools
+import sys
+from types import SimpleNamespace
+
+for mod_name in {_BLOCKED_OPTIONAL_MODULES!r}:
+    sys.modules[mod_name] = None
+
+import numpy as np
+from numpy.polynomial.legendre import leggauss
+from scipy.special import exp1
+
+from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
+from volumential.fmm.unified_boxcode import (
+    apply_direct_list1,
+    apply_proxy_list1,
+    build_box_partition,
+    build_proxy_list1_plan,
+    eval_free_space_kernel,
+    make_unified_boxcode_solver,
+)
+
+# 1. Box-DMK 2D CPU loopty-c solve on a pure-NumPy uniform quadtree
+dim = 2
+nlevels = 2
+q_order = 6
+root_extent = 2.0
+q_x, _ = leggauss(q_order)
+q_grids = np.meshgrid(*([q_x] * dim), indexing="ij")
+q_ref = np.stack([g.ravel() for g in q_grids], axis=0)
+n_q = q_order ** dim
+
+box_levels = []
+box_centers = []
+box_child_ids = []
+box_source_starts = []
+box_source_counts = []
+sources_list = []
+
+queue_boxes = [(0, np.zeros(dim, dtype=np.float64))]
+idx = 0
+while idx < len(queue_boxes):
+    lev, ctr = queue_boxes[idx]
+    box_levels.append(lev)
+    box_centers.append(ctr)
+    if lev < nlevels:
+        h_child = root_extent * (0.5 ** (lev + 1))
+        cids = []
+        for bits in itertools.product((-0.5, 0.5), repeat=dim):
+            c_idx = len(queue_boxes)
+            c_ctr = ctr + np.array(bits, dtype=np.float64) * h_child
+            queue_boxes.append((lev + 1, c_ctr))
+            cids.append(c_idx)
+        box_child_ids.append(cids)
+        box_source_starts.append(0)
+        box_source_counts.append(0)
+    else:
+        h = root_extent * (0.5 ** lev)
+        start = len(sources_list) * n_q
+        sources_list.append(ctr[:, None] + 0.5 * h * q_ref)
+        box_child_ids.append([0] * (1 << dim))
+        box_source_starts.append(start)
+        box_source_counts.append(n_q)
+    idx += 1
+
+sources = np.concatenate(sources_list, axis=1)
+n_pts = sources.shape[1]
+tree = SimpleNamespace(
+    root_extent=root_extent,
+    box_levels=np.array(box_levels, dtype=np.int32),
+    box_centers=np.stack(box_centers, axis=1),
+    box_child_ids=np.array(box_child_ids, dtype=np.int32).T,
+    box_source_starts=np.array(box_source_starts, dtype=np.int64),
+    box_source_counts_nonchild=np.array(box_source_counts, dtype=np.int32),
+    nsources=n_pts,
+    sources=tuple(np.ascontiguousarray(sources[a]) for a in range(dim)),
+    user_source_ids=np.arange(n_pts, dtype=np.int64),
+    sorted_target_ids=np.arange(n_pts, dtype=np.int64),
+)
+
+a = 0.25
+r2 = np.sum(sources ** 2, axis=0)
+f = np.exp(-r2 / (a * a))
+kernel = LaplaceDMKKernel(dim=dim)
+dmk_solver = make_box_dmk_solver(
+    None, tree, kernel, eps=1e-7, q_order=q_order, backend="loopty-c"
+)
+u_dmk = dmk_solver.evaluate(f)
+u_exact = -(a * a / 4.0) * (np.log(r2) + exp1(r2 / (a * a)))
+dmk_err = float(np.linalg.norm(u_dmk - u_exact) / np.linalg.norm(u_exact))
+assert np.all(np.isfinite(u_dmk)), "Box-DMK produced non-finite values"
+assert dmk_err < 5e-5, f"Box-DMK 2D CPU rel error too large: {{dmk_err:.3e}}"
+
+# Verify Box-DMK OpenCL request raises actionable ImportError
+try:
+    make_box_dmk_solver(
+        None, tree, kernel, eps=1e-7, q_order=q_order, backend="opencl"
+    )
+except ImportError as exc:
+    assert "volumential[gpu]" in str(exc), f"Missing extra hint: {{exc}}"
+else:
+    raise AssertionError("Box-DMK backend='opencl' unexpectedly succeeded")
+
+# 2. Unified Boxcode 2D CPU loopty-c solve (level=2 proxy_windowed + CPU far-field)
+rng = np.random.default_rng(2026)
+pts2 = rng.uniform(-1.0, 1.0, size=(160, 2))
+w2 = rng.standard_normal(160)
+diff = pts2[:, None, :] - pts2[None, :, :]
+dist = np.linalg.norm(diff, axis=-1)
+nz = dist > 1e-14
+safe = np.where(nz, dist, 1.0)
+u_ref2 = (
+    np.where(
+        nz,
+        eval_free_space_kernel(safe, dim=2, kernel_type="laplace", param=0.0),
+        0.0,
+    )
+    @ w2
+)
+
+ub_proxy = make_unified_boxcode_solver(
+    None,
+    dim=2,
+    tol=1e-6,
+    kernel_type="laplace",
+    level=2,
+    list1_mode="proxy_windowed",
+    backend="loopty-c",
+)
+res_proxy = ub_proxy.solve_points(pts2, w2)
+ub_proxy_err = float(
+    np.linalg.norm(res_proxy.potential - u_ref2) / np.linalg.norm(u_ref2)
+)
+assert res_proxy.backend_used == "loopty-c"
+assert ub_proxy_err < 5e-6, (
+    f"Unified Boxcode 2D proxy_windowed rel error too large: {{ub_proxy_err:.3e}}"
+)
+
+ub_direct = make_unified_boxcode_solver(
+    None,
+    dim=2,
+    tol=1e-6,
+    kernel_type="laplace",
+    level=1,
+    list1_mode="direct_p2p",
+    backend="loopty-c",
+)
+res_direct = ub_direct.solve_points(pts2, w2)
+ub_direct_err = float(
+    np.linalg.norm(res_direct.potential - u_ref2) / np.linalg.norm(u_ref2)
+)
+assert ub_direct_err < 1e-12, (
+    f"Unified Boxcode 2D direct_p2p rel error too large: {{ub_direct_err:.3e}}"
+)
+
+# Verify Unified Boxcode OpenCL requests raise actionable ImportError
+part = build_box_partition(
+    pts2 + 1.04,
+    level=1,
+    domain_lo=np.zeros(2, dtype=np.float64),
+    domain_width=2.08,
+)
+plan = build_proxy_list1_plan(part, tol=1e-6, kernel_type="laplace")
+for label, fn in (
+    (
+        "make_unified_boxcode_solver(opencl)",
+        lambda: make_unified_boxcode_solver(None, dim=2, backend="opencl"),
+    ),
+    (
+        "apply_proxy_list1(opencl)",
+        lambda: apply_proxy_list1(part, plan, w2[part.order], backend="opencl"),
+    ),
+    (
+        "apply_direct_list1(opencl)",
+        lambda: apply_direct_list1(part, w2[part.order], backend="opencl"),
+    ),
+):
+    try:
+        fn()
+    except ImportError as exc:
+        assert "volumential[gpu]" in str(exc), f"{{label}} missing hint: {{exc}}"
+    else:
+        raise AssertionError(f"{{label}} unexpectedly succeeded")
+
+assert sys.modules.get("pyopencl") is None
+print(
+    f"DMK_UB_CPU_OK dmk_err={{dmk_err:.2e}} "
+    f"ub_proxy_err={{ub_proxy_err:.2e}} ub_direct_err={{ub_direct_err:.2e}}"
+)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Core-only DMK / Unified Boxcode CPU smoke failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "DMK_UB_CPU_OK" in proc.stdout

@@ -36,16 +36,13 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import product
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from loopty import Rows
 from numpy.polynomial.chebyshev import cheb2poly, chebfit, chebpts1
 from scipy import special
 from scipy.spatial.distance import cdist
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.device import to_host
 from volumential.fmm.unified_boxcode.kernels import (
@@ -83,6 +80,23 @@ from volumential.fmm.unified_boxcode.windows import (
     eval_free_space_kernel,
     select_window_parameters,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL List-1 ops."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 List1Mode = Literal["auto", "proxy_windowed", "direct_p2p"]
@@ -1190,6 +1204,7 @@ def _run_gemm_opencl(
     queue: cl.CommandQueue, transform: str, mat_a: np.ndarray, mat_b: np.ndarray
 ) -> np.ndarray:
     """Execute Loopty OpenCL dense GEMM on *queue*."""
+    _, cla = _require_pyopencl()
     m_rows, _ = mat_a.shape
     _, n_cols = mat_b.shape
     a_dev = to_cl(queue, mat_a)
@@ -1278,6 +1293,7 @@ def _apply_real_smooth_orbits(
         u_pad = _run_gemm_opencl(queue, transform, q_sub, blk_pad)
         u_modes[:, s0:s1] += u_pad[:, :bsz]
 
+    _, cla = _require_pyopencl()
     q_dev = to_cl(queue, q_modes)
     u_dev = to_cl(queue, u_modes)
     for canon, ops in plan.canon_groups.items():
@@ -1419,6 +1435,7 @@ def _run_anterp_real(
             )
         return q_out
 
+    _, cla = _require_pyopencl()
     assert queue is not None
     dt = np.dtype(np.float64)
     offs_dev = to_cl(queue, partition.box_offsets)
@@ -1525,6 +1542,7 @@ def _run_interp_real(
         for a in range(dim)
     ]
 
+    _, cla = _require_pyopencl()
     assert queue is not None
     dt = np.dtype(np.float64)
     offs_dev = to_cl(queue, partition.box_offsets)
@@ -1863,6 +1881,12 @@ def apply_proxy_list1(
     ``(n_pts, n_rhs)`` weight arrays.  Even for complex Helmholtz, the
     short-range micro-core kernel is purely real.
     """
+    if backend == "opencl":
+        _require_pyopencl()
+        if queue is None:
+            raise ValueError(
+                "apply_proxy_list1(backend='opencl') requires an OpenCL queue."
+            )
     is_mrhs = weights_sorted.ndim == 2
     is_cplx_w = bool(np.iscomplexobj(weights_sorted))
     is_cplx_k = plan.window.is_complex
@@ -2161,6 +2185,12 @@ def apply_direct_list1(
     so local-ball singular quadrature can handle :math:`r < r_{\\mathrm{ball}}`
     exclusively.
     """
+    if backend == "opencl":
+        _require_pyopencl()
+        if queue is None:
+            raise ValueError(
+                "apply_direct_list1(backend='opencl') requires an OpenCL queue."
+            )
     t0 = time.perf_counter()
     dim = partition.dim
     if min_r is not None and min_r < 0.0:
@@ -2602,6 +2632,7 @@ def apply_direct_list1(
             )
             return out_re, out_im
 
+        _, cla = _require_pyopencl()
         assert queue is not None
         cnbr_dev = Rows(
             to_cl(queue, np.asarray(cg.chunk_nbrs.values)),

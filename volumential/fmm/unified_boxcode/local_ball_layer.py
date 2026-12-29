@@ -47,7 +47,7 @@ import types
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import product
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 from loopty import Rows
@@ -55,13 +55,8 @@ from numpy.polynomial.legendre import leggauss
 from scipy import special
 from scipy.spatial import KDTree as cKDTree
 
-import pyopencl as cl
-from boxtree import make_tree_of_boxes_root
-from sumpy.array_context import PyOpenCLArrayContext
-
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import native_c_available
-from volumential.fmm.taylor_m2l import TaylorM2LConfig, TaylorM2LFarFieldEngine
 from volumential.fmm.unified_boxcode._local_ball_kernels import (
     compile_cheb_grad_interp_c,
     compile_cheb_val_deriv_table_c,
@@ -106,10 +101,10 @@ from volumential.fmm.unified_boxcode.windows import (
     eval_free_space_kernel,
     select_window_parameters,
 )
-from volumential.mesh.tree import (
-    _build_tob_from_keys,
-    build_particle_tree_from_box_tree,
-)
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
 
 
 LayerKernelKind = Literal["laplace", "yukawa", "helmholtz", "stokeslet"]
@@ -1874,6 +1869,24 @@ class SparseSurfaceFarFieldBridge:
                 keys_set.add((lv, tuple(v >> shift for v in t)))
         ordered_keys = sorted(keys_set)
 
+        try:
+            from boxtree import make_tree_of_boxes_root
+            from sumpy.array_context import PyOpenCLArrayContext
+
+            from volumential.fmm.taylor_m2l import (
+                TaylorM2LConfig,
+                TaylorM2LFarFieldEngine,
+            )
+            from volumential.mesh.tree import (
+                _build_tob_from_keys,
+                build_particle_tree_from_box_tree,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "Install volumential[gpu] (or volumential[inducer]) for "
+                "OpenCL/boxtree support required by SparseSurfaceFarFieldBridge."
+            ) from exc
+
         root_tob = make_tree_of_boxes_root(
             (
                 np.zeros(self.dim, dtype=np.float64),
@@ -2904,7 +2917,7 @@ class LocalBallLayerSolver:
 
     def __init__(
         self,
-        queue: cl.CommandQueue,
+        queue: cl.CommandQueue | None,
         mesh: CurvePanelMesh2D | SurfacePanelMesh3D,
         config: LocalBallLayerConfig | None = None,
     ) -> None:
@@ -3099,9 +3112,14 @@ class LocalBallLayerSolver:
             )
 
         # Build sparse occupied-only TaylorM2L far-field bridge
+        if self.level >= 2 and queue is None:
+            raise ValueError(
+                "LocalBallLayerSolver(level >= 2) requires an OpenCL queue "
+                "for SparseSurfaceFarFieldBridge (or level=1 for pure-CPU)."
+            )
         self.far_bridge: SparseSurfaceFarFieldBridge | None = (
             SparseSurfaceFarFieldBridge(
-                queue,
+                cast(Any, queue),
                 self.partition,
                 q_far=self.q_far,
                 tol=self.config.tol,

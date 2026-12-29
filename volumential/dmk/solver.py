@@ -11,17 +11,15 @@ from __future__ import annotations
 
 import itertools
 import math
+import sys
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
-import pyopencl.tools as cl_tools
 from modepy import LegendreGaussQuadrature
 
 from volumential._runtime.device import (
@@ -82,6 +80,45 @@ from volumential.dmk.splitting import DMKPlanSpec
 from volumential.mesh.lagrange import evaluate_lagrange_basis_1d_all
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array as cla
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl.array.Array`` without importing ``pyopencl``."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL DMK execution."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
+
+
+def _require_pyopencl_tools() -> Any:
+    """Lazily import ``pyopencl.tools`` for OpenCL memory pools."""
+    try:
+        import pyopencl.tools as cl_tools_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_tools_mod
+
+
 #: Below this leaf count, small-tree setup uses vectorized NumPy instead of OpenCL kernels.
 _SMALL_TREE_LEAF_THRESHOLD = 1024
 
@@ -103,9 +140,12 @@ def _ctx_dev_bucket(queue: cl.CommandQueue) -> dict[Any, Any]:
     return bucket
 
 
-def _upload_host(queue: cl.CommandQueue, arr: np.ndarray) -> cla.Array:
-    """Upload a host array via ``COPY_HOST_PTR`` to avoid blocking queue roundtrips."""
+def _upload_host(queue: cl.CommandQueue | None, arr: np.ndarray) -> Any:
+    """Upload a host array via ``COPY_HOST_PTR``, or keep contiguous on host if *queue* is ``None``."""
     c_arr = np.ascontiguousarray(arr)
+    if queue is None:
+        return c_arr
+    cl, cla = _require_pyopencl()
     if c_arr.nbytes == 0:
         return cla.empty(queue, c_arr.shape, dtype=c_arr.dtype)
     buf = cl.Buffer(
@@ -116,16 +156,20 @@ def _upload_host(queue: cl.CommandQueue, arr: np.ndarray) -> cla.Array:
     return cla.Array(queue, c_arr.shape, c_arr.dtype, data=buf)
 
 
-def _upload_2d_with_t_cache(queue: cl.CommandQueue, mat: np.ndarray) -> cla.Array:
+def _upload_2d_with_t_cache(queue: cl.CommandQueue | None, mat: np.ndarray) -> Any:
     """Upload an immutable 2D matrix and attach its C-contiguous transpose on device."""
     mat_c = np.ascontiguousarray(mat)
+    if queue is None:
+        return mat_c
     mat_dev = _upload_host(queue, mat_c)
     mat_dev._vol_cached_t_dev = _upload_host(queue, np.ascontiguousarray(mat_c.T))  # type: ignore[attr-defined]
     return mat_dev
 
 
-def _const_i32_dev(queue: cl.CommandQueue, values: tuple[int, ...]) -> cla.Array:
+def _const_i32_dev(queue: cl.CommandQueue | None, values: tuple[int, ...]) -> Any:
     """Return a cached immutable 1D int32 device array for tiny constant index buffers."""
+    if queue is None:
+        return np.array(values, dtype=np.int32)
     bucket = _ctx_dev_bucket(queue)
     key = ("const_i32", values)
     cached = bucket.get(key)
@@ -136,15 +180,21 @@ def _const_i32_dev(queue: cl.CommandQueue, values: tuple[int, ...]) -> cla.Array
 
 
 def _cached_p2pw_1d_dev(
-    queue: cl.CommandQueue,
+    queue: cl.CommandQueue | None,
     k_arr: np.ndarray,
     b_ell: float,
     n_proxy: int,
     proxy_basis: str,
     complex_dtype: np.dtype,
-) -> tuple[cla.Array, cla.Array]:
+) -> tuple[Any, Any]:
     """Return per-context cached device ``(m_p2pw, m_pw2p)`` matrices with transpose caches."""
     k_bytes = np.ascontiguousarray(k_arr, dtype=np.float64).tobytes()
+    if queue is None:
+        p2pw_c128, pw2p_c128 = _cached_p2pw_1d_mats(k_bytes, float(b_ell), n_proxy, proxy_basis)
+        return (
+            np.ascontiguousarray(p2pw_c128, dtype=complex_dtype),
+            np.ascontiguousarray(pw2p_c128, dtype=complex_dtype),
+        )
     bucket = _ctx_dev_bucket(queue)
     key = ("p2pw_1d", k_bytes, float(b_ell), n_proxy, proxy_basis, complex_dtype.str)
     cached = bucket.get(key)
@@ -159,10 +209,15 @@ def _cached_p2pw_1d_dev(
 
 
 def _cached_shifts_1d_dev(
-    queue: cl.CommandQueue, k_arr: np.ndarray, b_ell: float, complex_dtype: np.dtype
-) -> tuple[cla.Array, cla.Array, cla.Array]:
+    queue: cl.CommandQueue | None, k_arr: np.ndarray, b_ell: float, complex_dtype: np.dtype
+) -> tuple[Any, Any, Any]:
     """Return per-context cached device ``(shifts_3xK, shift_minus, shift_plus)`` arrays."""
     k_bytes = np.ascontiguousarray(k_arr, dtype=np.float64).tobytes()
+    if queue is None:
+        shifts_h = np.ascontiguousarray(
+            _cached_shifts_1d(k_bytes, float(b_ell)), dtype=complex_dtype
+        )
+        return shifts_h, np.ascontiguousarray(shifts_h[2]), np.ascontiguousarray(shifts_h[0])
     bucket = _ctx_dev_bucket(queue)
     key = ("shifts_1d", k_bytes, float(b_ell), complex_dtype.str)
     cached = bucket.get(key)
@@ -184,14 +239,14 @@ def _cached_shifts_1d_dev(
 
 
 def _cached_sym_pw_real_mats_dev(
-    queue: cl.CommandQueue,
+    queue: cl.CommandQueue | None,
     k_1d: np.ndarray,
     k_last: np.ndarray,
     b_ell: float,
     n_proxy: int,
     proxy_basis: str,
     real_dtype: np.dtype,
-) -> tuple[cla.Array, ...] | None:
+) -> tuple[Any, ...] | None:
     """Return cached device real symmetric PW matrices if grid & nodes are symmetric."""
     n_p = int(n_proxy)
     n_full = int(k_1d.size)
@@ -206,6 +261,20 @@ def _cached_sym_pw_real_mats_dev(
         or not np.allclose(k_last, k_1d[n_nh - 1 :], rtol=0.0, atol=1e-12)
     ):
         return None
+    if queue is None:
+        proxy_nodes = _proxy_nodes_1d(n_p, proxy_basis)
+        if not np.allclose(proxy_nodes, -proxy_nodes[::-1], rtol=0.0, atol=1e-12):
+            return None
+        c_fwd, s_fwd, c_fwd_t, s_fwd_t, c_inv_t, s_inv_t = build_symmetric_pw_real_mats(
+            k_last, float(b_ell), proxy_nodes
+        )
+        c_half, s_half = build_symmetric_pw_half_inv_mats(
+            k_last, float(b_ell), proxy_nodes
+        )
+        return tuple(
+            np.ascontiguousarray(m, dtype=real_dtype)
+            for m in (c_fwd, s_fwd, c_fwd_t, s_fwd_t, c_inv_t, s_inv_t, c_half, s_half)
+        )
     k_bytes = np.ascontiguousarray(k_last, dtype=np.float64).tobytes()
     bucket = _ctx_dev_bucket(queue)
     key = ("sym_pw_real", k_bytes, float(b_ell), n_p, proxy_basis, real_dtype.str)
@@ -242,9 +311,11 @@ def _detect_contiguous_slot_slice(slots_host: np.ndarray) -> tuple[int, int] | N
 
 
 def _cached_shift_one_dev(
-    queue: cl.CommandQueue, n_k: int, complex_dtype: np.dtype
-) -> cla.Array:
+    queue: cl.CommandQueue | None, n_k: int, complex_dtype: np.dtype
+) -> Any:
     """Return a per-context cached ``(1, n_k)`` all-ones complex shift buffer."""
+    if queue is None:
+        return np.ones((1, int(n_k)), dtype=complex_dtype)
     bucket = _ctx_dev_bucket(queue)
     key = ("shift_one", int(n_k), complex_dtype.str)
     cached = bucket.get(key)
@@ -363,9 +434,9 @@ class _OctantLevelMap:
 
 
 def _upload_split_neighbors(
-    queue: cl.CommandQueue,
+    queue: cl.CommandQueue | None,
     nbr_list: list[np.ndarray],
-) -> tuple[tuple[cla.Array, ...], tuple[cla.Array, ...]]:
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
     """Split sentinel ``-1`` neighbor arrays on host and upload ``(safe_idx, has_nbr)``."""
     safe_devs, has_devs = [], []
     for arr in nbr_list:
@@ -376,8 +447,8 @@ def _upload_split_neighbors(
 
 
 def _upload_pair_sids_1d(
-    queue: cl.CommandQueue, pair_sids: np.ndarray, dim: int
-) -> tuple[cla.Array, ...]:
+    queue: cl.CommandQueue | None, pair_sids: np.ndarray, dim: int
+) -> tuple[Any, ...]:
     """Split 2D ``(n_pairs, dim)`` shift IDs into ``dim`` contiguous 1D device arrays."""
     if pair_sids.shape[0] == 0:
         empty_i32 = _const_i32_dev(queue, ())
@@ -553,11 +624,12 @@ def _resolve_plan_pw_grid(
     )
 
 
-def _default_workspace_bytes(queue: cl.CommandQueue) -> int:
+def _default_workspace_bytes(queue: cl.CommandQueue | None) -> int:
     """Choose a portable device-scaled default DMK workspace budget (bytes)."""
     dev = getattr(queue, "device", None)
     if dev is None:
         return 256 << 20
+    cl, _ = _require_pyopencl()
     gmem = int(getattr(dev, "global_mem_size", 0))
     max_alloc = int(getattr(dev, "max_mem_alloc_size", 0))
     is_gpu = bool(dev.type & cl.device_type.GPU)
@@ -652,7 +724,7 @@ def _build_leaf_gather_indices(
 
 
 def _try_build_leaf_gather_indices_device(
-    queue: cl.CommandQueue,
+    queue: cl.CommandQueue | None,
     tree: Any,
     leaf_boxes: np.ndarray,
     box_centers: np.ndarray,
@@ -673,6 +745,9 @@ def _try_build_leaf_gather_indices_device(
     trees so particle coordinates never touch host memory.
     """
     _ = idx_dtype
+    if queue is None:
+        return None
+    _, cla = _require_pyopencl()
     dim = int(box_centers.shape[0])
     q_order = int(q_nodes_1d.size)
     n_q = q_order**dim
@@ -1062,7 +1137,7 @@ class DMKBoxTreeSolver:
 
     def __init__(
         self,
-        queue: cl.CommandQueue,
+        queue: cl.CommandQueue | None,
         tree: Any,
         kernel: DMKKernelProtocol,
         plan: DMKPlanSpec,
@@ -1089,7 +1164,20 @@ class DMKBoxTreeSolver:
                 "DMKBoxTreeSolver(backend='loopty-c') requires a working C99 compiler; "
                 "install gcc/clang or use backend='opencl'."
             )
-        self.queue = queue
+        if self.backend == "opencl":
+            cl, cla = _require_pyopencl()
+            cl_tools = _require_pyopencl_tools()
+            if queue is None:
+                raise ValueError(
+                    "DMKBoxTreeSolver(backend='opencl') requires an OpenCL command queue; "
+                    "pass queue=... or use backend='loopty-c'."
+                )
+        elif queue is not None:
+            cl, cla = _require_pyopencl()
+            cl_tools = _require_pyopencl_tools()
+        else:
+            cl = cla = cl_tools = None
+        self.queue: Any = queue
         self.tree = tree
         self.trav = trav
         self.kernel = kernel
@@ -1115,16 +1203,20 @@ class DMKBoxTreeSolver:
             if int(max_workspace_bytes) < 1:
                 raise ValueError(f"max_workspace_bytes must be >= 1, got {max_workspace_bytes!r}")
             resolved_ws = int(max_workspace_bytes)
-        if bool(
-            getattr(queue, "properties", 0)
-            & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
-        ):
-            raise ValueError(
-                "DMKBoxTreeSolver requires an in-order OpenCL command queue "
-                "(OUT_OF_ORDER_EXEC_MODE_ENABLE is not supported with ImmediateAllocator)"
-            )
+        if queue is not None:
+            assert cl is not None and cl_tools is not None
+            if bool(
+                getattr(queue, "properties", 0)
+                & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
+            ):
+                raise ValueError(
+                    "DMKBoxTreeSolver requires an in-order OpenCL command queue "
+                    "(OUT_OF_ORDER_EXEC_MODE_ENABLE is not supported with ImmediateAllocator)"
+                )
+            self._mem_pool: Any = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
+        else:
+            self._mem_pool = None
         self.max_workspace_bytes = resolved_ws
-        self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(queue))
 
         self.dim = int(kernel.dim)
         self.n_in = int(kernel.n_in)
@@ -1155,7 +1247,11 @@ class DMKBoxTreeSolver:
             else self.proxy_dtype
         )
         self._use_fp16_storage = self.precision_mode == "fp16" and not self.is_complex
-        self._root_slot_dev = cla.to_device(queue, np.zeros(1, dtype=np.int32))
+        self._root_slot_dev: Any = (
+            np.zeros(1, dtype=np.int32)
+            if queue is None
+            else cla.to_device(queue, np.zeros(1, dtype=np.int32))
+        )
 
         self.root_extent = float(tree.root_extent)
         box_levels = to_host(queue, tree.box_levels).astype(np.int32)
@@ -1246,7 +1342,8 @@ class DMKBoxTreeSolver:
         )
         self._init_proxy_shards(queue)
 
-        if self._user_max_workspace_bytes is None:
+        if self._user_max_workspace_bytes is None and queue is not None:
+            assert cl is not None
             dev = getattr(queue, "device", None)
             if dev is not None and bool(dev.type & cl.device_type.GPU):
                 gmem = int(getattr(dev, "global_mem_size", 0))
@@ -1332,54 +1429,72 @@ class DMKBoxTreeSolver:
         return hi
 
     def _init_1d_transfer_mats(
-        self, queue: cl.CommandQueue, q_weights_1d: np.ndarray, box_levels: np.ndarray
+        self, queue: cl.CommandQueue | None, q_weights_1d: np.ndarray, box_levels: np.ndarray
     ) -> None:
         """Upload cached 1D P2Proxy/Proxy2P/Refine/Coarsen/L2P/P2L matrices and GL weights."""
-        bucket = _ctx_dev_bucket(queue)
-        t_key = (
-            "transfer_1d",
-            self.q_order,
-            self.n_proxy,
-            self.proxy_basis,
-            self.volume_projection,
-            self.real_dtype.str,
-        )
-        cached = bucket.get(t_key)
-        if cached is None:
+        if queue is None:
             m_p2p_f64, m_p2q_f64, m_ref_f64, m_coa_f64, m_l2p_f64, m_p2l_f64 = (
                 _cached_1d_transfer_mats(
                     self.q_order, self.n_proxy, self.proxy_basis, self.volume_projection
                 )
             )
             dt = self.real_dtype
-            m_ref_stack = np.ascontiguousarray(np.vstack(m_ref_f64), dtype=dt)
-            m_coa_stack = np.ascontiguousarray(np.hstack(m_coa_f64), dtype=dt)
-            m_l2p_stack = np.ascontiguousarray(np.hstack(m_l2p_f64), dtype=dt)
-            m_p2l_stack = np.ascontiguousarray(np.vstack(m_p2l_f64), dtype=dt)
-            cached = (
-                _upload_2d_with_t_cache(queue, np.ascontiguousarray(m_p2p_f64, dtype=dt)),
-                _upload_2d_with_t_cache(queue, np.ascontiguousarray(m_p2q_f64, dtype=dt)),
-                tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_ref_f64),
-                tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_coa_f64),
-                tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_l2p_f64),
-                tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_p2l_f64),
-                _upload_2d_with_t_cache(queue, m_ref_stack),
-                _upload_2d_with_t_cache(queue, m_coa_stack),
-                _upload_2d_with_t_cache(queue, m_l2p_stack),
-                _upload_2d_with_t_cache(queue, m_p2l_stack),
+            m_p2p_dev: Any = np.ascontiguousarray(m_p2p_f64, dtype=dt)
+            m_p2q_dev: Any = np.ascontiguousarray(m_p2q_f64, dtype=dt)
+            m_ref: list[Any] = [np.ascontiguousarray(m, dtype=dt) for m in m_ref_f64]
+            m_coa: list[Any] = [np.ascontiguousarray(m, dtype=dt) for m in m_coa_f64]
+            m_l2p: list[Any] = [np.ascontiguousarray(m, dtype=dt) for m in m_l2p_f64]
+            m_p2l: list[Any] = [np.ascontiguousarray(m, dtype=dt) for m in m_p2l_f64]
+            self._m_ref_stack_dev: Any = np.ascontiguousarray(np.vstack(m_ref_f64), dtype=dt)
+            self._m_coa_stack_dev: Any = np.ascontiguousarray(np.hstack(m_coa_f64), dtype=dt)
+            self._m_l2p_stack_dev: Any = np.ascontiguousarray(np.hstack(m_l2p_f64), dtype=dt)
+            self._m_p2l_stack_dev: Any = np.ascontiguousarray(np.vstack(m_p2l_f64), dtype=dt)
+        else:
+            bucket = _ctx_dev_bucket(queue)
+            t_key = (
+                "transfer_1d",
+                self.q_order,
+                self.n_proxy,
+                self.proxy_basis,
+                self.volume_projection,
+                self.real_dtype.str,
             )
-            bucket[t_key] = cached
+            cached = bucket.get(t_key)
+            if cached is None:
+                m_p2p_f64, m_p2q_f64, m_ref_f64, m_coa_f64, m_l2p_f64, m_p2l_f64 = (
+                    _cached_1d_transfer_mats(
+                        self.q_order, self.n_proxy, self.proxy_basis, self.volume_projection
+                    )
+                )
+                dt = self.real_dtype
+                m_ref_stack = np.ascontiguousarray(np.vstack(m_ref_f64), dtype=dt)
+                m_coa_stack = np.ascontiguousarray(np.hstack(m_coa_f64), dtype=dt)
+                m_l2p_stack = np.ascontiguousarray(np.hstack(m_l2p_f64), dtype=dt)
+                m_p2l_stack = np.ascontiguousarray(np.vstack(m_p2l_f64), dtype=dt)
+                cached = (
+                    _upload_2d_with_t_cache(queue, np.ascontiguousarray(m_p2p_f64, dtype=dt)),
+                    _upload_2d_with_t_cache(queue, np.ascontiguousarray(m_p2q_f64, dtype=dt)),
+                    tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_ref_f64),
+                    tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_coa_f64),
+                    tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_l2p_f64),
+                    tuple(_upload_2d_with_t_cache(queue, np.ascontiguousarray(m, dtype=dt)) for m in m_p2l_f64),
+                    _upload_2d_with_t_cache(queue, m_ref_stack),
+                    _upload_2d_with_t_cache(queue, m_coa_stack),
+                    _upload_2d_with_t_cache(queue, m_l2p_stack),
+                    _upload_2d_with_t_cache(queue, m_p2l_stack),
+                )
+                bucket[t_key] = cached
 
-        m_p2p_dev = cached[0].with_queue(queue)
-        m_p2q_dev = cached[1].with_queue(queue)
-        m_ref = [m.with_queue(queue) for m in cached[2]]
-        m_coa = [m.with_queue(queue) for m in cached[3]]
-        m_l2p = [m.with_queue(queue) for m in cached[4]]
-        m_p2l = [m.with_queue(queue) for m in cached[5]]
-        self._m_ref_stack_dev = cached[6].with_queue(queue)
-        self._m_coa_stack_dev = cached[7].with_queue(queue)
-        self._m_l2p_stack_dev = cached[8].with_queue(queue)
-        self._m_p2l_stack_dev = cached[9].with_queue(queue)
+            m_p2p_dev = cached[0].with_queue(queue)
+            m_p2q_dev = cached[1].with_queue(queue)
+            m_ref = [m.with_queue(queue) for m in cached[2]]
+            m_coa = [m.with_queue(queue) for m in cached[3]]
+            m_l2p = [m.with_queue(queue) for m in cached[4]]
+            m_p2l = [m.with_queue(queue) for m in cached[5]]
+            self._m_ref_stack_dev = cached[6].with_queue(queue)
+            self._m_coa_stack_dev = cached[7].with_queue(queue)
+            self._m_l2p_stack_dev = cached[8].with_queue(queue)
+            self._m_p2l_stack_dev = cached[9].with_queue(queue)
 
         self.p2proxy_mats_dev = tuple([m_p2p_dev] * self.dim)
         self.proxy2p_mats_dev = tuple([m_p2q_dev] * self.dim)
@@ -1618,8 +1733,32 @@ class DMKBoxTreeSolver:
                         )
                         self._streamed_oct_lpos_dev = _upload_host(queue, stacked_lpos)
 
-    def _init_proxy_shards(self, queue: cl.CommandQueue) -> None:
+    def _init_proxy_shards(self, queue: cl.CommandQueue | None) -> None:
         """Allocate persistent sharded proxy_q / proxy_u buffers (and FP16 scales if active)."""
+        self._proxy_shard_plan_cache: dict[
+            tuple[int, int, int], list[tuple[int, cla.Array, cla.Array]]
+        ] = {}
+        self._batch_proxy_cache: (
+            tuple[
+                int,
+                tuple[cla.Array, ...],
+                tuple[cla.Array, ...],
+                tuple[cla.Array, ...] | None,
+                tuple[cla.Array, ...] | None,
+            ]
+            | None
+        ) = None
+        self._batch_slab_cache: dict[tuple[int, int], tuple[_PWSlabPlan, ...]] = {}
+        if queue is None:
+            self._proxy_shard_size = max(1, self.n_proxy_boxes)
+            self._proxy_q_shards: tuple[Any, ...] = ()
+            self._proxy_u_shards: tuple[Any, ...] = ()
+            self._proxy_q_scales: tuple[Any, ...] | None = None
+            self._proxy_u_scales: tuple[Any, ...] | None = None
+            self._proxy_q_dev: Any = None
+            self._proxy_u_dev: Any = None
+            return
+        _, cla = _require_pyopencl()
         proxy_shape = (self.n_proxy,) * self.dim
         storage_dt = np.dtype(np.uint16) if self._use_fp16_storage else self.proxy_dtype
         bytes_per_proxy = max(self.n_in, self.n_out) * (self.n_proxy**self.dim) * storage_dt.itemsize
@@ -1660,20 +1799,6 @@ class DMKBoxTreeSolver:
             self._proxy_u_scales = None
         self._proxy_q_dev = self._proxy_q_shards[0]
         self._proxy_u_dev = self._proxy_u_shards[0]
-        self._proxy_shard_plan_cache: dict[
-            tuple[int, int, int], list[tuple[int, cla.Array, cla.Array]]
-        ] = {}
-        self._batch_proxy_cache: (
-            tuple[
-                int,
-                tuple[cla.Array, ...],
-                tuple[cla.Array, ...],
-                tuple[cla.Array, ...] | None,
-                tuple[cla.Array, ...] | None,
-            ]
-            | None
-        ) = None
-        self._batch_slab_cache: dict[tuple[int, int], tuple[_PWSlabPlan, ...]] = {}
 
     @property
     def tree_sources_host(self) -> np.ndarray:
@@ -1811,6 +1936,7 @@ class DMKBoxTreeSolver:
 
     def _get_perm_ids_dev(self, tree_attr: str, cache_attr: str, host_fallback: Callable[[], np.ndarray]) -> cla.Array:
         """Return cached device permutation array for zero-host-sync input/output reordering."""
+        _, cla = _require_pyopencl()
         cached = getattr(self, cache_attr)
         if cached is None:
             raw = getattr(self.tree, tree_attr, None)
@@ -1858,6 +1984,7 @@ class DMKBoxTreeSolver:
 
     def _get_shard_partition(self, slots_dev: cla.Array) -> list[tuple[int, cla.Array, cla.Array]]:
         """Partition *slots_dev* by proxy buffer shard (cached per slice)."""
+        _, cla = _require_pyopencl()
         key = (int(getattr(slots_dev.base_data, "int_ptr", id(slots_dev))), int(slots_dev.offset), int(slots_dev.size))
         cached = self._proxy_shard_plan_cache.get(key)
         if cached is not None:
@@ -1889,6 +2016,7 @@ class DMKBoxTreeSolver:
         allocator: Any,
     ) -> tuple[cla.Array, cl.Event]:
         """Gather raw boxes across one or more shards without FP16 unpacking."""
+        cl, cla = _require_pyopencl()
         if len(shards) == 1:
             return gather_boxes(
                 self.queue, shards[0], slots_dev, transform=transform, wait_for=wait_for, allocator=allocator
@@ -1926,6 +2054,7 @@ class DMKBoxTreeSolver:
         allocator: Any,
     ) -> cl.Event:
         """Scatter (or add) raw boxes into one or more shards without FP16 packing."""
+        cl, _ = _require_pyopencl()
         if len(shards) == 1:
             return scatter_boxes(
                 self.queue, src_dev, slots_dev, shards[0],
@@ -2008,6 +2137,7 @@ class DMKBoxTreeSolver:
         allocator: Any,
     ) -> cl.Event:
         """Scatter (or add) proxy boxes into one or more proxy buffer shards."""
+        cl, cla = _require_pyopencl()
         scale_shards = self._scales_for_shards(shards)
         if scale_shards is None:
             return self._scatter_raw_shards(
@@ -2073,6 +2203,7 @@ class DMKBoxTreeSolver:
         self, shards: tuple[cla.Array, ...], *, transform: str, wait_for: list[cl.Event]
     ) -> np.ndarray:
         """Read all persistent proxy boxes to host for precision tracing."""
+        _, cla = _require_pyopencl()
         if self.n_proxy_boxes == 0:
             return np.zeros((0,), dtype=np.float64)
         all_slots = cla.to_device(self.queue, np.arange(self.n_proxy_boxes, dtype=np.int32))
@@ -2145,6 +2276,7 @@ class DMKBoxTreeSolver:
         tuple[cla.Array, ...] | None,
     ]:
         """Return (and cache) proxy shards sized for *k_batch* simultaneous RHSs."""
+        _, cla = _require_pyopencl()
         if k_batch == 1:
             return (
                 self._proxy_q_shards,
@@ -2189,6 +2321,7 @@ class DMKBoxTreeSolver:
         self, lp: _LevelPWPlan, n_rhs: int
     ) -> tuple[_PWSlabPlan, ...] | None:
         """Build (and cache) axis-0 slabs for a directional level under multi-RHS load."""
+        _, cla = _require_pyopencl()
         if lp.slabs is not None:
             return lp.slabs
         if lp.grid_spans is None or lp.grid_spans[0] < 2:
@@ -2248,6 +2381,7 @@ class DMKBoxTreeSolver:
 
     def _choose_k_chunk(self, n_rhs: int, max_k_chunk: int | None = None) -> int:
         """Choose safe multi-RHS batch chunk size respecting device memory limits."""
+        cl, _ = _require_pyopencl()
         if n_rhs <= 1:
             return 1
         k_lim = int(n_rhs)
@@ -2501,13 +2635,13 @@ class DMKBoxTreeSolver:
                         )
                         slab_list.append(
                             _PWSlabPlan(
-                                halo_proxy_slots_dev=cla.to_device(
+                                halo_proxy_slots_dev=_upload_host(
                                     queue, np.ascontiguousarray(active_slots[h0 * plane_size : h1 * plane_size])
                                 ),
-                                tgt_proxy_slots_dev=cla.to_device(queue, tgt_slots_h),
+                                tgt_proxy_slots_dev=_upload_host(queue, tgt_slots_h),
                                 inner_offset=inner_offset,
                                 inner_count=inner_count,
-                                nbr_self_0_dev=cla.to_device(
+                                nbr_self_0_dev=_upload_host(
                                     queue, np.arange(inner_offset, inner_offset + inner_count, dtype=np.int32)
                                 ),
                                 nbr_minus_dev=nm_safe_dev,
@@ -2562,12 +2696,12 @@ class DMKBoxTreeSolver:
                             sub_sids = np.empty((0, self.dim), dtype=np.int32)
                         chunk_list.append(
                             _PWCSRChunkPlan(
-                                src_proxy_slots_dev=cla.to_device(queue, np.ascontiguousarray(src_slots, dtype=np.int32)),
-                                tgt_proxy_slots_dev=cla.to_device(
+                                src_proxy_slots_dev=_upload_host(queue, np.ascontiguousarray(src_slots, dtype=np.int32)),
+                                tgt_proxy_slots_dev=_upload_host(
                                     queue, np.ascontiguousarray(active_slots[t0:t1], dtype=np.int32)
                                 ),
-                                csr_starts_dev=cla.to_device(queue, np.ascontiguousarray(local_starts, dtype=np.int32)),
-                                pair_sbox_dev=cla.to_device(queue, np.ascontiguousarray(local_sbox, dtype=np.int32)),
+                                csr_starts_dev=_upload_host(queue, np.ascontiguousarray(local_starts, dtype=np.int32)),
+                                pair_sbox_dev=_upload_host(queue, np.ascontiguousarray(local_sbox, dtype=np.int32)),
                                 pair_sids_1d_dev=_upload_pair_sids_1d(queue, sub_sids, self.dim),
                             )
                         )
@@ -2654,6 +2788,7 @@ class DMKBoxTreeSolver:
         flatten_1d: bool = False,
     ) -> tuple[cla.Array, cla.Array | None]:
         """Coerce host/device array to tree-ordered device buffer (plus optional mixed-FP64 copy)."""
+        _, cla = _require_pyopencl()
         queue = self.queue
         need_local = local_dtype is not None and local_dtype != target_dtype
 
@@ -2730,6 +2865,7 @@ class DMKBoxTreeSolver:
         wait_for: list[cl.Event],
     ) -> cl.Event:
         """Zero-fill proxy buffer shards (and optional FP16 scale shards)."""
+        cl, _ = _require_pyopencl()
         evts = list(wait_for)
         for shard in shards:
             shard.fill(0, queue=self.queue)
@@ -2753,6 +2889,7 @@ class DMKBoxTreeSolver:
         evt: cl.Event,
     ) -> tuple[cla.Array, cl.Event]:
         """Gather a leaf chunk (unpacking from FP16 storage if active) and apply weights."""
+        cl, _ = _require_pyopencl()
         queue = self.queue
         if leaf_f16 is not None and leaf_pos_slice is not None:
             bits_src, scales_src = leaf_f16
@@ -3355,6 +3492,7 @@ class DMKBoxTreeSolver:
         self, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
     ) -> tuple[cl.Event, bool]:
         """Stage 3 (Root G_root) and Stage 4 (Multilevel difference D_ell) PW passes."""
+        cl, cla = _require_pyopencl()
         queue = self.queue
         n_ch_in = n_rhs * self.n_in
         n_ch_out = n_rhs * self.n_out
@@ -3744,6 +3882,7 @@ class DMKBoxTreeSolver:
         self, leaf_chunk: int, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
     ) -> tuple[cla.Array, cl.Event]:
         """Stage 6: Stored leaf Proxy2P + fused streamed Parent2Leaf."""
+        cl, cla = _require_pyopencl()
         queue = self.queue
         n_ch_out = n_rhs * self.n_out
         out_pot_tree_dev = cla.zeros(queue, (n_ch_out, self.n_pts), dtype=self.proxy_dtype)
@@ -3867,6 +4006,7 @@ class DMKBoxTreeSolver:
         n_rhs: int = 1,
     ) -> cl.Event:
         """Stage 7 (external ``local_evaluator`` callback)."""
+        cl, cla = _require_pyopencl()
         assert self.local_evaluator is not None
         queue = self.queue
         n_ch_in = n_rhs * self.n_in
@@ -4011,6 +4151,7 @@ class DMKBoxTreeSolver:
                 trace_precision=trace_precision,
                 _stage_snapshots=_stage_snapshots,
             )
+        cl, cla = _require_pyopencl()
         tf = self.transform if transform is None else transform
         queue = self.queue
         alloc = self._mem_pool
@@ -4237,6 +4378,7 @@ class DMKBoxTreeSolver:
         tf: str,
     ) -> tuple[cla.Array | None, np.ndarray | None, cl.Event]:
         """Execute Stages 1-7 for a contiguous ``(k_batch * n_in, n_pts)`` batch chunk."""
+        cl, _ = _require_pyopencl()
         queue = self.queue
         alloc = self._mem_pool
         bytes_per_leaf_work = (
@@ -4350,6 +4492,39 @@ class DMKBoxTreeSolver:
         Returns an array with the matching batch layout and ``n_out`` output
         channels (omitting the channel axis when ``n_in == n_out == 1``).
         """
+        if self.backend == "loopty-c" and self.queue is None:
+            if return_device:
+                _require_pyopencl()
+                raise ValueError("return_device=True requires an OpenCL command queue.")
+            arr_h = np.asarray(charges_batch)
+            if rhs_axis not in (0, -1) and rhs_axis != arr_h.ndim - 1:
+                raise ValueError(f"rhs_axis must be 0 or -1 (trailing), got {rhs_axis!r}")
+            trailing = rhs_axis != 0
+            leaf_3d = self.n_in == 1 and arr_h.ndim == 3 and self.n_leaves * self.n_q == self.n_pts
+            arr_k_first = np.moveaxis(arr_h, -1, 0) if trailing else arr_h
+            n_rhs_c = int(arr_k_first.shape[0])
+            outs = []
+            for k_idx in range(n_rhs_c):
+                item = arr_k_first[k_idx].reshape(self.n_pts) if leaf_3d else arr_k_first[k_idx]
+                outs.append(
+                    np.asarray(
+                        self.evaluate(
+                            item,
+                            q_weights=q_weights,
+                            in_tree_order=in_tree_order,
+                            include_local=include_local,
+                            transform=transform,
+                            return_device=False,
+                            return_work_dtype=return_work_dtype,
+                        )
+                    )
+                )
+            stacked = np.stack(outs, axis=0)
+            if leaf_3d and self.n_out == 1:
+                stacked = stacked.reshape(n_rhs_c, self.n_leaves, self.n_q)
+            return np.ascontiguousarray(np.moveaxis(stacked, 0, -1)) if trailing else np.ascontiguousarray(stacked)
+
+        cl, cla = _require_pyopencl()
         tf = self.transform if transform is None else transform
         queue = self.queue
         alloc = self._mem_pool
@@ -4680,7 +4855,7 @@ class DMKBoxTreeSolver:
         ``(n_pts, K)``, 3D ``(K, n_leaves, n_q)`` / ``(n_leaves, n_q, K)``, or
         3D ``(K, n_in, n_pts)`` / ``(n_in, n_pts, K)``).
         """
-        arr = charges if isinstance(charges, cla.Array) else np.asarray(charges)
+        arr = charges if _is_cl_array(charges) else np.asarray(charges)
         is_single = (
             arr.ndim == 1
             or (
