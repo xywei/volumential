@@ -4,12 +4,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential.fmm.pde_conforming.basis import (
@@ -27,6 +25,7 @@ from volumential.fmm.pde_conforming.config import (
 )
 from volumential.fmm.pde_conforming.engine._base import BasePDEConformingEngine
 from volumential.fmm.pde_conforming.engine._helpers import (
+    _require_pyopencl,
     _resolve_list1_traversal_arrays,
     _unwrap_single,
 )
@@ -38,6 +37,11 @@ from volumential.fmm.pde_conforming.kernels import (
     run_gather_scale_slice_batch,
     run_verify_canonical_weights,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
@@ -53,7 +57,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
     def __init__(self, wrangler: Any, config: PDEConformingConfig) -> None:
         """Initialize the Sumpy PDE-conforming engine."""
         super().__init__(wrangler, config)
-        self._cached_src_w0_dev: cla.Array | None = None
+        self._cached_src_w0_dev: pyopencl.array.Array | None = None
         self._p2m_level_starts_host: np.ndarray | None = None
         self._p2m_src_boxes_host: np.ndarray | None = None
         self._l2p_level_starts_host: np.ndarray | None = None
@@ -197,6 +201,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
     def _ensure_setup(self) -> None:
         if self._setup_done:
             return
+        _, cla = _require_pyopencl()
 
         import sumpy.expansion.local as sel
 
@@ -428,8 +433,8 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
         self._parsed_srcs = parsed_srcs
         self._strength_usage = strength_usage
-        self._p2m_level_cache: dict[tuple[int, int], tuple[cla.Array, cla.Array, cla.Array | None]] = {}
-        self._l2p_box_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array | None]] = {}
+        self._p2m_level_cache: dict[tuple[int, int], tuple[pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array | None]] = {}
+        self._l2p_box_cache: dict[int, tuple[pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array | None]] = {}
         self._setup_done = True
 
     def _alloc_output_zeros(self) -> Any:
@@ -437,12 +442,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         w = self.wrangler
         if self.output_dtype == self.wrangler_dtype:
             return w.output_zeros()
+        _, cla = _require_pyopencl()
         return obj_array_1d(
             [cla.zeros(w.queue, (self._nsources,), dtype=self.output_dtype) for _ in range(self.n_target_kernels)]
         )
 
     def form_multipoles(self, level_start_source_box_nrs, source_boxes, src_weights):
         """Form Sumpy multipole expansions via parity-blocked Chebyshev modal P2M."""
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -456,7 +463,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         assert src_boxes_host is not None
 
         self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
-        encoded_by_u: dict[int, tuple[cla.Array, cla.Array, cl.Event]] = {}
+        encoded_by_u: dict[int, tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]] = {}
         for u_idx in dict.fromkeys(self._strength_usage):
             src_wu = src_weights[u_idx].with_queue(queue)
             s_raw, s_act, s_evt = self._encode_src_modes(src_wu, is_weighted=True)
@@ -471,7 +478,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 self._cached_src_raw, self._cached_src_act, self._cached_src_w0_dev = s_raw, s_act, src_wu
 
         evt_last: cl.Event | None = None
-        far_src_by_u: dict[int, tuple[cla.Array, cl.Event]] = {}
+        far_src_by_u: dict[int, tuple[pyopencl.array.Array, cl.Event]] = {}
         for s_idx, u_idx in enumerate(self._strength_usage):
             if u_idx not in far_src_by_u:
                 _, src_act_dev, s_evt = encoded_by_u[u_idx]
@@ -531,6 +538,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
     def eval_direct(self, mode_coefs, *, defer_decode: bool = False):
         """Evaluate near-field List 1 via compressed :math:`\\mathcal{H}_p` CSR and online :math:`u_p`."""
+        cl, _ = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -593,6 +601,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         When *out_pot* is provided, accumulates decoded potentials directly into
         *out_pot* in place, avoiding a duplicate ``O(N)`` output buffer.
         """
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -686,6 +695,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
 
     def _alloc_batch_output_zeros(self, n_rhs: int) -> Any:
         """Allocate zero-initialized ``(n_rhs, ntargets)`` device outputs per target kernel."""
+        _, cla = _require_pyopencl()
         w = self.wrangler
         queue = w.queue
         ntargets = int(w.tree.ntargets)
@@ -709,6 +719,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         particular-solution projection, canonical orbit table loads, and octant
         butterfly decoding across all ``K`` right-hand sides.
         """
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -793,6 +804,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         rhs_axis: int = 0,
     ) -> tuple[list[Any], Any]:
         """Form Sumpy multipole expansions across ``K`` simultaneous RHSs via batched P2M."""
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -817,7 +829,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             field_list = [src_weights_batch]
 
         self._cached_src_raw_batch = self._cached_src_act_batch = None
-        encoded_by_u: dict[int, tuple[cla.Array, cla.Array, cl.Event]] = {}
+        encoded_by_u: dict[int, tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]] = {}
         n_rhs = 0
         for u_idx in dict.fromkeys(self._strength_usage):
             src_wu_kn, _, _ = self._normalize_batch_rhs_input(
@@ -937,6 +949,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         out_pot_batch: Any = None,
     ) -> tuple[Any, Any]:
         """Fuse batched Sumpy local expansions into :math:`\\mathcal{H}_p` and decode once."""
+        cl, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
         timing_start = w._start_stage_timing()
@@ -1013,7 +1026,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             )
             extra_tail_by_lev: dict[
                 int,
-                tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None],
+                tuple[pyopencl.array.Array, _ParitySparseMatrixDev, pyopencl.array.Array, pyopencl.array.Array | None],
             ] = {}
 
             for lev, loc_stacked_dev, tgt_pos_dev, loc_ids_dev, tgt_gidx_lv_dev in lev_views:

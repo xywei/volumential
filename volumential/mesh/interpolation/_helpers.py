@@ -5,19 +5,12 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 from functools import lru_cache
+from typing import Any
 from warnings import warn
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
-from boxtree.array_context import (
-    PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
-)
-from meshmode.array_context import (
-    PyOpenCLArrayContext as MeshmodePyOpenCLArrayContext,
-)
 
 from volumential._runtime.device import to_device, to_host
 from volumential._runtime.tensor_ops import copy_2d_contiguous
@@ -26,8 +19,62 @@ from volumential._runtime.tensor_ops import copy_2d_contiguous
 logger = logging.getLogger("volumential.mesh.interpolation")
 
 
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl`` array without importing it."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for interpolation."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL interpolation support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
+
+
+def _require_boxtree_actx_cls() -> Any:
+    """Lazily import ``boxtree.array_context.PyOpenCLArrayContext``."""
+    try:
+        from boxtree.array_context import (
+            PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "Box-tree interpolation requires optional GPU dependencies "
+            "('boxtree' and 'pyopencl'). Install volumential[gpu] "
+            "(or volumential[inducer])."
+        ) from exc
+    return BoxtreePyOpenCLArrayContext
+
+
+def _require_meshmode_actx_cls() -> Any:
+    """Lazily import ``meshmode.array_context.PyOpenCLArrayContext``."""
+    try:
+        from meshmode.array_context import (
+            PyOpenCLArrayContext as MeshmodePyOpenCLArrayContext,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "Meshmode interpolation requires optional BIE/GPU dependencies "
+            "('meshmode', 'arraycontext', 'pyopencl'). "
+            "Install volumential[inducer] (or volumential[gpu,bie])."
+        ) from exc
+    return MeshmodePyOpenCLArrayContext
+
+
 def _as_meshmode_actx(actx):
-    if isinstance(actx, MeshmodePyOpenCLArrayContext):
+    cl, _ = _require_pyopencl()
+    meshmode_actx_cls = _require_meshmode_actx_cls()
+    if isinstance(actx, meshmode_actx_cls):
         return actx
     if isinstance(actx, cl.CommandQueue):
         warn(
@@ -35,24 +82,27 @@ def _as_meshmode_actx(actx):
             "Supply an array context to enable proper caching.",
             stacklevel=3,
         )
-        return MeshmodePyOpenCLArrayContext(actx)
+        return meshmode_actx_cls(actx)
     raise ValueError
 
 
 def _get_boxtree_actx(context):
+    cl, _ = _require_pyopencl()
+    boxtree_actx_cls = _require_boxtree_actx_cls()
     if isinstance(context, cl.CommandQueue):
-        return BoxtreePyOpenCLArrayContext(context)
+        return boxtree_actx_cls(context)
     if isinstance(context, cl.Context):
-        return BoxtreePyOpenCLArrayContext(cl.CommandQueue(context))
-    if isinstance(context, BoxtreePyOpenCLArrayContext):
+        return boxtree_actx_cls(cl.CommandQueue(context))
+    if isinstance(context, boxtree_actx_cls):
         return context
     if hasattr(context, "queue"):
-        return BoxtreePyOpenCLArrayContext(context.queue)
+        return boxtree_actx_cls(context.queue)
     raise TypeError(f"unsupported context type: {type(context).__name__}")
 
 
 def _stack_axis_arrays_device(queue, axes_arrays, dtype):
     """Stack *dim* 1D coordinate arrays into a contiguous ``(dim, n)`` array."""
+    _, cla = _require_pyopencl()
     dim = len(axes_arrays)
     n = len(axes_arrays[0])
     out = cla.empty(queue, (dim, n), dtype=dtype)
@@ -69,7 +119,7 @@ def _prepare_box_centers_device(
 ):
     """Return a C-contiguous ``(dim, n_boxes)`` device view of *box_centers*."""
     target_dtype = np.dtype(coord_dtype)
-    if isinstance(box_centers, cla.Array) and box_centers.context == queue.context:
+    if _is_cl_array(box_centers) and box_centers.context == queue.context:
         if box_centers.shape == (dim, n_boxes):
             return to_device(
                 queue, box_centers, dtype=target_dtype, contiguous=True
@@ -95,16 +145,18 @@ def _compute_leaves_to_nodes_lookup_tol(tree, tol):
 
 
 def _count_missing_nodes_from_leaf_starts(leaf_starts, queue):
+    _, cla = _require_pyopencl()
     if hasattr(leaf_starts, "with_queue"):
         leaf_starts = leaf_starts.with_queue(queue)
     if len(leaf_starts) <= 1:
         return 0
     missing = ((leaf_starts[1:] - leaf_starts[:-1]) == 0).astype(np.int32)
-    return int(cl.array.sum(missing).get(queue))
+    return int(cla.sum(missing).get(queue))
 
 
 def _make_constant_array(queue, template, value):
-    ary = cl.array.empty(queue, template.shape, dtype=template.dtype)
+    _, cla = _require_pyopencl()
+    ary = cla.empty(queue, template.shape, dtype=template.dtype)
     ary.fill(np.asarray(value, dtype=template.dtype))
     return ary
 

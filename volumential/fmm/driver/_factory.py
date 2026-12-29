@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-
-import pyopencl as cl
 
 from volumential.fmm.near_field_selection import (
     DensityKind,
@@ -19,6 +18,8 @@ from volumential.fmm.near_field_selection import (
 
 
 if TYPE_CHECKING:
+    import pyopencl as cl
+
     from volumential.fmm.fmmlib import FPNDFMMLibExpansionWrangler
     from volumential.fmm.sumpy import FPNDSumpyExpansionWrangler
 
@@ -59,8 +60,13 @@ def _resolve_wrangler_near_field(
     density = validate_density_kind(density)
     is_default = isinstance(pde_conforming, str) and pde_conforming == "auto"
     config = normalize_pde_conforming_config(pde_conforming)
+    cl_mod = sys.modules.get("pyopencl")
     is_gpu = bool(
-        getattr(getattr(queue, "device", None), "type", 0) & cl.device_type.GPU
+        cl_mod is not None
+        and (
+            getattr(getattr(queue, "device", None), "type", 0)
+            & cl_mod.device_type.GPU
+        )
     )
     use_c = config is not None and config.effective_backend == "loopty-c"
     # A precision option turns the default into a request for compressed tables.
@@ -302,8 +308,16 @@ def make_volume_fmm_wrangler(
     from dataclasses import replace as _dc_replace
 
     from pytools import single_valued
-    from sumpy.expansion import DefaultExpansionFactory
-    from sumpy.kernel import Kernel
+
+    try:
+        from sumpy.expansion import DefaultExpansionFactory
+        from sumpy.kernel import Kernel
+    except ImportError as exc:
+        raise ImportError(
+            "make_volume_fmm_wrangler requires optional symbolic FMM "
+            "dependencies ('sumpy'). Install volumential[inducer] "
+            "(or volumential[gpu,bie])."
+        ) from exc
 
     from volumential._runtime.precision import (
         device_supports_fp16,

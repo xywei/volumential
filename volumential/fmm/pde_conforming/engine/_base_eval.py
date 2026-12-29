@@ -3,12 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime import gather_leaf_particles, tensor_contract_nd
 from volumential._runtime.precision import (
@@ -19,7 +16,11 @@ from volumential.fmm.pde_conforming.basis import (
     _OctantButterflyMeta,
     _ParitySparseMatrixDev,
 )
-from volumential.fmm.pde_conforming.engine._helpers import _TargetKernelState
+from volumential.fmm.pde_conforming.engine._helpers import (
+    _is_cl_array,
+    _require_pyopencl,
+    _TargetKernelState,
+)
 from volumential.fmm.pde_conforming.kernels import (
     _compact_index_array,
     run_box_disp_mass,
@@ -40,10 +41,16 @@ from volumential.fmm.pde_conforming.kernels import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
 def _encode_src_modes_impl(
-    self, values_tree_dev: cla.Array, *, is_weighted: bool
-) -> tuple[cla.Array, cla.Array, cl.Event]:
+    self, values_tree_dev: pyopencl.array.Array, *, is_weighted: bool
+) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
     """Separable :math:`O(q^{d+1})` 1D Chebyshev transform returning ``(src_raw, src_act, evt)``."""
+    cl, cla = _require_pyopencl()
     queue = self.wrangler.queue
     tf = self.config.transform
     alloc = self._mem_pool
@@ -155,15 +162,15 @@ def _encode_src_modes_impl(
 
 def _run_parity_matvec_impl(
     self,
-    x_dev: cla.Array,
+    x_dev: pyopencl.array.Array,
     pmat: _ParitySparseMatrixDev,
-    out_dev: cla.Array,
+    out_dev: pyopencl.array.Array,
     *,
     n_boxes: int,
-    src_idx_dev: cla.Array | None = None,
-    dst_idx_dev: cla.Array | None = None,
-    box_scale_dev: cla.Array | None = None,
-    out_scale_dev: cla.Array | None = None,
+    src_idx_dev: pyopencl.array.Array | None = None,
+    dst_idx_dev: pyopencl.array.Array | None = None,
+    box_scale_dev: pyopencl.array.Array | None = None,
+    out_scale_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False,
     wait_for: list[cl.Event] | None = None,
 ) -> cl.Event:
@@ -185,11 +192,11 @@ def _run_parity_matvec_impl(
 
 def _run_octant_butterfly_scatter_impl(
     self,
-    y_oct_dev: cla.Array,
-    pot_dev: cla.Array,
+    y_oct_dev: pyopencl.array.Array,
+    pot_dev: pyopencl.array.Array,
     *,
     accumulate: bool,
-    tgt_gidx_dev: cla.Array | None = None,
+    tgt_gidx_dev: pyopencl.array.Array | None = None,
     oct_meta: _OctantButterflyMeta | None = None,
     wait_for: list[cl.Event] | None = None,
 ) -> cl.Event:
@@ -208,16 +215,24 @@ def _run_octant_butterfly_scatter_impl(
 
 def _decode_u_H_to_pot_impl(
     self,
-    u_H: cla.Array,
-    pot_dev: cla.Array,
+    u_H: pyopencl.array.Array,
+    pot_dev: pyopencl.array.Array,
     *,
     accumulate: bool,
     extra_tail_by_lev: dict[
-        int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]
-    ] | None,
+        int,
+        tuple[
+            pyopencl.array.Array,
+            _ParitySparseMatrixDev,
+            pyopencl.array.Array,
+            pyopencl.array.Array | None,
+        ],
+    ]
+    | None,
     wait_for: list[cl.Event],
 ) -> cl.Event:
     """Decode ``u_H (n_tboxes, n_tgt_H)`` (plus optional per-level tail) into ``pot_dev``."""
+    cl, cla = _require_pyopencl()
     queue, alloc, om, plan = self.wrangler.queue, self._mem_pool, self._oct_meta, self.plan
     evt = (
         wait_for[0]
@@ -269,14 +284,23 @@ def _decode_u_H_to_pot_impl(
 
 def _decode_extra_tail_impl(
     self,
-    extra_tail_by_lev: dict[int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]],
-    pot_dev: cla.Array,
+    extra_tail_by_lev: dict[
+        int,
+        tuple[
+            pyopencl.array.Array,
+            _ParitySparseMatrixDev,
+            pyopencl.array.Array,
+            pyopencl.array.Array | None,
+        ],
+    ],
+    pot_dev: pyopencl.array.Array,
     oct_meta: _OctantButterflyMeta,
     *,
     dtype: np.dtype,
     wait_for: list[cl.Event],
 ) -> cl.Event:
     """Decode standalone per-level octant tail contributions into *pot_dev*."""
+    cl, cla = _require_pyopencl()
     queue, alloc, plan = self.wrangler.queue, self._mem_pool, self.plan
     evt = (
         wait_for[0]
@@ -314,14 +338,15 @@ def _decode_extra_tail_impl(
 def _eval_direct_target_impl(
     self,
     st: _TargetKernelState,
-    src_raw_dev: cla.Array,
-    src_act_dev: cla.Array,
-    pot_dev: cla.Array,
+    src_raw_dev: pyopencl.array.Array,
+    src_act_dev: pyopencl.array.Array,
+    pot_dev: pyopencl.array.Array,
     *,
     defer_decode: bool,
     evt: cl.Event,
-) -> tuple[cla.Array | None, cl.Event]:
+) -> tuple[pyopencl.array.Array | None, cl.Event]:
     """Evaluate online ``u_p`` + compressed List 1 CSR for one target kernel."""
+    _, cla = _require_pyopencl()
     queue, alloc, om, plan, tf = self.wrangler.queue, self._mem_pool, self._oct_meta, st.plan, self.config.transform
 
     if self.is_homogeneous:
@@ -349,7 +374,7 @@ def _eval_direct_target_impl(
             )
             del y_oct_up
 
-    box_disp_mass: cla.Array | None = None
+    box_disp_mass: pyopencl.array.Array | None = None
     if st.disp_w_src_dev is not None:
         assert st.disp_source_factor_dev is not None
         box_disp_mass = cla.empty(queue, (plan.n_active_boxes,), dtype=self.dtype, allocator=alloc)
@@ -436,8 +461,8 @@ def _eval_direct_target_impl(
 
 
 def _get_batch_box_indices_impl(
-    self, base_idx_dev: cla.Array | None, n_boxes: int, n_rhs: int
-) -> cla.Array:
+    self, base_idx_dev: pyopencl.array.Array | None, n_boxes: int, n_rhs: int
+) -> pyopencl.array.Array:
     """Expand box index map ``base_idx`` to interleaved ``(b, k) -> base_idx[b]*K + k``."""
     if base_idx_dev is None:
         return self._get_box_range(n_boxes * n_rhs)
@@ -445,6 +470,7 @@ def _get_batch_box_indices_impl(
     cached = self._batch_idx_cache.get(key)
     if cached is not None:
         return cached
+    _, cla = _require_pyopencl()
     queue = self.wrangler.queue
     base_h = base_idx_dev.get(queue=queue).astype(np.int64, copy=False)
     expanded = (
@@ -457,13 +483,14 @@ def _get_batch_box_indices_impl(
 
 
 def _get_batch_box_scales_impl(
-    self, base_scale_dev: cla.Array, n_rhs: int
-) -> cla.Array:
+    self, base_scale_dev: pyopencl.array.Array, n_rhs: int
+) -> pyopencl.array.Array:
     """Repeat per-box scale vector across ``n_rhs`` contiguous RHS slots."""
     key = (id(base_scale_dev), int(n_rhs))
     cached = self._batch_scale_cache.get(key)
     if cached is not None:
         return cached
+    _, cla = _require_pyopencl()
     queue = self.wrangler.queue
     rep = np.repeat(base_scale_dev.get(queue=queue), int(n_rhs))
     arr_dev = cla.to_device(queue, np.ascontiguousarray(rep))
@@ -473,12 +500,13 @@ def _get_batch_box_scales_impl(
 
 def _normalize_batch_rhs_input_impl(
     self, arr: Any, *, rhs_axis: int
-) -> tuple[cla.Array, bool, bool]:
+) -> tuple[pyopencl.array.Array, bool, bool]:
     """Normalize a 2D multi-RHS density array to contiguous ``(K, n_pts)`` on device."""
     if rhs_axis not in (0, 1, -1):
         raise ValueError(f"rhs_axis must be 0 or -1 (or 1), got {rhs_axis!r}")
+    _, cla = _require_pyopencl()
     queue = self.wrangler.queue
-    is_dev = isinstance(arr, cla.Array)
+    is_dev = _is_cl_array(arr)
     is_trailing = rhs_axis in (1, -1)
     if is_dev:
         if arr.ndim != 2:
@@ -506,9 +534,10 @@ def _normalize_batch_rhs_input_impl(
 
 
 def _encode_src_modes_batch_impl(
-    self, values_kn_dev: cla.Array, *, is_weighted: bool
-) -> tuple[cla.Array, cla.Array, cl.Event]:
+    self, values_kn_dev: pyopencl.array.Array, *, is_weighted: bool
+) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
     """Batched separable :math:`O(K q^{d+1})` Chebyshev encode returning ``(n_act, K, n_src)``."""
+    cl, cla = _require_pyopencl()
     queue = self.wrangler.queue
     tf = self.config.transform
     alloc = self._mem_pool
@@ -654,17 +683,24 @@ def _encode_src_modes_batch_impl(
 
 def _decode_u_H_to_pot_batch_impl(
     self,
-    u_H_batch: cla.Array,
-    pot_kn_dev: cla.Array,
+    u_H_batch: pyopencl.array.Array,
+    pot_kn_dev: pyopencl.array.Array,
     *,
     accumulate: bool,
     extra_tail_by_lev: dict[
-        int, tuple[cla.Array, _ParitySparseMatrixDev, cla.Array, cla.Array | None]
+        int,
+        tuple[
+            pyopencl.array.Array,
+            _ParitySparseMatrixDev,
+            pyopencl.array.Array,
+            pyopencl.array.Array | None,
+        ],
     ]
     | None,
     wait_for: list[cl.Event],
 ) -> cl.Event:
     """Decode batched ``u_H (n_tboxes, K, n_tgt_H)`` into ``pot_kn_dev (K, n_pts)``."""
+    cl, cla = _require_pyopencl()
     queue, alloc, om, plan, tf = (
         self.wrangler.queue,
         self._mem_pool,
@@ -780,14 +816,15 @@ def _decode_u_H_to_pot_batch_impl(
 def _eval_direct_target_batch_impl(
     self,
     st: _TargetKernelState,
-    src_raw_batch: cla.Array,
-    src_act_batch: cla.Array,
-    pot_kn_dev: cla.Array,
+    src_raw_batch: pyopencl.array.Array,
+    src_act_batch: pyopencl.array.Array,
+    pot_kn_dev: pyopencl.array.Array,
     *,
     defer_decode: bool,
     evt: cl.Event,
-) -> tuple[cla.Array | None, cl.Event]:
+) -> tuple[pyopencl.array.Array | None, cl.Event]:
     """Evaluate batched online ``u_p`` + orbit-resident/case List 1 for one target kernel."""
+    cl, cla = _require_pyopencl()
     queue, alloc, om, plan, tf = (
         self.wrangler.queue,
         self._mem_pool,
@@ -871,7 +908,7 @@ def _eval_direct_target_batch_impl(
             )
             del y_oct_up
 
-    box_disp_mass: cla.Array | None = None
+    box_disp_mass: pyopencl.array.Array | None = None
     if st.disp_w_src_dev is not None:
         assert st.disp_source_factor_dev is not None
         box_disp_mass = cla.empty(

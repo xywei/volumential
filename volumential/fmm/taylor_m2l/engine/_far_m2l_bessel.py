@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-
-import pyopencl as cl
-import pyopencl.array as cla
+from typing import TYPE_CHECKING
 
 from volumential._runtime.device import (
     collect_events,
@@ -14,6 +12,7 @@ from volumential._runtime.device import (
 from volumential.fmm.taylor_m2l.engine._schedules import (
     _e2t_bessel_acc_sched,
     _e2t_bessel_ow_sched,
+    _require_pyopencl,
     _run_sep_e2e_csr,
     _sparse_acc_sched,
     _sparse_ow_sched,
@@ -35,14 +34,20 @@ from volumential.fmm.taylor_m2l.plans import (
 )
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
 def _run_level_bessel_exp_m2l_impl(
     self,
     plan_lv: LevelM2LPlan,
-    mp_lev: cla.Array,
-    loc_lev: cla.Array,
+    mp_lev: pyopencl.array.Array,
+    loc_lev: pyopencl.array.Array,
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Execute orthonormal Legendre Spherical Bessel :math:`2d`-cone M2L."""
+    cl, cla = _require_pyopencl()
     assert plan_lv.bessel_ops is not None
     bdev = plan_lv.bessel_ops
     ops = bdev.ops
@@ -181,10 +186,10 @@ def _run_level_bessel_exp_m2l_impl(
             queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
         )
         if is_bih:
-            d_pos1: cla.Array | None = cla.empty(
+            d_pos1: pyopencl.array.Array | None = cla.empty(
                 queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
             )
-            d_neg1: cla.Array | None = cla.empty(
+            d_neg1: pyopencl.array.Array | None = cla.empty(
                 queue, (n_b, 2, n_lam, n_m), dtype=dt, allocator=alloc
             )
         else:
@@ -196,7 +201,7 @@ def _run_level_bessel_exp_m2l_impl(
         )
         for cone_id, cr0, cr1, dr0, dr1, is_active in cone_tuples:
             if not is_active:
-                fill_arrs: list[cla.Array] = [dr0]
+                fill_arrs: list[pyopencl.array.Array] = [dr0]
                 dr0.fill(0, queue=queue)
                 if is_bih and dr1 is not None:
                     dr1.fill(0, queue=queue)

@@ -4,12 +4,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.native_c_backend import (
@@ -76,7 +74,9 @@ from volumential.fmm.taylor_m2l.engine._far_upward import (
 )
 from volumential.fmm.taylor_m2l.engine._schedules import (
     _engine_to_host as to_host,
+    _is_cl_array,
     _LevelExpansionList,
+    _require_pyopencl,
     _SplitComplexLevel,
 )
 from volumential.fmm.taylor_m2l.legendre_basis import (
@@ -104,6 +104,11 @@ from volumential.fmm.unequal_lists import (
     LevelModes,
     UnequalListsReport,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
@@ -321,6 +326,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 else:
                     out.append(np.zeros((n_lev, nm_lv), dtype=self.work_dtype))
             return out
+        _, cla = _require_pyopencl()
         for lev in range(self.nlevels):
             n_lev = int(
                 self._level_start_box_nrs[lev + 1] - self._level_start_box_nrs[lev]
@@ -396,6 +402,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return obj_array_1d(
                 [np.zeros((int(self.tree.ntargets),), dtype=self.dtype)]
             )
+        _, cla = _require_pyopencl()
         return obj_array_1d(
             [
                 cla.zeros(
@@ -418,9 +425,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 to_host(self.queue, source_array), dtype=self.dtype
             )
             return np.ascontiguousarray(arr_h[self._user_source_ids_host])
+        _, cla = _require_pyopencl()
         dev = (
             source_array.with_queue(self.queue)
-            if isinstance(source_array, cla.Array)
+            if _is_cl_array(source_array)
             else cla.to_device(
                 self.queue, np.ascontiguousarray(source_array, dtype=self.dtype)
             )
@@ -446,6 +454,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return np.ascontiguousarray(
                 to_host(self.queue, potentials)[self._sorted_target_ids_host]
             )
+        _, cla = _require_pyopencl()
         sids = self.tree.sorted_target_ids.with_queue(self.queue)
         if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             return obj_array_1d([p.with_queue(self.queue)[sids] for p in potentials])
@@ -464,6 +473,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             return np.ascontiguousarray(
                 to_host(self.queue, potentials), dtype=self.dtype
             )
+        _, cla = _require_pyopencl()
         if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             res = []
             for p in potentials:
@@ -501,10 +511,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 ]
             )
             return traversal, sw_h, sf_h, q
+        _, cla = _require_pyopencl()
         sw_dev = obj_array_1d(
             [
                 s.with_queue(q)
-                if isinstance(s, cla.Array)
+                if _is_cl_array(s)
                 else cla.to_device(q, np.ascontiguousarray(s, dtype=self.dtype))
                 for s in src_weights
             ]
@@ -512,7 +523,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         sf_dev = obj_array_1d(
             [
                 s.with_queue(q)
-                if isinstance(s, cla.Array)
+                if _is_cl_array(s)
                 else cla.to_device(q, np.ascontiguousarray(s, dtype=self.dtype))
                 for s in src_func
             ]
@@ -531,7 +542,12 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
 
     def _get_leaf_box_gather_and_mats(
         self, lev: int, lev_boxes_host: np.ndarray
-    ) -> tuple[cla.Array, cla.Array, cla.Array, cla.Array]:
+    ) -> tuple[
+        pyopencl.array.Array,
+        pyopencl.array.Array,
+        pyopencl.array.Array,
+        pyopencl.array.Array,
+    ]:
         """Build cached ``(box_gidx, dst_local_ids, p2m_mat, l2p_mat)`` for *lev*."""
         return _get_leaf_box_gather_and_mats_impl(self, lev, lev_boxes_host)
 
@@ -571,13 +587,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         return _get_m2l_level_plan_impl(self, level)
 
     def _split_real_imag_dev(
-        self, arr: cla.Array
-    ) -> tuple[cla.Array, cla.Array | None]:
+        self, arr: pyopencl.array.Array
+    ) -> tuple[pyopencl.array.Array, pyopencl.array.Array | None]:
         """Return ``(re_dev, im_dev)`` cast to ``self.work_dtype``."""
         if not self.is_complex:
             if np.dtype(arr.dtype) != self.work_dtype:
                 arr = arr.astype(self.work_dtype, queue=self.queue)
             return arr, None
+        _, cla = _require_pyopencl()
         h = np.asarray(to_host(self.queue, arr))
         re_d = cla.to_device(
             self.queue,
@@ -635,8 +652,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def _run_m2m_real_array(
         self,
         hplan: LevelHierarchyPlan,
-        mp_child: cla.Array,
-        mp_parent: cla.Array,
+        mp_child: pyopencl.array.Array,
+        mp_parent: pyopencl.array.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
         """Apply 8x octant Walsh--Hadamard (or general per-orthant / RSR) M2M to
@@ -679,8 +696,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def _run_level_monomial_exp_m2l(
         self,
         plan_lv: LevelM2LPlan,
-        mp_lev: cla.Array,
-        loc_lev: cla.Array,
+        mp_lev: pyopencl.array.Array,
+        loc_lev: pyopencl.array.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
         """Execute flagship register-resident ``monomial_exp`` 6-cone M2L."""
@@ -695,8 +712,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def _run_level_bessel_exp_m2l(
         self,
         plan_lv: LevelM2LPlan,
-        mp_lev: cla.Array,
-        loc_lev: cla.Array,
+        mp_lev: pyopencl.array.Array,
+        loc_lev: pyopencl.array.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
         """Execute orthonormal Legendre Spherical Bessel :math:`2d`-cone M2L."""
@@ -911,8 +928,8 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def _run_l2l_real_array(
         self,
         hplan: LevelHierarchyPlan,
-        loc_parent: cla.Array,
-        loc_child: cla.Array,
+        loc_parent: pyopencl.array.Array,
+        loc_child: pyopencl.array.Array,
         wait_for: Sequence[cl.Event],
     ) -> cl.Event:
         """Apply 8x octant Walsh--Hadamard (or general per-orthant / RSR) L2L to

@@ -8,12 +8,6 @@ from functools import lru_cache
 import numpy as np
 from loopty import Rows
 
-import pyopencl as cl
-import pyopencl.array as cla
-from boxtree.array_context import (
-    PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
-)
-
 from volumential._runtime.device import resolve_transform_kind, to_device, to_host
 from volumential._runtime.tensor_ops import (
     count_out_of_range,
@@ -21,7 +15,10 @@ from volumential._runtime.tensor_ops import (
     scatter_boxes,
 )
 from volumential.mesh.interpolation._helpers import (
+    _is_cl_array,
     _prepare_box_centers_device,
+    _require_boxtree_actx_cls,
+    _require_pyopencl,
     _stack_axis_arrays_device,
 )
 from volumential.mesh.interpolation._kernels import (
@@ -39,7 +36,7 @@ from volumential.mesh.lagrange import barycentric_lagrange_weights
 
 def _ensure_interpolation_target_coverage(multiplicity, queue):
     """Raise ``ValueError`` if any target has non-positive multiplicity."""
-    if queue is not None and isinstance(multiplicity, cla.Array):
+    if queue is not None and _is_cl_array(multiplicity):
         if int(multiplicity.size) == 0:
             return
         hi = (
@@ -86,7 +83,7 @@ def compute_barycentric_lagrange_params(q_order):
 
 def _read_scalar_at(arr, idx: int, queue):
     """Read a single scalar element ``arr[idx]`` from a device or host array."""
-    if queue is not None and isinstance(arr, cla.Array):
+    if queue is not None and _is_cl_array(arr):
         return arr[idx : idx + 1].get(queue)[0]
     return to_host(queue, arr)[idx]
 
@@ -106,7 +103,7 @@ def _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue):
     tboxes = getattr(traversal, "target_boxes", None)
     if tboxes is None:
         return None
-    if isinstance(tboxes, cla.Array):
+    if _is_cl_array(tboxes):
         if int(tboxes.size) == 0:
             return None
         box_id = int(_read_scalar_at(tboxes, 0, queue))
@@ -124,7 +121,7 @@ def _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue):
         0.5 ** int(_read_scalar_at(tree.box_levels, box_id, queue))
     )
     bc = tree.box_centers
-    if queue is not None and isinstance(bc, cla.Array):
+    if queue is not None and _is_cl_array(bc):
         center_x = float(
             bc[:, box_id].get(queue)[0]
             if bc.flags.f_contiguous
@@ -135,7 +132,7 @@ def _infer_tree_local_interp_points_1d(tree, traversal, q_order, queue):
     tx = tree.targets[0]
     x_box = (
         tx[start : start + count].get(queue)
-        if queue is not None and isinstance(tx, cla.Array)
+        if queue is not None and _is_cl_array(tx)
         else to_host(queue, tx)[start : start + count]
     )
     pts = np.sort(
@@ -201,7 +198,8 @@ def _build_box_mode_to_source_ids_host(
             start, start + count, dtype=np.int32
         )
 
-    return cl.array.to_device(queue, mode_to_source)
+    _, cla = _require_pyopencl()
+    return cla.to_device(queue, mode_to_source)
 
 
 def _build_box_mode_to_source_ids(
@@ -215,12 +213,13 @@ def _build_box_mode_to_source_ids(
     if (
         queue is None
         or dim not in (1, 2, 3)
-        or not isinstance(tree.sources[0], cla.Array)
-        or not isinstance(tboxes_raw, cla.Array)
+        or not _is_cl_array(tree.sources[0])
+        or not _is_cl_array(tboxes_raw)
     ):
         return _build_box_mode_to_source_ids_host(
             tree, traversal, q_order, interp_points_1d, queue, match_tol=match_tol
         )
+    _, cla = _require_pyopencl()
     if int(tboxes_raw.size) == 0:
         return None
 
@@ -383,15 +382,14 @@ def interpolate_volume_potential(
     if dim not in (1, 2, 3):
         raise NotImplementedError(f"unsupported dimension {dim}")
 
+    _, cla = _require_pyopencl()
     n_points = len(target_points[0])
-    if hasattr(tree, "to_device") and not isinstance(
-        tree.box_centers, cl.array.Array
-    ):
+    if hasattr(tree, "to_device") and not _is_cl_array(tree.box_centers):
         tree = tree.to_device(queue)
     if (
         hasattr(traversal, "to_device")
         and hasattr(traversal, "target_boxes")
-        and not isinstance(traversal.target_boxes, cl.array.Array)
+        and not _is_cl_array(traversal.target_boxes)
     ):
         traversal = traversal.to_device(queue)
     assert dim == len(target_points)
@@ -426,12 +424,13 @@ def interpolate_volume_potential(
 
     evt = None
     if starts is None:
+        boxtree_actx_cls = _require_boxtree_actx_cls()
         from boxtree.area_query import AreaQueryBuilder
 
-        actx = BoxtreePyOpenCLArrayContext(queue)
+        actx = boxtree_actx_cls(queue)
         if target_radii is None:
             tol = _compute_interpolation_lookup_tol(tree)
-            target_radii = cl.array.to_device(
+            target_radii = cla.to_device(
                 queue, np.full(n_points, tol, dtype=np.dtype(tree.coord_dtype))
             )
         area_query, evt = AreaQueryBuilder(actx)(

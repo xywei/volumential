@@ -6,13 +6,8 @@ from __future__ import annotations
 import sys
 
 import numpy as np
-from arraycontext import flatten
 from loopty import Rows
 
-import pyopencl as cl
-import pyopencl.array as cla
-from boxtree.tools import DeviceDataRecord
-from meshmode.dof_array import DOFArray
 from pytools import ProcessLogger
 from pytools.obj_array import new_1d as obj_array_1d
 
@@ -30,8 +25,10 @@ from volumential.mesh.interpolation._helpers import (
     _get_boxtree_actx,
     _get_from_meshmode_simplex_bernstein_coefficients,
     _get_from_meshmode_simplex_bernstein_indices,
+    _is_cl_array,
     _make_constant_array,
     _map_to_simplex_barycentric,
+    _require_pyopencl,
     _stack_axis_arrays_device,
     logger,
 )
@@ -44,6 +41,36 @@ from volumential.mesh.interpolation._kernels import (
 from volumential.mesh.interpolation._volume import interpolate_volume_potential
 
 
+try:
+    from boxtree.tools import DeviceDataRecord as _DeviceDataRecordBase
+except ImportError:
+
+    class _DeviceDataRecordBase:  # type: ignore[no-redef]
+        """Fallback base when optional ``boxtree`` is not installed."""
+
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                f"{type(self).__name__} requires optional GPU/BIE dependencies "
+                "('boxtree', 'meshmode', 'pyopencl'). "
+                "Install volumential[inducer] (or volumential[gpu,bie])."
+            )
+
+
+def _require_meshmode_flatten():
+    """Lazily import ``arraycontext.flatten`` and ``meshmode.dof_array.DOFArray``."""
+    try:
+        from arraycontext import flatten
+
+        from meshmode.dof_array import DOFArray
+    except ImportError as exc:
+        raise ImportError(
+            "Meshmode interpolation requires optional BIE dependencies "
+            "('arraycontext', 'meshmode'). Install volumential[bie] "
+            "(or volumential[inducer])."
+        ) from exc
+    return flatten, DOFArray
+
+
 def _current_interpolate_volume_potential():
     pkg = sys.modules.get("volumential.mesh.interpolation")
     if pkg is not None:
@@ -53,11 +80,11 @@ def _current_interpolate_volume_potential():
     return interpolate_volume_potential
 
 
-class ElementsToSourcesLookup(DeviceDataRecord):
+class ElementsToSourcesLookup(_DeviceDataRecordBase):
     """CSR lookup mapping :mod:`meshmode` simplices to :mod:`boxtree` sources."""
 
 
-class LeavesToNodesLookup(DeviceDataRecord):
+class LeavesToNodesLookup(_DeviceDataRecordBase):
     """CSR lookup mapping :mod:`boxtree` leaves to :mod:`meshmode` nodes."""
 
 
@@ -80,6 +107,7 @@ class ElementsToSourcesLookupBuilder:
 
     def compute_short_lists(self, actx, wait_for=None):
         """Find candidate overlapping boxtree leaves for each simplex ball."""
+        _, cla = _require_pyopencl()
         actx = _as_meshmode_actx(actx)
         if len(self.discr.mesh.groups) > 1:
             raise NotImplementedError("Mixed elements not supported")
@@ -87,11 +115,11 @@ class ElementsToSourcesLookupBuilder:
         lo, hi = np.min(nodes, axis=2), np.max(nodes, axis=2)
         centers = obj_array_1d(
             [
-                cl.array.to_device(actx.queue, 0.5 * (hi[i] + lo[i]))
+                cla.to_device(actx.queue, 0.5 * (hi[i] + lo[i]))
                 for i in range(self.dim)
             ]
         )
-        radii = cl.array.to_device(actx.queue, 0.5 * np.max(hi - lo, axis=0))
+        radii = cla.to_device(actx.queue, 0.5 * np.max(hi - lo, axis=0))
         return self.area_query_builder(
             self.boxtree_actx,
             self.tree,
@@ -103,6 +131,7 @@ class ElementsToSourcesLookupBuilder:
 
     def __call__(self, actx, balls_to_leaves_lookup=None, wait_for=None):
         """Build the :class:`ElementsToSourcesLookup` on *actx*."""
+        cl, cla = _require_pyopencl()
         actx = _as_meshmode_actx(actx)
         queue = actx.queue
         plog = ProcessLogger(logger, "element-to-source lookup: run area query")
@@ -214,7 +243,7 @@ class ElementsToSourcesLookupBuilder:
                         result=source_to_element,
                     )
 
-            max_el = int(cl.array.max(source_to_element, queue=queue).get(queue))
+            max_el = int(cla.max(source_to_element, queue=queue).get(queue))
             if max_el >= nelements:
                 raise ValueError(
                     "Found source point(s) not covered by any mesh element."
@@ -223,7 +252,7 @@ class ElementsToSourcesLookupBuilder:
         starts, lists, evt = self.key_value_sorter(
             queue,
             keys=source_to_element.astype(np.int32, queue=queue),
-            values=cl.array.arange(queue, nsources, dtype=self.tree.box_id_dtype),
+            values=cla.arange(queue, nsources, dtype=self.tree.box_id_dtype),
             nkeys=nelements,
             starts_dtype=self.tree.box_id_dtype,
         )
@@ -257,12 +286,13 @@ class LeavesToNodesLookupBuilder:
 
     def __call__(self, actx, tol=1e-12, wait_for=None):
         """Build the :class:`LeavesToNodesLookup` on *actx*."""
+        flatten, dof_array_cls = _require_meshmode_flatten()
         actx = _as_meshmode_actx(actx)
         nodes = obj_array_1d(
             [
                 c.with_queue(actx.queue)
                 for c in flatten(
-                    actx.thaw(self.discr.nodes()), actx, leaf_class=DOFArray
+                    actx.thaw(self.discr.nodes()), actx, leaf_class=dof_array_cls
                 )
             ]
         )
@@ -322,6 +352,7 @@ def _from_meshmode_source_barycentric_coords(
     source_element_indices_dev,
     sources_in_element_lists_dev,
 ):
+    _, cla = _require_pyopencl()
     queue = actx.queue
     bary_dev = cla.empty(queue, (dim + 1, n_source_slots), dtype=coord_dtype)
     if n_source_slots == 0:
@@ -366,6 +397,7 @@ def _from_meshmode_resampling_matrix(
     n_source_slots,
     nunit_dofs,
 ):
+    _, cla = _require_pyopencl()
     queue = actx.queue
     rsplm = cla.empty(queue, (n_source_slots, nunit_dofs), dtype=value_dtype)
     if n_source_slots == 0:
@@ -413,7 +445,8 @@ def interpolate_from_meshmode(
     actx, dof_vec, elements_to_sources_lookup, order="tree"
 ):
     """Interpolate a DoF vector from :mod:`meshmode` onto boxtree source nodes."""
-    if not isinstance(dof_vec, cl.array.Array):
+    _, cla = _require_pyopencl()
+    if not _is_cl_array(dof_vec):
         raise TypeError("non-array passed to interpolator")
     actx = _as_meshmode_actx(actx)
     queue = actx.queue
@@ -529,6 +562,7 @@ def interpolate_to_meshmode(
     actx, potential, leaves_to_nodes_lookup, order="tree"
 ):
     """Interpolate a box-mesh volume potential onto :mod:`meshmode` nodes."""
+    flatten, dof_array_cls = _require_meshmode_flatten()
     if order == "tree":
         potential_in_tree_order = True
     elif order == "user":
@@ -538,7 +572,9 @@ def interpolate_to_meshmode(
 
     actx = _as_meshmode_actx(actx)
     target_points = flatten(
-        actx.thaw(leaves_to_nodes_lookup.discr.nodes()), actx, leaf_class=DOFArray
+        actx.thaw(leaves_to_nodes_lookup.discr.nodes()),
+        actx,
+        leaf_class=dof_array_cls,
     )
     trav = leaves_to_nodes_lookup.trav
     tree = trav.tree

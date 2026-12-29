@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -45,11 +45,26 @@ from loopty import (
 )
 from loopty.math import where
 
-import pyopencl as cl
-import pyopencl.array as cla
-
 from volumential._runtime.device import inner_opencl_context, to_host
 from volumential.fmm.taylor_m2l.rsr_m2m import RSROperators, SO3BasisSpec
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for Taylor RSR GPU."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL Taylor RSR support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 #: Maximum intermediate order supported by the ``__local``-resident GPU kernel.
@@ -583,33 +598,33 @@ class _RSRGPUDeviceTables:
     order_mid: int
     order_par: int
     work_dtype: np.dtype[Any]
-    ch_fold_idx: cla.Array
-    ch_fold_sz: cla.Array
-    ch_fold_idx_m2m: cla.Array
-    ch_fold_sz_m2m: cla.Array
-    mid_fold_sz: cla.Array
-    par_fold_idx: cla.Array
-    par_fold_idx_t: cla.Array
-    par_fold_sz: cla.Array
-    t1_fold: cla.Array
-    t2_fold: cla.Array
-    t3_fold: cla.Array
-    t1_tr_fold: cla.Array
-    t2_tr_fold: cla.Array
-    t3_tr_fold: cla.Array
-    wm_c0: cla.Array
-    wm_c1: cla.Array
-    wm_t_c0: cla.Array
-    wm_t_c1: cla.Array
-    wp_c0: cla.Array
-    wp_c1: cla.Array
-    wp_t_c0: cla.Array
-    wp_t_c1: cla.Array
+    ch_fold_idx: pyopencl.array.Array
+    ch_fold_sz: pyopencl.array.Array
+    ch_fold_idx_m2m: pyopencl.array.Array
+    ch_fold_sz_m2m: pyopencl.array.Array
+    mid_fold_sz: pyopencl.array.Array
+    par_fold_idx: pyopencl.array.Array
+    par_fold_idx_t: pyopencl.array.Array
+    par_fold_sz: pyopencl.array.Array
+    t1_fold: pyopencl.array.Array
+    t2_fold: pyopencl.array.Array
+    t3_fold: pyopencl.array.Array
+    t1_tr_fold: pyopencl.array.Array
+    t2_tr_fold: pyopencl.array.Array
+    t3_tr_fold: pyopencl.array.Array
+    wm_c0: pyopencl.array.Array
+    wm_c1: pyopencl.array.Array
+    wm_t_c0: pyopencl.array.Array
+    wm_t_c1: pyopencl.array.Array
+    wp_c0: pyopencl.array.Array
+    wp_c1: pyopencl.array.Array
+    wp_t_c0: pyopencl.array.Array
+    wp_t_c1: pyopencl.array.Array
     par_child_dst_rows: Rows
     par_child_q_rows: Rows
     par_child_sz_rows: Rows
-    child_ids_3d: cla.Array | None = None
-    child_valid_3d: cla.Array | None = None
+    child_ids_3d: pyopencl.array.Array | None = None
+    child_valid_3d: pyopencl.array.Array | None = None
 
 
 _RSR_GPU_COMPILED_CACHE: WeakKeyDictionary[
@@ -660,6 +675,7 @@ def build_rsr_cyclic_gpu_device_tables(
 ) -> _RSRGPUDeviceTables:
     """Upload folded unit-stride GPU cyclic RSR tables and ragged ``0/1``
     octant child scatter indices to *queue*."""
+    _, cla = _require_pyopencl()
     dt = np.dtype(work_dtype)
     p_ch = ops.basis_child.order
     p_mid = ops.basis_mid.order
@@ -708,7 +724,7 @@ def build_rsr_cyclic_gpu_device_tables(
         offsets=offs_d,
     )
 
-    def _up(arr: np.ndarray) -> cla.Array:
+    def _up(arr: np.ndarray) -> pyopencl.array.Array:
         return cla.to_device(queue, np.ascontiguousarray(arr))
 
     wm_c0_d, wm_c1_d = _up(wm_c0), _up(wm_c1)
@@ -811,12 +827,13 @@ def can_run_rsr_cyclic_opencl(ops: RSROperators) -> bool:
 def run_rsr_cyclic_m2m_opencl(
     queue: cl.CommandQueue,
     hplan: Any,
-    mp_child: cla.Array,
-    mp_parent: cla.Array,
+    mp_child: pyopencl.array.Array,
+    mp_parent: pyopencl.array.Array,
     wait_for: tuple[cl.Event, ...] | list[cl.Event] = (),
 ) -> cl.Event:
     """Execute fused cyclic ``8 -> 4 -> 2 -> 1`` M2M directly on OpenCL device
     arrays using ``__local`` shared memory (zero host round-trips)."""
+    cl, _ = _require_pyopencl()
     n_par = int(hplan.n_parents)
     if n_par == 0:
         return cl.enqueue_marker(queue, wait_for=list(wait_for))
@@ -863,12 +880,13 @@ def run_rsr_cyclic_m2m_opencl(
 def run_rsr_cyclic_l2l_opencl(
     queue: cl.CommandQueue,
     hplan: Any,
-    loc_parent: cla.Array,
-    loc_child: cla.Array,
+    loc_parent: pyopencl.array.Array,
+    loc_child: pyopencl.array.Array,
     wait_for: tuple[cl.Event, ...] | list[cl.Event] = (),
 ) -> cl.Event:
     """Execute fused cyclic ``1 -> 2 -> 4 -> 8`` L2L directly on OpenCL device
     arrays using ``__local`` shared memory (zero host round-trips)."""
+    cl, _ = _require_pyopencl()
     if int(hplan.n_parents) == 0 or int(hplan.n_active_children) == 0:
         return cl.enqueue_marker(queue, wait_for=list(wait_for))
     dt = np.dtype(loc_child.dtype)

@@ -6,14 +6,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import replace as dataclass_replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-
-import pyopencl as cl
-import pyopencl.array as cla
-import pyopencl.tools as cl_tools
 
 from volumential._runtime.device import _resolve_queue, to_host
 from volumential._runtime.native_c_backend import (
@@ -33,6 +29,7 @@ from volumential.fmm.exp_m2l.harmonics import (
     _walsh_hadamard_8,
     eval_regular_solid_harmonics,
 )
+from volumential.fmm.exp_m2l.kernels import _require_pyopencl
 from volumential.fmm.exp_m2l.pde_conforming import ExpM2LPDEConformingEngine
 from volumential.fmm.exp_m2l.plans import (
     ExpM2LConfig,
@@ -62,6 +59,11 @@ from volumential.fmm.pde_conforming.config import PDEConformingConfig
 from volumential.fmm.unequal_lists import (
     UnequalLists,
 )
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 logger = logging.getLogger("volumential.fmm.exp_m2l")
@@ -120,7 +122,16 @@ def _init_engine_impl(
     self.potential_kind = 1
     self.source_extra_kwargs: dict[str, Any] = {}
     self.dtype = np.dtype(dtype)
-    self._mem_pool = cl_tools.MemoryPool(cl_tools.ImmediateAllocator(self.queue))
+    if self.queue is not None:
+        _, cla = _require_pyopencl()
+        import pyopencl.tools as cl_tools
+
+        self._mem_pool: Any = cl_tools.MemoryPool(
+            cl_tools.ImmediateAllocator(self.queue)
+        )
+    else:
+        cla = None
+        self._mem_pool = None
     # Arrays and bound calls that stay from one native-C solve to the next.
     self._solver_calls = SolverCalls(enabled=self._use_native_c)
     self._nc_scratch: HostScratchPool = self._solver_calls.scratch
@@ -265,7 +276,7 @@ def _init_engine_impl(
             self.config.m2m_mode,
             self.order,
             backend=self.backend,
-            device=self.queue.device,
+            device=getattr(self.queue, "device", None),
             dtype=self.work_dtype,
             kappa=self.kappa,
         )
@@ -274,17 +285,25 @@ def _init_engine_impl(
     # Shared static device tables for octant Walsh-Hadamard M2M/L2L
     wh_h = np.ascontiguousarray(_walsh_hadamard_8(), dtype=self.work_dtype)
     self._wh_signs_host: np.ndarray = wh_h
-    self._wh_signs_dev = cla.to_device(self.queue, wh_h)
+    self._wh_signs_dev: Any = (
+        cla.to_device(self.queue, wh_h) if cla is not None else None
+    )
     if self.m2m_mode == "dense_wh":
         sh_pars = _sh_mode_parities(self.order)
         par_xor = np.ascontiguousarray(
             np.bitwise_xor(sh_pars[:, None], sh_pars[None, :]), dtype=np.int32
         )
         self._par_xor_host: np.ndarray = par_xor
-        self._par_xor_dev = cla.to_device(self.queue, par_xor)
+        self._par_xor_dev: Any = (
+            cla.to_device(self.queue, par_xor) if cla is not None else None
+        )
     else:
         self._par_xor_host = np.zeros((1, 1), dtype=np.int32)
-        self._par_xor_dev = cla.to_device(self.queue, self._par_xor_host)
+        self._par_xor_dev = (
+            cla.to_device(self.queue, self._par_xor_host)
+            if cla is not None
+            else None
+        )
     self._user_source_ids_host: np.ndarray | None = None
     self._sorted_target_ids_host: np.ndarray | None = None
 
@@ -294,13 +313,20 @@ def _init_engine_impl(
     ] = {}
     self._m2l_plans: dict[int, _LevelM2LPlan] = {}
     self._hier_plans: dict[int, _LevelHierarchyPlan] = {}
-    self._leaf_gidx_cache: dict[int, tuple[cla.Array, cla.Array, cla.Array]] = {}
+    self._leaf_gidx_cache: dict[
+        int,
+        tuple[
+            pyopencl.array.Array,
+            pyopencl.array.Array,
+            pyopencl.array.Array,
+        ],
+    ] = {}
     self._leaf_gidx_host_cache: dict[
         int, tuple[np.ndarray, np.ndarray, np.ndarray]
     ] = {}
-    self._p2m_mat_cache: dict[int, cla.Array] = {}
+    self._p2m_mat_cache: dict[int, pyopencl.array.Array] = {}
     self._p2m_mat_host_cache: dict[int, np.ndarray] = {}
-    self._l2p_mat_cache: dict[int, cla.Array] = {}
+    self._l2p_mat_cache: dict[int, pyopencl.array.Array] = {}
     self._l2p_mat_host_cache: dict[int, np.ndarray] = {}
     self._list3_plan_cache: dict[int, _List34LevelPlan] = {}
     self._list3_host_cache: dict[int, dict[str, Any]] = {}
@@ -318,7 +344,7 @@ def _init_engine_impl(
     self._nc_l4_inputs_built: bool = False
     self._list4_plan: _List34LevelPlan | None = None
     self._list4_plan_built: bool = False
-    self._user_target_ids: cla.Array | None = None
+    self._user_target_ids: pyopencl.array.Array | None = None
     self._pde_accumulate_pot: Any = None
     self._driver_skip_empty_stage_alloc = False
     self._last_stage_zero = False
@@ -392,8 +418,14 @@ def _init_engine_impl(
 
 def _get_leaf_box_gather_and_mats_impl(
     self, lev: int, lev_boxes_host: np.ndarray
-) -> tuple[cla.Array, cla.Array, cla.Array, cla.Array]:
+) -> tuple[
+    pyopencl.array.Array,
+    pyopencl.array.Array,
+    pyopencl.array.Array,
+    pyopencl.array.Array,
+]:
     """Build cached ``(box_gidx, dst_local_ids, p2m_mat, l2p_mat)`` for *lev*."""
+    _, cla = _require_pyopencl()
     if lev not in self._leaf_gidx_cache:
         q = self.quad_order
         n_q = q**3
@@ -467,6 +499,7 @@ def _get_hierarchy_plan_impl(self, parent_level: int) -> _LevelHierarchyPlan | N
     """Build or retrieve cached octant-butterfly plan for *parent_level*."""
     if parent_level in self._hier_plans:
         return self._hier_plans[parent_level]
+    _, cla = _require_pyopencl()
 
     child_level = parent_level + 1
     if child_level >= self.nlevels:

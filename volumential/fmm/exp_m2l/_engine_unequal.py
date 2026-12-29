@@ -12,8 +12,6 @@ import numpy as np
 from loopty import Rows
 from numpy.polynomial.legendre import leggauss
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import SumpyTimingFuture, to_host
@@ -24,7 +22,9 @@ from volumential.fmm.exp_m2l.harmonics import (
 from volumential.fmm.exp_m2l.kernels import (
     _exp_list34_csr_acc_schedule,
     _exp_list34_csr_overwrite_schedule,
+    _is_cl_array,
     _launch_2d,
+    _require_pyopencl,
 )
 from volumential.fmm.exp_m2l.plans import _HostTimingFuture, _List34LevelPlan
 from volumential.fmm.list4 import (
@@ -155,6 +155,7 @@ def _build_list3_level_plan_impl(
             pair_case[p_idx] = cid
             pair_scale[p_idx] = self.work_dtype.type(1.0 / (4.0 * math.pi * b_s))
 
+    _, cla = _require_pyopencl()
     plan_l3 = _List34LevelPlan(
         n_pairs=int(lists_h.size),
         starts_dev=cla.to_device(
@@ -294,6 +295,7 @@ def _eval_multipoles_impl(
             time.perf_counter() - t_s
         )
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     has_any = any(int(inf.count) > 0 for inf in from_sep_smaller_by_level)
     if not has_any:
@@ -644,11 +646,12 @@ def _form_locals_impl(
             )
         return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     if self._unequal_lists.active and int(lists.size) > 0:
         local_exps = self.local_expansion_zeros()
         strengths = src_weights[0]
-        if not isinstance(strengths, cla.Array):
+        if not _is_cl_array(strengths):
             strengths = cla.to_device(self.queue, np.asarray(strengths))
         evt = self._unequal_lists.list4(
             target_or_target_parent_boxes,

@@ -5,14 +5,12 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows
 from numpy.polynomial.legendre import leggauss
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import (
@@ -35,6 +33,7 @@ from volumential.fmm.taylor_m2l.engine._schedules import (
     _list34_acc_sched,
     _list34_ow_sched,
     _real_levels,
+    _require_pyopencl,
     _SplitComplexLevel,
 )
 from volumential.fmm.taylor_m2l.kernels import (
@@ -195,6 +194,10 @@ def _build_canonical_box_gidx_impl(
     return gidx
 
 
+if TYPE_CHECKING:
+    import pyopencl.array
+
+
 def _build_list3_level_plan_impl(
     self, src_lev: int, tboxes_lv: np.ndarray, info_lv: Any
 ) -> List34LevelPlan | None:
@@ -203,6 +206,7 @@ def _build_list3_level_plan_impl(
         return self._list3_plan_cache[src_lev]
     if int(info_lv.count) == 0 or tboxes_lv.size == 0:
         return None
+    _, cla = _require_pyopencl()
 
     d = self.dim
     starts_h = np.asarray(to_host(self.queue, info_lv.starts), dtype=np.int64)
@@ -397,6 +401,7 @@ def _eval_multipoles_impl(
             time.perf_counter() - t_s
         )
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     pot_re = cla.zeros(
         self.queue,
@@ -661,6 +666,7 @@ def _build_list4_device_plan_impl(
     lists_h = np.asarray(to_host(self.queue, lists), dtype=np.int32)
     if lists_h.size == 0:
         return None
+    _, cla = _require_pyopencl()
 
     totp_h = np.asarray(
         to_host(self.queue, target_or_target_parent_boxes), dtype=np.int32
@@ -799,8 +805,8 @@ def _build_list4_device_plan_impl(
         return None
 
     dt = self.work_dtype
-    shared_re_dev: cla.Array | None = None
-    shared_im_dev: cla.Array | None = None
+    shared_re_dev: pyopencl.array.Array | None = None
+    shared_im_dev: pyopencl.array.Array | None = None
     total_cases = 0
     if not self._has_varying_orders:
         mats_np = np.stack(case_mats_shared, axis=0)
@@ -817,8 +823,8 @@ def _build_list4_device_plan_impl(
         )
 
     lev_plans: list[tuple[int, List34LevelPlan]] = []
-    first_re_dev: cla.Array | None = shared_re_dev
-    first_im_dev: cla.Array | None = shared_im_dev
+    first_re_dev: pyopencl.array.Array | None = shared_re_dev
+    first_im_dev: pyopencl.array.Array | None = shared_im_dev
     for (
         lev,
         dst_arr,
@@ -954,6 +960,7 @@ def _form_locals_impl(
         self._last_stage_zero = False
         return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     local_exps = self.local_expansion_zeros()
     n_lists = int(lists.size)

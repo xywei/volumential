@@ -5,12 +5,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-import pyopencl as cl
-import pyopencl.array as cla
 
 from volumential._runtime.native_c_backend import (
     CPUBackend,
@@ -24,6 +21,7 @@ from volumential.fmm.exp_m2l.harmonics import (
     _pack_wigner_block_diag,
     build_wigner_axis_rotations,
 )
+from volumential.fmm.exp_m2l.kernels import _require_pyopencl
 from volumential.fmm.exp_m2l.operators import build_m2e_e2l_operators
 from volumential.fmm.exp_m2l.quadrature import (
     ExpM2LQuadratureRule,
@@ -35,13 +33,18 @@ from volumential.fmm.pde_conforming.config import PDEConformingConfig
 from volumential.fmm.unequal_lists import check_unequal_lists_route
 
 
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
+
+
 @dataclass
 class _DirectConeCSR:
     """Device CSR descriptors for one directional cone."""
 
-    starts_dev: cla.Array
-    sbox_dev: cla.Array
-    cid_dev: cla.Array
+    starts_dev: pyopencl.array.Array
+    sbox_dev: pyopencl.array.Array
+    cid_dev: pyopencl.array.Array
     n_pairs: int
 
 
@@ -51,23 +54,23 @@ class _MergeShiftZPlan:
 
     n_src_slabs: int
     n_tgt_slabs: int
-    src_children_dev: cla.Array  # (n_src_slabs, 4) int32
-    src_valid_dev: cla.Array  # (n_src_slabs, 4) work_dtype
-    merge_re_dev: cla.Array  # (4, n_exp)
-    merge_im_dev: cla.Array  # (4, n_exp)
-    slab_starts_dev: cla.Array  # (n_tgt_slabs + 1,) int32
-    slab_sbox_dev: cla.Array  # (n_slab_pairs,) int32
-    slab_cid_dev: cla.Array  # (n_slab_pairs,) int32
-    slab_phi_re_dev: cla.Array  # (9, n_exp)
-    slab_phi_im_dev: cla.Array  # (9, n_exp)
-    tgt_slab0_dev: cla.Array  # (n_tgt_lev,) int32
-    tgt_slab1_dev: cla.Array  # (n_tgt_lev,) int32
-    tgt_has1_dev: cla.Array  # (n_tgt_lev,) work_dtype
-    tgt_use_decay0_dev: cla.Array  # (n_tgt_lev,) int32
-    tgt_xy_id_dev: cla.Array  # (n_tgt_lev,) int32
-    decay_one_dev: cla.Array  # (n_exp,) work_dtype
-    split_xy_re_dev: cla.Array  # (4, n_exp)
-    split_xy_im_dev: cla.Array  # (4, n_exp)
+    src_children_dev: pyopencl.array.Array  # (n_src_slabs, 4) int32
+    src_valid_dev: pyopencl.array.Array  # (n_src_slabs, 4) work_dtype
+    merge_re_dev: pyopencl.array.Array  # (4, n_exp)
+    merge_im_dev: pyopencl.array.Array  # (4, n_exp)
+    slab_starts_dev: pyopencl.array.Array  # (n_tgt_slabs + 1,) int32
+    slab_sbox_dev: pyopencl.array.Array  # (n_slab_pairs,) int32
+    slab_cid_dev: pyopencl.array.Array  # (n_slab_pairs,) int32
+    slab_phi_re_dev: pyopencl.array.Array  # (9, n_exp)
+    slab_phi_im_dev: pyopencl.array.Array  # (9, n_exp)
+    tgt_slab0_dev: pyopencl.array.Array  # (n_tgt_lev,) int32
+    tgt_slab1_dev: pyopencl.array.Array  # (n_tgt_lev,) int32
+    tgt_has1_dev: pyopencl.array.Array  # (n_tgt_lev,) work_dtype
+    tgt_use_decay0_dev: pyopencl.array.Array  # (n_tgt_lev,) int32
+    tgt_xy_id_dev: pyopencl.array.Array  # (n_tgt_lev,) int32
+    decay_one_dev: pyopencl.array.Array  # (n_exp,) work_dtype
+    split_xy_re_dev: pyopencl.array.Array  # (4, n_exp)
+    split_xy_im_dev: pyopencl.array.Array  # (4, n_exp)
 
 
 @dataclass
@@ -76,19 +79,19 @@ class _MergeShiftYPlan:
 
     n_src_slabs: int
     n_tgt_slabs: int
-    src_children_dev: cla.Array  # (n_src_slabs, 2) int32
-    src_valid_dev: cla.Array  # (n_src_slabs, 2) work_dtype
-    merge_re_dev: cla.Array  # (2, n_exp)
-    merge_im_dev: cla.Array  # (2, n_exp)
-    slab_starts_dev: cla.Array  # (n_tgt_slabs + 1,) int32
-    slab_sbox_dev: cla.Array  # (n_slab_pairs,) int32
-    slab_cid_dev: cla.Array  # (n_slab_pairs,) int32
-    slab_phi_re_dev: cla.Array  # (18, n_exp)
-    slab_phi_im_dev: cla.Array  # (18, n_exp)
-    tgt_slab_dev: cla.Array  # (n_tgt_lev,) int32
-    tgt_x_id_dev: cla.Array  # (n_tgt_lev,) int32
-    split_x_re_dev: cla.Array  # (2, n_exp)
-    split_x_im_dev: cla.Array  # (2, n_exp)
+    src_children_dev: pyopencl.array.Array  # (n_src_slabs, 2) int32
+    src_valid_dev: pyopencl.array.Array  # (n_src_slabs, 2) work_dtype
+    merge_re_dev: pyopencl.array.Array  # (2, n_exp)
+    merge_im_dev: pyopencl.array.Array  # (2, n_exp)
+    slab_starts_dev: pyopencl.array.Array  # (n_tgt_slabs + 1,) int32
+    slab_sbox_dev: pyopencl.array.Array  # (n_slab_pairs,) int32
+    slab_cid_dev: pyopencl.array.Array  # (n_slab_pairs,) int32
+    slab_phi_re_dev: pyopencl.array.Array  # (18, n_exp)
+    slab_phi_im_dev: pyopencl.array.Array  # (18, n_exp)
+    tgt_slab_dev: pyopencl.array.Array  # (n_tgt_lev,) int32
+    tgt_x_id_dev: pyopencl.array.Array  # (n_tgt_lev,) int32
+    split_x_re_dev: pyopencl.array.Array  # (2, n_exp)
+    split_x_im_dev: pyopencl.array.Array  # (2, n_exp)
 
 
 @dataclass
@@ -102,29 +105,41 @@ class _LevelM2LDeviceOps:
     box_extent: float
     kappa_b: float
     rule: ExpM2LQuadratureRule
-    w_z2y_dev: cla.Array
-    w_z2x_dev: cla.Array
-    w_y2z_dev: cla.Array
-    w_x2z_dev: cla.Array
-    w_col_dev: cla.Array
-    rad_even_val_dev: cla.Array
-    rad_even_col_dev: cla.Array
-    rad_odd_val_dev: cla.Array
-    rad_odd_col_dev: cla.Array
-    ch_re_idx_dev: cla.Array
-    ch_im_idx_dev: cla.Array
-    ch_is_imag_dev: cla.Array
-    rad_e2l_val_dev: cla.Array
-    sh_to_ch_dev: cla.Array
-    sh_z_par_dev: cla.Array
-    ring_of_mode_dev: tuple[cla.Array, cla.Array, cla.Array]
-    ring_starts_dev: tuple[cla.Array, cla.Array, cla.Array]
-    ring_mode_idx_dev: tuple[cla.Array, cla.Array, cla.Array]
-    az_m2e_re_dev: tuple[cla.Array, cla.Array, cla.Array]
-    az_m2e_im_dev: tuple[cla.Array, cla.Array, cla.Array]
-    az_e2l_dev: tuple[cla.Array, cla.Array, cla.Array]
-    shift_re_dev: tuple[cla.Array, ...]
-    shift_im_dev: tuple[cla.Array, ...]
+    w_z2y_dev: pyopencl.array.Array
+    w_z2x_dev: pyopencl.array.Array
+    w_y2z_dev: pyopencl.array.Array
+    w_x2z_dev: pyopencl.array.Array
+    w_col_dev: pyopencl.array.Array
+    rad_even_val_dev: pyopencl.array.Array
+    rad_even_col_dev: pyopencl.array.Array
+    rad_odd_val_dev: pyopencl.array.Array
+    rad_odd_col_dev: pyopencl.array.Array
+    ch_re_idx_dev: pyopencl.array.Array
+    ch_im_idx_dev: pyopencl.array.Array
+    ch_is_imag_dev: pyopencl.array.Array
+    rad_e2l_val_dev: pyopencl.array.Array
+    sh_to_ch_dev: pyopencl.array.Array
+    sh_z_par_dev: pyopencl.array.Array
+    ring_of_mode_dev: tuple[
+        pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array
+    ]
+    ring_starts_dev: tuple[
+        pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array
+    ]
+    ring_mode_idx_dev: tuple[
+        pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array
+    ]
+    az_m2e_re_dev: tuple[
+        pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array
+    ]
+    az_m2e_im_dev: tuple[
+        pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array
+    ]
+    az_e2l_dev: tuple[
+        pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array
+    ]
+    shift_re_dev: tuple[pyopencl.array.Array, ...]
+    shift_im_dev: tuple[pyopencl.array.Array, ...]
 
 
 @dataclass
@@ -153,15 +168,15 @@ class _LevelHierarchyPlan:
     child_level: int
     n_parents: int
     n_active_children: int
-    child_ids_dev: cla.Array  # (n_parents, 8) int32 -> child local index
-    child_valid_dev: cla.Array  # (n_parents, 8) work_dtype
-    parent_local_ids_dev: cla.Array  # (n_parents,) int32 -> parent local index
-    active_child_parent_dev: cla.Array  # (n_active_children,) int32
-    active_child_oct_dev: cla.Array  # (n_active_children,) int32
-    active_child_dst_dev: cla.Array  # (n_active_children,) int32
-    t_m2m_dev: cla.Array  # (n_sh, n_sh) work_dtype (or 1x1 dummy when RSR)
-    t_l2l_val_dev: cla.Array  # (8, k_par_l2l, n_sh) work_dtype (or dummy)
-    t_l2l_row_dev: cla.Array  # (8, k_par_l2l, n_sh) int32 (or dummy)
+    child_ids_dev: pyopencl.array.Array  # (n_parents, 8) int32 -> child local index
+    child_valid_dev: pyopencl.array.Array  # (n_parents, 8) work_dtype
+    parent_local_ids_dev: pyopencl.array.Array  # (n_parents,) int32 parent idx
+    active_child_parent_dev: pyopencl.array.Array  # (n_active_children,) int32
+    active_child_oct_dev: pyopencl.array.Array  # (n_active_children,) int32
+    active_child_dst_dev: pyopencl.array.Array  # (n_active_children,) int32
+    t_m2m_dev: pyopencl.array.Array  # (n_sh, n_sh) work_dtype (1x1 if RSR)
+    t_l2l_val_dev: pyopencl.array.Array  # (8, k_par_l2l, n_sh) work_dtype (or dummy)
+    t_l2l_row_dev: pyopencl.array.Array  # (8, k_par_l2l, n_sh) int32 (or dummy)
     use_rsr_m2m: bool = False
     rsr_ops: ExpRSROperators | None = None
 
@@ -171,12 +186,12 @@ class _List34LevelPlan:
     """Cached 2:1 adaptive List-3 M2P or List-4 P2L canonical-offset CSR plan."""
 
     n_pairs: int
-    starts_dev: cla.Array
-    sbox_dev: cla.Array
-    case_dev: cla.Array
-    scale_dev: cla.Array
-    dst_idx_dev: cla.Array
-    case_mats_dev: cla.Array
+    starts_dev: pyopencl.array.Array
+    sbox_dev: pyopencl.array.Array
+    case_dev: pyopencl.array.Array
+    scale_dev: pyopencl.array.Array
+    dst_idx_dev: pyopencl.array.Array
+    case_mats_dev: pyopencl.array.Array
     target_boxes_host: np.ndarray
 
 
@@ -190,6 +205,7 @@ def _upload_level_m2l_ops(
     cache: dict[tuple[int, float, float, str], _LevelM2LDeviceOps],
 ) -> _LevelM2LDeviceOps:
     """Build or retrieve cached device-resident M2E/E2E/E2L level operators."""
+    _, cla = _require_pyopencl()
     gamma = float(kappa) * float(box_extent)
     gamma_key = 0.0 if gamma == 0.0 else float(f"{gamma:.12g}")
     key = (int(order), gamma_key, float(tol), np.dtype(work_dtype).str)
@@ -237,7 +253,7 @@ def _upload_level_m2l_ops(
     w_y2z_v, _ = _pack_wigner_block_diag(order, w_y2z)
     w_x2z_v, _ = _pack_wigner_block_diag(order, w_x2z)
 
-    def _up(a: np.ndarray, cast_dt: Any = dt) -> cla.Array:
+    def _up(a: np.ndarray, cast_dt: Any = dt) -> pyopencl.array.Array:
         return cla.to_device(queue, np.ascontiguousarray(a, dtype=cast_dt))
 
     ring_of_mode_dev = tuple(
@@ -327,6 +343,7 @@ def _build_merge_shift_z_plan(
     n_tgt = int(tgt_local_coords.shape[0])
     if n_src == 0 or n_tgt == 0:
         return None
+    _, cla = _require_pyopencl()
 
     dt = np.dtype(work_dtype)
     ku = rule.k_u_by_axis[0]
@@ -504,6 +521,7 @@ def _build_merge_shift_y_plan(
     n_tgt = int(tgt_local_coords.shape[0])
     if n_src == 0 or n_tgt == 0:
         return None
+    _, cla = _require_pyopencl()
 
     dt = np.dtype(work_dtype)
     ku = rule.k_u_by_axis[1]  # z axis
@@ -653,6 +671,7 @@ def _build_level_m2l_plan(
     use_merge_shift: bool,
 ) -> _LevelM2LPlan:
     """Build cached 6-cone List-2 CSR and CGR99 merge-shift plans for *level*."""
+    _, cla = _require_pyopencl()
     b_start = int(level_start_box_nrs[level])
     b_stop = int(level_start_box_nrs[level + 1])
     n_lev = b_stop - b_start

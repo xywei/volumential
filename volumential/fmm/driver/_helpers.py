@@ -6,17 +6,41 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import to_host
 from volumential._runtime.tensor_ops import contains_nonfinite
 from volumential.fmm.driver._protocols import TimingRecorder, logger
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+
+
+def _is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a ``pyopencl`` array without importing it."""
+    cla_mod = sys.modules.get("pyopencl.array")
+    if cla_mod is None:
+        return False
+    arr_cls = getattr(cla_mod, "Array", None)
+    return arr_cls is not None and isinstance(obj, arr_cls)
+
+
+def _require_pyopencl() -> tuple[Any, Any]:
+    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL driver paths."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod
 
 
 _COINCIDENT_WARN_STATE: dict[str, bool] = {"emitted": False}
@@ -150,8 +174,8 @@ def _add_obj_arrays(
     for left, right in zip(lhs_oa, rhs_oa, strict=True):
         if (
             inplace
-            and isinstance(left, cl.array.Array)
-            and isinstance(right, cl.array.Array)
+            and _is_cl_array(left)
+            and _is_cl_array(right)
             and left.dtype == np.result_type(left.dtype, right.dtype)
             and left.shape == right.shape
         ):
@@ -200,7 +224,7 @@ def _contains_nonfinite(
     values: Any, queue: cl.CommandQueue | None = None
 ) -> bool:
     for entry in _as_obj_array(values):
-        if isinstance(entry, cl.array.Array):
+        if _is_cl_array(entry):
             if entry.size and entry.dtype.kind in "fc":
                 q = queue if queue is not None else entry.queue
                 if q is not None:

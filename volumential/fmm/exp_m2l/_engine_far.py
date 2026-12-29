@@ -7,13 +7,11 @@ import logging
 import math
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loopty import Rows
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import SumpyTimingFuture, collect_events, to_host
@@ -26,7 +24,9 @@ from volumential.fmm.exp_m2l.kernels import (
     _exp_m2m_apply_wh_acc_schedule,
     _exp_wigner_rotate_acc_schedule,
     _exp_wigner_rotate_overwrite_schedule,
+    _is_cl_array,
     _launch_2d,
+    _require_pyopencl,
     _run_e2e_csr,
     exp_e2e_merge_schedule,
     exp_e2e_split_y_schedule,
@@ -40,6 +40,11 @@ from volumential.fmm.exp_m2l.kernels import (
 from volumential.fmm.exp_m2l.plans import _HostTimingFuture, _LevelM2LPlan
 from volumential.fmm.exp_m2l.rsr import apply_exp_rsr_m2m_numpy
 from volumential.tables.list1 import apply_list1_tables
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 logger = logging.getLogger("volumential.fmm.exp_m2l")
@@ -121,6 +126,7 @@ def _form_multipoles_impl(
             run_exp_p2m_native_c(src_w0_h, gidx_h, p2m_h, dst_h, mpoles[lev])
         return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     mpoles = self.multipole_expansion_zeros()
     lstarts = np.asarray(
@@ -236,6 +242,7 @@ def _coarsen_multipoles_impl(
                 )
         return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, cla = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     evt = t0
 
@@ -377,11 +384,12 @@ def _eval_direct_impl(
         np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
     )
     t_host_start = time.perf_counter() if self._use_native_c else 0.0
+    cl, cla = _require_pyopencl()
     pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
     t0 = cl.enqueue_marker(self.queue)
     src_func_dev = (
         src_func.with_queue(self.queue)
-        if isinstance(src_func, cla.Array)
+        if _is_cl_array(src_func)
         else cla.to_device(
             self.queue, np.ascontiguousarray(src_func, dtype=self.dtype)
         )
@@ -417,11 +425,12 @@ def _eval_direct_impl(
 def _run_level_exp_m2l_impl(
     self,
     plan_lv: _LevelM2LPlan,
-    mp_lev: cla.Array,
-    loc_lev: cla.Array,
+    mp_lev: pyopencl.array.Array,
+    loc_lev: pyopencl.array.Array,
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Execute ``M2E -> E2E (6 cones) -> E2L`` on one tree level."""
+    cl, cla = _require_pyopencl()
     if plan_lv.n_total_pairs == 0 or plan_lv.n_src_lev == 0:
         return cl.enqueue_marker(self.queue, wait_for=list(wait_for) or None)
 
@@ -861,6 +870,7 @@ def _multipole_to_local_impl(
             )
         return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, _ = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     local_exps = self.local_expansion_zeros()
     lstarts = np.asarray(

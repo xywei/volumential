@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import (
@@ -24,7 +22,9 @@ from volumential.fmm.driver import BoxIndexArray, FMMArray, StageResult
 from volumential.fmm.taylor_m2l.engine._schedules import (
     _engine_to_host as to_host,
     _HostTimingFuture,
+    _is_cl_array,
     _m2m_acc_sched,
+    _require_pyopencl,
     _SplitComplexLevel,
 )
 from volumential.fmm.taylor_m2l.kernels import (
@@ -39,6 +39,11 @@ from volumential.fmm.taylor_m2l.rsr_m2m import (
     apply_rsr_m2m_numpy,
 )
 from volumential.tables.list1 import apply_list1_tables
+
+
+if TYPE_CHECKING:
+    import pyopencl as cl
+    import pyopencl.array
 
 
 def _form_multipoles_impl(
@@ -122,6 +127,7 @@ def _form_multipoles_impl(
                 )
         return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, _ = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     mpoles = self.multipole_expansion_zeros()
     lstarts = np.asarray(
@@ -236,12 +242,13 @@ def _run_m2m_general_host_impl(
 def _run_m2m_real_array_impl(
     self,
     hplan: LevelHierarchyPlan,
-    mp_child: cla.Array,
-    mp_parent: cla.Array,
+    mp_child: pyopencl.array.Array,
+    mp_parent: pyopencl.array.Array,
     wait_for: Sequence[cl.Event],
 ) -> cl.Event:
     """Apply 8x octant Walsh--Hadamard (or general per-orthant / RSR) M2M to
     one real array pair."""
+    cl, cla = _require_pyopencl()
     if hplan.use_rsr_m2m:
         from volumential.fmm.taylor_m2l._rsr_gpu import (
             can_run_rsr_cyclic_opencl,
@@ -433,6 +440,7 @@ def _coarsen_multipoles_impl(
                 )
         return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
+    cl, _ = _require_pyopencl()
     t0 = cl.enqueue_marker(self.queue)
     evt = t0
     for parent_lev in range(self.nlevels - 2, 1, -1):
@@ -487,11 +495,12 @@ def _eval_direct_impl(
         np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
     )
     t_host_start = time.perf_counter() if self._use_native_c else 0.0
+    cl, cla = _require_pyopencl()
     pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
     t0 = cl.enqueue_marker(self.queue)
     src_func_dev = (
         src_func.with_queue(self.queue)
-        if isinstance(src_func, cla.Array)
+        if _is_cl_array(src_func)
         else cla.to_device(
             self.queue, np.ascontiguousarray(src_func, dtype=self.dtype)
         )

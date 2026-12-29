@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import pyopencl as cl
-import pyopencl.array as cla
 from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import (
@@ -38,10 +36,14 @@ from volumential.fmm.taylor_m2l.basis import (
 from volumential.fmm.taylor_m2l.engine._schedules import (
     _engine_to_host as to_host,
     _HostTimingFuture,
+    _is_cl_array,
+    _require_pyopencl,
 )
 
 
 if TYPE_CHECKING:
+    import pyopencl.array
+
     from volumential.fmm.taylor_m2l.engine._far_engine import (
         TaylorM2LFarFieldEngine,
     )
@@ -65,13 +67,23 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         self._cached_src_w0_dev: Any = None
         self._p2m_by_lev: dict[int, Any] = {}
         self._p2m_box_cache: dict[
-            int, tuple[cla.Array, cla.Array, cla.Array | None]
+            int,
+            tuple[
+                pyopencl.array.Array,
+                pyopencl.array.Array,
+                pyopencl.array.Array | None,
+            ],
         ] = {}
         self._p2m_box_host_cache: dict[
             int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
         ] = {}
         self._l2p_box_cache: dict[
-            int, tuple[cla.Array, cla.Array, cla.Array | None]
+            int,
+            tuple[
+                pyopencl.array.Array,
+                pyopencl.array.Array,
+                pyopencl.array.Array | None,
+            ],
         ] = {}
         self._l2p_box_host_cache: dict[
             int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
@@ -359,6 +371,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                 )
             return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
 
+        cl, cla = _require_pyopencl()
         queue = w.queue
         t0 = cl.enqueue_marker(queue)
         mpoles = w.multipole_expansion_zeros()
@@ -501,6 +514,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                 time.perf_counter() - t_s
             )
 
+        cl, cla = _require_pyopencl()
         queue = w.queue
         t0 = cl.enqueue_marker(queue)
 
@@ -513,7 +527,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         )
         f_dev = (
             mode_coefs.with_queue(queue)
-            if isinstance(mode_coefs, cla.Array)
+            if _is_cl_array(mode_coefs)
             else cla.to_device(
                 queue, np.ascontiguousarray(mode_coefs, dtype=w.dtype)
             )
@@ -761,6 +775,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             )
             return pot, _HostTimingFuture(time.perf_counter() - t_s)
 
+        cl, cla = _require_pyopencl()
         queue = w.queue
         alloc = self._mem_pool
         plan = self.plan
@@ -800,7 +815,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         )
         evt = cl.enqueue_marker(queue, wait_for=collect_events(None, u_h) or None)
         extra_tail_by_lev: dict[int, Any] = {}
-        keep_alive: list[cla.Array] = []
+        keep_alive: list[pyopencl.array.Array] = []
 
         for lev in range(w.nlevels):
             s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
