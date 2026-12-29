@@ -216,10 +216,10 @@ Execution then runs entirely on device via two checked `loopty 0.8` kernels in
    list, averaging all valid box hits (`multiplicity[tpid]`) and casting to the
    requested output dtype:
 
-```{literalinclude} ../../../volumential/mesh/interpolation.py
+```{literalinclude} ../../../volumential/mesh/interpolation/_kernels.py
 :language: python
 :pyobject: volume_interp_reduce
-:caption: volumential/mesh/interpolation.py — volume_interp_reduce
+:caption: volumential/mesh/interpolation/_kernels.py — volume_interp_reduce
 ```
 
 For transferring fields from a simplicial {mod}`meshmode` discretization onto
@@ -229,8 +229,8 @@ point's enclosing simplex (`simplex_lookup`), computes barycentric coordinates
 (`from_meshmode_basis`), and applies the per-slot resampling matrix with
 race-free `Distinct[Fin[nsources]]` scatter in `from_meshmode_resampling`:
 
-```{literalinclude} ../../../volumential/mesh/interpolation.py
+```{literalinclude} ../../../volumential/mesh/interpolation/_kernels.py
 :language: python
 :pyobject: from_meshmode_resampling
-:caption: volumential/mesh/interpolation.py — from_meshmode_resampling
+:caption: volumential/mesh/interpolation/_kernels.py — from_meshmode_resampling
 ```
