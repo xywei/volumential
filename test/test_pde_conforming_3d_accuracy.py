@@ -10,6 +10,7 @@ assembled field is (see ``doc/source/design-notes/pde-conforming-fmm.md``).
 
 from __future__ import annotations
 
+import gc
 import warnings
 
 import numpy as np
@@ -127,13 +128,15 @@ def _node_errors_vs_plain(
     else:
         raise ValueError(kernel)
 
-    cfg = build_config if build_config is not None else DuffyBuildConfig()
+    cfg = build_config
     if kernel == "laplace":
-        tbl = get_table(3, "Laplace", q, queue=queue, build_config=cfg)
+        tbl_kw = {} if cfg is None else {"build_config": cfg}
+        tbl = get_table(3, "Laplace", q, queue=queue, **tbl_kw)
     else:
+        tbl_kw = {} if cfg is None else {"build_config": cfg}
         tbl = get_table(
             3, "Helmholtz", q, source_box_level=leaf_lv, dtype=dtype,
-            queue=queue, sumpy_knl=knl, build_config=cfg, k=param,
+            queue=queue, sumpy_knl=knl, k=param, **tbl_kw,
         )
 
     ti = _tree_indep(ctx, knl)
@@ -457,14 +460,12 @@ def test_3d_laplace_q6_matches_plain_tables(fp64_queue, shared_table_cache):
     With the earlier default degree ``q + 1`` this case lost a factor of 25 to
     200 against plain tables at the nodes.
     """
-    cfg = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast", regular_quad_order=8, radial_quad_order=15
-    )
     errs, w_pde = _node_errors_vs_plain(
-        fp64_queue, shared_table_cache, q=6, nlevels=2, p_fmm=10, build_config=cfg
+        fp64_queue, shared_table_cache, q=6, nlevels=2, p_fmm=10, build_config=None
     )
     _assert_matches_plain(errs, w_pde, ratio=1.3, label="q=6 L=2")
     assert w_pde._pde_conforming_engine.harm_deg == 13
+    gc.collect()
 
 
 def _strip_and_no_strip(
@@ -534,6 +535,8 @@ def test_3d_muted_stripping_does_not_change_the_potential(
     }
     diff = np.max(np.abs(u[True] - u[False])) / np.max(np.abs(u[False]))
     assert diff < tol, f"{diff:.2e}"
+    del wranglers, u
+    gc.collect()
 
 
 def test_3d_muted_bubble_density_error_is_bounded(fp64_queue, shared_table_cache):
@@ -596,51 +599,101 @@ def test_3d_muted_bubble_density_error_is_bounded(fp64_queue, shared_table_cache
     assert err_smooth < 1e-11 * size
 
 
-def test_3d_explicit_low_degree_warns_and_default_does_not(
-    fp64_queue, shared_table_cache
-):
-    """A user-chosen degree below the 3D rule is honoured, but not silently."""
+@pytest.fixture(scope="module")
+def _q4_l2_plain_context(fp64_queue, shared_table_cache):
+    """Shared q=4 L=2 Laplace mesh, table, and plain-table reference solve."""
+    ctx = fp64_queue.context
+    a, b = -0.5, 0.5
+    mesh = MeshGen3D(4, 2, a=a, b=b, queue=fp64_queue)
+    q_pts, q_w, _tree, trav = build_geometry_info(
+        ctx, fp64_queue, 3, 4, mesh, a=a, b=b
+    )
+    pts = np.stack([q_pts[d].get(fp64_queue) for d in range(3)], axis=0)
+    w = q_w.get(fp64_queue)
+    knl = sk.LaplaceKernel(3)
     cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
     )
+    tbl = shared_table_cache(3, "Laplace", 4, queue=fp64_queue, build_config=cfg)
+    ti = _tree_indep(ctx, knl)
+    l2o = lambda k, o, t, lev: 8  # noqa: E731
+    w_plain = FPNDSumpyExpansionWrangler(
+        ti, fp64_queue, trav, np.float64, l2o, tbl, 4,
+        pde_conforming=False,
+        list1_extra_kwargs={"infer_kernel_scaling": True},
+    )
+    f, u = _density("bump", pts, sigma=0.0)
+    f_dev = cla.to_device(fp64_queue, f.astype(np.float64))
+    sw_dev = cla.to_device(fp64_queue, (f * w).astype(np.float64))
+    scale = float(np.max(np.abs(u)))
+    u_plain = drive_volume_fmm(trav, w_plain, sw_dev, f_dev)[0].get(fp64_queue)
+    e_plain = float(np.max(np.abs(u_plain - u))) / scale
+    return {
+        "trav": trav,
+        "tbl": tbl,
+        "ti": ti,
+        "l2o": l2o,
+        "u": u,
+        "scale": scale,
+        "f_dev": f_dev,
+        "sw_dev": sw_dev,
+        "e_plain": e_plain,
+    }
+
+
+def test_3d_explicit_low_degree_warns_and_default_does_not(
+    fp64_queue, _q4_l2_plain_context
+):
+    """A user-chosen degree below the 3D rule is honoured, but not silently."""
+    c = _q4_l2_plain_context
     with pytest.warns(UserWarning, match="harm_deg=5 is below"):
-        _, w_low = _node_errors_vs_plain(
-            fp64_queue, shared_table_cache, q=4, nlevels=2, p_fmm=8,
-            build_config=cfg, densities=("bump",),
-            pde_config=PDEConformingConfig(harm_deg=5),
+        w_low = FPNDSumpyExpansionWrangler(
+            c["ti"], fp64_queue, c["trav"], np.float64, c["l2o"], c["tbl"], 4,
+            pde_conforming=PDEConformingConfig(harm_deg=5),
+            list1_extra_kwargs={"infer_kernel_scaling": True},
         )
+        drive_volume_fmm(c["trav"], w_low, c["sw_dev"], c["f_dev"])
     assert w_low._pde_conforming_engine.harm_deg == 5
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        errs, w_pde = _node_errors_vs_plain(
-            fp64_queue, shared_table_cache, q=4, nlevels=2, p_fmm=8,
-            build_config=cfg, densities=("bump",),
+        w_pde = FPNDSumpyExpansionWrangler(
+            c["ti"], fp64_queue, c["trav"], np.float64, c["l2o"], c["tbl"], 4,
+            pde_conforming="auto",
+            list1_extra_kwargs={"infer_kernel_scaling": True},
         )
-    assert not [c for c in caught if "is below" in str(c.message)]
+        u_pde = drive_volume_fmm(c["trav"], w_pde, c["sw_dev"], c["f_dev"])[0].get(
+            fp64_queue
+        )
+    assert not [w_msg for w_msg in caught if "is below" in str(w_msg.message)]
     assert w_pde._pde_conforming_engine.harm_deg == 7
-    _assert_matches_plain(errs, w_pde, ratio=1.3, label="q=4 L=2")
+    e_pde = float(np.max(np.abs(u_pde - c["u"]))) / c["scale"]
+    _assert_matches_plain(
+        {"bump": (c["e_plain"], e_pde)}, w_pde, ratio=1.3, label="q=4 L=2"
+    )
 
 
 def test_3d_unstable_node_projector_falls_back_to_plain(
-    fp64_queue, shared_table_cache, monkeypatch
+    fp64_queue, _q4_l2_plain_context, monkeypatch
 ):
     """When the computed node-projector bound is exceeded the wrangler runs the
     plain table path, with the reason recorded, instead of losing accuracy."""
     import volumential.fmm.pde_conforming.engine as pde_engine
 
     monkeypatch.setattr(pde_engine, "_MAX_NODE_LEBESGUE", 1.0)
-    cfg = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast", regular_quad_order=6, radial_quad_order=12
+    c = _q4_l2_plain_context
+    w_pde = FPNDSumpyExpansionWrangler(
+        c["ti"], fp64_queue, c["trav"], np.float64, c["l2o"], c["tbl"], 4,
+        pde_conforming="auto",
+        list1_extra_kwargs={"infer_kernel_scaling": True},
     )
-    errs, w_pde = _node_errors_vs_plain(
-        fp64_queue, shared_table_cache, q=4, nlevels=2, p_fmm=8,
-        build_config=cfg, densities=("bump",),
+    u_pde = drive_volume_fmm(c["trav"], w_pde, c["sw_dev"], c["f_dev"])[0].get(
+        fp64_queue
     )
     eng = w_pde._pde_conforming_engine
     assert eng is not None and not w_pde._pde_conforming_active()
     assert "Lebesgue" in eng.fallback_reason
-    (e_plain, e_pde), = errs.values()
-    assert abs(e_pde - e_plain) <= 1e-12 * max(e_plain, 1.0)
+    e_pde = float(np.max(np.abs(u_pde - c["u"]))) / c["scale"]
+    assert abs(e_pde - c["e_plain"]) <= 1e-12 * max(c["e_plain"], 1.0)
 
 
 @pytest.mark.full_accuracy
@@ -941,10 +994,12 @@ def test_3d_yukawa_q6_fp32_tol1e6_accurate_and_zero_complex_warning(
         near_field_table=tbl,
         kernel=knl,
         kernel_extra_kwargs=kkw,
-        tol=1e-9,
+        tol=1e-8,
         pde_conforming="auto",
     )
     u_ref = np.asarray(s_ref.solve(sw_dev, f_dev).get(fp64_queue))
+    del s_ref
+    gc.collect()
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

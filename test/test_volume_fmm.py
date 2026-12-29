@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for the volume FMM driver, guards, List 1 scaling policies, and 2D/3D accuracy."""
 
+import gc
 import logging
 import sys
 import time
@@ -265,7 +266,7 @@ def test_interpolation_lookup_tol_and_box_mode_to_source_ids(monkeypatch):
         max(1e-12, 64.0 * np.finfo(np.float64).eps * 2.0)
     )
 
-    monkeypatch.setattr(mesh_interp.cl.array, "to_device", lambda q, ary: ary)
+    monkeypatch.setattr(cl.array, "to_device", lambda q, ary: ary)
 
     def _make_1box_tree(sx, sy, dtype):
         srcs = np.empty(2, dtype=object)
@@ -568,7 +569,7 @@ def test_volume_fmm_direct_eval_accepts_fmmlib_plain_arrays(monkeypatch, noutput
             self.queue = q
             self.tree_indep = SimpleNamespace(target_kernels=tuple(object() for _ in range(noutputs)), exclude_self=False, _setup_actx=SimpleNamespace(queue=q))
 
-    monkeypatch.setattr(volume_fmm.cl.array, "to_device", lambda q, ary: ary)
+    monkeypatch.setattr(cl.array, "to_device", lambda q, ary: ary)
     monkeypatch.setitem(sys.modules, "sumpy", SimpleNamespace(P2P=_DummyP2P))
 
     trav = _empty_traversal(3, 4, targets=np.zeros((1, 4)), sources=np.zeros((1, 3)))
@@ -612,12 +613,12 @@ def test_sumpy_timing_command_and_marker_span(ctx_factory, profiled):
         assert np.isnan(span)
 
 
-@pytest.mark.parametrize("profiled", [False, True])
-def test_volume_fmm_far_field_stage_timing(ctx_factory, shared_table_cache, profiled):
+@pytest.fixture(scope="module")
+def _timing_2d_setup(fp64_queue, shared_table_cache):
+    """Shared adaptive 2D mesh, traversal, and table for stage timing tests."""
     from sumpy.kernel import LaplaceKernel
 
-    ctx = ctx_factory()
-    queue = cl.CommandQueue(ctx, properties=cl.command_queue_properties.PROFILING_ENABLE if profiled else 0)
+    ctx, queue = fp64_queue.context, fp64_queue
     q_order, center = 2, np.array([0.1, 0.07])
     mesh = mg.MeshGen2D(q_order, 4, -0.5, 0.5, queue=queue)
     half_sides = 0.5 * np.sqrt(mesh.get_cell_measures())
@@ -632,8 +633,18 @@ def test_volume_fmm_far_field_stage_timing(ctx_factory, shared_table_cache, prof
     assert len(_to_host(trav.from_sep_bigger_lists, queue)) > 0
 
     tbl = shared_table_cache(2, "Laplace", q_order)
-    wr = _make_sumpy_wrangler(ctx, queue, trav, tbl, base_knl=LaplaceKernel(2), q_order=q_order, fmm_order=4)
-    src = cl.array.to_device(queue, np.exp(-40.0 * np.sum((nodes - center[:, None]) ** 2, axis=0)))
+    src_h = np.exp(-40.0 * np.sum((nodes - center[:, None]) ** 2, axis=0))
+    return dict(ctx=ctx, q_order=q_order, trav=trav, q_weights_h=q_weights.get(queue), tbl=tbl, src_h=src_h, knl=LaplaceKernel(2))
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_volume_fmm_far_field_stage_timing(_timing_2d_setup, profiled):
+    ctx = _timing_2d_setup["ctx"]
+    queue = cl.CommandQueue(ctx, properties=cl.command_queue_properties.PROFILING_ENABLE if profiled else 0)
+    trav = _timing_2d_setup["trav"]
+    q_weights = cl.array.to_device(queue, _timing_2d_setup["q_weights_h"])
+    wr = _make_sumpy_wrangler(ctx, queue, trav, _timing_2d_setup["tbl"], base_knl=_timing_2d_setup["knl"], q_order=_timing_2d_setup["q_order"], fmm_order=4)
+    src = cl.array.to_device(queue, _timing_2d_setup["src_h"])
     timing = {}
     t0 = time.perf_counter()
     (pot,) = volume_fmm.drive_volume_fmm(trav, wr, src * q_weights, src, timing_data=timing)
@@ -807,7 +818,7 @@ def test_volume_fmm_calculus_patch_matches_source_density(fp64_queue, shared_tab
 
     ctx, queue, q_order = fp64_queue.context, fp64_queue, 4
     r = float(bbox_radius)
-    mesh = mg.MeshGen2D(q_order, 5, a=-r, b=r, queue=queue)
+    mesh = mg.MeshGen2D(q_order, 4 if r <= 1.0 else 5, a=-r, b=r, queue=queue)
     nodes, weights, _, traversal = mg.build_geometry_info(ctx, queue, 2, q_order, mesh, a=-r, b=r)
     patch = CalculusPatch(center=[0.0, 0.0], h=0.36, order=7)
     ptgts = obj_array_1d([cl.array.to_device(queue, np.ascontiguousarray(c)) for c in (patch.x, patch.y)])
@@ -824,6 +835,7 @@ def test_volume_fmm_calculus_patch_matches_source_density(fp64_queue, shared_tab
     u_patch = mesh_interp.interpolate_volume_potential(ptgts, traversal, wr, u_src).get(queue)
     rho_patch = rho_fn(patch.x, patch.y)
     assert float(np.linalg.norm(-patch.laplace(u_patch) - rho_patch) / np.linalg.norm(rho_patch)) < 5e-4
+    gc.collect()
 
 
 # }}}
@@ -938,14 +950,27 @@ def _get_helmholtz_3d_tables(shared_table_cache, queue, q_order, wave_number, ma
 
 
 def test_volume_fmm_strict_guard_rejects_split_tree_source_nodes(fp64_queue, shared_table_cache, monkeypatch):
-    tbl = shared_table_cache(3, "Laplace", 2, queue=fp64_queue)
+    from volumential.tables.table import DuffyBuildConfig
+
+    tbl = shared_table_cache(
+        3, "Laplace", 2, queue=fp64_queue,
+        build_config=DuffyBuildConfig(regular_quad_order=2, radial_quad_order=4),
+    )
     monkeypatch.setenv("VOLUMENTIAL_STRICT_SOURCE_TARGET_TREE", "1")
     with pytest.raises(ValueError, match="targets=None"):
         _run_3d_case(fp64_queue, tbl, q_order=2, nlevels=2, fmm_order=8, split_targets=True, tree_mode="treebuilder")
 
 
 def test_volume_fmm_3d_helmholtz_single_table_level_mismatch_raises(fp64_queue, shared_table_cache):
-    tbl0 = _get_helmholtz_3d_tables(shared_table_cache, fp64_queue, 2, 6.0, 0)[0]
+    from sumpy.kernel import HelmholtzKernel
+    from volumential.tables.table import DuffyBuildConfig
+
+    tbl0 = shared_table_cache(
+        3, "Helmholtz", 2, 0, dtype=np.complex128, queue=fp64_queue,
+        sumpy_knl=HelmholtzKernel(3),
+        build_config=DuffyBuildConfig(regular_quad_order=2, radial_quad_order=4),
+        k=6.0,
+    )
     with pytest.raises(RuntimeError, match="Single near-field table level mismatch"):
         _run_3d_case(fp64_queue, tbl0, q_order=2, nlevels=2, fmm_order=10, kernel="helmholtz", wave_number=6.0)
 

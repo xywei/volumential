@@ -17,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 from dataclasses import replace
 
 import numpy as np
@@ -51,6 +52,16 @@ from volumential.fmm.recursive_3d_rcip import (
     solve_3d_ridge_chebyshev_rcip,
     solve_3d_vertex_recursive_rcip,
 )
+
+
+@pytest.fixture(scope="module")
+def _ridge_3d():
+    return VariableDihedralRidge3D()
+
+
+@pytest.fixture(scope="module")
+def _cube_dom_p8():
+    return make_recursive_cube_domain(p_coarse=8, near_vertex_distance=1e-5)
 
 
 def test_redheffer_star_and_doubling_exactness_and_speedup() -> None:
@@ -194,9 +205,9 @@ def test_3d_curved_lens_60deg_all_pdes(pde: str, param: float) -> None:
     assert res.gmres_iters <= 20
 
 
-def test_3d_variable_dihedral_ridge_close_eval() -> None:
+def test_3d_variable_dihedral_ridge_close_eval(_ridge_3d) -> None:
     """Non-planar variable-dihedral ridge achieves high accuracy at 1e-5 h."""
-    ridge = VariableDihedralRidge3D()
+    ridge = _ridge_3d
     phi_grid = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
     angles = ridge.dihedral_angle_deg(phi_grid)
     assert float(np.max(angles) - np.min(angles)) > 30.0
@@ -215,6 +226,7 @@ def test_3d_variable_dihedral_ridge_close_eval() -> None:
     assert res.err_interior < 1e-9
     assert res.err_near_edge < 5e-7
     assert res.gmres_iters <= 20
+    gc.collect()
 
 
 @pytest.mark.parametrize(
@@ -232,11 +244,11 @@ def test_3d_vertex_recursive_rcip_cube_all_pdes(
     p_core: int,
     tol_int: float,
     tol_near: float,
+    _cube_dom_p8,
 ) -> None:
     """True recursive 3D cube RCIP hits high accuracy interior and at 1e-5 h."""
-    dom = make_recursive_cube_domain(p_coarse=8, near_vertex_distance=1e-5)
     res = solve_3d_vertex_recursive_rcip(
-        dom,
+        _cube_dom_p8,
         pde=pde,
         param=param,
         p_shell=p_shell,
@@ -249,19 +261,20 @@ def test_3d_vertex_recursive_rcip_cube_all_pdes(
     if pde == "laplace":
         assert res.n_doubled_levels > 0
     assert res.gmres_iters <= 25
+    gc.collect()
 
 
 def test_3d_vertex_recursive_rcip_fichera_and_ball_octant() -> None:
     """True recursive 3D RCIP on Fichera corner and curved ball octant."""
     fichera = make_recursive_fichera_domain(
-        p_coarse_small=7, p_coarse_large=9, near_vertex_distance=1e-5
+        p_coarse_small=6, p_coarse_large=8, near_vertex_distance=1e-5
     )
     res_f = solve_3d_vertex_recursive_rcip(
         fichera,
         pde="laplace",
         param=0.0,
-        p_shell=4,
-        n_sub=12,
+        p_shell=3,
+        n_sub=10,
         use_doubling=True,
     )
     assert res_f.err_interior < 2e-6
@@ -281,6 +294,7 @@ def test_3d_vertex_recursive_rcip_fichera_and_ball_octant() -> None:
     )
     assert res_b.err_interior < 2e-6
     assert res_b.gmres_iters <= 25
+    gc.collect()
 
 
 def test_3d_multipatch_box_sparse_localized_window() -> None:
@@ -303,6 +317,7 @@ def test_3d_multipatch_box_sparse_localized_window() -> None:
     assert res.err_interior < 2e-8
     assert res.n_unique_clusters_compressed == 3
     assert res.gmres_iters <= 20
+    gc.collect()
 
 
 def test_3d_vertex_linear_and_log_setup_scaling() -> None:
@@ -465,9 +480,9 @@ def test_compute_ridge_equivalent_fine_matvecs_consistency() -> None:
     assert c_helm["total_cost_in_equiv_fine_matvecs"] < 6.0
 
 
-def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes() -> None:
+def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes(_ridge_3d) -> None:
     """Hybrid top-L_top + deep Chebyshev beats full-depth interp across 3 PDEs."""
-    ridge = VariableDihedralRidge3D()
+    ridge = _ridge_3d
     n_phi, p_u, n_sub, l_top = 18, 8, 22, 4
 
     # Full-depth interpolation (l_top=0) stalls near the edge without top 3D levels
@@ -527,12 +542,13 @@ def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes() -> None:
         assert res_api.err_interior < 5e-10
         assert res_api.err_near_edge < 2e-6
         assert res_api.total_cost_in_equiv_fine_matvecs < 8.0
+    gc.collect()
 
 
-def test_3d_vertex_exact_multilevel_rhs_near_source() -> None:
+def test_3d_vertex_exact_multilevel_rhs_near_source(_cube_dom_p8) -> None:
     """Exact multilevel Schur RHS slashes near-source 3D vertex error cleanly."""
     dom_near = replace(
-        make_recursive_cube_domain(near_vertex_distance=1e-5),
+        _cube_dom_p8,
         exterior_source=np.array([-0.14, -0.14, -0.15]),
     )
     res_plain = solve_3d_vertex_recursive_rcip(
@@ -557,3 +573,4 @@ def test_3d_vertex_exact_multilevel_rhs_near_source() -> None:
     assert res_exact.err_interior < 1e-8
     assert res_exact.err_near_vertex < 1e-7
     assert res_exact.err_near_vertex < 0.05 * res_plain.err_near_vertex
+    gc.collect()

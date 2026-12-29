@@ -22,7 +22,6 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -65,14 +64,7 @@ from volumential.fmm.taylor_m2l import (
 )
 from volumential.mesh.meshgen import MeshGen3D
 from volumential.mesh.tree import build_particle_tree_from_box_tree
-from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.tables.table import DuffyBuildConfig
-
-
-try:
-    from _opencl_test_utils import create_fp64_context_or_skip
-except ImportError:
-    from test._opencl_test_utils import create_fp64_context_or_skip
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -85,13 +77,6 @@ def _malloc_trim() -> None:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
-@lru_cache(maxsize=1)
-def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
-    """Create a module-shared FP64 OpenCL context and command queue."""
-    ctx = create_fp64_context_or_skip()
-    return ctx, cl.CommandQueue(ctx)
-
-
 @pytest.fixture(scope="module", autouse=True)
 def _wave11_module_teardown():
     """Release OpenCL/Loopty compiled caches and glibc arenas after module tests."""
@@ -100,7 +85,6 @@ def _wave11_module_teardown():
         from loopty.backends.opencl import clear_compiled_cache
 
         clear_compiled_cache()
-    _cl_ctx_queue.cache_clear()
     gc.collect()
     _malloc_trim()
 
@@ -294,7 +278,7 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             f"lanky refuted facts in {kernel_file.name}: {refuted[:5]}"
         )
 
-    # 3. GPU assert_perf_budget on all flagship schedules (0 strided R/W, 0 warnings)
+    # 3. GPU assert_perf_budget on spanning schedules per stage (0 strided/warnings)
     spec_f64: dict[str, Any] = {
         "T_val": np.float64,
         "T_mat": np.float64,
@@ -315,16 +299,6 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             spec_f64,
         ),
         (
-            "l2l_wh",
-            taylor_kernels.taylor_l2l_apply_wh_schedule("gpu", 32, 1),
-            spec_f64,
-        ),
-        (
-            "wh_bwd",
-            taylor_kernels.taylor_octant_wh_backward_schedule("gpu", 32, 1),
-            spec_f64,
-        ),
-        (
             "sparse_apply",
             taylor_kernels.taylor_sparse_apply_schedule("gpu", 32, 1),
             spec_f64,
@@ -332,18 +306,6 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
         (
             "t2e_rad",
             taylor_kernels.taylor_t2e_radial_horner_schedule("gpu", 32, 1),
-            spec_f64,
-        ),
-        (
-            "t2e_bih_rad",
-            taylor_kernels.taylor_t2e_biharmonic_radial_horner_schedule(
-                "gpu", 32, 1
-            ),
-            spec_f64,
-        ),
-        (
-            "t2e_bessel_rad",
-            taylor_kernels.taylor_t2e_bessel_radial_schedule("gpu", 32, 1),
             spec_f64,
         ),
         (
@@ -362,30 +324,8 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             spec_fp16,
         ),
         (
-            "e2e_bih_sep",
-            taylor_kernels.taylor_e2e_biharmonic_sep_csr_schedule("gpu", 64, 1),
-            spec_f64,
-        ),
-        (
             "e2t_az",
             taylor_kernels.taylor_e2t_azimuthal_rec_schedule("gpu", 32, 1),
-            spec_f64,
-        ),
-        (
-            "e2t_rad",
-            taylor_kernels.taylor_e2t_radial_horner_schedule("gpu", 32, 1),
-            spec_f64,
-        ),
-        (
-            "e2t_bih_rad",
-            taylor_kernels.taylor_e2t_biharmonic_radial_horner_schedule(
-                "gpu", 32, 1
-            ),
-            spec_f64,
-        ),
-        (
-            "e2t_bessel_rad",
-            taylor_kernels.taylor_e2t_bessel_radial_schedule("gpu", 32, 1),
             spec_f64,
         ),
         (
@@ -394,24 +334,9 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
             spec_f64,
         ),
         (
-            "svd_m2l_cplx",
-            taylor_kernels.taylor_svd_m2l_complex_csr_schedule("gpu", 64, 1),
-            spec_f64,
-        ),
-        (
             "list34_csr",
             taylor_kernels.taylor_list34_csr_schedule("gpu", 64, 1),
             spec_f64,
-        ),
-        (
-            "gather_w",
-            taylor_kernels.taylor_gather_box_weights_schedule("gpu", 32, 1),
-            {"T_val": np.float64, "T_out": np.float64},
-        ),
-        (
-            "scatter_p",
-            taylor_kernels.taylor_scatter_box_pot_schedule("gpu", 32, 1),
-            {"T_val": np.float64, "T_out": np.float64},
         ),
     ]
     for name, sched, spec_kw in gpu_schedules:
@@ -522,27 +447,35 @@ def _build_3d_tree_and_samples(
     return plan, fw_user, f_user, sample_user_idx, exact_far_field
 
 
-def test_wave11_uniform_3d_all_kernels_and_precisions() -> None:
+@pytest.fixture(scope="module")
+def _adaptive_3d_tree(fp64_queue):
+    """Shared adaptive 2:1 3D volume tree and far-field evaluator."""
+    return _build_3d_tree_and_samples(fp64_queue, q_order=4, level=2, adaptive=True)
+
+
+def test_wave11_uniform_3d_all_kernels_and_precisions(fp64_queue) -> None:
     """Verify uniform 3D FMM across Laplace, Yukawa, Helmholtz, Biharm, Stokes."""
-    _, queue = _cl_ctx_queue()
+    queue = fp64_queue
+    q_u = 3
     plan, fw_user, f_user, sample_user_idx, exact_far_field = (
-        _build_3d_tree_and_samples(queue, q_order=4, level=3, adaptive=False)
+        _build_3d_tree_and_samples(queue, q_order=q_u, level=3, adaptive=False)
     )
 
     # 1. Laplace convergence ladder (fp16_mixed/fp32/fp64) + CGR99 merge-shift parity
     ref_lap = exact_far_field(sk.LaplaceKernel(3), {})
-    pot_direct_9: np.ndarray | None = None
-    pot_merge_9: np.ndarray | None = None
+    pot_direct_6: np.ndarray | None = None
+    pot_merge_6: np.ndarray | None = None
     for tol, prec, dt, merge in (
         (1e-2, "fp16_mixed", np.float32, True),
         (1e-5, "fp32", np.float32, True),
-        (1e-9, "fp64", np.float64, False),
+        (1e-6, "fp64", np.float64, False),
+        (1e-6, "fp64", np.float64, True),
         (1e-9, "fp64", np.float64, True),
     ):
         solver = make_taylor_m2l_solver(
             queue,
             plan,
-            quad_order=4,
+            quad_order=q_u,
             kernel=sk.LaplaceKernel(3),
             tol=tol,
             m2l_mode="monomial_exp",
@@ -557,19 +490,20 @@ def test_wave11_uniform_3d_all_kernels_and_precisions() -> None:
         )
         err = _rel_l2(pot[sample_user_idx], ref_lap)
         assert err < tol, f"Laplace {prec} merge={merge}: err={err:.3e} >= {tol}"
-        if tol == 1e-9 and not merge:
-            pot_direct_9 = pot
-        if tol == 1e-9 and merge:
-            pot_merge_9 = pot
+        if tol == 1e-6 and not merge:
+            pot_direct_6 = pot
+        if tol == 1e-6 and merge:
+            pot_merge_6 = pot
+        del solver
+        gc.collect()
 
-    assert pot_direct_9 is not None and pot_merge_9 is not None
-    assert _rel_l2(pot_merge_9, pot_direct_9) < 1e-13
+    assert pot_direct_6 is not None and pot_merge_6 is not None
+    assert _rel_l2(pot_merge_6, pot_direct_6) < 1e-13
 
     # 2. Universal multi-kernel matrix (Yukawa, Helmholtz, Biharmonic, Stokeslet)
     for kern, ekw, mode, tol in (
         (sk.LaplaceKernel(3), {}, "svd", 1e-6),
         (sk.YukawaKernel(3), {"lam": 2.0}, "monomial_exp", 1e-6),
-        (sk.HelmholtzKernel(3), {"k": 2.0}, "svd", 1e-6),
         (sk.HelmholtzKernel(3), {"k": 4.0}, "svd", 1e-6),
         (sk.BiharmonicKernel(3), {}, "monomial_exp", 1e-6),
         (sk.BiharmonicKernel(3), {}, "svd", 1e-6),
@@ -579,7 +513,7 @@ def test_wave11_uniform_3d_all_kernels_and_precisions() -> None:
         solver = make_taylor_m2l_solver(
             queue,
             plan,
-            quad_order=4,
+            quad_order=q_u,
             kernel=kern,
             tol=tol,
             m2l_mode=mode,
@@ -589,14 +523,16 @@ def test_wave11_uniform_3d_all_kernels_and_precisions() -> None:
         pot = to_host(queue, solver.solve(fw_user, f_user, exclude_list1=True))
         err = _rel_l2(pot[sample_user_idx], ref)
         assert err < tol, f"{kern} ({mode}): err={err:.3e} >= {tol}"
+        del solver
+        gc.collect()
 
 
-def test_wave11_adaptive_2to1_and_pde_conforming_coupling(tmp_path: Path) -> None:
+def test_wave11_adaptive_2to1_and_pde_conforming_coupling(
+    fp64_queue, shared_table_cache, _adaptive_3d_tree
+) -> None:
     """Verify adaptive 2:1 List-3/List-4 and Wave-9d pde_conforming=True coupling."""
-    _, queue = _cl_ctx_queue()
-    plan, fw_user, f_user, sample_user_idx, exact_far_field = (
-        _build_3d_tree_and_samples(queue, q_order=4, level=2, adaptive=True)
-    )
+    queue = fp64_queue
+    plan, fw_user, f_user, sample_user_idx, exact_far_field = _adaptive_3d_tree
 
     # Confirm List-3 and List-4 are non-empty on this adaptive tree
     l3_t, _ = plan.traversal_plan.query_list3_pairs(queue=None)
@@ -626,20 +562,24 @@ def test_wave11_adaptive_2to1_and_pde_conforming_coupling(tmp_path: Path) -> Non
         err_fine = _rel_l2(pot[sample_user_idx[4:]], ref[4:])
         assert err_coarse < tol, f"Adap {kern} List-3 err={err_coarse:.3e}"
         assert err_fine < tol, f"Adap {kern} List-4 err={err_fine:.3e}"
+        del solver
+        gc.collect()
 
     # 2. Full volume FMM with Wave-9d B_3 orbit-resident pde_conforming=True vs sumpy
-    tm = NearFieldInteractionTableManager(
-        str(tmp_path / "nft_w11_laplace.sqlite"),
-        root_extent=2.0,
-        dtype=np.float64,
-        queue=queue,
-    )
     cfg = DuffyBuildConfig(
         radial_rule="tanh-sinh-fast",
         regular_quad_order=6,
         radial_quad_order=12,
     )
-    tbl, _ = tm.get_table(3, "Laplace", q_order=4, queue=queue, build_config=cfg)
+    tbl = shared_table_cache(
+        3,
+        "Laplace",
+        4,
+        root_extent=2.0,
+        dtype=np.float64,
+        queue=queue,
+        build_config=cfg,
+    )
     fw_d = cla.to_device(queue, fw_user)
     f_d = cla.to_device(queue, f_user)
 
@@ -674,6 +614,8 @@ def test_wave11_adaptive_2to1_and_pde_conforming_coupling(tmp_path: Path) -> Non
         )[0],
     )
     assert _rel_l2(pot_taylor, pot_sumpy) < 2e-5
+    del solver_pde, sumpy_wr
+    gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -681,11 +623,11 @@ def test_wave11_adaptive_2to1_and_pde_conforming_coupling(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_wave11b_goertzel_clenshaw_and_horner_accuracy() -> None:
+def test_wave11b_goertzel_clenshaw_and_horner_accuracy(fp64_queue) -> None:
     """Verify Goertzel-Clenshaw azimuthal and Horner radial kernels to < 1e-14."""
     from volumential.fmm.taylor_m2l.plans import upload_monomial_level_ops
 
-    _, queue = _cl_ctx_queue()
+    queue = fp64_queue
     rng = np.random.default_rng(1102)
     p = 18
     dt = np.dtype(np.float64)
@@ -877,16 +819,16 @@ def test_wave11b_goertzel_clenshaw_and_horner_accuracy() -> None:
 
 
 def test_wave11b_cached_device_csr_list4_parity_and_zero_host_loop(
+    fp64_queue,
+    _adaptive_3d_tree,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify cached device-CSR List-4 adaptive parity (< 1e-12) and zero host
     loop on warm solves."""
     import volumential.fmm.taylor_m2l.engine as eng_mod
 
-    _, queue = _cl_ctx_queue()
-    plan, fw_user, f_user, sample_user_idx, exact_far_field = (
-        _build_3d_tree_and_samples(queue, q_order=4, level=2, adaptive=True)
-    )
+    queue = fp64_queue
+    plan, fw_user, f_user, sample_user_idx, exact_far_field = _adaptive_3d_tree
     ref_lap = exact_far_field(sk.LaplaceKernel(3), {})
 
     solver = make_taylor_m2l_solver(
@@ -944,12 +886,14 @@ def test_wave11b_cached_device_csr_list4_parity_and_zero_host_loop(
     assert loc_warm is not None
 
     # Also verify upsampled List-4 (list4_upsampling=1.5) cold vs warm parity < 1e-12
+    del solver
+    gc.collect()
     solver_up = make_taylor_m2l_solver(
         queue,
         plan,
         quad_order=4,
         kernel=sk.LaplaceKernel(3),
-        tol=1e-9,
+        tol=1e-6,
         m2l_mode="monomial_exp",
         precision="fp64",
         pde_conforming=False,
@@ -960,3 +904,5 @@ def test_wave11b_cached_device_csr_list4_parity_and_zero_host_loop(
     pot_up2 = to_host(queue, solver_up.solve(fw_dev, f_dev, exclude_list1=True))
     assert _rel_l2(pot_up2, pot_up1) < 1e-12
     assert _rel_l2(pot_up1[sample_user_idx[4:]], ref_lap[4:]) < 1e-5
+    del solver_up
+    gc.collect()

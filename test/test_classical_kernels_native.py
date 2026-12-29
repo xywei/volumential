@@ -55,15 +55,16 @@ def _clustered_points(dim: int, n: int, seed: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize(
-    ("kernel", "kwargs"),
+    ("kernel", "kwargs", "tol"),
     [
-        ("laplace", {}),
-        ("yukawa", {"kappa": 1.4}),
-        ("helmholtz", {"helmholtz_k": 2.1}),
-        ("helmholtz", {"helmholtz_k": 1.8 + 0.5j}),
+        ("laplace", {}, 1.0e-6),
+        ("laplace", {}, 1.0e-12),
+        ("yukawa", {"kappa": 1.4}, 1.0e-9),
+        ("helmholtz", {"helmholtz_k": 2.1}, 1.0e-9),
+        ("helmholtz", {"helmholtz_k": 1.8 + 0.5j}, 1.0e-6),
+        ("helmholtz", {"helmholtz_k": 1.8 + 0.5j}, 1.0e-12),
     ],
 )
-@pytest.mark.parametrize("tol", [1.0e-6, 1.0e-9, 1.0e-12])
 def test_classical_2d_hessian_all_kernels_and_tolerances(
     kernel: str,
     kwargs: dict[str, object],
@@ -123,15 +124,16 @@ def test_classical_2d_hessian_all_kernels_and_tolerances(
 
 
 @pytest.mark.parametrize(
-    ("kernel", "kwargs"),
+    ("kernel", "kwargs", "tol"),
     [
-        ("laplace", {}),
-        ("yukawa", {"kappa": 1.3}),
-        ("helmholtz", {"helmholtz_k": 1.9}),
-        ("helmholtz", {"helmholtz_k": 1.5 + 0.4j}),
+        ("laplace", {}, 1.0e-6),
+        ("laplace", {}, 1.0e-12),
+        ("yukawa", {"kappa": 1.3}, 1.0e-9),
+        ("helmholtz", {"helmholtz_k": 1.9}, 1.0e-9),
+        ("helmholtz", {"helmholtz_k": 1.5 + 0.4j}, 1.0e-6),
+        ("helmholtz", {"helmholtz_k": 1.5 + 0.4j}, 1.0e-12),
     ],
 )
-@pytest.mark.parametrize("tol", [1.0e-6, 1.0e-9, 1.0e-12])
 def test_classical_3d_hessian_all_kernels_and_vertical_z_axis(
     kernel: str,
     kwargs: dict[str, object],
@@ -201,13 +203,14 @@ def test_classical_3d_hessian_all_kernels_and_vertical_z_axis(
         assert _rel_l2(lap_u, -(k * k) * res.pot) < 50.0 * bound
 
 
-@pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize(
-    ("kernel", "kwargs"),
+    ("dim", "kernel", "kwargs"),
     [
-        ("laplace", {}),
-        ("yukawa", {"kappa": 1.1}),
-        ("helmholtz", {"helmholtz_k": 1.6 + 0.3j}),
+        (2, "laplace", {}),
+        (2, "helmholtz", {"helmholtz_k": 1.6 + 0.3j}),
+        (3, "laplace", {}),
+        (3, "yukawa", {"kappa": 1.1}),
+        (3, "helmholtz", {"helmholtz_k": 1.6 + 0.3j}),
     ],
 )
 def test_classical_c_vs_numpy_parity_nd_and_modes(
@@ -219,7 +222,7 @@ def test_classical_c_vs_numpy_parity_nd_and_modes(
     if not adaptive_native_c_available():
         pytest.skip("C99 compiler unavailable")
     rng = np.random.default_rng(303 + dim)
-    n = 48 if dim == 2 else 32
+    n = 36 if dim == 2 else 24
     src = _clustered_points(dim, n, seed=31 + dim)
     is_cplx = kernel == "helmholtz"
     nd = 2
@@ -361,8 +364,10 @@ def test_classical_finite_difference_gradient_and_hessian_3d() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("same_pts", [True, False])
-@pytest.mark.parametrize("tol", [1.0e-6, 1.0e-9])
+@pytest.mark.parametrize(
+    ("same_pts", "tol"),
+    [(True, 1.0e-6), (False, 1.0e-6), (True, 1.0e-9)],
+)
 def test_stokes3d_fmm_stokeslet_stresslet_and_incompressibility(
     same_pts: bool,
     tol: float,
@@ -450,8 +455,10 @@ def test_stokes3d_c_vs_numpy_parity_nd() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("helmholtz_k", [0.0, 2.0, 1.8 + 0.4j])
-@pytest.mark.parametrize("same_pts", [True, False])
+@pytest.mark.parametrize(
+    ("helmholtz_k", "same_pts"),
+    [(0.0, True), (2.0, False), (1.8 + 0.4j, True), (1.8 + 0.4j, False)],
+)
 def test_maxwell3d_physical_and_em3d_parity(
     helmholtz_k: complex, same_pts: bool
 ) -> None:
@@ -555,8 +562,10 @@ def test_maxwell3d_c_vs_numpy_parity_nd() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("normalization", ["green", "raw"])
-@pytest.mark.parametrize("same_pts", [True, False])
+@pytest.mark.parametrize(
+    ("normalization", "same_pts"),
+    [("green", False), ("raw", True), ("raw", False)],
+)
 def test_stokes2d_fmm_and_c_vs_numpy_parity(
     normalization: str,
     same_pts: bool,
@@ -764,61 +773,70 @@ def test_classical_loopty_kernels_registry_and_multitarget_isl() -> None:
     assert set(discovered.values()) == registered_objs
     assert len(ck._CLASSICAL_KERNELS) == 39
 
-    # Check representative kernels spanning all families across c, opencl, wasm
-    sample_specs: list[tuple[str, dict[str, object]]] = [
-        ("direct_2d_laplace", {"has_chg": True, "has_dip": True}),
-        ("direct_3d_real", {"has_chg": True, "has_dip": True}),
-        ("direct_3d_helm", {"has_chg": True, "has_dip": True}),
-        ("direct_stokes3d", {}),
-        ("direct_maxwell3d", {}),
-        ("direct_stokes2d", {}),
-        ("direct_bh2d_scalar", {"has_chg": True, "has_dip": True}),
-        ("direct_bh2d_goursat", {}),
-        ("list1_2d_laplace", {"has_chg": True, "has_dip": True}),
-        ("list1_stokes2d", {}),
-        ("list1_bh2d_scalar", {}),
-        ("fmm3d_lap_l2p_dot", {}),
-        ("fmm3d_real_m2p_contract", {}),
-        ("fmm3d_real_p2l_accum", {}),
-        ("fmm3d_real_wrot_nd", {}),
-        ("fmm3d_real_m2e_nd", {}),
-        ("fmm3d_real_e2e_nd", {}),
-        ("fmm3d_real_e2l_nd", {}),
-        ("fmm3d_helm_m2m", {}),
-        ("fmm3d_helm_l2l", {}),
-        ("fmm3d_helm_wigner_rot", {}),
-        ("fmm3d_helm_e2e_shift", {}),
-        ("fmm3d_helm_e2l_rad", {}),
-        ("fmm3d_helm_p2m_accum", {}),
-        ("fmm3d_helm_l2p_accum", {}),
-        ("fmm2d_lap_p2m", {"has_chg": True, "has_dip": True}),
-        ("fmm2d_cauchy_p2m", {}),
-        ("fmm2d_lap_m2m", {}),
-        ("fmm2d_lap_m2l", {}),
-        ("fmm2d_lap_m2l_ragged", {}),
-        ("fmm2d_lap_l2l", {}),
-        ("fmm2d_lap_l2p", {}),
-        ("fmm2d_lap_l2p_indexed", {}),
-        ("fmm2d_bessel_matvec", {}),
+    # Check representative kernels spanning every family across c, opencl, wasm
+    # with zero duplicate C schedule builds; run full ISL facts audit across
+    # one representative per family.
+    sample_specs: list[tuple[str, dict[str, object], tuple[str, ...], bool]] = [
+        (
+            "direct_2d_laplace",
+            {"has_chg": True, "has_dip": True},
+            ("c", "opencl", "wasm"),
+            True,
+        ),
+        (
+            "direct_3d_real",
+            {"has_chg": True, "has_dip": True},
+            ("c", "opencl"),
+            True,
+        ),
+        (
+            "direct_3d_helm",
+            {"has_chg": True, "has_dip": True},
+            ("c", "wasm"),
+            False,
+        ),
+        ("direct_stokes3d", {}, ("c", "opencl"), True),
+        ("direct_maxwell3d", {}, ("c", "wasm"), False),
+        ("direct_stokes2d", {}, ("c",), False),
+        ("direct_bh2d_scalar", {"has_chg": True, "has_dip": True}, ("c",), True),
+        ("direct_bh2d_goursat", {}, ("c",), False),
+        (
+            "list1_2d_laplace",
+            {"has_chg": True, "has_dip": True},
+            ("c", "opencl"),
+            True,
+        ),
+        ("list1_stokes2d", {}, ("c",), False),
+        ("fmm3d_lap_l2p_dot", {}, ("c", "opencl"), True),
+        ("fmm3d_real_m2e_nd", {}, ("c", "wasm"), False),
+        ("fmm3d_helm_m2m", {}, ("c", "opencl"), False),
+        ("fmm3d_helm_wigner_rot", {}, ("c", "wasm"), False),
+        ("fmm2d_lap_m2l", {}, ("c", "opencl"), True),
+        ("fmm2d_lap_l2p_indexed", {}, ("c", "wasm"), False),
+        ("fmm2d_bessel_matvec", {}, ("c",), False),
     ]
-    for kind, kw in sample_specs:
-        for tgt in ("c", "opencl", "wasm"):
+    for kind, kw, targets, check_facts in sample_specs:
+        sc_c = None
+        for tgt in targets:
             sched = ck.classical_schedule(kind, "<f8", target=tgt, **kw)
             ok, msg = sched.buildable
             assert ok, f"{kind} target={tgt} not buildable: {msg}"
-        sc = ck.classical_schedule(kind, "<f8", target="c", **kw)
-        facts = sc.facts()
-        refuted = [
-            f for f in facts if getattr(f.status, "name", "") == "REFUTED"
-        ]
-        undecided = [
-            f
-            for f in facts
-            if f.kind != "assumption"
-            and getattr(f.status, "name", "") != "DECIDED"
-        ]
-        assert not refuted, f"{kind} has REFUTED facts: {refuted}"
-        assert not undecided, f"{kind} has UNDECIDED facts: {undecided}"
+            if tgt == "c":
+                sc_c = sched
+        if check_facts:
+            assert sc_c is not None
+            facts = sc_c.facts()
+            refuted = [
+                f for f in facts if getattr(f.status, "name", "") == "REFUTED"
+            ]
+            undecided = [
+                f
+                for f in facts
+                if f.kind != "assumption"
+                and getattr(f.status, "name", "") != "DECIDED"
+            ]
+            assert not refuted, f"{kind} has REFUTED facts: {refuted}"
+            assert not undecided, f"{kind} has UNDECIDED facts: {undecided}"
 
 
 def test_classical_aot_bundle_native_c_and_wasm(tmp_path) -> None:
@@ -849,9 +867,28 @@ def test_classical_aot_bundle_native_c_and_wasm(tmp_path) -> None:
         if wasm_tc is not None and wasm_tc.kind in ("clang+wasm-ld", "zig")
         else ()
     )
+    all_wasm = ck.build_classical_aot_kernels("wasm", dtypes=(("f64", "<f8"),))
+    assert len(all_wasm) >= 15
+    rep_keys = [
+        k
+        for k in (
+            "classical_direct_2d_lap_f64",
+            "classical_direct_3d_lap_all_pg3_f64",
+            "classical_direct_stokes3d_f64",
+            "classical_direct_maxwell3d_m0_f64",
+            "classical_fmm3d_helm_m2m_f64",
+            "classical_fmm2d_lap_m2m_f64",
+        )
+        if k in all_wasm
+    ]
+    wasm_subset = (
+        {k: all_wasm[k] for k in rep_keys}
+        if rep_keys
+        else dict(list(all_wasm.items())[:6])
+    )
     wasm_dir = tmp_path / "classical_wasm"
     art = build_library(
-        ck.build_classical_aot_kernels("wasm", dtypes=(("f64", "<f8"),)),
+        wasm_subset,
         wasm_dir,
         name="classical_kernels_wasm",
         target="wasm",

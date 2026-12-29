@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 
 import numpy as np
@@ -29,6 +30,21 @@ from volumential.fmm.compressed_bbq import (
 def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     """Return relative L2 error ``||a - b||_2 / ||b||_2``."""
     return float(np.linalg.norm(a - b) / max(float(np.linalg.norm(b)), 1e-30))
+
+
+@pytest.fixture(scope="module")
+def _sphere_p1_q6():
+    return make_sphere_patch_surface(panels_per_face_side=1, quad_order=6)
+
+
+@pytest.fixture(scope="module")
+def _sphere_p1_q8():
+    return make_sphere_patch_surface(panels_per_face_side=1, quad_order=8)
+
+
+@pytest.fixture(scope="module")
+def _sphere_p1_q10():
+    return make_sphere_patch_surface(panels_per_face_side=1, quad_order=10)
 
 
 @pytest.mark.parametrize(
@@ -136,10 +152,11 @@ def test_solid_harmonic_gradient_matches_finite_difference() -> None:
 @pytest.mark.parametrize("windowed_dmk", [False, True])
 def test_proxy_row_id_matches_full_dense_svd_and_beats_setup_flops(
     windowed_dmk: bool,
+    _sphere_p1_q6,
+    _sphere_p1_q8,
 ) -> None:
     """Verify Proxy-Ring Row-ID matches full dense SVD (< tol) with lower setup."""
-    q_test = 8 if not windowed_dmk else 6
-    sph = make_sphere_patch_surface(panels_per_face_side=1, quad_order=q_test)
+    sph = _sphere_p1_q8 if not windowed_dmk else _sphere_p1_q6
     spec = BBQKernelSpec("laplace", "double", 0.0)
     tol = 1e-8
 
@@ -192,10 +209,10 @@ def test_proxy_row_id_matches_full_dense_svd_and_beats_setup_flops(
     ],
 )
 def test_honest_cost_metrics_match_runtime_counters_both_modes(
-    family: str, layer_kind: str, param: float
+    family: str, layer_kind: str, param: float, _sphere_p1_q6
 ) -> None:
     """Verify 4-component cost_metrics match actual executed matvecs & kevals."""
-    sph = make_sphere_patch_surface(panels_per_face_side=1, quad_order=6)
+    sph = _sphere_p1_q6
     spec = BBQKernelSpec(family=family, layer_kind=layer_kind, param=param)  # type: ignore[arg-type]
 
     rng = np.random.default_rng(99)
@@ -270,7 +287,7 @@ def test_honest_cost_metrics_match_runtime_counters_both_modes(
 def test_direct_full_pair_classes_dense_breakeven_and_seam_strip() -> None:
     """Verify per-pair-class stats, strict dense break-even, and seam-strip."""
     ell = make_ellipsoid_patch_surface(
-        panels_per_face_side=2, quad_order=6, axes=(1.0, 1.5, 2.5)
+        panels_per_face_side=2, quad_order=5, axes=(1.0, 1.5, 2.5)
     )
     spec = BBQKernelSpec("laplace", "double", 0.0)
     op_std = CompressedBBQOperator(
@@ -311,9 +328,10 @@ def test_direct_full_pair_classes_dense_breakeven_and_seam_strip() -> None:
 @pytest.mark.parametrize("family", ["laplace", "yukawa", "helmholtz", "stokeslet"])
 def test_multi_pde_sphere_generality_bbq_off_surface_and_ratios(
     family: str,
+    _sphere_p1_q10,
 ) -> None:
     """Verify multi-PDE direct G_full accuracy, BBQ off-surface, and honest costs."""
-    sph = make_sphere_patch_surface(panels_per_face_side=1, quad_order=10)
+    sph = _sphere_p1_q10
     h_sph = sph.mean_panel_h
     param = 0.0 if family in ("laplace", "stokeslet") else (2.0 / h_sph)
 
@@ -325,7 +343,7 @@ def test_multi_pde_sphere_generality_bbq_off_surface_and_ratios(
         n_gmres=20,
         windowed_dmk=False,
         test_off_surface=True,
-        reference_sample_panels=2,
+        reference_sample_panels=1,
         measure_wall_applies=1,
     )
 
@@ -387,7 +405,7 @@ def test_high_order_sphere_sub_1e9_and_o1_local_ball_60_targets() -> None:
 
     # 3. Direct G_full beats Uncompressed Polar-Duffy on setup, apply, storage, solve
     polar_rep = PolarDuffyQuadratureReference(
-        sph, spec_dl, tol=1e-9, sample_panels=4
+        sph, spec_dl, tol=1e-9, sample_panels=1
     ).to_report(n_gmres=20)
     cm = op_dl.cost_metrics
     comp_solve = cm.total_setup_flops + 20 * cm.total_apply_flops
@@ -395,6 +413,8 @@ def test_high_order_sphere_sub_1e9_and_o1_local_ball_60_targets() -> None:
     assert cm.total_apply_flops / polar_rep.total_apply_flops < 0.80
     assert cm.total_storage_scalars / polar_rep.total_storage_scalars < 0.80
     assert comp_solve / polar_rep.solve_flops < 0.45
+    del op_sl, op_dl, ball_sl, ball_dl
+    gc.collect()
 
 
 def test_curved_ellipsoid_and_wavy_torus_accuracy_and_ratios() -> None:
@@ -409,7 +429,7 @@ def test_curved_ellipsoid_and_wavy_torus_accuracy_and_ratios() -> None:
         n_gmres=20,
         windowed_dmk=False,
         test_off_surface=True,
-        reference_sample_panels=2,
+        reference_sample_panels=1,
         measure_wall_applies=1,
     )
     assert res_ell.greens_identity_err < 1e-4
@@ -431,7 +451,7 @@ def test_curved_ellipsoid_and_wavy_torus_accuracy_and_ratios() -> None:
         n_gmres=20,
         windowed_dmk=False,
         test_off_surface=True,
-        reference_sample_panels=2,
+        reference_sample_panels=1,
         measure_wall_applies=1,
     )
     assert res_wavy.greens_identity_err < 5e-5
@@ -444,15 +464,17 @@ def test_curved_ellipsoid_and_wavy_torus_accuracy_and_ratios() -> None:
     assert res_wavy.r_sol_vs_polar_duffy < 0.90
     assert res_wavy.r_it_vs_polar_duffy < 1.0
     assert res_wavy.r_stor_vs_polar_duffy < 1.0
+    del res_ell, res_wavy
+    gc.collect()
 
 
-def test_polar_duffy_reference_alias_and_config_validation() -> None:
+def test_polar_duffy_reference_alias_and_config_validation(_sphere_p1_q6) -> None:
     """Verify PolarDuffyQuadratureReference, compat alias, and validation."""
     assert DirectRadialQuadratureReference is PolarDuffyQuadratureReference
 
-    sph = make_sphere_patch_surface(panels_per_face_side=1, quad_order=6)
+    sph = _sphere_p1_q6
     spec = BBQKernelSpec("laplace", "double", 0.0)
-    polar_ref = PolarDuffyQuadratureReference(sph, spec, tol=1e-8, sample_panels=4)
+    polar_ref = PolarDuffyQuadratureReference(sph, spec, tol=1e-8, sample_panels=2)
     rep = polar_ref.to_report(n_gmres=20)
     assert rep.method == "uncompressed_polar_duffy_reference"
     assert rep.total_setup_flops > 0

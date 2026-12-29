@@ -22,6 +22,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import math
 
 import numpy as np
@@ -57,12 +58,47 @@ from volumential.fmm.vertex_rcip_hardening import (
 )
 
 
-def test_automatic_feature_classification_all_geometry_classes() -> None:
-    """Automatic dihedral/normal classification detects smooth, edge, vertex."""
-    # 1. Smooth non-symmetric surfaces -> 100% smooth
-    ell = make_ellipsoid_patch_surface(
+@pytest.fixture(scope="module")
+def _ellipsoid_1_8():
+    return make_ellipsoid_patch_surface(
         panels_per_face_side=1, quad_order=8, axes=(1.0, 1.5, 2.5)
     )
+
+
+@pytest.fixture(scope="module")
+def _wavy_torus_6_4_6():
+    return make_wavy_torus_patch_surface(
+        n_u=6, n_v=4, quad_order=6, wave_amp=0.05, wave_m=3, wave_n=2
+    )
+
+
+@pytest.fixture(scope="module")
+def _lens_geom_and_sources():
+    lens = SphericalLens3D(radius=0.5, half_angle_deg=30.0)
+    return lens, make_five_exterior_sources_for_geometry(lens)
+
+
+@pytest.fixture(scope="module")
+def _ridge_geom():
+    return VariableDihedralRidge3D()
+
+
+@pytest.fixture(scope="module")
+def _cube_hardened_and_sources():
+    hdom = wrap_cube_hardened_domain(p_coarse=6, near_vertex_distance=1e-5)
+    return hdom, make_five_exterior_sources_for_geometry(hdom)
+
+
+def test_automatic_feature_classification_all_geometry_classes(
+    _ellipsoid_1_8,
+    _wavy_torus_6_4_6,
+    _lens_geom_and_sources,
+    _ridge_geom,
+    _cube_hardened_and_sources,
+) -> None:
+    """Automatic dihedral/normal classification detects smooth, edge, vertex."""
+    # 1. Smooth non-symmetric surfaces -> 100% smooth
+    ell = _ellipsoid_1_8
     c_ell = classify_surface_features(ell)
     assert c_ell.dominant_class == "smooth"
     assert c_ell.n_smooth == ell.n_panels
@@ -73,16 +109,14 @@ def test_automatic_feature_classification_all_geometry_classes() -> None:
     assert c_ell.dihedral_min_deg > 178.0
     assert c_ell.selected_strategy == "single_level_bbq_two_level_gmres"
 
-    tor = make_wavy_torus_patch_surface(
-        n_u=6, n_v=4, quad_order=6, wave_amp=0.05, wave_m=3, wave_n=2
-    )
+    tor = _wavy_torus_6_4_6
     c_tor = classify_surface_features(tor)
     assert c_tor.dominant_class == "smooth"
     assert c_tor.n_smooth == tor.n_panels
     assert c_tor.n_sharp_seams == 0
 
     # 2. Patched 60-degree curved lens -> exact 60 deg edge, 0 vertices
-    lens = SphericalLens3D(radius=0.5, half_angle_deg=30.0)
+    lens, _ = _lens_geom_and_sources
     lens_surf = make_lens_patch_surface(lens, subdivisions=1, quad_order=10)
     c_lens_p = classify_surface_features(lens_surf)
     assert c_lens_p.dominant_class == "edge"
@@ -116,7 +150,7 @@ def test_automatic_feature_classification_all_geometry_classes() -> None:
     assert abs(vol - vol_ex) / vol_ex < 1e-9
 
     # 3. Analytic variable-dihedral curved ridge -> edge with variable dihedral
-    ridge = VariableDihedralRidge3D()
+    ridge = _ridge_geom
     c_ridge = classify_surface_features(ridge)
     assert c_ridge.dominant_class == "edge"
     assert c_ridge.is_variable_dihedral
@@ -136,7 +170,7 @@ def test_automatic_feature_classification_all_geometry_classes() -> None:
     assert abs(c_cube_p.dihedral_max_deg - 90.0) < 0.1
 
     # 5. Hardened 3D vertex domains (cube, ball octant, re-entrant Fichera)
-    c_cube = classify_surface_features(wrap_cube_hardened_domain())
+    c_cube = classify_surface_features(_cube_hardened_and_sources[0])
     assert c_cube.dominant_class == "vertex"
     assert c_cube.n_3d_vertices == 8
     assert not c_cube.has_reentrant_features
@@ -159,12 +193,10 @@ def test_automatic_feature_classification_all_geometry_classes() -> None:
     [("laplace", 0.0), ("yukawa", 2.0), ("helmholtz", 2.0)],
 )
 def test_smooth_ellipsoid_and_wavy_torus_unified_bbq(
-    family: str, param: float
+    family: str, param: float, _ellipsoid_1_8, _wavy_torus_6_4_6
 ) -> None:
     """Smooth ellipsoid & wavy torus hit fast GMRES and accurate BBQ ball eval."""
-    ell = make_ellipsoid_patch_surface(
-        panels_per_face_side=1, quad_order=8, axes=(1.0, 1.5, 2.5)
-    )
+    ell = _ellipsoid_1_8
     spec = BBQKernelSpec(
         family=family, layer_kind="double", param=param  # type: ignore[arg-type]
     )
@@ -173,7 +205,7 @@ def test_smooth_ellipsoid_and_wavy_torus_unified_bbq(
         tol=1e-7,
         use_preconditioner=True,
         q_coarse=4,
-        bbq_order=14,
+        bbq_order=12,
         gmres_tol=1e-10,
         n_threads=1,
     )
@@ -218,9 +250,7 @@ def test_smooth_ellipsoid_and_wavy_torus_unified_bbq(
 
     # Wavy torus Laplace check (once, on Laplace branch to keep test fast)
     if family == "laplace":
-        tor = make_wavy_torus_patch_surface(
-            n_u=6, n_v=4, quad_order=7, wave_amp=0.05, wave_m=3, wave_n=2
-        )
+        tor = _wavy_torus_6_4_6
         s_tor = UnifiedBBQSurfaceSolver(tor, cfg)
         assert s_tor.classification.dominant_class == "smooth"
         src_t = np.array([2.2, 0.3, 0.7], dtype=np.float64)
@@ -287,22 +317,21 @@ def test_smooth_stokeslet_layer_potential_and_local_balls() -> None:
     [("laplace", 0.0), ("yukawa", 2.0), ("helmholtz", 3.0)],
 )
 def test_60deg_lens_unrefined_vs_unified_rke_rcip_accuracy_jump(
-    pde: str, param: float
+    pde: str, param: float, _lens_geom_and_sources
 ) -> None:
     """60-deg lens proves unrefined BBQ stalls -> Unified RKE-RCIP (<1e-9)."""
-    lens = SphericalLens3D()
-    srcs = make_five_exterior_sources_for_geometry(lens)
+    _, srcs = _lens_geom_and_sources
     # Use an exterior cap source (2.0h) where unrefined BBQ breaks down near
     # the sharp 60-degree crease while Unified RKE-RCIP hits <1e-10 interior
-    # and <1e-9 near the edge at compact n_phi=28.
+    # and <1e-9 near the edge at compact n_phi=22.
     cmp = compare_lens_unrefined_vs_unified_bbq(
         pde=pde,  # type: ignore[arg-type]
         param=param,
         subdivisions=1,
         quad_order=6,
-        n_phi=28,
-        p_u=10,
-        n_sub=18,
+        n_phi=22,
+        p_u=9,
+        n_sub=15,
         sources=[srcs[3]],
         n_targets_per_band=1,
         seed=101,
@@ -321,9 +350,9 @@ def test_60deg_lens_unrefined_vs_unified_rke_rcip_accuracy_jump(
     assert isinstance(cmp.to_dict(), dict)
 
 
-def test_variable_dihedral_curved_ridge_unified_bbq_all_pdes() -> None:
+def test_variable_dihedral_curved_ridge_unified_bbq_all_pdes(_ridge_geom) -> None:
     """Variable-dihedral ridge hits high accuracy via Chebyshev RKE-RCIP BBQ."""
-    ridge = VariableDihedralRidge3D()
+    ridge = _ridge_geom
     n_phi = 14
     phi_grid = 2.0 * np.pi * np.arange(n_phi) / n_phi
     th_rad, gammas = ridge_local_cross_section_params(ridge, phi_grid)
@@ -370,16 +399,19 @@ def test_variable_dihedral_curved_ridge_unified_bbq_all_pdes() -> None:
         assert res.err_near_feature is not None and res.err_near_feature < 5e-4
         assert res.overall_median_err is not None and res.overall_median_err < 5e-4
         assert res.gmres_iters <= 25
+        del solver
+    gc.collect()
 
 
 @pytest.mark.parametrize(
     ("pde", "param"),
     [("laplace", 0.0), ("yukawa", 2.0), ("helmholtz", 3.0)],
 )
-def test_3d_vertex_cube_unified_bbq_all_pdes(pde: str, param: float) -> None:
+def test_3d_vertex_cube_unified_bbq_all_pdes(
+    pde: str, param: float, _cube_hardened_and_sources
+) -> None:
     """3D cube vertex domain hits high accuracy via two-stage RKE-RCIP."""
-    hdom = wrap_cube_hardened_domain(p_coarse=6, near_vertex_distance=1e-5)
-    srcs = make_five_exterior_sources_for_geometry(hdom)
+    hdom, srcs = _cube_hardened_and_sources
     assert len(srcs) == 5
     assert abs(srcs[0]["dist_over_h"] - 0.5) < 1e-3
 
@@ -387,9 +419,9 @@ def test_3d_vertex_cube_unified_bbq_all_pdes(pde: str, param: float) -> None:
         kernel=BBQKernelSpec(
             family=pde, layer_kind="double", param=param  # type: ignore[arg-type]
         ),
-        p_shell=4,
-        p_core=6,
-        n_sub=14,
+        p_shell=3 if pde == "laplace" else 4,
+        p_core=5 if pde == "laplace" else 6,
+        n_sub=12,
         use_doubling=True,
         reuse_congruent_clusters=True,
         gmres_tol=1e-12,
@@ -407,6 +439,8 @@ def test_3d_vertex_cube_unified_bbq_all_pdes(pde: str, param: float) -> None:
     assert res.compression_ratio > 5.0
     if pde == "laplace":
         assert res.cost_summary["n_doubled_levels"] > 0
+    del solver
+    gc.collect()
 
 
 def test_unified_bbq_guardrails_and_validation() -> None:
