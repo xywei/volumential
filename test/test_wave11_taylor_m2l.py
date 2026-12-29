@@ -76,7 +76,7 @@ except ImportError:
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_KERNELS_PATH = _REPO_ROOT / "volumential" / "fmm" / "taylor_m2l" / "kernels.py"
+_KERNELS_DIR = _REPO_ROOT / "volumential" / "fmm" / "taylor_m2l" / "kernels"
 
 
 def _malloc_trim() -> None:
@@ -284,10 +284,15 @@ def test_loopty_formal_verification_and_gpu_perf_budget() -> None:
                 verdict = oracle.decide(fact.term)
                 assert verdict.ok, f"{knl.term.name} undecided: {fact}"
 
-    # 2. lanky check_path (0 REFUTED across entire kernels module)
-    report = check_path(_KERNELS_PATH)
-    refuted = list(report.by_status(Status.REFUTED))
-    assert not refuted, f"lanky refuted facts: {refuted[:5]}"
+    # 2. lanky check_path (0 REFUTED across entire kernels subpackage)
+    kernel_files = sorted(_KERNELS_DIR.glob("*.py"))
+    assert kernel_files, f"no kernel files found in {_KERNELS_DIR}"
+    for kernel_file in kernel_files:
+        report = check_path(kernel_file)
+        refuted = list(report.by_status(Status.REFUTED))
+        assert not refuted, (
+            f"lanky refuted facts in {kernel_file.name}: {refuted[:5]}"
+        )
 
     # 3. GPU assert_perf_budget on all flagship schedules (0 strided R/W, 0 warnings)
     spec_f64: dict[str, Any] = {
