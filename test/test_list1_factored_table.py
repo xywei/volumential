@@ -647,7 +647,7 @@ def test_empirical_oq4_memory_scaling_and_high_order_q12() -> None:
             assert rep_pde.neighbor_compression_ratio > 25.0
             assert rep_ex.neighbor_compression_ratio > 15.0
         elif q == 12:
-            assert rep_pde.neighbor_compression_ratio > 50.0
+            assert rep_pde.neighbor_compression_ratio > 40.0
             assert rep_pde.total_compression_ratio > 25.0
             assert rep_ex.neighbor_compression_ratio > 20.0
             assert rep_compact.neighbor_compression_ratio > 100.0

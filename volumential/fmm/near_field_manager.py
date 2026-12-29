@@ -14,6 +14,7 @@ their compressed tables live in the PDE-conforming engine.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from dataclasses import dataclass
@@ -114,6 +115,10 @@ class NearFieldReport:
         return "\n".join(lines)
 
 
+#: Minimum quadrature order persisted to the on-disk projected table cache.
+#: Smaller orders (``q < 10``) build in milliseconds in memory.
+_MIN_DISK_CACHE_QUAD_ORDER = 10
+
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[tuple[Any, ...], tuple[List1FactoredTable | List1SOGTable, float]] = {}
 
@@ -203,12 +208,70 @@ class NearFieldManager:
             if cached is not None:
                 return NearFieldTable(cached[0], scale, cached[1], from_cache=True)
         start = time.perf_counter()
-        table = self._build(family, extent)
+        table = self._load_or_build_disk(family, extent)
         elapsed = time.perf_counter() - start
         if self.use_cache:
             with _CACHE_LOCK:
                 table, elapsed = _CACHE.setdefault(key, (table, elapsed))
         return NearFieldTable(table, scale, elapsed, from_cache=False)
+
+    def _load_or_build_disk(
+        self, family: FactoringMode | Literal["sog"], extent: float
+    ) -> List1FactoredTable | List1SOGTable:
+        """Reuse the existing atomic projected-table disk cache."""
+        if (
+            not self.use_cache
+            or family == "sog"
+            or self.quad_order < _MIN_DISK_CACHE_QUAD_ORDER
+        ):
+            return self._build(family, extent)
+        from volumential.fmm.list1_factored_table import _default_harm_deg_3d
+        from volumential.fmm.pde_conforming._projected_cache import (
+            ProjectedTableCache,
+            ProjectedTableKey,
+            get_use_projected_cache,
+        )
+
+        if not get_use_projected_cache():
+            return self._build(family, extent)
+
+        cfg = List1FactoredConfig(
+            quad_order=self.quad_order,
+            kernel=self.kernel,
+            param=self.kappa,
+            box_extent=extent,
+            factoring_mode=family,
+        )
+        eff_hd = (
+            _default_harm_deg_3d(self.quad_order)
+            if family == "pde_conforming"
+            else 0
+        )
+        pt_key = ProjectedTableKey(
+            pde_key=f"list1_factored:{family}:{self.kernel}",
+            dim=3,
+            q=self.quad_order,
+            harm_deg=eff_hd,
+            dtype="float64",
+            extra_key=(
+                ("kappa_h", f"{self.kappa * extent:.12g}"),
+                ("extent", f"{extent:.12g}"),
+                ("strip_muted", cfg.strip_muted),
+                ("svd_tol", cfg.svd_tol),
+                ("svd_rank_ratio", cfg.svd_rank_ratio),
+            ),
+        )
+        disk_cache = ProjectedTableCache(use_projected_cache=True)
+        cached = disk_cache.load(pt_key)
+        if cached is not None:
+            try:
+                return List1FactoredTable.from_projected_payload(cfg, cached)
+            except (KeyError, ValueError, TypeError):
+                pass
+        table = build_list1_factored_table(cfg)
+        with contextlib.suppress(OSError):
+            disk_cache.save(pt_key, table.to_projected_payload())
+        return table
 
     def _build(
         self, family: FactoringMode | Literal["sog"], extent: float

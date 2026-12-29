@@ -7020,10 +7020,51 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Evaluate the 3D volume potential via Wave-9c native traversal + Wave-11
         Taylor M2L.
         """
+        global_scale = 1.0
+        if self.work_dtype == np.dtype(np.float32):
+            from volumential._runtime.precision import compute_linear_rescale_factor
+
+            def _as_host_list(val: Any) -> list[np.ndarray]:
+                if isinstance(val, np.ndarray) and val.dtype == object:
+                    return [np.asarray(to_host(self.queue, x)) for x in val]
+                if isinstance(val, (list, tuple)):
+                    return [np.asarray(to_host(self.queue, x)) for x in val]
+                return [np.asarray(to_host(self.queue, val))]
+
+            def _scale_field(val: Any, factor: float) -> Any:
+                if isinstance(val, np.ndarray) and val.dtype == object:
+                    return obj_array_1d([_scale_field(x, factor) for x in val])
+                if isinstance(val, (list, tuple)):
+                    return type(val)(_scale_field(x, factor) for x in val)
+                if isinstance(val, cla.Array):
+                    return cla.to_device(
+                        self.queue,
+                        np.ascontiguousarray(
+                            np.asarray(to_host(self.queue, val), dtype=self.dtype)
+                            * factor
+                        ),
+                    )
+                return np.ascontiguousarray(
+                    np.asarray(val, dtype=self.dtype) * factor
+                )
+
+            host_inputs = _as_host_list(src_weights)
+            if src_func is not src_weights:
+                host_inputs.extend(_as_host_list(src_func))
+            if any(np.dtype(a.dtype).itemsize > 4 for a in host_inputs):
+                global_scale = compute_linear_rescale_factor(host_inputs)
+            if global_scale != 1.0:
+                inv_scale = 1.0 / global_scale
+                same_obj = src_func is src_weights
+                src_weights = _scale_field(src_weights, inv_scale)
+                src_func = (
+                    src_weights if same_obj else _scale_field(src_func, inv_scale)
+                )
+
         if list1_only or self.native_plan.out_of_core:
             # Nothing is kept here, but a second thread has to wait.
             with self._solver_calls.solving(keep=False):
-                return drive_native_fmm(
+                out = drive_native_fmm(
                     self.native_plan,
                     self,
                     src_weights,
@@ -7040,6 +7081,9 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                     canonical_src_weights=canonical_src_weights,
                     transform=self.config.transform,
                 )
+            if global_scale != 1.0:
+                out = _scale_field(out, global_scale)
+            return out
 
         with self._solver_calls.solving():
             result = self._solve_in_memory(
@@ -7053,7 +7097,10 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
                 check_finite=check_finite,
                 canonical_src_weights=canonical_src_weights,
             )
-            return self._solver_calls.release(result)
+            out = self._solver_calls.release(result)
+            if global_scale != 1.0:
+                out = _scale_field(out, global_scale)
+            return out
 
     def _solve_in_memory(
         self,

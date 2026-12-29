@@ -280,7 +280,14 @@ class PrecisionPolicy:
 
             if use_box and abs_arr.ndim >= 2:
                 box_max = np.max(abs_arr.reshape(abs_arr.shape[0], -1), axis=1)
-                nz_boxes = box_max[box_max > 0.0]
+                # Ignore dynamically negligible tail boxes (<= 1e-12 * obs_max)
+                # whose zeroing in FP32/FP16 has negligible relative impact,
+                # while still detecting globally underflowing inputs (where all
+                # boxes are ~obs_max < fp32_scale_min_abs).
+                sig_thresh = obs_max * 1e-12
+                nz_boxes = box_max[box_max > sig_thresh]
+                if nz_boxes.size == 0:
+                    nz_boxes = box_max[box_max > 0.0]
                 obs_min_scale = float(np.min(nz_boxes)) if nz_boxes.size else obs_max
                 obs_min_nz = obs_min_scale
                 obs_dyn = obs_max / obs_min_scale if obs_min_scale > 0.0 else 1.0
@@ -1122,6 +1129,34 @@ def per_box_unscale_device(
     )
 
 
+def compute_linear_rescale_factor(
+    arrays: Sequence[np.ndarray],
+    *,
+    policy: PrecisionPolicy = DEFAULT_PRECISION_POLICY,
+) -> float:
+    """Return a positive global rescale factor for narrow-precision linear solves.
+
+    Returns ``1.0`` when every array is already within
+    ``[policy.fp32_scale_min_abs, policy.fp32_scale_max_abs]``, all-zero, or
+    non-finite. Otherwise returns the peak finite magnitude ``obs_max`` so
+    dividing linear inputs by ``obs_max`` and multiplying outputs by
+    ``obs_max`` prevents FP32/FP16 underflow and overflow.
+    """
+    obs_max = 0.0
+    for arr in arrays:
+        if arr.size == 0:
+            continue
+        a_max = float(np.max(np.abs(arr)))
+        if not math.isfinite(a_max):
+            return 1.0
+        obs_max = max(obs_max, a_max)
+    if obs_max == 0.0:
+        return 1.0
+    if obs_max < policy.fp32_scale_min_abs or obs_max > policy.fp32_scale_max_abs:
+        return obs_max
+    return 1.0
+
+
 def compute_stage_rel_l2(
     approx: np.ndarray, reference: np.ndarray
 ) -> tuple[float, float, float]:
@@ -1155,6 +1190,7 @@ __all__ = [
     "PrecisionTier",
     "PrecisionTrace",
     "ResolvedPrecisionMode",
+    "compute_linear_rescale_factor",
     "compute_stage_rel_l2",
     "device_supports_fp16",
     "per_box_rescale",
