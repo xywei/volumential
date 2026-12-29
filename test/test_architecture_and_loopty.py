@@ -86,7 +86,6 @@ _ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
         "volumential/fmm/adaptive_native_fmm.py",
         "volumential/fmm/classical_kernels_native.py",
         "volumential/fmm/fast_volume_pareto.py",
-        "volumential/fmm/octree_bie_multigrid.py",
     }
 )
 

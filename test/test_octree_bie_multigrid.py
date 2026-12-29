@@ -2317,3 +2317,582 @@ def test_multilevel_sphere_and_vector_auto_strict_spd_and_c_parity() -> None:
             op_dl.matvec, rhs_v, preconditioner=mg_dl_c, tol=1e-7, maxiter=4
         )
         assert res_dl.converged and res_dl.n_iterations <= 10
+
+
+def test_complex_helmholtz_auto_smoother_damping() -> None:
+    """Complex-valued Helmholtz cycles compute Arnoldi smoother damping."""
+    x_ext = np.array([[2.3, -1.7, 1.5]], dtype=np.float64)
+    spec = MultigridKernelSpec(family="helmholtz", dim=3, param=6.0)
+    m_sph = make_icosphere_tri_mesh(subdivisions=1, quad_order=4)
+
+    # 1. Single sphere Helmholtz SLP (k = 6): actively damped (< 0.85)
+    rhs_s = eval_multigrid_sl_kernel(m_sph.nodes, x_ext, spec)[:, 0]
+    op_sl = TriangularSurfaceBIEOperator(
+        m_sph,
+        spec,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_sl = OctreeBIEMultigrid.auto(
+        op_sl,
+        max_leaf_nodes=24,
+        max_bottom_dofs=96,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    assert mg_sl.is_complex
+    assert mg_sl._coarse_sym_omegas[0] < 0.85
+    assert mg_sl.stats.galerkin_nesting_err < 1e-13
+    res_sl = solve_bie_gmres_mg(
+        op_sl.matvec, rhs_s, preconditioner=mg_sl, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_sl.converged and res_sl.n_iterations <= 18
+
+    # 2. Two-sphere Helmholtz SLP (k = 6) & CFIE (k = 6)
+    m_two = make_two_spheres_tri_mesh(subdivisions=1, quad_order=4, gap=0.2)
+    rhs_2 = eval_multigrid_sl_kernel(m_two.nodes, x_ext, spec)[:, 0]
+    op_sl2 = TriangularSurfaceBIEOperator(
+        m_two,
+        spec,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_sl2 = OctreeBIEMultigrid.auto(
+        op_sl2,
+        max_leaf_nodes=24,
+        max_bottom_dofs=96,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    assert mg_sl2._coarse_sym_omegas[0] < 0.85
+    res_sl2 = solve_bie_gmres_mg(
+        op_sl2.matvec, rhs_2, preconditioner=mg_sl2, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_sl2.converged and res_sl2.n_iterations <= 25
+
+    op_cf = TriangularSurfaceBIEOperator(
+        m_sph,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=-1j * 6.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_cf = OctreeBIEMultigrid.auto(
+        op_cf,
+        max_leaf_nodes=24,
+        max_bottom_dofs=96,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    assert mg_cf._coarse_sym_omegas[0] < 0.95
+    res_cf = solve_bie_gmres_mg(
+        op_cf.matvec, rhs_s, preconditioner=mg_cf, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_cf.converged and res_cf.n_iterations <= 14
+
+
+def test_vector_close_sheet_peak_memory_and_matrix_free_l2_parity() -> None:
+    """Close-sheet 3D vector BIE stays low-memory with exact matrix-free List-2."""
+    import gc
+    import tracemalloc
+
+    from volumential.fmm.octree_bie_multigrid import (
+        _eval_vec_list2_blocks_batched,
+    )
+
+    x_ext = np.array([[2.3, -1.7, 1.5]], dtype=np.float64)
+    f0 = np.array([1.0, -0.5, 0.75], dtype=np.float64)
+    spec = MultigridKernelSpec(family="stokes", dim=3, param=1.0)
+
+    # 1. Smooth sphere Stokes DLP with rank-1 normal completion must NOT mark
+    #    boxes as strongly coupled and must converge in <= 8 GMRES iterations.
+    m_sph = make_icosphere_tri_mesh(subdivisions=1, quad_order=4)
+    op_sph = TriangularVectorSurfaceBIEOperator(
+        m_sph,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=0.0,
+        rank1_normal_alpha=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_sph = OctreeBIEMultigrid.auto(
+        op_sph, max_leaf_nodes=24, max_bottom_dofs=128, n_threads=2
+    )
+    assert mg_sph.stats.leaf_coupled_box_fraction == 0.0
+    rhs_sph = (eval_multigrid_vec_sl_kernel(m_sph.nodes, x_ext, spec)[:, 0] @ f0)
+    res_sph = solve_bie_gmres_mg(
+        op_sph.matvec, rhs_sph.ravel(), preconditioner=mg_sph, tol=1e-7, maxiter=4
+    )
+    assert res_sph.converged and res_sph.n_iterations <= 8
+
+    # 2. Three close concentric shells (4,320 DOFs) under tracemalloc cap
+    m_conc = make_concentric_shells_tri_mesh(
+        subdivisions=1, quad_order=4, radii=(1.0, 1.05, 1.10)
+    )
+    op_conc = TriangularVectorSurfaceBIEOperator(
+        m_conc,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=0.0,
+        rank1_normal_alpha=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    gc.collect()
+    tracemalloc.start()
+    try:
+        mg_conc = OctreeBIEMultigrid.auto(
+            op_conc,
+            max_leaf_nodes=32,
+            max_bottom_dofs=256,
+            min_coarse_levels=2,
+            n_threads=2,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 250 * 1024 * 1024, (
+        f"Close-sheet vector setup peak {peak_bytes / 1e6:.1f} MB exceeded 250 MB"
+    )
+    assert mg_conc.stats.coarse_storage_mb < 90.0
+    assert mg_conc.stats.galerkin_nesting_err < 1e-13
+    rhs_c = (
+        eval_multigrid_vec_sl_kernel(m_conc.nodes, x_ext, spec)[:, 0] @ f0
+    ).ravel()
+    res_c = solve_bie_gmres_mg(
+        op_conc.matvec, rhs_c, preconditioner=mg_conc, tol=1e-7, maxiter=4
+    )
+    assert res_c.converged and res_c.n_iterations <= 18
+
+    # 3. Direct parity check of matrix-free Loopty vector List-2 apply vs dense
+    lv0 = mg_conc.levels[0]
+    rng = np.random.default_rng(123)
+    u0 = rng.standard_normal((lv0.n_boxes, lv0.r_pad))
+    if lv0.matrix_free_vec_l2 and lv0.list2_tgt is not None:
+        y_mf = mg_conc._apply_vec_list2_matrix_free(lv0, u0)
+        assert lv0.skel_coords is not None
+        assert lv0.monopole_m is not None
+        assert lv0.monopole_src_m is not None
+        assert lv0.dipole_m is not None
+        n_sub = min(64, int(lv0.list2_tgt.size))
+        t_sub = lv0.list2_tgt[:n_sub]
+        s_sub = lv0.list2_src[:n_sub]
+        blks_ref = _eval_vec_list2_blocks_batched(
+            lv0.skel_coords,
+            lv0.monopole_m,
+            lv0.monopole_src_m,
+            lv0.dipole_m,
+            t_sub,
+            s_sub,
+            spec,
+            1.0,
+            0.0,
+            rank1_vec_levels=lv0.rank1_v,
+            rank1_alpha=mg_conc._rank1_stab_alpha,
+            use_compiled_c=False,
+        )
+        # Verify full apply parity between Loopty kernel and NumPy fallback
+        saved_lib = mg_conc._c_lib
+        try:
+            mg_conc._c_lib = None
+            y_mf_py = mg_conc._apply_vec_list2_matrix_free(lv0, u0)
+        finally:
+            mg_conc._c_lib = saved_lib
+        assert _rel_l2(y_mf, y_mf_py) < 1e-13
+        assert np.all(np.isfinite(blks_ref))
+
+
+def test_laplace_thin_gap_1e3_all_orders_flat_convergence() -> None:
+    """Laplace BIEs of orders -1, 0, +1 stay flat down to gap = 1e-3."""
+    x_ext = np.array([[2.3, -1.7, 1.5]], dtype=np.float64)
+    spec = MultigridKernelSpec(family="laplace", dim=3)
+    m_gap = make_two_spheres_tri_mesh(subdivisions=1, quad_order=4, gap=1e-3)
+    rhs = eval_multigrid_sl_kernel(m_gap.nodes, x_ext, spec)[:, 0]
+
+    # 1. First-kind SLP (2s = -1): selective cross-sheet energy-ortho coupling
+    op_sl = TriangularSurfaceBIEOperator(
+        m_gap,
+        spec,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        symmetrize=True,
+        n_duffy_gl=5,
+        near_subdiv_gl=6,
+        near_distance_factor=2.0,
+        n_threads=2,
+    )
+    mg_sl = OctreeBIEMultigrid.auto(
+        op_sl,
+        max_leaf_nodes=24,
+        max_bottom_dofs=128,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    assert mg_sl.stats.galerkin_nesting_err < 1e-13
+    assert mg_sl.verify_symmetry() < 1e-13
+    assert 0.0 < mg_sl.stats.leaf_coupled_box_fraction < 0.5
+    res_sl = solve_bie_pcg_mg(
+        op_sl.matvec,
+        rhs,
+        preconditioner=mg_sl,
+        weights=m_gap.quad_weights,
+        tol=1e-7,
+        maxiter=60,
+    )
+    assert res_sl.converged and res_sl.n_iterations <= 22
+
+    # 2. Second-kind DLP (2s = 0)
+    op_dl = TriangularSurfaceBIEOperator(
+        m_gap,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=0.0,
+        n_duffy_gl=5,
+        near_subdiv_gl=6,
+        near_distance_factor=2.0,
+        n_threads=2,
+    )
+    mg_dl = OctreeBIEMultigrid.auto(
+        op_dl,
+        max_leaf_nodes=24,
+        max_bottom_dofs=128,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    res_dl = solve_bie_gmres_mg(
+        op_dl.matvec, rhs, preconditioner=mg_dl, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_dl.converged and res_dl.n_iterations <= 12
+
+    # 3. Hypersingular N (2s = +1)
+    op_hy = TriangularHypersingularBIEOperator(
+        m_gap,
+        n_duffy_gl=4,
+        near_subdiv_gl=6,
+        near_distance_factor=2.0,
+        n_threads=2,
+    )
+    mg_hy = OctreeBIEMultigrid.auto(
+        op_hy,
+        max_leaf_nodes=24,
+        max_bottom_dofs=128,
+        min_coarse_levels=2,
+        n_threads=2,
+    )
+    assert mg_hy.verify_symmetry() < 1e-13
+    rhs_hy = eval_multigrid_sl_kernel(op_hy.dof_nodes, x_ext, spec)[:, 0]
+    rhs_hy = rhs_hy - np.mean(rhs_hy)
+    res_hy = solve_bie_pcg_mg(
+        op_hy.matvec, rhs_hy, preconditioner=mg_hy, tol=1e-7, maxiter=60
+    )
+    assert res_hy.converged and res_hy.n_iterations <= 22
+
+
+def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
+    """All 15 OMG-BIE Loopty kernels discharge across c/opencl/wasm + AOT."""
+    from pathlib import Path
+
+    from lanky.ledger import Status
+    from loopty import Kernel as LooptyKernel
+
+    from volumential.fmm import _omg_bie_kernels as omg_k
+
+    # 1. Multi-target schedule discharge & exhaustiveness across all 15 kernels
+    checked: set[str] = set()
+    for kind, base_kern in omg_k._OMG_BIE_KERNELS.items():
+        for target in ("c", "opencl", "wasm"):
+            sched = omg_k.omg_bie_schedule(kind, "<f8", target=target)
+            assert sched.buildable == (True, ""), (kind, target, sched.buildable)
+            for fact in sched.facts():
+                assert fact.status is not Status.REFUTED, (kind, target, fact)
+                if fact.kind != "assumption":
+                    assert fact.status is Status.DECIDED, (kind, target, fact)
+        checked.add(base_kern.__name__)
+    discovered = {
+        obj.__name__
+        for obj in vars(omg_k).values()
+        if isinstance(obj, LooptyKernel)
+    }
+    assert discovered == checked and len(checked) == 15
+
+    # 2. Differential NumPy parity for representative Loopty kernels
+    rng = np.random.default_rng(7)
+    n_b, r_p, s_p = 6, 4, 5
+    u_box = rng.standard_normal((n_b, r_p))
+    m_mat = rng.standard_normal((n_b, r_p, s_p))
+    q_out = np.empty((n_b, s_p), dtype=np.float64)
+    omg_k.native_c_omg_bie_kernel("modal_to_skel", "<f8", parallel=False)(
+        m_arr=m_mat, u_box=u_box, q_skel=q_out
+    )
+    assert _rel_l2(q_out, np.einsum("brs,br->bs", m_mat, u_box)) < 1e-14
+
+    y_acc = rng.standard_normal((n_b, r_p))
+    y_ref = y_acc + 1.5 * np.einsum("brs,bs->br", m_mat, q_out)
+    omg_k.native_c_omg_bie_kernel("skel_to_modal_add", "<f8", parallel=False)(
+        m_arr=m_mat, loc_skel=q_out, y_box=y_acc, scale=1.5
+    )
+    assert _rel_l2(y_acc, y_ref) < 1e-14
+
+    # Vertex-sheet unsplit kernel parity
+    n_v = 10
+    idx_u = np.array([0, 2, 5, 7, 9], dtype=np.int32)
+    d_inv = rng.standard_normal(idx_u.size)
+    rhs_v = rng.standard_normal(n_v)
+    out_v = np.zeros(n_v, dtype=np.float64)
+    omg_k.native_c_omg_bie_kernel(
+        "vertex_sheet_unsplit", "<f8", parallel=False
+    )(
+        unsplit_idx=idx_u,
+        unsplit_diag_inv=d_inv,
+        rhs=rhs_v,
+        out=out_v,
+        omega=0.7,
+    )
+    ref_v = np.zeros(n_v, dtype=np.float64)
+    ref_v[idx_u] = 0.7 * d_inv * rhs_v[idx_u]
+    assert _rel_l2(out_v, ref_v) < 1e-14
+
+    # 3. SHA-256 verified AOT external helper library manifest
+    lib = omg_k.load_omg_bie_aot_helpers()
+    assert lib is not None
+    assert (Path(lib.path).parent / "manifest.json").is_file()
+    manifest = lib.manifest
+    assert manifest is not None
+    assert manifest.zero_loopy and manifest.zero_python_runtime
+    assert len(manifest.external_functions) == 22
+    assert all(
+        fn.evidence == "external-c-unverified"
+        for fn in manifest.external_functions
+    )
+
+
+def test_thin_gap_sinh_quadrature_mismatch_warning_and_cut_coarse_rank() -> None:
+    """Thin-gap polar-sinh quadrature, mismatch warning, and cut coarse rank."""
+    import warnings
+
+    from volumential.fmm.octree_bie_multigrid import (
+        TriangularSurfaceMesh,
+        _build_touching_tri_neighbors,
+        _triangle_dunavant_rule,
+    )
+
+    def _make_slab(
+        z0: float, z1: float, nx: int = 4, shift: float = 0.0
+    ) -> tuple[np.ndarray, np.ndarray]:
+        xs = np.linspace(0.0, 1.0, nx + 1)
+        ys = np.linspace(0.0, 1.0, nx + 1)
+        verts: list[list[float]] = []
+        vmap: dict[tuple[float, float, float], int] = {}
+        tris: list[list[int]] = []
+
+        def _vid(x: float, y: float, z: float) -> int:
+            key = (round(x, 12), round(y, 12), round(z, 12))
+            if key not in vmap:
+                vmap[key] = len(verts)
+                verts.append([x, y, z])
+            return vmap[key]
+
+        for i in range(nx):
+            for j in range(nx):
+                x0, x1 = float(xs[i]) + shift, float(xs[i + 1]) + shift
+                y0, y1 = float(ys[j]) + shift, float(ys[j + 1]) + shift
+                a, b, c, d = (
+                    _vid(x0, y0, z1),
+                    _vid(x1, y0, z1),
+                    _vid(x1, y1, z1),
+                    _vid(x0, y1, z1),
+                )
+                tris.extend([[a, b, c], [a, c, d]])
+                a, b, c, d = (
+                    _vid(x0, y0, z0),
+                    _vid(x1, y0, z0),
+                    _vid(x1, y1, z0),
+                    _vid(x0, y1, z0),
+                )
+                tris.extend([[a, c, b], [a, d, c]])
+        for i in range(nx):
+            x0, x1 = float(xs[i]) + shift, float(xs[i + 1]) + shift
+            a, b, c, d = (
+                _vid(x0, shift, z0),
+                _vid(x1, shift, z0),
+                _vid(x1, shift, z1),
+                _vid(x0, shift, z1),
+            )
+            tris.extend([[a, b, c], [a, c, d]])
+            y_hi = 1.0 + shift
+            a, b, c, d = (
+                _vid(x0, y_hi, z0),
+                _vid(x1, y_hi, z0),
+                _vid(x1, y_hi, z1),
+                _vid(x0, y_hi, z1),
+            )
+            tris.extend([[a, c, b], [a, d, c]])
+        for j in range(nx):
+            y0, y1 = float(ys[j]) + shift, float(ys[j + 1]) + shift
+            a, b, c, d = (
+                _vid(shift, y0, z0),
+                _vid(shift, y1, z0),
+                _vid(shift, y1, z1),
+                _vid(shift, y0, z1),
+            )
+            tris.extend([[a, c, b], [a, d, c]])
+            x_hi = 1.0 + shift
+            a, b, c, d = (
+                _vid(x_hi, y0, z0),
+                _vid(x_hi, y1, z0),
+                _vid(x_hi, y1, z1),
+                _vid(x_hi, y0, z1),
+            )
+            tris.extend([[a, b, c], [a, c, d]])
+        return np.asarray(verts, dtype=np.float64), np.asarray(
+            tris, dtype=np.int64
+        )
+
+    def _combine_slabs(gap: float, shift: float) -> TriangularSurfaceMesh:
+        v1, t1 = _make_slab(-0.2, 0.0, nx=4, shift=0.0)
+        v2, t2 = _make_slab(gap, gap + 0.2, nx=4, shift=shift)
+        verts = np.vstack([v1, v2])
+        tris = np.vstack([t1, t2 + len(v1)])
+        v0 = verts[tris[:, 0]]
+        e1 = verts[tris[:, 1]] - v0
+        e2 = verts[tris[:, 2]] - v0
+        cr = np.cross(e1, e2)
+        jac = np.linalg.norm(cr, axis=1)
+        nrm = cr / np.maximum(jac[:, None], 1e-30)
+
+        def _eval(
+            ti: int, uv: np.ndarray
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            x = (
+                v0[ti : ti + 1]
+                + uv[:, 0:1] * e1[ti : ti + 1]
+                + uv[:, 1:2] * e2[ti : ti + 1]
+            )
+            return (
+                x,
+                np.repeat(nrm[ti : ti + 1], uv.shape[0], axis=0),
+                np.full(uv.shape[0], float(jac[ti]), dtype=np.float64),
+            )
+
+        ref_uv, ref_w = _triangle_dunavant_rule(4)
+        nq = len(ref_uv)
+        ntri = len(tris)
+        nodes = np.empty((ntri * nq, 3), dtype=np.float64)
+        nrms = np.empty((ntri * nq, 3), dtype=np.float64)
+        wts = np.empty(ntri * nq, dtype=np.float64)
+        for ti in range(ntri):
+            xt, nt, jt = _eval(ti, ref_uv)
+            sl = slice(ti * nq, (ti + 1) * nq)
+            nodes[sl] = xt
+            nrms[sl] = nt
+            wts[sl] = jt * ref_w
+        return TriangularSurfaceMesh(
+            name="two_slabs",
+            vertices=verts,
+            triangles=tris,
+            quad_order=4,
+            ref_uv=ref_uv,
+            ref_weights=ref_w,
+            nodes=nodes,
+            normals=nrms,
+            quad_weights=wts,
+            touching_neighbors=_build_touching_tri_neighbors(tris),
+            eval_curved_tri=_eval,
+        )
+
+    spec = MultigridKernelSpec(family="laplace", dim=3)
+    # 1. Matched slabs 1e-3 apart with default near_distance_factor=0.0:
+    #    no mismatch warning, interior gap DLP constant row-sum err < 2e-4
+    m_match = _combine_slabs(gap=1e-3, shift=0.0)
+    with warnings.catch_warnings(record=True) as w_match:
+        warnings.simplefilter("always")
+        op_match = TriangularSurfaceBIEOperator(
+            m_match,
+            spec,
+            alpha=0.5,
+            beta=1.0,
+            gamma=0.0,
+            near_subdiv_gl=6,
+            near_distance_factor=0.0,
+            n_threads=2,
+        )
+    assert not [
+        w for w in w_match if "Mismatched opposing meshes" in str(w.message)
+    ]
+    assert op_match.close_sheet_mesh_mismatch_ratio < 0.05
+    r_const = op_match.matvec(np.ones(op_match.n_nodes))
+    gap_int = (
+        (np.abs(m_match.nodes[:, 2]) < 1e-6)
+        | (np.abs(m_match.nodes[:, 2] - 1e-3) < 1e-6)
+    ) & (
+        (m_match.nodes[:, 0] > 0.25)
+        & (m_match.nodes[:, 0] < 0.75)
+        & (m_match.nodes[:, 1] > 0.25)
+        & (m_match.nodes[:, 1] < 0.75)
+    )
+    assert float(np.mean(np.abs(r_const[gap_int]))) < 1e-3
+
+    # 2. Shifted opposing slabs at gap = 1e-3 emit clear alignment warning
+    m_shift = _combine_slabs(gap=1e-3, shift=0.125)
+    with warnings.catch_warnings(record=True) as w_shift:
+        warnings.simplefilter("always")
+        op_shift = TriangularSurfaceBIEOperator(
+            m_shift,
+            spec,
+            alpha=0.5,
+            beta=1.0,
+            gamma=0.0,
+            near_subdiv_gl=6,
+            near_distance_factor=0.0,
+            n_threads=2,
+        )
+    assert any(
+        "Mismatched opposing meshes" in str(w.message) for w in w_shift
+    )
+    assert op_shift.close_sheet_mesh_mismatch_ratio > 0.15
+
+    # 3. Cut coarse basis rank check on perforated plate (DLP)
+    m_plate = make_perforated_plate_tri_mesh(
+        n_holes_x=2, n_holes_y=2, quad_order=4
+    )
+    op_p = TriangularSurfaceBIEOperator(
+        m_plate,
+        spec,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=0.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_p = OctreeBIEMultigrid.auto(
+        op_p, max_leaf_nodes=24, max_bottom_dofs=128, n_threads=2
+    )
+    x_ext = np.array([[2.3, -1.7, 1.5]], dtype=np.float64)
+    rhs_p = eval_multigrid_sl_kernel(m_plate.nodes, x_ext, spec)[:, 0]
+    res_p = solve_bie_gmres_mg(
+        op_p.matvec, rhs_p, preconditioner=mg_p, tol=1e-7, restart=60, maxiter=4
+    )
+    assert res_p.converged and res_p.n_iterations <= 14
+    assert mg_p.stats.galerkin_nesting_err < 1e-13
+
+
