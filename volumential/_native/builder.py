@@ -7,13 +7,22 @@ stays minimal and free of optional runtime dependencies.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import shutil
 import sys
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
+
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _fcntl = None  # type: ignore[assignment]
 
 from volumential._native.registry import get_aot_kernel_group
 from volumential._runtime.native_compile import private_native_cache_dir
@@ -158,6 +167,122 @@ def build_native_bundle(
     )
 
 
+@contextlib.contextmanager
+def _interprocess_aot_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive inter-process file lock for *lock_path*."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if _fcntl is not None:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        return
+    try:
+        from filelock import FileLock
+    except ImportError:  # pragma: no cover - fallback without filelock
+        yield
+        return
+    with FileLock(str(lock_path)):
+        yield
+
+
+def atomic_build_and_load_aot_library(
+    out_dir: str | Path,
+    lib_name: str,
+    build_into: Callable[[Path], Any],
+    *,
+    auto_build: bool = True,
+    verify_sha256: bool = True,
+) -> Any:
+    """Atomically build (if missing/stale) and load an AOT shared library.
+
+    Serializes concurrent builders across processes (e.g. ``pytest-xdist``)
+    via an exclusive file lock, stages compilation into a private sibling
+    temporary directory, atomically replaces all non-manifest artifacts into
+    *out_dir*, and publishes ``manifest.json`` last so readers never observe
+    half-written shared libraries or mismatched manifests.
+    """
+    from loopty.backends.aot import AOTLibrary
+
+    target_dir = Path(out_dir)
+    so_path = target_dir / f"lib{lib_name}{_SHARED_LIB_SUFFIX}"
+    manifest_path = target_dir / "manifest.json"
+
+    def _try_load_existing() -> Any | None:
+        if not so_path.is_file() or not manifest_path.is_file():
+            return None
+        try:
+            if verify_sha256:
+                verify_bundle_manifest(manifest_path)
+            return AOTLibrary.load(
+                so_path,
+                manifest_path=manifest_path,
+                verify_sha256=verify_sha256,
+            )
+        except Exception:
+            return None
+
+    # Fast lock-free read path when already populated and verified.
+    loaded = _try_load_existing()
+    if loaded is not None:
+        return loaded
+
+    if not auto_build:
+        if verify_sha256 and manifest_path.is_file() and so_path.is_file():
+            verify_bundle_manifest(manifest_path)
+        raise FileNotFoundError(
+            f"Precompiled AOT bundle {lib_name!r} not found in {target_dir}"
+        )
+
+    lock_path = target_dir.parent / f".{target_dir.name}.aot.lock"
+    with _interprocess_aot_lock(lock_path):
+        loaded = _try_load_existing()
+        if loaded is not None:
+            return loaded
+
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stage_dir = (
+            target_dir.parent
+            / f".{target_dir.name}.stage.{os.getpid()}.{threading.get_ident()}"
+        )
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            art = build_into(stage_dir)
+            stage_manifest = Path(art.manifest_path)
+            if (
+                art.shared_lib_path is None
+                or not Path(art.shared_lib_path).is_file()
+            ):
+                raise RuntimeError(
+                    f"AOT build for {lib_name!r} did not produce a shared library"
+                )
+            verify_bundle_manifest(stage_manifest)
+            # Publish every artifact except manifest.json first, then replace
+            # manifest.json last as the atomic commit marker.
+            for item in sorted(stage_dir.iterdir()):
+                if item.name == "manifest.json" or not item.is_file():
+                    continue
+                os.replace(item, target_dir / item.name)
+            os.replace(stage_manifest, manifest_path)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+        if verify_sha256:
+            verify_bundle_manifest(manifest_path)
+        return AOTLibrary.load(
+            so_path,
+            manifest_path=manifest_path,
+            verify_sha256=verify_sha256,
+        )
+
+
 def load_native_bundle(
     bundle: str = "core",
     *,
@@ -175,8 +300,6 @@ def load_native_bundle(
     Always verifies ``manifest.json`` SHA-256 digests when ``verify_sha256=True``
     before opening the shared library via :meth:`AOTLibrary.load`.
     """
-    from loopty.backends.aot import AOTLibrary
-
     spec = get_aot_kernel_group(bundle)
     out_dir = (
         Path(output_dir)
@@ -184,33 +307,20 @@ def load_native_bundle(
         else default_aot_output_dir(bundle, target="native")
     )
     lib_name = f"volumential_{spec.name}" if name is None else str(name)
-    so_path = out_dir / f"lib{lib_name}{_SHARED_LIB_SUFFIX}"
-    manifest_path = out_dir / "manifest.json"
-
-    if not so_path.is_file() or not manifest_path.is_file():
-        if not auto_build:
-            raise FileNotFoundError(
-                f"Precompiled AOT bundle {lib_name!r} not found in {out_dir}"
-            )
-        artifact = build_native_bundle(
+    return atomic_build_and_load_aot_library(
+        out_dir,
+        lib_name,
+        lambda stage_dir: build_native_bundle(
             bundle,
-            output_dir=out_dir,
+            output_dir=stage_dir,
             target="native",
             name=lib_name,
             openmp=openmp,
             opt_level=opt_level,
             march_native=march_native,
             verify_readback=verify_readback,
-        )
-        so_path = Path(artifact.shared_lib_path)
-        manifest_path = Path(artifact.manifest_path)
-
-    if verify_sha256:
-        verify_bundle_manifest(manifest_path)
-
-    return AOTLibrary.load(
-        so_path,
-        manifest_path=manifest_path,
+        ),
+        auto_build=auto_build,
         verify_sha256=verify_sha256,
     )
 
@@ -277,6 +387,7 @@ def build_external_c_aot_library(
 
 __all__ = [
     "AOTTarget",
+    "atomic_build_and_load_aot_library",
     "build_external_c_aot_library",
     "build_native_bundle",
     "default_aot_output_dir",

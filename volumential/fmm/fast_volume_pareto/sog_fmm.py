@@ -416,6 +416,8 @@ class FastSOGVolumeFMM:
                     topo, f_sub, out_scale=out_scale, backend=self.backend
                 )
                 out[lids] += u_sub
+                del f_sub, u_sub
+            eng._sog_ws_cache.clear()
             counted_flops += eng.flop_report().total_flops_per_box * int(lids.size)
         if self._unit_sog is not None:
             self._unit_sog._sog_ws_cache.clear()
