@@ -13,6 +13,7 @@ Tests both end-to-end pure-host (zero PyOpenCL, zero ``boxtree``) modes:
 
 from __future__ import annotations
 
+import functools
 import math
 from concurrent.futures import ThreadPoolExecutor
 
@@ -93,6 +94,25 @@ def test_direct_sum_3d_matches_numpy_reference() -> None:
     assert _rel_linf(u_sub, u_lap_np[sub]) < 1e-14
 
 
+@functools.cache
+def _point_fmm_reference(
+    kernel: str, kappa: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build deterministic N=1500 cloud and exact C99 direct-sum reference once."""
+    rng = np.random.default_rng(101)
+    n = 1500
+    pts = rng.uniform(-1.0, 1.0, size=(3, n))
+    q = rng.standard_normal(n)
+    u_ref = direct_sum_3d(pts, q, kernel=kernel, kappa=kappa, normalization="green")
+    return pts, q, u_ref
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_fast_native_fmm_test_caches():
+    yield
+    _point_fmm_reference.cache_clear()
+
+
 @pytest.mark.parametrize(
     ("kernel", "kappa", "tol", "level", "expected_l2"),
     [
@@ -111,12 +131,8 @@ def test_fast_native_point_fmm_accuracy(
     expected_l2: float,
 ) -> None:
     """Verify FastNativePointFMM against exact C99 direct summation."""
-    rng = np.random.default_rng(101)
-    n = 1500
-    pts = rng.uniform(-1.0, 1.0, size=(3, n))
-    q = rng.standard_normal(n)
-
-    u_ref = direct_sum_3d(pts, q, kernel=kernel, kappa=kappa, normalization="green")
+    pts, q, u_ref = _point_fmm_reference(kernel, kappa)
+    n = pts.shape[1]
     solver = make_fast_native_point_fmm(
         pts,
         kernel=kernel,  # type: ignore[arg-type]

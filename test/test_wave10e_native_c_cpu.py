@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import inspect
 import sys
 
 import numpy as np
@@ -106,10 +107,11 @@ def _trim_native_c_memory() -> None:
         ):
             continue
         for obj in vars(mod).values():
-            cache_clear = getattr(obj, "cache_clear", None)
-            if callable(cache_clear):
-                with contextlib.suppress(Exception):
-                    cache_clear()
+            if inspect.getattr_static(obj, "cache_clear", None) is not None:
+                cache_clear = getattr(obj, "cache_clear", None)
+                if callable(cache_clear):
+                    with contextlib.suppress(Exception):
+                        cache_clear()
     with contextlib.suppress(Exception):
         from loopy.tools import clear_in_mem_caches
 

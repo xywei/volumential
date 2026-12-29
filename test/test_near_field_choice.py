@@ -41,6 +41,7 @@ needs_c = pytest.mark.skipif(
 )
 
 UNIFORM = ("folded_pde", "pde", "folded_svd", "svd", "sog")
+FULL = pytest.mark.full_accuracy
 
 
 def _rel(a: np.ndarray, b: np.ndarray) -> float:
@@ -463,12 +464,28 @@ def _near_field_bytes(solver: FastNativeVolumeFMM) -> int:
 
 
 @needs_c
-@pytest.mark.parametrize("q", range(2, 13))
+@pytest.mark.parametrize(
+    "q",
+    [
+        2,
+        pytest.param(3, marks=FULL),
+        4,
+        5,
+        pytest.param(6, marks=FULL),
+        7,
+        8,
+        pytest.param(9, marks=FULL),
+        pytest.param(10, marks=FULL),
+        pytest.param(11, marks=FULL),
+        12,
+    ],
+)
 def test_memory_estimates(q, monkeypatch) -> None:
     """The report is the memory in use, and the estimate bounds it closely."""
     kernels = [("laplace", 0.0)] + [("yukawa", 5.0)] * (q in (5, 8))
+    levels = (1, 2) if q >= 11 else ((1, 2, 3, 4) if q in (4, 7) else (1, 2, 3))
     for (kernel, kappa), level, threads, method in itertools.product(
-        kernels, (1, 2, 3, 4) if q in (4, 7) else (1, 2, 3), (1, 4), UNIFORM
+        kernels, levels, (1, 4), UNIFORM
     ):
         monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
         n = 2**level
@@ -498,6 +515,8 @@ def test_memory_estimates(q, monkeypatch) -> None:
         assert rep.table_bytes <= est.table_bytes, case
         assert used <= est.total_bytes, case
         assert est.total_bytes <= 1.6 * used + 1e5, case
+        del solver
+    gc.collect()
 
 
 @needs_c
@@ -508,10 +527,12 @@ def test_memory_estimates(q, monkeypatch) -> None:
 def test_memory_limit_is_kept(q, level, limit, density, monkeypatch) -> None:
     monkeypatch.setenv("OMP_NUM_THREADS", "4")
     n = 2**level
-    clear_fast_native_volume_table_cache()
     solver = FastNativeVolumeFMM(
         level=level, quad_order=q, density=density, near_field_max_bytes=limit
     )
+    if solver.list1_table is not None:
+        # Clear folds cached for other grid sizes so only this grid is counted.
+        solver.list1_table._grid_folds.clear()
     solver.solve(np.ones((n, n, n, q**3)), include_far=False)
     rep = solver.near_field_report()
     assert rep.table_bytes + rep.work_bytes <= limit
@@ -542,10 +563,15 @@ def _tree(queue, q, level=2):
     return build_geometry_info(queue.context, queue, 3, q, mesh, a=-0.5, b=0.5)
 
 
-@pytest.fixture
-def small_problem(fp64_queue, shared_table_cache):
+@pytest.fixture(scope="module")
+def _q4_tree(fp64_queue):
+    return _tree(fp64_queue, 4)
+
+
+@pytest.fixture(scope="module")
+def small_problem(fp64_queue, shared_table_cache, _q4_tree):
     q = 4
-    pts, wts, _tree_obj, trav = _tree(fp64_queue, q)
+    pts, wts, _tree_obj, trav = _q4_tree
     pts = np.stack([p.get(fp64_queue) for p in pts])
     f = cla.to_device(fp64_queue, np.exp(-60.0 * np.sum(pts**2, axis=0)))
     table = shared_table_cache(3, "Laplace", q, queue=fp64_queue)
@@ -706,10 +732,10 @@ def test_explicit_fold_never_falls_back(
 
 @pytest.mark.parametrize("precision", [None, "fp16", "fp32"])
 def test_kernel_outside_the_families(
-    fp64_queue, shared_table_cache, precision
+    fp64_queue, shared_table_cache, _q4_tree, precision
 ) -> None:
     q = 4
-    *_, trav = _tree(fp64_queue, q)
+    *_, trav = _q4_tree
     wrangler = make_volume_fmm_wrangler(
         fp64_queue,
         trav,

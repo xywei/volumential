@@ -45,13 +45,13 @@ from volumential._runtime.native_c_backend import (
 from volumential.fmm.native_driver import build_native_fmm_plan, to_host
 from volumential.fmm.taylor_m2l import make_taylor_m2l_solver
 from volumential.fmm.taylor_m2l._batch_native_c import (
+    _build_b_e2e_precomp_tiled_sched,
+    _build_b_l2p_tiled_sched,
+    _build_b_p2m_tiled_sched,
     all_taylor_batch_native_c_schedules,
     clear_taylor_batch_native_c_cache,
 )
-from volumential.fmm.taylor_m2l._native_c import (
-    all_taylor_native_c_schedules,
-    clear_taylor_native_c_cache,
-)
+from volumential.fmm.taylor_m2l._native_c import clear_taylor_native_c_cache
 from volumential.mesh.meshgen import MeshGen2D, MeshGen3D
 from volumential.mesh.tree import build_particle_tree_from_box_tree
 from volumential.solvers import fgmres, solve_volume_ie_mixed_precision
@@ -69,6 +69,7 @@ pytestmark = pytest.mark.skipif(
     not native_c_available(),
     reason="No working C99 compiler available for backend='loopty-c'",
 )
+FULL = pytest.mark.full_accuracy
 
 
 def _malloc_trim() -> None:
@@ -86,6 +87,7 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
 
 _NFT_CACHE: dict[tuple[Any, ...], Any] = {}
 _NFT_TMPDIR: list[tempfile.TemporaryDirectory[str]] = []
+_PLAN_CACHE: dict[tuple[Any, ...], tuple[Any, np.ndarray, np.ndarray]] = {}
 
 
 def _get_nft(
@@ -96,9 +98,18 @@ def _get_nft(
     q_order: int,
     kernel_name: str = "Laplace",
     lam: float = 0.0,
+    shared_table_cache: Any = None,
 ) -> Any:
     """Build or fetch a cached near-field table for Wave-12c tests."""
     tree = plan.traversal.tree
+    if kernel_name == "Laplace" and shared_table_cache is not None:
+        return shared_table_cache(
+            dim,
+            "Laplace",
+            q_order,
+            root_extent=float(tree.root_extent),
+            queue=queue,
+        )
     if kernel_name == "Yukawa":
         tboxes = np.asarray(
             to_host(queue, plan.traversal.target_boxes), dtype=np.int64
@@ -141,9 +152,7 @@ def _get_nft(
             for lv in levels
         ]
     else:
-        tbl, _ = tm.get_table(
-            dim, "Laplace", q_order=q_order, queue=queue, build_config=cfg
-        )
+        tbl, _ = tm.get_table(dim, "Laplace", q_order=q_order, queue=queue)
     _NFT_CACHE[key] = tbl
     return tbl
 
@@ -152,6 +161,7 @@ def _get_nft(
 def _wave12c_module_teardown():
     """Release Native-C, OpenCL, and temporary table caches after module runs."""
     yield
+    _PLAN_CACHE.clear()
     _NFT_CACHE.clear()
     while _NFT_TMPDIR:
         _NFT_TMPDIR.pop().cleanup()
@@ -243,6 +253,9 @@ def _build_mesh_plan(
     adaptive: bool,
 ) -> tuple[Any, np.ndarray, np.ndarray]:
     """Build a 2D or 3D uniform/adaptive 2:1 volume mesh, plan, pts, weights."""
+    key = (id(queue), dim, q_order, level, adaptive)
+    if key in _PLAN_CACHE:
+        return _PLAN_CACHE[key]
     actx = PyOpenCLArrayContext(queue)
     mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
     mesh = mesh_cls(q_order, level, a=-1.0, b=1.0, queue=queue)
@@ -260,7 +273,9 @@ def _build_mesh_plan(
     pts = np.asarray(q_pts_h, dtype=np.float64)
     if pts.shape[0] == dim and pts.shape[1] != dim:
         pts = pts.T
-    return plan, pts, w_np
+    res = (plan, pts, w_np)
+    _PLAN_CACHE[key] = res
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -268,21 +283,38 @@ def _build_mesh_plan(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize(
+    "dtype", [np.float64, pytest.param(np.float32, marks=FULL)]
+)
 def test_wave12c_all_native_c_and_batch_schedules_isl_zero_refuted(
     dtype: Any,
 ) -> None:
-    """Every Wave-12c optimized and batched Native-C Schedule has 0 REFUTED."""
-    schedules = (
-        *all_taylor_native_c_schedules(dtype),
-        *all_taylor_batch_native_c_schedules(dtype),
-    )
-    assert len(schedules) >= 70
-    for sched in schedules:
+    """Every Wave-12c batched Native-C Schedule has 0 REFUTED.
+
+    Single-RHS ``all_taylor_native_c_schedules`` are exhaustively discharged in
+    ``test_wave11d_native_c_m2l.py``; here we exhaustively verify every batched
+    Native-C schedule (plus representative fp32 batch checks).
+    """
+    batch_scheds = all_taylor_batch_native_c_schedules(dtype)
+    assert len(batch_scheds) >= 35
+    for sched in batch_scheds:
         ok, reason = sched.buildable
         assert ok, f"{sched.term.name} not buildable: {reason}"
         refuted = [f for f in sched.facts() if f.status is Status.REFUTED]
         assert not refuted, f"{sched.term.name} has REFUTED facts: {refuted}"
+    if dtype is np.float64:
+        dt32 = np.dtype(np.float32)
+        for sched in (
+            _build_b_p2m_tiled_sched(dt32, 16),
+            _build_b_e2e_precomp_tiled_sched(dt32, 8, 16),
+            _build_b_l2p_tiled_sched(dt32, 16, True),
+        ):
+            ok, reason = sched.buildable
+            assert ok, f"{sched.term.name} (fp32) not buildable: {reason}"
+            refuted = [f for f in sched.facts() if f.status is Status.REFUTED]
+            assert not refuted, (
+                f"{sched.term.name} (fp32) has REFUTED facts: {refuted}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +335,7 @@ def test_wave12c_all_native_c_and_batch_schedules_isl_zero_refuted(
 )
 def test_taylor_m2l_solve_batch_parity_and_zero_opencl_launches(
     monkeypatch: pytest.MonkeyPatch,
+    shared_table_cache: Any,
     dim: int,
     adaptive: bool,
     kernel_type: str,
@@ -318,7 +351,14 @@ def test_taylor_m2l_solve_batch_parity_and_zero_opencl_launches(
         queue, dim=dim, q_order=q_order, level=level, adaptive=adaptive
     )
     tbl = (
-        _get_nft(queue, plan, dim=dim, q_order=q_order, kernel_name="Laplace")
+        _get_nft(
+            queue,
+            plan,
+            dim=dim,
+            q_order=q_order,
+            kernel_name="Laplace",
+            shared_table_cache=shared_table_cache,
+        )
         if pde_conforming
         else None
     )
@@ -385,13 +425,21 @@ def test_taylor_m2l_solve_batch_parity_and_zero_opencl_launches(
 
 def test_pde_conforming_eval_direct_batch_parity(
     monkeypatch: pytest.MonkeyPatch,
+    shared_table_cache: Any,
 ) -> None:
     """``TaylorM2LPDEConformingEngine.eval_direct_batch`` matches single-RHS."""
     _ctx, queue = _cl_ctx_queue()
     plan, _pts, _w = _build_mesh_plan(
         queue, dim=3, q_order=4, level=3, adaptive=False
     )
-    tbl = _get_nft(queue, plan, dim=3, q_order=4, kernel_name="Laplace")
+    tbl = _get_nft(
+        queue,
+        plan,
+        dim=3,
+        q_order=4,
+        kernel_name="Laplace",
+        shared_table_cache=shared_table_cache,
+    )
     solver = make_taylor_m2l_solver(
         queue,
         plan,
@@ -431,19 +479,23 @@ def test_pde_conforming_eval_direct_batch_parity(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("inner_precision", ["fp32", "fp16_mixed"])
-def test_mixed_precision_fgmres_3d_volume_ie_taylor_loopty_c(
-    monkeypatch: pytest.MonkeyPatch,
-    inner_precision: str,
-) -> None:
-    """12-digit FP64 3D Volume IE via FGMRES + TaylorM2L (0 OpenCL launches)."""
+@pytest.fixture(scope="module")
+def _fgmres_laplace_3d_reference(shared_table_cache: Any) -> dict[str, Any]:
+    """Compute the 12-digit FP64 FGMRES reference once for both inner precisions."""
     _ctx, queue = _cl_ctx_queue()
     q_order = 4
     level = 3
     plan, pts, w_np = _build_mesh_plan(
         queue, dim=3, q_order=q_order, level=level, adaptive=False
     )
-    tbl = _get_nft(queue, plan, dim=3, q_order=q_order, kernel_name="Laplace")
+    tbl = _get_nft(
+        queue,
+        plan,
+        dim=3,
+        q_order=q_order,
+        kernel_name="Laplace",
+        shared_table_cache=shared_table_cache,
+    )
     r2 = np.sum(pts * pts, axis=1)
     contrast = np.ascontiguousarray(
         60.0 * (1.0 + 0.5 * np.cos(4.0 * pts[:, 0])) * np.exp(-3.0 * r2),
@@ -453,7 +505,6 @@ def test_mixed_precision_fgmres_3d_volume_ie_taylor_loopty_c(
         np.exp(-8.0 * r2) * (1.0 + 0.3 * pts[:, 0] - 0.2 * pts[:, 1]),
         dtype=np.float64,
     )
-
     s64 = make_taylor_m2l_solver(
         queue,
         plan,
@@ -465,6 +516,50 @@ def test_mixed_precision_fgmres_3d_volume_ie_taylor_loopty_c(
         pde_conforming=True,
         backend="loopty-c",
     )
+    # Warmup outer FP64 Native-C engine once before asserting 0 OpenCL launches
+    s64.solve(rhs * w_np, rhs, canonical_src_weights=True)
+
+    def a64_op(v: np.ndarray) -> np.ndarray:
+        return v + contrast * _unwrap_pot(
+            queue, s64.solve(v * w_np, v, canonical_src_weights=True)
+        )
+
+    ref = fgmres(a64_op, rhs, rtol=1e-12, maxiter=100, verify_true_residual=True)
+    assert ref.converged is True
+    assert ref.true_rel_residual is not None
+    assert ref.true_rel_residual < 1e-12
+    assert ref.outer_fp64_matvecs >= 10
+    return {
+        "queue": queue,
+        "q_order": q_order,
+        "plan": plan,
+        "w_np": w_np,
+        "tbl": tbl,
+        "contrast": contrast,
+        "rhs": rhs,
+        "s64": s64,
+        "ref": ref,
+    }
+
+
+@pytest.mark.parametrize("inner_precision", ["fp32", "fp16_mixed"])
+def test_mixed_precision_fgmres_3d_volume_ie_taylor_loopty_c(
+    monkeypatch: pytest.MonkeyPatch,
+    _fgmres_laplace_3d_reference: dict[str, Any],
+    inner_precision: str,
+) -> None:
+    """12-digit FP64 3D Volume IE via FGMRES + TaylorM2L (0 OpenCL launches)."""
+    data = _fgmres_laplace_3d_reference
+    queue = data["queue"]
+    q_order = data["q_order"]
+    plan = data["plan"]
+    w_np = data["w_np"]
+    tbl = data["tbl"]
+    contrast = data["contrast"]
+    rhs = data["rhs"]
+    s64 = data["s64"]
+    ref = data["ref"]
+
     inner_tol = 1e-5 if inner_precision == "fp32" else 1e-2
     s_lo = make_taylor_m2l_solver(
         queue,
@@ -478,22 +573,10 @@ def test_mixed_precision_fgmres_3d_volume_ie_taylor_loopty_c(
         pde_conforming=True,
         backend="loopty-c",
     )
-    # Warmup both Native-C engines once before asserting 0 OpenCL launches
-    s64.solve(rhs * w_np, rhs, canonical_src_weights=True)
+    # Warmup inner Native-C engine once before asserting 0 OpenCL launches
     rhs32 = rhs.astype(np.float32)
     w32 = w_np.astype(np.float32)
     s_lo.solve(rhs32 * w32, rhs32, canonical_src_weights=True)
-
-    def a64_op(v: np.ndarray) -> np.ndarray:
-        return v + contrast * _unwrap_pot(
-            queue, s64.solve(v * w_np, v, canonical_src_weights=True)
-        )
-
-    ref = fgmres(a64_op, rhs, rtol=1e-12, maxiter=100, verify_true_residual=True)
-    assert ref.converged is True
-    assert ref.true_rel_residual is not None
-    assert ref.true_rel_residual < 1e-12
-    assert ref.outer_fp64_matvecs >= 10
 
     res = _assert_zero_opencl_launches(
         monkeypatch,
@@ -571,7 +654,7 @@ def test_mixed_precision_fgmres_3d_yukawa_taylor_loopty_c() -> None:
     assert res.speedup_breakdown.get("cpu_backend") == "loopty-c"
 
 
-def test_wave12c_coderabbit_edge_cases() -> None:
+def test_wave12c_coderabbit_edge_cases(shared_table_cache: Any) -> None:
     """Verify FP16 per-RHS scale, per-RHS canonical check, and solver guards."""
     _ctx, queue = _cl_ctx_queue()
     q_order = 4
@@ -579,7 +662,14 @@ def test_wave12c_coderabbit_edge_cases() -> None:
     plan, pts, w_np = _build_mesh_plan(
         queue, dim=3, q_order=q_order, level=level, adaptive=False
     )
-    tbl = _get_nft(queue, plan, dim=3, q_order=q_order, kernel_name="Laplace")
+    tbl = _get_nft(
+        queue,
+        plan,
+        dim=3,
+        q_order=q_order,
+        kernel_name="Laplace",
+        shared_table_cache=shared_table_cache,
+    )
     n_pts = int(plan.traversal.tree.nsources)
     r2 = np.sum(pts * pts, axis=1)
     f0 = np.exp(-4.0 * r2).astype(np.float64)

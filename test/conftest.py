@@ -18,6 +18,7 @@ This module owns everything that the whole suite relies on:
 import contextlib
 import ctypes
 import gc
+import inspect
 import os
 import sys
 from collections import OrderedDict
@@ -310,16 +311,19 @@ def _clear_in_memory_kernel_and_operator_caches() -> None:
         if mod is None or not mod_name.startswith(prefixes):
             continue
         for attr_name, obj in list(vars(mod).items()):
-            cc = getattr(obj, "cache_clear", None)
-            if callable(cc):
-                with contextlib.suppress(Exception):
-                    cc()
+            # Use getattr_static so lazy objects like loopty @kernel instances
+            # do not trigger __getattr__ / IR tracing during teardown.
+            if inspect.getattr_static(obj, "cache_clear", None) is not None:
+                cc = getattr(obj, "cache_clear", None)
+                if callable(cc):
+                    with contextlib.suppress(Exception):
+                        cc()
             elif attr_name in (
                 "_COMPILED_CACHE",
                 "_OPENCL_COMPILED_CACHE",
                 "_GPU_CYCLIC_CL_CACHE",
                 "_RSR_GPU_COMPILED_CACHE",
-            ) and hasattr(obj, "clear"):
+            ) and isinstance(obj, dict):
                 with contextlib.suppress(Exception):
                     obj.clear()
 
@@ -350,11 +354,14 @@ def _reclaim_module_memory():
 def _reclaim_high_rss_after_test():
     """Run GC and heap trim mid-module if a worker crosses the RSS threshold.
 
-    Does not evict compiled OpenCL or operator caches mid-module so hot
-    parametrized suites do not pay repeated compilation time.
+    Evicts in-memory near-field table references (SQLite files remain on disk
+    for fast reload) while leaving compiled OpenCL and operator caches intact
+    so hot parametrized suites do not pay repeated compilation time.
     """
     yield
     if _current_rss_mib() > _RSS_TRIM_THRESHOLD_MIB:
+        for cache in _REGISTERED_MEM_CACHES:
+            cache.clear()
         gc.collect()
         _malloc_trim()
 

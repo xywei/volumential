@@ -20,7 +20,6 @@ import warnings
 
 import numpy as np
 import pytest
-from conftest import create_table_build_queue_or_skip
 
 import sumpy.kernel as sk
 
@@ -125,6 +124,51 @@ def _reference_values(dim, q, i, j, mu, nu=None):
 # {{{ the recipes
 
 
+@functools.cache
+def _identity_base(dim, name, q):
+    return build_identity_table(dim, name, q)[0]
+
+
+@functools.cache
+def _sympy_symbols(dim):
+    import sympy as sp
+
+    names = {f"d{a}": sp.Symbol(f"d{a}", real=True) for a in range(dim)}
+    names |= {"mu": sp.Symbol("mu", positive=True), "nu": sp.Symbol("nu", real=True)}
+    return names
+
+
+@functools.cache
+def _sympy_base_expr(dim, name):
+    import sympy as sp
+
+    from pymbolic.primitives import ExpressionNode
+    from sumpy.symbolic import PymbolicToSympyMapper, make_sym_vector
+
+    names = _sympy_symbols(dim)
+    knl = sk.LaplaceKernel(dim) if name == "Laplace" else sk.BiharmonicKernel(dim)
+    body = sp.sympify(knl.get_expression(make_sym_vector("d", dim)))
+    const = knl.get_global_scaling_const()
+    if isinstance(const, ExpressionNode):
+        const = PymbolicToSympyMapper()(const)
+    full = body * sp.sympify(const)
+    expr = full.xreplace({
+        s: names[s.name.removeprefix("_spatial_constant_")]
+        for s in full.free_symbols})
+    if name.startswith("Biharmonic-D"):
+        for ch in name.partition("-D")[2]:
+            expr = sp.diff(expr, names[f"d{'xyz'.index(ch)}"])
+    return expr
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_module_caches():
+    yield
+    _identity_base.cache_clear()
+    _sympy_base_expr.cache_clear()
+    _sympy_symbols.cache_clear()
+
+
 @pytest.mark.parametrize("family", ["stokeslet", "kelvin"])
 @pytest.mark.parametrize(("dim", "i", "j"), COMPONENTS)
 def test_the_recipe_is_the_sumpy_expression(family, dim, i, j):
@@ -132,6 +176,8 @@ def test_the_recipe_is_the_sumpy_expression(family, dim, i, j):
 
     from pymbolic.primitives import ExpressionNode
     from sumpy.symbolic import PymbolicToSympyMapper, make_sym_vector
+
+    names = _sympy_symbols(dim)
 
     def expression(knl):
         # symengine or sympy, whichever sumpy uses
@@ -144,9 +190,6 @@ def test_the_recipe_is_the_sumpy_expression(family, dim, i, j):
             s: names[s.name.removeprefix("_spatial_constant_")]
             for s in full.free_symbols})
 
-    names = {f"d{a}": sp.Symbol(f"d{a}", real=True) for a in range(dim)}
-    names |= {"mu": sp.Symbol("mu", positive=True), "nu": sp.Symbol("nu", real=True)}
-    d = [names[f"d{a}"] for a in range(dim)]
     mu, nu = names["mu"], names["nu"]
 
     stokeslet = family == "stokeslet"
@@ -154,10 +197,10 @@ def test_the_recipe_is_the_sumpy_expression(family, dim, i, j):
     a = sp.Integer(1) if stokeslet else 1 / (2 * (1 - nu))
     second = "Biharmonic-D" + "xyz"[i] + "xyz"[j]
     coefficients = {second: -a / mu}
-    functions = {second: sp.diff(expression(sk.BiharmonicKernel(dim)), d[i], d[j])}
+    functions = {second: _sympy_base_expr(dim, second)}
     if i == j:
         coefficients["Laplace"] = -1 / mu
-        functions["Laplace"] = expression(sk.LaplaceKernel(dim))
+        functions["Laplace"] = _sympy_base_expr(dim, "Laplace")
         if dim == 2:
             coefficients[MOMENT_BASE] = a / (8 * sp.pi * mu)
             functions[MOMENT_BASE] = sp.Integer(1)
@@ -304,11 +347,20 @@ def test_material_constants_are_read_from_every_spelling():
 # {{{ the tables
 
 
+_DUFFY_ORBIT_REPS = {(2, 0, 0), (2, 0, 1), (3, 0, 0), (3, 0, 1)}
+
+
 @pytest.mark.parametrize("nu", [None, 0.3])
-@pytest.mark.parametrize(("dim", "i", "j"), COMPONENTS)
-def test_every_component_agrees_with_duffy(tmp_path, dim, i, j, nu):
+@pytest.mark.parametrize(
+    ("dim", "i", "j"),
+    [
+        c if c in _DUFFY_ORBIT_REPS else pytest.param(*c, marks=FULL)
+        for c in COMPONENTS
+    ],
+)
+def test_every_component_agrees_with_duffy(fp64_queue, tmp_path, dim, i, j, nu):
     q, level = 2, 1
-    queue = create_table_build_queue_or_skip()
+    queue = fp64_queue
     knl, arguments = _sumpy_kernel(dim, i, j, 1.7, nu)
     request = {"sumpy_knl": knl, "kernel_extra_kwargs": arguments,
                "source_box_level": level}
@@ -340,7 +392,7 @@ def test_every_component_agrees_with_duffy(tmp_path, dim, i, j, nu):
 def test_tables_match_high_precision_references(dim, q):
     names = {name for d, i, j in COMPONENTS if d == dim
              for name in find_recipe(_fixed_kernel(dim, i, j, 1.0)).base_tables}
-    bases = {name: build_identity_table(dim, name, q)[0] for name in names}
+    bases = {name: _identity_base(dim, name, q) for name in names}
     ids = _references(dim, q)[0]
     for d, i, j in COMPONENTS:
         if d != dim:
@@ -497,8 +549,8 @@ def test_routing(tmp_path, name, q, knl, options, routed):
             assert mgr._recipe_for_request(req, builder, kwargs) is None
 
 
-def test_a_complex_viscosity_is_not_given_a_real_table(tmp_path):
-    queue = create_table_build_queue_or_skip()
+def test_a_complex_viscosity_is_not_given_a_real_table(fp64_queue, tmp_path):
+    queue = fp64_queue
     knl, q = Stokeslet(2, 0, 1), 1
     config = DuffyBuildConfig(regular_quad_order=12, radial_quad_order=41)
     with _manager(tmp_path / "nft.sqlite", dtype=np.complex128) as mgr:
@@ -531,8 +583,8 @@ def test_other_dtypes_are_casts(tmp_path, dtype):
                 got, ref.get_reduced_table_data()[1].astype(dtype))
 
 
-def test_a_duffy_record_is_replaced_once(tmp_path, caplog):
-    queue = create_table_build_queue_or_skip()
+def test_a_duffy_record_is_replaced_once(fp64_queue, tmp_path, caplog):
+    queue = fp64_queue
     knl = Stokeslet(2, 0, 0)
     request = {"sumpy_knl": knl, "kernel_extra_kwargs": {"mu": 1.7}}
     config = DuffyBuildConfig(regular_quad_order=6, radial_quad_order=21)

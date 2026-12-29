@@ -20,6 +20,7 @@ from __future__ import annotations
 import gc
 
 import numpy as np
+import pytest
 from lanky.ledger import Status
 from loopty import IslOracle, decided_facts
 
@@ -65,8 +66,21 @@ def _assert_zero_refuted(oracle: IslOracle, kern, schedules) -> None:
             assert fact.status is not Status.REFUTED, fact
 
 
+_MESH_CACHE: dict[tuple, tuple] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_wave10a_module_caches():
+    yield
+    _MESH_CACHE.clear()
+    gc.collect()
+
+
 def _build_mesh(ctx, queue, *, dim: int, q: int, level: int, adaptive: bool):
     """Build a uniform or 2:1 adaptive 2D/3D mesh and boxtree traversal."""
+    key = (id(queue), dim, q, level, adaptive)
+    if key in _MESH_CACHE:
+        return _MESH_CACHE[key]
     a, b = -1.0, 1.0
     mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
     mesh = mesh_cls(q, level, a=a, b=b, queue=queue)
@@ -78,7 +92,9 @@ def _build_mesh(ctx, queue, *, dim: int, q: int, level: int, adaptive: bool):
                 -r, top_fraction_of_cells=0.25, bottom_fraction_of_cells=0.0
             )
     _, q_w, tree, trav = build_geometry_info(ctx, queue, dim, q, mesh, a=a, b=b)
-    return q_w.get(queue), tree, trav
+    res = (q_w.get(queue), tree, trav)
+    _MESH_CACHE[key] = res
+    return res
 
 
 def _make_sumpy_tree_indep(ctx, knl, *, conforming: bool = True):
@@ -99,22 +115,6 @@ def _make_sumpy_tree_indep(ctx, knl, *, conforming: bool = True):
         ),
         target_kernels=[knl],
     )
-
-
-def _build_laplace_table(queue, tmp_path, *, dim: int, q: int, tag: str):
-    """Build a small Laplace NearFieldInteractionTable in *tmp_path*."""
-    tm = NearFieldInteractionTableManager(
-        str(tmp_path / f"nft_{tag}_{dim}d_q{q}.sqlite"),
-        root_extent=2.0,
-        queue=queue,
-    )
-    cfg = DuffyBuildConfig(
-        radial_rule="tanh-sinh-fast",
-        regular_quad_order=12 if dim == 2 else 6,
-        radial_quad_order=25 if dim == 2 else 12,
-    )
-    tbl, _ = tm.get_table(dim, "Laplace", q_order=q, queue=queue, build_config=cfg)
-    return tbl
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +194,7 @@ def test_wave10a_loopty_obligations_zero_refuted() -> None:
 
 
 def test_pde_conforming_and_native_fmm_batch_parity(
-    fp64_queue, tmp_path
+    fp64_queue, shared_table_cache, tmp_path
 ) -> None:
     """Exact parity for 2D/3D uniform & adaptive Laplace, FP32, and Helmholtz."""
     queue = fp64_queue
@@ -207,8 +207,8 @@ def test_pde_conforming_and_native_fmm_batch_parity(
             w_np, tree, trav = _build_mesh(
                 ctx, queue, dim=dim, q=q_order, level=level, adaptive=adaptive
             )
-            tbl = _build_laplace_table(
-                queue, tmp_path, dim=dim, q=q_order, tag=f"pde_{int(adaptive)}"
+            tbl = shared_table_cache(
+                dim, "Laplace", q_order, root_extent=2.0, queue=queue
             )
             n_pts = int(tree.nsources)
             rng = np.random.default_rng(100 + 10 * dim + int(adaptive))
@@ -356,7 +356,7 @@ def test_pde_conforming_and_native_fmm_batch_parity(
     w3, tree3, trav3 = _build_mesh(
         ctx, queue, dim=3, q=4, level=2, adaptive=False
     )
-    tbl3 = _build_laplace_table(queue, tmp_path, dim=3, q=4, tag="fp32")
+    tbl3 = shared_table_cache(3, "Laplace", 4, root_extent=2.0, queue=queue)
     rhos3 = rng.standard_normal((5, int(tree3.nsources))).astype(np.float32)
     sws3 = (rhos3 * w3[None, :]).astype(np.float32)
     ti3 = _make_sumpy_tree_indep(ctx, sk.LaplaceKernel(3), conforming=True)
@@ -458,7 +458,7 @@ def test_pde_conforming_and_native_fmm_batch_parity(
     gc.collect()
 
 
-def test_list1_implicit_bd_batch_parity(fp64_queue, tmp_path) -> None:
+def test_list1_implicit_bd_batch_parity(fp64_queue, shared_table_cache) -> None:
     """Verify implicit B2/B3 batched List-1 matches single-RHS execution."""
     queue = fp64_queue
     ctx = queue.context
@@ -466,7 +466,7 @@ def test_list1_implicit_bd_batch_parity(fp64_queue, tmp_path) -> None:
     w2, tree2, trav2 = _build_mesh(
         ctx, queue, dim=2, q=q_order, level=2, adaptive=False
     )
-    tbl = _build_laplace_table(queue, tmp_path, dim=2, q=q_order, tag="impb2")
+    tbl = shared_table_cache(2, "Laplace", q_order, root_extent=2.0, queue=queue)
     ti = _make_sumpy_tree_indep(ctx, sk.LaplaceKernel(2), conforming=False)
     wrangler = FPNDSumpyExpansionWrangler(
         ti,

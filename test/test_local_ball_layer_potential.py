@@ -16,6 +16,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import math
 from functools import lru_cache
 from pathlib import Path
@@ -68,6 +69,42 @@ def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
     """Create a module-shared FP64 OpenCL context and command queue."""
     ctx = create_fp64_context_or_skip()
     return ctx, cl.CommandQueue(ctx)
+
+
+@lru_cache(maxsize=4)
+def _cached_circle_mesh_2d(n_panels: int, quad_order: int, radius: float = 1.0):
+    return make_circle_mesh_2d(
+        n_panels=n_panels, quad_order=quad_order, radius=radius
+    )
+
+
+@lru_cache(maxsize=4)
+def _cached_star_mesh_2d(
+    n_panels: int, quad_order: int, n_petals: int = 5, amplitude: float = 0.3
+):
+    return make_star_curve_mesh_2d(
+        n_panels=n_panels,
+        quad_order=quad_order,
+        n_petals=n_petals,
+        amplitude=amplitude,
+    )
+
+
+@lru_cache(maxsize=4)
+def _cached_sphere_mesh_3d(panels_per_face_side: int, quad_order: int):
+    return make_sphere_mesh_3d(
+        panels_per_face_side=panels_per_face_side, quad_order=quad_order
+    )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_local_ball_module_caches():
+    yield
+    _cached_circle_mesh_2d.cache_clear()
+    _cached_star_mesh_2d.cache_clear()
+    _cached_sphere_mesh_3d.cache_clear()
+    _cl_ctx_queue.cache_clear()
+    gc.collect()
 
 
 def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
@@ -181,7 +218,7 @@ def test_2d_circle_analytic_eigenfunctions_high_accuracy(
     if not native_c_available():
         pytest.skip("Native-C backend required")
     _, queue = _cl_ctx_queue()
-    mesh = make_circle_mesh_2d(n_panels=48, quad_order=16, radius=1.0)
+    mesh = _cached_circle_mesh_2d(48, 16, 1.0)
     theta = np.arctan2(mesh.nodes[:, 1], mesh.nodes[:, 0])
     sigma = np.cos(mode_m * theta)
 
@@ -245,9 +282,7 @@ def test_2d_star_greens_identity_mode_parity_and_mrhs(
     if not native_c_available():
         pytest.skip("Native-C backend required")
     _, queue = _cl_ctx_queue()
-    star = make_star_curve_mesh_2d(
-        n_panels=48, quad_order=16, n_petals=5, amplitude=0.3
-    )
+    star = _cached_star_mesh_2d(48, 16, 5, 0.3)
     x0 = np.array([2.2, 1.6], dtype=np.float64)
     u, dudn = _greens_data_2d(star.nodes, star.normals, kernel_type, param, x0)
 
@@ -339,7 +374,7 @@ def test_3d_sphere_eigenfunctions_and_greens_identity(
         pytest.skip("Native-C backend required")
     _, queue = _cl_ctx_queue()
     # 12 * 4^2 * 8^2 = 12,288 nodes -> < 1e-6 accuracy across all PDEs
-    sph = make_sphere_mesh_3d(panels_per_face_side=4, quad_order=8)
+    sph = _cached_sphere_mesh_3d(4, 8)
     assert abs(float(np.sum(sph.quad_weights)) - 4.0 * math.pi) < 1e-11
 
     x0 = np.array([2.2, -1.6, 1.9], dtype=np.float64)
@@ -404,7 +439,7 @@ def test_3d_sphere_and_torus_stokeslet_and_greens() -> None:
     _, queue = _cl_ctx_queue()
 
     # 1. Unit sphere Stokeslet: both cheb_direct and proxy_windowed + MRHS K=3
-    sph = make_sphere_mesh_3d(panels_per_face_side=4, quad_order=8)
+    sph = _cached_sphere_mesh_3d(4, 8)
     c_vec = np.tile(np.array([1.0, -0.5, 0.25]), (sph.n_nodes, 1))
     mrhs_f = np.stack([c_vec, sph.normals, 0.5 * c_vec + sph.normals], axis=-1)
 

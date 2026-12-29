@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import inspect
 import sys
 import tempfile
 from functools import lru_cache
@@ -51,10 +52,7 @@ from volumential._runtime.native_c_backend import (
     clear_native_c_cache,
     native_c_available,
 )
-from volumential.fmm._exp_m2l_native_c import (
-    all_exp_native_c_schedules,
-    clear_exp_native_c_cache,
-)
+from volumential.fmm._exp_m2l_native_c import clear_exp_native_c_cache
 from volumential.fmm.exp_m2l import ExpM2LConfig, make_exp_m2l_solver
 from volumential.fmm.native_driver import (
     build_native_fmm_plan,
@@ -68,6 +66,10 @@ from volumential.fmm.taylor_m2l import (
     make_taylor_m2l_solver,
 )
 from volumential.fmm.taylor_m2l._native_c import (
+    _sched_from_spec,
+    _spec_e2e_precomp,
+    _spec_l2p,
+    _spec_p2m,
     all_taylor_native_c_schedules,
     clear_taylor_native_c_cache,
 )
@@ -87,6 +89,7 @@ pytestmark = pytest.mark.skipif(
     not native_c_available(),
     reason="No working C99 compiler available for backend='loopty-c'",
 )
+FULL = pytest.mark.full_accuracy
 
 
 def _malloc_trim() -> None:
@@ -119,10 +122,11 @@ def _trim_all_caches() -> None:
         ):
             continue
         for obj in vars(mod).values():
-            cache_clear = getattr(obj, "cache_clear", None)
-            if callable(cache_clear):
-                with contextlib.suppress(Exception):
-                    cache_clear()
+            if inspect.getattr_static(obj, "cache_clear", None) is not None:
+                cache_clear = getattr(obj, "cache_clear", None)
+                if callable(cache_clear):
+                    with contextlib.suppress(Exception):
+                        cache_clear()
     with contextlib.suppress(Exception):
         from loopty.backends.opencl import clear_compiled_cache
 
@@ -138,6 +142,7 @@ def _trim_all_caches() -> None:
 
 _NFT_CACHE: dict[tuple[Any, ...], Any] = {}
 _NFT_TMPDIR_HOLDER: list[tempfile.TemporaryDirectory[str]] = []
+_PROBLEM_CACHE: dict[tuple[Any, ...], tuple[Any, np.ndarray, np.ndarray]] = {}
 
 
 def _get_near_field_table(
@@ -148,10 +153,19 @@ def _get_near_field_table(
     q_order: int,
     kern: Any,
     ekw: dict[str, Any],
+    shared_table_cache: Any = None,
 ) -> Any:
     """Build or fetch a cached near-field table suitable for PDE-conforming tests."""
     tree = plan.traversal.tree
     is_yukawa = isinstance(kern, sk.YukawaKernel)
+    if not is_yukawa and shared_table_cache is not None:
+        return shared_table_cache(
+            dim,
+            "Laplace",
+            q_order,
+            root_extent=float(tree.root_extent),
+            queue=queue,
+        )
     if is_yukawa:
         tboxes = np.asarray(
             to_host(queue, plan.traversal.target_boxes), dtype=np.int64
@@ -198,9 +212,7 @@ def _get_near_field_table(
             for lv in levels
         ]
     else:
-        tbl, _ = tm.get_table(
-            dim, "Laplace", q_order=q_order, queue=queue, build_config=cfg
-        )
+        tbl, _ = tm.get_table(dim, "Laplace", q_order=q_order, queue=queue)
     _NFT_CACHE[key] = tbl
     return tbl
 
@@ -209,6 +221,7 @@ def _get_near_field_table(
 def _wave11d_module_teardown():
     """Keep pytest-xdist worker RSS bounded after Wave-11d tests finish."""
     yield
+    _PROBLEM_CACHE.clear()
     _NFT_CACHE.clear()
     while _NFT_TMPDIR_HOLDER:
         _NFT_TMPDIR_HOLDER.pop().cleanup()
@@ -308,6 +321,9 @@ def _build_volume_problem(
     adaptive: bool,
 ) -> tuple[Any, np.ndarray, np.ndarray]:
     """Build a 2D or 3D uniform/adaptive 2:1 volume mesh, plan, and density."""
+    key = (id(queue), dim, q_order, level, adaptive)
+    if key in _PROBLEM_CACHE:
+        return _PROBLEM_CACHE[key]
     actx = PyOpenCLArrayContext(queue)
     mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
     mesh = mesh_cls(q_order, level, a=-1.0, b=1.0, queue=queue)
@@ -344,7 +360,9 @@ def _build_volume_problem(
             dtype=np.float64,
         )
     fw_user = np.ascontiguousarray(f_user * w_np, dtype=np.float64)
-    return plan, fw_user, f_user
+    res = (plan, fw_user, f_user)
+    _PROBLEM_CACHE[key] = res
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -352,28 +370,31 @@ def _build_volume_problem(
 # ---------------------------------------------------------------------------
 
 
-def test_wave11d_schedules_isl_discharged() -> None:
-    """Verify 0 REFUTED ISL facts for all TaylorM2L, ExpM2L, and PDE schedules."""
-    for dt in (np.float64, np.float32):
-        taylor_scheds = all_taylor_native_c_schedules(dt)
-        exp_scheds = all_exp_native_c_schedules(dt)
-        assert len(taylor_scheds) >= 30
-        assert len(exp_scheds) >= 20
-        for sched in taylor_scheds:
-            _assert_zero_refuted(sched)
-        for sched in exp_scheds:
-            _assert_zero_refuted(sched)
+@pytest.mark.parametrize(
+    "dt", [np.float64, pytest.param(np.float32, marks=FULL)]
+)
+def test_wave11d_schedules_isl_discharged(dt: Any) -> None:
+    """Verify 0 REFUTED ISL facts for TaylorM2L and PDE Native-C schedules.
 
+    Exhaustive ``ExpM2L`` ISL proofs live in ``test_exp_m2l_avx512_opt.py``;
+    here we verify all ``TaylorM2L`` and ``pde_conforming`` Native-C schedules.
+    """
+    taylor_scheds = all_taylor_native_c_schedules(dt)
+    assert len(taylor_scheds) >= 30
+    for sched in taylor_scheds:
+        _assert_zero_refuted(sched)
+
+    for pde_dt in (np.float64, np.float32) if dt is np.float64 else (dt,):
         for knl in (
             pde_kernels.pde_extract_modes,
             pde_kernels.pde_extract_modes_box_scale,
         ):
-            k = knl.specialize(T_val=dt)
+            k = knl.specialize(T_val=pde_dt)
             _assert_zero_refuted(
                 Schedule(k, target="c").parallel(k.out.b).with_host_isa()
             )
 
-        k_stream = pde_kernels.pde_stream_case_list1.specialize(T_val=dt)
+        k_stream = pde_kernels.pde_stream_case_list1.specialize(T_val=pde_dt)
         _assert_zero_refuted(
             Schedule(k_stream, target="c")
             .expand_reduction(k_stream.u_H)
@@ -385,10 +406,18 @@ def test_wave11d_schedules_isl_discharged() -> None:
             pde_kernels.pde_list1_svd_project,
             pde_kernels.pde_list1_svd_reconstruct,
         ):
-            k_svd = knl_svd.specialize(T_val=dt, tile_b=4)
+            k_svd = knl_svd.specialize(T_val=pde_dt, tile_b=4)
             _assert_zero_refuted(
                 Schedule(k_svd, target="c").parallel(k_svd.g).with_host_isa()
             )
+    if dt is np.float64:
+        dt32 = np.dtype(np.float32)
+        for spec in (
+            _spec_p2m(dt32),
+            _spec_e2e_precomp(dt32),
+            _spec_l2p(dt32, True),
+        ):
+            _assert_zero_refuted(_sched_from_spec(spec))
 
 
 def test_wave11d_zero_opencl_helper_positive_control(
@@ -531,6 +560,7 @@ def test_wave11d_taylor_1d_parity_uniform_and_adaptive(
 def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
     adaptive: bool,
     monkeypatch: pytest.MonkeyPatch,
+    shared_table_cache: Any,
 ) -> None:
     """Verify 2D uniform & adaptive 2:1 TaylorM2L parity and 0 OpenCL launches."""
     _, queue = _cl_ctx_queue()
@@ -549,7 +579,13 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
     for kern, ekw, mode, prec, tol, parity_tol in pde_cases:
         in_dt = np.float64 if prec == "fp64" else np.float32
         tbl = _get_near_field_table(
-            queue, plan, dim=2, q_order=q_order, kern=kern, ekw=ekw
+            queue,
+            plan,
+            dim=2,
+            q_order=q_order,
+            kern=kern,
+            ekw=ekw,
+            shared_table_cache=shared_table_cache,
         )
         s_cl = make_taylor_m2l_solver(
             queue,
@@ -601,7 +637,13 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
     if not adaptive:
         # Regression: streamed non-orbit 2D Laplace (stream threshold 0)
         tbl_2d = _get_near_field_table(
-            queue, plan, dim=2, q_order=q_order, kern=sk.LaplaceKernel(2), ekw={}
+            queue,
+            plan,
+            dim=2,
+            q_order=q_order,
+            kern=sk.LaplaceKernel(2),
+            ekw={},
+            shared_table_cache=shared_table_cache,
         )
         stream_pde_cfg = {
             "orbit_resident_tables": False,
@@ -710,6 +752,7 @@ def test_wave11d_taylor_2d_parity_uniform_adaptive_and_pde_conforming(
 def test_wave11d_taylor_3d_parity_uniform_adaptive_and_zero_opencl_launches(
     adaptive: bool,
     monkeypatch: pytest.MonkeyPatch,
+    shared_table_cache: Any,
 ) -> None:
     """Verify 3D uniform & adaptive 2:1 TaylorM2L parity, drive_native_fmm,
     and 0 OpenCL launches on warm solves.
@@ -732,7 +775,13 @@ def test_wave11d_taylor_3d_parity_uniform_adaptive_and_zero_opencl_launches(
     for kern, ekw, mode, prec, tol, parity_tol in pde_cases:
         in_dt = np.float64 if prec == "fp64" else np.float32
         tbl = _get_near_field_table(
-            queue, plan, dim=3, q_order=q_order, kern=kern, ekw=ekw
+            queue,
+            plan,
+            dim=3,
+            q_order=q_order,
+            kern=kern,
+            ekw=ekw,
+            shared_table_cache=shared_table_cache,
         )
         s_cl = make_taylor_m2l_solver(
             queue,
@@ -833,6 +882,7 @@ def test_wave11d_taylor_3d_parity_uniform_adaptive_and_zero_opencl_launches(
 def test_wave11d_exp_m2l_3d_parity_uniform_adaptive_and_zero_opencl_launches(
     adaptive: bool,
     monkeypatch: pytest.MonkeyPatch,
+    shared_table_cache: Any,
 ) -> None:
     """Verify 3D uniform & adaptive 2:1 ExpM2L parity across precision tiers,
     direct vs merge-shift, Yukawa, drive_native_fmm, and 0 OpenCL launches.
@@ -854,7 +904,13 @@ def test_wave11d_exp_m2l_3d_parity_uniform_adaptive_and_zero_opencl_launches(
     for kern, ekw, prec, tol, merge_shift, parity_tol in cases:
         in_dt = np.float64 if prec == "fp64" else np.float32
         tbl = _get_near_field_table(
-            queue, plan, dim=3, q_order=q_order, kern=kern, ekw=ekw
+            queue,
+            plan,
+            dim=3,
+            q_order=q_order,
+            kern=kern,
+            ekw=ekw,
+            shared_table_cache=shared_table_cache,
         )
         s_cl = make_exp_m2l_solver(
             queue,

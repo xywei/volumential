@@ -12,6 +12,7 @@ of the Kelvin displacement and of the Stokes stress.
 from __future__ import annotations
 
 import csv
+import functools
 import itertools
 import math
 import pathlib
@@ -57,6 +58,27 @@ REFERENCE_DIR = pathlib.Path(__file__).resolve().parent / "reference_data"
 
 needs_compiler = pytest.mark.skipif(
     not native_c_available(), reason="needs a C compiler")
+FULL = pytest.mark.full_accuracy
+
+# Distinct 3D symmetry orbits; remaining MEMBERS_3D entries are axis permutations.
+_FACE_ORBIT_REPS_3D = frozenset({
+    "Laplace",
+    "Laplace-Dx",
+    "Biharmonic",
+    "Biharmonic-Dx",
+    "Biharmonic-Dxx",
+    "Biharmonic-Dxy",
+    "Biharmonic-Dxxx",
+    "Biharmonic-Dxxy",
+    "Biharmonic-Dxyz",
+})
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_identity_family_test_caches():
+    yield
+    _references.cache_clear()
+    _case_targets.cache_clear()
 
 
 def displacement_kernel(j: int, k: int, mu: float, nu: float) -> Kernel:
@@ -208,7 +230,13 @@ def test_accurate_gauss_rule(m):
 
 
 @needs_compiler
-@pytest.mark.parametrize("name", MEMBERS_3D)
+@pytest.mark.parametrize(
+    "name",
+    [
+        name if name in _FACE_ORBIT_REPS_3D else pytest.param(name, marks=FULL)
+        for name in MEMBERS_3D
+    ],
+)
 def test_face_methods_agree(name):
     """Gauss in either in-face axis, and the recurrences, on the same faces."""
     rng = np.random.default_rng(5)
@@ -224,6 +252,7 @@ def test_face_methods_agree(name):
         assert np.abs(faces[2] - faces[0]).max() < 1e-12 * scale
 
 
+@functools.cache
 def _references(
     dim: int, name: str, q: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -244,6 +273,7 @@ def _references(
             np.array([float(rec[column]) for rec in records]))
 
 
+@functools.cache
 def _case_targets(dim: int, q: int) -> np.ndarray:
     from volumential.tables.table import NearFieldInteractionTable
 

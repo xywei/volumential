@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import inspect
 import math
 import sys
 import tempfile
@@ -103,10 +104,11 @@ def _wave12b_module_teardown():
         if mod is None or not mod_name.startswith("volumential.fmm.taylor_m2l."):
             continue
         for obj in vars(mod).values():
-            cc = getattr(obj, "cache_clear", None)
-            if callable(cc):
-                with contextlib.suppress(Exception):
-                    cc()
+            if inspect.getattr_static(obj, "cache_clear", None) is not None:
+                cc = getattr(obj, "cache_clear", None)
+                if callable(cc):
+                    with contextlib.suppress(Exception):
+                        cc()
     _cl_ctx_queue.cache_clear()
     gc.collect()
     _malloc_trim()

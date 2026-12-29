@@ -24,7 +24,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
-from conftest import create_table_build_queue_or_skip
 
 import sumpy.kernel as sk
 
@@ -166,12 +165,31 @@ def _displacement_derivative_values(functions, dim, axes, mu, nu):
 # {{{ the recipes
 
 
+@functools.cache
+def _identity_base(dim, name, q):
+    return build_identity_table(dim, name, q)[0]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_module_caches():
+    yield
+    _identity_base.cache_clear()
+    _base_expression.cache_clear()
+    _symbols.cache_clear()
+
+
+@functools.cache
 def _symbols(dim):
     import sympy as sp
 
     names = {f"d{a}": sp.Symbol(f"d{a}", real=True) for a in range(dim)}
     names |= {"mu": sp.Symbol("mu", positive=True), "nu": sp.Symbol("nu", real=True)}
     return names
+
+
+@functools.cache
+def _base_expression(dim, name):
+    return _expression(_base_kernel(dim, name), _symbols(dim))
 
 
 def _expression(knl, names):
@@ -250,7 +268,7 @@ def test_the_recipe_is_the_kernels_expression(family, dim, axes):
     coefficients = {name: c for name, c in coefficients.items()
                     if sp.simplify(c) != 0}
     difference = _expression(knl, names) - sum(
-        c * _expression(_base_kernel(dim, name), names)
+        c * _base_expression(dim, name)
         for name, c in coefficients.items())
     assert sp.simplify(sp.together(difference)) == 0
 
@@ -503,12 +521,21 @@ if ElasticityStress is not None:
         (ElasticityStress(3, 0, 1, 0), {"mu": 1.7, "nu": 0.3})]
 
 
-@pytest.mark.parametrize("which", range(len(DUFFY_KERNELS)))
-def test_the_tables_agree_with_duffy(tmp_path, which):
+_DUFFY_FULL_INDICES = {5, 13, 18}
+
+
+@pytest.mark.parametrize(
+    "which",
+    [
+        pytest.param(i, marks=FULL) if i in _DUFFY_FULL_INDICES else i
+        for i in range(len(DUFFY_KERNELS))
+    ],
+)
+def test_the_tables_agree_with_duffy(fp64_queue, tmp_path, which):
     knl, arguments = DUFFY_KERNELS[which]
     dim, level = knl.dim, 1
     q = 2 if dim == 2 else 1
-    queue = create_table_build_queue_or_skip()
+    queue = fp64_queue
     request = {"sumpy_knl": knl, "kernel_extra_kwargs": arguments,
                "source_box_level": level}
     config = DuffyBuildConfig(regular_quad_order=40, radial_quad_order=121)
@@ -556,7 +583,7 @@ def test_tables_match_high_precision_references(dim, q):
             want = _displacement_derivative_values(functions, dim, axes, *constants)
             kernels += [(Target(k, inner), want), (Source(k, inner), -want)]
     recipes = [find_recipe(knl) for knl, _ in kernels]
-    bases = {name: build_identity_table(dim, name, q)[0]
+    bases = {name: _identity_base(dim, name, q)
              for name in {name for r in recipes for name in r.base_tables}}
     ids = _references(dim, q)[0]
     for (knl, want), recipe in zip(kernels, recipes, strict=True):
@@ -572,7 +599,12 @@ def test_the_stress_of_the_displacement_table(dim, q):
     # from the tables of the displacement's derivatives
     mu, nu = 1.7, 0.3
     lame = _lame(mu, nu)
-    table = functools.cache(lambda knl: _full(build_recipe_table(knl, q)[0]))
+
+    @functools.cache
+    def table(knl):
+        recipe = find_recipe(knl)
+        bases = {name: _identity_base(dim, name, q) for name in recipe.base_tables}
+        return _full(assemble_recipe_table(recipe, knl, q, bases)[0])
 
     def slope(i, k, axis):
         return table(Target(axis, kelvin_displacement(dim, i, k, **lame)))
@@ -782,8 +814,8 @@ def test_other_dtypes_are_casts(tmp_path, dtype):
                 got, ref.get_reduced_table_data()[1].astype(dtype))
 
 
-def test_a_duffy_record_is_replaced_once(tmp_path, caplog):
-    queue = create_table_build_queue_or_skip()
+def test_a_duffy_record_is_replaced_once(fp64_queue, tmp_path, caplog):
+    queue = fp64_queue
     request = {"sumpy_knl": Stresslet(2, 0, 0, 0),
                "kernel_extra_kwargs": {"mu": 1.7}}
     config = DuffyBuildConfig(regular_quad_order=6, radial_quad_order=21)
