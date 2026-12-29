@@ -124,7 +124,8 @@ def test_native_c_backend_delegates_to_loopty_and_guards_overflow(
     with pytest.raises(OverflowError, match="int32"):
         ncb.gather_leaf_particles_native_c(src, bad_idx)
 
-    # 3. Verify #400 OverflowError guard on ragged Rows.offsets int64 narrowing
+    # 3. Verify ragged Rows.offsets are natively 64-bit under loopty>=0.19.0
+    #    (no int32 narrowing overflow) and Rows.values still guard int64 -> int32.
     n_rows, n_vals = dims("n_rows_ov n_vals_ov")
     rag = Ragged("rag_ov")
 
@@ -142,13 +143,25 @@ def test_native_c_backend_delegates_to_loopty_and_guards_overflow(
     rk = ncb.compile_native_c_kernel(
         _ragged_sum, lambda s: s.parallel(_ragged_sum.r).with_host_isa()
     )
+    off_params = [p for p in rk.c_params if p.name.startswith("off_")]
+    assert off_params and all(p.dtype == np.dtype(np.int64) for p in off_params)
     bad_rows = Rows(
         values=np.array([0], dtype=np.int32),
         offsets=np.array([0, 1 << 31], dtype=np.int64),
     )
-    with pytest.raises(OverflowError, match="int32"):
+    with pytest.raises(ValueError, match="offsets"):
         rk(
             idx=bad_rows,
+            vals=np.ones(2, dtype=np.float64),
+            out=np.zeros(1, dtype=np.float64),
+        )
+    bad_vals_rows = Rows(
+        values=np.array([1 << 31], dtype=np.int64),
+        offsets=np.array([0, 1], dtype=np.int64),
+    )
+    with pytest.raises(OverflowError, match="int32"):
+        rk(
+            idx=bad_vals_rows,
             vals=np.ones(2, dtype=np.float64),
             out=np.zeros(1, dtype=np.float64),
         )

@@ -621,7 +621,7 @@ wheels = [
 
 [[package]]
 name = "loopty"
-version = "0.18.1"
+version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "islpy" },
@@ -630,9 +630,9 @@ dependencies = [
     { name = "numpy" },
     { name = "pymbolic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6b/84/695da18303f8734a22e3be375a3ea572a7d38f7c2b24229b177c8010fbed/loopty-0.18.1.tar.gz", hash = "sha256:d1316a6d7439f96d4ce6415a76b4b977c1c60f0c989cbd460fd6d25c88d9714e", size = 6424957, upload-time = "2026-12-28T15:11:59.26Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/33/6c/7c032b39a8429749316e0ba356ba04659bcc1d2f0faba5f7ea842106ed3c/loopty-0.19.0.tar.gz", hash = "sha256:a3d54872b778cb54c61f241303ccbcba4deff6c9e5dcb2c5f3ab38efcd770c03", size = 6593849, upload-time = "2026-12-28T17:59:11.689Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/50/7151d255afbf089643258c6e6f0240ff1a61c048ce495a719bbd903fc8bc/loopty-0.18.1-py3-none-any.whl", hash = "sha256:8cfdbc3cb908a3b73896fae33a994c58e629042eec17747e4e4cf74180080f6c", size = 3439737, upload-time = "2026-12-28T15:11:57.187Z" },
+    { url = "https://files.pythonhosted.org/packages/22/bc/ab9d1b3790d760f12f6a86dbea0b5b6c1ba9dcd7baa1007d27b46296cef2/loopty-0.19.0-py3-none-any.whl", hash = "sha256:bcd45d5494d5239590ad582f5caab49308f2e629fdfe44986a46668f227e986f", size = 3652372, upload-time = "2026-12-28T17:59:09.973Z" },
 ]
 
 [[package]]
@@ -1819,7 +1819,7 @@ requires-dist = [
     { name = "filelock", marker = "extra == 'test'" },
     { name = "gmsh-interop", marker = "extra == 'bie'", git = "https://github.com/inducer/gmsh_interop.git?rev=0250c1eff69bf17b2d1e9b296163f2aef5cdbda5" },
     { name = "interrogate", marker = "extra == 'doc'" },
-    { name = "loopty", specifier = ">=0.18.1" },
+    { name = "loopty", specifier = ">=0.19.0" },
     { name = "loopy", marker = "extra == 'gpu'", git = "https://github.com/inducer/loopy.git?rev=8807bdd42344ef619106866f8f41908e1a461a6f" },
     { name = "meshmode", marker = "extra == 'bie'", git = "https://github.com/inducer/meshmode.git?rev=fa2d5450a42468ef31b9b8f420e2514465ba7a5c" },
     { name = "modepy", specifier = ">=2026.1" },

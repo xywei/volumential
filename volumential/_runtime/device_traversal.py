@@ -502,7 +502,7 @@ def device_morton_encode_3d_kernel(
         out_vals[i] = i
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def radix_histogram_8bit_kernel(
     keys: Arr[Fin[n_pts_d], np.int64],
     hist: Arr[Fin[n_bins_d], Fin[n_blocks_d], np.int32],
@@ -557,7 +557,7 @@ def blelloch_add_offsets_i32_kernel(
             data[i] = data[i] + block_offsets[b]
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def radix_compute_pos_8bit_kernel(
     in_keys: Arr[Fin[n_pts_d], np.int64],
     offsets: Arr[Fin[n_bins_d], Fin[n_blocks_d], np.int32],
@@ -699,7 +699,7 @@ def karras_scatter_parents_side_kernel(
             internal_parent[c] = i
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def karras_resolve_oct_rep_kernel(
     k_delta: Arr[Fin[n_int_d], np.int32],
     k_parent: Arr[Fin[n_int_d], np.int32],
@@ -728,7 +728,7 @@ def karras_resolve_oct_rep_kernel(
             out_rep[i] = lm.where((cur > 0) & (plev == out_lev[i]), par_s, cur)
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def karras_count_octree_boxes_kernel(
     k_lev: Arr[Fin[n_int_d], np.int32],
     k_rep: Arr[Fin[n_int_d], np.int32],
@@ -810,7 +810,7 @@ def karras_emit_octree_boxes_kernel(
             out_ends[idx, k] = hi64
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def octree_gather_and_geom_kernel(
     order: Arr[Fin[n_boxes_d], Fin[n_boxes_d]],
     raw_levels: Arr[Fin[n_boxes_d], np.int32],
@@ -863,11 +863,11 @@ def octree_gather_and_geom_kernel(
         out_child_octant[b] = lm.cast(oct_val, np.int32)
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def octree_link_parents_kernel(
     box_levels: Arr[Fin[n_boxes_d], Fin[n_lev_d]],
     box_starts: Arr[Fin[n_boxes_d], np.int64],
-    child_octant: Arr[Fin[n_boxes_d], Fin[n_ch_d]],
+    child_octant: Arr[Fin[n_boxes_d], Fin[8]],
     level_starts: Arr[Fin[n_lev_d], np.int32],
     out_parents: Arr[Fin[n_boxes_d], np.int32],
     out_child_flat_slot: Arr[Fin[n_boxes_d], np.int32],
@@ -940,7 +940,7 @@ def reorder_points_kernel(
 # {{{ Stage 2 Loopty @kernels: Top-Down Colleague[3^d] Table & Zero-CSR Queries
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def colleague_build_level_kernel(
     level_boxes: Arr[Fin[n_lev_boxes_d], Fin[n_boxes_d]],
     parents: Arr[Fin[n_boxes_d], Fin[n_boxes_d]],
@@ -971,7 +971,7 @@ def colleague_build_level_kernel(
             colleagues_out[i, s] = lm.where(p_ok & (ch > 0), ch, -1)
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def colleague_list1_case_kernel(
     leaf_ids: Arr[Fin[n_leaves_d], Fin[n_boxes_d]],
     box_levels: Arr[Fin[n_boxes_d], np.int32],
@@ -1031,7 +1031,7 @@ def colleague_list1_case_kernel(
             out_hit_sbox[i] = -1
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def colleague_list2_query_kernel(
     query_boxes: Arr[Fin[n_query_d], Fin[n_boxes_d]],
     box_levels: Arr[Fin[n_boxes_d], np.int32],
@@ -1069,7 +1069,7 @@ def colleague_list2_query_kernel(
 # {{{ Stage 3 Loopty @kernels: 32-Lane Cooperative Fused Dual-Tree Walk (Bonsai++)
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def coop_ballot_mac_step_kernel(
     target_leaves: Arr[Fin[n_leaves_d], Fin[n_boxes_d]],
     box_centers: Arr[Fin[dim_d], Fin[n_boxes_d], np.float64],
@@ -1235,7 +1235,7 @@ def coop_ballot_mac_step_kernel(
                 )
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def fused_p2p_laplace_3d_kernel(
     target_pts: Arr[Fin[n_query_d], Distinct[Fin[n_pts_d]]],
     pt_leaf_slot: Arr[Fin[n_query_d], Fin[n_leaves_d]],
@@ -1360,7 +1360,7 @@ def fused_p2p_laplace_3d_kernel(
                     )
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def fused_p2p_laplace_2d_kernel(
     target_pts: Arr[Fin[n_query_d], Distinct[Fin[n_pts_d]]],
     pt_leaf_slot: Arr[Fin[n_query_d], Fin[n_leaves_d]],
@@ -1462,7 +1462,7 @@ def fused_p2p_laplace_2d_kernel(
                     )
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def fused_m2p_laplace_3d_kernel(
     target_pts: Arr[Fin[n_query_d], Distinct[Fin[n_pts_d]]],
     pt_leaf_slot: Arr[Fin[n_query_d], Fin[n_leaves_d]],
@@ -1599,7 +1599,7 @@ def fused_m2p_laplace_3d_kernel(
                     pot[pi] = pot[pi] + work_st[qi, 6] * work_st[qi, 13]
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def fused_m2p_laplace_2d_kernel(
     target_pts: Arr[Fin[n_query_d], Distinct[Fin[n_pts_d]]],
     pt_leaf_slot: Arr[Fin[n_query_d], Fin[n_leaves_d]],

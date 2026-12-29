@@ -349,7 +349,7 @@ def morton_hash_slot_kernel(
             out_h0[i] = 0
 
 
-@kernel
+@kernel(non_polyhedral=True)
 def morton_hash_lookup_kernel(
     query_keys: Arr[Fin[n_items], np.int64],
     query_h0: Arr[Fin[n_items], np.int32],
