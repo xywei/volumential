@@ -115,8 +115,8 @@ def barycentric_lagrange_matrix(
     exact = np.isclose(delta, 0.0, atol=1e-15)
     with np.errstate(divide="ignore", invalid="ignore"):
         inv_delta = np.where(exact, 0.0, 1.0 / delta)
-    num = inv_delta * bary_w[None, :]
-    mat = num / np.sum(num, axis=1, keepdims=True)
+        num = inv_delta * bary_w[None, :]
+        mat = num / np.sum(num, axis=1, keepdims=True)
     if np.any(exact):
         rows, cols = np.where(exact)
         mat[rows, :] = 0.0
@@ -1256,9 +1256,9 @@ def make_2d_curved_corner() -> PolygonCurve2D:
     return PolygonCurve2D(
         name="2d_curved_asymmetric_lens",
         corners=(corner_r, corner_l),
-        interior_target=(0.05, 0.04),
-        near_corner_target=(a - 1e-6, 0.0),
-        exterior_source=(0.75, 0.65),
+        interior_target=np.array([0.05, 0.04], dtype=float),
+        near_corner_target=np.array([a - 1e-6, 0.0], dtype=float),
+        exterior_source=np.array([0.75, 0.65], dtype=float),
     )
 
 
@@ -1344,6 +1344,45 @@ class _Corner2DCompression:
     a_lap: np.ndarray | None
     n_deep: int
     n_outer: int
+    pb_block: Any | None = None
+    pb_tip_radius: float = 0.0
+
+
+def _corner_2d_opening_and_ratio(
+    corner: CornerCluster2D,
+) -> tuple[float, float]:
+    """Return interior opening angle ``omega`` and arm-length ratio ``L_l/L_r``.
+
+    Uses exact local arm tangents at ``s = 0`` so ``arm_right`` (CCW leaving
+    side) maps to ``side0`` and ``arm_left`` (CW arriving side) maps to
+    ``side1`` with ``aspect_ratio = speed_left / speed_right``.
+    """
+    eps = 1e-7
+    s_probe = np.array([0.0, eps], dtype=float)
+    pl, _, spl, _ = corner.arm_left.eval_fn(s_probe)
+    pr, _, spr, _ = corner.arm_right.eval_fn(s_probe)
+    tl = pl[1] - pl[0]
+    tr = pr[1] - pr[0]
+    ang_l = math.atan2(float(tl[1]), float(tl[0]))
+    ang_r = math.atan2(float(tr[1]), float(tr[0]))
+    opening = (ang_l - ang_r) % (2.0 * math.pi)
+    if opening <= 0.0 or opening >= 2.0 * math.pi:
+        raise ValueError(f"Degenerate 2D corner opening angle {opening}")
+    ratio = float(spl[0]) / max(float(spr[0]), 1e-300)
+    return float(opening), ratio
+
+
+def _swap_lr_perm_2d(order: int) -> np.ndarray:
+    """Index permutation between ``[C_right, C_left, B_right, B_left]`` and
+    ``[C_left, C_right, B_left, B_right]``."""
+    return np.concatenate(
+        [
+            np.arange(order, 2 * order),
+            np.arange(0, order),
+            np.arange(3 * order, 4 * order),
+            np.arange(2 * order, 3 * order),
+        ]
+    )
 
 
 def _compress_single_corner_2d_fast(
@@ -1353,16 +1392,100 @@ def _compress_single_corner_2d_fast(
     pde: str,
     param: float,
     use_doubling: bool = True,
+    *,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-15,
+    outer_shells: int | None = None,
 ) -> _Corner2DCompression:
-    """Compress one 2D corner via hybrid Redheffer doubling + outer Schur steps."""
+    """Compress one 2D corner via Redheffer doubling or a power-band core."""
     if n_sub < 2:
         raise ValueError("n_sub must be >= 2 for buffered-shell RCIP")
+    if basis not in ("dyadic_rcip", "power_band"):
+        raise ValueError(
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+        )
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     p2, pw2 = _build_2side_step_ops(order)
     n_sh = 2 * order
 
     _, _, _, curv_test = _eval_corner_shell_2d(corner, 0.0, 0.5, order)
     is_straight = float(np.max(np.abs(curv_test))) < 1e-13
+
+    if basis == "power_band":
+        from volumential.fmm.corner_power_band import (
+            CornerOptions,
+            build_power_band_corner_operator,
+        )
+
+        opening, ratio_lr = _corner_2d_opening_and_ratio(corner)
+        pb_blk = build_power_band_corner_operator(
+            opening,
+            CornerOptions(
+                basis="power_band",
+                band=power_band,
+                power_tol=power_tol,
+                kind="dirichlet",
+                n_coarse=order,
+                outer_shells=0,
+            ),
+            panel_ordering="rcip_3d",
+            aspect_ratio=ratio_lr,
+        )
+        perm = _swap_lr_perm_2d(order)
+        r_pb = pb_blk.compressed_inverse[np.ix_(perm, perm)].astype(dtype)
+
+        if outer_shells is not None:
+            m_outer = max(0, int(outer_shells))
+        elif is_straight and pde == "laplace":
+            m_outer = 2
+        elif is_straight:
+            r_split = 4e-7 / max(param, 1e-12)
+            m_outer = max(2, min(n_sub - 1, math.ceil(-math.log2(r_split))))
+        else:
+            m_outer = min(n_sub - 1, 22)
+
+        tip_rad = 2.0 ** (-m_outer)
+        r_cb = r_pb.copy()
+        outer_steps_pb: list[tuple[np.ndarray, np.ndarray, float, float]] = []
+        rad = 0.5 * tip_rad
+        for _ in range(m_outer):
+            p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, rad, order)
+            p_b, n_b, w_b, _ = _eval_corner_shell_2d(
+                corner, rad, 2.0 * rad, order
+            )
+            p_o, n_o, w_o, _ = _eval_corner_shell_2d(
+                corner, 2.0 * rad, 4.0 * rad, order
+            )
+            p_cb = np.vstack([p_c, p_b])
+            n_cb = np.vstack([n_c, n_b])
+            w_cb = np.concatenate([w_c, w_b])
+            k_cb_o = -2.0 * (
+                dlp_kernel_2d(p_cb, p_o, n_o, pde, param) * w_o[None, :]
+            )
+            k_o_cb = -2.0 * (
+                dlp_kernel_2d(p_o, p_cb, n_cb, pde, param) * w_cb[None, :]
+            )
+            d_oo = _eval_2d_self_shell_mat(
+                corner, 2.0 * rad, 4.0 * rad, order, pde, param
+            )
+            m_oo = np.eye(n_sh, dtype=dtype) - 2.0 * d_oo
+            r_cb, x2 = schur_rcip_step(r_cb, k_cb_o, k_o_cb, m_oo, p2, pw2)
+            outer_steps_pb.append((x2, k_cb_o, 2.0 * rad, 4.0 * rad))
+            rad *= 2.0
+
+        return _Corner2DCompression(
+            r_cb=r_cb,
+            m_base=np.eye(2 * n_sh, dtype=dtype),
+            r_base=r_pb,
+            outer_steps=outer_steps_pb,
+            q_pows=[],
+            a_lap=None,
+            n_deep=0,
+            n_outer=m_outer,
+            pb_block=pb_blk,
+            pb_tip_radius=tip_rad,
+        )
 
     if use_doubling and is_straight:
         if pde == "laplace":
@@ -1494,11 +1617,12 @@ def _eval_2d_shell_close(
     """Evaluate 2D DLP contribution of one shell with Newton + split-``sinh``."""
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     u_out = np.zeros(len(targets), dtype=dtype)
-    s_nodes, w_s = gl_panel(order, sa, sb)
+    panel_order = len(sig_sh) // 2
+    s_nodes, w_s = gl_panel(panel_order, sa, sb)
     du = sb - sa
 
     for arm_idx, arm in enumerate((corner.arm_left, corner.arm_right)):
-        sig_arm = sig_sh[arm_idx * order : (arm_idx + 1) * order]
+        sig_arm = sig_sh[arm_idx * panel_order : (arm_idx + 1) * panel_order]
         pos_s, nrm_s, sp_s, _ = arm.eval_fn(s_nodes)
         p_end, _, _, _ = arm.eval_fn(np.array([sa, sb]))
         panel_len = float(np.sum(w_s * sp_s))
@@ -1589,13 +1713,20 @@ def solve_2d_corner_recursive_rcip(
     use_doubling: bool = True,
     near_corner_target: np.ndarray | None = None,
     rtol: float = 1e-13,
+    *,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-15,
+    outer_shells: int | None = None,
 ) -> RecursiveRCIP2DResult:
-    """Solve a 2D Dirichlet BIE via Redheffer-doubled RCIP and close evaluation.
+    """Solve a 2D Dirichlet BIE via Redheffer-doubled or power-band RCIP.
 
     Uses exact Redheffer star-product doubling on scale-invariant straight
-    corners (and on deep asymptotic sub-levels of Yukawa/Helmholtz), solving the
-    compressed coarse system in GMRES and reconstructing fine shell densities
-    with split-``sinh`` barycentric evaluation down to :math:`10^{-6} h`.
+    corners (and on deep asymptotic sub-levels of Yukawa/Helmholtz), or
+    opt-in ``basis="power_band"`` as the terminal innermost block inside
+    ``outer_shells`` dyadic RCIP shells, solving the compressed coarse system
+    in GMRES and reconstructing fine shell densities with split-``sinh``
+    barycentric evaluation down to :math:`10^{-6} h`.
 
     Parameters:
         curve: Closed 2D piecewise-smooth boundary specification.
@@ -1604,10 +1735,21 @@ def solve_2d_corner_recursive_rcip(
         order: Gauss-Legendre order per panel.
         n_sub: Total dyadic refinement depth toward each corner (default ``64``).
         use_doubling: If ``True``, accelerate scale-invariant/deep levels via
-            Redheffer binary squaring.
+            Redheffer binary squaring (ignored when ``basis="power_band"``).
         near_corner_target: Optional override for the near-corner evaluation
             point.
         rtol: GMRES relative tolerance.
+        basis: Corner basis choice: ``"dyadic_rcip"`` (default) or
+            ``"power_band"`` (uses a universal fixed-band-of-powers terminal
+            block inside ``outer_shells`` outer dyadic shells).
+        power_band: Power range ``(beta_min, beta_max)`` when
+            ``basis="power_band"`` (default ``(0.5, 50.0)``).
+        power_tol: Truncation tolerance for the power-band basis (default
+            ``1e-15``).
+        outer_shells: Optional number of outer dyadic shells wrapped around the
+            terminal power-band block (defaults to ``2`` for straight Laplace,
+            asymptotic cutoff for Yukawa/Helmholtz, and ``16`` for curved
+            corners).
 
     Returns:
         :class:`RecursiveRCIP2DResult` with accuracy, timing, and compression
@@ -1629,7 +1771,16 @@ def solve_2d_corner_recursive_rcip(
 
     for corner in curve.corners:
         comp = _compress_single_corner_2d_fast(
-            corner, order, n_sub, pde, param, use_doubling=use_doubling
+            corner,
+            order,
+            n_sub,
+            pde,
+            param,
+            use_doubling=use_doubling,
+            basis=basis,
+            power_band=power_band,
+            power_tol=power_tol,
+            outer_shells=outer_shells,
         )
         comp_list.append(comp)
         pc, nc, wc, _ = _eval_corner_shell_2d(corner, 0.0, 0.5, order)
@@ -1709,7 +1860,42 @@ def solve_2d_corner_recursive_rcip(
             shells_c.append((sa, sb, sig_o))
             tilde_cur = p2 @ tilde_cur[:n_sh] - k_cb_o @ sig_o
 
-        if comp.n_deep > 0:
+        if comp.pb_block is not None:
+            perm = _swap_lr_perm_2d(order)
+            tip_r = comp.pb_tip_radius
+            # Expand real and (if complex Helmholtz) imaginary parts cleanly
+            if np.iscomplexobj(tilde_cur):
+                exp_re = comp.pb_block.expand(
+                    tilde_cur[perm].real, corner_radius=tip_r
+                )
+                exp_im = comp.pb_block.expand(
+                    tilde_cur[perm].imag, corner_radius=tip_r
+                )
+                expanded_pb = [
+                    (b0, a0, c0, v0 + 1j * v1)
+                    for (b0, a0, c0, v0), (_, _, _, v1) in zip(
+                        exp_re, exp_im, strict=True
+                    )
+                ]
+            else:
+                expanded_pb = comp.pb_block.expand(
+                    tilde_cur[perm], corner_radius=tip_r
+                )
+            # Pair branch 1 (arm_left, reversed from CCW to ascending s) and
+            # branch 0 (arm_right, already ascending s) per radial interval
+            ar_pb = float(comp.pb_block.aspect_ratio)
+            for idx_p in range(0, len(expanded_pb), 2):
+                _, r_lo_l, r_hi_l, v_left_ccw = expanded_pb[idx_p]
+                _, r_lo_r, r_hi_r, v_right = expanded_pb[idx_p + 1]
+                s_lo = r_lo_r
+                s_hi = r_hi_r
+                if s_hi <= 1e-16 * tip_r:
+                    continue
+                # Undo aspect_ratio scaling on branch 1 interval check
+                _ = (r_lo_l / ar_pb, r_hi_l / ar_pb)
+                sig_pair = np.concatenate([v_left_ccw[::-1], v_right])
+                shells_c.append((s_lo, s_hi, sig_pair))
+        elif comp.n_deep > 0:
             assert comp.a_lap is not None
 
             def _get_r(
@@ -2230,8 +2416,17 @@ def _solve_3d_lens_recursive_rcip(
     x_src: np.ndarray,
     rtol: float,
     extra_targets: np.ndarray | None = None,
+    *,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12,
+    power_outer_shells: int | None = None,
 ) -> RecursiveRCIP3DEdgeResult:
     """Azimuthal Fourier-mode buffered-shell Schur RCIP + Newton close eval."""
+    if basis not in ("dyadic_rcip", "power_band"):
+        raise ValueError(
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+        )
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     t0 = time.perf_counter()
     n_modes = n_phi // 2 + 1
@@ -2272,24 +2467,59 @@ def _solve_3d_lens_recursive_rcip(
         out[:, p_u:, p_u:] = bpp
         return out
 
-    h0 = u_edge * (2.0 ** (-n_sub))
-    d_cc = _sh(0.0, h0, 0.0, h0, same=True)
-    d_cb = _sh(0.0, h0, h0, 2.0 * h0, adj=True)
-    d_bc = _sh(h0, 2.0 * h0, 0.0, h0, adj=True)
-    d_bb = _sh(h0, 2.0 * h0, h0, 2.0 * h0, same=True)
-
-    m_base = np.zeros((n_modes, 2 * n_sh, 2 * n_sh), dtype=dtype)
-    r_cb = np.zeros((n_modes, 2 * n_sh, 2 * n_sh), dtype=dtype)
     eye_2s = np.eye(2 * n_sh, dtype=dtype)
     eye_s = np.eye(n_sh, dtype=dtype)
-    for m in range(n_modes):
-        d_b = np.block([[d_cc[m], d_cb[m]], [d_bc[m], d_bb[m]]])
-        m_base[m] = eye_2s - 2.0 * d_b
-        r_cb[m] = np.linalg.inv(m_base[m])
+    use_pb_lens = basis == "power_band"
+    pb_blk_lens: Any | None = None
+    if use_pb_lens:
+        from volumential.fmm.corner_power_band import (
+            CornerOptions,
+            build_power_band_corner_operator,
+        )
+
+        n_outer_lens = (
+            min(n_sub - 1, 10)
+            if power_outer_shells is None
+            else max(0, int(power_outer_shells))
+        )
+        h0 = u_edge * (2.0 ** (-(n_outer_lens + 1)))
+        pb_blk_lens = build_power_band_corner_operator(
+            2.0 * lens.alpha,
+            CornerOptions(
+                basis="power_band",
+                band=power_band,
+                power_tol=power_tol,
+                kind="dirichlet",
+                n_coarse=p_u,
+                outer_shells=2,
+            ),
+            panel_ordering="rcip_3d",
+            aspect_ratio=1.0,
+        )
+        r_pb_base = pb_blk_lens.compressed_inverse.astype(dtype)
+        m_base = np.broadcast_to(eye_2s, (n_modes, 2 * n_sh, 2 * n_sh)).copy()
+        r_cb = np.broadcast_to(
+            r_pb_base, (n_modes, 2 * n_sh, 2 * n_sh)
+        ).copy()
+        n_steps_lens = n_outer_lens
+    else:
+        h0 = u_edge * (2.0 ** (-n_sub))
+        d_cc = _sh(0.0, h0, 0.0, h0, same=True)
+        d_cb = _sh(0.0, h0, h0, 2.0 * h0, adj=True)
+        d_bc = _sh(h0, 2.0 * h0, 0.0, h0, adj=True)
+        d_bb = _sh(h0, 2.0 * h0, h0, 2.0 * h0, same=True)
+
+        m_base = np.zeros((n_modes, 2 * n_sh, 2 * n_sh), dtype=dtype)
+        r_cb = np.zeros((n_modes, 2 * n_sh, 2 * n_sh), dtype=dtype)
+        for m in range(n_modes):
+            d_b = np.block([[d_cc[m], d_cb[m]], [d_bc[m], d_bb[m]]])
+            m_base[m] = eye_2s - 2.0 * d_b
+            r_cb[m] = np.linalg.inv(m_base[m])
+        n_steps_lens = n_sub - 1
 
     recon: list[tuple[np.ndarray, np.ndarray, float, float]] = []
     rad = h0
-    for _ in range(n_sub - 1):
+    for _ in range(n_steps_lens):
         d_c_o = _sh(0.0, rad, 2.0 * rad, 4.0 * rad, adj=False)
         d_b_o = _sh(rad, 2.0 * rad, 2.0 * rad, 4.0 * rad, adj=True)
         d_o_c = _sh(2.0 * rad, 4.0 * rad, 0.0, rad, adj=False)
@@ -2404,15 +2634,61 @@ def _solve_3d_lens_recursive_rcip(
         fine_shells.append((oa, ob, sig_o_phys.reshape(n_phi, 2, p_u)))
         tilde_hat = next_hat
 
-    sig_b_hat = np.zeros((n_phi, 2 * n_sh), dtype=np.complex128)
-    for k_freq in range(n_phi):
-        m_idx = min(k_freq, n_phi - k_freq)
-        sig_b_hat[k_freq] = np.linalg.solve(m_base[m_idx], tilde_hat[k_freq])
-    sig_b_phys = np.fft.ifft(sig_b_hat, axis=0)
-    if dtype is np.float64:
-        sig_b_phys = sig_b_phys.real
-    fine_shells.append((h0, 2.0 * h0, sig_b_phys[:, n_sh:].reshape(n_phi, 2, p_u)))
-    fine_shells.append((0.0, h0, sig_b_phys[:, :n_sh].reshape(n_phi, 2, p_u)))
+    if pb_blk_lens is not None:
+        # Expand terminal power-band modal densities on [0, 2*h0] into fine
+        # dyadic panels down to machine scale for exact close-to-edge eval.
+        tilde_phys = np.fft.ifft(tilde_hat, axis=0)
+        if dtype is np.float64:
+            tilde_phys = tilde_phys.real
+        pb_exp_all: list[list[tuple[int, float, float, np.ndarray]]] = []
+        for ip in range(n_phi):
+            if np.iscomplexobj(tilde_phys):
+                e_re = pb_blk_lens.expand(
+                    tilde_phys[ip].real, corner_radius=2.0 * h0
+                )
+                e_im = pb_blk_lens.expand(
+                    tilde_phys[ip].imag, corner_radius=2.0 * h0
+                )
+                pb_exp_all.append(
+                    [
+                        (b0, a0, c0, v0 + 1j * v1)
+                        for (b0, a0, c0, v0), (_, _, _, v1) in zip(
+                            e_re, e_im, strict=True
+                        )
+                    ]
+                )
+            else:
+                pb_exp_all.append(
+                    pb_blk_lens.expand(tilde_phys[ip], corner_radius=2.0 * h0)
+                )
+        n_pb_pairs = len(pb_exp_all[0]) // 2
+        for idx_p in range(n_pb_pairs):
+            _, ua_b, ub_b, v0_s1 = pb_exp_all[0][2 * idx_p]
+            if ub_b <= 1e-16 * (2.0 * h0):
+                continue
+            n_q_p = len(v0_s1)
+            sig_pair = np.empty((n_phi, 2, n_q_p), dtype=dtype)
+            for ip in range(n_phi):
+                # branch 1 = lower cap (-1, reversed from CCW), branch 0 = upper (+1)
+                sig_pair[ip, 0] = pb_exp_all[ip][2 * idx_p + 1][3]
+                sig_pair[ip, 1] = pb_exp_all[ip][2 * idx_p][3][::-1]
+            fine_shells.append((ua_b, ub_b, sig_pair))
+    else:
+        sig_b_hat = np.zeros((n_phi, 2 * n_sh), dtype=np.complex128)
+        for k_freq in range(n_phi):
+            m_idx = min(k_freq, n_phi - k_freq)
+            sig_b_hat[k_freq] = np.linalg.solve(
+                m_base[m_idx], tilde_hat[k_freq]
+            )
+        sig_b_phys = np.fft.ifft(sig_b_hat, axis=0)
+        if dtype is np.float64:
+            sig_b_phys = sig_b_phys.real
+        fine_shells.append(
+            (h0, 2.0 * h0, sig_b_phys[:, n_sh:].reshape(n_phi, 2, p_u))
+        )
+        fine_shells.append(
+            (0.0, h0, sig_b_phys[:, :n_sh].reshape(n_phi, 2, p_u))
+        )
 
     sol_phys = np.fft.ifft(sol_hat, axis=0)
     if dtype is np.float64:
@@ -2429,7 +2705,8 @@ def _solve_3d_lens_recursive_rcip(
         val = dtype(0.0)
         sy = lens.arc_scale
         for ua, ub, sig_p2u in fine_shells:
-            un, wn = gl_panel(p_u, ua, ub)
+            p_loc = sig_p2u.shape[2]
+            un, wn = gl_panel(p_loc, ua, ub)
             du = ub - ua
             for ic, cap in enumerate((+1, -1)):
                 sig_pu = sig_p2u[:, ic, :]  # (n_phi, p_u)
@@ -3187,15 +3464,22 @@ def build_2d_wedge_rcip_block(
     *,
     include_unwind: bool = True,
     use_doubling: bool = True,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12,
+    power_outer_shells: int = 2,
 ) -> WedgeRCIPBlock:
-    """Build a ``sinh``-integrated, Redheffer-doubled 2D wedge RCIP block.
+    """Build a ``sinh``-integrated Redheffer-doubled or power-band 2D wedge block.
 
     Constructs the exact scale-invariant 2D Laplace double-layer RCIP operator
     for two straight arms meeting at interior angle ``theta_rad`` with
     arm-length ratio ``gamma = L_- / L_+``. Using batched ``sinh`` quadrature
     for opposite-arm near-vertex interactions eliminates Gauss-Legendre node
     aliasing poles so Chebyshev interpolation in ``theta`` converges
-    geometrically to ``< 1e-11`` in 12 nodes.
+    geometrically to ``< 1e-11`` in 12 nodes. When ``basis="power_band"``,
+    replaces the deep dyadic tail with the universal fixed-band-of-powers
+    operator from :mod:`volumential.fmm.corner_power_band` without choosing
+    ``n_deep`` or hardcoding wedge exponents.
 
     Parameters:
         theta_rad: Interior dihedral angle in radians (in ``(0, 2*pi)``).
@@ -3207,6 +3491,13 @@ def build_2d_wedge_rcip_block(
             reconstruction.
         use_doubling: If ``True``, compute ``r_cb`` via exact Redheffer binary
             squaring in :math:`O(\\log n_{\\mathrm{deep}})` star products.
+        basis: ``"dyadic_rcip"`` (default) or ``"power_band"``.
+        power_band: Power range ``(beta_min, beta_max)`` when
+            ``basis="power_band"`` (default ``(0.5, 50.0)``).
+        power_tol: Truncation tolerance for ``basis="power_band"`` (default
+            ``1e-12``).
+        power_outer_shells: Outer dyadic Gauss shells wrapped around the
+            terminal power-band block (default ``2``).
 
     Returns:
         :class:`WedgeRCIPBlock` containing ``r_cb``, ``k_2d_coarse``, and
@@ -3216,6 +3507,10 @@ def build_2d_wedge_rcip_block(
         raise ValueError(f"n_deep must be >= 2, got {n_deep}")
     if gamma <= 0.0:
         raise ValueError(f"gamma must be positive, got {gamma}")
+    if basis not in ("dyadic_rcip", "power_band"):
+        raise ValueError(
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+        )
 
     half = 0.5 * float(theta_rad)
     ch = math.cos(half)
@@ -3279,7 +3574,31 @@ def build_2d_wedge_rcip_block(
 
     r_stack: np.ndarray | None = None
     n_stars = 0
-    if include_unwind:
+    if basis == "power_band":
+        from volumential.fmm.corner_power_band import (
+            CornerOptions,
+            build_power_band_corner_operator,
+        )
+
+        blk_pb = build_power_band_corner_operator(
+            float(theta_rad),
+            CornerOptions(
+                basis="power_band",
+                band=power_band,
+                power_tol=power_tol,
+                kind="dirichlet",
+                n_coarse=p_u,
+                outer_shells=int(power_outer_shells),
+            ),
+            panel_ordering="rcip_3d",
+            aspect_ratio=float(gamma),
+        )
+        r_cb = blk_pb.compressed_inverse
+        if include_unwind:
+            r_stack = np.broadcast_to(
+                r_cb, (n_levels + 1, 2 * n_sh, 2 * n_sh)
+            ).copy()
+    elif include_unwind:
         r_stack_arr = np.empty((n_levels + 1, 2 * n_sh, 2 * n_sh), dtype=float)
         r_stack_arr[0] = r_base
         r_cur = r_base
@@ -3438,6 +3757,10 @@ def build_chebyshev_wedge_rcip_table(
     m_gamma: int | None = None,
     include_unwind: bool = True,
     use_doubling: bool = True,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12,
+    power_outer_shells: int = 2,
 ) -> ChebyshevWedgeRCIPTable:
     """Build a Chebyshev-in-``theta`` (or ``(theta, log(gamma))``) RCIP table.
 
@@ -3459,6 +3782,11 @@ def build_chebyshev_wedge_rcip_table(
             for downward density reconstruction.
         use_doubling: If ``True``, use Redheffer binary squaring when
             ``include_unwind=False``.
+        basis: ``"dyadic_rcip"`` (default) or ``"power_band"``.
+        power_band: Power range ``(beta_min, beta_max)`` for
+            ``basis="power_band"``.
+        power_tol: Truncation tolerance for ``basis="power_band"``.
+        power_outer_shells: Outer dyadic shells around the power-band tip.
 
     Returns:
         :class:`ChebyshevWedgeRCIPTable` ready for barycentric interpolation.
@@ -3505,6 +3833,10 @@ def build_chebyshev_wedge_rcip_table(
                 n_deep,
                 include_unwind=include_unwind,
                 use_doubling=use_doubling,
+                basis=basis,
+                power_band=power_band,
+                power_tol=power_tol,
+                power_outer_shells=power_outer_shells,
             )
             r_grid[it, ig] = blk.r_cb
             k2_grid[it, ig] = blk.k_2d_coarse
@@ -4094,7 +4426,8 @@ class RidgeChebyshevRCIPOperator:
             w[: 2 * n_sh] = self.apply_r_deep(v[: 2 * n_sh])
             return v + self.k_circ @ w
 
-        linop = LinearOperator(
+        linop_cls: Any = LinearOperator
+        linop = linop_cls(
             (n_coarse, n_coarse), matvec=_matvec, dtype=dtype
         )
 
@@ -4302,14 +4635,18 @@ def build_3d_ridge_chebyshev_rcip_operator(
     residual_correction: bool = True,
     include_unwind: bool = True,
     cheb_table: ChebyshevWedgeRCIPTable | None = None,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12,
+    power_outer_shells: int = 2,
 ) -> RidgeChebyshevRCIPOperator:
     """Assemble the hybrid top-``l_top`` + deep Chebyshev-in-``theta`` operator.
 
     Keeps the top ``l_top`` true-3D curved graded panels explicitly in the
     coarse system (preserving exact 3D curvature and azimuthal coupling) while
     compressing the remaining ``n_sub - l_top`` deep dyadic shells via
-    Chebyshev barycentric interpolation of Redheffer-doubled 2D normal-plane
-    wedge RCIP blocks.
+    Chebyshev barycentric interpolation of Redheffer-doubled or power-band 2D
+    normal-plane wedge RCIP blocks.
 
     Parameters:
         surf: :class:`VariableDihedralRidge3D` surface geometry.
@@ -4331,6 +4668,12 @@ def build_3d_ridge_chebyshev_rcip_operator(
             high-order close evaluation down to :math:`10^{-8} h`.
         cheb_table: Optional precomputed :class:`ChebyshevWedgeRCIPTable` to
             reuse across PDEs or solves at identical ``(p_u, n_deep)``.
+        basis: Transverse wedge basis: ``"dyadic_rcip"`` (default) or
+            ``"power_band"``.
+        power_band: Power range ``(beta_min, beta_max)`` for
+            ``basis="power_band"``.
+        power_tol: Truncation tolerance for ``basis="power_band"``.
+        power_outer_shells: Outer dyadic shells around the power-band tip.
 
     Returns:
         :class:`RidgeChebyshevRCIPOperator` ready for single- or multi-source
@@ -4362,6 +4705,10 @@ def build_3d_ridge_chebyshev_rcip_operator(
             m_gamma=m_gamma,
             include_unwind=include_unwind,
             use_doubling=True,
+            basis=basis,
+            power_band=power_band,
+            power_tol=power_tol,
+            power_outer_shells=power_outer_shells,
         )
     else:
         table = cheb_table
@@ -4460,6 +4807,10 @@ def solve_3d_ridge_chebyshev_rcip(
     rtol: float = 1e-13,
     extra_targets: np.ndarray | None = None,
     cheb_table: ChebyshevWedgeRCIPTable | None = None,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12,
+    power_outer_shells: int = 2,
 ) -> RecursiveRCIP3DEdgeResult:
     """Solve the variable-dihedral curved ridge via hybrid Chebyshev RCIP.
 
@@ -4486,6 +4837,12 @@ def solve_3d_ridge_chebyshev_rcip(
         rtol: GMRES relative tolerance.
         extra_targets: Optional ``(m, 3)`` array of additional interior targets.
         cheb_table: Optional precomputed :class:`ChebyshevWedgeRCIPTable`.
+        basis: Transverse wedge basis: ``"dyadic_rcip"`` (default) or
+            ``"power_band"``.
+        power_band: Power range ``(beta_min, beta_max)`` for
+            ``basis="power_band"``.
+        power_tol: Truncation tolerance for ``basis="power_band"``.
+        power_outer_shells: Outer dyadic shells around the power-band tip.
 
     Returns:
         :class:`RecursiveRCIP3DEdgeResult` with accuracy and explicit
@@ -4509,6 +4866,10 @@ def solve_3d_ridge_chebyshev_rcip(
         residual_correction=residual_correction,
         include_unwind=True,
         cheb_table=cheb_table,
+        basis=basis,
+        power_band=power_band,
+        power_tol=power_tol,
+        power_outer_shells=power_outer_shells,
     )
     return op.solve_for_source(
         x_src,
@@ -4535,8 +4896,13 @@ def solve_3d_curved_edge_recursive_rcip(
     m_gamma: int | None = None,
     residual_correction: bool = True,
     cheb_table: ChebyshevWedgeRCIPTable | None = None,
+    *,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12,
+    power_outer_shells: int | None = None,
 ) -> RecursiveRCIP3DEdgeResult:
-    """Solve a 3D curved-edge Dirichlet BIE via recursive Schur RCIP and close eval.
+    """Solve a 3D curved-edge Dirichlet BIE via recursive Schur or power-band RCIP.
 
     Parameters:
         geometry: :class:`SphericalLens3D` or :class:`VariableDihedralRidge3D`.
@@ -4562,6 +4928,14 @@ def solve_3d_curved_edge_recursive_rcip(
         residual_correction: Whether to retain smooth 3D remainder ``K_3d - K_2d``
             on the deep panels when ``setup_mode="chebyshev_hybrid"``.
         cheb_table: Optional precomputed :class:`ChebyshevWedgeRCIPTable`.
+        basis: Across-edge terminal basis: ``"dyadic_rcip"`` (default) or
+            ``"power_band"``.
+        power_band: Power range ``(beta_min, beta_max)`` for
+            ``basis="power_band"``.
+        power_tol: Truncation tolerance for ``basis="power_band"``.
+        power_outer_shells: Outer dyadic shells around the terminal power-band
+            block (defaults to ``min(n_sub - 1, 10)`` for
+            :class:`SphericalLens3D` and ``2`` for wedge blocks).
 
     Returns:
         :class:`RecursiveRCIP3DEdgeResult` with accuracy and compression data.
@@ -4588,9 +4962,13 @@ def solve_3d_curved_edge_recursive_rcip(
             x_src=x_src,
             rtol=rtol,
             extra_targets=extra_targets,
+            basis=basis,
+            power_band=power_band,
+            power_tol=power_tol,
+            power_outer_shells=power_outer_shells,
         )
 
-    if setup_mode == "chebyshev_hybrid":
+    if setup_mode == "chebyshev_hybrid" or basis == "power_band":
         return solve_3d_ridge_chebyshev_rcip(
             geometry,
             pde=pde,
@@ -4607,6 +4985,12 @@ def solve_3d_curved_edge_recursive_rcip(
             rtol=rtol,
             extra_targets=extra_targets,
             cheb_table=cheb_table,
+            basis=basis,
+            power_band=power_band,
+            power_tol=power_tol,
+            power_outer_shells=(
+                2 if power_outer_shells is None else int(power_outer_shells)
+            ),
         )
     if setup_mode != "exact_coupled":
         raise ValueError(f"Unsupported setup_mode: {setup_mode!r}")
@@ -4771,10 +5155,10 @@ class RecursiveRCIP3DVertexResult:
 
 
 def _make_flat_vertex_face(
-    origin: Sequence[float],
-    e1: Sequence[float],
-    e2: Sequence[float],
-    normal: Sequence[float],
+    origin: Sequence[float] | np.ndarray,
+    e1: Sequence[float] | np.ndarray,
+    e2: Sequence[float] | np.ndarray,
+    normal: Sequence[float] | np.ndarray,
     plane_id: int,
 ) -> VertexFace3D:
     """Construct a flat parallelogram :class:`VertexFace3D` on ``[0, 1]^2``."""
@@ -5439,6 +5823,139 @@ def make_recursive_ball_octant_domain(
     )
 
 
+def _make_bilinear_flat_face(
+    v00: np.ndarray,
+    v10: np.ndarray,
+    v11: np.ndarray,
+    v01: np.ndarray,
+    normal: np.ndarray,
+    plane_id: int,
+) -> VertexFace3D:
+    """Construct a flat bilinear quad :class:`VertexFace3D` anchored at ``v00``."""
+    p00 = np.asarray(v00, dtype=float)
+    p10 = np.asarray(v10, dtype=float)
+    p11 = np.asarray(v11, dtype=float)
+    p01 = np.asarray(v01, dtype=float)
+    n_v = np.asarray(normal, dtype=float)
+    n_v = n_v / float(np.linalg.norm(n_v))
+    e1 = p10 - p00
+    e2 = p01 - p00
+    d12 = p11 - p10 - p01 + p00
+
+    def _eval(
+        u: np.ndarray, v: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ub, vb = np.broadcast_arrays(
+            np.asarray(u, dtype=float), np.asarray(v, dtype=float)
+        )
+        pos = (
+            p00
+            + ub[..., None] * e1
+            + vb[..., None] * e2
+            + (ub * vb)[..., None] * d12
+        )
+        du = e1 + vb[..., None] * d12
+        dv = e2 + ub[..., None] * d12
+        jac = np.linalg.norm(np.cross(du, dv), axis=-1)
+        nrm = np.broadcast_to(n_v, pos.shape).copy()
+        return pos, nrm, jac
+
+    return VertexFace3D(
+        eval_fn=_eval,
+        plane_id=plane_id,
+        flat_geom=None,
+        plane_info=(p00, n_v),
+    )
+
+
+def make_recursive_tetrahedron_domain(
+    p_coarse: int = 8,
+    near_vertex_distance: float = 1e-5,
+) -> RecursiveVertexDomain3D:
+    """Construct a skewed 3D tetrahedron decomposed into 4 vertex clusters.
+
+    Splits each of the 4 non-orthogonal triangular faces around its barycenter
+    and edge midpoints into 3 exact flat bilinear quads anchored at the
+    incident vertices, covering the closed tetrahedron with zero gaps or
+    overlap and distinct non-orthogonal dihedral angles (53--78 degrees).
+
+    Parameters:
+        p_coarse: Smooth-patch coarse Gauss-Legendre order on each face.
+        near_vertex_distance: Physical distance from the sharp apex ``(0,0,0)``
+            for ``near_vertex_target``.
+
+    Returns:
+        :class:`RecursiveVertexDomain3D` instance.
+    """
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.25, 0.90, 0.0],
+            [0.30, 0.25, 0.85],
+        ],
+        dtype=float,
+    )
+    centroid = np.mean(verts, axis=0)
+    # 4 triangular faces: vertex triples
+    tri_faces = [
+        (0, 2, 1),
+        (0, 1, 3),
+        (1, 2, 3),
+        (2, 0, 3),
+    ]
+    vert_faces: list[list[VertexFace3D]] = [[] for _ in range(4)]
+    coarse_patches: list[SmoothCoarsePatch3D] = []
+
+    for f_id, (i0, i1, i2) in enumerate(tri_faces):
+        a, b, c = verts[i0], verts[i1], verts[i2]
+        nrm = np.cross(b - a, c - a)
+        nrm = nrm / float(np.linalg.norm(nrm))
+        if float(np.dot(nrm, a - centroid)) < 0.0:
+            nrm = -nrm
+        m_tri = (a + b + c) / 3.0
+        e_ab = 0.5 * (a + b)
+        e_bc = 0.5 * (b + c)
+        e_ca = 0.5 * (c + a)
+        tri_quads = [
+            (i0, _make_bilinear_flat_face(a, e_ab, m_tri, e_ca, nrm, f_id)),
+            (i1, _make_bilinear_flat_face(b, e_bc, m_tri, e_ab, nrm, f_id)),
+            (i2, _make_bilinear_flat_face(c, e_ca, m_tri, e_bc, nrm, f_id)),
+        ]
+        for vi, qf in tri_quads:
+            vert_faces[vi].append(qf)
+            coarse_patches.append(
+                SmoothCoarsePatch3D(
+                    eval_fn=qf.eval_fn,
+                    p_coarse=p_coarse,
+                    plane_id=f_id,
+                )
+            )
+
+    clusters = tuple(
+        VertexCluster3D(
+            kind="vertex",
+            faces=tuple(vert_faces[vi]),
+            anchor=verts[vi].copy(),
+            congruence_key=f"skew_tet_v{vi}",
+            scale_invariant=False,
+        )
+        for vi in range(4)
+    )
+    inward = centroid - verts[0]
+    inward = inward / float(np.linalg.norm(inward))
+    return RecursiveVertexDomain3D(
+        name="3d_skewed_tetrahedron",
+        clusters=clusters,
+        coarse_patches=tuple(coarse_patches),
+        interior_target=centroid.copy(),
+        near_vertex_target=verts[0] + float(near_vertex_distance) * inward,
+        near_vertex_cluster_idx=0,
+        exterior_source=np.array([-0.45, -0.40, -0.35], dtype=float),
+        window_rho=0.45,
+    )
+
+
 def _eval_face_quad_nodes(
     face: VertexFace3D,
     ua: float,
@@ -5853,6 +6370,288 @@ class _Cluster3DCompression:
     ] = ()
     r_rhs_base: np.ndarray | None = None
     r_rhs_rad: float = 1.0
+    pb_tip_h0: float = 0.0
+    pb_vertex_expand: tuple[Any, ...] | None = None
+
+
+def _edge_cluster_dihedral_and_ratio(
+    cluster: VertexCluster3D,
+) -> tuple[float, float]:
+    """Compute interior dihedral angle and arm ratio of an edge cluster."""
+    u_pr = np.array([0.0, 1e-6], dtype=float)
+    v_pr = np.array([0.5, 0.5], dtype=float)
+    p0, n0, _ = cluster.faces[0].eval_fn(u_pr, v_pr)
+    p1, _n1, _ = cluster.faces[1].eval_fn(u_pr, v_pr)
+    t0 = p0[1] - p0[0]
+    t1 = p1[1] - p1[0]
+    l0 = float(np.linalg.norm(t0))
+    l1 = float(np.linalg.norm(t1))
+    u0 = t0 / max(l0, 1e-300)
+    u1 = t1 / max(l1, 1e-300)
+    cos_th = float(np.clip(np.dot(u0, u1), -1.0, 1.0))
+    angle = math.acos(cos_th)
+    # Interior is on the -n0 side of face 0; if t1 points toward +n0, angle > pi
+    if float(np.dot(u1, n0[0])) > 0.0:
+        angle = 2.0 * math.pi - angle
+    return angle, l1 / max(l0, 1e-300)
+
+
+def _build_3d_vertex_power_band_base(
+    cluster: VertexCluster3D,
+    p_shell: int,
+    p_core: int,
+    edge_cuts: tuple[float, ...],
+    r_tip: float,
+    pde: str,
+    param: float,
+    *,
+    power_band: tuple[float, float] = (0.25, 25.0),
+    power_tol: float = 1e-6,
+) -> tuple[np.ndarray, tuple[Any, ...]]:
+    """Build a radial power-band terminal vertex block on ``[0, 2*r_tip]^2``.
+
+    Discretizes the inner vertex core ``[0, r_tip]^2`` with universal 1D radial
+    power-band nodes on ``(0, 1]`` tensored with angular edge-graded panels,
+    evaluates all cross-face integrals via exact 2D ``sinh_polar_rect_quad``
+    through :func:`_eval_face_quad_block` on fine radial L-shells, and couples
+    with the outer L-shell ``[r_tip, 2*r_tip]^2`` to return the compressed
+    ``(n_c + n_s, n_c + n_s)`` inverse ``r_base`` and expansion handle.
+    """
+    from volumential.fmm.corner_power_band import build_power_band_basis
+
+    dtype = np.complex128 if pde == "helmholtz" else np.float64
+    n_faces = len(cluster.faces)
+    n_fine_lvls = 14
+    pb = build_power_band_basis(
+        band=power_band,
+        tol=power_tol,
+        kind="dirichlet",
+        n_coarse=p_core,
+        include_constant=True,
+        n_fine_per_panel=max(p_shell, 4),
+        n_fine_levels=n_fine_lvls,
+    )
+    n_r = pb.num_nodes
+    p_ang = max(2, min(p_shell, 4))
+    ang_panels = list(pairwise(edge_cuts))
+    gx_e, _ = gl_panel(p_ang, 0.0, 1.0)
+    eta_panels = [a + (b - a) * gx_e for a, b in ang_panels]
+    eta_nodes = np.concatenate(eta_panels)
+    n_eta = len(eta_nodes)
+    n_ang_f = 2 * n_eta
+    n_in_f = n_ang_f * n_r
+    n_inner = n_faces * n_in_f
+
+    # Collocation target points on [0, r_tip]^2 in (face, sector, i_eta, i_r)
+    rr_c = np.broadcast_to(pb.nodes[None, :], (n_eta, n_r))
+    ee_c = np.broadcast_to(eta_nodes[:, None], (n_eta, n_r))
+    u_c_f = np.stack([r_tip * rr_c, r_tip * rr_c * ee_c], axis=0).ravel()
+    v_c_f = np.stack([r_tip * rr_c * ee_c, r_tip * rr_c], axis=0).ravel()
+    tgt_pts_f: list[np.ndarray] = []
+    for f in cluster.faces:
+        pos_f, _, _ = f.eval_fn(u_c_f, v_c_f)
+        tgt_pts_f.append(pos_f)
+    tgt_all = np.vstack(tgt_pts_f)
+
+    # Fine L-shells covering [0, r_tip]^2 down to r_tip * 2^(-n_fine_lvls)
+    fine_quads_1f: list[tuple[float, float, float, float, int]] = []
+    h_min = r_tip * (2.0 ** (-n_fine_lvls))
+    fine_quads_1f.append((0.0, h_min, 0.0, h_min, p_shell))
+    r_cur = h_min
+    for _ in range(n_fine_lvls):
+        r_nxt = 2.0 * r_cur
+        for a, b in ang_panels:
+            fine_quads_1f.append((r_cur * a, r_cur * b, r_cur, r_nxt, p_shell))
+            fine_quads_1f.append((r_cur, r_nxt, r_cur * a, r_cur * b, p_shell))
+        fine_quads_1f.append((r_cur, r_nxt, r_cur, r_nxt, p_shell))
+        r_cur = r_nxt
+
+    # Precompute interpolation E_quad (q^2, n_in_f) for every fine sub-quad
+    e_quads: list[np.ndarray] = []
+    u_gl, _ = gl_panel(p_shell, 0.0, 1.0)
+    for ua, ub, va, vb, qo in fine_quads_1f:
+        uq = ua + (ub - ua) * u_gl
+        vq = va + (vb - va) * u_gl
+        uu, vv = np.meshgrid(uq, vq, indexing="ij")
+        uf = uu.ravel()
+        vf = vv.ravel()
+        rf = np.maximum(np.maximum(uf, vf) / r_tip, 1e-30)
+        ef = np.minimum(uf, vf) / np.maximum(np.maximum(uf, vf), 1e-30)
+        sec_is_1 = uf < vf
+        e_rad = pb.interpolation_matrix(rf)  # (nq, n_r)
+        e_mat = np.zeros((qo * qo, 2, n_eta, n_r), dtype=float)
+        for q_idx in range(qo * qo):
+            sec_q = 1 if sec_is_1[q_idx] else 0
+            ev = float(ef[q_idx])
+            ip_sel = len(ang_panels) - 1
+            for ip_k, (_ea, eb) in enumerate(ang_panels):
+                if ev <= eb + 1e-14:
+                    ip_sel = ip_k
+                    break
+            l_ang = barycentric_lagrange_matrix(
+                eta_panels[ip_sel], np.array([ev])
+            )[0]
+            sl_e = slice(ip_sel * p_ang, (ip_sel + 1) * p_ang)
+            e_mat[q_idx, sec_q, sl_e, :] = l_ang[:, None] * e_rad[q_idx][None, :]
+        e_quads.append(e_mat.reshape(qo * qo, n_in_f))
+
+    # Outer L-shell [r_tip, 2*r_tip]^2
+    q_o = _cluster_shell_quads(
+        "vertex", n_faces, r_tip, 2.0 * r_tip, "shell", edge_cuts, p_shell, p_core
+    )
+    n_s = sum(q[5] * q[5] for q in q_o)
+    o_pts_list: list[np.ndarray] = []
+    o_fids_list: list[int] = []
+    for fi, ua, ub, va, vb, qo in q_o:
+        o_pts_list.append(
+            _eval_face_quad_nodes(cluster.faces[fi], ua, ub, va, vb, qo)[0]
+        )
+        o_fids_list.extend([fi] * (qo * qo))
+    o_pts = np.vstack(o_pts_list)
+    o_fids = np.array(o_fids_list, dtype=int)
+
+    # Assemble [[A_ii, K_io], [K_oi, I + K_oo]] via exact _eval_face_quad_block
+    a_ii = np.eye(n_inner, dtype=dtype)
+    k_oi = np.zeros((n_s, n_inner), dtype=dtype)
+    for fs in range(n_faces):
+        face_s = cluster.faces[fs]
+        col_sl = slice(fs * n_in_f, (fs + 1) * n_in_f)
+        act_ft = [
+            ft
+            for ft in range(n_faces)
+            if ft != fs
+            and not (
+                face_s.plane_id >= 0
+                and cluster.faces[ft].plane_id == face_s.plane_id
+            )
+        ]
+        idx_in_rows = (
+            np.concatenate(
+                [np.arange(ft * n_in_f, (ft + 1) * n_in_f) for ft in act_ft]
+            )
+            if act_ft
+            else np.empty(0, dtype=int)
+        )
+        o_mask = np.array(
+            [
+                int(o_fids[k]) != fs
+                and not (
+                    face_s.plane_id >= 0
+                    and cluster.faces[int(o_fids[k])].plane_id == face_s.plane_id
+                )
+                for k in range(n_s)
+            ],
+            dtype=bool,
+        )
+        idx_o_rows = np.nonzero(o_mask)[0]
+        comb_pts = np.vstack(
+            [
+                tgt_all[idx_in_rows] if len(idx_in_rows) else np.empty((0, 3)),
+                o_pts[idx_o_rows] if len(idx_o_rows) else np.empty((0, 3)),
+            ]
+        )
+        if len(comb_pts) == 0:
+            continue
+        acc = np.zeros((len(comb_pts), n_in_f), dtype=dtype)
+        for (ua, ub, va, vb, qo), e_q in zip(
+            fine_quads_1f, e_quads, strict=True
+        ):
+            blk = -2.0 * _eval_face_quad_block(
+                comb_pts,
+                face_s,
+                ua,
+                ub,
+                va,
+                vb,
+                qo,
+                pde,
+                param,
+                same_quad=False,
+            )
+            acc += blk @ e_q
+        n_ir = len(idx_in_rows)
+        if n_ir > 0:
+            a_ii[idx_in_rows, col_sl] = acc[:n_ir]
+        if len(idx_o_rows) > 0:
+            k_oi[idx_o_rows, col_sl] = acc[n_ir:]
+
+    k_io = np.zeros((n_inner, n_s), dtype=dtype)
+    k_oo = np.zeros((n_s, n_s), dtype=dtype)
+    off_s = 0
+    for fi, ua, ub, va, vb, qo in q_o:
+        nq = qo * qo
+        face_s = cluster.faces[fi]
+        col_sl = slice(off_s, off_s + nq)
+        act_ft = [
+            ft
+            for ft in range(n_faces)
+            if ft != fi
+            and not (
+                face_s.plane_id >= 0
+                and cluster.faces[ft].plane_id == face_s.plane_id
+            )
+        ]
+        if act_ft:
+            idx_in_r = np.concatenate(
+                [np.arange(ft * n_in_f, (ft + 1) * n_in_f) for ft in act_ft]
+            )
+            k_io[idx_in_r, col_sl] = -2.0 * _eval_face_quad_block(
+                tgt_all[idx_in_r], face_s, ua, ub, va, vb, qo, pde, param
+            )
+        o_mask = np.array(
+            [
+                int(o_fids[k]) != fi
+                and not (
+                    face_s.plane_id >= 0
+                    and cluster.faces[int(o_fids[k])].plane_id == face_s.plane_id
+                )
+                for k in range(n_s)
+            ],
+            dtype=bool,
+        )
+        if np.any(o_mask):
+            k_oo[o_mask, col_sl] = -2.0 * _eval_face_quad_block(
+                o_pts[o_mask], face_s, ua, ub, va, vb, qo, pde, param
+            )
+        off_s += nq
+
+    # Prolongation P_core & weighted moment restriction WM_core on [0, r_tip]^2
+    uc, wc = gl_panel(p_core, 0.0, r_tip)
+    n_c_f = p_core * p_core
+    n_c = n_faces * n_c_f
+    wc_2d = np.outer(wc, wc).ravel()
+    lu_c = barycentric_lagrange_matrix(uc, u_c_f)
+    lv_c = barycentric_lagrange_matrix(uc, v_c_f)
+    p_1f = (lu_c[:, :, None] * lv_c[:, None, :]).reshape(n_in_f, n_c_f)
+
+    wm_1f = np.zeros((n_c_f, n_in_f), dtype=float)
+    _, w_gl = gl_panel(p_shell, 0.0, 1.0)
+    for (ua, ub, va, vb, _qo), e_q in zip(fine_quads_1f, e_quads, strict=True):
+        uq = ua + (ub - ua) * u_gl
+        vq = va + (vb - va) * u_gl
+        wq = np.outer((ub - ua) * w_gl, (vb - va) * w_gl).ravel()
+        uu, vv = np.meshgrid(uq, vq, indexing="ij")
+        lu_q = barycentric_lagrange_matrix(uc, uu.ravel())
+        lv_q = barycentric_lagrange_matrix(uc, vv.ravel())
+        l_2d = (lu_q[:, :, None] * lv_q[:, None, :]).reshape(-1, n_c_f)
+        wm_1f += (l_2d.T * wq[None, :]) @ e_q
+    wm_1f = wm_1f / wc_2d[:, None]
+
+    a_star = np.block([[a_ii, k_io], [k_oi, np.eye(n_s, dtype=dtype) + k_oo]])
+    lu_star = lu_factor(a_star)
+    p_full = np.zeros((n_inner + n_s, n_c + n_s), dtype=dtype)
+    wm_full = np.zeros((n_c + n_s, n_inner + n_s), dtype=dtype)
+    for f in range(n_faces):
+        p_full[f * n_in_f : (f + 1) * n_in_f, f * n_c_f : (f + 1) * n_c_f] = p_1f
+        wm_full[f * n_c_f : (f + 1) * n_c_f, f * n_in_f : (f + 1) * n_in_f] = (
+            wm_1f
+        )
+    p_full[n_inner:, n_c:] = np.eye(n_s, dtype=dtype)
+    wm_full[n_c:, n_inner:] = np.eye(n_s, dtype=dtype)
+
+    r_base = wm_full @ lu_solve(lu_star, p_full)
+    expand_rec = (lu_star, p_full, n_inner, n_in_f, fine_quads_1f, e_quads, q_o)
+    return r_base, expand_rec
 
 
 def _compress_cluster_3d(
@@ -5865,8 +6664,17 @@ def _compress_cluster_3d(
     use_doubling: bool = True,
     p_core: int | None = None,
     l_rhs_exact: int = 0,
+    *,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.25, 25.0),
+    power_tol: float = 1e-6,
+    power_outer_shells: int = 2,
 ) -> _Cluster3DCompression:
     """Compress one 3D cluster over ``n_sub`` dyadic levels in O(n_sub) time."""
+    if basis not in ("dyadic_rcip", "power_band"):
+        raise ValueError(
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+        )
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     n_faces = len(cluster.faces)
     pc = p_shell if p_core is None else p_core
@@ -5983,6 +6791,266 @@ def _compress_cluster_3d(
                     diff_only=diff_only,
                 )
         return mat
+
+    # Opt-in power-band terminal core path (strictly isolated from default RCIP)
+    if basis == "power_band":
+        if cluster.kind == "edge" and n_faces == 2:
+            from volumential.fmm.corner_power_band import (
+                CornerOptions,
+                build_power_band_corner_operator,
+            )
+
+            dihed, ratio_e = _edge_cluster_dihedral_and_ratio(cluster)
+            pb_e_blk = build_power_band_corner_operator(
+                dihed,
+                CornerOptions(
+                    basis="power_band",
+                    band=(0.5, 50.0),
+                    power_tol=max(power_tol, 1e-12),
+                    kind="dirichlet",
+                    n_coarse=p_shell,
+                    outer_shells=2,
+                ),
+                panel_ordering="rcip_3d",
+                aspect_ratio=ratio_e,
+            )
+            r_2d = pb_e_blk.compressed_inverse.astype(dtype)
+            # Lift 2D [C0, C1, B0, B1] across-edge R along smooth edge axis v
+            r_pb_e = np.kron(r_2d, np.eye(p_shell, dtype=dtype))
+            m_e = max(0, int(power_outer_shells))
+            if len(edge_cuts) > 2:
+                r_seam = 0.5 * edge_cuts[1]
+                r_cur_e = r_pb_e.copy()
+                rad_e = 0.5 * r_seam * (2.0 ** (-m_e))
+                for _ in range(m_e):
+                    q_c = _cluster_shell_quads(
+                        "edge", n_faces, 0.0, rad_e, "core", edge_cuts, p_shell, pc
+                    )
+                    q_b = _cluster_shell_quads(
+                        "edge",
+                        n_faces,
+                        rad_e,
+                        2.0 * rad_e,
+                        "shell",
+                        edge_cuts,
+                        p_shell,
+                        pc,
+                    )
+                    q_o = _cluster_shell_quads(
+                        "edge",
+                        n_faces,
+                        2.0 * rad_e,
+                        4.0 * rad_e,
+                        "shell",
+                        edge_cuts,
+                        p_shell,
+                        pc,
+                    )
+                    q_cb = q_c + q_b
+                    a_k = -2.0 * _group_mat(q_cb, q_o, pde, param, same_group=False)
+                    b_k = -2.0 * _group_mat(q_o, q_cb, pde, param, same_group=False)
+                    d_k = np.eye(n_s, dtype=dtype) - 2.0 * _group_mat(
+                        q_o, q_o, pde, param, same_group=True
+                    )
+                    r_cur_e, _ = schur_rcip_step(
+                        r_cur_e, a_k, b_k, d_k, p_step, pw_step
+                    )
+                    rad_e *= 2.0
+                r_seam_c = pw_step @ r_cur_e @ p_step
+                seam_cuts = [0.5 * c for c in edge_cuts] + [1.0]
+                q_inner_s = [
+                    (f, 0.0, seam_cuts[1], 0.0, 1.0, pc) for f in range(n_faces)
+                ]
+                q_outer_s = [
+                    (f, ca, cb, 0.0, 1.0, p_shell)
+                    for f in range(n_faces)
+                    for ca, cb in pairwise(seam_cuts[1:])
+                ]
+                outer_quads_e = q_inner_s + q_outer_s
+                n_o_tot = sum(q[5] * q[5] for q in q_outer_s)
+                a_ext = -2.0 * _group_mat(
+                    q_inner_s, q_outer_s, pde, param, same_group=False
+                )
+                b_ext = -2.0 * _group_mat(
+                    q_outer_s, q_inner_s, pde, param, same_group=False
+                )
+                d_ext = np.eye(n_o_tot, dtype=dtype) - 2.0 * _group_mat(
+                    q_outer_s, q_outer_s, pde, param, same_group=True
+                )
+                ra_e = r_seam_c @ a_ext
+                lu_se = lu_factor(d_ext - b_ext @ ra_e)
+                x2_e = lu_solve(
+                    lu_se,
+                    np.hstack(
+                        [-(b_ext @ r_seam_c), np.eye(n_o_tot, dtype=dtype)]
+                    ),
+                )
+                x2_1e = x2_e[:, :n_c]
+                x2_2e = x2_e[:, n_c:]
+                r_ext = np.block(
+                    [[r_seam_c - ra_e @ x2_1e, -ra_e @ x2_2e], [x2_1e, x2_2e]]
+                )
+                return _Cluster3DCompression(
+                    r_loc=r_ext,
+                    m_base=np.eye(n_per, dtype=dtype),
+                    r_base=r_pb_e,
+                    p_step=p_step,
+                    p_shell=p_shell,
+                    p_core=pc,
+                    n_c=n_c,
+                    n_s=n_o_tot,
+                    n_per=n_c + n_o_tot,
+                    n_fine_cluster=n_c + (m_e + 2) * n_s + n_o_tot,
+                    n_doubled=0,
+                    outer_quads=outer_quads_e,
+                    recon_steps=[],
+                    q_pows=[],
+                    a_lap=None,
+                    n_deep=0,
+                    n_outer=m_e,
+                )
+
+            r_cur_e = r_pb_e.copy()
+            rad_e = 0.5 * (2.0 ** (-m_e))
+            for _ in range(m_e):
+                q_c = _cluster_shell_quads(
+                    "edge", n_faces, 0.0, rad_e, "core", edge_cuts, p_shell, pc
+                )
+                q_b = _cluster_shell_quads(
+                    "edge",
+                    n_faces,
+                    rad_e,
+                    2.0 * rad_e,
+                    "shell",
+                    edge_cuts,
+                    p_shell,
+                    pc,
+                )
+                q_o = _cluster_shell_quads(
+                    "edge",
+                    n_faces,
+                    2.0 * rad_e,
+                    4.0 * rad_e,
+                    "shell",
+                    edge_cuts,
+                    p_shell,
+                    pc,
+                )
+                q_cb = q_c + q_b
+                a_k = -2.0 * _group_mat(q_cb, q_o, pde, param, same_group=False)
+                b_k = -2.0 * _group_mat(q_o, q_cb, pde, param, same_group=False)
+                d_k = np.eye(n_s, dtype=dtype) - 2.0 * _group_mat(
+                    q_o, q_o, pde, param, same_group=True
+                )
+                r_cur_e, _ = schur_rcip_step(
+                    r_cur_e, a_k, b_k, d_k, p_step, pw_step
+                )
+                rad_e *= 2.0
+            outer_quads_e = _cluster_shell_quads(
+                "edge", n_faces, 0.0, 0.5, "core", edge_cuts, p_shell, pc
+            ) + _cluster_shell_quads(
+                "edge", n_faces, 0.5, 1.0, "shell", edge_cuts, p_shell, pc
+            )
+            return _Cluster3DCompression(
+                r_loc=r_cur_e,
+                m_base=np.eye(n_per, dtype=dtype),
+                r_base=r_pb_e,
+                p_step=p_step,
+                p_shell=p_shell,
+                p_core=pc,
+                n_c=n_c,
+                n_s=n_s,
+                n_per=n_per,
+                n_fine_cluster=n_c + (m_e + 1) * n_s,
+                n_doubled=0,
+                outer_quads=outer_quads_e,
+                recon_steps=[],
+                q_pows=[],
+                a_lap=None,
+                n_deep=0,
+                n_outer=m_e,
+            )
+
+        if cluster.kind == "vertex":
+            m_v = max(0, int(power_outer_shells))
+            h0_pb = 0.5 * (2.0 ** (-m_v))
+            r_base_pb, exp_rec_pb = _build_3d_vertex_power_band_base(
+                cluster,
+                p_shell,
+                pc,
+                edge_cuts,
+                r_tip=h0_pb,
+                pde=pde,
+                param=param,
+                power_band=power_band,
+                power_tol=power_tol,
+            )
+            r_cur_v = r_base_pb.copy()
+            recon_v: list[tuple[np.ndarray, np.ndarray, float, float]] = []
+            rad_v = h0_pb
+            for _ in range(m_v):
+                q_c = _cluster_shell_quads(
+                    "vertex", n_faces, 0.0, rad_v, "core", edge_cuts, p_shell, pc
+                )
+                q_b = _cluster_shell_quads(
+                    "vertex",
+                    n_faces,
+                    rad_v,
+                    2.0 * rad_v,
+                    "shell",
+                    edge_cuts,
+                    p_shell,
+                    pc,
+                )
+                q_o = _cluster_shell_quads(
+                    "vertex",
+                    n_faces,
+                    2.0 * rad_v,
+                    4.0 * rad_v,
+                    "shell",
+                    edge_cuts,
+                    p_shell,
+                    pc,
+                )
+                q_cb = q_c + q_b
+                a_k = -2.0 * _group_mat(q_cb, q_o, pde, param, same_group=False)
+                b_k = -2.0 * _group_mat(q_o, q_cb, pde, param, same_group=False)
+                d_k = np.eye(n_s, dtype=dtype) - 2.0 * _group_mat(
+                    q_o, q_o, pde, param, same_group=True
+                )
+                r_cur_v, x2_v = schur_rcip_step(
+                    r_cur_v, a_k, b_k, d_k, p_step, pw_step
+                )
+                recon_v.append((x2_v, a_k, 2.0 * rad_v, 4.0 * rad_v))
+                rad_v *= 2.0
+            outer_quads_v = _cluster_shell_quads(
+                "vertex", n_faces, 0.0, 0.5, "core", edge_cuts, p_shell, pc
+            ) + _cluster_shell_quads(
+                "vertex", n_faces, 0.5, 1.0, "shell", edge_cuts, p_shell, pc
+            )
+            n_inner_pb = int(exp_rec_pb[2])
+            return _Cluster3DCompression(
+                r_loc=r_cur_v,
+                m_base=np.eye(n_per, dtype=dtype),
+                r_base=r_base_pb,
+                p_step=p_step,
+                p_shell=p_shell,
+                p_core=pc,
+                n_c=n_c,
+                n_s=n_s,
+                n_per=n_per,
+                n_fine_cluster=n_inner_pb + (m_v + 1) * n_s,
+                n_doubled=0,
+                outer_quads=outer_quads_v,
+                recon_steps=recon_v,
+                q_pows=[],
+                a_lap=None,
+                n_deep=0,
+                n_outer=m_v,
+                pw_step=pw_step,
+                pb_tip_h0=h0_pb,
+                pb_vertex_expand=exp_rec_pb,
+            )
 
     # Determine scale-invariant deep levels vs outer non-Laplace/curved levels
     is_scale_inv = cluster.scale_invariant and cluster.kind == "vertex"
@@ -6416,18 +7484,24 @@ def solve_3d_vertex_recursive_rcip(
     rtol: float = 1e-13,
     *,
     l_rhs_exact: int = 4,
+    basis: str = "dyadic_rcip",
+    power_band: tuple[float, float] = (0.25, 25.0),
+    power_tol: float = 1e-6,
+    power_outer_shells: int = 2,
 ) -> RecursiveRCIP3DVertexResult:
     """Solve a 3D vertex/edge Dirichlet BIE via true level-by-level recursive RCIP.
 
     Compresses every local vertex/edge cluster shell-by-shell over ``n_sub``
     dyadic levels in :math:`O(n_{\\mathrm{sub}})` (or
     :math:`O(\\log n_{\\mathrm{sub}})` via Redheffer star-product doubling on
-    flat Laplace and deep Yukawa/Helmholtz sub-levels), solves the compressed
-    second-kind system matrix-free with GMRES, and reconstructs fine densities
-    on the target vertex for close evaluation down to :math:`10^{-5} h`.
+    flat Laplace and deep Yukawa/Helmholtz sub-levels), or with opt-in
+    ``basis="power_band"`` using a transverse power-band core on 3D edge
+    clusters and a radial power-band core wrapped in ``power_outer_shells``
+    L-shells on 3D vertex clusters.
 
     Parameters:
-        domain: :class:`RecursiveVertexDomain3D` (cube, Fichera, or ball octant).
+        domain: :class:`RecursiveVertexDomain3D` (cube, skewed tetrahedron,
+            Fichera, or ball octant).
         pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
         param: Screening parameter (Yukawa) or wavenumber (Helmholtz).
         p_shell: Gauss-Legendre order per recursive L-shell sub-quad.
@@ -6444,6 +7518,16 @@ def solve_3d_vertex_recursive_rcip(
         l_rhs_exact: Number of top dyadic vertex levels using exact multilevel
             boundary-data Schur RHS compression before smooth coarse
             prolongation (default ``4``).
+        basis: Local terminal cluster basis: ``"dyadic_rcip"`` (default,
+            recommended for 3D vertices) or ``"power_band"`` (opt-in
+            transverse/radial fixed-band-of-powers terminal block).
+        power_band: Radial power range ``(beta_min, beta_max)`` for 3D vertex
+            power-band cores (default ``(0.25, 25.0)``, covering convex cube,
+            skewed tetrahedra, and re-entrant Fichera exponents).
+        power_tol: Truncation tolerance for ``basis="power_band"`` (default
+            ``1e-6``).
+        power_outer_shells: Number of outer dyadic shells wrapped around the
+            terminal power-band block (default ``2``).
 
     Returns:
         :class:`RecursiveRCIP3DVertexResult` with accuracy, compression, and
@@ -6475,6 +7559,10 @@ def solve_3d_vertex_recursive_rcip(
                 use_doubling=use_doubling,
                 p_core=cl_pc,
                 l_rhs_exact=l_rhs_exact,
+                basis=basis,
+                power_band=power_band,
+                power_tol=power_tol,
+                power_outer_shells=power_outer_shells,
             )
             comps.append(comp)
             if reuse_congruent_clusters:
@@ -6556,7 +7644,8 @@ def solve_3d_vertex_recursive_rcip(
             v_r[sl] = comp.r_loc @ v[sl]
         return v + k_circ @ v_r
 
-    linop = LinearOperator(
+    linop_cls: Any = LinearOperator
+    linop = linop_cls(
         (n_outer_shell, n_outer_shell), matvec=_matvec, dtype=dtype
     )
     rhs = -2.0 * free_space_green_3d(
@@ -6881,6 +7970,37 @@ def solve_3d_vertex_recursive_rcip(
             ),
             sig_base[: comp_v.n_c],
         )
+    elif comp_v.pb_vertex_expand is not None:
+        (
+            lu_star_v,
+            p_full_v,
+            n_in_v,
+            n_in_f_v,
+            fine_q_1f_v,
+            e_q_v,
+            q_o_v,
+        ) = comp_v.pb_vertex_expand
+        sol_pb_v = lu_solve(lu_star_v, p_full_v @ t_cur)
+        _accumulate_shell(q_o_v, sol_pb_v[n_in_v:])
+        for fs in range(n_f_v):
+            y_face = sol_pb_v[fs * n_in_f_v : (fs + 1) * n_in_f_v]
+            for (ua, ub, va, vb, qo), e_q in zip(
+                fine_q_1f_v, e_q_v, strict=True
+            ):
+                sig_q = e_q @ y_face
+                blk = _eval_face_quad_block(
+                    targets,
+                    cl_v.faces[fs],
+                    ua,
+                    ub,
+                    va,
+                    vb,
+                    qo,
+                    pde,
+                    param,
+                    nq_hi=32,
+                )
+                u_num[:] += blk @ sig_q
     else:
         h0 = 2.0 ** (-n_sub)
         sig_base = np.linalg.solve(comp_v.m_base, t_cur)
