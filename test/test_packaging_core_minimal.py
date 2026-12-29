@@ -25,20 +25,28 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PYPROJECT_PATH = _REPO_ROOT / "pyproject.toml"
 
+# Only genuinely optional (non-core-PyPI) packages are blocked here.
+# ``pymbolic``, ``loopy``, and ``pytools`` are mandatory transitive PyPI
+# dependencies of core ``loopty>=0.19.0`` / ``modepy>=2026.1`` and are always
+# present in a pure-PyPI core installation.
 _BLOCKED_OPTIONAL_MODULES: tuple[str, ...] = (
     "pyopencl",
-    "loopy",
     "boxtree",
     "meshmode",
     "arraycontext",
     "pytential",
     "sumpy",
-    "pymbolic",
+    "gmsh_interop",
+    "pyfmmlib",
 )
 
 _CORE_AND_NATIVE_MODULES: tuple[str, ...] = (
     "volumential",
     "volumential.version",
+    "volumential._native",
+    "volumential._native.builder",
+    "volumential._native.cli",
+    "volumential._native.registry",
     "volumential.tree",
     "volumential.kernels",
     "volumential.kernels.gaussian",
@@ -149,6 +157,24 @@ def test_pyproject_optional_extras_declared_cleanly() -> None:
     assert _normalize_pkg_name(extras["fmmlib"][0]) == "pyfmmlib"
 
 
+def test_pyproject_metadata_urls_cli_and_py_typed() -> None:
+    """Distribution metadata declares PyPI URLs, CLI script, and PEP 561 marker."""
+    pyproject = _load_pyproject()
+    project = pyproject["project"]
+
+    urls: dict[str, str] = project.get("urls", {})
+    for key in ("Homepage", "Documentation", "Repository", "Issues", "Changelog"):
+        assert key in urls and urls[key].startswith("https://"), (
+            f"Missing or invalid [project.urls].{key!r}: {urls.get(key)!r}"
+        )
+
+    scripts: dict[str, str] = project.get("scripts", {})
+    assert scripts.get("volumential") == "volumential._native.cli:main"
+
+    py_typed = _REPO_ROOT / "volumential" / "py.typed"
+    assert py_typed.is_file(), f"Missing PEP 561 marker: {py_typed}"
+
+
 def test_core_only_subprocess_imports_and_hints() -> None:
     """Core modules and native solvers import with optional libs blocked."""
     script = f"""
@@ -168,6 +194,11 @@ import volumential.kernels as knl
 assert volumential.VERSION_TEXT
 assert callable(volumential.tree.build_adaptive_tree_numpy)
 assert callable(knl.eval_scalar_sl_greens)
+
+# CLI parser works without optional GPU/BIE libraries.
+import volumential._native.cli as cli
+parser = cli._build_parser()
+assert "volumential" in parser.format_help()
 
 # Optional GPU/BIE surfaces must raise actionable ImportError hints.
 checks = (

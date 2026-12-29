@@ -2,8 +2,12 @@ include test/*.py
 include examples/*.py
 
 include doc/Makefile
-recursive-include doc *.rst *.py
+recursive-include doc/source *.rst *.md *.py
+recursive-include doc/tools *.py
+prune doc/build
 
+include CITATION.cff
 include README.md
 include DEVELOPMENT.md
 include requirements.txt
+include volumential/py.typed

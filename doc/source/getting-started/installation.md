@@ -20,12 +20,14 @@ uv pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"
 The first release is `2026.1`; a later one is `@v<version>`, and `@main` or
 `@<commit>` installs the same way. Extras go before the `@`, as in
 `"volumential[fmmlib] @ git+https://github.com/xywei/volumential@v2026.1"`.
-pip or uv builds Volumential and installs the `inducer` packages at the
-commits its `pyproject.toml` pins — `arraycontext`, `boxtree`, `loopy`,
-`meshmode`, `modepy`, `pymbolic`, `pytential`, `pytools`, `sumpy`,
-`gmsh_interop` with the `test` extra, and `pyfmmlib` with the `fmmlib` extra
-— which are the commits CI tests, and everything else from PyPI, `pyopencl`
-`2026.1.4` or later among it. That needs:
+pip or uv builds Volumential and installs the core PyPI dependencies
+(`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`). When you request the
+optional GPU/BIE extras (`gpu`, `bie`, `inducer`, `test`, `doc`, or `fmmlib`),
+they also install the `inducer` packages at the commits `pyproject.toml` pins —
+`arraycontext`, `boxtree`, `loopy`, `meshmode`, `pymbolic`, `pytential`,
+`pytools`, `sumpy`, `gmsh_interop`, and `pyfmmlib` with the `fmmlib` extra —
+which are the commits CI tests, plus `pyopencl` `2026.1.4` or later from PyPI.
+That needs:
 
 - **`git`**, to clone each pinned dependency;
 - **a C compiler**, for the extension `pytential` builds;
@@ -61,7 +63,7 @@ is also the recipe for any environment that produces evidence.
 ## Prerequisites
 
 - Python **3.12** or **3.13** (`requires-python = ">=3.12,<3.14"`, matching
-  `loopty>=0.8.0`). Python 3.12 is the version CI tests.
+  `loopty>=0.19.0`). Python 3.12 is the version CI tests.
 - An **OpenCL runtime**. [PoCL](https://portablecl.org/) is the default tested
   backend; a vendor ICD (CUDA, ROCm) works too.
 - **`uv`**.
@@ -154,14 +156,16 @@ activating and both `uv sync` and `uv run` do the right thing.
 
 ## Why the dependencies come from Git
 
-`pyproject.toml` pins most of the `inducer` stack to commits of its main
-branches, as direct references (`name @ git+https://...@<commit>`), and
-`uv.lock` records the same commits: `arraycontext`, `boxtree`, `loopy`,
-`meshmode`, `modepy`, `pymbolic`, `pytential`, `pytools`, `sumpy`,
-`gmsh_interop` in the `test` extra, and `pyfmmlib` in the
-`fmmlib` extra, at the commit of its `v2026.1` tag. **`pyopencl` is not among
-them** — it resolves from PyPI, `2026.1.4` or later, and `uv.lock` pins a
-release (`2026.1.4`) rather than a commit, so that is the version an audit of
+`pyproject.toml` keeps core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`,
+`numpy`, `scipy`) 100% PyPI-installable, while pinning the optional `inducer`
+extras (`gpu`, `bie`, `inducer`, `fmmlib`) to commits of their main branches as
+direct references (`name @ git+https://...@<commit>`), and `uv.lock` records the
+same commits: `arraycontext`, `boxtree`, `loopy`, `meshmode`, `pymbolic`,
+`pytential`, `pytools`, `sumpy`, `gmsh_interop` in the `bie` extra, and
+`pyfmmlib` in the `fmmlib` extra, at the commit of its `v2026.1` tag.
+**`modepy` and `pyopencl` are not Git-pinned** — they resolve from PyPI
+(`modepy>=2026.1` and `pyopencl>=2026.1.4`), and `uv.lock` pins a release
+(`2026.1.4`) rather than a commit, so that is the version an audit of
 an evidence environment should expect to find; so do `cgen`, `genpy` and
 `islpy`, which Volumential only needs through the packages above. These
 projects release rarely, and released wheels have shipped defects that
