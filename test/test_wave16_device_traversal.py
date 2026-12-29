@@ -51,7 +51,7 @@ from volumential._runtime.traversal import (
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_DEV_TRAV_PATH = _REPO_ROOT / "volumential" / "_runtime" / "device_traversal.py"
+_DEV_TRAV_DIR = _REPO_ROOT / "volumential" / "_runtime" / "device_traversal"
 
 
 def _try_make_cl_queue() -> Any | None:
@@ -110,9 +110,9 @@ def _exact_laplace_direct(
 
 
 def test_device_traversal_module_strictly_layer0() -> None:
-    """``device_traversal.py`` has zero forbidden or upward Layer-0 imports."""
-    src = _DEV_TRAV_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(_DEV_TRAV_PATH))
+    """``device_traversal`` package has zero forbidden or upward Layer-0 imports."""
+    py_files = sorted(_DEV_TRAV_DIR.glob("*.py"))
+    assert py_files, f"No Python modules found under {_DEV_TRAV_DIR}"
     forbidden_roots = {
         "sumpy",
         "pytential",
@@ -122,28 +122,40 @@ def test_device_traversal_module_strictly_layer0() -> None:
         "loopy",
     }
     violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".")[0]
+    for path in py_files:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        rel = path.name
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in forbidden_roots:
+                        violations.append(
+                            f"{rel}:{node.lineno}: import {alias.name}"
+                        )
+                    if alias.name.startswith("volumential.") and not (
+                        alias.name.startswith("volumential._runtime.")
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno}: upward {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
                 if root in forbidden_roots:
-                    violations.append(f"line {node.lineno}: import {alias.name}")
-                if alias.name.startswith("volumential.") and not (
-                    alias.name.startswith("volumential._runtime.")
+                    violations.append(
+                        f"{rel}:{node.lineno}: from {node.module} import ..."
+                    )
+                if node.module.startswith("volumential.") and not (
+                    node.module.startswith("volumential._runtime.")
                 ):
-                    violations.append(f"line {node.lineno}: upward {alias.name}")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".")[0]
-            if root in forbidden_roots:
-                violations.append(
-                    f"line {node.lineno}: from {node.module} import ..."
-                )
-            if node.module.startswith("volumential.") and not (
-                node.module.startswith("volumential._runtime.")
-            ):
-                violations.append(f"line {node.lineno}: upward {node.module}")
-            if node.module == "pyopencl.reduction":
-                violations.append(f"line {node.lineno}: ReductionKernel import")
+                    violations.append(
+                        f"{rel}:{node.lineno}: upward {node.module}"
+                    )
+                if node.module == "pyopencl.reduction":
+                    violations.append(
+                        f"{rel}:{node.lineno}: ReductionKernel import"
+                    )
     assert not violations, "Layer-0 violations:\n" + "\n".join(violations)
 
 
