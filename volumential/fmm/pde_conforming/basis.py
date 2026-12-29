@@ -1520,14 +1520,17 @@ def _sparsify_projected_matrix(
     v_basis: np.ndarray,
     w_quad: np.ndarray,
     *,
-    tol: float = 1e-13,
+    tol: float = 1e-15,
 ) -> np.ndarray:
     """Zero entries of *d_mat* whose equilibrated nodal contribution is below *tol*."""
     if d_mat.size == 0 or tol <= 0.0:
         return np.ascontiguousarray(d_mat)
-    row_scales = np.linalg.norm(v_basis * np.sqrt(w_quad)[:, None], axis=0)
+    sw = np.sqrt(w_quad)[:, None]
+    row_scales = np.linalg.norm(v_basis * sw, axis=0)
     d_eq = row_scales[:, None] * np.abs(d_mat)
-    col_thresh = tol * np.max(d_eq, axis=0, keepdims=True)
+    col_max = np.max(d_eq, axis=0, keepdims=True)
+    col_nodal = np.linalg.norm((v_basis @ d_mat) * sw, axis=0, keepdims=True)
+    col_thresh = tol * np.minimum(col_max, col_nodal)
     return np.ascontiguousarray(np.where(d_eq > col_thresh, d_mat, 0))
 
 
@@ -1535,14 +1538,25 @@ def _pack_parity_matrix(
     queue: cl.CommandQueue,
     mat: np.ndarray,
     *,
-    tol: float = 1e-13,
+    tol: float = 1e-14,
     n_par_blocks: int | None = None,
 ) -> _ParitySparseMatrixDev:
-    """Pack a real or complex parity-blocked matrix into device CSR and optional dense blocks."""
+    """Pack a real or complex parity-blocked matrix into device CSR and optional dense blocks.
+
+    When *tol* is positive, entries are kept whenever ``|mat[i, j]| > tol *
+    min(max_k |mat[i, k]|, max_r |mat[r, j]|)`` so rows or columns spanning
+    many orders of magnitude across expansion degrees (such as high-order P2M
+    multipole moments) are never truncated against larger lower-degree entries.
+    """
     n_out, n_in = mat.shape
     if mat.size:
-        col_thresh = tol * np.max(np.abs(mat), axis=0)
-        nz_mask = (mat != 0) if tol == 0.0 else (np.abs(mat) > col_thresh[None, :])
+        if tol <= 0.0:
+            nz_mask = mat != 0
+        else:
+            abs_mat = np.abs(mat)
+            row_max = np.max(abs_mat, axis=1, keepdims=True)
+            col_max = np.max(abs_mat, axis=0, keepdims=True)
+            nz_mask = abs_mat > (tol * np.minimum(row_max, col_max))
     else:
         nz_mask = np.zeros((n_out, n_in), dtype=bool)
     nz_r, nz_c = np.nonzero(nz_mask)
