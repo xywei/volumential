@@ -656,10 +656,11 @@ def make_prolate_spheroid_tri_mesh(
         k_mat = np.array(
             [[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64
         )
+        sin_half = math.sin(0.5 * ang)
         rot = (
             np.eye(3, dtype=np.float64)
             + math.sin(ang) * k_mat
-            + (1.0 - math.cos(ang)) * (k_mat @ k_mat)
+            + (2.0 * sin_half * sin_half) * (k_mat @ k_mat)
         )
     else:
         rot = None

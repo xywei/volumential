@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
+import weakref
 from dataclasses import dataclass, field as dataclass_field
 from typing import TYPE_CHECKING, Any
 
@@ -281,7 +283,12 @@ class NativeTraversalAdapter:
         )
         self._l4_csr: tuple[Any, Any] | None = None
         self._materialized_csr_bytes: int = 0
-        self._translation_classes_cache: dict[int, NativeTranslationClassesInfo] = {}
+        self._translation_classes_cache: weakref.WeakKeyDictionary[
+            Any, NativeTranslationClassesInfo
+        ] = weakref.WeakKeyDictionary()
+        self._translation_classes_host_cache: (
+            NativeTranslationClassesInfo | None
+        ) = None
 
         if plan.resolved_mode == "explicit_csr" and plan.explicit_csr is not None:
             self._materialize_all_csr_from_explicit()
@@ -505,10 +512,16 @@ class NativeTraversalAdapter:
         per-level/per-chunk edge class IDs on the fly during M2L.
         """
         q = self.queue if queue is None else queue
-        cache_key = id(q.context) if q is not None else 0
-        cached = self._translation_classes_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if q is None:
+            if self._translation_classes_host_cache is not None:
+                return self._translation_classes_host_cache
+        else:
+            try:
+                cached = self._translation_classes_cache.get(q.context)
+            except TypeError:
+                cached = None
+            if cached is not None:
+                return cached
 
         geom = self.geometry
         dim = geom.dim
@@ -578,7 +591,11 @@ class NativeTraversalAdapter:
             ),
             level_starts_host=tc_level_starts,
         )
-        self._translation_classes_cache[cache_key] = info
+        if q is None:
+            self._translation_classes_host_cache = info
+        else:
+            with contextlib.suppress(TypeError):
+                self._translation_classes_cache[q.context] = info
         return info
 
 

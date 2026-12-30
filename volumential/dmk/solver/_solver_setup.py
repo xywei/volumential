@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from volumential._runtime.device import (
+    _WeakCacheDict,
     to_host,
 )
 from volumential._runtime.native_c_backend import (
@@ -842,10 +843,7 @@ class _DMKSolverSetupBase:
         """Allocate persistent sharded proxy_q / proxy_u buffers (and FP16 scales if
         active).
         """
-        self._proxy_shard_plan_cache: dict[
-            tuple[int, int, int],
-            list[tuple[int, pyopencl.array.Array, pyopencl.array.Array]],
-        ] = {}
+        self._proxy_shard_plan_cache: _WeakCacheDict = _WeakCacheDict()
         self._batch_proxy_cache: (
             tuple[
                 int,

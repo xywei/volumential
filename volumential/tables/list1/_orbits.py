@@ -8,6 +8,7 @@ coalesced GPU reads), and lazy alternate-layout resolution.
 
 from __future__ import annotations
 
+import hashlib
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -291,6 +292,16 @@ def _unpack_dense_canonical_matrices(
 _GROUPED_ORBIT_BASE_CACHE: OrderedDict[tuple[Any, ...], tuple[np.ndarray, ...]] = OrderedDict()
 
 
+def _recon_maps_fingerprint(recon_maps: dict[str, Any]) -> tuple[Any, ...]:
+    """Return a deterministic content fingerprint for orbit reconstruction maps."""
+    parts: list[tuple[str, str, tuple[int, ...], str]] = []
+    for name in ("transform_qpoint_map", "transform_case_map", "transform_signs"):
+        arr = np.ascontiguousarray(recon_maps[name])
+        digest = hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest()
+        parts.append((name, arr.dtype.str, arr.shape, digest))
+    return tuple(parts)
+
+
 def build_grouped_orbit_metadata(
     table0,
     n_tables: int,
@@ -299,7 +310,7 @@ def build_grouped_orbit_metadata(
 ) -> GroupedOrbitMetadata:
     """Build lightweight canonical-orbit index metadata without unpacking matrices."""
     recon_maps = table0._get_orbit_reconstruction_maps()
-    cache_key = (table0._orbit_cache_key(), id(recon_maps))
+    cache_key = (table0._orbit_cache_key(), _recon_maps_fingerprint(recon_maps))
     cached = _GROUPED_ORBIT_BASE_CACHE.get(cache_key)
     if cached is not None:
         _GROUPED_ORBIT_BASE_CACHE.move_to_end(cache_key)

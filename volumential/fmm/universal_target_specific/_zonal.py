@@ -158,10 +158,10 @@ class AutomaticZonalExtractor:
         scales = 0.5 * (2.0 * np.arange(order + 1, dtype=np.float64) + 1.0)
         m_leg = (w_gl[:, None] * v_leg) * scales[None, :]  # (nq, p+1)
 
+        r_diff = r_arr[..., None] - r_src_arr[..., None]
         d2 = np.maximum(
-            r_arr[..., None] ** 2
-            + r_src_arr[..., None] ** 2
-            - 2.0 * r_arr[..., None] * r_src_arr[..., None] * t_gl,
+            r_diff * r_diff
+            + 2.0 * r_arr[..., None] * r_src_arr[..., None] * (1.0 - t_gl),
             0.0,
         )
         g_vals = kernel_fn(np.sqrt(d2))
@@ -263,7 +263,10 @@ class AutomaticZonalExtractor:
             rr = r_nodes[:, None, None]
             rr_s = src_nodes[None, :, None]
             tt = t_gl[None, None, :]
-            d2 = np.maximum(rr * rr + rr_s * rr_s - 2.0 * rr * rr_s * tt, 0.0)
+            r_diff = rr - rr_s
+            d2 = np.maximum(
+                r_diff * r_diff + 2.0 * rr * rr_s * (1.0 - tt), 0.0
+            )
             vals = np.asarray(kernel_fn(np.sqrt(d2)), dtype=np.float64)
             g = np.einsum("lq,abq->lab", m_leg, vals)  # (p+1, nr, n_src_nodes)
             c_mat = np.einsum("ia,lab,jb->lij", w_r, g, w_src)

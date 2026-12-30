@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from volumential._runtime.device import (
+    _array_layout_cache_token,
+    _weak_cache_get,
+    _weak_cache_put,
     attach_event,
     ensure_contiguous_device,
     to_host,
@@ -300,13 +303,9 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
     ) -> list[tuple[int, pyopencl.array.Array, pyopencl.array.Array]]:
         """Partition *slots_dev* by proxy buffer shard (cached per slice)."""
         _, cla = _require_pyopencl()
-        key = (
-            int(getattr(slots_dev.base_data, "int_ptr", id(slots_dev))),
-            int(slots_dev.offset),
-            int(slots_dev.size),
-        )
-        cached = self._proxy_shard_plan_cache.get(key)
-        if cached is not None:
+        key = _array_layout_cache_token(slots_dev)
+        hit, cached = _weak_cache_get(self._proxy_shard_plan_cache, key)
+        if hit:
             return cached
         slots_h = slots_dev.get(queue=self.queue).astype(np.int64, copy=False)
         shard_sz = self._proxy_shard_size
@@ -322,7 +321,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
                     cla.to_device(self.queue, np.ascontiguousarray(pos)),
                 )
             )
-        self._proxy_shard_plan_cache[key] = parts
+        _weak_cache_put(self._proxy_shard_plan_cache, key, parts, (slots_dev,))
         return parts
 
     def _gather_raw_shards(

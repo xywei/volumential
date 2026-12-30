@@ -267,19 +267,20 @@ def _eval_point_sources_chunked(
 
     inv_4pi = 1.0 / (4.0 * math.pi)
     param = float(k_or_kappa)
-    t_norm2 = np.sum(targets * targets, axis=1)
-    s_norm2 = np.sum(src_pts * src_pts, axis=1)
+    src_chunk = min(int(src_chunk), 1024)
 
     for t0 in range(0, n_t, tgt_chunk):
         t1 = min(n_t, t0 + tgt_chunk)
         tx = targets[t0:t1]
-        tn2 = t_norm2[t0:t1, None]
         acc = np.zeros(t1 - t0, dtype=dtype)
         for s0 in range(0, n_s, src_chunk):
             s1 = min(n_s, s0 + src_chunk)
             sy = src_pts[s0:s1]
-            # Fast BLAS GEMM distance matrix: ||x - y||^2 = ||x||^2 + ||y||^2 - 2 x.y
-            r2 = np.maximum(tn2 + s_norm2[None, s0:s1] - 2.0 * (tx @ sy.T), 1e-300)
+            # Cancellation-free pairwise squared distance ||x - y||^2
+            dx = tx[:, 0:1] - sy[None, :, 0]
+            dy = tx[:, 1:2] - sy[None, :, 1]
+            dz = tx[:, 2:3] - sy[None, :, 2]
+            r2 = np.maximum(dx * dx + dy * dy + dz * dz, 1e-300)
             r = np.sqrt(r2)
             sw = src_weights[s0:s1]
             if kern == "laplace":
@@ -390,14 +391,11 @@ def _eval_full_boxes_fast(
             # catastrophic cancellation.
             inv_4pi = 1.0 / (4.0 * math.pi)
             param = float(k_or_kappa)
-            t_norm2 = np.sum(tgts * tgts, axis=1)
-            s_norm2 = np.sum(vf_pts * vf_pts, axis=1)
             tgt_chunk = 128
-            box_chunk = max(1, 16384 // n_qvf)
+            box_chunk = max(1, 2048 // n_qvf)
             for t0 in range(0, n_t, tgt_chunk):
                 t1 = min(n_t, t0 + tgt_chunk)
                 tx = tgts[t0:t1]
-                tn2 = t_norm2[t0:t1, None]
                 acc = np.zeros(t1 - t0, dtype=dtype)
                 for b0 in range(0, len(vf_bidx), box_chunk):
                     b1 = min(len(vf_bidx), b0 + box_chunk)
@@ -406,7 +404,10 @@ def _eval_full_boxes_fast(
                         continue
                     s0, s1 = b0 * n_qvf, b1 * n_qvf
                     sy = vf_pts[s0:s1]
-                    r2_raw = tn2 + s_norm2[None, s0:s1] - 2.0 * (tx @ sy.T)
+                    dx = tx[:, 0:1] - sy[None, :, 0]
+                    dy = tx[:, 1:2] - sy[None, :, 1]
+                    dz = tx[:, 2:3] - sy[None, :, 2]
+                    r2_raw = dx * dx + dy * dy + dz * dz
                     r = np.sqrt(np.where(m_blk, np.maximum(r2_raw, 1e-300), 1.0))
                     if kern == "laplace":
                         k_raw = -inv_4pi / r

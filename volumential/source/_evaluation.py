@@ -66,8 +66,15 @@ def _get_table_for_kernel_impl(
         for name, val in sorted(scalar_args.items())
     )
     cache_key = (repr(knl), scalar_args_key)
+    warn_cache: dict[tuple[Any, ...], list[tuple[str, type[Warning]]]] = (
+        getattr(self, "_table_cache_warnings", {})
+    )
     if cache_key in self._table_cache:
+        for warn_msg, warn_cls in warn_cache.get(cache_key, ()):
+            warnings.warn(warn_msg, warn_cls, stacklevel=2)
         return self._table_cache[cache_key]
+
+    emitted_warnings: list[tuple[str, type[Warning]]] = []
 
     table_kwargs: dict[str, Any] = (
         {"build_config": self._build_config}
@@ -108,14 +115,15 @@ def _get_table_for_kernel_impl(
                     not mgr._record_exists(TableRequest.from_args(
                         dim, older_name, self._q_order, lev))):
                     raise
-                warnings.warn(
+                warn_msg = (
                     f"The read-only table cache {mgr.filename} holds no table "
                     f"{kernel_name!r} at level {lev} that fits this request; "
                     "serving the one an earlier version stored as "
                     f"{older_name!r}, built by Duffy quadrature. Open the "
-                    "cache writable to build the new one.",
-                    RuntimeWarning, stacklevel=2,
+                    "cache writable to build the new one."
                 )
+                emitted_warnings.append((warn_msg, RuntimeWarning))
+                warnings.warn(warn_msg, RuntimeWarning, stacklevel=2)
                 return fetch(older_name, sumpy_knl=knl)
 
         result_tbl = self._get_level_tables(_fetch_biharmonic)
@@ -134,12 +142,13 @@ def _get_table_for_kernel_impl(
 
         parameter = _extract_windowed_parameter(scalar_args, param_name, family)
         if self._q_order > MAX_AUTOMATIC_WINDOWED_ORDER:
-            warnings.warn(
+            warn_msg = (
                 f"assembling a windowed {family} table at order "
                 f"{self._q_order}; these tables are measured against "
-                f"references up to order {MAX_AUTOMATIC_WINDOWED_ORDER} only",
-                RuntimeWarning, stacklevel=2,
+                f"references up to order {MAX_AUTOMATIC_WINDOWED_ORDER} only"
             )
+            emitted_warnings.append((warn_msg, RuntimeWarning))
+            warnings.warn(warn_msg, RuntimeWarning, stacklevel=2)
         rke_cache = self._table_cache_path or os.path.join(
             _default_table_cache_dir(), "volumential_source_windowed_rke.sqlite"
         )
@@ -223,6 +232,8 @@ def _get_table_for_kernel_impl(
             self._table_cache[ordered_key] = result_tbl
 
     self._table_cache[cache_key] = result_tbl
+    if emitted_warnings and hasattr(self, "_table_cache_warnings"):
+        self._table_cache_warnings[cache_key] = emitted_warnings
     return result_tbl
 
 

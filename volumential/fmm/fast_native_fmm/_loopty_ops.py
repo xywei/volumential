@@ -35,9 +35,16 @@ def _pack_points_into_tiles(
     bw = P2P_TILE_WIDTH
     nt = (n + bw - 1) // bw
     coords = np.zeros((3, nt, bw), dtype=np.float64)
-    coords[0].ravel()[:n] = x
-    coords[1].ravel()[:n] = y
-    coords[2].ravel()[:n] = z
+    if n > 0:
+        # Pad empty SIMD lanes with an in-domain point so Yukawa Horner-squaring
+        # never evaluates exp(-kappa * r) at a spurious (0, 0, 0) origin distance
+        # (which overflows to inf and produces 0 * inf = NaN under translation).
+        coords[0].fill(float(x[0]))
+        coords[1].fill(float(y[0]))
+        coords[2].fill(float(z[0]))
+        coords[0].ravel()[:n] = x
+        coords[1].ravel()[:n] = y
+        coords[2].ravel()[:n] = z
     if q is None:
         return coords, None
     qt = np.zeros((nt, bw), dtype=np.float64)
@@ -206,10 +213,17 @@ def _build_leaf_p2p_tiles(
         t0 = int(box_tile_start[a])
         cnt = e - s
         base_slot = t0 * bw
+        end_slot = int(box_tile_start[a + 1]) * bw
         slot_idx[s:e] = np.arange(base_slot, base_slot + cnt, dtype=np.int64)
         tile_coords[0].ravel()[base_slot : base_slot + cnt] = x_soa[s:e]
         tile_coords[1].ravel()[base_slot : base_slot + cnt] = y_soa[s:e]
         tile_coords[2].ravel()[base_slot : base_slot + cnt] = z_soa[s:e]
+        if base_slot + cnt < end_slot:
+            # Pad empty trailing tile lanes with an in-box point so List-1
+            # Yukawa Horner-squaring stays strictly within max_list1_kr.
+            tile_coords[0].ravel()[base_slot + cnt : end_slot] = x_soa[s]
+            tile_coords[1].ravel()[base_slot + cnt : end_slot] = y_soa[s]
+            tile_coords[2].ravel()[base_slot + cnt : end_slot] = z_soa[s]
     tile_coords.setflags(write=False)
 
     self_starts = np.arange(nt + 1, dtype=np.int64)

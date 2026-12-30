@@ -135,13 +135,13 @@ def _build_cached_sog_expansion(
     if kernel == "laplace":
         w_ext = (h_s * t_ext) / (2.0 * math.pi**1.5)
         s_next = (k_cur + extra_k + 1) * h_s
-        c0 = 0.5 * h_s * math.exp(-2.0 * s_next) / (1.0 - math.exp(-2.0 * h_s))
-        c1 = 0.125 * h_s * math.exp(-4.0 * s_next) / (1.0 - math.exp(-4.0 * h_s))
+        c0 = 0.5 * h_s * math.exp(-2.0 * s_next) / (-math.expm1(-2.0 * h_s))
+        c1 = 0.125 * h_s * math.exp(-4.0 * s_next) / (-math.expm1(-4.0 * h_s))
         c2 = (
             (1.0 / 64.0)
             * h_s
             * math.exp(-6.0 * s_next)
-            / (1.0 - math.exp(-6.0 * h_s))
+            / (-math.expm1(-6.0 * h_s))
         )
     else:
         w_ext = (
