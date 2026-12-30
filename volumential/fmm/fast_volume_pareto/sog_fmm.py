@@ -651,18 +651,18 @@ class FastSOGVolumeFMM:
                             ),
                             self._unit_pts,
                             self._unit_w,
-                            self.tree.leaf_centers,
-                            self.tree.leaf_h,
                             self.tree.box_centers,
                             self.tree.box_h,
+                            self.tree.leaf_centers,
+                            self.tree.leaf_h,
                             float(self.kappa),
                             self._a_mat_2d,
                             self._b_mat_2d,
                             self._sec_shift_2d,
                             self._sh_cos_2d,
                             self._sh_sin_2d,
-                            f_2d,
                             locals_all,
+                            f_2d,
                         )
                     else:
                         self._eval_p2l_numpy(l4, f_2d, locals_all)

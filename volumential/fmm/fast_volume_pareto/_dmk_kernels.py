@@ -462,23 +462,25 @@ def _run_pw_level_loopty_impl(
         )
         b1_r = self._dmk_tmp("b_b1r", (nb, n_ax, n_pw * nh_s))
         b1_i = self._dmk_tmp("b_b1i", (nb, n_ax, n_pw * nh_s))
+        ci_t = np.ascontiguousarray(ci.T)
+        si_t = np.ascontiguousarray(si.T)
         k_ax(
-            ci,
-            si,
-            loc_r.reshape(nb, n_pw, n_pw * nh_s),
-            loc_i.reshape(nb, n_pw, n_pw * nh_s),
+            ci_t,
+            si_t,
             b1_r,
             b1_i,
+            loc_r.reshape(nb, n_pw, n_pw * nh_s),
+            loc_i.reshape(nb, n_pw, n_pw * nh_s),
         )
         b2_r = self._dmk_tmp("b_b2r", (nb * n_ax, n_ax, nh_s))
         b2_i = self._dmk_tmp("b_b2i", (nb * n_ax, n_ax, nh_s))
         k_ay(
-            ci,
-            si,
-            b1_r.reshape(nb * n_ax, n_pw, nh_s),
-            b1_i.reshape(nb * n_ax, n_pw, nh_s),
+            ci_t,
+            si_t,
             b2_r,
             b2_i,
+            b1_r.reshape(nb * n_ax, n_pw, nh_s),
+            b1_i.reshape(nb * n_ax, n_pw, nh_s),
         )
         del b1_r, b1_i
         if dst_3d is None:
@@ -486,11 +488,12 @@ def _run_pw_level_loopty_impl(
         else:
             out_3d = dst_3d.reshape(nb, n_ax * n_ax, n_ax)
         k_z(
-            czi,
-            szi,
+            np.ascontiguousarray(czi.T),
+            np.ascontiguousarray(szi.T),
+            1.0,
+            out_3d,
             b2_r.reshape(nb, n_ax * n_ax, nh_s),
             b2_i.reshape(nb, n_ax * n_ax, nh_s),
-            out_3d,
         )
         del b2_r, b2_i
         return out_3d.reshape(nb, n_ax**3)
@@ -502,12 +505,13 @@ def _run_pw_level_loopty_impl(
         k_c = native_c_pareto_kernel(
             "dmk_axis0_contract_rot", "<f8", accumulate=False, parallel=(nb >= 4)
         )
+        z_sel = np.zeros(nb, dtype=np.int32)
         t1 = np.empty((nb, n_in * n_in, n_out), dtype=np.float64)
         t2 = np.empty((nb, n_in * n_out, n_out), dtype=np.float64)
         t3 = np.empty((nb, n_out * n_out, n_out), dtype=np.float64)
-        k_c(mat, float(scale), src_3d.reshape(nb, n_in, n_in * n_in), t1)
-        k_c(mat, 1.0, t1.reshape(nb, n_in, n_in * n_out), t2)
-        k_c(mat, 1.0, t2.reshape(nb, n_in, n_out * n_out), t3)
+        k_c(mat, mat, z_sel, float(scale), src_3d.reshape(nb, n_in, n_in * n_in), t1)
+        k_c(mat, mat, z_sel, 1.0, t1.reshape(nb, n_in, n_in * n_out), t2)
+        k_c(mat, mat, z_sel, 1.0, t2.reshape(nb, n_in, n_out * n_out), t3)
         return t3.reshape(nb, n_out**3)
 
     leaf_idx = np.flatnonzero(isl == 1)
@@ -693,8 +697,8 @@ def _run_pw_level_loopty_impl(
                     pw1_rv = np.empty((n1, nkx, n_pw * nh_s), dtype=np.float64)
                     pw1_iv = np.empty((n1, nkx, n_pw * nh_s), dtype=np.float64)
                 k_sx(
-                    p0_rc,
-                    p0_ic,
+                    p0_rc.reshape(n0, 1, nkx, n_pw * nh_s),
+                    p0_ic.reshape(n0, 1, nkx, n_pw * nh_s),
                     xp,
                     xps,
                     xs,
@@ -703,8 +707,8 @@ def _run_pw_level_loopty_impl(
                     xns,
                     np.ascontiguousarray(sfr[kx0:kx1]),
                     np.ascontiguousarray(sfi[kx0:kx1]),
-                    pw1_rv,
-                    pw1_iv,
+                    pw1_rv.reshape(n1, 1, nkx, n_pw * nh_s),
+                    pw1_iv.reshape(n1, 1, nkx, n_pw * nh_s),
                 )
                 del p0_rc, p0_ic
                 pw2_rv = pw2_rc[:, :nkx, :, :]
@@ -739,8 +743,8 @@ def _run_pw_level_loopty_impl(
                     kft[kx0:kx1, :, kz0:kz1]
                 ).reshape(nkx * n_pw, nh_s)
                 k_sz(
-                    pw2_rv.reshape(n2, nkx * n_pw, nh_s),
-                    pw2_iv.reshape(n2, nkx * n_pw, nh_s),
+                    pw2_rv.reshape(n2, nkx * n_pw, 1, nh_s),
+                    pw2_iv.reshape(n2, nkx * n_pw, 1, nh_s),
                     zp,
                     zps,
                     zs,
@@ -749,9 +753,9 @@ def _run_pw_level_loopty_impl(
                     zns,
                     shr_s,
                     shi_s,
+                    loc_rv.reshape(n0, nkx * n_pw, 1, nh_s),
+                    loc_iv.reshape(n0, nkx * n_pw, 1, nh_s),
                     kft_c,
-                    loc_rv,
-                    loc_iv,
                 )
                 pw0_4r[:, kx0:kx1, :, :] = loc_rv.reshape(
                     n0, nkx, n_pw, nh_s
@@ -767,8 +771,8 @@ def _run_pw_level_loopty_impl(
             pw1_r = self._dmk_tmp("s_pw1r", (n1, n_pw, n_pw * nh_s))
             pw1_i = self._dmk_tmp("s_pw1i", (n1, n_pw, n_pw * nh_s))
             k_sx(
-                pw0_r.reshape(n0, n_pw, n_pw * nh_s),
-                pw0_i.reshape(n0, n_pw, n_pw * nh_s),
+                pw0_r.reshape(n0, 1, n_pw, n_pw * nh_s),
+                pw0_i.reshape(n0, 1, n_pw, n_pw * nh_s),
                 xp,
                 xps,
                 xs,
@@ -777,8 +781,8 @@ def _run_pw_level_loopty_impl(
                 xns,
                 sfr,
                 sfi,
-                pw1_r,
-                pw1_i,
+                pw1_r.reshape(n1, 1, n_pw, n_pw * nh_s),
+                pw1_i.reshape(n1, 1, n_pw, n_pw * nh_s),
             )
             del pw0_r, pw0_i
             pw2_r = self._dmk_tmp("s_pw2r", (n2, n_pw, n_pw, nh_s))
@@ -804,8 +808,8 @@ def _run_pw_level_loopty_impl(
                 n_pw * n_pw, nh_s
             )
             k_sz(
-                pw2_r.reshape(n2, n_pw * n_pw, nh_s),
-                pw2_i.reshape(n2, n_pw * n_pw, nh_s),
+                pw2_r.reshape(n2, n_pw * n_pw, 1, nh_s),
+                pw2_i.reshape(n2, n_pw * n_pw, 1, nh_s),
                 zp,
                 zps,
                 zs,
@@ -814,9 +818,9 @@ def _run_pw_level_loopty_impl(
                 zns,
                 shr_s,
                 shi_s,
+                loc_r.reshape(n0, n_pw * n_pw, 1, nh_s),
+                loc_i.reshape(n0, n_pw * n_pw, 1, nh_s),
                 kft_s,
-                loc_r,
-                loc_i,
             )
             del pw2_r, pw2_i
 

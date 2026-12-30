@@ -1,24 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""Idiomatic Loopty kernels replacing the raw C99 harness in ``fast_volume_pareto``.
+"""Natural-boundary Loopty kernels for :mod:`volumential.fmm.fast_volume_pareto`.
 
-Provides compact, flat-axis, multi-target (Native-C, OpenCL, WebAssembly) and
-precision-generic (``float32``/``float64``) Loopty ``@kernel`` definitions and
-checked :class:`~loopty.Schedule` builders for:
-
-1. Batched matrix multiply and 1D localized Gaussian box-integral quadrature
-   (:func:`pareto_batched_matmul_kernel`, :func:`pareto_build_1d_gauss_mats_kernel`),
-2. Parity-folded 3D Sum-of-Gaussians (SOG) List-1 sweeps with flattened
-   ``q2 = q * q`` unit-stride inner axes (batched self-only & mode-parallel
-   coupled dense/low-rank sweeps, box-parallel sweeps, and cross-level
-   separable contractions),
-3. Adaptive 3D Schmidt solid-harmonic List-3 M2P, List-4 P2L, and smooth GL P2P
-   (:func:`pareto_sh_m2p_kernel`, :func:`pareto_sh_p2l_kernel`,
-   :func:`pareto_smooth_p2p_kernel`),
-4. 3D Box-DMK separable axis-0 contractions (upward/downward octant transfers
-   and batch 3D transforms), parity-folded half-spectrum proxy <-> PW slab
-   transforms, and 3-stage colleague PW shifts,
-5. 6-cone Exponential M2L (Wigner rotation, radial/azimuthal M2E & E2L,
-   CSR/merge/split E2E) and cyclic :math:`O(p^3)` RSR M2M/L2L.
+Provides 18 mathematically natural, multi-target (Native-C, OpenCL, WebAssembly)
+and precision-generic (``float32``/``float64``) Loopty ``@kernel`` operators
+plus checked :class:`~loopty.Schedule`, :class:`~loopty.StageBundle`, and
+SHA-256 verified ``AOTLibrary`` builders covering batched GEMM, 1D Gaussian
+quadrature, unified even/odd SOG List-1 sweeps, adaptive Schmidt solid-harmonic
+M2P/P2L & GL P2P, Box-DMK parity-folded PW transforms/shifts, and 6-cone
+Exponential M2L + cyclic :math:`O(p^3)` RSR M2M/L2L.
 """
 
 from __future__ import annotations
@@ -40,6 +29,7 @@ from loopty import (
     Fin,
     Ragged,
     Schedule,
+    StageBundle,
     dims,
     kernel,
     let,
@@ -50,56 +40,16 @@ from loopty.math import abs as l_abs, exp, fmax, fmin, sqrt, where
 
 
 (
-    _m_p,
-    _n_p,
-    _k_p,
-    _q_p,
-    _q2_p,
-    _qo_p,
-    _n_sh_p,
-    _n_al_p,
-    _n_gl_p,
-    _n_s0_p,
-    _n_s1_p,
-    _n_s2_p,
-    _n_m_p,
-    _rank_p,
-    _n_grp_p,
-    _n_lv_p,
-    _n_bx_p,
-    _n_q3_p,
-    _ord_p,
-    _ord1_p,
-    _n_in_p,
-    _n_out_p,
-    _n_oth_p,
-    _n_par_p,
-    _n_int_p,
-    _n_ph_p,
-    _n_pw_p,
-    _n_kx_p,
-    _n_hf_p,
-    _n_hz_p,
-    _n_xy_pw_p,
-    _n_lam_p,
-    _n_ch_p,
-    _n_chre_p,
-    _n_chim_p,
-    _n_exp_p,
-    _k_ev_p,
-    _k_od_p,
-    _n_sl_p,
-    _n_mk_p,
-    _n_tgt_p,
-    _n_phi_p,
-    _n_xy_p,
-    _n_shift_p,
+    _m_p, _n_p, _k_p, _q_p, _q2_p, _qo_p, _par_p, _n_sh_p, _n_al_p, _n_gl_p,
+    _n_s0_p, _n_s1_p, _n_m_p, _rank_p, _n_grp_p, _n_lv_p, _n_bx_p, _n_tgt_p,
+    _n_src_p, _n_q3_p, _ord_p, _ord1_p, _n_in_p, _n_out_p, _n_oth_p, _n_pre_p,
+    _n_ax_p, _n_post_p, _n_ph_p, _n_hf_p, _n_hz_p, _n_lam_p, _n_ch_p, _n_exp_p,
+    _n_phi_p, _n_shift_p,
 ) = dims(
-    "m_p n_p k_p q_p q2_p qo_p n_sh_p n_al_p n_gl_p "
-    "n_s0_p n_s1_p n_s2_p n_m_p rank_p n_grp_p n_lv_p n_bx_p n_q3_p "
-    "ord_p ord1_p n_in_p n_out_p n_oth_p n_par_p n_int_p "
-    "n_ph_p n_pw_p n_kx_p n_hf_p n_hz_p n_xy_pw_p n_lam_p n_ch_p n_chre_p n_chim_p "
-    "n_exp_p k_ev_p k_od_p n_sl_p n_mk_p n_tgt_p n_phi_p n_xy_p n_shift_p"
+    "m_p n_p k_p q_p q2_p qo_p par_p n_sh_p n_al_p n_gl_p "
+    "n_s0_p n_s1_p n_m_p rank_p n_grp_p n_lv_p n_bx_p n_tgt_p n_src_p n_q3_p "
+    "ord_p ord1_p n_in_p n_out_p n_oth_p n_pre_p n_ax_p n_post_p "
+    "n_ph_p n_hf_p n_hz_p n_lam_p n_ch_p n_exp_p n_phi_p n_shift_p"
 )
 
 _grp_pairs_p = Ragged("grp_pairs_p")
@@ -107,9 +57,6 @@ _ring_modes_p = Ragged("ring_modes_p")
 _e2e_pairs_p = Ragged("e2e_pairs_p")
 _tz_rows_p = Ragged("tz_rows_p")
 _c_rows_p = Ragged("c_rows_p")
-_ct_rows_p = Ragged("ct_rows_p")
-_ev_rows_p = Ragged("ev_rows_p")
-_od_rows_p = Ragged("od_rows_p")
 
 _T_p = DType("T_p")
 
@@ -156,8 +103,7 @@ def pareto_build_1d_gauss_mats_kernel(
     """Build 1D localized Gaussian quadrature tables ``(S, A, q, q)``."""
     for is_i in shifts.dom:
         for m in alphas.dom:
-            alpha = let(alphas[m])
-            sh = let(shifts[is_i])
+            alpha, sh = let(alphas[m]), let(shifts[is_i])
             eff_alpha = let(alpha * scale_s * scale_s)
             sigma = let(
                 where(
@@ -167,8 +113,9 @@ def pareto_build_1d_gauss_mats_kernel(
                 )
             )
             r_cut = let(6.5 * sigma)
-            lvals = scratch((xi.dom,), dtype=_T_p)
-            hit_flags = scratch((xi.dom,), dtype=_T_p)
+            lvals, hit_flags = (
+                scratch((xi.dom,), dtype=_T_p), scratch((xi.dom,), dtype=_T_p)
+            )
             cuts = scratch((Fin[5],), dtype=_T_p)
             for i in xi.dom:
                 for j in xi.dom:
@@ -176,7 +123,7 @@ def pareto_build_1d_gauss_mats_kernel(
                 c_y = let((sh + scale_t * xi[i]) / scale_s)
                 lo = let(fmax(-0.5, c_y - r_cut))
                 hi = let(fmax(lo, fmin(0.5, c_y + r_cut)))
-                cuts[0] = lo
+                cuts[0], cuts[4] = lo, hi
                 cuts[1] = where(
                     eff_alpha > 1.5, fmax(lo, fmin(hi, c_y - 2.0 * sigma)), hi
                 )
@@ -184,47 +131,40 @@ def pareto_build_1d_gauss_mats_kernel(
                 cuts[3] = where(
                     eff_alpha > 1.5, fmax(lo, fmin(hi, c_y + 2.0 * sigma)), hi
                 )
-                cuts[4] = hi
                 for ip in Fin.loop(4):
-                    a_end = let(cuts[ip])
-                    b_end = let(cuts[ip + 1])
-                    mid = let(0.5 * (a_end + b_end))
-                    half = let(0.5 * (b_end - a_end))
+                    a_e, b_e = let(cuts[ip]), let(cuts[ip + 1])
+                    mid, half = let(0.5 * (a_e + b_e)), let(0.5 * (b_e - a_e))
                     for ig in gx.dom:
                         y = let(mid + half * gx[ig])
                         diff = let((sh + scale_t * xi[i]) - scale_s * y)
                         arg = let(alpha * diff * diff)
-                        arg_c = let(fmin(arg, 700.0))
-                        w = let(
-                            where(
-                                (half > 0.0) & (arg <= 680.0),
-                                half * gw[ig] * scale_s * exp(-arg_c),
-                                0.0,
-                            )
-                        )
+                        w = let(where(
+                            (half > 0.0) & (arg <= 680.0),
+                            half * gw[ig] * scale_s * exp(-fmin(arg, 700.0)),
+                            0.0,
+                        ))
                         w_use = let(where(l_abs(w) >= 1.0e-300, w, 0.0))
-                        sum_w = scratch((1,), dtype=_T_p)
-                        any_hit = scratch((1,), dtype=_T_p)
-                        sum_w[0] = 0.0
-                        any_hit[0] = 0.0
+                        sum_w, any_hit = (
+                            scratch((1,), dtype=_T_p), scratch((1,), dtype=_T_p)
+                        )
+                        sum_w[0], any_hit[0] = 0.0, 0.0
                         for j in xi.dom:
                             d_y = let(y - xi[j])
                             is_hit = let(l_abs(d_y) < 1.0e-14)
                             hf = let(where(is_hit, 1.0, 0.0))
                             hit_flags[j] = hf
                             any_hit[0] += hf
-                            safe_d = let(where(is_hit, 1.0, d_y))
-                            t_v = let(where(is_hit, 0.0, bw[j] / safe_d))
+                            t_v = let(
+                                where(is_hit, 0.0, bw[j] / where(is_hit, 1.0, d_y))
+                            )
                             lvals[j] = t_v
                             sum_w[0] += t_v
                         has_hit = let(any_hit[0] > 0.5)
-                        safe_s = let(where(has_hit, 1.0, sum_w[0]))
-                        inv_s = let(1.0 / safe_s)
+                        inv_s = let(1.0 / where(has_hit, 1.0, sum_w[0]))
                         for j in xi.dom:
-                            lj = let(
-                                where(has_hit, hit_flags[j], lvals[j] * inv_s)
+                            out_mats[is_i, m, i, j] += w_use * where(
+                                has_hit, hit_flags[j], lvals[j] * inv_s
                             )
-                            out_mats[is_i, m, i, j] += w_use * lj
                 for j in xi.dom:
                     v_ij = let(out_mats[is_i, m, i, j])
                     out_mats[is_i, m, i, j] = where(
@@ -233,1006 +173,225 @@ def pareto_build_1d_gauss_mats_kernel(
 
 
 # ---------------------------------------------------------------------------
-# 2. Flat-Axis Parity-Folded 3D SOG List-1 & Separable Contraction Kernels
+# 2. Unified Even/Odd Parity-Folded 3D SOG List-1 & Separable Contractions
 # ---------------------------------------------------------------------------
 
 
 def _emit_parity_flat(
-    src_arr: Any,
-    e_blk: Any,
-    o_blk: Any,
-    ve: Any,
-    vo: Any,
-    ye_row: Any,
-    yo_row: Any,
-    ybuf: Any,
-    *,
-    is_odd: bool,
-    q2_dom: Any,
-    m_prefix: tuple[Any, ...] = (),
-    src_prefix: tuple[Any, ...] = (),
-    scale_self: Any | None = None,
+    src_arr: Any, e_blk: Any, o_blk: Any, bufs: tuple[Any, ...],
+    *, src_box: Any, scale_self: Any | None = None,
 ) -> None:
-    """Emit unit-stride ``p``-innermost parity-folded axis-0 matmul."""
-    e_dom = Fin[_qo_p + 1] if is_odd else Fin[_qo_p]
-    o_dom = Fin[_qo_p]
-    q_expr = 2 * _qo_p + 1 if is_odd else 2 * _qo_p
+    """Emit unified even/odd (``par_p in {0, 1}``) parity-folded axis-0 matmul."""
+    ve, vo, ye_row, yo_row, ybuf = bufs
+    e_dom, o_dom = Fin[_qo_p + _par_p], Fin[_qo_p]
+    q_expr, q2_dom = 2 * _qo_p + _par_p, Fin[_q2_p]
 
     for j in o_dom:
         for p in q2_dom:
-            a = let(src_arr[(*src_prefix, j, p)])
-            b_val = let(src_arr[(*src_prefix, q_expr - 1 - j, p)])
-            ve[j, p] = a + b_val
-            vo[j, p] = a - b_val
-    if is_odd:
+            a, b_val = let(src_arr[src_box, j, p]), let(
+                src_arr[src_box, q_expr - 1 - j, p]
+            )
+            ve[j, p], vo[j, p] = a + b_val, a - b_val
+    for r in Fin[_par_p]:
         for p in q2_dom:
-            ve[_qo_p, p] = src_arr[(*src_prefix, _qo_p, p)]
+            ve[_qo_p + r, p] = src_arr[src_box, _qo_p + r, p]
 
     for i in o_dom:
         for p in q2_dom:
-            ye_row[p] = 0.0
-            yo_row[p] = 0.0
+            ye_row[p], yo_row[p] = 0.0, 0.0
         for j in e_dom:
-            ej = let(e_blk[(*m_prefix, i, j)])
+            ej = let(e_blk[i, j])
             for p in q2_dom:
                 ye_row[p] += ej * ve[j, p]
         for j in o_dom:
-            oj = let(o_blk[(*m_prefix, i, j)])
+            oj = let(o_blk[i, j])
             for p in q2_dom:
                 yo_row[p] += oj * vo[j, p]
-        if scale_self is not None:
-            for p in q2_dom:
-                ybuf[i, p] = scale_self * (ye_row[p] + yo_row[p])
-                ybuf[q_expr - 1 - i, p] = scale_self * (ye_row[p] - yo_row[p])
-        else:
-            for p in q2_dom:
-                ybuf[i, p] = ye_row[p] + yo_row[p]
-                ybuf[q_expr - 1 - i, p] = ye_row[p] - yo_row[p]
+        for p in q2_dom:
+            vp, vm = let(ye_row[p] + yo_row[p]), let(ye_row[p] - yo_row[p])
+            ybuf[i, p] = scale_self * vp if scale_self is not None else vp
+            ybuf[q_expr - 1 - i, p] = (
+                scale_self * vm if scale_self is not None else vm
+            )
 
-    if is_odd:
+    for r in Fin[_par_p]:
         for p in q2_dom:
             ye_row[p] = 0.0
         for j in e_dom:
-            ejm = let(e_blk[(*m_prefix, _qo_p, j)])
+            ejm = let(e_blk[_qo_p + r, j])
             for p in q2_dom:
                 ye_row[p] += ejm * ve[j, p]
-        if scale_self is not None:
-            for p in q2_dom:
-                ybuf[_qo_p, p] = scale_self * ye_row[p]
-        else:
-            for p in q2_dom:
-                ybuf[_qo_p, p] = ye_row[p]
+        for p in q2_dom:
+            ybuf[_qo_p + r, p] = (
+                scale_self * ye_row[p] if scale_self is not None else ye_row[p]
+            )
 
 
-def _emit_parity_batch_body(
-    src_arr: Any,
-    e_blk: Any,
-    o_blk: Any,
-    dst_arr: Any,
-    *,
-    is_odd: bool,
-    batched_m: bool,
-    src_has_m: bool,
-    w_arr: Any | None = None,
-    accumulate: bool = False,
+def _emit_coupled_self(
+    src_all: Any, self_idx: Any, self_sc: Any, e_blk: Any, o_blk: Any,
+    bufs: tuple[Any, ...], b: Any,
 ) -> None:
-    """Emit flat ``(q, q2) -> (q2, q)`` parity-folded sweep (single or batched)."""
-    q_expr = 2 * _qo_p + 1 if is_odd else 2 * _qo_p
-    q_dom = Fin[q_expr]
-    q2_dom = Fin[_q2_p]
-    e_dom = Fin[_qo_p + 1] if is_odd else Fin[_qo_p]
-    o_dom = Fin[_qo_p]
-
-    if batched_m:
-        for m in e_blk.dom:
-            ve = scratch((e_dom, q2_dom), dtype=_T_p)
-            vo = scratch((o_dom, q2_dom), dtype=_T_p)
-            ye_row = scratch((q2_dom,), dtype=_T_p)
-            yo_row = scratch((q2_dom,), dtype=_T_p)
-            ybuf = scratch((q_dom, q2_dom), dtype=_T_p)
-            wm = let(w_arr[m]) if w_arr is not None else let(1.0)
-            for b in Fin[_n_s0_p]:
-                _emit_parity_flat(
-                    src_arr,
-                    e_blk,
-                    o_blk,
-                    ve,
-                    vo,
-                    ye_row,
-                    yo_row,
-                    ybuf,
-                    is_odd=is_odd,
-                    q2_dom=q2_dom,
-                    m_prefix=(m,),
-                    src_prefix=(m, b) if src_has_m else (b,),
-                )
-                for p in q2_dom:
-                    for i in q_dom:
-                        dst_arr[m, b, p, i] = wm * ybuf[i, p]
+    """Emit the self-box parity block (or zero init) for coupled SOG sweeps."""
+    ybuf = bufs[4]
+    ss, bs = let(self_sc[b]), let(self_idx[b])
+    if ss != 0.0:
+        _emit_parity_flat(src_all, e_blk, o_blk, bufs, src_box=bs, scale_self=ss)
     else:
-        for b in src_arr.dom:
-            ve = scratch((e_dom, q2_dom), dtype=_T_p)
-            vo = scratch((o_dom, q2_dom), dtype=_T_p)
-            ye_row = scratch((q2_dom,), dtype=_T_p)
-            yo_row = scratch((q2_dom,), dtype=_T_p)
-            ybuf = scratch((q_dom, q2_dom), dtype=_T_p)
-            _emit_parity_flat(
-                src_arr,
-                e_blk,
-                o_blk,
-                ve,
-                vo,
-                ye_row,
-                yo_row,
-                ybuf,
-                is_odd=is_odd,
-                q2_dom=q2_dom,
-                src_prefix=(b,),
-            )
-            if accumulate:
-                for p in q2_dom:
-                    for i in q_dom:
-                        dst_arr[b, p, i] += ybuf[i, p]
-            else:
-                for p in q2_dom:
-                    for i in q_dom:
-                        dst_arr[b, p, i] = ybuf[i, p]
+        for i in Fin[2 * _qo_p + _par_p]:
+            for p in Fin[_q2_p]:
+                ybuf[i, p] = 0.0
 
 
-@kernel
-def pareto_sog_parity_rot_even_kernel(
-    src: Arr[Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    *,
-    accumulate: Const[bool] = False,  # pyright: ignore
-):
-    """Single-stage parity-folded axis-0 matmul + cyclic rot (even ``q``)."""
-    _emit_parity_batch_body(
-        src,
-        e_blk,
-        o_blk,
-        dst,
-        is_odd=False,
-        batched_m=False,
-        src_has_m=False,
-        accumulate=accumulate,
-    )
-
-
-@kernel
-def pareto_sog_parity_rot_odd_kernel(
-    src: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    *,
-    accumulate: Const[bool] = False,  # pyright: ignore
-):
-    """Single-stage parity-folded axis-0 matmul + cyclic rot (odd ``q``)."""
-    _emit_parity_batch_body(
-        src,
-        e_blk,
-        o_blk,
-        dst,
-        is_odd=True,
-        batched_m=False,
-        src_has_m=False,
-        accumulate=accumulate,
-    )
-
-
-@kernel
-def pareto_sog_self_batch_x_even_kernel(
-    src: Arr[Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-):
-    """Mode-parallel self-only SOG Stage X across all ``m`` (even ``q``)."""
-    _emit_parity_batch_body(
-        src, e_blk, o_blk, dst, is_odd=False, batched_m=True, src_has_m=False
-    )
-
-
-@kernel
-def pareto_sog_self_batch_x_odd_kernel(
-    src: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-):
-    """Mode-parallel self-only SOG Stage X across all ``m`` (odd ``q``)."""
-    _emit_parity_batch_body(
-        src, e_blk, o_blk, dst, is_odd=True, batched_m=True, src_has_m=False
-    )
-
-
-@kernel
-def pareto_sog_self_batch_yz_even_kernel(
-    src: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    weights: Arr[Fin[_n_m_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-):
-    """Mode-parallel self-only SOG Stage Y/Z across all ``m`` (even ``q``)."""
-    _emit_parity_batch_body(
-        src,
-        e_blk,
-        o_blk,
-        dst,
-        is_odd=False,
-        batched_m=True,
-        src_has_m=True,
-        w_arr=weights,
-    )
-
-
-@kernel
-def pareto_sog_self_batch_yz_odd_kernel(
-    src: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    weights: Arr[Fin[_n_m_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-):
-    """Mode-parallel self-only SOG Stage Y/Z across all ``m`` (odd ``q``)."""
-    _emit_parity_batch_body(
-        src,
-        e_blk,
-        o_blk,
-        dst,
-        is_odd=True,
-        batched_m=True,
-        src_has_m=True,
-        w_arr=weights,
-    )
-
-
-def _emit_coupled_flat_stage(
-    src_all: Any,
-    prev_idx: Any,
-    prev_sc: Any,
-    self_idx: Any,
-    self_sc: Any,
-    next_idx: Any,
-    next_sc: Any,
-    e_blk: Any,
-    o_blk: Any,
-    g_pos: Any,
-    g_neg: Any,
-    u_pos: Any | None,
-    v_pos: Any | None,
-    u_neg: Any | None,
-    v_neg: Any | None,
-    w_arr: Any | None,
-    weight_scale: Any | None,
-    dst: Any,
-    *,
-    is_odd: bool,
-    is_lowrank: bool,
-    batched_m: bool,
-    src_has_m: bool,
-    accumulate: bool,
+def _emit_dense_nbr(
+    src_all: Any, nbr_idx: Any, nbr_sc: Any, g_mat: Any, ybuf: Any, b: Any
 ) -> None:
-    """Emit flat-axis coupled SOG sweep stage (box-parallel or mode-parallel)."""
-    q_expr = 2 * _qo_p + 1 if is_odd else 2 * _qo_p
-    q_dom = Fin[q_expr]
-    q2_dom = Fin[_q2_p]
-    e_dom = Fin[_qo_p + 1] if is_odd else Fin[_qo_p]
-    o_dom = Fin[_qo_p]
+    """Accumulate one dense neighbor box contribution into ``ybuf``."""
+    sc, nb = let(nbr_sc[b]), let(nbr_idx[b])
+    q_dom, q2_dom = Fin[2 * _qo_p + _par_p], Fin[_q2_p]
+    if sc != 0.0:
+        for i2 in Fin[_qo_p]:
+            r0, r1 = let(2 * i2), let(2 * i2 + 1)
+            for j in q_dom:
+                g0, g1 = let(sc * g_mat[r0, j]), let(sc * g_mat[r1, j])
+                for p in q2_dom:
+                    sv = let(src_all[nb, j, p])
+                    ybuf[r0, p] += g0 * sv
+                    ybuf[r1, p] += g1 * sv
+        for r in Fin[_par_p]:
+            rl = let(2 * _qo_p + r)
+            for j in q_dom:
+                gl = let(sc * g_mat[rl, j])
+                for p in q2_dom:
+                    ybuf[rl, p] += gl * src_all[nb, j, p]
 
-    def _do_one_box(
-        b: Any,
-        ve: Any,
-        vo: Any,
-        ye_row: Any,
-        yo_row: Any,
-        ybuf: Any,
-        lr_tmp: Any | None,
-        m_pre: tuple[Any, ...],
-        s_pre: tuple[Any, ...],
-        d_pre: tuple[Any, ...],
-        sc_out: Any,
-    ) -> None:
-        ss = let(self_sc[b])
-        bs = let(self_idx[b])
-        if ss != 0.0:
-            _emit_parity_flat(
-                src_all,
-                e_blk,
-                o_blk,
-                ve,
-                vo,
-                ye_row,
-                yo_row,
-                ybuf,
-                is_odd=is_odd,
-                q2_dom=q2_dom,
-                m_prefix=m_pre,
-                src_prefix=(*s_pre, bs),
-                scale_self=ss,
-            )
-        else:
+
+def _emit_lowrank_nbr(
+    src_all: Any, nbr_idx: Any, nbr_sc: Any, u_mat: Any, v_mat: Any,
+    lr_tmp: Any, ybuf: Any, b: Any,
+) -> None:
+    """Accumulate one low-rank ``U @ (V @ src)`` neighbor contribution."""
+    sc, nb = let(nbr_sc[b]), let(nbr_idx[b])
+    q_dom, q2_dom, r_dom = Fin[2 * _qo_p + _par_p], Fin[_q2_p], Fin[_rank_p]
+    if sc != 0.0:
+        for r in r_dom:
+            for p in q2_dom:
+                lr_tmp[r, p] = 0.0
+            for j in q_dom:
+                vrj = let(v_mat[r, j])
+                for p in q2_dom:
+                    lr_tmp[r, p] += vrj * src_all[nb, j, p]
+        for i in q_dom:
+            for r in r_dom:
+                uir = let(sc * u_mat[i, r])
+                for p in q2_dom:
+                    ybuf[i, p] += uir * lr_tmp[r, p]
+
+
+def _alloc_parity_bufs(
+    e_dom: Any, o_dom: Any, q_dom: Any, q2_dom: Any
+) -> tuple[Any, ...]:
+    """Allocate shared parity-folded SOG scratch buffers."""
+    return (
+        scratch((e_dom, q2_dom), dtype=_T_p),
+        scratch((o_dom, q2_dom), dtype=_T_p),
+        scratch((q2_dom,), dtype=_T_p),
+        scratch((q2_dom,), dtype=_T_p),
+        scratch((q_dom, q2_dom), dtype=_T_p),
+    )
+
+
+@kernel
+def pareto_sog_parity_rot_kernel(
+    src: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + _par_p], Fin[_q2_p], _T_p],  # pyright: ignore
+    e_blk: Arr[Fin[_qo_p + _par_p], Fin[_qo_p + _par_p], _T_p],  # pyright: ignore
+    o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
+    dst: Arr[Fin[_n_s0_p], Fin[_q2_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
+    *,
+    box_parallel: Const[bool] = True,  # pyright: ignore
+):
+    """Unified even/odd parity-folded axis-0 matmul + cyclic rotation."""
+    q_dom, q2_dom = Fin[2 * _qo_p + _par_p], Fin[_q2_p]
+    e_dom, o_dom = Fin[_qo_p + _par_p], Fin[_qo_p]
+    if not box_parallel:
+        bufs = _alloc_parity_bufs(e_dom, o_dom, q_dom, q2_dom)
+    for b in src.dom:
+        if box_parallel:
+            bufs = _alloc_parity_bufs(e_dom, o_dom, q_dom, q2_dom)
+        _emit_parity_flat(src, e_blk, o_blk, bufs, src_box=b)
+        for p in q2_dom:
             for i in q_dom:
-                for p in q2_dom:
-                    ybuf[i, p] = 0.0
-
-        sp = let(prev_sc[b])
-        bp = let(prev_idx[b])
-        if sp != 0.0:
-            if is_lowrank:
-                assert u_pos is not None and v_pos is not None and lr_tmp is not None
-                r_dom = Fin[_rank_p]
-                for r in r_dom:
-                    for p in q2_dom:
-                        lr_tmp[r, p] = 0.0
-                    for j in q_dom:
-                        vrj = let(v_pos[(*m_pre, r, j)])
-                        for p in q2_dom:
-                            lr_tmp[r, p] += vrj * src_all[(*s_pre, bp, j, p)]
-                for i in q_dom:
-                    for r in r_dom:
-                        uir = let(sp * u_pos[(*m_pre, i, r)])
-                        for p in q2_dom:
-                            ybuf[i, p] += uir * lr_tmp[r, p]
-            else:
-                for i2 in o_dom:
-                    r0 = let(2 * i2)
-                    r1 = let(2 * i2 + 1)
-                    for j in q_dom:
-                        gp0 = let(sp * g_pos[(*m_pre, r0, j)])
-                        gp1 = let(sp * g_pos[(*m_pre, r1, j)])
-                        for p in q2_dom:
-                            sv = let(src_all[(*s_pre, bp, j, p)])
-                            ybuf[r0, p] += gp0 * sv
-                            ybuf[r1, p] += gp1 * sv
-                if is_odd:
-                    rl = let(2 * _qo_p)
-                    for j in q_dom:
-                        gpl = let(sp * g_pos[(*m_pre, rl, j)])
-                        for p in q2_dom:
-                            ybuf[rl, p] += gpl * src_all[(*s_pre, bp, j, p)]
-
-        sn = let(next_sc[b])
-        bn = let(next_idx[b])
-        if sn != 0.0:
-            if is_lowrank:
-                assert u_neg is not None and v_neg is not None and lr_tmp is not None
-                r_dom = Fin[_rank_p]
-                for r in r_dom:
-                    for p in q2_dom:
-                        lr_tmp[r, p] = 0.0
-                    for j in q_dom:
-                        vrj = let(v_neg[(*m_pre, r, j)])
-                        for p in q2_dom:
-                            lr_tmp[r, p] += vrj * src_all[(*s_pre, bn, j, p)]
-                for i in q_dom:
-                    for r in r_dom:
-                        uir = let(sn * u_neg[(*m_pre, i, r)])
-                        for p in q2_dom:
-                            ybuf[i, p] += uir * lr_tmp[r, p]
-            else:
-                for i2 in o_dom:
-                    r0 = let(2 * i2)
-                    r1 = let(2 * i2 + 1)
-                    for j in q_dom:
-                        gn0 = let(sn * g_neg[(*m_pre, r0, j)])
-                        gn1 = let(sn * g_neg[(*m_pre, r1, j)])
-                        for p in q2_dom:
-                            sv = let(src_all[(*s_pre, bn, j, p)])
-                            ybuf[r0, p] += gn0 * sv
-                            ybuf[r1, p] += gn1 * sv
-                if is_odd:
-                    rl = let(2 * _qo_p)
-                    for j in q_dom:
-                        gnl = let(sn * g_neg[(*m_pre, rl, j)])
-                        for p in q2_dom:
-                            ybuf[rl, p] += gnl * src_all[(*s_pre, bn, j, p)]
-
-        if accumulate:
-            for p in q2_dom:
-                for i in q_dom:
-                    dst[(*d_pre, b, p, i)] += sc_out * ybuf[i, p]
-        else:
-            for p in q2_dom:
-                for i in q_dom:
-                    dst[(*d_pre, b, p, i)] = sc_out * ybuf[i, p]
-
-    if batched_m:
-        for m in e_blk.dom:
-            ve = scratch((e_dom, q2_dom), dtype=_T_p)
-            vo = scratch((o_dom, q2_dom), dtype=_T_p)
-            ye_row = scratch((q2_dom,), dtype=_T_p)
-            yo_row = scratch((q2_dom,), dtype=_T_p)
-            ybuf = scratch((q_dom, q2_dom), dtype=_T_p)
-            lr_tmp = (
-                scratch((Fin[_rank_p], q2_dom), dtype=_T_p) if is_lowrank else None
-            )
-            wm = let(w_arr[m]) if w_arr is not None else let(1.0)
-            for b in prev_idx.dom:
-                _do_one_box(
-                    b,
-                    ve,
-                    vo,
-                    ye_row,
-                    yo_row,
-                    ybuf,
-                    lr_tmp,
-                    (m,),
-                    (m,) if src_has_m else (),
-                    (m,),
-                    wm,
-                )
-    else:
-        for b in prev_idx.dom:
-            ve = scratch((e_dom, q2_dom), dtype=_T_p)
-            vo = scratch((o_dom, q2_dom), dtype=_T_p)
-            ye_row = scratch((q2_dom,), dtype=_T_p)
-            yo_row = scratch((q2_dom,), dtype=_T_p)
-            ybuf = scratch((q_dom, q2_dom), dtype=_T_p)
-            lr_tmp = (
-                scratch((Fin[_rank_p], q2_dom), dtype=_T_p) if is_lowrank else None
-            )
-            _do_one_box(
-                b,
-                ve,
-                vo,
-                ye_row,
-                yo_row,
-                ybuf,
-                lr_tmp,
-                (),
-                (),
-                (),
-                weight_scale if weight_scale is not None else 1.0,
-            )
+                dst[b, p, i] = bufs[4][i, p]
 
 
 @kernel
-def pareto_sog_batch_dense_x_even_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
+def pareto_sog_coupled_dense_kernel(
+    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + _par_p], Fin[_q2_p], _T_p],  # pyright: ignore
     prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
     prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
     self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
     self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
     next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
     next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    g_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    g_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-):
-    """Mode-parallel dense coupled SOG Stage X (even ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        g_pos,
-        g_neg,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        dst,
-        is_odd=False,
-        is_lowrank=False,
-        batched_m=True,
-        src_has_m=False,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_dense_x_odd_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    g_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    g_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-):
-    """Mode-parallel dense coupled SOG Stage X (odd ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        g_pos,
-        g_neg,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        dst,
-        is_odd=True,
-        is_lowrank=False,
-        batched_m=True,
-        src_has_m=False,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_dense_yz_even_kernel(
-    src_all: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    g_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    g_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    weights: Arr[Fin[_n_m_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-):
-    """Mode-parallel dense coupled SOG Stage Y/Z (even ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        g_pos,
-        g_neg,
-        None,
-        None,
-        None,
-        None,
-        weights,
-        None,
-        dst,
-        is_odd=False,
-        is_lowrank=False,
-        batched_m=True,
-        src_has_m=True,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_dense_yz_odd_kernel(
-    src_all: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    g_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    g_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    weights: Arr[Fin[_n_m_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-):
-    """Mode-parallel dense coupled SOG Stage Y/Z (odd ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        g_pos,
-        g_neg,
-        None,
-        None,
-        None,
-        None,
-        weights,
-        None,
-        dst,
-        is_odd=True,
-        is_lowrank=False,
-        batched_m=True,
-        src_has_m=True,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_lowrank_x_even_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    u_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_pos: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    u_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_neg: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-):
-    """Mode-parallel low-rank coupled SOG Stage X (even ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        None,
-        None,
-        u_pos,
-        v_pos,
-        u_neg,
-        v_neg,
-        None,
-        None,
-        dst,
-        is_odd=False,
-        is_lowrank=True,
-        batched_m=True,
-        src_has_m=False,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_lowrank_x_odd_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    u_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_pos: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    u_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_neg: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-):
-    """Mode-parallel low-rank coupled SOG Stage X (odd ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        None,
-        None,
-        u_pos,
-        v_pos,
-        u_neg,
-        v_neg,
-        None,
-        None,
-        dst,
-        is_odd=True,
-        is_lowrank=True,
-        batched_m=True,
-        src_has_m=False,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_lowrank_yz_even_kernel(
-    src_all: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    u_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_pos: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    u_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_neg: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    weights: Arr[Fin[_n_m_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-):
-    """Mode-parallel low-rank coupled SOG Stage Y/Z (even ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        None,
-        None,
-        u_pos,
-        v_pos,
-        u_neg,
-        v_neg,
-        weights,
-        None,
-        dst,
-        is_odd=False,
-        is_lowrank=True,
-        batched_m=True,
-        src_has_m=True,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_batch_lowrank_yz_odd_kernel(
-    src_all: Arr[Fin[_n_m_p], Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_n_m_p], Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_n_m_p], Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    u_pos: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_pos: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    u_neg: Arr[Fin[_n_m_p], Fin[2 * _qo_p + 1], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_neg: Arr[Fin[_n_m_p], Fin[_rank_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    weights: Arr[Fin[_n_m_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_m_p], Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-):
-    """Mode-parallel low-rank coupled SOG Stage Y/Z (odd ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        None,
-        None,
-        u_pos,
-        v_pos,
-        u_neg,
-        v_neg,
-        weights,
-        None,
-        dst,
-        is_odd=True,
-        is_lowrank=True,
-        batched_m=True,
-        src_has_m=True,
-        accumulate=False,
-    )
-
-
-@kernel
-def pareto_sog_stage_dense_even_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
+    e_blk: Arr[Fin[_qo_p + _par_p], Fin[_qo_p + _par_p], _T_p],  # pyright: ignore
     o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    g_pos: Arr[Fin[2 * _qo_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    g_neg: Arr[Fin[2 * _qo_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    weight_scale: _T_p,  # pyright: ignore
-    dst: Arr[Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
+    g_pos: Arr[Fin[2 * _qo_p + _par_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
+    g_neg: Arr[Fin[2 * _qo_p + _par_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
+    dst: Arr[Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
     *,
-    accumulate: Const[bool] = False,  # pyright: ignore
+    box_parallel: Const[bool] = True,  # pyright: ignore
 ):
-    """Box-parallel single-stage dense coupled SOG sweep (even ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        g_pos,
-        g_neg,
-        None,
-        None,
-        None,
-        None,
-        None,
-        weight_scale,
-        dst,
-        is_odd=False,
-        is_lowrank=False,
-        batched_m=False,
-        src_has_m=False,
-        accumulate=accumulate,
-    )
+    """Unified even/odd dense 3-neighbor coupled 1D SOG sweep stage."""
+    q_dom, q2_dom = Fin[2 * _qo_p + _par_p], Fin[_q2_p]
+    e_dom, o_dom = Fin[_qo_p + _par_p], Fin[_qo_p]
+    if not box_parallel:
+        bufs = _alloc_parity_bufs(e_dom, o_dom, q_dom, q2_dom)
+    for b in prev_idx.dom:
+        if box_parallel:
+            bufs = _alloc_parity_bufs(e_dom, o_dom, q_dom, q2_dom)
+        _emit_coupled_self(src_all, self_idx, self_sc, e_blk, o_blk, bufs, b)
+        _emit_dense_nbr(src_all, prev_idx, prev_sc, g_pos, bufs[4], b)
+        _emit_dense_nbr(src_all, next_idx, next_sc, g_neg, bufs[4], b)
+        for p in q2_dom:
+            for i in q_dom:
+                dst[b, p, i] = bufs[4][i, p]
 
 
 @kernel
-def pareto_sog_stage_dense_odd_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
+def pareto_sog_coupled_lowrank_kernel(
+    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + _par_p], Fin[_q2_p], _T_p],  # pyright: ignore
     prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
     prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
     self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
     self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
     next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
     next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
+    e_blk: Arr[Fin[_qo_p + _par_p], Fin[_qo_p + _par_p], _T_p],  # pyright: ignore
     o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    g_pos: Arr[Fin[2 * _qo_p + 1], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    g_neg: Arr[Fin[2 * _qo_p + 1], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    weight_scale: _T_p,  # pyright: ignore
-    dst: Arr[Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
+    u_pos: Arr[Fin[2 * _qo_p + _par_p], Fin[_rank_p], _T_p],  # pyright: ignore
+    v_pos: Arr[Fin[_rank_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
+    u_neg: Arr[Fin[2 * _qo_p + _par_p], Fin[_rank_p], _T_p],  # pyright: ignore
+    v_neg: Arr[Fin[_rank_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
+    dst: Arr[Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + _par_p], _T_p],  # pyright: ignore
     *,
-    accumulate: Const[bool] = False,  # pyright: ignore
+    box_parallel: Const[bool] = True,  # pyright: ignore
 ):
-    """Box-parallel single-stage dense coupled SOG sweep (odd ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        g_pos,
-        g_neg,
-        None,
-        None,
-        None,
-        None,
-        None,
-        weight_scale,
-        dst,
-        is_odd=True,
-        is_lowrank=False,
-        batched_m=False,
-        src_has_m=False,
-        accumulate=accumulate,
-    )
-
-
-@kernel
-def pareto_sog_stage_lowrank_even_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    u_pos: Arr[Fin[2 * _qo_p], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_pos: Arr[Fin[_rank_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    u_neg: Arr[Fin[2 * _qo_p], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_neg: Arr[Fin[_rank_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    weight_scale: _T_p,  # pyright: ignore
-    dst: Arr[Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p], _T_p],  # pyright: ignore
-    *,
-    accumulate: Const[bool] = False,  # pyright: ignore
-):
-    """Box-parallel single-stage low-rank coupled SOG sweep (even ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        None,
-        None,
-        u_pos,
-        v_pos,
-        u_neg,
-        v_neg,
-        None,
-        weight_scale,
-        dst,
-        is_odd=False,
-        is_lowrank=True,
-        batched_m=False,
-        src_has_m=False,
-        accumulate=accumulate,
-    )
-
-
-@kernel
-def pareto_sog_stage_lowrank_odd_kernel(
-    src_all: Arr[Fin[_n_s0_p], Fin[2 * _qo_p + 1], Fin[_q2_p], _T_p],  # pyright: ignore
-    prev_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    prev_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    self_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    self_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    next_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    next_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    e_blk: Arr[Fin[_qo_p + 1], Fin[_qo_p + 1], _T_p],  # pyright: ignore
-    o_blk: Arr[Fin[_qo_p], Fin[_qo_p], _T_p],  # pyright: ignore
-    u_pos: Arr[Fin[2 * _qo_p + 1], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_pos: Arr[Fin[_rank_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    u_neg: Arr[Fin[2 * _qo_p + 1], Fin[_rank_p], _T_p],  # pyright: ignore
-    v_neg: Arr[Fin[_rank_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    weight_scale: _T_p,  # pyright: ignore
-    dst: Arr[Fin[_n_s1_p], Fin[_q2_p], Fin[2 * _qo_p + 1], _T_p],  # pyright: ignore
-    *,
-    accumulate: Const[bool] = False,  # pyright: ignore
-):
-    """Box-parallel single-stage low-rank coupled SOG sweep (odd ``q``)."""
-    _emit_coupled_flat_stage(
-        src_all,
-        prev_idx,
-        prev_sc,
-        self_idx,
-        self_sc,
-        next_idx,
-        next_sc,
-        e_blk,
-        o_blk,
-        None,
-        None,
-        u_pos,
-        v_pos,
-        u_neg,
-        v_neg,
-        None,
-        weight_scale,
-        dst,
-        is_odd=True,
-        is_lowrank=True,
-        batched_m=False,
-        src_has_m=False,
-        accumulate=accumulate,
-    )
+    """Unified even/odd low-rank factored 3-neighbor 1D SOG sweep stage."""
+    q_dom, q2_dom = Fin[2 * _qo_p + _par_p], Fin[_q2_p]
+    e_dom, o_dom = Fin[_qo_p + _par_p], Fin[_qo_p]
+    if not box_parallel:
+        bufs = _alloc_parity_bufs(e_dom, o_dom, q_dom, q2_dom)
+        lr_tmp = scratch((Fin[_rank_p], q2_dom), dtype=_T_p)
+    for b in prev_idx.dom:
+        if box_parallel:
+            bufs = _alloc_parity_bufs(e_dom, o_dom, q_dom, q2_dom)
+            lr_tmp = scratch((Fin[_rank_p], q2_dom), dtype=_T_p)
+        ybuf = bufs[4]
+        _emit_coupled_self(src_all, self_idx, self_sc, e_blk, o_blk, bufs, b)
+        _emit_lowrank_nbr(src_all, prev_idx, prev_sc, u_pos, v_pos, lr_tmp, ybuf, b)
+        _emit_lowrank_nbr(src_all, next_idx, next_sc, u_neg, v_neg, lr_tmp, ybuf, b)
+        for p in q2_dom:
+            for i in q_dom:
+                dst[b, p, i] = ybuf[i, p]
 
 
 @kernel
@@ -1267,13 +426,15 @@ def pareto_sog_cross_level_kernel(
     q_dom = Fin[_q_p]
     for g in tgt_leaf_ids.dom:
         tl = let(tgt_leaf_ids[g])
-        tmp1 = scratch((q_dom, q_dom, q_dom), dtype=_T_p)
-        tmp2 = scratch((q_dom, q_dom, q_dom), dtype=_T_p)
+        tmp1, tmp2 = (
+            scratch((q_dom, q_dom, q_dom), dtype=_T_p),
+            scratch((q_dom, q_dom, q_dom), dtype=_T_p),
+        )
         for ip in pair_src_leaf.dom[g]:
             sl = let(pair_src_leaf[g, ip])
-            sx = let(pair_sx[g, ip])
-            sy = let(pair_sy[g, ip])
-            sz = let(pair_sz[g, ip])
+            sx, sy, sz = (
+                let(pair_sx[g, ip]), let(pair_sy[g, ip]), let(pair_sz[g, ip])
+            )
             sc = let(pair_scale[g, ip])
             for m in weights.dom:
                 act_m = let(active_1d[sx, m] * active_1d[sy, m] * active_1d[sz, m])
@@ -1301,64 +462,44 @@ def pareto_sog_cross_level_kernel(
                     for tx in q_dom:
                         for ty in q_dom:
                             for tz in q_dom:
-                                acc = let(
-                                    reduce_sum(
-                                        mats_1d[sz, m, tz, iz] * tmp2[tx, ty, iz]
-                                        for iz in q_dom
-                                    )
-                                )
+                                acc = let(reduce_sum(
+                                    mats_1d[sz, m, tz, iz] * tmp2[tx, ty, iz]
+                                    for iz in q_dom
+                                ))
                                 out_leaves[tl, tx, ty, tz] += w_tot * acc
 
 
 # ---------------------------------------------------------------------------
-# 3. Adaptive 3D Schmidt Solid-Harmonic List-3 M2P, List-4 P2L, & Smooth P2P
+# 3. Adaptive 3D Schmidt Solid-Harmonic List-3/4 (M2P & P2L) & Smooth P2P
 # ---------------------------------------------------------------------------
 
 
 def _emit_sh_tables(
-    dx: Any,
-    dy: Any,
-    dz: Any,
-    kappa_b: Any,
-    a_mat: Any,
-    b_mat: Any,
-    sec_shift: Any,
-    cm_tab: Any,
-    sm_tab: Any,
-    c_tab: Any,
-    s_tab: Any,
-    rad_tab: Any,
-    term_tab: Any | None,
-    *,
-    is_yukawa: bool,
+    dx: Any, dy: Any, dz: Any, kappa_b: Any, a_mat: Any, b_mat: Any,
+    sec_shift: Any, tabs: tuple[Any, ...], *, is_yukawa: bool,
 ) -> None:
-    """Fill single-assignment irregular Schmidt SH tables ``(c_tab, s_tab, rad)``."""
+    """Fill irregular Schmidt solid-harmonic tables ``(c_tab, s_tab, rad)``."""
+    cm_tab, sm_tab, c_tab, s_tab, rad_tab, term_tab = tabs
     r2 = let(dx * dx + dy * dy + dz * dz)
     r2s = let(where(r2 > 0.0, r2, 1.0))
     inv_r = let(where(r2 > 0.0, 1.0 / sqrt(r2s), 0.0))
     r_val = let(where(r2 > 0.0, sqrt(r2s), 0.0))
-    ux = let(dx * inv_r)
-    uy = let(dy * inv_r)
-    uz = let(dz * inv_r)
+    ux, uy, uz = let(dx * inv_r), let(dy * inv_r), let(dz * inv_r)
 
-    cm_tab[0] = 1.0
-    sm_tab[0] = 0.0
+    cm_tab[0], sm_tab[0] = 1.0, 0.0
     for m_off in Fin[_ord_p]:
-        m = let(m_off + 1)
-        sc = let(sec_shift[m_off])
+        m, sc = let(m_off + 1), let(sec_shift[m_off])
         cm_tab[m] = sc * (ux * cm_tab[m_off] - uy * sm_tab[m_off])
         sm_tab[m] = sc * (uy * cm_tab[m_off] + ux * sm_tab[m_off])
 
     for m in a_mat.dom:
-        c_tab[m, m] = cm_tab[m]
-        s_tab[m, m] = sm_tab[m]
+        c_tab[m, m], s_tab[m, m] = cm_tab[m], sm_tab[m]
         if m < _ord_p:
             c_tab[m + 1, m] = a_mat[m + 1, m] * uz * cm_tab[m]
             s_tab[m + 1, m] = a_mat[m + 1, m] * uz * sm_tab[m]
             for n_off in Fin[_ord_p - m - 1]:
                 n = let(m + 2 + n_off)
-                an_z = let(a_mat[n, m] * uz)
-                bn = let(b_mat[n, m])
+                an_z, bn = let(a_mat[n, m] * uz), let(b_mat[n, m])
                 c_tab[n, m] = an_z * c_tab[n - 1, m] - bn * c_tab[n - 2, m]
                 s_tab[n, m] = an_z * s_tab[n - 1, m] - bn * s_tab[n - 2, m]
 
@@ -1375,167 +516,154 @@ def _emit_sh_tables(
             for k_off in Fin[n]:
                 k = let(k_off + 1)
                 term_tab[k] = (
-                    term_tab[k_off]
-                    * gr
-                    * (2.0 * (n - k + 1))
+                    term_tab[k_off] * gr * (2.0 * (n - k + 1))
                     / (k * (2 * n - k + 1))
                 )
-            poly_v = let(reduce_sum(term_tab[k_i] for k_i in Fin[n + 1]))
-            rad_tab[n] = rad_tab[n] * exp_ngr * poly_v
+            rad_tab[n] = (
+                rad_tab[n] * exp_ngr
+                * let(reduce_sum(term_tab[k_i] for k_i in Fin[n + 1]))
+            )
+
+
+def _alloc_sh_tabs(ord1_dom: Any, *, is_yukawa: bool) -> tuple[Any, ...]:
+    """Allocate per-group Schmidt solid-harmonic recurrence scratch tables."""
+    return (
+        scratch((ord1_dom,), dtype=_T_p),
+        scratch((ord1_dom,), dtype=_T_p),
+        scratch((ord1_dom, ord1_dom), dtype=_T_p),
+        scratch((ord1_dom, ord1_dom), dtype=_T_p),
+        scratch((ord1_dom,), dtype=_T_p),
+        scratch((ord1_dom,), dtype=_T_p) if is_yukawa else None,
+    )
 
 
 @kernel
 def pareto_sh_m2p_kernel(
-    tgt_leaf_ids: Arr[Fin[_n_grp_p], Distinct[Fin[_n_lv_p]]],  # pyright: ignore
-    pair_src_box: Arr[Fin[_n_grp_p], _grp_pairs_p, Fin[_n_bx_p]],  # pyright: ignore
+    tgt_ids: Arr[Fin[_n_grp_p], Distinct[Fin[_n_tgt_p]]],  # pyright: ignore
+    pair_src: Arr[Fin[_n_grp_p], _grp_pairs_p, Fin[_n_src_p]],  # pyright: ignore
     unit_pts: Arr[Fin[_n_q3_p], Fin[3], _T_p],  # pyright: ignore
-    leaf_ctr: Arr[Fin[_n_lv_p], Fin[3], _T_p],  # pyright: ignore
-    leaf_h: Arr[Fin[_n_lv_p], _T_p],  # pyright: ignore
-    box_ctr: Arr[Fin[_n_bx_p], Fin[3], _T_p],  # pyright: ignore
-    box_h: Arr[Fin[_n_bx_p], _T_p],  # pyright: ignore
+    tgt_ctr: Arr[Fin[_n_tgt_p], Fin[3], _T_p],  # pyright: ignore
+    tgt_h: Arr[Fin[_n_tgt_p], _T_p],  # pyright: ignore
+    src_ctr: Arr[Fin[_n_src_p], Fin[3], _T_p],  # pyright: ignore
+    src_h: Arr[Fin[_n_src_p], _T_p],  # pyright: ignore
     kappa: _T_p,  # pyright: ignore
     a_mat: Arr[Fin[_ord1_p], Fin[_ord1_p], _T_p],  # pyright: ignore
     b_mat: Arr[Fin[_ord1_p], Fin[_ord1_p], _T_p],  # pyright: ignore
     sec_shift: Arr[Fin[_ord_p], _T_p],  # pyright: ignore
     sh_cos: Arr[Fin[_ord1_p], Fin[_ord1_p], Fin[_n_sh_p]],  # pyright: ignore
     sh_sin: Arr[Fin[_ord1_p], Fin[_ord1_p], Fin[_n_sh_p]],  # pyright: ignore
-    mpoles: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    out_leaves: Arr[Fin[_n_lv_p], Fin[_n_q3_p], _T_p],  # pyright: ignore
+    sh_coeffs: Arr[Fin[_n_src_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    leaf_vals: Arr[Fin[_n_tgt_p], Fin[_n_q3_p], _T_p],  # pyright: ignore
     *,
     is_yukawa: Const[bool] = False,  # pyright: ignore
 ):
-    """Adaptive List-3 Schmidt solid-harmonic M2P (Laplace & Yukawa)."""
-    ord1_dom = Fin[_ord1_p]
-    for g in tgt_leaf_ids.dom:
-        cm_tab = scratch((ord1_dom,), dtype=_T_p)
-        sm_tab = scratch((ord1_dom,), dtype=_T_p)
-        c_tab = scratch((ord1_dom, ord1_dom), dtype=_T_p)
-        s_tab = scratch((ord1_dom, ord1_dom), dtype=_T_p)
-        rad_tab = scratch((ord1_dom,), dtype=_T_p)
-        term_tab = scratch((ord1_dom,), dtype=_T_p) if is_yukawa else None
-        tl = let(tgt_leaf_ids[g])
-        tcx = let(leaf_ctr[tl, 0])
-        tcy = let(leaf_ctr[tl, 1])
-        tcz = let(leaf_ctr[tl, 2])
-        th = let(leaf_h[tl])
-        for ip in pair_src_box.dom[g]:
-            sb = let(pair_src_box[g, ip])
-            scx = let(box_ctr[sb, 0])
-            scy = let(box_ctr[sb, 1])
-            scz = let(box_ctr[sb, 2])
-            sh_w = let(box_h[sb])
+    """Adaptive List-3 Schmidt solid-harmonic M2P (Laplace/Yukawa)."""
+    for g in tgt_ids.dom:
+        tabs = _alloc_sh_tabs(Fin[_ord1_p], is_yukawa=is_yukawa)
+        c_tab, s_tab, rad_tab = tabs[2], tabs[3], tabs[4]
+        tid = let(tgt_ids[g])
+        tcx, tcy, tcz = (
+            let(tgt_ctr[tid, 0]), let(tgt_ctr[tid, 1]), let(tgt_ctr[tid, 2])
+        )
+        th = let(tgt_h[tid])
+        for ip in pair_src.dom[g]:
+            sid = let(pair_src[g, ip])
+            scx, scy, scz = (
+                let(src_ctr[sid, 0]), let(src_ctr[sid, 1]), let(src_ctr[sid, 2])
+            )
+            sh_w = let(src_h[sid])
             inv_sh = let(1.0 / sh_w)
-            sc = let(_INV_4PI * inv_sh)
-            kb = let(kappa * sh_w)
+            sc, kb = let(_INV_4PI * inv_sh), let(kappa * sh_w)
             for iq in unit_pts.dom:
-                dx = let((tcx + th * unit_pts[iq, 0] - scx) * inv_sh)
-                dy = let((tcy + th * unit_pts[iq, 1] - scy) * inv_sh)
-                dz = let((tcz + th * unit_pts[iq, 2] - scz) * inv_sh)
                 _emit_sh_tables(
-                    dx,
-                    dy,
-                    dz,
-                    kb,
-                    a_mat,
-                    b_mat,
-                    sec_shift,
-                    cm_tab,
-                    sm_tab,
-                    c_tab,
-                    s_tab,
-                    rad_tab,
-                    term_tab,
-                    is_yukawa=is_yukawa,
+                    let((tcx + th * unit_pts[iq, 0] - scx) * inv_sh),
+                    let((tcy + th * unit_pts[iq, 1] - scy) * inv_sh),
+                    let((tcz + th * unit_pts[iq, 2] - scz) * inv_sh),
+                    kb, a_mat, b_mat, sec_shift, tabs, is_yukawa=is_yukawa,
                 )
                 for n in a_mat.dom:
                     rv = let(sc * rad_tab[n])
-                    out_leaves[tl, iq] += (
-                        mpoles[sb, sh_cos[n, 0]] * rv * c_tab[n, 0]
+                    leaf_vals[tid, iq] += (
+                        sh_coeffs[sid, sh_cos[n, 0]] * rv * c_tab[n, 0]
                     )
                     for m_off in Fin[n]:
                         m_i = let(m_off + 1)
-                        out_leaves[tl, iq] += (_SQRT2 * rv) * (
-                            mpoles[sb, sh_cos[n, m_i]] * c_tab[n, m_i]
-                            + mpoles[sb, sh_sin[n, m_i]] * s_tab[n, m_i]
+                        leaf_vals[tid, iq] += (_SQRT2 * rv) * (
+                            sh_coeffs[sid, sh_cos[n, m_i]] * c_tab[n, m_i]
+                            + sh_coeffs[sid, sh_sin[n, m_i]] * s_tab[n, m_i]
                         )
 
 
 @kernel
 def pareto_sh_p2l_kernel(
-    tgt_box_ids: Arr[Fin[_n_grp_p], Distinct[Fin[_n_bx_p]]],  # pyright: ignore
-    pair_src_leaf: Arr[Fin[_n_grp_p], _grp_pairs_p, Fin[_n_lv_p]],  # pyright: ignore
+    tgt_ids: Arr[Fin[_n_grp_p], Distinct[Fin[_n_tgt_p]]],  # pyright: ignore
+    pair_src: Arr[Fin[_n_grp_p], _grp_pairs_p, Fin[_n_src_p]],  # pyright: ignore
     unit_pts: Arr[Fin[_n_q3_p], Fin[3], _T_p],  # pyright: ignore
-    unit_w: Arr[Fin[_n_q3_p], _T_p],  # pyright: ignore
-    leaf_ctr: Arr[Fin[_n_lv_p], Fin[3], _T_p],  # pyright: ignore
-    leaf_h: Arr[Fin[_n_lv_p], _T_p],  # pyright: ignore
-    box_ctr: Arr[Fin[_n_bx_p], Fin[3], _T_p],  # pyright: ignore
-    box_h: Arr[Fin[_n_bx_p], _T_p],  # pyright: ignore
+    pt_weights: Arr[Fin[_n_q3_p], _T_p],  # pyright: ignore
+    tgt_ctr: Arr[Fin[_n_tgt_p], Fin[3], _T_p],  # pyright: ignore
+    tgt_h: Arr[Fin[_n_tgt_p], _T_p],  # pyright: ignore
+    src_ctr: Arr[Fin[_n_src_p], Fin[3], _T_p],  # pyright: ignore
+    src_h: Arr[Fin[_n_src_p], _T_p],  # pyright: ignore
     kappa: _T_p,  # pyright: ignore
     a_mat: Arr[Fin[_ord1_p], Fin[_ord1_p], _T_p],  # pyright: ignore
     b_mat: Arr[Fin[_ord1_p], Fin[_ord1_p], _T_p],  # pyright: ignore
     sec_shift: Arr[Fin[_ord_p], _T_p],  # pyright: ignore
     sh_cos: Arr[Fin[_ord1_p], Fin[_ord1_p], Fin[_n_sh_p]],  # pyright: ignore
     sh_sin: Arr[Fin[_ord1_p], Fin[_ord1_p], Fin[_n_sh_p]],  # pyright: ignore
-    f_leaves: Arr[Fin[_n_lv_p], Fin[_n_q3_p], _T_p],  # pyright: ignore
-    locals_out: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    sh_coeffs: Arr[Fin[_n_tgt_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    leaf_vals: Arr[Fin[_n_src_p], Fin[_n_q3_p], _T_p],  # pyright: ignore
     *,
     is_yukawa: Const[bool] = False,  # pyright: ignore
 ):
-    """Adaptive List-4 Schmidt solid-harmonic P2L (Laplace & Yukawa)."""
-    ord1_dom = Fin[_ord1_p]
-    for g in tgt_box_ids.dom:
-        cm_tab = scratch((ord1_dom,), dtype=_T_p)
-        sm_tab = scratch((ord1_dom,), dtype=_T_p)
-        c_tab = scratch((ord1_dom, ord1_dom), dtype=_T_p)
-        s_tab = scratch((ord1_dom, ord1_dom), dtype=_T_p)
-        rad_tab = scratch((ord1_dom,), dtype=_T_p)
-        term_tab = scratch((ord1_dom,), dtype=_T_p) if is_yukawa else None
-        tb = let(tgt_box_ids[g])
-        tcx = let(box_ctr[tb, 0])
-        tcy = let(box_ctr[tb, 1])
-        tcz = let(box_ctr[tb, 2])
-        th = let(box_h[tb])
-        inv_th = let(1.0 / th)
-        kb = let(kappa * th)
-        for ip in pair_src_leaf.dom[g]:
-            sl = let(pair_src_leaf[g, ip])
-            scx = let(leaf_ctr[sl, 0])
-            scy = let(leaf_ctr[sl, 1])
-            scz = let(leaf_ctr[sl, 2])
-            sh_w = let(leaf_h[sl])
-            vol_sc = let(sh_w * sh_w * sh_w * _INV_4PI * inv_th)
+    """Adaptive List-4 Schmidt solid-harmonic P2L (Laplace/Yukawa)."""
+    for g in tgt_ids.dom:
+        tabs = _alloc_sh_tabs(Fin[_ord1_p], is_yukawa=is_yukawa)
+        c_tab, s_tab, rad_tab = tabs[2], tabs[3], tabs[4]
+        tid = let(tgt_ids[g])
+        tcx, tcy, tcz = (
+            let(tgt_ctr[tid, 0]), let(tgt_ctr[tid, 1]), let(tgt_ctr[tid, 2])
+        )
+        th = let(tgt_h[tid])
+        inv_th, kb = let(1.0 / th), let(kappa * th)
+        for ip in pair_src.dom[g]:
+            sid = let(pair_src[g, ip])
+            scx, scy, scz = (
+                let(src_ctr[sid, 0]), let(src_ctr[sid, 1]), let(src_ctr[sid, 2])
+            )
+            sh_w = let(src_h[sid])
             for iq in unit_pts.dom:
-                qj = let(vol_sc * unit_w[iq] * f_leaves[sl, iq])
-                dx = let((scx + sh_w * unit_pts[iq, 0] - tcx) * inv_th)
-                dy = let((scy + sh_w * unit_pts[iq, 1] - tcy) * inv_th)
-                dz = let((scz + sh_w * unit_pts[iq, 2] - tcz) * inv_th)
                 _emit_sh_tables(
-                    dx,
-                    dy,
-                    dz,
-                    kb,
-                    a_mat,
-                    b_mat,
-                    sec_shift,
-                    cm_tab,
-                    sm_tab,
-                    c_tab,
-                    s_tab,
-                    rad_tab,
-                    term_tab,
-                    is_yukawa=is_yukawa,
+                    let((scx + sh_w * unit_pts[iq, 0] - tcx) * inv_th),
+                    let((scy + sh_w * unit_pts[iq, 1] - tcy) * inv_th),
+                    let((scz + sh_w * unit_pts[iq, 2] - tcz) * inv_th),
+                    kb, a_mat, b_mat, sec_shift, tabs, is_yukawa=is_yukawa,
+                )
+                qj = let(
+                    (sh_w * sh_w * sh_w * _INV_4PI * inv_th)
+                    * pt_weights[iq]
+                    * leaf_vals[sid, iq]
                 )
                 for n in a_mat.dom:
                     rv = let(qj * rad_tab[n])
-                    locals_out[tb, sh_cos[n, 0]] += rv * c_tab[n, 0]
+                    sh_coeffs[tid, sh_cos[n, 0]] += rv * c_tab[n, 0]
                     for m_off in Fin[n]:
-                        m_i = let(m_off + 1)
-                        locals_out[tb, sh_cos[n, m_i]] += (
-                            _SQRT2 * rv * c_tab[n, m_i]
-                        )
-                        locals_out[tb, sh_sin[n, m_i]] += (
-                            _SQRT2 * rv * s_tab[n, m_i]
-                        )
+                        m_i, s2r = let(m_off + 1), let(_SQRT2 * rv)
+                        sh_coeffs[tid, sh_cos[n, m_i]] += s2r * c_tab[n, m_i]
+                        sh_coeffs[tid, sh_sin[n, m_i]] += s2r * s_tab[n, m_i]
+
+
+def _p2p_dist(
+    t_xyz: tuple[Any, Any, Any], s_xyz: tuple[Any, Any, Any],
+    sh_w: Any, unit_pts: Any, is_i: Any,
+) -> Any:
+    """Return Euclidean distance between target and source quadrature point."""
+    tx, ty, tz = t_xyz
+    scx, scy, scz = s_xyz
+    return sqrt(
+        (tx - (scx + sh_w * unit_pts[is_i, 0])) ** 2
+        + (ty - (scy + sh_w * unit_pts[is_i, 1])) ** 2
+        + (tz - (scz + sh_w * unit_pts[is_i, 2])) ** 2
+    )
 
 
 @kernel
@@ -1555,55 +683,35 @@ def pareto_smooth_p2p_kernel(
     """Smooth Gauss-Legendre P2P interaction over CSR leaf pairs (Laplace/Yukawa)."""
     for g in tgt_leaf_ids.dom:
         tl = let(tgt_leaf_ids[g])
-        tcx = let(leaf_ctr[tl, 0])
-        tcy = let(leaf_ctr[tl, 1])
-        tcz = let(leaf_ctr[tl, 2])
+        tc = (let(leaf_ctr[tl, 0]), let(leaf_ctr[tl, 1]), let(leaf_ctr[tl, 2]))
         th = let(leaf_h[tl])
         for ip in pair_src_leaf.dom[g]:
             sl = let(pair_src_leaf[g, ip])
-            scx = let(leaf_ctr[sl, 0])
-            scy = let(leaf_ctr[sl, 1])
-            scz = let(leaf_ctr[sl, 2])
+            sc = (let(leaf_ctr[sl, 0]), let(leaf_ctr[sl, 1]), let(leaf_ctr[sl, 2]))
             sh_w = let(leaf_h[sl])
             vol_sc = let(sh_w * sh_w * sh_w * _INV_4PI)
             for it in unit_pts.dom:
-                tx = let(tcx + th * unit_pts[it, 0])
-                ty = let(tcy + th * unit_pts[it, 1])
-                tz = let(tcz + th * unit_pts[it, 2])
-                if is_yukawa:
-                    acc = let(
-                        reduce_sum(
-                            (unit_w[is_i] * f_leaves[sl, is_i])
-                            * exp(
-                                -kappa
-                                * sqrt(
-                                    (tx - (scx + sh_w * unit_pts[is_i, 0])) ** 2
-                                    + (ty - (scy + sh_w * unit_pts[is_i, 1])) ** 2
-                                    + (tz - (scz + sh_w * unit_pts[is_i, 2])) ** 2
-                                )
-                            )
-                            / sqrt(
-                                (tx - (scx + sh_w * unit_pts[is_i, 0])) ** 2
-                                + (ty - (scy + sh_w * unit_pts[is_i, 1])) ** 2
-                                + (tz - (scz + sh_w * unit_pts[is_i, 2])) ** 2
-                            )
-                            for is_i in unit_pts.dom
+                t_pt = (
+                    let(tc[0] + th * unit_pts[it, 0]),
+                    let(tc[1] + th * unit_pts[it, 1]),
+                    let(tc[2] + th * unit_pts[it, 2]),
+                )
+                acc = let(
+                    reduce_sum(
+                        (
+                            (unit_w[j] * f_leaves[sl, j])
+                            * exp(-kappa * _p2p_dist(t_pt, sc, sh_w, unit_pts, j))
+                            / _p2p_dist(t_pt, sc, sh_w, unit_pts, j)
                         )
-                    )
-                    out_leaves[tl, it] += vol_sc * acc
-                else:
-                    acc = let(
-                        reduce_sum(
-                            (unit_w[is_i] * f_leaves[sl, is_i])
-                            / sqrt(
-                                (tx - (scx + sh_w * unit_pts[is_i, 0])) ** 2
-                                + (ty - (scy + sh_w * unit_pts[is_i, 1])) ** 2
-                                + (tz - (scz + sh_w * unit_pts[is_i, 2])) ** 2
-                            )
-                            for is_i in unit_pts.dom
+                        if is_yukawa
+                        else (
+                            (unit_w[j] * f_leaves[sl, j])
+                            / _p2p_dist(t_pt, sc, sh_w, unit_pts, j)
                         )
+                        for j in unit_pts.dom
                     )
-                    out_leaves[tl, it] += vol_sc * acc
+                )
+                out_leaves[tl, it] += vol_sc * acc
 
 
 # ---------------------------------------------------------------------------
@@ -1613,37 +721,6 @@ def pareto_smooth_p2p_kernel(
 
 @kernel
 def pareto_dmk_axis0_contract_rot_kernel(
-    m_mat: Arr[Fin[_n_out_p], Fin[_n_in_p], _T_p],  # pyright: ignore
-    scale: _T_p,  # pyright: ignore
-    src: Arr[Fin[_n_bx_p], Fin[_n_in_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    dst: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_out_p], _T_p],  # pyright: ignore
-    *,
-    accumulate: Const[bool] = False,  # pyright: ignore
-):
-    """Apply axis-0 contraction ``M @ src[b]`` with cyclic transpose."""
-    out_dom = Fin[_n_out_p]
-    oth_dom = Fin[_n_oth_p]
-    for b in src.dom:
-        ybuf = scratch((out_dom, oth_dom), dtype=_T_p)
-        for tx in out_dom:
-            for p in oth_dom:
-                ybuf[tx, p] = 0.0
-            for sx in m_mat.dom[0]:
-                mv = let(scale * m_mat[tx, sx])
-                for p in oth_dom:
-                    ybuf[tx, p] += mv * src[b, sx, p]
-        if accumulate:
-            for p in oth_dom:
-                for tx in out_dom:
-                    dst[b, p, tx] += ybuf[tx, p]
-        else:
-            for p in oth_dom:
-                for tx in out_dom:
-                    dst[b, p, tx] = ybuf[tx, p]
-
-
-@kernel
-def pareto_dmk_axis0_octant_select_rot_kernel(
     m_0: Arr[Fin[_n_out_p], Fin[_n_in_p], _T_p],  # pyright: ignore
     m_1: Arr[Fin[_n_out_p], Fin[_n_in_p], _T_p],  # pyright: ignore
     use_right: Arr[Fin[_n_bx_p], np.int32],  # pyright: ignore
@@ -1651,9 +728,8 @@ def pareto_dmk_axis0_octant_select_rot_kernel(
     src: Arr[Fin[_n_bx_p], Fin[_n_in_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
     dst: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_out_p], _T_p],  # pyright: ignore
 ):
-    """Apply per-box left/right octant 1D contraction + cyclic transpose."""
-    out_dom = Fin[_n_out_p]
-    oth_dom = Fin[_n_oth_p]
+    """Apply axis-0 contraction (uniform or per-box octant select) + transpose."""
+    out_dom, oth_dom = Fin[_n_out_p], Fin[_n_oth_p]
     for b in src.dom:
         ur = let(use_right[b] != 0)
         ybuf = scratch((out_dom, oth_dom), dtype=_T_p)
@@ -1670,328 +746,208 @@ def pareto_dmk_axis0_octant_select_rot_kernel(
 
 
 @kernel
-def pareto_dmk_p2pw_z_kernel(
+def pareto_dmk_pw_z_kernel(
     c_z: Arr[Fin[_n_hz_p], Fin[_n_ph_p], _T_p],  # pyright: ignore
     s_z: Arr[Fin[_n_hz_p], Fin[_n_ph_p], _T_p],  # pyright: ignore
     val_scale: _T_p,  # pyright: ignore
     pc: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[2 * _n_ph_p], _T_p],  # pyright: ignore
-    out_re: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    out_im: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-):
-    """DMK forward proxy->PW Z-axis parity-folded transform over slab ``hz``."""
-    p_full = 2 * _n_ph_p
-    ph_dom = Fin[_n_ph_p]
-    for b in pc.dom:
-        we = scratch((ph_dom,), dtype=_T_p)
-        wo = scratch((ph_dom,), dtype=_T_p)
-        for xy in pc.dom[0]:
-            for j in ph_dom:
-                a_v = let(pc[b, xy, j])
-                b_v = let(pc[b, xy, p_full - 1 - j])
-                we[j] = a_v + b_v
-                wo[j] = a_v - b_v
-            for kz in c_z.dom:
-                out_re[b, xy, kz] = val_scale * reduce_sum(
-                    c_z[kz, jr] * we[jr] for jr in ph_dom
-                )
-                out_im[b, xy, kz] = (-val_scale) * reduce_sum(
-                    s_z[kz, ji] * wo[ji] for ji in ph_dom
-                )
-
-
-@kernel
-def pareto_dmk_p2pw_axis_kernel(
-    c_fwd: Arr[Fin[_n_hf_p + 1], Fin[_n_ph_p], _T_p],  # pyright: ignore
-    s_fwd: Arr[Fin[_n_hf_p + 1], Fin[_n_ph_p], _T_p],  # pyright: ignore
-    in_re: Arr[Fin[_n_bx_p], Fin[2 * _n_ph_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    in_im: Arr[Fin[_n_bx_p], Fin[2 * _n_ph_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    out_re: Arr[Fin[_n_bx_p], Fin[2 * _n_hf_p + 1], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    out_im: Arr[Fin[_n_bx_p], Fin[2 * _n_hf_p + 1], Fin[_n_oth_p], _T_p],  # pyright: ignore
-):
-    """DMK forward proxy->PW parity transform along axis 1 (``2*Ph -> 2*M+1``)."""
-    p_full = 2 * _n_ph_p
-    m_mid = _n_hf_p
-    ph_dom = Fin[_n_ph_p]
-    oth_dom = Fin[_n_oth_p]
-
-    for b in in_re.dom:
-        ae = scratch((ph_dom, oth_dom), dtype=_T_p)
-        ao = scratch((ph_dom, oth_dom), dtype=_T_p)
-        be = scratch((ph_dom, oth_dom), dtype=_T_p)
-        bo = scratch((ph_dom, oth_dom), dtype=_T_p)
-        gc_a = scratch((oth_dom,), dtype=_T_p)
-        gs_a = scratch((oth_dom,), dtype=_T_p)
-        gc_b = scratch((oth_dom,), dtype=_T_p)
-        gs_b = scratch((oth_dom,), dtype=_T_p)
-        for j in ph_dom:
-            for p in oth_dom:
-                ra = let(in_re[b, j, p])
-                rb = let(in_re[b, p_full - 1 - j, p])
-                ia = let(in_im[b, j, p])
-                ib = let(in_im[b, p_full - 1 - j, p])
-                ae[j, p] = ra + rb
-                ao[j, p] = ra - rb
-                be[j, p] = ia + ib
-                bo[j, p] = ia - ib
-        for p in oth_dom:
-            gc_a[p] = 0.0
-            gs_a[p] = 0.0
-            gc_b[p] = 0.0
-            gs_b[p] = 0.0
-        for j in ph_dom:
-            cf0 = let(c_fwd[0, j])
-            sf0 = let(s_fwd[0, j])
-            for p in oth_dom:
-                gc_a[p] += cf0 * ae[j, p]
-                gs_a[p] += sf0 * ao[j, p]
-                gc_b[p] += cf0 * be[j, p]
-                gs_b[p] += sf0 * bo[j, p]
-        for p in oth_dom:
-            out_re[b, m_mid, p] = gc_a[p] + gs_b[p]
-            out_im[b, m_mid, p] = -gs_a[p] + gc_b[p]
-        for r_off in Fin[m_mid]:
-            r = let(r_off + 1)
-            for p in oth_dom:
-                gc_a[p] = 0.0
-                gs_a[p] = 0.0
-                gc_b[p] = 0.0
-                gs_b[p] = 0.0
-            for j in ph_dom:
-                cfr = let(c_fwd[r, j])
-                sfr = let(s_fwd[r, j])
-                for p in oth_dom:
-                    gc_a[p] += cfr * ae[j, p]
-                    gs_a[p] += sfr * ao[j, p]
-                    gc_b[p] += cfr * be[j, p]
-                    gs_b[p] += sfr * bo[j, p]
-            for p in oth_dom:
-                out_re[b, m_mid + r, p] = gc_a[p] + gs_b[p]
-                out_re[b, m_mid - r, p] = gc_a[p] - gs_b[p]
-                out_im[b, m_mid + r, p] = -gs_a[p] + gc_b[p]
-                out_im[b, m_mid - r, p] = gs_a[p] + gc_b[p]
-
-
-@kernel
-def pareto_dmk_pw2p_axis_kernel(
-    c_inv: Arr[Fin[_n_ph_p], Fin[_n_hf_p + 1], _T_p],  # pyright: ignore
-    s_inv: Arr[Fin[_n_ph_p], Fin[_n_hf_p + 1], _T_p],  # pyright: ignore
-    in_re: Arr[Fin[_n_bx_p], Fin[2 * _n_hf_p + 1], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    in_im: Arr[Fin[_n_bx_p], Fin[2 * _n_hf_p + 1], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    out_re: Arr[Fin[_n_bx_p], Fin[2 * _n_ph_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    out_im: Arr[Fin[_n_bx_p], Fin[2 * _n_ph_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-):
-    """DMK inverse PW->proxy parity transform along axis 1 (``2*M+1 -> 2*Ph``)."""
-    p_full = 2 * _n_ph_p
-    m_mid = _n_hf_p
-    ph_dom = Fin[_n_ph_p]
-    hf_dom = Fin[_n_hf_p + 1]
-    oth_dom = Fin[_n_oth_p]
-
-    for b in in_re.dom:
-        re_e = scratch((hf_dom, oth_dom), dtype=_T_p)
-        re_o = scratch((hf_dom, oth_dom), dtype=_T_p)
-        im_e = scratch((hf_dom, oth_dom), dtype=_T_p)
-        im_o = scratch((hf_dom, oth_dom), dtype=_T_p)
-        y_re_e = scratch((oth_dom,), dtype=_T_p)
-        y_re_o = scratch((oth_dom,), dtype=_T_p)
-        y_im_e = scratch((oth_dom,), dtype=_T_p)
-        y_im_o = scratch((oth_dom,), dtype=_T_p)
-        for p in oth_dom:
-            re_e[0, p] = in_re[b, m_mid, p]
-            re_o[0, p] = 0.0
-            im_e[0, p] = in_im[b, m_mid, p]
-            im_o[0, p] = 0.0
-        for r_off in Fin[m_mid]:
-            r = let(r_off + 1)
-            for p in oth_dom:
-                rp = let(in_re[b, m_mid + r, p])
-                rm = let(in_re[b, m_mid - r, p])
-                ip = let(in_im[b, m_mid + r, p])
-                im = let(in_im[b, m_mid - r, p])
-                re_e[r, p] = rp + rm
-                re_o[r, p] = rp - rm
-                im_e[r, p] = ip + im
-                im_o[r, p] = ip - im
-        for j in ph_dom:
-            for p in oth_dom:
-                y_re_e[p] = 0.0
-                y_re_o[p] = 0.0
-                y_im_e[p] = 0.0
-                y_im_o[p] = 0.0
-            for r in hf_dom:
-                cir = let(c_inv[j, r])
-                sir = let(s_inv[j, r])
-                for p in oth_dom:
-                    y_re_e[p] += cir * re_e[r, p]
-                    y_im_o[p] += sir * re_o[r, p]
-                    y_im_e[p] += cir * im_e[r, p]
-                    y_re_o[p] -= sir * im_o[r, p]
-            for p in oth_dom:
-                out_re[b, j, p] = y_re_e[p] + y_re_o[p]
-                out_re[b, p_full - 1 - j, p] = y_re_e[p] - y_re_o[p]
-                out_im[b, j, p] = y_im_e[p] + y_im_o[p]
-                out_im[b, p_full - 1 - j, p] = y_im_e[p] - y_im_o[p]
-
-
-@kernel
-def pareto_dmk_pw2p_z_kernel(
-    c_z_inv: Arr[Fin[_n_ph_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    s_z_inv: Arr[Fin[_n_ph_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    in_re: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    in_im: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pp: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[2 * _n_ph_p], _T_p],  # pyright: ignore
+    pw_re: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
+    pw_im: Arr[Fin[_n_bx_p], Fin[_n_oth_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
     *,
-    accumulate: Const[bool] = True,  # pyright: ignore
+    forward: Const[bool] = True,  # pyright: ignore
+    accumulate: Const[bool] = False,  # pyright: ignore
 ):
-    """DMK inverse PW->proxy Z-axis real-part parity transform over slab ``hz``."""
-    p_full = 2 * _n_ph_p
-    ph_dom = Fin[_n_ph_p]
-    hz_dom = Fin[_n_hz_p]
-    for b in pp.dom:
-        for xy in pp.dom[0]:
+    """DMK forward (``p2pw_z``) & inverse (``pw2p_z``) Z-axis parity transform."""
+    p_full, ph_dom, hz_dom = 2 * _n_ph_p, Fin[_n_ph_p], Fin[_n_hz_p]
+    for b in pc.dom:
+        we, wo = scratch((ph_dom,), dtype=_T_p), scratch((ph_dom,), dtype=_T_p)
+        for xy in pc.dom[0]:
+            if forward:
+                for j in ph_dom:
+                    a_v, b_v = let(pc[b, xy, j]), let(pc[b, xy, p_full - 1 - j])
+                    we[j], wo[j] = a_v + b_v, a_v - b_v
+                for kz in hz_dom:
+                    pw_re[b, xy, kz] = val_scale * reduce_sum(
+                        c_z[kz, jr] * we[jr] for jr in ph_dom
+                    )
+                    pw_im[b, xy, kz] = (-val_scale) * reduce_sum(
+                        s_z[kz, ji] * wo[ji] for ji in ph_dom
+                    )
+            else:
+                for j in ph_dom:
+                    we[j], wo[j] = 0.0, 0.0
+                for kz in hz_dom:
+                    vr, vi = let(pw_re[b, xy, kz]), let(pw_im[b, xy, kz])
+                    for j in ph_dom:
+                        we[j] += c_z[kz, j] * vr
+                        wo[j] -= s_z[kz, j] * vi
+                for j in ph_dom:
+                    if accumulate:
+                        pc[b, xy, j] += val_scale * (we[j] + wo[j])
+                        pc[b, xy, p_full - 1 - j] += val_scale * (we[j] - wo[j])
+                    else:
+                        pc[b, xy, j] = val_scale * (we[j] + wo[j])
+                        pc[b, xy, p_full - 1 - j] = val_scale * (we[j] - wo[j])
+
+
+def _emit_dmk_fwd_row(
+    c_mat: Any, s_mat: Any, r: Any, eo: tuple[Any, ...], acc: tuple[Any, ...],
+) -> None:
+    """Accumulate one frequency row ``r`` of forward DMK axis parity transform."""
+    ae, ao, be, bo = eo
+    gc_a, gs_a, gc_b, gs_b = acc
+    ph_dom, oth_dom = Fin[_n_ph_p], Fin[_n_oth_p]
+    for p in oth_dom:
+        gc_a[p], gs_a[p], gc_b[p], gs_b[p] = 0.0, 0.0, 0.0, 0.0
+    for j in ph_dom:
+        cfr, sfr = let(c_mat[r, j]), let(s_mat[r, j])
+        for p in oth_dom:
+            gc_a[p] += cfr * ae[j, p]
+            gs_a[p] += sfr * ao[j, p]
+            gc_b[p] += cfr * be[j, p]
+            gs_b[p] += sfr * bo[j, p]
+
+
+def _alloc_dmk_axis_bufs(
+    row_dom: Any, oth_dom: Any
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """Allocate 4 matrix and 4 row scratch buffers for DMK parity axis transforms."""
+    mats = tuple(scratch((row_dom, oth_dom), dtype=_T_p) for _ in range(4))
+    rows = tuple(scratch((oth_dom,), dtype=_T_p) for _ in range(4))
+    return mats, rows
+
+
+@kernel
+def pareto_dmk_pw_axis_kernel(
+    c_mat: Arr[Fin[_n_hf_p + 1], Fin[_n_ph_p], _T_p],  # pyright: ignore
+    s_mat: Arr[Fin[_n_hf_p + 1], Fin[_n_ph_p], _T_p],  # pyright: ignore
+    p_re: Arr[Fin[_n_bx_p], Fin[2 * _n_ph_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
+    p_im: Arr[Fin[_n_bx_p], Fin[2 * _n_ph_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
+    pw_re: Arr[Fin[_n_bx_p], Fin[2 * _n_hf_p + 1], Fin[_n_oth_p], _T_p],  # pyright: ignore
+    pw_im: Arr[Fin[_n_bx_p], Fin[2 * _n_hf_p + 1], Fin[_n_oth_p], _T_p],  # pyright: ignore
+    *,
+    forward: Const[bool] = True,  # pyright: ignore
+):
+    """DMK forward (``2*Ph -> 2*M+1``) & inverse (``2*M+1 -> 2*Ph``) transform."""
+    p_full, m_mid = 2 * _n_ph_p, _n_hf_p
+    ph_dom, hf_dom, oth_dom = Fin[_n_ph_p], Fin[_n_hf_p + 1], Fin[_n_oth_p]
+
+    for b in p_re.dom:
+        if forward:
+            eo, acc = _alloc_dmk_axis_bufs(ph_dom, oth_dom)
+            ae, ao, be, bo = eo
+            gc_a, gs_a, gc_b, gs_b = acc
             for j in ph_dom:
-                ve = let(
-                    reduce_sum(
-                        c_z_inv[j, kzr] * in_re[b, xy, kzr] for kzr in hz_dom
-                    )
-                )
-                vo = let(
-                    -reduce_sum(
-                        s_z_inv[j, kzi] * in_im[b, xy, kzi] for kzi in hz_dom
-                    )
-                )
-                if accumulate:
-                    pp[b, xy, j] += ve + vo
-                    pp[b, xy, p_full - 1 - j] += ve - vo
-                else:
-                    pp[b, xy, j] = ve + vo
-                    pp[b, xy, p_full - 1 - j] = ve - vo
+                for p in oth_dom:
+                    ra, rb = let(p_re[b, j, p]), let(p_re[b, p_full - 1 - j, p])
+                    ia, ib = let(p_im[b, j, p]), let(p_im[b, p_full - 1 - j, p])
+                    ae[j, p], ao[j, p] = ra + rb, ra - rb
+                    be[j, p], bo[j, p] = ia + ib, ia - ib
+            _emit_dmk_fwd_row(c_mat, s_mat, 0, eo, acc)
+            for p in oth_dom:
+                pw_re[b, m_mid, p] = gc_a[p] + gs_b[p]
+                pw_im[b, m_mid, p] = -gs_a[p] + gc_b[p]
+            for r_off in Fin[m_mid]:
+                r = let(r_off + 1)
+                _emit_dmk_fwd_row(c_mat, s_mat, r, eo, acc)
+                for p in oth_dom:
+                    pw_re[b, m_mid + r, p] = gc_a[p] + gs_b[p]
+                    pw_re[b, m_mid - r, p] = gc_a[p] - gs_b[p]
+                    pw_im[b, m_mid + r, p] = -gs_a[p] + gc_b[p]
+                    pw_im[b, m_mid - r, p] = gs_a[p] + gc_b[p]
+        else:
+            (re_e, re_o, im_e, im_o), (y_re_e, y_re_o, y_im_e, y_im_o) = (
+                _alloc_dmk_axis_bufs(hf_dom, oth_dom)
+            )
+            for p in oth_dom:
+                re_e[0, p], re_o[0, p] = pw_re[b, m_mid, p], 0.0
+                im_e[0, p], im_o[0, p] = pw_im[b, m_mid, p], 0.0
+            for r_off in Fin[m_mid]:
+                r = let(r_off + 1)
+                for p in oth_dom:
+                    rp, rm = let(pw_re[b, m_mid + r, p]), let(pw_re[b, m_mid - r, p])
+                    ip, im = let(pw_im[b, m_mid + r, p]), let(pw_im[b, m_mid - r, p])
+                    re_e[r, p], re_o[r, p] = rp + rm, rp - rm
+                    im_e[r, p], im_o[r, p] = ip + im, ip - im
+            for j in ph_dom:
+                for p in oth_dom:
+                    y_re_e[p], y_re_o[p] = 0.0, 0.0
+                    y_im_e[p], y_im_o[p] = 0.0, 0.0
+                for r in hf_dom:
+                    cir, sir = let(c_mat[r, j]), let(s_mat[r, j])
+                    for p in oth_dom:
+                        y_re_e[p] += cir * re_e[r, p]
+                        y_im_o[p] += sir * re_o[r, p]
+                        y_im_e[p] += cir * im_e[r, p]
+                        y_re_o[p] -= sir * im_o[r, p]
+                for p in oth_dom:
+                    p_re[b, j, p] = y_re_e[p] + y_re_o[p]
+                    p_re[b, p_full - 1 - j, p] = y_re_e[p] - y_re_o[p]
+                    p_im[b, j, p] = y_im_e[p] + y_im_o[p]
+                    p_im[b, p_full - 1 - j, p] = y_im_e[p] - y_im_o[p]
+
+
+def _emit_pw_shift_cell(
+    arrs: tuple[Any, ...], ctx: tuple[Any, ...], cr: Any, ci: Any,
+    idx: tuple[Any, ...],
+) -> None:
+    """Emit one complex 3-point colleague plane-wave shift update."""
+    pw_in_re, pw_in_im, pw_out_re, pw_out_im = arrs
+    b, bs, bp, bn, ss, sp, sn = ctx
+    pre, k, post = idx
+    ar = let(ss * pw_in_re[bs, pre, k, post])
+    ai = let(ss * pw_in_im[bs, pre, k, post])
+    pr, pi = let(pw_in_re[bp, pre, k, post]), let(pw_in_im[bp, pre, k, post])
+    nr, ni = let(pw_in_re[bn, pre, k, post]), let(pw_in_im[bn, pre, k, post])
+    pw_out_re[b, pre, k, post] = (
+        ar + sp * (cr * pr - ci * pi) + sn * (cr * nr + ci * ni)
+    )
+    pw_out_im[b, pre, k, post] = (
+        ai + sp * (cr * pi + ci * pr) + sn * (cr * ni - ci * nr)
+    )
 
 
 @kernel
-def pareto_dmk_pw_shift_x_kernel(
-    pw_in_re: Arr[Fin[_n_s0_p], Fin[_n_pw_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    pw_in_im: Arr[Fin[_n_s0_p], Fin[_n_pw_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    xp_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    xp_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    xs_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    xs_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    xn_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
-    xn_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
-    sh_re: Arr[Fin[_n_pw_p], _T_p],  # pyright: ignore
-    sh_im: Arr[Fin[_n_pw_p], _T_p],  # pyright: ignore
-    pw_out_re: Arr[Fin[_n_s1_p], Fin[_n_pw_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
-    pw_out_im: Arr[Fin[_n_s1_p], Fin[_n_pw_p], Fin[_n_oth_p], _T_p],  # pyright: ignore
+def pareto_dmk_pw_shift_kernel(
+    pw_in_re: Arr[Fin[_n_s0_p], Fin[_n_pre_p], Fin[_n_ax_p], Fin[_n_post_p], _T_p],  # pyright: ignore
+    pw_in_im: Arr[Fin[_n_s0_p], Fin[_n_pre_p], Fin[_n_ax_p], Fin[_n_post_p], _T_p],  # pyright: ignore
+    p_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
+    p_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
+    s_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
+    s_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
+    n_idx: Arr[Fin[_n_s1_p], Fin[_n_s0_p]],  # pyright: ignore
+    n_sc: Arr[Fin[_n_s1_p], _T_p],  # pyright: ignore
+    sh_re: Arr[Fin[_n_shift_p], _T_p],  # pyright: ignore
+    sh_im: Arr[Fin[_n_shift_p], _T_p],  # pyright: ignore
+    pw_out_re: Arr[Fin[_n_s1_p], Fin[_n_pre_p], Fin[_n_ax_p], Fin[_n_post_p], _T_p],  # pyright: ignore
+    pw_out_im: Arr[Fin[_n_s1_p], Fin[_n_pre_p], Fin[_n_ax_p], Fin[_n_post_p], _T_p],  # pyright: ignore
+    *,
+    is_z_axis: Const[bool] = False,  # pyright: ignore
 ):
-    """DMK Stage-2a 1D plane-wave X-shift from ``S0`` to ``S1``."""
-    for b in xp_idx.dom:
-        ss = let(xs_sc[b])
-        sp = let(xp_sc[b])
-        sn = let(xn_sc[b])
-        bs = let(xs_idx[b])
-        bp = let(xp_idx[b])
-        bn = let(xn_idx[b])
-        for kx in sh_re.dom:
-            cr = let(sh_re[kx])
-            ci = let(sh_im[kx])
-            for p in pw_out_re.dom[0, 0]:
-                ar = let(ss * pw_in_re[bs, kx, p])
-                ai = let(ss * pw_in_im[bs, kx, p])
-                pr = let(pw_in_re[bp, kx, p])
-                pi = let(pw_in_im[bp, kx, p])
-                nr = let(pw_in_re[bn, kx, p])
-                ni = let(pw_in_im[bn, kx, p])
-                pw_out_re[b, kx, p] = (
-                    ar + sp * (cr * pr - ci * pi) + sn * (cr * nr + ci * ni)
-                )
-                pw_out_im[b, kx, p] = (
-                    ai + sp * (cr * pi + ci * pr) + sn * (cr * ni - ci * nr)
-                )
-
-
-@kernel
-def pareto_dmk_pw_shift_y_kernel(
-    pw_in_re: Arr[Fin[_n_s1_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_in_im: Arr[Fin[_n_s1_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    yp_idx: Arr[Fin[_n_s2_p], Fin[_n_s1_p]],  # pyright: ignore
-    yp_sc: Arr[Fin[_n_s2_p], _T_p],  # pyright: ignore
-    ys_idx: Arr[Fin[_n_s2_p], Fin[_n_s1_p]],  # pyright: ignore
-    ys_sc: Arr[Fin[_n_s2_p], _T_p],  # pyright: ignore
-    yn_idx: Arr[Fin[_n_s2_p], Fin[_n_s1_p]],  # pyright: ignore
-    yn_sc: Arr[Fin[_n_s2_p], _T_p],  # pyright: ignore
-    sh_re: Arr[Fin[_n_pw_p], _T_p],  # pyright: ignore
-    sh_im: Arr[Fin[_n_pw_p], _T_p],  # pyright: ignore
-    pw_out_re: Arr[Fin[_n_s2_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_out_im: Arr[Fin[_n_s2_p], Fin[_n_kx_p], Fin[_n_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-):
-    """DMK Stage-2b 1D plane-wave Y-shift from ``S1`` to ``S2``."""
-    for b in yp_idx.dom:
-        ss = let(ys_sc[b])
-        sp = let(yp_sc[b])
-        sn = let(yn_sc[b])
-        bs = let(ys_idx[b])
-        bp = let(yp_idx[b])
-        bn = let(yn_idx[b])
-        for kx in pw_out_re.dom[0]:
-            for ky in sh_re.dom:
-                cr = let(sh_re[ky])
-                ci = let(sh_im[ky])
-                for kz in pw_out_re.dom[0, 0, 0]:
-                    ar = let(ss * pw_in_re[bs, kx, ky, kz])
-                    ai = let(ss * pw_in_im[bs, kx, ky, kz])
-                    pr = let(pw_in_re[bp, kx, ky, kz])
-                    pi = let(pw_in_im[bp, kx, ky, kz])
-                    nr = let(pw_in_re[bn, kx, ky, kz])
-                    ni = let(pw_in_im[bn, kx, ky, kz])
-                    pw_out_re[b, kx, ky, kz] = (
-                        ar + sp * (cr * pr - ci * pi) + sn * (cr * nr + ci * ni)
-                    )
-                    pw_out_im[b, kx, ky, kz] = (
-                        ai + sp * (cr * pi + ci * pr) + sn * (cr * ni - ci * nr)
-                    )
-
-
-@kernel
-def pareto_dmk_pw_shift_z_mul_kernel(
-    pw_in_re: Arr[Fin[_n_s2_p], Fin[_n_xy_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_in_im: Arr[Fin[_n_s2_p], Fin[_n_xy_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    zp_idx: Arr[Fin[_n_s0_p], Fin[_n_s2_p]],  # pyright: ignore
-    zp_sc: Arr[Fin[_n_s0_p], _T_p],  # pyright: ignore
-    zs_idx: Arr[Fin[_n_s0_p], Fin[_n_s2_p]],  # pyright: ignore
-    zs_sc: Arr[Fin[_n_s0_p], _T_p],  # pyright: ignore
-    zn_idx: Arr[Fin[_n_s0_p], Fin[_n_s2_p]],  # pyright: ignore
-    zn_sc: Arr[Fin[_n_s0_p], _T_p],  # pyright: ignore
-    sh_z_re: Arr[Fin[_n_hz_p], _T_p],  # pyright: ignore
-    sh_z_im: Arr[Fin[_n_hz_p], _T_p],  # pyright: ignore
-    kft_slab: Arr[Fin[_n_xy_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_out_re: Arr[Fin[_n_s0_p], Fin[_n_xy_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-    pw_out_im: Arr[Fin[_n_s0_p], Fin[_n_xy_pw_p], Fin[_n_hz_p], _T_p],  # pyright: ignore
-):
-    """DMK Stage-2c 1D plane-wave Z-shift + real ``kernel_ft`` diagonal multiply."""
-    for b in zp_idx.dom:
-        ss = let(zs_sc[b])
-        sp = let(zp_sc[b])
-        sn = let(zn_sc[b])
-        bs = let(zs_idx[b])
-        bp = let(zp_idx[b])
-        bn = let(zn_idx[b])
-        for xy in kft_slab.dom:
-            for kz in sh_z_re.dom:
-                cr = let(sh_z_re[kz])
-                ci = let(sh_z_im[kz])
-                fk = let(kft_slab[xy, kz])
-                ar = let(ss * pw_in_re[bs, xy, kz])
-                ai = let(ss * pw_in_im[bs, xy, kz])
-                pr = let(pw_in_re[bp, xy, kz])
-                pi = let(pw_in_im[bp, xy, kz])
-                nr = let(pw_in_re[bn, xy, kz])
-                ni = let(pw_in_im[bn, xy, kz])
-                pw_out_re[b, xy, kz] = fk * (
-                    ar + sp * (cr * pr - ci * pi) + sn * (cr * nr + ci * ni)
-                )
-                pw_out_im[b, xy, kz] = fk * (
-                    ai + sp * (cr * pi + ci * pr) + sn * (cr * ni - ci * nr)
-                )
+    """Unified DMK Stage-2 1D colleague plane-wave shift along X, Y, or Z."""
+    arrs = (pw_in_re, pw_in_im, pw_out_re, pw_out_im)
+    for b in p_idx.dom:
+        ctx = (
+            b, let(s_idx[b]), let(p_idx[b]), let(n_idx[b]),
+            let(s_sc[b]), let(p_sc[b]), let(n_sc[b]),
+        )
+        if is_z_axis:
+            for pre in pw_out_re.dom[0]:
+                for k in pw_out_re.dom[0, 0]:
+                    for post in pw_out_re.dom[0, 0, 0]:
+                        _emit_pw_shift_cell(
+                            arrs,
+                            ctx,
+                            let(sh_re[post]),
+                            let(sh_im[post]),
+                            (pre, k, post),
+                        )
+        else:
+            for pre in pw_out_re.dom[0]:
+                for k in pw_out_re.dom[0, 0]:
+                    cr, ci = let(sh_re[k]), let(sh_im[k])
+                    for post in pw_out_re.dom[0, 0, 0]:
+                        _emit_pw_shift_cell(arrs, ctx, cr, ci, (pre, k, post))
 
 
 # ---------------------------------------------------------------------------
@@ -2019,69 +975,70 @@ def pareto_exp_wigner_rot_kernel(
 
 
 @kernel
-def pareto_exp_m2e_rad_kernel(
-    mpole: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    rad_ev_val: Arr[Fin[_n_lam_p], Fin[_k_ev_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-    rad_ev_col: Arr[Fin[_k_ev_p], Fin[_n_ch_p], Fin[_n_sh_p]],  # pyright: ignore
-    rad_od_val: Arr[Fin[_n_lam_p], Fin[_k_od_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-    rad_od_col: Arr[Fin[_k_od_p], Fin[_n_ch_p], Fin[_n_sh_p]],  # pyright: ignore
-    c_pos: Arr[Fin[_n_bx_p], Fin[_n_lam_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-    c_neg: Arr[Fin[_n_bx_p], Fin[_n_lam_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-):
-    """Even/odd radial M2E projection into ``(+axis, -axis)`` ring buffers."""
-    for b in mpole.dom:
-        ev_mp = scratch((Fin[_k_ev_p], Fin[_n_ch_p]), dtype=_T_p)
-        od_mp = scratch((Fin[_k_od_p], Fin[_n_ch_p]), dtype=_T_p)
-        ev_r = scratch((Fin[_n_ch_p],), dtype=_T_p)
-        od_r = scratch((Fin[_n_ch_p],), dtype=_T_p)
-        for r in rad_ev_col.dom:
-            for c in rad_ev_col.dom[0]:
-                ev_mp[r, c] = mpole[b, rad_ev_col[r, c]]
-        for r in rad_od_col.dom:
-            for c in rad_od_col.dom[0]:
-                od_mp[r, c] = mpole[b, rad_od_col[r, c]]
-        for j in rad_ev_val.dom:
-            for c in c_pos.dom[0, 0]:
-                ev_r[c] = 0.0
-                od_r[c] = 0.0
-            for r in rad_ev_col.dom:
-                for c in rad_ev_col.dom[0]:
-                    ev_r[c] += rad_ev_val[j, r, c] * ev_mp[r, c]
-            for r in rad_od_col.dom:
-                for c in rad_od_col.dom[0]:
-                    od_r[c] += rad_od_val[j, r, c] * od_mp[r, c]
-            for c in c_pos.dom[0, 0]:
-                c_pos[b, j, c] = ev_r[c] + od_r[c]
-                c_neg[b, j, c] = ev_r[c] - od_r[c]
-
-
-@kernel
-def pareto_exp_m2e_az_kernel(
-    c_ring: Arr[Fin[_n_bx_p], Fin[_n_lam_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
+def pareto_exp_cone_proj_kernel(
+    sh_vec: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    rad_mat: Arr[Fin[_n_lam_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    sh_to_ch: Arr[Fin[_n_sh_p], Fin[_n_ch_p]],  # pyright: ignore
+    sh_z_par: Arr[Fin[_n_sh_p], _T_p],  # pyright: ignore
     ring_modes: Arr[Fin[_n_lam_p], _ring_modes_p, Fin[_n_exp_p]],  # pyright: ignore
-    ch_re_idx: Arr[Fin[_n_chre_p], Fin[_n_ch_p]],  # pyright: ignore
-    ch_im_idx: Arr[Fin[_n_chim_p], Fin[_n_ch_p]],  # pyright: ignore
-    az_re: Arr[Fin[_n_chre_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    az_im: Arr[Fin[_n_chim_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    w_re: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    w_im: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
+    az_mat: Arr[Fin[_n_ch_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
+    ch_is_imag: Arr[Fin[_n_ch_p], np.int32],  # pyright: ignore
+    exp_re: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
+    exp_im: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
+    scale: _T_p,  # pyright: ignore
+    cone_sign: _T_p,  # pyright: ignore
+    *,
+    forward: Const[bool] = True,  # pyright: ignore
+    accumulate: Const[bool] = False,  # pyright: ignore
 ):
-    """Azimuthal M2E projection across variable-width quadrature rings."""
-    for b in c_ring.dom:
-        for mu in w_re.dom[0]:
-            w_re[b, mu] = 0.0
-            w_im[b, mu] = 0.0
-        for j in ring_modes.dom:
-            for e in ch_re_idx.dom:
-                cv = let(c_ring[b, j, ch_re_idx[e]])
-                for k in ring_modes.dom[j]:
-                    mu = let(ring_modes[j, k])
-                    w_re[b, mu] += cv * az_re[e, mu]
-            for o in ch_im_idx.dom:
-                cv = let(c_ring[b, j, ch_im_idx[o]])
-                for k in ring_modes.dom[j]:
-                    mu = let(ring_modes[j, k])
-                    w_im[b, mu] += cv * az_im[o, mu]
+    """Fused radial + azimuthal 6-cone M2E (``forward=True``) & E2L adjoint."""
+    for b in sh_vec.dom:
+        if forward:
+            c_ring = scratch((Fin[_n_ch_p],), dtype=_T_p)
+            for mu in exp_re.dom[0]:
+                exp_re[b, mu], exp_im[b, mu] = 0.0, 0.0
+            for j in ring_modes.dom:
+                for c in ch_is_imag.dom:
+                    c_ring[c] = 0.0
+                for sh in sh_to_ch.dom:
+                    c = let(sh_to_ch[sh])
+                    sgn = let(where(cone_sign < 0.0, sh_z_par[sh], 1.0))
+                    c_ring[c] += (scale * sgn * rad_mat[j, sh]) * sh_vec[b, sh]
+                for c in ch_is_imag.dom:
+                    cv = let(c_ring[c])
+                    if ch_is_imag[c] != 0:
+                        for k in ring_modes.dom[j]:
+                            mu = let(ring_modes[j, k])
+                            exp_im[b, mu] += cv * az_mat[c, mu]
+                    else:
+                        for k in ring_modes.dom[j]:
+                            mu = let(ring_modes[j, k])
+                            exp_re[b, mu] += cv * az_mat[c, mu]
+        else:
+            acc = scratch((Fin[_n_sh_p],), dtype=_T_p)
+            d_ring = scratch((Fin[_n_ch_p],), dtype=_T_p)
+            for sh in sh_to_ch.dom:
+                acc[sh] = 0.0
+            for j in ring_modes.dom:
+                for c in ch_is_imag.dom:
+                    d_ring[c] = 0.0
+                    if ch_is_imag[c] != 0:
+                        for k in ring_modes.dom[j]:
+                            mu = let(ring_modes[j, k])
+                            d_ring[c] += exp_im[b, mu] * az_mat[c, mu]
+                    else:
+                        for k in ring_modes.dom[j]:
+                            mu = let(ring_modes[j, k])
+                            d_ring[c] += exp_re[b, mu] * az_mat[c, mu]
+                for sh in sh_to_ch.dom:
+                    c = let(sh_to_ch[sh])
+                    sgn = let(where(cone_sign < 0.0, sh_z_par[sh], 1.0))
+                    acc[sh] += (sgn * rad_mat[j, sh]) * d_ring[c]
+            for sh in sh_to_ch.dom:
+                if accumulate:
+                    sh_vec[b, sh] += scale * acc[sh]
+                else:
+                    sh_vec[b, sh] = scale * acc[sh]
 
 
 @kernel
@@ -2095,476 +1052,274 @@ def pareto_exp_e2e_csr_kernel(
     v_re: Arr[Fin[_n_tgt_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
     v_im: Arr[Fin[_n_tgt_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
 ):
-    """Diagonal complex E2E shift accumulation over CSR target-source lists."""
+    """Unified diagonal complex E2E shift, slab merge, and Z/Y split over CSR."""
     for t in v_re.dom:
         for mu in v_re.dom[0]:
-            v_re[t, mu] = 0.0
-            v_im[t, mu] = 0.0
+            v_re[t, mu], v_im[t, mu] = 0.0, 0.0
         for j in sbox.dom[t]:
-            sb = let(sbox[t, j])
-            ci_id = let(cid[t, j])
+            sb, ci_id = let(sbox[t, j]), let(cid[t, j])
             for mu in v_re.dom[0]:
-                a = let(w_re[sb, mu])
-                b_v = let(w_im[sb, mu])
-                cr = let(phi_re[ci_id, mu])
-                ci = let(phi_im[ci_id, mu])
+                a, b_v = let(w_re[sb, mu]), let(w_im[sb, mu])
+                cr, ci = let(phi_re[ci_id, mu]), let(phi_im[ci_id, mu])
                 v_re[t, mu] += cr * a - ci * b_v
                 v_im[t, mu] += cr * b_v + ci * a
 
 
 @kernel
-def pareto_exp_e2e_merge_kernel(
-    w_re: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    w_im: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    slab_children: Arr[Fin[_n_sl_p], Fin[_n_mk_p], Fin[_n_bx_p]],  # pyright: ignore
-    slab_valid: Arr[Fin[_n_sl_p], Fin[_n_mk_p], _T_p],  # pyright: ignore
-    sh_re: Arr[Fin[_n_mk_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    sh_im: Arr[Fin[_n_mk_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    u_re: Arr[Fin[_n_sl_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    u_im: Arr[Fin[_n_sl_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-):
-    """Merge ``k`` child exponential expansions into one parent slab."""
-    for sl in u_re.dom:
-        for mu in u_re.dom[0]:
-            u_re[sl, mu] = 0.0
-            u_im[sl, mu] = 0.0
-        for c in slab_children.dom[0]:
-            val = let(slab_valid[sl, c])
-            if val != 0.0:
-                sc = let(slab_children[sl, c])
-                for mu in u_re.dom[0]:
-                    a = let(val * w_re[sc, mu])
-                    b_v = let(val * w_im[sc, mu])
-                    cr = let(sh_re[c, mu])
-                    ci = let(sh_im[c, mu])
-                    u_re[sl, mu] += cr * a - ci * b_v
-                    u_im[sl, mu] += cr * b_v + ci * a
-
-
-@kernel
-def pareto_exp_e2e_split_z_kernel(
-    q_re: Arr[Fin[_n_sl_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    q_im: Arr[Fin[_n_sl_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    tgt_slab0: Arr[Fin[_n_tgt_p], Fin[_n_sl_p]],  # pyright: ignore
-    tgt_slab1: Arr[Fin[_n_tgt_p], Fin[_n_sl_p]],  # pyright: ignore
-    tgt_has1: Arr[Fin[_n_tgt_p], _T_p],  # pyright: ignore
-    tgt_use_decay0: Arr[Fin[_n_tgt_p], np.int32],  # pyright: ignore
-    tgt_xy_id: Arr[Fin[_n_tgt_p], Fin[_n_xy_p]],  # pyright: ignore
-    decay_one: Arr[Fin[_n_exp_p], _T_p],  # pyright: ignore
-    xy_re: Arr[Fin[_n_xy_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    xy_im: Arr[Fin[_n_xy_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    v_re: Arr[Fin[_n_tgt_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    v_im: Arr[Fin[_n_tgt_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-):
-    """Split merged Z-slab exponential potentials back to target boxes."""
-    for t in v_re.dom:
-        s0 = let(tgt_slab0[t])
-        s1 = let(tgt_slab1[t])
-        h1 = let(tgt_has1[t])
-        use_d0 = let(tgt_use_decay0[t] != 0)
-        xy = let(tgt_xy_id[t])
-        for mu in v_re.dom[0]:
-            d0 = let(where(use_d0, decay_one[mu], 1.0))
-            ar = let(d0 * q_re[s0, mu] + h1 * q_re[s1, mu])
-            ai = let(d0 * q_im[s0, mu] + h1 * q_im[s1, mu])
-            pr = let(xy_re[xy, mu])
-            pi = let(xy_im[xy, mu])
-            v_re[t, mu] = pr * ar - pi * ai
-            v_im[t, mu] = pr * ai + pi * ar
-
-
-@kernel
-def pareto_exp_e2e_split_y_kernel(
-    q_re: Arr[Fin[_n_sl_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    q_im: Arr[Fin[_n_sl_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    tgt_slab: Arr[Fin[_n_tgt_p], Fin[_n_sl_p]],  # pyright: ignore
-    tgt_x_id: Arr[Fin[_n_tgt_p], Fin[_n_xy_p]],  # pyright: ignore
-    x_re: Arr[Fin[_n_xy_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    x_im: Arr[Fin[_n_xy_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    v_re: Arr[Fin[_n_tgt_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    v_im: Arr[Fin[_n_tgt_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-):
-    """Split merged Y-slab exponential potentials back to target boxes."""
-    for t in v_re.dom:
-        sl = let(tgt_slab[t])
-        xi_i = let(tgt_x_id[t])
-        for mu in v_re.dom[0]:
-            ar = let(q_re[sl, mu])
-            ai = let(q_im[sl, mu])
-            pr = let(x_re[xi_i, mu])
-            pi = let(x_im[xi_i, mu])
-            v_re[t, mu] = pr * ar - pi * ai
-            v_im[t, mu] = pr * ai + pi * ar
-
-
-@kernel
-def pareto_exp_e2l_az_kernel(
-    v_re: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    v_im: Arr[Fin[_n_bx_p], Fin[_n_exp_p], _T_p],  # pyright: ignore
-    ring_modes: Arr[Fin[_n_lam_p], _ring_modes_p, Fin[_n_exp_p]],  # pyright: ignore
-    az_e2l: Arr[Fin[_n_exp_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-    ch_is_imag: Arr[Fin[_n_ch_p], np.int32],  # pyright: ignore
-    d_ring: Arr[Fin[_n_bx_p], Fin[_n_lam_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-):
-    """Azimuthal E2L contraction across variable-width quadrature rings."""
-    for b in v_re.dom:
-        dr_re = scratch((Fin[_n_ch_p],), dtype=_T_p)
-        dr_im = scratch((Fin[_n_ch_p],), dtype=_T_p)
-        for j in ring_modes.dom:
-            for c in az_e2l.dom[0]:
-                dr_re[c] = 0.0
-                dr_im[c] = 0.0
-            for k in ring_modes.dom[j]:
-                mu = let(ring_modes[j, k])
-                vrm = let(v_re[b, mu])
-                vim = let(v_im[b, mu])
-                for c in az_e2l.dom[0]:
-                    arow = let(az_e2l[mu, c])
-                    dr_re[c] += vrm * arow
-                    dr_im[c] += vim * arow
-            for c in az_e2l.dom[0]:
-                d_ring[b, j, c] = where(ch_is_imag[c] != 0, dr_im[c], dr_re[c])
-
-
-@kernel
-def pareto_exp_e2l_rad_kernel(
-    d_pos: Arr[Fin[_n_bx_p], Fin[_n_lam_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-    d_neg: Arr[Fin[_n_bx_p], Fin[_n_lam_p], Fin[_n_ch_p], _T_p],  # pyright: ignore
-    rad_adj: Arr[Fin[_n_lam_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    sh_to_ch: Arr[Fin[_n_sh_p], Fin[_n_ch_p]],  # pyright: ignore
-    sh_z_par: Arr[Fin[_n_sh_p], _T_p],  # pyright: ignore
-    inv_box_ext: _T_p,  # pyright: ignore
-    loc_out: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    *,
-    accumulate: Const[bool] = False,  # pyright: ignore
-):
-    """Radial E2L projection combining ``(+axis, -axis)`` ring buffers."""
-    for b in loc_out.dom:
-        acc = scratch((Fin[_n_sh_p],), dtype=_T_p)
-        for sh in loc_out.dom[0]:
-            acc[sh] = 0.0
-        for j in rad_adj.dom:
-            for sh in rad_adj.dom[0]:
-                c = let(sh_to_ch[sh])
-                acc[sh] += rad_adj[j, sh] * (
-                    d_pos[b, j, c] + sh_z_par[sh] * d_neg[b, j, c]
-                )
-        for sh in loc_out.dom[0]:
-            if accumulate:
-                loc_out[b, sh] += inv_box_ext * acc[sh]
-            else:
-                loc_out[b, sh] = inv_box_ext * acc[sh]
-
-
-@kernel
-def pareto_exp_rsr_collapse_step_kernel(
-    vp: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    vn: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+def pareto_exp_rsr_step_kernel(
+    inp: Arr[Fin[_n_in_p], Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
     sz_sign: Arr[Fin[_n_sh_p], _T_p],  # pyright: ignore
     sz_par: Arr[Fin[_n_sh_p], np.int32],  # pyright: ignore
     tz_cols: Arr[Fin[_n_sh_p], _tz_rows_p, Fin[_n_sh_p]],  # pyright: ignore
     tz_vals: Arr[Fin[_n_sh_p], _tz_rows_p, _T_p],  # pyright: ignore
     c_cols: Arr[Fin[_n_sh_p], _c_rows_p, Fin[_n_sh_p]],  # pyright: ignore
     c_vals: Arr[Fin[_n_sh_p], _c_rows_p, _T_p],  # pyright: ignore
-    out: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    out: Arr[Fin[_n_out_p], Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
+    *,
+    is_expand: Const[bool] = False,  # pyright: ignore
 ):
-    """Single batched ``2 -> 1`` cyclic RSR M2M collapse step (3D Laplace)."""
+    """Unified cyclic RSR M2M collapse (``2 -> 1``) & L2L expand (``1 -> 2``)."""
     sh_dom = Fin[_n_sh_p]
-    for b in out.dom:
-        w_ev = scratch((sh_dom,), dtype=_T_p)
-        w_od = scratch((sh_dom,), dtype=_T_p)
+    for b in out.dom[0]:
         tmp = scratch((sh_dom,), dtype=_T_p)
-        for mu in sh_dom:
-            ns = let(vn[b, mu] * sz_sign[mu])
-            w_ev[mu] = vp[b, mu] + ns
-            w_od[mu] = vp[b, mu] - ns
-        for r in tz_cols.dom:
-            par = let(sz_par[r])
-            acc = scratch((1,), dtype=_T_p)
-            acc[0] = 0.0
-            for j in tz_cols.dom[r]:
-                col = let(tz_cols[r, j])
-                acc[0] += tz_vals[r, j] * where(par == 0, w_ev[col], w_od[col])
-            tmp[r] = acc[0]
-        for r in c_cols.dom:
-            acc2 = scratch((1,), dtype=_T_p)
-            acc2[0] = 0.0
-            for j in c_cols.dom[r]:
-                acc2[0] += c_vals[r, j] * tmp[c_cols[r, j]]
-            out[b, r] = acc2[0]
-
-
-@kernel
-def pareto_exp_rsr_expand_step_kernel(
-    u_in: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    sz_sign: Arr[Fin[_n_sh_p], _T_p],  # pyright: ignore
-    ct_cols: Arr[Fin[_n_sh_p], _ct_rows_p, Fin[_n_sh_p]],  # pyright: ignore
-    ct_vals: Arr[Fin[_n_sh_p], _ct_rows_p, _T_p],  # pyright: ignore
-    ev_cols: Arr[Fin[_n_sh_p], _ev_rows_p, Fin[_n_sh_p]],  # pyright: ignore
-    ev_vals: Arr[Fin[_n_sh_p], _ev_rows_p, _T_p],  # pyright: ignore
-    od_cols: Arr[Fin[_n_sh_p], _od_rows_p, Fin[_n_sh_p]],  # pyright: ignore
-    od_vals: Arr[Fin[_n_sh_p], _od_rows_p, _T_p],  # pyright: ignore
-    out_p: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-    out_n: Arr[Fin[_n_bx_p], Fin[_n_sh_p], _T_p],  # pyright: ignore
-):
-    """Single batched ``1 -> 2`` cyclic RSR L2L expansion step (3D Laplace)."""
-    sh_dom = Fin[_n_sh_p]
-    for b in u_in.dom:
-        tmp = scratch((sh_dom,), dtype=_T_p)
-        for r in ct_cols.dom:
-            acc = scratch((1,), dtype=_T_p)
-            acc[0] = 0.0
-            for j in ct_cols.dom[r]:
-                acc[0] += ct_vals[r, j] * u_in[b, ct_cols[r, j]]
-            tmp[r] = acc[0]
-        for r in ev_cols.dom:
-            qe = scratch((1,), dtype=_T_p)
-            qo = scratch((1,), dtype=_T_p)
-            qe[0] = 0.0
-            qo[0] = 0.0
-            for j in ev_cols.dom[r]:
-                qe[0] += ev_vals[r, j] * tmp[ev_cols[r, j]]
-            for j in od_cols.dom[r]:
-                qo[0] += od_vals[r, j] * tmp[od_cols[r, j]]
-            out_p[b, r] = qe[0] + qo[0]
-            out_n[b, r] = (qe[0] - qo[0]) * sz_sign[r]
+        if not is_expand:
+            w_ev, w_od = (
+                scratch((sh_dom,), dtype=_T_p), scratch((sh_dom,), dtype=_T_p)
+            )
+            for mu in sh_dom:
+                ns = let(inp[1, b, mu] * sz_sign[mu])
+                w_ev[mu], w_od[mu] = inp[0, b, mu] + ns, inp[0, b, mu] - ns
+            for r in tz_cols.dom:
+                par = let(sz_par[r])
+                tmp[r] = reduce_sum(
+                    tz_vals[r, j]
+                    * where(par == 0, w_ev[tz_cols[r, j]], w_od[tz_cols[r, j]])
+                    for j in tz_cols.dom[r]
+                )
+            for r in c_cols.dom:
+                out[0, b, r] = reduce_sum(
+                    c_vals[r, j] * tmp[c_cols[r, j]] for j in c_cols.dom[r]
+                )
+        else:
+            for r in c_cols.dom:
+                tmp[r] = reduce_sum(
+                    c_vals[r, j] * inp[0, b, c_cols[r, j]] for j in c_cols.dom[r]
+                )
+            for r in tz_cols.dom:
+                qe = let(reduce_sum(
+                    where(
+                        sz_par[tz_cols[r, j]] == 0,
+                        tz_vals[r, j] * tmp[tz_cols[r, j]], 0.0,
+                    )
+                    for j in tz_cols.dom[r]
+                ))
+                qo = let(reduce_sum(
+                    where(
+                        sz_par[tz_cols[r, j]] != 0,
+                        tz_vals[r, j] * tmp[tz_cols[r, j]], 0.0,
+                    )
+                    for j in tz_cols.dom[r]
+                ))
+                out[0, b, r], out[1, b, r] = qe + qo, (qe - qo) * sz_sign[r]
 
 
 # ---------------------------------------------------------------------------
-# 6. Registry, Multi-Target Schedule Builders, and Native-C / AOT Dispatch
+# 6. Registry, Multi-Target Schedule Builders, and StageBundle Dispatch
 # ---------------------------------------------------------------------------
+
+_BP: dict[str, Any] = {"box_parallel": True}
+_MP: dict[str, Any] = {"box_parallel": False}
+
+# Canonical operator table: kind -> (base_kernel, par_loop, const_flags_dict).
+_CANON_SPECS: dict[str, tuple[Any, str, dict[str, Any]]] = {
+    "batched_matmul": (pareto_batched_matmul_kernel, "i", {"_acc": True}),
+    "build_1d_gauss_mats": (pareto_build_1d_gauss_mats_kernel, "is_i", {}),
+    "sog_parity_rot": (pareto_sog_parity_rot_kernel, "b", _BP),
+    "sog_self_batch_x": (pareto_sog_parity_rot_kernel, "m", _MP),
+    "sog_self_batch_yz": (pareto_sog_parity_rot_kernel, "m", _MP),
+    "sog_coupled_dense": (pareto_sog_coupled_dense_kernel, "b", _BP),
+    "sog_stage_dense": (pareto_sog_coupled_dense_kernel, "b", _BP),
+    "sog_batch_dense_x": (pareto_sog_coupled_dense_kernel, "m", _MP),
+    "sog_batch_dense_yz": (pareto_sog_coupled_dense_kernel, "m", _MP),
+    "sog_coupled_lowrank": (pareto_sog_coupled_lowrank_kernel, "b", _BP),
+    "sog_stage_lowrank": (pareto_sog_coupled_lowrank_kernel, "b", _BP),
+    "sog_batch_lowrank_x": (pareto_sog_coupled_lowrank_kernel, "m", _MP),
+    "sog_batch_lowrank_yz": (pareto_sog_coupled_lowrank_kernel, "m", _MP),
+    "sog_accum_modes": (pareto_sog_accum_modes_kernel, "b", {}),
+    "sog_cross_level": (pareto_sog_cross_level_kernel, "g", {}),
+    "sh_m2p": (pareto_sh_m2p_kernel, "g", {"_yuk": True}),
+    "sh_p2l": (pareto_sh_p2l_kernel, "g", {"_yuk": True}),
+    "smooth_p2p": (pareto_smooth_p2p_kernel, "g", {"_yuk": True}),
+    "dmk_axis0_contract_rot": (pareto_dmk_axis0_contract_rot_kernel, "b", {}),
+    "dmk_p2pw_z": (pareto_dmk_pw_z_kernel, "b", {"forward": True}),
+    "dmk_pw2p_z": (pareto_dmk_pw_z_kernel, "b", {"forward": False, "_acc": True}),
+    "dmk_p2pw_axis": (pareto_dmk_pw_axis_kernel, "b", {"forward": True}),
+    "dmk_pw2p_axis": (pareto_dmk_pw_axis_kernel, "b", {"forward": False}),
+    "dmk_pw_shift_xy": (pareto_dmk_pw_shift_kernel, "b", {"is_z_axis": False}),
+    "dmk_pw_shift_z_mul": (pareto_dmk_pw_shift_kernel, "b", {"is_z_axis": True}),
+    "exp_wigner_rot": (pareto_exp_wigner_rot_kernel, "b", {"_acc": True}),
+    "exp_m2e_cone": (pareto_exp_cone_proj_kernel, "b", {"forward": True}),
+    "exp_e2l_cone": (
+        pareto_exp_cone_proj_kernel, "b", {"forward": False, "_acc": True}
+    ),
+    "exp_e2e_csr": (pareto_exp_e2e_csr_kernel, "t", {}),
+    "exp_rsr_collapse_step": (pareto_exp_rsr_step_kernel, "b", {"is_expand": False}),
+    "exp_rsr_expand_step": (pareto_exp_rsr_step_kernel, "b", {"is_expand": True}),
+}
 
 _PARETO_KERNELS: dict[str, Any] = {
-    "batched_matmul": pareto_batched_matmul_kernel,
-    "build_1d_gauss_mats": pareto_build_1d_gauss_mats_kernel,
-    "sog_parity_rot_even": pareto_sog_parity_rot_even_kernel,
-    "sog_parity_rot_odd": pareto_sog_parity_rot_odd_kernel,
-    "sog_self_batch_x_even": pareto_sog_self_batch_x_even_kernel,
-    "sog_self_batch_x_odd": pareto_sog_self_batch_x_odd_kernel,
-    "sog_self_batch_yz_even": pareto_sog_self_batch_yz_even_kernel,
-    "sog_self_batch_yz_odd": pareto_sog_self_batch_yz_odd_kernel,
-    "sog_batch_dense_x_even": pareto_sog_batch_dense_x_even_kernel,
-    "sog_batch_dense_x_odd": pareto_sog_batch_dense_x_odd_kernel,
-    "sog_batch_dense_yz_even": pareto_sog_batch_dense_yz_even_kernel,
-    "sog_batch_dense_yz_odd": pareto_sog_batch_dense_yz_odd_kernel,
-    "sog_batch_lowrank_x_even": pareto_sog_batch_lowrank_x_even_kernel,
-    "sog_batch_lowrank_x_odd": pareto_sog_batch_lowrank_x_odd_kernel,
-    "sog_batch_lowrank_yz_even": pareto_sog_batch_lowrank_yz_even_kernel,
-    "sog_batch_lowrank_yz_odd": pareto_sog_batch_lowrank_yz_odd_kernel,
-    "sog_stage_dense_even": pareto_sog_stage_dense_even_kernel,
-    "sog_stage_dense_odd": pareto_sog_stage_dense_odd_kernel,
-    "sog_stage_lowrank_even": pareto_sog_stage_lowrank_even_kernel,
-    "sog_stage_lowrank_odd": pareto_sog_stage_lowrank_odd_kernel,
-    "sog_accum_modes": pareto_sog_accum_modes_kernel,
-    "sog_cross_level": pareto_sog_cross_level_kernel,
-    "sh_m2p": pareto_sh_m2p_kernel,
-    "sh_p2l": pareto_sh_p2l_kernel,
-    "smooth_p2p": pareto_smooth_p2p_kernel,
-    "dmk_axis0_contract_rot": pareto_dmk_axis0_contract_rot_kernel,
-    "dmk_axis0_octant_select_rot": pareto_dmk_axis0_octant_select_rot_kernel,
-    "dmk_p2pw_z": pareto_dmk_p2pw_z_kernel,
-    "dmk_p2pw_axis": pareto_dmk_p2pw_axis_kernel,
-    "dmk_pw2p_axis": pareto_dmk_pw2p_axis_kernel,
-    "dmk_pw2p_z": pareto_dmk_pw2p_z_kernel,
-    "dmk_pw_shift_x": pareto_dmk_pw_shift_x_kernel,
-    "dmk_pw_shift_y": pareto_dmk_pw_shift_y_kernel,
-    "dmk_pw_shift_z_mul": pareto_dmk_pw_shift_z_mul_kernel,
-    "exp_wigner_rot": pareto_exp_wigner_rot_kernel,
-    "exp_m2e_rad": pareto_exp_m2e_rad_kernel,
-    "exp_m2e_az": pareto_exp_m2e_az_kernel,
-    "exp_e2e_csr": pareto_exp_e2e_csr_kernel,
-    "exp_e2e_merge": pareto_exp_e2e_merge_kernel,
-    "exp_e2e_split_z": pareto_exp_e2e_split_z_kernel,
-    "exp_e2e_split_y": pareto_exp_e2e_split_y_kernel,
-    "exp_e2l_az": pareto_exp_e2l_az_kernel,
-    "exp_e2l_rad": pareto_exp_e2l_rad_kernel,
-    "exp_rsr_collapse_step": pareto_exp_rsr_collapse_step_kernel,
-    "exp_rsr_expand_step": pareto_exp_rsr_expand_step_kernel,
+    k: _CANON_SPECS[k][0]
+    for k in (
+        "batched_matmul", "build_1d_gauss_mats", "sog_parity_rot",
+        "sog_coupled_dense", "sog_coupled_lowrank", "sog_accum_modes",
+        "sog_cross_level", "sh_m2p", "sh_p2l", "smooth_p2p",
+        "dmk_axis0_contract_rot", "dmk_p2pw_z", "dmk_p2pw_axis",
+        "dmk_pw_shift_xy", "exp_wigner_rot", "exp_m2e_cone", "exp_e2e_csr",
+        "exp_rsr_collapse_step",
+    )
 }
 
-_PAR_LOOP_BY_KIND: dict[str, str] = {
-    "batched_matmul": "i",
-    "build_1d_gauss_mats": "is_i",
-    "sog_parity_rot_even": "b",
-    "sog_parity_rot_odd": "b",
-    "sog_self_batch_x_even": "m",
-    "sog_self_batch_x_odd": "m",
-    "sog_self_batch_yz_even": "m",
-    "sog_self_batch_yz_odd": "m",
-    "sog_batch_dense_x_even": "m",
-    "sog_batch_dense_x_odd": "m",
-    "sog_batch_dense_yz_even": "m",
-    "sog_batch_dense_yz_odd": "m",
-    "sog_batch_lowrank_x_even": "m",
-    "sog_batch_lowrank_x_odd": "m",
-    "sog_batch_lowrank_yz_even": "m",
-    "sog_batch_lowrank_yz_odd": "m",
-    "sog_stage_dense_even": "b",
-    "sog_stage_dense_odd": "b",
-    "sog_stage_lowrank_even": "b",
-    "sog_stage_lowrank_odd": "b",
-    "sog_accum_modes": "b",
-    "sog_cross_level": "g",
-    "sh_m2p": "g",
-    "sh_p2l": "g",
-    "smooth_p2p": "g",
-    "dmk_axis0_contract_rot": "b",
-    "dmk_axis0_octant_select_rot": "b",
-    "dmk_p2pw_z": "b",
-    "dmk_p2pw_axis": "b",
-    "dmk_pw2p_axis": "b",
-    "dmk_pw2p_z": "b",
-    "dmk_pw_shift_x": "b",
-    "dmk_pw_shift_y": "b",
-    "dmk_pw_shift_z_mul": "b",
-    "exp_wigner_rot": "b",
-    "exp_m2e_rad": "b",
-    "exp_m2e_az": "b",
-    "exp_e2e_csr": "t",
-    "exp_e2e_merge": "sl",
-    "exp_e2e_split_z": "t",
-    "exp_e2e_split_y": "t",
-    "exp_e2l_az": "b",
-    "exp_e2l_rad": "b",
-    "exp_rsr_collapse_step": "b",
-    "exp_rsr_expand_step": "b",
+_KIND_ALIASES: dict[str, str] = {
+    **{
+        f"{s}_{p}": s
+        for s in (
+            "sog_parity_rot", "sog_self_batch_x", "sog_self_batch_yz",
+            "sog_stage_dense", "sog_batch_dense_x", "sog_batch_dense_yz",
+            "sog_stage_lowrank", "sog_batch_lowrank_x", "sog_batch_lowrank_yz",
+        )
+        for p in ("even", "odd")
+    },
+    "dmk_axis0_octant_select_rot": "dmk_axis0_contract_rot",
+    "dmk_pw_shift_x": "dmk_pw_shift_xy",
+    "dmk_pw_shift_y": "dmk_pw_shift_xy",
 }
+
+_SHARED_COUPLED_TOPO: tuple[str, ...] = (
+    "prev_idx", "prev_sc", "self_idx", "self_sc", "next_idx", "next_sc",
+)
 
 
 def _specialize_pareto_kernel(
-    kind: str,
-    dtype_str: str,
-    *,
-    accumulate: bool = False,
-    is_yukawa: bool = False,
+    canon: str, dtype_str: str, *, accumulate: bool = False, is_yukawa: bool = False
 ) -> Any:
-    """Specialize one Pareto ``@kernel`` for dtype and static flags."""
-    if kind not in _PARETO_KERNELS:
-        raise ValueError(f"Unknown Pareto kernel kind: {kind!r}")
-    base = _PARETO_KERNELS[kind]
-    dt = np.dtype(dtype_str)
-    if kind in (
-        "batched_matmul",
-        "sog_parity_rot_even",
-        "sog_parity_rot_odd",
-        "sog_stage_dense_even",
-        "sog_stage_dense_odd",
-        "sog_stage_lowrank_even",
-        "sog_stage_lowrank_odd",
-        "dmk_axis0_contract_rot",
-        "dmk_pw2p_z",
-        "exp_wigner_rot",
-        "exp_e2l_rad",
-    ):
-        return base.specialize(T_p=dt, accumulate=bool(accumulate))
-    if kind in ("sh_m2p", "sh_p2l", "smooth_p2p"):
-        return base.specialize(T_p=dt, is_yukawa=bool(is_yukawa))
-    return base.specialize(T_p=dt)
+    """Specialize the base ``@kernel`` for canonical *canon* and dtype/flags."""
+    if canon not in _CANON_SPECS:
+        raise ValueError(f"Unknown Pareto kernel kind: {canon!r}")
+    base, _par_loop, raw_flags = _CANON_SPECS[canon]
+    kw: dict[str, Any] = {"T_p": np.dtype(dtype_str)}
+    for k, v in raw_flags.items():
+        if k == "_acc":
+            kw["accumulate"] = bool(accumulate)
+        elif k == "_yuk":
+            kw["is_yukawa"] = bool(is_yukawa)
+        else:
+            kw[k] = v
+    return base.specialize(**kw)
+
+
+def _apply_pareto_transforms(
+    sched: Schedule, canon: str, *, accumulate: bool = False
+) -> Schedule:
+    """Apply checked ``Schedule.batch`` and ``Schedule.scale_output`` transforms."""
+    if canon in ("sog_parity_rot", "dmk_axis0_contract_rot") and accumulate:
+        return sched.scale_output(accumulate=True)
+    if canon == "sog_self_batch_x":
+        return sched.batch(
+            _n_m_p, axis_name="m", layout="leading", shared_arrays=("src",)
+        )
+    if canon == "sog_self_batch_yz":
+        return sched.batch(_n_m_p, axis_name="m", layout="leading").scale_output(
+            "weights", axis=0
+        )
+    if canon in ("sog_stage_dense", "sog_stage_lowrank"):
+        return sched.scale_output(
+            "weight_scale", axis="scalar", accumulate=bool(accumulate)
+        )
+    if canon in ("sog_batch_dense_x", "sog_batch_lowrank_x"):
+        return sched.batch(
+            _n_m_p, axis_name="m", layout="leading",
+            shared_arrays=("src_all", *_SHARED_COUPLED_TOPO),
+        )
+    if canon in ("sog_batch_dense_yz", "sog_batch_lowrank_yz"):
+        return sched.batch(
+            _n_m_p,
+            axis_name="m",
+            layout="leading",
+            shared_arrays=_SHARED_COUPLED_TOPO,
+        ).scale_output("weights", axis=0)
+    if canon == "dmk_pw_shift_z_mul":
+        return sched.scale_output(
+            "kft_slab", output="pw_out_re", axis=(1, 3)
+        ).scale_output("kft_slab", output="pw_out_im", axis=(1, 3))
+    return sched
 
 
 def _apply_pareto_assumptions(
-    sched: Schedule,
-    kern: Any,
-    kind: str,
-    *,
-    target: str = "c",
+    sched: Schedule, kern: Any, canon: str, *, target: str = "c"
 ) -> Schedule:
     """Attach exact affine assumptions needed for ISL discharge and OpenCL."""
-    if kind == "build_1d_gauss_mats":
-        if target == "opencl":
-            return sched.assume(kern.q_p <= 32)
-        return sched
-    if kind in (
-        "sog_parity_rot_even",
-        "sog_parity_rot_odd",
-        "sog_self_batch_x_even",
-        "sog_self_batch_x_odd",
-        "sog_self_batch_yz_even",
-        "sog_self_batch_yz_odd",
-        "sog_batch_dense_x_even",
-        "sog_batch_dense_x_odd",
-        "sog_batch_dense_yz_even",
-        "sog_batch_dense_yz_odd",
-        "sog_stage_dense_even",
-        "sog_stage_dense_odd",
-    ):
-        if target == "opencl":
-            return sched.assume((kern.qo_p <= 16) & (kern.q2_p <= 1024))
-        return sched
-    if kind in (
-        "sog_batch_lowrank_x_even",
-        "sog_batch_lowrank_x_odd",
-        "sog_batch_lowrank_yz_even",
-        "sog_batch_lowrank_yz_odd",
-        "sog_stage_lowrank_even",
-        "sog_stage_lowrank_odd",
-    ):
-        if target == "opencl":
-            return sched.assume(
-                (kern.qo_p <= 16) & (kern.q2_p <= 1024) & (kern.rank_p <= 16)
-            )
-        return sched
-    if kind == "sog_cross_level":
-        if target == "opencl":
-            return sched.assume(kern.q_p <= 24)
-        return sched
-    if kind in ("sh_m2p", "sh_p2l"):
+    cond: Any = None
+    if canon in ("sh_m2p", "sh_p2l"):
         cond = (kern.ord1_p == kern.ord_p + 1) & (kern.ord_p >= 1)
-        if target == "opencl":
-            cond = cond & (kern.ord_p <= 34) & (kern.n_sh_p <= 1225)
-        return sched.assume(cond)
-    if kind in ("dmk_axis0_contract_rot", "dmk_axis0_octant_select_rot"):
-        if target == "opencl":
-            return sched.assume((kern.n_out_p <= 32) & (kern.n_oth_p <= 1024))
-        return sched
-    if kind == "dmk_p2pw_z":
-        if target == "opencl":
-            return sched.assume(kern.n_ph_p <= 16)
-        return sched
-    if kind in ("dmk_p2pw_axis", "dmk_pw2p_axis"):
-        if target == "opencl":
-            return sched.assume(
-                (kern.n_ph_p <= 16)
-                & (kern.n_hf_p <= 32)
-                & (kern.n_oth_p <= 1024)
+    elif canon in ("dmk_pw_shift_xy", "dmk_pw_shift_z_mul"):
+        cond = (
+            (kern.n_shift_p == kern.n_post_p) & (kern.n_ax_p == 1)
+            if canon == "dmk_pw_shift_z_mul"
+            else (kern.n_shift_p == kern.n_ax_p)
+        )
+    elif canon in ("exp_rsr_collapse_step", "exp_rsr_expand_step"):
+        cond = (
+            (kern.n_in_p == 1) & (kern.n_out_p == 2)
+            if canon == "exp_rsr_expand_step"
+            else (kern.n_in_p == 2) & (kern.n_out_p == 1)
+        )
+
+    if target == "opencl":
+        cl_cond: Any = None
+        if canon == "build_1d_gauss_mats":
+            cl_cond = kern.q_p <= 32
+        elif canon.startswith("sog_") and canon not in (
+            "sog_accum_modes", "sog_cross_level"
+        ):
+            cl_cond = (kern.qo_p <= 16) & (kern.par_p <= 1) & (kern.q2_p <= 1024)
+            if "lowrank" in canon:
+                cl_cond = cl_cond & (kern.rank_p <= 16)
+        elif canon == "sog_cross_level":
+            cl_cond = kern.q_p <= 24
+        elif canon in ("sh_m2p", "sh_p2l"):
+            cl_cond = (kern.ord_p <= 34) & (kern.n_sh_p <= 1225)
+        elif canon == "dmk_axis0_contract_rot":
+            cl_cond = (kern.n_out_p <= 32) & (kern.n_oth_p <= 1024)
+        elif canon in ("dmk_p2pw_z", "dmk_pw2p_z"):
+            cl_cond = kern.n_ph_p <= 16
+        elif canon in ("dmk_p2pw_axis", "dmk_pw2p_axis"):
+            cl_cond = (
+                (kern.n_ph_p <= 16) & (kern.n_hf_p <= 32) & (kern.n_oth_p <= 1024)
             )
-        return sched
-    if kind == "dmk_pw2p_z":
-        return sched
-    if kind == "exp_m2e_rad":
-        if target == "opencl":
-            return sched.assume(
-                (kern.k_ev_p <= 32) & (kern.k_od_p <= 32) & (kern.n_ch_p <= 64)
-            )
-        return sched
-    if kind == "exp_e2l_az":
-        if target == "opencl":
-            return sched.assume(kern.n_ch_p <= 64)
-        return sched
-    if kind in ("exp_e2l_rad", "exp_rsr_collapse_step", "exp_rsr_expand_step"):
-        if target == "opencl":
-            return sched.assume(kern.n_sh_p <= 1225)
-        return sched
-    return sched
+        elif canon in ("exp_m2e_cone", "exp_e2l_cone"):
+            cl_cond = (kern.n_ch_p <= 64) & (kern.n_sh_p <= 1225)
+        elif canon in ("exp_rsr_collapse_step", "exp_rsr_expand_step"):
+            cl_cond = kern.n_sh_p <= 1225
+        if cl_cond is not None:
+            cond = cl_cond if cond is None else (cond & cl_cond)
+    return sched.assume(cond) if cond is not None else sched
 
 
 @lru_cache(maxsize=256)
 def pareto_schedule(
-    kind: str,
-    dtype_str: str = "<f8",
-    *,
-    target: str = "c",
-    accumulate: bool = False,
-    is_yukawa: bool = False,
-    parallel: bool = True,
+    kind: str, dtype_str: str = "<f8", *, target: str = "c",
+    accumulate: bool = False, is_yukawa: bool = False, parallel: bool = True,
 ) -> Schedule:
     """Build a checked multi-target :class:`~loopty.Schedule` (c/opencl/wasm)."""
+    canon = _KIND_ALIASES.get(kind, kind)
     kern = _specialize_pareto_kernel(
-        kind, dtype_str, accumulate=accumulate, is_yukawa=is_yukawa
+        canon, dtype_str, accumulate=accumulate, is_yukawa=is_yukawa
     )
-    sched = Schedule(kern, target=target)
-    sched = _apply_pareto_assumptions(sched, kern, kind, target=target)
-    par_name = _PAR_LOOP_BY_KIND[kind]
+    sched = _apply_pareto_assumptions(
+        Schedule(kern, target=target), kern, canon, target=target
+    )
+    sched = _apply_pareto_transforms(sched, canon, accumulate=accumulate)
+    par_name = _CANON_SPECS[canon][1]
     if target == "c":
         if parallel:
             sched = sched.parallel(sched.loop(par_name))
@@ -2574,22 +1329,18 @@ def pareto_schedule(
     return sched
 
 
-_PARETO_AOT_RUNTIME_MAP: dict[tuple[str, bool], str] = {
+# Dense direct-indexed FP64 runtime stages compiled in 1 cc call via StageBundle.
+_PARETO_STAGE_BUNDLE_MAP: dict[tuple[str, bool], str] = {
     ("build_1d_gauss_mats", False): "pareto_build_1d_gauss_mats_f64",
     ("batched_matmul", False): "pareto_batched_matmul_w_f64",
     ("batched_matmul", True): "pareto_batched_matmul_a_f64",
-    ("sog_parity_rot_even", False): "pareto_sog_parity_rot_even_w_f64",
-    ("sog_parity_rot_even", True): "pareto_sog_parity_rot_even_a_f64",
-    ("sog_parity_rot_odd", False): "pareto_sog_parity_rot_odd_w_f64",
-    ("sog_parity_rot_odd", True): "pareto_sog_parity_rot_odd_a_f64",
-    ("sog_self_batch_x_even", False): "pareto_sog_self_batch_x_even_f64",
-    ("sog_self_batch_yz_even", False): "pareto_sog_self_batch_yz_even_f64",
-    ("sog_self_batch_x_odd", False): "pareto_sog_self_batch_x_odd_f64",
-    ("sog_self_batch_yz_odd", False): "pareto_sog_self_batch_yz_odd_f64",
+    ("sog_parity_rot", False): "pareto_sog_parity_rot_w_f64",
+    ("sog_parity_rot", True): "pareto_sog_parity_rot_a_f64",
+    ("sog_self_batch_x", False): "pareto_sog_self_batch_x_f64",
+    ("sog_self_batch_yz", False): "pareto_sog_self_batch_yz_f64",
     ("sog_accum_modes", False): "pareto_sog_accum_modes_f64",
     ("dmk_axis0_contract_rot", False): "pareto_dmk_axis0_contract_w_f64",
     ("dmk_axis0_contract_rot", True): "pareto_dmk_axis0_contract_a_f64",
-    ("dmk_axis0_octant_select_rot", False): "pareto_dmk_octant_sel_f64",
     ("dmk_p2pw_z", False): "pareto_dmk_p2pw_z_f64",
     ("dmk_p2pw_axis", False): "pareto_dmk_p2pw_axis_f64",
     ("dmk_pw2p_axis", False): "pareto_dmk_pw2p_axis_f64",
@@ -2600,114 +1351,116 @@ _PARETO_AOT_RUNTIME_MAP: dict[tuple[str, bool], str] = {
 }
 
 _PARETO_AOT_LIB_CACHE: dict[str, Any] = {}
+_PARETO_STAGE_BUNDLE_CACHE: list[Any] = []
 
 
 def _pareto_aot_cache_dir() -> Path:
     """Return a private ``0o700`` cache directory for Pareto AOT libraries."""
-    env = os.environ.get("VOLUMENTIAL_PARETO_AOT_CACHE")
-    if env:
-        root = Path(env)
-    else:
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        root = Path(tempfile.gettempdir()) / f"volumential_pareto_aot_{uid}"
+    env = os.environ.get("VOLUMENTIAL_PARETO_AOT_CACHE") or os.environ.get(
+        "VOLUMENTIAL_CACHE_DIR"
+    )
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    root = (
+        Path(env) / "pareto_aot"
+        if env
+        else Path(tempfile.gettempdir()) / f"volumential_pareto_aot_{uid}"
+    )
     root.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(root, 0o700)
     return root
 
 
-def _pareto_aot_source_digest() -> str:
-    """Return a deterministic digest for the Pareto AOT library cache."""
-    import loopty
-
-    h = hashlib.sha256()
-    h.update(Path(__file__).read_bytes())
-    h.update(getattr(loopty, "__version__", "0").encode("utf-8"))
-    return h.hexdigest()[:16]
-
-
-def _build_pareto_runtime_aot_specs() -> dict[str, Schedule]:
-    """Return all 20 dense FP64 LIR-AOT schedules used by runtime Pareto paths."""
-    specs: dict[str, Schedule] = {}
-    for (kind, acc), aot_name in _PARETO_AOT_RUNTIME_MAP.items():
-        specs[aot_name] = pareto_schedule(
-            kind, "<f8", target="c", accumulate=acc, parallel=True
-        )
-    return specs
+def _pareto_dense_f64_stages() -> dict[str, Schedule]:
+    """Build the 17 dense FP64 schedules shared by AOT and StageBundle."""
+    return {
+        name: pareto_schedule(canon, "<f8", target="c", accumulate=acc)
+        for (canon, acc), name in _PARETO_STAGE_BUNDLE_MAP.items()
+    }
 
 
 def _get_pareto_aot_lib() -> Any:
-    """Load or build the cached SHA-256 verified Pareto FP64 ``AOTLibrary``."""
-    digest = _pareto_aot_source_digest()
-    cached = _PARETO_AOT_LIB_CACHE.get(digest)
-    if cached is not None:
-        return cached
+    """Load or build the cached SHA-256 Pareto FP64 ``AOTLibrary`` (1 cc call)."""
+    import loopty
+
+    h = hashlib.sha256(Path(__file__).read_bytes())
+    h.update(getattr(loopty, "__version__", "0").encode("utf-8"))
+    digest = h.hexdigest()[:16]
+    if digest in _PARETO_AOT_LIB_CACHE:
+        return _PARETO_AOT_LIB_CACHE[digest]
 
     from loopty.backends.aot import build_library
 
     from volumential._native.builder import atomic_build_and_load_aot_library
 
     lib_name = f"volumential_pareto_f64_{digest}"
-    out_dir = _pareto_aot_cache_dir() / lib_name
 
     def _build_into(stage_dir: Path) -> Any:
         try:
             return build_library(
-                _build_pareto_runtime_aot_specs(),
-                stage_dir,
-                name=lib_name,
-                target="c",
-                openmp=True,
-                opt_level=3,
-                march_native=True,
-                verify_readback=True,
-                build_shared=True,
-                build_static=False,
+                _pareto_dense_f64_stages(), stage_dir, name=lib_name, target="c",
+                openmp=True, opt_level=3, march_native=True, verify_readback=True,
+                build_shared=True, build_static=False,
             )
         finally:
             pareto_schedule.cache_clear()
 
     lib = atomic_build_and_load_aot_library(
-        out_dir,
-        lib_name,
-        _build_into,
-        auto_build=True,
-        verify_sha256=True,
+        _pareto_aot_cache_dir() / lib_name, lib_name, _build_into,
+        auto_build=True, verify_sha256=True,
     )
     _PARETO_AOT_LIB_CACHE[digest] = lib
     return lib
 
 
+def _get_pareto_stage_bundle() -> Any:
+    """Compile or load the dense FP64 :class:`~loopty.StageBundle` (1 cc call)."""
+    if _PARETO_STAGE_BUNDLE_CACHE:
+        return _PARETO_STAGE_BUNDLE_CACHE[0]
+    from volumential._runtime.native_c_backend import _with_volumential_cache_dir
+
+    bundle = StageBundle(
+        _pareto_dense_f64_stages(), name="volumential_pareto_dense_f64",
+        openmp=True, opt_level=3, native=True, cache=True,
+    )
+    with _with_volumential_cache_dir():
+        compiled = bundle.compile()
+    pareto_schedule.cache_clear()
+    _PARETO_STAGE_BUNDLE_CACHE.append(compiled)
+    return compiled
+
+
 @lru_cache(maxsize=256)
 def native_c_pareto_kernel(
-    kind: str,
-    dtype_str: str = "<f8",
-    *,
-    accumulate: bool = False,
-    is_yukawa: bool = False,
-    parallel: bool = True,
+    kind: str, dtype_str: str = "<f8", *,
+    accumulate: bool = False, is_yukawa: bool = False, parallel: bool = True,
 ) -> Any:
-    """Compile or load one Native-C Pareto Loopty kernel (AOT-backed when dense)."""
+    """Compile or load one Native-C Pareto kernel (AOT-backed when dense)."""
+    canon = _KIND_ALIASES.get(kind, kind)
     if dtype_str == "<f8" and not is_yukawa:
-        aot_name = _PARETO_AOT_RUNTIME_MAP.get((kind, accumulate))
-        if aot_name is not None:
+        stage_name = _PARETO_STAGE_BUNDLE_MAP.get((canon, bool(accumulate)))
+        if stage_name is not None:
             try:
-                return getattr(_get_pareto_aot_lib(), aot_name)
+                fn = getattr(_get_pareto_aot_lib(), stage_name)
+                if canon.startswith(("sog_parity_rot", "sog_self_batch")):
+                    return lambda s, eb, ob, *r, _f=fn: _f(
+                        s, eb, ob, *r, par_p=int(eb.shape[-1] - ob.shape[-1])
+                    )
+                return fn
             except Exception:
                 pass
 
     from volumential._runtime.native_c_backend import compile_native_c_kernel
 
     kern = _specialize_pareto_kernel(
-        kind, dtype_str, accumulate=accumulate, is_yukawa=is_yukawa
+        canon, dtype_str, accumulate=accumulate, is_yukawa=is_yukawa
     )
-    par_name = _PAR_LOOP_BY_KIND[kind]
+    par_name = _CANON_SPECS[canon][1]
 
     def _sched(s: Schedule) -> Schedule:
-        s = _apply_pareto_assumptions(s, kern, kind, target="c")
-        if parallel:
-            s = s.parallel(s.loop(par_name))
-        return s.with_host_isa()
+        s = _apply_pareto_assumptions(s, kern, canon, target="c")
+        s = _apply_pareto_transforms(s, canon, accumulate=accumulate)
+        return (s.parallel(s.loop(par_name)) if parallel else s).with_host_isa()
 
     return compile_native_c_kernel(kern, _sched).auto_checking_once()
 
@@ -2715,97 +1468,26 @@ def native_c_pareto_kernel(
 def build_pareto_aot_kernels(target: str = "c") -> dict[str, Schedule]:
     """Return dense LIR-AOT checked Loopty schedules for ``pareto_volume`` bundle."""
     eff_target = "c" if target in ("c", "native") else target
-    specs: dict[str, Schedule] = {}
-    for dt_tag, dt_str in (("f32", "<f4"), ("f64", "<f8")):
-        specs[f"pareto_batched_matmul_w_{dt_tag}"] = pareto_schedule(
-            "batched_matmul", dt_str, target=eff_target, accumulate=False
+    return {
+        f"{f64_name.removesuffix('_f64')}_{dt_tag}": pareto_schedule(
+            canon, dt_str, target=eff_target, accumulate=acc
         )
-        specs[f"pareto_batched_matmul_a_{dt_tag}"] = pareto_schedule(
-            "batched_matmul", dt_str, target=eff_target, accumulate=True
-        )
-        specs[f"pareto_sog_parity_rot_even_w_{dt_tag}"] = pareto_schedule(
-            "sog_parity_rot_even", dt_str, target=eff_target, accumulate=False
-        )
-        specs[f"pareto_sog_parity_rot_odd_w_{dt_tag}"] = pareto_schedule(
-            "sog_parity_rot_odd", dt_str, target=eff_target, accumulate=False
-        )
-        specs[f"pareto_sog_self_batch_x_even_{dt_tag}"] = pareto_schedule(
-            "sog_self_batch_x_even", dt_str, target=eff_target
-        )
-        specs[f"pareto_sog_self_batch_yz_even_{dt_tag}"] = pareto_schedule(
-            "sog_self_batch_yz_even", dt_str, target=eff_target
-        )
-        specs[f"pareto_sog_accum_modes_{dt_tag}"] = pareto_schedule(
-            "sog_accum_modes", dt_str, target=eff_target
-        )
-        specs[f"pareto_dmk_axis0_contract_w_{dt_tag}"] = pareto_schedule(
-            "dmk_axis0_contract_rot", dt_str, target=eff_target, accumulate=False
-        )
-        specs[f"pareto_dmk_axis0_contract_a_{dt_tag}"] = pareto_schedule(
-            "dmk_axis0_contract_rot", dt_str, target=eff_target, accumulate=True
-        )
-        specs[f"pareto_dmk_p2pw_z_{dt_tag}"] = pareto_schedule(
-            "dmk_p2pw_z", dt_str, target=eff_target
-        )
-        specs[f"pareto_dmk_p2pw_axis_{dt_tag}"] = pareto_schedule(
-            "dmk_p2pw_axis", dt_str, target=eff_target
-        )
-        specs[f"pareto_dmk_pw2p_axis_{dt_tag}"] = pareto_schedule(
-            "dmk_pw2p_axis", dt_str, target=eff_target
-        )
-        specs[f"pareto_dmk_pw2p_z_a_{dt_tag}"] = pareto_schedule(
-            "dmk_pw2p_z", dt_str, target=eff_target, accumulate=True
-        )
-    return specs
+        for dt_tag, dt_str in (("f32", "<f4"), ("f64", "<f8"))
+        for (canon, acc), f64_name in _PARETO_STAGE_BUNDLE_MAP.items()
+        if canon not in ("build_1d_gauss_mats", "exp_wigner_rot")
+    }
 
 
 __all__ = [
-    "build_pareto_aot_kernels",
-    "native_c_pareto_kernel",
-    "pareto_batched_matmul_kernel",
-    "pareto_build_1d_gauss_mats_kernel",
-    "pareto_dmk_axis0_contract_rot_kernel",
-    "pareto_dmk_axis0_octant_select_rot_kernel",
-    "pareto_dmk_p2pw_axis_kernel",
-    "pareto_dmk_p2pw_z_kernel",
-    "pareto_dmk_pw2p_axis_kernel",
-    "pareto_dmk_pw2p_z_kernel",
-    "pareto_dmk_pw_shift_x_kernel",
-    "pareto_dmk_pw_shift_y_kernel",
-    "pareto_dmk_pw_shift_z_mul_kernel",
-    "pareto_exp_e2e_csr_kernel",
-    "pareto_exp_e2e_merge_kernel",
-    "pareto_exp_e2e_split_y_kernel",
-    "pareto_exp_e2e_split_z_kernel",
-    "pareto_exp_e2l_az_kernel",
-    "pareto_exp_e2l_rad_kernel",
-    "pareto_exp_m2e_az_kernel",
-    "pareto_exp_m2e_rad_kernel",
-    "pareto_exp_rsr_collapse_step_kernel",
-    "pareto_exp_rsr_expand_step_kernel",
-    "pareto_exp_wigner_rot_kernel",
-    "pareto_schedule",
-    "pareto_sh_m2p_kernel",
-    "pareto_sh_p2l_kernel",
+    "build_pareto_aot_kernels", "native_c_pareto_kernel",
+    "pareto_batched_matmul_kernel", "pareto_build_1d_gauss_mats_kernel",
+    "pareto_dmk_axis0_contract_rot_kernel", "pareto_dmk_pw_axis_kernel",
+    "pareto_dmk_pw_shift_kernel", "pareto_dmk_pw_z_kernel",
+    "pareto_exp_cone_proj_kernel", "pareto_exp_e2e_csr_kernel",
+    "pareto_exp_rsr_step_kernel", "pareto_exp_wigner_rot_kernel",
+    "pareto_schedule", "pareto_sh_m2p_kernel", "pareto_sh_p2l_kernel",
     "pareto_smooth_p2p_kernel",
-    "pareto_sog_accum_modes_kernel",
-    "pareto_sog_batch_dense_x_even_kernel",
-    "pareto_sog_batch_dense_x_odd_kernel",
-    "pareto_sog_batch_dense_yz_even_kernel",
-    "pareto_sog_batch_dense_yz_odd_kernel",
-    "pareto_sog_batch_lowrank_x_even_kernel",
-    "pareto_sog_batch_lowrank_x_odd_kernel",
-    "pareto_sog_batch_lowrank_yz_even_kernel",
-    "pareto_sog_batch_lowrank_yz_odd_kernel",
-    "pareto_sog_cross_level_kernel",
-    "pareto_sog_parity_rot_even_kernel",
-    "pareto_sog_parity_rot_odd_kernel",
-    "pareto_sog_self_batch_x_even_kernel",
-    "pareto_sog_self_batch_x_odd_kernel",
-    "pareto_sog_self_batch_yz_even_kernel",
-    "pareto_sog_self_batch_yz_odd_kernel",
-    "pareto_sog_stage_dense_even_kernel",
-    "pareto_sog_stage_dense_odd_kernel",
-    "pareto_sog_stage_lowrank_even_kernel",
-    "pareto_sog_stage_lowrank_odd_kernel",
+    "pareto_sog_accum_modes_kernel", "pareto_sog_coupled_dense_kernel",
+    "pareto_sog_coupled_lowrank_kernel", "pareto_sog_cross_level_kernel",
+    "pareto_sog_parity_rot_kernel",
 ]

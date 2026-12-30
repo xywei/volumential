@@ -521,3 +521,28 @@ def test_pareto_zero_legacy_c99_symbols() -> None:
     assert not hasattr(fvp, "_PARETO_NATIVE_LIB")
     assert not hasattr(fvp, "_get_pareto_clib")
 
+
+def test_pareto_natural_kernel_boundaries_and_odd_q_parity() -> None:
+    """Verify Pilot 1 natural kernel budget, StageBundle, and odd-q SOG parity."""
+    from loopty import Kernel
+
+    from volumential.fmm import _pareto_kernels as pk
+
+    knls = [v for v in vars(pk).values() if isinstance(v, Kernel)]
+    assert len(knls) <= 18, f"expected <= 18 natural kernels, got {len(knls)}"
+    loc = len(Path(pk.__file__).read_text(encoding="utf-8").splitlines())
+    assert loc < 1500, f"expected _pareto_kernels.py < 1500 LOC, got {loc}"
+
+    if pareto_native_c_available():
+        compiled = pk._get_pareto_stage_bundle()
+        assert compiled.cc_invocations <= 1
+
+        rng = np.random.default_rng(707)
+        eng7 = FastSOGList1Engine(7, kernel="laplace", box_extent=0.5, tol=1.0e-8)
+        f7 = rng.standard_normal((2, 2, 2, 7**3))
+        u_np = eng7.apply_grid(f7, periodic=False, backend="numpy")
+        u_c = eng7.apply_grid(f7, periodic=False, backend="c")
+        rel = float(np.max(np.abs(u_c - u_np)) / np.max(np.abs(u_np)))
+        assert rel < 1.0e-12
+
+
