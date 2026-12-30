@@ -726,15 +726,17 @@ def _eval_double_layer_interior(
     foot_res = mesh.surface.find_foot_points(
         tgt, sample_spacing=0.15 * float(np.min(mesh.side_lengths))
     )
+    can_charts, can_u, can_v = mesh.surface.canonicalize_chart_params(
+        foot_res.chart, foot_res.params[:, 0], foot_res.params[:, 1]
+    )
     g_p, _ = _cached_leggauss(p)
     mu_foot = np.zeros(n_tgt, dtype=np.float64)
     foot_panel = np.full(n_tgt, -1, dtype=np.int64)
+    foot_u = np.empty(n_tgt, dtype=np.float64)
+    foot_v = np.empty(n_tgt, dtype=np.float64)
     for i in range(n_tgt):
-        ch_i = int(foot_res.chart[i])
-        u_i, v_i = float(foot_res.params[i, 0]), float(foot_res.params[i, 1])
-        if mesh.surface.kind == "fourier":
-            u_i = u_i % (2.0 * math.pi)
-            v_i = v_i % (2.0 * math.pi)
+        ch_i = int(can_charts[i])
+        u_i, v_i = float(can_u[i]), float(can_v[i])
         cand_e = np.flatnonzero(mesh.charts == ch_i)
         b_c = mesh.boxes[cand_e]
         hit = (
@@ -753,8 +755,11 @@ def _eval_double_layer_interior(
             e_hit = int(cand_e[int(np.argmin(d2_c))])
         foot_panel[i] = e_hit
         b_e = mesh.boxes[e_hit]
-        tu = np.clip(2.0 * (u_i - b_e[0]) / (b_e[1] - b_e[0]) - 1.0, -1.0, 1.0)
-        tv = np.clip(2.0 * (v_i - b_e[2]) / (b_e[3] - b_e[2]) - 1.0, -1.0, 1.0)
+        u_loc, v_loc = mesh.surface.clip_params_to_box(u_i, v_i, b_e)
+        foot_u[i] = u_loc
+        foot_v[i] = v_loc
+        tu = np.clip(2.0 * (u_loc - b_e[0]) / (b_e[1] - b_e[0]) - 1.0, -1.0, 1.0)
+        tv = np.clip(2.0 * (v_loc - b_e[2]) / (b_e[3] - b_e[2]) - 1.0, -1.0, 1.0)
         lu = _lagrange_matrix_1d(g_p, np.array([tu]))[0]
         lv = _lagrange_matrix_1d(g_p, np.array([tv]))[0]
         mu_foot[i] = float(lu @ mu_pan[e_hit].reshape(p, p) @ lv)
@@ -821,8 +826,8 @@ def _eval_double_layer_interior(
             b_e = mesh.boxes[e]
             ch_e = int(mesh.charts[e])
             if e == int(foot_panel[i]):
-                u_s = float(np.clip(foot_res.params[i, 0], b_e[0], b_e[1]))
-                v_s = float(np.clip(foot_res.params[i, 1], b_e[2], b_e[3]))
+                u_s = float(foot_u[i])
+                v_s = float(foot_v[i])
             else:
                 j_min = int(np.argmin(r2_e))
                 iu, iv = divmod(j_min, p)

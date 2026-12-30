@@ -17,6 +17,8 @@ from functools import lru_cache
 import numpy as np
 from scipy import linalg as sla
 from scipy.linalg import blas as sblas
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import KDTree as cKDTree
 
 from volumential.fmm.cutcell_local_fit.basis import (
@@ -29,14 +31,24 @@ from volumential.fmm.cutcell_local_fit.basis import (
     _MAX_NOISE_GAIN,
     _MIN_FIT_NODES,
     _MIN_SINGULAR_RATIO,
+    _OVERSAMPLED_CANDIDATE_SCHEDULE,
+    _OVERSAMPLED_SLACK,
+    _OVERSAMPLED_STORAGE_LAM,
+    _OVERSAMPLED_TEST_KH,
     _TEST_DIRECTIONS,
+    _basis_exponents,
     _cached_leggauss,
     _eval_interpolated_basis_on_leaf,
     _eval_poly_on_leaf_nodes,
     _interp_leaf_nodes_to_points,
+    _leaf_interpolation_matrix,
     eval_legendre_product_basis,
 )
 from volumential.fmm.cutcell_local_fit.surface import ParametricSurface3D
+from volumential.mesh._uniform_boxes import (
+    BOX_NODES as _BOX_NODES,
+    NODES_PER_BOX as _NODES_PER_BOX,
+)
 
 
 @dataclass(frozen=True)
@@ -556,6 +568,19 @@ class CutCellFitRecord:
     g_n_outside_by_deg: (
         np.ndarray
     )  # (degree + 1,) max ||Phi_{<=n}(y)||_2 on outside nodes of leaf
+    node_correction_high: np.ndarray | None = None
+    oversampled_quotient: float | None = None
+
+    @property
+    def corrected(self) -> bool:
+        """Whether stored 512 leaf node values use the ``K``-fitted correction."""
+        return self.node_correction_high is not None
+
+    @property
+    def high_axis_mask(self) -> np.ndarray:
+        """Boolean mask of basis modes with max axis degree ``>= 8``."""
+        ijk, _, _ = _basis_exponents(self.degree)
+        return np.asarray((ijk >= 8).any(axis=1), dtype=bool)
 
     @property
     def n_basis(self) -> int:
@@ -574,6 +599,29 @@ class CutCellFitRecord:
             self.node_coords, self.box_lower, self.box_upper, self.degree
         )
 
+    def eval_stored_leaf_nodes(
+        self, coeffs: np.ndarray, *, apply_correction: bool = True
+    ) -> np.ndarray:
+        """Evaluate stored ``512`` Gauss node values on this cut leaf.
+
+        When *apply_correction* is ``True`` and this fit uses the Fryklund and
+        Greengard (2023) corrected storage projection on ``K``, adds the
+        high-axis-degree nodal correction to the polynomial nodal values.
+        """
+        vals = _eval_poly_on_leaf_nodes(
+            coeffs,
+            self.degree,
+            self.box_lower,
+            self.box_upper,
+            self.piece.leaf_lower,
+            self.piece.leaf_h,
+        )
+        if apply_correction and self.node_correction_high is not None:
+            nb = self.n_basis
+            c_use = np.asarray(coeffs[:nb], dtype=np.float64)
+            vals = vals + self.node_correction_high @ c_use[self.high_axis_mask]
+        return vals
+
     @property
     def phi_interp_weighted(self) -> np.ndarray:
         """Weighted interpolated orthonormal basis ``sqrt(W_K) * I_K Phi(Y_K)``."""
@@ -585,6 +633,12 @@ class CutCellFitRecord:
             self.box_upper,
             self.degree,
         )
+        if self.node_correction_high is not None and len(self.piece.points) > 0:
+            a_mat = _leaf_interpolation_matrix(
+                self.piece.leaf_lower, self.piece.leaf_h, self.piece.points
+            )
+            iey = iey.copy()
+            iey[:, self.high_axis_mask] += a_mat @ self.node_correction_high
         r_mat = self.r_tri
         iphi = sla.solve_triangular(r_mat.T, iey.T, lower=True, check_finite=False).T
         return iphi * np.sqrt(self.piece.weights)[:, None]
@@ -606,6 +660,12 @@ class CutCellFitRecord:
             self.box_upper,
             self.degree,
         )
+        if self.node_correction_high is not None and len(self.piece.points) > 0:
+            a_mat = _leaf_interpolation_matrix(
+                self.piece.leaf_lower, self.piece.leaf_h, self.piece.points
+            )
+            iey = iey.copy()
+            iey[:, self.high_axis_mask] += a_mat @ self.node_correction_high
         return (iey[:, hi_start:] - ey[:, hi_start:]) * np.sqrt(
             self.piece.weights
         )[:, None]
@@ -721,6 +781,12 @@ class CutCellFitRecord:
                 self.piece.leaf_lower,
                 self.piece.leaf_h,
             )
+            if self.node_correction_high is not None:
+                hi_nodes = (
+                    hi_nodes
+                    + self.node_correction_high
+                    @ c_full[: self.n_basis][self.high_axis_mask]
+                )
             iey_c = _interp_leaf_nodes_to_points(
                 hi_nodes,
                 self.piece.leaf_lower,
@@ -736,6 +802,470 @@ class CutCellFitRecord:
         )
 
 
+def filter_connected_samples(
+    samples: np.ndarray,
+    piece: CutPieceGeometry,
+    inside_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    neighbours: int = 12,
+    probes: int = 7,
+) -> tuple[np.ndarray, bool]:
+    """Return a boolean mask of *samples* connected to *piece* inside the body.
+
+    Links two samples when one lies among the *neighbours* nearest neighbors of
+    the other and all *probes* evenly spaced interior points on the straight
+    segment between them satisfy ``inside_fn(x)`` (``True`` / ``>= 0``). This
+    prevents fitting across thin gaps separating distinct parts of the body
+    where the source may differ, and reports whether the cell's own samples
+    split into multiple disconnected pieces.
+
+    Returns ``(keep_mask, is_split)``.
+    """
+    pts = np.atleast_2d(np.asarray(samples, dtype=np.float64))
+    n = len(pts)
+    if n < 2:
+        return np.ones(n, dtype=bool), False
+    k_q = min(int(neighbours) + 1, n)
+    _, near = cKDTree(pts).query(pts, k=k_q)
+    near_nbrs = np.asarray(near, dtype=np.int64)[:, 1:]
+    pairs = np.unique(
+        np.sort(
+            np.stack(
+                [
+                    np.repeat(np.arange(n, dtype=np.int64), near_nbrs.shape[1]),
+                    near_nbrs.ravel(),
+                ],
+                axis=1,
+            ),
+            axis=1,
+        ),
+        axis=0,
+    )
+    if len(pairs) > 0:
+        t_vals = (
+            np.arange(1, int(probes) + 1, dtype=np.float64)[None, :, None]
+            / float(int(probes) + 1)
+        )
+        a_pts = pts[pairs[:, 0], None, :]
+        b_pts = pts[pairs[:, 1], None, :]
+        seg_pts = (a_pts + t_vals * (b_pts - a_pts)).reshape(-1, 3)
+        raw_in = np.asarray(inside_fn(seg_pts))
+        in_bool = raw_in if raw_in.dtype == np.bool_ else (raw_in >= 0.0)
+        ok_edges = in_bool.reshape(len(pairs), int(probes)).all(axis=1)
+        pairs = pairs[ok_edges]
+    if len(pairs) > 0:
+        graph = coo_matrix(
+            (np.ones(len(pairs), dtype=np.int8), (pairs[:, 0], pairs[:, 1])),
+            shape=(n, n),
+        )
+        _, labels = connected_components(graph, directed=False)
+    else:
+        labels = np.arange(n, dtype=np.int64)
+
+    lo = piece.leaf_lower
+    hi = lo + piece.leaf_h
+    own = np.all((pts >= lo[None, :]) & (pts <= hi[None, :]), axis=1)
+    if own.any():
+        counts = np.bincount(labels[own])
+        keep_lbl = int(np.argmax(counts))
+        sorted_c = np.sort(counts)
+        second = int(sorted_c[-2]) if len(sorted_c) > 1 else 0
+        is_split = bool(second > 0.02 * int(np.sum(own)))
+        return labels == keep_lbl, is_split
+    nearest_c = int(np.argmin(np.sum((pts - piece.centroid[None, :]) ** 2, axis=1)))
+    return labels == int(labels[nearest_c]), False
+
+
+def _solve_corrected_node_offsets(
+    a_mat: np.ndarray,
+    weights: np.ndarray,
+    at_nodes_high: np.ndarray,
+    at_piece_high: np.ndarray,
+    *,
+    cho_factor_pair: tuple[np.ndarray, bool] | None = None,
+    lam: float = _OVERSAMPLED_STORAGE_LAM,
+) -> tuple[np.ndarray, tuple[np.ndarray, bool]]:
+    """Compute regularized ``512 x n_high`` nodal corrections for high-axis modes.
+
+    Minimizes the mean squared interpolation defect over the cut piece ``K``
+    plus ``lam^2`` times the mean squared nodal deviation over the ``512``
+    Gauss nodes:
+
+    .. math::
+
+       \\min_{F} \\frac{1}{|K|}\\int_K (A F - p)^2\\,dx
+       + \\frac{\\lambda^2}{512} \\|F - p_{\\text{nodes}}\\|_2^2,
+
+    using Cholesky factorization with one pass of iterative refinement. Basis
+    functions of degree ``<= 7`` per axis are reproduced exactly by the
+    ``8 x 8 x 8`` Gauss nodes and need no correction.
+    """
+    w_norm = weights / max(float(np.sum(weights)), 1.0e-300)
+    lam_reg = (float(lam) * float(lam)) / float(_NODES_PER_BOX)
+    if cho_factor_pair is None:
+        normal_mat = (a_mat * w_norm[:, None]).T @ a_mat
+        normal_mat[np.arange(_NODES_PER_BOX), np.arange(_NODES_PER_BOX)] += lam_reg
+        cho_factor_pair = sla.cho_factor(normal_mat, check_finite=False)
+    miss = at_piece_high - a_mat @ at_nodes_high
+    move = np.zeros((_NODES_PER_BOX, at_nodes_high.shape[1]), dtype=np.float64)
+    for _ in range(2):
+        rhs = a_mat.T @ (w_norm[:, None] * (miss - a_mat @ move)) - lam_reg * move
+        move = move + sla.cho_solve(cho_factor_pair, rhs, check_finite=False)
+    return move, cho_factor_pair
+
+
+def _fit_single_cut_leaf_oversampled(
+    leaf_idx: int,
+    piece: CutPieceGeometry,
+    node_query_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
+    outside_leaf_nodes: np.ndarray,
+    body_scale: float,
+) -> CutCellFitRecord | None:
+    """Select and factor the oversampled cut-cell fit (Fryklund & Greengard 2023).
+
+    Screens the oversampled candidate schedule (starting at a ``1.25 h`` cube
+    with total degree 11) against the **stored** ``8^3`` nodal interpolant on
+    ``K``: noise gain at most 10 whole cells, and error on the 48-direction
+    ``k h = 1.5`` test family at most 3 times that of exact nodal values. When
+    uncorrected nodal evaluation of a degree ``>= 8`` polynomial fails a test,
+    attempts the regularized ``K``-projected nodal storage correction before
+    advancing to the next candidate window.
+    """
+    if len(piece.points) == 0 or piece.volume <= 0.0:
+        return None
+    w_sqrt = np.sqrt(piece.weights)
+    nd = len(_TEST_DIRECTIONS)
+    k_test = _OVERSAMPLED_TEST_KH / piece.leaf_h
+
+    a_mat = _leaf_interpolation_matrix(piece.leaf_lower, piece.leaf_h, piece.points)
+    leaf_nodes_xyz = piece.leaf_lower[None, :] + piece.leaf_h * _BOX_NODES
+    f1_y, f2_y = _eval_test_family(piece, piece.points, k_test, body_scale)
+    fy_all = np.concatenate([f1_y, f2_y], axis=1)
+    del f1_y, f2_y
+    f1_n, f2_n = _eval_test_family(piece, leaf_nodes_xyz, k_test, body_scale)
+    fn_all = np.concatenate([f1_n, f2_n], axis=1)
+    del f1_n, f2_n
+
+    err_ex = a_mat @ fn_all - fy_all
+    sq_ex = piece.weights @ (err_ex * err_ex)
+    del err_ex, fn_all
+    e1_ex_sq, e2_ex_sq = _family_error_from_sq(sq_ex[: 4 * nd], sq_ex[4 * nd :], nd)
+    exact_err = piece.w_k * np.sqrt(
+        np.maximum(np.concatenate([e1_ex_sq, e2_ex_sq]), 0.0)
+    )
+    err_limit = _OVERSAMPLED_SLACK * exact_err + 1.0e-12
+
+    cho_storage: tuple[np.ndarray, bool] | None = None
+    best_fallback: (
+        tuple[
+            tuple[int, float],
+            int,
+            int,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            float,
+            float,
+            float,
+            float,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+        ]
+        | None
+    ) = None
+    seen_sets: set[tuple[int, int, int, int, int]] = set()
+    noise_denom = _FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h
+
+    def _build_record(
+        *,
+        cand_idx: int,
+        deg: int,
+        bl: np.ndarray,
+        bh: np.ndarray,
+        node_idx: np.ndarray,
+        node_xyz: np.ndarray,
+        q_mat: np.ndarray,
+        r_mat: np.ndarray,
+        s_ratio: float,
+        noise_stored: float,
+        fam_err_max: float,
+        quotient: float,
+        fx_all: np.ndarray,
+        d_fam: np.ndarray,
+        at_piece: np.ndarray,
+        ip_w: np.ndarray,
+        corr_high: np.ndarray | None,
+        leaf_geo: bool,
+    ) -> CutCellFitRecord:
+        # Per-degree stored noise gains S'(n) from ip_w
+        igram = ip_w.T @ ip_w
+        sp_arr = np.full(deg + 1, noise_stored, dtype=np.float64)
+        for d_cut in range(8, deg + 1):
+            nb_d = int(_DEG_NB[d_cut])
+            ev_d = max(
+                float(
+                    sla.eigh(
+                        igram[:nb_d, :nb_d],
+                        eigvals_only=True,
+                        subset_by_index=[nb_d - 1, nb_d - 1],
+                        check_finite=False,
+                    )[0]
+                ),
+                0.0,
+            )
+            sp_arr[d_cut] = piece.w_k * math.sqrt(ev_d) / noise_denom
+
+        # Tail multipliers (g_N, g_{N-1}, g_r) for compute_eta on un-interpolated phi
+        phi_y = sla.solve_triangular(
+            r_mat.T, at_piece.T, lower=True, check_finite=False
+        ).T
+        p_w = phi_y * w_sqrt[:, None]
+        gram = p_w.T @ p_w
+        err_p = phi_y @ d_fam - fy_all
+        sq_p = piece.weights @ (err_p * err_p)
+        e1_p_sq, e2_p_sq = _family_error_from_sq(sq_p[: 4 * nd], sq_p[4 * nd :], nd)
+        e1_p = np.sqrt(np.maximum(e1_p_sq, 0.0))
+        e2_p = np.sqrt(np.maximum(e2_p_sq, 0.0))
+
+        s0_top, s1_top = int(_DEG_OFFS[deg]), int(_DEG_NB[deg])
+        s0_sub, s1_sub = int(_DEG_OFFS[deg - 1]), int(_DEG_NB[deg - 1])
+        dt_top = d_fam[s0_top:s1_top]
+        qt_sq = np.sum(
+            dt_top * (gram[s0_top:s1_top, s0_top:s1_top] @ dt_top), axis=0
+        )
+        q1_top, q2_top = _family_error_from_sq(qt_sq[: 4 * nd], qt_sq[4 * nd :], nd)
+        g_top = max(
+            float(np.max(e1_p / np.sqrt(np.maximum(q1_top, 1.0e-300)))),
+            float(np.max(e2_p / np.sqrt(np.maximum(q2_top, 1.0e-300)))),
+        )
+        dt_sub = d_fam[s0_sub:s1_sub]
+        qs_sq = np.sum(
+            dt_sub * (gram[s0_sub:s1_sub, s0_sub:s1_sub] @ dt_sub), axis=0
+        )
+        q1_sub, q2_sub = _family_error_from_sq(qs_sq[: 4 * nd], qs_sq[4 * nd :], nd)
+        g_sub = max(
+            float(np.max(e1_p / np.sqrt(np.maximum(q1_sub, 1.0e-300)))),
+            float(np.max(e2_p / np.sqrt(np.maximum(q2_sub, 1.0e-300)))),
+        )
+        res_tmp = q_mat @ d_fam - fx_all
+        res_sq = np.mean(res_tmp * res_tmp, axis=0)
+        r1_all, r2_all = _family_error_from_sq(
+            res_sq[: 4 * nd], res_sq[4 * nd :], nd
+        )
+        g_r = max(
+            float(np.max(e1_p / np.sqrt(np.maximum(r1_all, 1.0e-300)))),
+            float(np.max(e2_p / np.sqrt(np.maximum(r2_all, 1.0e-300)))),
+        )
+
+        return _finalize_fit_record(
+            leaf_idx=leaf_idx,
+            deg=deg,
+            cand_idx=cand_idx,
+            bl=bl,
+            bh=bh,
+            node_idx=node_idx,
+            node_xyz=node_xyz,
+            r_mat=r_mat,
+            s_ratio=s_ratio,
+            noise_s=noise_stored,
+            s_prime=sp_arr,
+            fam_err=fam_err_max,
+            leaf_geo=leaf_geo,
+            g_mults=(g_top, g_sub, g_r),
+            piece=piece,
+            ip_w=ip_w,
+            outside_leaf_nodes=outside_leaf_nodes,
+            node_correction_high=corr_high,
+            oversampled_quotient=quotient,
+        )
+
+    for cand_idx, (sides, deg) in enumerate(_OVERSAMPLED_CANDIDATE_SCHEDULE):
+        nb = int(_DEG_NB[deg])
+        box_lo, box_hi = _candidate_box_bounds(piece, sides)
+        node_idx, node_xyz = node_query_fn(box_lo, box_hi)
+        m = len(node_idx)
+        if m < max(_MIN_FIT_NODES, nb + 20):
+            continue
+        sig_key = (
+            deg,
+            m,
+            int(node_idx[0]),
+            int(node_idx[-1]),
+            int(node_idx.sum()),
+        )
+        if sig_key in seen_sets:
+            continue
+        seen_sets.add(sig_key)
+
+        bl = node_xyz.min(axis=0)
+        bh = node_xyz.max(axis=0)
+        if (bh <= bl).any():
+            continue
+
+        v_mat = eval_legendre_product_basis(node_xyz, bl, bh, deg)
+        factored = _qr_factor_design(v_mat)
+        del v_mat
+        if factored is None:
+            continue
+        q_mat, r_mat, s_ratio = factored
+
+        f1_x, f2_x = _eval_test_family(piece, node_xyz, k_test, body_scale)
+        fx_all = np.concatenate([f1_x, f2_x], axis=1)
+        del f1_x, f2_x
+        d_fam = q_mat.T @ fx_all
+
+        at_nodes = eval_legendre_product_basis(leaf_nodes_xyz, bl, bh, deg)
+        at_piece = eval_legendre_product_basis(piece.points, bl, bh, deg)
+        iey_plain = a_mat @ at_nodes
+        ijk, _, _ = _basis_exponents(deg)
+        high_mask = np.asarray((ijk >= 8).any(axis=1), dtype=bool)
+        corr_options = (False, True) if high_mask.any() else (False,)
+
+        for corrected in corr_options:
+            if not corrected:
+                iey_use = iey_plain
+                corr_high: np.ndarray | None = None
+            else:
+                move, cho_storage = _solve_corrected_node_offsets(
+                    a_mat,
+                    piece.weights,
+                    at_nodes[:, high_mask],
+                    at_piece[:, high_mask],
+                    cho_factor_pair=cho_storage,
+                )
+                iey_use = iey_plain.copy()
+                iey_use[:, high_mask] += a_mat @ move
+                corr_high = move
+
+            iphi = sla.solve_triangular(
+                r_mat.T, iey_use.T, lower=True, check_finite=False
+            ).T
+            ip_w = iphi * w_sqrt[:, None]
+            igram = ip_w.T @ ip_w
+            ev_full = max(
+                float(
+                    sla.eigh(
+                        igram,
+                        eigvals_only=True,
+                        subset_by_index=[nb - 1, nb - 1],
+                        check_finite=False,
+                    )[0]
+                ),
+                0.0,
+            )
+            noise_stored = piece.w_k * math.sqrt(ev_full) / noise_denom
+
+            err_mat = iphi @ d_fam - fy_all
+            sq_err = piece.weights @ (err_mat * err_mat)
+            del err_mat
+            e1_sq, e2_sq = _family_error_from_sq(
+                sq_err[: 4 * nd], sq_err[4 * nd :], nd
+            )
+            err_vec = piece.w_k * np.sqrt(
+                np.maximum(np.concatenate([e1_sq, e2_sq]), 0.0)
+            )
+            fam_err_max = float(err_vec.max())
+            quotient = float(np.max(err_vec / err_limit))
+            ok = (noise_stored <= _MAX_NOISE_GAIN) and (quotient <= 1.0)
+            if ok:
+                return _build_record(
+                    cand_idx=cand_idx,
+                    deg=deg,
+                    bl=bl,
+                    bh=bh,
+                    node_idx=node_idx,
+                    node_xyz=node_xyz,
+                    q_mat=q_mat,
+                    r_mat=r_mat,
+                    s_ratio=s_ratio,
+                    noise_stored=noise_stored,
+                    fam_err_max=fam_err_max,
+                    quotient=quotient,
+                    fx_all=fx_all,
+                    d_fam=d_fam,
+                    at_piece=at_piece,
+                    ip_w=ip_w,
+                    corr_high=corr_high,
+                    leaf_geo=False,
+                )
+
+            key = (
+                (1, fam_err_max)
+                if noise_stored <= _MAX_NOISE_GAIN
+                else (2, noise_stored)
+            )
+            if best_fallback is None or key < best_fallback[0]:
+                best_fallback = (
+                    key,
+                    cand_idx,
+                    deg,
+                    bl,
+                    bh,
+                    node_idx,
+                    node_xyz,
+                    q_mat,
+                    r_mat,
+                    s_ratio,
+                    noise_stored,
+                    fam_err_max,
+                    quotient,
+                    fx_all,
+                    d_fam,
+                    at_piece,
+                    ip_w,
+                    corr_high,
+                )
+
+    if best_fallback is None:
+        return None
+    (
+        _,
+        cand_idx,
+        deg,
+        bl,
+        bh,
+        node_idx,
+        node_xyz,
+        q_mat,
+        r_mat,
+        s_ratio,
+        noise_stored,
+        fam_err_max,
+        quotient,
+        fx_all,
+        d_fam,
+        at_piece,
+        ip_w,
+        corr_high,
+    ) = best_fallback
+    return _build_record(
+        cand_idx=cand_idx,
+        deg=deg,
+        bl=bl,
+        bh=bh,
+        node_idx=node_idx,
+        node_xyz=node_xyz,
+        q_mat=q_mat,
+        r_mat=r_mat,
+        s_ratio=s_ratio,
+        noise_stored=noise_stored,
+        fam_err_max=fam_err_max,
+        quotient=quotient,
+        fx_all=fx_all,
+        d_fam=d_fam,
+        at_piece=at_piece,
+        ip_w=ip_w,
+        corr_high=corr_high,
+        leaf_geo=True,
+    )
+
+
 def _fit_single_cut_leaf(
     leaf_idx: int,
     piece: CutPieceGeometry,
@@ -744,8 +1274,17 @@ def _fit_single_cut_leaf(
     body_scale: float,
     *,
     enforce_sprime_on_select: bool = False,
+    oversampled: bool = False,
 ) -> CutCellFitRecord | None:
     """Select and factor the best candidate box for one cut leaf (Section 2)."""
+    if oversampled:
+        return _fit_single_cut_leaf_oversampled(
+            leaf_idx,
+            piece,
+            node_query_fn,
+            outside_leaf_nodes,
+            body_scale,
+        )
     if len(piece.points) == 0 or piece.volume <= 0.0:
         return None
     w_sqrt = np.sqrt(piece.weights)
@@ -1197,6 +1736,8 @@ def _finalize_fit_record(
     piece: CutPieceGeometry,
     ip_w: np.ndarray,
     outside_leaf_nodes: np.ndarray,
+    node_correction_high: np.ndarray | None = None,
+    oversampled_quotient: float | None = None,
 ) -> CutCellFitRecord:
     """Precompute compact per-degree QR factors, noise gains, and exterior growth."""
     # Compact per-degree QR R-factors: ||R_l d_l||_2 == ||ip_w[:, s0:s1] d_l||_2
@@ -1255,6 +1796,8 @@ def _finalize_fit_record(
         phi_interp_degree_r=tuple(deg_r),
         s_n_by_deg=s_n,
         g_n_outside_by_deg=g_n,
+        node_correction_high=node_correction_high,
+        oversampled_quotient=oversampled_quotient,
     )
 
 

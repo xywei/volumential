@@ -31,6 +31,13 @@ _MAX_NOISE_GAIN = 10.0
 _MIN_FIT_NODES = 240
 _MIN_SINGULAR_RATIO = 1.0e-10
 _LENDER_SEARCH_LIMIT = 3.0e-2
+_OVERSAMPLED_M_CALL = 2048
+_OVERSAMPLED_M_STORE = 896
+_OVERSAMPLED_STORAGE_LAM = 1.0e-4
+_OVERSAMPLED_TEST_KH = 1.5
+_OVERSAMPLED_SLACK = 3.0
+_OVERSAMPLED_MIN_PIECE_POINTS = 1024
+_ROBERTS_G3 = 1.2207440846057596
 _DEFAULT_PANEL_KAPPA = 4.8418e-4
 _DEFAULT_PANEL_EPS = 1.0e-10
 _DEFAULT_PANEL_C = 0.03
@@ -174,12 +181,37 @@ def _fibonacci_half_sphere(n_dirs: int = 48) -> np.ndarray:
 _TEST_DIRECTIONS = _fibonacci_half_sphere(48)
 
 
-def candidate_box_schedule() -> tuple[tuple[tuple[float, float, float], int], ...]:
+def roberts_r3_sequence(n_samples: int) -> np.ndarray:
+    """Return *n_samples* Roberts (2018) :math:`R_3` quasi-random points in
+    ``[0, 1)^3``.
+
+    Computes :math:`x_i = \\operatorname{frac}(1/2 + i (1/g, 1/g^2, 1/g^3))`
+    for :math:`i = 1, \\dots, M`, where :math:`g \\approx 1.2207440846057596`
+    is the real root of :math:`g^4 = g + 1`. Used as low-discrepancy interior
+    cut-cell sample points for the oversampled local polynomial source fit
+    following Fryklund and Greengard (2023).
+    """
+    m = int(n_samples)
+    if m <= 0:
+        raise ValueError("n_samples must be positive")
+    alpha = _ROBERTS_G3 ** (-np.arange(1.0, 4.0, dtype=np.float64))
+    idx = np.arange(1, m + 1, dtype=np.float64)[:, None]
+    return np.mod(0.5 + idx * alpha[None, :], 1.0)
+
+
+def candidate_box_schedule(
+    *, oversampled: bool = False
+) -> tuple[tuple[tuple[float, float, float], int], ...]:
     """Return the ordered candidate-box schedule ``((a, b, c), degree)``.
 
-    The first 11 boxes have total degree 9 sorted by volume, followed by 6
-    boxes of degree 11 and 1 box of degree 12 sorted by
-    ``volume * nb(degree)``.
+    When *oversampled* is ``False`` (default), returns the 18-box schedule:
+    11 boxes of total degree 9 sorted by volume, followed by 6 boxes of
+    degree 11 and 1 box of degree 12 sorted by ``volume * nb(degree)``.
+
+    When *oversampled* is ``True``, prepends the 8 compact isotropic cube
+    candidates (starting with side ``1.25 h`` at total degree 11) for the
+    oversampled cut-cell source fit of Fryklund and Greengard (2023) ahead of
+    the 18-box fallback schedule.
     """
     deg9: list[tuple[float, float, float]] = [(1.5, 1.5, 1.5)]
     deg9.extend((s, 1.5, 1.5) for s in (1.625, 1.75, 2.0, 2.5))
@@ -200,10 +232,27 @@ def candidate_box_schedule() -> tuple[tuple[tuple[float, float, float], int], ..
         higher,
         key=lambda item: round(math.prod(item[0]) * math.comb(item[1] + 3, 3), 12),
     )
-    return tuple([(sides, 9) for sides in deg9_sorted] + higher_sorted)
+    base_schedule = tuple([(sides, 9) for sides in deg9_sorted] + higher_sorted)
+    if not oversampled:
+        return base_schedule
+    oversampled_prefix: tuple[tuple[tuple[float, float, float], int], ...] = tuple(
+        ((side, side, side), deg)
+        for side, deg in (
+            (1.25, 11),
+            (1.25, 10),
+            (1.375, 11),
+            (1.5, 11),
+            (1.5, 10),
+            (1.75, 11),
+            (2.0, 11),
+            (1.5, 9),
+        )
+    )
+    return oversampled_prefix + base_schedule
 
 
 _CANDIDATE_SCHEDULE = candidate_box_schedule()
+_OVERSAMPLED_CANDIDATE_SCHEDULE = candidate_box_schedule(oversampled=True)
 
 
 def eval_legendre_product_basis(
@@ -339,6 +388,26 @@ def _rho_bernstein(q: np.ndarray | float) -> np.ndarray:
     """Return Bernstein ellipse parameter :math:`\\rho(q) = q + \\sqrt{1 + q^2}`."""
     q_arr = np.asarray(q, dtype=np.float64)
     return q_arr + np.sqrt(1.0 + q_arr * q_arr)
+
+
+def _leaf_interpolation_matrix(
+    leaf_lower: np.ndarray,
+    leaf_h: float,
+    points: np.ndarray,
+) -> np.ndarray:
+    """Return the ``(m, 512)`` interpolation matrix from a leaf's ``8^3`` Gauss
+    nodes to *points*.
+    """
+    pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
+    if len(pts) == 0:
+        return np.zeros((0, _Q * _Q * _Q), dtype=np.float64)
+    t = 2.0 * (pts - np.asarray(leaf_lower, dtype=np.float64)[None, :]) / float(
+        leaf_h
+    ) - 1.0
+    lx = legvander(t[:, 0], _Q - 1) @ _LEG_VANDER_8_INV
+    ly = legvander(t[:, 1], _Q - 1) @ _LEG_VANDER_8_INV
+    lz = legvander(t[:, 2], _Q - 1) @ _LEG_VANDER_8_INV
+    return np.einsum("qi,qj,qk->qijk", lx, ly, lz).reshape(len(pts), _Q * _Q * _Q)
 
 
 def _interp_leaf_nodes_to_points(

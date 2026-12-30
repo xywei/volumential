@@ -26,7 +26,11 @@ inside :math:`\\Omega`:
    boxes selected by noise amplification :math:`S \\le 10` and a 48-direction
    test-function family error :math:`E_{\\text{fam}} \\le 10^{-8}` (enforcing
    the interpolated noise-gain bound :math:`S'(n) \\le 10` for
-   :math:`n \\ge 8`).
+   :math:`n \\ge 8`). Also supports the oversampled cut-cell source fit
+   following Fryklund and Greengard (2023) using interior Roberts (2018)
+   :math:`R_3` samples (``oversample_cut_cells=True``) in a compact
+   :math:`1.25\\,h` total-degree-11 window with regularized :math:`K`-fitted
+   nodal storage projection.
 3. **Tiny-leaf lender rule with borrowing-cell degree selection**
    (:class:`LenderReachData`, :func:`select_lender_and_degree`):
    for cut leaves with volume fraction :math:`v < L_s = 3 \\times 10^{-2}` (or
@@ -69,6 +73,8 @@ References
 - F. Fryklund and L. Greengard, *An FMM accelerated Poisson solver for
   complicated geometries in the plane using function extension*, SIAM Journal
   on Scientific Computing 45(6), A3001--A3019, 2023.
+- M. Roberts, *The unreasonable effectiveness of quasirandom sequences*,
+  Extreme Learning, 2018.
 - Y. Lipman, D. Cohen-Or, and D. Levin, *Error bounds and optimal neighborhoods
   for MLS approximation*, Eurographics Symposium on Geometry Processing, 2006.
 - Direct trace misfit adaptive surface refinement: arXiv:2002.04143 and
@@ -85,6 +91,7 @@ from volumential.fmm.cutcell_local_fit.adaptive import (
 from volumential.fmm.cutcell_local_fit.basis import (
     candidate_box_schedule,
     eval_legendre_product_basis,
+    roberts_r3_sequence,
 )
 from volumential.fmm.cutcell_local_fit.benchmarks import (
     BenchmarkSource3D,
@@ -116,6 +123,7 @@ from volumential.fmm.cutcell_local_fit.local_fit import (
     CutCellFitRecord,
     CutPieceGeometry,
     compute_cut_piece,
+    filter_connected_samples,
     select_ordinary_leaf_degree,
 )
 from volumential.fmm.cutcell_local_fit.panels import (
@@ -164,9 +172,11 @@ __all__ = [
     "direct_panel_misfit",
     "draw_lens_target_set",
     "eval_legendre_product_basis",
+    "filter_connected_samples",
     "make_benchmark_body",
     "make_benchmark_source",
     "position_rounding_slack",
+    "roberts_r3_sequence",
     "run_fixed_lens_target_draw_suite",
     "select_lender_and_degree",
     "select_ordinary_leaf_degree",
