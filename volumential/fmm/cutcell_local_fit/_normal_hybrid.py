@@ -24,9 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import pathlib
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -662,16 +662,16 @@ def surface_fingerprint(surface: ParametricSurface3D) -> str:
 
 def save_extension_geometry(
     ext: LocalCutCellExtension,
-    path: str | Path,
+    path: str | pathlib.Path,
     *,
     compressed: bool = False,
-) -> Path:
+) -> pathlib.Path:
     """Serialize all geometry-only state of *ext* to a ``.npz`` file.
 
     Stores no source-dependent arrays and uses ``allow_pickle=False``-safe
     numeric arrays guarded by ``surface_fingerprint``.
     """
-    dst = Path(path)
+    dst = pathlib.Path(path)
     if dst.suffix != ".npz":
         dst = dst.with_suffix(".npz")
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -887,7 +887,7 @@ def save_extension_geometry(
 
 
 def load_extension_geometry(
-    path: str | Path,
+    path: str | pathlib.Path,
     surface: ParametricSurface3D,
     *,
     workers: int = 1,
@@ -900,7 +900,7 @@ def load_extension_geometry(
         LocalCutCellExtension,
     )
 
-    src = Path(path)
+    src = pathlib.Path(path)
     if not src.exists() and src.suffix != ".npz":
         src = src.with_suffix(".npz")
     with np.load(str(src), allow_pickle=False) as data:
