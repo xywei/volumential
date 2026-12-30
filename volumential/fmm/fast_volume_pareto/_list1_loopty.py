@@ -132,9 +132,8 @@ def _apply_laplacian_loopty_impl(self: Any, f_boxes: np.ndarray) -> np.ndarray:
     q = self.quad_order
     q2 = q * q
     n0 = int(f_boxes.shape[0])
-    suf = "odd" if (q & 1) else "even"
     k_rot = native_c_pareto_kernel(
-        f"sog_parity_rot_{suf}", "<f8", accumulate=False, parallel=(n0 >= 4)
+        "sog_parity_rot", "<f8", accumulate=False, parallel=(n0 >= 4)
     )
     f4 = f_boxes.reshape(n0, q, q, q)
     tmp = np.empty((n0, q2, q), dtype=np.float64)
@@ -171,7 +170,6 @@ def _apply_sparse_loopty_impl(
     q2 = q * q
     q3 = self.n_q
     n0, n1, n2 = topology.n_s0, topology.n_s1, topology.n_s2
-    suf = "odd" if (q & 1) else "even"
     f_flat = f_s0.reshape(n0, q, q2)
 
     # 1. Exact asymptotic tail moments (c0 * I + c1 * Lap + c2 * Lap^2)
@@ -223,10 +221,10 @@ def _apply_sparse_loopty_impl(
         n_ms = int(w_s.size)
         if use_mode_par and n_ms >= 2:
             k_sx = native_c_pareto_kernel(
-                f"sog_self_batch_x_{suf}", "<f8", parallel=True
+                "sog_self_batch_x", "<f8", parallel=True
             )
             k_syz = native_c_pareto_kernel(
-                f"sog_self_batch_yz_{suf}", "<f8", parallel=True
+                "sog_self_batch_yz", "<f8", parallel=True
             )
             bytes_per_ms = 2 * n0 * q3 * 8
             ms_blk = max(1, min(n_ms, 4_000_000 // max(bytes_per_ms, 1)))
@@ -245,27 +243,27 @@ def _apply_sparse_loopty_impl(
                     b1.reshape(nm, n0, q, q2),
                     es_c,
                     os_c,
-                    ones_s[:nm],
                     b2,
+                    ones_s[:nm],
                 )
                 k_syz(
                     b2.reshape(nm, n0, q, q2),
                     es_c,
                     os_c,
-                    w_s[m0:m1],
                     b1,
+                    w_s[m0:m1],
                 )
                 k_accum(b1.reshape(nm, n0, q3), float(out_scale), out_s0)
             del b1, b2, b1_flat, b2_flat
         else:
             k_rot_w = native_c_pareto_kernel(
-                f"sog_parity_rot_{suf}",
+                "sog_parity_rot",
                 "<f8",
                 accumulate=False,
                 parallel=(n0 >= 4),
             )
             k_rot_a = native_c_pareto_kernel(
-                f"sog_parity_rot_{suf}",
+                "sog_parity_rot",
                 "<f8",
                 accumulate=True,
                 parallel=(n0 >= 4),
@@ -295,10 +293,10 @@ def _apply_sparse_loopty_impl(
         n_md = int(w_d.size)
         if use_mode_par and n_md >= 2:
             k_dx = native_c_pareto_kernel(
-                f"sog_batch_dense_x_{suf}", "<f8", parallel=True
+                "sog_batch_dense_x", "<f8", parallel=True
             )
             k_dyz = native_c_pareto_kernel(
-                f"sog_batch_dense_yz_{suf}", "<f8", parallel=True
+                "sog_batch_dense_yz", "<f8", parallel=True
             )
             n_s12 = max(n0, n1)
             bytes_per_m = (n_s12 + n2) * q3 * 8
@@ -354,8 +352,8 @@ def _apply_sparse_loopty_impl(
                     o_s_c,
                     gp_c,
                     gm_c,
-                    ones_blk[:nm],
                     t2,
+                    ones_blk[:nm],
                 )
                 k_dyz(
                     t2.reshape(nm, n2, q, q2),
@@ -369,19 +367,19 @@ def _apply_sparse_loopty_impl(
                     o_s_c,
                     gp_c,
                     gm_c,
-                    w_c,
                     t3,
+                    w_c,
                 )
                 k_accum(t3.reshape(nm, n0, q3), float(out_scale), out_s0)
         else:
             k_dw = native_c_pareto_kernel(
-                f"sog_stage_dense_{suf}",
+                "sog_stage_dense",
                 "<f8",
                 accumulate=False,
                 parallel=(n0 >= 4),
             )
             k_da = native_c_pareto_kernel(
-                f"sog_stage_dense_{suf}",
+                "sog_stage_dense",
                 "<f8",
                 accumulate=True,
                 parallel=(n0 >= 4),
@@ -405,8 +403,8 @@ def _apply_sparse_loopty_impl(
                     o_d[ii],
                     gp_d[ii],
                     gm_d[ii],
-                    1.0,
                     t1,
+                    1.0,
                 )
                 k_dw(
                     t1.reshape(n1, q, q2),
@@ -420,8 +418,8 @@ def _apply_sparse_loopty_impl(
                     o_d[ii],
                     gp_d[ii],
                     gm_d[ii],
-                    1.0,
                     t2,
+                    1.0,
                 )
                 k_da(
                     t2.reshape(n2, q, q2),
@@ -435,8 +433,8 @@ def _apply_sparse_loopty_impl(
                     o_d[ii],
                     gp_d[ii],
                     gm_d[ii],
-                    sc,
                     out_view,
+                    sc,
                 )
 
     # 4. Coupled low-rank modes (single padded batch when mode-parallel!)
@@ -445,10 +443,10 @@ def _apply_sparse_loopty_impl(
         _mr, e_l, o_l, up_l, vp_l, un_l, vn_l, w_l = lr_all
         n_ml = int(w_l.size)
         k_lx = native_c_pareto_kernel(
-            f"sog_batch_lowrank_x_{suf}", "<f8", parallel=True
+            "sog_batch_lowrank_x", "<f8", parallel=True
         )
         k_lyz = native_c_pareto_kernel(
-            f"sog_batch_lowrank_yz_{suf}", "<f8", parallel=True
+            "sog_batch_lowrank_yz", "<f8", parallel=True
         )
         n_s12 = max(n0, n1)
         bytes_per_m = (n_s12 + n2) * q3 * 8
@@ -503,8 +501,8 @@ def _apply_sparse_loopty_impl(
                 vp_l[m0:m1],
                 un_l[m0:m1],
                 vn_l[m0:m1],
-                ones_l[:nm],
                 t2,
+                ones_l[:nm],
             )
             k_lyz(
                 t2.reshape(nm, n2, q, q2),
@@ -520,8 +518,8 @@ def _apply_sparse_loopty_impl(
                 vp_l[m0:m1],
                 un_l[m0:m1],
                 vn_l[m0:m1],
-                w_l[m0:m1],
                 t3,
+                w_l[m0:m1],
             )
             k_accum(t3.reshape(nm, n0, q3), float(out_scale), out_s0)
     else:
@@ -536,13 +534,13 @@ def _apply_sparse_loopty_impl(
         for _rank, e_l, o_l, up_l, vp_l, un_l, vn_l, w_l in groups["lowrank"]:
             n_ml = int(w_l.size)
             k_lw = native_c_pareto_kernel(
-                f"sog_stage_lowrank_{suf}",
+                "sog_stage_lowrank",
                 "<f8",
                 accumulate=False,
                 parallel=(n0 >= 4),
             )
             k_la = native_c_pareto_kernel(
-                f"sog_stage_lowrank_{suf}",
+                "sog_stage_lowrank",
                 "<f8",
                 accumulate=True,
                 parallel=(n0 >= 4),
@@ -563,8 +561,8 @@ def _apply_sparse_loopty_impl(
                     vp_l[ii],
                     un_l[ii],
                     vn_l[ii],
-                    1.0,
                     t1,
+                    1.0,
                 )
                 k_lw(
                     t1.reshape(n1, q, q2),
@@ -580,8 +578,8 @@ def _apply_sparse_loopty_impl(
                     vp_l[ii],
                     un_l[ii],
                     vn_l[ii],
-                    1.0,
                     t2,
+                    1.0,
                 )
                 k_la(
                     t2.reshape(n2, q, q2),
@@ -597,6 +595,6 @@ def _apply_sparse_loopty_impl(
                     vp_l[ii],
                     un_l[ii],
                     vn_l[ii],
-                    sc,
                     out_view,
+                    sc,
                 )
