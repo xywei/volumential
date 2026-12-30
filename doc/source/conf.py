@@ -11,9 +11,12 @@ described in ``DEVELOPMENT.md``.
 import html
 import json
 import posixpath
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+
+from sphinx.ext import intersphinx
 
 
 # Make an uninstalled source checkout importable, so that the build works from
@@ -94,6 +97,17 @@ nitpick_ignore = [
     ("py:mod", "loopty"),
     ("py:mod", "mpmath"),
     ("py:mod", "pyfmmlib"),
+    # Bare names from ``volumential._runtime.*`` and ``Literal`` type aliases
+    # emitted when ``from __future__ import annotations`` keeps annotations
+    # stringified on functions whose ``TYPE_CHECKING``-only GPU/BIE imports
+    # (such as ``cl`` or ``pyopencl``) are absent at runtime.
+    ("py:class", "PrecisionPolicy"),
+    ("py:class", "SubtreeStreamConfig"),
+    ("py:class", "TraversalPlan"),
+    ("py:class", "NativeTraversalMode"),
+    ("py:class", "LayerKernelKind"),
+    ("py:class", "WindowKind"),
+    ("py:class", "List1Mode"),
 ]
 
 nitpick_ignore_regex = [
@@ -104,10 +118,15 @@ nitpick_ignore_regex = [
     ("py:class", r"([\w.]+\.)?ArrayLike"),
     # loopty publishes no Sphinx inventory; ignore its annotation types.
     ("py:class", r"loopty(\.[\w.]+)?"),
-    ("py:class", r"(Schedule|Kernel|Program|Compiled|LaunchPlan|PolymorphicCompiled)"),
-    # Private modules and underscore-prefixed helper classes are excluded from autosummary.
+    (
+        "py:class",
+        r"(Schedule|Kernel|Program|Compiled|LaunchPlan|PolymorphicCompiled|Rows)",
+    ),
+    # Private modules and underscore-prefixed helper classes are excluded from
+    # autosummary (both fully qualified and bare stringified PEP-563 forms).
     ("py:class", r"volumential\._runtime\.[\w.]+"),
     ("py:class", r"volumential\.[\w.]*\._[\w.]+"),
+    ("py:class", r"_[A-Za-z][\w]*"),
 ]
 
 
@@ -152,6 +171,11 @@ autodoc_default_options = {
     "exclude-members": "logger",
 }
 autodoc_member_order = "bysource"
+# Preserve source-written default values (such as ``dtype=np.float64``) instead
+# of formatting them via ``repr()`` into invalid Python syntax like
+# ``<class 'numpy.float64'>``, which forces Sphinx's Python signature parser
+# onto its naive comma-splitting fallback and breaks ``Callable[..., Any]``.
+autodoc_preserve_defaults = True
 
 # Optional backends are not installed in every doc environment; autodoc must
 # not fail on them.
@@ -491,8 +515,61 @@ def _write_legacy_redirects(app, exception):
         )
 
 
+_UNIFIED_BOXCODE_KERNEL_KIND_RE = re.compile(r"\bKernelKind\b")
+_NUMPY_SCALAR_CLASS_RE = re.compile(
+    r"^numpy\.(?:u?int|float|complex)(?:8|16|32|64|128)$"
+)
+
+
+def _disambiguate_unified_boxcode_signature(
+    app, what, name, obj, options, signature, return_annotation
+):
+    """Expand stringified ``KernelKind`` aliases inside ``unified_boxcode``.
+
+    ``list1_factored_table`` and ``list1_sog_table`` each document a module-level
+    ``KernelKind`` data alias, so a bare stringified ``KernelKind`` in
+    ``volumential.fmm.unified_boxcode`` triggers an ambiguous-reference warning
+    when ``TYPE_CHECKING``-only ``cl`` annotations prevent ``get_type_hints()``
+    from expanding the ``Literal`` alias automatically.
+    """
+    if (
+        signature
+        and name.startswith("volumential.fmm.unified_boxcode.")
+        and "KernelKind" in signature
+    ):
+        signature = _UNIFIED_BOXCODE_KERNEL_KIND_RE.sub(
+            "Literal['laplace', 'yukawa', 'helmholtz']",
+            signature,
+        )
+    return signature, return_annotation
+
+
+def _resolve_numpy_alias_reference(app, env, node, contnode):
+    """Resolve aliased NumPy type references against the NumPy inventory.
+
+    Stringified PEP-563 annotations leave ``np.dtype`` unexpanded when a
+    signature also mentions a ``TYPE_CHECKING``-only import, and NumPy publishes
+    scalar types (such as ``numpy.uint8``) as ``py:attribute`` rather than
+    ``py:class``.
+    """
+    if node.get("refdomain") != "py" or node.get("reftype") != "class":
+        return None
+    target = node.get("reftarget", "")
+    if target == "np.dtype":
+        alias_node = node.copy()
+        alias_node["reftarget"] = "numpy.dtype"
+        return intersphinx.missing_reference(app, env, alias_node, contnode)
+    if _NUMPY_SCALAR_CLASS_RE.match(target):
+        alias_node = node.copy()
+        alias_node["reftype"] = "attr"
+        return intersphinx.missing_reference(app, env, alias_node, contnode)
+    return None
+
+
 def setup(app):
     app.connect("builder-inited", _stage_example_notebooks)
+    app.connect("autodoc-process-signature", _disambiguate_unified_boxcode_signature)
+    app.connect("missing-reference", _resolve_numpy_alias_reference)
     app.connect("html-page-context", _disable_edit_button_on_generated_pages)
     app.connect("build-finished", _write_legacy_redirects)
 
