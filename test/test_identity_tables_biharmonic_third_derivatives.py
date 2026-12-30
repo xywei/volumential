@@ -634,7 +634,7 @@ def test_the_names_are_internal(tmp_path):
     with _manager(tmp_path / "nft.sqlite") as mgr:
         for dim, name in names:
             assert name not in mgr.supported_kernels
-            assert max_identity_order(dim, name) == 16
+            assert max_identity_order(dim, name) == 24
             axes = tuple("xyz".index(a) for a in name[-3:])
             assert mgr.get_sumpy_kernel(dim, name) == _kernel(dim, axes)
             assert mgr.get_kernel_function_type(dim, name) is None
@@ -650,7 +650,7 @@ def test_the_names_are_internal(tmp_path):
         with pytest.raises(ValueError, match="dimension"):
             mgr.get_table(2, "Biharmonic-Dxxz", 2)
         with pytest.raises(ValueError, match="max_q_order"):
-            build_identity_table(3, "Biharmonic-Dxxx", 17)
+            build_identity_table(3, "Biharmonic-Dxxx", 25)
 
 
 @pytest.mark.parametrize("dim", [3, 2])

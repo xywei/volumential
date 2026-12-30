@@ -21,6 +21,7 @@ from volumential._runtime.precision import (
     PrecisionPolicy,
     PrecisionReport,
     PrecisionTrace,
+    device_has_native_fp16,
     device_supports_fp16,
     resolve_precision,
 )
@@ -168,10 +169,16 @@ class _DMKSolverSetupBase:
             if legacy_dt not in (np.dtype(np.float32), np.dtype(np.float64)):
                 raise ValueError(f"dtype must be float32 or float64, got {dtype!r}")
 
+        cl_dev = getattr(queue, "device", None)
+        has_fp16 = (
+            device_has_native_fp16(cl_dev, backend=self.backend)
+            if precision == "auto"
+            else device_supports_fp16(cl_dev)
+        )
         self.precision_report: PrecisionReport = resolve_precision(
             precision,
             eps=float(getattr(plan, "eps", 1e-7)),
-            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+            has_fp16=has_fp16,
             dtype=legacy_dt,
             is_complex=self.is_complex,
             policy=self.precision_policy,

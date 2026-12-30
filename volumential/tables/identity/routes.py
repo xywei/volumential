@@ -175,8 +175,8 @@ class IdentityBuildConfig:
         faces of a row exceed only if the row has no admissible route within
         it, up to *node_ceiling*.
     :attr max_q_order: highest order accepted, a positive integer.  The
-        default 16 is the tested range; a higher value is accepted, and rows
-        without an admissible route are still refused.
+        default 24 covers tested orders up to 24; a higher value is accepted,
+        and rows without an admissible route are still refused.
     :attr node_ceiling: most Gauss nodes per row axis or semi-analytic face
         that a row beyond the budget may use, a positive integer; a row that
         needs more is refused, naming the counts it needs.  It also bounds
@@ -191,7 +191,7 @@ class IdentityBuildConfig:
     quadrature_tolerance: float = 1e-17
     row_node_cap: int | None = None
     face_node_cap: int | None = None
-    max_q_order: int = 16
+    max_q_order: int = 24
     node_ceiling: int = 2048
 
     def __post_init__(self) -> None:

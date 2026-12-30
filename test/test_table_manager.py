@@ -601,7 +601,7 @@ def _same(dim, kernel_type):
             # one disqualifier each
             ("other-pair", False, 2, "Constant", 3, {}, {}),
             ("above-gradient-limit", False, 3, "Laplace-Dx", 15, {}, {}),
-            ("above-biharmonic-limit", False, 3, "Biharmonic-Dx", 17, {}, {}),
+            ("above-biharmonic-limit", False, 3, "Biharmonic-Dx", 25, {}, {}),
             ("biharmonic-no-such-axis", False, 2, "Biharmonic-Dz", 3, {}, {}),
             ("biharmonic-build-config", False, 3, "Biharmonic-Dx", 3, {"build_config": _fast_cfg()}, {}),
             (
@@ -612,7 +612,7 @@ def _same(dim, kernel_type):
                 "biharmonic-other-family", False, 3, "Biharmonic-Dx", 3,
                 {"sumpy_knl": _same(3, "Laplace-Dx")}, {},
             ),
-            ("above-max-q-order", False, 3, "Laplace", 17, {}, {}),
+            ("above-max-q-order", False, 3, "Laplace", 25, {}, {}),
             ("build-config", False, 3, "Laplace-Dx", 3, {"build_config": _fast_cfg()}, {}),
             ("other-axis", False, 3, "Laplace-Dx", 3, {"sumpy_knl": _same(3, "Laplace-Dz")}, {}),
             ("other-dimension", False, 3, "Laplace", 3, {"sumpy_knl": _same(2, "Laplace")}, {}),

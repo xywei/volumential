@@ -149,7 +149,28 @@ def test_auto_precision_tol_for_quad_order_conditioning() -> None:
     # Orders < 14, 2D, and plain tables (pde_conforming=False) are untouched
     for q in (4, 6, 8, 10, 12):
         assert auto_precision_tol_for_quad_order(1e-6, quad_order=q, dim=3) == 1e-6
+    # 2D high-order (q >= 17) guards against compressed-table fp16 conditioning
+    # (||V_H||_{2->inf} ~ 0.28 * q^2) while leaving fp32 tolerances untouched
     assert auto_precision_tol_for_quad_order(1e-6, quad_order=16, dim=2) == 1e-6
+    assert auto_precision_tol_for_quad_order(1e-6, quad_order=22, dim=2) == 1e-6
+    for q in (8, 12, 16):
+        assert fp16_compressed_table_safe(1e-3, quad_order=q, dim=2)
+        assert auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=2) == 1e-3
+    for q in (17, 18, 19, 20, 22, 24):
+        assert not fp16_compressed_table_safe(1e-3, quad_order=q, dim=2)
+        eff_2d = auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=2)
+        assert AUTO_FP64_MAX_EPS <= eff_2d < AUTO_FP32_MAX_EPS
+        assert fp16_compressed_table_safe(
+            1e-3, quad_order=q, dim=2, pde_conforming=False
+        )
+    # Exact vh_2_to_inf norm triggers promotion even at lower q if basis grows
+    assert fp16_compressed_table_safe(
+        1e-3, quad_order=12, dim=2, vh_2_to_inf=42.0
+    )
+    assert not fp16_compressed_table_safe(
+        1e-3, quad_order=12, dim=2, vh_2_to_inf=95.0
+    )
+    assert not fp16_compressed_table_safe(1e-3, quad_order=12, dim=4)
     assert (
         auto_precision_tol_for_quad_order(
             1e-6, quad_order=16, dim=3, pde_conforming=False
@@ -715,3 +736,190 @@ def test_small_gemm_fast_path_parity() -> None:
         buf = a_sq.copy()
         assert loopty_matmul(buf, b_sq, out=buf) is buf
         assert np.allclose(buf, ref_sq, rtol=rtol, atol=rtol)
+
+
+def test_2d_high_order_fp16_mixed_and_identity_table_q24(
+    fp64_queue, tmp_path
+) -> None:
+    """2D q=18..22 use identity tables (<=1e-12) and keep fp16_mixed < 1e-3."""
+    import warnings
+
+    from scipy.special import exp1
+
+    from volumential.mesh.meshgen import MeshGen2D
+    from volumential.tables.cache import NearFieldInteractionTableManager
+    from volumential.tables.identity import IdentityBuildConfig, max_identity_order
+
+    assert IdentityBuildConfig().max_q_order == 24
+    assert max_identity_order(2, "Laplace") == 24
+
+    ctx = fp64_queue.context
+    alpha, center = 160.0, np.array([0.02, -0.03])
+    db_path = str(tmp_path / "nft_2d_q24.sqlite")
+
+    with NearFieldInteractionTableManager(
+        db_path, root_extent=1.0, queue=fp64_queue, progress_bar=False
+    ) as tm:
+        # Verify UserWarning is emitted when q > max_q_order falls back to Duffy
+        with warnings.catch_warnings(record=True) as wrec:
+            warnings.simplefilter("always")
+            tm.get_table(
+                2,
+                "Laplace",
+                3,
+                queue=fp64_queue,
+                identity_config=IdentityBuildConfig(max_q_order=2),
+            )
+        duffy_warns = [
+            wm
+            for wm in wrec
+            if issubclass(wm.category, UserWarning)
+            and "Duffy" in str(wm.message)
+            and "max_q_order" in str(wm.message)
+        ]
+        assert duffy_warns, f"Expected UserWarning on Duffy fallback, got {wrec}"
+
+        for q in (18, 19, 20, 22):
+            mesh = MeshGen2D(q, 4, a=-0.5, b=0.5, queue=fp64_queue)
+            q_pts, q_w, _tree, trav = build_geometry_info(
+                ctx, fp64_queue, 2, q, mesh, a=-0.5, b=0.5
+            )
+            pts = np.stack([q_pts[d].get(fp64_queue) for d in range(2)], axis=1)
+            w_h = q_w.get(fp64_queue)
+            r2 = np.sum((pts - center) ** 2, axis=1)
+            f_h = np.exp(-alpha * r2)
+            u_ex = -(np.log(r2) + exp1(alpha * r2)) / (4.0 * alpha)
+            u_max = float(np.max(np.abs(u_ex)))
+
+            # Default builder="auto" must use exact identity builder up to q=24
+            tab, _ = tm.get_table(2, "Laplace", q, queue=fp64_queue)
+
+            # High-accuracy fp64 solve must reach ~1e-13 (not 2e-7 Duffy floor)
+            s64 = make_taylor_m2l_solver(
+                fp64_queue,
+                trav,
+                quad_order=q,
+                near_field_table=tab,
+                tol=1e-11,
+                kernel=sk.LaplaceKernel(2),
+                backend="loopty-c",
+            )
+            assert s64.precision_report.resolved == "fp64"
+            u64 = s64.solve(f_h * w_h, f_h)
+            if hasattr(u64, "get"):
+                u64 = u64.get(fp64_queue)
+            err64 = float(np.max(np.abs(np.asarray(u64) - u_ex))) / u_max
+            assert err64 < 1e-11, f"2D q={q} fp64 err={err64:.3e}"
+            del s64
+
+            # Explicit fp16_mixed must keep compressed modal tables in fp32
+            # so pointwise error stays well below tol=1e-3
+            s16 = make_taylor_m2l_solver(
+                fp64_queue,
+                trav,
+                quad_order=q,
+                near_field_table=tab,
+                tol=1e-3,
+                kernel=sk.LaplaceKernel(2),
+                precision="fp16_mixed",
+                backend="loopty-c",
+            )
+            assert s16.precision_report.resolved == "fp16"
+            u16 = s16.solve(f_h * w_h, f_h)
+            if hasattr(u16, "get"):
+                u16 = u16.get(fp64_queue)
+            eng = s16._pde_conforming_engine
+            assert eng is not None
+            assert eng._use_fp16_table_storage is False
+            assert (
+                eng.precision_report.fallback_reason
+                == "high_order_fp16_table_promoted_fp32"
+            )
+            err16 = float(np.max(np.abs(np.asarray(u16) - u_ex))) / u_max
+            assert err16 < 1e-3, f"2D q={q} fp16_mixed err={err16:.3e}"
+            del s16
+            gc.collect()
+
+
+def test_uniform_wrangler_and_dmk_cpu_auto_fp16_guard(
+    fp64_queue, shared_table_cache
+) -> None:
+    """Uniform FMM, volume wrangler, and Box-DMK never auto-pick fp16 on CPU."""
+    from volumential.dmk import LaplaceDMKKernel, make_box_dmk_solver
+    from volumential.fmm.driver import make_volume_fmm_wrangler
+    from volumential.fmm.fast_native_fmm import FastNativeVolumeFMM
+    from volumential.mesh.meshgen import MeshGen2D
+
+    # 1. Uniform solver (always CPU loopty-c)
+    ufmm_auto = FastNativeVolumeFMM(
+        level=2, quad_order=4, kernel="laplace", tol=1e-3, precision="auto"
+    )
+    assert ufmm_auto._hierarchy is not None
+    assert ufmm_auto._hierarchy.precision_report.resolved == "fp32"
+    assert ufmm_auto._hierarchy.use_fp16_e2e is False
+
+    ufmm_exp = FastNativeVolumeFMM(
+        level=2, quad_order=4, kernel="laplace", tol=1e-3, precision="fp16_mixed"
+    )
+    assert ufmm_exp._hierarchy is not None
+    assert ufmm_exp._hierarchy.precision_report.resolved == "fp16"
+    assert ufmm_exp._hierarchy.use_fp16_e2e is True
+
+    # 2. Volume FMM wrangler and Box-DMK on CPU OpenCL
+    is_cpu_cl = device_is_cpu(fp64_queue.device, backend="opencl")
+    expected_auto = "fp32" if is_cpu_cl else "fp16"
+    ctx = fp64_queue.context
+    q = 6
+    mesh = MeshGen2D(q, 2, a=-0.5, b=0.5, queue=fp64_queue)
+    _q_pts, _q_w, tree, trav = build_geometry_info(
+        ctx, fp64_queue, 2, q, mesh, a=-0.5, b=0.5
+    )
+    tbl = shared_table_cache(2, "Laplace", q, queue=fp64_queue, builder="identity")
+
+    for tol in (1e-1, 1e-2, 1e-3):
+        w_auto = make_volume_fmm_wrangler(
+            fp64_queue,
+            trav,
+            sk.LaplaceKernel(2),
+            tbl,
+            quad_order=q,
+            precision="auto",
+            precision_tol=tol,
+        )
+        assert w_auto.precision_report is not None
+        assert w_auto.precision_report.resolved == expected_auto
+
+        dmk_auto = make_box_dmk_solver(
+            fp64_queue,
+            tree,
+            LaplaceDMKKernel(2),
+            trav=trav,
+            eps=tol,
+            q_order=q,
+            precision="auto",
+        )
+        assert dmk_auto.precision_report.resolved == expected_auto
+
+    # Explicit fp16_mixed remains available on CPU
+    w_exp = make_volume_fmm_wrangler(
+        fp64_queue,
+        trav,
+        sk.LaplaceKernel(2),
+        tbl,
+        quad_order=q,
+        precision="fp16_mixed",
+        precision_tol=1e-2,
+    )
+    assert w_exp.precision_report is not None
+    assert w_exp.precision_report.resolved == "fp16"
+
+    dmk_exp = make_box_dmk_solver(
+        fp64_queue,
+        tree,
+        LaplaceDMKKernel(2),
+        trav=trav,
+        eps=1e-2,
+        q_order=q,
+        precision="fp16_mixed",
+    )
+    assert dmk_exp.precision_report.resolved == "fp16"

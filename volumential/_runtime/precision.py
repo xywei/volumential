@@ -1186,24 +1186,61 @@ def fp16_compressed_table_safe(
     quad_order: int | None,
     dim: int = 3,
     pde_conforming: bool = True,
+    vh_2_to_inf: float | None = None,
 ) -> bool:
-    """Return ``True`` when 3D compressed-table FP16 modal rounding meets *tol*.
+    """Return ``True`` when compressed-table FP16 modal rounding meets *tol*.
 
-    In 3D PDE-conforming solvers, storing modal table factors in IEEE-754
-    binary16 introduces modal roundoff :math:`u_{16} = 2^{-11}` that is
-    amplified on nodal reconstruction by the harmonic target basis norm
-    :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3`.  For ``q >= 11``,
-    this nodal amplification can exceed coarse tolerances such as ``1e-3``,
-    so compressed modal tables must remain in ``float32`` (or ``fp64``) when
-    ``tol <= 2 * 0.15 * q^3 * u_16``.
+    In PDE-conforming solvers (2D, 3D, and higher dimensions), storing modal
+    table factors in IEEE-754 binary16 introduces modal roundoff
+    :math:`u_{16} = 2^{-11}` that is amplified on nodal reconstruction by the
+    harmonic target basis norm :math:`\\|V_H\\|_{2\\to\\infty}`:
+
+    - In 2D, :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.28\\,q^2` (growing from
+      ~83 at ``q = 17`` to ~155 at ``q = 24``), causing compressed-table FP16
+      pointwise errors to diverge past coarse tolerances such as ``1e-3`` for
+      ``q >= 17``.
+    - In 3D, :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3` (growing from
+      ~200 at ``q = 11``), threatening coarse tolerances for ``q >= 11``.
+    - In higher dimensions ``d > 3``, the conservative estimate
+      :math:`0.15\\,q^d` applies for ``q >= 11``.
+
+    When *vh_2_to_inf* (the exact measured :math:`\\|V_H\\|_{2\\to\\infty}` norm
+    of the constructed target basis) is provided, it is combined with the
+    order-based criterion so custom higher-degree harmonic bases are guarded as
+    well.  Compressed modal tables must remain in ``float32`` (or ``fp64``)
+    whenever ``tol <= 2 * amp * u_16``.
     """
-    if not pde_conforming or quad_order is None or int(dim) != 3:
+    if not pde_conforming:
         return True
-    q_i = int(quad_order)
-    if q_i < 11:
+    d = int(dim)
+    if d < 2:
         return True
+    if d == 2:
+        q_min = 17
+        amp_onset = 80.0
+    else:
+        q_min = 11
+        amp_onset = 190.0
+
     u_fp16 = 0.5 * float(np.finfo(np.float16).eps)
-    fp16_nodal_floor = 0.15 * float(q_i**3) * u_fp16
+    vh_norm = None if vh_2_to_inf is None else float(vh_2_to_inf)
+
+    if quad_order is None:
+        if vh_norm is None or vh_norm < amp_onset:
+            return True
+        return float(tol) > 2.0 * vh_norm * u_fp16
+
+    q_i = int(quad_order)
+    amp_est = (
+        0.28 * float(q_i**2) if d == 2 else 0.15 * float(q_i**d)
+    )
+    if q_i < q_min:
+        if vh_norm is None or vh_norm < amp_onset:
+            return True
+        eff_amp = vh_norm
+    else:
+        eff_amp = amp_est if vh_norm is None else max(amp_est, vh_norm)
+    fp16_nodal_floor = eff_amp * u_fp16
     return float(tol) > 2.0 * fp16_nodal_floor
 
 
@@ -1216,37 +1253,39 @@ def auto_precision_tol_for_quad_order(
     fp64_max_tol: float = AUTO_FP64_MAX_EPS,
     fp32_max_tol: float = AUTO_FP32_MAX_EPS,
 ) -> float:
-    """Tighten auto-precision *tol* when high-order 3D basis conditioning
-    prevents narrow precision (``fp32`` or ``fp16_mixed``) from meeting *tol*.
+    """Tighten auto-precision *tol* when high-order basis conditioning prevents
+    narrow precision (``fp32`` or ``fp16_mixed``) from meeting *tol*.
 
-    In 3D PDE-conforming solvers, the :math:`L^2(w)`-orthonormal harmonic
-    target basis :math:`V_H` has degree :math:`3q - 5` and nodal amplification
-    :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3`:
+    In PDE-conforming solvers, the :math:`L^2(w)`-orthonormal harmonic target
+    basis :math:`V_H` amplifies modal rounding errors on nodal reconstruction
+    by :math:`\\|V_H\\|_{2\\to\\infty}` (:math:`\\approx 0.28\\,q^2` in 2D and
+    :math:`\\approx 0.15\\,q^3` in 3D):
 
-    - For ``quad_order >= 14``, ``float32`` unit roundoff
-      (:math:`u_{32} = 2^{-24}`) is amplified to :math:`\\sim 2.5\\times 10^{-5}`
-      at ``q = 14`` and :math:`\\sim 3.8\\times 10^{-5}` at ``q = 16``.  When
-      *tol* lies within a ``2x`` safety margin of that floor, returns a
-      tolerance below *fp64_max_tol* so ``precision="auto"`` promotes to
-      ``fp64``.
-    - For ``quad_order >= 11``, ``float16`` unit roundoff
-      (:math:`u_{16} = 2^{-11}`) on compressed modal factors is similarly
-      amplified past coarse tolerances such as ``1e-3``.  When
-      ``tol >= fp32_max_tol`` and :func:`fp16_compressed_table_safe` is
+    - In 3D (and ``dim >= 3``) for ``quad_order >= 14``, ``float32`` unit
+      roundoff (:math:`u_{32} = 2^{-24}`) is amplified to
+      :math:`\\sim 2.5\\times 10^{-5}` at ``q = 14`` and
+      :math:`\\sim 3.8\\times 10^{-5}` at ``q = 16``.  When *tol* lies within a
+      ``2x`` safety margin of that floor, returns a tolerance below
+      *fp64_max_tol* so ``precision="auto"`` promotes to ``fp64``.
+    - For ``quad_order >= 17`` in 2D and ``quad_order >= 11`` in 3D+,
+      ``float16`` unit roundoff (:math:`u_{16} = 2^{-11}`) on compressed modal
+      factors is similarly amplified past coarse tolerances such as ``1e-3``.
+      When ``tol >= fp32_max_tol`` and :func:`fp16_compressed_table_safe` is
       ``False``, returns a tolerance strictly below *fp32_max_tol* so
       ``precision="auto"`` promotes to ``fp32`` on all devices (including GPUs).
     """
     tol_f = float(tol)
-    if not pde_conforming or quad_order is None or int(dim) != 3:
+    d = int(dim)
+    if not pde_conforming or quad_order is None or d < 2:
         return tol_f
     q_i = int(quad_order)
-    if q_i >= 14:
+    if d >= 3 and q_i >= 14:
         u_fp32 = 0.5 * float(np.finfo(np.float32).eps)
-        fp32_nodal_floor = 0.15 * float(q_i**3) * u_fp32
+        fp32_nodal_floor = 0.15 * float(q_i**d) * u_fp32
         if tol_f <= 2.0 * fp32_nodal_floor:
             return min(tol_f, 0.5 * float(fp64_max_tol))
     if tol_f >= float(fp32_max_tol) and not fp16_compressed_table_safe(
-        tol_f, quad_order=q_i, dim=dim, pde_conforming=pde_conforming
+        tol_f, quad_order=q_i, dim=d, pde_conforming=pde_conforming
     ):
         return min(tol_f, 0.5 * float(fp32_max_tol))
     return tol_f
