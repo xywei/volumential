@@ -2198,35 +2198,32 @@ def fmm3d_helm_m2m_octant_kernel(
     """3D Helmholtz octant M2M via Walsh-Hadamard butterfly and complex matvec."""
     for b in out_r.dom:
         for d in out_r.dom[0]:
-            fr = scratch((Fin[8], Fin[_n_sh_cl]), dtype=_T_cl)
-            fi = scratch((Fin[8], Fin[_n_sh_cl]), dtype=_T_cl)
-            for p_o in Fin.loop(8):
-                for mu in t_re.dom:
-                    fr[p_o, mu] = 0.0
-                    fi[p_o, mu] = 0.0
-                for q_o in Fin.loop(8):
-                    for mu in t_re.dom:
-                        fr[p_o, mu] += (
-                            wh_mat[p_o, q_o] * sgn_tbl[q_o, mu] * child_r[b, q_o, d, mu]
-                        )
-                        fi[p_o, mu] += (
-                            wh_mat[p_o, q_o] * sgn_tbl[q_o, mu] * child_i[b, q_o, d, mu]
-                        )
-            for r in t_re.dom:
-                acc_r = scratch((Fin[1],), dtype=_T_cl)
-                acc_i = scratch((Fin[1],), dtype=_T_cl)
-                acc_r[0] = 0.0
-                acc_i[0] = 0.0
+            for c in t_re.dom[0]:
+                fr = scratch((Fin[8],), dtype=_T_cl)
+                fi = scratch((Fin[8],), dtype=_T_cl)
                 for p_o in Fin.loop(8):
-                    for c in t_re.dom[0]:
-                        acc_r[0] += par_mask[p_o, r] * (
-                            t_re[r, c] * fr[p_o, c] - t_im[r, c] * fi[p_o, c]
-                        )
-                        acc_i[0] += par_mask[p_o, r] * (
-                            t_re[r, c] * fi[p_o, c] + t_im[r, c] * fr[p_o, c]
-                        )
-                out_r[b, d, r] += acc_r[0]
-                out_i[b, d, r] += acc_i[0]
+                    fr[p_o] = 0.0
+                    fi[p_o] = 0.0
+                for q_o in Fin.loop(8):
+                    sr = let(sgn_tbl[q_o, c] * child_r[b, q_o, d, c])
+                    si = let(sgn_tbl[q_o, c] * child_i[b, q_o, d, c])
+                    for p_o in Fin.loop(8):
+                        w = let(wh_mat[p_o, q_o])
+                        fr[p_o] += w * sr
+                        fi[p_o] += w * si
+                for r in t_re.dom:
+                    pr = scratch((Fin[1],), dtype=_T_cl)
+                    pi = scratch((Fin[1],), dtype=_T_cl)
+                    pr[0] = 0.0
+                    pi[0] = 0.0
+                    for p_o in Fin.loop(8):
+                        pm = let(par_mask[p_o, r])
+                        pr[0] += pm * fr[p_o]
+                        pi[0] += pm * fi[p_o]
+                    tr = let(t_re[r, c])
+                    ti = let(t_im[r, c])
+                    out_r[b, d, r] += tr * pr[0] - ti * pi[0]
+                    out_i[b, d, r] += tr * pi[0] + ti * pr[0]
 
 
 @kernel
@@ -2244,32 +2241,33 @@ def fmm3d_helm_l2l_octant_kernel(
     """3D Helmholtz octant L2L via complex matvec and Walsh-Hadamard butterfly."""
     for b in par_r.dom:
         for d in par_r.dom[0]:
-            fr = scratch((Fin[8], Fin[_n_sh_cl]), dtype=_T_cl)
-            fi = scratch((Fin[8], Fin[_n_sh_cl]), dtype=_T_cl)
-            for p_o in Fin.loop(8):
-                for c in t_re.dom[0]:
-                    fr[p_o, c] = 0.0
-                    fi[p_o, c] = 0.0
-            for p_o in Fin.loop(8):
+            for c in t_re.dom[0]:
+                fr = scratch((Fin[8],), dtype=_T_cl)
+                fi = scratch((Fin[8],), dtype=_T_cl)
+                for p_o in Fin.loop(8):
+                    fr[p_o] = 0.0
+                    fi[p_o] = 0.0
                 for r in t_re.dom:
-                    for c in t_re.dom[0]:
-                        fr[p_o, c] += par_mask[p_o, r] * (
-                            t_re[r, c] * par_r[b, d, r] - t_im[r, c] * par_i[b, d, r]
-                        )
-                        fi[p_o, c] += par_mask[p_o, r] * (
-                            t_re[r, c] * par_i[b, d, r] + t_im[r, c] * par_r[b, d, r]
-                        )
-            for q_o in Fin.loop(8):
-                for mu in t_re.dom:
+                    pr = let(par_r[b, d, r])
+                    pi = let(par_i[b, d, r])
+                    tr = let(t_re[r, c])
+                    ti = let(t_im[r, c])
+                    vr = let(tr * pr - ti * pi)
+                    vi = let(tr * pi + ti * pr)
+                    for p_o in Fin.loop(8):
+                        pm = let(par_mask[p_o, r])
+                        fr[p_o] += pm * vr
+                        fi[p_o] += pm * vi
+                for q_o in Fin.loop(8):
                     acc_r = scratch((Fin[1],), dtype=_T_cl)
                     acc_i = scratch((Fin[1],), dtype=_T_cl)
                     acc_r[0] = 0.0
                     acc_i[0] = 0.0
                     for p_o in Fin.loop(8):
-                        acc_r[0] += wh_mat[q_o, p_o] * fr[p_o, mu]
-                        acc_i[0] += wh_mat[q_o, p_o] * fi[p_o, mu]
-                    child_r[b, q_o, d, mu] += sgn_tbl[q_o, mu] * acc_r[0]
-                    child_i[b, q_o, d, mu] += sgn_tbl[q_o, mu] * acc_i[0]
+                        acc_r[0] += wh_mat[q_o, p_o] * fr[p_o]
+                        acc_i[0] += wh_mat[q_o, p_o] * fi[p_o]
+                    child_r[b, q_o, d, c] += sgn_tbl[q_o, c] * acc_r[0]
+                    child_i[b, q_o, d, c] += sgn_tbl[q_o, c] * acc_i[0]
 
 
 @kernel
@@ -3249,8 +3247,6 @@ def _apply_classical_assumptions(
     """Attach exact affine assumptions needed for OpenCL private-scratch caps."""
     if target != "opencl":
         return sched
-    if kind in ("fmm3d_helm_m2m", "fmm3d_helm_l2l"):
-        return sched.assume(kern.n_sh_cl <= 1600)
     if kind == "fmm3d_real_m2e_nd":
         return sched.assume(kern.n_ch_re_cl <= 24).assume(kern.n_ch_im_cl <= 24)
     if kind == "fmm3d_real_e2l_nd":

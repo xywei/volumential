@@ -396,7 +396,7 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
                 "laplace-source-derivative",
                 2,
                 "Laplace-SrcDy",
-                16,
+                24,
                 {},
                 {},
             ),
@@ -462,7 +462,7 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
                 "biharmonic-source-derivative",
                 3,
                 "Biharmonic-SrcDz",
-                16,
+                24,
                 {},
                 {},
             ),
@@ -561,8 +561,8 @@ _CONFIG = IdentityBuildConfig(max_q_order=4)
             ),
             # one disqualifier each
             ("source-above-limit", None, 3, "Laplace-SrcDx", 15, {}, {}),
-            ("source-2d-above-limit", None, 2, "Laplace-SrcDx", 17, {}, {}),
-            ("biharmonic-above-limit", None, 3, "Biharmonic-SrcDx", 17, {}, {}),
+            ("source-2d-above-limit", None, 2, "Laplace-SrcDx", 25, {}, {}),
+            ("biharmonic-above-limit", None, 3, "Biharmonic-SrcDx", 25, {}, {}),
             ("biharmonic-axis-out-of-range", None, 2, "Biharmonic-SrcDz", 3, {}, {}),
             (
                 "biharmonic-other-family",

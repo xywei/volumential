@@ -883,7 +883,8 @@ def test_classical_loopty_kernels_registry_and_multitarget_isl() -> None:
         ("list1_stokes2d", {}, ("c",), False),
         ("fmm3d_lap_l2p_dot", {}, ("c", "opencl"), True),
         ("fmm3d_real_m2e_nd", {}, ("c", "wasm"), False),
-        ("fmm3d_helm_m2m", {}, ("c", "opencl"), False),
+        ("fmm3d_helm_m2m", {}, ("c", "opencl", "wasm"), False),
+        ("fmm3d_helm_l2l", {}, ("c", "opencl", "wasm"), False),
         ("fmm3d_helm_wigner_rot", {}, ("c", "wasm"), False),
         ("fmm2d_lap_m2l", {}, ("c", "opencl"), True),
         ("fmm2d_lap_l2p_indexed", {}, ("c", "wasm"), False),
@@ -951,6 +952,7 @@ def test_classical_aot_bundle_native_c_and_wasm(tmp_path) -> None:
             "classical_direct_stokes3d_f64",
             "classical_direct_maxwell3d_m0_f64",
             "classical_fmm3d_helm_m2m_f64",
+            "classical_fmm3d_helm_l2l_f64",
             "classical_fmm2d_lap_m2m_f64",
         )
         if k in all_wasm

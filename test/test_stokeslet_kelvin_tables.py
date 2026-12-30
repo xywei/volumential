@@ -516,12 +516,12 @@ def test_the_constants_are_part_of_the_record(tmp_path):
 
 
 @pytest.mark.parametrize(("name", "q", "knl", "options", "routed"), [
-    ("stokeslet", 16, Stokeslet(3, 0, 1), {"mu": 2.0}, True),
+    ("stokeslet", 24, Stokeslet(3, 0, 1), {"mu": 2.0}, True),
     ("kernel-arguments", 3, Elasticity(3, 2, 2),
      {"kernel_extra_kwargs": {"mu": 2.0, "nu": 0.3}}, True),
-    ("built-in-constants", 16, stokes_velocity(3, 1, 0, mu=2.0), {}, True),
+    ("built-in-constants", 24, stokes_velocity(3, 1, 0, mu=2.0), {}, True),
     ("float32", 3, Stokeslet(3, 0, 1), {"mu": 2.0, "dtype": np.float32}, True),
-    ("above-the-limit", 17, Stokeslet(3, 0, 1), {"mu": 2.0}, False),
+    ("above-the-limit", 25, Stokeslet(3, 0, 1), {"mu": 2.0}, False),
     ("no-viscosity", 3, Stokeslet(3, 0, 1), {}, False),
     ("no-poisson-ratio", 3, Elasticity(3, 0, 1), {"mu": 2.0}, False),
     ("complex-viscosity", 3, Stokeslet(3, 0, 1), {"mu": 2.0 + 1.0j}, False),
