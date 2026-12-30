@@ -256,7 +256,7 @@ def dmk_scatter_octants_3d_kernel(
         Fin[n_p],
         T_val,
     ],
-    oct_slots: Arr[Fin[n_sel], Distinct[Fin[n_dst]]],
+    oct_slots: Arr[Fin[8 * nb], Distinct[Fin[n_dst]]],
     out_proxy: Arr[Fin[n_dst], Fin[n_ch], Fin[n_p], Fin[n_p], Fin[n_p], T_val],
     n_ch: Nat,
     n_p: Nat,
@@ -297,7 +297,7 @@ def dmk_scatter_octants_3d_fp16_kernel(
         Fin[n_p],
         np.float32,
     ],
-    oct_slots: Arr[Fin[n_sel], Distinct[Fin[n_dst]]],
+    oct_slots: Arr[Fin[8 * nb], Distinct[Fin[n_dst]]],
     out_bits: Arr[Fin[n_dst], Fin[n_ch], Fin[n_p], Fin[n_p], Fin[n_p], np.uint16],
     out_scales: Arr[Fin[n_dst], Fin[n_ch], np.float32],
     n_ch: Nat,
@@ -570,7 +570,7 @@ def dmk_scatter_octant_leaves_3d_kernel(
         T_val,
     ],
     oct_gidx: Arr[
-        Fin[n_sel], Fin[q_ord], Fin[q_ord], Fin[q_ord], Distinct[Fin[n_pts]]
+        Fin[8 * nb], Fin[q_ord], Fin[q_ord], Fin[q_ord], Distinct[Fin[n_pts]]
     ],
     out_pts: Arr[Fin[n_ch], Fin[n_pts], T_val],
     n_ch: Nat,

@@ -772,8 +772,9 @@ def test_choice_respects_forced_streaming(small_problem, threshold) -> None:
 
 
 def test_named_fold_is_refused_with_the_documented_error(
-    small_problem, monkeypatch
+    fp64_queue, small_problem, monkeypatch
 ) -> None:
+    from volumential._runtime import precision as prec_mod
     from volumential.fmm.pde_conforming import engine as eng
 
     make, solve = small_problem
@@ -781,7 +782,7 @@ def test_named_fold_is_refused_with_the_documented_error(
     for kwargs in (
         {"pde_conforming": {"orbit_resident_tables": False}},
         {"precision": "fp16"},
-        {"precision": "auto", "precision_tol": 1e-3},
+        {"precision": "fp16_mixed"},
     ):
         with pytest.raises(NearFieldUnsupportedError, match=both):
             make(near_field="folded_pde", **kwargs)
@@ -789,6 +790,31 @@ def test_named_fold_is_refused_with_the_documented_error(
         wrangler = make(near_field="pde", **kwargs)
         solve(wrangler)
         assert wrangler.near_field_report().method == "pde"
+
+    # ``precision="auto"`` with ``precision_tol=1e-3`` resolves to fp16 only
+    # when the device has native FP16 (GPUs); on CPU it stays in fp32 so the
+    # folded path remains supported.
+    auto_coarse = {"precision": "auto", "precision_tol": 1e-3}
+    if prec_mod.device_has_native_fp16(fp64_queue.device, backend="opencl"):
+        with pytest.raises(NearFieldUnsupportedError, match=both):
+            make(near_field="folded_pde", **auto_coarse)
+        wrangler = make(near_field="pde", **auto_coarse)
+        solve(wrangler)
+        assert wrangler.near_field_report().method == "pde"
+    else:
+        wrangler = make(near_field="folded_pde", **auto_coarse)
+        assert wrangler.precision_report is not None
+        assert wrangler.precision_report.resolved == "fp32"
+        solve(wrangler)
+        assert wrangler.near_field_report().method == "folded_pde"
+        # When native FP16 is present, auto+1e-3 resolves to fp16 and refuses
+        # the fold with the same documented error.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                prec_mod, "device_has_native_fp16", lambda *_a, **_kw: True
+            )
+            with pytest.raises(NearFieldUnsupportedError, match=both):
+                make(near_field="folded_pde", **auto_coarse)
 
     # A refusal that only the set-up can find.
     def refuse(config, **_kwargs):
