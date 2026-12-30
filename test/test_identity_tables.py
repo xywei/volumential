@@ -858,7 +858,7 @@ def test_inputs_are_validated():
     with pytest.raises(ValueError):
         build_identity_table(3, "Laplace", 0)
     with pytest.raises(ValueError):
-        build_identity_table(3, "Laplace", 17)
+        build_identity_table(3, "Laplace", 25)
     with pytest.raises(ValueError):
         build_identity_table(3, "Laplace", 3, root_extent=0.0)
     with pytest.raises(ValueError):

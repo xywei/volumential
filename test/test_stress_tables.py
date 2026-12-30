@@ -699,11 +699,12 @@ def test_bases_are_held_one_at_a_time(dim, axes):
 
 
 @pytest.mark.parametrize(("dim", "name", "q", "knl", "options", "routed"), [
-    (2, "stresslet-2d", 16, Stresslet(2, 0, 0, 1), {}, True),
-    (2, "above-the-limit-2d", 17, Stresslet(2, 0, 0, 1), {}, False),
+    (2, "stresslet-2d", 24, Stresslet(2, 0, 0, 1), {}, True),
+    (2, "above-the-limit-2d", 25, Stresslet(2, 0, 0, 1), {}, False),
     (3, "stresslet", 14, Stresslet(3, 0, 0, 1), {}, True),
     # one base: no Laplace gradient, whose tables stop at order 14
-    (3, "stresslet-xyz", 16, Stresslet(3, 2, 1, 0), {}, True),
+    (3, "stresslet-xyz", 24, Stresslet(3, 2, 1, 0), {}, True),
+    (3, "above-the-limit-3d-xyz", 25, Stresslet(3, 2, 1, 0), {}, False),
     (3, "above-the-gradients-limit", 15, Stresslet(3, 0, 0, 1), {}, False),
     (3, "unused-viscosity", 3, Stresslet(3, 0, 0, 1), {"mu": 2.0}, True),
     (3, "kelvin-stress", 14, kelvin_stress(3, 0, 1, 0), {}, True),
@@ -744,7 +745,7 @@ def test_every_component_is_routed():
                                kernel_arguments={"nu": 0.3}) is not None
         for knl in _some_kernels(dim, axes):
             recipe = find_recipe(knl)
-            limit = 14 if dim == 3 and len(recipe.terms) == 2 else 16
+            limit = 14 if dim == 3 and len(recipe.terms) == 2 else 24
             assert min(max_identity_order(dim, name)
                        for name in recipe.base_tables) == limit
 

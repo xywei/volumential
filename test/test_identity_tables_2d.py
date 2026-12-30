@@ -41,6 +41,7 @@ from volumential.tables.identity import (
     SourceRegion,
     build_identity_table,
     identity_cardinal_rows,
+    max_identity_order,
     planar_routes,
     register_identity_table,
     routes,
@@ -764,8 +765,9 @@ def test_inputs_are_validated():
         identity_cardinal_rows(np.zeros((2, 4)), 3)
     with pytest.raises(ValueError):
         identity_cardinal_rows(np.array([[np.nan, 0.0]]), 3)
+    assert max_identity_order(2, "Laplace") == 24
     with pytest.raises(ValueError):
-        build_identity_table(2, "Laplace", 17)
+        build_identity_table(2, "Laplace", 25)
     for bad in (4, 1, True):
         with pytest.raises(ValueError, match="dimension"):
             AxisAlignedBox(1.0, dim=bad)
