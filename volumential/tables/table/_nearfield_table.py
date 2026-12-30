@@ -22,6 +22,7 @@ from volumential.tables.orbits import (
 from volumential.tables.table._duffy_build import (
     _batched_duffy_values_for_local_indices_impl,
     _build_table_via_duffy_radial_scalar_impl,
+    _check_duffy_row_sum_consistency_impl,
     _extract_integral_kernel_runtime_kwargs_impl,
     _get_duffy_radial_node_data_impl,
     build_kernel_exterior_normalizer_table_impl,
@@ -38,7 +39,6 @@ from volumential.tables.table._helpers import (
     _TABLE_BUILD_METHOD,
     DUFFY_BUILD_ROUTINGS,
     DUFFY_BUILDER_REVISION,
-    _is_auto_quad_order,
     _is_sumpy_kernel_like,
     _kernel_repr_cached,
     _orbit_cache_key_vecs,
@@ -177,6 +177,8 @@ class NearFieldInteractionTable:
         self.is_built = False
         self.last_duffy_order_selection = None
         self.last_duffy_build_timings = None
+        self.last_duffy_row_sum_error = None
+        self.duffy_build_config = None
         self.table_data_is_symmetry_reduced = False
         self.build_routing = None
         self.build_fallback_reason = None
@@ -752,22 +754,33 @@ class NearFieldInteractionTable:
 
     def _resolve_duffy_build_config(self, build_config, queue, kernel_kwargs=None):
         del queue, kernel_kwargs
-        reg = (
-            (2 if self.dim == 1 else (16 if self.dim == 3 else 20))
-            if _is_auto_quad_order(build_config.regular_quad_order)
-            else int(build_config.regular_quad_order)
-        )
-        rad = (
-            (41 if self.dim == 1 else 61)
-            if _is_auto_quad_order(build_config.radial_quad_order)
-            else int(build_config.radial_quad_order)
-        )
+        resolved = build_config.resolve(self.dim, self.quad_order)
+        reg = int(resolved.regular_quad_order)
+        rad = int(resolved.radial_quad_order)
         self.last_duffy_order_selection = {
             "selected_regular_quad_order": reg,
             "selected_radial_quad_order": rad,
         }
+        self.duffy_build_config = resolved
         return dataclass_replace(
             build_config, regular_quad_order=reg, radial_quad_order=rad
+        )
+
+    def _check_duffy_row_sum_consistency(
+        self,
+        radial_rule,
+        regular_quad_order,
+        radial_quad_order,
+        mp_dps,
+        kernel_kwargs=None,
+    ):
+        return _check_duffy_row_sum_consistency_impl(
+            self,
+            radial_rule,
+            regular_quad_order,
+            radial_quad_order,
+            mp_dps,
+            kernel_kwargs=kernel_kwargs,
         )
 
     def _build_table_via_duffy_radial_scalar(
@@ -785,8 +798,8 @@ class NearFieldInteractionTable:
     def build_table_via_duffy_radial(
         self,
         radial_rule="tanh-sinh-fast",
-        regular_quad_order=20,
-        radial_quad_order=61,
+        regular_quad_order=None,
+        radial_quad_order=None,
         mp_dps=50,
         queue=None,
         cl_ctx=None,

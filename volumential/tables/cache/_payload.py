@@ -96,6 +96,18 @@ def _build_table_payload_dict(table):
         arrays["builder_revision"] = np.array(
             [int(table.builder_revision)], dtype=np.int64
         )
+    duffy_cfg = getattr(table, "duffy_build_config", None)
+    if duffy_cfg is not None:
+        if duffy_cfg.regular_quad_order is not None:
+            arrays["duffy_regular_quad_order"] = np.array(
+                [int(duffy_cfg.regular_quad_order)], dtype=np.int64
+            )
+        if duffy_cfg.radial_quad_order is not None:
+            arrays["duffy_radial_quad_order"] = np.array(
+                [int(duffy_cfg.radial_quad_order)], dtype=np.int64
+            )
+        if duffy_cfg.radial_rule is not None:
+            arrays["duffy_radial_rule"] = np.array([str(duffy_cfg.radial_rule)])
     return arrays
 
 

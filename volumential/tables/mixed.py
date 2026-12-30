@@ -155,9 +155,7 @@ def build_mixed_screened_table(
     dtype = np.complex128 if helmholtz else np.float64
     name = _screened_param_name(kernel)
     if build_config is None:
-        build_config = DuffyBuildConfig(
-            regular_quad_order=max(24, 2 * q), radial_quad_order=max(49, 4 * q + 1)
-        )
+        build_config = DuffyBuildConfig()
 
     def _first_table(base, tbl_dtype, params):
         tbl = NearFieldInteractionTable(
