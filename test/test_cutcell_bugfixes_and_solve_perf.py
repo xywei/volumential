@@ -15,8 +15,10 @@ import pytest
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm import cutcell_local_fit as clf
 from volumential.fmm.cutcell_local_fit import (
+    _normal_hybrid,
     _volpot_kernels as vk,
     bvp,
+    local_fit,
     surface_bie,
 )
 from volumential.fmm.cutcell_local_fit.bvp import (
@@ -348,3 +350,234 @@ def test_repeat_solve_reuses_panel_mesh_and_bounded_volpot_cache() -> None:
         sum(p.exact_bytes for p in _VOLPOT_NEAR_CACHE.values())
         <= _MAX_VOLPOT_CACHE_BYTES
     )
+
+
+def test_leaf_node_non_power_of_two_n10_exact_cancellation() -> None:
+    """Verify bit-exact source-node coordinates for non-power-of-two ``N=10``
+    (``h = 0.2``) so FMA contraction never breaks self-node omission.
+    """
+    lo = np.array([[-1.0, -1.0, -1.0]], dtype=np.float64)
+    hs = np.array([0.2], dtype=np.float64)
+    box_nodes_1d = np.ascontiguousarray(
+        lo[:, :, None] + hs[:, None, None] * bvp._UNIT_NODES[None, None, :],
+        dtype=np.float64,
+    )
+    src_grid = np.empty((1, 8, 8, 8, 3), dtype=np.float64)
+    src_grid[..., 0] = box_nodes_1d[:, 0, :][:, :, None, None]
+    src_grid[..., 1] = box_nodes_1d[:, 1, :][:, None, :, None]
+    src_grid[..., 2] = box_nodes_1d[:, 2, :][:, None, None, :]
+    tgt = src_grid.reshape(-1, 3)
+
+    w8_3d = np.einsum("i,j,k->ijk", bvp._W8, bvp._W8, bvp._W8).ravel() / 8.0
+    charge_8 = np.ones((1, 512), dtype=np.float64) * (
+        (hs**3)[:, None] * (w8_3d / (4.0 * np.pi))[None, :]
+    )
+    tgt_ptr = np.arange(len(tgt) + 1, dtype=np.int64)
+    pair_bi = np.zeros(len(tgt), dtype=np.int64)
+
+    out_comp = np.zeros(len(tgt), dtype=np.float64)
+    if vk.subtract_naive_8pt_compiled(
+        tgt_ptr, pair_bi, tgt, box_nodes_1d, charge_8, out_comp
+    ):
+        ref = np.zeros(len(tgt), dtype=np.float64)
+        for t in range(len(tgt)):
+            diff = tgt[t][None, :] - tgt
+            r2 = np.sum(diff * diff, axis=1)
+            m = r2 > 0.0
+            ref[t] = -np.sum(charge_8[0, m] / np.sqrt(r2[m]))
+        np.testing.assert_allclose(out_comp, ref, rtol=1.0e-13, atol=1.0e-13)
+
+    # Full N=10 BVP check on exact leaf nodes and ultra-near offsets
+    ball = clf.make_benchmark_body("offset_ball")
+    ext = clf.LocalCutCellExtension(
+        ball, n_per_axis=10, piece_gauss_order=3, workers=2
+    )
+    prob = clf.make_benchmark_source("modulated_wave", wavenumber=1.0 / ext.h)
+    rng = np.random.default_rng(1010)
+    inner_l, inner_n = np.nonzero(ext.active_inside[: ext.n_inner])
+    x_in = ext._active_lo[inner_l] + ext.h * BOX_NODES[inner_n]
+    x_in = x_in[rng.permutation(len(x_in))[:400]]
+    base_nodes = x_in[
+        ball.signed_depth(x_in, sample_spacing=0.15 * ext.h) > 0.05 * ext.h
+    ][:25]
+    assert len(base_nodes) >= 15
+
+    offsets = (0.0, 1.0e-12, 1.0e-7, 1.0e-6, 1.0e-2)
+    blocks: list[np.ndarray] = []
+    for d_off in offsets:
+        u = rng.standard_normal(base_nodes.shape)
+        u /= np.linalg.norm(u, axis=1, keepdims=True)
+        blocks.append(base_nodes + (d_off * ext.h) * u)
+    targets = np.concatenate(blocks, axis=0)
+
+    res = clf.solve_cutcell_laplace_bvp(
+        ext,
+        prob.rhs,
+        prob.potential,
+        targets,
+        exact_fn=prob.potential,
+        bie_order=10,
+        workers=2,
+    )
+    err = np.abs(res.phi_targets - prob.potential(targets)) / res.potential_scale_m
+    max_per_off = err.reshape(len(offsets), len(base_nodes)).max(axis=1)
+    floor_far = float(max_per_off[-1])
+    for d_off, max_e in zip(offsets, max_per_off, strict=True):
+        assert float(max_e) < max(5.0e-9, 5.0 * floor_far), (
+            f"N=10 offset={d_off:.1e}h: err={max_e:.2e}, far_floor={floor_far:.2e}"
+        )
+
+
+def test_local_fit_fallback_compares_full_family_errors_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback selection must compare full 48-direction family errors so a
+    screen-failing candidate with a low 8-direction screen error cannot displace
+    a candidate with a smaller true 48-direction error.
+    """
+    leaf_lo = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    leaf_h = 0.25
+    pts = leaf_lo[None, :] + leaf_h * BOX_NODES[:64]
+    wts = np.full(len(pts), (leaf_h**3) / len(pts), dtype=np.float64)
+    piece = local_fit.CutPieceGeometry(
+        leaf_lower=leaf_lo,
+        leaf_h=leaf_h,
+        extent=np.array([[0.0, leaf_h]] * 3, dtype=np.float64),
+        reaches=np.ones((3, 2), dtype=np.bool_),
+        points=pts,
+        weights=wts,
+        volume=float(np.sum(wts)),
+        share=1.0,
+        centroid=np.full(3, 0.5 * leaf_h, dtype=np.float64),
+        foot=np.zeros(3, dtype=np.float64),
+        normal=np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        shape=np.zeros((3, 3), dtype=np.float64),
+        w_k=1.0,
+    )
+    node_idx = np.arange(512, dtype=np.int64)
+    node_xyz = leaf_lo[None, :] + leaf_h * BOX_NODES
+    out_nodes = node_xyz.copy()
+
+    def _node_query(_lo: np.ndarray, _hi: np.ndarray):
+        return node_idx, node_xyz
+
+    # Candidate 0: fails 8-dir screen (2e-8), high full 48-dir error (1e-6).
+    # Candidate 1: passes 8-dir screen (5e-9), smaller full 48-dir error (3e-8).
+    schedule_two = (((1.5, 1.5, 1.5), 9), ((2.0, 2.0, 2.0), 11))
+    monkeypatch.setattr(local_fit, "_CANDIDATE_SCHEDULE", schedule_two)
+    monkeypatch.setattr(
+        local_fit,
+        "_qr_factor_design",
+        lambda v: (
+            np.eye(v.shape[0], v.shape[1], dtype=np.float64),
+            np.eye(v.shape[1], dtype=np.float64),
+            1.0,
+        ),
+    )
+
+    n_pts = len(piece.points)
+    cand_state = {"idx": -1}
+
+    def _fake_eval_basis(
+        p: np.ndarray, _bl: np.ndarray, _bh: np.ndarray, deg: int
+    ) -> np.ndarray:
+        if len(p) == len(node_xyz) and deg in (9, 11):
+            cand_state["idx"] = 0 if deg == 9 else 1
+        return np.zeros((len(p), int(local_fit._DEG_NB[deg])), dtype=np.float64)
+
+    monkeypatch.setattr(local_fit, "eval_legendre_product_basis", _fake_eval_basis)
+    monkeypatch.setattr(
+        local_fit,
+        "_eval_interpolated_basis_on_leaf",
+        lambda p, _lo, _h, _bl, _bh, deg: np.zeros(
+            (len(p), int(local_fit._DEG_NB[deg])), dtype=np.float64
+        ),
+    )
+
+    # Scale synthetic residuals so _family_error_from_sq yields exact target errors.
+    scale_denom = piece.w_k * np.sqrt(float(np.sum(piece.weights)))
+
+    def _fake_test_family(
+        _piece, p: np.ndarray, _inv_h: float, _body_scale: float, dirs: np.ndarray
+    ):
+        nc = len(dirs)
+        if len(p) == len(node_xyz):
+            return (
+                np.zeros((len(p), 4 * nc), dtype=np.float64),
+                np.zeros((len(p), 2 * nc), dtype=np.float64),
+            )
+        f1 = np.zeros((n_pts, 4 * nc), dtype=np.float64)
+        f2 = np.zeros((n_pts, 2 * nc), dtype=np.float64)
+        if cand_state["idx"] == 0:
+            # 8-dir screen sees 2e-8; full 48-dir chunk (nc=16) sees 1e-6
+            f2[:, 0] = 2.0e-8 / scale_denom
+            if nc > 8:
+                f2[:, 1] = 1.0e-6 / scale_denom
+        else:
+            # Passes 8-dir screen (5e-9); full 48-dir sees 3e-8
+            f2[:, 0] = 5.0e-9 / scale_denom
+            if nc > 8:
+                f2[:, 1] = 3.0e-8 / scale_denom
+        return f1, f2
+
+    monkeypatch.setattr(local_fit, "_eval_test_family", _fake_test_family)
+    rec = local_fit._fit_single_cut_leaf(
+        0,
+        piece,
+        _node_query,
+        out_nodes,
+        body_scale=1.0,
+        enforce_sprime_on_select=False,
+    )
+    assert rec is not None
+    assert rec.leaf_geo is True
+    assert rec.candidate_index == 1
+    assert rec.fam_error < 5.0e-8
+
+    # Preserve None return when no candidate reaches a valid factored fit
+    monkeypatch.setattr(local_fit, "_qr_factor_design", lambda _v: None)
+    assert (
+        local_fit._fit_single_cut_leaf(
+            0,
+            piece,
+            _node_query,
+            out_nodes,
+            body_scale=1.0,
+            enforce_sprime_on_select=False,
+        )
+        is None
+    )
+
+
+def test_load_extension_geometry_accepts_legacy_v1_fingerprint(
+    tmp_path: Path,
+) -> None:
+    """Version-1 saved geometry files written with the legacy fingerprint must
+    still load for the identical surface and reject mismatched surfaces.
+    """
+    ball = clf.make_benchmark_body("offset_ball")
+    ext = clf.LocalCutCellExtension(
+        ball, n_per_axis=8, piece_gauss_order=2, workers=2
+    )
+    cache_path = _normal_hybrid.save_extension_geometry(ext, tmp_path / "ext.npz")
+
+    # Rewrite surface_fp to the legacy v1 format (no shapes/separators)
+    legacy_fp = _normal_hybrid._legacy_v1_surface_fingerprint(ball)
+    assert legacy_fp != _normal_hybrid.surface_fingerprint(ball)
+    with np.load(str(cache_path), allow_pickle=False) as orig:
+        payload = {k: orig[k] for k in orig.files}
+    payload["surface_fp"] = np.array(
+        list(legacy_fp.encode("ascii")), dtype=np.uint8
+    )
+    legacy_path = tmp_path / "ext_legacy_v1.npz"
+    np.savez(str(legacy_path), **payload)
+
+    reloaded = _normal_hybrid.load_extension_geometry(legacy_path, ball, workers=1)
+    assert reloaded.n_per_axis == ext.n_per_axis
+    assert reloaded.n_cut == ext.n_cut
+
+    other = clf.ParametricSurface3D.from_star(
+        [(0, 0, 0)], [1.0], linear_map=np.diag((0.8, 0.7, 0.6))
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        _normal_hybrid.load_extension_geometry(legacy_path, other, workers=1)

@@ -56,7 +56,6 @@ from volumential.fmm.cutcell_local_fit.surface_bie import (
     _solve_surface_double_layer_bie,
 )
 from volumential.mesh._uniform_boxes import (
-    BOX_NODES as _BOX_NODES,
     NODES_PER_BOX as _NODES_PER_BOX,
     UNIT_NODES as _UNIT_NODES,
     Q as _Q,
@@ -235,9 +234,11 @@ def _build_near_field_plan(
             j0 = np.argmin(np.abs(ur_in[:, 0:1] - _UNIT_NODES[None, :]), axis=1)
             j1 = np.argmin(np.abs(ur_in[:, 1:2] - _UNIT_NODES[None, :]), axis=1)
             j2 = np.argmin(np.abs(ur_in[:, 2:3] - _UNIT_NODES[None, :]), axis=1)
-            node_idx = (j0 * _Q + j1) * _Q + j2
-            # Bit-for-bit identical node coordinates as Step 1 src_pts
-            y_s = lo[b][None, :] + hb * _BOX_NODES[node_idx]
+            # Bit-for-bit identical 1D node coordinates as Step 1 src_pts
+            b_nodes_1d = lo[b][:, None] + hb * _UNIT_NODES[None, :]
+            y_s = np.column_stack(
+                (b_nodes_1d[0, j0], b_nodes_1d[1, j1], b_nodes_1d[2, j2])
+            )
             delta = tgt[ti_in] - y_s
             d2_phys = np.sum(delta * delta, axis=1)
             thresh2 = (_ULTRA_NEAR_REL_TOL * hb) ** 2
@@ -359,8 +360,7 @@ def _get_or_build_cached_near_plan(
 def _subtract_naive_8pt_numpy(
     plan: _VolPotNearPlan,
     tgt_eval: np.ndarray,
-    lo: np.ndarray,
-    hs: np.ndarray,
+    box_nodes_1d: np.ndarray,
     charge_8: np.ndarray,
     out_pot: np.ndarray,
     out_grad: np.ndarray | None,
@@ -377,9 +377,13 @@ def _subtract_naive_8pt_numpy(
     for b_raw, st, cnt in zip(uniq_b, starts, counts, strict=True):
         b = int(b_raw)
         ti = ti_s[int(st) : int(st + cnt)]
-        hb = float(hs[b])
-        src_b = lo[b][None, :] + hb * _BOX_NODES
-        diff = tgt_eval[ti][:, None, :] - src_b[None, :, :]
+        bn = box_nodes_1d[b]
+        src_b = np.empty((_Q, _Q, _Q, 3), dtype=np.float64)
+        src_b[..., 0] = bn[0][:, None, None]
+        src_b[..., 1] = bn[1][None, :, None]
+        src_b[..., 2] = bn[2][None, None, :]
+        src_flat = src_b.reshape(_NODES_PER_BOX, 3)
+        diff = tgt_eval[ti][:, None, :] - src_flat[None, :, :]
         r2 = np.sum(diff * diff, axis=2)
         with np.errstate(divide="ignore", invalid="ignore"):
             inv_r = np.where(r2 > 0.0, 1.0 / np.sqrt(np.maximum(r2, 1.0e-300)), 0.0)
@@ -430,6 +434,7 @@ def _apply_near_field_plan(
     tgt_fmm: np.ndarray,
     lo: np.ndarray,
     hs: np.ndarray,
+    box_nodes_1d: np.ndarray,
     f_arr: np.ndarray,
     charge_8: np.ndarray,
     out_pot: np.ndarray,
@@ -440,21 +445,21 @@ def _apply_near_field_plan(
     if n_tgt == 0:
         return
 
-    # 1. Subtract naive 8^3 sum at tgt_fmm using exact coordinate differences
+    # 1. Subtract naive 8^3 sum at tgt_fmm using precomputed bit-exact nodes
     need_grad = out_grad is not None and len(plan.ultra_idx) > 0
     grad_arg = out_grad if need_grad else None
     if not subtract_naive_8pt_compiled(
         plan.naive_ptr,
         plan.naive_bi,
         tgt_fmm,
-        lo,
-        hs,
-        _UNIT_NODES,
+        box_nodes_1d,
         charge_8,
         out_pot,
         grad_arg,
     ):
-        _subtract_naive_8pt_numpy(plan, tgt_fmm, lo, hs, charge_8, out_pot, grad_arg)
+        _subtract_naive_8pt_numpy(
+            plan, tgt_fmm, box_nodes_1d, charge_8, out_pot, grad_arg
+        )
 
     # 2. Shift ultra-near targets from snapped node y_s to true target via grad V_far
     if need_grad and out_grad is not None:
@@ -611,13 +616,23 @@ def _eval_volume_potential_multilevel(
         tgt_fmm = tgt
 
     # 1. Global 8-point Gauss sum via AdaptiveClassicalFMM (or direct for tiny sizes)
+    # Precompute 1D physical node coordinates per box once so Step-1 FMM/direct
+    # and Step-2 near-field subtraction share bit-for-bit identical coordinates
+    # regardless of compiler FMA contraction.
     w8_3d = np.einsum("i,j,k->ijk", _W8, _W8, _W8).ravel() / 8.0
-    lo_src = lo[used]
+    box_nodes_1d = np.ascontiguousarray(
+        lo_use[:, :, None] + hs_use[:, None, None] * _UNIT_NODES[None, None, :],
+        dtype=np.float64,
+    )
     hs_src = hs[used]
     f_src = f_arr[used]
-    src_pts = (
-        lo_src[:, None, :] + hs_src[:, None, None] * _BOX_NODES[None, :, :]
-    ).reshape(-1, 3)
+    bn_src = box_nodes_1d if n_pref == 0 else box_nodes_1d[used]
+    src_pts_grid = np.empty((len(used), _Q, _Q, _Q, 3), dtype=np.float64)
+    src_pts_grid[..., 0] = bn_src[:, 0, :][:, :, None, None]
+    src_pts_grid[..., 1] = bn_src[:, 1, :][:, None, :, None]
+    src_pts_grid[..., 2] = bn_src[:, 2, :][:, None, None, :]
+    src_pts = src_pts_grid.reshape(-1, 3)
+    del src_pts_grid
     charges = (f_src * (hs_src**3)[:, None] * w8_3d[None, :]).reshape(-1)
     pg_mode = 2 if has_ultra else 1
     grad_far: np.ndarray | None = None
@@ -664,6 +679,7 @@ def _eval_volume_potential_multilevel(
             tgt_fmm[sl],
             lo_use,
             hs_use,
+            box_nodes_1d,
             f_use,
             charge_8,
             out[sl],

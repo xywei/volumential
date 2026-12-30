@@ -848,7 +848,7 @@ def _fit_single_cut_leaf(
             np.ndarray,
             float,
             float,
-            tuple[float, float, float] | None,
+            tuple[float, float, float],
         ]
         | None
     ) = None
@@ -1122,7 +1122,11 @@ def _fit_single_cut_leaf(
         screen_err = piece.w_k * math.sqrt(
             max(float(es1_sq.max()), float(es2_sq.max()), 0.0)
         )
-        if screen_err > _FIT_TOLERANCE:
+        if (
+            screen_err > _FIT_TOLERANCE
+            and best_fallback is not None
+            and screen_err >= best_fallback[0]
+        ):
             w_loc = (
                 int(np.argmax(es1_sq)) % ns
                 if float(es1_sq.max()) >= float(es2_sq.max())
@@ -1131,27 +1135,6 @@ def _fit_single_cut_leaf(
             w_dir = 6 * w_loc
             witness_dirs = [w for w in witness_dirs if w != w_dir] + [w_dir]
             witness_dirs = witness_dirs[-3:]
-            if best_fallback is None or screen_err < best_fallback[0]:
-                best_fallback = (
-                    screen_err,
-                    cand_idx,
-                    deg,
-                    bl,
-                    bh,
-                    node_idx,
-                    node_xyz,
-                    r_mat,
-                    s_ratio,
-                    noise_s,
-                    None,
-                )
-            # Box 0 well-conditioned but degree-9 approximation failed: try
-            # degree-11/12 candidates before larger degree-9 boxes.
-            if cand_idx == 0 and not jumped_to_hi and first_hi_idx < n_sched:
-                jumped_to_hi = True
-                hi_part = [i for i in cand_queue if i >= first_hi_idx]
-                lo_part = [i for i in cand_queue if i < first_hi_idx]
-                cand_queue = hi_part + lo_part
             continue
 
         # Full 48-direction family error test (only for candidates passing screen)
@@ -1225,24 +1208,8 @@ def _fit_single_cut_leaf(
         r_mat,
         s_ratio,
         noise_s,
-        g_mults_opt,
+        g_mults,
     ) = best_fallback
-    if g_mults_opt is None:
-        v_fb = eval_legendre_product_basis(node_xyz, bl, bh, deg)
-        q_fb = sla.solve_triangular(
-            r_mat.T, v_fb.T, lower=True, check_finite=False
-        ).T
-        del v_fb
-        ey_fb = eval_legendre_product_basis(piece.points, bl, bh, deg)
-        phi_y_fb = sla.solve_triangular(
-            r_mat.T, ey_fb.T, lower=True, check_finite=False
-        ).T
-        gram_fb = _dsyrk_gram(phi_y_fb * w_sqrt[:, None])
-        fam_err, _, _, g_mults = _eval_full_48_family(
-            q_fb, phi_y_fb, gram_fb, node_xyz, deg
-        )
-    else:
-        g_mults = g_mults_opt
     s_prime, ip_w = _compute_s_prime(r_mat, bl, bh, deg, None, None, noise_s)
     return _finalize_fit_record(
         leaf_idx=leaf_idx,

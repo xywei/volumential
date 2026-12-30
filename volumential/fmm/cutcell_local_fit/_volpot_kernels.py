@@ -41,15 +41,13 @@ def naive_sub_8pt_kernel(
     tgt_ptr: Arr[Fin[_n_ptr], np.int64],  # pyright: ignore
     pair_bi: Arr[Fin[_n_pairs], np.int64],  # pyright: ignore
     targets: Arr[Fin[_n_tgt], Fin[3], np.float64],  # pyright: ignore
-    leaf_lo: Arr[Fin[_n_box], Fin[3], np.float64],  # pyright: ignore
-    leaf_h: Arr[Fin[_n_box], np.float64],  # pyright: ignore
-    unit_nodes_8: Arr[Fin[8], np.float64],  # pyright: ignore
+    box_nodes_1d: Arr[Fin[_n_box], Fin[3], Fin[8], np.float64],  # pyright: ignore
     charge_8: Arr[Fin[_n_box], Fin[512], np.float64],  # pyright: ignore
     out_pot: Arr[Fin[_n_tgt], np.float64],  # pyright: ignore
     out_grad: Arr[Fin[_n_grad_tgt], Fin[3], np.float64],  # pyright: ignore
     compute_grad: Const[bool],  # pyright: ignore
 ):
-    """Subtract naive ``8^3`` near-box sums using true coordinate differences."""
+    """Subtract naive ``8^3`` near-box sums using precomputed node coordinates."""
     for t in Fin[_n_tgt]:
         tx = targets[t, 0]
         ty = targets[t, 1]
@@ -62,22 +60,18 @@ def naive_sub_8pt_kernel(
         p1 = tgt_ptr[t + 1]
         while p < p1:
             b = pair_bi[p]
-            lx = leaf_lo[b, 0]
-            ly = leaf_lo[b, 1]
-            lz = leaf_lo[b, 2]
-            hb = leaf_h[b]
             for i in range(8):
-                sx = lx + hb * unit_nodes_8[i]
+                sx = box_nodes_1d[b, 0, i]
                 dx = tx - sx
                 dx2 = dx * dx
                 i_off = i * 64
                 for j in range(8):
-                    sy = ly + hb * unit_nodes_8[j]
+                    sy = box_nodes_1d[b, 1, j]
                     dy = ty - sy
                     dxy2 = dx2 + dy * dy
                     ij_off = i_off + j * 8
                     for k in range(8):
-                        sz = lz + hb * unit_nodes_8[k]
+                        sz = box_nodes_1d[b, 2, k]
                         dz = tz - sz
                         r2 = dxy2 + dz * dz
                         if r2 > 0.0:
@@ -203,7 +197,7 @@ def _get_compiled_stages() -> dict[str, Any] | None:
             name: cutcell_volpot_schedule(name) for name in _VOLPOT_STAGES
         }
         compiled = stage_bundle_cls(
-            schedules, name="volumential_cutcell_volpot_v1", openmp=True
+            schedules, name="volumential_cutcell_volpot_v2", openmp=True
         ).compile()
         _BUNDLE_STATE["stages"] = {name: compiled[name] for name in schedules}
         _BUNDLE_STATE["attempted"] = True
@@ -224,9 +218,7 @@ def subtract_naive_8pt_compiled(
     tgt_ptr: np.ndarray,
     pair_bi: np.ndarray,
     targets: np.ndarray,
-    leaf_lo: np.ndarray,
-    leaf_h: np.ndarray,
-    unit_nodes_8: np.ndarray,
+    box_nodes_1d: np.ndarray,
     charge_8: np.ndarray,
     out_pot: np.ndarray,
     out_grad: np.ndarray | None = None,
@@ -244,9 +236,7 @@ def subtract_naive_8pt_compiled(
             tgt_ptr=_i64(tgt_ptr),
             pair_bi=_i64(pair_bi),
             targets=_f64(targets),
-            leaf_lo=_f64(leaf_lo),
-            leaf_h=_f64(leaf_h),
-            unit_nodes_8=_f64(unit_nodes_8),
+            box_nodes_1d=_f64(box_nodes_1d),
             charge_8=_f64(charge_8),
             out_pot=out_pot,
             out_grad=out_grad,
@@ -256,9 +246,7 @@ def subtract_naive_8pt_compiled(
             tgt_ptr=_i64(tgt_ptr),
             pair_bi=_i64(pair_bi),
             targets=_f64(targets),
-            leaf_lo=_f64(leaf_lo),
-            leaf_h=_f64(leaf_h),
-            unit_nodes_8=_f64(unit_nodes_8),
+            box_nodes_1d=_f64(box_nodes_1d),
             charge_8=_f64(charge_8),
             out_pot=out_pot,
             out_grad=_DUMMY_GRAD_OUT,
