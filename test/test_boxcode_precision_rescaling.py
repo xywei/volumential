@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import gc
+import inspect
 import math
 import sys
 
@@ -45,13 +46,64 @@ def _malloc_trim() -> None:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _release_module_memory():
-    """Keep worker RSS bounded after 3D box-code precision tests."""
-    yield
+def _release_transient_memory(*, clear_session_tables: bool = True) -> None:
+    """Evict transient solver/table caches, collect garbage, and trim arenas.
+
+    SQLite table files and on-disk Loopty build caches remain intact; only
+    in-process references are released so sequential high-order 3D/2D tests do
+    not stack multi-gigabyte tables and operator matrices on one xdist worker.
+    """
     clear_near_field_cache()
+
+    if clear_session_tables:
+        conftest_mod = sys.modules.get("conftest") or sys.modules.get(
+            "test.conftest"
+        )
+        if conftest_mod is not None:
+            for cache in getattr(conftest_mod, "_REGISTERED_MEM_CACHES", ()):
+                with contextlib.suppress(Exception):
+                    cache.clear()
+
+    conftest_mod = sys.modules.get("conftest") or sys.modules.get("test.conftest")
+    clear_kernels = (
+        getattr(conftest_mod, "_clear_in_memory_kernel_and_operator_caches", None)
+        if conftest_mod is not None
+        else None
+    )
+    if callable(clear_kernels):
+        with contextlib.suppress(Exception):
+            clear_kernels()
+
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith("volumential.tables."):
+            continue
+        for attr_name, obj in list(vars(mod).items()):
+            if inspect.getattr_static(obj, "cache_clear", None) is not None:
+                cc = getattr(obj, "cache_clear", None)
+                if callable(cc):
+                    with contextlib.suppress(Exception):
+                        cc()
+            elif attr_name in (
+                "_ARITHMETIC_INVARIANT_CACHE",
+                "_ORBIT_CANONICAL_CACHE",
+                "_ORBIT_STRUCTURE_CACHE",
+                "_ORBIT_RECONSTRUCTION_MAPS_CACHE",
+                "_ONLINE_SYMMETRY_MAPS_CACHE",
+                "_GROUPED_ORBIT_BASE_CACHE",
+            ) and hasattr(obj, "clear"):
+                with contextlib.suppress(Exception):
+                    obj.clear()
+
     gc.collect()
     _malloc_trim()
+
+
+@pytest.fixture(autouse=True)
+def _release_test_memory():
+    """Keep worker RSS bounded before and after each precision rescaling test."""
+    _release_transient_memory(clear_session_tables=True)
+    yield
+    _release_transient_memory(clear_session_tables=True)
 
 
 def _exact_gaussian_potential(
@@ -309,6 +361,8 @@ def test_narrow_precision_scale_window_end_to_end(
                 )
             )
             assert err_32 <= max(1.5 * ref_err, 1e-6)
+            del solver, u_32, u_32_arr
+            _release_transient_memory(clear_session_tables=False)
 
 
 def test_cpu_auto_prefers_fp32_and_fp16_multiscale_orbit_svd_accurate(
@@ -330,6 +384,7 @@ def test_cpu_auto_prefers_fp32_and_fp16_multiscale_orbit_svd_accurate(
         b=0.5,
     )
     tbl = shared_table_cache(3, "Laplace", q, queue=fp64_queue, builder="identity")
+    _release_transient_memory(clear_session_tables=False)
     f_tot = np.zeros(pts.shape[1], dtype=np.float64)
     u_tot = np.zeros(pts.shape[1], dtype=np.float64)
     for alpha, amp, ctr, _ in sources:
@@ -388,6 +443,8 @@ def test_cpu_auto_prefers_fp32_and_fp16_multiscale_orbit_svd_accurate(
             assert linf_fp16 < 2.0 * tol, (
                 f"{maker.__name__} fp16_mixed tol={tol:.0e}: linf={linf_fp16:.3e}"
             )
+            del s_auto, u_auto, s_fp16, u_fp16, eng_fp16
+            _release_transient_memory(clear_session_tables=False)
 
 
 def test_high_order_auto_precision_and_mixed_mode(
@@ -406,6 +463,7 @@ def test_high_order_auto_precision_and_mixed_mode(
         b=0.5,
     )
     tbl = shared_table_cache(3, "Laplace", q, queue=fp64_queue, builder="identity")
+    _release_transient_memory(clear_session_tables=False)
     f_val, u_ex = _exact_gaussian_potential(pts, alpha=120.0, center=center)
     u_max = float(np.max(np.abs(u_ex)))
 
@@ -435,8 +493,8 @@ def test_high_order_auto_precision_and_mixed_mode(
             )
         )
         assert rel_l2 < 5e-6, f"{maker.__name__} q=14 auto rel_l2={rel_l2:.3e}"
-        del s_auto
-        gc.collect()
+        del s_auto, u_auto, u_auto_arr
+        _release_transient_memory(clear_session_tables=False)
 
     # Verify precision="mixed" keeps fp64 near-field (does not fall into fp16)
     s_mix = make_exp_m2l_solver(
@@ -460,8 +518,8 @@ def test_high_order_auto_precision_and_mixed_mode(
     assert s_mix._pde_conforming_engine.dtype == np.dtype(np.float64)
     linf_mix = float(np.max(np.abs(np.asarray(u_mix) - u_ex))) / u_max
     assert linf_mix < 2e-5, f"q=14 mixed linf={linf_mix:.3e}"
-    del s_mix
-    gc.collect()
+    del s_mix, u_mix, tbl, trav, pts, w, f_val, u_ex
+    _release_transient_memory(clear_session_tables=True)
 
 
 def test_cpu_device_detection_and_geometry_fp32_guards() -> None:
@@ -518,6 +576,7 @@ def test_default_opencl_cpu_auto_fp32_and_q12_fp16_mixed_compressed_tables(
         b=0.5,
     )
     tbl = shared_table_cache(3, "Laplace", q, queue=fp64_queue, builder="identity")
+    _release_transient_memory(clear_session_tables=False)
     f_tot = np.zeros(pts.shape[1], dtype=np.float64)
     u_tot = np.zeros(pts.shape[1], dtype=np.float64)
     for alpha, amp, ctr, _ in sources:
@@ -542,7 +601,7 @@ def test_default_opencl_cpu_auto_fp32_and_q12_fp16_mixed_compressed_tables(
         )
         assert s_auto_ocl.precision_report.resolved == "fp32"
         del s_auto_ocl
-        gc.collect()
+        _release_transient_memory(clear_session_tables=False)
 
         # Explicit fp16_mixed keeps compressed modal tables in fp32 at q=12
         s_fp16 = maker(
@@ -570,8 +629,8 @@ def test_default_opencl_cpu_auto_fp32_and_q12_fp16_mixed_compressed_tables(
         assert linf_fp16 < 1e-3, (
             f"{maker.__name__} q=12 explicit fp16_mixed linf={linf_fp16:.3e}"
         )
-        del s_fp16
-        gc.collect()
+        del s_fp16, u_fp16, eng
+        _release_transient_memory(clear_session_tables=False)
 
 
 def test_2d_high_order_compressed_table_parity_symmetrization(
@@ -617,8 +676,10 @@ def test_2d_high_order_compressed_table_parity_symmetrization(
             if hasattr(u, "get"):
                 u = u.get(fp64_queue)
             assert np.all(np.isfinite(np.asarray(u)))
-            del s
-        gc.collect()
+            del s, u
+            _release_transient_memory(clear_session_tables=False)
+        del mesh, _q_pts, q_w, _tree, trav, tbl, w_h, f_h
+        _release_transient_memory(clear_session_tables=True)
 
 
 def test_extreme_tiny_domain_geometry_scale_no_nan(
@@ -687,7 +748,8 @@ def test_extreme_tiny_domain_geometry_scale_no_nan(
                     if "overflow" in str(wm.message).lower()
                 ]
                 assert not overflow_warns, overflow_warns
-            del s
+            del s, u
+            _release_transient_memory(clear_session_tables=False)
 
         # Disabling fallback raises OverflowError instead of silently emitting NaN
         no_fb = PrecisionPolicy(allow_fallback=False)
@@ -703,8 +765,8 @@ def test_extreme_tiny_domain_geometry_scale_no_nan(
                 precision_policy=no_fb,
                 backend="loopty-c",
             )
-        del s_ref
-        gc.collect()
+        del s_ref, u_ref
+        _release_transient_memory(clear_session_tables=False)
 
 
 def test_small_gemm_fast_path_parity() -> None:
@@ -810,7 +872,8 @@ def test_2d_high_order_fp16_mixed_and_identity_table_q24(
                 u64 = u64.get(fp64_queue)
             err64 = float(np.max(np.abs(np.asarray(u64) - u_ex))) / u_max
             assert err64 < 1e-11, f"2D q={q} fp64 err={err64:.3e}"
-            del s64
+            del s64, u64
+            _release_transient_memory(clear_session_tables=False)
 
             # Explicit fp16_mixed must keep compressed modal tables in fp32
             # so pointwise error stays well below tol=1e-3
@@ -837,8 +900,9 @@ def test_2d_high_order_fp16_mixed_and_identity_table_q24(
             )
             err16 = float(np.max(np.abs(np.asarray(u16) - u_ex))) / u_max
             assert err16 < 1e-3, f"2D q={q} fp16_mixed err={err16:.3e}"
-            del s16
-            gc.collect()
+            del s16, u16, eng, tab, mesh, q_pts, q_w, _tree, trav
+            del pts, w_h, r2, f_h, u_ex
+            _release_transient_memory(clear_session_tables=True)
 
 
 def test_uniform_wrangler_and_dmk_cpu_auto_fp16_guard(
