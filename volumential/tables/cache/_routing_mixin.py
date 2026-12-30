@@ -553,14 +553,8 @@ class _TableCacheRoutingMixin:
             kernel_arguments=kernel_arguments_from_options(kernel, kwargs),
         )
 
-    def _recipe_for_request(self, req, builder, kwargs):
-        """The recipe the automatic builder uses for *req*, or *None*.
-
-        Only where the identity builder makes every base table at the
-        requested order and the request has no option a recipe does not take.
-        """
-        if _validate_builder(builder) != "auto":
-            return None
+    def _recipe_candidate(self, req, kwargs):
+        """Return the matching :class:`KernelRecipe` before base-order checks."""
         from volumential.tables.recipes import (
             recipe_argument_names,
             source_direction_argument_names,
@@ -588,7 +582,17 @@ class _TableCacheRoutingMixin:
             or not self._has_only_benign_table_options()
         ):
             return None
-        recipe = self._find_recipe(kernel, kwargs)
+        return self._find_recipe(kernel, kwargs)
+
+    def _recipe_for_request(self, req, builder, kwargs):
+        """The recipe the automatic builder uses for *req*, or *None*.
+
+        Only where the identity builder makes every base table at the
+        requested order and the request has no option a recipe does not take.
+        """
+        if _validate_builder(builder) != "auto":
+            return None
+        recipe = self._recipe_candidate(req, kwargs)
         if recipe is None:
             return None
         base_options = {
@@ -772,7 +776,7 @@ class _TableCacheRoutingMixin:
         return slot, dict(windowed.options), superseded
 
     def _identity_order_limit_fallback_reason(self, req, builder, kwargs):
-        """Return a reason when an identity-eligible table exceeds its order cap."""
+        """Return a reason when an identity or recipe table exceeds its order cap."""
         if _validate_builder(builder) != "auto":
             return None
         from volumential.tables.identity import (
@@ -781,45 +785,77 @@ class _TableCacheRoutingMixin:
             max_identity_order,
         )
 
+        id_cfg = kwargs.get("identity_config")
         if (
             req.dim,
             req.kernel_type,
-        ) not in AUTOMATIC_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS:
+        ) in AUTOMATIC_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS:
+            max_ord = max_identity_order(req.dim, req.kernel_type, id_cfg)
+            if req.q_order <= max_ord:
+                return None
+            table_dtype = self._resolve_table_dtype(kwargs)
+            given = {k for k, v in kwargs.items() if v is not None}
+            if (
+                not self._builds_in_float64_for(table_dtype)
+                or bool(given - _IDENTITY_AUTO_REQUEST_KWARGS)
+                or not self._requests_own_kernel(req, kwargs)
+                or not self._has_only_benign_table_options()
+            ):
+                return None
+            return (
+                f"q_order={req.q_order} exceeds the identity builder limit "
+                f"max_q_order={max_ord} for {req.dim}D {req.kernel_type!r}"
+            )
+
+        recipe = self._recipe_candidate(req, kwargs)
+        if recipe is None or not recipe.base_tables:
             return None
-        id_cfg = kwargs.get("identity_config")
-        max_ord = max_identity_order(req.dim, req.kernel_type, id_cfg)
-        if req.q_order <= max_ord:
+        base_options = {"dtype": np.float64, "identity_config": id_cfg}
+        exceeded: list[tuple[int, str]] = []
+        for base in recipe.base_tables:
+            base_req = TableRequest.from_args(
+                req.dim, base, req.q_order, req.source_box_level
+            )
+            if self._should_use_identity_builder(base_req, "auto", base_options):
+                continue
+            if (
+                req.dim,
+                base,
+            ) not in AUTOMATIC_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS:
+                return None
+            base_max = max_identity_order(req.dim, base, id_cfg)
+            if req.q_order <= base_max:
+                return None
+            exceeded.append((base_max, base))
+        if not exceeded:
             return None
-        table_dtype = self._resolve_table_dtype(kwargs)
-        given = {k for k, v in kwargs.items() if v is not None}
-        if (
-            not self._builds_in_float64_for(table_dtype)
-            or bool(given - _IDENTITY_AUTO_REQUEST_KWARGS)
-            or not self._requests_own_kernel(req, kwargs)
-            or not self._has_only_benign_table_options()
-        ):
-            return None
+        min_max, worst_base = min(exceeded)
         return (
             f"q_order={req.q_order} exceeds the identity builder limit "
-            f"max_q_order={max_ord} for {req.dim}D {req.kernel_type!r}"
+            f"max_q_order={min_max} for base table {req.dim}D {worst_base!r} "
+            f"required by {req.dim}D {req.kernel_type!r}"
         )
 
-    def _warn_of_duffy_fallback(self, req, builder, kwargs):
+    def _warn_of_duffy_fallback(self, req, builder, kwargs, *, from_cache=False):
         """Warn when an automatic table request falls back to Duffy quadrature."""
         id_reason = self._identity_order_limit_fallback_reason(
             req, builder, kwargs
         )
         if id_reason is not None:
+            action = "Serving cached table" if from_cache else "Building the table"
+            prep = "built by" if from_cache else "by"
             warnings.warn(
-                f"Building the table {_describe_slot(req)} by Duffy quadrature "
+                f"{action} {_describe_slot(req)} {prep} Duffy quadrature "
                 f"instead of the identity builder: {id_reason}. Default Duffy "
-                "quadrature may achieve lower accuracy at high orders; pass "
-                "builder='duffy' to silence this warning or "
+                "quadrature can have large single-entry errors at high orders; "
+                "pass builder='duffy' to silence this warning or "
                 "identity_config=IdentityBuildConfig(max_q_order=...) to raise "
                 "the limit where supported.",
                 UserWarning,
                 stacklevel=3,
             )
+            return
+        if from_cache:
             return
         _, reason = self._windowed_request(req, builder, kwargs)
         if reason is not None:

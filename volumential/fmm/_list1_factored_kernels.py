@@ -37,6 +37,10 @@ from loopty import (
     scratch,
 )
 
+from volumential._runtime.host import (
+    blas_is_single_threaded,
+    single_thread_blas,
+)
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
     cached_native_c_kernel,
@@ -53,6 +57,11 @@ _T_l1 = DType("T_l1")
 #: instead of direct single-threaded BLAS ``np.matmul`` (avoids per-call Python
 #: dispatch and BLIS panel-packing overhead on tiny parity/muted blocks).
 _BLIS_GEMM_MIN_OPS: int = 2_000_000
+
+#: Maximum multiply-accumulate count allowed to use ``np.matmul`` when BLAS is
+#: not confirmed single-threaded (stays below OpenBLAS's multithreading wakeup
+#: threshold so worker threads never spin-wait against Loopty OpenMP threads).
+_OPENBLAS_MT_MIN_OPS: int = 40_000
 
 #: Minimum multiply-accumulate count to enable OpenMP threads in BLIS GEMM.
 _PARALLEL_GEMM_MIN_OPS: int = 2_000_000
@@ -284,17 +293,20 @@ def _run_real_gemm(
     m_rows, k_cols = mat_a.shape
     _, n_cols = mat_b.shape
     n_ops = m_rows * k_cols * n_cols
-    if n_ops < _BLIS_GEMM_MIN_OPS:
+    if n_ops < _BLIS_GEMM_MIN_OPS and (
+        n_ops < _OPENBLAS_MT_MIN_OPS or blas_is_single_threaded()
+    ):
         a_s = mat_a if mat_a.dtype == dt else mat_a.astype(dt, copy=False)
         b_s = mat_b if mat_b.dtype == dt else mat_b.astype(dt, copy=False)
-        if (
-            out.dtype == dt
-            and not np.shares_memory(out, a_s)
-            and not np.shares_memory(out, b_s)
-        ):
-            np.matmul(a_s, b_s, out=out)
-        else:
-            out[...] = np.matmul(a_s, b_s)
+        with single_thread_blas():
+            if (
+                out.dtype == dt
+                and not np.shares_memory(out, a_s)
+                and not np.shares_memory(out, b_s)
+            ):
+                np.matmul(a_s, b_s, out=out)
+            else:
+                out[...] = np.matmul(a_s, b_s)
         return
 
     use_par = n_ops >= _PARALLEL_GEMM_MIN_OPS and (m_rows >= 4 or n_cols >= 12)

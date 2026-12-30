@@ -291,6 +291,8 @@ class NearFieldInteractionTableManager(
                         RuntimeWarning,
                         stacklevel=2,
                     )
+                elif _is_duffy_build_method(table.build_method):
+                    self._warn_of_duffy_fallback(*asked, from_cache=True)
         else:
             if self._read_only:
                 raise RuntimeError(

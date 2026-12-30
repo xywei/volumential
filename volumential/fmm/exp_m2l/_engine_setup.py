@@ -440,7 +440,8 @@ def _init_engine_impl(
         elif isinstance(pde_arg, dict):
             merged = dict(pde_arg)
             merged.setdefault("precision", self.precision_mode)
-            merged.setdefault("precision_tol", self.config.tol)
+            if "precision" not in pde_arg or pde_arg["precision"] == "auto":
+                merged.setdefault("precision_tol", self.config.tol)
             merged.setdefault("transform", self.config.transform)
             merged.setdefault("traversal_mode", self.config.traversal_mode)
             merged.setdefault("backend", self.backend)

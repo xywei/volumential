@@ -898,6 +898,7 @@ def build_native_fmm_plan(
             rep_ooc = resolve_precision(
                 precision if precision is not None else "auto",
                 eps=float(precision_tol) if precision_tol is not None else None,
+                warn_on_tol_floor=False,
             )
             ooc_prec_bytes = 4 if rep_ooc.resolved in ("fp32", "fp16") else 8
         resolved_ooc_cfg, ooc_plan = _plan_auto_ooc_stream(
