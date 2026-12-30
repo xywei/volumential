@@ -52,13 +52,21 @@ def _adaptive_aot_cache_key() -> str:
     import loopty
 
     mod = _get_adaptive_kernels_mod()
-    src_bytes = Path(mod.__file__).read_bytes()
+    mod_file = Path(mod.__file__)
+    src_paths = (
+        sorted(mod_file.parent.glob("*.py"))
+        if mod_file.name == "__init__.py"
+        else [mod_file]
+    )
     h = hashlib.sha256()
     h.update(_cpu_isa_tag().encode("utf-8"))
     h.update(b"\0")
     h.update(str(getattr(loopty, "__version__", "0")).encode("utf-8"))
-    h.update(b"\0")
-    h.update(src_bytes)
+    for src_path in src_paths:
+        h.update(b"\0")
+        h.update(src_path.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(src_path.read_bytes())
     return h.hexdigest()[:16]
 
 
