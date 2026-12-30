@@ -176,12 +176,12 @@ def _greens_data_3d(
 
 
 def test_local_ball_kernels_formal_verification() -> None:
-    """Prove 0 REFUTED across all 22 local-ball Loopty kernels."""
+    """Prove 0 REFUTED across all 28 local-ball Loopty kernels."""
     from lanky.check import check_path
     from lanky.ledger import Status
     from loopty import IslOracle, decided_facts
 
-    assert len(ALL_LOCAL_BALL_KERNELS) == 22
+    assert len(ALL_LOCAL_BALL_KERNELS) == 28
 
     oracle = IslOracle()
     for knl in ALL_LOCAL_BALL_KERNELS:
@@ -193,9 +193,11 @@ def test_local_ball_kernels_formal_verification() -> None:
                 verdict = oracle.decide(fact.term)
                 assert verdict.ok, f"{knl.term.name} undecided: {fact}"
 
-    report = check_path(_LOCAL_KERNELS_PATH)
-    refuted = list(report.by_status(Status.REFUTED))
-    assert not refuted, f"lanky refuted facts: {refuted[:5]}"
+    impl_dir = _LOCAL_KERNELS_PATH.parent / "_local_ball_kernels_impl"
+    for path in [_LOCAL_KERNELS_PATH, *sorted(impl_dir.glob("*.py"))]:
+        report = check_path(path)
+        refuted = list(report.by_status(Status.REFUTED))
+        assert not refuted, f"lanky refuted facts in {path.name}: {refuted[:5]}"
 
 
 # ---------------------------------------------------------------------------
@@ -694,3 +696,70 @@ def test_masked_off_ball_exact_parity_and_qbx_reference() -> None:
         assert rm.metrics["n_rhs"] == 2
         assert _rel_l2(rm.potential[:, 0], r0.potential) < 1e-12
         assert _rel_l2(rm.potential[:, 1], r1.potential) < 1e-12
+
+
+def test_2d_stokeslet_circle_star_and_pure_cpu_parity() -> None:
+    """Verify 2D Stokeslet (S[c]=(1/4)c, S[n]=0, MRHS) and queue=None parity."""
+    if not native_c_available():
+        pytest.skip("Native-C backend required")
+    _, queue = _cl_ctx_queue()
+
+    # 1. Unit circle: S[c] = (1/4) c, S[n] = 0 across cheb_direct & proxy_windowed
+    circ = _cached_circle_mesh_2d(32, 16, 1.0)
+    c_vec = np.tile(np.array([1.2, -0.7]), (circ.n_nodes, 1))
+    mrhs_f = np.stack([c_vec, circ.normals, 0.5 * c_vec - circ.normals], axis=-1)
+
+    pots: dict[str, np.ndarray] = {}
+    for mode in ("cheb_direct", "proxy_windowed"):
+        s_st = LocalBallLayerSolver(
+            queue,
+            circ,
+            LocalBallLayerConfig(
+                tol=1e-6,
+                kernel_type="stokeslet",
+                potential_kind="stokeslet",
+                list1_mode=mode,  # type: ignore[arg-type]
+                level=3,
+            ),
+        )
+        r_c = s_st.evaluate(c_vec)
+        r_n = s_st.evaluate(circ.normals)
+        assert _rel_l2(r_c.potential, 0.25 * c_vec) < 5e-6
+        assert (
+            float(np.linalg.norm(r_n.potential) / np.linalg.norm(circ.normals))
+            < 5e-6
+        )
+        pots[mode] = r_c.potential
+
+        r_m = s_st.evaluate(mrhs_f)
+        assert r_m.potential.shape == (circ.n_nodes, 2, 3)
+        assert _rel_l2(r_m.potential[:, :, 0], r_c.potential) < 1e-12
+        vel_scale = max(float(np.linalg.norm(r_c.potential)), 1e-30)
+        assert (
+            float(np.linalg.norm(r_m.potential[:, :, 1] - r_n.potential))
+            / vel_scale
+            < 1e-12
+        )
+
+    assert _rel_l2(pots["cheb_direct"], pots["proxy_windowed"]) < 5e-6
+
+    # 2. Pure-CPU (queue=None, level=3) parity on 2D star Stokeslet
+    star = _cached_star_mesh_2d(32, 16, 5, 0.3)
+    f_star = np.column_stack(
+        [np.cos(2.0 * star.nodes[:, 0]), np.sin(3.0 * star.nodes[:, 1])]
+    )
+    cfg = LocalBallLayerConfig(
+        tol=1e-6,
+        kernel_type="stokeslet",
+        potential_kind="stokeslet",
+        list1_mode="cheb_direct",
+        level=3,
+    )
+    r_cpu = LocalBallLayerSolver(None, star, cfg).evaluate(f_star)
+    r_ocl = LocalBallLayerSolver(queue, star, cfg).evaluate(f_star)
+    assert _rel_l2(r_cpu.potential, r_ocl.potential) < 2e-6
+    r_cpu_n = LocalBallLayerSolver(None, star, cfg).evaluate(star.normals)
+    assert (
+        float(np.linalg.norm(r_cpu_n.potential) / np.linalg.norm(star.normals))
+        < 5e-6
+    )

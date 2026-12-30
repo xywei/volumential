@@ -139,7 +139,7 @@ def evaluate_qbx_equivalent_reference(
     dens = np.asarray(density)
     if is_stokes:
         n_rhs = int(dens.shape[2]) if dens.ndim == 3 else 1
-        n_channels = 4 * n_rhs
+        n_channels = (dim + 1) * n_rhs
     else:
         n_rhs = int(dens.shape[1]) if dens.ndim == 2 else 1
         n_channels = (2 if is_cplx_k else 1) * n_rhs
@@ -322,10 +322,11 @@ def evaluate_qbx_equivalent_reference(
     one = np.float64(1.0)
     zero = np.float64(0.0)
 
-    # For far-field FMM: match channel count (n_rhs for scalar, 4*n_rhs for Stokes)
+    # For far-field FMM: n_rhs for scalar, (dim+1)*n_rhs for Stokeslet
     w_far_cols = np.ascontiguousarray(
         np.ones(
-            (mesh.n_nodes, 4 * n_rhs if is_stokes else n_rhs), dtype=np.float64
+            (mesh.n_nodes, (dim + 1) * n_rhs if is_stokes else n_rhs),
+            dtype=np.float64,
         )[part_t.order]
     )
 

@@ -853,6 +853,18 @@ class _TaylorFarFieldBridge:
         self, partition: BoxPartition, weights_sorted: np.ndarray
     ) -> tuple[np.ndarray, float]:
         """Evaluate exact List-2/3/4 far field on *partition* via ``TaylorM2L``."""
+        if weights_sorted.ndim == 2:
+            t0 = time.perf_counter()
+            cols = [
+                self.evaluate(
+                    partition, np.ascontiguousarray(weights_sorted[:, r])
+                )[0]
+                for r in range(weights_sorted.shape[1])
+            ]
+            return (
+                np.ascontiguousarray(np.column_stack(cols)),
+                (time.perf_counter() - t0) * 1e3,
+            )
         if self.far_field_p2m_mode == "recurrence":
             return self._evaluate_recurrence(partition, weights_sorted)
         t0 = time.perf_counter()

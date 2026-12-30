@@ -26,7 +26,10 @@ from volumential.fmm.unified_boxcode.proxy_list1 import (
     BoxPartition,
 )
 from volumential.fmm.unified_boxcode.solver import _cheb_to_gl_transfer_matrix
-from volumential.fmm.unified_boxcode.windows import KernelKind
+from volumential.fmm.unified_boxcode.windows import (
+    KernelKind,
+    eval_free_space_kernel,
+)
 
 
 if TYPE_CHECKING:
@@ -122,7 +125,167 @@ def _interp_cheb_grad_c(
     return val, (gx, gy, gz)
 
 
-class SparseSurfaceFarFieldBridge:
+class _SurfaceFarFieldBridgeBase:
+    """Shared Chebyshev anterpolation, GEMM, and value/grad interpolation."""
+
+    dim: int
+    n_q_far: int
+    m_c2g_t: np.ndarray
+    m_g2c_t: np.ndarray
+    mode_axes: tuple[np.ndarray, ...]
+    val_tabs: tuple[np.ndarray, ...]
+    deriv_tabs: tuple[np.ndarray, ...]
+
+    def _anterp_real_channels(
+        self, partition: BoxPartition, w_real_cols: np.ndarray
+    ) -> np.ndarray:
+        """Anterpolate ``(n_pts, n_ch)`` weights onto ``(n_ch, nb, n_q)``."""
+        n_ch = w_real_cols.shape[1]
+        nb = partition.n_boxes
+        nq = self.n_q_far
+        fn = compile_anterpolate_tab_c(self.dim, "float64")
+        zero = np.float64(0.0)
+        q_c = np.empty((n_ch, nb, nq), dtype=np.float64)
+        for c in range(n_ch):
+            w_rows = Rows(
+                np.ascontiguousarray(w_real_cols[:, c], dtype=np.float64),
+                offsets=partition.box_offsets,
+            )
+            if self.dim == 2:
+                fn(
+                    self.val_tabs[0],
+                    self.val_tabs[1],
+                    w_rows,
+                    partition.box_pids,
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    zero,
+                    q_c[c],
+                )
+            else:
+                fn(
+                    self.val_tabs[0],
+                    self.val_tabs[1],
+                    self.val_tabs[2],
+                    w_rows,
+                    partition.box_pids,
+                    self.mode_axes[0],
+                    self.mode_axes[1],
+                    self.mode_axes[2],
+                    zero,
+                    q_c[c],
+                )
+        return q_c
+
+    def _run_gemm_batch(self, arr: np.ndarray, mat_b: np.ndarray) -> np.ndarray:
+        """Apply ``(n_ch, nb, nq) @ mat_b`` via compiled dense GEMM."""
+        n_ch, nb, nq = arr.shape
+        flat_in = np.ascontiguousarray(arr.reshape(n_ch * nb, nq), dtype=np.float64)
+        out = np.empty((n_ch * nb, mat_b.shape[1]), dtype=np.float64)
+        compile_dense_gemm_c("float64")(flat_in, mat_b, out)
+        return out.reshape(n_ch, nb, mat_b.shape[1])
+
+    def evaluate_modes(
+        self, partition: BoxPartition, weights_sorted: np.ndarray
+    ) -> np.ndarray:
+        """Return far-field leaf Chebyshev modes of shape ``(n_ch, nb, n_q)``."""
+        raise NotImplementedError
+
+    def evaluate_values(
+        self, partition: BoxPartition, weights_sorted: np.ndarray
+    ) -> tuple[np.ndarray, float]:
+        """Evaluate scalar far-field potentials for 1D or 2D ``weights_sorted``."""
+        t0 = time.perf_counter()
+        is_1d = weights_sorted.ndim == 1
+        u_c = self.evaluate_modes(partition, weights_sorted)
+        n_ch = u_c.shape[0]
+        n_pts = len(partition.pts_sorted)
+        is_cplx = bool(np.iscomplexobj(u_c))
+        fn = compile_interpolate_tab_c(self.dim, "float64")
+        w_dummy = Rows(
+            np.zeros(n_pts, dtype=np.float64), offsets=partition.box_offsets
+        )
+        kz = np.float64(0.0)
+
+        def _interp_ch(u_real: np.ndarray) -> np.ndarray:
+            out = np.empty((n_pts, n_ch), dtype=np.float64)
+            for c in range(n_ch):
+                p_col = np.empty(n_pts, dtype=np.float64)
+                p_rows = Rows(p_col, offsets=partition.box_offsets)
+                if self.dim == 2:
+                    fn(
+                        self.val_tabs[0],
+                        self.val_tabs[1],
+                        w_dummy,
+                        partition.box_pids,
+                        self.mode_axes[0],
+                        self.mode_axes[1],
+                        kz,
+                        np.ascontiguousarray(u_real[c]),
+                        p_rows,
+                    )
+                else:
+                    fn(
+                        self.val_tabs[0],
+                        self.val_tabs[1],
+                        self.val_tabs[2],
+                        w_dummy,
+                        partition.box_pids,
+                        self.mode_axes[0],
+                        self.mode_axes[1],
+                        self.mode_axes[2],
+                        kz,
+                        np.ascontiguousarray(u_real[c]),
+                        p_rows,
+                    )
+                out[:, c] = p_col
+            return out
+
+        p_re = _interp_ch(np.real(u_c))
+        pot = (p_re + 1j * _interp_ch(np.imag(u_c))) if is_cplx else p_re
+        if is_1d:
+            pot = pot[:, 0]
+        return np.ascontiguousarray(pot), (time.perf_counter() - t0) * 1e3
+
+    def evaluate_values_and_grads(
+        self, partition: BoxPartition, weights_sorted: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Evaluate values ``(n_pts, n_ch)`` and gradients ``(n_pts, dim, n_ch)``."""
+        t0 = time.perf_counter()
+        u_c = self.evaluate_modes(partition, weights_sorted)
+        n_ch = u_c.shape[0]
+        n_pts = len(partition.pts_sorted)
+        is_cplx = bool(np.iscomplexobj(u_c))
+        dt_out = np.complex128 if is_cplx else np.float64
+        vals = np.empty((n_pts, n_ch), dtype=dt_out)
+        grads = np.empty((n_pts, self.dim, n_ch), dtype=dt_out)
+        for c in range(n_ch):
+            vr, gr = _interp_cheb_grad_c(
+                partition,
+                self.mode_axes,
+                np.real(u_c[c]),
+                self.val_tabs,
+                self.deriv_tabs,
+            )
+            if is_cplx:
+                vi, gi = _interp_cheb_grad_c(
+                    partition,
+                    self.mode_axes,
+                    np.imag(u_c[c]),
+                    self.val_tabs,
+                    self.deriv_tabs,
+                )
+                vals[:, c] = vr + 1j * vi
+                for a in range(self.dim):
+                    grads[:, a, c] = gr[a] + 1j * gi[a]
+            else:
+                vals[:, c] = vr
+                for a in range(self.dim):
+                    grads[:, a, c] = gr[a]
+        return vals, grads, (time.perf_counter() - t0) * 1e3
+
+
+class SparseSurfaceFarFieldBridge(_SurfaceFarFieldBridgeBase):
     """Occupied-only sparse surface/curve far-field bridge to ``TaylorM2L``.
 
     Builds a pruned :class:`boxtree.tree.TreeOfBoxes` containing strictly the
@@ -300,55 +463,6 @@ class SparseSurfaceFarFieldBridge:
             partition, self.q_far
         )
 
-    def _anterp_real_channels(
-        self, partition: BoxPartition, w_real_cols: np.ndarray
-    ) -> np.ndarray:
-        """Anterpolate ``(n_pts, n_ch)`` weights onto ``(n_ch, nb, n_q)``."""
-        n_ch = w_real_cols.shape[1]
-        nb = partition.n_boxes
-        nq = self.n_q_far
-        fn = compile_anterpolate_tab_c(self.dim, "float64")
-        zero = np.float64(0.0)
-        q_c = np.empty((n_ch, nb, nq), dtype=np.float64)
-        for c in range(n_ch):
-            w_rows = Rows(
-                np.ascontiguousarray(w_real_cols[:, c], dtype=np.float64),
-                offsets=partition.box_offsets,
-            )
-            if self.dim == 2:
-                fn(
-                    self.val_tabs[0],
-                    self.val_tabs[1],
-                    w_rows,
-                    partition.box_pids,
-                    self.mode_axes[0],
-                    self.mode_axes[1],
-                    zero,
-                    q_c[c],
-                )
-            else:
-                fn(
-                    self.val_tabs[0],
-                    self.val_tabs[1],
-                    self.val_tabs[2],
-                    w_rows,
-                    partition.box_pids,
-                    self.mode_axes[0],
-                    self.mode_axes[1],
-                    self.mode_axes[2],
-                    zero,
-                    q_c[c],
-                )
-        return q_c
-
-    def _run_gemm_batch(self, arr: np.ndarray, mat_b: np.ndarray) -> np.ndarray:
-        """Apply ``(n_ch, nb, nq) @ mat_b`` via compiled dense GEMM."""
-        n_ch, nb, nq = arr.shape
-        flat_in = np.ascontiguousarray(arr.reshape(n_ch * nb, nq), dtype=np.float64)
-        out = np.empty((n_ch * nb, mat_b.shape[1]), dtype=np.float64)
-        compile_dense_gemm_c("float64")(flat_in, mat_b, out)
-        return out.reshape(n_ch, nb, mat_b.shape[1])
-
     def _eval_m2l_channels(
         self, q_gl: np.ndarray, dtype: Any
     ) -> np.ndarray:
@@ -462,96 +576,114 @@ class SparseSurfaceFarFieldBridge:
         u_c_im = self._run_gemm_batch(u_gl_im, self.m_g2c_t)
         return u_c_re + 1j * u_c_im
 
-    def evaluate_values(
-        self, partition: BoxPartition, weights_sorted: np.ndarray
-    ) -> tuple[np.ndarray, float]:
-        """Evaluate scalar far-field potentials for 1D or 2D ``weights_sorted``."""
-        t0 = time.perf_counter()
-        is_1d = weights_sorted.ndim == 1
-        u_c = self.evaluate_modes(partition, weights_sorted)
-        n_ch = u_c.shape[0]
-        n_pts = len(partition.pts_sorted)
-        is_cplx = bool(np.iscomplexobj(u_c))
-        fn = compile_interpolate_tab_c(self.dim, "float64")
-        w_dummy = Rows(
-            np.zeros(n_pts, dtype=np.float64), offsets=partition.box_offsets
+
+class _NativeCPUSurfaceFarFieldBridge(_SurfaceFarFieldBridgeBase):
+    """Pure-CPU occupied-box List-2+ surface/curve bridge without OpenCL.
+
+    Exposes the same ``evaluate_values`` and ``evaluate_values_and_grads``
+    contract as :class:`SparseSurfaceFarFieldBridge` so
+    :class:`LocalBallLayerSolver` operates at arbitrary tree depth ``level >= 2``
+    with ``queue=None``.
+    """
+
+    def __init__(
+        self,
+        partition: BoxPartition,
+        *,
+        q_far: int,
+        kernel_type: KernelKind,
+        param: float = 0.0,
+    ) -> None:
+        self.dim = partition.dim
+        self.level = partition.level
+        self.q_far = int(q_far)
+        self.n_q_far = int(q_far**self.dim)
+        self.kernel_type: KernelKind = kernel_type
+        self.param = float(param)
+        self.is_complex_kernel = kernel_type == "helmholtz"
+
+        gl_x, _ = leggauss(self.q_far)
+        grids = np.meshgrid(*([gl_x] * self.dim), indexing="ij")
+        self.xi_gl = np.ascontiguousarray(
+            np.stack([g.ravel() for g in grids], axis=-1), dtype=np.float64
         )
-        kz = np.float64(0.0)
+        m_c2g, full_modes = _cheb_to_gl_transfer_matrix(
+            self.xi_gl, self.dim, self.q_far
+        )
+        self.m_c2g_t = np.ascontiguousarray(m_c2g.T, dtype=np.float64)
+        self.m_g2c_t = np.ascontiguousarray(m_c2g, dtype=np.float64)
+        self.mode_axes = tuple(
+            np.ascontiguousarray(full_modes[:, a], dtype=np.int32)
+            for a in range(self.dim)
+        )
+        self.val_tabs, self.deriv_tabs = _build_cheb_val_deriv_tables_c(
+            partition, self.q_far
+        )
 
-        def _interp_ch(u_real: np.ndarray) -> np.ndarray:
-            out = np.empty((n_pts, n_ch), dtype=np.float64)
-            for c in range(n_ch):
-                p_col = np.empty(n_pts, dtype=np.float64)
-                p_rows = Rows(p_col, offsets=partition.box_offsets)
-                if self.dim == 2:
-                    fn(
-                        self.val_tabs[0],
-                        self.val_tabs[1],
-                        w_dummy,
-                        partition.box_pids,
-                        self.mode_axes[0],
-                        self.mode_axes[1],
-                        kz,
-                        np.ascontiguousarray(u_real[c]),
-                        p_rows,
-                    )
-                else:
-                    fn(
-                        self.val_tabs[0],
-                        self.val_tabs[1],
-                        self.val_tabs[2],
-                        w_dummy,
-                        partition.box_pids,
-                        self.mode_axes[0],
-                        self.mode_axes[1],
-                        self.mode_axes[2],
-                        kz,
-                        np.ascontiguousarray(u_real[c]),
-                        p_rows,
-                    )
-                out[:, c] = p_col
-            return out
-
-        p_re = _interp_ch(np.real(u_c))
-        pot = (p_re + 1j * _interp_ch(np.imag(u_c))) if is_cplx else p_re
-        if is_1d:
-            pot = pot[:, 0]
-        return np.ascontiguousarray(pot), (time.perf_counter() - t0) * 1e3
-
-    def evaluate_values_and_grads(
+    def evaluate_modes(
         self, partition: BoxPartition, weights_sorted: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Evaluate values ``(n_pts, n_ch)`` and gradients ``(n_pts, dim, n_ch)``."""
-        t0 = time.perf_counter()
-        u_c = self.evaluate_modes(partition, weights_sorted)
-        n_ch = u_c.shape[0]
-        n_pts = len(partition.pts_sorted)
-        is_cplx = bool(np.iscomplexobj(u_c))
-        dt_out = np.complex128 if is_cplx else np.float64
-        vals = np.empty((n_pts, n_ch), dtype=dt_out)
-        grads = np.empty((n_pts, self.dim, n_ch), dtype=dt_out)
-        for c in range(n_ch):
-            vr, gr = _interp_cheb_grad_c(
-                partition,
-                self.mode_axes,
-                np.real(u_c[c]),
-                self.val_tabs,
-                self.deriv_tabs,
+    ) -> np.ndarray:
+        """Return far-field leaf Chebyshev modes of shape ``(n_ch, nb, n_q)``."""
+        w_2d = (
+            weights_sorted[:, None]
+            if weights_sorted.ndim == 1
+            else weights_sorted
+        )
+        n_ch = int(w_2d.shape[1])
+        is_cplx_w = bool(np.iscomplexobj(w_2d))
+        is_cplx_out = self.is_complex_kernel or is_cplx_w
+
+        w_re = np.ascontiguousarray(np.real(w_2d), dtype=np.float64)
+        q_gl_re = self._run_gemm_batch(
+            self._anterp_real_channels(partition, w_re), self.m_c2g_t
+        )
+        if is_cplx_w:
+            w_im = np.ascontiguousarray(np.imag(w_2d), dtype=np.float64)
+            q_gl_im = self._run_gemm_batch(
+                self._anterp_real_channels(partition, w_im), self.m_c2g_t
             )
-            if is_cplx:
-                vi, gi = _interp_cheb_grad_c(
-                    partition,
-                    self.mode_axes,
-                    np.imag(u_c[c]),
-                    self.val_tabs,
-                    self.deriv_tabs,
-                )
-                vals[:, c] = vr + 1j * vi
-                for a in range(self.dim):
-                    grads[:, a, c] = gr[a] + 1j * gi[a]
-            else:
-                vals[:, c] = vr
-                for a in range(self.dim):
-                    grads[:, a, c] = gr[a]
-        return vals, grads, (time.perf_counter() - t0) * 1e3
+            q_gl: np.ndarray = q_gl_re + 1j * q_gl_im
+        else:
+            q_gl = q_gl_re
+
+        nb = partition.n_boxes
+        nq = self.n_q_far
+        dim = self.dim
+        x_gl = (
+            partition.box_centers[:, None, :]
+            + (0.5 * partition.h) * self.xi_gl[None, :, :]
+        )
+        ijk = partition.box_ijk
+        # Transpose q_gl to (nb, nq, n_ch) so each box uses one BLAS GEMM
+        q_t = np.ascontiguousarray(np.moveaxis(q_gl, 0, -1))
+        u_t = np.zeros(
+            (nb, nq, n_ch), dtype=np.complex128 if is_cplx_out else np.float64
+        )
+        for bt in range(nb):
+            far_src = np.flatnonzero(
+                np.max(np.abs(ijk - ijk[bt]), axis=1) >= 2
+            )
+            if far_src.size == 0:
+                continue
+            src_pts = x_gl[far_src].reshape(-1, dim)
+            diff = x_gl[bt][:, None, :] - src_pts[None, :, :]
+            dist = np.linalg.norm(diff, axis=-1)
+            k_mat = eval_free_space_kernel(
+                dist,
+                dim=dim,
+                kernel_type=self.kernel_type,
+                param=self.param,
+            )
+            u_t[bt] = k_mat @ q_t[far_src].reshape(-1, n_ch)
+
+        u_gl = np.ascontiguousarray(np.moveaxis(u_t, -1, 0))
+        if is_cplx_out:
+            u_c_re = self._run_gemm_batch(
+                np.ascontiguousarray(np.real(u_gl)), self.m_g2c_t
+            )
+            u_c_im = self._run_gemm_batch(
+                np.ascontiguousarray(np.imag(u_gl)), self.m_g2c_t
+            )
+            return u_c_re + 1j * u_c_im
+        return self._run_gemm_batch(u_gl, self.m_g2c_t)
 

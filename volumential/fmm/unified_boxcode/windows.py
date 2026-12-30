@@ -525,7 +525,7 @@ def _build_compact_split(
     def eval_short_fn(r: np.ndarray) -> np.ndarray:
         r_arr = np.abs(np.asarray(r, dtype=np.float64))
         out = np.zeros_like(r_arr)
-        inside = (r_arr > 0.0) & (r_arr < r_cut)
+        inside = (r_arr < r_cut) if dim == 1 else ((r_arr > 0.0) & (r_arr < r_cut))
         if np.any(inside):
             ri = r_arr[inside]
             z = (2.0 / r_cut) * ri - 1.0
@@ -729,7 +729,7 @@ def _build_gaussian_rke_split(
     def eval_short_fn(r: np.ndarray) -> np.ndarray:
         r_arr = np.abs(np.asarray(r, dtype=np.float64))
         out = np.zeros_like(r_arr)
-        inside = (r_arr > 0.0) & (r_arr < r_cut)
+        inside = (r_arr < r_cut) if dim == 1 else ((r_arr > 0.0) & (r_arr < r_cut))
         if np.any(inside):
             ri = r_arr[inside]
             z = (2.0 / r_tab) * ri - 1.0
@@ -896,8 +896,8 @@ def select_window_parameters(
             poly_deg = 20
             q_far = 10
     elif digits <= 3.5:
-        r_cut_ratio = 0.75 if dim == 3 else 0.85
-        q_ord = (7 if dim == 3 else 8) + extra_q
+        r_cut_ratio = 0.85
+        q_ord = 8 + extra_q
         beta = 8.0
         poly_deg = 8
         q_far = 4

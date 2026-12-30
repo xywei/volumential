@@ -51,28 +51,38 @@ from volumential.fmm.unified_boxcode._local_ball_kernels_impl import (
     compile_cheb_grad_interp_c,  # noqa: F401
     compile_cheb_val_deriv_table_c,  # noqa: F401
     compile_direct_p2p_2d_laplace_mrhs_c,  # noqa: F401
+    compile_direct_p2p_2d_stokeslet_c,  # noqa: F401
+    compile_direct_p2p_2d_stokeslet_mrhs_c,  # noqa: F401
     compile_direct_p2p_3d_stokeslet_c,  # noqa: F401
     compile_direct_p2p_3d_stokeslet_mrhs_c,  # noqa: F401
     compile_direct_p2p_dl_3d_c,  # noqa: F401
     compile_local_ball_apply_2d_c,  # noqa: F401
     compile_local_ball_apply_2d_mrhs_c,  # noqa: F401
+    compile_local_ball_apply_2d_stokeslet_c,  # noqa: F401
+    compile_local_ball_apply_2d_stokeslet_mrhs_c,  # noqa: F401
     compile_local_ball_apply_3d_scalar_c,  # noqa: F401
     compile_local_ball_apply_3d_scalar_mrhs_c,  # noqa: F401
     compile_local_ball_apply_3d_stokeslet_c,  # noqa: F401
     compile_local_ball_apply_3d_stokeslet_mrhs_c,  # noqa: F401
     compile_local_ball_build_3d_scalar_c,  # noqa: F401
     compile_local_ball_build_3d_stokeslet_c,  # noqa: F401
+    compile_microcore_short_2d_stokeslet_c,  # noqa: F401
+    compile_microcore_short_2d_stokeslet_mrhs_c,  # noqa: F401
     compile_microcore_short_3d_stokeslet_c,  # noqa: F401
     compile_microcore_short_3d_stokeslet_mrhs_c,  # noqa: F401
     compile_qbx_p2qbxl_c,  # noqa: F401
     compile_qbx_p2qbxl_mrhs_c,  # noqa: F401
     deg_p1,  # noqa: F401
     direct_p2p_2d_laplace_mrhs_c_kernel,  # noqa: F401
+    direct_p2p_2d_stokeslet_c_kernel,  # noqa: F401
+    direct_p2p_2d_stokeslet_mrhs_c_kernel,  # noqa: F401
     direct_p2p_3d_stokeslet_c_kernel,  # noqa: F401
     direct_p2p_3d_stokeslet_mrhs_c_kernel,  # noqa: F401
     direct_p2p_dl_3d_c_kernel,  # noqa: F401
     local_ball_apply_2d_c_kernel,  # noqa: F401
     local_ball_apply_2d_mrhs_c_kernel,  # noqa: F401
+    local_ball_apply_2d_stokeslet_c_kernel,  # noqa: F401
+    local_ball_apply_2d_stokeslet_mrhs_c_kernel,  # noqa: F401
     local_ball_apply_3d_scalar_c_kernel,  # noqa: F401
     local_ball_apply_3d_scalar_mrhs_c_kernel,  # noqa: F401
     local_ball_apply_3d_stokeslet_c_kernel,  # noqa: F401
@@ -80,6 +90,8 @@ from volumential.fmm.unified_boxcode._local_ball_kernels_impl import (
     local_ball_build_3d_dl_c_kernel,  # noqa: F401
     local_ball_build_3d_sl_c_kernel,  # noqa: F401
     local_ball_build_3d_stokeslet_c_kernel,  # noqa: F401
+    microcore_short_2d_stokeslet_c_kernel,  # noqa: F401
+    microcore_short_2d_stokeslet_mrhs_c_kernel,  # noqa: F401
     microcore_short_3d_stokeslet_c_kernel,  # noqa: F401
     microcore_short_3d_stokeslet_mrhs_c_kernel,  # noqa: F401
     n_b,  # noqa: F401

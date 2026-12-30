@@ -215,7 +215,15 @@ def apply_direct_list1(
         (2.0 / (math.pi * math.pi)) if helm_use_rr else (2.0 / r_max2_3d)
     )
 
-    eps_r2_val = 1e-28 if min_r is None else max(1e-28, float(min_r) * float(min_r))
+    if dt_str == "float32":
+        eps_r2_base = max(1e-36, min(1e-28, (1e-6 * partition.h) ** 2))
+    else:
+        eps_r2_base = max(1e-300, min(1e-28, (1e-12 * partition.h) ** 2))
+    eps_r2_val = (
+        eps_r2_base
+        if min_r is None
+        else max(eps_r2_base, float(min_r) * float(min_r))
+    )
     eps_r2 = dt.type(eps_r2_val)
     one = dt.type(1.0)
     zero = dt.type(0.0)

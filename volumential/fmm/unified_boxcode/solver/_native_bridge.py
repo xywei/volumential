@@ -184,33 +184,41 @@ class _NativeCPUFarFieldBridge:
     ) -> tuple[np.ndarray, float]:
         """Evaluate exact List-2+ far field on *partition* purely on CPU."""
         t0 = time.perf_counter()
-        is_cplx_w = bool(np.iscomplexobj(w_sorted))
+        is_1d = w_sorted.ndim == 1
+        w_2d = w_sorted[:, None] if is_1d else w_sorted
+        n_rhs = int(w_2d.shape[1])
+        is_cplx_w = bool(np.iscomplexobj(w_2d))
         is_cplx_out = self.is_complex_kernel or is_cplx_w
         cheb_tabs = build_cheb_tables_c(partition, self.q_far)
-
-        w_re = np.ascontiguousarray(np.real(w_sorted), dtype=np.float64)
-        q_gl_re = self._run_gemm(
-            self._run_anterp_far(partition, w_re, cheb_tabs), self.m_c2g_t
-        )
-        if is_cplx_w:
-            w_im = np.ascontiguousarray(np.imag(w_sorted), dtype=np.float64)
-            q_gl_im = self._run_gemm(
-                self._run_anterp_far(partition, w_im, cheb_tabs), self.m_c2g_t
-            )
-            q_gl: np.ndarray = q_gl_re + 1j * q_gl_im
-        else:
-            q_gl = q_gl_re
 
         nb = partition.n_boxes
         nq = self.n_q_far
         dim = self.dim
+        q_gl = np.empty(
+            (nb, nq, n_rhs),
+            dtype=np.complex128 if is_cplx_w else np.float64,
+        )
+        for r in range(n_rhs):
+            w_re = np.ascontiguousarray(np.real(w_2d[:, r]), dtype=np.float64)
+            q_re_r = self._run_gemm(
+                self._run_anterp_far(partition, w_re, cheb_tabs), self.m_c2g_t
+            )
+            if is_cplx_w:
+                w_im = np.ascontiguousarray(np.imag(w_2d[:, r]), dtype=np.float64)
+                q_im_r = self._run_gemm(
+                    self._run_anterp_far(partition, w_im, cheb_tabs), self.m_c2g_t
+                )
+                q_gl[:, :, r] = q_re_r + 1j * q_im_r
+            else:
+                q_gl[:, :, r] = q_re_r
+
         x_gl = (
             partition.box_centers[:, None, :]
             + (0.5 * partition.h) * self.xi_gl[None, :, :]
         )
         ijk = partition.box_ijk
         u_gl = np.zeros(
-            (nb, nq), dtype=np.complex128 if is_cplx_out else np.float64
+            (nb, nq, n_rhs), dtype=np.complex128 if is_cplx_out else np.float64
         )
 
         for bt in range(nb):
@@ -228,24 +236,31 @@ class _NativeCPUFarFieldBridge:
                 kernel_type=self.kernel_type,
                 param=self.kernel_param,
             )
-            u_gl[bt] = k_mat @ q_gl[far_src].ravel()
+            u_gl[bt] = k_mat @ q_gl[far_src].reshape(-1, n_rhs)
 
-        if is_cplx_out:
-            u_c_re = self._run_gemm(
-                np.ascontiguousarray(np.real(u_gl), dtype=np.float64),
-                self.m_g2c_t,
-            )
-            u_c_im = self._run_gemm(
-                np.ascontiguousarray(np.imag(u_gl), dtype=np.float64),
-                self.m_g2c_t,
-            )
-            pot_far: np.ndarray = self._run_interp_far(
-                partition, u_c_re, cheb_tabs
-            ) + 1j * self._run_interp_far(partition, u_c_im, cheb_tabs)
-        else:
-            u_c = self._run_gemm(
-                np.ascontiguousarray(u_gl, dtype=np.float64), self.m_g2c_t
-            )
-            pot_far = self._run_interp_far(partition, u_c, cheb_tabs)
+        n_pts = len(partition.pts_sorted)
+        pot_out = np.empty(
+            (n_pts, n_rhs), dtype=np.complex128 if is_cplx_out else np.float64
+        )
+        for r in range(n_rhs):
+            if is_cplx_out:
+                u_c_re = self._run_gemm(
+                    np.ascontiguousarray(np.real(u_gl[:, :, r]), dtype=np.float64),
+                    self.m_g2c_t,
+                )
+                u_c_im = self._run_gemm(
+                    np.ascontiguousarray(np.imag(u_gl[:, :, r]), dtype=np.float64),
+                    self.m_g2c_t,
+                )
+                pot_out[:, r] = self._run_interp_far(
+                    partition, u_c_re, cheb_tabs
+                ) + 1j * self._run_interp_far(partition, u_c_im, cheb_tabs)
+            else:
+                u_c = self._run_gemm(
+                    np.ascontiguousarray(u_gl[:, :, r], dtype=np.float64),
+                    self.m_g2c_t,
+                )
+                pot_out[:, r] = self._run_interp_far(partition, u_c, cheb_tabs)
 
-        return pot_far, (time.perf_counter() - t0) * 1e3
+        pot_far = pot_out[:, 0] if is_1d else pot_out
+        return np.ascontiguousarray(pot_far), (time.perf_counter() - t0) * 1e3

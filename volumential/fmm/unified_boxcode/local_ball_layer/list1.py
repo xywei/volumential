@@ -11,9 +11,13 @@ from scipy.spatial import KDTree as cKDTree
 
 from volumential.fmm.unified_boxcode._local_ball_kernels import (
     compile_direct_p2p_2d_laplace_mrhs_c,
+    compile_direct_p2p_2d_stokeslet_c,
+    compile_direct_p2p_2d_stokeslet_mrhs_c,
     compile_direct_p2p_3d_stokeslet_c,
     compile_direct_p2p_3d_stokeslet_mrhs_c,
     compile_direct_p2p_dl_3d_c,
+    compile_microcore_short_2d_stokeslet_c,
+    compile_microcore_short_2d_stokeslet_mrhs_c,
     compile_microcore_short_3d_stokeslet_c,
     compile_microcore_short_3d_stokeslet_mrhs_c,
 )
@@ -79,13 +83,67 @@ def _apply_direct_stokeslet_list1(
     *,
     min_r: float | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Zero-gather AVX-512 3D Stokeslet direct List-1 P2P with ``r_ball`` mask."""
+    """Zero-gather AVX-512 2D/3D Stokeslet direct List-1 P2P with ``r_ball`` mask."""
     t0 = time.perf_counter()
+    dim = partition.dim
     cg = partition.direct_chunks
     blk = cg.blk
     eps_r2 = max(1e-28, 0.0 if min_r is None else float(min_r) * float(min_r))
     c_idx = cg.pt_to_slot // blk
     l_idx = cg.pt_to_slot % blk
+
+    if dim == 2:
+        if f_sorted.ndim == 3:
+            n_rhs = int(f_sorted.shape[2])
+            cfx = np.zeros((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            cfy = np.zeros((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            cfx[c_idx, :, l_idx] = f_sorted[:, 0, :]
+            cfy[c_idx, :, l_idx] = f_sorted[:, 1, :]
+            ux = np.empty((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            uy = np.empty((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            compile_direct_p2p_2d_stokeslet_mrhs_c(blk, "float64")(
+                cg.chunk_axes[0],
+                cg.chunk_axes[1],
+                cfx,
+                cfy,
+                cg.chunk_nbrs,
+                np.float64(1.0 / (4.0 * math.pi)),
+                np.float64(-0.5),
+                np.float64(eps_r2),
+                np.float64(1.0),
+                np.float64(0.0),
+                ux,
+                uy,
+            )
+            out = np.empty_like(f_sorted, dtype=np.float64)
+            out[:, 0, :] = ux[c_idx, :, l_idx]
+            out[:, 1, :] = uy[c_idx, :, l_idx]
+            return out, (time.perf_counter() - t0) * 1e3
+
+        cfx_f = np.zeros(cg.n_chunks * blk, dtype=np.float64)
+        cfy_f = np.zeros(cg.n_chunks * blk, dtype=np.float64)
+        cfx_f[cg.pt_to_slot] = f_sorted[:, 0]
+        cfy_f[cg.pt_to_slot] = f_sorted[:, 1]
+        ux_2d = np.empty((cg.n_chunks, blk), dtype=np.float64)
+        uy_2d = np.empty((cg.n_chunks, blk), dtype=np.float64)
+        compile_direct_p2p_2d_stokeslet_c(blk, "float64")(
+            cg.chunk_axes[0],
+            cg.chunk_axes[1],
+            cfx_f.reshape(cg.n_chunks, blk),
+            cfy_f.reshape(cg.n_chunks, blk),
+            cg.chunk_nbrs,
+            np.float64(1.0 / (4.0 * math.pi)),
+            np.float64(-0.5),
+            np.float64(eps_r2),
+            np.float64(1.0),
+            np.float64(0.0),
+            ux_2d,
+            uy_2d,
+        )
+        out = np.empty_like(f_sorted, dtype=np.float64)
+        out[:, 0] = ux_2d.ravel()[cg.pt_to_slot]
+        out[:, 1] = uy_2d.ravel()[cg.pt_to_slot]
+        return out, (time.perf_counter() - t0) * 1e3
 
     if f_sorted.ndim == 3:
         n_rhs = int(f_sorted.shape[2])
@@ -159,28 +217,27 @@ def _apply_proxy_stokeslet_list1(
     val_tabs: tuple[np.ndarray, ...],
     deriv_tabs: tuple[np.ndarray, ...],
 ) -> tuple[np.ndarray, float]:
-    """Evaluate 3D Stokeslet List-1 via 4-Laplace ``pswf0`` proxy + micro-core."""
+    """Evaluate 2D/3D Stokeslet List-1 via ``(d+1)``-Laplace proxy + micro-core."""
     t0 = time.perf_counter()
+    dim = partition.dim
     pts = partition.pts_sorted
     is_mrhs = f_sorted.ndim == 3
     n_pts = len(pts)
     n_rhs = int(f_sorted.shape[2]) if is_mrhs else 1
-    f_3d = f_sorted[:, :, None] if not is_mrhs else f_sorted  # (N, 3, K)
+    f_3d = f_sorted[:, :, None] if not is_mrhs else f_sorted  # (N, dim, K)
+    n_ch_per_rhs = dim + 1
 
-    # 1. Build 4 scalar Laplace channels per RHS: (fx, fy, fz, y . f)
-    ydotf = (
-        pts[:, 0:1] * f_3d[:, 0, :]
-        + pts[:, 1:2] * f_3d[:, 1, :]
-        + pts[:, 2:3] * f_3d[:, 2, :]
-    )
-    ch_w = np.empty((n_pts, 4 * n_rhs), dtype=np.float64)
+    # 1. Build (d+1) scalar Laplace channels per RHS: (f_0, ..., f_{d-1}, y . f)
+    ydotf = np.zeros((n_pts, n_rhs), dtype=np.float64)
+    for a in range(dim):
+        ydotf += pts[:, a : a + 1] * f_3d[:, a, :]
+    ch_w = np.empty((n_pts, n_ch_per_rhs * n_rhs), dtype=np.float64)
     for r in range(n_rhs):
-        ch_w[:, 4 * r + 0] = f_3d[:, 0, r]
-        ch_w[:, 4 * r + 1] = f_3d[:, 1, r]
-        ch_w[:, 4 * r + 2] = f_3d[:, 2, r]
-        ch_w[:, 4 * r + 3] = ydotf[:, r]
+        for a in range(dim):
+            ch_w[:, n_ch_per_rhs * r + a] = f_3d[:, a, r]
+        ch_w[:, n_ch_per_rhs * r + dim] = ydotf[:, r]
 
-    # 2. Smooth proxy-volume List-1 orbits on all 4*K scalar Laplace channels
+    # 2. Smooth proxy-volume List-1 orbits on all (d+1)*K scalar Laplace channels
     q_all = np.stack(
         [
             _run_anterp_real(
@@ -192,7 +249,7 @@ def _apply_proxy_stokeslet_list1(
                 transform="cpu",
                 cheb_tables=val_tabs,
             )
-            for c in range(4 * n_rhs)
+            for c in range(n_ch_per_rhs * n_rhs)
         ],
         axis=0,
     )
@@ -200,48 +257,133 @@ def _apply_proxy_stokeslet_list1(
         q_all, plan, "re", backend="loopty-c", queue=None, transform="cpu"
     )
 
-    # 3. Recombine exact smooth Stokeslet from 4-Laplace values & gradients:
+    # 3. Recombine exact smooth Stokeslet from (d+1)-Laplace values & gradients:
     #    u_a^smooth = 0.5*(Phi_a - k0*f_a) - 0.5*sum_b x_b d_a Phi_b + 0.5*d_a Psi
     k0 = float(np.real(plan.window.k_smooth_zero))
-    u_smooth = np.empty((n_pts, 3, n_rhs), dtype=np.float64)
+    u_smooth = np.empty((n_pts, dim, n_rhs), dtype=np.float64)
     for r in range(n_rhs):
-        v0, g0 = _interp_cheb_grad_c(
-            partition, plan.mode_axes, u_modes[4 * r + 0], val_tabs, deriv_tabs
-        )
-        v1, g1 = _interp_cheb_grad_c(
-            partition, plan.mode_axes, u_modes[4 * r + 1], val_tabs, deriv_tabs
-        )
-        v2, g2 = _interp_cheb_grad_c(
-            partition, plan.mode_axes, u_modes[4 * r + 2], val_tabs, deriv_tabs
-        )
-        _, g3 = _interp_cheb_grad_c(
-            partition, plan.mode_axes, u_modes[4 * r + 3], val_tabs, deriv_tabs
-        )
-        vals_phi = (v0, v1, v2)
-        for a in range(3):
-            u_smooth[:, a, r] = 0.5 * (
-                (vals_phi[a] - k0 * f_3d[:, a, r])
-                - (
-                    pts[:, 0] * g0[a]
-                    + pts[:, 1] * g1[a]
-                    + pts[:, 2] * g2[a]
-                )
-                + g3[a]
+        vals_phi: list[np.ndarray] = []
+        grads_phi: list[tuple[np.ndarray, ...]] = []
+        for b in range(dim):
+            vb, gb = _interp_cheb_grad_c(
+                partition,
+                plan.mode_axes,
+                u_modes[n_ch_per_rhs * r + b],
+                val_tabs,
+                deriv_tabs,
             )
-
-    # 4. Short-range r < r_cut Stokeslet micro-core Horner P2P:
-    #    P(u) = poly_coeffs, Q(u) = P(u) - u * P'(u)
-    poly_p = np.ascontiguousarray(plan.window.poly_coeffs, dtype=np.float64)
-    deg_p1 = len(poly_p)
-    poly_q = poly_p.copy()
-    for d in range(1, deg_p1):
-        poly_q[d] = (1.0 - float(d)) * poly_p[d]
+            vals_phi.append(vb)
+            grads_phi.append(gb)
+        _, g_psi = _interp_cheb_grad_c(
+            partition,
+            plan.mode_axes,
+            u_modes[n_ch_per_rhs * r + dim],
+            val_tabs,
+            deriv_tabs,
+        )
+        for a in range(dim):
+            x_dot_g = sum(pts[:, b] * grads_phi[b][a] for b in range(dim))
+            u_smooth[:, a, r] = 0.5 * (
+                (vals_phi[a] - k0 * f_3d[:, a, r]) - x_dot_g + g_psi[a]
+            )
 
     sc = plan.subcell
     cg = sc.micro_chunks
     blk = cg.blk
     c_idx = cg.pt_to_slot // blk
     l_idx = cg.pt_to_slot % blk
+
+    # 4a. 2D short-range r < r_cut Stokeslet micro-core Horner P2P (zero sqrt)
+    if dim == 2:
+        assert plan.window.poly_coeffs_aux is not None
+        poly_reg = np.ascontiguousarray(
+            plan.window.poly_coeffs_aux, dtype=np.float64
+        )
+        deg_p1 = len(poly_reg)
+        poly_dreg = np.zeros(deg_p1, dtype=np.float64)
+        poly_dreg[:-1] = poly_reg[1:] * np.arange(1, deg_p1, dtype=np.float64)
+        if is_mrhs:
+            f_c = np.ascontiguousarray(f_3d[sc.order_c], dtype=np.float64)
+            u_c = np.ascontiguousarray(u_smooth[sc.order_c], dtype=np.float64)
+            cfx = np.zeros((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            cfy = np.zeros((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            ux = np.zeros((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            uy = np.zeros((cg.n_chunks, n_rhs, blk), dtype=np.float64)
+            cfx[c_idx, :, l_idx] = f_c[:, 0, :]
+            cfy[c_idx, :, l_idx] = f_c[:, 1, :]
+            ux[c_idx, :, l_idx] = u_c[:, 0, :]
+            uy[c_idx, :, l_idx] = u_c[:, 1, :]
+            compile_microcore_short_2d_stokeslet_mrhs_c(deg_p1, blk, "float64")(
+                cg.chunk_axes[0],
+                cg.chunk_axes[1],
+                cfx,
+                cfy,
+                cg.chunk_nbrs,
+                poly_reg,
+                poly_dreg,
+                np.float64(plan.r_cut * plan.r_cut),
+                np.float64(1.0 / (plan.r_cut * plan.r_cut)),
+                np.float64(1.0 / (4.0 * math.pi)),
+                np.float64(0.5),
+                np.float64(1e-28),
+                np.float64(1.0),
+                np.float64(0.0),
+                ux,
+                uy,
+            )
+            out_c = np.empty_like(u_c)
+            out_c[:, 0, :] = ux[c_idx, :, l_idx]
+            out_c[:, 1, :] = uy[c_idx, :, l_idx]
+            return (
+                np.ascontiguousarray(out_c[sc.inv_order_c], dtype=np.float64),
+                (time.perf_counter() - t0) * 1e3,
+            )
+
+        f_c1 = np.ascontiguousarray(f_3d[sc.order_c, :, 0], dtype=np.float64)
+        u_c1 = np.ascontiguousarray(u_smooth[sc.order_c, :, 0], dtype=np.float64)
+        cfx_f = np.zeros(cg.n_chunks * blk, dtype=np.float64)
+        cfy_f = np.zeros(cg.n_chunks * blk, dtype=np.float64)
+        ux_f = np.zeros(cg.n_chunks * blk, dtype=np.float64)
+        uy_f = np.zeros(cg.n_chunks * blk, dtype=np.float64)
+        cfx_f[cg.pt_to_slot] = f_c1[:, 0]
+        cfy_f[cg.pt_to_slot] = f_c1[:, 1]
+        ux_f[cg.pt_to_slot] = u_c1[:, 0]
+        uy_f[cg.pt_to_slot] = u_c1[:, 1]
+        ux_2d = ux_f.reshape(cg.n_chunks, blk)
+        uy_2d = uy_f.reshape(cg.n_chunks, blk)
+        compile_microcore_short_2d_stokeslet_c(deg_p1, blk, "float64")(
+            cg.chunk_axes[0],
+            cg.chunk_axes[1],
+            cfx_f.reshape(cg.n_chunks, blk),
+            cfy_f.reshape(cg.n_chunks, blk),
+            cg.chunk_nbrs,
+            poly_reg,
+            poly_dreg,
+            np.float64(plan.r_cut * plan.r_cut),
+            np.float64(1.0 / (plan.r_cut * plan.r_cut)),
+            np.float64(1.0 / (4.0 * math.pi)),
+            np.float64(0.5),
+            np.float64(1e-28),
+            np.float64(1.0),
+            np.float64(0.0),
+            ux_2d,
+            uy_2d,
+        )
+        out_c1 = np.empty((n_pts, 2), dtype=np.float64)
+        out_c1[:, 0] = ux_2d.ravel()[cg.pt_to_slot]
+        out_c1[:, 1] = uy_2d.ravel()[cg.pt_to_slot]
+        return (
+            np.ascontiguousarray(out_c1[sc.inv_order_c], dtype=np.float64),
+            (time.perf_counter() - t0) * 1e3,
+        )
+
+    # 4b. 3D short-range r < r_cut Stokeslet micro-core Horner P2P:
+    #    P(u) = poly_coeffs, Q(u) = P(u) - u * P'(u)
+    poly_p = np.ascontiguousarray(plan.window.poly_coeffs, dtype=np.float64)
+    deg_p1 = len(poly_p)
+    poly_q = poly_p.copy()
+    for d in range(1, deg_p1):
+        poly_q[d] = (1.0 - float(d)) * poly_p[d]
 
     if is_mrhs:
         f_c = np.ascontiguousarray(f_3d[sc.order_c], dtype=np.float64)
