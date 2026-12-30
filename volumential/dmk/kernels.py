@@ -201,8 +201,8 @@ def _composite_gl_nodes(
         length = b - a
         if length <= 0.0:
             continue
-        n_osc = max(1, math.ceil(length * max(k_max, 1.0) / 20.0))
-        n_scl = max(1, math.ceil(length / max(6.0 * sigma_scale, 1e-12)))
+        n_osc = max(1, math.ceil(length * max(k_max, 0.0) / 20.0))
+        n_scl = max(1, math.ceil(length / max(6.0 * sigma_scale, 1e-300)))
         n_sub = max(n_osc, min(n_scl, 64))
         edges = np.linspace(a, b, n_sub + 1)
         left, right = edges[:-1, None], edges[1:, None]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import weakref
 from contextlib import nullcontext
 from typing import Any, Literal
 
@@ -205,7 +206,7 @@ def drive_volume_fmm(
     tree = getattr(traversal, "tree", None)
     guard_cache = getattr(wrangler, "_coincident_tree_guard_cache", None)
     if guard_cache is None:
-        guard_cache = {}
+        guard_cache = weakref.WeakKeyDictionary()
         wrangler._coincident_tree_guard_cache = guard_cache
     if tree is not None and not getattr(tree, "sources_are_targets", False):
         _maybe_guard_coincident_source_target_tree(tree, queue, cache=guard_cache)

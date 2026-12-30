@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -224,13 +225,29 @@ def _scalar_kernel_arg_value(val: Any) -> Any:
 
 
 def _freeze_cache_key_value(val: Any) -> Hashable:
-    """Return a hashable representation of a scalar or tuple kernel argument."""
+    """Return a deterministic hashable representation of a kernel argument."""
     scalar = _scalar_kernel_arg_value(val)
     if isinstance(scalar, (int, float, complex, str, bytes, bool, type(None))):
         return scalar
     if isinstance(scalar, np.generic):
         return scalar.item()
-    return (type(scalar).__name__, id(scalar))
+    if isinstance(scalar, np.ndarray):
+        arr = np.ascontiguousarray(scalar)
+        digest = hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest()
+        return ("ndarray", arr.dtype.str, arr.shape, digest)
+    if isinstance(scalar, (tuple, list)):
+        return (
+            type(scalar).__name__,
+            tuple(_freeze_cache_key_value(item) for item in scalar),
+        )
+    if isinstance(scalar, (frozenset, set)):
+        frozen_items = (_freeze_cache_key_value(item) for item in scalar)
+        return ("set", tuple(sorted(frozen_items, key=repr)))
+    try:
+        hash(scalar)
+    except TypeError:
+        return (type(scalar).__name__, repr(scalar))
+    return (type(scalar).__name__, scalar)
 
 
 def _generic_table_cache_name(

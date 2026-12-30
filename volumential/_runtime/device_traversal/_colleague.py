@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
+import weakref
 from collections.abc import Iterator
 from dataclasses import (
     dataclass,
@@ -128,8 +130,8 @@ class ColleagueTable:
     build_seconds: float
     queue: Any | None = None
     transform: str = "auto"
-    _dev_cache: dict[int, dict[str, Any]] = field(
-        default_factory=dict, init=False, repr=False
+    _dev_cache: weakref.WeakKeyDictionary[Any, dict[str, Any]] = field(
+        default_factory=weakref.WeakKeyDictionary, init=False, repr=False
     )
 
     @property
@@ -144,8 +146,11 @@ class ColleagueTable:
 
     def _device_bufs(self, queue: Any) -> dict[str, Any]:
         """Return cached OpenCL device buffers for zero-CSR colleague queries."""
-        cid = id(queue.context)
-        cached = self._dev_cache.get(cid)
+        ctx = queue.context
+        try:
+            cached = self._dev_cache.get(ctx)
+        except TypeError:
+            cached = None
         if cached is not None:
             return cached
         pcol_l2, coct_l2 = _colleague_list2_lut(self.dim)
@@ -160,7 +165,8 @@ class ColleagueTable:
             "pcol_l2": to_device(queue, pcol_l2),
             "coct_l2": to_device(queue, coct_l2),
         }
-        self._dev_cache[cid] = bufs
+        with contextlib.suppress(TypeError):
+            self._dev_cache[ctx] = bufs
         return bufs
 
     def _resolve_query_backend(

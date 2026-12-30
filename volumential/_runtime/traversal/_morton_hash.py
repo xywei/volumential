@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,8 +48,8 @@ class MortonHashTable:
     ht_vals: np.ndarray
     box_keys: np.ndarray
     morton_order: np.ndarray
-    _dev_cache: dict[int, dict[str, Any]] = field(
-        default_factory=dict, init=False, repr=False
+    _dev_cache: weakref.WeakKeyDictionary[Any, dict[str, Any]] = field(
+        default_factory=weakref.WeakKeyDictionary, init=False, repr=False
     )
 
     @property
@@ -59,8 +61,11 @@ class MortonHashTable:
         self, geom: NativeTreeGeometry, queue: Any
     ) -> dict[str, Any]:
         """Return cached OpenCL device buffers for this hash table and geometry."""
-        ctx_id = id(queue.context)
-        cached = self._dev_cache.get(ctx_id)
+        ctx = queue.context
+        try:
+            cached = self._dev_cache.get(ctx)
+        except TypeError:
+            cached = None
         if cached is not None:
             return cached
         coords = geom.box_coords.astype(np.int32, copy=False)
@@ -84,7 +89,8 @@ class MortonHashTable:
         }
         if self.dim == 3:
             bufs["box_cz"] = to_device(queue, np.ascontiguousarray(coords[:, 2]))
-        self._dev_cache[ctx_id] = bufs
+        with contextlib.suppress(TypeError):
+            self._dev_cache[ctx] = bufs
         return bufs
 
     def _lookup_keys_dev(
@@ -100,7 +106,10 @@ class MortonHashTable:
     ) -> Any:
         """Run ``morton_hash_lookup_kernel`` on device buffers and return output."""
         if ht_keys_dev is None or ht_vals_dev is None:
-            cached = self._dev_cache.get(id(queue.context))
+            try:
+                cached = self._dev_cache.get(queue.context)
+            except TypeError:
+                cached = None
             if cached is not None:
                 ht_keys_dev, ht_vals_dev = cached["ht_keys"], cached["ht_vals"]
             else:

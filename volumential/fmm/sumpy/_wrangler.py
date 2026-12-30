@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+import weakref
 from typing import Any
 
 import numpy as np
@@ -236,7 +237,12 @@ class FPNDSumpyExpansionWrangler(
 
         tree = traversal.tree
         cached = getattr(self, "_source_only_fmm_context", None)
-        if cached is not None and cached[0] is queue and cached[1] == id(tree):
+        if (
+            cached is not None
+            and cached[0] is queue
+            and cached[1] is not None
+            and cached[1]() is tree
+        ):
             return cached[2], cached[3]
 
         clone_fn = _current_clone_source_side_tree_as_targets()
@@ -335,9 +341,13 @@ class FPNDSumpyExpansionWrangler(
                 )
 
         source_wrangler = type(self)(**ctor_kwargs)
+        try:
+            tree_ref: weakref.ref[Any] | None = weakref.ref(tree)
+        except TypeError:
+            tree_ref = None
         self._source_only_fmm_context = (
             queue,
-            id(tree),
+            tree_ref,
             source_traversal,
             source_wrangler,
         )

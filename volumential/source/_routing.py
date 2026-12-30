@@ -256,7 +256,7 @@ def _interpolate_impl(
     else:
         is_discr = isinstance(targets, Discretization)
         routing = (
-            self._get_target_routing(actx, ("interpolate", id(targets)), targets)
+            self._get_target_routing(actx, "interpolate", targets)
             if hasattr(targets, "nodes") and callable(targets.nodes)
             else self._build_target_routing_from_coords(
                 actx.queue, self._extract_target_coords_host(actx, targets)

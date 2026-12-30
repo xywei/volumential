@@ -332,6 +332,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         self._tree: Any = None
         self._traversal: Any = None
         self._table_cache: dict[tuple[Any, ...], Any] = {}
+        self._table_cache_warnings: dict[
+            tuple[Any, ...], list[tuple[str, type[Warning]]]
+        ] = {}
         self._solver_cache: dict[tuple[Any, ...], Any] = {}
         self._target_routing_cache: dict[
             int, tuple[weakref.ref[Any], _TargetRoutingEntry]

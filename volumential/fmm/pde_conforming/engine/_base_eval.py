@@ -8,6 +8,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from volumential._runtime import gather_leaf_particles, tensor_contract_nd
+from volumential._runtime.device import (
+    _array_layout_cache_token,
+    _weak_cache_get,
+    _weak_cache_put,
+)
 from volumential._runtime.precision import (
     per_box_rescale_device,
     per_box_unscale_device,
@@ -466,9 +471,9 @@ def _get_batch_box_indices_impl(
     """Expand box index map ``base_idx`` to interleaved ``(b, k) -> base_idx[b]*K + k``."""
     if base_idx_dev is None:
         return self._get_box_range(n_boxes * n_rhs)
-    key = (id(base_idx_dev), int(n_boxes), int(n_rhs))
-    cached = self._batch_idx_cache.get(key)
-    if cached is not None:
+    key = (_array_layout_cache_token(base_idx_dev), int(n_boxes), int(n_rhs))
+    hit, cached = _weak_cache_get(self._batch_idx_cache, key)
+    if hit:
         return cached
     _, cla = _require_pyopencl()
     queue = self.wrangler.queue
@@ -478,7 +483,7 @@ def _get_batch_box_indices_impl(
         + np.arange(n_rhs, dtype=np.int64)[None, :]
     ).ravel()
     arr_dev = cla.to_device(queue, _compact_index_array(expanded))
-    self._batch_idx_cache[key] = arr_dev
+    _weak_cache_put(self._batch_idx_cache, key, arr_dev, (base_idx_dev,))
     return arr_dev
 
 
@@ -486,15 +491,15 @@ def _get_batch_box_scales_impl(
     self, base_scale_dev: pyopencl.array.Array, n_rhs: int
 ) -> pyopencl.array.Array:
     """Repeat per-box scale vector across ``n_rhs`` contiguous RHS slots."""
-    key = (id(base_scale_dev), int(n_rhs))
-    cached = self._batch_scale_cache.get(key)
-    if cached is not None:
+    key = (_array_layout_cache_token(base_scale_dev), int(n_rhs))
+    hit, cached = _weak_cache_get(self._batch_scale_cache, key)
+    if hit:
         return cached
     _, cla = _require_pyopencl()
     queue = self.wrangler.queue
     rep = np.repeat(base_scale_dev.get(queue=queue), int(n_rhs))
     arr_dev = cla.to_device(queue, np.ascontiguousarray(rep))
-    self._batch_scale_cache[key] = arr_dev
+    _weak_cache_put(self._batch_scale_cache, key, arr_dev, (base_scale_dev,))
     return arr_dev
 
 

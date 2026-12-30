@@ -131,10 +131,11 @@ def _wedge_opposite_kernel(
     for Neumann (``K~ = 2K'``) returns ``-r_s * sin(om) / (pi * |d|^2)``.
     """
     sin_om = math.sin(opening_angle)
-    cos_om = math.cos(opening_angle)
+    sin_half = math.sin(0.5 * opening_angle)
     rt = r_tgt[:, None]
     rs = r_src[None, :]
-    r2 = rt * rt + rs * rs - 2.0 * rt * rs * cos_om
+    diff = rt - rs
+    r2 = diff * diff + (4.0 * sin_half * sin_half) * rt * rs
     if kind == "dirichlet":
         return (sin_om / math.pi) * (rt / r2)
     return -(sin_om / math.pi) * (rs / r2)

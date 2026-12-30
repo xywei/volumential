@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -314,13 +315,19 @@ def _looks_like_coincident_source_target_setup(tree: Any, queue: Any) -> bool:
 
 
 def _maybe_guard_coincident_source_target_tree(
-    tree: Any, queue: Any, cache: dict[int, bool] | None = None
+    tree: Any, queue: Any, cache: MutableMapping[Any, bool] | None = None
 ) -> bool:
-    looks = cache.get(id(tree)) if cache is not None else None
+    looks: bool | None = None
+    if cache is not None:
+        try:
+            looks = cache.get(tree)
+        except TypeError:
+            looks = None
     if looks is None:
         looks = _looks_like_coincident_source_target_setup(tree, queue)
         if cache is not None:
-            cache[id(tree)] = looks
+            with contextlib.suppress(TypeError):
+                cache[tree] = looks
     if not looks:
         return False
 

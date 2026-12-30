@@ -286,7 +286,7 @@ def build_hypersingular_multigrid(
     cproj_cache: dict[
         str,
         tuple[
-            tuple[int, ...],
+            tuple[np.ndarray, ...],
             np.ndarray,
             np.ndarray,
             np.ndarray,
@@ -309,9 +309,13 @@ def build_hypersingular_multigrid(
         np.ndarray,
     ]:
         assert lib_c_hyp is not None and c_csr_pack is not None
-        q_ids = tuple(id(q) for q in q_list)
+        q_tuple = tuple(q_list)
         cached = cproj_cache.get("cur")
-        if cached is not None and cached[0] == q_ids:
+        if (
+            cached is not None
+            and len(cached[0]) == len(q_tuple)
+            and all(a is b for a, b in zip(cached[0], q_tuple, strict=True))
+        ):
             return (
                 cached[1],
                 cached[2],
@@ -377,7 +381,7 @@ def build_hypersingular_multigrid(
             int(cfg.n_threads),
         )
         cproj_cache["cur"] = (
-            q_ids,
+            q_tuple,
             l_ranks,
             q_offs,
             q_flat,

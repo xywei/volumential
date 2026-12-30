@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from volumential._runtime.device import _WeakCacheDict
 from volumential._runtime.native_c_backend import SolverCalls
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
@@ -105,8 +106,8 @@ class BasePDEConformingEngine:
         self._pending_h_accum_batch: list[Any] | None = None
         self._cached_src_raw_batch: Any = None
         self._cached_src_act_batch: Any = None
-        self._batch_idx_cache: dict[tuple[Any, ...], pyopencl.array.Array] = {}
-        self._batch_scale_cache: dict[tuple[Any, ...], pyopencl.array.Array] = {}
+        self._batch_idx_cache: _WeakCacheDict = _WeakCacheDict()
+        self._batch_scale_cache: _WeakCacheDict = _WeakCacheDict()
         self._nc_host_ready: bool = False
         self._nc_scratch: Any = None
         self._nc_own_calls = SolverCalls()

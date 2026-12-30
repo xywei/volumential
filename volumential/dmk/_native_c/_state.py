@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -347,22 +348,25 @@ class _BoxDMKLocalNativeCState:
         self.inv_h2 = np.ascontiguousarray(to_host(queue, local_eval._inv_h2_dev))
         self.tail_gammas = _to_host_tuple(queue, local_eval._tail_gammas_dev) or ()
         self._inv_gl_weights_tree_host: np.ndarray | None = None
-        self._inv_gl_weights_owner_id: int | None = None
+        self._inv_gl_weights_owner_ref: weakref.ref[Any] | None = None
         self.scratch = HostScratchPool()
 
     def get_inv_gl_weights_tree(self, local_eval: Any, solver: Any) -> np.ndarray:
         """Return cached host inverse canonical GL weights in tree order."""
-        owner_id = id(solver)
         if (
             self._inv_gl_weights_tree_host is not None
-            and self._inv_gl_weights_owner_id == owner_id
+            and self._inv_gl_weights_owner_ref is not None
+            and self._inv_gl_weights_owner_ref() is solver
         ):
             return self._inv_gl_weights_tree_host
         inv_dev = local_eval._get_inv_gl_weights_tree_dev(solver, solver.queue)
         self._inv_gl_weights_tree_host = np.ascontiguousarray(
             to_host(solver.queue, inv_dev), dtype=local_eval.real_dtype
         )
-        self._inv_gl_weights_owner_id = owner_id
+        try:
+            self._inv_gl_weights_owner_ref = weakref.ref(solver)
+        except TypeError:
+            self._inv_gl_weights_owner_ref = None
         return self._inv_gl_weights_tree_host
 
 

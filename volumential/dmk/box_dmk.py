@@ -11,6 +11,7 @@ precomputed heat-semigroup asymptotic tail correction.
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -630,14 +631,17 @@ class BoxDMKLocalEvaluator:
         self._inv_leaf_vol_scales_host = (1.0 / ((0.5 * leaf_extents) ** self.dim)).astype(real_dtype)
         self._inv_w_nd_flat_host = (1.0 / w_nd.ravel()).astype(real_dtype)
         self._inv_gl_weights_tree_dev: Any | None = None
-        self._inv_gl_weights_tree_owner_id: int | None = None
+        self._inv_gl_weights_tree_owner_ref: weakref.ref[Any] | None = None
 
     def _get_inv_gl_weights_tree_dev(
         self, solver: DMKBoxTreeSolver, queue: cl.CommandQueue | None
     ) -> Any:
         """Build and cache tree-order inverse canonical GL weights for *solver*."""
-        owner_id = id(solver)
-        if self._inv_gl_weights_tree_dev is not None and self._inv_gl_weights_tree_owner_id == owner_id:
+        if (
+            self._inv_gl_weights_tree_dev is not None
+            and self._inv_gl_weights_tree_owner_ref is not None
+            and self._inv_gl_weights_tree_owner_ref() is solver
+        ):
             return self._inv_gl_weights_tree_dev
         uniform_meta = getattr(solver, "_uniform_leaf_meta", None)
         if uniform_meta is not None:
@@ -663,7 +667,10 @@ class BoxDMKLocalEvaluator:
                 self._inv_leaf_vol_scales_host[:, None] * self._inv_w_nd_flat_host[None, :]
             )
             self._inv_gl_weights_tree_dev = _to_dev_or_host(queue, np.ascontiguousarray(inv_w_tree))
-        self._inv_gl_weights_tree_owner_id = owner_id
+        try:
+            self._inv_gl_weights_tree_owner_ref = weakref.ref(solver)
+        except TypeError:
+            self._inv_gl_weights_tree_owner_ref = None
         return self._inv_gl_weights_tree_dev
 
     def __call__(
