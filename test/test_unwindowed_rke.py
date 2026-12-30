@@ -12,6 +12,7 @@ check
 * that a returned table's error estimate is within the tolerance, also where the
   caller gives the number of terms or the Gauss order, and that the assembly refuses
   what it cannot deliver;
+* the automatic choices and the stated limits;
 * the change of box size, with the logarithm's extra term in 2D, from one cache;
 * registration in the table manager.
 """
@@ -139,6 +140,9 @@ def test_matches_windowed_assembly(cache, dim, q, kernel, theta):
         assert error <= tolerance
         assert error <= 3 * cert["error_estimate"]
         assert cert["error_estimate"] <= tolerance
+        # the order is raised until the remainder takes a quarter at most
+        assert cert["quadrature_estimate"] <= 0.25 * tolerance
+        assert cert["p_star"] == (5 if theta <= 2 else 4 if theta <= 4 else 3)
 
 
 @pytest.mark.parametrize("kernel", KERNELS)
@@ -284,6 +288,23 @@ def test_one_small_change_can_be_chance():
     assert estimate == pytest.approx(9.9e-4)
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+def test_targets_next_to_the_box_decide_the_order(dim):
+    base, ids = _unwindowed._unit_skeleton(dim, 3)
+    n_pairs, n_q = int(base.n_pairs), int(base.n_q_points)
+    points = np.array([
+        base.find_target_point(int(i % n_pairs % n_q), int(i // n_pairs))
+        for i in ids])
+    gap = np.linalg.norm(points - np.clip(points, 0.0, 1.0), axis=1)
+    probed = np.zeros(ids.size, dtype=bool)
+    probed[_unwindowed._probe_positions(base, ids)] = True
+    # in the box, and across its faces: the nearest nodes of a neighbour of half
+    # the width are at 0.056
+    assert np.all(probed[gap == 0.0])
+    assert np.all(probed[gap < 0.09]) and np.any((gap > 0.05) & (gap < 0.09))
+    assert not np.any(probed[gap > 0.2])
+
+
 def test_certificate(cache):
     table, cert = assemble_unwindowed_parameterized_table(
         cache, 2, "Yukawa", 3, 12.0, source_box_level=2, root_extent=1.0,
@@ -311,8 +332,11 @@ def test_refusals(cache):
         return assemble_unwindowed_parameterized_table(
             cache, dim, kernel, 3, theta, root_extent=1.0, **options)
 
-    for dim, limits in UNWINDOWED_THETA_LIMITS.items():
-        for tolerance, limit in limits:
+    # as measured, and as the user guide states them
+    stated = ((1e-12, 2.0), (1e-10, 8.0), (1e-8, 16.0))
+    assert dict(UNWINDOWED_THETA_LIMITS) == {2: stated, 3: stated}
+    for dim in (2, 3):
+        for tolerance, limit in stated:
             assert unwindowed_theta_limit(dim, tolerance) == limit
             with pytest.raises(RKEParameterRangeError, match="exceeds"):
                 assemble(1.01 * limit, dim=dim, tolerance=tolerance)
@@ -348,6 +372,10 @@ def test_one_cache_serves_every_box_size(tmp_path, monkeypatch, dim):
     first, _ = assemble_unwindowed_parameterized_table(
         path, dim, "Helmholtz", 3, 6.0, source_box_level=1, root_extent=1.0)
 
+    # another order has its own files
+    other, _ = assemble_unwindowed_parameterized_table(
+        path, dim, "Helmholtz", 2, 3.0, root_extent=1.0)
+
     def refuse(*args, **kwargs):
         raise AssertionError("the unit-box terms should come from the cache")
 
@@ -355,6 +383,9 @@ def test_one_cache_serves_every_box_size(tmp_path, monkeypatch, dim):
         patch.setattr(_unwindowed, "build_identity_table", refuse)
         second, _ = assemble_unwindowed_parameterized_table(
             path, dim, "Helmholtz", 3, 2.0, source_box_level=1, root_extent=3.0)
+        reread, _ = assemble_unwindowed_parameterized_table(
+            path, dim, "Helmholtz", 2, 3.0, root_extent=1.0)
+    np.testing.assert_array_equal(_values(reread), _values(other))
     assert (first.source_box_extent, second.source_box_extent) == (0.5, 1.5)
     np.testing.assert_allclose(_values(second), 9.0 * _values(first), rtol=1e-14)
 
