@@ -76,7 +76,7 @@ class NearFieldInteractionTable:
         kernel_type=None,
         sumpy_kernel=None,
         build_method=_TABLE_BUILD_METHOD,
-        source_box_extent=1,
+        source_box_extent: float = 1,
         dtype=np.float64,
         derive_kernel_func=True,
         progress_bar=True,

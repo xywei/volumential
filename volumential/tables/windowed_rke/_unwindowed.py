@@ -563,7 +563,7 @@ def assemble_unwindowed_parameterized_table(
     area_scale = extent * extent
     yukawa = kernel_type == "Yukawa"
     result_dtype: Any = np.float64 if yukawa else np.complex128
-    values = area_scale * (unit_values.real if yukawa else unit_values)
+    values = area_scale * (np.real(unit_values) if yukawa else unit_values)
     table = _finalize_assembled_table(
         base,
         entry_ids,
@@ -599,7 +599,7 @@ def assemble_unwindowed_parameterized_table(
         "error_estimate": quadrature + rounding,
         "truncation_tail_bound": 0.0,
         "assembled_max_abs_imag": float(
-            area_scale * np.max(np.abs(unit_values.imag))
+            area_scale * np.max(np.abs(np.imag(unit_values)))
         ),
         "channel_builder": "identity",
     }
