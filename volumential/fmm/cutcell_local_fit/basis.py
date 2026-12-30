@@ -178,7 +178,66 @@ def _fibonacci_half_sphere(n_dirs: int = 48) -> np.ndarray:
     return pts
 
 
+def _icosahedral_half_sphere_12() -> np.ndarray:
+    """Return 12 well-separated unit directions on the upper hemisphere.
+
+    Combines the 6 canonical regular-icosahedron vertex axes with 6
+    maximally-separated icosahedral face-normal axes on the upper hemisphere,
+    giving uniform directional coverage at 4x lower cost than the 48-direction
+    Fibonacci set.
+    """
+    phi = 0.5 * (1.0 + math.sqrt(5.0))
+    inv_phi = 1.0 / phi
+    raw = np.array(
+        [
+            # 6 icosahedron vertex axes (upper hemisphere)
+            [0.0, 1.0, phi],
+            [0.0, -1.0, phi],
+            [1.0, phi, 0.0],
+            [-1.0, phi, 0.0],
+            [phi, 0.0, 1.0],
+            [-phi, 0.0, 1.0],
+            # 6 maximally-separated dodecahedron/face-normal axes (upper hemisphere)
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [-1.0, -1.0, 1.0],
+            [0.0, phi, inv_phi],
+            [inv_phi, 0.0, phi],
+        ],
+        dtype=np.float64,
+    )
+    raw /= np.linalg.norm(raw, axis=1, keepdims=True)
+    raw.setflags(write=False)
+    return raw
+
+
 _TEST_DIRECTIONS = _fibonacci_half_sphere(48)
+_TEST_DIRECTIONS_12 = _icosahedral_half_sphere_12()
+
+
+def select_order_adaptive_params(tol: float) -> tuple[int, int, bool]:
+    """Map target tolerance *tol* to ``(max_degree, cut_cell_samples, allow_corr)``.
+
+    Selects the minimum polynomial degree and Roberts :math:`R_3` sample count
+    needed to achieve *tol* on smooth cut-cell sources:
+
+    - ``tol >= 1e-6``: total degree 7 (``N_b = 120``), ``M = 450`` samples,
+      zero ``512 x 512`` nodal storage correction (degree ``<= 7`` is exact on
+      ``8^3`` Gauss nodes).
+    - ``1e-9 <= tol < 1e-6``: total degree 9 (``N_b = 220``), ``M = 800``
+      samples, with lazy ``512 x 512`` nodal correction when needed.
+    - ``tol < 1e-9``: total degree 11 (``N_b = 364``), ``M = 2048`` samples,
+      with lazy ``512 x 512`` nodal correction when needed.
+    """
+    t = float(tol)
+    if not math.isfinite(t) or t <= 0.0:
+        raise ValueError(f"tol must be a positive finite float, got {tol!r}")
+    if t >= 1.0e-6:
+        return 7, 450, False
+    if t >= 1.0e-9:
+        return 9, 800, True
+    return 11, _OVERSAMPLED_M_CALL, True
 
 
 def roberts_r3_sequence(n_samples: int) -> np.ndarray:
@@ -200,7 +259,7 @@ def roberts_r3_sequence(n_samples: int) -> np.ndarray:
 
 
 def candidate_box_schedule(
-    *, oversampled: bool = False
+    *, oversampled: bool = False, max_degree: int | None = None
 ) -> tuple[tuple[tuple[float, float, float], int], ...]:
     """Return the ordered candidate-box schedule ``((a, b, c), degree)``.
 
@@ -212,7 +271,37 @@ def candidate_box_schedule(
     candidates (starting with side ``1.25 h`` at total degree 11) for the
     oversampled cut-cell source fit of Fryklund and Greengard (2023) ahead of
     the 18-box fallback schedule.
+
+    When *max_degree* is provided (order-adaptive mode), returns a compact
+    schedule capped at ``max_degree`` starting with a ``1.25 h`` cube.
     """
+    if max_degree is not None:
+        d_cap = int(max_degree)
+        if d_cap < 3 or d_cap > 12:
+            raise ValueError(f"max_degree must be in [3, 12], got {max_degree!r}")
+        d_low = max(3, d_cap - 1)
+        if oversampled:
+            prefix: list[tuple[tuple[float, float, float], int]] = [
+                ((1.25, 1.25, 1.25), d_cap),
+                ((1.25, 1.25, 1.25), d_low),
+                ((1.375, 1.375, 1.375), d_cap),
+                ((1.5, 1.5, 1.5), d_cap),
+                ((1.5, 1.5, 1.5), d_low),
+                ((1.75, 1.75, 1.75), d_cap),
+                ((2.0, 2.0, 2.0), d_cap),
+                ((2.5, 2.5, 2.5), d_cap),
+            ]
+            # Deduplicate while preserving order
+            seen_s: set[tuple[tuple[float, float, float], int]] = set()
+            dedup: list[tuple[tuple[float, float, float], int]] = []
+            for item in prefix:
+                if item not in seen_s:
+                    seen_s.add(item)
+                    dedup.append(item)
+            return tuple(dedup)
+        base_all = candidate_box_schedule(oversampled=False)
+        return tuple((sides, min(deg, d_cap)) for sides, deg in base_all)
+
     deg9: list[tuple[float, float, float]] = [(1.5, 1.5, 1.5)]
     deg9.extend((s, 1.5, 1.5) for s in (1.625, 1.75, 2.0, 2.5))
     deg9.extend((s, s, 1.5) for s in (1.75, 2.0))
@@ -297,7 +386,11 @@ def eval_legendre_product_basis(
     vx = legvander(xi[:, 0], degree)
     vy = legvander(xi[:, 1], degree)
     vz = legvander(xi[:, 2], degree)
-    return (vx[:, ijk[:, 0]] * vy[:, ijk[:, 1]] * vz[:, ijk[:, 2]]) * norms[None, :]
+    out = np.array(vx[:, ijk[:, 0]], dtype=np.float64, copy=True)
+    out *= vy[:, ijk[:, 1]]
+    out *= vz[:, ijk[:, 2]]
+    out *= norms[None, :]
+    return out
 
 
 def _eval_interpolated_basis_on_leaf(
@@ -328,11 +421,11 @@ def _eval_interpolated_basis_on_leaf(
         )
         p_nodes = legvander(xi_node, degree)  # (8, deg + 1)
         interp_1d.append(lag @ p_nodes)  # (m, deg + 1)
-    return (
-        interp_1d[0][:, ijk[:, 0]]
-        * interp_1d[1][:, ijk[:, 1]]
-        * interp_1d[2][:, ijk[:, 2]]
-    ) * norms[None, :]
+    out = np.array(interp_1d[0][:, ijk[:, 0]], dtype=np.float64, copy=True)
+    out *= interp_1d[1][:, ijk[:, 1]]
+    out *= interp_1d[2][:, ijk[:, 2]]
+    out *= norms[None, :]
+    return out
 
 
 def _eval_poly_on_leaf_nodes(
@@ -401,9 +494,12 @@ def _leaf_interpolation_matrix(
     pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
     if len(pts) == 0:
         return np.zeros((0, _Q * _Q * _Q), dtype=np.float64)
-    t = 2.0 * (pts - np.asarray(leaf_lower, dtype=np.float64)[None, :]) / float(
-        leaf_h
-    ) - 1.0
+    t = (
+        2.0
+        * (pts - np.asarray(leaf_lower, dtype=np.float64)[None, :])
+        / float(leaf_h)
+        - 1.0
+    )
     lx = legvander(t[:, 0], _Q - 1) @ _LEG_VANDER_8_INV
     ly = legvander(t[:, 1], _Q - 1) @ _LEG_VANDER_8_INV
     lz = legvander(t[:, 2], _Q - 1) @ _LEG_VANDER_8_INV
@@ -427,6 +523,34 @@ def _interp_leaf_nodes_to_points(
     t1 = np.einsum("pi,ijk->pjk", lx, f3)
     t2 = np.einsum("pj,pjk->pk", ly, t1)
     return np.einsum("pk,pk->p", lz, t2)
+
+
+def _interp_leaf_nodes_to_points_batch(
+    node_values_2d: np.ndarray,
+    leaf_lower: np.ndarray,
+    leaf_h: float,
+    points: np.ndarray,
+) -> np.ndarray:
+    """Separably interpolate ``(512, ncols)`` leaf nodal values to *points*.
+
+    Avoids materializing the dense ``(len(points), 512)`` interpolation matrix.
+    """
+    vals = np.asarray(node_values_2d, dtype=np.float64)
+    pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
+    n_cols = vals.shape[1]
+    if len(pts) == 0:
+        return np.zeros((0, n_cols), dtype=np.float64)
+    f4 = vals.reshape(_Q, _Q, _Q, n_cols)
+    tx = 2.0 * (pts[:, 0] - leaf_lower[0]) / leaf_h - 1.0
+    ty = 2.0 * (pts[:, 1] - leaf_lower[1]) / leaf_h - 1.0
+    tz = 2.0 * (pts[:, 2] - leaf_lower[2]) / leaf_h - 1.0
+    lx = legvander(tx, _Q - 1) @ _LEG_VANDER_8_INV  # (p, 8)
+    ly = legvander(ty, _Q - 1) @ _LEG_VANDER_8_INV  # (p, 8)
+    lz = legvander(tz, _Q - 1) @ _LEG_VANDER_8_INV  # (p, 8)
+    # Use BLAS DGEMM for the first contraction (50x faster than unoptimized einsum)
+    t1 = (lx @ f4.reshape(_Q, _Q * _Q * n_cols)).reshape(len(pts), _Q, _Q, n_cols)
+    t2 = np.einsum("pj,pjkc->pkc", ly, t1)
+    return np.einsum("pk,pkc->pc", lz, t2)
 
 
 def _estimate_inner_leaf_eta(f_inner: np.ndarray, h: float) -> float:

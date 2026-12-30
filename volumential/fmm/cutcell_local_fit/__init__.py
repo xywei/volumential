@@ -83,6 +83,11 @@ References
 
 from __future__ import annotations
 
+from volumential.fmm.cutcell_local_fit._normal_hybrid import (
+    NormalCollarRecord,
+    load_extension_geometry,
+    save_extension_geometry,
+)
 from volumential.fmm.cutcell_local_fit.adaptive import (
     AdaptiveCutCellExtension,
     AdaptiveExtensionResult,
@@ -92,6 +97,7 @@ from volumential.fmm.cutcell_local_fit.basis import (
     candidate_box_schedule,
     eval_legendre_product_basis,
     roberts_r3_sequence,
+    select_order_adaptive_params,
 )
 from volumential.fmm.cutcell_local_fit.benchmarks import (
     BenchmarkSource3D,
@@ -159,6 +165,7 @@ __all__ = [
     "LensTargetSet",
     "LocalCutCellExtension",
     "LocalExtensionResult",
+    "NormalCollarRecord",
     "PanelRefinementResult",
     "ParametricSurface3D",
     "SurfacePanelMesh",
@@ -173,12 +180,15 @@ __all__ = [
     "draw_lens_target_set",
     "eval_legendre_product_basis",
     "filter_connected_samples",
+    "load_extension_geometry",
     "make_benchmark_body",
     "make_benchmark_source",
     "position_rounding_slack",
     "roberts_r3_sequence",
     "run_fixed_lens_target_draw_suite",
+    "save_extension_geometry",
     "select_lender_and_degree",
+    "select_order_adaptive_params",
     "select_ordinary_leaf_degree",
     "solve_adaptive_cutcell_laplace_bvp",
     "solve_cutcell_laplace_bvp",
