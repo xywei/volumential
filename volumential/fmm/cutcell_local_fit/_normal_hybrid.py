@@ -22,7 +22,6 @@ Provides:
 
 from __future__ import annotations
 
-import hashlib
 import math
 import pathlib
 from dataclasses import dataclass
@@ -647,17 +646,7 @@ def evaluate_normal_hybrid_leaves(
 
 def surface_fingerprint(surface: ParametricSurface3D) -> str:
     """Return a deterministic SHA-256 fingerprint of *surface*'s geometry."""
-    h = hashlib.sha256()
-    h.update(surface.kind.encode("utf-8"))
-    h.update(np.ascontiguousarray(surface.center, dtype=np.float64).tobytes())
-    h.update(np.ascontiguousarray(surface.linear_map, dtype=np.float64).tobytes())
-    h.update(np.ascontiguousarray(surface.exponents, dtype=np.int64).tobytes())
-    h.update(np.ascontiguousarray(surface.coefficients, dtype=np.float64).tobytes())
-    h.update(
-        np.ascontiguousarray(surface.fourier_coeffs, dtype=np.float64).tobytes()
-    )
-    h.update(np.float64(surface.orientation_sign).tobytes())
-    return h.hexdigest()
+    return surface.geometry_fingerprint()
 
 
 def save_extension_geometry(

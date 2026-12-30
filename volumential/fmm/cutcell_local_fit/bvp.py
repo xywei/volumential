@@ -9,10 +9,11 @@ problem.
 
 from __future__ import annotations
 
+import hashlib
 import math
+from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -22,6 +23,11 @@ from scipy.spatial import KDTree as cKDTree
 from volumential.fmm.classical_kernels_native import (
     AdaptiveClassicalFMM,
     classical_direct_eval,
+)
+from volumential.fmm.cutcell_local_fit._volpot_kernels import (
+    apply_exact_rows_compiled,
+    eval_upsampled_ring_compiled,
+    subtract_naive_8pt_compiled,
 )
 from volumential.fmm.cutcell_local_fit.adaptive import AdaptiveExtensionResult
 from volumential.fmm.cutcell_local_fit.basis import (
@@ -41,7 +47,10 @@ from volumential.fmm.cutcell_local_fit.panels import (
     adapt_panels_by_face_jumps,
     compute_panel_jump_indicator,
 )
-from volumential.fmm.cutcell_local_fit.surface import ParametricSurface3D
+from volumential.fmm.cutcell_local_fit.surface import (
+    ParametricSurface3D,
+    SurfacePanelMesh,
+)
 from volumential.fmm.cutcell_local_fit.surface_bie import (
     _eval_double_layer_interior,
     _solve_surface_double_layer_bie,
@@ -49,11 +58,60 @@ from volumential.fmm.cutcell_local_fit.surface_bie import (
 from volumential.mesh._uniform_boxes import (
     BOX_NODES as _BOX_NODES,
     NODES_PER_BOX as _NODES_PER_BOX,
+    UNIT_NODES as _UNIT_NODES,
     Q as _Q,
     W as _W8,
     tensor_points as _tensor_points,
 )
 from volumential.tables.identity import identity_cardinal_rows
+
+
+_RING_SPECS: tuple[tuple[int, float, float], ...] = (
+    (20, 0.35, 0.5),
+    (16, 0.5, 1.0),
+    (12, 1.0, 1.5),
+    (10, 1.5, 2.0),
+)
+_ULTRA_NEAR_REL_TOL = 3.0e-6
+_EXACT_ROW_CHUNK = 4096
+_MAX_VOLPOT_CACHE_ENTRIES = 2
+_MAX_VOLPOT_CACHE_BYTES = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class _RingPlan:
+    """CSR target-to-box pairs for one upsampled Gauss ring."""
+
+    order_q: int
+    tgt_ptr: np.ndarray
+    pair_bi: np.ndarray
+    used_boxes: np.ndarray
+    pair_slot: np.ndarray
+
+
+@dataclass(frozen=True)
+class _VolPotNearPlan:
+    """Geometry-only near-field plan for one ``(leaves, targets)`` pair."""
+
+    n_tgt: int
+    naive_ptr: np.ndarray
+    naive_bi: np.ndarray
+    exact_ptr: np.ndarray
+    exact_bi: np.ndarray
+    ring_plans: tuple[_RingPlan, ...]
+    ultra_idx: np.ndarray
+    snap_pos: np.ndarray
+    snap_delta: np.ndarray
+    exact_rows: np.ndarray | None
+    exact_bytes: int
+
+
+_VOLPOT_NEAR_CACHE: OrderedDict[str, _VolPotNearPlan] = OrderedDict()
+
+
+def clear_volpot_near_cache() -> None:
+    """Clear the cached geometry-only volume-potential near-field plans."""
+    _VOLPOT_NEAR_CACHE.clear()
 
 
 def _resample_box_density_3d(
@@ -68,102 +126,94 @@ def _resample_box_density_3d(
     return arr.reshape(len(f_boxes), -1)
 
 
-def _eval_volume_potential_multilevel(
-    leaf_lower: np.ndarray,
-    leaf_h: np.ndarray,
-    density: np.ndarray,
-    targets: np.ndarray,
+def _pairs_to_csr(
+    n_tgt: int,
+    ti_parts: list[np.ndarray],
+    bi_parts: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack ``(target, box)`` pair chunks into target-major CSR arrays."""
+    if not ti_parts:
+        return np.zeros(n_tgt + 1, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    ti = np.concatenate(ti_parts)
+    bi = np.concatenate(bi_parts)
+    order = np.argsort(ti, kind="stable")
+    ti = ti[order]
+    bi = bi[order]
+    counts = np.bincount(ti, minlength=n_tgt)
+    ptr = np.empty(n_tgt + 1, dtype=np.int64)
+    ptr[0] = 0
+    np.cumsum(counts, out=ptr[1:])
+    return ptr, np.ascontiguousarray(bi, dtype=np.int64)
+
+
+def _volpot_plan_fingerprint(
+    lo: np.ndarray, hs: np.ndarray, tgt: np.ndarray
+) -> str:
+    """Return a SHA-256 fingerprint of leaf geometry and target coordinates."""
+    h = hashlib.sha256()
+    for arr in (
+        np.ascontiguousarray(lo, dtype=np.float64),
+        np.ascontiguousarray(hs, dtype=np.float64),
+        np.ascontiguousarray(tgt, dtype=np.float64),
+    ):
+        h.update(str(arr.shape).encode("ascii"))
+        h.update(b":")
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _build_near_field_plan(
+    lo: np.ndarray,
+    hs: np.ndarray,
+    tgt: np.ndarray,
     *,
-    fmm_tol: float = 1.0e-12,
-    workers: int = 1,
-) -> np.ndarray:
-    """Evaluate 3D Laplace volume potential ``V[F]`` for uniform or adaptive leaves.
-
-    Uses :class:`~volumential.fmm.classical_kernels_native.AdaptiveClassicalFMM`
-    for the global far sum, then replaces near leaves (Chebyshev gap below
-    ``2.0 h_leaf``) with exact integrals via
-    :func:`~volumential.tables.identity.identity_cardinal_rows` (gap ``< 0.35 h``)
-    and box-grouped upsampled 20-, 16-, 12-, and 10-point tensor Gauss rules.
-    """
-    lo = np.asarray(leaf_lower, dtype=np.float64).reshape(-1, 3)
-    hs = np.asarray(leaf_h, dtype=np.float64).reshape(-1)
-    f_arr = np.asarray(density, dtype=np.float64).reshape(-1, _NODES_PER_BOX)
-    tgt = np.atleast_2d(np.asarray(targets, dtype=np.float64))
+    precompute_exact_rows: bool = False,
+) -> _VolPotNearPlan:
+    """Build target-major CSR near-field pairs and detect ultra-near targets."""
     n_tgt = len(tgt)
-    out = np.zeros(n_tgt, dtype=np.float64)
-    if n_tgt == 0 or len(lo) == 0:
-        return out
-
-    # Filter non-zero leaves
-    used = np.flatnonzero(np.any(f_arr != 0.0, axis=1))
-    if len(used) == 0:
-        return out
-    lo = lo[used]
-    hs = hs[used]
-    f_arr = f_arr[used]
-
-    # 1. Global 8-point Gauss sum via AdaptiveClassicalFMM (or direct for tiny sizes)
-    w8_3d = np.einsum("i,j,k->ijk", _W8, _W8, _W8).ravel() / 8.0
-    src_pts = (lo[:, None, :] + hs[:, None, None] * _BOX_NODES[None, :, :]).reshape(
-        -1, 3
-    )
-    charges = (f_arr * (hs**3)[:, None] * w8_3d[None, :]).reshape(-1)
-
-    if len(src_pts) * n_tgt <= 1_500_000:
-        pot_all, _, _ = classical_direct_eval(
-            src_pts.T,
-            targets=tgt.T,
-            charges=charges,
-            kernel="laplace",
-            normalization="green",
-            pg=1,
+    n_box = len(lo)
+    if n_tgt == 0 or n_box == 0:
+        empty_ptr = np.zeros(n_tgt + 1, dtype=np.int64)
+        empty_i64 = np.zeros(0, dtype=np.int64)
+        empty_rings = tuple(
+            _RingPlan(q, empty_ptr, empty_i64, empty_i64, empty_i64)
+            for q, _, _ in _RING_SPECS
         )
-        out[:] = pot_all
-    else:
-        fmm = AdaptiveClassicalFMM(
-            src_pts.T,
-            tgt.T,
-            kernel="laplace",
-            tol=fmm_tol,
-            normalization="green",
+        return _VolPotNearPlan(
+            n_tgt=n_tgt,
+            naive_ptr=empty_ptr,
+            naive_bi=empty_i64,
+            exact_ptr=empty_ptr,
+            exact_bi=empty_i64,
+            ring_plans=empty_rings,
+            ultra_idx=empty_i64,
+            snap_pos=np.zeros((0, 3), dtype=np.float64),
+            snap_delta=np.zeros((0, 3), dtype=np.float64),
+            exact_rows=None,
+            exact_bytes=0,
         )
-        out[:] = fmm.evaluate(charges=charges, pg=1).pot
-        del fmm
-    del src_pts, charges
 
-    # 2. Box-grouped near-field correction using a spatial tree on targets
     tgt_tree = cKDTree(tgt)
     centers = lo + 0.5 * hs[:, None]
-    w8_unit = w8_3d / (4.0 * math.pi)
-    pts8_sq = np.einsum("ij,ij->i", _BOX_NODES, _BOX_NODES)
-    neg2_pts8_t = -2.0 * _BOX_NODES.T
+    cand_lists = tgt_tree.query_ball_point(centers, math.sqrt(3.0) * 2.55 * hs)
 
-    # Precompute upsampled tensor Gauss rules for [0.35, 0.5), [0.5, 1.0),
-    # [1.0, 1.5), [1.5, 2.0)
-    ring_rules: list[
-        tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-    ] = []
-    for order_q, lo_g, hi_g in (
-        (20, 0.35, 0.5),
-        (16, 0.5, 1.0),
-        (12, 1.0, 1.5),
-        (10, 1.5, 2.0),
-    ):
-        g_q, w_q = _cached_leggauss(order_q)
-        pts_q = _tensor_points(0.5 * (g_q + 1.0))
-        pts_q_sq = np.einsum("ij,ij->i", pts_q, pts_q)
-        w_q3 = np.einsum("i,j,k->ijk", w_q, w_q, w_q).ravel() / (32.0 * math.pi)
-        ring_rules.append((lo_g, hi_g, g_q, pts_q_sq, -2.0 * pts_q.T, w_q3))
-
+    naive_ti_parts: list[np.ndarray] = []
+    naive_bi_parts: list[np.ndarray] = []
     exact_ti_parts: list[np.ndarray] = []
     exact_bi_parts: list[np.ndarray] = []
+    ring_ti_parts: list[list[np.ndarray]] = [[] for _ in _RING_SPECS]
+    ring_bi_parts: list[list[np.ndarray]] = [[] for _ in _RING_SPECS]
 
-    for b in range(len(lo)):
-        hb = float(hs[b])
-        cand = tgt_tree.query_ball_point(centers[b], math.sqrt(3.0) * 2.55 * hb)
+    ultra_ti_parts: list[np.ndarray] = []
+    ultra_pos_parts: list[np.ndarray] = []
+    ultra_delta_parts: list[np.ndarray] = []
+
+    for b in range(n_box):
+        cand = cand_lists[b]
         if not cand:
             continue
         ti = np.asarray(cand, dtype=np.int64)
+        hb = float(hs[b])
         u_rel = (tgt[ti] - lo[b][None, :]) / hb
         gap = np.max(np.maximum(np.maximum(-u_rel, u_rel - 1.0), 0.0), axis=1)
         near_m = gap < 2.0
@@ -172,58 +222,453 @@ def _eval_volume_potential_multilevel(
         ti = ti[near_m]
         u_rel = u_rel[near_m]
         gap = gap[near_m]
-        hb2 = hb * hb
 
-        # Subtract naive 8-point Gauss sum for all near targets of box b
-        u_sq = np.einsum("ij,ij->i", u_rel, u_rel)
-        r2_8 = u_rel @ neg2_pts8_t + u_sq[:, None] + pts8_sq[None, :]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            inv_r8 = np.where(
-                r2_8 > 1.0e-28, 1.0 / np.sqrt(np.maximum(r2_8, 1.0e-300)), 0.0
-            )
-        out[ti] -= hb2 * (inv_r8 @ (f_arr[b] * w8_unit))
+        naive_ti_parts.append(ti)
+        naive_bi_parts.append(np.full(len(ti), b, dtype=np.int64))
 
-        # Collect exact (gap < 0.35) pairs for large-batch identity_cardinal_rows
+        # Detect targets strictly inside box b within 1e-6 h of an 8^3 Gauss node.
+        # Since _UNIT_NODES lie in [0.0198, 0.9802], any such target has gap == 0.
+        in_box = gap == 0.0
+        if in_box.any():
+            ti_in = ti[in_box]
+            ur_in = u_rel[in_box]
+            j0 = np.argmin(np.abs(ur_in[:, 0:1] - _UNIT_NODES[None, :]), axis=1)
+            j1 = np.argmin(np.abs(ur_in[:, 1:2] - _UNIT_NODES[None, :]), axis=1)
+            j2 = np.argmin(np.abs(ur_in[:, 2:3] - _UNIT_NODES[None, :]), axis=1)
+            node_idx = (j0 * _Q + j1) * _Q + j2
+            # Bit-for-bit identical node coordinates as Step 1 src_pts
+            y_s = lo[b][None, :] + hb * _BOX_NODES[node_idx]
+            delta = tgt[ti_in] - y_s
+            d2_phys = np.sum(delta * delta, axis=1)
+            thresh2 = (_ULTRA_NEAR_REL_TOL * hb) ** 2
+            m_u = (d2_phys > 0.0) & (d2_phys <= thresh2)
+            if m_u.any():
+                ultra_ti_parts.append(ti_in[m_u])
+                ultra_pos_parts.append(y_s[m_u])
+                ultra_delta_parts.append(delta[m_u])
+
         m_ex = gap < 0.35
         if m_ex.any():
             exact_ti_parts.append(ti[m_ex])
             exact_bi_parts.append(np.full(int(np.sum(m_ex)), b, dtype=np.int64))
 
-        # Add upsampled Gauss rings (resample box b once, multiply via BLAS GEMM)
-        for lo_g, hi_g, g_q, pts_q_sq, neg2_pts_q_t, w_q3 in ring_rules:
+        for r_idx, (_, lo_g, hi_g) in enumerate(_RING_SPECS):
             m_q = (gap >= lo_g) & (gap < hi_g)
-            if not m_q.any():
-                continue
-            fb_q = _resample_box_density_3d(f_arr[b : b + 1], g_q)[0] * w_q3
-            ur_q = u_rel[m_q]
-            r2 = ur_q @ neg2_pts_q_t + u_sq[m_q][:, None] + pts_q_sq[None, :]
-            np.sqrt(np.maximum(r2, 1.0e-300), out=r2)
-            np.reciprocal(r2, out=r2)
-            out[ti[m_q]] += hb2 * (r2 @ fb_q)
+            if m_q.any():
+                ring_ti_parts[r_idx].append(ti[m_q])
+                ring_bi_parts[r_idx].append(
+                    np.full(int(np.sum(m_q)), b, dtype=np.int64)
+                )
 
-    # 3. Batched exact integrals for gap < 0.35 h_b (2048 rows per chunk)
-    if exact_ti_parts:
-        ex_ti = np.concatenate(exact_ti_parts)
-        ex_bi = np.concatenate(exact_bi_parts)
-        starts = list(range(0, len(ex_ti), 2048))
+    naive_ptr, naive_bi = _pairs_to_csr(n_tgt, naive_ti_parts, naive_bi_parts)
+    exact_ptr, exact_bi = _pairs_to_csr(n_tgt, exact_ti_parts, exact_bi_parts)
 
-        def _eval_exact_chunk(start: int) -> tuple[np.ndarray, np.ndarray]:
-            sl = slice(start, start + 2048)
-            ti_c = ex_ti[sl]
-            bi_c = ex_bi[sl]
+    ring_plans_list: list[_RingPlan] = []
+    for r_idx, (order_q, _, _) in enumerate(_RING_SPECS):
+        r_ptr, r_bi = _pairs_to_csr(
+            n_tgt, ring_ti_parts[r_idx], ring_bi_parts[r_idx]
+        )
+        if len(r_bi) > 0:
+            used_b, slot_inv = np.unique(r_bi, return_inverse=True)
+            ring_plans_list.append(
+                _RingPlan(
+                    order_q=order_q,
+                    tgt_ptr=r_ptr,
+                    pair_bi=r_bi,
+                    used_boxes=np.ascontiguousarray(used_b, dtype=np.int64),
+                    pair_slot=np.ascontiguousarray(slot_inv, dtype=np.int64),
+                )
+            )
+        else:
+            empty_i64 = np.zeros(0, dtype=np.int64)
+            ring_plans_list.append(
+                _RingPlan(order_q, r_ptr, r_bi, empty_i64, empty_i64)
+            )
+
+    if ultra_ti_parts:
+        ultra_idx = np.concatenate(ultra_ti_parts)
+        snap_pos = np.concatenate(ultra_pos_parts, axis=0)
+        snap_delta = np.concatenate(ultra_delta_parts, axis=0)
+        # Deduplicate defensively if a point ever sat on a shared boundary
+        _, uniq_first = np.unique(ultra_idx, return_index=True)
+        ultra_idx = np.ascontiguousarray(ultra_idx[uniq_first], dtype=np.int64)
+        snap_pos = np.ascontiguousarray(snap_pos[uniq_first], dtype=np.float64)
+        snap_delta = np.ascontiguousarray(snap_delta[uniq_first], dtype=np.float64)
+    else:
+        ultra_idx = np.zeros(0, dtype=np.int64)
+        snap_pos = np.zeros((0, 3), dtype=np.float64)
+        snap_delta = np.zeros((0, 3), dtype=np.float64)
+
+    exact_rows: np.ndarray | None = None
+    exact_bytes = 0
+    n_exact = len(exact_bi)
+    need_bytes = n_exact * _NODES_PER_BOX * 8
+    if (
+        precompute_exact_rows
+        and n_exact > 0
+        and need_bytes <= _MAX_VOLPOT_CACHE_BYTES
+    ):
+        exact_ti = np.repeat(np.arange(n_tgt, dtype=np.int64), np.diff(exact_ptr))
+        rows_buf = np.empty((n_exact, _NODES_PER_BOX), dtype=np.float64)
+        # Run identity_cardinal_rows sequentially to avoid GIL/BLAS oversubscription
+        for start in range(0, n_exact, _EXACT_ROW_CHUNK):
+            end = min(start + _EXACT_ROW_CHUNK, n_exact)
+            ti_c = exact_ti[start:end]
+            bi_c = exact_bi[start:end]
             u_rel_c = (tgt[ti_c] - lo[bi_c]) / hs[bi_c, None]
+            rows_buf[start:end] = identity_cardinal_rows(u_rel_c, _Q)
+        exact_rows = rows_buf
+        exact_bytes = int(rows_buf.nbytes)
+
+    return _VolPotNearPlan(
+        n_tgt=n_tgt,
+        naive_ptr=naive_ptr,
+        naive_bi=naive_bi,
+        exact_ptr=exact_ptr,
+        exact_bi=exact_bi,
+        ring_plans=tuple(ring_plans_list),
+        ultra_idx=ultra_idx,
+        snap_pos=snap_pos,
+        snap_delta=snap_delta,
+        exact_rows=exact_rows,
+        exact_bytes=exact_bytes,
+    )
+
+
+def _get_or_build_cached_near_plan(
+    lo: np.ndarray, hs: np.ndarray, tgt: np.ndarray
+) -> _VolPotNearPlan:
+    """Return a cached geometry-only near-field plan (LRU-evicted by byte budget)."""
+    key = _volpot_plan_fingerprint(lo, hs, tgt)
+    cached = _VOLPOT_NEAR_CACHE.get(key)
+    if cached is not None:
+        _VOLPOT_NEAR_CACHE.move_to_end(key)
+        return cached
+    plan = _build_near_field_plan(lo, hs, tgt, precompute_exact_rows=True)
+    total_bytes = sum(p.exact_bytes for p in _VOLPOT_NEAR_CACHE.values())
+    while _VOLPOT_NEAR_CACHE and (
+        len(_VOLPOT_NEAR_CACHE) >= _MAX_VOLPOT_CACHE_ENTRIES
+        or total_bytes + plan.exact_bytes > _MAX_VOLPOT_CACHE_BYTES
+    ):
+        _, evicted = _VOLPOT_NEAR_CACHE.popitem(last=False)
+        total_bytes -= evicted.exact_bytes
+    _VOLPOT_NEAR_CACHE[key] = plan
+    return plan
+
+
+def _subtract_naive_8pt_numpy(
+    plan: _VolPotNearPlan,
+    tgt_eval: np.ndarray,
+    lo: np.ndarray,
+    hs: np.ndarray,
+    charge_8: np.ndarray,
+    out_pot: np.ndarray,
+    out_grad: np.ndarray | None,
+) -> None:
+    """Pure-NumPy exact-difference fallback for naive 8-point subtraction."""
+    if len(plan.naive_bi) == 0:
+        return
+    n_tgt = plan.n_tgt
+    naive_ti = np.repeat(np.arange(n_tgt, dtype=np.int64), np.diff(plan.naive_ptr))
+    order = np.argsort(plan.naive_bi, kind="stable")
+    bi_s = plan.naive_bi[order]
+    ti_s = naive_ti[order]
+    uniq_b, starts, counts = np.unique(bi_s, return_index=True, return_counts=True)
+    for b_raw, st, cnt in zip(uniq_b, starts, counts, strict=True):
+        b = int(b_raw)
+        ti = ti_s[int(st) : int(st + cnt)]
+        hb = float(hs[b])
+        src_b = lo[b][None, :] + hb * _BOX_NODES
+        diff = tgt_eval[ti][:, None, :] - src_b[None, :, :]
+        r2 = np.sum(diff * diff, axis=2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inv_r = np.where(r2 > 0.0, 1.0 / np.sqrt(np.maximum(r2, 1.0e-300)), 0.0)
+        q_b = charge_8[b]
+        out_pot[ti] -= inv_r @ q_b
+        if out_grad is not None:
+            inv_r3 = inv_r * inv_r * inv_r
+            out_grad[ti] += np.einsum("ij,j,ijk->ik", inv_r3, q_b, diff)
+
+
+def _eval_ring_numpy(
+    ring: _RingPlan,
+    tgt: np.ndarray,
+    lo: np.ndarray,
+    hs: np.ndarray,
+    g_q: np.ndarray,
+    fb_q_flat: np.ndarray,
+    out_pot: np.ndarray,
+) -> None:
+    """Pure-NumPy fallback for one upsampled ``q^3`` Gauss ring."""
+    if len(ring.pair_bi) == 0:
+        return
+    n_tgt = len(tgt)
+    pts_q = _tensor_points(0.5 * (g_q + 1.0))
+    pts_q_sq = np.einsum("ij,ij->i", pts_q, pts_q)
+    neg2_pts_q_t = -2.0 * pts_q.T
+    ti_all = np.repeat(np.arange(n_tgt, dtype=np.int64), np.diff(ring.tgt_ptr))
+    order = np.argsort(ring.pair_slot, kind="stable")
+    slot_s = ring.pair_slot[order]
+    ti_s = ti_all[order]
+    uniq_s, starts, counts = np.unique(slot_s, return_index=True, return_counts=True)
+    for sl_raw, st, cnt in zip(uniq_s, starts, counts, strict=True):
+        sl = int(sl_raw)
+        b = int(ring.used_boxes[sl])
+        ti = ti_s[int(st) : int(st + cnt)]
+        hb = float(hs[b])
+        ur_q = (tgt[ti] - lo[b][None, :]) / hb
+        u_sq = np.einsum("ij,ij->i", ur_q, ur_q)
+        r2 = ur_q @ neg2_pts_q_t + u_sq[:, None] + pts_q_sq[None, :]
+        np.sqrt(np.maximum(r2, 1.0e-300), out=r2)
+        np.reciprocal(r2, out=r2)
+        out_pot[ti] += (hb * hb) * (r2 @ fb_q_flat[sl])
+
+
+def _apply_near_field_plan(
+    plan: _VolPotNearPlan,
+    tgt_true: np.ndarray,
+    tgt_fmm: np.ndarray,
+    lo: np.ndarray,
+    hs: np.ndarray,
+    f_arr: np.ndarray,
+    charge_8: np.ndarray,
+    out_pot: np.ndarray,
+    out_grad: np.ndarray | None,
+) -> None:
+    """Apply naive subtraction, Taylor shift, upsampled rings, and exact rows."""
+    n_tgt = plan.n_tgt
+    if n_tgt == 0:
+        return
+
+    # 1. Subtract naive 8^3 sum at tgt_fmm using exact coordinate differences
+    need_grad = out_grad is not None and len(plan.ultra_idx) > 0
+    grad_arg = out_grad if need_grad else None
+    if not subtract_naive_8pt_compiled(
+        plan.naive_ptr,
+        plan.naive_bi,
+        tgt_fmm,
+        lo,
+        hs,
+        _UNIT_NODES,
+        charge_8,
+        out_pot,
+        grad_arg,
+    ):
+        _subtract_naive_8pt_numpy(plan, tgt_fmm, lo, hs, charge_8, out_pot, grad_arg)
+
+    # 2. Shift ultra-near targets from snapped node y_s to true target via grad V_far
+    if need_grad and out_grad is not None:
+        out_pot[plan.ultra_idx] += np.einsum(
+            "ij,ij->i", out_grad[plan.ultra_idx], plan.snap_delta
+        )
+
+    # 3. Upsampled Gauss rings at true targets (gap in [0.35, 2.0))
+    for ring in plan.ring_plans:
+        if len(ring.pair_bi) == 0:
+            continue
+        q = ring.order_q
+        g_q, w_q = _cached_leggauss(q)
+        nodes_1d = 0.5 * (g_q + 1.0)
+        w_q3 = np.einsum("i,j,k->ijk", w_q, w_q, w_q).ravel() / (32.0 * math.pi)
+        fb_q_flat = (
+            _resample_box_density_3d(f_arr[ring.used_boxes], g_q) * w_q3[None, :]
+        )
+        fb_q_4d = np.ascontiguousarray(
+            fb_q_flat.reshape(-1, q, q, q), dtype=np.float64
+        )
+        if not eval_upsampled_ring_compiled(
+            ring.tgt_ptr,
+            ring.pair_bi,
+            ring.pair_slot,
+            tgt_true,
+            lo,
+            hs,
+            nodes_1d,
+            fb_q_4d,
+            out_pot,
+        ):
+            _eval_ring_numpy(ring, tgt_true, lo, hs, g_q, fb_q_flat, out_pot)
+
+    # 4. Exact integrals for gap < 0.35 h_b (cached rows or sequential streaming)
+    n_exact = len(plan.exact_bi)
+    if n_exact == 0:
+        return
+    if plan.exact_rows is not None:
+        if not apply_exact_rows_compiled(
+            plan.exact_ptr, plan.exact_bi, hs, plan.exact_rows, f_arr, out_pot
+        ):
+            ex_ti = np.repeat(
+                np.arange(n_tgt, dtype=np.int64), np.diff(plan.exact_ptr)
+            )
+            for start in range(0, n_exact, _EXACT_ROW_CHUNK):
+                end = min(start + _EXACT_ROW_CHUNK, n_exact)
+                ti_c = ex_ti[start:end]
+                bi_c = plan.exact_bi[start:end]
+                vals = (hs[bi_c] ** 2) * np.einsum(
+                    "ij,ij->i", plan.exact_rows[start:end], f_arr[bi_c]
+                )
+                np.add.at(out_pot, ti_c, vals)
+    else:
+        ex_ti = np.repeat(np.arange(n_tgt, dtype=np.int64), np.diff(plan.exact_ptr))
+        # Sequential chunking avoids GIL/BLAS oversubscription inside identity rows
+        for start in range(0, n_exact, _EXACT_ROW_CHUNK):
+            end = min(start + _EXACT_ROW_CHUNK, n_exact)
+            ti_c = ex_ti[start:end]
+            bi_c = plan.exact_bi[start:end]
+            u_rel_c = (tgt_true[ti_c] - lo[bi_c]) / hs[bi_c, None]
             rows = identity_cardinal_rows(u_rel_c, _Q)
             vals = (hs[bi_c] ** 2) * np.einsum("ij,ij->i", rows, f_arr[bi_c])
-            return ti_c, vals
+            np.add.at(out_pot, ti_c, vals)
 
-        if int(workers) > 1 and len(starts) > 1:
-            with ThreadPoolExecutor(max_workers=int(workers)) as pool:
-                for ti_c, vals in pool.map(_eval_exact_chunk, starts):
-                    np.add.at(out, ti_c, vals)
-        else:
-            for start in starts:
-                ti_c, vals = _eval_exact_chunk(start)
-                np.add.at(out, ti_c, vals)
+
+def _eval_volume_potential_multilevel(
+    leaf_lower: np.ndarray,
+    leaf_h: np.ndarray,
+    density: np.ndarray,
+    targets: np.ndarray,
+    *,
+    fmm_tol: float = 1.0e-12,
+    workers: int = 1,
+    cache_prefix_len: int = 0,
+) -> np.ndarray:
+    """Evaluate 3D Laplace volume potential ``V[F]`` for uniform or adaptive leaves.
+
+    Uses :class:`~volumential.fmm.classical_kernels_native.AdaptiveClassicalFMM`
+    for the global far sum, then replaces near leaves (Chebyshev gap below
+    ``2.0 h_leaf``) with exact integrals via
+    :func:`~volumential.tables.identity.identity_cardinal_rows` (gap ``< 0.35 h``)
+    and compiled tensor-product upsampled 20-, 16-, 12-, and 10-point Gauss rules.
+
+    Near-field subtraction uses exact coordinate differences matching the global
+    sum, and ultra-near targets within ``1e-6 h`` of a leaf node evaluate the
+    smooth far field at the exact node plus a first-order gradient shift so no
+    singular ``1/r`` term is ever added and subtracted.
+
+    When *cache_prefix_len* is positive, the geometry-only near-field plan and
+    exact cardinal rows for ``targets[:cache_prefix_len]`` are cached in a
+    memory-bounded LRU cache for fast repeated solves across different sources.
+    """
+    _ = workers  # Kept for API compatibility; near-field uses OpenMP C99 stages
+    lo = np.ascontiguousarray(leaf_lower, dtype=np.float64).reshape(-1, 3)
+    hs = np.ascontiguousarray(leaf_h, dtype=np.float64).reshape(-1)
+    f_arr = np.ascontiguousarray(density, dtype=np.float64).reshape(
+        -1, _NODES_PER_BOX
+    )
+    tgt = np.ascontiguousarray(
+        np.atleast_2d(np.asarray(targets, dtype=np.float64)), dtype=np.float64
+    )
+    n_tgt = len(tgt)
+    out = np.zeros(n_tgt, dtype=np.float64)
+    if n_tgt == 0 or len(lo) == 0:
+        return out
+
+    used = np.flatnonzero(np.any(f_arr != 0.0, axis=1))
+    if len(used) == 0:
+        return out
+
+    n_pref = max(0, min(int(cache_prefix_len), n_tgt))
+    if n_pref == 0:
+        # Filter non-zero leaves when no geometry prefix is cached
+        lo_use = np.ascontiguousarray(lo[used], dtype=np.float64)
+        hs_use = np.ascontiguousarray(hs[used], dtype=np.float64)
+        f_use = np.ascontiguousarray(f_arr[used], dtype=np.float64)
+        plans: list[tuple[slice, _VolPotNearPlan]] = [
+            (
+                slice(0, n_tgt),
+                _build_near_field_plan(
+                    lo_use, hs_use, tgt, precompute_exact_rows=False
+                ),
+            )
+        ]
+    else:
+        lo_use = lo
+        hs_use = hs
+        f_use = f_arr
+        plans = [
+            (
+                slice(0, n_pref),
+                _get_or_build_cached_near_plan(lo_use, hs_use, tgt[:n_pref]),
+            )
+        ]
+        if n_pref < n_tgt:
+            plans.append(
+                (
+                    slice(n_pref, n_tgt),
+                    _build_near_field_plan(
+                        lo_use, hs_use, tgt[n_pref:], precompute_exact_rows=False
+                    ),
+                )
+            )
+
+    # Substitute exact node coordinates y_s for ultra-near targets in Step 1
+    has_ultra = any(len(pl.ultra_idx) > 0 for _, pl in plans)
+    if has_ultra:
+        tgt_fmm = tgt.copy()
+        for sl, pl in plans:
+            if len(pl.ultra_idx) > 0:
+                tgt_fmm[sl][pl.ultra_idx] = pl.snap_pos
+    else:
+        tgt_fmm = tgt
+
+    # 1. Global 8-point Gauss sum via AdaptiveClassicalFMM (or direct for tiny sizes)
+    w8_3d = np.einsum("i,j,k->ijk", _W8, _W8, _W8).ravel() / 8.0
+    lo_src = lo[used]
+    hs_src = hs[used]
+    f_src = f_arr[used]
+    src_pts = (
+        lo_src[:, None, :] + hs_src[:, None, None] * _BOX_NODES[None, :, :]
+    ).reshape(-1, 3)
+    charges = (f_src * (hs_src**3)[:, None] * w8_3d[None, :]).reshape(-1)
+    pg_mode = 2 if has_ultra else 1
+    grad_far: np.ndarray | None = None
+
+    if len(src_pts) * n_tgt <= 1_500_000:
+        pot_all, grad_all, _ = classical_direct_eval(
+            src_pts.T,
+            targets=tgt_fmm.T,
+            charges=charges,
+            kernel="laplace",
+            normalization="green",
+            pg=pg_mode,
+        )
+        out[:] = pot_all
+        if has_ultra:
+            assert grad_all is not None
+            grad_far = np.ascontiguousarray(grad_all.T, dtype=np.float64)
+    else:
+        fmm = AdaptiveClassicalFMM(
+            src_pts.T,
+            tgt_fmm.T,
+            kernel="laplace",
+            tol=fmm_tol,
+            normalization="green",
+        )
+        fmm_res = fmm.evaluate(charges=charges, pg=pg_mode)
+        out[:] = fmm_res.pot
+        if has_ultra:
+            assert fmm_res.grad is not None
+            grad_far = np.ascontiguousarray(fmm_res.grad.T, dtype=np.float64)
+        del fmm, fmm_res
+    del src_pts, charges
+
+    # 2. Apply geometry-only near-field plans (subtraction + rings + exact rows)
+    w8_unit = w8_3d / (4.0 * math.pi)
+    charge_8 = np.ascontiguousarray(
+        f_use * (hs_use**3)[:, None] * w8_unit[None, :], dtype=np.float64
+    )
+    for sl, pl in plans:
+        grad_sl = None if grad_far is None else grad_far[sl]
+        _apply_near_field_plan(
+            pl,
+            tgt[sl],
+            tgt_fmm[sl],
+            lo_use,
+            hs_use,
+            f_use,
+            charge_8,
+            out[sl],
+            grad_sl,
+        )
 
     return out
 
@@ -241,6 +686,34 @@ class CutCellBVPResult:
     extension: LocalExtensionResult
     panel_refinement: PanelRefinementResult
     gmres_iters: int
+
+
+def _get_cached_base_mesh(
+    extension: LocalCutCellExtension, panel_order: int
+) -> SurfacePanelMesh:
+    """Return or build the geometry-only base panel mesh cached on *extension*."""
+    cache: dict[int, SurfacePanelMesh] | None = getattr(
+        extension, "_base_panel_mesh_cache", None
+    )
+    if cache is None:
+        cache = {}
+        extension._base_panel_mesh_cache = cache  # type: ignore[attr-defined]
+    mesh = cache.get(int(panel_order))
+    if mesh is None:
+        mesh = extension.surface.build_base_panels(
+            2.0 * extension.h, order=int(panel_order)
+        )
+        cache[int(panel_order)] = mesh
+    return mesh
+
+
+def _get_cached_face_index(extension: LocalCutCellExtension) -> FaceJumpIndex:
+    """Return or build the geometry-only :class:`FaceJumpIndex` on *extension*."""
+    faces: FaceJumpIndex | None = getattr(extension, "_face_jump_index_cache", None)
+    if faces is None:
+        faces = FaceJumpIndex(extension.filled_ijk, extension.filled_lo, extension.h)
+        extension._face_jump_index_cache = faces  # type: ignore[attr-defined]
+    return faces
 
 
 def solve_cutcell_laplace_bvp(
@@ -266,6 +739,7 @@ def solve_cutcell_laplace_bvp(
     bie_order: int | None = None,
     gmres_tol: float = 1.0e-11,
     workers: int = 1,
+    reuse_panel_mesh: bool = True,
 ) -> CutCellBVPResult:
     """Solve ``-Lap phi = f`` in ``Omega``, ``phi = b`` on ``dOmega`` end to end.
 
@@ -274,10 +748,14 @@ def solve_cutcell_laplace_bvp(
     (:func:`~volumential.fmm.cutcell_local_fit.adapt_panels_by_face_jumps`),
     exact/high-order volume potential evaluation ``V[F]``, and a density-subtracted
     surface double-layer BIE solve ``(-1/2 + K) mu = b - V[F]``.
+
+    When *reuse_panel_mesh* is ``True`` (default) and *use_panel_rule* is
+    ``True``, a previously refined panel mesh on *extension* (up to twice the
+    base panel count) is checked first; if every panel already meets the jump
+    tolerance for the new right-hand side, the panel layout is reused verbatim
+    so both the surface BIE operator and exact volume-potential rows hit cache.
     """
-    base_mesh = extension.surface.build_base_panels(
-        2.0 * extension.h, order=panel_order
-    )
+    base_mesh = _get_cached_base_mesh(extension, panel_order)
     b_base = np.asarray(
         boundary_fn(base_mesh.nodes.reshape(-1, 3)), dtype=np.float64
     )
@@ -293,10 +771,23 @@ def solve_cutcell_laplace_bvp(
         potential_scale_m=b_max,
     )
 
-    faces = FaceJumpIndex(ext_res.leaf_grid_ijk, ext_res.leaf_lower, extension.h)
+    faces = _get_cached_face_index(extension)
     if use_panel_rule:
+        panel_cache: dict[tuple[int, str, bool], SurfacePanelMesh] | None = getattr(
+            extension, "_refined_panel_mesh_cache", None
+        )
+        if panel_cache is None:
+            panel_cache = {}
+            extension._refined_panel_mesh_cache = panel_cache  # type: ignore[attr-defined]
+        p_key = (int(panel_order), str(panel_weight_mode), bool(edge_only_uncrossed))
+        start_mesh = base_mesh
+        if reuse_panel_mesh and p_key in panel_cache:
+            prev_mesh = panel_cache[p_key]
+            if prev_mesh.n_panels <= 2 * base_mesh.n_panels:
+                start_mesh = prev_mesh
+
         pan_res = adapt_panels_by_face_jumps(
-            base_mesh,
+            start_mesh,
             faces,
             ext_res.density_filled,
             b_max=b_max,
@@ -306,6 +797,10 @@ def solve_cutcell_laplace_bvp(
             weight_mode=panel_weight_mode,
             edge_only_uncrossed=edge_only_uncrossed,
         )
+        if start_mesh is not base_mesh:
+            pan_res = replace(pan_res, n_base_panels=base_mesh.n_panels)
+        if reuse_panel_mesh and pan_res.mesh.n_panels <= 2 * base_mesh.n_panels:
+            panel_cache[p_key] = pan_res.mesh
     else:
         th_base, _, _ = compute_panel_jump_indicator(
             base_mesh, faces, ext_res.density_filled, weight_mode=panel_weight_mode
@@ -324,14 +819,27 @@ def solve_cutcell_laplace_bvp(
 
     solve_mesh = pan_res.mesh
     if bie_order is not None and int(bie_order) != solve_mesh.order:
-        solve_mesh = extension.surface.build_panel_mesh(
-            solve_mesh.charts,
-            solve_mesh.boxes,
-            order=int(bie_order),
-            levels=solve_mesh.levels,
+        bie_cache: dict[tuple[str, int], SurfacePanelMesh] | None = getattr(
+            extension, "_bie_order_mesh_cache", None
         )
+        if bie_cache is None:
+            bie_cache = {}
+            extension._bie_order_mesh_cache = bie_cache  # type: ignore[attr-defined]
+        b_key = (solve_mesh.panel_fingerprint(), int(bie_order))
+        cached_bie = bie_cache.get(b_key)
+        if cached_bie is None:
+            cached_bie = extension.surface.build_panel_mesh(
+                solve_mesh.charts,
+                solve_mesh.boxes,
+                order=int(bie_order),
+                levels=solve_mesh.levels,
+            )
+            if len(bie_cache) >= 4:
+                bie_cache.pop(next(iter(bie_cache)))
+            bie_cache[b_key] = cached_bie
+        solve_mesh = cached_bie
 
-    # Evaluate V[F] on surface nodes and targets
+    # Evaluate V[F] on surface nodes (cached geometry prefix) and targets
     surf_pts = solve_mesh.nodes.reshape(-1, 3)
     tgt_pts = np.atleast_2d(np.asarray(targets, dtype=np.float64))
     all_eval = np.concatenate([surf_pts, tgt_pts], axis=0)
@@ -341,6 +849,7 @@ def solve_cutcell_laplace_bvp(
         ext_res.density_filled,
         all_eval,
         workers=workers,
+        cache_prefix_len=len(surf_pts),
     )
     del all_eval
     v_surf = v_all[: len(surf_pts)].copy()
@@ -424,8 +933,13 @@ def solve_adaptive_cutcell_laplace_bvp(
     surf_pts = mesh.nodes.reshape(-1, 3)
     tgt_pts = np.atleast_2d(np.asarray(targets, dtype=np.float64))
     all_pts = np.concatenate([surf_pts, tgt_pts], axis=0)
-    v_all = adaptive_volume_potential_at_points(
-        extension_result, all_pts, workers=workers
+    v_all = _eval_volume_potential_multilevel(
+        extension_result.leaf_lower,
+        extension_result.leaf_h,
+        extension_result.density_filled,
+        all_pts,
+        workers=workers,
+        cache_prefix_len=len(surf_pts),
     )
     v_surf = v_all[: len(surf_pts)]
     v_tgt = v_all[len(surf_pts) :]

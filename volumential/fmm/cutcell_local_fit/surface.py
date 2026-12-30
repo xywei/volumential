@@ -9,6 +9,7 @@ recovery, and tensor-product Gauss--Legendre surface panel meshes.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -1169,6 +1170,23 @@ class ParametricSurface3D:
             order=order,
         )
 
+    def geometry_fingerprint(self) -> str:
+        """Return a SHA-256 content fingerprint of this surface's geometry."""
+        h = hashlib.sha256()
+        h.update(self.kind.encode("utf-8"))
+        for arr in (
+            np.ascontiguousarray(self.center, dtype=np.float64),
+            np.ascontiguousarray(self.linear_map, dtype=np.float64),
+            np.ascontiguousarray(self.exponents, dtype=np.int64),
+            np.ascontiguousarray(self.coefficients, dtype=np.float64),
+            np.ascontiguousarray(self.fourier_coeffs, dtype=np.float64),
+        ):
+            h.update(str(arr.shape).encode("ascii"))
+            h.update(b":")
+            h.update(arr.tobytes())
+        h.update(np.float64(self.orientation_sign).tobytes())
+        return h.hexdigest()
+
 
 @dataclass(frozen=True)
 class SurfacePanelMesh:
@@ -1224,3 +1242,19 @@ class SurfacePanelMesh:
             order=self.order,
             levels=np.concatenate(lvl_parts, axis=0),
         )
+
+    def panel_fingerprint(self) -> str:
+        """Return a SHA-256 content fingerprint of this panel mesh and surface."""
+        h = hashlib.sha256()
+        h.update(self.surface.geometry_fingerprint().encode("ascii"))
+        h.update(f":{int(self.order)}:{int(self.n_panels)}:".encode("ascii"))
+        for arr in (
+            np.ascontiguousarray(self.charts, dtype=np.int64),
+            np.ascontiguousarray(self.boxes, dtype=np.float64),
+            np.ascontiguousarray(self.nodes, dtype=np.float64),
+            np.ascontiguousarray(self.normals, dtype=np.float64),
+        ):
+            h.update(str(arr.shape).encode("ascii"))
+            h.update(b":")
+            h.update(arr.tobytes())
+        return h.hexdigest()

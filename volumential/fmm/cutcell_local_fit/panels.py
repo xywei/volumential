@@ -387,7 +387,7 @@ def adapt_panels_by_face_jumps(
             edge_only_uncrossed=edge_only_uncrossed,
         )
         split = (
-            (th > limit)
+            (th > limit) & (todo_mesh.levels < max_level)
             if lvl < max_level
             else np.zeros(todo_mesh.n_panels, dtype=bool)
         )
@@ -395,12 +395,29 @@ def adapt_panels_by_face_jumps(
         if keep.any():
             done_ch.append(todo_mesh.charts[keep])
             done_box.append(todo_mesh.boxes[keep])
-            done_lvl.append(np.full(int(np.sum(keep)), lvl, dtype=np.int64))
+            done_lvl.append(todo_mesh.levels[keep])
             done_theta.append(th[keep])
         if not split.any():
+            if lvl == 0:
+                return PanelRefinementResult(
+                    mesh=base_mesh,
+                    theta=th,
+                    limit=limit,
+                    n_base_panels=n_base,
+                    n_final_panels=base_mesh.n_panels,
+                    max_level_reached=int(base_mesh.levels.max())
+                    if len(base_mesh.levels)
+                    else 0,
+                    panel_flag=bool(
+                        float(th.max()) > 1.0e-8 * max(float(b_max), 1.0e-30)
+                    )
+                    if len(th)
+                    else False,
+                )
             break
         s_ch = todo_mesh.charts[split]
         s_box = todo_mesh.boxes[split]
+        s_lvl = todo_mesh.levels[split] + 1
         u_m = 0.5 * (s_box[:, 0] + s_box[:, 1])
         v_m = 0.5 * (s_box[:, 2] + s_box[:, 3])
         q_boxes = np.concatenate(
@@ -419,7 +436,7 @@ def adapt_panels_by_face_jumps(
             np.tile(s_ch, 4),
             q_boxes,
             order=base_mesh.order,
-            levels=np.full(len(q_boxes), lvl + 1, dtype=np.int64),
+            levels=np.tile(s_lvl, 4),
         )
 
     final_ch = np.concatenate(done_ch, axis=0)
