@@ -89,9 +89,9 @@ entry at a higher order, whose cost adds to that of the assembly. A choice of yo
 can therefore be refused at a tolerance that the automatic one reaches.
 
 The assembly returns a table only if `error_estimate` is at most `tolerance`. This is
-an estimate, not a bound. In 936 tables compared with references, in 2D at orders 1 to
-12 and in 3D at orders 1 to 5 and about a third of them with a given `p_star` or order,
-the errors were up to 1.8 times the estimate and at most 0.6 times the tolerance.
+an estimate, not a bound. In 1107 tables compared with references, in 2D at orders 1 to
+12 and in 3D at orders 1 to 5 and about a third of them with a given `p_star`, the
+errors were up to 1.8 times the estimate and at most 0.6 times the tolerance.
 
 It raises otherwise:
 
