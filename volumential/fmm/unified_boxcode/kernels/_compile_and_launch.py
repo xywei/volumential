@@ -4,15 +4,14 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
-from weakref import ref as weak_ref
 
 import numpy as np
 from loopty import Rows, Schedule
 
+from volumential._runtime._weak_cache import WeakContextSubkeyLRUCache
 from volumential._runtime.device import collect_events, inner_opencl_context
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
@@ -475,7 +474,9 @@ def compile_direct_p2p_3d_helmholtz_poly_mrhs_c(
 
 
 _OPENCL_COMPILED_CACHE_MAX = 64
-_OPENCL_COMPILED_CACHE: OrderedDict[tuple[int, str], tuple[Any, Any]] = OrderedDict()
+_OPENCL_COMPILED_CACHE: WeakContextSubkeyLRUCache[Any, str, Any] = (
+    WeakContextSubkeyLRUCache(maxsize=_OPENCL_COMPILED_CACHE_MAX)
+)
 
 
 def _launch_compiled_opencl(
@@ -483,7 +484,7 @@ def _launch_compiled_opencl(
     queue: cl.CommandQueue,
     args: dict[str, Any],
 ) -> cl.Event:
-    """Compile (in a bounded LRU cache keyed by context + schedule) and launch."""
+    """Compile (in a weak context-keyed bounded LRU cache) and launch."""
     _, cla = _require_pyopencl()
     dev_arrays: list[Any] = []
     for val in args.values():
@@ -495,21 +496,11 @@ def _launch_compiled_opencl(
             if isinstance(val.offsets, cla.Array):
                 dev_arrays.append(val.offsets)
     ctx = queue.context
-    cache_key = (id(ctx), repr(sched))
-    entry = _OPENCL_COMPILED_CACHE.get(cache_key)
-    compiled = None
-    if entry is not None:
-        ctx_ref, cached_compiled = entry
-        if ctx_ref() is ctx:
-            _OPENCL_COMPILED_CACHE.move_to_end(cache_key)
-            compiled = cached_compiled
-        else:
-            del _OPENCL_COMPILED_CACHE[cache_key]
+    sched_key = repr(sched)
+    compiled = _OPENCL_COMPILED_CACHE.get(ctx, sched_key)
     if compiled is None:
         compiled = sched.compiled(inner_opencl_context(ctx))
-        _OPENCL_COMPILED_CACHE[cache_key] = (weak_ref(ctx), compiled)
-        while len(_OPENCL_COMPILED_CACHE) > _OPENCL_COMPILED_CACHE_MAX:
-            _OPENCL_COMPILED_CACHE.popitem(last=False)
+        _OPENCL_COMPILED_CACHE.put(ctx, sched_key, compiled)
     evts = collect_events(None, *dev_arrays)
     return compiled.launch(queue, wait_for=evts or None, auto_events=True, **args)
 

@@ -129,7 +129,7 @@ class UnifiedBBQSurfaceSolver:
 
         t0 = time.perf_counter()
         if isinstance(geometry, IntrinsicPatchSurface):
-            analytic = _PATCH_ANALYTIC_REGISTRY.get(id(geometry))
+            analytic = _PATCH_ANALYTIC_REGISTRY.get(geometry)
             if (
                 self.classification.dominant_class == "smooth"
                 or self.config.allow_unrefined_bbq

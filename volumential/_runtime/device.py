@@ -17,6 +17,11 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from volumential._runtime._weak_cache import (
+    queue_identity_token,
+    weak_object_token,
+)
+
 
 if TYPE_CHECKING:
     import pyopencl as cl
@@ -166,18 +171,19 @@ def arrays_overlap(a: pyopencl.array.Array, b: pyopencl.array.Array) -> bool:
 def _array_layout_cache_token(
     ary: Any, queue: cl.CommandQueue | None = None
 ) -> tuple:
-    """Cheap identity token for an array's memory layout.
+    """Cheap ABA-safe identity token for an array's memory layout.
 
     For a :class:`pyopencl.array.Array` the token names the buffer, offset,
     size and dtype, so it is stable across re-wrapping the same memory; when
-    *queue* is given its identity is part of the token as well. Any other
-    object is identified by ``id``.
+    *queue* is given its collision-free token is part of the key as well. Any
+    other weak-referenceable object is identified by a monotonic weak token
+    that is never reused after GC.
     """
     if isinstance(ary, _CL_ARRAY_TYPE):
         base_data = getattr(ary, "base_data", None)
         int_ptr = getattr(base_data, "int_ptr", None)
         if int_ptr is not None:
-            queue_token = () if queue is None else (id(queue),)
+            queue_token = () if queue is None else (queue_identity_token(queue),)
             return (
                 "cl",
                 *queue_token,
@@ -186,7 +192,7 @@ def _array_layout_cache_token(
                 int(ary.size),
                 ary.dtype.str,
             )
-    return ("py", id(ary))
+    return ("py", weak_object_token(ary))
 
 
 class _WeakCacheDict(OrderedDict):
@@ -235,11 +241,15 @@ def _weak_cache_put(
         def _evict(_dead: Any, _cref: Any = cache_ref, _k: Any = key) -> None:
             c = _cref()
             if c is not None:
-                c.pop(_k, None)
+                cur = c.get(_k)
+                if cur is not None and _dead in cur[1]:
+                    c.pop(_k, None)
     else:
 
         def _evict(_dead: Any, _c: Any = cache, _k: Any = key) -> None:
-            _c.pop(_k, None)
+            cur = _c.get(_k)
+            if cur is not None and _dead in cur[1]:
+                _c.pop(_k, None)
 
     refs = []
     for ary in arrays:
@@ -314,6 +324,30 @@ def inner_opencl_context(ctx: Any) -> Any:
     if ptr is not None and callable(from_ptr):
         return from_ptr(ptr, retain=True)
     return ctx
+
+
+def upload_detached_cl_array(
+    queue: cl.CommandQueue,
+    arr: np.ndarray,
+    *,
+    read_only: bool = False,
+) -> pyopencl.array.Array:
+    """Upload *arr* to *queue*'s OpenCL context without pinning *queue* or its wrapper.
+
+    The returned :class:`pyopencl.array.Array` is bound to a distinct
+    :func:`inner_opencl_context` wrapper with ``queue=None`` so storing it in a
+    ``WeakKeyDictionary[cl.Context, ...]`` never forms a reference cycle back to
+    the weak key. Callers attach an active queue via ``.with_queue(queue)``.
+    """
+    c_arr = np.ascontiguousarray(arr)
+    inner_ctx = inner_opencl_context(queue.context)
+    if c_arr.nbytes == 0:
+        return cla.Array(inner_ctx, c_arr.shape, c_arr.dtype, data=None)
+    flags = (
+        cl.mem_flags.READ_ONLY if read_only else cl.mem_flags.READ_WRITE
+    ) | cl.mem_flags.COPY_HOST_PTR
+    buf = cl.Buffer(inner_ctx, flags, hostbuf=c_arr)
+    return cla.Array(inner_ctx, c_arr.shape, c_arr.dtype, data=buf)
 
 
 def collect_events(

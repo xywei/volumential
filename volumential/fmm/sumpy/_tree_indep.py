@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import os
+from collections import OrderedDict
 from typing import Any
 
 import numpy as np
@@ -78,7 +79,7 @@ class FPNDSumpyTreeIndependentDataForWrangler(
         )
         self.expansion_source_kernels = expansion_source_kernels
         self._owns_private_queue = owns_private_queue
-        self._context_clones: dict[int, tuple[cl.Context, Any]] = {}
+        self._context_clones: OrderedDict[cl.Context, Any] = OrderedDict()
         self._fft_backend_cache: dict[tuple[Any, ...], Any] = {}
         self._loopy_fft_executor_cache: dict[tuple[Any, ...], Any] = {}
         self._vkfft_app_cache: dict[tuple[Any, ...], Any] = {}
@@ -194,10 +195,11 @@ class FPNDSumpyTreeIndependentDataForWrangler(
                 self._owns_private_queue = False
             return self
 
-        ctx_key = id(queue.context)
-        cached = self._context_clones.get(ctx_key)
-        if cached is not None and cached[0] == queue.context:
-            return cached[1]
+        ctx = queue.context
+        cached = self._context_clones.get(ctx)
+        if cached is not None:
+            self._context_clones.move_to_end(ctx)
+            return cached
 
         ctor_kwargs: dict[str, Any] = {
             "exclude_self": self.exclude_self,
@@ -210,13 +212,16 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             ctor_kwargs["use_rscale"] = use_rscale
 
         tree_indep = type(self)(
-            queue.context,
+            ctx,
             self.multipole_expansion_factory,
             self.local_expansion_factory,
             self.target_kernels,
             **ctor_kwargs,
         )
-        self._context_clones[ctx_key] = (queue.context, tree_indep)
+        self._context_clones[ctx] = tree_indep
+        self._context_clones.move_to_end(ctx)
+        while len(self._context_clones) > 8:
+            self._context_clones.popitem(last=False)
         return tree_indep
 
     def get_wrangler(

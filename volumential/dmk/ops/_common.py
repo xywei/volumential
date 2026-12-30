@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from loopty import DType, Int, Ragged, Real, Schedule, dims
 
+from volumential._runtime.device import upload_detached_cl_array
 from volumential._runtime.schedule import parallel_2d
 
 
@@ -81,29 +82,29 @@ pairs = Ragged("pairs")
 _CPU_FUSED_SOG_SELF_CAP = 64 * 1024
 
 
-_SOG_TRANSPOSE_PERM_CACHE: dict[int, dict[int, pyopencl.array.Array]] = {}
+_SOG_TRANSPOSE_PERM_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[int, pyopencl.array.Array]
+] = weakref.WeakKeyDictionary()
 
 
 def _get_sog_transpose_perm_dev(
     queue: cl.CommandQueue, q: int
 ) -> pyopencl.array.Array:
     """Return cached device int32 transpose permutation for ``(q, q)`` matrices."""
-    _, cla = _require_pyopencl()
+    _require_pyopencl()
     ctx = queue.context
-    cid = id(ctx)
-    ctx_cache = _SOG_TRANSPOSE_PERM_CACHE.get(cid)
+    ctx_cache = _SOG_TRANSPOSE_PERM_CACHE.get(ctx)
     if ctx_cache is None:
         ctx_cache = {}
-        _SOG_TRANSPOSE_PERM_CACHE[cid] = ctx_cache
-        weakref.finalize(ctx, _SOG_TRANSPOSE_PERM_CACHE.pop, cid, None)
+        _SOG_TRANSPOSE_PERM_CACHE[ctx] = ctx_cache
     perm_dev = ctx_cache.get(q)
     if perm_dev is None:
         perm_h = np.ascontiguousarray(
             np.arange(q * q, dtype=np.int32).reshape(q, q).T.ravel()
         )
-        perm_dev = cla.to_device(queue, perm_h)
+        perm_dev = upload_detached_cl_array(queue, perm_h, read_only=True)
         ctx_cache[q] = perm_dev
-    return perm_dev
+    return perm_dev.with_queue(queue)
 
 
 def split_neighbor_sentinels(nbr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

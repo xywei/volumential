@@ -797,6 +797,8 @@ def upload_svd_level_ops(
     full_signed = bool(ops.full_signed_cones)
 
     pair_devs: list[SVDConePairDeviceOps] = []
+    # Strictly transient per-call deduplication while ``ops.cone_pair_ops``
+    # retains strong references to every ``cp`` across the axis loop.
     cached_by_id: dict[int, SVDConePairDeviceOps] = {}
     signed_1d = (d == 1 and not parsed.is_isotropic) or full_signed
     for ax in range(d):

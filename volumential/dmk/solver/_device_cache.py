@@ -13,6 +13,7 @@ import numpy as np
 
 from modepy import LegendreGaussQuadrature
 
+from volumential._runtime.device import upload_detached_cl_array
 from volumential.dmk.fast_ops import (
     build_symmetric_pw_half_inv_mats,
     build_symmetric_pw_real_mats,
@@ -64,7 +65,9 @@ def _require_pyopencl_tools() -> Any:
 _SMALL_TREE_LEAF_THRESHOLD = 1024
 
 
-_CTX_DEV_CACHE: dict[int, dict[Any, Any]] = {}
+_CTX_DEV_CACHE: weakref.WeakKeyDictionary[Any, dict[Any, Any]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _ctx_dev_bucket(queue: cl.CommandQueue) -> dict[Any, Any]:
@@ -72,15 +75,22 @@ def _ctx_dev_bucket(queue: cl.CommandQueue) -> dict[Any, Any]:
     GC'd.
     """
     ctx = queue.context
-    cid = id(ctx)
-    bucket = _CTX_DEV_CACHE.get(cid)
+    bucket = _CTX_DEV_CACHE.get(ctx)
     if bucket is None:
         bucket = {}
-        _CTX_DEV_CACHE[cid] = bucket
-        weakref.finalize(ctx, _CTX_DEV_CACHE.pop, cid, None)
+        _CTX_DEV_CACHE[ctx] = bucket
     elif len(bucket) > 256:
         bucket.clear()
     return bucket
+
+
+def _upload_cached_host(queue: cl.CommandQueue | None, arr: np.ndarray) -> Any:
+    """Upload *arr* to *queue*'s context detached from *queue* for weak caching."""
+    c_arr = np.ascontiguousarray(arr)
+    if queue is None:
+        return c_arr
+    _require_pyopencl()
+    return upload_detached_cl_array(queue, c_arr)
 
 
 def _upload_host(queue: cl.CommandQueue | None, arr: np.ndarray) -> Any:
@@ -107,8 +117,10 @@ def _upload_2d_with_t_cache(queue: cl.CommandQueue | None, mat: np.ndarray) -> A
     mat_c = np.ascontiguousarray(mat)
     if queue is None:
         return mat_c
-    mat_dev = _upload_host(queue, mat_c)
-    mat_dev._vol_cached_t_dev = _upload_host(queue, np.ascontiguousarray(mat_c.T))  # type: ignore[attr-defined]
+    mat_dev = _upload_cached_host(queue, mat_c)
+    mat_dev._vol_cached_t_dev = _upload_cached_host(
+        queue, np.ascontiguousarray(mat_c.T)
+    )  # type: ignore[attr-defined]
     return mat_dev
 
 
@@ -122,7 +134,7 @@ def _const_i32_dev(queue: cl.CommandQueue | None, values: tuple[int, ...]) -> An
     key = ("const_i32", values)
     cached = bucket.get(key)
     if cached is None:
-        cached = _upload_host(queue, np.array(values, dtype=np.int32))
+        cached = _upload_cached_host(queue, np.array(values, dtype=np.int32))
         bucket[key] = cached
     return cached.with_queue(queue)
 
@@ -305,9 +317,9 @@ def _cached_shifts_1d_dev(
             _cached_shifts_1d(k_bytes, float(b_ell)), dtype=complex_dtype
         )
         cached = (
-            _upload_host(queue, shifts_h),
-            _upload_host(queue, shifts_h[2]),
-            _upload_host(queue, shifts_h[0]),
+            _upload_cached_host(queue, shifts_h),
+            _upload_cached_host(queue, shifts_h[2]),
+            _upload_cached_host(queue, shifts_h[0]),
         )
         bucket[key] = cached
     return (
@@ -379,7 +391,7 @@ def _cached_sym_pw_real_mats_dev(
             k_last, float(b_ell), proxy_nodes
         )
         cached = tuple(
-            _upload_host(queue, np.ascontiguousarray(m, dtype=real_dtype))
+            _upload_cached_host(queue, np.ascontiguousarray(m, dtype=real_dtype))
             for m in (
                 c_fwd,
                 s_fwd,
@@ -420,7 +432,9 @@ def _cached_shift_one_dev(
     key = ("shift_one", int(n_k), complex_dtype.str)
     cached = bucket.get(key)
     if cached is None:
-        cached = _upload_host(queue, np.ones((1, int(n_k)), dtype=complex_dtype))
+        cached = _upload_cached_host(
+            queue, np.ones((1, int(n_k)), dtype=complex_dtype)
+        )
         bucket[key] = cached
     return cached.with_queue(queue)
 
