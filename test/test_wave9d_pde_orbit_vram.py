@@ -457,10 +457,10 @@ def test_orbit_resident_z2_fallback_and_fp16_and_svd_stacking() -> None:
     fix_z2 = _build_problem_fixture(
         queue, dim=3, q=6, knl=knl, out_dtype=np.float64, allow_sd=False
     )
-    ot_z2: OrbitResidentProjectedTables = fix_z2["orbit_tables"]
-    assert ot_z2.symmetry_mode == "z2"
-    assert ot_z2.n_orbits_total == 22
-    assert ot_z2.vram_reduction_ratio > 6.0
+    orbit_z2: OrbitResidentProjectedTables = fix_z2["orbit_tables"]
+    assert orbit_z2.symmetry_mode == "z2"
+    assert orbit_z2.n_orbits_total == 22
+    assert orbit_z2.vram_reduction_ratio > 6.0
     u_ref_z2, u_orb_z2 = _eval_ref_and_orbit(queue, fix_z2, tile_b=4)
     err_z2 = float(np.linalg.norm(u_orb_z2 - u_ref_z2) / np.linalg.norm(u_ref_z2))
     assert err_z2 < 1e-12, f"Z2 fallback rel_err={err_z2:.2e}"
@@ -468,9 +468,9 @@ def test_orbit_resident_z2_fallback_and_fp16_and_svd_stacking() -> None:
     fix_svd = _build_problem_fixture(
         queue, dim=3, q=6, knl=knl, out_dtype=np.float64, svd_tol=1e-12
     )
-    ot_svd: OrbitResidentProjectedTables = fix_svd["orbit_tables"]
-    assert ot_svd.uses_svd
-    assert ot_svd.vram_reduction_ratio >= 15.0
+    orbit_svd: OrbitResidentProjectedTables = fix_svd["orbit_tables"]
+    assert orbit_svd.uses_svd
+    assert orbit_svd.vram_reduction_ratio >= 15.0
     u_ref_svd, u_orb_svd = _eval_ref_and_orbit(queue, fix_svd, tile_b=4)
     err_svd = float(
         np.linalg.norm(u_orb_svd - u_ref_svd) / np.linalg.norm(u_ref_svd)
@@ -485,9 +485,9 @@ def test_orbit_resident_z2_fallback_and_fp16_and_svd_stacking() -> None:
         out_dtype=np.float32,
         use_fp16_storage=True,
     )
-    ot_fp16: OrbitResidentProjectedTables = fix_fp16["orbit_tables"]
-    assert ot_fp16.uses_fp16
-    assert ot_fp16.vram_reduction_ratio >= 18.0
+    orbit_fp16: OrbitResidentProjectedTables = fix_fp16["orbit_tables"]
+    assert orbit_fp16.uses_fp16
+    assert orbit_fp16.vram_reduction_ratio >= 18.0
     u_ref_16, u_orb_16 = _eval_ref_and_orbit(queue, fix_fp16, tile_b=4)
     err_16 = float(np.linalg.norm(u_orb_16 - u_ref_16) / np.linalg.norm(u_ref_16))
     assert err_16 < 5e-3, f"Orbit-FP16 rel_err={err_16:.2e}"
@@ -507,25 +507,27 @@ def test_3d_vram_reduction_bytes(
     fix_dense = _build_problem_fixture(
         queue, dim=3, q=q, knl=knl, out_dtype=np.float64
     )
-    ot_d: OrbitResidentProjectedTables = fix_dense["orbit_tables"]
-    assert ot_d.n_comp_cases == 139
-    assert ot_d.n_orbits_total == 10
-    assert ot_d.orbit_device_bytes == ot_d.orbit_table_bytes > 0
-    assert ot_d.vram_reduction_ratio >= min_dense_ratio, (
-        f"3D q={q} dense ratio {ot_d.vram_reduction_ratio:.2f}x "
+    orbit_dense: OrbitResidentProjectedTables = fix_dense["orbit_tables"]
+    assert orbit_dense.n_comp_cases == 139
+    assert orbit_dense.n_orbits_total == 10
+    assert orbit_dense.orbit_device_bytes == orbit_dense.orbit_table_bytes > 0
+    assert orbit_dense.vram_reduction_ratio >= min_dense_ratio, (
+        f"3D q={q} dense ratio {orbit_dense.vram_reduction_ratio:.2f}x "
         f"< {min_dense_ratio}x "
-        f"(expanded={ot_d.dense_expanded_bytes}, orbit={ot_d.orbit_device_bytes})"
+        f"(expanded={orbit_dense.dense_expanded_bytes}, "
+        f"orbit={orbit_dense.orbit_device_bytes})"
     )
 
     fix_svd = _build_problem_fixture(
         queue, dim=3, q=q, knl=knl, out_dtype=np.float64, svd_tol=1e-12
     )
-    ot_s: OrbitResidentProjectedTables = fix_svd["orbit_tables"]
-    assert ot_s.orbit_device_bytes == ot_s.orbit_table_bytes > 0
-    assert ot_s.vram_reduction_ratio >= min_svd_ratio, (
-        f"3D q={q} orbit+SVD ratio {ot_s.vram_reduction_ratio:.2f}x "
+    orbit_svd: OrbitResidentProjectedTables = fix_svd["orbit_tables"]
+    assert orbit_svd.orbit_device_bytes == orbit_svd.orbit_table_bytes > 0
+    assert orbit_svd.vram_reduction_ratio >= min_svd_ratio, (
+        f"3D q={q} orbit+SVD ratio {orbit_svd.vram_reduction_ratio:.2f}x "
         f"< {min_svd_ratio}x "
-        f"(expanded={ot_s.dense_expanded_bytes}, orbit={ot_s.orbit_device_bytes})"
+        f"(expanded={orbit_svd.dense_expanded_bytes}, "
+        f"orbit={orbit_svd.orbit_device_bytes})"
     )
 
 

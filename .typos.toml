@@ -12,3 +12,4 @@ extend-ignore-identifiers-re = [
 iy = "iy"
 iz = "iz"
 nd = "nd"
+writeable = "writeable"

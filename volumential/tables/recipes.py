@@ -177,9 +177,9 @@ def _as_direction(value: Any, dim: int) -> tuple[float, ...] | None:
         if vec.size != dim:
             return None
         if np.iscomplexobj(vec):
-            if np.any(vec.imag):
+            if np.any(np.imag(vec)):
                 return None
-            vec = vec.real
+            vec = np.real(vec)
         vec = vec.astype(np.float64).ravel()
     except (TypeError, ValueError):
         return None

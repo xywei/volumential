@@ -79,6 +79,10 @@ _SANCTIONED_NATIVE_RUNTIME_FILES: frozenset[str] = frozenset()
 # compilers or ctypes.CDLL harnesses (all external FFI uses @loopty.foreign).
 _ALLOWED_LEGACY_NATIVE_C_FILES: frozenset[str] = frozenset()
 
+# Permanent monolith ratchet: every Python module under volumential/ must stay
+# strictly below 1,500 lines (zero allowlist).
+_MAX_MODULE_LINES: int = 1500
+
 _KERNEL_MODULES = (
     "volumential._runtime.tensor_ops",
     "volumential.tables.identity.family_kernels",
@@ -211,6 +215,26 @@ def test_strict_acyclic_layering() -> None:
             assert "source" not in deps, (
                 f"Module group {group!r} must not import Layer-5A 'source'"
             )
+
+
+def test_no_monolith_modules_across_volumential() -> None:
+    """Every ``.py`` file under ``volumential/`` must stay strictly < 1,500 LOC."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    assert py_files
+
+    offenders: list[tuple[int, str]] = []
+    for path in py_files:
+        n_lines = len(path.read_text(encoding="utf-8").splitlines())
+        if n_lines >= _MAX_MODULE_LINES:
+            rel = path.relative_to(_VOLUMENTIAL_ROOT.parent).as_posix()
+            offenders.append((n_lines, rel))
+
+    offenders.sort(reverse=True)
+    assert not offenders, (
+        f"Monolith modules >= {_MAX_MODULE_LINES} lines found under volumential/ "
+        "(zero allowlist; split into cohesive private submodules):\n"
+        + "\n".join(f"  {n:5d} {rel}" for n, rel in offenders)
+    )
 
 
 def test_zero_raw_loopy_across_volumential() -> None:
