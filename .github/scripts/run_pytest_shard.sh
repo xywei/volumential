@@ -44,10 +44,10 @@ set -euo pipefail
 
 shard=${1:?usage: run_pytest_shard.sh dmk|wave8|wave9|wave10|solvers|rest}
 out_dir=$PWD
-# Wrapper timeout, in seconds (40m inside CI's 45m job timeout, leaving
+# Wrapper timeout, in seconds (55m inside CI's 60m job timeout, leaving
 # headroom for diagnostics and slower runner CPUs).  SIGINT rather than
 # SIGTERM: pytest stops, still writes the JUnit file and prints the summary.
-timeout_s=${PYTEST_SHARD_TIMEOUT:-2400}
+timeout_s=${PYTEST_SHARD_TIMEOUT:-3300}
 
 DMK_GLOBS=(
   'test_box_dmk.py'
@@ -56,12 +56,31 @@ DMK_GLOBS=(
   'test_precision_adaptive_dmk.py'
   'test_pydmk_backend.py'
   'test_round2_dmk_fused.py'
+  # Balanced out of wave8: dmk finishes in ~10m with ~7 GiB spare RSS, while
+  # keeping test_boxcode_precision_rescaling.py separate from
+  # test_boxcode_accuracy_precision_perf.py avoids both peak RSS and the 40m cap.
+  'test_boxcode_precision_rescaling.py'
+  'test_fast_volume_pareto.py'
 )
 # [2-8], not [1-8]: a 1 would match test_wave10*.py as well.
-WAVE8_GLOBS=('test_wave[2-8]*.py')
+# test_boxcode_accuracy_precision_perf.py runs here in single-worker mode so
+# its ~7 GiB q=16 3D case never shares a 16 GiB runner with a second worker.
+WAVE8_GLOBS=(
+  'test_wave[2-8]*.py'
+  'test_boxcode_accuracy_precision_perf.py'
+  'test_fast_native_fmm.py'
+)
 # test_unequal_*.py run here and not in rest: they compile many 3D engines, and
-# this shard has the most memory to spare.  test_bound_calls.py uses the same engines.
-WAVE9_GLOBS=('test_wave9*.py' 'test_unequal_*.py' 'test_bound_calls.py')
+# this shard has the most memory to spare.  test_bound_calls.py uses the same
+# engines; test_adaptive_native_fmm.py and test_classical_kernels_native.py are
+# balanced here to keep both wave8 and rest comfortably below RSS and time caps.
+WAVE9_GLOBS=(
+  'test_wave9*.py'
+  'test_unequal_*.py'
+  'test_bound_calls.py'
+  'test_adaptive_native_fmm.py'
+  'test_classical_kernels_native.py'
+)
 WAVE10_GLOBS=('test_wave1[0-9]*.py')
 SOLVERS_GLOBS=(
   'test_compressed_*.py'
@@ -123,10 +142,29 @@ add_matches() {
   done
 }
 xdist_workers=4
+xdist_dist=load
 case "$shard" in
-  dmk) add_matches "${DMK_GLOBS[@]}" ;;
-  wave8) add_matches "${WAVE8_GLOBS[@]}" ;;
-  wave9) add_matches "${WAVE9_GLOBS[@]}" ;;
+  dmk)
+    # Keep test_boxcode_precision_rescaling.py serialized on one worker while
+    # running the remaining DMK/Pareto files across 3 workers (<11 GiB peak).
+    xdist_workers=3
+    xdist_dist=loadfile
+    add_matches "${DMK_GLOBS[@]}"
+    ;;
+  wave8)
+    # Single-process execution keeps test_boxcode_accuracy_precision_perf.py
+    # (~7 GiB peak on its own) comfortably below the 14.5 GiB memory guard.
+    xdist_workers=1
+    add_matches "${WAVE8_GLOBS[@]}"
+    ;;
+  wave9)
+    # 3 workers with loadfile scheduling keep each file's @lru_cache fixtures
+    # and compiled-kernel warmup on a single worker while staying below the
+    # 14.5 GiB memory guard.
+    xdist_workers=3
+    xdist_dist=loadfile
+    add_matches "${WAVE9_GLOBS[@]}"
+    ;;
   wave10)
     # wave10 spans 11 heavy Wave-10..14 3D FMM suites; 3 xdist workers keep
     # peak runner RSS well below the 14.5 GiB guard on 16 GiB runners.
@@ -135,6 +173,9 @@ case "$shard" in
     ;;
   solvers) add_matches "${SOLVERS_GLOBS[@]}" ;;
   rest)
+    # 3 workers keep peak runner RSS well below the 14.5 GiB guard on 16 GiB
+    # runners while finishing well within the 40m wrapper timeout (~28m).
+    xdist_workers=3
     targets=(.)
     # CI runs the architecture file in its own job, against the pinned
     # dependencies.  A caller with other dependencies (CI Full's heads job)
@@ -168,9 +209,13 @@ guard_pid=$!
 # faulthandler prints the stacks of a test that runs for 900 s.  It walks them
 # while the test keeps running, which can crash the worker, so the limit is
 # well above the slowest test (240 s, and over 300 s on a slow runner).
+xdist_args=()
+if [ "$xdist_workers" -gt 1 ]; then
+  xdist_args=(-n "$xdist_workers" --dist "$xdist_dist")
+fi
 set +e
 timeout --signal=SIGINT --kill-after=120 "$timeout_s" \
-  python -m pytest -n "$xdist_workers" -v --durations=25 -r wxsfE -o xfail_strict=True \
+  python -m pytest "${xdist_args[@]}" -v --durations=25 -r wxsfE -o xfail_strict=True \
     -o faulthandler_timeout=900 --junitxml="$out_dir/pytest.xml" \
     "${targets[@]}" 2>&1 | tee "$out_dir/linux-pytest.log"
 status=${PIPESTATUS[0]}

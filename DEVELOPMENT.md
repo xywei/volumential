@@ -26,11 +26,15 @@ without conda's PoCL runtime.
 
 ## Dependency pins
 
-The `inducer` stack (`arraycontext`, `boxtree`, `loopy`, `meshmode`, `modepy`,
-`pymbolic`, `pytential`, `pytools`, `sumpy`, plus `gmsh_interop` and `pyfmmlib`
-in extras) is pinned to tested Git commits directly in `pyproject.toml` (never
-override via `[tool.uv.sources]`), because older PyPI wheels ship silent
-adaptive-tree bugs.
+Core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
+optional PyPI extras (`fmmlib` via `pyfmmlib>=2026.1`, `benchmark` via
+`mpmath`) resolve directly from PyPI. The optional `inducer` GPU/BIE stack
+(`arraycontext`, `boxtree`, `gmsh_interop`, `loopy`, `meshmode`, `pymbolic`,
+`pytential`, `pytools`, `sumpy`) is pinned to tested Git commits in
+`[tool.uv.sources]` of `pyproject.toml` (keeping `[project]` free of `git+`
+direct references so built wheels and sdists remain PyPI-publishable, while
+`uv sync` installs the pinned commits because older PyPI wheels ship silent
+adaptive-tree bugs).
 
 Bump pins and relock with `.github/scripts/bump_git_pins.py`:
 

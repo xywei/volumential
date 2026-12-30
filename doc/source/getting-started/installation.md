@@ -1,44 +1,68 @@
 # Installation
 
-Volumential is installed from GitHub. A release is a Git tag, and
-`pyproject.toml` pins the `inducer` packages it depends on to Git commits.
-For a development environment, `pyproject.toml` plus
+Core Volumential (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and the
+optional `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark` (`mpmath`) extras are
+100% PyPI-installable. The optional OpenCL/GPU and `inducer` BIE extras
+(`gpu`, `bie`, `inducer`) depend on upstream `inducer` packages whose tested
+commits are pinned in `[tool.uv.sources]` of `pyproject.toml`. For a full
+development environment, `pyproject.toml` plus
 [uv](https://docs.astral.sh/uv/) are the source of truth for dependency
 resolution, and `uv.lock` records the exact resolution an environment was
-built from — those same commits, and a version and artifact hashes for each
+built from — those pinned commits, and a version and artifact hashes for each
 dependency that comes from PyPI. `DEVELOPMENT.md` at the repository root
 carries the same recipe in the form a maintainer runs it; this page is the
 version a new user needs.
 
 ## Install a release
 
+Install core Volumential (CPU/native FMM, OMG-BIE, DMK, and CLI) directly from
+PyPI:
+
+```bash
+pip install volumential
+uv pip install volumential
+```
+
+Optional PyPI extras install the same way:
+
+```bash
+pip install "volumential[fmmlib]"      # adds pyfmmlib>=2026.1
+pip install "volumential[benchmark]"   # adds mpmath
+```
+
+You can also install directly from a Git release tag (`@v<version>`), `@main`,
+or `@<commit>`:
+
 ```bash
 pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"
 uv pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"
 ```
 
-The first release is `2026.1`; a later one is `@v<version>`, and `@main` or
-`@<commit>` installs the same way. Extras go before the `@`, as in
-`"volumential[fmmlib] @ git+https://github.com/xywei/volumential@v2026.1"`.
-pip or uv builds Volumential and installs the core PyPI dependencies
-(`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`). When you request the
-optional GPU/BIE extras (`gpu`, `bie`, `inducer`, `test`, `doc`, or `fmmlib`),
-they also install the `inducer` packages at the commits `pyproject.toml` pins —
-`arraycontext`, `boxtree`, `loopy`, `meshmode`, `pymbolic`, `pytential`,
-`pytools`, `sumpy`, `gmsh_interop`, and `pyfmmlib` with the `fmmlib` extra —
-which are the commits CI tests, plus `pyopencl` `2026.1.4` or later from PyPI.
-That needs:
+Core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
+the `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark` (`mpmath`) extras resolve
+directly from PyPI without requiring `git` or an OpenCL stack.
+
+To enable the optional OpenCL/GPU and `inducer` BIE extras (`gpu`, `bie`,
+`inducer`, plus the full `test` and `doc` suites), clone the repository and
+install with `uv sync` (see [Install](#install) below). `[project.optional-dependencies]`
+uses plain PEP 508 package names (zero `git+` direct references) so
+distributions upload cleanly to PyPI, while `[tool.uv.sources]` and `uv.lock`
+pin the tested `inducer` Git commits (`arraycontext`, `boxtree`,
+`gmsh_interop`, `loopy`, `meshmode`, `pymbolic`, `pytential`, `pytools`,
+`sumpy`) because `pytential` has no installable PyPI release and `sumpy`,
+`boxtree`, `meshmode`, and `arraycontext` only have older releases on PyPI
+([#211](https://github.com/xywei/volumential/issues/211)). Those optional
+`inducer` extras need:
 
 - **`git`**, to clone each pinned dependency;
 - **a C compiler**, for the extension `pytential` builds;
-- for the `fmmlib` extra, **a Fortran compiler with OpenMP**, since the extra
-  builds `pyfmmlib` from Git (see [The FMMLib backend](#the-fmmlib-backend));
-- to run anything, an **OpenCL runtime**: the conda-forge environment of
+- an **OpenCL runtime**: the conda-forge environment of
   [Install](#install) below provides PoCL, and a vendor ICD works too.
 
-`pyopencl` comes from PyPI's wheel, which brings its own ICD loader. On Linux
-that loader reads `/etc/OpenCL/vendors` unless `OCL_ICD_VENDORS` names another
-directory, so to use conda-forge's PoCL, point it at the conda environment:
+`pyopencl` comes from PyPI's wheel (`pyopencl>=2026.1.4`), which brings its
+own ICD loader. On Linux that loader reads `/etc/OpenCL/vendors` unless
+`OCL_ICD_VENDORS` names another directory, so to use conda-forge's PoCL, point
+it at the conda environment:
 `export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"`. On macOS the
 wheel links Apple's OpenCL framework, which cannot load PoCL. To use PoCL
 there, build `pyopencl` from source in a conda environment that has
@@ -46,36 +70,33 @@ there, build `pyopencl` from source in a conda environment that has
 `--no-binary-package pyopencl` for `uv sync`): it then links that
 environment's ICD loader, which finds the environment's PoCL. conda-forge's
 own `pyopencl` is built that way, but conda-forge has no `2026.1.4` yet, so
-installing Volumential replaces it with the wheel.
+syncing the optional `gpu`/`inducer` extras replaces it with the wheel.
 
-Releases are not on PyPI. PyPI rejects any distribution whose metadata names
-a dependency by a direct reference (`name @ git+https://...`), pinned or not,
-in an extra or not. The pins have to be such references, because `pytential`
-has no installable release on PyPI and `sumpy`, `boxtree`, `meshmode` and
-`arraycontext` only years-old ones
-([#211](https://github.com/xywei/volumential/issues/211)). Each release is
-also a GitHub Release, with its sdist and wheel attached; they carry the same
-pins.
-
-The rest of this page builds a development environment from a clone, which
+Each release is published to PyPI and attached to a matching GitHub Release.
+The rest of this page builds a full development environment from a clone, which
 is also the recipe for any environment that produces evidence.
 
 ## Prerequisites
 
 - Python **3.12** or **3.13** (`requires-python = ">=3.12,<3.14"`, matching
   `loopty>=0.19.0`). Python 3.12 is the version CI tests.
-- An **OpenCL runtime**. [PoCL](https://portablecl.org/) is the default tested
-  backend; a vendor ICD (CUDA, ROCm) works too.
-- **`uv`**.
-- **`micromamba`** (or `conda`/`mamba`), which is how this recipe provides the
-  OpenCL runtime. Skip it only if the host already has a working ICD and a
-  3.12 interpreter, in which case create the environment however you normally
-  would and pick the recipe up at the `git clone`.
-- **`git` and a C compiler**: the pinned dependencies are cloned, and
-  `pytential` builds a C extension.
-- **A Fortran compiler with OpenMP** (`gfortran`), only for the optional
-  `fmmlib` extra, which builds `pyfmmlib` from Git; meson-python and ninja
-  come from build isolation.
+- For a pure-PyPI CPU install (`pip install volumential`), no OpenCL runtime
+  or `git` checkout is required (a C compiler is used when JIT-compiling native
+  Loopty C kernels).
+- For the full development environment and optional `gpu` / `bie` / `inducer`
+  extras:
+  - An **OpenCL runtime**. [PoCL](https://portablecl.org/) is the default tested
+    backend; a vendor ICD (CUDA, ROCm) works too.
+  - **`uv`**.
+  - **`micromamba`** (or `conda`/`mamba`), which is how this recipe provides the
+    OpenCL runtime. Skip it only if the host already has a working ICD and a
+    3.12 interpreter, in which case create the environment however you normally
+    would and pick the recipe up at the `git clone`.
+  - **`git` and a C compiler**: the pinned `inducer` dependencies are cloned,
+    and `pytential` builds a C extension.
+- **A Fortran compiler with OpenMP** (`gfortran`), only if building `pyfmmlib`
+  from source on a platform without PyPI or conda-forge wheels (Linux x86_64
+  PyPI wheels include OpenMP and need no Fortran compiler).
 
 ## Install
 
@@ -156,21 +177,20 @@ activating and both `uv sync` and `uv run` do the right thing.
 
 ## Why the dependencies come from Git
 
-`pyproject.toml` keeps core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`,
-`numpy`, `scipy`) 100% PyPI-installable, while pinning the optional `inducer`
-extras (`gpu`, `bie`, `inducer`, `fmmlib`) to commits of their main branches as
-direct references (`name @ git+https://...@<commit>`), and `uv.lock` records the
-same commits: `arraycontext`, `boxtree`, `loopy`, `meshmode`, `pymbolic`,
-`pytential`, `pytools`, `sumpy`, `gmsh_interop` in the `bie` extra, and
-`pyfmmlib` in the `fmmlib` extra, at the commit of its `v2026.1` tag.
-**`modepy` and `pyopencl` are not Git-pinned** — they resolve from PyPI
-(`modepy>=2026.1` and `pyopencl>=2026.1.4`), and `uv.lock` pins a release
-(`2026.1.4`) rather than a commit, so that is the version an audit of
-an evidence environment should expect to find; so do `cgen`, `genpy` and
-`islpy`, which Volumential only needs through the packages above. These
-projects release rarely, and released wheels have shipped defects that
-corrupt results *silently*, which is a different and worse failure than a
-crash.
+`pyproject.toml` keeps both core dependencies (`loopty>=0.19.0`,
+`modepy>=2026.1`, `numpy`, `scipy`) and `[project.optional-dependencies]` free
+of `git+` direct references so built wheels and sdists upload cleanly to PyPI.
+The tested commits for the optional `inducer` extras (`gpu`, `bie`, `inducer`)
+are pinned in `[tool.uv.sources]` and locked in `uv.lock`: `arraycontext`,
+`boxtree`, `gmsh_interop`, `loopy`, `meshmode`, `pymbolic`, `pytential`,
+`pytools`, and `sumpy`. **`modepy`, `pyopencl`, and `pyfmmlib` are not
+Git-pinned** — they resolve from PyPI (`modepy>=2026.1`, `pyopencl>=2026.1.4`,
+and `pyfmmlib>=2026.1`), and `uv.lock` pins exact releases rather than commits,
+so those are the versions an audit of an evidence environment should expect to
+find; so do `cgen`, `genpy` and `islpy`, which Volumential only needs through
+the packages above. These upstream `inducer` projects release rarely, and older
+released wheels have shipped defects that corrupt results *silently*, which is
+a different and worse failure than a crash.
 
 The specific one that matters here: `boxtree` must be at or after the upstream
 commit that fixed `refine_and_coarsen_tree_of_boxes` (parent/child id remapping
@@ -186,44 +206,38 @@ branch, or vendored and committed.
 
 ## The FMMLib backend
 
+From PyPI:
+
+```bash
+pip install "volumential[fmmlib]"
+```
+
+Or in a development checkout synced with `uv`:
+
 ```bash
 uv sync --extra test --extra doc --extra fmmlib
 ```
 
-`uv sync` is an *exact* sync: it uninstalls whatever the requested set does not
-include. Naming only `--extra fmmlib` would therefore remove the `test` and
-`doc` extras installed above, `pytest` included, so list every extra you want
-in the environment on each sync.
+`uv sync` is an *exact* sync unless `--inexact` is passed: it uninstalls
+whatever the requested set does not include. Naming only `--extra fmmlib` would
+therefore remove the `test` and `doc` extras installed above, `pytest`
+included, so list every extra you want in the environment on each sync (or add
+`--inexact` when keeping additional conda-installed packages).
 
-The extra pins `pyfmmlib` to the commit of its `v2026.1` tag. `2026.1` is the
+The `fmmlib` extra requires `pyfmmlib>=2026.1` from PyPI. `2026.1` is the
 first release with both the restored OpenMP feature option
 ([inducer/pyfmmlib#93](https://github.com/inducer/pyfmmlib/pull/93)) and the
 batched `{l,h}{2,3}dformmp_imany` wrappers
 ([inducer/pyfmmlib#94](https://github.com/inducer/pyfmmlib/pull/94));
-earlier releases, `2024.1.1` included, have neither. Being a Git pin like the
-others, the extra **builds `pyfmmlib` from source**, which needs a Fortran
-compiler with OpenMP (`gfortran`, say); meson-python and ninja come from build
-isolation. The `openmp` feature option defaults to `auto`, so a host with a
-usable OpenMP toolchain needs no extra build flag, and one without OpenMP
-builds a serial `pyfmmlib` without complaint, which the check below catches.
-
-Without a Fortran compiler, leave the extra out and install `pyfmmlib`
-`2026.1` or later yourself: PyPI has wheels for Linux x86_64, which carry the
-wrappers and link `libgomp`, and conda-forge has `2026.1`. For a release
-install that is
-
-```bash
-pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1" \
-  "pyfmmlib>=2026.1"
-```
-
-and in an environment synced from `uv.lock`, install it and then sync with
-`--inexact`, since an exact sync uninstalls whatever it was not asked for.
-Asking for the extra as well does not get around the compiler. pip reads the
-pin's metadata before it decides anything, which runs `pyfmmlib`'s meson
-configure step and fails without a Fortran compiler; with one, pip keeps an
-installed `2026.1` rather than building the pin. uv replaces an installed
-release with a build of the pin, so it needs the compiler either way.
+earlier releases, `2024.1.1` included, have neither. PyPI provides Linux x86_64
+wheels for `pyfmmlib>=2026.1` that carry the batched wrappers and link
+`libgomp` (no Fortran compiler required), and conda-forge also provides
+`2026.1`. On platforms without a prebuilt wheel, installing from the sdist
+builds `pyfmmlib` from source and needs a Fortran compiler with OpenMP
+(`gfortran`); `meson-python` and `ninja` come from build isolation. The
+`openmp` feature option defaults to `auto`, so a host without a usable OpenMP
+toolchain builds a serial `pyfmmlib` without complaint, which the check below
+catches.
 
 Verify the installation before trusting any FMMLib timing —
 `FPNDFMMLibExpansionWrangler` falls back to the serial per-box path *without

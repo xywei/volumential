@@ -68,10 +68,11 @@ jobs:
           set -euxo pipefail
 
           export PY_EXE=python
+          export UV_PROJECT_ENVIRONMENT="$CONDA_PREFIX"
 
           python -m pip install --upgrade pip
           python -m pip install uv
-          uv pip install --system --editable ".[test,doc]"
+          uv sync --locked --inexact --no-install-package numpy --no-install-package scipy --extra test --extra doc
 
       # The same command the ``Documentation`` job of CI runs, so that what is
       # published is what the pull request's preview artifact showed.  The link

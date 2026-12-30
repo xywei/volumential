@@ -5,8 +5,11 @@ Guards two invariants required to keep ``volumential`` PyPI-publishable
 (``xywei/volumential#211``) while preserving first-class optional ecosystem
 integration (``gpu``, ``bie``, ``inducer``, ``fmmlib``):
 
-1. Core ``[project].dependencies`` in ``pyproject.toml`` contain zero ``git+``
-   direct references and stay 100% PyPI-installable.
+1. Both core ``[project].dependencies`` and ALL
+   ``[project.optional-dependencies]`` in ``pyproject.toml`` contain zero
+   ``git+`` direct references (and built wheel ``METADATA`` / sdist
+   ``PKG-INFO`` contain zero ``git+`` / ``@`` direct URLs), while optional
+   ``inducer`` Git pins live in ``[tool.uv.sources]``.
 2. Core subpackages and pure-CPU/native solvers import and execute cleanly in
    an isolated subprocess where optional ``inducer`` GPU/BIE libraries are
    unavailable, while optional entry points emit actionable ``ImportError``
@@ -15,11 +18,16 @@ integration (``gpu``, ``bie``, ``inducer``, ``fmmlib``):
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import subprocess
 import sys
+import tarfile
 import tomllib
 from pathlib import Path
+
+import pytest
+from packaging.requirements import Requirement
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +35,7 @@ _PYPROJECT_PATH = _REPO_ROOT / "pyproject.toml"
 
 # Only genuinely optional (non-core-PyPI) packages are blocked here.
 # ``pymbolic``, ``loopy``, and ``pytools`` are mandatory transitive PyPI
-# dependencies of core ``loopty>=0.19.0`` / ``modepy>=2026.1`` and are always
+# dependencies of core ``loopty>=0.21.0`` / ``modepy>=2026.1`` and are always
 # present in a pure-PyPI core installation.
 _BLOCKED_OPTIONAL_MODULES: tuple[str, ...] = (
     "pyopencl",
@@ -241,12 +249,10 @@ def test_pyproject_core_dependencies_pypi_clean() -> None:
     core_deps: list[str] = pyproject["project"]["dependencies"]
     assert core_deps, "Expected non-empty [project].dependencies"
 
-    for req in core_deps:
-        assert "git+" not in req, (
-            f"Core dependency contains git+ direct URL: {req!r}"
-        )
-        assert " @ " not in req, (
-            f"Core dependency contains direct reference: {req!r}"
+    for raw_req in core_deps:
+        parsed = Requirement(raw_req)
+        assert parsed.url is None and "git+" not in raw_req, (
+            f"Core dependency contains direct URL: {raw_req!r}"
         )
 
     core_names = {_normalize_pkg_name(req) for req in core_deps}
@@ -276,12 +282,27 @@ def test_pyproject_core_dependencies_pypi_clean() -> None:
 
 
 def test_pyproject_optional_extras_declared_cleanly() -> None:
-    """Optional extras ``gpu``, ``bie``, ``inducer``, ``fmmlib`` exist cleanly."""
+    """Optional extras stay PyPI-clean; Git pins live in ``[tool.uv.sources]``."""
     pyproject = _load_pyproject()
     extras: dict[str, list[str]] = pyproject["project"]["optional-dependencies"]
 
-    for expected in ("gpu", "bie", "inducer", "fmmlib", "test", "doc"):
+    for expected in ("gpu", "bie", "inducer", "fmmlib", "benchmark", "test", "doc"):
         assert expected in extras, f"Missing optional extra {expected!r}"
+
+    # Inducer extras must stay respectful and never use "legacy" naming.
+    for extra_name in extras:
+        assert "legacy" not in extra_name.lower(), (
+            f"Optional extra name must not use 'legacy': {extra_name!r}"
+        )
+
+    # PyPI Warehouse rejects ANY git+ / direct URL in Requires-Dist, even
+    # inside optional-dependencies.
+    for extra_name, reqs in extras.items():
+        for raw_req in reqs:
+            parsed = Requirement(raw_req)
+            assert parsed.url is None and "git+" not in raw_req, (
+                f"Optional extra {extra_name!r} contains direct URL: {raw_req!r}"
+            )
 
     gpu_names = {_normalize_pkg_name(req) for req in extras["gpu"]}
     expected_gpu = {"pyopencl", "loopy", "boxtree", "pymbolic", "pytools"}
@@ -302,9 +323,135 @@ def test_pyproject_optional_extras_declared_cleanly() -> None:
     assert "volumential[inducer]" in extras["test"]
     assert "volumential[inducer]" in extras["doc"]
 
-    # CI checks unpack a single pinned pyfmmlib requirement from ``fmmlib``.
-    assert len(extras["fmmlib"]) == 1
-    assert _normalize_pkg_name(extras["fmmlib"][0]) == "pyfmmlib"
+    # ``fmmlib`` resolves ``pyfmmlib>=2026.1`` cleanly from PyPI.
+    assert extras["fmmlib"] == ["pyfmmlib>=2026.1"]
+
+    # Development/CI Git pins for the optional inducer stack live in
+    # [tool.uv.sources] (never emitted into wheel METADATA / sdist PKG-INFO).
+    sources = pyproject.get("tool", {}).get("uv", {}).get("sources", {})
+    expected_git_pins = {
+        "arraycontext",
+        "boxtree",
+        "gmsh-interop",
+        "loopy",
+        "meshmode",
+        "pymbolic",
+        "pytential",
+        "pytools",
+        "sumpy",
+    }
+    normalized_sources = {_normalize_pkg_name(k): v for k, v in sources.items()}
+    assert expected_git_pins.issubset(normalized_sources), (
+        f"Missing [tool.uv.sources] Git pins: "
+        f"{sorted(expected_git_pins - set(normalized_sources))}"
+    )
+    commit_re = re.compile(r"^[0-9a-f]{40}$")
+    for pkg in expected_git_pins:
+        entry = normalized_sources[pkg]
+        assert isinstance(entry, dict) and "git" in entry, (
+            f"[tool.uv.sources].{pkg} must specify a git URL: {entry!r}"
+        )
+        assert commit_re.match(entry.get("rev", "")), (
+            f"[tool.uv.sources].{pkg} must pin a 40-char commit rev: {entry!r}"
+        )
+
+
+def _assert_metadata_pypi_clean(label: str, metadata_text: str) -> None:
+    """Assert distribution METADATA/PKG-INFO has zero ``git+`` / direct URLs."""
+    requires_dist = [
+        line
+        for line in metadata_text.splitlines()
+        if line.startswith("Requires-Dist:")
+    ]
+    assert requires_dist, f"{label} had no Requires-Dist headers"
+    bad: list[str] = []
+    for line in requires_dist:
+        raw = line.split(":", 1)[1].strip()
+        parsed = Requirement(raw)
+        if parsed.url is not None or "git+" in raw:
+            bad.append(line)
+    assert not bad, (
+        f"{label} contains PyPI-rejected direct URL Requires-Dist lines:\n"
+        + "\n".join(bad)
+    )
+    extras_headers = {
+        line.split(":", 1)[1].strip()
+        for line in metadata_text.splitlines()
+        if line.startswith("Provides-Extra:")
+    }
+    assert {"gpu", "bie", "inducer", "fmmlib", "benchmark", "test", "doc"}.issubset(
+        extras_headers
+    ), f"{label} missing Provides-Extra entries: {sorted(extras_headers)}"
+
+
+def test_built_wheel_and_sdist_metadata_have_zero_git_urls(
+    tmp_path: Path,
+) -> None:
+    """Built wheel METADATA and sdist PKG-INFO contain zero ``@ git+`` lines."""
+    import os
+
+    from setuptools import build_meta
+
+    meta_dir = tmp_path / "wheel_meta"
+    sdist_dir = tmp_path / "sdist"
+    meta_dir.mkdir()
+    sdist_dir.mkdir()
+
+    prev_cwd = Path.cwd()
+    os.chdir(_REPO_ROOT)
+    try:
+        dist_info_name = build_meta.prepare_metadata_for_build_wheel(str(meta_dir))
+        wheel_metadata = (meta_dir / dist_info_name / "METADATA").read_text(
+            encoding="utf-8"
+        )
+        sdist_filename = build_meta.build_sdist(str(sdist_dir))
+    finally:
+        os.chdir(prev_cwd)
+
+    _assert_metadata_pypi_clean(f"wheel/{dist_info_name}/METADATA", wheel_metadata)
+
+    with tarfile.open(sdist_dir / sdist_filename, "r:gz") as tf:
+        pkg_info_members = [
+            m
+            for m in tf.getmembers()
+            if m.name.count("/") == 1 and m.name.endswith("/PKG-INFO")
+        ]
+        assert len(pkg_info_members) == 1, (
+            f"Expected 1 top-level PKG-INFO in {sdist_filename}, "
+            f"got {pkg_info_members}"
+        )
+        extracted = tf.extractfile(pkg_info_members[0])
+        assert extracted is not None
+        sdist_metadata = extracted.read().decode("utf-8")
+
+    _assert_metadata_pypi_clean(f"sdist/{sdist_filename}/PKG-INFO", sdist_metadata)
+
+
+def test_bump_git_pins_reads_uv_sources() -> None:
+    """``.github/scripts/bump_git_pins.py`` parses ``[tool.uv.sources]`` cleanly."""
+    script_path = _REPO_ROOT / ".github" / "scripts" / "bump_git_pins.py"
+    if not script_path.is_file():
+        pytest.skip(
+            "Repository checkout required for .github/scripts/bump_git_pins.py"
+        )
+    spec = importlib.util.spec_from_file_location("bump_git_pins", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    pins = module.read_pins(_load_pyproject())
+    assert {
+        "arraycontext",
+        "boxtree",
+        "gmsh-interop",
+        "loopy",
+        "meshmode",
+        "pymbolic",
+        "pytential",
+        "pytools",
+        "sumpy",
+    } == set(pins)
 
 
 def test_pyproject_metadata_urls_cli_and_py_typed() -> None:
