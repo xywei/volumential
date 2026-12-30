@@ -286,7 +286,9 @@ class WidebandHelmholtz2DFMM(_WidebandHelmholtz2DWorkspaceBase):
 
         par_flag = nt != 1
         if lib is not None and nt > 0:
-            lib.set_omp_threads_2d_c(nt)
+            from loopty.runtime import set_num_threads
+
+            set_num_threads(nt)
 
         # ---- 1. Near-Field List-1 P2P ----
         t0 = time.perf_counter()

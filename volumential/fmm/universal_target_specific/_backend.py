@@ -12,7 +12,6 @@ from numpy.polynomial.legendre import leggauss, legvander
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm._universal_ts_kernels import (
     cached_l_tables as _cached_l_tables,
-    load_universal_ts_aot_helpers as _load_uts_aot_helpers,
     make_uts_rows as _make_uts_rows,
     native_c_universal_ts_kernel as _uts_kernel,
     universal_ts_aot_helpers_available as _uts_aot_available,
@@ -236,10 +235,10 @@ def _run_uts_poly_kernel(
 
 
 def _set_uts_omp_threads(n_threads: int) -> None:
-    """Configure OpenMP thread count for compiled Loopty/AOT runs."""
-    aot = _load_uts_aot_helpers()
-    if aot is not None and "set_omp_threads_uts_c" in aot.external_function_names:
-        aot["set_omp_threads_uts_c"](max(1, int(n_threads)))
+    """Configure OpenMP thread count via :func:`loopty.runtime.set_num_threads`."""
+    from loopty.runtime import set_num_threads
+
+    set_num_threads(max(1, int(n_threads)))
 
 
 def universal_ts_c_available() -> bool:

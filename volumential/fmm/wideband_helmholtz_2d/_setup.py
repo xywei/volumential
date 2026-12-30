@@ -699,6 +699,8 @@ class _WidebandHelmholtz2DSetupBase:
                     op_c.p, p_sig_p, op_c.rscale, inverse_scale=True
                 )
                 if self._lib is not None:
+                    from loopty.runtime import set_num_threads
+
                     from volumential.fmm._wideband_2d_kernels import (
                         ROKHLIN_CHILD_SX,
                         ROKHLIN_CHILD_SY,
@@ -706,7 +708,7 @@ class _WidebandHelmholtz2DSetupBase:
                     )
 
                     if self._num_threads > 0:
-                        self._lib.set_omp_threads_2d_c(self._num_threads)
+                        set_num_threads(self._num_threads)
                     up_r = np.empty((4, p_sig_p), dtype=np.float64)
                     up_i = np.empty((4, p_sig_p), dtype=np.float64)
                     dn_r = np.empty((4, p_sig_p), dtype=np.float64)

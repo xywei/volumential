@@ -187,7 +187,9 @@ class WidebandHelmholtz3DFMM(_WidebandHelmholtz3DNumPyBase):
         lib = self._lib
         nt = self._num_threads
         if lib is not None and nt > 0:
-            lib.set_omp_threads_3d_c(nt)
+            import loopty.runtime
+
+            loopty.runtime.set_num_threads(nt)
         use_par = nt != 1
         kr, ki = self._k.real, self._k.imag
         is_real_k = ki == 0.0
@@ -630,7 +632,9 @@ def direct_helmholtz_3d(
         )
         nt = int(num_threads) if num_threads is not None else 0
         if nt > 0:
-            lib.set_omp_threads_3d_c(nt)
+            import loopty.runtime
+
+            loopty.runtime.set_num_threads(nt)
         if has_chg and not has_dip:
             if pg == 1:
                 dir_knl = native_c_wideband_3d_kernel(
