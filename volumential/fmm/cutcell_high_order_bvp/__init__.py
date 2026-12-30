@@ -1,47 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""High-order 3D cut-cell volume potentials and Dirichlet BVP solvers.
-
-Implements a complete, vectorized 3D cut-cell volume-potential and interior
-Dirichlet boundary-value solver for Laplace, Yukawa, and Helmholtz kernels on
-smooth implicit domains (half-space, ball, torus, and wavy torus):
-
-1. **Orthogonal Legendre Box Basis with Host-Box Cell Agglomeration**:
-   Fits condition-number-safe degree-:math:`q` polynomial extensions
-   :math:`\\tilde{f}_K` using 3D tensor-product orthonormal Legendre polynomials
-   in normal-aligned host bricks with radial Gaussian weighting and inscribed
-   host-box agglomeration for tiny slivers (:math:`\\theta_K < 0.25`), keeping
-   :math:`\\kappa < 200`--``500`` even at :math:`q = 8, 10` down to
-   :math:`\\theta_K = 10^{-6}`.
-2. **Closed-Form Particular Solutions & Dual-Switch Green Reduction**:
-   Exact polynomial particular solutions for Laplace (Almansi), Yukawa, and
-   Helmholtz up to :math:`q = 10` (both box-centered and normal-aligned
-   Cauchy-zero for slivers), combined with the :math:`\\theta = 0.5` dual switch
-   (direct interior Green on :math:`\\partial K_{\\text{in}}` for
-   :math:`\\theta < 0.5` avoiding sliver cancellation; full box minus exterior
-   cap for :math:`\\theta \\ge 0.5`).
-3. **Distance-Adaptive Composite-Sinh Near-Singular Surface Quadrature**:
-   Replaces coarse fixed-order face/cap quadrature with 2D separable
-   composite-sinh quadrature on plain faces, clipped planar faces, and curved
-   surface caps whenever a target lies near the panel, eliminating the
-   clipped-face interior quadrature floor at :math:`q = 8` down to
-   :math:`10^{-6} h` from the wall.
-4. **Vectorized 3D BVP Solver with Intrinsic-Chart Homogeneous BIE**:
-   Couples either the exact cut-cell volume potential (``mode="fused_cap_bie"``,
-   yielding a :math:`C^\\infty` Dirichlet trace on :math:`\\partial\\Omega` and
-   sub-:math:`10^{-11}` convergence at fixed spectral BIE order) or the
-   extension-only full-box particular solution (``mode="extension_only"``,
-   whose ``1.001x``--``1.02x`` overhead ratio measures strictly
-   ``volume_extension_only_excluding_boundary_solve`` and excludes the
-   homogeneous BIE cost and staircase-trace resolution requirement) with a
-   spectrally accurate intrinsic-chart homogeneous Dirichlet BIE solver
-   (spherical harmonics on the ball; symmetry-accelerated 4-triangle periodic
-   Duffy Nystrom BIE with sinh-Duffy near-wall evaluation on the torus and
-   wavy torus).
-"""
+"""High-order 3D cut-cell volume potentials and Dirichlet BVP solvers."""
 
 from __future__ import annotations
 
-from volumential.fmm.cutcell_high_order_bvp._basis import (
+from volumential.fmm._cutcell_core.basis import (
     _UNIT_5_1D as _UNIT_5_1D,
     _UNIT_5_U as _UNIT_5_U,
     _UNIT_5_UF as _UNIT_5_UF,
@@ -62,20 +24,23 @@ from volumential.fmm.cutcell_high_order_bvp._basis import (
     _recenter_and_rotate_monomial as _recenter_and_rotate_monomial,
     _total_degree_exponents as _total_degree_exponents,
 )
-from volumential.fmm.cutcell_high_order_bvp._quad_2d import (
+from volumential.fmm._cutcell_core.sinh_duffy import (
     _assemble_3d_points as _assemble_3d_points,
     _duffy_rect_quadrature as _duffy_rect_quadrature,
     _find_1d_roots_with_extrema_vec as _find_1d_roots_with_extrema_vec,
-    _is_unimodal_axis as _is_unimodal_axis,
-    _quad_2d_implicit_domain as _quad_2d_implicit_domain,
     _sinh_1d_bucketed as _sinh_1d_bucketed,
     _sinh_1d_composite_scalar as _sinh_1d_composite_scalar,
     _solve_1d_root_secant_vec as _solve_1d_root_secant_vec,
     _solve_1d_root_vec as _solve_1d_root_vec,
 )
+from volumential.fmm.cutcell_high_order_bvp._quad_2d import (
+    _is_unimodal_axis as _is_unimodal_axis,
+    _quad_2d_implicit_domain as _quad_2d_implicit_domain,
+)
 from volumential.fmm.cutcell_high_order_bvp.bie import (
     IntrinsicBIEOperator,
     _build_ball_bie_operator as _build_ball_bie_operator,
+    _build_parametric_panel_bie_operator as _build_parametric_panel_bie_operator,
     _build_periodic_duffy_rule as _build_periodic_duffy_rule,
     _build_toroidal_bie_operator as _build_toroidal_bie_operator,
     _periodic_interp_weights as _periodic_interp_weights,
@@ -111,16 +76,13 @@ from volumential.fmm.cutcell_high_order_bvp.domains import (
     _verify_analytic_geometry as _verify_analytic_geometry,
     make_ball_domain,
     make_halfspace_domain,
+    make_parametric_domain,
     make_torus_domain,
     make_wavy_torus_domain,
 )
 from volumential.fmm.cutcell_high_order_bvp.extension import (
     _BOX_PROBE_27 as _BOX_PROBE_27,
     _EXTENSION_REG_MODES as _EXTENSION_REG_MODES,
-    _P3X as _P3X,
-    _P3Y as _P3Y,
-    _P3Z as _P3Z,
-    _PROBE_3_1D as _PROBE_3_1D,
     AgglomeratedExtensionFit,
     _find_inscribed_host_cube as _find_inscribed_host_cube,
     _legendre_to_box_monomials as _legendre_to_box_monomials,
@@ -163,7 +125,7 @@ from volumential.fmm.cutcell_high_order_bvp.volume import (
     _eval_full_boxes_fast as _eval_full_boxes_fast,
     _eval_point_sources_chunked as _eval_point_sources_chunked,
     _fit_monomial_on_interior_box as _fit_monomial_on_interior_box,
-    _fit_monomial_on_interior_box_with_residual as _fit_monomial_on_interior_box_with_residual,  # noqa: E501
+    _fit_monomial_on_interior_box_with_residual,  # noqa: F401
     _resolve_cutcell_quadrature_orders as _resolve_cutcell_quadrature_orders,
     solve_cutcell_volume_potential_3d,
 )
@@ -191,6 +153,7 @@ __all__ = [
     "fit_naive_monomial_extension",
     "make_ball_domain",
     "make_halfspace_domain",
+    "make_parametric_domain",
     "make_torus_domain",
     "make_wavy_torus_domain",
     "polynomial_particular_solution",
@@ -201,8 +164,8 @@ __all__ = [
 
 for _export_name in __all__:
     _export_obj = globals().get(_export_name)
-    if _export_obj is not None and getattr(_export_obj, '__module__', '').startswith(
-        f"{__name__}."
-    ):
+    if _export_obj is not None and getattr(
+        _export_obj, "__module__", ""
+    ).startswith((f"{__name__}.", "volumential.fmm._cutcell_core.")):
         _export_obj.__module__ = __name__
 del _export_name, _export_obj

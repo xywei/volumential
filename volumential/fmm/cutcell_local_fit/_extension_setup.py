@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Uniform-grid geometry setup, lender reach, and connected-sample queries.
-
-Implements tiny-leaf reach precomputation and lender selection, uniform-grid
-leaf classification, interior Roberts ``R_3`` sample generation, connected
-interior sample filtering, outside-layer donor assignment, and 26-neighbor
-cut-leaf indexing for :class:`LocalCutCellExtension`.
-"""
+"""Uniform-grid geometry setup, lender reach, and connected-sample queries."""
 
 from __future__ import annotations
 
@@ -13,15 +7,14 @@ import math
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any
 
 import numpy as np
 from scipy import linalg as sla
 from scipy.ndimage import label as ndimage_label
 from scipy.spatial import KDTree as cKDTree
 
-from volumential.fmm.cutcell_local_fit._normal_hybrid import fast_inside_indicator
-from volumential.fmm.cutcell_local_fit.basis import (
+from volumential.fmm._cutcell_core.basis import (
     _DEG_OFFS,
     _NEIGHBOR_OFFSETS_26,
     _SUB_NODES_64_IDX,
@@ -31,6 +24,7 @@ from volumential.fmm.cutcell_local_fit.basis import (
     eval_legendre_product_basis,
     roberts_r3_sequence,
 )
+from volumential.fmm.cutcell_local_fit._normal_hybrid import fast_inside_indicator
 from volumential.fmm.cutcell_local_fit.local_fit import (
     CutCellFitRecord,
     CutPieceGeometry,
@@ -50,321 +44,193 @@ from volumential.mesh._uniform_boxes import (
 @dataclass(frozen=True)
 class LenderReachData:
     """Geometry-only reach numbers ``r_l(K, j)`` and ``R_n(K, j)`` for tiny leaf
-    ``K``.
-    """
+    ``K``."""
 
     leaf_index: int
-    candidate_lenders: (
-        np.ndarray
-    )  # (n_cand,) cut-leaf indices, own fit first if available
-    candidate_degrees: np.ndarray  # (n_cand,) N_j
-    r_l: np.ndarray  # (n_cand, 13) reach per degree
-    r_cum: np.ndarray  # (n_cand, 13) cumulative noise reach R_n
+    candidate_lenders: np.ndarray
+    candidate_degrees: np.ndarray
+    r_l: np.ndarray
+    r_cum: np.ndarray
 
 
 def _compute_lender_reach(
-    leaf_idx: int,
-    leaf_lower: np.ndarray,
-    leaf_h: float,
-    piece: CutPieceGeometry,
-    outside_points: np.ndarray,
-    outside_depths: np.ndarray,
+    leaf_idx: int, leaf_lower: np.ndarray, leaf_h: float, piece: CutPieceGeometry,
+    outside_points: np.ndarray, outside_depths: np.ndarray,
     candidate_lenders: Sequence[int],
-    fits: Sequence[CutCellFitRecord | None],
-    *,
-    n_inside_points: int = 16,
+    fits: Sequence[CutCellFitRecord | None], *, n_inside_points: int = 16,
 ) -> LenderReachData:
-    """Precompute geometry-only reach arrays ``r_l(K, j)`` and ``R_n(K, j)`` (Section
-    4).
-    """
     cands = [int(j) for j in candidate_lenders if fits[int(j)] is not None]
     n_cand = len(cands)
-    r_l = np.zeros((n_cand, 13), dtype=np.float64)
-    r_cum = np.zeros((n_cand, 13), dtype=np.float64)
+    r_l, r_cum = np.zeros((n_cand, 13)), np.zeros((n_cand, 13))
     c_degs = np.array(
-        [f.degree for f in (fits[j] for j in cands) if f is not None],
-        dtype=np.int64,
+        [f.degree for f in (fits[j] for j in cands) if f is not None], dtype=np.int64
     )
-
-    if len(piece.points) > 0:
-        in_idx = np.unique(
-            np.linspace(0, len(piece.points) - 1, n_inside_points).astype(np.int64)
-        )
-        y_in = piece.points[in_idx]
-    else:
-        y_in = np.zeros((0, 3), dtype=np.float64)
-    y_out = np.asarray(outside_points, dtype=np.float64).reshape(-1, 3)
-    d_out = np.asarray(outside_depths, dtype=np.float64).reshape(-1)
-
-    h2 = float(leaf_h) * float(leaf_h)
-    w_in = np.full(len(y_in), h2, dtype=np.float64)
-    w_out = h2 * (_rho_bernstein(np.abs(d_out) / float(leaf_h)) ** -16.0)
-    weights = np.concatenate([w_in, w_out], axis=0)
+    y_in = piece.points[np.unique(np.linspace(
+        0, len(piece.points) - 1, n_inside_points
+    ).astype(np.int64))] if len(piece.points) else np.zeros((0, 3))
+    y_out, d_out = np.asarray(
+        outside_points, dtype=np.float64
+    ).reshape(-1, 3), np.asarray(outside_depths, dtype=np.float64).reshape(-1)
+    h2 = float(leaf_h) ** 2
+    weights = np.concatenate([
+        np.full(len(y_in), h2),
+        h2 * (_rho_bernstein(np.abs(d_out) / float(leaf_h)) ** -16.0)
+    ])
     if len(weights) == 0 or n_cand == 0:
         return LenderReachData(
-            leaf_index=leaf_idx,
-            candidate_lenders=np.asarray(cands, dtype=np.int64),
-            candidate_degrees=c_degs,
-            r_l=r_l,
-            r_cum=r_cum,
+            leaf_idx, np.asarray(cands, dtype=np.int64), c_degs, r_l, r_cum
         )
 
     for c_idx, j in enumerate(cands):
-        f_j = fits[j]
-        assert f_j is not None
-        deg_j = f_j.degree
-        r_j_t = f_j.r_tri.T
-        blocks: list[np.ndarray] = []
-        if len(y_in) > 0:
-            # Inside points MUST be read through K's 8^3 nodal interpolant
+        fj = fits[j]
+        assert fj is not None
+        dj, rjt = fj.degree, fj.r_tri.T
+        blocks = []
+        if len(y_in):
             e_in = _eval_interpolated_basis_on_leaf(
-                y_in, leaf_lower, leaf_h, f_j.box_lower, f_j.box_upper, deg_j
+                y_in, leaf_lower, leaf_h, fj.box_lower, fj.box_upper, dj
             )
-            if j == leaf_idx and f_j.node_correction_high is not None:
-                a_in = _leaf_interpolation_matrix(leaf_lower, leaf_h, y_in)
+            if j == leaf_idx and fj.node_correction_high is not None:
                 e_in = e_in.copy()
-                e_in[:, f_j.high_axis_mask] += a_in @ f_j.node_correction_high
-            blocks.append(
-                sla.solve_triangular(r_j_t, e_in.T, lower=True, check_finite=False).T
-            )
-        if len(y_out) > 0:
-            # Outside points read Phi directly
-            e_out = eval_legendre_product_basis(
-                y_out, f_j.box_lower, f_j.box_upper, deg_j
-            )
-            blocks.append(
-                sla.solve_triangular(
-                    r_j_t, e_out.T, lower=True, check_finite=False
-                ).T
-            )
+                e_in[:, fj.high_axis_mask] += _leaf_interpolation_matrix(
+                    leaf_lower, leaf_h, y_in
+                ) @ fj.node_correction_high
+            blocks.append(sla.solve_triangular(
+                rjt, e_in.T, lower=True, check_finite=False
+            ).T)
+        if len(y_out):
+            blocks.append(sla.solve_triangular(
+                rjt,
+                eval_legendre_product_basis(y_out, fj.box_lower, fj.box_upper, dj).T,
+                lower=True, check_finite=False
+            ).T)
         phi_all = np.concatenate(blocks, axis=0)
-        offs = _DEG_OFFS[: deg_j + 1]
-        r2 = np.add.reduceat(phi_all * phi_all, offs, axis=1)
-        rl_pts = np.sqrt(r2)
-        rn_pts = np.sqrt(np.cumsum(r2, axis=1))
-        r_l[c_idx, : deg_j + 1] = np.max(weights[:, None] * rl_pts, axis=0)
-        r_cum[c_idx, : deg_j + 1] = np.max(weights[:, None] * rn_pts, axis=0)
-
+        r2 = np.add.reduceat(phi_all * phi_all, _DEG_OFFS[: dj + 1], axis=1)
+        r_l[c_idx, : dj + 1] = np.max(weights[:, None] * np.sqrt(r2), axis=0)
+        r_cum[c_idx, : dj + 1] = np.max(
+            weights[:, None] * np.sqrt(np.cumsum(r2, axis=1)), axis=0
+        )
     return LenderReachData(
-        leaf_index=leaf_idx,
-        candidate_lenders=np.asarray(cands, dtype=np.int64),
-        candidate_degrees=c_degs,
-        r_l=r_l,
-        r_cum=r_cum,
+        leaf_idx, np.asarray(cands, dtype=np.int64), c_degs, r_l, r_cum
     )
 
 
 def select_lender_and_degree(
-    reach: LenderReachData,
-    a_by_leaf: Sequence[np.ndarray | None],
+    reach: LenderReachData, a_by_leaf: Sequence[np.ndarray | None],
     sig_by_leaf: np.ndarray,
-    sw_by_leaf: np.ndarray,
-    *,
-    min_degree: int = 3,
-    tie_rel_tol: float = 1.0e-6,
+    sw_by_leaf: np.ndarray, *, min_degree: int = 3, tie_rel_tol: float = 1.0e-6,
 ) -> tuple[int, int, float]:
     """Choose ``(lender_leaf, degree, cost)`` for a tiny leaf AT the borrowing leaf.
-
-    Implements Section 4 Steps 4--5:
-
-    .. math::
-
-       c(K, j, n) = \\sum_{\\ell = n+1}^{N_j} t_\\ell r_\\ell(K, j)
-                    + \\sigma_j R_n(K, j) + U_j,
-
-    with :math:`t_\\ell = \\sqrt{a_\\ell - \\sigma_j^2}` for
-    :math:`a_\\ell > 4\\sigma_j^2` else :math:`0`, and
-    :math:`U_j = \\sqrt{\\max(\\sigma_j^2 - \\sigma_{w,j}^2, 0)}\\,
-    r_{N_j}\\max(1, r_{N_j} / r_{N_j - 1})`.
-
-    Crucially, the truncation degree :math:`n` is optimized *at the borrowing
-    leaf* :math:`K` rather than taking the lender's own degree. Ties within
-    relative ``1e-6`` prefer the leaf's own fit first, then candidate order,
-    then the larger degree.
     """
-    best_cost = math.inf
-    best_lender = reach.leaf_index
-    best_deg = min_degree
-
+    best_cost, best_lender, best_deg = math.inf, reach.leaf_index, min_degree
     for c_idx, j_raw in enumerate(reach.candidate_lenders):
         j = int(j_raw)
-        a_j = a_by_leaf[j]
-        if a_j is None:
+        if (a_j := a_by_leaf[j]) is None:
             continue
-        deg_j = int(reach.candidate_degrees[c_idx])
-        sig_j = float(sig_by_leaf[j])
-        sw_j = float(sw_by_leaf[j])
+        dj, sig_j, sw_j = int(
+            reach.candidate_degrees[c_idx]
+        ), float(sig_by_leaf[j]), float(sw_by_leaf[j])
         sig2 = sig_j * sig_j
-
         t_amp = np.where(
-            a_j[: deg_j + 1] > 4.0 * sig2,
-            np.sqrt(np.maximum(a_j[: deg_j + 1] - sig2, 0.0)),
-            0.0,
+            a_j[: dj + 1] > 4.0 * sig2,
+            np.sqrt(np.maximum(a_j[: dj + 1] - sig2, 0.0)), 0.0
         )
-        rl_j = reach.r_l[c_idx, : deg_j + 1]
-        rn_j = reach.r_cum[c_idx, : deg_j + 1]
-        r_prev = float(rl_j[deg_j - 1]) if deg_j >= 1 else 0.0
-        ratio = float(rl_j[deg_j]) / r_prev if r_prev > 0.0 else 1.0
-        u_tail = (
-            math.sqrt(max(sig2 - sw_j * sw_j, 0.0))
-            * float(rl_j[deg_j])
-            * max(1.0, ratio)
+        rl_j, rn_j = reach.r_l[c_idx, : dj + 1], reach.r_cum[c_idx, : dj + 1]
+        r_prev = float(rl_j[dj - 1]) if dj >= 1 else 0.0
+        u_tail = math.sqrt(max(sig2 - sw_j * sw_j, 0.0)) * float(rl_j[dj]) * max(
+            1.0, float(rl_j[dj]) / r_prev if r_prev > 0.0 else 1.0
         )
         terms = t_amp * rl_j
         dropped = np.cumsum(terms[::-1])[::-1] - terms
-
-        for n in range(deg_j, min_degree - 1, -1):
+        for n in range(dj, min_degree - 1, -1):
             cost = float(dropped[n]) + sig_j * float(rn_j[n]) + u_tail
             if cost < best_cost * (1.0 - tie_rel_tol):
-                best_cost = cost
-                best_lender = j
-                best_deg = n
-
+                best_cost, best_lender, best_deg = cost, j, n
     return best_lender, best_deg, best_cost
 
 
 def _grid_flat_key(ijk: np.ndarray, margin: int, grid_n: int) -> np.ndarray:
-    """Convert integer cell coordinates ``(..., 3)`` to flat grid index."""
     j = np.asarray(ijk, dtype=np.int64) + margin
     return (j[..., 0] * grid_n + j[..., 1]) * grid_n + j[..., 2]
 
 
 def _classify_uniform_grid(
-    surface: ParametricSurface3D,
-    n_per_axis: int,
-    margin: int,
-    h: float,
+    surface: ParametricSurface3D, n_per_axis: int, margin: int, h: float,
     origin: np.ndarray,
-    sample_spacing: float,
-    sample_normals: np.ndarray,
-) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    float,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-]:
-    """Classify uniform grid leaves into outside (0), cut (1), and inner (2)."""
+    sample_spacing: float, sample_normals: np.ndarray,
+) -> tuple[Any, ...]:
     grid_n = n_per_axis + 2 * margin
     coords = np.arange(-margin, n_per_axis + margin, dtype=np.int64)
     gi, gj, gk = np.meshgrid(coords, coords, coords, indexing="ij")
     all_ijk = np.stack([gi.ravel(), gj.ravel(), gk.ravel()], axis=1)
     all_lo = origin[None, :] + h * all_ijk
-
     if surface.kind == "star":
-        center_depth = surface.eval_inside_indicator(
+        c_depth = surface.eval_inside_indicator(
             all_lo + 0.5 * h, sample_spacing=sample_spacing
         )
-        # Conservative radius bound using linear_map singular values
-        sv_min = float(sla.svdvals(surface.linear_map)[-1])
-        reach_r = (0.5 * math.sqrt(3.0) / max(sv_min, 0.1) + 0.25) * h
-        cls = np.where(center_depth > 0.0, 2, 0).astype(np.int8)
-        near = np.flatnonzero(np.abs(center_depth) < reach_r)
+        reach_r = (0.5 * math.sqrt(3.0) / max(
+            float(sla.svdvals(surface.linear_map)[-1]), 0.1
+        ) + 0.25) * h
     else:
-        center_depth = fast_inside_indicator(
-            surface,
-            all_lo + 0.5 * h,
-            sample_spacing=sample_spacing,
-            sample_normals=sample_normals,
+        c_depth = fast_inside_indicator(
+            surface, all_lo + 0.5 * h, sample_spacing=sample_spacing,
+            sample_normals=sample_normals
         )
-        cls = np.where(center_depth > 0.0, 2, 0).astype(np.int8)
         reach_r = (0.5 * math.sqrt(3.0) + 1.0e-9) * h
-        near = np.flatnonzero(np.abs(center_depth) < reach_r)
-
+    cls = np.where(c_depth > 0.0, 2, 0).astype(np.int8)
     assert surface._sample_points is not None
-    s_ijk = np.floor((surface._sample_points - origin[None, :]) / h).astype(np.int64)
     has_wall = np.zeros(len(all_ijk), dtype=bool)
-    has_wall[_grid_flat_key(s_ijk, margin, grid_n)] = True
-    near = np.union1d(near, np.flatnonzero(has_wall))
+    has_wall[_grid_flat_key(
+        np.floor((surface._sample_points - origin[None, :]) / h).astype(np.int64),
+        margin, grid_n
+    )] = True
+    near = np.union1d(
+        np.flatnonzero(np.abs(c_depth) < reach_r), np.flatnonzero(has_wall)
+    )
 
-    lat_9 = _tensor_points(np.linspace(0.0, 1.0, 9))
-    inside_mask = np.repeat((cls == 2)[:, None], _NODES_PER_BOX, axis=1)
-    body_scale = max(float(np.max(center_depth)), 0.5 * h)
-
-    for start in range(0, len(near), 256):
-        batch = near[start : start + 256]
-        x_nod = (all_lo[batch][:, None, :] + h * _BOX_NODES[None, :, :]).reshape(
-            -1, 3
-        )
+    lat_9, inside_mask = _tensor_points(np.linspace(0.0, 1.0, 9)), np.repeat(
+        (cls == 2)[:, None], _NODES_PER_BOX, axis=1
+    )
+    body_scale = max(float(np.max(c_depth)), 0.5 * h)
+    for st in range(0, len(near), 256):
+        b = near[st : st + 256]
         d_nod = fast_inside_indicator(
             surface,
-            x_nod,
-            sample_spacing=sample_spacing,
-            sample_normals=sample_normals,
-        ).reshape(len(batch), _NODES_PER_BOX)
-        x_lat = (all_lo[batch][:, None, :] + h * lat_9[None, :, :]).reshape(-1, 3)
+            (all_lo[b][:, None, :] + h * _BOX_NODES[None, :, :]).reshape(-1, 3),
+            sample_spacing=sample_spacing, sample_normals=sample_normals
+        ).reshape(len(b), _NODES_PER_BOX)
         d_lat = fast_inside_indicator(
-            surface,
-            x_lat,
-            sample_spacing=sample_spacing,
-            sample_normals=sample_normals,
-        ).reshape(len(batch), len(lat_9))
-        inside_mask[batch] = d_nod >= 0.0
+            surface, (all_lo[b][:, None, :] + h * lat_9[None, :, :]).reshape(-1, 3),
+            sample_spacing=sample_spacing, sample_normals=sample_normals
+        ).reshape(len(b), len(lat_9))
+        inside_mask[b] = d_nod >= 0.0
         body_scale = max(body_scale, float(np.max(d_nod)))
-        mn = np.minimum(d_nod.min(axis=1), d_lat.min(axis=1))
-        mx = np.maximum(d_nod.max(axis=1), d_lat.max(axis=1))
-        cls[batch] = np.where(
-            has_wall[batch] | ((mn < 0.0) & (mx > 0.0)),
-            1,
-            np.where(mx > 0.0, 2, 0),
+        mn, mx = np.minimum(
+            d_nod.min(axis=1), d_lat.min(axis=1)
+        ), np.maximum(d_nod.max(axis=1), d_lat.max(axis=1))
+        cls[b] = np.where(
+            has_wall[b] | ((mn < 0.0) & (mx > 0.0)), 1, np.where(mx > 0.0, 2, 0)
         )
 
-    inner_grid_ids = np.flatnonzero(cls == 2)
-    cut_grid_ids = np.flatnonzero(cls == 1)
-    n_inner = len(inner_grid_ids)
-    n_cut = len(cut_grid_ids)
-
-    # Build lookup from grid key to active row index (inner: 0..n_inner-1, cut:
-    # n_inner..n_inner+n_cut-1)
-    grid_to_active = np.full(len(all_ijk), -1, dtype=np.int64)
-    grid_to_active[inner_grid_ids] = np.arange(n_inner, dtype=np.int64)
-    grid_to_active[cut_grid_ids] = n_inner + np.arange(n_cut, dtype=np.int64)
-
-    active_ijk = np.concatenate(
-        [all_ijk[inner_grid_ids], all_ijk[cut_grid_ids]], axis=0
-    )
-    active_lo = np.concatenate(
-        [all_lo[inner_grid_ids], all_lo[cut_grid_ids]], axis=0
-    )
-    active_inside = np.concatenate(
-        [inside_mask[inner_grid_ids], inside_mask[cut_grid_ids]],
-        axis=0,
+    inner_ids, cut_ids = np.flatnonzero(cls == 2), np.flatnonzero(cls == 1)
+    g2a = np.full(len(all_ijk), -1, dtype=np.int64)
+    g2a[inner_ids], g2a[cut_ids] = (
+        np.arange(len(inner_ids)), len(inner_ids) + np.arange(len(cut_ids))
     )
     return (
-        all_ijk,
-        all_lo,
-        cls,
-        center_depth,
-        body_scale,
-        inner_grid_ids,
-        cut_grid_ids,
-        grid_to_active,
-        active_ijk,
-        active_lo,
-        active_inside,
+        all_ijk, all_lo, cls, c_depth, body_scale, inner_ids, cut_ids, g2a,
+        np.concatenate([all_ijk[inner_ids], all_ijk[cut_ids]]),
+        np.concatenate([all_lo[inner_ids], all_lo[cut_ids]]),
+        np.concatenate([inside_mask[inner_ids], inside_mask[cut_ids]]),
     )
 
 
 def _collect_r3_neighborhood_impl(
-    cut_indices: Sequence[int],
-    cut_grid_ids: np.ndarray,
-    cut_ijk: np.ndarray,
-    grid_n: int,
-    margin: int,
-    n_per_axis: int,
+    ext: Any, cut_indices: Sequence[int]
 ) -> set[int]:
-    """Return cut-leaf indices within Chebyshev distance 2 of *cut_indices*."""
-    n_cut = len(cut_grid_ids)
-    grid_to_cut = np.full(grid_n**3, -1, dtype=np.int64)
-    grid_to_cut[cut_grid_ids] = np.arange(n_cut, dtype=np.int64)
-    min_c = -margin
-    max_c = n_per_axis + margin - 1
+    g2c = np.full(ext._grid_n**3, -1, dtype=np.int64)
+    g2c[ext.cut_grid_ids] = np.arange(len(ext.cut_grid_ids), dtype=np.int64)
+    min_c, max_c = -ext.margin, ext.n_per_axis + ext.margin - 1
     offs = np.array(
         [
             (dx, dy, dz)
@@ -374,487 +240,291 @@ def _collect_r3_neighborhood_impl(
         ],
         dtype=np.int64,
     )
+    cut_ijk = ext._active_ijk[ext.n_inner :]
     needed: set[int] = set()
     for k in cut_indices:
         nbr = cut_ijk[int(k)][None, :] + offs
-        ok = np.all((nbr >= min_c) & (nbr <= max_c), axis=1)
-        c_ids = grid_to_cut[_grid_flat_key(nbr[ok], margin, grid_n)]
-        for cid in c_ids[c_ids >= 0]:
-            needed.add(int(cid))
+        in_b = np.all((nbr >= min_c) & (nbr <= max_c), axis=1)
+        c_ids = g2c[_grid_flat_key(nbr[in_b], ext.margin, ext._grid_n)]
+        needed.update(int(cid) for cid in c_ids[c_ids >= 0])
     return needed
 
 
 def _build_cut_cell_r3_samples_impl(
-    surface: ParametricSurface3D,
-    cut_lo: np.ndarray,
-    h: float,
-    cut_cell_samples: int,
-    sample_spacing: float,
-    sample_normals: np.ndarray,
-    *,
-    workers: int = 1,
-    cut_subset: set[int] | None = None,
+    ext: Any, *, workers: int = 1, cut_subset: set[int] | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Generate interior Roberts ``R_3`` sample points for cut leaves."""
-    n_cut = len(cut_lo)
-    r3_unit = roberts_r3_sequence(cut_cell_samples)
+    cut_lo = ext._active_lo[ext.n_inner :]
+    n_cut, r3_u = len(cut_lo), roberts_r3_sequence(ext.cut_cell_samples)
     targets = range(n_cut) if cut_subset is None else sorted(cut_subset)
-    chunks_by_k: list[np.ndarray] = [
-        np.zeros((0, 3), dtype=np.float64) for _ in range(n_cut)
-    ]
+    chunks = [np.zeros((0, 3), dtype=np.float64) for _ in range(n_cut)]
 
-    def _sample_one_cut(k: int) -> tuple[int, np.ndarray]:
-        cand = cut_lo[k][None, :] + h * r3_unit
-        d_val = fast_inside_indicator(
-            surface,
-            cand,
-            sample_spacing=sample_spacing,
-            sample_normals=sample_normals,
+    def _one(k: int) -> tuple[int, np.ndarray]:
+        cand = cut_lo[k][None, :] + ext.h * r3_u
+        ind = fast_inside_indicator(
+            ext.surface, cand, sample_spacing=ext.sample_spacing,
+            sample_normals=ext._sample_normals,
         )
-        return k, cand[d_val >= 0.0]
+        return k, cand[ind >= 0.0]
 
     if workers > 1 and len(targets) > 4:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for k, pts_k in pool.map(_sample_one_cut, targets):
-                chunks_by_k[k] = pts_k
+            for k, pk in pool.map(_one, targets):
+                chunks[k] = pk
     else:
         for k in targets:
-            _, chunks_by_k[k] = _sample_one_cut(k)
+            _, chunks[k] = _one(k)
+    offs = np.concatenate([[0], np.cumsum([len(c) for c in chunks])])
+    return (np.concatenate(chunks, axis=0) if offs[-1] else np.zeros((0, 3))), offs
 
-    offsets = np.zeros(n_cut + 1, dtype=np.int64)
-    for k, pts_k in enumerate(chunks_by_k):
-        offsets[k + 1] = offsets[k] + len(pts_k)
-    if offsets[-1] == 0:
-        return np.zeros((0, 3), dtype=np.float64), offsets
-    return np.concatenate(chunks_by_k, axis=0), offsets
+
+def _active_lattice_in_box(
+    ext: Any, box_lo: np.ndarray, box_hi: np.ndarray
+) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, np.ndarray] | None:
+    x_axes, c_axes, l_axes = [], [], []
+    origin, h, margin, grid_n = ext.origin, ext.h, ext.margin, ext._grid_n
+    for a in range(3):
+        c0 = max(math.floor((box_lo[a] - origin[a]) / h) - 1, -margin)
+        c1 = min(
+            math.floor((box_hi[a] - origin[a]) / h) + 1,
+            ext.n_per_axis + margin - 1,
+        )
+        if c1 < c0:
+            return None
+        ca = np.arange(c0, c1 + 1, dtype=np.int64)
+        z = origin[a] + h * (ca[:, None] + _UNIT_NODES[None, :])
+        keep = (z >= box_lo[a]) & (z <= box_hi[a])
+        if not keep.any():
+            return None
+        x_axes.append(z[keep])
+        c_axes.append(np.repeat(ca, _Q).reshape(-1, _Q)[keep])
+        l_axes.append(np.tile(np.arange(_Q, dtype=np.int64), (len(ca), 1))[keep])
+    ci, cj, ck = np.meshgrid(*c_axes, indexing="ij")
+    li, lj, lk = np.meshgrid(*l_axes, indexing="ij")
+    flat_k = ((ci + margin) * grid_n + (cj + margin)) * grid_n + (ck + margin)
+    act = ext._grid_to_active[flat_k]
+    used = act >= 0
+    flat_n = np.where(used, act * _NODES_PER_BOX + (li * _Q + lj) * _Q + lk, -1)
+    used[used] = ext.active_inside.reshape(-1)[flat_n[used]]
+    return (x_axes, act, used, flat_n) if used.any() else None
 
 
 def _connected_oversampled_samples_impl(
-    cut_idx: int,
-    piece: CutPieceGeometry,
-    box_lo: np.ndarray,
-    box_hi: np.ndarray,
-    *,
-    origin: np.ndarray,
-    h: float,
-    margin: int,
-    n_per_axis: int,
-    grid_n: int,
-    n_inner: int,
-    grid_to_active: np.ndarray,
-    active_lo: np.ndarray,
-    active_inside: np.ndarray,
-    cut_sample_coords: np.ndarray,
-    cut_sample_starts: np.ndarray,
-    cut_sample_ends: np.ndarray,
-    surface: ParametricSurface3D,
-    sample_spacing: float,
-    sample_normals: np.ndarray,
-    connected_sample_mode: Literal["lattice", "graph"],
+    ext: Any, cut_idx: int, piece: CutPieceGeometry,
+    box_lo: np.ndarray, box_hi: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Collect connected interior samples (inner Gauss nodes + cut ``R_3``
-    points) inside ``[box_lo, box_hi]``.
-    """
-    c_mins = np.empty(3, dtype=np.int64)
-    c_maxs = np.empty(3, dtype=np.int64)
-    for a in range(3):
-        c_mins[a] = max(math.floor((box_lo[a] - origin[a]) / h) - 1, -margin)
-        c_maxs[a] = min(
-            math.floor((box_hi[a] - origin[a]) / h) + 1,
-            n_per_axis + margin - 1,
-        )
-        if c_maxs[a] < c_mins[a]:
-            return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
-
-    r0 = np.arange(c_mins[0], c_maxs[0] + 1, dtype=np.int64)
-    r1 = np.arange(c_mins[1], c_maxs[1] + 1, dtype=np.int64)
-    r2 = np.arange(c_mins[2], c_maxs[2] + 1, dtype=np.int64)
-    gi, gj, gk = np.meshgrid(r0, r1, r2, indexing="ij")
-    g_keys = (
-        (gi.ravel() + margin) * grid_n + (gj.ravel() + margin)
-    ) * grid_n + (gk.ravel() + margin)
-    act_rows = grid_to_active[g_keys]
-    act_rows = act_rows[act_rows >= 0]
-    if len(act_rows) == 0:
-        return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
-
-    idx_parts: list[np.ndarray] = []
-    xyz_parts: list[np.ndarray] = []
-    cut_base = n_inner * _NODES_PER_BOX
-    for act_row_raw in act_rows:
-        act_row = int(act_row_raw)
-        if act_row < n_inner:
-            pts = active_lo[act_row][None, :] + h * _BOX_NODES
-            in_box = np.all(
-                (pts >= box_lo[None, :]) & (pts <= box_hi[None, :]), axis=1
+    origin, h, margin, grid_n = ext.origin, ext.h, ext.margin, ext._grid_n
+    c_mins = np.array(
+        [max(
+            math.floor((box_lo[a] - origin[a]) / h) - 1, -margin
+        ) for a in range(3)],
+        dtype=np.int64,
+    )
+    c_maxs = np.array(
+        [
+            min(
+                math.floor((box_hi[a] - origin[a]) / h) + 1,
+                ext.n_per_axis + margin - 1,
             )
-            loc = np.flatnonzero(in_box)
-            if len(loc) > 0:
-                idx_parts.append(act_row * _NODES_PER_BOX + loc)
-                xyz_parts.append(pts[loc])
+            for a in range(3)
+        ],
+        dtype=np.int64,
+    )
+    if (c_maxs < c_mins).any():
+        return np.zeros(0, dtype=np.int64), np.zeros((0, 3))
+    gi, gj, gk = np.meshgrid(
+        *(np.arange(c_mins[a], c_maxs[a] + 1) for a in range(3)), indexing="ij"
+    )
+    fk = ((gi.ravel() + margin) * grid_n + (gj.ravel() + margin)) * grid_n
+    act_rows = ext._grid_to_active[fk + (gk.ravel() + margin)]
+    act_rows = act_rows[act_rows >= 0]
+    idx_p, xyz_p, cut_base = [], [], ext.n_inner * _NODES_PER_BOX
+    for ar in act_rows:
+        ai = int(ar)
+        if ai < ext.n_inner:
+            pts = ext._active_lo[ai][None, :] + h * _BOX_NODES
+            base = ai * _NODES_PER_BOX
         else:
-            c_id = act_row - n_inner
-            s0 = int(cut_sample_starts[c_id])
-            s1 = int(cut_sample_ends[c_id])
+            s0 = int(ext._cut_sample_starts[ai - ext.n_inner])
+            s1 = int(ext._cut_sample_ends[ai - ext.n_inner])
             if s1 <= s0:
                 continue
-            pts = cut_sample_coords[s0:s1]
-            in_box = np.all(
-                (pts >= box_lo[None, :]) & (pts <= box_hi[None, :]), axis=1
-            )
-            loc = np.flatnonzero(in_box)
-            if len(loc) > 0:
-                idx_parts.append(cut_base + s0 + loc)
-                xyz_parts.append(pts[loc])
-
-    if not idx_parts:
-        return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
-
-    indices = np.concatenate(idx_parts)
-    coords = np.concatenate(xyz_parts, axis=0)
+            pts, base = ext._cut_sample_coords[s0:s1], cut_base + s0
+        in_box = np.all((pts >= box_lo[None, :]) & (pts <= box_hi[None, :]), axis=1)
+        if len(loc := np.flatnonzero(in_box)):
+            idx_p.append(base + loc)
+            xyz_p.append(pts[loc])
+    if not idx_p:
+        return np.zeros(0, dtype=np.int64), np.zeros((0, 3))
+    indices, coords = np.concatenate(idx_p), np.concatenate(xyz_p, axis=0)
     if len(coords) < 2:
         return indices, coords
 
     def _fast_in(x: np.ndarray) -> np.ndarray:
         return (
             fast_inside_indicator(
-                surface,
-                x,
-                sample_spacing=sample_spacing,
-                sample_normals=sample_normals,
+                ext.surface, x, sample_spacing=ext.sample_spacing,
+                sample_normals=ext._sample_normals,
             )
             >= 0.0
         )
 
-    # Fast O(1) transverse monotone-graph bypass on provably smooth windows
     if _certify_simple_connectivity(
-        piece, box_lo, box_hi, surface, sample_normals, _fast_in
+        piece, box_lo, box_hi, ext.surface, ext._sample_normals, _fast_in
     ):
         return indices, coords
-
-    if connected_sample_mode == "graph":
+    if ext.connected_sample_mode == "graph":
         keep, _ = filter_connected_samples(
-            coords,
-            piece,
-            _fast_in,
-            surface=surface,
-            sample_normals=sample_normals,
-            box_bounds=(box_lo, box_hi),
+            coords, piece, _fast_in, surface=ext.surface,
+            sample_normals=ext._sample_normals, box_bounds=(box_lo, box_hi),
             fast_bypass=False,
         )
         return indices[keep], coords[keep]
 
-    # Lattice-based connected-component filter (fast on smooth bodies)
-    x_axes: list[np.ndarray] = []
-    cell_axes: list[np.ndarray] = []
-    loc_axes: list[np.ndarray] = []
-    for a in range(3):
-        c_arr = np.arange(c_mins[a], c_maxs[a] + 1, dtype=np.int64)
-        z = origin[a] + h * (c_arr[:, None] + _UNIT_NODES[None, :])
-        keep_a = (z >= box_lo[a]) & (z <= box_hi[a])
-        if not keep_a.any():
-            return indices, coords
-        x_axes.append(z[keep_a])
-        cell_axes.append(np.repeat(c_arr, _Q).reshape(-1, _Q)[keep_a])
-        loc_axes.append(
-            np.tile(np.arange(_Q, dtype=np.int64), (len(c_arr), 1))[keep_a]
-        )
-
-    ci, cj, ck = np.meshgrid(
-        cell_axes[0], cell_axes[1], cell_axes[2], indexing="ij"
-    )
-    li, lj, lk = np.meshgrid(loc_axes[0], loc_axes[1], loc_axes[2], indexing="ij")
-    l_keys = ((ci + margin) * grid_n + (cj + margin)) * grid_n + (ck + margin)
-    l_act = grid_to_active[l_keys]
-    l_loc = (li * _Q + lj) * _Q + lk
-    used = l_act >= 0
-    flat_num = np.where(used, l_act * _NODES_PER_BOX + l_loc, -1)
-    used[used] = active_inside.reshape(-1)[flat_num[used]]
-    if not used.any():
+    lat = _active_lattice_in_box(ext, box_lo, box_hi)
+    if lat is None:
         return indices, coords
-
+    x_axes, l_act, used, _ = lat
     lbl_res = ndimage_label(used, np.ones((3, 3, 3), dtype=np.int8))
     assert isinstance(lbl_res, tuple)
-    parts = np.asarray(lbl_res[0], dtype=np.int64)
-    n_parts = int(lbl_res[1])
+    parts, n_parts = np.asarray(lbl_res[0], dtype=np.int64), int(lbl_res[1])
     if n_parts <= 1:
         return indices, coords
-
-    own_row = n_inner + cut_idx
-    own_counts = np.bincount(
-        parts[used & (l_act == own_row)], minlength=n_parts + 1
-    )[1:]
     ii, jj, kk = np.nonzero(used)
     lat_xyz = np.stack([x_axes[0][ii], x_axes[1][jj], x_axes[2][kk]], axis=1)
     lat_lbl = parts[ii, jj, kk]
-    if own_counts.any():
-        keep_part = 1 + int(np.argmax(own_counts))
+    own_c = np.bincount(
+        parts[used & (l_act == ext.n_inner + cut_idx)], minlength=n_parts + 1
+    )[1:]
+    if own_c.any():
+        keep_p = 1 + int(np.argmax(own_c))
     else:
         d2 = np.sum((lat_xyz - piece.centroid[None, :]) ** 2, axis=1)
-        keep_part = int(lat_lbl[int(np.argmin(d2))])
-    _, nn_lat = cKDTree(lat_xyz).query(coords)
-    keep_mask = lat_lbl[nn_lat] == keep_part
-    return indices[keep_mask], coords[keep_mask]
+        keep_p = int(lat_lbl[int(np.argmin(d2))])
+    keep_m = lat_lbl[cKDTree(lat_xyz).query(coords)[1]] == keep_p
+    return indices[keep_m], coords[keep_m]
 
 
 def _connected_inside_nodes_impl(
-    cut_idx: int,
-    piece: CutPieceGeometry,
-    box_lo: np.ndarray,
-    box_hi: np.ndarray,
-    *,
-    origin: np.ndarray,
-    h: float,
-    margin: int,
-    n_per_axis: int,
-    grid_n: int,
-    n_inner: int,
-    grid_to_active: np.ndarray,
-    active_inside: np.ndarray,
+    ext: Any, cut_idx: int, piece: CutPieceGeometry,
+    box_lo: np.ndarray, box_hi: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Collect inside Gauss nodes in ``[box_lo, box_hi]`` linked to *piece*."""
-    x_axes: list[np.ndarray] = []
-    cell_axes: list[np.ndarray] = []
-    loc_axes: list[np.ndarray] = []
-    for a in range(3):
-        c_min = max(math.floor((box_lo[a] - origin[a]) / h) - 1, -margin)
-        c_max = min(
-            math.floor((box_hi[a] - origin[a]) / h) + 1,
-            n_per_axis + margin - 1,
-        )
-        if c_max < c_min:
-            return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
-        c_arr = np.arange(c_min, c_max + 1, dtype=np.int64)
-        z = origin[a] + h * (c_arr[:, None] + _UNIT_NODES[None, :])
-        keep = (z >= box_lo[a]) & (z <= box_hi[a])
-        if not keep.any():
-            return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
-        x_axes.append(z[keep])
-        cell_axes.append(np.repeat(c_arr, _Q).reshape(-1, _Q)[keep])
-        loc_axes.append(
-            np.tile(np.arange(_Q, dtype=np.int64), (len(c_arr), 1))[keep]
-        )
-
-    ci, cj, ck = np.meshgrid(
-        cell_axes[0], cell_axes[1], cell_axes[2], indexing="ij"
-    )
-    li, lj, lk = np.meshgrid(loc_axes[0], loc_axes[1], loc_axes[2], indexing="ij")
-    g_keys = ((ci + margin) * grid_n + (cj + margin)) * grid_n + (ck + margin)
-    act_rows = grid_to_active[g_keys]
-    loc_idx = (li * _Q + lj) * _Q + lk
-    used = act_rows >= 0
-    flat_num = np.where(used, act_rows * _NODES_PER_BOX + loc_idx, -1)
-    used[used] = active_inside.reshape(-1)[flat_num[used]]
-    if not used.any():
-        return np.zeros(0, dtype=np.int64), np.zeros((0, 3), dtype=np.float64)
-
+    lat = _active_lattice_in_box(ext, box_lo, box_hi)
+    if lat is None:
+        return np.zeros(0, dtype=np.int64), np.zeros((0, 3))
+    x_axes, act_rows, used, flat_num = lat
     lbl_res = ndimage_label(used, np.ones((3, 3, 3), dtype=np.int8))
     assert isinstance(lbl_res, tuple)
-    parts = np.asarray(lbl_res[0], dtype=np.int64)
-    n_parts = int(lbl_res[1])
+    parts, n_parts = np.asarray(lbl_res[0], dtype=np.int64), int(lbl_res[1])
     if n_parts > 1:
-        own_row = n_inner + cut_idx
-        own_counts = np.bincount(
-            parts[used & (act_rows == own_row)], minlength=n_parts + 1
+        own_c = np.bincount(
+            parts[used & (act_rows == ext.n_inner + cut_idx)],
+            minlength=n_parts + 1,
         )[1:]
-        if own_counts.any():
-            keep_part = 1 + int(np.argmax(own_counts))
+        if own_c.any():
+            keep_p = 1 + int(np.argmax(own_c))
         else:
-            gx, gy, gz = np.meshgrid(x_axes[0], x_axes[1], x_axes[2], indexing="ij")
+            gx, gy, gz = np.meshgrid(*x_axes, indexing="ij")
             d2 = (
                 (gx - piece.centroid[0]) ** 2
                 + (gy - piece.centroid[1]) ** 2
                 + (gz - piece.centroid[2]) ** 2
             )
-            d2_masked = np.where(used, d2, math.inf)
-            keep_part = int(parts.ravel()[int(np.argmin(d2_masked))])
-        used &= parts == keep_part
-
+            keep_p = int(parts.ravel()[int(np.argmin(np.where(used, d2, math.inf)))])
+        used &= parts == keep_p
     ii, jj, kk = np.nonzero(used)
-    coords = np.stack([x_axes[0][ii], x_axes[1][jj], x_axes[2][kk]], axis=1)
-    indices = flat_num[ii, jj, kk].astype(np.int64)
-    return indices, coords
+    xyz = np.stack([x_axes[0][ii], x_axes[1][jj], x_axes[2][kk]], axis=1)
+    return flat_num[ii, jj, kk].astype(np.int64), xyz
 
 
 def _build_outside_layer_impl(
-    surface: ParametricSurface3D,
-    all_ijk: np.ndarray,
-    all_lo: np.ndarray,
-    cls: np.ndarray,
-    center_depth: np.ndarray,
-    *,
-    origin: np.ndarray,
-    h: float,
-    margin: int,
-    n_per_axis: int,
-    grid_n: int,
-    outside_layer_width: float,
-    sample_spacing: float,
-    cut_grid_ids: np.ndarray,
-    cut_lo: np.ndarray,
-    volumes: np.ndarray,
+    ext: Any, all_ijk: np.ndarray, all_lo: np.ndarray,
+    cls: np.ndarray, center_depth: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Select outside-layer leaves and assign each to a donor cut leaf (Section
-    5).
-    """
-    assert surface._sample_points is not None
-    assert surface._sample_tree is not None
-
-    delta = outside_layer_width
-    out_cand = np.flatnonzero(
-        (cls == 0)
-        & (
-            np.abs(center_depth)
-            < (0.5 * math.sqrt(3.0) + delta + 1.0) * h + sample_spacing
-        )
-    )
-    n_cut = len(cut_grid_ids)
-    grid_to_cut = np.full(len(all_ijk), -1, dtype=np.int64)
-    grid_to_cut[cut_grid_ids] = np.arange(n_cut, dtype=np.int64)
-
-    selected_grid: list[int] = []
-    selected_donor: list[int] = []
-
-    # Map each outside candidate to 26-neighbors
-    max_c = n_per_axis + margin - 1
-    min_c = -margin
-
-    for g_id in out_cand:
-        lo_g = all_lo[g_id]
+    surf = ext.surface
+    assert surf._sample_points is not None and surf._sample_tree is not None
+    h, delta, sp = ext.h, ext.outside_layer_width, ext.sample_spacing
+    rad_out = (0.5 * math.sqrt(3.0) + delta + 1.0) * h + sp
+    out_cand = np.flatnonzero((cls == 0) & (np.abs(center_depth) < rad_out))
+    g2c = np.full(len(all_ijk), -1, dtype=np.int64)
+    g2c[ext.cut_grid_ids] = np.arange(len(ext.cut_grid_ids), dtype=np.int64)
+    min_c, max_c = -ext.margin, ext.n_per_axis + ext.margin - 1
+    cut_lo = ext._active_lo[ext.n_inner :]
+    sel_grid, sel_donor = [], []
+    q_rad = (0.5 * math.sqrt(3.0) + delta) * h + sp
+    for gid in out_cand:
+        lo_g, ijk_g = all_lo[gid], all_ijk[gid]
         ctr_g = lo_g + 0.5 * h
-        ijk_g = all_ijk[g_id]
-
-        # Distance to nearest boundary sample
-        near_s = surface._sample_tree.query_ball_point(
-            ctr_g, (0.5 * math.sqrt(3.0) + delta) * h + sample_spacing
-        )
-        donor = -1
-        within_delta = False
+        near_s = surf._sample_tree.query_ball_point(ctr_g, q_rad)
+        donor, within_d = -1, False
         if near_s:
-            pts_s = surface._sample_points[near_s]
-            gap = np.maximum(np.maximum(lo_g - pts_s, pts_s - (lo_g + h)), 0.0)
-            dist = np.linalg.norm(gap, axis=1)
-            k_min = int(np.argmin(dist))
-            if float(dist[k_min]) < delta * h:
-                within_delta = True
-                s_pt = pts_s[k_min]
-                c_ijk = np.floor((s_pt - origin) / h).astype(np.int64)
-                if np.all(c_ijk >= min_c) and np.all(c_ijk <= max_c):
-                    c_key = int(_grid_flat_key(c_ijk, margin, grid_n))
-                    donor = int(grid_to_cut[c_key])
-
-        # Check whether it touches an inner or cut leaf
+            pts_s = surf._sample_points[near_s]
+            box_d = np.maximum(np.maximum(lo_g - pts_s, pts_s - (lo_g + h)), 0.0)
+            dist = np.linalg.norm(box_d, axis=1)
+            if float(dist[km := int(np.argmin(dist))]) < delta * h:
+                within_d = True
+                c_ijk = np.floor((pts_s[km] - ext.origin) / h).astype(np.int64)
+                if np.all((c_ijk >= min_c) & (c_ijk <= max_c)):
+                    donor = int(g2c[int(_grid_flat_key(
+                        c_ijk, ext.margin, ext._grid_n
+                    ))])
         nbr_ijk = ijk_g[None, :] + _NEIGHBOR_OFFSETS_26
-        valid = np.all((nbr_ijk >= min_c) & (nbr_ijk <= max_c), axis=1)
-        nbr_keys = _grid_flat_key(nbr_ijk[valid], margin, grid_n)
-        touches_active = bool(np.any(cls[nbr_keys] > 0))
-
-        if not (within_delta or touches_active):
+        in_b = np.all((nbr_ijk >= min_c) & (nbr_ijk <= max_c), axis=1)
+        nbr_k = _grid_flat_key(nbr_ijk[in_b], ext.margin, ext._grid_n)
+        if not (within_d or bool(np.any(cls[nbr_k] > 0))):
             continue
-
         if donor < 0:
-            nbr_cuts = grid_to_cut[nbr_keys]
-            nbr_cuts = nbr_cuts[nbr_cuts >= 0]
-            if len(nbr_cuts) > 0:
-                # Largest-volume touching cut leaf, lowest index on ties
-                vols = volumes[nbr_cuts]
-                best_local = int(np.argmax(vols))
-                donor = int(nbr_cuts[best_local])
+            nc = g2c[nbr_k]
+            nc = nc[nc >= 0]
+            if len(nc):
+                donor = int(nc[int(np.argmax(ext.volumes[nc]))])
             elif near_s:
-                # Fallback to nearest cut leaf by centre
-                cut_ctrs = cut_lo + 0.5 * h
-                donor = int(
-                    np.argmin(np.sum((cut_ctrs - ctr_g[None, :]) ** 2, axis=1))
-                )
+                d2c = np.sum((cut_lo + 0.5 * h - ctr_g[None, :]) ** 2, axis=1)
+                donor = int(np.argmin(d2c))
             else:
                 continue
-
-        selected_grid.append(int(g_id))
-        selected_donor.append(donor)
-
-    return (
-        np.asarray(selected_grid, dtype=np.int64),
-        np.asarray(selected_donor, dtype=np.int64),
+        sel_grid.append(int(gid))
+        sel_donor.append(donor)
+    return np.asarray(sel_grid, dtype=np.int64), np.asarray(
+        sel_donor, dtype=np.int64
     )
 
 
-def _build_cut_neighbors_impl(
-    cut_grid_ids: np.ndarray,
-    cut_ijk: np.ndarray,
-    *,
-    grid_n: int,
-    margin: int,
-    n_per_axis: int,
-) -> list[np.ndarray]:
-    """Return sorted 26-neighbor cut-leaf indices for every cut leaf."""
-    n_cut = len(cut_grid_ids)
-    grid_to_cut = np.full(grid_n**3, -1, dtype=np.int64)
-    grid_to_cut[cut_grid_ids] = np.arange(n_cut, dtype=np.int64)
-    min_c = -margin
-    max_c = n_per_axis + margin - 1
-    out: list[np.ndarray] = []
-    for k in range(n_cut):
+def _build_cut_neighbors_impl(ext: Any) -> list[np.ndarray]:
+    g2c = np.full(ext._grid_n**3, -1, dtype=np.int64)
+    g2c[ext.cut_grid_ids] = np.arange(len(ext.cut_grid_ids), dtype=np.int64)
+    min_c, max_c = -ext.margin, ext.n_per_axis + ext.margin - 1
+    cut_ijk = ext._active_ijk[ext.n_inner :]
+    out = []
+    for k in range(len(ext.cut_grid_ids)):
         nbr = cut_ijk[k][None, :] + _NEIGHBOR_OFFSETS_26
-        ok = np.all((nbr >= min_c) & (nbr <= max_c), axis=1)
-        c_ids = grid_to_cut[_grid_flat_key(nbr[ok], margin, grid_n)]
-        c_ids = np.sort(c_ids[c_ids >= 0])
-        out.append(c_ids)
+        in_b = np.all((nbr >= min_c) & (nbr <= max_c), axis=1)
+        c_ids = g2c[_grid_flat_key(nbr[in_b], ext.margin, ext._grid_n)]
+        out.append(np.sort(c_ids[c_ids >= 0]))
     return out
 
 
-def _precompute_tiny_reach_impl(
-    surface: ParametricSurface3D,
-    tiny_indices: np.ndarray,
-    layer_donor_cut: np.ndarray,
-    filled_lo: np.ndarray,
-    active_lo: np.ndarray,
-    n_inner: int,
-    h: float,
-    sample_spacing: float,
-    pieces: Sequence[CutPieceGeometry],
-    fits: Sequence[CutCellFitRecord | None],
-    neighbor_cuts: Sequence[np.ndarray],
-) -> dict[int, LenderReachData]:
-    """Precompute reach arrays for every tiny leaf (``share < L_s``)."""
-    reach_map: dict[int, LenderReachData] = {}
-    if len(tiny_indices) == 0:
-        return reach_map
-
-    # Collect outside sub-nodes (0, 2, 5, 7)^3 for each tiny leaf and its outside
-    # children
-    sub_box_nodes = _BOX_NODES[_SUB_NODES_64_IDX]
-    for k_raw in tiny_indices:
+def _precompute_tiny_reach_impl(ext: Any) -> dict[int, LenderReachData]:
+    reach_map, sub_bn = {}, _BOX_NODES[_SUB_NODES_64_IDX]
+    for k_raw in ext.tiny_indices:
         k = int(k_raw)
-        child_rows = np.flatnonzero(
-            layer_donor_cut == k
-        )  # indices into [cut, outside]
-        if len(child_rows) > 0:
-            los = filled_lo[n_inner + child_rows]
-            z_out = (los[:, None, :] + h * sub_box_nodes[None, :, :]).reshape(-1, 3)
-            d_out = surface.find_foot_points(
-                z_out, sample_spacing=sample_spacing
+        crows = np.flatnonzero(ext.layer_donor_cut == k)
+        if len(crows):
+            z_out = (
+                ext.filled_lo[ext.n_inner + crows][:, None, :]
+                + ext.h * sub_bn[None, :, :]
+            ).reshape(-1, 3)
+            d_out = ext.surface.find_foot_points(
+                z_out, sample_spacing=ext.sample_spacing
             ).depth
-            keep = (d_out < 0.0) & (d_out > -0.3 * h)
+            keep = (d_out < 0.0) & (d_out > -0.3 * ext.h)
             z_out, d_out = z_out[keep], d_out[keep]
         else:
-            z_out = np.zeros((0, 3), dtype=np.float64)
-            d_out = np.zeros(0, dtype=np.float64)
-
-        cands: list[int] = []
-        if fits[k] is not None:
-            cands.append(k)
-        for nb_j in neighbor_cuts[k]:
-            if fits[int(nb_j)] is not None:
-                cands.append(int(nb_j))
-
+            z_out, d_out = np.zeros((0, 3)), np.zeros(0)
+        cands = ([k] if ext.fits[k] is not None else []) + [
+            int(j) for j in ext.neighbor_cuts[k] if ext.fits[int(j)] is not None
+        ]
         reach_map[k] = _compute_lender_reach(
-            leaf_idx=k,
-            leaf_lower=active_lo[n_inner + k],
-            leaf_h=h,
-            piece=pieces[k],
-            outside_points=z_out,
-            outside_depths=d_out,
-            candidate_lenders=cands,
-            fits=fits,
+            k, ext._active_lo[ext.n_inner + k], ext.h,
+            ext.pieces[k], z_out, d_out, cands, ext.fits,
         )
     return reach_map
