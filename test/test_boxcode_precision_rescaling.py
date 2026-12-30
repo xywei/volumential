@@ -18,12 +18,17 @@ from scipy.special import erf
 import sumpy.kernel as sk
 
 from volumential._runtime.precision import (
+    AUTO_FP32_MAX_EPS,
     AUTO_FP64_MAX_EPS,
     LINEAR_RESCALE_MAX_ABS,
     LINEAR_RESCALE_MIN_ABS,
     PrecisionPolicy,
     auto_precision_tol_for_quad_order,
+    check_geometry_fp32_safe,
     compute_linear_rescale_factor,
+    device_has_native_fp16,
+    device_is_cpu,
+    fp16_compressed_table_safe,
 )
 from volumential.fmm.exp_m2l import make_exp_m2l_solver, select_exp_m2l_order
 from volumential.fmm.near_field_manager import clear_near_field_cache
@@ -164,7 +169,19 @@ def test_auto_precision_tol_for_quad_order_conditioning() -> None:
         )
         # Relaxed tolerances well above the fp32 nodal floor stay in fp32
         assert auto_precision_tol_for_quad_order(1e-4, quad_order=q, dim=3) == 1e-4
+        # Coarse tol >= 1e-3 at q >= 11 clamps below AUTO_FP32_MAX_EPS so
+        # auto-precision stays in fp32 instead of selecting fp16 on any device
+        eff_1e3 = auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=3)
+        assert AUTO_FP64_MAX_EPS <= eff_1e3 < AUTO_FP32_MAX_EPS
+
+    # q = 11, 12 also guard against 3D compressed-table fp16 conditioning
+    for q in (11, 12):
+        eff_1e3 = auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=3)
+        assert AUTO_FP64_MAX_EPS <= eff_1e3 < AUTO_FP32_MAX_EPS
+        assert not fp16_compressed_table_safe(1e-3, quad_order=q, dim=3)
+    for q in (4, 6, 8, 10):
         assert auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=3) == 1e-3
+        assert fp16_compressed_table_safe(1e-3, quad_order=q, dim=3)
 
     # Custom policy fp64_max_tol is respected
     pol = PrecisionPolicy(fp64_max_tol=1e-7, fp32_max_tol=1e-3)
@@ -424,3 +441,277 @@ def test_high_order_auto_precision_and_mixed_mode(
     assert linf_mix < 2e-5, f"q=14 mixed linf={linf_mix:.3e}"
     del s_mix
     gc.collect()
+
+
+def test_cpu_device_detection_and_geometry_fp32_guards() -> None:
+    """Verify CPU OpenCL FP16 auto-guard, geometry bounds, and rescale clamp."""
+
+    class _FakeDev:
+        def __init__(self, dev_type: int) -> None:
+            self.type = dev_type
+
+    cpu_dev = _FakeDev(1 << 1)
+    gpu_dev = _FakeDev(1 << 2)
+    assert device_is_cpu(cpu_dev, backend="opencl") is True
+    assert device_is_cpu(gpu_dev, backend="opencl") is False
+    assert device_is_cpu(gpu_dev, backend="loopty-c") is True
+    assert device_has_native_fp16(cpu_dev, backend="opencl") is False
+    assert device_has_native_fp16(gpu_dev, backend="opencl") is True
+    assert device_has_native_fp16(gpu_dev, backend="loopty-c") is False
+
+    # Geometry volume/inverse-volume safety checks
+    assert check_geometry_fp32_safe(1.0, dim=3, min_level=2, max_level=6).fp32_safe
+    assert check_geometry_fp32_safe(1e-9, dim=3, min_level=2, max_level=6).fp32_safe
+    tiny_chk = check_geometry_fp32_safe(1e-12, dim=3, min_level=3, max_level=3)
+    assert not tiny_chk.fp32_safe
+    assert tiny_chk.reason == "geometry_scale_underflow"
+    huge_chk = check_geometry_fp32_safe(1e13, dim=3, min_level=2, max_level=2)
+    assert not huge_chk.fp32_safe
+    assert huge_chk.reason == "geometry_scale_overflow"
+
+    # Clamped geometric mean never pushes primary array past 1e18
+    unit = np.array([1.0, -0.5], dtype=np.float64)
+    tiny = unit * 1e-41
+    g_clamp = compute_linear_rescale_factor([tiny, unit])
+    assert g_clamp == pytest.approx(1e-18)
+    assert float(np.max(np.abs(unit / g_clamp))) <= 1e18 + 1e6
+    assert float(np.max(np.abs(tiny / g_clamp))) > float(np.finfo(np.float32).tiny)
+
+
+def test_default_opencl_cpu_auto_fp32_and_q12_fp16_mixed_compressed_tables(
+    fp64_queue, shared_table_cache
+) -> None:
+    """Default OpenCL CPU auto picks fp32; explicit q=12 fp16_mixed meets tol."""
+    q = 12
+    sources = [
+        (500.0, 1.0, (-0.20, 0.10, 0.15), 3),
+        (8000.0, -20.0, (0.25, 0.25, -0.25), 4),
+        (120000.0, 400.0, (-0.05, -0.30, 0.30), 6),
+    ]
+    pts, w, trav = _build_adaptive_mesh(
+        fp64_queue,
+        q,
+        [(c, d) for _, _, c, d in sources],
+        init_levels=2,
+        a=-0.5,
+        b=0.5,
+    )
+    tbl = shared_table_cache(3, "Laplace", q, queue=fp64_queue, builder="identity")
+    f_tot = np.zeros(pts.shape[1], dtype=np.float64)
+    u_tot = np.zeros(pts.shape[1], dtype=np.float64)
+    for alpha, amp, ctr, _ in sources:
+        fi, ui = _exact_gaussian_potential(
+            pts, alpha=alpha, center=ctr, amplitude=amp
+        )
+        f_tot += fi
+        u_tot += ui
+    u_max = float(np.max(np.abs(u_tot)))
+
+    for maker in (make_exp_m2l_solver, make_taylor_m2l_solver):
+        # Default backend ("opencl") on CPU must select fp32 under auto at tol=1e-3
+        s_auto_ocl = maker(
+            fp64_queue,
+            trav,
+            quad_order=q,
+            near_field_table=tbl,
+            kernel=sk.LaplaceKernel(3),
+            tol=1e-3,
+            precision="auto",
+            pde_conforming="auto",
+        )
+        assert s_auto_ocl.precision_report.resolved == "fp32"
+        del s_auto_ocl
+        gc.collect()
+
+        # Explicit fp16_mixed keeps compressed modal tables in fp32 at q=12
+        s_fp16 = maker(
+            fp64_queue,
+            trav,
+            quad_order=q,
+            near_field_table=tbl,
+            kernel=sk.LaplaceKernel(3),
+            tol=1e-3,
+            precision="fp16_mixed",
+            backend="loopty-c",
+            pde_conforming="auto",
+        )
+        u_fp16 = s_fp16.solve(f_tot * w, f_tot)
+        if hasattr(u_fp16, "get"):
+            u_fp16 = u_fp16.get(fp64_queue)
+        eng = s_fp16._pde_conforming_engine
+        assert eng is not None
+        assert eng._use_fp16_table_storage is False
+        assert (
+            eng.precision_report.fallback_reason
+            == "high_order_fp16_table_promoted_fp32"
+        )
+        linf_fp16 = float(np.max(np.abs(np.asarray(u_fp16) - u_tot))) / u_max
+        assert linf_fp16 < 1e-3, (
+            f"{maker.__name__} q=12 explicit fp16_mixed linf={linf_fp16:.3e}"
+        )
+        del s_fp16
+        gc.collect()
+
+
+def test_2d_high_order_compressed_table_parity_symmetrization(
+    fp64_queue, shared_table_cache
+) -> None:
+    """2D compressed tables at q >= 18 symmetrize basis parity roundoff cleanly."""
+    from volumential.fmm.pde_conforming.basis import (
+        _build_equilibrated_projector_with_orthonormal,
+    )
+    from volumential.mesh.meshgen import MeshGen2D
+
+    # Genuine wrong parity must still raise ValueError
+    xi = np.linspace(-0.5, 0.5, 6)
+    gx, _ = np.meshgrid(xi, xi, indexing="ij")
+    v_bad = np.column_stack([np.ones(36), gx.ravel()])
+    with pytest.raises(ValueError, match="do not have the stated parities"):
+        _build_equilibrated_projector_with_orthonormal(
+            v_bad, np.full(36, 1.0 / 36.0), 1, 6, 2, col_parities=[0, 0]
+        )
+
+    # Orders q = 18, 19, 20, 22 build and solve cleanly for both tol=1e-6 and 1e-11
+    ctx = fp64_queue.context
+    for q in (18, 19, 20, 22):
+        mesh = MeshGen2D(q, 3, a=-0.5, b=0.5, queue=fp64_queue)
+        _q_pts, q_w, _tree, trav = build_geometry_info(
+            ctx, fp64_queue, 2, q, mesh, a=-0.5, b=0.5
+        )
+        tbl = shared_table_cache(2, "Laplace", q, queue=fp64_queue)
+        w_h = q_w.get(fp64_queue)
+        f_h = np.ones_like(w_h)
+        for tol, exp_prec in ((1e-6, "fp32"), (1e-11, "fp64")):
+            s = make_taylor_m2l_solver(
+                fp64_queue,
+                trav,
+                quad_order=q,
+                near_field_table=tbl,
+                tol=tol,
+                kernel=sk.LaplaceKernel(2),
+                backend="loopty-c",
+            )
+            assert s.precision_report.resolved == exp_prec
+            u = s.solve(f_h * w_h, f_h)
+            if hasattr(u, "get"):
+                u = u.get(fp64_queue)
+            assert np.all(np.isfinite(np.asarray(u)))
+            del s
+        gc.collect()
+
+
+def test_extreme_tiny_domain_geometry_scale_no_nan(
+    fp64_queue, shared_table_cache
+) -> None:
+    """Domain extent 1e-12 with f=1.0 promotes cleanly to fp64 without NaN."""
+    import warnings
+
+    q = 6
+    ext = 1e-12
+    ctx = fp64_queue.context
+    mesh = MeshGen3D(q, 4, a=-0.5 * ext, b=0.5 * ext, queue=fp64_queue)
+    _q_pts, q_w, _tree, trav = build_geometry_info(
+        ctx, fp64_queue, 3, q, mesh, a=-0.5 * ext, b=0.5 * ext
+    )
+    tbl = shared_table_cache(3, "Laplace", q, queue=fp64_queue, builder="identity")
+    w_h = q_w.get(fp64_queue)
+    f_h = np.ones_like(w_h)
+
+    for maker in (make_exp_m2l_solver, make_taylor_m2l_solver):
+        s_ref = maker(
+            fp64_queue,
+            trav,
+            quad_order=q,
+            near_field_table=tbl,
+            kernel=sk.LaplaceKernel(3),
+            tol=1e-5,
+            precision="fp64",
+            backend="loopty-c",
+        )
+        u_ref = s_ref.solve(f_h * w_h, f_h)
+        if hasattr(u_ref, "get"):
+            u_ref = u_ref.get(fp64_queue)
+        u_ref = np.asarray(u_ref)
+        assert np.all(np.isfinite(u_ref))
+
+        for prec, tol in (("auto", 1e-5), ("fp32", 1e-5), ("fp16_mixed", 1e-3)):
+            with warnings.catch_warnings(record=True) as wrec:
+                warnings.simplefilter("always")
+                s = maker(
+                    fp64_queue,
+                    trav,
+                    quad_order=q,
+                    near_field_table=tbl,
+                    kernel=sk.LaplaceKernel(3),
+                    tol=tol,
+                    precision=prec,
+                    backend="loopty-c",
+                )
+                assert s.precision_report.resolved == "fp64"
+                assert (
+                    s.precision_report.fallback_reason == "geometry_scale_underflow"
+                )
+                u = s.solve(f_h * w_h, f_h)
+                if hasattr(u, "get"):
+                    u = u.get(fp64_queue)
+                u = np.asarray(u)
+                assert np.all(np.isfinite(u))
+                rel_err = float(np.max(np.abs(u - u_ref))) / float(
+                    np.max(np.abs(u_ref))
+                )
+                assert rel_err < (1e-12 if tol == 1e-5 else tol)
+                overflow_warns = [
+                    wm
+                    for wm in wrec
+                    if "overflow" in str(wm.message).lower()
+                ]
+                assert not overflow_warns, overflow_warns
+            del s
+
+        # Disabling fallback raises OverflowError instead of silently emitting NaN
+        no_fb = PrecisionPolicy(allow_fallback=False)
+        with pytest.raises(OverflowError, match="Domain geometry scale"):
+            maker(
+                fp64_queue,
+                trav,
+                quad_order=q,
+                near_field_table=tbl,
+                kernel=sk.LaplaceKernel(3),
+                tol=1e-5,
+                precision="fp32",
+                precision_policy=no_fb,
+                backend="loopty-c",
+            )
+        del s_ref
+        gc.collect()
+
+
+def test_small_gemm_fast_path_parity() -> None:
+    """Small parity-block GEMMs match NumPy exactly across dtypes and aliasing."""
+    from volumential.fmm._list1_factored_kernels import (
+        _BLIS_GEMM_MIN_OPS,
+        _PARALLEL_GEMM_MIN_OPS,
+        loopty_matmul,
+    )
+
+    assert _BLIS_GEMM_MIN_OPS == 2_000_000
+    assert _PARALLEL_GEMM_MIN_OPS == 2_000_000
+
+    rng = np.random.default_rng(7)
+    for dt, rtol in ((np.float64, 1e-14), (np.float32, 1e-5)):
+        for shape in ((64, 1, 26), (64, 21, 27), (64, 8, 56)):
+            m, k, n = shape
+            a = rng.standard_normal((m, k)).astype(dt)
+            b = rng.standard_normal((k, n)).astype(dt)
+            ref = a @ b
+            out = np.empty((m, n), dtype=dt)
+            res = loopty_matmul(a, b, out=out)
+            assert res is out
+            assert np.allclose(res, ref, rtol=rtol, atol=rtol)
+        # Aliased out buffer in small fast path
+        a_sq = rng.standard_normal((16, 16)).astype(dt)
+        b_sq = rng.standard_normal((16, 16)).astype(dt)
+        ref_sq = a_sq @ b_sq
+        buf = a_sq.copy()
+        assert loopty_matmul(buf, b_sq, out=buf) is buf
+        assert np.allclose(buf, ref_sq, rtol=rtol, atol=rtol)

@@ -105,12 +105,21 @@ def _fold_modal_to_octant_matrix(
         )
     work_dtype = np.complex128 if np.iscomplexobj(mat_full) else np.float64
     m_oct = np.zeros((n_par * n_oct, n_in), dtype=work_dtype)
-    oct_rows = mat_full[oct_meta.oct_flat_idx, :]
+    node_oct = oct_meta.node_oct_idx_host
+    par_signs = oct_meta.node_par_signs_host
     par_arr = np.asarray(col_parities, dtype=np.int32)
+    orbit_nodes_by_oi = [np.flatnonzero(node_oct == oi) for oi in range(n_oct)]
     for p in range(n_par):
         cols_p = np.flatnonzero(par_arr == p)
-        if cols_p.size:
-            m_oct[p * n_oct : (p + 1) * n_oct, cols_p] = oct_rows[:, cols_p]
+        if not cols_p.size:
+            continue
+        p_signs = par_signs[:, p]
+        for oi, orbit_nodes in enumerate(orbit_nodes_by_oi):
+            if orbit_nodes.size == 0:
+                continue
+            m_oct[p * n_oct + oi, cols_p] = (
+                1.0 / float(orbit_nodes.size)
+            ) * (p_signs[orbit_nodes] @ mat_full[orbit_nodes, :][:, cols_p])
     _verify_octant_reconstruction(
         mat_full,
         m_oct,

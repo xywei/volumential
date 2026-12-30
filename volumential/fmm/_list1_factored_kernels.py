@@ -49,8 +49,13 @@ _m_l1, _k_l1, _n_l1 = dims("m_l1 k_l1 n_l1")
 _nb_l1, _qin_l1, _qout_l1 = dims("nb_l1 qin_l1 qout_l1")
 _T_l1 = DType("T_l1")
 
+#: Minimum multiply-accumulate count to dispatch to BLIS-packed OpenMP GEMM
+#: instead of direct single-threaded BLAS ``np.matmul`` (avoids per-call Python
+#: dispatch and BLIS panel-packing overhead on tiny parity/muted blocks).
+_BLIS_GEMM_MIN_OPS: int = 2_000_000
+
 #: Minimum multiply-accumulate count to enable OpenMP threads in BLIS GEMM.
-_PARALLEL_GEMM_MIN_OPS: int = 8_000_000
+_PARALLEL_GEMM_MIN_OPS: int = 2_000_000
 
 #: Minimum batched nodal work to enable OpenMP threads in 3D separable transform.
 _PARALLEL_SEP3D_MIN_ELEMS: int = 8192
@@ -278,10 +283,21 @@ def _run_real_gemm(
     """Execute real ``float32``/``float64`` ``out = mat_a @ mat_b`` via BLIS."""
     m_rows, k_cols = mat_a.shape
     _, n_cols = mat_b.shape
-    use_par = (
-        m_rows * k_cols * n_cols >= _PARALLEL_GEMM_MIN_OPS
-        and (m_rows >= 4 or n_cols >= 12)
-    )
+    n_ops = m_rows * k_cols * n_cols
+    if n_ops < _BLIS_GEMM_MIN_OPS:
+        a_s = mat_a if mat_a.dtype == dt else mat_a.astype(dt, copy=False)
+        b_s = mat_b if mat_b.dtype == dt else mat_b.astype(dt, copy=False)
+        if (
+            out.dtype == dt
+            and not np.shares_memory(out, a_s)
+            and not np.shares_memory(out, b_s)
+        ):
+            np.matmul(a_s, b_s, out=out)
+        else:
+            out[...] = np.matmul(a_s, b_s)
+        return
+
+    use_par = n_ops >= _PARALLEL_GEMM_MIN_OPS and (m_rows >= 4 or n_cols >= 12)
 
     a_c = (
         mat_a

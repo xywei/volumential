@@ -528,9 +528,9 @@ def test_3d_laplace_q6_orbit_svd_compression_and_accuracy(
     pot_ref = drive_volume_fmm(trav, w_ref, sw64, sf64)[0].get(queue=queue)
 
     # tol=1e-5 (FP32 explicit Orbit-SVD) and tol=1e-2 (FP16-mixed auto Orbit-SVD)
-    for tol, exp_order, exp_l4, req_svd_tol, min_svd_orbits in (
-        (1e-5, 7, 1.25, 1e-6, 6),
-        (1e-2, 3, 1.0, "auto", 9),
+    for tol, req_prec, exp_order, exp_l4, req_svd_tol, min_svd_orbits in (
+        (1e-5, "auto", 7, 1.25, 1e-6, 6),
+        (1e-2, "fp16_mixed", 3, 1.0, "auto", 9),
     ):
         w = make_volume_fmm_wrangler(
             queue,
@@ -539,7 +539,7 @@ def test_3d_laplace_q6_orbit_svd_compression_and_accuracy(
             tbl,
             quad_order=q_order,
             fmm_order="auto",
-            precision="auto",
+            precision=req_prec,
             precision_tol=tol,
             pde_conforming=PDEConformingConfig(
                 orbit_resident_tables="auto",
@@ -631,7 +631,7 @@ def test_3d_helmholtz_adaptive_order_and_orbit_svd(_wave10c_cl, tmp_path) -> Non
         tbl,
         quad_order=q_order,
         fmm_order="auto",
-        precision="auto",
+        precision="fp16_mixed",
         precision_tol=1e-2,
         kernel_extra_kwargs=kkw,
         pde_conforming=PDEConformingConfig(orbit_resident_tables=True),

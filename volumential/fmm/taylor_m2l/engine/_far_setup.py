@@ -22,6 +22,9 @@ from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionReport,
     auto_precision_tol_for_quad_order,
+    check_geometry_fp32_safe,
+    device_has_native_fp16,
+    device_supports_fp16,
     resolve_precision,
 )
 from volumential._runtime.traversal import NativeTreeGeometry
@@ -342,6 +345,7 @@ def _init_far_field_engine_impl(
             dim=self.dim,
             pde_conforming=uses_pde_near,
             fp64_max_tol=policy.fp64_max_tol,
+            fp32_max_tol=policy.fp32_max_tol,
         )
         if q_tol < eff_prec_tol:
             eff_prec_tol = q_tol
@@ -352,21 +356,65 @@ def _init_far_field_engine_impl(
         and self._lifting_spec is None
         and not (self.dim == 3 and self.parsed_kernel.kind == "biharmonic")
     )
-    auto_cpu_native = self._use_native_c and self.config.precision == "auto"
+    cl_dev = getattr(self.queue, "device", None)
+    dev_fp16 = (
+        device_has_native_fp16(cl_dev, backend=self.backend)
+        if self.config.precision == "auto"
+        else device_supports_fp16(cl_dev)
+    )
     prec_report = resolve_precision(
         self.config.precision,
         eps=eff_prec_tol,
-        has_fp16=supports_fp16_e2e and not auto_cpu_native,
+        has_fp16=supports_fp16_e2e and dev_fp16,
         dtype=self.real_dtype,
         is_complex=self.is_complex,
         policy=policy,
     )
-    if high_order_tightened and prec_report.resolved == "fp64":
-        prec_report = dataclass_replace(
-            prec_report,
-            eps=req_tol,
-            fallback_reason="high_order_fp32_conditioning",
+    if high_order_tightened:
+        if prec_report.resolved == "fp64":
+            prec_report = dataclass_replace(
+                prec_report,
+                eps=req_tol,
+                fallback_reason="high_order_fp32_conditioning",
+            )
+        elif prec_report.resolved == "fp32":
+            prec_report = dataclass_replace(
+                prec_report,
+                eps=req_tol,
+                fallback_reason="high_order_fp16_conditioning",
+            )
+    if prec_report.resolved in ("fp32", "fp16", "mixed"):
+        min_ll, max_ll = self.geometry._leaf_level_bounds
+        geom_check = check_geometry_fp32_safe(
+            self._root_extent,
+            dim=self.dim,
+            min_level=min_ll,
+            max_level=max_ll,
+            policy=policy,
         )
+        if not geom_check.fp32_safe:
+            if policy.allow_fallback:
+                prec_report = dataclass_replace(
+                    resolve_precision(
+                        "fp64",
+                        eps=req_tol,
+                        dtype=self.real_dtype,
+                        is_complex=self.is_complex,
+                        policy=policy,
+                    ),
+                    requested=prec_report.requested,
+                    source="fallback_dynamic_range",
+                    dynamic_range_safety_margin=geom_check.safety_margin,
+                    fallback_reason=geom_check.reason or "geometry_scale_overflow",
+                )
+            else:
+                raise OverflowError(
+                    f"Domain geometry scale ({geom_check.reason}; "
+                    f"root_extent={self._root_extent:.3e}, "
+                    f"levels=[{min_ll}, {max_ll}]) cannot be represented safely "
+                    f"in {prec_report.resolved}; use precision='fp64' or enable "
+                    "allow_fallback"
+                )
     self.precision_report: PrecisionReport = prec_report
     self._use_fp16_e2e: bool = (
         supports_fp16_e2e and self.precision_report.resolved == "fp16"
