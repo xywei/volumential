@@ -641,10 +641,10 @@ count-free `Ragged["nnz"]` CSR rows and `Distinct[Fin[n_out_boxes]]` race-free
 writes (variants `pde_parity_matvec_box_scale` and `pde_parity_matvec_out_scale`
 fuse per-box or per-output-row scaling):
 
-```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels.py
+```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels/_ops.py
 :language: python
 :pyobject: pde_parity_matvec
-:caption: volumential/fmm/pde_conforming/kernels.py — pde_parity_matvec
+:caption: volumential/fmm/pde_conforming/kernels/_ops.py — pde_parity_matvec
 ```
 
 ### Positive-octant butterfly scatter (`pde_octant_butterfly_scatter`)
@@ -654,10 +654,10 @@ mirrored positive-octant index `node_oct_idx[t]` and parity sign table
 `node_par_signs[t, p]`, scattering directly into tree-order `pot` without
 atomics:
 
-```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels.py
+```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels/_ops.py
 :language: python
 :pyobject: pde_octant_butterfly_scatter
-:caption: volumential/fmm/pde_conforming/kernels.py — pde_octant_butterfly_scatter
+:caption: volumential/fmm/pde_conforming/kernels/_ops.py — pde_octant_butterfly_scatter
 ```
 
 ### Compressed List 1 CSR and fused L2P (`pde_compressed_list1_csr`, `pde_direct_add_l2p`)
@@ -668,10 +668,10 @@ directly into the conforming modal accumulator `u_H` (with
 2D Laplace $\ln(h)$ displacement into the constant mode `u_H[:, 0]` when
 present):
 
-```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels.py
+```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels/_ops.py
 :language: python
 :pyobject: pde_compressed_list1_csr
-:caption: volumential/fmm/pde_conforming/kernels.py — pde_compressed_list1_csr
+:caption: volumential/fmm/pde_conforming/kernels/_ops.py — pde_compressed_list1_csr
 ```
 
 For undifferentiated Sumpy targets, the far-field local expansion shares the
@@ -681,10 +681,10 @@ adds the `rscale`-scaled prefix of `local_exps` straight into `u_H` using
 zero-copy strided views, so a single octant-folded decode + butterfly scatter
 evaluates both List 1 and L2P together:
 
-```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels.py
+```{literalinclude} ../../../volumential/fmm/pde_conforming/kernels/_ops.py
 :language: python
 :pyobject: pde_direct_add_l2p
-:caption: volumential/fmm/pde_conforming/kernels.py — pde_direct_add_l2p
+:caption: volumential/fmm/pde_conforming/kernels/_ops.py — pde_direct_add_l2p
 ```
 
 When `truncate_l2p=False` (the default) and the FMM expansion order exceeds
