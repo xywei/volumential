@@ -13,6 +13,7 @@ import math
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -20,6 +21,15 @@ from scipy import linalg as sla
 from scipy.ndimage import label as ndimage_label
 from scipy.spatial import KDTree as cKDTree
 
+from volumential.fmm.cutcell_local_fit._normal_hybrid import (
+    NormalCollarRecord,
+    build_normal_collar_records,
+    compute_sample_normals,
+    evaluate_normal_hybrid_leaves,
+    fast_inside_indicator,
+    load_extension_geometry,
+    save_extension_geometry,
+)
 from volumential.fmm.cutcell_local_fit.basis import (
     _DEG_OFFS,
     _LENDER_SEARCH_LIMIT,
@@ -36,11 +46,13 @@ from volumential.fmm.cutcell_local_fit.basis import (
     _rho_bernstein,
     eval_legendre_product_basis,
     roberts_r3_sequence,
+    select_order_adaptive_params,
 )
 from volumential.fmm.cutcell_local_fit.benchmarks import add_nodal_noise
 from volumential.fmm.cutcell_local_fit.local_fit import (
     CutCellFitRecord,
     CutPieceGeometry,
+    _certify_simple_connectivity,
     _fit_single_cut_leaf,
     compute_cut_piece,
     filter_connected_samples,
@@ -135,9 +147,7 @@ def _compute_lender_reach(
                 e_in = e_in.copy()
                 e_in[:, f_j.high_axis_mask] += a_in @ f_j.node_correction_high
             blocks.append(
-                sla.solve_triangular(
-                    r_j_t, e_in.T, lower=True, check_finite=False
-                ).T
+                sla.solve_triangular(r_j_t, e_in.T, lower=True, check_finite=False).T
             )
         if len(y_out) > 0:
             # Outside points read Phi directly
@@ -252,6 +262,7 @@ class ExtensionDiagnostics:
     n_tiny_leaves: int
     n_borrowed_leaves: int
     n_corrected_leaves: int = 0
+    n_normal_hybrid_leaves: int = 0
 
     @property
     def any_flagged(self) -> bool:
@@ -315,17 +326,41 @@ class LocalCutCellExtension:
         margin: int = 2,
         piece_gauss_order: int = 6,
         enforce_sprime_on_select: bool = False,
-        oversample_cut_cells: bool = False,
-        cut_cell_samples: int = _OVERSAMPLED_M_CALL,
+        oversample_cut_cells: bool | None = None,
+        cut_cell_samples: int | None = None,
         connected_sample_mode: Literal["lattice", "graph"] = "lattice",
+        tol: float | None = None,
+        mode: Literal["local_fit", "normal_hybrid"] = "local_fit",
         workers: int = 1,
     ) -> None:
-        if int(cut_cell_samples) <= 0:
-            raise ValueError("cut_cell_samples must be positive")
+        if mode not in ("local_fit", "normal_hybrid"):
+            raise ValueError(f"unsupported extension mode {mode!r}")
         if connected_sample_mode not in ("lattice", "graph"):
             raise ValueError(
                 f"unsupported connected_sample_mode {connected_sample_mode!r}"
             )
+        self.mode: Literal["local_fit", "normal_hybrid"] = mode
+        self.tol: float | None = None if tol is None else float(tol)
+        if self.tol is not None:
+            auto_deg, auto_m, auto_corr = select_order_adaptive_params(self.tol)
+            self.max_degree: int | None = auto_deg
+            self.allow_nodal_correction: bool = auto_corr
+        else:
+            auto_m = _OVERSAMPLED_M_CALL
+            self.max_degree = None
+            self.allow_nodal_correction = True
+
+        resolved_oversample = (
+            (self.tol is not None or mode == "normal_hybrid")
+            if oversample_cut_cells is None
+            else bool(oversample_cut_cells)
+        )
+        resolved_samples = (
+            auto_m if cut_cell_samples is None else int(cut_cell_samples)
+        )
+        if resolved_samples <= 0:
+            raise ValueError("cut_cell_samples must be positive")
+
         self.surface = surface
         self.n_per_axis = int(n_per_axis)
         self.h = 2.0 / float(self.n_per_axis)
@@ -333,13 +368,18 @@ class LocalCutCellExtension:
         self.margin = int(margin)
         self.outside_layer_width = float(outside_layer_width)
         self.lender_search_limit = float(lender_search_limit)
-        self.oversample_cut_cells = bool(oversample_cut_cells)
-        self.cut_cell_samples = int(cut_cell_samples)
+        self.oversample_cut_cells = resolved_oversample
+        self.cut_cell_samples = resolved_samples
         self.connected_sample_mode: Literal["lattice", "graph"] = (
             connected_sample_mode
         )
+        self._workers = max(1, int(workers))
+        self._enforce_sprime_on_select = bool(enforce_sprime_on_select)
         self.sample_spacing = 0.15 * self.h
         self.surface.ensure_samples(self.sample_spacing)
+        self._sample_normals = compute_sample_normals(
+            self.surface, self.sample_spacing
+        )
 
         # 1. Classify leaves on [-1 - margin*h, 1 + margin*h]^3
         grid_n = self.n_per_axis + 2 * self.margin
@@ -361,9 +401,12 @@ class LocalCutCellExtension:
             cls = np.where(center_depth > 0.0, 2, 0).astype(np.int8)
             near = np.flatnonzero(np.abs(center_depth) < reach_r)
         else:
-            center_depth = self.surface.find_foot_points(
-                all_lo + 0.5 * self.h, sample_spacing=self.sample_spacing
-            ).depth
+            center_depth = fast_inside_indicator(
+                self.surface,
+                all_lo + 0.5 * self.h,
+                sample_spacing=self.sample_spacing,
+                sample_normals=self._sample_normals,
+            )
             cls = np.where(center_depth > 0.0, 2, 0).astype(np.int8)
             reach_r = (0.5 * math.sqrt(3.0) + 1.0e-9) * self.h
             near = np.flatnonzero(np.abs(center_depth) < reach_r)
@@ -385,14 +428,20 @@ class LocalCutCellExtension:
             x_nod = (
                 all_lo[batch][:, None, :] + self.h * _BOX_NODES[None, :, :]
             ).reshape(-1, 3)
-            d_nod = self.surface.eval_inside_indicator(
-                x_nod, sample_spacing=self.sample_spacing
+            d_nod = fast_inside_indicator(
+                self.surface,
+                x_nod,
+                sample_spacing=self.sample_spacing,
+                sample_normals=self._sample_normals,
             ).reshape(len(batch), _NODES_PER_BOX)
             x_lat = (all_lo[batch][:, None, :] + self.h * lat_9[None, :, :]).reshape(
                 -1, 3
             )
-            d_lat = self.surface.eval_inside_indicator(
-                x_lat, sample_spacing=self.sample_spacing
+            d_lat = fast_inside_indicator(
+                self.surface,
+                x_lat,
+                sample_spacing=self.sample_spacing,
+                sample_normals=self._sample_normals,
             ).reshape(len(batch), len(lat_9))
             inside_mask[batch] = d_nod >= 0.0
             self.body_scale = max(self.body_scale, float(np.max(d_nod)))
@@ -431,84 +480,144 @@ class LocalCutCellExtension:
         )
         del inside_mask
 
-        # 1b. Optional Fryklund & Greengard (2023) oversampled R_3 cut-cell points
+        # 1b. Optional Roberts R_3 cut-cell samples and Tier-2 normal collars
         self._cut_sample_coords = np.zeros((0, 3), dtype=np.float64)
         self._cut_sample_offsets = np.zeros(self.n_cut + 1, dtype=np.int64)
-        if self.oversample_cut_cells and self.n_cut > 0:
-            self._cut_sample_coords, self._cut_sample_offsets = (
-                self._build_cut_cell_r3_samples(workers=int(workers))
+        self._cut_sample_starts = np.zeros(self.n_cut, dtype=np.int64)
+        self._cut_sample_ends = np.zeros(self.n_cut, dtype=np.int64)
+        self._hybrid_sample_coords = np.zeros((0, 3), dtype=np.float64)
+        self.normal_collars: list[NormalCollarRecord | None] = [None] * self.n_cut
+
+        min_pts_over = (
+            _OVERSAMPLED_MIN_PIECE_POINTS
+            if (self.oversample_cut_cells and self.allow_nodal_correction)
+            else None
+        )
+        base_piece_order = (
+            max(int(piece_gauss_order), 6)
+            if (self.oversample_cut_cells and self.mode == "local_fit")
+            else int(piece_gauss_order)
+        )
+
+        if self.mode == "normal_hybrid":
+            # Lightweight pieces first (n_gauss=3) to screen smooth collar cells
+            hybrid_piece_order = min(base_piece_order, 3)
+
+            def _build_light_piece(k: int) -> CutPieceGeometry:
+                return compute_cut_piece(
+                    self.surface,
+                    self._active_lo[self.n_inner + k],
+                    self.h,
+                    n_gauss=hybrid_piece_order,
+                    sample_spacing=self.sample_spacing,
+                    sample_normals=self._sample_normals,
+                )
+
+            if self._workers > 1 and self.n_cut > 4:
+                with ThreadPoolExecutor(max_workers=self._workers) as pool:
+                    self.pieces = list(
+                        pool.map(_build_light_piece, range(self.n_cut))
+                    )
+            else:
+                self.pieces = [_build_light_piece(k) for k in range(self.n_cut)]
+
+            self.normal_collars, self._hybrid_sample_coords = (
+                build_normal_collar_records(
+                    self.surface,
+                    self.pieces,
+                    self._active_lo[self.n_inner :],
+                    self.active_inside[self.n_inner :],
+                    self.h,
+                    sample_spacing=self.sample_spacing,
+                    sample_normals=self._sample_normals,
+                    lender_search_limit=self.lender_search_limit,
+                    tol=self.tol,
+                )
             )
+            fallback_cuts = [
+                k for k in range(self.n_cut) if self.normal_collars[k] is None
+            ]
+            # Build R_3 samples ONLY for fallback cells and their cut neighbors
+            if self.oversample_cut_cells and fallback_cuts:
+                need_r3 = self._collect_r3_neighborhood(fallback_cuts)
+                self._cut_sample_coords, self._cut_sample_offsets = (
+                    self._build_cut_cell_r3_samples(
+                        workers=self._workers, cut_subset=need_r3
+                    )
+                )
+                self._cut_sample_starts = self._cut_sample_offsets[:-1].copy()
+                self._cut_sample_ends = self._cut_sample_offsets[1:].copy()
+            self.fits: list[CutCellFitRecord | None] = [None] * self.n_cut
+            if fallback_cuts:
+
+                def _fit_fallback_one(
+                    k: int,
+                ) -> tuple[int, CutPieceGeometry, CutCellFitRecord | None]:
+                    piece_k = self.pieces[k]
+                    if (
+                        self.oversample_cut_cells
+                        and piece_k.volume > 0.0
+                        and min_pts_over is not None
+                        and len(piece_k.points) < min_pts_over
+                    ):
+                        piece_k = compute_cut_piece(
+                            self.surface,
+                            self._active_lo[self.n_inner + k],
+                            self.h,
+                            n_gauss=max(base_piece_order, 6),
+                            sample_spacing=self.sample_spacing,
+                            min_points=min_pts_over,
+                            sample_normals=self._sample_normals,
+                        )
+                    fit_k = self._fit_one_cut_from_piece(k, piece_k)
+                    return k, piece_k, fit_k
+
+                if self._workers > 1 and len(fallback_cuts) > 4:
+                    with ThreadPoolExecutor(max_workers=self._workers) as pool:
+                        fb_res = list(pool.map(_fit_fallback_one, fallback_cuts))
+                else:
+                    fb_res = [_fit_fallback_one(k) for k in fallback_cuts]
+                for k_fb, piece_fb, fit_fb in fb_res:
+                    self.pieces[k_fb] = piece_fb
+                    self.fits[k_fb] = fit_fb
+        else:
+            if self.oversample_cut_cells and self.n_cut > 0:
+                self._cut_sample_coords, self._cut_sample_offsets = (
+                    self._build_cut_cell_r3_samples(workers=self._workers)
+                )
+                self._cut_sample_starts = self._cut_sample_offsets[:-1].copy()
+                self._cut_sample_ends = self._cut_sample_offsets[1:].copy()
+
+            def _build_one_cut(
+                k: int,
+            ) -> tuple[CutPieceGeometry, CutCellFitRecord | None]:
+                lo_k = self._active_lo[self.n_inner + k]
+                piece = compute_cut_piece(
+                    self.surface,
+                    lo_k,
+                    self.h,
+                    n_gauss=base_piece_order,
+                    sample_spacing=self.sample_spacing,
+                    min_points=min_pts_over,
+                    sample_normals=self._sample_normals,
+                )
+                fit_k = self._fit_one_cut_from_piece(k, piece)
+                return piece, fit_k
+
+            if self._workers > 1 and self.n_cut > 4:
+                with ThreadPoolExecutor(max_workers=self._workers) as pool:
+                    built = list(pool.map(_build_one_cut, range(self.n_cut)))
+            else:
+                built = [_build_one_cut(k) for k in range(self.n_cut)]
+
+            self.pieces = [item[0] for item in built]
+            self.fits = [item[1] for item in built]
+
         self.n_source_samples = (
             self.n_inner * _NODES_PER_BOX + len(self._cut_sample_coords)
             if self.oversample_cut_cells
             else (self.n_inner + self.n_cut) * _NODES_PER_BOX
         )
-
-        # 2. Compute cut pieces and fit candidate boxes
-        base_piece_order = (
-            max(int(piece_gauss_order), 6)
-            if self.oversample_cut_cells
-            else int(piece_gauss_order)
-        )
-
-        def _build_one_cut(
-            k: int,
-        ) -> tuple[CutPieceGeometry, CutCellFitRecord | None]:
-            lo_k = self._active_lo[self.n_inner + k]
-            piece = compute_cut_piece(
-                self.surface,
-                lo_k,
-                self.h,
-                n_gauss=base_piece_order,
-                sample_spacing=self.sample_spacing,
-            )
-            if (
-                self.oversample_cut_cells
-                and piece.volume > 0.0
-                and len(piece.points) < _OVERSAMPLED_MIN_PIECE_POINTS
-            ):
-                for n_g in (8, 10, 12, 14):
-                    if n_g <= base_piece_order:
-                        continue
-                    piece = compute_cut_piece(
-                        self.surface,
-                        lo_k,
-                        self.h,
-                        n_gauss=n_g,
-                        sample_spacing=self.sample_spacing,
-                    )
-                    if len(piece.points) >= _OVERSAMPLED_MIN_PIECE_POINTS:
-                        break
-            out_mask = ~self.active_inside[self.n_inner + k]
-            out_nodes = lo_k[None, :] + self.h * _BOX_NODES[out_mask]
-
-            def _query_nodes(
-                b_lo: np.ndarray,
-                b_hi: np.ndarray,
-            ) -> tuple[np.ndarray, np.ndarray]:
-                if self.oversample_cut_cells:
-                    return self._connected_oversampled_samples(k, piece, b_lo, b_hi)
-                return self._connected_inside_nodes(k, piece, b_lo, b_hi)
-
-            fit_k = _fit_single_cut_leaf(
-                k,
-                piece,
-                _query_nodes,
-                out_nodes,
-                self.body_scale,
-                enforce_sprime_on_select=enforce_sprime_on_select,
-                oversampled=self.oversample_cut_cells,
-            )
-            return piece, fit_k
-
-        if int(workers) > 1 and self.n_cut > 4:
-            with ThreadPoolExecutor(max_workers=int(workers)) as pool:
-                built = list(pool.map(_build_one_cut, range(self.n_cut)))
-        else:
-            built = [_build_one_cut(k) for k in range(self.n_cut)]
-
-        self.pieces: list[CutPieceGeometry] = [item[0] for item in built]
-        self.fits: list[CutCellFitRecord | None] = [item[1] for item in built]
         self.shares = np.array([p.share for p in self.pieces], dtype=np.float64)
         self.volumes = np.array([p.volume for p in self.pieces], dtype=np.float64)
 
@@ -536,12 +645,87 @@ class LocalCutCellExtension:
         # tiny leaves
         self.tiny_indices = np.flatnonzero(
             (self.shares < self.lender_search_limit)
-            | np.array([f is None for f in self.fits], dtype=bool)
+            | np.array(
+                [
+                    (self.fits[k] is None) and (self.normal_collars[k] is None)
+                    for k in range(self.n_cut)
+                ],
+                dtype=bool,
+            )
         )
         self.neighbor_cuts: list[np.ndarray] = self._build_cut_neighbors()
         self.reach_by_tiny: dict[int, LenderReachData] = (
             self._precompute_tiny_reach()
         )
+
+    def _fit_one_cut_from_piece(
+        self, k: int, piece: CutPieceGeometry
+    ) -> CutCellFitRecord | None:
+        """Fit a single 3D local polynomial record for cut leaf *k*."""
+        lo_k = self._active_lo[self.n_inner + k]
+        out_mask = ~self.active_inside[self.n_inner + k]
+        out_nodes = lo_k[None, :] + self.h * _BOX_NODES[out_mask]
+
+        def _query_nodes(
+            b_lo: np.ndarray,
+            b_hi: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            if self.oversample_cut_cells:
+                return self._connected_oversampled_samples(k, piece, b_lo, b_hi)
+            return self._connected_inside_nodes(k, piece, b_lo, b_hi)
+
+        return _fit_single_cut_leaf(
+            k,
+            piece,
+            _query_nodes,
+            out_nodes,
+            self.body_scale,
+            enforce_sprime_on_select=self._enforce_sprime_on_select,
+            oversampled=self.oversample_cut_cells,
+            max_degree=self.max_degree,
+            allow_nodal_correction=self.allow_nodal_correction,
+            target_tol=self.tol,
+        )
+
+    def _collect_r3_neighborhood(self, cut_indices: Sequence[int]) -> set[int]:
+        """Return cut-leaf indices within Chebyshev distance 2 of *cut_indices*."""
+        grid_to_cut = np.full(self._grid_n**3, -1, dtype=np.int64)
+        grid_to_cut[self.cut_grid_ids] = np.arange(self.n_cut, dtype=np.int64)
+        cut_ijk = self._active_ijk[self.n_inner :]
+        min_c = -self.margin
+        max_c = self.n_per_axis + self.margin - 1
+        offs = np.array(
+            [
+                (dx, dy, dz)
+                for dx in range(-2, 3)
+                for dy in range(-2, 3)
+                for dz in range(-2, 3)
+            ],
+            dtype=np.int64,
+        )
+        needed: set[int] = set()
+        for k in cut_indices:
+            nbr = cut_ijk[int(k)][None, :] + offs
+            ok = np.all((nbr >= min_c) & (nbr <= max_c), axis=1)
+            c_ids = grid_to_cut[self._key(nbr[ok])]
+            for cid in c_ids[c_ids >= 0]:
+                needed.add(int(cid))
+        return needed
+
+    def save_geometry(self, path: str | Path, *, compressed: bool = False) -> Path:
+        """Save all geometry-only precomputation to *path* (``.npz``)."""
+        return save_extension_geometry(self, path, compressed=compressed)
+
+    @classmethod
+    def load_geometry(
+        cls,
+        path: str | Path,
+        surface: ParametricSurface3D,
+        *,
+        workers: int = 1,
+    ) -> LocalCutCellExtension:
+        """Reload a geometry-only extension saved by :meth:`save_geometry`."""
+        return load_extension_geometry(path, surface, workers=workers)
 
     def _key(self, ijk: np.ndarray) -> np.ndarray:
         """Convert integer cell coordinates ``(..., 3)`` to flat grid index."""
@@ -550,54 +734,45 @@ class LocalCutCellExtension:
         return (j[..., 0] * n + j[..., 1]) * n + j[..., 2]
 
     def _build_cut_cell_r3_samples(
-        self, *, workers: int = 1
+        self,
+        *,
+        workers: int = 1,
+        cut_subset: set[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Generate interior Roberts ``R_3`` sample points for every cut leaf."""
+        """Generate interior Roberts ``R_3`` sample points for cut leaves."""
         r3_unit = roberts_r3_sequence(self.cut_cell_samples)
         sp = self.sample_spacing
         h = self.h
         cut_lo = self._active_lo[self.n_inner :]
+        targets = range(self.n_cut) if cut_subset is None else sorted(cut_subset)
+        chunks_by_k: list[np.ndarray] = [
+            np.zeros((0, 3), dtype=np.float64) for _ in range(self.n_cut)
+        ]
 
-        def _sample_one_cut(k: int) -> np.ndarray:
-            lo_k = cut_lo[k]
-            cand = lo_k[None, :] + h * r3_unit
-            if self.surface.kind == "star":
-                d_val = self.surface.eval_inside_indicator(cand, sample_spacing=sp)
-                return cand[d_val >= 0.0]
-            assert self.surface._sample_tree is not None
-            assert self.surface._sample_points is not None
-            assert self.surface._sample_charts is not None
-            assert self.surface._sample_params is not None
-            loc_ids = self.surface._sample_tree.query_ball_point(
-                lo_k + 0.5 * h, 2.65 * h + 2.0 * sp
+        def _sample_one_cut(k: int) -> tuple[int, np.ndarray]:
+            cand = cut_lo[k][None, :] + h * r3_unit
+            d_val = fast_inside_indicator(
+                self.surface,
+                cand,
+                sample_spacing=sp,
+                sample_normals=self._sample_normals,
             )
-            if loc_ids:
-                loc_pts = self.surface._sample_points[loc_ids]
-                loc_ch = self.surface._sample_charts[loc_ids]
-                loc_uv = self.surface._sample_params[loc_ids]
-                loc_tree = cKDTree(loc_pts)
-                _, nn = loc_tree.query(cand)
-                _, _, jet = self.surface._newton_batch(
-                    cand, loc_ch[nn], loc_uv[nn, 0], loc_uv[nn, 1], max_iter=12
-                )
-                nrms, _ = self.surface.eval_normals_and_area(jet)
-                d_val = np.sum((jet[:, 0, :] - cand) * nrms, axis=1)
-                return cand[d_val >= 0.0]
-            d_val = self.surface.eval_inside_indicator(cand, sample_spacing=sp)
-            return cand[d_val >= 0.0]
+            return k, cand[d_val >= 0.0]
 
-        if workers > 1 and self.n_cut > 4:
+        if workers > 1 and len(targets) > 4:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                chunks = list(pool.map(_sample_one_cut, range(self.n_cut)))
+                for k, pts_k in pool.map(_sample_one_cut, targets):
+                    chunks_by_k[k] = pts_k
         else:
-            chunks = [_sample_one_cut(k) for k in range(self.n_cut)]
+            for k in targets:
+                _, chunks_by_k[k] = _sample_one_cut(k)
 
         offsets = np.zeros(self.n_cut + 1, dtype=np.int64)
-        for k, pts_k in enumerate(chunks):
+        for k, pts_k in enumerate(chunks_by_k):
             offsets[k + 1] = offsets[k] + len(pts_k)
         if offsets[-1] == 0:
             return np.zeros((0, 3), dtype=np.float64), offsets
-        return np.concatenate(chunks, axis=0), offsets
+        return np.concatenate(chunks_by_k, axis=0), offsets
 
     def _connected_oversampled_samples(
         self,
@@ -652,8 +827,8 @@ class LocalCutCellExtension:
                     xyz_parts.append(pts[loc])
             else:
                 c_id = act_row - self.n_inner
-                s0 = int(self._cut_sample_offsets[c_id])
-                s1 = int(self._cut_sample_offsets[c_id + 1])
+                s0 = int(self._cut_sample_starts[c_id])
+                s1 = int(self._cut_sample_ends[c_id])
                 if s1 <= s0:
                     continue
                 pts = self._cut_sample_coords[s0:s1]
@@ -673,13 +848,34 @@ class LocalCutCellExtension:
         if len(coords) < 2:
             return indices, coords
 
+        sp = self.sample_spacing
+
+        def _fast_in(x: np.ndarray) -> np.ndarray:
+            return (
+                fast_inside_indicator(
+                    self.surface,
+                    x,
+                    sample_spacing=sp,
+                    sample_normals=self._sample_normals,
+                )
+                >= 0.0
+            )
+
+        # Fast O(1) transverse monotone-graph bypass on provably smooth windows
+        if _certify_simple_connectivity(
+            piece, box_lo, box_hi, self.surface, self._sample_normals, _fast_in
+        ):
+            return indices, coords
+
         if self.connected_sample_mode == "graph":
-            sp = self.sample_spacing
             keep, _ = filter_connected_samples(
                 coords,
                 piece,
-                lambda x: self.surface.eval_inside_indicator(x, sample_spacing=sp)
-                >= 0.0,
+                _fast_in,
+                surface=self.surface,
+                sample_normals=self._sample_normals,
+                box_bounds=(box_lo, box_hi),
+                fast_bypass=False,
             )
             return indices[keep], coords[keep]
 
@@ -1129,20 +1325,111 @@ class LocalCutCellExtension:
         own_eta = np.zeros(self.n_cut, dtype=np.float64)
         own_dropped = np.zeros(self.n_cut, dtype=np.float64)
 
-        for k in range(self.n_cut):
+        # 1a. Tier-2 fast normal-collar evaluation on eligible smooth cut leaves
+        hybrid_cut_dens: dict[int, np.ndarray] = {}
+        hybrid_out_dens: dict[int, np.ndarray] = {}
+        n_normal_hybrid = 0
+        if self.mode == "normal_hybrid" and len(self._hybrid_sample_coords) > 0:
+            if rhs_callable is None:
+                raise ValueError('mode="normal_hybrid" requires a callable rhs_fn')
+            f_col = np.asarray(
+                rhs_callable(self._hybrid_sample_coords), dtype=np.float64
+            ).reshape(-1)
+            if noise_eps > 0.0:
+                f_col = add_nodal_noise(f_col, noise_eps, noise_seed)
+            # Sample exact interior Gauss nodes for normal-hybrid cut leaves
+            cut_lo = self._active_lo[self.n_inner :]
+            cut_in = self.active_inside[self.n_inner :]
+            f_cut_int = np.zeros((self.n_cut, _NODES_PER_BOX), dtype=np.float64)
+            hyb_cut_ids = [
+                k for k, r in enumerate(self.normal_collars) if r is not None
+            ]
+            hyb_mask = np.zeros((self.n_cut, _NODES_PER_BOX), dtype=bool)
+            hyb_mask[hyb_cut_ids] = cut_in[hyb_cut_ids]
+            all_cut_pts = (
+                cut_lo[:, None, :] + self.h * _BOX_NODES[None, :, :]
+            ).reshape(-1, 3)
+            in_flat_h = hyb_mask.reshape(-1)
+            if in_flat_h.any():
+                f_in_h = np.asarray(
+                    rhs_callable(all_cut_pts[in_flat_h]), dtype=np.float64
+                ).reshape(-1)
+                if noise_eps > 0.0:
+                    f_in_h = add_nodal_noise(f_in_h, noise_eps, noise_seed)
+                f_cut_int.reshape(-1)[in_flat_h] = f_in_h
+
+            (
+                hybrid_cut_dens,
+                hybrid_out_dens,
+                hyb_degs,
+                hyb_etas,
+                failed_cuts,
+            ) = evaluate_normal_hybrid_leaves(
+                self.normal_collars,
+                f_col,
+                cut_lo,
+                cut_in,
+                f_cut_int,
+                self.filled_lo[self.n_inner + self.n_cut :],
+                self.outside_donors,
+                self.h,
+                outside_layer_width=self.outside_layer_width,
+                tol=self.tol,
+            )
+            n_normal_hybrid = len(hybrid_cut_dens)
+            for k_h, d_h in hyb_degs.items():
+                own_deg[k_h] = d_h
+                own_eta[k_h] = hyb_etas[k_h]
+            # Lazy 3D fallback for any smooth cell that failed the off-node check
+            if failed_cuts:
+                self._ensure_fallback_3d_fits(failed_cuts)
+                if self.oversample_cut_cells and rhs_callable is not None:
+                    f_flat = self.sample_source_samples(
+                        rhs_callable, noise_eps=noise_eps, noise_seed=noise_seed
+                    )
+
+        fit_cut_ids = [
+            k
+            for k in range(self.n_cut)
+            if (k not in hybrid_cut_dens) and (self.fits[k] is not None)
+        ]
+
+        def _solve_one_fit(
+            k: int,
+        ) -> tuple[
+            int,
+            np.ndarray,
+            np.ndarray,
+            float,
+            float,
+            np.ndarray,
+            float,
+            int,
+            float,
+            float,
+        ]:
             fk = self.fits[k]
-            if fk is None:
-                continue
+            assert fk is not None
             c_k, d_k, sig_k, sw_k, a_k, rms_k = fk.solve_source(f_flat)
+            deg_k, _, drop_k = select_ordinary_leaf_degree(fk, d_k, a_k, sig_k, sw_k)
+            eta_k = fk.compute_eta(c_k, d_k, rms_k)
+            return k, c_k, d_k, sig_k, sw_k, a_k, rms_k, deg_k, eta_k, drop_k
+
+        if self._workers > 1 and len(fit_cut_ids) > 8:
+            with ThreadPoolExecutor(max_workers=self._workers) as pool:
+                solved = list(pool.map(_solve_one_fit, fit_cut_ids))
+        else:
+            solved = [_solve_one_fit(k) for k in fit_cut_ids]
+
+        for k, c_k, d_k, sig_k, sw_k, a_k, rms_k, deg_k, eta_k, drop_k in solved:
             c_full_list[k] = c_k
             d_full_list[k] = d_k
             a_list[k] = a_k
             sig_arr[k] = sig_k
             sw_arr[k] = sw_k
             rms_arr[k] = rms_k
-            deg_k, _, drop_k = select_ordinary_leaf_degree(fk, d_k, a_k, sig_k, sw_k)
             own_deg[k] = deg_k
-            own_eta[k] = fk.compute_eta(c_k, d_k, rms_k)
+            own_eta[k] = eta_k
             own_dropped[k] = drop_k
 
         # 2. Choose (lender, degree) for every cut leaf
@@ -1200,6 +1487,14 @@ class LocalCutCellExtension:
         n_corrected = 0
         for row_off, donor_k in enumerate(self.layer_donor_cut):
             k = int(donor_k)
+            if row_off < self.n_cut and k in hybrid_cut_dens:
+                density[self.n_inner + row_off] = hybrid_cut_dens[k]
+                continue
+            if row_off >= self.n_cut and (row_off - self.n_cut) in hybrid_out_dens:
+                density[self.n_inner + row_off] = hybrid_out_dens[
+                    row_off - self.n_cut
+                ]
+                continue
             j = int(chosen_lender[k])
             fj = self.fits[j]
             ck = trunc_coeffs[k]
@@ -1340,7 +1635,11 @@ class LocalCutCellExtension:
                 and n_borrowed > 0
                 and borrow_metric > 1.0e-8 * m_ref
             ),
-            leaf_geo_flag=any(f is None or f.leaf_geo for f in self.fits),
+            leaf_geo_flag=any(
+                ((fk := self.fits[k]) is None or fk.leaf_geo)
+                and self.normal_collars[k] is None
+                for k in range(self.n_cut)
+            ),
             sprime_flag=max_sprime_used > _MAX_NOISE_GAIN,
             noisy_flag=noisy_flag,
             unresolved_flag=unresolved_flag,
@@ -1353,6 +1652,7 @@ class LocalCutCellExtension:
             n_tiny_leaves=len(self.tiny_indices),
             n_borrowed_leaves=n_borrowed,
             n_corrected_leaves=n_corrected,
+            n_normal_hybrid_leaves=n_normal_hybrid,
         )
 
         nodes_filled = (
@@ -1371,3 +1671,70 @@ class LocalCutCellExtension:
             eta_abs=eta_abs,
             diagnostics=diag,
         )
+
+    def _ensure_fallback_3d_fits(self, cut_indices: Sequence[int]) -> None:
+        """Lazily build 3D oversampled fits for normal-hybrid cells that failed
+        the runtime off-node residual check.
+        """
+        missing = [int(k) for k in cut_indices if self.fits[int(k)] is None]
+        if not missing:
+            return
+        if self.oversample_cut_cells:
+            need = self._collect_r3_neighborhood(missing)
+            unbuilt = [
+                k
+                for k in sorted(need)
+                if self._cut_sample_ends[k] <= self._cut_sample_starts[k]
+            ]
+            if unbuilt:
+                r3_unit = roberts_r3_sequence(self.cut_cell_samples)
+                cut_lo = self._active_lo[self.n_inner :]
+                new_chunks: list[np.ndarray] = []
+                cur = len(self._cut_sample_coords)
+                for k_u in unbuilt:
+                    cand = cut_lo[k_u][None, :] + self.h * r3_unit
+                    d_val = fast_inside_indicator(
+                        self.surface,
+                        cand,
+                        sample_spacing=self.sample_spacing,
+                        sample_normals=self._sample_normals,
+                    )
+                    pts_u = cand[d_val >= 0.0]
+                    self._cut_sample_starts[k_u] = cur
+                    cur += len(pts_u)
+                    self._cut_sample_ends[k_u] = cur
+                    if len(pts_u) > 0:
+                        new_chunks.append(pts_u)
+                if new_chunks:
+                    if len(self._cut_sample_coords) > 0:
+                        self._cut_sample_coords = np.concatenate(
+                            [self._cut_sample_coords, *new_chunks], axis=0
+                        )
+                    else:
+                        self._cut_sample_coords = np.concatenate(new_chunks, axis=0)
+                self.n_source_samples = self.n_inner * _NODES_PER_BOX + len(
+                    self._cut_sample_coords
+                )
+        min_pts = (
+            _OVERSAMPLED_MIN_PIECE_POINTS
+            if (self.oversample_cut_cells and self.allow_nodal_correction)
+            else None
+        )
+        for k in missing:
+            piece_k = self.pieces[k]
+            if (
+                min_pts is not None
+                and piece_k.volume > 0.0
+                and len(piece_k.points) < min_pts
+            ):
+                piece_k = compute_cut_piece(
+                    self.surface,
+                    self._active_lo[self.n_inner + k],
+                    self.h,
+                    n_gauss=6,
+                    sample_spacing=self.sample_spacing,
+                    min_points=min_pts,
+                    sample_normals=self._sample_normals,
+                )
+                self.pieces[k] = piece_k
+            self.fits[k] = self._fit_one_cut_from_piece(k, piece_k)
