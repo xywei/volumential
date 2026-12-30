@@ -304,7 +304,9 @@ def _kernel_uses_target_minus_source_displacement(kernel):
     return kernel is not None and _is_sumpy_kernel_like(kernel)
 
 
-def default_duffy_quad_orders(dim: int, quad_order: int) -> tuple[int, int]:
+def default_duffy_quad_orders(
+    dim: int, quad_order: int, *, radial_rule: str = "tanh-sinh-fast"
+) -> tuple[int, int]:
     """Return order-adaptive ``(regular_quad_order, radial_quad_order)`` defaults.
 
     At higher Gauss--Legendre basis orders *quad_order*, outer nodes approach
@@ -312,38 +314,48 @@ def default_duffy_quad_orders(dim: int, quad_order: int) -> tuple[int, int]:
     both the angular/simplex and radial Duffy integrands for self and
     face-adjacent targets.  Scaling the default quadrature orders with
     ``(dim, quad_order)`` keeps default Duffy tables accurate across orders
-    without penalizing low-order builds.
+    without penalizing low-order builds.  For ``radial_rule="tanh-sinh"``,
+    automatic radial orders stay within the supported :mod:`mpmath` level
+    limit.
     """
     d = int(dim)
     q = max(1, int(quad_order))
     if d == 1:
-        rad = 41 if q <= 4 else max(61, 10 * q + 1)
-        return (2, rad)
-    if d == 2:
+        reg, rad = 2, (41 if q <= 4 else max(61, 10 * q + 1))
+    elif d == 2:
         if q <= 1:
-            return (20, 61)
-        if q == 2:
-            return (32, 101)
-        if q == 3:
-            return (40, 121)
-        if q == 4:
-            return (48, 161)
-        if q == 5:
-            return (56, 181)
-        if q <= 8:
-            return (60, 201)
-        return (8 * q, 20 * q + 41)
-    if d == 3:
+            reg, rad = 20, 61
+        elif q == 2:
+            reg, rad = 32, 101
+        elif q == 3:
+            reg, rad = 40, 121
+        elif q == 4:
+            reg, rad = 48, 161
+        elif q == 5:
+            reg, rad = 56, 181
+        elif q <= 8:
+            reg, rad = 60, 201
+        else:
+            reg, rad = 8 * q, 20 * q + 41
+    elif d == 3:
         if q <= 1:
-            return (16, 61)
-        if q == 2:
-            return (20, 81)
-        if q == 3:
-            return (28, 121)
-        if q == 4:
-            return (32, 141)
-        return (min(48, 24 + 2 * q), min(201, 101 + 10 * q))
-    return (max(20, 8 * q), max(61, 20 * q + 41))
+            reg, rad = 16, 61
+        elif q == 2:
+            reg, rad = 20, 81
+        elif q == 3:
+            reg, rad = 28, 121
+        elif q == 4:
+            reg, rad = 32, 141
+        else:
+            reg, rad = min(48, 24 + 2 * q), min(201, 101 + 10 * q)
+    else:
+        reg, rad = max(20, 8 * q), max(61, 20 * q + 41)
+
+    if str(radial_rule) == "tanh-sinh":
+        # mpmath tanh-sinh uses level = max(3, radial_quad_order // 5) with a
+        # hard cap of level 16; order 61 already reaches level 12.
+        rad = min(rad, 61)
+    return (reg, rad)
 
 
 @dataclass(frozen=True)
@@ -365,7 +377,9 @@ class DuffyBuildConfig:
 
     def resolve(self, dim: int, quad_order: int) -> DuffyBuildConfig:
         """Return a concrete config with integer orders for *(dim, quad_order)*."""
-        def_reg, def_rad = default_duffy_quad_orders(int(dim), int(quad_order))
+        def_reg, def_rad = default_duffy_quad_orders(
+            int(dim), int(quad_order), radial_rule=str(self.radial_rule)
+        )
         reg = (
             def_reg
             if _is_auto_quad_order(self.regular_quad_order)

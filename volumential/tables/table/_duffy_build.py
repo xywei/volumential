@@ -829,14 +829,22 @@ def _check_duffy_row_sum_consistency_impl(
     acc_dt = np.dtype(self._get_batched_accumulation_dtype())
 
     _, stored_vals = self.get_reduced_table_data()
+    has_nonfinite_table = bool(
+        stored_vals.size > 0 and not np.all(np.isfinite(stored_vals))
+    )
+    finite_vals = (
+        stored_vals[np.isfinite(stored_vals)]
+        if stored_vals.size > 0
+        else stored_vals
+    )
     table_scale = (
-        float(np.max(np.abs(stored_vals))) if stored_vals.size > 0 else 1.0
+        float(np.max(np.abs(finite_vals))) if finite_vals.size > 0 else 1.0
     )
     if not np.isfinite(table_scale) or table_scale == 0.0:
         table_scale = 1.0
 
     case_targets = self._get_case_target_points()
-    max_rel_err = 0.0
+    max_rel_err = float("inf") if has_nonfinite_table else 0.0
     for case_id, t_idx in targets:
         row_sum = _table_row_sum_for_target(self, case_id, t_idx)
         tgt_pt = case_targets[:, case_id, t_idx]
@@ -848,9 +856,14 @@ def _check_duffy_row_sum_consistency_impl(
             if self.integral_knl is None:
                 return None
             raise
+        if not (np.isfinite(row_sum) and np.isfinite(ref_val)):
+            max_rel_err = float("inf")
+            continue
         denom = max(table_scale, float(abs(ref_val)), 1e-30)
         rel_err = float(abs(row_sum - ref_val)) / denom
-        if np.isfinite(rel_err):
+        if not np.isfinite(rel_err):
+            max_rel_err = float("inf")
+        else:
             max_rel_err = max(max_rel_err, rel_err)
 
     self.last_duffy_row_sum_error = max_rel_err
@@ -1031,6 +1044,7 @@ def build_table_via_duffy_radial_impl(
         else:
             ret = _run_scalar("scalar", "Scalar DuffyRadial build is not supported")
 
+    self.duffy_build_config = cfg
     t_check0 = time.perf_counter()
     self._check_duffy_row_sum_consistency(
         cfg.radial_rule,

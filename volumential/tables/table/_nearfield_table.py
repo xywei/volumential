@@ -761,7 +761,6 @@ class NearFieldInteractionTable:
             "selected_regular_quad_order": reg,
             "selected_radial_quad_order": rad,
         }
-        self.duffy_build_config = resolved
         return dataclass_replace(
             build_config, regular_quad_order=reg, radial_quad_order=rad
         )

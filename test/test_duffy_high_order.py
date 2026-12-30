@@ -62,6 +62,53 @@ def test_default_duffy_quad_orders_and_config_resolution():
     assert partial.regular_quad_order == 24
     assert partial.radial_quad_order == default_duffy_quad_orders(2, 8)[1]
 
+    # mpmath tanh-sinh automatic radial order respects the max level cap.
+    mp_cfg = DuffyBuildConfig(radial_rule="tanh-sinh").resolve(2, 8)
+    assert mp_cfg.regular_quad_order == 60
+    assert mp_cfg.radial_quad_order == 61
+    # Explicit radial override for tanh-sinh is still preserved verbatim.
+    mp_explicit = DuffyBuildConfig(
+        radial_rule="tanh-sinh", radial_quad_order=41
+    ).resolve(2, 8)
+    assert mp_explicit.radial_quad_order == 41
+
+
+def test_duffy_nonfinite_row_sum_warns_and_failed_rebuild_preserves_metadata():
+    """Non-finite row sums emit a warning and failed rebuilds keep prior metadata."""
+    tbl = NearFieldInteractionTable(
+        quad_order=2,
+        dim=2,
+        sumpy_kernel=LaplaceKernel(2),
+        source_box_extent=1.0,
+        derive_kernel_func=False,
+        progress_bar=False,
+    )
+    good_cfg = DuffyBuildConfig(regular_quad_order=32, radial_quad_order=101)
+    tbl.build_table(queue=_HostBatchedQueue(), build_config=good_cfg)
+    assert tbl.duffy_build_config == good_cfg
+
+    # A failed rebuild with an invalid radial rule must not overwrite metadata.
+    with pytest.raises(ValueError, match="tanh-sinh"):
+        tbl.build_table(
+            queue=_HostBatchedQueue(),
+            build_config=DuffyBuildConfig(
+                radial_rule="invalid-rule",
+                regular_quad_order=60,
+                radial_quad_order=201,
+            ),
+        )
+    assert tbl.duffy_build_config == good_cfg
+
+    # Inject a NaN into table data -> row-sum self-check must warn and report inf.
+    ids, vals = tbl.get_reduced_table_data()
+    bad_vals = vals.copy()
+    bad_vals[0] = np.nan
+    tbl.set_reduced_table_data(ids, bad_vals)
+    with pytest.warns(UserWarning, match="row-sum"):
+        err = tbl._check_duffy_row_sum_consistency("tanh-sinh-fast", 32, 101, 50)
+    assert err == float("inf")
+    assert tbl.last_duffy_row_sum_error == float("inf")
+
 
 def test_duffy_cache_key_distinguishes_quadrature_rules(tmp_path):
     """Cache keys and SQLite table cache distinguish (20, 61) vs (60, 201) rules."""
