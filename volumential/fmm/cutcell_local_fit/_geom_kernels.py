@@ -34,11 +34,12 @@ from typing import Any
 
 import loopty
 import numpy as np
-from loopty import Arr, Const, Fin, Int, Schedule, dims, kernel, local_scratch
+from loopty import Arr, Const, Fin, Int, Schedule, dims, kernel
 
 from volumential._runtime.native_c_backend import native_c_available
 
 
+local_scratch: Any = getattr(loopty, "local_scratch", None)
 _UNIT_ROUNDING: float = 2.0**-53
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 _STAR_MAX_EXP_FAST: int = 15
@@ -1150,7 +1151,11 @@ def _get_compiled_stages() -> dict[str, Any] | None:
         if _BUNDLE_STATE["attempted"]:
             return _BUNDLE_STATE["stages"]
         stage_bundle_cls = getattr(loopty, "StageBundle", None)
-        if not native_c_available() or stage_bundle_cls is None:
+        if (
+            not native_c_available()
+            or stage_bundle_cls is None
+            or local_scratch is None
+        ):
             _BUNDLE_STATE["attempted"] = True
             return None
         schedules = {
