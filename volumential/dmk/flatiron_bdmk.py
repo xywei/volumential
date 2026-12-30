@@ -146,13 +146,14 @@ int32_t vol_boxdmk_probe_symbol(
     dlerror();
     void *sym = dlsym(handle, sym_buf);
     const char *sym_err = dlerror();
-    dlclose(handle);
     if (sym == NULL || sym_err != NULL) {
         _vol_boxdmk_write_err(
             sym_err != NULL ? sym_err : "symbol not found", err_cap, err_bytes
         );
+        dlclose(handle);
         return 2;
     }
+    dlclose(handle);
     _vol_boxdmk_write_err("", err_cap, err_bytes);
     return 0;
 }
@@ -566,6 +567,36 @@ class BoxDMKForeignLibrary:
             raise ValueError(
                 f"pot shape {pot.shape} does not match "
                 f"(nd, npbox, nboxes)={(nd, npbox, nboxes)}"
+            )
+        nhess = ndim * (ndim + 1) // 2
+        if ifpgh >= 2 and grad.shape != (nd, ndim, npbox, nboxes):
+            raise ValueError(
+                f"grad shape {grad.shape} does not match "
+                f"(nd, ndim, npbox, nboxes)={(nd, ndim, npbox, nboxes)}"
+            )
+        if ifpgh >= 3 and hess.shape != (nd, nhess, npbox, nboxes):
+            raise ValueError(
+                f"hess shape {hess.shape} does not match "
+                f"(nd, nhess, npbox, nboxes)={(nd, nhess, npbox, nboxes)}"
+            )
+        if ntarg > 0 and targs.shape[1:] != (ntarg,):
+            raise ValueError(
+                f"targs trailing extent {targs.shape[1:]} does not match "
+                f"ntarg={ntarg}"
+            )
+        if ntarg > 0 and ifpghtarg >= 1 and pote.shape != (nd, ntarg):
+            raise ValueError(
+                f"pote shape {pote.shape} does not match (nd, ntarg)={(nd, ntarg)}"
+            )
+        if ntarg > 0 and ifpghtarg >= 2 and grade.shape != (nd, ndim, ntarg):
+            raise ValueError(
+                f"grade shape {grade.shape} does not match "
+                f"(nd, ndim, ntarg)={(nd, ndim, ntarg)}"
+            )
+        if ntarg > 0 and ifpghtarg >= 3 and hesse.shape != (nd, nhess, ntarg):
+            raise ValueError(
+                f"hesse shape {hesse.shape} does not match "
+                f"(nd, nhess, ntarg)={(nd, nhess, ntarg)}"
             )
 
         if self.spec.abi == "fortran":

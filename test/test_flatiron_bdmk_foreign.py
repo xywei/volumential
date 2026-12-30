@@ -611,6 +611,17 @@ def test_compiled_callplan_rejects_wrong_order_shape_dtype_readonly_and_aliasing
     with pytest.raises(ValueError, match="pot shape"):
         lib.call(**kw_bad_pot)  # type: ignore[arg-type]
 
+    # Active derivative / target buffers cannot be undersized when requested
+    kw_bad_grad = _sample_bdmk_call_kwargs(nd=2, ndim=2, ifpgh=2)
+    kw_bad_grad["grad"] = np.zeros((2, 2, 1, 1), dtype=np.float64, order="F")
+    with pytest.raises(ValueError, match="grad shape"):
+        lib.call(**kw_bad_grad)  # type: ignore[arg-type]
+
+    kw_bad_targs_nt = _sample_bdmk_call_kwargs(nd=2, ndim=2, ntarg=4, ifpghtarg=1)
+    kw_bad_targs_nt["targs"] = np.zeros((2, 2), dtype=np.float64, order="F")
+    with pytest.raises(ValueError, match="targs trailing extent"):
+        lib.call(**kw_bad_targs_nt)  # type: ignore[arg-type]
+
     # 3. Wrong dtype rejected cleanly
     kw_bad_dt = _sample_bdmk_call_kwargs()
     kw_bad_dt["itree"] = kw_bad_dt["itree"].astype(np.int64)  # type: ignore[union-attr]
