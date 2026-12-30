@@ -61,9 +61,10 @@ Every far-field engine in Volumential is assigned one explicit lifecycle tier:
   device-resident tree traversal (`volumential._runtime.traversal`) remains
   intended for GPU runs (prefer host-side `NativeFMMPlan` / `implicit_morton`
   on CPU).
-- **`legacy`**: External or symbolic compatibility backends (`pyfmmlib`,
-  `sumpy`, `flatiron_fmm`) maintained for interoperability, external baselines,
-  distinct-target traversals, and {mod}`pytential` workflows.
+- **`legacy`** (registry tier name): Interoperability and symbolic
+  compatibility wranglers (`pyfmmlib`, `sumpy`, `flatiron_fmm`) maintained for
+  distinct-target traversals, Fortran/Flatiron baselines, and optional Inducer
+  {mod}`pytential` workflows (`volumential[bie]` / `volumential[inducer]`).
 
 | Engine | Status | Module | Dims | Targets | Adaptive | Table-free | Default fallback |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -130,15 +131,17 @@ following deterministic rules in order:
    Routes to **`taylor_m2l`** (`m2l_mode="svd"`) or **`orthonormal_pde_m2l`**
    at high accuracy, with **`sumpy`** as the universal symbolic fallback.
 
-## Choosing between `legacy` wranglers and native engines
+## Choosing between compatibility wranglers and native engines
 
-Use **`sumpy`** (`FPNDSumpyExpansionWrangler`) when you need automatic
+Use **`sumpy`** (`FPNDSumpyExpansionWrangler`, via the optional Inducer
+`volumential[bie]` / `volumential[inducer]` extras) when you need automatic
 distinct-target interpolation inside `drive_volume_fmm` or tight
 {mod}`pytential` symbolic expression integration; use **`pyfmmlib`**
-(`FPNDFMMLibExpansionWrangler`) only with a verified OpenMP build for legacy
-coincident-tree CPU Helmholtz comparisons; use **`flatiron_fmm`** for external
-Flatiron `fmm2dpy`/`fmm3dpy` interoperability and baseline verification.  For
-all new workloads, start from {func}`~volumential.fmm.engine_selection.select_far_field_engine`.
+(`FPNDFMMLibExpansionWrangler`, via `volumential[fmmlib]`) with a verified
+OpenMP build for coincident-tree CPU Helmholtz comparisons; use
+**`flatiron_fmm`** for external Flatiron `fmm2dpy`/`fmm3dpy` interoperability
+and baseline verification.  For all new workloads, start from
+{func}`~volumential.fmm.engine_selection.select_far_field_engine`.
 
 ## Related
 

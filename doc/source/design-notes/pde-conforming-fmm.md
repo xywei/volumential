@@ -627,11 +627,11 @@ computed by the functions named above and reproduce without tables. `test/test_p
 checks the same claims at smaller sizes (default suite) and at $q = 8$ and 10
 (`full_accuracy`).
 
-## Executable Loopty 0.8 kernels
+## Executable Loopty kernels
 
-All ten leaf-stage kernels live in {mod}`volumential.fmm.pde_conforming.kernels`
-and discharge cleanly on both CPU and GPU OpenCL schedules. Four core kernels
-carry the bulk of the work:
+All leaf-stage kernels live in {mod}`volumential.fmm.pde_conforming.kernels`
+and discharge cleanly on both Native-C (`StageBundle`) and CPU/GPU OpenCL
+schedules. Four core kernels carry the bulk of the work:
 
 ### Parity-blocked CSR matvec (`pde_parity_matvec`)
 

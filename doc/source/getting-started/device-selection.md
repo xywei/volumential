@@ -121,9 +121,10 @@ kernels through PoCL incurs OpenCL runtime dispatch overhead, `cl_mem` buffer
 copies, and work-group wrapper penalties.  Volumential provides a zero-copy
 **Native-C CPU execution backend** (`backend="loopty-c"`, or the convenience
 flag `use_native_c=True`) that compiles statically verified {mod}`loopty` C99
-schedules (`Schedule(..., target="c")`) directly into cached shared libraries
-with `cc -O3 -march=native -fopenmp` and invokes them over host NumPy buffers
-via `ctypes`.
+schedules (`Schedule(..., target="c")` and single-`cc` `StageBundle`
+families) directly into SHA-256-verified cached shared libraries with
+`cc -O3 -march=native -fopenmp` (zero raw inline C99 harnesses or ad-hoc
+`ctypes.CDLL` glue) and invokes them directly over host NumPy buffers.
 
 Select the compiler explicitly with `VOLUMENTIAL_CC` (or `CC`) if needed;
 otherwise Volumential probes `gcc`, `clang`, and `cc` automatically and raises

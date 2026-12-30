@@ -2,13 +2,13 @@
 
 *Implemented in {mod}`volumential.tables.orbits`, which holds the canonical
 host copy of the arithmetic index maps and builds the List 1 reconstruction
-metadata from them. The storage format and the portable Loopty 0.8 runtime
+metadata from them. The storage format and the portable Loopty runtime
 consumer ({mod}`volumential.tables.list1`) are documented in
 {doc}`../user-guide/nearfield_symmetry`; this page is about why the scheme has
 the shape it has.*
 
 ```{figure} ../gallery/orbit-reduction.svg
-:alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty 0.8 canonical-orbit CSR runtime evaluation on CPU and GPU.
+:alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty canonical-orbit CSR runtime evaluation on CPU and GPU.
 :width: 100%
 
 Schematic, not computed output: how canonical orbits flow into portable Loopty
@@ -224,14 +224,14 @@ Two separate wins, often conflated:
   than once per entry, which is where most of the table build time is saved.
 
 The runtime consumer turns that same orbit structure into a single
-device-resident Loopty 0.8 evaluation path:
+device-resident Loopty evaluation path:
 
 - **Canonical-orbit Loopty CSR ({mod}`volumential.tables.list1`)**: unpacks
   each distinct canonical orbit once into a compact $q^d \times q^d$ device
   matrix and executes target-centric CSR accumulation in checked Loopty kernels
   for both CPU (staged private windows) and GPU (count-free ragged CSR).
 
-## Portable Loopty 0.8 List 1 evaluation kernels
+## Portable Loopty List 1 evaluation kernels
 
 At runtime, {mod}`volumential.tables.list1` unpacks each distinct canonical
 orbit once into a compact $q^d \times q^d$ transposed device matrix
@@ -306,7 +306,7 @@ neighbor masses across every target box's `Ragged["pairs"]` list:
 
 ## Where to look
 
-- Loopty 0.8 kernel architecture and schedule guide:
+- Loopty kernel architecture and schedule guide:
   {doc}`loopty-kernels`.
 - Storage format, reconstruction modes, and CPU/GPU scheduling:
   {doc}`../user-guide/nearfield_symmetry`.

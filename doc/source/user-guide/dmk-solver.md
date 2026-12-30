@@ -2,8 +2,8 @@
 
 Volumential includes a boxtree-native **Dual-Space Multilevel Kernel-Splitting
 (DMK)** package ({mod}`volumential.dmk`) built around tensor-product proxy
-representations and portable transformed {mod}`loopy` kernels that run on both
-OpenCL CPUs and GPUs.
+representations and statically checked {mod}`loopty` kernels that run on both
+Native-C CPUs (`backend="loopty-c"`) and OpenCL CPUs/GPUs (`backend="opencl"`).
 
 Unlike classical spherical/Taylor multipole FMMs, DMK splits a Green's function
 into a hierarchy of smooth Gaussian-windowed difference kernels diagonalized in
@@ -65,12 +65,12 @@ Multilevel parameters ($\sigma_\ell$, plane-wave grid counts/spacings, and
 proxy order) are selected automatically by
 {func}`~volumential.dmk.splitting.select_dmk_parameters`.
 
-## Portable transformed Loopy execution
+## Portable Loopty CPU/GPU execution
 
 All heavy tensor-product stages of {class}`~volumential.dmk.solver.DMKBoxTreeSolver`
-run on the OpenCL device using compiled ``loopty 0.8`` kernels from
-{mod}`volumential.dmk.ops` with checked CPU and GPU schedules
-(`transform="auto" | "cpu" | "gpu"`):
+run via compiled {mod}`loopty` kernels from {mod}`volumential.dmk.ops` with
+statically checked Native-C (`backend="loopty-c"`) and OpenCL CPU/GPU
+(`backend="opencl"`, `transform="auto" | "cpu" | "gpu"`) schedules:
 
 - **P2Proxy / Proxy2P / Proxy2PW / PW2Proxy / Upward & Downward M2M–L2L**:
   factored 1D axis contractions via `tensor_contract_nd`
@@ -267,11 +267,11 @@ boxtrees:
    $\sum_{n=0}^{N} \gamma_n(t_{\min}, \lambda) (\Delta^n f)$ on device using
    the exact 1D second-derivative matrix $D_2$.
 
-## Under the hood: DMK and Box-DMK Loopty 0.8 kernels
+## Under the hood: DMK and Box-DMK Loopty kernels
 
-All 16 DMK-specific OpenCL kernels live in {mod}`volumential.dmk.ops` as
-polymorphic `loopty 0.8` `@kernel` definitions with statically checked CPU and
-GPU schedules (see {doc}`../design-notes/loopty-kernels` for the type and
+All 16 DMK-specific kernels live in {mod}`volumential.dmk.ops` as polymorphic
+{mod}`loopty` `@kernel` definitions with statically checked Native-C and OpenCL
+CPU/GPU schedules (see {doc}`../design-notes/loopty-kernels` for the type and
 schedule vocabulary).
 
 ### Separable 3-point plane-wave shift and fused Fourier symbol
@@ -375,7 +375,7 @@ Volumential provides four DMK volume-potential backends sharing the same
 | `"dmk"` | {func}`~volumential.dmk.volume_list1.make_volume_dmk_solver` | Required (List 1) | 2D/3D `LaplaceKernel`, `YukawaKernel`, and real-wavenumber `HelmholtzKernel` ($k > 0$) scalar potentials | Stokes and 3D dyadic Maxwell via {class}`~volumential.dmk.solver.DMKBoxTreeSolver` | Built-in OpenCL CPU/GPU (``loopty``) |
 | `"box_dmk"` | {func}`~volumential.dmk.box_dmk.make_box_dmk_solver` | None (table-free) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials | Direct uniform/adaptive tree evaluation | Built-in OpenCL CPU/GPU (``loopty``) |
 | `"pydmk"` / `"flatiron_pdmk"` | {func}`~volumential.dmk.pydmk_backend.make_pydmk_volume_solver` | Required (List 1) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials | Particle mode ({class}`~volumential.dmk.pydmk_backend.PyDMKParticleSolver`): $\sqrt{-\Delta}$, potential + gradient, 3D Stokeslet/Stresslet/Laplace dipole | Optional Flatiron ``dmk`` 1.0.0 (``libdmk``; CPU or 3D GPU, persistent tree reuse, automatic $[0, 1)^d$ rescaling) |
-| `"flatiron_bdmk"` / `"bdmk"` | {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` | None (table-free) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials and first-order target gradients (`sym.grad`) | {class}`~volumential.dmk.flatiron_bdmk.FlatironBoxDMKSolver`: $\sqrt{-\Delta}$, Hessians (`ifpgh=3`), multi-RHS, off-grid targets (`ifpghtarg`) | Optional Flatiron ``BoxDMK`` (``libboxdmk`` via ``ctypes``) |
+| `"flatiron_bdmk"` / `"bdmk"` | {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` | None (table-free) | 2D/3D `LaplaceKernel` and `YukawaKernel` scalar potentials and first-order target gradients (`sym.grad`) | {class}`~volumential.dmk.flatiron_bdmk.FlatironBoxDMKSolver`: $\sqrt{-\Delta}$, Hessians (`ifpgh=3`), multi-RHS, off-grid targets (`ifpghtarg`) | Optional Flatiron ``BoxDMK`` (``libboxdmk`` via typed ``@loopty.foreign`` FFI) |
 
 ### Configuring `DMK_LIB` and `BOXDMK_LIB`
 
@@ -407,11 +407,14 @@ Both Flatiron backends are optional and loaded dynamically at runtime:
   export BOXDMK_LIB=/path/to/BoxDMK/lib/libboxdmk.so
   ```
 
-  {func}`~volumential.dmk.flatiron_bdmk.boxtree_to_bdmk_tree` converts any
-  uniform or 2:1-graded adaptive Volumential {class}`boxtree.Tree` directly
-  into Fortran ``BoxDMK``'s 1-based tree layout with origin-centered boxes and
-  exact F-order node permutations; no near-field interaction table is needed.
-  Pass `lib_path`, `ipoly`, `backend`, or `backend_scale` directly to
+  {mod}`volumential.dmk.flatiron_bdmk` binds `boxdmk_bdmk` (or Fortran `bdmk_`)
+  through a typed `@loopty.foreign` FFI contract
+  ({func}`~volumential.dmk.flatiron_bdmk.build_boxdmk_foreign_spec`, zero raw
+  `ctypes.CDLL` glue). {func}`~volumential.dmk.flatiron_bdmk.boxtree_to_bdmk_tree`
+  converts any uniform or 2:1-graded adaptive Volumential {class}`boxtree.Tree`
+  directly into Fortran ``BoxDMK``'s 1-based tree layout with origin-centered
+  boxes and exact F-order node permutations; no near-field interaction table is
+  needed. Pass `lib_path`, `ipoly`, `backend`, or `backend_scale` directly to
   {func}`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver` or via
   `extra_kwargs={...}` on {class}`~volumential.source.VolumePotentialSource`.
 

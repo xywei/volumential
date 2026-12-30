@@ -13,7 +13,7 @@ wrong is an order of magnitude rather than a few percent.
 ## The short version
 
 ```{figure} ../gallery/wrangler-and-table-decision.svg
-:alt: Two-lane decision flowchart. Top lane picks target-grouped Duffy with SQLite v5.0 for scale-invariant kernels versus fast separable windowed RKE with unit-box caching for Helmholtz and Yukawa. Bottom lane picks Sumpy or FMMLib for the far field, both feeding portable Loopty 0.8 canonical-orbit List 1 evaluation on CPU or GPU.
+:alt: Two-lane decision flowchart. Top lane picks target-grouped Duffy with SQLite v5.0 for scale-invariant kernels versus fast separable windowed RKE with unit-box caching for Helmholtz and Yukawa. Bottom lane picks Sumpy or FMMLib for the far field, both feeding portable Loopty canonical-orbit List 1 evaluation on CPU or GPU.
 :width: 100%
 
 Schematic, not computed output: near-field table assembly, far-field wrangler
@@ -335,7 +335,7 @@ single octant-folded parity decode back to the $q^d$ nodes. Unsupported kernels
 exceeding the local Neumann radius, partial boxes, and non-PDE-conforming
 expansions automatically fall back to the standard path. See
 {doc}`../design-notes/pde-conforming-fmm` for the mathematical derivation,
-muted-bubble compression, and live Loopty 0.8 kernels behind this engine, and
+muted-bubble compression, and live Loopty kernels behind this engine, and
 {doc}`../design-notes/loopty-kernels` for the architecture and schedule guide.
 
 ## Directional $2d$-cone M2L (`TaylorM2L` and `ExpM2L`), DMK, and Box-DMK

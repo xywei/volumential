@@ -1,9 +1,10 @@
-# Architecture and portable Loopty 0.8 kernels
+# Architecture and portable Loopty kernels
 
-*Enforced by `test/test_architecture_and_loopty.py`. All 51 runtime OpenCL
-kernels in Volumential are written as top-level polymorphic `loopty 0.8`
-`@kernel` definitions across seven modules, paired with statically checked CPU
-and GPU `Schedule` builders.*
+*Enforced by `test/test_architecture_and_loopty.py`. All runtime CPU/GPU
+kernels in Volumential are authored as polymorphic `loopty` `@kernel`
+definitions paired with statically checked Native-C (`StageBundle`) and OpenCL
+`Schedule` builders — with zero raw `loopy`, zero raw inline C99 compiler
+harnesses, and typed `@loopty.foreign` FFI for external libraries.*
 
 ## Six-layer acyclic architecture
 
@@ -34,22 +35,31 @@ Layer 0  [0A] _runtime         [0B] version
 | `4` | {mod}`volumential.fmm`, {mod}`volumential.dmk` | `fmm`, `dmk` | Volume FMM wranglers (Sumpy, FMMLib, Flatiron), List 4 & PDE-conforming leaf engines; OpenCL DMK & Box-DMK solvers |
 | `5` | {mod}`volumential.source`, {mod}`volumential.extensions` | `source`, `extensions` | {class}`~volumential.source.VolumePotentialSource` / {mod}`pytential` integration; curved-domain density extension |
 
-Three CI invariants in `test/test_architecture_and_loopty.py` run without an
+Five CI invariants in `test/test_architecture_and_loopty.py` run without an
 OpenCL device on every pull request:
 
 1. **Strict acyclic layering** (`test_strict_acyclic_layering`): AST-parses
    every `.py` file under `volumential/` and rejects upward or cross-sibling
    imports.
-2. **Zero raw `loopy` outside dynamic Duffy compilation**
+2. **Zero raw `loopy` across `volumential/`**
    (`test_zero_raw_loopy_across_volumential`): forbids `import loopy` and
-   `.make_kernel` everywhere in `volumential/` except the single symbolic
-   Duffy quadrature AST compiler in {mod}`volumential.tables.table`.
-3. **Complete Loopty obligation discharge**
+   `.make_kernel` everywhere in `volumential/` (including Duffy quadrature
+   kernels, which run as checked Loopty `@kernel` definitions).
+3. **Zero raw inline C99 or ad-hoc `ctypes.CDLL` harnesses**
+   (`test_legacy_native_c_allowlist_ratchet`): forbids ad-hoc C99 compiler
+   subprocesses and raw `ctypes.CDLL` glue across `volumential/`; Native-C
+   solver families compile via single-`cc` Loopty `StageBundle` libraries and
+   external shared libraries such as Flatiron `BoxDMK` bind through typed
+   `@loopty.foreign` FFI.
+4. **Permanent `<1,500`-LOC module ceiling**
+   (`test_no_monolith_modules_across_volumential`): keeps every Python module
+   under `volumential/` strictly below 1,500 lines.
+5. **Complete Loopty obligation discharge**
    (`test_all_volumential_loopty_kernels_discharged`): verifies with
    `IslOracle` that every top-level `@kernel` and every CPU/GPU `Schedule`
-   across all seven kernel modules has **zero `REFUTED` facts** and every
-   obligation is `DECIDED`, plus an exhaustiveness check so newly added
-   `@kernel` definitions cannot bypass the gate.
+   has **zero `REFUTED` facts** and every obligation is `DECIDED`, plus an
+   exhaustiveness check so newly added `@kernel` definitions cannot bypass the
+   gate.
 
 ## How to read a Volumential `@kernel`
 
@@ -58,7 +68,7 @@ mathematical `@kernel`** describing *what* is computed over typed index
 domains, and a **target `Schedule`** describing *how* loops map to OpenCL
 workgroups, work-items, and private memory on CPUs and GPUs.
 
-The `loopty 0.8` type and schedule vocabulary used across Volumential is small
+The `loopty` type and schedule vocabulary used across Volumential is small
 and consistent:
 
 - `Fin[N]` — statically bounded integer index in $\{0, \dots, N-1\}$. Using
@@ -152,18 +162,20 @@ The inverse scatter (`scatter_add_leaf_particles_kernel`) declares
 proves that parallel scatter across leaves and quadrature modes is race-free
 without atomics.
 
-## Complete 51-kernel catalog
+## Core OpenCL / CPU kernel catalog
 
-Every `@kernel` in `volumential/` belongs to one of seven modules and is
-explained alongside its mathematics in the linked page:
+The table below maps Volumential's foundational kernel modules (all
+discharged under `test/test_architecture_and_loopty.py` alongside the
+higher-level `StageBundle` solver families in `taylor_m2l`, `exp_m2l`,
+`fast_native_fmm`, `wideband_helmholtz_{2,3}d`, `octree_bie_multigrid`, and
+`cutcell_local_fit`) to the pages explaining their mathematics:
 
-| Module | Layer | Kernels | Key `loopty 0.8` patterns | Computation explained in |
-| --- | --- | ---: | --- | --- |
-| `volumential._runtime.tensor_ops` | `0` | 7 | `DType`, `Const[bool]`, `Distinct`, `reduce_sum`, CPU/GPU `Schedule` | This page (`contract_axis_kernel`, `gather_leaf_particles_weighted_kernel`, plus `pack_int_to_inexact_kernel`, `gather_boxes_kernel`, `scatter_boxes_kernel`, `gather_leaf_particles_kernel`, `scatter_add_leaf_particles_kernel`) |
-| {mod}`volumential.mesh.interpolation` | `2` | 6 | `Const[int]` (`dim`), `Ragged["near"]`/`Ragged["lsrc"]`, `scratch(...)`, `reduce_min`, `Distinct` | {doc}`../user-guide/pytential-interop` (`volume_interp_pair`, `volume_interp_reduce`, `from_meshmode_resampling`, `from_meshmode_map`, `from_meshmode_basis`, `simplex_lookup`) |
-| {mod}`volumential.tables.list1` | `3` | 6 | `scratch(...)` contracted to `private`/`local` memory, count-free `Ragged["pairs"]` CSR (GPU), `Distinct` | {doc}`orbit-canonicalization` (`list1_canon_csr_cpu_staged`, `list1_canon_csr_gpu`, `list1_box_disp_mass`, `list1_add_disp`, `list1_add_ext`, `list1_zero_targets`) |
-| {mod}`volumential.tables.orbit_kernels` | `3` | 5 | `reduce_sum`/`reduce_min` over `Fin[n_dim]` and padded visiting lists, index arrays typed `Fin[n_cases]`/`Fin[n_g]`/`Fin[n_red]`, CPU/GPU `Schedule` | {doc}`orbit-canonicalization` (`orbit_axis_codes_kernel`, `orbit_fold_product_kernel`, `orbit_fold_coset_kernel`, `orbit_rank_to_position_kernel`, `orbit_unfold_kernel`) |
-| {mod}`volumential.fmm.list4` | `4A` | 1 | `Ragged["pairs"]` CSR, octant `perms`/`signs`, `Distinct` | {doc}`../user-guide/near-field-anatomy` (`list4_geometry_apply`) |
-| {mod}`volumential.fmm.pde_conforming.kernels` | `4A` | 10 | `Ragged["nnz"]` parity-blocked CSR, `Ragged["pairs"]` compressed List 1, octant butterfly scatter, zero-copy strided L2P | {doc}`pde-conforming-fmm` (`pde_parity_matvec*`, `pde_octant_butterfly_scatter`, `pde_compressed_list1_csr`, `pde_compressed_list1_add_disp`, `pde_direct_add_l2p`, `pde_extract_modes`, `pde_box_disp_mass`, `pde_gather_scale_slice`) |
-| {mod}`volumential.dmk.ops` | `4B` | 16 | `Ragged["pairs"]` scalar/dyadic PW translation, 3-point directional shifts, separable Box-DMK SOG sweeps, fused leaf Laplacian | {doc}`../user-guide/dmk-solver` (`pw_axis_shift*`, `pw_colleague_translate_{2,3}d_kernel`, `box_dmk_sog_*`, `box_dmk_csr_sog_*`, `box_dmk_laplacian_{2,3}d_*`, `box_dmk_scaled_add_kernel`, `split_optional_index_kernel`) |
-| **Total** | | **51** | **0 `REFUTED` obligations across all CPU & GPU schedules** | Verified by `test/test_architecture_and_loopty.py` |
+| Module | Layer | Key `loopty` patterns | Computation explained in |
+| --- | --- | --- | --- |
+| `volumential._runtime.tensor_ops` | `0` | `DType`, `Const[bool]`, `Distinct`, `reduce_sum`, CPU/GPU `Schedule` | This page (`contract_axis_kernel`, `gather_leaf_particles_weighted_kernel`, plus `pack_int_to_inexact_kernel`, `gather_boxes_kernel`, `scatter_boxes_kernel`, `gather_leaf_particles_kernel`, `scatter_add_leaf_particles_kernel`) |
+| {mod}`volumential.mesh.interpolation` | `2` | `Const[int]` (`dim`), `Ragged["near"]`/`Ragged["lsrc"]`, `scratch(...)`, `reduce_min`, `Distinct` | {doc}`../user-guide/pytential-interop` (`volume_interp_pair`, `volume_interp_reduce`, `from_meshmode_resampling`, `from_meshmode_map`, `from_meshmode_basis`, `simplex_lookup`) |
+| {mod}`volumential.tables.list1` | `3` | `scratch(...)` contracted to `private`/`local` memory, count-free `Ragged["pairs"]` CSR (GPU), `Distinct` | {doc}`orbit-canonicalization` (`list1_canon_csr_cpu_staged`, `list1_canon_csr_gpu`, `list1_box_disp_mass`, `list1_add_disp`, `list1_add_ext`, `list1_zero_targets`) |
+| {mod}`volumential.tables.orbit_kernels` | `3` | `reduce_sum`/`reduce_min` over `Fin[n_dim]` and padded visiting lists, index arrays typed `Fin[n_cases]`/`Fin[n_g]`/`Fin[n_red]`, CPU/GPU `Schedule` | {doc}`orbit-canonicalization` (`orbit_axis_codes_kernel`, `orbit_fold_product_kernel`, `orbit_fold_coset_kernel`, `orbit_rank_to_position_kernel`, `orbit_unfold_kernel`) |
+| {mod}`volumential.fmm.list4` | `4A` | `Ragged["pairs"]` CSR, octant `perms`/`signs`, `Distinct` | {doc}`../user-guide/near-field-anatomy` (`list4_geometry_apply`) |
+| {mod}`volumential.fmm.pde_conforming.kernels` | `4A` | `Ragged["nnz"]` parity-blocked CSR, `Ragged["pairs"]` compressed List 1, octant butterfly scatter, zero-copy strided L2P, single-`cc` `StageBundle` | {doc}`pde-conforming-fmm` (`pde_parity_matvec*`, `pde_octant_butterfly_scatter`, `pde_compressed_list1_csr`, `pde_compressed_list1_add_disp`, `pde_direct_add_l2p`, `pde_extract_modes`, `pde_box_disp_mass`, `pde_gather_scale_slice`) |
+| {mod}`volumential.dmk.ops` | `4B` | `Ragged["pairs"]` scalar/dyadic PW translation, 3-point directional shifts, separable Box-DMK SOG sweeps, fused leaf Laplacian | {doc}`../user-guide/dmk-solver` (`pw_axis_shift*`, `pw_colleague_translate_{2,3}d_kernel`, `box_dmk_sog_*`, `box_dmk_csr_sog_*`, `box_dmk_laplacian_{2,3}d_*`, `box_dmk_scaled_add_kernel`, `split_optional_index_kernel`) |

@@ -7,11 +7,11 @@ bandwidth by canonicalizing table entries under hyperoctahedral symmetry orbits
 ``(source_mode, target_mode, interaction_case)``.
 
 .. figure:: ../gallery/orbit-reduction.svg
-   :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty 0.8 canonical-orbit CSR runtime evaluation on CPU and GPU.
+   :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty canonical-orbit CSR runtime evaluation on CPU and GPU.
    :width: 100%
 
    Schematic, not computed output: hyperoctahedral orbit reduction from table
-   construction to portable Loopty 0.8 CPU and GPU runtime evaluation.
+   construction to portable Loopty CPU and GPU runtime evaluation.
 
 At a glance
 -----------
@@ -95,7 +95,7 @@ consume the same compact canonical tables via
 See :doc:`../design-notes/orbit-canonicalization` for walkthroughs of the live
 ``list1_canon_csr_cpu_staged``, ``list1_canon_csr_gpu``, ``list1_box_disp_mass``,
 and ``list1_add_disp`` kernels, and :doc:`../design-notes/loopty-kernels` for
-how Volumential's ``loopty 0.8`` annotations and CPU/GPU schedules work.
+how Volumential's ``loopty`` annotations and CPU/GPU schedules work.
 
 Derivative kernels
 ------------------

@@ -168,3 +168,36 @@ time of the point sums grows with the number of boxes that hold a density.
   interpolates those. Where the boundary cuts off only a tiny piece, noise in the
   source values can grow by much more than tenfold without a flag. This matters
   for noisy data and hardly for a source that is known to rounding.
+
+## Parametric cut-cell local fit, fast options, and adaptive octrees
+
+For full 3D Dirichlet BVPs on parametric surfaces (star-shaped or doubly
+periodic Fourier), curved-edge lenses, and 2:1-balanced adaptive octrees, see
+{mod}`volumential.fmm.cutcell_local_fit`
+({class}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension`,
+{class}`~volumential.fmm.cutcell_local_fit.AdaptiveCutCellExtension`,
+{func}`~volumential.fmm.cutcell_local_fit.solve_cutcell_laplace_bvp`, and
+{func}`~volumential.fmm.cutcell_local_fit.solve_adaptive_cutcell_laplace_bvp`):
+
+- **Fast hybrid normal-collar extension (`mode="normal_hybrid"`)**: constructs
+  a surface-conforming tangent–normal Chebyshev collar on smooth, well-resolved
+  cut cells (~85–95% of cut leaves) in $O(p_t^2 q_n)$ separable tensor
+  operations instead of $O(M \cdot 364^2)$ 3D QR, automatically falling back to
+  the full 3D oversampled local fit on tiny, thin-gap, or high-curvature cells.
+- **Order-adaptive `tol` and Fryklund–Greengard oversampling**: passing `tol=`
+  selects the minimum total polynomial degree and Roberts (2018) $R_3$ interior
+  cut-cell sample count via
+  {func}`~volumential.fmm.cutcell_local_fit.select_order_adaptive_params`
+  (following Fryklund & Greengard 2023, *SIAM Journal on Scientific Computing*
+  45(6):A3001–A3019): degree 7 / 450 samples for `tol >= 1e-6`, degree 9 / 800
+  samples for `1e-9 <= tol < 1e-6`, and degree 11 / 2048 samples for
+  `tol < 1e-9`.
+- **Pickle-free geometry disk cache**: reuse geometry-only precomputation across
+  runs and right-hand sides via
+  {meth}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension.save_geometry`
+  and
+  {meth}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension.load_geometry`
+  (`.npz` format guarded by a surface fingerprint, with zero `pickle`).
+
+For implicit smooth domains or Yukawa/Helmholtz interior cut-cell BVPs, see
+{mod}`volumential.fmm.cutcell_high_order_bvp` and {doc}`choosing-a-solver`.

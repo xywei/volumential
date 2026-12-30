@@ -26,7 +26,7 @@ the tables above, by this module when the request is one it builds:
 
 - an order up to
   {func}`~volumential.tables.identity.layout.max_identity_order`: the
-  configuration's `max_q_order` (16 by default), and 14 for the 3D
+  configuration's `max_q_order` (24 by default), and 14 for the 3D
   Laplace gradients;
 - a table dtype of `float64` or `complex128`, or of `float32` or
   `complex64`, whose tables are the double-precision ones rounded;
@@ -36,7 +36,7 @@ the tables above, by this module when the request is one it builds:
 - no table option on the manager besides `progress_bar`, `queue`, `cl_ctx`,
   `verbose` and `use_symmetry=True`.
 
-Any other request, an order-17 Laplace table for instance, is built by
+Any other request, an order-25 Laplace table for instance, is built by
 Duffy quadrature; {ref}`requests-auto-builds-by-identity` lists the cases.
 `builder="identity"` builds the table of the
 `kernel_type`'s own kernel, without kernel arguments: it refuses a
@@ -119,7 +119,7 @@ table_2d, _ = build_identity_table(2, "Biharmonic", 6, source_box_level=4)
 ```
 
 Their derivatives in the target's coordinates are `"Biharmonic-Dx"`,
-`"Biharmonic-Dy"` and, in 3D, `"Biharmonic-Dz"`, at orders 1 to 16:
+`"Biharmonic-Dy"` and, in 3D, `"Biharmonic-Dz"`, at orders 1 to 24:
 
 ```python
 dx_table, _ = build_identity_table(3, "Biharmonic-Dx", 6, source_box_level=4)
@@ -333,14 +333,14 @@ times.
   a face may use beyond the budget. It guards against a runaway count; no
   row of a supported table comes near it (the largest count measured is
   given in {doc}`../benchmarks/identity-attained-order`).
-- `max_q_order` (16): the highest order accepted, a positive integer. The
-  tests cover orders 1 to 16; a higher value is accepted at the caller's
-  discretion, and rows without an admissible route are still refused. Above
-  16 the hardest rows of the 3D Laplace and biharmonic tables were measured
-  within $10^{-12}$ of the table scale up to order 24, and those of the 2D
-  tables up to order 32; what limits those tables there is the memory and
-  time of a whole table ({doc}`../benchmarks/identity-attained-order`). The
-  3D Laplace gradient tables have their own limit, 14
+- `max_q_order` (24): the highest order accepted, a positive integer. The
+  default covers tested orders up to 24; a higher value is accepted at the
+  caller's discretion, and rows without an admissible route are still refused.
+  The hardest rows of the 3D Laplace and biharmonic tables were measured within
+  $10^{-12}$ of the table scale up to order 24, and those of the 2D tables up
+  to order 32; what limits those tables there is the memory and time of a whole
+  table ({doc}`../benchmarks/identity-attained-order`). The 3D Laplace gradient
+  tables have their own limit, 14
   ({data}`~volumential.tables.identity.layout.IDENTITY_ORDER_LIMITS`), which
   no setting raises: above it they are refused with `NotImplementedError`,
   which points to Duffy quadrature, whatever `max_q_order` is, and an order
@@ -366,8 +366,8 @@ order 20 have them too, and the 2D tables have none up to order 32
 
 ## Supported range
 
-This release builds, on uncut source boxes at orders 1 to 16 (1 to 14 for
-the 3D Laplace gradients):
+This release builds, on uncut source boxes at orders 1 to 24 by default
+(1 to 14 for the 3D Laplace gradients):
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|

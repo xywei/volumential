@@ -204,7 +204,7 @@ a box-node potential at arbitrary interior points, a cached `boxtree`
 one box, or multiple touching boxes when a target sits on a box face, edge, or
 corner).
 
-Execution then runs entirely on device via two checked `loopty 0.8` kernels in
+Execution then runs entirely on device via two checked `loopty` kernels in
 {mod}`volumential.mesh.interpolation` (see
 {doc}`../design-notes/loopty-kernels`):
 

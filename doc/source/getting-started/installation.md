@@ -1,10 +1,11 @@
 # Installation
 
-Core Volumential (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and the
-optional `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark` (`mpmath`) extras are
-100% PyPI-installable. The optional OpenCL/GPU and `inducer` BIE extras
-(`gpu`, `bie`, `inducer`) depend on upstream `inducer` packages whose tested
-commits are pinned in `[tool.uv.sources]` of `pyproject.toml`. For a full
+Core Volumential (`loopty>=0.21.0`, `lanky>=0.18.0`, `modepy>=2026.1`, `numpy`,
+`scipy`) and the optional `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark`
+(`mpmath`) extras are 100% PyPI-installable and run pure-CPU out of the box.
+The optional Inducer GPU/OpenCL and symbolic BIE extras (`gpu`, `bie`,
+`inducer`) depend on upstream `inducer` packages whose tested commits are
+pinned in `[tool.uv.sources]` of `pyproject.toml`. For a full
 development environment, `pyproject.toml` plus
 [uv](https://docs.astral.sh/uv/) are the source of truth for dependency
 resolution, and `uv.lock` records the exact resolution an environment was
@@ -15,8 +16,8 @@ version a new user needs.
 
 ## Install a release
 
-Install core Volumential (CPU/native FMM, OMG-BIE, DMK, and CLI) directly from
-PyPI:
+Install core Volumential (pure-CPU native FMM, `ExpM2L`, `TaylorM2L`, OMG,
+cut-cell BVP/local-fit, DMK/Box-DMK, and CLI) directly from PyPI:
 
 ```bash
 pip install volumential
@@ -30,29 +31,22 @@ pip install "volumential[fmmlib]"      # adds pyfmmlib>=2026.1
 pip install "volumential[benchmark]"   # adds mpmath
 ```
 
-You can also install directly from a Git release tag (`@v<version>`), `@main`,
-or `@<commit>`:
+Core dependencies (`loopty>=0.21.0`, `lanky>=0.18.0`, `modepy>=2026.1`,
+`numpy`, `scipy`) and the `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark`
+(`mpmath`) extras resolve directly from PyPI without requiring `git` or an
+OpenCL stack.
 
-```bash
-pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"
-uv pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"
-```
-
-Core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
-the `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark` (`mpmath`) extras resolve
-directly from PyPI without requiring `git` or an OpenCL stack.
-
-To enable the optional OpenCL/GPU and `inducer` BIE extras (`gpu`, `bie`,
-`inducer`, plus the full `test` and `doc` suites), clone the repository and
-install with `uv sync` (see [Install](#install) below). `[project.optional-dependencies]`
-uses plain PEP 508 package names (zero `git+` direct references) so
-distributions upload cleanly to PyPI, while `[tool.uv.sources]` and `uv.lock`
-pin the tested `inducer` Git commits (`arraycontext`, `boxtree`,
+To enable the optional Inducer GPU/OpenCL and symbolic BIE extras (`gpu`,
+`bie`, `inducer`, plus the full `test` and `doc` suites), clone the repository
+and install with `uv sync` (see [Install](#install) below).
+`[project.optional-dependencies]` uses plain PEP 508 package names (no direct
+VCS URLs) so distributions upload cleanly to PyPI, while `[tool.uv.sources]`
+and `uv.lock` pin the tested `inducer` Git commits (`arraycontext`, `boxtree`,
 `gmsh_interop`, `loopy`, `meshmode`, `pymbolic`, `pytential`, `pytools`,
 `sumpy`) because `pytential` has no installable PyPI release and `sumpy`,
 `boxtree`, `meshmode`, and `arraycontext` only have older releases on PyPI
 ([#211](https://github.com/xywei/volumential/issues/211)). Those optional
-`inducer` extras need:
+Inducer GPU/BIE extras need:
 
 - **`git`**, to clone each pinned dependency;
 - **a C compiler**, for the extension `pytential` builds;
@@ -79,7 +73,7 @@ is also the recipe for any environment that produces evidence.
 ## Prerequisites
 
 - Python **3.12** or **3.13** (`requires-python = ">=3.12,<3.14"`, matching
-  `loopty>=0.19.0`). Python 3.12 is the version CI tests.
+  `loopty>=0.21.0` and `lanky>=0.18.0`). Python 3.12 is the version CI tests.
 - For a pure-PyPI CPU install (`pip install volumential`), no OpenCL runtime
   or `git` checkout is required (a C compiler is used when JIT-compiling native
   Loopty C kernels).
@@ -175,17 +169,18 @@ the checkout and installs there, and every later `uv run` uses that same
 OpenCL runtime this recipe exists to supply. Export the variable once after
 activating and both `uv sync` and `uv run` do the right thing.
 
-## Why the dependencies come from Git
+## Why the optional Inducer extras pin Git commits
 
-`pyproject.toml` keeps both core dependencies (`loopty>=0.19.0`,
-`modepy>=2026.1`, `numpy`, `scipy`) and `[project.optional-dependencies]` free
-of `git+` direct references so built wheels and sdists upload cleanly to PyPI.
-The tested commits for the optional `inducer` extras (`gpu`, `bie`, `inducer`)
-are pinned in `[tool.uv.sources]` and locked in `uv.lock`: `arraycontext`,
-`boxtree`, `gmsh_interop`, `loopy`, `meshmode`, `pymbolic`, `pytential`,
-`pytools`, and `sumpy`. **`modepy`, `pyopencl`, and `pyfmmlib` are not
-Git-pinned** — they resolve from PyPI (`modepy>=2026.1`, `pyopencl>=2026.1.4`,
-and `pyfmmlib>=2026.1`), and `uv.lock` pins exact releases rather than commits,
+`pyproject.toml` keeps both core dependencies (`loopty>=0.21.0`,
+`lanky>=0.18.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
+`[project.optional-dependencies]` free of direct VCS URL references so built
+wheels and sdists upload cleanly to PyPI. The tested commits for the optional
+Inducer GPU/BIE extras (`gpu`, `bie`, `inducer`) are pinned in
+`[tool.uv.sources]` and locked in `uv.lock`: `arraycontext`, `boxtree`,
+`gmsh_interop`, `loopy`, `meshmode`, `pymbolic`, `pytential`, `pytools`, and
+`sumpy`. **`modepy`, `pyopencl`, and `pyfmmlib` are not Git-pinned** — they
+resolve from PyPI (`modepy>=2026.1`, `pyopencl>=2026.1.4`, and
+`pyfmmlib>=2026.1`), and `uv.lock` pins exact releases rather than commits,
 so those are the versions an audit of an evidence environment should expect to
 find; so do `cgen`, `genpy` and `islpy`, which Volumential only needs through
 the packages above. These upstream `inducer` projects release rarely, and older

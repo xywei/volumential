@@ -38,34 +38,32 @@ at the GitHub Pages site, <https://xywei.github.io/volumential/>, which
 site is built per release yet, so the switcher still lists that one entry and
 nothing else.
 
-## Releases are Git tags
+## PyPI and GitHub Releases
 
-A release is a tag `v<version>`, and it is installed from GitHub:
+Each release tag `v<version>` publishes pure-Python distributions directly to
+PyPI and creates a matching GitHub Release:
 
 ```bash
-pip install "volumential @ git+https://github.com/xywei/volumential@v2026.1"
+pip install volumential
 ```
 
-It is not on PyPI. PyPI rejects any distribution whose metadata has a direct
-reference (`name @ git+https://...`), pinned or not, in an extra or not, and
-Volumential's dependencies on the `inducer` stack have to be such references:
-`pytential` has no installable release on PyPI, and `sumpy`, `boxtree`,
-`meshmode` and `arraycontext` only years-old ones
-([#211](https://github.com/xywei/volumential/issues/211)). `pyproject.toml`
-pins each of them to a commit, and `pyfmmlib` in the `fmmlib` extra too, so
-a tag fixes the whole dependency set that matters, and an install of the tag
-gets the commits CI tested at that tag
-({doc}`../getting-started/installation`). `pyopencl`, the one `inducer`
-package Volumential names that comes from PyPI, has a floor, `2026.1.4`.
+Core Volumential (`loopty>=0.21.0`, `lanky>=0.18.0`, `modepy>=2026.1`, `numpy`,
+`scipy`) and the optional `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark`
+(`mpmath`) extras install directly from PyPI. `[project.optional-dependencies]`
+uses plain PEP 508 package names (no direct VCS URL references) so built wheels
+and sdists upload cleanly to PyPI, while `[tool.uv.sources]` and `uv.lock` pin
+the tested commits of the optional Inducer GPU/BIE extras (`gpu`, `bie`,
+`inducer`) for clone-based `uv sync` environments
+({doc}`../getting-started/installation`,
+[#211](https://github.com/xywei/volumential/issues/211)).
 
-Pushing the tag runs `.github/workflows/publish.yml`. Its build job checks that
-the tag, `pyproject.toml` and `volumential.version` agree, builds the sdist
-and the wheel, and checks them with `twine check --strict`; its release job,
-the only one with write access to the repository, creates the GitHub Release
-of the tag with both files attached. The PyPI project keeps a Trusted
-Publisher for that workflow, unused until the `inducer` packages are released
-on PyPI and the dependencies can be plain names again. `DEVELOPMENT.md` has
-the steps.
+Pushing the tag runs `.github/workflows/publish.yml`. Its `build` job checks
+that the tag, `pyproject.toml`, and `volumential.version` agree, builds the
+sdist and the wheel, checks them with `twine check --strict`, and verifies that
+no `Requires-Dist` entry carries a direct VCS URL; its `publish` job uploads
+the verified distributions to PyPI via Trusted Publishing (OIDC); and its
+`release` job, the only one with `contents: write`, creates the GitHub Release
+for the tag with both files attached. `DEVELOPMENT.md` has the release steps.
 
 ## Making a release
 
