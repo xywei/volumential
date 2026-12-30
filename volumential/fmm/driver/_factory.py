@@ -43,7 +43,12 @@ def _resolve_wrangler_near_field(
     """
     from dataclasses import replace
 
-    from volumential._runtime.precision import resolve_precision
+    from volumential._runtime.precision import (
+        auto_precision_tol_for_quad_order,
+        device_has_native_fp16,
+        device_supports_fp16,
+        resolve_precision,
+    )
     from volumential.fmm.near_field_selection import (
         refuse_near_field_method,
         select_near_field_method,
@@ -89,12 +94,34 @@ def _resolve_wrangler_near_field(
             precision_tol = config.precision_tol
         if precision_policy is None:
             precision_policy = config.precision_policy
+    eff_nf_prec = "fp64" if precision is None else precision
+    eff_nf_eps = (
+        (1e-5 if quad_order <= 4 else 1e-9)
+        if precision_tol is None
+        else float(precision_tol)
+    )
+    if eff_nf_prec == "auto" and config is not None:
+        pol_nf = precision_policy
+        eff_nf_eps = auto_precision_tol_for_quad_order(
+            eff_nf_eps,
+            quad_order=quad_order,
+            dim=int(kernel.dim),
+            pde_conforming=True,
+            fp64_max_tol=pol_nf.fp64_max_tol if pol_nf is not None else 1e-6,
+            fp32_max_tol=pol_nf.fp32_max_tol if pol_nf is not None else 1e-3,
+        )
+    cl_dev_nf = getattr(queue, "device", None)
+    nf_backend = "loopty-c" if use_c else "opencl"
+    nf_has_fp16 = (
+        device_has_native_fp16(cl_dev_nf, backend=nf_backend)
+        if eff_nf_prec == "auto"
+        else device_supports_fp16(cl_dev_nf)
+    )
     is_fp16 = (
         resolve_precision(
-            "fp64" if precision is None else precision,
-            eps=(1e-5 if quad_order <= 4 else 1e-9)
-            if precision_tol is None
-            else float(precision_tol),
+            eff_nf_prec,
+            eps=eff_nf_eps,
+            has_fp16=nf_has_fp16,
             policy=precision_policy,
         ).resolved
         == "fp16"
@@ -319,7 +346,12 @@ def make_volume_fmm_wrangler(
             "(or volumential[gpu,bie])."
         ) from exc
 
+    from dataclasses import replace as _prec_replace
+
     from volumential._runtime.precision import (
+        DEFAULT_PRECISION_POLICY,
+        auto_precision_tol_for_quad_order,
+        device_has_native_fp16,
         device_supports_fp16,
         resolve_precision,
     )
@@ -401,6 +433,16 @@ def make_volume_fmm_wrangler(
         queue=queue,
     )
 
+    cl_dev = getattr(queue, "device", None)
+    from volumential.fmm.pde_conforming.config import (
+        normalize_pde_conforming_config,
+    )
+
+    norm_pde_cfg = normalize_pde_conforming_config(pde_conforming)
+    eff_pde_backend = (
+        norm_pde_cfg.effective_backend if norm_pde_cfg is not None else "opencl"
+    )
+
     # Merge explicit precision / precision_tol / precision_policy arguments into
     # pde_conforming configuration when enabled.
     if (
@@ -413,7 +455,11 @@ def make_volume_fmm_wrangler(
         resolve_precision(
             eff_req_prec,
             eps=float(precision_tol) if precision_tol is not None else None,
-            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+            has_fp16=(
+                device_has_native_fp16(cl_dev, backend=eff_pde_backend)
+                if eff_req_prec == "auto"
+                else device_supports_fp16(cl_dev)
+            ),
             policy=precision_policy,
         )
         if pde_conforming is True or pde_conforming == "auto":
@@ -486,26 +532,60 @@ def make_volume_fmm_wrangler(
     active_tol = eff_pde_tol if eff_pde_tol is not None else precision_tol
     active_pol = eff_pde_pol if eff_pde_pol is not None else precision_policy
 
-    wrangler_prec_report = None
-    if active_prec is not None:
-        eff_eps = (
-            float(active_tol)
-            if active_tol is not None
-            else (1e-5 if int(quad_order) <= 4 else 1e-9)
-        )
-        wrangler_prec_report = resolve_precision(
-            active_prec,
-            eps=eff_eps,
-            has_fp16=device_supports_fp16(getattr(queue, "device", None)),
-            is_complex=is_complex_knl,
-            policy=active_pol,
-        )
-
     # Resolve far-field expansion order (explicit, callable, or adaptive).
     tree_ref = getattr(traversal, "tree", None)
     dim_ref = int(
         getattr(fmm_kernel, "dim", getattr(tree_ref, "dimensions", 3))
     )
+
+    wrangler_prec_report = None
+    if active_prec is not None:
+        req_eps = (
+            float(active_tol)
+            if active_tol is not None
+            else (1e-5 if int(quad_order) <= 4 else 1e-9)
+        )
+        eff_pol = (
+            DEFAULT_PRECISION_POLICY if active_pol is None else active_pol
+        )
+        uses_pde_near = pde_conforming is not False
+        eff_eps = (
+            auto_precision_tol_for_quad_order(
+                req_eps,
+                quad_order=int(quad_order),
+                dim=dim_ref,
+                pde_conforming=uses_pde_near,
+                fp64_max_tol=eff_pol.fp64_max_tol,
+                fp32_max_tol=eff_pol.fp32_max_tol,
+            )
+            if active_prec == "auto"
+            else req_eps
+        )
+        has_fp16_w = (
+            device_has_native_fp16(cl_dev, backend=eff_pde_backend)
+            if active_prec == "auto"
+            else device_supports_fp16(cl_dev)
+        )
+        wrangler_prec_report = resolve_precision(
+            active_prec,
+            eps=eff_eps,
+            has_fp16=has_fp16_w,
+            is_complex=is_complex_knl,
+            policy=active_pol,
+        )
+        if eff_eps < req_eps:
+            if wrangler_prec_report.resolved == "fp64":
+                wrangler_prec_report = _prec_replace(
+                    wrangler_prec_report,
+                    eps=req_eps,
+                    fallback_reason="high_order_fp32_conditioning",
+                )
+            elif wrangler_prec_report.resolved == "fp32":
+                wrangler_prec_report = _prec_replace(
+                    wrangler_prec_report,
+                    eps=req_eps,
+                    fallback_reason="high_order_fp16_conditioning",
+                )
     root_ext_ref = getattr(tree_ref, "root_extent", None)
     req_fmm_order = fmm_order if fmm_order is not None else eff_pde_fmm_order
     auto_fmm_order_active = False

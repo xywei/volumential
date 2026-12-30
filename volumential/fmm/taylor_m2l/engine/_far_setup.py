@@ -384,7 +384,21 @@ def _init_far_field_engine_impl(
                 fallback_reason="high_order_fp16_conditioning",
             )
     if prec_report.resolved in ("fp32", "fp16", "mixed"):
-        min_ll, max_ll = self.geometry._leaf_level_bounds
+        leaf_bounds = getattr(self.geometry, "_leaf_level_bounds", None)
+        if leaf_bounds is not None:
+            min_ll, max_ll = leaf_bounds
+        else:
+            leaf_ids = getattr(self.geometry, "leaf_box_ids", None)
+            box_levs = getattr(self.geometry, "box_levels", None)
+            if (
+                leaf_ids is not None
+                and box_levs is not None
+                and len(leaf_ids) > 0
+            ):
+                ll_arr = np.asarray(box_levs)[np.asarray(leaf_ids)]
+                min_ll, max_ll = int(ll_arr.min()), int(ll_arr.max())
+            else:
+                min_ll, max_ll = 0, 0
         geom_check = check_geometry_fp32_safe(
             self._root_extent,
             dim=self.dim,

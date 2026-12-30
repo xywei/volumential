@@ -48,6 +48,14 @@ class DyadicTreeGeometry1D:
         """Number of leaf boxes in the 1D dyadic tree."""
         return int(self.leaf_box_ids.size)
 
+    @property
+    def _leaf_level_bounds(self) -> tuple[int, int]:
+        """Minimum and maximum tree levels across leaf boxes."""
+        if self.leaf_box_ids.size == 0:
+            return (0, 0)
+        ll = self.box_levels[self.leaf_box_ids]
+        return (int(ll.min()), int(ll.max()))
+
     def ensure_hierarchy(self) -> None:
         """No-op hook matching ``NativeTreeGeometry``."""
 

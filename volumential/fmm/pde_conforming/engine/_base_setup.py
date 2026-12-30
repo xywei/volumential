@@ -1394,6 +1394,53 @@ def _setup_common_impl(
                 for d_a, pair in _make_sup_map((b_l * b_l) * sigma, q_orth_lv, p_orth_lv).items():
                     S_up_lev_by_alpha[(lv, d_a)] = pair
 
+    v_mats_vh = (
+        (V_H_base_unit,)
+        if (is_homogeneous and V_H_base_unit is not None)
+        else tuple(V_H_base_by_lev.values())
+    )
+    vh_2_to_inf = max(
+        (
+            float(np.max(np.linalg.norm(vm, axis=1)))
+            for vm in v_mats_vh
+            if vm.size
+        ),
+        default=1.0,
+    )
+    if self._use_fp16_table_storage:
+        req_tol_vh = (
+            float(cfg.precision_tol)
+            if cfg.precision_tol is not None
+            else (1e-5 if q <= 4 else 1e-9)
+        )
+        if not fp16_compressed_table_safe(
+            req_tol_vh,
+            quad_order=q,
+            dim=dim,
+            pde_conforming=True,
+            vh_2_to_inf=vh_2_to_inf,
+        ):
+            self._use_fp16_table_storage = False
+            rep_cur = self.precision_report
+            new_stages = dict(rep_cur.stage_dtypes)
+            new_stages["storage"] = self.dtype.name
+            self.precision_report = PrecisionReport(
+                requested=rep_cur.requested,
+                resolved=rep_cur.resolved,
+                work_real_dtype=rep_cur.work_real_dtype,
+                work_complex_dtype=rep_cur.work_complex_dtype,
+                storage_dtype=self.dtype,
+                vram_ratio_vs_fp64=rep_cur.vram_ratio_vs_fp64,
+                stage_dtypes=new_stages,
+                eps=rep_cur.eps,
+                source=rep_cur.source,
+                dynamic_range_safety_margin=rep_cur.dynamic_range_safety_margin,
+                fallback_reason=(
+                    rep_cur.fallback_reason
+                    or "high_order_fp16_table_promoted_fp32"
+                ),
+            )
+
     sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
     tf_kind_svd = resolve_transform_kind(queue, cfg.transform)[0]
     eff_svd_tol = resolve_orbit_svd_tol(
@@ -1410,6 +1457,7 @@ def _setup_common_impl(
         eff_svd_tol is not None
         and cfg.orbit_svd_tol == "auto"
         and use_orbit_resident
+        and vh_2_to_inf > 1.0
     ):
         # Orbit-resident SVD compresses the modal matrix T_orb directly
         # (unlike the expanded-case path, which already weights by the
@@ -1418,21 +1466,7 @@ def _setup_common_impl(
         # nodal amplification norm ||V_H||_{2->inf} of the target basis (which
         # grows as ~0.15*q^3 in 3D, e.g. ~164 at q=10) so pointwise L^inf
         # error stays within the requested tolerance on multi-scale sources.
-        v_mats = (
-            (V_H_base_unit,)
-            if (is_homogeneous and V_H_base_unit is not None)
-            else tuple(V_H_base_by_lev.values())
-        )
-        vh_2_to_inf = max(
-            (
-                float(np.max(np.linalg.norm(vm, axis=1)))
-                for vm in v_mats
-                if vm.size
-            ),
-            default=1.0,
-        )
-        if vh_2_to_inf > 1.0:
-            eff_svd_tol = max(eff_svd_tol / vh_2_to_inf, 1e-15)
+        eff_svd_tol = max(eff_svd_tol / vh_2_to_inf, 1e-15)
     self.resolved_orbit_svd_tol: float | None = eff_svd_tol
     use_svd_attempt = eff_svd_tol is not None
     R_H_base_unit = (

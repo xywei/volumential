@@ -302,7 +302,11 @@ def test_vol_box_dmk_uniform_three_tiers_accuracy_and_vram(
     assert tr32.tier == "fp32"
     assert 0.45 <= tr32.vram_savings_vs_fp64 <= 0.55
 
-    # FP16-mixed via explicit "fp16_mixed" AND auto(eps=1e-2)
+    # FP16-mixed via explicit "fp16_mixed", and auto(eps=1e-2)
+    # (fp32 on CPU, fp16_mixed on GPU)
+    from volumential._runtime.precision import device_has_native_fp16
+
+    has_native_fp16 = device_has_native_fp16(queue.device, backend="opencl")
     for req_mode in ("fp16_mixed", "auto"):
         s16 = make_box_dmk_solver(
             queue,
@@ -313,17 +317,22 @@ def test_vol_box_dmk_uniform_three_tiers_accuracy_and_vram(
             q_order=q_order,
             precision=req_mode,
         )
-        assert s16.precision_report.tier == "fp16_mixed"
+        expect_fp16 = req_mode == "fp16_mixed" or has_native_fp16
+        expected_tier = "fp16_mixed" if expect_fp16 else "fp32"
+        assert s16.precision_report.tier == expected_tier
         u16 = s16.evaluate(f_src)
         assert np.all(np.isfinite(u16))
         rel16 = float(np.linalg.norm(u16 - u64_hi) / np.linalg.norm(u64_hi))
         assert rel16 <= 1e-2, f"{dim}D {req_mode} rel_l2={rel16:.3e}"
         tr16 = s16.precision_trace
-        assert tr16.tier == "fp16_mixed"
-        assert tr16.table_dtype == "float16"
-        assert tr16.near_field_dtype == "float32"
-        assert tr16.vram_savings_vs_fp64 >= 0.70
-        assert tr16.effective_fallback_reason is None
+        assert tr16.tier == expected_tier
+        if expect_fp16:
+            assert tr16.table_dtype == "float16"
+            assert tr16.near_field_dtype == "float32"
+            assert tr16.vram_savings_vs_fp64 >= 0.70
+            assert tr16.effective_fallback_reason is None
+        else:
+            assert tr16.effective_fallback_reason == "device_no_fp16"
 
 
 @pytest.mark.parametrize("dim", [2, 3])
@@ -355,11 +364,18 @@ def test_vol_box_dmk_adaptive_graded_precision_modes(_wave9e_cl, dim: int) -> No
     u64 = s64.evaluate(f_src, q_weights=w_np)
     assert np.all(np.isfinite(u64))
 
+    from volumential._runtime.precision import device_has_native_fp16
+
+    auto_coarse = (
+        "fp16_mixed"
+        if device_has_native_fp16(queue.device, backend="opencl")
+        else "fp32"
+    )
     for req_mode, eps_val, expected_tier, err_bound in (
         ("fp32", 1e-5, "fp32", 1e-5),
         ("fp16_mixed", 1e-2, "fp16_mixed", 1e-2),
         ("auto", 1e-5, "fp32", 1e-5),
-        ("auto", 1e-2, "fp16_mixed", 1e-2),
+        ("auto", 1e-2, auto_coarse, 1e-2),
     ):
         sol = make_box_dmk_solver(
             queue,

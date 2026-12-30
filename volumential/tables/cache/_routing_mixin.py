@@ -771,8 +771,56 @@ class _TableCacheRoutingMixin:
         )
         return slot, dict(windowed.options), superseded
 
+    def _identity_order_limit_fallback_reason(self, req, builder, kwargs):
+        """Return a reason when an identity-eligible table exceeds its order cap."""
+        if _validate_builder(builder) != "auto":
+            return None
+        from volumential.tables.identity import (
+            AUTOMATIC_IDENTITY_KERNELS,
+            INTERNAL_IDENTITY_KERNELS,
+            max_identity_order,
+        )
+
+        if (
+            req.dim,
+            req.kernel_type,
+        ) not in AUTOMATIC_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS:
+            return None
+        id_cfg = kwargs.get("identity_config")
+        max_ord = max_identity_order(req.dim, req.kernel_type, id_cfg)
+        if req.q_order <= max_ord:
+            return None
+        table_dtype = self._resolve_table_dtype(kwargs)
+        given = {k for k, v in kwargs.items() if v is not None}
+        if (
+            not self._builds_in_float64_for(table_dtype)
+            or bool(given - _IDENTITY_AUTO_REQUEST_KWARGS)
+            or not self._requests_own_kernel(req, kwargs)
+            or not self._has_only_benign_table_options()
+        ):
+            return None
+        return (
+            f"q_order={req.q_order} exceeds the identity builder limit "
+            f"max_q_order={max_ord} for {req.dim}D {req.kernel_type!r}"
+        )
+
     def _warn_of_duffy_fallback(self, req, builder, kwargs):
-        """Warn when a Helmholtz or Yukawa table falls back to Duffy quadrature."""
+        """Warn when an automatic table request falls back to Duffy quadrature."""
+        id_reason = self._identity_order_limit_fallback_reason(
+            req, builder, kwargs
+        )
+        if id_reason is not None:
+            warnings.warn(
+                f"Building the table {_describe_slot(req)} by Duffy quadrature "
+                f"instead of the identity builder: {id_reason}. Default Duffy "
+                "quadrature may achieve lower accuracy at high orders; pass "
+                "builder='duffy' to silence this warning or "
+                "identity_config=IdentityBuildConfig(max_q_order=...) to raise "
+                "the limit where supported.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return
         _, reason = self._windowed_request(req, builder, kwargs)
         if reason is not None:
             warnings.warn(

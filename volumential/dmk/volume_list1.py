@@ -17,6 +17,7 @@ import numpy as np
 
 from volumential._runtime.precision import (
     PrecisionPolicy,
+    device_has_native_fp16,
     device_supports_fp16,
     resolve_precision,
 )
@@ -367,10 +368,16 @@ def make_volume_dmk_solver(
     if plan is None:
         max_lev = int(np.max(tree.box_levels.get(queue)))
         plan = select_dmk_parameters(dmk_kernel.dim, dmk_kernel, float(tree.root_extent), max_lev, eps=eps)
+    cl_dev = getattr(queue, "device", None)
+    has_fp16 = (
+        device_has_native_fp16(cl_dev, backend="opencl")
+        if precision == "auto"
+        else device_supports_fp16(cl_dev)
+    )
     prec_report = resolve_precision(
         precision,
         eps=float(getattr(plan, "eps", eps)),
-        has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+        has_fp16=has_fp16,
         dtype=dtype if precision is None else None,
         is_complex=bool(dmk_kernel.is_complex),
         policy=precision_policy,

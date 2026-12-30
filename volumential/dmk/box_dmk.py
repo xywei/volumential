@@ -21,8 +21,10 @@ from numpy.polynomial.legendre import leggauss
 from scipy.special import gammainc
 
 from volumential._runtime.device import attach_event, to_host
+from volumential._runtime.native_c_backend import normalize_cpu_backend
 from volumential._runtime.precision import (
     PrecisionPolicy,
+    device_has_native_fp16,
     device_supports_fp16,
     per_box_unscale_device,
     resolve_precision,
@@ -966,10 +968,17 @@ def make_box_dmk_solver(
             dmk_kernel.dim, dmk_kernel, eps=eps, root_extent=float(tree.root_extent), nlevels=n_levels
         )
 
+    eff_backend = normalize_cpu_backend(backend, use_native_c=use_native_c)
+    cl_dev = getattr(queue, "device", None)
+    has_fp16 = (
+        device_has_native_fp16(cl_dev, backend=eff_backend)
+        if precision == "auto"
+        else device_supports_fp16(cl_dev)
+    )
     prec_report = resolve_precision(
         precision,
         eps=float(getattr(plan, "eps", eps)),
-        has_fp16=device_supports_fp16(getattr(queue, "device", None)),
+        has_fp16=has_fp16,
         dtype=dtype if precision is None else None,
         is_complex=bool(dmk_kernel.is_complex),
         policy=precision_policy,

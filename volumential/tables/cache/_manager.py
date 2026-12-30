@@ -1103,6 +1103,7 @@ class NearFieldInteractionTableManager(
         init_kw = dict(self.table_extra_kwargs)
         build_kw = dict(kwargs)
         build_kw.pop("dtype", None)
+        build_kw.pop("identity_config", None)
         sym_dir = build_kw.pop("symmetry_source_direction", None)
         if sym_dir is not None:
             init_kw["symmetry_source_direction"] = sym_dir

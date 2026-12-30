@@ -433,10 +433,15 @@ def test_vol_box_dmk_mixed_auto_and_trace_precision() -> None:
     )
 
     # Auto mode dispatches across eps in {1e-9, 1e-5, 1e-2}
+    from volumential._runtime.precision import device_has_native_fp16
+
+    auto_coarse = (
+        "fp16" if device_has_native_fp16(queue.device, backend="opencl") else "fp32"
+    )
     for eps_val, expected_mode, tol in (
         (1e-9, "fp64", 1e-12),
         (1e-5, "fp32", 1e-5),
-        (1e-2, "fp16", 5e-3),
+        (1e-2, auto_coarse, 5e-3),
     ):
         s_auto = make_box_dmk_solver(
             queue, tree, knl, trav=trav, eps=eps_val, q_order=6, precision="auto"

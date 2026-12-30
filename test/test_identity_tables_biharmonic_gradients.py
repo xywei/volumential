@@ -557,16 +557,16 @@ def test_the_planner_counts_the_extra_degree_of_the_slab_slices():
 # {{{ the table manager
 
 
-def test_the_automatic_builder_takes_every_order_up_to_16(tmp_path):
+def test_the_automatic_builder_takes_every_order_up_to_24(tmp_path):
     with _manager(tmp_path / "nft.sqlite") as mgr:
         for dim, name in PAIRS:
             assert (dim, name) in AUTOMATIC_IDENTITY_KERNELS
-            assert max_identity_order(dim, name) == 16
-            for q in (1, 14, 16, 17):
+            assert max_identity_order(dim, name) == 24
+            for q in (1, 14, 16, 24, 25):
                 req = TableRequest.from_args(dim, name, q)
-                assert mgr._should_use_identity_builder(req, "auto", {}) == (q <= 16)
+                assert mgr._should_use_identity_builder(req, "auto", {}) == (q <= 24)
             with pytest.raises(ValueError, match="max_q_order"):
-                build_identity_table(dim, name, 17)
+                build_identity_table(dim, name, 25)
         for name in ("Biharmonic-Dz", "Biharmonic-SrcDx"):
             with pytest.raises(NotImplementedError, match="supported"):
                 build_identity_table(2, name, 3)

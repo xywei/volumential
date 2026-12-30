@@ -14,6 +14,8 @@ from volumential._runtime.native_c_backend import SolverCalls
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     PrecisionPolicy,
+    device_has_native_fp16,
+    device_supports_fp16,
     resolve_precision,
 )
 from volumential.fmm._exp_m2l_native_c import (
@@ -890,10 +892,15 @@ class _PureHostExpM2LHierarchy:
             if precision_policy is None
             else precision_policy
         )
+        has_fp16 = (
+            device_has_native_fp16(None, backend="loopty-c")
+            if precision == "auto"
+            else device_supports_fp16(None)
+        )
         self.precision_report = resolve_precision(
             precision,
             eps=float(tol),
-            has_fp16=True,
+            has_fp16=has_fp16,
             dtype=np.dtype(np.float64),
             is_complex=False,
             policy=policy,

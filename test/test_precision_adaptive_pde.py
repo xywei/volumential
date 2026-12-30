@@ -781,11 +781,16 @@ def test_precision_auto_dispatch_and_report_telemetry(
     _pde_prec_cl_queue, _pde_prec_geom, _pde_prec_tables
 ) -> None:
     """Verify ``precision='auto'`` resolves from ``precision_tol`` or ``q_order``."""
+    from volumential._runtime.precision import device_has_native_fp16
+
     ctx, queue = _pde_prec_cl_queue
+    auto_coarse = (
+        "fp16" if device_has_native_fp16(queue.device, backend="opencl") else "fp32"
+    )
     for q, tol, expected in (
         (6, 1e-9, "fp64"),
         (6, 1e-5, "fp32"),
-        (6, 1e-2, "fp16"),
+        (6, 1e-2, auto_coarse),
         (4, None, "fp32"),
         (6, None, "fp64"),
     ):
