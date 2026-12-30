@@ -81,10 +81,19 @@ The certificate has the peaks (`per_channel_peak`, `remainder_peak`), the
 `cancellation_factor` of the terms, and the `quadrature_estimate` and
 `rounding_estimate` whose sum is `error_estimate`. The Gauss order is chosen by
 raising it until the entries of the targets in and next to the source box settle.
-The estimate is not a bound: measured errors were at most 1.9 times larger, and none
-was above the tolerance.
 
-The assembly raises instead of returning a table that misses the tolerance:
+The estimates were set for the automatic choices. With a `p_star` other than the
+automatic one both are doubled and the entries must settle twice in a row; with a
+given `smooth_quad_order` the `quadrature_estimate` is twice the largest change of an
+entry at a higher order, whose cost adds to that of the assembly. A choice of your own
+can therefore be refused at a tolerance that the automatic one reaches.
+
+The assembly returns a table only if `error_estimate` is at most `tolerance`. This is
+an estimate, not a bound. In 936 tables compared with references, in 2D at orders 1 to
+12 and in 3D at orders 1 to 5 and about a third of them with a given `p_star` or order,
+the errors were up to 1.8 times the estimate and at most 0.6 times the tolerance.
+
+It raises otherwise:
 
 - {class}`~volumential.tables.windowed_rke.RKEParameterRangeError` where $\theta$ is
   above the limit for the tolerance
@@ -97,9 +106,10 @@ The assembly raises instead of returning a table that misses the tolerance:
   | `1e-8` | 16 |
 
 - {class}`~volumential.tables.windowed_rke.RKEWindowConditioningError` where the
-  requested `p_star` cancels too much;
+  terms cancel too much, most often with a large `p_star`;
 - {class}`~volumential.tables.windowed_rke.RKEQuadratureError` where the remainder
-  does not settle, or not at the requested `smooth_quad_order`.
+  does not settle, or an error above the tolerance is expected at the requested
+  `smooth_quad_order`.
 
 The limits were measured at orders 3 and 4, in 2D also 8, and checked at some others. In
 2D the Yukawa table of order 2 is refused at $\theta = 8$ and `1e-10`, because its

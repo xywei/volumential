@@ -101,6 +101,12 @@ _AUTOMATIC_TERMS = ((2.0, 5), (4.0, 4), (math.inf, 3))
 _ROUNDING_FLOOR = 2.0e-13
 _ROUNDING_PER_CONDITION = 1.5e-15
 
+#: Factor on the estimates where the caller departs from the automatic choices,
+#: for which they were set: with other numbers of terms an entry was off by up to
+#: 2.6e-15 per unit of ``condition_number``, and with one stored term the error of a
+#: given order was up to 1.3 times the change to the next one compared.
+_CALLER_MARGIN = 2.0
+
 #: Targets at most this far from the source box, in box widths, decide the
 #: remainder order: the remainder is least smooth at the target.
 _PROBE_DISTANCE = 0.1
@@ -391,26 +397,33 @@ def _probe_positions(
 
 
 def _choose_remainder_order(
-    integrate: Any, scale: float, tolerance: float, first: int
+    integrate: Any, scale: float, tolerance: float, first: int, repeats: int = 1
 ) -> tuple[int, float]:
-    """Smallest order of the ladder that agrees with the one before it.
+    """Smallest order of the ladder that agrees with the ones before it.
 
     *integrate* gives the remainder's entries on the probe targets at an order.
-    The returned estimate is the difference to the lower order, not a bound.
+    The returned estimate is the largest of the last *repeats* changes from one
+    order to the next, not a bound.  A single change can be small by chance.
     """
     previous = None
     estimate = math.inf
+    changes: list[float] = []
     order = first
     for order in (n for n in _ORDER_LADDER if n >= first):
         values = integrate(order)
         if previous is not None:
-            estimate = float(np.max(np.abs(values - previous))) / scale
-            if estimate <= tolerance:
+            changes.append(float(np.max(np.abs(values - previous))) / scale)
+            estimate = max(changes[-repeats:])
+            if len(changes) >= repeats and estimate <= tolerance:
                 return order, estimate
         previous = values
+    if not changes:
+        raise RKEQuadratureError(
+            f"the remainder needs an order above {order}, the highest one tried"
+        )
     raise RKEQuadratureError(
-        f"the remainder is integrated to {estimate:.1e} at order {order}, not to "
-        f"the requested {tolerance:.1e}: use more terms or a smaller box"
+        f"the remainder still changes by {estimate:.1e} at order {order}, not by at "
+        f"most {tolerance:.1e}: use more terms, a smaller box or a looser tolerance"
     )
 
 
@@ -452,7 +465,9 @@ def assemble_unwindowed_parameterized_table(
         default chosen from ``theta``.
     :arg smooth_quad_order: Gauss nodes per axis for the remainder; by default
         raised until the entries of targets in and next to the source box stop
-        changing at a quarter of *tolerance*.
+        changing at a quarter of *tolerance*, or less where rounding takes up
+        more of it.  A given order is compared with a higher one on every entry,
+        which costs more than the assembly itself.
     :returns: the table and its certificate, a :class:`dict` with the keys of the
         windowed one that apply, and with
 
@@ -465,14 +480,17 @@ def assemble_unwindowed_parameterized_table(
             the sum of all the peaks over the largest entry of the table;
         ``quadrature_estimate``, ``rounding_estimate``, ``error_estimate``
             relative to the largest entry of the table: the change of the
-            remainder between two orders, the rounding expected from
-            ``condition_number``, and their sum.  It is an estimate, not a bound:
-            the errors measured were at most 1.9 times larger.
+            remainder between orders, the rounding expected from
+            ``condition_number``, and their sum, which is at most *tolerance* in
+            every table returned.  With another *p_star* than the automatic one
+            both are doubled, with a given *smooth_quad_order* the first.  The sum
+            is an estimate, not a bound.
 
     :raises RKEParameterRangeError: if ``theta`` is above the limit.
     :raises RKEWindowConditioningError: if ``rounding_estimate`` is above
         *tolerance*, which too many terms for ``theta`` bring about.
-    :raises RKEQuadratureError: if the remainder does not reach *tolerance*.
+    :raises RKEQuadratureError: if ``quadrature_estimate`` does not fit into what
+        rounding leaves of *tolerance*.
     """
     dim, q_order = _require_dim_q_order(dim, q_order)
     level = _require_integer("source_box_level", source_box_level, minimum=0)
@@ -487,7 +505,8 @@ def assemble_unwindowed_parameterized_table(
             f"local parameter theta = {theta:g} exceeds {limit:g}, the largest one "
             f"assembled without a window to {tolerance:.1e} in {dim}D"
         )
-    p = _automatic_terms(theta) if p_star is None else _require_terms(p_star)
+    automatic = _automatic_terms(theta)
+    p = automatic if p_star is None else _require_terms(p_star)
     if smooth_quad_order is not None:
         smooth_quad_order = _require_integer(
             "smooth_quad_order", smooth_quad_order, minimum=1
@@ -524,41 +543,69 @@ def assemble_unwindowed_parameterized_table(
     scale = max(
         float(np.max(np.abs(integrate(16, probe_ids) + term_sum[probe]))), 1.0e-300
     )
-    share = 0.25 * tolerance
-    if smooth_quad_order is None:
-        order, quadrature = _choose_remainder_order(
-            lambda n: integrate(n, probe_ids), scale, share, q_order + 2
+    own_terms = p != automatic
+    rounding_margin = _CALLER_MARGIN if own_terms else 1.0
+
+    def assembled(order: int) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """Remainder, unit-box entries, their largest value and the condition."""
+        remainder = integrate(order, entry_ids)
+        unit_values = remainder + term_sum
+        if not np.all(np.isfinite(unit_values)):
+            raise RuntimeError("unwindowed assembly produced non-finite entries")
+        largest = max(float(np.max(np.abs(unit_values))), 1.0e-300)
+        condition = float(
+            (np.sum(peaks) + np.max(np.abs(remainder))) / largest
         )
+        return remainder, unit_values, largest, condition
+
+    def rounding_estimate(condition: float) -> float:
+        rounding = rounding_margin * (
+            _ROUNDING_FLOOR + _ROUNDING_PER_CONDITION * condition
+        )
+        if rounding > tolerance:
+            raise RKEWindowConditioningError(
+                f"rounding of about {rounding:.1e} expected from {p} terms at theta "
+                f"= {theta:g} (condition {condition:.1e}), above the requested "
+                f"{tolerance:.1e}"
+            )
+        return rounding
+
+    peaks = np.max(np.abs(coefficients[:, None] * terms), axis=1)
+    if smooth_quad_order is None:
+        margin = _CALLER_MARGIN if own_terms else 1.0
+        order, share = q_order + 2, 0.25 * tolerance
+        while True:
+            order, change = _choose_remainder_order(
+                lambda n: integrate(n, probe_ids),
+                scale,
+                share / margin,
+                order,
+                repeats=2 if own_terms else 1,
+            )
+            quadrature = margin * change
+            remainder, unit_values, largest, condition = assembled(order)
+            rounding = rounding_estimate(condition)
+            if quadrature + rounding <= tolerance:
+                break
+            # rounding takes more than three quarters: a higher order
+            share = min(tolerance - rounding, 0.5 * share)
     else:
         order = smooth_quad_order
-        change = integrate(order, probe_ids) - integrate(
-            max(order + 8, order * 3 // 2), probe_ids
-        )
-        quadrature = float(np.max(np.abs(change))) / scale
-        if quadrature > tolerance:
+        remainder, unit_values, largest, condition = assembled(order)
+        # every entry: an order too low for the source modes fails far away first
+        change = remainder - integrate(max(order + 8, order * 3 // 2), entry_ids)
+        quadrature = _CALLER_MARGIN * float(np.max(np.abs(change))) / largest
+        rounding = rounding_estimate(condition)
+        if quadrature + rounding > tolerance:
             raise RKEQuadratureError(
-                f"the remainder changes by {quadrature:.1e} above order {order}, "
-                f"more than the requested {tolerance:.1e}"
+                f"an error of about {quadrature:.1e} expected from order {order} "
+                f"and {rounding:.1e} from rounding, together above the requested "
+                f"{tolerance:.1e}"
             )
-    remainder = integrate(order, entry_ids)
-
-    unit_values = remainder + term_sum
-    if not np.all(np.isfinite(unit_values)):
-        raise RuntimeError("unwindowed assembly produced non-finite entries")
-    largest = max(float(np.max(np.abs(unit_values))), 1.0e-300)
-    peaks = np.max(np.abs(coefficients[:, None] * terms), axis=1)
     remainder_peak = float(np.max(np.abs(remainder)))
-    condition = float((np.sum(peaks) + remainder_peak) / largest)
     cancellation = float(
         np.max(np.abs(coefficients) @ np.abs(terms)) / largest
     )
-    rounding = _ROUNDING_FLOOR + _ROUNDING_PER_CONDITION * condition
-    if rounding > tolerance:
-        raise RKEWindowConditioningError(
-            f"rounding of about {rounding:.1e} expected from {p} terms at theta = "
-            f"{theta:g} (condition {condition:.1e}), above the requested "
-            f"{tolerance:.1e}"
-        )
 
     area_scale = extent * extent
     yukawa = kernel_type == "Yukawa"

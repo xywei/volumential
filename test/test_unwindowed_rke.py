@@ -9,7 +9,8 @@ check
   and far from it;
 * tables against the windowed assembler at a raised order, whose singular terms come
   from heat integrals, and in 2D against Duffy quadrature of the kernel itself;
-* that the certificate's estimate covers the error, and that the assembly refuses
+* that a returned table's error estimate is within the tolerance, also where the
+  caller gives the number of terms or the Gauss order, and that the assembly refuses
   what it cannot deliver;
 * the change of box size, with the logarithm's extra term in 2D, from one cache;
 * registration in the table manager.
@@ -28,6 +29,7 @@ from volumential.tables.windowed_rke import (
     RKEQuadratureError,
     RKEWindowConditioningError,
     _smooth_remainder_entry_values,
+    _unwindowed,
     assemble_unwindowed_parameterized_table,
     assemble_windowed_parameterized_table,
     get_power_term_table,
@@ -136,6 +138,7 @@ def test_matches_windowed_assembly(cache, dim, q, kernel, theta):
         error = _relative_error(_values(table), want)
         assert error <= tolerance
         assert error <= 3 * cert["error_estimate"]
+        assert cert["error_estimate"] <= tolerance
 
 
 @pytest.mark.parametrize("kernel", KERNELS)
@@ -183,6 +186,104 @@ def test_any_number_of_terms_gives_the_same_table(cache, p_star):
     assert _relative_error(_values(table), want) <= 1e-8
 
 
+@pytest.mark.parametrize(("dim", "q", "kernel", "theta", "p_star", "order"), [
+    (2, 3, "Yukawa", 1.0, 1, 10),  # the remainder's error
+    (2, 4, "Helmholtz", 4.0, None, 8),
+    (3, 3, "Yukawa", 4.0, 3, 10),
+    (2, 12, "Helmholtz", 7.8176, 5, 15),  # as much from rounding
+    (2, 6, "Yukawa", 8.0, 5, 28),  # rounding
+    (3, 2, "Yukawa", 4.5573, 3, 7),  # largest at a distance of 0.106
+    (2, 12, "Yukawa", 3.2144, 6, 11),  # largest at the farthest targets
+])
+def test_given_terms_and_order_keep_the_tolerance(
+        cache, dim, q, kernel, theta, p_star, order):
+    def assemble(tolerance):
+        return assemble_unwindowed_parameterized_table(
+            cache, dim, kernel, q, theta, root_extent=1.0, p_star=p_star,
+            smooth_quad_order=order, tolerance=tolerance)
+
+    estimate = assemble(1e-3)[1]["error_estimate"]
+    with pytest.raises((RKEQuadratureError, RKEWindowConditioningError)):
+        assemble(0.98 * estimate)
+    tolerance = 1.02 * estimate
+    table, cert = assemble(tolerance)
+    assert cert["error_estimate"] == estimate
+    error = _relative_error(_values(table), _windowed(cache, dim, kernel, q, theta))
+    assert error <= tolerance
+
+
+def test_an_order_too_low_for_the_modes_is_refused(cache):
+    # 8 nodes do not integrate the modes of order 12; the entries near the box,
+    # small next to the largest one, do not show it
+    with pytest.raises(RKEQuadratureError, match="from order 8"):
+        assemble_unwindowed_parameterized_table(
+            cache, 2, "Yukawa", 12, 3.2144, root_extent=1.0, p_star=6,
+            smooth_quad_order=8, tolerance=1e-2)
+
+
+def test_the_sum_of_the_estimates_is_checked(cache):
+    # neither estimate is above the tolerance, their sum is
+    options = {"root_extent": 1.0, "p_star": 5, "smooth_quad_order": 15}
+    _, cert = assemble_unwindowed_parameterized_table(
+        cache, 2, "Helmholtz", 12, 7.8176, tolerance=1e-7, **options)
+    tolerance = 0.7 * cert["error_estimate"]
+    assert cert["quadrature_estimate"] < tolerance
+    assert cert["rounding_estimate"] < tolerance
+    with pytest.raises(RKEQuadratureError, match="together above"):
+        assemble_unwindowed_parameterized_table(
+            cache, 2, "Helmholtz", 12, 7.8176, tolerance=tolerance, **options)
+
+
+def test_the_order_grows_where_rounding_takes_most_of_the_tolerance(cache):
+    # three quarters of 1e-10 and more are rounding here
+    table, cert = assemble_unwindowed_parameterized_table(
+        cache, 2, "Yukawa", 4, 8.0, root_extent=1.0, tolerance=1e-10)
+    assert cert["rounding_estimate"] > 0.75e-10
+    assert cert["error_estimate"] <= 1e-10
+    want = _windowed(cache, 2, "Yukawa", 4, 8.0)
+    assert _relative_error(_values(table), want) <= 1e-10
+
+
+@pytest.mark.parametrize(("theta", "tolerance"), [
+    (3.48257, 1.65e-7), (0.57486, 6.6e-11)])
+def test_estimate_covers_the_error_with_few_terms(cache, theta, tolerance):
+    # orders 14 and 16 agree here to a third of the error of the latter, which one
+    # change alone would accept
+    options = {"root_extent": 1.0, "p_star": 2}
+    table, cert = assemble_unwindowed_parameterized_table(
+        cache, 3, "Yukawa", 2, theta, tolerance=tolerance, **options)
+    want = _windowed(cache, 3, "Yukawa", 2, theta)
+    assert _relative_error(_values(table), want) <= cert["error_estimate"]
+    assert cert["error_estimate"] <= tolerance
+
+
+def test_the_margin_covers_many_terms(cache):
+    # the error is 1.3 times the rounding expected without a margin
+    options = {"root_extent": 1.0, "p_star": 5}
+    with pytest.raises(RKEWindowConditioningError, match="5 terms"):
+        assemble_unwindowed_parameterized_table(
+            cache, 2, "Yukawa", 6, 8.0, tolerance=2.2e-8, **options)
+    table, cert = assemble_unwindowed_parameterized_table(
+        cache, 2, "Yukawa", 6, 8.0, tolerance=6e-8, **options)
+    want = _windowed(cache, 2, "Yukawa", 6, 8.0)
+    assert _relative_error(_values(table), want) <= cert["error_estimate"] <= 6e-8
+
+
+def test_one_small_change_can_be_chance():
+    # the first change is far below the error
+    errors = {8: 1.0, 10: 1.01, 12: 0.1, 14: 1e-3, 16: 1e-5, 20: 1e-7}
+
+    def choose(repeats):
+        return _unwindowed._choose_remainder_order(
+            lambda order: np.array([1.0 + errors[order]]), 1.0, 0.05, 8,
+            repeats=repeats)
+
+    assert choose(1)[0] == 10
+    order, estimate = choose(2)
+    assert order == 20
+    assert estimate == pytest.approx(9.9e-4)
+
+
 def test_certificate(cache):
     table, cert = assemble_unwindowed_parameterized_table(
         cache, 2, "Yukawa", 3, 12.0, source_box_level=2, root_extent=1.0,
@@ -225,7 +326,7 @@ def test_refusals(cache):
     # one term leaves r^2 log r to the Gauss rule; order 6 is too low for theta = 4
     with pytest.raises(RKEQuadratureError):
         assemble(4.0, p_star=1)
-    with pytest.raises(RKEQuadratureError, match="above order 6"):
+    with pytest.raises(RKEQuadratureError, match="from order 6"):
         assemble(4.0, smooth_quad_order=6)
     with pytest.raises(NotImplementedError):
         assemble(1.0, kernel="Laplace")
@@ -243,8 +344,6 @@ def test_refusals(cache):
 
 @pytest.mark.parametrize("dim", [2, 3])
 def test_one_cache_serves_every_box_size(tmp_path, monkeypatch, dim):
-    from volumential.tables.windowed_rke import _unwindowed
-
     path = tmp_path / "terms.sqlite"
     first, _ = assemble_unwindowed_parameterized_table(
         path, dim, "Helmholtz", 3, 6.0, source_box_level=1, root_extent=1.0)
