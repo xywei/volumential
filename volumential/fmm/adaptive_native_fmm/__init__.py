@@ -23,12 +23,15 @@ fallback when optional compilation dependencies are absent:
   :math:`\\frac{i}{4}H_0^{(1)}(kr)` via scaled cylindrical Hankel/Bessel Graf
   expansions).
 - **3D Kernels**:
-  Laplace (:math:`1/r` / :math:`1/(4\\pi r)`) and Yukawa
-  (:math:`e^{-\\kappa r}/r` / :math:`e^{-\\kappa r}/(4\\pi r)`) using trig-free
-  Cartesian Schmidt real solid harmonics (immune to vertical z-axis
-  :math:`\\sin\\theta = 0` singularities for both ``pg = 1`` and ``pg = 2``),
-  Walsh--Hadamard 8-child butterfly M2M/L2L, 6-cone diagonal exponential
-  plane-wave List-2 M2L, and exact Cartesian List-3 M2P / List-4 P2L.
+  Laplace (:math:`1/r` / :math:`1/(4\\pi r)`), Yukawa
+  (:math:`e^{-\\kappa r}/r` / :math:`e^{-\\kappa r}/(4\\pi r)`), and
+  Helmholtz (:math:`e^{ikr}/r` / :math:`e^{ikr}/(4\\pi r)` with real or
+  complex wavenumber :math:`\\operatorname{Im} k \\ge 0`, seamlessly spanning
+  low/mid-:math:`kD` 6-cone Sommerfeld plane-wave M2L and moderate/high-:math:`kD`
+  wideband Rokhlin spherical signatures), using trig-free Cartesian Schmidt real
+  solid harmonics (immune to vertical z-axis :math:`\\sin\\theta = 0`
+  singularities for both ``pg = 1`` and ``pg = 2``), Walsh--Hadamard 8-child
+  butterfly M2M/L2L, and exact Cartesian List-3 M2P / List-4 P2L.
 """
 
 from __future__ import annotations

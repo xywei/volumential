@@ -3,12 +3,12 @@
 
 from __future__ import annotations
 
-import math
 import time
 from typing import Any, Literal
 
 import numpy as np
 
+from volumential.fmm.adaptive_native_fmm._helmholtz_3d import _eval_helmholtz_3d_fmm
 from volumential.fmm.adaptive_native_fmm._native_2d import (
     _evaluate_bessel2d_c_impl,
     _evaluate_lap2d_c_impl,
@@ -33,10 +33,15 @@ from volumential.fmm.adaptive_native_fmm.types import (
     AdaptiveKernelKind,
     KernelNormalization,
     _default_max_leaf_size,
+    _infer_coord_dtype,
     _kernel_scale,
     _normalize_densities,
     _peak_rss_mb,
+    _required_order_unclamped,
+    _resolve_output_dtype,
     _select_order,
+    _validate_kernel_params,
+    _validate_tol,
 )
 from volumential.tree.adaptive import (
     AdaptiveTree,
@@ -67,25 +72,33 @@ class AdaptiveNativeFMM:
         Optional target coordinates of shape ``(dim, N_t)`` or ``(N_t, dim)``.
         When ``None``, targets coincide with *sources* (excluding self-terms).
     kernel:
-        ``'laplace'``, ``'yukawa'``, or ``'helmholtz'`` (2D low/mid-:math:`kH`).
+        ``'laplace'``, ``'yukawa'``, or ``'helmholtz'`` (2D low/mid-:math:`kH`,
+        and 3D low-, mid-, and moderate/high-:math:`kD` via automatic upgrade
+        from 6-cone Sommerfeld plane waves to Rokhlin wideband signatures).
     tol:
         Target relative tolerance in ``(0, 0.1]`` (e.g. ``1e-6``, ``1e-9``,
         ``1e-12``).
     kappa:
         Positive screening parameter for ``kernel='yukawa'``.
     helmholtz_k:
-        Real or complex wavenumber (:math:`\\operatorname{Im} k \\ge 0`) for
-        2D ``kernel='helmholtz'``.
+        Finite non-zero real or complex wavenumber
+        (:math:`\\operatorname{Im} k \\ge 0`) for 2D or 3D
+        ``kernel='helmholtz'``.
     normalization:
         ``'green'`` (PDE Green's function: ``-1/(2*pi) log r`` in 2D Laplace,
         ``1/(2*pi) K_0`` in 2D Yukawa, ``(i/4) H_0^(1)`` in 2D Helmholtz,
-        ``1/(4*pi r)`` / ``exp(-kappa r)/(4*pi r)`` in 3D) or ``'raw'``.
+        ``1/(4*pi r)`` / ``exp(-kappa r)/(4*pi r)`` / ``exp(i k r)/(4*pi r)``
+        in 3D) or ``'raw'``.
     config:
         Optional :class:`~volumential.tree.adaptive.AdaptiveTreeConfig`
         controlling leaf capacity, max depth, flat C arena memory budget, and
         backend selection.
     layout:
         Coordinate layout selector (``'auto'``, ``'dxN'``, or ``'Nxd'``).
+    dtype:
+        Optional explicit output dtype (``float32`` / ``float64`` for real
+        kernels; ``complex64`` / ``complex128`` for Helmholtz). When ``None``,
+        inferred from coordinate and density inputs via ``np.result_type``.
     """
 
     def __init__(
@@ -100,41 +113,30 @@ class AdaptiveNativeFMM:
         normalization: KernelNormalization = "green",
         config: AdaptiveTreeConfig | None = None,
         layout: PointsLayout = "auto",
+        dtype: Any | None = None,
     ) -> None:
         cfg = AdaptiveTreeConfig() if config is None else config
+        tol_f = _validate_tol(tol)
+        kap_f, k_c = _validate_kernel_params(kernel, kappa, helmholtz_k)
+        coord_dt = _infer_coord_dtype(sources, targets)
+        explicit_dt: np.dtype[Any] | None = (
+            _resolve_output_dtype(kernel, explicit_dtype=dtype)
+            if dtype is not None
+            else None
+        )
         src_arr, dim = _normalize_points(sources, layout=layout, name="sources")
-        if kernel not in ("laplace", "yukawa", "helmholtz"):
-            raise ValueError(
-                f"unknown kernel={kernel!r}; "
-                "expected 'laplace', 'yukawa', or 'helmholtz'"
-            )
-        if kernel == "helmholtz" and dim != 2:
-            raise ValueError(
-                "kernel='helmholtz' is supported in 2D only in AdaptiveNativeFMM"
-            )
-        if kernel == "yukawa" and (
-            not math.isfinite(float(kappa)) or float(kappa) <= 0.0
-        ):
-            raise ValueError(f"kernel='yukawa' requires kappa > 0, got {kappa!r}")
-        if kernel == "helmholtz":
-            k_c = complex(helmholtz_k)
-            if abs(k_c) == 0.0 or k_c.imag < 0.0:
-                raise ValueError(
-                    "kernel='helmholtz' requires non-zero k with Im(k) >= 0, "
-                    f"got {helmholtz_k!r}"
-                )
-        else:
-            k_c = 0.0 + 0.0j
 
         self.dim: int = dim
         self.kernel: AdaptiveKernelKind = kernel
-        self.tol: float = float(tol)
-        self.kappa: float = float(kappa) if kernel == "yukawa" else 0.0
+        self.tol: float = tol_f
+        self.kappa: float = kap_f
         self.helmholtz_k: complex = k_c
         self.normalization: KernelNormalization = normalization
         self.scale: complex = _kernel_scale(dim, kernel, normalization)
         self.config: AdaptiveTreeConfig = cfg
         self.backend: Literal["c", "numpy"] = _resolve_backend(cfg.backend)
+        self._coord_dtype: np.dtype[Any] = coord_dt
+        self._explicit_dtype: np.dtype[Any] | None = explicit_dt
 
         leaf_sz = (
             cfg.max_leaf_size
@@ -159,14 +161,18 @@ class AdaptiveNativeFMM:
         )
         self._cone_plans_3d: list[_Level3DConePlan] | None = (
             _build_3d_cone_plans(self.tree)
-            if (dim == 3 and self.backend == "c")
+            if (dim == 3 and self.backend == "c" and self.tree.n_boxes > 0)
             else None
         )
         self._tile_plan: _AdaptiveTilePlan | None = (
             _build_tile_plan(self.tree)
             if (
                 self.backend == "c"
-                and (dim == 3 or kernel == "laplace")
+                and self.tree.n_boxes > 0
+                and (
+                    (dim == 3 and kernel != "helmholtz")
+                    or (dim == 2 and kernel == "laplace")
+                )
             )
             else None
         )
@@ -177,6 +183,8 @@ class AdaptiveNativeFMM:
         self._fmm3d_ws_cache: dict[
             tuple[int, int, int, int, int, int], dict[str, Any]
         ] = {}
+        self._helm3d_classical_cache: dict[float, Any] = {}
+        self._helm3d_wideband_cache: dict[float, Any] = {}
 
     def _get_l34_plan(self, l3_th: int, l4_th: int) -> _List34TilePlan:
         """Return cached List-3/List-4 tile plan for ``(l3_th, l4_th)``."""
@@ -224,12 +232,118 @@ class AdaptiveNativeFMM:
         """
         if pg not in (1, 2):
             raise ValueError(f"pg must be 1 or 2, got {pg!r}")
+        if list3_p2p_threshold is not None and int(list3_p2p_threshold) < 0:
+            raise ValueError(
+                f"list3_p2p_threshold must be >= 0, got {list3_p2p_threshold!r}"
+            )
+        if list4_p2p_threshold is not None and int(list4_p2p_threshold) < 0:
+            raise ValueError(
+                f"list4_p2p_threshold must be >= 0, got {list4_p2p_threshold!r}"
+            )
         t_all0 = time.perf_counter()
         tree = self.tree
         is_cplx = self.kernel == "helmholtz"
+        out_dt = _resolve_output_dtype(
+            self.kernel,
+            explicit_dtype=self._explicit_dtype,
+            coord_dtype=self._coord_dtype,
+            charges=charges,
+            dipoles=dipoles,
+        )
         q_in, d_in, nd, squeezed = _normalize_densities(
             self.dim, tree.n_src, charges, dipoles, is_complex=is_cplx
         )
+
+        if tree.n_src == 0 or tree.n_tgt == 0:
+            pot_empty = np.zeros((nd, tree.n_tgt), dtype=out_dt)
+            grad_empty = (
+                np.zeros((nd, self.dim, tree.n_tgt), dtype=out_dt)
+                if pg == 2
+                else None
+            )
+            if squeezed:
+                pot_empty = pot_empty[0]
+                if grad_empty is not None:
+                    grad_empty = grad_empty[0]
+            timing_empty = AdaptiveFMMTiming(
+                tree_build_s=tree.tree_build_s,
+                list_build_s=tree.list_build_s,
+                p2m_s=0.0,
+                m2m_s=0.0,
+                m2l_s=0.0,
+                list3_s=0.0,
+                list4_s=0.0,
+                l2l_s=0.0,
+                l2p_s=0.0,
+                near_list1_s=0.0,
+                far_list234_s=0.0,
+                total_s=time.perf_counter() - t_all0,
+                peak_rss_mb=_peak_rss_mb(),
+                n_boxes=tree.n_boxes,
+                n_leaves=tree.n_leaves,
+                max_depth=tree.max_depth,
+                order=0,
+                backend=self.backend,
+            )
+            return AdaptiveFMMResult(
+                pot=pot_empty, grad=grad_empty, timing=timing_empty
+            )
+
+        is_fp32_out = out_dt in (np.dtype(np.float32), np.dtype(np.complex64))
+        eval_tol = max(self.tol, 1.0e-7) if is_fp32_out else self.tol
+
+        if self.dim == 3 and self.kernel == "helmholtz":
+            pot_out, grad_out, st_h3, order = _eval_helmholtz_3d_fmm(
+                self,
+                q_in,
+                d_in,
+                nd=nd,
+                eval_tol=eval_tol,
+                pg=pg,
+                list3_p2p_threshold=list3_p2p_threshold,
+                list4_p2p_threshold=list4_p2p_threshold,
+            )
+            (
+                p2m_s,
+                m2m_s,
+                m2l_s,
+                list3_s,
+                list4_s,
+                l2l_s,
+                l2p_s,
+                near_s,
+            ) = st_h3
+            if pot_out.dtype != out_dt:
+                pot_out = np.ascontiguousarray(pot_out, dtype=out_dt)
+            if grad_out is not None and grad_out.dtype != out_dt:
+                grad_out = np.ascontiguousarray(grad_out, dtype=out_dt)
+            if squeezed:
+                pot_out = pot_out[0]
+                if grad_out is not None:
+                    grad_out = grad_out[0]
+            total_s = time.perf_counter() - t_all0
+            far_s = p2m_s + m2m_s + m2l_s + list3_s + list4_s + l2l_s + l2p_s
+            timing = AdaptiveFMMTiming(
+                tree_build_s=tree.tree_build_s,
+                list_build_s=tree.list_build_s,
+                p2m_s=p2m_s,
+                m2m_s=m2m_s,
+                m2l_s=m2l_s,
+                list3_s=list3_s,
+                list4_s=list4_s,
+                l2l_s=l2l_s,
+                l2p_s=l2p_s,
+                near_list1_s=near_s,
+                far_list234_s=far_s,
+                total_s=total_s,
+                peak_rss_mb=_peak_rss_mb(),
+                n_boxes=tree.n_boxes,
+                n_leaves=tree.n_leaves,
+                max_depth=tree.max_depth,
+                order=order,
+                backend=self.backend,
+            )
+            return AdaptiveFMMResult(pot=pot_out, grad=grad_out, timing=timing)
 
         h_lv2 = tree.root_extent / 4.0
         kh_max = (
@@ -237,10 +351,31 @@ class AdaptiveNativeFMM:
             if self.kernel == "helmholtz"
             else (self.kappa * h_lv2 if self.kernel == "yukawa" else 0.0)
         )
+        has_far = (
+            tree.list2_boxes.size > 0
+            or tree.list3_boxes.size > 0
+            or tree.list4_boxes.size > 0
+        )
+        if self.dim == 2 and self.kernel == "helmholtz" and has_far:
+            req_ord = _required_order_unclamped(
+                2,
+                "helmholtz",
+                eval_tol,
+                kh_max=kh_max,
+                has_dipoles=d_in is not None,
+                pg=pg,
+            )
+            if req_ord > 64:
+                raise ValueError(
+                    "2D Helmholtz wavenumber exceeds low/mid-kH Graf multipole "
+                    f"regime (|k|*h_lv2={kh_max:.3g}, "
+                    f"required order={req_ord} > 64); "
+                    "use WidebandHelmholtz2DFMM for high-frequency 2D problems"
+                )
         order = _select_order(
             self.dim,
             self.kernel,
-            self.tol,
+            eval_tol,
             kh_max=kh_max,
             has_dipoles=d_in is not None,
             pg=pg,
@@ -260,7 +395,7 @@ class AdaptiveNativeFMM:
                 d_soa,
                 kernel=self.kernel,
                 order=order,
-                tol=self.tol,
+                tol=eval_tol,
                 kappa=self.kappa,
                 helmholtz_k=self.helmholtz_k,
                 scale=self.scale,
@@ -286,11 +421,13 @@ class AdaptiveNativeFMM:
             )
             p2m_s, m2m_s, m2l_s, list3_s, list4_s, l2l_s, l2p_s, near_s = st
 
-        pot_out = np.ascontiguousarray(pot_soa[:, tree.tgt_inv_perm])
+        pot_out = np.ascontiguousarray(pot_soa[:, tree.tgt_inv_perm], dtype=out_dt)
         grad_out = (
             None
             if grad_soa is None
-            else np.ascontiguousarray(grad_soa[:, :, tree.tgt_inv_perm])
+            else np.ascontiguousarray(
+                grad_soa[:, :, tree.tgt_inv_perm], dtype=out_dt
+            )
         )
         if squeezed:
             pot_out = pot_out[0]
@@ -542,6 +679,19 @@ class AdaptiveNativeFMM:
                 ws["b_l1"]()
             near_s += time.perf_counter() - t0
 
+            has_far = (
+                tree.list2_boxes.size > 0
+                or tree.list3_boxes.size > 0
+                or tree.list4_boxes.size > 0
+            )
+            if not has_far:
+                _unpack_tiled_into_1d(pot[d], pot_t, plan)
+                if pg == 2 and grad is not None:
+                    _unpack_tiled_into_1d(grad[d, 0], gx_t, plan)
+                    _unpack_tiled_into_1d(grad[d, 1], gy_t, plan)
+                    _unpack_tiled_into_1d(grad[d, 2], gz_t, plan)
+                continue
+
             # 1. P2M
             t0 = time.perf_counter()
             if ws["b_p2m_chg"] is not None:
@@ -693,6 +843,7 @@ def adaptive_fmm_eval(
     pg: int = 1,
     config: AdaptiveTreeConfig | None = None,
     layout: PointsLayout = "auto",
+    dtype: Any | None = None,
 ) -> AdaptiveFMMResult:
     """One-shot compiled adaptive 2D/3D FMM evaluation.
 
@@ -709,5 +860,6 @@ def adaptive_fmm_eval(
         normalization=normalization,
         config=config,
         layout=layout,
+        dtype=dtype,
     )
     return fmm.evaluate(charges=charges, dipoles=dipoles, pg=pg)

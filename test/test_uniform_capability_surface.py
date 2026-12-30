@@ -662,7 +662,14 @@ def test_live_conformance_unified_boxcode_1d_2d_3d(dim: int, kernel: str) -> Non
 
 @pytest.mark.parametrize(
     ("dim", "kernel"),
-    [(2, "laplace"), (2, "yukawa"), (2, "helmholtz"), (3, "laplace"), (3, "yukawa")],
+    [
+        (2, "laplace"),
+        (2, "yukawa"),
+        (2, "helmholtz"),
+        (3, "laplace"),
+        (3, "yukawa"),
+        (3, "helmholtz"),
+    ],
 )
 @pytest.mark.parametrize("precision", ["fp64", "fp32", "auto"])
 def test_live_conformance_adaptive_native_fmm(
@@ -702,17 +709,25 @@ def test_live_conformance_adaptive_native_fmm(
     assert rel_err < 1e-3
 
 
-def test_live_conformance_adaptive_native_fmm_helmholtz_3d_refusal() -> None:
-    """Verify 3D Helmholtz refusal in ``adaptive_native_fmm`` matches registry."""
+def test_live_conformance_adaptive_native_fmm_helmholtz_3d_parity() -> None:
+    """Verify 3D Helmholtz in ``adaptive_native_fmm`` matches registry."""
     from volumential.fmm.adaptive_native_fmm import adaptive_fmm_eval
 
     cap = get_solver_capability("adaptive_native_fmm")
-    assert not cap.supports("helmholtz", 3, param=1.5)
-    pts = np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=np.float64).T
-    with pytest.raises(ValueError, match="2D only"):
-        adaptive_fmm_eval(
-            pts, charges=np.ones(2), kernel="helmholtz", helmholtz_k=1.5
-        )
+    assert cap.supports("helmholtz", 3, param=1.5)
+    pts_nx = np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=np.float64)
+    charges = np.ones(2, dtype=np.float64)
+    res = adaptive_fmm_eval(
+        pts_nx.T,
+        charges=charges,
+        kernel="helmholtz",
+        helmholtz_k=1.5,
+        normalization="green",
+    )
+    ref = _direct_potential_from_registry(
+        pts_nx, charges, kernel="helmholtz", dim=3, param=1.5
+    )
+    np.testing.assert_allclose(res.pot, ref, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("kernel", ["laplace", "yukawa"])
