@@ -154,21 +154,6 @@ class _StageKernelHandle(_ncb.NativeCKernel):
         """Return a view memoizing value checks for read-only checked inputs."""
         return _StageKernelHandle(self._inner.auto_checking_once())
 
-    def call_once(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the compiled stage handle directly without recording."""
-        rec = getattr(_ncb._KEEPING, "record", None)
-        if rec is not None and not rec.in_step:
-            rec.do_not_keep()
-        self._inner(*args, **kwargs)
-
-    def __call__(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the stage handle, cooperating with active ``SolverCalls``."""
-        keeping = getattr(_ncb._KEEPING, "calls", None)
-        if keeping is None or args:
-            self.call_once(*args, **kwargs)
-        else:
-            keeping._call(self, kwargs)
-
     def __getattr__(self, attr: str) -> Any:
         """Forward metadata attributes (``so_path``, ``compile_flags``, etc.)."""
         return getattr(self._inner, attr)

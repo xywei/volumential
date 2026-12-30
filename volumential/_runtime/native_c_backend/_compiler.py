@@ -304,6 +304,10 @@ class NativeCKernel:
         else:
             keeping._call(self, kwargs)
 
+    def _invoke_once(self, *args: Any, **kwargs: Any) -> None:
+        """Invoke the compiled handle once after recording and range checks."""
+        self._inner(*args, **kwargs)
+
     def call_once(self, *args: Any, **kwargs: Any) -> None:
         """Invoke the kernel once via Loopty's ``CallPlan`` without keeping."""
         record: _Recording | None = getattr(_KEEPING, "record", None)
@@ -311,7 +315,7 @@ class NativeCKernel:
             record.do_not_keep()
         if self._int_narrow_checks:
             self._check_int_narrowing(args, kwargs)
-        self._inner(*args, **kwargs)
+        self._invoke_once(*args, **kwargs)
 
     def __getattr__(self, attr: str) -> Any:
         return getattr(self._inner, attr)
