@@ -10,6 +10,7 @@ potential.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from functools import lru_cache
 
 import numpy as np
@@ -198,8 +199,12 @@ def _canonical_self_panel_duffy_rule(
     return xi_all, eta_all, ref_w, lu, lv
 
 
-_SELF_PANEL_DUFFY_CACHE: dict[tuple[int, int, int, bytes, bytes], np.ndarray] = {}
-_NEAR_PANEL_BIE_CACHE: dict[tuple[int, int, bytes, bytes], csr_matrix] = {}
+_SELF_PANEL_DUFFY_CACHE: OrderedDict[tuple[str, int, int], np.ndarray] = (
+    OrderedDict()
+)
+_NEAR_PANEL_BIE_CACHE: OrderedDict[
+    tuple[str, int, float, float, int, int], csr_matrix
+] = OrderedDict()
 _MAX_BIE_CACHE_ENTRIES = 4
 
 
@@ -215,14 +220,13 @@ def _build_self_panel_duffy_matrices(
     the same panel mesh.
     """
     cache_key = (
-        id(mesh.surface),
-        mesh.order,
+        mesh.panel_fingerprint(),
+        int(mesh.order),
         int(duffy_order),
-        mesh.charts.tobytes(),
-        mesh.boxes.tobytes(),
     )
     cached = _SELF_PANEL_DUFFY_CACHE.get(cache_key)
     if cached is not None:
+        _SELF_PANEL_DUFFY_CACHE.move_to_end(cache_key)
         return cached
 
     n_pan = mesh.n_panels
@@ -236,9 +240,9 @@ def _build_self_panel_duffy_matrices(
         mesh, xi_all, eta_all, ref_w, lu, lv
     )
     if corr_compiled is not None:
-        if len(_SELF_PANEL_DUFFY_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
-            _SELF_PANEL_DUFFY_CACHE.pop(next(iter(_SELF_PANEL_DUFFY_CACHE)))
         _SELF_PANEL_DUFFY_CACHE[cache_key] = corr_compiled
+        while len(_SELF_PANEL_DUFFY_CACHE) > _MAX_BIE_CACHE_ENTRIES:
+            _SELF_PANEL_DUFFY_CACHE.popitem(last=False)
         return corr_compiled
 
     corr = np.zeros((n_pan, p2, p2), dtype=np.float64)
@@ -284,9 +288,9 @@ def _build_self_panel_duffy_matrices(
         m_duffy[np.arange(p2), np.arange(p2)] -= kw.sum(axis=1)
         corr[e] = m_duffy - m_naive
 
-    if len(_SELF_PANEL_DUFFY_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
-        _SELF_PANEL_DUFFY_CACHE.pop(next(iter(_SELF_PANEL_DUFFY_CACHE)))
     _SELF_PANEL_DUFFY_CACHE[cache_key] = corr
+    while len(_SELF_PANEL_DUFFY_CACHE) > _MAX_BIE_CACHE_ENTRIES:
+        _SELF_PANEL_DUFFY_CACHE.popitem(last=False)
     return corr
 
 
@@ -305,13 +309,16 @@ def _build_near_panel_bie_correction(
     composite 1D-sinh quadrature for touching-edge nodes (``d < sinh_ratio * L``).
     """
     cache_key = (
-        id(mesh.surface),
-        mesh.order,
-        mesh.charts.tobytes(),
-        mesh.boxes.tobytes(),
+        mesh.panel_fingerprint(),
+        int(mesh.order),
+        float(far_ratio),
+        float(sinh_ratio),
+        int(upsample_order),
+        int(sinh_order),
     )
     cached = _NEAR_PANEL_BIE_CACHE.get(cache_key)
     if cached is not None:
+        _NEAR_PANEL_BIE_CACHE.move_to_end(cache_key)
         return cached
 
     n_tot = mesh.n_nodes
@@ -381,9 +388,9 @@ def _build_near_panel_bie_correction(
 
     if not cand_tgt_parts:
         near_csr = csr_matrix((n_tot, n_tot), dtype=np.float64)
-        if len(_NEAR_PANEL_BIE_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
-            _NEAR_PANEL_BIE_CACHE.pop(next(iter(_NEAR_PANEL_BIE_CACHE)))
         _NEAR_PANEL_BIE_CACHE[cache_key] = near_csr
+        while len(_NEAR_PANEL_BIE_CACHE) > _MAX_BIE_CACHE_ENTRIES:
+            _NEAR_PANEL_BIE_CACHE.popitem(last=False)
         return near_csr
 
     all_cand_tgt = np.concatenate(cand_tgt_parts)
@@ -657,9 +664,9 @@ def _build_near_panel_bie_correction(
         )
     else:
         near_csr = csr_matrix((n_tot, n_tot), dtype=np.float64)
-    if len(_NEAR_PANEL_BIE_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
-        _NEAR_PANEL_BIE_CACHE.pop(next(iter(_NEAR_PANEL_BIE_CACHE)))
     _NEAR_PANEL_BIE_CACHE[cache_key] = near_csr
+    while len(_NEAR_PANEL_BIE_CACHE) > _MAX_BIE_CACHE_ENTRIES:
+        _NEAR_PANEL_BIE_CACHE.popitem(last=False)
     return near_csr
 
 

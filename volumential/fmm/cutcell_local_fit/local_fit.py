@@ -564,15 +564,18 @@ def _fit_single_cut_leaf_oversampled(
         )
 
     for cand_idx, (sides, deg) in enumerate(schedule):
-        # Stop before giant 2.5h..3.5h fallback boxes if a compact oversampled
-        # candidate already satisfies noise <= 10 and fam_err <= _FIT_TOLERANCE.
-        if (
-            cand_idx >= 8
-            and best_fallback is not None
-            and best_fallback[0][0] == 1
-            and best_fallback[0][1] <= _FIT_TOLERANCE
-        ):
-            break
+        # Once the compact highest-degree cube is well-conditioned (noise <= 5)
+        # or any compact oversampled cube (cand_idx < 4) satisfies noise <= 10,
+        # larger boxes at the same/lower degree cannot lower polynomial error.
+        if best_fallback is not None and best_fallback[0][0] == 1:
+            if (
+                cand_idx >= 1
+                and best_fallback[1] == 0
+                and best_fallback[10] <= 5.0
+            ):
+                break
+            if cand_idx >= 4:
+                break
         nb = int(_DEG_NB[deg])
         box_lo, box_hi = _candidate_box_bounds(piece, sides)
         node_idx, node_xyz = node_query_fn(box_lo, box_hi)
@@ -845,15 +848,162 @@ def _fit_single_cut_leaf(
             np.ndarray,
             float,
             float,
-            np.ndarray,
-            float,
             tuple[float, float, float],
         ]
         | None
     ) = None
     seen_sets: set[tuple[int, int, int]] = set()
 
-    for cand_idx, (sides, deg) in enumerate(_CANDIDATE_SCHEDULE):
+    def _compute_s_prime(
+        r_m: np.ndarray,
+        bl_m: np.ndarray,
+        bh_m: np.ndarray,
+        d_m: int,
+        iey_m: np.ndarray | None,
+        ip_w_m: np.ndarray | None,
+        ns_m: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute interpolated noise-gain array ``S'(n)`` for degrees ``>= 8``."""
+        if iey_m is None or ip_w_m is None:
+            iey_arr = _eval_interpolated_basis_on_leaf(
+                piece.points, piece.leaf_lower, piece.leaf_h, bl_m, bh_m, d_m
+            )
+            iphi_m = sla.solve_triangular(
+                r_m.T, iey_arr.T, lower=True, check_finite=False
+            ).T
+            del iey_arr
+            ip_w_arr = iphi_m * w_sqrt[:, None]
+        else:
+            ip_w_arr = ip_w_m
+        igram_m = _dsyrk_gram(ip_w_arr)
+        sp_arr = np.full(d_m + 1, ns_m, dtype=np.float64)
+        # Only degrees >= 8 experience aliasing on an 8^3 Gauss leaf
+        for d_cut in range(8, d_m + 1):
+            nb_d = int(_DEG_NB[d_cut])
+            ev_d = _sym_largest_eig(igram_m[:nb_d, :nb_d])
+            sp_arr[d_cut] = (
+                piece.w_k
+                * math.sqrt(ev_d)
+                / (_FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h)
+            )
+        return sp_arr, ip_w_arr
+
+    def _eval_full_48_family(
+        q_m: np.ndarray,
+        phi_y_m: np.ndarray,
+        gram_m: np.ndarray,
+        node_xyz_m: np.ndarray,
+        d_m: int,
+    ) -> tuple[float, np.ndarray, np.ndarray, tuple[float, float, float]]:
+        """Evaluate the full 48-direction test family and tail multipliers."""
+        nd = len(_TEST_DIRECTIONS)
+        dir_chunk = 16
+        e1_chunks: list[np.ndarray] = []
+        e1_exp_chunks: list[np.ndarray] = []
+        e2_chunks: list[np.ndarray] = []
+        q_tail_top_1: list[np.ndarray] = []
+        q_tail_top_1e: list[np.ndarray] = []
+        q_tail_top_2: list[np.ndarray] = []
+        q_tail_sub_1: list[np.ndarray] = []
+        q_tail_sub_1e: list[np.ndarray] = []
+        q_tail_sub_2: list[np.ndarray] = []
+        res_r1_chunks: list[np.ndarray] = []
+        res_r1e_chunks: list[np.ndarray] = []
+        res_r2_chunks: list[np.ndarray] = []
+
+        s0_top, s1_top = int(_DEG_OFFS[d_m]), int(_DEG_NB[d_m])
+        s0_sub, s1_sub = int(_DEG_OFFS[d_m - 1]), int(_DEG_NB[d_m - 1])
+        gram_top = gram_m[s0_top:s1_top, s0_top:s1_top]
+        gram_sub = gram_m[s0_sub:s1_sub, s0_sub:s1_sub]
+
+        for d_start in range(0, nd, dir_chunk):
+            dirs_c = _TEST_DIRECTIONS[d_start : d_start + dir_chunk]
+            nc = len(dirs_c)
+            f1_x, f2_x = _eval_test_family(
+                piece, node_xyz_m, 1.0 / piece.leaf_h, body_scale, dirs_c
+            )
+            f1_y, f2_y = _eval_test_family(
+                piece, piece.points, 1.0 / piece.leaf_h, body_scale, dirs_c
+            )
+            fx_c = np.concatenate([f1_x, f2_x], axis=1)
+            del f1_x, f2_x
+            fy_c = np.concatenate([f1_y, f2_y], axis=1)
+            del f1_y, f2_y
+            d_c = q_m.T @ fx_c
+            err_c = phi_y_m @ d_c
+            err_c -= fy_c
+            err_c *= err_c
+            sq_c = piece.weights @ err_c
+            del err_c, fy_c
+            e1_sq_c, e2_sq_c = _family_error_from_sq(
+                sq_c[: 4 * nc], sq_c[4 * nc :], nc
+            )
+            e1_c = np.sqrt(np.maximum(e1_sq_c, 0.0))
+            e2_c = np.sqrt(np.maximum(e2_sq_c, 0.0))
+            e1_chunks.append(e1_c[:nc])
+            e1_exp_chunks.append(e1_c[nc:])
+            e2_chunks.append(e2_c)
+
+            dt_top = d_c[s0_top:s1_top]
+            qt_sq = np.sum(dt_top * (gram_top @ dt_top), axis=0)
+            qt1, qt2 = _family_error_from_sq(qt_sq[: 4 * nc], qt_sq[4 * nc :], nc)
+            q_tail_top_1.append(qt1[:nc])
+            q_tail_top_1e.append(qt1[nc:])
+            q_tail_top_2.append(qt2)
+
+            dt_sub = d_c[s0_sub:s1_sub]
+            qs_sq = np.sum(dt_sub * (gram_sub @ dt_sub), axis=0)
+            qs1, qs2 = _family_error_from_sq(qs_sq[: 4 * nc], qs_sq[4 * nc :], nc)
+            q_tail_sub_1.append(qs1[:nc])
+            q_tail_sub_1e.append(qs1[nc:])
+            q_tail_sub_2.append(qs2)
+
+            res_tmp = q_m @ d_c
+            res_tmp -= fx_c
+            del fx_c
+            res_tmp *= res_tmp
+            res_sq_c = np.mean(res_tmp, axis=0)
+            del res_tmp, d_c
+            r1_c, r2_c = _family_error_from_sq(
+                res_sq_c[: 4 * nc], res_sq_c[4 * nc :], nc
+            )
+            res_r1_chunks.append(r1_c[:nc])
+            res_r1e_chunks.append(r1_c[nc:])
+            res_r2_chunks.append(r2_c)
+
+        e1_all = np.concatenate(e1_chunks + e1_exp_chunks)
+        e2_all = np.concatenate(e2_chunks)
+        fam_e = piece.w_k * max(float(e1_all.max()), float(e2_all.max()))
+        q1_top = np.concatenate(q_tail_top_1 + q_tail_top_1e)
+        q2_top = np.concatenate(q_tail_top_2)
+        g_top = max(
+            float(np.max(e1_all / np.sqrt(np.maximum(q1_top, 1.0e-300)))),
+            float(np.max(e2_all / np.sqrt(np.maximum(q2_top, 1.0e-300)))),
+        )
+        q1_sub = np.concatenate(q_tail_sub_1 + q_tail_sub_1e)
+        q2_sub = np.concatenate(q_tail_sub_2)
+        g_sub = max(
+            float(np.max(e1_all / np.sqrt(np.maximum(q1_sub, 1.0e-300)))),
+            float(np.max(e2_all / np.sqrt(np.maximum(q2_sub, 1.0e-300)))),
+        )
+        r1_all = np.concatenate(res_r1_chunks + res_r1e_chunks)
+        r2_all = np.concatenate(res_r2_chunks)
+        g_r = max(
+            float(np.max(e1_all / np.sqrt(np.maximum(r1_all, 1.0e-300)))),
+            float(np.max(e2_all / np.sqrt(np.maximum(r2_all, 1.0e-300)))),
+        )
+        return fam_e, e1_all, e2_all, (g_top, g_sub, g_r)
+
+    n_sched = len(_CANDIDATE_SCHEDULE)
+    first_hi_idx = next(
+        (i for i, (_, d) in enumerate(_CANDIDATE_SCHEDULE) if d >= 11), n_sched
+    )
+    cand_queue = list(range(n_sched))
+    jumped_to_hi = False
+
+    while cand_queue:
+        cand_idx = cand_queue.pop(0)
+        sides, deg = _CANDIDATE_SCHEDULE[cand_idx]
         nb = int(_DEG_NB[deg])
         box_lo, box_hi = _candidate_box_bounds(piece, sides)
         node_idx, node_xyz = node_query_fn(box_lo, box_hi)
@@ -987,154 +1137,11 @@ def _fit_single_cut_leaf(
             witness_dirs = witness_dirs[-3:]
             continue
 
-        # Full 48-direction family error test (chunked to bound per-worker scratch)
-        nd = len(_TEST_DIRECTIONS)
-        dir_chunk = 16
-        e1_chunks: list[np.ndarray] = []
-        e1_exp_chunks: list[np.ndarray] = []
-        e2_chunks: list[np.ndarray] = []
-        q_tail_top_1: list[np.ndarray] = []
-        q_tail_top_1e: list[np.ndarray] = []
-        q_tail_top_2: list[np.ndarray] = []
-        q_tail_sub_1: list[np.ndarray] = []
-        q_tail_sub_1e: list[np.ndarray] = []
-        q_tail_sub_2: list[np.ndarray] = []
-        res_r1_chunks: list[np.ndarray] = []
-        res_r1e_chunks: list[np.ndarray] = []
-        res_r2_chunks: list[np.ndarray] = []
-
-        s0_top, s1_top = int(_DEG_OFFS[deg]), int(_DEG_NB[deg])
-        s0_sub, s1_sub = int(_DEG_OFFS[deg - 1]), int(_DEG_NB[deg - 1])
-        gram_top = gram[s0_top:s1_top, s0_top:s1_top]
-        gram_sub = gram[s0_sub:s1_sub, s0_sub:s1_sub]
-
-        for d_start in range(0, nd, dir_chunk):
-            dirs_c = _TEST_DIRECTIONS[d_start : d_start + dir_chunk]
-            nc = len(dirs_c)
-            f1_x, f2_x = _eval_test_family(
-                piece, node_xyz, 1.0 / piece.leaf_h, body_scale, dirs_c
-            )
-            f1_y, f2_y = _eval_test_family(
-                piece, piece.points, 1.0 / piece.leaf_h, body_scale, dirs_c
-            )
-            fx_c = np.concatenate([f1_x, f2_x], axis=1)
-            del f1_x, f2_x
-            fy_c = np.concatenate([f1_y, f2_y], axis=1)
-            del f1_y, f2_y
-            d_c = q_mat.T @ fx_c
-            err_c = phi_y @ d_c
-            err_c -= fy_c
-            err_c *= err_c
-            sq_c = piece.weights @ err_c
-            del err_c, fy_c
-            e1_sq_c, e2_sq_c = _family_error_from_sq(
-                sq_c[: 4 * nc], sq_c[4 * nc :], nc
-            )
-            e1_c = np.sqrt(np.maximum(e1_sq_c, 0.0))
-            e2_c = np.sqrt(np.maximum(e2_sq_c, 0.0))
-            e1_chunks.append(e1_c[:nc])
-            e1_exp_chunks.append(e1_c[nc:])
-            e2_chunks.append(e2_c)
-
-            dt_top = d_c[s0_top:s1_top]
-            qt_sq = np.sum(dt_top * (gram_top @ dt_top), axis=0)
-            qt1, qt2 = _family_error_from_sq(qt_sq[: 4 * nc], qt_sq[4 * nc :], nc)
-            q_tail_top_1.append(qt1[:nc])
-            q_tail_top_1e.append(qt1[nc:])
-            q_tail_top_2.append(qt2)
-
-            dt_sub = d_c[s0_sub:s1_sub]
-            qs_sq = np.sum(dt_sub * (gram_sub @ dt_sub), axis=0)
-            qs1, qs2 = _family_error_from_sq(qs_sq[: 4 * nc], qs_sq[4 * nc :], nc)
-            q_tail_sub_1.append(qs1[:nc])
-            q_tail_sub_1e.append(qs1[nc:])
-            q_tail_sub_2.append(qs2)
-
-            res_tmp = q_mat @ d_c
-            res_tmp -= fx_c
-            del fx_c
-            res_tmp *= res_tmp
-            res_sq_c = np.mean(res_tmp, axis=0)
-            del res_tmp, d_c
-            r1_c, r2_c = _family_error_from_sq(
-                res_sq_c[: 4 * nc], res_sq_c[4 * nc :], nc
-            )
-            res_r1_chunks.append(r1_c[:nc])
-            res_r1e_chunks.append(r1_c[nc:])
-            res_r2_chunks.append(r2_c)
-
-        e1 = np.concatenate(e1_chunks + e1_exp_chunks)
-        e2 = np.concatenate(e2_chunks)
-        fam_err = piece.w_k * max(float(e1.max()), float(e2.max()))
-
-        def _tail_mults(
-            _e1: np.ndarray = e1,
-            _e2: np.ndarray = e2,
-            _q1_t: list[np.ndarray] = q_tail_top_1,
-            _q1e_t: list[np.ndarray] = q_tail_top_1e,
-            _q2_t: list[np.ndarray] = q_tail_top_2,
-            _q1_s: list[np.ndarray] = q_tail_sub_1,
-            _q1e_s: list[np.ndarray] = q_tail_sub_1e,
-            _q2_s: list[np.ndarray] = q_tail_sub_2,
-            _r1: list[np.ndarray] = res_r1_chunks,
-            _r1e: list[np.ndarray] = res_r1e_chunks,
-            _r2: list[np.ndarray] = res_r2_chunks,
-        ) -> tuple[float, float, float]:
-            q1_top = np.concatenate(_q1_t + _q1e_t)
-            q2_top = np.concatenate(_q2_t)
-            g_top = max(
-                float(np.max(_e1 / np.sqrt(np.maximum(q1_top, 1.0e-300)))),
-                float(np.max(_e2 / np.sqrt(np.maximum(q2_top, 1.0e-300)))),
-            )
-            q1_sub = np.concatenate(_q1_s + _q1e_s)
-            q2_sub = np.concatenate(_q2_s)
-            g_sub = max(
-                float(np.max(_e1 / np.sqrt(np.maximum(q1_sub, 1.0e-300)))),
-                float(np.max(_e2 / np.sqrt(np.maximum(q2_sub, 1.0e-300)))),
-            )
-            r1_all = np.concatenate(_r1 + _r1e)
-            r2_all = np.concatenate(_r2)
-            g_r = max(
-                float(np.max(_e1 / np.sqrt(np.maximum(r1_all, 1.0e-300)))),
-                float(np.max(_e2 / np.sqrt(np.maximum(r2_all, 1.0e-300)))),
-            )
-            return (g_top, g_sub, g_r)
-
-        def _compute_s_prime(
-            r_m: np.ndarray,
-            bl_m: np.ndarray,
-            bh_m: np.ndarray,
-            d_m: int,
-            iey_m: np.ndarray | None,
-            ip_w_m: np.ndarray | None,
-            ns_m: float,
-        ) -> tuple[np.ndarray, np.ndarray]:
-            if iey_m is None or ip_w_m is None:
-                iey_arr = _eval_interpolated_basis_on_leaf(
-                    piece.points, piece.leaf_lower, piece.leaf_h, bl_m, bh_m, d_m
-                )
-                iphi_m = sla.solve_triangular(
-                    r_m.T, iey_arr.T, lower=True, check_finite=False
-                ).T
-                del iey_arr
-                ip_w_arr = iphi_m * w_sqrt[:, None]
-            else:
-                ip_w_arr = ip_w_m
-            igram_m = _dsyrk_gram(ip_w_arr)
-            sp_arr = np.full(d_m + 1, ns_m, dtype=np.float64)
-            # Only degrees >= 8 experience aliasing on an 8^3 Gauss leaf
-            for d_cut in range(8, d_m + 1):
-                nb_d = int(_DEG_NB[d_cut])
-                ev_d = _sym_largest_eig(igram_m[:nb_d, :nb_d])
-                sp_arr[d_cut] = (
-                    piece.w_k
-                    * math.sqrt(ev_d)
-                    / (_FULL_LEAF_NOISE_UNIT * piece.leaf_h * piece.leaf_h)
-                )
-            return sp_arr, ip_w_arr
-
+        # Full 48-direction family error test (only for candidates passing screen)
+        fam_err, e1, e2, g_mults = _eval_full_48_family(
+            q_mat, phi_y, gram, node_xyz, deg
+        )
         if fam_err <= _FIT_TOLERANCE:
-            g_mults = _tail_mults()
             s_prime, ip_w = _compute_s_prime(
                 r_mat, bl, bh, deg, iey_cached, ip_w_cached, noise_s
             )
@@ -1159,9 +1166,6 @@ def _fit_single_cut_leaf(
             )
 
         if best_fallback is None or fam_err < best_fallback[0]:
-            s_prime_fb, _ = _compute_s_prime(
-                r_mat, bl, bh, deg, iey_cached, ip_w_cached, noise_s
-            )
             best_fallback = (
                 fam_err,
                 cand_idx,
@@ -1173,11 +1177,16 @@ def _fit_single_cut_leaf(
                 r_mat,
                 s_ratio,
                 noise_s,
-                s_prime_fb,
-                fam_err,
-                _tail_mults(),
+                g_mults,
             )
+        # Box 0 well-conditioned but degree-9 approximation failed: jump to deg 11+
+        if cand_idx == 0 and not jumped_to_hi and first_hi_idx < n_sched:
+            jumped_to_hi = True
+            hi_part = [i for i in cand_queue if i >= first_hi_idx]
+            lo_part = [i for i in cand_queue if i < first_hi_idx]
+            cand_queue = hi_part + lo_part
         # Update 3-direction witness list
+        nd = len(_TEST_DIRECTIONS)
         worst_d = (
             int(np.argmax(e1)) % nd
             if float(e1.max()) >= float(e2.max())
@@ -1189,7 +1198,7 @@ def _fit_single_cut_leaf(
     if best_fallback is None:
         return None
     (
-        _,
+        fam_err,
         cand_idx,
         deg,
         bl,
@@ -1199,16 +1208,9 @@ def _fit_single_cut_leaf(
         r_mat,
         s_ratio,
         noise_s,
-        s_prime,
-        fam_err,
         g_mults,
     ) = best_fallback
-    iey = _eval_interpolated_basis_on_leaf(
-        piece.points, piece.leaf_lower, piece.leaf_h, bl, bh, deg
-    )
-    iphi_y = sla.solve_triangular(r_mat.T, iey.T, lower=True, check_finite=False).T
-    del iey
-    ip_w = iphi_y * w_sqrt[:, None]
+    s_prime, ip_w = _compute_s_prime(r_mat, bl, bh, deg, None, None, noise_s)
     return _finalize_fit_record(
         leaf_idx=leaf_idx,
         deg=deg,

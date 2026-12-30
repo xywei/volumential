@@ -645,8 +645,8 @@ def evaluate_normal_hybrid_leaves(
 # ---------------------------------------------------------------------------
 
 
-def surface_fingerprint(surface: ParametricSurface3D) -> str:
-    """Return a deterministic SHA-256 fingerprint of *surface*'s geometry."""
+def _legacy_v1_surface_fingerprint(surface: ParametricSurface3D) -> str:
+    """Return the legacy version-1 SHA-256 fingerprint for saved-file compat."""
     h = hashlib.sha256()
     h.update(surface.kind.encode("utf-8"))
     h.update(np.ascontiguousarray(surface.center, dtype=np.float64).tobytes())
@@ -658,6 +658,11 @@ def surface_fingerprint(surface: ParametricSurface3D) -> str:
     )
     h.update(np.float64(surface.orientation_sign).tobytes())
     return h.hexdigest()
+
+
+def surface_fingerprint(surface: ParametricSurface3D) -> str:
+    """Return a deterministic SHA-256 fingerprint of *surface*'s geometry."""
+    return surface.geometry_fingerprint()
 
 
 def save_extension_geometry(
@@ -906,7 +911,11 @@ def load_extension_geometry(
     with np.load(str(src), allow_pickle=False) as data:
         stored_fp = bytes(data["surface_fp"].tolist()).decode("ascii")
         expected_fp = surface_fingerprint(surface)
-        if stored_fp != expected_fp:
+        fmt_ver = int(data["format_version"][0]) if "format_version" in data else 1
+        valid_fps = {expected_fp}
+        if fmt_ver == 1:
+            valid_fps.add(_legacy_v1_surface_fingerprint(surface))
+        if stored_fp not in valid_fps:
             raise ValueError(
                 "Cached extension geometry does not match the provided surface"
             )
