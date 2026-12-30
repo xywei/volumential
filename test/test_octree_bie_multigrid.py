@@ -2610,16 +2610,17 @@ def test_laplace_thin_gap_1e3_all_orders_flat_convergence() -> None:
 
 
 def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
-    """All 15 OMG-BIE Loopty kernels discharge across c/opencl/wasm + AOT."""
+    """All 15 polyhedral + 19 LIR OMG-BIE kernels & bounded 2-fn AOT manifest."""
     from pathlib import Path
 
     from lanky.ledger import Status
     from loopty import Kernel as LooptyKernel
+    from loopty.runtime import get_num_threads
 
     from volumential.fmm import _omg_bie_kernels as omg_k
 
-    # 1. Multi-target schedule discharge & exhaustiveness across all 15 kernels
-    checked: set[str] = set()
+    # 1. Multi-target schedule discharge across all 15 polyhedral kernels
+    checked_poly: set[str] = set()
     for kind, base_kern in omg_k._OMG_BIE_KERNELS.items():
         for target in ("c", "opencl", "wasm"):
             sched = omg_k.omg_bie_schedule(kind, "<f8", target=target)
@@ -2628,13 +2629,16 @@ def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
                 assert fact.status is not Status.REFUTED, (kind, target, fact)
                 if fact.kind != "assumption":
                     assert fact.status is Status.DECIDED, (kind, target, fact)
-        checked.add(base_kern.__name__)
+        checked_poly.add(base_kern.__name__)
+    checked_lir = {k.__name__ for k in omg_k._OMG_LIR_KERNELS.values()}
     discovered = {
         obj.__name__
         for obj in vars(omg_k).values()
         if isinstance(obj, LooptyKernel)
     }
-    assert discovered == checked and len(checked) == 15
+    assert len(checked_poly) == 15
+    assert len(checked_lir) == 19
+    assert discovered == (checked_poly | checked_lir)
 
     # 2. Differential NumPy parity for representative Loopty kernels
     rng = np.random.default_rng(7)
@@ -2673,18 +2677,74 @@ def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
     ref_v[idx_u] = 0.7 * d_inv * rhs_v[idx_u]
     assert _rel_l2(out_v, ref_v) < 1e-14
 
-    # 3. SHA-256 verified AOT external helper library manifest
+    # 3. Single-cc StageBundle + bounded 2-fn SHA-256 verified AOT manifest
     lib = omg_k.load_omg_bie_aot_helpers()
     assert lib is not None
+    assert lib.stage_bundle is not None
+    assert lib.stage_bundle.cc_invocations <= 1
+    assert set(lib.stage_bundle.names) == set(omg_k._OMG_LIR_KERNELS)
     assert (Path(lib.path).parent / "manifest.json").is_file()
     manifest = lib.manifest
     assert manifest is not None
     assert manifest.zero_loopy and manifest.zero_python_runtime
-    assert len(manifest.external_functions) == 22
+    ext_names = {fn.name for fn in manifest.external_functions}
+    assert ext_names == {
+        "mg_extract_leaf_curl_csr_f64",
+        "mg_batched_leaf_topo_bfs_i32",
+    }
+    assert ext_names == set(omg_k.EXTERNAL_C_HELPER_RATIONALE)
     assert all(
         fn.evidence == "external-c-unverified"
         for fn in manifest.external_functions
     )
+
+    # 4. Runtime OpenMP thread control via loopty.runtime.set_num_threads
+    orig_nt = get_num_threads()
+    try:
+        omg_k.set_omg_omp_threads(2)
+        assert get_num_threads() == 2
+    finally:
+        omg_k.set_omg_omp_threads(orig_nt)
+
+    # 5. loopty.linalg uniform small-block inversion & RAS solve parity
+    k_u = 6
+    n_u = 5
+    mats_spd = np.empty((n_u, k_u, k_u), dtype=np.float64)
+    for bi in range(n_u):
+        a = rng.standard_normal((k_u, k_u))
+        mats_spd[bi] = a @ a.T + 2.0 * np.eye(k_u)
+    inv_out = np.empty_like(mats_spd)
+    flags = np.full(n_u, -1, dtype=np.int32)
+    sizes_u = np.full(n_u, k_u, dtype=np.int64)
+    offs_u = np.arange(n_u, dtype=np.int64) * (k_u * k_u)
+    lib.mg_batch_invert_blocks_f64(
+        n_u, sizes_u, offs_u, mats_spd.ravel(), inv_out.ravel(), flags, 1, 1
+    )
+    assert np.all(flags == 0)
+    for bi in range(n_u):
+        assert _rel_l2(inv_out[bi], np.linalg.inv(mats_spd[bi])) < 1e-13
+
+    # Uniform RAS own rows via loopty.linalg.small_lu_solve
+    own_s = np.full(n_u, 1, dtype=np.int64)
+    own_e = np.full(n_u, 4, dtype=np.int64)
+    out_offs = np.arange(n_u, dtype=np.int64) * (3 * k_u)
+    ras_out = np.empty((n_u, 3, k_u), dtype=np.float64)
+    flags_r = np.full(n_u, -1, dtype=np.int32)
+    lib.mg_batch_ras_own_rows_f64(
+        n_u,
+        sizes_u,
+        own_s,
+        own_e,
+        offs_u,
+        out_offs,
+        mats_spd.ravel(),
+        ras_out.ravel(),
+        flags_r,
+        1,
+    )
+    assert np.all(flags_r == 0)
+    for bi in range(n_u):
+        assert _rel_l2(ras_out[bi], np.linalg.inv(mats_spd[bi])[1:4, :]) < 1e-13
 
 
 def test_thin_gap_sinh_quadrature_mismatch_warning_and_cut_coarse_rank() -> None:
