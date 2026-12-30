@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
+import inspect
 import stat
+import sys
 
 import numpy as np
 import pytest
@@ -32,6 +37,75 @@ def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     """Compute relative L2 error with a zero-safe denominator."""
     denom = float(np.linalg.norm(b))
     return float(np.linalg.norm(a - b) / max(1.0e-30, denom))
+
+
+def _release_classical_kernel_ir_and_caches() -> None:
+    """Release heavy Loopty kernel IR / ISL graphs and operator caches between tests.
+
+    Compiled native shared libraries remain warm in Loopty's on-disk cache and
+    the SHA-256 verified classical AOT library holder, while evicting traced
+    ``Term`` / ``islpy`` C-heap graphs and 3D M2M/M2L operator caches prevents
+    monotonic multi-GiB RSS growth across the 36 tests in this module.
+    """
+    from loopty.ir.kernel import Kernel as LooptyKernel
+
+    for mod_name in (
+        "volumential.fmm._classical_kernels",
+        "volumential.fmm._adaptive_fmm_kernels",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        for obj in list(vars(mod).values()):
+            if isinstance(obj, LooptyKernel):
+                for spec in list(getattr(obj, "_specializations", {}).values()):
+                    for attr in ("_term", "_facts", "_lir_lowered_cache"):
+                        with contextlib.suppress(Exception):
+                            setattr(spec, attr, None)
+                with contextlib.suppress(Exception):
+                    obj._specializations.clear()
+                for attr in ("_term", "_facts", "_lir_lowered_cache"):
+                    with contextlib.suppress(Exception):
+                        setattr(obj, attr, None)
+
+    prefixes = (
+        "volumential.fmm.classical_kernels_native",
+        "volumential.fmm.adaptive_native_fmm",
+        "volumential.fmm._classical_kernels",
+        "volumential.fmm._adaptive_fmm_kernels",
+        "loopty.verify.decided",
+        "loopty.backends.build_cache",
+        "loopty.ir.flow",
+        "loopty.schedule.space",
+    )
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith(prefixes):
+            continue
+        for attr_name, obj in list(vars(mod).items()):
+            if inspect.getattr_static(obj, "cache_clear", None) is not None:
+                cc = getattr(obj, "cache_clear", None)
+                if callable(cc):
+                    with contextlib.suppress(Exception):
+                        cc()
+            elif attr_name in (
+                "_KNOWN",
+                "_MEMORY_CACHE",
+                "_TERM_DIGEST_CACHE",
+            ) and isinstance(obj, dict):
+                with contextlib.suppress(Exception):
+                    obj.clear()
+
+    gc.collect()
+    if sys.platform == "linux":
+        with contextlib.suppress(Exception):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+@pytest.fixture(autouse=True)
+def _release_classical_memory_after_test():
+    """Keep per-worker RSS bounded across heavy 3D classical FMM tests."""
+    yield
+    _release_classical_kernel_ir_and_caches()
 
 
 def _clustered_points(dim: int, n: int, seed: int) -> np.ndarray:

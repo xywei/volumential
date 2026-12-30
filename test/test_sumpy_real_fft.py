@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,7 +12,6 @@ import pytest
 from _opencl_test_utils import create_fp64_context_or_skip
 from test_wave9c_native_fmm import (
     _build_mesh,
-    _cl_ctx_queue,
     _make_sumpy_point_wrangler,
     _rel_l2,
     _smooth_density,
@@ -35,6 +36,21 @@ from volumential.fmm.native_driver import drive_native_fmm_batch
 from volumential.mesh.meshgen import MeshGen2D, build_geometry_info
 
 
+@lru_cache(maxsize=1)
+def _cl_ctx_queue() -> tuple[cl.Context, cl.CommandQueue]:
+    """Create a module-shared FP64 OpenCL context and command queue."""
+    ctx = create_fp64_context_or_skip()
+    return ctx, cl.CommandQueue(ctx)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _clear_real_fft_cl_cache():
+    """Release the module-shared OpenCL context/queue on teardown."""
+    yield
+    _cl_ctx_queue.cache_clear()
+    gc.collect()
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
 def test_wrangler_fft_m2l_stays_complex(monkeypatch, dtype) -> None:
     """FFT M2L buffers are complex even where Sumpy would use real FFTs.
@@ -44,8 +60,7 @@ def test_wrangler_fft_m2l_stays_complex(monkeypatch, dtype) -> None:
     of backend is forced here, no VkFFT kernel runs, so this covers machines
     where Sumpy would fall back to its loopy FFT.
     """
-    ctx = create_fp64_context_or_skip()
-    queue = cl.CommandQueue(ctx)
+    ctx, queue = _cl_ctx_queue()
     knl = sk.LaplaceKernel(2)
     mesh = MeshGen2D(2, 3, a=-1.0, b=1.0, queue=queue)
     _, _, _, trav = build_geometry_info(ctx, queue, 2, 2, mesh, a=-1.0, b=1.0)

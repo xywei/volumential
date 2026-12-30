@@ -1303,9 +1303,46 @@ def test_strict_acyclic_package_layering_and_no_cross_imports() -> None:
                         violations.append((str(py_path.relative_to(pkg_root)), mod))
     assert not violations, f"package layering violations: {violations}"
 
-    # Verify windowed_rke is self-contained (zero self/circular imports)
-    wrke_mods = _imported_modules(pkg_root / "tables" / "windowed_rke.py")
-    assert "volumential.tables.windowed_rke" not in wrke_mods
+    # Verify windowed_rke subpackage is self-contained with an acyclic import DAG
+    wrke_dir = pkg_root / "tables" / "windowed_rke"
+    assert wrke_dir.is_dir(), f"expected windowed_rke subpackage at {wrke_dir}"
+    wrke_files = sorted(wrke_dir.glob("*.py"))
+    assert wrke_files, f"expected Python modules under {wrke_dir}"
+    wrke_prefix = "volumential.tables.windowed_rke"
+    wrke_stems = {p.stem for p in wrke_files}
+    wrke_graph: dict[str, set[str]] = {}
+    for py_path in wrke_files:
+        mods = _imported_modules(py_path)
+        stem = py_path.stem
+        if stem != "__init__":
+            assert wrke_prefix not in mods, (
+                f"{py_path.relative_to(pkg_root)} imports {wrke_prefix}"
+            )
+            assert f"{wrke_prefix}.{stem}" not in mods, (
+                f"{py_path.relative_to(pkg_root)} imports itself"
+            )
+        deps: set[str] = set()
+        for mod in mods:
+            if mod.startswith(wrke_prefix + "."):
+                sub = mod.split(".")[3]
+                if sub in wrke_stems and sub != stem:
+                    deps.add(sub)
+        wrke_graph[stem] = deps
+
+    state: dict[str, int] = {}
+
+    def _visit_wrke(node: str) -> None:
+        state[node] = 1
+        for nxt in sorted(wrke_graph[node]):
+            st = state.get(nxt, 0)
+            assert st != 1, f"circular import in windowed_rke: {node} -> {nxt}"
+            if st == 0:
+                _visit_wrke(nxt)
+        state[node] = 2
+
+    for node in sorted(wrke_graph):
+        if state.get(node, 0) == 0:
+            _visit_wrke(node)
 
 
 @pytest.mark.parametrize("dtype", [np.int32, np.int64, np.uint32])

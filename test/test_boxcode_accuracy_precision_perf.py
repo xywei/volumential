@@ -370,11 +370,20 @@ def test_3d_adaptive_high_order_compressed_matches_plain(
     _malloc_trim()
 
 
+@pytest.mark.full_accuracy
 @pytest.mark.slow
 def test_3d_adaptive_q16_compressed_matches_plain_exact(
     fp64_queue, shared_table_cache
 ) -> None:
-    """Adaptive 43-leaf ``q=16, tol=1e-8`` compressed tables match plain tables."""
+    """Adaptive 43-leaf ``q=16, tol=1e-8`` compressed tables match plain tables.
+
+    Gated under ``full_accuracy`` because building and unpacking dense
+    ``q=16`` (``4096 x 4096``) 3D adaptive plain and compressed tables peaks
+    above 9-11 GiB RSS on a single worker, exceeding 16 GiB multi-worker CI
+    runners; ``q=16`` ``deg_H=43`` basis conditioning, ``q=12`` adaptive
+    compressed-vs-plain parity, and uniform ``8^3`` ``q=16`` ``tol=1e-12``
+    accuracy all run in the default suite.
+    """
     import pyopencl.array as cla
     import sumpy.kernel as sk
 
