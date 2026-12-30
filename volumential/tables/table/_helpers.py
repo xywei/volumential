@@ -68,7 +68,11 @@ DUFFY_BUILD_ROUTINGS = (
 )
 
 #: Revision of the DuffyRadial builders recorded on tables and cache payloads.
-DUFFY_BUILDER_REVISION = 2
+DUFFY_BUILDER_REVISION = 3
+
+#: Default constant-density row-sum relative tolerance above which a Duffy
+#: table build emits a :class:`UserWarning` in double precision.
+DUFFY_ROW_SUM_WARN_TOL = 1e-10
 
 EXTERNAL_TABLE_BUILD_METHOD = "ExternalAssembly"
 
@@ -300,6 +304,60 @@ def _kernel_uses_target_minus_source_displacement(kernel):
     return kernel is not None and _is_sumpy_kernel_like(kernel)
 
 
+def default_duffy_quad_orders(
+    dim: int, quad_order: int, *, radial_rule: str = "tanh-sinh-fast"
+) -> tuple[int, int]:
+    """Return order-adaptive ``(regular_quad_order, radial_quad_order)`` defaults.
+
+    At higher Gauss--Legendre basis orders *quad_order*, outer nodes approach
+    the box boundary at distance :math:`O(1 / q^2)`, creating narrow peaks in
+    both the angular/simplex and radial Duffy integrands for self and
+    face-adjacent targets.  Scaling the default quadrature orders with
+    ``(dim, quad_order)`` keeps default Duffy tables accurate across orders
+    without penalizing low-order builds.  For ``radial_rule="tanh-sinh"``,
+    automatic radial orders stay within the supported :mod:`mpmath` level
+    limit.
+    """
+    d = int(dim)
+    q = max(1, int(quad_order))
+    if d == 1:
+        reg, rad = 2, (41 if q <= 4 else max(61, 10 * q + 1))
+    elif d == 2:
+        if q <= 1:
+            reg, rad = 20, 61
+        elif q == 2:
+            reg, rad = 32, 101
+        elif q == 3:
+            reg, rad = 40, 121
+        elif q == 4:
+            reg, rad = 48, 161
+        elif q == 5:
+            reg, rad = 56, 181
+        elif q <= 8:
+            reg, rad = 60, 201
+        else:
+            reg, rad = 8 * q, 20 * q + 41
+    elif d == 3:
+        if q <= 1:
+            reg, rad = 16, 61
+        elif q == 2:
+            reg, rad = 20, 81
+        elif q == 3:
+            reg, rad = 28, 121
+        elif q == 4:
+            reg, rad = 32, 141
+        else:
+            reg, rad = min(48, 24 + 2 * q), min(201, 101 + 10 * q)
+    else:
+        reg, rad = max(20, 8 * q), max(61, 20 * q + 41)
+
+    if str(radial_rule) == "tanh-sinh":
+        # mpmath tanh-sinh uses level = max(3, radial_quad_order // 5) with a
+        # hard cap of level 16; order 61 already reaches level 12.
+        rad = min(rad, 61)
+    return (reg, rad)
+
+
 @dataclass(frozen=True)
 class DuffyBuildConfig:
     """Quadrature settings for one Duffy near-field table build.
@@ -307,12 +365,65 @@ class DuffyBuildConfig:
     Carries a build's accuracy knobs from the caller to
     :meth:`NearFieldInteractionTable.build_table_via_duffy_radial`: radial
     rule and order, regular (angular/tensor) order, and mpmath working precision.
+    Leaving *regular_quad_order* or *radial_quad_order* as ``None`` (or
+    ``"auto"``) selects order-adaptive defaults for ``(dim, quad_order)`` via
+    :func:`default_duffy_quad_orders`.
     """
 
     radial_rule: str = "tanh-sinh-fast"
-    regular_quad_order: object = 20
-    radial_quad_order: object = 61
+    regular_quad_order: object = None
+    radial_quad_order: object = None
     mp_dps: int = 50
+
+    def resolve(self, dim: int, quad_order: int) -> DuffyBuildConfig:
+        """Return a concrete config with integer orders for *(dim, quad_order)*."""
+        def_reg, def_rad = default_duffy_quad_orders(
+            int(dim), int(quad_order), radial_rule=str(self.radial_rule)
+        )
+        reg = (
+            def_reg
+            if _is_auto_quad_order(self.regular_quad_order)
+            else int(self.regular_quad_order)  # type: ignore[arg-type]
+        )
+        rad = (
+            def_rad
+            if _is_auto_quad_order(self.radial_quad_order)
+            else int(self.radial_quad_order)  # type: ignore[arg-type]
+        )
+        return DuffyBuildConfig(
+            radial_rule=str(self.radial_rule),
+            regular_quad_order=reg,
+            radial_quad_order=rad,
+            mp_dps=int(self.mp_dps),
+        )
+
+    def cache_key(
+        self, dim: int | None = None, quad_order: int | None = None
+    ) -> tuple[str, int | None, int | None, int]:
+        """Return a hashable cache key encoding the Duffy quadrature rule.
+
+        When both *dim* and *quad_order* are given, ``None`` / ``"auto"``
+        orders are resolved to their concrete integer defaults first.
+        """
+        if dim is not None and quad_order is not None:
+            resolved = self.resolve(dim, quad_order)
+            return (
+                str(resolved.radial_rule),
+                int(resolved.regular_quad_order),  # type: ignore[arg-type]
+                int(resolved.radial_quad_order),  # type: ignore[arg-type]
+                int(resolved.mp_dps),
+            )
+        reg = (
+            None
+            if _is_auto_quad_order(self.regular_quad_order)
+            else int(self.regular_quad_order)  # type: ignore[arg-type]
+        )
+        rad = (
+            None
+            if _is_auto_quad_order(self.radial_quad_order)
+            else int(self.radial_quad_order)  # type: ignore[arg-type]
+        )
+        return (str(self.radial_rule), reg, rad, int(self.mp_dps))
 
 
 @dataclass(frozen=True)

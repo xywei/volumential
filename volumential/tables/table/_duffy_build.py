@@ -22,6 +22,7 @@ from volumential.mesh.lagrange import (
     barycentric_lagrange_weights,
     evaluate_lagrange_basis_1d,
 )
+from volumential.tables.orbits import canonicalize_entries
 from volumential.tables.table._duffy_kernels import (
     _compile_duffy_quad_accum_native_c,
     _get_duffy_kernel_evaluator,
@@ -31,6 +32,7 @@ from volumential.tables.table._helpers import (
     _DUFFY_CHUNK_MAX_EVALS,
     _DUFFY_PROGRESS_STAGES,
     DUFFY_NO_FALLBACK_ENV_VAR,
+    DUFFY_ROW_SUM_WARN_TOL,
     DuffyBuildConfig,
     _duffy_fallback_is_disabled,
     _is_sumpy_kernel_like,
@@ -674,11 +676,221 @@ def _build_table_via_duffy_radial_scalar_impl(
             self.kernel_func = prev_fn
 
 
+def _select_row_sum_check_targets(self) -> list[tuple[int, int]]:
+    """Return representative worst-case ``(case_id, target_point_index)`` pairs."""
+    dim = int(self.dim)
+    vec_to_id = {
+        tuple(int(c) for c in vec): idx
+        for idx, vec in enumerate(self.interaction_case_vecs)
+    }
+    if dim == 1:
+        candidates = [(0,), (4,), (3,)]
+    elif dim == 2:
+        candidates = [(0, 0), (4, 0), (3, 1), (4, 4)]
+    elif dim == 3:
+        candidates = [(0, 0, 0), (4, 0, 0), (3, 1, 1)]
+    else:
+        candidates = [tuple([0] * dim)]
+
+    selected: list[tuple[int, int]] = []
+    for cand in candidates:
+        cid = vec_to_id.get(cand)
+        if cid is not None:
+            selected.append((cid, 0))
+    if not selected and self.n_cases > 0 and self.n_q_points > 0:
+        selected.append((0, 0))
+    return selected
+
+
+def _table_row_sum_for_target(self, case_id: int, target_point_index: int):
+    """Sum all source-mode entries for *(case_id, target_point_index)*."""
+    full_ids = (
+        np.int64(case_id) * np.int64(self.n_pairs)
+        + np.arange(self.n_q_points, dtype=np.int64) * np.int64(self.n_q_points)
+        + np.int64(target_point_index)
+    )
+    if not self.table_data_is_symmetry_reduced:
+        vals = np.asarray(self._data)[full_ids]
+    else:
+        structure = self._get_orbit_structure()
+        if structure is not None:
+            reps, signs = canonicalize_entries(structure, full_ids)
+            vals = signs.astype(self.dtype, copy=False) * (
+                self.get_entry_data_for_full_indices(reps)
+            )
+        else:
+            vals = np.array(
+                [self.get_entry_data(int(eid)) for eid in full_ids],
+                dtype=self.dtype,
+            )
+    acc = np.complex128 if np.iscomplexobj(vals) else np.float64
+    return acc(np.sum(vals, dtype=acc))
+
+
+def _reference_constant_density_integral(
+    self,
+    target_point: np.ndarray,
+    kfunc,
+    t_minus_s: bool,
+    ref_node_data: dict,
+    acc_dt: np.dtype,
+):
+    """Evaluate ``int_{[0, extent]^d} K(target, y) dy`` via refined Duffy nodes."""
+    extent = float(self.source_box_extent)
+    tgt = np.asarray(target_point, dtype=np.float64)
+    decomp = np.clip(tgt, 0.0, extent)
+    svecs = np.asarray(ref_node_data["sign_vectors"], dtype=np.float64)
+    cone_u = np.asarray(ref_node_data["cone_u"], dtype=np.float64)
+    cone_jac = np.asarray(ref_node_data["cone_jac_base"], dtype=np.float64)
+
+    total = np.complex128(0.0) if acc_dt.kind == "c" else np.float64(0.0)
+    for svec in svecs:
+        lens = np.where(svec < 0.0, decomp, extent - decomp)
+        if np.any(lens <= 0.0):
+            continue
+        orth_vol = float(np.prod(lens))
+        disp_axes = []
+        r2 = np.zeros(cone_u.shape[1], dtype=np.float64)
+        for ax in range(self.dim):
+            q_ax = decomp[ax] + (svec[ax] * lens[ax]) * cone_u[ax]
+            d_ax = (tgt[ax] - q_ax) if t_minus_s else (q_ax - tgt[ax])
+            disp_axes.append(d_ax)
+            r2 += d_ax * d_ax
+        active = r2 > 0.0
+        if not np.any(active):
+            continue
+        raw_k = kfunc(*(d_ax[active] for d_ax in disp_axes))
+        kvals = np.broadcast_to(
+            np.asarray(raw_k), (int(np.count_nonzero(active)),)
+        )
+        if np.issubdtype(acc_dt, np.floating) and np.iscomplexobj(kvals):
+            kvals = np.real(kvals)
+        w_act = (orth_vol * cone_jac)[active]
+        total += np.sum(kvals.astype(acc_dt, copy=False) * w_act)
+    return total
+
+
+def _check_duffy_row_sum_consistency_impl(
+    self,
+    radial_rule,
+    regular_quad_order,
+    radial_quad_order,
+    mp_dps,
+    kernel_kwargs=None,
+) -> float | None:
+    """Verify constant-density row sums against refined Duffy quadrature.
+
+    Because the tensor-product Lagrange source basis satisfies
+    ``sum_m L_m(y) == 1`` identically on ``[0, extent]^dim``, the row sum
+    over source modes for any target equals the constant-density kernel
+    integral ``int K(target, y) dy``.  Emits a :class:`UserWarning` when
+    representative worst-case targets disagree by more than
+    :data:`DUFFY_ROW_SUM_WARN_TOL` (or ``1e-4`` for single-precision tables).
+    """
+    self.last_duffy_row_sum_error = None
+    if (
+        self.dim not in (1, 2, 3)
+        or self.n_q_points <= 0
+        or radial_rule == "adaptive"
+    ):
+        return None
+
+    targets = _select_row_sum_check_targets(self)
+    if not targets:
+        return None
+
+    if self.integral_knl is not None and _is_sumpy_kernel_like(self.integral_knl):
+        kfunc = _get_duffy_kernel_evaluator(
+            self.integral_knl, self.dim, kernel_kwargs
+        )
+        kname = self.integral_knl.__class__.__name__
+    elif self.kernel_func is not None:
+        kfunc = self.kernel_func
+        kname = getattr(self.kernel_func, "__name__", "<kernel_func>")
+    else:
+        return None
+
+    reg_i = int(regular_quad_order)
+    rad_i = int(radial_quad_order)
+    if self.dim == 1:
+        ref_reg = 2
+        ref_rad = max(rad_i + 60, int(1.5 * rad_i), 121)
+    elif self.dim == 2:
+        ref_reg = max(reg_i + 16, int(1.5 * reg_i), 48)
+        ref_rad = max(rad_i + 60, int(1.5 * rad_i), 161)
+    else:
+        ref_reg = max(reg_i + 8, int(1.35 * reg_i), 24)
+        ref_rad = max(rad_i + 40, int(1.35 * rad_i), 101)
+
+    ref_node_data = self._get_duffy_radial_node_data(
+        "tanh-sinh-fast", ref_reg, ref_rad, mp_dps
+    )
+    t_minus_s = _kernel_uses_target_minus_source_displacement(self.integral_knl)
+    acc_dt = np.dtype(self._get_batched_accumulation_dtype())
+
+    _, stored_vals = self.get_reduced_table_data()
+    has_nonfinite_table = bool(
+        stored_vals.size > 0 and not np.all(np.isfinite(stored_vals))
+    )
+    finite_vals = (
+        stored_vals[np.isfinite(stored_vals)]
+        if stored_vals.size > 0
+        else stored_vals
+    )
+    table_scale = (
+        float(np.max(np.abs(finite_vals))) if finite_vals.size > 0 else 1.0
+    )
+    if not np.isfinite(table_scale) or table_scale == 0.0:
+        table_scale = 1.0
+
+    case_targets = self._get_case_target_points()
+    max_rel_err = float("inf") if has_nonfinite_table else 0.0
+    for case_id, t_idx in targets:
+        row_sum = _table_row_sum_for_target(self, case_id, t_idx)
+        tgt_pt = case_targets[:, case_id, t_idx]
+        try:
+            ref_val = _reference_constant_density_integral(
+                self, tgt_pt, kfunc, t_minus_s, ref_node_data, acc_dt
+            )
+        except (TypeError, ValueError):
+            if self.integral_knl is None:
+                return None
+            raise
+        if not (np.isfinite(row_sum) and np.isfinite(ref_val)):
+            max_rel_err = float("inf")
+            continue
+        denom = max(table_scale, float(abs(ref_val)), 1e-30)
+        rel_err = float(abs(row_sum - ref_val)) / denom
+        if not np.isfinite(rel_err):
+            max_rel_err = float("inf")
+        else:
+            max_rel_err = max(max_rel_err, rel_err)
+
+    self.last_duffy_row_sum_error = max_rel_err
+    real_dt = np.real(np.empty(0, dtype=self.dtype)).dtype
+    warn_tol = (
+        DUFFY_ROW_SUM_WARN_TOL if np.finfo(real_dt).eps <= 1e-12 else 1e-4
+    )
+    if max_rel_err > warn_tol:
+        warnings.warn(
+            f"Duffy table constant-density row-sum self-check failed for "
+            f"{kname} (dim={self.dim}, q={self.quad_order}, "
+            f"regular_quad_order={reg_i}, radial_quad_order={rad_i}): "
+            f"max relative row-sum discrepancy {max_rel_err:.2e} exceeds "
+            f"threshold {warn_tol:.1e}. Increase regular_quad_order and/or "
+            f"radial_quad_order in DuffyBuildConfig (or leave them unset for "
+            f"order-adaptive defaults).",
+            UserWarning,
+            stacklevel=3,
+        )
+    return max_rel_err
+
+
 def build_table_via_duffy_radial_impl(
     self,
     radial_rule="tanh-sinh-fast",
-    regular_quad_order=20,
-    radial_quad_order=61,
+    regular_quad_order=None,
+    radial_quad_order=None,
     mp_dps=50,
     queue=None,
     cl_ctx=None,
@@ -832,7 +1044,19 @@ def build_table_via_duffy_radial_impl(
         else:
             ret = _run_scalar("scalar", "Scalar DuffyRadial build is not supported")
 
+    self.duffy_build_config = cfg
+    t_check0 = time.perf_counter()
+    self._check_duffy_row_sum_consistency(
+        cfg.radial_rule,
+        int(cfg.regular_quad_order),
+        int(cfg.radial_quad_order),
+        cfg.mp_dps,
+        kernel_kwargs=kkw,
+    )
+    check_s = time.perf_counter() - t_check0
+
     if self.last_duffy_build_timings is not None:
+        self.last_duffy_build_timings["row_sum_check_s"] = check_s
         self.last_duffy_build_timings["normalizer_s"] = nmlz_s
         self.last_duffy_build_timings["total_with_normalizer_s"] = (
             self.last_duffy_build_timings["total_s"] + nmlz_s
