@@ -123,8 +123,9 @@ __all__ = [
     "EvenPowerChannel",
 ]
 
-#: The highest exponent of the distance the channels of this module build, the
-#: highest one measured against high-precision references.
+#: The highest exponent of the distance the channels of this module build.  Up to
+#: it, rows were measured against high-precision references (in 3D the odd powers,
+#: to 9) and even powers against exact integration.
 HIGHEST_POWER = 10
 
 #: The biharmonic normalizations, as :class:`sumpy.kernel.BiharmonicKernel`

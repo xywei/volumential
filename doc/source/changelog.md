@@ -21,8 +21,9 @@ Tables and numerics
 : Identity tables of the powers of the distance.
   {func}`~volumential.tables.identity.layout.build_identity_table` builds $r^p$ up to
   $p = 10$ in 3D and $r^p \log r$ and $r^p$ for even $p \le 10$ in 2D, by the names
-  `"Power<p>"` and `"PowerLog<p>"`. Differences from 80-bit reference entries at orders
-  3, 4 and 8 are at most 2.1e-14 of the largest entry of the table.
+  `"Power<p>"` and `"PowerLog<p>"`. Differences from a sample of 80-bit reference
+  entries at orders 3, 4 and 8 are at most 2.1e-14 of the largest entry of the table;
+  over every entry of the 3D table of $1/r$ at order 4 the largest one is 1.0e-13.
 
 : [#477](https://github.com/xywei/volumential/pull/477): compiled calls that are
   checked once ({ref}`bound-calls`). With compiled C the

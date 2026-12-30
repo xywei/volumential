@@ -711,10 +711,15 @@ reduction: every row takes a tensor Gauss rule of $\lfloor (q + s)/2 \rfloor + 1
 per axis, which is exact.
 
 A power grows away from the box, so its Gauss rows ask for a truncation error smaller
-by a factor of 2 for each power above that of the biharmonic kernel. Against entries
-of 80-bit accuracy at orders 3, 4 and 8, at targets of every neighbour class and on
-the boundary, the largest difference is 2.1e-14 of the largest entry of the table,
-and 2.0e-13 of the largest entry of the target's own row.
+by a factor of 2 for each power above that of the biharmonic kernel. This is a
+margin: at looser targets, from 1e-4 to 1e-12, rows of the powers up to 10 met them
+without it too. Against entries
+of 80-bit accuracy at orders 3, 4 and 8, about 120 to 140 per order at targets of
+every neighbour class and on the boundary, the largest difference is 2.1e-14 of the
+largest entry of the table, and 2.0e-13 of the largest entry of the target's own row.
+These are figures of a sample. Over every entry of the 3D table of $1/r$ at order 4,
+which is $4 \pi$ times the Laplace table, the largest difference is 1.0e-13, and 23 of
+the 12936 entries differ by more than 2.05e-14.
 
 ## Memory, and where whole tables stop
 
