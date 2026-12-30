@@ -131,6 +131,7 @@ class ParametricSurface3D:
             self.fourier_coeffs = np.zeros((1, 1, 4, 3), dtype=np.float64)
             self.n_charts = 6
             self.param_domain = (-0.25 * math.pi, 0.25 * math.pi)
+            self.param_periods: tuple[float | None, float | None] = (None, None)
         elif kind == "fourier":
             if fourier_coeffs is None:
                 raise ValueError("fourier surface requires fourier_coeffs")
@@ -153,6 +154,7 @@ class ParametricSurface3D:
             self.coefficients = np.ones(1, dtype=np.float64)
             self.n_charts = 1
             self.param_domain = (0.0, 2.0 * math.pi)
+            self.param_periods = (2.0 * math.pi, 2.0 * math.pi)
         else:
             raise ValueError(f"unsupported surface kind {kind!r}")
 
@@ -530,6 +532,79 @@ class ParametricSurface3D:
         new_v = np.arctan(np.sum(q_vec * new_frames[:, :, 1], axis=1) / z)
         return new_ch, new_u, new_v
 
+    def canonicalize_params(
+        self, u: np.ndarray, v: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Wrap periodic chart parameters ``(u, v)`` into the canonical chart domain.
+
+        Uses ``param_periods`` and ``param_domain`` so callers do not need to
+        branch on ``kind``. Non-periodic coordinates are returned unchanged.
+        """
+        u_out = np.asarray(u, dtype=np.float64).copy()
+        v_out = np.asarray(v, dtype=np.float64).copy()
+        a_dom = float(self.param_domain[0])
+        per_u, per_v = self.param_periods
+        if per_u is not None:
+            u_out = a_dom + np.mod(u_out - a_dom, per_u)
+            u_out = np.where(u_out >= a_dom + per_u, a_dom, u_out)
+        if per_v is not None:
+            v_out = a_dom + np.mod(v_out - a_dom, per_v)
+            v_out = np.where(v_out >= a_dom + per_v, a_dom, v_out)
+        return u_out, v_out
+
+    def canonicalize_chart_params(
+        self, charts: np.ndarray, u: np.ndarray, v: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Map ``(charts, u, v)`` into canonical chart indices and domains.
+
+        Wraps periodic coordinates via :meth:`canonicalize_params` and, on
+        multi-chart star-shaped surfaces, recharts parameters that walked
+        outside ``[-pi/4, pi/4]^2`` onto their containing cube face.
+        """
+        ch_out = np.asarray(charts, dtype=np.int64).copy()
+        u_out, v_out = self.canonicalize_params(u, v)
+        if self.n_charts > 1 and self.param_periods == (None, None):
+            a_dom, b_dom = self.param_domain
+            out_chart = (
+                (u_out < a_dom)
+                | (u_out > b_dom)
+                | (v_out < a_dom)
+                | (v_out > b_dom)
+            )
+            if out_chart.any():
+                rc_ch, rc_u, rc_v = self._rechart_star(
+                    ch_out[out_chart], u_out[out_chart], v_out[out_chart]
+                )
+                ch_out[out_chart] = rc_ch
+                u_out[out_chart] = rc_u
+                v_out[out_chart] = rc_v
+        return ch_out, u_out, v_out
+
+    def clip_params_to_box(
+        self, u: float, v: float, box: np.ndarray
+    ) -> tuple[float, float]:
+        """Map ``(u, v)`` into panel box ``[u0, u1] x [v0, v1]`` respecting
+        periodicity.
+
+        For periodic axes (where ``param_periods`` is not ``None``), shifts
+        the parameter by the integer multiple of its period nearest to the
+        panel midpoint before clipping to ``[lo, hi]``, preserving exact signed
+        offsets across periodic seams.
+        """
+        u0, u1, v0, v1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+        per_u, per_v = self.param_periods
+        if per_u is not None:
+            mid_u = 0.5 * (u0 + u1)
+            u_val = mid_u + ((float(u) - mid_u + 0.5 * per_u) % per_u - 0.5 * per_u)
+        else:
+            u_val = float(u)
+        if per_v is not None:
+            mid_v = 0.5 * (v0 + v1)
+            v_val = mid_v + ((float(v) - mid_v + 0.5 * per_v) % per_v - 0.5 * per_v)
+        else:
+            v_val = float(v)
+        return float(np.clip(u_val, u0, u1)), float(np.clip(v_val, v0, v1))
+
     def ensure_samples(self, spacing: float) -> None:
         """Build a surface sample cloud with maximum spacing at most *spacing*."""
         if self._sample_tree is not None and self._sample_spacing <= spacing * 1.001:
@@ -890,6 +965,8 @@ class ParametricSurface3D:
                 status[g_rem] = 2
         elif len(bad) > 0:
             status[bad] = 2
+
+        ch, u, v = self.canonicalize_chart_params(ch, u, v)
 
         return FootSearchResult(
             depth=depth,
