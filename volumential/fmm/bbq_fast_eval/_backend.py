@@ -65,12 +65,9 @@ def bbq_fast_backend_info() -> dict[str, Any]:
 def _set_bbq_omp_threads(nt: int) -> None:
     """Configure OpenMP thread count for compiled Loopty/AOT execution."""
     if nt > 0:
-        aot = load_bbq_aot_helpers()
-        if (
-            aot is not None
-            and "set_omp_threads_bbq_c" in aot.external_function_names
-        ):
-            aot["set_omp_threads_bbq_c"](int(nt))
+        from loopty.runtime import set_num_threads
+
+        set_num_threads(int(nt))
 
 
 def _loopty_bbq_l2p_add_f64(
