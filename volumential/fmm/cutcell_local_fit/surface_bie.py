@@ -21,6 +21,13 @@ from volumential.fmm.classical_kernels_native import (
     AdaptiveClassicalFMM,
     classical_direct_eval,
 )
+from volumential.fmm.cutcell_local_fit._geom_kernels import (
+    build_self_panel_duffy_compiled,
+    classify_near_bie_pairs_compiled,
+    eval_dl_close_pairs_compiled,
+    eval_near_bie_sinh_rows_compiled,
+    eval_near_bie_upsample_rows_compiled,
+)
 from volumential.fmm.cutcell_local_fit.basis import (
     _cached_leggauss,
     _lagrange_matrix_1d,
@@ -225,6 +232,15 @@ def _build_self_panel_duffy_matrices(
         p, int(duffy_order)
     )
     n_q = xi_all.shape[1]
+    corr_compiled = build_self_panel_duffy_compiled(
+        mesh, xi_all, eta_all, ref_w, lu, lv
+    )
+    if corr_compiled is not None:
+        if len(_SELF_PANEL_DUFFY_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
+            _SELF_PANEL_DUFFY_CACHE.pop(next(iter(_SELF_PANEL_DUFFY_CACHE)))
+        _SELF_PANEL_DUFFY_CACHE[cache_key] = corr_compiled
+        return corr_compiled
+
     corr = np.zeros((n_pan, p2, p2), dtype=np.float64)
 
     for e in range(n_pan):
@@ -316,9 +332,11 @@ def _build_near_panel_bie_correction(
     gu_f = gu_u.ravel()
     gv_f = gv_u.ravel()
     w2_f = (wu_u * wv_u).ravel()
-    lu_u = _lagrange_matrix_1d(g_p, gu_f)
-    lv_u = _lagrange_matrix_1d(g_p, gv_f)
-    interp_up = (lu_u[:, :, None] * lv_u[:, None, :]).reshape(len(gu_f), p2)
+    lu_1d = _lagrange_matrix_1d(g_p, g_up)
+    lv_1d = lu_1d
+    interp_up = (
+        lu_1d[:, None, :, None] * lv_1d[None, :, None, :]
+    ).reshape(len(gu_f), p2)
 
     g_s, w_s = _cached_leggauss(sinh_order)
     t_01 = 0.5 * (g_s + 1.0)
@@ -344,10 +362,9 @@ def _build_near_panel_bie_correction(
             return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
         return np.concatenate(xs), np.concatenate(ws)
 
-    rows_i: list[np.ndarray] = []
-    cols_j: list[np.ndarray] = []
-    vals_v: list[np.ndarray] = []
-
+    # Collect all candidate (target, panel) pairs across all panels once
+    cand_tgt_parts: list[np.ndarray] = []
+    cand_pan_parts: list[np.ndarray] = []
     for e in range(mesh.n_panels):
         l_e = float(mesh.side_lengths[e])
         cand_raw = pt_tree.query_ball_point(
@@ -359,163 +376,276 @@ def _build_near_panel_bie_correction(
         cand_pts = cand_pts[cand_pts // p2 != e]
         if len(cand_pts) == 0:
             continue
+        cand_tgt_parts.append(cand_pts)
+        cand_pan_parts.append(np.full(len(cand_pts), e, dtype=np.int64))
 
-        x_e = mesh.nodes[e]
-        n_e = mesh.normals[e]
-        w_e = mesh.weights[e]
-        b_e = mesh.boxes[e]
-        u0_b, u1_b, v0_b, v1_b = (
-            float(b_e[0]),
-            float(b_e[1]),
-            float(b_e[2]),
-            float(b_e[3]),
+    if not cand_tgt_parts:
+        near_csr = csr_matrix((n_tot, n_tot), dtype=np.float64)
+        if len(_NEAR_PANEL_BIE_CACHE) >= _MAX_BIE_CACHE_ENTRIES:
+            _NEAR_PANEL_BIE_CACHE.pop(next(iter(_NEAR_PANEL_BIE_CACHE)))
+        _NEAR_PANEL_BIE_CACHE[cache_key] = near_csr
+        return near_csr
+
+    all_cand_tgt = np.concatenate(cand_tgt_parts)
+    all_cand_pan = np.concatenate(cand_pan_parts)
+
+    classified = classify_near_bie_pairs_compiled(
+        mesh,
+        all_cand_tgt,
+        all_cand_pan,
+        pts,
+        far_ratio=far_ratio,
+        sinh_ratio=sinh_ratio,
+    )
+    rows_i: list[np.ndarray] = []
+    cols_j: list[np.ndarray] = []
+    vals_v: list[np.ndarray] = []
+    col_offs = np.arange(p2, dtype=np.int64)[None, :]
+
+    if classified is not None:
+        pair_kind, pair_jmin = classified
+        up_mask = pair_kind == 1
+        sh_mask = pair_kind == 2
+        up_tgt = all_cand_tgt[up_mask]
+        up_pan = all_cand_pan[up_mask]
+        sh_tgt = all_cand_tgt[sh_mask]
+        sh_pan = all_cand_pan[sh_mask]
+        sh_jmin = pair_jmin[sh_mask]
+    else:
+        up_tgt_l: list[np.ndarray] = []
+        up_pan_l: list[np.ndarray] = []
+        sh_tgt_l: list[np.ndarray] = []
+        sh_pan_l: list[np.ndarray] = []
+        sh_jm_l: list[np.ndarray] = []
+        for cand_pts, pan_vec in zip(cand_tgt_parts, cand_pan_parts, strict=True):
+            e = int(pan_vec[0])
+            l_e = float(mesh.side_lengths[e])
+            diff_c = pts[cand_pts][:, None, :] - mesh.nodes[e][None, :, :]
+            r2_c = np.sum(diff_c * diff_c, axis=2)
+            jmin_c = np.argmin(r2_c, axis=1)
+            dmin_c = np.sqrt(r2_c[np.arange(len(cand_pts)), jmin_c])
+            m_up = (dmin_c >= sinh_ratio * l_e) & (dmin_c < far_ratio * l_e)
+            m_sh = dmin_c < sinh_ratio * l_e
+            if m_up.any():
+                up_tgt_l.append(cand_pts[m_up])
+                up_pan_l.append(np.full(int(m_up.sum()), e, dtype=np.int64))
+            if m_sh.any():
+                sh_tgt_l.append(cand_pts[m_sh])
+                sh_pan_l.append(np.full(int(m_sh.sum()), e, dtype=np.int64))
+                sh_jm_l.append(jmin_c[m_sh])
+        up_tgt = (
+            np.concatenate(up_tgt_l) if up_tgt_l else np.zeros(0, dtype=np.int64)
         )
-        ch_e = int(mesh.charts[e])
-        col_base = e * p2
-        col_range = np.arange(col_base, col_base + p2, dtype=np.int64)
+        up_pan = (
+            np.concatenate(up_pan_l) if up_pan_l else np.zeros(0, dtype=np.int64)
+        )
+        sh_tgt = (
+            np.concatenate(sh_tgt_l) if sh_tgt_l else np.zeros(0, dtype=np.int64)
+        )
+        sh_pan = (
+            np.concatenate(sh_pan_l) if sh_pan_l else np.zeros(0, dtype=np.int64)
+        )
+        sh_jmin = (
+            np.concatenate(sh_jm_l) if sh_jm_l else np.zeros(0, dtype=np.int64)
+        )
 
-        xi_c = pts[cand_pts]
-        diff_c = xi_c[:, None, :] - x_e[None, :, :]
-        r2_c = np.sum(diff_c * diff_c, axis=2)
-        jmin_c = np.argmin(r2_c, axis=1)
-        dmin_c = np.sqrt(r2_c[np.arange(len(cand_pts)), jmin_c])
-
-        m_up = (dmin_c >= sinh_ratio * l_e) & (dmin_c < far_ratio * l_e)
-        m_sh = dmin_c < sinh_ratio * l_e
-
-        if m_up.any():
-            idx_u = cand_pts[m_up]
-            hu = 0.5 * (u1_b - u0_b)
-            hv = 0.5 * (v1_b - v0_b)
-            um = 0.5 * (u0_b + u1_b)
-            vm = 0.5 * (v0_b + v1_b)
-            jet_u = mesh.surface.eval_jet(
-                np.full(len(gu_f), ch_e, dtype=np.int64),
-                um + hu * gu_f,
-                vm + hv * gv_f,
-            )
-            nu, au = mesh.surface.eval_normals_and_area(jet_u)
-            pu = jet_u[:, 0, :]
-            wu = au * (hu * hv) * w2_f
-            xu_t = pts[idx_u]
-            df_u = xu_t[:, None, :] - pu[None, :, :]
-            r2_u = np.sum(df_u * df_u, axis=2)
-            k_up = (
-                np.sum(df_u * nu[None, :, :], axis=2)
-                / (4.0 * math.pi * (np.maximum(r2_u, 1.0e-300) ** 1.5))
-            ) * wu[None, :]
-            row_ex = k_up @ interp_up
-            df_n = diff_c[m_up]
-            r2_n = r2_c[m_up]
-            k_nv = (
-                np.sum(df_n * n_e[None, :, :], axis=2)
-                / (4.0 * math.pi * (np.maximum(r2_n, 1.0e-300) ** 1.5))
-            ) * w_e[None, :]
-            delta = row_ex - k_nv
-            diag = -np.sum(delta, axis=1)
-            rows_i.append(np.repeat(idx_u, p2 + 1))
+    # 1. Intermediate upsampled-Gauss pairs
+    if len(up_tgt) > 0:
+        n_up2 = len(gu_f)
+        hu_all = 0.5 * (mesh.boxes[:, 1] - mesh.boxes[:, 0])
+        hv_all = 0.5 * (mesh.boxes[:, 3] - mesh.boxes[:, 2])
+        um_all = 0.5 * (mesh.boxes[:, 0] + mesh.boxes[:, 1])
+        vm_all = 0.5 * (mesh.boxes[:, 2] + mesh.boxes[:, 3])
+        u_eval = (um_all[:, None] + hu_all[:, None] * gu_f[None, :]).ravel()
+        v_eval = (vm_all[:, None] + hv_all[:, None] * gv_f[None, :]).ravel()
+        ch_eval = np.repeat(mesh.charts, n_up2)
+        jet_u = mesh.surface.eval_jet(ch_eval, u_eval, v_eval)
+        nu_all, au_all = mesh.surface.eval_normals_and_area(jet_u)
+        up_pts = jet_u[:, 0, :].reshape(mesh.n_panels, n_up2, 3)
+        up_nrms = nu_all.reshape(mesh.n_panels, n_up2, 3)
+        up_wts = (
+            au_all.reshape(mesh.n_panels, n_up2)
+            * (hu_all * hv_all)[:, None]
+            * w2_f[None, :]
+        )
+        compiled_up = eval_near_bie_upsample_rows_compiled(
+            mesh,
+            up_tgt,
+            up_pan,
+            pts,
+            up_pts,
+            up_nrms,
+            up_wts,
+            lu_1d,
+            lv_1d,
+        )
+        if compiled_up is not None:
+            delta_up, diag_up = compiled_up
+            rows_i.append(np.repeat(up_tgt, p2 + 1))
             cols_j.append(
                 np.concatenate(
-                    [np.tile(col_range, (len(idx_u), 1)), idx_u[:, None]], axis=1
+                    [up_pan[:, None] * p2 + col_offs, up_tgt[:, None]], axis=1
                 ).ravel()
             )
-            vals_v.append(np.concatenate([delta, diag[:, None]], axis=1).ravel())
-
-        if m_sh.any():
-            idx_s = cand_pts[m_sh]
-            m_s = len(idx_s)
-            xs_t = pts[idx_s]
-            jm_s = jmin_c[m_sh]
-            u_s = 0.5 * (u0_b + u1_b) + 0.5 * (u1_b - u0_b) * g_p[jm_s // p]
-            v_s = 0.5 * (v0_b + v1_b) + 0.5 * (v1_b - v0_b) * g_p[jm_s % p]
-            ch_vec = np.full(m_s, ch_e, dtype=np.int64)
-            # Vectorized projected Gauss-Newton for all m_s edge-close nodes
-            for _ in range(5):
-                jl = mesh.surface.eval_jet(ch_vec, u_s, v_s)
-                rl = jl[:, 0, :] - xs_t
-                xu_l, xv_l = jl[:, 1, :], jl[:, 2, :]
-                huu = np.sum(xu_l * xu_l, axis=1)
-                huv = np.sum(xu_l * xv_l, axis=1)
-                hvv = np.sum(xv_l * xv_l, axis=1)
-                det = huu * hvv - huv * huv
-                ok_d = det > 1.0e-24
-                gu_l = np.sum(rl * xu_l, axis=1)
-                gv_l = np.sum(rl * xv_l, axis=1)
-                safe_det = np.where(ok_d, det, 1.0)
-                du_l = np.where(ok_d, (hvv * gu_l - huv * gv_l) / safe_det, 0.0)
-                dv_l = np.where(ok_d, (huu * gv_l - huv * gu_l) / safe_det, 0.0)
-                u_s = np.clip(u_s - du_l, u0_b, u1_b)
-                v_s = np.clip(v_s - dv_l, v0_b, v1_b)
-            j_fin = mesh.surface.eval_jet(ch_vec, u_s, v_s)
-            h_d = np.linalg.norm(xs_t - j_fin[:, 0, :], axis=1)
-            lu_sc = np.maximum(np.linalg.norm(j_fin[:, 1, :], axis=1), 1.0e-12)
-            lv_sc = np.maximum(np.linalg.norm(j_fin[:, 2, :], axis=1), 1.0e-12)
-            hu_arr = np.maximum(h_d / lu_sc, 1.0e-12)
-            hv_arr = np.maximum(h_d / lv_sc, 1.0e-12)
-
-            # Collect all quadrature points for this panel in one batch
-            u_cat: list[np.ndarray] = []
-            v_cat: list[np.ndarray] = []
-            w_cat: list[np.ndarray] = []
-            pt_ptrs = np.zeros(m_s + 1, dtype=np.int64)
-            for q_loc in range(m_s):
-                uv_q, uw_q = _sinh_1d_fast(
-                    u0_b, u1_b, float(u_s[q_loc]), float(hu_arr[q_loc])
+            vals_v.append(
+                np.concatenate([delta_up, diag_up[:, None]], axis=1).ravel()
+            )
+        else:
+            for e in np.unique(up_pan):
+                e_i = int(e)
+                idx_u = up_tgt[up_pan == e_i]
+                xu_t = pts[idx_u]
+                df_u = xu_t[:, None, :] - up_pts[e_i][None, :, :]
+                r2_u = np.sum(df_u * df_u, axis=2)
+                k_up = (
+                    np.sum(df_u * up_nrms[e_i][None, :, :], axis=2)
+                    / (4.0 * math.pi * (np.maximum(r2_u, 1.0e-300) ** 1.5))
+                ) * up_wts[e_i][None, :]
+                row_ex = k_up @ interp_up
+                df_n = xu_t[:, None, :] - mesh.nodes[e_i][None, :, :]
+                r2_n = np.sum(df_n * df_n, axis=2)
+                k_nv = (
+                    np.sum(df_n * mesh.normals[e_i][None, :, :], axis=2)
+                    / (4.0 * math.pi * (np.maximum(r2_n, 1.0e-300) ** 1.5))
+                ) * mesh.weights[e_i][None, :]
+                delta = row_ex - k_nv
+                diag = -np.sum(delta, axis=1)
+                col_range = np.arange(e_i * p2, (e_i + 1) * p2, dtype=np.int64)
+                rows_i.append(np.repeat(idx_u, p2 + 1))
+                cols_j.append(
+                    np.concatenate(
+                        [np.tile(col_range, (len(idx_u), 1)), idx_u[:, None]],
+                        axis=1,
+                    ).ravel()
                 )
-                vv_q, vw_q = _sinh_1d_fast(
-                    v0_b, v1_b, float(v_s[q_loc]), float(hv_arr[q_loc])
+                vals_v.append(
+                    np.concatenate([delta, diag[:, None]], axis=1).ravel()
                 )
-                uu_g, vv_g = np.meshgrid(uv_q, vv_q, indexing="ij")
-                w2_g = np.outer(uw_q, vw_q).ravel()
-                u_cat.append(uu_g.ravel())
-                v_cat.append(vv_g.ravel())
-                w_cat.append(w2_g)
-                pt_ptrs[q_loc + 1] = pt_ptrs[q_loc] + len(w2_g)
 
-            tot_q = int(pt_ptrs[-1])
-            if tot_q == 0:
-                continue
-            u_all = np.concatenate(u_cat)
-            v_all = np.concatenate(v_cat)
-            w_all = np.concatenate(w_cat)
-            jet_q = mesh.surface.eval_jet(
-                np.full(tot_q, ch_e, dtype=np.int64), u_all, v_all
-            )
-            nrm_q, area_q = mesh.surface.eval_normals_and_area(jet_q)
-            owner = np.repeat(np.arange(m_s, dtype=np.int64), np.diff(pt_ptrs))
-            df_q = xs_t[owner] - jet_q[:, 0, :]
-            r2_q = np.sum(df_q * df_q, axis=1)
-            kw_all = (
-                np.sum(df_q * nrm_q, axis=1)
-                / (4.0 * math.pi * (np.maximum(r2_q, 1.0e-300) ** 1.5))
-            ) * (area_q * w_all)
-            tu_q = 2.0 * (u_all - u0_b) / (u1_b - u0_b) - 1.0
-            tv_q = 2.0 * (v_all - v0_b) / (v1_b - v0_b) - 1.0
-            lu_q = _lagrange_matrix_1d(g_p, tu_q)
-            lv_q = _lagrange_matrix_1d(g_p, tv_q)
+    # 2. Touching-edge composite 1D-sinh pairs
+    if len(sh_tgt) > 0:
+        compiled_sh = eval_near_bie_sinh_rows_compiled(
+            mesh,
+            sh_tgt,
+            sh_pan,
+            sh_jmin,
+            pts,
+            g_p,
+            t_01,
+            wt_01,
+            sinh_div=3.0,
+        )
+        if compiled_sh is not None:
+            delta_all, diag_all, overflow_sh = compiled_sh
+            ov_idx = np.flatnonzero(overflow_sh != 0)
+        else:
+            delta_all = np.zeros((len(sh_tgt), p2), dtype=np.float64)
+            diag_all = np.zeros(len(sh_tgt), dtype=np.float64)
+            ov_idx = np.arange(len(sh_tgt), dtype=np.int64)
 
-            df_n = diff_c[m_sh]
-            r2_n = r2_c[m_sh]
-            k_nv = (
-                np.sum(df_n * n_e[None, :, :], axis=2)
-                / (4.0 * math.pi * (np.maximum(r2_n, 1.0e-300) ** 1.5))
-            ) * w_e[None, :]
-            row_ex_s = np.empty((m_s, p2), dtype=np.float64)
-            for q_loc in range(m_s):
-                s0, s1 = int(pt_ptrs[q_loc]), int(pt_ptrs[q_loc + 1])
-                # Sum_q kw_q * lu_q[a] * lv_q[b] = (lu_q * kw_q[:, None]).T @ lv_q
-                row_ex_s[q_loc] = (
-                    (lu_q[s0:s1] * kw_all[s0:s1, None]).T @ lv_q[s0:s1]
-                ).ravel()
-            delta_s = row_ex_s - k_nv
-            diag_s = -np.sum(delta_s, axis=1)
-            rows_i.append(np.repeat(idx_s, p2 + 1))
-            cols_j.append(
-                np.concatenate(
-                    [np.tile(col_range, (m_s, 1)), idx_s[:, None]], axis=1
-                ).ravel()
-            )
-            vals_v.append(np.concatenate([delta_s, diag_s[:, None]], axis=1).ravel())
+        if len(ov_idx) > 0:
+            for k_ov in ov_idx:
+                e = int(sh_pan[k_ov])
+                ti = int(sh_tgt[k_ov])
+                jm = int(sh_jmin[k_ov])
+                b_e = mesh.boxes[e]
+                u0_b, u1_b, v0_b, v1_b = (
+                    float(b_e[0]),
+                    float(b_e[1]),
+                    float(b_e[2]),
+                    float(b_e[3]),
+                )
+                ch_e = int(mesh.charts[e])
+                x_t = pts[ti]
+                u_s_v = 0.5 * (u0_b + u1_b) + 0.5 * (u1_b - u0_b) * float(
+                    g_p[jm // p]
+                )
+                v_s_v = 0.5 * (v0_b + v1_b) + 0.5 * (v1_b - v0_b) * float(
+                    g_p[jm % p]
+                )
+                ch_arr = np.array([ch_e], dtype=np.int64)
+                for _ in range(5):
+                    jl = mesh.surface.eval_jet(
+                        ch_arr,
+                        np.array([u_s_v], dtype=np.float64),
+                        np.array([v_s_v], dtype=np.float64),
+                    )[0]
+                    rl = jl[0] - x_t
+                    xu_l, xv_l = jl[1], jl[2]
+                    huu = float(np.dot(xu_l, xu_l))
+                    huv = float(np.dot(xu_l, xv_l))
+                    hvv = float(np.dot(xv_l, xv_l))
+                    det = huu * hvv - huv * huv
+                    if det > 1.0e-24:
+                        gu_l = float(np.dot(rl, xu_l))
+                        gv_l = float(np.dot(rl, xv_l))
+                        u_s_v = float(
+                            np.clip(
+                                u_s_v - (hvv * gu_l - huv * gv_l) / det,
+                                u0_b,
+                                u1_b,
+                            )
+                        )
+                        v_s_v = float(
+                            np.clip(
+                                v_s_v - (huu * gv_l - huv * gu_l) / det,
+                                v0_b,
+                                v1_b,
+                            )
+                        )
+                j_fin = mesh.surface.eval_jet(
+                    ch_arr,
+                    np.array([u_s_v], dtype=np.float64),
+                    np.array([v_s_v], dtype=np.float64),
+                )[0]
+                h_d = float(np.linalg.norm(x_t - j_fin[0]))
+                hu_v = max(
+                    h_d / max(float(np.linalg.norm(j_fin[1])), 1.0e-12), 1.0e-12
+                )
+                hv_v = max(
+                    h_d / max(float(np.linalg.norm(j_fin[2])), 1.0e-12), 1.0e-12
+                )
+                df_n = x_t[None, :] - mesh.nodes[e]
+                r2_n = np.sum(df_n * df_n, axis=1)
+                k_nv = (
+                    np.sum(df_n * mesh.normals[e], axis=1)
+                    / (4.0 * math.pi * (np.maximum(r2_n, 1.0e-300) ** 1.5))
+                ) * mesh.weights[e]
+                uv_q, uw_q = _sinh_1d_fast(u0_b, u1_b, u_s_v, hu_v)
+                vv_q, vw_q = _sinh_1d_fast(v0_b, v1_b, v_s_v, hv_v)
+                if len(uv_q) == 0 or len(vv_q) == 0:
+                    row_ex = np.zeros(p2, dtype=np.float64)
+                else:
+                    uu_g, vv_g = np.meshgrid(uv_q, vv_q, indexing="ij")
+                    w2_g = np.outer(uw_q, vw_q).ravel()
+                    u_all = uu_g.ravel()
+                    v_all = vv_g.ravel()
+                    jet_q = mesh.surface.eval_jet(
+                        np.full(len(u_all), ch_e, dtype=np.int64), u_all, v_all
+                    )
+                    nrm_q, area_q = mesh.surface.eval_normals_and_area(jet_q)
+                    df_q = x_t[None, :] - jet_q[:, 0, :]
+                    r2_q = np.sum(df_q * df_q, axis=1)
+                    kw_all = (
+                        np.sum(df_q * nrm_q, axis=1)
+                        / (4.0 * math.pi * (np.maximum(r2_q, 1.0e-300) ** 1.5))
+                    ) * (area_q * w2_g)
+                    tu_q = 2.0 * (u_all - u0_b) / (u1_b - u0_b) - 1.0
+                    tv_q = 2.0 * (v_all - v0_b) / (v1_b - v0_b) - 1.0
+                    lu_q = _lagrange_matrix_1d(g_p, tu_q)
+                    lv_q = _lagrange_matrix_1d(g_p, tv_q)
+                    row_ex = ((lu_q * kw_all[:, None]).T @ lv_q).ravel()
+                delta_all[k_ov] = row_ex - k_nv
+                diag_all[k_ov] = -float(np.sum(delta_all[k_ov]))
+
+        sh_cols = np.concatenate(
+            [sh_pan[:, None] * p2 + col_offs, sh_tgt[:, None]], axis=1
+        ).ravel()
+        rows_i.append(np.repeat(sh_tgt, p2 + 1))
+        cols_j.append(sh_cols)
+        vals_v.append(
+            np.concatenate([delta_all, diag_all[:, None]], axis=1).ravel()
+        )
 
     if rows_i:
         near_csr = csr_matrix(
@@ -730,14 +860,18 @@ def _eval_double_layer_interior(
         foot_res.chart, foot_res.params[:, 0], foot_res.params[:, 1]
     )
     g_p, _ = _cached_leggauss(p)
-    mu_foot = np.zeros(n_tgt, dtype=np.float64)
     foot_panel = np.full(n_tgt, -1, dtype=np.int64)
     foot_u = np.empty(n_tgt, dtype=np.float64)
     foot_v = np.empty(n_tgt, dtype=np.float64)
+    pan_ctrs = mesh.nodes.mean(axis=1)
+    chart_panels = {
+        int(ch_val): np.flatnonzero(mesh.charts == ch_val)
+        for ch_val in np.unique(mesh.charts)
+    }
     for i in range(n_tgt):
         ch_i = int(can_charts[i])
         u_i, v_i = float(can_u[i]), float(can_v[i])
-        cand_e = np.flatnonzero(mesh.charts == ch_i)
+        cand_e = chart_panels[ch_i]
         b_c = mesh.boxes[cand_e]
         hit = (
             (u_i >= b_c[:, 0] - 1.0e-12)
@@ -749,7 +883,7 @@ def _eval_double_layer_interior(
             e_hit = int(cand_e[int(np.flatnonzero(hit)[0])])
         else:
             d2_c = np.sum(
-                (mesh.nodes[cand_e].mean(axis=1) - foot_res.foot[i][None, :]) ** 2,
+                (pan_ctrs[cand_e] - foot_res.foot[i][None, :]) ** 2,
                 axis=1,
             )
             e_hit = int(cand_e[int(np.argmin(d2_c))])
@@ -758,11 +892,23 @@ def _eval_double_layer_interior(
         u_loc, v_loc = mesh.surface.clip_params_to_box(u_i, v_i, b_e)
         foot_u[i] = u_loc
         foot_v[i] = v_loc
-        tu = np.clip(2.0 * (u_loc - b_e[0]) / (b_e[1] - b_e[0]) - 1.0, -1.0, 1.0)
-        tv = np.clip(2.0 * (v_loc - b_e[2]) / (b_e[3] - b_e[2]) - 1.0, -1.0, 1.0)
-        lu = _lagrange_matrix_1d(g_p, np.array([tu]))[0]
-        lv = _lagrange_matrix_1d(g_p, np.array([tv]))[0]
-        mu_foot[i] = float(lu @ mu_pan[e_hit].reshape(p, p) @ lv)
+
+    fp_boxes = mesh.boxes[foot_panel]
+    tu_all = np.clip(
+        2.0 * (foot_u - fp_boxes[:, 0]) / (fp_boxes[:, 1] - fp_boxes[:, 0]) - 1.0,
+        -1.0,
+        1.0,
+    )
+    tv_all = np.clip(
+        2.0 * (foot_v - fp_boxes[:, 2]) / (fp_boxes[:, 3] - fp_boxes[:, 2]) - 1.0,
+        -1.0,
+        1.0,
+    )
+    lu_all = _lagrange_matrix_1d(g_p, tu_all)
+    lv_all = _lagrange_matrix_1d(g_p, tv_all)
+    mu_foot = np.einsum(
+        "ia,iab,ib->i", lu_all, mu_pan[foot_panel].reshape(n_tgt, p, p), lv_all
+    )
 
     # 2. Global far evaluation of D[mu] and D[1]
     dip_mu = (nrms * (wts * mu_vec)[:, None]).T
@@ -794,7 +940,6 @@ def _eval_double_layer_interior(
     val = -mu_foot + (d_mu - mu_foot * d_one)
 
     # 3. Sinh-Duffy close correction for targets near any panel
-    pan_ctrs = mesh.nodes.mean(axis=1)
     pan_rads = np.sqrt(
         np.sum((mesh.nodes - pan_ctrs[:, None, :]) ** 2, axis=2).max(axis=1)
     )
@@ -802,78 +947,117 @@ def _eval_double_layer_interior(
     max_search = float(np.max(pan_rads + close_ratio * mesh.side_lengths))
     near_lists = pan_tree.query_ball_point(tgt, max_search)
 
-    for i in range(n_tgt):
-        cand_panels = near_lists[i]
-        if not cand_panels:
-            continue
+    counts = np.fromiter(
+        (len(lst) for lst in near_lists), dtype=np.int64, count=n_tgt
+    )
+    n_pairs = int(counts.sum())
+    if n_pairs == 0:
+        return val
+
+    pair_tgt = np.repeat(np.arange(n_tgt, dtype=np.int64), counts)
+    pair_pan = np.fromiter(
+        (e for lst in near_lists for e in lst), dtype=np.int64, count=n_pairs
+    )
+    # Exact panel bounding-sphere pre-filter before C99 kernel launch
+    ctr_dist = np.linalg.norm(tgt[pair_tgt] - pan_ctrs[pair_pan], axis=1)
+    keep_sph = (
+        ctr_dist
+        <= pan_rads[pair_pan] + close_ratio * mesh.side_lengths[pair_pan]
+    )
+    pair_tgt = pair_tgt[keep_sph]
+    pair_pan = pair_pan[keep_sph]
+    if len(pair_tgt) == 0:
+        return val
+
+    g_s, w_s = _cached_leggauss(duffy_order)
+    t_01 = 0.5 * (g_s + 1.0)
+    wt_01 = 0.5 * w_s
+    compiled_dl = eval_dl_close_pairs_compiled(
+        mesh,
+        mu_pan,
+        tgt,
+        mu_foot,
+        foot_panel,
+        foot_u,
+        foot_v,
+        pair_tgt,
+        pair_pan,
+        g_p,
+        t_01,
+        wt_01,
+        close_ratio=close_ratio,
+        sinh_div=2.5,
+    )
+    if compiled_dl is not None:
+        pair_delta, overflow_dl = compiled_dl
+        np.add.at(val, pair_tgt, pair_delta)
+        ov_pairs = np.flatnonzero(overflow_dl != 0)
+    else:
+        ov_pairs = np.arange(len(pair_tgt), dtype=np.int64)
+
+    for k_ov in ov_pairs:
+        i = int(pair_tgt[k_ov])
+        e = int(pair_pan[k_ov])
         x_i = tgt[i]
         mu0 = float(mu_foot[i])
-        for e in cand_panels:
-            l_e = float(mesh.side_lengths[e])
-            x_e = mesh.nodes[e]
-            d_min = float(np.min(np.linalg.norm(x_e - x_i[None, :], axis=1)))
-            if d_min > close_ratio * l_e:
-                continue
-            # Naive panel contribution to (mu - mu0)
-            diff_e = x_i[None, :] - x_e
-            r2_e = np.sum(diff_e * diff_e, axis=1)
-            k_e = np.sum(diff_e * mesh.normals[e], axis=1) / (
-                4.0 * math.pi * (np.maximum(r2_e, 1.0e-300) ** 1.5)
-            )
-            naive_e = float(np.sum(k_e * mesh.weights[e] * (mu_pan[e] - mu0)))
+        l_e = float(mesh.side_lengths[e])
+        x_e = mesh.nodes[e]
+        d_min = float(np.min(np.linalg.norm(x_e - x_i[None, :], axis=1)))
+        if d_min > close_ratio * l_e:
+            continue
+        diff_e = x_i[None, :] - x_e
+        r2_e = np.sum(diff_e * diff_e, axis=1)
+        k_e = np.sum(diff_e * mesh.normals[e], axis=1) / (
+            4.0 * math.pi * (np.maximum(r2_e, 1.0e-300) ** 1.5)
+        )
+        naive_e = float(np.sum(k_e * mesh.weights[e] * (mu_pan[e] - mu0)))
 
-            # Center composite 1D-sinh split at the closest point on panel e
-            b_e = mesh.boxes[e]
-            ch_e = int(mesh.charts[e])
-            if e == int(foot_panel[i]):
-                u_s = float(foot_u[i])
-                v_s = float(foot_v[i])
-            else:
-                j_min = int(np.argmin(r2_e))
-                iu, iv = divmod(j_min, p)
-                u_s = 0.5 * (b_e[0] + b_e[1]) + 0.5 * (b_e[1] - b_e[0]) * float(
-                    g_p[iu]
-                )
-                v_s = 0.5 * (b_e[2] + b_e[3]) + 0.5 * (b_e[3] - b_e[2]) * float(
-                    g_p[iv]
-                )
-                # Projected Gauss-Newton to land accurately on shared panel edges
-                ch_arr = np.array([ch_e], dtype=np.int64)
-                for _ in range(5):
-                    j_loc = mesh.surface.eval_jet(
-                        ch_arr,
-                        np.array([u_s], dtype=np.float64),
-                        np.array([v_s], dtype=np.float64),
-                    )[0]
-                    r_loc = j_loc[0] - x_i
-                    xu_l, xv_l = j_loc[1], j_loc[2]
-                    g_u = float(np.dot(r_loc, xu_l))
-                    g_v = float(np.dot(r_loc, xv_l))
-                    h_uu = float(np.dot(xu_l, xu_l))
-                    h_uv = float(np.dot(xu_l, xv_l))
-                    h_vv = float(np.dot(xv_l, xv_l))
-                    det = h_uu * h_vv - h_uv * h_uv
-                    if det <= 1.0e-24:
-                        break
-                    du_s = (h_vv * g_u - h_uv * g_v) / det
-                    dv_s = (h_uu * g_v - h_uv * g_u) / det
-                    u_n = float(np.clip(u_s - du_s, b_e[0], b_e[1]))
-                    v_n = float(np.clip(v_s - dv_s, b_e[2], b_e[3]))
-                    if abs(u_n - u_s) + abs(v_n - v_s) < 1.0e-13:
-                        u_s, v_s = u_n, v_n
-                        break
+        b_e = mesh.boxes[e]
+        ch_e = int(mesh.charts[e])
+        if e == int(foot_panel[i]):
+            u_s = float(foot_u[i])
+            v_s = float(foot_v[i])
+        else:
+            j_min = int(np.argmin(r2_e))
+            iu, iv = divmod(j_min, p)
+            u_s = 0.5 * (b_e[0] + b_e[1]) + 0.5 * (b_e[1] - b_e[0]) * float(g_p[iu])
+            v_s = 0.5 * (b_e[2] + b_e[3]) + 0.5 * (b_e[3] - b_e[2]) * float(g_p[iv])
+            ch_arr = np.array([ch_e], dtype=np.int64)
+            for _ in range(5):
+                j_loc = mesh.surface.eval_jet(
+                    ch_arr,
+                    np.array([u_s], dtype=np.float64),
+                    np.array([v_s], dtype=np.float64),
+                )[0]
+                r_loc = j_loc[0] - x_i
+                xu_l, xv_l = j_loc[1], j_loc[2]
+                g_u = float(np.dot(r_loc, xu_l))
+                g_v = float(np.dot(r_loc, xv_l))
+                h_uu = float(np.dot(xu_l, xu_l))
+                h_uv = float(np.dot(xu_l, xv_l))
+                h_vv = float(np.dot(xv_l, xv_l))
+                det = h_uu * h_vv - h_uv * h_uv
+                if det <= 1.0e-24:
+                    break
+                du_s = (h_vv * g_u - h_uv * g_v) / det
+                dv_s = (h_uu * g_v - h_uv * g_u) / det
+                u_n = float(np.clip(u_s - du_s, b_e[0], b_e[1]))
+                v_n = float(np.clip(v_s - dv_s, b_e[2], b_e[3]))
+                if abs(u_n - u_s) + abs(v_n - v_s) < 1.0e-13:
                     u_s, v_s = u_n, v_n
-            kw, interp = _separable_sinh_panel_weights(
-                mesh.surface,
-                int(mesh.charts[e]),
-                b_e,
-                u_s,
-                v_s,
-                x_i,
-                panel_order=p,
-                sinh_order=duffy_order,
-            )
-            exact_e = float(kw @ (interp @ mu_pan[e] - mu0))
-            val[i] += exact_e - naive_e
+                    break
+                u_s, v_s = u_n, v_n
+        kw, interp = _separable_sinh_panel_weights(
+            mesh.surface,
+            int(mesh.charts[e]),
+            b_e,
+            u_s,
+            v_s,
+            x_i,
+            panel_order=p,
+            sinh_order=duffy_order,
+        )
+        exact_e = float(kw @ (interp @ mu_pan[e] - mu0))
+        val[i] += exact_e - naive_e
 
     return val

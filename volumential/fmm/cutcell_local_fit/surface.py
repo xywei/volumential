@@ -17,6 +17,11 @@ from typing import Literal
 import numpy as np
 from scipy.spatial import KDTree as cKDTree
 
+from volumential.fmm.cutcell_local_fit._geom_kernels import (
+    effective_cpu_threads,
+    eval_jet_compiled,
+    newton_batch_compiled,
+)
 from volumential.fmm.cutcell_local_fit.basis import (
     _CUBE_FACE_FRAMES,
     _DEFAULT_SIDEWAYS_MISS_LIMIT,
@@ -333,9 +338,15 @@ class ParametricSurface3D:
         u_arr = np.asarray(u, dtype=np.float64).reshape(-1)
         v_arr = np.asarray(v, dtype=np.float64).reshape(-1)
         n_pts = len(u_arr)
-        jet = np.zeros((n_pts, 6, 3), dtype=np.float64)
         if n_pts == 0:
-            return jet
+            return np.zeros((0, 6, 3), dtype=np.float64)
+
+        if n_pts >= 16:
+            compiled_jet = eval_jet_compiled(self, ch, u_arr, v_arr)
+            if compiled_jet is not None:
+                return compiled_jet
+
+        jet = np.zeros((n_pts, 6, 3), dtype=np.float64)
 
         if self.kind == "fourier":
             p_arr = self.fourier_coeffs
@@ -669,6 +680,19 @@ class ParametricSurface3D:
         if m == 0:
             return u, v, np.zeros((0, 6, 3), dtype=np.float64)
 
+        compiled_res = newton_batch_compiled(
+            self,
+            x,
+            ch,
+            u,
+            v,
+            max_iter=max_iter,
+            use_rounding_slack=use_rounding_slack,
+            abs_eigenvalue_step=abs_eigenvalue_step,
+        )
+        if compiled_res is not None:
+            return compiled_res
+
         jet = self.eval_jet(ch, u, v)
         diff = x - jet[:, 0, :]
         d2 = np.sum(diff * diff, axis=1)
@@ -886,7 +910,8 @@ class ParametricSurface3D:
         assert self._sample_charts is not None
         assert self._sample_params is not None
 
-        _, nearest = self._sample_tree.query(pts)
+        kd_workers = effective_cpu_threads() if m >= 4096 else 1
+        _, nearest = self._sample_tree.query(pts, workers=kd_workers)
         ch = self._sample_charts[nearest].copy()
         u0 = self._sample_params[nearest, 0].copy()
         v0 = self._sample_params[nearest, 1].copy()
