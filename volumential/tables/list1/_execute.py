@@ -26,7 +26,9 @@ from volumential._runtime.device import (
     choose_gpu_2d_wg,
     collect_events,
     resolve_transform_kind,
+    to_host,
 )
+from volumential._runtime.native_c_backend import native_c_available
 from volumential._runtime.schedule import (
     iter_csr_degree_buckets,
     next_pow2_at_least,
@@ -802,10 +804,58 @@ def execute_list1_loopy(
 # {{{ Shared table-driven List 1 dispatch
 
 
-def _list1_eval_dtype(configured_dtype, out_kernel):
+def _is_real_3d_yukawa(
+    out_kernel: Any,
+    kernel_extra_kwargs: dict[str, Any] | None = None,
+    near_field_tables: Any = None,
+) -> bool:
+    """Return True for sumpy's 3D YukawaKernel with real parameters and tables.
+
+    In sumpy, ``YukawaKernel`` inherits ``is_complex_valued = True`` from
+    ``HelmholtzKernel`` (needed in 2D), even though the 3D kernel
+    :math:`\\exp(-\\lambda r) / (4\\pi r)` is purely real for real
+    :math:`\\lambda`.
+    """
+    base_knl = (
+        out_kernel.get_base_kernel()
+        if hasattr(out_kernel, "get_base_kernel")
+        else out_kernel
+    )
+    if (
+        type(base_knl).__name__ != "YukawaKernel"
+        or int(getattr(base_knl, "dim", 0)) != 3
+    ):
+        return False
+    kkw = kernel_extra_kwargs or {}
+    if any(isinstance(v, complex) and v.imag != 0.0 for v in kkw.values()):
+        return False
+    return not (
+        near_field_tables is not None
+        and any(np.iscomplexobj(t.data) for t in near_field_tables)
+    )
+
+
+def _list1_eval_dtype(
+    configured_dtype,
+    out_kernel,
+    *,
+    kernel_extra_kwargs=None,
+    near_field_tables=None,
+):
     """The dtype List 1 evaluates *out_kernel* in, given the wrangler's dtype."""
     configured_dtype = np.dtype(configured_dtype)
-    if out_kernel.is_complex_valued:
+    is_complex_knl = bool(getattr(out_kernel, "is_complex_valued", False))
+    if (
+        is_complex_knl
+        and configured_dtype.kind != "c"
+        and _is_real_3d_yukawa(
+            out_kernel,
+            kernel_extra_kwargs=kernel_extra_kwargs,
+            near_field_tables=near_field_tables,
+        )
+    ):
+        is_complex_knl = False
+    if is_complex_knl:
         if configured_dtype.kind == "c":
             return configured_dtype
         return np.complex64 if configured_dtype == np.float32 else np.complex128
@@ -901,7 +951,12 @@ def apply_list1_tables(
     for table in near_field_tables:
         table.symmetry_source_direction = symmetry_source_direction
 
-    eval_dtype = _list1_eval_dtype(wrangler.dtype, out_kernel)
+    eval_dtype = _list1_eval_dtype(
+        wrangler.dtype,
+        out_kernel,
+        kernel_extra_kwargs=getattr(wrangler, "kernel_extra_kwargs", None),
+        near_field_tables=near_field_tables,
+    )
     repr_cache = getattr(wrangler, "_kernel_repr_cache", None)
     if repr_cache is not None:
         out_knl_repr = repr_cache.get(out_kernel)
@@ -1017,6 +1072,212 @@ def apply_list1_tables(
         )
 
     orbit_data = payload["get_grouped_orbit_matrices"]()
+
+    use_host_blas = (
+        list1_backend == "auto"
+        and list1_transform == "auto"
+        and (
+            queue is None
+            or isinstance(out_pot, np.ndarray)
+            or resolve_transform_kind(queue, list1_transform)[0] == "cpu"
+        )
+    )
+    if use_host_blas:
+        req_fold = extra_kwargs.get("list1_fold", False)
+        fold_builder = (
+            getattr(wrangler, "_build_graded_dense_fold", None)
+            if req_fold is True
+            else None
+        )
+        if (
+            fold_builder is not None
+            and not has_log_disp
+            and int(wrangler.potential_kind) == 1
+            and int(orbit_data.dim) == 3
+            and native_c_available()
+        ):
+            fold_cache = payload.setdefault(
+                "list1_graded_folds", _WeakCacheDict()
+            )
+            fold_key = (
+                _array_layout_cache_token(target_boxes, queue),
+                _array_layout_cache_token(neighbor_source_boxes_starts, queue),
+                _array_layout_cache_token(neighbor_source_boxes_lists, queue),
+                _array_layout_cache_token(tree.box_target_starts, queue),
+                float(table_root_extent),
+                int(table_starting_level),
+                case_encoding_bias,
+                scaling_power,
+                policy.mode == "per_level_tables",
+            )
+            hit_gf, graded_fold = _weak_cache_get(fold_cache, fold_key)
+            if not hit_gf:
+                graded_fold = fold_builder(
+                    table0=table0,
+                    orbit_data=orbit_data,
+                    box_centers=np.asarray(to_host(queue, tree.box_centers)),
+                    box_levels=np.asarray(to_host(queue, tree.box_levels)),
+                    box_target_starts=np.asarray(
+                        to_host(queue, tree.box_target_starts)
+                    ),
+                    box_target_counts=np.asarray(
+                        to_host(queue, counts_nonchild_dev)
+                    ),
+                    particle_local_ids=np.asarray(
+                        to_host(queue, particle_local_ids)
+                    ),
+                    target_boxes=np.asarray(to_host(queue, target_boxes)),
+                    neighbor_source_boxes_starts=np.asarray(
+                        to_host(queue, neighbor_source_boxes_starts)
+                    ),
+                    neighbor_source_boxes_lists=np.asarray(
+                        to_host(queue, neighbor_source_boxes_lists)
+                    ),
+                    root_extent=float(tree.root_extent),
+                    table_root_extent=float(table_root_extent),
+                    table_starting_level=int(table_starting_level),
+                    case_encoding_bias=case_encoding_bias,
+                    scaling_power=scaling_power,
+                    per_level_tables=(policy.mode == "per_level_tables"),
+                )
+                if graded_fold is not None:
+                    _weak_cache_put(
+                        fold_cache,
+                        fold_key,
+                        graded_fold,
+                        (
+                            target_boxes,
+                            neighbor_source_boxes_starts,
+                            neighbor_source_boxes_lists,
+                            tree.box_target_starts,
+                        ),
+                        maxsize=8,
+                    )
+            if graded_fold is not None:
+                executors_gf = getattr(wrangler, "_list1_canon_executors", None)
+                if executors_gf is None:
+                    executors_gf = {}
+                    wrangler._list1_canon_executors = executors_gf
+                executors_gf[("list1_graded_fold", fold_key)] = graded_fold
+                mode_coefs_h = np.asarray(to_host(queue, mode_coefs))
+                out_is_host = isinstance(out_pot, np.ndarray)
+                if out_is_host:
+                    out_h = out_pot
+                elif graded_fold.n_tbox * graded_fold.n_q == out_pot.size:
+                    out_h = np.empty(out_pot.shape, dtype=out_pot.dtype)
+                else:
+                    out_h = np.asarray(out_pot.get(queue=queue))
+                graded_fold.apply_particles(
+                    mode_coefs_h, out_pot=out_h, accumulate=False
+                )
+                if out_is_host:
+                    if queue is not None:
+                        cl_mod, _ = _require_pyopencl()
+                        return out_h, cl_mod.enqueue_marker(queue)
+                    return out_h, None
+                cl_mod, _ = _require_pyopencl()
+                out_pot.set(out_h, queue=queue)
+                evt = cl_mod.enqueue_marker(queue)
+                out_pot.add_event(evt)
+                return out_pot, evt
+
+        from volumential.tables.list1._blas_host import (
+            build_list1_host_blas_plan,
+            execute_list1_host_blas,
+        )
+
+        blas_plan_cache = payload.setdefault(
+            "list1_host_blas_plans", _WeakCacheDict()
+        )
+        blas_plan_key = (
+            _array_layout_cache_token(target_boxes, queue),
+            _array_layout_cache_token(neighbor_source_boxes_starts, queue),
+            _array_layout_cache_token(neighbor_source_boxes_lists, queue),
+            _array_layout_cache_token(tree.box_target_starts, queue),
+            float(table_root_extent),
+            int(table_starting_level),
+            case_encoding_bias,
+            scaling_power,
+            has_log_disp,
+            policy.mode == "per_level_tables",
+            int(wrangler.potential_kind),
+        )
+        hit_bp, blas_plan = _weak_cache_get(blas_plan_cache, blas_plan_key)
+        if not hit_bp:
+            blas_plan = build_list1_host_blas_plan(
+                orbit_data=orbit_data,
+                box_centers=np.asarray(to_host(queue, tree.box_centers)),
+                box_levels=np.asarray(to_host(queue, tree.box_levels)),
+                box_target_starts=np.asarray(
+                    to_host(queue, tree.box_target_starts)
+                ),
+                box_target_counts=np.asarray(
+                    to_host(queue, counts_nonchild_dev)
+                ),
+                particle_local_ids=np.asarray(
+                    to_host(queue, particle_local_ids)
+                ),
+                target_boxes=np.asarray(to_host(queue, target_boxes)),
+                neighbor_source_boxes_starts=np.asarray(
+                    to_host(queue, neighbor_source_boxes_starts)
+                ),
+                neighbor_source_boxes_lists=np.asarray(
+                    to_host(queue, neighbor_source_boxes_lists)
+                ),
+                root_extent=float(tree.root_extent),
+                table_root_extent=float(table_root_extent),
+                table_starting_level=int(table_starting_level),
+                case_encoding_bias=case_encoding_bias,
+                scaling_power=scaling_power,
+                has_log_disp=has_log_disp,
+                per_level_tables=(policy.mode == "per_level_tables"),
+                potential_kind=int(wrangler.potential_kind),
+            )
+            if blas_plan is not None:
+                _weak_cache_put(
+                    blas_plan_cache,
+                    blas_plan_key,
+                    blas_plan,
+                    (
+                        target_boxes,
+                        neighbor_source_boxes_starts,
+                        neighbor_source_boxes_lists,
+                        tree.box_target_starts,
+                    ),
+                    maxsize=8,
+                )
+        if blas_plan is not None:
+            executors_bp = getattr(wrangler, "_list1_canon_executors", None)
+            if executors_bp is None:
+                executors_bp = {}
+                wrangler._list1_canon_executors = executors_bp
+            executors_bp[("list1_host_blas", blas_plan_key)] = blas_plan
+            mode_coefs_h = np.asarray(to_host(queue, mode_coefs))
+            out_is_host = isinstance(out_pot, np.ndarray)
+            if out_is_host:
+                out_h = out_pot
+            elif blas_plan.n_tboxes * blas_plan.n_q == out_pot.size:
+                out_h = np.empty(out_pot.shape, dtype=out_pot.dtype)
+            else:
+                out_h = np.asarray(out_pot.get(queue=queue))
+            execute_list1_host_blas(
+                orbit_data=orbit_data,
+                plan=blas_plan,
+                mode_coefs=mode_coefs_h,
+                out_pot=out_h,
+                accumulate=False,
+            )
+            if out_is_host:
+                if queue is not None:
+                    cl_mod, _ = _require_pyopencl()
+                    return out_h, cl_mod.enqueue_marker(queue)
+                return out_h, None
+            cl_mod, _ = _require_pyopencl()
+            out_pot.set(out_h, queue=queue)
+            evt = cl_mod.enqueue_marker(queue)
+            out_pot.add_event(evt)
+            return out_pot, evt
+
     orbit_dev = payload.get("canon_orbit_dev")
     if orbit_dev is None or payload.get("canon_orbit_owner") is not orbit_data:
         orbit_dev = upload_grouped_orbit_matrices(queue, orbit_data)

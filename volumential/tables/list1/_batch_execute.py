@@ -716,7 +716,12 @@ def apply_list1_tables_batch(
     for table in near_field_tables:
         table.symmetry_source_direction = symmetry_source_direction
 
-    eval_dtype = _list1_eval_dtype(wrangler.dtype, out_kernel)
+    eval_dtype = _list1_eval_dtype(
+        wrangler.dtype,
+        out_kernel,
+        kernel_extra_kwargs=getattr(wrangler, "kernel_extra_kwargs", None),
+        near_field_tables=near_field_tables,
+    )
     repr_cache = getattr(wrangler, "_kernel_repr_cache", None)
     if repr_cache is not None:
         out_knl_repr = repr_cache.get(out_kernel)

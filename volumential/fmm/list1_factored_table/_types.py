@@ -17,13 +17,24 @@ from volumential.fmm.list1_fold import List1Fold, validate_list1_fold
 KernelKind = Literal["laplace", "yukawa", "helmholtz"]
 
 #: Supported List 1 table factoring strategies.
-FactoringMode = Literal["pde_conforming", "exact_orbit"]
+FactoringMode = Literal["pde_conforming", "exact_orbit", "dense_orbit"]
 
 #: Canonical integer box-unit offsets for the 3 non-self 3D List 1 orbits.
 CANONICAL_NONSELF_OFFSETS_3D: tuple[tuple[int, int, int], ...] = (
     (-1, 0, 0),  # face (6 neighbors)
     (-1, -1, 0),  # edge (12 neighbors)
     (-1, -1, -1),  # vertex (8 neighbors)
+)
+
+#: Canonical quarter-box-unit offsets for the 6 cross-size 3D 2-to-1 List 1 orbits
+#: (3 fine-target/coarse-source + 3 coarse-target/fine-source = 112 cases).
+CANONICAL_CROSS_SIZE_QUARTER_VECS_3D: tuple[tuple[int, int, int], ...] = (
+    (-3, -1, -1),  # fine target, face-adjacent (24 cases)
+    (-3, -3, -1),  # fine target, edge-adjacent (24 cases)
+    (-3, -3, -3),  # fine target, vertex-adjacent (8 cases)
+    (-6, -2, -2),  # coarse target, face-adjacent (24 cases)
+    (-6, -6, -2),  # coarse target, edge-adjacent (24 cases)
+    (-6, -6, -6),  # coarse target, vertex-adjacent (8 cases)
 )
 
 #: Canonical orbit names corresponding to :data:`CANONICAL_NONSELF_OFFSETS_3D`.
@@ -156,10 +167,12 @@ class List1FactoredConfig:
         for Helmholtz, ``0.0`` for Laplace).
     :arg box_extent: Physical width :math:`b > 0` of a leaf box.
     :arg factoring_mode: ``"pde_conforming"`` (shared orthonormal PDE target
-        basis + muted-mode source stripping + local particular solution) or
+        basis + muted-mode source stripping + local particular solution),
         ``"exact_orbit"`` (muted-mode source stripping + exact truncated-SVD
         compression of the 3 canonical orbits + 48-element :math:`B_3` Weyl-chamber
-        self compression).
+        self compression), or ``"dense_orbit"`` (exact dense canonical orbit
+        blocks without low-rank SVD or parameter-dependent muted-mode
+        projection, ideal for machine-precision folding and parameter reuse).
     :arg harm_deg: Harmonic degree :math:`p` for ``"pde_conforming"`` target
         basis :math:`\\mathcal{H}_p`. ``None`` selects ``min(2 * quad_order, 32)``.
     :arg strip_muted: Strip exact double-vanishing muted bubbles
@@ -200,11 +213,18 @@ class List1FactoredConfig:
             raise ValueError(
                 f"box_extent must be finite and > 0, got {self.box_extent!r}"
             )
-        if self.factoring_mode not in ("pde_conforming", "exact_orbit"):
+        if self.factoring_mode not in (
+            "pde_conforming",
+            "exact_orbit",
+            "dense_orbit",
+        ):
             raise ValueError(
-                "factoring_mode must be 'pde_conforming' or 'exact_orbit', "
-                f"got {self.factoring_mode!r}"
+                "factoring_mode must be 'pde_conforming', 'exact_orbit', or "
+                f"'dense_orbit', got {self.factoring_mode!r}"
             )
+        if self.factoring_mode == "dense_orbit":
+            object.__setattr__(self, "strip_muted", False)
+            object.__setattr__(self, "svd_tol", None)
         if self.harm_deg is not None and (
             isinstance(self.harm_deg, bool) or int(self.harm_deg) < 1
         ):
@@ -244,6 +264,8 @@ class MemoryReport:
     total_compression_ratio: float
     #: Kept by folded applies next to the table, not part of the total above.
     list1_fold_bytes: int = 0
+    #: Number of cross-size (2:1 unequal-level) neighbor cases represented.
+    n_cross_size_cases: int = 0
 
 
 @dataclass(frozen=True)

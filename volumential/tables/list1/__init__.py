@@ -58,6 +58,11 @@ from volumential.tables.list1._batch_kernels import (
     list1_zero_targets_batch,
     list1_zero_targets_batch_schedule,
 )
+from volumential.tables.list1._blas_host import (
+    List1HostBlasPlan,
+    build_list1_host_blas_plan,
+    execute_list1_host_blas,
+)
 from volumential.tables.list1._execute import (
     _CSR_PAIR_CHECK_ONCE as _CSR_PAIR_CHECK_ONCE,
     _LOCAL_PAIR_CHECK_ONCE as _LOCAL_PAIR_CHECK_ONCE,
@@ -164,6 +169,7 @@ __all__ = [
     "List1CanonGPUBucket",
     "List1CanonGPUPlan",
     "List1CanonicalCSRPlan",
+    "List1HostBlasPlan",
     "List1ImplicitBdCSRPlan",
     "apply_list1_tables",
     "apply_list1_tables_batch",
@@ -171,8 +177,10 @@ __all__ = [
     "build_grouped_orbit_matrices",
     "build_grouped_orbit_metadata",
     "build_list1_canon_gpu_plan",
+    "build_list1_host_blas_plan",
     "build_list1_implicit_bd_plan",
     "build_list1_loopy_plan",
+    "execute_list1_host_blas",
     "execute_list1_implicit_bd",
     "execute_list1_implicit_bd_batch",
     "execute_list1_loopy",

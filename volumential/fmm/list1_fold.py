@@ -44,9 +44,10 @@ see for example Hackbusch, `doi:10.1007/s00211-008-0171-9
 from __future__ import annotations
 
 import threading
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -76,6 +77,10 @@ _MAX_TILE_ROWS: int = 12
 
 #: Relative size below which a parity block counts as zero by symmetry.
 _ZERO_BLOCK_TOL: dict[str, float] = {"d": 1.0e-13, "f": 1.0e-6}
+
+#: Relative size below which a nonzero off-symmetry parity block is flagged as
+#: likely rounding noise that silently degrades mirror-symmetry folding savings.
+_SYMMETRY_NOISE_WARN_MAX: dict[str, float] = {"d": 1.0e-6, "f": 1.0e-3}
 
 
 class List1FoldUnsupportedError(NearFieldUnsupportedError):
@@ -150,7 +155,7 @@ def fold_plan_bytes(
     n_src, n_tgt = int(sum(src_counts)), int(sum(tgt_counts))
     n_panel = sum(-(-int(n) // width) for n in tgt_counts)
     layouts: dict[int, int] = {}
-    numbers = indices = n_x = n_y = 0
+    numbers = indices = n_x = 0
     for mask in masks:
         blocks = [
             sum(int(n) for s, n in enumerate(src_counts) if s & ~mask & 7 == rest)
@@ -165,19 +170,21 @@ def fold_plan_bytes(
         numbers += n_panel * n_j * width + n_slot * n_modes
         numbers += n_boxes * (n_slot + 1)
         indices += n_panel + n_boxes * (n_slot + 3)
-        # Work arrays of one batch: at most the chunk of every thread, and at
-        # most all rows.
+        # Gather steps fuse accumulation directly into panel-major `u` (no `y`
+        # scratch); `x` holds up to `n_threads` row chunks.
         x_row = n_slot * n_modes if n_slot > 1 else 0
-        y_row = n_panel * width
-        chunk = max(CHUNK_BYTES // (8 * (x_row + y_row)), _MAX_TILE_ROWS)
         tiles = -(-n_boxes // _MAX_TILE_ROWS) * _MAX_TILE_ROWS
-        rows = min(tiles, max(1, n_threads) * chunk)
-        # The bound calls keep padded copies of the row arrays, row numbers, and
-        # one sign for each batch.
-        numbers += tiles * n_slot + -(-tiles // rows)
+        if x_row > 0:
+            chunk = max(CHUNK_BYTES // (8 * x_row), _MAX_TILE_ROWS)
+            rows = min(tiles, max(1, n_threads) * chunk)
+            n_x = max(n_x, rows * x_row)
+            n_batches = -(-tiles // rows)
+        else:
+            n_batches = 1
+        # Bound calls keep padded copies of the row arrays and batch scalars.
+        numbers += tiles * n_slot + n_batches
         indices += tiles * (n_slot + 1) + n_boxes
-        n_x, n_y = max(n_x, rows * x_row), max(n_y, rows * y_row)
-    numbers += n_x + n_y + n_boxes * n_panel * width
+    numbers += n_x + (n_boxes + _MAX_TILE_ROWS) * n_panel * width
     for n_modes in layouts.values():
         numbers += n_boxes * n_modes
         # The order of the modes, padded and as a list of blocks.
@@ -185,7 +192,7 @@ def fold_plan_bytes(
         numbers += n_src + 8
     # Parity classes of the modes and panels, and the modes of each panel.
     numbers += n_src + n_tgt + n_panel * (width + 1)
-    indices += n_tgt
+    indices += 3 * n_tgt
     if 8 * n_boxes * max(n_src, n_tgt) <= COPY_BYTES:
         numbers += n_boxes * (n_src + n_tgt)
     # Each aligned array can take 64 bytes more than its numbers.
@@ -236,6 +243,24 @@ class FoldReport:
     pair_multiplications: int
     table_bytes: int
     index_bytes: int
+
+    @property
+    def savings_ratio(self) -> float:
+        """Ratio of pairwise multiplications to folded multiplications."""
+        if self.multiplications <= 0:
+            return 1.0
+        return float(self.pair_multiplications / self.multiplications)
+
+
+@dataclass(frozen=True)
+class _PatternPackSpec:
+    """Layout metadata linking one input pattern to its packed ``t_pan`` buffer."""
+
+    active: bool
+    table_index: int  # index into List1FoldPlan._packed_tables, or -1 if inactive
+    layout_id: int
+    block: np.ndarray
+    active_diffs: np.ndarray  # (8,) bool of parity differences covered by this step
 
 
 @dataclass(frozen=True)
@@ -308,21 +333,30 @@ class FoldStep:
     out_box: np.ndarray
 
 
+def _diff_block_rel_max(
+    matrix: np.ndarray, src_par: np.ndarray, tgt_par: np.ndarray
+) -> np.ndarray:
+    """Return for each ``d = k ^ s`` in ``0..7`` the max relative ``T[k, s]``."""
+    mag = np.abs(matrix)
+    largest = float(mag.max()) if mag.size else 0.0
+    rel = np.zeros(8, dtype=np.float64)
+    if largest == 0.0:
+        return rel
+    inv_largest = 1.0 / largest
+    for s in np.unique(src_par):
+        col_max = mag[src_par == s].max(axis=0)
+        for k in np.unique(tgt_par):
+            val = float(col_max[tgt_par == k].max()) * inv_largest
+            d = int(k ^ s)
+            rel[d] = max(rel[d], val)
+    return rel
+
+
 def _active_differences(
     matrix: np.ndarray, src_par: np.ndarray, tgt_par: np.ndarray, tol: float
 ) -> np.ndarray:
     """Return for which ``d = k ^ s`` some block ``T[k, s]`` is not zero."""
-    mag = np.abs(matrix)
-    largest = float(mag.max()) if mag.size else 0.0
-    active = np.zeros(8, dtype=bool)
-    if largest == 0.0:
-        return active
-    for s in np.unique(src_par):
-        col_max = mag[src_par == s].max(axis=0)
-        for k in np.unique(tgt_par):
-            if float(col_max[tgt_par == k].max()) > tol * largest:
-                active[k ^ s] = True
-    return active
+    return _diff_block_rel_max(matrix, src_par, tgt_par) > tol
 
 
 def _slot_layout(active: np.ndarray) -> tuple[int, tuple[int, ...], np.ndarray]:
@@ -389,6 +423,7 @@ class List1FoldPlan:
         n_sbox: int,
         n_tbox: int,
         dtype: Any,
+        zero_block_tol: float | None = None,
     ) -> None:
         self.dtype = np.dtype(dtype)
         if self.dtype.char not in "fdFD":
@@ -400,6 +435,11 @@ class List1FoldPlan:
         # Complex modes are stored as pairs of real modes of the same parity.
         self.parts = 2 if self.dtype.kind == "c" else 1
         self.real_dtype = np.dtype(self.dtype.char.lower())
+        self._zero_block_tol = (
+            _ZERO_BLOCK_TOL[self.real_dtype.char]
+            if zero_block_tol is None
+            else float(zero_block_tol)
+        )
         #: Target modes in one panel of 64 bytes, one or two vectors on current CPUs.
         self.width = 64 // self.real_dtype.itemsize
         self._src_par = np.repeat(
@@ -412,6 +452,10 @@ class List1FoldPlan:
         self.layouts: list[SourceLayout] = []
         self._layout_of: dict[int, int] = {}
         self.steps: list[FoldStep] = []
+        self._packed_tables: list[np.ndarray] = []
+        self._pattern_specs: list[_PatternPackSpec] = []
+        self._table_version: int = 0
+        self._sym_warn_events: list[tuple[float, int, int]] = []
         n_pairs = 0
         for pat in patterns:
             if pat.matrix.shape != (self.n_src, self.n_tgt):
@@ -422,6 +466,16 @@ class List1FoldPlan:
             n_pairs += int(pat.tbox.size)
             if pat.tbox.size:
                 self._add_pattern(pat)
+            else:
+                self._pattern_specs.append(
+                    _PatternPackSpec(
+                        active=False,
+                        table_index=-1,
+                        layout_id=-1,
+                        block=np.zeros(0, dtype=np.int64),
+                        active_diffs=np.zeros(8, dtype=bool),
+                    )
+                )
         tables = {id(s.t_pan): s.t_pan.nbytes for s in self.steps}
         index = {
             id(arr): arr.nbytes
@@ -439,6 +493,19 @@ class List1FoldPlan:
                 sum(index.values()) + sum(a.idx.nbytes for a in self.layouts)
             ),
         )
+        if self._sym_warn_events:
+            max_res = max(ev[0] for ev in self._sym_warn_events)
+            n_bad = len(self._sym_warn_events)
+            warnings.warn(
+                f"List1FoldPlan: small off-symmetry entries (up to {max_res:.2e} "
+                f"relative) kept extra parity blocks active on {n_bad} pattern(s), "
+                f"reducing folding multiplication savings to "
+                f"{self.report.savings_ratio:.2f}x. Symmetrize the input table over "
+                "its mirror orbit or pass a larger zero_block_tol to recover full "
+                "mirror-symmetry savings.",
+                UserWarning,
+                stacklevel=2,
+            )
         self._runners: dict[Any, Any] = {}
         self._lock = threading.Lock()
 
@@ -492,12 +559,39 @@ class List1FoldPlan:
         return self._layout_of[mask]
 
     def _add_pattern(self, pat: FoldPattern) -> None:
-        tol = _ZERO_BLOCK_TOL[self.real_dtype.char]
+        tol = self._zero_block_tol
         matrix = self._real_matrix(pat.matrix)
-        active = _active_differences(matrix, self._src_par, self._tgt.parity, tol)
+        rel_diffs = _diff_block_rel_max(matrix, self._src_par, self._tgt.parity)
+        active = rel_diffs > tol
         if not active.any():
+            self._pattern_specs.append(
+                _PatternPackSpec(
+                    active=False,
+                    table_index=-1,
+                    layout_id=-1,
+                    block=np.zeros(0, dtype=np.int64),
+                    active_diffs=np.zeros(8, dtype=bool),
+                )
+            )
             return
         d0, bits, d_values = _slot_layout(active)
+        # Detect small rounding noise in off-symmetry blocks that inflated d_values.
+        warn_cap = _SYMMETRY_NOISE_WARN_MAX[self.real_dtype.char]
+        dominant = rel_diffs > warn_cap
+        if dominant.any():
+            _, _, dom_vals = _slot_layout(dominant)
+            if dom_vals.size < d_values.size:
+                noisy_mask = active & ~dominant
+                if noisy_mask.any():
+                    self._sym_warn_events.append(
+                        (
+                            float(rel_diffs[noisy_mask].max()),
+                            int(d_values.size),
+                            int(dom_vals.size),
+                        )
+                    )
+        active_cov = np.zeros(8, dtype=bool)
+        active_cov[d_values] = True
         code = np.asarray(pat.code, dtype=np.int64) & 7
         slot = _slot_bits(code, bits)
         weight = np.real(np.asarray(pat.scale)) * parity_sign(code, d0)
@@ -511,7 +605,20 @@ class List1FoldPlan:
         n_scatter = np.unique(sbox * (int(s_wave.max()) + 1) + s_wave).size
         # A target may appear only once in a scatter step (no write conflicts).
         if n_scatter < n_gather and np.unique(tbox).size == tbox.size:
-            self._add_scatter(matrix, d_values, tbox, sbox, slot, s_wave, weight)
+            lay_id, block, t_pan = self._add_scatter(
+                matrix, d_values, tbox, sbox, slot, s_wave, weight
+            )
+            t_idx = len(self._packed_tables)
+            self._packed_tables.append(t_pan)
+            self._pattern_specs.append(
+                _PatternPackSpec(
+                    active=True,
+                    table_index=t_idx,
+                    layout_id=lay_id,
+                    block=block,
+                    active_diffs=active_cov,
+                )
+            )
             return
         shared: dict[str, Any] = {}
         for wave in range(int(t_wave.max()) + 1):
@@ -526,6 +633,17 @@ class List1FoldPlan:
                 weight[sel],
                 shared,
             )
+        t_idx = len(self._packed_tables)
+        self._packed_tables.append(shared["t_pan"])
+        self._pattern_specs.append(
+            _PatternPackSpec(
+                active=True,
+                table_index=t_idx,
+                layout_id=int(shared["layout"]),
+                block=shared["block"],
+                active_diffs=active_cov,
+            )
+        )
 
     def _pack(
         self, matrix: np.ndarray, layout: SourceLayout, block: np.ndarray
@@ -577,6 +695,7 @@ class List1FoldPlan:
             )
             shared.update(
                 layout=lay_id,
+                block=block,
                 t_pan=t_pan,
                 mults=mults,
                 in_sgn=np.ascontiguousarray(sgn, dtype=real),
@@ -625,7 +744,7 @@ class List1FoldPlan:
         slot: np.ndarray,
         wave: np.ndarray,
         weight: np.ndarray,
-    ) -> None:
+    ) -> tuple[int, np.ndarray, np.ndarray]:
         lay_id = self._layout(())
         lay = self.layouts[lay_id]
         block = lay.block_of[
@@ -655,6 +774,222 @@ class List1FoldPlan:
                 out_box=tbox[order].astype(np.int32),
             )
         )
+        return lay_id, block, t_pan
+
+    # }}}
+
+    # {{{ packed table reuse across parameters
+
+    def packed_tables(self) -> tuple[np.ndarray, ...]:
+        """Return copies of this plan's packed parity-block table arrays."""
+        return tuple(arr.copy() for arr in self._packed_tables)
+
+    def pack_matrices(
+        self,
+        matrices: Sequence[np.ndarray],
+        *,
+        check_symmetry: bool = True,
+    ) -> tuple[np.ndarray, ...]:
+        """Pack new interaction matrices into this plan's exact panel layout.
+
+        :arg matrices: one ``(n_src, n_tgt)`` matrix per pattern originally
+            passed to :class:`List1FoldPlan`, in the same order.
+        :arg check_symmetry: when ``True``, raise :class:`ValueError` if any
+            matrix has non-negligible entries outside the active parity blocks
+            recorded when this plan was built.
+        :returns: tuple of packed table arrays suitable for
+            :meth:`set_packed_tables` or :meth:`combine_packed_tables`.
+        """
+        if len(matrices) != len(self._pattern_specs):
+            raise ValueError(
+                f"expected {len(self._pattern_specs)} matrices matching the "
+                f"plan's patterns, got {len(matrices)}"
+            )
+        tol = max(
+            self._zero_block_tol,
+            1.0e-12 if self.real_dtype.char == "d" else 1.0e-5,
+        )
+        out: list[np.ndarray] = []
+        for idx, (mat, spec) in enumerate(
+            zip(matrices, self._pattern_specs, strict=True)
+        ):
+            arr = np.asarray(mat)
+            if arr.shape != (self.n_src, self.n_tgt):
+                raise ValueError(
+                    f"matrix {idx} has shape {arr.shape}, expected "
+                    f"{(self.n_src, self.n_tgt)}"
+                )
+            if not spec.active:
+                if (
+                    check_symmetry
+                    and arr.size
+                    and float(np.max(np.abs(arr))) > 0.0
+                ):
+                    raise ValueError(
+                        f"matrix {idx} is nonzero for a pattern that was zero "
+                        "when this plan was built"
+                    )
+                continue
+            rmat = self._real_matrix(arr)
+            if check_symmetry:
+                rel = _diff_block_rel_max(rmat, self._src_par, self._tgt.parity)
+                outside = ~spec.active_diffs
+                if outside.any() and float(rel[outside].max()) > tol:
+                    raise ValueError(
+                        f"matrix {idx} has entries of relative size "
+                        f"{float(rel[outside].max()):.2e} outside this plan's "
+                        "active mirror-symmetry parity blocks"
+                    )
+            packed, _ = self._pack(rmat, self.layouts[spec.layout_id], spec.block)
+            out.append(packed)
+        return tuple(out)
+
+    def set_packed_tables(self, tables: Sequence[np.ndarray]) -> None:
+        """Replace this plan's packed parity-block tables in place.
+
+        Updates the buffers referenced by bound host runners directly without
+        rebuilding box-pair indices or rebinding compiled kernels. Cached
+        OpenCL runners synchronize their device buffers on the next launch.
+        """
+        if len(tables) != len(self._packed_tables):
+            raise ValueError(
+                f"expected {len(self._packed_tables)} packed tables, "
+                f"got {len(tables)}"
+            )
+        with self._lock:
+            prepared: list[np.ndarray] = []
+            for idx, (dst, src) in enumerate(
+                zip(self._packed_tables, tables, strict=True)
+            ):
+                src_arr = np.asarray(src, dtype=dst.dtype)
+                if src_arr.shape != dst.shape:
+                    raise ValueError(
+                        f"packed table {idx} has shape {src_arr.shape}, "
+                        f"expected {dst.shape}"
+                    )
+                prepared.append(src_arr)
+            for dst, src_arr in zip(
+                self._packed_tables, prepared, strict=True
+            ):
+                np.copyto(dst, src_arr)
+            self._table_version += 1
+
+    def combine_packed_tables(
+        self,
+        coeffs: Sequence[float | complex],
+        term_tables: Sequence[Sequence[np.ndarray]],
+        *,
+        remainder_tables: Sequence[np.ndarray] | None = None,
+        remainder_matrices: Sequence[np.ndarray] | None = None,
+        check_symmetry: bool = True,
+    ) -> None:
+        """Set this plan's packed tables in place to ``sum_m c_m * T_m (+ R)``.
+
+        Enables sub-millisecond parameter updates when a kernel table admits a
+        parameter-linear expansion plus an optional smooth remainder.
+
+        :arg coeffs: scalar combination coefficients ``c_m`` (real when the
+            plan's working dtype is real).
+        :arg term_tables: sequence of packed-table tuples, one per basis term
+            (each from :meth:`packed_tables` or :meth:`pack_matrices`).
+        :arg remainder_tables: optional pre-packed remainder tuple to add.
+        :arg remainder_matrices: optional dense modal remainder matrices to
+            pack via :meth:`pack_matrices` and add (mutually exclusive with
+            *remainder_tables*).
+        :arg check_symmetry: forwarded to :meth:`pack_matrices` when
+            *remainder_matrices* is provided.
+        """
+        if remainder_tables is not None and remainder_matrices is not None:
+            raise ValueError(
+                "pass at most one of remainder_tables and remainder_matrices"
+            )
+        n_terms = len(coeffs)
+        if n_terms != len(term_tables):
+            raise ValueError(
+                f"len(coeffs)={n_terms} does not match "
+                f"len(term_tables)={len(term_tables)}"
+            )
+        if n_terms == 0 and remainder_tables is None and remainder_matrices is None:
+            raise ValueError(
+                "combine_packed_tables requires at least one term or remainder"
+            )
+        rem_packed: Sequence[np.ndarray] | None = remainder_tables
+        if remainder_matrices is not None:
+            rem_packed = self.pack_matrices(
+                remainder_matrices, check_symmetry=check_symmetry
+            )
+        n_tabs = len(self._packed_tables)
+        for m, t_seq in enumerate(term_tables):
+            if len(t_seq) != n_tabs:
+                raise ValueError(
+                    f"term_tables[{m}] has {len(t_seq)} tables, expected {n_tabs}"
+                )
+        if rem_packed is not None and len(rem_packed) != n_tabs:
+            raise ValueError(
+                f"remainder has {len(rem_packed)} tables, expected {n_tabs}"
+            )
+        if self.parts == 1 and any(
+            float(np.imag(c)) != 0.0 for c in coeffs
+        ):
+            raise ValueError("complex coefficients require a complex-dtype plan")
+        c_list = [
+            complex(c) if self.parts == 2 else float(np.real(c)) for c in coeffs
+        ]
+
+        with self._lock:
+            # Validate all input shapes before mutating any live packed buffer.
+            for i, dst in enumerate(self._packed_tables):
+                for m in range(n_terms):
+                    tm = term_tables[m][i]
+                    if tm.shape != dst.shape:
+                        raise ValueError(
+                            f"term_tables[{m}][{i}] has shape {tm.shape}, "
+                            f"expected {dst.shape}"
+                        )
+                if rem_packed is not None:
+                    ri = rem_packed[i]
+                    if ri.shape != dst.shape:
+                        raise ValueError(
+                            f"remainder[{i}] has shape {ri.shape}, "
+                            f"expected {dst.shape}"
+                        )
+            blas_axpy = None
+            if self.parts == 1:
+                from scipy.linalg import blas as _scipy_blas
+
+                blas_axpy = (
+                    _scipy_blas.daxpy
+                    if self.real_dtype == np.dtype(np.float64)
+                    else _scipy_blas.saxpy
+                )
+            for i, dst in enumerate(self._packed_tables):
+                if n_terms == 0:
+                    dst.fill(0)
+                else:
+                    first_c = c_list[0]
+                    t0 = term_tables[0][i]
+                    if self.parts == 1:
+                        np.multiply(t0, first_c, out=dst)
+                        dst_flat = dst.ravel()
+                        for m in range(1, n_terms):
+                            cm = c_list[m]
+                            if cm != 0.0:
+                                assert blas_axpy is not None
+                                blas_axpy(term_tables[m][i].ravel(), dst_flat, a=cm)
+                    else:
+                        acc = np.zeros_like(dst)
+                        for m in range(n_terms):
+                            tm = term_tables[m][i]
+                            cm = complex(c_list[m])
+                            if cm.real != 0.0:
+                                acc += cm.real * tm
+                            if cm.imag != 0.0:
+                                acc[:, :, 0::2] -= cm.imag * tm[:, :, 1::2]
+                                acc[:, :, 1::2] += cm.imag * tm[:, :, 0::2]
+                        np.copyto(dst, acc)
+                if rem_packed is not None:
+                    dst[...] += rem_packed[i]
+            self._table_version += 1
 
     # }}}
 
@@ -737,9 +1072,26 @@ class List1FoldPlan:
             )
 
 
+if TYPE_CHECKING:
+    from volumential.fmm._list1_graded_fold import (
+        GradedDenseFold,
+        symmetrize_list1_block_3d,
+    )
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose graded-tree dense fold helpers without circular imports."""
+    if name in ("GradedDenseFold", "symmetrize_list1_block_3d"):
+        from volumential.fmm import _list1_graded_fold
+
+        return getattr(_list1_graded_fold, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "FoldPattern",
     "FoldReport",
+    "GradedDenseFold",
     "List1Fold",
     "List1FoldPlan",
     "List1FoldUnsupportedError",
@@ -748,5 +1100,6 @@ __all__ = [
     "fold_plan_bytes",
     "folds_uniform_grid",
     "parity_sign",
+    "symmetrize_list1_block_3d",
     "validate_list1_fold",
 ]

@@ -103,6 +103,28 @@ def _pack_projected_payload(table: Any) -> Any:
                 extra[f"aperm_{p_idx}_{b_idx}_c"] = c_in
                 extra[f"aperm_{p_idx}_{b_idx}_m"] = blk_t
     meta["a_perm_counts"] = perm_counts
+    cs_meta: list[dict[str, Any]] = []
+    for cs_idx, (cs_key, orb_cs) in enumerate(
+        getattr(table, "cross_size_factors", {}).items()
+    ):
+        cs_meta.append(
+            {
+                "key": [int(cs_key[0]), int(cs_key[1]), int(cs_key[2])],
+                "orbit_id": int(orb_cs.orbit_id),
+                "name": str(orb_cs.name),
+                "canonical_offset": list(orb_cs.canonical_offset),
+                "is_svd": bool(orb_cs.is_svd),
+                "rank": int(orb_cs.rank),
+            }
+        )
+        if orb_cs.is_svd:
+            assert orb_cs.u_left is not None and orb_cs.v_right is not None
+            extra[f"cs_{cs_idx}_u"] = orb_cs.u_left
+            extra[f"cs_{cs_idx}_v"] = orb_cs.v_right
+        else:
+            assert orb_cs.core is not None
+            extra[f"cs_{cs_idx}_c"] = orb_cs.core
+    meta["cross_size_orbits"] = cs_meta
 
     return ProjectedTablePayload(
         T_cases=np.zeros((1,), dtype=table.dtype),
@@ -259,9 +281,26 @@ def _unpack_projected_payload(
         for oid in range(3)
     )
     obj._offset_node_perm = {}
-    if config.factoring_mode == "exact_orbit":
+    if config.factoring_mode in ("exact_orbit", "dense_orbit"):
         for d, (_, b_code, _, _, _) in obj._offset_meta.items():
             obj._offset_node_perm[d] = b_code_node_permutation(
                 b_code, obj.quad_order, 3
             )
+    obj.cross_size_factors = {}
+    obj._cross_size_meta = {}
+    for cs_idx, om in enumerate(meta.get("cross_size_orbits", ())):
+        is_svd = bool(om["is_svd"])
+        key_l = om["key"]
+        co = om["canonical_offset"]
+        key_t = (int(key_l[0]), int(key_l[1]), int(key_l[2]))
+        obj.cross_size_factors[key_t] = _CanonicalOrbitFactor(
+            orbit_id=int(om["orbit_id"]),
+            name=str(om["name"]),
+            canonical_offset=(int(co[0]), int(co[1]), int(co[2])),
+            is_svd=is_svd,
+            rank=int(om["rank"]),
+            core=None if is_svd else extra[f"cs_{cs_idx}_c"],
+            u_left=extra[f"cs_{cs_idx}_u"] if is_svd else None,
+            v_right=extra[f"cs_{cs_idx}_v"] if is_svd else None,
+        )
     return obj

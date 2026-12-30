@@ -43,6 +43,10 @@ class MissingNearFieldWarning(RuntimeWarning):
     """A volume solve skipped List 1 because the solver has no near-field table."""
 
 
+class ProjectedNearFieldTableWarning(UserWarning):
+    """A user-supplied near-field table was projected onto a PDE-conforming basis."""
+
+
 def warn_missing_near_field(solver_name: str) -> None:
     """Warn that *solver_name* is about to return a potential without its List 1 part."""
     warnings.warn(
@@ -289,6 +293,13 @@ class NearFieldPayloadCacheMixin:
             self._nearfield_device_payload_cache.popitem(last=False)
         return payload
 
+    @staticmethod
+    def _build_graded_dense_fold(**kwargs: Any) -> Any:
+        """Build a 3D graded-tree dense fold evaluator for plain List 1."""
+        from volumential.fmm._list1_graded_fold import GradedDenseFold
+
+        return GradedDenseFold.from_orbit_data(**kwargs)
+
 
 class _FPNDWranglerBase(
     ExpansionWranglerInterface,
@@ -365,6 +376,7 @@ class _FPNDWranglerBase(
         engine_cls: type,
         *,
         backend_label: str,
+        was_auto: bool | None = None,
     ) -> None:
         """Resolve *pde_conforming* config and attach *engine_cls* when compatible."""
         from volumential.fmm.pde_conforming.config import (
@@ -372,8 +384,10 @@ class _FPNDWranglerBase(
         )
 
         self._pde_conforming_arg = pde_conforming
-        self._pde_conforming_auto = pde_conforming == "auto"
-        if self._pde_conforming_auto:
+        self._pde_conforming_auto = (
+            (pde_conforming == "auto") if was_auto is None else bool(was_auto)
+        )
+        if pde_conforming == "auto":
             list1_backend = self.list1_extra_kwargs.get("list1_backend", "auto")
             # "auto" compresses from q = 3 in 2D and from q = 4 in 3D. At q = 3
             # in 3D the largest target degree the 27 nodes accept leaves the
@@ -398,6 +412,21 @@ class _FPNDWranglerBase(
             self.pde_conforming_refusal = None if ok else reason
             if ok:
                 self._pde_conforming_engine = engine_cls(self, self.pde_conforming)
+                if self._pde_conforming_auto and getattr(
+                    self, "near_field_table", None
+                ):
+                    warnings.warn(
+                        f"{backend_label} is projecting the user-supplied "
+                        "near_field_table onto a PDE-conforming basis by default "
+                        "(pde_conforming='auto'), which assumes a resolved density "
+                        "and modifies the supplied table. Pass pde_conforming=False "
+                        "to apply the supplied table verbatim (optionally with "
+                        "list1_extra_kwargs={'list1_fold': True} for exact dense "
+                        "folding), or pass pde_conforming=True to silence this "
+                        "warning.",
+                        ProjectedNearFieldTableWarning,
+                        stacklevel=3,
+                    )
             elif not self._pde_conforming_auto:
                 logger.info(
                     "pde_conforming requested on %s wrangler but falling back "
@@ -469,4 +498,9 @@ class _FPNDWranglerBase(
             engine.clear_transient_state()
 
 
-__all__ = ["NearFieldPayloadCacheMixin", "_FPNDWranglerBase"]
+__all__ = [
+    "MissingNearFieldWarning",
+    "NearFieldPayloadCacheMixin",
+    "ProjectedNearFieldTableWarning",
+    "_FPNDWranglerBase",
+]

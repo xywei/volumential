@@ -438,6 +438,12 @@ def loopty_separable_3d(arr: np.ndarray, mat_1d: np.ndarray) -> np.ndarray:
     Executes in a single OpenMP-parallel L1/L2-resident Loopty pass with zero
     whole-grid transpose allocations and zero Python thread pools.
     """
+    from volumential.fmm._list1_sep3d_fast import fast_separable_3d
+
+    fast_out = fast_separable_3d(arr, mat_1d)
+    if fast_out is not None:
+        return fast_out
+
     a_arr = np.asarray(arr)
     m_arr = np.asarray(mat_1d)
     lead = a_arr.shape[:-1]

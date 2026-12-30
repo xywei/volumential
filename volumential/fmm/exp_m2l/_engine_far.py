@@ -384,6 +384,35 @@ def _eval_direct_impl(
         np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
     )
     t_host_start = time.perf_counter() if self._use_native_c else 0.0
+    extra_l1 = self.list1_extra_kwargs or {}
+    if (
+        self._use_native_c
+        and extra_l1.get("list1_backend", "auto") == "auto"
+        and extra_l1.get("list1_transform", "auto") != "gpu"
+    ):
+        pot_host = np.zeros((int(self.tree.ntargets),), dtype=self.dtype)
+        src_host = np.ascontiguousarray(
+            to_host(self.queue, src_func), dtype=self.dtype
+        )
+        pot_host, _ = apply_list1_tables(
+            self,
+            queue=self.queue,
+            tree=self.tree,
+            out_pot=pot_host,
+            out_kernel=self.kernel,
+            near_field_tables=tables,
+            list1_extra_kwargs=self.list1_extra_kwargs,
+            table_root_extent=table_root_extent,
+            table_starting_level=table_starting_level,
+            target_boxes=target_boxes,
+            neighbor_source_boxes_starts=neighbor_sources_starts,
+            neighbor_source_boxes_lists=neighbor_sources_lists,
+            mode_coefs=src_host,
+        )
+        return obj_array_1d([pot_host]), _HostTimingFuture(
+            time.perf_counter() - t_host_start
+        )
+
     cl, cla = _require_pyopencl()
     pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
     t0 = cl.enqueue_marker(self.queue)
