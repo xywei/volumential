@@ -387,6 +387,81 @@ def test_a_second_thread_waits(keep: tuple[bool, bool]) -> None:
     assert order == ["first", "second"]
 
 
+def test_stage_bundle_adapters_use_native_c_kernel_call_hooks(
+    unbound: list[str],
+) -> None:
+    """All StageBundle adapters route through NativeCKernel.__call__/call_once."""
+    from volumential.fmm._exp_m2l_native_c._bundle import (
+        _AdaptedBundledKernel,
+        _BundledCKernel,
+    )
+    from volumential.fmm.pde_conforming._native_c import _StageKernelHandle
+
+    for cls in (_BundledCKernel, _AdaptedBundledKernel, _StageKernelHandle):
+        assert cls.__call__ is ncb.NativeCKernel.__call__
+        assert cls.call_once is ncb.NativeCKernel.call_once
+
+    class _StubHandle:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self._written_names = frozenset({"out"})
+            self._user_param_names = ("src", "out")
+            self._term_params: dict[str, Any] = {}
+            self._contract = None
+
+        def __call__(self, *, src: np.ndarray, out: np.ndarray) -> None:
+            np.multiply(src, 2.0, out=out)
+
+        def bind(self, *, src: np.ndarray, out: np.ndarray) -> Any:
+            return lambda: np.multiply(src, 2.0, out=out)
+
+    stage = _StageKernelHandle(_StubHandle("stage_stub"))
+    bundled = _BundledCKernel(_StubHandle("bundled_stub"), object())
+    adapted = _AdaptedBundledKernel(
+        _BundledCKernel(_StubHandle("adapted_stub"), object()),
+        lambda kw: {"src": kw["x"], "out": kw["y"]},
+        param_order=("x", "y"),
+        written=frozenset({"y"}),
+    )
+
+    # Unbound calls outside SolverCalls must each fire NativeCKernel.call_once once.
+    x = np.array([1.0, 2.0, 3.0])
+    y = np.empty_like(x)
+    unbound.clear()
+    stage(src=x, out=y)
+    np.testing.assert_array_equal(y, 2.0 * x)
+    bundled(src=x, out=y)
+    np.testing.assert_array_equal(y, 2.0 * x)
+    adapted(x=x, y=y)
+    np.testing.assert_array_equal(y, 2.0 * x)
+    assert unbound == ["stage_stub", "bundled_stub", "adapted_stub"]
+
+    # Inside SolverCalls, first call binds via _bind_fixed and repeat replays bound.
+    calls = ncb.SolverCalls()
+    for kern, kw_fn in (
+        (stage, lambda a, b: {"src": a, "out": b}),
+        (bundled, lambda a, b: {"src": a, "out": b}),
+        (adapted, lambda a, b: {"x": a, "y": b}),
+    ):
+        unbound.clear()
+        with calls.solving():
+            a = calls.hold("a", x)
+            b = calls.empty("b", x.shape, x.dtype)
+            kern(**kw_fn(a, b))
+            first = calls.release(b)
+        assert unbound == [kern.name]
+        np.testing.assert_array_equal(first, 2.0 * x)
+
+        unbound.clear()
+        with calls.solving():
+            a = calls.hold("a", -x)
+            b = calls.empty("b", x.shape, x.dtype)
+            kern(**kw_fn(a, b))
+            second = calls.release(b)
+        assert unbound == []
+        np.testing.assert_array_equal(second, -2.0 * x)
+
+
 # }}}
 
 

@@ -20,7 +20,6 @@ from loopty import Schedule, StageBundle, waive
 from loopty.backends.c_cache import clear_c_cache_memory
 
 from volumential._runtime.native_c_backend import (
-    _KEEPING,
     NativeCKernel,
     _with_volumential_cache_dir,
     find_c_compiler,
@@ -137,21 +136,6 @@ class _BundledCKernel(NativeCKernel):
         fn = getattr(self._handle, "auto_checking_once", None)
         return _BundledCKernel(fn(), self._bundle) if callable(fn) else self
 
-    def call_once(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the compiled stage once via Loopty's ``CallPlan``."""
-        record = getattr(_KEEPING, "record", None)
-        if record is not None and not record.in_step:
-            record.do_not_keep()
-        self._handle(*args, **kwargs)
-
-    def __call__(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the stage in place on host NumPy buffers."""
-        keeping = getattr(_KEEPING, "calls", None)
-        if keeping is None or args:
-            self.call_once(*args, **kwargs)
-        else:
-            keeping._call(self, kwargs)
-
     def __getattr__(self, attr: str) -> Any:
         return getattr(self._handle, attr)
 
@@ -250,17 +234,9 @@ class _AdaptedBundledKernel(NativeCKernel):
             written=self._written,
         )
 
-    def call_once(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the adapted stage once without solver-call recording."""
-        self._inner.call_once(**self._normalize_kwargs(args, kwargs))
-
-    def __call__(self, *args: Any, **kwargs: Any) -> None:
-        """Invoke the adapted stage in place on host NumPy buffers."""
-        keeping = getattr(_KEEPING, "calls", None)
-        if keeping is None or args:
-            self.call_once(*args, **kwargs)
-        else:
-            keeping._call(self, kwargs)
+    def _invoke_once(self, *args: Any, **kwargs: Any) -> None:
+        """Invoke the underlying bundled handle once with mapped arguments."""
+        self._inner._invoke_once(**self._normalize_kwargs(args, kwargs))
 
     def __getattr__(self, attr: str) -> Any:
         return getattr(self._inner, attr)
