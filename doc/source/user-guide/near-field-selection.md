@@ -6,6 +6,18 @@ in memory and in what they ask of the density. The option `near_field` picks one
 Its default, `"auto"`, is the fastest measured method that is safe for the
 density you describe, and the report says which one it took and why.
 
+:::{note} Which near-field table am I using?
+From `q >= 4` in 3D (`q >= 3` in 2D), supported problems default to
+**PDE-conforming projected tables** (`"folded_pde"` or `"pde"`), which assume a
+smooth, resolved density on each box. To request exact unprojected tables, pass
+`near_field="plain"` (or `pde_conforming=False` on wranglers and
+{class}`~volumential.source.VolumePotentialSource`; on
+{class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM`, pass
+`density="any"` to avoid PDE-conforming projection). Call
+`solver.near_field_report()` or `wrangler.near_field_report()` at any time to
+inspect which table method is active, its memory cost, and why it was chosen.
+:::
+
 ## Which method when
 
 | Method | Take it when | Density | Memory | Where |
@@ -14,7 +26,7 @@ density you describe, and the report says which one it took and why.
 | `"pde"` | as above, and memory matters more than time | resolved | small | uniform solver, wranglers |
 | `"folded_svd"` | nothing is known about the density | any | medium to large | uniform solver |
 | `"svd"` | as above with less memory, or as a reference | any | small | uniform solver |
-| `"sog"` | memory is very short, or the grid has 8 boxes | any | smallest | uniform solver |
+| `"sog"` | memory is very short, or the grid has 8 boxes | any | smallest | uniform solver (for 2:1 adaptive trees, use {class}`~volumential.fmm.fast_volume_pareto.FastSOGVolumeFMM`) |
 | `"plain"` | the kernel or the density rules the others out | any | largest | wranglers |
 
 A density is *resolved* when polynomials of the given order on each box represent
@@ -121,8 +133,13 @@ message names the methods that work. Some checks run in the first pass.
 fp16 tables exist for `"pde"` only. `"folded_pde"` refuses `precision="fp16"`, and
 `"plain"` gives an fp32 result with it.
 
-The sum of Gaussians and the low-rank tables are not available on adaptive trees.
-`"folded_pde"` works on a GPU but is not timed there, so it is not the default.
+The `near_field="sog"` option and low-rank `"svd"` tables on
+{class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` / wranglers are
+for uniform trees only; for Sum-of-Gaussians evaluation on **2:1-balanced
+adaptive trees**, use
+{class}`~volumential.fmm.fast_volume_pareto.FastSOGVolumeFMM` (or table-free
+Box-DMK via {mod}`volumential.dmk.box_dmk`). `"folded_pde"` works on a GPU but
+is not timed there, so it is not the default.
 
 ## Ask without building anything
 

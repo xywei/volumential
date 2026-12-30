@@ -193,8 +193,8 @@ uniform 3D mesh need 7 products. A fine target on a 2:1 balanced tree never has
 two mirrored coarse neighbours, but a coarse source has mirrored fine targets, so
 that size relation uses the scatter form. The plan takes for each matrix the form
 that needs fewer products. Both forms are exact for every matrix. Missing
-neighbours are zero terms. Sharing products between mirrored boxes is an
-established technique, see
+neighbours are zero terms. Related symmetry and parity-exploitation techniques
+for hierarchical and tensor-grid operators appear in
 [Hackbusch (2008)](https://doi.org/10.1007/s00211-008-0171-9) and
 [Kohnke et al. (2021)](https://doi.org/10.1177/1094342020964857).
 
@@ -216,9 +216,11 @@ for OpenCL. Low-rank orbit tables are multiplied out before they are folded. The
 folded engine always uses orbit-resident tables.
 
 **Measured times.** Near field of the Native-C engine with `list1_fold=False` and
-`True`, encoding and decoding included, 3D Laplace, fp64, medians of 11 runs in
-turn on a shared AVX-512 machine, 1 and 4 threads. The uniform mesh has 512 boxes,
-the graded trees have 1114 and 1772 boxes:
+`True`, encoding and decoding included, 3D Laplace on PDE-conforming projected
+tables, fp64, medians of 11 runs in turn on a shared AVX-512 machine, 1 and 4
+threads. The ratios below compare the folded path against Volumential's own
+unfolded projected-table code (not against batched dense BLAS on plain tables).
+The uniform mesh has 512 boxes, the graded trees have 1114 and 1772 boxes:
 
 | Order | Uniform, 1 / 4 threads | Graded (1114), 1 / 4 threads | Graded (1772), 1 / 4 threads |
 | --- | --- | --- | --- |

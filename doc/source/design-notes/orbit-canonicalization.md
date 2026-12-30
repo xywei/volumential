@@ -11,8 +11,12 @@ the shape it has.*
 :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty canonical-orbit CSR runtime evaluation on CPU and GPU.
 :width: 100%
 
-Schematic, not computed output: how canonical orbits flow into portable Loopty
-0.8 CPU and GPU List 1 evaluators.
+Schematic, not computed output: how canonical orbits (33 cases $\to$ 7 orbits
+in 2D; 139 cases $\to$ 10 orbits in 3D) flow into portable Loopty CPU and GPU
+List 1 evaluators. Entry storage shrinks by up to $8\times$ (2D) / $48\times$
+(3D), while runtime evaluator memory falls by $139/10 \approx 14\times$ in 3D
+($33/7 \approx 4.7\times$ in 2D) when unpacking one dense $q^d \times q^d$
+block per orbit class.
 ```
 
 ## The redundancy
@@ -179,8 +183,10 @@ included.
 
 The blocks themselves stay dense: they are the operator the kernels
 multiply by, $8 L O q^{2d}$ bytes for $O$ canonical cases and $L$ levels in
-double precision ($O / n_{\rm cases}$ of a full table: 16 of 139 cases for a
-3D gradient, 10 for the 3D potential), held on the host and on the device.
+double precision ($O / n_{\rm cases}$ of a full table: 10 of 139 cases for the
+3D scalar potential — a $139/10 \approx 14\times$ runtime block reduction vs.
+up to $48\times$ entry storage reduction — 16 of 139 for a 3D gradient, and 7
+of 33 in 2D), held on the host and on the device.
 The CPU layout uploads them window by window into the transposed device
 buffer instead of forming a transposed host copy first. Full (unreduced)
 tables, tables without an orbit structure, and callers that pass per-entry

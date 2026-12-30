@@ -21,6 +21,19 @@ guide pages below.
    {func}`~volumential.source.V` ({doc}`pytential-interop`; requires optional
    `volumential[bie]` or `volumential[inducer]`).
 
+:::{note} Which near-field table am I using?
+From `q >= 4` in 3D (`q >= 3` in 2D), supported volume-FMM solvers and
+wranglers default to **PDE-conforming projected near-field tables** (which
+assume a density resolved by degree-$(q-1)$ polynomials on each box). To
+request exact unprojected near-field tables — for noisy data, jumps across box
+faces, or reference checks — pass `near_field="plain"` (or
+`pde_conforming=False` on wranglers and `VolumePotentialSource`, or
+`density="any"` on {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM`).
+Call `solver.near_field_report()` / `wrangler.near_field_report()` to inspect
+the active table method, memory footprint, and any automatic fallback
+({doc}`near-field-selection`).
+:::
+
 ---
 
 ## Volume potential solver matrix
