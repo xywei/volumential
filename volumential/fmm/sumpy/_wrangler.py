@@ -684,7 +684,11 @@ class FPNDSumpyExpansionWrangler(
                 level_start_source_box_nrs, source_boxes, src_weights
             )
         return self._timed_sumpy_stage(
-            type(self)._form_multipoles_sumpy_cached,
+            getattr(
+                type(self),
+                "_form_multipoles_sumpy_cached",
+                FPNDSumpyExpansionWrangler._form_multipoles_sumpy_cached,
+            ),
             level_start_source_box_nrs,
             source_boxes,
             src_weights,
@@ -714,7 +718,11 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
         return self._timed_sumpy_stage(
-            type(self)._coarsen_multipoles_cached,
+            getattr(
+                type(self),
+                "_coarsen_multipoles_cached",
+                FPNDSumpyExpansionWrangler._coarsen_multipoles_cached,
+            ),
             level_start_source_parent_box_nrs,
             source_parent_boxes,
             mpoles,
@@ -821,7 +829,11 @@ class FPNDSumpyExpansionWrangler(
             and self.supports_translation_classes
         ):
             return self._timed_sumpy_stage(
-                type(self)._multipole_to_local_chunked,
+                getattr(
+                    type(self),
+                    "_multipole_to_local_chunked",
+                    FPNDSumpyExpansionWrangler._multipole_to_local_chunked,
+                ),
                 level_start_target_box_nrs,
                 target_boxes,
                 src_box_starts,
@@ -903,7 +915,11 @@ class FPNDSumpyExpansionWrangler(
     ) -> StageResult:
         """L2L: push each parent's local expansion down to its children."""
         return self._timed_sumpy_stage(
-            type(self)._refine_locals_cached,
+            getattr(
+                type(self),
+                "_refine_locals_cached",
+                FPNDSumpyExpansionWrangler._refine_locals_cached,
+            ),
             level_start_target_or_target_parent_box_nrs,
             target_or_target_parent_boxes,
             local_exps,
@@ -948,7 +964,11 @@ class FPNDSumpyExpansionWrangler(
                 out_pot=out_pot,
             )
         return self._timed_sumpy_stage(
-            type(self)._eval_locals_sumpy_cached,
+            getattr(
+                type(self),
+                "_eval_locals_sumpy_cached",
+                FPNDSumpyExpansionWrangler._eval_locals_sumpy_cached,
+            ),
             level_start_target_box_nrs,
             target_boxes,
             local_exps,
