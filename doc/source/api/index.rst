@@ -221,8 +221,9 @@ Module map
       and kernel classification helpers.
     * :mod:`volumential.fmm.pde_conforming.basis` — Chebyshev modal bases,
       exact particular solvers, muted-bubble stripping, and octant folding.
-    * :mod:`volumential.fmm.pde_conforming.kernels` — polymorphic Loopty 0.8
-      OpenCL kernels and checked CPU/GPU schedules.
+    * :mod:`volumential.fmm.pde_conforming.kernels` — polymorphic Loopty
+      CPU/GPU kernels and checked OpenCL / single-``cc`` ``StageBundle``
+      schedules.
     * :mod:`volumential.fmm.pde_conforming.engine` — unified
       :class:`~volumential.fmm.pde_conforming.engine.BasePDEConformingEngine`,
       :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
@@ -261,9 +262,9 @@ Module map
     quadrature grids, and :func:`~volumential.dmk.splitting.select_dmk_parameters`.
   * :mod:`volumential.dmk.kernels` — exact kernel-splitting definitions for
     2D/3D Laplace, Yukawa, Stokes, Helmholtz, and 3D dyadic Maxwell.
-  * :mod:`volumential.dmk.ops` — device-resident ``loopty 0.8`` OpenCL
+  * :mod:`volumential.dmk.ops` — device-resident ``loopty`` CPU/GPU
     primitives (plane-wave colleague translation, directional sweeps, Box-DMK
-    SOG and Laplacian tail) with checked CPU and GPU schedules.
+    SOG and Laplacian tail) with checked Native-C and OpenCL schedules.
   * :mod:`volumential.dmk.solver` — :class:`~volumential.dmk.solver.DMKBoxTreeSolver`
     operating directly on uniform and 2:1 graded adaptive :mod:`boxtree` trees.
   * :mod:`volumential.dmk.volume_list1` —
@@ -278,9 +279,9 @@ Module map
     :class:`~volumential.dmk.pydmk_backend.PersistentPDMKTree`,
     :class:`~volumential.dmk.pydmk_backend.PyDMKVolumeSolver`,
     :func:`~volumential.dmk.pydmk_backend.compare_with_pydmk`).
-  * :mod:`volumential.dmk.flatiron_bdmk` — optional native ``ctypes`` bridge to
-    Flatiron ``BoxDMK`` (``libboxdmk``) for table-free 2D/3D volume potentials,
-    gradients, Hessians, and off-grid targets
+  * :mod:`volumential.dmk.flatiron_bdmk` — optional typed ``@loopty.foreign``
+    FFI bridge to Flatiron ``BoxDMK`` (``libboxdmk``) for table-free 2D/3D
+    volume potentials, gradients, Hessians, and off-grid targets
     (:class:`~volumential.dmk.flatiron_bdmk.FlatironBoxDMKSolver`,
     :func:`~volumential.dmk.flatiron_bdmk.make_flatiron_bdmk_solver`,
     :func:`~volumential.dmk.flatiron_bdmk.boxtree_to_bdmk_tree`,

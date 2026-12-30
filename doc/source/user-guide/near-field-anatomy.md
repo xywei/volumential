@@ -144,7 +144,7 @@ unit-box P2L maps via the exact 3D Laplace Taylor recurrence, contracts once
 along the three tensor axes with the 1-D Gauss upsampling matrix, caches the
 dimensionless bank per `(q_order, fine_order, order)`, and scales each level's
 bank by `(level_rscale / h)**deg / h`. {func}`~volumential.fmm.list4.apply_geometry_groups`
-then launches one checked Loopty 0.8 kernel per target level over count-free
+then launches one checked Loopty kernel per target level over count-free
 `Ragged["pairs"]` CSR rows directly from the coarse $q^3$ source strengths
 (zero runtime interpolation to fine nodes; see {doc}`../design-notes/loopty-kernels`):
 

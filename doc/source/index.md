@@ -63,19 +63,28 @@ u(\boldsymbol{x}) = \int_{\Omega} G(\boldsymbol{x}, \boldsymbol{y})\,
 f(\boldsymbol{y}) \, \mathrm{d}\boldsymbol{y}.
 $$
 
-The library provides two complementary volume-potential engines behind one
+The library is **pure-CPU-first and PyPI-installable** (`pip install volumential`
+with `loopty>=0.21.0` and `lanky>=0.18.0`, zero OpenCL setup required), with
+optional Inducer GPU/OpenCL and symbolic BIE extras (`[gpu]`, `[bie]`,
+`[inducer]`) and `[fmmlib]`. It provides complementary volume- and
+surface-potential engines behind both standalone native APIs and a unified
 symbolic {mod}`pytential` interface
 ({class}`~volumential.source.VolumePotentialSource` and
 {func}`~volumential.source.V`):
 
-- **Volume FMM (`fpnd`)**: well-separated far fields use particle FMM
-  expansions (`sumpy`, `pyfmmlib`, or Flatiron `fmm2dpy`/`fmm3dpy`) with
-  PDE-conforming leaf acceleration, while singular and near-singular List 1
-  interactions use precomputed, hyperoctahedrally symmetry-reduced tables
-  evaluated on device via Loopty 0.8 canonical-orbit kernels.
-- **Dual-Space Multilevel Kernel-Splitting (DMK)**: boxtree-native OpenCL DMK
+- **Directional $2d$-cone M2L & Volume FMM (`TaylorM2L`, `ExpM2L`, `fpnd`)**:
+  native single-`cc` `StageBundle` Loopty CPU/GPU engines with PDE-conforming
+  leaf acceleration and hyperoctahedrally symmetry-reduced List 1 tables
+  (including dimension-reducing identity tables up to `max_q_order=24`), plus
+  optional `sumpy`, `pyfmmlib`, and Flatiron `fmm2dpy`/`fmm3dpy` far fields.
+- **Dual-Space Multilevel Kernel-Splitting (DMK)**: boxtree-native CPU/GPU DMK
   (`backend="dmk"`), table-free Box-DMK (`backend="box_dmk"`), and optional
-  Flatiron `dmk` / `BoxDMK` bridges.
+  Flatiron `dmk` and `@loopty.foreign`-bound `BoxDMK` bridges.
+- **Surface BIE, Octree BIE Multigrid (OMG), Cut-Cell & RCIP**:
+  coarse-mesh-free $O(N)$ Octree BIE Multigrid, high-order curved cut-cell
+  local-fit (`mode="normal_hybrid"`, order-adaptive `tol`, pickle-free
+  `save_geometry`/`load_geometry`), Fast BBQ, Universal Target-Specific $O(p)$,
+  and 2D/3D recursive RCIP.
 
 Supported kernels include Laplace, Helmholtz (real or complex damped
 wavenumber), Yukawa, Biharmonic, Stokes, Kelvin (elasticity), Biot–Savart, Maxwell,
@@ -111,14 +120,14 @@ wrangler, windowed RKE tables, orbit symmetry, derivatives, and supported
 kernels.
 :::
 
-:::{grid-item-card} {octicon}`light-bulb` Design notes & Loopty 0.8 kernels
+:::{grid-item-card} {octicon}`light-bulb` Design notes & Loopty kernels
 :link: design-notes/index
 :link-type: doc
 
 Core computations documented alongside their live, statically checked
-`loopty 0.8` `@kernel` definitions: 6-layer architecture & 46-kernel catalog,
-PDE-conforming FMM & muted-bubble compression, ORBIT canonicalization, and
-windowed singular channels.
+`loopty` `@kernel` definitions: 6-layer acyclic architecture, single-`cc`
+`StageBundle` compilation, PDE-conforming FMM & muted-bubble compression,
+ORBIT canonicalization, and windowed singular channels.
 :::
 
 :::{grid-item-card} {octicon}`cpu` PDE-conforming FMM

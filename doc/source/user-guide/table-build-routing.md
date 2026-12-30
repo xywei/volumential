@@ -22,7 +22,7 @@ Near-field tables come from these builders:
   (`get_table(..., builder="auto")`, the default) takes the pairs of
   {data}`~volumential.tables.identity.layout.AUTOMATIC_IDENTITY_KERNELS` to
   it, every pair the module builds, when the request is one it builds
-  ({ref}`requests-auto-builds-by-identity`). Any other request, an order-17
+  ({ref}`requests-auto-builds-by-identity`). Any other request, an order-25
   Laplace table or an order-15 3D Laplace gradient table for instance, goes to Duffy
   quadrature. `builder="duffy"` always builds by Duffy quadrature. Registered with `build_method = ExternalAssembly` and
   `provenance_method = "identity"`.
@@ -45,7 +45,7 @@ table. An option given as `None` counts as not given.
 
 | request | built by |
 |---|---|
-| an order up to {func}`~volumential.tables.identity.layout.max_identity_order` (16 by default, 14 for the 3D Laplace gradients) | identity |
+| an order up to {func}`~volumential.tables.identity.layout.max_identity_order` (24 by default, 14 for the 3D Laplace gradients) | identity |
 | a higher order | Duffy |
 | `sumpy_knl` equal to the `kernel_type`'s own kernel | identity |
 | any other `sumpy_knl` | Duffy |
@@ -81,18 +81,18 @@ third derivative, $T$ the Laplace table and $M$ the integrals of the source mode
 
 | kernel | dimensions | table | orders under auto |
 |---|---|---|---|
-| Laplace source derivative (`"Laplace-SrcDx"`, `"Laplace-SrcDy"`, `"Laplace-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 16 in 2D, 1 to 14 in 3D |
+| Laplace source derivative (`"Laplace-SrcDx"`, `"Laplace-SrcDy"`, `"Laplace-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 24 in 2D, 1 to 14 in 3D |
 | Laplace directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | as above |
-| Biharmonic source derivative (`"Biharmonic-SrcDx"`, `"Biharmonic-SrcDy"`, `"Biharmonic-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 16 |
-| Biharmonic directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | 1 to 16 |
+| Biharmonic source derivative (`"Biharmonic-SrcDx"`, `"Biharmonic-SrcDy"`, `"Biharmonic-SrcDz"`) | 2, 3 | $-T_a$ | 1 to 24 |
+| Biharmonic directional source derivative along a constant vector $n$ | 2, 3 | $-\sum_a n_a T_a$ | 1 to 24 |
 | {func}`~volumential.kernels.free_space.biot_savart` | 3 | plus or minus one $T_a$; zero on the diagonal | 1 to 14 |
-| Stokeslet component $(i, j)$ of viscosity $\mu$ | 2, 3 | $-(\delta_{ij} T + T_{ij})/\mu$, plus $\delta_{ij} M / (8\pi\mu)$ in 2D | 1 to 16 |
-| Kelvin displacement component $(i, j)$ of shear modulus $\mu$ and Poisson's ratio $\nu$ (plane strain in 2D) | 2, 3 | $-(\delta_{ij} T + a T_{ij})/\mu$, plus $a\, \delta_{ij} M / (8\pi\mu)$ in 2D, with $a = 1/(2(1 - \nu))$ | 1 to 16 |
-| Target derivative along axis $k$ of either component | 2, 3 | $-(\delta_{ij} T_k + a T_{ijk})/\mu$ with the Laplace $T_k$ ($a = 1$ for the Stokeslet) | 1 to 16 in 2D; in 3D 1 to 14, and to 16 for $i \ne j$ |
+| Stokeslet component $(i, j)$ of viscosity $\mu$ | 2, 3 | $-(\delta_{ij} T + T_{ij})/\mu$, plus $\delta_{ij} M / (8\pi\mu)$ in 2D | 1 to 24 |
+| Kelvin displacement component $(i, j)$ of shear modulus $\mu$ and Poisson's ratio $\nu$ (plane strain in 2D) | 2, 3 | $-(\delta_{ij} T + a T_{ij})/\mu$, plus $a\, \delta_{ij} M / (8\pi\mu)$ in 2D, with $a = 1/(2(1 - \nu))$ | 1 to 24 |
+| Target derivative along axis $k$ of either component | 2, 3 | $-(\delta_{ij} T_k + a T_{ijk})/\mu$ with the Laplace $T_k$ ($a = 1$ for the Stokeslet) | 1 to 24 in 2D; in 3D 1 to 14, and to 24 for $i \ne j$ |
 | Source derivative along axis $k$ of either component | 2, 3 | minus the row above | as above |
-| Stresslet component $(i, j, k)$ | 2, 3 | $-2 T_{ijk} - \delta_{ij} T_k - \delta_{ik} T_j - \delta_{jk} T_i$ with the Laplace $T_k$ | 1 to 16 in 2D; in 3D 1 to 14, and to 16 for three different axes |
+| Stresslet component $(i, j, k)$ | 2, 3 | $-2 T_{ijk} - \delta_{ij} T_k - \delta_{ik} T_j - \delta_{jk} T_i$ with the Laplace $T_k$ | 1 to 24 in 2D; in 3D 1 to 14, and to 24 for three different axes |
 | Kelvin stress component $(i, j)$ for the force $k$, Poisson's ratio $\nu$ (plane strain in 2D) | 2, 3 | $-2a T_{ijk} - 2a\nu\, \delta_{ij} T_k - \delta_{ik} T_j - \delta_{jk} T_i$ with the Laplace $T_k$ | as above |
-| Second or third derivative of the biharmonic along axes, each in the target or the source | 2, 3 | plus or minus $T_{ij}$ or $T_{ijk}$ | 1 to 16 |
+| Second or third derivative of the biharmonic along axes, each in the target or the source | 2, 3 | plus or minus $T_{ij}$ or $T_{ijk}$ | 1 to 24 |
 | `"Constant"` | 1, 2, 3 | integrals of the source modes, products of Gauss weights | any |
 
 A single term with coefficient 1 or -1 copies the other table bit for bit.

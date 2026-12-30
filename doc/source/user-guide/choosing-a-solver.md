@@ -21,6 +21,19 @@ guide pages below.
    {func}`~volumential.source.V` ({doc}`pytential-interop`; requires optional
    `volumential[bie]` or `volumential[inducer]`).
 
+:::{note} Which near-field table am I using?
+From `q >= 4` in 3D (`q >= 3` in 2D), supported volume-FMM solvers and
+wranglers default to **PDE-conforming projected near-field tables** (which
+assume a density resolved by degree-$(q-1)$ polynomials on each box). To
+request exact unprojected near-field tables — for noisy data, jumps across box
+faces, or reference checks — pass `near_field="plain"` (or
+`pde_conforming=False` on wranglers and `VolumePotentialSource`, or
+`density="any"` on {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM`).
+Call `solver.near_field_report()` / `wrangler.near_field_report()` to inspect
+the active table method, memory footprint, and any automatic fallback
+({doc}`near-field-selection`).
+:::
+
 ---
 
 ## Volume potential solver matrix
@@ -69,9 +82,9 @@ See also {doc}`engine-selection`, {doc}`near-field-selection`, {doc}`directional
 | --- | --- | --- | --- | --- |
 | **Fast BBQ** (3D curved surface potentials) | {mod}`volumential.fmm.bbq_fast_eval` ({class}`~volumential.fmm.bbq_fast_eval.FastBBQEvaluator`, {class}`~volumential.fmm.bbq_fast_eval.BallLocalExpansionBBQ`, {class}`~volumential.fmm.bbq_fast_eval.TargetSpecificBBQ`, {class}`~volumential.fmm.bbq_fast_eval.HybridPrecomputeBBQ`) | 3D Laplace, Yukawa, Helmholtz SL / DL / CFIE on smooth intrinsic patches | Use `mode="auto"` (backed by {func}`~volumential.fmm.bbq_fast_eval.estimate_breakeven_evals`): picks `"ball_local"` or $O(p)$ `"target_specific"` for single evaluations and `"hybrid_precompute"` (+ `TwoLevelSpectralPreconditioner`) for repeated GMRES applies with zero runtime near-field kernel evaluations. | `"hybrid_precompute"` trades setup time and near-field memory for much faster matvecs; use `"ball_local"` or `"target_specific"` when you only need a few evaluations or have tight RAM. |
 | **Universal Target-Specific $O(p)$** | {mod}`volumential.fmm.universal_target_specific` ({func}`~volumential.fmm.universal_target_specific.evaluate_target_specific`, {func}`~volumential.fmm.universal_target_specific.select_local_expansion_strategy`, {class}`~volumential.fmm.universal_target_specific.AutomaticZonalExtractor`) | 3D Laplace, Yukawa, Helmholtz, Biharmonic, Brinkman, rotated anisotropic diffusion, advection–diffusion, 3D Stokes/Navier, fractional Laplacian, and black-box radial kernels (windowed RKE / DMK smooth) | Collapses $O(p^2)$ local sphere expansions to $O(p)$ via the zonal addition theorem (with exact whitening / exponential gauge maps or formula-free 1D meridian extraction). Use {func}`~volumential.fmm.universal_target_specific.select_local_expansion_strategy` to decide between $O(p)$ target-specific and $O(p^2)$ shared-ball expansions. | Requires rotational ($O(3)$) or affine/gauge reducibility; genuinely non-reducible anisotropic kernels (e.g., cubic anisotropy) stay in the $O(p^2)$ shared-ball basis. |
-| **Octree BIE Multigrid** | {mod}`volumential.fmm.octree_bie_multigrid` ({class}`~volumential.fmm.octree_bie_multigrid.OctreeBIEMultigrid`, {func}`~volumential.fmm.octree_bie_multigrid.auto_multigrid_config`, {func}`~volumential.fmm.octree_bie_multigrid.solve_bie_gmres_mg`, {func}`~volumential.fmm.octree_bie_multigrid.solve_bie_pcg_mg`) | All three BIE orders ($2s = -1$ SL FKIE, $2s = 0$ DL/CFIE SKIE, $2s = +1$ hypersingular FKIE); Laplace, Yukawa, Helmholtz CFIE, anisotropic diffusion, 3D Stokes, 3D Navier | Coarse-mesh-free $O(N)$ preconditioner built directly on a sparse occupied 2D quadtree / 3D octree (`OccupiedBoxTree`) with local sheet splitting for thin/close surfaces and direct coupling to RCIP corner/edge/vertex compression. | Setup builds box-local orthonormal or sheet-split trilinear hat hierarchies; worth it whenever unpreconditioned Krylov counts grow with $N$ or geometric aspect ratio (especially $2s = \pm 1$ first-kind operators and multi-sheet surfaces). |
+| **Octree BIE Multigrid (OMG)** | {mod}`volumential.fmm.octree_bie_multigrid` ({class}`~volumential.fmm.octree_bie_multigrid.OctreeBIEMultigrid`, {func}`~volumential.fmm.octree_bie_multigrid.auto_multigrid_config`, {func}`~volumential.fmm.octree_bie_multigrid.solve_bie_gmres_mg`, {func}`~volumential.fmm.octree_bie_multigrid.solve_bie_pcg_mg`) | All three BIE orders ($2s = -1$ SL FKIE, $2s = 0$ DL/CFIE SKIE, $2s = +1$ hypersingular FKIE); Laplace, Yukawa, Helmholtz CFIE, anisotropic diffusion, 3D Stokes, 3D Navier | Coarse-mesh-free $O(N)$ algebraic–geometric preconditioner built directly on a sparse occupied 2D quadtree / 3D octree ({class}`~volumential.tree.occupied.OccupiedBoxTree`) with dipole-separated skeleton List-2 interactions, local sheet splitting for thin/close surfaces, and direct coupling to RCIP corner/edge/vertex compression (building on FMM-box/hierarchical rank-structured multigrid literature, including $\mathcal{H}^2$-MG, Sushnikova, Turkiyyah, Chow & Keyes 2026, *SIAM Journal on Scientific Computing* 48(1):A286–A308, `arXiv:2501.17656`). | Setup builds box-local orthonormal or sheet-split trilinear hat hierarchies; worth it whenever unpreconditioned Krylov counts grow with $N$ or geometric aspect ratio (especially $2s = \pm 1$ first-kind operators and multi-sheet surfaces). |
 | **Curved Cut-Cells: High-Order Implicit BVP** | {mod}`volumential.fmm.cutcell_high_order_bvp` ({func}`~volumential.fmm.cutcell_high_order_bvp.solve_cutcell_bvp_3d`) | 3D Laplace, Yukawa, Helmholtz interior Dirichlet BVP on smooth implicit domains up to $q = 10$ | Orthogonal Legendre extension with inscribed host-box agglomeration for tiny slivers ($\theta_K$ down to $10^{-6}$), closed-form particular solutions, $\theta = 0.5$ dual-switch Green reduction, and composite-sinh near-wall quadrature. | Choose `mode="fused_cap_bie"` for exact cut-cell volume potentials and a $C^\infty$ boundary trace; choose `mode="extension_only"` only when you accept resolving a staircase boundary trace in the homogeneous BIE. |
-| **Curved Cut-Cells: Local Fit & Adaptive Octrees** | {mod}`volumential.fmm.cutcell_local_fit` ({class}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension`, {class}`~volumential.fmm.cutcell_local_fit.AdaptiveCutCellExtension`, {func}`~volumential.fmm.cutcell_local_fit.solve_cutcell_laplace_bvp`, {func}`~volumential.fmm.cutcell_local_fit.solve_adaptive_cutcell_laplace_bvp`) | 3D Laplace volume potential and Dirichlet BVP on parametric 3D surfaces, curved-edge lenses, and 2:1 balanced adaptive octrees | Rounding-aware nearest boundary foot search, noise-gain-screened local fits ($S \le 10$), tiny-leaf lender rule ($v < 0.03$), and jump-driven / direct-misfit adaptive surface panel splitting. | Specialized to 3D Laplace and parametric surfaces; for implicit smooth domains or Yukawa/Helmholtz cut-cell BVPs, use {mod}`volumential.fmm.cutcell_high_order_bvp`. |
+| **Curved Cut-Cells: Local Fit & Adaptive Octrees** | {mod}`volumential.fmm.cutcell_local_fit` ({class}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension`, {class}`~volumential.fmm.cutcell_local_fit.AdaptiveCutCellExtension`, {func}`~volumential.fmm.cutcell_local_fit.solve_cutcell_laplace_bvp`, {func}`~volumential.fmm.cutcell_local_fit.solve_adaptive_cutcell_laplace_bvp`) | 3D Laplace volume potential and Dirichlet BVP on parametric 3D surfaces, curved-edge lenses, and 2:1 balanced adaptive octrees | Rounding-aware nearest boundary foot search, noise-gain-screened local fits ($S \le 10$), oversampled Roberts $R_3$ interior cut-cell fits (Fryklund & Greengard 2023, *SIAM Journal on Scientific Computing* 45(6):A3001–A3019), tiny-leaf lender rule ($v < 0.03$), and jump-driven / direct-misfit adaptive surface panel splitting. Fast options on `LocalCutCellExtension`: `mode="normal_hybrid"` ($O(p_t^2 q_n)$ tangent-normal Chebyshev collars on smooth cut cells with automatic 3D fallback), order-adaptive `tol` (deg 7 / 9 / 11 via {func}`~volumential.fmm.cutcell_local_fit.select_order_adaptive_params`), and pickle-free `.npz` geometry disk cache (`save_geometry` / `load_geometry`). | Specialized to 3D Laplace and parametric surfaces; for implicit smooth domains or Yukawa/Helmholtz cut-cell BVPs, use {mod}`volumential.fmm.cutcell_high_order_bvp`. |
 | **Corner / Vertex RCIP: `dyadic_rcip` & 3D Recursive RCIP** | {mod}`volumential.fmm.corner_power_band` ({func}`~volumential.fmm.corner_power_band.build_dyadic_rcip_corner_operator`), {mod}`volumential.fmm.recursive_3d_rcip` ({func}`~volumential.fmm.recursive_3d_rcip.solve_2d_corner_recursive_rcip`, {func}`~volumential.fmm.recursive_3d_rcip.solve_3d_curved_edge_recursive_rcip`, {func}`~volumential.fmm.recursive_3d_rcip.solve_3d_vertex_recursive_rcip`), {mod}`volumential.fmm.vertex_rcip_hardening` ({func}`~volumential.fmm.vertex_rcip_hardening.solve_hardened_3d_vertex_rcip`) | 2D/3D Laplace, Yukawa, Helmholtz on straight or curved corners, variable-dihedral 3D curved edges, and polyhedral / skewed 3D vertices | **Default choice** for kernel-agnostic corners, curved edges, and all 3D vertices. Uses shell-by-shell recursive compression + Redheffer star-product doubling ($2^m$ levels in $m$ LU steps), Chebyshev-in-dihedral-angle curved-ridge tables, and midpoint strip-width matching for skewed 3D vertices. | Uses graded dyadic shells (more fine-level reconstruction bookkeeping than a single-panel power band on pure 2D straight Laplace corners). |
 | **Corner RCIP: `power_band`** | {mod}`volumential.fmm.corner_power_band` ({func}`~volumential.fmm.corner_power_band.build_power_band_corner_operator`, {func}`~volumential.fmm.corner_power_band.solve_polygon_laplace_power_band`, {func}`~volumential.fmm.corner_power_band.solve_polygon_laplace_mixed`) | 2D polygonal & curved-arc Laplace (Dirichlet, Neumann, and mixed BCs) | Universal fixed-band-of-powers basis ($\beta \in [1/2, 50]$) requiring no angle knowledge or exponent search, with corner value splitting for near-corner gradients down to $r = 10^{-12}$. Can also plug in as the inner core $R_0$ inside $m \ge 0$ outer dyadic RCIP shells for curved corners. | 2D Laplace only (use `dyadic_rcip` / {mod}`volumential.fmm.recursive_3d_rcip` for Helmholtz, Yukawa, or 3D edges and vertices). |
 
@@ -113,11 +126,18 @@ Three precision safeguards prevent silent accuracy loss:
    (including `tol <= 1e-5`). Avoid forcing `precision="fp32"` at $q \ge 14$ if
    you need $\le 10^{-5}$ accuracy.
 3. **CPU `precision="auto"` avoids software-emulated `fp16`**:
-   Native-C CPU engines (`ExpM2L`, `TaylorM2L`, `DMK`, and `PDE-conforming`)
-   pass `has_fp16=False` when `precision="auto"`, selecting `fp32` rather than
-   paying software FP16 pack/unpack overhead on CPUs. Explicit
-   `precision="fp16_mixed"` remains available when you specifically want to test
-   2-byte storage or run on VRAM-bound GPUs.
+   Native-C CPU box-code engines (`ExpM2L`, `TaylorM2L`, `DMK`, `FastNativeVolumeFMM`,
+   and `PDE-conforming`) pass `has_fp16=False` under `precision="auto"`,
+   selecting `fp32` rather than paying software-emulated FP16 pack/unpack
+   overhead on CPUs. Explicit `precision="fp16_mixed"` remains available when
+   you specifically want 2-byte storage on VRAM-bound GPUs or targeted tests.
+4. **High-order identity near-field tables (`max_q_order=24`)**:
+   Dimension-reducing identity tables ({mod}`volumential.tables.identity`)
+   default to `IdentityBuildConfig.max_q_order = 24` (covering tested orders up
+   to 24 for 2D/3D Laplace and Biharmonic potentials and derivatives; 3D
+   Laplace target gradients remain capped at order 14 via
+   `IDENTITY_ORDER_LIMITS`, with higher orders routed to Duffy quadrature; see
+   {doc}`identity-tables`).
 
 ### Threading etiquette (avoiding OpenMP / BLAS oversubscription)
 
@@ -142,8 +162,8 @@ and `OMP_PLACES=cores` (see {doc}`../benchmarks/index`).
 
 ### Pure-PyPI CPU install vs. optional extras
 
-Volumential's core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`,
-`scipy`) are pure PyPI packages:
+Volumential's core dependencies (`loopty>=0.21.0`, `lanky>=0.18.0`,
+`modepy>=2026.1`, `numpy`, `scipy`) are pure PyPI packages:
 
 ```bash
 pip install volumential
@@ -151,19 +171,22 @@ pip install volumential
 
 With the core CPU install alone, **~97% of Volumential's modules run out of the
 box on CPU** via the compiled Loopty-C backend (`backend="loopty-c"`), including
-`ExpM2L`, `TaylorM2L`, `DMK` / `Box-DMK`, `UnifiedBoxCode`, Wideband Helmholtz,
-Fast BBQ, Universal Target-Specific, Octree BIE Multigrid, Cut-Cell BVP & Local
-Fit, and 2D/3D RCIP — with zero OpenCL driver setup.
+`FastNativeVolumeFMM`, `ExpM2L`, `TaylorM2L`, `DMK` / `Box-DMK`,
+`UnifiedBoxCode`, Wideband Helmholtz, Fast BBQ, Universal Target-Specific,
+Octree BIE Multigrid (OMG), Cut-Cell BVP & Local Fit, and 2D/3D RCIP — with
+zero OpenCL driver setup.
 
 Optional extras add targeted capabilities (all loaded lazily so missing extras
-raise an actionable `ImportError` naming the exact extra to install):
+raise an actionable `ImportError` naming the exact extra to install). The
+optional Inducer GPU/OpenCL and symbolic BIE extras (`[gpu]`, `[bie]`,
+`[inducer]`) are first-class optional extensions:
 
 | Extra | What it adds | When to install it |
 | --- | --- | --- |
-| `volumential[gpu]` | `pyopencl`, `loopy`, `boxtree`, `pymbolic`, `pytools` | GPU execution (CUDA / ROCm / Intel / PoCL OpenCL) and OpenCL `boxtree` traversals. |
-| `volumential[bie]` | `pytential`, `meshmode`, `arraycontext`, `sumpy`, `gmsh_interop` | Symbolic {class}`~volumential.source.VolumePotentialSource` / {func}`~volumential.source.V` coupled volume–boundary integral equations and arbitrary symbolic `sumpy` kernels. |
-| `volumential[inducer]` | Convenience bundle (`volumential[gpu,bie]`) | Full GPU + symbolic Pytential/BIE stack in one install. |
-| `volumential[fmmlib]` | `pyfmmlib` (OpenMP Fortran build) | {class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler` for Fortran CPU FMM baselines and interoperability. |
+| `volumential[gpu]` | Optional Inducer GPU/OpenCL stack (`pyopencl`, `loopy`, `boxtree`, `pymbolic`, `pytools`) | GPU execution (CUDA / ROCm / Intel / PoCL OpenCL) and OpenCL `boxtree` traversals. |
+| `volumential[bie]` | Optional Inducer symbolic BIE stack (`pytential`, `meshmode`, `arraycontext`, `sumpy`, `gmsh_interop`) | Symbolic {class}`~volumential.source.VolumePotentialSource` / {func}`~volumential.source.V` coupled volume–boundary integral equations and arbitrary symbolic `sumpy` kernels. |
+| `volumential[inducer]` | Convenience bundle (`volumential[gpu,bie]`) | Full optional Inducer GPU + symbolic Pytential/BIE stack in one install. |
+| `volumential[fmmlib]` | `pyfmmlib>=2026.1` (OpenMP Fortran build) | {class}`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler` for Fortran CPU FMM baselines and interoperability. |
 | `volumential[benchmark]` | `mpmath` | Extended-precision reference checks and custom corner power-band table generation. |
 
 See {doc}`../getting-started/installation` for Git-pin details on optional
@@ -204,10 +227,17 @@ via `loopty-contributor`):
    every new `@kernel` module in `test/test_architecture_and_loopty.py` so CI
    verifies strict acyclic layering and **0 `REFUTED`** obligations under
    `IslOracle`.
-5. **No ad-hoc compiler subprocesses or raw `ctypes.CDLL`**:
-   All compiled native/WASM code routes through `volumential._native`
-   (`loopty.aot` with SHA-256 `manifest.json` verification) or
-   `volumential._runtime.native_c_backend`.
+5. **Zero raw inline C99, single-`cc` `StageBundle`, and `@loopty.foreign` FFI**:
+   Volumential enforces zero raw `loopy`, zero raw inline C99 compiler
+   harnesses, and zero ad-hoc `ctypes.CDLL` glue across the entire package
+   (`test/test_architecture_and_loopty.py`). Multi-stage Native-C solver
+   families compile in a single `cc` invocation via Loopty's `StageBundle`
+   (cached with SHA-256 `manifest.json` verification through
+   `volumential._native` / `volumential._runtime.native_c_backend`), and
+   external shared libraries such as Flatiron `BoxDMK` (`libboxdmk` in
+   {mod}`volumential.dmk.flatiron_bdmk`) bind through typed `@loopty.foreign`
+   FFI contracts. Every module under `volumential/` also obeys a permanent
+   `<1,500`-LOC monolith ceiling.
 
 ## Related pages
 

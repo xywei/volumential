@@ -7,18 +7,24 @@ bandwidth by canonicalizing table entries under hyperoctahedral symmetry orbits
 ``(source_mode, target_mode, interaction_case)``.
 
 .. figure:: ../gallery/orbit-reduction.svg
-   :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty 0.8 canonical-orbit CSR runtime evaluation on CPU and GPU.
+   :alt: Three-stage schematic from raw List 1 cases through vectorized canonical orbit reduction and SQLite v5.0 compact storage to Loopty canonical-orbit CSR runtime evaluation on CPU and GPU.
    :width: 100%
 
-   Schematic, not computed output: hyperoctahedral orbit reduction from table
-   construction to portable Loopty 0.8 CPU and GPU runtime evaluation.
+   Schematic, not computed output: hyperoctahedral orbit reduction (33 cases
+   to 7 orbits in 2D; 139 cases to 10 orbits in 3D) from table construction
+   (up to 8x / 48x entry storage reduction) to portable Loopty CPU and GPU
+   runtime evaluation (~14x fewer unpacked dense blocks in 3D, 139/10).
 
 At a glance
 -----------
 
 - Near-field tables canonicalize entries under the kernel's symmetry subgroup
-  and compute and store only canonical representatives (up to 8x reduction in
-  2D, up to 48x in 3D).
+  and compute and store only canonical representatives (up to 8x entry storage
+  reduction in 2D, up to 48x in 3D across the 33 2D / 139 3D 2:1-balanced List 1
+  cases). At runtime, unpacking one dense :math:`q^d \times q^d` block per
+  canonical case class (7 of 33 in 2D; 10 of 139 in 3D for scalar potentials)
+  reduces evaluator block memory by :math:`33/7 \approx 4.7\times` in 2D and
+  :math:`139/10 \approx 14\times` in 3D.
 - Vectorized NumPy group-action canonicalization in
   :mod:`volumential.tables.orbits` constructs canonical maps in milliseconds
   without Python per-entry loops.
@@ -95,7 +101,7 @@ consume the same compact canonical tables via
 See :doc:`../design-notes/orbit-canonicalization` for walkthroughs of the live
 ``list1_canon_csr_cpu_staged``, ``list1_canon_csr_gpu``, ``list1_box_disp_mass``,
 and ``list1_add_disp`` kernels, and :doc:`../design-notes/loopty-kernels` for
-how Volumential's ``loopty 0.8`` annotations and CPU/GPU schedules work.
+how Volumential's ``loopty`` annotations and CPU/GPU schedules work.
 
 Derivative kernels
 ------------------
