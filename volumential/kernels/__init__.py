@@ -4,6 +4,8 @@
 Install tiers
 -------------
 - **Pure-PyPI CPU core** (always loaded eagerly):
+  :mod:`~volumential.kernels.registry` (canonical kernel specifications,
+  exact 1D/2D/3D reference Green's functions, and solver capability matrix),
   :mod:`~volumential.kernels.greens` (analytical 2D/3D scalar and vector
   Green's functions and addition theorems),
   :mod:`~volumential.kernels.special_functions` (Schmidt-normalized solid
@@ -45,6 +47,23 @@ from volumential.kernels.greens import (
     eval_vector_dl_greens_3d,
     eval_vector_dl_tensor_3d,
     eval_vector_sl_greens_3d,
+)
+from volumential.kernels.registry import (
+    CANONICAL_KERNEL_NAMES,
+    CANONICAL_KERNELS,
+    VALID_DIMS,
+    VALID_OUTPUTS,
+    VALID_PRECISIONS,
+    VALID_TREES,
+    KernelSpec,
+    SolverCapability,
+    UnsupportedCapabilityError,
+    capability_matrix,
+    get_solver_capability,
+    list_kernels,
+    register_solver_capability,
+    resolve_kernel,
+    validate_kernel_dim,
 )
 from volumential.kernels.special_functions import (
     build_legendre_child_to_parent_shifts,
@@ -109,7 +128,13 @@ _LAZY_EXPORTS: dict[str, str] = {
 }
 
 __all__ = [
+    "CANONICAL_KERNELS",
+    "CANONICAL_KERNEL_NAMES",
     "CASE_ENCODING_BIAS_DEFAULT",
+    "VALID_DIMS",
+    "VALID_OUTPUTS",
+    "VALID_PRECISIONS",
+    "VALID_TREES",
     "CahnHilliardKernel",
     "ConstantKernel",
     "FractionalLaplacianExterior",
@@ -117,9 +142,13 @@ __all__ = [
     "GaussianComponent",
     "GaussianMixture",
     "KernelScalingPolicy",
+    "KernelSpec",
     "RieszPotentialKernel",
+    "SolverCapability",
+    "UnsupportedCapabilityError",
     "biot_savart",
     "build_legendre_child_to_parent_shifts",
+    "capability_matrix",
     "cheb_diff_matrix",
     "cheb_nodes_and_transform",
     "check_single_table_source_levels",
@@ -149,14 +178,18 @@ __all__ = [
     "gaussian_filter_mixture",
     "gaussian_mixture_tail_report",
     "get_kernel_scaling_policy",
+    "get_solver_capability",
     "inferred_scaling_spec",
     "kelvin_displacement",
     "kelvin_stress",
     "laplace3d_gaussian_potential",
     "legendre_child_to_parent_shift_1d",
+    "list_kernels",
     "maxwell_curl",
     "maxwell_vector_potential",
     "radial_basis",
+    "register_solver_capability",
+    "resolve_kernel",
     "riesz_potential_constant",
     "scaling_power_and_log_flag",
     "schmidt_diff_csr",
@@ -167,6 +200,7 @@ __all__ = [
     "stokes_velocity",
     "sum_of_gaussians",
     "total_degree_multi_indices",
+    "validate_kernel_dim",
     "warn_case_encoding_drift",
 ]
 
