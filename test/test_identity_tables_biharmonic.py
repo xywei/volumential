@@ -251,11 +251,11 @@ def test_channels_conform_to_protocols():
         assert isinstance(LogDistanceChannel(target_derivative=axis), PlanarChannel)
 
 
-def test_only_the_first_rung_is_built():
-    for bad in (3, 5, 0, -1, True, 1.0, 1.5, "1"):
+def test_powers_and_scales_that_are_not_built_are_refused():
+    for bad in (0, 2, -3, 11, True, 1.0, 1.5, "1"):
         with pytest.raises(ValueError, match="power"):
             DistancePowerChannel(power=bad)  # pyright: ignore[reportArgumentType]
-    for bad in (4, 0, 1, True, 2.0):
+    for bad in (1, 3, -2, 12, True, 2.0):
         with pytest.raises(ValueError, match="power"):
             DistancePowerLogChannel(power=bad)  # pyright: ignore[reportArgumentType]
     for bad in (0.0, float("nan"), float("inf"), True):

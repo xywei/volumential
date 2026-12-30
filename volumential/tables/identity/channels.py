@@ -29,8 +29,8 @@ along the four edges, or are computed semi-analytically (Gauss in one in-face
 axis, the segment closed form in the other).
 
 This module holds the 3D channel ``1/r``, :class:`InverseDistanceChannel`
-(scaled to the Laplace Green's function ``1/(4 pi r)``), and the face and
-volume recurrences it shares with the ``r`` channel of
+(scaled to the Laplace Green's function ``1/(4 pi r)``), and the segment, face and
+volume recurrences it shares with the odd powers of ``r`` of
 :mod:`volumential.tables.identity.polyharmonic`.  The protocol
 :class:`HomogeneousChannel` is the interface every 3D channel implements.
 """
@@ -343,7 +343,7 @@ class InverseDistanceChannel:
         :returns: ``F`` of shape ``(n, n, N)``.
         """
         return _semianalytic_face_moments(
-            height, eta0, eta1, n, gauss_axis, n_nodes, want_distance=False
+            height, eta0, eta1, n, gauss_axis, n_nodes
         )
 
     # }}}
@@ -402,9 +402,9 @@ def _semianalytic_face_moments(
     gauss_axis: int,
     n_nodes: int,
     *,
-    want_distance: bool = False,
+    power: int = -1,
 ) -> np.ndarray:
-    """Semi-analytic face moments of ``1/r`` or ``r``, shape ``(n, n, N)``."""
+    """Semi-analytic face moments of ``r^power``, *power* odd: ``(n, n, N)``."""
     h = np.asarray(height, dtype=np.float64).ravel()
     e0 = np.asarray(eta0, dtype=np.float64).ravel()
     e1 = np.asarray(eta1, dtype=np.float64).ravel()
@@ -414,9 +414,8 @@ def _semianalytic_face_moments(
     e_gauss, e_line = (e0, e1) if gauss_axis == 0 else (e1, e0)
     d2 = (h * h)[None, :] + (nodes[:, None] - e_gauss[None, :]) ** 2
     axial = np.broadcast_to(e_line[None, :], (n_nodes, nf))
-    if want_distance:
-        _, seg = _segment_moments(d2, axial, n + 2, n, n)
-        assert seg is not None
+    if power > 0:
+        seg = _odd_power_segment_moments(d2, axial, n, power)[-1]
     else:
         seg, _ = _segment_moments(d2, axial, n, 0, n)
     out = np.einsum("gs,lsn->gln", wp, seg.reshape(n, n_nodes, nf))
@@ -516,6 +515,55 @@ def _face_recurrence(
                - (s1[lev["m1"]] - e1 * s1[idx]))
         big_r[idx] = val / float(3 + b0[0] + b1[0])
     return big_f[:pad].reshape(n, n, nf), big_r[:pad].reshape(n, n, nf)
+
+
+def _odd_power_face_recurrence(
+    height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int, power: int
+) -> np.ndarray:
+    """Face moments ``int P_beta r^power``, *power* odd and positive.
+
+    Those of ``r`` from :func:`_face_recurrence`, then one pass of the in-face
+    Euler identity per further power ``s``: ``r^s`` is homogeneous of degree
+    ``s`` about the target, and its in-face part about the target's foot
+    satisfies ``v . grad r^s = s r^s - s h^2 r^(s-2)``, so that
+
+        ``(2 + s + |beta|) R^s_beta = Bd_beta + s h^2 R^(s-2)_beta
+        - sum_k (S_{beta - e_k} - eta_k S_beta)``.
+
+    :returns: an array of shape ``(n, n, N)``.
+    """
+    _, moments = _face_recurrence(height, eta0, eta1, n)
+    if power == 1:
+        return moments
+    h = np.asarray(height, dtype=np.float64).ravel()
+    e0 = np.asarray(eta0, dtype=np.float64).ravel()
+    e1 = np.asarray(eta1, dtype=np.float64).ravel()
+    nf, h2, pad = h.size, h * h, n * n
+    inside = np.stack([1.0 - e0, 1.0 + e0, 1.0 - e1, 1.0 + e1])
+    edges = _odd_power_segment_moments(
+        h2 + inside**2, np.stack([e1, e1, e0, e0]), n, power)
+    below = moments.reshape(pad, nf)
+    for s, edge in zip(range(3, power + 1, 2), edges[1:], strict=True):
+        # weighted by the target's in-face distance from the edge's line
+        w0p, w0m, w1p, w1m = inside[:, None, :] * np.moveaxis(
+            edge[:n].reshape(n, 4, nf), 1, 0)
+        out = np.zeros((pad + 1, nf))
+        s0, s1 = np.zeros((pad + 1, nf)), np.zeros((pad + 1, nf))
+        for lev in _face_levels(n):
+            b0, b1, idx = lev["b0"], lev["b1"], lev["idx"]
+            for b_cur, s_cur, m_key, mm_key in (
+                (b0, s0, "m0", "mm0"), (b1, s1, "m1", "mm1"),
+            ):
+                sel = np.flatnonzero(b_cur >= 1)
+                c = (2 * b_cur[sel] - 1).astype(np.float64)[:, None]
+                s_cur[idx[sel]] = s_cur[lev[mm_key][sel]] + c * out[lev[m_key][sel]]
+            val = (w0p[b1] + lev["s0"] * w0m[b1] + w1p[b0] + lev["s1"] * w1m[b0]
+                   + s * h2 * below[idx]
+                   - (s0[lev["m0"]] - e0 * s0[idx])
+                   - (s1[lev["m1"]] - e1 * s1[idx]))
+            out[idx] = val / float(2 + s + b0[0] + b1[0])
+        below = out[:pad]
+    return below.reshape(n, n, nf)
 
 
 def _edge_term(weight: np.ndarray, moment: np.ndarray) -> np.ndarray:
@@ -687,6 +735,43 @@ def _segment_moments(
         # distance moments are finite and have a closed form
         e[:, on] = _distance_moments_on_segment(eta[on], n_distance)
     return f, e
+
+
+def _odd_power_segment_moments(
+    dist2: np.ndarray, axial: np.ndarray, n: int, power: int
+) -> list[np.ndarray]:
+    """Moments ``int P_b r^s`` along ``[-1, 1]`` for ``s = 1, 3, ..., power``.
+
+    ``s = 1`` from the closed form (:func:`_segment_moments`), each further
+    power from the one below by one integration by parts,
+
+        ``(2 b + 1) e^s_b = s (N_{b-1} - N_{b+1})``, ``b >= 1``,
+        ``(1 + s) e^s_0 = [(w - eta) r^s] + s delta^2 e^(s-2)_0``,
+
+    with ``N_k = int P_k (w - eta) r^(s-2)``.  Each step reads two degrees
+    more of the moments below, so the first power has ``n + power - 1``.
+
+    :returns: per power, an array whose first *n* rows are its moments.
+    """
+    d2 = np.asarray(dist2, dtype=np.float64).ravel()
+    eta = np.asarray(axial, dtype=np.float64).ravel()
+    top = n + power - 1
+    _, e = _segment_moments(d2, eta, top + 2, top, top)
+    assert e is not None
+    out = [e]
+    right, left = 1.0 - eta, 1.0 + eta
+    r2p, r2m = d2 + right * right, d2 + left * left
+    end_p, end_m = right * np.sqrt(r2p), left * np.sqrt(r2m)
+    for s in range(3, power + 1, 2):
+        top -= 2
+        shifted = _banded_mul_shift(out[-1], eta, top + 1)
+        end_p, end_m = end_p * r2p, end_m * r2m
+        e = np.empty((top, eta.size))
+        e[0] = (end_p + end_m + s * d2 * out[-1][0]) / (1.0 + s)
+        for b in range(1, top):
+            e[b] = s * (shifted[b - 1] - shifted[b + 1]) / (2 * b + 1)
+        out.append(e)
+    return out
 
 
 def _distance_moments_on_segment(eta: np.ndarray, n: int) -> np.ndarray:

@@ -19,7 +19,9 @@ gradients in 2D and 3D (:data:`SUPPORTED_IDENTITY_KERNELS`); a pair in
 to the configuration's ``max_q_order``.  The same entry points build the second
 and third target derivatives of the biharmonic potentials
 (:data:`INTERNAL_IDENTITY_KERNELS`), which are bases for the tables of other
-kernels.
+kernels, and those of the pure powers of the distance
+(:data:`POWER_IDENTITY_KERNELS`), the terms of an expansion of another radial
+kernel about the target.
 """
 
 from __future__ import annotations
@@ -44,8 +46,10 @@ from volumential.tables.identity.planar_routes import (
 from volumential.tables.identity.polyharmonic import (
     _BIHARMONIC_SCALE_2D,
     _BIHARMONIC_SCALE_3D,
+    HIGHEST_POWER,
     DistancePowerChannel,
     DistancePowerLogChannel,
+    EvenPowerChannel,
 )
 from volumential.tables.identity.region import AxisAlignedBox
 from volumential.tables.identity.routes import (
@@ -81,6 +85,7 @@ __all__ = [
     "IDENTITY_GENERATOR_REVISION",
     "IDENTITY_ORDER_LIMITS",
     "INTERNAL_IDENTITY_KERNELS",
+    "POWER_IDENTITY_KERNELS",
     "SUPPORTED_IDENTITY_KERNELS",
     "IdentityBuildCertificate",
     "build_identity_table",
@@ -148,7 +153,20 @@ INTERNAL_IDENTITY_KERNELS = (
     (2, "Biharmonic-Dyyy"),
 )
 
-_ALL_KERNELS = SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS
+#: The powers of the distance, without a constant: ``"Power<p>"`` is ``r^p`` and
+#: ``"PowerLog<p>"`` is ``r^p log r``.  In 3D every ``p`` from -1; in 2D the even
+#: ones, with and without the logarithm.  Near the target the Yukawa and the
+#: Helmholtz kernels are sums of these with coefficients that hold all of the
+#: parameter.  :func:`build_identity_table` and :func:`identity_cardinal_rows`
+#: take them by name.  The table manager has no slot for them.
+POWER_IDENTITY_KERNELS = (
+    *((3, f"Power{p}") for p in range(-1, HIGHEST_POWER + 1)),
+    *((2, f"PowerLog{p}") for p in range(0, HIGHEST_POWER + 1, 2)),
+    *((2, f"Power{p}") for p in range(0, HIGHEST_POWER + 1, 2)),
+)
+
+_ALL_KERNELS = (SUPPORTED_IDENTITY_KERNELS + INTERNAL_IDENTITY_KERNELS
+                + POWER_IDENTITY_KERNELS)
 
 _ORDER_LIMITS: dict[tuple[int, str], int] = {
     (3, "Laplace-Dx"): 14,
@@ -177,6 +195,14 @@ def _family_and_axes(kernel_type: str) -> tuple[str, tuple[int, ...]]:
     """``"Biharmonic-Dxy"`` as ``("Biharmonic", (0, 1))``; ``()`` for a potential."""
     family, _, suffix = kernel_type.partition("-D")
     return family, tuple("xyz".index(axis) for axis in suffix)
+
+
+def _power_and_log(kernel_type: str) -> tuple[int, bool] | None:
+    """``"PowerLog4"`` as ``(4, True)``; ``None`` for a kernel of another kind."""
+    if not kernel_type.startswith("Power"):
+        return None
+    suffix = kernel_type.removeprefix("Power")
+    return int(suffix.removeprefix("Log")), suffix.startswith("Log")
 
 
 @dataclass(frozen=True)
@@ -355,6 +381,14 @@ def _require_extent(name: str, value: Any) -> float:
 
 def _channel_for(dim: int, kernel_type: str) -> Any:
     """The channel that computes the table of ``(dim, kernel_type)``."""
+    named = _power_and_log(kernel_type)
+    if named is not None:
+        power, logarithm = named
+        if logarithm:
+            return DistancePowerLogChannel(power=power, scale=1.0)
+        if power % 2:
+            return DistancePowerChannel(power=power, scale=1.0)
+        return EvenPowerChannel(power=power, dim=dim)
     family, axes = _family_and_axes(kernel_type)
     if len(axes) == 3:
         if dim == 3:
@@ -378,6 +412,12 @@ def _channel_for(dim: int, kernel_type: str) -> Any:
 
 def _sumpy_kernel_for(dim: int, kernel_type: str) -> Any:
     """The sumpy kernel the table manager attaches to ``(dim, kernel_type)``."""
+    named = _power_and_log(kernel_type)
+    if named is not None:
+        from volumential.kernels.free_space import distance_power
+
+        return distance_power(dim, named[0], logarithm=named[1])
+
     from sumpy.kernel import AxisTargetDerivative, BiharmonicKernel, LaplaceKernel
 
     family, axes = _family_and_axes(kernel_type)
@@ -496,7 +536,9 @@ def identity_cardinal_rows(
     the derivative of that in the target's coordinate.  Two or three axes, in
     increasing order, name a second or third derivative of it, as in
     ``"Biharmonic-Dxy"`` and ``"Biharmonic-Dxyy"``
-    (:data:`INTERNAL_IDENTITY_KERNELS`).
+    (:data:`INTERNAL_IDENTITY_KERNELS`).  ``"Power3"`` is ``r^3`` and
+    ``"PowerLog4"`` is ``r^4 log r``, without a constant
+    (:data:`POWER_IDENTITY_KERNELS`).
 
     :arg targets: target points of shape ``(T, d)``, ``d`` 2 or 3, in the same
         frame, anywhere: inside the box, outside it, or on its faces, edges
@@ -766,7 +808,9 @@ def build_identity_table(
         ``-Dx``, ``-Dy`` or, in 3D, ``-Dz`` appended
         (:data:`SUPPORTED_IDENTITY_KERNELS`); or a second or third derivative
         of ``"Biharmonic"``, such as ``"Biharmonic-Dxy"``, as a base for another
-        kernel's table (:data:`INTERNAL_IDENTITY_KERNELS`).
+        kernel's table (:data:`INTERNAL_IDENTITY_KERNELS`); or a power of the
+        distance, such as ``"Power3"`` or, in 2D, ``"PowerLog4"``
+        (:data:`POWER_IDENTITY_KERNELS`).
     :arg q_order: nodes per axis, from 1 to :func:`max_identity_order`.
     :arg source_box_level: the table is for boxes of width
         ``root_extent * 2**(-source_box_level)``.
@@ -886,6 +930,10 @@ def register_identity_table(
     from volumential.tables.cache import TableRequest
 
     _require_supported(dim, kernel_type)
+    if (dim, kernel_type) in POWER_IDENTITY_KERNELS:
+        raise NotImplementedError(
+            f"the table manager has no slot for {kernel_type!r}: build the table "
+            "with build_identity_table")
     config = IdentityBuildConfig() if config is None else config
     _require_order_supported(dim, kernel_type, _require_q_order(q_order),
                              config)
