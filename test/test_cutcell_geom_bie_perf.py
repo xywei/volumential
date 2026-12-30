@@ -120,13 +120,18 @@ def test_compiled_geom_and_bie_parity_against_numpy(body_name: str) -> None:
         foot_c.normal, foot_n.normal, rtol=1.0e-13, atol=1.0e-13
     )
 
-    # Exercise abs_eigenvalue_step=True directly
+    # Exercise abs_eigenvalue_step=True directly from perturbed nearest-chart
+    # foot points (matching stage-2 Hessian recovery without crossing into the
+    # opposite-hemisphere gnomonic tan(+-pi/2) pole on star charts).
+    ch_ae = foot_c.chart[:32]
+    u_ae0 = foot_c.params[:32, 0] + 0.08
+    v_ae0 = foot_c.params[:32, 1] - 0.08
     u_ae_c, v_ae_c, jet_ae_c = body._newton_batch(
-        pts[:32], ch[:32], u[:32], v[:32], max_iter=20, abs_eigenvalue_step=True
+        pts[:32], ch_ae, u_ae0, v_ae0, max_iter=20, abs_eigenvalue_step=True
     )
     u_ae_n, v_ae_n, jet_ae_n = _with_compiled_disabled(
         lambda: body._newton_batch(
-            pts[:32], ch[:32], u[:32], v[:32], max_iter=20, abs_eigenvalue_step=True
+            pts[:32], ch_ae, u_ae0, v_ae0, max_iter=20, abs_eigenvalue_step=True
         )
     )
     np.testing.assert_allclose(
