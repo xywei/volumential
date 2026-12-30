@@ -10,6 +10,7 @@ from dataclasses import replace
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
+from volumential._runtime.host import single_thread_blas
 from volumential._runtime.native_c_backend import SolverCalls
 from volumential.fmm.fast_native_fmm._host_hierarchy import _PureHostExpM2LHierarchy
 from volumential.fmm.fast_native_fmm._loopty_ops import (
@@ -697,7 +698,7 @@ class FastNativeVolumeFMM:
                 f"or ({self.n_dof},), got {arr.shape!r}"
             )
 
-        with self._solver_calls.solving():
+        with self._solver_calls.solving(), single_thread_blas():
             t_total0 = time.perf_counter()
             t_near = 0.0
             u_near: np.ndarray | None = None

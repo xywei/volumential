@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from volumential._runtime.host import single_thread_blas
 from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.list1_factored_table._serialization import (
     _pack_projected_payload,
@@ -815,6 +816,19 @@ class List1FactoredTable:
             ``list1_fold_bytes`` in :meth:`memory_report`.
         :returns: List 1 potentials of shape ``(nx, ny, nz, q^3)``.
         """
+        with single_thread_blas():
+            return self._apply_grid_body(
+                f_grid, periodic=periodic, list1_fold=list1_fold
+            )
+
+    def _apply_grid_body(
+        self,
+        f_grid: np.ndarray,
+        *,
+        periodic: bool = False,
+        list1_fold: List1Fold | None = None,
+    ) -> np.ndarray:
+        """Inner body of :meth:`apply_grid` run under single-threaded BLAS."""
         arr = np.asarray(f_grid)
         if arr.ndim != 4 or arr.shape[3] != self.n_q:
             raise ValueError(

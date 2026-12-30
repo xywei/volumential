@@ -95,12 +95,16 @@ def _resolve_wrangler_near_field(
         if precision_policy is None:
             precision_policy = config.precision_policy
     eff_nf_prec = "fp64" if precision is None else precision
-    eff_nf_eps = (
-        (1e-5 if quad_order <= 4 else 1e-9)
-        if precision_tol is None
-        else float(precision_tol)
+    eff_nf_eps: float | None = (
+        None
+        if (precision_tol is None and eff_nf_prec in ("fp16", "fp16_mixed"))
+        else (
+            (1e-5 if quad_order <= 4 else 1e-9)
+            if precision_tol is None
+            else float(precision_tol)
+        )
     )
-    if eff_nf_prec == "auto" and config is not None:
+    if eff_nf_prec == "auto" and config is not None and eff_nf_eps is not None:
         pol_nf = precision_policy
         eff_nf_eps = auto_precision_tol_for_quad_order(
             eff_nf_eps,
@@ -123,6 +127,7 @@ def _resolve_wrangler_near_field(
             eps=eff_nf_eps,
             has_fp16=nf_has_fp16,
             policy=precision_policy,
+            warn_on_tol_floor=False,
         ).resolved
         == "fp16"
     )
@@ -461,6 +466,7 @@ def make_volume_fmm_wrangler(
                 else device_supports_fp16(cl_dev)
             ),
             policy=precision_policy,
+            warn_on_tol_floor=False,
         )
         if pde_conforming is True or pde_conforming == "auto":
             from volumential.fmm.pde_conforming.config import PDEConformingConfig
@@ -549,7 +555,7 @@ def make_volume_fmm_wrangler(
             DEFAULT_PRECISION_POLICY if active_pol is None else active_pol
         )
         uses_pde_near = pde_conforming is not False
-        eff_eps = (
+        eff_eps: float | None = (
             auto_precision_tol_for_quad_order(
                 req_eps,
                 quad_order=int(quad_order),
@@ -559,7 +565,14 @@ def make_volume_fmm_wrangler(
                 fp32_max_tol=eff_pol.fp32_max_tol,
             )
             if active_prec == "auto"
-            else req_eps
+            else (
+                None
+                if (
+                    active_tol is None
+                    and active_prec in ("fp16", "fp16_mixed")
+                )
+                else req_eps
+            )
         )
         has_fp16_w = (
             device_has_native_fp16(cl_dev, backend=eff_pde_backend)
@@ -573,7 +586,7 @@ def make_volume_fmm_wrangler(
             is_complex=is_complex_knl,
             policy=active_pol,
         )
-        if eff_eps < req_eps:
+        if eff_eps is not None and eff_eps < req_eps:
             if wrangler_prec_report.resolved == "fp64":
                 wrangler_prec_report = _prec_replace(
                     wrangler_prec_report,

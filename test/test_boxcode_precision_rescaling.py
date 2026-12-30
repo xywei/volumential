@@ -205,10 +205,10 @@ def test_auto_precision_tol_for_quad_order_conditioning() -> None:
     # (||V_H||_{2->inf} ~ 0.28 * q^2) while leaving fp32 tolerances untouched
     assert auto_precision_tol_for_quad_order(1e-6, quad_order=16, dim=2) == 1e-6
     assert auto_precision_tol_for_quad_order(1e-6, quad_order=22, dim=2) == 1e-6
-    for q in (8, 12, 16):
+    for q in (8, 12, 14):
         assert fp16_compressed_table_safe(1e-3, quad_order=q, dim=2)
         assert auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=2) == 1e-3
-    for q in (17, 18, 19, 20, 22, 24):
+    for q in (15, 16, 17, 18, 19, 20, 22, 24):
         assert not fp16_compressed_table_safe(1e-3, quad_order=q, dim=2)
         eff_2d = auto_precision_tol_for_quad_order(1e-3, quad_order=q, dim=2)
         assert AUTO_FP64_MAX_EPS <= eff_2d < AUTO_FP32_MAX_EPS
@@ -220,7 +220,7 @@ def test_auto_precision_tol_for_quad_order_conditioning() -> None:
         1e-3, quad_order=12, dim=2, vh_2_to_inf=42.0
     )
     assert not fp16_compressed_table_safe(
-        1e-3, quad_order=12, dim=2, vh_2_to_inf=95.0
+        1e-3, quad_order=12, dim=2, vh_2_to_inf=65.0
     )
     assert not fp16_compressed_table_safe(1e-3, quad_order=12, dim=4)
     assert (
@@ -621,6 +621,7 @@ def test_default_opencl_cpu_auto_fp32_and_q12_fp16_mixed_compressed_tables(
         eng = s_fp16._pde_conforming_engine
         assert eng is not None
         assert eng._use_fp16_table_storage is False
+        assert eng._use_fp16_storage is False
         assert (
             eng.precision_report.fallback_reason
             == "high_order_fp16_table_promoted_fp32"
@@ -894,6 +895,7 @@ def test_2d_high_order_fp16_mixed_and_identity_table_q24(
             eng = s16._pde_conforming_engine
             assert eng is not None
             assert eng._use_fp16_table_storage is False
+            assert eng._use_fp16_storage is False
             assert (
                 eng.precision_report.fallback_reason
                 == "high_order_fp16_table_promoted_fp32"
@@ -903,6 +905,256 @@ def test_2d_high_order_fp16_mixed_and_identity_table_q24(
             del s16, u16, eng, tab, mesh, q_pts, q_w, _tree, trav
             del pts, w_h, r2, f_h, u_ex
             _release_transient_memory(clear_session_tables=True)
+
+
+def test_explicit_fp16_high_order_leaf_and_tol_floor_guards(
+    fp64_queue, tmp_path
+) -> None:
+    """Explicit fp16_mixed keeps leaf data in fp32 at high q and guards tol."""
+    import warnings
+
+    from scipy.special import exp1
+
+    from volumential._runtime.precision import resolve_precision
+    from volumential.mesh.meshgen import MeshGen2D
+    from volumential.tables.cache import NearFieldInteractionTableManager
+
+    # 1. Explicit fp16_mixed below binary16 floor warns and promotes cleanly
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        rep_4 = resolve_precision("fp16_mixed", eps=1e-4)
+        rep_5 = resolve_precision("fp16_mixed", eps=1e-5)
+    assert rep_4.resolved == "fp32"
+    assert rep_4.fallback_reason == "fp16_tol_below_floor"
+    assert rep_5.resolved == "fp32"
+    assert rep_5.fallback_reason == "fp16_tol_below_floor"
+    assert len(wrec) == 2
+    assert all(
+        issubclass(w.category, UserWarning) and "binary16" in str(w.message)
+        for w in wrec
+    )
+
+    # Disabling fallback keeps fp16 but still warns explicitly
+    no_fb = PrecisionPolicy(allow_fallback=False)
+    with warnings.catch_warnings(record=True) as wrec_nofb:
+        warnings.simplefilter("always")
+        rep_nofb = resolve_precision("fp16_mixed", eps=1e-5, policy=no_fb)
+    assert rep_nofb.resolved == "fp16"
+    assert any(issubclass(w.category, UserWarning) for w in wrec_nofb)
+
+    # 2. 2D q=16, 24 with constant f=1 and Gaussian stay < 1e-3 (no leaf fp16)
+    ctx = fp64_queue.context
+    alpha, center = 160.0, np.array([0.02, -0.03])
+    db_path = str(tmp_path / "nft_2d_fp16_leaf.sqlite")
+    with NearFieldInteractionTableManager(
+        db_path, root_extent=1.0, queue=fp64_queue, progress_bar=False
+    ) as tm:
+        for q in (16, 24):
+            mesh = MeshGen2D(q, 4, a=-0.5, b=0.5, queue=fp64_queue)
+            q_pts, q_w, _tree, trav = build_geometry_info(
+                ctx, fp64_queue, 2, q, mesh, a=-0.5, b=0.5
+            )
+            pts = np.stack([q_pts[d].get(fp64_queue) for d in range(2)], axis=1)
+            w_h = q_w.get(fp64_queue)
+            r2 = np.sum((pts - center) ** 2, axis=1)
+            f_g = np.exp(-alpha * r2)
+            u_g = -(np.log(r2) + exp1(alpha * r2)) / (4.0 * alpha)
+            f_1 = np.ones_like(w_h)
+
+            tab, _ = tm.get_table(2, "Laplace", q, queue=fp64_queue)
+            s_ref = make_taylor_m2l_solver(
+                fp64_queue,
+                trav,
+                quad_order=q,
+                near_field_table=tab,
+                tol=1e-11,
+                kernel=sk.LaplaceKernel(2),
+                backend="loopty-c",
+                precision="fp64",
+            )
+            u1_ref = s_ref.solve(f_1 * w_h, f_1)
+            if hasattr(u1_ref, "get"):
+                u1_ref = u1_ref.get(fp64_queue)
+            u1_ref_arr = np.asarray(u1_ref)
+
+            s16 = make_taylor_m2l_solver(
+                fp64_queue,
+                trav,
+                quad_order=q,
+                near_field_table=tab,
+                tol=1e-3,
+                kernel=sk.LaplaceKernel(2),
+                backend="loopty-c",
+                precision="fp16_mixed",
+            )
+            ug_16 = s16.solve(f_g * w_h, f_g)
+            u1_16 = s16.solve(f_1 * w_h, f_1)
+            eng = s16._pde_conforming_engine
+            assert eng is not None
+            assert eng._use_fp16_table_storage is False
+            assert eng._use_fp16_storage is False
+            if hasattr(ug_16, "get"):
+                ug_16 = ug_16.get(fp64_queue)
+            if hasattr(u1_16, "get"):
+                u1_16 = u1_16.get(fp64_queue)
+            err_g = float(np.max(np.abs(np.asarray(ug_16) - u_g))) / float(
+                np.max(np.abs(u_g))
+            )
+            err_1 = float(np.max(np.abs(np.asarray(u1_16) - u1_ref_arr))) / float(
+                np.max(np.abs(u1_ref_arr))
+            )
+            assert err_g < 1e-3, f"2D q={q} Gauss fp16_mixed err={err_g:.3e}"
+            assert err_1 < 1e-3, f"2D q={q} f=1 fp16_mixed err={err_1:.3e}"
+
+            # Tight tol=1e-5 with explicit fp16_mixed warns and meets tol
+            for pde_opt in ("auto", False):
+                with warnings.catch_warnings(record=True) as w_tight:
+                    warnings.simplefilter("always")
+                    s_tight = make_taylor_m2l_solver(
+                        fp64_queue,
+                        trav,
+                        quad_order=q,
+                        near_field_table=tab,
+                        tol=1e-5,
+                        kernel=sk.LaplaceKernel(2),
+                        backend="loopty-c",
+                        precision="fp16_mixed",
+                        pde_conforming=pde_opt,
+                    )
+                assert any(
+                    issubclass(w.category, UserWarning)
+                    and "binary16" in str(w.message)
+                    for w in w_tight
+                )
+                assert s_tight.precision_report.resolved == "fp32"
+                u_t = s_tight.solve(f_g * w_h, f_g)
+                if hasattr(u_t, "get"):
+                    u_t = u_t.get(fp64_queue)
+                err_t = float(np.max(np.abs(np.asarray(u_t) - u_g))) / float(
+                    np.max(np.abs(u_g))
+                )
+                assert err_t < 1e-5, (
+                    f"2D q={q} pde={pde_opt} tol=1e-5 err={err_t:.3e}"
+                )
+                del s_tight, u_t
+            del s_ref, u1_ref, u1_ref_arr, s16, eng, ug_16, u1_16, tab
+            del mesh, q_pts, q_w, _tree, trav, pts, w_h, r2, f_g, u_g, f_1
+            _release_transient_memory(clear_session_tables=True)
+
+
+def test_duffy_fallback_warns_for_recipes_and_cache_hits(
+    fp64_queue, tmp_path
+) -> None:
+    """Duffy fallback warns for direct & recipe kernels on cold & cached calls."""
+    import warnings
+
+    from volumential.tables.cache import NearFieldInteractionTableManager
+    from volumential.tables.identity import IdentityBuildConfig
+
+    db_path = str(tmp_path / "nft_duffy_warn.sqlite")
+    cfg = IdentityBuildConfig(max_q_order=2)
+    kernels = (
+        "Laplace",
+        "Laplace-Dx",
+        "Biharmonic",
+        "Laplace-SrcDx",
+        "Laplace-SrcDy",
+        "Biharmonic-SrcDx",
+    )
+
+    for name in kernels:
+        # 1. Cold build above max_q_order warns
+        with warnings.catch_warnings(record=True) as w_cold:
+            warnings.simplefilter("always")
+            with NearFieldInteractionTableManager(
+                db_path, root_extent=1.0, queue=fp64_queue, progress_bar=False
+            ) as tm:
+                tab1, is_new1 = tm.get_table(
+                    2, name, 3, queue=fp64_queue, identity_config=cfg
+                )
+        assert is_new1 is True
+        assert tab1.build_method == "DuffyRadial"
+        assert any(
+            issubclass(w.category, UserWarning)
+            and "Duffy" in str(w.message)
+            and "max_q_order" in str(w.message)
+            for w in w_cold
+        ), f"Missing cold Duffy UserWarning for {name}: {w_cold}"
+
+        # 2. Cached repeat in a fresh manager also warns
+        with warnings.catch_warnings(record=True) as w_cached:
+            warnings.simplefilter("always")
+            with NearFieldInteractionTableManager(
+                db_path, root_extent=1.0, queue=fp64_queue, progress_bar=False
+            ) as tm:
+                tab2, is_new2 = tm.get_table(
+                    2, name, 3, queue=fp64_queue, identity_config=cfg
+                )
+        assert is_new2 is False
+        assert tab2.build_method == "DuffyRadial"
+        assert any(
+            issubclass(w.category, UserWarning)
+            and "Duffy" in str(w.message)
+            and "max_q_order" in str(w.message)
+            for w in w_cached
+        ), f"Missing cached Duffy UserWarning for {name}: {w_cached}"
+
+        # 3. Explicit builder="duffy" silences the warning on cache hit
+        with warnings.catch_warnings(record=True) as w_exp:
+            warnings.simplefilter("always")
+            with NearFieldInteractionTableManager(
+                db_path, root_extent=1.0, queue=fp64_queue, progress_bar=False
+            ) as tm:
+                tm.get_table(2, name, 3, queue=fp64_queue, builder="duffy")
+        assert not any(
+            issubclass(w.category, UserWarning) and "Duffy" in str(w.message)
+            for w in w_exp
+        )
+
+
+def test_single_thread_blas_context_manager_clamps_and_restores() -> None:
+    """``single_thread_blas`` clamps BLAS threads to 1 (reentrantly) and restores."""
+    from volumential._runtime.host import (
+        blas_is_single_threaded,
+        single_thread_blas,
+    )
+    from volumential.fmm.fast_native_fmm import FastNativeVolumeFMM
+
+    try:
+        from threadpoolctl import (  # type: ignore[import-not-found]
+            threadpool_info,
+        )
+    except ImportError:
+        threadpool_info = None
+
+    def _blas_threads() -> list[int]:
+        if threadpool_info is None:
+            return []
+        return [
+            int(d["num_threads"])
+            for d in threadpool_info()
+            if d.get("user_api") == "blas"
+        ]
+
+    before = _blas_threads()
+    with single_thread_blas():
+        if threadpool_info is not None:
+            assert blas_is_single_threaded() is True
+        assert all(n == 1 for n in _blas_threads())
+        # Reentrant nesting keeps threads at 1 and does not prematurely restore
+        with single_thread_blas():
+            assert all(n == 1 for n in _blas_threads())
+        assert all(n == 1 for n in _blas_threads())
+    assert _blas_threads() == before
+
+    # End-to-end uniform solve restores caller BLAS thread count cleanly
+    before_solve = _blas_threads()
+    fmm = FastNativeVolumeFMM(level=2, quad_order=4, tol=1e-3, domain=(-0.5, 0.5))
+    pts, _ = fmm.flat_points_and_weights()
+    f_val = np.exp(-80.0 * np.sum(pts * pts, axis=0))
+    u = fmm.solve(f_val)
+    assert np.all(np.isfinite(u))
+    assert _blas_threads() == before_solve
 
 
 def test_uniform_wrangler_and_dmk_cpu_auto_fp16_guard(

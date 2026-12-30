@@ -7,14 +7,98 @@ than rounding.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import subprocess
+import sys
+import threading
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+_BLAS_LOCK = threading.RLock()
+_BLAS_STATE: dict[str, Any] = {
+    "depth": 0,
+    "clamped": False,
+    "ctx": None,
+    "controller": None,
+    "scanned_modules": -1,
+}
+_BLAS_ENV_VARS: tuple[str, ...] = (
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def _get_threadpool_controller() -> Any:
+    """Return a cached ``threadpoolctl.ThreadpoolController``, or ``None``."""
+    n_mods = len(sys.modules)
+    ctrl = _BLAS_STATE["controller"]
+    if ctrl is not None and n_mods == _BLAS_STATE["scanned_modules"]:
+        return ctrl
+    try:
+        from threadpoolctl import (  # type: ignore[import-not-found]
+            ThreadpoolController,
+        )
+    except ImportError:
+        return None
+    ctrl = ThreadpoolController()
+    _BLAS_STATE["controller"] = ctrl
+    _BLAS_STATE["scanned_modules"] = n_mods
+    return ctrl
+
+
+def blas_is_single_threaded() -> bool:
+    """Return ``True`` when BLAS calls are known to execute single-threaded."""
+    if _BLAS_STATE["clamped"] or host_threads() <= 1:
+        return True
+    explicit = [
+        int(val)
+        for name in _BLAS_ENV_VARS
+        if (val := os.environ.get(name, "").strip()).isdigit()
+    ]
+    return bool(explicit) and all(v <= 1 for v in explicit)
+
+
+@contextlib.contextmanager
+def single_thread_blas() -> Iterator[None]:
+    """Clamp loaded BLAS thread pools to 1 thread for the duration of a block.
+
+    Prevents OpenBLAS/MKL/BLIS worker pools from busy-spinning against
+    Loopty's OpenMP thread team during mixed BLAS + native-C solver passes,
+    and restores the caller's original BLAS thread counts on exit.
+    """
+    with _BLAS_LOCK:
+        _BLAS_STATE["depth"] += 1
+        if _BLAS_STATE["depth"] == 1:
+            ctrl = _get_threadpool_controller()
+            if ctrl is not None:
+                ctx = ctrl.limit(limits=1, user_api="blas")
+                ctx.__enter__()
+                _BLAS_STATE["ctx"] = ctx
+                _BLAS_STATE["clamped"] = True
+            else:
+                _BLAS_STATE["ctx"] = None
+                _BLAS_STATE["clamped"] = False
+
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS_STATE["depth"] -= 1
+            if _BLAS_STATE["depth"] == 0:
+                ctx = _BLAS_STATE["ctx"]
+                _BLAS_STATE["ctx"] = None
+                _BLAS_STATE["clamped"] = False
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
 
 
 @lru_cache(maxsize=1)

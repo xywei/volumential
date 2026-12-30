@@ -905,10 +905,7 @@ class _PureHostExpM2LHierarchy:
             is_complex=False,
             policy=policy,
         )
-        self.use_fp16_e2e = self.precision_report.resolved in (
-            "fp16",
-            "mixed",
-        ) or precision in ("fp16_mixed", "fp16", "mixed")
+        self.use_fp16_e2e = self.precision_report.resolved == "fp16"
         if self.precision_report.resolved == "fp64" and not self.use_fp16_e2e:
             self.work_dtype = np.dtype(np.float64)
         else:

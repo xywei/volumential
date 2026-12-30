@@ -253,10 +253,11 @@ def _resolve_precision_state_impl(
     cfg = self.config
     wrangler_dtype = np.dtype(dtype)
     is_cplx = wrangler_dtype.kind == "c"
+    explicit_fp16 = cfg.precision in ("fp16", "fp16_mixed")
     req_tol = (
         float(cfg.precision_tol)
         if cfg.precision_tol is not None
-        else (1e-5 if q <= 4 else 1e-9)
+        else (1e-3 if explicit_fp16 else (1e-5 if q <= 4 else 1e-9))
     )
     dim_w = int(
         getattr(
@@ -265,7 +266,7 @@ def _resolve_precision_state_impl(
             getattr(getattr(self.wrangler, "tree", None), "dimensions", 3),
         )
     )
-    eff_tol = (
+    eff_tol: float | None = (
         auto_precision_tol_for_quad_order(
             req_tol,
             quad_order=q,
@@ -275,7 +276,11 @@ def _resolve_precision_state_impl(
             fp32_max_tol=self._precision_policy.fp32_max_tol,
         )
         if cfg.precision == "auto"
-        else req_tol
+        else (
+            None
+            if (cfg.precision_tol is None and explicit_fp16)
+            else req_tol
+        )
     )
     cl_dev = getattr(queue, "device", None)
     has_fp16 = (
@@ -295,7 +300,7 @@ def _resolve_precision_state_impl(
     rep_source = base_report.source
     rep_margin = base_report.dynamic_range_safety_margin
     rep_eps = base_report.eps
-    if eff_tol < req_tol:
+    if eff_tol is not None and eff_tol < req_tol:
         rep_eps = req_tol
         if base_report.resolved == "fp64":
             fb_reason = "high_order_fp32_conditioning"
@@ -332,9 +337,14 @@ def _resolve_precision_state_impl(
     fp16_table_ok = fp16_compressed_table_safe(
         req_tol, quad_order=q, dim=dim_w, pde_conforming=True
     )
-    use_fp16_leaf = (resolved_mode == "fp16") and (not is_cplx)
-    use_fp16_tables = use_fp16_leaf and fp16_table_ok
-    if use_fp16_leaf and not fp16_table_ok and fb_reason is None:
+    use_fp16_leaf = (resolved_mode == "fp16") and (not is_cplx) and fp16_table_ok
+    use_fp16_tables = use_fp16_leaf
+    if (
+        (resolved_mode == "fp16")
+        and (not is_cplx)
+        and not fp16_table_ok
+        and fb_reason is None
+    ):
         fb_reason = "high_order_fp16_table_promoted_fp32"
     storage_name = "float16" if use_fp16_tables else work_dt.name
     accum_name = (
@@ -379,7 +389,9 @@ def _resolve_precision_state_impl(
     self.output_dtype = work_dt if cfg.return_work_dtype else wrangler_dtype
     self._use_fp16_storage = use_fp16_leaf
     self._use_fp16_table_storage = use_fp16_tables
-    self._use_fp16_complex_leaf = (resolved_mode == "fp16") and is_cplx
+    self._use_fp16_complex_leaf = (
+        (resolved_mode == "fp16") and is_cplx and fp16_table_ok
+    )
 
 
 def _setup_common_impl(
@@ -825,11 +837,19 @@ def _setup_common_impl(
         ),
         default=1.0,
     )
-    if self._use_fp16_table_storage:
+    if (
+        self._use_fp16_table_storage
+        or self._use_fp16_storage
+        or self._use_fp16_complex_leaf
+    ):
         req_tol_vh = (
             float(cfg.precision_tol)
             if cfg.precision_tol is not None
-            else (1e-5 if q <= 4 else 1e-9)
+            else (
+                1e-3
+                if cfg.precision in ("fp16", "fp16_mixed")
+                else (1e-5 if q <= 4 else 1e-9)
+            )
         )
         if not fp16_compressed_table_safe(
             req_tol_vh,
@@ -839,6 +859,8 @@ def _setup_common_impl(
             vh_2_to_inf=vh_2_to_inf,
         ):
             self._use_fp16_table_storage = False
+            self._use_fp16_storage = False
+            self._use_fp16_complex_leaf = False
             rep_cur = self.precision_report
             new_stages = dict(rep_cur.stage_dtypes)
             new_stages["storage"] = self.dtype.name

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -845,6 +846,7 @@ def resolve_precision(
     min_nonzero_abs: float | None = None,
     dynamic_range: float | None = None,
     per_box: bool | None = None,
+    warn_on_tol_floor: bool = True,
 ) -> PrecisionReport:
     """Resolve a precision mode into a concrete :class:`PrecisionReport`.
 
@@ -943,12 +945,29 @@ def resolve_precision(
                 source = "builtin_rule"
                 fallback_reason = "device_no_fp16"
     elif req_mode in ("fp16", "fp16_mixed"):
-        if has_fp16:
-            resolved = "fp16"
-        else:
+        if not has_fp16:
             resolved = "fp32"
-            source = "fallback_no_fp16"
-            fallback_reason = "device_no_fp16"
+            source, fallback_reason = "fallback_no_fp16", "device_no_fp16"
+        elif eps is not None and float(eps) < pol.fp32_max_tol:
+            eps_val = float(eps)
+            if pol.allow_fallback:
+                resolved = "fp64" if eps_val < pol.fp64_max_tol else "fp32"
+                source = "fallback_tol_floor"
+                fallback_reason = "fp16_tol_below_floor"
+                tail = f"; promoting precision to {resolved!r} to satisfy tol."
+            else:
+                resolved = "fp16"
+                tail = " and allow_fallback=False; accuracy may not reach tol."
+            if warn_on_tol_floor:
+                warnings.warn(
+                    f"Requested precision={req_mode!r} with tol={eps_val:.3g} "
+                    f"below the binary16 precision floor (~{pol.fp32_max_tol:.3g}, "
+                    f"u_16 ~= 4.9e-4){tail}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        else:
+            resolved = "fp16"
     else:
         resolved = req_mode
 
@@ -1008,6 +1027,7 @@ def select_precision(
     min_nonzero_abs: float | None = None,
     dynamic_range: float | None = None,
     per_box: bool | None = None,
+    warn_on_tol_floor: bool = True,
 ) -> PrecisionReport:
     """Select verified precision dtypes for target accuracy tolerance *tol*.
 
@@ -1196,18 +1216,17 @@ def fp16_compressed_table_safe(
     harmonic target basis norm :math:`\\|V_H\\|_{2\\to\\infty}`:
 
     - In 2D, :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.28\\,q^2` (growing from
-      ~83 at ``q = 17`` to ~155 at ``q = 24``), causing compressed-table FP16
-      pointwise errors to diverge past coarse tolerances such as ``1e-3`` for
-      ``q >= 17``.
+      ~63 at ``q = 15`` to ~155 at ``q = 24``), causing compressed-table and
+      leaf-density FP16 pointwise errors to exceed coarse tolerances such as
+      ``1e-3`` for ``q >= 15``.
     - In 3D, :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3` (growing from
       ~200 at ``q = 11``), threatening coarse tolerances for ``q >= 11``.
     - In higher dimensions ``d > 3``, the conservative estimate
       :math:`0.15\\,q^d` applies for ``q >= 11``.
 
-    When *vh_2_to_inf* (the exact measured :math:`\\|V_H\\|_{2\\to\\infty}` norm
-    of the constructed target basis) is provided, it is combined with the
-    order-based criterion so custom higher-degree harmonic bases are guarded as
-    well.  Compressed modal tables must remain in ``float32`` (or ``fp64``)
+    When *vh_2_to_inf* is provided, it is combined with the order-based
+    criterion so custom higher-degree harmonic bases are guarded as well.
+    Compressed modal tables and leaf data stay in ``float32`` (or ``fp64``)
     whenever ``tol <= 2 * amp * u_16``.
     """
     if not pde_conforming:
@@ -1216,8 +1235,8 @@ def fp16_compressed_table_safe(
     if d < 2:
         return True
     if d == 2:
-        q_min = 17
-        amp_onset = 80.0
+        q_min = 15
+        amp_onset = 60.0
     else:
         q_min = 11
         amp_onset = 190.0

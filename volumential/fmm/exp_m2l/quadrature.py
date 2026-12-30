@@ -516,10 +516,20 @@ def select_exp_m2l_order(tol: float, *, kappa_b: float = 0.0) -> int:
     """Select spherical-harmonic expansion order :math:`p` achieving relative error
     ``< tol``.
 
-    Calibrated to the 3D cubic-box List-2 multipole/local convergence rate
-    (~``0.525`` per harmonic degree across ``tol = 1e-2 .. 1e-12``, capped at
-    ``p = 36`` so ``(p + 1)^2 = 1369`` stays within the compiled SH buckets
-    while reaching ``< 1e-12`` on order-16 volume grids).
+    Calibrated to the measured 3D cubic-box List-2 multipole/local convergence
+    rate (~``0.525``--``0.577`` per harmonic degree across ``tol = 1e-2 .. 1e-12``,
+    capped at ``p = 36`` so ``(p + 1)^2 = 1369`` stays within the compiled SH
+    buckets while reaching ``< 1e-12`` on order-16 volume grids).
+
+    Notes
+    -----
+    The ``0.525`` geometric base (giving ``p = 16, 19, 23, 27, 30, 34, 36`` for
+    ``tol = 1e-6 .. 1e-12``) is intentionally tighter than the older heuristic
+    ``0.305`` rate (which picked ``p = 22`` at ``1e-11`` and ``p = 24`` at
+    ``1e-12``): on resolved 3D ``8^3`` volume grids, ``p = 22`` yields
+    ``~1.5e-10`` L2 / ``~1.9e-9`` Linf far-field error (missing ``1e-11``) and
+    ``p = 24`` yields ``~4.8e-11`` L2 / ``~7.5e-10`` Linf (missing ``1e-12``),
+    whereas the calibrated orders satisfy both L2 and Linf ``< tol`` with margin.
     """
     tol_f = float(tol)
     if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
