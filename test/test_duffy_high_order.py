@@ -178,6 +178,91 @@ def test_duffy_cache_key_distinguishes_quadrature_rules(tmp_path):
             "selected_radial_quad_order": exp_rad,
         }
 
+        # Explicit concrete config matching the resolved adaptive default hits cache.
+        _, rec5 = mgr.get_table(
+            2,
+            "Gaussian",
+            q_order=2,
+            queue=queue,
+            build_config=DuffyBuildConfig(
+                regular_quad_order=exp_reg, radial_quad_order=exp_rad
+            ),
+            **knl_opts,
+        )
+        assert rec5 is False
+
+        # Simulate a legacy revision-2 implicit-default record in SQLite:
+        # lookups without build_config or with default DuffyBuildConfig() must
+        # invalidate and rebuild with revision 3 + order-adaptive defaults.
+        tbl_rev2 = tbl_low
+        tbl_rev2.builder_revision = 2
+        tbl_rev2.duffy_build_config = None
+        rev2_blob = _serialize_table_payload(tbl_rev2)
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache SET payload=? WHERE kernel_type='Gaussian'",
+            (rev2_blob,),
+        )
+        mgr.datafile.execute(
+            "DELETE FROM nearfield_cache_kwargs "
+            "WHERE kernel_type='Gaussian' AND key='build_config_json'"
+        )
+        mgr.datafile.commit()
+
+        rebuilt, rec6 = mgr.get_table(
+            2, "Gaussian", q_order=2, queue=queue, **knl_opts
+        )
+        assert rec6 is True
+        assert rebuilt.builder_revision == DUFFY_BUILDER_REVISION
+        assert rebuilt.last_duffy_order_selection == {
+            "selected_regular_quad_order": exp_reg,
+            "selected_radial_quad_order": exp_rad,
+        }
+
+        # Simulate a revision-2 record stored with automatic (None, None) JSON:
+        # must also invalidate and rebuild under default DuffyBuildConfig().
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache SET payload=? WHERE kernel_type='Gaussian'",
+            (rev2_blob,),
+        )
+        mgr.datafile.execute(
+            "INSERT OR REPLACE INTO nearfield_cache_kwargs "
+            "(dim, kernel_type, q_order, source_box_level, key, value_type, "
+            "value_text) VALUES (2, 'Gaussian', 2, 0, 'build_config_json', "
+            "'str', ?)",
+            (mgr._build_config_json({"build_config": default_cfg}),),
+        )
+        mgr.datafile.commit()
+
+        rebuilt2, rec7 = mgr.get_table(
+            2,
+            "Gaussian",
+            q_order=2,
+            queue=queue,
+            build_config=default_cfg,
+            **knl_opts,
+        )
+        assert rec7 is True
+        assert rebuilt2.builder_revision == DUFFY_BUILDER_REVISION
+
+        # A revision-2 record with explicit integer orders (20, 61) stays valid
+        # when the caller asks for that exact explicit config.
+        mgr.datafile.execute(
+            "UPDATE nearfield_cache SET payload=? WHERE kernel_type='Gaussian'",
+            (rev2_blob,),
+        )
+        mgr.datafile.execute(
+            "INSERT OR REPLACE INTO nearfield_cache_kwargs "
+            "(dim, kernel_type, q_order, source_box_level, key, value_type, "
+            "value_text) VALUES (2, 'Gaussian', 2, 0, 'build_config_json', "
+            "'str', ?)",
+            (mgr._build_config_json({"build_config": low_cfg}),),
+        )
+        mgr.datafile.commit()
+        _, rec8 = mgr.get_table(
+            2, "Gaussian", q_order=2, queue=queue, build_config=low_cfg, **knl_opts
+        )
+        assert rec8 is False
+
 
 @pytest.mark.parametrize("q_order", [3, 4, 8])
 def test_duffy_2d_laplace_default_matches_identity_table(q_order):

@@ -29,12 +29,14 @@ from volumential.tables.cache._payload import (
     _payload_checksum_arrays,
     _refuse_unverified_build_routing,
     _resolve_decompress_workers,
+    _restore_duffy_payload_metadata,
     _serialize_scalar,
     _serialize_table_payload,
     _sqlite_uri,
     _table_exceeds_dtype_range,
     _unsafe_payload_dtype,
     _validate_builder,
+    _validate_cached_duffy_rule,
 )
 from volumential.tables.cache._routing_mixin import _TableCacheRoutingMixin
 from volumential.tables.cache._sqlite_mixin import _TableCacheSQLiteMixin
@@ -630,6 +632,7 @@ class NearFieldInteractionTableManager(
                     setattr(table, attr, str(payload[attr][0]))
             if "builder_revision" in payload:
                 table.builder_revision = int(payload["builder_revision"].item())
+            _restore_duffy_payload_metadata(table, payload)
         except KeyError:
             raise
         except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile) as exc:
@@ -714,24 +717,15 @@ class NearFieldInteractionTableManager(
         if req_sym != loaded_sym:
             raise KeyError("cached symmetry_source_direction mismatch")
 
-        req_cfg_json = self._build_config_json(kwargs)
-        if (
-            req_cfg_json is not None
-            and loaded_kwargs.get("build_config_json") != req_cfg_json
-        ):
-            try:
-                cfg = self._decode_build_config(
-                    loaded_kwargs.get("build_config_json")
-                )
-                norm = (
-                    self._build_config_json({"build_config": cfg})
-                    if cfg is not None
-                    else None
-                )
-            except Exception:
-                norm = None
-            if norm != req_cfg_json:
-                raise KeyError("cached build_config mismatch")
+        _validate_cached_duffy_rule(
+            req,
+            bm,
+            table,
+            loaded_kwargs,
+            kwargs,
+            build_config_json_fn=self._build_config_json,
+            decode_build_config_fn=self._decode_build_config,
+        )
 
         from volumential.tables.windowed_rke import scalar_kernel_parameter
 
