@@ -248,10 +248,10 @@ def test_precision_and_stream_gemm_config_validation() -> None:
     with pytest.raises(TypeError, match="return_work_dtype"):
         PDEConformingConfig(return_work_dtype=1)  # type: ignore[arg-type]
 
-    for bad_thr in (True, 1.5):
+    for bad_threshold in (True, 1.5):
         with pytest.raises(TypeError, match="list1_stream_gemm_threshold_bytes"):
             PDEConformingConfig(
-                list1_stream_gemm_threshold_bytes=bad_thr  # type: ignore[arg-type]
+                list1_stream_gemm_threshold_bytes=bad_threshold  # type: ignore[arg-type]
             )
     assert (
         PDEConformingConfig(
