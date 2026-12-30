@@ -222,6 +222,7 @@ def _build_equilibrated_projector_with_orthonormal(
     v_eq = np.where(live[None, :], v_h_w / col_sc[None, :], 0.0)
 
     perms: list[np.ndarray] | None = None
+    v_eq_work = v_eq
     if col_parities is None:
         sectors: list[tuple[int, np.ndarray]] = [(-1, np.arange(n_tgt_h))]
     else:
@@ -232,17 +233,41 @@ def _build_equilibrated_projector_with_orthonormal(
         sectors = [
             (int(p), np.flatnonzero(par_arr == p)) for p in np.unique(par_arr)
         ]
+        # High-degree monomial harmonic bases (e.g. 2D H_35..H_43 for q >= 18)
+        # suffer ~2^(deg_H / 2) * eps floating-point cancellation across
+        # reflected nodes. Scale the sanity check with this roundoff bound
+        # (still orders of magnitude below an actual parity mismatch O(1))
+        # and project each parity sector exactly onto its parity subspace
+        # before SVD so downstream bases have machine-zero parity leakage.
+        eps_f64 = float(np.finfo(np.float64).eps)
+        parity_tol = max(
+            1e-12,
+            min(
+                1e-7,
+                16.0
+                * eps_f64
+                * math.sqrt(float(n_q))
+                * (2.0 ** (0.5 * max(int(deg_H), 0))),
+            ),
+        )
         for ax, perm in enumerate(perms):
             sign_ax = np.where((par_arr >> ax) & 1, -1.0, 1.0)
             mism = np.max(np.abs(v_eq[perm, :] - sign_ax[None, :] * v_eq))
-            if mism > 1e-12:
+            if mism > parity_tol:
                 raise ValueError(
                     f"Basis H_{deg_H} columns do not have the stated parities "
-                    f"on the {q}^{dim} grid (mismatch {mism:.2e})"
+                    f"on the {q}^{dim} grid (mismatch {mism:.2e}, "
+                    f"tolerance {parity_tol:.2e})"
                 )
+        v_eq_work = v_eq.copy()
+        for p, cols in sectors:
+            if cols.size:
+                v_eq_work[:, cols] = _restrict_rows_to_parity(
+                    v_eq[:, cols].T, p, perms
+                ).T
 
     svds = [
-        (p, cols, *np.linalg.svd(v_eq[:, cols], full_matrices=False))
+        (p, cols, *np.linalg.svd(v_eq_work[:, cols], full_matrices=False))
         for p, cols in sectors
         if cols.size
     ]

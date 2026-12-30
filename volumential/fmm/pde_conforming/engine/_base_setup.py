@@ -17,7 +17,10 @@ from volumential._runtime.device import resolve_transform_kind
 from volumential._runtime.precision import (
     PrecisionReport,
     auto_precision_tol_for_quad_order,
+    check_geometry_fp32_safe,
+    device_has_native_fp16,
     device_supports_fp16,
+    fp16_compressed_table_safe,
     per_box_rescale,
     resolve_precision,
 )
@@ -240,7 +243,14 @@ def _check_node_projection_impl(
 
 
 def _resolve_precision_state_impl(
-    self, dtype: np.dtype, q: int, queue: cl.CommandQueue
+    self,
+    dtype: np.dtype,
+    q: int,
+    queue: cl.CommandQueue,
+    *,
+    root_extent: float | None = None,
+    min_level: int = 0,
+    max_level: int = 0,
 ) -> None:
     """Resolve per-stage dtypes and populate ``precision_report`` and dtype attributes."""
     cfg = self.config
@@ -265,38 +275,71 @@ def _resolve_precision_state_impl(
             dim=dim_w,
             pde_conforming=True,
             fp64_max_tol=self._precision_policy.fp64_max_tol,
+            fp32_max_tol=self._precision_policy.fp32_max_tol,
         )
         if cfg.precision == "auto"
         else req_tol
     )
-    auto_cpu_native = (
-        cfg.effective_backend == "loopty-c" and cfg.precision == "auto"
+    cl_dev = getattr(queue, "device", None)
+    has_fp16 = (
+        device_has_native_fp16(cl_dev, backend=cfg.effective_backend)
+        if cfg.precision == "auto"
+        else device_supports_fp16(cl_dev)
     )
     base_report = resolve_precision(
         cfg.precision,
         eps=eff_tol,
-        has_fp16=(
-            False
-            if auto_cpu_native
-            else device_supports_fp16(getattr(queue, "device", None))
-        ),
+        has_fp16=has_fp16,
         dtype=wrangler_dtype if cfg.precision == "fp64" else None,
         is_complex=is_cplx,
         policy=self._precision_policy,
     )
     fb_reason = base_report.fallback_reason
+    rep_source = base_report.source
+    rep_margin = base_report.dynamic_range_safety_margin
     rep_eps = base_report.eps
-    if eff_tol < req_tol and base_report.resolved == "fp64":
+    if eff_tol < req_tol:
         rep_eps = req_tol
-        fb_reason = "high_order_fp32_conditioning"
+        if base_report.resolved == "fp64":
+            fb_reason = "high_order_fp32_conditioning"
+        elif base_report.resolved == "fp32":
+            fb_reason = "high_order_fp16_conditioning"
     resolved_mode = base_report.resolved
+    if root_extent is not None and resolved_mode in ("fp32", "fp16", "mixed"):
+        geom_check = check_geometry_fp32_safe(
+            root_extent,
+            dim=dim_w,
+            min_level=min_level,
+            max_level=max_level,
+            policy=self._precision_policy,
+        )
+        if not geom_check.fp32_safe:
+            if self._precision_policy.allow_fallback:
+                resolved_mode = "fp64"
+                rep_source = "fallback_dynamic_range"
+                rep_margin = geom_check.safety_margin
+                fb_reason = geom_check.reason or "geometry_scale_overflow"
+            else:
+                raise OverflowError(
+                    f"Domain geometry scale ({geom_check.reason}; "
+                    f"root_extent={root_extent:.3e}, levels=[{min_level}, {max_level}]) "
+                    f"cannot be represented safely in {resolved_mode}; "
+                    "use precision='fp64' or enable allow_fallback"
+                )
     if wrangler_dtype in (np.dtype(np.float32), np.dtype(np.complex64)) and resolved_mode == "fp64":
         resolved_mode = "fp32"
 
     narrow_dt = np.dtype(np.complex64 if is_cplx else np.float32)
     work_dt = narrow_dt if resolved_mode in ("fp32", "fp16") else wrangler_dtype
     far_dt = wrangler_dtype if resolved_mode == "fp64" else narrow_dt
-    storage_name = "float16" if resolved_mode == "fp16" else work_dt.name
+    fp16_table_ok = fp16_compressed_table_safe(
+        req_tol, quad_order=q, dim=dim_w, pde_conforming=True
+    )
+    use_fp16_leaf = (resolved_mode == "fp16") and (not is_cplx)
+    use_fp16_tables = use_fp16_leaf and fp16_table_ok
+    if use_fp16_leaf and not fp16_table_ok and fb_reason is None:
+        fb_reason = "high_order_fp16_table_promoted_fp32"
+    storage_name = "float16" if use_fp16_tables else work_dt.name
     accum_name = (
         work_dt.name
         if (resolved_mode in ("fp32", "fp16") and cfg.return_work_dtype)
@@ -314,17 +357,22 @@ def _resolve_precision_state_impl(
         "l2p": far_dt.name,
         "output_accum": accum_name,
     }
+    work_real_dt = np.dtype(np.float64) if resolved_mode == "fp64" else base_report.work_real_dtype
+    work_cplx_dt = np.dtype(np.complex128) if resolved_mode == "fp64" else base_report.work_complex_dtype
+    stor_dt = np.dtype(np.float64) if resolved_mode == "fp64" else (
+        np.dtype(np.float32) if (resolved_mode == "fp16" and not use_fp16_tables) else base_report.storage_dtype
+    )
     self.precision_report = PrecisionReport(
         requested=base_report.requested,
         resolved=resolved_mode,
-        work_real_dtype=base_report.work_real_dtype,
-        work_complex_dtype=base_report.work_complex_dtype,
-        storage_dtype=base_report.storage_dtype,
+        work_real_dtype=work_real_dt,
+        work_complex_dtype=work_cplx_dt,
+        storage_dtype=stor_dt,
         vram_ratio_vs_fp64=vram_ratios[resolved_mode],
         stage_dtypes=pde_stages,
         eps=rep_eps,
-        source=base_report.source,
-        dynamic_range_safety_margin=base_report.dynamic_range_safety_margin,
+        source=rep_source,
+        dynamic_range_safety_margin=rep_margin,
         fallback_reason=fb_reason,
     )
     self.precision_mode = resolved_mode
@@ -332,7 +380,8 @@ def _resolve_precision_state_impl(
     self.dtype = work_dt
     self.far_dtype = far_dt
     self.output_dtype = work_dt if cfg.return_work_dtype else wrangler_dtype
-    self._use_fp16_storage = (resolved_mode == "fp16") and (not is_cplx)
+    self._use_fp16_storage = use_fp16_leaf
+    self._use_fp16_table_storage = use_fp16_tables
     self._use_fp16_complex_leaf = (resolved_mode == "fp16") and is_cplx
 
 
@@ -653,7 +702,9 @@ def _build_target_kernel_state_impl(
             n_comp_cases=n_comp_cases,
             svd_tol=svd_tol if use_svd_attempt else None,
             svd_rank_ratio=cfg.list1_svd_rank_ratio,
-            use_fp16_storage=self._use_fp16_storage,
+            use_fp16_storage=getattr(
+                self, "_use_fp16_table_storage", self._use_fp16_storage
+            ),
             queue=queue,
         )
         tile_b_orb = (
@@ -802,7 +853,7 @@ def _build_target_kernel_state_impl(
             total_dense_bytes=table_dense_bytes_k, total_effective_bytes=eff_bytes,
         ), svd_bytes_k
 
-    if self._use_fp16_storage:
+    if getattr(self, "_use_fp16_table_storage", self._use_fp16_storage):
         dense_map = (
             dense_cases_host
             if svd_factors_host
@@ -944,7 +995,25 @@ def _setup_common_impl(
     queue = w.queue
     q = int(w.quad_order)
     n_q = q**dim
-    self._resolve_precision_state(dtype, q, queue)
+    active_lev_mask = np.asarray(raw_counts) == n_q
+    if np.any(active_lev_mask):
+        act_levs = box_levels_host[: len(raw_counts)][active_lev_mask]
+        min_act_lev = int(np.min(act_levs))
+        max_act_lev = int(np.max(act_levs))
+    elif box_levels_host.size > 0:
+        min_act_lev = int(np.min(box_levels_host))
+        max_act_lev = int(np.max(box_levels_host))
+    else:
+        min_act_lev = max_act_lev = 0
+    _resolve_precision_state_impl(
+        self,
+        dtype,
+        q,
+        queue,
+        root_extent=float(root_extent),
+        min_level=min_act_lev,
+        max_level=max_act_lev,
+    )
 
     kkw = w.kernel_extra_kwargs or {}
     target_kernels = list(w.tree_indep.target_kernels)

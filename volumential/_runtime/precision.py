@@ -668,6 +668,13 @@ class PrecisionTrace:
         }
 
 
+#: OpenCL bitmask constant for CPU devices (``CL_DEVICE_TYPE_CPU``).
+_CL_DEVICE_TYPE_CPU: int = 1 << 1
+
+#: OpenCL bitmask constant for GPU devices (``CL_DEVICE_TYPE_GPU``).
+_CL_DEVICE_TYPE_GPU: int = 1 << 2
+
+
 def device_supports_fp16(cl_device: Any) -> bool:
     """Return ``True`` if *cl_device* supports FP16 storage/emulation.
 
@@ -680,6 +687,44 @@ def device_supports_fp16(cl_device: Any) -> bool:
     """
     _ = cl_device
     return True
+
+
+def device_is_cpu(cl_device: Any, *, backend: str = "opencl") -> bool:
+    """Return ``True`` when *backend* / *cl_device* targets a CPU runtime.
+
+    Matches both ``backend="loopty-c"`` and OpenCL CPU devices (for example
+    PoCL CPU or Intel CPU OpenCL) without importing ``pyopencl`` at runtime.
+    """
+    if str(backend).strip().lower() == "loopty-c":
+        return True
+    if cl_device is None:
+        return False
+    dev_type = getattr(cl_device, "type", None)
+    if dev_type is None:
+        return False
+    try:
+        t_int = int(dev_type)
+    except (TypeError, ValueError):
+        return False
+    return bool(t_int & _CL_DEVICE_TYPE_CPU) and not bool(
+        t_int & _CL_DEVICE_TYPE_GPU
+    )
+
+
+def device_has_native_fp16(
+    cl_device: Any, *, backend: str = "opencl"
+) -> bool:
+    """Return ``True`` when *cl_device* should allow automatic FP16 selection.
+
+    CPU backends (both ``backend="loopty-c"`` and OpenCL CPU runtimes) emulate
+    IEEE-754 binary16 storage in software on top of ``float32``, which is both
+    slower and less accurate than ``float32``.  Automatic precision selection
+    (``precision="auto"``) therefore skips FP16 on CPUs while keeping explicit
+    ``precision="fp16_mixed"`` available via :func:`device_supports_fp16`.
+    """
+    if device_is_cpu(cl_device, backend=backend):
+        return False
+    return device_supports_fp16(cl_device)
 
 
 def _normalize_external_precision_name(raw: Any) -> ResolvedPrecisionMode | None:
@@ -1135,6 +1180,33 @@ def per_box_unscale_device(
     )
 
 
+def fp16_compressed_table_safe(
+    tol: float,
+    *,
+    quad_order: int | None,
+    dim: int = 3,
+    pde_conforming: bool = True,
+) -> bool:
+    """Return ``True`` when 3D compressed-table FP16 modal rounding meets *tol*.
+
+    In 3D PDE-conforming solvers, storing modal table factors in IEEE-754
+    binary16 introduces modal roundoff :math:`u_{16} = 2^{-11}` that is
+    amplified on nodal reconstruction by the harmonic target basis norm
+    :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3`.  For ``q >= 11``,
+    this nodal amplification can exceed coarse tolerances such as ``1e-3``,
+    so compressed modal tables must remain in ``float32`` (or ``fp64``) when
+    ``tol <= 2 * 0.15 * q^3 * u_16``.
+    """
+    if not pde_conforming or quad_order is None or int(dim) != 3:
+        return True
+    q_i = int(quad_order)
+    if q_i < 11:
+        return True
+    u_fp16 = 0.5 * float(np.finfo(np.float16).eps)
+    fp16_nodal_floor = 0.15 * float(q_i**3) * u_fp16
+    return float(tol) > 2.0 * fp16_nodal_floor
+
+
 def auto_precision_tol_for_quad_order(
     tol: float,
     *,
@@ -1142,31 +1214,117 @@ def auto_precision_tol_for_quad_order(
     dim: int = 3,
     pde_conforming: bool = True,
     fp64_max_tol: float = AUTO_FP64_MAX_EPS,
+    fp32_max_tol: float = AUTO_FP32_MAX_EPS,
 ) -> float:
     """Tighten auto-precision *tol* when high-order 3D basis conditioning
-    prevents ``fp32`` from meeting *tol*.
+    prevents narrow precision (``fp32`` or ``fp16_mixed``) from meeting *tol*.
 
     In 3D PDE-conforming solvers, the :math:`L^2(w)`-orthonormal harmonic
     target basis :math:`V_H` has degree :math:`3q - 5` and nodal amplification
-    :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3`, amplifying
-    ``float32`` unit roundoff (:math:`u_{32} = 2^{-24}`) to
-    :math:`\\sim 2.5\\times 10^{-5}` at ``q = 14`` and
-    :math:`\\sim 3.8\\times 10^{-5}` at ``q = 16``.  When ``quad_order >= 14``
-    in 3D and ``tol`` lies within a ``2x`` safety margin of that ``fp32``
-    nodal floor, this returns a tolerance below *fp64_max_tol* so
-    ``precision="auto"`` promotes cleanly to ``fp64``.
+    :math:`\\|V_H\\|_{2\\to\\infty} \\approx 0.15\\,q^3`:
+
+    - For ``quad_order >= 14``, ``float32`` unit roundoff
+      (:math:`u_{32} = 2^{-24}`) is amplified to :math:`\\sim 2.5\\times 10^{-5}`
+      at ``q = 14`` and :math:`\\sim 3.8\\times 10^{-5}` at ``q = 16``.  When
+      *tol* lies within a ``2x`` safety margin of that floor, returns a
+      tolerance below *fp64_max_tol* so ``precision="auto"`` promotes to
+      ``fp64``.
+    - For ``quad_order >= 11``, ``float16`` unit roundoff
+      (:math:`u_{16} = 2^{-11}`) on compressed modal factors is similarly
+      amplified past coarse tolerances such as ``1e-3``.  When
+      ``tol >= fp32_max_tol`` and :func:`fp16_compressed_table_safe` is
+      ``False``, returns a tolerance strictly below *fp32_max_tol* so
+      ``precision="auto"`` promotes to ``fp32`` on all devices (including GPUs).
     """
     tol_f = float(tol)
     if not pde_conforming or quad_order is None or int(dim) != 3:
         return tol_f
     q_i = int(quad_order)
-    if q_i < 14:
-        return tol_f
-    u_fp32 = 0.5 * float(np.finfo(np.float32).eps)
-    fp32_nodal_floor = 0.15 * float(q_i**3) * u_fp32
-    if tol_f <= 2.0 * fp32_nodal_floor:
-        return min(tol_f, 0.5 * float(fp64_max_tol))
+    if q_i >= 14:
+        u_fp32 = 0.5 * float(np.finfo(np.float32).eps)
+        fp32_nodal_floor = 0.15 * float(q_i**3) * u_fp32
+        if tol_f <= 2.0 * fp32_nodal_floor:
+            return min(tol_f, 0.5 * float(fp64_max_tol))
+    if tol_f >= float(fp32_max_tol) and not fp16_compressed_table_safe(
+        tol_f, quad_order=q_i, dim=dim, pde_conforming=pde_conforming
+    ):
+        return min(tol_f, 0.5 * float(fp32_max_tol))
     return tol_f
+
+
+def check_geometry_fp32_safe(
+    root_extent: float,
+    *,
+    dim: int,
+    min_level: int = 0,
+    max_level: int = 0,
+    policy: PrecisionPolicy = DEFAULT_PRECISION_POLICY,
+) -> DynamicRangeCheck:
+    """Verify whether leaf box volumes and inverse volumes fit safely in FP32.
+
+    Narrow-precision solvers cast leaf box volumes :math:`b_\\ell^d` and
+    inverse volumes :math:`b_\\ell^{-d}` (along with quadrature weights and
+    near-field scaling powers) to ``float32``.  On extreme domain extents such
+    as ``root_extent = 1e-12`` in 3D, :math:`b_\\ell^{-3}` exceeds
+    ``float32.max`` and produces ``inf`` / ``NaN`` unless precision is promoted
+    to ``fp64``.
+    """
+    ext = abs(float(root_extent))
+    d = max(int(dim), 1)
+    lo_lev = max(int(min_level), 0)
+    hi_lev = max(int(max_level), lo_lev)
+    if not math.isfinite(ext) or ext <= 0.0:
+        return DynamicRangeCheck(
+            max_abs=float("inf"),
+            min_nonzero_abs=0.0,
+            dynamic_range=float("inf"),
+            fp16_safe=False,
+            fp32_safe=False,
+            safety_margin=0.0,
+            reason="nonfinite_geometry_extent",
+        )
+
+    b_max = ext * (0.5**lo_lev)
+    b_min = ext * (0.5**hi_lev)
+    vol_max = b_max**d
+    vol_min = b_min**d
+    inv_vol_max = (1.0 / vol_min) if vol_min > 0.0 else float("inf")
+    inv_vol_min = (
+        (1.0 / vol_max) if math.isfinite(vol_max) and vol_max > 0.0 else 0.0
+    )
+
+    inv_b_min = (1.0 / b_min) if b_min > 0.0 else float("inf")
+    inv_b_max = (1.0 / b_max) if math.isfinite(b_max) and b_max > 0.0 else 0.0
+    obs_max = max(vol_max, inv_vol_max, b_max, inv_b_min)
+    obs_min = min(vol_min, inv_vol_min, b_min, inv_b_max)
+    dyn = (
+        (obs_max / obs_min)
+        if (math.isfinite(obs_max) and obs_min > 0.0)
+        else float("inf")
+    )
+
+    hi_lim = float(policy.fp32_scale_max_abs)
+    lo_lim = float(policy.fp32_scale_min_abs)
+    m_hi = hi_lim / obs_max if obs_max > 0.0 else float("inf")
+    m_lo = obs_min / lo_lim if obs_min > 0.0 else 0.0
+    margin = min(m_hi, m_lo)
+    fp32_safe = (m_hi >= 1.0) and (m_lo >= 1.0)
+    reason: str | None = None
+    if not fp32_safe:
+        reason = (
+            "geometry_scale_underflow"
+            if vol_min < lo_lim or b_min < lo_lim
+            else "geometry_scale_overflow"
+        )
+    return DynamicRangeCheck(
+        max_abs=obs_max,
+        min_nonzero_abs=obs_min,
+        dynamic_range=dyn,
+        fp16_safe=fp32_safe,
+        fp32_safe=fp32_safe,
+        safety_margin=margin,
+        reason=reason,
+    )
 
 
 def compute_linear_rescale_factor(
@@ -1184,10 +1342,12 @@ def compute_linear_rescale_factor(
     ``[max(1e-12, policy.fp32_scale_min_abs),
     min(1e12, policy.fp32_scale_max_abs)]``). Otherwise returns a positive
     scale factor (the global peak ``obs_max`` when ``obs_max`` lies outside
-    ``[lo, hi]``, or the geometric mean ``sqrt(obs_max * min_arr_max)`` when
-    a secondary weighted array falls below ``lo`` while ``obs_max`` is
-    in-range) so dividing linear inputs by the factor and multiplying outputs
-    by it prevents FP32/FP16 subnormal underflow and overflow.
+    ``[lo, hi]``, or the clamped geometric mean
+    ``max(sqrt(obs_max * min_arr_max), obs_max / max_upscale)`` when a
+    secondary weighted array falls below ``lo`` while ``obs_max`` is in-range)
+    so dividing linear inputs by the factor and multiplying outputs by it
+    prevents FP32/FP16 subnormal underflow without pushing the primary input
+    into intermediate overflow.
     """
     lo = (
         max(LINEAR_RESCALE_MIN_ABS, float(policy.fp32_scale_min_abs))
@@ -1215,7 +1375,8 @@ def compute_linear_rescale_factor(
     if obs_max < lo or obs_max > hi:
         return obs_max
     if min_nonzero_arr_max < lo:
-        return math.sqrt(obs_max * min_nonzero_arr_max)
+        max_upscale = min(1e18, float(policy.fp32_scale_max_abs))
+        return max(math.sqrt(obs_max * min_nonzero_arr_max), obs_max / max_upscale)
     return 1.0
 
 
@@ -1255,9 +1416,13 @@ __all__ = [
     "PrecisionTrace",
     "ResolvedPrecisionMode",
     "auto_precision_tol_for_quad_order",
+    "check_geometry_fp32_safe",
     "compute_linear_rescale_factor",
     "compute_stage_rel_l2",
+    "device_has_native_fp16",
+    "device_is_cpu",
     "device_supports_fp16",
+    "fp16_compressed_table_safe",
     "per_box_rescale",
     "per_box_rescale_device",
     "per_box_unscale",
