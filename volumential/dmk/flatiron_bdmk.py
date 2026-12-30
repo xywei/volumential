@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: MIT
-"""Native ``ctypes`` bridge to Flatiron Institute's Fortran ``BoxDMK`` library.
+"""Typed ``@loopty.foreign`` FFI bridge to Flatiron Institute's ``BoxDMK`` library.
 
 Provides a zero-table volume-potential evaluator wrapping ``boxdmk_bdmk`` from
 ``flatironinstitute/BoxDMK`` (``libboxdmk.so`` / ``libboxdmk.dylib``) directly
 on uniform or 2:1-graded adaptive Volumential :class:`boxtree.Tree` meshes:
 
-* :func:`load_boxdmk_library`: discovers and configures ``libboxdmk`` via
-  *lib_path*, ``BOXDMK_LIB``, or ``BDMK_LIB`` with exact Fortran ``bind(C)``
-  pointer ``argtypes``.
+* :func:`build_boxdmk_foreign_spec`: declares the typed ``@loopty.foreign``
+  contract (with explicit C/Fortran contiguity, read/write footprints, and
+  ``"external-ffi-unverified"`` provenance) for ``boxdmk_bdmk`` (``bind(C)``)
+  or Fortran ``bdmk_``.
+* :class:`BoxDMKForeignLibrary` and :func:`load_boxdmk_library`: discovers and
+  validates ``libboxdmk`` via *lib_path*, ``BOXDMK_LIB``, or ``BDMK_LIB`` and
+  compiles a cached Loopty ``CallPlan``-checked FFI wrapper (zero raw
+  ``ctypes.CDLL`` glue).
 * :func:`boxtree_to_bdmk_tree` and :class:`BDMKTreeLayout`: converts a
   Volumential :class:`boxtree.Tree` into Flatiron ``BoxDMK``'s 1-based Fortran
   level-sorted ``itree`` / ``iptr(1..8)`` layout with origin-centered
@@ -22,14 +27,15 @@ on uniform or 2:1-graded adaptive Volumential :class:`boxtree.Tree` meshes:
 
 from __future__ import annotations
 
-import ctypes
+import functools
 import itertools
 import math
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
@@ -40,6 +46,9 @@ from volumential.dmk.solver import _build_leaf_gather_indices
 
 
 if TYPE_CHECKING:
+    import loopty
+    import loopty.backends.foreign_ffi
+
     import pyopencl as cl
     import pyopencl.array
 
@@ -73,23 +82,688 @@ BDMK_SUMPY_SCALES: dict[tuple[str, int], float] = {
     ("sqrt_laplace", 3): 1.0,
 }
 
-_C_INT_P = ctypes.POINTER(ctypes.c_int)
-_C_DBL_P = ctypes.POINTER(ctypes.c_double)
-
-# Exact 27-argument C ABI for ``boxdmk_bdmk`` in ``src/bdmk/bdmk_c_api.f90``.
-_BOXDMK_BDMK_ARGTYPES: list[Any] = [
-    _C_INT_P, _C_INT_P, _C_DBL_P, _C_INT_P, _C_DBL_P, _C_INT_P, _C_INT_P, _C_INT_P,
-    _C_INT_P, _C_INT_P, _C_INT_P, _C_INT_P, _C_INT_P, _C_DBL_P, _C_DBL_P, _C_DBL_P,
-    _C_INT_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_INT_P, _C_DBL_P, _C_INT_P, _C_DBL_P,
-    _C_DBL_P, _C_DBL_P, _C_DBL_P,
-]
-
 _BDMK_ALIASES: dict[str, str] = {
     "yukawa": "yukawa",
     "laplace": "laplace",
     "sqrtlaplace": "sqrt_laplace",
     "sqrt_laplace": "sqrt_laplace",
 }
+
+_PROBE_DLOPEN_C_SOURCE: str = """
+static void _vol_boxdmk_write_err(
+    const char *msg, int64_t err_cap, uint32_t *err_bytes
+) {
+    if (err_cap <= 0 || err_bytes == NULL) return;
+    int64_t i = 0;
+    if (msg != NULL) {
+        for (; i + 1 < err_cap && msg[i] != '\\0'; ++i) {
+            err_bytes[i] = (uint32_t)(unsigned char)msg[i];
+        }
+    }
+    err_bytes[i] = 0u;
+}
+
+int32_t vol_boxdmk_probe_symbol(
+    int64_t path_len,
+    const uint32_t *path_bytes,
+    int64_t sym_len,
+    const uint32_t *sym_bytes,
+    int64_t err_cap,
+    uint32_t *err_bytes
+) {
+    char path_buf[4096];
+    char sym_buf[256];
+    if (path_len <= 0 || path_len >= (int64_t)sizeof(path_buf)) {
+        _vol_boxdmk_write_err(
+            "library path empty or too long", err_cap, err_bytes
+        );
+        return 1;
+    }
+    if (sym_len <= 0 || sym_len >= (int64_t)sizeof(sym_buf)) {
+        _vol_boxdmk_write_err(
+            "symbol name empty or too long", err_cap, err_bytes
+        );
+        return 2;
+    }
+    for (int64_t i = 0; i < path_len; ++i) {
+        path_buf[i] = (char)(path_bytes[i] & 0xffu);
+    }
+    path_buf[path_len] = '\\0';
+    for (int64_t i = 0; i < sym_len; ++i) {
+        sym_buf[i] = (char)(sym_bytes[i] & 0xffu);
+    }
+    sym_buf[sym_len] = '\\0';
+
+    dlerror();
+    void *handle = dlopen(path_buf, RTLD_LAZY | RTLD_LOCAL);
+    if (handle == NULL) {
+        const char *msg = dlerror();
+        _vol_boxdmk_write_err(
+            msg != NULL ? msg : "dlopen failed", err_cap, err_bytes
+        );
+        return 1;
+    }
+    dlerror();
+    void *sym = dlsym(handle, sym_buf);
+    const char *sym_err = dlerror();
+    dlclose(handle);
+    if (sym == NULL || sym_err != NULL) {
+        _vol_boxdmk_write_err(
+            sym_err != NULL ? sym_err : "symbol not found", err_cap, err_bytes
+        );
+        return 2;
+    }
+    _vol_boxdmk_write_err("", err_cap, err_bytes);
+    return 0;
+}
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _get_symbol_probe_compiled() -> loopty.backends.foreign_ffi.CompiledForeignFunc:
+    """Compile and cache the ``@loopty.foreign`` ``dlopen``/``dlsym`` probe."""
+    from loopty import Arr, Fin, Int, dims, foreign
+    from loopty.backends.aot import AOTExternalCFunc, AOTExternalCModule
+    from loopty.backends.foreign_ffi import compile_foreign_func
+    from loopty.ir.lir import I32, U32
+
+    probe_mod = AOTExternalCModule(
+        name="vol_boxdmk_dlopen_probe",
+        c_source=_PROBE_DLOPEN_C_SOURCE,
+        functions=(
+            AOTExternalCFunc(
+                name="vol_boxdmk_probe_symbol",
+                arg_names=(
+                    "path_len",
+                    "path_bytes",
+                    "sym_len",
+                    "sym_bytes",
+                    "err_cap",
+                    "err_bytes",
+                ),
+                arg_dtypes=("i64", "u32*", "i64", "u32*", "i64", "u32*"),
+                restype="i32",
+                readonly=(False, True, False, True, False, False),
+                description=(
+                    "Probe shared library loadability and symbol export via "
+                    "POSIX dlopen/dlsym without aborting on missing libraries."
+                ),
+            ),
+        ),
+        includes=("<dlfcn.h>", "<stddef.h>", "<stdint.h>"),
+        link_libs=("dl",) if sys.platform.startswith("linux") else (),
+    )
+
+    p_len, s_len, e_cap = dims("p_len s_len e_cap")
+
+    @foreign(
+        symbol="vol_boxdmk_probe_symbol",
+        library=probe_mod,
+        abi="c",
+        reads=("path_bytes", "sym_bytes"),
+        writes=("err_bytes",),
+        thread_safe=False,
+        pure=False,
+    )
+    def _vol_boxdmk_probe(
+        path_len: Int,
+        path_bytes: Arr[Fin[p_len], U32],  # type: ignore[valid-type]
+        sym_len: Int,
+        sym_bytes: Arr[Fin[s_len], U32],  # type: ignore[valid-type]
+        err_cap: Int,
+        err_bytes: Arr[Fin[e_cap], U32],  # type: ignore[valid-type]
+    ) -> I32: ...  # type: ignore[valid-type]
+
+    return compile_foreign_func(_vol_boxdmk_probe, cache=True)
+
+
+def _probe_shared_library_symbol(
+    candidate: str, symbol: str
+) -> tuple[int, str]:
+    """Return ``(status, message)`` where status is 0=ok, 1=dlopen, 2=dlsym."""
+    if (os.sep in candidate or "/" in candidate) and not os.path.exists(candidate):
+        return (1, "No such file or directory")
+
+    path_raw = os.fsencode(candidate)
+    sym_raw = symbol.encode("utf-8")
+    if not path_raw:
+        return (1, "Empty library path")
+    if not sym_raw:
+        return (2, "Empty symbol name")
+
+    path_arr = np.ascontiguousarray(
+        np.frombuffer(path_raw, dtype=np.uint8).astype(np.uint32)
+    )
+    sym_arr = np.ascontiguousarray(
+        np.frombuffer(sym_raw, dtype=np.uint8).astype(np.uint32)
+    )
+    err_arr = np.zeros(512, dtype=np.uint32)
+    probe_fn = _get_symbol_probe_compiled()
+    rc = int(
+        probe_fn(
+            int(path_arr.size),
+            path_arr,
+            int(sym_arr.size),
+            sym_arr,
+            int(err_arr.size),
+            err_arr,
+        )
+    )
+    zero_locs = np.flatnonzero(err_arr == 0)
+    end = int(zero_locs[0]) if zero_locs.size else int(err_arr.size)
+    msg = bytes((err_arr[:end] & 0xFF).astype(np.uint8)).decode(
+        "utf-8", errors="replace"
+    )
+    return (rc, msg)
+
+
+def build_boxdmk_foreign_spec(
+    library: str | os.PathLike[str] | None = None,
+    *,
+    symbol: str = "boxdmk_bdmk",
+    abi: Literal["c", "fortran"] = "c",
+) -> loopty.ForeignFunc:
+    """Build the declarative ``@loopty.foreign`` contract for ``boxdmk_bdmk``.
+
+    Parameters
+    ----------
+    library:
+        Optional shared-library path or soname passed to ``dlopen``. Pass
+        ``None`` to inspect the standalone contract without binding a file.
+    symbol:
+        Foreign symbol name. Flatiron's ``src/bdmk/bdmk_c_api.f90`` exports
+        ``"boxdmk_bdmk"`` via Fortran ``bind(C)`` (no trailing underscore,
+        using ``abi="c"`` with 1-element pointer buffers for the 14 by-reference
+        Fortran scalars). Direct Fortran symbols without ``bind(C)`` (such as
+        ``"bdmk"`` / ``"bdmk_"``) can be bound with ``abi="fortran"``.
+    abi:
+        Foreign calling convention: ``"c"`` (default, exact ``bind(C)``
+        ``boxdmk_bdmk`` ABI) or ``"fortran"`` (pass-by-pointer scalars with
+        trailing-underscore symbol mangling).
+
+    Returns
+    -------
+    loopty.ForeignFunc
+        Typed Loopty foreign contract carrying ``"external-ffi-unverified"``
+        provenance, C/F contiguity annotations, and read/write footprints.
+    """
+    from loopty import Arr, Fin, Real, dims, foreign
+    from loopty.ir.lir import I32
+
+    lib_arg: Path | None = Path(os.fspath(library)) if library is not None else None
+
+    if abi == "fortran":
+        (
+            d_nd,
+            d_ndim,
+            d_npbox,
+            d_nboxes,
+            d_nlevels,
+            d_ltree,
+            s_grad_np,
+            s_grad_nb,
+            s_nhess,
+            s_hess_np,
+            s_hess_nb,
+            s_ntarg_buf,
+            s_pote_nt,
+            s_grade_nt,
+            s_hesse_nt,
+        ) = dims(
+            "nd ndim npbox nboxes nlevels ltree "
+            "s_grad_np s_grad_nb s_nhess s_hess_np s_hess_nb "
+            "s_ntarg_buf s_pote_nt s_grade_nt s_hesse_nt"
+        )
+
+        @foreign(
+            symbol=symbol,
+            library=lib_arg,
+            abi="fortran",
+            reads=("itree", "iptr", "centers", "boxsize", "fvals", "targs"),
+            writes=(
+                "pot",
+                "grad",
+                "hess",
+                "pote",
+                "grade",
+                "hesse",
+                "tottimeinfo",
+            ),
+            thread_safe=False,
+            pure=False,
+        )
+        def boxdmk_bdmk_fortran(
+            nd: I32,  # type: ignore[valid-type]
+            ndim: I32,  # type: ignore[valid-type]
+            eps: Real,
+            ikernel: I32,  # type: ignore[valid-type]
+            beta: Real,
+            ipoly: I32,  # type: ignore[valid-type]
+            norder: I32,  # type: ignore[valid-type]
+            npbox: I32,  # type: ignore[valid-type]
+            nboxes: I32,  # type: ignore[valid-type]
+            nlevels: I32,  # type: ignore[valid-type]
+            ltree: I32,  # type: ignore[valid-type]
+            itree: Arr[Fin[d_ltree], I32],  # type: ignore[valid-type]
+            iptr: Arr[Fin[8], I32],  # type: ignore[valid-type]
+            centers: Arr[Fin[d_ndim], Fin[d_nboxes], Real],  # type: ignore[valid-type]
+            boxsize: Arr[Fin[d_nlevels + 1], Real],  # type: ignore[valid-type]
+            fvals: Arr[Fin[d_nd], Fin[d_npbox], Fin[d_nboxes], Real],  # type: ignore[valid-type]
+            ifpgh: I32,  # type: ignore[valid-type]
+            pot: Arr[Fin[d_nd], Fin[d_npbox], Fin[d_nboxes], Real],  # type: ignore[valid-type]
+            grad: Arr[  # pyright: ignore[reportInvalidTypeForm]
+                Fin[d_nd], Fin[d_ndim], Fin[s_grad_np], Fin[s_grad_nb], Real  # pyright: ignore[reportInvalidTypeForm]
+            ],
+            hess: Arr[  # pyright: ignore[reportInvalidTypeForm]
+                Fin[d_nd], Fin[s_nhess], Fin[s_hess_np], Fin[s_hess_nb], Real  # pyright: ignore[reportInvalidTypeForm]
+            ],
+            ntarg: I32,  # type: ignore[valid-type]
+            targs: Arr[Fin[d_ndim], Fin[s_ntarg_buf], Real],  # type: ignore[valid-type]
+            ifpghtarg: I32,  # type: ignore[valid-type]
+            pote: Arr[Fin[d_nd], Fin[s_pote_nt], Real],  # type: ignore[valid-type]
+            grade: Arr[Fin[d_nd], Fin[d_ndim], Fin[s_grade_nt], Real],  # type: ignore[valid-type]
+            hesse: Arr[Fin[d_nd], Fin[s_nhess], Fin[s_hesse_nt], Real],  # type: ignore[valid-type]
+            tottimeinfo: Arr[Fin[20], Real],  # type: ignore[valid-type]
+        ) -> None: ...
+
+        return boxdmk_bdmk_fortran
+
+    if abi != "c":
+        raise ValueError(
+            f"Unsupported BoxDMK ABI {abi!r}; expected 'c' or 'fortran'"
+        )
+
+    (
+        s_nd,
+        s_ndim,
+        s_npbox,
+        s_nboxes,
+        s_nlev_p1,
+        s_ltree,
+        s_ntarg_buf,
+        s_grad_np,
+        s_grad_nb,
+        s_nhess,
+        s_hess_np,
+        s_hess_nb,
+        s_pote_nt,
+        s_grade_nt,
+        s_hesse_nt,
+    ) = dims(
+        "s_nd s_ndim s_npbox s_nboxes s_nlev_p1 s_ltree "
+        "s_ntarg_buf s_grad_np s_grad_nb s_nhess s_hess_np s_hess_nb "
+        "s_pote_nt s_grade_nt s_hesse_nt"
+    )
+
+    f_layout: dict[str, str] = {
+        "centers": "F",
+        "fvals": "F",
+        "pot": "F",
+        "grad": "F",
+        "hess": "F",
+        "targs": "F",
+        "pote": "F",
+        "grade": "F",
+        "hesse": "F",
+    }
+
+    @foreign(
+        symbol=symbol,
+        library=lib_arg,
+        abi="c",
+        layout=f_layout,
+        reads=(
+            "nd",
+            "ndim",
+            "eps",
+            "ikernel",
+            "beta",
+            "ipoly",
+            "norder",
+            "npbox",
+            "nboxes",
+            "nlevels",
+            "ltree",
+            "itree",
+            "iptr",
+            "centers",
+            "boxsize",
+            "fvals",
+            "ifpgh",
+            "ntarg",
+            "targs",
+            "ifpghtarg",
+        ),
+        writes=(
+            "pot",
+            "grad",
+            "hess",
+            "pote",
+            "grade",
+            "hesse",
+            "tottimeinfo",
+        ),
+        thread_safe=False,
+        pure=False,
+    )
+    def boxdmk_bdmk(
+        nd: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        ndim: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        eps: Arr[Fin[1], Real],  # type: ignore[valid-type]
+        ikernel: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        beta: Arr[Fin[1], Real],  # type: ignore[valid-type]
+        ipoly: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        norder: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        npbox: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        nboxes: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        nlevels: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        ltree: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        itree: Arr[Fin[s_ltree], I32],  # type: ignore[valid-type]
+        iptr: Arr[Fin[8], I32],  # type: ignore[valid-type]
+        centers: Arr[Fin[s_ndim], Fin[s_nboxes], Real],  # type: ignore[valid-type]
+        boxsize: Arr[Fin[s_nlev_p1], Real],  # type: ignore[valid-type]
+        fvals: Arr[Fin[s_nd], Fin[s_npbox], Fin[s_nboxes], Real],  # type: ignore[valid-type]
+        ifpgh: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        pot: Arr[Fin[s_nd], Fin[s_npbox], Fin[s_nboxes], Real],  # type: ignore[valid-type]
+        grad: Arr[  # pyright: ignore[reportInvalidTypeForm]
+            Fin[s_nd], Fin[s_ndim], Fin[s_grad_np], Fin[s_grad_nb], Real  # pyright: ignore[reportInvalidTypeForm]
+        ],
+        hess: Arr[  # pyright: ignore[reportInvalidTypeForm]
+            Fin[s_nd], Fin[s_nhess], Fin[s_hess_np], Fin[s_hess_nb], Real  # pyright: ignore[reportInvalidTypeForm]
+        ],
+        ntarg: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        targs: Arr[Fin[s_ndim], Fin[s_ntarg_buf], Real],  # type: ignore[valid-type]
+        ifpghtarg: Arr[Fin[1], I32],  # type: ignore[valid-type]
+        pote: Arr[Fin[s_nd], Fin[s_pote_nt], Real],  # type: ignore[valid-type]
+        grade: Arr[Fin[s_nd], Fin[s_ndim], Fin[s_grade_nt], Real],  # type: ignore[valid-type]
+        hesse: Arr[Fin[s_nd], Fin[s_nhess], Fin[s_hesse_nt], Real],  # type: ignore[valid-type]
+        tottimeinfo: Arr[Fin[20], Real],  # type: ignore[valid-type]
+    ) -> None: ...
+
+    return boxdmk_bdmk
+
+
+@dataclass(frozen=True)
+class BoxDMKForeignLibrary:
+    """Loaded Flatiron ``BoxDMK`` library compiled via ``@loopty.foreign``.
+
+    Wraps a :class:`~loopty.backends.foreign_ffi.CompiledForeignFunc` with
+    compiled C99 ``CallPlan`` shape, C/Fortran contiguity, and non-aliasing
+    entry checks plus honest ``"external-ffi-unverified"`` provenance.
+    """
+
+    #: Resolved shared-library path or soname loaded via ``dlopen``.
+    library_path: str
+    #: Exported foreign linker symbol (e.g. ``"boxdmk_bdmk"`` or ``"bdmk_"``).
+    symbol: str
+    #: Declarative ``@loopty.foreign`` contract for the bound routine.
+    spec: loopty.ForeignFunc
+    #: Compiled Loopty ``CallPlan``-checked FFI wrapper.
+    compiled: loopty.backends.foreign_ffi.CompiledForeignFunc
+
+    @property
+    def boxdmk_bdmk(self) -> loopty.backends.foreign_ffi.CompiledForeignFunc:
+        """Compiled ``@loopty.foreign`` callable for ``boxdmk_bdmk``."""
+        return self.compiled
+
+    @property
+    def evidence(self) -> tuple[str, ...]:
+        """Honest Loopty provenance tuple (``("external-ffi-unverified",)``)."""
+        return self.compiled.evidence
+
+    def _prepare_kwargs(
+        self,
+        *,
+        nd: int,
+        ndim: int,
+        eps: float,
+        ikernel: int,
+        beta: float,
+        ipoly: int,
+        norder: int,
+        npbox: int,
+        nboxes: int,
+        nlevels: int,
+        ltree: int,
+        itree: np.ndarray,
+        iptr: np.ndarray,
+        centers: np.ndarray,
+        boxsize: np.ndarray,
+        fvals: np.ndarray,
+        ifpgh: int,
+        pot: np.ndarray,
+        grad: np.ndarray,
+        hess: np.ndarray,
+        ntarg: int,
+        targs: np.ndarray,
+        ifpghtarg: int,
+        pote: np.ndarray,
+        grade: np.ndarray,
+        hesse: np.ndarray,
+        tottimeinfo: np.ndarray,
+    ) -> dict[str, Any]:
+        """Validate scalar-vs-buffer shapes and pack ABI-exact kwargs."""
+        if itree.shape != (ltree,):
+            raise ValueError(
+                f"itree shape {itree.shape} does not match ltree={ltree}"
+            )
+        if boxsize.shape != (nlevels + 1,):
+            raise ValueError(
+                f"boxsize shape {boxsize.shape} does not match "
+                f"nlevels + 1 = {nlevels + 1}"
+            )
+        if centers.shape != (ndim, nboxes):
+            raise ValueError(
+                f"centers shape {centers.shape} does not match "
+                f"(ndim, nboxes)={(ndim, nboxes)}"
+            )
+        if fvals.shape != (nd, npbox, nboxes):
+            raise ValueError(
+                f"fvals shape {fvals.shape} does not match "
+                f"(nd, npbox, nboxes)={(nd, npbox, nboxes)}"
+            )
+        if pot.shape != (nd, npbox, nboxes):
+            raise ValueError(
+                f"pot shape {pot.shape} does not match "
+                f"(nd, npbox, nboxes)={(nd, npbox, nboxes)}"
+            )
+
+        if self.spec.abi == "fortran":
+            return {
+                "nd": int(nd),
+                "ndim": int(ndim),
+                "eps": float(eps),
+                "ikernel": int(ikernel),
+                "beta": float(beta),
+                "ipoly": int(ipoly),
+                "norder": int(norder),
+                "npbox": int(npbox),
+                "nboxes": int(nboxes),
+                "nlevels": int(nlevels),
+                "ltree": int(ltree),
+                "itree": itree,
+                "iptr": iptr,
+                "centers": centers,
+                "boxsize": boxsize,
+                "fvals": fvals,
+                "ifpgh": int(ifpgh),
+                "pot": pot,
+                "grad": grad,
+                "hess": hess,
+                "ntarg": int(ntarg),
+                "targs": targs,
+                "ifpghtarg": int(ifpghtarg),
+                "pote": pote,
+                "grade": grade,
+                "hesse": hesse,
+                "tottimeinfo": tottimeinfo,
+            }
+
+        def _i32(val: int) -> np.ndarray:
+            return np.array([int(val)], dtype=np.int32)
+
+        def _f64(val: float) -> np.ndarray:
+            return np.array([float(val)], dtype=np.float64)
+
+        return {
+            "nd": _i32(nd),
+            "ndim": _i32(ndim),
+            "eps": _f64(eps),
+            "ikernel": _i32(ikernel),
+            "beta": _f64(beta),
+            "ipoly": _i32(ipoly),
+            "norder": _i32(norder),
+            "npbox": _i32(npbox),
+            "nboxes": _i32(nboxes),
+            "nlevels": _i32(nlevels),
+            "ltree": _i32(ltree),
+            "itree": itree,
+            "iptr": iptr,
+            "centers": centers,
+            "boxsize": boxsize,
+            "fvals": fvals,
+            "ifpgh": _i32(ifpgh),
+            "pot": pot,
+            "grad": grad,
+            "hess": hess,
+            "ntarg": _i32(ntarg),
+            "targs": targs,
+            "ifpghtarg": _i32(ifpghtarg),
+            "pote": pote,
+            "grade": grade,
+            "hesse": hesse,
+            "tottimeinfo": tottimeinfo,
+        }
+
+    def call(
+        self,
+        *,
+        nd: int,
+        ndim: int,
+        eps: float,
+        ikernel: int,
+        beta: float,
+        ipoly: int,
+        norder: int,
+        npbox: int,
+        nboxes: int,
+        nlevels: int,
+        ltree: int,
+        itree: np.ndarray,
+        iptr: np.ndarray,
+        centers: np.ndarray,
+        boxsize: np.ndarray,
+        fvals: np.ndarray,
+        ifpgh: int,
+        pot: np.ndarray,
+        grad: np.ndarray,
+        hess: np.ndarray,
+        ntarg: int,
+        targs: np.ndarray,
+        ifpghtarg: int,
+        pote: np.ndarray,
+        grade: np.ndarray,
+        hesse: np.ndarray,
+        tottimeinfo: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        """Invoke ``boxdmk_bdmk`` through Loopty's checked ``CallPlan``."""
+        kwargs = self._prepare_kwargs(
+            nd=nd,
+            ndim=ndim,
+            eps=eps,
+            ikernel=ikernel,
+            beta=beta,
+            ipoly=ipoly,
+            norder=norder,
+            npbox=npbox,
+            nboxes=nboxes,
+            nlevels=nlevels,
+            ltree=ltree,
+            itree=itree,
+            iptr=iptr,
+            centers=centers,
+            boxsize=boxsize,
+            fvals=fvals,
+            ifpgh=ifpgh,
+            pot=pot,
+            grad=grad,
+            hess=hess,
+            ntarg=ntarg,
+            targs=targs,
+            ifpghtarg=ifpghtarg,
+            pote=pote,
+            grade=grade,
+            hesse=hesse,
+            tottimeinfo=tottimeinfo,
+        )
+        return self.compiled(**kwargs)
+
+    def bind(
+        self,
+        *,
+        nd: int,
+        ndim: int,
+        eps: float,
+        ikernel: int,
+        beta: float,
+        ipoly: int,
+        norder: int,
+        npbox: int,
+        nboxes: int,
+        nlevels: int,
+        ltree: int,
+        itree: np.ndarray,
+        iptr: np.ndarray,
+        centers: np.ndarray,
+        boxsize: np.ndarray,
+        fvals: np.ndarray,
+        ifpgh: int,
+        pot: np.ndarray,
+        grad: np.ndarray,
+        hess: np.ndarray,
+        ntarg: int,
+        targs: np.ndarray,
+        ifpghtarg: int,
+        pote: np.ndarray,
+        grade: np.ndarray,
+        hesse: np.ndarray,
+        tottimeinfo: np.ndarray,
+    ) -> loopty.backends.foreign_ffi.BoundForeignCall:
+        """Bind buffers once and return a reusable Loopty ``BoundForeignCall``."""
+        kwargs = self._prepare_kwargs(
+            nd=nd,
+            ndim=ndim,
+            eps=eps,
+            ikernel=ikernel,
+            beta=beta,
+            ipoly=ipoly,
+            norder=norder,
+            npbox=npbox,
+            nboxes=nboxes,
+            nlevels=nlevels,
+            ltree=ltree,
+            itree=itree,
+            iptr=iptr,
+            centers=centers,
+            boxsize=boxsize,
+            fvals=fvals,
+            ifpgh=ifpgh,
+            pot=pot,
+            grad=grad,
+            hess=hess,
+            ntarg=ntarg,
+            targs=targs,
+            ifpghtarg=ifpghtarg,
+            pote=pote,
+            grade=grade,
+            hesse=hesse,
+            tottimeinfo=tottimeinfo,
+        )
+        return self.compiled.bind(**kwargs)
+
+    def __call__(self, **kwargs: Any) -> dict[str, np.ndarray]:
+        """Alias for :meth:`call`."""
+        return self.call(**kwargs)
 
 
 def _normalize_bdmk_kernel(
@@ -142,8 +816,13 @@ def _normalize_bdmk_kernel(
 
 def load_boxdmk_library(
     lib_path: str | os.PathLike[str] | None = None,
-) -> ctypes.CDLL:
-    """Load Flatiron's ``libboxdmk`` shared library and bind ``boxdmk_bdmk``."""
+    *,
+    symbol: str = "boxdmk_bdmk",
+    abi: Literal["c", "fortran"] = "c",
+) -> BoxDMKForeignLibrary:
+    """Discover ``libboxdmk`` and bind ``boxdmk_bdmk`` via ``@loopty.foreign``."""
+    from loopty.backends.foreign_ffi import compile_foreign_func
+
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
     raw_override = (
         os.fspath(lib_path)
@@ -157,15 +836,25 @@ def load_boxdmk_library(
     else:
         candidates = [f"libboxdmk{suffix}", "libboxdmk"]
 
+    probe_spec = build_boxdmk_foreign_spec(symbol=symbol, abi=abi)
+    expected_sym = probe_spec.c_symbol
+
     errors: list[str] = []
-    loaded: ctypes.CDLL | None = None
+    resolved: str | None = None
     for cand in candidates:
-        try:
-            loaded = ctypes.CDLL(cand)
+        status, err_msg = _probe_shared_library_symbol(cand, expected_sym)
+        if status == 0:
+            resolved = cand
             break
-        except OSError as exc:
-            errors.append(f"{cand}: {exc}")
-    if loaded is None:
+        if status == 2:
+            raise ImportError(
+                f"Loaded BoxDMK library {cand!r} does not export symbol "
+                f"{expected_sym!r} ({err_msg}). Rebuild Flatiron BoxDMK with "
+                "bdmk_c_api.f90 (https://github.com/flatironinstitute/BoxDMK)."
+            )
+        errors.append(f"{cand}: {err_msg}")
+
+    if resolved is None:
         raise ImportError(
             "Flatiron BoxDMK backend requires the compiled shared library "
             f"'libboxdmk' (tried: {'; '.join(errors)}). Build libboxdmk from "
@@ -173,16 +862,14 @@ def load_boxdmk_library(
             "(or BDMK_LIB) to its path, or pass a custom `backend` callable."
         )
 
-    bdmk_fn = getattr(loaded, "boxdmk_bdmk", None)
-    if bdmk_fn is None:
-        raise ImportError(
-            f"Loaded BoxDMK library {loaded._name!r} does not export symbol "
-            "'boxdmk_bdmk'. Rebuild Flatiron BoxDMK with bdmk_c_api.f90 "
-            "(https://github.com/flatironinstitute/BoxDMK)."
-        )
-    bdmk_fn.argtypes = _BOXDMK_BDMK_ARGTYPES
-    bdmk_fn.restype = None
-    return loaded
+    spec = build_boxdmk_foreign_spec(resolved, symbol=symbol, abi=abi)
+    compiled = compile_foreign_func(spec, cache=True)
+    return BoxDMKForeignLibrary(
+        library_path=resolved,
+        symbol=spec.c_symbol,
+        spec=spec,
+        compiled=compiled,
+    )
 
 
 @dataclass(frozen=True)
@@ -378,8 +1065,9 @@ def boxtree_to_bdmk_tree(
                 f"leaf point count {n_q0} is not a {ndim}D tensor power; "
                 "pass q_order explicitly"
             )
-        q_order = q_guess
-    q_int = int(q_order)
+        q_int = int(q_guess)
+    else:
+        q_int = int(q_order)
     if q_int < 1:
         raise ValueError(f"q_order must be >= 1, got {q_order!r}")
 
@@ -512,9 +1200,14 @@ class FlatironBoxDMKSolver:
         self.layout = boxtree_to_bdmk_tree(queue, tree, q_order=q_order)
         self.q_order, self.n_pts = self.layout.q_order, self.layout.n_pts
         self._backend_callable: Callable[..., Any] | None = backend
-        self._lib: ctypes.CDLL | None = (
+        self._lib: BoxDMKForeignLibrary | None = (
             None if backend is not None else load_boxdmk_library(lib_path)
         )
+
+    @property
+    def evidence(self) -> tuple[str, ...]:
+        """Loopty FFI provenance tuple when backed by a compiled foreign library."""
+        return self._lib.evidence if self._lib is not None else ()
 
     def _invoke_bdmk(
         self,
@@ -550,34 +1243,34 @@ class FlatironBoxDMKSolver:
             return
 
         assert self._lib is not None
-        scalars = [
-            ctypes.c_int(nd), ctypes.c_int(layout.ndim),
-            ctypes.c_double(self.eps), ctypes.c_int(self.ikernel),
-            ctypes.c_double(beta), ctypes.c_int(self.ipoly),
-            ctypes.c_int(layout.q_order), ctypes.c_int(layout.npbox),
-            ctypes.c_int(layout.nboxes), ctypes.c_int(layout.nlevels),
-            ctypes.c_int(layout.ltree), ctypes.c_int(ifpgh),
-            ctypes.c_int(ntarg), ctypes.c_int(ifpghtarg),
-        ]
-        refs = [ctypes.byref(s) for s in scalars]
-        self._lib.boxdmk_bdmk(
-            *refs[:11],
-            layout.itree.ctypes.data_as(_C_INT_P),
-            layout.iptr.ctypes.data_as(_C_INT_P),
-            layout.centers.ctypes.data_as(_C_DBL_P),
-            layout.boxsize.ctypes.data_as(_C_DBL_P),
-            fvals.ctypes.data_as(_C_DBL_P),
-            refs[11],
-            pot.ctypes.data_as(_C_DBL_P),
-            grad.ctypes.data_as(_C_DBL_P),
-            hess.ctypes.data_as(_C_DBL_P),
-            refs[12],
-            targs.ctypes.data_as(_C_DBL_P),
-            refs[13],
-            pote.ctypes.data_as(_C_DBL_P),
-            grade.ctypes.data_as(_C_DBL_P),
-            hesse.ctypes.data_as(_C_DBL_P),
-            timeinfo.ctypes.data_as(_C_DBL_P),
+        self._lib.call(
+            nd=nd,
+            ndim=layout.ndim,
+            eps=self.eps,
+            ikernel=self.ikernel,
+            beta=beta,
+            ipoly=self.ipoly,
+            norder=layout.q_order,
+            npbox=layout.npbox,
+            nboxes=layout.nboxes,
+            nlevels=layout.nlevels,
+            ltree=layout.ltree,
+            itree=layout.itree,
+            iptr=layout.iptr,
+            centers=layout.centers,
+            boxsize=layout.boxsize,
+            fvals=fvals,
+            ifpgh=ifpgh,
+            pot=pot,
+            grad=grad,
+            hess=hess,
+            ntarg=ntarg,
+            targs=targs,
+            ifpghtarg=ifpghtarg,
+            pote=pote,
+            grade=grade,
+            hesse=hesse,
+            tottimeinfo=timeinfo,
         )
 
     def _wrap_out(
@@ -671,19 +1364,37 @@ class FlatironBoxDMKSolver:
         # BoxDMK interpolates target derivatives from leaf grad/hess arrays.
         native_ifpgh = max(ifpgh_i, ifpghtarg_i)
 
-        def _fzeros(shape: tuple[int, ...], active: bool = True) -> np.ndarray:
-            return np.zeros(shape if active else (1,), dtype=np.float64, order="F")
+        def _fzeros(
+            shape: tuple[int, ...],
+            inactive_shape: tuple[int, ...],
+            active: bool = True,
+        ) -> np.ndarray:
+            return np.zeros(
+                shape if active else inactive_shape, dtype=np.float64, order="F"
+            )
 
-        pot_raw = _fzeros((nd, layout.npbox, layout.nboxes))
+        pot_raw = np.zeros(
+            (nd, layout.npbox, layout.nboxes), dtype=np.float64, order="F"
+        )
         grad_raw = _fzeros(
-            (nd, ndim, layout.npbox, layout.nboxes), native_ifpgh >= 2
+            (nd, ndim, layout.npbox, layout.nboxes),
+            (nd, ndim, 1, 1),
+            native_ifpgh >= 2,
         )
         hess_raw = _fzeros(
-            (nd, nhess, layout.npbox, layout.nboxes), native_ifpgh >= 3
+            (nd, nhess, layout.npbox, layout.nboxes),
+            (nd, nhess, 1, 1),
+            native_ifpgh >= 3,
         )
-        pote_raw = _fzeros((nd, ntarg), ntarg > 0 and ifpghtarg_i >= 1)
-        grade_raw = _fzeros((nd, ndim, ntarg), ntarg > 0 and ifpghtarg_i >= 2)
-        hesse_raw = _fzeros((nd, nhess, ntarg), ntarg > 0 and ifpghtarg_i >= 3)
+        pote_raw = _fzeros(
+            (nd, ntarg), (nd, 1), ntarg > 0 and ifpghtarg_i >= 1
+        )
+        grade_raw = _fzeros(
+            (nd, ndim, ntarg), (nd, ndim, 1), ntarg > 0 and ifpghtarg_i >= 2
+        )
+        hesse_raw = _fzeros(
+            (nd, nhess, ntarg), (nd, nhess, 1), ntarg > 0 and ifpghtarg_i >= 3
+        )
         timeinfo = np.zeros(20, dtype=np.float64)
 
         self._invoke_bdmk(
@@ -776,8 +1487,10 @@ __all__ = [
     "BDMK_SUMPY_SCALES",
     "BDMKResult",
     "BDMKTreeLayout",
+    "BoxDMKForeignLibrary",
     "FlatironBoxDMKSolver",
     "boxtree_to_bdmk_tree",
+    "build_boxdmk_foreign_spec",
     "load_boxdmk_library",
     "make_flatiron_bdmk_solver",
 ]

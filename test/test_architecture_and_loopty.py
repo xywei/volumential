@@ -75,13 +75,9 @@ _ALLOWED_RAW_LOOPY_FILES: frozenset[str] = frozenset()
 # only private cache, ISA fingerprint, and verified AOT loader helpers.
 _SANCTIONED_NATIVE_RUNTIME_FILES: frozenset[str] = frozenset()
 
-# Locked ratchet allowlist of remaining external FFI CDLL bridges.
-# Only Flatiron Fortran BoxDMK FFI remains; adding any new file is forbidden.
-_ALLOWED_LEGACY_NATIVE_C_FILES = frozenset(
-    {
-        "volumential/dmk/flatiron_bdmk.py",
-    }
-)
+# Zero files under volumential/ are permitted to use raw C99 subprocess
+# compilers or ctypes.CDLL harnesses (all external FFI uses @loopty.foreign).
+_ALLOWED_LEGACY_NATIVE_C_FILES: frozenset[str] = frozenset()
 
 _KERNEL_MODULES = (
     "volumential._runtime.tensor_ops",
