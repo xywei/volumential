@@ -396,7 +396,8 @@ The powers of the distance, without a constant
 of an expansion of another radial kernel, such as Yukawa's or Helmholtz's, about the
 target. {func}`~volumential.tables.identity.layout.build_identity_table` and
 {func}`~volumential.tables.identity.layout.identity_cardinal_rows` build them by name.
-The table manager has no slot for them:
+The table manager has no slot for them, and {doc}`unwindowed-rke-tables` assembles
+such kernels from them:
 
 | `dim` | `kernel_type` | table |
 |---:|---|---|

@@ -11,6 +11,13 @@ for how a release is made.
 ### December 2026
 
 Tables and numerics
+: Helmholtz and Yukawa tables without a window ({doc}`user-guide/unwindowed-rke-tables`).
+  {func}`~volumential.tables.windowed_rke.assemble_unwindowed_parameterized_table`
+  sums a few stored tables of $r^{2m-1}$ (3D) or $r^{2m} \log r$ (2D) and integrates
+  the exact rest of the kernel. It chooses the number of terms and the Gauss order from
+  the requested tolerance, returns an error estimate, and raises where the terms cancel
+  too much.
+
 : Identity tables of the powers of the distance.
   {func}`~volumential.tables.identity.layout.build_identity_table` builds $r^p$ up to
   $p = 10$ in 3D and $r^p \log r$ and $r^p$ for even $p \le 10$ in 2D, by the names

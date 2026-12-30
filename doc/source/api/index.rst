@@ -85,7 +85,9 @@ Module map
   and stresses, and the constant kernel.
 * :mod:`volumential.tables.windowed_rke` — fast separable windowed reduced
   kernel expansion (RKE) table assembly with unit-box caching, separable
-  singular-channel quadrature, and certificates.
+  singular-channel quadrature, and certificates.  Its
+  :func:`~volumential.tables.windowed_rke.assemble_unwindowed_parameterized_table`
+  does the same from identity tables of pure powers of the distance.
 * :mod:`volumential.tables.orbits` — enumeration of 2:1 balanced List 1
   interaction cases, vectorized arithmetic ORBIT canonicalization, and
   :class:`~volumential.tables.orbits.ReducedEntryMap`, which reads any full

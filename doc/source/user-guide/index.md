@@ -15,6 +15,7 @@ engine-selection
 near-field-selection
 directional-m2l
 windowed-rke-tables
+unwindowed-rke-tables
 identity-tables
 nearfield_symmetry
 table-build-routing
@@ -52,6 +53,9 @@ walkthrough of Lists 1–4 and adaptive List 4 upsampling.
   `ExpM2L`.
 - {doc}`windowed-rke-tables` shows how to assemble certified Helmholtz, Yukawa,
   and damped near-field tables via separable windowed RKE channels.
+- {doc}`unwindowed-rke-tables` assembles Helmholtz and Yukawa tables from stored
+  tables of pure powers of the distance, for boxes on which the parameter is
+  moderate.
 - {doc}`identity-tables` builds 3D Laplace and 2D Laplace (potential and
   gradient) near-field tables by a dimension-reducing identity, without
   OpenCL, and shows how to register one so that a solve uses it.

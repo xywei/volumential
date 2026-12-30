@@ -8,6 +8,10 @@ jointly in milliseconds via batched 1D separable quadrature
 and cached on disk; new parameters require
 only cheap smooth Gauss-Legendre integration of ``R(r)`` and linear
 recombination.
+
+:func:`assemble_unwindowed_parameterized_table` does the same without the window,
+from identity tables of pure powers of ``r``, where ``|parameter|`` times the box
+width is moderate.
 """
 
 from __future__ import annotations
@@ -43,6 +47,8 @@ from volumential.tables.windowed_rke._profiles import (
     _EXPINT_CF_MAX_ITERATIONS as _EXPINT_CF_MAX_ITERATIONS,
     _REAL_TABLE_IMAG_REL_TOL as _REAL_TABLE_IMAG_REL_TOL,
     RKEAssemblyError,
+    RKEParameterRangeError,
+    RKEQuadratureError,
     RKEWindowConditioningError,
     RKEWindowCoverageError,
     _AssemblyResult as _AssemblyResult,
@@ -75,6 +81,16 @@ from volumential.tables.windowed_rke._separable import (
     separable_windowed_channel_entries,
     separable_windowed_channel_family_batch,
 )
+from volumential.tables.windowed_rke._unwindowed import (
+    MAX_UNWINDOWED_TERMS,
+    UNWINDOWED_PROVENANCE_METHOD,
+    UNWINDOWED_THETA_LIMITS,
+    assemble_unwindowed_parameterized_table,
+    get_power_term_table,
+    unwindowed_coefficients,
+    unwindowed_remainder_profile,
+    unwindowed_theta_limit,
+)
 
 
 #: Relative tolerance on the closed coverage disk ``|zeta| <= (Theta / b)^2``.
@@ -96,23 +112,33 @@ WINDOWED_PROVENANCE_METHOD = _profiles_mod.WINDOWED_PROVENANCE_METHOD
 __all__ = [
     "AUTOMATIC_WINDOW_THETA",
     "MAX_AUTOMATIC_WINDOWED_ORDER",
+    "MAX_UNWINDOWED_TERMS",
+    "UNWINDOWED_PROVENANCE_METHOD",
+    "UNWINDOWED_THETA_LIMITS",
     "WINDOWED_PROVENANCE_METHOD",
     "WINDOW_COVERAGE_RELATIVE_TOLERANCE",
     "RKEAssemblyError",
+    "RKEParameterRangeError",
+    "RKEQuadratureError",
     "RKEWindowConditioningError",
     "RKEWindowCoverageError",
     "WindowedTable",
+    "assemble_unwindowed_parameterized_table",
     "assemble_windowed_damped_table",
     "assemble_windowed_parameterized_table",
     "assemble_windowed_table",
     "build_windowed_table",
     "damped_kernel_radial",
     "find_windowed_table",
+    "get_power_term_table",
     "get_windowed_channel_table",
     "kernel_parameter_name",
     "scalar_kernel_parameter",
     "separable_windowed_channel_entries",
     "separable_windowed_channel_family_batch",
+    "unwindowed_coefficients",
+    "unwindowed_remainder_profile",
+    "unwindowed_theta_limit",
     "windowed_channel_profile",
     "windowed_remainder_profile",
 ]

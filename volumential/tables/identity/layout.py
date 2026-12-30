@@ -153,7 +153,7 @@ INTERNAL_IDENTITY_KERNELS = (
     (2, "Biharmonic-Dyyy"),
 )
 
-#: The powers of the distance, without a constant: ``"Power<p>"`` is ``r^p`` and
+#: The powers of the distance without a constant.  ``"Power<p>"`` is ``r^p`` and
 #: ``"PowerLog<p>"`` is ``r^p log r``.  In 3D every ``p`` from -1; in 2D the even
 #: ones, with and without the logarithm.  Near the target the Yukawa and the
 #: Helmholtz kernels are sums of these with coefficients that hold all of the
