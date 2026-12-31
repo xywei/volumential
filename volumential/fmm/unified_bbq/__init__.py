@@ -35,7 +35,6 @@ Supports Laplace, Yukawa (:math:`\\kappa > 0`), and Helmholtz (:math:`k > 0`)
 across all four geometry classes, plus 3D Stokeslet on smooth surfaces.
 """
 
-
 from __future__ import annotations
 
 import contextlib

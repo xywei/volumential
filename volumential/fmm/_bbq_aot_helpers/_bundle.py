@@ -17,10 +17,9 @@ from scipy import special as sp_special
 from volumential.fmm._bbq_aot_helpers._quad_kernels import (
     MAX_Q,
     bbq_build_pair_blocks_kernel,
-    bbq_build_self_blocks_kernel,
     bbq_closest_point_pairs_kernel,
     bbq_rrqr_compress_blocks_kernel,
-    bbq_self_apply_kernel,
+    bbq_self_quad_kernel,
     bbq_touching_sinh_apply_kernel,
 )
 from volumential.fmm._bbq_aot_helpers._sh_kernels import (
@@ -34,18 +33,16 @@ from volumential.fmm._bbq_aot_helpers._sh_kernels import (
     octree_m2l_apply_phi_kernel,
     octree_m2l_eval_phi_kernel,
     octree_p2m_sh_kernel,
-    qbx_near_p2l_eval_kernel,
 )
 from volumential.fmm._bbq_aot_helpers._sh_primitives import MAX_ORDER_P2
 
 
-_EXT_EXTRA_CFLAGS: tuple[str, ...] = (
+_EXT_EXTRA_CFLAGS = (
     "-fno-wrapv",
     "-ffp-contract=fast",
     "-fno-math-errno",
     "-fno-trapping-math",
 )
-
 _LAGRANGE_CACHE: dict[
     tuple[int, bytes], tuple[np.ndarray, np.ndarray, np.ndarray]
 ] = {}
@@ -66,6 +63,16 @@ def _as_f64(arr: Any) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
+def _as_c128(arr: Any) -> np.ndarray:
+    """Return a C-contiguous ``complex128`` view/array."""
+    return np.ascontiguousarray(arr, dtype=np.complex128)
+
+
+def _as_rc(arr: Any, is_complex: bool) -> np.ndarray:
+    """Return a C-contiguous ``complex128`` or ``float64`` array."""
+    return _as_c128(arr) if is_complex else _as_f64(arr)
+
+
 def _as_i32(arr: Any) -> np.ndarray:
     """Return a C-contiguous ``int32`` view/array."""
     return np.ascontiguousarray(arr, dtype=np.int32)
@@ -76,58 +83,41 @@ def _as_i64(arr: Any) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.int64)
 
 
-def _pack_c128(
-    re_arr: Any, im_arr: Any
-) -> np.ndarray[Any, np.dtype[np.complex128]]:
-    """Pack split real/imag arrays into a contiguous ``complex128`` array."""
-    out: np.ndarray[Any, np.dtype[np.complex128]] = np.empty(
-        np.asarray(re_arr).shape, dtype=np.complex128
-    )
-    out.real = re_arr
-    out.imag = im_arr
-    return out
+def _scale_ell(
+    order: int, kernel_code: int, param: float, radius: float, *, outgoing: bool
+) -> np.ndarray:
+    """Compute length-34 regular or outgoing radial scale factors."""
+    sc = np.ones(MAX_ORDER_P2, dtype=np.float64)
+    p_val, r_val = float(param), float(radius)
+    if kernel_code == 1:
+        vals = sp_special.spherical_in(
+            np.arange(order + 1, dtype=np.int64), p_val * r_val
+        )
+        sc[: order + 1] = (
+            (2.0 * p_val / math.pi) * vals if outgoing else np.maximum(vals, 1e-300)
+        )
+    elif kernel_code == 2:
+        df, pz, zr = 1.0, 1.0, p_val * r_val
+        for ell in range(order + 1):
+            if ell > 0:
+                df *= float(2 * ell + 1)
+                pz *= zr
+            sc[ell] = p_val * (pz / df) if outgoing else max(pz / df, 1e-300)
+    return sc
 
 
 def _reg_scale_ell(
     order: int, kernel_code: int, param: float, radius: float
 ) -> np.ndarray:
     """Compute length-34 regular radial scale factors for one ball/box."""
-    sc = np.ones(MAX_ORDER_P2, dtype=np.float64)
-    if kernel_code == 1:
-        ell = np.arange(order + 1, dtype=np.int64)
-        vals = sp_special.spherical_in(ell, float(param) * float(radius))
-        sc[: order + 1] = np.maximum(vals, 1e-300)
-    elif kernel_code == 2:
-        df = 1.0
-        pz = 1.0
-        zr = float(param) * float(radius)
-        for ell in range(order + 1):
-            if ell > 0:
-                df *= float(2 * ell + 1)
-                pz *= zr
-            sc[ell] = max(pz / df, 1e-300)
-    return sc
+    return _scale_ell(order, kernel_code, param, radius, outgoing=False)
 
 
 def _out_scale_ell(
     order: int, kernel_code: int, param: float, radius: float
 ) -> np.ndarray:
     """Compute length-34 outgoing radial scale factors for one ball/box."""
-    sc = np.ones(MAX_ORDER_P2, dtype=np.float64)
-    if kernel_code == 1:
-        ell = np.arange(order + 1, dtype=np.int64)
-        vals = sp_special.spherical_in(ell, float(param) * float(radius))
-        sc[: order + 1] = (2.0 * float(param) / math.pi) * vals
-    elif kernel_code == 2:
-        df = 1.0
-        pz = 1.0
-        zr = float(param) * float(radius)
-        for ell in range(order + 1):
-            if ell > 0:
-                df *= float(2 * ell + 1)
-                pz *= zr
-            sc[ell] = float(param) * (pz / df)
-    return sc
+    return _scale_ell(order, kernel_code, param, radius, outgoing=True)
 
 
 def _lagrange_tables(
@@ -140,8 +130,10 @@ def _lagrange_tables(
     if cached is not None:
         return cached
     bw_exact, d_exact = barycentric_weights_and_diff_matrix(gx_in)
-    gx_pad = np.zeros(MAX_Q, dtype=np.float64)
-    bw_pad = np.zeros(MAX_Q, dtype=np.float64)
+    gx_pad, bw_pad = (
+        np.zeros(MAX_Q, dtype=np.float64),
+        np.zeros(MAX_Q, dtype=np.float64),
+    )
     d_pad = np.zeros((MAX_Q, MAX_Q), dtype=np.float64)
     gx_pad[:q] = gx_in
     bw_in = _as_f64(bary_w).ravel()[:q]
@@ -157,15 +149,13 @@ def _lagrange_tables(
 
 def _build_bbq_stage_map() -> dict[str, Any]:
     """Construct scheduled ``LIRSchedule`` map for all Fast BBQ helpers."""
-    p2l_transfer_contract = DisjointWriteContract(
+    p2l_contract = DisjointWriteContract(
         loop_var="p",
         buffers=("t_data",),
         statement=(
-            "pair_t_off prefix sums partition t_data into disjoint "
-            "per-pair output ranges"
+            "pair_t_off prefix sums partition t_data into disjoint per-pair ranges"
         ),
     )
-
     stages: dict[str, Any] = {
         "eval_reg_basis_balls_f64": Schedule(
             bbq_eval_reg_basis_balls_kernel
@@ -174,98 +164,79 @@ def _build_bbq_stage_map() -> dict[str, Any]:
         .parallelize_disjoint("p")
         .schedule_dynamic("p", policy="dynamic", chunk=8),
     }
-
+    rc_specs: tuple[tuple[str, Any, bool, str | None, int, Any], ...] = (
+        ("eval_outgoing_pts", bbq_eval_outgoing_pts_kernel, True, None, 0, None),
+        ("p2l_surface", bbq_p2l_surface_kernel, True, "b", 4, None),
+        ("octree_p2m_sh", octree_p2m_sh_kernel, False, "b", 2, None),
+        ("octree_m2l_eval_phi", octree_m2l_eval_phi_kernel, True, "g", 0, None),
+        ("octree_m2l_apply_phi", octree_m2l_apply_phi_kernel, False, "b", 2, None),
+        ("octree_l2l_to_ball", octree_l2l_to_ball_kernel, True, "b", 4, None),
+        ("octree_leaf_l2p_pts", octree_leaf_l2p_pts_kernel, False, "t", 0, None),
+        (
+            "build_p2l_transfers",
+            bbq_build_p2l_transfers_kernel,
+            True,
+            "p",
+            4,
+            p2l_contract,
+        ),
+        (
+            "target_specific_addthm",
+            bbq_target_specific_addthm_kernel,
+            True,
+            "t",
+            16,
+            None,
+        ),
+        (
+            "self_apply",
+            bbq_self_quad_kernel.specialize(build_blocks=False),
+            True,
+            "p",
+            0,
+            None,
+        ),
+        (
+            "build_self_blocks",
+            bbq_self_quad_kernel.specialize(build_blocks=True),
+            True,
+            "p",
+            0,
+            None,
+        ),
+        ("touching_sinh_apply", bbq_touching_sinh_apply_kernel, True, "i", 2, None),
+        ("build_pair_blocks", bbq_build_pair_blocks_kernel, True, "p", 4, None),
+        (
+            "rrqr_compress_blocks",
+            bbq_rrqr_compress_blocks_kernel,
+            False,
+            "p",
+            4,
+            None,
+        ),
+    )
     for suffix, dt, is_c in (
         ("f64", np.float64, False),
         ("c128", np.complex128, True),
     ):
-        stages[f"eval_outgoing_pts_{suffix}"] = Schedule(
-            bbq_eval_outgoing_pts_kernel.specialize(T_RC=dt, is_complex=is_c)
-        )
-        stages[f"p2l_surface_{suffix}"] = (
-            Schedule(
-                bbq_p2l_surface_kernel.specialize(T_RC=dt, is_complex=is_c)
+        for prefix, knl, has_ic, ploop, chunk, contract in rc_specs:
+            spec_knl = (
+                knl.specialize(T_RC=dt, is_complex=is_c)
+                if has_ic
+                else knl.specialize(T_RC=dt)
             )
-            .parallelize_disjoint("b")
-            .schedule_dynamic("b", policy="dynamic", chunk=4)
-        )
-        stages[f"octree_p2m_sh_{suffix}"] = (
-            Schedule(octree_p2m_sh_kernel.specialize(T_RC=dt))
-            .parallelize_disjoint("b")
-            .schedule_dynamic("b", policy="dynamic", chunk=2)
-        )
-        stages[f"octree_m2l_eval_phi_{suffix}"] = Schedule(
-            octree_m2l_eval_phi_kernel.specialize(T_RC=dt, is_complex=is_c)
-        ).parallelize_disjoint("g")
-        stages[f"octree_m2l_apply_phi_{suffix}"] = (
-            Schedule(octree_m2l_apply_phi_kernel.specialize(T_RC=dt))
-            .parallelize_disjoint("b")
-            .schedule_dynamic("b", policy="dynamic", chunk=2)
-        )
-        stages[f"octree_l2l_to_ball_{suffix}"] = (
-            Schedule(
-                octree_l2l_to_ball_kernel.specialize(T_RC=dt, is_complex=is_c)
-            )
-            .parallelize_disjoint("b")
-            .schedule_dynamic("b", policy="dynamic", chunk=4)
-        )
-        stages[f"octree_leaf_l2p_pts_{suffix}"] = Schedule(
-            octree_leaf_l2p_pts_kernel.specialize(T_RC=dt)
-        ).parallelize_disjoint("t")
-        stages[f"build_p2l_transfers_{suffix}"] = (
-            Schedule(
-                bbq_build_p2l_transfers_kernel.specialize(
-                    T_RC=dt, is_complex=is_c
+            sched = Schedule(spec_knl)
+            if ploop is not None:
+                sched = (
+                    sched.parallelize_disjoint(ploop, contract=contract)
+                    if contract is not None
+                    else sched.parallelize_disjoint(ploop)
                 )
-            )
-            .parallelize_disjoint("p", contract=p2l_transfer_contract)
-            .schedule_dynamic("p", policy="dynamic", chunk=4)
-        )
-        stages[f"qbx_near_p2l_eval_{suffix}"] = (
-            Schedule(
-                qbx_near_p2l_eval_kernel.specialize(T_RC=dt, is_complex=is_c)
-            )
-            .parallelize_disjoint("t")
-            .schedule_dynamic("t", policy="dynamic", chunk=16)
-        )
-        stages[f"target_specific_addthm_{suffix}"] = (
-            Schedule(
-                bbq_target_specific_addthm_kernel.specialize(
-                    T_RC=dt, is_complex=is_c
-                )
-            )
-            .parallelize_disjoint("t")
-            .schedule_dynamic("t", policy="dynamic", chunk=16)
-        )
-        stages[f"self_apply_{suffix}"] = Schedule(
-            bbq_self_apply_kernel.specialize(T_RC=dt, is_complex=is_c)
-        ).parallelize_disjoint("p")
-        stages[f"build_self_blocks_{suffix}"] = Schedule(
-            bbq_build_self_blocks_kernel.specialize(T_RC=dt, is_complex=is_c)
-        ).parallelize_disjoint("p")
-        stages[f"touching_sinh_apply_{suffix}"] = (
-            Schedule(
-                bbq_touching_sinh_apply_kernel.specialize(
-                    T_RC=dt, is_complex=is_c
-                )
-            )
-            .parallelize_disjoint("i")
-            .schedule_dynamic("i", policy="dynamic", chunk=2)
-        )
-        stages[f"build_pair_blocks_{suffix}"] = (
-            Schedule(
-                bbq_build_pair_blocks_kernel.specialize(
-                    T_RC=dt, is_complex=is_c
-                )
-            )
-            .parallelize_disjoint("p")
-            .schedule_dynamic("p", policy="dynamic", chunk=4)
-        )
-        stages[f"rrqr_compress_blocks_{suffix}"] = (
-            Schedule(bbq_rrqr_compress_blocks_kernel.specialize(T_RC=dt))
-            .parallelize_disjoint("p")
-            .schedule_dynamic("p", policy="dynamic", chunk=4)
-        )
+                if chunk > 0:
+                    sched = sched.schedule_dynamic(
+                        ploop, policy="dynamic", chunk=chunk
+                    )
+            stages[f"{prefix}_{suffix}"] = sched
     return stages
 
 

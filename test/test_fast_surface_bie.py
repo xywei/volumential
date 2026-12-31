@@ -285,9 +285,7 @@ def test_two_level_preconditioner_wavy_torus_and_smoother_modes() -> None:
             use_self_smoother=use_smooth,
             n_threads=2,
         )
-        res_pre = solve_surface_bie_gmres(
-            bie_op, rhs, preconditioner=pre, tol=1e-8
-        )
+        res_pre = solve_surface_bie_gmres(bie_op, rhs, preconditioner=pre, tol=1e-8)
         assert res_pre.converged
         assert res_pre.n_iterations < res_unp.n_iterations
         assert res_pre.n_iterations <= 7

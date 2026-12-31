@@ -4,52 +4,34 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 import numpy as np
 
 from volumential.fmm.compressed_bbq import IntrinsicPatchSurface
+from volumential.kernels.registry import KernelSpec, resolve_kernel
 
 
-FastKernelFamily = Literal["laplace", "yukawa", "helmholtz"]
-
+FastKernelFamily = str
 
 HybridCompressionMode = Literal["ball_p2l_l2p", "adaptive_svd", "dense"]
 
-
 FarFieldMode = Literal["fmm", "direct"]
 
-
-FastBBQMode = Literal[
-    "ball_local", "target_specific", "hybrid_precompute", "auto"
-]
-
+FastBBQMode = Literal["ball_local", "target_specific", "hybrid_precompute", "auto"]
 
 BallCenterMode = Literal["off_surface", "patch_center"]
 
-
-ReduciblePDEKind = Literal[
-    "biharmonic",
-    "modified_biharmonic",
-    "anisotropic_diffusion",
-    "advection_diffusion",
-]
-
+ReduciblePDEKind = str
 
 PairClassKind = Literal[
     "self", "edge_sharing", "vertex_sharing", "near_non_touching"
 ]
 
-
 _KERNEL_LAPLACE = 0
-
-
 _KERNEL_YUKAWA = 1
-
-
 _KERNEL_HELMHOLTZ = 2
-
 
 _FAMILY_TO_CODE: dict[str, int] = {
     "laplace": _KERNEL_LAPLACE,
@@ -114,17 +96,17 @@ class FastBBQOperatorSpec:
 
     @property
     def kernel_code(self) -> int:
-        """Integer kernel identifier passed to compiled C99 routines."""
+        """Integer kernel identifier passed to compiled Loopty/AOT routines."""
         return _FAMILY_TO_CODE[self.family]
+
+    def canonical_spec(self) -> KernelSpec:
+        """Return canonical :class:`~volumential.kernels.registry.KernelSpec`."""
+        return resolve_kernel(self.family)
 
 
 @dataclass(frozen=True)
 class PairClassCompressionStats:
-    """Per-pair-class compression and storage diagnostics.
-
-    Reported separately for ``"self"``, ``"edge_sharing"``,
-    ``"vertex_sharing"``, and ``"near_non_touching"`` pairs.
-    """
+    """Per-pair-class compression and storage diagnostics."""
 
     pair_kind: PairClassKind
     n_pairs: int
@@ -142,21 +124,7 @@ class PairClassCompressionStats:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize diagnostics to a JSON-safe dictionary."""
-        return {
-            "pair_kind": self.pair_kind,
-            "n_pairs": int(self.n_pairs),
-            "n_compressed_pairs": int(self.n_compressed_pairs),
-            "n_dense_fallback_pairs": int(self.n_dense_fallback_pairs),
-            "dense_fallback_fraction": float(self.dense_fallback_fraction),
-            "median_rank": float(self.median_rank),
-            "mean_rank": float(self.mean_rank),
-            "max_rank": int(self.max_rank),
-            "storage_floats": int(self.storage_floats),
-            "dense_equivalent_floats": int(self.dense_equivalent_floats),
-            "floats_per_node": float(self.floats_per_node),
-            "storage_mb": float(self.storage_mb),
-            "compression_ratio": float(self.compression_ratio),
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -181,23 +149,7 @@ class FastBBQApplyStats:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize apply telemetry to a JSON-safe dictionary."""
-        return {
-            "method": self.method,
-            "setup_ms": float(self.setup_ms),
-            "apply_ms": float(self.apply_ms),
-            "far_apply_ms": float(self.far_apply_ms),
-            "p2l_apply_ms": float(self.p2l_apply_ms),
-            "l2p_apply_ms": float(self.l2p_apply_ms),
-            "singular_apply_ms": float(self.singular_apply_ms),
-            "near_apply_ms": float(self.near_apply_ms),
-            "runtime_near_kernel_evals": int(self.runtime_near_kernel_evals),
-            "runtime_far_kernel_evals": int(self.runtime_far_kernel_evals),
-            "n_balls": int(self.n_balls),
-            "ball_order": int(self.ball_order),
-            "n_modes": int(self.n_modes),
-            "storage_floats": int(self.storage_floats),
-            "storage_mb": float(self.storage_mb),
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -229,9 +181,7 @@ def default_bbq_memory_budget_bytes() -> int:
     env_mb = os.environ.get("VOLUMENTIAL_BBQ_MAX_MEMORY_MB")
     if env_mb is not None and env_mb.strip():
         mb = float(env_mb.strip())
-        if mb <= 0.0:
-            return 0
-        return int(mb * 1024.0 * 1024.0)
+        return 0 if mb <= 0.0 else int(mb * 1024.0 * 1024.0)
     default_cap = 2 * 1024 * 1024 * 1024
     floor_cap = 256 * 1024 * 1024
     try:
@@ -251,16 +201,8 @@ def _estimate_hybrid_near_bytes(
     compression: HybridCompressionMode = "adaptive_svd",
 ) -> int:
     """Fast upper-bound estimate of stored near-field table bytes."""
-    n_p = int(surface.n_panels)
-    n_b = int(surface.n_b)
-    c_stor = 2 if spec.is_complex else 1
-    blk_bytes = c_stor * n_b * n_b * 8
-    # Approximate near neighbors per panel: ~27-80 for typical 3D surfaces
-    est_near_per_panel = min(max(n_p - 1, 0), 64 if n_p > 64 else max(n_p - 1, 0))
-    if compression == "dense":
-        ratio = 1.0
-    elif compression == "ball_p2l_l2p":
-        ratio = 0.65
-    else:
-        ratio = 0.45
-    return int(n_p * blk_bytes + n_p * est_near_per_panel * blk_bytes * ratio)
+    n_p, n_b = int(surface.n_panels), int(surface.n_b)
+    blk_bytes = (2 if spec.is_complex else 1) * n_b * n_b * 8
+    est_near = min(max(n_p - 1, 0), 64)
+    ratio = {"dense": 1.0, "ball_p2l_l2p": 0.65}.get(compression, 0.45)
+    return int(n_p * blk_bytes + n_p * est_near * blk_bytes * ratio)

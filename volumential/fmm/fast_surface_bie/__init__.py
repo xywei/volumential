@@ -28,7 +28,6 @@ Accelerates smooth 3D surface boundary integral equations built on
    self-patch high-frequency smoothing.
 """
 
-
 from __future__ import annotations
 
 import contextlib

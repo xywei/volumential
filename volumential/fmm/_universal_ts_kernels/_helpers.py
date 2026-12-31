@@ -1,22 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Checked non-polyhedral Loopty math helpers for universal O(p) local layers.
-
-Provides ``@kernel(non_polyhedral=True)`` sub-kernels (lowered to verified LIR
-ASTs and compiled inside the universal target-specific :class:`StageBundle`):
-
-- :func:`yukawa_target_ratios_knl`: unconditionally stable downward continued
-  fraction for Yukawa target ratios :math:`r_\\ell(z) = i_\\ell/i_{\\ell-1}`
-  and scaled :math:`\\bar{i}_0(z) = e^{-z} i_0(z)`.
-- :func:`spherical_jn_all_knl`: full-FP64 downward Miller recurrence for
-  spherical Bessel :math:`j_0(z), \\dots, j_p(z)`.
-- :func:`spherical_yn_all_knl`: stable upward recurrence for spherical Neumann
-  :math:`y_0(z), \\dots, y_p(z)`.
-- :func:`eval_solid_harmonics_knl`: trig-free real Schmidt semi-normalized
-  solid harmonics :math:`\\Phi_{\\ell,m}(x, y, z)` and optional Cartesian
-  gradient.
-- :func:`eval_solid_harmonics_hess_knl`: solid harmonics, gradient, and
-  6-component Cartesian Hessian via exact index-shift identities.
-"""
+"""Checked non-polyhedral Loopty math helpers for universal O(p) local layers."""
 
 from __future__ import annotations
 
@@ -27,6 +10,45 @@ from loopty.math import cos, exp, sin, sqrt
 (_h_p, _h_s2, _h_m, _h_g) = dims("h_p h_s2 h_m h_g")
 
 _SQRT2: float = 1.4142135623730950488
+
+
+@kernel(non_polyhedral=True)
+def cheb_basis_knl(
+    x: Real,
+    n: Int,
+    out: Arr[Fin[_h_p], Real],  # pyright: ignore
+) -> None:
+    """Evaluate Chebyshev polynomials ``T_0(x) .. T_{n-1}(x)`` into ``out``."""
+    out[0] = 1.0
+    if n > 1:
+        out[1] = x
+    for k in range(2, n):
+        out[k] = 2.0 * x * out[k - 1] - out[k - 2]
+
+
+@kernel(non_polyhedral=True)
+def cheb_panel_basis_knl(
+    rr: Real,
+    n_panels: Int,
+    n_rr: Int,
+    panel_edges: Arr[Fin[_h_m], Real],  # pyright: ignore
+    t_rr: Arr[Fin[_h_p], Real],  # pyright: ignore
+    panel_out: Arr[Fin[1], Int],  # pyright: ignore
+) -> None:
+    """Locate radial Chebyshev panel for ``rr`` and fill ``t_rr[0..n_rr-1]``."""
+    lo = 0
+    hi = n_panels - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if rr > panel_edges[2 * mid + 1]:
+            lo = mid + 1
+        else:
+            hi = mid
+    panel_out[0] = lo
+    ra = panel_edges[2 * lo]
+    rb = panel_edges[2 * lo + 1]
+    xrr = (2.0 * rr - (ra + rb)) / (rb - ra)
+    cheb_basis_knl(xrr, n_rr, t_rr)
 
 
 @kernel(non_polyhedral=True)
@@ -50,10 +72,7 @@ def yukawa_target_ratios_knl(
                 * (
                     (1.0 / 6.0)
                     + z2
-                    * (
-                        (1.0 / 120.0)
-                        + z2 * ((1.0 / 5040.0) + z2 * (1.0 / 362880.0))
-                    )
+                    * ((1.0 / 120.0) + z2 * ((1.0 / 5040.0) + z2 * (1.0 / 362880.0)))
                 )
             )
         else:
@@ -162,7 +181,6 @@ def eval_solid_harmonics_knl(
     r2 = x * x + y * y + z * z
     ar_buf[0] = 1.0
     ai_buf[0] = 0.0
-
     for m in range(1, order + 1):
         c = sqrt(float(2 * m - 1) / float(2 * m))
         prev = (m - 1) * stride + (m - 1)
@@ -170,12 +188,10 @@ def eval_solid_harmonics_knl(
         pi = ai_buf[prev]
         ar_buf[m * stride + m] = c * (x * pr - y * pi)
         ai_buf[m * stride + m] = c * (x * pi + y * pr)
-
     for m in range(order):
         c = sqrt(float(2 * m + 1))
         ar_buf[(m + 1) * stride + m] = c * z * ar_buf[m * stride + m]
         ai_buf[(m + 1) * stride + m] = c * z * ai_buf[m * stride + m]
-
     for m in range(order - 1):
         for ell in range(m + 2, order + 1):
             c1 = float(2 * ell - 1)
@@ -259,12 +275,9 @@ def eval_solid_harmonics_hess_knl(
     hzz: Arr[Fin[_h_m], Real],  # pyright: ignore
 ) -> None:
     """Evaluate solid harmonics, gradient, and 6-component Cartesian Hessian."""
-    eval_solid_harmonics_knl(
-        x, y, z, order, 1, ar_buf, ai_buf, phi, gx, gy, gz
-    )
+    eval_solid_harmonics_knl(x, y, z, order, 1, ar_buf, ai_buf, phi, gx, gy, gz)
     stride = order + 1
     sq2 = 1.4142135623730950488
-
     for ell in range(order + 1):
         base = ell * ell + ell
         for m in range(ell + 1):
@@ -277,18 +290,15 @@ def eval_solid_harmonics_hess_knl(
             if ell - 1 >= m:
                 cz = sqrt(float(ell * ell - m * m))
                 l1 = ell - 1
-                # dz(A_{l-1, m})
                 if l1 - 1 >= m:
                     c0 = sqrt(float(l1 * l1 - m * m))
                     azzr = cz * c0 * ar_buf[(l1 - 1) * stride + m]
                     azzi = cz * c0 * ai_buf[(l1 - 1) * stride + m]
-                # dp(A_{l-1, m}) -> needs A_{l-2, m+1}
                 mp1 = m + 1
                 if l1 - 1 >= mp1:
                     c0 = -sqrt(float((l1 - m) * (l1 - m - 1)))
                     apzr = cz * c0 * ar_buf[(l1 - 1) * stride + mp1]
                     apzi = cz * c0 * ai_buf[(l1 - 1) * stride + mp1]
-                # dm(A_{l-1, m}) -> needs A_{l-2, m-1}
                 mm1 = m - 1
                 amm1 = -mm1 if mm1 < 0 else mm1
                 if l1 - 1 >= amm1:
@@ -302,7 +312,6 @@ def eval_solid_harmonics_hess_knl(
                         ii = -sgn * ai_buf[(l1 - 1) * stride + amm1]
                     amzr = cz * c0 * rr
                     amzi = cz * c0 * ii
-
             axzr = 0.5 * (apzr + amzr)
             axzi = 0.5 * (apzi + amzi)
             ayzr = 0.5 * (apzi - amzi)
@@ -328,7 +337,6 @@ def eval_solid_harmonics_hess_knl(
                 cm = sqrt(float((ell + m) * (ell + m - 1)))
                 l1 = ell - 1
                 m1 = m - 1
-                # dm(A_{l-1, m-1}) -> needs A_{l-2, m-2}
                 m_lo = m1 - 1
                 am_lo = -m_lo if m_lo < 0 else m_lo
                 if l1 - 1 >= am_lo:
@@ -342,7 +350,6 @@ def eval_solid_harmonics_hess_knl(
                         ii = -sgn * ai_buf[(l1 - 1) * stride + am_lo]
                     ammr = cm * c0 * rr
                     ammi = cm * c0 * ii
-                # dp(A_{l-1, m-1}) -> needs A_{l-2, m}
                 if l1 - 1 >= m:
                     c0 = -sqrt(float((l1 - m1) * (l1 - m1 - 1)))
                     apmr = cm * c0 * ar_buf[(l1 - 1) * stride + m]
@@ -354,7 +361,6 @@ def eval_solid_harmonics_hess_knl(
             ayyi = -0.25 * (appi - 2.0 * apmi + ammi)
             axyr = 0.25 * (appi - ammi)
             axyi = -0.25 * (appr - ammr)
-
             if m == 0:
                 hxx[base] = axxr
                 hxy[base] = axyr

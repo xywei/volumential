@@ -64,7 +64,6 @@ Supported PDE families
    runtime quadrature).
 """
 
-
 from __future__ import annotations
 
 import contextlib

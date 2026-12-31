@@ -24,18 +24,14 @@ via ``split_complex()``), multi-target (``c``/``opencl``/``wasm``) Loopty
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 from typing import Any
 
-import numpy as np
 from loopty import (
     Arr,
     Const,
     DType,
     Fin,
     Ragged,
-    Rows,
-    Schedule,
     dims,
     kernel,
     let,
@@ -44,9 +40,9 @@ from loopty import (
 )
 from loopty.math import cos, exp, sin, sqrt, where
 
-from volumential._runtime.native_c_backend import (
-    NativeCKernel,
-    compile_native_c_kernel,
+from volumential.fmm._surface_bie_kernels import (
+    _make_cached_registry,
+    make_rows as make_bbq_rows,
 )
 
 
@@ -186,8 +182,7 @@ def bbq_smooth_rows_apply_real_kernel(
                     kr = let(param * r)
                     em = let(exp(-kr) * _INV_4PI * inv_r)
                     kval = let(
-                        gamma_sl * em
-                        + beta_dl * em * (1.0 + kr) * ndot * inv_r2
+                        gamma_sl * em + beta_dl * em * (1.0 + kr) * ndot * inv_r2
                     )
                 else:
                     kval = let(
@@ -338,93 +333,18 @@ _BBQ_OUTER_LOOP: dict[str, str] = {
 }
 
 
-def _specialize_bbq_kernel(
-    kind: str,
-    dtype_str: str,
-    *,
-    is_yukawa: bool = False,
-) -> Any:
-    """Specialize one symbolic BBQ ``@kernel`` for dtype and flags."""
-    if kind not in _BBQ_KERNELS:
-        raise ValueError(f"Unknown BBQ kernel kind: {kind!r}")
-    kern = _BBQ_KERNELS[kind]
-    dt = np.dtype(dtype_str)
-    if kind in _BBQ_COMPLEX_ELIGIBLE:
-        return kern.specialize(T_bbq=dt)
-    if kind == "bbq_smooth_rows_apply_real":
-        return kern.specialize(T_r=dt, is_yukawa=bool(is_yukawa))
-    return kern.specialize(T_r=dt)
-
-
-def _apply_bbq_c_schedule(
-    sched: Schedule,
-    kind: str,
-    dtype_str: str,
-    *,
-    parallel: bool,
-) -> Schedule:
-    """Apply checked CPU schedule (``split_complex`` + outer parallelism)."""
-    if kind in _BBQ_COMPLEX_ELIGIBLE and np.dtype(dtype_str).kind == "c":
-        sched = sched.split_complex()
-    if parallel:
-        sched = sched.parallel(sched.loop(_BBQ_OUTER_LOOP[kind]))
-    return sched.with_host_isa()
-
-
-@lru_cache(maxsize=128)
-def bbq_schedule(
-    kind: str,
-    dtype_str: str = "<f8",
-    *,
-    target: str = "c",
-    parallel: bool = True,
-    is_yukawa: bool = False,
-) -> Schedule:
-    """Build a checked multi-target :class:`~loopty.Schedule` for Fast BBQ."""
-    eff_dt = (
-        "<f8"
-        if kind not in _BBQ_COMPLEX_ELIGIBLE and np.dtype(dtype_str).kind == "c"
-        else dtype_str
-    )
-    kern = _specialize_bbq_kernel(kind, eff_dt, is_yukawa=is_yukawa)
-    sched = Schedule(kern, target=target)
-    if target == "c":
-        return _apply_bbq_c_schedule(sched, kind, eff_dt, parallel=parallel)
-    if kind in _BBQ_COMPLEX_ELIGIBLE and np.dtype(eff_dt).kind == "c":
-        sched = sched.split_complex()
-    if target == "opencl":
-        return sched.on_groups(sched.loop(_BBQ_OUTER_LOOP[kind]), axis=0)
-    return sched
-
-
-@lru_cache(maxsize=128)
-def native_c_bbq_kernel(
-    kind: str,
-    dtype_str: str = "<f8",
-    *,
-    parallel: bool = True,
-    is_yukawa: bool = False,
-) -> NativeCKernel:
-    """Compile and cache one Native-C Fast BBQ Loopty kernel."""
-    eff_dt = (
-        "<f8"
-        if kind not in _BBQ_COMPLEX_ELIGIBLE and np.dtype(dtype_str).kind == "c"
-        else dtype_str
-    )
-    kern = _specialize_bbq_kernel(kind, eff_dt, is_yukawa=is_yukawa)
-    return compile_native_c_kernel(
-        kern,
-        lambda s: _apply_bbq_c_schedule(s, kind, eff_dt, parallel=parallel),
-    ).auto_checking_once()
-
-
-def make_bbq_rows(offsets: np.ndarray, values: np.ndarray) -> Rows:
-    """Wrap CSR ``(offsets, values)`` into a read-only Loopty :class:`Rows`."""
-    offs = np.array(offsets, dtype=np.int64, copy=True, order="C")
-    offs.setflags(write=False)
-    vals = np.array(values, dtype=np.int32, copy=True, order="C")
-    vals.setflags(write=False)
-    return Rows(vals, offsets=offs)
+(
+    _specialize_bbq_kernel,
+    bbq_schedule,
+    native_c_bbq_kernel,
+) = _make_cached_registry(
+    _BBQ_KERNELS,
+    _BBQ_COMPLEX_ELIGIBLE,
+    _BBQ_OUTER_LOOP,
+    "T_bbq",
+    frozenset({"bbq_smooth_rows_apply_real"}),
+    "BBQ",
+)
 
 
 __all__ = [
