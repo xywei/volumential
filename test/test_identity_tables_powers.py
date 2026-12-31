@@ -194,6 +194,20 @@ def test_edge_moments_with_a_logarithm(power):
             assert np.max(np.abs(g[:, i] - want)) < 2e-14 * scale, configs[i]
 
 
+@pytest.mark.parametrize("along", [True, False])
+@pytest.mark.parametrize("power", [0, *EVEN_POWERS])
+def test_edge_gradient_moments_are_those_of_power_two(power, along):
+    channel = DistancePowerLogChannel(power=power)
+    with pytest.raises(ValueError, match="power 2 only"):
+        channel.segment_gradient_moments(np.array([1.0]), np.array([0.0]), 1, along)
+    got = DistancePowerLogChannel(power=2).segment_gradient_moments(
+        np.array([1.0]), np.array([0.0]), 1, along)
+    # -int (log(1 + v^2) + 1) dv over [-1, 1] across the line, 0 along it
+    want = 0.0 if along else 2.0 - 2.0 * math.log(2.0) - math.pi
+    assert got.shape == (1, 1)
+    assert got[0, 0] == pytest.approx(want, abs=1e-14)
+
+
 @pytest.mark.parametrize("power", ODD_POWERS)
 def test_face_moments_of_odd_powers(power):
     n = 8
@@ -432,6 +446,25 @@ def test_node_counts_allow_for_the_growth_of_the_power():
     flat = planar_routes.make_planar_route_setup(
         3, DistancePowerLogChannel(power=10), AxisAlignedBox(1.0, dim=2), config)
     assert flat.quadrature_tolerance == config.quadrature_tolerance / 256
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("limit", ["row_node_cap", "node_ceiling"])
+def test_polynomial_rows_respect_the_node_limit(dim, limit):
+    # degree 10 at order 4 takes 8 nodes per axis
+    point = np.full((1, dim), 0.25)
+
+    def rows(count):
+        return identity_cardinal_rows(
+            point, 4, kernel_type="Power10",
+            config=IdentityBuildConfig(**{limit: count}))
+
+    for low in (1, 7):
+        with pytest.raises(routes.IdentityRouteError,
+                           match=rf"needs 8 (.|\n)*limit {low};(.|\n)*{limit}"):
+            rows(low)
+    np.testing.assert_array_equal(
+        rows(8), identity_cardinal_rows(point, 4, kernel_type="Power10"))
 
 
 # }}}

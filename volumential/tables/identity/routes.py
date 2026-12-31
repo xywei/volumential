@@ -575,9 +575,18 @@ def _polynomial_route_setup(
     corner of a coarser neighbour.
 
     :arg evaluate: the tensor route of the dimension.
+    :raises IdentityRouteError: if the exact rule needs more nodes per axis than
+        the setup's row node limit.
     """
     # a cardinal function has degree q - 1, and m nodes are exact to 2 m - 1
     count = (provisional.q_order + channel.exact_degree) // 2 + 1
+    limit = provisional.row_limit()
+    if count > limit:
+        raise IdentityRouteError(
+            f"the exact rule of a polynomial kernel of degree "
+            f"{channel.exact_degree} at q = {provisional.q_order} needs {count} "
+            f"Gauss nodes per axis, over the row node limit {limit}; "
+            f"{_RAISE_HINT}")
     setup = replace(provisional, exact_node_count=count)
     targets = np.array([[0.0] * channel.dim, [_FAR_CORNER] * channel.dim])
     rows = evaluate(targets, (count,) * channel.dim, setup, channel, _Counters())

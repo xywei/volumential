@@ -497,7 +497,8 @@ class DistancePowerLogChannel:
     ) -> np.ndarray:
         """Target derivatives of :meth:`segment_moments`, in closed form.
 
-        See the module.  No edge moment is differentiated numerically.
+        For the exponent 2 only, as :attr:`target_derivative`; see the module.
+        No edge moment is differentiated numerically.
 
         :arg height: the line's coordinate minus each target's, across it.
         :arg axial: each target's coordinate along the line.
@@ -505,7 +506,12 @@ class DistancePowerLogChannel:
             or across it.
         :returns: an array of shape ``(n, N)``, finite for every finite
             target.
+        :raises ValueError: for an exponent other than 2.
         """
+        if self.power != 2:
+            raise ValueError(
+                "DistancePowerLogChannel builds segment gradient moments of "
+                f"power 2 only, got power {self.power!r}")
         h = np.asarray(height, dtype=np.float64).ravel()
         eta = np.asarray(axial, dtype=np.float64).ravel()
         if n == 0 or h.size == 0:
