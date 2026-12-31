@@ -459,7 +459,10 @@ def _init_engine_impl(
             pde_cfg = pde_arg
 
         self._init_pde_conforming(
-            pde_cfg, ExpM2LPDEConformingEngine, backend_label="ExpM2L"
+            pde_cfg,
+            ExpM2LPDEConformingEngine,
+            backend_label="ExpM2L",
+            was_auto=(pde_arg == "auto"),
         )
     else:
         self._init_list4_upsampling(self.config.list4_upsampling, 3)

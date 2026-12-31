@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ from volumential.fmm.list1_factored_table._symmetry import (
     _build_parity_blocked_self_core,
     _compress_orbit_svd,
     _decode_orbit_b_code,
+    _decode_quarter_vec_b_code,
     _eval_3d_pde_conforming_basis,
     _orbit_row_representatives_3d,
     _WeylCompressedSelf,
@@ -26,6 +28,7 @@ from volumential.fmm.list1_factored_table._symmetry import (
 )
 from volumential.fmm.list1_factored_table._types import (
     ALL_NONSELF_OFFSETS_3D,
+    CANONICAL_CROSS_SIZE_QUARTER_VECS_3D,
     CANONICAL_NONSELF_OFFSETS_3D,
     CANONICAL_ORBIT_NAMES_3D,
     FactoringMode,
@@ -40,7 +43,21 @@ from volumential.fmm.list1_factored_table._types import (
     _validate_kernel_and_param,
 )
 from volumential.fmm.list1_fold import List1Fold, folds_uniform_grid
-from volumential.tables.orbits import b_code_node_permutation, reduced_entry_map
+from volumential.tables.orbits import (
+    b_code_node_permutation,
+    offset_vec_to_canonical_orbit,
+    reduced_entry_map,
+)
+
+
+_CROSS_SIZE_ORBIT_SIZES: dict[tuple[int, int, int], int] = {
+    (-3, -1, -1): 24,
+    (-3, -3, -1): 24,
+    (-3, -3, -3): 8,
+    (-6, -2, -2): 24,
+    (-6, -6, -2): 24,
+    (-6, -6, -6): 8,
+}
 
 
 if TYPE_CHECKING:
@@ -80,6 +97,8 @@ class List1FactoredTable:
         s_raw_self: np.ndarray | None,
         self_residual_core: Any | None,
         self_weyl: Any | None,
+        cross_size_factors: Mapping[tuple[int, int, int], _CanonicalOrbitFactor]
+        | None = None,
     ) -> None:
         self.config = config
         self.dtype = np.dtype(dtype)
@@ -98,6 +117,20 @@ class List1FactoredTable:
         self._oct_par_signs = oct_par_signs
         self._self_residual_core = self_residual_core
         self._self_weyl = self_weyl
+        self.cross_size_factors: dict[
+            tuple[int, int, int], _CanonicalOrbitFactor
+        ] = dict(cross_size_factors or {})
+        self._cross_size_meta: dict[
+            tuple[int, int, int],
+            tuple[
+                tuple[int, int, int],
+                int,
+                tuple[int, int, int],
+                int,
+                int,
+                np.ndarray,
+            ],
+        ] = {}
         self._grid_folds: dict[Any, Any] = {}
 
         self.n_tgt_modes = (
@@ -221,13 +254,35 @@ class List1FactoredTable:
             for oid in range(3)
         )
 
-        # Precompute node permutations for exact_orbit mode
+        # Precompute node permutations for exact_orbit / dense_orbit mode
         self._offset_node_perm: dict[tuple[int, int, int], np.ndarray] = {}
-        if config.factoring_mode == "exact_orbit":
+        if config.factoring_mode in ("exact_orbit", "dense_orbit"):
             for d, (_, b_code, _, _, _) in self._offset_meta.items():
                 self._offset_node_perm[d] = b_code_node_permutation(
                     b_code, self.quad_order, 3
                 )
+
+    def _resolve_cross_size_meta(
+        self, qtr_vec: tuple[int, int, int]
+    ) -> tuple[
+        tuple[int, int, int], int, tuple[int, int, int], int, int, np.ndarray
+    ]:
+        """Resolve and cache :math:`B_3` metadata for a cross-size quarter-vector."""
+        cached = self._cross_size_meta.get(qtr_vec)
+        if cached is not None:
+            return cached
+        canon_key, b_code, perm, perm_idx, refl_mask = _decode_quarter_vec_b_code(
+            qtr_vec
+        )
+        if canon_key not in self.cross_size_factors:
+            raise KeyError(
+                f"Cross-size offset {qtr_vec!r} (canonical {canon_key!r}) "
+                "is not stored in this List1FactoredTable"
+            )
+        node_perm = b_code_node_permutation(b_code, self.quad_order, 3)
+        entry = (canon_key, b_code, perm, perm_idx, refl_mask, node_perm)
+        self._cross_size_meta[qtr_vec] = entry
+        return entry
 
     @classmethod
     def from_canonical_tables(
@@ -235,6 +290,9 @@ class List1FactoredTable:
         config: List1FactoredConfig,
         t_self: np.ndarray,
         canonical_neighbors: Mapping[tuple[int, int, int], np.ndarray],
+        *,
+        cross_size_canonical: Mapping[tuple[int, int, int], np.ndarray]
+        | None = None,
     ) -> List1FactoredTable:
         """Factor pre-built canonical 3D List 1 blocks into a factored table.
 
@@ -242,6 +300,10 @@ class List1FactoredTable:
         :arg t_self: Dense ``(q^3, q^3)`` self-interaction matrix.
         :arg canonical_neighbors: Mapping from the 3 canonical offsets in
             :data:`CANONICAL_NONSELF_OFFSETS_3D` to their ``(q^3, q^3)`` matrices.
+        :arg cross_size_canonical: Optional mapping from canonical cross-size
+            quarter-vectors in :data:`CANONICAL_CROSS_SIZE_QUARTER_VECS_3D` to
+            their ``(q^3, q^3)`` matrices (representing up to 112 cross-size
+            2:1 neighbor cases).
         """
         q = int(config.quad_order)
         n_q = q**3
@@ -308,20 +370,90 @@ class List1FactoredTable:
                 "Active muted-stripped source modes lost S_3 invariance"
             )
 
-        # Build V_src = V_3 @ R_act via separable 1D basis at selected active cols
-        # Notice R_act selects columns act_cols of V_3!
-        v_src = np.empty((n_q, act_cols.size), dtype=np.float64)
-        idx_m = np.asarray(modes_act, dtype=np.int32)
-        g0, g1, g2 = np.meshgrid(
-            np.arange(q), np.arange(q), np.arange(q), indexing="ij"
-        )
-        i0, i1, i2 = g0.ravel(), g1.ravel(), g2.ravel()
-        v_src = np.ascontiguousarray(
-            v_1d[i0[:, None], idx_m[None, :, 0]]
-            * v_1d[i1[:, None], idx_m[None, :, 1]]
-            * v_1d[i2[:, None], idx_m[None, :, 2]],
-            dtype=np.float64,
-        )
+        # Contract source side into 3D Chebyshev modes in O(q^4) FLOPs.
+        v_1d_t = np.ascontiguousarray(v_1d.T, dtype=np.float64)
+        canon_v3 = [
+            np.ascontiguousarray(_apply_separable_3d(t_mat, v_1d_t), dtype=dtype)
+            for t_mat in canon_mats
+        ]
+
+        cs_v3_map: dict[tuple[int, int, int], np.ndarray] = {}
+        if cross_size_canonical:
+            for cs_key, cs_mat in cross_size_canonical.items():
+                cs_t = (int(cs_key[0]), int(cs_key[1]), int(cs_key[2]))
+                arr_cs = np.ascontiguousarray(cs_mat, dtype=dtype)
+                if arr_cs.shape != (n_q, n_q):
+                    raise ValueError(
+                        f"cross_size_canonical[{cs_t!r}] must have shape "
+                        f"{(n_q, n_q)}, got {arr_cs.shape}"
+                    )
+                cs_v3_map[cs_t] = np.ascontiguousarray(
+                    _apply_separable_3d(arr_cs, v_1d_t), dtype=dtype
+                )
+
+        # Warn if strip_muted=True discards non-negligible energy on the
+        # supplied canonical neighbor tables (e.g. mismatched kernel/parameter).
+        if config.strip_muted and p_mut.shape[0] > 0:
+            act_mask_chk = np.zeros(n_q, dtype=bool)
+            act_mask_chk[act_cols] = True
+            mut_cols_chk = np.flatnonzero(~act_mask_chk)
+            p_act_mut = np.ascontiguousarray(p_act[:, mut_cols_chk], dtype=dtype)
+            max_mut_rel = 0.0
+            for t_v3 in [*canon_v3, *cs_v3_map.values()]:
+                rem_m = t_v3[:, mut_cols_chk] - t_v3[:, act_cols] @ p_act_mut
+                denom = max(float(np.linalg.norm(t_v3)), 1.0e-300)
+                max_mut_rel = max(max_mut_rel, float(np.linalg.norm(rem_m)) / denom)
+            if max_mut_rel > 1.0e-12:
+                warnings.warn(
+                    "strip_muted=True discarded non-negligible muted-mode "
+                    f"energy (relative residual {max_mut_rel:.3e} > 1e-12) on "
+                    f"canonical List 1 blocks for kernel={config.kernel!r}, "
+                    f"param={config.param!r}. Pass strip_muted=False or "
+                    "factoring_mode='dense_orbit' for machine-precision "
+                    "accuracy.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        def _build_cross_size_factors(
+            *, use_dense: bool, svd_tol_cs: float | None
+        ) -> dict[tuple[int, int, int], _CanonicalOrbitFactor]:
+            factors_cs: dict[tuple[int, int, int], _CanonicalOrbitFactor] = {}
+            for cs_idx, (cs_key, t_v3_cs) in enumerate(cs_v3_map.items()):
+                a_cs = (
+                    t_v3_cs
+                    if use_dense
+                    else np.ascontiguousarray(t_v3_cs[:, act_cols], dtype=dtype)
+                )
+                if use_dense or svd_tol_cs is None:
+                    factors_cs[cs_key] = _CanonicalOrbitFactor(
+                        orbit_id=3 + cs_idx,
+                        name=f"cross_{cs_key}",
+                        canonical_offset=cs_key,
+                        is_svd=False,
+                        rank=min(a_cs.shape),
+                        core=a_cs,
+                        u_left=None,
+                        v_right=None,
+                    )
+                else:
+                    is_s, rk, cd, ul, vr = _compress_orbit_svd(
+                        a_cs,
+                        tol=float(svd_tol_cs),
+                        rank_ratio=1.0,
+                        force_svd=True,
+                    )
+                    factors_cs[cs_key] = _CanonicalOrbitFactor(
+                        orbit_id=3 + cs_idx,
+                        name=f"cross_{cs_key}",
+                        canonical_offset=cs_key,
+                        is_svd=is_s,
+                        rank=rk,
+                        core=cd,
+                        u_left=ul,
+                        v_right=vr,
+                    )
+            return factors_cs
 
         oct_flat, oct_node_idx, oct_par_signs = _octant_host_tables(3, q)
 
@@ -350,19 +482,18 @@ class List1FactoredTable:
             )
 
             # Build the 3 canonical O(q^4) non-self core tables in parallel
-            v_src_dt = np.ascontiguousarray(v_src, dtype=dtype)
             orbits_list: list[_CanonicalOrbitFactor] = []
-            for oid, (cname, c_delta, t_mat) in enumerate(
+            for oid, (cname, c_delta, t_v3) in enumerate(
                 zip(
                     CANONICAL_ORBIT_NAMES_3D,
                     CANONICAL_NONSELF_OFFSETS_3D,
-                    canon_mats,
+                    canon_v3,
                     strict=True,
                 )
             ):
-                pq_t = _parallel_matmul(p_q, t_mat)
+                t_v_act = np.ascontiguousarray(t_v3[:, act_cols], dtype=dtype)
                 core_c = np.ascontiguousarray(
-                    _parallel_matmul(pq_t, v_src_dt), dtype=dtype
+                    _parallel_matmul(p_q, t_v_act), dtype=dtype
                 )
                 is_svd, rank, c_dense, u_l, v_r = _compress_orbit_svd(
                     core_c,
@@ -402,13 +533,18 @@ class List1FactoredTable:
 
             # The self-residual (T_self V_3 - S_up) is homogeneous & B_3-invariant.
             # Only its active columns need a stored core:
-            t_self_v = _parallel_matmul(t_self_arr, v_src_dt)
+            t_self_v = np.ascontiguousarray(
+                _apply_separable_3d(t_self_arr, v_1d_t)[:, act_cols], dtype=dtype
+            )
             t_self_v -= s_act_phys
             t_self_rem_core = np.ascontiguousarray(
                 _parallel_matmul(p_q, t_self_v), dtype=dtype
             )
             self_res_core = _build_parity_blocked_self_core(
                 t_self_rem_core, src_par, q_par_arr
+            )
+            cs_factors_pde = _build_cross_size_factors(
+                use_dense=False, svd_tol_cs=config.svd_tol
             )
 
             return cls(
@@ -430,31 +566,41 @@ class List1FactoredTable:
                 s_raw_self=s_raw_self,
                 self_residual_core=self_res_core,
                 self_weyl=None,
+                cross_size_factors=cs_factors_pde,
             )
 
-        # exact_orbit mode: exact muted-mode stripping + 3 canonical orbit SVDs
-        # + 48-element B_3 Weyl-chamber self compression!
-        v_src_dt_eo = np.ascontiguousarray(v_src, dtype=dtype)
-        eff_tol = 1.0e-13 if config.svd_tol is None else float(config.svd_tol)
+        # exact_orbit / dense_orbit modes: nodal target orbits + 48-element B_3
+        # Weyl-chamber self compression (no SVD when dense_orbit or svd_tol=None).
+        is_dense = config.factoring_mode == "dense_orbit"
         orbits_list = []
-        for oid, (cname, c_delta, t_mat) in enumerate(
+        for oid, (cname, c_delta, t_v3) in enumerate(
             zip(
                 CANONICAL_ORBIT_NAMES_3D,
                 CANONICAL_NONSELF_OFFSETS_3D,
-                canon_mats,
+                canon_v3,
                 strict=True,
             )
         ):
-            # Exact source-muted matrix (q^3, M_src)
-            a_c = np.ascontiguousarray(
-                _parallel_matmul(t_mat, v_src_dt_eo), dtype=dtype
+            a_c = (
+                t_v3
+                if is_dense
+                else np.ascontiguousarray(t_v3[:, act_cols], dtype=dtype)
             )
-            is_svd, rank, c_dense, u_l, v_r = _compress_orbit_svd(
-                a_c,
-                tol=eff_tol,
-                rank_ratio=1.0,
-                force_svd=True,
-            )
+            if is_dense or config.svd_tol is None:
+                is_svd, rank, c_dense, u_l, v_r = (
+                    False,
+                    min(a_c.shape),
+                    a_c,
+                    None,
+                    None,
+                )
+            else:
+                is_svd, rank, c_dense, u_l, v_r = _compress_orbit_svd(
+                    a_c,
+                    tol=float(config.svd_tol),
+                    rank_ratio=1.0,
+                    force_svd=True,
+                )
             orbits_list.append(
                 _CanonicalOrbitFactor(
                     orbit_id=oid,
@@ -478,6 +624,9 @@ class List1FactoredTable:
             stab_perms=tuple(stab_perms),
             rep_mat=np.ascontiguousarray(t_self_arr[rep_rows, :], dtype=dtype),
         )
+        cs_factors_eo = _build_cross_size_factors(
+            use_dense=is_dense, svd_tol_cs=None if is_dense else config.svd_tol
+        )
         return cls(
             config=config,
             dtype=dtype,
@@ -497,6 +646,7 @@ class List1FactoredTable:
             s_raw_self=None,
             self_residual_core=None,
             self_weyl=self_weyl,
+            cross_size_factors=cs_factors_eo,
         )
 
     @property
@@ -554,9 +704,28 @@ class List1FactoredTable:
             return cheb_raw, cheb_raw
         c_flat = cheb_raw.reshape(-1, self.n_q)
         src_act = np.ascontiguousarray(c_flat[:, self.act_col_indices])
-        for a_rows, m_cols, blk in self._p_act_mut_blocks:
-            if a_rows.size and m_cols.size:
-                src_act[:, a_rows] += _parallel_matmul(c_flat[:, m_cols], blk.T)
+        if self.n_muted_removed <= 64 and c_flat.shape[0] <= 4096:
+            # Fast single-GEMM path when the muted subspace is small (e.g. q=5,6,7,8)
+            p_mut_dense = np.zeros(
+                (self.n_src_active, self.n_muted_removed), dtype=np.float64
+            )
+            mut_pos = np.empty(self.n_q, dtype=np.int32)
+            mut_pos[self._mut_col_indices] = np.arange(
+                self.n_muted_removed, dtype=np.int32
+            )
+            for a_rows, m_cols, blk in self._p_act_mut_blocks:
+                if a_rows.size and m_cols.size:
+                    p_mut_dense[np.ix_(a_rows, mut_pos[m_cols])] = blk
+            src_act += c_flat[:, self._mut_col_indices] @ p_mut_dense.T
+        else:
+            for a_rows, m_cols, blk in self._p_act_mut_blocks:
+                if a_rows.size and m_cols.size:
+                    if c_flat.shape[0] * a_rows.size * m_cols.size < 2_000_000:
+                        src_act[:, a_rows] += c_flat[:, m_cols] @ blk.T
+                    else:
+                        src_act[:, a_rows] += _parallel_matmul(
+                            c_flat[:, m_cols], blk.T
+                        )
         return src_act.reshape(*lead, self.n_src_active), cheb_raw
 
     def decode_target_modes(
@@ -586,6 +755,40 @@ class List1FactoredTable:
             cheb_self.reshape(n_boxes, self.n_q) if cheb_self is not None else None
         )
         # Butterfly accumulate directly over the 8 parity sectors
+        if self.quad_order % 2 == 0:
+            q_h = self.quad_order // 2
+            oct_stack = np.zeros((8, n_boxes, n_oct), dtype=out_dt)
+            for p in range(8):
+                cols_p = self._tgt_par_indices[p]
+                if cols_p.size:
+                    oct_stack[p] = u_flat[:, cols_p] @ self._u_oct_by_par[p].T
+                if c_flat is not None and self._s_raw_oct_by_par is not None:
+                    c_cols_p = self._cheb_par_indices[p]
+                    if c_cols_p.size:
+                        oct_stack[p] += (
+                            c_flat[:, c_cols_p] @ self._s_raw_oct_by_par[p].T
+                        )
+            from volumential.fmm.list1_fold import parity_sign
+
+            h8 = parity_sign(
+                np.arange(8, dtype=np.int64)[:, None],
+                np.arange(8, dtype=np.int64)[None, :],
+            )
+            walsh = (h8 @ oct_stack.reshape(8, -1)).reshape(
+                8, n_boxes, q_h, q_h, q_h
+            )
+            out_4d = np.empty(
+                (n_boxes, self.quad_order, self.quad_order, self.quad_order),
+                dtype=out_dt,
+            )
+            for r in range(8):
+                sx = slice(q_h - 1, None, -1) if (r & 1) else slice(q_h, None)
+                sy = slice(q_h - 1, None, -1) if (r & 2) else slice(q_h, None)
+                sz = slice(q_h - 1, None, -1) if (r & 4) else slice(q_h, None)
+                out_4d[:, sx, sy, sz] = walsh[r]
+            return np.ascontiguousarray(
+                out_4d.reshape(*lead, self.n_q), dtype=out_dt
+            )
         out = np.zeros((n_boxes, self.n_q), dtype=out_dt)
         node_oct = self._oct_node_idx
         par_signs = self._oct_par_signs
@@ -634,63 +837,106 @@ class List1FactoredTable:
     ) -> np.ndarray:
         """Apply non-self List 1 neighbor *delta* to source modes ``(..., M_src)``.
 
-        In ``"pde_conforming"`` mode returns target PDE modes ``(..., M_tgt)``;
-        in ``"exact_orbit"`` mode returns nodal target values ``(..., q^3)``.
+        Accepts either a same-size integer box offset in ``{-1, 0, 1}^3 \\ {0}``
+        (or its quarter-box equivalent ``4 * delta``) or any cross-size 2-to-1
+        quarter-box vector stored in ``self.cross_size_factors``.
+
+        In ``"pde_conforming"`` mode returns target PDE modes ``(..., M_tgt)``
+        for same-size offsets and nodal target values ``(..., q^3)`` for
+        cross-size quarter-vectors; in ``"exact_orbit"`` and ``"dense_orbit"``
+        modes always returns nodal target values ``(..., q^3)``.
         """
-        orbit_id, _, _, perm_idx, refl_mask = self._offset_meta[
-            (int(delta[0]), int(delta[1]), int(delta[2]))
-        ]
-        orb = self.orbit_factors[orbit_id]
+        d = (int(delta[0]), int(delta[1]), int(delta[2]))
+        if (
+            d not in self._offset_meta
+            and max(abs(c) for c in d) == 4
+            and all(c % 4 == 0 for c in d)
+        ):
+            d = (d[0] // 4, d[1] // 4, d[2] // 4)
+        if d in self._offset_meta:
+            orbit_id, _, _, perm_idx, refl_mask = self._offset_meta[d]
+            orb = self.orbit_factors[orbit_id]
+            src_t = self._transform_src_modes_for_b3(src_act, perm_idx, refl_mask)
+            y_canon = orb.apply(src_t)
+            if self.config.factoring_mode == "pde_conforming":
+                return self._transform_tgt_modes_for_b3(
+                    y_canon, perm_idx, refl_mask
+                )
+            perm = self._offset_node_perm[d]
+            return y_canon[..., perm]
+
+        canon_key, _, _, perm_idx, refl_mask, node_perm = (
+            self._resolve_cross_size_meta(d)
+        )
+        orb_cs = self.cross_size_factors[canon_key]
         src_t = self._transform_src_modes_for_b3(src_act, perm_idx, refl_mask)
-        y_canon = orb.apply(src_t)
-        if self.config.factoring_mode == "pde_conforming":
-            return self._transform_tgt_modes_for_b3(y_canon, perm_idx, refl_mask)
-        # exact_orbit: permute canonical target nodes to delta's orientation
-        perm = self._offset_node_perm[(int(delta[0]), int(delta[1]), int(delta[2]))]
-        return y_canon[..., perm]
+        y_canon = orb_cs.apply(src_t)
+        return y_canon[..., node_perm]
 
     def reconstruct_neighbor_matrix(self, delta: tuple[int, int, int]) -> np.ndarray:
-        """Reconstruct the ``(q^3, q^3)`` nodal interaction matrix for *delta*."""
-        d = (int(delta[0]), int(delta[1]), int(delta[2]))
-        orbit_id, b_code, _, perm_idx, refl_mask = self._offset_meta[d]
-        orb = self.orbit_factors[orbit_id]
-        core_c = orb.materialize_core()
+        """Reconstruct the ``(q^3, q^3)`` nodal interaction matrix for *delta*.
 
-        # Reconstruct nodal canonical matrix first or via modal B_3 transform!
-        # Using modal B_3 transform directly tests the exact B_3 equivariant path:
-        if self.config.factoring_mode == "pde_conforming":
-            u_pde = self.u_pde
-            assert u_pde is not None
-            # Modal core for delta: (A_pi D_r) @ core_c @ S_g
-            # Source S_g maps c_act -> c_act[gather[pi]] * signs[r]
+        Accepts either a same-size integer box offset (or ``4 * delta``) or any
+        stored cross-size 2:1 quarter-box vector.
+        """
+        d = (int(delta[0]), int(delta[1]), int(delta[2]))
+        if (
+            d not in self._offset_meta
+            and max(abs(c) for c in d) == 4
+            and all(c % 4 == 0 for c in d)
+        ):
+            d = (d[0] // 4, d[1] // 4, d[2] // 4)
+
+        if d in self._offset_meta:
+            orbit_id, b_code, _, perm_idx, refl_mask = self._offset_meta[d]
+            orb = self.orbit_factors[orbit_id]
+            core_c = orb.materialize_core()
+
+            if self.config.factoring_mode == "pde_conforming":
+                u_pde = self.u_pde
+                assert u_pde is not None
+                g_idx = self.src_perm_gather[perm_idx]
+                s_sgn = self._src_refl_signs[refl_mask]
+                inv_g = np.argsort(g_idx)
+                core_d = core_c[:, inv_g] * s_sgn[None, inv_g]
+                core_d = self._transform_tgt_modes_for_b3(
+                    core_d.T, perm_idx, refl_mask
+                ).T
+                t_cheb = np.ascontiguousarray(
+                    (u_pde @ core_d) @ self.p_act, dtype=self.dtype
+                )
+                return _apply_separable_3d(t_cheb, self.c_gl_to_cheb_1d.T)
+
+            perm = b_code_node_permutation(b_code, self.quad_order, 3)
             g_idx = self.src_perm_gather[perm_idx]
             s_sgn = self._src_refl_signs[refl_mask]
-            # (core_c @ S_g)[:, j] = sum_m core_c[:, m] s_sgn[m] delta_{g_idx[m], j}
             inv_g = np.argsort(g_idx)
-            core_d = core_c[:, inv_g] * s_sgn[None, inv_g]
-            core_d = self._transform_tgt_modes_for_b3(
-                core_d.T, perm_idx, refl_mask
-            ).T
-            # Lift to nodal: Q_H @ core_d @ P_act @ C_3
-            t_cheb = np.ascontiguousarray(
-                (u_pde @ core_d) @ self.p_act, dtype=self.dtype
+            a_d = core_c[perm, :][:, inv_g] * s_sgn[None, inv_g]
+            t_cheb = (
+                np.ascontiguousarray(a_d, dtype=self.dtype)
+                if self.n_muted_removed == 0
+                else np.ascontiguousarray(a_d @ self.p_act, dtype=self.dtype)
             )
-            # Apply C_3^T on the right via separable 3D contraction on rows!
             return _apply_separable_3d(t_cheb, self.c_gl_to_cheb_1d.T)
 
-        # exact_orbit: core_c is (q^3, M_src) in canonical frame
-        # T_delta = P_fwd @ (core_c @ S_g @ P_act @ C_3)
-        perm = b_code_node_permutation(b_code, self.quad_order, 3)
+        canon_key, _, _, perm_idx, refl_mask, node_perm = (
+            self._resolve_cross_size_meta(d)
+        )
+        core_cs = self.cross_size_factors[canon_key].materialize_core()
         g_idx = self.src_perm_gather[perm_idx]
         s_sgn = self._src_refl_signs[refl_mask]
         inv_g = np.argsort(g_idx)
-        a_d = core_c[perm, :][:, inv_g] * s_sgn[None, inv_g]
-        t_cheb = np.ascontiguousarray(a_d @ self.p_act, dtype=self.dtype)
+        a_d = core_cs[node_perm, :][:, inv_g] * s_sgn[None, inv_g]
+        t_cheb = (
+            np.ascontiguousarray(a_d, dtype=self.dtype)
+            if self.n_muted_removed == 0
+            else np.ascontiguousarray(a_d @ self.p_act, dtype=self.dtype)
+        )
         return _apply_separable_3d(t_cheb, self.c_gl_to_cheb_1d.T)
 
     def reconstruct_self_matrix(self) -> np.ndarray:
         """Reconstruct the ``(q^3, q^3)`` self-interaction matrix."""
-        if self.config.factoring_mode == "exact_orbit":
+        if self.config.factoring_mode in ("exact_orbit", "dense_orbit"):
             assert self._self_weyl is not None
             return self._self_weyl.reconstruct_dense()
         u_pde = self.u_pde
@@ -1009,7 +1255,12 @@ class List1FactoredTable:
         dense_26 = 26 * dense_one
         dense_27 = 27 * dense_one
 
-        cores_bytes = sum(o.nbytes for o in self.orbit_factors)
+        cores_bytes = sum(o.nbytes for o in self.orbit_factors) + sum(
+            o.nbytes for o in self.cross_size_factors.values()
+        )
+        n_cross_cases = sum(
+            _CROSS_SIZE_ORBIT_SIZES.get(k, 0) for k in self.cross_size_factors
+        )
         if self.config.factoring_mode == "pde_conforming":
             assert (
                 self._self_residual_core is not None
@@ -1060,6 +1311,7 @@ class List1FactoredTable:
             neighbor_compression_ratio=dense_26 / max(cores_bytes, 1),
             total_compression_ratio=dense_27 / max(total_bytes, 1),
             list1_fold_bytes=retained_bytes(self._grid_folds),
+            n_cross_size_cases=n_cross_cases,
         )
 
 
@@ -1102,13 +1354,23 @@ def factor_near_field_table(
     harm_deg: int | None = None,
     strip_muted: bool = True,
     svd_tol: float | None = 1.0e-13,
+    include_cross_size: bool = True,
+    symmetrize: bool = True,
 ) -> List1FactoredTable:
     """Opt-in bridge factoring a 3D near-field interaction table.
 
     Wraps an existing 3D
     :class:`~volumential.tables.table.NearFieldInteractionTable`, extracting
-    only the 4 same-level canonical :math:`B_3` blocks (self, face, edge,
-    vertex) and returning a :class:`List1FactoredTable`.
+    the 4 same-level canonical :math:`B_3` blocks (self, face, edge, vertex)
+    and, when *include_cross_size* is ``True``, all present cross-size
+    canonical :math:`B_3` blocks (up to 6 canonical orbits covering all 112
+    2:1 unequal-level neighbor cases).
+
+    When *symmetrize* is ``True``, each canonical block is averaged over its
+    exact :math:`B_3` stabilizer subgroup so numerical quadrature rounding does
+    not degrade mirror-symmetry folding savings. Emits a :class:`UserWarning`
+    if any case vectors in *table* cannot be represented by the converted
+    canonical orbits.
     """
     if int(table.dim) != 3:
         raise ValueError(
@@ -1133,8 +1395,19 @@ def factor_near_field_table(
     entry_map = reduced_entry_map(table)
     raw_data = np.asarray(table.data)
 
+    from volumential.fmm._list1_graded_fold import symmetrize_list1_block_3d
+
+    def _case_index(qtr_vec: tuple[int, int, int]) -> int:
+        try:
+            enc = int(table.case_encode(qtr_vec))
+        except Exception:
+            return -1
+        if enc < 0 or enc >= len(table.case_indices):
+            return -1
+        return int(table.case_indices[enc])
+
     def _extract_case_matrix(qtr_vec: tuple[int, int, int]) -> np.ndarray:
-        cid = int(table.case_indices[table.case_encode(qtr_vec)])
+        cid = _case_index(qtr_vec)
         if cid < 0:
             raise ValueError(f"Case vector {qtr_vec!r} not present in table gallery")
         # Full entry id layout: (cid * n_q + mode) * n_q + target
@@ -1145,7 +1418,10 @@ def factor_near_field_table(
         else:
             vals = raw_data[full_ids]
         raw = vals.reshape(n_q, n_q).T
-        return np.ascontiguousarray(raw[np.ix_(c_to_tbl, c_to_tbl)])
+        mat = np.ascontiguousarray(raw[np.ix_(c_to_tbl, c_to_tbl)])
+        if symmetrize:
+            mat = symmetrize_list1_block_3d(mat, q, qtr_vec)
+        return mat
 
     t_self = _extract_case_matrix((0, 0, 0))
     canon_neighbors = {
@@ -1153,6 +1429,39 @@ def factor_near_field_table(
         (-1, -1, 0): _extract_case_matrix((-4, -4, 0)),
         (-1, -1, -1): _extract_case_matrix((-4, -4, -4)),
     }
+    cross_size_canonical: dict[tuple[int, int, int], np.ndarray] = {}
+    if include_cross_size:
+        for cs_key in CANONICAL_CROSS_SIZE_QUARTER_VECS_3D:
+            if _case_index(cs_key) >= 0:
+                cross_size_canonical[cs_key] = _extract_case_matrix(cs_key)
+
+    # Check for any case vectors in *table* that were not converted.
+    case_vecs = getattr(table, "interaction_case_vecs", None)
+    if case_vecs is not None:
+        covered_canon = {
+            (-4, 0, 0),
+            (-4, -4, 0),
+            (-4, -4, -4),
+            *cross_size_canonical.keys(),
+        }
+        dropped = 0
+        for vec in case_vecs:
+            v_t = (int(vec[0]), int(vec[1]), int(vec[2]))
+            if v_t == (0, 0, 0):
+                continue
+            ck_raw, _ = offset_vec_to_canonical_orbit(v_t)
+            ck_t = (int(ck_raw[0]), int(ck_raw[1]), int(ck_raw[2]))
+            if ck_t not in covered_canon:
+                dropped += 1
+        if dropped > 0:
+            warnings.warn(
+                f"factor_near_field_table did not convert {dropped} case "
+                "vector(s) present in the input NearFieldInteractionTable "
+                f"(include_cross_size={include_cross_size!r}).",
+                UserWarning,
+                stacklevel=2,
+            )
+
     cfg = List1FactoredConfig(
         quad_order=q,
         kernel=kernel,
@@ -1163,5 +1472,10 @@ def factor_near_field_table(
         strip_muted=strip_muted,
         svd_tol=svd_tol,
     )
-    return List1FactoredTable.from_canonical_tables(cfg, t_self, canon_neighbors)
+    return List1FactoredTable.from_canonical_tables(
+        cfg,
+        t_self,
+        canon_neighbors,
+        cross_size_canonical=cross_size_canonical or None,
+    )
 

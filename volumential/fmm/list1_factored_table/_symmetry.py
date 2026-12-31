@@ -41,6 +41,32 @@ from volumential.tables.windowed_rke import (
 )
 
 
+def _decode_quarter_vec_b_code(
+    qtr_vec: tuple[int, int, int],
+) -> tuple[tuple[int, int, int], int, tuple[int, int, int], int, int]:
+    """Map a non-self 3D quarter-vector to canonical orbit and :math:`B_3` metadata.
+
+    Handles all 138 non-self 3D 2:1 cases (26 same-size and 112 cross-size).
+    """
+    q = (int(qtr_vec[0]), int(qtr_vec[1]), int(qtr_vec[2]))
+    if q == (0, 0, 0):
+        raise ValueError("qtr_vec must be non-zero")
+    canon_key_raw, b_code_u8 = offset_vec_to_canonical_orbit(q)
+    canon_key = (int(canon_key_raw[0]), int(canon_key_raw[1]), int(canon_key_raw[2]))
+    b_code = int(b_code_u8)
+    from volumential.fmm.pde_conforming.basis import (
+        decode_bd_code,
+        infer_bd_code_from_node_perm,
+    )
+
+    fwd_2 = b_code_node_permutation(b_code, 2, 3)
+    bd_code = infer_bd_code_from_node_perm(fwd_2, 2, 3)
+    perm_t, refl_mask = decode_bd_code(bd_code, 3)
+    perm = (int(perm_t[0]), int(perm_t[1]), int(perm_t[2]))
+    perm_idx = int(bd_code >> 3)
+    return canon_key, b_code, perm, perm_idx, int(refl_mask)
+
+
 def _decode_orbit_b_code(
     delta: tuple[int, int, int],
 ) -> tuple[int, int, tuple[int, int, int], int, int]:
@@ -138,10 +164,15 @@ def _apply_separable_3d(arr: np.ndarray, mat_1d: np.ndarray) -> np.ndarray:
     """Apply identical 1D operator ``mat_1d (q_out, q_in)`` along all 3 tensor axes.
 
     Input *arr* has shape ``(..., q_in**3)``; output has shape ``(..., q_out**3)``.
-    Executes in :math:`3 q^4` FLOPs per box via the fused L1/L2-resident Loopty
-    separable 3D kernel
-    (:func:`~volumential.fmm._list1_factored_kernels.loopty_separable_3d`).
+    Uses the SIMD-across-boxes specialized kernel for small square orders
+    (:func:`~volumential.fmm._list1_sep3d_fast.fast_separable_3d`) and falls
+    back to :func:`~volumential.fmm._list1_factored_kernels.loopty_separable_3d`.
     """
+    from volumential.fmm._list1_sep3d_fast import fast_separable_3d
+
+    res = fast_separable_3d(arr, mat_1d)
+    if res is not None:
+        return res
     return loopty_separable_3d(arr, mat_1d)
 
 

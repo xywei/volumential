@@ -851,7 +851,10 @@ def _init_far_field_engine_impl(
             pde_cfg = pde_arg
 
         self._init_pde_conforming(
-            pde_cfg, TaylorM2LPDEConformingEngine, backend_label="TaylorM2L"
+            pde_cfg,
+            TaylorM2LPDEConformingEngine,
+            backend_label="TaylorM2L",
+            was_auto=(pde_arg == "auto"),
         )
     else:
         self._init_list4_upsampling(self.config.list4_upsampling, self.dim)

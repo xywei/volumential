@@ -772,7 +772,7 @@ def test_factored_table_pickles_and_reports_after_a_folded_apply() -> None:
     exact.apply_grid(f, list1_fold=True)
     fold = next(iter(exact._grid_folds.values()))
     plans = fold.plan.nbytes + fold._self_plan.nbytes
-    assert fold.nbytes >= plans + fold._node_gidx.nbytes
+    assert fold.nbytes >= plans + fold._oct_dst.nbytes
     assert after.factored_total_bytes == before.factored_total_bytes
     for other in (pickle.loads(pickle.dumps(table)), copy.deepcopy(table)):
         assert not other._grid_folds

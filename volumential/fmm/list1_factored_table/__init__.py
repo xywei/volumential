@@ -87,6 +87,7 @@ from volumential.fmm.list1_factored_table._table import (
 from volumential.fmm.list1_factored_table._types import (
     _CANON_KEY_TO_ORBIT_ID as _CANON_KEY_TO_ORBIT_ID,
     ALL_NONSELF_OFFSETS_3D as _ALL_NONSELF_OFFSETS_3D,
+    CANONICAL_CROSS_SIZE_QUARTER_VECS_3D as _CANONICAL_CROSS_SIZE_QUARTER_VECS_3D,
     CANONICAL_NONSELF_OFFSETS_3D as _CANONICAL_NONSELF_OFFSETS_3D,
     CANONICAL_ORBIT_NAMES_3D as _CANONICAL_ORBIT_NAMES_3D,
     FactoringMode as _FactoringMode,
@@ -115,6 +116,11 @@ CANONICAL_NONSELF_OFFSETS_3D: tuple[tuple[int, int, int], ...] = (
     _CANONICAL_NONSELF_OFFSETS_3D
 )
 
+#: Canonical quarter-box offsets for the 6 cross-size 3D 2-to-1 List 1 orbits.
+CANONICAL_CROSS_SIZE_QUARTER_VECS_3D: tuple[tuple[int, int, int], ...] = (
+    _CANONICAL_CROSS_SIZE_QUARTER_VECS_3D
+)
+
 #: Canonical orbit names corresponding to :data:`CANONICAL_NONSELF_OFFSETS_3D`.
 CANONICAL_ORBIT_NAMES_3D: tuple[str, ...] = _CANONICAL_ORBIT_NAMES_3D
 
@@ -124,6 +130,7 @@ ALL_NONSELF_OFFSETS_3D: tuple[tuple[int, int, int], ...] = _ALL_NONSELF_OFFSETS_
 
 __all__ = [
     "ALL_NONSELF_OFFSETS_3D",
+    "CANONICAL_CROSS_SIZE_QUARTER_VECS_3D",
     "CANONICAL_NONSELF_OFFSETS_3D",
     "CANONICAL_ORBIT_NAMES_3D",
     "FactoringMode",
