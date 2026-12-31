@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import math
-import weakref
 from typing import Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
+from volumential._runtime._weak_cache import WeakIdentityMap
 from volumential.fmm.compressed_bbq import (
     IntrinsicPatchSurface,
     build_intrinsic_patch_surface,
@@ -34,13 +34,13 @@ GeometryInput = (
     | RecursiveVertexDomain3D
 )
 
-# Registry mapping patched sharp-edge IntrinsicPatchSurface ids back to their
-# exact analytic ridge geometry when constructed by make_lens_patch_surface.
-# Uses weakref.finalize to automatically evict entries on GC (since frozen
-# dataclasses containing numpy arrays are unhashable).
-_PATCH_ANALYTIC_REGISTRY: dict[
-    int, SphericalLens3D | VariableDihedralRidge3D
-] = {}
+# Registry mapping patched sharp-edge IntrinsicPatchSurface objects back to
+# their exact analytic ridge geometry when constructed by make_lens_patch_surface.
+# Uses WeakIdentityMap so frozen dataclasses containing numpy arrays (unhashable)
+# are auto-evicted on GC without any id() address-reuse collision risk.
+_PATCH_ANALYTIC_REGISTRY: WeakIdentityMap[
+    IntrinsicPatchSurface, SphericalLens3D | VariableDihedralRidge3D
+] = WeakIdentityMap()
 
 
 def _register_patch_analytic(
@@ -48,9 +48,7 @@ def _register_patch_analytic(
     analytic: SphericalLens3D | VariableDihedralRidge3D,
 ) -> None:
     """Associate a patched IntrinsicPatchSurface with its analytic geometry."""
-    key = id(surf)
-    _PATCH_ANALYTIC_REGISTRY[key] = analytic
-    weakref.finalize(surf, _PATCH_ANALYTIC_REGISTRY.pop, key, None)
+    _PATCH_ANALYTIC_REGISTRY[surf] = analytic
 
 
 # ---------------------------------------------------------------------------

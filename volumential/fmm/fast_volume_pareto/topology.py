@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-import weakref
 from dataclasses import dataclass
 
 import numpy as np
 
+from volumential._runtime._weak_cache import WeakIdentityMap
 from volumential.fmm.fast_volume_pareto.types import _as_ro_f64, _as_ro_i32
 
 
@@ -51,18 +51,17 @@ def _split_nbr_table(nbr: np.ndarray) -> _SplitNbrAxis:
     return p_idx, p_sc, s_idx, s_sc, n_idx, n_sc
 
 
-_SPLIT_TOPO_CACHE: dict[
-    int,
+_SPLIT_TOPO_CACHE: WeakIdentityMap[
+    SparseSweepTopology,
     tuple[_SplitNbrAxis, _SplitNbrAxis, _SplitNbrAxis],
-] = {}
+] = WeakIdentityMap()
 
 
 def _get_split_topo(
     topology: SparseSweepTopology,
 ) -> tuple[_SplitNbrAxis, _SplitNbrAxis, _SplitNbrAxis]:
     """Return cached read-only split ``(x, y, z)`` neighbor tables for *topology*."""
-    key = id(topology)
-    cached = _SPLIT_TOPO_CACHE.get(key)
+    cached = _SPLIT_TOPO_CACHE.get(topology)
     if cached is not None:
         return cached
     tables = (
@@ -70,8 +69,7 @@ def _get_split_topo(
         _split_nbr_table(topology.y_nbr),
         _split_nbr_table(topology.z_nbr),
     )
-    _SPLIT_TOPO_CACHE[key] = tables
-    weakref.finalize(topology, _SPLIT_TOPO_CACHE.pop, key, None)
+    _SPLIT_TOPO_CACHE[topology] = tables
     return tables
 
 
