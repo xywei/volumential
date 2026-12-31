@@ -10,12 +10,14 @@ from typing import Any
 import numpy as np
 from loopty import Rows
 
-from volumential._runtime.device import to_host
+from volumential.fmm.taylor_m2l._native_c._mirrors import _h_arr
 
 
-def _h_arr(queue: Any, arr: Any) -> np.ndarray:
-    """Copy a device or host array to a C-contiguous NumPy buffer."""
-    return np.ascontiguousarray(to_host(queue, arr))
+def _mirror_fields(
+    queue: Any, src: Any, names: tuple[str, ...]
+) -> dict[str, Any]:
+    """Mirror ``<name>_dev`` attributes of *src* to host NumPy arrays."""
+    return {nm: _h_arr(queue, getattr(src, f"{nm}_dev")) for nm in names}
 
 
 @dataclass(frozen=True)
@@ -29,8 +31,8 @@ class _ExpDirectConeHost:
 
 
 @dataclass(frozen=True)
-class _ExpMergeShiftZHost:
-    """Host mirror of ``_MergeShiftZPlan``."""
+class _ExpMergeShiftBaseHost:
+    """Shared slab-merge and shift host mirror fields for z and y cones."""
 
     n_src_slabs: int
     n_tgt_slabs: int
@@ -43,6 +45,12 @@ class _ExpMergeShiftZHost:
     slab_cid: np.ndarray
     slab_phi_re: np.ndarray
     slab_phi_im: np.ndarray
+
+
+@dataclass(frozen=True)
+class _ExpMergeShiftZHost(_ExpMergeShiftBaseHost):
+    """Host mirror of ``_MergeShiftZPlan``."""
+
     tgt_slab0: np.ndarray
     tgt_slab1: np.ndarray
     tgt_has1: np.ndarray
@@ -54,20 +62,9 @@ class _ExpMergeShiftZHost:
 
 
 @dataclass(frozen=True)
-class _ExpMergeShiftYHost:
+class _ExpMergeShiftYHost(_ExpMergeShiftBaseHost):
     """Host mirror of ``_MergeShiftYPlan``."""
 
-    n_src_slabs: int
-    n_tgt_slabs: int
-    src_children: np.ndarray
-    src_valid: np.ndarray
-    merge_re: np.ndarray
-    merge_im: np.ndarray
-    slab_starts: np.ndarray
-    slab_sbox: np.ndarray
-    slab_cid: np.ndarray
-    slab_phi_re: np.ndarray
-    slab_phi_im: np.ndarray
     tgt_slab: np.ndarray
     tgt_x_id: np.ndarray
     split_x_re: np.ndarray
@@ -208,8 +205,8 @@ class _ExpHierarchyHost:
 
 
 def _mirror_exp_ops(queue: Any, ops: Any) -> _ExpOpsHost:
-    cached = getattr(ops, "_native_c_host", None)
-    if cached is not None:
+    """Build and cache host mirror of ``_LevelM2LDeviceOps``."""
+    if (cached := getattr(ops, "_native_c_host", None)) is not None:
         return cached
     rom = tuple(_h_arr(queue, a) for a in ops.ring_of_mode_dev)
     rm_rows = tuple(
@@ -219,127 +216,128 @@ def _mirror_exp_ops(queue: Any, ops: Any) -> _ExpOpsHost:
         )
         for ax in range(3)
     )
-    ch_re_idx = _h_arr(queue, ops.ch_re_idx_dev)
-    ch_im_idx = _h_arr(queue, ops.ch_im_idx_dev)
-    ch_is_imag = _h_arr(queue, ops.ch_is_imag_dev)
+    f = _mirror_fields(
+        queue,
+        ops,
+        (
+            "w_z2y",
+            "w_z2x",
+            "w_y2z",
+            "w_x2z",
+            "w_col",
+            "rad_even_val",
+            "rad_even_col",
+            "rad_odd_val",
+            "rad_odd_col",
+            "ch_re_idx",
+            "ch_im_idx",
+            "ch_is_imag",
+            "rad_e2l_val",
+            "sh_to_ch",
+            "sh_z_par",
+        ),
+    )
     n_sh, n_ch, n_lam = int(ops.n_sh), int(ops.n_ch), int(ops.n_lam)
-    az_lists: dict[str, list[np.ndarray]] = {
-        k: []
-        for k in (
-            "m2e_re_t",
-            "m2e_im_t",
-            "e2l_re",
-            "e2l_im",
-            "m2e_re_p",
-            "m2e_im_p",
-            "m2e_re_pt",
-            "m2e_im_pt",
-            "e2l_re_p",
-            "e2l_im_p",
-            "e2l_re_pt",
-            "e2l_im_pt",
-        )
-    }
-    is_im_mask = ch_is_imag != 0
+    ch_re, ch_im, is_im = f["ch_re_idx"], f["ch_im_idx"], f["ch_is_imag"] != 0
+    az_keys = (
+        "m2e_re_t",
+        "m2e_im_t",
+        "e2l_re",
+        "e2l_im",
+        "m2e_re_p",
+        "m2e_im_p",
+        "m2e_re_pt",
+        "m2e_im_pt",
+        "e2l_re_p",
+        "e2l_im_p",
+        "e2l_re_pt",
+        "e2l_im_pt",
+    )
+    az: dict[str, list[np.ndarray]] = {k: [] for k in az_keys}
     for ax in range(3):
-        a_re = _h_arr(queue, ops.az_m2e_re_dev[ax])
-        a_im = _h_arr(queue, ops.az_m2e_im_dev[ax])
-        a_e2l = _h_arr(queue, ops.az_e2l_dev[ax])
-        n_exp_ax = int(a_e2l.shape[0])
+        a_re, a_im, a_e2l = (
+            _h_arr(queue, ops.az_m2e_re_dev[ax]),
+            _h_arr(queue, ops.az_m2e_im_dev[ax]),
+            _h_arr(queue, ops.az_e2l_dev[ax]),
+        )
         dt_a = a_e2l.dtype
-        re_full = np.zeros((n_exp_ax, n_ch), dtype=dt_a)
-        im_full = np.zeros((n_exp_ax, n_ch), dtype=dt_a)
-        re_full[:, ch_re_idx] = a_re.T
-        im_full[:, ch_im_idx] = a_im.T
-        az_lists["m2e_re_t"].append(np.ascontiguousarray(re_full))
-        az_lists["m2e_im_t"].append(np.ascontiguousarray(im_full))
-        az_lists["e2l_re"].append(
-            np.ascontiguousarray(
-                np.where(is_im_mask[None, :], 0.0, a_e2l), dtype=dt_a
-            )
-        )
-        az_lists["e2l_im"].append(
-            np.ascontiguousarray(
-                np.where(is_im_mask[None, :], a_e2l, 0.0), dtype=dt_a
-            )
-        )
-        az_lists["m2e_re_p"].append(np.ascontiguousarray(a_re, dtype=dt_a))
-        az_lists["m2e_im_p"].append(np.ascontiguousarray(a_im, dtype=dt_a))
-        az_lists["m2e_re_pt"].append(np.ascontiguousarray(a_re.T, dtype=dt_a))
-        az_lists["m2e_im_pt"].append(np.ascontiguousarray(a_im.T, dtype=dt_a))
-        e2l_re_pt = np.ascontiguousarray(a_e2l[:, ch_re_idx], dtype=dt_a)
-        e2l_im_pt = np.ascontiguousarray(a_e2l[:, ch_im_idx], dtype=dt_a)
-        az_lists["e2l_re_pt"].append(e2l_re_pt)
-        az_lists["e2l_im_pt"].append(e2l_im_pt)
-        az_lists["e2l_re_p"].append(np.ascontiguousarray(e2l_re_pt.T, dtype=dt_a))
-        az_lists["e2l_im_p"].append(np.ascontiguousarray(e2l_im_pt.T, dtype=dt_a))
+        re_full = np.zeros((int(a_e2l.shape[0]), n_ch), dtype=dt_a)
+        im_full = np.zeros_like(re_full)
+        re_full[:, ch_re], im_full[:, ch_im] = a_re.T, a_im.T
+        e2l_re_pt = np.ascontiguousarray(a_e2l[:, ch_re], dtype=dt_a)
+        e2l_im_pt = np.ascontiguousarray(a_e2l[:, ch_im], dtype=dt_a)
+        for k, v in (
+            ("m2e_re_t", re_full),
+            ("m2e_im_t", im_full),
+            ("e2l_re", np.where(is_im[None, :], 0.0, a_e2l)),
+            ("e2l_im", np.where(is_im[None, :], a_e2l, 0.0)),
+            ("m2e_re_p", a_re),
+            ("m2e_im_p", a_im),
+            ("m2e_re_pt", a_re.T),
+            ("m2e_im_pt", a_im.T),
+            ("e2l_re_pt", e2l_re_pt),
+            ("e2l_im_pt", e2l_im_pt),
+            ("e2l_re_p", e2l_re_pt.T),
+            ("e2l_im_p", e2l_im_pt.T),
+        ):
+            az[k].append(np.ascontiguousarray(v, dtype=dt_a))
 
-    rad_even_val = _h_arr(queue, ops.rad_even_val_dev)
-    rad_even_col = _h_arr(queue, ops.rad_even_col_dev)
-    rad_odd_val = _h_arr(queue, ops.rad_odd_val_dev)
-    rad_odd_col = _h_arr(queue, ops.rad_odd_col_dev)
-    rad_e2l_val = _h_arr(queue, ops.rad_e2l_val_dev)
-    sh_to_ch = _h_arr(queue, ops.sh_to_ch_dev)
-    sh_z_par = _h_arr(queue, ops.sh_z_par_dev)
-    dt_rad = rad_e2l_val.dtype
-
-    ev_offsets = np.zeros(n_ch + 1, dtype=np.int32)
-    od_offsets = np.zeros(n_ch + 1, dtype=np.int32)
-    ev_sh_list: list[int] = []
-    od_sh_list: list[int] = []
-    m2e_ev_cols: list[np.ndarray] = []
-    m2e_od_cols: list[np.ndarray] = []
-    e2l_ev_cols: list[np.ndarray] = []
-    e2l_od_cols: list[np.ndarray] = []
+    ev_off, od_off = (
+        np.zeros(n_ch + 1, dtype=np.int32),
+        np.zeros(n_ch + 1, dtype=np.int32),
+    )
+    ev_sh, od_sh, m2e_ev, m2e_od, e2l_ev, e2l_od = [], [], [], [], [], []
+    sh_to_ch, sh_z_par, rad_e2l = f["sh_to_ch"], f["sh_z_par"], f["rad_e2l_val"]
     for ch in range(n_ch):
-        ev_sh_ids = [
-            sh
-            for sh in range(n_sh)
-            if int(sh_to_ch[sh]) == ch and float(sh_z_par[sh]) > 0.0
-        ]
-        od_sh_ids = [
-            sh
-            for sh in range(n_sh)
-            if int(sh_to_ch[sh]) == ch and float(sh_z_par[sh]) < 0.0
-        ]
-        for r_i, sh in enumerate(ev_sh_ids):
-            if int(rad_even_col[r_i, ch]) != sh:
-                raise AssertionError(
-                    f"rad_even_col mismatch at ch={ch}, r={r_i}: "
-                    f"expected {sh}, got {int(rad_even_col[r_i, ch])}"
-                )
-            ev_sh_list.append(sh)
-            m2e_ev_cols.append(rad_even_val[:, r_i, ch])
-            e2l_ev_cols.append(rad_e2l_val[:, sh])
-        for r_i, sh in enumerate(od_sh_ids):
-            if int(rad_odd_col[r_i, ch]) != sh:
-                raise AssertionError(
-                    f"rad_odd_col mismatch at ch={ch}, r={r_i}: "
-                    f"expected {sh}, got {int(rad_odd_col[r_i, ch])}"
-                )
-            od_sh_list.append(sh)
-            m2e_od_cols.append(rad_odd_val[:, r_i, ch])
-            e2l_od_cols.append(rad_e2l_val[:, sh])
-        ev_offsets[ch + 1] = len(ev_sh_list)
-        od_offsets[ch + 1] = len(od_sh_list)
+        for sh_ids, col_arr, val_arr, sh_dst, m2e_dst, e2l_dst in (
+            (
+                [
+                    s
+                    for s in range(n_sh)
+                    if int(sh_to_ch[s]) == ch and float(sh_z_par[s]) > 0.0
+                ],
+                f["rad_even_col"],
+                f["rad_even_val"],
+                ev_sh,
+                m2e_ev,
+                e2l_ev,
+            ),
+            (
+                [
+                    s
+                    for s in range(n_sh)
+                    if int(sh_to_ch[s]) == ch and float(sh_z_par[s]) < 0.0
+                ],
+                f["rad_odd_col"],
+                f["rad_odd_val"],
+                od_sh,
+                m2e_od,
+                e2l_od,
+            ),
+        ):
+            for r_i, sh in enumerate(sh_ids):
+                if int(col_arr[r_i, ch]) != sh:
+                    raise AssertionError(
+                        f"rad col mismatch at ch={ch}, r={r_i}: "
+                        f"expected {sh}, got {int(col_arr[r_i, ch])}"
+                    )
+                sh_dst.append(sh)
+                m2e_dst.append(val_arr[:, r_i, ch])
+                e2l_dst.append(rad_e2l[:, sh])
+        ev_off[ch + 1], od_off[ch + 1] = len(ev_sh), len(od_sh)
 
-    n_sh_ev, n_sh_od = len(ev_sh_list), len(od_sh_list)
-    ev_id_rows = Rows(np.arange(n_sh_ev, dtype=np.int32), offsets=ev_offsets)
-    od_id_rows = Rows(np.arange(n_sh_od, dtype=np.int32), offsets=od_offsets)
-    ev_sh_flat = np.ascontiguousarray(ev_sh_list, dtype=np.int32)
-    od_sh_flat = np.ascontiguousarray(od_sh_list, dtype=np.int32)
+    dt_rad = rad_e2l.dtype
 
-    def _stack_or_empty(cols: list[np.ndarray]) -> np.ndarray:
+    def _stk(cols: list[np.ndarray]) -> np.ndarray:
         return (
             np.ascontiguousarray(np.stack(cols, axis=1), dtype=dt_rad)
             if cols
             else np.zeros((n_lam, 0), dtype=dt_rad)
         )
 
-    def _t3(key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        xs = az_lists[key]
-        return (xs[0], xs[1], xs[2])
-
+    az_kw: dict[str, Any] = {
+        f"az_{k}": (az[k][0], az[k][1], az[k][2]) for k in az_keys
+    }
     host = _ExpOpsHost(
         order=int(ops.order),
         n_sh=n_sh,
@@ -348,102 +346,75 @@ def _mirror_exp_ops(queue: Any, ops: Any) -> _ExpOpsHost:
         box_extent=float(ops.box_extent),
         kappa_b=float(ops.kappa_b),
         rule=ops.rule,
-        w_z2y=_h_arr(queue, ops.w_z2y_dev),
-        w_z2x=_h_arr(queue, ops.w_z2x_dev),
-        w_y2z=_h_arr(queue, ops.w_y2z_dev),
-        w_x2z=_h_arr(queue, ops.w_x2z_dev),
-        w_col=_h_arr(queue, ops.w_col_dev),
-        rad_even_val=rad_even_val,
-        rad_even_col=rad_even_col,
-        rad_odd_val=rad_odd_val,
-        rad_odd_col=rad_odd_col,
-        ch_re_idx=ch_re_idx,
-        ch_im_idx=ch_im_idx,
-        ch_is_imag=ch_is_imag,
-        rad_e2l_val=rad_e2l_val,
-        sh_to_ch=sh_to_ch,
-        sh_z_par=sh_z_par,
         ring_of_mode=(rom[0], rom[1], rom[2]),
         ring_mode_rows=(rm_rows[0], rm_rows[1], rm_rows[2]),
-        az_m2e_re_t=_t3("m2e_re_t"),
-        az_m2e_im_t=_t3("m2e_im_t"),
-        az_e2l_re=_t3("e2l_re"),
-        az_e2l_im=_t3("e2l_im"),
-        az_m2e_re_p=_t3("m2e_re_p"),
-        az_m2e_im_p=_t3("m2e_im_p"),
-        az_m2e_re_pt=_t3("m2e_re_pt"),
-        az_m2e_im_pt=_t3("m2e_im_pt"),
-        az_e2l_re_p=_t3("e2l_re_p"),
-        az_e2l_im_p=_t3("e2l_im_p"),
-        az_e2l_re_pt=_t3("e2l_re_pt"),
-        az_e2l_im_pt=_t3("e2l_im_pt"),
-        ev_id_rows=ev_id_rows,
-        od_id_rows=od_id_rows,
-        ev_sh_flat=ev_sh_flat,
-        od_sh_flat=od_sh_flat,
-        rad_m2e_ev=_stack_or_empty(m2e_ev_cols),
-        rad_m2e_od=_stack_or_empty(m2e_od_cols),
-        rad_e2l_ev=_stack_or_empty(e2l_ev_cols),
-        rad_e2l_od=_stack_or_empty(e2l_od_cols),
+        ev_id_rows=Rows(np.arange(len(ev_sh), dtype=np.int32), offsets=ev_off),
+        od_id_rows=Rows(np.arange(len(od_sh), dtype=np.int32), offsets=od_off),
+        ev_sh_flat=np.ascontiguousarray(ev_sh, dtype=np.int32),
+        od_sh_flat=np.ascontiguousarray(od_sh, dtype=np.int32),
+        rad_m2e_ev=_stk(m2e_ev),
+        rad_m2e_od=_stk(m2e_od),
+        rad_e2l_ev=_stk(e2l_ev),
+        rad_e2l_od=_stk(e2l_od),
         shift_re=tuple(_h_arr(queue, a) for a in ops.shift_re_dev),
         shift_im=tuple(_h_arr(queue, a) for a in ops.shift_im_dev),
+        **f,
+        **az_kw,
     )
     with contextlib.suppress(Exception):
         object.__setattr__(ops, "_native_c_host", host)
     return host
 
 
+_MS_BASE_FIELDS = (
+    "src_children",
+    "src_valid",
+    "merge_re",
+    "merge_im",
+    "slab_starts",
+    "slab_sbox",
+    "slab_cid",
+    "slab_phi_re",
+    "slab_phi_im",
+)
+
+
 def _mirror_exp_merge_z(queue: Any, mz: Any) -> _ExpMergeShiftZHost | None:
+    """Mirror a z-axis merge-shift plan to host NumPy arrays."""
     if mz is None:
         return None
+    extra = (
+        "tgt_slab0",
+        "tgt_slab1",
+        "tgt_has1",
+        "tgt_use_decay0",
+        "tgt_xy_id",
+        "decay_one",
+        "split_xy_re",
+        "split_xy_im",
+    )
     return _ExpMergeShiftZHost(
         n_src_slabs=int(mz.n_src_slabs),
         n_tgt_slabs=int(mz.n_tgt_slabs),
-        src_children=_h_arr(queue, mz.src_children_dev),
-        src_valid=_h_arr(queue, mz.src_valid_dev),
-        merge_re=_h_arr(queue, mz.merge_re_dev),
-        merge_im=_h_arr(queue, mz.merge_im_dev),
-        slab_starts=_h_arr(queue, mz.slab_starts_dev),
-        slab_sbox=_h_arr(queue, mz.slab_sbox_dev),
-        slab_cid=_h_arr(queue, mz.slab_cid_dev),
-        slab_phi_re=_h_arr(queue, mz.slab_phi_re_dev),
-        slab_phi_im=_h_arr(queue, mz.slab_phi_im_dev),
-        tgt_slab0=_h_arr(queue, mz.tgt_slab0_dev),
-        tgt_slab1=_h_arr(queue, mz.tgt_slab1_dev),
-        tgt_has1=_h_arr(queue, mz.tgt_has1_dev),
-        tgt_use_decay0=_h_arr(queue, mz.tgt_use_decay0_dev),
-        tgt_xy_id=_h_arr(queue, mz.tgt_xy_id_dev),
-        decay_one=_h_arr(queue, mz.decay_one_dev),
-        split_xy_re=_h_arr(queue, mz.split_xy_re_dev),
-        split_xy_im=_h_arr(queue, mz.split_xy_im_dev),
+        **_mirror_fields(queue, mz, _MS_BASE_FIELDS + extra),
     )
 
 
 def _mirror_exp_merge_y(queue: Any, my: Any) -> _ExpMergeShiftYHost | None:
+    """Mirror a y-axis merge-shift plan to host NumPy arrays."""
     if my is None:
         return None
+    extra = ("tgt_slab", "tgt_x_id", "split_x_re", "split_x_im")
     return _ExpMergeShiftYHost(
         n_src_slabs=int(my.n_src_slabs),
         n_tgt_slabs=int(my.n_tgt_slabs),
-        src_children=_h_arr(queue, my.src_children_dev),
-        src_valid=_h_arr(queue, my.src_valid_dev),
-        merge_re=_h_arr(queue, my.merge_re_dev),
-        merge_im=_h_arr(queue, my.merge_im_dev),
-        slab_starts=_h_arr(queue, my.slab_starts_dev),
-        slab_sbox=_h_arr(queue, my.slab_sbox_dev),
-        slab_cid=_h_arr(queue, my.slab_cid_dev),
-        slab_phi_re=_h_arr(queue, my.slab_phi_re_dev),
-        slab_phi_im=_h_arr(queue, my.slab_phi_im_dev),
-        tgt_slab=_h_arr(queue, my.tgt_slab_dev),
-        tgt_x_id=_h_arr(queue, my.tgt_x_id_dev),
-        split_x_re=_h_arr(queue, my.split_x_re_dev),
-        split_x_im=_h_arr(queue, my.split_x_im_dev),
+        **_mirror_fields(queue, my, _MS_BASE_FIELDS + extra),
     )
 
 
 def _mirror_exp_level_m2l_plan(queue: Any, plan_lv: Any) -> _ExpLevelM2LHost:
-    cached = getattr(plan_lv, "_native_c_host", None)
-    if cached is not None:
+    """Build and cache host mirror of ``_LevelM2LPlan``."""
+    if (cached := getattr(plan_lv, "_native_c_host", None)) is not None:
         return cached
     host = _ExpLevelM2LHost(
         level=int(plan_lv.level),
@@ -473,59 +444,45 @@ def _mirror_exp_level_m2l_plan(queue: Any, plan_lv: Any) -> _ExpLevelM2LHost:
 def _csr_pair(
     cols: Any, vals: Any, offs: Any, dt: np.dtype[Any]
 ) -> tuple[Rows, Rows]:
+    """Build a ``(col_rows, val_rows)`` pair sharing CSR offsets."""
     o = np.ascontiguousarray(offs, dtype=np.int32)
-    return (
-        Rows(np.ascontiguousarray(cols, dtype=np.int32), offsets=o),
-        Rows(np.ascontiguousarray(vals, dtype=dt), offsets=o),
+    return Rows(np.ascontiguousarray(cols, dtype=np.int32), offsets=o), Rows(
+        np.ascontiguousarray(vals, dtype=dt), offsets=o
     )
 
 
 def _mirror_exp_rsr_ops(rsr_ops: Any, dt: np.dtype[Any]) -> _ExpRSRHost:
     """Cast :class:`ExpRSROperators` tables into contiguous host ``Rows``/arrays."""
-    n_sh = int(rsr_ops.n_sh)
     is_cyclic = bool(getattr(rsr_ops, "is_cyclic", False))
     dk = np.ascontiguousarray(rsr_ops.dk_signs, dtype=dt)
     s_inv = np.ascontiguousarray(rsr_ops.s_inv, dtype=dt)
-    oct_signs = np.zeros((8, n_sh), dtype=dt)
+    oct_signs = np.zeros((8, int(rsr_ops.n_sh)), dtype=dt)
     if not is_cyclic:
         for k in range(4):
-            oct_signs[k] = dk[k]
-            oct_signs[k ^ 7] = dk[k] * s_inv
-    dy_t_col, dy_t_val = _csr_pair(
-        rsr_ops.dy_t_cols, rsr_ops.dy_t_vals, rsr_ops.dy_t_offs, dt
-    )
-    dy_col, dy_val = _csr_pair(rsr_ops.dy_cols, rsr_ops.dy_vals, rsr_ops.dy_offs, dt)
-    z_m2m_col, z_m2m_val = _csr_pair(
-        rsr_ops.z_m2m_cols, rsr_ops.z_m2m_vals, rsr_ops.z_m2m_offs, dt
-    )
-    z_l2l_ev_col, z_l2l_ev_val = _csr_pair(
-        rsr_ops.z_l2l_ev_cols, rsr_ops.z_l2l_ev_vals, rsr_ops.z_l2l_ev_offs, dt
-    )
-    z_l2l_od_col, z_l2l_od_val = _csr_pair(
-        rsr_ops.z_l2l_od_cols, rsr_ops.z_l2l_od_vals, rsr_ops.z_l2l_od_offs, dt
-    )
-    c_col, c_val = _csr_pair(rsr_ops.c_cols, rsr_ops.c_vals, rsr_ops.c_offs, dt)
-    ct_col, ct_val = _csr_pair(rsr_ops.ct_cols, rsr_ops.ct_vals, rsr_ops.ct_offs, dt)
-    tz_col, tz_val = _csr_pair(rsr_ops.tz_cols, rsr_ops.tz_vals, rsr_ops.tz_offs, dt)
-    tz_ev_col, tz_ev_val = _csr_pair(
-        rsr_ops.tz_l2l_ev_cols, rsr_ops.tz_l2l_ev_vals, rsr_ops.tz_l2l_ev_offs, dt
-    )
-    tz_od_col, tz_od_val = _csr_pair(
-        rsr_ops.tz_l2l_od_cols, rsr_ops.tz_l2l_od_vals, rsr_ops.tz_l2l_od_offs, dt
-    )
+            oct_signs[k], oct_signs[k ^ 7] = dk[k], dk[k] * s_inv
+    csr_kw: dict[str, Rows] = {}
+    for dst_pfx, src_pfx in (
+        ("dy_t", "dy_t"),
+        ("dy", "dy"),
+        ("z_m2m", "z_m2m"),
+        ("z_l2l_ev", "z_l2l_ev"),
+        ("z_l2l_od", "z_l2l_od"),
+        ("c", "c"),
+        ("ct", "ct"),
+        ("tz", "tz"),
+        ("tz_ev", "tz_l2l_ev"),
+        ("tz_od", "tz_l2l_od"),
+    ):
+        c_r, v_r = _csr_pair(
+            getattr(rsr_ops, f"{src_pfx}_cols"),
+            getattr(rsr_ops, f"{src_pfx}_vals"),
+            getattr(rsr_ops, f"{src_pfx}_offs"),
+            dt,
+        )
+        csr_kw[f"{dst_pfx}_col"], csr_kw[f"{dst_pfx}_val"] = c_r, v_r
     return _ExpRSRHost(
         is_cyclic=is_cyclic,
-        dy_t_col=dy_t_col,
-        dy_t_val=dy_t_val,
-        dy_col=dy_col,
-        dy_val=dy_val,
-        z_m2m_col=z_m2m_col,
-        z_m2m_val=z_m2m_val,
         z_m2m_row_eo=np.ascontiguousarray(rsr_ops.z_m2m_row_eo, dtype=np.int32),
-        z_l2l_ev_col=z_l2l_ev_col,
-        z_l2l_ev_val=z_l2l_ev_val,
-        z_l2l_od_col=z_l2l_od_col,
-        z_l2l_od_val=z_l2l_od_val,
         rz_cos=np.ascontiguousarray(rsr_ops.rz_cos, dtype=dt),
         rz_sin=np.ascontiguousarray(rsr_ops.rz_sin, dtype=dt),
         rz_partner=np.ascontiguousarray(rsr_ops.rz_partner, dtype=np.int32),
@@ -536,19 +493,10 @@ def _mirror_exp_rsr_ops(rsr_ops: Any, dt: np.dtype[Any]) -> _ExpRSRHost:
         oct_neg_lut=np.array([7, 6, 5, 4], dtype=np.int32),
         oct_to_k=np.array([0, 1, 2, 3, 3, 2, 1, 0], dtype=np.int32),
         oct_odd_sgn=np.array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=dt),
-        c_col=c_col,
-        c_val=c_val,
-        ct_col=ct_col,
-        ct_val=ct_val,
-        tz_col=tz_col,
-        tz_val=tz_val,
-        tz_ev_col=tz_ev_col,
-        tz_ev_val=tz_ev_val,
-        tz_od_col=tz_od_col,
-        tz_od_val=tz_od_val,
         sz_par=np.ascontiguousarray(rsr_ops.sz_par, dtype=np.int32),
         sz_sign=np.ascontiguousarray(rsr_ops.sz_sign, dtype=dt),
         half_pow=np.ascontiguousarray(rsr_ops.half_pow, dtype=dt),
+        **csr_kw,
     )
 
 
@@ -562,92 +510,96 @@ def _build_cyclic_group_slots(
     """Build per-group CSR ``(dst, oct, tp)`` for main and remainder groups."""
     n_g = n_parents // tile_p
     n_main = n_g * tile_p
-    n_rem = n_parents - n_main
 
-    def _pack_slots(
-        mask: np.ndarray, p_base: int, n_groups: int, tp_width: int
+    def _pack(
+        mask: np.ndarray, p_base: int, n_groups: int, tp_w: int
     ) -> tuple[Rows, Rows, Rows]:
         if n_groups == 0 or not np.any(mask):
-            empty_v = np.zeros(0, dtype=np.int32)
-            empty_o = np.zeros(n_groups + 1, dtype=np.int32)
-            return (
-                Rows(empty_v, offsets=empty_o),
-                Rows(empty_v, offsets=empty_o),
-                Rows(empty_v, offsets=empty_o),
+            ev, eo = (
+                np.zeros(0, dtype=np.int32),
+                np.zeros(n_groups + 1, dtype=np.int32),
             )
+            return Rows(ev, offsets=eo), Rows(ev, offsets=eo), Rows(ev, offsets=eo)
         p_loc = active_child_parent[mask] - p_base
-        oc = active_child_oct[mask]
-        dst = active_child_dst[mask]
-        grp = p_loc // tp_width
-        tp = p_loc - grp * tp_width
-        ord_idx = np.argsort(grp, kind="stable")
-        grp_s = grp[ord_idx]
-        cnts = np.bincount(grp_s, minlength=n_groups)
+        grp = p_loc // tp_w
+        ord_i = np.argsort(grp, kind="stable")
         offs = np.zeros(n_groups + 1, dtype=np.int32)
-        np.cumsum(cnts, out=offs[1:])
+        np.cumsum(np.bincount(grp[ord_i], minlength=n_groups), out=offs[1:])
         return (
-            Rows(np.ascontiguousarray(dst[ord_idx], dtype=np.int32), offsets=offs),
-            Rows(np.ascontiguousarray(oc[ord_idx], dtype=np.int32), offsets=offs),
-            Rows(np.ascontiguousarray(tp[ord_idx], dtype=np.int32), offsets=offs),
+            Rows(
+                np.ascontiguousarray(active_child_dst[mask][ord_i], dtype=np.int32),
+                offsets=offs,
+            ),
+            Rows(
+                np.ascontiguousarray(active_child_oct[mask][ord_i], dtype=np.int32),
+                offsets=offs,
+            ),
+            Rows(
+                np.ascontiguousarray((p_loc - grp * tp_w)[ord_i], dtype=np.int32),
+                offsets=offs,
+            ),
         )
 
-    m_dst, m_oct, m_tp = _pack_slots(active_child_parent < n_main, 0, n_g, tile_p)
-    r_dst, r_oct, r_tp = _pack_slots(active_child_parent >= n_main, n_main, n_rem, 1)
-    return m_dst, m_oct, m_tp, r_dst, r_oct, r_tp
+    return (
+        *_pack(active_child_parent < n_main, 0, n_g, tile_p),
+        *_pack(active_child_parent >= n_main, n_main, n_parents - n_main, 1),
+    )
 
 
 def _mirror_exp_hierarchy_plan(queue: Any, hplan: Any) -> _ExpHierarchyHost:
-    cached = getattr(hplan, "_native_c_host", None)
-    if cached is not None:
+    """Build and cache host mirror of ``_LevelHierarchyPlan``."""
+    if (cached := getattr(hplan, "_native_c_host", None)) is not None:
         return cached
-    child_valid = _h_arr(queue, hplan.child_valid_dev)
-    child_ids = _h_arr(queue, hplan.child_ids_dev)
+    f = _mirror_fields(
+        queue,
+        hplan,
+        (
+            "child_ids",
+            "child_valid",
+            "parent_local_ids",
+            "active_child_parent",
+            "active_child_oct",
+            "active_child_dst",
+            "t_m2m",
+            "t_l2l_val",
+            "t_l2l_row",
+        ),
+    )
     n_parents = int(hplan.n_parents)
     use_rsr = bool(getattr(hplan, "use_rsr_m2m", False))
     rsr_raw = getattr(hplan, "rsr_ops", None)
     rsr_host = (
-        _mirror_exp_rsr_ops(rsr_raw, np.dtype(child_valid.dtype))
+        _mirror_exp_rsr_ops(rsr_raw, np.dtype(f["child_valid"].dtype))
         if (use_rsr and rsr_raw is not None)
         else None
     )
-    active_child_parent = _h_arr(queue, hplan.active_child_parent_dev)
-    active_child_oct = _h_arr(queue, hplan.active_child_oct_dev)
-    active_child_dst = _h_arr(queue, hplan.active_child_dst_dev)
-    par_child_dst: Rows | None = None
-    par_child_oct: Rows | None = None
+    par_child_dst = par_child_oct = None
     if use_rsr and n_parents > 0:
-        order_p = np.argsort(active_child_parent, kind="stable")
-        p_sorted = active_child_parent[order_p]
-        cnts = np.bincount(p_sorted, minlength=n_parents)
+        ord_p = np.argsort(f["active_child_parent"], kind="stable")
         offs = np.zeros(n_parents + 1, dtype=np.int32)
-        np.cumsum(cnts, out=offs[1:])
+        np.cumsum(
+            np.bincount(f["active_child_parent"][ord_p], minlength=n_parents),
+            out=offs[1:],
+        )
         par_child_dst = Rows(
-            np.ascontiguousarray(active_child_dst[order_p], dtype=np.int32),
+            np.ascontiguousarray(f["active_child_dst"][ord_p], dtype=np.int32),
             offsets=offs,
         )
         par_child_oct = Rows(
-            np.ascontiguousarray(active_child_oct[order_p], dtype=np.int32),
+            np.ascontiguousarray(f["active_child_oct"][ord_p], dtype=np.int32),
             offsets=offs,
         )
     host = _ExpHierarchyHost(
         n_parents=n_parents,
         n_active_children=int(hplan.n_active_children),
-        child_ids=child_ids,
-        child_valid=child_valid,
-        parent_local_ids=_h_arr(queue, hplan.parent_local_ids_dev),
-        active_child_parent=active_child_parent,
-        active_child_oct=active_child_oct,
-        active_child_dst=active_child_dst,
-        t_m2m=_h_arr(queue, hplan.t_m2m_dev),
-        t_l2l_val=_h_arr(queue, hplan.t_l2l_val_dev),
-        t_l2l_row=_h_arr(queue, hplan.t_l2l_row_dev),
         use_rsr_m2m=use_rsr,
         rsr_ops=rsr_host,
         par_child_dst=par_child_dst,
         par_child_oct=par_child_oct,
-        cyclic_slot_cache=(
-            {} if (use_rsr and rsr_host is not None and rsr_host.is_cyclic) else None
-        ),
+        cyclic_slot_cache={}
+        if (use_rsr and rsr_host is not None and rsr_host.is_cyclic)
+        else None,
+        **f,
     )
     with contextlib.suppress(Exception):
         object.__setattr__(hplan, "_native_c_host", host)

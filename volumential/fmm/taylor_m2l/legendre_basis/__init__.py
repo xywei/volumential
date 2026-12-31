@@ -60,7 +60,6 @@ from volumential.fmm.taylor_m2l.legendre_basis._collocation_svd import (
     _collocation_for_basis as _collocation_for_basis,
     _collocation_nodes_and_pinv as _collocation_nodes_and_pinv,
     _collocation_nodes_and_pinv_general as _collocation_nodes_and_pinv_general,
-    _compress_cone_pair_svd_unblocked as _compress_cone_pair_svd_unblocked,
     _kernel_has_axis_refl_symmetry as _kernel_has_axis_refl_symmetry,
     _resolve_source_basis as _resolve_source_basis,
     build_legendre_m2l_matrices,
@@ -115,6 +114,9 @@ from volumential.fmm.taylor_m2l.operators import (
     TaylorQuadratureRule as TaylorQuadratureRule,
     _rotate_parsed_kernel_for_axis as _rotate_parsed_kernel_for_axis,
 )
+from volumential.fmm.taylor_m2l.operators._svd import (
+    _compress_cone_pair_svd_unblocked as _compress_cone_pair_svd_unblocked,
+)
 
 
 #: Expansion order threshold above which ``basis_kind="auto"`` selects Legendre.
@@ -160,9 +162,9 @@ __all__ = [
 
 for _export_name in __all__:
     _export_obj = globals().get(_export_name)
-    if _export_obj is not None and getattr(
-        _export_obj, "__module__", ""
-    ).startswith(f"{__name__}."):
+    if _export_obj is not None and getattr(_export_obj, "__module__", "").startswith(
+        f"{__name__}."
+    ):
         with contextlib.suppress(AttributeError, TypeError):
             _export_obj.__module__ = __name__
 del _export_name, _export_obj, contextlib

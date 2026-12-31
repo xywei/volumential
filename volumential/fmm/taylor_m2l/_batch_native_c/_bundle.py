@@ -1,13 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Single-``cc`` :class:`~loopty.StageBundle` compiler for batched ``TaylorM2L``.
-
-Lifts natural single-RHS ``@kernel``s onto runtime ``K`` or compile-time AVX-512
-``tile_k`` (``4``, ``8``, ``16``) via :meth:`~loopty.Schedule.batch` and
-:meth:`~loopty.Schedule.split` (``tail="peel"``), compiling each solver family
-(pack/unpack, far-field M2L/P2M/M2M/L2L/L2P/List34, PDE-conforming List 1) into
-one cached shared library per family with **1 ``cc`` invocation** and automatic
-scoped x86 MXCSR FTZ+DAZ via :meth:`~loopty.Schedule.with_ftz`.
-"""
+"""Single-``cc`` :class:`~loopty.StageBundle` compiler for batched ``TaylorM2L``."""
 
 from __future__ import annotations
 
@@ -24,50 +16,12 @@ from volumential._runtime.native_c_backend import (
     find_c_compiler,
 )
 from volumential.fmm._exp_m2l_native_c._bundle import _BundledCKernel, _with_c_opts
-from volumential.fmm.taylor_m2l._batch_native_c._kernels_far import (
-    _nb_rhs,
-    _taylor_dense_matvec_single,
-    _taylor_e2e_merge_single,
-    _taylor_e2e_precomp_csr_single,
-    _taylor_e2e_precomp_fp16_csr_single,
-    _taylor_e2e_split_y_single,
-    _taylor_e2e_split_z_single,
-    _taylor_e2t_azimuthal_single,
-    _taylor_e2t_radial_cone_single,
-    _taylor_gather_leaf_single,
-    _taylor_l2l_apply_wh_single,
-    _taylor_l2p_single,
-    _taylor_list34_csr_single,
-    _taylor_m2m_apply_wh_single,
-    _taylor_monopole_csr_single,
-    _taylor_octant_wh_bwd_single,
-    _taylor_octant_wh_fwd_single,
-    _taylor_p2m_single,
-    _taylor_scatter_pot_single,
-    _taylor_sparse_apply_single,
-    _taylor_svd_m2l_csr_single,
-    _taylor_t2e_azimuthal_single,
-    _taylor_t2e_radial_cone_single,
-    taylor_batch_extract_modes_scaled_to_k_minor_cpu_kernel,
-    taylor_batch_extract_modes_to_k_minor_cpu_kernel,
-    taylor_batch_gather_to_k_major_cpu_kernel,
-    taylor_batch_pack_leading_perm_cpu_kernel,
-    taylor_batch_pack_trailing_perm_cpu_kernel,
-    taylor_batch_transpose_cpu_kernel,
-    taylor_batch_unpack_leading_perm_cpu_kernel,
+from volumential.fmm.taylor_m2l import kernels as _tk
+from volumential.fmm.taylor_m2l._batch_native_c import (
+    _kernels_far as _kf,
+    _kernels_pde as _kp,
 )
-from volumential.fmm.taylor_m2l._batch_native_c._kernels_pde import (
-    _taylor_add_disp_single,
-    _taylor_box_disp_mass_single,
-    _taylor_compressed_list1_csr_single,
-    _taylor_octant_butterfly_single,
-    _taylor_orbit_apply_single,
-    _taylor_orbit_pack_single,
-    _taylor_parity_matvec_bscale_single,
-    _taylor_parity_matvec_single,
-    _taylor_stream_step_single,
-    _taylor_svd_proj_single,
-)
+from volumential.fmm.taylor_m2l._native_c import _kernels as _nk
 
 
 _TILED_K_VALUES = (4, 8, 16)
@@ -78,556 +32,207 @@ def _is_tiled_k(n_rhs: int) -> bool:
     return int(n_rhs) in _TILED_K_VALUES
 
 
+def _tile_k_for(n_rhs: int) -> int | None:
+    """Return compile-time tile width if *n_rhs* is tiled, else ``None``."""
+    return int(n_rhs) if _is_tiled_k(n_rhs) else None
+
+
 def _list1_tile_ph(dt: np.dtype[Any], tile_k: int) -> tuple[int, int]:
     """Select ``(tile_p, tile_h)`` fitting ``tile_p * tile_h * n_vec`` in ZMMs."""
-    is_f64 = np.dtype(dt) == np.dtype(np.float64)
-    if is_f64 and tile_k == 16:
+    f64 = np.dtype(dt) == np.dtype(np.float64)
+    if f64 and tile_k == 16:
         return (2, 4)
-    if (is_f64 and tile_k == 8) or (not is_f64 and tile_k == 16):
-        return (4, 4)
-    return (4, 8)
-
-
-def _batch_size(tile_k: int | None) -> Any:
-    """Return compile-time ``tile_k`` or runtime symbolic ``_nb_rhs``."""
-    return int(tile_k) if tile_k is not None else _nb_rhs
+    return (4, 4) if (f64 and tile_k == 8) or (not f64 and tile_k == 16) else (4, 8)
 
 
 def _dt_tag(dt: np.dtype[Any]) -> str:
+    """Return short dtype tag for bundle names."""
     return "f32" if np.dtype(dt) == np.dtype(np.float32) else "f64"
 
 
-# ---------------------------------------------------------------------------
-# Schedule Builders via Schedule.batch + Schedule.split(tail="peel") + with_ftz
-# ---------------------------------------------------------------------------
+def _dt_tk(dt_str: str, tile_k: int | None) -> tuple[np.dtype[Any], int | None, str]:
+    """Normalize ``(dt, tile_k, name_suffix)`` for bundle cache keys."""
+    dt = np.dtype(dt_str)
+    tk = int(tile_k) if tile_k is not None else None
+    return dt, tk, f"{_dt_tag(dt)}_{f'k{tk}' if tk is not None else 'kd'}"
 
 
-def _build_b_transpose_sched(dt: np.dtype[Any]) -> Schedule:
-    k = taylor_batch_transpose_cpu_kernel.specialize(T_val_b=dt, T_out_b=dt)
-    return _with_c_opts(Schedule(k, target="c").parallel(k.i).simd(k.j))
+def _spec_dtypes(
+    kern: Any, val_dt: np.dtype[Any] | None, out_dt: np.dtype[Any] | None = None,
+    **kw: Any,
+) -> Any:
+    """Specialize *kern* dtype parameters across canonical/CPU/batch conventions."""
+    if val_dt is not None:
+        odt = val_dt if out_dt is None else out_dt
+        dp = getattr(kern, "unbound_type_params", ())
+        dnames = {getattr(p, "name", str(p)) for p in dp}
+        for nm in ("T_val", "T_mat", "T_val_c", "T_mat_c", "T_val_b", "T_mat_b"):
+            if nm in dnames and nm not in kw:
+                kw[nm] = val_dt
+        for nm in ("T_out", "T_out_c", "T_out_b"):
+            if nm in dnames and nm not in kw:
+                kw[nm] = odt
+    return kern.specialize(**kw) if kw else kern
 
 
-def _build_b_pack_lead_perm_sched(dt: np.dtype[Any]) -> Schedule:
-    k = taylor_batch_pack_leading_perm_cpu_kernel.specialize(T_val_b=dt, T_out_b=dt)
-    return _with_c_opts(Schedule(k, target="c").parallel(k.i).simd(k.k))
+_DIRECT: dict[str, tuple[Any, str, str | None]] = {
+    "transpose": (_kf.taylor_batch_transpose_cpu_kernel, "i", "j"),
+    "pack_lead_perm": (_kf.taylor_batch_pack_leading_perm_cpu_kernel, "i", "k"),
+    "pack_trail_perm": (_kf.taylor_batch_pack_trailing_perm_cpu_kernel, "i", "k"),
+    "unpack_lead_perm": (_kf.taylor_batch_unpack_leading_perm_cpu_kernel, "i", None),
+    "gather_k_major": (_kf.taylor_batch_gather_to_k_major_cpu_kernel, "b", "q"),
+    "extract_plain": (
+        _kf.taylor_batch_extract_modes_to_k_minor_cpu_kernel, "b", "k"
+    ),
+    "extract_scaled": (
+        _kf.taylor_batch_extract_modes_scaled_to_k_minor_cpu_kernel, "b", "k"
+    ),
+}
+
+# Batched: (kernel, shared_str[, par_axis[, batch_axis[, peel_mode]]])
+_BATCH: dict[str, tuple[Any, ...]] = {
+    "gather_leaf": (_tk.taylor_gather_box_weights_kernel, "box_gidx"),
+    "scatter_pot": (_tk.taylor_scatter_box_pot_kernel, "box_gidx"),
+    "p2m": (_nk.taylor_p2m_contig_cpu_kernel, "box_gidx p2m_mat_t dst_idx"),
+    "wh_fwd": (
+        _tk.taylor_octant_wh_forward_kernel, "child_ids child_valid wh_signs",
+        "p", "rhs",
+    ),
+    "m2m": (_tk.taylor_m2m_apply_wh_kernel, "t_m2m par_xor dst_parent", "p"),
+    "l2l": (
+        _tk.taylor_l2l_apply_wh_kernel, "src_parent t_l2l_val t_l2l_row", "p", "rhs"
+    ),
+    "wh_bwd": (
+        _tk.taylor_octant_wh_backward_kernel,
+        "wh_signs child_parent_idx child_oct child_dst", "i", "rhs",
+    ),
+    "l2p": (_nk.taylor_l2p_contig_cpu_kernel, "src_idx l2p_mat_t box_gidx"),
+    "sparse": (_nk.taylor_sparse_apply_cpu_kernel, "w_val w_col", "b", "rhs"),
+    "t2e_rad": (_kf._taylor_t2e_radial_cone_single, "lam2 t2e_lm t2e_lm_srho"),
+    "t2e_az": (
+        _kf._taylor_t2e_azimuthal_single,
+        "ring_mode_idx even_ch_idx odd_ch_idx az_ev_t az_od_t",
+    ),
+    "e2e_precomp": (
+        _nk.taylor_e2e_precomp_csr_cpu_kernel,
+        "phi_re phi_im pair_sbox pair_cid", "t", "k", "mu",
+    ),
+    "e2e_fp16": (
+        _nk.taylor_e2e_precomp_fp16_csr_cpu_kernel,
+        "phi_re phi_im pair_sbox pair_cid", "t", "k", "mu",
+    ),
+    "monopole": (
+        _tk.taylor_biharmonic_monopole_csr_kernel, "pair_sbox zero_mode", "t"
+    ),
+    "e2e_merge": (
+        _nk.taylor_e2e_merge_cpu_kernel, "slab_children slab_valid sh_re sh_im", "sl"
+    ),
+    "e2e_split_z": (
+        _tk.taylor_e2e_split_z_kernel,
+        "tgt_slab0 tgt_slab1 tgt_has1 tgt_use_decay0 tgt_xy_id "
+        "decay_one xy_re xy_im", "t",
+    ),
+    "e2e_split_y": (
+        _tk.taylor_e2e_split_y_kernel, "tgt_slab tgt_x_id x_re x_im", "t"
+    ),
+    "e2t_az": (
+        _kf._taylor_e2t_azimuthal_single,
+        "ring_mode_idx even_m_idx odd_m_idx "
+        "az_c_ev_t az_s_ev_t az_c_od_t az_s_od_t",
+    ),
+    "e2t_rad": (_kf._taylor_e2t_radial_cone_single, "e2t_w0 e2t_w1"),
+    "dense": (_tk.taylor_dense_matvec_kernel, "mat_t"),
+    "svd_m2l": (
+        _nk.taylor_svd_m2l_csr_cpu_kernel,
+        "c_quad_t u_sgn_lut v_sgn_lut cid_qid cid_fxy pair_sbox pair_cid", "t",
+    ),
+    "list34": (
+        _tk.taylor_list34_csr_cpu_kernel,
+        "case_mats_t pair_sbox pair_case pair_scale dst_idx", "t",
+    ),
+    "parity": (_kp._taylor_parity_matvec_single, "mat_vals col_idx src_idx dst_idx"),
+    "parity_bscale": (
+        _kp._taylor_parity_matvec_bscale_single,
+        "mat_vals col_idx src_idx dst_idx box_scale",
+    ),
+    "butterfly": (
+        _kp._taylor_octant_butterfly_single, "node_oct_idx node_par_signs tgt_gidx"
+    ),
+    "box_disp_mass": (_kp._taylor_box_disp_mass_single, "disp_w_src box_scale"),
+    "add_disp": (_kp._taylor_add_disp_single, "pair_sbox", "ti"),
+    "orbit_pack": (
+        _kp._taylor_orbit_pack_single, "src_perm src_sgn sbox_idx scale", "p"
+    ),
+    "orbit_apply": (
+        _kp._taylor_orbit_apply_single, "t_orb tgt_sgn tbox_idx", "p", "k", "l1h"
+    ),
+    "svd_proj": (_kp._taylor_svd_proj_single, "u_mat", "p", "k", "l1r"),
+    "stream_step": (
+        _kp._taylor_stream_step_single, "t_case sbox_idx tbox_idx scale",
+        "p", "k", "l1h",
+    ),
+    "compressed_l1": (
+        _kp._taylor_compressed_list1_csr_single,
+        "t_cases pair_sbox pair_cid pair_scale", "ti", "k", "cl1",
+    ),
+}
 
 
-def _build_b_pack_trail_perm_sched(dt: np.dtype[Any]) -> Schedule:
-    k = taylor_batch_pack_trailing_perm_cpu_kernel.specialize(T_val_b=dt, T_out_b=dt)
-    return _with_c_opts(Schedule(k, target="c").parallel(k.i).simd(k.k))
-
-
-def _build_b_unpack_lead_perm_sched(dt: np.dtype[Any]) -> Schedule:
-    k = taylor_batch_unpack_leading_perm_cpu_kernel.specialize(
-        T_val_b=dt, T_out_b=dt
-    )
-    return _with_c_opts(Schedule(k, target="c").parallel(k.i))
-
-
-def _build_b_gather_k_major_sched(dt: np.dtype[Any]) -> Schedule:
-    k = taylor_batch_gather_to_k_major_cpu_kernel.specialize(T_val_b=dt, T_out_b=dt)
-    return _with_c_opts(Schedule(k, target="c").parallel(k.b).simd(k.q))
-
-
-def _build_b_extract_k_minor_sched(dt: np.dtype[Any], use_scale: bool) -> Schedule:
-    if use_scale:
-        k = taylor_batch_extract_modes_scaled_to_k_minor_cpu_kernel.specialize(
-            T_val_b=dt, T_mat_b=dt, T_out_b=dt
-        )
-    else:
-        k = taylor_batch_extract_modes_to_k_minor_cpu_kernel.specialize(
-            T_val_b=dt, T_out_b=dt
-        )
-    return _with_c_opts(Schedule(k, target="c").parallel(k.b).simd(k.k))
-
-
-def _build_b_gather_leaf_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
+def _sched(
+    name: str, dt: np.dtype[Any] | None, tk: int | None = None, *,
+    out_dt: np.dtype[Any] | None = None, acc: bool | None = None,
+    tmu: int | None = None,
 ) -> Schedule:
-    k = _taylor_gather_leaf_single.specialize(T_val_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k", _batch_size(tile_k), layout="trailing", shared_arrays={"box_gidx"}
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_scatter_pot_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_scatter_pot_single.specialize(T_val_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k", _batch_size(tile_k), layout="trailing", shared_arrays={"box_gidx"}
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_p2m_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_p2m_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"box_gidx", "p2m_mat_t", "dst_idx"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
+    """Build one schedule from ``_DIRECT`` or ``_BATCH``."""
+    if name in _DIRECT:
+        kern, par, simd = _DIRECT[name]
+        k = _spec_dtypes(kern, dt)
+        s = Schedule(k, target="c").parallel(getattr(k, par))
+        return _with_c_opts(s.simd(getattr(k, simd)) if simd else s)
+    spec = _BATCH[name]
+    kern, sh_s = spec[0], spec[1]
+    par = spec[2] if len(spec) > 2 else "b"
+    bax = spec[3] if len(spec) > 3 else "k"
+    pm = spec[4] if len(spec) > 4 else None
+    akw = {} if acc is None else {"accumulate": acc}
+    k = _spec_dtypes(kern, dt, out_dt, **akw)
+    bsize = int(tk) if tk is not None else _kf._nb_rhs
+    kb = k.batch(bax, bsize, layout="trailing", shared_arrays=set(sh_s.split()))
+    s = Schedule(kb, target="c").parallel(getattr(kb, par))
+    peel: tuple[str, int] | None = None
+    if pm == "mu" and tmu is not None and tk is not None:
+        peel = ("mu", int(tmu))
+    elif pm in ("l1h", "l1r") and tk is not None:
+        assert dt is not None
+        peel = ("h" if pm == "l1h" else "r", _list1_tile_ph(dt, int(tk))[1])
+    elif pm == "cl1" and tk is not None:
+        peel = ("h", 8)
+    if peel is not None:
+        lp = getattr(kb, peel[0])
+        s = s.split(lp, peel[1], tail="peel")
+        if pm == "mu":
+            s = s.interchange(lp.outer, kb.j)
+        s = s.unroll(lp.inner)
+    return _with_c_opts(s.simd(getattr(kb, bax)))
 
 
 def _build_b_p2m_tiled_sched(dt: np.dtype[Any], tile_k: int) -> Schedule:
     """Build compile-time ``tile_k`` batched P2M schedule."""
-    return _build_b_p2m_sched(dt, int(tile_k))
-
-
-def _build_b_wh_fwd_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_octant_wh_fwd_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"child_ids", "child_valid", "wh_signs"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.p).simd(kb.k))
-
-
-def _build_b_m2m_sched(
-    dt: np.dtype[Any], accumulate: bool = True, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_m2m_apply_wh_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"t_m2m_t", "par_xor_t", "dst_parent"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.p).simd(kb.k))
-
-
-def _build_b_l2l_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_l2l_apply_wh_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"src_parent", "t_l2l_val", "t_l2l_row"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.p).simd(kb.k))
-
-
-def _build_b_wh_bwd_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_octant_wh_bwd_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"wh_signs", "child_parent_idx", "child_oct", "child_dst"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.i).simd(kb.k))
-
-
-def _build_b_l2p_sched(
-    dt: np.dtype[Any], accumulate: bool = True, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_l2p_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"src_idx", "l2p_mat_t", "box_gidx"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
+    return _sched("p2m", dt, int(tile_k))
 
 
 def _build_b_l2p_tiled_sched(
     dt: np.dtype[Any], tile_k: int, accumulate: bool = True
 ) -> Schedule:
     """Build compile-time ``tile_k`` batched L2P schedule."""
-    return _build_b_l2p_sched(dt, bool(accumulate), int(tile_k))
-
-
-def _build_b_sparse_sched(
-    dt: np.dtype[Any], accumulate: bool, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_sparse_apply_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"w_val_t", "w_col_t"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_t2e_rad_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_t2e_radial_cone_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"lam2", "t2e_lm", "t2e_lm_srho"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_t2e_az_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_t2e_azimuthal_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={
-            "ring_mode_idx",
-            "even_ch_idx",
-            "odd_ch_idx",
-            "az_ev_t",
-            "az_od_t",
-        },
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_e2e_precomp_sched(
-    dt: np.dtype[Any], tile_mu: int | None = None, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_e2e_precomp_csr_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"phi_re", "phi_im", "pair_sbox", "pair_cid"},
-    )
-    sched = Schedule(kb, target="c").parallel(kb.t)
-    if tile_mu is not None and tile_k is not None:
-        sched = (
-            sched.split(kb.mu, int(tile_mu), tail="peel")
-            .interchange(kb.mu.outer, kb.j)
-            .unroll(kb.mu.inner)
-        )
-    return _with_c_opts(sched.simd(kb.k))
+    return _sched("l2p", dt, int(tile_k), acc=accumulate)
 
 
 def _build_b_e2e_precomp_tiled_sched(
     dt: np.dtype[Any], tile_mu: int, tile_k: int
 ) -> Schedule:
     """Build peeled register-tiled ``(tile_mu, tile_k)`` precomputed E2E schedule."""
-    return _build_b_e2e_precomp_sched(dt, int(tile_mu), int(tile_k))
-
-
-def _build_b_e2e_fp16_sched(
-    tile_mu: int | None = None, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_e2e_precomp_fp16_csr_single
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"phi_re", "phi_im", "pair_sbox", "pair_cid"},
-    )
-    sched = Schedule(kb, target="c").parallel(kb.t)
-    if tile_mu is not None and tile_k is not None:
-        sched = (
-            sched.split(kb.mu, int(tile_mu), tail="peel")
-            .interchange(kb.mu.outer, kb.j)
-            .unroll(kb.mu.inner)
-        )
-    return _with_c_opts(sched.simd(kb.k))
-
-
-def _build_b_monopole_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_monopole_csr_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"pair_sbox", "zero_mode"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.t).simd(kb.k))
-
-
-def _build_b_e2e_merge_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_e2e_merge_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"slab_children", "slab_valid", "sh_re", "sh_im"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.sl).simd(kb.k))
-
-
-def _build_b_e2e_split_z_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_e2e_split_z_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={
-            "tgt_slab0",
-            "tgt_slab1",
-            "tgt_has1",
-            "tgt_use_decay0",
-            "tgt_xy_id",
-            "decay_one",
-            "xy_re",
-            "xy_im",
-        },
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.t).simd(kb.k))
-
-
-def _build_b_e2e_split_y_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_e2e_split_y_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"tgt_slab", "tgt_x_id", "x_re", "x_im"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.t).simd(kb.k))
-
-
-def _build_b_e2t_az_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_e2t_azimuthal_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={
-            "ring_mode_idx",
-            "even_m_idx",
-            "odd_m_idx",
-            "az_c_ev_t",
-            "az_s_ev_t",
-            "az_c_od_t",
-            "az_s_od_t",
-        },
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_e2t_rad_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_e2t_radial_cone_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"e2t_w0", "e2t_w1"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_dense_matvec_sched(
-    dt: np.dtype[Any], accumulate: bool, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_dense_matvec_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch("k", _batch_size(tile_k), layout="trailing", shared_arrays={"mat"})
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_svd_m2l_sched(dt: np.dtype[Any], tile_k: int | None = None) -> Schedule:
-    k = _taylor_svd_m2l_csr_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={
-            "c_quad",
-            "u_sgn_lut",
-            "v_sgn_lut",
-            "cid_qid",
-            "cid_fxy",
-            "pair_sbox",
-            "pair_cid",
-        },
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.t).simd(kb.k))
-
-
-def _build_b_list34_sched(
-    dt: np.dtype[Any], accumulate: bool, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_list34_csr_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={
-            "case_mats",
-            "pair_sbox",
-            "pair_case",
-            "pair_scale",
-            "dst_idx",
-        },
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.t).simd(kb.k))
-
-
-# --- PDE-conforming List-1 schedules ---
-
-
-def _build_b_parity_matvec_sched(
-    val_dt: np.dtype[Any],
-    out_dt: np.dtype[Any],
-    accumulate: bool,
-    use_box_scale: bool,
-    tile_k: int | None = None,
-) -> Schedule:
-    if use_box_scale:
-        k = _taylor_parity_matvec_bscale_single.specialize(
-            T_val_b=val_dt,
-            T_mat_b=val_dt,
-            T_out_b=out_dt,
-            accumulate=bool(accumulate),
-        )
-        shared = {"mat_vals", "col_idx", "src_idx", "dst_idx", "box_scale"}
-    else:
-        k = _taylor_parity_matvec_single.specialize(
-            T_val_b=val_dt,
-            T_mat_b=val_dt,
-            T_out_b=out_dt,
-            accumulate=bool(accumulate),
-        )
-        shared = {"mat_vals", "col_idx", "src_idx", "dst_idx"}
-    kb = k.batch("k", _batch_size(tile_k), layout="trailing", shared_arrays=shared)
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_octant_butterfly_sched(
-    val_dt: np.dtype[Any],
-    out_dt: np.dtype[Any],
-    accumulate: bool,
-    tile_k: int | None = None,
-) -> Schedule:
-    k = _taylor_octant_butterfly_single.specialize(
-        T_val_b=val_dt, T_mat_b=val_dt, T_out_b=out_dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"node_oct_idx", "node_par_signs", "tgt_gidx"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_box_disp_mass_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_box_disp_mass_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"disp_w_src", "box_scale"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.b).simd(kb.k))
-
-
-def _build_b_add_disp_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_add_disp_single.specialize(T_val_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k", _batch_size(tile_k), layout="trailing", shared_arrays={"pair_sbox"}
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.ti).simd(kb.k))
-
-
-def _build_b_orbit_pack_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_orbit_pack_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"src_perm", "src_sgn", "sbox_idx", "scale"},
-    )
-    return _with_c_opts(Schedule(kb, target="c").parallel(kb.p).simd(kb.k))
-
-
-def _build_b_orbit_apply_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_orbit_apply_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"t_orb", "tgt_sgn", "tbox_idx"},
-    )
-    sched = Schedule(kb, target="c").parallel(kb.p)
-    if tile_k is not None:
-        _, th = _list1_tile_ph(dt, int(tile_k))
-        sched = sched.split(kb.h, th, tail="peel").unroll(kb.h.inner)
-    return _with_c_opts(sched.simd(kb.k))
-
-
-def _build_b_svd_proj_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_svd_proj_single.specialize(T_val_b=dt, T_mat_b=dt, T_out_b=dt)
-    kb = k.batch(
-        "k", _batch_size(tile_k), layout="trailing", shared_arrays={"u_mat"}
-    )
-    sched = Schedule(kb, target="c").parallel(kb.p)
-    if tile_k is not None:
-        _, tr = _list1_tile_ph(dt, int(tile_k))
-        sched = sched.split(kb.r, tr, tail="peel").unroll(kb.r.inner)
-    return _with_c_opts(sched.simd(kb.k))
-
-
-def _build_b_stream_step_sched(
-    dt: np.dtype[Any], accumulate: bool, tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_stream_step_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt, accumulate=bool(accumulate)
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"t_case", "sbox_idx", "tbox_idx", "scale"},
-    )
-    sched = Schedule(kb, target="c").parallel(kb.p)
-    if tile_k is not None:
-        _, th = _list1_tile_ph(dt, int(tile_k))
-        sched = sched.split(kb.h, th, tail="peel").unroll(kb.h.inner)
-    return _with_c_opts(sched.simd(kb.k))
-
-
-def _build_b_compressed_list1_sched(
-    dt: np.dtype[Any], tile_k: int | None = None
-) -> Schedule:
-    k = _taylor_compressed_list1_csr_single.specialize(
-        T_val_b=dt, T_mat_b=dt, T_out_b=dt
-    )
-    kb = k.batch(
-        "k",
-        _batch_size(tile_k),
-        layout="trailing",
-        shared_arrays={"t_cases", "pair_sbox", "pair_cid", "pair_scale"},
-    )
-    sched = Schedule(kb, target="c").parallel(kb.ti)
-    if tile_k is not None:
-        sched = sched.split(kb.h, 8, tail="peel").unroll(kb.h.inner)
-    return _with_c_opts(sched.simd(kb.k))
+    return _sched("e2e_precomp", dt, int(tile_k), tmu=int(tile_mu))
 
 
 def all_taylor_batch_native_c_schedules(
@@ -636,168 +241,111 @@ def all_taylor_batch_native_c_schedules(
     """Return every batched Native-C ``Schedule`` for formal ISL gates."""
     dt = np.dtype(dtype)
     tk = 16 if dt == np.dtype(np.float32) else 8
-    out: list[Schedule] = [
-        _build_b_transpose_sched(dt),
-        _build_b_pack_lead_perm_sched(dt),
-        _build_b_pack_trail_perm_sched(dt),
-        _build_b_unpack_lead_perm_sched(dt),
-        _build_b_gather_k_major_sched(dt),
-        _build_b_extract_k_minor_sched(dt, False),
-        _build_b_extract_k_minor_sched(dt, True),
-        _build_b_gather_leaf_sched(dt),
-        _build_b_scatter_pot_sched(dt),
-        _build_b_p2m_sched(dt),
-        _build_b_p2m_tiled_sched(dt, tk),
-        _build_b_wh_fwd_sched(dt),
-        _build_b_m2m_sched(dt, True),
-        _build_b_m2m_sched(dt, True, tk),
-        _build_b_l2l_sched(dt),
-        _build_b_wh_bwd_sched(dt),
-        _build_b_l2p_sched(dt, True),
-        _build_b_l2p_tiled_sched(dt, tk, True),
-        _build_b_sparse_sched(dt, False),
-        _build_b_sparse_sched(dt, True, tk),
-        _build_b_t2e_rad_sched(dt),
-        _build_b_t2e_rad_sched(dt, tk),
-        _build_b_t2e_az_sched(dt),
-        _build_b_t2e_az_sched(dt, tk),
-        _build_b_e2e_precomp_sched(dt),
-        _build_b_e2e_precomp_tiled_sched(dt, 8, tk),
-        _build_b_e2e_fp16_sched(),
-        _build_b_e2e_fp16_sched(8, tk),
-        _build_b_monopole_sched(dt),
-        _build_b_e2e_merge_sched(dt, tk),
-        _build_b_e2e_split_z_sched(dt, tk),
-        _build_b_e2e_split_y_sched(dt, tk),
-        _build_b_e2t_az_sched(dt, tk),
-        _build_b_e2t_rad_sched(dt, tk),
-        _build_b_dense_matvec_sched(dt, False, tk),
-        _build_b_svd_m2l_sched(dt, tk),
-        _build_b_list34_sched(dt, False),
-        _build_b_list34_sched(dt, True),
-        _build_b_parity_matvec_sched(dt, dt, False, False, tk),
-        _build_b_parity_matvec_sched(dt, dt, True, False, tk),
-        _build_b_parity_matvec_sched(dt, dt, False, True, tk),
-        _build_b_octant_butterfly_sched(dt, dt, False, tk),
-        _build_b_octant_butterfly_sched(dt, dt, True, tk),
-        _build_b_box_disp_mass_sched(dt),
-        _build_b_add_disp_sched(dt),
-        _build_b_orbit_pack_sched(dt, tk),
-        _build_b_orbit_apply_sched(dt, tk),
-        _build_b_svd_proj_sched(dt, tk),
-        _build_b_stream_step_sched(dt, False, tk),
-        _build_b_stream_step_sched(dt, True, tk),
-        _build_b_compressed_list1_sched(dt, tk),
-    ]
-    return tuple(out)
+    plain_d = (
+        "gather_leaf", "scatter_pot", "p2m", "wh_fwd", "l2l", "wh_bwd",
+        "t2e_rad", "t2e_az", "monopole", "box_disp_mass", "add_disp",
+    )
+    plain_t = (
+        "p2m", "t2e_rad", "t2e_az", "e2e_merge", "e2e_split_z", "e2e_split_y",
+        "e2t_az", "e2t_rad", "svd_m2l", "orbit_pack", "orbit_apply",
+        "svd_proj", "compressed_l1",
+    )
+    return (
+        *(_sched(n, dt) for n in _DIRECT),
+        *(_sched(n, dt) for n in plain_d),
+        *(_sched(n, dt, tk) for n in plain_t),
+        _sched("m2m", dt, acc=True), _sched("m2m", dt, tk, acc=True),
+        _sched("l2p", dt, acc=True), _sched("l2p", dt, tk, acc=True),
+        _sched("sparse", dt, acc=False), _sched("sparse", dt, tk, acc=True),
+        _sched("e2e_precomp", dt), _sched("e2e_precomp", dt, tk, tmu=8),
+        _sched("e2e_fp16", None), _sched("e2e_fp16", None, tk, tmu=8),
+        _sched("dense", dt, tk, acc=False),
+        _sched("list34", dt, acc=False), _sched("list34", dt, acc=True),
+        _sched("parity", dt, tk, out_dt=dt, acc=False),
+        _sched("parity", dt, tk, out_dt=dt, acc=True),
+        _sched("parity_bscale", dt, tk, out_dt=dt, acc=False),
+        _sched("butterfly", dt, tk, out_dt=dt, acc=False),
+        _sched("butterfly", dt, tk, out_dt=dt, acc=True),
+        _sched("stream_step", dt, tk, acc=False),
+        _sched("stream_step", dt, tk, acc=True),
+    )
 
-
-# ---------------------------------------------------------------------------
-# Single-cc Solver-Family StageBundles (1 cc invocation per family)
-# ---------------------------------------------------------------------------
 
 _BATCH_BUNDLE_LOCK = threading.Lock()
 _BATCH_BUNDLE_CACHE: dict[tuple[Any, ...], dict[str, _BundledCKernel]] = {}
 
 
 def _compile_batch_bundle(
-    cache_key: tuple[Any, ...],
-    bundle_name: str,
-    build_stages: Callable[[], Mapping[str, Schedule]],
+    key: tuple[Any, ...], name: str, build: Callable[[], Mapping[str, Schedule]]
 ) -> dict[str, _BundledCKernel]:
-    """Compile *build_stages* into one cached ``.so`` via ``StageBundle``."""
-    hit = _BATCH_BUNDLE_CACHE.get(cache_key)
-    if hit is not None:
+    """Compile *build* into one cached ``.so`` via ``StageBundle``."""
+    if (hit := _BATCH_BUNDLE_CACHE.get(key)) is not None:
         return hit
     with _BATCH_BUNDLE_LOCK:
-        hit = _BATCH_BUNDLE_CACHE.get(cache_key)
-        if hit is not None:
+        if (hit := _BATCH_BUNDLE_CACHE.get(key)) is not None:
             return hit
-    stages = build_stages()
-    cc = find_c_compiler()
+    stages = build()
     with _with_volumential_cache_dir():
-        compiled = StageBundle(
-            stages,
-            name=bundle_name,
-            explicit_cc=cc,
-        ).compile()
-    wrapped: dict[str, _BundledCKernel] = {}
-    for nm in stages:
-        h = compiled[nm]
-        auto_fn = getattr(h, "auto_checking_once", None)
-        if callable(auto_fn):
-            h = auto_fn()
-        wrapped[nm] = _BundledCKernel(h, compiled)
+        c = StageBundle(stages, name=name, explicit_cc=find_c_compiler()).compile()
+    wrap = {
+        nm: _BundledCKernel(
+            c[nm].auto_checking_once()
+            if callable(getattr(c[nm], "auto_checking_once", None)) else c[nm],
+            c,
+        )
+        for nm in stages
+    }
     with _BATCH_BUNDLE_LOCK:
-        _BATCH_BUNDLE_CACHE[cache_key] = wrapped
-    return wrapped
+        _BATCH_BUNDLE_CACHE[key] = wrap
+    return wrap
 
 
 def _b_pack_bundle(dt_str: str) -> dict[str, _BundledCKernel]:
-    """Compile all pack/unpack/gather/extract/scatter stages in **1 ``cc`` call**."""
+    """Compile all pack/unpack/gather/extract/scatter stages in 1 ``cc`` call."""
     dt = np.dtype(dt_str)
+    names = (*_DIRECT, "gather_leaf", "scatter_pot")
     return _compile_batch_bundle(
-        ("pack", dt.str),
-        f"taylor_batch_pack_{_dt_tag(dt)}",
-        lambda: {
-            "transpose": _build_b_transpose_sched(dt),
-            "pack_lead_perm": _build_b_pack_lead_perm_sched(dt),
-            "pack_trail_perm": _build_b_pack_trail_perm_sched(dt),
-            "unpack_lead_perm": _build_b_unpack_lead_perm_sched(dt),
-            "gather_k_major": _build_b_gather_k_major_sched(dt),
-            "extract_plain": _build_b_extract_k_minor_sched(dt, False),
-            "extract_scaled": _build_b_extract_k_minor_sched(dt, True),
-            "gather_leaf": _build_b_gather_leaf_sched(dt),
-            "scatter_pot": _build_b_scatter_pot_sched(dt),
-        },
+        ("pack", dt.str), f"taylor_batch_pack_{_dt_tag(dt)}",
+        lambda: {n: _sched(n, dt) for n in names},
     )
 
 
+_FAR_PLAIN = (
+    "p2m", "wh_fwd", "l2l", "wh_bwd", "t2e_rad", "t2e_az", "monopole",
+    "e2e_merge", "e2e_split_z", "e2e_split_y", "e2t_az", "e2t_rad",
+)
+_PDE_SAME = (
+    "box_disp_mass", "add_disp", "orbit_pack", "orbit_apply",
+    "svd_proj", "compressed_l1",
+)
+
+
 def _b_far_bundle(dt_str: str, tile_k: int | None) -> dict[str, _BundledCKernel]:
-    """Compile hierarchy + monomial-exp far-field stages in **1 ``cc`` call**."""
-    dt = np.dtype(dt_str)
-    tk = int(tile_k) if tile_k is not None else None
-    ktag = f"k{tk}" if tk is not None else "kd"
-    tmu = 8 if tk is not None else None
+    """Compile hierarchy + monomial-exp far-field stages in 1 ``cc`` call."""
+    dt, tk, tag = _dt_tk(dt_str, tile_k)
     return _compile_batch_bundle(
-        ("far", dt.str, tk),
-        f"taylor_batch_far_{_dt_tag(dt)}_{ktag}",
+        ("far", dt.str, tk), f"taylor_batch_far_{tag}",
         lambda: {
-            "p2m": _build_b_p2m_sched(dt, tk),
-            "wh_fwd": _build_b_wh_fwd_sched(dt, tk),
-            "m2m_ow": _build_b_m2m_sched(dt, False, tk),
-            "m2m_acc": _build_b_m2m_sched(dt, True, tk),
-            "l2l": _build_b_l2l_sched(dt, tk),
-            "wh_bwd": _build_b_wh_bwd_sched(dt, tk),
-            "l2p_ow": _build_b_l2p_sched(dt, False, tk),
-            "l2p_acc": _build_b_l2p_sched(dt, True, tk),
-            "sparse_ow": _build_b_sparse_sched(dt, False, tk),
-            "sparse_acc": _build_b_sparse_sched(dt, True, tk),
-            "t2e_rad": _build_b_t2e_rad_sched(dt, tk),
-            "t2e_az": _build_b_t2e_az_sched(dt, tk),
-            "e2e_precomp": _build_b_e2e_precomp_sched(dt, tmu, tk),
-            "monopole": _build_b_monopole_sched(dt, tk),
-            "e2e_merge": _build_b_e2e_merge_sched(dt, tk),
-            "e2e_split_z": _build_b_e2e_split_z_sched(dt, tk),
-            "e2e_split_y": _build_b_e2e_split_y_sched(dt, tk),
-            "e2t_az": _build_b_e2t_az_sched(dt, tk),
-            "e2t_rad": _build_b_e2t_rad_sched(dt, tk),
+            **{n: _sched(n, dt, tk) for n in _FAR_PLAIN},
+            "e2e_precomp": _sched("e2e_precomp", dt, tk, tmu=8 if tk else None),
+            **{
+                f"{n}_{s}": _sched(n, dt, tk, acc=a)
+                for n in ("m2m", "l2p", "sparse")
+                for s, a in (("ow", False), ("acc", True))
+            },
         },
     )
 
 
 def _b_far_svd_bundle(dt_str: str, tile_k: int | None) -> dict[str, _BundledCKernel]:
-    """Compile batched SVD-M2L far-field stages in **1 ``cc`` call**."""
-    dt = np.dtype(dt_str)
-    tk = int(tile_k) if tile_k is not None else None
-    ktag = f"k{tk}" if tk is not None else "kd"
+    """Compile batched SVD-M2L far-field stages in 1 ``cc`` call."""
+    dt, tk, tag = _dt_tk(dt_str, tile_k)
     return _compile_batch_bundle(
-        ("far_svd", dt.str, tk),
-        f"taylor_batch_far_svd_{_dt_tag(dt)}_{ktag}",
+        ("far_svd", dt.str, tk), f"taylor_batch_far_svd_{tag}",
         lambda: {
-            "dense_ow": _build_b_dense_matvec_sched(dt, False, tk),
-            "dense_acc": _build_b_dense_matvec_sched(dt, True, tk),
-            "svd_m2l": _build_b_svd_m2l_sched(dt, tk),
+            "dense_ow": _sched("dense", dt, tk, acc=False),
+            "dense_acc": _sched("dense", dt, tk, acc=True),
+            "svd_m2l": _sched("svd_m2l", dt, tk),
         },
     )
 
@@ -805,16 +353,13 @@ def _b_far_svd_bundle(dt_str: str, tile_k: int | None) -> dict[str, _BundledCKer
 def _b_far_list34_bundle(
     dt_str: str, tile_k: int | None
 ) -> dict[str, _BundledCKernel]:
-    """Compile adaptive List-3 / List-4 batched stages in **1 ``cc`` call**."""
-    dt = np.dtype(dt_str)
-    tk = int(tile_k) if tile_k is not None else None
-    ktag = f"k{tk}" if tk is not None else "kd"
+    """Compile adaptive List-3 / List-4 batched stages in 1 ``cc`` call."""
+    dt, tk, tag = _dt_tk(dt_str, tile_k)
     return _compile_batch_bundle(
-        ("far_list34", dt.str, tk),
-        f"taylor_batch_far_l34_{_dt_tag(dt)}_{ktag}",
+        ("far_list34", dt.str, tk), f"taylor_batch_far_l34_{tag}",
         lambda: {
-            "list34_ow": _build_b_list34_sched(dt, False, tk),
-            "list34_acc": _build_b_list34_sched(dt, True, tk),
+            "list34_ow": _sched("list34", dt, tk, acc=False),
+            "list34_acc": _sched("list34", dt, tk, acc=True),
         },
     )
 
@@ -822,50 +367,36 @@ def _b_far_list34_bundle(
 def _b_pde_bundle(
     val_dt_str: str, out_dt_str: str, tile_k: int | None
 ) -> dict[str, _BundledCKernel]:
-    """Compile all batched PDE-conforming List-1 stages in **1 ``cc`` call**."""
-    vdt, odt = np.dtype(val_dt_str), np.dtype(out_dt_str)
-    tk = int(tile_k) if tile_k is not None else None
-    ktag = f"k{tk}" if tk is not None else "kd"
+    """Compile all batched PDE-conforming List-1 stages in 1 ``cc`` call."""
+    vdt, tk, _ = _dt_tk(val_dt_str, tile_k)
+    odt = np.dtype(out_dt_str)
 
     def _build() -> dict[str, Schedule]:
-        stages: dict[str, Schedule] = {
-            "parity_ow": _build_b_parity_matvec_sched(vdt, odt, False, False, tk),
-            "parity_acc": _build_b_parity_matvec_sched(vdt, odt, True, False, tk),
-            "parity_bscale": _build_b_parity_matvec_sched(vdt, odt, False, True, tk),
-            "butterfly_ow": _build_b_octant_butterfly_sched(vdt, odt, False, tk),
-            "butterfly_acc": _build_b_octant_butterfly_sched(vdt, odt, True, tk),
+        st = {
+            "parity_ow": _sched("parity", vdt, tk, out_dt=odt, acc=False),
+            "parity_acc": _sched("parity", vdt, tk, out_dt=odt, acc=True),
+            "parity_bscale": _sched("parity_bscale", vdt, tk, out_dt=odt, acc=False),
+            "butterfly_ow": _sched("butterfly", vdt, tk, out_dt=odt, acc=False),
+            "butterfly_acc": _sched("butterfly", vdt, tk, out_dt=odt, acc=True),
         }
         if vdt == odt:
-            stages.update(
-                {
-                    "box_disp_mass": _build_b_box_disp_mass_sched(vdt, tk),
-                    "add_disp": _build_b_add_disp_sched(vdt, tk),
-                    "orbit_pack": _build_b_orbit_pack_sched(vdt, tk),
-                    "orbit_apply": _build_b_orbit_apply_sched(vdt, tk),
-                    "svd_proj": _build_b_svd_proj_sched(vdt, tk),
-                    "stream_ow": _build_b_stream_step_sched(vdt, False, tk),
-                    "stream_acc": _build_b_stream_step_sched(vdt, True, tk),
-                    "compressed_l1": _build_b_compressed_list1_sched(vdt, tk),
-                }
-            )
-        return stages
+            st.update({n: _sched(n, vdt, tk) for n in _PDE_SAME})
+            st["stream_ow"] = _sched("stream_step", vdt, tk, acc=False)
+            st["stream_acc"] = _sched("stream_step", vdt, tk, acc=True)
+        return st
 
-    return _compile_batch_bundle(
-        ("pde", vdt.str, odt.str, tk),
-        f"taylor_batch_pde_{_dt_tag(vdt)}_{_dt_tag(odt)}_{ktag}",
-        _build,
-    )
+    ksuf = f"k{tk}" if tk is not None else "kd"
+    nm = f"taylor_batch_pde_{_dt_tag(vdt)}_{_dt_tag(odt)}_{ksuf}"
+    return _compile_batch_bundle(("pde", vdt.str, odt.str, tk), nm, _build)
 
 
 def _b_e2e_fp16_knl(tile_k: int | None = None) -> _BundledCKernel:
     """Return compiled batched FP16-storage precomputed E2E stage."""
     tk = int(tile_k) if tile_k is not None else None
-    ktag = f"k{tk}" if tk is not None else "kd"
-    tmu = 8 if tk is not None else None
+    ksuf = f"k{tk}" if tk is not None else "kd"
     return _compile_batch_bundle(
-        ("e2e_fp16", tk),
-        f"taylor_batch_e2e_fp16_{ktag}",
-        lambda: {"e2e_fp16": _build_b_e2e_fp16_sched(tmu, tk)},
+        ("e2e_fp16", tk), f"taylor_batch_e2e_fp16_{ksuf}",
+        lambda: {"e2e_fp16": _sched("e2e_fp16", None, tk, tmu=8 if tk else None)},
     )["e2e_fp16"]
 
 
