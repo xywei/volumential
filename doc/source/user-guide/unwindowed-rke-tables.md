@@ -249,8 +249,9 @@ $$
 and the rule for the settings respects this. There are two stored sets, one with a small
 $N$ for orders below 20 and one with $N = 40 - q$, or one less, for orders from 20.
 
-Everything is in double precision. `mpmath` tabulates the rests, functions of one
-variable, when a set is first built.
+The tables are made in double precision. `mpmath` tabulates the rests, functions of one
+variable, when a set is first built, and each new process uses it once more for the
+estimate of the rounding.
 
 ### Range
 

@@ -316,7 +316,7 @@ class _Estimates:
         slopes = np.minimum(
             slope,
             self.modes.integral
-            / np.maximum(targets.distance, 1.0e-300) ** (self.dim - 1),
+            / np.maximum(targets.distance, 1.0e-100) ** (self.dim - 1),
         )
         count = self.dim + 2 + self.theta * targets.farthest
         return (

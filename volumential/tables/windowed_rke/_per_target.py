@@ -301,8 +301,9 @@ def assemble_unwindowed_per_target_table(
 
     The stored integrals serve both kernels, every parameter, level and root extent.
     They are cached under ``<cache_path>.powers/`` and take up to one and a half
-    minutes to build in 3D.  Everything is in double precision, except that
-    ``mpmath`` tabulates a few functions of one variable at the first build.
+    minutes to build in 3D.  The tables are made in double precision.  ``mpmath`` is
+    needed for a few functions of one variable: to tabulate them at the first build,
+    and in every process for the estimate of the rounding.
 
     :arg q_order: in ``UNWINDOWED_PER_TARGET_ORDERS``.
     :arg tolerance: requested error of an entry relative to the largest entry of

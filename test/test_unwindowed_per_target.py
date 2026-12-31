@@ -399,6 +399,14 @@ def test_errors(cache, dim, q, count, kernel, theta):
     _assert_accurate(*_errors(cache, dim, kernel, q, theta, targets))
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+def test_no_numerical_warnings(cache, dim):
+    with np.errstate(divide="raise", over="raise", invalid="raise"):
+        for theta in (1e-20, 3.0, 32.0):
+            assemble_unwindowed_per_target_table(
+                cache, dim, "Helmholtz", 3, theta, root_extent=1.0)
+
+
 @pytest.mark.parametrize("kernel", KERNELS)
 def test_small_theta(cache, kernel):
     for theta in (1e-9, 0.02):
