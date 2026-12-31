@@ -67,10 +67,21 @@ _BLOCK = 8192
 # {{{ the radial functions
 
 
-def _chebyshev_coefficients(dim: int, m: int, degree: int) -> list[Any]:
-    """``a_0, ..., a_(degree/2)`` of ``x^(2m-1)`` or ``x^(2m) log x``."""
-    from mpmath import mp
+def _multiprecision(digits: int) -> Any:
+    """An :mod:`mpmath` context of its own.
 
+    The precision of the global ``mpmath.mp`` is shared by the process: threads that
+    set it change each other's.
+    """
+    from mpmath import MPContext
+
+    context = MPContext()
+    context.dps = digits
+    return context
+
+
+def _chebyshev_coefficients(mp: Any, dim: int, m: int, degree: int) -> list[Any]:
+    """``a_0, ..., a_(degree/2)`` of ``x^(2m-1)`` or ``x^(2m) log x``."""
     res = []
     for k in range(degree // 2 + 1):
         if dim == 3:
@@ -96,10 +107,10 @@ def _chebyshev_coefficients(dim: int, m: int, degree: int) -> list[Any]:
     return res
 
 
-def _rest_of_series(dim: int, m: int, coefficients: list[Any], x: Any) -> Any:
+def _rest_of_series(
+    mp: Any, dim: int, m: int, coefficients: list[Any], x: Any
+) -> Any:
     """``x^s [log x]`` minus its truncated series, by Clenshaw's recurrence."""
-    from mpmath import mp
-
     t = 4 * x * x - 2
     b1 = b2 = mp.mpf(0)
     for a in coefficients[:0:-1]:
@@ -123,37 +134,34 @@ def _radial_edges(dim: int, degree: int) -> np.ndarray:
 
 def _radial_coefficients(dim: int, degree: int) -> np.ndarray:
     """Chebyshev coefficients ``[m - 1, cell, k]`` of the rest of the series."""
-    from mpmath import mp
-
+    mp = _multiprecision(45)
     count = _CELL_DEGREE + 1
     angles = (np.arange(count) + 0.5) * np.pi / count
     transform = np.cos(np.outer(np.arange(count), angles)) * 2.0 / count
     transform[0] *= 0.5
     edges = _radial_edges(dim, degree)
     values = np.empty((len(REDUCED_POWERS), edges.size - 1, count))
-    with mp.workdps(45):
-        points = [
-            [
-                (mp.mpf(lo) + mp.mpf(hi)) / 2
-                + (mp.mpf(hi) - mp.mpf(lo)) / 2 * mp.mpf(float(c))
-                for c in np.cos(angles)
-            ]
-            for lo, hi in pairwise(edges)
+    points = [
+        [
+            (mp.mpf(lo) + mp.mpf(hi)) / 2
+            + (mp.mpf(hi) - mp.mpf(lo)) / 2 * mp.mpf(float(c))
+            for c in np.cos(angles)
         ]
-        for i, m in enumerate(REDUCED_POWERS):
-            series = _chebyshev_coefficients(dim, m, degree)
-            for j, row in enumerate(points):
-                values[i, j] = [
-                    float(_rest_of_series(dim, m, series, x)) for x in row
-                ]
+        for lo, hi in pairwise(edges)
+    ]
+    for i, m in enumerate(REDUCED_POWERS):
+        series = _chebyshev_coefficients(mp, dim, m, degree)
+        for j, row in enumerate(points):
+            values[i, j] = [
+                float(_rest_of_series(mp, dim, m, series, x)) for x in row
+            ]
     return values @ transform.T
 
 
 @lru_cache(maxsize=64)
 def reduced_power_peaks(dim: int, degree: int) -> np.ndarray:
     """Largest ``|x^s [log x] - series|`` on a grid in ``[0, 1]``, per power."""
-    from mpmath import mp
-
+    mp = _multiprecision(30)
     # to about 1e-15, which is far below the smallest of them
     x = np.linspace(0.0, 1.0 / EXTENT_MARGIN, 257)
     angle = np.arccos(x)
@@ -162,10 +170,9 @@ def reduced_power_peaks(dim: int, degree: int) -> np.ndarray:
     log = np.log(np.where(x > 0.0, x, 1.0))
     res = []
     for m in REDUCED_POWERS:
-        with mp.workdps(30):
-            series = np.array(
-                [float(a) for a in _chebyshev_coefficients(dim, m, degree)]
-            )
+        series = np.array(
+            [float(a) for a in _chebyshev_coefficients(mp, dim, m, degree)]
+        )
         power = x ** (2 * m - 1) if dim == 3 else x ** (2 * m) * log
         res.append(float(np.max(np.abs(power - chebyshev @ series))))
     peaks = np.array(res)

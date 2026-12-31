@@ -208,6 +208,10 @@ the windowed one.
 assembly without a window. It reaches `1e-10` for $\theta$ up to 32. You have to call it
 yourself: the assembly above and the table manager's automatic builder do not use it.
 
+The example needs the `bie` extra (`pip install "volumential[bie]"`; `inducer` includes
+it). It provides `sumpy`, whose kernels both functions use. `mpmath`, which they use as
+well, comes with it as a dependency of `sumpy`'s `sympy`.
+
 ```python
 from volumential.tables.windowed_rke import (
     assemble_unwindowed_per_target_table, choose_unwindowed_per_target_parameters)
@@ -258,11 +262,12 @@ estimate of the rounding.
 | | |
 |---|---|
 | orders | 2 to 12 in 2D, 2 to 6 in 3D, odd ones included |
-| $\theta$ | up to 32 |
+| $\theta$ | above 0, up to 32 |
 | `tolerance` | from `1e-10` |
-| kernels | Yukawa and outgoing Helmholtz with a real parameter |
+| kernels | Yukawa and outgoing Helmholtz with a real, positive parameter |
 
-Outside it both functions raise
+A `parameter` or `theta` that is zero or negative raises {exc}`ValueError`. For the rest
+of what is outside the range both functions raise
 {class}`~volumential.tables.windowed_rke.RKEParameterRangeError`, or
 {exc}`NotImplementedError` for another kernel. There are no derivatives of the kernel, and
 no tolerance below `1e-10`: the stored targets are chosen for that one.
