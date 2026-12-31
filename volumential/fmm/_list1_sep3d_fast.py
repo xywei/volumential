@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""SIMD-across-boxes 3D separable tensor transform kernels for small orders.
-
-Processes ``bw = 4`` boxes simultaneously along the innermost loop so every
-quadrature order ``2 <= q <= 8`` (including non-power-of-two orders such as
-``q = 3, 5, 6, 7``) achieves full SIMD utilization with L1-resident stack
-scratchpads and zero dynamic vector-tail branches.
-"""
+# pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
+# pyright: reportUndefinedVariable=false
+"""SIMD-across-boxes 3D separable tensor transform kernels for small orders."""
 
 from __future__ import annotations
 
@@ -23,31 +19,32 @@ from volumential._runtime.native_c_backend import (
 )
 
 
-_nbo_s = dims("nbo_s")[0]
-_T_s = DType("T_s")
-
-#: Largest square order ``q`` using the L1-resident SIMD-across-boxes kernel.
-#: Orders ``q >= 8`` already fill multiple AVX2/AVX-512 lanes along ``c``.
-MAX_SPECIALIZED_SEP3D_Q: int = 7
-
-#: Minimum ``n_batch * q**4`` work to spawn OpenMP threads (avoids passive-wait
-#: thread wakeup overhead dominating sub-millisecond transforms).
-_PARALLEL_MIN_WORK: int = 1_200_000
+_nbo_s, _T_s = dims("nbo_s")[0], DType("T_s")
+MAX_SPECIALIZED_SEP3D_Q, _PARALLEL_MIN_WORK = 7, 1_200_000
 
 
-def _strip_width_for_order(q_val: int) -> int:
-    """Return L1-resident box strip width (8 for ``q <= 6``, 4 for ``q == 7``)."""
-    return 8 if q_val <= 6 else 4
+def _require_real_dtype(dtype_str: str, label: str) -> np.dtype[Any]:
+    """Return ``float32``/``float64`` dtype or raise :class:`ValueError`."""
+    dt = np.dtype(dtype_str)
+    if dt not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise ValueError(f"{label} requires float32/float64, got {dt}")
+    return dt
+
+
+def _as_c(arr: np.ndarray, dt: np.dtype[Any]) -> np.ndarray:
+    """Return C-contiguous *arr* of dtype *dt*, avoiding copies when already so."""
+    return (
+        arr if (arr.dtype == dt and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=dt)
+    )
 
 
 @kernel
 def list1_separable_3d_strip_kernel(
-    x: Arr[Fin[_nbo_s], Fin[bw], Fin[q], Fin[q], Fin[q], _T_s],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm]
-    mat: Arr[Fin[q], Fin[q], _T_s],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm]
-    y: Arr[Fin[_nbo_s], Fin[bw], Fin[q], Fin[q], Fin[q], _T_s],  # noqa: F821  # pyright: ignore[reportInvalidTypeForm]
-    *,
-    q: Const[int] = 6,  # pyright: ignore[reportInvalidTypeForm]
-    bw: Const[int] = 4,  # pyright: ignore[reportInvalidTypeForm]
+    x: Arr[Fin[_nbo_s], Fin[bw], Fin[q], Fin[q], Fin[q], _T_s],  # noqa: F821
+    mat: Arr[Fin[q], Fin[q], _T_s],  # noqa: F821
+    y: Arr[Fin[_nbo_s], Fin[bw], Fin[q], Fin[q], Fin[q], _T_s],  # noqa: F821
+    *, q: Const[int] = 6, bw: Const[int] = 4,
 ):
     """Apply ``(q, q)`` 1D operator along all 3 axes over strips of *bw* boxes."""
     for bo in x.dom:
@@ -87,16 +84,10 @@ def list1_separable_3d_strip_kernel(
 
 @lru_cache(maxsize=64)
 def list1_separable_3d_const_schedule(
-    q_order: int,
-    dtype_str: str = "<f8",
-    *,
-    parallel: bool = True,
-    bw: int = 8,
+    q_order: int, dtype_str: str = "<f8", *, parallel: bool = True, bw: int = 8
 ) -> Schedule:
     """Build a checked Native-C schedule for strip-batched *q_order*."""
-    dt = np.dtype(dtype_str)
-    if dt not in (np.dtype(np.float32), np.dtype(np.float64)):
-        raise ValueError(f"3D separable kernel requires float32/float64, got {dt}")
+    dt = _require_real_dtype(dtype_str, "3D separable kernel")
     kern = list1_separable_3d_strip_kernel.specialize(
         T_s=dt, q=int(q_order), bw=int(bw)
     )
@@ -107,119 +98,87 @@ def list1_separable_3d_const_schedule(
 
 
 def native_c_separable_3d_const_kernel(
-    q_order: int,
-    dtype_str: str = "<f8",
-    *,
-    parallel: bool = True,
-    bw: int = 8,
+    q_order: int, dtype_str: str = "<f8", *, parallel: bool = True, bw: int = 8
 ) -> NativeCKernel:
     """Compile and cache one strip-batched Native-C 3D separable kernel."""
-    q_i = int(q_order)
-    dt_str = np.dtype(dtype_str).str
-    par = bool(parallel)
-    bw_i = int(bw)
+    q_i, dt_s, par, bw_i = (
+        int(q_order), np.dtype(dtype_str).str, bool(parallel), int(bw)
+    )
     return cached_native_c_kernel(
-        ("list1_factored_sep3d_strip", q_i, bw_i, dt_str, par),
-        lambda: list1_separable_3d_const_schedule(
-            q_i, dt_str, parallel=par, bw=bw_i
-        ),
-        native=True,
-        openmp=par,
-        contract=True,
+        ("list1_factored_sep3d_strip", q_i, bw_i, dt_s, par),
+        lambda: list1_separable_3d_const_schedule(q_i, dt_s, parallel=par, bw=bw_i),
+        native=True, openmp=par, contract=True,
     )
 
 
 def _run_real_sep3d_strip(
-    x_4d: np.ndarray,
-    mat_1d: np.ndarray,
-    dt: np.dtype[Any],
+    x_4d: np.ndarray, mat_1d: np.ndarray, dt: np.dtype[Any]
 ) -> np.ndarray:
     """Execute square ``(q, q)`` real 3D separable transform via strip-batched C."""
-    n_batch, q_val, _, _ = x_4d.shape
-    bw = _strip_width_for_order(q_val)
-    n_full = (n_batch // bw) * bw
-    m_c = (
-        mat_1d
-        if (mat_1d.dtype == dt and mat_1d.flags.c_contiguous)
-        else np.ascontiguousarray(mat_1d, dtype=dt)
-    )
-    y_c = np.empty((n_batch, q_val, q_val, q_val), dtype=dt)
-    if n_full > 0:
-        x_head = (
-            x_4d[:n_full]
-            if (x_4d.dtype == dt and x_4d.flags.c_contiguous)
-            else np.ascontiguousarray(x_4d[:n_full], dtype=dt)
+    nb, q = x_4d.shape[0], x_4d.shape[1]
+    bw = 8 if q <= 6 else 4
+    nf, mc = (nb // bw) * bw, _as_c(mat_1d, dt)
+    yc = np.empty((nb, q, q, q), dtype=dt)
+    if nf > 0:
+        ns = nf // bw
+        par = ns >= 8 and nf * (q**4) >= _PARALLEL_MIN_WORK
+        native_c_separable_3d_const_kernel(q, dt.str, parallel=par, bw=bw)(
+            x=_as_c(x_4d[:nf], dt).reshape(ns, bw, q, q, q), mat=mc,
+            y=yc[:nf].reshape(ns, bw, q, q, q),
         )
-        n_strips = n_full // bw
-        use_par = n_strips >= 8 and n_full * (q_val**4) >= _PARALLEL_MIN_WORK
-        knl = native_c_separable_3d_const_kernel(
-            q_val, dt.str, parallel=use_par, bw=bw
+    if nf < nb:
+        rem = nb - nf
+        xp = np.zeros((1, bw, q, q, q), dtype=dt)
+        yp = np.empty((1, bw, q, q, q), dtype=dt)
+        xp[0, :rem] = x_4d[nf:]
+        native_c_separable_3d_const_kernel(q, dt.str, parallel=False, bw=bw)(
+            x=xp, mat=mc, y=yp
         )
-        knl(
-            x=x_head.reshape(n_strips, bw, q_val, q_val, q_val),
-            mat=m_c,
-            y=y_c[:n_full].reshape(n_strips, bw, q_val, q_val, q_val),
-        )
-    if n_full < n_batch:
-        rem = n_batch - n_full
-        x_pad = np.zeros((1, bw, q_val, q_val, q_val), dtype=dt)
-        x_pad[0, :rem] = x_4d[n_full:]
-        y_pad = np.empty((1, bw, q_val, q_val, q_val), dtype=dt)
-        knl_t = native_c_separable_3d_const_kernel(
-            q_val, dt.str, parallel=False, bw=bw
-        )
-        knl_t(x=x_pad, mat=m_c, y=y_pad)
-        y_c[n_full:] = y_pad[0, :rem]
-    return y_c
+        yc[nf:] = yp[0, :rem]
+    return yc
 
 
-def fast_separable_3d(arr: np.ndarray, mat_1d: np.ndarray) -> np.ndarray | None:
-    """Run SIMD-across-boxes 3D separable transform if applicable.
-
-    Returns ``None`` if *mat_1d* is non-square, ``q > MAX_SPECIALIZED_SEP3D_Q``,
-    or no C compiler is available (caller falls back to the generic kernel).
-    """
-    m_arr = np.asarray(mat_1d)
-    q_out, q_in = int(m_arr.shape[0]), int(m_arr.shape[1])
-    if (
-        q_in != q_out
-        or q_in < 2
-        or q_in > MAX_SPECIALIZED_SEP3D_Q
-        or not native_c_available()
-    ):
-        return None
-    a_arr = np.asarray(arr)
-    lead = a_arr.shape[:-1]
+def _dispatch_sep3d(
+    arr: np.ndarray, mat_1d: np.ndarray, real_runner: Any
+) -> np.ndarray | None:
+    """Dispatch real or real-matrix complex 3D transforms to *real_runner*."""
+    a_arr, m_arr = np.asarray(arr), np.asarray(mat_1d)
+    lead, q_out, q_in = a_arr.shape[:-1], int(m_arr.shape[0]), int(m_arr.shape[1])
     dt = np.result_type(a_arr.dtype, m_arr.dtype)
-    n_batch = int(math.prod(lead)) if lead else 1
-    if n_batch == 0:
+    nb = int(math.prod(lead)) if lead else 1
+    if nb == 0:
         return np.empty((*lead, q_out**3), dtype=dt)
-    x_4d = a_arr.reshape(n_batch, q_in, q_in, q_in)
+    x4 = a_arr.reshape(nb, q_in, q_in, q_in)
     if dt in (np.dtype(np.float32), np.dtype(np.float64)):
-        return _run_real_sep3d_strip(x_4d, m_arr, dt).reshape(*lead, q_out**3)
-    if (
-        dt in (np.dtype(np.complex64), np.dtype(np.complex128))
-        and not np.iscomplexobj(m_arr)
-    ):
-        real_dt = np.dtype(
-            np.float32 if dt == np.dtype(np.complex64) else np.float64
-        )
-        xr = np.ascontiguousarray(np.real(x_4d), dtype=real_dt)
-        xi = np.ascontiguousarray(np.imag(x_4d), dtype=real_dt)
-        mr = np.ascontiguousarray(m_arr, dtype=real_dt)
-        yr = _run_real_sep3d_strip(xr, mr, real_dt)
-        yi = _run_real_sep3d_strip(xi, mr, real_dt)
-        out = np.empty((n_batch, q_out, q_out, q_out), dtype=dt)
-        out.real = yr
-        out.imag = yi
+        return real_runner(x4, m_arr, dt).reshape(*lead, q_out**3)
+    if dt in (
+        np.dtype(np.complex64),
+        np.dtype(np.complex128),
+    ) and not np.iscomplexobj(m_arr):
+        rdt = np.dtype(np.float32 if dt == np.dtype(np.complex64) else np.float64)
+        mr = np.ascontiguousarray(m_arr, dtype=rdt)
+        out = np.empty((nb, q_out, q_out, q_out), dtype=dt)
+        out.real = real_runner(np.ascontiguousarray(x4.real, rdt), mr, rdt)
+        out.imag = real_runner(np.ascontiguousarray(x4.imag, rdt), mr, rdt)
         return out.reshape(*lead, q_out**3)
     return None
 
 
+def fast_separable_3d(arr: np.ndarray, mat_1d: np.ndarray) -> np.ndarray | None:
+    """Run SIMD-across-boxes 3D separable transform when applicable, else None."""
+    m_arr = np.asarray(mat_1d)
+    qo, qi = int(m_arr.shape[0]), int(m_arr.shape[1])
+    if (
+        qi != qo
+        or not (2 <= qi <= MAX_SPECIALIZED_SEP3D_Q)
+        or not native_c_available()
+    ):
+        return None
+    return _dispatch_sep3d(arr, m_arr, _run_real_sep3d_strip)
+
+
 __all__ = [
-    "MAX_SPECIALIZED_SEP3D_Q",
-    "fast_separable_3d",
-    "list1_separable_3d_const_schedule",
-    "list1_separable_3d_strip_kernel",
+    "MAX_SPECIALIZED_SEP3D_Q", "fast_separable_3d",
+    "list1_separable_3d_const_schedule", "list1_separable_3d_strip_kernel",
     "native_c_separable_3d_const_kernel",
 ]

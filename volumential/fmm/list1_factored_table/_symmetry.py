@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Hyperoctahedral B3 orbit builders, PDE basis evaluation, and SVD compression."""
+"""Hyperoctahedral B3 orbit builders, PDE basis evaluation, and SVD."""
 
 from __future__ import annotations
 
@@ -11,332 +11,180 @@ import numpy as np
 from numpy.polynomial.chebyshev import chebvander
 from numpy.polynomial.legendre import leggauss
 
+from . import _types as _tp
 from volumential.fmm._list1_factored_kernels import loopty_separable_3d
-from volumential.fmm.list1_factored_table._types import (
-    _CANON_KEY_TO_ORBIT_ID,
-    CANONICAL_NONSELF_OFFSETS_3D,
-    KernelKind,
-    _ParityBlockDiagSelf,
-    _unit_box_gl_grid_3d,
-    _validate_kernel_and_param,
-)
-from volumential.fmm.pde_recurrence.recurrences import (
-    eval_helmholtz_3d,
-    eval_laplace_3d,
-    eval_yukawa_3d,
-)
+from volumential.fmm.pde_recurrence import recurrences as _rec
+from volumential.tables import orbits as _orb, windowed_rke as _wrke
 from volumential.tables.identity import identity_cardinal_rows
-from volumential.tables.orbits import (
-    all_b_codes,
-    b_code_apply_vector,
-    b_code_node_permutation,
-    offset_vec_to_canonical_orbit,
-)
-from volumential.tables.windowed_rke import (
-    _build_radial_ppoly,
-    _windowed_coefficients,
-    damped_kernel_radial,
-    separable_windowed_channel_family_batch,
-    windowed_remainder_profile,
-)
+
+
+_apply_separable_3d = loopty_separable_3d
 
 
 def _decode_quarter_vec_b_code(
     qtr_vec: tuple[int, int, int],
 ) -> tuple[tuple[int, int, int], int, tuple[int, int, int], int, int]:
-    """Map a non-self 3D quarter-vector to canonical orbit and :math:`B_3` metadata.
-
-    Handles all 138 non-self 3D 2:1 cases (26 same-size and 112 cross-size).
-    """
+    """Map non-self 3D quarter-vec to ``(canon_key, b_code, perm, pidx, refl)``."""
     q = (int(qtr_vec[0]), int(qtr_vec[1]), int(qtr_vec[2]))
     if q == (0, 0, 0):
         raise ValueError("qtr_vec must be non-zero")
-    canon_key_raw, b_code_u8 = offset_vec_to_canonical_orbit(q)
-    canon_key = (int(canon_key_raw[0]), int(canon_key_raw[1]), int(canon_key_raw[2]))
-    b_code = int(b_code_u8)
+    c_raw, b_u8 = _orb.offset_vec_to_canonical_orbit(q)
+    ck, b_code = (int(c_raw[0]), int(c_raw[1]), int(c_raw[2])), int(b_u8)
     from volumential.fmm.pde_conforming.basis import (
         decode_bd_code,
         infer_bd_code_from_node_perm,
     )
 
-    fwd_2 = b_code_node_permutation(b_code, 2, 3)
-    bd_code = infer_bd_code_from_node_perm(fwd_2, 2, 3)
-    perm_t, refl_mask = decode_bd_code(bd_code, 3)
-    perm = (int(perm_t[0]), int(perm_t[1]), int(perm_t[2]))
-    perm_idx = int(bd_code >> 3)
-    return canon_key, b_code, perm, perm_idx, int(refl_mask)
+    bd = infer_bd_code_from_node_perm(
+        _orb.b_code_node_permutation(b_code, 2, 3), 2, 3
+    )
+    pt, refl = decode_bd_code(bd, 3)
+    return ck, b_code, (int(pt[0]), int(pt[1]), int(pt[2])), int(bd >> 3), int(refl)
 
 
 def _decode_orbit_b_code(
     delta: tuple[int, int, int],
 ) -> tuple[int, int, tuple[int, int, int], int, int]:
-    """Map box offset *delta* to ``(orbit_id, b_code, perm, perm_idx, refl_mask)``.
-
-    The returned :math:`B_3` element :math:`g` satisfies
-    ``g(delta) == CANONICAL_NONSELF_OFFSETS_3D[orbit_id]`` and
-    ``T_delta[i, j] == T_canon[fwd[i], fwd[j]]`` where
-    ``fwd == b_code_node_permutation(b_code, q, 3)``.
-    """
+    """Map offset *delta* to ``(orbit_id, b_code, perm, perm_idx, refl)``."""
     d = (int(delta[0]), int(delta[1]), int(delta[2]))
     if d == (0, 0, 0) or max(abs(c) for c in d) > 1:
-        raise ValueError(
-            "delta must be a non-self List 1 offset in {-1, 0, 1}^3 \\ {0}, "
-            f"got {delta!r}"
-        )
-    canon_key, b_code_u8 = offset_vec_to_canonical_orbit(
+        raise ValueError(f"delta must be in {{-1, 0, 1}}^3 \\ {{0}}, got {delta!r}")
+    ck, bc, perm, pidx, refl = _decode_quarter_vec_b_code(
         (4 * d[0], 4 * d[1], 4 * d[2])
     )
-    orbit_id = _CANON_KEY_TO_ORBIT_ID[
-        (int(canon_key[0]), int(canon_key[1]), int(canon_key[2]))
-    ]
-    b_code = int(b_code_u8)
-    from volumential.fmm.pde_conforming.basis import (
-        decode_bd_code,
-        infer_bd_code_from_node_perm,
-    )
-
-    fwd_2 = b_code_node_permutation(b_code, 2, 3)
-    bd_code = infer_bd_code_from_node_perm(fwd_2, 2, 3)
-    perm_t, refl_mask = decode_bd_code(bd_code, 3)
-    perm = (int(perm_t[0]), int(perm_t[1]), int(perm_t[2]))
-    perm_idx = int(bd_code >> 3)
-    return orbit_id, b_code, perm, perm_idx, int(refl_mask)
+    return _tp._CANON_KEY_TO_ORBIT_ID[ck], bc, perm, pidx, refl
 
 
 def _stabilizer_b_codes_3d(delta: tuple[int, int, int]) -> list[int]:
     """Return all ``b_code`` elements of :math:`B_3` fixing *delta*."""
     d_arr = np.asarray(delta, dtype=np.int64)
-    out: list[int] = []
-    for code in all_b_codes(3).tolist():
-        if np.array_equal(b_code_apply_vector(code, d_arr, 3), d_arr):
-            out.append(int(code))
-    return out
+    return [
+        int(c) for c in _orb.all_b_codes(3).tolist()
+        if np.array_equal(_orb.b_code_apply_vector(c, d_arr, 3), d_arr)
+    ]
 
 
 def _orbit_row_representatives_3d(
     q_order: int, delta: tuple[int, int, int]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
-    """Compute minimal target-row representatives under the :math:`B_3` stabilizer.
-
-    Returns ``(rep_rows, row_to_rep_idx, row_to_stab_idx, stab_perms)`` where
-    for every target row ``i``:
-
-    ``T_delta[i, :] == T_delta[rep_rows[r_i], stab_perms[s_i]]``.
-    """
+    """Compute minimal target-row representatives under :math:`B_3` stabilizer."""
     q = int(q_order)
-    n_q = q**3
-    stab_codes = _stabilizer_b_codes_3d(delta)
-    stab_perms = [
-        np.ascontiguousarray(b_code_node_permutation(c, q, 3), dtype=np.int64)
-        for c in stab_codes
+    sperms = [
+        np.ascontiguousarray(_orb.b_code_node_permutation(c, q, 3), dtype=np.int64)
+        for c in _stabilizer_b_codes_3d(delta)
     ]
-    # Stack (n_stab, n_q): mapped[s, i] = perm_s[i]
-    mapped = np.stack(stab_perms, axis=0)
-    # Canonical representative of row i is min_s mapped[s, i]
+    mapped = np.stack(sperms, axis=0)
     best_s = np.argmin(mapped, axis=0)
-    canon_row = mapped[best_s, np.arange(n_q)]
-    rep_rows, row_to_rep = np.unique(canon_row, return_inverse=True)
+    reps, r2r = np.unique(mapped[best_s, np.arange(q**3)], return_inverse=True)
     return (
-        np.ascontiguousarray(rep_rows, dtype=np.int64),
-        np.ascontiguousarray(row_to_rep, dtype=np.int32),
+        np.ascontiguousarray(reps, dtype=np.int64),
+        np.ascontiguousarray(r2r, dtype=np.int32),
         np.ascontiguousarray(best_s, dtype=np.int32),
-        stab_perms,
+        sperms,
     )
 
 
 def _unfold_stabilizer_rows(
-    rep_mat: np.ndarray,
-    row_to_rep: np.ndarray,
-    row_to_stab: np.ndarray,
+    rep_mat: np.ndarray, row_to_rep: np.ndarray, row_to_stab: np.ndarray,
     stab_perms: Sequence[np.ndarray],
 ) -> np.ndarray:
-    """Reconstruct a full ``(q^3, q^3)`` matrix from :math:`B_3`-stabilizer rows."""
+    """Reconstruct ``(q^3, q^3)`` matrix from :math:`B_3`-stabilizer rows."""
     n_q = int(row_to_rep.size)
     out = np.empty((n_q, n_q), dtype=rep_mat.dtype)
-    for s_idx, perm in enumerate(stab_perms):
-        rows_s = np.flatnonzero(row_to_stab == s_idx)
-        if rows_s.size:
-            out[rows_s, :] = rep_mat[row_to_rep[rows_s][:, None], perm[None, :]]
+    for si, perm in enumerate(stab_perms):
+        rs = np.flatnonzero(row_to_stab == si)
+        if rs.size:
+            out[rs, :] = rep_mat[row_to_rep[rs][:, None], perm[None, :]]
     return out
 
 
-def _apply_separable_3d(arr: np.ndarray, mat_1d: np.ndarray) -> np.ndarray:
-    """Apply identical 1D operator ``mat_1d (q_out, q_in)`` along all 3 tensor axes.
-
-    Input *arr* has shape ``(..., q_in**3)``; output has shape ``(..., q_out**3)``.
-    Uses the SIMD-across-boxes specialized kernel for small square orders
-    (:func:`~volumential.fmm._list1_sep3d_fast.fast_separable_3d`) and falls
-    back to :func:`~volumential.fmm._list1_factored_kernels.loopty_separable_3d`.
-    """
-    from volumential.fmm._list1_sep3d_fast import fast_separable_3d
-
-    res = fast_separable_3d(arr, mat_1d)
-    if res is not None:
-        return res
-    return loopty_separable_3d(arr, mat_1d)
-
-
 def _evaluate_windowed_rke_rows(
-    targets_01: np.ndarray,
-    q_order: int,
-    zeta_unit: complex,
-    *,
-    is_real_yukawa: bool,
-    window_theta: float | None = None,
-    p_star: int = 6,
-    q_quad: int | None = None,
+    targets_01: np.ndarray, q_order: int, zeta_unit: complex, *,
+    is_real_yukawa: bool, window_theta: float | None = None,
+    p_star: int = 6, q_quad: int | None = None,
 ) -> np.ndarray:
     """Evaluate exact 3D Yukawa/Helmholtz cardinal rows on ``[0, 1]^3``."""
-    q_i = int(q_order)
-    theta_abs = float(math.sqrt(abs(zeta_unit)))
-    if window_theta is None:
-        window_theta = max(4.0, math.ceil(theta_abs + 2.0))
-    if q_quad is None:
-        q_quad = max(q_i + 6, math.ceil(2.0 * window_theta) + max(q_i - 2, 4))
-
-    ch = separable_windowed_channel_family_batch(
-        targets_01,
-        dim=3,
-        q_order=q_i,
-        source_box_extent=1.0,
-        window_theta=float(window_theta),
-        p_star=int(p_star),
-        quadrature_order=16,
+    qi, zc, ps = int(q_order), complex(zeta_unit), int(p_star)
+    wt = float(
+        max(4.0, math.ceil(math.sqrt(abs(zc)) + 2.0))
+        if window_theta is None else window_theta
     )
-    w_scale = 1.0 / (float(window_theta) * float(window_theta))
-    coeffs = (1.0 / (4.0 * math.pi)) * _windowed_coefficients(
-        complex(zeta_unit) * w_scale, int(p_star)
+    qq = int(
+        max(qi + 6, math.ceil(2.0 * wt) + max(qi - 2, 4))
+        if q_quad is None else q_quad
     )
-    t_sing = np.tensordot(ch, coeffs, axes=([1], [0])).reshape(
-        targets_01.shape[0], q_i**3
+    ch = _wrke.separable_windowed_channel_family_batch(
+        targets_01, dim=3, q_order=qi, source_box_extent=1.0,
+        window_theta=wt, p_star=ps, quadrature_order=16,
     )
-
-    kern = damped_kernel_radial(3, complex(zeta_unit))
-    rem_fn = windowed_remainder_profile(
-        3, complex(zeta_unit), kern, w_scale, int(p_star)
+    ws = 1.0 / (wt * wt)
+    cf = (1.0 / (4.0 * math.pi)) * _wrke._windowed_coefficients(zc * ws, ps)
+    t_s = np.tensordot(ch, cf, axes=([1], [0])).reshape(targets_01.shape[0], qi**3)
+    rem = _wrke.windowed_remainder_profile(
+        3, zc, _wrke.damped_kernel_radial(3, zc), ws, ps
     )
-    t_q, _ = leggauss(q_i)
-    t_g, w_g = leggauss(int(q_quad))
-    x_g = 0.5 * (t_g + 1.0)
-    w_g_unit = 0.5 * w_g
-    l1 = chebvander(t_g, q_i - 1) @ np.linalg.inv(chebvander(t_q, q_i - 1))
-    lw1 = np.ascontiguousarray(l1 * w_g_unit[:, None], dtype=np.float64)
-
-    gx, gy, gz = np.meshgrid(x_g, x_g, x_g, indexing="ij")
-    y_quad = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
-    # Analytic upper bound on max |x - y| over y in [0, 1]^3
-    max_axis_dist = np.maximum(np.abs(targets_01), np.abs(targets_01 - 1.0))
-    r_max = float(np.max(np.linalg.norm(max_axis_dist, axis=1))) + 1.0e-6
-    r_cut = 4.0 / float(window_theta)
-    pp = _build_radial_ppoly(rem_fn, 0.0, r_max, r_cut)
-
-    n_tgt = int(targets_01.shape[0])
-    out_dt = np.float64 if is_real_yukawa else np.complex128
-    t_rem = np.empty((n_tgt, q_i**3), dtype=np.complex128)
-    chunk = 64
-    lw1_t = np.ascontiguousarray(lw1.T)
-    for start in range(0, n_tgt, chunk):
-        end = min(n_tgt, start + chunk)
-        r_blk = np.linalg.norm(
-            targets_01[start:end, None, :] - y_quad[None, :, :], axis=2
-        )
-        r_vals = pp(r_blk).reshape(end - start, int(q_quad) ** 3)
-        t_rem[start:end] = _apply_separable_3d(r_vals, lw1_t)
-    res = t_sing + t_rem
-    if is_real_yukawa:
-        return np.ascontiguousarray(res.real, dtype=out_dt)
-    return np.ascontiguousarray(res, dtype=out_dt)
+    tq, (tg, wg) = leggauss(qi)[0], leggauss(qq)
+    xg = 0.5 * (tg + 1.0)
+    l1 = chebvander(tg, qi - 1) @ np.linalg.inv(chebvander(tq, qi - 1))
+    lw_t = np.ascontiguousarray((l1 * (0.5 * wg)[:, None]).T, dtype=np.float64)
+    gx, gy, gz = np.meshgrid(xg, xg, xg, indexing="ij")
+    yq = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+    rmax = float(np.max(np.linalg.norm(
+        np.maximum(np.abs(targets_01), np.abs(targets_01 - 1.0)), axis=1
+    ))) + 1.0e-6
+    pp = _wrke._build_radial_ppoly(rem, 0.0, rmax, 4.0 / wt)
+    nt = int(targets_01.shape[0])
+    t_r = np.empty((nt, qi**3), dtype=np.complex128)
+    for st in range(0, nt, 64):
+        en = min(nt, st + 64)
+        rb = np.linalg.norm(targets_01[st:en, None, :] - yq[None, :, :], axis=2)
+        t_r[st:en] = _apply_separable_3d(pp(rb).reshape(en - st, qq**3), lw_t)
+    res = t_s + t_r
+    return (
+        np.ascontiguousarray(res.real, dtype=np.float64)
+        if is_real_yukawa else np.ascontiguousarray(res, dtype=np.complex128)
+    )
 
 
 def build_canonical_dense_list1_tables(
-    q_order: int,
-    *,
-    kernel: KernelKind = "laplace",
-    param: float = 0.0,
+    q_order: int, *, kernel: _tp.KernelKind = "laplace", param: float = 0.0,
     box_extent: float = 1.0,
 ) -> tuple[np.ndarray, dict[tuple[int, int, int], np.ndarray]]:
-    """Build exact dense 3D canonical List 1 blocks.
-
-    Returns ``(T_self, canonical_neighbors)``.
-
-    Exploits the exact :math:`B_3` stabilizer of each canonical offset (48x fewer
-    rows for self, 8x for face, 4x for edge, 6x for vertex) and uses the
-    dimension-reducing identity builder for 3D Laplace and windowed RKE for 3D
-    Yukawa and Helmholtz.
-
-    :arg q_order: 1D Gauss--Legendre polynomial order :math:`q \\ge 2`.
-    :arg kernel: ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
-    :arg param: Screening :math:`\\kappa > 0` for Yukawa, wavenumber
-        :math:`k > 0` for Helmholtz, or ``0.0`` for Laplace.
-    :arg box_extent: Physical width :math:`b > 0` of a leaf box.
-    :returns: ``(T_self, canonical_neighbors)`` where ``T_self`` has shape
-        ``(q^3, q^3)`` and ``canonical_neighbors`` maps each canonical offset
-        in :data:`CANONICAL_NONSELF_OFFSETS_3D` to its ``(q^3, q^3)`` matrix.
-    """
-    q = int(q_order)
-    h = float(box_extent)
+    """Build exact dense 3D canonical List 1 blocks ``(T_self, neighbors)``."""
+    q, h = int(q_order), float(box_extent)
     if not math.isfinite(h) or h <= 0.0:
-        raise ValueError(f"box_extent must be finite and > 0, got {box_extent!r}")
-    kind, _p_val, sigma, _ = _validate_kernel_and_param(kernel, param)
-    _, pts_01, _, _, _ = _unit_box_gl_grid_3d(q)
-
-    all_deltas = ((0, 0, 0), *CANONICAL_NONSELF_OFFSETS_3D)
-    stab_meta = {d: _orbit_row_representatives_3d(q, d) for d in all_deltas}
-
-    # Gather all unique stabilizer-representative target points across all 4 orbits
-    tgt_chunks: list[np.ndarray] = []
-    slices: dict[tuple[int, int, int], slice] = {}
-    offset_row = 0
-    for d in all_deltas:
-        rep_rows = stab_meta[d][0]
-        pts_d = pts_01[rep_rows] + np.asarray(d, dtype=np.float64)[None, :]
-        tgt_chunks.append(pts_d)
-        slices[d] = slice(offset_row, offset_row + rep_rows.size)
-        offset_row += int(rep_rows.size)
-    all_tgts_unit = np.ascontiguousarray(np.vstack(tgt_chunks), dtype=np.float64)
-
-    if kind == "laplace":
-        all_rows = identity_cardinal_rows(
-            all_tgts_unit, q, kernel_type="Laplace", source_box_extent=1.0
+        raise ValueError(f"box_extent must be > 0, got {box_extent!r}")
+    kind, _, sigma, _ = _tp._validate_kernel_and_param(kernel, param)
+    pts_01 = _tp._unit_box_gl_grid_3d(q)[1]
+    all_d = ((0, 0, 0), *_tp.CANONICAL_NONSELF_OFFSETS_3D)
+    stab = {d: _orbit_row_representatives_3d(q, d) for d in all_d}
+    chunks, slices, off = [], {}, 0
+    for d in all_d:
+        rep = stab[d][0]
+        chunks.append(pts_01[rep] + np.asarray(d, np.float64)[None, :])
+        slices[d], off = slice(off, off + rep.size), off + int(rep.size)
+    tgts = np.ascontiguousarray(np.vstack(chunks), dtype=np.float64)
+    raw = (
+        identity_cardinal_rows(tgts, q, kernel_type="Laplace", source_box_extent=1.0)
+        if kind == "laplace"
+        else _evaluate_windowed_rke_rows(
+            tgts, q, complex(sigma) * (h * h), is_real_yukawa=(kind == "yukawa")
         )
-        # Scale [0, 1]^3 to [0, h]^3: int G(h x - h y) h^3 dy = h^2 * T_unit
-        all_rows = np.ascontiguousarray((h * h) * all_rows, dtype=np.float64)
-    else:
-        # On [0, h]^3: physical block equals h^2 * T_unit(zeta_unit = sigma * h^2)
-        zeta_unit = complex(sigma) * (h * h)
-        all_rows = _evaluate_windowed_rke_rows(
-            all_tgts_unit,
-            q,
-            zeta_unit,
-            is_real_yukawa=(kind == "yukawa"),
-        )
-        all_rows = np.ascontiguousarray((h * h) * all_rows)
-
-    unfolded: dict[tuple[int, int, int], np.ndarray] = {}
-    for d in all_deltas:
-        _, row_to_rep, row_to_stab, stab_perms = stab_meta[d]
-        unfolded[d] = _unfold_stabilizer_rows(
-            all_rows[slices[d]], row_to_rep, row_to_stab, stab_perms
-        )
-
-    t_self = unfolded[(0, 0, 0)]
-    canon_neighbors = {d: unfolded[d] for d in CANONICAL_NONSELF_OFFSETS_3D}
-    return t_self, canon_neighbors
+    )
+    rows = np.ascontiguousarray((h * h) * raw)
+    unf = {d: _unfold_stabilizer_rows(rows[slices[d]], *stab[d][1:]) for d in all_d}
+    return unf[(0, 0, 0)], {d: unf[d] for d in _tp.CANONICAL_NONSELF_OFFSETS_3D}
 
 
 def reconstruct_dense_neighbor_via_b3(
     canonical_neighbors: Mapping[tuple[int, int, int], np.ndarray],
-    delta: tuple[int, int, int],
-    q_order: int,
+    delta: tuple[int, int, int], q_order: int,
 ) -> np.ndarray:
     """Reconstruct dense ``(q^3, q^3)`` matrix for *delta* from canonical orbits."""
-    orbit_id, b_code, _, _, _ = _decode_orbit_b_code(delta)
-    canon_delta = CANONICAL_NONSELF_OFFSETS_3D[orbit_id]
-    t_canon = canonical_neighbors[canon_delta]
-    perm = b_code_node_permutation(b_code, int(q_order), 3)
-    return np.ascontiguousarray(t_canon[np.ix_(perm, perm)])
-
-
+    oid, b_code = _decode_orbit_b_code(delta)[:2]
+    perm = _orb.b_code_node_permutation(b_code, int(q_order), 3)
+    can_off = _tp.CANONICAL_NONSELF_OFFSETS_3D[oid]
+    return np.ascontiguousarray(canonical_neighbors[can_off][np.ix_(perm, perm)])
 
 
 @dataclass(frozen=True)
@@ -347,7 +195,6 @@ class _WeylCompressedSelf:
     row_to_rep: np.ndarray
     row_to_stab: np.ndarray
     stab_perms: tuple[np.ndarray, ...]
-    # Stored minimal rows of shape (n_rep, q^3) — up to 48x smaller than q^6!
     rep_mat: np.ndarray
 
     @property
@@ -363,105 +210,70 @@ class _WeylCompressedSelf:
 
     def apply(self, f_boxes: np.ndarray) -> np.ndarray:
         """Apply ``T_self`` to ``f_boxes`` of shape ``(n_boxes, q^3)``."""
-        # Compute all n_rep Weyl rows per stabilizer permutation or materialize once
-        # For batched evaluation, apply each stabilizer group directly via BLAS GEMM:
-        n_boxes, n_q = f_boxes.shape
-        out = np.empty(
-            (n_boxes, n_q), dtype=np.result_type(f_boxes.dtype, self.rep_mat.dtype)
-        )
-        for s_idx, perm in enumerate(self.stab_perms):
-            rows_s = np.flatnonzero(self.row_to_stab == s_idx)
-            if rows_s.size == 0:
-                continue
-            # f_perm[:, j] = f[:, perm_inv[j]]? Wait:
-            # T_self[i, k] = rep_mat[rep(i), perm[k]], so
-            # sum_k T_self[i, k] f[b, k] = sum_k rep_mat[rep(i), perm[k]] f[b, k]
-            #                            = sum_m rep_mat[rep(i), m] f[b, inv_perm[m]]
-            inv_perm = np.argsort(perm)
-            reps_s = self.row_to_rep[rows_s]
-            out[:, rows_s] = f_boxes[:, inv_perm] @ self.rep_mat[reps_s, :].T
+        dt = np.result_type(f_boxes.dtype, self.rep_mat.dtype)
+        out = np.empty(f_boxes.shape, dtype=dt)
+        for si, perm in enumerate(self.stab_perms):
+            rs = np.flatnonzero(self.row_to_stab == si)
+            if rs.size:
+                out[:, rs] = (
+                    f_boxes[:, np.argsort(perm)]
+                    @ self.rep_mat[self.row_to_rep[rs], :].T
+                )
         return out
 
 
-
-
 def _eval_3d_pde_conforming_basis(
-    pts_centered: np.ndarray,
-    harm_deg: int,
-    kernel: KernelKind,
-    param: float,
+    pts_centered: np.ndarray, harm_deg: int, kernel: _tp.KernelKind, param: float,
     box_extent: float,
 ) -> np.ndarray:
-    """Evaluate the 3D :math:`L^2(\\hat{B}^3)`-orthonormal PDE basis on a cube."""
-    r_ball = 0.5 * math.sqrt(3.0)
+    """Evaluate 3D :math:`L^2(\\hat{B}^3)`-orthonormal PDE basis on a cube."""
+    r_b, sc = 0.5 * math.sqrt(3.0), float(param) * float(box_extent)
     if kernel == "laplace":
-        return np.asarray(eval_laplace_3d(pts_centered, harm_deg, radius=r_ball))
-    scaled_param = float(param) * float(box_extent)
+        return np.asarray(_rec.eval_laplace_3d(pts_centered, harm_deg, radius=r_b))
     if kernel == "yukawa":
         return np.asarray(
-            eval_yukawa_3d(pts_centered, harm_deg, scaled_param, radius=r_ball)
+            _rec.eval_yukawa_3d(pts_centered, harm_deg, sc, radius=r_b)
         )
     if kernel == "helmholtz":
         return np.asarray(
-            eval_helmholtz_3d(pts_centered, harm_deg, scaled_param, radius=r_ball)
+            _rec.eval_helmholtz_3d(pts_centered, harm_deg, sc, radius=r_b)
         )
     raise ValueError(f"unsupported kernel={kernel!r}")
 
 
 def _compress_orbit_svd(
-    mat: np.ndarray,
-    *,
-    tol: float | None,
-    rank_ratio: float,
-    force_svd: bool,
+    mat: np.ndarray, *, tol: float | None, rank_ratio: float, force_svd: bool
 ) -> tuple[bool, int, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Optionally compress *mat* ``(m, n)`` into rank-``r`` SVD factors."""
     m, n = mat.shape
     if tol is None:
         return False, min(m, n), np.ascontiguousarray(mat), None, None
     u, s, vh = np.linalg.svd(mat, full_matrices=False)
-    if s.size == 0 or float(s[0]) == 0.0:
-        r = 0
-    else:
-        r = int(np.sum(s > float(tol) * float(s[0])))
-        r = max(1, min(r, int(s.size)))
-    if force_svd or (r * (m + n) < float(rank_ratio) * m * n):
-        sqrt_s = np.sqrt(s[:r])
-        u_left = np.ascontiguousarray(u[:, :r] * sqrt_s[None, :])
-        v_right = np.ascontiguousarray(sqrt_s[:, None] * vh[:r, :])
-        return True, r, None, u_left, v_right
+    r = (
+        0 if (s.size == 0 or float(s[0]) == 0.0)
+        else max(1, min(int(np.sum(s > float(tol) * float(s[0]))), int(s.size)))
+    )
+    if force_svd or r * (m + n) < float(rank_ratio) * m * n:
+        sq = np.sqrt(s[:r])
+        return (
+            True, r, None,
+            np.ascontiguousarray(u[:, :r] * sq[None, :]),
+            np.ascontiguousarray(sq[:, None] * vh[:r, :]),
+        )
     return False, min(m, n), np.ascontiguousarray(mat), None, None
 
 
 def _build_parity_blocked_self_core(
-    t_self_rem_core: np.ndarray,
-    src_par: np.ndarray,
-    tgt_par: np.ndarray,
-) -> _ParityBlockDiagSelf:
-    """Pack a parity-preserving self-residual core into 8 diagonal parity blocks."""
-    n_tgt, n_src = t_self_rem_core.shape
-    src_blocks: list[np.ndarray] = []
-    tgt_blocks: list[np.ndarray] = []
-    mat_blocks: list[np.ndarray] = []
-    for p in range(8):
-        s_idx = np.flatnonzero(src_par == p).astype(np.int32)
-        t_idx = np.flatnonzero(tgt_par == p).astype(np.int32)
-        src_blocks.append(s_idx)
-        tgt_blocks.append(t_idx)
-        if s_idx.size and t_idx.size:
-            mat_blocks.append(
-                np.ascontiguousarray(t_self_rem_core[np.ix_(t_idx, s_idx)])
-            )
-        else:
-            mat_blocks.append(
-                np.zeros((t_idx.size, s_idx.size), dtype=t_self_rem_core.dtype)
-            )
-    return _ParityBlockDiagSelf(
-        n_tgt=n_tgt,
-        n_src=n_src,
-        src_blocks=tuple(src_blocks),
-        tgt_blocks=tuple(tgt_blocks),
-        mat_blocks=tuple(mat_blocks),
+    t_self_rem_core: np.ndarray, src_par: np.ndarray, tgt_par: np.ndarray
+) -> _tp._ParityBlockDiagSelf:
+    """Pack a parity-preserving self-residual core into 8 diagonal blocks."""
+    sb = tuple(np.flatnonzero(src_par == p).astype(np.int32) for p in range(8))
+    tb = tuple(np.flatnonzero(tgt_par == p).astype(np.int32) for p in range(8))
+    mb = tuple(
+        np.ascontiguousarray(t_self_rem_core[np.ix_(t_i, s_i)])
+        if (s_i.size and t_i.size)
+        else np.zeros((t_i.size, s_i.size), dtype=t_self_rem_core.dtype)
+        for s_i, t_i in zip(sb, tb, strict=True)
     )
-
-
+    n_tgt, n_src = int(t_self_rem_core.shape[0]), int(t_self_rem_core.shape[1])
+    return _tp._ParityBlockDiagSelf(n_tgt, n_src, sb, tb, mb)
