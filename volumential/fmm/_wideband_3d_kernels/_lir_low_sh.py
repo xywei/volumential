@@ -10,8 +10,11 @@ checked ``@kernel(non_polyhedral=True)`` Loopty LIR stages.
 from __future__ import annotations
 
 import numpy as np
-from loopty import Arr, Fin, Real, Schedule, dims, kernel, local_scratch
+from loopty import Arr, DType, Fin, Real, Schedule, dims, kernel, local_scratch
 from loopty.math import ceil, cos, cosh, exp, sin, sinh, sqrt
+
+
+_T_sh = DType("T_sh", default=Real, kind="floating")
 
 
 (
@@ -170,8 +173,9 @@ def _eval_scaled_hn_3d(
 
 
 @kernel(non_polyhedral=True)
-def _eval_psi_tilde_point_3d(
+def _eval_sh_point_3d(
     p: np.int32,  # pyright: ignore
+    is_singular: np.int32,  # pyright: ignore
     dx: Real,  # pyright: ignore
     dy: Real,  # pyright: ignore
     dz: Real,  # pyright: ignore
@@ -179,24 +183,19 @@ def _eval_psi_tilde_point_3d(
     ki: Real,  # pyright: ignore
     s: Real,  # pyright: ignore
     p_buf: Arr[Fin[_p1_d], Fin[_p1_d], Real],  # pyright: ignore
-    jr_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
-    ji_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
+    rad_r: Arr[Fin[_p1_d], Real],  # pyright: ignore
+    rad_i: Arr[Fin[_p1_d], Real],  # pyright: ignore
     cm_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
     sm_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
     out_r: Arr[Fin[_nm1_d], Real],  # pyright: ignore
     out_i: Arr[Fin[_nm1_d], Real],  # pyright: ignore
 ):
-    """Evaluate regular scaled spherical-harmonic basis Psi_tilde_n^m."""
+    """Evaluate regular (``Psi_tilde``, 0) or singular (``Phi_tilde``, 1) SH."""
     r = sqrt(dx * dx + dy * dy + dz * dz)
-    u = 1.0
-    if r > 0.0:
-        u = dz / r
+    u = (dz / r) if r > 0.0 else 1.0
     rho = sqrt(dx * dx + dy * dy)
-    cphi = 1.0
-    sphi = 0.0
-    if rho > 0.0:
-        cphi = dx / rho
-        sphi = dy / rho
+    cphi = (dx / rho) if rho > 0.0 else 1.0
+    sphi = (dy / rho) if rho > 0.0 else 0.0
 
     cm_buf[0] = 1.0
     sm_buf[0] = 0.0
@@ -205,13 +204,16 @@ def _eval_psi_tilde_point_3d(
         sm_buf[m] = sm_buf[m - 1] * cphi + cm_buf[m - 1] * sphi
 
     _eval_schmidt_pnm_3d(p, u, p_buf)
-    _eval_scaled_jn_hat_3d(p, kr * r, ki * r, jr_buf, ji_buf)
+    if is_singular == 0:
+        _eval_scaled_jn_hat_3d(p, kr * r, ki * r, rad_r, rad_i)
+    else:
+        _eval_scaled_hn_3d(p, r, kr, ki, s, rad_r, rad_i)
 
     inv_s = 1.0 / s
     rp = 1.0
     for n in range(p + 1):
-        fr = rp * jr_buf[n]
-        fi = rp * ji_buf[n]
+        fr = (rp * rad_r[n]) if is_singular == 0 else rad_r[n]
+        fi = (rp * rad_i[n]) if is_singular == 0 else rad_i[n]
         base = n * n + n
         p0 = p_buf[n, 0]
         out_r[base] = fr * p0
@@ -226,62 +228,80 @@ def _eval_psi_tilde_point_3d(
             out_i[base + m] = ar * sm + ai * cm
             out_r[base - m] = ar * cm + ai * sm
             out_i[base - m] = ai * cm - ar * sm
-        rp *= r * inv_s
+        if is_singular == 0:
+            rp *= r * inv_s
 
 
 @kernel(non_polyhedral=True)
-def _eval_phi_tilde_point_3d(
-    p: np.int32,  # pyright: ignore
-    dx: Real,  # pyright: ignore
-    dy: Real,  # pyright: ignore
-    dz: Real,  # pyright: ignore
-    kr: Real,  # pyright: ignore
-    ki: Real,  # pyright: ignore
-    s: Real,  # pyright: ignore
-    p_buf: Arr[Fin[_p1_d], Fin[_p1_d], Real],  # pyright: ignore
-    hr_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
-    hi_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
-    cm_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
-    sm_buf: Arr[Fin[_p1_d], Real],  # pyright: ignore
-    out_r: Arr[Fin[_nm1_d], Real],  # pyright: ignore
-    out_i: Arr[Fin[_nm1_d], Real],  # pyright: ignore
+def _modal_deriv_coeffs_3d(
+    n: np.int32,  # pyright: ignore
+    m: np.int32,  # pyright: ignore
+    kind: np.int32,  # pyright: ignore
+    inv_s: Real,  # pyright: ignore
+    ks2r: Real,  # pyright: ignore
+    ks2i: Real,  # pyright: ignore
+    out: Arr[Fin[10], Real],  # pyright: ignore
 ):
-    """Evaluate singular scaled spherical-harmonic basis Phi_tilde_n^m."""
-    r = sqrt(dx * dx + dy * dy + dz * dz)
-    u = dz / r
-    rho = sqrt(dx * dx + dy * dy)
-    cphi = 1.0
-    sphi = 0.0
-    if rho > 0.0:
-        cphi = dx / rho
-        sphi = dy / rho
+    """Fill (cdn_r, cdn_i, cup_r, cup_i, w_dn, w_up, a_dn, a_up, b_dn, b_up)."""
+    cdn_r = 0.0
+    cdn_i = 0.0
+    cup_r = 0.0
+    cup_i = 0.0
+    if kind == 0:
+        cdn_r = inv_s
+        sc = inv_s / float((2 * n + 1) * (2 * n + 3))
+        cup_r = ks2r * sc
+        cup_i = ks2i * sc
+    else:
+        if n >= 1:
+            sc = inv_s / float((2 * n - 1) * (2 * n + 1))
+            cdn_r = ks2r * sc
+            cdn_i = ks2i * sc
+        cup_r = inv_s
+    am = -m if m < 0 else m
+    w_dn = sqrt(float(n * n - m * m)) if (n >= 1 and am <= n - 1) else 0.0
+    w_up = sqrt(float((n + 1) * (n + 1) - m * m))
 
-    cm_buf[0] = 1.0
-    sm_buf[0] = 0.0
-    for m in range(1, p + 1):
-        cm_buf[m] = cm_buf[m - 1] * cphi - sm_buf[m - 1] * sphi
-        sm_buf[m] = sm_buf[m - 1] * cphi + cm_buf[m - 1] * sphi
+    a_dn = 0.0
+    a_up = 0.0
+    if m >= 0:
+        v = (n - m - 1) * (n - m)
+        if v > 0:
+            a_dn = -sqrt(float(v))
+        a_up = sqrt(float((n + m + 1) * (n + m + 2)))
+    else:
+        mm = -m
+        a_dn = sqrt(float((n + mm - 1) * (n + mm)))
+        a_up = -sqrt(float((n - mm + 1) * (n - mm + 2)))
+    amp = -(m + 1) if (m + 1) < 0 else (m + 1)
+    if not (n >= 1 and amp <= n - 1):
+        a_dn = 0.0
 
-    _eval_schmidt_pnm_3d(p, u, p_buf)
-    _eval_scaled_hn_3d(p, r, kr, ki, s, hr_buf, hi_buf)
+    b_dn = 0.0
+    b_up = 0.0
+    if m <= 0:
+        mm = -m
+        v = (n - mm - 1) * (n - mm)
+        if v > 0:
+            b_dn = -sqrt(float(v))
+        b_up = sqrt(float((n + mm + 1) * (n + mm + 2)))
+    else:
+        b_dn = sqrt(float((n + m - 1) * (n + m)))
+        b_up = -sqrt(float((n - m + 1) * (n - m + 2)))
+    amm = -(m - 1) if (m - 1) < 0 else (m - 1)
+    if not (n >= 1 and amm <= n - 1):
+        b_dn = 0.0
 
-    for n in range(p + 1):
-        fr = hr_buf[n]
-        fi = hi_buf[n]
-        base = n * n + n
-        p0 = p_buf[n, 0]
-        out_r[base] = fr * p0
-        out_i[base] = fi * p0
-        for m in range(1, n + 1):
-            pm = p_buf[n, m]
-            ar = fr * pm
-            ai = fi * pm
-            cm = cm_buf[m]
-            sm = sm_buf[m]
-            out_r[base + m] = ar * cm - ai * sm
-            out_i[base + m] = ar * sm + ai * cm
-            out_r[base - m] = ar * cm + ai * sm
-            out_i[base - m] = ai * cm - ar * sm
+    out[0] = cdn_r
+    out[1] = cdn_i
+    out[2] = cup_r
+    out[3] = cup_i
+    out[4] = w_dn
+    out[5] = w_up
+    out[6] = a_dn
+    out[7] = a_up
+    out[8] = b_dn
+    out[9] = b_up
 
 
 @kernel(non_polyhedral=True)
@@ -304,91 +324,42 @@ def _apply_modal_deriv_3d(
     inv_s = 1.0 / s
     ks2r = (kr * kr - ki * ki) * s * s
     ks2i = (2.0 * kr * ki) * s * s
+    cf = local_scratch((10,), Real, init=0.0)
 
     for n in range(p + 1):
-        cdn_r = 0.0
-        cdn_i = 0.0
-        cup_r = 0.0
-        cup_i = 0.0
-        if kind == 0:
-            cdn_r = inv_s
-            sc = inv_s / float((2 * n + 1) * (2 * n + 3))
-            cup_r = ks2r * sc
-            cup_i = ks2i * sc
-        else:
-            if n >= 1:
-                sc = inv_s / float((2 * n - 1) * (2 * n + 1))
-                cdn_r = ks2r * sc
-                cdn_i = ks2i * sc
-            cup_r = inv_s
-
+        b_dn_row = (n - 1) * (n - 1) + (n - 1)
+        b_up_row = (n + 1) * (n + 1) + (n + 1)
         for m in range(-n, n + 1):
             idx = n * n + n + m
-            am = m
-            if am < 0:
-                am = -am
+            _modal_deriv_coeffs_3d(n, m, kind, inv_s, ks2r, ks2i, cf)
+            cdn_r, cdn_i, cup_r, cup_i = cf[0], cf[1], cf[2], cf[3]
+            w_dn, w_up, a_dn, a_up, b_dn, b_up = (
+                cf[4], cf[5], cf[6], cf[7], cf[8], cf[9]
+            )
 
-            zr = 0.0
-            zi = 0.0
-            if n >= 1 and am <= n - 1:
-                w = sqrt(float(n * n - m * m))
-                id_dn = (n - 1) * (n - 1) + (n - 1) + m
-                zr += w * (cdn_r * ar[id_dn] - cdn_i * ai[id_dn])
-                zi += w * (cdn_r * ai[id_dn] + cdn_i * ar[id_dn])
-            w_up = sqrt(float((n + 1) * (n + 1) - m * m))
-            id_up = (n + 1) * (n + 1) + (n + 1) + m
-            zr -= w_up * (cup_r * ar[id_up] - cup_i * ai[id_up])
-            zi -= w_up * (cup_r * ai[id_up] + cup_i * ar[id_up])
+            zr = -w_up * (cup_r * ar[b_up_row + m] - cup_i * ai[b_up_row + m])
+            zi = -w_up * (cup_r * ai[b_up_row + m] + cup_i * ar[b_up_row + m])
+            if w_dn != 0.0:
+                zr += w_dn * (cdn_r * ar[b_dn_row + m] - cdn_i * ai[b_dn_row + m])
+                zi += w_dn * (cdn_r * ai[b_dn_row + m] + cdn_i * ar[b_dn_row + m])
             dzr[idx] = zr
             dzi[idx] = zi
 
-            a_dn = 0.0
-            a_up = 0.0
-            if m >= 0:
-                v = (n - m - 1) * (n - m)
-                if v > 0:
-                    a_dn = -sqrt(float(v))
-                a_up = sqrt(float((n + m + 1) * (n + m + 2)))
-            else:
-                mm = -m
-                a_dn = sqrt(float((n + mm - 1) * (n + mm)))
-                a_up = -sqrt(float((n - mm + 1) * (n - mm + 2)))
-            amp = m + 1
-            if amp < 0:
-                amp = -amp
-            dpr = 0.0
-            dpi = 0.0
-            if n >= 1 and amp <= n - 1 and a_dn != 0.0:
-                id_dn = (n - 1) * (n - 1) + (n - 1) + (m + 1)
-                dpr += a_dn * (cdn_r * ar[id_dn] - cdn_i * ai[id_dn])
-                dpi += a_dn * (cdn_r * ai[id_dn] + cdn_i * ar[id_dn])
-            id_up = (n + 1) * (n + 1) + (n + 1) + (m + 1)
-            dpr -= a_up * (cup_r * ar[id_up] - cup_i * ai[id_up])
-            dpi -= a_up * (cup_r * ai[id_up] + cup_i * ar[id_up])
+            id_pu = b_up_row + m + 1
+            dpr = -a_up * (cup_r * ar[id_pu] - cup_i * ai[id_pu])
+            dpi = -a_up * (cup_r * ai[id_pu] + cup_i * ar[id_pu])
+            if a_dn != 0.0:
+                id_pd = b_dn_row + m + 1
+                dpr += a_dn * (cdn_r * ar[id_pd] - cdn_i * ai[id_pd])
+                dpi += a_dn * (cdn_r * ai[id_pd] + cdn_i * ar[id_pd])
 
-            b_dn = 0.0
-            b_up = 0.0
-            if m <= 0:
-                mm = -m
-                v = (n - mm - 1) * (n - mm)
-                if v > 0:
-                    b_dn = -sqrt(float(v))
-                b_up = sqrt(float((n + mm + 1) * (n + mm + 2)))
-            else:
-                b_dn = sqrt(float((n + m - 1) * (n + m)))
-                b_up = -sqrt(float((n - m + 1) * (n - m + 2)))
-            amm = m - 1
-            if amm < 0:
-                amm = -amm
-            dmr = 0.0
-            dmi = 0.0
-            if n >= 1 and amm <= n - 1 and b_dn != 0.0:
-                id_dn = (n - 1) * (n - 1) + (n - 1) + (m - 1)
-                dmr += b_dn * (cdn_r * ar[id_dn] - cdn_i * ai[id_dn])
-                dmi += b_dn * (cdn_r * ai[id_dn] + cdn_i * ar[id_dn])
-            id_up = (n + 1) * (n + 1) + (n + 1) + (m - 1)
-            dmr -= b_up * (cup_r * ar[id_up] - cup_i * ai[id_up])
-            dmi -= b_up * (cup_r * ai[id_up] + cup_i * ar[id_up])
+            id_mu = b_up_row + m - 1
+            dmr = -b_up * (cup_r * ar[id_mu] - cup_i * ai[id_mu])
+            dmi = -b_up * (cup_r * ai[id_mu] + cup_i * ar[id_mu])
+            if b_dn != 0.0:
+                id_md = b_dn_row + m - 1
+                dmr += b_dn * (cdn_r * ar[id_md] - cdn_i * ai[id_md])
+                dmi += b_dn * (cdn_r * ai[id_md] + cdn_i * ar[id_md])
 
             dxr[idx] = 0.5 * (dpr + dmr)
             dxi[idx] = 0.5 * (dpi + dmi)
@@ -425,72 +396,41 @@ def _apply_modal_deriv_transpose_3d(
     inv_s = 1.0 / s
     ks2r = (kr * kr - ki * ki) * s * s
     ks2i = (2.0 * kr * ki) * s * s
+    cf = local_scratch((10,), Real, init=0.0)
 
     for n in range(p + 1):
-        cdn_r = 0.0
-        cdn_i = 0.0
-        cup_r = 0.0
-        cup_i = 0.0
-        if kind == 0:
-            cdn_r = inv_s
-            sc = inv_s / float((2 * n + 1) * (2 * n + 3))
-            cup_r = ks2r * sc
-            cup_i = ks2i * sc
-        else:
-            if n >= 1:
-                sc = inv_s / float((2 * n - 1) * (2 * n + 1))
-                cdn_r = ks2r * sc
-                cdn_i = ks2i * sc
-            cup_r = inv_s
-
+        b_dn_row = (n - 1) * (n - 1) + (n - 1)
+        b_up_row = (n + 1) * (n + 1) + (n + 1)
         for m in range(-n, n + 1):
             idx = n * n + n + m
             vr = cr[idx]
             vi = ci[idx]
             if vr == 0.0 and vi == 0.0:
                 continue
+            _modal_deriv_coeffs_3d(n, m, kind, inv_s, ks2r, ks2i, cf)
+            dn_r = cf[0] * vr - cf[1] * vi
+            dn_i = cf[0] * vi + cf[1] * vr
+            up_r = cf[2] * vr - cf[3] * vi
+            up_i = cf[2] * vi + cf[3] * vr
+            w_dn, w_up, a_dn, a_up, b_dn, b_up = (
+                cf[4], cf[5], cf[6], cf[7], cf[8], cf[9]
+            )
 
-            dn_r = cdn_r * vr - cdn_i * vi
-            dn_i = cdn_r * vi + cdn_i * vr
-            up_r = cup_r * vr - cup_i * vi
-            up_i = cup_r * vi + cup_i * vr
+            if w_dn != 0.0:
+                czr[b_dn_row + m] += w_dn * dn_r
+                czi[b_dn_row + m] += w_dn * dn_i
+            czr[b_up_row + m] -= w_up * up_r
+            czi[b_up_row + m] -= w_up * up_i
 
-            am = m
-            if am < 0:
-                am = -am
-            if n >= 1 and am <= n - 1:
-                w = sqrt(float(n * n - m * m))
-                id_z = (n - 1) * (n - 1) + (n - 1) + m
-                czr[id_z] += w * dn_r
-                czi[id_z] += w * dn_i
-            w_up = sqrt(float((n + 1) * (n + 1) - m * m))
-            id_zu = (n + 1) * (n + 1) + (n + 1) + m
-            czr[id_zu] -= w_up * up_r
-            czi[id_zu] -= w_up * up_i
-
-            a_dn = 0.0
-            a_up = 0.0
-            if m >= 0:
-                v = (n - m - 1) * (n - m)
-                if v > 0:
-                    a_dn = -sqrt(float(v))
-                a_up = sqrt(float((n + m + 1) * (n + m + 2)))
-            else:
-                mm = -m
-                a_dn = sqrt(float((n + mm - 1) * (n + mm)))
-                a_up = -sqrt(float((n - mm + 1) * (n - mm + 2)))
-            amp = m + 1
-            if amp < 0:
-                amp = -amp
-            if n >= 1 and amp <= n - 1 and a_dn != 0.0:
-                id_p = (n - 1) * (n - 1) + (n - 1) + (m + 1)
+            if a_dn != 0.0:
+                id_p = b_dn_row + m + 1
                 tr = 0.5 * a_dn * dn_r
                 ti = 0.5 * a_dn * dn_i
                 cxr[id_p] += tr
                 cxi[id_p] += ti
                 cyr[id_p] += ti
                 cyi[id_p] -= tr
-            id_pu = (n + 1) * (n + 1) + (n + 1) + (m + 1)
+            id_pu = b_up_row + m + 1
             tr_pu = -0.5 * a_up * up_r
             ti_pu = -0.5 * a_up * up_i
             cxr[id_pu] += tr_pu
@@ -498,29 +438,15 @@ def _apply_modal_deriv_transpose_3d(
             cyr[id_pu] += ti_pu
             cyi[id_pu] -= tr_pu
 
-            b_dn = 0.0
-            b_up = 0.0
-            if m <= 0:
-                mm = -m
-                v = (n - mm - 1) * (n - mm)
-                if v > 0:
-                    b_dn = -sqrt(float(v))
-                b_up = sqrt(float((n + mm + 1) * (n + mm + 2)))
-            else:
-                b_dn = sqrt(float((n + m - 1) * (n + m)))
-                b_up = -sqrt(float((n - m + 1) * (n - m + 2)))
-            amm = m - 1
-            if amm < 0:
-                amm = -amm
-            if n >= 1 and amm <= n - 1 and b_dn != 0.0:
-                id_m = (n - 1) * (n - 1) + (n - 1) + (m - 1)
+            if b_dn != 0.0:
+                id_m = b_dn_row + m - 1
                 tr = 0.5 * b_dn * dn_r
                 ti = 0.5 * b_dn * dn_i
                 cxr[id_m] += tr
                 cxi[id_m] += ti
                 cyr[id_m] -= ti
                 cyi[id_m] += tr
-            id_mu = (n + 1) * (n + 1) + (n + 1) + (m - 1)
+            id_mu = b_up_row + m - 1
             tr_mu = -0.5 * b_up * up_r
             ti_mu = -0.5 * b_up * up_i
             cxr[id_mu] += tr_mu
@@ -535,27 +461,29 @@ def _apply_modal_deriv_transpose_3d(
 
 
 @kernel(non_polyhedral=True)
-def eval_p2m_low_3d_lir(
-    leaf_box_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
-    leaf_loc_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
+def eval_sh_src_to_exp_3d_lir(
+    tgt_box_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
+    tgt_loc_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
+    src_ptr: Arr[Fin[_n_ptr_sh], np.int32],  # pyright: ignore
+    src_box_ids: Arr[Fin[_n_edge_sh], np.int32],  # pyright: ignore
     src_start: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
     src_end: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
-    cx: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cy: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cz: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    sx: Arr[Fin[_n_src_sh], Real],  # pyright: ignore
-    sy: Arr[Fin[_n_src_sh], Real],  # pyright: ignore
-    sz: Arr[Fin[_n_src_sh], Real],  # pyright: ignore
+    cx: Arr[Fin[_n_box_sh], _T_sh],  # pyright: ignore
+    cy: Arr[Fin[_n_box_sh], _T_sh],  # pyright: ignore
+    cz: Arr[Fin[_n_box_sh], _T_sh],  # pyright: ignore
+    sx: Arr[Fin[_n_src_sh], _T_sh],  # pyright: ignore
+    sy: Arr[Fin[_n_src_sh], _T_sh],  # pyright: ignore
+    sz: Arr[Fin[_n_src_sh], _T_sh],  # pyright: ignore
     has_chg: np.int32,  # pyright: ignore
-    cr: Arr[Fin[_n_cr_sh], Real],  # pyright: ignore
-    ci: Arr[Fin[_n_cr_sh], Real],  # pyright: ignore
+    cr: Arr[Fin[_n_cr_sh], _T_sh],  # pyright: ignore
+    ci: Arr[Fin[_n_cr_sh], _T_sh],  # pyright: ignore
     has_dip: np.int32,  # pyright: ignore
-    pxr: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pxi: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pyr: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pyi: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pzr: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pzi: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
+    pxr: Arr[Fin[_n_dip_sh], _T_sh],  # pyright: ignore
+    pxi: Arr[Fin[_n_dip_sh], _T_sh],  # pyright: ignore
+    pyr: Arr[Fin[_n_dip_sh], _T_sh],  # pyright: ignore
+    pyi: Arr[Fin[_n_dip_sh], _T_sh],  # pyright: ignore
+    pzr: Arr[Fin[_n_dip_sh], _T_sh],  # pyright: ignore
+    pzi: Arr[Fin[_n_dip_sh], _T_sh],  # pyright: ignore
     kr: Real,  # pyright: ignore
     ki: Real,  # pyright: ignore
     p: np.int32,  # pyright: ignore
@@ -563,28 +491,29 @@ def eval_p2m_low_3d_lir(
     p1_dim: np.int32,  # pyright: ignore
     nmodes1: np.int32,  # pyright: ignore
     rscale: Real,  # pyright: ignore
-    m_r: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-    m_i: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
+    is_singular: np.int32,  # pyright: ignore
+    out_r: Arr[Fin[_n_loc_sh], Fin[_nm_d], _T_sh],  # pyright: ignore
+    out_i: Arr[Fin[_n_loc_sh], Fin[_nm_d], _T_sh],  # pyright: ignore
 ):
-    """Low-frequency 3D leaf P2M (charges + dipoles) into scaled SH moments."""
-    for li in Fin[_n_leaf_sh]:
-        b = leaf_box_ids[li]
-        ss = src_start[b]
-        se = src_end[b]
-        if ss >= se:
+    """Unified low-frequency 3D P2M (``is_singular=0``) and List-4 P2L (``1``)."""
+    for ti in Fin[_n_leaf_sh]:
+        p0 = src_ptr[ti]
+        p1_ = src_ptr[ti + 1]
+        if p0 >= p1_:
             continue
-        loc = leaf_loc_ids[li]
-        bx = cx[b]
-        by = cy[b]
-        bz = cz[b]
+        tb = tgt_box_ids[ti]
+        tloc = tgt_loc_ids[ti]
+        bx = float(cx[tb])
+        by = float(cy[tb])
+        bz = float(cz[tb])
 
         p_buf = local_scratch((p1_dim, p1_dim), Real, init=0.0)
-        jr = local_scratch((p1_dim,), Real, init=0.0)
-        ji = local_scratch((p1_dim,), Real, init=0.0)
+        rad_r = local_scratch((p1_dim,), Real, init=0.0)
+        rad_i = local_scratch((p1_dim,), Real, init=0.0)
         cm = local_scratch((p1_dim,), Real, init=0.0)
         sm = local_scratch((p1_dim,), Real, init=0.0)
-        psi_r = local_scratch((nmodes1,), Real, init=0.0)
-        psi_i = local_scratch((nmodes1,), Real, init=0.0)
+        bas_r = local_scratch((nmodes1,), Real, init=0.0)
+        bas_i = local_scratch((nmodes1,), Real, init=0.0)
         axr = local_scratch((nmodes1,), Real, init=0.0)
         axi = local_scratch((nmodes1,), Real, init=0.0)
         ayr = local_scratch((nmodes1,), Real, init=0.0)
@@ -598,220 +527,101 @@ def eval_p2m_low_3d_lir(
         dzr = local_scratch((_nm_d,), Real, init=0.0)
         dzi = local_scratch((_nm_d,), Real, init=0.0)
 
-        for j in range(ss, se):
-            _eval_psi_tilde_point_3d(
-                p1,
-                sx[j] - bx,
-                sy[j] - by,
-                sz[j] - bz,
-                kr,
-                ki,
-                rscale,
-                p_buf,
-                jr,
-                ji,
-                cm,
-                sm,
-                psi_r,
-                psi_i,
-            )
-            if has_chg != 0:
-                qr = cr[j]
-                qi = ci[j]
-                for n in range(p + 1):
-                    base = n * n + n
-                    for m in range(-n, n + 1):
-                        pr = psi_r[base - m]
-                        pi_ = psi_i[base - m]
-                        m_r[loc, base + m] += qr * pr - qi * pi_
-                        m_i[loc, base + m] += qr * pi_ + qi * pr
-            if has_dip != 0:
-                x0 = pxr[j]
-                x1 = pxi[j]
-                y0 = pyr[j]
-                y1 = pyi[j]
-                z0 = pzr[j]
-                z1 = pzi[j]
-                for k in range(nmodes1):
-                    pr = psi_r[k]
-                    pi_ = psi_i[k]
-                    axr[k] += x0 * pr - x1 * pi_
-                    axi[k] += x0 * pi_ + x1 * pr
-                    ayr[k] += y0 * pr - y1 * pi_
-                    ayi[k] += y0 * pi_ + y1 * pr
-                    azr[k] += z0 * pr - z1 * pi_
-                    azi[k] += z0 * pi_ + z1 * pr
+        for e in range(p0, p1_):
+            sb = src_box_ids[e]
+            for j in range(src_start[sb], src_end[sb]):
+                _eval_sh_point_3d(
+                    p1, is_singular,
+                    float(sx[j]) - bx, float(sy[j]) - by, float(sz[j]) - bz,
+                    kr, ki, rscale, p_buf, rad_r, rad_i, cm, sm, bas_r, bas_i,
+                )
+                if has_chg != 0:
+                    qr = float(cr[j])
+                    qi = float(ci[j])
+                    for n in range(p + 1):
+                        base = n * n + n
+                        for m in range(-n, n + 1):
+                            pr = bas_r[base - m]
+                            pi_ = bas_i[base - m]
+                            out_r[tloc, base + m] = float(
+                                out_r[tloc, base + m]
+                            ) + (qr * pr - qi * pi_)
+                            out_i[tloc, base + m] = float(
+                                out_i[tloc, base + m]
+                            ) + (qr * pi_ + qi * pr)
+                if has_dip != 0:
+                    x0 = float(pxr[j])
+                    x1 = float(pxi[j])
+                    y0 = float(pyr[j])
+                    y1 = float(pyi[j])
+                    z0 = float(pzr[j])
+                    z1 = float(pzi[j])
+                    for k in range(nmodes1):
+                        pr = bas_r[k]
+                        pi_ = bas_i[k]
+                        axr[k] += x0 * pr - x1 * pi_
+                        axi[k] += x0 * pi_ + x1 * pr
+                        ayr[k] += y0 * pr - y1 * pi_
+                        ayi[k] += y0 * pi_ + y1 * pr
+                        azr[k] += z0 * pr - z1 * pi_
+                        azi[k] += z0 * pi_ + z1 * pr
 
         if has_dip != 0:
             _apply_modal_deriv_3d(
-                p, 0, kr, ki, rscale, axr, axi, dxr, dxi, dyr, dyi, dzr, dzi
+                p, is_singular, kr, ki, rscale, axr, axi,
+                dxr, dxi, dyr, dyi, dzr, dzi,
             )
             for n in range(p + 1):
                 base = n * n + n
                 for m in range(-n, n + 1):
-                    m_r[loc, base + m] += dxr[base - m]
-                    m_i[loc, base + m] += dxi[base - m]
+                    out_r[tloc, base + m] = (
+                        float(out_r[tloc, base + m]) + dxr[base - m]
+                    )
+                    out_i[tloc, base + m] = (
+                        float(out_i[tloc, base + m]) + dxi[base - m]
+                    )
             _apply_modal_deriv_3d(
-                p, 0, kr, ki, rscale, ayr, ayi, dxr, dxi, dyr, dyi, dzr, dzi
+                p, is_singular, kr, ki, rscale, ayr, ayi,
+                dxr, dxi, dyr, dyi, dzr, dzi,
             )
             for n in range(p + 1):
                 base = n * n + n
                 for m in range(-n, n + 1):
-                    m_r[loc, base + m] += dyr[base - m]
-                    m_i[loc, base + m] += dyi[base - m]
+                    out_r[tloc, base + m] = (
+                        float(out_r[tloc, base + m]) + dyr[base - m]
+                    )
+                    out_i[tloc, base + m] = (
+                        float(out_i[tloc, base + m]) + dyi[base - m]
+                    )
             _apply_modal_deriv_3d(
-                p, 0, kr, ki, rscale, azr, azi, dxr, dxi, dyr, dyi, dzr, dzi
+                p, is_singular, kr, ki, rscale, azr, azi,
+                dxr, dxi, dyr, dyi, dzr, dzi,
             )
             for n in range(p + 1):
                 base = n * n + n
                 for m in range(-n, n + 1):
-                    m_r[loc, base + m] += dzr[base - m]
-                    m_i[loc, base + m] += dzi[base - m]
+                    out_r[tloc, base + m] = (
+                        float(out_r[tloc, base + m]) + dzr[base - m]
+                    )
+                    out_i[tloc, base + m] = (
+                        float(out_i[tloc, base + m]) + dzi[base - m]
+                    )
 
 
 @kernel(non_polyhedral=True)
-def eval_l2p_low_3d_lir(
-    leaf_box_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
-    leaf_loc_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
-    tgt_start: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
-    tgt_end: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
-    cx: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cy: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cz: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    tx: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    ty: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    tz: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    kr: Real,  # pyright: ignore
-    ki: Real,  # pyright: ignore
-    p: np.int32,  # pyright: ignore
-    p1: np.int32,  # pyright: ignore
-    p1_dim: np.int32,  # pyright: ignore
-    nmodes1: np.int32,  # pyright: ignore
-    rscale: Real,  # pyright: ignore
-    pg: np.int32,  # pyright: ignore
-    l_r: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-    l_i: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-    pot_r: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    pot_i: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    gx_r: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gx_i: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gy_r: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gy_i: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gz_r: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gz_i: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-):
-    """Low-frequency 3D leaf L2P (potential + optional gradient)."""
-    for li in Fin[_n_leaf_sh]:
-        b = leaf_box_ids[li]
-        ts = tgt_start[b]
-        te = tgt_end[b]
-        if ts >= te:
-            continue
-        loc = leaf_loc_ids[li]
-        bx = cx[b]
-        by = cy[b]
-        bz = cz[b]
-
-        p_buf = local_scratch((p1_dim, p1_dim), Real, init=0.0)
-        jr = local_scratch((p1_dim,), Real, init=0.0)
-        ji = local_scratch((p1_dim,), Real, init=0.0)
-        cm = local_scratch((p1_dim,), Real, init=0.0)
-        sm = local_scratch((p1_dim,), Real, init=0.0)
-        psi_r = local_scratch((nmodes1,), Real, init=0.0)
-        psi_i = local_scratch((nmodes1,), Real, init=0.0)
-        loc_r = local_scratch((_nm_d,), Real, init=0.0)
-        loc_i = local_scratch((_nm_d,), Real, init=0.0)
-        lxr = local_scratch((nmodes1,), Real, init=0.0)
-        lxi = local_scratch((nmodes1,), Real, init=0.0)
-        lyr = local_scratch((nmodes1,), Real, init=0.0)
-        lyi = local_scratch((nmodes1,), Real, init=0.0)
-        lzr = local_scratch((nmodes1,), Real, init=0.0)
-        lzi = local_scratch((nmodes1,), Real, init=0.0)
-
-        for k in Fin[_nm_d]:
-            loc_r[k] = l_r[loc, k]
-            loc_i[k] = l_i[loc, k]
-
-        if pg == 2:
-            _apply_modal_deriv_transpose_3d(
-                p,
-                0,
-                kr,
-                ki,
-                rscale,
-                loc_r,
-                loc_i,
-                lxr,
-                lxi,
-                lyr,
-                lyi,
-                lzr,
-                lzi,
-            )
-
-        for i in range(ts, te):
-            _eval_psi_tilde_point_3d(
-                p1,
-                tx[i] - bx,
-                ty[i] - by,
-                tz[i] - bz,
-                kr,
-                ki,
-                rscale,
-                p_buf,
-                jr,
-                ji,
-                cm,
-                sm,
-                psi_r,
-                psi_i,
-            )
-            pr = 0.0
-            pi_ = 0.0
-            for k in Fin[_nm_d]:
-                pr += loc_r[k] * psi_r[k] - loc_i[k] * psi_i[k]
-                pi_ += loc_r[k] * psi_i[k] + loc_i[k] * psi_r[k]
-            pot_r[i] += pr
-            pot_i[i] += pi_
-
-            if pg == 2:
-                xr = 0.0
-                xi = 0.0
-                yr = 0.0
-                yi = 0.0
-                zr = 0.0
-                zi = 0.0
-                for k in range(nmodes1):
-                    wr = psi_r[k]
-                    wi = psi_i[k]
-                    xr += lxr[k] * wr - lxi[k] * wi
-                    xi += lxr[k] * wi + lxi[k] * wr
-                    yr += lyr[k] * wr - lyi[k] * wi
-                    yi += lyr[k] * wi + lyi[k] * wr
-                    zr += lzr[k] * wr - lzi[k] * wi
-                    zi += lzr[k] * wi + lzi[k] * wr
-                gx_r[i] += xr
-                gx_i[i] += xi
-                gy_r[i] += yr
-                gy_i[i] += yi
-                gz_r[i] += zr
-                gz_i[i] += zi
-
-
-@kernel(non_polyhedral=True)
-def eval_list3_low_3d_lir(
+def eval_sh_exp_to_tgt_3d_lir(
     tgt_leaf_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
-    l3_ptr: Arr[Fin[_n_ptr_sh], np.int32],  # pyright: ignore
-    l3_src_box_ids: Arr[Fin[_n_edge_sh], np.int32],  # pyright: ignore
-    l3_src_loc_ids: Arr[Fin[_n_edge_sh], np.int32],  # pyright: ignore
+    src_ptr: Arr[Fin[_n_ptr_sh], np.int32],  # pyright: ignore
+    src_box_ids: Arr[Fin[_n_edge_sh], np.int32],  # pyright: ignore
+    src_loc_ids: Arr[Fin[_n_edge_sh], np.int32],  # pyright: ignore
     tgt_start: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
     tgt_end: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
-    cx: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cy: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cz: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    tx: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    ty: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    tz: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
+    cx: Arr[Fin[_n_box_sh], _T_sh],  # pyright: ignore
+    cy: Arr[Fin[_n_box_sh], _T_sh],  # pyright: ignore
+    cz: Arr[Fin[_n_box_sh], _T_sh],  # pyright: ignore
+    tx: Arr[Fin[_n_tgt_sh], _T_sh],  # pyright: ignore
+    ty: Arr[Fin[_n_tgt_sh], _T_sh],  # pyright: ignore
+    tz: Arr[Fin[_n_tgt_sh], _T_sh],  # pyright: ignore
     kr: Real,  # pyright: ignore
     ki: Real,  # pyright: ignore
     p: np.int32,  # pyright: ignore
@@ -820,34 +630,35 @@ def eval_list3_low_3d_lir(
     nmodes1: np.int32,  # pyright: ignore
     rscale: Real,  # pyright: ignore
     pg: np.int32,  # pyright: ignore
-    m_r: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-    m_i: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-    pot_r: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    pot_i: Arr[Fin[_n_tgt_sh], Real],  # pyright: ignore
-    gx_r: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gx_i: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gy_r: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gy_i: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gz_r: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
-    gz_i: Arr[Fin[_n_grad_sh], Real],  # pyright: ignore
+    is_singular: np.int32,  # pyright: ignore
+    exp_r: Arr[Fin[_n_loc_sh], Fin[_nm_d], _T_sh],  # pyright: ignore
+    exp_i: Arr[Fin[_n_loc_sh], Fin[_nm_d], _T_sh],  # pyright: ignore
+    pot_r: Arr[Fin[_n_tgt_sh], _T_sh],  # pyright: ignore
+    pot_i: Arr[Fin[_n_tgt_sh], _T_sh],  # pyright: ignore
+    gx_r: Arr[Fin[_n_grad_sh], _T_sh],  # pyright: ignore
+    gx_i: Arr[Fin[_n_grad_sh], _T_sh],  # pyright: ignore
+    gy_r: Arr[Fin[_n_grad_sh], _T_sh],  # pyright: ignore
+    gy_i: Arr[Fin[_n_grad_sh], _T_sh],  # pyright: ignore
+    gz_r: Arr[Fin[_n_grad_sh], _T_sh],  # pyright: ignore
+    gz_i: Arr[Fin[_n_grad_sh], _T_sh],  # pyright: ignore
 ):
-    """Low-frequency List-3 M2P from level source boxes to target leaves."""
+    """Unified low-frequency 3D L2P (``is_singular=0``) and List-3 M2P (``1``)."""
     for ti in Fin[_n_leaf_sh]:
         tb = tgt_leaf_ids[ti]
         ts = tgt_start[tb]
         te = tgt_end[tb]
-        p0 = l3_ptr[ti]
-        p1_ = l3_ptr[ti + 1]
+        p0 = src_ptr[ti]
+        p1_ = src_ptr[ti + 1]
         if ts >= te or p0 >= p1_:
             continue
 
         p_buf = local_scratch((p1_dim, p1_dim), Real, init=0.0)
-        hr = local_scratch((p1_dim,), Real, init=0.0)
-        hi = local_scratch((p1_dim,), Real, init=0.0)
+        rad_r = local_scratch((p1_dim,), Real, init=0.0)
+        rad_i = local_scratch((p1_dim,), Real, init=0.0)
         cm = local_scratch((p1_dim,), Real, init=0.0)
         sm = local_scratch((p1_dim,), Real, init=0.0)
-        phi_r = local_scratch((nmodes1,), Real, init=0.0)
-        phi_i = local_scratch((nmodes1,), Real, init=0.0)
+        bas_r = local_scratch((nmodes1,), Real, init=0.0)
+        bas_i = local_scratch((nmodes1,), Real, init=0.0)
         loc_r = local_scratch((_nm_d,), Real, init=0.0)
         loc_i = local_scratch((_nm_d,), Real, init=0.0)
         mxr = local_scratch((nmodes1,), Real, init=0.0)
@@ -858,58 +669,32 @@ def eval_list3_low_3d_lir(
         mzi = local_scratch((nmodes1,), Real, init=0.0)
 
         for e in range(p0, p1_):
-            sb = l3_src_box_ids[e]
-            sloc = l3_src_loc_ids[e]
-            bx = cx[sb]
-            by = cy[sb]
-            bz = cz[sb]
-
+            sb = src_box_ids[e]
+            sloc = src_loc_ids[e]
+            bx = float(cx[sb])
+            by = float(cy[sb])
+            bz = float(cz[sb])
             for k in Fin[_nm_d]:
-                loc_r[k] = m_r[sloc, k]
-                loc_i[k] = m_i[sloc, k]
-
+                loc_r[k] = float(exp_r[sloc, k])
+                loc_i[k] = float(exp_i[sloc, k])
             if pg == 2:
                 _apply_modal_deriv_transpose_3d(
-                    p,
-                    1,
-                    kr,
-                    ki,
-                    rscale,
-                    loc_r,
-                    loc_i,
-                    mxr,
-                    mxi,
-                    myr,
-                    myi,
-                    mzr,
-                    mzi,
+                    p, is_singular, kr, ki, rscale, loc_r, loc_i,
+                    mxr, mxi, myr, myi, mzr, mzi,
                 )
-
             for i in range(ts, te):
-                _eval_phi_tilde_point_3d(
-                    p1,
-                    tx[i] - bx,
-                    ty[i] - by,
-                    tz[i] - bz,
-                    kr,
-                    ki,
-                    rscale,
-                    p_buf,
-                    hr,
-                    hi,
-                    cm,
-                    sm,
-                    phi_r,
-                    phi_i,
+                _eval_sh_point_3d(
+                    p1, is_singular,
+                    float(tx[i]) - bx, float(ty[i]) - by, float(tz[i]) - bz,
+                    kr, ki, rscale, p_buf, rad_r, rad_i, cm, sm, bas_r, bas_i,
                 )
                 pr = 0.0
                 pi_ = 0.0
                 for k in Fin[_nm_d]:
-                    pr += loc_r[k] * phi_r[k] - loc_i[k] * phi_i[k]
-                    pi_ += loc_r[k] * phi_i[k] + loc_i[k] * phi_r[k]
-                pot_r[i] += pr
-                pot_i[i] += pi_
-
+                    pr += loc_r[k] * bas_r[k] - loc_i[k] * bas_i[k]
+                    pi_ += loc_r[k] * bas_i[k] + loc_i[k] * bas_r[k]
+                pot_r[i] = float(pot_r[i]) + pr
+                pot_i[i] = float(pot_i[i]) + pi_
                 if pg == 2:
                     xr = 0.0
                     xi = 0.0
@@ -918,193 +703,46 @@ def eval_list3_low_3d_lir(
                     zr = 0.0
                     zi = 0.0
                     for k in range(nmodes1):
-                        wr = phi_r[k]
-                        wi = phi_i[k]
+                        wr = bas_r[k]
+                        wi = bas_i[k]
                         xr += mxr[k] * wr - mxi[k] * wi
                         xi += mxr[k] * wi + mxi[k] * wr
                         yr += myr[k] * wr - myi[k] * wi
                         yi += myr[k] * wi + myi[k] * wr
                         zr += mzr[k] * wr - mzi[k] * wi
                         zi += mzr[k] * wi + mzi[k] * wr
-                    gx_r[i] += xr
-                    gx_i[i] += xi
-                    gy_r[i] += yr
-                    gy_i[i] += yi
-                    gz_r[i] += zr
-                    gz_i[i] += zi
+                    gx_r[i] = float(gx_r[i]) + xr
+                    gx_i[i] = float(gx_i[i]) + xi
+                    gy_r[i] = float(gy_r[i]) + yr
+                    gy_i[i] = float(gy_i[i]) + yi
+                    gz_r[i] = float(gz_r[i]) + zr
+                    gz_i[i] = float(gz_i[i]) + zi
 
 
-@kernel(non_polyhedral=True)
-def eval_list4_low_3d_lir(
-    tgt_box_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
-    tgt_loc_ids: Arr[Fin[_n_leaf_sh], np.int32],  # pyright: ignore
-    l4_ptr: Arr[Fin[_n_ptr_sh], np.int32],  # pyright: ignore
-    l4_src_box_ids: Arr[Fin[_n_edge_sh], np.int32],  # pyright: ignore
-    src_start: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
-    src_end: Arr[Fin[_n_box_sh], np.int32],  # pyright: ignore
-    cx: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cy: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    cz: Arr[Fin[_n_box_sh], Real],  # pyright: ignore
-    sx: Arr[Fin[_n_src_sh], Real],  # pyright: ignore
-    sy: Arr[Fin[_n_src_sh], Real],  # pyright: ignore
-    sz: Arr[Fin[_n_src_sh], Real],  # pyright: ignore
-    has_chg: np.int32,  # pyright: ignore
-    cr: Arr[Fin[_n_cr_sh], Real],  # pyright: ignore
-    ci: Arr[Fin[_n_cr_sh], Real],  # pyright: ignore
-    has_dip: np.int32,  # pyright: ignore
-    pxr: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pxi: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pyr: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pyi: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pzr: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    pzi: Arr[Fin[_n_dip_sh], Real],  # pyright: ignore
-    kr: Real,  # pyright: ignore
-    ki: Real,  # pyright: ignore
-    p: np.int32,  # pyright: ignore
-    p1: np.int32,  # pyright: ignore
-    p1_dim: np.int32,  # pyright: ignore
-    nmodes1: np.int32,  # pyright: ignore
-    rscale: Real,  # pyright: ignore
-    l_r: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-    l_i: Arr[Fin[_n_loc_sh], Fin[_nm_d], Real],  # pyright: ignore
-):
-    """Low-frequency List-4 P2L from coarser source leaves into target boxes."""
-    for ti in Fin[_n_leaf_sh]:
-        p0 = l4_ptr[ti]
-        p1_ = l4_ptr[ti + 1]
-        if p0 >= p1_:
-            continue
-        tb = tgt_box_ids[ti]
-        tloc = tgt_loc_ids[ti]
-        bx = cx[tb]
-        by = cy[tb]
-        bz = cz[tb]
-
-        p_buf = local_scratch((p1_dim, p1_dim), Real, init=0.0)
-        hr = local_scratch((p1_dim,), Real, init=0.0)
-        hi = local_scratch((p1_dim,), Real, init=0.0)
-        cm = local_scratch((p1_dim,), Real, init=0.0)
-        sm = local_scratch((p1_dim,), Real, init=0.0)
-        phi_r = local_scratch((nmodes1,), Real, init=0.0)
-        phi_i = local_scratch((nmodes1,), Real, init=0.0)
-        axr = local_scratch((nmodes1,), Real, init=0.0)
-        axi = local_scratch((nmodes1,), Real, init=0.0)
-        ayr = local_scratch((nmodes1,), Real, init=0.0)
-        ayi = local_scratch((nmodes1,), Real, init=0.0)
-        azr = local_scratch((nmodes1,), Real, init=0.0)
-        azi = local_scratch((nmodes1,), Real, init=0.0)
-        dxr = local_scratch((_nm_d,), Real, init=0.0)
-        dxi = local_scratch((_nm_d,), Real, init=0.0)
-        dyr = local_scratch((_nm_d,), Real, init=0.0)
-        dyi = local_scratch((_nm_d,), Real, init=0.0)
-        dzr = local_scratch((_nm_d,), Real, init=0.0)
-        dzi = local_scratch((_nm_d,), Real, init=0.0)
-
-        for e in range(p0, p1_):
-            sb = l4_src_box_ids[e]
-            ss = src_start[sb]
-            se = src_end[sb]
-            for j in range(ss, se):
-                _eval_phi_tilde_point_3d(
-                    p1,
-                    sx[j] - bx,
-                    sy[j] - by,
-                    sz[j] - bz,
-                    kr,
-                    ki,
-                    rscale,
-                    p_buf,
-                    hr,
-                    hi,
-                    cm,
-                    sm,
-                    phi_r,
-                    phi_i,
-                )
-                if has_chg != 0:
-                    qr = cr[j]
-                    qi = ci[j]
-                    for n in range(p + 1):
-                        base = n * n + n
-                        for m in range(-n, n + 1):
-                            pr = phi_r[base - m]
-                            pi_ = phi_i[base - m]
-                            l_r[tloc, base + m] += qr * pr - qi * pi_
-                            l_i[tloc, base + m] += qr * pi_ + qi * pr
-                if has_dip != 0:
-                    x0 = pxr[j]
-                    x1 = pxi[j]
-                    y0 = pyr[j]
-                    y1 = pyi[j]
-                    z0 = pzr[j]
-                    z1 = pzi[j]
-                    for k in range(nmodes1):
-                        pr = phi_r[k]
-                        pi_ = phi_i[k]
-                        axr[k] += x0 * pr - x1 * pi_
-                        axi[k] += x0 * pi_ + x1 * pr
-                        ayr[k] += y0 * pr - y1 * pi_
-                        ayi[k] += y0 * pi_ + y1 * pr
-                        azr[k] += z0 * pr - z1 * pi_
-                        azi[k] += z0 * pi_ + z1 * pr
-
-        if has_dip != 0:
-            _apply_modal_deriv_3d(
-                p, 1, kr, ki, rscale, axr, axi, dxr, dxi, dyr, dyi, dzr, dzi
-            )
-            for n in range(p + 1):
-                base = n * n + n
-                for m in range(-n, n + 1):
-                    l_r[tloc, base + m] += dxr[base - m]
-                    l_i[tloc, base + m] += dxi[base - m]
-            _apply_modal_deriv_3d(
-                p, 1, kr, ki, rscale, ayr, ayi, dxr, dxi, dyr, dyi, dzr, dzi
-            )
-            for n in range(p + 1):
-                base = n * n + n
-                for m in range(-n, n + 1):
-                    l_r[tloc, base + m] += dyr[base - m]
-                    l_i[tloc, base + m] += dyi[base - m]
-            _apply_modal_deriv_3d(
-                p, 1, kr, ki, rscale, azr, azi, dxr, dxi, dyr, dyi, dzr, dzi
-            )
-            for n in range(p + 1):
-                base = n * n + n
-                for m in range(-n, n + 1):
-                    l_r[tloc, base + m] += dzr[base - m]
-                    l_i[tloc, base + m] += dzi[base - m]
+_F64_SH = np.dtype(np.float64)
 
 
-def build_low_sh_schedules(*, openmp: bool = True) -> dict[str, Schedule]:
-    """Build checked Loopty schedules for low-frequency P2M, L2P, List-3/4."""
-    s_p2m = Schedule(eval_p2m_low_3d_lir, target="c")
-    s_l2p = Schedule(eval_l2p_low_3d_lir, target="c")
-    s_l3 = Schedule(eval_list3_low_3d_lir, target="c")
-    s_l4 = Schedule(eval_list4_low_3d_lir, target="c")
+def build_low_sh_schedules(
+    real_dtype: np.dtype = _F64_SH,
+    *,
+    openmp: bool = True,
+) -> dict[str, Schedule]:
+    """Build checked Loopty schedules for unified low-frequency SH stages."""
+    dt = np.dtype(real_dtype)
+    s_s2e = Schedule(eval_sh_src_to_exp_3d_lir.specialize(T_sh=dt), target="c")
+    s_e2t = Schedule(eval_sh_exp_to_tgt_3d_lir.specialize(T_sh=dt), target="c")
     if openmp:
-        s_p2m = s_p2m.parallelize_disjoint(
-            "li",
-            waive_reason="Distinct leaves map to distinct leaf_loc_ids rows.",
-        ).schedule_dynamic("li", policy="dynamic", chunk=4)
-        s_l2p = s_l2p.parallelize_disjoint(
-            "li",
-            waive_reason=(
-                "Distinct target leaves own pairwise-disjoint target ranges."
-            ),
-        ).schedule_dynamic("li", policy="dynamic", chunk=4)
-        s_l3 = s_l3.parallelize_disjoint(
-            "ti",
-            waive_reason=(
-                "Distinct target leaves own pairwise-disjoint target ranges."
-            ),
-        ).schedule_dynamic("ti", policy="dynamic", chunk=2)
-        s_l4 = s_l4.parallelize_disjoint(
+        s_s2e = s_s2e.parallelize_disjoint(
             "ti",
             waive_reason="Distinct target boxes map to distinct tgt_loc_ids rows.",
-        ).schedule_dynamic("ti", policy="dynamic", chunk=2)
+        ).schedule_dynamic("ti", policy="dynamic", chunk=4)
+        s_e2t = s_e2t.parallelize_disjoint(
+            "ti",
+            waive_reason=(
+                "Distinct target leaves own pairwise-disjoint target ranges."
+            ),
+        ).schedule_dynamic("ti", policy="dynamic", chunk=4)
     return {
-        "eval_p2m_low_3d_lir": s_p2m,
-        "eval_l2p_low_3d_lir": s_l2p,
-        "eval_list3_low_3d_lir": s_l3,
-        "eval_list4_low_3d_lir": s_l4,
+        "eval_sh_src_to_exp_3d_lir": s_s2e,
+        "eval_sh_exp_to_tgt_3d_lir": s_e2t,
     }

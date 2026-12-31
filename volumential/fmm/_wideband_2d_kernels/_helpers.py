@@ -1,39 +1,26 @@
 # SPDX-License-Identifier: MIT
-"""Compiled StageBundle + verified AOT external-C facade for 2D wideband FMM.
+"""Compiled 100%-Loopty StageBundle facade for 2D wideband Helmholtz FMM.
 
-Compiles all 8 migrated Loopty ``@kernel(non_polyhedral=True)`` evaluation,
-special-function, and Rokhlin-table kernels in **one** disk-cached
-:class:`~loopty.StageBundle` (single ``cc`` invocation), pairs it with the
-minimal 9-function :class:`~loopty.backends.aot.AOTExternalCModule` library
-(quadtree/4-lists + mixed-radix Stockham FFT), and exposes a unified facade
-preserving the exact positional calling conventions used by
-:mod:`volumential.fmm.wideband_helmholtz_2d`.
+Compiles all 9 checked Loopty ``@kernel(non_polyhedral=True)`` stages (Hankel,
+List-1 P2P, direct, P2M, L2P, List-3, List-4, Rokhlin-7 tables, and Stockham
+2/3/4/5 FFT) in **one** disk-cached :class:`~loopty.StageBundle` per precision
+(``float64`` or ``float32``) with zero external C99 modules.
 """
 
 from __future__ import annotations
 
-import hashlib
-import sys
 import threading
-from pathlib import Path
 from typing import Any
 
 import numpy as np
-from loopty import Schedule, StageBundle
-from loopty.runtime import set_num_threads
+from loopty import Schedule
 
 from ._eval_kernels import (
     build_rokhlin_tables_7_hat_2d_kernel,
+    eval_cyl_exp_to_tgt_2d_kernel,
+    eval_cyl_src_to_exp_2d_kernel,
     eval_direct_2d_kernel,
-    eval_l2p_level_2d_kernel,
-    eval_list3_m2p_grouped_2d_kernel,
-    eval_list4_p2l_grouped_2d_kernel,
-    eval_p2m_level_2d_kernel,
     eval_p2p_list1_2d_kernel,
-)
-from ._external_c import (
-    _WIDEBAND_2D_EXT_C_SOURCE,
-    _wideband_2d_ext_func_specs,
 )
 from ._special_math import (
     ROKHLIN_BASE_DX,
@@ -42,200 +29,150 @@ from ._special_math import (
     WATSON_WE,
     hankel01_batch_2d_kernel,
 )
-from volumential._native.builder import (
-    build_external_c_aot_library,
-    default_aot_output_dir,
+from volumential.fmm._wideband_core import (
+    WIDEBAND_EXTRA_CFLAGS,
+    VerifiedLooptyManifest,
+    apply_num_threads,
+    build_fft_batch_schedule,
+    compile_wideband_stage_bundle,
+    run_fft_235_batch,
 )
-from volumential._runtime.native_compile import load_verified_aot_library
 
-
-_SHARED_LIB_SUFFIX: str = (
-    ".dylib"
-    if sys.platform == "darwin"
-    else (".dll" if sys.platform == "win32" else ".so")
-)
 
 _EXT_LIB_LOCK = threading.Lock()
-_EXT_LIB_STATE: dict[str, Any] = {"initialized": False, "handle": None}
-_EXT_EXTRA_CFLAGS_2D: tuple[str, ...] = (
-    "-fno-wrapv",
-    "-ffp-contract=fast",
-    "-fno-math-errno",
-    "-fno-trapping-math",
-)
+_BUNDLE_CACHE: dict[str, Wideband2DAOTHelpers | None] = {}
+_EXT_EXTRA_CFLAGS_2D: tuple[str, ...] = WIDEBAND_EXTRA_CFLAGS
 
 
-def _apply_num_threads(num_threads: int) -> None:
-    """Configure Loopty's OpenMP runtime thread count when ``num_threads > 0``."""
-    nt = int(num_threads)
-    if nt > 0:
-        set_num_threads(nt)
-
-
-def _distinct_grad_buffers(
-    pg: int,
-    gx_r: np.ndarray,
-    gx_i: np.ndarray,
-    gy_r: np.ndarray,
-    gy_i: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return caller gradient buffers when ``pg == 2`` or distinct dummies."""
-    if int(pg) == 2:
-        return gx_r, gx_i, gy_r, gy_i
-    return (
-        np.empty(1, dtype=np.float64),
-        np.empty(1, dtype=np.float64),
-        np.empty(1, dtype=np.float64),
-        np.empty(1, dtype=np.float64),
-    )
-
-
-def _build_stage_bundle_schedules() -> dict[str, Schedule]:
-    """Build checked :class:`~loopty.Schedule` entries for all 8 migrated kernels."""
+def _build_2d_schedules(
+    real_dtype: np.dtype[Any], *, openmp: bool
+) -> dict[str, Schedule]:
+    """Build checked ``Schedule`` entries for all 7 2D LIR stages."""
+    dt = np.dtype(real_dtype)
+    p2p = Schedule(eval_p2p_list1_2d_kernel.specialize(T_e2d=dt))
+    direct = Schedule(eval_direct_2d_kernel.specialize(T_e2d=dt))
+    s2e = Schedule(eval_cyl_src_to_exp_2d_kernel.specialize(T_e2d=dt))
+    e2t = Schedule(eval_cyl_exp_to_tgt_2d_kernel.specialize(T_e2d=dt))
+    h01 = Schedule(hankel01_batch_2d_kernel)
+    hat7 = Schedule(build_rokhlin_tables_7_hat_2d_kernel)
+    if openmp:
+        h01 = h01.parallelize_disjoint("i")
+        p2p = p2p.parallelize_disjoint(
+            "li",
+            waive_reason="List-1 leaves own disjoint [tgt_start, tgt_end) slices",
+        ).schedule_dynamic("li", policy="dynamic", chunk=4)
+        direct = direct.parallelize_disjoint("i")
+        s2e = s2e.parallelize_disjoint(
+            "gi",
+            waive_reason="Groups target distinct grp_tgt_loc level boxes",
+        ).schedule_dynamic("gi", policy="dynamic", chunk=4)
+        e2t = e2t.parallelize_disjoint(
+            "gi",
+            waive_reason=(
+                "Target groups own disjoint [grp_tgt_start, grp_tgt_end) slices"
+            ),
+        ).schedule_dynamic("gi", policy="dynamic", chunk=4)
+        hat7 = hat7.parallelize_disjoint("o").schedule_dynamic(
+            "o", policy="dynamic", chunk=1
+        )
     return {
-        "hankel01_batch": (
-            Schedule(hankel01_batch_2d_kernel).parallelize_disjoint("i")
-        ),
-        "eval_p2p_list1": (
-            Schedule(eval_p2p_list1_2d_kernel)
-            .parallelize_disjoint(
-                "li",
-                waive_reason=(
-                    "List-1 leaves own disjoint [tgt_start, tgt_end) slices"
-                ),
-            )
-            .schedule_dynamic("li", policy="dynamic", chunk=4)
-        ),
-        "eval_direct": Schedule(eval_direct_2d_kernel).parallelize_disjoint("i"),
-        "eval_p2m_level": (
-            Schedule(eval_p2m_level_2d_kernel)
-            .parallelize_disjoint(
-                "li",
-                waive_reason="leaf_local_idx maps each leaf to a distinct level box",
-            )
-            .schedule_dynamic("li", policy="dynamic", chunk=4)
-        ),
-        "eval_l2p_level": (
-            Schedule(eval_l2p_level_2d_kernel)
-            .parallelize_disjoint(
-                "li",
-                waive_reason="Leaf boxes own disjoint [tgt_start, tgt_end) slices",
-            )
-            .schedule_dynamic("li", policy="dynamic", chunk=4)
-        ),
-        "eval_list3_m2p": (
-            Schedule(eval_list3_m2p_grouped_2d_kernel)
-            .parallelize_disjoint(
-                "gi",
-                waive_reason="List-3 target groups own disjoint target leaf slices",
-            )
-            .schedule_dynamic("gi", policy="dynamic", chunk=4)
-        ),
-        "eval_list4_p2l": (
-            Schedule(eval_list4_p2l_grouped_2d_kernel)
-            .parallelize_disjoint(
-                "gi",
-                waive_reason="List-4 groups target distinct grp_tgt_loc level boxes",
-            )
-            .schedule_dynamic("gi", policy="dynamic", chunk=4)
-        ),
-        "build_rokhlin_hat7": (
-            Schedule(build_rokhlin_tables_7_hat_2d_kernel)
-            .parallelize_disjoint("o")
-            .schedule_dynamic("o", policy="dynamic", chunk=1)
-        ),
+        "hankel01_batch": h01,
+        "eval_p2p_list1": p2p,
+        "eval_direct": direct,
+        "eval_cyl_src_to_exp": s2e,
+        "eval_cyl_exp_to_tgt": e2t,
+        "build_rokhlin_hat7": hat7,
+        "fft_235_batch": build_fft_batch_schedule(dt, openmp=openmp),
     }
 
 
-def _compile_wideband_2d_stage_bundle() -> Any | None:
-    """Compile all 8 migrated Loopty kernels in one disk-cached ``StageBundle``."""
-    stages = _build_stage_bundle_schedules()
-    for omp, native in ((True, True), (False, True), (False, False)):
-        try:
-            bundle = StageBundle(
-                stages,
-                name="volumential_wh2d_stage_bundle",
-                openmp=omp,
-                opt_level=3,
-                native=native,
-                extra_flags=_EXT_EXTRA_CFLAGS_2D,
-                cache=True,
-            )
-            return bundle.compile()
-        except Exception:
-            continue
-    return None
-
-
-def _load_external_c_library() -> Any | None:
-    """Compile (SHA-256 cached) and load the 9-function external C library."""
-    key_bytes = (
-        _WIDEBAND_2D_EXT_C_SOURCE + "|" + " ".join(_EXT_EXTRA_CFLAGS_2D)
-    ).encode("utf-8")
-    digest = hashlib.sha256(key_bytes).hexdigest()[:16]
-    lib_name = f"volumential_wh2d_ext_{digest}"
-    out_dir = default_aot_output_dir(f"wh2d_ext_{digest}", target="native")
-    so_path = out_dir / f"lib{lib_name}{_SHARED_LIB_SUFFIX}"
-    manifest_path = out_dir / "manifest.json"
-    handle: Any | None = None
-    if so_path.is_file() and manifest_path.is_file():
-        try:
-            handle = load_verified_aot_library(
-                so_path, manifest_path=manifest_path, verify_sha256=True
-            )
-        except Exception:
-            handle = None
-    if handle is None:
-        for omp, march in ((True, True), (False, True), (False, False)):
-            try:
-                art = build_external_c_aot_library(
-                    lib_name,
-                    _WIDEBAND_2D_EXT_C_SOURCE,
-                    _wideband_2d_ext_func_specs(),
-                    output_dir=out_dir,
-                    target="native",
-                    extra_cflags=_EXT_EXTRA_CFLAGS_2D,
-                    link_libs=("m",),
-                    openmp=omp,
-                    opt_level=3,
-                    march_native=march,
-                    description=(
-                        "2D wideband Helmholtz FMM irreducible algorithmic helpers "
-                        "(quadtree/4-lists, mixed-radix 2/3/4/5 Stockham FFT)"
-                    ),
-                )
-                handle = load_verified_aot_library(
-                    Path(art.shared_lib_path),
-                    manifest_path=Path(art.manifest_path),
-                    verify_sha256=True,
-                )
-                break
-            except Exception:
-                continue
-    return handle
-
-
 class Wideband2DAOTHelpers:
-    """Facade combining the 8-kernel Loopty ``StageBundle`` and external C lib."""
+    """100%-Loopty compiled ``StageBundle`` handle for 2D wideband Helmholtz FMM."""
 
-    def __init__(self, ext_lib: Any, stage_bundle: Any) -> None:
-        """Bind verified external-C ``AOTLibrary`` and compiled ``StageBundle``."""
-        self._ext_lib = ext_lib
+    def __init__(self, stage_bundle: Any, real_dtype: np.dtype[Any]) -> None:
+        """Bind compiled Loopty :class:`~loopty.CompiledStageBundle`."""
         self._bundle = stage_bundle
+        self._real_dtype = np.dtype(real_dtype)
+        self._manifest = VerifiedLooptyManifest(
+            name=f"volumential_wh2d_{self._real_dtype.name}"
+        )
 
     @property
-    def manifest(self) -> Any:
-        """Return the SHA-256 verified :class:`~loopty.aot.AOTBuildManifest`."""
-        return self._ext_lib.manifest
+    def manifest(self) -> VerifiedLooptyManifest:
+        """Return manifest descriptor (zero external C modules)."""
+        return self._manifest
 
     @property
     def stage_bundle(self) -> Any:
-        """Return the compiled Loopty :class:`~loopty.CompiledStageBundle`."""
+        """Return the underlying compiled Loopty ``StageBundle``."""
         return self._bundle
 
-    def __getattr__(self, name: str) -> Any:
-        """Delegate the 9 irreducible external C symbols to ``AOTLibrary``."""
-        return getattr(self._ext_lib, name)
+    @property
+    def real_dtype(self) -> np.dtype[Any]:
+        """Return the specialized floating-point dtype (``float64``/``float32``)."""
+        return self._real_dtype
+
+    def fft_batch(
+        self,
+        in_r: np.ndarray,
+        in_i: np.ndarray,
+        out_r: np.ndarray,
+        out_i: np.ndarray,
+        sign: int,
+        num_threads: int = 0,
+    ) -> None:
+        """Run checked Loopty Stockham 2/3/4/5 batch FFT."""
+        apply_num_threads(num_threads)
+        run_fft_235_batch(self._bundle, in_r, in_i, out_r, out_i, sign)
+
+    def build_rokhlin_tables_7(
+        self,
+        l_ord: int,
+        p_sig: int,
+        h: float,
+        kr: float,
+        ki: float,
+        active_orbit: np.ndarray,
+        num_threads: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build 7 canonical D4-orbit Rokhlin tables in FP64 via Loopty bundle."""
+        apply_num_threads(num_threads)
+        that_r = np.zeros((7, p_sig), dtype=np.float64)
+        that_i = np.zeros((7, p_sig), dtype=np.float64)
+        self._bundle["build_rokhlin_hat7"](
+            l_ord=int(l_ord),
+            h=float(h),
+            kr=float(kr),
+            ki=float(ki),
+            active_orbit=active_orbit,
+            base_dx=ROKHLIN_BASE_DX,
+            base_dy=ROKHLIN_BASE_DY,
+            watson_u2=WATSON_U2,
+            watson_we=WATSON_WE,
+            that_r=that_r,
+            that_i=that_i,
+        )
+        t7_r = np.zeros((7, p_sig), dtype=np.float64)
+        t7_i = np.zeros((7, p_sig), dtype=np.float64)
+        act_ids = np.flatnonzero(active_orbit != 0)
+        if act_ids.size > 0:
+            sub_in_r = np.ascontiguousarray(that_r[act_ids], dtype=np.float64)
+            sub_in_i = np.ascontiguousarray(that_i[act_ids], dtype=np.float64)
+            sub_out_r = np.empty_like(sub_in_r)
+            sub_out_i = np.empty_like(sub_in_i)
+            # Always run table IFFT in FP64 (using the FP64 bundle if self is FP32)
+            f64_lib = (
+                self
+                if self._real_dtype == np.dtype(np.float64)
+                else load_wideband_2d_aot_helpers("<f8")
+            )
+            assert f64_lib is not None
+            run_fft_235_batch(
+                f64_lib.stage_bundle, sub_in_r, sub_in_i, sub_out_r, sub_out_i, 1
+            )
+            t7_r[act_ids] = sub_out_r
+            t7_i[act_ids] = sub_out_i
+        return t7_r, t7_i
 
     def test_hankel01_batch_c(
         self,
@@ -262,467 +199,50 @@ class Wideband2DAOTHelpers:
             h1i=h1i[:n_int],
         )
 
-    def eval_p2p_list1_2d_c(
+    def test_fft_235_c(
         self,
-        n_tgt_leaves: int,
-        tgt_leaf_ids: np.ndarray,
-        l1_ptr: np.ndarray,
-        l1_src_boxes: np.ndarray,
-        src_start: np.ndarray,
-        src_end: np.ndarray,
-        tgt_start: np.ndarray,
-        tgt_end: np.ndarray,
-        sx: np.ndarray,
-        sy: np.ndarray,
-        tx: np.ndarray,
-        ty: np.ndarray,
-        has_chg: int,
-        cr: np.ndarray,
-        ci: np.ndarray,
-        has_dip: int,
-        pxr: np.ndarray,
-        pxi: np.ndarray,
-        pyr: np.ndarray,
-        pyi: np.ndarray,
-        kr: float,
-        ki: float,
-        same_src_tgt: int,
-        pg: int,
-        num_threads: int,
-        pot_r: np.ndarray,
-        pot_i: np.ndarray,
-        gx_r: np.ndarray,
-        gx_i: np.ndarray,
-        gy_r: np.ndarray,
-        gy_i: np.ndarray,
-    ) -> None:
-        """Run near-field List-1 P2P accumulation via the checked Loopty kernel."""
-        if int(n_tgt_leaves) <= 0 or l1_src_boxes.size == 0:
-            return
-        _apply_num_threads(num_threads)
-        gxr, gxi, gyr, gyi = _distinct_grad_buffers(pg, gx_r, gx_i, gy_r, gy_i)
-        self._bundle["eval_p2p_list1"](
-            tgt_leaf_ids=tgt_leaf_ids,
-            l1_ptr=l1_ptr,
-            l1_src_boxes=l1_src_boxes,
-            src_start=src_start,
-            src_end=src_end,
-            tgt_start=tgt_start,
-            tgt_end=tgt_end,
-            sx=sx,
-            sy=sy,
-            tx=tx,
-            ty=ty,
-            has_chg=int(has_chg),
-            cr=cr,
-            ci=ci,
-            has_dip=int(has_dip),
-            pxr=pxr,
-            pxi=pxi,
-            pyr=pyr,
-            pyi=pyi,
-            kr=float(kr),
-            ki=float(ki),
-            same_src_tgt=int(same_src_tgt),
-            pg=int(pg),
-            watson_u2=WATSON_U2,
-            watson_we=WATSON_WE,
-            pot_r=pot_r,
-            pot_i=pot_i,
-            gx_r=gxr,
-            gx_i=gxi,
-            gy_r=gyr,
-            gy_i=gyi,
-        )
-
-    def eval_direct_2d_c(
-        self,
-        n_src: int,
-        sx: np.ndarray,
-        sy: np.ndarray,
-        n_eval: int,
-        tx: np.ndarray,
-        ty: np.ndarray,
-        has_self_skip: int,
-        self_skip_idx: np.ndarray,
-        has_chg: int,
-        cr: np.ndarray,
-        ci: np.ndarray,
-        has_dip: int,
-        pxr: np.ndarray,
-        pxi: np.ndarray,
-        pyr: np.ndarray,
-        pyi: np.ndarray,
-        kr: float,
-        ki: float,
-        pg: int,
-        num_threads: int,
-        pot_r: np.ndarray,
-        pot_i: np.ndarray,
-        gx_r: np.ndarray,
-        gx_i: np.ndarray,
-        gy_r: np.ndarray,
-        gy_i: np.ndarray,
-    ) -> None:
-        """Run direct 2D Helmholtz summation via the checked Loopty kernel."""
-        if int(n_src) <= 0 or int(n_eval) <= 0:
-            return
-        _apply_num_threads(num_threads)
-        gxr, gxi, gyr, gyi = _distinct_grad_buffers(pg, gx_r, gx_i, gy_r, gy_i)
-        self._bundle["eval_direct"](
-            sx=sx,
-            sy=sy,
-            tx=tx,
-            ty=ty,
-            has_self_skip=int(has_self_skip),
-            self_skip_idx=self_skip_idx,
-            has_chg=int(has_chg),
-            cr=cr,
-            ci=ci,
-            has_dip=int(has_dip),
-            pxr=pxr,
-            pxi=pxi,
-            pyr=pyr,
-            pyi=pyi,
-            kr=float(kr),
-            ki=float(ki),
-            pg=int(pg),
-            watson_u2=WATSON_U2,
-            watson_we=WATSON_WE,
-            pot_r=pot_r,
-            pot_i=pot_i,
-            gx_r=gxr,
-            gx_i=gxi,
-            gy_r=gyr,
-            gy_i=gyi,
-        )
-
-    def eval_p2m_level_2d_c(
-        self,
-        n_leaves: int,
-        leaf_local_idx: np.ndarray,
-        src_start: np.ndarray,
-        src_end: np.ndarray,
-        box_cx: np.ndarray,
-        box_cy: np.ndarray,
-        sx: np.ndarray,
-        sy: np.ndarray,
-        has_chg: int,
-        cr: np.ndarray,
-        ci: np.ndarray,
-        has_dip: int,
-        pxr: np.ndarray,
-        pxi: np.ndarray,
-        pyr: np.ndarray,
-        pyi: np.ndarray,
-        kr: float,
-        ki: float,
-        rscale: float,
-        p: int,
-        num_threads: int,
-        m_r: np.ndarray,
-        m_i: np.ndarray,
+        n: int,
+        in_r: np.ndarray,
+        in_i: np.ndarray,
+        out_r: np.ndarray,
+        out_i: np.ndarray,
+        sign: int,
     ) -> int:
-        """Run level P2M via the checked Loopty kernel and return status ``0``."""
-        if int(n_leaves) <= 0:
+        """Run checked Loopty Stockham 2/3/4/5 1D FFT test entrypoint."""
+        n_int = int(n)
+        if n_int <= 0:
             return 0
-        _apply_num_threads(num_threads)
-        nterms = 2 * int(p) + 1
-        m_r_2d = m_r if m_r.ndim == 2 else m_r.reshape(-1, nterms)
-        m_i_2d = m_i if m_i.ndim == 2 else m_i.reshape(-1, nterms)
-        self._bundle["eval_p2m_level"](
-            leaf_local_idx=leaf_local_idx,
-            src_start=src_start,
-            src_end=src_end,
-            box_cx=box_cx,
-            box_cy=box_cy,
-            sx=sx,
-            sy=sy,
-            has_chg=int(has_chg),
-            cr=cr,
-            ci=ci,
-            has_dip=int(has_dip),
-            pxr=pxr,
-            pxi=pxi,
-            pyr=pyr,
-            pyi=pyi,
-            kr=float(kr),
-            ki=float(ki),
-            rscale=float(rscale),
-            p=int(p),
-            m_r=m_r_2d,
-            m_i=m_i_2d,
+        run_fft_235_batch(
+            self._bundle,
+            in_r[:n_int],
+            in_i[:n_int],
+            out_r[:n_int],
+            out_i[:n_int],
+            int(sign),
         )
         return 0
 
-    def eval_l2p_level_2d_c(
-        self,
-        n_leaves: int,
-        leaf_local_idx: np.ndarray,
-        tgt_start: np.ndarray,
-        tgt_end: np.ndarray,
-        box_cx: np.ndarray,
-        box_cy: np.ndarray,
-        tx: np.ndarray,
-        ty: np.ndarray,
-        kr: float,
-        ki: float,
-        rscale: float,
-        p: int,
-        pg: int,
-        num_threads: int,
-        l_r: np.ndarray,
-        l_i: np.ndarray,
-        pot_r: np.ndarray,
-        pot_i: np.ndarray,
-        gx_r: np.ndarray,
-        gx_i: np.ndarray,
-        gy_r: np.ndarray,
-        gy_i: np.ndarray,
-    ) -> int:
-        """Run level L2P via the checked Loopty kernel and return status ``0``."""
-        if int(n_leaves) <= 0:
-            return 0
-        _apply_num_threads(num_threads)
-        nterms = 2 * int(p) + 1
-        l_r_2d = l_r if l_r.ndim == 2 else l_r.reshape(-1, nterms)
-        l_i_2d = l_i if l_i.ndim == 2 else l_i.reshape(-1, nterms)
-        gxr, gxi, gyr, gyi = _distinct_grad_buffers(pg, gx_r, gx_i, gy_r, gy_i)
-        self._bundle["eval_l2p_level"](
-            leaf_local_idx=leaf_local_idx,
-            tgt_start=tgt_start,
-            tgt_end=tgt_end,
-            box_cx=box_cx,
-            box_cy=box_cy,
-            tx=tx,
-            ty=ty,
-            kr=float(kr),
-            ki=float(ki),
-            rscale=float(rscale),
-            p=int(p),
-            pg=int(pg),
-            l_r=l_r_2d,
-            l_i=l_i_2d,
-            pot_r=pot_r,
-            pot_i=pot_i,
-            gx_r=gxr,
-            gx_i=gxi,
-            gy_r=gyr,
-            gy_i=gyi,
-        )
-        return 0
 
-    def eval_list3_m2p_grouped_2d_c(
-        self,
-        n_groups: int,
-        grp_tgt_start: np.ndarray,
-        grp_tgt_end: np.ndarray,
-        grp_ptr: np.ndarray,
-        pair_src_loc: np.ndarray,
-        src_cx: np.ndarray,
-        src_cy: np.ndarray,
-        tx: np.ndarray,
-        ty: np.ndarray,
-        kr: float,
-        ki: float,
-        rscale: float,
-        p: int,
-        pg: int,
-        num_threads: int,
-        m_r: np.ndarray,
-        m_i: np.ndarray,
-        pot_r: np.ndarray,
-        pot_i: np.ndarray,
-        gx_r: np.ndarray,
-        gx_i: np.ndarray,
-        gy_r: np.ndarray,
-        gy_i: np.ndarray,
-    ) -> int:
-        """Run grouped List-3 M2P via the checked Loopty kernel and return ``0``."""
-        if int(n_groups) <= 0 or pair_src_loc.size == 0:
-            return 0
-        _apply_num_threads(num_threads)
-        nterms = 2 * int(p) + 1
-        m_r_2d = m_r if m_r.ndim == 2 else m_r.reshape(-1, nterms)
-        m_i_2d = m_i if m_i.ndim == 2 else m_i.reshape(-1, nterms)
-        gxr, gxi, gyr, gyi = _distinct_grad_buffers(pg, gx_r, gx_i, gy_r, gy_i)
-        self._bundle["eval_list3_m2p"](
-            grp_tgt_start=grp_tgt_start,
-            grp_tgt_end=grp_tgt_end,
-            grp_ptr=grp_ptr,
-            pair_src_loc=pair_src_loc,
-            src_cx=src_cx,
-            src_cy=src_cy,
-            tx=tx,
-            ty=ty,
-            kr=float(kr),
-            ki=float(ki),
-            rscale=float(rscale),
-            p=int(p),
-            pg=int(pg),
-            watson_u2=WATSON_U2,
-            watson_we=WATSON_WE,
-            m_r=m_r_2d,
-            m_i=m_i_2d,
-            pot_r=pot_r,
-            pot_i=pot_i,
-            gx_r=gxr,
-            gx_i=gxi,
-            gy_r=gyr,
-            gy_i=gyi,
-        )
-        return 0
-
-    def eval_list4_p2l_grouped_2d_c(
-        self,
-        n_groups: int,
-        grp_tgt_loc: np.ndarray,
-        grp_ptr: np.ndarray,
-        pair_src_start: np.ndarray,
-        pair_src_end: np.ndarray,
-        tgt_cx: np.ndarray,
-        tgt_cy: np.ndarray,
-        sx: np.ndarray,
-        sy: np.ndarray,
-        has_chg: int,
-        cr: np.ndarray,
-        ci: np.ndarray,
-        has_dip: int,
-        pxr: np.ndarray,
-        pxi: np.ndarray,
-        pyr: np.ndarray,
-        pyi: np.ndarray,
-        kr: float,
-        ki: float,
-        rscale: float,
-        p: int,
-        num_threads: int,
-        l_r: np.ndarray,
-        l_i: np.ndarray,
-    ) -> int:
-        """Run grouped List-4 P2L via the checked Loopty kernel and return ``0``."""
-        if int(n_groups) <= 0 or pair_src_start.size == 0:
-            return 0
-        _apply_num_threads(num_threads)
-        nterms = 2 * int(p) + 1
-        l_r_2d = l_r if l_r.ndim == 2 else l_r.reshape(-1, nterms)
-        l_i_2d = l_i if l_i.ndim == 2 else l_i.reshape(-1, nterms)
-        self._bundle["eval_list4_p2l"](
-            grp_tgt_loc=grp_tgt_loc,
-            grp_ptr=grp_ptr,
-            pair_src_start=pair_src_start,
-            pair_src_end=pair_src_end,
-            tgt_cx=tgt_cx,
-            tgt_cy=tgt_cy,
-            sx=sx,
-            sy=sy,
-            has_chg=int(has_chg),
-            cr=cr,
-            ci=ci,
-            has_dip=int(has_dip),
-            pxr=pxr,
-            pxi=pxi,
-            pyr=pyr,
-            pyi=pyi,
-            kr=float(kr),
-            ki=float(ki),
-            rscale=float(rscale),
-            p=int(p),
-            watson_u2=WATSON_U2,
-            watson_we=WATSON_WE,
-            l_r=l_r_2d,
-            l_i=l_i_2d,
-        )
-        return 0
-
-    def build_rokhlin_tables_7_c(
-        self,
-        l_ord: int,
-        p_sig: int,
-        h: float,
-        kr: float,
-        ki: float,
-        active_orbit: np.ndarray,
-        num_threads: int,
-        t7_r: np.ndarray,
-        t7_i: np.ndarray,
-    ) -> int:
-        """Build the 7 canonical ``D4`` Rokhlin tables via Loopty + Stockham FFT."""
-        p_int = int(p_sig)
-        if p_int <= 0:
-            return 0
-        act = np.ascontiguousarray(active_orbit, dtype=np.int32)
-        active_idx = np.flatnonzero(act)
-        if active_idx.size == 0:
-            return 0
-        _apply_num_threads(num_threads)
-        that_r = np.empty((7, p_int), dtype=np.float64)
-        that_i = np.empty((7, p_int), dtype=np.float64)
-        self._bundle["build_rokhlin_hat7"](
-            l_ord=int(l_ord),
-            h=float(h),
-            kr=float(kr),
-            ki=float(ki),
-            active_orbit=act,
-            base_dx=ROKHLIN_BASE_DX,
-            base_dy=ROKHLIN_BASE_DY,
-            watson_u2=WATSON_U2,
-            watson_we=WATSON_WE,
-            that_r=that_r,
-            that_i=that_i,
-        )
-        t7_r_2d = t7_r if t7_r.ndim == 2 else t7_r.reshape(7, p_int)
-        t7_i_2d = t7_i if t7_i.ndim == 2 else t7_i.reshape(7, p_int)
-        if active_idx.size == 7:
-            return int(
-                self._ext_lib.fft_235_batch_2d_c(
-                    7, p_int, that_r, that_i, t7_r_2d, t7_i_2d, 1, int(num_threads)
-                )
-            )
-        in_r = np.ascontiguousarray(that_r[active_idx], dtype=np.float64)
-        in_i = np.ascontiguousarray(that_i[active_idx], dtype=np.float64)
-        out_r = np.empty_like(in_r)
-        out_i = np.empty_like(in_i)
-        rc = int(
-            self._ext_lib.fft_235_batch_2d_c(
-                int(active_idx.size),
-                p_int,
-                in_r,
-                in_i,
-                out_r,
-                out_i,
-                1,
-                int(num_threads),
-            )
-        )
-        if rc != 0:
-            return rc
-        t7_r_2d[active_idx] = out_r
-        t7_i_2d[active_idx] = out_i
-        return 0
-
-
-def load_wideband_2d_aot_helpers() -> Wideband2DAOTHelpers | None:
-    """Compile (once, disk-cached) and load the 2D Loopty + AOT helper facade."""
-    if _EXT_LIB_STATE["initialized"]:
-        return _EXT_LIB_STATE["handle"]
+def load_wideband_2d_aot_helpers(
+    real_dtype_str: str = "<f8",
+) -> Wideband2DAOTHelpers | None:
+    """Compile (cached) and return the 100%-Loopty 2D wideband ``StageBundle``."""
+    dt = np.dtype(real_dtype_str)
+    key = dt.str
+    if key in _BUNDLE_CACHE:
+        return _BUNDLE_CACHE[key]
     with _EXT_LIB_LOCK:
-        if _EXT_LIB_STATE["initialized"]:
-            return _EXT_LIB_STATE["handle"]
-        ext_lib = _load_external_c_library()
-        stage_bundle = (
-            _compile_wideband_2d_stage_bundle() if ext_lib is not None else None
+        if key in _BUNDLE_CACHE:
+            return _BUNDLE_CACHE[key]
+        bundle = compile_wideband_stage_bundle(
+            f"volumential_wh2d_bundle_{dt.name}",
+            lambda omp: _build_2d_schedules(dt, openmp=omp),
         )
-        handle: Wideband2DAOTHelpers | None = (
-            Wideband2DAOTHelpers(ext_lib, stage_bundle)
-            if (ext_lib is not None and stage_bundle is not None)
-            else None
-        )
-        _EXT_LIB_STATE["handle"] = handle
-        _EXT_LIB_STATE["initialized"] = True
-        return _EXT_LIB_STATE["handle"]
+        handle = Wideband2DAOTHelpers(bundle, dt) if bundle is not None else None
+        _BUNDLE_CACHE[key] = handle
+        return handle
 
 
 def wideband_2d_aot_helpers_available() -> bool:
-    """Return ``True`` when the SHA-256 verified 2D AOT helper facade loads."""
-    return load_wideband_2d_aot_helpers() is not None
+    """Return ``True`` if the compiled Loopty 2D wideband backend is available."""
+    return load_wideband_2d_aot_helpers("<f8") is not None

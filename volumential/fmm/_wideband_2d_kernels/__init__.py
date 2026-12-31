@@ -1,32 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""Idiomatic Loopty kernels and verified AOT helpers for 2D wideband Helmholtz FMM.
-
-Subpackage replacing the monolithic inline C99 kernels in
-:mod:`volumential.fmm.wideband_helmholtz_2d` with:
-
-1. Ten ISL-verified, precision-generic, multi-target (``c``/``opencl``/``wasm``)
-   polyhedral Loopty ``@kernel``s in :mod:`._polyhedral`.
-2. Eight checked ``@kernel(non_polyhedral=True)`` evaluation, special-function,
-   and Rokhlin-table kernels compiled into a single disk-cached
-   :class:`~loopty.StageBundle` in :mod:`._special_math`, :mod:`._eval_kernels`,
-   and :mod:`._helpers` (reusing :func:`loopty.special.hankel_01` and
-   :func:`loopty.runtime.set_num_threads`).
-3. Nine genuinely irreducible algorithmic C99 helpers (adaptive quadtree/4-list
-   builders and mixed-radix 2/3/4/5 Stockham FFT) in :mod:`._external_c`,
-   bundled through :func:`volumential._native.build_external_c_aot_library`
-   with SHA-256 ``manifest.json`` verification and honest
-   ``"external-c-unverified"`` provenance.
-"""
+"""100%-Loopty kernels and compiled StageBundle for 2D wideband Helmholtz FMM."""
 
 from __future__ import annotations
 
 from ._eval_kernels import (
     build_rokhlin_tables_7_hat_2d_kernel,
+    eval_cyl_exp_to_tgt_2d_kernel,
+    eval_cyl_src_to_exp_2d_kernel,
     eval_direct_2d_kernel,
-    eval_l2p_level_2d_kernel,
-    eval_list3_m2p_grouped_2d_kernel,
-    eval_list4_p2l_grouped_2d_kernel,
-    eval_p2m_level_2d_kernel,
     eval_p2p_list1_2d_kernel,
     p2p_pair_add_2d_sub,
 )
@@ -37,9 +18,6 @@ from ._external_c import (
 )
 from ._helpers import (
     _EXT_EXTRA_CFLAGS_2D as _EXT_EXTRA_CFLAGS_2D,
-    _EXT_LIB_LOCK as _EXT_LIB_LOCK,
-    _EXT_LIB_STATE as _EXT_LIB_STATE,
-    _SHARED_LIB_SUFFIX as _SHARED_LIB_SUFFIX,
     Wideband2DAOTHelpers,
     load_wideband_2d_aot_helpers,
     wideband_2d_aot_helpers_available,
@@ -96,11 +74,9 @@ __all__ = [
     "build_rokhlin_shifts_2d_kernel",
     "build_rokhlin_tables_7_hat_2d_kernel",
     "csqrt_principal_2d_sub",
+    "eval_cyl_exp_to_tgt_2d_kernel",
+    "eval_cyl_src_to_exp_2d_kernel",
     "eval_direct_2d_kernel",
-    "eval_l2p_level_2d_kernel",
-    "eval_list3_m2p_grouped_2d_kernel",
-    "eval_list4_p2l_grouped_2d_kernel",
-    "eval_p2m_level_2d_kernel",
     "eval_p2p_list1_2d_kernel",
     "hankel01_batch_2d_kernel",
     "hankel01_complex_pt_2d_sub",
