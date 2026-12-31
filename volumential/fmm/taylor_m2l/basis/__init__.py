@@ -39,7 +39,6 @@ of Wave-11:
   Wigner :math:`d`-matrices or special functions.
 """
 
-
 from __future__ import annotations
 
 import contextlib

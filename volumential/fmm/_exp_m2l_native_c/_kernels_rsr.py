@@ -808,6 +808,23 @@ def exp_rsr_cyclic_l2l_scatter_gpu_kernel(
             ]
 
 
+def _finish_exp_rsr_gpu_sched(
+    sched: Schedule, k: Any, wg_ch: int, wg_deg: int
+) -> Schedule:
+    """Bind workgroup and 2D work-item axes for cyclic GPU RSR schedules."""
+    wc, wd = int(wg_ch), int(wg_deg)
+    c_lps = (k.c1a, k.c1b, k.c2a, k.c2b, k.c3a, k.c3b)
+    n_lps = (k.n1a, k.n1b, k.n2a, k.n2b, k.n3a, k.n3b)
+    sched = sched.on_groups(k.p)
+    for lp in c_lps:
+        sched = sched.split(lp, wc)
+    for lp in n_lps:
+        sched = sched.split(lp, wd)
+    return sched.on_items(*(lp.inner for lp in c_lps), axis=0).on_items(
+        *(lp.inner for lp in n_lps), axis=1
+    )
+
+
 @lru_cache(maxsize=32)
 def exp_rsr_cyclic_m2m_gpu_schedule(
     n_deg_cap: int = 19,
@@ -819,45 +836,14 @@ def exp_rsr_cyclic_m2m_gpu_schedule(
     """Build a checked OpenCL/CUDA workgroup ``__local`` schedule for cyclic M2M."""
     dt = np.dtype(dtype)
     k = exp_rsr_cyclic_m2m_gpu_kernel.specialize(T_val_e=dt, T_mat_e=dt, T_out_e=dt)
-    wc, wd = int(wg_ch), int(wg_deg)
-    return (
+    sched = (
         Schedule(k, target="opencl")
         .assume(k.n_deg_e <= int(n_deg_cap))
         .assume(k.n_ch_e <= int(n_ch_cap))
         .contract(k.ping, lambda p, st, s, n, c: (s, n, c), memory="local")
         .contract(k.pong, lambda p, st, s, n, c: (s, n, c), memory="local")
-        .on_groups(k.p)
-        .split(k.c1a, wc)
-        .split(k.c1b, wc)
-        .split(k.c2a, wc)
-        .split(k.c2b, wc)
-        .split(k.c3a, wc)
-        .split(k.c3b, wc)
-        .split(k.n1a, wd)
-        .split(k.n1b, wd)
-        .split(k.n2a, wd)
-        .split(k.n2b, wd)
-        .split(k.n3a, wd)
-        .split(k.n3b, wd)
-        .on_items(
-            k.c1a.inner,
-            k.c1b.inner,
-            k.c2a.inner,
-            k.c2b.inner,
-            k.c3a.inner,
-            k.c3b.inner,
-            axis=0,
-        )
-        .on_items(
-            k.n1a.inner,
-            k.n1b.inner,
-            k.n2a.inner,
-            k.n2b.inner,
-            k.n3a.inner,
-            k.n3b.inner,
-            axis=1,
-        )
     )
+    return _finish_exp_rsr_gpu_sched(sched, k, wg_ch, wg_deg)
 
 
 @lru_cache(maxsize=16)
@@ -886,8 +872,7 @@ def exp_rsr_cyclic_l2l_gpu_schedule(
     """Build a checked OpenCL/CUDA workgroup ``__local`` schedule for cyclic L2L."""
     dt = np.dtype(dtype)
     k = exp_rsr_cyclic_l2l_gpu_kernel.specialize(T_val_e=dt, T_mat_e=dt, T_out_e=dt)
-    wc, wd = int(wg_ch), int(wg_deg)
-    return (
+    sched = (
         Schedule(k, target="opencl")
         .assume(k.n_deg_e <= int(n_deg_cap))
         .assume(k.n_ch_e <= int(n_ch_cap))
@@ -895,38 +880,8 @@ def exp_rsr_cyclic_l2l_gpu_schedule(
         .contract(k.ping_n, lambda p, s, n, c: (s, n, c), memory="local")
         .contract(k.pong_p, lambda p, st, s, n, c: (s, n, c), memory="local")
         .contract(k.pong_n, lambda p, st, s, n, c: (s, n, c), memory="local")
-        .on_groups(k.p)
-        .split(k.c1a, wc)
-        .split(k.c1b, wc)
-        .split(k.c2a, wc)
-        .split(k.c2b, wc)
-        .split(k.c3a, wc)
-        .split(k.c3b, wc)
-        .split(k.n1a, wd)
-        .split(k.n1b, wd)
-        .split(k.n2a, wd)
-        .split(k.n2b, wd)
-        .split(k.n3a, wd)
-        .split(k.n3b, wd)
-        .on_items(
-            k.c1a.inner,
-            k.c1b.inner,
-            k.c2a.inner,
-            k.c2b.inner,
-            k.c3a.inner,
-            k.c3b.inner,
-            axis=0,
-        )
-        .on_items(
-            k.n1a.inner,
-            k.n1b.inner,
-            k.n2a.inner,
-            k.n2b.inner,
-            k.n3a.inner,
-            k.n3b.inner,
-            axis=1,
-        )
     )
+    return _finish_exp_rsr_gpu_sched(sched, k, wg_ch, wg_deg)
 
 
 @lru_cache(maxsize=16)

@@ -31,51 +31,29 @@ from volumential.fmm.taylor_m2l.operators import (
 )
 
 
-# ---------------------------------------------------------------------------
-# 5. Spherical Bessel / 1D-FFT-Bessel Plane-Wave Exponential M2L Operators
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class LegendreBesselExpOperators:
-    """Compact well-conditioned Spherical Bessel / 1D-FFT-Bessel M2L operators
-    for one tree level in 1D, 2D, or 3D.
-
-    Feeds directly into the existing ``(n_boxes, n_lam, 2, n_m)`` azimuthal
-    Goertzel--Clenshaw / Reinsch kernels and CGR99 merge-shift E2E kernels,
-    with zero monomials and zero ``c2f``/``f2c`` conditioning blow-up.
-    """
+    """Compact well-conditioned Spherical Bessel / 1D-FFT-Bessel M2L operators."""
 
     basis: LegendreBasisSpec
     rule: TaylorQuadratureRule
     n_gamma: int
     n_m: int
     use_lz_decoupling: bool
-    # Radial T2E Bessel tables:
-    #   w_ev0, w_od0: (n_sec_ev, n_lam, 2 * n_m) and (n_sec_od, n_lam, 2 * n_m)
-    #   idx_ev, idx_od: (n_sec_ev, 2 * n_m) and (n_sec_od, 2 * n_m) in Fin[n_modes]
-    # For Biharmonic (n_gamma == 4), w_ev1, w_od1 hold the second channel.
     w_ev0: np.ndarray
     w_od0: np.ndarray
     w_ev1: np.ndarray | None
     w_od1: np.ndarray | None
     idx_ev: np.ndarray
     idx_od: np.ndarray
-    # Radial E2T Bessel tables:
-    #   e2t_w0 (and e2t_w1 for Biharmonic): (n_ch_per_mode, n_lam, n_modes)
-    #   e2t_ch: (n_ch_per_mode, n_modes) in Fin[2 * n_m] (n_ch_per_mode == 1 for Lz!)
-    #   e2t_pz_sgn: (n_modes,) in {+1.0, -1.0}
     e2t_w0: np.ndarray
     e2t_w1: np.ndarray | None
     e2t_ch: np.ndarray
     e2t_pz_sgn: np.ndarray
-    # Packed sparse axis pre/post transforms (fused with L_z A^T / A when enabled)
-    # Per axis ax in 0..dim-1: None if identity (no-op on ax=0 when not L_z)
     pre_val_by_axis: tuple[np.ndarray | None, ...]
     pre_col_by_axis: tuple[np.ndarray | None, ...]
     post_val_by_axis: tuple[np.ndarray | None, ...]
     post_col_by_axis: tuple[np.ndarray | None, ...]
-    # Physical prefactor & monopole C_const
     global_scale: float
     monopole_b_norm: float
     monopole_const: float = 0.0
@@ -84,36 +62,37 @@ class LegendreBesselExpOperators:
     @property
     def table_bytes_f64(self) -> int:
         """Total bytes of all Bessel operator tables stored in FP64."""
-        total = (
-            self.w_ev0.nbytes
-            + self.w_od0.nbytes
-            + self.idx_ev.nbytes
-            + self.idx_od.nbytes
-            + self.e2t_w0.nbytes
-            + self.e2t_ch.nbytes
-            + self.e2t_pz_sgn.nbytes
+        total = sum(
+            a.nbytes
+            for a in (
+                self.w_ev0,
+                self.w_od0,
+                self.idx_ev,
+                self.idx_od,
+                self.e2t_w0,
+                self.e2t_ch,
+                self.e2t_pz_sgn,
+                self.w_ev1,
+                self.w_od1,
+                self.e2t_w1,
+                *self.pre_val_by_axis,
+                *self.pre_col_by_axis,
+                *self.post_val_by_axis,
+                *self.post_col_by_axis,
+            )
+            if a is not None
         )
-        if self.w_ev1 is not None and self.w_od1 is not None:
-            total += self.w_ev1.nbytes + self.w_od1.nbytes
-        if self.e2t_w1 is not None:
-            total += self.e2t_w1.nbytes
-        for grp in (
-            self.pre_val_by_axis,
-            self.pre_col_by_axis,
-            self.post_val_by_axis,
-            self.post_col_by_axis,
-        ):
-            for arr in grp:
-                if arr is not None:
-                    total += arr.nbytes
         for ax in range(self.dim):
-            total += (
-                self.rule.phi_mode_by_axis[ax].nbytes
-                + self.rule.d1_step_by_axis[ax].nbytes
-                + self.rule.cu_step_by_axis[ax].nbytes
-                + self.rule.su_step_by_axis[ax].nbytes
-                + self.rule.cv_step_by_axis[ax].nbytes
-                + self.rule.sv_step_by_axis[ax].nbytes
+            total += sum(
+                g[ax].nbytes
+                for g in (
+                    self.rule.phi_mode_by_axis,
+                    self.rule.d1_step_by_axis,
+                    self.rule.cu_step_by_axis,
+                    self.rule.su_step_by_axis,
+                    self.rule.cv_step_by_axis,
+                    self.rule.sv_step_by_axis,
+                )
             )
         return int(total)
 
@@ -137,65 +116,44 @@ def _pack_bessel_t2e_e2t_tables(
     np.ndarray,
     np.ndarray,
 ]:
-    """Pack dense per-ring Bessel projections ``r0 (n_lam, n_ch_p, n_modes)``
-    (and optional ``r1``) into compact parity-blocked T2E and E2T kernel tables.
-    """
-    n_lam = int(r0.shape[0])
-    is_bih = r1 is not None
-
-    # For T2E: for each channel c, collect even-z and odd-z contributing modes
-    ch_ev_modes: list[list[int]] = [[] for _ in range(n_ch_p)]
-    ch_od_modes: list[list[int]] = [[] for _ in range(n_ch_p)]
+    """Pack dense per-ring Bessel projections into compact T2E/E2T tables."""
+    n_lam, is_bih = int(r0.shape[0]), (r1 is not None)
+    ch_ev: list[list[int]] = [[] for _ in range(n_ch_p)]
+    ch_od: list[list[int]] = [[] for _ in range(n_ch_p)]
     for mu in range(n_modes):
-        is_odd = int(mode_pz[mu]) != 0
+        dst = ch_od if int(mode_pz[mu]) != 0 else ch_ev
         for c in mode_channels[mu]:
-            if is_odd:
-                ch_od_modes[c].append(mu)
-            else:
-                ch_ev_modes[c].append(mu)
+            dst[c].append(mu)
 
-    n_sec_ev = max((len(lst) for lst in ch_ev_modes), default=1)
-    n_sec_od = max((len(lst) for lst in ch_od_modes), default=1)
-    n_sec_ev = max(n_sec_ev, 1)
-    n_sec_od = max(n_sec_od, 1)
-
-    w_ev0 = np.zeros((n_sec_ev, n_lam, n_ch_p), dtype=np.float64)
-    w_od0 = np.zeros((n_sec_od, n_lam, n_ch_p), dtype=np.float64)
-    w_ev1 = np.zeros((n_sec_ev, n_lam, n_ch_p), dtype=np.float64) if is_bih else None
-    w_od1 = np.zeros((n_sec_od, n_lam, n_ch_p), dtype=np.float64) if is_bih else None
-    idx_ev = np.zeros((n_sec_ev, n_ch_p), dtype=np.int32)
-    idx_od = np.zeros((n_sec_od, n_ch_p), dtype=np.int32)
-
+    n_ev = max((len(lst) for lst in ch_ev), default=1)
+    n_od = max((len(lst) for lst in ch_od), default=1)
+    n_ev, n_od = max(n_ev, 1), max(n_od, 1)
+    w_ev0 = np.zeros((n_ev, n_lam, n_ch_p), dtype=np.float64)
+    w_od0 = np.zeros((n_od, n_lam, n_ch_p), dtype=np.float64)
+    w_ev1 = np.zeros((n_ev, n_lam, n_ch_p), np.float64) if is_bih else None
+    w_od1 = np.zeros((n_od, n_lam, n_ch_p), np.float64) if is_bih else None
+    idx_ev = np.zeros((n_ev, n_ch_p), dtype=np.int32)
+    idx_od = np.zeros((n_od, n_ch_p), dtype=np.int32)
     for c in range(n_ch_p):
-        ev_list = ch_ev_modes[c]
-        for k, mu in enumerate(ev_list):
-            w_ev0[k, :, c] = r0[:, c, mu]
-            if is_bih and w_ev1 is not None and r1 is not None:
+        for k, mu in enumerate(ch_ev[c]):
+            w_ev0[k, :, c], idx_ev[k, c] = r0[:, c, mu], mu
+            if w_ev1 is not None and r1 is not None:
                 w_ev1[k, :, c] = r1[:, c, mu]
-            idx_ev[k, c] = mu
-        od_list = ch_od_modes[c]
-        for k, mu in enumerate(od_list):
-            w_od0[k, :, c] = r0[:, c, mu]
-            if is_bih and w_od1 is not None and r1 is not None:
+        for k, mu in enumerate(ch_od[c]):
+            w_od0[k, :, c], idx_od[k, c] = r0[:, c, mu], mu
+            if w_od1 is not None and r1 is not None:
                 w_od1[k, :, c] = r1[:, c, mu]
-            idx_od[k, c] = mu
 
-    # For E2T: for each mode mu, collect its contributing channels
-    n_ch_pm = max((len(lst) for lst in mode_channels), default=1)
-    n_ch_pm = max(n_ch_pm, 1)
-    e2t_w0 = np.zeros((n_ch_pm, n_lam, n_modes), dtype=np.float64)
-    e2t_w1 = (
-        np.zeros((n_ch_pm, n_lam, n_modes), dtype=np.float64) if is_bih else None
-    )
-    e2t_ch = np.zeros((n_ch_pm, n_modes), dtype=np.int32)
+    n_pm = max(1, max((len(lst) for lst in mode_channels), default=1))
+    e2t_w0 = np.zeros((n_pm, n_lam, n_modes), dtype=np.float64)
+    e2t_w1 = np.zeros((n_pm, n_lam, n_modes), np.float64) if is_bih else None
+    e2t_ch = np.zeros((n_pm, n_modes), dtype=np.int32)
     for mu in range(n_modes):
         for k, c in enumerate(mode_channels[mu]):
-            e2t_w0[k, :, mu] = r0[:, c, mu]
-            if is_bih and e2t_w1 is not None and r1 is not None:
+            e2t_w0[k, :, mu], e2t_ch[k, mu] = r0[:, c, mu], c
+            if e2t_w1 is not None and r1 is not None:
                 e2t_w1[k, :, mu] = r1[:, c, mu]
-            e2t_ch[k, mu] = c
-    e2t_pz_sgn = np.where(mode_pz != 0, -1.0, 1.0).astype(np.float64)
-
+    e2t_pz = np.where(mode_pz != 0, -1.0, 1.0).astype(np.float64)
     return (
         np.ascontiguousarray(w_ev0),
         np.ascontiguousarray(w_od0),
@@ -206,7 +164,16 @@ def _pack_bessel_t2e_e2t_tables(
         np.ascontiguousarray(e2t_w0),
         np.ascontiguousarray(e2t_w1) if e2t_w1 is not None else None,
         np.ascontiguousarray(e2t_ch),
-        np.ascontiguousarray(e2t_pz_sgn),
+        np.ascontiguousarray(e2t_pz),
+    )
+
+
+def _neg_i_sign(deg: np.ndarray) -> np.ndarray:
+    """Return real/imag sign of ``(-i)^deg``."""
+    return np.where(
+        (deg & 1) == 0,
+        np.where(((deg >> 1) & 1) == 0, 1.0, -1.0),
+        np.where((((deg - 1) >> 1) & 1) == 0, -1.0, 1.0),
     )
 
 
@@ -220,297 +187,210 @@ def _build_legendre_bessel_exp_ops_cached(
     dim: int = 3,
 ) -> LegendreBesselExpOperators:
     """Build and cache :class:`LegendreBesselExpOperators` for 1D, 2D, or 3D."""
-    d = _check_taylor_dim(dim)
-    p = int(order)
-    pde_order = 4 if kind == "biharmonic" else 2
-    n_gamma = pde_order
+    d, p = _check_taylor_dim(dim), int(order)
+    is_bih = kind == "biharmonic"
+    pde_ord = 4 if is_bih else 2
     kb = param_key * box_extent_key if kind == "yukawa" else 0.0
     sigma_b = kb * kb if kind == "yukawa" else 0.0
-
-    basis = build_legendre_basis(p, pde_order=pde_order, sigma_b=sigma_b, dim=d)
+    basis = build_legendre_basis(p, pde_order=pde_ord, sigma_b=sigma_b, dim=d)
     rule = build_taylor_quadrature(tol_key, kind=kind, kappa_b=kb, dim=d)
-    n_lam = rule.n_lam
-    n_modes = basis.n_modes
+    n_lam, n_modes = rule.n_lam, basis.n_modes
     ids_arr = np.asarray(basis.full_ids, dtype=np.int32)
     n_vec = np.arange(p + 1, dtype=np.int32)
     s2 = np.sqrt(2.0 * n_vec.astype(np.float64) + 1.0)
-    is_bih = kind == "biharmonic"
-
     use_lz = d == 3 and kind in ("laplace", "biharmonic")
+    r1: np.ndarray | None = None
+    lz_a: np.ndarray | None = None
 
     if d == 1:
-        # 1D Yukawa: n_m = 3 (Goertzel-Clenshaw compatible), channel 0 active
         n_m = 3
-        n_ch_p = 2 * n_m
-        r0 = np.zeros((n_lam, n_ch_p, n_modes), dtype=np.float64)
+        r0 = np.zeros((n_lam, 6, n_modes), dtype=np.float64)
         for j in range(n_lam):
-            e0, _ = legendre_exp_moments_1d(p, float(rule.s_decay[j]))
-            r0[j, 0, :] = e0 @ basis.q_mat
+            r0[j, 0, :] = (
+                legendre_exp_moments_1d(p, float(rule.s_decay[j]))[0] @ basis.q_mat
+            )
         mode_pz = (basis.parities & 1).astype(np.int32)
-        mode_channels = [[0] for _ in range(n_modes)]
-        r1 = None
-        lz_a: np.ndarray | None = None
+        mode_ch = [[0] for _ in range(n_modes)]
     elif d == 2:
-        # 2D Laplace/Yukawa: exact closed-form j_a(lam/2) * i_g(s/2)
-        # Channels: m=0 (cs=0, even x, real) and m=1 (cs=0, odd x, imag); m=2 pad
         n_m = 3
-        n_ch_p = 2 * n_m
-        r0 = np.zeros((n_lam, n_ch_p, n_modes), dtype=np.float64)
-        # (-i)^a real/imag sign:
-        #   a even -> (-1)^(a//2) in channel 0
-        #   a odd  -> -(-1)^((a-1)//2) in channel 1
-        a_sign = np.where(
-            (n_vec & 1) == 0,
-            np.where(((n_vec >> 1) & 1) == 0, 1.0, -1.0),
-            np.where((((n_vec - 1) >> 1) & 1) == 0, -1.0, 1.0),
-        )
-        full_a = ids_arr[:, 0]
-        full_g = ids_arr[:, 1]
+        r0 = np.zeros((n_lam, 6, n_modes), dtype=np.float64)
+        a_sign, ev_x = _neg_i_sign(n_vec), ((basis.parities & 1) == 0)
         for j in range(n_lam):
-            lj = float(rule.lam[j])
-            sj = float(rule.s_decay[j])
             ja = (
                 s2
-                * np.asarray(spherical_jn(n_vec, 0.5 * lj), dtype=np.float64)
+                * np.asarray(
+                    spherical_jn(n_vec, 0.5 * float(rule.lam[j])), np.float64
+                )
                 * a_sign
             )
-            ig, _ = legendre_exp_moments_1d(p, sj)
-            vec_full = ja[full_a] * ig[full_g]
-            proj_j = vec_full @ basis.q_mat  # (n_modes,)
-            even_x = (basis.parities & 1) == 0
-            r0[j, 0, even_x] = proj_j[even_x]
-            r0[j, 1, ~even_x] = proj_j[~even_x]
+            ig = legendre_exp_moments_1d(p, float(rule.s_decay[j]))[0]
+            proj_j = (ja[ids_arr[:, 0]] * ig[ids_arr[:, 1]]) @ basis.q_mat
+            r0[j, 0, ev_x], r0[j, 1, ~ev_x] = proj_j[ev_x], proj_j[~ev_x]
         mode_pz = ((basis.parities >> 1) & 1).astype(np.int32)
-        mode_channels = [
-            [0 if (int(basis.parities[mu]) & 1) == 0 else 1] for mu in range(n_modes)
+        mode_ch = [
+            [int((int(basis.parities[mu]) & 1) != 0)] for mu in range(n_modes)
         ]
-        r1 = None
-        lz_a = None
     else:
-        # 3D: 1D-FFT-Bessel projection (L_z-decoupled O(n_lam p^2) for
-        # Laplace/Biharmonic, parity-blocked 4-sector for Yukawa)
         if use_lz:
-            lz_dec = build_legendre_lz_decoupling(p, pde_order=pde_order)
-            proj_basis = lz_dec.psi_mat
-            lz_a = lz_dec.a_mat
-            n_m = p + 1
-            mode_pz = lz_dec.mode_pz
-            mode_channels = [
+            lz_dec = build_legendre_lz_decoupling(p, pde_order=pde_ord)
+            proj_b, lz_a, n_m, mode_pz = (
+                lz_dec.psi_mat,
+                lz_dec.a_mat,
+                p + 1,
+                lz_dec.mode_pz,
+            )
+            mode_ch = [
                 [int(lz_dec.mode_cs[mu]) * n_m + int(lz_dec.mode_m[mu])]
                 for mu in range(n_modes)
             ]
         else:
-            proj_basis = basis.q_mat
-            lz_a = None
-            m_max = max(p, math.ceil(1.2 * float(np.max(rule.lam)) + 10))
-            n_m = m_max + 1
+            proj_b = basis.q_mat
+            n_m = max(p, math.ceil(1.2 * float(np.max(rule.lam)) + 10)) + 1
             mode_pz = ((basis.parities >> 2) & 1).astype(np.int32)
-            # Map each (px, py) parity sector to its disjoint Fourier channels
-            sec_chs: dict[tuple[int, int], list[int]] = {
+            sec_chs = {
                 (0, 0): list(range(0, n_m, 2)),
                 (1, 1): [n_m + m for m in range(2, n_m, 2)],
                 (1, 0): list(range(1, n_m, 2)),
                 (0, 1): [n_m + m for m in range(1, n_m, 2)],
             }
-            mode_channels = [
+            mode_ch = [
                 sec_chs[
                     (int(basis.parities[mu]) & 1, (int(basis.parities[mu]) >> 1) & 1)
                 ]
                 for mu in range(n_modes)
             ]
-
-        n_ch_p = 2 * n_m
         n_phi = 1
         while n_phi < 2 * n_m + 32:
             n_phi *= 2
-        phi = np.arange(n_phi, dtype=np.float64) * (2.0 * math.pi / float(n_phi))
-        c_phi = np.cos(phi)
-        s_phi = np.sin(phi)
-
+        phi = np.arange(n_phi, dtype=np.float64) * (2.0 * math.pi / n_phi)
+        c_phi, s_phi = np.cos(phi), np.sin(phi)
         ab_pairs = [(a, n - a) for n in range(p + 1) for a in range(n + 1)]
         ab_idx = {ab: i for i, ab in enumerate(ab_pairs)}
-        n_ab = len(ab_pairs)
         ab_arr = np.asarray(ab_pairs, dtype=np.int32)
         full_ab = np.asarray(
-            [ab_idx[(int(a), int(b))] for a, b, _ in ids_arr], dtype=np.int32
+            [ab_idx[(int(a), int(b))] for a, b, _ in ids_arr], np.int32
         )
-        full_g = ids_arr[:, 2]
-        ab_sum = ab_arr[:, 0] + ab_arr[:, 1]
-        ab_sign = np.where(
-            (ab_sum & 1) == 0,
-            np.where(((ab_sum >> 1) & 1) == 0, 1.0, -1.0),
-            np.where((((ab_sum - 1) >> 1) & 1) == 0, -1.0, 1.0),
+        full_g, ab_sign = ids_arr[:, 2], _neg_i_sign(ab_arr[:, 0] + ab_arr[:, 1])
+        r0 = np.zeros((n_lam, 2 * n_m, n_modes), dtype=np.float64)
+        r1 = (
+            np.zeros((n_lam, 2 * n_m, n_modes), dtype=np.float64) if is_bih else None
         )
-
-        r0 = np.zeros((n_lam, n_ch_p, n_modes), dtype=np.float64)
-        r1 = np.zeros((n_lam, n_ch_p, n_modes), dtype=np.float64) if is_bih else None
-
         for j in range(n_lam):
-            lj = float(rule.lam[j])
-            sj = float(rule.s_decay[j])
-            e0_z, e1_z = legendre_exp_moments_1d(p, sj, with_weighted=is_bih)
+            hl = 0.5 * float(rule.lam[j])
+            e0_z, e1_z = legendre_exp_moments_1d(
+                p, float(rule.s_decay[j]), with_weighted=is_bih
+            )
             ja = (
                 np.asarray(
-                    spherical_jn(n_vec[None, :], (0.5 * lj) * c_phi[:, None]),
-                    dtype=np.float64,
+                    spherical_jn(n_vec[None, :], hl * c_phi[:, None]), np.float64
                 )
                 * s2[None, :]
             )
             jb = (
                 np.asarray(
-                    spherical_jn(n_vec[None, :], (0.5 * lj) * s_phi[:, None]),
-                    dtype=np.float64,
+                    spherical_jn(n_vec[None, :], hl * s_phi[:, None]), np.float64
                 )
                 * s2[None, :]
             )
             b_phi = ja[:, ab_arr[:, 0]] * jb[:, ab_arr[:, 1]] * ab_sign[None, :]
-
-            def _project_ring(
-                z_mom: np.ndarray,
-                out_ring: np.ndarray,
-                b_mat: np.ndarray = b_phi,
-            ) -> None:
-                g_ab = np.zeros((n_ab, n_modes), dtype=np.float64)
-                np.add.at(g_ab, full_ab, proj_basis * z_mom[full_g, None])
-                f_phi = b_mat @ g_ab
-                fft_c = np.fft.rfft(f_phi, axis=0) / float(n_phi)
+            for z_mom, out_r in (
+                (e0_z, r0[j]),
+                (e1_z, r1[j] if r1 is not None else None),
+            ):
+                if z_mom is None or out_r is None:
+                    continue
+                g_ab = np.zeros((len(ab_pairs), n_modes), dtype=np.float64)
+                np.add.at(g_ab, full_ab, proj_b * z_mom[full_g, None])
+                fft_c = np.fft.rfft(b_phi @ g_ab, axis=0) / float(n_phi)
                 if use_lz:
                     for mu in range(n_modes):
-                        ch = mode_channels[mu][0]
-                        cs_i = ch // n_m
-                        m_i = ch % n_m
+                        ch = mode_ch[mu][0]
+                        cs_i, m_i = divmod(ch, n_m)
                         if m_i == 0:
-                            out_ring[ch, mu] = float(fft_c[0, mu].real)
+                            out_r[ch, mu] = float(fft_c[0, mu].real)
                         elif cs_i == 0:
-                            out_ring[ch, mu] = 2.0 * float(fft_c[m_i, mu].real)
+                            out_r[ch, mu] = 2.0 * float(fft_c[m_i, mu].real)
                         else:
-                            out_ring[ch, mu] = -2.0 * float(fft_c[m_i, mu].imag)
+                            out_r[ch, mu] = -2.0 * float(fft_c[m_i, mu].imag)
                 else:
-                    out_ring[0, :] = fft_c[0, :].real
-                    out_ring[1:n_m, :] = 2.0 * fft_c[1:n_m, :].real
-                    out_ring[n_m + 1 : 2 * n_m, :] = -2.0 * fft_c[1:n_m, :].imag
+                    out_r[0, :] = fft_c[0, :].real
+                    out_r[1:n_m, :] = 2.0 * fft_c[1:n_m, :].real
+                    out_r[n_m + 1 : 2 * n_m, :] = -2.0 * fft_c[1:n_m, :].imag
 
-            _project_ring(e0_z, r0[j])
-            if is_bih and e1_z is not None and r1 is not None:
-                _project_ring(e1_z, r1[j])
-
-    (
-        w_ev0,
-        w_od0,
-        w_ev1,
-        w_od1,
-        idx_ev,
-        idx_od,
-        e2t_w0,
-        e2t_w1,
-        e2t_ch,
-        e2t_pz_sgn,
-    ) = _pack_bessel_t2e_e2t_tables(r0, r1, mode_pz, mode_channels, n_ch_p, n_modes)
-
-    # Build verified sparse pre/post axis-swap (+ L_z transform) matrices
-    pre_vals: list[np.ndarray | None] = []
-    pre_cols: list[np.ndarray | None] = []
-    post_vals: list[np.ndarray | None] = []
-    post_cols: list[np.ndarray | None] = []
-
+    packed = _pack_bessel_t2e_e2t_tables(r0, r1, mode_pz, mode_ch, 2 * n_m, n_modes)
     if d == 1:
-        pre_mats: list[np.ndarray | None] = [None]
-        post_mats: list[np.ndarray | None] = [None]
+        pre_m: list[np.ndarray | None] = [None]
+        post_m: list[np.ndarray | None] = [None]
     elif d == 2:
         w_y2x, _ = build_legendre_axis_swaps(
-            p, pde_order=pde_order, sigma_b=sigma_b, dim=2
+            p, pde_order=pde_ord, sigma_b=sigma_b, dim=2
         )
-        pre_mats = [None, w_y2x]
-        post_mats = [None, w_y2x.T]
+        pre_m, post_m = [None, w_y2x], [None, w_y2x.T]
     else:
         w_z2y, w_z2x, _, _ = build_legendre_axis_swaps(
-            p, pde_order=pde_order, sigma_b=sigma_b, dim=3
+            p, pde_order=pde_ord, sigma_b=sigma_b, dim=3
         )
         if use_lz and lz_a is not None:
-            pre_mats = [lz_a.T, lz_a.T @ w_z2y, lz_a.T @ w_z2x]
-            post_mats = [lz_a, w_z2y.T @ lz_a, w_z2x.T @ lz_a]
+            pre_m = [lz_a.T, lz_a.T @ w_z2y, lz_a.T @ w_z2x]
+            post_m = [lz_a, w_z2y.T @ lz_a, w_z2x.T @ lz_a]
         else:
-            pre_mats = [None, w_z2y, w_z2x]
-            post_mats = [None, w_z2y.T, w_z2x.T]
+            pre_m, post_m = [None, w_z2y, w_z2x], [None, w_z2y.T, w_z2x.T]
 
-    for ax, (pm, qm) in enumerate(zip(pre_mats, post_mats, strict=True)):
-        if pm is None:
-            pre_vals.append(None)
-            pre_cols.append(None)
-        else:
-            pv, pc = pack_sparse_block_verified(
-                pm,
-                tol=1e-14,
-                mode="relative",
-                allow_dropped_columns=False,
-                name=f"legendre_pre_ax{ax}",
-            )
-            pv.setflags(write=False)
-            pc.setflags(write=False)
-            pre_vals.append(pv)
-            pre_cols.append(pc)
-        if qm is None:
-            post_vals.append(None)
-            post_cols.append(None)
-        else:
-            qv, qc = pack_sparse_block_verified(
-                qm,
-                tol=1e-14,
-                mode="relative",
-                allow_dropped_columns=False,
-                name=f"legendre_post_ax{ax}",
-            )
-            qv.setflags(write=False)
-            qc.setflags(write=False)
-            post_vals.append(qv)
-            post_cols.append(qc)
+    def _pk_opt(
+        m: np.ndarray | None, nm: str
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if m is None:
+            return None, None
+        v, c = pack_sparse_block_verified(
+            m, tol=1e-14, mode="relative", allow_dropped_columns=False, name=nm
+        )
+        v.setflags(write=False)
+        c.setflags(write=False)
+        return v, c
+
+    pre_p = [_pk_opt(m, f"legendre_pre_ax{i}") for i, m in enumerate(pre_m)]
+    post_p = [_pk_opt(m, f"legendre_post_ax{i}") for i, m in enumerate(post_m)]
+    for arr in packed:
+        if arr is not None:
+            arr.setflags(write=False)
 
     if d == 1:
-        global_scale = 0.5 / float(param_key)
-        monopole_const = 0.0
+        g_scale, mono_c = 0.5 / float(param_key), 0.0
     elif d == 2:
-        global_scale = 1.0 / (2.0 * math.pi)
-        monopole_const = (
+        g_scale = 1.0 / (2.0 * math.pi)
+        mono_c = (
             rule.bih_const_c - math.log(float(box_extent_key))
             if kind == "laplace"
             else 0.0
         )
     elif kind in ("laplace", "yukawa"):
-        global_scale = 1.0 / (4.0 * math.pi * box_extent_key)
-        monopole_const = 0.0
+        g_scale, mono_c = 1.0 / (4.0 * math.pi * box_extent_key), 0.0
     else:
-        global_scale = -box_extent_key / (8.0 * math.pi)
-        monopole_const = rule.bih_const_c
-
-    for arr in (w_ev0, w_od0, idx_ev, idx_od, e2t_w0, e2t_ch, e2t_pz_sgn):
-        arr.setflags(write=False)
-    for arr_opt in (w_ev1, w_od1, e2t_w1):
-        if arr_opt is not None:
-            arr_opt.setflags(write=False)
+        g_scale, mono_c = -box_extent_key / (8.0 * math.pi), rule.bih_const_c
 
     return LegendreBesselExpOperators(
         basis=basis,
         rule=rule,
-        n_gamma=n_gamma,
+        n_gamma=pde_ord,
         n_m=n_m,
         use_lz_decoupling=use_lz,
-        w_ev0=w_ev0,
-        w_od0=w_od0,
-        w_ev1=w_ev1,
-        w_od1=w_od1,
-        idx_ev=idx_ev,
-        idx_od=idx_od,
-        e2t_w0=e2t_w0,
-        e2t_w1=e2t_w1,
-        e2t_ch=e2t_ch,
-        e2t_pz_sgn=e2t_pz_sgn,
-        pre_val_by_axis=tuple(pre_vals),
-        pre_col_by_axis=tuple(pre_cols),
-        post_val_by_axis=tuple(post_vals),
-        post_col_by_axis=tuple(post_cols),
-        global_scale=global_scale,
+        w_ev0=packed[0],
+        w_od0=packed[1],
+        w_ev1=packed[2],
+        w_od1=packed[3],
+        idx_ev=packed[4],
+        idx_od=packed[5],
+        e2t_w0=packed[6],
+        e2t_w1=packed[7],
+        e2t_ch=packed[8],
+        e2t_pz_sgn=packed[9],
+        pre_val_by_axis=tuple(x[0] for x in pre_p),
+        pre_col_by_axis=tuple(x[1] for x in pre_p),
+        post_val_by_axis=tuple(x[0] for x in post_p),
+        post_col_by_axis=tuple(x[1] for x in post_p),
+        global_scale=g_scale,
         monopole_b_norm=1.0,
-        monopole_const=float(monopole_const),
+        monopole_const=float(mono_c),
         dim=d,
     )
 
@@ -524,9 +404,7 @@ def build_legendre_bessel_exp_operators(
     kappa: float = 0.0,
     dim: int = 3,
 ) -> LegendreBesselExpOperators:
-    """Return cached :class:`LegendreBesselExpOperators` for ``(order, kind,
-    tol, box_extent, kappa, dim)``.
-    """
+    """Return cached :class:`LegendreBesselExpOperators`."""
     return _build_legendre_bessel_exp_ops_cached(
         int(order),
         kind,

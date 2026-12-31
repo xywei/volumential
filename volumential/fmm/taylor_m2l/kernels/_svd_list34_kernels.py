@@ -250,8 +250,13 @@ def taylor_scatter_box_pot_kernel(
     y_box: Arr[Fin[n_boxes], Fin[n_q], T_val],
     box_gidx: Arr[Fin[n_boxes], Fin[n_q], Distinct[Fin[n_pts]]],
     pot: Arr[Fin[n_pts], T_out],
+    *,
+    accumulate: Const[bool] = True,
 ):
-    """Accumulate canonical List-3 per-box potentials into tree-ordered targets."""
+    """Scatter canonical per-box potentials into tree-ordered targets."""
     for b in y_box.dom:
         for q in y_box.dom[b]:
-            pot[box_gidx[b, q]] += y_box[b, q]
+            if accumulate:
+                pot[box_gidx[b, q]] += y_box[b, q]
+            else:
+                pot[box_gidx[b, q]] = y_box[b, q]

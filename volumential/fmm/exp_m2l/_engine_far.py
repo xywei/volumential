@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Upward (P2M/M2M), List-1 direct, and 6-cone M2L helpers for ExpM2L."""
+"""Leaf (P2M/L2P), hierarchy (M2M/L2L), and 6-cone M2L drivers for ExpM2L."""
 
 from __future__ import annotations
 
-import logging
 import math
 import time
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 from loopty import Rows
@@ -16,909 +15,405 @@ from pytools.obj_array import new_1d as obj_array_1d
 
 from volumential._runtime.device import SumpyTimingFuture, collect_events, to_host
 from volumential._runtime.native_c_backend import native_c_available
-from volumential.fmm._base import warn_missing_near_field
 from volumential.fmm.driver import BoxIndexArray, FMMArray, StageResult
-from volumential.fmm.exp_m2l.kernels import (
-    _exp_e2l_radial_acc_schedule,
-    _exp_e2l_radial_overwrite_schedule,
-    _exp_m2m_apply_wh_acc_schedule,
-    _exp_wigner_rotate_acc_schedule,
-    _exp_wigner_rotate_overwrite_schedule,
-    _is_cl_array,
-    _launch_2d,
-    _require_pyopencl,
-    _run_e2e_csr,
-    exp_e2e_merge_schedule,
-    exp_e2e_split_y_schedule,
-    exp_e2e_split_z_schedule,
-    exp_e2l_azimuthal_schedule,
-    exp_m2e_azimuthal_schedule,
-    exp_m2e_radial_schedule,
-    exp_octant_wh_forward_schedule,
-    exp_p2m_volume_schedule,
-)
+from volumential.fmm.exp_m2l import kernels as _k, rsr as _r
 from volumential.fmm.exp_m2l.plans import _HostTimingFuture, _LevelM2LPlan
-from volumential.fmm.exp_m2l.rsr import apply_exp_rsr_m2m_numpy
-from volumential.tables.list1 import apply_list1_tables
+from volumential.fmm.taylor_m2l.engine._far_upward import _eval_direct_impl
 
 
-if TYPE_CHECKING:
-    import pyopencl as cl
-    import pyopencl.array
+def _enc() -> Any:
+    """Lazily import the Loopty Native-C ExpM2L backend module."""
+    from volumential.fmm import _exp_m2l_native_c as enc
+    return enc
 
+def _check_fp32_range(max_abs: float, work_dtype: np.dtype[Any]) -> None:
+    """Raise ``OverflowError`` if *max_abs* exceeds finite float32 range."""
+    if not math.isfinite(max_abs) or max_abs > float(np.finfo(np.float32).max):
+        raise OverflowError(
+            "Source weights exceed float32 dynamic range before "
+            f"casting to {work_dtype} (max_abs={max_abs:.3e})"
+        )
 
-logger = logging.getLogger("volumential.fmm.exp_m2l")
+def _split_real_imag_host_impl(
+    self: Any, arr: Any
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return host weights cast to ``work_dtype`` with FP32 range/FTZ guards."""
+    h, f32 = np.asarray(to_host(self.queue, arr)), np.dtype(np.float32)
+    if self.work_dtype == f32 and h.size > 0 and np.dtype(h.dtype).itemsize > 4:
+        _check_fp32_range(float(np.max(np.abs(h))), self.work_dtype)
+    sc = self._solver_calls
+    h = sc.hold("weights", h, self.work_dtype)
+    if self.work_dtype == f32 and h.size > 0:
+        h = _enc().flush_fp32_subnormals_native_c(
+            h, out=sc.empty("weights ftz", h.shape, np.float32),
+            thresh_buf=sc.empty("weights ftz thresh", (1,), np.float32),
+        )
+    return h, None
 
+def _split_real_imag_dev_impl(self: Any, arr: Any) -> tuple[Any, Any | None]:
+    """Return device weights cast to ``work_dtype`` with FP32 range guard."""
+    _, cla = _k._require_pyopencl()
+    q, f32 = self.queue, np.dtype(np.float32)
+    dev = (
+        arr.with_queue(q) if _k._is_cl_array(arr)
+        else cla.to_device(q, np.asarray(arr))
+    )
+    if np.dtype(dev.dtype) != self.work_dtype:
+        if (
+            self.work_dtype == f32 and dev.size > 0
+            and np.dtype(dev.dtype).itemsize > 4
+        ):
+            lo = float(np.asarray(to_host(q, cla.min(dev, queue=q))))
+            hi = float(np.asarray(to_host(q, cla.max(dev, queue=q))))
+            _check_fp32_range(max(abs(lo), abs(hi)), self.work_dtype)
+        dev = dev.astype(self.work_dtype, queue=q)
+    return dev, None
+
+def _host_struct_or_read(self: Any, arr: Any, key: str, dtype: Any) -> np.ndarray:
+    """Return cached structural host array if *arr* matches traversal, else copy."""
+    if arr is getattr(self.traversal, key):
+        return self.traversal._structural_host[key]
+    return np.asarray(to_host(self.queue, arr), dtype=dtype)
+
+def _spec_same(dt: np.dtype[Any]) -> tuple[tuple[str, np.dtype[Any]], ...]:
+    """Return uniform ``(T_val, T_mat, T_out)`` specialization tuple."""
+    return (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+
+def _devs(obj: Any, *specs: str) -> dict[str, Any]:
+    """Collect ``{param: getattr(obj, f'{attr}_dev')}`` from ``'param[:attr]'``."""
+    return {(p := s.split(":"))[0]: getattr(obj, f"{p[-1]}_dev") for s in specs}
+
+def _run_leaf_stage(
+    self: Any, lstarts_in: BoxIndexArray, boxes_in: BoxIndexArray,
+    payload: Any, *, is_p2m: bool,
+) -> StageResult:
+    """Shared P2M (``is_p2m=True``) / L2P (``is_p2m=False``) leaf stage driver."""
+    ks = (
+        ("level_start_source_box_nrs", "source_boxes") if is_p2m
+        else ("level_start_target_box_nrs", "target_boxes")
+    )
+    if is_p2m:
+        self.validate_source_fields(len(payload), list1_only=False)
+    eng = self._pde_conforming_engine
+    if (
+        self._pde_conforming_active() and eng is not None
+        and lstarts_in is getattr(self.traversal, ks[0])
+        and boxes_in is getattr(self.traversal, ks[1])
+    ):
+        if is_p2m:
+            return eng.form_multipoles(lstarts_in, boxes_in, payload)
+        return eng.eval_locals(
+            lstarts_in, boxes_in, payload, out_pot=self._pde_accumulate_pot
+        )
+    ls = _host_struct_or_read(self, lstarts_in, ks[0], np.int64)
+    bx = _host_struct_or_read(self, boxes_in, ks[1], np.int32)
+    active = [
+        (lv, bx[int(ls[lv]) : int(ls[lv + 1])])
+        for lv in range(self.nlevels) if int(ls[lv]) < int(ls[lv + 1])
+    ]
+    if self._use_native_c:
+        enc, t_s = _enc(), time.perf_counter()
+        out: Any = (
+            self._stage_level_zeros("mpole") if is_p2m else self._solver_calls.zeros(
+                "pot far", (int(self.tree.ntargets),), self.dtype
+            )
+        )
+        w0_h = self._split_real_imag_host(payload[0])[0] if is_p2m else None
+        for lv, lb in active:
+            gh, ih, p2m_h, l2p_h = self._get_leaf_box_gather_and_mats_host(lv, lb)
+            if is_p2m:
+                assert w0_h is not None
+                enc.run_exp_p2m_native_c(w0_h, gh, p2m_h, ih, out[lv])
+            else:
+                enc.run_exp_l2p_native_c(
+                    np.asarray(to_host(self.queue, payload[lv])),
+                    ih, l2p_h, gh, out, accumulate=False,
+                )
+        res = out if is_p2m else obj_array_1d([out])
+        return res, _HostTimingFuture(time.perf_counter() - t_s)
+    cl, cla = _k._require_pyopencl()
+    q, tf, dt = self.queue, self.config.transform, self.work_dtype
+    t0 = evt = cl.enqueue_marker(q)
+    if is_p2m:
+        out, w0_d = self.multipole_expansion_zeros(), self._split_real_imag_dev(
+            payload[0])[0]
+        spec, inner, sched = _spec_same(dt), self.n_sh, _k.exp_p2m_volume_schedule
+    else:
+        nt = int(self.tree.ntargets)
+        out = cla.zeros(q, (nt,), self.dtype, allocator=self._mem_pool)
+        w0_d, spec = None, (("T_val", dt), ("T_mat", dt), ("T_out", self.dtype))
+        inner, sched = self.quad_order**3, _k._exp_l2p_volume_overwrite_schedule
+    for lv, lb in active:
+        gd, id_, p2m_d, l2p_d = self._get_leaf_box_gather_and_mats(lv, lb)
+        args = (
+            {"src_weights": w0_d, "box_gidx": gd, "p2m_mat": p2m_d,
+             "dst_idx": id_, "mpole": out[lv]} if is_p2m else
+            {"loc": payload[lv], "src_idx": id_, "l2p_mat": l2p_d,
+             "box_gidx": gd, "pot": out})
+        evt = _k._launch_2d(
+            sched, q, tf, inner, int(lb.size), spec, args, wait_for=[evt])
+        if is_p2m:
+            out[lv].add_event(evt)
+    if not is_p2m:
+        out.add_event(evt)
+    return (out if is_p2m else obj_array_1d([out])), SumpyTimingFuture(
+        q, [], markers=(t0, cl.enqueue_marker(q, wait_for=[evt])))
 
 def _form_multipoles_impl(
-    self,
-    level_start_source_box_nrs: BoxIndexArray,
-    source_boxes: BoxIndexArray,
-    src_weights: FMMArray,
+    self: Any, level_start_source_box_nrs: BoxIndexArray,
+    source_boxes: BoxIndexArray, src_weights: FMMArray,
 ) -> StageResult:
     """P2M: form real spherical-harmonic multipoles at all source leaf levels."""
-    self.validate_source_fields(len(src_weights), list1_only=False)
-    if (
-        self._pde_conforming_active()
-        and self._pde_conforming_engine is not None
-        and level_start_source_box_nrs
-        is self.traversal.level_start_source_box_nrs
-        and source_boxes is self.traversal.source_boxes
-    ):
-        return self._pde_conforming_engine.form_multipoles(
-            level_start_source_box_nrs, source_boxes, src_weights
-        )
+    return _run_leaf_stage(
+        self, level_start_source_box_nrs, source_boxes, src_weights, is_p2m=True
+    )
 
+def _run_rsr_host_fallback(
+    self: Any, hp: Any, src: Any, dst: Any, *, upward: bool
+) -> None:
+    """Execute host RSR M2M/L2L fallback for OpenCL buffers."""
+    q, dt = self.queue, self.work_dtype
+    src_h = np.ascontiguousarray(to_host(q, src), dt)
+    dst_h = np.ascontiguousarray(to_host(q, dst), dt).copy()
+    if native_c_available():
+        enc = _enc()
+        (enc.run_exp_rsr_m2m_native_c if upward else enc.run_exp_rsr_l2l_native_c)(
+            q, hp, src_h, dst_h, self._nc_scratch
+        )
+    else:
+        ks = (
+            ("child_ids_dev", "child_valid_dev", "parent_local_ids_dev") if upward
+            else ("parent_local_ids_dev", "active_child_parent_dev",
+                  "active_child_oct_dev", "active_child_dst_dev")
+        )
+        fn: Any = (
+            _r.apply_exp_rsr_m2m_numpy if upward else _r.apply_exp_rsr_l2l_numpy
+        )
+        fn(hp.rsr_ops, src_h, *(np.asarray(to_host(q, getattr(hp, k))) for k in ks),
+           dst_h)
+    dst.set(np.ascontiguousarray(dst_h), queue=q)
+
+def _run_hierarchy_stage(self: Any, exps: list[Any], *, upward: bool) -> StageResult:
+    """Shared M2M (``upward=True``) / L2L (``upward=False``) stage driver."""
+    levels = range(self.nlevels - 2, 1, -1) if upward else range(2, self.nlevels - 1)
+    plans = [
+        (pl, hp, exps[hp.child_level] if upward else exps[pl],
+         exps[pl] if upward else exps[hp.child_level])
+        for pl in levels if (hp := self._get_hierarchy_plan(pl)) is not None
+    ]
     if self._use_native_c:
-        from volumential.fmm._exp_m2l_native_c import (
-            flush_fp32_subnormals_native_c,
-            run_exp_p2m_native_c,
+        enc, t_s = _enc(), time.perf_counter()
+        rsr_nc = (
+            enc.run_exp_rsr_m2m_native_c if upward else enc.run_exp_rsr_l2l_native_c
         )
-
-        t_s = time.perf_counter()
-        mpoles = self._stage_level_zeros("mpole")
-        lstarts = (
-            self.traversal._structural_host["level_start_source_box_nrs"]
-            if level_start_source_box_nrs
-            is self.traversal.level_start_source_box_nrs
-            else np.asarray(
-                to_host(self.queue, level_start_source_box_nrs), dtype=np.int64
+        wh_nc = enc.run_exp_m2m_native_c if upward else enc.run_exp_l2l_native_c
+        tag = "m2m" if upward else "l2l"
+        wh_ex = (self._wh_signs_host, *((self._par_xor_host,) if upward else ()))
+        for pl, hp, src, dst in plans:
+            fn, ex = (rsr_nc, ()) if hp.use_rsr_m2m else (wh_nc, wh_ex)
+            self._solver_calls.run(
+                (tag, pl), fn, self.queue, hp, *ex, src, dst, self._nc_scratch
             )
-        )
-        sboxes = (
-            self.traversal._structural_host["source_boxes"]
-            if source_boxes is self.traversal.source_boxes
-            else np.asarray(to_host(self.queue, source_boxes), dtype=np.int32)
-        )
-        src_w0_h = np.asarray(to_host(self.queue, src_weights[0]))
-        if (
-            self.work_dtype == np.dtype(np.float32)
-            and src_w0_h.size > 0
-            and np.dtype(src_w0_h.dtype).itemsize > 4
-        ):
-            max_abs = float(np.max(np.abs(src_w0_h)))
-            if not math.isfinite(max_abs) or max_abs > float(
-                np.finfo(np.float32).max
-            ):
-                raise OverflowError(
-                    "Source weights exceed float32 dynamic range before "
-                    f"casting to {self.work_dtype} (max_abs={max_abs:.3e})"
+        return exps, _HostTimingFuture(time.perf_counter() - t_s)
+    cl, cla = _k._require_pyopencl()
+    q, tf, dt = self.queue, self.config.transform, self.work_dtype
+    t0 = evt = cl.enqueue_marker(q)
+    spec_3 = _spec_same(dt)
+    for _, hp, src, dst in plans:
+        if hp.use_rsr_m2m:
+            assert hp.rsr_ops is not None
+            cl_e = None
+            if hp.rsr_ops.is_cyclic:
+                enc = _enc()
+                cl_fn = (
+                    enc.run_exp_rsr_cyclic_m2m_opencl if upward
+                    else enc.run_exp_rsr_cyclic_l2l_opencl
                 )
-        src_w0_h = self._solver_calls.hold("weights", src_w0_h, self.work_dtype)
-        if self.work_dtype == np.dtype(np.float32) and src_w0_h.size > 0:
-            src_w0_h = flush_fp32_subnormals_native_c(
-                src_w0_h,
-                out=self._solver_calls.empty(
-                    "weights ftz", src_w0_h.shape, np.float32
-                ),
-                thresh_buf=self._solver_calls.empty(
-                    "weights ftz thresh", (1,), np.float32
-                ),
-            )
-        for lev in range(self.nlevels):
-            s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
-            if s0 == s1:
-                continue
-            lev_boxes = sboxes[s0:s1]
-            gidx_h, dst_h, p2m_h, _ = self._get_leaf_box_gather_and_mats_host(
-                lev, lev_boxes
-            )
-            run_exp_p2m_native_c(src_w0_h, gidx_h, p2m_h, dst_h, mpoles[lev])
-        return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
-
-    cl, cla = _require_pyopencl()
-    t0 = cl.enqueue_marker(self.queue)
-    mpoles = self.multipole_expansion_zeros()
-    lstarts = np.asarray(
-        to_host(self.queue, level_start_source_box_nrs), dtype=np.int64
-    )
-    sboxes = np.asarray(to_host(self.queue, source_boxes), dtype=np.int32)
-    src_w0 = src_weights[0].with_queue(self.queue)
-    if np.dtype(src_w0.dtype) != self.work_dtype:
-        if (
-            self.work_dtype == np.dtype(np.float32)
-            and src_w0.size > 0
-            and np.dtype(src_w0.dtype).itemsize > 4
-        ):
-            lo_v = float(
-                np.asarray(
-                    to_host(self.queue, cla.min(src_w0, queue=self.queue))
-                ).item()
-            )
-            hi_v = float(
-                np.asarray(
-                    to_host(self.queue, cla.max(src_w0, queue=self.queue))
-                ).item()
-            )
-            max_abs = max(abs(lo_v), abs(hi_v))
-            if not math.isfinite(max_abs) or max_abs > float(
-                np.finfo(np.float32).max
-            ):
-                raise OverflowError(
-                    "Source weights exceed float32 dynamic range before "
-                    f"casting to {self.work_dtype} (max_abs={max_abs:.3e})"
+                cl_e = cl_fn(
+                    q, hp, src, dst, wait_for=[evt], allocator=self._mem_pool
                 )
-        src_w0 = src_w0.astype(self.work_dtype, queue=self.queue)
-
-    evt = t0
-    for lev in range(self.nlevels):
-        s0, s1 = int(lstarts[lev]), int(lstarts[lev + 1])
-        if s0 == s1:
+            if cl_e is not None:
+                evt = cl_e
+            else:
+                cl.wait_for_events([evt])
+                _run_rsr_host_fallback(self, hp, src, dst, upward=upward)
+                evt = cl.enqueue_marker(q)
+            dst.add_event(evt)
             continue
-        lev_boxes = sboxes[s0:s1]
-        gidx_dev, dst_dev, p2m_mat_dev, _ = self._get_leaf_box_gather_and_mats(
-            lev, lev_boxes
+        wh = cla.empty(
+            q, (hp.n_parents, 8, self.n_sh), dtype=dt, allocator=self._mem_pool
         )
-        evt = _launch_2d(
-            exp_p2m_volume_schedule,
-            self.queue,
-            self.config.transform,
-            self.n_sh,
-            int(lev_boxes.size),
-            (
-                ("T_val", self.work_dtype),
-                ("T_mat", self.work_dtype),
-                ("T_out", self.work_dtype),
-            ),
-            {
-                "src_weights": src_w0,
-                "box_gidx": gidx_dev,
-                "p2m_mat": p2m_mat_dev,
-                "dst_idx": dst_dev,
-                "mpole": mpoles[lev],
-            },
-            wait_for=[evt],
+        steps = (
+            ((_k.exp_octant_wh_forward_schedule, hp.n_parents, {
+                "mpole_child": src, "wh_signs": self._wh_signs_dev, "wh_buf": wh,
+                **_devs(hp, "child_ids", "child_valid")}),
+             (_k._exp_m2m_apply_wh_acc_schedule, hp.n_parents, {
+                "wh_buf": wh, "par_xor": self._par_xor_dev, "mpole_parent": dst,
+                **_devs(hp, "t_m2m", "dst_parent:parent_local_ids")}))
+            if upward else
+            ((_k.exp_l2l_apply_wh_schedule, hp.n_parents, {
+                "loc_parent": src, "wh_loc": wh, **_devs(
+                    hp, "src_parent:parent_local_ids", "t_l2l_val", "t_l2l_row")}),
+             (_k.exp_octant_wh_backward_schedule, hp.n_active_children, {
+                "wh_loc": wh, "wh_signs": self._wh_signs_dev, "loc_child": dst,
+                **_devs(hp, "child_parent_idx:active_child_parent",
+                        "child_oct:active_child_oct",
+                        "child_dst:active_child_dst")}))
         )
-        mpoles[lev].add_event(evt)
-
-    return mpoles, SumpyTimingFuture(
-        self.queue,
-        [],
-        markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
+        for sched, n_out, args in steps:
+            evt = _k._launch_2d(
+                sched, q, tf, self.n_sh, n_out, spec_3, args, wait_for=[evt]
+            )
+        dst.add_event(evt)
+        del wh
+    self._mem_pool.free_held()
+    return exps, SumpyTimingFuture(
+        q, [], markers=(t0, cl.enqueue_marker(q, wait_for=[evt]))
     )
-
 
 def _coarsen_multipoles_impl(
-    self,
-    level_start_source_parent_box_nrs: BoxIndexArray,
-    source_parent_boxes: BoxIndexArray,
-    mpoles: list[Any],
+    self: Any, level_start_source_parent_box_nrs: BoxIndexArray,
+    source_parent_boxes: BoxIndexArray, mpoles: list[Any],
 ) -> StageResult:
-    """M2M: translate child multipoles via 8-point octant Walsh--Hadamard
-    or :math:`O(p^3)` 4-diagonal Rotate--:math:`z`-Shift--Rotate."""
-    _ = (level_start_source_parent_box_nrs, source_parent_boxes)
-    if self._use_native_c:
-        from volumential.fmm._exp_m2l_native_c import (
-            run_exp_m2m_native_c,
-            run_exp_rsr_m2m_native_c,
-        )
-
-        t_s = time.perf_counter()
-        for parent_lev in range(self.nlevels - 2, 1, -1):
-            hplan = self._get_hierarchy_plan(parent_lev)
-            if hplan is None:
-                continue
-            if hplan.use_rsr_m2m:
-                self._solver_calls.run(
-                    ("m2m", parent_lev),
-                    run_exp_rsr_m2m_native_c,
-                    self.queue,
-                    hplan,
-                    mpoles[hplan.child_level],
-                    mpoles[parent_lev],
-                    self._nc_scratch,
-                )
-            else:
-                self._solver_calls.run(
-                    ("m2m", parent_lev),
-                    run_exp_m2m_native_c,
-                    self.queue,
-                    hplan,
-                    self._wh_signs_host,
-                    self._par_xor_host,
-                    mpoles[hplan.child_level],
-                    mpoles[parent_lev],
-                    self._nc_scratch,
-                )
-        return mpoles, _HostTimingFuture(time.perf_counter() - t_s)
-
-    cl, cla = _require_pyopencl()
-    t0 = cl.enqueue_marker(self.queue)
-    evt = t0
-
-    for parent_lev in range(self.nlevels - 2, 1, -1):
-        hplan = self._get_hierarchy_plan(parent_lev)
-        if hplan is None:
-            continue
-        mp_child = mpoles[hplan.child_level]
-        mp_parent = mpoles[parent_lev]
-        if hplan.use_rsr_m2m:
-            assert hplan.rsr_ops is not None
-            if hplan.rsr_ops.is_cyclic:
-                from volumential.fmm._exp_m2l_native_c import (
-                    run_exp_rsr_cyclic_m2m_opencl,
-                )
-
-                cl_evt = run_exp_rsr_cyclic_m2m_opencl(
-                    self.queue,
-                    hplan,
-                    mp_child,
-                    mp_parent,
-                    wait_for=[evt],
-                    allocator=self._mem_pool,
-                )
-                if cl_evt is not None:
-                    evt = cl_evt
-                    mp_parent.add_event(evt)
-                    continue
-            cl.wait_for_events([evt])
-            mc_h = np.ascontiguousarray(
-                to_host(self.queue, mp_child), dtype=self.work_dtype
-            )
-            mp_h = np.ascontiguousarray(
-                to_host(self.queue, mp_parent), dtype=self.work_dtype
-            ).copy()
-            if native_c_available():
-                from volumential.fmm._exp_m2l_native_c import (
-                    run_exp_rsr_m2m_native_c,
-                )
-
-                run_exp_rsr_m2m_native_c(
-                    self.queue, hplan, mc_h, mp_h, self._nc_scratch
-                )
-            else:
-                apply_exp_rsr_m2m_numpy(
-                    hplan.rsr_ops,
-                    mc_h,
-                    np.asarray(to_host(self.queue, hplan.child_ids_dev)),
-                    np.asarray(to_host(self.queue, hplan.child_valid_dev)),
-                    np.asarray(to_host(self.queue, hplan.parent_local_ids_dev)),
-                    mp_h,
-                )
-            mp_parent.set(np.ascontiguousarray(mp_h), queue=self.queue)
-            evt = cl.enqueue_marker(self.queue)
-            mp_parent.add_event(evt)
-            continue
-        wh_buf = cla.empty(
-            self.queue,
-            (hplan.n_parents, 8, self.n_sh),
-            dtype=self.work_dtype,
-            allocator=self._mem_pool,
-        )
-        evt = _launch_2d(
-            exp_octant_wh_forward_schedule,
-            self.queue,
-            self.config.transform,
-            self.n_sh,
-            hplan.n_parents,
-            (
-                ("T_val", self.work_dtype),
-                ("T_mat", self.work_dtype),
-                ("T_out", self.work_dtype),
-            ),
-            {
-                "mpole_child": mp_child,
-                "child_ids": hplan.child_ids_dev,
-                "child_valid": hplan.child_valid_dev,
-                "wh_signs": self._wh_signs_dev,
-                "wh_buf": wh_buf,
-            },
-            wait_for=[evt],
-        )
-        evt = _launch_2d(
-            _exp_m2m_apply_wh_acc_schedule,
-            self.queue,
-            self.config.transform,
-            self.n_sh,
-            hplan.n_parents,
-            (
-                ("T_val", self.work_dtype),
-                ("T_mat", self.work_dtype),
-                ("T_out", self.work_dtype),
-            ),
-            {
-                "wh_buf": wh_buf,
-                "t_m2m": hplan.t_m2m_dev,
-                "par_xor": self._par_xor_dev,
-                "dst_parent": hplan.parent_local_ids_dev,
-                "mpole_parent": mp_parent,
-            },
-            wait_for=[evt],
-        )
-        mp_parent.add_event(evt)
-        del wh_buf
-
-    self._mem_pool.free_held()
-    return mpoles, SumpyTimingFuture(
-        self.queue,
-        [],
-        markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
-    )
-
-
-def _eval_direct_impl(
-    self,
-    target_boxes: BoxIndexArray,
-    neighbor_sources_starts: BoxIndexArray,
-    neighbor_sources_lists: BoxIndexArray,
-    *args: Any,
-) -> StageResult:
-    """List 1: evaluate near-field via PDE-conforming or table backend."""
-    src_func = args[0]
-    if (
-        self._pde_conforming_active()
-        and self._pde_conforming_engine is not None
-        and target_boxes is self.traversal.target_boxes
-    ):
-        return self._pde_conforming_engine.eval_direct(
-            src_func, defer_decode=bool(self._pde_defer_list1_decode)
-        )
-    if not self._has_near_field:
-        warn_missing_near_field(type(self).__name__)
-        return self.output_zeros(), None
-
-    knl_repr = repr(self.kernel)
-    tables = self.near_field_table[knl_repr]
-    table_root_extent = tables[0].source_box_extent
-    table_starting_level = int(
-        np.round(np.log(self.tree.root_extent / table_root_extent) / np.log(2))
-    )
-    t_host_start = time.perf_counter() if self._use_native_c else 0.0
-    extra_l1 = self.list1_extra_kwargs or {}
-    if (
-        self._use_native_c
-        and extra_l1.get("list1_backend", "auto") == "auto"
-        and extra_l1.get("list1_transform", "auto") != "gpu"
-    ):
-        pot_host = np.zeros((int(self.tree.ntargets),), dtype=self.dtype)
-        src_host = np.ascontiguousarray(
-            to_host(self.queue, src_func), dtype=self.dtype
-        )
-        pot_host, _ = apply_list1_tables(
-            self,
-            queue=self.queue,
-            tree=self.tree,
-            out_pot=pot_host,
-            out_kernel=self.kernel,
-            near_field_tables=tables,
-            list1_extra_kwargs=self.list1_extra_kwargs,
-            table_root_extent=table_root_extent,
-            table_starting_level=table_starting_level,
-            target_boxes=target_boxes,
-            neighbor_source_boxes_starts=neighbor_sources_starts,
-            neighbor_source_boxes_lists=neighbor_sources_lists,
-            mode_coefs=src_host,
-        )
-        return obj_array_1d([pot_host]), _HostTimingFuture(
-            time.perf_counter() - t_host_start
-        )
-
-    cl, cla = _require_pyopencl()
-    pot_arr = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
-    t0 = cl.enqueue_marker(self.queue)
-    src_func_dev = (
-        src_func.with_queue(self.queue)
-        if _is_cl_array(src_func)
-        else cla.to_device(
-            self.queue, np.ascontiguousarray(src_func, dtype=self.dtype)
-        )
-    )
-    pot_arr, evt = apply_list1_tables(
-        self,
-        queue=self.queue,
-        tree=self.tree,
-        out_pot=pot_arr,
-        out_kernel=self.kernel,
-        near_field_tables=tables,
-        list1_extra_kwargs=self.list1_extra_kwargs,
-        table_root_extent=table_root_extent,
-        table_starting_level=table_starting_level,
-        target_boxes=target_boxes,
-        neighbor_source_boxes_starts=neighbor_sources_starts,
-        neighbor_source_boxes_lists=neighbor_sources_lists,
-        mode_coefs=src_func_dev,
-    )
-    if self._use_native_c:
-        evt.wait()
-        pot_host = pot_arr.get(queue=self.queue)
-        return obj_array_1d([pot_host]), _HostTimingFuture(
-            time.perf_counter() - t_host_start
-        )
-    return obj_array_1d([pot_arr]), SumpyTimingFuture(
-        self.queue,
-        [],
-        markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
-    )
-
+    """M2M: translate child multipoles via WH or 4-diagonal/cyclic RSR."""
+    del level_start_source_parent_box_nrs, source_parent_boxes
+    return _run_hierarchy_stage(self, mpoles, upward=True)
 
 def _run_level_exp_m2l_impl(
-    self,
-    plan_lv: _LevelM2LPlan,
-    mp_lev: pyopencl.array.Array,
-    loc_lev: pyopencl.array.Array,
-    wait_for: Sequence[cl.Event],
-) -> cl.Event:
+    self: Any, plan_lv: _LevelM2LPlan, mp_lev: Any, loc_lev: Any,
+    wait_for: Sequence[Any],
+) -> Any:
     """Execute ``M2E -> E2E (6 cones) -> E2L`` on one tree level."""
-    cl, cla = _require_pyopencl()
+    cl, cla = _k._require_pyopencl()
     if plan_lv.n_total_pairs == 0 or plan_lv.n_src_lev == 0:
         return cl.enqueue_marker(self.queue, wait_for=list(wait_for) or None)
-
-    queue = self.queue
-    alloc = self._mem_pool
-    tf = self.config.transform
-    dt = self.work_dtype
-    ops = plan_lv.ops
-    n_b = plan_lv.n_src_lev
-    n_sh = ops.n_sh
-    n_ch = ops.n_ch
-    n_lam = ops.n_lam
-    inv_b = dt.type(1.0 / (4.0 * math.pi * ops.box_extent))
-    spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
-
-    evt = cl.enqueue_marker(queue, wait_for=list(wait_for) or None)
-
-    # Reusable per-axis-pair radial ring buffers
-    c_pos = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-    c_neg = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-    d_pos = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-    d_neg = cla.empty(queue, (n_b, n_lam, n_ch), dtype=dt, allocator=alloc)
-    rot_tmp = cla.empty(queue, (n_b, n_sh), dtype=dt, allocator=alloc)
-    loc_rot = cla.empty(queue, (n_b, n_sh), dtype=dt, allocator=alloc)
-
-    # Process the 3 axis pairs: ax=0 (±z), ax=1 (±y), ax=2 (±x)
-    for ax in range(3):
-        cone_pos = 2 * ax
-        cone_neg = 2 * ax + 1
-        has_pos = plan_lv.direct_cones[cone_pos].n_pairs > 0
-        has_neg = plan_lv.direct_cones[cone_neg].n_pairs > 0
-        if not has_pos and not has_neg:
-            continue
-
-        # Step 1a: Wigner rotate multipoles into axis-pair frame (no-op for ±z)
-        if ax == 0:
-            mp_frame = mp_lev
-        else:
-            w_fwd = ops.w_z2y_dev if ax == 1 else ops.w_z2x_dev
-            evt = _launch_2d(
-                _exp_wigner_rotate_overwrite_schedule,
-                queue,
-                tf,
-                n_sh,
-                n_b,
-                spec_3,
-                {
-                    "inp": mp_lev,
-                    "w_val": w_fwd,
-                    "w_col": ops.w_col_dev,
-                    "out": rot_tmp,
-                },
-                wait_for=[evt],
-            )
-            mp_frame = rot_tmp
-
-        # Step 1b: Factored radial M2E (computes BOTH +d and -d rings in one
-        # pass!)
-        evt = _launch_2d(
-            exp_m2e_radial_schedule,
-            queue,
-            tf,
-            n_ch,
-            n_b,
-            spec_3,
-            {
-                "mpole": mp_frame,
-                "rad_even_val": ops.rad_even_val_dev,
-                "rad_even_col": ops.rad_even_col_dev,
-                "rad_odd_val": ops.rad_odd_val_dev,
-                "rad_odd_col": ops.rad_odd_col_dev,
-                "c_pos": c_pos,
-                "c_neg": c_neg,
-            },
-            wait_for=[evt],
+    q, alloc, tf = self.queue, self._mem_pool, self.config.transform
+    dt, ops, n_b = self.work_dtype, plan_lv.ops, plan_lv.n_src_lev
+    n_sh, n_ch, n_lam = ops.n_sh, ops.n_ch, ops.n_lam
+    inv_b, spec_3 = dt.type(1.0 / (4.0 * math.pi * ops.box_extent)), _spec_same(dt)
+    evt = cl.enqueue_marker(q, wait_for=list(wait_for) or None)
+    def _buf(shape: tuple[int, ...]) -> Any:
+        return cla.empty(q, shape, dtype=dt, allocator=alloc)
+    def _run(sched: Any, inner: int, args: dict[str, Any], outer: int = n_b) -> None:
+        nonlocal evt
+        evt = _k._launch_2d(sched, q, tf, inner, outer, spec_3, args, wait_for=[evt])
+    def _e2e(*args: Any) -> None:
+        nonlocal evt
+        evt = _k._run_e2e_csr(
+            q, *args, use_fp16_storage=self._use_fp16_e2e, transform=tf,
+            allocator=alloc, wait_for=[evt],
         )
-
-        n_exp_ax = ops.rule.mode_counts_by_axis[ax]
-        w_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
-        w_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
-        v_re = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
-        v_im = cla.empty(queue, (n_b, n_exp_ax), dtype=dt, allocator=alloc)
-
-        for cone_id, c_ring, d_ring, is_active in (
-            (cone_pos, c_pos, d_pos, has_pos),
-            (cone_neg, c_neg, d_neg, has_neg),
+    c_pos, c_neg, d_pos, d_neg = (_buf((n_b, n_lam, n_ch)) for _ in range(4))
+    rot_tmp, loc_rot = _buf((n_b, n_sh)), _buf((n_b, n_sh))
+    ms_map = (
+        plan_lv.merge_z_pos, plan_lv.merge_z_neg,
+        plan_lv.merge_y_pos, plan_lv.merge_y_neg, None, None,
+    )
+    rad_d = _devs(ops, "rad_even_val", "rad_even_col", "rad_odd_val", "rad_odd_col")
+    ch_d = _devs(ops, "ch_re_idx", "ch_im_idx")
+    e2l_d = _devs(ops, "sh_to_ch", "sh_z_par")
+    dc = plan_lv.direct_cones
+    for ax in range(3):
+        c_p, c_n = 2 * ax, 2 * ax + 1
+        hp, hn = dc[c_p].n_pairs > 0, dc[c_n].n_pairs > 0
+        if not hp and not hn:
+            continue
+        mp_f = mp_lev
+        if ax != 0:
+            _run(_k._exp_wigner_rotate_overwrite_schedule, n_sh, {
+                "inp": mp_lev, "w_val": ops.w_z2y_dev if ax == 1 else ops.w_z2x_dev,
+                "w_col": ops.w_col_dev, "out": rot_tmp})
+            mp_f = rot_tmp
+        _run(_k.exp_m2e_radial_schedule, n_ch, {
+            "mpole": mp_f, "c_pos": c_pos, "c_neg": c_neg, **rad_d})
+        ne = ops.rule.mode_counts_by_axis[ax]
+        w_re, w_im, v_re, v_im = (_buf((n_b, ne)) for _ in range(4))
+        for cid, c_ring, d_ring, act in (
+            (c_p, c_pos, d_pos, hp), (c_n, c_neg, d_neg, hn)
         ):
-            if not is_active:
-                d_ring.fill(0, queue=queue)
-                evt = cl.enqueue_marker(
-                    queue, wait_for=collect_events([evt], d_ring)
-                )
+            if not act:
+                d_ring.fill(0, queue=q)
+                evt = cl.enqueue_marker(q, wait_for=collect_events([evt], d_ring))
                 continue
-
-            # Step 1c: Azimuthal M2E (even-k real, odd-k imag)
-            evt = _launch_2d(
-                exp_m2e_azimuthal_schedule,
-                queue,
-                tf,
-                n_exp_ax,
-                n_b,
-                spec_3,
-                {
-                    "c_ring": c_ring,
-                    "ring_of_mode": ops.ring_of_mode_dev[ax],
-                    "ch_re_idx": ops.ch_re_idx_dev,
-                    "ch_im_idx": ops.ch_im_idx_dev,
-                    "az_re": ops.az_m2e_re_dev[ax],
-                    "az_im": ops.az_m2e_im_dev[ax],
-                    "w_re": w_re,
-                    "w_im": w_im,
-                },
-                wait_for=[evt],
-            )
-
-            # Step 2: Diagonal E2E (CGR99 merge-shift on ±z / ±y, direct CSR on
-            # ±x)
-            ms_z = (
-                plan_lv.merge_z_pos
-                if cone_id == 0
-                else (plan_lv.merge_z_neg if cone_id == 1 else None)
-            )
-            ms_y = (
-                plan_lv.merge_y_pos
-                if cone_id == 2
-                else (plan_lv.merge_y_neg if cone_id == 3 else None)
-            )
-
-            if ms_z is not None:
-                u_re = cla.empty(
-                    queue,
-                    (ms_z.n_src_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                u_im = cla.empty(
-                    queue,
-                    (ms_z.n_src_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                q_re = cla.empty(
-                    queue,
-                    (ms_z.n_tgt_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                q_im = cla.empty(
-                    queue,
-                    (ms_z.n_tgt_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                evt = _launch_2d(
-                    exp_e2e_merge_schedule,
-                    queue,
-                    tf,
-                    n_exp_ax,
-                    ms_z.n_src_slabs,
-                    spec_3,
-                    {
-                        "w_re": w_re,
-                        "w_im": w_im,
-                        "slab_children": ms_z.src_children_dev,
-                        "slab_valid": ms_z.src_valid_dev,
-                        "sh_re": ms_z.merge_re_dev,
-                        "sh_im": ms_z.merge_im_dev,
-                        "u_re": u_re,
-                        "u_im": u_im,
-                    },
-                    wait_for=[evt],
-                )
-                evt = _run_e2e_csr(
-                    queue,
-                    u_re,
-                    u_im,
-                    ms_z.slab_phi_re_dev,
-                    ms_z.slab_phi_im_dev,
-                    ms_z.slab_starts_dev,
-                    ms_z.slab_sbox_dev,
-                    ms_z.slab_cid_dev,
-                    q_re,
-                    q_im,
-                    use_fp16_storage=self._use_fp16_e2e,
-                    transform=tf,
-                    allocator=alloc,
-                    wait_for=[evt],
-                )
-                evt = _launch_2d(
-                    exp_e2e_split_z_schedule,
-                    queue,
-                    tf,
-                    n_exp_ax,
-                    n_b,
-                    spec_3,
-                    {
-                        "q_re": q_re,
-                        "q_im": q_im,
-                        "tgt_slab0": ms_z.tgt_slab0_dev,
-                        "tgt_slab1": ms_z.tgt_slab1_dev,
-                        "tgt_has1": ms_z.tgt_has1_dev,
-                        "tgt_use_decay0": ms_z.tgt_use_decay0_dev,
-                        "tgt_xy_id": ms_z.tgt_xy_id_dev,
-                        "decay_one": ms_z.decay_one_dev,
-                        "xy_re": ms_z.split_xy_re_dev,
-                        "xy_im": ms_z.split_xy_im_dev,
-                        "v_re": v_re,
-                        "v_im": v_im,
-                    },
-                    wait_for=[evt],
-                )
-                del u_re, u_im, q_re, q_im
-            elif ms_y is not None:
-                u_re = cla.empty(
-                    queue,
-                    (ms_y.n_src_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                u_im = cla.empty(
-                    queue,
-                    (ms_y.n_src_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                q_re = cla.empty(
-                    queue,
-                    (ms_y.n_tgt_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                q_im = cla.empty(
-                    queue,
-                    (ms_y.n_tgt_slabs, n_exp_ax),
-                    dtype=dt,
-                    allocator=alloc,
-                )
-                evt = _launch_2d(
-                    exp_e2e_merge_schedule,
-                    queue,
-                    tf,
-                    n_exp_ax,
-                    ms_y.n_src_slabs,
-                    spec_3,
-                    {
-                        "w_re": w_re,
-                        "w_im": w_im,
-                        "slab_children": ms_y.src_children_dev,
-                        "slab_valid": ms_y.src_valid_dev,
-                        "sh_re": ms_y.merge_re_dev,
-                        "sh_im": ms_y.merge_im_dev,
-                        "u_re": u_re,
-                        "u_im": u_im,
-                    },
-                    wait_for=[evt],
-                )
-                evt = _run_e2e_csr(
-                    queue,
-                    u_re,
-                    u_im,
-                    ms_y.slab_phi_re_dev,
-                    ms_y.slab_phi_im_dev,
-                    ms_y.slab_starts_dev,
-                    ms_y.slab_sbox_dev,
-                    ms_y.slab_cid_dev,
-                    q_re,
-                    q_im,
-                    use_fp16_storage=self._use_fp16_e2e,
-                    transform=tf,
-                    allocator=alloc,
-                    wait_for=[evt],
-                )
-                evt = _launch_2d(
-                    exp_e2e_split_y_schedule,
-                    queue,
-                    tf,
-                    n_exp_ax,
-                    n_b,
-                    spec_3,
-                    {
-                        "q_re": q_re,
-                        "q_im": q_im,
-                        "tgt_slab": ms_y.tgt_slab_dev,
-                        "tgt_x_id": ms_y.tgt_x_id_dev,
-                        "x_re": ms_y.split_x_re_dev,
-                        "x_im": ms_y.split_x_im_dev,
-                        "v_re": v_re,
-                        "v_im": v_im,
-                    },
-                    wait_for=[evt],
-                )
+            _run(_k.exp_m2e_azimuthal_schedule, ne, {
+                "c_ring": c_ring, "ring_of_mode": ops.ring_of_mode_dev[ax], **ch_d,
+                "az_re": ops.az_m2e_re_dev[ax], "az_im": ops.az_m2e_im_dev[ax],
+                "w_re": w_re, "w_im": w_im})
+            if (ms := ms_map[cid]) is not None:
+                u_re, u_im = _buf((ms.n_src_slabs, ne)), _buf((ms.n_src_slabs, ne))
+                q_re, q_im = _buf((ms.n_tgt_slabs, ne)), _buf((ms.n_tgt_slabs, ne))
+                _run(_k.exp_e2e_merge_schedule, ne, {
+                    "w_re": w_re, "w_im": w_im, "u_re": u_re, "u_im": u_im, **_devs(
+                        ms, "slab_children:src_children", "slab_valid:src_valid",
+                        "sh_re:merge_re", "sh_im:merge_im")}, ms.n_src_slabs)
+                _e2e(u_re, u_im, ms.slab_phi_re_dev, ms.slab_phi_im_dev,
+                     ms.slab_starts_dev, ms.slab_sbox_dev, ms.slab_cid_dev,
+                     q_re, q_im)
+                base = {"q_re": q_re, "q_im": q_im, "v_re": v_re, "v_im": v_im}
+                sp = (
+                    (_k.exp_e2e_split_z_schedule, {**base, **_devs(
+                        ms, "tgt_slab0", "tgt_slab1", "tgt_has1", "tgt_use_decay0",
+                        "tgt_xy_id", "decay_one", "xy_re:split_xy_re",
+                        "xy_im:split_xy_im")}) if cid < 2 else (
+                        _k.exp_e2e_split_y_schedule, {**base, **_devs(
+                            ms, "tgt_slab", "tgt_x_id", "x_re:split_x_re",
+                            "x_im:split_x_im")}))
+                _run(sp[0], ne, sp[1])
                 del u_re, u_im, q_re, q_im
             else:
-                csr_c = plan_lv.direct_cones[cone_id]
-                evt = _run_e2e_csr(
-                    queue,
-                    w_re,
-                    w_im,
-                    ops.shift_re_dev[cone_id],
-                    ops.shift_im_dev[cone_id],
-                    csr_c.starts_dev,
-                    csr_c.sbox_dev,
-                    csr_c.cid_dev,
-                    v_re,
-                    v_im,
-                    use_fp16_storage=self._use_fp16_e2e,
-                    transform=tf,
-                    allocator=alloc,
-                    wait_for=[evt],
-                )
-
-            # Step 3a: Adjoint azimuthal E2L
-            evt = _launch_2d(
-                exp_e2l_azimuthal_schedule,
-                queue,
-                tf,
-                n_ch,
-                n_b,
-                spec_3,
-                {
-                    "v_re": v_re,
-                    "v_im": v_im,
-                    "ring_mode_idx": Rows(
-                        ops.ring_mode_idx_dev[ax],
-                        offsets=ops.ring_starts_dev[ax],
-                    ),
-                    "az_adj": ops.az_e2l_dev[ax],
-                    "ch_is_imag": ops.ch_is_imag_dev,
-                    "d_ring": d_ring,
-                },
-                wait_for=[evt],
-            )
-
+                cc = dc[cid]
+                _e2e(w_re, w_im, ops.shift_re_dev[cid], ops.shift_im_dev[cid],
+                     cc.starts_dev, cc.sbox_dev, cc.cid_dev, v_re, v_im)
+            _run(_k.exp_e2l_azimuthal_schedule, n_ch, {
+                "v_re": v_re, "v_im": v_im, "az_adj": ops.az_e2l_dev[ax],
+                "ring_mode_idx": Rows(
+                    ops.ring_mode_idx_dev[ax], offsets=ops.ring_starts_dev[ax]),
+                "ch_is_imag": ops.ch_is_imag_dev, "d_ring": d_ring})
         del w_re, w_im, v_re, v_im
-
-        # Step 3b: Paired radial E2L (+d and -d combined!) + inverse Wigner
-        # rotation
-        if ax == 0:
-            evt = _launch_2d(
-                _exp_e2l_radial_acc_schedule,
-                queue,
-                tf,
-                n_sh,
-                n_b,
-                spec_3,
-                {
-                    "d_pos": d_pos,
-                    "d_neg": d_neg,
-                    "rad_adj": ops.rad_e2l_val_dev,
-                    "sh_to_ch": ops.sh_to_ch_dev,
-                    "sh_z_par": ops.sh_z_par_dev,
-                    "inv_box_ext": inv_b,
-                    "loc_out": loc_lev,
-                },
-                wait_for=[evt],
-            )
-        else:
-            evt = _launch_2d(
-                _exp_e2l_radial_overwrite_schedule,
-                queue,
-                tf,
-                n_sh,
-                n_b,
-                spec_3,
-                {
-                    "d_pos": d_pos,
-                    "d_neg": d_neg,
-                    "rad_adj": ops.rad_e2l_val_dev,
-                    "sh_to_ch": ops.sh_to_ch_dev,
-                    "sh_z_par": ops.sh_z_par_dev,
-                    "inv_box_ext": inv_b,
-                    "loc_out": loc_rot,
-                },
-                wait_for=[evt],
-            )
-            w_inv = ops.w_y2z_dev if ax == 1 else ops.w_x2z_dev
-            evt = _launch_2d(
-                _exp_wigner_rotate_acc_schedule,
-                queue,
-                tf,
-                n_sh,
-                n_b,
-                spec_3,
-                {
-                    "inp": loc_rot,
-                    "w_val": w_inv,
-                    "w_col": ops.w_col_dev,
-                    "out": loc_lev,
-                },
-                wait_for=[evt],
-            )
-
+        _run(_k._exp_e2l_radial_acc_schedule if ax == 0
+             else _k._exp_e2l_radial_overwrite_schedule, n_sh, {
+                 "d_pos": d_pos, "d_neg": d_neg, "rad_adj": ops.rad_e2l_val_dev,
+                 **e2l_d, "inv_box_ext": inv_b,
+                 "loc_out": loc_lev if ax == 0 else loc_rot})
+        if ax != 0:
+            _run(_k._exp_wigner_rotate_acc_schedule, n_sh, {
+                "inp": loc_rot, "w_val": ops.w_y2z_dev if ax == 1 else ops.w_x2z_dev,
+                "w_col": ops.w_col_dev, "out": loc_lev})
     del c_pos, c_neg, d_pos, d_neg, rot_tmp, loc_rot
     loc_lev.add_event(evt)
     return evt
 
-
 def _multipole_to_local_impl(
-    self,
-    level_start_target_or_target_parent_box_nrs: BoxIndexArray,
-    target_or_target_parent_boxes: BoxIndexArray,
-    starts: BoxIndexArray,
-    lists: BoxIndexArray,
-    mpole_exps: list[Any],
+    self: Any, level_start_target_or_target_parent_box_nrs: BoxIndexArray,
+    target_or_target_parent_boxes: BoxIndexArray, starts: BoxIndexArray,
+    lists: BoxIndexArray, mpole_exps: list[Any],
 ) -> StageResult:
     """List 2 M2L: 6-directional ``M2E -> E2E -> E2L`` across levels."""
-    _ = (target_or_target_parent_boxes, starts, lists)
-    if self._use_native_c:
-        from volumential.fmm._exp_m2l_native_c import run_exp_level_m2l_native_c
-
-        t_s = time.perf_counter()
-        local_exps = self._stage_level_zeros("local")
-        lstarts = (
-            self.traversal._structural_host[
-                "level_start_target_or_target_parent_box_nrs"
-            ]
-            if level_start_target_or_target_parent_box_nrs
-            is self.traversal.level_start_target_or_target_parent_box_nrs
-            else np.asarray(
-                to_host(self.queue, level_start_target_or_target_parent_box_nrs),
-                dtype=np.int64,
-            )
-        )
-        for lev in range(2, self.nlevels):
-            if int(lstarts[lev + 1]) <= int(lstarts[lev]):
-                continue
-            plan_lv = self._get_m2l_level_plan(lev)
-            self._solver_calls.run(
-                ("m2l", lev),
-                run_exp_level_m2l_native_c,
-                self.queue,
-                plan_lv,
-                mpole_exps[lev],
-                local_exps[lev],
-                use_fp16_e2e=self._use_fp16_e2e,
-                scratch_pool=self._nc_scratch,
-            )
-        return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
-
-    cl, _ = _require_pyopencl()
-    t0 = cl.enqueue_marker(self.queue)
-    local_exps = self.local_expansion_zeros()
-    lstarts = np.asarray(
-        to_host(self.queue, level_start_target_or_target_parent_box_nrs),
-        dtype=np.int64,
+    del target_or_target_parent_boxes, starts, lists
+    ls = _host_struct_or_read(
+        self, level_start_target_or_target_parent_box_nrs,
+        "level_start_target_or_target_parent_box_nrs", np.int64,
     )
-
-    evt = t0
-    for lev in range(2, self.nlevels):
-        if int(lstarts[lev + 1]) <= int(lstarts[lev]):
-            continue
-        plan_lv = self._get_m2l_level_plan(lev)
+    active = [lv for lv in range(2, self.nlevels) if int(ls[lv + 1]) > int(ls[lv])]
+    if self._use_native_c:
+        t_s, local_exps = time.perf_counter(), self._stage_level_zeros("local")
+        for lv in active:
+            self._solver_calls.run(
+                ("m2l", lv), _enc().run_exp_level_m2l_native_c, self.queue,
+                self._get_m2l_level_plan(lv), mpole_exps[lv], local_exps[lv],
+                use_fp16_e2e=self._use_fp16_e2e, scratch_pool=self._nc_scratch)
+        return local_exps, _HostTimingFuture(time.perf_counter() - t_s)
+    cl, _ = _k._require_pyopencl()
+    t0 = evt = cl.enqueue_marker(self.queue)
+    local_exps = self.local_expansion_zeros()
+    for lv in active:
         evt = self._run_level_exp_m2l(
-            plan_lv, mpole_exps[lev], local_exps[lev], [evt]
-        )
-
+            self._get_m2l_level_plan(lv), mpole_exps[lv], local_exps[lv], [evt])
     self._mem_pool.free_held()
     return local_exps, SumpyTimingFuture(
-        self.queue,
-        [],
-        markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])),
-    )
+        self.queue, [], markers=(t0, cl.enqueue_marker(self.queue, wait_for=[evt])))
+
+__all__ = [
+    "_coarsen_multipoles_impl", "_eval_direct_impl", "_form_multipoles_impl",
+    "_multipole_to_local_impl", "_run_level_exp_m2l_impl",
+]

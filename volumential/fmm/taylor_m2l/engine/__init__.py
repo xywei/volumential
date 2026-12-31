@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Wave-11 Symbolic Cartesian Taylor 6-Cone Volume FMM Engine and PDE-Conforming
-Bridge.
-"""
+"""Wave-11 Symbolic Cartesian Taylor 6-Cone Volume FMM Engine & PDE Bridge."""
 
 from __future__ import annotations
 
@@ -56,11 +54,10 @@ __all__ = [
     "make_taylor_m2l_solver",
 ]
 
-for _export_name in __all__:
-    _export_obj = globals().get(_export_name)
-    if (
-        _export_obj is not None
-        and getattr(_export_obj, "__module__", "").startswith(f"{__name__}.")
+for _nm in __all__:
+    _obj = globals().get(_nm)
+    if _obj is not None and getattr(_obj, "__module__", "").startswith(
+        f"{__name__}."
     ):
-        _export_obj.__module__ = __name__
-del _export_name, _export_obj
+        _obj.__module__ = __name__
+del _nm, _obj
