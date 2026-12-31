@@ -16,7 +16,10 @@ Tables and numerics
   sums a few stored tables of $r^{2m-1}$ (3D) or $r^{2m} \log r$ (2D) and integrates
   the exact rest of the kernel. It chooses the number of terms and the Gauss order from
   the requested tolerance, returns an error estimate, and raises where the terms cancel
-  too much.
+  too much. The choice is made beforehand by
+  {func}`~volumential.tables.windowed_rke.choose_unwindowed_parameters`, from a fitted
+  error estimate with a measured safety factor of 2. The estimate is stored with the
+  table, and settings of your own that should miss the tolerance give a warning.
 
 : Identity tables of the powers of the distance.
   {func}`~volumential.tables.identity.layout.build_identity_table` builds $r^p$ up to

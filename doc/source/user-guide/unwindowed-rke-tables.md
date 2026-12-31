@@ -12,13 +12,13 @@ What matters is $\theta = |\text{parameter}| \cdot b$, with $b$ the box width.
 
 | | without a window | windowed |
 |---|---|---|
-| $\theta \le 4$ | 4 or 5 stored terms and a low Gauss order | works too, with a higher order |
-| $4 < \theta \le 8$ | to `1e-10`, with an order of about 50 to 60 | order 28, faster in 3D |
+| $\theta \le 4$ | up to 6 stored terms and a low Gauss order | works too, with a higher order |
+| $4 < \theta \le 8$ | to `1e-10`, with an order of up to 80 | order 28, faster in 3D |
 | $8 < \theta \le 16$ | to `1e-8` | use this one below `1e-8` |
 
-At a tolerance of `1e-10`, orders 3 and 4 and on one thread, an assembly took 0.06 to
-0.8 s in 3D at $\theta \le 4$ (the windowed one at its default order: 0.7 to 2.4 s),
-and 6 to 16 s at $\theta = 8$ (0.7 to 2.1 s).
+At a tolerance of `1e-10`, orders 3 and 4 and on one thread, an assembly took 0.02 to
+0.15 s in 3D at $\theta \le 4$ (the windowed one at its default order: 0.6 to 1.5 s),
+and 3 to 9 s at $\theta = 8$ (0.7 to 1.6 s).
 
 The table manager's automatic builder uses the windowed assembly, and takes real and
 complex wavenumbers. Call the function below yourself to use this one.
@@ -44,6 +44,65 @@ print(cert["p_star"], cert["smooth_quad_order"], cert["error_estimate"])
 To keep the table in the SQLite cache, pass it to
 {meth}`~volumential.tables.cache.NearFieldInteractionTableManager.register_external_table`,
 as for a windowed one.
+
+## Choosing the settings
+
+An assembly has two settings, the number of stored terms `p_star` and the Gauss order
+`smooth_quad_order` of the remainder. Give neither and they come from
+{func}`~volumential.tables.windowed_rke.choose_unwindowed_parameters`, which you can
+also ask without assembling anything:
+
+```python
+from volumential.tables.windowed_rke import choose_unwindowed_parameters
+
+choice = choose_unwindowed_parameters(
+    dim=3, kernel_type="Yukawa", q_order=4, theta=2.0, tolerance=1e-8)
+print(choice.p_star, choice.smooth_quad_order, choice.a_priori_estimate)
+```
+
+It returns the lowest Gauss order, and for that order the fewest terms, whose estimated
+error times a safety factor of 2
+(`UNWINDOWED_SAFETY_FACTOR`) is at most the
+tolerance. With $S$ the largest entry of the table, $c_m$ the coefficients of the split
+below, $M_m$ the largest entry of the stored table $m$ and
+$\kappa = \sum_{m < p_\star} |c_m| M_m / S$, the estimate
+({func}`~volumential.tables.windowed_rke.unwindowed_a_priori_estimate`) is
+
+$$
+2 \cdot 10^{-13} + 5 \cdot 10^{-16} \min(q, 6)\, (1 + \kappa)
++ \frac{|c_{p_\star}|}{S}\, e^{g_{p_\star}}
+(n - s_0 - s_1 q - s_2 p_\star)^{-2 p_\star - 2} .
+$$
+
+The parts are the error of the stored tables, the rounding in a sum that cancels, and
+the Gauss error of the first power left in the remainder. $S$ and $M_m$ have closed
+forms, and $g$ and $s$ are fitted per dimension.
+
+**This is an estimate, not a proved bound**, and neither is the estimate times 2. The
+factor is a measured one. Against windowed tables at order 48, at every order of the
+range below and $0.001 \le \theta \le 10$, errors were at most 1.74 times the estimate
+in 25,709 settings with an estimate up to `5e-5`, 1 to 6 terms and Gauss orders 4 to 80
+in 2D, and to 40, 24 or 16 in 3D at orders 2 and 3, 4, and 5 and 6. The factor was set
+from these. In 1,704 tables at values of $\theta$ and tolerances drawn at random
+afterwards they were at most 1.61 times the estimate.
+
+The rule answers for orders 2 to 8 in 2D and 2 to 6 in 3D, $\theta \le 10$, and
+tolerances from `1e-12`, within the limits on $\theta$ stated below. At `1e-10` these
+become slightly lower for 2D Yukawa tables of order 4 to 7 (7.7 to 8) and 3D ones of
+order 6 (7.9). Anything else raises an error that names the limit: a
+{exc}`ValueError` for a value that is no finite positive number,
+{exc}`NotImplementedError` for another kernel, and
+{class}`~volumential.tables.windowed_rke.RKEParameterRangeError` outside the range.
+
+The assembly does not take the choice on trust. It compares the entries of the targets
+in and next to the source box with those of a higher order. If they disagree, or the
+rule has no answer, it searches for the order: it starts from 5, 4 or 3 terms, by
+$\theta$, and raises the order until those entries settle. `setting_source` in the
+certificate says which way it went (`"rule"`, `"search"` or `"caller"`).
+
+If you give `p_star` or `smooth_quad_order` and the estimate is above the tolerance, a
+{exc}`UserWarning` says so before anything is assembled and names settings that should
+do. The estimate leans to the high side, so the checks below may still accept the table.
 
 ## The split
 
@@ -79,19 +138,36 @@ entry of the table. More terms make the remainder smoother and the cancellation 
 
 The certificate has the peaks (`per_channel_peak`, `remainder_peak`), the
 `cancellation_factor` of the terms, and the `quadrature_estimate` and
-`rounding_estimate` whose sum is `error_estimate`. The Gauss order is chosen by
-raising it until the entries of the targets in and next to the source box settle.
+`rounding_estimate` whose sum is `error_estimate`. These come from the assembled
+entries. The estimate made beforehand is `a_priori_estimate`, with its factor in
+`a_priori_safety_factor`; both are `None` outside the range of the rule.
 
-The estimates were set for the automatic choices. With a `p_star` other than the
-automatic one both are doubled and the entries must settle twice in a row; with a
+With a `p_star` of your own other than the one the search uses for this $\theta$ both
+parts of `error_estimate` are doubled and the entries must settle twice in a row; with a
 given `smooth_quad_order` the `quadrature_estimate` is twice the largest change of an
 entry at a higher order, whose cost adds to that of the assembly. A choice of your own
 can therefore be refused at a tolerance that the automatic one reaches.
 
 The assembly returns a table only if `error_estimate` is at most `tolerance`. This is
 an estimate, not a bound. In 1107 tables compared with references, in 2D at orders 1 to
-12 and in 3D at orders 1 to 5 and about a third of them with a given `p_star`, the
-errors were up to 1.8 times the estimate and at most 0.6 times the tolerance.
+12 and in 3D at orders 1 to 5, all with settings from the search or the caller, the
+errors were up to 1.8 times the estimate and at most 0.6 times the tolerance. In the
+1,680 tables made with settings from the rule, at orders 2 to 8 in 2D and 2 to 6 in 3D,
+they were up to 2.5 times `error_estimate` and at most 0.72 times the tolerance.
+
+To keep the figures with a table in the SQLite cache, pass
+{func}`~volumential.tables.windowed_rke.unwindowed_table_provenance` of the certificate
+as `provenance` when you register it. A table loaded later has them as attributes, for
+example `table.provenance_a_priori_estimate`:
+
+```python
+from volumential.tables.windowed_rke import unwindowed_table_provenance
+
+kernel = YukawaKernel(3)  # from sumpy.kernel
+manager.register_external_table(
+    3, repr(kernel), 4, table, source_box_level=2, sumpy_knl=kernel, lam=8.0,
+    provenance=unwindowed_table_provenance(cert))
+```
 
 It raises otherwise:
 

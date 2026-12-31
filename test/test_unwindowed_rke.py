@@ -130,6 +130,13 @@ CASES = [
 ] + [(3, 3, "Yukawa", 8.0), (2, 8, "Helmholtz", 8.0)]
 
 
+@pytest.fixture
+def without_rule(monkeypatch):
+    """The search for an order that serves where the a-priori rule has no answer."""
+    monkeypatch.setattr(_unwindowed, "_chosen_a_priori", lambda *args: None)
+
+
+@pytest.mark.usefixtures("without_rule")
 @pytest.mark.parametrize(("dim", "q", "kernel", "theta"), CASES)
 def test_matches_windowed_assembly(cache, dim, q, kernel, theta):
     want = _windowed(cache, dim, kernel, q, theta)
@@ -141,6 +148,7 @@ def test_matches_windowed_assembly(cache, dim, q, kernel, theta):
         assert error <= 3 * cert["error_estimate"]
         assert cert["error_estimate"] <= tolerance
         # the order is raised until the remainder takes a quarter at most
+        assert cert["setting_source"] == "search"
         assert cert["quadrature_estimate"] <= 0.25 * tolerance
         assert cert["p_star"] == (5 if theta <= 2 else 4 if theta <= 4 else 3)
 
@@ -238,6 +246,7 @@ def test_the_sum_of_the_estimates_is_checked(cache):
             cache, 2, "Helmholtz", 12, 7.8176, tolerance=tolerance, **options)
 
 
+@pytest.mark.usefixtures("without_rule")
 def test_the_order_grows_where_rounding_takes_most_of_the_tolerance(cache):
     # three quarters of 1e-10 and more are rounding here
     table, cert = assemble_unwindowed_parameterized_table(
