@@ -273,7 +273,8 @@ def _clamp_mask_radius(
         return r_cand
     bad = pairs[nl]
     return max(
-        0.0, 0.9 * float(np.min(np.linalg.norm(pts[bad[:, 0]] - pts[bad[:, 1]], 1)))
+        0.0,
+        0.9 * float(np.min(np.linalg.norm(pts[bad[:, 0]] - pts[bad[:, 1]], axis=1))),
     )
 
 
@@ -339,19 +340,23 @@ def _apply_local_ball_core(
     n_vec = dim if is_stokeslet else 1
     is_mrhs = density.ndim == (3 if is_stokeslet else 2)
     n_rhs = int(density.shape[-1]) if is_mrhs else 1
-    fn = {
-        (2, False): _lbk.compile_local_ball_apply_2d_mrhs_c,
-        (2, True): _lbk.compile_local_ball_apply_2d_stokeslet_mrhs_c,
-        (3, False): _lbk.compile_local_ball_apply_3d_scalar_mrhs_c,
-        (3, True): _lbk.compile_local_ball_apply_3d_stokeslet_mrhs_c,
-    }[(dim, is_stokeslet)]("float64")
+    fn = (
+        {
+            (2, False): _lbk.compile_local_ball_apply_2d_mrhs_c,
+            (2, True): _lbk.compile_local_ball_apply_2d_stokeslet_mrhs_c,
+            (3, False): _lbk.compile_local_ball_apply_3d_scalar_mrhs_c,
+            (3, True): _lbk.compile_local_ball_apply_3d_stokeslet_mrhs_c,
+        }[(dim, is_stokeslet)]("float64")
+        if use_c
+        else None
+    )
 
     def _run(c_blk: np.ndarray, s_r: np.ndarray) -> np.ndarray:
         c5 = c_blk if is_stokeslet else c_blk[:, :, None]
         s_p = np.ascontiguousarray(
             np.moveaxis(s_r.reshape(n_p, n_b, n_vec, n_rhs), 2, 1), np.float64
         )
-        if use_c:
+        if fn is not None:
             q_out = np.empty((n_q, n_vec, n_t, n_rhs), np.float64)
             fn(c5, s_pans, s_perms, perms, s_p, np.float64(0.0), q_out)
         else:

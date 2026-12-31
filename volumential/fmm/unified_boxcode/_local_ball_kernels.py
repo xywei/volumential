@@ -536,7 +536,9 @@ def _mb(b: Any) -> Callable[..., NativeCKernel]:
 
 def _msh(b: Any) -> Callable[..., NativeCKernel]:
     """Return cached ``(deg_p1, blk=32, dtype_str="float64")`` compiler."""
-    return lambda d, k=32, dt="float64": _cc(b, "tc", dt, blk=int(k), deg_p1=int(d))
+    return lambda deg_p1, blk=32, dtype_str="float64": _cc(
+        b, "tc", dtype_str, blk=int(blk), deg_p1=int(deg_p1)
+    )
 
 
 compile_local_ball_apply_2d_c = compile_local_ball_apply_2d_mrhs_c = _ms(_KA2)

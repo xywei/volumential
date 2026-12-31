@@ -72,12 +72,14 @@ def _resolve_backend_kernel(
     if isinstance(kernel, str):
         name, extra = _canonical_kernel(kernel, lam=lam, k=k)
         return s_map[name](dim), extra
-    cn = type(kernel).__name__
-    if cn.endswith("DMKKernel") and hasattr(kernel, "dim"):
-        name, extra = _canonical_kernel(
-            cn[:-9], lam=getattr(kernel, "lam", None), k=getattr(kernel, "k", None)
-        )
-        return s_map[name](int(kernel.dim)), extra
+    for base in type(kernel).__mro__:
+        if base.__name__.endswith("DMKKernel") and hasattr(kernel, "dim"):
+            name, extra = _canonical_kernel(
+                base.__name__[:-9],
+                lam=getattr(kernel, "lam", None),
+                k=getattr(kernel, "k", None),
+            )
+            return s_map[name](int(kernel.dim)), extra
     raise TypeError(f"Unsupported sumpy kernel specification {kernel!r}")
 
 

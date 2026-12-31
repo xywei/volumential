@@ -92,10 +92,21 @@ class NonClassicalPDESpec:
         r_a = self.box_circumradius_metric()
         emin = float(np.min(np.linalg.eigvalsh(self.metric_inv)))
         k = max(3, math.ceil(self.mac_ratio * r_a / math.sqrt(emin)) + 2)
-        cf = np.mgrid[-k : k + 1, -k : k + 1, -k : k + 1].reshape(3, -1).T * 1.0
-        da = np.sqrt(np.sum((cf @ self.metric_inv) * cf, axis=1))
-        ok = (np.max(np.abs(cf), 1) >= 2.0) & (da >= self.mac_ratio * r_a - 1e-12)
-        return cf[ok][int(np.argmin(da[ok]))].copy()
+        thresh = self.mac_ratio * r_a - 1e-12
+        g2 = np.mgrid[-k : k + 1, -k : k + 1].reshape(2, -1).T.astype(np.float64)
+        best_d, best_off = math.inf, np.array([2.0, 0.0, 0.0], dtype=np.float64)
+        slab = np.empty((len(g2), 3), dtype=np.float64)
+        slab[:, 1:] = g2
+        for ix in range(-k, k + 1):
+            slab[:, 0] = float(ix)
+            da = np.sqrt(np.sum((slab @ self.metric_inv) * slab, axis=1))
+            ok = (np.max(np.abs(slab), axis=1) >= 2.0) & (da >= thresh)
+            if np.any(ok):
+                idx = int(np.argmin(da[ok]))
+                d_val = float(da[ok][idx])
+                if d_val < best_d:
+                    best_d, best_off = d_val, slab[ok][idx].copy()
+        return best_off
 
     def analytic_singularity_distance(
         self, offset: Sequence[float] | np.ndarray
