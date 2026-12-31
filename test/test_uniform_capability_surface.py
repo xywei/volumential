@@ -931,20 +931,14 @@ _PRIVATE_DEF_PREFILTER_RE = re.compile(
 # ONLY shrink this set toward empty; adding ANY new site fails CI immediately.
 _ALLOWED_PRIVATE_KERNEL_ENUM_SITES: frozenset[tuple[str, str]] = frozenset(
     {
-        ("fmm/adaptive_native_fmm/types.py", "AdaptiveKernelKind"),
-        ("fmm/bbq_fast_eval/specs.py", "FastKernelFamily"),
-        ("fmm/bbq_fast_eval/specs.py", "ReduciblePDEKind"),
-        ("fmm/compressed_bbq/kernels.py", "KernelFamily"),
         ("fmm/distributed_mpi/_comm.py", "DistributedKernelType"),
         ("fmm/engine_selection.py", "KernelFamily"),
-        ("fmm/fast_native_fmm/_types.py", "FastKernelKind"),
         ("fmm/fast_volume_pareto/types.py", "ParetoKernelKind"),
         ("fmm/list1_factored_table/_types.py", "KernelKind"),
         ("fmm/list1_sog_table/_types.py", "KernelKind"),
         ("fmm/octree_bie_multigrid/types.py", "MGKernelFamily"),
         ("fmm/unified_boxcode/local_ball_layer/meshes.py", "LayerKernelKind"),
         ("fmm/unified_boxcode/windows.py", "KernelKind"),
-        ("fmm/universal_target_specific/_specs.py", "UniversalPDEKind"),
     }
 )
 

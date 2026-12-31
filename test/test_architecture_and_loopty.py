@@ -79,6 +79,17 @@ _SANCTIONED_NATIVE_RUNTIME_FILES: frozenset[str] = frozenset()
 # compilers or ctypes.CDLL harnesses (all external FFI uses @loopty.foreign).
 _ALLOWED_LEGACY_NATIVE_C_FILES: frozenset[str] = frozenset()
 
+# Permanent shrinking allowlist of non-solver infrastructure modules permitted
+# to use raw embedded C99 AOT compilation (``AOTExternalCModule`` /
+# ``build_external_c_aot_library``). Zero solver modules are allowed.
+_ALLOWED_RAW_EMBEDDED_C99_FILES: frozenset[str] = frozenset(
+    {
+        "_native/builder.py",
+        "_runtime/native_compile.py",
+        "dmk/_flatiron_bdmk_probe.py",
+    }
+)
+
 # Permanent monolith ratchet: every Python module under volumential/ must stay
 # strictly below 1,500 lines (zero allowlist).
 _MAX_MODULE_LINES: int = 1500
@@ -518,6 +529,57 @@ def test_legacy_native_c_allowlist_ratchet() -> None:
     stale = _ALLOWED_LEGACY_NATIVE_C_FILES - found_legacy
     assert not stale, (
         "Remove already-migrated files from _ALLOWED_LEGACY_NATIVE_C_FILES "
+        f"(ratchet must only shrink): {sorted(stale)}"
+    )
+
+
+def test_zero_raw_embedded_c99_solver_modules() -> None:
+    """Zero solver modules under ``volumential/`` may use raw embedded C99 AOT."""
+    py_files = sorted(_VOLUMENTIAL_ROOT.rglob("*.py"))
+    assert py_files
+
+    target_symbols = frozenset(
+        {"AOTExternalCModule", "build_external_c_aot_library"}
+    )
+    found_files: set[str] = set()
+    violations: list[str] = []
+
+    for path in py_files:
+        rel = path.relative_to(_VOLUMENTIAL_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        local_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in target_symbols:
+                        local_aliases.add(alias.asname or alias.name)
+
+        watched_names = target_symbols | local_aliases
+        hits: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                if node.name in target_symbols:
+                    hits.append(f"L{node.lineno}: def {node.name}")
+            elif isinstance(node, ast.Name) and node.id in watched_names:
+                hits.append(f"L{node.lineno}: {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in target_symbols:
+                hits.append(f"L{node.lineno}: .{node.attr}")
+
+        if hits:
+            found_files.add(rel)
+            if rel not in _ALLOWED_RAW_EMBEDDED_C99_FILES:
+                violations.append(f"{rel}: {', '.join(hits[:4])}")
+
+    assert not violations, (
+        "Disallowed raw embedded C99 AOT usage (`AOTExternalCModule` / "
+        "`build_external_c_aot_library`) outside non-solver infrastructure:\n"
+        + "\n".join(violations)
+    )
+    stale = _ALLOWED_RAW_EMBEDDED_C99_FILES - found_files
+    assert not stale, (
+        "Remove already-migrated files from _ALLOWED_RAW_EMBEDDED_C99_FILES "
         f"(ratchet must only shrink): {sorted(stale)}"
     )
 
