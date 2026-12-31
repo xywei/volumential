@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-r"""Polyharmonic channels of the identity table builder: the biharmonic kernels.
+r"""Polyharmonic channels of the identity table builder: powers of the distance.
 
 The biharmonic Green's functions are homogeneous in the distance: ``r`` in 3D
 (``BiharmonicKernel(3)`` is ``-r / (8 pi)``) and ``r^2 log r`` in 2D
@@ -69,15 +69,19 @@ as for ``log r``, and the edge moments have closed-form derivatives.  With
 The 2D derivative kernel is ``(xi - u)_k (2 log r + 1)``, of degree 1 up to a
 log term: a change of length ``lam`` adds ``log(lam)`` times ``d_k r^2``.
 
-**The next rungs** (not built in this release) reuse these steps: in 3D the
+**The next rungs**, up to :data:`HIGHEST_POWER`, reuse these steps: in 3D the
 edge moments of ``r^s`` follow from those of ``r^(s - 2)`` by the same banded
-combination, the face recurrence gains the source ``s h^2 R^(s - 2)`` and
+combination, the face recurrence has the source ``s h^2 R^(s - 2)`` and
 the volume coefficient is ``3 + s + |alpha|``; in 2D the edge moments of
 ``r^(2m) log r`` follow from those of ``r^(2m - 2) log r`` by the integration
 by parts above, and the volume identity has coefficient ``2 + 2m + |alpha|``
-and the polynomial source of ``r^(2m)``.  Both channels carry the exponent as
-their field ``power`` so that a later rung is new code here, not a new
-interface; this release accepts only the first rung.
+and the moments of ``r^(2m)`` as source, nonzero up to total degree ``2m``.
+Both channels carry the exponent as their field ``power``, whose lowest value is
+the Laplace kernel's.  Their target gradients are built for the first rung only.
+
+**Even powers** without a logarithm are polynomials of the offset
+(:class:`EvenPowerChannel`).  Nothing is reduced for them: a tensor Gauss rule is
+exact.
 """
 
 from __future__ import annotations
@@ -85,6 +89,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -92,10 +97,13 @@ from volumential.tables.identity.channels import (
     InverseDistanceChannel,
     _banded_mul_shift,
     _face_recurrence,
+    _odd_power_face_recurrence,
+    _odd_power_segment_moments,
     _segment_moments,
     _semianalytic_face_moments,
     _volume_moments,
 )
+from volumential.tables.identity.legendre import gauss_rule, legendre_values
 from volumential.tables.identity.log_channel import (
     _KERNEL_PLAIN_MAX,
     _KERNEL_PLAIN_MIN,
@@ -108,7 +116,17 @@ from volumential.tables.identity.log_channel import (
 from volumential.tables.identity.region import PlanarFace
 
 
-__all__ = ["DistancePowerChannel", "DistancePowerLogChannel"]
+__all__ = [
+    "HIGHEST_POWER",
+    "DistancePowerChannel",
+    "DistancePowerLogChannel",
+    "EvenPowerChannel",
+]
+
+#: The highest exponent of the distance the channels of this module build.  Up to
+#: it, rows were measured against high-precision references (in 3D the odd powers,
+#: to 9) and even powers against exact integration.
+HIGHEST_POWER = 10
 
 #: The biharmonic normalizations, as :class:`sumpy.kernel.BiharmonicKernel`
 #: has them: ``-r / (8 pi)`` in 3D, ``r^2 log r / (8 pi)`` in 2D.
@@ -116,14 +134,25 @@ _BIHARMONIC_SCALE_3D = -1.0 / (8.0 * math.pi)
 _BIHARMONIC_SCALE_2D = 1.0 / (8.0 * math.pi)
 
 
-def _require_rung(power: object, allowed: int, name: str) -> None:
-    """Accept only the exponent of the first rung, which this release builds."""
+def _require_rung(
+    power: object, lowest: int, name: str, axis: object = None,
+    derivative_rung: int | None = None,
+) -> None:
+    """Accept the exponents *lowest*, ``lowest + 2``, ... up to the highest.
+
+    A target derivative (*axis* not ``None``) is built on *derivative_rung* only.
+    """
     if isinstance(power, bool) or not isinstance(power, (int, np.integer)):
         raise ValueError(f"{name} power must be an integer, got {power!r}")
-    if int(power) != allowed:
+    val = int(power)
+    if not lowest <= val <= HIGHEST_POWER or (val - lowest) % 2:
         raise ValueError(
-            f"{name} power {power!r} is not built: this release builds the "
-            f"first rung of the ladder only (power {allowed})")
+            f"{name} power {power!r} is not built: the powers built are "
+            f"{', '.join(map(str, range(lowest, HIGHEST_POWER + 1, 2)))}")
+    if axis is not None and val != derivative_rung:
+        raise ValueError(
+            f"{name} builds target derivatives of power {derivative_rung} only, "
+            f"got power {power!r}")
 
 
 def _require_scale(scale: object) -> None:
@@ -146,12 +175,14 @@ def _require_axis(axis: object, dim: int) -> None:
 class DistancePowerChannel:
     """The 3D channel ``r^power`` times *scale*; the biharmonic by default.
 
-    :attr power: the exponent; only 1 (the kernel ``r``) in this release.
+    :attr power: the exponent, odd, from ``-1`` to 9; 1 (the kernel ``r``) by
+        default.
     :attr scale: the normalization; ``-1 / (8 pi)``, that of
         ``BiharmonicKernel(3)``, by default.
     :attr target_derivative: ``None`` for the potential; ``0``, ``1`` or
         ``2`` for its derivative with respect to that target coordinate (the
-        kernels ``Biharmonic-Dx``, ``Biharmonic-Dy`` and ``Biharmonic-Dz``).
+        kernels ``Biharmonic-Dx``, ``Biharmonic-Dy`` and ``Biharmonic-Dz``),
+        for the exponent 1 only.
 
     The segment and face moments of a derivative channel are the potential's;
     only :meth:`volume_moments` differs.  Implements
@@ -163,10 +194,11 @@ class DistancePowerChannel:
     target_derivative: int | None = None
 
     def __post_init__(self) -> None:
-        """Reject a rung other than the first and a degenerate scale."""
-        _require_rung(self.power, 1, "DistancePowerChannel")
-        _require_scale(self.scale)
+        """Reject an exponent that is not built and a degenerate scale."""
         _require_axis(self.target_derivative, 3)
+        _require_rung(self.power, -1, "DistancePowerChannel",
+                      self.target_derivative, 1)
+        _require_scale(self.scale)
 
     @property
     def dim(self) -> int:
@@ -180,25 +212,38 @@ class DistancePowerChannel:
 
     @property
     def center_potential(self) -> float:
-        """``scale * int_{[-1,1]^3} |u| du``.
+        """``scale * int_{[-1,1]^3} |u|^power du``.
 
-        Eight times the mean distance of the unit cube's points from a
-        vertex, ``sqrt(3) / 4 + ln(2 + sqrt 3) / 2 - pi / 24``.  A gradient
-        vanishes there by symmetry.
+        For the exponent 1, eight times the mean distance of the unit cube's
+        points from a vertex, ``sqrt(3) / 4 + ln(2 + sqrt 3) / 2 - pi / 24``.
+        For another exponent ``p`` the Euler identity over the six faces, in
+        polar coordinates, ``48 / ((p + 2) (p + 3)) int_0^(pi/4) ((1 + sec^2
+        t)^((p + 2)/2) - 1) dt``.  A gradient vanishes there by symmetry.
         """
         if self.target_derivative is not None:
             return 0.0
+        if self.power != 1:
+            p = int(self.power)
+            sec, w = _secant_rule()
+            return self.scale * 48.0 / ((p + 2) * (p + 3)) * float(
+                np.sum(w * ((1.0 + sec * sec) ** (0.5 * p + 1.0) - 1.0)))
         mean = (0.25 * math.sqrt(3.0) + 0.5 * math.log(2.0 + math.sqrt(3.0))
                 - math.pi / 24.0)
         return self.scale * 8.0 * mean
 
     def kernel(self, r2: np.ndarray) -> np.ndarray:
-        """``r`` at squared distances *r2*.
+        """``r^power`` at squared distances *r2*.
 
         Also for a derivative channel, whose moments are those of ``r``; its
         own kernel is :meth:`gradient_kernel`.
         """
-        return np.sqrt(np.asarray(r2, dtype=np.float64))
+        val = np.asarray(r2, dtype=np.float64)
+        if self.power == -1:
+            return 1.0 / np.sqrt(val)
+        out = np.sqrt(val)
+        for _ in range(int(self.power) // 2):
+            out = out * val
+        return out
 
     def gradient_kernel(self, r2: np.ndarray, offset: np.ndarray) -> np.ndarray:
         """``d/d xi_k |u - xi| = -(u_k - xi_k) / r``.
@@ -224,10 +269,11 @@ class DistancePowerChannel:
         n_moments: int,
         n_distance: int = 0,
     ) -> tuple[np.ndarray, np.ndarray | None]:
-        """Closed-form moments ``e_b = int P_b r`` along ``[-1, 1]``, ``b < n``.
+        """Closed-form moments ``int P_b r^power`` along ``[-1, 1]``, ``b < n``.
 
-        The banded combination of the ``1/r`` moments (see
-        :class:`~volumential.tables.identity.channels.InverseDistanceChannel`).
+        Banded combinations of the ``1/r`` moments (see
+        :class:`~volumential.tables.identity.channels.InverseDistanceChannel`),
+        one per step of 2 in the exponent.
 
         :arg dist2: squared distance of each target from the segment's line.
         :arg axial: each target's coordinate along the line.
@@ -237,22 +283,25 @@ class DistancePowerChannel:
         """
         if n_distance:
             raise ValueError("the r channel has no distance moments of its own")
-        _, e = _segment_moments(dist2, axial, n_moments + 2, n_moments, n_moments)
-        assert e is not None
-        return e, None
+        if self.power == -1:
+            return _segment_moments(dist2, axial, n_moments, 0, n_moments)
+        rungs = _odd_power_segment_moments(dist2, axial, n_moments, int(self.power))
+        return rungs[-1], None
 
     def face_moments_recurrence(
         self, height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int
     ) -> np.ndarray:
-        """Face moments ``R = int P_beta r`` by the in-face recurrences.
+        """Face moments ``R = int P_beta r^power`` by the in-face recurrences.
 
-        The second of the two coupled recurrences of the ``1/r`` channel,
-        with the same stability: the planner's face growth applies.
+        For ``r`` the second of the two coupled recurrences of the ``1/r``
+        channel, for a higher power one more pass of it per step of 2 in the
+        exponent, with the same stability: the planner's face growth applies.
 
         :returns: ``R`` of shape ``(n, n, N)``.
         """
-        _, big_r = _face_recurrence(height, eta0, eta1, n)
-        return big_r
+        if self.power == -1:
+            return _face_recurrence(height, eta0, eta1, n)[0]
+        return _odd_power_face_recurrence(height, eta0, eta1, n, int(self.power))
 
     def face_moments_semianalytic(
         self,
@@ -263,15 +312,15 @@ class DistancePowerChannel:
         gauss_axis: int,
         n_nodes: int,
     ) -> np.ndarray:
-        """Face moments of ``r``: Gauss in one in-face axis, closed form across.
+        """Face moments: Gauss in one in-face axis, closed form across.
 
         At each of the *n_nodes* Gauss nodes of in-face axis *gauss_axis*, the
-        moments of ``r`` along the line through it (:meth:`segment_moments`).
+        moments of ``r^power`` along the line through it (:meth:`segment_moments`).
 
         :returns: ``R`` of shape ``(n, n, N)``.
         """
         return _semianalytic_face_moments(
-            height, eta0, eta1, n, gauss_axis, n_nodes, want_distance=True
+            height, eta0, eta1, n, gauss_axis, n_nodes, power=int(self.power)
         )
 
     def volume_moments(
@@ -281,14 +330,14 @@ class DistancePowerChannel:
         face_values: Sequence[np.ndarray | None],
         n: int,
     ) -> np.ndarray:
-        """Volume moments by the Euler identity, coefficient ``4 + |alpha|``.
+        """Volume moments by the Euler identity.
 
-        For a derivative channel, their derivative in the target's
-        coordinate, as for
+        The coefficient is ``3 + power + |alpha|``.  For a derivative channel,
+        their derivative in the target's coordinate, as for
         :class:`~volumential.tables.identity.channels.InverseDistanceChannel`.
         Arguments as for the protocol's ``volume_moments`` (see
         :class:`~volumential.tables.identity.channels.HomogeneousChannel`),
-        with the face moments of ``r``.
+        with the face moments of ``r^power``.
 
         :returns: ``J`` of shape ``(n^3, T)``, flat index
             ``a0 n^2 + a1 n + a2``.
@@ -300,6 +349,13 @@ class DistancePowerChannel:
 
 
 # }}}
+
+
+@lru_cache(maxsize=1)
+def _secant_rule() -> tuple[np.ndarray, np.ndarray]:
+    """``sec t`` and the weights of a Gauss rule for ``t`` in ``[0, pi/4]``."""
+    x, w = gauss_rule(40)
+    return 1.0 / np.cos(math.pi / 8.0 * (x + 1.0)), math.pi / 8.0 * w
 
 
 # {{{ 2D: the channel r^2 log r
@@ -315,13 +371,13 @@ def _plain_power_log(r2: np.ndarray) -> np.ndarray:
 class DistancePowerLogChannel:
     """The 2D channel ``r^power log r`` times *scale*; the biharmonic by default.
 
-    :attr power: the exponent; only 2 (the kernel ``r^2 log r``) in this
-        release.
+    :attr power: the exponent, even, from 0 to 10; 2 (the kernel ``r^2 log
+        r``) by default.
     :attr scale: the normalization; ``1 / (8 pi)``, that of
         ``BiharmonicKernel(2)``, by default.
     :attr target_derivative: ``None`` for the potential; ``0`` or ``1`` for
         its derivative with respect to that target coordinate (the kernels
-        ``Biharmonic-Dx`` and ``Biharmonic-Dy``).
+        ``Biharmonic-Dx`` and ``Biharmonic-Dy``), for the exponent 2 only.
 
     Implements :class:`~volumential.tables.identity.log_channel.PlanarChannel`.
     A derivative channel shares :meth:`segment_moments` with the potential.
@@ -332,10 +388,11 @@ class DistancePowerLogChannel:
     target_derivative: int | None = None
 
     def __post_init__(self) -> None:
-        """Reject a rung other than the first and a degenerate scale."""
-        _require_rung(self.power, 2, "DistancePowerLogChannel")
-        _require_scale(self.scale)
+        """Reject an exponent that is not built and a degenerate scale."""
         _require_axis(self.target_derivative, 2)
+        _require_rung(self.power, 0, "DistancePowerLogChannel",
+                      self.target_derivative, 2)
+        _require_scale(self.scale)
 
     @property
     def dim(self) -> int:
@@ -344,7 +401,7 @@ class DistancePowerLogChannel:
 
     @property
     def degree(self) -> int:
-        """Degree up to the log term, 2 or one less for a derivative."""
+        """Degree up to the log term, the exponent or one less for a derivative."""
         return int(self.power) - (self.target_derivative is not None)
 
     @property
@@ -354,32 +411,45 @@ class DistancePowerLogChannel:
 
     @property
     def center_potential(self) -> float:
-        """``scale * int_{[-1,1]^2} r^2 log r du``.
+        """``scale * int_{[-1,1]^2} r^power log r du``.
 
         ``int_{[-1,1]^2} r^2 log r du = (4/3) ln 2 + pi/3 - 20/9``, from the
-        polar form of the integral over the square.  A gradient vanishes there
-        by symmetry.
+        polar form of the integral over the square, which for another exponent
+        ``c - 2`` is ``8 int_0^(pi/4) sec^c t (ln(sec t) / c - 1 / c^2) dt``.  A
+        gradient vanishes there by symmetry.
         """
         if self.target_derivative is not None:
             return 0.0
+        if self.power != 2:
+            c = float(self.power) + 2.0
+            sec, w = _secant_rule()
+            return self.scale * 8.0 * float(
+                np.sum(w * sec**c * (np.log(sec) / c - 1.0 / c**2)))
         return self.scale * (4.0 / 3.0 * math.log(2.0) + math.pi / 3.0
                              - 20.0 / 9.0)
 
     def kernel(self, d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
-        """``r^2 log r``, or its derivative in ``xi_k``, at offsets ``d = u - xi``.
+        """``r^power log r``, or its ``xi_k`` derivative, at offsets ``d = u - xi``.
 
-        The derivative is ``-d_k (2 log r + 1)``, and 0 at the origin.  For
-        the potential:
+        The derivative, of ``r^2 log r``, is ``-d_k (2 log r + 1)``, and 0 at
+        the origin.  For ``r^2 log r`` itself:
 
         Finite wherever the result is representable: an offset whose larger
         component ``m`` lies outside ``[1e-150, 1e150]`` is evaluated from the
         offset scaled by ``1 / m``, of length ``t = hypot(d0 / m, d1 / m)``,
         as ``(m (t^2 (log m + log t))) m``, so that ``r^2`` is not formed.
         Every other offset takes the plain formula ``r2 log(r2) / 2``, bit for
-        bit, and the origin gives 0.
+        bit, and the origin gives 0.  ``log r`` is that of
+        :class:`~volumential.tables.identity.log_channel.LogDistanceChannel`;
+        a higher power is the plain formula times ``r2`` to the remaining power.
         """
         d0 = np.asarray(d0, dtype=np.float64)
         d1 = np.asarray(d1, dtype=np.float64)
+        if self.power == 0:
+            return LogDistanceChannel().kernel(d0, d1)
+        if self.power != 2:
+            r2 = np.asarray(d0 * d0 + d1 * d1)
+            return r2 ** (int(self.power) // 2 - 1) * _plain_power_log(r2)
         if self.target_derivative is not None:
             with np.errstate(divide="ignore"):
                 log_r = LogDistanceChannel().kernel(d0, d1)
@@ -406,10 +476,11 @@ class DistancePowerLogChannel:
     def segment_moments(
         self, height: np.ndarray, axial: np.ndarray, n: int
     ) -> np.ndarray:
-        """Moments ``int P_b r^2 log r`` along ``[-1, 1]``, ``b < n``.
+        """Moments ``int P_b r^power log r`` along ``[-1, 1]``, ``b < n``.
 
-        From the closed-form ``log r`` moments by one integration by parts
-        (see the module); banded, no recurrence in ``b``.
+        From the closed-form ``log r`` moments by one integration by parts per
+        step of 2 in the exponent (see the module); banded, no recurrence in
+        ``b``.
 
         :arg height: each target's distance from the segment's line (signed
             or not; only ``|h|`` enters).
@@ -417,14 +488,17 @@ class DistancePowerLogChannel:
         :returns: an array of shape ``(n, N)``.  Finite for every finite
             target, including targets on the segment and at its ends.
         """
-        return _power_log_segment_moments(height, axial, n)
+        if self.power == 0:
+            return _log_segment_moments(height, axial, n)
+        return _power_log_segment_moments(height, axial, n, int(self.power))
 
     def segment_gradient_moments(
         self, height: np.ndarray, axial: np.ndarray, n: int, along: bool
     ) -> np.ndarray:
         """Target derivatives of :meth:`segment_moments`, in closed form.
 
-        See the module.  No edge moment is differentiated numerically.
+        For the exponent 2 only, as :attr:`target_derivative`; see the module.
+        No edge moment is differentiated numerically.
 
         :arg height: the line's coordinate minus each target's, across it.
         :arg axial: each target's coordinate along the line.
@@ -432,7 +506,12 @@ class DistancePowerLogChannel:
             or across it.
         :returns: an array of shape ``(n, N)``, finite for every finite
             target.
+        :raises ValueError: for an exponent other than 2.
         """
+        if self.power != 2:
+            raise ValueError(
+                "DistancePowerLogChannel builds segment gradient moments of "
+                f"power 2 only, got power {self.power!r}")
         h = np.asarray(height, dtype=np.float64).ravel()
         eta = np.asarray(axial, dtype=np.float64).ravel()
         if n == 0 or h.size == 0:
@@ -455,9 +534,10 @@ class DistancePowerLogChannel:
         edge_values: Sequence[np.ndarray],
         n: int,
     ) -> np.ndarray:
-        """Volume moments by the 2D Euler identity, coefficient ``4 + |alpha|``.
+        """Volume moments by the 2D Euler identity.
 
-        For a derivative channel, their derivative in the target's coordinate.
+        The coefficient is ``2 + power + |alpha|``.  For a derivative channel,
+        their derivative in the target's coordinate.
 
         :arg xi: targets of shape ``(T, 2)`` in the reference frame.
         :arg faces: the four edges of the square, as
@@ -468,10 +548,11 @@ class DistancePowerLogChannel:
         :returns: ``L`` of shape ``(n^2, T)``, flat index ``a0 n + a1``.
         """
         x = np.asarray(xi, dtype=np.float64)
-        poly = _square_distance2_moments(x, n)
+        poly = (_square_distance2_moments(x, n) if self.power == 2
+                else _square_even_power_moments(x, n, int(self.power)))
         levels = _square_levels(n)
         source = {total: poly[levels[total]["idx"]]
-                  for total in range(min(3, len(levels)))}
+                  for total in range(min(int(self.power) + 1, len(levels)))}
         # d + deg of the potential, also for a derivative
         big_l, s, raw = _planar_euler_volume(
             x, faces, edge_values, n, float(self.dim + int(self.power)), source)
@@ -480,11 +561,11 @@ class DistancePowerLogChannel:
         return _planar_gradient(s, raw, self.target_derivative, n)
 
     def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
-        """``int_B l_i0(u0) l_i1(u1) |u - xi|^2 du`` for the cardinal modes.
+        """``int_B l_i0(u0) l_i1(u1) |u - xi|^power du`` for the cardinal modes.
 
-        ``(lam r)^2 log(lam r) = lam^2 (r^2 log r + log(lam) r^2)``.  Taken
-        from the Legendre form, exact at every order (Gauss quadrature at
-        the nodes is exact for it from ``q = 2`` only).  For a derivative
+        ``(lam r)^p log(lam r) = lam^p (r^p log r + log(lam) r^p)``.  Taken
+        from the Legendre form, exact at every order (for ``r^2`` Gauss
+        quadrature at the nodes is exact from ``q = 2`` only).  For a derivative
         channel, its derivative in ``xi_k``, ``int_B l_i0 l_i1 2 (xi_k - u_k)
         du``.
 
@@ -495,6 +576,13 @@ class DistancePowerLogChannel:
         x = np.asarray(xi, dtype=np.float64)
         c = np.asarray(change_of_basis, dtype=np.float64)
         q = c.shape[0]
+        if self.power != 2:
+            half = int(self.power) // 2
+            top = min(q, 2 * half + 1)
+            u0, u1 = (np.einsum("ab,jbt->jat", c[:, :top],
+                                _segment_even_power_moments(x[:, k], top, half))
+                      for k in range(2))
+            return _combine_even_powers(u0, u1, half)
         top = min(q, 3)
         mean = 2.0 * c[:, 0]  # int l_j
         axis = self.target_derivative
@@ -544,10 +632,93 @@ def _square_distance2_moments(x: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
+def _segment_even_power_moments(x: np.ndarray, top: int, half: int) -> np.ndarray:
+    """``int_{-1}^{1} P_a(u) (u - x)^(2 j) du`` for ``j <= half``, ``a < top``.
+
+    By Gauss quadrature, exact for these polynomials.
+
+    :returns: an array of shape ``(half + 1, top, T)``.
+    """
+    nodes, weights = gauss_rule((2 * half + top) // 2 + 1)
+    wp = weights * legendre_values(nodes, top)
+    d2 = (nodes[:, None] - x[None, :]) ** 2
+    return np.stack([wp @ d2**j for j in range(half + 1)])
+
+
+def _combine_even_powers(m0: np.ndarray, m1: np.ndarray, half: int) -> np.ndarray:
+    """``int f_a g_b (d0^2 + d1^2)^half`` from the moments of each axis.
+
+    :arg m0: ``int f_a d0^(2 j)`` of shape ``(half + 1, A, T)``.
+    :arg m1: ``int g_b d1^(2 j)`` of shape ``(half + 1, B, T)``.
+    :returns: an array of shape ``(A, B, T)``.
+    """
+    binomials = np.array([math.comb(half, j) for j in range(half + 1)], dtype=float)
+    return np.einsum("j,jat,jbt->abt", binomials, m0, m1[::-1])
+
+
+def _square_even_power_moments(x: np.ndarray, n: int, power: int) -> np.ndarray:
+    """``int_B P_a(u0) P_b(u1) |u - xi|^power du``, *power* even: ``(n^2, T)``.
+
+    The flat index is ``a n + b``; zero at total degrees above *power*.
+    """
+    half = power // 2
+    top = min(n, power + 1)
+    m0, m1 = (_segment_even_power_moments(x[:, k], top, half) for k in range(2))
+    out = np.zeros((n, n, x.shape[0]))
+    out[:top, :top] = _combine_even_powers(m0, m1, half)
+    a = np.arange(n)
+    out[a[:, None] + a[None, :] > power] = 0.0
+    return out.reshape(n * n, x.shape[0])
+
+
 def _power_log_segment_moments(
+    height: np.ndarray, axial: np.ndarray, n: int, power: int = 2
+) -> np.ndarray:
+    """Body of :meth:`DistancePowerLogChannel.segment_moments`, *power* >= 2.
+
+    ``r^2 log r`` from ``log r``, then each power ``2 j`` from the one below,
+    with ``e`` its moments, ``q`` those of ``r^(2 j)`` and ``N_k = int P_k (v -
+    eta) r^(2 j - 2) log r``:
+
+        ``e_b = 2 j (N_{b-1} - N_{b+1}) / (2 b + 1) + q_b / (2 j)``, ``b >= 1``,
+        ``(2 j + 1) e_0 = [(v - eta) r^(2 j) log r] + 2 j h^2 e^(j-1)_0
+        - int (v - eta)^2 r^(2 j - 2)``.
+
+    Each step reads two degrees more of the moments below.
+    """
+    h = np.abs(np.asarray(height, dtype=np.float64).ravel())
+    eta = np.asarray(axial, dtype=np.float64).ravel()
+    out = _square_log_segment_moments(h, eta, n + power - 2)
+    if n == 0 or h.size == 0 or power == 2:
+        return out[:n]
+    h2 = h * h
+    nodes, weights = gauss_rule(power + 1)
+    wp = weights * legendre_values(nodes, power + 1)
+    t2 = (nodes[:, None] - eta[None, :]) ** 2
+    right, left = 1.0 - eta, 1.0 + eta
+    r2p, r2m = h2 + right * right, h2 + left * left
+    end_p, end_m = right * _plain_power_log(r2p), left * _plain_power_log(r2m)
+    for j in range(2, power // 2 + 1):
+        top = n + power - 2 * j
+        nk = _banded_mul_shift(out, eta, top + 1)
+        below = (h2 + t2) ** (j - 1)
+        poly = wp[:2 * j + 1] @ (below * (h2 + t2))
+        end_p, end_m = end_p * r2p, end_m * r2m
+        e = np.empty((top, eta.size))
+        e[0] = (end_p + end_m + 2 * j * h2 * out[0]
+                - weights @ (t2 * below)) / (2 * j + 1)
+        for b in range(1, top):
+            e[b] = 2 * j * (nk[b - 1] - nk[b + 1]) / (2 * b + 1)
+            if b <= 2 * j:
+                e[b] += poly[b] / (2 * j)
+        out = e
+    return out
+
+
+def _square_log_segment_moments(
     height: np.ndarray, axial: np.ndarray, n: int
 ) -> np.ndarray:
-    """Body of :meth:`DistancePowerLogChannel.segment_moments`."""
+    """Moments of ``r^2 log r`` along ``[-1, 1]`` from those of ``log r``."""
     h = np.abs(np.asarray(height, dtype=np.float64).ravel())
     eta = np.asarray(axial, dtype=np.float64).ravel()
     out = np.empty((n, h.size))
@@ -565,6 +736,80 @@ def _power_log_segment_moments(
         poly = -2.0 * eta if b == 1 else (2.0 / 3.0 if b == 2 else 0.0)
         out[b] = (2.0 * (nk[b - 1] - nk[b + 1]) + poly) / (2 * b + 1)
     return out
+
+
+# }}}
+
+
+# {{{ even powers, which are polynomials
+
+
+@dataclass(frozen=True)
+class EvenPowerChannel:
+    """The kernel ``r^power`` times *scale* for an even *power*, in 2D or 3D.
+
+    It is a polynomial of the offset, so there is nothing singular to reduce:
+    a tensor Gauss rule integrates it exactly against every cardinal function,
+    and the route planner takes that rule for every row
+    (:attr:`exact_degree`).
+
+    :attr power: the exponent, even, from 0 to 10.
+    :attr dim: the spatial dimension, 2 or 3.
+    :attr scale: the normalization.
+    """
+
+    power: int = 0
+    dim: int = 3
+    scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Reject an exponent that is not built and a degenerate scale."""
+        _require_rung(self.power, 0, "EvenPowerChannel")
+        _require_scale(self.scale)
+        if self.dim not in (2, 3):
+            raise ValueError(f"dim must be 2 or 3, got {self.dim!r}")
+
+    @property
+    def degree(self) -> int:
+        """Degree of homogeneity, the exponent."""
+        return int(self.power)
+
+    @property
+    def exact_degree(self) -> int:
+        """The kernel's degree as a polynomial in each coordinate."""
+        return int(self.power)
+
+    @property
+    def target_derivative(self) -> int | None:
+        """``None``: the channel is a potential."""
+        return None
+
+    @property
+    def has_log_term(self) -> bool:
+        """``False``: the kernel is homogeneous."""
+        return False
+
+    @property
+    def center_potential(self) -> float:
+        """``scale * int_{[-1,1]^dim} |u|^power du``."""
+        x, w = gauss_rule(int(self.power) + 1)
+        r2, weight = np.zeros(()), np.ones(())
+        for _ in range(self.dim):
+            r2 = np.add.outer(r2, x * x)
+            weight = np.multiply.outer(weight, w)
+        return self.scale * float(np.sum(weight * self.kernel_of_square(r2)))
+
+    def kernel_of_square(self, r2: np.ndarray) -> np.ndarray:
+        """``r^power`` at squared distances *r2*."""
+        return np.asarray(r2, dtype=np.float64) ** (int(self.power) // 2)
+
+    def kernel(self, *arg: np.ndarray) -> np.ndarray:
+        """``r^power`` at squared distances in 3D, at offsets ``(d0, d1)`` in 2D."""
+        if self.dim == 3:
+            (r2,) = arg
+            return self.kernel_of_square(r2)
+        d0, d1 = arg
+        return self.kernel_of_square(d0 * d0 + d1 * d1)
 
 
 # }}}

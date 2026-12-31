@@ -46,6 +46,8 @@ from volumential.tables.windowed_rke._separable import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from volumential.tables.table import NearFieldInteractionTable
 
 
@@ -135,6 +137,50 @@ def _channel_family_cache_path(
     return cache_dir / f"family_{digest}.npz"
 
 
+def _load_channel_data(
+    fpath: Path, entry_ids: np.ndarray, n_channels: int
+) -> np.ndarray | None:
+    """The ``(n_channels, n_entries)`` data in *fpath*, or *None* if unusable."""
+    if not fpath.exists():
+        return None
+    try:
+        with np.load(fpath, allow_pickle=False) as arc:
+            saved_ids = arc["entry_ids"]
+            saved_data = arc["channel_data"]
+            saved_sha = str(arc["sha256"].item())
+        if (
+            np.array_equal(saved_ids, entry_ids)
+            and saved_data.shape == (n_channels, len(entry_ids))
+            and np.all(np.isfinite(saved_data))
+            and hashlib.sha256(saved_data.tobytes()).hexdigest() == saved_sha
+        ):
+            return saved_data
+    except Exception:
+        pass
+    return None
+
+
+def _store_channel_data(
+    fpath: Path, entry_ids: np.ndarray, channel_data: np.ndarray
+) -> None:
+    """Publish channel data to *fpath* atomically, with its checksum."""
+    fpath.parent.mkdir(parents=True, exist_ok=True)
+    sha = hashlib.sha256(channel_data.tobytes()).hexdigest()
+    fd, tmp_name = tempfile.mkstemp(dir=fpath.parent, suffix=".tmp.npz")
+    os.close(fd)
+    try:
+        np.savez(
+            tmp_name,
+            entry_ids=entry_ids,
+            channel_data=channel_data,
+            sha256=np.array(sha),
+        )
+        os.replace(tmp_name, fpath)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
 def _build_or_load_channel_family(
     cache_path: str | Path,
     dim: int,
@@ -171,21 +217,10 @@ def _build_or_load_channel_family(
         deriv_axis=deriv_axis,
     )
 
-    if not force_recompute and fpath.exists():
-        try:
-            with np.load(fpath, allow_pickle=False) as arc:
-                saved_ids = arc["entry_ids"]
-                saved_data = arc["channel_data"]
-                saved_sha = str(arc["sha256"].item())
-            if (
-                np.array_equal(saved_ids, entry_ids)
-                and saved_data.shape == (p_star, len(entry_ids))
-                and np.all(np.isfinite(saved_data))
-                and hashlib.sha256(saved_data.tobytes()).hexdigest() == saved_sha
-            ):
-                return base, entry_ids, saved_data
-        except Exception:
-            pass
+    if not force_recompute:
+        saved_data = _load_channel_data(fpath, entry_ids, p_star)
+        if saved_data is not None:
+            return base, entry_ids, saved_data
 
     keys = list(groups.keys())
     targets = np.asarray(
@@ -210,22 +245,7 @@ def _build_or_load_channel_family(
         positions, smodes = np.asarray(groups[key], dtype=np.int64).T
         channel_data[:, positions] = batch[idx][(slice(None), *modes[smodes].T)]
 
-    # Atomic cache publish
-    fpath.parent.mkdir(parents=True, exist_ok=True)
-    sha = hashlib.sha256(channel_data.tobytes()).hexdigest()
-    fd, tmp_name = tempfile.mkstemp(dir=fpath.parent, suffix=".tmp.npz")
-    os.close(fd)
-    try:
-        np.savez(
-            tmp_name,
-            entry_ids=entry_ids,
-            channel_data=channel_data,
-            sha256=np.array(sha),
-        )
-        os.replace(tmp_name, fpath)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+    _store_channel_data(fpath, entry_ids, channel_data)
     return base, entry_ids, channel_data
 
 
@@ -361,11 +381,20 @@ def _smooth_remainder_entry_values(
     *,
     window_scale: float | None = None,
     theta_abs: float = 0.0,
+    gauss_rule: Callable[[int], tuple[np.ndarray, np.ndarray]] = (
+        np.polynomial.legendre.leggauss
+    ),
+    interpolate: bool = True,
     deriv_axis: int | None = None,
     deriv_sign: float = 1.0,
 ) -> np.ndarray:
     """Integrate the smooth remainder over unique ``(case, target)`` groups
-    using batched tensor-product BLAS contractions."""
+    using batched tensor-product BLAS contractions.
+
+    :arg gauss_rule: gives the nodes and weights on ``[-1, 1]``.
+    :arg interpolate: whether a large 3D workload may evaluate an interpolant
+        of *remainder_radial* in its place.
+    """
     dim = int(table.dim)
     q = int(table.quad_order)
     extent = float(table.source_box_extent)
@@ -396,7 +425,7 @@ def _smooth_remainder_entry_values(
     ):
         if bucket_indices.size == 0:
             return
-        gl_x, gl_w = np.polynomial.legendre.leggauss(bucket_n)
+        gl_x, gl_w = gauss_rule(bucket_n)
         axis_nodes = 0.5 * extent * (gl_x + 1.0)
         axis_weights = 0.5 * extent * gl_w
         if q > 1 and xi is not None:
@@ -472,10 +501,11 @@ def _smooth_remainder_entry_values(
     # adaptive piecewise Chebyshev interpolant certified to 1e-14.
     eval_fn: _RadialProfile = remainder_radial
     if (
-        dim == 3
+        interpolate
+        and dim == 3
         and (near_idx.size * (n_nodes**3) + far_idx.size * (n_far**3)) > 200_000
     ):
-        gl_x_hi, _ = np.polynomial.legendre.leggauss(n_nodes)
+        gl_x_hi, _ = gauss_rule(n_nodes)
         ax_hi = 0.5 * extent * (gl_x_hi + 1.0)
         # Exact radial bounds over the quadrature grid
         min_axis_d = np.min(

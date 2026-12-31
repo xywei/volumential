@@ -292,6 +292,9 @@ class RouteSetup:
         that is, no second plan.
     :attr face_node_limit: most Gauss nodes of a semi-analytic face of such
         a row; ``None`` means *face_node_cap*.
+    :attr exact_node_count: for a polynomial kernel, the Gauss nodes per axis
+        that integrate it exactly against every cardinal function: every row
+        takes the tensor route with that many.  ``None`` for any other kernel.
     """
 
     q_order: int
@@ -310,6 +313,7 @@ class RouteSetup:
     closed_face_nodes: int | None = None
     row_node_limit: int | None = None
     face_node_limit: int | None = None
+    exact_node_count: int | None = None
 
     def row_limit(self) -> int:
         """Most Gauss nodes per axis of any row: the limit, else the cap."""
@@ -561,6 +565,61 @@ def _provisional_route_setup(
     )
 
 
+def _polynomial_route_setup(
+    provisional: RouteSetup, channel: Any, evaluate: Callable[..., np.ndarray]
+) -> RouteSetup:
+    """The setup of a kernel that is a polynomial, for the routes of 2D and 3D.
+
+    Its rows need no threshold: the Gauss rule is exact for them.  The table
+    scale is the largest entry of the rows at the box centre and at the far
+    corner of a coarser neighbour.
+
+    :arg evaluate: the tensor route of the dimension.
+    :raises IdentityRouteError: if the exact rule needs more nodes per axis than
+        the setup's row node limit.
+    """
+    # a cardinal function has degree q - 1, and m nodes are exact to 2 m - 1
+    count = (provisional.q_order + channel.exact_degree) // 2 + 1
+    limit = provisional.row_limit()
+    if count > limit:
+        raise IdentityRouteError(
+            f"the exact rule of a polynomial kernel of degree "
+            f"{channel.exact_degree} at q = {provisional.q_order} needs {count} "
+            f"Gauss nodes per axis, over the row node limit {limit}; "
+            f"{_RAISE_HINT}")
+    setup = replace(provisional, exact_node_count=count)
+    targets = np.array([[0.0] * channel.dim, [_FAR_CORNER] * channel.dim])
+    rows = evaluate(targets, (count,) * channel.dim, setup, channel, _Counters())
+    return replace(setup, table_scale=0.5 ** (channel.dim + channel.degree)
+                   * float(np.max(np.abs(rows))))
+
+
+def _polynomial_plan(x: np.ndarray, setup: RouteSetup) -> RoutePlan:
+    """The plan of a polynomial kernel: the exact tensor rule for every row."""
+    count = setup.exact_node_count
+    assert count is not None
+    n_rows, dim = x.shape
+    cost = np.full((n_rows, len(ROUTE_NAMES)), np.inf)
+    cost[:, 4] = float(count) ** dim * (2 * setup.q_order + 14)
+    return RoutePlan(
+        route=np.full(n_rows, 4, dtype=np.int8),
+        node_counts=np.full((n_rows, dim), float(count)),
+        growth=np.prod(legendre_growth(np.abs(x), setup.q_order), axis=1),
+        cost=cost, beyond_budget=np.zeros(n_rows, dtype=bool))
+
+
+def _node_tolerance(channel: Any, config: IdentityBuildConfig) -> float:
+    """The truncation target the node counts of *channel*'s rows are set for.
+
+    The count takes the kernel to be of one size on the Bernstein ellipse
+    through its singularity.  ``r^p`` grows there, by up to about 2 per power
+    over its largest value on the box; for the powers above those of the
+    Laplace and biharmonic kernels the target is lowered by that.
+    """
+    biharmonic = 1 if channel.dim == 3 else 2
+    return config.quadrature_tolerance * 0.5 ** max(0, channel.degree - biharmonic)
+
+
 def _build_eval_stats(
     route: np.ndarray, counters: _Counters, **timings: float
 ) -> dict[str, float | int]:
@@ -638,7 +697,11 @@ def make_route_setup(
         )
         return _gradient_route_setup(value, axis, channel, region)
     j_center = channel.center_potential
-    provisional = _provisional_route_setup(n, pts, c, amp, j_center, config)
+    provisional = replace(
+        _provisional_route_setup(n, pts, c, amp, j_center, config),
+        quadrature_tolerance=_node_tolerance(channel, config))
+    if hasattr(channel, "exact_degree"):
+        return _polynomial_route_setup(provisional, channel, _rows_tensor)
     mid = int(np.argmin(np.abs(pts)))
     center_target = pts[[mid, mid, mid]][None, :]
     row = _rows_identity(
@@ -652,7 +715,7 @@ def make_route_setup(
     largest = float(np.max(np.abs(row)))
     if channel.degree > 0:
         far = np.full((1, 3), _FAR_CORNER)
-        counts = _row_node_counts(far, n, config.quadrature_tolerance)[0]
+        counts = _row_node_counts(far, n, provisional.quadrature_tolerance)[0]
         far_row = _rows_tensor(
             far, (int(counts[0]), int(counts[1]), int(counts[2])),
             provisional, channel, _Counters(),
@@ -738,6 +801,8 @@ def plan_routes(
         and the limits.
     """
     x = np.asarray(xi, dtype=np.float64)
+    if setup.exact_node_count is not None:
+        return _polynomial_plan(x, setup)
     plan = _plan_within(x, setup, region)
     refused = np.asarray(~np.isfinite(plan.cost).any(axis=1))
     beyond = np.zeros(x.shape[0], dtype=bool)

@@ -12,6 +12,7 @@ to assemble a vector field.
 | Biot–Savart | 3 | `biot_savart(i,j)` multiplies current component j, with unit coupling |
 | Maxwell vector potential | 3 | `maxwell_vector_potential(i,j,wave_number=...)`, `maxwell_curl(i,j,wave_number=...)` |
 | Radial basis | 2, 3 | `radial_basis(dim,family,epsilon=...)`, `sum_of_gaussians(dim,weights,exponents)` |
+| Power of the distance | 2, 3 | `distance_power(dim,power,logarithm=...)`, without a constant |
 | Biharmonic Green function | 2, 3 | Table manager kernel name `"Biharmonic"` |
 
 The Stokes and elasticity signs follow Sumpy's fundamental solutions.

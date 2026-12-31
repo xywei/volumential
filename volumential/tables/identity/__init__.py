@@ -29,7 +29,8 @@ kernels and source regions are added without reshaping it:
   ``log r`` and its target gradient, with the edge closed form and the 2D
   Euler identity;
 * :mod:`~volumential.tables.identity.polyharmonic`: the biharmonic channels,
-  ``r`` in 3D and ``r^2 log r`` in 2D, and their target gradients;
+  ``r`` in 3D and ``r^2 log r`` in 2D, their target gradients, and the higher
+  powers ``r^p`` and ``r^p log r`` on the same recurrences;
 * :mod:`~volumential.tables.identity.second_derivatives`: the second target
   derivatives of the biharmonic kernels, which depend on the direction;
 * :mod:`~volumential.tables.identity.third_derivatives`: their third target
@@ -62,13 +63,16 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     "layout": (
         "AUTOMATIC_IDENTITY_KERNELS", "IDENTITY_GENERATOR_REVISION",
         "IDENTITY_ORDER_LIMITS", "INTERNAL_IDENTITY_KERNELS",
-        "SUPPORTED_IDENTITY_KERNELS",
+        "POWER_IDENTITY_KERNELS", "SUPPORTED_IDENTITY_KERNELS",
         "IdentityBuildCertificate", "build_identity_table",
         "identity_cardinal_rows", "max_identity_order",
         "register_identity_table",
     ),
     "log_channel": ("LogDistanceChannel", "PlanarChannel"),
-    "polyharmonic": ("DistancePowerChannel", "DistancePowerLogChannel"),
+    "polyharmonic": (
+        "HIGHEST_POWER", "DistancePowerChannel", "DistancePowerLogChannel",
+        "EvenPowerChannel",
+    ),
     "region": ("AxisAlignedBox", "PlanarFace", "SourceRegion"),
     "routes": ("IdentityBuildConfig", "IdentityRouteError"),
 }
@@ -85,13 +89,16 @@ _EXPORT_MAP: dict[str, str] = {
 
 __all__ = [
     "AUTOMATIC_IDENTITY_KERNELS",
+    "HIGHEST_POWER",
     "IDENTITY_GENERATOR_REVISION",
     "IDENTITY_ORDER_LIMITS",
     "INTERNAL_IDENTITY_KERNELS",
+    "POWER_IDENTITY_KERNELS",
     "SUPPORTED_IDENTITY_KERNELS",
     "AxisAlignedBox",
     "DistancePowerChannel",
     "DistancePowerLogChannel",
+    "EvenPowerChannel",
     "HomogeneousChannel",
     "IdentityBuildCertificate",
     "IdentityBuildConfig",

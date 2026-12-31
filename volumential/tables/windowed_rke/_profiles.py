@@ -52,6 +52,15 @@ class RKEWindowConditioningError(RKEAssemblyError):
     """Raised when windowed recombination condition number exceeds limit."""
 
 
+class RKEParameterRangeError(RKEAssemblyError):
+    """Raised when ``|parameter| * b`` is above the limit of an unwindowed
+    assembly at the requested tolerance."""
+
+
+class RKEQuadratureError(RKEAssemblyError):
+    """Raised when an unwindowed remainder is not integrated to tolerance."""
+
+
 # {{{ input validation helpers
 
 

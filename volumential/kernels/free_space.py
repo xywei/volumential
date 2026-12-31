@@ -230,6 +230,24 @@ def _r_power_log_r(r, power):
     return (r**power) * var("log")(r + 1.0e-300)
 
 
+def distance_power(dim, power, *, logarithm=False):
+    """``r**power``, or ``r**power * log(r)``, without a scaling constant.
+
+    :arg power: an integer above ``-dim``, so that the kernel is integrable.
+    """
+    _axes(dim, ())
+    if type(power) is not int or power <= -dim:
+        raise ValueError(f"power must be an integer above {-dim}, got {power!r}")
+    d = make_sym_vector("d", dim)
+    if logarithm:
+        expr = _r_power_log_r(pymbolic_real_norm_2(d), power)
+    elif power % 2:
+        expr = pymbolic_real_norm_2(d) ** power
+    else:
+        expr = sum(x * x for x in d) ** (power // 2) if power else 1
+    return _Component(dim, expr, 1, ())
+
+
 def radial_basis(dim, family, *, epsilon=1.0):
     """Real Gaussian, multiquadric, inverse multiquadric or thin-plate spline."""
     _axes(dim, ())

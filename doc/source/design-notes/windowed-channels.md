@@ -113,6 +113,8 @@ payload checksum the load path verifies.
 - Mechanism, separable channels, and certificates:
   {mod}`volumential.tables.windowed_rke`.
 - Practical assembly workflow: {doc}`../user-guide/windowed-rke-tables`.
+- The assembly without a window, whose remainder is an exact difference as well:
+  {doc}`../user-guide/unwindowed-rke-tables`.
 - What a measurement of the assembly costs has to record before it is worth
   quoting — certificate status, condition numbers and per-parameter
   assembly, registration and load seconds all sit on top of it:

@@ -391,6 +391,24 @@ biharmonic
 | 3 | `"Biharmonic-Dxxx"`, `"Biharmonic-Dxxy"`, `"Biharmonic-Dxxz"`, `"Biharmonic-Dxyy"`, `"Biharmonic-Dxyz"`, `"Biharmonic-Dxzz"`, `"Biharmonic-Dyyy"`, `"Biharmonic-Dyyz"`, `"Biharmonic-Dyzz"`, `"Biharmonic-Dzzz"` |
 | 2 | `"Biharmonic-Dxxx"`, `"Biharmonic-Dxxy"`, `"Biharmonic-Dxyy"`, `"Biharmonic-Dyyy"` |
 
+The powers of the distance, without a constant
+({data}`~volumential.tables.identity.layout.POWER_IDENTITY_KERNELS`), are the terms
+of an expansion of another radial kernel, such as Yukawa's or Helmholtz's, about the
+target. {func}`~volumential.tables.identity.layout.build_identity_table` and
+{func}`~volumential.tables.identity.layout.identity_cardinal_rows` build them by name.
+The table manager has no slot for them, and {doc}`unwindowed-rke-tables` assembles
+such kernels from them:
+
+| `dim` | `kernel_type` | table |
+|---:|---|---|
+| 3 | `"Power-1"`, `"Power0"`, ..., `"Power10"` | $r^p$ |
+| 2 | `"PowerLog0"`, `"PowerLog2"`, ..., `"PowerLog10"` | $r^p \log r$ |
+| 2 | `"Power0"`, `"Power2"`, ..., `"Power10"` | $r^p$ |
+
+One table serves every box size $b$: from the table $T_p$ of the unit box, the table
+of $r^p$ is $b^{d + p}\, T_p$, and that of $r^p \log r$ is $b^{2 + p}$ times itself plus
+$\log b$ times the table of $r^p$.
+
 Every other `(dim, kernel_type)` raises `NotImplementedError`; the list of the
 first table is
 {data}`~volumential.tables.identity.layout.SUPPORTED_IDENTITY_KERNELS`.

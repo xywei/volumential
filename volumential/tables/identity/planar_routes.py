@@ -74,6 +74,9 @@ from volumential.tables.identity.routes import (
     _cardinal_weights,
     _Counters,
     _edge_cost,
+    _node_tolerance,
+    _polynomial_plan,
+    _polynomial_route_setup,
     _provisional_route_setup,
     _resolve_nodes_and_basis,
     _to_cardinal,
@@ -182,18 +185,20 @@ def make_planar_route_setup(
     """
     _require_square(region)
     n, pts, c, amp = _resolve_nodes_and_basis(q_order, nodes)
-    provisional = _provisional_route_setup(
-        n, pts, c, amp, channel.center_potential, config
-    )
+    value = _value_channel(channel)
+    provisional = replace(
+        _provisional_route_setup(n, pts, c, amp, channel.center_potential, config),
+        quadrature_tolerance=_node_tolerance(value, config))
+    if hasattr(channel, "exact_degree"):
+        return _polynomial_route_setup(provisional, channel, _rows_tensor)
     mid = int(np.argmin(np.abs(pts)))
     center_target = pts[[mid, mid]][None, :]
-    value = _value_channel(channel)
     value_row = _rows_identity(
         center_target, provisional, value, region, _Counters()
     )
     value_targets = center_target
     far = np.full((1, 2), _FAR_CORNER)
-    counts = _strip_node_counts(far, n, config.quadrature_tolerance)[0]
+    counts = _strip_node_counts(far, n, provisional.quadrature_tolerance)[0]
     if value.degree > 0:
         far_row = _rows_tensor(
             far, (int(counts[0]), int(counts[1])), provisional, value, _Counters()
@@ -224,7 +229,7 @@ def make_planar_route_setup(
                 far = _FAR_CORNER * np.array([[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]])
             for point in far:
                 m0, m1 = _strip_node_counts(
-                    point[None, :], n, config.quadrature_tolerance)[0]
+                    point[None, :], n, provisional.quadrature_tolerance)[0]
                 row = np.concatenate([row, _rows_tensor(
                     point[None, :], (int(m0), int(m1)), provisional, channel,
                     _Counters())], axis=-1)
@@ -255,6 +260,8 @@ def plan_planar_routes(xi: np.ndarray, setup: RouteSetup) -> RoutePlan:
     x = np.asarray(xi, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != 2:
         raise ValueError(f"expected targets of shape (T, 2), got {x.shape}")
+    if setup.exact_node_count is not None:
+        return _polynomial_plan(x, setup)
     n = setup.q_order
     cost = _planar_costs(x, setup, setup.row_node_cap)
     refused = np.asarray(~np.isfinite(cost).any(axis=1))

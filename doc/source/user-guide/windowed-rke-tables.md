@@ -107,6 +107,8 @@ family via exact $b^2$ scaling, avoiding per-level channel recomputation.
 
 ## Related
 
+- {doc}`unwindowed-rke-tables` — the same assembly from pure powers of the
+  distance, without a window, for moderate $|\text{parameter}|\, b$.
 - {doc}`../design-notes/windowed-channels` — mathematical derivation of the
   windowed channels, Chebyshev radial evaluation, and accuracy checks.
 - {doc}`../benchmarks/complete-2d-windowed` and

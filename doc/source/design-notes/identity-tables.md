@@ -673,14 +673,53 @@ In 3D the Laplace gradient tables stop at order 14, for accuracy
 one stop with them. The others go to 16: those of the stresses with three different
 axes and the derivatives of $K_{ij}$ with $i \ne j$.
 
-**The next rungs** are not built. They reuse these steps: in 3D the edge
-moments of $r^s$ follow from those of $r^{s-2}$ by the same banded
-combination, the face recurrence gains the source $s\, h^2 R^{(s-2)}$, and the
-volume coefficient is $3 + s + |\alpha|$; in 2D the edge moments of $r^{2m}
-\log r$ follow from those of $r^{2m-2} \log r$ by the integration by parts
-above, and the volume identity has the coefficient $2 + 2m + |\alpha|$ and
-the moments of $|u - \xi|^{2m}$ as source. Both channels carry their
-exponent as a field, `power`, and accept only the first rung.
+## Higher powers of the distance
+
+The next rungs, $r^s$ for odd $s \le 9$ in 3D and $r^{2m} \log r$ for $m \le 5$ in
+2D, reuse these steps. They are the terms that are not smooth at the target in the
+expansion of the Yukawa and Helmholtz kernels in powers of $r$, whose coefficients
+hold all of the parameter.
+
+In 3D the edge moments of $r^s$ follow from those of $r^{s-2}$ by one integration by
+parts, with $w - \eta$ the offset along the edge, $\delta$ the target's distance from
+its line and $N_k = \int P_k\, (w - \eta)\, r^{s-2}$:
+
+$$
+(2b + 1) \int P_b\, r^s = s\, (N_{b-1} - N_{b+1}), \quad b \ge 1, \qquad
+(1 + s) \int r^s = \bigl[(w - \eta)\, r^s\bigr] + s\, \delta^2 \int r^{s-2}.
+$$
+
+The face identity gains a source from the power below, because the foot of the
+target on the face, not the target, is the centre of its dilation, and the volume
+identity is that of a homogeneous kernel:
+
+$$
+(2 + s + |\beta|)\, R^{(s)}_\beta &= \mathrm{Bd}_\beta + s\, h^2 R^{(s-2)}_\beta
+  - \sum_k \bigl(S_{\beta - e_k} - \eta_k S_\beta\bigr), \\
+(3 + s + |\alpha|)\, J_\alpha &= \mathrm{Bd}_\alpha
+  - \sum_k \bigl(S^{(k)}_{\alpha - e_k} - \xi_k S^{(k)}_\alpha\bigr).
+$$
+
+In 2D the edge moments of $r^{2m} \log r$ follow from those of $r^{2m-2} \log r$ in the
+same way, with the moments of $r^{2m}$ over $2m$ added, and the volume identity has the
+coefficient $2 + 2m + |\alpha|$ and the moments of $|u - \xi|^{2m}$ as source, nonzero
+up to total degree $2m$. No coefficient vanishes for a power above minus the
+dimension.
+
+Even powers without a logarithm are polynomials of the offset and need no
+reduction: every row takes a tensor Gauss rule of $\lfloor (q + s)/2 \rfloor + 1$ nodes
+per axis, which is exact.
+
+A power grows away from the box, so its Gauss rows ask for a truncation error smaller
+by a factor of 2 for each power above that of the biharmonic kernel. This is a
+margin: at looser targets, from 1e-4 to 1e-12, rows of the powers up to 10 met them
+without it too. Against entries
+of 80-bit accuracy at orders 3, 4 and 8, about 120 to 140 per order at targets of
+every neighbour class and on the boundary, the largest difference is 2.1e-14 of the
+largest entry of the table, and 2.0e-13 of the largest entry of the target's own row.
+These are figures of a sample. Over every entry of the 3D table of $1/r$ at order 4,
+which is $4 \pi$ times the Laplace table, the largest difference is 1.0e-13, and 23 of
+the 12936 entries differ by more than 2.05e-14.
 
 ## Memory, and where whole tables stop
 
@@ -858,7 +897,9 @@ The code separates the three things a table depends on:
   ($r$, a 3D channel) and
   {class}`~volumential.tables.identity.polyharmonic.DistancePowerLogChannel`
   ($r^2 \log r$, a 2D channel), each with `target_derivative` for its
-  gradient. A 2D channel with a log term
+  gradient, or with `power` a higher rung, and
+  {class}`~volumential.tables.identity.polyharmonic.EvenPowerChannel` for the even
+  powers. A 2D channel with a log term
   supplies what a change of length adds to its kernel
   ({meth}`~volumential.tables.identity.log_channel.PlanarChannel.log_term`):
   the mode integrals for $\log r$, the moments of $|u - \xi|^2$ for
