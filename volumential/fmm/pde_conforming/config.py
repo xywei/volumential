@@ -3,133 +3,84 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any, Literal
 
 import numpy as np
 
-from volumential._runtime.native_c_backend import (
-    CPUBackend,
-    NativeCUnavailableError,
-    native_c_available,
-    normalize_cpu_backend,
-)
-from volumential._runtime.precision import (
-    VALID_PRECISION_MODES,
-    PrecisionPolicy,
-)
-from volumential.fmm.list1_fold import (
-    List1Fold,
-    List1FoldUnsupportedError,
-    validate_list1_fold,
-)
+from volumential._runtime import native_c_backend as _ncb
+from volumential._runtime.precision import VALID_PRECISION_MODES, PrecisionPolicy
+from volumential.fmm import list1_fold as _l1f
 
-#: Valid traversal modes accepted by :class:`PDEConformingConfig`.
-_VALID_TRAVERSAL_MODES: frozenset[str] = frozenset(
+
+_VALID_TRAVERSAL_MODES = frozenset(
     {"boxtree", "auto", "implicit_morton", "dual_tree", "explicit_csr"}
 )
+_CHOICES = (
+    ("source_truncation", ("max", "euclidean", "total")),
+    ("transform", ("auto", "cpu", "gpu")),
+    ("precision", VALID_PRECISION_MODES),
+    ("traversal_mode", _VALID_TRAVERSAL_MODES),
+)
+# (name, is_int, allow_none, allow_auto, lo, lo_inc, hi, hi_inc)
+_NUM_SPECS: tuple[tuple[Any, ...], ...] = (
+    ("harm_deg", True, True, False, 0, True, None, False),
+    ("fmm_order", True, True, True, 1, True, None, False),
+    ("list1_stream_threshold_bytes", True, False, False, 0, True, None, False),
+    ("list1_stream_gemm_threshold_bytes", True, False, False, 0, True, None, False),
+    ("list1_svd_tol", False, True, False, 0.0, False, 1.0, False),
+    ("list1_svd_rank_ratio", False, False, False, 0.0, False, 1.0, True),
+    ("orbit_svd_tol", False, True, True, 0.0, False, 1.0, False),
+    ("list4_upsampling", False, True, True, 1.0, True, None, False),
+    ("precision_tol", False, True, False, 0.0, False, None, False),
+)
+_PDE_SPECS: dict[str, tuple[Any, ...]] = {
+    "LaplaceKernel": ("laplace", 2, 2, (), ()),
+    "BiharmonicKernel": ("biharmonic", 4, 4, (), ()),
+    "HelmholtzKernel": ("helmholtz", 2, 2, (("helmholtz_k_name", 0, None),), ()),
+    "YukawaKernel": ("yukawa", 2, 2, (("yukawa_lambda_name", 0, None),), ()),
+    "StokesletKernel": (
+        "stokeslet", 4, 2, (("viscosity_mu_name", 1, 0.0),), ("icomp", "jcomp"),
+    ),
+    "ElasticityKernel": (
+        "elasticity", 4, 2,
+        (("viscosity_mu_name", 1, 0.0), ("poisson_ratio_name", 1, 1.0)),
+        ("icomp", "jcomp"),
+    ),
+    "BrinkmanletKernel": (
+        "brinkmanlet", 4, 2,
+        (("viscosity_mu_name", 1, 0.0), ("darcy_impermeability_name", 1, 0.0)),
+        ("icomp", "jcomp"),
+    ),
+    "StressletKernel": ("stresslet", 4, 1, (), ("icomp", "jcomp", "kcomp")),
+}
 
 
-def _validate_nonneg_int(val: Any, name: str, *, allow_none: bool = False) -> None:
-    if allow_none and val is None:
-        return
-    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
-        kind = "an int or None" if allow_none else "a non-negative int"
-        raise TypeError(f"{name} must be {kind}, got {type(val).__name__}")
-    if int(val) < 0:
-        raise ValueError(f"{name} must be non-negative, got {val!r}")
-
-
-def _validate_float_range(
-    val: Any,
-    name: str,
-    *,
-    allow_none: bool = False,
-    upper: float | None = None,
-    upper_inclusive: bool = False,
+def _check_num(
+    val: Any, name: str, *, is_int: bool = False, allow_none: bool = False,
+    allow_auto: bool = False, lo: float = 0.0, lo_inc: bool = False,
+    hi: float | None = None, hi_inc: bool = False,
 ) -> None:
-    if allow_none and val is None:
+    """Validate bounded int/float *val* with optional ``None`` or ``'auto'``."""
+    if (allow_none and val is None) or (allow_auto and val == "auto"):
         return
-    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
-        raise TypeError(f"{name} must be a float, got {type(val).__name__}")
-    f = float(val)
-    too_high = upper is not None and (f > upper if upper_inclusive else f >= upper)
-    if not math.isfinite(f) or f <= 0.0 or too_high:
+    if allow_auto and isinstance(val, str):
+        raise ValueError(f"unknown {name}={val!r}; expected 'auto' or number")
+    ok_t = (int, np.integer) if is_int else (int, float, np.integer, np.floating)
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, ok_t):
+        raise TypeError(f"{name} invalid type {type(val).__name__}")
+    num = int(val) if is_int else float(val)
+    bad_lo = num < lo if lo_inc else num <= lo
+    bad_hi = hi is not None and (num > hi if hi_inc else num >= hi)
+    if (not is_int and not math.isfinite(num)) or bad_lo or bad_hi:
         raise ValueError(f"{name} out of valid range, got {val!r}")
 
 
 @dataclass(frozen=True)
 class PDEConformingConfig:
-    """Configuration for PDE-conforming volume-FMM leaf-stage acceleration.
-
-    :arg enabled: Master toggle for PDE-conforming leaf acceleration.
-    :arg source_truncation: Chebyshev modal truncation on source boxes:
-        ``"max"`` (full :math:`q^d` tensor box), ``"euclidean"`` (spherical
-        ``sum(m_i^2) <= (q-1)^2``), or ``"total"`` (simplex ``sum(m_i) <= q-1``).
-    :arg harm_deg: Degree :math:`p` of the undifferentiated
-        ``LinearPDEConformingVolumeTaylorLocalExpansion`` target space
-        :math:`\\mathcal{H}_p`. ``None`` selects the tested default.
-    :arg strip_muted: Strip exact zero-boundary muted bubbles before List 1.
-        This only saves work: up to rounding and SVD truncation the potential
-        is that of ``strip_muted=False``, except for fourth-order PDEs in 3D.
-    :arg fuse_l2p: Fuse L2P into the same :math:`\\mathcal{H}_p` vector as List 1.
-    :arg truncate_l2p: Drop local-expansion modes outside :math:`\\mathcal{H}_p`.
-    :arg reuse_encoded_src: Reuse P2M Chebyshev source modes in List 1.
-    :arg verify_reuse_encoded_src: Verify cached source modes match List 1 input.
-    :arg fallback_on_unsupported: Fall back to standard path if unsupported.
-    :arg transform: Loopty schedule target: ``"auto"``, ``"cpu"``, or ``"gpu"``.
-    :arg list1_stream_threshold_bytes: Host-stream List 1 tables above this size.
-    :arg list1_svd_tol: Relative truncation tolerance for Wave-8a orbit SVD, or ``None``.
-    :arg list1_svd_rank_ratio: Max low-rank-to-dense ratio to accept SVD compression.
-    :arg orbit_svd_tol: Tolerance-adaptive Orbit-SVD truncation threshold for
-        canonical :math:`B_d` orbits: ``"auto"`` (derives a conservative fraction
-        of ``precision_tol`` / precision tier when profitable, falling back to
-        ``list1_svd_tol`` in default FP64), an explicit float in ``(0, 1)``, or
-        ``None`` to disable Orbit-SVD.
-    :arg fmm_order: Optional far-field expansion order hint for
-        :func:`~volumential.fmm.driver.make_volume_fmm_wrangler`: ``"auto"``
-        (select via :func:`select_fmm_order`), a positive ``int``, or ``None``.
-    :arg list4_upsampling: Optional List 4 upsampling hint for
-        :func:`~volumential.fmm.driver.make_volume_fmm_wrangler`: ``"auto"``
-        (select via :func:`select_list4_upsampling`), a float ``>= 1``, or ``None``.
-    :arg precision: Leaf precision policy (``"fp64"``, ``"fp32"``, ``"fp16"``,
-        ``"fp16_mixed"``, ``"mixed"``, ``"auto"``).
-    :arg precision_tol: Target accuracy tolerance for ``precision="auto"``.
-    :arg precision_policy: Optional :class:`~volumential._runtime.precision.PrecisionPolicy`
-        overriding auto thresholds and dynamic-range fallback bounds.
-    :arg return_work_dtype: Keep outputs in narrow work dtype for ``fp32``/``fp16``.
-    :arg list1_stream_gemm_threshold_bytes: L2 cache threshold for streamed GEMM path.
-    :arg traversal_mode: Traversal strategy for List 1 setup: ``"boxtree"``
-        (default, backwards-compatible), ``"auto"``, ``"implicit_morton"``,
-        ``"dual_tree"``, or ``"explicit_csr"``.
-    :arg orbit_resident_tables: Keep only compact canonical :math:`B_d` (or
-        :math:`\\mathbb{Z}_2^d`) orbit tables resident on device instead of
-        expanding all interaction cases (up to 139 in 3D). ``"auto"`` enables
-        orbit-resident tables automatically in 3D when adaptive/multi-level
-        trees exceed 27 unique cases; ``True`` forces orbit-resident tables in
-        2D and 3D; ``False`` always expands per-case tables.
-    :arg backend: Execution backend for CPU List 1 evaluation: ``"opencl"``
-        (default) or ``"loopty-c"`` (compiled Loopty Native-C AVX-512 kernels
-        bypassing PoCL OpenCL).
-    :arg use_native_c: Convenience boolean selecting ``backend="loopty-c"``
-        when ``backend`` is left at its default.
-    :arg list1_fold: Let neighbours that are mirror images of each other share
-        one matrix product in List 1 (:mod:`volumential.fmm.list1_fold`).
-        ``True`` works with both backends and needs orbit-resident tables and a
-        precision other than fp16; it raises where one of them is missing.
-        ``"auto"`` folds where it was measured to be faster, in 3D with
-        ``backend="loopty-c"``. It keeps the unfolded path with
-        ``backend="opencl"``, where the fold is not timed on a GPU yet, and
-        where ``list1_stream_threshold_bytes`` is below 1024, which forces
-        streamed tables.
-        ``False`` never folds.
-    :arg allow_fallback: Use the plain tables where the compressed near field
-        does not support the problem. ``False`` raises
-        :class:`~volumential.fmm.near_field_selection.NearFieldUnsupportedError`
-        instead.
-    """
+    """Configuration for PDE-conforming volume-FMM leaf-stage acceleration."""
 
     enabled: bool = True
     source_truncation: str = "max"
@@ -158,126 +109,61 @@ class PDEConformingConfig:
     orbit_resident_tables: bool | Literal["auto"] = "auto"
     backend: Literal["opencl", "loopty-c"] = "opencl"
     use_native_c: bool = False
-    list1_fold: List1Fold = "auto"
+    list1_fold: _l1f.List1Fold = "auto"
     allow_fallback: bool = True
 
     @property
-    def effective_backend(self) -> CPUBackend:
+    def effective_backend(self) -> _ncb.CPUBackend:
         """Resolved CPU execution backend (``'opencl'`` or ``'loopty-c'``)."""
-        if self.backend == "loopty-c" or self.use_native_c:
-            return "loopty-c"
-        return "opencl"
+        is_c = self.backend == "loopty-c" or self.use_native_c
+        return "loopty-c" if is_c else "opencl"
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
-        if self.source_truncation not in ("max", "euclidean", "total"):
-            raise ValueError(
-                f"unknown source_truncation={self.source_truncation!r}; expected 'max', 'euclidean', or 'total'"
+        for name, valid in _CHOICES:
+            val = getattr(self, name)
+            if not isinstance(val, str) or val not in valid:
+                raise ValueError(f"unknown {name}={val!r}; expected {sorted(valid)}")
+        for name, is_i, a_none, a_auto, lo, li, hi, hi_i in _NUM_SPECS:
+            _check_num(
+                getattr(self, name), name, is_int=is_i, allow_none=a_none,
+                allow_auto=a_auto, lo=lo, lo_inc=li, hi=hi, hi_inc=hi_i,
             )
-        if self.transform not in ("auto", "cpu", "gpu"):
-            raise ValueError(f"unknown transform={self.transform!r}; expected 'auto', 'cpu', or 'gpu'")
-        _validate_nonneg_int(self.harm_deg, "harm_deg", allow_none=True)
-        _validate_nonneg_int(self.list1_stream_threshold_bytes, "list1_stream_threshold_bytes")
-        _validate_float_range(self.list1_svd_tol, "list1_svd_tol", allow_none=True, upper=1.0)
-        _validate_float_range(self.list1_svd_rank_ratio, "list1_svd_rank_ratio", upper=1.0, upper_inclusive=True)
-        if self.orbit_svd_tol is not None and self.orbit_svd_tol != "auto":
-            if isinstance(self.orbit_svd_tol, str):
-                raise ValueError(
-                    f"unknown orbit_svd_tol={self.orbit_svd_tol!r}; expected 'auto', a float in (0, 1), or None"
-                )
-            _validate_float_range(self.orbit_svd_tol, "orbit_svd_tol", upper=1.0)
-        if self.fmm_order is not None and self.fmm_order != "auto":
-            if isinstance(self.fmm_order, str):
-                raise ValueError(
-                    f"unknown fmm_order={self.fmm_order!r}; expected 'auto', a positive int, or None"
-                )
-            if isinstance(self.fmm_order, bool) or not isinstance(
-                self.fmm_order, (int, np.integer)
-            ):
-                raise TypeError(
-                    f"fmm_order must be an int, 'auto', or None, got {type(self.fmm_order).__name__}"
-                )
-            if int(self.fmm_order) < 1:
-                raise ValueError(f"fmm_order must be >= 1, got {self.fmm_order!r}")
-        if self.list4_upsampling is not None and self.list4_upsampling != "auto":
-            if isinstance(self.list4_upsampling, str):
-                raise ValueError(
-                    f"unknown list4_upsampling={self.list4_upsampling!r}; "
-                    "expected 'auto', a float >= 1, or None"
-                )
-            if isinstance(self.list4_upsampling, (bool, np.bool_)) or not isinstance(
-                self.list4_upsampling, (int, float, np.integer, np.floating)
-            ):
-                raise TypeError(
-                    f"list4_upsampling must be a float >= 1, 'auto', or None, "
-                    f"got {type(self.list4_upsampling).__name__}"
-                )
-            l4_f = float(self.list4_upsampling)
-            if not math.isfinite(l4_f) or l4_f < 1.0:
-                raise ValueError(
-                    f"list4_upsampling must be a finite number >= 1, got {self.list4_upsampling!r}"
-                )
-        if not isinstance(self.precision, str) or self.precision not in VALID_PRECISION_MODES:
-            raise ValueError(
-                f"unknown precision={self.precision!r}; expected one of {sorted(VALID_PRECISION_MODES)}"
-            )
-        _validate_float_range(self.precision_tol, "precision_tol", allow_none=True)
         if self.precision_policy is not None and not isinstance(
             self.precision_policy, PrecisionPolicy
         ):
-            raise TypeError(
-                f"precision_policy must be a PrecisionPolicy or None, "
-                f"got {type(self.precision_policy).__name__}"
-            )
-        if not isinstance(self.return_work_dtype, bool):
-            raise TypeError(f"return_work_dtype must be a bool, got {type(self.return_work_dtype).__name__}")
-        _validate_nonneg_int(self.list1_stream_gemm_threshold_bytes, "list1_stream_gemm_threshold_bytes")
-        if (
-            not isinstance(self.traversal_mode, str)
-            or self.traversal_mode not in _VALID_TRAVERSAL_MODES
-        ):
-            raise ValueError(
-                f"unknown traversal_mode={self.traversal_mode!r}; expected one of "
-                f"{sorted(_VALID_TRAVERSAL_MODES)}"
-            )
-        if (
-            not isinstance(self.orbit_resident_tables, bool)
-            and self.orbit_resident_tables != "auto"
-        ):
-            raise ValueError(
-                f"orbit_resident_tables must be a bool or 'auto', got {self.orbit_resident_tables!r}"
-            )
-        if not isinstance(self.use_native_c, bool):
-            raise TypeError(
-                f"use_native_c must be a bool, got {type(self.use_native_c).__name__}"
-            )
-        resolved_backend = normalize_cpu_backend(
-            None if (self.use_native_c and self.backend == "opencl") else self.backend,
-            use_native_c=self.use_native_c,
+            raise TypeError("precision_policy must be a PrecisionPolicy or None")
+        for name in ("return_work_dtype", "use_native_c"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a bool")
+        ort = self.orbit_resident_tables
+        if not isinstance(ort, bool) and ort != "auto":
+            raise ValueError(f"orbit_resident_tables invalid: {ort!r}")
+        raw_b = None if (self.use_native_c and self.backend == "opencl") else (
+            self.backend
         )
-        object.__setattr__(self, "backend", resolved_backend)
-        if resolved_backend == "loopty-c" and not native_c_available():
-            raise NativeCUnavailableError(
-                "PDEConformingConfig(backend='loopty-c') requires a working C99 compiler; "
-                "install gcc/clang or use backend='opencl'."
+        res_b = _ncb.normalize_cpu_backend(raw_b, use_native_c=self.use_native_c)
+        object.__setattr__(self, "backend", res_b)
+        if res_b == "loopty-c" and not _ncb.native_c_available():
+            raise _ncb.NativeCUnavailableError(
+                "PDEConformingConfig(backend='loopty-c') requires a C99 compiler."
             )
-        object.__setattr__(self, "list1_fold", validate_list1_fold(self.list1_fold))
-        if self.list1_fold is True:
-            if not self.enabled:
-                raise List1FoldUnsupportedError(
-                    "list1_fold=True has no effect with enabled=False"
-                )
-            if self.orbit_resident_tables is False:
-                raise List1FoldUnsupportedError(
-                    "list1_fold=True needs orbit-resident tables; leave "
-                    "orbit_resident_tables at 'auto' or set it to True"
-                )
+        fold = _l1f.validate_list1_fold(self.list1_fold)
+        object.__setattr__(self, "list1_fold", fold)
+        if fold is True and not self.enabled:
+            raise _l1f.List1FoldUnsupportedError(
+                "list1_fold=True is incompatible with enabled=False"
+            )
+        if fold is True and ort is False:
+            raise _l1f.List1FoldUnsupportedError(
+                "list1_fold=True requires orbit-resident tables"
+            )
 
 
 def normalize_pde_conforming_config(
     value: bool | str | PDEConformingConfig | dict[str, Any] | None,
 ) -> PDEConformingConfig | None:
-    """Coerce ``bool | "auto" | PDEConformingConfig | dict | None`` to a config or ``None``."""
+    """Coerce ``bool | "auto" | PDEConformingConfig | dict | None`` to config."""
     if value is None or value is False:
         return None
     if value is True or value == "auto":
@@ -287,13 +173,17 @@ def normalize_pde_conforming_config(
     if isinstance(value, dict):
         cfg = PDEConformingConfig(**value)
         return cfg if cfg.enabled else None
-    if isinstance(value, str):
-        raise ValueError(
-            f"unknown pde_conforming={value!r}; expected 'auto', bool, PDEConformingConfig, dict, or None"
-        )
-    raise TypeError(
-        f"pde_conforming must be 'auto', a bool, PDEConformingConfig, dict, or None; got {type(value).__name__}"
+    raise (ValueError if isinstance(value, str) else TypeError)(
+        f"invalid pde_conforming={value!r}"
     )
+
+
+def _xor_bits(axes: Sequence[int]) -> int:
+    """XOR bitmask ``1 << ax`` across *axes*."""
+    mask = 0
+    for ax in axes:
+        mask ^= 1 << ax
+    return mask
 
 
 @dataclass(frozen=True)
@@ -339,27 +229,17 @@ class _ParsedPDEKernel:
     @property
     def base_parity_flip(self) -> int:
         """Axis parity flip bitmask induced by tensor kernel components."""
-        mask = 0
-        for comp in self.tensor_comps:
-            mask ^= 1 << comp
-        return mask
+        return _xor_bits(self.tensor_comps)
 
     @property
     def tgt_parity_flip(self) -> int:
         """Axis parity flip bitmask induced by target axis derivatives."""
-        mask = 0
-        for ax in self.tgt_axes:
-            mask ^= 1 << ax
-        return mask
+        return _xor_bits(self.tgt_axes)
 
     @property
     def total_parity_flip(self) -> int:
         """Axis parity flip bitmask induced by all axis derivatives."""
-        mask = 0
-        for ax, deg in enumerate(self.total_deriv_alpha):
-            if deg & 1:
-                mask ^= 1 << ax
-        return mask
+        return _xor_bits(self.tgt_axes) ^ _xor_bits(self.src_axes)
 
     @property
     def up_parity_flip(self) -> int:
@@ -367,383 +247,184 @@ class _ParsedPDEKernel:
         return self.base_parity_flip ^ self.total_parity_flip
 
 
-def _as_scalar_param(val: Any) -> float | complex | None:
-    """Convert a scalar kernel parameter to ``float | complex``, else ``None``."""
-    if isinstance(val, (bool, np.bool_)):
-        return None
-    if isinstance(val, (int, float, np.integer, np.floating)):
-        v = float(val)
-        return v if math.isfinite(v) else None
-    if isinstance(val, (complex, np.complexfloating)):
-        c = complex(val)
-        if not (math.isfinite(c.real) and math.isfinite(c.imag)):
-            return None
-        return float(c.real) if c.imag == 0.0 else c
-    if isinstance(val, np.ndarray) and val.ndim == 0:
-        return _as_scalar_param(val.item())
-    return None
-
-
 def _get_param(
-    kkw: dict[str, Any], name: str, *, real_only: bool = False, forbidden: float | None = None
+    kkw: Mapping[str, Any], name: str, *, real_only: bool = False,
+    forbidden: float | None = None,
 ) -> float | complex | None:
+    """Fetch validated scalar parameter *name* from *kkw*."""
     if name not in kkw:
         return None
-    val = _as_scalar_param(kkw[name])
-    if val is None or (real_only and isinstance(val, complex)):
+    raw = kkw[name]
+    if isinstance(raw, np.ndarray) and raw.ndim == 0:
+        raw = raw.item()
+    val: float | complex | None = None
+    if isinstance(raw, (bool, np.bool_)):
         return None
-    if forbidden is not None and val == forbidden:
+    if isinstance(raw, (int, float, np.integer, np.floating)):
+        v = float(raw)
+        val = v if math.isfinite(v) else None
+    elif isinstance(raw, (complex, np.complexfloating)):
+        c = complex(raw)
+        if math.isfinite(c.real) and math.isfinite(c.imag):
+            val = float(c.real) if c.imag == 0.0 else c
+    if (
+        val is None or (real_only and isinstance(val, complex))
+        or (forbidden is not None and val == forbidden)
+    ):
         return None
     return val
+
+
+def _sk_cls(sk: Any, name: str) -> Any:
+    """Resolve Sumpy kernel class *name*, preferring non-deprecated alias."""
+    if name.endswith("Kernel"):
+        comp = getattr(sk, f"{name[:-6]}ComponentKernel", None)
+        if comp is not None:
+            return comp
+    return getattr(sk, name, None)
 
 
 def _parse_pde_kernel(
     knl: Any, kernel_extra_kwargs: dict[str, Any]
 ) -> _ParsedPDEKernel | None:
-    """Parse *knl* as an axis-derivative wrapper around a supported Sumpy PDE kernel."""
-    from sumpy.kernel import (
-        AxisSourceDerivative,
-        AxisTargetDerivative,
-        BiharmonicKernel,
-        BrinkmanletKernel,
-        ElasticityKernel,
-        HelmholtzKernel,
-        LaplaceKernel,
-        StokesletKernel,
-        StressletKernel,
-        YukawaKernel,
-    )
+    """Parse *knl* as an axis-derivative wrapper around a supported Sumpy kernel."""
+    import sumpy.kernel as sk
 
-    tgt_axes: list[int] = []
-    src_axes: list[int] = []
-    cur = knl
-    while isinstance(cur, (AxisTargetDerivative, AxisSourceDerivative)):
-        (tgt_axes if isinstance(cur, AxisTargetDerivative) else src_axes).append(int(cur.axis))
+    tgt_axes, src_axes, cur = [], [], knl
+    while isinstance(cur, (sk.AxisTargetDerivative, sk.AxisSourceDerivative)):
+        (tgt_axes if isinstance(cur, sk.AxisTargetDerivative) else src_axes).append(
+            int(cur.axis)
+        )
         cur = cur.inner_kernel
-
     dim = int(getattr(cur, "dim", 0))
-    if dim not in (2, 3):
+    cls_map = {
+        c: spec for nm, spec in _PDE_SPECS.items()
+        if (c := _sk_cls(sk, nm)) is not None
+    }
+    spec = cls_map.get(type(cur)) if dim in (2, 3) else None
+    if spec is None:
         return None
-
+    kind, order, power, pspecs, cattrs = spec
+    tcomps = tuple(int(getattr(cur, a)) for a in cattrs)
+    if any(c < 0 or c >= dim for c in tcomps):
+        return None
+    pnames, pvals = [], []
+    for attr, real_o, forb in pspecs:
+        pn = str(getattr(cur, attr))
+        pv = _get_param(
+            kernel_extra_kwargs, pn, real_only=bool(real_o), forbidden=forb
+        )
+        if pv is None:
+            return None
+        pnames.append(pn)
+        pvals.append(pv)
+    mu_v: float | complex | None = None
+    nu_v: float | complex | None = None
     sigma: float | complex = 0.0
-    param_names: tuple[str, ...] = ()
-    tensor_comps: tuple[int, ...] = ()
-    mu_val: float | complex | None = None
-    nu_val: float | complex | None = None
-    cls = type(cur)
-
-    if cls is LaplaceKernel:
-        pde_kind, pde_order, base_power = "laplace", 2, 2
-    elif cls is HelmholtzKernel:
-        k_name = str(cur.helmholtz_k_name)
-        k_val = _get_param(kernel_extra_kwargs, k_name)
-        if k_val is None:
-            return None
-        pde_kind, pde_order, base_power, sigma, param_names = "helmholtz", 2, 2, -(k_val * k_val), (k_name,)
-    elif cls is YukawaKernel:
-        lam_name = str(cur.yukawa_lambda_name)
-        lam_val = _get_param(kernel_extra_kwargs, lam_name)
-        if lam_val is None:
-            return None
-        pde_kind, pde_order, base_power, sigma, param_names = "yukawa", 2, 2, lam_val * lam_val, (lam_name,)
-    elif cls is BiharmonicKernel:
-        pde_kind, pde_order, base_power = "biharmonic", 4, 4
-    elif cls is StokesletKernel:
-        mu_name = str(cur.viscosity_mu_name)
-        mu_val = _get_param(kernel_extra_kwargs, mu_name, real_only=True, forbidden=0.0)
-        if mu_val is None:
-            return None
-        pde_kind, pde_order, base_power, param_names = "stokeslet", 4, 2, (mu_name,)
-        tensor_comps = (int(cur.icomp), int(cur.jcomp))
-    elif cls is ElasticityKernel:
-        mu_name, nu_name = str(cur.viscosity_mu_name), str(cur.poisson_ratio_name)
-        mu_val = _get_param(kernel_extra_kwargs, mu_name, real_only=True, forbidden=0.0)
-        nu_val = _get_param(kernel_extra_kwargs, nu_name, real_only=True, forbidden=1.0)
-        if mu_val is None or nu_val is None:
-            return None
-        pde_kind, pde_order, base_power, param_names = "elasticity", 4, 2, (mu_name, nu_name)
-        tensor_comps = (int(cur.icomp), int(cur.jcomp))
-    elif cls is StressletKernel:
-        mu_name = str(cur.viscosity_mu_name)
-        if mu_name in kernel_extra_kwargs:
-            mu_val = _get_param(kernel_extra_kwargs, mu_name, real_only=True)
-            if mu_val is None:
+    if kind == "stresslet":
+        mn = str(cur.viscosity_mu_name)
+        if mn in kernel_extra_kwargs:
+            if (mu_v := _get_param(kernel_extra_kwargs, mn, real_only=True)) is None:
                 return None
-            param_names = (mu_name,)
-        elif any(getattr(a, "name", None) == mu_name for a in cur.get_args()):
+            pnames.append(mn)
+        elif any(getattr(a, "name", None) == mn for a in cur.get_args()):
             return None
-        pde_kind, pde_order, base_power = "stresslet", 4, 1
-        tensor_comps = (int(cur.icomp), int(cur.jcomp), int(cur.kcomp))
-    elif cls is BrinkmanletKernel:
-        mu_name, k_name = str(cur.viscosity_mu_name), str(cur.darcy_impermeability_name)
-        mu_val = _get_param(kernel_extra_kwargs, mu_name, real_only=True, forbidden=0.0)
-        k_val = _get_param(kernel_extra_kwargs, k_name, real_only=True, forbidden=0.0)
-        if mu_val is None or k_val is None:
-            return None
-        pde_kind, pde_order, base_power, sigma, param_names = "brinkmanlet", 4, 2, k_val * k_val, (mu_name, k_name)
-        tensor_comps = (int(cur.icomp), int(cur.jcomp))
-    else:
-        return None
-
-    if any(c < 0 or c >= dim for c in tensor_comps):
-        return None
-
-    # The square of a purely imaginary parameter is real; the bases then work in
-    # real arithmetic.
+    elif kind in ("helmholtz", "yukawa"):
+        sigma = -(pvals[0] ** 2) if kind == "helmholtz" else (pvals[0] ** 2)
+    elif kind in ("stokeslet", "elasticity", "brinkmanlet"):
+        mu_v = pvals[0]
+        nu_v = pvals[1] if kind == "elasticity" else None
+        sigma = (pvals[1] ** 2) if kind == "brinkmanlet" else 0.0
     if isinstance(sigma, complex) and sigma.imag == 0.0:
         sigma = sigma.real
-
     alpha = [0] * dim
     for ax in (*tgt_axes, *src_axes):
         alpha[ax] += 1
-
     return _ParsedPDEKernel(
-        kernel=knl,
-        base_kernel=cur,
-        pde_kind=pde_kind,
-        pde_order=pde_order,
-        base_power=base_power,
-        dim=dim,
-        sigma=sigma,
-        param_names=param_names,
-        tensor_comps=tensor_comps,
-        mu=mu_val,
-        nu=nu_val,
-        tgt_axes=tuple(tgt_axes),
-        src_axes=tuple(src_axes),
-        total_deriv_alpha=tuple(alpha),
-        deriv_sign=(-1.0) ** len(src_axes),
+        knl, cur, kind, order, power, dim, sigma, tuple(pnames), tcomps, mu_v, nu_v,
+        tuple(tgt_axes), tuple(src_axes), tuple(alpha), (-1.0) ** len(src_axes),
     )
 
 
 def select_fmm_order(
-    tol: float,
-    dim: int,
-    kernel: Any = None,
-    *,
+    tol: float, dim: int, kernel: Any = None, *,
     kernel_extra_kwargs: Mapping[str, Any] | None = None,
-    box_extent: float | None = None,
-    extra_order: int = 0,
-    min_order: int = 3,
-    max_order: int = 18,
+    box_extent: float | None = None, extra_order: int = 0,
+    min_order: int = 3, max_order: int = 18,
 ) -> int:
-    """Return a calibrated minimal far-field FMM expansion order for target *tol*.
-
-    Calibrated empirically against 2D and 3D well-separated boxtree volume FMM
-    truncation error so the achieved relative :math:`L^2` error meets
-    ``<= tol`` with a safety margin for near-field / mixed-precision budgets:
-
-    - In 3D Laplace/Yukawa: ``tol=1e-2`` maps to ``p=3``, ``tol=1e-3`` to
-      ``p=4``, ``tol=1e-5`` to ``p=7``, ``tol=1e-9`` to ``p=13``, and
-      ``tol=1e-12`` to ``p=18`` (clamped to ``[min_order, max_order]``).
-    - In 2D Laplace/Yukawa: ``tol=1e-2`` maps to ``p=3``, ``tol=1e-5`` to
-      ``p=6``, ``tol=1e-9`` to ``p=12``, and ``tol=1e-12`` to ``p=16``.
-    - For oscillatory Helmholtz kernels, adds a Rokhlin excess-bandwidth term
-      proportional to the electrical half-diameter
-      :math:`\\kappa = (\\sqrt{d}/2) |\\operatorname{Re}(k)| h`.
-    - For axis-derivative or 4th-order PDE kernels, adds the derivative order
-      (and ``+1`` for 4th-order base kernels) so differentiated local
-      expansions preserve accuracy.
-
-    :arg tol: Requested relative :math:`L^2` tolerance in ``(0, 1)``.
-    :arg dim: Spatial dimension (``2`` or ``3``).
-    :arg kernel: Optional ``sumpy.kernel.Kernel`` or sequence of target kernels.
-    :arg kernel_extra_kwargs: Optional mapping of kernel parameters (e.g.
-        ``{"k": k}`` for Helmholtz).
-    :arg box_extent: Characteristic List 2 box side length :math:`h` used for
-        Helmholtz wavenumber adjustment (defaults to ``0.25`` when omitted).
-    :arg extra_order: Additional non-negative order margin added on top of the
-        calibrated estimate.
-    :arg min_order: Lower clamp on the returned order (default ``3``).
-    :arg max_order: Upper clamp on the returned order (default ``18``).
-    :returns: Calibrated integer multipole/local expansion order.
-    """
-    _validate_float_range(tol, "tol", upper=1.0)
-    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
-        raise TypeError(f"dim must be an int, got {type(dim).__name__}")
-    dim_i = int(dim)
-    if dim_i not in (2, 3):
-        raise ValueError(f"dim must be 2 or 3, got {dim_i}")
-    _validate_nonneg_int(extra_order, "extra_order")
-    _validate_nonneg_int(min_order, "min_order")
-    _validate_nonneg_int(max_order, "max_order")
-    min_i, max_i = int(min_order), int(max_order)
-    if min_i < 1:
-        raise ValueError(f"min_order must be >= 1, got {min_i}")
-    if max_i < min_i:
-        raise ValueError(f"max_order ({max_i}) must be >= min_order ({min_i})")
-    if box_extent is not None:
-        _validate_float_range(box_extent, "box_extent")
-
-    tol_f = float(tol)
-    # Empirical well-separated 1-box FMM decay: rel_l2(p) <= c0 * rho^p
-    # calibrated with ~2x safety margin across smooth and oscillatory sources.
+    """Return calibrated minimal far-field FMM expansion order for target *tol*."""
+    _check_num(tol, "tol", hi=1.0)
+    _check_num(dim, "dim", is_int=True, lo=2, lo_inc=True, hi=3, hi_inc=True)
+    _check_num(extra_order, "extra_order", is_int=True, lo_inc=True)
+    _check_num(min_order, "min_order", is_int=True, lo=1, lo_inc=True)
+    _check_num(max_order, "max_order", is_int=True, lo=int(min_order), lo_inc=True)
+    _check_num(box_extent, "box_extent", allow_none=True)
+    dim_i, min_i, max_i, tol_f = int(dim), int(min_order), int(max_order), float(tol)
     c0, rho = (0.10, 0.21) if dim_i == 2 else (0.14, 0.235)
-    if tol_f >= c0:
-        base_order = min_i
-    else:
-        base_order = max(min_i, math.ceil(math.log(tol_f / c0) / math.log(rho)))
-
-    deriv_extra = 0
-    pde_extra = 0
-    helm_extra = 0
+    base = (
+        min_i if tol_f >= c0
+        else max(min_i, math.ceil(math.log(tol_f / c0) / math.log(rho)))
+    )
+    d_ex = p_ex = h_ex = 0
     if kernel is not None:
-        kkw = dict(kernel_extra_kwargs) if kernel_extra_kwargs is not None else {}
-        knls: Sequence[Any] = (
-            kernel
-            if isinstance(kernel, (list, tuple))
-            else (kernel,)
-        )
-        for knl in knls:
-            pk = _parse_pde_kernel(knl, kkw)
-            if pk is not None:
-                deriv_extra = max(deriv_extra, pk.total_deriv_order)
-                if pk.pde_order >= 4:
-                    pde_extra = max(pde_extra, 1)
-                if pk.pde_kind == "helmholtz" and pk.param_name is not None:
-                    k_val = _get_param(kkw, pk.param_name)
-                    if k_val is not None:
-                        k_osc = abs(complex(k_val).real)
-                        if k_osc > 0.0:
-                            h_box = 0.25 if box_extent is None else float(box_extent)
-                            kappa = 0.5 * math.sqrt(float(dim_i)) * k_osc * h_box
-                            log10_inv = max(1.0, -math.log10(tol_f))
-                            # Rokhlin excess-bandwidth estimate for oscillatory boxes
-                            helm_extra = max(
-                                helm_extra,
-                                math.ceil(
-                                    1.05 * kappa
-                                    + 0.8 * math.sqrt(log10_inv) * (kappa ** (1.0 / 3.0))
-                                ),
-                            )
+        kkw = dict(kernel_extra_kwargs or {})
+        for knl in (kernel if isinstance(kernel, (list, tuple)) else (kernel,)):
+            if (pk := _parse_pde_kernel(knl, kkw)) is not None:
+                d_ex = max(d_ex, pk.total_deriv_order)
+                p_ex = max(p_ex, int(pk.pde_order >= 4))
+                if (
+                    pk.pde_kind == "helmholtz" and pk.param_name
+                    and (kv := _get_param(kkw, pk.param_name)) is not None
+                    and (k_osc := abs(complex(kv).real)) > 0.0
+                ):
+                    h_b = 0.25 if box_extent is None else float(box_extent)
+                    kap = 0.5 * math.sqrt(dim_i) * k_osc * h_b
+                    l10 = max(1.0, -math.log10(tol_f))
+                    term = 1.05 * kap + 0.8 * math.sqrt(l10) * (kap ** (1 / 3))
+                    h_ex = max(h_ex, math.ceil(term))
             else:
-                # Fallback for kernels outside _parse_pde_kernel: count derivative wrappers
-                cur = knl
-                d_cnt = 0
+                cur, dc = knl, 0
                 while hasattr(cur, "inner_kernel"):
-                    d_cnt += 1
-                    cur = cur.inner_kernel
-                deriv_extra = max(deriv_extra, d_cnt)
-
-    order = base_order + deriv_extra + pde_extra + helm_extra + int(extra_order)
-    return max(min_i, min(max_i, int(order)))
+                    dc, cur = dc + 1, cur.inner_kernel
+                d_ex = max(d_ex, dc)
+    return max(min_i, min(max_i, base + d_ex + p_ex + h_ex + int(extra_order)))
 
 
 def select_list4_upsampling(tol: float, dim: int = 3) -> float:
-    """Return a tolerance-adaptive List 4 upsampling factor in ``[1.0, 1.5]``.
-
-    At relaxed tolerances (``tol >= 1e-3``, e.g. ``fp16_mixed``), bare
-    quadrature nodes (``1.0``) already achieve ``< 5e-5`` relative :math:`L^2`
-    accuracy on graded 3D trees while cutting List 4 source counts by
-    :math:`1.5^3 = 3.375\\times`. At intermediate tolerances
-    (``1e-5 <= tol < 1e-3``, e.g. ``fp32``), ``1.25`` delivers ``< 5e-6`` error
-    with :math:`1.73\\times` fewer upsampled points. Tighter tolerances retain
-    the full ``1.5`` factor.
-
-    :arg tol: Requested relative :math:`L^2` tolerance in ``(0, 1)``.
-    :arg dim: Spatial dimension (``2`` or ``3``).
-    :returns: Upsampling factor (``1.0``, ``1.25``, or ``1.5``).
-    """
-    _validate_float_range(tol, "tol", upper=1.0)
-    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
-        raise TypeError(f"dim must be an int, got {type(dim).__name__}")
-    if int(dim) not in (2, 3):
-        raise ValueError(f"dim must be 2 or 3, got {dim}")
-    tol_f = float(tol)
-    if tol_f >= 1e-3:
-        return 1.0
-    if tol_f >= 1e-5:
-        return 1.25
-    return 1.5
+    """Return tolerance-adaptive List 4 upsampling factor in ``[1.0, 1.5]``."""
+    _check_num(tol, "tol", hi=1.0)
+    _check_num(dim, "dim", is_int=True, lo=2, lo_inc=True, hi=3, hi_inc=True)
+    return 1.0 if float(tol) >= 1e-3 else (1.25 if float(tol) >= 1e-5 else 1.5)
 
 
 def resolve_orbit_svd_tol(
-    orbit_svd_tol: float | Literal["auto"] | None,
-    *,
-    precision_mode: str,
-    precision_tol: float | None = None,
-    list1_svd_tol: float | None = 1e-12,
-    dim: int = 3,
-    quad_order: int = 6,
-    device_kind: str = "auto",
+    orbit_svd_tol: float | Literal["auto"] | None, *, precision_mode: str,
+    precision_tol: float | None = None, list1_svd_tol: float | None = 1e-12,
+    dim: int = 3, quad_order: int = 6, device_kind: str = "auto",
     orbit_resident: bool = False,
 ) -> float | None:
-    """Resolve the effective Orbit-SVD singular-value truncation tolerance.
-
-    Maps ``orbit_svd_tol="auto"`` to a conservative fraction of the requested
-    tolerance (``0.1 * precision_tol``) or precision tier so canonical
-    :math:`B_3` orbit matrices compress automatically whenever rank truncation
-    is FLOP-profitable, while preserving exact backward compatibility with
-    ``list1_svd_tol`` in default FP64 runs.
-
-    On CPU with orbit-resident tables in ``fp32``/``fp64``, the fused
-    single-pass CSR kernel outperforms unfused per-case SVD passes unless rank
-    reduction is extreme (``fp16`` tier) or the caller supplies an explicit
-    float ``orbit_svd_tol``. On GPU, tiled two-stage Orbit-SVD wins across
-    ``fp64`` (``q >= 8``), ``fp32``, and ``fp16`` tiers.
-
-    :arg orbit_svd_tol: Config setting (``"auto"``, explicit float in ``(0, 1)``,
-        or ``None`` to disable).
-    :arg precision_mode: Resolved precision mode (``"fp64"``, ``"fp32"``,
-        ``"fp16"``, or ``"mixed"``).
-    :arg precision_tol: Optional target accuracy tolerance.
-    :arg list1_svd_tol: Legacy ``PDEConformingConfig.list1_svd_tol`` setting.
-    :arg dim: Spatial dimension (``2`` or ``3``).
-    :arg quad_order: 1D Gauss--Legendre quadrature order per box axis.
-    :arg device_kind: Target device class (``"cpu"``, ``"gpu"``, or ``"auto"``).
-    :arg orbit_resident: Whether canonical orbit-resident tables are active.
-    :returns: Effective relative singular-value cutoff, or ``None`` if disabled.
-    """
+    """Resolve effective Orbit-SVD singular-value truncation tolerance."""
     if orbit_svd_tol is None:
         return None
     if orbit_svd_tol != "auto":
-        if isinstance(orbit_svd_tol, str):
-            raise ValueError(
-                f"unknown orbit_svd_tol={orbit_svd_tol!r}; expected 'auto', float, or None"
-            )
-        _validate_float_range(orbit_svd_tol, "orbit_svd_tol", upper=1.0)
+        _check_num(orbit_svd_tol, "orbit_svd_tol", allow_auto=True, hi=1.0)
         return float(orbit_svd_tol)
-
-    # Preserve explicit list1_svd_tol=None opt-out when orbit_svd_tol="auto".
-    if list1_svd_tol is None:
+    if (
+        list1_svd_tol is None or int(dim) != 3
+        or (device_kind == "cpu" and orbit_resident and precision_mode != "fp16")
+    ):
         return None
-
-    dim_i, q_i = int(dim), int(quad_order)
-    if dim_i != 3:
-        return None
-
-    # On CPU with orbit-resident tables, fp32/fp64 runs execute the fused
-    # single-pass CSR kernel, which beats unfused two-stage SVD unless the
-    # tier is fp16 (already step-by-step with very low rank).
-    if device_kind == "cpu" and orbit_resident and precision_mode != "fp16":
-        return None
-
+    q_i = int(quad_order)
     if precision_tol is not None:
-        _validate_float_range(precision_tol, "precision_tol")
-        tol_f = float(precision_tol)
-        # Conservative 0.1x fraction of target tolerance so Orbit-SVD error
-        # remains a minor part of the total solver error budget.
-        adaptive = min(max(0.1 * tol_f, 1e-15), 0.1)
-        if q_i >= 8:
-            return adaptive
-        if q_i >= 4 and adaptive >= 1e-7:
-            return adaptive
-        return None
-
-    if precision_mode == "fp16":
-        return 1e-4 if q_i >= 4 else None
-    if precision_mode == "fp32":
-        return 1e-6 if q_i >= 4 else None
-    # Default FP64 / mixed without explicit precision_tol: preserve Wave-8a rule.
-    if q_i >= 8:
-        return float(list1_svd_tol)
-    return None
+        _check_num(precision_tol, "precision_tol")
+        ad = min(max(0.1 * float(precision_tol), 1e-15), 0.1)
+        return ad if (q_i >= 8 or (q_i >= 4 and ad >= 1e-7)) else None
+    if precision_mode in ("fp16", "fp32"):
+        return (1e-4 if precision_mode == "fp16" else 1e-6) if q_i >= 4 else None
+    return float(list1_svd_tol) if q_i >= 8 else None
 
 
 __all__ = [
-    "PDEConformingConfig",
-    "normalize_pde_conforming_config",
-    "resolve_orbit_svd_tol",
-    "select_fmm_order",
-    "select_list4_upsampling",
+    "PDEConformingConfig", "normalize_pde_conforming_config",
+    "resolve_orbit_svd_tol", "select_fmm_order", "select_list4_upsampling",
 ]
