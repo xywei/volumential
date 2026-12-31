@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Unified multi-mode ``TraversalPlan`` and explicit CSR materialization."""
+"""Unified multi-mode ``TraversalPlan``, cost model, and ``build_traversal_plan``."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Iterator
 from typing import Any, Literal
 
@@ -27,111 +28,107 @@ from volumential._runtime.traversal._dtt import (
     _csr_to_pairs,
     _empty_case_pairs,
     _empty_pair_arrays,
+    _extract_subtree_halos_for_plan,
     _pairs_to_csr,
     _run_dual_tree_traversal,
-)
-from volumential._runtime.traversal._geometry import NativeTreeGeometry
-from volumential._runtime.traversal._halos import (
-    _extract_subtree_halos_for_plan,
     _validate_halo_options,
 )
+from volumential._runtime.traversal._geometry import NativeTreeGeometry
 from volumential._runtime.traversal._kernels import (
     _compact_case_pairs_schedule,
-    _morton_list1_case_keys_2d_schedule,
-    _morton_list1_case_keys_3d_schedule,
-    _morton_list2_keys_2d_schedule,
-    _morton_list2_keys_3d_schedule,
+    _morton_list1_case_schedules,
+    _morton_list2_schedules,
 )
-from volumential._runtime.traversal._morton_hash import MortonHashTable
+from volumential._runtime.traversal._morton_hash import (
+    MortonHashTable,
+    _check_balance_and_max_jump,
+    build_morton_hash_table,
+)
 
 
 _USE_PLAN_QUEUE: Any = object()
+_EXPLICIT_CSR_SOFT_CAP_BYTES = 64 * 1024 * 1024
+_EXPLICIT_CSR_MAX_BOXES = 65_536
+_VALID_MODES = (
+    "colleague", "cooperative_dual_tree", "implicit_morton",
+    "dual_tree", "explicit_csr", "auto",
+)
+
+
+def _grid_flat_idx(c: np.ndarray, lev: int, dim: int) -> np.ndarray:
+    """Compute flat dense grid index for integer coordinates *c* at *lev*."""
+    if dim == 2:
+        return (c[:, 0] << lev) | c[:, 1]
+    return (c[:, 0] << (2 * lev)) | (c[:, 1] << lev) | c[:, 2]
+
+
+def _i32(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous int32 view/copy of *arr*."""
+    return np.ascontiguousarray(arr, dtype=np.int32)
 
 
 class TraversalPlan:
-    """Unified multi-mode native FMM traversal plan.
-
-    Exposes the same interaction-list query, per-case compaction, and
-    out-of-core halo extraction API regardless of whether the plan resolved to
-    ``"implicit_morton"``, ``"dual_tree"``, or ``"explicit_csr"``.
-    """
+    """Unified multi-mode native FMM traversal plan."""
 
     def __init__(
-        self,
-        geometry: NativeTreeGeometry,
-        requested_mode: TraversalMode,
-        resolved_mode: ResolvedTraversalMode,
-        morton_table: MortonHashTable,
-        memory_report: TraversalMemoryReport,
-        *,
-        explicit_csr: ExplicitCSRLists | None = None,
-        queue: Any | None = None,
-        transform: str = "auto",
-        colleague_table: Any | None = None,
-        cooperative_evaluator: Any | None = None,
-        device_tree: Any | None = None,
+        self, geometry: NativeTreeGeometry, requested_mode: TraversalMode,
+        resolved_mode: ResolvedTraversalMode, morton_table: MortonHashTable,
+        memory_report: TraversalMemoryReport, *,
+        explicit_csr: ExplicitCSRLists | None = None, queue: Any | None = None,
+        transform: str = "auto", colleague_table: Any | None = None,
+        cooperative_evaluator: Any | None = None, device_tree: Any | None = None,
     ) -> None:
         """Initialize a ``TraversalPlan`` instance."""
-        self.geometry = geometry
-        self.requested_mode = requested_mode
-        self.resolved_mode = resolved_mode
-        self.morton_table = morton_table
-        self.memory_report = memory_report
-        self.explicit_csr = explicit_csr
-        self.queue = queue
-        self.transform = transform
+        self.geometry, self.requested_mode = geometry, requested_mode
+        self.resolved_mode, self.morton_table = resolved_mode, morton_table
+        self.memory_report, self.explicit_csr = memory_report, explicit_csr
+        self.queue, self.transform = queue, transform
         self.colleague_table = colleague_table
         self.cooperative_evaluator = cooperative_evaluator
         self.device_tree = device_tree
-        self._dtt_cache: (
-            tuple[
-                tuple[np.ndarray, np.ndarray],
-                tuple[np.ndarray, np.ndarray],
-                tuple[np.ndarray, np.ndarray],
-                tuple[np.ndarray, np.ndarray],
-            ]
-            | None
-        ) = None
+        self._dtt_cache: Any = None
         self._level_grid_cache: dict[tuple[int, bool], np.ndarray] = {}
 
     def _get_level_grid(self, lev: int, *, leaf_only: bool) -> np.ndarray | None:
         """Return dense int32 box-ID grid for *lev* if ``2**(dim*lev) <= 262144``."""
-        dim = self.geometry.dim
-        grid_size = 1 << (dim * lev)
+        dim, grid_size = self.geometry.dim, 1 << (self.geometry.dim * lev)
         if grid_size > 262_144:
             return None
         key = (lev, leaf_only)
-        grid = self._level_grid_cache.get(key)
-        if grid is not None:
+        if (grid := self._level_grid_cache.get(key)) is not None:
             return grid
         geom = self.geometry
         mask = geom.box_levels == lev
         if leaf_only:
-            mask &= geom.is_leaf_mask == 1
+            mask = mask & (geom.is_leaf_mask == 1)
         bids = np.flatnonzero(mask).astype(np.int32)
         grid = np.full(grid_size, -1, dtype=np.int32)
         if bids.size > 0:
-            c = geom.box_coords[bids]
-            if dim == 2:
-                flat = (c[:, 0] << lev) | c[:, 1]
-            else:
-                flat = (c[:, 0] << (2 * lev)) | (c[:, 1] << lev) | c[:, 2]
-            grid[flat] = bids
+            grid[_grid_flat_idx(geom.box_coords[bids], lev, dim)] = bids
         self._level_grid_cache[key] = grid
         return grid
+
+    def _lookup_level_or_morton(
+        self, coords: np.ndarray, levels: np.ndarray, *, leaf_only: bool
+    ) -> np.ndarray:
+        """Look up candidate ``(coords, levels)`` using dense grid or Morton hash."""
+        dim, lev0 = self.geometry.dim, int(levels[0])
+        grid = (
+            self._get_level_grid(lev0, leaf_only=leaf_only)
+            if bool(np.all(levels == lev0))
+            else None
+        )
+        if grid is not None:
+            return grid[_grid_flat_idx(coords, lev0, dim)]
+        return self.morton_table.lookup_keys(
+            _encode_morton_np(coords, levels, dim), leaf_only=leaf_only
+        )
 
     def list1_case_specs(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
         """Return ordered ``(dlev, offset)`` specifications for 2:1 List-1 cases."""
         return list1_case_specs_for_dim(self.geometry.dim)
 
-    def _get_dtt_lists(
-        self, queue: Any = _USE_PLAN_QUEUE
-    ) -> tuple[
-        tuple[np.ndarray, np.ndarray],
-        tuple[np.ndarray, np.ndarray],
-        tuple[np.ndarray, np.ndarray],
-        tuple[np.ndarray, np.ndarray],
-    ]:
+    def _get_dtt_lists(self, queue: Any = _USE_PLAN_QUEUE) -> Any:
         """Run or return cached zero-CSR dual-tree traversal lists."""
         if self._dtt_cache is None:
             q = self.queue if queue is _USE_PLAN_QUEUE else queue
@@ -141,559 +138,530 @@ class TraversalPlan:
         return self._dtt_cache
 
     def _probe_list1_case_morton(
-        self,
-        case_id: int,
-        leaf_ids: np.ndarray | None = None,
-        *,
+        self, case_id: int, leaf_ids: np.ndarray | None = None, *,
         queue: Any = _USE_PLAN_QUEUE,
     ) -> CaseInteractionPairs:
         """Probe and compact a single List-1 stencil case via Morton hash."""
         specs = self.list1_case_specs()
         if not (0 <= case_id < len(specs)):
-            raise IndexError(
-                f"case_id={case_id} out of range [0, {len(specs)})"
-            )
+            raise IndexError(f"case_id={case_id} out of range [0, {len(specs)})")
         dlev, offset = specs[case_id]
-        geom = self.geometry
-        dim = geom.dim
+        geom, dim = self.geometry, self.geometry.dim
         q = self.queue if queue is _USE_PLAN_QUEUE else queue
         assert geom.leaf_box_ids is not None
-        l_ids = (
-            geom.leaf_box_ids
-            if leaf_ids is None
-            else np.ascontiguousarray(leaf_ids, dtype=np.int32)
-        )
-        n_l = int(l_ids.shape[0])
-        min_ll, max_ll = geom._leaf_level_bounds
+        l_ids = geom.leaf_box_ids if leaf_ids is None else _i32(leaf_ids)
+        n_l, (min_ll, max_ll) = int(l_ids.shape[0]), geom._leaf_level_bounds
         if n_l == 0 or (dlev != 0 and min_ll == max_ll):
             return _empty_case_pairs(case_id, dlev, offset)
 
         if q is not None:
             bufs = self.morton_table._device_buffers(geom, q)
             l_dev = bufs["leaf_ids"] if leaf_ids is None else to_device(q, l_ids)
-            keys_dev = to_device(q, np.full(n_l, -1, dtype=np.int64))
-            chk_once = (
-                ("leaf_ids", "box_levels") if leaf_ids is None else ("box_levels",)
+            keys_d = to_device(q, np.full(n_l, -1, dtype=np.int64))
+            chk = ("leaf_ids", "box_levels") if leaf_ids is None else ("box_levels",)
+            select_1d_schedule(
+                _morton_list1_case_schedules[dim], q, self.transform
+            ).launch(
+                q, leaf_ids=l_dev, box_coords=bufs["box_coords"],
+                box_levels=bufs["box_levels"], pow2_diff=bufs["pow2_diff"],
+                lut=bufs["lut"], out_keys=keys_d, case_dlev=int(dlev),
+                dx=int(offset[0]), dy=int(offset[1]),
+                dz=int(offset[2]) if dim == 3 else 0, checking_once=chk,
             )
-            kw: dict[str, Any] = {
-                "leaf_ids": l_dev,
-                "box_cx": bufs["box_cx"],
-                "box_cy": bufs["box_cy"],
-                "box_levels": bufs["box_levels"],
-                "pow2_diff": bufs["pow2_diff"],
-                "out_keys": keys_dev,
-                "case_dlev": int(dlev),
-                "dx": int(offset[0]),
-                "dy": int(offset[1]),
-                "checking_once": chk_once,
-            }
-            if dim == 2:
-                sched_fn = _morton_list1_case_keys_2d_schedule
-                kw["lut2"] = bufs["lut"]
-            else:
-                sched_fn = _morton_list1_case_keys_3d_schedule
-                kw["box_cz"] = bufs["box_cz"]
-                kw["lut3"] = bufs["lut"]
-                kw["dz"] = int(offset[2])
-            select_1d_schedule(sched_fn, q, self.transform).launch(q, **kw)
-            hit_dev = self.morton_table._lookup_keys_dev(
-                keys_dev,
-                n_l,
-                q,
-                transform=self.transform,
-                leaf_only=True,
-                ht_keys_dev=bufs["ht_keys"],
-                ht_vals_dev=bufs["ht_vals"],
+            hit_d = self.morton_table._lookup_keys_dev(
+                keys_d, n_l, q, transform=self.transform, leaf_only=True,
+                ht_keys_dev=bufs["ht_keys"], ht_vals_dev=bufs["ht_vals"],
             )
-            active_pos = np.flatnonzero(to_host(q, hit_dev) >= 0).astype(np.int32)
-            n_hits = int(active_pos.shape[0])
-            if n_hits == 0:
+            active_pos = np.flatnonzero(to_host(q, hit_d) >= 0).astype(np.int32)
+            if (n_hits := int(active_pos.shape[0])) == 0:
                 return _empty_case_pairs(case_id, dlev, offset)
-            out_t_dev = to_device(q, np.empty(n_hits, dtype=np.int32))
-            out_s_dev = to_device(q, np.empty(n_hits, dtype=np.int32))
+            out_t_d = to_device(q, np.empty(n_hits, dtype=np.int32))
+            os_d = to_device(q, np.empty(n_hits, dtype=np.int32))
             select_1d_schedule(
                 _compact_case_pairs_schedule, q, self.transform
             ).launch(
-                q,
-                leaf_ids=l_dev,
-                hit_sbox=hit_dev,
+                q, leaf_ids=l_dev, hit_sbox=hit_d,
                 active_pos=to_device(q, active_pos),
-                out_tbox=out_t_dev,
-                out_sbox=out_s_dev,
+                out_tbox=out_t_d, out_sbox=os_d,
             )
             return CaseInteractionPairs(
-                case_id=case_id,
-                dlev=dlev,
-                offset=offset,
-                target_boxes=to_host(q, out_t_dev).astype(np.int32, copy=False),
-                source_boxes=to_host(q, out_s_dev).astype(np.int32, copy=False),
+                case_id, dlev, offset,
+                to_host(q, out_t_d).astype(np.int32, copy=False),
+                to_host(q, os_d).astype(np.int32, copy=False),
             )
 
         levels = geom.box_levels[l_ids]
-        # Prune leaves whose target neighbor level cannot exist in the tree.
-        if dlev == -1:
-            lev_mask = levels > min_ll
+        if dlev != 0:
+            lev_mask = (levels > min_ll) if dlev == -1 else (levels < max_ll)
             if not np.any(lev_mask):
                 return _empty_case_pairs(case_id, dlev, offset)
-            if not np.all(lev_mask):
-                l_ids, levels = l_ids[lev_mask], levels[lev_mask]
-        elif dlev == 1:
-            lev_mask = levels < max_ll
-            if not np.any(lev_mask):
-                return _empty_case_pairs(case_id, dlev, offset)
-            if not np.all(lev_mask):
-                l_ids, levels = l_ids[lev_mask], levels[lev_mask]
-
-        coords = geom.box_coords[l_ids]
-        off_arr = np.asarray(offset, dtype=np.int64)
+            l_ids, levels = l_ids[lev_mask], levels[lev_mask]
+        coords, off_a = geom.box_coords[l_ids], np.asarray(offset, np.int64)
+        sl = levels + dlev
         if dlev == 0:
-            sl = levels
-            cand = coords + off_arr[None, :]
-            valid = np.ones(l_ids.shape[0], dtype=bool)
+            cand, valid = coords + off_a[None], np.ones(l_ids.shape[0], dtype=bool)
         elif dlev == -1:
-            sl = levels - 1
-            par = coords & 1
-            touching = np.all(off_arr[None, :] * (2 * par - 1) >= 0, axis=1)
-            valid = (levels >= 1) & touching
-            cand = (coords >> 1) + off_arr[None, :]
+            sign = 2 * (coords & 1) - 1
+            valid = (levels >= 1) & np.all(off_a[None] * sign >= 0, axis=1)
+            cand = (coords >> 1) + off_a[None]
         else:
-            sl = levels + 1
-            cand = (coords << 1) + off_arr[None, :]
-            valid = np.ones(l_ids.shape[0], dtype=bool)
-
+            cand, valid = (coords << 1) + off_a[None], np.ones(l_ids.shape[0], bool)
         lim = np.int64(1) << np.maximum(sl, 0).astype(np.int64)
         valid &= np.all((cand >= 0) & (cand < lim[:, None]), axis=1)
         if not np.any(valid):
             return _empty_case_pairs(case_id, dlev, offset)
         idxs = np.flatnonzero(valid)
-        sl_i, c_i = sl[idxs], cand[idxs]
-        lev0 = int(sl_i[0])
-        grid = (
-            self._get_level_grid(lev0, leaf_only=True)
-            if bool(np.all(sl_i == lev0))
-            else None
-        )
-        if grid is not None:
-            flat = (
-                (c_i[:, 0] << lev0) | c_i[:, 1]
-                if dim == 2
-                else (c_i[:, 0] << (2 * lev0)) | (c_i[:, 1] << lev0) | c_i[:, 2]
-            )
-            found = grid[flat]
-        else:
-            found = self.morton_table.lookup_keys(
-                _encode_morton_np(c_i, sl_i, dim), leaf_only=True
-            )
-        hits = found >= 0
-        if not np.any(hits):
+        found = self._lookup_level_or_morton(cand[idxs], sl[idxs], leaf_only=True)
+        if not np.any(hits := found >= 0):
             return _empty_case_pairs(case_id, dlev, offset)
         return CaseInteractionPairs(
-            case_id=case_id, dlev=dlev, offset=offset,
-            target_boxes=np.ascontiguousarray(l_ids[idxs[hits]], dtype=np.int32),
-            source_boxes=np.ascontiguousarray(found[hits], dtype=np.int32),
+            case_id, dlev, offset, _i32(l_ids[idxs[hits]]), _i32(found[hits])
         )
 
     def compact_list1_case(
-        self,
-        case_id: int,
-        *,
-        queue: Any = _USE_PLAN_QUEUE,
+        self, case_id: int, *, queue: Any = _USE_PLAN_QUEUE
     ) -> CaseInteractionPairs:
-        """Return dense contiguous ``(tbox, sbox)`` pairs for one List-1 case.
-
-        In ``"implicit_morton"`` mode this probes and compacts only *case_id*
-        on-the-fly, requiring roughly ``1/27``th the VRAM of whole-tree List-1
-        CSR while keeping GEMM batches dense and branch-free.
-        """
+        """Return dense contiguous ``(tbox, sbox)`` pairs for one List-1 case."""
         if self.explicit_csr is not None and self.memory_report.is_2to1_balanced:
             return self.explicit_csr.list1_case_pairs[case_id]
         if not self.memory_report.is_2to1_balanced:
             raise ValueError(
-                "per-case 2:1 List-1 compaction is only defined for "
-                "2:1-balanced trees; use query_list1_pairs() in dual_tree mode"
+                "per-case 2:1 List-1 compaction requires a 2:1-balanced tree"
             )
         if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            if queue is _USE_PLAN_QUEUE:
-                return self.colleague_table.query_list1_case(case_id)
-            return self.colleague_table.query_list1_case(case_id, queue=queue)
+            return (
+                self.colleague_table.query_list1_case(case_id)
+                if queue is _USE_PLAN_QUEUE
+                else self.colleague_table.query_list1_case(case_id, queue=queue)
+            )
         return self._probe_list1_case_morton(case_id, queue=queue)
 
     def iter_list1_cases(
-        self,
-        *,
-        skip_empty: bool = False,
-        queue: Any = _USE_PLAN_QUEUE,
+        self, *, skip_empty: bool = False, queue: Any = _USE_PLAN_QUEUE
     ) -> Iterator[CaseInteractionPairs]:
         """Yield ``CaseInteractionPairs`` one List-1 stencil case at a time."""
         for cid in range(len(self.list1_case_specs())):
             pairs = self.compact_list1_case(cid, queue=queue)
-            if skip_empty and pairs.n_pairs == 0:
-                continue
-            yield pairs
-
-    def query_list1_pairs(
-        self,
-        *,
-        queue: Any = _USE_PLAN_QUEUE,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Return all List-1 near-field leaf-leaf pairs as ``(tboxes, sboxes)``."""
-        if self.explicit_csr is not None:
-            return _csr_to_pairs(
-                self.explicit_csr.list1_targets,
-                self.explicit_csr.list1_starts,
-                self.explicit_csr.list1_lists,
-            )
-        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
-            return self._get_dtt_lists(queue=queue)[0]
-        if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            if queue is _USE_PLAN_QUEUE:
-                return self.colleague_table.query_list1_pairs()
-            return self.colleague_table.query_list1_pairs(queue=queue)
-        ts, ss = [], []
-        for cp in self.iter_list1_cases(skip_empty=True, queue=queue):
-            ts.append(cp.target_boxes)
-            ss.append(cp.source_boxes)
-        if not ts:
-            return _empty_pair_arrays()
-        return np.concatenate(ts), np.concatenate(ss)
+            if not (skip_empty and pairs.n_pairs == 0):
+                yield pairs
 
     def _query_list2_morton_for_boxes(
-        self,
-        query_boxes: np.ndarray,
-        *,
-        queue: Any = _USE_PLAN_QUEUE,
+        self, query_boxes: np.ndarray, *, queue: Any = _USE_PLAN_QUEUE
     ) -> tuple[np.ndarray, np.ndarray]:
         """Query List-2 same-level cousins for *query_boxes* via Morton hash."""
-        qb = np.ascontiguousarray(query_boxes, dtype=np.int32)
-        n_q = int(qb.shape[0])
-        if n_q == 0:
+        qb = _i32(query_boxes)
+        if (n_q := int(qb.shape[0])) == 0:
             return _empty_pair_arrays()
-        geom = self.geometry
-        dim = geom.dim
-        n_slots = 27 if dim == 2 else 189
+        geom, dim = self.geometry, self.geometry.dim
+        n_slots = (6**dim) - (3**dim)
         q = self.queue if queue is _USE_PLAN_QUEUE else queue
-
         if q is not None:
             bufs = self.morton_table._device_buffers(geom, q)
-            keys_dev = to_device(q, np.full((n_q, n_slots), -1, dtype=np.int64))
-            kw: dict[str, Any] = {
-                "query_boxes": to_device(q, qb),
-                "box_cx": bufs["box_cx"],
-                "box_cy": bufs["box_cy"],
-                "box_levels": bufs["box_levels"],
-                "list2_offsets_shifted": bufs["list2_offsets_shifted"],
-                "pow2_table": bufs["pow2"],
-                "out_keys": keys_dev,
-                "checking_once": ("box_levels", "list2_offsets_shifted"),
-            }
-            if dim == 2:
-                sched_fn, kw["lut2"] = _morton_list2_keys_2d_schedule, bufs["lut"]
-            else:
-                sched_fn = _morton_list2_keys_3d_schedule
-                kw["box_cz"] = bufs["box_cz"]
-                kw["lut3"] = bufs["lut"]
-            select_2d_schedule(sched_fn, q, self.transform, n_q, n_slots).launch(
-                q, **kw
+            keys_d = to_device(q, np.full((n_q, n_slots), -1, dtype=np.int64))
+            select_2d_schedule(
+                _morton_list2_schedules[dim], q, self.transform, n_q, n_slots
+            ).launch(
+                q, query_boxes=to_device(q, qb), box_coords=bufs["box_coords"],
+                box_levels=bufs["box_levels"],
+                list2_offsets_shifted=bufs["list2_offsets_shifted"],
+                pow2_table=bufs["pow2"], lut=bufs["lut"], out_keys=keys_d,
+                checking_once=("box_levels", "list2_offsets_shifted"),
             )
-            out_flat_dev = self.morton_table._lookup_keys_dev(
-                keys_dev.reshape(n_q * n_slots),
-                n_q * n_slots,
+            out_h = to_host(
                 q,
-                transform=self.transform,
-                leaf_only=False,
-                ht_keys_dev=bufs["ht_keys"],
-                ht_vals_dev=bufs["ht_vals"],
-            )
-            out_host = to_host(q, out_flat_dev).reshape(n_q, n_slots)
-            qi_idx, slot_idx = np.nonzero(out_host >= 0)
-            if qi_idx.size == 0:
-                return _empty_pair_arrays()
+                self.morton_table._lookup_keys_dev(
+                    keys_d.reshape(n_q * n_slots), n_q * n_slots, q,
+                    transform=self.transform, leaf_only=False,
+                    ht_keys_dev=bufs["ht_keys"], ht_vals_dev=bufs["ht_vals"],
+                ),
+            ).reshape(n_q, n_slots)
+            qi_i, si_i = np.nonzero(out_h >= 0)
             return (
-                np.ascontiguousarray(qb[qi_idx], dtype=np.int32),
-                np.ascontiguousarray(out_host[qi_idx, slot_idx], dtype=np.int32),
+                _empty_pair_arrays()
+                if qi_i.size == 0
+                else (_i32(qb[qi_i]), _i32(out_h[qi_i, si_i]))
             )
 
         levels = geom.box_levels[qb]
-        active = levels >= 1
-        if not np.any(active):
+        if not np.any(active := levels >= 1):
             return _empty_pair_arrays()
-        qb_a = qb[active]
-        lev_a = levels[active]
-        off_tbl = _list2_offset_table(dim)
-        t_parts: list[np.ndarray] = []
-        s_parts: list[np.ndarray] = []
+        qb_a, lev_a, off_tbl = qb[active], levels[active], _list2_offset_table(dim)
+        t_parts, s_parts = [], []
         for lev_raw in np.unique(lev_a).tolist():
-            lev = int(lev_raw)
-            side = 1 << lev
-            lmask = lev_a == lev
-            qb_l = qb_a[lmask]
+            lev, side = int(lev_raw), 1 << int(lev_raw)
+            qb_l = qb_a[lev_a == lev]
             c_l = geom.box_coords[qb_l].astype(np.int32, copy=False)
             par = (c_l[:, 0] & 1) | ((c_l[:, 1] & 1) << 1)
             if dim == 3:
-                par = par | ((c_l[:, 2] & 1) << 2)
-            offs = off_tbl[par]
-            sx = c_l[:, 0:1] + offs[:, :, 0]
-            sy = c_l[:, 1:2] + offs[:, :, 1]
-            in_b = (sx >= 0) & (sx < side) & (sy >= 0) & (sy < side)
-            if dim == 3:
-                sz = c_l[:, 2:3] + offs[:, :, 2]
-                in_b &= (sz >= 0) & (sz < side)
-            qi_idx, slot_idx = np.nonzero(in_b)
-            if qi_idx.size == 0:
+                par |= (c_l[:, 2] & 1) << 2
+            cand = c_l[:, None, :] + off_tbl[par]
+            qi_i, si_i = np.nonzero(np.all((cand >= 0) & (cand < side), axis=2))
+            if qi_i.size == 0:
                 continue
-            gx = sx[qi_idx, slot_idx]
-            gy = sy[qi_idx, slot_idx]
-            grid = self._get_level_grid(lev, leaf_only=False)
-            if grid is not None:
-                flat = (
-                    (gx << lev) | gy
-                    if dim == 2
-                    else (gx << (2 * lev)) | (gy << lev) | sz[qi_idx, slot_idx]
-                )
-                found = grid[flat]
-            else:
-                cand_l = (
-                    np.stack([gx, gy], axis=1)
-                    if dim == 2
-                    else np.stack([gx, gy, sz[qi_idx, slot_idx]], axis=1)
-                )
-                found = self.morton_table.lookup_keys(
-                    _encode_morton_np(
-                        cand_l, np.full(qi_idx.size, lev, dtype=np.int32), dim
-                    )
-                )
-            hits = found >= 0
-            if np.any(hits):
-                t_parts.append(qb_l[qi_idx[hits]])
+            found = self._lookup_level_or_morton(
+                cand[qi_i, si_i], np.full(qi_i.size, lev, dtype=np.int32),
+                leaf_only=False,
+            )
+            if np.any(hits := found >= 0):
+                t_parts.append(qb_l[qi_i[hits]])
                 s_parts.append(found[hits])
         if not t_parts:
             return _empty_pair_arrays()
-        if len(t_parts) == 1:
-            return (
-                np.ascontiguousarray(t_parts[0], dtype=np.int32),
-                np.ascontiguousarray(s_parts[0], dtype=np.int32),
-            )
         return (
-            np.ascontiguousarray(np.concatenate(t_parts), dtype=np.int32),
-            np.ascontiguousarray(np.concatenate(s_parts), dtype=np.int32),
+            _i32(t_parts[0] if len(t_parts) == 1 else np.concatenate(t_parts)),
+            _i32(s_parts[0] if len(s_parts) == 1 else np.concatenate(s_parts)),
         )
 
-    def query_list2_pairs(
-        self,
-        *,
-        queue: Any = _USE_PLAN_QUEUE,
+    def _query_list34_morton(
+        self, box_ids: np.ndarray, *, is_list3: bool
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return all List-2 same-level M2L pairs as ``(tboxes, sboxes)``."""
-        if self.explicit_csr is not None:
-            return _csr_to_pairs(
-                self.explicit_csr.list2_targets,
-                self.explicit_csr.list2_starts,
-                self.explicit_csr.list2_lists,
-            )
-        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
-            return self._get_dtt_lists(queue=queue)[1]
-        if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            if queue is _USE_PLAN_QUEUE:
-                return self.colleague_table.query_list2_pairs()
-            return self.colleague_table.query_list2_pairs(queue=queue)
-        return self._query_list2_morton_for_boxes(
-            np.arange(self.geometry.n_boxes, dtype=np.int32), queue=queue
-        )
-
-    def _query_list3_morton_for_leaves(
-        self,
-        leaf_ids: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Query 2:1-balanced List-3 pairs for *leaf_ids* via O(1) Morton hash."""
-        geom = self.geometry
-        min_ll, max_ll = geom._leaf_level_bounds
-        l_ids = np.ascontiguousarray(leaf_ids, dtype=np.int32)
-        if l_ids.size == 0 or min_ll == max_ll:
-            return _empty_pair_arrays()
-        levels = geom.box_levels[l_ids]
-        mask = levels < max_ll
-        if not np.any(mask):
-            return _empty_pair_arrays()
-        if not np.all(mask):
-            l_ids, levels = l_ids[mask], levels[mask]
-        dim = geom.dim
-        sl = levels + 1
-        cand = (geom.box_coords[l_ids] << 1)[:, None, :] + _list3_fine_offsets(dim)[
-            None, :, :
-        ]
-        lim = (np.int64(1) << sl.astype(np.int64))[:, None, None]
-        li_idx, oi_idx = np.nonzero(np.all((cand >= 0) & (cand < lim), axis=2))
-        if li_idx.size == 0:
-            return _empty_pair_arrays()
-        found = self.morton_table.lookup_keys(
-            _encode_morton_np(cand[li_idx, oi_idx], sl[li_idx], dim)
-        )
-        hits = found >= 0
-        if not np.any(hits):
-            return _empty_pair_arrays()
-        return (
-            np.ascontiguousarray(l_ids[li_idx[hits]], dtype=np.int32),
-            np.ascontiguousarray(found[hits], dtype=np.int32),
-        )
-
-    def _query_list4_morton_for_boxes(
-        self,
-        box_ids: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Query 2:1-balanced List-4 pairs for *box_ids* via O(1) Morton hash."""
-        geom = self.geometry
-        min_ll, max_ll = geom._leaf_level_bounds
-        b_ids = np.ascontiguousarray(box_ids, dtype=np.int32)
+        """Query 2:1-balanced List-3 or List-4 pairs via O(1) Morton hash."""
+        geom, (min_ll, max_ll) = self.geometry, self.geometry._leaf_level_bounds
+        b_ids = _i32(box_ids)
         if b_ids.size == 0 or min_ll == max_ll:
             return _empty_pair_arrays()
-        levels = geom.box_levels[b_ids]
-        active = levels > min_ll
-        if not np.any(active):
+        lv = geom.box_levels[b_ids]
+        if not np.any(mask := (lv < max_ll) if is_list3 else (lv > min_ll)):
             return _empty_pair_arrays()
-        b_a = b_ids[active]
-        coords = geom.box_coords[b_a]
-        sl = levels[active] - 1
-        offs = _list4_parent_offsets(geom.dim)
-        sep_mask = np.any(
-            offs[None, :, :] * (2 * (coords & 1)[:, None, :] - 1) < 0, axis=2
-        )
-        cand = (coords >> 1)[:, None, :] + offs[None, :, :]
+        b_a, coords = b_ids[mask], geom.box_coords[b_ids[mask]]
+        if is_list3:
+            sl = geom.box_levels[b_a] + 1
+            cand = (coords << 1)[:, None, :] + _list3_fine_offsets(geom.dim)[None]
+            extra_ok: Any = True
+        else:
+            sl = geom.box_levels[b_a] - 1
+            offs = _list4_parent_offsets(geom.dim)
+            extra_ok = np.any(
+                offs[None, :, :] * (2 * (coords & 1)[:, None, :] - 1) < 0, axis=2
+            )
+            cand = (coords >> 1)[:, None, :] + offs[None, :, :]
         lim = (np.int64(1) << sl.astype(np.int64))[:, None, None]
-        bi_idx, oi_idx = np.nonzero(
-            sep_mask & np.all((cand >= 0) & (cand < lim), axis=2)
-        )
-        if bi_idx.size == 0:
+        bi, oi = np.nonzero(extra_ok & np.all((cand >= 0) & (cand < lim), axis=2))
+        if bi.size == 0:
             return _empty_pair_arrays()
         found = self.morton_table.lookup_keys(
-            _encode_morton_np(cand[bi_idx, oi_idx], sl[bi_idx], geom.dim),
-            leaf_only=True,
+            _encode_morton_np(cand[bi, oi], sl[bi], geom.dim),
+            leaf_only=not is_list3,
         )
-        hits = found >= 0
-        if not np.any(hits):
+        if not np.any(hits := found >= 0):
             return _empty_pair_arrays()
-        return (
-            np.ascontiguousarray(b_a[bi_idx[hits]], dtype=np.int32),
-            np.ascontiguousarray(found[hits], dtype=np.int32),
-        )
+        return _i32(b_a[bi[hits]]), _i32(found[hits])
+
+    def _query_list3_morton_for_leaves(
+        self, leaf_ids: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Query 2:1-balanced List-3 pairs for *leaf_ids* via O(1) Morton hash."""
+        return self._query_list34_morton(leaf_ids, is_list3=True)
+
+    def _query_list4_morton_for_boxes(
+        self, box_ids: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Query 2:1-balanced List-4 pairs for *box_ids* via O(1) Morton hash."""
+        return self._query_list34_morton(box_ids, is_list3=False)
+
+    def _query_list_pairs(
+        self, list_num: int, queue: Any
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Dispatch List-1/2/3/4 pair queries across explicit CSR, DTT, colleague."""
+        if self.explicit_csr is not None:
+            c = self.explicit_csr
+            return _csr_to_pairs(
+                getattr(c, f"list{list_num}_targets"),
+                getattr(c, f"list{list_num}_starts"),
+                getattr(c, f"list{list_num}_lists"),
+            )
+        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
+            return self._get_dtt_lists(queue=queue)[list_num - 1]
+        if self.resolved_mode == "colleague" and self.colleague_table is not None:
+            fn = getattr(self.colleague_table, f"query_list{list_num}_pairs")
+            use_q = list_num in (1, 2) and queue is not _USE_PLAN_QUEUE
+            return fn(queue=queue) if use_q else fn()
+        if list_num == 1:
+            parts = list(self.iter_list1_cases(skip_empty=True, queue=queue))
+            return (
+                (
+                    np.concatenate([p.target_boxes for p in parts]),
+                    np.concatenate([p.source_boxes for p in parts]),
+                )
+                if parts
+                else _empty_pair_arrays()
+            )
+        all_b = np.arange(self.geometry.n_boxes, dtype=np.int32)
+        if list_num == 2:
+            return self._query_list2_morton_for_boxes(all_b, queue=queue)
+        if list_num == 3:
+            assert self.geometry.leaf_box_ids is not None
+            return self._query_list3_morton_for_leaves(self.geometry.leaf_box_ids)
+        return self._query_list4_morton_for_boxes(all_b)
+
+    def query_list1_pairs(
+        self, *, queue: Any = _USE_PLAN_QUEUE
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return all List-1 near-field leaf-leaf pairs as ``(tboxes, sboxes)``."""
+        return self._query_list_pairs(1, queue)
+
+    def query_list2_pairs(
+        self, *, queue: Any = _USE_PLAN_QUEUE
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return all List-2 same-level M2L pairs as ``(tboxes, sboxes)``."""
+        return self._query_list_pairs(2, queue)
 
     def query_list3_pairs(
         self, *, queue: Any = _USE_PLAN_QUEUE
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all List-3 (leaf target, finer well-separated source) pairs."""
-        if self.explicit_csr is not None:
-            c = self.explicit_csr
-            return _csr_to_pairs(c.list3_targets, c.list3_starts, c.list3_lists)
-        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
-            return self._get_dtt_lists(queue=queue)[2]
-        if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            return self.colleague_table.query_list3_pairs()
-        assert self.geometry.leaf_box_ids is not None
-        return self._query_list3_morton_for_leaves(self.geometry.leaf_box_ids)
+        return self._query_list_pairs(3, queue)
 
     def query_list4_pairs(
         self, *, queue: Any = _USE_PLAN_QUEUE
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return all List-4 (finer target, coarser well-separated leaf) pairs."""
-        if self.explicit_csr is not None:
-            c = self.explicit_csr
-            return _csr_to_pairs(c.list4_targets, c.list4_starts, c.list4_lists)
-        if self.resolved_mode in ("dual_tree", "cooperative_dual_tree"):
-            return self._get_dtt_lists(queue=queue)[3]
-        if self.resolved_mode == "colleague" and self.colleague_table is not None:
-            return self.colleague_table.query_list4_pairs()
-        return self._query_list4_morton_for_boxes(
-            np.arange(self.geometry.n_boxes, dtype=np.int32)
-        )
+        return self._query_list_pairs(4, queue)
 
     def evaluate_cooperative(
-        self,
-        charges: np.ndarray,
-        *,
-        target_box_ids: np.ndarray | None = None,
+        self, charges: np.ndarray, *, target_box_ids: np.ndarray | None = None
     ) -> Any:
         """Evaluate Laplace potentials via the Stage-3 cooperative dual-tree walk."""
         if self.cooperative_evaluator is None:
-            raise RuntimeError(
-                "evaluate_cooperative() requires a plan constructed with "
-                "device_tree (via build_device_traversal_plan or "
-                "mode='cooperative_dual_tree')"
-            )
+            raise RuntimeError("evaluate_cooperative() requires device_tree")
         return self.cooperative_evaluator.evaluate(
             charges, target_box_ids=target_box_ids
         )
 
     def extract_subtree_halos(
-        self,
-        chunks: Iterable[Any],
-        *,
+        self, chunks: Iterable[Any], *,
         ordering: Literal["morton", "raw"] = "morton",
-        queue: Any | None = None,
-        scopes: Iterable[str] | None = None,
+        queue: Any | None = None, scopes: Iterable[str] | None = None,
     ) -> list[SubtreeHaloSpec]:
         """Extract thin List-1/2/3/4 surface halos for out-of-core subtree chunks."""
-        active_scopes = _validate_halo_options(ordering, scopes)
         return _extract_subtree_halos_for_plan(
-            self.geometry,
-            chunks,
-            self,
-            ordering=ordering,
-            queue=queue,
-            active_scopes=active_scopes,
+            self.geometry, chunks, self, ordering=ordering, queue=queue,
+            active_scopes=_validate_halo_options(ordering, scopes),
         )
 
 
 def _build_explicit_csr_from_plan(
-    geom: NativeTreeGeometry,
-    morton_table: MortonHashTable,
-    is_balanced: bool,
-    *,
-    queue: Any | None = None,
-    transform: str = "auto",
+    geom: NativeTreeGeometry, morton_table: MortonHashTable, is_balanced: bool,
+    *, queue: Any | None = None, transform: str = "auto",
 ) -> ExplicitCSRLists:
     """Build case-grouped explicit CSR lists without ``boxtree``."""
     assert geom.leaf_box_ids is not None
-    all_boxes = np.arange(geom.n_boxes, dtype=np.int32)
-    dummy_report = TraversalMemoryReport(
-        geom.n_boxes, geom.n_leaves, geom.dim, is_balanced, 1 if is_balanced else 2,
-        "implicit_morton" if is_balanced else "dual_tree", "csr build helper",
-        morton_table.nbytes, 12 * geom.n_leaves, 0, 0, 0, 1.0,
-    )
-    build_q = None if geom.n_boxes < 32_768 else queue
+    all_b = np.arange(geom.n_boxes, dtype=np.int32)
+    bq = None if geom.n_boxes < 32_768 else queue
     if is_balanced:
-        helper = TraversalPlan(
-            geom, "implicit_morton", "implicit_morton", morton_table, dummy_report,
-            queue=build_q, transform=transform,
+        rep = TraversalMemoryReport(
+            geom.n_boxes, geom.n_leaves, geom.dim, True, 1, "implicit_morton", "csr",
+            morton_table.nbytes, 12 * geom.n_leaves, 0, 0, 0, 1.0,
         )
-        case_pairs = tuple(
-            helper.compact_list1_case(cid, queue=build_q)
-            for cid in range(len(list1_case_specs_for_dim(geom.dim)))
+        h = TraversalPlan(
+            geom, "implicit_morton", "implicit_morton", morton_table, rep,
+            queue=bq, transform=transform,
         )
-        non_empty = [c for c in case_pairs if c.n_pairs > 0]
-        empty = np.empty(0, dtype=np.int32)
-        l1_t = (
-            np.concatenate([c.target_boxes for c in non_empty])
-            if non_empty
-            else empty
-        )
-        l1_s = (
-            np.concatenate([c.source_boxes for c in non_empty])
-            if non_empty
-            else empty
-        )
-        l2_t, l2_s = helper.query_list2_pairs(queue=build_q)
-        l3_t, l3_s = helper.query_list3_pairs(queue=build_q)
-        l4_t, l4_s = helper.query_list4_pairs(queue=build_q)
+        n_c = len(list1_case_specs_for_dim(geom.dim))
+        case_pairs = tuple(h.compact_list1_case(c, queue=bq) for c in range(n_c))
+        ne, e = [c for c in case_pairs if c.n_pairs > 0], np.empty(0, dtype=np.int32)
+        l1_t = np.concatenate([c.target_boxes for c in ne]) if ne else e
+        l1_s = np.concatenate([c.source_boxes for c in ne]) if ne else e
+        l2_t, l2_s = h.query_list2_pairs(queue=bq)
+        l3_t, l3_s = h.query_list3_pairs(queue=bq)
+        l4_t, l4_s = h.query_list4_pairs(queue=bq)
     else:
         (l1_t, l1_s), (l2_t, l2_s), (l3_t, l3_s), (l4_t, l4_s) = (
-            _run_dual_tree_traversal(geom, queue=build_q, transform=transform)
+            _run_dual_tree_traversal(geom, queue=bq, transform=transform)
         )
         case_pairs = ()
-
-    l1_tgt, l1_st, l1_ls = _pairs_to_csr(geom.leaf_box_ids, l1_t, l1_s)
-    l2_tgt, l2_st, l2_ls = _pairs_to_csr(all_boxes, l2_t, l2_s)
-    l3_tgt, l3_st, l3_ls = _pairs_to_csr(geom.leaf_box_ids, l3_t, l3_s)
-    l4_tgt, l4_st, l4_ls = _pairs_to_csr(all_boxes, l4_t, l4_s)
     return ExplicitCSRLists(
-        l1_tgt, l1_st, l1_ls, case_pairs, l2_tgt, l2_st, l2_ls,
-        l3_tgt, l3_st, l3_ls, l4_tgt, l4_st, l4_ls,
+        *_pairs_to_csr(geom.leaf_box_ids, l1_t, l1_s), case_pairs,
+        *_pairs_to_csr(all_b, l2_t, l2_s),
+        *_pairs_to_csr(geom.leaf_box_ids, l3_t, l3_s),
+        *_pairs_to_csr(all_b, l4_t, l4_s),
+    )
+
+
+def _tree_topology_metrics(geom: NativeTreeGeometry) -> tuple[int, float]:
+    """Return ``(leaf_level_span, spatial_occupancy)`` describing adaptivity."""
+    min_ll, max_ll = geom._leaf_level_bounds
+    span = max(0, int(max_ll) - int(min_ll))
+    if geom.n_levels <= 2:
+        return span, 1.0
+    counts = np.bincount(geom.box_levels, minlength=geom.n_levels)
+    tot_w = w_occ = 0.0
+    for lev in range(2, geom.n_levels):
+        if (cnt := int(counts[lev])) > 0:
+            w_occ += float(cnt) * min(1.0, float(cnt) / float(1 << (geom.dim * lev)))
+            tot_w += float(cnt)
+    return span, float(w_occ / tot_w) if tot_w > 0.0 else 1.0
+
+
+def _estimate_traversal_mode_costs(
+    geom: NativeTreeGeometry, *, is_balanced: bool, leaf_level_span: int,
+    spatial_occupancy: float, est_total_csr: int, n_rhs_hint: int,
+    max_vram_bytes: int | None,
+) -> tuple[dict[ResolvedTraversalMode, float], bool]:
+    """Estimate normalized multi-RHS traversal cost for each native mode."""
+    r_hint, dim = max(1, int(n_rhs_hint)), geom.dim
+    n_b, n_l = max(1, geom.n_boxes), max(1, geom.n_leaves)
+    _, max_ll = geom._leaf_level_bounds
+    s1, l2s = 3**dim, (6**dim) - (3**dim)
+    nl1, dg = len(list1_case_specs_for_dim(dim)), (9 if dim == 2 else 6)
+    if not is_balanced:
+        c_m = cost_m = math.inf
+    elif leaf_level_span == 0:
+        w_l1 = 0.35 if max_ll <= dg else 0.9
+        c_m = float(n_l * s1) * w_l1 + float(n_b * l2s) * 0.25
+        cost_m = float(r_hint) * c_m
+    else:
+        hp = 1.0 if max_ll <= dg else 2.2
+        sp = 1.0 + 3.5 * max(0.0, 0.55 - spatial_occupancy) * max(1, leaf_level_span)
+        c_m = hp * sp * (float(n_l * nl1) * 0.65 + float(n_b * l2s) * 0.45)
+        cost_m = float(r_hint) * c_m
+    d_sc = (0.35 + 0.65 * spatial_occupancy) * (1.0 + 0.06 * float(leaf_level_span))
+    c_d = d_sc * (float(n_l * s1) * 2.4 + float(n_b * l2s) * 0.85)
+    cost_d = c_d + float(r_hint - 1) * (0.30 * c_d)
+    vcap = (
+        int(max_vram_bytes)
+        if max_vram_bytes is not None
+        else _EXPLICIT_CSR_SOFT_CAP_BYTES
+    )
+    blocked = max_vram_bytes is not None and est_total_csr > int(max_vram_bytes)
+    c_rhs = 0.06 * (float(n_l * s1) + float(n_b * l2s) * 0.25)
+    cost_c = (
+        2.6 * min(c_m if is_balanced else c_d, c_d) + float(r_hint) * c_rhs
+        if (n_b <= _EXPLICIT_CSR_MAX_BOXES and est_total_csr <= vcap)
+        else math.inf
+    )
+    return {
+        "implicit_morton": float(cost_m),
+        "dual_tree": float(cost_d),
+        "explicit_csr": float(cost_c),
+    }, blocked
+
+
+def build_traversal_plan(
+    geom: NativeTreeGeometry, *, mode: TraversalMode = "auto",
+    queue: Any | None = None, transform: str = "auto", n_rhs_hint: int = 1,
+    max_vram_bytes: int | None = None, prefer_device_traversal: bool = False,
+    device_backend: Any = "auto", device_tree: Any | None = None,
+    cooperative_order: int | None = None, cooperative_theta: float | None = None,
+) -> TraversalPlan:
+    """Build a unified ``TraversalPlan`` selecting or honoring *mode*."""
+    if mode not in _VALID_MODES:
+        raise ValueError(f"unknown traversal mode={mode!r}")
+    if device_tree is not None and (
+        int(device_tree.dim) != geom.dim
+        or int(device_tree.n_boxes) != geom.n_boxes
+        or int(device_tree.n_levels) != geom.n_levels
+        or not np.array_equal(device_tree.levels, geom.box_levels)
+        or (
+            geom.parent_box_ids is not None
+            and not np.array_equal(device_tree.parents, geom.parent_box_ids)
+        )
+    ):
+        raise ValueError("Supplied device_tree does not match geom topology")
+
+    mt = build_morton_hash_table(geom, queue=queue, transform=transform)
+    is_bal, max_j = _check_balance_and_max_jump(geom, mt)
+    span, occ = _tree_topology_metrics(geom)
+    est_l1 = 4 * (geom.n_leaves * (3**geom.dim) + geom.n_leaves + 1)
+    est_l2 = 4 * (geom.n_boxes * ((6**geom.dim) - (3**geom.dim)) + geom.n_boxes + 1)
+    est_tot, peak = est_l1 + est_l2, 12 * geom.n_leaves
+    costs, blocked = _estimate_traversal_mode_costs(
+        geom, is_balanced=is_bal, leaf_level_span=span, spatial_occupancy=occ,
+        est_total_csr=est_tot, n_rhs_hint=n_rhs_hint, max_vram_bytes=max_vram_bytes,
+    )
+
+    if mode in ("colleague", "implicit_morton") and not is_bal:
+        raise ValueError(
+            f"mode={mode!r} requires a 2:1-balanced tree (max_level_jump={max_j})"
+        )
+    resolved: ResolvedTraversalMode
+    if mode != "auto":
+        resolved, reason = mode, f"explicitly requested {mode} mode"
+    elif prefer_device_traversal:
+        if is_bal:
+            est_col = 4 * (3**geom.dim) * geom.n_boxes * (2 if queue else 1)
+            if max_vram_bytes is not None and est_col > int(max_vram_bytes):
+                resolved = "implicit_morton"
+                reason = f"colleague ({est_col} B) > cap"
+            else:
+                resolved, reason = "colleague", f"auto colleague[3^d] (span={span})"
+        elif device_tree is not None:
+            resolved, reason = "cooperative_dual_tree", f"auto coop (jump={max_j})"
+        else:
+            resolved, reason = "dual_tree", f"non-2:1 (jump={max_j}) -> dual_tree"
+    else:
+        resolved = min(
+            ("implicit_morton", "dual_tree", "explicit_csr"), key=lambda m: costs[m]
+        )
+        reason = (
+            f"max_vram_bytes exceeded -> {resolved}"
+            if blocked
+            else f"cost model selected {resolved} (span={span}, occ={occ:.3f})"
+        )
+
+    ecsr: ExplicitCSRLists | None = None
+    col_tbl = coop_ev = None
+    l1_b, l2_b, tot_b = est_l1, est_l2, est_tot
+    if resolved == "explicit_csr":
+        ecsr = _build_explicit_csr_from_plan(
+            geom, mt, is_bal, queue=queue, transform=transform
+        )
+        l1_b = int(
+            ecsr.list1_targets.nbytes
+            + ecsr.list1_starts.nbytes
+            + ecsr.list1_lists.nbytes
+        )
+        l2_b = int(
+            ecsr.list2_targets.nbytes
+            + ecsr.list2_starts.nbytes
+            + ecsr.list2_lists.nbytes
+        )
+        tot_b = ecsr.nbytes
+    elif resolved == "colleague":
+        from volumential._runtime.device_traversal import build_colleague_table
+
+        col_tbl = build_colleague_table(
+            device_tree if device_tree is not None else geom,
+            backend=device_backend, queue=queue, transform=transform,
+        )
+    elif resolved == "cooperative_dual_tree" and device_tree is not None:
+        from volumential._runtime.device_traversal import DeviceCooperativeDualTree
+
+        coop_ev = DeviceCooperativeDualTree(
+            device_tree, order=cooperative_order, theta=cooperative_theta,
+            backend=device_backend, queue=queue, transform=transform,
+        )
+
+    mode_est = tuple(
+        (m, costs[m]) for m in ("implicit_morton", "dual_tree", "explicit_csr")
+    )
+    rep = TraversalMemoryReport(
+        geom.n_boxes, geom.n_leaves, geom.dim, is_bal, max_j, resolved, reason,
+        mt.nbytes, peak, l1_b, l2_b, tot_b,
+        float(tot_b) / float(max(1, mt.nbytes + peak)),
+        leaf_level_span=span, spatial_occupancy=occ, mode_cost_estimates=mode_est,
+    )
+    return TraversalPlan(
+        geom, mode, resolved, mt, rep, explicit_csr=ecsr, queue=queue,
+        transform=transform, colleague_table=col_tbl,
+        cooperative_evaluator=coop_ev, device_tree=device_tree,
+    )
+
+
+def extract_subtree_halos(
+    geom: NativeTreeGeometry, chunks: Iterable[Any], *,
+    plan: TraversalPlan | None = None, ordering: Literal["morton", "raw"] = "morton",
+    queue: Any | None = None, scopes: Iterable[str] | None = None,
+    precomputed_pairs: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+) -> list[SubtreeHaloSpec]:
+    """Compute thin List-1/2/3/4 surface halos for Morton-ordered subtree chunks."""
+    active_plan = (
+        build_traversal_plan(geom, mode="auto", queue=queue)
+        if plan is None
+        else plan
+    )
+    return _extract_subtree_halos_for_plan(
+        geom, chunks, active_plan, ordering=ordering, queue=queue,
+        active_scopes=_validate_halo_options(ordering, scopes),
+        precomputed_pairs=precomputed_pairs,
     )

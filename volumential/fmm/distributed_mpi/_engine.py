@@ -4,17 +4,21 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from volumential.fmm.distributed_mpi._collars import DistributedFMMPlan
+from volumential.fmm.distributed_mpi._collars import (
+    DistributedFMMPlan,
+    PeerCollarSchedule,
+)
 from volumential.fmm.distributed_mpi._comm import (
     DistributedEngineKind,
     DistributedKernelType,
     MPICommAdapter,
-    _LooptyCommBridge,
+    MPIRequest,
     auto_mpi_comm,
 )
 from volumential.fmm.distributed_mpi._operators import _DistributedLevelOperators
@@ -65,65 +69,71 @@ def _compute_overlap_ratio(
     if bytes_sent + bytes_recv <= 0:
         return 0.0
     denom = float(t_interior) + float(t_wait)
-    if denom <= 0.0:
-        return 0.0
-    return min(1.0, max(0.0, float(t_interior) / denom))
+    return 0.0 if denom <= 0.0 else min(1.0, max(0.0, float(t_interior) / denom))
+
+def _post_collar_exchange(
+    adapter: MPICommAdapter, local_arr: np.ndarray,
+    sched: PeerCollarSchedule, tag_base: int,
+) -> tuple[dict[int, np.ndarray], list[MPIRequest], int, int, float, float]:
+    """Pack send slabs, allocate recv slabs, and post non-blocking exchange."""
+    t0, tail = time.perf_counter(), local_arr.shape[1:]
+    s_map = {p: np.ascontiguousarray(local_arr[sched.send_local_indices[p]])
+             for p in sched.send_peers}
+    r_map = {p: np.empty((sched.recv_counts[p], *tail), local_arr.dtype)
+             for p in sched.recv_peers}
+    t_pack, t0 = time.perf_counter() - t0, time.perf_counter()
+    reqs = adapter.neighbor_alltoallv(
+        s_map, r_map,
+        tag_map_send={p: tag_base + sched.tags_send[p] for p in s_map},
+        tag_map_recv={p: tag_base + sched.tags_recv[p] for p in r_map},
+    )
+    bs = sum(b.nbytes for b in s_map.values())
+    br = sum(b.nbytes for b in r_map.values())
+    return r_map, reqs, int(bs), int(br), t_pack, time.perf_counter() - t0
+
+def _unpack_collar(
+    recv_map: dict[int, np.ndarray], sched: PeerCollarSchedule,
+    n_collar: int, tail: tuple[int, ...], dtype: np.dtype[Any],
+) -> np.ndarray:
+    """Scatter received per-peer slabs into dense ghost collar array."""
+    collar = np.empty((n_collar, *tail), dtype)
+    for peer in sched.recv_peers:
+        collar[sched.recv_ghost_slots[peer]] = recv_map[peer]
+    return collar
+
+def _post_hierarchy_maps(
+    comm: MPICommAdapter, s_map: dict[int, np.ndarray],
+    r_counts: Mapping[int, int], n_modes: int, dtype: np.dtype[Any],
+    tags_s: Mapping[int, int], tags_r: Mapping[int, int], tag_off: int,
+) -> tuple[dict[int, np.ndarray], list[MPIRequest]]:
+    """Allocate recv slabs and post non-blocking hierarchy exchange."""
+    r_map = {p: np.empty((n, n_modes), dtype) for p, n in r_counts.items()}
+    reqs = comm.neighbor_alltoallv(
+        s_map, r_map,
+        tag_map_send={p: tag_off + tags_s[p] for p in s_map},
+        tag_map_recv={p: tag_off + tags_r[p] for p in r_map},
+    )
+    return r_map, reqs
 
 class DistributedFarFieldMPI:
-    """Multi-node distributed 3D FMM far-field solver with M2L comm overlap.
-
-    Drives:
-      1. Local upward ``P2M`` on owned leaves + bottom-up ``M2M`` on owned
-         subtrees (with exact cross-rank parent-child boundary reductions when
-         a parent spans ranks).
-      2. Per-level non-blocking List-2 multipole collar exchange
-         (``irecv`` / ``isend`` via :class:`MPICommAdapter`) **overlapped**
-         with interior ``owned -> owned`` 6-cone M2L, followed by ``waitall``
-         and boundary ``collar -> owned`` 6-cone M2L.
-      3. Top-down ``L2L`` (with cross-rank parent-to-child scatters if needed)
-         and local ``L2P`` on owned leaves.
-
-    Note
-    ----
-    On uniform octrees this evaluates the complete far-field potential. On
-    2:1-balanced adaptive octrees this evaluates all same-level List-2 M2L
-    and cross-rank M2M/L2L interactions; cross-level List-3 (``M2P``) and
-    List-4 (``P2L``) adaptive interactions are handled separately.
-    """
+    """Multi-node distributed 3D FMM far-field solver with M2L comm overlap."""
 
     def __init__(
-        self,
-        plan: DistributedFMMPlan,
-        *,
-        quad_order: int = 2,
-        order: int = 6,
-        tol: float = 1e-6,
-        kernel_type: DistributedKernelType = "laplace",
-        kappa: float = 0.0,
-        helmholtz_k: float = 0.0,
-        engine_kind: DistributedEngineKind = "auto",
-        use_native_c: bool = False,
+        self, plan: DistributedFMMPlan, *, quad_order: int = 2, order: int = 6,
+        tol: float = 1e-6, kernel_type: DistributedKernelType = "laplace",
+        kappa: float = 0.0, helmholtz_k: float = 0.0,
+        engine_kind: DistributedEngineKind = "auto", use_native_c: bool = False,
     ) -> None:
-        self.plan = plan
-        self.quad_order = int(quad_order)
-        self.order = int(order)
-        self.tol = float(tol)
-        self.kernel_type: DistributedKernelType = str(kernel_type).lower()  # type: ignore[assignment]
-        param = (
-            float(helmholtz_k)
-            if self.kernel_type == "helmholtz"
-            else (float(kappa) if self.kernel_type == "yukawa" else 0.0)
-        )
-        self.param = param
+        self.plan, self.tol = plan, float(tol)
+        self.quad_order, self.order = int(quad_order), int(order)
+        kt = str(kernel_type).lower()
+        self.kernel_type: DistributedKernelType = kt  # type: ignore[assignment]
+        self.param = (float(helmholtz_k) if kt == "helmholtz"
+                      else (float(kappa) if kt == "yukawa" else 0.0))
         self._ops = _DistributedLevelOperators(
-            engine_kind=engine_kind,
-            kernel_type=self.kernel_type,
-            param=param,
-            order=self.order,
-            tol=self.tol,
-            root_extent=plan.geometry.root_extent,
-            quad_order=self.quad_order,
-            use_native_c=use_native_c,
+            engine_kind=engine_kind, kernel_type=self.kernel_type, param=self.param,
+            order=self.order, tol=self.tol, root_extent=plan.geometry.root_extent,
+            quad_order=self.quad_order, use_native_c=use_native_c,
         )
 
     @property
@@ -143,526 +153,202 @@ class DistributedFarFieldMPI:
 
     def prebuild_operators(self) -> None:
         """Warm all per-level P2M/M2M/M2L/L2L/L2P operator caches before timing."""
-        geom = self.plan.geometry
-        for lev in range(geom.nlevels):
-            if np.any(geom.leaf_levels == lev):
-                self._ops.get_p2m_l2p(lev)
-            if lev >= 1:
-                self._ops._get_m2m_data(lev)
-            if lev >= 2:
-                if self._ops._ooc_ops is not None:
-                    if self._ops.engine_kind == "exp_m2l":
-                        self._ops._ooc_ops._get_exp_m2l_host_ops(lev)
-                    else:
-                        self._ops._ooc_ops._get_taylor_m2l_host_ops(lev)
+        geom, ops = self.plan.geometry, self._ops
+        for lv in range(geom.nlevels):
+            if np.any(geom.leaf_levels == lv):
+                ops.get_p2m_l2p(lv)
+            if lv >= 1:
+                ops._get_m2m_data(lv)
+            if lv >= 2:
+                if ops._ooc_ops is not None:
+                    ooc = ops._ooc_ops
+                    (ooc._get_exp_ops if ops.engine_kind == "exp_m2l"
+                     else ooc._get_taylor_ops)(lv)
                 else:
-                    self._ops._get_svd_bundle(lev)
+                    ops._get_svd_bundle(lv)
 
-    def _upward_m2m_level(
-        self,
-        comm: MPICommAdapter,
-        child_level: int,
-        mp_child: np.ndarray,
-        mp_parent: np.ndarray,
-        tag_offset: int,
+    def _transfer_hierarchy(
+        self, comm: MPICommAdapter, c_lev: int, c_arr: np.ndarray,
+        p_arr: np.ndarray, tag_off: int, *, upward: bool,
     ) -> tuple[int, int]:
-        """Accumulate M2M from *child_level* into *child_level - 1* across ranks."""
-        part = self.plan.partition
-        geom = part.geometry
-        r = self.plan.rank
-        p_lev = child_level - 1
-        c_lo, c_hi = part.owned_range(child_level, r)
-        p_lo, p_hi = part.owned_range(p_lev, r)
-        h_sched = self.plan.hierarchy_schedules[child_level]
-
-        bytes_sent = 0
-        bytes_recv = 0
-
-        # Fast path: uniform level with complete 8-child Morton blocks & no splits
-        if (
-            geom.is_uniform
-            and not h_sched.has_cross_rank_traffic
-            and (c_hi - c_lo) == 8 * (p_hi - p_lo)
-            and (c_lo % 8 == 0)
-        ):
+        """Execute upward M2M (``upward=True``) or downward L2L across ranks."""
+        part, r = self.plan.partition, self.plan.rank
+        geom, h = part.geometry, self.plan.hierarchy_schedules[c_lev]
+        c_lo, c_hi = part.owned_range(c_lev, r)
+        p_lo, p_hi = part.owned_range(c_lev - 1, r)
+        if (geom.is_uniform and not h.has_cross_rank_traffic
+                and (c_hi - c_lo) == 8 * (p_hi - p_lo) and (c_lo % 8 == 0)):
             if p_hi > p_lo:
-                mp_parent += self._ops.apply_m2m_complete_morton(
-                    mp_child, child_level
+                res = self._ops.apply_complete_morton(
+                    c_arr if upward else p_arr, c_lev, upward=upward
                 )
+                (p_arr if upward else c_arr).__iadd__(res)
             return 0, 0
-
-        # General path (adaptive trees or non-power-of-2 rank boundaries)
-        parents_c = geom.level_parent_pos[child_level]
-        octs_c = geom.level_child_octant[child_level]
-
-        # 1. Local children whose parent is owned locally
-        if c_hi > c_lo:
-            owned_parents_c = parents_c[c_lo:c_hi]
-            is_local_p = (owned_parents_c >= p_lo) & (owned_parents_c < p_hi)
-            loc_idx = np.flatnonzero(is_local_p)
-            if loc_idx.size > 0:
-                contrib = self._ops.apply_m2m_octant_batch(
-                    mp_child[loc_idx],
-                    octs_c[c_lo + loc_idx],
-                    child_level,
-                )
-                p_dest = owned_parents_c[loc_idx] - p_lo
-                np.add.at(mp_parent, p_dest, contrib)
-
-        # 2. Cross-rank boundary parent contributions (non-blocking)
-        if not h_sched.has_cross_rank_traffic:
-            return 0, 0
-
-        send_map: dict[int, np.ndarray] = {}
-        recv_map: dict[int, np.ndarray] = {}
-        tag_send: dict[int, int] = {}
-        tag_recv: dict[int, int] = {}
-
-        for peer in h_sched.remote_parent_peers:
-            p_gids = h_sched.remote_parent_global_ids[peer]
-            c_loc = h_sched.remote_parent_child_local[peer]
-            c_oct = h_sched.remote_parent_child_octant[peer]
-            contrib = self._ops.apply_m2m_octant_batch(
-                mp_child[c_loc], c_oct, child_level
+        par_c, oct_c = geom.level_parent_pos[c_lev], geom.level_child_octant[c_lev]
+        s_map: dict[int, np.ndarray] = {}
+        r_map: dict[int, np.ndarray] = {}
+        reqs: list[MPIRequest] = []
+        if not upward and h.has_cross_rank_traffic:
+            lids = h.remote_child_parent_local_ids
+            s_map = {p: np.ascontiguousarray(p_arr[lids[p]])
+                     for p in h.remote_child_peers}
+            rc = {p: int(h.remote_parent_global_ids[p].size)
+                  for p in h.remote_parent_peers}
+            r_map, reqs = _post_hierarchy_maps(
+                comm, s_map, rc, self.n_modes, self.dtype,
+                h.tags_l2l_send, h.tags_l2l_recv, tag_off,
             )
-            p_of_c = parents_c[c_lo + c_loc]
-            slot = np.searchsorted(p_gids, p_of_c)
-            sbuf = np.zeros((p_gids.size, self.n_modes), dtype=self.dtype)
-            np.add.at(sbuf, slot, contrib)
-            send_map[peer] = sbuf
-            tag_send[peer] = tag_offset + h_sched.tags_m2m_send[peer]
-            bytes_sent += int(sbuf.nbytes)
-
-        for peer in h_sched.remote_child_peers:
-            n_p = int(h_sched.remote_child_parent_global_ids[peer].size)
-            rbuf = np.empty((n_p, self.n_modes), dtype=self.dtype)
-            recv_map[peer] = rbuf
-            tag_recv[peer] = tag_offset + h_sched.tags_m2m_recv[peer]
-            bytes_recv += int(rbuf.nbytes)
-
-        reqs = comm.neighbor_alltoallv(
-            send_map,
-            recv_map,
-            tag_map_send=tag_send,
-            tag_map_recv=tag_recv,
-        )
-        comm.waitall(reqs)
-
-        for peer in h_sched.remote_child_peers:
-            p_lids = h_sched.remote_child_parent_local_ids[peer]
-            mp_parent[p_lids] += recv_map[peer]
-
-        return bytes_sent, bytes_recv
-
-    def _downward_l2l_level(
-        self,
-        comm: MPICommAdapter,
-        child_level: int,
-        loc_parent: np.ndarray,
-        loc_child: np.ndarray,
-        tag_offset: int,
-    ) -> tuple[int, int]:
-        """Propagate L2L from *child_level - 1* into *child_level* across ranks."""
-        part = self.plan.partition
-        geom = part.geometry
-        r = self.plan.rank
-        p_lev = child_level - 1
-        c_lo, c_hi = part.owned_range(child_level, r)
-        p_lo, p_hi = part.owned_range(p_lev, r)
-        h_sched = self.plan.hierarchy_schedules[child_level]
-
-        bytes_sent = 0
-        bytes_recv = 0
-
-        if (
-            geom.is_uniform
-            and not h_sched.has_cross_rank_traffic
-            and (c_hi - c_lo) == 8 * (p_hi - p_lo)
-            and (c_lo % 8 == 0)
-        ):
-            if p_hi > p_lo:
-                loc_child += self._ops.apply_l2l_complete_morton(
-                    loc_parent, child_level
-                )
-            return 0, 0
-
-        parents_c = geom.level_parent_pos[child_level]
-        octs_c = geom.level_child_octant[child_level]
-
-        # Post cross-rank parent-local receives/sends before local L2L
-        send_map: dict[int, np.ndarray] = {}
-        recv_map: dict[int, np.ndarray] = {}
-        tag_send: dict[int, int] = {}
-        tag_recv: dict[int, int] = {}
-
-        if h_sched.has_cross_rank_traffic:
-            for peer in h_sched.remote_child_peers:
-                p_lids = h_sched.remote_child_parent_local_ids[peer]
-                sbuf = np.ascontiguousarray(loc_parent[p_lids])
-                send_map[peer] = sbuf
-                tag_send[peer] = tag_offset + h_sched.tags_l2l_send[peer]
-                bytes_sent += int(sbuf.nbytes)
-            for peer in h_sched.remote_parent_peers:
-                n_p = int(h_sched.remote_parent_global_ids[peer].size)
-                rbuf = np.empty((n_p, self.n_modes), dtype=self.dtype)
-                recv_map[peer] = rbuf
-                tag_recv[peer] = tag_offset + h_sched.tags_l2l_recv[peer]
-                bytes_recv += int(rbuf.nbytes)
-            reqs = comm.neighbor_alltoallv(
-                send_map,
-                recv_map,
-                tag_map_send=tag_send,
-                tag_map_recv=tag_recv,
-            )
-        else:
-            reqs = []
-
-        # Local owned children whose parent is owned locally
         if c_hi > c_lo:
-            owned_parents_c = parents_c[c_lo:c_hi]
-            is_local_p = (owned_parents_c >= p_lo) & (owned_parents_c < p_hi)
-            loc_idx = np.flatnonzero(is_local_p)
-            if loc_idx.size > 0:
-                p_src = owned_parents_c[loc_idx] - p_lo
-                loc_child[loc_idx] += self._ops.apply_l2l_octant_batch(
-                    loc_parent[p_src],
-                    octs_c[c_lo + loc_idx],
-                    child_level,
+            own_p = par_c[c_lo:c_hi]
+            if (loc := np.flatnonzero((own_p >= p_lo) & (own_p < p_hi))).size:
+                src = c_arr[loc] if upward else p_arr[own_p[loc] - p_lo]
+                val = self._ops.apply_octant_batch(
+                    src, oct_c[c_lo + loc], c_lev, upward=upward
                 )
-
-        if reqs:
+                if upward:
+                    np.add.at(p_arr, own_p[loc] - p_lo, val)
+                else:
+                    c_arr[loc] += val
+        if not h.has_cross_rank_traffic:
+            return 0, 0
+        if upward:
+            for p in h.remote_parent_peers:
+                pg = h.remote_parent_global_ids[p]
+                cl = h.remote_parent_child_local[p]
+                c = self._ops.apply_octant_batch(
+                    c_arr[cl], h.remote_parent_child_octant[p], c_lev, upward=True
+                )
+                sb = np.zeros((pg.size, self.n_modes), self.dtype)
+                np.add.at(sb, np.searchsorted(pg, par_c[c_lo + cl]), c)
+                s_map[p] = sb
+            rc = {p: int(h.remote_child_parent_global_ids[p].size)
+                  for p in h.remote_child_peers}
+            r_map, reqs = _post_hierarchy_maps(
+                comm, s_map, rc, self.n_modes, self.dtype,
+                h.tags_m2m_send, h.tags_m2m_recv, tag_off,
+            )
             comm.waitall(reqs)
-            for peer in h_sched.remote_parent_peers:
-                p_gids = h_sched.remote_parent_global_ids[peer]
-                c_loc = h_sched.remote_parent_child_local[peer]
-                c_oct = h_sched.remote_parent_child_octant[peer]
-                p_of_c = parents_c[c_lo + c_loc]
-                slot = np.searchsorted(p_gids, p_of_c)
-                loc_child[c_loc] += self._ops.apply_l2l_octant_batch(
-                    recv_map[peer][slot], c_oct, child_level
+            for p in h.remote_child_peers:
+                p_arr[h.remote_child_parent_local_ids[p]] += r_map[p]
+        elif reqs:
+            comm.waitall(reqs)
+            for p in h.remote_parent_peers:
+                cl = h.remote_parent_child_local[p]
+                sl = np.searchsorted(h.remote_parent_global_ids[p], par_c[c_lo + cl])
+                c_arr[cl] += self._ops.apply_octant_batch(
+                    r_map[p][sl], h.remote_parent_child_octant[p],
+                    c_lev, upward=False,
                 )
-
-        return bytes_sent, bytes_recv
+        return (sum(int(b.nbytes) for b in s_map.values()),
+                sum(int(b.nbytes) for b in r_map.values()))
 
     def exchange_list1_collar(
-        self,
-        comm: Any,
-        local_leaf_values: np.ndarray,
-        *,
-        tag_base: int = 80_000,
+        self, comm: Any, local_leaf_values: np.ndarray, *, tag_base: int = 80_000
     ) -> tuple[np.ndarray, int, int]:
-        """Exchange remote List-1 ghost leaf values using non-blocking MPI.
-
-        Returns ``(collar_values, bytes_sent, bytes_recv)`` where
-        ``collar_values`` has leading dimension ``len(collar_global_leaves)``
-        aligned with ``plan.list1_plan.collar_global_leaves``.
-        """
-        if self.plan.list1_plan is None:
+        """Exchange remote List-1 ghost leaf values using non-blocking MPI."""
+        if (l1 := self.plan.list1_plan) is None:
+            raise ValueError("List-1 collar plan not built; pass include_list1=True")
+        adapter, arr = auto_mpi_comm(comm), np.ascontiguousarray(local_leaf_values)
+        if arr.shape[0] != (n_own := l1.owned_leaf_end - l1.owned_leaf_start):
             raise ValueError(
-                "List-1 collar plan not built; pass include_list1=True"
+                f"rank {self.plan.rank}: got {arr.shape[0]}, expected {n_own}"
             )
-        adapter = auto_mpi_comm(comm)
-        l1 = self.plan.list1_plan
-        arr = np.ascontiguousarray(local_leaf_values)
-        n_own = l1.owned_leaf_end - l1.owned_leaf_start
-        if arr.shape[0] != n_own:
-            raise ValueError(
-                f"rank {self.plan.rank}: local_leaf_values has {arr.shape[0]} "
-                f"leaves, expected {n_own}"
-            )
-        tail = arr.shape[1:]
-        sched = l1.collar_schedule
-        send_map: dict[int, np.ndarray] = {}
-        recv_map: dict[int, np.ndarray] = {}
-        tag_send: dict[int, int] = {}
-        tag_recv: dict[int, int] = {}
-        bytes_sent = 0
-        bytes_recv = 0
-
-        for peer in sched.send_peers:
-            sbuf = np.ascontiguousarray(arr[sched.send_local_indices[peer]])
-            send_map[peer] = sbuf
-            tag_send[peer] = tag_base + sched.tags_send[peer]
-            bytes_sent += int(sbuf.nbytes)
-        for peer in sched.recv_peers:
-            rbuf = np.empty((sched.recv_counts[peer], *tail), dtype=arr.dtype)
-            recv_map[peer] = rbuf
-            tag_recv[peer] = tag_base + sched.tags_recv[peer]
-            bytes_recv += int(rbuf.nbytes)
-
-        reqs = adapter.neighbor_alltoallv(
-            send_map,
-            recv_map,
-            tag_map_send=tag_send,
-            tag_map_recv=tag_recv,
+        rmap, reqs, bs, br, _, _ = _post_collar_exchange(
+            adapter, arr, l1.collar_schedule, tag_base
         )
         adapter.waitall(reqs)
-
-        collar = np.empty((l1.collar_global_leaves.size, *tail), dtype=arr.dtype)
-        for peer in sched.recv_peers:
-            collar[sched.recv_ghost_slots[peer]] = recv_map[peer]
-        return collar, bytes_sent, bytes_recv
+        return _unpack_collar(
+            rmap, l1.collar_schedule, int(l1.collar_global_leaves.size),
+            arr.shape[1:], arr.dtype,
+        ), bs, br
 
     def evaluate(
-        self,
-        comm: Any,
-        local_leaf_weights: np.ndarray,
-        *,
-        overlap: bool = True,
-        tag_base: int = 0,
+        self, comm: Any, local_leaf_weights: np.ndarray, *,
+        overlap: bool = True, tag_base: int = 0,
     ) -> DistributedFMMResult:
-        """Evaluate the distributed 3D FMM far-field potential on ``comm.rank``.
-
-        Parameters
-        ----------
-        comm
-            An :class:`MPICommAdapter`, ``loopty.pipeline.mpi.MPICommAdapter``,
-            ``mpi4py.MPI.Comm``, or ``None`` (auto-detected).
-        local_leaf_weights
-            Array of shape ``(n_owned_leaves, quad_order**3)`` containing
-            quadrature-weighted source densities on this rank's owned leaves in
-            global Morton leaf order.
-        overlap
-            When ``True`` (default), overlaps local interior M2L computation
-            (``owned -> owned``) with non-blocking ``irecv`` / ``isend`` of
-            remote List-2 collars. Setting ``False`` waits for collars before
-            running interior + boundary M2L (useful for overlap ablation).
-        tag_base
-            Optional base offset added to deterministic MPI message tags.
-        """
-        t_total0 = time.perf_counter()
-        adapter = auto_mpi_comm(comm)
-        part = self.plan.partition
+        """Evaluate the distributed 3D FMM far-field potential on ``comm.rank``."""
+        t_tot0 = clk = time.perf_counter()
+        def _lap() -> float:
+            nonlocal clk
+            now = time.perf_counter()
+            dt, clk = now - clk, now
+            return dt
+        adapter, part, r = auto_mpi_comm(comm), self.plan.partition, self.plan.rank
         geom = part.geometry
-        r = self.plan.rank
         if adapter.rank != r or adapter.size != part.comm_size:
             raise ValueError(
-                f"comm (rank={adapter.rank}, size={adapter.size}) does not match "
-                f"plan (rank={r}, size={part.comm_size})"
+                f"comm {adapter.rank}/{adapter.size} != plan {r}/{part.comm_size}"
             )
-
         lf_lo, lf_hi = part.owned_leaf_range(r)
-        n_own_leaves = lf_hi - lf_lo
-        n_q = self.quad_order**3
-        w_loc = np.ascontiguousarray(local_leaf_weights, dtype=self.dtype)
-        if w_loc.shape != (n_own_leaves, n_q):
-            raise ValueError(
-                f"rank {r}: local_leaf_weights shape {w_loc.shape!r} != "
-                f"expected ({n_own_leaves}, {n_q})"
+        n_lf, n_q = lf_hi - lf_lo, self.quad_order**3
+        w_loc = np.ascontiguousarray(local_leaf_weights, self.dtype)
+        if w_loc.shape != (n_lf, n_q):
+            raise ValueError(f"rank {r}: shape {w_loc.shape!r} != ({n_lf}, {n_q})")
+        mp = {lv: np.zeros((part.owned_range(lv, r)[1] - part.owned_range(lv, r)[0],
+                            self.n_modes), self.dtype) for lv in range(geom.nlevels)}
+        loc = {lv: np.zeros_like(a) for lv, a in mp.items()}
+        lf_levs = geom.leaf_levels[lf_lo:lf_hi]
+        lf_pos = geom.leaf_pos_in_level[lf_lo:lf_hi]
+        lf_by_lv = [(lv, idx, lf_pos[idx] - part.owned_range(lv, r)[0])
+                    for lv in range(geom.nlevels)
+                    if (idx := np.flatnonzero(lf_levs == lv)).size]
+        _lap()
+        for lv, idx, bl in lf_by_lv:
+            mp[lv][bl] = self._ops.apply_p2m(w_loc[idx], lv)
+        t_p2m, b_s, b_r = _lap(), 0, 0
+        for clv in range(geom.max_level, 2, -1):
+            bs, br = self._transfer_hierarchy(
+                adapter, clv, mp[clv], mp[clv - 1], tag_base, upward=True
             )
-
-        # Allocate per-level owned multipoles and locals
-        mp_by_lev: dict[int, np.ndarray] = {}
-        loc_by_lev: dict[int, np.ndarray] = {}
-        n_owned_boxes = 0
-        for lev in range(geom.nlevels):
-            lo, hi = part.owned_range(lev, r)
-            n_own = hi - lo
-            n_owned_boxes += n_own
-            mp_by_lev[lev] = np.zeros((n_own, self.n_modes), dtype=self.dtype)
-            loc_by_lev[lev] = np.zeros((n_own, self.n_modes), dtype=self.dtype)
-
-        # ------------------------------------------------------------------
-        # Stage 1: Upward P2M on owned leaves
-        # ------------------------------------------------------------------
-        t_p2m0 = time.perf_counter()
-        owned_lf_levs = geom.leaf_levels[lf_lo:lf_hi]
-        owned_lf_pos = geom.leaf_pos_in_level[lf_lo:lf_hi]
-        for lev in range(geom.nlevels):
-            idx = np.flatnonzero(owned_lf_levs == lev)
-            if idx.size == 0:
-                continue
-            lo, _ = part.owned_range(lev, r)
-            box_loc = owned_lf_pos[idx] - lo
-            mp_by_lev[lev][box_loc] = self._ops.apply_p2m(w_loc[idx], lev)
-        t_p2m = time.perf_counter() - t_p2m0
-
-        # ------------------------------------------------------------------
-        # Stage 2: Upward M2M (bottom-up max_level -> 2)
-        # ------------------------------------------------------------------
-        t_m2m0 = time.perf_counter()
-        bytes_sent = 0
-        bytes_recv = 0
-        # No List-2 interactions exist at levels 0 and 1, so upward M2M only
-        # needs to reach level 2 (or level 1 if adaptive leaves sit at level 1).
-        min_up_lev = 2
-        for c_lev in range(geom.max_level, min_up_lev, -1):
-            bs, br = self._upward_m2m_level(
-                adapter,
-                c_lev,
-                mp_by_lev[c_lev],
-                mp_by_lev[c_lev - 1],
-                tag_base,
+            b_s, b_r = b_s + bs, b_r + br
+        t_m2m = _lap()
+        t_pk = t_po = t_in = t_wt = t_un = t_bd = 0.0
+        m2l_bs = m2l_br = n_col = n_ip = n_bp = 0
+        for lv in range(2, geom.nlevels):
+            lp = self.plan.level_plans[lv]
+            n_col, n_ip, n_bp = (n_col + lp.n_collar, n_ip + lp.n_interior_pairs,
+                                 n_bp + lp.n_boundary_pairs)
+            rmap, reqs, bs, br, tp, tpo = _post_collar_exchange(
+                adapter, mp[lv], lp.collar_schedule, tag_base
             )
-            bytes_sent += bs
-            bytes_recv += br
-        t_m2m = time.perf_counter() - t_m2m0
-
-        # ------------------------------------------------------------------
-        # Stage 3: Overlapped Per-Level List-2 M2L (levels 2 .. max_level)
-        # ------------------------------------------------------------------
-        t_pack = 0.0
-        t_post = 0.0
-        t_int_comp = 0.0
-        t_wait = 0.0
-        t_unpack = 0.0
-        t_bnd_comp = 0.0
-        m2l_bytes_sent = 0
-        m2l_bytes_recv = 0
-        n_collar_boxes = 0
-        n_int_pairs = 0
-        n_bnd_pairs = 0
-
-        for lev in range(2, geom.nlevels):
-            lp = self.plan.level_plans[lev]
-            sched = lp.collar_schedule
-            mp_own = mp_by_lev[lev]
-            loc_own = loc_by_lev[lev]
-            n_collar_boxes += lp.n_collar
-            n_int_pairs += lp.n_interior_pairs
-            n_bnd_pairs += lp.n_boundary_pairs
-
-            # 3a. Pack remote send slabs and allocate recv buffers
-            t0 = time.perf_counter()
-            send_map: dict[int, np.ndarray] = {}
-            recv_map: dict[int, np.ndarray] = {}
-            tag_send: dict[int, int] = {}
-            tag_recv: dict[int, int] = {}
-            for peer in sched.send_peers:
-                sbuf = np.ascontiguousarray(
-                    mp_own[sched.send_local_indices[peer]]
-                )
-                send_map[peer] = sbuf
-                tag_send[peer] = tag_base + sched.tags_send[peer]
-                m2l_bytes_sent += int(sbuf.nbytes)
-            for peer in sched.recv_peers:
-                rbuf = np.empty(
-                    (sched.recv_counts[peer], self.n_modes), dtype=self.dtype
-                )
-                recv_map[peer] = rbuf
-                tag_recv[peer] = tag_base + sched.tags_recv[peer]
-                m2l_bytes_recv += int(rbuf.nbytes)
-            t_pack += time.perf_counter() - t0
-
-            # 3b. Post non-blocking Irecv + Isend
-            t0 = time.perf_counter()
-            reqs = adapter.neighbor_alltoallv(
-                send_map,
-                recv_map,
-                tag_map_send=tag_send,
-                tag_map_recv=tag_recv,
-            )
-            t_post += time.perf_counter() - t0
-
-            # 3c. Overlap interior M2L (owned -> owned) while messages fly!
-            if overlap and lp.n_interior_pairs > 0:
-                t0 = time.perf_counter()
-                self._ops.apply_m2l_cones(
-                    mp_own, lp.interior_cone_csrs, loc_own, lev
-                )
-                t_int_comp += time.perf_counter() - t0
-
-            # 3d. Wait for all List-2 collar transfers
-            t0 = time.perf_counter()
+            m2l_bs += bs
+            m2l_br += br
+            t_pk += tp
+            t_po += tpo
+            _lap()
+            if overlap and lp.n_interior_pairs:
+                self._ops.apply_m2l_cones(mp[lv], lp.interior_cone_csrs, loc[lv], lv)
+                t_in += _lap()
             adapter.waitall(reqs)
-            t_wait += time.perf_counter() - t0
-
-            # 3e. Unpack received remote collar multipoles
-            t0 = time.perf_counter()
-            mp_collar = np.empty((lp.n_collar, self.n_modes), dtype=self.dtype)
-            for peer in sched.recv_peers:
-                mp_collar[sched.recv_ghost_slots[peer]] = recv_map[peer]
-            t_unpack += time.perf_counter() - t0
-
-            # 3f. Compute boundary M2L (collar -> owned) [and interior if !overlap]
-            t0 = time.perf_counter()
-            if not overlap and lp.n_interior_pairs > 0:
-                self._ops.apply_m2l_cones(
-                    mp_own, lp.interior_cone_csrs, loc_own, lev
-                )
-            if lp.n_boundary_pairs > 0:
-                self._ops.apply_m2l_cones(
-                    mp_collar, lp.boundary_cone_csrs, loc_own, lev
-                )
-            t_bnd_comp += time.perf_counter() - t0
-
-        bytes_sent += m2l_bytes_sent
-        bytes_recv += m2l_bytes_recv
-
-        # ------------------------------------------------------------------
-        # Stage 4: Downward L2L (top-down 2 -> max_level)
-        # ------------------------------------------------------------------
-        t_l2l0 = time.perf_counter()
-        for c_lev in range(min_up_lev + 1, geom.nlevels):
-            bs, br = self._downward_l2l_level(
-                adapter,
-                c_lev,
-                loc_by_lev[c_lev - 1],
-                loc_by_lev[c_lev],
-                tag_base,
+            t_wt += _lap()
+            mp_col = _unpack_collar(
+                rmap, lp.collar_schedule, lp.n_collar, (self.n_modes,), self.dtype
             )
-            bytes_sent += bs
-            bytes_recv += br
-        t_l2l = time.perf_counter() - t_l2l0
-
-        # ------------------------------------------------------------------
-        # Stage 5: Downward L2P on owned leaves
-        # ------------------------------------------------------------------
-        t_l2p0 = time.perf_counter()
-        pot_loc = np.zeros((n_own_leaves, n_q), dtype=self.dtype)
-        for lev in range(geom.nlevels):
-            idx = np.flatnonzero(owned_lf_levs == lev)
-            if idx.size == 0:
-                continue
-            lo, _ = part.owned_range(lev, r)
-            box_loc = owned_lf_pos[idx] - lo
-            pot_loc[idx] = self._ops.apply_l2p(loc_by_lev[lev][box_loc], lev)
-        t_l2p = time.perf_counter() - t_l2p0
-
-        t_total = time.perf_counter() - t_total0
-        used_loopty = bool(
-            getattr(adapter, "uses_loopty_mpi", False)
-            or isinstance(adapter, _LooptyCommBridge)
-        )
-        overlap_ratio = (
-            _compute_overlap_ratio(
-                t_int_comp, t_wait, m2l_bytes_sent, m2l_bytes_recv
+            t_un += _lap()
+            if not overlap and lp.n_interior_pairs:
+                self._ops.apply_m2l_cones(mp[lv], lp.interior_cone_csrs, loc[lv], lv)
+            if lp.n_boundary_pairs:
+                self._ops.apply_m2l_cones(mp_col, lp.boundary_cone_csrs, loc[lv], lv)
+            t_bd += _lap()
+        b_s, b_r = b_s + m2l_bs, b_r + m2l_br
+        for clv in range(3, geom.nlevels):
+            bs, br = self._transfer_hierarchy(
+                adapter, clv, loc[clv], loc[clv - 1], tag_base, upward=False
             )
-            if overlap
-            else 0.0
-        )
-
-        n_l1_collar = (
-            int(self.plan.list1_plan.collar_global_leaves.size)
-            if self.plan.list1_plan is not None
-            else 0
-        )
+            b_s, b_r = b_s + bs, b_r + br
+        t_l2l, pot = _lap(), np.zeros((n_lf, n_q), self.dtype)
+        for lv, idx, bl in lf_by_lv:
+            pot[idx] = self._ops.apply_l2p(loc[lv][bl], lv)
+        t_l2p = _lap()
+        used_lm = bool(getattr(adapter, "uses_loopty_mpi", False)
+                       or isinstance(adapter, MPICommAdapter))
+        n_l1 = (int(self.plan.list1_plan.collar_global_leaves.size)
+                if self.plan.list1_plan is not None else 0)
+        ov_r = _compute_overlap_ratio(t_in, t_wt, m2l_bs, m2l_br) if overlap else 0.0
         stats = DistributedFMMStats(
-            rank=r,
-            comm_size=part.comm_size,
-            engine_kind=self.engine_kind,
-            kernel_type=self.kernel_type,
-            overlap_enabled=bool(overlap),
-            used_loopty_mpi=used_loopty,
-            n_owned_leaves=n_own_leaves,
-            n_owned_boxes=n_owned_boxes,
-            n_list2_collar_boxes=n_collar_boxes,
-            n_list1_collar_leaves=n_l1_collar,
-            n_interior_m2l_pairs=n_int_pairs,
-            n_boundary_m2l_pairs=n_bnd_pairs,
-            t_p2m=t_p2m,
-            t_m2m=t_m2m,
-            t_m2l_pack=t_pack,
-            t_m2l_comm_post=t_post,
-            t_m2l_interior=t_int_comp,
-            t_m2l_wait=t_wait,
-            t_m2l_unpack=t_unpack,
-            t_m2l_boundary=t_bnd_comp,
-            t_l2l=t_l2l,
-            t_l2p=t_l2p,
-            t_total=t_total,
-            bytes_sent=bytes_sent,
-            bytes_recv=bytes_recv,
-            overlap_ratio=overlap_ratio,
+            r, part.comm_size, self.engine_kind, self.kernel_type, bool(overlap),
+            used_lm, n_lf, sum(int(a.shape[0]) for a in mp.values()), n_col, n_l1,
+            n_ip, n_bp, t_p2m, t_m2m, t_pk, t_po, t_in, t_wt, t_un, t_bd, t_l2l,
+            t_l2p, time.perf_counter() - t_tot0, b_s, b_r, ov_r,
         )
-        return DistributedFMMResult(local_potentials=pot_loc, stats=stats)
+        return DistributedFMMResult(local_potentials=pot, stats=stats)
