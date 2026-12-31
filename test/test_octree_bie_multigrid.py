@@ -3111,9 +3111,25 @@ def test_g4_2d_vector_aniso_and_complex_c99_sgs_parity() -> None:
             lambda v, _a=a_v: _a @ v, rhs_2v, preconditioner=mg_c, tol=1e-10
         )
         assert res_v.converged and res_v.n_iterations <= 22
+    # Vector from_matrix exact_galerkin + RCIP vector rejection guard
+    mg_vm = OctreeBIEMultigrid.from_matrix(
+        a_v, nodes=pts, spec=sp_nv, normals=nrm, weights=wts,
+        config=OctreeMultigridConfig(
+            poly_degree=2, max_leaf_nodes=16, max_bottom_dofs=32,
+            list2_mode="exact_galerkin",
+        ),
+    )
+    assert mg_vm.stats.galerkin_nesting_err < 1e-13
+    with pytest.raises(ValueError, match="scalar PDEs only"):
+        OctreeBIEMultigrid.from_matrix(
+            a_v, nodes=pts, spec=sp_nv, weights=wts,
+            r_rcip_blocks=[(np.arange(4, dtype=np.int64), np.eye(4))],
+        )
 
     # 2. 2D Anisotropic Diffusion: conormal DLP identity + C99 vs Python parity
     sp_an2 = MultigridKernelSpec(family="anisotropic_diffusion", dim=2)
+    k_an2_int = eval_multigrid_dl_kernel(x_int, pts, nrm, sp_an2) * wts[None, :]
+    assert float(np.max(np.abs(np.sum(k_an2_int, axis=1) + 1.0))) < 1e-13
     k_an2 = eval_multigrid_dl_kernel(pts, pts, nrm, sp_an2) * wts[None, :]
     # Diagonal curvature term makes (1/2 I + K_A) exact on constants; smooth off-diag
     a_an2 = 0.5 * np.eye(n_c) + k_an2

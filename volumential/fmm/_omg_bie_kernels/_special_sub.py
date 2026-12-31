@@ -165,20 +165,29 @@ def _omg_eval_scalar_greens_sub(
     out4[1] = 0.0
     out4[2] = 0.0
     out4[3] = 0.0
-    r2 = dx * dx + dy * dy + dz * dz
-    if r2 > 1e-28:
+    if family_code == 3:
         if dim == 3:
-            if family_code == 3:
-                qx = a_inv[0] * dx + a_inv[1] * dy + a_inv[2] * dz
-                qy = a_inv[3] * dx + a_inv[4] * dy + a_inv[5] * dz
-                qz = a_inv[6] * dx + a_inv[7] * dy + a_inv[8] * dz
-                q = dx * qx + dy * qy + dz * qz
-                if q > 1e-28:
-                    inv_sq = 1.0 / math.sqrt(q)
-                    out4[0] = aniso_pref * inv_sq
-                    out4[2] = aniso_pref * inv_sq / q
-            else:
-                r = math.sqrt(r2)
+            qx = a_inv[0] * dx + a_inv[1] * dy + a_inv[2] * dz
+            qy = a_inv[3] * dx + a_inv[4] * dy + a_inv[5] * dz
+            qz = a_inv[6] * dx + a_inv[7] * dy + a_inv[8] * dz
+            q = dx * qx + dy * qy + dz * qz
+            if q > 1e-28:
+                inv_sq = 1.0 / math.sqrt(q)
+                out4[0] = aniso_pref * inv_sq
+                out4[2] = aniso_pref * inv_sq / q
+        else:
+            q = (
+                dx * (a_inv[0] * dx + a_inv[1] * dy)
+                + dy * (a_inv[2] * dx + a_inv[3] * dy)
+            )
+            if q > 1e-28:
+                out4[0] = -0.5 * aniso_pref * math.log(q)
+                out4[2] = aniso_pref / q
+    else:
+        r2 = dx * dx + dy * dy + dz * dz
+        if r2 > 1e-28:
+            r = math.sqrt(r2)
+            if dim == 3:
                 base = inv_4pi / r
                 if family_code == 0:
                     out4[0] = base
@@ -197,17 +206,7 @@ def _omg_eval_scalar_greens_sub(
                     b3 = base / r2
                     out4[2] = b3 * (ck + kr * sk)
                     out4[3] = b3 * (sk - kr * ck)
-        elif family_code == 3:
-            q = (
-                dx * (a_inv[0] * dx + a_inv[1] * dy)
-                + dy * (a_inv[2] * dx + a_inv[3] * dy)
-            )
-            if q > 1e-28:
-                out4[0] = -0.5 * aniso_pref * math.log(q)
-                out4[2] = aniso_pref / q
-        else:
-            r = math.sqrt(r2)
-            if family_code == 0:
+            elif family_code == 0:
                 out4[0] = -math.log(r) * inv_2pi
                 out4[2] = inv_2pi / r2
             elif family_code == 1:

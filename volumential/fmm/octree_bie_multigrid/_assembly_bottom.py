@@ -265,11 +265,12 @@ def _run_stage5_and_6_bottom(st: _AssemblyState) -> Any:
                 obj._apply_hat_fine_smoother if st.use_hat
                 else obj._apply_leaf_smoother
             )
+            leaf_dir: Any = "sym" if st.use_hat else s_dir
             obj._leaf_sym_omega = est_fn(
                 obj.n_fine_dofs,
                 lambda x_p: (obj._sqrt_w
                 * fmv(obj._inv_sqrt_w * x_p[obj._dof_inv_perm]))[obj._dof_perm],
-                lambda x_p, _f=sf_fn, _d=s_dir: _f(x_p, direction=_d, omega=1.0),
+                lambda x_p, _f=sf_fn, _d=leaf_dir: _f(x_p, direction=_d, omega=1.0),
                 float(cfg.omega), max_steps=12, seed=1728,
             )
 

@@ -153,6 +153,10 @@ def apply_vec_list2_matrix_free(
     self: Any, lv: OrthonormalBoxLevel, u_lev: np.ndarray
 ) -> np.ndarray:
     """Apply 2D/3D vector List-2 interaction matrix-free via box skeletons."""
+    if np.iscomplexobj(u_lev):
+        return apply_vec_list2_matrix_free(
+            self, lv, np.real(u_lev)
+        ) + 1j * apply_vec_list2_matrix_free(self, lv, np.imag(u_lev))
     n_b, r_pad, s_pad, d = lv.n_boxes, lv.r_pad, lv.s_pad, self.spec.dim
     out = np.zeros((n_b, r_pad), dtype=np.float64)
     n_pairs = int(lv.list2_tgt.size)
@@ -436,6 +440,8 @@ def apply_level_operator(self: Any, lev: int, u_lev: np.ndarray) -> np.ndarray:
             l12_out)
         return l12_out + loc
     near = (l_base.list1_bsr @ u_lev.ravel()).reshape(l_base.n_boxes, l_base.r_pad)
+    if lev == n_levs - 1:
+        return near + loc
     return near + _l2_at(lev, u_lev) + loc
 
 

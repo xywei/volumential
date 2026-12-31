@@ -205,19 +205,33 @@ def run_stage2_and_3_galerkin(st: _AssemblyState) -> None:
     mf_vec_l2_flags: list[bool] = []
 
     a_tilde_perm: np.ndarray | None = None
+    nc = st.n_comp
     if st.exact_galerkin_matrix is not None and cfg.list2_mode == "exact_galerkin":
-        a_p = st.exact_galerkin_matrix[np.ix_(tree.perm, tree.perm)].astype(dt,
-            copy=False)
-        a_mat = (st.sqrt_w_p[:, None] * a_p) * st.inv_sqrt_w_p[None,
-            :] if cfg.use_weight_scaling else a_p
+        dof_p = (
+            tree.perm
+            if nc == 1
+            else (
+                nc * tree.perm[:, None] + np.arange(nc, dtype=np.int64)[None, :]
+            ).ravel()
+        )
+        a_p = st.exact_galerkin_matrix[np.ix_(dof_p, dof_p)].astype(dt, copy=False)
+        sw_d = st.sqrt_w_p if nc == 1 else np.repeat(st.sqrt_w_p, nc)
+        isw_d = st.inv_sqrt_w_p if nc == 1 else np.repeat(st.inv_sqrt_w_p, nc)
+        a_mat = (
+            (sw_d[:, None] * a_p) * isw_d[None, :]
+            if cfg.use_weight_scaling
+            else a_p
+        )
         a_tilde_perm = 0.5 * (a_mat + a_mat.T) if st.sym_enforce else a_mat
 
     fine_to_lev_q: list[list[np.ndarray]] | None = None
     box_node_idx: list[list[np.ndarray]] = st.box_node_idx
     if a_tilde_perm is not None:
         fine_to_lev_q = [st.leaf_q_list]
-        box_node_idx = [[np.arange(int(tree.leaf_starts[b]),
-            int(tree.leaf_ends[b])) for b in range(st.n_leaves)]]
+        box_node_idx = [[
+            np.arange(nc * int(tree.leaf_starts[b]), nc * int(tree.leaf_ends[b]))
+            for b in range(st.n_leaves)
+        ]]
 
     lib_c_up = _get_mg_compiled_lib() if cfg.use_compiled_c else None
 

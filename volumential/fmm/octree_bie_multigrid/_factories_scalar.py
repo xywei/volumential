@@ -550,6 +550,8 @@ def build_from_matrix(
 
     r_leaf_blocks: list[np.ndarray] | None = None
     rcip_crosses = False
+    if r_rcip_blocks is not None and nc > 1:
+        raise ValueError("r_rcip_blocks is supported for scalar PDEs only")
     if r_rcip_blocks is not None and nc == 1:
         node_to_leaf = np.empty(n, dtype=np.int64)
         for b in range(tree.levels[0].n_boxes):
