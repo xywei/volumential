@@ -16,6 +16,8 @@ What matters is $\theta = |\text{parameter}| \cdot b$, with $b$ the box width.
 | $4 < \theta \le 8$ | to `1e-10`, with an order of up to 80 | order 28, faster in 3D |
 | $8 < \theta \le 16$ | to `1e-8` | use this one below `1e-8` |
 
+For $\theta$ up to 32 at `1e-10` without a window, see {ref}`unwindowed-per-target`.
+
 At a tolerance of `1e-10`, orders 3 and 4 and on one thread, an assembly took 0.02 to
 0.15 s in 3D at $\theta \le 4$ (the windowed one at its default order: 0.6 to 1.5 s),
 and 3 to 9 s at $\theta = 8$ (0.7 to 1.6 s).
@@ -133,6 +135,9 @@ $$
 
 ## Certificate and refusals
 
+This is about
+{func}`~volumential.tables.windowed_rke.assemble_unwindowed_parameterized_table`.
+
 The terms grow with $\theta$ and with the distance and cancel in the sum. That, not the
 expansion, limits the accuracy: the rounding error is about `1e-15` times the
 certificate's `condition_number`, the sum of the peaks of all parts over the largest
@@ -193,7 +198,116 @@ The limits were measured at orders 3 and 4, in 2D also 8, and checked at some ot
 2D the Yukawa table of order 2 is refused at $\theta = 8$ and `1e-10`, because its
 condition number is larger.
 
-A refusal means a smaller box, a looser tolerance or the windowed assembly.
+A refusal means a smaller box, a looser tolerance, the assembly of the next section or
+the windowed one.
+
+(unwindowed-per-target)=
+## Larger $\theta$: settings per target
+
+{func}`~volumential.tables.windowed_rke.assemble_unwindowed_per_target_table` is a second
+assembly without a window. It reaches `1e-10` for $\theta$ up to 32. You have to call it
+yourself: the assembly above and the table manager's automatic builder do not use it.
+
+```python
+from volumential.tables.windowed_rke import (
+    assemble_unwindowed_per_target_table, choose_unwindowed_per_target_parameters)
+
+choice = choose_unwindowed_per_target_parameters(
+    dim=2, kernel_type="Helmholtz", q_order=4, theta=24.0, tolerance=1e-10)
+print(choice.groups)  # (terms, Gauss order, number of targets) of each setting
+
+table, cert = assemble_unwindowed_per_target_table(
+    "tables.sqlite", dim=2, kernel_type="Helmholtz", q_order=4,
+    parameter=24.0, root_extent=1.0, tolerance=1e-10)
+print(cert["settings"], cert["a_priori_estimate"])
+```
+
+Two things differ from the assembly above.
+
+**Each target has its own setting.** The far targets are the ones where the terms cancel
+most, and they need no terms: beyond a distance of about $\ln(1/\varepsilon) / 4 n$ box
+widths, at $n$ Gauss nodes per axis and an accuracy $\varepsilon$, plain Gauss quadrature
+resolves the kernel. Every target gets the lowest order that is enough for it, without
+terms if possible. The nearer ones share one number of terms and one order.
+
+**A polynomial is taken out of the powers before they are stored.** At $\theta = 32$ the
+coefficient of the power $m = 5$ is about $10^{10}$ times the largest entry of the table,
+so rounding of its stored integral, and just as much of its Gauss sum, would ruin the
+result. But a Gauss rule with $n$ nodes integrates a polynomial in $r^2$ exactly if its
+degree $N$ in $r$ is at most $2n - q$, so one can be taken out of $r^{2m-1}$ or
+$r^{2m} \log r$ on both sides without a change of the table. The truncated Chebyshev
+series on $[0, D]$, with $D$ just beyond the farthest point of the box from any stored
+target, leaves a small rest, about $D^{2m} (2m - 1)! / N^{2m}$ in 2D, and nothing large
+cancels any more. In 2D the series is that of $x^{2m} \log x$ with $x = r / D$, which
+leaves $r^{2m} \log D$ to the Gauss rule. So the order must satisfy
+
+$$
+n \ge \tfrac12 (\max(N, 2 p_\star - 2) + q) \quad\text{in 2D}, \qquad
+n \ge \tfrac12 (N + q) \quad\text{in 3D},
+$$
+
+and the rule for the settings respects this. There are two stored sets, one with a small
+$N$ for orders below 20 and one with $N = 40 - q$, or one less, for orders from 20.
+
+Everything is in double precision. `mpmath` tabulates the rests, functions of one
+variable, when a set is first built.
+
+### Range
+
+| | |
+|---|---|
+| orders | 2 to 12 in 2D, 2 to 6 in 3D, odd ones included |
+| $\theta$ | up to 32 |
+| `tolerance` | from `1e-10` |
+| kernels | Yukawa and outgoing Helmholtz with a real parameter |
+
+Outside it both functions raise
+{class}`~volumential.tables.windowed_rke.RKEParameterRangeError`, or
+{exc}`NotImplementedError` for another kernel. There are no derivatives of the kernel, and
+no tolerance below `1e-10`: the stored targets are chosen for that one.
+
+### The estimate
+
+The rule estimates the error of each target from the aliasing error of the rest of the
+kernel, or from the Bernstein ellipse through the nearest singular point where no terms
+are used, and adds the error of resolving the wave and the rounding. The rounding part has
+the phase $\theta r$ of far targets and the distances to nodes next to the target, besides
+the stored and summed parts. The largest estimate over the targets is `a_priori_estimate`
+in the certificate; times `a_priori_safety_factor` (2) it is at most the tolerance.
+
+**This is an estimate, not a bound**, and unlike the assembly above this one compares
+nothing with a higher order. The formulas are leading orders. In 2,688 tables at every
+order of the range, both kernels, 28 values of $\theta$ per order from 0.01 to 32 (12 of
+them drawn at random) and tolerances of `1e-10`, `1e-8` and `1e-6`, the error of every
+entry was at most 0.39 times the table's estimate and 0.17 times the tolerance. For a
+single target it was at most 0.55 times its own estimate, where that is above `1e-13`. The
+reference was a separate quadrature of the kernel, good to about `1e-14`.
+
+### Storage and time
+
+The stored numbers serve both kernels, every parameter and every box size. They are in
+`<cache_path>.powers/` with the other terms.
+{func}`~volumential.tables.windowed_rke.build_unwindowed_per_target_terms` builds them all
+beforehand and returns their number of bytes. Against six plain powers, which is the most
+the assembly above can store:
+
+| | stored | against six powers at every target | against six powers at the same targets |
+|---|---:|---:|---:|
+| 2D, order 4 | 80 kB | 1.54 | 3.18 |
+| 2D, order 8 | 623 kB | 0.76 | 1.70 |
+| 3D, order 4 | 447 kB | 0.72 | 1.44 |
+| 3D, order 6 | 5.1 MB | 0.76 | 1.34 |
+
+The second count is the fair one for the format: it has the same targets on both sides.
+The first is smaller at higher orders only because targets that never need terms are not
+stored. Both include the tables of one variable (29 to 51 kB), which weigh most at low
+orders.
+
+There is **no speed gain** from the format. On one thread the first build took 1 to 5 s in
+2D, 24 s in 3D at order 4 and 90 s at order 6. After that, tables to `1e-10` took 0.01 to
+0.2 s in 2D at orders 4 and 8, and in 3D at order 4 0.2 to 1 s for $\theta$ from 4 to 16
+and 4 to 5 s at $\theta = 32$. At $\theta = 4$, where the assembly above works too, that
+one took 0.5 to 1.3 times as long.
 
 ## Related
 

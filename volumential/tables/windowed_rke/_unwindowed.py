@@ -358,10 +358,10 @@ def _automatic_terms(theta: float) -> int:
     return _AUTOMATIC_TERMS[-1][1]
 
 
-def _probe_positions(
+def _entry_targets(
     base: NearFieldInteractionTable, entry_ids: np.ndarray
-) -> np.ndarray:
-    """Positions of the entries whose target is in or next to the source box."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """The targets of the entries, as rows, and the row of each entry."""
     n_pairs, n_q = int(base.n_pairs), int(base.n_q_points)
     rows, inverse = np.unique(
         (entry_ids // n_pairs) * n_q + (entry_ids % n_pairs) % n_q,
@@ -370,6 +370,14 @@ def _probe_positions(
     targets = np.array(
         [base.find_target_point(int(r % n_q), int(r // n_q)) for r in rows]
     )
+    return targets, inverse
+
+
+def _probe_positions(
+    base: NearFieldInteractionTable, entry_ids: np.ndarray
+) -> np.ndarray:
+    """Positions of the entries whose target is in or next to the source box."""
+    targets, inverse = _entry_targets(base, entry_ids)
     offset = targets - np.clip(targets, 0.0, 1.0)
     near = np.sum(offset * offset, axis=1) <= _PROBE_DISTANCE**2
     return np.flatnonzero(near[inverse])
@@ -623,6 +631,35 @@ def unwindowed_table_provenance(certificate: Mapping[str, Any]) -> dict[str, Any
     return {k: certificate[k] for k in keys if certificate[k] is not None}
 
 
+def _finalize_unit_values(
+    base: NearFieldInteractionTable,
+    entry_ids: np.ndarray,
+    unit_values: np.ndarray,
+    kernel_type: str,
+    parameter: float,
+    extent: float,
+    level: int,
+) -> NearFieldInteractionTable:
+    """The table for a box of width *extent* from the entries of the unit box."""
+    yukawa = kernel_type == "Yukawa"
+    result_dtype: Any = np.float64 if yukawa else np.complex128
+    values = extent * extent * (np.real(unit_values) if yukawa else unit_values)
+    table = _finalize_assembled_table(
+        base,
+        entry_ids,
+        np.ascontiguousarray(values),
+        result_dtype,
+        source_box_extent=extent,
+        source_box_level=level,
+    )
+    # as the windowed route does; a backend may check them
+    setattr(table, "_table_cache_request_kernel_type", kernel_type)  # noqa: B010
+    setattr(  # noqa: B010
+        table, "_table_kernel_parameters", {"lam" if yukawa else "k": parameter}
+    )
+    return table
+
+
 def assemble_unwindowed_parameterized_table(
     cache_path: str | pathlib.Path,
     dim: int,
@@ -699,6 +736,9 @@ def assemble_unwindowed_parameterized_table(
         :func:`~volumential.tables.windowed_rke.unwindowed_table_provenance` gives
         them to the table manager.  A :class:`UserWarning` says if settings of the
         caller are estimated to miss *tolerance* before anything is assembled.
+
+    For larger ``theta`` see
+    :func:`~volumential.tables.windowed_rke.assemble_unwindowed_per_target_table`.
 
     :raises RKEParameterRangeError: if ``theta`` is above the limit.
     :raises RKEWindowConditioningError: if ``rounding_estimate`` is above
@@ -800,21 +840,8 @@ def assemble_unwindowed_parameterized_table(
     )
 
     area_scale = extent * extent
-    yukawa = kernel_type == "Yukawa"
-    result_dtype: Any = np.float64 if yukawa else np.complex128
-    values = area_scale * (np.real(unit_values) if yukawa else unit_values)
-    table = _finalize_assembled_table(
-        base,
-        entry_ids,
-        np.ascontiguousarray(values),
-        result_dtype,
-        source_box_extent=extent,
-        source_box_level=level,
-    )
-    # as the windowed route does; a backend may check them
-    setattr(table, "_table_cache_request_kernel_type", kernel_type)  # noqa: B010
-    setattr(  # noqa: B010
-        table, "_table_kernel_parameters", {"lam" if yukawa else "k": parameter}
+    table = _finalize_unit_values(
+        base, entry_ids, unit_values, kernel_type, parameter, extent, level
     )
     cert = {
         "method": UNWINDOWED_PROVENANCE_METHOD,

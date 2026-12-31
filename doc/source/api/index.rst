@@ -89,7 +89,9 @@ Module map
   :func:`~volumential.tables.windowed_rke.assemble_unwindowed_parameterized_table`
   does the same from identity tables of pure powers of the distance, with
   settings from
-  :func:`~volumential.tables.windowed_rke.choose_unwindowed_parameters`.
+  :func:`~volumential.tables.windowed_rke.choose_unwindowed_parameters`, and
+  :func:`~volumential.tables.windowed_rke.assemble_unwindowed_per_target_table`
+  extends it to larger parameters with settings per target.
 * :mod:`volumential.tables.orbits` — enumeration of 2:1 balanced List 1
   interaction cases, vectorized arithmetic ORBIT canonicalization, and
   :class:`~volumential.tables.orbits.ReducedEntryMap`, which reads any full
