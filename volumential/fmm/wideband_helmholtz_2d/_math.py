@@ -289,6 +289,8 @@ def _select_rokhlin_params(
     tol: float,
     p: int,
     crossover_kh: float | None,
+    *,
+    eps_mach: float = 5e-16,
 ) -> tuple[bool, int, int]:
     """Select Rokhlin diagonal M2L parameters ``(is_high, L, P)`` for side ``h``."""
     kh = abs(k) * h
@@ -325,10 +327,10 @@ def _select_rokhlin_params(
                 lo = mid
         l_rok = hi
 
-    # Check FP64 cancellation safety in log space (overflow- and underflow-free)
+    # Check floating-point cancellation safety in log space (overflow/underflow-free)
     log_h_ratio = max(0.0, _log_abs_hankel1_ratio(l_rok, z_d))
     log_amp_ratio = log_h_ratio + math.sqrt(2.0) * max(k.imag, 0.0) * h
-    log_thresh = math.log(tol) + math.log(0.12) - math.log(5e-16)
+    log_thresh = math.log(tol) + math.log(0.12) - math.log(max(eps_mach, 5e-16))
     if crossover_kh is None and log_amp_ratio > log_thresh:
         return False, 0, 0
 

@@ -86,16 +86,22 @@ def _select_low_order(kh_abs: float, tol: float) -> int:
     return max(4, p_base)
 
 
-def _select_rokhlin_bandwidth(k: complex, box_size: float, tol: float) -> int:
+def _select_rokhlin_bandwidth(
+    k: complex,
+    box_size: float,
+    tol: float,
+    *,
+    max_h_amp: float = 2.5e3,
+) -> int:
     """Select Rokhlin truncation order ``L`` for a high-frequency 3D box."""
     kh = abs(k) * box_size
     digits = max(2.0, -math.log10(max(min(tol, 1e-1), 1e-14)))
     x = math.sqrt(3.0) * kh
     l_raw = math.ceil(x + 1.25 * (digits**0.75) * (max(x, 1.0) ** (1.0 / 3.0)) + 2.0)
-    # Cap L so |h_L^(1)(2 * k * H)| stays safely below 2e3 to avoid FP64 loss.
+    # Cap L so |h_L^(1)(2 * k * H)| stays safely within floating-point precision.
     h_vals = _sph_hankel1_vec(l_raw + 4, 2.0 * k * box_size)
     l_safe = l_raw
-    while l_safe > math.ceil(x) + 4 and abs(h_vals[l_safe]) > 2.5e3:
+    while l_safe > math.ceil(x) + 4 and abs(h_vals[l_safe]) > max_h_amp:
         l_safe -= 1
     return max(4, l_safe)
 
@@ -716,222 +722,3 @@ def _build_octant_phase_shifts(
         np.ascontiguousarray(sh_dn.real, dtype=np.float64),
         np.ascontiguousarray(sh_dn.imag, dtype=np.float64),
     )
-
-
-def _eval_psi_tilde_batch_np(
-    p: int, dx: np.ndarray, dy: np.ndarray, dz: np.ndarray, k: complex, rscale: float
-) -> np.ndarray:
-    """Vectorized NumPy evaluation of ``Psi_tilde_n^m`` -> shape ``(N, (p+1)^2)``."""
-    n_pts = dx.size
-    nmodes = (p + 1) * (p + 1)
-    out = np.zeros((n_pts, nmodes), dtype=np.complex128)
-    r = np.sqrt(dx * dx + dy * dy + dz * dz)
-    u = np.where(r > 0.0, dz / np.where(r > 0.0, r, 1.0), 1.0)
-    phi = np.arctan2(dy, dx)
-    p_mat = _schmidt_pnm(p, u)  # (p+1, p+1, N)
-
-    jh = np.empty((p + 1, n_pts), dtype=np.complex128)
-    for i in range(n_pts):
-        jh[:, i] = _scaled_jn_hat(p, k * float(r[i]))
-
-    rp = np.ones(n_pts, dtype=np.float64)
-    rs = r / rscale
-    for n in range(p + 1):
-        fac = rp * jh[n]
-        base = n * n + n
-        out[:, base] = fac * p_mat[n, 0]
-        for m in range(1, n + 1):
-            em = np.exp(1j * m * phi)
-            a = fac * p_mat[n, m]
-            out[:, base + m] = a * em
-            out[:, base - m] = a * np.conj(em)
-        rp = rp * rs
-    return out
-
-
-def _eval_phi_tilde_batch_np(
-    p: int, dx: np.ndarray, dy: np.ndarray, dz: np.ndarray, k: complex, rscale: float
-) -> np.ndarray:
-    """Vectorized NumPy evaluation of ``Phi_tilde_n^m`` -> shape ``(N, (p+1)^2)``."""
-    n_pts = dx.size
-    nmodes = (p + 1) * (p + 1)
-    out = np.zeros((n_pts, nmodes), dtype=np.complex128)
-    r = np.sqrt(dx * dx + dy * dy + dz * dz)
-    u = dz / r
-    phi = np.arctan2(dy, dx)
-    p_mat = _schmidt_pnm(p, u)
-
-    h = np.empty((p + 1, n_pts), dtype=np.complex128)
-    h[0] = np.exp(1j * k * r) / r
-    if p >= 1:
-        h[1] = (rscale / r) * (1.0 - 1j * k * r) * h[0]
-    ks2 = (k * rscale) ** 2
-    sr = rscale / r
-    for n in range(2, p + 1):
-        h[n] = sr * h[n - 1] - (ks2 / ((2 * n - 1) * (2 * n - 3))) * h[n - 2]
-
-    for n in range(p + 1):
-        base = n * n + n
-        out[:, base] = h[n] * p_mat[n, 0]
-        for m in range(1, n + 1):
-            em = np.exp(1j * m * phi)
-            a = h[n] * p_mat[n, m]
-            out[:, base + m] = a * em
-            out[:, base - m] = a * np.conj(em)
-    return out
-
-
-def _modal_deriv_np(
-    p: int, kind: int, k: complex, rscale: float, arr: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pure-NumPy modal derivative of ``arr``: ``((p+2)^2,)`` -> ``((p+1)^2,)``."""
-    nmodes = (p + 1) * (p + 1)
-    dx = np.zeros(nmodes, dtype=np.complex128)
-    dy = np.zeros(nmodes, dtype=np.complex128)
-    dz = np.zeros(nmodes, dtype=np.complex128)
-    inv_s = 1.0 / rscale
-    ks2 = (k * rscale) ** 2
-
-    for n in range(p + 1):
-        if kind == 0:
-            cdn: complex = inv_s
-            cup: complex = ks2 * inv_s / float((2 * n + 1) * (2 * n + 3))
-        else:
-            cdn = (ks2 * inv_s / float((2 * n - 1) * (2 * n + 1))) if n >= 1 else 0.0
-            cup = inv_s
-        for m in range(-n, n + 1):
-            idx = n * n + n + m
-            z_val = 0.0j
-            if n >= 1 and abs(m) <= n - 1:
-                z_val += (
-                    math.sqrt(n * n - m * m)
-                    * cdn
-                    * arr[(n - 1) * (n - 1) + (n - 1) + m]
-                )
-            z_val -= (
-                math.sqrt((n + 1) ** 2 - m * m)
-                * cup
-                * arr[(n + 1) * (n + 1) + (n + 1) + m]
-            )
-            dz[idx] = z_val
-
-            if m >= 0:
-                v = (n - m - 1) * (n - m)
-                a_dn = -math.sqrt(v) if v > 0 else 0.0
-                a_up = math.sqrt((n + m + 1) * (n + m + 2))
-            else:
-                mm = -m
-                a_dn = math.sqrt((n + mm - 1) * (n + mm))
-                a_up = -math.sqrt((n - mm + 1) * (n - mm + 2))
-            dp = 0.0j
-            if n >= 1 and abs(m + 1) <= n - 1 and a_dn != 0.0:
-                dp += a_dn * cdn * arr[(n - 1) * (n - 1) + (n - 1) + (m + 1)]
-            dp -= a_up * cup * arr[(n + 1) * (n + 1) + (n + 1) + (m + 1)]
-
-            if m <= 0:
-                mm = -m
-                v = (n - mm - 1) * (n - mm)
-                b_dn = -math.sqrt(v) if v > 0 else 0.0
-                b_up = math.sqrt((n + mm + 1) * (n + mm + 2))
-            else:
-                b_dn = math.sqrt((n + m - 1) * (n + m))
-                b_up = -math.sqrt((n - m + 1) * (n - m + 2))
-            dm = 0.0j
-            if n >= 1 and abs(m - 1) <= n - 1 and b_dn != 0.0:
-                dm += b_dn * cdn * arr[(n - 1) * (n - 1) + (n - 1) + (m - 1)]
-            dm -= b_up * cup * arr[(n + 1) * (n + 1) + (n + 1) + (m - 1)]
-
-            dx[idx] = 0.5 * (dp + dm)
-            dy[idx] = -0.5j * (dp - dm)
-    return dx, dy, dz
-
-
-def _modal_deriv_transpose_np(
-    p: int, kind: int, k: complex, rscale: float, coeff: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact transpose of :func:`_modal_deriv_np` for gradient evaluation."""
-    nmodes1 = (p + 2) * (p + 2)
-    cx = np.zeros(nmodes1, dtype=np.complex128)
-    cy = np.zeros(nmodes1, dtype=np.complex128)
-    cz = np.zeros(nmodes1, dtype=np.complex128)
-    inv_s = 1.0 / rscale
-    ks2 = (k * rscale) ** 2
-
-    for n in range(p + 1):
-        if kind == 0:
-            cdn: complex = inv_s
-            cup: complex = ks2 * inv_s / float((2 * n + 1) * (2 * n + 3))
-        else:
-            cdn = (ks2 * inv_s / float((2 * n - 1) * (2 * n + 1))) if n >= 1 else 0.0
-            cup = inv_s
-        for m in range(-n, n + 1):
-            val = coeff[n * n + n + m]
-            if val == 0.0j:
-                continue
-            dn_v = cdn * val
-            up_v = cup * val
-            if n >= 1 and abs(m) <= n - 1:
-                cz[(n - 1) * (n - 1) + (n - 1) + m] += (
-                    math.sqrt(n * n - m * m) * dn_v
-                )
-            cz[(n + 1) * (n + 1) + (n + 1) + m] -= (
-                math.sqrt((n + 1) ** 2 - m * m) * up_v
-            )
-
-            if m >= 0:
-                v = (n - m - 1) * (n - m)
-                a_dn = -math.sqrt(v) if v > 0 else 0.0
-                a_up = math.sqrt((n + m + 1) * (n + m + 2))
-            else:
-                mm = -m
-                a_dn = math.sqrt((n + mm - 1) * (n + mm))
-                a_up = -math.sqrt((n - mm + 1) * (n - mm + 2))
-            if n >= 1 and abs(m + 1) <= n - 1 and a_dn != 0.0:
-                t = 0.5 * a_dn * dn_v
-                id_ = (n - 1) * (n - 1) + (n - 1) + (m + 1)
-                cx[id_] += t
-                cy[id_] += -1j * t
-            t = -0.5 * a_up * up_v
-            id_ = (n + 1) * (n + 1) + (n + 1) + (m + 1)
-            cx[id_] += t
-            cy[id_] += -1j * t
-
-            if m <= 0:
-                mm = -m
-                v = (n - mm - 1) * (n - mm)
-                b_dn = -math.sqrt(v) if v > 0 else 0.0
-                b_up = math.sqrt((n + mm + 1) * (n + mm + 2))
-            else:
-                b_dn = math.sqrt((n + m - 1) * (n + m))
-                b_up = -math.sqrt((n - m + 1) * (n - m + 2))
-            if n >= 1 and abs(m - 1) <= n - 1 and b_dn != 0.0:
-                t = 0.5 * b_dn * dn_v
-                id_ = (n - 1) * (n - 1) + (n - 1) + (m - 1)
-                cx[id_] += t
-                cy[id_] += 1j * t
-            t = -0.5 * b_up * up_v
-            id_ = (n + 1) * (n + 1) + (n + 1) + (m - 1)
-            cx[id_] += t
-            cy[id_] += 1j * t
-    return cx, cy, cz
-
-
-def _apply_block_wigner_np(
-    p: int,
-    d_flat: np.ndarray,
-    d_off: np.ndarray,
-    vec: np.ndarray,
-    adjoint: bool = False,
-) -> np.ndarray:
-    """Apply block-diagonal Wigner matrix ``D`` (or ``D^H``) to ``vec``
-    of shape ``(..., (p+1)^2)``.
-    """
-    out = np.empty_like(vec)
-    for n in range(p + 1):
-        sz = 2 * n + 1
-        base = n * n
-        off = int(d_off[n])
-        dn = d_flat[off : off + sz * sz].reshape(sz, sz)
-        mat = np.conj(dn).T if adjoint else dn
-        out[..., base : base + sz] = vec[..., base : base + sz] @ mat.T
-    return out

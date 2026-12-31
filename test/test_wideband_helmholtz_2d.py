@@ -444,22 +444,64 @@ def test_extreme_high_frequency_kd_30k_and_100k() -> None:
 
 
 def test_wideband_2d_loopty_multitarget_and_aot_manifest() -> None:
-    """Verify all 2D Loopty kernels across c/opencl/wasm and AOT manifest."""
+    """Verify all 2D Loopty kernels across c/opencl/wasm, fp64/fp32, and manifest."""
     from volumential.fmm import _wideband_2d_kernels as k2d
 
     for kind in k2d._WIDEBAND_2D_KERNELS:
-        for tgt in ("c", "opencl", "wasm"):
-            sched = k2d.wideband_2d_schedule(kind, target=tgt)
-            ok, why = sched.buildable
-            assert ok, f"{kind} ({tgt}) not buildable: {why}"
-            for fact in sched.facts():
-                status = getattr(fact.status, "name", str(fact.status))
-                assert status not in ("REFUTED", "UNDECIDED"), (
-                    f"{kind} ({tgt}) bad fact status {status}: {fact}"
-                )
+        dts = ("<c16", "<c8") if kind != "build_rokhlin_shifts" else ("<f8", "<f4")
+        for dt_s in dts:
+            for tgt in ("c", "opencl", "wasm"):
+                sched = k2d.wideband_2d_schedule(kind, dtype_str=dt_s, target=tgt)
+                ok, why = sched.buildable
+                assert ok, f"{kind} ({dt_s}, {tgt}) not buildable: {why}"
+                for fact in sched.facts():
+                    status = getattr(fact.status, "name", str(fact.status))
+                    assert status not in ("REFUTED", "UNDECIDED"), (
+                        f"{kind} ({dt_s}, {tgt}) bad fact status {status}: {fact}"
+                    )
 
-    lib = k2d.load_wideband_2d_aot_helpers()
-    assert lib is not None
-    assert len(lib.manifest.external_modules) == 1
-    assert lib.manifest.external_modules[0].evidence == "external-c-unverified"
-    assert len(lib.manifest.artifacts) >= 1
+    for rdt in ("<f8", "<f4"):
+        lib = k2d.load_wideband_2d_aot_helpers(rdt)
+        assert lib is not None
+        assert len(lib.manifest.external_modules) == 0
+        assert len(lib.manifest.artifacts) >= 1
+    assert len(k2d._wideband_2d_ext_func_specs()) == 0
+    assert k2d.EXTERNAL_C_HELPER_RATIONALE == {}
+
+
+def test_wideband_2d_complex64_low_crossover_and_high_freq() -> None:
+    """Verify 2D wideband FMM & direct sum in complex64 (fp32) across regimes."""
+    rng = np.random.default_rng(1202)
+    src = rng.uniform(-1.0, 1.0, size=(2, 240))
+    chg = rng.standard_normal(240) + 1j * rng.standard_normal(240)
+    dip = rng.standard_normal((2, 240)) + 1j * rng.standard_normal((2, 240))
+
+    # Low-frequency, mid/crossover, and high-frequency (k*D up to 256)
+    for k_val, expect_high in ((0.1, False), (16.0, False), (128.0, True)):
+        ref_p, ref_g = direct_helmholtz_2d(
+            src, chg, dipoles=dip, k=k_val, pg=2, num_threads=2, dtype=np.complex128
+        )
+        dir32_p, dir32_g = direct_helmholtz_2d(
+            src, chg, dipoles=dip, k=k_val, pg=2, num_threads=2, dtype=np.complex64
+        )
+        res = wideband_helmholtz_2d_fmm(
+            src,
+            chg,
+            dipoles=dip,
+            k=k_val,
+            tol=1e-4,
+            pg=2,
+            ncrit=24,
+            num_threads=2,
+            dtype=np.complex64,
+        )
+        assert res.potential.dtype == np.complex64
+        assert res.grad is not None and res.grad.dtype == np.complex64
+        assert dir32_p.dtype == np.complex64 and dir32_g is not None
+        assert ref_g is not None
+        assert _rel_l2(dir32_p, ref_p) < 5e-5
+        assert _rel_l2(dir32_g, ref_g) < 2e-4
+        assert _rel_l2(res.potential, ref_p) < 5e-4
+        assert _rel_l2(res.grad, ref_g) < 1e-3
+        if expect_high:
+            assert res.stats["n_high_levels"] >= 1
