@@ -19,9 +19,7 @@ _DEKKER_SPLIT = 134217729.0  # 2**27 + 1 (exact in IEEE 754 float64)
 _DD_UNDERFLOW_GUARD = 1e-290
 
 
-def _dd_two_sum(
-    a: np.ndarray, b: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+def _dd_two_sum(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Error-free Knuth TwoSum transformation."""
     s = a + b
     v = s - a
@@ -29,9 +27,7 @@ def _dd_two_sum(
     return s, e
 
 
-def _dd_two_prod(
-    a: np.ndarray, b: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+def _dd_two_prod(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Error-free Dekker TwoProd transformation for float64 arrays."""
     p = a * b
     ca = _DEKKER_SPLIT * a
@@ -271,9 +267,7 @@ def _eval_dyadic_fine_basis_dd(
             panel_idx * n_fine_per_panel,
             (panel_idx + 1) * n_fine_per_panel,
         )
-        f_hi[sl], f_lo[sl] = _dd_mul(
-            uh_hi, uh_lo, sc_hi[None, :], sc_lo[None, :]
-        )
+        f_hi[sl], f_lo[sl] = _dd_mul(uh_hi, uh_lo, sc_hi[None, :], sc_lo[None, :])
         if level == n_fine_levels - 1:
             # sc is 2**(-(n_fine_levels - 1)); multiplying [0, 0.5] gives
             # the innermost tip panel [0, 2**(-n_fine_levels)].

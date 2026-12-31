@@ -9,10 +9,125 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 import numpy as np
+from scipy.special import hankel1, k0, k1
 
 from volumential.fmm.corner_power_band._dd_linalg import (
     _gauss_legendre_rule,
 )
+
+
+_EULER_GAMMA = 0.5772156649015329
+
+
+def _validate_pde(pde: str, param: float) -> tuple[str, float]:
+    """Validate and normalize ``(pde, param)`` for 2D corner BIEs."""
+    pde_norm = pde.lower()
+    if pde_norm not in ("laplace", "yukawa", "helmholtz"):
+        raise ValueError(
+            f"pde must be 'laplace', 'yukawa', or 'helmholtz', got {pde!r}"
+        )
+    p_val = float(param)
+    if pde_norm == "laplace":
+        return "laplace", 0.0
+    if p_val <= 0.0:
+        raise ValueError(
+            f"param must be strictly positive for pde={pde_norm!r}, got {param}"
+        )
+    return pde_norm, p_val
+
+
+def _pde_dtype(pde: str) -> type:
+    """Return scalar NumPy dtype for the requested 2D PDE."""
+    return np.complex128 if pde.lower() == "helmholtz" else np.float64
+
+
+def _free_space_green_2d(r: np.ndarray, pde: str, param: float) -> np.ndarray:
+    """Evaluate 2D free-space Green's function ``G(r)`` for 2D PDEs."""
+    r_arr = np.asarray(r, dtype=float)
+    if pde == "laplace":
+        return -np.log(r_arr) / (2.0 * math.pi)
+    kr = param * r_arr
+    if pde == "yukawa":
+        return k0(kr) / (2.0 * math.pi)
+    return 0.25j * hankel1(0, kr)
+
+
+def _kernel_alpha_beta(
+    r: np.ndarray, pde: str, param: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(alpha(r), beta(r))`` for 2D DLP/SLP gradients.
+
+    Satisfies ``G'(r) = -alpha(r) / (2*pi*r)`` and
+    ``alpha'(r) / (2*pi*r) = beta(r)``, with ``alpha(0) = 1`` for all PDEs.
+    """
+    r_arr = np.asarray(r, dtype=float)
+    if pde == "laplace":
+        return np.ones_like(r_arr), np.zeros_like(r_arr)
+    kr = param * r_arr
+    if pde == "yukawa":
+        alpha = kr * k1(kr)
+        beta = -(param * param / (2.0 * math.pi)) * k0(kr)
+        return alpha, beta
+    alpha = (0.5j * math.pi) * kr * hankel1(1, kr)
+    beta = (0.25j * param * param) * hankel1(0, kr)
+    return alpha, beta
+
+
+def _kernel_alpha_m1_over_r2(r: np.ndarray, pde: str, param: float) -> np.ndarray:
+    """Evaluate ``(alpha(r) - 1) / r**2`` without cancellation as ``r -> 0``."""
+    r_arr = np.asarray(r, dtype=float)
+    if pde == "laplace":
+        return np.zeros_like(r_arr)
+    kr = param * r_arr
+    small = kr < 1e-3
+    kr_s = np.where(small, np.maximum(kr, 1e-300), 1.0)
+    kr_l = np.where(small, 1.0, kr)
+    r_l = np.where(small, 1.0, r_arr)
+    log_term = np.log(0.5 * kr_s) + _EULER_GAMMA
+    z2_4 = 0.25 * kr_s * kr_s
+    if pde == "yukawa":
+        series = (
+            0.5
+            * param
+            * param
+            * (
+                (log_term - 0.5)
+                + (z2_4 / 2.0) * (log_term - 1.25)
+                + (z2_4 * z2_4 / 12.0) * (log_term - 5.0 / 3.0)
+                + (z2_4 * z2_4 * z2_4 / 144.0) * (log_term - 47.0 / 24.0)
+            )
+        )
+        direct = (kr_l * k1(kr_l) - 1.0) / (r_l * r_l)
+        return np.where(small, series, direct)
+    log_h = log_term - 0.5j * math.pi
+    series = (
+        -0.5
+        * param
+        * param
+        * (
+            (log_h - 0.5)
+            - (z2_4 / 2.0) * (log_h - 1.25)
+            + (z2_4 * z2_4 / 12.0) * (log_h - 5.0 / 3.0)
+            - (z2_4 * z2_4 * z2_4 / 144.0) * (log_h - 47.0 / 24.0)
+        )
+    )
+    direct = ((0.5j * math.pi) * kr_l * hankel1(1, kr_l) - 1.0) / (r_l * r_l)
+    return np.where(small, series, direct)
+
+
+def _kernel_alpha(r: np.ndarray, pde: str, param: float) -> np.ndarray:
+    """Evaluate ``alpha(r)`` cleanly with ``alpha(0) = 1``."""
+    if pde == "laplace":
+        return np.ones_like(r, dtype=float)
+    r_arr = np.asarray(r, dtype=float)
+    kr = param * r_arr
+    if pde == "yukawa":
+        return np.where(kr > 0.0, kr * k1(np.where(kr > 0.0, kr, 1.0)), 1.0)
+    return np.where(
+        kr > 0.0,
+        (0.5j * math.pi) * kr * hankel1(1, np.where(kr > 0.0, kr, 1.0)),
+        1.0 + 0.0j,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -73,11 +188,7 @@ class PolygonDomain2D:
             np.angle(self.tangent_in / self.tangent_out), 2.0 * math.pi
         )
         self.diameter = float(
-            max(
-                abs(a - b)
-                for a in self.vertices
-                for b in self.vertices
-            )
+            max(abs(a - b) for a in self.vertices for b in self.vertices)
         )
         self.shorter_side = np.minimum(
             self.side_lengths, np.roll(self.side_lengths, 1)
@@ -183,9 +294,7 @@ def _boundary_displacements(
     """Return cancellation-free ``x - y`` and same-side mask."""
     disp = x_pts.z[:, None] - y_pts.z[None, :]
     same_corner = x_pts.corner[:, None] == y_pts.corner[None, :]
-    disp = np.where(
-        same_corner, x_pts.offset[:, None] - y_pts.offset[None, :], disp
-    )
+    disp = np.where(same_corner, x_pts.offset[:, None] - y_pts.offset[None, :], disp)
     same_side = x_pts.side[:, None] == y_pts.side[None, :]
     return disp, same_side
 
@@ -194,15 +303,27 @@ def _bie_kernel_matrix(
     x_pts: BoundaryPoints2D,
     y_pts: BoundaryPoints2D,
     kind: str,
+    *,
+    pde: str = "laplace",
+    param: float = 0.0,
 ) -> np.ndarray:
     """Evaluate unweighted BIE kernel ``-2K`` (Dirichlet) or ``2K'`` (Neumann)."""
+    pde_n, p_val = _validate_pde(pde, param)
     disp, same_side = _boundary_displacements(x_pts, y_pts)
-    r2 = np.where(same_side, 1.0, np.real(disp * np.conj(disp)))
+    r2_raw = np.real(disp * np.conj(disp))
+    same_pt = same_side & (r2_raw <= 1e-300)
+    r2 = np.where(same_side if pde_n == "laplace" else same_pt, 1.0, r2_raw)
     nu = y_pts.normal[None, :] if kind == "dirichlet" else x_pts.normal[:, None]
-    val = -np.real(disp * np.conj(nu)) / (math.pi * r2)
     kap_y = np.broadcast_to(y_pts.curvature[None, :], disp.shape)
     same_val = (kap_y / (2.0 * math.pi)) * (1.0 if kind == "dirichlet" else -1.0)
-    return np.where(same_side, same_val, val)
+    if pde_n == "laplace":
+        val = -np.real(disp * np.conj(nu)) / (math.pi * r2)
+        return np.where(same_side, same_val, val)
+    r_arr = np.sqrt(r2)
+    alpha = _kernel_alpha(r_arr, pde_n, p_val)
+    val = -alpha * np.real(disp * np.conj(nu)) / (math.pi * r2)
+    same_arc = same_val * alpha
+    return np.where(same_pt, same_val, np.where(same_side, same_arc, val))
 
 
 def _panel_points(
@@ -286,13 +407,9 @@ def make_benchmark_polygon(name: str) -> PolygonDomain2D:
         :class:`PolygonDomain2D` instance.
     """
     if name == "L":
-        return PolygonDomain2D(
-            "L", [0.0, 2.0, 2.0 + 1j, 1.0 + 1j, 1.0 + 2j, 2j]
-        )
+        return PolygonDomain2D("L", [0.0, 2.0, 2.0 + 1j, 1.0 + 1j, 1.0 + 2j, 2j])
     if name == "T":
-        return PolygonDomain2D(
-            "T", [0.0, 1.0, 0.9 * np.exp(1j * math.pi / 9.0)]
-        )
+        return PolygonDomain2D("T", [0.0, 1.0, 0.9 * np.exp(1j * math.pi / 9.0)])
     if name == "H":
         return PolygonDomain2D(
             "H",
@@ -330,9 +447,7 @@ def _shifted_chebyshev_and_diff(
     :math:`T_k(2r - 1) - T_k(-1) = -2(-1)^k \\sin^2(k \\arcsin\\sqrt{r})`
     to avoid subtractive cancellation as :math:`r \\to 0`.
     """
-    psi = np.arcsin(np.sqrt(np.clip(np.asarray(r, dtype=float), 0.0, 1.0)))[
-        :, None
-    ]
+    psi = np.arcsin(np.sqrt(np.clip(np.asarray(r, dtype=float), 0.0, 1.0)))[:, None]
     k = np.arange(degree + 1, dtype=float)[None, :]
     sign = 1.0 - 2.0 * (np.arange(degree + 1) % 2)
     val = sign * np.cos(2.0 * k * psi)
@@ -362,7 +477,7 @@ class ShiftedChebyshevSideFit:
         max_degree: int = 24,
     ) -> None:
         r_arr = np.asarray(r_samples, dtype=float)
-        g_arr = np.asarray(values, dtype=float)
+        g_arr = np.asarray(values, dtype=np.result_type(np.asarray(values), float))
         d_cap = min(max_degree, max(1, len(r_arr) // 2 - 1))
         basis, _ = _shifted_chebyshev_and_diff(r_arr, d_cap)
         even_idx = np.arange(0, len(r_arr), 2)

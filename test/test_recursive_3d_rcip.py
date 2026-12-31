@@ -281,9 +281,7 @@ def test_3d_vertex_recursive_rcip_fichera_and_ball_octant() -> None:
     assert res_f.n_doubled_levels > 0
     assert res_f.gmres_iters <= 25
 
-    octant = make_recursive_ball_octant_domain(
-        p_coarse=8, near_vertex_distance=1e-5
-    )
+    octant = make_recursive_ball_octant_domain(p_coarse=8, near_vertex_distance=1e-5)
     res_b = solve_3d_vertex_recursive_rcip(
         octant,
         pde="laplace",
@@ -370,12 +368,20 @@ def test_chebyshev_wedge_rcip_operator_convergence() -> None:
 
     # Redheffer binary doubling matches explicit Schur recursion to machine precision
     blk_dbl = build_2d_wedge_rcip_block(
-        float(th_rad[0]), float(gammas[0]), p_u=6, n_deep=14,
-        include_unwind=False, use_doubling=True,
+        float(th_rad[0]),
+        float(gammas[0]),
+        p_u=6,
+        n_deep=14,
+        include_unwind=False,
+        use_doubling=True,
     )
     blk_lin = build_2d_wedge_rcip_block(
-        float(th_rad[0]), float(gammas[0]), p_u=6, n_deep=14,
-        include_unwind=False, use_doubling=False,
+        float(th_rad[0]),
+        float(gammas[0]),
+        p_u=6,
+        n_deep=14,
+        include_unwind=False,
+        use_doubling=False,
     )
     rel_dbl = float(
         np.linalg.norm(blk_dbl.r_cb - blk_lin.r_cb) / np.linalg.norm(blk_lin.r_cb)
@@ -388,8 +394,12 @@ def test_chebyshev_wedge_rcip_operator_convergence() -> None:
     r_exact_1d = np.array(
         [
             build_2d_wedge_rcip_block(
-                float(th), 1.0, p_u=6, n_deep=12,
-                include_unwind=False, use_doubling=True,
+                float(th),
+                1.0,
+                p_u=6,
+                n_deep=12,
+                include_unwind=False,
+                use_doubling=True,
             ).r_cb
             for th in th_rad
         ]
@@ -397,9 +407,15 @@ def test_chebyshev_wedge_rcip_operator_convergence() -> None:
     errs_1d: list[float] = []
     for m_th in (6, 8, 10, 12):
         tbl = build_chebyshev_wedge_rcip_table(
-            th_min, th_max, p_u=6, n_deep=12,
-            m_theta=m_th, gamma_min=1.0, gamma_max=1.0,
-            include_unwind=False, use_doubling=True,
+            th_min,
+            th_max,
+            p_u=6,
+            n_deep=12,
+            m_theta=m_th,
+            gamma_min=1.0,
+            gamma_max=1.0,
+            include_unwind=False,
+            use_doubling=True,
         )
         r_interp, _ = tbl.interpolate(th_rad)
         err = max(
@@ -417,16 +433,27 @@ def test_chebyshev_wedge_rcip_operator_convergence() -> None:
     r_exact_2d = np.array(
         [
             build_2d_wedge_rcip_block(
-                float(th_rad[i]), float(gammas[i]), p_u=6, n_deep=12,
-                include_unwind=False, use_doubling=True,
+                float(th_rad[i]),
+                float(gammas[i]),
+                p_u=6,
+                n_deep=12,
+                include_unwind=False,
+                use_doubling=True,
             ).r_cb
             for i in range(len(th_rad))
         ]
     )
     tbl_2d = build_chebyshev_wedge_rcip_table(
-        th_min, th_max, p_u=6, n_deep=12,
-        m_theta=12, gamma_min=float(np.min(gammas)), gamma_max=float(np.max(gammas)),
-        m_gamma=7, include_unwind=False, use_doubling=True,
+        th_min,
+        th_max,
+        p_u=6,
+        n_deep=12,
+        m_theta=12,
+        gamma_min=float(np.min(gammas)),
+        gamma_max=float(np.max(gammas)),
+        m_gamma=7,
+        include_unwind=False,
+        use_doubling=True,
     )
     r_interp_2d, _ = tbl_2d.interpolate(th_rad, gammas)
     err_2d = max(
@@ -443,12 +470,21 @@ def test_compute_ridge_equivalent_fine_matvecs_consistency() -> None:
     """Explicit equivalent-fine-matvec cost model is self-consistent and decisive."""
     c_hyb = compute_ridge_equivalent_fine_matvecs(
         mode="chebyshev_hybrid",
-        n_phi=32, p_u=10, n_sub=24, gmres_iters=24,
-        pde="laplace", l_top=6, m_theta=12, m_gamma=7,
+        n_phi=32,
+        p_u=10,
+        n_sub=24,
+        gmres_iters=24,
+        pde="laplace",
+        l_top=6,
+        m_theta=12,
+        m_gamma=7,
     )
     c_cpl = compute_ridge_equivalent_fine_matvecs(
         mode="exact_coupled",
-        n_phi=32, p_u=10, n_sub=24, gmres_iters=11,
+        n_phi=32,
+        p_u=10,
+        n_sub=24,
+        gmres_iters=11,
         pde="laplace",
     )
     assert c_hyb["n_fine"] == c_cpl["n_fine"] == 27 * 2 * 32 * 10
@@ -470,8 +506,14 @@ def test_compute_ridge_equivalent_fine_matvecs_consistency() -> None:
 
     c_helm = compute_ridge_equivalent_fine_matvecs(
         mode="chebyshev_hybrid",
-        n_phi=32, p_u=10, n_sub=24, gmres_iters=27,
-        pde="helmholtz", l_top=6, m_theta=12, m_gamma=7,
+        n_phi=32,
+        p_u=10,
+        n_sub=24,
+        gmres_iters=27,
+        pde="helmholtz",
+        l_top=6,
+        m_theta=12,
+        m_gamma=7,
     )
     assert c_helm["arithmetic_factor"] == 4.0
     assert c_helm["setup_equiv_fine_matvecs"] == pytest.approx(
@@ -487,9 +529,16 @@ def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes(_ridge_3d) -> Non
 
     # Full-depth interpolation (l_top=0) stalls near the edge without top 3D levels
     res_full = solve_3d_ridge_chebyshev_rcip(
-        ridge, pde="laplace", param=0.0,
-        n_phi=n_phi, p_u=p_u, n_sub=n_sub, l_top=0,
-        m_theta=10, m_gamma=6, near_edge_distance=1e-5,
+        ridge,
+        pde="laplace",
+        param=0.0,
+        n_phi=n_phi,
+        p_u=p_u,
+        n_sub=n_sub,
+        l_top=0,
+        m_theta=10,
+        m_gamma=6,
+        near_edge_distance=1e-5,
     )
     assert res_full.err_interior < 2e-10
     assert res_full.err_near_edge > 1e-7
@@ -498,16 +547,27 @@ def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes(_ridge_3d) -> Non
     phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
     th_rad, gammas = ridge_local_cross_section_params(ridge, phi_nodes)
     shared_table = build_chebyshev_wedge_rcip_table(
-        float(np.min(th_rad)), float(np.max(th_rad)),
-        p_u=p_u, n_deep=n_sub - l_top, m_theta=10,
-        gamma_min=float(np.min(gammas)), gamma_max=float(np.max(gammas)),
-        m_gamma=6, include_unwind=True, use_doubling=True,
+        float(np.min(th_rad)),
+        float(np.max(th_rad)),
+        p_u=p_u,
+        n_deep=n_sub - l_top,
+        m_theta=10,
+        gamma_min=float(np.min(gammas)),
+        gamma_max=float(np.max(gammas)),
+        m_gamma=6,
+        include_unwind=True,
+        use_doubling=True,
     )
 
     # Laplace via reusable operator (tests multi-source reuse + 1e-7 close eval)
     op_lap = build_3d_ridge_chebyshev_rcip_operator(
-        ridge, pde="laplace", param=0.0,
-        n_phi=n_phi, p_u=p_u, n_sub=n_sub, l_top=l_top,
+        ridge,
+        pde="laplace",
+        param=0.0,
+        n_phi=n_phi,
+        p_u=p_u,
+        n_sub=n_sub,
+        l_top=l_top,
         cheb_table=shared_table,
     )
     res_lap = op_lap.solve_for_source(
@@ -532,9 +592,15 @@ def test_3d_ridge_chebyshev_hybrid_vs_full_interp_and_all_pdes(_ridge_3d) -> Non
     # Yukawa and Helmholtz via unified solve_3d_curved_edge_recursive_rcip API
     for pde, param in (("yukawa", 2.0), ("helmholtz", 4.0)):
         res_api = solve_3d_curved_edge_recursive_rcip(
-            ridge, pde=pde, param=param,
-            n_phi=n_phi, p_u=p_u, n_sub=n_sub, near_edge_distance=1e-5,
-            setup_mode="chebyshev_hybrid", l_top=l_top,
+            ridge,
+            pde=pde,
+            param=param,
+            n_phi=n_phi,
+            p_u=p_u,
+            n_sub=n_sub,
+            near_edge_distance=1e-5,
+            setup_mode="chebyshev_hybrid",
+            l_top=l_top,
             cheb_table=shared_table,
         )
         assert res_api.l_top == l_top
@@ -573,4 +639,55 @@ def test_3d_vertex_exact_multilevel_rhs_near_source(_cube_dom_p8) -> None:
     assert res_exact.err_interior < 1e-8
     assert res_exact.err_near_vertex < 1e-7
     assert res_exact.err_near_vertex < 0.05 * res_plain.err_near_vertex
+    gc.collect()
+
+
+def test_unified_vertex_config_and_hardening_facade_compat(_cube_dom_p8) -> None:
+    """Unified VertexConfig / hardened=True and hardening facades match."""
+    import volumential.fmm.recursive_3d_rcip as r3d
+    import volumential.fmm.vertex_rcip_hardening as vrh
+    from volumential.fmm.vertex_rcip_hardening import (
+        cluster_compression,
+        cost,
+        domains,
+        geometry,
+        quadrature,
+        sampling,
+        solver,
+        two_stage_compression,
+        two_stage_eval,
+        two_stage_ops,
+    )
+
+    assert vrh.HardenedVertexDomain3D is r3d.HardenedVertexDomain3D
+    assert vrh.solve_hardened_3d_vertex_rcip is r3d.solve_hardened_3d_vertex_rcip
+    assert domains.HardenedVertexDomain3D is r3d.HardenedVertexDomain3D
+    assert domains.build_orthogonal_kite_polyhedron_domain is (
+        r3d.build_orthogonal_kite_polyhedron_domain
+    )
+    assert geometry.compute_midpoint_matched_edge_cuts is (
+        r3d.compute_midpoint_matched_edge_cuts
+    )
+    assert quadrature.composite_polar_sinh_quad is r3d.composite_polar_sinh_quad
+    assert cost.EquivalentFineMatvecCost is r3d.EquivalentFineMatvecCost
+    assert sampling.make_five_exterior_sources is r3d.make_five_exterior_sources
+    assert solver.solve_hardened_3d_vertex_rcip is r3d.solve_hardened_3d_vertex_rcip
+    assert callable(cluster_compression._compress_cluster_hardened)
+    assert callable(two_stage_ops._build_kite_core_step_ops)
+    assert callable(two_stage_compression._compress_two_stage_clusters)
+    assert callable(two_stage_eval._evaluate_two_stage_potentials)
+
+    cfg = r3d.VertexConfig(
+        p_shell=3, p_core=5, n_sub=10, l_rhs_exact=2, hardened=True
+    )
+    res_cfg = solve_3d_vertex_recursive_rcip(_cube_dom_p8, config=cfg)
+    res_kw = solve_3d_vertex_recursive_rcip(
+        _cube_dom_p8, p_shell=3, p_core=5, n_sub=10, l_rhs_exact=2, hardened=True
+    )
+    assert res_cfg.err_interior < 1e-6
+    assert res_cfg.err_near_vertex < 5e-5
+    assert res_cfg.err_interior == pytest.approx(res_kw.err_interior, rel=1e-12)
+    assert res_cfg.err_near_vertex == pytest.approx(
+        res_kw.err_near_vertex, rel=1e-12
+    )
     gc.collect()

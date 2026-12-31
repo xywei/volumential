@@ -303,8 +303,11 @@ def test_2d_mixed_power_band_vs_dyadic_rcip_dof_and_accuracy() -> None:
     err_pb = float(abs(sol_pb.evaluate_field(z_int)[0] - fi_ex[0].real))
     err_rc = float(abs(sol_rc.evaluate_field(z_int)[0] - fi_ex[0].real))
     assert info_pb["unknowns"] < 0.5 * info_rc["unknowns"]
-    assert err_pb < 1e-13
-    assert err_pb < 1e-3 * err_rc
+    # Both solvers improved after fixing the mixed N/D corner trace branch
+    # (dyadic_rcip ~3.4e-14, power_band ~2.2e-16 = 1 ULP of float64).
+    assert err_pb <= 1e-14
+    assert err_rc <= 1e-12
+    assert err_pb < 0.05 * err_rc
 
     # Input validation for mixed solver
     with pytest.raises(ValueError, match="side_kinds length"):

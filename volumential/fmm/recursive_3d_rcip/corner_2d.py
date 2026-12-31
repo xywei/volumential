@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from scipy.sparse.linalg import gmres
 
 from volumential.fmm.recursive_3d_rcip.primitives import (
     _build_2side_step_ops,
+    _run_gmres_rhs,
     barycentric_lagrange_matrix,
     dlp_kernel_2d,
     free_space_green_2d,
@@ -24,8 +24,9 @@ from volumential.fmm.recursive_3d_rcip.redheffer import (
     RedhefferScattering,
     build_rcip_redheffer_step,
     redheffer_apply,
+    redheffer_apply_level,
     redheffer_fixed_point,
-    redheffer_star,
+    redheffer_power_table,
     schur_rcip_step,
 )
 
@@ -351,9 +352,7 @@ def _eval_2d_self_shell_mat(
             sq = np.concatenate([sq_l, sq_r])
             wq = np.concatenate([wq_l, wq_r])
             p_q, n_q, sp_q, _ = arm.eval_fn(sq)
-            kv = dlp_kernel_2d(p_t[i : i + 1], p_q, n_q, pde, param)[0] * (
-                sp_q * wq
-            )
+            kv = dlp_kernel_2d(p_t[i : i + 1], p_q, n_q, pde, param)[0] * (sp_q * wq)
             l_s = barycentric_lagrange_matrix(s_nodes, sq)
             blk[i] = kv @ l_s
         d_mat[sl, sl] = blk
@@ -413,6 +412,85 @@ def _swap_lr_perm_2d(order: int) -> np.ndarray:
     )
 
 
+def _expand_power_band_vec(
+    pb_block: Any,
+    vec: np.ndarray,
+    corner_radius: float,
+) -> list[tuple[int, float, float, np.ndarray]]:
+    """Expand a real or complex transformed vector through a power-band block."""
+    if not np.iscomplexobj(vec):
+        return list(pb_block.expand(vec, corner_radius=corner_radius))
+    exp_re = pb_block.expand(vec.real, corner_radius=corner_radius)
+    exp_im = pb_block.expand(vec.imag, corner_radius=corner_radius)
+    return [
+        (b0, a0, c0, v0 + 1j * v1)
+        for (b0, a0, c0, v0), (_, _, _, v1) in zip(exp_re, exp_im, strict=True)
+    ]
+
+
+def _advance_2d_outer_shells(
+    corner: CornerCluster2D,
+    r_cb: np.ndarray,
+    rad_start: float,
+    n_steps: int,
+    order: int,
+    pde: str,
+    param: float,
+    p2: np.ndarray,
+    pw2: np.ndarray,
+) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray, float, float]]]:
+    """Run ``n_steps`` explicit outer 2D Schur RCIP steps from ``rad_start``."""
+    dtype = r_cb.dtype
+    n_sh = 2 * order
+    steps: list[tuple[np.ndarray, np.ndarray, float, float]] = []
+    rad = rad_start
+    for _ in range(n_steps):
+        p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, rad, order)
+        p_b, n_b, w_b, _ = _eval_corner_shell_2d(corner, rad, 2.0 * rad, order)
+        p_o, n_o, w_o, _ = _eval_corner_shell_2d(corner, 2.0 * rad, 4.0 * rad, order)
+        p_cb = np.vstack([p_c, p_b])
+        n_cb = np.vstack([n_c, n_b])
+        w_cb = np.concatenate([w_c, w_b])
+        k_cb_o = -2.0 * (dlp_kernel_2d(p_cb, p_o, n_o, pde, param) * w_o[None, :])
+        k_o_cb = -2.0 * (dlp_kernel_2d(p_o, p_cb, n_cb, pde, param) * w_cb[None, :])
+        d_oo = _eval_2d_self_shell_mat(
+            corner, 2.0 * rad, 4.0 * rad, order, pde, param
+        )
+        m_oo = np.eye(n_sh, dtype=dtype) - 2.0 * d_oo
+        r_cb, x2 = schur_rcip_step(r_cb, k_cb_o, k_o_cb, m_oo, p2, pw2)
+        steps.append((x2, k_cb_o, 2.0 * rad, 4.0 * rad))
+        rad *= 2.0
+    return r_cb, steps
+
+
+def _build_2d_base_operator(
+    corner: CornerCluster2D,
+    rad: float,
+    order: int,
+    pde: str,
+    param: float,
+    dtype: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Assemble base 2-shell ``(M_base, R_base)`` and combined CB node data."""
+    n_sh = 2 * order
+    p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, rad, order)
+    p_b, n_b, w_b, _ = _eval_corner_shell_2d(corner, rad, 2.0 * rad, order)
+    d_cc = _eval_2d_self_shell_mat(corner, 0.0, rad, order, pde, param)
+    d_bb = _eval_2d_self_shell_mat(corner, rad, 2.0 * rad, order, pde, param)
+    d_cb = dlp_kernel_2d(p_c, p_b, n_b, pde, param) * w_b[None, :]
+    d_bc = dlp_kernel_2d(p_b, p_c, n_c, pde, param) * w_c[None, :]
+    m_base = (
+        np.eye(2 * n_sh) - 2.0 * np.block([[d_cc, d_cb], [d_bc, d_bb]])
+    ).astype(dtype)
+    return (
+        m_base,
+        np.linalg.inv(m_base),
+        np.vstack([p_c, p_b]),
+        np.vstack([n_c, n_b]),
+        np.concatenate([w_c, w_b]),
+    )
+
+
 def _compress_single_corner_2d_fast(
     corner: CornerCluster2D,
     order: int,
@@ -436,7 +514,6 @@ def _compress_single_corner_2d_fast(
     dtype = np.complex128 if pde == "helmholtz" else np.float64
     p2, pw2 = _build_2side_step_ops(order)
     n_sh = 2 * order
-
     _, _, _, curv_test = _eval_corner_shell_2d(corner, 0.0, 0.5, order)
     is_straight = float(np.max(np.abs(curv_test))) < 1e-13
 
@@ -462,7 +539,6 @@ def _compress_single_corner_2d_fast(
         )
         perm = _swap_lr_perm_2d(order)
         r_pb = pb_blk.compressed_inverse[np.ix_(perm, perm)].astype(dtype)
-
         if outer_shells is not None:
             m_outer = max(0, int(outer_shells))
         elif is_straight and pde == "laplace":
@@ -472,36 +548,10 @@ def _compress_single_corner_2d_fast(
             m_outer = max(2, min(n_sub - 1, math.ceil(-math.log2(r_split))))
         else:
             m_outer = min(n_sub - 1, 22)
-
         tip_rad = 2.0 ** (-m_outer)
-        r_cb = r_pb.copy()
-        outer_steps_pb: list[tuple[np.ndarray, np.ndarray, float, float]] = []
-        rad = 0.5 * tip_rad
-        for _ in range(m_outer):
-            p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, rad, order)
-            p_b, n_b, w_b, _ = _eval_corner_shell_2d(
-                corner, rad, 2.0 * rad, order
-            )
-            p_o, n_o, w_o, _ = _eval_corner_shell_2d(
-                corner, 2.0 * rad, 4.0 * rad, order
-            )
-            p_cb = np.vstack([p_c, p_b])
-            n_cb = np.vstack([n_c, n_b])
-            w_cb = np.concatenate([w_c, w_b])
-            k_cb_o = -2.0 * (
-                dlp_kernel_2d(p_cb, p_o, n_o, pde, param) * w_o[None, :]
-            )
-            k_o_cb = -2.0 * (
-                dlp_kernel_2d(p_o, p_cb, n_cb, pde, param) * w_cb[None, :]
-            )
-            d_oo = _eval_2d_self_shell_mat(
-                corner, 2.0 * rad, 4.0 * rad, order, pde, param
-            )
-            m_oo = np.eye(n_sh, dtype=dtype) - 2.0 * d_oo
-            r_cb, x2 = schur_rcip_step(r_cb, k_cb_o, k_o_cb, m_oo, p2, pw2)
-            outer_steps_pb.append((x2, k_cb_o, 2.0 * rad, 4.0 * rad))
-            rad *= 2.0
-
+        r_cb, outer_steps_pb = _advance_2d_outer_shells(
+            corner, r_pb.copy(), 0.5 * tip_rad, m_outer, order, pde, param, p2, pw2
+        )
         return _Corner2DCompression(
             r_cb=r_cb,
             m_base=np.eye(2 * n_sh, dtype=dtype),
@@ -519,41 +569,23 @@ def _compress_single_corner_2d_fast(
         if pde == "laplace":
             n_outer = 0
         else:
-            # 2D Yukawa/Helmholtz deviation from Laplace is O((kr)^2 |log(kr)|):
-            # at 4*rad*param <= 4e-7, deviation is < 2e-12.
             r_split = 4e-7 / max(param, 1e-12)
             n_outer = max(2, min(n_sub - 1, math.ceil(-math.log2(r_split))))
     else:
         n_outer = n_sub - 1
     n_deep = (n_sub - 1) - n_outer
-
     h0 = 2.0 ** (-n_sub)
     q_pows: list[RedhefferScattering] = []
     a_lap: np.ndarray | None = None
 
     if n_deep > 0:
         rad_ref = 0.25
-        p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, rad_ref, order)
-        p_b, n_b, w_b, _ = _eval_corner_shell_2d(
-            corner, rad_ref, 2.0 * rad_ref, order
+        m_base, r_base, p_cb, n_cb, w_cb = _build_2d_base_operator(
+            corner, rad_ref, order, "laplace", 0.0, dtype
         )
         p_o, n_o, w_o, _ = _eval_corner_shell_2d(
             corner, 2.0 * rad_ref, 4.0 * rad_ref, order
         )
-        d_cc = _eval_2d_self_shell_mat(corner, 0.0, rad_ref, order, "laplace", 0.0)
-        d_bb = _eval_2d_self_shell_mat(
-            corner, rad_ref, 2.0 * rad_ref, order, "laplace", 0.0
-        )
-        d_cb = dlp_kernel_2d(p_c, p_b, n_b, "laplace", 0.0) * w_b[None, :]
-        d_bc = dlp_kernel_2d(p_b, p_c, n_c, "laplace", 0.0) * w_c[None, :]
-        m_base = (
-            np.eye(2 * n_sh) - 2.0 * np.block([[d_cc, d_cb], [d_bc, d_bb]])
-        ).astype(dtype)
-        r_base = np.linalg.inv(m_base)
-
-        p_cb = np.vstack([p_c, p_b])
-        n_cb = np.vstack([n_c, n_b])
-        w_cb = np.concatenate([w_c, w_b])
         a_lap = (
             -2.0 * (dlp_kernel_2d(p_cb, p_o, n_o, "laplace", 0.0) * w_o[None, :])
         ).astype(dtype)
@@ -564,62 +596,20 @@ def _compress_single_corner_2d_fast(
             corner, 2.0 * rad_ref, 4.0 * rad_ref, order, "laplace", 0.0
         )
         m_oo = (np.eye(n_sh) - 2.0 * d_oo).astype(dtype)
-
         q_step = build_rcip_redheffer_step(a_lap, b_lap, m_oo, p2, pw2)
-        max_b = math.floor(math.log2(n_deep)) + 1
-        q_pows.append(q_step)
-        for _ in range(max_b - 1):
-            q_pows.append(redheffer_star(q_pows[-1], q_pows[-1]))
-
-        q_acc: RedhefferScattering | None = None
-        k = n_deep
-        bit = 0
-        while k > 0:
-            if k & 1:
-                q_acc = (
-                    q_pows[bit]
-                    if q_acc is None
-                    else redheffer_star(q_acc, q_pows[bit])
-                )
-            k >>= 1
-            bit += 1
-        assert q_acc is not None
+        q_pows, q_acc, _ = redheffer_power_table(q_step, n_deep)
         r_cb = redheffer_apply(q_acc, r_base)
         rad = h0 * (2.0**n_deep)
     else:
-        p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, h0, order)
-        p_b, n_b, w_b, _ = _eval_corner_shell_2d(corner, h0, 2.0 * h0, order)
-        d_cc = _eval_2d_self_shell_mat(corner, 0.0, h0, order, pde, param)
-        d_bb = _eval_2d_self_shell_mat(corner, h0, 2.0 * h0, order, pde, param)
-        d_cb = dlp_kernel_2d(p_c, p_b, n_b, pde, param) * w_b[None, :]
-        d_bc = dlp_kernel_2d(p_b, p_c, n_c, pde, param) * w_c[None, :]
-        m_base = np.eye(2 * n_sh, dtype=dtype) - 2.0 * np.block(
-            [[d_cc, d_cb], [d_bc, d_bb]]
+        m_base, r_base, _, _, _ = _build_2d_base_operator(
+            corner, h0, order, pde, param, dtype
         )
-        r_base = np.linalg.inv(m_base)
         r_cb = r_base.copy()
         rad = h0
 
-    outer_steps: list[tuple[np.ndarray, np.ndarray, float, float]] = []
-    for _ in range(n_outer):
-        p_c, n_c, w_c, _ = _eval_corner_shell_2d(corner, 0.0, rad, order)
-        p_b, n_b, w_b, _ = _eval_corner_shell_2d(corner, rad, 2.0 * rad, order)
-        p_o, n_o, w_o, _ = _eval_corner_shell_2d(
-            corner, 2.0 * rad, 4.0 * rad, order
-        )
-        p_cb = np.vstack([p_c, p_b])
-        n_cb = np.vstack([n_c, n_b])
-        w_cb = np.concatenate([w_c, w_b])
-        k_cb_o = -2.0 * (dlp_kernel_2d(p_cb, p_o, n_o, pde, param) * w_o[None, :])
-        k_o_cb = -2.0 * (dlp_kernel_2d(p_o, p_cb, n_cb, pde, param) * w_cb[None, :])
-        d_oo = _eval_2d_self_shell_mat(
-            corner, 2.0 * rad, 4.0 * rad, order, pde, param
-        )
-        m_oo = np.eye(n_sh, dtype=dtype) - 2.0 * d_oo
-        r_cb, x2 = schur_rcip_step(r_cb, k_cb_o, k_o_cb, m_oo, p2, pw2)
-        outer_steps.append((x2, k_cb_o, 2.0 * rad, 4.0 * rad))
-        rad *= 2.0
-
+    r_cb, outer_steps = _advance_2d_outer_shells(
+        corner, r_cb, rad, n_outer, order, pde, param, p2, pw2
+    )
     return _Corner2DCompression(
         r_cb=r_cb,
         m_base=m_base,
@@ -843,22 +833,9 @@ def solve_2d_corner_recursive_rcip(
     )
 
     t1 = time.perf_counter()
-    iters = [0]
-
-    def _cb(_: float) -> None:
-        iters[0] += 1
-
-    tilde_c, info = gmres(
-        a_comp,
-        rhs,
-        rtol=rtol,
-        atol=0.0,
-        restart=min(100, n_coarse),
-        callback=_cb,
-        callback_type="pr_norm",
+    tilde_c, n_it = _run_gmres_rhs(
+        a_comp, rhs, rtol, 100, f"2D recursive RCIP ({curve.name})"
     )
-    if info != 0:
-        raise RuntimeError(f"2D recursive RCIP GMRES failed (info={info})")
     solve_time = time.perf_counter() - t1
 
     x_near = (
@@ -867,15 +844,11 @@ def solve_2d_corner_recursive_rcip(
         else np.asarray(near_corner_target, dtype=float)
     )
     targets = np.vstack([curve.interior_target, x_near])
-    near_dist = float(
-        min(np.linalg.norm(x_near - c.vertex) for c in curve.corners)
-    )
+    near_dist = float(min(np.linalg.norm(x_near - c.vertex) for c in curve.corners))
 
     # Downward shell reconstruction (unwinding enough levels past target distance)
     min_s_needed = max(near_dist * 1e-4, 2.0 ** (-n_sub))
-    max_unwind_total = min(
-        n_sub - 1, max(36, math.ceil(-math.log2(min_s_needed)))
-    )
+    max_unwind_total = min(n_sub - 1, max(36, math.ceil(-math.log2(min_s_needed))))
     all_shells: list[list[tuple[float, float, np.ndarray]]] = []
 
     for idx_c, comp in enumerate(comp_list):
@@ -891,73 +864,32 @@ def solve_2d_corner_recursive_rcip(
         if comp.pb_block is not None:
             perm = _swap_lr_perm_2d(order)
             tip_r = comp.pb_tip_radius
-            # Expand real and (if complex Helmholtz) imaginary parts cleanly
-            if np.iscomplexobj(tilde_cur):
-                exp_re = comp.pb_block.expand(
-                    tilde_cur[perm].real, corner_radius=tip_r
-                )
-                exp_im = comp.pb_block.expand(
-                    tilde_cur[perm].imag, corner_radius=tip_r
-                )
-                expanded_pb = [
-                    (b0, a0, c0, v0 + 1j * v1)
-                    for (b0, a0, c0, v0), (_, _, _, v1) in zip(
-                        exp_re, exp_im, strict=True
-                    )
-                ]
-            else:
-                expanded_pb = comp.pb_block.expand(
-                    tilde_cur[perm], corner_radius=tip_r
-                )
-            # Pair branch 1 (arm_left, reversed from CCW to ascending s) and
-            # branch 0 (arm_right, already ascending s) per radial interval
-            ar_pb = float(comp.pb_block.aspect_ratio)
+            expanded_pb = _expand_power_band_vec(
+                comp.pb_block, tilde_cur[perm], tip_r
+            )
             for idx_p in range(0, len(expanded_pb), 2):
-                _, r_lo_l, r_hi_l, v_left_ccw = expanded_pb[idx_p]
-                _, r_lo_r, r_hi_r, v_right = expanded_pb[idx_p + 1]
-                s_lo = r_lo_r
-                s_hi = r_hi_r
+                _, _, _, v_left_ccw = expanded_pb[idx_p]
+                _, s_lo, s_hi, v_right = expanded_pb[idx_p + 1]
                 if s_hi <= 1e-16 * tip_r:
                     continue
-                # Undo aspect_ratio scaling on branch 1 interval check
-                _ = (r_lo_l / ar_pb, r_hi_l / ar_pb)
-                sig_pair = np.concatenate([v_left_ccw[::-1], v_right])
-                shells_c.append((s_lo, s_hi, sig_pair))
+                shells_c.append(
+                    (s_lo, s_hi, np.concatenate([v_left_ccw[::-1], v_right]))
+                )
         elif comp.n_deep > 0:
             assert comp.a_lap is not None
-
-            def _get_r(
-                m_lvl: int,
-                _q_pows: list[RedhefferScattering] = comp.q_pows,
-                _r_base: np.ndarray = comp.r_base,
-            ) -> np.ndarray:
-                if m_lvl == 0:
-                    return _r_base
-                q_acc: RedhefferScattering | None = None
-                kk = m_lvl
-                bb = 0
-                while kk > 0:
-                    if kk & 1:
-                        q_acc = (
-                            _q_pows[bb]
-                            if q_acc is None
-                            else redheffer_star(q_acc, _q_pows[bb])
-                        )
-                    kk >>= 1
-                    bb += 1
-                assert q_acc is not None
-                return redheffer_apply(q_acc, _r_base)
-
             n_unwind = min(comp.n_deep, max(0, max_unwind_total - comp.n_outer))
             rad = 0.25 * (2.0 ** (-comp.n_outer))
             for step_i in range(n_unwind):
-                m_rem = comp.n_deep - step_i
-                r_use = _get_r(m_rem)
+                r_use = redheffer_apply_level(
+                    comp.n_deep - step_i, comp.r_base, comp.q_pows
+                )
                 sig_o = (r_use @ tilde_cur)[n_sh:]
                 shells_c.append((2.0 * rad, 4.0 * rad, sig_o))
                 tilde_cur = p2 @ tilde_cur[:n_sh] - comp.a_lap @ sig_o
                 rad *= 0.5
-            r_rem = _get_r(comp.n_deep - n_unwind)
+            r_rem = redheffer_apply_level(
+                comp.n_deep - n_unwind, comp.r_base, comp.q_pows
+            )
             sig_rem = r_rem @ tilde_cur
             shells_c.append((2.0 * rad, 4.0 * rad, sig_rem[n_sh:]))
             shells_c.append((0.0, 2.0 * rad, sig_rem[:n_sh]))
@@ -983,7 +915,7 @@ def solve_2d_corner_recursive_rcip(
         n_fine=n_fine,
         compression_ratio=float(n_fine) / float(n_coarse),
         n_doubled_levels=max(c.n_deep for c in comp_list),
-        gmres_iters=iters[0],
+        gmres_iters=n_it,
         setup_time_s=setup_time,
         solve_time_s=solve_time,
         err_interior=float(abs(u_num[0] - u_ex[0]) / abs(u_ex[0])),

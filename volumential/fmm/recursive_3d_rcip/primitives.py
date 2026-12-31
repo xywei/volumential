@@ -6,9 +6,11 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 from itertools import pairwise
+from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
+from scipy.sparse.linalg import gmres
 from scipy.special import erf, erfc, erfcx, hankel1, kn
 
 
@@ -59,28 +61,13 @@ def barycentric_lagrange_matrix(
     Returns:
         2D interpolation matrix of shape ``(len(dst_nodes), len(src_nodes))``.
     """
-    a = float(np.min(src_nodes))
-    b = float(np.max(src_nodes))
-    scale = 0.5 * (b - a) if b > a else 1.0
-    mid = 0.5 * (a + b)
-    src = (src_nodes - mid) / scale
-    dst = (dst_nodes - mid) / scale
+    return barycentric_lagrange_batch(src_nodes, np.asarray(dst_nodes)[None, :])[0]
 
-    diff = src[:, None] - src[None, :]
-    np.fill_diagonal(diff, 1.0)
-    bary_w = 1.0 / np.prod(diff, axis=1)
 
-    delta = dst[:, None] - src[None, :]
-    exact = np.isclose(delta, 0.0, atol=1e-15)
+def _bary_matrix_quiet(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Call ``barycentric_lagrange_matrix`` without benign zero-div warnings."""
     with np.errstate(divide="ignore", invalid="ignore"):
-        inv_delta = np.where(exact, 0.0, 1.0 / delta)
-        num = inv_delta * bary_w[None, :]
-        mat = num / np.sum(num, axis=1, keepdims=True)
-    if np.any(exact):
-        rows, cols = np.where(exact)
-        mat[rows, :] = 0.0
-        mat[rows, cols] = 1.0
-    return mat
+        return barycentric_lagrange_matrix(src, dst)
 
 
 def barycentric_lagrange_batch(
@@ -111,8 +98,8 @@ def barycentric_lagrange_batch(
     exact = np.isclose(delta, 0.0, atol=1e-15)
     with np.errstate(divide="ignore", invalid="ignore"):
         inv_delta = np.where(exact, 0.0, 1.0 / delta)
-    num = inv_delta * bary_w[None, None, :]
-    mat = num / np.sum(num, axis=-1, keepdims=True)
+        num = inv_delta * bary_w[None, None, :]
+        mat = num / np.sum(num, axis=-1, keepdims=True)
     if np.any(exact):
         ii, jj, kk = np.where(exact)
         mat[ii, jj, :] = 0.0
@@ -287,9 +274,7 @@ def sinh_polar_rect_quad(
     def _tau_nodes(ta: float, tb: float) -> tuple[np.ndarray, np.ndarray]:
         if multi_seg:
             cuts = (
-                [ta]
-                + [c for c in tau_breaks if ta + 1e-12 < c < tb - 1e-12]
-                + [tb]
+                [ta] + [c for c in tau_breaks if ta + 1e-12 < c < tb - 1e-12] + [tb]
             )
             ts: list[np.ndarray] = []
             ws_t: list[np.ndarray] = []
@@ -553,12 +538,16 @@ def dlp_kernel_3d_split(
             return short_val + 0j
         small = r < 2e-2 * min(rho, 1.0 / max(param, 1e-12))
         kr2 = kr * kr
-        s_a = (4.0 / 3.0) * inv_sqrt_pi * (
-            1.0
-            - 0.6 * t2
-            + (3.0 / 14.0) * t2 * t2
-            - (1.0 / 18.0) * t2**3
-            + (1.0 / 88.0) * t2**4
+        s_a = (
+            (4.0 / 3.0)
+            * inv_sqrt_pi
+            * (
+                1.0
+                - 0.6 * t2
+                + (3.0 / 14.0) * t2 * t2
+                - (1.0 / 18.0) * t2**3
+                + (1.0 / 88.0) * t2**4
+            )
         )
         s_b = (2.0 * inv_sqrt_pi) * (
             1.0 - t2 / 3.0 + t2 * t2 / 10.0 - t2**3 / 42.0 + t2**4 / 216.0
@@ -614,12 +603,11 @@ def dlp_kernel_3d_split(
             wg = np.concatenate([w1, w2])
             r_sm = r[small]
             ew_exp = np.exp(
-                -(r_sm[:, None] * ug[None, :]) ** 2
+                -((r_sm[:, None] * ug[None, :]) ** 2)
                 - (0.25 * param * param) / (ug[None, :] ** 2)
             )
-            fac_sm_vals = (
-                (inv_sqrt_pi / np.pi)
-                * np.sum(ew_exp * (wg * ug * ug)[None, :], axis=-1)
+            fac_sm_vals = (inv_sqrt_pi / np.pi) * np.sum(
+                ew_exp * (wg * ug * ug)[None, :], axis=-1
             )
             out = fac_bg.copy()
             out[small] = fac_sm_vals
@@ -668,8 +656,7 @@ def dlp_kernel_3d_diff_from_laplace(
     if pde == "yukawa":
         poly = -0.5 + kr * (
             1.0 / 3.0
-            + kr
-            * (-0.125 + kr * (1.0 / 30.0 + kr * (-1.0 / 144.0 + kr / 840.0)))
+            + kr * (-0.125 + kr * (1.0 / 30.0 + kr * (-1.0 / 144.0 + kr / 840.0)))
         )
         fac_sm = (param * param) * poly / (4.0 * np.pi * r_safe)
         fac_bg = ((1.0 + kr) * np.exp(-kr) - 1.0) / (4.0 * np.pi * r2_safe * r_safe)
@@ -711,3 +698,28 @@ def _build_2side_step_ops(order: int) -> tuple[np.ndarray, np.ndarray]:
     pw2[:order, 2 * order : 3 * order] = pw1[:, order:]
     pw2[order:, 3 * order :] = pw1[:, order:]
     return p2, pw2
+
+
+def _run_gmres_rhs(
+    linop: Any,
+    rhs: np.ndarray,
+    rtol: float,
+    restart: int,
+    label: str,
+) -> tuple[np.ndarray, int]:
+    """Run GMRES on ``linop x = rhs`` and return ``(sol, n_iters)``."""
+    if float(np.linalg.norm(rhs)) == 0.0:
+        return np.zeros_like(rhs), 0
+    iters = [0]
+    sol, info = gmres(
+        linop,
+        rhs,
+        rtol=rtol,
+        atol=0.0,
+        restart=min(restart, len(rhs)),
+        callback=lambda _: iters.__setitem__(0, iters[0] + 1),
+        callback_type="pr_norm",
+    )
+    if info != 0:
+        raise RuntimeError(f"GMRES failed on {label} (info={info})")
+    return sol, iters[0]
