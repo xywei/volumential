@@ -23,8 +23,6 @@ _SHARED_LIB_SUFFIX: str = (
     if sys.platform == "darwin"
     else (".dll" if sys.platform == "win32" else ".so")
 )
-
-
 _ADAPTIVE_AOT_CACHE: dict[str, Any] = {}
 
 
@@ -59,14 +57,10 @@ def _adaptive_aot_cache_key() -> str:
         else [mod_file]
     )
     h = hashlib.sha256()
-    h.update(_cpu_isa_tag().encode("utf-8"))
-    h.update(b"\0")
+    h.update(_cpu_isa_tag().encode("utf-8") + b"\0")
     h.update(str(getattr(loopty, "__version__", "0")).encode("utf-8"))
-    for src_path in src_paths:
-        h.update(b"\0")
-        h.update(src_path.name.encode("utf-8"))
-        h.update(b"\0")
-        h.update(src_path.read_bytes())
+    for p in src_paths:
+        h.update(b"\0" + p.name.encode("utf-8") + b"\0" + p.read_bytes())
     return h.hexdigest()[:16]
 
 
@@ -87,24 +81,14 @@ def _get_adaptive_aot_lib() -> Any:
     def _build_into(stage_dir: Path) -> Any:
         mod = _get_adaptive_kernels_mod()
         return build_library(
-            mod.build_adaptive_fmm_aot_kernels("c"),
-            stage_dir,
-            name=lib_name,
-            target="c",
-            openmp=True,
-            opt_level=3,
-            march_native=True,
-            verify_readback=True,
-            build_shared=True,
+            mod.build_adaptive_fmm_aot_kernels("c"), stage_dir, name=lib_name,
+            target="c", openmp=True, opt_level=3, march_native=True,
+            verify_readback=True, build_shared=True,
             external_modules=mod.build_adaptive_fmm_external_modules("c"),
         )
 
     lib = atomic_build_and_load_aot_library(
-        out_dir,
-        lib_name,
-        _build_into,
-        auto_build=True,
-        verify_sha256=True,
+        out_dir, lib_name, _build_into, auto_build=True, verify_sha256=True
     )
     _ADAPTIVE_AOT_CACHE[key] = lib
     return lib
@@ -175,6 +159,24 @@ class _LeafPointPlan:
     min_leaf_level: int
 
 
+def _gather_leaf_into(dst: np.ndarray, src: np.ndarray, lp: _LeafPointPlan) -> None:
+    """Copy *src* into leaf-ordered *dst* using *lp*."""
+    if lp.is_contiguous:
+        dst[:] = src
+    else:
+        assert lp.gather_idx is not None
+        dst[:] = src[lp.gather_idx]
+
+
+def _scatter_leaf_add(dst: np.ndarray, src: np.ndarray, lp: _LeafPointPlan) -> None:
+    """Accumulate leaf-ordered *src* back into point-ordered *dst*."""
+    if lp.is_contiguous:
+        dst += src
+    else:
+        assert lp.gather_idx is not None
+        dst[lp.gather_idx] += src
+
+
 def _build_leaf_point_plan(tree: AdaptiveTree, *, is_src: bool) -> _LeafPointPlan:
     """Build non-empty leaf ordering and CSR point offsets for P2M or L2P."""
     starts = tree.src_start if is_src else tree.tgt_start
@@ -182,67 +184,54 @@ def _build_leaf_point_plan(tree: AdaptiveTree, *, is_src: bool) -> _LeafPointPla
     n_pts = tree.n_src if is_src else tree.n_tgt
 
     lf = tree.leaf_boxes
-    counts = ends[lf] - starts[lf]
-    ne_mask = counts > 0
-    ne_boxes = lf[ne_mask]
+    ne_boxes = lf[(ends[lf] - starts[lf]) > 0]
     if ne_boxes.size == 0:
-        empty_i = np.zeros(0, dtype=np.int32)
-        empty_f = np.zeros(0, dtype=np.float64)
+        ef = np.zeros(0, dtype=np.float64)
         return _LeafPointPlan(
-            leaf_boxes=empty_i,
-            offsets=np.zeros(1, dtype=np.int32),
-            cx=empty_f,
-            cy=empty_f,
-            cz=empty_f,
-            inv_h=empty_f,
-            inv_r=empty_f,
-            is_contiguous=True,
-            gather_idx=None,
+            leaf_boxes=np.zeros(0, dtype=np.int32),
+            offsets=np.zeros(1, dtype=np.int32), cx=ef, cy=ef, cz=ef, inv_h=ef,
+            inv_r=ef, is_contiguous=True, gather_idx=None,
             min_leaf_level=max(1, int(tree.max_depth)),
         )
 
-    order = np.argsort(starts[ne_boxes], kind="mergesort")
-    ne_boxes = np.ascontiguousarray(ne_boxes[order], dtype=np.int32)
-    s0 = starts[ne_boxes]
-    e0 = ends[ne_boxes]
-    cnt = e0 - s0
+    ne_boxes = np.ascontiguousarray(
+        ne_boxes[np.argsort(starts[ne_boxes], kind="mergesort")], dtype=np.int32
+    )
+    s0, e0 = starts[ne_boxes], ends[ne_boxes]
     offsets = np.zeros(ne_boxes.size + 1, dtype=np.int32)
-    np.cumsum(cnt, out=offsets[1:])
+    np.cumsum(e0 - s0, out=offsets[1:])
 
     is_contig = (
-        int(s0[0]) == 0
-        and int(e0[-1]) == n_pts
-        and bool(np.all(s0[1:] == e0[:-1]))
+        int(s0[0]) == 0 and int(e0[-1]) == n_pts and bool(np.all(s0[1:] == e0[:-1]))
     )
     gather_idx: np.ndarray | None = None
     if not is_contig:
-        pieces = [
-            np.arange(int(a), int(b), dtype=np.int32)
-            for a, b in zip(s0, e0, strict=True)
-        ]
-        gather_idx = np.ascontiguousarray(np.concatenate(pieces), dtype=np.int32)
+        gather_idx = np.ascontiguousarray(
+            np.concatenate(
+                [
+                    np.arange(int(a), int(b), dtype=np.int32)
+                    for a, b in zip(s0, e0, strict=True)
+                ]
+            ),
+            dtype=np.int32,
+        )
 
     lv = tree.level[ne_boxes].astype(np.int64)
-    h_arr = tree.root_extent / np.ldexp(1.0, lv)
-    inv_h = np.ascontiguousarray(1.0 / h_arr, dtype=np.float64)
-    inv_r = np.ascontiguousarray(2.0 * inv_h, dtype=np.float64)
-    cx = np.ascontiguousarray(tree.centers[ne_boxes, 0], dtype=np.float64)
-    cy = np.ascontiguousarray(tree.centers[ne_boxes, 1], dtype=np.float64)
+    inv_h = np.ascontiguousarray(
+        np.ldexp(1.0, lv) / tree.root_extent, dtype=np.float64
+    )
     cz = (
         np.ascontiguousarray(tree.centers[ne_boxes, 2], dtype=np.float64)
         if tree.dim == 3
         else np.zeros(ne_boxes.size, dtype=np.float64)
     )
     return _LeafPointPlan(
-        leaf_boxes=ne_boxes,
-        offsets=offsets,
-        cx=cx,
-        cy=cy,
-        cz=cz,
-        inv_h=inv_h,
-        inv_r=inv_r,
-        is_contiguous=is_contig,
-        gather_idx=gather_idx,
+        leaf_boxes=ne_boxes, offsets=offsets,
+        cx=np.ascontiguousarray(tree.centers[ne_boxes, 0], dtype=np.float64),
+        cy=np.ascontiguousarray(tree.centers[ne_boxes, 1], dtype=np.float64),
+        cz=cz, inv_h=inv_h,
+        inv_r=np.ascontiguousarray(2.0 * inv_h, dtype=np.float64),
+        is_contiguous=is_contig, gather_idx=gather_idx,
         min_leaf_level=int(np.min(lv)),
     )
 
@@ -311,6 +300,29 @@ class _List34TilePlan:
     l4_has_p2l: bool
 
 
+def _concat_i32(chunks: list[np.ndarray]) -> np.ndarray:
+    """Concatenate a possibly empty list of 1D ``int32`` chunks."""
+    if not chunks:
+        return np.zeros(0, dtype=np.int32)
+    if len(chunks) == 1:
+        return np.ascontiguousarray(chunks[0], dtype=np.int32)
+    return np.ascontiguousarray(np.concatenate(chunks), dtype=np.int32)
+
+
+def _finalize_ttile_csr(
+    n_tt: int, by_ta: list[np.ndarray | None]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert per-target-tile arrays into CSR ``(offs, vals)``."""
+    offs = np.zeros(n_tt + 1, dtype=np.int32)
+    chunks: list[np.ndarray] = []
+    for ta, arr in enumerate(by_ta):
+        if arr is not None:
+            offs[ta + 1] = arr.size
+            chunks.append(arr)
+    np.cumsum(offs, out=offs)
+    return offs, _concat_i32(chunks)
+
+
 def _pack_box_ranges_to_tiles(
     dim: int,
     coords_soa: np.ndarray,
@@ -319,14 +331,8 @@ def _pack_box_ranges_to_tiles(
     ends: np.ndarray,
     tile_w: int = 16,
 ) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray,
 ]:
     """Pack a sequence of box point ranges into fixed-width ``tile_w`` tiles."""
     counts = ends[boxes] - starts[boxes]
@@ -337,16 +343,9 @@ def _pack_box_ranges_to_tiles(
 
     if n_tiles == 0:
         z0 = np.zeros((0, tile_w), dtype=np.float64)
-        zi = np.zeros((0, tile_w), dtype=np.int32)
-        zm = np.zeros((0, tile_w), dtype=bool)
         return (
-            z0,
-            z0,
-            z0,
-            zi,
-            zm,
-            t_starts[:-1],
-            t_starts[1:],
+            z0, z0, z0, np.zeros((0, tile_w), dtype=np.int32),
+            np.zeros((0, tile_w), dtype=bool), t_starts[:-1], t_starts[1:],
             np.zeros(0, dtype=np.int32),
         )
 
@@ -357,20 +356,16 @@ def _pack_box_ranges_to_tiles(
     cur_t = 0
     for bi_pos in range(int(boxes.size)):
         b = int(boxes[bi_pos])
-        p0 = int(starts[b])
-        p1 = int(ends[b])
-        nt_b = int(n_tiles_per[bi_pos])
+        p0, p1, nt_b = int(starts[b]), int(ends[b]), int(n_tiles_per[bi_pos])
         for lt in range(nt_b):
             t_id = cur_t + lt
             tile_owner[t_id] = b
             a = p0 + lt * tile_w
-            c = min(a + tile_w, p1)
-            k = c - a
-            pt_idx[t_id, :k] = np.arange(a, c, dtype=np.int32)
+            k = min(a + tile_w, p1) - a
+            pt_idx[t_id, :k] = np.arange(a, a + k, dtype=np.int32)
             valid[t_id, :k] = True
             if k < tile_w:
-                # Pad coordinates with first valid point in this tile so
-                # well-separated List-3/List-4 distances stay strictly positive.
+                # Pad with first valid point so well-separated distances stay > 0.
                 pt_idx[t_id, k:] = a
         cur_t += nt_b
 
@@ -384,12 +379,24 @@ def _pack_box_ranges_to_tiles(
     return x_t, y_t, z_t, pt_idx, valid, t_starts[:-1], t_starts[1:], tile_owner
 
 
+def _collect_tile_ranges(
+    boxes: np.ndarray, ls: int, le: int, t_start: np.ndarray, t_end: np.ndarray
+) -> list[np.ndarray]:
+    """Collect non-empty ``arange(t_start[b], t_end[b])`` for ``boxes[ls:le]``."""
+    out: list[np.ndarray] = []
+    for k in range(ls, le):
+        sb = int(boxes[k])
+        s0, s1 = int(t_start[sb]), int(t_end[sb])
+        if s1 > s0:
+            out.append(np.arange(s0, s1, dtype=np.int32))
+    return out
+
+
 def _build_tile_plan(tree: AdaptiveTree) -> _AdaptiveTilePlan:
     """Construct the cached 16-wide tile layout and List-1 neighbor table."""
     src_lp = _build_leaf_point_plan(tree, is_src=True)
     tgt_lp = _build_leaf_point_plan(tree, is_src=False)
-    nb = tree.n_boxes
-    w = 16
+    nb, w = tree.n_boxes, 16
 
     sx_t, sy_t, sz_t, s_idx, s_val_b, st_s, st_e, _ = _pack_box_ranges_to_tiles(
         tree.dim, tree.src_soa, src_lp.leaf_boxes, tree.src_start, tree.src_end, w
@@ -402,12 +409,8 @@ def _build_tile_plan(tree: AdaptiveTree) -> _AdaptiveTilePlan:
 
     tx_t, ty_t, tz_t, t_idx, t_val_b, tt_s, tt_e, t_owner = (
         _pack_box_ranges_to_tiles(
-            tree.dim,
-            tree.tgt_soa,
-            tgt_lp.leaf_boxes,
-            tree.tgt_start,
-            tree.tgt_end,
-            w,
+            tree.dim, tree.tgt_soa, tgt_lp.leaf_boxes, tree.tgt_start,
+            tree.tgt_end, w,
         )
     )
     leaf_ttile_start = np.zeros(nb, dtype=np.int32)
@@ -417,115 +420,61 @@ def _build_tile_plan(tree: AdaptiveTree) -> _AdaptiveTilePlan:
         leaf_ttile_end[tgt_lp.leaf_boxes] = tt_e
 
     n_tt = int(tx_t.shape[0])
-    # Build List-1 CSR neighbor tile list per target tile
-    l1_offs = np.zeros(n_tt + 1, dtype=np.int32)
-    l1_chunks: list[np.ndarray] = []
-    for bi_pos in range(int(tgt_lp.leaf_boxes.size)):
-        b = int(tgt_lp.leaf_boxes[bi_pos])
-        t0_tile = int(tt_s[bi_pos])
-        t1_tile = int(tt_e[bi_pos])
-        ls = int(tree.list1_offsets[b])
-        le = int(tree.list1_offsets[b + 1])
-        if le <= ls:
-            continue
-        nbr_tiles_b: list[np.ndarray] = []
-        for k in range(ls, le):
-            sb = int(tree.list1_boxes[k])
-            s_ts = int(leaf_stile_start[sb])
-            s_te = int(leaf_stile_end[sb])
-            if s_te > s_ts:
-                nbr_tiles_b.append(np.arange(s_ts, s_te, dtype=np.int32))
-        if not nbr_tiles_b:
-            continue
-        flat_b = (
-            nbr_tiles_b[0]
-            if len(nbr_tiles_b) == 1
-            else np.concatenate(nbr_tiles_b)
+    l1_by_ta: list[np.ndarray | None] = [None] * n_tt
+    for bi_pos, b_val in enumerate(tgt_lp.leaf_boxes):
+        b = int(b_val)
+        nbrs = _collect_tile_ranges(
+            tree.list1_boxes, int(tree.list1_offsets[b]),
+            int(tree.list1_offsets[b + 1]), leaf_stile_start, leaf_stile_end,
         )
-        cnt_b = int(flat_b.size)
-        for ta in range(t0_tile, t1_tile):
-            l1_offs[ta + 1] = cnt_b
-            l1_chunks.append(flat_b)
-    np.cumsum(l1_offs, out=l1_offs)
-    l1_nbrs = (
-        np.ascontiguousarray(np.concatenate(l1_chunks), dtype=np.int32)
-        if l1_chunks
-        else np.zeros(0, dtype=np.int32)
-    )
+        if nbrs:
+            flat_b = _concat_i32(nbrs)
+            for ta in range(int(tt_s[bi_pos]), int(tt_e[bi_pos])):
+                l1_by_ta[ta] = flat_b
+    l1_offs, l1_nbrs = _finalize_ttile_csr(n_tt, l1_by_ta)
 
-    lv_all = tree.level.astype(np.int64)
-    h_all = tree.root_extent / np.ldexp(1.0, lv_all)
-    box_inv_h = np.ascontiguousarray(1.0 / h_all, dtype=np.float64)
-    box_r = np.ascontiguousarray(0.5 * h_all, dtype=np.float64)
-    box_cx = np.ascontiguousarray(tree.centers[:, 0], dtype=np.float64)
-    box_cy = np.ascontiguousarray(tree.centers[:, 1], dtype=np.float64)
+    h_all = tree.root_extent / np.ldexp(1.0, tree.level.astype(np.int64))
     box_cz = (
         np.ascontiguousarray(tree.centers[:, 2], dtype=np.float64)
         if tree.dim == 3
         else np.zeros(nb, dtype=np.float64)
     )
-    min_lv = min(src_lp.min_leaf_level, tgt_lp.min_leaf_level)
-
     return _AdaptiveTilePlan(
-        dim=tree.dim,
-        n_stiles=int(sx_t.shape[0]),
-        n_ttiles=n_tt,
-        sx_t=sx_t,
-        sy_t=sy_t,
-        sz_t=sz_t,
-        stile_src_idx=s_idx,
+        dim=tree.dim, n_stiles=int(sx_t.shape[0]), n_ttiles=n_tt,
+        sx_t=sx_t, sy_t=sy_t, sz_t=sz_t, stile_src_idx=s_idx,
         stile_valid=np.ascontiguousarray(s_val_b.astype(np.float64)),
-        tx_t=tx_t,
-        ty_t=ty_t,
-        tz_t=tz_t,
-        ttile_tgt_idx=t_idx,
-        ttile_valid_mask=t_val_b,
-        ttile_is_contiguous=tgt_lp.is_contiguous,
-        leaf_stile_start=leaf_stile_start,
-        leaf_stile_end=leaf_stile_end,
-        leaf_ttile_start=leaf_ttile_start,
-        leaf_ttile_end=leaf_ttile_end,
-        ttile_to_leaf=t_owner,
-        l1_offs=l1_offs,
-        l1_nbrs=l1_nbrs,
-        box_cx=box_cx,
-        box_cy=box_cy,
-        box_cz=box_cz,
-        box_inv_h=box_inv_h,
-        box_r=box_r,
-        src_leaf_plan=src_lp,
-        tgt_leaf_plan=tgt_lp,
-        min_leaf_level=min_lv,
+        tx_t=tx_t, ty_t=ty_t, tz_t=tz_t, ttile_tgt_idx=t_idx,
+        ttile_valid_mask=t_val_b, ttile_is_contiguous=tgt_lp.is_contiguous,
+        leaf_stile_start=leaf_stile_start, leaf_stile_end=leaf_stile_end,
+        leaf_ttile_start=leaf_ttile_start, leaf_ttile_end=leaf_ttile_end,
+        ttile_to_leaf=t_owner, l1_offs=l1_offs, l1_nbrs=l1_nbrs,
+        box_cx=np.ascontiguousarray(tree.centers[:, 0], dtype=np.float64),
+        box_cy=np.ascontiguousarray(tree.centers[:, 1], dtype=np.float64),
+        box_cz=box_cz, box_inv_h=np.ascontiguousarray(1.0 / h_all, dtype=np.float64),
+        box_r=np.ascontiguousarray(0.5 * h_all, dtype=np.float64),
+        src_leaf_plan=src_lp, tgt_leaf_plan=tgt_lp,
+        min_leaf_level=min(src_lp.min_leaf_level, tgt_lp.min_leaf_level),
     )
 
 
 def _build_list34_tile_plan(
-    tree: AdaptiveTree,
-    plan: _AdaptiveTilePlan,
-    l3_th: int,
-    l4_th: int,
+    tree: AdaptiveTree, plan: _AdaptiveTilePlan, l3_th: int, l4_th: int
 ) -> _List34TilePlan:
     """Split List-3 and List-4 into M2P/P2L and P2P-fallback tile schedules."""
-    n_tt = plan.n_ttiles
-    w = 16
+    n_tt, w = plan.n_ttiles, 16
 
-    # --- List 3 ---
-    l3_m2p_offs = np.zeros(n_tt + 1, dtype=np.int32)
     l3_m2p_by_ta: list[np.ndarray | None] = [None] * n_tt
     l3_p2p_box_ids: list[int] = []
     l3_p2p_box_map: dict[int, int] = {}
     l3_p2p_per_leaf: dict[int, list[int]] = {}
-
     if tree.list3_boxes.size > 0:
         for b_val in plan.tgt_leaf_plan.leaf_boxes:
             b = int(b_val)
-            ls = int(tree.list3_offsets[b])
-            le = int(tree.list3_offsets[b + 1])
-            if le <= ls:
-                continue
             m2p_s: list[int] = []
             p2p_s: list[int] = []
-            for k in range(ls, le):
+            for k in range(
+                int(tree.list3_offsets[b]), int(tree.list3_offsets[b + 1])
+            ):
                 s = int(tree.list3_boxes[k])
                 ns_s = int(tree.src_end[s] - tree.src_start[s])
                 if ns_s <= 0:
@@ -542,156 +491,102 @@ def _build_list34_tile_plan(
                 for ta in range(
                     int(plan.leaf_ttile_start[b]), int(plan.leaf_ttile_end[b])
                 ):
-                    l3_m2p_offs[ta + 1] = arr_m.size
                     l3_m2p_by_ta[ta] = arr_m
             if p2p_s:
                 l3_p2p_per_leaf[b] = p2p_s
+    l3_m2p_offs, l3_m2p_sboxes = _finalize_ttile_csr(n_tt, l3_m2p_by_ta)
 
-    np.cumsum(l3_m2p_offs, out=l3_m2p_offs)
-    l3_m2p_chunks = [c for c in l3_m2p_by_ta if c is not None]
-    l3_m2p_sboxes = (
-        np.ascontiguousarray(np.concatenate(l3_m2p_chunks), dtype=np.int32)
-        if l3_m2p_chunks
-        else np.zeros(0, dtype=np.int32)
-    )
-
-    l3_p2p_offs = np.zeros(n_tt + 1, dtype=np.int32)
     if l3_p2p_box_ids:
-        ex_boxes = np.asarray(l3_p2p_box_ids, dtype=np.int32)
         ex_sx, ex_sy, ex_sz, ex_idx, ex_val_b, ex_ts, ex_te, _ = (
             _pack_box_ranges_to_tiles(
-                tree.dim, tree.src_soa, ex_boxes, tree.src_start, tree.src_end, w
+                tree.dim, tree.src_soa, np.asarray(l3_p2p_box_ids, dtype=np.int32),
+                tree.src_start, tree.src_end, w,
             )
         )
         ex_val = np.ascontiguousarray(ex_val_b.astype(np.float64))
         l3_p2p_by_ta: list[np.ndarray | None] = [None] * n_tt
         for b, s_list in l3_p2p_per_leaf.items():
-            tiles_b: list[np.ndarray] = []
-            for s in s_list:
-                pos = l3_p2p_box_map[s]
-                tiles_b.append(
-                    np.arange(int(ex_ts[pos]), int(ex_te[pos]), dtype=np.int32)
-                )
-            flat_b = (
-                tiles_b[0] if len(tiles_b) == 1 else np.concatenate(tiles_b)
+            flat_b = _concat_i32(
+                [
+                    np.arange(
+                        int(ex_ts[l3_p2p_box_map[s]]), int(ex_te[l3_p2p_box_map[s]]),
+                        dtype=np.int32,
+                    )
+                    for s in s_list
+                ]
             )
             for ta in range(
                 int(plan.leaf_ttile_start[b]), int(plan.leaf_ttile_end[b])
             ):
-                l3_p2p_offs[ta + 1] = flat_b.size
                 l3_p2p_by_ta[ta] = flat_b
-        np.cumsum(l3_p2p_offs, out=l3_p2p_offs)
-        l3_p2p_chunks = [c for c in l3_p2p_by_ta if c is not None]
-        l3_p2p_stiles = (
-            np.ascontiguousarray(np.concatenate(l3_p2p_chunks), dtype=np.int32)
-            if l3_p2p_chunks
-            else np.zeros(0, dtype=np.int32)
-        )
+        l3_p2p_offs, l3_p2p_stiles = _finalize_ttile_csr(n_tt, l3_p2p_by_ta)
     else:
-        ex_sx = np.zeros((0, w), dtype=np.float64)
-        ex_sy = np.zeros((0, w), dtype=np.float64)
-        ex_sz = np.zeros((0, w), dtype=np.float64)
+        z0 = np.zeros((0, w), dtype=np.float64)
+        ex_sx = ex_sy = ex_sz = ex_val = z0
         ex_idx = np.zeros((0, w), dtype=np.int32)
-        ex_val = np.zeros((0, w), dtype=np.float64)
+        l3_p2p_offs = np.zeros(n_tt + 1, dtype=np.int32)
         l3_p2p_stiles = np.zeros(0, dtype=np.int32)
 
-    # --- List 4 ---
-    l4_p2p_offs = np.zeros(n_tt + 1, dtype=np.int32)
     l4_p2p_by_ta: list[np.ndarray | None] = [None] * n_tt
-    l4_p2l_boxes_list: list[int] = []
+    l4_p2l_boxes: list[int] = []
     l4_p2l_counts: list[int] = []
     l4_p2l_chunks: list[np.ndarray] = []
-
     if tree.list4_boxes.size > 0:
         for b in range(tree.n_boxes):
-            ls = int(tree.list4_offsets[b])
-            le = int(tree.list4_offsets[b + 1])
+            ls, le = int(tree.list4_offsets[b]), int(tree.list4_offsets[b + 1])
             if le <= ls:
                 continue
-            tiles_b = []
-            for k in range(ls, le):
-                s = int(tree.list4_boxes[k])
-                s_ts = int(plan.leaf_stile_start[s])
-                s_te = int(plan.leaf_stile_end[s])
-                if s_te > s_ts:
-                    tiles_b.append(np.arange(s_ts, s_te, dtype=np.int32))
+            tiles_b = _collect_tile_ranges(
+                tree.list4_boxes, ls, le, plan.leaf_stile_start, plan.leaf_stile_end
+            )
             if not tiles_b:
                 continue
-            flat_b = (
-                tiles_b[0] if len(tiles_b) == 1 else np.concatenate(tiles_b)
-            )
-            nt_b = int(tree.tgt_end[b] - tree.tgt_start[b])
-            if int(tree.is_leaf[b]) and nt_b <= l4_th:
+            flat_b = _concat_i32(tiles_b)
+            if (
+                int(tree.is_leaf[b])
+                and int(tree.tgt_end[b] - tree.tgt_start[b]) <= l4_th
+            ):
                 for ta in range(
                     int(plan.leaf_ttile_start[b]), int(plan.leaf_ttile_end[b])
                 ):
-                    l4_p2p_offs[ta + 1] = flat_b.size
                     l4_p2p_by_ta[ta] = flat_b
             else:
-                l4_p2l_boxes_list.append(b)
+                l4_p2l_boxes.append(b)
                 l4_p2l_counts.append(int(flat_b.size))
                 l4_p2l_chunks.append(flat_b)
+    l4_p2p_offs, l4_p2p_stiles = _finalize_ttile_csr(n_tt, l4_p2p_by_ta)
 
-    np.cumsum(l4_p2p_offs, out=l4_p2p_offs)
-    l4_p2p_chunks = [c for c in l4_p2p_by_ta if c is not None]
-    l4_p2p_stiles = (
-        np.ascontiguousarray(np.concatenate(l4_p2p_chunks), dtype=np.int32)
-        if l4_p2p_chunks
-        else np.zeros(0, dtype=np.int32)
-    )
-
-    l4_p2l_tboxes = np.asarray(l4_p2l_boxes_list, dtype=np.int32)
-    l4_p2l_offs = np.zeros(l4_p2l_tboxes.size + 1, dtype=np.int32)
+    l4_tb = np.asarray(l4_p2l_boxes, dtype=np.int32)
+    l4_p2l_offs = np.zeros(l4_tb.size + 1, dtype=np.int32)
     if l4_p2l_counts:
-        np.cumsum(
-            np.asarray(l4_p2l_counts, dtype=np.int32), out=l4_p2l_offs[1:]
+        np.cumsum(np.asarray(l4_p2l_counts, dtype=np.int32), out=l4_p2l_offs[1:])
+    l4_p2l_stiles = _concat_i32(l4_p2l_chunks)
+    if l4_tb.size > 0:
+        l4_cx, l4_cy, l4_cz, l4_ih, l4_r = (
+            np.ascontiguousarray(arr[l4_tb])
+            for arr in (
+                plan.box_cx, plan.box_cy, plan.box_cz, plan.box_inv_h, plan.box_r,
+            )
         )
-    l4_p2l_stiles = (
-        np.ascontiguousarray(np.concatenate(l4_p2l_chunks), dtype=np.int32)
-        if l4_p2l_chunks
-        else np.zeros(0, dtype=np.int32)
-    )
-    if l4_p2l_tboxes.size > 0:
-        l4_cx = np.ascontiguousarray(plan.box_cx[l4_p2l_tboxes])
-        l4_cy = np.ascontiguousarray(plan.box_cy[l4_p2l_tboxes])
-        l4_cz = np.ascontiguousarray(plan.box_cz[l4_p2l_tboxes])
-        l4_ih = np.ascontiguousarray(plan.box_inv_h[l4_p2l_tboxes])
-        l4_r = np.ascontiguousarray(plan.box_r[l4_p2l_tboxes])
     else:
         ef = np.zeros(0, dtype=np.float64)
         l4_cx = l4_cy = l4_cz = l4_ih = l4_r = ef
 
     return _List34TilePlan(
-        l3_m2p_offs=l3_m2p_offs,
-        l3_m2p_sboxes=l3_m2p_sboxes,
-        l3_has_m2p=bool(l3_m2p_sboxes.size > 0),
-        l3_p2p_offs=l3_p2p_offs,
-        l3_p2p_stiles=l3_p2p_stiles,
-        l3_extra_sx=ex_sx,
-        l3_extra_sy=ex_sy,
-        l3_extra_sz=ex_sz,
-        l3_extra_src_idx=ex_idx,
-        l3_extra_valid=ex_val,
-        l3_has_p2p=bool(l3_p2p_stiles.size > 0),
-        l4_p2p_offs=l4_p2p_offs,
-        l4_p2p_stiles=l4_p2p_stiles,
-        l4_has_p2p=bool(l4_p2p_stiles.size > 0),
-        l4_p2l_tboxes=l4_p2l_tboxes,
-        l4_p2l_cx=l4_cx,
-        l4_p2l_cy=l4_cy,
-        l4_p2l_cz=l4_cz,
-        l4_p2l_inv_h=l4_ih,
-        l4_p2l_r=l4_r,
-        l4_p2l_offs=l4_p2l_offs,
-        l4_p2l_stiles=l4_p2l_stiles,
-        l4_has_p2l=bool(l4_p2l_tboxes.size > 0),
+        l3_m2p_offs=l3_m2p_offs, l3_m2p_sboxes=l3_m2p_sboxes,
+        l3_has_m2p=bool(l3_m2p_sboxes.size > 0), l3_p2p_offs=l3_p2p_offs,
+        l3_p2p_stiles=l3_p2p_stiles, l3_extra_sx=ex_sx, l3_extra_sy=ex_sy,
+        l3_extra_sz=ex_sz, l3_extra_src_idx=ex_idx, l3_extra_valid=ex_val,
+        l3_has_p2p=bool(l3_p2p_stiles.size > 0), l4_p2p_offs=l4_p2p_offs,
+        l4_p2p_stiles=l4_p2p_stiles, l4_has_p2p=bool(l4_p2p_stiles.size > 0),
+        l4_p2l_tboxes=l4_tb, l4_p2l_cx=l4_cx, l4_p2l_cy=l4_cy, l4_p2l_cz=l4_cz,
+        l4_p2l_inv_h=l4_ih, l4_p2l_r=l4_r, l4_p2l_offs=l4_p2l_offs,
+        l4_p2l_stiles=l4_p2l_stiles, l4_has_p2l=bool(l4_tb.size > 0),
     )
 
 
 def _unpack_tiled_into_1d(
-    out_1d: np.ndarray,
-    tiled: np.ndarray,
-    plan: _AdaptiveTilePlan,
+    out_1d: np.ndarray, tiled: np.ndarray, plan: _AdaptiveTilePlan
 ) -> None:
     """Add valid slots of ``tiled (n_ttiles, 16)`` into ``out_1d (n_tgt,)``."""
     if plan.n_ttiles == 0:
@@ -715,21 +610,17 @@ def _bind_lap2d_unpadded_p2p(
     """Build a load-balanced unpadded streaming 2D Laplace P2P binding."""
     active: list[tuple[int, np.ndarray, int]] = []
     for b, s_list in pairs:
-        t0_b, t1_b = int(tree.tgt_start[b]), int(tree.tgt_end[b])
-        nt_b = t1_b - t0_b
+        nt_b = int(tree.tgt_end[b]) - int(tree.tgt_start[b])
         if nt_b <= 0 or not s_list:
             continue
         chunks = [
-            np.arange(
-                int(tree.src_start[s]), int(tree.src_end[s]), dtype=np.int32
-            )
+            np.arange(int(tree.src_start[s]), int(tree.src_end[s]), dtype=np.int32)
             for s in s_list
             if int(tree.src_end[s]) > int(tree.src_start[s])
         ]
-        if not chunks:
-            continue
-        s_idx_b = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
-        active.append((b, s_idx_b, nt_b * int(s_idx_b.size)))
+        if chunks:
+            s_idx_b = _concat_i32(chunks)
+            active.append((b, s_idx_b, nt_b * int(s_idx_b.size)))
     if not active:
         return None
 
@@ -738,110 +629,69 @@ def _bind_lap2d_unpadded_p2p(
     af_k = _get_adaptive_kernels_mod()
     works = np.asarray([w for _, _, w in active], dtype=np.int64)
     desc = np.argsort(-works, kind="stable")
-    # Interleave heavy leaves across 4 contiguous quarters for static OpenMP
     bal = np.concatenate([desc[r::4] for r in range(4)])
 
-    n_act = int(bal.size)
-    t_offs = np.zeros(n_act + 1, dtype=np.int64)
-    s_offs = np.zeros(n_act + 1, dtype=np.int64)
+    t_offs = np.zeros(bal.size + 1, dtype=np.int64)
+    s_offs = np.zeros(bal.size + 1, dtype=np.int64)
     t_chunks: list[np.ndarray] = []
     s_chunks: list[np.ndarray] = []
     for pos, idx in enumerate(bal):
         b, s_idx_b, _ = active[int(idx)]
-        t0_b, t1_b = int(tree.tgt_start[b]), int(tree.tgt_end[b])
-        t_arr = np.arange(t0_b, t1_b, dtype=np.int32)
+        t_arr = np.arange(
+            int(tree.tgt_start[b]), int(tree.tgt_end[b]), dtype=np.int32
+        )
         t_chunks.append(t_arr)
         s_chunks.append(s_idx_b)
         t_offs[pos + 1] = t_offs[pos] + t_arr.size
         s_offs[pos + 1] = s_offs[pos] + s_idx_b.size
 
-    tgt_idx = np.ascontiguousarray(np.concatenate(t_chunks), dtype=np.int32)
-    src_idx = np.ascontiguousarray(np.concatenate(s_chunks), dtype=np.int32)
+    tgt_idx, src_idx = _concat_i32(t_chunks), _concat_i32(s_chunks)
     tx_v = np.ascontiguousarray(tree.tgt_soa[0, tgt_idx], dtype=np.float64)
     ty_v = np.ascontiguousarray(tree.tgt_soa[1, tgt_idx], dtype=np.float64)
     sx_v = np.ascontiguousarray(tree.src_soa[0, src_idx], dtype=np.float64)
     sy_v = np.ascontiguousarray(tree.src_soa[1, src_idx], dtype=np.float64)
-    q_v = np.zeros(src_idx.size, dtype=np.float64)
-    dx_v = np.zeros(src_idx.size, dtype=np.float64)
-    dy_v = np.zeros(src_idx.size, dtype=np.float64)
-    pot_v = np.zeros(tgt_idx.size, dtype=np.float64)
-    gx_v = np.zeros(tgt_idx.size, dtype=np.float64)
-    gy_v = np.zeros(tgt_idx.size, dtype=np.float64)
+    q_v, dx_v, dy_v = (np.zeros(src_idx.size, dtype=np.float64) for _ in range(3))
+    pot_v, gx_v, gy_v = (np.zeros(tgt_idx.size, dtype=np.float64) for _ in range(3))
 
-    use_par = n_act >= 4 and int(works.sum()) >= 16384
+    use_par = int(bal.size) >= 4 and int(works.sum()) >= 16384
     if has_chg and not has_dip:
         kn = af_k.native_c_adaptive_fmm_kernel(
             "list1_p2p_2d_laplace_chg_pg2", "<f8", parallel=use_par
         )
         bound = kn.bind(
-            Rows(tx_v, offsets=t_offs),
-            Rows(ty_v, offsets=t_offs),
-            Rows(sx_v, offsets=s_offs),
-            Rows(sy_v, offsets=s_offs),
-            Rows(q_v, offsets=s_offs),
-            float(scale),
-            Rows(pot_v, offsets=t_offs),
-            Rows(gx_v, offsets=t_offs),
-            Rows(gy_v, offsets=t_offs),
+            Rows(tx_v, offsets=t_offs), Rows(ty_v, offsets=t_offs),
+            Rows(sx_v, offsets=s_offs), Rows(sy_v, offsets=s_offs),
+            Rows(q_v, offsets=s_offs), float(scale), Rows(pot_v, offsets=t_offs),
+            Rows(gx_v, offsets=t_offs), Rows(gy_v, offsets=t_offs),
         )
     else:
         kn = af_k.native_c_adaptive_fmm_kernel(
             "list1_p2p_2d_laplace_full", "<f8", parallel=use_par
         )
         bound = kn.bind(
-            Rows(tx_v, offsets=t_offs),
-            Rows(ty_v, offsets=t_offs),
-            Rows(sx_v, offsets=s_offs),
-            Rows(sy_v, offsets=s_offs),
-            Rows(q_v, offsets=s_offs),
-            Rows(dx_v, offsets=s_offs),
-            Rows(dy_v, offsets=s_offs),
-            float(scale),
-            1.0 if has_chg else 0.0,
-            1.0 if has_dip else 0.0,
-            Rows(pot_v, offsets=t_offs),
-            Rows(gx_v, offsets=t_offs),
-            Rows(gy_v, offsets=t_offs),
+            Rows(tx_v, offsets=t_offs), Rows(ty_v, offsets=t_offs),
+            Rows(sx_v, offsets=s_offs), Rows(sy_v, offsets=s_offs),
+            Rows(q_v, offsets=s_offs), Rows(dx_v, offsets=s_offs),
+            Rows(dy_v, offsets=s_offs), float(scale), 1.0 if has_chg else 0.0,
+            1.0 if has_dip else 0.0, Rows(pot_v, offsets=t_offs),
+            Rows(gx_v, offsets=t_offs), Rows(gy_v, offsets=t_offs),
         )
-
     return {
-        "tgt_idx": tgt_idx,
-        "src_idx": src_idx,
-        "q_v": q_v,
-        "dx_v": dx_v,
-        "dy_v": dy_v,
-        "pot_v": pot_v,
-        "gx_v": gx_v,
-        "gy_v": gy_v,
-        "bound": bound,
+        "tgt_idx": tgt_idx, "src_idx": src_idx, "q_v": q_v, "dx_v": dx_v,
+        "dy_v": dy_v, "pot_v": pot_v, "gx_v": gx_v, "gy_v": gy_v, "bound": bound,
     }
 
 
 def _bind_tiled_p2p_stage(
-    dim: int,
-    kappa: float,
-    scale: float,
-    has_chg: bool,
-    has_dip: bool,
-    tx_t: np.ndarray,
-    ty_t: np.ndarray,
-    tz_t: np.ndarray,
-    sx_t: np.ndarray,
-    sy_t: np.ndarray,
-    sz_t: np.ndarray,
-    q_t: np.ndarray,
-    dx_t: np.ndarray,
-    dy_t: np.ndarray,
-    dz_t: np.ndarray,
-    nbr_offs: np.ndarray,
-    nbr_tiles: np.ndarray,
-    max_dist: float,
-    pot_t: np.ndarray,
-    gx_t: np.ndarray,
-    gy_t: np.ndarray,
-    gz_t: np.ndarray,
+    dim: int, kappa: float, scale: float, has_chg: bool, has_dip: bool,
+    tx_t: np.ndarray, ty_t: np.ndarray, tz_t: np.ndarray,
+    sx_t: np.ndarray, sy_t: np.ndarray, sz_t: np.ndarray,
+    q_t: np.ndarray, dx_t: np.ndarray, dy_t: np.ndarray, dz_t: np.ndarray,
+    nbr_offs: np.ndarray, nbr_tiles: np.ndarray, max_dist: float,
+    pot_t: np.ndarray, gx_t: np.ndarray, gy_t: np.ndarray, gz_t: np.ndarray,
 ) -> Any:
     """Bind one 16x16 tiled SIMD P2P stage to persistent workspace buffers."""
+    del dim
     if nbr_tiles.size == 0 or tx_t.shape[0] == 0:
         return None
     from loopty import Rows
@@ -851,128 +701,35 @@ def _bind_tiled_p2p_stage(
         np.ascontiguousarray(nbr_tiles, dtype=np.int32),
         offsets=np.ascontiguousarray(nbr_offs, dtype=np.int64),
     )
-    w_chg = 1.0 if has_chg else 0.0
-    w_dip = 1.0 if has_dip else 0.0
-
-    del dim
+    chg_only = has_chg and not has_dip
     if kappa == 0.0:
-        if has_chg and not has_dip:
-            kn = af_k.native_c_adaptive_fmm_kernel(
-                "list1_p2p_3d_laplace_chg_pg2", "<f8"
-            )
-            return kn.bind(
-                tx_t,
-                ty_t,
-                tz_t,
-                sx_t,
-                sy_t,
-                sz_t,
-                q_t,
-                nbr_rows,
-                scale,
-                pot_t,
-                gx_t,
-                gy_t,
-                gz_t,
-            )
-        kn = af_k.native_c_adaptive_fmm_kernel(
-            "list1_p2p_3d_laplace_full", "<f8"
+        kind = (
+            "list1_p2p_3d_laplace_chg_pg2"
+            if chg_only
+            else "list1_p2p_3d_laplace_full"
         )
-        return kn.bind(
-            tx_t,
-            ty_t,
-            tz_t,
-            sx_t,
-            sy_t,
-            sz_t,
-            q_t,
-            dx_t,
-            dy_t,
-            dz_t,
-            nbr_rows,
-            scale,
-            w_chg,
-            w_dip,
-            pot_t,
-            gx_t,
-            gy_t,
-            gz_t,
-        )
+        n_sq, neg_k_sc = 6, 0.0
+    else:
+        n_sq = af_k.select_yukawa_squaring_steps(kappa * max(max_dist, 1.0))
+        if n_sq is not None and n_sq > 0:
+            neg_k_sc = -kappa / float(1 << n_sq)
+            kind = (
+                "list1_p2p_3d_yukawa_ss_chg_pg2"
+                if chg_only
+                else "list1_p2p_3d_yukawa_ss_full"
+            )
+        else:
+            n_sq, neg_k_sc, chg_only = 6, 0.0, False
+            kind = "list1_p2p_3d_yukawa_exact_full"
 
-    # Guard both actual pair distances (<= max_dist) and the self-interaction
-    # fallback r=1.0 (used when r2 == 0) so Horner exp(-kappa*r/2^n_sq) never
-    # overflows during squaring; select_yukawa_squaring_steps returns 0 when
-    # max_kr > 64 and must route to exact exp().
-    n_sq = af_k.select_yukawa_squaring_steps(kappa * max(max_dist, 1.0))
-    if n_sq is not None and n_sq > 0:
-        neg_k_sc = -kappa / float(1 << n_sq)
-        if has_chg and not has_dip:
-            kn = af_k.native_c_adaptive_fmm_kernel(
-                "list1_p2p_3d_yukawa_ss_chg_pg2", "<f8", n_sq=n_sq
-            )
-            return kn.bind(
-                tx_t,
-                ty_t,
-                tz_t,
-                sx_t,
-                sy_t,
-                sz_t,
-                q_t,
-                nbr_rows,
-                kappa,
-                neg_k_sc,
-                scale,
-                pot_t,
-                gx_t,
-                gy_t,
-                gz_t,
-            )
-        kn = af_k.native_c_adaptive_fmm_kernel(
-            "list1_p2p_3d_yukawa_ss_full", "<f8", n_sq=n_sq
-        )
+    kn = af_k.native_c_adaptive_fmm_kernel(kind, "<f8", n_sq=int(n_sq))
+    if chg_only:
         return kn.bind(
-            tx_t,
-            ty_t,
-            tz_t,
-            sx_t,
-            sy_t,
-            sz_t,
-            q_t,
-            dx_t,
-            dy_t,
-            dz_t,
-            nbr_rows,
-            kappa,
-            neg_k_sc,
-            scale,
-            w_chg,
-            w_dip,
-            pot_t,
-            gx_t,
-            gy_t,
-            gz_t,
+            tx_t, ty_t, tz_t, sx_t, sy_t, sz_t, q_t, nbr_rows, float(kappa),
+            float(neg_k_sc), float(scale), pot_t, gx_t, gy_t, gz_t,
         )
-    kn = af_k.native_c_adaptive_fmm_kernel(
-        "list1_p2p_3d_yukawa_exact_full", "<f8"
-    )
     return kn.bind(
-        tx_t,
-        ty_t,
-        tz_t,
-        sx_t,
-        sy_t,
-        sz_t,
-        q_t,
-        dx_t,
-        dy_t,
-        dz_t,
-        nbr_rows,
-        kappa,
-        scale,
-        w_chg,
-        w_dip,
-        pot_t,
-        gx_t,
-        gy_t,
-        gz_t,
+        tx_t, ty_t, tz_t, sx_t, sy_t, sz_t, q_t, dx_t, dy_t, dz_t, nbr_rows,
+        float(kappa), float(neg_k_sc), float(scale), 1.0 if has_chg else 0.0,
+        1.0 if has_dip else 0.0, pot_t, gx_t, gy_t, gz_t,
     )

@@ -417,9 +417,7 @@ def test_flat_arena_memory_budget_and_validation() -> None:
             charges=np.ones(500, dtype=np.complex128)
         )
     with pytest.raises(ValueError, match="list3_p2p_threshold"):
-        AdaptiveNativeFMM(src).evaluate(
-            charges=np.ones(500), list3_p2p_threshold=-1
-        )
+        AdaptiveNativeFMM(src).evaluate(charges=np.ones(500), list3_p2p_threshold=-1)
     with pytest.raises(ValueError, match="finite"):
         bad_src = src.copy()
         bad_src[0, 0] = np.nan
@@ -438,6 +436,7 @@ def test_zero_legacy_native_c_and_raw_loopy_tokens() -> None:
         "probe_c99_compiler",
         "ctypes.CDLL",
         "CDLL(",
+        "AOTExternalCModule",
         "import subprocess",
         "import loopy",
         "from loopy",
@@ -498,35 +497,49 @@ def test_adaptive_fmm_loopty_kernels_registry_and_multitarget_isl() -> None:
             assert ok, f"{kind} target={tgt} not buildable: {msg}"
         sc = af_k.adaptive_fmm_schedule(kind, "<f8", target="c")
         facts = sc.facts()
-        refuted = [
-            f for f in facts if getattr(f.status, "name", "") == "REFUTED"
-        ]
+        refuted = [f for f in facts if getattr(f.status, "name", "") == "REFUTED"]
         undecided = [
             f
             for f in facts
-            if f.kind != "assumption"
-            and getattr(f.status, "name", "") != "DECIDED"
+            if f.kind != "assumption" and getattr(f.status, "name", "") != "DECIDED"
         ]
         assert not refuted, f"{kind} has REFUTED facts: {refuted}"
         assert not undecided, f"{kind} has UNDECIDED facts: {undecided}"
 
 
 def test_adaptive_fmm_aot_bundle_native_c_and_wasm(tmp_path) -> None:
-    """Verify dense AOT schedules + external C modules build for C and WASM."""
+    """Verify dense AOT schedules + zero raw-C99 LIR bundle build for C and WASM."""
     from loopty.backends.aot import AOTLibrary, build_library
 
     import volumential.fmm._adaptive_fmm_kernels as af_k
     from volumential._native.builder import verify_bundle_manifest
     from volumential.fmm.adaptive_native_fmm import _get_adaptive_aot_lib
 
-    # Native-C AOT library (cached & SHA-256 verified)
+    assert af_k.build_adaptive_fmm_external_modules("c") == ()
+    assert af_k.build_adaptive_fmm_external_modules("wasm") == ()
+
+    # Native-C AOT library (cached & SHA-256 verified) + Loopty LIR StageBundle
     if adaptive_native_c_available():
         lib = _get_adaptive_aot_lib()
         assert hasattr(lib, "adaptive_direct_3d_lap")
         assert hasattr(lib, "adaptive_direct_2d_lap")
         assert hasattr(lib, "adaptive_bessel2d_trans_q0")
-        assert hasattr(lib, "adaptive_tree_build_handle")
-        assert hasattr(lib, "af_bessel2d_direct_p2p")
+        bundle = af_k.get_adaptive_lir_bundle()
+        assert bundle is not None
+        for st_name in (
+            "tree_level_partition",
+            "tree_populate_children",
+            "tree_gather_soa",
+            "tree_colleagues_pass",
+            "tree_lists1234_pass",
+            "bessel2d_direct_p2p",
+            "bessel2d_list1_p2p",
+            "bessel2d_p2m",
+            "bessel2d_list3_m2p",
+            "bessel2d_list4_p2l",
+            "bessel2d_l2p",
+        ):
+            assert bundle[st_name] is not None
 
     # WebAssembly AOT target emission + manifest verification
     from loopty.backends.wasm import detect_wasm_toolchain
