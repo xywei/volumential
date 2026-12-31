@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import math
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +55,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEV_TRAV_DIR = _REPO_ROOT / "volumential" / "_runtime" / "device_traversal"
 
 
+@lru_cache(maxsize=1)
 def _try_make_cl_queue() -> Any | None:
-    """Return an OpenCL ``CommandQueue`` if an OpenCL platform is available."""
+    """Return a cached OpenCL ``CommandQueue`` if an OpenCL platform is available."""
     try:
         import pyopencl as cl
 
@@ -160,348 +162,85 @@ def test_device_traversal_module_strictly_layer0() -> None:
 
 
 def test_all_device_traversal_loopty_kernels_discharged() -> None:
-    """Every ``@kernel`` in ``device_traversal.py`` discharges ISL & builds C/OCL."""
-    # Exhaustively discover every top-level LooptyKernel in device_traversal.
+    """Every ``@kernel`` in ``device_traversal`` discharges ISL & builds C/OCL."""
     discovered = {
-        name
-        for name, obj in vars(dt).items()
-        if isinstance(obj, LooptyKernel)
+        name for name, obj in vars(dt).items() if isinstance(obj, LooptyKernel)
     }
-    specs: list[tuple[str, Any, list[Schedule]]] = [
-        (
-            "device_morton_encode_2d_kernel",
-            dt.device_morton_encode_2d_kernel,
-            [
-                Schedule(dt.device_morton_encode_2d_kernel, target="c").parallel(
-                    dt.device_morton_encode_2d_kernel.i
-                ),
-                dt._morton_2d_ocl("cpu"),
-                dt._morton_2d_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "device_morton_encode_3d_kernel",
-            dt.device_morton_encode_3d_kernel,
-            [
-                Schedule(dt.device_morton_encode_3d_kernel, target="c").parallel(
-                    dt.device_morton_encode_3d_kernel.i
-                ),
-                dt._morton_3d_ocl("cpu"),
-                dt._morton_3d_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "radix_histogram_8bit_kernel",
-            dt.radix_histogram_8bit_kernel.specialize(block_stride=1024),
-            [
-                Schedule(
-                    dt.radix_histogram_8bit_kernel.specialize(block_stride=1024),
-                    target="c",
-                ).parallel(
-                    dt.radix_histogram_8bit_kernel.specialize(block_stride=1024).b
-                ),
-                dt._radix_hist_ocl(1024, "cpu"),
-                dt._radix_hist_ocl(256, "gpu", 64),
-            ],
-        ),
-        (
-            "blelloch_scan_blocks_i32_kernel",
-            dt.blelloch_scan_blocks_i32_kernel.specialize(block_stride=256),
-            [
-                Schedule(
-                    dt.blelloch_scan_blocks_i32_kernel.specialize(block_stride=256),
-                    target="c",
-                ).parallel(
-                    dt.blelloch_scan_blocks_i32_kernel.specialize(
-                        block_stride=256
-                    ).b
-                ),
-                dt._scan_blocks_ocl(256, "cpu"),
-                dt._scan_blocks_ocl(256, "gpu", 64),
-            ],
-        ),
-        (
-            "blelloch_add_offsets_i32_kernel",
-            dt.blelloch_add_offsets_i32_kernel.specialize(block_stride=256),
-            [
-                Schedule(
-                    dt.blelloch_add_offsets_i32_kernel.specialize(block_stride=256),
-                    target="c",
-                ).parallel(
-                    dt.blelloch_add_offsets_i32_kernel.specialize(
-                        block_stride=256
-                    ).i
-                ),
-                dt._scan_add_ocl(256, "cpu"),
-                dt._scan_add_ocl(256, "gpu", 64),
-            ],
-        ),
-        (
-            "radix_compute_pos_8bit_kernel",
-            dt.radix_compute_pos_8bit_kernel.specialize(block_stride=1024),
-            [
-                Schedule(
-                    dt.radix_compute_pos_8bit_kernel.specialize(block_stride=1024),
-                    target="c",
-                ).parallel(
-                    dt.radix_compute_pos_8bit_kernel.specialize(
-                        block_stride=1024
-                    ).b
-                ),
-                dt._radix_pos_ocl(1024, "cpu"),
-                dt._radix_pos_ocl(256, "gpu", 64),
-            ],
-        ),
-        (
-            "radix_apply_scatter_kernel",
-            dt.radix_apply_scatter_kernel,
-            [
-                Schedule(dt.radix_apply_scatter_kernel, target="c").parallel(
-                    dt.radix_apply_scatter_kernel.i
-                ),
-                dt._radix_scatter_ocl("cpu"),
-                dt._radix_scatter_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "karras_radix_tree_kernel",
-            dt.karras_radix_tree_kernel,
-            [
-                Schedule(dt.karras_radix_tree_kernel, target="c").parallel(
-                    dt.karras_radix_tree_kernel.i
-                ),
-                dt._karras_ocl("cpu"),
-                dt._karras_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "iota_i32_kernel",
-            dt.iota_i32_kernel,
-            [
-                Schedule(dt.iota_i32_kernel, target="c").parallel(
-                    dt.iota_i32_kernel.i
-                ),
-                dt._iota_ocl("cpu"),
-                dt._iota_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "karras_scatter_parents_side_kernel",
-            dt.karras_scatter_parents_side_kernel,
-            [
-                Schedule(
-                    dt.karras_scatter_parents_side_kernel, target="c"
-                ).parallel(dt.karras_scatter_parents_side_kernel.i),
-                dt._karras_parents_ocl("cpu"),
-                dt._karras_parents_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "karras_resolve_oct_rep_kernel",
-            dt.karras_resolve_oct_rep_kernel,
-            [
-                Schedule(dt.karras_resolve_oct_rep_kernel, target="c").parallel(
-                    dt.karras_resolve_oct_rep_kernel.i
-                ),
-                dt._karras_rep_ocl("cpu"),
-                dt._karras_rep_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "karras_count_octree_boxes_kernel",
-            dt.karras_count_octree_boxes_kernel,
-            [
-                Schedule(
-                    dt.karras_count_octree_boxes_kernel, target="c"
-                ).parallel(dt.karras_count_octree_boxes_kernel.idx),
-                dt._karras_count_ocl("cpu"),
-                dt._karras_count_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "karras_emit_octree_boxes_kernel",
-            dt.karras_emit_octree_boxes_kernel,
-            [
-                Schedule(dt.karras_emit_octree_boxes_kernel, target="c").parallel(
-                    dt.karras_emit_octree_boxes_kernel.idx
-                ),
-                dt._karras_emit_ocl("cpu"),
-                dt._karras_emit_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "octree_gather_and_geom_kernel",
-            dt.octree_gather_and_geom_kernel,
-            [
-                Schedule(dt.octree_gather_and_geom_kernel, target="c").parallel(
-                    dt.octree_gather_and_geom_kernel.b
-                ),
-                dt._octree_gather_ocl("cpu"),
-                dt._octree_gather_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "octree_link_parents_kernel",
-            dt.octree_link_parents_kernel,
-            [
-                Schedule(dt.octree_link_parents_kernel, target="c").parallel(
-                    dt.octree_link_parents_kernel.b
-                ),
-                dt._octree_link_ocl("cpu"),
-                dt._octree_link_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "scatter_children_unique_kernel",
-            dt.scatter_children_unique_kernel,
-            [
-                Schedule(dt.scatter_children_unique_kernel, target="c").parallel(
-                    dt.scatter_children_unique_kernel.i
-                ),
-                dt._scatter_ch_ocl("cpu"),
-                dt._scatter_ch_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "reorder_points_kernel",
-            dt.reorder_points_kernel,
-            [
-                Schedule(dt.reorder_points_kernel, target="c").parallel(
-                    dt.reorder_points_kernel.i
-                ),
-                dt._reorder_pts_ocl("cpu"),
-                dt._reorder_pts_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "colleague_build_level_kernel",
-            dt.colleague_build_level_kernel,
-            [
-                Schedule(dt.colleague_build_level_kernel, target="c").parallel(
-                    dt.colleague_build_level_kernel.i
-                ),
-                dt._colleague_level_ocl("cpu"),
-                dt._colleague_level_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "colleague_list1_case_kernel",
-            dt.colleague_list1_case_kernel,
-            [
-                Schedule(dt.colleague_list1_case_kernel, target="c").parallel(
-                    dt.colleague_list1_case_kernel.i
-                ),
-                dt._colleague_l1_case_ocl("cpu"),
-                dt._colleague_l1_case_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "colleague_list2_query_kernel",
-            dt.colleague_list2_query_kernel,
-            [
-                Schedule(dt.colleague_list2_query_kernel, target="c").parallel(
-                    dt.colleague_list2_query_kernel.qi
-                ),
-                dt._colleague_l2_ocl("cpu"),
-                dt._colleague_l2_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "coop_ballot_mac_step_kernel",
-            dt.coop_ballot_mac_step_kernel,
-            [
-                Schedule(dt.coop_ballot_mac_step_kernel, target="c")
-                .assume(
-                    dt.nat_size_handle(dt.coop_ballot_mac_step_kernel, "lanes")
-                    == 32
-                )
-                .assume(
-                    dt.nat_size_handle(
-                        dt.coop_ballot_mac_step_kernel, "n_batch_d"
-                    )
-                    == 32
-                )
-                .contract(
-                    dt.coop_ballot_mac_step_kernel.cand_p,
-                    lambda g, lane: 0,
-                    memory="private",
-                )
-                .contract(
-                    dt.coop_ballot_mac_step_kernel.cand,
-                    lambda g, lane: lane,
-                    memory="private",
-                )
-                .contract(
-                    dt.coop_ballot_mac_step_kernel.cls,
-                    lambda g, lane: lane,
-                    memory="private",
-                )
-                .contract(
-                    dt.coop_ballot_mac_step_kernel.far_off,
-                    lambda g, lane: lane,
-                    memory="private",
-                )
-                .contract(
-                    dt.coop_ballot_mac_step_kernel.p2p_off,
-                    lambda g, lane: lane,
-                    memory="private",
-                )
-                .contract(
-                    dt.coop_ballot_mac_step_kernel.push_off,
-                    lambda g, lane: lane,
-                    memory="private",
-                )
-                .parallel(dt.coop_ballot_mac_step_kernel.g),
-                dt._coop_ballot_step_ocl("cpu"),
-                dt._coop_ballot_step_ocl("gpu"),
-            ],
-        ),
-        (
-            "fused_p2p_laplace_3d_kernel",
-            dt.fused_p2p_laplace_3d_kernel,
-            [
-                Schedule(dt.fused_p2p_laplace_3d_kernel, target="c").parallel(
-                    dt.fused_p2p_laplace_3d_kernel.qi
-                ),
-                dt._fused_p2p_3d_ocl("cpu"),
-                dt._fused_p2p_3d_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "fused_p2p_laplace_2d_kernel",
-            dt.fused_p2p_laplace_2d_kernel,
-            [
-                Schedule(dt.fused_p2p_laplace_2d_kernel, target="c").parallel(
-                    dt.fused_p2p_laplace_2d_kernel.qi
-                ),
-                dt._fused_p2p_2d_ocl("cpu"),
-                dt._fused_p2p_2d_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "fused_m2p_laplace_3d_kernel",
-            dt.fused_m2p_laplace_3d_kernel,
-            [
-                Schedule(dt.fused_m2p_laplace_3d_kernel, target="c").parallel(
-                    dt.fused_m2p_laplace_3d_kernel.qi
-                ),
-                dt._fused_m2p_3d_ocl("cpu"),
-                dt._fused_m2p_3d_ocl("gpu", 64),
-            ],
-        ),
-        (
-            "fused_m2p_laplace_2d_kernel",
-            dt.fused_m2p_laplace_2d_kernel,
-            [
-                Schedule(dt.fused_m2p_laplace_2d_kernel, target="c").parallel(
-                    dt.fused_m2p_laplace_2d_kernel.qi
-                ),
-                dt._fused_m2p_2d_ocl("cpu"),
-                dt._fused_m2p_2d_ocl("gpu", 64),
-            ],
-        ),
-    ]
-    checked = {name for name, _, _ in specs}
+    block_strides = {
+        "radix_hist": (1024, 256),
+        "scan_blocks": (256, 256),
+        "scan_add": (256, 256),
+        "radix_pos": (1024, 256),
+    }
+    base_to_registered = {
+        "device_morton_encode_kernel": "morton_3d",
+        "fused_p2p_laplace_kernel": "fused_p2p_3d",
+        "fused_m2p_laplace_kernel": "fused_m2p_3d",
+    }
+    kern_to_key = {kobj: k for k, (kobj, _) in dt._KERNEL_SPECS.items()}
+    specs: list[tuple[str, Any, list[Schedule]]] = []
+    checked: set[str] = set()
+    for name in sorted(discovered):
+        obj = getattr(dt, name)
+        checked.add(name)
+        if name in base_to_registered:
+            assert base_to_registered[name] in dt._KERNEL_SPECS
+            continue
+        if name == "coop_ballot_mac_step_kernel":
+            k = dt.coop_ballot_mac_step_kernel
+            c_sched = (
+                Schedule(k, target="c")
+                .assume(dt.nat_size_handle(k, "lanes") == 32)
+                .assume(dt.nat_size_handle(k, "n_batch_d") == 32)
+                .contract(k.cand_p, lambda g, lane: 0, memory="private")
+                .contract(k.cand, lambda g, lane: lane, memory="private")
+                .contract(k.cls, lambda g, lane: lane, memory="private")
+                .contract(k.far_off, lambda g, lane: lane, memory="private")
+                .contract(k.p2p_off, lambda g, lane: lane, memory="private")
+                .contract(k.push_off, lambda g, lane: lane, memory="private")
+                .parallel(k.g)
+            )
+            specs.append((
+                name,
+                k,
+                [
+                    c_sched,
+                    dt._coop_ballot_step_ocl("cpu"),
+                    dt._coop_ballot_step_ocl("gpu"),
+                ],
+            ))
+            continue
+        reg_key = kern_to_key.get(obj)
+        assert reg_key is not None, f"Unregistered LooptyKernel exported: {name}"
+        spec_kern, loop_name = dt._KERNEL_SPECS[reg_key]
+        if reg_key in block_strides:
+            cpu_bs, gpu_bs = block_strides[reg_key]
+            k_cpu = spec_kern.specialize(block_stride=cpu_bs)
+            c_sched = Schedule(k_cpu, target="c").parallel(
+                getattr(k_cpu, loop_name)
+            )
+            specs.append((
+                name,
+                k_cpu,
+                [
+                    c_sched,
+                    dt._ocl_schedule(reg_key, "cpu", 64, cpu_bs),
+                    dt._ocl_schedule(reg_key, "gpu", 64, gpu_bs),
+                ],
+            ))
+        else:
+            c_sched = Schedule(spec_kern, target="c").parallel(
+                getattr(spec_kern, loop_name)
+            )
+            specs.append((
+                name,
+                spec_kern,
+                [
+                    c_sched,
+                    dt._ocl_schedule(reg_key, "cpu", 64),
+                    dt._ocl_schedule(reg_key, "gpu", 64),
+                ],
+            ))
     assert checked == discovered, (
         f"Unchecked kernels: {discovered - checked}; extra: {checked - discovered}"
     )

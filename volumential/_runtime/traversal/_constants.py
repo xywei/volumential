@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Constants, Morton encoding LUTs, and stencil offset tables for traversal."""
+"""Constants, canonical Morton codecs, and stencil offset tables for traversal."""
 
 from __future__ import annotations
 
@@ -11,29 +11,18 @@ import numpy as np
 
 
 TraversalMode = Literal[
-    "colleague",
-    "cooperative_dual_tree",
-    "implicit_morton",
-    "dual_tree",
-    "explicit_csr",
-    "auto",
+    "colleague", "cooperative_dual_tree", "implicit_morton",
+    "dual_tree", "explicit_csr", "auto",
 ]
 ResolvedTraversalMode = Literal[
-    "colleague",
-    "cooperative_dual_tree",
-    "implicit_morton",
-    "dual_tree",
-    "explicit_csr",
+    "colleague", "cooperative_dual_tree", "implicit_morton",
+    "dual_tree", "explicit_csr",
 ]
 
-# {{{ Constants & lookup tables for bit-free Morton encoding and stencil offsets
-
-_MAX_LEVEL_2D = 28
-_MAX_LEVEL_3D = 19
-_LEVEL_MULTIPLIER = 32
-_POW2_TABLE_LEN = 32
-_POW2_DIFF_OFFSET = 32
-_POW2_DIFF_LEN = 64
+_MAX_LEVEL_2D, _MAX_LEVEL_3D = 28, 19
+MAX_MORTON_LEVEL_2D, MAX_MORTON_LEVEL_3D = 31, 21
+_LEVEL_MULTIPLIER, _POW2_TABLE_LEN = 32, 32
+_POW2_DIFF_OFFSET, _POW2_DIFF_LEN = 32, 64
 
 
 def _check_dim(dim: int) -> int:
@@ -46,16 +35,97 @@ def _check_dim(dim: int) -> int:
 
 @lru_cache(maxsize=2)
 def _morton_dilation_lut(dim: int) -> np.ndarray:
-    """Return a 256-entry int64 bit-dilation lookup table for 2D or 3D Morton."""
+    """Return a 256-entry int64 bit-dilation LUT for 2D or 3D Morton keys."""
     d = _check_dim(dim)
     lut = np.zeros(256, dtype=np.int64)
     for val in range(256):
-        out = 0
-        for bit in range(8):
-            if (val >> bit) & 1:
-                out |= 1 << (d * bit)
-        lut[val] = out
+        lut[val] = sum((1 << (d * b)) for b in range(8) if (val >> b) & 1)
     return lut
+
+
+@lru_cache(maxsize=2)
+def _morton_compact_lut_u64(dim: int) -> np.ndarray:
+    """Return a uint64 bit-compaction LUT inverting ``dim``-strided bits."""
+    d = _check_dim(dim)
+    bits = 8 if d == 2 else 9
+    n_out = bits // d
+    lut = np.zeros(1 << bits, dtype=np.uint64)
+    for val in range(1 << bits):
+        lut[val] = sum((1 << b) for b in range(n_out) if (val >> (d * b)) & 1)
+    return lut
+
+
+def _check_dim_level(dim: int, level: int | None) -> tuple[int, int]:
+    """Validate *dim* and optional *level* against int64 Morton bounds."""
+    d = _check_dim(dim)
+    max_lev = MAX_MORTON_LEVEL_2D if d == 2 else MAX_MORTON_LEVEL_3D
+    if level is not None and not (0 <= int(level) <= max_lev):
+        raise ValueError(f"level={level} out of int64 Morton range [0, {max_lev}]")
+    return d, max_lev if level is None else int(level)
+
+
+def encode_morton_level_i64(
+    coords: np.ndarray, dim: int, level: int | None = None
+) -> np.ndarray:
+    """Encode ``(N, dim)`` grid coordinates into signed ``int64`` Morton keys."""
+    d, eff_lev = _check_dim_level(dim, level)
+    arr = np.asarray(coords, dtype=np.int64)
+    if arr.ndim != 2 or arr.shape[1] != d:
+        raise ValueError(f"coords must have shape (N, {d}), got {arr.shape!r}")
+    if arr.shape[0] == 0:
+        return np.empty(0, dtype=np.int64)
+    if int(arr.min()) < 0:
+        raise ValueError("Morton coordinates must be non-negative")
+    if int(arr.max()) >= (1 << eff_lev):
+        raise OverflowError(
+            f"coordinate exceeds limit {(1 << eff_lev) - 1} for {d}D Morton"
+        )
+    lut = _morton_dilation_lut(d).astype(np.uint64, copy=False)
+    u, code = arr.astype(np.uint64, copy=False), np.zeros(arr.shape[0], np.uint64)
+    for b in range(max(1, (eff_lev + 7) // 8)):
+        sh = np.uint64(8 * b)
+        chunk = lut[(u[:, 0] >> sh) & np.uint64(255)]
+        for ax in range(1, d):
+            chunk |= lut[(u[:, ax] >> sh) & np.uint64(255)] << np.uint64(ax)
+        code |= chunk << np.uint64(8 * d * b)
+    return np.ascontiguousarray(code.astype(np.int64, copy=False))
+
+
+def decode_morton_level_i64(
+    keys: np.ndarray, dim: int, level: int | None = None
+) -> np.ndarray:
+    """Decode signed ``int64`` Morton keys back to ``(N, dim)`` coords."""
+    d, eff_lev = _check_dim_level(dim, level)
+    c = np.asarray(keys, dtype=np.int64)
+    if c.ndim != 1:
+        raise ValueError(f"keys must be 1D, got shape {c.shape!r}")
+    if c.size == 0:
+        return np.empty((0, d), dtype=np.int64)
+    if int(c.min()) < 0:
+        raise ValueError("Morton keys must be non-negative")
+    u, lut = c.astype(np.uint64, copy=False), _morton_compact_lut_u64(d)
+    bits = 8 if d == 2 else 9
+    step, mask = bits // d, np.uint64((1 << bits) - 1)
+    out = np.zeros((c.size, d), dtype=np.uint64)
+    for k in range(max(1, (eff_lev + step - 1) // step)):
+        sh_in, sh_out = np.uint64(bits * k), np.uint64(step * k)
+        for ax in range(d):
+            out[:, ax] |= lut[(u >> (sh_in + np.uint64(ax))) & mask] << sh_out
+    return np.ascontiguousarray(out.astype(np.int64, copy=False))
+
+
+def morton_superbox_leaf_range_i64(
+    super_idx: int, *, level: int, l_cut: int, dim: int
+) -> tuple[int, int]:
+    """Return ``(leaf_start_i64, leaf_end_i64)`` for Morton super-box *super_idx*."""
+    d = _check_dim(dim)
+    if not (0 <= int(l_cut) <= int(level)):
+        raise ValueError(f"require 0 <= l_cut <= level, got {l_cut}, {level}")
+    n_super, s = 1 << (d * int(l_cut)), int(super_idx)
+    if not (0 <= s < n_super):
+        raise ValueError(f"super_idx={s} out of range [0, {n_super})")
+    lps = 1 << (d * (int(level) - int(l_cut)))
+    return s * lps, (s + 1) * lps
 
 
 @lru_cache(maxsize=1)
@@ -66,11 +136,7 @@ def _pow2_table() -> np.ndarray:
 
 @lru_cache(maxsize=1)
 def _pow2_diff_table() -> np.ndarray:
-    """Return int64 symmetric ``2**abs(k - 32)`` table of length 64.
-
-    Indexing ``pow2_diff[32 + (ls - lt)]`` is unconditionally in bounds for any
-    ``ls, lt in Fin[30]`` without branch-dependent bounds reasoning.
-    """
+    """Return int64 symmetric ``2**abs(k - 32)`` table of length 64."""
     ks = np.abs(np.arange(_POW2_DIFF_LEN, dtype=np.int64) - _POW2_DIFF_OFFSET)
     return np.int64(1) << np.minimum(ks, 29)
 
@@ -78,126 +144,106 @@ def _pow2_diff_table() -> np.ndarray:
 @lru_cache(maxsize=2)
 def _div_mod_luts(dim: int) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(div_lut, mod_lut)`` of shape ``(max_ch + 1, max_ch**2)``."""
-    max_ch = 1 << _check_dim(dim)
-    max_ch2 = max_ch * max_ch
-    div_lut = np.zeros((max_ch + 1, max_ch2), dtype=np.int32)
-    mod_lut = np.zeros((max_ch + 1, max_ch2), dtype=np.int32)
-    ks = np.arange(max_ch2, dtype=np.int32)
-    for cs in range(1, max_ch + 1):
-        div_lut[cs] = np.minimum(ks // cs, max_ch - 1)
-        mod_lut[cs] = ks % cs
-    return div_lut, mod_lut
+    mc = 1 << _check_dim(dim)
+    ks = np.arange(mc * mc, dtype=np.int32)
+    div_l = np.zeros((mc + 1, mc * mc), dtype=np.int32)
+    mod_l = np.zeros((mc + 1, mc * mc), dtype=np.int32)
+    for cs in range(1, mc + 1):
+        div_l[cs], mod_l[cs] = np.minimum(ks // cs, mc - 1), ks % cs
+    return div_l, mod_l
 
 
 @lru_cache(maxsize=2)
 def list1_case_specs_for_dim(dim: int) -> tuple[tuple[int, tuple[int, ...]], ...]:
-    """Return ordered ``(dlev, offset)`` case specifications for 2:1 List 1.
-
-    Order:
-    1. Same-level colleagues (``dlev == 0``): ``3**dim`` offsets in
-       ``{-1, 0, 1}**dim``.
-    2. Coarser touching neighbors (``dlev == -1``): ``3**dim - 1`` non-zero
-       parent-colleague offsets in ``{-1, 0, 1}**dim``.
-    3. Finer touching neighbors (``dlev == +1``): ``4**dim - 2**dim`` fine
-       child offsets in ``{-1, 0, 1, 2}**dim \\ {0, 1}**dim``.
-    """
+    """Return ordered ``(dlev, offset)`` case specifications for 2:1 List 1."""
     d = _check_dim(dim)
-    same = [(0, off) for off in itertools.product((-1, 0, 1), repeat=d)]
-    coarser = [
-        (-1, off) for off in itertools.product((-1, 0, 1), repeat=d) if any(off)
-    ]
+    same = [(0, o) for o in itertools.product((-1, 0, 1), repeat=d)]
+    coarser = [(-1, o) for o in itertools.product((-1, 0, 1), repeat=d) if any(o)]
     finer = [
-        (1, off)
-        for off in itertools.product((-1, 0, 1, 2), repeat=d)
-        if not all(0 <= v <= 1 for v in off)
+        (1, o)
+        for o in itertools.product((-1, 0, 1, 2), repeat=d)
+        if not all(0 <= v <= 1 for v in o)
     ]
     return tuple(same + coarser + finer)
 
 
 @lru_cache(maxsize=2)
 def _list2_offset_table(dim: int) -> np.ndarray:
-    """Return int32 List-2 offset table of shape ``(2**dim, 6**dim - 3**dim, dim)``.
-
-    For a box at integer coordinate ``c_t`` with child parity
-    ``p = c_t % 2``, every same-level well-separated cousin (List 2 under
-    ``well_sep_is_n_away == 1``) has coordinate
-    ``c_s = c_t + table[par_idx, slot]``.
-    """
+    """Return int32 List-2 offset table of shape ``(2**d, 6**d - 3**d, d)``."""
     d = _check_dim(dim)
-    n_par = 1 << d
-    n_slots = (6**d) - (3**d)
-    table = np.zeros((n_par, n_slots, d), dtype=np.int32)
+    tbl = np.zeros((1 << d, (6**d) - (3**d), d), dtype=np.int32)
     dp_all = tuple(itertools.product((-1, 0, 1), repeat=d))
     q_all = tuple(itertools.product((0, 1), repeat=d))
     for p in itertools.product((0, 1), repeat=d):
-        pidx = sum(p[ax] << ax for ax in range(d))
-        offs = [
-            tuple(2 * dp[ax] + q[ax] - p[ax] for ax in range(d))
-            for dp in dp_all
-            for q in q_all
-            if max(abs(2 * dp[ax] + q[ax] - p[ax]) for ax in range(d)) >= 2
-        ]
-        table[pidx] = np.asarray(offs, dtype=np.int32)
-    return table
+        pidx = sum(p[a] << a for a in range(d))
+        tbl[pidx] = np.asarray(
+            [
+                tuple(2 * dp[a] + q[a] - p[a] for a in range(d))
+                for dp in dp_all
+                for q in q_all
+                if max(abs(2 * dp[a] + q[a] - p[a]) for a in range(d)) >= 2
+            ],
+            dtype=np.int32,
+        )
+    return tbl
 
 
 @lru_cache(maxsize=2)
 def _list3_fine_offsets(dim: int) -> np.ndarray:
     """Return int64 fine-child offsets ``w in {-2..3}**d \\ {-1..2}**d``."""
     d = _check_dim(dim)
-    offs = [
-        off
-        for off in itertools.product(range(-2, 4), repeat=d)
-        if not all(-1 <= v <= 2 for v in off)
-    ]
-    return np.asarray(offs, dtype=np.int64)
+    return np.asarray(
+        [
+            o
+            for o in itertools.product(range(-2, 4), repeat=d)
+            if not all(-1 <= v <= 2 for v in o)
+        ],
+        dtype=np.int64,
+    )
 
 
 @lru_cache(maxsize=2)
 def _list4_parent_offsets(dim: int) -> np.ndarray:
     """Return int64 non-zero parent-colleague offsets in ``{-1, 0, 1}**d``."""
     d = _check_dim(dim)
-    offs = [off for off in itertools.product((-1, 0, 1), repeat=d) if any(off)]
-    return np.asarray(offs, dtype=np.int64)
+    return np.asarray(
+        [o for o in itertools.product((-1, 0, 1), repeat=d) if any(o)],
+        dtype=np.int64,
+    )
 
 
 def _hash_key_np(keys: np.ndarray, capacity: int) -> np.ndarray:
-    """Compute overflow-free Knuth-folded hash slots matching the Loopty kernel."""
+    """Compute overflow-free Knuth-folded hash slots matching Loopty kernel."""
     k = np.asarray(keys, dtype=np.int64)
-    c0 = k & np.int64(0xFFFF)
-    c1 = (k >> np.int64(16)) & np.int64(0xFFFF)
-    c2 = (k >> np.int64(32)) & np.int64(0xFFFF)
-    mixed = c0 * np.int64(40503) + c1 * np.int64(25013) + c2 * np.int64(15731)
+    mixed = (
+        (k & np.int64(0xFFFF)) * np.int64(40503)
+        + ((k >> np.int64(16)) & np.int64(0xFFFF)) * np.int64(25013)
+        + ((k >> np.int64(32)) & np.int64(0xFFFF)) * np.int64(15731)
+    )
     cap = int(capacity)
-    if cap > 0 and (cap & (cap - 1)) == 0:
-        return mixed & np.int64(cap - 1)
-    return mixed % np.int64(cap)
+    return (
+        mixed & np.int64(cap - 1)
+        if cap > 0 and (cap & (cap - 1)) == 0
+        else mixed % np.int64(cap)
+    )
 
 
 def _encode_morton_np(
-    coords: np.ndarray,
-    levels: np.ndarray,
-    dim: int,
+    coords: np.ndarray, levels: np.ndarray, dim: int
 ) -> np.ndarray:
-    """Encode integer grid coordinates and levels into packed int64 Morton keys."""
+    """Encode integer grid coordinates and levels into packed int64 keys."""
     d = _check_dim(dim)
     if coords.shape[0] == 0:
         return np.empty(0, dtype=np.int64)
     lut = _morton_dilation_lut(d)
     lv = np.asarray(levels, dtype=np.int64)
-    axes = tuple(np.asarray(coords[:, ax], dtype=np.int64) for ax in range(d))
+    axes = tuple(np.asarray(coords[:, a], dtype=np.int64) for a in range(d))
     max_c = int(coords.max())
-    if max_c < 256:
-        code = lut[axes[0]] | (lut[axes[1]] << np.int64(1))
-        if d == 3:
-            code = code | (lut[axes[2]] << np.int64(2))
-        return (code << np.int64(5)) | lv
-    n_bytes = 2 if max_c < 65536 else (4 if d == 2 else 3)
+    n_bytes = 1 if max_c < 256 else (2 if max_c < 65536 else (4 if d == 2 else 3))
     code = np.zeros(coords.shape[0], dtype=np.int64)
     for b in range(n_bytes):
         sh = np.int64(8 * b)
-        c0 = (axes[0] >> sh) & 255 if b else (axes[0] & 255)
-        chunk = lut[c0]
+        chunk = lut[(axes[0] >> sh) & 255 if b else (axes[0] & 255)]
         for ax in range(1, d):
             ca = (axes[ax] >> sh) & 255 if b else (axes[ax] & 255)
             chunk = chunk | (lut[ca] << np.int64(ax))
