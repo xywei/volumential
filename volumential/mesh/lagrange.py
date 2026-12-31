@@ -77,4 +77,4 @@ def evaluate_lagrange_basis_1d(
             f"basis index {index} outside node set of size {nodes_arr.size}"
         )
     res = evaluate_lagrange_basis_1d_all(nodes_arr, x, weights=weights)[index]
-    return float(res) if np.isscalar(x) else res
+    return float(res) if np.isscalar(x) else np.array(res, copy=True)

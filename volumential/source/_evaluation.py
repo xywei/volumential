@@ -127,8 +127,12 @@ def _get_table_for_kernel_impl(
             )
             emitted.append((msg, RuntimeWarning))
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
-        cp = self._table_cache_path or os.path.join(
-            _default_table_cache_dir(), "volumential_source_windowed_rke.sqlite"
+        cp = (
+            self._table_cache_path
+            if self._table_cache_path is not None
+            else os.path.join(
+                _default_table_cache_dir(), "volumential_source_windowed_rke.sqlite"
+            )
         )
         wtbl = WindowedTable(dim, fam, param)
         res = self._get_level_tables(

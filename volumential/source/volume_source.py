@@ -582,8 +582,10 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             assert self._boxtree.root_extent is not None
             re_f = float(self._boxtree.root_extent)
             fn = f"volumential_source_nft_re{re_f:.12g}".replace(".", "p")
-            cp = self._table_cache_path or os.path.join(
-                _default_table_cache_dir(), f"{fn}.sqlite"
+            cp = (
+                self._table_cache_path
+                if self._table_cache_path is not None
+                else os.path.join(_default_table_cache_dir(), f"{fn}.sqlite")
             )
             mgr_cls: Any = NearFieldInteractionTableManager
             self._table_manager = mgr_cls(
