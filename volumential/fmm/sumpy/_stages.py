@@ -145,22 +145,10 @@ def _nonempty_levels(wrangler: Any, cache_key: str, lstarts_ary: Any):
             yield lv, s0, s1
 
 
-def form_multipoles(
-    wrangler: Any, level_start_source_box_nrs: BoxIndexArray,
+def _form_multipoles_sumpy_cached(
+    wrangler: Any, actx: Any, level_start_source_box_nrs: BoxIndexArray,
     source_boxes: BoxIndexArray, src_weights: FMMArray,
-) -> StageResult:
-    """P2M: form multipole expansions in *source_boxes*."""
-    if _pde_ready(
-        wrangler, (level_start_source_box_nrs, "level_start_source_box_nrs"),
-        (source_boxes, "source_boxes"),
-    ) and (
-        wrangler.p2m_quadrature_order is None
-        or wrangler.p2m_quadrature_order <= wrangler.quad_order
-    ):
-        return wrangler._pde_conforming_engine.form_multipoles(
-            level_start_source_box_nrs, source_boxes, src_weights
-        )
-    t0, actx = wrangler._start_stage_timing(), wrangler._actx
+) -> FMMArray:
     mpoles = wrangler.multipole_expansion_zeros(actx)
     kw = dict(wrangler.extra_kwargs)
     p2m_str, _ = _prepare_src_kw(
@@ -177,7 +165,28 @@ def form_multipoles(
             rscale=wrangler.level_to_rscale(lv), **kw,
         )
         assert res is vw
-    return mpoles, wrangler._stage_timing(t0)
+    return mpoles
+
+
+def form_multipoles(
+    wrangler: Any, level_start_source_box_nrs: BoxIndexArray,
+    source_boxes: BoxIndexArray, src_weights: FMMArray,
+) -> StageResult:
+    """P2M: form multipole expansions in *source_boxes*."""
+    if _pde_ready(
+        wrangler, (level_start_source_box_nrs, "level_start_source_box_nrs"),
+        (source_boxes, "source_boxes"),
+    ) and (
+        wrangler.p2m_quadrature_order is None
+        or wrangler.p2m_quadrature_order <= wrangler.quad_order
+    ):
+        return wrangler._pde_conforming_engine.form_multipoles(
+            level_start_source_box_nrs, source_boxes, src_weights
+        )
+    return wrangler._timed_sumpy_stage(
+        _form_multipoles_sumpy_cached,
+        level_start_source_box_nrs, source_boxes, src_weights,
+    )
 
 
 def _run_tree_translation_cached(

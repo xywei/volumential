@@ -374,6 +374,12 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
             )
         )
 
+    def _timed_sumpy_stage(
+        self, method, *args
+    ) -> tuple[Any, SumpyTimingFuture | None]:
+        t0 = self._start_stage_timing()
+        return method(self, self._actx, *args), self._stage_timing(t0)
+
     @staticmethod
     def _normalize_optional_quad_order(
         order: Any, quad_order: int, name: str
