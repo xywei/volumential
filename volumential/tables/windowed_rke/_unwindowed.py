@@ -583,10 +583,13 @@ def _warn_of_an_expected_miss(
         f"{choice.smooth_quad_order} should reach it"
     )
     at_order = "at any order" if order is None else f"at smooth_quad_order={order}"
-    size = f"of {estimate:.1e}" if math.isfinite(estimate) else "of unknown size"
+    settings = f"{p} stored terms {at_order} and theta = {theta:g}"
     warnings.warn(
-        f"an error {size} is estimated for {p} stored terms {at_order} "
-        f"and theta = {theta:g}, above the requested {tolerance:.1e}; {advice}",
+        f"an error of {estimate:.1e} is estimated for {settings}, above the "
+        f"requested {tolerance:.1e}; {advice}"
+        if math.isfinite(estimate)
+        else f"no error estimate for {settings}: the order is too low for one, and "
+        f"may miss the requested {tolerance:.1e}; {advice}",
         stacklevel=3,
     )
 
@@ -705,6 +708,11 @@ def assemble_unwindowed_parameterized_table(
     """
     dim, q_order = _require_dim_q_order(dim, q_order)
     level = _require_integer("source_box_level", source_box_level, minimum=0)
+    if np.iscomplexobj(parameter) and np.any(np.imag(parameter) != 0.0):
+        raise ValueError(
+            f"the unwindowed assembly takes real parameters, got {parameter!r}: use "
+            "the windowed assembly"
+        )
     parameter = _require_finite_positive("parameter", parameter)
     tolerance = _require_finite_positive("tolerance", tolerance)
     extent = _box_extent(root_extent, level)

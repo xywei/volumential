@@ -8,7 +8,7 @@ the coefficients of the powers, ``M_m`` the largest entry of the table of power
 ``m`` and ``kappa = sum_{m < p} |c_m| M_m / S`` the cancellation::
 
     stored tables   F
-    rounding        C min(q, 6) (1 + kappa)
+    rounding        C min(max(q, 4), 6) (1 + kappa)
     quadrature      |c_p| exp(g_p) / S (n - s_0 - s_1 q - s_2 p)^(-2p-2)
 
 The last part is that of the first power left in the remainder.  ``S`` is taken as
@@ -72,9 +72,9 @@ UNWINDOWED_SMALLEST_TOLERANCE = 1.0e-12
 
 #: Factor between the estimate and the tolerance in
 #: :func:`choose_unwindowed_parameters`.  It is measured, not proved: against
-#: windowed tables at order 48, errors were at most 1.74 times the estimate in
-#: 25709 settings with an estimate up to 5e-5, over ``UNWINDOWED_RULE_ORDERS`` and
-#: ``theta`` from 0.001 to ``UNWINDOWED_RULE_MAX_THETA``.  Outside that range the
+#: windowed tables at order 48, errors were at most 1.85 times the estimate in
+#: 74449 settings with an estimate up to 5e-5, over ``UNWINDOWED_RULE_ORDERS`` and
+#: ``theta`` up to ``UNWINDOWED_RULE_MAX_THETA``.  Outside that range the
 #: ratio exceeded 2: it was 2.5 at order 1, and 2.7 at order 3 and ``theta = 16``.
 UNWINDOWED_SAFETY_FACTOR = 2.0
 
@@ -83,7 +83,7 @@ UNWINDOWED_SAFETY_FACTOR = 2.0
 _LOOSEST_TOLERANCE = 1.0e-4
 
 #: The stored tables' error, and the rounding error per unit of ``1 + kappa`` and of
-#: ``min(q, 6)``.
+#: ``min(max(q, 4), 6)``.
 _STORED_ERROR = 2.0e-13
 _ROUNDING = 5.0e-16
 
@@ -141,7 +141,10 @@ def _require_positive_real(name: str, value: Any) -> float:
             f"{name} must be a real number, got {value!r} of type "
             f"{type(value).__name__}"
         )
-    res = float(value)
+    try:
+        res = float(value)
+    except OverflowError:  # an integer above the largest float
+        res = math.inf
     if not (math.isfinite(res) and res > 0.0):
         raise ValueError(f"{name} must be finite and positive, got {value!r}")
     return res
@@ -200,7 +203,8 @@ def _largest_entry(dim: int, kernel_type: str, theta: float, q_order: int) -> fl
     # r = radius s^2, which removes the logarithm's singularity at the target
     s, w = 0.5 * (1.0 + x), 0.5 * w
     t = s * s
-    z = theta * radius * t
+    # the Hankel function is not finite at the smallest floats
+    z = np.maximum(theta * radius * t, 1.0e-290)
     yukawa = kernel_type == "Yukawa"
     if dim == 3:
         kernel = np.exp(-z if yukawa else 1j * z)
@@ -255,7 +259,7 @@ def _estimate_parts(
     largest = _largest_entry(dim, kernel_type, theta, q_order)
     sizes = _coefficient_sizes(dim, theta) / largest
     kappa = np.cumsum(sizes[:-1] * np.array(_largest_term_entries(dim, q_order)))
-    fixed = _STORED_ERROR + _ROUNDING * min(q_order, 6) * (1.0 + kappa)
+    fixed = _STORED_ERROR + _ROUNDING * min(max(q_order, 4), 6) * (1.0 + kappa)
     return fixed, sizes[1:] * np.exp(_QUADRATURE[dim][0])
 
 

@@ -69,7 +69,7 @@ $\kappa = \sum_{m < p_\star} |c_m| M_m / S$, the estimate
 ({func}`~volumential.tables.windowed_rke.unwindowed_a_priori_estimate`) is
 
 $$
-2 \cdot 10^{-13} + 5 \cdot 10^{-16} \min(q, 6)\, (1 + \kappa)
+2 \cdot 10^{-13} + 5 \cdot 10^{-16} \min(\max(q, 4), 6)\, (1 + \kappa)
 + \frac{|c_{p_\star}|}{S}\, e^{g_{p_\star}}
 (n - s_0 - s_1 q - s_2 p_\star)^{-2 p_\star - 2} .
 $$
@@ -80,16 +80,17 @@ forms, and $g$ and $s$ are fitted per dimension.
 
 **This is an estimate, not a proved bound**, and neither is the estimate times 2. The
 factor is a measured one. Against windowed tables at order 48, at every order of the
-range below and $0.001 \le \theta \le 10$, errors were at most 1.74 times the estimate
-in 25,709 settings with an estimate up to `5e-5`, 1 to 6 terms and Gauss orders 4 to 80
-in 2D, and to 40, 24 or 16 in 3D at orders 2 and 3, 4, and 5 and 6. The factor was set
-from these. In 1,704 tables at values of $\theta$ and tolerances drawn at random
-afterwards they were at most 1.61 times the estimate.
+range below and $\theta \le 10$, errors were at most 1.85 times the estimate in 74,449
+settings with an estimate up to `5e-5`, 1 to 6 terms and Gauss orders up to 112 in 2D and
+56 in 3D. The factor and the rounding part were set with a part of these in view. At
+4,313 settings that the rule returns, each at the tightest tolerance for it, errors were
+at most 1.56 times the estimate, and in 1,704 assembled tables at values of $\theta$ and
+tolerances drawn at random at most 1.61 times.
 
 The rule answers for orders 2 to 8 in 2D and 2 to 6 in 3D, $\theta \le 10$, and
 tolerances from `1e-12`, within the limits on $\theta$ stated below. At `1e-10` these
-become slightly lower for 2D Yukawa tables of order 4 to 7 (7.7 to 8) and 3D ones of
-order 6 (7.9). Anything else raises an error that names the limit: a
+become slightly lower for 2D Yukawa tables of orders 2 and 4 to 7 (7.7 to 8) and 3D ones
+of order 6 (7.9). Anything else raises an error that names the limit: a
 {exc}`ValueError` for a value that is no finite positive number,
 {exc}`NotImplementedError` for another kernel, and
 {class}`~volumential.tables.windowed_rke.RKEParameterRangeError` outside the range.
@@ -100,9 +101,10 @@ rule has no answer, it searches for the order: it starts from 5, 4 or 3 terms, b
 $\theta$, and raises the order until those entries settle. `setting_source` in the
 certificate says which way it went (`"rule"`, `"search"` or `"caller"`).
 
-If you give `p_star` or `smooth_quad_order` and the estimate is above the tolerance, a
-{exc}`UserWarning` says so before anything is assembled and names settings that should
-do. The estimate leans to the high side, so the checks below may still accept the table.
+If you give `p_star` or `smooth_quad_order` and the estimate is above the tolerance, or
+the order is too low for an estimate, a {exc}`UserWarning` says so before anything is
+assembled and names settings that should do. The estimate leans to the high side, so the
+checks below may still accept the table.
 
 ## The split
 
@@ -152,8 +154,8 @@ The assembly returns a table only if `error_estimate` is at most `tolerance`. Th
 an estimate, not a bound. In 1107 tables compared with references, in 2D at orders 1 to
 12 and in 3D at orders 1 to 5, all with settings from the search or the caller, the
 errors were up to 1.8 times the estimate and at most 0.6 times the tolerance. In the
-1,680 tables made with settings from the rule, at orders 2 to 8 in 2D and 2 to 6 in 3D,
-they were up to 2.5 times `error_estimate` and at most 0.72 times the tolerance.
+1,702 tables made with settings from the rule, at orders 2 to 8 in 2D and 2 to 6 in 3D,
+they were up to 2.5 times `error_estimate` and at most 0.68 times the tolerance.
 
 To keep the figures with a table in the SQLite cache, pass
 {func}`~volumential.tables.windowed_rke.unwindowed_table_provenance` of the certificate

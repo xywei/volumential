@@ -69,7 +69,7 @@ def _require_integer(name: str, value: Any, *, minimum: int = 0) -> int:
         raise ValueError(f"{name} must be an integer, got {value!r}")
     try:
         ival = int(value)
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be an integer, got {value!r}") from exc
     if ival != value or ival < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")

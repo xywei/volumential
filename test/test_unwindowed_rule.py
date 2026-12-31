@@ -83,7 +83,7 @@ def _error_at(cache, dim, kernel, q, theta, p_star, order, want):
 
 @pytest.mark.parametrize("name", ["theta", "tolerance"])
 @pytest.mark.parametrize("value", [
-    0.0, -1.0, math.nan, math.inf, -math.inf])
+    0.0, -1.0, math.nan, math.inf, -math.inf, 10**400])
 def test_not_finite_and_positive(name, value):
     arguments = {"theta": 1.0, "tolerance": 1e-8, name: value}
     with pytest.raises(ValueError, match=f"{name} must be finite and positive"):
@@ -105,7 +105,8 @@ def test_dimensions(dim):
         choose_unwindowed_parameters(dim, "Yukawa", 4, 1.0, 1e-8)
 
 
-@pytest.mark.parametrize("q_order", [0, -1, 3.5, "4", None, math.nan, True])
+@pytest.mark.parametrize("q_order", [
+    0, -1, 3.5, "4", None, math.nan, math.inf, True])
 def test_orders_that_are_none(q_order):
     with pytest.raises(ValueError, match="q_order must be an integer"):
         choose_unwindowed_parameters(2, "Yukawa", q_order, 1.0, 1e-8)
@@ -164,6 +165,22 @@ def test_refusals_of_the_estimate():
         unwindowed_a_priori_estimate(2, "Yukawa", 4, 1.0, 3, 0)
     # too low an order for the modes: nothing is known of the error
     assert unwindowed_a_priori_estimate(2, "Yukawa", 8, 1.0, 3, 6) == math.inf
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("kernel", KERNELS)
+@pytest.mark.parametrize("theta", [5e-324, 1e-300, 1e-160])
+def test_the_smallest_floats_are_in_range(dim, kernel, theta):
+    got = choose_unwindowed_parameters(dim, kernel, 4, theta, 1e-8)
+    assert 0.0 < got.a_priori_estimate <= 0.5e-8
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+@pytest.mark.parametrize("parameter", [1.0 + 0.1j, np.complex128(1.0 + 0.1j)])
+def test_the_assembly_refuses_complex_parameters(cache, kernel, parameter):
+    # and does not drop the imaginary part of a numpy scalar
+    with pytest.raises(ValueError, match="takes real parameters"):
+        assemble_unwindowed_parameterized_table(cache, 2, kernel, 3, parameter)
 
 
 # }}}
@@ -253,6 +270,16 @@ def test_measured_errors(cache, dim, q, kernel, theta):
         [(1, 12), (3, 16), (5, 20), (6, 12)])
 
 
+@pytest.mark.parametrize("theta", [3.268, 10.0])
+@pytest.mark.parametrize("order", [11, 13])
+def test_rounding_at_odd_orders(cache, theta, order):
+    # six terms at order 3 in 3D: the largest rounding for its cancellation
+    want = _windowed(cache, 3, "Yukawa", 3, theta)
+    estimate = unwindowed_a_priori_estimate(3, "Yukawa", 3, theta, 6, order)
+    error = _error_at(cache, 3, "Yukawa", 3, theta, 6, order, want)
+    assert error <= UNWINDOWED_SAFETY_FACTOR * estimate
+
+
 @pytest.mark.full_accuracy
 @pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize(("dim", "q", "theta"), FULL_GRID)
@@ -336,7 +363,7 @@ def test_given_settings_that_should_miss_are_warned_of(cache):
           pytest.raises(RKEQuadratureError)):
         assemble(tolerance=1e-10, smooth_quad_order=6)
     # too low an order for the modes and terms
-    with (pytest.warns(UserWarning, match="an error of unknown size"),
+    with (pytest.warns(UserWarning, match="no error estimate for 4 stored"),
           pytest.raises(RKEQuadratureError)):
         assemble(tolerance=1e-10, p_star=4, smooth_quad_order=5)
     # a setting that should meet the tolerance
