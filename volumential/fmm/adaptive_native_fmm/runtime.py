@@ -899,8 +899,12 @@ def _bind_tiled_p2p_stage(
             gz_t,
         )
 
-    n_sq = af_k.select_yukawa_squaring_steps(kappa * max_dist)
-    if n_sq is not None:
+    # Guard both actual pair distances (<= max_dist) and the self-interaction
+    # fallback r=1.0 (used when r2 == 0) so Horner exp(-kappa*r/2^n_sq) never
+    # overflows during squaring; select_yukawa_squaring_steps returns 0 when
+    # max_kr > 64 and must route to exact exp().
+    n_sq = af_k.select_yukawa_squaring_steps(kappa * max(max_dist, 1.0))
+    if n_sq is not None and n_sq > 0:
         neg_k_sc = -kappa / float(1 << n_sq)
         if has_chg and not has_dip:
             kn = af_k.native_c_adaptive_fmm_kernel(

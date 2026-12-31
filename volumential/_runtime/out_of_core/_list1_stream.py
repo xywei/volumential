@@ -14,6 +14,10 @@ from typing import Any
 
 import numpy as np
 
+from volumential._runtime._weak_cache import (
+    queue_identity_token,
+    weak_object_token,
+)
 from volumential._runtime.out_of_core._allocator import StreamRunStats
 from volumential._runtime.out_of_core._config import SubtreeStreamConfig
 from volumential._runtime.out_of_core._driver import OutOfCoreSubtreeDriver
@@ -168,12 +172,54 @@ def _get_geom_cache(
 
 
 def _queue_cache_token(queue: Any | None) -> tuple[bool, int]:
-    """Return a hashable token identifying an OpenCL queue/context or ``None``."""
+    """Return a hashable collision-free token identifying an OpenCL queue/context
+    or ``None``.
+    """
     if queue is None:
         return (False, 0)
     is_ctx = hasattr(queue, "devices") and not hasattr(queue, "device")
-    ptr = getattr(queue, "int_ptr", None)
-    return (is_ctx, int(ptr) if ptr is not None else id(queue))
+    return (is_ctx, queue_identity_token(queue))
+
+
+def _evict_global_plan_entry(
+    _dead_ref: Any, global_key: tuple[int, tuple[Any, ...]]
+) -> None:
+    """Remove a dead plan's entry from ``_GLOBAL_PLAN_LRU`` on GC."""
+    with _STREAM_CACHE_LOCK:
+        cur = _GLOBAL_PLAN_LRU.get(global_key)
+        if cur is not None and cur[0] is _dead_ref:
+            _GLOBAL_PLAN_LRU.pop(global_key, None)
+
+
+def _evict_global_stream_entry(
+    _dead_ref: Any, global_key: tuple[int, tuple[Any, ...]]
+) -> None:
+    """Remove a dead geometry's entry from ``_GLOBAL_STREAM_LRU`` on GC."""
+    with _STREAM_CACHE_LOCK:
+        cur = _GLOBAL_STREAM_LRU.get(global_key)
+        if cur is not None and cur[0] is _dead_ref:
+            _GLOBAL_STREAM_LRU.pop(global_key, None)
+
+
+def _evict_bundle_on_tplan_gc(
+    _dead_ref: Any,
+    geom_ref: weakref.ReferenceType[NativeTreeGeometry],
+    subkey: tuple[Any, ...],
+    global_key: tuple[int, tuple[Any, ...]],
+) -> None:
+    """Close and evict a cached stream bundle when its ``TraversalPlan`` dies."""
+    evicted: _CachedList1Bundle | None = None
+    with _STREAM_CACHE_LOCK:
+        geom = geom_ref()
+        if geom is not None:
+            per_geom = _get_geom_cache(geom, create=False)
+            if per_geom is not None:
+                cand = per_geom.get(subkey)
+                if cand is not None and cand.tplan_ref is _dead_ref:
+                    evicted = per_geom.pop(subkey, None)
+                    _GLOBAL_STREAM_LRU.pop(global_key, None)
+    if evicted is not None:
+        evicted.driver.close()
 
 
 def _driver_matches_queue(
@@ -254,8 +300,8 @@ def _get_or_build_plan_driver(
         bool(prefer_loopty_ooc),
         pinned_staging,
     )
-    plan_id = id(plan)
-    global_key = (plan_id, subkey)
+    plan_tok = weak_object_token(plan)
+    global_key = (plan_tok, subkey)
     with _STREAM_CACHE_LOCK:
         per_plan = plan._runtime_cache.get("drivers")
         if isinstance(per_plan, OrderedDict) and subkey in per_plan:
@@ -284,13 +330,19 @@ def _get_or_build_plan_driver(
             plan._runtime_cache["drivers"] = per_plan
         per_plan[subkey] = drv
         per_plan.move_to_end(subkey)
-        _GLOBAL_PLAN_LRU[global_key] = (weakref.ref(plan), subkey)
+        _GLOBAL_PLAN_LRU[global_key] = (
+            weakref.ref(
+                plan,
+                lambda r, gk=global_key: _evict_global_plan_entry(r, gk),
+            ),
+            subkey,
+        )
         _GLOBAL_PLAN_LRU.move_to_end(global_key)
 
         while len(per_plan) > _MAX_PER_GEOM_STREAM_CACHE:
             ev_subkey, evicted = per_plan.popitem(last=False)
             evicted.close()
-            _GLOBAL_PLAN_LRU.pop((plan_id, ev_subkey), None)
+            _GLOBAL_PLAN_LRU.pop((plan_tok, ev_subkey), None)
 
         while len(_GLOBAL_PLAN_LRU) > _MAX_GLOBAL_STREAM_CACHE:
             _, (ev_pref, ev_subkey) = _GLOBAL_PLAN_LRU.popitem(last=False)
@@ -317,7 +369,9 @@ def _get_or_build_list1_bundle(
 ) -> _CachedList1Bundle:
     """Return a cached or newly built ``(plan, contexts, driver)`` bundle."""
     q_is_ctx, q_tok = _queue_cache_token(queue)
-    tplan_tok = id(traversal_plan) if traversal_plan is not None else 0
+    tplan_tok = (
+        weak_object_token(traversal_plan) if traversal_plan is not None else 0
+    )
     subkey = (
         config,
         int(dofs_per_box),
@@ -330,8 +384,8 @@ def _get_or_build_list1_bundle(
         bool(prefer_loopty_ooc),
         pinned_staging,
     )
-    geom_id = id(geom)
-    global_key = (geom_id, subkey)
+    geom_tok = weak_object_token(geom)
+    global_key = (geom_tok, subkey)
 
     with _STREAM_CACHE_LOCK:
         per_geom = _get_geom_cache(geom, create=False)
@@ -371,13 +425,24 @@ def _get_or_build_list1_bundle(
         prefer_loopty_ooc=prefer_loopty_ooc,
         pinned_staging=pinned_staging,
     )
+    geom_wref = weakref.ref(
+        geom, lambda r, gk=global_key: _evict_global_stream_entry(r, gk)
+    )
+    tplan_wref = (
+        weakref.ref(
+            traversal_plan,
+            lambda r, gr=geom_wref, sk=subkey, gk=global_key: (
+                _evict_bundle_on_tplan_gc(r, gr, sk, gk)
+            ),
+        )
+        if traversal_plan is not None
+        else None
+    )
     bundle = _CachedList1Bundle(
         plan=plan,
         list1_contexts=contexts,
         driver=driver,
-        tplan_ref=(
-            weakref.ref(traversal_plan) if traversal_plan is not None else None
-        ),
+        tplan_ref=tplan_wref,
         queue_is_context=q_is_ctx,
     )
 
@@ -386,13 +451,13 @@ def _get_or_build_list1_bundle(
         assert per_geom is not None
         per_geom[subkey] = bundle
         per_geom.move_to_end(subkey)
-        _GLOBAL_STREAM_LRU[global_key] = (weakref.ref(geom), subkey)
+        _GLOBAL_STREAM_LRU[global_key] = (geom_wref, subkey)
         _GLOBAL_STREAM_LRU.move_to_end(global_key)
 
         while len(per_geom) > _MAX_PER_GEOM_STREAM_CACHE:
             ev_subkey, ev_bundle = per_geom.popitem(last=False)
             ev_bundle.driver.close()
-            _GLOBAL_STREAM_LRU.pop((geom_id, ev_subkey), None)
+            _GLOBAL_STREAM_LRU.pop((geom_tok, ev_subkey), None)
 
         while len(_GLOBAL_STREAM_LRU) > _MAX_GLOBAL_STREAM_CACHE:
             _, (ev_gref, ev_subkey) = _GLOBAL_STREAM_LRU.popitem(last=False)

@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, gmres
+from scipy.sparse.linalg import LinearOperator
 
 from volumential.fmm.recursive_3d_rcip._lens_3d import (
     _solve_3d_lens_recursive_rcip,
 )
 from volumential.fmm.recursive_3d_rcip._ridge_direct import (
-    _assemble_ridge_panel_batched,
+    _assemble_ridge_shell_block_fast,
+    _eval_ridge_shells_close_batch,
     _solve_3d_ridge_recursive_rcip,
 )
 from volumential.fmm.recursive_3d_rcip.edge_geometry import (
@@ -28,272 +29,14 @@ from volumential.fmm.recursive_3d_rcip.edge_geometry import (
 )
 from volumential.fmm.recursive_3d_rcip.primitives import (
     _build_2side_step_ops,
-    barycentric_lagrange_matrix,
-    dlp_kernel_3d_split,
+    _run_gmres_rhs,
     free_space_green_3d,
     gl_panel,
-    sinh_quad_1d,
-    trigonometric_interp_matrix,
 )
 from volumential.fmm.recursive_3d_rcip.wedge_table import (
     ChebyshevWedgeRCIPTable,
     build_chebyshev_wedge_rcip_table,
 )
-
-
-def _assemble_ridge_shell_block_fast(
-    surf: VariableDihedralRidge3D,
-    ua_t: float,
-    ub_t: float,
-    ua_s: float,
-    ub_s: float,
-    p_u: int,
-    n_phi: int,
-    phi_nodes: np.ndarray,
-    pde: str,
-    param: float,
-    *,
-    same: bool = False,
-    adj: bool = False,
-) -> np.ndarray:
-    """Assemble a 2-cap ridge shell block with a fast smooth well-separated path."""
-    u_t, _ = gl_panel(p_u, ua_t, ub_t)
-    if not same and not adj:
-        sy = surf.radius * math.hypot(1.0, surf.slope_mean)
-        du_s = ub_s - ua_s
-        dist_u = min(abs(ua_t - ub_s), abs(ub_t - ua_s))
-        d_phys = dist_u * sy
-        dphi_grid = 2.0 * math.pi / n_phi
-        r_eff = max(
-            surf.radius * (1.0 - 0.5 * (ua_s + ub_s)), 0.05 * surf.radius
-        )
-        if d_phys >= 2.0 * sy * du_s and d_phys >= 3.0 * r_eff * dphi_grid:
-            u_s, w_s = gl_panel(p_u, ua_s, ub_s)
-            pp_t, uu_t = np.meshgrid(phi_nodes, u_t, indexing="ij")
-            pp_s, uu_s = np.meshgrid(phi_nodes, u_s, indexing="ij")
-            w_2d = (2.0 * math.pi / n_phi) * w_s[None, :]
-            pos_t_list = [
-                surf.eval_surface(cap, pp_t, uu_t)[0].reshape(-1, 3)
-                for cap in (+1, -1)
-            ]
-            src_list = [surf.eval_surface(cap, pp_s, uu_s) for cap in (+1, -1)]
-            blocks: list[list[np.ndarray]] = []
-            for pt in pos_t_list:
-                row_blocks: list[np.ndarray] = []
-                for ps, ns, js_arr in src_list:
-                    wt = (js_arr * w_2d).reshape(-1)
-                    kv = dlp_kernel_3d_split(
-                        pt[:, None, :],
-                        ps.reshape(-1, 3)[None, :, :],
-                        ns.reshape(-1, 3)[None, :, :],
-                        1.0,
-                        pde,
-                        param,
-                        "full",
-                    )
-                    row_blocks.append(kv * wt[None, :])
-                blocks.append(row_blocks)
-            return np.block(blocks)
-
-    bpp = _assemble_ridge_panel_batched(
-        surf, +1, u_t, +1, ua_s, ub_s, p_u, n_phi, pde, param, same=same, adj=adj
-    )
-    bpm = _assemble_ridge_panel_batched(
-        surf,
-        +1,
-        u_t,
-        -1,
-        ua_s,
-        ub_s,
-        p_u,
-        n_phi,
-        pde,
-        param,
-        same=False,
-        adj=(same or adj),
-    )
-    bmp = _assemble_ridge_panel_batched(
-        surf,
-        -1,
-        u_t,
-        +1,
-        ua_s,
-        ub_s,
-        p_u,
-        n_phi,
-        pde,
-        param,
-        same=False,
-        adj=(same or adj),
-    )
-    bmm = _assemble_ridge_panel_batched(
-        surf, -1, u_t, -1, ua_s, ub_s, p_u, n_phi, pde, param, same=same, adj=adj
-    )
-    return np.block([[bpp, bpm], [bmp, bmm]])
-
-
-def _eval_ridge_shells_close_batch(
-    surf: VariableDihedralRidge3D,
-    fine_shells_batch: Sequence[tuple[float, float, np.ndarray]],
-    n_phi: int,
-    p_u: int,
-    targets: np.ndarray,
-    pde: str,
-    param: float,
-) -> np.ndarray:
-    """Evaluate 3D ridge double-layer potentials for batched densities at once.
-
-    Computes the projected 2D Newton closest-point search, ``sinh`` quadrature,
-    and 3D kernel evaluation once per target-shell pair and contracts against
-    all ``n_rhs`` density vectors simultaneously.
-
-    Parameters:
-        surf: :class:`VariableDihedralRidge3D` surface geometry.
-        fine_shells_batch: Sequence of ``(ua, ub, sig_batch)`` where
-            ``sig_batch`` has shape ``(n_rhs, 2 * n_phi * p_u)``.
-        n_phi: Azimuthal station count.
-        p_u: Across-edge Gauss-Legendre order per panel.
-        targets: Target coordinates of shape ``(n_targets, 3)``.
-        pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
-        param: PDE parameter.
-
-    Returns:
-        Array of shape ``(n_rhs, n_targets)`` containing evaluated potentials.
-    """
-    dtype = np.complex128 if pde == "helmholtz" else np.float64
-    pts = np.atleast_2d(np.asarray(targets, dtype=float))
-    n_rhs = int(fine_shells_batch[0][2].shape[0])
-    vals = np.zeros((n_rhs, len(pts)), dtype=dtype)
-    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
-    dphi_grid = 2.0 * math.pi / n_phi
-    sy = surf.radius * math.hypot(1.0, surf.slope_mean)
-    phi_inits = np.arctan2(pts[:, 1], pts[:, 0])
-
-    for ua, ub, sig_batch in fine_shells_batch:
-        sig2 = sig_batch.reshape(n_rhs, 2, n_phi, p_u)
-        un, wn = gl_panel(p_u, ua, ub)
-        du = ub - ua
-        u_cand = np.concatenate([[ua], un, [ub]])
-        pp_grid, uu_grid = np.meshgrid(phi_nodes, un, indexing="ij")
-        w_grid = dphi_grid * wn[None, :]
-        r_eff = max(surf.radius * (1.0 - 0.5 * (ua + ub)), 0.05 * surf.radius)
-        far_thresh = max(3.5 * sy * du, 3.0 * r_eff * dphi_grid)
-
-        for ic, cap in enumerate((+1, -1)):
-            pos_g, nrm_g, jac_g = surf.eval_surface(cap, pp_grid, uu_grid)
-            pos_flat = pos_g.reshape(-1, 3)
-            nrm_flat = nrm_g.reshape(-1, 3)
-            wj_flat = (jac_g * w_grid).reshape(-1)
-            sig_ic = sig2[:, ic, :, :]  # (n_rhs, n_phi, p_u)
-            wsig_mat = sig_ic.reshape(n_rhs, -1) * wj_flat[None, :]
-
-            for it, x_tgt in enumerate(pts):
-                d_grid_min = float(
-                    np.min(np.linalg.norm(pos_flat - x_tgt[None, :], axis=-1))
-                )
-                if d_grid_min > far_thresh:
-                    kv = dlp_kernel_3d_split(
-                        x_tgt[None, :], pos_flat, nrm_flat, 1.0, pde, param, "full"
-                    )
-                    vals[:, it] += wsig_mat @ kv
-                    continue
-
-                phi_t_init = float(phi_inits[it])
-                p_cand, _, _ = surf.eval_surface(
-                    cap, np.full_like(u_cand, phi_t_init), u_cand
-                )
-                cand_dists = np.linalg.norm(p_cand - x_tgt[None, :], axis=-1)
-                idx_c = int(np.argmin(cand_dists))
-                u_cl = float(u_cand[idx_c])
-                min_d = float(cand_dists[idx_c])
-                phi_cl = phi_t_init
-                eps_p = 1e-6
-
-                if min_d < 2.5 * sy * du:
-                    eps_u = 1e-6 * du
-                    for _ in range(10):
-                        p0, _, _ = surf.eval_surface(
-                            cap, np.array([phi_cl]), np.array([u_cl])
-                        )
-                        pp1, _, _ = surf.eval_surface(
-                            cap, np.array([phi_cl + eps_p]), np.array([u_cl])
-                        )
-                        pp0, _, _ = surf.eval_surface(
-                            cap, np.array([phi_cl - eps_p]), np.array([u_cl])
-                        )
-                        u_p = min(ub, u_cl + eps_u)
-                        u_m = max(ua, u_cl - eps_u)
-                        pu1, _, _ = surf.eval_surface(
-                            cap, np.array([phi_cl]), np.array([u_p])
-                        )
-                        pu0, _, _ = surf.eval_surface(
-                            cap, np.array([phi_cl]), np.array([u_m])
-                        )
-                        jp = (pp1[0] - pp0[0]) / (2.0 * eps_p)
-                        ju = (pu1[0] - pu0[0]) / max(u_p - u_m, 1e-30)
-                        rv = x_tgt - p0[0]
-                        g11 = float(np.dot(jp, jp)) + 1e-18
-                        g12 = float(np.dot(jp, ju))
-                        g22 = float(np.dot(ju, ju)) + 1e-18
-                        b1 = float(np.dot(jp, rv))
-                        b2 = float(np.dot(ju, rv))
-                        det = max(g11 * g22 - g12 * g12, 1e-30)
-                        dp_s = (g22 * b1 - g12 * b2) / det
-                        du_s = (-g12 * b1 + g11 * b2) / det
-                        phi_cl += float(np.clip(dp_s, -0.2, 0.2))
-                        u_cl = float(np.clip(u_cl + du_s, ua, ub))
-                        if abs(dp_s) < 1e-13 and abs(du_s) < 1e-13 * du:
-                            break
-                    p_cl, _, _ = surf.eval_surface(
-                        cap, np.array([phi_cl]), np.array([u_cl])
-                    )
-                    min_d = float(np.linalg.norm(x_tgt - p_cl[0]))
-
-                sp = max(surf.radius * (1.0 - u_cl), 0.05 * surf.radius)
-                delta_phi = min(0.5 * math.pi, max(min_d / sp, 1e-13))
-                nq_phi = (
-                    max(160, 5 * n_phi)
-                    if delta_phi < 1e-6
-                    else (
-                        max(128, 4 * n_phi)
-                        if delta_phi < 1e-4
-                        else max(72, 2 * n_phi + 16)
-                    )
-                )
-                dphi, wphi = sinh_quad_1d(-math.pi, math.pi, 0.0, delta_phi, nq_phi)
-                phi_q_1d = phi_cl + dphi
-                l_phi = trigonometric_interp_matrix(n_phi, phi_q_1d)
-                if min_d < 2.0 * sy * du:
-                    nq_u = (
-                        48
-                        if min_d < 1e-3 * sy * du
-                        else (40 if min_d < 0.2 * sy * du else 28)
-                    )
-                    uq, wuq = sinh_quad_1d(
-                        ua, ub, u_cl, max(min_d / sy, 1e-13 * du), nq_u
-                    )
-                    l_u = barycentric_lagrange_matrix(un, uq)
-                else:
-                    uq, wuq = un, wn
-                    l_u = None
-                pp, uu = np.meshgrid(phi_q_1d, uq, indexing="ij")
-                pos_s, nrm_s, jac_s = surf.eval_surface(cap, pp, uu)
-                kv_w = (
-                    dlp_kernel_3d_split(
-                        x_tgt[None, None, :], pos_s, nrm_s, 1.0, pde, param, "full"
-                    )
-                    * jac_s
-                    * wphi[:, None]
-                    * wuq[None, :]
-                )
-                # Contract onto (n_phi, p_u) panel weights once for all RHS
-                panel_w = (
-                    (l_phi.T @ kv_w @ l_u)
-                    if l_u is not None
-                    else (l_phi.T @ kv_w)
-                )
-                vals[:, it] += np.einsum("rjk,jk->r", sig_ic, panel_w)
-    return vals
 
 
 @dataclass(frozen=True)
@@ -359,20 +102,13 @@ class RidgeChebyshevRCIPOperator:
         """
         n_phi = self.n_phi
         p_u = self.p_u
-        arr = x_deep.reshape(2, 2, n_phi, p_u)
-        # Reorder to (n_phi, 4*p_u) = [C+, C-, B+, B-]
-        st = np.empty((n_phi, 4 * p_u), dtype=x_deep.dtype)
-        st[:, :p_u] = arr[0, 0]
-        st[:, p_u : 2 * p_u] = arr[0, 1]
-        st[:, 2 * p_u : 3 * p_u] = arr[1, 0]
-        st[:, 3 * p_u :] = arr[1, 1]
+        st = (
+            x_deep.reshape(2, 2, n_phi, p_u)
+            .transpose(2, 0, 1, 3)
+            .reshape(n_phi, 4 * p_u)
+        )
         out_st = np.einsum("ikl,il->ik", self.r_phi, st)
-        out = np.empty_like(arr)
-        out[0, 0] = out_st[:, :p_u]
-        out[0, 1] = out_st[:, p_u : 2 * p_u]
-        out[1, 0] = out_st[:, 2 * p_u : 3 * p_u]
-        out[1, 1] = out_st[:, 3 * p_u :]
-        return out.reshape(-1)
+        return out_st.reshape(n_phi, 2, 2, p_u).transpose(1, 2, 0, 3).reshape(-1)
 
     def solve_for_sources(
         self,
@@ -426,9 +162,7 @@ class RidgeChebyshevRCIPOperator:
             return v + self.k_circ @ w
 
         linop_cls: Any = LinearOperator
-        linop = linop_cls(
-            (n_coarse, n_coarse), matvec=_matvec, dtype=dtype
-        )
+        linop = linop_cls((n_coarse, n_coarse), matvec=_matvec, dtype=dtype)
 
         sols = np.empty((n_rhs, n_coarse), dtype=dtype)
         iter_counts: list[int] = []
@@ -437,26 +171,11 @@ class RidgeChebyshevRCIPOperator:
             x_s = np.asarray(x_src, dtype=float)
             rhs = -2.0 * free_space_green_3d(all_coords, x_s, self.pde, self.param)
             t1 = time.perf_counter()
-            iters = [0]
-
-            def _cb(_: float, _it: list[int] = iters) -> None:
-                _it[0] += 1
-
-            sol, info = gmres(
-                linop,
-                rhs,
-                rtol=rtol,
-                atol=0.0,
-                restart=min(100, n_coarse),
-                callback=_cb,
-                callback_type="pr_norm",
+            sol, n_it = _run_gmres_rhs(
+                linop, rhs, rtol, 100, "3D Chebyshev-hybrid ridge"
             )
-            if info != 0:
-                raise RuntimeError(
-                    f"3D Chebyshev-hybrid ridge GMRES failed (info={info})"
-                )
             sols[ir] = sol
-            iter_counts.append(iters[0])
+            iter_counts.append(n_it)
             solve_times.append(time.perf_counter() - t1)
 
         # Downward deep-shell unwinding for all RHS simultaneously
@@ -465,13 +184,12 @@ class RidgeChebyshevRCIPOperator:
         if self.r_stack_phi is not None and self.a_lap_phi is not None:
             p2, _ = _build_2side_step_ops(p_u)
             n_levels = self.r_stack_phi.shape[1] - 1
-            arr = sols[:, : 2 * n_sh].reshape(n_rhs, 2, 2, n_phi, p_u)
-            tilde_st = np.empty((n_rhs, n_phi, 4 * p_u), dtype=dtype)
-            tilde_st[:, :, :p_u] = arr[:, 0, 0]
-            tilde_st[:, :, p_u : 2 * p_u] = arr[:, 0, 1]
-            tilde_st[:, :, 2 * p_u : 3 * p_u] = arr[:, 1, 0]
-            tilde_st[:, :, 3 * p_u :] = arr[:, 1, 1]
-
+            tilde_st = (
+                sols[:, : 2 * n_sh]
+                .reshape(n_rhs, 2, 2, n_phi, p_u)
+                .transpose(0, 3, 1, 2, 4)
+                .reshape(n_rhs, n_phi, 4 * p_u)
+            )
             rad = 0.25 * h_split
             for step_i in range(n_levels):
                 m_rem = n_levels - step_i
@@ -480,11 +198,14 @@ class RidgeChebyshevRCIPOperator:
                     self.r_stack_phi[:, m_rem, 2 * p_u :, :],
                     tilde_st,
                 )
-                sig_o_2pu = np.empty((n_rhs, 2, n_phi, p_u), dtype=dtype)
-                sig_o_2pu[:, 0] = sig_o_st[:, :, :p_u]
-                sig_o_2pu[:, 1] = sig_o_st[:, :, p_u:]
                 fine_shells_batch.append(
-                    (2.0 * rad, 4.0 * rad, sig_o_2pu.reshape(n_rhs, -1))
+                    (
+                        2.0 * rad,
+                        4.0 * rad,
+                        sig_o_st.reshape(n_rhs, n_phi, 2, p_u)
+                        .transpose(0, 2, 1, 3)
+                        .reshape(n_rhs, -1),
+                    )
                 )
                 tilde_st = np.einsum(
                     "kl,ril->rik", p2, tilde_st[:, :, : 2 * p_u]
@@ -496,12 +217,16 @@ class RidgeChebyshevRCIPOperator:
             for idx_b, (ua_b, ub_b) in enumerate(
                 [(2.0 * rad, 4.0 * rad), (0.0, 2.0 * rad)]
             ):
-                sig_b = np.empty((n_rhs, 2, n_phi, p_u), dtype=dtype)
                 off = 2 * p_u if idx_b == 0 else 0
-                sig_b[:, 0] = sig_base_st[:, :, off : off + p_u]
-                sig_b[:, 1] = sig_base_st[:, :, off + p_u : off + 2 * p_u]
                 fine_shells_batch.append(
-                    (ua_b, ub_b, sig_b.reshape(n_rhs, -1))
+                    (
+                        ua_b,
+                        ub_b,
+                        sig_base_st[:, :, off : off + 2 * p_u]
+                        .reshape(n_rhs, n_phi, 2, p_u)
+                        .transpose(0, 2, 1, 3)
+                        .reshape(n_rhs, -1),
+                    )
                 )
         else:
             sig_deep = np.vstack(
@@ -516,9 +241,7 @@ class RidgeChebyshevRCIPOperator:
 
         x_int = np.array([0.10, -0.05, 0.02], dtype=float)
         phi0 = 0.7
-        p_edge, _, _ = self.surf.eval_surface(
-            +1, np.array([phi0]), np.array([0.0])
-        )
+        p_edge, _, _ = self.surf.eval_surface(+1, np.array([phi0]), np.array([0.0]))
         inward = np.array([-math.cos(phi0), -math.sin(phi0), 0.0], dtype=float)
         x_near = p_edge[0] + near_edge_distance * inward
 
@@ -540,9 +263,7 @@ class RidgeChebyshevRCIPOperator:
         out_results: list[RecursiveRCIP3DEdgeResult] = []
         for ir, x_src in enumerate(x_sources):
             x_s = np.asarray(x_src, dtype=float)
-            u_ex = free_space_green_3d(
-                tgt_arr, x_s, pde=self.pde, param=self.param
-            )
+            u_ex = free_space_green_3d(tgt_arr, x_s, pde=self.pde, param=self.param)
             rel_errs = np.abs(u_vals[ir] - u_ex) / np.abs(u_ex)
             cost = compute_ridge_equivalent_fine_matvecs(
                 mode="chebyshev_hybrid",
@@ -577,12 +298,8 @@ class RidgeChebyshevRCIPOperator:
                     extra_target_errors=tuple(float(e) for e in rel_errs[2:]),
                     l_top=self.l_top,
                     chebyshev_nodes=(self.m_theta, self.m_gamma),
-                    setup_equiv_fine_matvecs=float(
-                        cost["setup_equiv_fine_matvecs"]
-                    ),
-                    solve_equiv_fine_matvecs=float(
-                        cost["solve_equiv_fine_matvecs"]
-                    ),
+                    setup_equiv_fine_matvecs=float(cost["setup_equiv_fine_matvecs"]),
+                    solve_equiv_fine_matvecs=float(cost["solve_equiv_fine_matvecs"]),
                     total_cost_in_equiv_fine_matvecs=float(
                         cost["total_cost_in_equiv_fine_matvecs"]
                     ),

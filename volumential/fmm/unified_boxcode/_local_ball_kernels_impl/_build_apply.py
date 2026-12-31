@@ -66,6 +66,69 @@ def local_ball_apply_2d_mrhs_c_kernel(
                         pot_out[p, a, r] += cval[0] * sigma[q_pan, b, r]
 
 
+@kernel
+def local_ball_apply_2d_stokeslet_c_kernel(
+    c_sym: Arr[Fin[n_panels], Fin[3], Fin[q_ord], Fin[3], Fin[q_ord], T_val],
+    pan_nbrs: Arr[Fin[n_panels], Fin[3], Fin[n_panels]],
+    fx: Arr[Fin[n_panels], Fin[q_ord], T_val],
+    fy: Arr[Fin[n_panels], Fin[q_ord], T_val],
+    zero: T_val,
+    ux_out: Arr[Fin[n_panels], Fin[q_ord], T_val],
+    uy_out: Arr[Fin[n_panels], Fin[q_ord], T_val],
+):
+    """Apply 2D panel-local Stokeslet correction blocks (single-RHS).
+
+    Symmetric component ordering: ``0: xx, 1: xy, 2: yy``.
+    """
+    for p in ux_out.dom:
+        for a in ux_out.dom[p]:
+            acc = scratch((2,), dtype=T_val)
+            acc[0] = zero
+            acc[1] = zero
+            for s in pan_nbrs.dom[p]:
+                q_pan = pan_nbrs[p, s]
+                for b in fx.dom[q_pan]:
+                    f0 = fx[q_pan, b]
+                    f1 = fy[q_pan, b]
+                    g00 = c_sym[p, 0, a, s, b]
+                    g01 = c_sym[p, 1, a, s, b]
+                    g11 = c_sym[p, 2, a, s, b]
+                    acc[0] += g00 * f0 + g01 * f1
+                    acc[1] += g01 * f0 + g11 * f1
+            ux_out[p, a] = acc[0]
+            uy_out[p, a] = acc[1]
+
+
+@kernel
+def local_ball_apply_2d_stokeslet_mrhs_c_kernel(
+    c_sym: Arr[Fin[n_panels], Fin[3], Fin[q_ord], Fin[3], Fin[q_ord], T_val],
+    pan_nbrs: Arr[Fin[n_panels], Fin[3], Fin[n_panels]],
+    fx: Arr[Fin[n_panels], Fin[q_ord], Fin[n_rhs], T_val],
+    fy: Arr[Fin[n_panels], Fin[q_ord], Fin[n_rhs], T_val],
+    zero: T_val,
+    ux_out: Arr[Fin[n_panels], Fin[q_ord], Fin[n_rhs], T_val],
+    uy_out: Arr[Fin[n_panels], Fin[q_ord], Fin[n_rhs], T_val],
+):
+    """Apply 2D panel-local Stokeslet correction blocks (multi-RHS)."""
+    for p in ux_out.dom:
+        for a in ux_out.dom[p]:
+            for r0 in ux_out.dom[p, a]:
+                ux_out[p, a, r0] = zero
+                uy_out[p, a, r0] = zero
+            for s in pan_nbrs.dom[p]:
+                q_pan = pan_nbrs[p, s]
+                for b in fx.dom[q_pan]:
+                    g = scratch((3,), dtype=T_val)
+                    g[0] = c_sym[p, 0, a, s, b]
+                    g[1] = c_sym[p, 1, a, s, b]
+                    g[2] = c_sym[p, 2, a, s, b]
+                    for r in ux_out.dom[p, a]:
+                        f0 = fx[q_pan, b, r]
+                        f1 = fy[q_pan, b, r]
+                        ux_out[p, a, r] += g[0] * f0 + g[1] * f1
+                        uy_out[p, a, r] += g[1] * f0 + g[2] * f1
+
+
 # ---------------------------------------------------------------------------
 # 2. 3D Local-Ball Duffy / Sinh-Duffy Builder & Apply (Scalar & Stokeslet)
 # ---------------------------------------------------------------------------

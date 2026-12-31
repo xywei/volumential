@@ -30,8 +30,8 @@ classifiers = [
   "Topic :: Utilities",
 ]
 dependencies = [
-  "lanky>=0.18.0",
-  "loopty>=0.21.0",
+  "lanky>=0.19.0",
+  "loopty>=0.22.0",
   "modepy>=2026.1",
   "numpy",
   "scipy",

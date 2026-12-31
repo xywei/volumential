@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Dirichlet and Neumann 2D polygon Laplace solvers using power-band RCIP."""
+"""Dirichlet and Neumann 2D polygon Laplace/Yukawa/Helmholtz power-band solvers."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from volumential.fmm.corner_power_band.geometry import (
     _BoundaryPanel,
     _coarse_polygon_mesh,
     _panel_points,
+    _pde_dtype,
+    _validate_pde,
 )
 from volumential.fmm.corner_power_band.operator import (
     CornerBlock,
@@ -32,39 +34,44 @@ from volumential.fmm.corner_power_band.operator import (
 )
 
 
-def _build_curved_corner_operator_hybrid(
+def _solve_gmres_or_lu(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    build_dense: Callable[[], np.ndarray],
+    rhs: np.ndarray,
+    gmres_tol: float,
+) -> tuple[np.ndarray, int, str, float]:
+    """Solve linear system with GMRES and fall back to dense LU if needed."""
+    y_sol, n_its, res = _mgs_gmres(matvec, rhs, tol=gmres_tol)
+    if res <= 3e-14:
+        return y_sol, n_its, "gmres", res
+    y_sol = np.linalg.solve(build_dense(), rhs)
+    res = float(
+        np.linalg.norm(matvec(y_sol) - rhs) / max(np.linalg.norm(rhs), 1e-300)
+    )
+    return y_sol, 0, "lu", res
+
+
+def _advance_curved_shells_ccw(
     domain: PolygonDomain2D,
     corner_idx: int,
     h_corner: float,
-    options: CornerOptions,
-) -> CornerBlock:
-    """Build hybrid power-band + curved outer dyadic RCIP shells for a corner.
-
-    Places the straight-wedge power-band operator :math:`R_0` on the innermost
-    zone :math:`[0, 2 h 2^{-m}]` and advances ``m = options.outer_shells``
-    true curved dyadic shells up to :math:`[0, 2 h]`.
-    """
-    nc = options.n_coarse
-    om = float(domain.opening_angles[corner_idx])
-    base_opts = CornerOptions(
-        basis="power_band",
-        band=options.band,
-        power_tol=options.power_tol,
-        kind=options.kind,
-        n_coarse=nc,
-        outer_shells=0,
-        include_constant=options.include_constant,
-    )
-    base_blk = build_power_band_corner_operator(om, base_opts)
-    r_cur = base_blk.compressed_inverse
-    m_shells = options.outer_shells
-    if m_shells == 0:
-        return base_blk
-
+    r_init: np.ndarray,
+    n_shells: int,
+    nc: int,
+    kind: str,
+    pde: str,
+    param: float,
+) -> tuple[np.ndarray, tuple[_DyadicShellLevel, ...]]:
+    """Advance ``n_shells`` curved outer dyadic RCIP shells around a corner."""
+    dtype = _pde_dtype(pde)
     interp_1d, restrict_1d = _rcip_prolong_restrict_1d(nc)
     levels_list: list[_DyadicShellLevel] = []
-    for step_idx in range(1, m_shells + 1):
-        scale = h_corner * (2.0 ** (step_idx - m_shells))
+    r_cur = np.asarray(r_init, dtype=dtype)
+    inner = np.r_[nc : 5 * nc]
+    outer = np.r_[0:nc, 5 * nc : 6 * nc]
+    for step_idx in range(1, n_shells + 1):
+        sf = 2.0 ** (step_idx - n_shells)
+        scale = h_corner * sf
         six_panels = [
             _BoundaryPanel(corner_idx, 1, scale, 2.0 * scale),
             _BoundaryPanel(corner_idx, 1, 0.5 * scale, scale),
@@ -75,28 +82,57 @@ def _build_curved_corner_operator_hybrid(
         ]
         pts_all, w_all = _panel_points(domain, six_panels, nc)
         k_full = (
-            _bie_kernel_matrix(pts_all, pts_all, options.kind.lower())
+            _bie_kernel_matrix(pts_all, pts_all, kind, pde=pde, param=param)
             * w_all[None, :]
         )
-        inner = np.r_[nc : 5 * nc]
-        outer = np.r_[0:nc, 5 * nc : 6 * nc]
         u_mat = k_full[np.ix_(inner, outer)]
         v_mat = k_full[np.ix_(outer, inner)]
-        d_oo = np.eye(2 * nc, dtype=float) + k_full[np.ix_(outer, outer)]
+        d_oo = np.eye(2 * nc, dtype=dtype) + k_full[np.ix_(outer, outer)]
         r_next, x_mat = _rcip_step_ccw(
             r_cur, u_mat, v_mat, d_oo, interp_1d, restrict_1d
         )
-        levels_list.append(
-            _DyadicShellLevel(
-                u_mat=u_mat,
-                v_mat=v_mat,
-                x_mat=x_mat,
-                r_prev=r_cur,
-                scale_factor=2.0 ** (step_idx - m_shells),
-            )
-        )
+        levels_list.append(_DyadicShellLevel(u_mat, v_mat, x_mat, r_cur, sf))
         r_cur = r_next
+    return r_cur, tuple(levels_list)
 
+
+def _build_curved_corner_operator_hybrid(
+    domain: PolygonDomain2D,
+    corner_idx: int,
+    h_corner: float,
+    options: CornerOptions,
+) -> CornerBlock:
+    """Build hybrid power-band + curved outer dyadic RCIP shells for a corner."""
+    nc = options.n_coarse
+    om = float(domain.opening_angles[corner_idx])
+    pde_n, p_val = _validate_pde(options.pde, options.param)
+    m_shells = options.outer_shells
+    base_opts = CornerOptions(
+        basis="power_band",
+        band=options.band,
+        power_tol=options.power_tol,
+        kind=options.kind,
+        n_coarse=nc,
+        outer_shells=0,
+        include_constant=options.include_constant,
+        pde=pde_n,
+        param=p_val,
+    )
+    tip_rad = 2.0 * h_corner * (2.0 ** (-m_shells))
+    base_blk = build_power_band_corner_operator(om, base_opts, corner_radius=tip_rad)
+    if m_shells == 0:
+        return base_blk
+    r_cur, lvls = _advance_curved_shells_ccw(
+        domain,
+        corner_idx,
+        h_corner,
+        base_blk.compressed_inverse,
+        m_shells,
+        nc,
+        options.kind.lower(),
+        pde_n,
+        p_val,
+    )
     return CornerBlock(
         opening_angle=om,
         kind=options.kind.lower(),
@@ -111,7 +147,7 @@ def _build_curved_corner_operator_hybrid(
         power_basis=base_blk.power_basis,
         outer_shells=m_shells,
         coupled_star_lu=base_blk.coupled_star_lu,
-        rcip_levels=tuple(levels_list),
+        rcip_levels=lvls,
     )
 
 
@@ -125,32 +161,25 @@ def solve_polygon_laplace_power_band(
     gmres_tol: float = 1e-15,
     deep_rcip_levels: int = 45,
 ) -> tuple[CornerBVPSolution, dict[str, Any]]:
-    """Solve an interior 2D Laplace BVP using power-band or dyadic RCIP.
+    """Solve an interior 2D Laplace/Yukawa/Helmholtz BVP via power-band RCIP.
 
-    Supports three unified modes controlled by ``options`` and
-    ``use_compressed_coarse``:
+    Supports three unified modes controlled by ``options`` (including
+    ``options.pde`` in ``("laplace", "yukawa", "helmholtz")`` and
+    ``options.param``) and ``use_compressed_coarse``:
 
     1. **Direct power-band BIE** (``basis="power_band"``, ``outer_shells=0``,
-       ``use_compressed_coarse=False``): assembles the direct coupled system in
-       the power-band collocation unknowns on every corner side plus middle
-       Gauss-Legendre panels (with exact far-action matrix ``F``).
+       ``use_compressed_coarse=False``).
     2. **Compressed-coarse power-band / hybrid recursion**
        (``basis="power_band"`` with ``use_compressed_coarse=True`` or
-       ``outer_shells > 0``): plugs each corner's compressed operator
-       :math:`R` into the coarse RCIP system :math:`(I + K_{\\text{outer}} R) y = b`
-       and unwinds ``outer_shells`` dyadic shells into the terminal power-band
-       block.
-    3. **Reference dyadic RCIP** (``basis="dyadic_rcip"``): solves the exact
-       same coarse system using Helsing's dyadic fixed-point RCIP operator
-       :math:`R^*`.
+       ``outer_shells > 0``).
+    3. **Reference dyadic RCIP** (``basis="dyadic_rcip"``).
 
     Parameters:
         domain: 2D polygon or circular-arc domain.
         boundary_data: Callable mapping :class:`BoundaryPoints2D` to Dirichlet
             boundary values ``g`` or outward Neumann fluxes ``h``.
         options: :class:`CornerOptions` configuration.
-        panels_per_shortest_side: Coarse panel subdivision factor ``p``
-            (default ``4``, so corner zone is ``H = 2 * shortest_side / p``).
+        panels_per_shortest_side: Coarse panel subdivision factor ``p``.
         use_compressed_coarse: If ``True``, solve via the coarse compressed
             ``R`` formulation even when ``outer_shells == 0``.
         gmres_tol: Relative residual tolerance for GMRES (falls back to LU if
@@ -159,13 +188,14 @@ def solve_polygon_laplace_power_band(
             fixed-point ``dyadic_rcip``.
 
     Returns:
-        Tuple ``(solution, info)`` where ``info`` contains unknown count,
-        GMRES iteration count, residual, solver mode, and basis diagnostics.
+        Tuple ``(solution, info)`` with accuracy, iteration, and basis metadata.
     """
     opts = CornerOptions() if options is None else options
     kind = opts.kind.lower()
     if kind not in ("dirichlet", "neumann"):
         raise ValueError(f"Unsupported kind {opts.kind!r}")
+    pde_n, p_val = _validate_pde(opts.pde, opts.param)
+    dtype = _pde_dtype(pde_n)
     nc = opts.n_coarse
     coarse_panels, star_starts, h_corner = _coarse_polygon_mesh(
         domain, panels_per_shortest_side
@@ -188,21 +218,24 @@ def solve_polygon_laplace_power_band(
             gmres_tol=gmres_tol,
         )
 
-    # Compressed-coarse RCIP formulation (power-band Use 1/Use 2 or dyadic RCIP)
     blocks: list[CornerBlock] = []
     memo: dict[tuple[Any, ...], CornerBlock] = {}
     for c in range(domain.num_vertices):
         om_key = round(float(domain.opening_angles[c]), 11)
+        hc_rad = float(corner_radii[c])
+        rad_key = 0.0 if pde_n == "laplace" else round(hc_rad, 11)
         is_flat_c = (
             domain.curvatures[c] == 0.0
             and domain.curvatures[(c - 1) % domain.num_vertices] == 0.0
         )
         if opts.basis == "power_band":
             if is_flat_c:
-                key: tuple[Any, ...] = ("pb", om_key, opts.outer_shells)
+                key: tuple[Any, ...] = ("pb", om_key, opts.outer_shells, rad_key)
                 if key not in memo:
                     memo[key] = build_power_band_corner_operator(
-                        float(domain.opening_angles[c]), opts
+                        float(domain.opening_angles[c]),
+                        opts,
+                        corner_radius=hc_rad,
                     )
                 blocks.append(memo[key])
             else:
@@ -213,55 +246,33 @@ def solve_polygon_laplace_power_band(
                 )
         elif opts.basis == "dyadic_rcip":
             if is_flat_c:
-                key = ("rcip", om_key)
+                key = ("rcip", om_key, rad_key)
                 if key not in memo:
                     memo[key] = build_dyadic_rcip_corner_operator(
                         float(domain.opening_angles[c]),
                         kind=kind,
                         n_coarse=nc,
+                        pde=pde_n,
+                        param=p_val,
+                        corner_radius=hc_rad,
                     )
                 blocks.append(memo[key])
             else:
-                # Curved dyadic RCIP: start from flat fixed-point R*, run
-                # outer curved shells.
                 m_curved = max(opts.outer_shells, 24)
                 base_r = build_dyadic_rcip_corner_operator(
                     float(domain.opening_angles[c]), kind=kind, n_coarse=nc
                 ).compressed_inverse
-                interp_1d, restrict_1d = _rcip_prolong_restrict_1d(nc)
-                lvls: list[_DyadicShellLevel] = []
-                r_cur = base_r
-                hc = float(h_corner[c])
-                for step_idx in range(1, m_curved + 1):
-                    sc = hc * (2.0 ** (step_idx - m_curved))
-                    six = [
-                        _BoundaryPanel(c, 1, sc, 2.0 * sc),
-                        _BoundaryPanel(c, 1, 0.5 * sc, sc),
-                        _BoundaryPanel(c, 1, 0.0, 0.5 * sc),
-                        _BoundaryPanel(c, 0, 0.0, 0.5 * sc),
-                        _BoundaryPanel(c, 0, 0.5 * sc, sc),
-                        _BoundaryPanel(c, 0, sc, 2.0 * sc),
-                    ]
-                    pts_s, w_s = _panel_points(domain, six, nc)
-                    kf = _bie_kernel_matrix(pts_s, pts_s, kind) * w_s[None, :]
-                    inn = np.r_[nc : 5 * nc]
-                    out = np.r_[0:nc, 5 * nc : 6 * nc]
-                    u_m = kf[np.ix_(inn, out)]
-                    v_m = kf[np.ix_(out, inn)]
-                    d_o = np.eye(2 * nc) + kf[np.ix_(out, out)]
-                    r_next, x_m = _rcip_step_ccw(
-                        r_cur, u_m, v_m, d_o, interp_1d, restrict_1d
-                    )
-                    lvls.append(
-                        _DyadicShellLevel(
-                            u_m,
-                            v_m,
-                            x_m,
-                            r_cur,
-                            2.0 ** (step_idx - m_curved),
-                        )
-                    )
-                    r_cur = r_next
+                r_cur, lvls = _advance_curved_shells_ccw(
+                    domain,
+                    c,
+                    float(h_corner[c]),
+                    base_r,
+                    m_curved,
+                    nc,
+                    kind,
+                    pde_n,
+                    p_val,
+                )
                 blocks.append(
                     CornerBlock(
                         opening_angle=float(domain.opening_angles[c]),
@@ -276,7 +287,7 @@ def solve_polygon_laplace_power_band(
                         inner_lu=None,
                         power_basis=None,
                         outer_shells=m_curved,
-                        rcip_levels=tuple(lvls),
+                        rcip_levels=lvls,
                     )
                 )
         else:
@@ -288,15 +299,22 @@ def solve_polygon_laplace_power_band(
         for idx in range(start, start + 4)
     }
     pts_all, w_all = _panel_points(domain, coarse_panels, nc)
-    k_outer = _bie_kernel_matrix(pts_all, pts_all, kind) * w_all[None, :]
-    for _c, start in enumerate(star_starts):
+    k_outer = (
+        _bie_kernel_matrix(pts_all, pts_all, kind, pde=pde_n, param=p_val)
+        * w_all[None, :]
+    )
+    for start in star_starts:
         sl_c = slice(start * nc, (start + 4) * nc)
         k_outer[sl_c, sl_c] = 0.0
-    if kind == "neumann":
+    if kind == "neumann" and pde_n == "laplace":
         k_outer = k_outer + w_all[None, :]
 
     n_tot = len(coarse_panels) * nc
-    rhs = 2.0 * boundary_data(pts_all) * (-1.0 if kind == "dirichlet" else 1.0)
+    rhs = (
+        2.0
+        * np.asarray(boundary_data(pts_all), dtype=dtype)
+        * (-1.0 if kind == "dirichlet" else 1.0)
+    )
     star_slices = [slice(s * nc, (s + 4) * nc) for s in star_starts]
 
     def _apply_r(vec: np.ndarray) -> np.ndarray:
@@ -305,20 +323,15 @@ def solve_polygon_laplace_power_band(
             out[sl_c] = blk.compressed_inverse @ vec[sl_c]
         return out
 
-    y_sol, n_its, res = _mgs_gmres(
-        lambda v: v + k_outer @ _apply_r(v), rhs, tol=gmres_tol
-    )
-    how = "gmres"
-    if res > 3e-14:
-        r_mat = np.eye(n_tot, dtype=float)
+    def _build_dense_rcip() -> np.ndarray:
+        r_mat = np.eye(n_tot, dtype=dtype)
         for sl_c, blk in zip(star_slices, blocks, strict=True):
             r_mat[sl_c, sl_c] = blk.compressed_inverse
-        y_sol = np.linalg.solve(np.eye(n_tot) + k_outer @ r_mat, rhs)
-        how = "lu"
-        res = float(
-            np.linalg.norm(y_sol + k_outer @ _apply_r(y_sol) - rhs)
-            / max(np.linalg.norm(rhs), 1e-300)
-        )
+        return np.eye(n_tot, dtype=dtype) + k_outer @ r_mat
+
+    y_sol, n_its, how, res = _solve_gmres_or_lu(
+        lambda v: v + k_outer @ _apply_r(v), _build_dense_rcip, rhs, gmres_tol
+    )
 
     sol_panels: list[tuple[_BoundaryPanel, np.ndarray]] = []
     star_rhs_list: list[np.ndarray] = []
@@ -335,9 +348,7 @@ def solve_polygon_laplace_power_band(
             sol_panels.append((_BoundaryPanel(c, br, r_lo, r_hi), vals))
     for p_idx, panel in enumerate(coarse_panels):
         if p_idx not in star_owner:
-            sol_panels.append(
-                (panel, y_sol[p_idx * nc : (p_idx + 1) * nc].copy())
-            )
+            sol_panels.append((panel, y_sol[p_idx * nc : (p_idx + 1) * nc].copy()))
 
     sol = CornerBVPSolution(
         domain=domain,
@@ -351,6 +362,8 @@ def solve_polygon_laplace_power_band(
     )
     info = {
         "basis": opts.basis,
+        "pde": pde_n,
+        "param": p_val,
         "mode": (
             "hybrid_power_band_rcip"
             if (opts.basis == "power_band" and opts.outer_shells > 0)
@@ -382,6 +395,8 @@ def _solve_direct_power_band(
 ) -> tuple[CornerBVPSolution, dict[str, Any]]:
     """Assemble and solve the direct power-band boundary integral system."""
     kind = opts.kind.lower()
+    pde_n, p_val = _validate_pde(opts.pde, opts.param)
+    dtype = _pde_dtype(pde_n)
     nc = opts.n_coarse
     pb = build_power_band_basis(
         band=opts.band,
@@ -391,12 +406,8 @@ def _solve_direct_power_band(
         include_constant=opts.include_constant,
     )
     n_p = pb.num_nodes
-    star_set = {
-        idx for s in star_starts for idx in range(s, s + 4)
-    }
-    mid_panels = [
-        p for idx, p in enumerate(coarse_panels) if idx not in star_set
-    ]
+    star_set = {idx for s in star_starts for idx in range(s, s + 4)}
+    mid_panels = [p for idx, p in enumerate(coarse_panels) if idx not in star_set]
     n_mid = len(mid_panels) * nc
     n_branches = 2 * domain.num_vertices
     n_tot = n_branches * n_p + n_mid
@@ -408,20 +419,23 @@ def _solve_direct_power_band(
     ]
     sl_br = [slice(i * n_p, (i + 1) * n_p) for i in range(n_branches)]
     sl_mid = slice(n_branches * n_p, n_tot)
-    scale_x = pb.nodes ** pb.weight_exponent
+    scale_x = pb.nodes**pb.weight_exponent
 
-    sys_mat = np.zeros((n_tot, n_tot), dtype=float)
-    rhs = np.zeros(n_tot, dtype=float)
+    sys_mat = np.zeros((n_tot, n_tot), dtype=dtype)
+    rhs = np.zeros(n_tot, dtype=dtype)
     ones_vec = np.zeros(n_tot, dtype=float)
 
     if n_mid > 0:
         x_mid, w_mid = _panel_points(domain, mid_panels, nc)
         sw_mid = np.sqrt(w_mid)
-        k_mm = _bie_kernel_matrix(x_mid, x_mid, kind) * w_mid[None, :]
+        k_mm = (
+            _bie_kernel_matrix(x_mid, x_mid, kind, pde=pde_n, param=p_val)
+            * w_mid[None, :]
+        )
         sys_mat[sl_mid, sl_mid] = sw_mid[:, None] * k_mm / sw_mid[None, :]
         rhs[sl_mid] = (
             2.0
-            * boundary_data(x_mid)
+            * np.asarray(boundary_data(x_mid), dtype=dtype)
             * (-1.0 if kind == "dirichlet" else 1.0)
             * sw_mid
         )
@@ -438,7 +452,7 @@ def _solve_direct_power_band(
         h_i = float(corner_radii[c_i])
         rhs[sl_br[i]] = (
             2.0
-            * boundary_data(branch_pts[i])
+            * np.asarray(boundary_data(branch_pts[i]), dtype=dtype)
             * (-1.0 if kind == "dirichlet" else 1.0)
             * scale_x
         )
@@ -454,6 +468,7 @@ def _solve_direct_power_band(
                 if domain.is_straight:
                     m_key: tuple[Any, ...] = (
                         round(float(domain.opening_angles[c_i]), 11),
+                        0.0 if pde_n == "laplace" else round(h_i, 11),
                     )
                 else:
                     m_key = (c_i, br_i, j)
@@ -469,59 +484,57 @@ def _solve_direct_power_band(
                     ]
                     y_f, w_f = _panel_points(domain, fine_panels, nf)
                     k_f = (
-                        _bie_kernel_matrix(branch_pts[j], y_f, kind)
+                        _bie_kernel_matrix(
+                            branch_pts[j], y_f, kind, pde=pde_n, param=p_val
+                        )
                         * w_f[None, :]
                     )
                     e_mat = (
                         pb.fine_interp
                         if br_i == 0
-                        else pb.fine_interp.reshape(-1, nf, n_p)[
-                            :, ::-1, :
-                        ].reshape(-1, n_p)
+                        else pb.fine_interp.reshape(-1, nf, n_p)[:, ::-1, :].reshape(
+                            -1, n_p
+                        )
                     )
                     memo_self[m_key] = scale_x[:, None] * (k_f @ e_mat)
                 sys_mat[sl_br[j], sl_br[i]] = memo_self[m_key]
             else:
                 k_far = (
-                    _bie_kernel_matrix(branch_pts[j], yq_pts, kind) * h_i
+                    _bie_kernel_matrix(
+                        branch_pts[j], yq_pts, kind, pde=pde_n, param=p_val
+                    )
+                    * h_i
                 )
-                sys_mat[sl_br[j], sl_br[i]] = (
-                    scale_x[:, None] * (k_far @ pb.far_matrix)
+                sys_mat[sl_br[j], sl_br[i]] = scale_x[:, None] * (
+                    k_far @ pb.far_matrix
                 )
 
         if n_mid > 0:
             assert x_mid is not None
-            k_mf = _bie_kernel_matrix(x_mid, yq_pts, kind) * h_i
-            sys_mat[sl_mid, sl_br[i]] = (
-                sw_mid[:, None] * (k_mf @ pb.far_matrix)
+            k_mf = (
+                _bie_kernel_matrix(x_mid, yq_pts, kind, pde=pde_n, param=p_val) * h_i
             )
+            sys_mat[sl_mid, sl_br[i]] = sw_mid[:, None] * (k_mf @ pb.far_matrix)
 
     if n_mid > 0:
         assert x_mid is not None
         for j in range(n_branches):
-            k_bm = _bie_kernel_matrix(branch_pts[j], x_mid, kind) * (
-                sw_mid[None, :]
+            k_bm = (
+                _bie_kernel_matrix(
+                    branch_pts[j], x_mid, kind, pde=pde_n, param=p_val
+                )
+                * sw_mid[None, :]
             )
             sys_mat[sl_br[j], sl_mid] = scale_x[:, None] * k_bm
 
-    if kind == "neumann":
-        row_scale = np.concatenate(
-            [np.tile(scale_x, n_branches), sw_mid]
-        )
+    if kind == "neumann" and pde_n == "laplace":
+        row_scale = np.concatenate([np.tile(scale_x, n_branches), sw_mid])
         sys_mat += row_scale[:, None] * ones_vec[None, :]
 
     sys_mat[np.diag_indices(n_tot)] += 1.0
-    y_sol, n_its, res = _mgs_gmres(
-        lambda v: sys_mat @ v, rhs, tol=gmres_tol
+    y_sol, n_its, how, res = _solve_gmres_or_lu(
+        lambda v: sys_mat @ v, lambda: sys_mat, rhs, gmres_tol
     )
-    how = "gmres"
-    if res > 3e-14:
-        y_sol = np.linalg.solve(sys_mat, rhs)
-        how = "lu"
-        res = float(
-            np.linalg.norm(sys_mat @ y_sol - rhs)
-            / max(np.linalg.norm(rhs), 1e-300)
-        )
 
     sol_panels: list[tuple[_BoundaryPanel, np.ndarray]] = []
     for i in range(n_branches):
@@ -534,7 +547,10 @@ def _solve_direct_power_band(
             sol_panels.append(
                 (
                     _BoundaryPanel(
-                        c_i, br_i, h_i * float(edges[q]), h_i * float(edges[q + 1])
+                        c_i,
+                        br_i,
+                        h_i * float(edges[q]),
+                        h_i * float(edges[q + 1]),
                     ),
                     vals,
                 )
@@ -554,6 +570,8 @@ def _solve_direct_power_band(
     )
     info = {
         "basis": "power_band",
+        "pde": pde_n,
+        "param": p_val,
         "mode": "direct_power_band",
         "unknowns": n_tot,
         "nodes_per_side": n_p,

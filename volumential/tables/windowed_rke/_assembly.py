@@ -24,15 +24,20 @@ from volumential.tables.windowed_rke._profiles import (
     RKEWindowConditioningError,
     RKEWindowCoverageError,
     _box_extent,
+    _parse_windowed_kernel_name,
     _RadialProfile,
     _real_parameter_unit_kernel,
+    _real_parameter_unit_kernel_deriv,
+    _require_deriv_spec,
     _require_dim_q_order,
     _require_dimension,
     _require_finite_nonzero_zeta,
     _require_finite_positive,
     _require_integer,
     _windowed_coefficients,
+    damped_kernel_deriv_radial,
     damped_kernel_radial,
+    windowed_deriv_remainder_profile,
     windowed_remainder_profile,
 )
 from volumential.tables.windowed_rke._separable import (
@@ -62,17 +67,22 @@ def _windowed_channel_skeleton(
     root_extent: float,
     window_theta: float,
     m: int,
+    *,
+    deriv_axis: int | None = None,
 ) -> NearFieldInteractionTable:
-    from sumpy.kernel import LaplaceKernel
+    from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
 
     from volumential.tables.table import NearFieldInteractionTable
 
     box_extent = float(root_extent) * 0.5**source_box_level
+    skel_knl: Any = LaplaceKernel(dim)
+    if deriv_axis is not None:
+        skel_knl = AxisTargetDerivative(int(deriv_axis), skel_knl)
     tbl = NearFieldInteractionTable(
         dim=dim,
         quad_order=q_order,
         dtype=np.float64,
-        sumpy_kernel=LaplaceKernel(dim),
+        sumpy_kernel=skel_knl,
         derive_kernel_func=False,
         source_box_extent=box_extent,
         progress_bar=False,
@@ -113,11 +123,14 @@ def _channel_family_cache_path(
     window_theta: float,
     p_star: int,
     heat_order: int,
+    *,
+    deriv_axis: int | None = None,
 ) -> Path:
+    suffix = "" if deriv_axis is None else f"|da{int(deriv_axis)}"
     key_str = (
         f"v{_CHANNEL_CACHE_FORMAT_VERSION}|d{dim}|q{q_order}|l{source_box_level}|"
         f"r{float(root_extent):.17g}|t{float(window_theta):.17g}|"
-        f"p{p_star}|h{heat_order}"
+        f"p{p_star}|h{heat_order}{suffix}"
     )
     digest = hashlib.sha256(key_str.encode("ascii")).hexdigest()[:24]
     cache_dir = Path(f"{cache_path}.windowed")
@@ -179,10 +192,17 @@ def _build_or_load_channel_family(
     p_star: int,
     heat_order: int = 16,
     force_recompute: bool = False,
+    deriv_axis: int | None = None,
 ) -> tuple[NearFieldInteractionTable, np.ndarray, np.ndarray]:
     """Return ``(skeleton_table, entry_ids, channel_data[p_star, n_entries])``."""
     base = _windowed_channel_skeleton(
-        dim, q_order, source_box_level, root_extent, window_theta, 0
+        dim,
+        q_order,
+        source_box_level,
+        root_extent,
+        window_theta,
+        0,
+        deriv_axis=deriv_axis,
     )
     entry_ids, groups = _reduced_entry_groups(base)
     fpath = _channel_family_cache_path(
@@ -194,6 +214,7 @@ def _build_or_load_channel_family(
         window_theta,
         p_star,
         heat_order,
+        deriv_axis=deriv_axis,
     )
 
     if not force_recompute:
@@ -206,15 +227,18 @@ def _build_or_load_channel_family(
         [base.find_target_point(t, c) for c, t in keys], dtype=np.float64
     )
     batch_fn = _current_separable_batch_fn()
-    batch = batch_fn(
-        targets,
-        dim=dim,
-        q_order=q_order,
-        source_box_extent=float(base.source_box_extent),
-        window_theta=window_theta,
-        p_star=p_star,
-        quadrature_order=heat_order,
-    )
+    batch_kw: dict[str, Any] = {
+        "dim": dim,
+        "q_order": q_order,
+        "source_box_extent": float(base.source_box_extent),
+        "window_theta": window_theta,
+        "p_star": p_star,
+        "quadrature_order": heat_order,
+    }
+    if deriv_axis is not None:
+        batch_kw["deriv_axis"] = int(deriv_axis)
+        batch_kw["deriv_kind"] = "target"
+    batch = batch_fn(targets, **batch_kw)
     modes = np.asarray(base._get_all_mode_axes(), dtype=np.int64)
     channel_data = np.empty((p_star, len(entry_ids)), dtype=np.float64)
     for idx, key in enumerate(keys):
@@ -235,6 +259,7 @@ def get_windowed_channel_table(
     root_extent: float = 2.0,
     window_theta: float = 16.0,
     force_recompute: bool = False,
+    deriv_axis: int | None = None,
 ) -> NearFieldInteractionTable:
     """Return the cached normalized windowed channel table ``psi_m``."""
     dim, q_order = _require_dim_q_order(dim, q_order)
@@ -243,6 +268,7 @@ def get_windowed_channel_table(
         "source_box_level", source_box_level, minimum=0
     )
     window_theta = _require_finite_positive("window_theta", window_theta)
+    d_axis, _ = _require_deriv_spec(dim, deriv_axis, None)
     base, entry_ids, data = _build_or_load_channel_family(
         cache_path,
         dim,
@@ -252,6 +278,7 @@ def get_windowed_channel_table(
         window_theta=window_theta,
         p_star=m + 1,
         force_recompute=force_recompute,
+        deriv_axis=d_axis,
     )
     base.channel_index = m
     base.set_reduced_table_data(entry_ids, data[m])
@@ -358,6 +385,8 @@ def _smooth_remainder_entry_values(
         np.polynomial.legendre.leggauss
     ),
     interpolate: bool = True,
+    deriv_axis: int | None = None,
+    deriv_sign: float = 1.0,
 ) -> np.ndarray:
     """Integrate the smooth remainder over unique ``(case, target)`` groups
     using batched tensor-product BLAS contractions.
@@ -417,12 +446,17 @@ def _smooth_remainder_entry_values(
             t_batch = targets[sub_idx]  # (B, dim)
             b_cnt = len(sub_idx)
             r2 = np.zeros((b_cnt, *grids[0].shape), dtype=np.float64)
+            deriv_disp = None
             for ax in range(dim):
                 diff = grids[ax][None, ...] - t_batch[:, ax].reshape(
                     (b_cnt,) + (1,) * dim
                 )
                 r2 += diff * diff
+                if deriv_axis is not None and ax == deriv_axis:
+                    deriv_disp = (-deriv_sign) * diff
             rem_vals = np.asarray(eval_fn(np.sqrt(r2)))  # (B, n, ..., n)
+            if deriv_disp is not None:
+                rem_vals = rem_vals * deriv_disp
 
             if dim == 2:
                 mode_tables = (bw_mat @ rem_vals) @ bw_mat_t
@@ -520,6 +554,7 @@ def _finalize_assembled_table(
     *,
     source_box_extent: float | None = None,
     source_box_level: int = 0,
+    preserve_symmetry_kernel: bool = False,
 ) -> NearFieldInteractionTable:
     from volumential.tables.table import NearFieldInteractionTable
 
@@ -533,7 +568,7 @@ def _finalize_assembled_table(
         dim=int(base.dim),
         quad_order=int(base.quad_order),
         dtype=result_dtype,
-        sumpy_kernel=None,
+        sumpy_kernel=base.integral_knl if preserve_symmetry_kernel else None,
         derive_kernel_func=False,
         source_box_extent=extent,
         precomputed_q_points=base.q_points * scale,
@@ -567,8 +602,11 @@ def _assemble_windowed_unit(
     force_channel_recompute: bool = False,
     heat_order: int = 16,
     result_dtype: Any = np.complex128,
+    deriv_axis: int | None = None,
+    deriv_kind: str | None = None,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     dim, q_order = _require_dim_q_order(dim, q_order)
+    d_axis, d_kind = _require_deriv_spec(dim, deriv_axis, deriv_kind)
     source_box_level = _require_integer(
         "source_box_level", source_box_level, minimum=0
     )
@@ -594,7 +632,7 @@ def _assemble_windowed_unit(
     )
     # Assemble on the unit reference box [0, 1]^d so a single cached channel
     # family serves every tree level and arbitrary box_extent > 0 without
-    # float64 scaling loss; physical entries scale exactly by box_extent**2.
+    # float64 scaling loss; physical entries scale by box_extent**(2 - order).
     unit_base, entry_ids, channel_data = _build_or_load_channel_family(
         cache_path,
         dim,
@@ -605,14 +643,21 @@ def _assemble_windowed_unit(
         p_star=p_star,
         heat_order=heat_order,
         force_recompute=force_channel_recompute,
+        deriv_axis=d_axis,
     )
     window_scale_unit = 1.0 / (window_theta * window_theta)
 
     prefactor = 1.0 / (2.0 * np.pi) if dim == 2 else 1.0 / (4.0 * np.pi)
     coefficients = _windowed_coefficients(zeta_unit * window_scale_unit, p_star)
-    remainder_radial = windowed_remainder_profile(
-        dim, zeta_unit, unit_kernel_radial, window_scale_unit, p_star
-    )
+    deriv_sign = 1.0 if d_kind != "source" else -1.0
+    if d_axis is None:
+        remainder_radial = windowed_remainder_profile(
+            dim, zeta_unit, unit_kernel_radial, window_scale_unit, p_star
+        )
+    else:
+        remainder_radial = windowed_deriv_remainder_profile(
+            dim, zeta_unit, unit_kernel_radial, window_scale_unit, p_star
+        )
     remainder_values = _smooth_remainder_entry_values(
         unit_base,
         entry_ids,
@@ -620,25 +665,29 @@ def _assemble_windowed_unit(
         smooth_quad_order,
         window_scale=window_scale_unit,
         theta_abs=theta_abs,
+        deriv_axis=d_axis,
+        deriv_sign=deriv_sign,
     )
 
     # Vectorized GEMV recombination across p_star channels, then scale to box
     scaled_coeffs = prefactor * coefficients
     area_scale = box_extent * box_extent
+    entry_scale = box_extent if d_axis is not None else area_scale
     per_channel_peak = [
         float(
-            area_scale * abs(scaled_coeffs[m]) * np.max(np.abs(channel_data[m]))
+            entry_scale * abs(scaled_coeffs[m]) * np.max(np.abs(channel_data[m]))
         )
         if entry_ids.size
         else 0.0
         for m in range(p_star)
     ]
-    values = area_scale * (remainder_values + (scaled_coeffs @ channel_data))
+    ch_sum = deriv_sign * (scaled_coeffs @ channel_data)
+    values = entry_scale * (remainder_values + ch_sum)
     if not np.all(np.isfinite(values)):
         raise RuntimeError("windowed assembly produced non-finite entries")
 
     remainder_peak = (
-        float(area_scale * np.max(np.abs(remainder_values))) if values.size else 0.0
+        float(entry_scale * np.max(np.abs(remainder_values))) if values.size else 0.0
     )
     max_entry = float(np.max(np.abs(values))) if values.size else 0.0
     condition = (sum(per_channel_peak) + remainder_peak) / max(max_entry, 1.0e-300)
@@ -665,13 +714,14 @@ def _assemble_windowed_unit(
         result_dtype,
         source_box_extent=box_extent,
         source_box_level=source_box_level,
+        preserve_symmetry_kernel=d_axis is not None,
     )
     diag_zeta = (
         physical_zeta
         if physical_zeta is not None
         else (zeta_unit / area_scale if area_scale > 0.0 else complex("nan"))
     )
-    cert = {
+    cert: dict[str, Any] = {
         "kernel_type": None,
         "parameter": None,
         "zeta": repr(diag_zeta),
@@ -694,6 +744,9 @@ def _assemble_windowed_unit(
         "channel_builder": "separable",
         "channel_quadrature_orders": {"heat": heat_order},
     }
+    if d_axis is not None:
+        cert["deriv_axis"] = d_axis
+        cert["deriv_kind"] = d_kind
     return result, cert
 
 
@@ -712,14 +765,21 @@ def assemble_windowed_parameterized_table(
     max_condition: float = 1.0e6,
     force_channel_recompute: bool = False,
     heat_order: int = 16,
+    deriv_axis: int | None = None,
+    deriv_kind: str | None = None,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Assemble a certified fixed-parameter near-field table from channels.
 
     Supports ``"Helmholtz"`` (outgoing, ``k = parameter``) and ``"Yukawa"``
-    (``lam = parameter``) in 2D and 3D for arbitrary ``q_order >= 1`` and
-    ``window_theta > 0``.
+    (``lam = parameter``) potentials and their first target/source axis
+    derivatives (e.g. ``"Yukawa-Dx"``, ``"Helmholtz-SrcDz"``, or via
+    ``deriv_axis``/``deriv_kind``) in 2D and 3D for arbitrary ``q_order >= 1``
+    and ``window_theta > 0``.
     """
     dim, q_order = _require_dim_q_order(dim, q_order)
+    base_family, d_axis, d_kind = _parse_windowed_kernel_name(
+        dim, kernel_type, deriv_axis, deriv_kind
+    )
     source_box_level = _require_integer(
         "source_box_level", source_box_level, minimum=0
     )
@@ -731,15 +791,20 @@ def assemble_windowed_parameterized_table(
             f"local parameter theta = {theta:g} exceeds "
             f"window_theta = {window_theta:g}"
         )
-    zeta_unit, result_dtype, unit_kernel_radial = _real_parameter_unit_kernel(
-        dim, kernel_type, theta
-    )
+    if d_axis is None:
+        zeta_unit, result_dtype, unit_kernel_radial = _real_parameter_unit_kernel(
+            dim, base_family, theta
+        )
+    else:
+        zeta_unit, result_dtype, unit_kernel_radial = (
+            _real_parameter_unit_kernel_deriv(dim, base_family, theta)
+        )
     try:
         param_sq = parameter * parameter
-        phys_zeta = complex(param_sq if kernel_type == "Yukawa" else -param_sq)
+        phys_zeta = complex(param_sq if base_family == "Yukawa" else -param_sq)
     except OverflowError:
         phys_zeta = complex(
-            float("inf") if kernel_type == "Yukawa" else float("-inf")
+            float("inf") if base_family == "Yukawa" else float("-inf")
         )
     table, cert = _assemble_windowed_unit(
         cache_path,
@@ -757,10 +822,12 @@ def assemble_windowed_parameterized_table(
         force_channel_recompute=force_channel_recompute,
         heat_order=heat_order,
         result_dtype=result_dtype,
+        deriv_axis=d_axis,
+        deriv_kind=d_kind,
     )
     table._table_cache_request_kernel_type = kernel_type
     table._table_kernel_parameters = {
-        "k" if kernel_type == "Helmholtz" else "lam": float(parameter)
+        "k" if base_family == "Helmholtz" else "lam": float(parameter)
     }
     cert.update(kernel_type=kernel_type, parameter=parameter, theta=theta)
     return table, cert
@@ -780,21 +847,29 @@ def assemble_windowed_damped_table(
     max_condition: float = 1.0e6,
     force_channel_recompute: bool = False,
     heat_order: int = 16,
+    deriv_axis: int | None = None,
+    deriv_kind: str | None = None,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Assemble a certified fixed-parameter table at complex frequency ``zeta``."""
     dim = _require_dimension(dim)
+    d_axis, d_kind = _require_deriv_spec(dim, deriv_axis, deriv_kind)
     source_box_level = _require_integer(
         "source_box_level", source_box_level, minimum=0
     )
     zeta_c = _require_finite_nonzero_zeta(zeta)
     box_extent = _box_extent(root_extent, source_box_level)
     zeta_unit = zeta_c * (box_extent * box_extent)
+    radial = (
+        damped_kernel_radial(dim, zeta_unit)
+        if d_axis is None
+        else damped_kernel_deriv_radial(dim, zeta_unit)
+    )
     table, cert = _assemble_windowed_unit(
         cache_path,
         dim,
         q_order,
         zeta_unit,
-        damped_kernel_radial(dim, zeta_unit),
+        radial,
         physical_zeta=zeta_c,
         source_box_level=source_box_level,
         root_extent=root_extent,
@@ -805,6 +880,8 @@ def assemble_windowed_damped_table(
         force_channel_recompute=force_channel_recompute,
         heat_order=heat_order,
         result_dtype=np.complex128,
+        deriv_axis=d_axis,
+        deriv_kind=d_kind,
     )
     cert.update(
         kernel_type="Damped", zeta_phase_fraction=float(np.angle(zeta_c) / np.pi)

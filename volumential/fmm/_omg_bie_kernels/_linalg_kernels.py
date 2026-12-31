@@ -1,17 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Checked Loopty ``v0.20.0`` batched linear algebra and Strong-RRQR ID kernels.
+"""Checked Loopty LIR batched linear algebra and Strong-RRQR ID kernels.
 
-Replaces raw C99 implementations of:
-
-- ``mg_batch_invert_blocks_f64``
-- ``mg_batch_ras_own_rows_f64``
-- ``mg_batched_bounded_skel_id_f64``
-
-using :mod:`loopty.linalg` (``small_inv``, ``small_lu_solve``,
-``small_cholesky_solve``, ``small_rrqr_id``) for uniform small batches and
-checked ``@kernel(non_polyhedral=True)`` LIR kernels with disjoint per-block
-workspaces, :func:`loopty.local_scratch`, early-exit ``break``/``continue``,
-and ``schedule_dynamic(..., policy="guided")`` for variable-size batches.
+Supports both ``float64`` and ``complex128`` via :mod:`loopty.linalg` for
+uniform small batches and dtype-polymorphic ``@kernel(non_polyhedral=True)``
+LIR kernels sharing :func:`~._special_sub._omg_lu_factor_sub` for variable-size
+batches.
 """
 
 from __future__ import annotations
@@ -23,6 +16,7 @@ from typing import Any
 import numpy as np
 from loopty import (
     Arr,
+    Const,
     Fin,
     Int,
     LIRSchedule,
@@ -38,32 +32,29 @@ from loopty.linalg import (
     small_rrqr_id,
 )
 
+from volumential.fmm._omg_bie_kernels._special_sub import (
+    _omg_lu_factor_sub,
+    _omg_lu_factor_sub_c16,
+    _T_lir,
+)
+
 
 (
-    _n_blk_d,
-    _n_chk_d,
-    _n_tot_nn_d,
-    _n_ws_nn_d,
-    _n_ws_n_d,
-    _n_tot_out_d,
-    _n_ws_out_d,
-    _n_box_d,
-    _n_mi_d,
-    _n_pts_d,
-    _n_pts_xyz_d,
-    _s_cap_d,
-    _n_interp_d,
-    _n_mn_d,
+    _n_blk_d, _n_chk_d, _n_tot_nn_d, _n_ws_nn_d, _n_ws_n_d, _n_tot_out_d,
+    _n_ws_out_d, _n_box_d, _n_mi_d, _n_pts_d, _n_pts_xyz_d, _s_cap_d,
+    _n_interp_d, _n_mn_d,
 ) = dims(
     "n_blk_d n_chk_d n_tot_nn_d n_ws_nn_d n_ws_n_d n_tot_out_d n_ws_out_d "
     "n_box_d n_mi_d n_pts_d n_pts_xyz_d s_cap_d n_interp_d n_mn_d"
 )
 
 
-@lru_cache(maxsize=64)
-def compiled_small_inv(k: int) -> Any:
-    """Compile and cache ``loopty.linalg.small_inv(k)`` for uniform blocks."""
-    knl = small_inv(k, batched=True, parallel=True, with_info=True)
+@lru_cache(maxsize=128)
+def compiled_small_inv(k: int, dtype_str: str = "<f8") -> Any:
+    """Compile and cache ``loopty.linalg.small_inv(k)`` for real/complex blocks."""
+    knl = small_inv(
+        k, dtype=np.dtype(dtype_str), batched=True, parallel=True, with_info=True
+    )
     return LIRSchedule(knl).compile(openmp=True, cache=True)
 
 
@@ -76,11 +67,18 @@ def compiled_small_cholesky_inv(k: int) -> Any:
     return LIRSchedule(knl).compile(openmp=True, cache=True)
 
 
-@lru_cache(maxsize=64)
-def compiled_small_lu_solve(k: int, n_rhs: int) -> Any:
-    """Compile and cache ``loopty.linalg.small_lu_solve(k, n_rhs=n_rhs)``."""
+@lru_cache(maxsize=128)
+def compiled_small_lu_solve(
+    k: int, n_rhs: int, dtype_str: str = "<f8"
+) -> Any:
+    """Compile and cache ``loopty.linalg.small_lu_solve`` for real/complex."""
     knl = small_lu_solve(
-        k, n_rhs=n_rhs, batched=True, parallel=True, with_info=True
+        k,
+        n_rhs=n_rhs,
+        dtype=np.dtype(dtype_str),
+        batched=True,
+        parallel=True,
+        with_info=True,
     )
     return LIRSchedule(knl).compile(openmp=True, cache=True)
 
@@ -109,15 +107,17 @@ def mg_batch_invert_blocks_lir_kernel(
     offsets: Arr[Fin[_n_blk_d], np.int64],  # pyright: ignore
     ws_offsets: Arr[Fin[_n_chk_d], np.int64],  # pyright: ignore
     ws_piv_offsets: Arr[Fin[_n_chk_d], np.int64],  # pyright: ignore
-    in_blocks: Arr[Fin[_n_tot_nn_d], Real],  # pyright: ignore
-    lu_work: Arr[Fin[_n_ws_nn_d], Real],  # pyright: ignore
+    in_blocks: Arr[Fin[_n_tot_nn_d], _T_lir],  # pyright: ignore
+    lu_work: Arr[Fin[_n_ws_nn_d], _T_lir],  # pyright: ignore
     piv_work: Arr[Fin[_n_ws_n_d], np.int64],  # pyright: ignore
-    out_inv: Arr[Fin[_n_tot_nn_d], Real],  # pyright: ignore
+    out_inv: Arr[Fin[_n_tot_nn_d], _T_lir],  # pyright: ignore
     status_flags: Arr[Fin[_n_blk_d], np.int32],  # pyright: ignore
     symmetrize: Int,  # pyright: ignore
+    is_c: Const[bool],  # pyright: ignore
 ) -> None:
-    """Invert variable-size dense blocks via partial-pivoted LU in parallel."""
+    """Invert variable-size real/complex blocks via partial-pivoted LU."""
     for loc_b in range(n_chunk):
+        fail_b = local_scratch((1,), np.int32)
         b = blk_start + loc_b
         n = blk_sizes[b]
         if n <= 0:
@@ -140,49 +140,24 @@ def mg_batch_invert_blocks_lir_kernel(
         for i in range(n):
             piv_work[pbase + i] = i
 
-        fail = 0
-        for col in range(n):
-            p_row = col
-            max_a = abs(lu_work[wbase + col * n + col])
-            for r in range(col + 1, n):
-                v = abs(lu_work[wbase + r * n + col])
-                if v > max_a:
-                    max_a = v
-                    p_row = r
-            if not (max_a > 1e-13):
-                fail = 1
-                break
-            if p_row != col:
-                r1 = wbase + col * n
-                r2 = wbase + p_row * n
-                for j in range(n):
-                    t = lu_work[r1 + j]
-                    lu_work[r1 + j] = lu_work[r2 + j]
-                    lu_work[r2 + j] = t
-                tp = piv_work[pbase + col]
-                piv_work[pbase + col] = piv_work[pbase + p_row]
-                piv_work[pbase + p_row] = tp
-            rc = wbase + col * n
-            inv_p = 1.0 / lu_work[rc + col]
-            for r in range(col + 1, n):
-                rr = wbase + r * n
-                f = lu_work[rr + col] * inv_p
-                lu_work[rr + col] = f
-                if f != 0.0:
-                    for j in range(col + 1, n):
-                        lu_work[rr + j] -= f * lu_work[rc + j]
-
+        if is_c:
+            _omg_lu_factor_sub_c16(n, wbase, pbase, lu_work, piv_work, fail_b)
+        else:
+            _omg_lu_factor_sub(n, wbase, pbase, lu_work, piv_work, fail_b)
+        fail = fail_b[0]
         if fail == 0:
             for z in range(nn):
-                out_inv[base + z] = 0.0
+                out_inv[base + z] = complex(0.0, 0.0) if is_c else 0.0
             for i in range(n):
-                out_inv[base + i * n + piv_work[pbase + i]] = 1.0
+                out_inv[base + i * n + piv_work[pbase + i]] = (
+                    complex(1.0, 0.0) if is_c else 1.0
+                )
             for i in range(1, n):
                 lrow = wbase + i * n
                 irow = base + i * n
                 for k in range(i):
                     lik = lu_work[lrow + k]
-                    if lik == 0.0:
+                    if abs(lik) == 0.0:
                         continue
                     krow = base + k * n
                     for j in range(n):
@@ -193,7 +168,7 @@ def mg_batch_invert_blocks_lir_kernel(
                 irow = base + i * n
                 for k in range(i + 1, n):
                     uik = lu_work[urow + k]
-                    if uik == 0.0:
+                    if abs(uik) == 0.0:
                         continue
                     krow = base + k * n
                     for j in range(n):
@@ -225,15 +200,17 @@ def mg_batch_ras_own_rows_lir_kernel(
     ws_in_offsets: Arr[Fin[_n_chk_d], np.int64],  # pyright: ignore
     ws_out_offsets: Arr[Fin[_n_chk_d], np.int64],  # pyright: ignore
     ws_piv_offsets: Arr[Fin[_n_chk_d], np.int64],  # pyright: ignore
-    in_mats: Arr[Fin[_n_tot_nn_d], Real],  # pyright: ignore
-    lu_work: Arr[Fin[_n_ws_nn_d], Real],  # pyright: ignore
-    rhs_work: Arr[Fin[_n_ws_out_d], Real],  # pyright: ignore
+    in_mats: Arr[Fin[_n_tot_nn_d], _T_lir],  # pyright: ignore
+    lu_work: Arr[Fin[_n_ws_nn_d], _T_lir],  # pyright: ignore
+    rhs_work: Arr[Fin[_n_ws_out_d], _T_lir],  # pyright: ignore
     piv_work: Arr[Fin[_n_ws_n_d], np.int64],  # pyright: ignore
-    out_rows: Arr[Fin[_n_tot_out_d], Real],  # pyright: ignore
+    out_rows: Arr[Fin[_n_tot_out_d], _T_lir],  # pyright: ignore
     status_flags: Arr[Fin[_n_blk_d], np.int32],  # pyright: ignore
+    is_c: Const[bool],  # pyright: ignore
 ) -> None:
-    """Compute ``inv(A)[o0:o1, :]`` across variable-size RAS patches."""
+    """Compute ``inv(A)[o0:o1, :]`` across variable-size real/complex RAS patches."""
     for loc_p in range(n_chunk):
+        fail_b = local_scratch((1,), np.int32)
         p = blk_start + loc_p
         n = blk_sizes[p]
         o0 = own_starts[p]
@@ -253,46 +230,21 @@ def mg_batch_ras_own_rows_lir_kernel(
                 lu_work[w_in + i * n + j] = in_mats[in_base + j * n + i]
             piv_work[pbase + i] = i
 
-        fail = 0
-        for col in range(n):
-            p_row = col
-            max_a = abs(lu_work[w_in + col * n + col])
-            for r in range(col + 1, n):
-                v = abs(lu_work[w_in + r * n + col])
-                if v > max_a:
-                    max_a = v
-                    p_row = r
-            if not (max_a > 1e-13):
-                fail = 1
-                break
-            if p_row != col:
-                r1 = w_in + col * n
-                r2 = w_in + p_row * n
-                for j in range(n):
-                    t = lu_work[r1 + j]
-                    lu_work[r1 + j] = lu_work[r2 + j]
-                    lu_work[r2 + j] = t
-                tp = piv_work[pbase + col]
-                piv_work[pbase + col] = piv_work[pbase + p_row]
-                piv_work[pbase + p_row] = tp
-            rc = w_in + col * n
-            inv_p = 1.0 / lu_work[rc + col]
-            for r in range(col + 1, n):
-                rr = w_in + r * n
-                f = lu_work[rr + col] * inv_p
-                lu_work[rr + col] = f
-                if f != 0.0:
-                    for j in range(col + 1, n):
-                        lu_work[rr + j] -= f * lu_work[rc + j]
-
+        if is_c:
+            _omg_lu_factor_sub_c16(n, w_in, pbase, lu_work, piv_work, fail_b)
+        else:
+            _omg_lu_factor_sub(n, w_in, pbase, lu_work, piv_work, fail_b)
+        fail = fail_b[0]
         if fail == 0:
             for z in range(nr):
-                rhs_work[w_out + z] = 0.0
+                rhs_work[w_out + z] = complex(0.0, 0.0) if is_c else 0.0
             first_nz = n
             for i in range(n):
                 orig_r = piv_work[pbase + i]
                 if orig_r >= o0 and orig_r < o1:
-                    rhs_work[w_out + i * n_own + (orig_r - o0)] = 1.0
+                    rhs_work[w_out + i * n_own + (orig_r - o0)] = (
+                        complex(1.0, 0.0) if is_c else 1.0
+                    )
                     if i < first_nz:  # noqa: PLR1730
                         first_nz = i
             for i in range(first_nz + 1, n):
@@ -300,7 +252,7 @@ def mg_batch_ras_own_rows_lir_kernel(
                 rrow = w_out + i * n_own
                 for k in range(first_nz, i):
                     lik = lu_work[lrow + k]
-                    if lik == 0.0:
+                    if abs(lik) == 0.0:
                         continue
                     krow = w_out + k * n_own
                     for c in range(n_own):
@@ -311,7 +263,7 @@ def mg_batch_ras_own_rows_lir_kernel(
                 rrow = w_out + i * n_own
                 for k in range(i + 1, n):
                     uik = lu_work[urow + k]
-                    if uik == 0.0:
+                    if abs(uik) == 0.0:
                         continue
                     krow = w_out + k * n_own
                     for c in range(n_own):
@@ -323,10 +275,98 @@ def mg_batch_ras_own_rows_lir_kernel(
                 drow = out_base + c * n
                 for i in range(n):
                     val = rhs_work[w_out + i * n_own + c]
-                    if val != val or abs(val) > 1e300:  # noqa: PLR0124
+                    av = abs(val)
+                    if av != av or av > 1e300:  # noqa: PLR0124
                         fail = 1
                     out_rows[drow + i] = val
         status_flags[p] = fail
+
+
+@kernel(non_polyhedral=True)
+def _omg_qr_solve_id_sub(
+    m: Int,  # pyright: ignore
+    n_pts: Int,  # pyright: ignore
+    rank: Int,  # pyright: ignore
+    mn_off: Int,  # pyright: ignore
+    p0: Int,  # pyright: ignore
+    a0_ws: Arr[Fin[_n_mn_d], Real],  # pyright: ignore
+    piv_arr: Arr[Fin[_n_pts_d], np.int64],  # pyright: ignore
+    work_ws: Arr[Fin[_n_mn_d], Real],  # pyright: ignore
+    t_out_ws: Arr[Fin[_n_mn_d], Real],  # pyright: ignore
+    res_rc: Arr[Fin[1], np.int32],  # pyright: ignore
+    res_ldet: Arr[Fin[1], Real],  # pyright: ignore
+) -> None:
+    """Factor ``A0[:, piv]`` via Householder QR and solve ``R11 T = R12``."""
+    n_rem = n_pts - rank
+    for j in range(n_pts):
+        src_col = mn_off + piv_arr[p0 + j] * m
+        dst_col = mn_off + j * m
+        for i in range(m):
+            work_ws[dst_col + i] = a0_ws[src_col + i]
+    rc = 0
+    for k in range(rank):
+        ck_off = mn_off + k * m
+        n2 = 0.0
+        for i in range(k, m):
+            cv = work_ws[ck_off + i]
+            n2 += cv * cv
+        nrm = math.sqrt(n2)
+        if nrm <= 1e-300:
+            rc = 1
+            break
+        alpha = -nrm if work_ws[ck_off + k] >= 0.0 else nrm
+        v0 = work_ws[ck_off + k] - alpha
+        work_ws[ck_off + k] = alpha
+        inv_v0 = 1.0 / v0
+        vn2 = 1.0
+        for i in range(k + 1, m):
+            vi = work_ws[ck_off + i] * inv_v0
+            work_ws[ck_off + i] = vi
+            vn2 += vi * vi
+        beta_h = 2.0 / vn2
+        for j in range(k + 1, n_pts):
+            cj_off = mn_off + j * m
+            dot = work_ws[cj_off + k]
+            for i in range(k + 1, m):
+                dot += work_ws[ck_off + i] * work_ws[cj_off + i]
+            s_h = beta_h * dot
+            work_ws[cj_off + k] -= s_h
+            for i in range(k + 1, m):
+                work_ws[cj_off + i] -= s_h * work_ws[ck_off + i]
+    ldet = -1e300
+    if rc == 0:
+        md = 1e300
+        xd = 0.0
+        ldet = 0.0
+        for k in range(rank):
+            d = abs(work_ws[mn_off + k * m + k])
+            if d < md:  # noqa: PLR1730
+                md = d
+            if d > xd:  # noqa: PLR1730
+                xd = d
+            ldet += math.log(d if d > 1e-300 else 1e-300)
+        if md <= 1e-13 * (xd if xd > 1e-30 else 1e-30):
+            rc = 1
+        else:
+            for j in range(n_rem):
+                r12_off = mn_off + (rank + j) * m
+                for step in range(rank):  # pyright: ignore[reportArgumentType]
+                    i = rank - 1 - step
+                    acc = work_ws[r12_off + i]
+                    for k in range(i + 1, rank):  # pyright: ignore
+                        acc -= (
+                            work_ws[mn_off + k * m + i]
+                            * t_out_ws[mn_off + k * n_rem + j]
+                        )
+                    diag = work_ws[mn_off + i * m + i]
+                    if abs(diag) <= 1e-300:
+                        rc = 1
+                        break
+                    t_out_ws[mn_off + i * n_rem + j] = acc / diag
+                if rc != 0:
+                    break
+    res_rc[0] = rc
+    res_ldet[0] = ldet
 
 
 @kernel(non_polyhedral=True)
@@ -360,10 +400,12 @@ def mg_batched_bounded_skel_id_lir_kernel(
     """Compute bounded-entry Strong-RRQR skeleton ID across variable-size boxes."""
     f_bound = max_entry if max_entry > 1.05 else 1.05
     for b in Fin[_n_box_d]:
-        leg_buf = local_scratch((3, 24), float)
-        pmin = local_scratch((3,), float)
-        pmax = local_scratch((3,), float)
-        ctr = local_scratch((3,), float)
+        leg_buf = local_scratch((3, 24), Real)
+        pmin = local_scratch((3,), Real)
+        pmax = local_scratch((3,), Real)
+        ctr = local_scratch((3,), Real)
+        sub_rc = local_scratch((1,), np.int32)
+        sub_ld = local_scratch((1,), Real)
         p0 = pts_starts[b]
         p1 = pts_ends[b]
         n_pts = p1 - p0
@@ -384,8 +426,6 @@ def mg_batched_bounded_skel_id_lir_kernel(
         mn_off = mn_offsets[b]
         mn = m * n_pts
         xb_off = p0 * dim
-
-        # 1. Isotropic tight-bbox scaling
         for a in range(3):
             pmin[a] = 0.0
             pmax[a] = 0.0
@@ -409,7 +449,6 @@ def mg_batched_bounded_skel_id_lir_kernel(
                 half_iso = h
         inv_h = 1.0 / half_iso
 
-        # 2. Build column-major A0 = V^T (m x n_pts)
         for j in range(n_pts):
             xj_off = xb_off + j * dim
             for a in range(dim):
@@ -448,7 +487,7 @@ def mg_batched_bounded_skel_id_lir_kernel(
             cn2_orig_ws[p0 + j] = s2
             piv_ws[p0 + j] = j
 
-        # 3. Column-pivoted Householder QR on work = copy(a0)
+        # Column-pivoted Householder QR on work = copy(a0)
         for z in range(mn):
             work_ws[mn_off + z] = a0_ws[mn_off + z]
         k_max = m if m < n_pts else n_pts
@@ -552,31 +591,29 @@ def mg_batched_bounded_skel_id_lir_kernel(
         for j in range(n_pts):
             piv_init_ws[p0 + j] = piv_ws[p0 + j]
 
-        # Fast path: solve R11 * T = R12 directly from initial QRCP
         n_rem = n_pts - rank
         max_t = 0.0
         need_rrqr = 0
         min_d0 = 1e300
         max_d0 = 0.0
         log_det_cur = 0.0
-        for i in range(rank):
+        for i in range(rank):  # pyright: ignore[reportArgumentType]
             d = abs(work_ws[mn_off + i * m + i])
             if d < min_d0:  # noqa: PLR1730
                 min_d0 = d
             if d > max_d0:  # noqa: PLR1730
                 max_d0 = d
-            d_safe = d if d > 1e-300 else 1e-300
-            log_det_cur += math.log(d_safe)
+            log_det_cur += math.log(d if d > 1e-300 else 1e-300)
         max_d0_s = max_d0 if max_d0 > 1e-30 else 1e-30
         if min_d0 <= 1e-13 * max_d0_s:
             need_rrqr = 1
         else:
             for j in range(n_rem):
                 r12_off = mn_off + (rank + j) * m
-                for step in range(rank):
+                for step in range(rank):  # pyright: ignore[reportArgumentType]
                     i = rank - 1 - step
                     acc = work_ws[r12_off + i]
-                    for k in range(i + 1, rank):
+                    for k in range(i + 1, rank):  # pyright: ignore
                         acc -= (
                             work_ws[mn_off + k * m + i]
                             * t_mat_ws[mn_off + k * n_rem + j]
@@ -589,7 +626,6 @@ def mg_batched_bounded_skel_id_lir_kernel(
             if max_t > f_bound:
                 need_rrqr = 1
 
-        # Strong-RRQR swap refinement + fallback rank reduction
         if need_rrqr != 0:
             first_iter = 1
             while rank >= 1:
@@ -599,77 +635,12 @@ def mg_batched_bounded_skel_id_lir_kernel(
                 if first_iter == 0:
                     for j in range(n_pts):
                         piv_ws[p0 + j] = piv_init_ws[p0 + j]
-                    # Factor A0[:, piv] and solve T
-                    for j in range(n_pts):
-                        src_col = mn_off + piv_ws[p0 + j] * m
-                        dst_col = mn_off + j * m
-                        for i in range(m):
-                            work_ws[dst_col + i] = a0_ws[src_col + i]
-                    rc_f = 0
-                    for k in range(rank):
-                        ck_off = mn_off + k * m
-                        n2 = 0.0
-                        for i in range(k, m):
-                            cv = work_ws[ck_off + i]
-                            n2 += cv * cv
-                        nrm = math.sqrt(n2)
-                        if nrm <= 1e-300:
-                            rc_f = 1
-                            break
-                        alpha = -nrm if work_ws[ck_off + k] >= 0.0 else nrm
-                        v0 = work_ws[ck_off + k] - alpha
-                        work_ws[ck_off + k] = alpha
-                        inv_v0 = 1.0 / v0
-                        vn2 = 1.0
-                        for i in range(k + 1, m):
-                            vi = work_ws[ck_off + i] * inv_v0
-                            work_ws[ck_off + i] = vi
-                            vn2 += vi * vi
-                        beta_h = 2.0 / vn2
-                        for j in range(k + 1, n_pts):
-                            cj_off = mn_off + j * m
-                            dot = work_ws[cj_off + k]
-                            for i in range(k + 1, m):
-                                dot += work_ws[ck_off + i] * work_ws[cj_off + i]
-                            s_h = beta_h * dot
-                            work_ws[cj_off + k] -= s_h
-                            for i in range(k + 1, m):
-                                work_ws[cj_off + i] -= s_h * work_ws[ck_off + i]
-                    if rc_f == 0:
-                        md = 1e300
-                        xd = 0.0
-                        ldet = 0.0
-                        for k in range(rank):
-                            d = abs(work_ws[mn_off + k * m + k])
-                            if d < md:  # noqa: PLR1730
-                                md = d
-                            if d > xd:  # noqa: PLR1730
-                                xd = d
-                            d_safe = d if d > 1e-300 else 1e-300
-                            ldet += math.log(d_safe)
-                        log_det_cur = ldet
-                        xd_s = xd if xd > 1e-30 else 1e-30
-                        if md <= 1e-13 * xd_s:
-                            rc_f = 1
-                        else:
-                            for j in range(n_rem):
-                                r12_off = mn_off + (rank + j) * m
-                                for step in range(rank):
-                                    i = rank - 1 - step
-                                    acc = work_ws[r12_off + i]
-                                    for k in range(i + 1, rank):
-                                        acc -= (
-                                            work_ws[mn_off + k * m + i]
-                                            * t_mat_ws[mn_off + k * n_rem + j]
-                                        )
-                                    diag = work_ws[mn_off + i * m + i]
-                                    if abs(diag) <= 1e-300:
-                                        rc_f = 1
-                                        break
-                                    t_mat_ws[mn_off + i * n_rem + j] = acc / diag
-                                if rc_f != 0:
-                                    break
-                    if rc_f != 0:
+                    _omg_qr_solve_id_sub(
+                        m, n_pts, rank, mn_off, p0, a0_ws, piv_ws,
+                        work_ws, t_mat_ws, sub_rc, sub_ld,
+                    )
+                    log_det_cur = sub_ld[0]
+                    if sub_rc[0] != 0:
                         rank -= 1
                         continue
                     max_t = 0.0
@@ -691,7 +662,7 @@ def mg_batched_bounded_skel_id_lir_kernel(
                     best_i = 0
                     best_j = 0
                     cur_max = 0.0
-                    for i in range(rank):
+                    for i in range(rank):  # pyright: ignore[reportArgumentType]
                         tr_off = mn_off + i * n_rem
                         for j in range(n_rem):
                             av = abs(t_mat_ws[tr_off + j])
@@ -708,86 +679,17 @@ def mg_batched_bounded_skel_id_lir_kernel(
                     tmp_p = cand_piv_ws[p0 + best_i]
                     cand_piv_ws[p0 + best_i] = cand_piv_ws[p0 + rank + best_j]
                     cand_piv_ws[p0 + rank + best_j] = tmp_p
-
-                    # Factor candidate pivot ordering
-                    for j in range(n_pts):
-                        src_col = mn_off + cand_piv_ws[p0 + j] * m
-                        dst_col = mn_off + j * m
-                        for i in range(m):
-                            work_ws[dst_col + i] = a0_ws[src_col + i]
-                    rc_c = 0
-                    for k in range(rank):
-                        ck_off = mn_off + k * m
-                        n2 = 0.0
-                        for i in range(k, m):
-                            cv = work_ws[ck_off + i]
-                            n2 += cv * cv
-                        nrm = math.sqrt(n2)
-                        if nrm <= 1e-300:
-                            rc_c = 1
-                            break
-                        alpha = -nrm if work_ws[ck_off + k] >= 0.0 else nrm
-                        v0 = work_ws[ck_off + k] - alpha
-                        work_ws[ck_off + k] = alpha
-                        inv_v0 = 1.0 / v0
-                        vn2 = 1.0
-                        for i in range(k + 1, m):
-                            vi = work_ws[ck_off + i] * inv_v0
-                            work_ws[ck_off + i] = vi
-                            vn2 += vi * vi
-                        beta_h = 2.0 / vn2
-                        for j in range(k + 1, n_pts):
-                            cj_off = mn_off + j * m
-                            dot = work_ws[cj_off + k]
-                            for i in range(k + 1, m):
-                                dot += work_ws[ck_off + i] * work_ws[cj_off + i]
-                            s_h = beta_h * dot
-                            work_ws[cj_off + k] -= s_h
-                            for i in range(k + 1, m):
-                                work_ws[cj_off + i] -= s_h * work_ws[ck_off + i]
-                    ldet_n = -1e300
-                    if rc_c == 0:
-                        md_n = 1e300
-                        xd_n = 0.0
-                        ldet_n = 0.0
-                        for k in range(rank):
-                            d = abs(work_ws[mn_off + k * m + k])
-                            if d < md_n:  # noqa: PLR1730
-                                md_n = d
-                            if d > xd_n:  # noqa: PLR1730
-                                xd_n = d
-                            d_safe = d if d > 1e-300 else 1e-300
-                            ldet_n += math.log(d_safe)
-                        xd_ns = xd_n if xd_n > 1e-30 else 1e-30
-                        if md_n <= 1e-13 * xd_ns:
-                            rc_c = 1
-                        else:
-                            for j in range(n_rem):
-                                r12_off = mn_off + (rank + j) * m
-                                for step in range(rank):
-                                    i = rank - 1 - step
-                                    acc = work_ws[r12_off + i]
-                                    for k in range(i + 1, rank):
-                                        acc -= (
-                                            work_ws[mn_off + k * m + i]
-                                            * t_cand_ws[mn_off + k * n_rem + j]
-                                        )
-                                    diag = work_ws[mn_off + i * m + i]
-                                    if abs(diag) <= 1e-300:
-                                        rc_c = 1
-                                        break
-                                    t_cand_ws[mn_off + i * n_rem + j] = (
-                                        acc / diag
-                                    )
-                                if rc_c != 0:
-                                    break
-                    if rc_c != 0 or ldet_n <= log_det_cur + 1e-10:
+                    _omg_qr_solve_id_sub(
+                        m, n_pts, rank, mn_off, p0, a0_ws, cand_piv_ws,
+                        work_ws, t_cand_ws, sub_rc, sub_ld,
+                    )
+                    if sub_rc[0] != 0 or sub_ld[0] <= log_det_cur + 1e-10:
                         break
                     for j in range(n_pts):
                         piv_ws[p0 + j] = cand_piv_ws[p0 + j]
                     for idx in range(rank * n_rem):
                         t_mat_ws[mn_off + idx] = t_cand_ws[mn_off + idx]
-                    log_det_cur = ldet_n
+                    log_det_cur = sub_ld[0]
                     cur_max = 0.0
                     for idx in range(rank * n_rem):
                         av = abs(t_mat_ws[mn_off + idx])
@@ -814,7 +716,7 @@ def mg_batched_bounded_skel_id_lir_kernel(
         else:
             for z in range(n_pts * rank):
                 out_interp[ip_off + z] = 0.0
-            for i in range(rank):
+            for i in range(rank):  # pyright: ignore[reportArgumentType]
                 pi_v = piv_ws[p0 + i]
                 out_skel_idx[b, i] = pi_v
                 out_interp[ip_off + pi_v * rank + i] = 1.0
@@ -822,7 +724,7 @@ def mg_batched_bounded_skel_id_lir_kernel(
             box_max = 1.0
             for j in range(n_rem):
                 dst_r = ip_off + piv_ws[p0 + rank + j] * rank
-                for i in range(rank):
+                for i in range(rank):  # pyright: ignore[reportArgumentType]
                     val = t_mat_ws[mn_off + i * n_rem + j]
                     out_interp[dst_r + i] = val
                     av = abs(val)

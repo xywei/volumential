@@ -26,6 +26,12 @@ def test_kernel_symmetry_and_box_layout_share_one_token_function():
 
 
 def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):
+    import gc
+
+    from volumential._runtime._weak_cache import (
+        queue_identity_token,
+        weak_object_token,
+    )
     from volumential.mesh.meshgen import _array_layout_cache_token
 
     queue = cl.CommandQueue(ctx_factory())
@@ -38,7 +44,11 @@ def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):
     )
 
     assert _array_layout_cache_token(ary) == ("cl", *layout)
-    assert _array_layout_cache_token(ary, queue) == ("cl", id(queue), *layout)
+    assert _array_layout_cache_token(ary, queue) == (
+        "cl",
+        queue_identity_token(queue),
+        *layout,
+    )
 
     # Re-wrapping the same memory gives the same token; a view at an offset
     # does not.
@@ -47,8 +57,15 @@ def test_token_names_the_buffer_and_the_queue_only_when_given(ctx_factory):
     assert _array_layout_cache_token(ary[2:]) != _array_layout_cache_token(ary)
 
     host = np.arange(10, dtype=np.int32)
-    assert _array_layout_cache_token(host) == ("py", id(host))
-    assert _array_layout_cache_token(host, queue) == ("py", id(host))
+    host_tok = _array_layout_cache_token(host)
+    assert host_tok == ("py", weak_object_token(host))
+    assert _array_layout_cache_token(host, queue) == host_tok
+
+    # Dropping a host array and allocating a fresh one never reuses the token.
+    del host
+    gc.collect()
+    host2 = np.arange(10, dtype=np.int32)
+    assert _array_layout_cache_token(host2) != host_tok
 
 
 def test_runtime_and_wranglers_import_cleanly_in_a_fresh_process():

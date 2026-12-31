@@ -11,6 +11,7 @@ import numpy as np
 
 from pytools.obj_array import new_1d as obj_array_1d
 
+from volumential._runtime._weak_cache import queue_identity_token
 from volumential._runtime.out_of_core import (
     OutOfCoreSubtreeDriver,
     StreamRunStats,
@@ -322,15 +323,19 @@ def _execute_list1_out_of_core_field(
 
     # Reuse cached OOC chunk plan, pre-bucketed List-1 pairs, and ring driver
     # on NativeFMMPlan across repeated drive_native_fmm calls (ABA-safe via
-    # live compute_queue identity check).
-    ooc_cache_key = (real_dofs_per_box, prec_bytes, id(queue))
+    # monotonic/handle queue token + live compute_queue identity check).
+    ooc_cache_key = (real_dofs_per_box, prec_bytes, queue_identity_token(queue))
     cached_entry = native_plan._ooc_runtime_cache.get(ooc_cache_key)
     if (
         cached_entry is not None
+        and not cached_entry[2].is_closed
         and cached_entry[2].compute_queue is queue
     ):
         ooc_plan, chunk_pairs, ooc_driver = cached_entry
     else:
+        if cached_entry is not None:
+            _, _, stale_drv = native_plan._ooc_runtime_cache.pop(ooc_cache_key)
+            stale_drv.close()
         ooc_plan = native_plan.ooc_plan
         if (
             ooc_plan is None

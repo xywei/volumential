@@ -7,6 +7,9 @@ from typing import Any
 
 import numpy as np
 
+from volumential.fmm.adaptive_native_fmm._helmholtz_3d import (
+    _eval_helmholtz_3d_direct_c,
+)
 from volumential.fmm.adaptive_native_fmm._numpy_eval import _direct_eval_numpy
 from volumential.fmm.adaptive_native_fmm.runtime import (
     _get_adaptive_aot_lib,
@@ -15,8 +18,11 @@ from volumential.fmm.adaptive_native_fmm.runtime import (
 from volumential.fmm.adaptive_native_fmm.types import (
     AdaptiveKernelKind,
     KernelNormalization,
+    _infer_coord_dtype,
     _kernel_scale,
     _normalize_densities,
+    _resolve_output_dtype,
+    _validate_kernel_params,
 )
 from volumential.tree.adaptive import (
     AdaptiveBackendMode,
@@ -28,6 +34,92 @@ from volumential.tree.geometry import (
     compute_bounding_cube,
     normalize_points as _normalize_points,
 )
+
+
+def _build_empty_adaptive_tree(
+    dim: int,
+    src: np.ndarray,
+    tgt: np.ndarray | None,
+    *,
+    backend: str,
+) -> AdaptiveTree:
+    """Construct a valid zero-box :class:`~volumential.tree.adaptive.AdaptiveTree`
+    for empty inputs.
+    """
+    same = tgt is None
+    n_src = int(src.shape[1])
+    tgt_use = src if same else tgt
+    assert tgt_use is not None
+    n_tgt = int(tgt_use.shape[1])
+    n_ch = 4 if dim == 2 else 8
+
+    if n_src > 0:
+        center, extent = compute_bounding_cube(
+            src, None, pad_rel=1.0e-9, min_extent=1.0, axis=1
+        )
+    elif n_tgt > 0:
+        center, extent = compute_bounding_cube(
+            tgt_use, None, pad_rel=1.0e-9, min_extent=1.0, axis=1
+        )
+    else:
+        center = np.zeros(dim, dtype=np.float64)
+        extent = 1.0
+
+    src_perm = np.arange(n_src, dtype=np.int32)
+    src_inv = np.arange(n_src, dtype=np.int32)
+    src_soa = np.ascontiguousarray(src, dtype=np.float64)
+    if same:
+        tgt_perm = src_perm
+        tgt_inv = src_inv
+        tgt_soa = src_soa
+    else:
+        tgt_perm = np.arange(n_tgt, dtype=np.int32)
+        tgt_inv = np.arange(n_tgt, dtype=np.int32)
+        tgt_soa = np.ascontiguousarray(tgt_use, dtype=np.float64)
+
+    empty_i32 = np.zeros(0, dtype=np.int32)
+    zero_offs = np.zeros(1, dtype=np.int32)
+    return AdaptiveTree(
+        dim=dim,
+        same_src_tgt=same,
+        n_src=n_src,
+        n_tgt=n_tgt,
+        n_boxes=0,
+        n_leaves=0,
+        max_depth=0,
+        root_center=np.ascontiguousarray(center, dtype=np.float64),
+        root_extent=float(extent),
+        parent=empty_i32.copy(),
+        level=empty_i32.copy(),
+        children=np.zeros((0, n_ch), dtype=np.int32),
+        is_leaf=np.zeros(0, dtype=np.uint8),
+        coords_int=np.zeros((0, dim), dtype=np.int32),
+        centers=np.zeros((0, dim), dtype=np.float64),
+        level_box_starts=np.zeros(2, dtype=np.int32),
+        leaf_boxes=empty_i32.copy(),
+        src_start=empty_i32.copy(),
+        src_end=empty_i32.copy(),
+        tgt_start=empty_i32.copy(),
+        tgt_end=empty_i32.copy(),
+        src_perm=src_perm,
+        src_inv_perm=src_inv,
+        tgt_perm=tgt_perm,
+        tgt_inv_perm=tgt_inv,
+        src_soa=src_soa,
+        tgt_soa=tgt_soa,
+        list1_offsets=zero_offs.copy(),
+        list1_boxes=empty_i32.copy(),
+        list2_offsets=zero_offs.copy(),
+        list2_boxes=empty_i32.copy(),
+        list3_offsets=zero_offs.copy(),
+        list3_boxes=empty_i32.copy(),
+        list4_offsets=zero_offs.copy(),
+        list4_boxes=empty_i32.copy(),
+        tree_build_s=0.0,
+        list_build_s=0.0,
+        arena_bytes=0,
+        backend=backend,
+    )
 
 
 def build_adaptive_tree(
@@ -47,7 +139,8 @@ def build_adaptive_tree(
     ----------
     sources:
         Source point coordinates of shape ``(dim, N_s)`` or ``(N_s, dim)``
-        with ``dim in {2, 3}``.
+        with ``dim in {2, 3}``. Empty arrays (``N_s == 0``) produce a valid
+        zero-box :class:`~volumential.tree.adaptive.AdaptiveTree`.
     targets:
         Optional target point coordinates of shape ``(dim, N_t)`` or
         ``(N_t, dim)``. When ``None``, targets coincide with *sources*.
@@ -69,24 +162,27 @@ def build_adaptive_tree(
         Flat-array adaptive tree with exact CSR List-1/2/3/4 interaction lists.
     """
     src, dim = _normalize_points(sources, layout=layout, name="sources")
-    if src.shape[1] == 0:
-        raise ValueError("sources must contain at least one point")
+    if src.size > 0 and not np.all(np.isfinite(src)):
+        raise ValueError("sources must contain only finite coordinates")
     tgt: np.ndarray | None = None
     if targets is not None:
         tgt, _ = _normalize_points(targets, dim=dim, layout=layout, name="targets")
-        if tgt.shape[1] == 0:
-            raise ValueError("targets must contain at least one point")
+        if tgt.size > 0 and not np.all(np.isfinite(tgt)):
+            raise ValueError("targets must contain only finite coordinates")
 
     if max_leaf_size < 1:
         raise ValueError(f"max_leaf_size must be >= 1, got {max_leaf_size!r}")
     if not (1 <= max_level <= 24):
         raise ValueError(f"max_level must lie in [1, 24], got {max_level!r}")
 
+    resolved = _resolve_backend(backend)
+    if src.shape[1] == 0 or (tgt is not None and tgt.shape[1] == 0):
+        return _build_empty_adaptive_tree(dim, src, tgt, backend=resolved)
+
     center, extent = compute_bounding_cube(
         src, tgt, pad_rel=1.0e-9, min_extent=1.0, axis=1
     )
 
-    resolved = _resolve_backend(backend)
     if resolved == "numpy":
         return _build_adaptive_tree_numpy(
             dim, src, tgt, center, extent, int(max_leaf_size), int(max_level)
@@ -271,24 +367,45 @@ def adaptive_direct_eval(
     target_indices: Any | None = None,
     backend: AdaptiveBackendMode = "auto",
     layout: PointsLayout = "auto",
+    dtype: Any | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Exact Loopty AOT (or NumPy fallback) 2D/3D direct summation.
 
-    Supports Laplace, Yukawa, and 2D Helmholtz, ``sources == targets`` and
-    ``sources != targets``, ``nd >= 1``, charges and/or dipoles, ``pg in {1, 2}``,
-    and optional ``target_indices`` subsetting for fast ground-truth verification.
+    Supports 2D & 3D Laplace, Yukawa, and Helmholtz (real and complex
+    wavenumbers with :math:`\\operatorname{Im} k \\ge 0`), ``sources == targets``
+    and ``sources != targets``, empty point sets (``N = 0``), ``nd >= 1``,
+    charges and/or dipoles, ``pg in {1, 2}``, ``float32`` / ``float64`` (and
+    ``complex64`` / ``complex128`` for Helmholtz), and optional
+    ``target_indices`` subsetting for fast ground-truth verification.
     """
     if pg not in (1, 2):
         raise ValueError(f"pg must be 1 or 2, got {pg!r}")
+    kap_f, k_c = _validate_kernel_params(kernel, kappa, helmholtz_k)
+    coord_dt = _infer_coord_dtype(sources, targets)
+    out_dt = _resolve_output_dtype(
+        kernel,
+        explicit_dtype=dtype,
+        coord_dtype=coord_dt,
+        charges=charges,
+        dipoles=dipoles,
+    )
     src, dim = _normalize_points(sources, layout=layout, name="sources")
+    if src.size > 0 and not np.all(np.isfinite(src)):
+        raise ValueError("sources must contain only finite coordinates")
     tgt = (
         src
         if targets is None
         else _normalize_points(targets, dim=dim, layout=layout, name="targets")[0]
     )
+    if targets is not None and tgt.size > 0 and not np.all(np.isfinite(tgt)):
+        raise ValueError("targets must contain only finite coordinates")
     if target_indices is not None:
-        idx = np.asarray(target_indices, dtype=np.int64)
-        tgt = np.ascontiguousarray(tgt[:, idx], dtype=np.float64)
+        idx_raw = np.asarray(target_indices)
+        if idx_raw.dtype == np.bool_:
+            tgt = np.ascontiguousarray(tgt[:, idx_raw], dtype=np.float64)
+        else:
+            idx = np.asarray(idx_raw, dtype=np.int64)
+            tgt = np.ascontiguousarray(tgt[:, idx], dtype=np.float64)
 
     is_cplx = kernel == "helmholtz"
     q_in, d_in, nd, squeezed = _normalize_densities(
@@ -296,6 +413,17 @@ def adaptive_direct_eval(
     )
     sc = _kernel_scale(dim, kernel, normalization)
     resolved = _resolve_backend(backend)
+    n_src = int(src.shape[1])
+    n_tgt = int(tgt.shape[1])
+
+    if n_src == 0 or n_tgt == 0:
+        pot = np.zeros((nd, n_tgt), dtype=out_dt)
+        grad = np.zeros((nd, dim, n_tgt), dtype=out_dt) if pg == 2 else None
+        if squeezed:
+            pot = pot[0]
+            if grad is not None:
+                grad = grad[0]
+        return pot, grad
 
     if resolved == "numpy":
         pot, grad = _direct_eval_numpy(
@@ -305,10 +433,20 @@ def adaptive_direct_eval(
             q_in,
             d_in,
             kernel,
-            float(kappa),
-            complex(helmholtz_k),
+            kap_f,
+            k_c,
             sc,
             pg,
+        )
+    elif dim == 3 and kernel == "helmholtz":
+        pot, grad = _eval_helmholtz_3d_direct_c(
+            src,
+            tgt,
+            q_in,
+            d_in,
+            helmholtz_k=k_c,
+            scale=sc,
+            pg=pg,
         )
     else:
         lib = _get_adaptive_aot_lib()
@@ -316,8 +454,6 @@ def adaptive_direct_eval(
         has_dip = 1 if d_in is not None else 0
         w_chg = 1.0 if has_chg else 0.0
         w_dip = 1.0 if has_dip else 0.0
-        n_src = int(src.shape[1])
-        n_tgt = int(tgt.shape[1])
         z_src = np.zeros(n_src, dtype=np.float64)
         dummy_f = np.zeros(1, dtype=np.float64)
 
@@ -375,7 +511,7 @@ def adaptive_direct_eval(
                     if pg == 2
                     else None
                 )
-                k_c = complex(helmholtz_k) if is_cplx else complex(float(kappa), 0.0)
+                k_c_arg = k_c if is_cplx else complex(kap_f, 0.0)
                 sc_r = float(sc.real)
                 sc_i = float(sc.imag) if is_cplx else 0.0
                 for d in range(nd):
@@ -414,8 +550,8 @@ def adaptive_direct_eval(
                         has_chg,
                         has_dip,
                         pg,
-                        float(k_c.real),
-                        float(k_c.imag),
+                        float(k_c_arg.real),
+                        float(k_c_arg.imag),
                         sc_r,
                         sc_i,
                         n_src,
@@ -503,9 +639,13 @@ def adaptive_direct_eval(
                     "gz": gzd,
                 }
                 if kernel == "yukawa":
-                    direct_kwargs["kappa"] = float(kappa)
+                    direct_kwargs["kappa"] = kap_f
                 direct_fn(**direct_kwargs)
 
+    if pot.dtype != out_dt:
+        pot = np.ascontiguousarray(pot, dtype=out_dt)
+    if grad is not None and grad.dtype != out_dt:
+        grad = np.ascontiguousarray(grad, dtype=out_dt)
     if squeezed:
         pot = pot[0]
         if grad is not None:

@@ -35,8 +35,12 @@ from volumential.tables.cache._types import (
 )
 from volumential.tables.table import (
     DUFFY_BUILD_ROUTINGS,
+    DUFFY_BUILDER_REVISION,
     EXTERNAL_TABLE_BUILD_METHOD,
+    DuffyBuildConfig,
     _duffy_fallback_is_disabled,
+    _is_auto_quad_order,
+    default_duffy_quad_orders,
 )
 
 
@@ -96,6 +100,18 @@ def _build_table_payload_dict(table):
         arrays["builder_revision"] = np.array(
             [int(table.builder_revision)], dtype=np.int64
         )
+    duffy_cfg = getattr(table, "duffy_build_config", None)
+    if duffy_cfg is not None:
+        if duffy_cfg.regular_quad_order is not None:
+            arrays["duffy_regular_quad_order"] = np.array(
+                [int(duffy_cfg.regular_quad_order)], dtype=np.int64
+            )
+        if duffy_cfg.radial_quad_order is not None:
+            arrays["duffy_radial_quad_order"] = np.array(
+                [int(duffy_cfg.radial_quad_order)], dtype=np.int64
+            )
+        if duffy_cfg.radial_rule is not None:
+            arrays["duffy_radial_rule"] = np.array([str(duffy_cfg.radial_rule)])
     return arrays
 
 
@@ -438,6 +454,108 @@ def _direct_build_routing(table):
 
 def _direct_build_fallback_reason(table):
     return getattr(table, "build_fallback_reason", None)
+
+
+def _restore_duffy_payload_metadata(table, payload):
+    """Restore persisted Duffy quadrature rule metadata onto *table*."""
+    if (
+        "duffy_regular_quad_order" not in payload
+        or "duffy_radial_quad_order" not in payload
+    ):
+        return
+    reg = int(payload["duffy_regular_quad_order"].item())
+    rad = int(payload["duffy_radial_quad_order"].item())
+    rule = (
+        str(payload["duffy_radial_rule"][0])
+        if "duffy_radial_rule" in payload
+        else "tanh-sinh-fast"
+    )
+    table.duffy_build_config = DuffyBuildConfig(
+        radial_rule=rule,
+        regular_quad_order=reg,
+        radial_quad_order=rad,
+    )
+    table.last_duffy_order_selection = {
+        "selected_regular_quad_order": reg,
+        "selected_radial_quad_order": rad,
+    }
+
+
+def _legacy_duffy_default_orders(dim: int) -> tuple[int, int]:
+    """Return the pre-revision-3 fixed default Duffy quadrature orders."""
+    d = int(dim)
+    return (2 if d == 1 else (16 if d == 3 else 20), 41 if d == 1 else 61)
+
+
+def _validate_cached_duffy_rule(
+    req,
+    build_method,
+    table,
+    loaded_kwargs,
+    kwargs,
+    *,
+    build_config_json_fn,
+    decode_build_config_fn,
+):
+    """Validate cached Duffy builder revision and quadrature rule compatibility.
+
+    Rejects pre-revision-3 Duffy records whose implicit/automatic quadrature
+    orders changed under order-adaptive defaults, and rejects any cached Duffy
+    record whose concrete quadrature rule differs from an explicit request.
+    """
+    stored_json = loaded_kwargs.get("build_config_json")
+    try:
+        stored_cfg = decode_build_config_fn(stored_json)
+    except Exception:
+        stored_cfg = None
+
+    if build_method != EXTERNAL_TABLE_BUILD_METHOD:
+        rev = getattr(table, "builder_revision", None)
+        is_pre_rev3 = rev is None or int(rev) < DUFFY_BUILDER_REVISION
+        stored_has_auto = (
+            stored_cfg is None
+            or _is_auto_quad_order(stored_cfg.regular_quad_order)
+            or _is_auto_quad_order(stored_cfg.radial_quad_order)
+        )
+        if is_pre_rev3 and stored_has_auto:
+            rule = (
+                "tanh-sinh-fast"
+                if stored_cfg is None
+                else str(stored_cfg.radial_rule)
+            )
+            if _legacy_duffy_default_orders(req.dim) != default_duffy_quad_orders(
+                req.dim, req.q_order, radial_rule=rule
+            ):
+                raise KeyError(
+                    "cached Duffy table predates order-adaptive defaults; "
+                    "rebuild required"
+                )
+
+    req_cfg_json = build_config_json_fn(kwargs)
+    if req_cfg_json is None:
+        return
+    req_cfg = kwargs.get("build_config")
+    if isinstance(req_cfg, DuffyBuildConfig):
+        req_key = req_cfg.cache_key(req.dim, req.q_order)
+        table_cfg = getattr(table, "duffy_build_config", None)
+        if isinstance(stored_cfg, DuffyBuildConfig):
+            stored_key = stored_cfg.cache_key(req.dim, req.q_order)
+        elif isinstance(table_cfg, DuffyBuildConfig):
+            stored_key = table_cfg.cache_key(req.dim, req.q_order)
+        else:
+            stored_key = None
+        if stored_key != req_key:
+            raise KeyError("cached build_config mismatch")
+        return
+
+    if stored_json != req_cfg_json:
+        norm = (
+            build_config_json_fn({"build_config": stored_cfg})
+            if stored_cfg is not None
+            else None
+        )
+        if norm != req_cfg_json:
+            raise KeyError("cached build_config mismatch")
 
 
 def _refuse_unverified_build_routing(table, req, build_method=None):

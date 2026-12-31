@@ -17,6 +17,11 @@ from volumential.fmm.corner_power_band.basis import (
     PowerBandCornerBasis,
     build_power_band_basis,
 )
+from volumential.fmm.corner_power_band.geometry import (
+    _kernel_alpha,
+    _pde_dtype,
+    _validate_pde,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +50,10 @@ class CornerOptions:
             runs ``m`` outer Gauss-Legendre shells).
         include_constant: Optional override for the Dirichlet constant mode
             in the power-band basis.
+        pde: Governing 2D PDE: ``"laplace"`` (default), ``"yukawa"``, or
+            ``"helmholtz"``.
+        param: Positive screening parameter :math:`\\kappa` (Yukawa) or
+            wavenumber :math:`k` (Helmholtz); ignored for Laplace.
     """
 
     basis: str = "power_band"
@@ -56,6 +65,8 @@ class CornerOptions:
     project_rings: bool = True
     outer_shells: int = 0
     include_constant: bool | None = None
+    pde: str = "laplace"
+    param: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -105,11 +116,9 @@ def _rcip_step_ccw(
     g_mat = w_au @ x_mat
 
     r_left = np.vstack([restrict_1d.T @ r_prev[:m], restrict_1d.T @ r_prev[m:]])
-    r_center = np.hstack(
-        [r_left[:, :m] @ interp_1d, r_left[:, m:] @ interp_1d]
-    )
+    r_center = np.hstack([r_left[:, :m] @ interp_1d, r_left[:, m:] @ interp_1d])
 
-    r_next = np.empty((4 * n, 4 * n), dtype=float)
+    r_next = np.empty((4 * n, 4 * n), dtype=np.result_type(r_prev, d_oo))
     inner = np.r_[n : 3 * n]
     outer = np.r_[0:n, 3 * n : 4 * n]
     r_next[np.ix_(inner, inner)] = r_center + g_mat @ va_p
@@ -124,11 +133,14 @@ def _wedge_opposite_kernel(
     r_src: np.ndarray,
     opening_angle: float,
     kind: str,
+    *,
+    pde: str = "laplace",
+    param: float = 0.0,
 ) -> np.ndarray:
     """Evaluate opposite-side straight-wedge kernel ``K~`` without weights.
 
-    For Dirichlet (``K~ = -2K``) returns ``+r_t * sin(om) / (pi * |d|^2)``;
-    for Neumann (``K~ = 2K'``) returns ``-r_s * sin(om) / (pi * |d|^2)``.
+    For Dirichlet (``K~ = -2K``) returns ``+alpha(r) * r_t * sin(om)/(pi*|d|^2)``;
+    for Neumann (``K~ = 2K'``) returns ``-alpha(r) * r_s * sin(om)/(pi*|d|^2)``.
     """
     sin_om = math.sin(opening_angle)
     sin_half = math.sin(0.5 * opening_angle)
@@ -136,9 +148,14 @@ def _wedge_opposite_kernel(
     rs = r_src[None, :]
     diff = rt - rs
     r2 = diff * diff + (4.0 * sin_half * sin_half) * rt * rs
-    if kind == "dirichlet":
-        return (sin_om / math.pi) * (rt / r2)
-    return -(sin_om / math.pi) * (rs / r2)
+    base = (
+        (sin_om / math.pi) * (rt / r2)
+        if kind == "dirichlet"
+        else -(sin_om / math.pi) * (rs / r2)
+    )
+    if pde == "laplace":
+        return base
+    return _kernel_alpha(np.sqrt(r2), pde, param) * base
 
 
 def _wedge_6panel_blocks_ccw(
@@ -147,36 +164,40 @@ def _wedge_6panel_blocks_ccw(
     kind: str,
     *,
     aspect_ratio: float = 1.0,
+    pde: str = "laplace",
+    param: float = 0.0,
+    shell_radius: float = 0.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build 6-panel straight-wedge blocks ``(k_in, u, v, d_oo)`` in CCW order.
 
     Panels on side 1 (scaled by ``aspect_ratio``) run CW-to-CCW from outer to
-    tip: ``[1, 2], [1/2, 1], [0, 1/2]`` (reversed nodes). Panels on side 0
-    (unit scale) run from tip to outer: ``[0, 1/2], [1/2, 1], [1, 2]``.
+    tip: ``[1, 2], [1/2, 1], [0, 1/2]`` (reversed nodes), scaled by
+    ``2 * shell_radius``. Panels on side 0 (unit scale) run from tip to outer:
+    ``[0, 1/2], [1/2, 1], [1, 2]``.
     """
+    pde_n, p_val = _validate_pde(pde, param)
+    dtype = _pde_dtype(pde_n)
     gx, gw, _ = _gauss_legendre_rule(n_coarse)
-    # 6 panels in CCW order: (branch, r_lo, r_hi, scale)
+    phys = 2.0 * float(shell_radius)
     specs = [
-        (1, 1.0, 2.0, aspect_ratio),
-        (1, 0.5, 1.0, aspect_ratio),
-        (1, 0.0, 0.5, aspect_ratio),
-        (0, 0.0, 0.5, 1.0),
-        (0, 0.5, 1.0, 1.0),
-        (0, 1.0, 2.0, 1.0),
+        (1, 1.0, 2.0, aspect_ratio * phys),
+        (1, 0.5, 1.0, aspect_ratio * phys),
+        (1, 0.0, 0.5, aspect_ratio * phys),
+        (0, 0.0, 0.5, phys),
+        (0, 0.5, 1.0, phys),
+        (0, 1.0, 2.0, phys),
     ]
     r_list: list[np.ndarray] = []
     w_list: list[np.ndarray] = []
     b_list: list[int] = []
     for branch, a, b, scale in specs:
         sgn = 1.0 if branch == 0 else -1.0
-        r_p = scale * (0.5 * (a + b) + 0.5 * (b - a) * sgn * gx)
-        w_p = scale * 0.5 * (b - a) * gw
-        r_list.append(r_p)
-        w_list.append(w_p)
+        r_list.append(scale * (0.5 * (a + b) + 0.5 * (b - a) * sgn * gx))
+        w_list.append(scale * 0.5 * (b - a) * gw)
         b_list.append(branch)
 
     n_tot = 6 * n_coarse
-    k_full = np.zeros((n_tot, n_tot), dtype=float)
+    k_full = np.zeros((n_tot, n_tot), dtype=dtype)
     for i in range(6):
         sl_i = slice(i * n_coarse, (i + 1) * n_coarse)
         for j in range(6):
@@ -185,7 +206,12 @@ def _wedge_6panel_blocks_ccw(
             sl_j = slice(j * n_coarse, (j + 1) * n_coarse)
             k_full[sl_i, sl_j] = (
                 _wedge_opposite_kernel(
-                    r_list[i], r_list[j], opening_angle, kind
+                    r_list[i],
+                    r_list[j],
+                    opening_angle,
+                    kind,
+                    pde=pde_n,
+                    param=p_val,
                 )
                 * w_list[j][None, :]
             )
@@ -194,7 +220,7 @@ def _wedge_6panel_blocks_ccw(
     k_in = k_full[np.ix_(inner, inner)]
     u_mat = k_full[np.ix_(inner, outer)]
     v_mat = k_full[np.ix_(outer, inner)]
-    d_oo = np.eye(2 * n_coarse, dtype=float) + k_full[np.ix_(outer, outer)]
+    d_oo = np.eye(2 * n_coarse, dtype=dtype) + k_full[np.ix_(outer, outer)]
     return k_in, u_mat, v_mat, d_oo
 
 
@@ -262,9 +288,9 @@ class CornerBlock:
     outer_shells: int
     coupled_star_lu: tuple[np.ndarray, np.ndarray] | None = None
     rcip_levels: tuple[_DyadicShellLevel, ...] | None = None
-    rcip_fixed_blocks: tuple[
-        np.ndarray, np.ndarray, np.ndarray, np.ndarray
-    ] | None = None
+    rcip_fixed_blocks: (
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+    ) = None
 
     def expand(
         self,
@@ -296,7 +322,10 @@ class CornerBlock:
             counterclockwise boundary orientation (ascending ``r`` on branch 0,
             descending ``r`` on branch 1).
         """
-        y = np.asarray(coarse_rhs, dtype=float).copy()
+        y = np.asarray(
+            coarse_rhs,
+            dtype=np.result_type(np.asarray(coarse_rhs), self.compressed_inverse),
+        ).copy()
         n = self.n_coarse
         if self.panel_ordering == "rcip_3d":
             perm = _ccw_to_rcip3d_permutation(n)
@@ -310,8 +339,8 @@ class CornerBlock:
 
         def _project_ccw(vec: np.ndarray) -> np.ndarray:
             out = vec.copy()
-            c1 = float(ev_tip_s1 @ out[n : 2 * n])
-            c0 = float(ev_tip_s0 @ out[2 * n : 3 * n])
+            c1 = ev_tip_s1 @ out[n : 2 * n]
+            c0 = ev_tip_s0 @ out[2 * n : 3 * n]
             out[: 2 * n] -= c1
             out[2 * n :] -= c0
             return out
@@ -320,99 +349,65 @@ class CornerBlock:
         h_cur = float(corner_radius)
         h_scale_1 = self.aspect_ratio
 
-        if self.basis_type == "dyadic_rcip":
+        def _unwind_step(
+            vec: np.ndarray,
+            u_m: np.ndarray,
+            v_m: np.ndarray,
+            x_m: np.ndarray,
+            r_m: np.ndarray,
+            h_val: float,
+        ) -> tuple[np.ndarray, float]:
+            p_vec = np.concatenate(
+                [interp_1d @ vec[n : 2 * n], interp_1d @ vec[2 * n : 3 * n]]
+            )
+            q_vec = np.concatenate([vec[:n], vec[3 * n :]])
+            w_out = x_m @ (q_vec - v_m @ (r_m @ p_vec))
+            next_v = p_vec - u_m @ w_out
+            if project_rings:
+                next_v = _project_ccw(next_v)
+            panels_out.append(
+                (1, 0.5 * h_val * h_scale_1, h_val * h_scale_1, w_out[:n])
+            )
+            panels_out.append((0, 0.5 * h_val, h_val, w_out[n:]))
+            return next_v, 0.5 * h_val
+
+        if self.rcip_levels:
             if project_rings:
                 y = _project_ccw(y)
-            if self.rcip_levels is not None:
-                for lvl in reversed(self.rcip_levels):
-                    p_vec = np.concatenate(
-                        [
-                            interp_1d @ y[n : 2 * n],
-                            interp_1d @ y[2 * n : 3 * n],
-                        ]
-                    )
-                    q_vec = np.concatenate([y[:n], y[3 * n :]])
-                    w_out = lvl.x_mat @ (
-                        q_vec - lvl.v_mat @ (lvl.r_prev @ p_vec)
-                    )
-                    y = p_vec - lvl.u_mat @ w_out
-                    if project_rings:
-                        y = _project_ccw(y)
-                    panels_out.append(
-                        (1, 0.5 * h_cur * h_scale_1, h_cur * h_scale_1, w_out[:n])
-                    )
-                    panels_out.append((0, 0.5 * h_cur, h_cur, w_out[n:]))
-                    h_cur *= 0.5
+            for lvl in reversed(self.rcip_levels):
+                y, h_cur = _unwind_step(
+                    y, lvl.u_mat, lvl.v_mat, lvl.x_mat, lvl.r_prev, h_cur
+                )
+
+        if self.basis_type == "dyadic_rcip":
+            if self.rcip_fixed_blocks is not None:
+                if project_rings and not self.rcip_levels:
+                    y = _project_ccw(y)
+                u_mat, v_mat, r_star, x_star = self.rcip_fixed_blocks
+                n_tail = (
+                    max(0, deep_levels - len(self.rcip_levels))
+                    if self.rcip_levels
+                    else deep_levels
+                )
+                for _ in range(n_tail):
+                    y, h_cur = _unwind_step(y, u_mat, v_mat, x_star, r_star, h_cur)
+                tip_vals = r_star @ y
+            else:
                 r_base = (
                     self.rcip_levels[0].r_prev
                     if self.rcip_levels
                     else self.compressed_inverse
                 )
                 tip_vals = r_base @ y
-            else:
-                assert self.rcip_fixed_blocks is not None
-                u_mat, v_mat, r_star, x_star = self.rcip_fixed_blocks
-                for _ in range(deep_levels):
-                    p_vec = np.concatenate(
-                        [
-                            interp_1d @ y[n : 2 * n],
-                            interp_1d @ y[2 * n : 3 * n],
-                        ]
-                    )
-                    q_vec = np.concatenate([y[:n], y[3 * n :]])
-                    w_out = x_star @ (q_vec - v_mat @ (r_star @ p_vec))
-                    y = p_vec - u_mat @ w_out
-                    if project_rings:
-                        y = _project_ccw(y)
-                    panels_out.append(
-                        (1, 0.5 * h_cur * h_scale_1, h_cur * h_scale_1, w_out[:n])
-                    )
-                    panels_out.append((0, 0.5 * h_cur, h_cur, w_out[n:]))
-                    h_cur *= 0.5
-                tip_vals = r_star @ y
             panels_out.extend(
                 [
-                    (
-                        1,
-                        0.5 * h_cur * h_scale_1,
-                        h_cur * h_scale_1,
-                        tip_vals[:n],
-                    ),
-                    (
-                        1,
-                        0.0,
-                        0.5 * h_cur * h_scale_1,
-                        tip_vals[n : 2 * n],
-                    ),
+                    (1, 0.5 * h_cur * h_scale_1, h_cur * h_scale_1, tip_vals[:n]),
+                    (1, 0.0, 0.5 * h_cur * h_scale_1, tip_vals[n : 2 * n]),
                     (0, 0.0, 0.5 * h_cur, tip_vals[2 * n : 3 * n]),
                     (0, 0.5 * h_cur, h_cur, tip_vals[3 * n :]),
                 ]
             )
             return panels_out
-
-        # Power-band (outer_shells == 0) or hybrid (outer_shells > 0)
-        if self.rcip_levels:
-            if project_rings:
-                y = _project_ccw(y)
-            for lvl in reversed(self.rcip_levels):
-                p_vec = np.concatenate(
-                    [
-                        interp_1d @ y[n : 2 * n],
-                        interp_1d @ y[2 * n : 3 * n],
-                    ]
-                )
-                q_vec = np.concatenate([y[:n], y[3 * n :]])
-                w_out = lvl.x_mat @ (
-                    q_vec - lvl.v_mat @ (lvl.r_prev @ p_vec)
-                )
-                y = p_vec - lvl.u_mat @ w_out
-                if project_rings:
-                    y = _project_ccw(y)
-                panels_out.append(
-                    (1, 0.5 * h_cur * h_scale_1, h_cur * h_scale_1, w_out[:n])
-                )
-                panels_out.append((0, 0.5 * h_cur, h_cur, w_out[n:]))
-                h_cur *= 0.5
 
         assert self.power_basis is not None
         assert self.prolongation is not None
@@ -424,8 +419,6 @@ class CornerBlock:
             p_ccw = np.empty_like(self.prolongation)
             p_ccw[:, perm] = self.prolongation
 
-        # Solve coupled inner-band [0, H/2] + outer-Gauss [H/2, H] system:
-        # unknowns are [band_s1, band_s0, outer_s1, outer_s0].
         sol_vec = lu_solve(self.coupled_star_lu, p_ccw @ y)
         n_b = pb.num_nodes
         y_band_s1 = sol_vec[:n_b]
@@ -433,9 +426,7 @@ class CornerBlock:
         y_out_s1 = sol_vec[2 * n_b : 2 * n_b + n]
         y_out_s0 = sol_vec[2 * n_b + n :]
 
-        panels_out.append(
-            (1, 0.5 * h_cur * h_scale_1, h_cur * h_scale_1, y_out_s1)
-        )
+        panels_out.append((1, 0.5 * h_cur * h_scale_1, h_cur * h_scale_1, y_out_s1))
         panels_out.append((0, 0.5 * h_cur, h_cur, y_out_s0))
 
         h_in = 0.5 * h_cur
@@ -447,7 +438,6 @@ class CornerBlock:
             a_e = float(edges[q])
             b_e = float(edges[q + 1])
             sl = slice(q * nf, (q + 1) * nf)
-            # Branch 1 runs CCW in decreasing r, so reverse panel node order.
             panels_out.append(
                 (
                     1,
@@ -466,38 +456,32 @@ def build_power_band_corner_operator(
     *,
     panel_ordering: str = "ccw",
     aspect_ratio: float = 1.0,
+    corner_radius: float = 1.0,
 ) -> CornerBlock:
     """Build the power-band compressed corner operator ``R`` for a 2D wedge.
 
     Forms the 2-side power-band corner system :math:`A_{bb} = I + K_{bb}` on
-    a straight wedge of opening angle ``opening_angle`` and compresses it onto
-    the 4-panel coarse RCIP star via
-
-    .. math::
-
-       R = W_c^{-1} M A_{bb}^{-1} P.
-
-    When ``options.outer_shells > 0``, initializes the dyadic RCIP recursion
-    with :math:`R_0 = R_{\\text{power\\_band}}` and wraps ``outer_shells``
-    Gauss-Legendre dyadic shells around it (Use 2).
+    a straight wedge of opening angle ``opening_angle`` for Laplace, Yukawa,
+    or Helmholtz and compresses it onto the 4-panel coarse RCIP star via
+    :math:`R = W_c^{-1} M A_{bb}^{-1} P`. When ``options.outer_shells > 0``,
+    wraps ``outer_shells`` outer Gauss-Legendre dyadic shells around it.
 
     Parameters:
         opening_angle: Interior corner opening angle in radians
             (``0 < opening_angle < 2*pi``).
         options: :class:`CornerOptions` controlling the band, tolerance,
-            boundary condition kind, coarse panel order, and outer shells.
-        panel_ordering: ``"ccw"`` for 2D polygon CCW star ordering
-            ``[side1_out, side1_in, side0_in, side0_out]``, or ``"rcip_3d"``
-            for ``[C+, C-, B+, B-]`` ordering matching 3D edge RCIP.
+            boundary condition kind, PDE/parameter, coarse panel order, and
+            outer shells.
+        panel_ordering: ``"ccw"`` or ``"rcip_3d"``.
         aspect_ratio: Positive ratio ``H_side1 / H_side0`` (default ``1.0``).
+        corner_radius: Physical corner zone length ``H`` on side 0 (used for
+            scale-dependent Yukawa/Helmholtz kernels; ignored for Laplace).
 
     Returns:
         :class:`CornerBlock` ready to plug into a coarse BIE or RCIP solver.
     """
     if not (0.0 < opening_angle < 2.0 * math.pi):
-        raise ValueError(
-            f"opening_angle must lie in (0, 2*pi), got {opening_angle}"
-        )
+        raise ValueError(f"opening_angle must lie in (0, 2*pi), got {opening_angle}")
     if aspect_ratio <= 0.0:
         raise ValueError(f"aspect_ratio must be positive, got {aspect_ratio}")
     if panel_ordering not in ("ccw", "rcip_3d"):
@@ -506,6 +490,8 @@ def build_power_band_corner_operator(
         )
 
     opts = CornerOptions() if options is None else options
+    pde_n, p_val = _validate_pde(opts.pde, opts.param)
+    dtype = _pde_dtype(pde_n)
     pb = build_power_band_basis(
         band=opts.band,
         tol=opts.power_tol,
@@ -515,21 +501,26 @@ def build_power_band_corner_operator(
     )
     n_b = pb.num_nodes
     nc = opts.n_coarse
-    scale_t = pb.nodes ** pb.weight_exponent
+    scale_t = pb.nodes**pb.weight_exponent
+    h_tip = (
+        float(corner_radius) * (2.0 ** (-opts.outer_shells))
+        if pde_n != "laplace"
+        else 1.0
+    )
 
-    # 2-side power-band block on the inner panel [0, 1/2]
-    # Ordered [side 1 (length 0.5*aspect_ratio), side 0 (length 0.5)]
-    r_t1 = 0.5 * aspect_ratio * pb.nodes
-    r_s1 = 0.5 * aspect_ratio * pb.fine_nodes
-    w_s1 = 0.5 * aspect_ratio * pb.fine_weights
-    r_t0 = 0.5 * pb.nodes
-    r_s0 = 0.5 * pb.fine_nodes
-    w_s0 = 0.5 * pb.fine_weights
+    r_t1 = 0.5 * h_tip * aspect_ratio * pb.nodes
+    r_s1 = 0.5 * h_tip * aspect_ratio * pb.fine_nodes
+    w_s1 = 0.5 * h_tip * aspect_ratio * pb.fine_weights
+    r_t0 = 0.5 * h_tip * pb.nodes
+    r_s0 = 0.5 * h_tip * pb.fine_nodes
+    w_s0 = 0.5 * h_tip * pb.fine_weights
 
     k_10 = (
         scale_t[:, None]
         * (
-            _wedge_opposite_kernel(r_t1, r_s0, opening_angle, opts.kind)
+            _wedge_opposite_kernel(
+                r_t1, r_s0, opening_angle, opts.kind, pde=pde_n, param=p_val
+            )
             * w_s0[None, :]
         )
         @ pb.fine_interp
@@ -537,103 +528,118 @@ def build_power_band_corner_operator(
     k_01 = (
         scale_t[:, None]
         * (
-            _wedge_opposite_kernel(r_t0, r_s1, opening_angle, opts.kind)
+            _wedge_opposite_kernel(
+                r_t0, r_s1, opening_angle, opts.kind, pde=pde_n, param=p_val
+            )
             * w_s1[None, :]
         )
         @ pb.fine_interp
     )
 
-    a_bb = np.eye(2 * n_b, dtype=float)
+    a_bb = np.eye(2 * n_b, dtype=dtype)
     a_bb[:n_b, n_b:] = k_10
     a_bb[n_b:, :n_b] = k_01
     lu_bb = lu_factor(a_bb)
 
-    # Couple the inner power-band panels [0, 1/2] with the outer Gauss buffer
-    # panels [1/2, 1] so every column of the 4-panel coarse prolongation P is
-    # smooth on its panel and R matches dyadic RCIP entry-for-entry.
     p_in_1d, m_in_1d, w_in_1d = pb.coarse_prolongation_and_moments(
         nc, single_panel=True
     )
     wm_in_1d = m_in_1d / w_in_1d[:, None]
     gx, gw, _ = _gauss_legendre_rule(nc)
-    r_o1 = aspect_ratio * (0.75 - 0.25 * gx)
-    w_o1 = aspect_ratio * 0.25 * gw
-    r_o0 = 0.75 + 0.25 * gx
-    w_o0 = 0.25 * gw
+    r_o1 = h_tip * aspect_ratio * (0.75 - 0.25 * gx)
+    w_o1 = h_tip * aspect_ratio * 0.25 * gw
+    r_o0 = h_tip * (0.75 + 0.25 * gx)
+    w_o0 = h_tip * 0.25 * gw
 
-    k_io = np.zeros((2 * n_b, 2 * nc), dtype=float)
+    k_io = np.zeros((2 * n_b, 2 * nc), dtype=dtype)
     k_io[:n_b, nc:] = (
         scale_t[:, None]
-        * _wedge_opposite_kernel(r_t1, r_o0, opening_angle, opts.kind)
+        * _wedge_opposite_kernel(
+            r_t1, r_o0, opening_angle, opts.kind, pde=pde_n, param=p_val
+        )
         * w_o0[None, :]
     )
     k_io[n_b:, :nc] = (
         scale_t[:, None]
-        * _wedge_opposite_kernel(r_t0, r_o1, opening_angle, opts.kind)
+        * _wedge_opposite_kernel(
+            r_t0, r_o1, opening_angle, opts.kind, pde=pde_n, param=p_val
+        )
         * w_o1[None, :]
     )
 
-    k_oi = np.zeros((2 * nc, 2 * n_b), dtype=float)
+    k_oi = np.zeros((2 * nc, 2 * n_b), dtype=dtype)
     k_oi[:nc, n_b:] = (
-        _wedge_opposite_kernel(r_o1, r_s0, opening_angle, opts.kind)
+        _wedge_opposite_kernel(
+            r_o1, r_s0, opening_angle, opts.kind, pde=pde_n, param=p_val
+        )
         * w_s0[None, :]
     ) @ pb.fine_interp
     k_oi[nc:, :n_b] = (
-        _wedge_opposite_kernel(r_o0, r_s1, opening_angle, opts.kind)
+        _wedge_opposite_kernel(
+            r_o0, r_s1, opening_angle, opts.kind, pde=pde_n, param=p_val
+        )
         * w_s1[None, :]
     ) @ pb.fine_interp
 
-    k_oo = np.zeros((2 * nc, 2 * nc), dtype=float)
+    k_oo = np.zeros((2 * nc, 2 * nc), dtype=dtype)
     k_oo[:nc, nc:] = (
-        _wedge_opposite_kernel(r_o1, r_o0, opening_angle, opts.kind)
+        _wedge_opposite_kernel(
+            r_o1, r_o0, opening_angle, opts.kind, pde=pde_n, param=p_val
+        )
         * w_o0[None, :]
     )
     k_oo[nc:, :nc] = (
-        _wedge_opposite_kernel(r_o0, r_o1, opening_angle, opts.kind)
+        _wedge_opposite_kernel(
+            r_o0, r_o1, opening_angle, opts.kind, pde=pde_n, param=p_val
+        )
         * w_o1[None, :]
     )
 
-    a_star = np.block(
-        [[a_bb, k_io], [k_oi, np.eye(2 * nc, dtype=float) + k_oo]]
-    )
+    a_star = np.block([[a_bb, k_io], [k_oi, np.eye(2 * nc, dtype=dtype) + k_oo]])
     lu_star = lu_factor(a_star)
 
-    # Map CCW 4-panel RHS [o1, i1, i0, o0] -> [band_s1, band_s0, o1, o0]
     p_ccw = np.zeros((2 * n_b + 2 * nc, 4 * nc), dtype=float)
     p_ccw[:n_b, nc : 2 * nc] = p_in_1d[:, ::-1]
     p_ccw[n_b : 2 * n_b, 2 * nc : 3 * nc] = p_in_1d
     p_ccw[2 * n_b : 2 * n_b + nc, :nc] = np.eye(nc, dtype=float)
     p_ccw[2 * n_b + nc :, 3 * nc :] = np.eye(nc, dtype=float)
 
-    # Compress [band_s1, band_s0, o1, o0] -> CCW 4-panel [o1, i1, i0, o0]
     wm_ccw = np.zeros((4 * nc, 2 * n_b + 2 * nc), dtype=float)
     wm_ccw[:nc, 2 * n_b : 2 * n_b + nc] = np.eye(nc, dtype=float)
     wm_ccw[nc : 2 * nc, :n_b] = wm_in_1d[::-1, :]
     wm_ccw[2 * nc : 3 * nc, n_b : 2 * n_b] = wm_in_1d
     wm_ccw[3 * nc :, 2 * n_b + nc :] = np.eye(nc, dtype=float)
 
-    r_ccw = wm_ccw @ lu_solve(lu_star, p_ccw)
+    r_ccw = wm_ccw @ lu_solve(lu_star, p_ccw.astype(dtype))
 
     levels_list: list[_DyadicShellLevel] = []
     if opts.outer_shells > 0:
         interp_1d, restrict_1d = _rcip_prolong_restrict_1d(nc)
-        _, u_mat, v_mat, d_oo = _wedge_6panel_blocks_ccw(
-            opening_angle, nc, opts.kind, aspect_ratio=aspect_ratio
-        )
         r_cur = r_ccw
+        u_lap = v_lap = d_lap = None
+        if pde_n == "laplace":
+            _, u_lap, v_lap, d_lap = _wedge_6panel_blocks_ccw(
+                opening_angle, nc, opts.kind, aspect_ratio=aspect_ratio
+            )
         for step_idx in range(opts.outer_shells):
+            sf = 2.0 ** (step_idx + 1 - opts.outer_shells)
+            if pde_n == "laplace":
+                assert u_lap is not None and v_lap is not None and d_lap is not None
+                u_mat, v_mat, d_oo = u_lap, v_lap, d_lap
+            else:
+                _, u_mat, v_mat, d_oo = _wedge_6panel_blocks_ccw(
+                    opening_angle,
+                    nc,
+                    opts.kind,
+                    aspect_ratio=aspect_ratio,
+                    pde=pde_n,
+                    param=p_val,
+                    shell_radius=0.25 * float(corner_radius) * sf,
+                )
             r_next, x_mat = _rcip_step_ccw(
                 r_cur, u_mat, v_mat, d_oo, interp_1d, restrict_1d
             )
-            levels_list.append(
-                _DyadicShellLevel(
-                    u_mat=u_mat,
-                    v_mat=v_mat,
-                    x_mat=x_mat,
-                    r_prev=r_cur,
-                    scale_factor=2.0 ** (step_idx + 1 - opts.outer_shells),
-                )
-            )
+            levels_list.append(_DyadicShellLevel(u_mat, v_mat, x_mat, r_cur, sf))
             r_cur = r_next
         r_ccw = r_cur
 
@@ -645,9 +651,7 @@ def build_power_band_corner_operator(
         r_out = r_ccw
         p_out = p_ccw
 
-    btype = (
-        "hybrid_power_band_rcip" if opts.outer_shells > 0 else "power_band"
-    )
+    btype = "hybrid_power_band_rcip" if opts.outer_shells > 0 else "power_band"
     return CornerBlock(
         opening_angle=float(opening_angle),
         kind=opts.kind.lower(),
@@ -666,6 +670,33 @@ def build_power_band_corner_operator(
     )
 
 
+def _rcip_fixed_point_ccw(
+    r_init: np.ndarray,
+    u_mat: np.ndarray,
+    v_mat: np.ndarray,
+    d_oo: np.ndarray,
+    interp_1d: np.ndarray,
+    restrict_1d: np.ndarray,
+    max_steps: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Iterate scale-invariant CCW RCIP steps to fixed point ``(R*, X*)``."""
+    r_cur = r_init
+    old_diff = 1.0
+    x_last = np.eye(d_oo.shape[0], dtype=float)
+    for _ in range(max_steps):
+        r_next, x_last = _rcip_step_ccw(
+            r_cur, u_mat, v_mat, d_oo, interp_1d, restrict_1d
+        )
+        diff = float(
+            np.linalg.norm(r_next - r_cur) / max(np.linalg.norm(r_next), 1e-300)
+        )
+        r_cur = r_next
+        if diff < 4e-16 or (diff < 1e-13 and diff > 0.75 * old_diff):
+            break
+        old_diff = diff
+    return r_cur, x_last
+
+
 def build_dyadic_rcip_corner_operator(
     opening_angle: float,
     *,
@@ -675,12 +706,17 @@ def build_dyadic_rcip_corner_operator(
     panel_ordering: str = "ccw",
     aspect_ratio: float = 1.0,
     max_fixed_point_steps: int = 400,
+    pde: str = "laplace",
+    param: float = 0.0,
+    corner_radius: float = 1.0,
 ) -> CornerBlock:
     """Build a reference dyadic RCIP compressed corner operator ``R``.
 
-    Constructs the scale-invariant Helsing RCIP compressed inverse on the exact
-    same 4-panel corner star as :func:`build_power_band_corner_operator` so
-    both bases can be compared directly on ``R`` and swapped by one option.
+    Constructs the Helsing RCIP compressed inverse on the 4-panel corner star
+    for Laplace, Yukawa, or Helmholtz. For Yukawa/Helmholtz, starts from the
+    scale-invariant Laplace fixed point :math:`R^*` at an asymptotically small
+    tip radius and marches outer physical-scale dyadic shells up to
+    ``corner_radius``.
 
     Parameters:
         opening_angle: Interior corner opening angle in radians.
@@ -691,6 +727,9 @@ def build_dyadic_rcip_corner_operator(
         panel_ordering: ``"ccw"`` or ``"rcip_3d"``.
         aspect_ratio: Positive ratio ``H_side1 / H_side0``.
         max_fixed_point_steps: Maximum iterations for fixed-point convergence.
+        pde: ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
+        param: Screening parameter (Yukawa) or wavenumber (Helmholtz).
+        corner_radius: Physical corner zone length ``H`` on side 0.
 
     Returns:
         :class:`CornerBlock` with ``basis_type="dyadic_rcip"``.
@@ -702,6 +741,8 @@ def build_dyadic_rcip_corner_operator(
         raise ValueError(
             f"panel_ordering must be 'ccw' or 'rcip_3d', got {panel_ordering!r}"
         )
+    pde_n, p_val = _validate_pde(pde, param)
+    dtype = _pde_dtype(pde_n)
 
     interp_1d, restrict_1d = _rcip_prolong_restrict_1d(n_coarse)
     k_in, u_mat, v_mat, d_oo = _wedge_6panel_blocks_ccw(
@@ -710,11 +751,45 @@ def build_dyadic_rcip_corner_operator(
     r_cur = np.linalg.inv(np.eye(4 * n_coarse, dtype=float) + k_in)
 
     levels_list: list[_DyadicShellLevel] | None = None
-    fixed_blocks: tuple[
-        np.ndarray, np.ndarray, np.ndarray, np.ndarray
-    ] | None = None
+    fixed_blocks: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
-    if n_levels is not None:
+    if pde_n != "laplace":
+        r_star, x_last = _rcip_fixed_point_ccw(
+            r_cur, u_mat, v_mat, d_oo, interp_1d, restrict_1d, max_fixed_point_steps
+        )
+        fixed_blocks = (
+            u_mat.astype(dtype),
+            v_mat.astype(dtype),
+            r_star.astype(dtype),
+            x_last.astype(dtype),
+        )
+        m_phys = (
+            int(n_levels)
+            if n_levels is not None
+            else max(
+                24,
+                math.ceil(math.log2(max(p_val * float(corner_radius), 1e-6) / 1e-7)),
+            )
+        )
+        levels_list = []
+        r_cur = r_star.astype(dtype)
+        for idx in range(m_phys):
+            sf = 2.0 ** (idx + 1 - m_phys)
+            _, u_s, v_s, d_s = _wedge_6panel_blocks_ccw(
+                opening_angle,
+                n_coarse,
+                kind_norm,
+                aspect_ratio=aspect_ratio,
+                pde=pde_n,
+                param=p_val,
+                shell_radius=0.25 * float(corner_radius) * sf,
+            )
+            r_next, x_s = _rcip_step_ccw(
+                r_cur, u_s, v_s, d_s, interp_1d, restrict_1d
+            )
+            levels_list.append(_DyadicShellLevel(u_s, v_s, x_s, r_cur, sf))
+            r_cur = r_next
+    elif n_levels is not None:
         levels_list = []
         for idx in range(n_levels):
             r_next, x_mat = _rcip_step_ccw(
@@ -722,29 +797,14 @@ def build_dyadic_rcip_corner_operator(
             )
             levels_list.append(
                 _DyadicShellLevel(
-                    u_mat=u_mat,
-                    v_mat=v_mat,
-                    x_mat=x_mat,
-                    r_prev=r_cur,
-                    scale_factor=2.0 ** (idx + 1 - n_levels),
+                    u_mat, v_mat, x_mat, r_cur, 2.0 ** (idx + 1 - n_levels)
                 )
             )
             r_cur = r_next
     else:
-        old_diff = 1.0
-        x_last = np.eye(2 * n_coarse, dtype=float)
-        for _ in range(max_fixed_point_steps):
-            r_next, x_last = _rcip_step_ccw(
-                r_cur, u_mat, v_mat, d_oo, interp_1d, restrict_1d
-            )
-            diff = float(
-                np.linalg.norm(r_next - r_cur)
-                / max(np.linalg.norm(r_next), 1e-300)
-            )
-            r_cur = r_next
-            if diff < 4e-16 or (diff < 1e-13 and diff > 0.75 * old_diff):
-                break
-            old_diff = diff
+        r_cur, x_last = _rcip_fixed_point_ccw(
+            r_cur, u_mat, v_mat, d_oo, interp_1d, restrict_1d, max_fixed_point_steps
+        )
         fixed_blocks = (u_mat, v_mat, r_cur, x_last)
 
     if panel_ordering == "rcip_3d":
@@ -765,7 +825,7 @@ def build_dyadic_rcip_corner_operator(
         inner_matrix=None,
         inner_lu=None,
         power_basis=None,
-        outer_shells=int(n_levels or 0),
+        outer_shells=len(levels_list) if levels_list is not None else 0,
         rcip_levels=tuple(levels_list) if levels_list is not None else None,
         rcip_fixed_blocks=fixed_blocks,
     )

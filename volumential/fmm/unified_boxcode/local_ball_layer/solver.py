@@ -14,6 +14,7 @@ from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm.unified_boxcode.local_ball_layer.far_field import (
     SparseSurfaceFarFieldBridge,
     _build_cheb_val_deriv_tables_c,
+    _NativeCPUSurfaceFarFieldBridge,
 )
 from volumential.fmm.unified_boxcode.local_ball_layer.list1 import (
     _apply_direct_2d_laplace_mrhs,
@@ -33,6 +34,7 @@ from volumential.fmm.unified_boxcode.local_ball_layer.local_ball import (
 from volumential.fmm.unified_boxcode.local_ball_layer.meshes import (
     VALID_LAYER_KERNELS,
     VALID_LAYER_LIST1_MODES,
+    VALID_POTENTIAL_KINDS,
     CurvePanelMesh2D,
     LayerKernelKind,
     LayerList1Mode,
@@ -49,6 +51,7 @@ from volumential.fmm.unified_boxcode.proxy_list1 import (
     select_list1_mode,
 )
 from volumential.fmm.unified_boxcode.windows import (
+    VALID_WINDOW_KINDS,
     KernelKind,
     WindowKind,
     select_window_parameters,
@@ -114,9 +117,31 @@ class LocalBallLayerConfig:
         if self.tol <= 0.0 or self.tol > 0.1:
             raise ValueError(f"tol must lie in (0, 0.1], got {self.tol!r}")
         if self.kernel_type not in VALID_LAYER_KERNELS:
-            raise ValueError(f"Unsupported kernel_type={self.kernel_type!r}")
+            raise ValueError(
+                f"Unsupported kernel_type={self.kernel_type!r}; "
+                f"supported kernels are {sorted(VALID_LAYER_KERNELS)} "
+                "(4th-order biharmonic layer potentials require a separate "
+                "pair of boundary-condition operators)"
+            )
+        if self.potential_kind not in VALID_POTENTIAL_KINDS:
+            raise ValueError(
+                f"Unsupported potential_kind={self.potential_kind!r}; "
+                f"expected one of {sorted(VALID_POTENTIAL_KINDS)}"
+            )
+        if self.kernel_type == "stokeslet" and self.potential_kind == "double":
+            raise ValueError(
+                "potential_kind='double' (stresslet) is not supported for "
+                "kernel_type='stokeslet'; use potential_kind='stokeslet' or 'single'"
+            )
+        if self.potential_kind == "stokeslet" and self.kernel_type != "stokeslet":
+            raise ValueError(
+                "potential_kind='stokeslet' requires kernel_type='stokeslet', "
+                f"got kernel_type={self.kernel_type!r}"
+            )
         if self.list1_mode not in VALID_LAYER_LIST1_MODES:
             raise ValueError(f"Unsupported list1_mode={self.list1_mode!r}")
+        if self.window_kind not in VALID_WINDOW_KINDS:
+            raise ValueError(f"Unsupported window_kind={self.window_kind!r}")
         if self.kernel_type == "yukawa" and self.kappa <= 0.0:
             raise ValueError("kappa must be positive for kernel_type='yukawa'")
         if self.kernel_type == "helmholtz" and self.helmholtz_k <= 0.0:
@@ -185,8 +210,6 @@ class LocalBallLayerSolver:
             self.config.kernel_type == "stokeslet"
             or self.config.potential_kind == "stokeslet"
         )
-        if self.is_stokeslet and self.dim != 3:
-            raise ValueError("Stokeslet layer potential requires a 3D surface mesh")
 
         t_setup0 = time.perf_counter()
         pts = mesh.nodes
@@ -328,11 +351,9 @@ class LocalBallLayerSolver:
             assert isinstance(mesh, CurvePanelMesh2D)
             self.local_plan_2d: LocalBallPlan2D | None = build_local_ball_plan_2d(
                 mesh,
-                kernel_type=scalar_k,
+                kernel_type=self.config.kernel_type,
                 param=param,
-                potential_kind=(
-                    "double" if self.config.potential_kind == "double" else "single"
-                ),
+                potential_kind=self.config.potential_kind,
                 tol=self.config.tol,
                 mask_r=mask_r_arg,
             )
@@ -367,24 +388,30 @@ class LocalBallLayerSolver:
                 )
             )
 
-        # Build sparse occupied-only TaylorM2L far-field bridge
-        if self.level >= 2 and queue is None:
-            raise ValueError(
-                "LocalBallLayerSolver(level >= 2) requires an OpenCL queue "
-                "for SparseSurfaceFarFieldBridge (or level=1 for pure-CPU)."
-            )
-        self.far_bridge: SparseSurfaceFarFieldBridge | None = (
-            SparseSurfaceFarFieldBridge(
-                cast(Any, queue),
-                self.partition,
-                q_far=self.q_far,
-                tol=self.config.tol,
-                kernel_type=scalar_k,
-                param=param,
-            )
-            if self.level >= 2
-            else None
+        # Build occupied-only far-field bridge (TaylorM2L when an OpenCL queue
+        # is provided, or pure-CPU native bridge when queue is None).
+        self.far_bridge: (
+            SparseSurfaceFarFieldBridge | _NativeCPUSurfaceFarFieldBridge | None
         )
+        if self.level >= 2:
+            if queue is None:
+                self.far_bridge = _NativeCPUSurfaceFarFieldBridge(
+                    self.partition,
+                    q_far=self.q_far,
+                    kernel_type=scalar_k,
+                    param=param,
+                )
+            else:
+                self.far_bridge = SparseSurfaceFarFieldBridge(
+                    queue,
+                    self.partition,
+                    q_far=self.q_far,
+                    tol=self.config.tol,
+                    kernel_type=scalar_k,
+                    param=param,
+                )
+        else:
+            self.far_bridge = None
         self.setup_ms = (time.perf_counter() - t_setup0) * 1e3
 
     def evaluate(self, density: np.ndarray) -> LocalBallLayerResult:
@@ -622,9 +649,15 @@ class LocalBallLayerSolver:
     def _evaluate_stokeslet(
         self, forces: np.ndarray, t_all: float
     ) -> LocalBallLayerResult:
-        """Evaluate 3D Stokeslet velocity for ``(N, 3)`` or ``(N, 3, K)``."""
+        """Evaluate 2D/3D Stokeslet velocity for ``(N, dim)`` or ``(N, dim, K)``."""
+        dim = self.dim
         part = self.partition
         is_mrhs = forces.ndim == 3
+        if forces.ndim not in (2, 3) or forces.shape[1] != dim:
+            raise ValueError(
+                f"Stokeslet evaluation expects forces shape (N, {dim}) or "
+                f"(N, {dim}, K), got {forces.shape}"
+            )
         n_rhs = int(forces.shape[2]) if is_mrhs else 1
         if is_mrhs:
             f_eff = forces * self.mesh.quad_weights[:, None, None]
@@ -632,9 +665,13 @@ class LocalBallLayerSolver:
             f_eff = forces * self.mesh.quad_weights[:, None]
         f_sorted = np.ascontiguousarray(f_eff[part.order], dtype=np.float64)
 
-        # Stage 1: Local-Ball 3D Stokeslet Duffy + sinh-Duffy
-        assert self.local_plan_3d is not None
-        u_ball, ball_ms = apply_local_ball_3d(self.local_plan_3d, forces)
+        # Stage 1: Local-Ball Stokeslet singular quadrature (2D graded / 3D Duffy)
+        if dim == 2:
+            assert self.local_plan_2d is not None
+            u_ball, ball_ms = apply_local_ball_2d(self.local_plan_2d, forces)
+        else:
+            assert self.local_plan_3d is not None
+            u_ball, ball_ms = apply_local_ball_3d(self.local_plan_3d, forces)
 
         # Stage 2: Off-Ball List-1
         if self.list1_mode_used == "proxy_windowed":
@@ -655,35 +692,31 @@ class LocalBallLayerSolver:
                 min_r=self.r_ball if self.r_ball > 0.0 else None,
             )
 
-        # Stage 3: Far-Field FMM via exact 4-Laplace decomposition
+        # Stage 3: Far-Field FMM via exact (dim + 1)-Laplace decomposition
         if self.far_bridge is not None:
             pts = part.pts_sorted
             f_3d = f_sorted[:, :, None] if not is_mrhs else f_sorted
-            ydotf = (
-                pts[:, 0:1] * f_3d[:, 0, :]
-                + pts[:, 1:2] * f_3d[:, 1, :]
-                + pts[:, 2:3] * f_3d[:, 2, :]
-            )
-            ch_w = np.empty((len(pts), 4 * n_rhs), dtype=np.float64)
+            n_ch_per_rhs = dim + 1
+            ydotf = np.zeros((len(pts), n_rhs), dtype=np.float64)
+            for a in range(dim):
+                ydotf += pts[:, a : a + 1] * f_3d[:, a, :]
+            ch_w = np.empty((len(pts), n_ch_per_rhs * n_rhs), dtype=np.float64)
             for r in range(n_rhs):
-                ch_w[:, 4 * r + 0] = f_3d[:, 0, r]
-                ch_w[:, 4 * r + 1] = f_3d[:, 1, r]
-                ch_w[:, 4 * r + 2] = f_3d[:, 2, r]
-                ch_w[:, 4 * r + 3] = ydotf[:, r]
+                for a in range(dim):
+                    ch_w[:, n_ch_per_rhs * r + a] = f_3d[:, a, r]
+                ch_w[:, n_ch_per_rhs * r + dim] = ydotf[:, r]
             vals, grads, far_ms = self.far_bridge.evaluate_values_and_grads(
                 part, ch_w
             )
-            u_far_3d = np.empty((len(pts), 3, n_rhs), dtype=np.float64)
+            u_far_3d = np.empty((len(pts), dim, n_rhs), dtype=np.float64)
             for r in range(n_rhs):
-                for a in range(3):
+                base = n_ch_per_rhs * r
+                for a in range(dim):
+                    x_dot_g = sum(
+                        pts[:, b] * grads[:, a, base + b] for b in range(dim)
+                    )
                     u_far_3d[:, a, r] = 0.5 * (
-                        vals[:, 4 * r + a]
-                        - (
-                            pts[:, 0] * grads[:, a, 4 * r + 0]
-                            + pts[:, 1] * grads[:, a, 4 * r + 1]
-                            + pts[:, 2] * grads[:, a, 4 * r + 2]
-                        )
-                        + grads[:, a, 4 * r + 3]
+                        vals[:, base + a] - x_dot_g + grads[:, a, base + dim]
                     )
             u_far_s = u_far_3d if is_mrhs else u_far_3d[:, :, 0]
         else:

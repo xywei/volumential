@@ -287,6 +287,18 @@ class ChebyshevWedgeRCIPTable:
             l_g = barycentric_lagrange_matrix(self.log_gamma_nodes, lg_arr)
         return l_th, l_g
 
+    def _interp_grid(
+        self,
+        grid: np.ndarray,
+        l_th: np.ndarray,
+        l_g: np.ndarray,
+    ) -> np.ndarray:
+        """Apply separable barycentric weights along the leading 2 grid axes."""
+        if len(self.log_gamma_nodes) == 1:
+            return np.tensordot(l_th, grid[:, 0], axes=([1], [0]))
+        tmp = np.einsum("ib,ab...->ia...", l_g, grid)
+        return np.einsum("ia,ia...->i...", l_th, tmp)
+
     def interpolate(
         self,
         theta_rad: np.ndarray,
@@ -303,15 +315,10 @@ class ChebyshevWedgeRCIPTable:
             Tuple ``(r_phi, k2_phi)`` each of shape ``(n_stations, 4*p_u, 4*p_u)``.
         """
         l_th, l_g = self._interp_weights(theta_rad, gamma)
-        if len(self.log_gamma_nodes) == 1:
-            r_phi = np.einsum("ia,akl->ikl", l_th, self.r_grid[:, 0])
-            k2_phi = np.einsum("ia,akl->ikl", l_th, self.k2_grid[:, 0])
-            return r_phi, k2_phi
-        r_tmp = np.einsum("ib,abkl->iakl", l_g, self.r_grid)
-        r_phi = np.einsum("ia,iakl->ikl", l_th, r_tmp)
-        k2_tmp = np.einsum("ib,abkl->iakl", l_g, self.k2_grid)
-        k2_phi = np.einsum("ia,iakl->ikl", l_th, k2_tmp)
-        return r_phi, k2_phi
+        return (
+            self._interp_grid(self.r_grid, l_th, l_g),
+            self._interp_grid(self.k2_grid, l_th, l_g),
+        )
 
     def interpolate_unwind(
         self,
@@ -334,15 +341,10 @@ class ChebyshevWedgeRCIPTable:
                 "ChebyshevWedgeRCIPTable was built with include_unwind=False"
             )
         l_th, l_g = self._interp_weights(theta_rad, gamma)
-        if len(self.log_gamma_nodes) == 1:
-            r_st = np.einsum("ia,amkl->imkl", l_th, self.r_stack_grid[:, 0])
-            a_lp = np.einsum("ia,akl->ikl", l_th, self.a_lap_grid[:, 0])
-            return r_st, a_lp
-        r_tmp = np.einsum("ib,abmkl->iamkl", l_g, self.r_stack_grid)
-        r_st = np.einsum("ia,iamkl->imkl", l_th, r_tmp)
-        a_tmp = np.einsum("ib,abkl->iakl", l_g, self.a_lap_grid)
-        a_lp = np.einsum("ia,iakl->ikl", l_th, a_tmp)
-        return r_st, a_lp
+        return (
+            self._interp_grid(self.r_stack_grid, l_th, l_g),
+            self._interp_grid(self.a_lap_grid, l_th, l_g),
+        )
 
 
 def build_chebyshev_wedge_rcip_table(

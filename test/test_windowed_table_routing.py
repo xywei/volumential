@@ -24,7 +24,9 @@ import pytest
 
 import pyopencl as cl
 from sumpy.kernel import (
+    AxisSourceDerivative,
     AxisTargetDerivative,
+    DirectionalSourceDerivative,
     HelmholtzKernel,
     LaplaceKernel,
     YukawaKernel,
@@ -354,10 +356,27 @@ _MAXWELL = {
                 {"sumpy_knl": YukawaKernel(2), "lam": 2.0},
                 {},
             ),
-            ("yukawa-derivative", None, 2, "Yukawa-Dx", 3, {"lam": 2.0}, {}),
+            (
+                "yukawa-derivative",
+                "Yukawa-Dx[lam=2.0]",
+                2,
+                "Yukawa-Dx",
+                3,
+                {"lam": 2.0},
+                {},
+            ),
+            (
+                "yukawa-source-derivative",
+                "Yukawa-SrcDy[lam=2.0]",
+                2,
+                "Yukawa-SrcDy",
+                3,
+                {"lam": 2.0},
+                {},
+            ),
             (
                 "helmholtz-derivative",
-                None,
+                "Helmholtz-Dx[k=2.0]",
                 2,
                 "h",
                 3,
@@ -365,6 +384,62 @@ _MAXWELL = {
                     "sumpy_knl": AxisTargetDerivative(0, HelmholtzKernel(2)),
                     "k": 2.0,
                     **COMPLEX,
+                },
+                {},
+            ),
+            (
+                "helmholtz-source-derivative-3d",
+                "Helmholtz-SrcDz[k=(2+0.5j)]",
+                3,
+                "h",
+                3,
+                {
+                    "sumpy_knl": AxisSourceDerivative(
+                        2, HelmholtzKernel(3, allow_evanescent=True)
+                    ),
+                    "k": 2.0 + 0.5j,
+                    **COMPLEX,
+                },
+                {},
+            ),
+            (
+                "yukawa-second-derivative",
+                None,
+                2,
+                "y2",
+                3,
+                {
+                    "sumpy_knl": AxisTargetDerivative(
+                        0, AxisTargetDerivative(1, YukawaKernel(2))
+                    ),
+                    "lam": 2.0,
+                },
+                {},
+            ),
+            (
+                "helmholtz-mixed-derivative",
+                None,
+                2,
+                "hm",
+                3,
+                {
+                    "sumpy_knl": AxisTargetDerivative(
+                        0, AxisSourceDerivative(1, HelmholtzKernel(2))
+                    ),
+                    "k": 2.0,
+                    **COMPLEX,
+                },
+                {},
+            ),
+            (
+                "yukawa-directional-source-derivative",
+                None,
+                2,
+                "yd",
+                3,
+                {
+                    "sumpy_knl": DirectionalSourceDerivative(YukawaKernel(2), "d"),
+                    "lam": 2.0,
                 },
                 {},
             ),
@@ -931,7 +1006,7 @@ def test_maxwell_wave_number_is_exact():
         assert maxwell_wave_number(kernel) is None
 
 
-def test_only_the_potentials_themselves_are_recognized():
+def test_only_potentials_and_first_axis_derivatives_are_recognized():
     class Other(HelmholtzKernel):
         pass
 
@@ -943,10 +1018,22 @@ def test_only_the_potentials_themselves_are_recognized():
         find_windowed_table(HelmholtzKernel(2), complex(-0.0, 2)).cache_name
         == "Helmholtz[k=2j]"
     )
+    assert find_windowed_table(
+        AxisTargetDerivative(0, YukawaKernel(2)), 2.0
+    ) == WindowedTable(2, "Yukawa", 2.0, deriv_axis=0, deriv_kind="target")
+    assert (
+        find_windowed_table(
+            AxisSourceDerivative(2, HelmholtzKernel(3)), 1.5
+        ).cache_name
+        == "Helmholtz-SrcDz[k=1.5]"
+    )
     for kernel in (
         Other(2),
+        AxisTargetDerivative(0, Other(2)),
         LaplaceKernel(2),
-        AxisTargetDerivative(0, YukawaKernel(2)),
+        AxisTargetDerivative(0, AxisTargetDerivative(1, YukawaKernel(2))),
+        AxisTargetDerivative(0, AxisSourceDerivative(0, HelmholtzKernel(2))),
+        DirectionalSourceDerivative(YukawaKernel(2), "d"),
         None,
     ):
         assert find_windowed_table(kernel, 2.0) is None

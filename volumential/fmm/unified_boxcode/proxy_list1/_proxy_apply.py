@@ -270,7 +270,11 @@ def _run_microcore_real(
         "float32" if (precision == "fp32" and backend == "loopty-c") else "float64"
     )
     dt = np.dtype(dt_str)
-    eps_r2 = dt.type(1e-28)
+    if dt_str == "float32":
+        eps_r2_val = max(1e-36, min(1e-28, (1e-6 * r_cut) ** 2))
+    else:
+        eps_r2_val = max(1e-300, min(1e-28, (1e-12 * r_cut) ** 2))
+    eps_r2 = dt.type(eps_r2_val)
     one = dt.type(1.0)
     zero = dt.type(0.0)
     c_axes = [

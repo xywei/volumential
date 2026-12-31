@@ -89,6 +89,154 @@ def _peak_rss_mb() -> float:
     return float(ru) / 1024.0
 
 
+def _validate_tol(tol: float) -> float:
+    """Validate target relative tolerance in ``(0, 0.1]`` and return float."""
+    tol_f = float(tol)
+    if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
+        raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")
+    return tol_f
+
+
+def _validate_kernel_params(
+    kernel: AdaptiveKernelKind,
+    kappa: float,
+    helmholtz_k: complex,
+) -> tuple[float, complex]:
+    """Validate ``kernel``, ``kappa``, and ``helmholtz_k`` parameters.
+
+    Returns normalized ``(kappa_f, helmholtz_k_c)``.
+    """
+    if kernel not in ("laplace", "yukawa", "helmholtz"):
+        raise ValueError(
+            f"unknown kernel={kernel!r}; "
+            "expected 'laplace', 'yukawa', or 'helmholtz'"
+        )
+    if kernel == "yukawa":
+        kap_f = float(kappa)
+        if not math.isfinite(kap_f) or kap_f <= 0.0:
+            raise ValueError(f"kernel='yukawa' requires kappa > 0, got {kappa!r}")
+        return kap_f, 0.0 + 0.0j
+    if kernel == "helmholtz":
+        k_c = complex(helmholtz_k)
+        if (
+            not math.isfinite(k_c.real)
+            or not math.isfinite(k_c.imag)
+            or abs(k_c) == 0.0
+            or k_c.imag < 0.0
+        ):
+            raise ValueError(
+                "kernel='helmholtz' requires finite non-zero k with "
+                f"Im(k) >= 0, got {helmholtz_k!r}"
+            )
+        return 0.0, k_c
+    return 0.0, 0.0 + 0.0j
+
+
+def _infer_coord_dtype(sources: Any, targets: Any | None = None) -> np.dtype[Any]:
+    """Infer base floating precision from coordinate arrays via ``result_type``.
+
+    Returns ``float32`` only when all provided coordinate inputs are ``float32``
+    arrays; otherwise returns ``float64``.
+    """
+    dts: list[np.dtype[Any]] = []
+    for obj in (sources, targets):
+        if obj is None:
+            continue
+        dt = np.asarray(obj).dtype
+        if dt == np.dtype(np.float32):
+            dts.append(dt)
+        else:
+            return np.dtype(np.float64)
+    return np.dtype(np.float32) if dts else np.dtype(np.float64)
+
+
+def _resolve_output_dtype(
+    kernel: AdaptiveKernelKind,
+    *,
+    explicit_dtype: Any | None = None,
+    coord_dtype: np.dtype[Any] | None = None,
+    charges: Any | None = None,
+    dipoles: Any | None = None,
+) -> np.dtype[Any]:
+    """Resolve output array dtype for real or complex FMM kernels.
+
+    Real kernels (``'laplace'``, ``'yukawa'``) resolve to ``float32`` or
+    ``float64``; ``'helmholtz'`` resolves to ``complex64`` or ``complex128``.
+    """
+    is_cplx = kernel == "helmholtz"
+    if explicit_dtype is not None:
+        req = np.dtype(explicit_dtype)
+        if is_cplx:
+            if req in (np.dtype(np.complex64), np.dtype(np.float32)):
+                return np.dtype(np.complex64)
+            if req in (np.dtype(np.complex128), np.dtype(np.float64)):
+                return np.dtype(np.complex128)
+            raise ValueError(
+                f"unsupported dtype={explicit_dtype!r} for kernel='helmholtz'; "
+                "expected complex64, complex128, float32, or float64"
+            )
+        if req in (np.dtype(np.float32), np.dtype(np.float64)):
+            return req
+        raise ValueError(
+            f"unsupported dtype={explicit_dtype!r} for kernel={kernel!r}; "
+            "expected float32 or float64"
+        )
+
+    dtypes: list[np.dtype[Any]] = []
+    if coord_dtype is not None:
+        dtypes.append(np.dtype(coord_dtype))
+    if charges is not None:
+        dtypes.append(np.asarray(charges).dtype)
+    if dipoles is not None:
+        dtypes.append(np.asarray(dipoles).dtype)
+    if not dtypes:
+        return np.dtype(np.complex128 if is_cplx else np.float64)
+    promoted = np.result_type(*dtypes)
+    if is_cplx:
+        if promoted in (np.dtype(np.float32), np.dtype(np.complex64)):
+            return np.dtype(np.complex64)
+        return np.dtype(np.complex128)
+    if promoted == np.dtype(np.float32):
+        return np.dtype(np.float32)
+    return np.dtype(np.float64)
+
+
+def _required_order_unclamped(
+    dim: int,
+    kernel: AdaptiveKernelKind,
+    tol: float,
+    *,
+    kh_max: float = 0.0,
+    has_dipoles: bool = False,
+    pg: int = 1,
+) -> int:
+    """Return unclamped theoretical expansion order ``p`` for ``(dim, kernel)``."""
+    tol_f = _validate_tol(tol)
+    extra_deriv = (1 if has_dipoles else 0) + (1 if pg == 2 else 0)
+    if dim == 2:
+        if kernel == "laplace":
+            base = math.ceil(math.log(0.25 * tol_f) / math.log(math.sqrt(2.0) / 3.0))
+            return max(8, base + 2 + extra_deriv)
+        base = math.ceil(math.log(0.25 * tol_f) / math.log(math.sqrt(2.0) / 3.0))
+        wave_extra = (
+            math.ceil(1.35 * kh_max + 2.5 * (kh_max ** (1.0 / 3.0)))
+            if kh_max > 0.0
+            else 0
+        )
+        return max(8, base + 2 + wave_extra + extra_deriv)
+
+    base = math.ceil(math.log(0.20 * tol_f) / math.log(0.365))
+    if kernel == "helmholtz":
+        wave_extra = (
+            math.ceil(1.0 * kh_max + 0.8 * (kh_max ** (1.0 / 3.0)))
+            if kh_max > 0.0
+            else 0
+        )
+        return max(6, base + wave_extra + extra_deriv)
+    yuk_extra = math.ceil(0.35 * max(0.0, kh_max))
+    return max(6, base + yuk_extra + extra_deriv)
+
+
 def _select_order(
     dim: int,
     kernel: AdaptiveKernelKind,
@@ -99,28 +247,19 @@ def _select_order(
     pg: int = 1,
 ) -> int:
     """Select expansion order ``p`` achieving ``max_rel_err < tol``."""
-    tol_f = float(tol)
-    if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
-        raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")
-    extra_deriv = (1 if has_dipoles else 0) + (1 if pg == 2 else 0)
+    raw = _required_order_unclamped(
+        dim,
+        kernel,
+        tol,
+        kh_max=kh_max,
+        has_dipoles=has_dipoles,
+        pg=pg,
+    )
     if dim == 2:
-        if kernel == "laplace":
-            # Worst-case separation ratio sqrt(2)/3 = 0.4714
-            base = math.ceil(math.log(0.25 * tol_f) / math.log(math.sqrt(2.0) / 3.0))
-            return max(8, min(60, base + 2 + extra_deriv))
-        # 2D Yukawa or low/mid-kH Helmholtz: Graf expansion order
-        base = math.ceil(math.log(0.25 * tol_f) / math.log(math.sqrt(2.0) / 3.0))
-        wave_extra = (
-            math.ceil(1.35 * kh_max + 2.5 * (kh_max ** (1.0 / 3.0)))
-            if kh_max > 0.0
-            else 0
-        )
-        return max(8, min(64, base + 2 + wave_extra + extra_deriv))
-
-    # 3D Laplace / Yukawa: calibrated for scattered arbitrary-corner point clouds
-    base = math.ceil(math.log(0.20 * tol_f) / math.log(0.365))
-    yuk_extra = math.ceil(0.35 * max(0.0, kh_max))
-    return max(6, min(33, base + yuk_extra + extra_deriv))
+        cap = 60 if kernel == "laplace" else 64
+        return max(8, min(cap, raw))
+    cap = 37 if kernel == "helmholtz" else 33
+    return max(6, min(cap, raw))
 
 
 def _default_max_leaf_size(dim: int, kernel: AdaptiveKernelKind, tol: float) -> int:
@@ -175,7 +314,13 @@ def _normalize_densities(
     nd = 1
 
     if charges is not None:
-        q_raw = np.asarray(charges, dtype=dt)
+        q_in_raw = np.asarray(charges)
+        if not is_complex and np.iscomplexobj(q_in_raw):
+            raise ValueError(
+                "complex charges are not supported for real kernels; "
+                "use real-valued charges or kernel='helmholtz'"
+            )
+        q_raw = np.asarray(q_in_raw, dtype=dt)
         if q_raw.ndim == 1:
             if q_raw.shape[0] != n_src:
                 raise ValueError(f"charges length {q_raw.shape[0]} != n_src={n_src}")
@@ -194,7 +339,13 @@ def _normalize_densities(
             raise ValueError(f"charges must be 1D or 2D, got shape {q_raw.shape}")
 
     if dipoles is not None:
-        d_raw = np.asarray(dipoles, dtype=dt)
+        d_in_raw = np.asarray(dipoles)
+        if not is_complex and np.iscomplexobj(d_in_raw):
+            raise ValueError(
+                "complex dipoles are not supported for real kernels; "
+                "use real-valued dipoles or kernel='helmholtz'"
+            )
+        d_raw = np.asarray(d_in_raw, dtype=dt)
         if d_raw.ndim == 2:
             if d_raw.shape == (dim, n_src):
                 d_arr = np.ascontiguousarray(d_raw[None, :, :], dtype=dt)

@@ -147,10 +147,12 @@ def _build_chunked_point_grid(
     b_cstart[1:] = np.cumsum(n_cb)
     n_chunks = int(b_cstart[-1])
 
-    pad_coord = domain_lo - 100.0 * max(domain_width, 1.0)
+    # Pad trailing unused SIMD lanes with an actual in-chunk coordinate (its
+    # source weight is strictly 0.0) so pairwise distances stay within the real
+    # List-1 diameter and never trigger exp/Horner/FP32 overflow on large or
+    # shifted domains.
     chunk_axes = tuple(
-        np.full((n_chunks, blk), float(pad_coord[a]), dtype=np.float64)
-        for a in range(dim)
+        np.empty((n_chunks, blk), dtype=np.float64) for _ in range(dim)
     )
     pt_to_slot = np.empty(n_pts, dtype=np.int32)
     c_lo = np.empty((n_chunks, dim), dtype=np.float64)
@@ -172,6 +174,8 @@ def _build_chunked_point_grid(
             sub = pts_sorted[s0:s1]
             for a in range(dim):
                 chunk_axes[a][cid, :ln] = sub[:, a]
+                if ln < blk:
+                    chunk_axes[a][cid, ln:] = sub[0, a]
             pt_to_slot[s0:s1] = cid * blk + np.arange(ln, dtype=np.int32)
             c_lo[cid] = sub.min(axis=0)
             c_hi[cid] = sub.max(axis=0)

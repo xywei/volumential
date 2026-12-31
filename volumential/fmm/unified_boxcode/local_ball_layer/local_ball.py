@@ -6,7 +6,6 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Literal
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
@@ -17,6 +16,8 @@ from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm.unified_boxcode._local_ball_kernels import (
     compile_local_ball_apply_2d_c,
     compile_local_ball_apply_2d_mrhs_c,
+    compile_local_ball_apply_2d_stokeslet_c,
+    compile_local_ball_apply_2d_stokeslet_mrhs_c,
     compile_local_ball_apply_3d_scalar_c,
     compile_local_ball_apply_3d_scalar_mrhs_c,
     compile_local_ball_apply_3d_stokeslet_c,
@@ -106,7 +107,9 @@ class LocalBallPlan2D:
     Parameters
     ----------
     c_re:
-        Real correction tensor of shape ``(n_panels, q_ord, 3, q_ord)``.
+        Real correction tensor of shape ``(n_panels, q_ord, 3, q_ord)`` for
+        scalar potentials or ``(n_panels, 3, q_ord, 3, q_ord)`` for the 3
+        symmetric 2D Stokeslet components ``(xx, xy, yy)``.
     c_im:
         Optional imaginary correction tensor for complex Helmholtz.
     pan_nbrs:
@@ -117,6 +120,8 @@ class LocalBallPlan2D:
         off-ball List-1 (``0.0`` when List-1 evaluates the punctured sum).
     setup_ms:
         Local-ball plan construction time in milliseconds.
+    is_stokeslet:
+        Whether *c_re* stores the 3 symmetric 2D Stokeslet components.
     """
 
     c_re: np.ndarray
@@ -124,6 +129,7 @@ class LocalBallPlan2D:
     pan_nbrs: np.ndarray
     mask_r: float
     setup_ms: float
+    is_stokeslet: bool = False
 
 
 @dataclass(frozen=True)
@@ -217,9 +223,9 @@ def _safe_local_mask_radius_3d(
 def build_local_ball_plan_2d(
     mesh: CurvePanelMesh2D,
     *,
-    kernel_type: KernelKind,
-    param: float,
-    potential_kind: Literal["single", "double"] = "single",
+    kernel_type: LayerKernelKind,
+    param: float = 0.0,
+    potential_kind: PotentialKind = "single",
     tol: float = 1e-6,
     mask_r: float = 0.0,
 ) -> LocalBallPlan2D:
@@ -228,11 +234,12 @@ def build_local_ball_plan_2d(
     n_p = mesh.n_panels
     q = mesh.quad_order
     gl_x, _ = leggauss(q)
-    is_cplx = kernel_type == "helmholtz"
+    is_stokes = kernel_type == "stokeslet" or potential_kind == "stokeslet"
+    is_cplx = (not is_stokes) and (kernel_type == "helmholtz")
     eff_mask_r = _safe_local_mask_radius_2d(mesh, mask_r)
     sub_r2_min = max(1e-28, eff_mask_r * eff_mask_r)
 
-    if potential_kind == "double":
+    if potential_kind == "double" and not is_stokes:
         # 2D double-layer kernel is smooth (C^inf for Laplace, r^2 log r for
         # Yukawa/Helmholtz). Moderate grading avoids float64 cancellation in
         # ((x - y) . n_y) / |x - y|^2 at sub-1e-9 distances.
@@ -289,6 +296,88 @@ def build_local_ball_plan_2d(
     norms_pan = mesh.normals.reshape(n_p, q, 2)
     w_pan = mesh.quad_weights.reshape(n_p, q)
 
+    if is_stokes:
+        inv_4pi = 1.0 / (4.0 * math.pi)
+        c_sym = np.zeros((n_p, 3, q, 3, q), dtype=np.float64)
+
+        def _eval_stokes2d(
+            dx: np.ndarray, dy: np.ndarray, r2_min: float
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            r2 = dx * dx + dy * dy
+            nz = r2 > r2_min
+            safe_r2 = np.where(nz, r2, 1.0)
+            log_t = np.where(nz, -0.5 * inv_4pi * np.log(safe_r2), 0.0)
+            ir2 = np.where(nz, inv_4pi / safe_r2, 0.0)
+            return log_t + dx * dx * ir2, dx * dy * ir2, log_t + dy * dy * ir2
+
+        batch_sz = 256
+        for p0 in range(0, n_p, batch_sz):
+            p1 = min(n_p, p0 + batch_sz)
+            pids = np.arange(p0, p1)
+            tx = nodes_pan[pids, :, 0]
+            ty = nodes_pan[pids, :, 1]
+
+            # 1. Self panel (slot 1)
+            th_s = (
+                th_mid[pids, None, None]
+                + th_half[pids, None, None] * self_xi[None]
+            )
+            yc, _, ys = mesh.eval_param(th_s)
+            wf = ys * th_half[pids, None, None] * self_w[None]
+            g_self = _eval_stokes2d(
+                tx[:, :, None] - yc[:, :, :, 0],
+                ty[:, :, None] - yc[:, :, :, 1],
+                1e-28,
+            )
+            g_sm_self = _eval_stokes2d(
+                tx[:, :, None] - nodes_pan[pids, None, :, 0],
+                ty[:, :, None] - nodes_pan[pids, None, :, 1],
+                sub_r2_min,
+            )
+            for comp in range(3):
+                w_sing = np.einsum("pqm,qmb->pqb", g_self[comp] * wf, self_l)
+                w_sm = g_sm_self[comp] * w_pan[pids, None, :]
+                c_sym[p0:p1, comp, :, 1, :] = w_sing - w_sm
+
+            # 2. Left (slot 0) and Right (slot 2) neighbors
+            for slot, xi_n, w_n, l_n in (
+                (0, xi_left, w_left, l_left),
+                (2, xi_right, w_right, l_right),
+            ):
+                nids = pan_nbrs[pids, slot]
+                th_n = th_mid[nids, None] + th_half[nids, None] * xi_n[None, :]
+                yc_n, _, ys_n = mesh.eval_param(th_n)
+                wf_n = ys_n * th_half[nids, None] * w_n[None, :]
+                g_n = _eval_stokes2d(
+                    tx[:, :, None] - yc_n[:, None, :, 0],
+                    ty[:, :, None] - yc_n[:, None, :, 1],
+                    1e-28,
+                )
+                g_sm_n = _eval_stokes2d(
+                    tx[:, :, None] - nodes_pan[nids, None, :, 0],
+                    ty[:, :, None] - nodes_pan[nids, None, :, 1],
+                    sub_r2_min,
+                )
+                for comp in range(3):
+                    w_sing_n = (g_n[comp] * wf_n[:, None, :]) @ l_n
+                    w_sm_n = g_sm_n[comp] * w_pan[nids, None, :]
+                    c_sym[p0:p1, comp, :, slot, :] = w_sing_n - w_sm_n
+
+        setup_ms = (time.perf_counter() - t0) * 1e3
+        return LocalBallPlan2D(
+            c_re=np.ascontiguousarray(c_sym, dtype=np.float64),
+            c_im=None,
+            pan_nbrs=np.ascontiguousarray(pan_nbrs, dtype=np.int32),
+            mask_r=eff_mask_r,
+            setup_ms=setup_ms,
+            is_stokeslet=True,
+        )
+
+    scalar_k: KernelKind = (
+        "laplace"
+        if kernel_type == "laplace"
+        else ("yukawa" if kernel_type == "yukawa" else "helmholtz")
+    )
     dtype_c = np.complex128 if is_cplx else np.float64
     c_all = np.zeros((n_p, q, 3, q), dtype=dtype_c)
 
@@ -300,7 +389,7 @@ def build_local_ball_plan_2d(
     ) -> np.ndarray:
         if potential_kind == "double":
             return _eval_dl_kernel_2d(
-                dx, dy, nx, ny, kernel_type=kernel_type, param=param
+                dx, dy, nx, ny, kernel_type=scalar_k, param=param
             )
         r = np.hypot(dx, dy)
         nz = r > 1e-14
@@ -308,7 +397,7 @@ def build_local_ball_plan_2d(
         return np.where(
             nz,
             eval_free_space_kernel(
-                safe, dim=2, kernel_type=kernel_type, param=param
+                safe, dim=2, kernel_type=scalar_k, param=param
             ),
             0.0,
         )
@@ -392,14 +481,74 @@ def apply_local_ball_2d(
     plan: LocalBallPlan2D,
     sigma: np.ndarray,
 ) -> tuple[np.ndarray, float]:
-    """Apply 2D local-ball correction plan to single- or multi-RHS density."""
+    """Apply 2D local-ball correction plan to scalar or Stokeslet density."""
     t0 = time.perf_counter()
+    use_c = native_c_available()
+
+    if plan.is_stokeslet:
+        n_p, q = plan.c_re.shape[0], plan.c_re.shape[2]
+        is_mrhs = sigma.ndim == 3
+        if is_mrhs:
+            n_rhs = int(sigma.shape[2])
+            f_p = np.ascontiguousarray(
+                sigma.reshape(n_p, q, 2, n_rhs), dtype=np.float64
+            )
+            fx = np.ascontiguousarray(f_p[:, :, 0, :])
+            fy = np.ascontiguousarray(f_p[:, :, 1, :])
+            if use_c:
+                ux = np.empty((n_p, q, n_rhs), dtype=np.float64)
+                uy = np.empty((n_p, q, n_rhs), dtype=np.float64)
+                compile_local_ball_apply_2d_stokeslet_mrhs_c("float64")(
+                    plan.c_re,
+                    plan.pan_nbrs,
+                    fx,
+                    fy,
+                    np.float64(0.0),
+                    ux,
+                    uy,
+                )
+            else:
+                fx_g = fx[plan.pan_nbrs]
+                fy_g = fy[plan.pan_nbrs]
+                ux = np.einsum("pasb,psbr->par", plan.c_re[:, 0], fx_g) + np.einsum(
+                    "pasb,psbr->par", plan.c_re[:, 1], fy_g
+                )
+                uy = np.einsum("pasb,psbr->par", plan.c_re[:, 1], fx_g) + np.einsum(
+                    "pasb,psbr->par", plan.c_re[:, 2], fy_g
+                )
+            out = np.empty((n_p * q, 2, n_rhs), dtype=np.float64)
+            out[:, 0, :] = ux.reshape(n_p * q, n_rhs)
+            out[:, 1, :] = uy.reshape(n_p * q, n_rhs)
+            return out, (time.perf_counter() - t0) * 1e3
+
+        f_p = np.ascontiguousarray(sigma.reshape(n_p, q, 2), dtype=np.float64)
+        fx = np.ascontiguousarray(f_p[:, :, 0])
+        fy = np.ascontiguousarray(f_p[:, :, 1])
+        if use_c:
+            ux = np.empty((n_p, q), dtype=np.float64)
+            uy = np.empty((n_p, q), dtype=np.float64)
+            compile_local_ball_apply_2d_stokeslet_c("float64")(
+                plan.c_re, plan.pan_nbrs, fx, fy, np.float64(0.0), ux, uy
+            )
+        else:
+            fx_g = fx[plan.pan_nbrs]
+            fy_g = fy[plan.pan_nbrs]
+            ux = np.einsum("pasb,psb->pa", plan.c_re[:, 0], fx_g) + np.einsum(
+                "pasb,psb->pa", plan.c_re[:, 1], fy_g
+            )
+            uy = np.einsum("pasb,psb->pa", plan.c_re[:, 1], fx_g) + np.einsum(
+                "pasb,psb->pa", plan.c_re[:, 2], fy_g
+            )
+        out = np.empty((n_p * q, 2), dtype=np.float64)
+        out[:, 0] = ux.reshape(n_p * q)
+        out[:, 1] = uy.reshape(n_p * q)
+        return out, (time.perf_counter() - t0) * 1e3
+
     n_p, q = plan.c_re.shape[0], plan.c_re.shape[1]
     is_mrhs = sigma.ndim == 2
     n_rhs = int(sigma.shape[1]) if is_mrhs else 1
     is_cplx_s = bool(np.iscomplexobj(sigma))
     is_cplx_k = plan.c_im is not None
-    use_c = native_c_available()
 
     def _apply_real_block(c_blk: np.ndarray, s_real: np.ndarray) -> np.ndarray:
         if is_mrhs:
