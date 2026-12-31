@@ -326,7 +326,9 @@ def make_volume_fmm_wrangler(
             traversal = traversal.get(queue)
 
     if backend not in ("sumpy", "fmmlib"):
-        raise ValueError(f"Unknown backend {backend!r}; expected 'sumpy'/'fmmlib'")
+        raise ValueError(
+            f"Unknown FMM wrangler backend {backend!r}; expected 'sumpy'/'fmmlib'"
+        )
     if fmm_order is not None and fmm_level_to_order is not None:
         raise TypeError("may not specify both fmm_order and fmm_level_to_order")
     if quad_order < 1:

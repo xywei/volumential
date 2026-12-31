@@ -207,7 +207,8 @@ def _require_integrable_duffy_kernel(kernel):
         and wraps & {"AxisTargetDerivative", "DirectionalTargetDerivative"}
     ):
         raise ValueError(
-            "mixed source/target derivatives need a finite-part self entry; "
+            "mixed source/target derivatives need a distributional finite-part "
+            "self entry; "
             "use register_external_table"
         )
 

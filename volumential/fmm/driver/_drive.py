@@ -228,8 +228,11 @@ def _run_direct_p2p(
 
         s_actx = PyOpenCLArrayContext(p2p_q)
     _dev = lambda a: (  # noqa: E731
-        cla.to_device(p2p_q, np.ascontiguousarray(a))
-        if isinstance(p2p_q, cl.CommandQueue) and not isinstance(a, cla.Array) else a
+        None if a is None else (
+            cla.to_device(p2p_q, np.ascontiguousarray(a))
+            if isinstance(p2p_q, cl.CommandQueue) and not isinstance(a, cla.Array)
+            else a
+        )
     )
     t2s = (
         _dev(direct_self_map(
