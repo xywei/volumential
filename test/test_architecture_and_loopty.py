@@ -539,7 +539,11 @@ def test_zero_raw_embedded_c99_solver_modules() -> None:
     assert py_files
 
     target_symbols = frozenset(
-        {"AOTExternalCModule", "build_external_c_aot_library"}
+        {
+            "AOTExternalCModule",
+            "build_external_c_aot_library",
+            "compile_external_c_aot_library",
+        }
     )
     found_files: set[str] = set()
     violations: list[str] = []
@@ -574,8 +578,8 @@ def test_zero_raw_embedded_c99_solver_modules() -> None:
 
     assert not violations, (
         "Disallowed raw embedded C99 AOT usage (`AOTExternalCModule` / "
-        "`build_external_c_aot_library`) outside non-solver infrastructure:\n"
-        + "\n".join(violations)
+        "`build_external_c_aot_library` / `compile_external_c_aot_library`) "
+        "outside non-solver infrastructure:\n" + "\n".join(violations)
     )
     stale = _ALLOWED_RAW_EMBEDDED_C99_FILES - found_files
     assert not stale, (
