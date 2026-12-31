@@ -9,12 +9,11 @@ idiomatic precision-generic Loopty ``@kernel`` primitives
 fallback when optional compilation dependencies are absent:
 
 - **Adaptive 2D Quadtree & 3D Octree + Exact List-1/2/3/4**:
-  Dynamic-arena recursive tree builder compiled through
-  ``loopty.backends.aot.AOTExternalCModule`` handling wildly non-uniform,
+  Verified Loopty LIR ``StageBundle`` tree builder handling wildly non-uniform,
   clustered, and curved-surface point clouds, separate ``sources != targets``,
   ``nd >= 1`` multi-density vectors, charges, dipoles, or charges + dipoles,
   and ``pg = 1`` (potential) or ``pg = 2`` (potential + gradient), bounded by
-  an explicit flat C arena memory budget.
+  an explicit memory budget.
 - **2D Kernels**:
   Laplace (:math:`\\log r` / :math:`-\\frac{1}{2\\pi}\\log r` via scaled complex
   Cauchy multipoles), Yukawa (:math:`K_0(\\kappa r)` /
@@ -46,9 +45,6 @@ from volumential.fmm.adaptive_native_fmm._far_field_3d import (
     _run_adaptive_fmm3d_m2l_axis_pair as _run_adaptive_fmm3d_m2l_axis_pair,
     _run_adaptive_fmm3d_m2m_level as _run_adaptive_fmm3d_m2m_level,
     _run_adaptive_fmm3d_p2m as _run_adaptive_fmm3d_p2m,
-)
-from volumential.fmm.adaptive_native_fmm._ggq_tables import (
-    _LAPLACE_GGQ_TABLES as _LAPLACE_GGQ_TABLES,
 )
 from volumential.fmm.adaptive_native_fmm._numpy_eval import (
     _apply_csr_np as _apply_csr_np,
@@ -117,6 +113,9 @@ from volumential.fmm.adaptive_native_fmm.types import (
     _normalize_densities as _normalize_densities,
     _peak_rss_mb as _peak_rss_mb,
     _select_order as _select_order,
+)
+from volumential.fmm.taylor_m2l.operators import (
+    _PRECOMPUTED_LAPLACE_GGQ as _LAPLACE_GGQ_TABLES,  # noqa: F401
 )
 from volumential.kernels.greens import (
     direct_scalar_eval_numpy as direct_scalar_eval_numpy,
