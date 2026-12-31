@@ -6,6 +6,7 @@ from __future__ import annotations
 import warnings
 import weakref
 from collections.abc import Hashable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -20,7 +21,6 @@ from pytools.obj_array import new_1d as obj_array_1d
 from volumential._runtime.device import attach_event, to_device, to_host
 from volumential._runtime.tensor_ops import scatter_boxes
 from volumential.mesh.interpolation import _compute_interpolation_lookup_tol
-from volumential.source._discretization import _TargetRoutingEntry
 
 
 if TYPE_CHECKING:
@@ -28,377 +28,250 @@ if TYPE_CHECKING:
     from sumpy.kernel import Kernel
 
 
+@dataclass(frozen=True)
+class _TargetRoutingEntry:
+    n_targets: int
+    in_box_indices: np.ndarray
+    out_box_indices: np.ndarray
+    in_box_indices_dev: pyopencl.array.Array | None
+    out_box_indices_dev: pyopencl.array.Array | None
+    in_box_coords_dev: Any
+    out_box_coords_dev: Any
+    area_starts_dev: Any
+    area_lists_dev: Any
+    near_boundary_out_box: bool
+    min_out_dist: float
+
 def _build_target_routing_from_coords_impl(
-    self,
-    queue: cl.CommandQueue,
-    tgt_coords_host: np.ndarray,
+    self, queue: cl.CommandQueue, tgt_coords_host: np.ndarray
 ) -> _TargetRoutingEntry:
-    """Build classification and ``AreaQuery`` routing for ``(dim, N)`` coords."""
-    tree = self._ensure_tree()
-    dim = self.ambient_dim
-    n_targets = int(tgt_coords_host.shape[1])
-
-    root_min = np.asarray(self._boxtree.root_vertex, dtype=np.float64)
-    root_max = root_min + float(self._boxtree.root_extent)
+    tree, dim = self._ensure_tree(), self.ambient_dim
+    rmin = np.asarray(self._boxtree.root_vertex, dtype=np.float64)
+    rmax = rmin + float(self._boxtree.root_extent)
     tol = float(_compute_interpolation_lookup_tol(tree))
-
-    in_box_mask = np.all(
-        (tgt_coords_host >= root_min[:, None] - tol)
-        & (tgt_coords_host <= root_max[:, None] + tol),
-        axis=0,
+    in_m = np.all(
+        (tgt_coords_host >= rmin[:, None] - tol)
+        & (tgt_coords_host <= rmax[:, None] + tol), axis=0,
     )
-    in_box_indices = np.flatnonzero(in_box_mask).astype(np.int32)
-    out_box_indices = np.flatnonzero(~in_box_mask).astype(np.int32)
+    in_i = np.flatnonzero(in_m).astype(np.int32)
+    out_i = np.flatnonzero(~in_m).astype(np.int32)
 
-    def _upload_coords(pts: np.ndarray) -> Any:
-        return obj_array_1d(
-            [
-                cla.to_device(
-                    queue, np.array(pts[ax], dtype=tree.coord_dtype, copy=True)
-                )
-                for ax in range(dim)
-            ]
-        )
+    def _up(pts: np.ndarray) -> Any:
+        return obj_array_1d([
+            cla.to_device(queue, np.array(pts[a], dtype=tree.coord_dtype, copy=True))
+            for a in range(dim)
+        ])
 
-    in_box_coords_dev = area_starts_dev = area_lists_dev = None
-    if in_box_indices.size > 0:
+    in_c = a_st = a_ls = None
+    if in_i.size > 0:
         from boxtree.area_query import AreaQueryBuilder
         from boxtree.array_context import (
             PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
         )
 
-        in_box_coords_dev = _upload_coords(tgt_coords_host[:, in_box_indices])
-        radii_dev = cla.to_device(
-            queue, np.full(in_box_indices.size, tol, dtype=tree.coord_dtype)
-        )
+        in_c = _up(tgt_coords_host[:, in_i])
+        rad = cla.to_device(queue, np.full(in_i.size, tol, dtype=tree.coord_dtype))
         bt_actx = BoxtreePyOpenCLArrayContext(queue)
-        area_query, evt = AreaQueryBuilder(bt_actx)(
-            bt_actx, tree, in_box_coords_dev, radii_dev
-        )
+        aq, evt = AreaQueryBuilder(bt_actx)(bt_actx, tree, in_c, rad)
         if evt is not None:
             evt.wait()
-        area_starts_dev = area_query.leaves_near_ball_starts
-        area_lists_dev = area_query.leaves_near_ball_lists
-
-    out_box_coords_dev = None
-    near_boundary_out_box = False
-    min_out_dist = float("inf")
-    if out_box_indices.size > 0:
-        out_pts = tgt_coords_host[:, out_box_indices]
-        out_box_coords_dev = _upload_coords(out_pts)
-        dists = np.linalg.norm(
-            np.maximum(0.0, root_min[:, None] - out_pts)
-            + np.maximum(0.0, out_pts - root_max[:, None]),
-            axis=0,
+        a_st, a_ls = aq.leaves_near_ball_starts, aq.leaves_near_ball_lists
+    out_c, near_bnd, min_d = None, False, float("inf")
+    if out_i.size > 0:
+        opts = tgt_coords_host[:, out_i]
+        out_c = _up(opts)
+        min_d = float(np.min(np.linalg.norm(
+            np.maximum(0.0, rmin[:, None] - opts)
+            + np.maximum(0.0, opts - rmax[:, None]), axis=0,
+        )))
+        near_bnd = min_d < float(self._boxtree.root_extent) * (
+            0.5 ** self._active_leaf_level_range()[1]
         )
-        min_out_dist = float(np.min(dists))
-        _, max_lev = self._active_leaf_level_range()
-        near_boundary_out_box = min_out_dist < float(
-            self._boxtree.root_extent
-        ) * (0.5**max_lev)
-
     return _TargetRoutingEntry(
-        n_targets=n_targets,
-        in_box_indices=in_box_indices,
-        out_box_indices=out_box_indices,
-        in_box_indices_dev=(
-            cla.to_device(queue, in_box_indices) if in_box_indices.size else None
-        ),
-        out_box_indices_dev=(
-            cla.to_device(queue, out_box_indices)
-            if out_box_indices.size
-            else None
-        ),
-        in_box_coords_dev=in_box_coords_dev,
-        out_box_coords_dev=out_box_coords_dev,
-        area_starts_dev=area_starts_dev,
-        area_lists_dev=area_lists_dev,
-        near_boundary_out_box=near_boundary_out_box,
-        min_out_dist=min_out_dist,
+        n_targets=int(tgt_coords_host.shape[1]), in_box_indices=in_i,
+        out_box_indices=out_i,
+        in_box_indices_dev=cla.to_device(queue, in_i) if in_i.size else None,
+        out_box_indices_dev=cla.to_device(queue, out_i) if out_i.size else None,
+        in_box_coords_dev=in_c, out_box_coords_dev=out_c,
+        area_starts_dev=a_st, area_lists_dev=a_ls,
+        near_boundary_out_box=near_bnd, min_out_dist=min_d,
     )
-
-
 
 def _get_target_routing_impl(
-    self,
-    actx: PyOpenCLArrayContext,
-    target_key: Hashable,
-    target_or_discr: Any,
+    self, actx: PyOpenCLArrayContext, target_key: Hashable, target_or_discr: Any
 ) -> _TargetRoutingEntry:
-    """Classify non-self target points into ``in_box`` and ``out_box`` and
-    cache the ``AreaQuery`` lookup for immutable
-    :class:`~meshmode.discretization.Discretization` targets.
-    """
-    is_cacheable = isinstance(target_or_discr, Discretization)
-    cache_key = id(target_or_discr)
-    if is_cacheable:
-        cached = self._target_routing_cache.get(cache_key)
-        if cached is not None:
-            cached_ref, cached_entry = cached
-            if cached_ref() is target_or_discr:
-                return cached_entry
-
-    queue = actx.queue
-    tgt_coords_host = np.stack(
-        [
-            to_host(queue, flatten(coord, actx))
-            for coord in target_or_discr.nodes()
-        ],
-        axis=0,
+    is_c, ck = isinstance(target_or_discr, Discretization), id(target_or_discr)
+    if is_c:
+        cached = self._target_routing_cache.get(ck)
+        if cached is not None and cached[0]() is target_or_discr:
+            return cached[1]
+    q = actx.queue
+    coords = np.stack(
+        [to_host(q, flatten(c, actx)) for c in target_or_discr.nodes()], axis=0
     )
-    entry = self._build_target_routing_from_coords(queue, tgt_coords_host)
-    if is_cacheable:
-        def _evict(
-            _ref: weakref.ref[Any],
-            _k: int = cache_key,
-        ) -> None:
+    entry = self._build_target_routing_from_coords(q, coords)
+    if is_c:
+
+        def _evict(_ref: weakref.ref[Any], _k: int = ck) -> None:
             cur = self._target_routing_cache.get(_k)
             if cur is not None and cur[0] is _ref:
                 self._target_routing_cache.pop(_k, None)
 
-        self._target_routing_cache[cache_key] = (
-            weakref.ref(target_or_discr, _evict),
-            entry,
+        self._target_routing_cache[ck] = (
+            weakref.ref(target_or_discr, _evict), entry
         )
     return entry
-
-
 
 def _extract_target_coords_host_impl(
     self, actx: PyOpenCLArrayContext, targets: Any
 ) -> np.ndarray:
-    """Extract ``(dim, N)`` host target coordinates from *targets*."""
-    queue, dim = actx.queue, self.ambient_dim
+    q, dim = actx.queue, self.ambient_dim
     if isinstance(targets, cla.Array) or (
         isinstance(targets, np.ndarray) and targets.dtype != object
     ):
-        raw = to_host(queue, targets) if isinstance(targets, cla.Array) else (
-            targets
+        arr = np.asarray(
+            to_host(q, targets) if isinstance(targets, cla.Array) else targets,
+            dtype=np.float64,
         )
-        arr = np.asarray(raw, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] != dim:
             raise ValueError(
                 f"targets array must have shape ({dim}, N), got {arr.shape}"
             )
         return arr
     if (
-        isinstance(targets, np.ndarray) and targets.dtype == object
-    ) or isinstance(targets, (list, tuple)):
+        (isinstance(targets, np.ndarray) and targets.dtype == object)
+        or isinstance(targets, (list, tuple))
+    ):
         comps = list(targets)
         if len(comps) != dim:
             raise ValueError(
                 f"targets sequence must have length {dim}, got {len(comps)}"
             )
-        host_comps = [
-            np.asarray(to_host(queue, c), dtype=np.float64) for c in comps
-        ]
-        if any(c.ndim != 1 for c in host_comps):
-            raise ValueError(
-                "each coordinate entry in targets must be a 1D array"
-            )
-        n_pts = host_comps[0].shape[0]
-        if any(c.shape[0] != n_pts for c in host_comps):
-            raise ValueError(
-                "all coordinate arrays in targets must have equal length"
-            )
-        return np.stack(host_comps, axis=0)
+        hc = [np.asarray(to_host(q, c), dtype=np.float64) for c in comps]
+        if any(c.ndim != 1 for c in hc):
+            raise ValueError("each coordinate entry in targets must be a 1D array")
+        if any(c.shape[0] != hc[0].shape[0] for c in hc):
+            raise ValueError("all coordinate arrays in targets must match length")
+        return np.stack(hc, axis=0)
     raise TypeError(
-        "targets must be a Discretization, PointsTarget, (dim, N) array, "
-        f"or sequence of coordinate arrays; got {type(targets).__name__}"
+        "targets must be a Discretization, PointsTarget, (dim, N) array, or "
+        f"sequence of coordinate arrays; got {type(targets).__name__}"
     )
-
-
 
 def _interpolate_impl(
-    self,
-    actx: PyOpenCLArrayContext,
-    field: Any,
-    targets: Any,
+    self, actx: PyOpenCLArrayContext, field: Any, targets: Any
 ) -> Any:
-    """Interpolate a box-node field onto arbitrary interior *targets*.
-
-    Uses tensor-product barycentric Lagrange interpolation on each leaf box
-    via cached :mod:`boxtree` ``AreaQuery`` lookups.
-
-    Parameters
-    ----------
-    actx:
-        :class:`~arraycontext.PyOpenCLArrayContext` owning the OpenCL queue.
-    field:
-        Scalar :class:`~meshmode.dof_array.DOFArray` on ``density_discr``,
-        flat 1D boxtree-ordered array (:class:`pyopencl.array.Array` or
-        :class:`numpy.ndarray`), or an object array of multiple components.
-    targets:
-        Evaluation targets: a ``(dim, N)`` NumPy or PyOpenCL coordinate
-        array, a sequence / ``obj_array_1d`` of *dim* 1D coordinate arrays,
-        a :class:`~pytential.target.PointsTarget`, or a
-        :class:`~meshmode.discretization.Discretization`.
-
-    Returns
-    -------
-    Any
-        A :class:`~meshmode.dof_array.DOFArray` when *targets* is a
-        :class:`~meshmode.discretization.Discretization`, otherwise a 1D
-        :class:`pyopencl.array.Array` on ``actx.queue``.  For object-array
-        *field* inputs, returns a matching object array of interpolated
-        components.
-    """
-    is_obj_field = isinstance(field, np.ndarray) and field.dtype == object
-    flat_components = (
-        [self._coerce_boxtree_field(actx, comp) for comp in field.flat]
-        if is_obj_field
-        else [self._coerce_boxtree_field(actx, field)]
-    )
+    """Interpolate a box-node field onto arbitrary interior *targets*."""
+    is_obj = isinstance(field, np.ndarray) and field.dtype == object
+    comps = [
+        self._coerce_boxtree_field(actx, c)
+        for c in (field.flat if is_obj else (field,))
+    ]
     if targets is self.density_discr:
-        outputs: list[Any] = [
-            self.dof_from_boxtree(actx, comp) for comp in flat_components
-        ]
+        outs: list[Any] = [self.dof_from_boxtree(actx, c) for c in comps]
     else:
-        is_discr = isinstance(targets, Discretization)
-        routing = (
+        is_d = isinstance(targets, Discretization)
+        rt = (
             self._get_target_routing(actx, "interpolate", targets)
             if hasattr(targets, "nodes") and callable(targets.nodes)
             else self._build_target_routing_from_coords(
                 actx.queue, self._extract_target_coords_host(actx, targets)
             )
         )
-        if routing.out_box_indices.size > 0:
+        if rt.out_box_indices.size > 0:
             raise ValueError(
-                "VolumePotentialSource.interpolate requires all targets to "
-                "lie inside the volume bounding box; "
-                f"{routing.out_box_indices.size} of {routing.n_targets} "
-                "target(s) lie outside."
+                "VolumePotentialSource.interpolate requires all targets to lie "
+                f"inside the volume bounding box; {rt.out_box_indices.size} "
+                f"of {rt.n_targets} target(s) lie outside."
             )
-
-        queue = actx.queue
-        tree, trav = self._ensure_tree_and_traversal()
-        outputs = []
-        for comp in flat_components:
-            interp_dtype = np.result_type(comp.dtype, self.real_dtype)
-            if routing.n_targets == 0:
-                interp_dev = cla.empty(queue, 0, dtype=interp_dtype)
+        q, (tree, trav), outs = actx.queue, self._ensure_tree_and_traversal(), []
+        for comp in comps:
+            dt = np.result_type(comp.dtype, self.real_dtype)
+            if rt.n_targets == 0:
+                idev = cla.empty(q, 0, dtype=dt)
             else:
-                if np.dtype(comp.dtype) == interp_dtype:
-                    comp_in = comp
-                elif np.dtype(comp.dtype) == np.bool_:
-                    comp_in = cla.to_device(
-                        queue,
-                        np.ascontiguousarray(
-                            to_host(queue, comp), dtype=interp_dtype
-                        ),
+                cin = (
+                    comp if np.dtype(comp.dtype) == dt else (
+                        cla.to_device(q, np.ascontiguousarray(to_host(q, comp), dt))
+                        if np.dtype(comp.dtype) == np.bool_
+                        else comp.astype(dt, queue=q)
                     )
-                else:
-                    comp_in = comp.astype(interp_dtype, queue=queue)
-                interp_dev = self._interpolate_in_box(
-                    queue, tree, trav, routing, comp_in, interp_dtype
                 )
-            outputs.append(
-                self._unflatten_flat_dof(actx, targets, interp_dev)
-                if is_discr
-                else interp_dev
+                idev = self._interpolate_in_box(q, tree, trav, rt, cin, dt)
+            outs.append(
+                self._unflatten_flat_dof(actx, targets, idev) if is_d else idev
             )
-
-    if is_obj_field:
-        out_arr = np.empty(field.shape, dtype=object)
-        for idx, val in enumerate(outputs):
-            out_arr.flat[idx] = val
-        return out_arr
-    return outputs[0]
-
-
+    if is_obj:
+        out_a = np.empty(field.shape, dtype=object)
+        for i, val in enumerate(outs):
+            out_a.flat[i] = val
+        return out_a
+    return outs[0]
 
 def _eval_target_from_boxtree_impl(
-    self,
-    actx: PyOpenCLArrayContext,
-    target_key: Hashable,
-    target_or_discr: Any,
-    target_kernel: Kernel,
-    source_kernels: tuple[Kernel, ...],
+    self, actx: PyOpenCLArrayContext, target_key: Hashable, target_or_discr: Any,
+    target_kernel: Kernel, source_kernels: tuple[Kernel, ...],
     pot_boxtree: pyopencl.array.Array,
-    densities_boxtree: list[pyopencl.array.Array],
-    kernel_args: Mapping[str, Any],
+    densities_boxtree: list[pyopencl.array.Array], kernel_args: Mapping[str, Any],
 ) -> Any:
-    """Route a solved boxtree potential to *target_or_discr*."""
     if target_or_discr is self.density_discr:
         return self.dof_from_boxtree(actx, pot_boxtree)
-
-    queue = actx.queue
-    tree, trav = self._ensure_tree_and_traversal()
-    routing = self._get_target_routing(actx, target_key, target_or_discr)
-
-    in_pot_dev = (
+    q, (tree, trav) = actx.queue, self._ensure_tree_and_traversal()
+    rt = self._get_target_routing(actx, target_key, target_or_discr)
+    in_p = (
         self._interpolate_in_box(
-            queue, tree, trav, routing, pot_boxtree, np.dtype(pot_boxtree.dtype)
-        )
-        if routing.in_box_indices.size > 0
-        else None
+            q, tree, trav, rt, pot_boxtree, np.dtype(pot_boxtree.dtype)
+        ) if rt.in_box_indices.size > 0 else None
     )
-    out_pot_dev: pyopencl.array.Array | None = None
-    if routing.out_box_indices.size > 0:
-        if routing.near_boundary_out_box:
+    out_p: pyopencl.array.Array | None = None
+    if rt.out_box_indices.size > 0:
+        if rt.near_boundary_out_box:
             warnings.warn(
-                "One or more exterior (out_box) targets lie within one leaf "
-                "box width of the volume bounding box (min distance "
-                f"{routing.min_out_dist:.3e}); smooth point quadrature may "
-                "lose accuracy near the box boundary. Consider enlarging "
-                "the bounding box.",
-                UserWarning,
-                stacklevel=3,
+                "One or more exterior (out_box) targets lie within one leaf box "
+                f"width of the volume bounding box (min distance "
+                f"{rt.min_out_dist:.3e}); smooth point quadrature may lose "
+                "accuracy near the box boundary. Consider enlarging the "
+                "bounding box.",
+                UserWarning, stacklevel=3,
             )
         p2p = self.get_p2p(
-            actx,
-            target_kernels=(target_kernel,),
-            source_kernels=source_kernels,
+            actx, target_kernels=(target_kernel,), source_kernels=source_kernels
         )
-        p2p_out = p2p(
-            actx,
-            targets=obj_array_1d(
-                [to_tagged_cl_array(c) for c in routing.out_box_coords_dev]
-            ),
-            sources=obj_array_1d(
-                [to_tagged_cl_array(c) for c in self._q_points_dev]
-            ),
-            strength=[
-                to_tagged_cl_array(d * self._q_weights_dev)
-                for d in densities_boxtree
-            ],
-            **kernel_args,
+        t_out = obj_array_1d([to_tagged_cl_array(c) for c in rt.out_box_coords_dev])
+        s_in = obj_array_1d([to_tagged_cl_array(c) for c in self._q_points_dev])
+        out_p = to_device(
+            q,
+            p2p(
+                actx, targets=t_out, sources=s_in,
+                strength=[
+                    to_tagged_cl_array(d * self._q_weights_dev)
+                    for d in densities_boxtree
+                ],
+                **kernel_args,
+            )[0],
+            contiguous=True,
         )
-        out_pot_dev = to_device(queue, p2p_out[0], contiguous=True)
-
-    if routing.out_box_indices.size == 0:
-        assert in_pot_dev is not None
-        flat_result = in_pot_dev
-    elif routing.in_box_indices.size == 0:
-        assert out_pot_dev is not None
-        flat_result = out_pot_dev
+    if rt.out_box_indices.size == 0:
+        assert in_p is not None
+        flat = in_p
+    elif rt.in_box_indices.size == 0:
+        assert out_p is not None
+        flat = out_p
     else:
-        assert in_pot_dev is not None and out_pot_dev is not None
-        assert routing.in_box_indices_dev is not None
-        assert routing.out_box_indices_dev is not None
-        result_dtype = np.result_type(in_pot_dev.dtype, out_pot_dev.dtype)
-        in_cast = (
-            in_pot_dev
-            if np.dtype(in_pot_dev.dtype) == result_dtype
-            else in_pot_dev.astype(result_dtype, queue=queue)
+        assert in_p is not None and out_p is not None
+        in_idx, out_idx = rt.in_box_indices_dev, rt.out_box_indices_dev
+        assert in_idx is not None and out_idx is not None
+        rdt = np.result_type(in_p.dtype, out_p.dtype)
+        in_c = in_p if np.dtype(in_p.dtype) == rdt else in_p.astype(rdt, queue=q)
+        out_c = out_p if np.dtype(out_p.dtype) == rdt else out_p.astype(rdt, queue=q)
+        flat = cla.empty(q, rt.n_targets, dtype=rdt)
+        _, ev = scatter_boxes(q, in_c, in_idx, flat, accumulate=False)
+        _, ev = scatter_boxes(
+            q, out_c, out_idx, flat, accumulate=False, wait_for=[ev]
         )
-        out_cast = (
-            out_pot_dev
-            if np.dtype(out_pot_dev.dtype) == result_dtype
-            else out_pot_dev.astype(result_dtype, queue=queue)
-        )
-        flat_result = cla.empty(queue, routing.n_targets, dtype=result_dtype)
-        _, evt_in = scatter_boxes(
-            queue, in_cast, routing.in_box_indices_dev, flat_result,
-            accumulate=False,
-        )
-        _, evt_out = scatter_boxes(
-            queue, out_cast, routing.out_box_indices_dev, flat_result,
-            accumulate=False, wait_for=[evt_in],
-        )
-        attach_event(flat_result, evt_out)
-
-    if isinstance(target_or_discr, Discretization):
-        return self._unflatten_flat_dof(actx, target_or_discr, flat_result)
-    return to_tagged_cl_array(flat_result)
-
+        attach_event(flat, ev)
+    return (
+        self._unflatten_flat_dof(actx, target_or_discr, flat)
+        if isinstance(target_or_discr, Discretization)
+        else to_tagged_cl_array(flat)
+    )

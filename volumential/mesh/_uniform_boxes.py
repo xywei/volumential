@@ -9,12 +9,10 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 
-#: Nodes per axis of a box.
 Q = 8
 NODES_PER_BOX = Q**3
 X, W = leggauss(Q)
 UNIT_NODES = (X + 1) / 2
-#: Boxes of margin around the map from grid cells to boxes.
 PAD = 4
 
 
@@ -47,25 +45,24 @@ class UniformBoxes:
             raise ValueError("nodes must be finite and boxes must have a size")
         if np.abs(sizes - h).max() > 1e-9 * h:
             raise NotImplementedError(
-                "all boxes must be cubes of one size; adaptive meshes are not "
-                "supported yet"
+                "all boxes must be cubes of one size; "
+                "adaptive meshes are not supported yet"
             )
         self.lower = 0.5 * (lo + hi) - 0.5 * h
-        # position of every node in the tensor order, the same for all boxes
         local = np.abs(
             (by_box[0] - self.lower[0])[:, :, None] / h - UNIT_NODES
         ).argmin(2)
         rank = (local[:, 0] * Q + local[:, 1]) * Q + local[:, 2]
         self.order = np.argsort(rank)
-        want = self.lower[:, None] + h * BOX_NODES
         if (
             len(np.unique(rank)) != NODES_PER_BOX
-            or np.abs(by_box[:, self.order] - want).max() > 1e-9 * h
+            or np.abs(
+                by_box[:, self.order] - (self.lower[:, None] + h * BOX_NODES)
+            ).max() > 1e-9 * h
         ):
             raise ValueError(
                 "the nodes of a box must be the 8^3 Gauss-Legendre nodes"
             )
-
         self.origin = self.lower.min(0)
         self.cell = np.rint((self.lower - self.origin) / h).astype(np.int64)
         if np.abs(self.lower - self.origin - h * self.cell).max() > 1e-8 * h:
@@ -86,5 +83,5 @@ class UniformBoxes:
 
     def neighbours(self, boxes: np.ndarray, offsets: np.ndarray) -> np.ndarray:
         """Numbers of the boxes at *offsets* from *boxes*, or -1."""
-        i = self.cell[boxes][:, None] + offsets[None] + PAD
-        return self.box_at[tuple(np.moveaxis(i, 2, 0))]
+        coords = self.cell[boxes][:, None] + offsets[None] + PAD
+        return self.box_at[tuple(np.moveaxis(coords, 2, 0))]
