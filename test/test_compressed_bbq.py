@@ -112,7 +112,11 @@ def test_bbq_addition_theorem_all_scalar_pdes(family: str, param: float) -> None
 
     reg, _ = eval_bbq_regular_basis(x, radius, order, family=family, param=param)  # type: ignore[arg-type]
     out, grad_out = eval_bbq_outgoing_and_grad(
-        y, radius, order, family=family, param=param  # type: ignore[arg-type]
+        y,
+        radius,
+        order,
+        family=family,
+        param=param,  # type: ignore[arg-type]
     )
 
     spec_sl = BBQKernelSpec(family=family, layer_kind="single", param=param)  # type: ignore[arg-type]
@@ -217,9 +221,9 @@ def test_honest_cost_metrics_match_runtime_counters_both_modes(
 
     rng = np.random.default_rng(99)
     if family == "stokeslet":
-        dens: np.ndarray = (
-            1.0 + 0.25 * rng.normal(size=(sph.n_nodes, 3))
-        ).astype(np.float64)
+        dens: np.ndarray = (1.0 + 0.25 * rng.normal(size=(sph.n_nodes, 3))).astype(
+            np.float64
+        )
     elif family == "helmholtz":
         dens = (
             1.0
@@ -396,9 +400,7 @@ def test_high_order_sphere_sub_1e9_and_o1_local_ball_60_targets() -> None:
     ball_sl = op_sl.build_local_ball(center, rad, du_bd)
     ball_dl = op_dl.build_local_ball(center, rad, u_bd)
     fracs = np.geomspace(1e-4, 0.35, 60)
-    targets = (
-        x_star[None, :] - (fracs * sph.mean_panel_h)[:, None] * n_star[None, :]
-    )
+    targets = x_star[None, :] - (fracs * sph.mean_panel_h)[:, None] * n_star[None, :]
     u_num = ball_sl.evaluate(targets) - ball_dl.evaluate(targets)
     u_ex, _ = greens_boundary_data_3d(targets, np.zeros_like(targets), spec_sl, x0)
     assert _rel_l2(u_num, u_ex) < 1e-9

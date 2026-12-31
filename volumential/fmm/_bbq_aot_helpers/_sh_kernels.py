@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: MIT
 # pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
-"""Loopty v0.20.0 spherical-harmonic, octree FMM, and addition-theorem kernels.
-
-Every ``_f64`` / ``_c128`` pair from the retired raw C99 ``bbq_sh`` bundle is
-collapsed into a single generic ``T_RC = DType("T_RC", kind="real_or_complex")``
-``@kernel(non_polyhedral=True)`` template compiled in one ``StageBundle``.
-"""
+"""Loopty spherical-harmonic, octree FMM, and addition-theorem kernels."""
 
 from __future__ import annotations
 
@@ -28,6 +23,8 @@ from volumential.fmm._bbq_aot_helpers._sh_primitives import (
     bbq_spherical_jn_sub,
     bbq_spherical_kn_sub,
     bbq_spherical_yn_sub,
+    out_scale_c128_sub,
+    out_scale_f64_sub,
 )
 
 
@@ -101,23 +98,29 @@ def bbq_eval_reg_basis_balls_kernel(
         else:
             for ell in range(order + 1):
                 reg_sc[ell] = 1.0
-
         fval = local_scratch((1089,), Real)
+        gx_d = local_scratch((1089,), Real)
+        gy_d = local_scratch((1089,), Real)
+        gz_d = local_scratch((1089,), Real)
         for a in Fin[m_b]:
             bbq_eval_reg_basis_val_sub(
-                dx=pts_x[b, a] - cx,
-                dy=pts_y[b, a] - cy,
-                dz=pts_z[b, a] - cz,
-                radius=rad,
-                order=order,
-                kernel_code=kernel_code,
-                param=param,
-                reg_scale_ell=reg_sc,
-                sh_fac=sh_fac,
-                sh_f1=sh_f1,
-                sh_c1=sh_c1,
-                sh_c2=sh_c2,
-                val_out=fval,
+                pts_x[b, a] - cx,
+                pts_y[b, a] - cy,
+                pts_z[b, a] - cz,
+                rad,
+                order,
+                kernel_code,
+                param,
+                0,
+                reg_sc,
+                sh_fac,
+                sh_f1,
+                sh_c1,
+                sh_c2,
+                fval,
+                gx_d,
+                gy_d,
+                gz_d,
             )
             for m in Fin[n_modes]:
                 reg_mats[b, a, m] = fval[m]
@@ -149,47 +152,47 @@ def bbq_eval_outgoing_pts_kernel(
         zero_t: T_RC = 0.0
         if is_complex:
             accum_outgoing_c128_sub(
-                dx=dx_arr[p],
-                dy=dy_arr[p],
-                dz=dz_arr[p],
-                nx=0.0,
-                ny=0.0,
-                nz=0.0,
-                radius=radius,
-                order=order,
-                kernel_code=2,
-                param=param,
-                need_g=0,
-                out_scale_ell=out_sc,
-                sh_fac=sh_fac,
-                sh_f1=sh_f1,
-                sh_c1=sh_c1,
-                sh_c2=sh_c2,
-                w_sl=one_t,
-                w_dl=zero_t,
-                loc=row,
+                dx_arr[p],
+                dy_arr[p],
+                dz_arr[p],
+                0.0,
+                0.0,
+                0.0,
+                radius,
+                order,
+                2,
+                param,
+                0,
+                out_sc,
+                sh_fac,
+                sh_f1,
+                sh_c1,
+                sh_c2,
+                one_t,
+                zero_t,
+                row,
             )
         else:
             accum_outgoing_f64_sub(
-                dx=dx_arr[p],
-                dy=dy_arr[p],
-                dz=dz_arr[p],
-                nx=0.0,
-                ny=0.0,
-                nz=0.0,
-                radius=radius,
-                order=order,
-                kernel_code=kernel_code,
-                param=param,
-                need_g=0,
-                out_scale_ell=out_sc,
-                sh_fac=sh_fac,
-                sh_f1=sh_f1,
-                sh_c1=sh_c1,
-                sh_c2=sh_c2,
-                w_sl=one_t,
-                w_dl=zero_t,
-                loc=row,
+                dx_arr[p],
+                dy_arr[p],
+                dz_arr[p],
+                0.0,
+                0.0,
+                0.0,
+                radius,
+                order,
+                kernel_code,
+                param,
+                0,
+                out_sc,
+                sh_fac,
+                sh_f1,
+                sh_c1,
+                sh_c2,
+                one_t,
+                zero_t,
+                row,
             )
         for m in Fin[n_modes]:
             out_mat[p, m] = row[m]
@@ -232,23 +235,9 @@ def bbq_p2l_surface_kernel(
             rad = radii[b]
             out_sc = local_scratch((34,), Real)
             if is_complex:
-                df = 1.0
-                pz = 1.0
-                zr = param * rad
-                for ell in range(order + 1):
-                    if ell > 0:
-                        df = df * float(2 * ell + 1)
-                        pz = pz * zr
-                    out_sc[ell] = param * (pz / df)
-            elif kernel_code == 1:
-                bbq_spherical_in_sub(order=order, z=param * rad, out=out_sc)
-                pref = 2.0 * param / _M_PI
-                for ell in range(order + 1):
-                    out_sc[ell] = out_sc[ell] * pref
+                out_scale_c128_sub(order, 2, param, rad, out_sc)
             else:
-                for ell in range(order + 1):
-                    out_sc[ell] = 1.0
-
+                out_scale_f64_sub(order, kernel_code, param, rad, out_sc)
             loc = local_scratch((1089,), T_RC)
             for m in Fin[n_modes]:
                 loc[m] = 0.0
@@ -260,47 +249,47 @@ def bbq_p2l_surface_kernel(
                     wdl = beta_dl * w
                     if is_complex:
                         accum_outgoing_c128_sub(
-                            dx=sx[jp, c] - cx,
-                            dy=sy[jp, c] - cy,
-                            dz=sz[jp, c] - cz,
-                            nx=snx[jp, c],
-                            ny=sny[jp, c],
-                            nz=snz[jp, c],
-                            radius=rad,
-                            order=order,
-                            kernel_code=2,
-                            param=param,
-                            need_g=need_g,
-                            out_scale_ell=out_sc,
-                            sh_fac=sh_fac,
-                            sh_f1=sh_f1,
-                            sh_c1=sh_c1,
-                            sh_c2=sh_c2,
-                            w_sl=wsl,
-                            w_dl=wdl,
-                            loc=loc,
+                            sx[jp, c] - cx,
+                            sy[jp, c] - cy,
+                            sz[jp, c] - cz,
+                            snx[jp, c],
+                            sny[jp, c],
+                            snz[jp, c],
+                            rad,
+                            order,
+                            2,
+                            param,
+                            need_g,
+                            out_sc,
+                            sh_fac,
+                            sh_f1,
+                            sh_c1,
+                            sh_c2,
+                            wsl,
+                            wdl,
+                            loc,
                         )
                     else:
                         accum_outgoing_f64_sub(
-                            dx=sx[jp, c] - cx,
-                            dy=sy[jp, c] - cy,
-                            dz=sz[jp, c] - cz,
-                            nx=snx[jp, c],
-                            ny=sny[jp, c],
-                            nz=snz[jp, c],
-                            radius=rad,
-                            order=order,
-                            kernel_code=kernel_code,
-                            param=param,
-                            need_g=need_g,
-                            out_scale_ell=out_sc,
-                            sh_fac=sh_fac,
-                            sh_f1=sh_f1,
-                            sh_c1=sh_c1,
-                            sh_c2=sh_c2,
-                            w_sl=wsl,
-                            w_dl=wdl,
-                            loc=loc,
+                            sx[jp, c] - cx,
+                            sy[jp, c] - cy,
+                            sz[jp, c] - cz,
+                            snx[jp, c],
+                            sny[jp, c],
+                            snz[jp, c],
+                            rad,
+                            order,
+                            kernel_code,
+                            param,
+                            need_g,
+                            out_sc,
+                            sh_fac,
+                            sh_f1,
+                            sh_c1,
+                            sh_c2,
+                            wsl,
+                            wdl,
+                            loc,
                         )
             for m in Fin[n_modes]:
                 loc_coeffs[b, m] = loc_coeffs[b, m] + loc[m]
@@ -354,23 +343,23 @@ def octree_p2m_sh_kernel(
                 for c in Fin[n_b]:
                     w = sw[jp, c]
                     bbq_eval_reg_basis_grad_sub(
-                        dx=sx[jp, c] - cx,
-                        dy=sy[jp, c] - cy,
-                        dz=sz[jp, c] - cz,
-                        radius=box_radius,
-                        order=order,
-                        kernel_code=kernel_code,
-                        param=param,
-                        need_grad=need_g,
-                        reg_scale_ell=reg_sc,
-                        sh_fac=sh_fac,
-                        sh_f1=sh_f1,
-                        sh_c1=sh_c1,
-                        sh_c2=sh_c2,
-                        val_out=fval,
-                        gx_out=gx,
-                        gy_out=gy,
-                        gz_out=gz,
+                        sx[jp, c] - cx,
+                        sy[jp, c] - cy,
+                        sz[jp, c] - cz,
+                        box_radius,
+                        order,
+                        kernel_code,
+                        param,
+                        need_g,
+                        reg_sc,
+                        sh_fac,
+                        sh_f1,
+                        sh_c1,
+                        sh_c2,
+                        fval,
+                        gx,
+                        gy,
+                        gz,
                     )
                     c_sl = gamma_sl * w
                     if need_g == 0:
@@ -382,8 +371,11 @@ def octree_p2m_sh_kernel(
                         ny = sny[jp, c]
                         nz = snz[jp, c]
                         for m in Fin[n_modes]:
-                            dn = gx[m] * nx + gy[m] * ny + gz[m] * nz
-                            m_loc[m] = m_loc[m] + c_sl * fval[m] + c_dl * dn
+                            m_loc[m] = (
+                                m_loc[m]
+                                + c_sl * fval[m]
+                                + c_dl * (gx[m] * nx + gy[m] * ny + gz[m] * nz)
+                            )
             for m in Fin[n_modes]:
                 mult_out[b, m] = m_loc[m]
 
@@ -418,7 +410,6 @@ def octree_m2l_eval_phi_kernel(
         jn = local_scratch((34,), Real)
         yn = local_scratch((34,), Real)
         kn = local_scratch((34,), Real)
-
         for q in Fin[n_chk]:
             ux = chk_dirs[q, 0]
             uy = chk_dirs[q, 1]
@@ -432,27 +423,25 @@ def octree_m2l_eval_phi_kernel(
             if is_complex:
                 inv_k = 1.0 / param
                 bbq_eval_solid_harm_grad_sub(
-                    dx=dx,
-                    dy=dy,
-                    dz=dz,
-                    inv_r=inv_r,
-                    order=order,
-                    need_grad=use_robin,
-                    sh_fac=sh_fac,
-                    sh_f1=sh_f1,
-                    sh_c1=sh_c1,
-                    sh_c2=sh_c2,
-                    val=fval,
-                    gx=gx,
-                    gy=gy,
-                    gz=gz,
+                    dx,
+                    dy,
+                    dz,
+                    inv_r,
+                    order,
+                    use_robin,
+                    sh_fac,
+                    sh_f1,
+                    sh_c1,
+                    sh_c2,
+                    fval,
+                    gx,
+                    gy,
+                    gz,
                 )
                 ndot_u = (
-                    (dx * ux + dy * uy + dz * uz) * inv_d
-                    if use_robin != 0
-                    else 0.0
+                    (dx * ux + dy * uy + dz * uz) * inv_d if use_robin != 0 else 0.0
                 )
-                bbq_spherical_jn_sub(order_p1=order + 1, z=param * r, out=jn)
+                bbq_spherical_jn_sub(order=order + 1, z=param * r, out=jn)
                 bbq_spherical_yn_sub(order_p1=order + 1, z=param * r, out=yn)
                 inv_rho = box_radius * inv_d
                 inv_rho_pow = 1.0
@@ -461,34 +450,36 @@ def octree_m2l_eval_phi_kernel(
                         inv_rho_pow = inv_rho_pow * inv_rho
                     sc = out_sc[ell] * inv_rho_pow
                     ql: T_RC = complex(-sc * yn[ell], sc * jn[ell])
-                    i0 = ell * ell
-                    i1 = (ell + 1) * (ell + 1)
                     if use_robin == 0:
-                        for m in range(i0, i1):
+                        for m in range(ell * ell, (ell + 1) * (ell + 1)):
                             phi_all[g, q, m] = ql * fval[m]
                     else:
                         qpl: T_RC = complex(
                             sc * param * yn[ell + 1], -sc * param * jn[ell + 1]
                         )
                         i_inv_k: T_RC = complex(0.0, inv_k)
-                        for m in range(i0, i1):
+                        for m in range(ell * ell, (ell + 1) * (ell + 1)):
                             fv = fval[m]
                             dn_f = gx[m] * ux + gy[m] * uy + gz[m] * uz
-                            v_val = ql * fv
-                            dr_val = ql * dn_f + qpl * fv * ndot_u
-                            phi_all[g, q, m] = v_val + i_inv_k * dr_val
+                            phi_all[g, q, m] = ql * fv + i_inv_k * (
+                                ql * dn_f + qpl * fv * ndot_u
+                            )
             else:
                 bbq_eval_solid_harm_val_sub(
-                    dx=dx,
-                    dy=dy,
-                    dz=dz,
-                    inv_r=inv_r,
-                    order=order,
-                    sh_fac=sh_fac,
-                    sh_f1=sh_f1,
-                    sh_c1=sh_c1,
-                    sh_c2=sh_c2,
-                    val=fval,
+                    dx,
+                    dy,
+                    dz,
+                    inv_r,
+                    order,
+                    0,
+                    sh_fac,
+                    sh_f1,
+                    sh_c1,
+                    sh_c2,
+                    fval,
+                    gx,
+                    gy,
+                    gz,
                 )
                 if kernel_code == 0:
                     r_over_d = box_radius * inv_d
@@ -496,9 +487,7 @@ def octree_m2l_eval_phi_kernel(
                     pow_b = r_over_d
                     for ell in range(order + 1):
                         sc = pow_b * inv_r / float(2 * ell + 1)
-                        i0 = ell * ell
-                        i1 = (ell + 1) * (ell + 1)
-                        for m in range(i0, i1):
+                        for m in range(ell * ell, (ell + 1) * (ell + 1)):
                             phi_all[g, q, m] = fval[m] * sc
                         pow_b = pow_b * r2_over_d2
                 else:
@@ -509,9 +498,7 @@ def octree_m2l_eval_phi_kernel(
                         if ell > 0:
                             inv_rho_pow = inv_rho_pow * inv_rho
                         sc = out_sc[ell] * kn[ell] * inv_rho_pow
-                        i0 = ell * ell
-                        i1 = (ell + 1) * (ell + 1)
-                        for m in range(i0, i1):
+                        for m in range(ell * ell, (ell + 1) * (ell + 1)):
                             phi_all[g, q, m] = fval[m] * sc
 
 
@@ -580,7 +567,6 @@ def octree_l2l_to_ball_kernel(
         gz = local_scratch((1089,), Real)
         jn_r = local_scratch((34,), Real)
         inv_rad_sc = local_scratch((34,), T_RC)
-
         box = ball_to_box[b]
         bx = box_centers[box, 0]
         by = box_centers[box, 1]
@@ -593,7 +579,7 @@ def octree_l2l_to_ball_kernel(
         if is_complex:
             krad = param * rad
             use_rob = 1 if krad >= 2.0 else 0
-            bbq_spherical_jn_sub(order_p1=order_ball + 1, z=krad, out=jn_r)
+            bbq_spherical_jn_sub(order=order_ball + 1, z=krad, out=jn_r)
             dfb = 1.0
             pzb = 1.0
             for ell in range(order_ball + 1):
@@ -606,34 +592,32 @@ def octree_l2l_to_ball_kernel(
                 if use_rob == 0:
                     inv_rad_sc[ell] = complex(1.0 / c_r, 0.0)
                 else:
-                    jlp = (float(ell) / krad) * jn_r[ell] - jn_r[ell + 1]
-                    c_i = jlp / sc_b
+                    c_i = ((float(ell) / krad) * jn_r[ell] - jn_r[ell + 1]) / sc_b
                     d2 = c_r * c_r + c_i * c_i
                     inv_rad_sc[ell] = complex(c_r / d2, -c_i / d2)
-            inv_k = 1.0 / param
-            i_inv_k: T_RC = complex(0.0, inv_k)
+            i_inv_k: T_RC = complex(0.0, 1.0 / param)
             for q in Fin[n_chk]:
                 ux = chk_dirs[q, 0]
                 uy = chk_dirs[q, 1]
                 uz = chk_dirs[q, 2]
                 bbq_eval_reg_basis_grad_sub(
-                    dx=(cx + rad * ux) - bx,
-                    dy=(cy + rad * uy) - by,
-                    dz=(cz + rad * uz) - bz,
-                    radius=box_radius,
-                    order=order_fmm,
-                    kernel_code=2,
-                    param=param,
-                    need_grad=use_rob,
-                    reg_scale_ell=box_sc,
-                    sh_fac=sh_fac,
-                    sh_f1=sh_f1,
-                    sh_c1=sh_c1,
-                    sh_c2=sh_c2,
-                    val_out=fval,
-                    gx_out=gx,
-                    gy_out=gy,
-                    gz_out=gz,
+                    (cx + rad * ux) - bx,
+                    (cy + rad * uy) - by,
+                    (cz + rad * uz) - bz,
+                    box_radius,
+                    order_fmm,
+                    2,
+                    param,
+                    use_rob,
+                    box_sc,
+                    sh_fac,
+                    sh_f1,
+                    sh_c1,
+                    sh_c2,
+                    fval,
+                    gx,
+                    gy,
+                    gz,
                 )
                 s_val: T_RC = 0.0
                 if use_rob == 0:
@@ -642,17 +626,14 @@ def octree_l2l_to_ball_kernel(
                 else:
                     g_val: T_RC = 0.0
                     for m in Fin[n_modes_fmm]:
-                        dn = gx[m] * ux + gy[m] * uy + gz[m] * uz
                         lb_m = box_loc[box, m]
                         s_val = s_val + fval[m] * lb_m
-                        g_val = g_val + dn * lb_m
+                        g_val = g_val + (gx[m] * ux + gy[m] * uy + gz[m] * uz) * lb_m
                     s_val = s_val + i_inv_k * g_val
                 v_chk[q] = s_val * chk_wts[q]
             for ell in range(order_ball + 1):
                 ir_sc = inv_rad_sc[ell]
-                i0 = ell * ell
-                i1 = (ell + 1) * (ell + 1)
-                for m in range(i0, i1):
+                for m in range(ell * ell, (ell + 1) * (ell + 1)):
                     p_val: T_RC = 0.0
                     for q in Fin[n_chk]:
                         p_val = p_val + y_chk_mat[m, q] * v_chk[q]
@@ -660,19 +641,23 @@ def octree_l2l_to_ball_kernel(
         else:
             for q in Fin[n_chk]:
                 bbq_eval_reg_basis_val_sub(
-                    dx=(cx + rad * chk_dirs[q, 0]) - bx,
-                    dy=(cy + rad * chk_dirs[q, 1]) - by,
-                    dz=(cz + rad * chk_dirs[q, 2]) - bz,
-                    radius=box_radius,
-                    order=order_fmm,
-                    kernel_code=kernel_code,
-                    param=param,
-                    reg_scale_ell=box_sc,
-                    sh_fac=sh_fac,
-                    sh_f1=sh_f1,
-                    sh_c1=sh_c1,
-                    sh_c2=sh_c2,
-                    val_out=fval,
+                    (cx + rad * chk_dirs[q, 0]) - bx,
+                    (cy + rad * chk_dirs[q, 1]) - by,
+                    (cz + rad * chk_dirs[q, 2]) - bz,
+                    box_radius,
+                    order_fmm,
+                    kernel_code,
+                    param,
+                    0,
+                    box_sc,
+                    sh_fac,
+                    sh_f1,
+                    sh_c1,
+                    sh_c2,
+                    fval,
+                    gx,
+                    gy,
+                    gz,
                 )
                 acc_q: T_RC = 0.0
                 for m in Fin[n_modes_fmm]:
@@ -708,20 +693,27 @@ def octree_leaf_l2p_pts_kernel(
     for t in Fin[n_pts]:
         box = pt_to_box[t]
         fval = local_scratch((1089,), Real)
+        gx_d = local_scratch((1089,), Real)
+        gy_d = local_scratch((1089,), Real)
+        gz_d = local_scratch((1089,), Real)
         bbq_eval_reg_basis_val_sub(
-            dx=px[t] - box_centers[box, 0],
-            dy=py[t] - box_centers[box, 1],
-            dz=pz[t] - box_centers[box, 2],
-            radius=box_radius,
-            order=order_fmm,
-            kernel_code=kernel_code,
-            param=param,
-            reg_scale_ell=box_sc,
-            sh_fac=sh_fac,
-            sh_f1=sh_f1,
-            sh_c1=sh_c1,
-            sh_c2=sh_c2,
-            val_out=fval,
+            px[t] - box_centers[box, 0],
+            py[t] - box_centers[box, 1],
+            pz[t] - box_centers[box, 2],
+            box_radius,
+            order_fmm,
+            kernel_code,
+            param,
+            0,
+            box_sc,
+            sh_fac,
+            sh_f1,
+            sh_c1,
+            sh_c2,
+            fval,
+            gx_d,
+            gy_d,
+            gz_d,
         )
         acc: T_RC = 0.0
         for m in Fin[n_modes]:
@@ -768,23 +760,9 @@ def bbq_build_p2l_transfers_kernel(
         rad = ball_radii[i]
         out_sc = local_scratch((34,), Real)
         if is_complex:
-            df = 1.0
-            pz = 1.0
-            zr = param * rad
-            for ell in range(ord_p + 1):
-                if ell > 0:
-                    df = df * float(2 * ell + 1)
-                    pz = pz * zr
-                out_sc[ell] = param * (pz / df)
-        elif kernel_code == 1:
-            bbq_spherical_in_sub(order=ord_p, z=param * rad, out=out_sc)
-            pref = 2.0 * param / _M_PI
-            for ell in range(ord_p + 1):
-                out_sc[ell] = out_sc[ell] * pref
+            out_scale_c128_sub(ord_p, 2, param, rad, out_sc)
         else:
-            for ell in range(ord_p + 1):
-                out_sc[ell] = 1.0
-
+            out_scale_f64_sub(ord_p, kernel_code, param, rad, out_sc)
         t_off = pair_t_off[p]
         col = local_scratch((1089,), T_RC)
         for c in Fin[n_b]:
@@ -795,192 +773,50 @@ def bbq_build_p2l_transfers_kernel(
                 col[m] = 0.0
             if is_complex:
                 accum_outgoing_c128_sub(
-                    dx=sx[j, c] - cx,
-                    dy=sy[j, c] - cy,
-                    dz=sz[j, c] - cz,
-                    nx=snx[j, c],
-                    ny=sny[j, c],
-                    nz=snz[j, c],
-                    radius=rad,
-                    order=ord_p,
-                    kernel_code=2,
-                    param=param,
-                    need_g=need_g,
-                    out_scale_ell=out_sc,
-                    sh_fac=sh_fac,
-                    sh_f1=sh_f1,
-                    sh_c1=sh_c1,
-                    sh_c2=sh_c2,
-                    w_sl=wsl,
-                    w_dl=wdl,
-                    loc=col,
+                    sx[j, c] - cx,
+                    sy[j, c] - cy,
+                    sz[j, c] - cz,
+                    snx[j, c],
+                    sny[j, c],
+                    snz[j, c],
+                    rad,
+                    ord_p,
+                    2,
+                    param,
+                    need_g,
+                    out_sc,
+                    sh_fac,
+                    sh_f1,
+                    sh_c1,
+                    sh_c2,
+                    wsl,
+                    wdl,
+                    col,
                 )
             else:
                 accum_outgoing_f64_sub(
-                    dx=sx[j, c] - cx,
-                    dy=sy[j, c] - cy,
-                    dz=sz[j, c] - cz,
-                    nx=snx[j, c],
-                    ny=sny[j, c],
-                    nz=snz[j, c],
-                    radius=rad,
-                    order=ord_p,
-                    kernel_code=kernel_code,
-                    param=param,
-                    need_g=need_g,
-                    out_scale_ell=out_sc,
-                    sh_fac=sh_fac,
-                    sh_f1=sh_f1,
-                    sh_c1=sh_c1,
-                    sh_c2=sh_c2,
-                    w_sl=wsl,
-                    w_dl=wdl,
-                    loc=col,
+                    sx[j, c] - cx,
+                    sy[j, c] - cy,
+                    sz[j, c] - cz,
+                    snx[j, c],
+                    sny[j, c],
+                    snz[j, c],
+                    rad,
+                    ord_p,
+                    kernel_code,
+                    param,
+                    need_g,
+                    out_sc,
+                    sh_fac,
+                    sh_f1,
+                    sh_c1,
+                    sh_c2,
+                    wsl,
+                    wdl,
+                    col,
                 )
             for m in range(nm):
                 t_data[t_off + m * n_b + c] = col[m]
-
-
-@kernel(non_polyhedral=True)
-def qbx_near_p2l_eval_kernel(
-    is_complex: Const[bool],
-    order_qbx: Int,
-    kernel_code: Int,
-    param: Real,
-    beta_dl: T_RC,
-    gamma_sl: T_RC,
-    need_g: Int,
-    tx: Arr[Fin[n_targets], Real],
-    ty: Arr[Fin[n_targets], Real],
-    tz: Arr[Fin[n_targets], Real],
-    qbx_cx: Arr[Fin[n_targets], Real],
-    qbx_cy: Arr[Fin[n_targets], Real],
-    qbx_cz: Arr[Fin[n_targets], Real],
-    qbx_rad: Arr[Fin[n_targets], Real],
-    near_ptr: Arr[Fin[n_targets_p1], np.int32],
-    near_panels: Arr[Fin[n_nnz], np.int32],
-    ux: Arr[Fin[n_panels], Fin[m_src], Real],
-    uy: Arr[Fin[n_panels], Fin[m_src], Real],
-    uz: Arr[Fin[n_panels], Fin[m_src], Real],
-    unx: Arr[Fin[n_panels], Fin[m_src], Real],
-    uny: Arr[Fin[n_panels], Fin[m_src], Real],
-    unz: Arr[Fin[n_panels], Fin[m_src], Real],
-    usw: Arr[Fin[n_panels], Fin[m_src], T_RC],
-    sh_fac: Arr[Fin[34], Real],
-    sh_f1: Arr[Fin[34], Real],
-    sh_c1: Arr[Fin[34], Fin[34], Real],
-    sh_c2: Arr[Fin[34], Fin[34], Real],
-    out: Arr[Fin[n_targets], T_RC],
-) -> None:
-    """Evaluate near-field QBX target-centered local expansions."""
-    for t in Fin[n_targets]:
-        ps = near_ptr[t]
-        pe = near_ptr[t + 1]
-        if ps < pe:
-            cx = qbx_cx[t]
-            cy = qbx_cy[t]
-            cz = qbx_cz[t]
-            rad = qbx_rad[t]
-            nm = (order_qbx + 1) * (order_qbx + 1)
-            loc = local_scratch((1089,), T_RC)
-            for m in range(nm):
-                loc[m] = 0.0
-            out_sc = local_scratch((34,), Real)
-            reg_sc = local_scratch((34,), Real)
-            if is_complex:
-                df = 1.0
-                pz = 1.0
-                zr = param * rad
-                for ell in range(order_qbx + 1):
-                    if ell > 0:
-                        df = df * float(2 * ell + 1)
-                        pz = pz * zr
-                    v = pz / df
-                    sc = v if v > 1e-300 else 1e-300
-                    reg_sc[ell] = sc
-                    out_sc[ell] = param * sc
-            elif kernel_code == 1:
-                bbq_spherical_in_sub(order=order_qbx, z=param * rad, out=reg_sc)
-                pref = 2.0 * param / _M_PI
-                for ell in range(order_qbx + 1):
-                    reg_sc[ell] = max(reg_sc[ell], 1e-300)
-                    out_sc[ell] = pref * reg_sc[ell]
-            else:
-                for ell in range(order_qbx + 1):
-                    reg_sc[ell] = 1.0
-                    out_sc[ell] = 1.0
-
-            for k in range(ps, pe):
-                jp = near_panels[k]
-                for c in Fin[m_src]:
-                    w = usw[jp, c]
-                    wsl = gamma_sl * w
-                    wdl = beta_dl * w
-                    if is_complex:
-                        accum_outgoing_c128_sub(
-                            dx=ux[jp, c] - cx,
-                            dy=uy[jp, c] - cy,
-                            dz=uz[jp, c] - cz,
-                            nx=unx[jp, c],
-                            ny=uny[jp, c],
-                            nz=unz[jp, c],
-                            radius=rad,
-                            order=order_qbx,
-                            kernel_code=2,
-                            param=param,
-                            need_g=need_g,
-                            out_scale_ell=out_sc,
-                            sh_fac=sh_fac,
-                            sh_f1=sh_f1,
-                            sh_c1=sh_c1,
-                            sh_c2=sh_c2,
-                            w_sl=wsl,
-                            w_dl=wdl,
-                            loc=loc,
-                        )
-                    else:
-                        accum_outgoing_f64_sub(
-                            dx=ux[jp, c] - cx,
-                            dy=uy[jp, c] - cy,
-                            dz=uz[jp, c] - cz,
-                            nx=unx[jp, c],
-                            ny=uny[jp, c],
-                            nz=unz[jp, c],
-                            radius=rad,
-                            order=order_qbx,
-                            kernel_code=kernel_code,
-                            param=param,
-                            need_g=need_g,
-                            out_scale_ell=out_sc,
-                            sh_fac=sh_fac,
-                            sh_f1=sh_f1,
-                            sh_c1=sh_c1,
-                            sh_c2=sh_c2,
-                            w_sl=wsl,
-                            w_dl=wdl,
-                            loc=loc,
-                        )
-            fval = local_scratch((1089,), Real)
-            kc_eff = 2 if is_complex else kernel_code
-            bbq_eval_reg_basis_val_sub(
-                dx=tx[t] - cx,
-                dy=ty[t] - cy,
-                dz=tz[t] - cz,
-                radius=rad,
-                order=order_qbx,
-                kernel_code=kc_eff,
-                param=param,
-                reg_scale_ell=reg_sc,
-                sh_fac=sh_fac,
-                sh_f1=sh_f1,
-                sh_c1=sh_c1,
-                sh_c2=sh_c2,
-                val_out=fval,
-            )
-            acc: T_RC = 0.0
-            for m in range(nm):
-                acc = acc + fval[m] * loc[m]
-            out[t] = out[t] + acc
 
 
 @kernel(non_polyhedral=True)
@@ -1019,7 +855,6 @@ def bbq_target_specific_addthm_kernel(
             inv_l[0] = 0.0
             for ell in range(1, order + 1):
                 inv_l[ell] = 1.0 / float(ell)
-
             cx = cx_arr[t]
             cy = cy_arr[t]
             cz = cz_arr[t]
@@ -1035,11 +870,10 @@ def bbq_target_specific_addthm_kernel(
                 ahx = ax * inv_rx
                 ahy = ay * inv_rx
                 ahz = az * inv_rx
-
             reg = local_scratch((34,), Real)
             bes_rx = local_scratch((34,), Real)
             if is_complex:
-                bbq_spherical_jn_sub(order_p1=order, z=param * rx, out=bes_rx)
+                bbq_spherical_jn_sub(order=order, z=param * rx, out=bes_rx)
                 pref = param * _INV_4PI
                 for ell in range(order + 1):
                     reg[ell] = pref * float(2 * ell + 1) * bes_rx[ell]
@@ -1049,6 +883,8 @@ def bbq_target_specific_addthm_kernel(
                 for ell in range(order + 1):
                     reg[ell] = pref * float(2 * ell + 1) * bes_rx[ell]
 
+            pl_arr = local_scratch((34,), Real)
+            dpl_arr = local_scratch((34,), Real)
             kl_ry = local_scratch((34,), Real)
             jl_ry = local_scratch((34,), Real)
             yl_ry = local_scratch((34,), Real)
@@ -1064,12 +900,7 @@ def bbq_target_specific_addthm_kernel(
                     bhx = bx * inv_ry
                     bhy = by * inv_ry
                     bhz = bz * inv_ry
-                    mu = ahx * bhx + ahy * bhy + ahz * bhz
-                    if mu > 1.0:
-                        mu = 1.0
-                    elif mu < -1.0:
-                        mu = -1.0
-
+                    mu = max(-1.0, min(1.0, ahx * bhx + ahy * bhy + ahz * bhz))
                     nu_b = 0.0
                     nu_perp = 0.0
                     if has_dl != 0:
@@ -1079,30 +910,29 @@ def bbq_target_specific_addthm_kernel(
                         nu_b = bhx * nx + bhy * ny + bhz * nz
                         nu_perp = (ahx * nx + ahy * ny + ahz * nz) - mu * nu_b
 
+                    pl_arr[0] = 1.0
+                    dpl_arr[0] = 0.0
+                    if order >= 1:
+                        pl_arr[1] = mu
+                        dpl_arr[1] = 1.0
+                    for ell in range(2, order + 1):
+                        c2 = float(2 * ell - 1)
+                        pl_arr[ell] = (
+                            c2 * mu * pl_arr[ell - 1]
+                            - float(ell - 1) * pl_arr[ell - 2]
+                        ) * inv_l[ell]
+                        dpl_arr[ell] = c2 * pl_arr[ell - 1] + dpl_arr[ell - 2]
+
                     val: T_RC = 0.0
                     if is_complex:
                         w = param * ry
                         inv_w = 1.0 / w
-                        bbq_spherical_jn_sub(order_p1=order + 1, z=w, out=jl_ry)
+                        bbq_spherical_jn_sub(order=order + 1, z=w, out=jl_ry)
                         bbq_spherical_yn_sub(order_p1=order + 1, z=w, out=yl_ry)
-                        pl_m2 = 0.0
-                        pl_m1 = 1.0
-                        dpl_m2 = 0.0
-                        dpl_m1 = 0.0
                         sl_c: T_RC = 0.0
                         dl_c: T_RC = 0.0
                         for ell in range(order + 1):
-                            pl = 1.0
-                            dpl = 0.0
-                            if ell == 1:
-                                pl = mu
-                                dpl = 1.0
-                            elif ell >= 2:
-                                c2 = float(2 * ell - 1)
-                                pl = (
-                                    c2 * mu * pl_m1 - float(ell - 1) * pl_m2
-                                ) * inv_l[ell]
-                                dpl = c2 * pl_m1 + dpl_m2
+                            pl = pl_arr[ell]
                             rg = reg[ell]
                             jl = jl_ry[ell]
                             yl = yl_ry[ell]
@@ -1113,13 +943,10 @@ def bbq_target_specific_addthm_kernel(
                                 djl = -jl_ry[ell + 1] + float(ell) * inv_w * jl
                                 dyl = -yl_ry[ell + 1] + float(ell) * inv_w * yl
                                 dih_val: T_RC = complex(-dyl, djl)
-                                cb = param * nu_b * pl
-                                cp = inv_ry * nu_perp * dpl
-                                dl_c = dl_c + rg * (cb * dih_val + cp * ih_val)
-                            pl_m2 = pl_m1
-                            pl_m1 = pl
-                            dpl_m2 = dpl_m1
-                            dpl_m1 = dpl
+                                dl_c = dl_c + rg * (
+                                    (param * nu_b * pl) * dih_val
+                                    + (inv_ry * nu_perp * dpl_arr[ell]) * ih_val
+                                )
                         if has_sl != 0:
                             val = val + gamma_sl * sl_c
                         if has_dl != 0:
@@ -1127,35 +954,18 @@ def bbq_target_specific_addthm_kernel(
                     elif kernel_code == 0:
                         rho = rx * inv_ry
                         rhol = 1.0
-                        pl_m2 = 0.0
-                        pl_m1 = 1.0
-                        dpl_m2 = 0.0
-                        dpl_m1 = 0.0
                         s_sl = 0.0
                         s_dl = 0.0
                         for ell in range(order + 1):
-                            pl = 1.0
-                            dpl = 0.0
-                            if ell == 1:
-                                pl = mu
-                                dpl = 1.0
-                            elif ell >= 2:
-                                c2 = float(2 * ell - 1)
-                                pl = (
-                                    c2 * mu * pl_m1 - float(ell - 1) * pl_m2
-                                ) * inv_l[ell]
-                                dpl = c2 * pl_m1 + dpl_m2
+                            pl = pl_arr[ell]
                             if has_sl != 0:
                                 s_sl = s_sl + rhol * pl
                             if has_dl != 0:
                                 s_dl = s_dl + rhol * (
-                                    -float(ell + 1) * nu_b * pl + nu_perp * dpl
+                                    -float(ell + 1) * nu_b * pl
+                                    + nu_perp * dpl_arr[ell]
                                 )
                             rhol = rhol * rho
-                            pl_m2 = pl_m1
-                            pl_m1 = pl
-                            dpl_m2 = dpl_m1
-                            dpl_m1 = dpl
                         val = (_INV_4PI * inv_ry) * (
                             gamma_sl * s_sl + beta_dl * inv_ry * s_dl
                         )
@@ -1163,24 +973,10 @@ def bbq_target_specific_addthm_kernel(
                         w = param * ry
                         inv_w = 1.0 / w
                         bbq_spherical_kn_sub(order_p1=order + 1, z=w, out=kl_ry)
-                        pl_m2 = 0.0
-                        pl_m1 = 1.0
-                        dpl_m2 = 0.0
-                        dpl_m1 = 0.0
                         s_sl = 0.0
                         s_dl = 0.0
                         for ell in range(order + 1):
-                            pl = 1.0
-                            dpl = 0.0
-                            if ell == 1:
-                                pl = mu
-                                dpl = 1.0
-                            elif ell >= 2:
-                                c2 = float(2 * ell - 1)
-                                pl = (
-                                    c2 * mu * pl_m1 - float(ell - 1) * pl_m2
-                                ) * inv_l[ell]
-                                dpl = c2 * pl_m1 + dpl_m2
+                            pl = pl_arr[ell]
                             rg = reg[ell]
                             kl = kl_ry[ell]
                             if has_sl != 0:
@@ -1189,12 +985,8 @@ def bbq_target_specific_addthm_kernel(
                                 dkl = -kl_ry[ell + 1] + float(ell) * inv_w * kl
                                 s_dl = s_dl + rg * (
                                     param * dkl * nu_b * pl
-                                    + inv_ry * kl * nu_perp * dpl
+                                    + inv_ry * kl * nu_perp * dpl_arr[ell]
                                 )
-                            pl_m2 = pl_m1
-                            pl_m1 = pl
-                            dpl_m2 = dpl_m1
-                            dpl_m1 = dpl
                         val = gamma_sl * s_sl + beta_dl * s_dl
                     acc = acc + val * sw[jp, c]
             out[t] = out[t] + acc

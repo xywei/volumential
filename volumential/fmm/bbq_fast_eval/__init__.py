@@ -47,6 +47,7 @@ double-layer, and CFIE operators) on smooth curved intrinsic-patch surfaces:
 from __future__ import annotations
 
 from volumential.fmm.bbq_fast_eval._backend import (
+    _apply_smooth_rows_rc as _apply_smooth_rows_rc,
     _can_use_compiled as _can_use_compiled,
     _f64p as _f64p,
     _get_bbq_fast_lib as _get_bbq_fast_lib,
@@ -54,8 +55,6 @@ from volumential.fmm.bbq_fast_eval._backend import (
     _i64p as _i64p,
     _loopty_bbq_l2p_add_c128 as _loopty_bbq_l2p_add_c128,
     _loopty_bbq_l2p_add_f64 as _loopty_bbq_l2p_add_f64,
-    _loopty_bbq_smooth_rows_apply_c128 as _loopty_bbq_smooth_rows_apply_c128,
-    _loopty_bbq_smooth_rows_apply_f64 as _loopty_bbq_smooth_rows_apply_f64,
     _loopty_octree_m2l_apply_mats_c128 as _loopty_octree_m2l_apply_mats_c128,
     _loopty_octree_m2l_apply_mats_f64 as _loopty_octree_m2l_apply_mats_f64,
     _set_bbq_omp_threads as _set_bbq_omp_threads,

@@ -489,3 +489,51 @@ def test_spec_defaults_and_validation() -> None:
         UniversalPDESpec(kind="windowed_rke_erf", sigma=0.0)
     with pytest.raises(ValueError, match="pde_symmetry"):
         select_local_expansion_strategy(10, 1, 8, "invalid")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "laplace",
+        "yukawa",
+        "helmholtz",
+        "biharmonic",
+        "stokes",
+        "fractional_laplacian",
+    ],
+)
+def test_fp32_precision_and_gradient_evaluation(kind: UniversalPDEKind) -> None:
+    """Verify native fp32 precision and target gradient evaluation across PDEs."""
+    spec = UniversalPDESpec(kind=kind)
+    center, sources, targets, strengths, _, _ = _make_well_separated_ball(
+        spec, seed=500 + ALL_UNIVERSAL_PDE_KINDS.index(kind)
+    )
+    v_ex, g_ex = evaluate_direct(spec, sources, strengths, targets, return_grad=True)
+    _v_ts, g_ts = evaluate_target_specific(
+        spec, sources, strengths, targets, center, 14, return_grad=True
+    )
+    _v_sb, g_sb = evaluate_shared_ball(
+        spec, sources, strengths, targets, center, 14, return_grad=True
+    )
+    g_den = float(np.max(np.abs(g_ex))) + 1e-300
+    assert float(np.max(np.abs(g_ts - g_ex))) / g_den <= 1e-8
+    assert float(np.max(np.abs(g_sb - g_ex))) / g_den <= 1e-8
+
+    exp_dt = np.complex64 if spec.is_complex else np.float32
+    v32, g32 = evaluate_target_specific(
+        spec,
+        sources.astype(np.float32),
+        strengths.astype(exp_dt),
+        targets.astype(np.float32),
+        center.astype(np.float32),
+        10,
+        precision="fp32",
+        return_grad=True,
+    )
+    assert v32.dtype == exp_dt
+    assert g32.dtype == exp_dt
+    assert (
+        float(np.max(np.abs(v32 - v_ex))) / (float(np.max(np.abs(v_ex))) + 1e-300)
+        <= 1e-5
+    )
+    assert float(np.max(np.abs(g32 - g_ex))) / g_den <= 2e-5

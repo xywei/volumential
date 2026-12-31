@@ -143,9 +143,7 @@ def test_automatic_feature_classification_all_geometry_classes(
     )
     cap_h = lens.sphere_r - lens.z_off
     area_ex = 4.0 * math.pi * lens.sphere_r * cap_h
-    vol_ex = 2.0 * (
-        math.pi * cap_h * cap_h * (3.0 * lens.sphere_r - cap_h) / 3.0
-    )
+    vol_ex = 2.0 * (math.pi * cap_h * cap_h * (3.0 * lens.sphere_r - cap_h) / 3.0)
     assert abs(area - area_ex) / area_ex < 1e-9
     assert abs(vol - vol_ex) / vol_ex < 1e-9
 
@@ -198,7 +196,9 @@ def test_smooth_ellipsoid_and_wavy_torus_unified_bbq(
     """Smooth ellipsoid & wavy torus hit fast GMRES and accurate BBQ ball eval."""
     ell = _ellipsoid_1_8
     spec = BBQKernelSpec(
-        family=family, layer_kind="double", param=param  # type: ignore[arg-type]
+        family=family,
+        layer_kind="double",
+        param=param,  # type: ignore[arg-type]
     )
     cfg = UnifiedBBQConfig(
         kernel=spec,
@@ -376,7 +376,9 @@ def test_variable_dihedral_curved_ridge_unified_bbq_all_pdes(_ridge_geom) -> Non
     for pde, param in (("laplace", 0.0), ("yukawa", 2.0), ("helmholtz", 3.0)):
         cfg = UnifiedBBQConfig(
             kernel=BBQKernelSpec(
-                family=pde, layer_kind="double", param=param  # type: ignore[arg-type]
+                family=pde,
+                layer_kind="double",
+                param=param,  # type: ignore[arg-type]
             ),
             n_phi=n_phi,
             p_u=7,
@@ -417,7 +419,9 @@ def test_3d_vertex_cube_unified_bbq_all_pdes(
 
     cfg = UnifiedBBQConfig(
         kernel=BBQKernelSpec(
-            family=pde, layer_kind="double", param=param  # type: ignore[arg-type]
+            family=pde,
+            layer_kind="double",
+            param=param,  # type: ignore[arg-type]
         ),
         p_shell=3 if pde == "laplace" else 4,
         p_core=5 if pde == "laplace" else 6,
@@ -458,11 +462,85 @@ def test_unified_bbq_guardrails_and_validation() -> None:
     with pytest.raises(TypeError, match="Unsupported geometry"):
         classify_surface_features("not_a_geometry")  # type: ignore[arg-type]
 
-    # Stokeslet rejected on sharp-edge / vertex geometries
+    with pytest.raises(ValueError, match="bvp_kind"):
+        UnifiedBBQConfig(bvp_kind="robin")  # type: ignore[arg-type]
+
+
+def test_nonsmooth_stokeslet_layer_and_dirichlet_bvp() -> None:
+    """Stokeslet works cleanly across non-smooth lens & cube geometries."""
     stokes = BBQKernelSpec("stokeslet", "stokeslet", 0.0)
-    with pytest.raises(ValueError, match="Stokeslet"):
-        UnifiedBBQSurfaceSolver(SphericalLens3D(), UnifiedBBQConfig(kernel=stokes))
-    with pytest.raises(ValueError, match="Stokeslet"):
-        UnifiedBBQSurfaceSolver(
-            wrap_cube_hardened_domain(), UnifiedBBQConfig(kernel=stokes)
-        )
+    cfg = UnifiedBBQConfig(kernel=stokes, tol=1e-6, p_u=6, p_shell=3, bbq_order=10)
+
+    # 1. Sharp-edge 60-degree lens Stokeslet on/off-surface + Dirichlet solve
+    lens_solver = UnifiedBBQSurfaceSolver(SphericalLens3D(), cfg)
+    assert lens_solver.active_backend == "stokeslet_bbq"
+    assert lens_solver.classification.dominant_class == "edge"
+    assert lens_solver._bbq_op is not None
+    n_lens = lens_solver._bbq_op.surface.n_nodes
+    dens = np.broadcast_to(np.array([0.3, -0.5, 0.2]), (n_lens, 3)).copy()
+    on_s, off_s, _ = lens_solver.evaluate_smooth_layer_potential(
+        dens, np.array([[0.05, -0.04, 0.01]])
+    )
+    assert on_s.shape == (n_lens, 3) and np.all(np.isfinite(on_s))
+    assert off_s is not None and off_s.shape == (1, 3) and np.all(np.isfinite(off_s))
+
+    res_lens = lens_solver.solve_dirichlet_bvp(
+        np.array([1.2, -0.8, 0.9]),
+        np.array([[0.05, -0.04, 0.01], [-0.03, 0.06, -0.01]]),
+    )
+    assert res_lens.overall_max_err is not None and res_lens.overall_max_err < 1e-2
+
+    # 2. 3D cube vertex domain Stokeslet evaluation
+    cube_solver = UnifiedBBQSurfaceSolver(wrap_cube_hardened_domain(), cfg)
+    assert cube_solver.active_backend == "stokeslet_bbq"
+    assert cube_solver.classification.dominant_class == "vertex"
+    assert cube_solver._bbq_op is not None
+    n_cube = cube_solver._bbq_op.surface.n_nodes
+    on_c, off_c, _ = cube_solver.evaluate_smooth_layer_potential(
+        np.ones((n_cube, 3)), np.array([[0.0, 0.0, 0.0]])
+    )
+    assert on_c.shape == (n_cube, 3) and np.all(np.isfinite(on_c))
+    assert off_c is not None and off_c.shape == (1, 3) and np.all(np.isfinite(off_c))
+
+
+@pytest.mark.parametrize(
+    ("family", "param"),
+    [("laplace", 0.0), ("yukawa", 2.0), ("helmholtz", 2.0)],
+)
+def test_smooth_ellipsoid_neumann_bvp_all_pdes(
+    family: str, param: float, _ellipsoid_1_8
+) -> None:
+    """Interior Neumann BVP achieves high accuracy on Laplace/Yukawa/Helmholtz."""
+    ell = _ellipsoid_1_8
+    spec = BBQKernelSpec(family=family, layer_kind="double", param=param)  # type: ignore[arg-type]
+    cfg = UnifiedBBQConfig(
+        kernel=spec,
+        bvp_kind="neumann",
+        tol=1e-7,
+        bbq_order=12,
+        gmres_tol=1e-10,
+        n_threads=1,
+    )
+    solver = UnifiedBBQSurfaceSolver(ell, cfg)
+    src = np.array([2.8, -1.9, 2.2], dtype=np.float64)
+    p0_arr, n0_arr, _ = eval_intrinsic_patch_chart(
+        ell.panel_nodes[0], ell.gl_x, np.array([0.0]), np.array([0.0])
+    )
+    h = ell.mean_panel_h
+    tgts = np.vstack(
+        [
+            np.array([0.1, -0.15, 0.2]),
+            p0_arr[0] - (1e-2 * h) * n0_arr[0],
+            p0_arr[0] - (1e-5 * h) * n0_arr[0],
+        ]
+    )
+    res = solver.solve_neumann_bvp(
+        src,
+        tgts,
+        canonical_interior=np.array([0.0, 0.0, 0.0]),
+        canonical_near_feature=p0_arr[0] - (1e-5 * h) * n0_arr[0],
+    )
+    assert res.cost_summary["bvp_kind"] == "neumann"
+    assert res.err_interior is not None and res.err_interior < 1e-3
+    assert res.err_near_feature is not None and res.err_near_feature < 2e-3
+    assert res.overall_max_err is not None and res.overall_max_err < 2e-3

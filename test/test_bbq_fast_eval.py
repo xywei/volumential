@@ -157,10 +157,18 @@ def test_ball_local_and_target_specific_accuracy_sphere_all_pdes(
         src_ext,
     )
     spec_dl = FastBBQOperatorSpec(
-        family=family, param=param, alpha=0.0, beta_dl=1.0, gamma_sl=0.0  # type: ignore[arg-type]
+        family=family,
+        param=param,
+        alpha=0.0,
+        beta_dl=1.0,
+        gamma_sl=0.0,  # type: ignore[arg-type]
     )
     spec_sl = FastBBQOperatorSpec(
-        family=family, param=param, alpha=0.0, beta_dl=0.0, gamma_sl=1.0  # type: ignore[arg-type]
+        family=family,
+        param=param,
+        alpha=0.0,
+        beta_dl=0.0,
+        gamma_sl=1.0,  # type: ignore[arg-type]
     )
     op_dl = BallLocalExpansionBBQ(sphere_surface, spec_dl, tol=1e-9, n_threads=0)
     op_sl = BallLocalExpansionBBQ(sphere_surface, spec_sl, tol=1e-9, n_threads=0)
@@ -709,4 +717,3 @@ def test_hybrid_memory_budget_streaming_and_auto_fallback() -> None:
     )
     assert ev.resolved_mode == "ball_local"
     assert ev.memory_fallback
-
