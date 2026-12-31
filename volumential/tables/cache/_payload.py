@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import sys
 import zipfile
 import zlib
@@ -127,9 +128,46 @@ def _read_npy_member(raw):
     arr = _np_format.read_array(io.BytesIO(raw), allow_pickle=False)
     return arr if arr.flags.writeable else arr.copy()
 def _decode_zip_member(mv, blob, info):
-    with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
-        raw = zf.read(info.filename)
-    return info.filename.removesuffix(".npy"), _read_npy_member(raw)
+    """Decompress and decode one ``.npy`` ZIP archive member without copying."""
+    name = info.filename.removesuffix(".npy")
+    raw = None
+    off = info.header_offset
+    if (
+        not (info.flag_bits & 0x1)
+        and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        and off >= 0
+        and off + 30 <= len(mv)
+        and mv[off : off + 4] == _t._ZIP_LOCAL_HEADER_MAGIC
+    ):
+        fn_len, ex_len = struct.unpack_from("<HH", mv, off + 26)
+        start = off + 30 + fn_len + ex_len
+        end = start + info.compress_size
+        if end <= len(mv):
+            if (
+                info.compress_type == zipfile.ZIP_STORED
+                and info.compress_size == info.file_size
+            ):
+                sl = mv[start:end]
+                if (zlib.crc32(sl) & 0xFFFFFFFF) != info.CRC:
+                    raise zipfile.BadZipFile(f"Bad CRC-32 for {info.filename!r}")
+                raw = sl
+            elif info.compress_type == zipfile.ZIP_DEFLATED:
+                try:
+                    raw_b = zlib.decompress(mv[start:end], -zlib.MAX_WBITS)
+                except zlib.error as exc:
+                    raise zipfile.BadZipFile(
+                        f"Corrupt deflate stream for {info.filename!r}"
+                    ) from exc
+                if (
+                    len(raw_b) != info.file_size
+                    or (zlib.crc32(raw_b) & 0xFFFFFFFF) != info.CRC
+                ):
+                    raise zipfile.BadZipFile(f"Bad CRC-32 for {info.filename!r}")
+                raw = raw_b
+    if raw is None:
+        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+            raw = zf.read(info.filename)
+    return name, _read_npy_member(raw)
 
 def _deserialize_table_payload(blob, *, max_workers=None):
     mv = memoryview(blob).cast("B")

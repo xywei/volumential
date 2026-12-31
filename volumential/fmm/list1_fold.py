@@ -17,6 +17,7 @@ from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.near_field_selection import NearFieldUnsupportedError
 
 
+#: Values of the user option ``list1_fold``.
 List1Fold = bool | Literal["auto"]
 CHUNK_BYTES, COPY_BYTES, _MAX_TILE_ROWS = 2 * 1024 * 1024, 2 * 1024 * 1024, 12
 _ZERO_BLOCK_TOL = {"d": 1.0e-13, "f": 1.0e-6}

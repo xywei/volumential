@@ -36,8 +36,8 @@ from ._types import (
     CANONICAL_CROSS_SIZE_QUARTER_VECS_3D,
     CANONICAL_NONSELF_OFFSETS_3D,
     CANONICAL_ORBIT_NAMES_3D,
-    FactoringMode,
-    KernelKind,
+    FactoringMode as _FactoringMode,
+    KernelKind as _KernelKind,
     List1FactoredConfig,
     MemoryReport,
     _CanonicalOrbitFactor as _CanonicalOrbitFactor,
@@ -49,6 +49,13 @@ from ._types import (
     _validate_kernel_and_param as _validate_kernel_and_param,
 )
 from volumential.fmm.list1_fold import List1Fold as List1Fold
+
+
+#: Supported constant-coefficient 3D elliptic PDE kernel families.
+KernelKind = _KernelKind
+
+#: Supported List 1 table factoring strategies.
+FactoringMode = _FactoringMode
 
 
 __all__ = [

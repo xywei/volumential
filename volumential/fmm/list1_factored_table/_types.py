@@ -13,7 +13,10 @@ from volumential.fmm._list1_factored_kernels import loopty_matmul
 from volumential.fmm.list1_fold import List1Fold, validate_list1_fold
 
 
+#: Supported constant-coefficient 3D elliptic PDE kernel families.
 KernelKind = Literal["laplace", "yukawa", "helmholtz"]
+
+#: Supported List 1 table factoring strategies.
 FactoringMode = Literal["pde_conforming", "exact_orbit", "dense_orbit"]
 CANONICAL_NONSELF_OFFSETS_3D = ((-1, 0, 0), (-1, -1, 0), (-1, -1, -1))
 CANONICAL_CROSS_SIZE_QUARTER_VECS_3D = (
