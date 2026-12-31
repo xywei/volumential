@@ -845,7 +845,7 @@ def test_classical_loopty_kernels_registry_and_multitarget_isl() -> None:
     }
     registered_objs = set(ck._CLASSICAL_KERNELS.values())
     assert set(discovered.values()) == registered_objs
-    assert len(ck._CLASSICAL_KERNELS) == 39
+    assert len(ck._CLASSICAL_KERNELS) == 34
 
     # Check representative kernels spanning every family across c, opencl, wasm
     # with zero duplicate C schedule builds; run full ISL facts audit across
@@ -883,12 +883,14 @@ def test_classical_loopty_kernels_registry_and_multitarget_isl() -> None:
         ("list1_stokes2d", {}, ("c",), False),
         ("fmm3d_lap_l2p_dot", {}, ("c", "opencl"), True),
         ("fmm3d_real_m2e_nd", {}, ("c", "wasm"), False),
+        ("fmm3d_real_wrot_nd", {}, ("c", "wasm"), False),
         ("fmm3d_helm_m2m", {}, ("c", "opencl", "wasm"), False),
         ("fmm3d_helm_l2l", {}, ("c", "opencl", "wasm"), False),
-        ("fmm3d_helm_wigner_rot", {}, ("c", "wasm"), False),
-        ("fmm2d_lap_m2l", {}, ("c", "opencl"), True),
+        ("fmm3d_helm_m2e", {}, ("c", "wasm"), False),
+        ("fmm2d_lap_m2l_ragged", {}, ("c", "opencl"), True),
         ("fmm2d_lap_l2p_indexed", {}, ("c", "wasm"), False),
         ("fmm2d_bessel_matvec", {}, ("c",), False),
+        ("fmm2d_bessel_m2l_ragged", {}, ("c", "wasm"), False),
     ]
     for kind, kw, targets, check_facts in sample_specs:
         sc_c = None
@@ -915,24 +917,46 @@ def test_classical_loopty_kernels_registry_and_multitarget_isl() -> None:
 
 
 def test_classical_aot_bundle_native_c_and_wasm(tmp_path) -> None:
-    """Verify dense AOT schedules + external C modules build for C and WASM."""
+    """Verify pure Loopty polyhedral + LIR AOT bundles build for C and WASM."""
+    from pathlib import Path
+
     from loopty.backends.aot import AOTLibrary, build_library
 
     import volumential.fmm._classical_kernels as ck
     from volumential._native.builder import verify_bundle_manifest
     from volumential.fmm.classical_kernels_native import _get_classical_aot_lib
 
+    assert ck.build_classical_external_modules("c") == ()
+    assert ck.build_classical_external_modules("wasm") == ()
+    ck_dir = Path(ck.__file__).resolve().parent
+    assert not list(ck_dir.glob("_ext_c_*.py"))
+    for py_path in ck_dir.glob("*.py"):
+        src_txt = py_path.read_text(encoding="utf-8")
+        assert "external-c-unverified" not in src_txt, (
+            f"raw C99 tag in {py_path.name}"
+        )
+        assert "AOTExternalCModule" not in src_txt, (
+            f"AOTExternalCModule in {py_path.name}"
+        )
+
     if adaptive_native_c_available():
         lib = _get_classical_aot_lib()
-        assert hasattr(lib, "classical_direct_3d_lap_all_pg3_f64")
-        assert hasattr(lib, "classical_direct_stokes3d_f64")
-        assert hasattr(lib, "classical_direct_maxwell3d_m0_f64")
-        assert hasattr(lib, "classical_direct_stokes2d_f64")
-        assert hasattr(lib, "classical_direct_bh2d_scalar_f64")
-        assert hasattr(lib, "classical_fmm3d_helm_m2m_f64")
-        assert hasattr(lib, "classical_ext_fmm3d_helm_p2m")
-        assert hasattr(lib, "classical_fmm2d_lap_m2m_f64")
-        assert hasattr(lib, "classical_ext_bessel2d_far_eval")
+        for sym in (
+            "classical_direct_3d_lap_all_pg3_f64",
+            "classical_direct_stokes3d_f64",
+            "classical_direct_maxwell3d_m0_f64",
+            "classical_direct_stokes2d_f64",
+            "classical_direct_bh2d_scalar_f64",
+            "classical_fmm3d_helm_m2m_f64",
+            "classical_fmm2d_lap_m2m_f64",
+            "classical_p2p_2d_yuk_f64",
+            "classical_p2p_2d_helm_f64",
+            "classical_bessel2d_p2m_f64",
+            "classical_bessel2d_eval_f64",
+            "classical_fmm3d_p2m_f64",
+            "classical_fmm3d_eval_f64",
+        ):
+            assert hasattr(lib, sym), f"missing classical AOT symbol {sym}"
 
     from loopty.backends.wasm import detect_wasm_toolchain
 
@@ -943,28 +967,12 @@ def test_classical_aot_bundle_native_c_and_wasm(tmp_path) -> None:
         else ()
     )
     all_wasm = ck.build_classical_aot_kernels("wasm", dtypes=(("f64", "<f8"),))
-    assert len(all_wasm) >= 15
-    rep_keys = [
-        k
-        for k in (
-            "classical_direct_2d_lap_f64",
-            "classical_direct_3d_lap_all_pg3_f64",
-            "classical_direct_stokes3d_f64",
-            "classical_direct_maxwell3d_m0_f64",
-            "classical_fmm3d_helm_m2m_f64",
-            "classical_fmm3d_helm_l2l_f64",
-            "classical_fmm2d_lap_m2m_f64",
-        )
-        if k in all_wasm
-    ]
-    wasm_subset = (
-        {k: all_wasm[k] for k in rep_keys}
-        if rep_keys
-        else dict(list(all_wasm.items())[:6])
-    )
+    assert len(all_wasm) >= 40
+    # Build the complete f64 WASM bundle (polyhedral + LIR special/2D/3D kernels)
+    # with ZERO external_modules to prove freestanding WASM compatibility.
     wasm_dir = tmp_path / "classical_wasm"
     art = build_library(
-        wasm_subset,
+        all_wasm,
         wasm_dir,
         name="classical_kernels_wasm",
         target="wasm",
