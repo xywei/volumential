@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: MIT
-# pyright: reportInvalidTypeForm=false, reportGeneralTypeIssues=false
-"""Chebyshev anterpolation/interpolation, orbit gather/scatter, and GEMM kernels."""
+# pyright: reportInvalidTypeForm=false, reportGeneralTypeIssues=false, reportInvalidTypeArguments=false
+"""Dim-generic Chebyshev anterp/interp, orbit gather/scatter, and GEMM kernels."""
 
 from __future__ import annotations
+
+from typing import Any
 
 from loopty import Arr, Const, Distinct, Fin, Nat, kernel, let, reduce_sum, scratch
 
 from volumential.fmm.unified_boxcode.kernels._common import (
     T_val,
-    _ant_1d_term,
-    _ant_2d_term,
-    _ant_3d_term,
     _cheb_tuple,
     _select_cheb,
     bpts,
@@ -27,150 +26,57 @@ from volumential.fmm.unified_boxcode.kernels._common import (
 )
 
 
+def _ant_nd_term(
+    px: Any,
+    py: Any,
+    pz: Any,
+    cx: Any,
+    cy: Any,
+    cz: Any,
+    wp: Any,
+    inv_half_h: Any,
+    ix: Any,
+    iy: Any,
+    iz: Any,
+    q_ord: int,
+    dim: int,
+) -> Any:
+    """Single d-dimensional point contribution to Chebyshev mode ``(ix, iy, iz)``."""
+    prod = wp * _select_cheb(_cheb_tuple(let((px - cx) * inv_half_h), q_ord), ix)
+    if dim >= 2:
+        prod = prod * _select_cheb(
+            _cheb_tuple(let((py - cy) * inv_half_h), q_ord), iy
+        )
+    if dim >= 3:
+        prod = prod * _select_cheb(
+            _cheb_tuple(let((pz - cz) * inv_half_h), q_ord), iz
+        )
+    return prod
+
+
 @kernel
-def unified_anterpolate_1d_kernel(
-    pts_x: Arr[Fin[n_boxes], bpts, T_val],
+def unified_anterpolate_kernel(
+    pts: Arr[Fin[3], Fin[n_pts], T_val],
     weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_centers: Arr[Fin[n_boxes], Fin[1], T_val],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
+    box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
+    box_centers: Arr[Fin[3], Fin[n_boxes], T_val],
+    modes: Arr[Fin[3], Fin[n_modes], Fin[q_ord]],
     inv_half_h: T_val,
     q_out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
     *,
+    dim: Const[int] = 3,
     q_ord: Const[int] = 4,
 ):
-    """Anterpolate 1D point charges onto leaf Chebyshev modes ``T_0..T_{q-1}``."""
+    """Dim-generic 1D/2D/3D point-to-Chebyshev-mode anterpolation."""
     for b in q_out.dom:
-        cx = box_centers[b, 0]
+        cx, cy, cz = box_centers[0, b], box_centers[1, b], box_centers[2, b]
         for m in q_out.dom[b]:
-            ix = mode_ix[m]
+            ix, iy, iz = modes[0, m], modes[1, m], modes[2, m]
             q_out[b, m] = reduce_sum(
-                _ant_1d_term(pts_x[b, lp], cx, weights[b, lp], inv_half_h, ix, q_ord)
-                for lp in pts_x.dom[b]
-            )
-
-
-@kernel
-def unified_interpolate_1d_kernel(
-    pts_x: Arr[Fin[n_boxes], bpts, T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_cx: Arr[Fin[n_boxes], T_val],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    inv_half_h: T_val,
-    k_smooth_zero: T_val,
-    u_modes_t: Arr[Fin[n_modes], Fin[n_boxes], T_val],
-    pot_out: Arr[Fin[n_boxes], bpts, T_val],
-    *,
-    q_ord: Const[int] = 4,
-):
-    """Interpolate 1D leaf Chebyshev modal potentials back to target points."""
-    for b in pot_out.dom:
-        cx = box_cx[b]
-        for lp in pot_out.dom[b]:
-            xi = let((pts_x[b, lp] - cx) * inv_half_h)
-            tx = _cheb_tuple(xi, q_ord)
-            pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
-                u_modes_t[m, b] * _select_cheb(tx, mode_ix[m]) for m in u_modes_t.dom
-            )
-
-
-@kernel
-def unified_anterpolate_2d_kernel(
-    pts_x: Arr[Fin[n_boxes], bpts, T_val],
-    pts_y: Arr[Fin[n_boxes], bpts, T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_centers: Arr[Fin[n_boxes], Fin[2], T_val],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    inv_half_h: T_val,
-    q_out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
-    *,
-    q_ord: Const[int] = 4,
-):
-    """Anterpolate 2D point charges onto leaf Chebyshev ball modes."""
-    for b in q_out.dom:
-        cx = box_centers[b, 0]
-        cy = box_centers[b, 1]
-        for m in q_out.dom[b]:
-            ix = mode_ix[m]
-            iy = mode_iy[m]
-            q_out[b, m] = reduce_sum(
-                _ant_2d_term(
-                    pts_x[b, lp],
-                    pts_y[b, lp],
-                    cx,
-                    cy,
-                    weights[b, lp],
-                    inv_half_h,
-                    ix,
-                    iy,
-                    q_ord,
-                )
-                for lp in pts_x.dom[b]
-            )
-
-
-@kernel
-def unified_interpolate_2d_kernel(
-    pts_x: Arr[Fin[n_boxes], bpts, T_val],
-    pts_y: Arr[Fin[n_boxes], bpts, T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_cx: Arr[Fin[n_boxes], T_val],
-    box_cy: Arr[Fin[n_boxes], T_val],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    inv_half_h: T_val,
-    k_smooth_zero: T_val,
-    u_modes_t: Arr[Fin[n_modes], Fin[n_boxes], T_val],
-    pot_out: Arr[Fin[n_boxes], bpts, T_val],
-    *,
-    q_ord: Const[int] = 4,
-):
-    """Interpolate 2D leaf Chebyshev modal potentials back to target points."""
-    for b in pot_out.dom:
-        cx = box_cx[b]
-        cy = box_cy[b]
-        for lp in pot_out.dom[b]:
-            xi = let((pts_x[b, lp] - cx) * inv_half_h)
-            yi = let((pts_y[b, lp] - cy) * inv_half_h)
-            tx = _cheb_tuple(xi, q_ord)
-            ty = _cheb_tuple(yi, q_ord)
-            pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
-                u_modes_t[m, b]
-                * _select_cheb(tx, mode_ix[m])
-                * _select_cheb(ty, mode_iy[m])
-                for m in u_modes_t.dom
-            )
-
-
-@kernel
-def unified_anterpolate_3d_kernel(
-    pts_x: Arr[Fin[n_boxes], bpts, T_val],
-    pts_y: Arr[Fin[n_boxes], bpts, T_val],
-    pts_z: Arr[Fin[n_boxes], bpts, T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_centers: Arr[Fin[n_boxes], Fin[3], T_val],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iz: Arr[Fin[n_modes], Fin[q_ord]],
-    inv_half_h: T_val,
-    q_out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
-    *,
-    q_ord: Const[int] = 4,
-):
-    """Anterpolate 3D point charges onto leaf Chebyshev ball modes."""
-    for b in q_out.dom:
-        cx = box_centers[b, 0]
-        cy = box_centers[b, 1]
-        cz = box_centers[b, 2]
-        for m in q_out.dom[b]:
-            ix = mode_ix[m]
-            iy = mode_iy[m]
-            iz = mode_iz[m]
-            q_out[b, m] = reduce_sum(
-                _ant_3d_term(
-                    pts_x[b, lp],
-                    pts_y[b, lp],
-                    pts_z[b, lp],
+                _ant_nd_term(
+                    pts[0, box_pids[b, lp]],
+                    pts[1, box_pids[b, lp]],
+                    pts[2, box_pids[b, lp]],
                     cx,
                     cy,
                     cz,
@@ -180,49 +86,56 @@ def unified_anterpolate_3d_kernel(
                     iy,
                     iz,
                     q_ord,
+                    dim,
                 )
-                for lp in pts_x.dom[b]
+                for lp in weights.dom[b]
             )
 
 
 @kernel
-def unified_interpolate_3d_kernel(
-    pts_x: Arr[Fin[n_boxes], bpts, T_val],
-    pts_y: Arr[Fin[n_boxes], bpts, T_val],
-    pts_z: Arr[Fin[n_boxes], bpts, T_val],
+def unified_interpolate_kernel(
+    pts: Arr[Fin[3], Fin[n_pts], T_val],
     weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_cx: Arr[Fin[n_boxes], T_val],
-    box_cy: Arr[Fin[n_boxes], T_val],
-    box_cz: Arr[Fin[n_boxes], T_val],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iz: Arr[Fin[n_modes], Fin[q_ord]],
+    box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
+    box_centers: Arr[Fin[3], Fin[n_boxes], T_val],
+    modes: Arr[Fin[3], Fin[n_modes], Fin[q_ord]],
     inv_half_h: T_val,
     k_smooth_zero: T_val,
     u_modes_t: Arr[Fin[n_modes], Fin[n_boxes], T_val],
     pot_out: Arr[Fin[n_boxes], bpts, T_val],
     *,
+    dim: Const[int] = 3,
     q_ord: Const[int] = 4,
 ):
-    """Interpolate 3D leaf Chebyshev modal potentials back to target points."""
+    """Dim-generic 1D/2D/3D Chebyshev-mode-to-point interpolation."""
     for b in pot_out.dom:
-        cx = box_cx[b]
-        cy = box_cy[b]
-        cz = box_cz[b]
+        cx, cy, cz = box_centers[0, b], box_centers[1, b], box_centers[2, b]
         for lp in pot_out.dom[b]:
-            xi = let((pts_x[b, lp] - cx) * inv_half_h)
-            yi = let((pts_y[b, lp] - cy) * inv_half_h)
-            zi = let((pts_z[b, lp] - cz) * inv_half_h)
-            tx = _cheb_tuple(xi, q_ord)
-            ty = _cheb_tuple(yi, q_ord)
-            tz = _cheb_tuple(zi, q_ord)
-            pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
-                u_modes_t[m, b]
-                * _select_cheb(tx, mode_ix[m])
-                * _select_cheb(ty, mode_iy[m])
-                * _select_cheb(tz, mode_iz[m])
-                for m in u_modes_t.dom
-            )
+            pid = box_pids[b, lp]
+            tx = _cheb_tuple(let((pts[0, pid] - cx) * inv_half_h), q_ord)
+            if dim == 1:
+                pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
+                    u_modes_t[m, b] * _select_cheb(tx, modes[0, m])
+                    for m in u_modes_t.dom
+                )
+            elif dim == 2:
+                ty = _cheb_tuple(let((pts[1, pid] - cy) * inv_half_h), q_ord)
+                pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
+                    u_modes_t[m, b]
+                    * _select_cheb(tx, modes[0, m])
+                    * _select_cheb(ty, modes[1, m])
+                    for m in u_modes_t.dom
+                )
+            else:
+                ty = _cheb_tuple(let((pts[1, pid] - cy) * inv_half_h), q_ord)
+                tz = _cheb_tuple(let((pts[2, pid] - cz) * inv_half_h), q_ord)
+                pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
+                    u_modes_t[m, b]
+                    * _select_cheb(tx, modes[0, m])
+                    * _select_cheb(ty, modes[1, m])
+                    * _select_cheb(tz, modes[2, m])
+                    for m in u_modes_t.dom
+                )
 
 
 @kernel
@@ -248,147 +161,73 @@ def unified_cheb_table_1d_kernel(
 
 
 @kernel
-def unified_anterpolate_1d_tab_c_kernel(
-    tx: Arr[Fin[n_pts], Fin[q_ord], T_val],
+def unified_anterpolate_tab_c_kernel(
+    tabs: Arr[Fin[3], Fin[n_pts], Fin[q_ord], T_val],
     weights: Arr[Fin[n_boxes], bpts, T_val],
     box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
+    modes: Arr[Fin[3], Fin[n_modes], Fin[q_ord]],
     zero: T_val,
     q_out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
+    *,
+    dim: Const[int] = 3,
 ):
-    """Fast 1-recurrence-per-point Native-C 1D modal anterpolation."""
+    """Dim-generic tabulated Native-C 1D/2D/3D modal anterpolation."""
     for b in q_out.dom:
         for m0 in q_out.dom[b]:
             q_out[b, m0] = zero
         for lp in weights.dom[b]:
-            pid = box_pids[b, lp]
-            wp = weights[b, lp]
+            pid, wp = box_pids[b, lp], weights[b, lp]
             for m in q_out.dom[b]:
-                q_out[b, m] += wp * tx[pid, mode_ix[m]]
+                if dim == 1:
+                    q_out[b, m] += wp * tabs[0, pid, modes[0, m]]
+                elif dim == 2:
+                    q_out[b, m] += (
+                        wp * tabs[0, pid, modes[0, m]] * tabs[1, pid, modes[1, m]]
+                    )
+                else:
+                    q_out[b, m] += (
+                        wp
+                        * tabs[0, pid, modes[0, m]]
+                        * tabs[1, pid, modes[1, m]]
+                        * tabs[2, pid, modes[2, m]]
+                    )
 
 
 @kernel
-def unified_interpolate_1d_tab_c_kernel(
-    tx: Arr[Fin[n_pts], Fin[q_ord], T_val],
+def unified_interpolate_tab_c_kernel(
+    tabs: Arr[Fin[3], Fin[n_pts], Fin[q_ord], T_val],
     weights: Arr[Fin[n_boxes], bpts, T_val],
     box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
+    modes: Arr[Fin[3], Fin[n_modes], Fin[q_ord]],
     k_smooth_zero: T_val,
     u_modes: Arr[Fin[n_boxes], Fin[n_modes], T_val],
     pot_out: Arr[Fin[n_boxes], bpts, T_val],
+    *,
+    dim: Const[int] = 3,
 ):
-    """Fast 1-recurrence-per-point Native-C 1D modal interpolation."""
+    """Dim-generic tabulated Native-C 1D/2D/3D modal interpolation."""
     for b in pot_out.dom:
         for lp in pot_out.dom[b]:
             pid = box_pids[b, lp]
-            pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
-                u_modes[b, m] * tx[pid, mode_ix[m]] for m in u_modes.dom[b]
-            )
-
-
-@kernel
-def unified_anterpolate_2d_tab_c_kernel(
-    tx: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    ty: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    zero: T_val,
-    q_out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
-):
-    """Fast 1-recurrence-per-point Native-C 2D modal anterpolation."""
-    for b in q_out.dom:
-        for m0 in q_out.dom[b]:
-            q_out[b, m0] = zero
-        for lp in weights.dom[b]:
-            pid = box_pids[b, lp]
-            wp = weights[b, lp]
-            for m in q_out.dom[b]:
-                q_out[b, m] += wp * tx[pid, mode_ix[m]] * ty[pid, mode_iy[m]]
-
-
-@kernel
-def unified_interpolate_2d_tab_c_kernel(
-    tx: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    ty: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    k_smooth_zero: T_val,
-    u_modes: Arr[Fin[n_boxes], Fin[n_modes], T_val],
-    pot_out: Arr[Fin[n_boxes], bpts, T_val],
-):
-    """Fast 1-recurrence-per-point Native-C 2D modal interpolation."""
-    for b in pot_out.dom:
-        for lp in pot_out.dom[b]:
-            pid = box_pids[b, lp]
-            pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
-                u_modes[b, m] * tx[pid, mode_ix[m]] * ty[pid, mode_iy[m]]
-                for m in u_modes.dom[b]
-            )
-
-
-@kernel
-def unified_anterpolate_3d_tab_c_kernel(
-    tx: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    ty: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    tz: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iz: Arr[Fin[n_modes], Fin[q_ord]],
-    zero: T_val,
-    q_out: Arr[Fin[n_boxes], Fin[n_modes], T_val],
-):
-    """Fast 1-recurrence-per-point Native-C 3D modal anterpolation."""
-    for b in q_out.dom:
-        for m0 in q_out.dom[b]:
-            q_out[b, m0] = zero
-        for lp in weights.dom[b]:
-            pid = box_pids[b, lp]
-            wp = weights[b, lp]
-            for m in q_out.dom[b]:
-                q_out[b, m] += (
-                    wp
-                    * tx[pid, mode_ix[m]]
-                    * ty[pid, mode_iy[m]]
-                    * tz[pid, mode_iz[m]]
+            if dim == 1:
+                pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
+                    u_modes[b, m] * tabs[0, pid, modes[0, m]] for m in u_modes.dom[b]
                 )
-
-
-@kernel
-def unified_interpolate_3d_tab_c_kernel(
-    tx: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    ty: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    tz: Arr[Fin[n_pts], Fin[q_ord], T_val],
-    weights: Arr[Fin[n_boxes], bpts, T_val],
-    box_pids: Arr[Fin[n_boxes], bpts, Fin[n_pts]],
-    mode_ix: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iy: Arr[Fin[n_modes], Fin[q_ord]],
-    mode_iz: Arr[Fin[n_modes], Fin[q_ord]],
-    k_smooth_zero: T_val,
-    u_modes: Arr[Fin[n_boxes], Fin[n_modes], T_val],
-    pot_out: Arr[Fin[n_boxes], bpts, T_val],
-):
-    """Fast 1-recurrence-per-point Native-C 3D modal interpolation."""
-    for b in pot_out.dom:
-        for lp in pot_out.dom[b]:
-            pid = box_pids[b, lp]
-            pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
-                u_modes[b, m]
-                * tx[pid, mode_ix[m]]
-                * ty[pid, mode_iy[m]]
-                * tz[pid, mode_iz[m]]
-                for m in u_modes.dom[b]
-            )
-
-
-# ---------------------------------------------------------------------------
-# 2. B_d Canonical Orbit Gather / Scatter & Dense / Register-Tiled GEMM
-# ---------------------------------------------------------------------------
+            elif dim == 2:
+                pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
+                    u_modes[b, m]
+                    * tabs[0, pid, modes[0, m]]
+                    * tabs[1, pid, modes[1, m]]
+                    for m in u_modes.dom[b]
+                )
+            else:
+                pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
+                    u_modes[b, m]
+                    * tabs[0, pid, modes[0, m]]
+                    * tabs[1, pid, modes[1, m]]
+                    * tabs[2, pid, modes[2, m]]
+                    for m in u_modes.dom[b]
+                )
 
 
 @kernel
@@ -459,3 +298,29 @@ def unified_tiled_gemm_c_kernel(
                 for mi1 in acc.dom:
                     for ni1 in acc.dom[mi1]:
                         mat_c[g, mi1, gn * tile_n + ni1] = acc[mi1, ni1]
+
+
+unified_anterpolate_1d_kernel = unified_anterpolate_kernel.specialize(dim=1)
+unified_anterpolate_2d_kernel = unified_anterpolate_kernel.specialize(dim=2)
+unified_anterpolate_3d_kernel = unified_anterpolate_kernel.specialize(dim=3)
+unified_interpolate_1d_kernel = unified_interpolate_kernel.specialize(dim=1)
+unified_interpolate_2d_kernel = unified_interpolate_kernel.specialize(dim=2)
+unified_interpolate_3d_kernel = unified_interpolate_kernel.specialize(dim=3)
+unified_anterpolate_1d_tab_c_kernel = unified_anterpolate_tab_c_kernel.specialize(
+    dim=1
+)
+unified_anterpolate_2d_tab_c_kernel = unified_anterpolate_tab_c_kernel.specialize(
+    dim=2
+)
+unified_anterpolate_3d_tab_c_kernel = unified_anterpolate_tab_c_kernel.specialize(
+    dim=3
+)
+unified_interpolate_1d_tab_c_kernel = unified_interpolate_tab_c_kernel.specialize(
+    dim=1
+)
+unified_interpolate_2d_tab_c_kernel = unified_interpolate_tab_c_kernel.specialize(
+    dim=2
+)
+unified_interpolate_3d_tab_c_kernel = unified_interpolate_tab_c_kernel.specialize(
+    dim=3
+)
