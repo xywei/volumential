@@ -834,7 +834,6 @@ _INITIAL_SOLVER_CAPABILITIES: tuple[SolverCapability, ...] = (
         _P_AUTO32, ("pot", "grad"),
         "volumential.fmm.adaptive_native_fmm",
         "Pure-CPU adaptive 2D/3D point FMM with exact Lists 1-4.",
-        exclusions=(("helmholtz", 3),),
     ),
     _cap(
         "box_dmk", ("laplace", "yukawa"), (2, 3), _UA,

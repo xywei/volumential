@@ -112,7 +112,7 @@ def _eval_adaptive_fmm_numpy(
                 grad[:, :, t0_b:t1_b] += g_sub
     t_near1 = time.perf_counter()
 
-    # Far field via Lists 2, 3, 4
+    # Far field via Lists 2, 3, 4 (skip when all interactions are in List-1)
     timings: dict[str, float] = {
         "p2m_s": 0.0,
         "m2m_s": 0.0,
@@ -123,6 +123,14 @@ def _eval_adaptive_fmm_numpy(
         "l2p_s": 0.0,
         "near_list1_s": t_near1 - t_near0,
     }
+    has_far = (
+        tree.list2_boxes.size > 0
+        or tree.list3_boxes.size > 0
+        or tree.list4_boxes.size > 0
+    )
+    if not has_far:
+        return pot, grad, timings
+
     if dim == 2 and kernel == "laplace":
         _eval_lap2d_far_numpy(
             tree, q_soa, dip_soa, order, float(scale.real), pg, pot, grad, timings
@@ -141,6 +149,27 @@ def _eval_adaptive_fmm_numpy(
             grad,
             timings,
         )
+    elif kernel == "helmholtz":
+        from volumential.fmm.classical_kernels_native._numpy_eval_3d import (
+            _eval_fmm3d_far_np,
+        )
+
+        far_t = _eval_fmm3d_far_np(
+            tree,
+            q_soa,
+            dip_soa,
+            kernel="helmholtz",
+            order=order,
+            tol=tol,
+            kappa=0.0,
+            helmholtz_k=helmholtz_k,
+            scale=float(scale.real),
+            pg=pg,
+            pot=pot,
+            grad=grad,
+            hess=None,
+        )
+        timings.update(far_t)
     else:
         _eval_fmm3d_far_numpy(
             tree,

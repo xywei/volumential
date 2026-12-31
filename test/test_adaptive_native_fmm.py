@@ -399,11 +399,31 @@ def test_flat_arena_memory_budget_and_validation() -> None:
     with pytest.raises(ValueError, match="at least one of charges or dipoles"):
         adaptive_fmm_eval(src)
     with pytest.raises(ValueError, match="helmholtz"):
-        AdaptiveNativeFMM(src, kernel="helmholtz", helmholtz_k=1.0)
+        AdaptiveNativeFMM(src, kernel="helmholtz", helmholtz_k=0.0)
+    with pytest.raises(ValueError, match="helmholtz"):
+        AdaptiveNativeFMM(src, kernel="helmholtz", helmholtz_k=1.0 - 0.1j)
+    with pytest.raises(ValueError, match="helmholtz"):
+        AdaptiveNativeFMM(src, kernel="helmholtz", helmholtz_k=float("nan"))
     with pytest.raises(ValueError, match="kappa"):
         AdaptiveNativeFMM(src, kernel="yukawa", kappa=0.0)
+    with pytest.raises(ValueError, match="tol"):
+        AdaptiveNativeFMM(src, tol=0.5)
+    with pytest.raises(ValueError, match="tol"):
+        AdaptiveNativeFMM(src, tol=float("nan"))
     with pytest.raises(ValueError, match="pg"):
         AdaptiveNativeFMM(src).evaluate(charges=np.ones(500), pg=3)
+    with pytest.raises(ValueError, match="complex charges"):
+        AdaptiveNativeFMM(src, kernel="laplace").evaluate(
+            charges=np.ones(500, dtype=np.complex128)
+        )
+    with pytest.raises(ValueError, match="list3_p2p_threshold"):
+        AdaptiveNativeFMM(src).evaluate(
+            charges=np.ones(500), list3_p2p_threshold=-1
+        )
+    with pytest.raises(ValueError, match="finite"):
+        bad_src = src.copy()
+        bad_src[0, 0] = np.nan
+        AdaptiveNativeFMM(bad_src)
 
 
 def test_zero_legacy_native_c_and_raw_loopy_tokens() -> None:

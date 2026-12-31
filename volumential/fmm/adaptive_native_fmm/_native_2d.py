@@ -523,6 +523,14 @@ def _evaluate_lap2d_c_impl(
             _run_unpadded(ws["b_l1"], d)
         near_s += time.perf_counter() - t0
 
+        has_far = (
+            tree.list2_boxes.size > 0
+            or tree.list3_boxes.size > 0
+            or tree.list4_boxes.size > 0
+        )
+        if not has_far:
+            continue
+
         # 1. P2M
         t0 = time.perf_counter()
         if ws["b_p2m"] is not None:
@@ -790,6 +798,14 @@ def _evaluate_bessel2d_c_impl(
                 gyi_d,
             )
         near_s += time.perf_counter() - t0
+
+        has_far = (
+            tree.list2_boxes.size > 0
+            or tree.list3_boxes.size > 0
+            or tree.list4_boxes.size > 0
+        )
+        if not has_far:
+            continue
 
         mp_re = np.zeros((tree.n_boxes, n_m), dtype=np.float64)
         mp_im = np.zeros((tree.n_boxes, n_m), dtype=np.float64)
