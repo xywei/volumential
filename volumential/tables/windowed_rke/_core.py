@@ -351,17 +351,29 @@ def _make_remainder(
 
 
 def windowed_remainder_profile(
-    dim: int, zeta: complex, kr: _RadialProfile, w_scale: float, p_star: int
+    dim: int,
+    zeta: complex,
+    kernel_radial: _RadialProfile,
+    window_scale: float,
+    p_star: int,
 ) -> _RadialProfile:
     """Radial profile of smooth windowed remainder ``R(r)`` with limit at 0."""
-    return _make_remainder(dim, zeta, kr, w_scale, p_star, deriv=False)
+    return _make_remainder(
+        dim, zeta, kernel_radial, window_scale, p_star, deriv=False
+    )
 
 
 def windowed_deriv_remainder_profile(
-    dim: int, zeta: complex, kdr: _RadialProfile, w_scale: float, p_star: int
+    dim: int,
+    zeta: complex,
+    kernel_deriv_radial: _RadialProfile,
+    window_scale: float,
+    p_star: int,
 ) -> _RadialProfile:
     """Radial factor ``S(r) = R'(r) / r`` of the smooth remainder derivative."""
-    return _make_remainder(dim, zeta, kdr, w_scale, p_star, deriv=True)
+    return _make_remainder(
+        dim, zeta, kernel_deriv_radial, window_scale, p_star, deriv=True
+    )
 
 
 def _radial_kernel(dim: int, kind: str, p: float | complex, deriv: bool):
@@ -560,7 +572,8 @@ def _sep_setup(dim, q_order, h_in, theta_in, p_star, q_ord, d_ax, d_kind):
         )
     d_axis, dk = _req_deriv(dim, d_ax, d_kind)
     sc = (h / theta) ** 2 * (1.0 if dim == 2 else 1.0 / sqrt(np.pi))
-    sc *= (1.0 if dk == "target" else -1.0) / h if d_axis is not None else 1.0
+    if d_axis is not None:
+        sc = (sc * (1.0 if dk == "target" else -1.0)) / h
     return dim, q, p, order, h, theta, d_axis, sc
 
 
@@ -678,7 +691,7 @@ def _load_channel_data(
             and hashlib.sha256(sd.tobytes()).hexdigest() == str(ss.item())
         ):
             return sd
-    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+    except (OSError, TypeError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
         pass
     return None
 
@@ -729,8 +742,15 @@ def _build_or_load_channel_family(
         return base, ids, sd
     keys = list(groups)
     tgts = np.asarray([base.find_target_point(t, c) for c, t in keys], dtype=float)
+    import sys
+
     dk = None if d_axis is None else "target"
-    batch = separable_windowed_channel_family_batch(
+    pkg = sys.modules.get("volumential.tables.windowed_rke")
+    batch_fn = getattr(
+        pkg, "separable_windowed_channel_family_batch",
+        separable_windowed_channel_family_batch,
+    )
+    batch = batch_fn(
         tgts, dim=dim, q_order=q, source_box_extent=float(base.source_box_extent),
         window_theta=w_th, p_star=p_s, quadrature_order=h_ord,
         deriv_axis=d_axis, deriv_kind=dk,
@@ -1196,23 +1216,23 @@ def kernel_parameter_name(kernel: Any) -> str | None:
     return str(base.yukawa_lambda_name) if type(base) is sk.YukawaKernel else None
 
 
-def find_windowed_table(knl: Any, parameter: Any = None) -> WindowedTable | None:
+def find_windowed_table(kernel: Any, parameter: Any = None) -> WindowedTable | None:
     """Return the :class:`WindowedTable` spec for *kernel*, or *None*."""
     from volumential.kernels.free_space import maxwell_wave_number
 
-    base, da, dk = _unwrap_deriv(knl)
-    if kernel_parameter_name(knl) is None:
+    base, da, dk = _unwrap_deriv(kernel)
+    if kernel_parameter_name(kernel) is None:
         if da is not None:
             return None
-        fam, val = "Helmholtz", scalar_kernel_parameter(maxwell_wave_number(knl))
+        fam, val = "Helmholtz", scalar_kernel_parameter(maxwell_wave_number(kernel))
     else:
         fam = "Helmholtz" if hasattr(base, "helmholtz_k_name") else "Yukawa"
         val = scalar_kernel_parameter(parameter)
-    if val is None or knl.dim not in (2, 3) or (
-        da is not None and da not in range(knl.dim)
+    if val is None or kernel.dim not in (2, 3) or (
+        da is not None and da not in range(kernel.dim)
     ):
         return None
-    return WindowedTable(int(knl.dim), fam, val, deriv_axis=da, deriv_kind=dk)
+    return WindowedTable(int(kernel.dim), fam, val, deriv_axis=da, deriv_kind=dk)
 
 
 def assemble_windowed_table(

@@ -181,9 +181,14 @@ def _extract_structural_box_lists(
     )
     sat = bool(getattr(tree, "sources_are_targets", False))
     tm = sm if sat else _m("box_target_counts_nonchild", geom.is_leaf_mask == 1)
-    totm = (sm | spm) if sat else _m(
-        "box_target_counts_cumul", _ancestors_mask(tm, geom, include_seed=True)
-    )
+    if sat:
+        totm = sm | spm
+    else:
+        rtc = getattr(tree, "box_target_counts_cumul", None)
+        totm = (
+            _to_host_np(rtc, queue)[:nb] > 0
+            if rtc is not None else _ancestors_mask(tm, geom, include_seed=True)
+        )
     def _g(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         return _group_boxes_by_level(
             np.flatnonzero(m).astype(np.int32), b_levs, nlev

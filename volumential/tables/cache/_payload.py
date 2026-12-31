@@ -25,7 +25,9 @@ from volumential.tables import table as _tbl
 from volumential.tables.cache import _types as _t
 
 
-_CORRUPT_ERRS = (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile)
+_CORRUPT_ERRS = (
+    OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile, zlib.error,
+)
 _PAYLOAD_CORRUPT_ERRORS = _CORRUPT_ERRS
 _REQUIRED_ARRAYS = (
     "q_points", "mode_normalizers", "kernel_exterior_normalizers",
