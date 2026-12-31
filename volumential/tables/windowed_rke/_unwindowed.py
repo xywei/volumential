@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import warnings
 from pathlib import Path
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -32,7 +32,6 @@ from volumential.tables.identity.layout import (
     build_identity_table,
 )
 from volumential.tables.identity.legendre import accurate_gauss_rule
-from volumential.tables.identity.polyharmonic import HIGHEST_POWER
 from volumential.tables.windowed_rke._assembly import (
     _finalize_assembled_table,
     _load_channel_data,
@@ -53,6 +52,15 @@ from volumential.tables.windowed_rke._profiles import (
     _require_finite_positive,
     _require_integer,
 )
+from volumential.tables.windowed_rke._unwindowed_rule import (
+    MAX_UNWINDOWED_TERMS,
+    UNWINDOWED_SAFETY_FACTOR,
+    UnwindowedChoice,
+    _require_kernel_type,
+    choose_unwindowed_parameters,
+    unwindowed_a_priori_estimate,
+    unwindowed_theta_limit,
+)
 
 
 if TYPE_CHECKING:
@@ -63,10 +71,6 @@ if TYPE_CHECKING:
 
 
 _POWER_CACHE_FORMAT_VERSION = 1
-
-#: Largest number of stored terms: the identity tables go up to
-#: :data:`~volumential.tables.identity.polyharmonic.HIGHEST_POWER`.
-MAX_UNWINDOWED_TERMS = HIGHEST_POWER // 2 + 1
 
 #: Below this ``|parameter| r`` the remainder is summed as a series.
 _SERIES_SWITCH = 1.0
@@ -82,17 +86,8 @@ _ORDER_LADDER = (
 #: ``method`` in the certificate.
 UNWINDOWED_PROVENANCE_METHOD = "unwindowed_rke"
 
-#: ``(tolerance, largest theta)`` per dimension: up to that ``theta`` tables were
-#: compared with ones from the windowed assembly at a raised order, and in 2D with
-#: Duffy quadrature, at orders 3 and 4 and in 2D also 8.
-UNWINDOWED_THETA_LIMITS: Mapping[int, tuple[tuple[float, float], ...]] = (
-    MappingProxyType({
-        2: ((1.0e-12, 2.0), (1.0e-10, 8.0), (1.0e-8, 16.0)),
-        3: ((1.0e-12, 2.0), (1.0e-10, 8.0), (1.0e-8, 16.0)),
-    })
-)
-
-#: ``(largest theta, terms)``: the automatic number of stored terms.
+#: ``(largest theta, terms)``: the number of stored terms where the caller gives an
+#: order, or the a-priori rule has no answer.
 _AUTOMATIC_TERMS = ((2.0, 5), (4.0, 4), (math.inf, 3))
 
 #: Relative error at small ``theta``, which is that of the stored tables (1.2e-13
@@ -126,10 +121,7 @@ def _require_terms(p_star: Any) -> int:
 
 
 def _squared_parameter(kernel_type: str, theta: float) -> float:
-    if kernel_type not in ("Helmholtz", "Yukawa"):
-        raise NotImplementedError(
-            "unwindowed RKE assembly supports Helmholtz and Yukawa"
-        )
+    _require_kernel_type(kernel_type)
     return theta * theta if kernel_type == "Yukawa" else -theta * theta
 
 
@@ -359,19 +351,6 @@ def get_power_term_table(
 # {{{ assembly
 
 
-def unwindowed_theta_limit(dim: int, tolerance: float) -> float:
-    """Largest ``|parameter| * b`` assembled at *tolerance*; 0 if none is.
-
-    Read from ``UNWINDOWED_THETA_LIMITS``.
-    """
-    dim = _require_dimension(dim)
-    tolerance = _require_finite_positive("tolerance", tolerance)
-    return max(
-        (limit for tol, limit in UNWINDOWED_THETA_LIMITS[dim] if tol <= tolerance),
-        default=0.0,
-    )
-
-
 def _automatic_terms(theta: float) -> int:
     for largest, p_star in _AUTOMATIC_TERMS:
         if theta <= largest:
@@ -427,6 +406,223 @@ def _choose_remainder_order(
     )
 
 
+class _UnitValues(NamedTuple):
+    """Unit-box entries at one remainder order."""
+
+    order: int
+    remainder: np.ndarray
+    values: np.ndarray
+    largest: float
+    condition: float
+    rounding: float
+    quadrature: float = math.inf
+
+
+class _UnitSplit:
+    """The stored terms of a unit-box table and the remainder that is left."""
+
+    def __init__(
+        self,
+        base: NearFieldInteractionTable,
+        entry_ids: np.ndarray,
+        terms: np.ndarray,
+        coefficients: np.ndarray,
+        profile: _RadialProfile,
+        theta: float,
+        tolerance: float,
+        rounding_margin: float,
+    ) -> None:
+        self.base = base
+        self.entry_ids = entry_ids
+        self.terms = terms
+        self.coefficients = coefficients
+        self.profile = profile
+        self.theta = theta
+        self.tolerance = tolerance
+        self.rounding_margin = rounding_margin
+        self.term_sum = coefficients @ terms
+        self.peaks = np.max(np.abs(coefficients[:, None] * terms), axis=1)
+
+    def integrate(self, order: int, ids: np.ndarray) -> np.ndarray:
+        """The remainder's entries *ids* with *order* Gauss nodes per axis."""
+        return _smooth_remainder_entry_values(
+            self.base,
+            ids,
+            self.profile,
+            order,
+            gauss_rule=accurate_gauss_rule,
+            interpolate=False,
+        )
+
+    def assembled(self, order: int) -> _UnitValues:
+        """All entries, or an error where rounding alone exceeds the tolerance."""
+        remainder = self.integrate(order, self.entry_ids)
+        values = remainder + self.term_sum
+        if not np.all(np.isfinite(values)):
+            raise RuntimeError("unwindowed assembly produced non-finite entries")
+        largest = max(float(np.max(np.abs(values))), 1.0e-300)
+        condition = float(
+            (np.sum(self.peaks) + np.max(np.abs(remainder))) / largest
+        )
+        rounding = self.rounding_margin * (
+            _ROUNDING_FLOOR + _ROUNDING_PER_CONDITION * condition
+        )
+        if rounding > self.tolerance:
+            raise RKEWindowConditioningError(
+                f"rounding of about {rounding:.1e} expected from "
+                f"{self.coefficients.size} terms at theta = {self.theta:g} "
+                f"(condition {condition:.1e}), above the requested "
+                f"{self.tolerance:.1e}"
+            )
+        return _UnitValues(order, remainder, values, largest, condition, rounding)
+
+
+def _assemble_chosen(
+    split: _UnitSplit, probe: np.ndarray, order: int
+) -> _UnitValues | None:
+    """The table at the a-priori choice, or None if a higher order disagrees."""
+    try:
+        res = split.assembled(order)
+    except RKEWindowConditioningError:
+        return None
+    higher = split.integrate(
+        max(order + 2, -(-5 * order // 4)), split.entry_ids[probe]
+    )
+    change = float(np.max(np.abs(res.remainder[probe] - higher))) / res.largest
+    if change + res.rounding > split.tolerance:
+        return None
+    return res._replace(quadrature=change)
+
+
+def _assemble_searched(
+    split: _UnitSplit, probe: np.ndarray, order: int, margin: float
+) -> _UnitValues:
+    """The table at the lowest order from *order* on where the remainder settles."""
+    probe_ids = split.entry_ids[probe]
+    # the largest probed entry, at a low order, is a scale for the choice below
+    probed = split.integrate(16, probe_ids) + split.term_sum[probe]
+    scale = max(float(np.max(np.abs(probed))), 1.0e-300)
+    share = 0.25 * split.tolerance
+    while True:
+        order, change = _choose_remainder_order(
+            lambda n: split.integrate(n, probe_ids),
+            scale,
+            share / margin,
+            order,
+            repeats=1 if margin == 1.0 else 2,
+        )
+        res = split.assembled(order)
+        quadrature = margin * change
+        if quadrature + res.rounding <= split.tolerance:
+            return res._replace(quadrature=quadrature)
+        # rounding takes more than three quarters: a higher order
+        share = min(split.tolerance - res.rounding, 0.5 * share)
+
+
+def _assemble_given(split: _UnitSplit, order: int) -> _UnitValues:
+    """The table at the caller's order, compared with a higher one."""
+    res = split.assembled(order)
+    # every entry: an order too low for the source modes fails far away first
+    higher = split.integrate(max(order + 8, order * 3 // 2), split.entry_ids)
+    change = float(np.max(np.abs(res.remainder - higher)))
+    quadrature = _CALLER_MARGIN * change / res.largest
+    if quadrature + res.rounding > split.tolerance:
+        raise RKEQuadratureError(
+            f"an error of about {quadrature:.1e} expected from order {order} "
+            f"and {res.rounding:.1e} from rounding, together above the requested "
+            f"{split.tolerance:.1e}"
+        )
+    return res._replace(quadrature=quadrature)
+
+
+def _chosen_a_priori(
+    dim: int, kernel_type: str, q_order: int, theta: float, tolerance: float
+) -> UnwindowedChoice | None:
+    """The a-priori choice, or None where the rule has no answer."""
+    try:
+        return choose_unwindowed_parameters(
+            dim, kernel_type, q_order, theta, tolerance
+        )
+    except RKEParameterRangeError:
+        return None
+
+
+def _a_priori_estimate_or_none(
+    dim: int, kernel_type: str, q_order: int, theta: float, p: int, order: int
+) -> float | None:
+    """The a-priori estimate, or None outside the range where it was measured."""
+    try:
+        return unwindowed_a_priori_estimate(
+            dim, kernel_type, q_order, theta, p, order
+        )
+    except RKEParameterRangeError:
+        return None
+
+
+def _warn_of_an_expected_miss(
+    dim: int,
+    kernel_type: str,
+    q_order: int,
+    theta: float,
+    tolerance: float,
+    p: int,
+    order: int | None,
+) -> None:
+    """Warn if the caller's settings are estimated to miss *tolerance*."""
+    highest = _ORDER_LADDER[-1]
+    estimate = _a_priori_estimate_or_none(
+        dim, kernel_type, q_order, theta, p, highest if order is None else order
+    )
+    if estimate is None or estimate <= tolerance:
+        return
+    choice = _chosen_a_priori(dim, kernel_type, q_order, theta, tolerance)
+    advice = (
+        "no setting is known to reach it"
+        if choice is None
+        else f"p_star={choice.p_star} and smooth_quad_order="
+        f"{choice.smooth_quad_order} should reach it"
+    )
+    at_order = "at any order" if order is None else f"at smooth_quad_order={order}"
+    settings = f"{p} stored terms {at_order} and theta = {theta:g}"
+    warnings.warn(
+        f"an error of {estimate:.1e} is estimated for {settings}, above the "
+        f"requested {tolerance:.1e}; {advice}"
+        if math.isfinite(estimate)
+        else f"no error estimate for {settings}: the order is too low for one, and "
+        f"may miss the requested {tolerance:.1e}; {advice}",
+        stacklevel=3,
+    )
+
+
+def unwindowed_table_provenance(certificate: Mapping[str, Any]) -> dict[str, Any]:
+    """The scalars of an unwindowed table's certificate, for its cache record.
+
+    Pass them as ``provenance`` to
+    :meth:`~volumential.tables.cache.NearFieldInteractionTableManager.register_external_table`.
+    A table loaded from the record has them as attributes named
+    ``provenance_<key>``, as the assembled one has.  Among them are the error
+    figures ``error_estimate``, ``a_priori_estimate`` and ``a_priori_safety_factor``.
+    The last two are left out where the a-priori estimate was not measured.
+    """
+    keys = (
+        "method",
+        "kernel_type",
+        "parameter",
+        "theta",
+        "tolerance",
+        "p_star",
+        "smooth_quad_order",
+        "setting_source",
+        "condition_number",
+        "quadrature_estimate",
+        "rounding_estimate",
+        "error_estimate",
+        "a_priori_estimate",
+        "a_priori_safety_factor",
+    )
+    return {k: certificate[k] for k in keys if certificate[k] is not None}
+
+
 def assemble_unwindowed_parameterized_table(
     cache_path: str | pathlib.Path,
     dim: int,
@@ -461,13 +657,18 @@ def assemble_unwindowed_parameterized_table(
 
     :arg tolerance: requested error of an entry relative to the largest entry of
         the table.
-    :arg p_star: number of stored terms, at most ``MAX_UNWINDOWED_TERMS``; by
-        default chosen from ``theta``.
-    :arg smooth_quad_order: Gauss nodes per axis for the remainder; by default
-        raised until the entries of targets in and next to the source box stop
-        changing at a quarter of *tolerance*, or less where rounding takes up
-        more of it.  A given order is compared with a higher one on every entry,
-        which costs more than the assembly itself.
+    :arg p_star: number of stored terms, at most ``MAX_UNWINDOWED_TERMS``.
+    :arg smooth_quad_order: Gauss nodes per axis for the remainder.  A given order
+        is compared with a higher one on every entry, which costs more than the
+        assembly itself.
+
+        Without *p_star* and *smooth_quad_order* both come from
+        :func:`~volumential.tables.windowed_rke.choose_unwindowed_parameters`, and
+        the entries of targets in and next to the source box are compared with
+        those of a higher order.  Where that rule has no answer, or the comparison
+        does not confirm it, and with a given *p_star*, the order is raised until
+        those entries stop changing at a quarter of *tolerance*, or less where
+        rounding takes up more of it.
     :returns: the table and its certificate, a :class:`dict` with the keys of the
         windowed one that apply, and with
 
@@ -482,9 +683,22 @@ def assemble_unwindowed_parameterized_table(
             relative to the largest entry of the table: the change of the
             remainder between orders, the rounding expected from
             ``condition_number``, and their sum, which is at most *tolerance* in
-            every table returned.  With another *p_star* than the automatic one
-            both are doubled, with a given *smooth_quad_order* the first.  The sum
-            is an estimate, not a bound.
+            every table returned.  With a given *p_star* other than the one used
+            for *theta* by default both are doubled, with a given
+            *smooth_quad_order* the first.  The sum is an estimate, not a bound.
+        ``a_priori_estimate``, ``a_priori_safety_factor``
+            :func:`~volumential.tables.windowed_rke.unwindowed_a_priori_estimate` for
+            the settings used, and
+            ``UNWINDOWED_SAFETY_FACTOR``.  In
+            every table measured the error was below their product, which is not a
+            proved bound either.  None outside the range of that estimate.
+        ``setting_source``
+            ``"rule"``, ``"search"`` or ``"caller"``: where the settings are from.
+
+        The table has the scalars among them as ``provenance_`` attributes, and
+        :func:`~volumential.tables.windowed_rke.unwindowed_table_provenance` gives
+        them to the table manager.  A :class:`UserWarning` says if settings of the
+        caller are estimated to miss *tolerance* before anything is assembled.
 
     :raises RKEParameterRangeError: if ``theta`` is above the limit.
     :raises RKEWindowConditioningError: if ``rounding_estimate`` is above
@@ -494,6 +708,11 @@ def assemble_unwindowed_parameterized_table(
     """
     dim, q_order = _require_dim_q_order(dim, q_order)
     level = _require_integer("source_box_level", source_box_level, minimum=0)
+    if np.iscomplexobj(parameter) and np.any(np.imag(parameter) != 0.0):
+        raise ValueError(
+            f"the unwindowed assembly takes real parameters, got {parameter!r}: use "
+            "the windowed assembly"
+        )
     parameter = _require_finite_positive("parameter", parameter)
     tolerance = _require_finite_positive("tolerance", tolerance)
     extent = _box_extent(root_extent, level)
@@ -505,103 +724,76 @@ def assemble_unwindowed_parameterized_table(
             f"local parameter theta = {theta:g} exceeds {limit:g}, the largest one "
             f"assembled without a window to {tolerance:.1e} in {dim}D"
         )
-    automatic = _automatic_terms(theta)
-    p = automatic if p_star is None else _require_terms(p_star)
+    if p_star is not None:
+        p_star = _require_terms(p_star)
     if smooth_quad_order is not None:
         smooth_quad_order = _require_integer(
             "smooth_quad_order", smooth_quad_order, minimum=1
         )
+    choice = None
+    if p_star is None and smooth_quad_order is None:
+        choice = _chosen_a_priori(dim, kernel_type, q_order, theta, tolerance)
+    else:
+        _warn_of_an_expected_miss(
+            dim,
+            kernel_type,
+            q_order,
+            theta,
+            tolerance,
+            _automatic_terms(theta) if p_star is None else p_star,
+            smooth_quad_order,
+        )
 
     base, entry_ids = _unit_skeleton(dim, q_order)
-    terms = np.stack([
-        _build_or_load_power_term(
-            cache_path,
+    stored: dict[int, np.ndarray] = {}
+
+    def split(p: int, rounding_margin: float = 1.0) -> _UnitSplit:
+        for m in range(p):
+            if m not in stored:
+                stored[m] = _build_or_load_power_term(
+                    cache_path,
+                    base,
+                    entry_ids,
+                    _term_name(dim, m),
+                    force_recompute=force_term_recompute,
+                )
+        return _UnitSplit(
             base,
             entry_ids,
-            _term_name(dim, m),
-            force_recompute=force_term_recompute,
-        )
-        for m in range(p)
-    ])
-    coefficients = unwindowed_coefficients(dim, kernel_type, theta, p)
-    term_sum = coefficients @ terms
-    profile = unwindowed_remainder_profile(dim, kernel_type, theta, p)
-
-    def integrate(order: int, ids: np.ndarray) -> np.ndarray:
-        return _smooth_remainder_entry_values(
-            base,
-            ids,
-            profile,
-            order,
-            gauss_rule=accurate_gauss_rule,
-            interpolate=False,
+            np.stack([stored[m] for m in range(p)]),
+            unwindowed_coefficients(dim, kernel_type, theta, p),
+            unwindowed_remainder_profile(dim, kernel_type, theta, p),
+            theta,
+            tolerance,
+            rounding_margin,
         )
 
     probe = _probe_positions(base, entry_ids)
-    probe_ids = entry_ids[probe]
-    # the largest probed entry, at a low order, is a scale for the choice below
-    scale = max(
-        float(np.max(np.abs(integrate(16, probe_ids) + term_sum[probe]))), 1.0e-300
+    source, parts, result = "rule", None, None
+    if choice is not None:
+        parts = split(choice.p_star)
+        result = _assemble_chosen(parts, probe, choice.smooth_quad_order)
+    if parts is None or result is None:
+        automatic = _automatic_terms(theta)
+        p = automatic if p_star is None else p_star
+        margin = 1.0 if p == automatic else _CALLER_MARGIN
+        parts = split(p, margin)
+        if smooth_quad_order is None:
+            source = "search" if p_star is None else "caller"
+            result = _assemble_searched(parts, probe, q_order + 2, margin)
+        else:
+            source = "caller"
+            result = _assemble_given(parts, smooth_quad_order)
+    p = int(parts.coefficients.size)
+    a_priori = _a_priori_estimate_or_none(
+        dim, kernel_type, q_order, theta, p, result.order
     )
-    own_terms = p != automatic
-    rounding_margin = _CALLER_MARGIN if own_terms else 1.0
-
-    def assembled(order: int) -> tuple[np.ndarray, np.ndarray, float, float]:
-        """Remainder, unit-box entries, their largest value and the condition."""
-        remainder = integrate(order, entry_ids)
-        unit_values = remainder + term_sum
-        if not np.all(np.isfinite(unit_values)):
-            raise RuntimeError("unwindowed assembly produced non-finite entries")
-        largest = max(float(np.max(np.abs(unit_values))), 1.0e-300)
-        condition = float(
-            (np.sum(peaks) + np.max(np.abs(remainder))) / largest
-        )
-        return remainder, unit_values, largest, condition
-
-    def rounding_estimate(condition: float) -> float:
-        rounding = rounding_margin * (
-            _ROUNDING_FLOOR + _ROUNDING_PER_CONDITION * condition
-        )
-        if rounding > tolerance:
-            raise RKEWindowConditioningError(
-                f"rounding of about {rounding:.1e} expected from {p} terms at theta "
-                f"= {theta:g} (condition {condition:.1e}), above the requested "
-                f"{tolerance:.1e}"
-            )
-        return rounding
-
-    peaks = np.max(np.abs(coefficients[:, None] * terms), axis=1)
-    if smooth_quad_order is None:
-        margin = _CALLER_MARGIN if own_terms else 1.0
-        order, share = q_order + 2, 0.25 * tolerance
-        while True:
-            order, change = _choose_remainder_order(
-                lambda n: integrate(n, probe_ids),
-                scale,
-                share / margin,
-                order,
-                repeats=2 if own_terms else 1,
-            )
-            quadrature = margin * change
-            remainder, unit_values, largest, condition = assembled(order)
-            rounding = rounding_estimate(condition)
-            if quadrature + rounding <= tolerance:
-                break
-            # rounding takes more than three quarters: a higher order
-            share = min(tolerance - rounding, 0.5 * share)
-    else:
-        order = smooth_quad_order
-        remainder, unit_values, largest, condition = assembled(order)
-        # every entry: an order too low for the source modes fails far away first
-        change = remainder - integrate(max(order + 8, order * 3 // 2), entry_ids)
-        quadrature = _CALLER_MARGIN * float(np.max(np.abs(change))) / largest
-        rounding = rounding_estimate(condition)
-        if quadrature + rounding > tolerance:
-            raise RKEQuadratureError(
-                f"an error of about {quadrature:.1e} expected from order {order} "
-                f"and {rounding:.1e} from rounding, together above the requested "
-                f"{tolerance:.1e}"
-            )
+    if a_priori is not None and not math.isfinite(a_priori):
+        a_priori = None  # an order of the caller's too low for the estimate
+    order, quadrature, rounding = result.order, result.quadrature, result.rounding
+    remainder, unit_values = result.remainder, result.values
+    largest, condition = result.largest, result.condition
+    coefficients, terms, peaks = parts.coefficients, parts.terms, parts.peaks
     remainder_peak = float(np.max(np.abs(remainder)))
     cancellation = float(
         np.max(np.abs(coefficients) @ np.abs(terms)) / largest
@@ -644,12 +836,19 @@ def assemble_unwindowed_parameterized_table(
         "quadrature_estimate": quadrature,
         "rounding_estimate": rounding,
         "error_estimate": quadrature + rounding,
+        "a_priori_estimate": a_priori,
+        "a_priori_safety_factor": (
+            None if a_priori is None else UNWINDOWED_SAFETY_FACTOR
+        ),
+        "setting_source": source,
         "truncation_tail_bound": 0.0,
         "assembled_max_abs_imag": float(
             area_scale * np.max(np.abs(np.imag(unit_values)))
         ),
         "channel_builder": "identity",
     }
+    for key, value in unwindowed_table_provenance(cert).items():
+        setattr(table, f"provenance_{key}", value)
     return table, cert
 
 

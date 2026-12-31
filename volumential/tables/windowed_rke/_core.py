@@ -63,7 +63,7 @@ def _req_int(
 ) -> int:
     try:
         ival = int(value) if not isinstance(value, (bool, np.bool_)) else None
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be an integer, got {value!r}") from exc
     if ival is None or ival != value or ival < minimum or (
         maximum is not None and ival > maximum

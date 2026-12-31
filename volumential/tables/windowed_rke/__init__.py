@@ -34,13 +34,23 @@ from volumential.tables.windowed_rke._core import (
     windowed_remainder_profile,
 )
 from volumential.tables.windowed_rke._unwindowed import (
-    MAX_UNWINDOWED_TERMS,
     UNWINDOWED_PROVENANCE_METHOD,
-    UNWINDOWED_THETA_LIMITS,
     assemble_unwindowed_parameterized_table,
     get_power_term_table,
     unwindowed_coefficients,
     unwindowed_remainder_profile,
+    unwindowed_table_provenance,
+)
+from volumential.tables.windowed_rke._unwindowed_rule import (
+    MAX_UNWINDOWED_TERMS,
+    UNWINDOWED_RULE_MAX_THETA,
+    UNWINDOWED_RULE_ORDERS,
+    UNWINDOWED_SAFETY_FACTOR,
+    UNWINDOWED_SMALLEST_TOLERANCE,
+    UNWINDOWED_THETA_LIMITS,
+    UnwindowedChoice,
+    choose_unwindowed_parameters,
+    unwindowed_a_priori_estimate,
     unwindowed_theta_limit,
 )
 
@@ -48,18 +58,22 @@ from volumential.tables.windowed_rke._unwindowed import (
 __all__ = [
     "AUTOMATIC_WINDOW_THETA", "MAX_AUTOMATIC_WINDOWED_ORDER",
     "MAX_UNWINDOWED_TERMS", "UNWINDOWED_PROVENANCE_METHOD",
+    "UNWINDOWED_RULE_MAX_THETA", "UNWINDOWED_RULE_ORDERS",
+    "UNWINDOWED_SAFETY_FACTOR", "UNWINDOWED_SMALLEST_TOLERANCE",
     "UNWINDOWED_THETA_LIMITS", "WINDOWED_PROVENANCE_METHOD",
     "WINDOW_COVERAGE_RELATIVE_TOLERANCE", "RKEAssemblyError",
     "RKEParameterRangeError", "RKEQuadratureError", "RKEWindowConditioningError",
-    "RKEWindowCoverageError", "WindowedTable",
+    "RKEWindowCoverageError", "UnwindowedChoice", "WindowedTable",
     "assemble_unwindowed_parameterized_table", "assemble_windowed_damped_table",
     "assemble_windowed_parameterized_table", "assemble_windowed_table",
-    "build_windowed_table", "damped_kernel_deriv_radial", "damped_kernel_radial",
+    "build_windowed_table", "choose_unwindowed_parameters",
+    "damped_kernel_deriv_radial", "damped_kernel_radial",
     "find_windowed_table", "get_power_term_table", "get_windowed_channel_table",
     "kernel_parameter_name", "scalar_kernel_parameter",
     "separable_windowed_channel_entries",
-    "separable_windowed_channel_family_batch", "unwindowed_coefficients",
-    "unwindowed_remainder_profile", "unwindowed_theta_limit",
+    "separable_windowed_channel_family_batch", "unwindowed_a_priori_estimate",
+    "unwindowed_coefficients", "unwindowed_remainder_profile",
+    "unwindowed_table_provenance", "unwindowed_theta_limit",
     "windowed_channel_profile", "windowed_deriv_remainder_profile",
     "windowed_remainder_profile",
 ]
