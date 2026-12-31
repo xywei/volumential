@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -121,6 +123,74 @@ def redheffer_star(
     return RedhefferScattering(q11=r11, q12=r12, q21=r21, q22=r22)
 
 
+def redheffer_power_table(
+    step: RedhefferScattering,
+    n_levels: int,
+) -> tuple[list[RedhefferScattering], RedhefferScattering, int]:
+    """Build dyadic powers of ``step`` and their composed product for ``n_levels``.
+
+    Parameters:
+        step: Single-level :class:`RedhefferScattering` map.
+        n_levels: Positive integer number of dyadic levels to compose.
+
+    Returns:
+        Tuple ``(q_pows, q_acc, n_stars)`` where ``q_pows[b] = step**(2**b)``,
+        ``q_acc = step**n_levels``, and ``n_stars`` counts star products used.
+    """
+    if n_levels < 1:
+        raise ValueError(f"n_levels must be >= 1, got {n_levels}")
+    q_pows = [step]
+    n_stars = 0
+    for _ in range(math.floor(math.log2(n_levels))):
+        q_pows.append(redheffer_star(q_pows[-1], q_pows[-1]))
+        n_stars += 1
+    q_acc: RedhefferScattering | None = None
+    kk = int(n_levels)
+    bb = 0
+    while kk > 0:
+        if kk & 1:
+            if q_acc is None:
+                q_acc = q_pows[bb]
+            else:
+                q_acc = redheffer_star(q_acc, q_pows[bb])
+                n_stars += 1
+        kk >>= 1
+        bb += 1
+    assert q_acc is not None
+    return q_pows, q_acc, n_stars
+
+
+def redheffer_apply_level(
+    m_lvl: int,
+    r_base: np.ndarray,
+    q_pows: Sequence[RedhefferScattering],
+) -> np.ndarray:
+    """Apply ``m_lvl`` Redheffer steps to ``r_base`` using precomputed ``q_pows``.
+
+    Parameters:
+        m_lvl: Non-negative dyadic level count.
+        r_base: Base compressed inverse matrix.
+        q_pows: Sequence of dyadic powers ``step**(2**b)``.
+
+    Returns:
+        Compressed inverse matrix at level ``m_lvl``.
+    """
+    if m_lvl == 0:
+        return r_base
+    q_acc: RedhefferScattering | None = None
+    kk = int(m_lvl)
+    bb = 0
+    while kk > 0:
+        if kk & 1:
+            q_acc = (
+                q_pows[bb] if q_acc is None else redheffer_star(q_acc, q_pows[bb])
+            )
+        kk >>= 1
+        bb += 1
+    assert q_acc is not None
+    return redheffer_apply(q_acc, r_base)
+
+
 def redheffer_power(
     step: RedhefferScattering,
     n_levels: int,
@@ -137,19 +207,8 @@ def redheffer_power(
     Returns:
         Composite :class:`RedhefferScattering` map for ``n_levels`` steps.
     """
-    if n_levels < 1:
-        raise ValueError(f"n_levels must be >= 1, got {n_levels}")
-    result: RedhefferScattering | None = None
-    base = step
-    k = int(n_levels)
-    while k > 0:
-        if k & 1:
-            result = base if result is None else redheffer_star(result, base)
-        k >>= 1
-        if k > 0:
-            base = redheffer_star(base, base)
-    assert result is not None
-    return result
+    _, q_acc, _ = redheffer_power_table(step, n_levels)
+    return q_acc
 
 
 def redheffer_apply(

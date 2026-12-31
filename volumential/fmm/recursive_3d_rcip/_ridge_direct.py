@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 
 import numpy as np
-from scipy.sparse.linalg import gmres
 
 from volumential.fmm.recursive_3d_rcip.edge_geometry import (
     RecursiveRCIP3DEdgeResult,
@@ -15,6 +15,7 @@ from volumential.fmm.recursive_3d_rcip.edge_geometry import (
     compute_ridge_equivalent_fine_matvecs,
 )
 from volumential.fmm.recursive_3d_rcip.primitives import (
+    _run_gmres_rhs,
     barycentric_lagrange_matrix,
     dlp_kernel_3d_split,
     free_space_green_3d,
@@ -148,9 +149,7 @@ def _assemble_ridge_panel_batched(
             )
             delta_phi = min(0.5 * math.pi, max(min_d_global / r_eff, 1e-11))
             nq_phi = (
-                max(64, 3 * n_phi)
-                if delta_phi < 5e-2
-                else max(52, 2 * n_phi + 12)
+                max(64, 3 * n_phi) if delta_phi < 5e-2 else max(52, 2 * n_phi + 12)
             )
             dphi, wphi = sinh_quad_1d(-math.pi, math.pi, 0.0, delta_phi, nq_phi)
             l_phi = trigonometric_interp_matrix(n_phi, dphi)
@@ -233,6 +232,245 @@ def _assemble_ridge_panel_batched(
     return k_mat.reshape(n_phi * n_ut, n_phi * p_u)
 
 
+def _assemble_ridge_shell_block_fast(
+    surf: VariableDihedralRidge3D,
+    ua_t: float,
+    ub_t: float,
+    ua_s: float,
+    ub_s: float,
+    p_u: int,
+    n_phi: int,
+    phi_nodes: np.ndarray,
+    pde: str,
+    param: float,
+    *,
+    same: bool = False,
+    adj: bool = False,
+) -> np.ndarray:
+    """Assemble a 2-cap ridge shell block with a fast smooth well-separated path."""
+    u_t, _ = gl_panel(p_u, ua_t, ub_t)
+    if not same and not adj:
+        sy = surf.radius * math.hypot(1.0, surf.slope_mean)
+        du_s = ub_s - ua_s
+        dist_u = min(abs(ua_t - ub_s), abs(ub_t - ua_s))
+        d_phys = dist_u * sy
+        dphi_grid = 2.0 * math.pi / n_phi
+        r_eff = max(surf.radius * (1.0 - 0.5 * (ua_s + ub_s)), 0.05 * surf.radius)
+        if d_phys >= 2.0 * sy * du_s and d_phys >= 3.0 * r_eff * dphi_grid:
+            u_s, w_s = gl_panel(p_u, ua_s, ub_s)
+            pp_t, uu_t = np.meshgrid(phi_nodes, u_t, indexing="ij")
+            pp_s, uu_s = np.meshgrid(phi_nodes, u_s, indexing="ij")
+            w_2d = dphi_grid * w_s[None, :]
+            pos_t_list = [
+                surf.eval_surface(cap, pp_t, uu_t)[0].reshape(-1, 3)
+                for cap in (+1, -1)
+            ]
+            src_list = [surf.eval_surface(cap, pp_s, uu_s) for cap in (+1, -1)]
+            return np.block(
+                [
+                    [
+                        dlp_kernel_3d_split(
+                            pt[:, None, :],
+                            ps.reshape(-1, 3)[None, :, :],
+                            ns.reshape(-1, 3)[None, :, :],
+                            1.0,
+                            pde,
+                            param,
+                            "full",
+                        )
+                        * (js_arr * w_2d).reshape(1, -1)
+                        for ps, ns, js_arr in src_list
+                    ]
+                    for pt in pos_t_list
+                ]
+            )
+
+    caps = (+1, -1)
+    return np.block(
+        [
+            [
+                _assemble_ridge_panel_batched(
+                    surf,
+                    ct,
+                    u_t,
+                    cs,
+                    ua_s,
+                    ub_s,
+                    p_u,
+                    n_phi,
+                    pde,
+                    param,
+                    same=(same and ct == cs),
+                    adj=((same or adj) if ct != cs else adj),
+                )
+                for cs in caps
+            ]
+            for ct in caps
+        ]
+    )
+
+
+def _eval_ridge_shells_close_batch(
+    surf: VariableDihedralRidge3D,
+    fine_shells_batch: Sequence[tuple[float, float, np.ndarray]],
+    n_phi: int,
+    p_u: int,
+    targets: np.ndarray,
+    pde: str,
+    param: float,
+) -> np.ndarray:
+    """Evaluate 3D ridge double-layer potentials for batched densities at once.
+
+    Computes the projected 2D Newton closest-point search, ``sinh`` quadrature,
+    and 3D kernel evaluation once per target-shell pair and contracts against
+    all ``n_rhs`` density vectors simultaneously.
+
+    Parameters:
+        surf: :class:`VariableDihedralRidge3D` surface geometry.
+        fine_shells_batch: Sequence of ``(ua, ub, sig_batch)`` where
+            ``sig_batch`` has shape ``(n_rhs, 2 * n_phi * p_u)``.
+        n_phi: Azimuthal station count.
+        p_u: Across-edge Gauss-Legendre order per panel.
+        targets: Target coordinates of shape ``(n_targets, 3)``.
+        pde: One of ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
+        param: PDE parameter.
+
+    Returns:
+        Array of shape ``(n_rhs, n_targets)`` containing evaluated potentials.
+    """
+    dtype = np.complex128 if pde == "helmholtz" else np.float64
+    pts = np.atleast_2d(np.asarray(targets, dtype=float))
+    n_rhs = int(fine_shells_batch[0][2].shape[0])
+    vals = np.zeros((n_rhs, len(pts)), dtype=dtype)
+    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
+    dphi_grid = 2.0 * math.pi / n_phi
+    sy = surf.radius * math.hypot(1.0, surf.slope_mean)
+    phi_inits = np.arctan2(pts[:, 1], pts[:, 0])
+
+    for ua, ub, sig_batch in fine_shells_batch:
+        sig2 = sig_batch.reshape(n_rhs, 2, n_phi, p_u)
+        un, wn = gl_panel(p_u, ua, ub)
+        du = ub - ua
+        u_cand = np.concatenate([[ua], un, [ub]])
+        pp_grid, uu_grid = np.meshgrid(phi_nodes, un, indexing="ij")
+        w_grid = dphi_grid * wn[None, :]
+        r_eff = max(surf.radius * (1.0 - 0.5 * (ua + ub)), 0.05 * surf.radius)
+        far_thresh = max(3.5 * sy * du, 3.0 * r_eff * dphi_grid)
+
+        for ic, cap in enumerate((+1, -1)):
+            pos_g, nrm_g, jac_g = surf.eval_surface(cap, pp_grid, uu_grid)
+            pos_flat = pos_g.reshape(-1, 3)
+            nrm_flat = nrm_g.reshape(-1, 3)
+            wj_flat = (jac_g * w_grid).reshape(-1)
+            sig_ic = sig2[:, ic, :, :]
+            wsig_mat = sig_ic.reshape(n_rhs, -1) * wj_flat[None, :]
+
+            for it, x_tgt in enumerate(pts):
+                if (
+                    float(np.min(np.linalg.norm(pos_flat - x_tgt[None, :], axis=-1)))
+                    > far_thresh
+                ):
+                    kv = dlp_kernel_3d_split(
+                        x_tgt[None, :], pos_flat, nrm_flat, 1.0, pde, param, "full"
+                    )
+                    vals[:, it] += wsig_mat @ kv
+                    continue
+
+                phi_t_init = float(phi_inits[it])
+                p_cand, _, _ = surf.eval_surface(
+                    cap, np.full_like(u_cand, phi_t_init), u_cand
+                )
+                cand_dists = np.linalg.norm(p_cand - x_tgt[None, :], axis=-1)
+                idx_c = int(np.argmin(cand_dists))
+                u_cl = float(u_cand[idx_c])
+                min_d = float(cand_dists[idx_c])
+                phi_cl = phi_t_init
+                eps_p = 1e-6
+
+                if min_d < 2.5 * sy * du:
+                    eps_u = 1e-6 * du
+                    for _ in range(10):
+                        p0, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl]), np.array([u_cl])
+                        )
+                        pp1, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl + eps_p]), np.array([u_cl])
+                        )
+                        pp0, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl - eps_p]), np.array([u_cl])
+                        )
+                        u_p = min(ub, u_cl + eps_u)
+                        u_m = max(ua, u_cl - eps_u)
+                        pu1, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl]), np.array([u_p])
+                        )
+                        pu0, _, _ = surf.eval_surface(
+                            cap, np.array([phi_cl]), np.array([u_m])
+                        )
+                        jp = (pp1[0] - pp0[0]) / (2.0 * eps_p)
+                        ju = (pu1[0] - pu0[0]) / max(u_p - u_m, 1e-30)
+                        rv = x_tgt - p0[0]
+                        g11 = float(np.dot(jp, jp)) + 1e-18
+                        g12 = float(np.dot(jp, ju))
+                        g22 = float(np.dot(ju, ju)) + 1e-18
+                        b1 = float(np.dot(jp, rv))
+                        b2 = float(np.dot(ju, rv))
+                        det = max(g11 * g22 - g12 * g12, 1e-30)
+                        dp_s = (g22 * b1 - g12 * b2) / det
+                        du_s = (-g12 * b1 + g11 * b2) / det
+                        phi_cl += float(np.clip(dp_s, -0.2, 0.2))
+                        u_cl = float(np.clip(u_cl + du_s, ua, ub))
+                        if abs(dp_s) < 1e-13 and abs(du_s) < 1e-13 * du:
+                            break
+                    p_cl, _, _ = surf.eval_surface(
+                        cap, np.array([phi_cl]), np.array([u_cl])
+                    )
+                    min_d = float(np.linalg.norm(x_tgt - p_cl[0]))
+
+                sp = max(surf.radius * (1.0 - u_cl), 0.05 * surf.radius)
+                delta_phi = min(0.5 * math.pi, max(min_d / sp, 1e-13))
+                nq_phi = (
+                    max(160, 5 * n_phi)
+                    if delta_phi < 1e-6
+                    else (
+                        max(128, 4 * n_phi)
+                        if delta_phi < 1e-4
+                        else max(72, 2 * n_phi + 16)
+                    )
+                )
+                dphi, wphi = sinh_quad_1d(-math.pi, math.pi, 0.0, delta_phi, nq_phi)
+                phi_q_1d = phi_cl + dphi
+                l_phi = trigonometric_interp_matrix(n_phi, phi_q_1d)
+                if min_d < 2.0 * sy * du:
+                    nq_u = (
+                        48
+                        if min_d < 1e-3 * sy * du
+                        else (40 if min_d < 0.2 * sy * du else 28)
+                    )
+                    uq, wuq = sinh_quad_1d(
+                        ua, ub, u_cl, max(min_d / sy, 1e-13 * du), nq_u
+                    )
+                    l_u = barycentric_lagrange_matrix(un, uq)
+                else:
+                    uq, wuq = un, wn
+                    l_u = None
+                pp, uu = np.meshgrid(phi_q_1d, uq, indexing="ij")
+                pos_s, nrm_s, jac_s = surf.eval_surface(cap, pp, uu)
+                kv_w = (
+                    dlp_kernel_3d_split(
+                        x_tgt[None, None, :], pos_s, nrm_s, 1.0, pde, param, "full"
+                    )
+                    * jac_s
+                    * wphi[:, None]
+                    * wuq[None, :]
+                )
+                panel_w = (
+                    (l_phi.T @ kv_w @ l_u) if l_u is not None else (l_phi.T @ kv_w)
+                )
+                vals[:, it] += np.einsum("rjk,jk->r", sig_ic, panel_w)
+    return vals
+
+
 def _solve_3d_ridge_recursive_rcip(
     surf: VariableDihedralRidge3D,
     pde: str,
@@ -259,6 +497,7 @@ def _solve_3d_ridge_recursive_rcip(
     pw_step = np.hstack(
         [np.kron(eye_2np, pw1[:, :p_u]), np.kron(eye_2np, pw1[:, p_u:])]
     )
+    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
 
     def _sh(
         ua_t: float,
@@ -268,42 +507,20 @@ def _solve_3d_ridge_recursive_rcip(
         same: bool = False,
         adj: bool = False,
     ) -> np.ndarray:
-        u_t, _ = gl_panel(p_u, ua_t, ub_t)
-        bpp = _assemble_ridge_panel_batched(
-            surf, +1, u_t, +1, ua_s, ub_s, p_u, n_phi, pde, param, same=same, adj=adj
-        )
-        bpm = _assemble_ridge_panel_batched(
+        return _assemble_ridge_shell_block_fast(
             surf,
-            +1,
-            u_t,
-            -1,
+            ua_t,
+            ub_t,
             ua_s,
             ub_s,
             p_u,
             n_phi,
+            phi_nodes,
             pde,
             param,
-            same=False,
-            adj=(same or adj),
+            same=same,
+            adj=adj,
         )
-        bmp = _assemble_ridge_panel_batched(
-            surf,
-            -1,
-            u_t,
-            +1,
-            ua_s,
-            ub_s,
-            p_u,
-            n_phi,
-            pde,
-            param,
-            same=False,
-            adj=(same or adj),
-        )
-        bmm = _assemble_ridge_panel_batched(
-            surf, -1, u_t, -1, ua_s, ub_s, p_u, n_phi, pde, param, same=same, adj=adj
-        )
-        return np.block([[bpp, bpm], [bmp, bmm]])
 
     h0 = u_edge * (2.0 ** (-n_sub))
     d_base = np.block(
@@ -366,9 +583,7 @@ def _solve_3d_ridge_recursive_rcip(
     d_cc_cap = np.zeros((n_cap * n_sh, n_cap * n_sh), dtype=dtype)
     for i, (ua_t, ub_t) in enumerate(caps_u):
         for j, (ua_s, ub_s) in enumerate(caps_u):
-            sl_i = slice(i * n_sh, (i + 1) * n_sh)
-            sl_j = slice(j * n_sh, (j + 1) * n_sh)
-            d_cc_cap[sl_i, sl_j] = _sh(
+            d_cc_cap[i * n_sh : (i + 1) * n_sh, j * n_sh : (j + 1) * n_sh] = _sh(
                 ua_t, ub_t, ua_s, ub_s, same=(i == j), adj=(abs(i - j) == 1)
             )
 
@@ -383,8 +598,6 @@ def _solve_3d_ridge_recursive_rcip(
     )
     setup_time = time.perf_counter() - t0
 
-    phi_nodes = 2.0 * np.pi * np.arange(n_phi) / n_phi
-
     def _shell_coords(ua: float, ub: float) -> np.ndarray:
         un, _ = gl_panel(p_u, ua, ub)
         pp, uu = np.meshgrid(phi_nodes, un, indexing="ij")
@@ -394,9 +607,7 @@ def _solve_3d_ridge_recursive_rcip(
 
     rhs = -2.0 * np.concatenate(
         [
-            free_space_green_3d(
-                _shell_coords(0.0, 0.5 * u_edge), x_src, pde, param
-            ),
+            free_space_green_3d(_shell_coords(0.0, 0.5 * u_edge), x_src, pde, param),
             free_space_green_3d(
                 _shell_coords(0.5 * u_edge, u_edge), x_src, pde, param
             ),
@@ -408,183 +619,62 @@ def _solve_3d_ridge_recursive_rcip(
     )
 
     t1 = time.perf_counter()
-    iters = [0]
-
-    def _cb(_: float) -> None:
-        iters[0] += 1
-
-    sol, info = gmres(
-        a_comp,
-        rhs,
-        rtol=rtol,
-        atol=0.0,
-        restart=min(100, len(rhs)),
-        callback=_cb,
-        callback_type="pr_norm",
-    )
-    if info != 0:
-        raise RuntimeError(f"3D curved ridge GMRES failed (info={info})")
+    sol, n_it = _run_gmres_rhs(a_comp, rhs, rtol, 100, "3D curved ridge")
     solve_time = time.perf_counter() - t1
 
     tilde_cur = sol[: 2 * n_sh].copy()
     fine_shells: list[tuple[float, float, np.ndarray]] = []
     for x2, k_cb_o, oa, ob in reversed(recon):
         sig_o = x2 @ tilde_cur
-        fine_shells.append((oa, ob, sig_o))
+        fine_shells.append((oa, ob, sig_o[None, :]))
         tilde_cur = p_step @ tilde_cur[:n_sh] - k_cb_o @ sig_o
     sig_base = np.linalg.solve(m_base, tilde_cur)
-    fine_shells.append((h0, 2.0 * h0, sig_base[n_sh:]))
-    fine_shells.append((0.0, h0, sig_base[:n_sh]))
+    fine_shells.append((h0, 2.0 * h0, sig_base[None, n_sh:]))
+    fine_shells.append((0.0, h0, sig_base[None, :n_sh]))
     for idx, (ua, ub) in enumerate(caps_u):
         sl = slice((2 + idx) * n_sh, (3 + idx) * n_sh)
-        fine_shells.append((ua, ub, sol[sl]))
-
-    sy = surf.radius * math.hypot(1.0, surf.slope_mean)
-
-    def _eval_close(x_tgt: np.ndarray) -> complex | float:
-        val = dtype(0.0)
-        phi_t_init = math.atan2(float(x_tgt[1]), float(x_tgt[0]))
-        for ua, ub, sig in fine_shells:
-            sig2 = sig.reshape(2, n_phi, p_u)
-            un, wn = gl_panel(p_u, ua, ub)
-            du = ub - ua
-            for ic, cap in enumerate((+1, -1)):
-                u_cand = np.concatenate([[ua], un, [ub]])
-                p_cand, _, _ = surf.eval_surface(
-                    cap, np.full_like(u_cand, phi_t_init), u_cand
-                )
-                dists = np.linalg.norm(p_cand - x_tgt[None, :], axis=-1)
-                u_cl = float(u_cand[int(np.argmin(dists))])
-                phi_cl = phi_t_init
-                eps_p = 1e-6
-                eps_u = 1e-6 * du
-                for _ in range(10):
-                    p0, _, _ = surf.eval_surface(
-                        cap, np.array([phi_cl]), np.array([u_cl])
-                    )
-                    pp1, _, _ = surf.eval_surface(
-                        cap, np.array([phi_cl + eps_p]), np.array([u_cl])
-                    )
-                    pp0, _, _ = surf.eval_surface(
-                        cap, np.array([phi_cl - eps_p]), np.array([u_cl])
-                    )
-                    u_p = min(ub, u_cl + eps_u)
-                    u_m = max(ua, u_cl - eps_u)
-                    pu1, _, _ = surf.eval_surface(
-                        cap, np.array([phi_cl]), np.array([u_p])
-                    )
-                    pu0, _, _ = surf.eval_surface(
-                        cap, np.array([phi_cl]), np.array([u_m])
-                    )
-                    jp = (pp1[0] - pp0[0]) / (2.0 * eps_p)
-                    ju = (pu1[0] - pu0[0]) / max(u_p - u_m, 1e-30)
-                    rv = x_tgt - p0[0]
-                    g11 = float(np.dot(jp, jp)) + 1e-18
-                    g12 = float(np.dot(jp, ju))
-                    g22 = float(np.dot(ju, ju)) + 1e-18
-                    b1 = float(np.dot(jp, rv))
-                    b2 = float(np.dot(ju, rv))
-                    det = max(g11 * g22 - g12 * g12, 1e-30)
-                    dp_step = (g22 * b1 - g12 * b2) / det
-                    du_step = (-g12 * b1 + g11 * b2) / det
-                    phi_cl += float(np.clip(dp_step, -0.2, 0.2))
-                    u_cl = float(np.clip(u_cl + du_step, ua, ub))
-                    if abs(dp_step) < 1e-13 and abs(du_step) < 1e-13 * du:
-                        break
-                p_cl, _, _ = surf.eval_surface(
-                    cap, np.array([phi_cl]), np.array([u_cl])
-                )
-                min_d = float(np.linalg.norm(x_tgt - p_cl[0]))
-                pp1, _, _ = surf.eval_surface(
-                    cap, np.array([phi_cl + eps_p]), np.array([u_cl])
-                )
-                pp0, _, _ = surf.eval_surface(
-                    cap, np.array([phi_cl - eps_p]), np.array([u_cl])
-                )
-                sp = max(
-                    float(np.linalg.norm(pp1[0] - pp0[0])) / (2.0 * eps_p),
-                    0.05 * surf.radius,
-                )
-                delta_phi = min(0.5 * math.pi, max(min_d / sp, 1e-13))
-                nq_phi = (
-                    max(128, 4 * n_phi)
-                    if delta_phi < 1e-5
-                    else (
-                        max(96, 3 * n_phi)
-                        if delta_phi < 1e-3
-                        else max(64, 2 * n_phi + 12)
-                    )
-                )
-                dphi, wphi = sinh_quad_1d(-math.pi, math.pi, 0.0, delta_phi, nq_phi)
-                phi_q_1d = phi_cl + dphi
-                l_phi = trigonometric_interp_matrix(n_phi, phi_q_1d)
-                if min_d < 2.0 * sy * du:
-                    nq_u = (
-                        48
-                        if min_d < 1e-3 * sy * du
-                        else (40 if min_d < 0.2 * sy * du else 28)
-                    )
-                    uq, wuq = sinh_quad_1d(
-                        ua, ub, u_cl, max(min_d / sy, 1e-13 * du), nq_u
-                    )
-                    l_u = barycentric_lagrange_matrix(un, uq)
-                    sig_q = l_phi @ sig2[ic] @ l_u.T
-                else:
-                    uq, wuq = un, wn
-                    sig_q = l_phi @ sig2[ic]
-                pp, uu = np.meshgrid(phi_q_1d, uq, indexing="ij")
-                pos_s, nrm_s, jac_s = surf.eval_surface(cap, pp, uu)
-                kv = dlp_kernel_3d_split(
-                    x_tgt[None, None, :], pos_s, nrm_s, 1.0, pde, param, "full"
-                )
-                val += np.sum(kv * jac_s * sig_q * wphi[:, None] * wuq[None, :])
-        return val
+        fine_shells.append((ua, ub, sol[None, sl]))
 
     x_int = np.array([0.10, -0.05, 0.02], dtype=float)
     phi0 = 0.7
     p_edge, _, _ = surf.eval_surface(+1, np.array([phi0]), np.array([0.0]))
     inward = np.array([-math.cos(phi0), -math.sin(phi0), 0.0], dtype=float)
     x_near = p_edge[0] + near_edge_distance * inward
-
-    u_int = _eval_close(x_int)
-    u_near = _eval_close(x_near)
-    ex_int = free_space_green_3d(x_int, x_src, pde=pde, param=param)
-    ex_near = free_space_green_3d(x_near, x_src, pde=pde, param=param)
-    extra_errs: list[float] = []
+    all_tgts = [x_int, x_near]
     if extra_targets is not None:
-        et_arr = np.atleast_2d(np.asarray(extra_targets, dtype=float))
-        for xt_e in et_arr:
-            ue = _eval_close(xt_e)
-            exe = free_space_green_3d(xt_e, x_src, pde=pde, param=param)
-            extra_errs.append(float(abs(ue - exe) / abs(exe)))
+        all_tgts.extend(list(np.atleast_2d(np.asarray(extra_targets, dtype=float))))
+    tgt_arr = np.vstack(all_tgts)
+    u_vals = _eval_ridge_shells_close_batch(
+        surf, fine_shells, n_phi, p_u, tgt_arr, pde, param
+    )[0]
+    u_ex = free_space_green_3d(tgt_arr, x_src, pde=pde, param=param)
+    rel_errs = np.abs(u_vals - u_ex) / np.abs(u_ex)
 
     cost = compute_ridge_equivalent_fine_matvecs(
         mode="exact_coupled",
         n_phi=n_phi,
         p_u=p_u,
         n_sub=n_sub,
-        gmres_iters=iters[0],
+        gmres_iters=n_it,
         pde=pde,
         n_cap=n_cap,
     )
-    n_coarse = int(cost["n_coarse"])
-    n_fine = int(cost["n_fine"])
     comp_ratio = float(cost["compression_ratio"])
     return RecursiveRCIP3DEdgeResult(
         geometry=surf.name,
         pde=pde,
         param=float(param),
-        n_coarse=n_coarse,
-        n_fine=n_fine,
+        n_coarse=int(cost["n_coarse"]),
+        n_fine=int(cost["n_fine"]),
         compression_ratio=comp_ratio,
         flops_reduction=comp_ratio * comp_ratio,
-        gmres_iters=iters[0],
+        gmres_iters=n_it,
         setup_time_s=setup_time,
         solve_time_s=solve_time,
-        err_interior=float(abs(u_int - ex_int) / abs(ex_int)),
-        err_near_edge=float(abs(u_near - ex_near) / abs(ex_near)),
+        err_interior=float(rel_errs[0]),
+        err_near_edge=float(rel_errs[1]),
         near_edge_distance=float(near_edge_distance),
-        extra_target_errors=tuple(extra_errs),
+        extra_target_errors=tuple(float(e) for e in rel_errs[2:]),
         l_top=0,
         chebyshev_nodes=(0, 0),
         setup_equiv_fine_matvecs=float(cost["setup_equiv_fine_matvecs"]),

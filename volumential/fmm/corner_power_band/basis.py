@@ -120,10 +120,7 @@ def generate_power_band_table(
             q_weights.append(2 / ((1 - z * z) * dp * dp))
 
         mu = [mp.exp(log_g * (1 + t) / 2) for t in q_nodes]
-        sw = [
-            mp.sqrt(log_g / 2 * w * m)
-            for w, m in zip(q_weights, mu, strict=True)
-        ]
+        sw = [mp.sqrt(log_g / 2 * w * m) for w, m in zip(q_weights, mu, strict=True)]
         gram = mp.matrix(n_quad, n_quad)
         for i in range(n_quad):
             for j in range(i + 1):
@@ -157,9 +154,7 @@ def generate_power_band_table(
             for _ in range(4):
                 vals = [fn(x) for x in grid]
                 brackets = [
-                    i
-                    for i in range(len(grid) - 1)
-                    if vals[i] * vals[i + 1] < 0
+                    i for i in range(len(grid) - 1) if vals[i] * vals[i + 1] < 0
                 ]
                 if len(brackets) >= count:
                     break
@@ -192,15 +187,11 @@ def generate_power_band_table(
         def _u_fn(s: Any) -> Any:
             t_val = _dn_map(s)
             return (
-                mp.fsum(
-                    c / (t_val + m) for c, m in zip(coef, mu, strict=True)
-                )
+                mp.fsum(c / (t_val + m) for c, m in zip(coef, mu, strict=True))
                 / lam[n_pow]
             )
 
-        s_grid = [
-            kp * i / (12 * (n_pow + 1)) for i in range(12 * (n_pow + 1) + 1)
-        ]
+        s_grid = [kp * i / (12 * (n_pow + 1)) for i in range(12 * (n_pow + 1) + 1)]
         s_roots = _bisect_roots(_u_fn, s_grid, n_pow)
         powers = tuple(sorted(float(_dn_map(s)) for s in s_roots))
 
@@ -212,8 +203,7 @@ def generate_power_band_table(
             w_val = mp.exp(y)
             return (
                 mp.fsum(
-                    c * mp.exp(-w_val * m)
-                    for c, m in zip(coef, mu, strict=True)
+                    c * mp.exp(-w_val * m) for c, m in zip(coef, mu, strict=True)
                 )
                 / alpha[n_pow]
             )
@@ -268,9 +258,7 @@ def get_power_band_table(
         and math.isclose(gamma, float(g_int), rel_tol=1e-12, abs_tol=0.0)
         and (g_int, tol_key) in _STANDARD_ZHAO_SERKH_TABLES
     ):
-        powers, weights_w, const_node = _STANDARD_ZHAO_SERKH_TABLES[
-            (g_int, tol_key)
-        ]
+        powers, weights_w, const_node = _STANDARD_ZHAO_SERKH_TABLES[(g_int, tol_key)]
         return PowerBandTable(
             gamma=float(g_int),
             tol=float(tol),
@@ -504,7 +492,7 @@ class PowerBandCornerBasis:
         """
         nc = self.n_coarse if n_coarse is None else int(n_coarse)
         _, gw, _ = _gauss_legendre_rule(nc)
-        scale_t = self.nodes ** self.weight_exponent
+        scale_t = self.nodes**self.weight_exponent
         if single_panel:
             w_coarse = 0.5 * gw
             p_side = scale_t[:, None] * _legendre_interp_matrix(
@@ -521,15 +509,13 @@ class PowerBandCornerBasis:
         in_mask = self.nodes <= 0.5
         out_mask = ~in_mask
         if np.any(in_mask):
-            p_side[in_mask, :nc] = (
-                scale_t[in_mask, None]
-                * _legendre_interp_matrix(nc, 4.0 * self.nodes[in_mask] - 1.0)
+            p_side[in_mask, :nc] = scale_t[in_mask, None] * _legendre_interp_matrix(
+                nc, 4.0 * self.nodes[in_mask] - 1.0
             )
         if np.any(out_mask):
-            p_side[out_mask, nc:] = (
-                scale_t[out_mask, None]
-                * _legendre_interp_matrix(nc, 4.0 * self.nodes[out_mask] - 3.0)
-            )
+            p_side[out_mask, nc:] = scale_t[
+                out_mask, None
+            ] * _legendre_interp_matrix(nc, 4.0 * self.nodes[out_mask] - 3.0)
 
         m_side = np.zeros((2 * nc, n_pts), dtype=float)
         f_in = self.fine_nodes <= 0.5
@@ -616,9 +602,8 @@ def build_power_band_basis(
 
     const_node: float | None = None
     if const_flag:
-        if (
-            table.dirichlet_constant_node is not None
-            and math.isclose(beta_min, 0.5, rel_tol=1e-12, abs_tol=0.0)
+        if table.dirichlet_constant_node is not None and math.isclose(
+            beta_min, 0.5, rel_tol=1e-12, abs_tol=0.0
         ):
             const_node = float(table.dirichlet_constant_node)
         else:
@@ -668,9 +653,7 @@ def build_power_band_basis(
     t_outer = np.concatenate(
         [0.5 * (a + b) + 0.5 * (b - a) * gx for a, b in pairwise(far_edges)]
     )
-    w_outer = np.concatenate(
-        [0.5 * (b - a) * gw for a, b in pairwise(far_edges)]
-    )
+    w_outer = np.concatenate([0.5 * (b - a) * gw for a, b in pairwise(far_edges)])
     t_inner = far_edges[0] * 0.5 * (gx + 1.0)
     far_nodes = np.concatenate([t_outer, t_inner])
 
@@ -693,7 +676,7 @@ def build_power_band_basis(
     lebesgue = float(
         np.max(
             np.sum(
-                np.abs((fine_nodes ** weight_q)[:, None] * fine_interp),
+                np.abs((fine_nodes**weight_q)[:, None] * fine_interp),
                 axis=1,
             )
         )

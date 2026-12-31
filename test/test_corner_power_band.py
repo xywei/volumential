@@ -82,16 +82,14 @@ def _near_corner_points(
 def _benchmark_data(kind: str):
     """Non-harmonic boundary data: g = x^2 (Dirichlet) or h = -dg/ds (Neumann)."""
     if kind == "dirichlet":
-        return lambda pts: pts.z.real ** 2
+        return lambda pts: pts.z.real**2
     return lambda pts: -2.0 * pts.z.real * pts.tangent.real
 
 
 class _AnalyticalWedgeField:
     """Exact harmonic field with wedge modes at V_0 plus exp((0.7+0.4i) z)."""
 
-    def __init__(
-        self, domain: cpb.PolygonDomain2D, kind: str = "dirichlet"
-    ) -> None:
+    def __init__(self, domain: cpb.PolygonDomain2D, kind: str = "dirichlet") -> None:
         self.domain = domain
         self.kind = kind
         self.om = float(domain.opening_angles[0])
@@ -114,11 +112,7 @@ class _AnalyticalWedgeField:
         ze = np.asarray(offset_z, dtype=complex)
         z = self.domain.vertices[corner_idx] + ze
         e0 = self.domain.tangent_out[0]
-        q = (
-            (ze / e0)
-            if corner_idx == 0
-            else ((z - self.domain.vertices[0]) / e0)
-        )
+        q = (ze / e0) if corner_idx == 0 else ((z - self.domain.vertices[0]) / e0)
         cut = (2.0 * math.pi - self.om) / 2.0
         with np.errstate(divide="ignore"):
             lz = np.log(np.maximum(np.abs(q), 1e-300)) + 1j * (
@@ -227,7 +221,7 @@ def test_power_band_basis_interpolation_and_collocation() -> None:
     # Collocation identity t^q * E(t_j) == I
     for pb in (pb_d, pb_n):
         e_nodes = pb.interpolation_matrix(pb.nodes)
-        scaled = (pb.nodes ** pb.weight_exponent)[:, None] * e_nodes
+        scaled = (pb.nodes**pb.weight_exponent)[:, None] * e_nodes
         assert np.max(np.abs(scaled - np.eye(pb.num_nodes))) < 1e-14
 
     # Universal band [1/2, 50] + constant interpolates powers & log averages
@@ -235,10 +229,10 @@ def test_power_band_basis_interpolation_and_collocation() -> None:
     e_mat = pb_d.interpolation_matrix(ts)
     for fn, tol_bound in [
         (np.ones_like, 1e-14),
-        (lambda t: t ** 0.5001, 5e-15),
+        (lambda t: t**0.5001, 5e-15),
         (lambda t: t ** (2.0 / 3.0), 5e-15),
-        (lambda t: t ** 7.3, 5e-15),
-        (lambda t: (t ** 0.5) / (5.0 - np.log(t)), 5e-15),
+        (lambda t: t**7.3, 5e-15),
+        (lambda t: (t**0.5) / (5.0 - np.log(t)), 5e-15),
     ]:
         err = float(np.max(np.abs(e_mat @ fn(pb_d.nodes) - fn(ts))))
         assert err < tol_bound
@@ -261,9 +255,7 @@ def test_input_validation_and_constant_node_selection() -> None:
     with pytest.raises(ValueError, match="aspect_ratio"):
         cpb.build_power_band_corner_operator(math.pi / 2.0, aspect_ratio=0.0)
     with pytest.raises(ValueError, match="panel_ordering"):
-        cpb.build_power_band_corner_operator(
-            math.pi / 2.0, panel_ordering="invalid"
-        )
+        cpb.build_power_band_corner_operator(math.pi / 2.0, panel_ordering="invalid")
     with pytest.raises(ValueError, match="Unknown benchmark polygon"):
         cpb.make_benchmark_polygon("nonexistent")
 
@@ -306,7 +298,7 @@ def test_compressed_operator_r_matches_dyadic_rcip(
         [0.75 - 0.25 * gx, 0.25 - 0.25 * gx, 0.25 + 0.25 * gx, 0.75 + 0.25 * gx]
     )
     for deg in (0, 1, 2, 5):
-        v = r_star ** deg
+        v = r_star**deg
         rel_smooth = float(
             np.max(np.abs((blk_pb0.compressed_inverse - r_rc) @ v))
             / np.max(np.abs(r_rc @ v))
@@ -343,9 +335,7 @@ def test_compressed_operator_rcip3d_ordering_and_aspect_ratio() -> None:
         aspect_ratio=1.5,
     )
     rel = float(
-        np.linalg.norm(
-            blk_pb_3d.compressed_inverse - blk_rc_3d.compressed_inverse
-        )
+        np.linalg.norm(blk_pb_3d.compressed_inverse - blk_rc_3d.compressed_inverse)
         / np.linalg.norm(blk_rc_3d.compressed_inverse)
     )
     assert rel < 1e-14
@@ -410,13 +400,9 @@ def test_three_polygons_dirichlet_and_neumann_accuracy(
     )
 
     u_in = sol_pb.evaluate_field(z_in)
-    u_nr = sol_pb.evaluate_field(
-        z_nr, corner_indices=c_nr, corner_offsets=o_nr
-    )
+    u_nr = sol_pb.evaluate_field(z_nr, corner_indices=c_nr, corner_offsets=o_nr)
     u_in_ref = sol_ref.evaluate_field(z_in)
-    u_nr_ref = sol_ref.evaluate_field(
-        z_nr, corner_indices=c_nr, corner_offsets=o_nr
-    )
+    u_nr_ref = sol_ref.evaluate_field(z_nr, corner_indices=c_nr, corner_offsets=o_nr)
 
     if kind == "neumann":
         shift = float(np.mean(u_in_ref - u_in))
@@ -531,9 +517,7 @@ def test_corner_value_split_and_convex_corner_gradients() -> None:
         )
         u_err = float(np.max(np.abs(u_got - u_ex)))
         g_err = float(
-            np.max(
-                np.linalg.norm(g_got - g_ex, axis=1) / np.maximum(g_mag, 1e-300)
-            )
+            np.max(np.linalg.norm(g_got - g_ex, axis=1) / np.maximum(g_mag, 1e-300))
         )
         return u_err, g_err
 
@@ -545,9 +529,7 @@ def test_corner_value_split_and_convex_corner_gradients() -> None:
             basis="power_band", power_tol=1e-15, outer_shells=0
         ),
     )
-    _, _, tip_res_drop = sol_pb0.split_corner_density(
-        3, drop_constant_in_split=True
-    )
+    _, _, tip_res_drop = sol_pb0.split_corner_density(3, drop_constant_in_split=True)
     _, _, tip_res_keep = sol_pb0.split_corner_density(
         3, drop_constant_in_split=False
     )
@@ -575,12 +557,8 @@ def test_corner_value_split_and_convex_corner_gradients() -> None:
         ),
         use_compressed_coarse=True,
     )
-    _, g_270_hyb8 = _eval_corner_grid(
-        sol_hyb8, 0, split=True, project_rings=True
-    )
-    _, g_90_hyb8 = _eval_corner_grid(
-        sol_hyb8, 3, split=True, project_rings=True
-    )
+    _, g_270_hyb8 = _eval_corner_grid(sol_hyb8, 0, split=True, project_rings=True)
+    _, g_90_hyb8 = _eval_corner_grid(sol_hyb8, 3, split=True, project_rings=True)
     assert g_270_hyb8 < 5e-10
     assert g_270_hyb8 < 0.2 * g_270_split
     assert g_90_hyb8 < 5e-6
@@ -660,9 +638,7 @@ def test_hybrid_power_band_in_dyadic_recursion_straight_l_shape(
         deep_rcip_levels=60,
     )
     u_in_ref = sol_ref.evaluate_field(z_in)
-    u_nr_ref = sol_ref.evaluate_field(
-        z_nr, corner_indices=c_nr, corner_offsets=o_nr
-    )
+    u_nr_ref = sol_ref.evaluate_field(z_nr, corner_indices=c_nr, corner_offsets=o_nr)
 
     for m_shells in (0, 4):
         sol_m, info_m = cpb.solve_polygon_laplace_power_band(
@@ -679,9 +655,7 @@ def test_hybrid_power_band_in_dyadic_recursion_straight_l_shape(
         )
         assert info_m["outer_shells"] == m_shells
         u_in = sol_m.evaluate_field(z_in)
-        u_nr = sol_m.evaluate_field(
-            z_nr, corner_indices=c_nr, corner_offsets=o_nr
-        )
+        u_nr = sol_m.evaluate_field(z_nr, corner_indices=c_nr, corner_offsets=o_nr)
         if kind == "neumann":
             sh = float(np.mean(u_in_ref - u_in))
             u_in = u_in + sh
@@ -693,8 +667,10 @@ def test_hybrid_power_band_in_dyadic_recursion_straight_l_shape(
 def test_hybrid_power_band_in_dyadic_recursion_curved_lens() -> None:
     """Verify geometric convergence on the curved 60-degree circular-arc lens."""
     dom = cpb.make_benchmark_polygon("lens")
+
     def lens_exact(z: np.ndarray) -> np.ndarray:
         return np.real(np.exp((0.7 + 0.4j) * z) + 1.0 / (z - 1.5))
+
     z_in = np.array([0.0 + 0.0j, 0.3 + 0.1j, -0.4 - 0.15j, 0.6 + 0.05j])
     u_ex = lens_exact(z_in)
 
@@ -718,3 +694,230 @@ def test_hybrid_power_band_in_dyadic_recursion_curved_lens() -> None:
     assert errs[0] > 1e-4
     assert errs[1] < 1e-6
     assert errs[2] < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# 6. Yukawa, Helmholtz, and Neumann / mixed near-corner gradient stabilization
+# ---------------------------------------------------------------------------
+
+
+def _exterior_pde_field(
+    pde: str, param: float, z_src: complex = 1.6 + 1.7j
+) -> tuple:
+    """Return exact exterior point-source ``(u, grad_xy, dn)`` callables."""
+    from volumential.fmm.corner_power_band.geometry import (
+        _free_space_green_2d,
+        _kernel_alpha_beta,
+    )
+
+    def _u(z: np.ndarray) -> np.ndarray:
+        return _free_space_green_2d(
+            np.abs(np.asarray(z, dtype=complex) - z_src), pde, param
+        )
+
+    def _grad(z: np.ndarray) -> np.ndarray:
+        d = np.asarray(z, dtype=complex) - z_src
+        r = np.abs(d)
+        alpha, _ = _kernel_alpha_beta(r, pde, param)
+        fac = -alpha / (2.0 * math.pi * r * r)
+        return np.column_stack([fac * d.real, fac * d.imag])
+
+    def _dn(pts: cpb.BoundaryPoints2D) -> np.ndarray:
+        g = _grad(pts.z)
+        return g[:, 0] * pts.normal.real + g[:, 1] * pts.normal.imag
+
+    return _u, _grad, _dn
+
+
+@pytest.mark.parametrize(
+    ("pde", "param"),
+    [("yukawa", 1.5), ("helmholtz", 2.0)],
+)
+@pytest.mark.parametrize("kind", ["dirichlet", "neumann"])
+def test_yukawa_and_helmholtz_dirichlet_neumann_solvers(
+    pde: str, param: float, kind: str
+) -> None:
+    """Yukawa and Helmholtz achieve high accuracy across direct, hybrid, and RCIP."""
+    dom = cpb.make_benchmark_polygon("L")
+    u_fn, _, dn_fn = _exterior_pde_field(pde, param)
+    data_fn = (lambda pts: u_fn(pts.z)) if kind == "dirichlet" else dn_fn
+    z_in = _interior_points(dom, count=16)
+    z_nr, c_nr, o_nr = _near_corner_points(dom, rel_dist=1e-6)
+    u_in_ex, u_nr_ex = u_fn(z_in), u_fn(z_nr)
+
+    for opts, use_cc in (
+        (
+            cpb.CornerOptions(
+                basis="power_band",
+                kind=kind,
+                power_tol=1e-15,
+                outer_shells=0,
+                pde=pde,
+                param=param,
+            ),
+            False,
+        ),
+        (
+            cpb.CornerOptions(
+                basis="power_band",
+                kind=kind,
+                power_tol=1e-15,
+                outer_shells=2,
+                pde=pde,
+                param=param,
+            ),
+            True,
+        ),
+        (
+            cpb.CornerOptions(
+                basis="dyadic_rcip",
+                kind=kind,
+                n_coarse=16,
+                pde=pde,
+                param=param,
+            ),
+            True,
+        ),
+    ):
+        sol, info = cpb.solve_polygon_laplace_power_band(
+            dom, data_fn, options=opts, use_compressed_coarse=use_cc
+        )
+        assert info["pde"] == pde
+        assert info["param"] == pytest.approx(param)
+        err_in = float(np.max(np.abs(sol.evaluate_field(z_in) - u_in_ex)))
+        err_nr = float(
+            np.max(
+                np.abs(
+                    sol.evaluate_field(
+                        z_nr, corner_indices=c_nr, corner_offsets=o_nr
+                    )
+                    - u_nr_ex
+                )
+            )
+        )
+        assert err_in < 1e-12
+        assert err_nr < 1e-12
+
+
+@pytest.mark.parametrize(
+    ("pde", "param"),
+    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 2.0)],
+)
+@pytest.mark.parametrize("kind", ["dirichlet", "neumann"])
+def test_near_corner_gradient_stabilization_all_pdes_and_bcs(
+    pde: str, param: float, kind: str
+) -> None:
+    """``split_corner_density`` stabilizes r=1e-12 gradients for D/N across PDEs."""
+    dom = cpb.make_benchmark_polygon("L")
+    u_fn, g_fn, dn_fn = _exterior_pde_field(pde, param)
+    data_fn = (lambda pts: u_fn(pts.z)) if kind == "dirichlet" else dn_fn
+    sol, _ = cpb.solve_polygon_laplace_power_band(
+        dom,
+        data_fn,
+        options=cpb.CornerOptions(
+            basis="power_band",
+            kind=kind,
+            power_tol=1e-15,
+            outer_shells=0,
+            pde=pde,
+            param=param,
+        ),
+    )
+    cj = 3  # 270-degree re-entrant corner
+    om = float(dom.opening_angles[cj])
+    off = np.array([1e-12 * np.exp(0.5j * om) * dom.tangent_out[cj]])
+    zt = dom.vertices[cj] + off
+    ci = np.array([cj], dtype=int)
+    g_ex = g_fn(zt)
+    g_mag = float(np.linalg.norm(g_ex))
+    _, g_plain = sol.evaluate_field_and_gradient(
+        zt, corner_indices=ci, corner_offsets=off
+    )
+    _, g_split = sol.evaluate_field_and_gradient(
+        zt, corner_indices=ci, corner_offsets=off, split_corner=cj
+    )
+    e_plain = float(np.linalg.norm(g_plain - g_ex)) / g_mag
+    e_split = float(np.linalg.norm(g_split - g_ex)) / g_mag
+    if kind == "neumann":
+        assert e_split < 1e-10
+        assert e_split < 1e-5 * e_plain
+    else:
+        assert e_split < 1e-5
+        assert e_split < 0.05 * e_plain
+
+
+@pytest.mark.parametrize(
+    ("pde", "param"),
+    [("laplace", 0.0), ("yukawa", 1.5), ("helmholtz", 2.0)],
+)
+def test_mixed_bcs_all_pdes_and_near_corner_gradient_stabilization(
+    pde: str, param: float
+) -> None:
+    """Mixed D/N solver and corner stabilization work across all 3 PDEs."""
+    dom = cpb.make_benchmark_polygon("L")
+    side_kinds = [
+        "dirichlet",
+        "dirichlet",
+        "neumann",
+        "neumann",
+        "dirichlet",
+        "neumann",
+    ]
+    u_fn, g_fn, dn_fn = _exterior_pde_field(pde, param)
+    sol, info = cpb.solve_polygon_laplace_mixed(
+        dom,
+        side_kinds,
+        lambda pts: u_fn(pts.z),
+        dn_fn,
+        options=cpb.CornerOptions(
+            basis="power_band",
+            power_tol=1e-15,
+            outer_shells=0,
+            pde=pde,
+            param=param,
+        ),
+    )
+    assert info["pde"] == pde
+    z_in = _interior_points(dom, count=12)
+    assert float(np.max(np.abs(sol.evaluate_field(z_in) - u_fn(z_in)))) < 1e-12
+
+    # Check r=1e-12 gradient stabilization at pure-D (1), pure-N (3), mixed (0)
+    for cj, max_g_tol, max_ratio in (
+        (1, 5e-4, 0.05),
+        (3, 1e-10, 1e-5),
+        (0, 5e-5, 0.40),
+    ):
+        om = float(dom.opening_angles[cj])
+        off = np.array([1e-12 * np.exp(0.5j * om) * dom.tangent_out[cj]])
+        zt = dom.vertices[cj] + off
+        ci = np.array([cj], dtype=int)
+        u_ex, g_ex = u_fn(zt), g_fn(zt)
+        g_mag = float(np.linalg.norm(g_ex))
+        _, g_plain = sol.evaluate_field_and_gradient(
+            zt, corner_indices=ci, corner_offsets=off
+        )
+        u_sp, g_sp = sol.evaluate_field_and_gradient(
+            zt, corner_indices=ci, corner_offsets=off, split_corner=cj
+        )
+        e_plain = float(np.linalg.norm(g_plain - g_ex)) / g_mag
+        e_sp = float(np.linalg.norm(g_sp - g_ex)) / g_mag
+        assert float(np.abs(u_sp[0] - u_ex[0])) < 1e-11
+        assert e_sp < max_g_tol
+        assert e_sp < max_ratio * e_plain
+
+
+def test_corner_power_band_pde_validation() -> None:
+    """Invalid PDE names or non-positive parameters raise ValueError."""
+    dom = cpb.make_benchmark_polygon("L")
+    with pytest.raises(ValueError, match="pde must be"):
+        cpb.solve_polygon_laplace_power_band(
+            dom,
+            lambda pts: np.ones(len(pts)),
+            options=cpb.CornerOptions(pde="stokes", param=1.0),
+        )
+    with pytest.raises(ValueError, match="strictly positive"):
+        cpb.solve_polygon_laplace_power_band(
+            dom,
+            lambda pts: np.ones(len(pts)),
+            options=cpb.CornerOptions(pde="yukawa", param=0.0),
+        )

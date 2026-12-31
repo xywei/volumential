@@ -279,9 +279,7 @@ def ridge_local_cross_section_params(
     l_pos = np.linalg.norm(v_pos, axis=-1)
     l_neg = np.linalg.norm(v_neg, axis=-1)
     gamma = l_neg / l_pos
-    cos_th = np.clip(
-        np.sum(v_pos * v_neg, axis=-1) / (l_pos * l_neg), -1.0, 1.0
-    )
+    cos_th = np.clip(np.sum(v_pos * v_neg, axis=-1) / (l_pos * l_neg), -1.0, 1.0)
     theta_rad = np.arccos(cos_th)
     return theta_rad, gamma
 
@@ -388,9 +386,7 @@ def compute_ridge_equivalent_fine_matvecs(
         table_setup_flops = base_inv_flops + max(n_sub - 1, 0) * step_flops
         cheb_interp_flops = 0.0
         setup_flops_total = table_setup_flops
-        solve_flops_dense = (
-            float(gmres_iters) * 2.0 * c_arith * float(n_coarse) ** 2
-        )
+        solve_flops_dense = float(gmres_iters) * 2.0 * c_arith * float(n_coarse) ** 2
     else:
         n_coarse = (2 + l_top + n_cap) * n_sh
         n_deep = max(n_sub - l_top, 2)

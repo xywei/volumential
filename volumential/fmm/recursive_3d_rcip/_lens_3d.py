@@ -8,14 +8,15 @@ import time
 from typing import Any
 
 import numpy as np
-from scipy.sparse.linalg import gmres
 
+from volumential.fmm.recursive_3d_rcip.corner_2d import _expand_power_band_vec
 from volumential.fmm.recursive_3d_rcip.edge_geometry import (
     RecursiveRCIP3DEdgeResult,
     SphericalLens3D,
 )
 from volumential.fmm.recursive_3d_rcip.primitives import (
     _build_2side_step_ops,
+    _run_gmres_rhs,
     barycentric_lagrange_matrix,
     free_space_green_3d,
     gl_panel,
@@ -147,37 +148,23 @@ def _assemble_axi_panel_modes(
                     ua, ub, u_cl, max(dist_u, min_d / sy, 1e-12), 28
                 )
                 l_u = barycentric_lagrange_matrix(u_s_nodes, uq)
-                rs, zs, nrs, nzs, js = lens.eval_meridian(cap_s, uq)
-                kv = _dlp_axi_3d(
-                    rt,
-                    zt,
-                    rs[None, :],
-                    zs[None, :],
-                    nrs[None, :],
-                    nzs[None, :],
-                    dp[:, None],
-                    pde,
-                    param,
-                )
-                k_mat[:, ia, :] += (
-                    cos_m @ (2.0 * kv * js[None, :] * wp[:, None] * wuq[None, :])
-                ) @ l_u
             else:
-                rs, zs, nrs, nzs, js = lens.eval_meridian(cap_s, u_s_nodes)
-                kv = _dlp_axi_3d(
-                    rt,
-                    zt,
-                    rs[None, :],
-                    zs[None, :],
-                    nrs[None, :],
-                    nzs[None, :],
-                    dp[:, None],
-                    pde,
-                    param,
-                )
-                k_mat[:, ia, :] += cos_m @ (
-                    2.0 * kv * js[None, :] * wp[:, None] * w_u_s[None, :]
-                )
+                uq, wuq = u_s_nodes, w_u_s
+                l_u = None
+            rs, zs, nrs, nzs, js = lens.eval_meridian(cap_s, uq)
+            kv = _dlp_axi_3d(
+                rt,
+                zt,
+                rs[None, :],
+                zs[None, :],
+                nrs[None, :],
+                nzs[None, :],
+                dp[:, None],
+                pde,
+                param,
+            )
+            contrib = cos_m @ (2.0 * kv * js[None, :] * wp[:, None] * wuq[None, :])
+            k_mat[:, ia, :] += contrib if l_u is None else (contrib @ l_u)
     return k_mat
 
 
@@ -276,9 +263,7 @@ def _solve_3d_lens_recursive_rcip(
         )
         r_pb_base = pb_blk_lens.compressed_inverse.astype(dtype)
         m_base = np.broadcast_to(eye_2s, (n_modes, 2 * n_sh, 2 * n_sh)).copy()
-        r_cb = np.broadcast_to(
-            r_pb_base, (n_modes, 2 * n_sh, 2 * n_sh)
-        ).copy()
+        r_cb = np.broadcast_to(r_pb_base, (n_modes, 2 * n_sh, 2 * n_sh)).copy()
         n_steps_lens = n_outer_lens
     else:
         h0 = u_edge * (2.0 ** (-n_sub))
@@ -375,24 +360,11 @@ def _solve_3d_lens_recursive_rcip(
     max_iters = 0
     for k_freq in range(n_phi):
         m_idx = min(k_freq, n_phi - k_freq)
-        it_m = [0]
-
-        def _cb(_: float, _it: list[int] = it_m) -> None:
-            _it[0] += 1
-
-        sol_k, info = gmres(
-            a_modes[m_idx],
-            rhs_hat[k_freq],
-            rtol=rtol,
-            atol=0.0,
-            restart=min(60, n_c_mode),
-            callback=_cb,
-            callback_type="pr_norm",
+        sol_k, n_it_k = _run_gmres_rhs(
+            a_modes[m_idx], rhs_hat[k_freq], rtol, 60, f"3D lens mode {k_freq}"
         )
-        if info != 0:
-            raise RuntimeError(f"3D lens mode {k_freq} GMRES failed (info={info})")
         sol_hat[k_freq] = sol_k
-        max_iters = max(max_iters, it_m[0])
+        max_iters = max(max_iters, n_it_k)
     solve_time = time.perf_counter() - t1
 
     # Reconstruct fine modal densities and transform back to physical phi nodes
@@ -418,27 +390,10 @@ def _solve_3d_lens_recursive_rcip(
         tilde_phys = np.fft.ifft(tilde_hat, axis=0)
         if dtype is np.float64:
             tilde_phys = tilde_phys.real
-        pb_exp_all: list[list[tuple[int, float, float, np.ndarray]]] = []
-        for ip in range(n_phi):
-            if np.iscomplexobj(tilde_phys):
-                e_re = pb_blk_lens.expand(
-                    tilde_phys[ip].real, corner_radius=2.0 * h0
-                )
-                e_im = pb_blk_lens.expand(
-                    tilde_phys[ip].imag, corner_radius=2.0 * h0
-                )
-                pb_exp_all.append(
-                    [
-                        (b0, a0, c0, v0 + 1j * v1)
-                        for (b0, a0, c0, v0), (_, _, _, v1) in zip(
-                            e_re, e_im, strict=True
-                        )
-                    ]
-                )
-            else:
-                pb_exp_all.append(
-                    pb_blk_lens.expand(tilde_phys[ip], corner_radius=2.0 * h0)
-                )
+        pb_exp_all = [
+            _expand_power_band_vec(pb_blk_lens, tilde_phys[ip], 2.0 * h0)
+            for ip in range(n_phi)
+        ]
         n_pb_pairs = len(pb_exp_all[0]) // 2
         for idx_p in range(n_pb_pairs):
             _, ua_b, ub_b, v0_s1 = pb_exp_all[0][2 * idx_p]
@@ -455,18 +410,14 @@ def _solve_3d_lens_recursive_rcip(
         sig_b_hat = np.zeros((n_phi, 2 * n_sh), dtype=np.complex128)
         for k_freq in range(n_phi):
             m_idx = min(k_freq, n_phi - k_freq)
-            sig_b_hat[k_freq] = np.linalg.solve(
-                m_base[m_idx], tilde_hat[k_freq]
-            )
+            sig_b_hat[k_freq] = np.linalg.solve(m_base[m_idx], tilde_hat[k_freq])
         sig_b_phys = np.fft.ifft(sig_b_hat, axis=0)
         if dtype is np.float64:
             sig_b_phys = sig_b_phys.real
         fine_shells.append(
             (h0, 2.0 * h0, sig_b_phys[:, n_sh:].reshape(n_phi, 2, p_u))
         )
-        fine_shells.append(
-            (0.0, h0, sig_b_phys[:, :n_sh].reshape(n_phi, 2, p_u))
-        )
+        fine_shells.append((0.0, h0, sig_b_phys[:, :n_sh].reshape(n_phi, 2, p_u)))
 
     sol_phys = np.fft.ifft(sol_hat, axis=0)
     if dtype is np.float64:
