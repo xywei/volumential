@@ -1,121 +1,73 @@
 # SPDX-License-Identifier: MIT
-"""Parametric 3D surfaces, rounding-aware foot search, and panel meshes.
-
-Implements 6-chart gnomonic star-shaped surfaces and doubly periodic
-Fourier surfaces with analytical jets, float64 position rounding bounds,
-rounding-aware Newton nearest-foot search with absolute-eigenvalue Hessian
-recovery, and tensor-product Gauss--Legendre surface panel meshes.
-"""
+"""Parametric 3D surfaces, rounding-aware foot search, and panel meshes."""
 
 from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
 from scipy.spatial import KDTree as cKDTree
 
-from volumential.fmm.cutcell_local_fit._geom_kernels import (
-    effective_cpu_threads,
-    eval_jet_compiled,
-    newton_batch_compiled,
-)
-from volumential.fmm.cutcell_local_fit.basis import (
+from volumential.fmm._cutcell_core.basis import (
     _CUBE_FACE_FRAMES,
     _DEFAULT_SIDEWAYS_MISS_LIMIT,
     _UNIT_ROUNDING,
     _cached_leggauss,
 )
-
-
-def position_rounding_slack(d2: np.ndarray | float, eta_x: float) -> np.ndarray:
-    """Return twice the float64 rounding bound on a squared distance ``d2``.
-
-    Implements the rounding-aware Newton acceptance slack
-
-    .. math::
-
-       \\varepsilon = 2.02 \\left[2 \\eta_x s + \\eta_x^2 + 6 u (s +
-       \\eta_x)^2\\right],
-       \\qquad
-       s = \\sqrt{d^2} (1 + 4u) + \\eta_x,
-       \\qquad
-       u = 2^{-53}.
-
-    Parameters
-    ----------
-    d2:
-        Non-negative squared distance(s).
-    eta_x:
-        Upper bound on the floating-point rounding error of the computed
-        surface point.
-
-    Returns
-    -------
-    numpy.ndarray
-        Acceptance slack array matching ``np.asarray(d2)``.
-    """
-    d2_arr = np.maximum(np.asarray(d2, dtype=np.float64), 0.0)
-    s = np.sqrt(d2_arr) * (1.0 + 4.0 * _UNIT_ROUNDING) + float(eta_x)
-    return 2.02 * (
-        2.0 * eta_x * s + eta_x * eta_x + 6.0 * _UNIT_ROUNDING * (s + eta_x) ** 2
-    )
+from volumential.fmm._cutcell_core.closest_point import (
+    _solve_2x2_metric_abs_eig_step,
+    position_rounding_slack,
+)
+from volumential.fmm.cutcell_local_fit._geom_kernels import (
+    effective_cpu_threads,
+    eval_jet_compiled,
+    newton_batch_compiled,
+)
 
 
 @dataclass(frozen=True)
 class FootSearchResult:
     """Result of nearest-boundary foot-point projection for a batch of points."""
 
-    #: Signed depth (positive inside the body, negative outside), shape ``(m,)``.
     depth: np.ndarray
-    #: Nearest boundary foot points, shape ``(m, 3)``.
     foot: np.ndarray
-    #: Outward unit surface normals at the foot points, shape ``(m, 3)``.
     normal: np.ndarray
-    #: Chart index for each foot point, shape ``(m,)``.
     chart: np.ndarray
-    #: Chart parameters ``(u, v)`` for each foot point, shape ``(m, 2)``.
     params: np.ndarray
-    #: Tangential sideways miss ``||(x - foot) - ((x - foot).n) n||_2``, shape
-    #: ``(m,)``.
     sideways_miss: np.ndarray
-    #: Solver status (0 primary Newton converged, 1 recovered, 2 flagged).
     status: np.ndarray
-    #: Maximum sideways miss over the batch.
     max_miss: float
-    #: Count of points with status == 2 (miss above threshold).
     n_flagged: int
 
 
 class ParametricSurface3D:
-    """Closed smooth 3D surface defined by explicit parametric charts.
-
-    Supports two smooth chart families:
-
-    - ``kind="star"``: star-shaped surface
-      :math:`x = c + M r(\\omega) \\omega` for :math:`\\omega \\in S^2` on six
-      gnomonic cube-face charts :math:`(u, v) \\in [-\\pi/4, \\pi/4]^2`, with
-      polynomial radial profile :math:`r(\\omega) = \\sum_i c_i \\omega_x^{e_1}
-      \\omega_y^{e_2} \\omega_z^{e_3}`.
-    - ``kind="fourier"``: doubly periodic torus-like surface on one chart
-      :math:`(u, v) \\in [0, 2\\pi)^2` given by a finite 2D trigonometric sum.
-    """
+    """Closed smooth 3D surface defined by star, Fourier, or callable parametric
+    charts."""
 
     def __init__(
         self,
         *,
-        kind: Literal["star", "fourier"],
+        kind: Literal["star", "fourier", "callable"],
         name: str = "",
         center: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
         linear_map: np.ndarray | None = None,
         exponents: np.ndarray | None = None,
         coefficients: np.ndarray | None = None,
         fourier_coeffs: np.ndarray | None = None,
+        eval_jet_fn: Callable[
+            [np.ndarray, np.ndarray, np.ndarray], np.ndarray
+        ] | None = None,
+        inside_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+        n_charts: int | None = None,
+        param_domain: tuple[float, float] | None = None,
+        param_periods: tuple[float | None, float | None] | None = None,
+        fingerprint_bytes: bytes = b"",
     ) -> None:
-        self.kind: Literal["star", "fourier"] = kind
+        self.kind: Literal["star", "fourier", "callable"] = kind
         self.name = name
         self.center = np.asarray(center, dtype=np.float64).reshape(3)
         self.linear_map = (
@@ -124,19 +76,23 @@ class ParametricSurface3D:
             else np.asarray(linear_map, dtype=np.float64).reshape(3, 3)
         )
         self._linear_map_inv = np.linalg.inv(self.linear_map)
-        self._active_fourier_modes: list[
-            tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-        ] = []
+        self._eval_jet_fn, self._inside_fn = eval_jet_fn, inside_fn
+        self._fingerprint_bytes = bytes(fingerprint_bytes)
+        self._active_fourier_modes: list[tuple[
+            int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]] = []
+        self.exponents = np.zeros((1, 3), dtype=np.int64)
+        self.coefficients = np.ones(1, dtype=np.float64)
+        self.fourier_coeffs = np.zeros((1, 1, 4, 3), dtype=np.float64)
+
         if kind == "star":
             if exponents is None or coefficients is None:
                 raise ValueError("star surface requires exponents and coefficients")
             self.exponents = np.asarray(exponents, dtype=np.int64).reshape(-1, 3)
-            self.coefficients = np.asarray(coefficients, dtype=np.float64).reshape(
-                -1
-            )
-            self.fourier_coeffs = np.zeros((1, 1, 4, 3), dtype=np.float64)
-            self.n_charts = 6
-            self.param_domain = (-0.25 * math.pi, 0.25 * math.pi)
+            self.coefficients = np.asarray(
+                coefficients, dtype=np.float64
+            ).reshape(-1)
+            self.n_charts, self.param_domain = 6, (-0.25 * math.pi, 0.25 * math.pi)
             self.param_periods: tuple[float | None, float | None] = (None, None)
         elif kind == "fourier":
             if fourier_coeffs is None:
@@ -148,19 +104,22 @@ class ParametricSurface3D:
                     if np.any(blk):
                         self._active_fourier_modes.append(
                             (
-                                m,
-                                n,
-                                blk[0].copy(),
-                                blk[1].copy(),
-                                blk[2].copy(),
-                                blk[3].copy(),
+                                m, n, blk[0].copy(), blk[1].copy(), blk[2].copy(),
+                                blk[3].copy()
                             )
                         )
-            self.exponents = np.zeros((1, 3), dtype=np.int64)
-            self.coefficients = np.ones(1, dtype=np.float64)
-            self.n_charts = 1
-            self.param_domain = (0.0, 2.0 * math.pi)
+            self.n_charts, self.param_domain = 1, (0.0, 2.0 * math.pi)
             self.param_periods = (2.0 * math.pi, 2.0 * math.pi)
+        elif kind == "callable":
+            if eval_jet_fn is None:
+                raise ValueError("callable surface requires eval_jet_fn")
+            self.n_charts = int(1 if n_charts is None else n_charts)
+            self.param_domain = (
+                0.0, 2.0 * math.pi
+            ) if param_domain is None else param_domain
+            self.param_periods = (
+                None, None
+            ) if param_periods is None else param_periods
         else:
             raise ValueError(f"unsupported surface kind {kind!r}")
 
@@ -172,15 +131,10 @@ class ParametricSurface3D:
         self._sample_tree: cKDTree | None = None
         self._sample_spacing: float = math.inf
 
-        # Calibrate outward normal orientation and compute volume/area
         init_mesh = self.build_base_panels(panel_side=0.18, order=6)
-        signed_vol = float(
-            np.sum(
-                np.sum(init_mesh.nodes * init_mesh.normals, axis=2)
-                * init_mesh.weights
-            )
-            / 3.0
-        )
+        signed_vol = float(np.sum(np.sum(
+            init_mesh.nodes * init_mesh.normals, axis=2
+        ) * init_mesh.weights) / 3.0)
         if signed_vol < 0.0:
             self.orientation_sign = -1.0
         self.volume = abs(signed_vol)
@@ -189,234 +143,211 @@ class ParametricSurface3D:
 
     @classmethod
     def from_star(
-        cls,
-        exponents: Sequence[Sequence[int]],
-        coefficients: Sequence[float],
+        cls, exponents: Sequence[Sequence[int]], coefficients: Sequence[float],
         center: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
-        linear_map: np.ndarray | None = None,
-        *,
-        name: str = "",
+        linear_map: np.ndarray | None = None, *, name: str = "",
     ) -> ParametricSurface3D:
         """Construct a star-shaped parametric surface."""
         return cls(
-            kind="star",
-            name=name,
-            center=center,
-            linear_map=linear_map,
+            kind="star", name=name, center=center, linear_map=linear_map,
             exponents=np.asarray(exponents, dtype=np.int64),
             coefficients=np.asarray(coefficients, dtype=np.float64),
         )
 
     @classmethod
     def from_fourier_modes(
-        cls,
-        modes: Sequence[tuple[int, int, Sequence[float], Sequence[float]]],
+        cls, modes: Sequence[tuple[int, int, Sequence[float], Sequence[float]]],
         center: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
-        scale: float = 1.0,
-        rotation: np.ndarray | None = None,
-        *,
-        name: str = "",
+        scale: float = 1.0, rotation: np.ndarray | None = None, *, name: str = "",
     ) -> ParametricSurface3D:
         """Build a doubly periodic Fourier surface from ``(m, n, C, S)`` modes."""
-        norm_modes: list[tuple[int, int, np.ndarray, np.ndarray]] = []
-        for m_in, n_in, c_vec, s_vec in modes:
-            c_arr = np.asarray(c_vec, dtype=np.float64)
-            s_arr = np.asarray(s_vec, dtype=np.float64)
-            m_val, n_val = int(m_in), int(n_in)
-            if m_val < 0:
-                m_val, n_val, s_arr = -m_val, -n_val, -s_arr
-            norm_modes.append((m_val, n_val, c_arr, s_arr))
-        max_m = max(item[0] for item in norm_modes)
-        max_n = max(abs(item[1]) for item in norm_modes)
-        coeffs = np.zeros((max_m + 1, max_n + 1, 4, 3), dtype=np.float64)
-        for m, n, c_arr, s_arr in norm_modes:
-            sgn = 1.0 if n >= 0 else -1.0
-            n_abs = abs(n)
-            coeffs[m, n_abs, 0] += c_arr
-            coeffs[m, n_abs, 3] -= sgn * c_arr
-            coeffs[m, n_abs, 2] += s_arr
-            coeffs[m, n_abs, 1] += sgn * s_arr
-        coeffs[0, :, 2:] = 0.0
-        coeffs[:, 0, 1] = 0.0
-        coeffs[:, 0, 3] = 0.0
-        rot = (
-            np.eye(3, dtype=np.float64)
-            if rotation is None
-            else np.asarray(rotation, dtype=np.float64)
+        norm = []
+        for m_in, n_in, c_v, s_v in modes:
+            c_a, s_a = np.asarray(
+                c_v, dtype=np.float64
+            ), np.asarray(s_v, dtype=np.float64)
+            m_v, n_v = int(m_in), int(n_in)
+            if m_v < 0:
+                m_v, n_v, s_a = -m_v, -n_v, -s_a
+            norm.append((m_v, n_v, c_a, s_a))
+        coeffs = np.zeros(
+            (max(x[0] for x in norm) + 1, max(abs(x[1]) for x in norm) + 1, 4, 3),
+            dtype=np.float64
         )
-        coeffs = np.ascontiguousarray(float(scale) * (coeffs @ rot.T))
+        for m, n, c_a, s_a in norm:
+            sgn, na = (1.0 if n >= 0 else -1.0), abs(n)
+            coeffs[m, na, 0] += c_a
+            coeffs[m, na, 3] -= sgn * c_a
+            coeffs[m, na, 2] += s_a
+            coeffs[m, na, 1] += sgn * s_a
+        coeffs[0, :, 2:] = coeffs[:, 0, 1] = coeffs[:, 0, 3] = 0.0
+        rot = np.eye(3, dtype=np.float64) if rotation is None else np.asarray(
+            rotation, dtype=np.float64
+        )
         return cls(
-            kind="fourier",
-            name=name,
-            center=center,
-            fourier_coeffs=coeffs,
+            kind="fourier", name=name, center=center,
+            fourier_coeffs=np.ascontiguousarray(float(scale) * (coeffs @ rot.T))
         )
 
     @classmethod
     def from_torus_shape_modes(
-        cls,
-        shape_modes: dict[tuple[int, int], float],
+        cls, shape_modes: dict[tuple[int, int], float],
         center: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
-        scale: float = 1.0,
-        rotation: np.ndarray | None = None,
-        *,
-        name: str = "",
+        scale: float = 1.0, rotation: np.ndarray | None = None, *, name: str = "",
     ) -> ParametricSurface3D:
-        """Construct a wavy torus / stellarator surface (Epstein--Fryklund--Jiang eq.
-        4.12).
-        """
-        modes: list[
-            tuple[int, int, tuple[float, float, float], tuple[float, float, float]]
-        ] = []
-        for (i_idx, j_idx), val in shape_modes.items():
-            modes.append(
-                (1 - i_idx, j_idx + 1, (val / 2.0, 0.0, 0.0), (0.0, val / 2.0, 0.0))
+        """Construct a wavy torus / stellarator surface."""
+        modes = [
+            mode
+            for (i_idx, j_idx), val in shape_modes.items()
+            for mode in (
+                (1 - i_idx, j_idx + 1, (val / 2.0, 0.0, 0.0), (0.0, val / 2.0, 0.0)),
+                (
+                    1 - i_idx, j_idx - 1, (val / 2.0, 0.0, 0.0),
+                    (0.0, -val / 2.0, 0.0)
+                ),
+                (1 - i_idx, j_idx, (0.0, 0.0, 0.0), (0.0, 0.0, val)),
             )
-            modes.append(
-                (1 - i_idx, j_idx - 1, (val / 2.0, 0.0, 0.0), (0.0, -val / 2.0, 0.0))
-            )
-            modes.append((1 - i_idx, j_idx, (0.0, 0.0, 0.0), (0.0, 0.0, val)))
+        ]
         return cls.from_fourier_modes(
             modes, center=center, scale=scale, rotation=rotation, name=name
         )
 
+    @classmethod
+    def from_callable(
+        cls, eval_jet_fn: Callable[
+            [np.ndarray, np.ndarray, np.ndarray], np.ndarray
+        ], *,
+        n_charts: int = 1, param_domain: tuple[float, float] = (0.0, 2.0 * math.pi),
+        param_periods: tuple[float | None, float | None] = (None, None),
+        inside_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+        center: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
+        name: str = "callable", fingerprint_bytes: bytes = b"",
+    ) -> ParametricSurface3D:
+        """Construct a general smooth surface from a chart jet evaluator."""
+        return cls(
+            kind="callable", name=name, center=center, eval_jet_fn=eval_jet_fn,
+            inside_fn=inside_fn, n_charts=n_charts, param_domain=param_domain,
+            param_periods=param_periods, fingerprint_bytes=fingerprint_bytes,
+        )
+
     def position_rounding_bound(self, u_max: float) -> float:
         """Return float64 rounding bound :math:`\\eta_x` for ``eval_jet``."""
+        if self.kind == "callable":
+            return 16.0 * _UNIT_ROUNDING * max(self.max_abs_coord, 1.0)
         if self.kind == "fourier":
             p_arr = self.fourier_coeffs
-            nm, nn = p_arr.shape[0], p_arr.shape[1]
-            sq_sum = 0.0
+            active = np.any(p_arr != 0.0, axis=(2, 3))
+            nt = int(np.sum(active))
+            wt = 6.0 + u_max * (
+                np.arange(p_arr.shape[0])[:, None]
+                + np.arange(p_arr.shape[1])[None, :]
+            )
+            sq = 0.0
             for k in range(3):
-                active = np.any(p_arr != 0.0, axis=(2, 3))
                 z = np.sum(np.abs(p_arr[:, :, :, k]), axis=2)
-                m_grid = np.arange(nm, dtype=np.float64)[:, None]
-                n_grid = np.arange(nn, dtype=np.float64)[None, :]
-                nt = int(np.sum(active))
-                a_sum = float(np.sum(np.where(active, z, 0.0)))
-                b_sum = float(
-                    np.sum(
-                        np.where(active, z * (6.0 + u_max * (m_grid + n_grid)), 0.0)
-                    )
-                )
-                sq_sum += (
-                    b_sum + nt * a_sum + a_sum + abs(float(self.center[k]))
+                sq += (
+                    float(np.sum(np.where(active, z * wt, 0.0))) + (nt + 1)
+                    * float(np.sum(np.where(active, z, 0.0)))
+                    + abs(float(self.center[k]))
                 ) ** 2
-            return 1.001 * _UNIT_ROUNDING * math.sqrt(sq_sum)
-
+            return 1.001 * _UNIT_ROUNDING * math.sqrt(sq)
         r_sum = float(np.sum(np.abs(self.coefficients)))
-        if len(self.coefficients) == 1 and int(self.exponents[0].sum()) == 0:
-            q_sum = 0.0
-        else:
-            deg_sum = self.exponents.sum(axis=1).astype(np.float64)
-            q_sum = float(
+        q_sum = (
+            0.0
+            if (len(self.coefficients) == 1 and int(self.exponents[0].sum()) == 0)
+            else float(
                 np.sum(
                     np.abs(self.coefficients)
-                    * (9.5 * deg_sum + 3.0 + float(len(self.coefficients)))
+                    * (
+                        9.5 * self.exponents.sum(axis=1) + 3.0
+                        + len(self.coefficients)
+                    )
                 )
             )
+        )
         abs_m = np.abs(self.linear_map)
-        m_bound = math.sqrt(
+        m_b = math.sqrt(
             float(np.max(abs_m.sum(axis=1))) * float(np.max(abs_m.sum(axis=0)))
         )
-        c_norm = float(np.linalg.norm(self.center))
-        return (
-            1.001
-            * _UNIT_ROUNDING
-            * (m_bound * (q_sum + 15.2 * r_sum) + m_bound * r_sum + c_norm)
+        return 1.001 * _UNIT_ROUNDING * (
+            m_b * (q_sum + 16.2 * r_sum) + float(np.linalg.norm(self.center))
         )
 
     def eval_jet(
-        self,
-        charts: np.ndarray,
-        u: np.ndarray,
-        v: np.ndarray,
+        self, charts: np.ndarray, u: np.ndarray, v: np.ndarray
     ) -> np.ndarray:
-        """Evaluate surface position and first/second derivatives ``(m, 6, 3)``.
-
-        Returns ``J[:, 0..5, :] = [X, X_u, X_v, X_uu, X_uv, X_vv]``.
-        """
+        """Evaluate surface position and first/second derivatives ``(m, 6, 3)``."""
         ch = np.asarray(charts, dtype=np.int64).reshape(-1)
-        u_arr = np.asarray(u, dtype=np.float64).reshape(-1)
-        v_arr = np.asarray(v, dtype=np.float64).reshape(-1)
+        u_arr, v_arr = np.asarray(
+            u, dtype=np.float64
+        ).reshape(-1), np.asarray(v, dtype=np.float64).reshape(-1)
         n_pts = len(u_arr)
         if n_pts == 0:
             return np.zeros((0, 6, 3), dtype=np.float64)
-
+        if self.kind == "callable":
+            assert self._eval_jet_fn is not None
+            return np.asarray(self._eval_jet_fn(ch, u_arr, v_arr), dtype=np.float64)
         if n_pts >= 16:
-            compiled_jet = eval_jet_compiled(self, ch, u_arr, v_arr)
-            if compiled_jet is not None:
-                return compiled_jet
+            cj = eval_jet_compiled(self, ch, u_arr, v_arr)
+            if cj is not None:
+                return cj
 
         jet = np.zeros((n_pts, 6, 3), dtype=np.float64)
-
         if self.kind == "fourier":
-            p_arr = self.fourier_coeffs
-            nm, nn = p_arr.shape[0], p_arr.shape[1]
-            m_idx = np.arange(nm, dtype=np.float64)
-            n_idx = np.arange(nn, dtype=np.float64)
-            mu = u_arr[:, None] * m_idx[None, :]
-            nv = v_arr[:, None] * n_idx[None, :]
-            cm, sm = np.cos(mu), np.sin(mu)
-            cn, sn = np.cos(nv), np.sin(nv)
+            mu = u_arr[:, None] * np.arange(
+                self.fourier_coeffs.shape[0], dtype=np.float64
+            )[None, :]
+            nv = v_arr[:, None] * np.arange(
+                self.fourier_coeffs.shape[1], dtype=np.float64
+            )[None, :]
+            cm, sm, cn, sn = np.cos(mu), np.sin(mu), np.cos(nv), np.sin(nv)
             for m, n, a_c, b_c, g_c, d_c in self._active_fourier_modes:
-                c_m, s_m = cm[:, m : m + 1], sm[:, m : m + 1]
-                c_n, s_n = cn[:, n : n + 1], sn[:, n : n + 1]
-                p_val = a_c * c_m + g_c * s_m
-                q_val = b_c * c_m + d_c * s_m
-                pu = m * (g_c * c_m - a_c * s_m)
-                qu = m * (d_c * c_m - b_c * s_m)
-                jet[:, 0, :] += p_val * c_n + q_val * s_n
+                c_m, s_m, c_n, s_n = cm[
+                    :, m : m + 1
+                ], sm[:, m : m + 1], cn[:, n : n + 1], sn[:, n : n + 1]
+                p_v, q_v = a_c * c_m + g_c * s_m, b_c * c_m + d_c * s_m
+                pu, qu = m * (g_c * c_m - a_c * s_m), m * (d_c * c_m - b_c * s_m)
+                pos = p_v * c_n + q_v * s_n
+                jet[:, 0, :] += pos
                 jet[:, 1, :] += pu * c_n + qu * s_n
-                jet[:, 2, :] += n * (q_val * c_n - p_val * s_n)
-                jet[:, 3, :] -= (m * m) * (p_val * c_n + q_val * s_n)
+                jet[:, 2, :] += n * (q_v * c_n - p_v * s_n)
+                jet[:, 3, :] -= (m * m) * pos
                 jet[:, 4, :] += n * (qu * c_n - pu * s_n)
-                jet[:, 5, :] -= (n * n) * (p_val * c_n + q_val * s_n)
+                jet[:, 5, :] -= (n * n) * pos
             jet[:, 0, :] += self.center[None, :]
             return jet
 
-        # Star-shaped surface on 6 gnomonic cube-face charts
-        a = np.tan(u_arr)
-        b = np.tan(v_arr)
-        a1 = 1.0 + a * a
-        b1 = 1.0 + b * b
-        a2 = 2.0 * a * a1
-        b2 = 2.0 * b * b1
+        a, b = np.tan(u_arr), np.tan(v_arr)
+        a1, b1 = 1.0 + a * a, 1.0 + b * b
         qi = 1.0 / np.sqrt(1.0 + a * a + b * b)
-        q3 = qi * qi * qi
-        q5 = q3 * qi * qi
-
-        frames = _CUBE_FACE_FRAMES[ch]  # (n_pts, 3, 3)
-        e1 = frames[:, :, 0]
-        e2 = frames[:, :, 1]
-        e3 = frames[:, :, 2]
+        q3, q5 = qi**3, qi**5
+        frames = _CUBE_FACE_FRAMES[ch]
+        e1, e2, e3 = frames[:, :, 0], frames[:, :, 1], frames[:, :, 2]
         p_vec = a[:, None] * e1 + b[:, None] * e2 + e3
-        wa = e1 * qi[:, None] - (a * q3)[:, None] * p_vec
-        wb = e2 * qi[:, None] - (b * q3)[:, None] * p_vec
-        waa = (
-            (-2.0 * a * q3)[:, None] * e1
-            - q3[:, None] * p_vec
-            + (3.0 * a * a * q5)[:, None] * p_vec
+        wa, wb = (
+            e1 * qi[:, None] - (a * q3)[:, None] * p_vec,
+            e2 * qi[:, None] - (b * q3)[:, None] * p_vec
         )
-        wbb = (
-            (-2.0 * b * q3)[:, None] * e2
-            - q3[:, None] * p_vec
-            + (3.0 * b * b * q5)[:, None] * p_vec
-        )
+        waa = (-2.0 * a * q3)[:, None] * e1 + (
+            -q3 + 3.0 * a * a * q5
+        )[:, None] * p_vec
+        wbb = (-2.0 * b * q3)[:, None] * e2 + (
+            -q3 + 3.0 * b * b * q5
+        )[:, None] * p_vec
         wab = (
-            (-b * q3)[:, None] * e1
-            - (a * q3)[:, None] * e2
+            (-b * q3)[:, None] * e1 - (a * q3)[:, None] * e2
             + (3.0 * a * b * q5)[:, None] * p_vec
         )
-        w0 = p_vec * qi[:, None]
-        w_u = wa * a1[:, None]
-        w_v = wb * b1[:, None]
-        w_uu = waa * (a1 * a1)[:, None] + wa * a2[:, None]
-        w_uv = wab * (a1 * b1)[:, None]
-        w_vv = wbb * (b1 * b1)[:, None] + wb * b2[:, None]
+        w0, w_u, w_v = p_vec * qi[:, None], wa * a1[:, None], wb * b1[:, None]
+        w_uu, w_uv, w_vv = (
+            waa * (a1 * a1)[:, None] + wa * (2.0 * a * a1)[:, None],
+            wab * (a1 * b1)[:, None],
+            wbb * (b1 * b1)[:, None] + wb * (2.0 * b * b1)[:, None]
+        )
 
-        r = np.zeros(n_pts, dtype=np.float64)
-        grad_r = np.zeros((n_pts, 3), dtype=np.float64)
-        hess_r = np.zeros((n_pts, 3, 3), dtype=np.float64)
+        r, grad_r, hess_r = np.zeros(n_pts), np.zeros((n_pts, 3)), np.zeros((
+            n_pts, 3, 3
+        ))
         if len(self.coefficients) == 1 and int(self.exponents[0].sum()) == 0:
             r[:] = self.coefficients[0]
         else:
@@ -424,37 +355,31 @@ class ParametricSurface3D:
             pows = np.ones((n_pts, 3, max(max_exp + 1, 3)), dtype=np.float64)
             for pw in range(1, max_exp + 1):
                 pows[:, :, pw] = pows[:, :, pw - 1] * w0
-            for term_idx, coeff in enumerate(self.coefficients):
-                ex = self.exponents[term_idx]
-                f0 = np.empty((n_pts, 3), dtype=np.float64)
-                f1 = np.zeros((n_pts, 3), dtype=np.float64)
-                f2 = np.zeros((n_pts, 3), dtype=np.float64)
-                for ax in range(3):
-                    e = int(ex[ax])
-                    f0[:, ax] = pows[:, ax, e]
-                    if e > 0:
-                        f1[:, ax] = e * pows[:, ax, e - 1]
-                    if e > 1:
-                        f2[:, ax] = e * (e - 1) * pows[:, ax, e - 2]
-                r += coeff * f0[:, 0] * f0[:, 1] * f0[:, 2]
-                grad_r[:, 0] += coeff * f1[:, 0] * f0[:, 1] * f0[:, 2]
-                grad_r[:, 1] += coeff * f0[:, 0] * f1[:, 1] * f0[:, 2]
-                grad_r[:, 2] += coeff * f0[:, 0] * f0[:, 1] * f1[:, 2]
-                hess_r[:, 0, 0] += coeff * f2[:, 0] * f0[:, 1] * f0[:, 2]
-                hess_r[:, 1, 1] += coeff * f0[:, 0] * f2[:, 1] * f0[:, 2]
-                hess_r[:, 2, 2] += coeff * f0[:, 0] * f0[:, 1] * f2[:, 2]
-                h01 = coeff * f1[:, 0] * f1[:, 1] * f0[:, 2]
-                h02 = coeff * f1[:, 0] * f0[:, 1] * f1[:, 2]
-                h12 = coeff * f0[:, 0] * f1[:, 1] * f1[:, 2]
-                hess_r[:, 0, 1] += h01
-                hess_r[:, 1, 0] += h01
-                hess_r[:, 0, 2] += h02
-                hess_r[:, 2, 0] += h02
-                hess_r[:, 1, 2] += h12
-                hess_r[:, 2, 1] += h12
+            for coeff, ex in zip(self.coefficients, self.exponents, strict=True):
+                e0, e1_i, e2_i = int(ex[0]), int(ex[1]), int(ex[2])
+                f0 = [pows[:, 0, e0], pows[:, 1, e1_i], pows[:, 2, e2_i]]
+                f1 = [
+                    e_i * pows[
+                        :, ax, e_i - 1
+                    ] if e_i > 0 else np.zeros(n_pts) for ax,
+                    e_i in enumerate((e0, e1_i, e2_i))
+                ]
+                f2 = [
+                    e_i * (e_i - 1) * pows[
+                        :, ax, e_i - 2
+                    ] if e_i > 1 else np.zeros(n_pts) for ax,
+                    e_i in enumerate((e0, e1_i, e2_i))
+                ]
+                r += coeff * f0[0] * f0[1] * f0[2]
+                for ax, (o1, o2) in enumerate(((1, 2), (0, 2), (0, 1))):
+                    grad_r[:, ax] += coeff * f1[ax] * f0[o1] * f0[o2]
+                    hess_r[:, ax, ax] += coeff * f2[ax] * f0[o1] * f0[o2]
+                for ia, ja, ka in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+                    hij = coeff * f1[ia] * f1[ja] * f0[ka]
+                    hess_r[:, ia, ja] += hij
+                    hess_r[:, ja, ia] += hij
 
-        ru = np.sum(grad_r * w_u, axis=1)
-        rv = np.sum(grad_r * w_v, axis=1)
+        ru, rv = np.sum(grad_r * w_u, axis=1), np.sum(grad_r * w_v, axis=1)
         ruu = np.sum(grad_r * w_uu, axis=1) + np.einsum(
             "ni,nij,nj->n", w_u, hess_r, w_u
         )
@@ -464,31 +389,22 @@ class ParametricSurface3D:
         rvv = np.sum(grad_r * w_vv, axis=1) + np.einsum(
             "ni,nij,nj->n", w_v, hess_r, w_v
         )
-
-        y_jet = np.empty((n_pts, 6, 3), dtype=np.float64)
-        y_jet[:, 0, :] = r[:, None] * w0
-        y_jet[:, 1, :] = ru[:, None] * w0 + r[:, None] * w_u
-        y_jet[:, 2, :] = rv[:, None] * w0 + r[:, None] * w_v
-        y_jet[:, 3, :] = (
-            ruu[:, None] * w0 + 2.0 * ru[:, None] * w_u + r[:, None] * w_uu
-        )
-        y_jet[:, 4, :] = (
-            ruv[:, None] * w0
-            + ru[:, None] * w_v
-            + rv[:, None] * w_u
-            + r[:, None] * w_uv
-        )
-        y_jet[:, 5, :] = (
-            rvv[:, None] * w0 + 2.0 * rv[:, None] * w_v + r[:, None] * w_vv
-        )
-
+        y_jet = np.stack([
+            r[:, None] * w0,
+            ru[:, None] * w0 + r[:, None] * w_u,
+            rv[:, None] * w0 + r[:, None] * w_v,
+            ruu[:, None] * w0 + 2.0 * ru[:, None] * w_u + r[:, None] * w_uu,
+            ruv[:, None] * w0 + ru[:, None] * w_v + rv[:, None] * w_u + r[:, None]
+            * w_uv,
+            rvv[:, None] * w0 + 2.0 * rv[:, None] * w_v + r[:, None] * w_vv,
+        ], axis=1)
         jet = y_jet @ self.linear_map.T
         jet[:, 0, :] += self.center[None, :]
         return jet
 
-    def eval_normals_and_area(
-        self, jet: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def eval_normals_and_area(self, jet: np.ndarray) -> tuple[
+        np.ndarray, np.ndarray
+    ]:
         """Compute outward unit normals and surface area elements from *jet*."""
         cross = self.orientation_sign * np.cross(jet[:, 1, :], jet[:, 2, :])
         area = np.linalg.norm(cross, axis=1)
@@ -499,123 +415,81 @@ class ParametricSurface3D:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return the 3x3 shape operator (positive for a sphere) and unit normal."""
         jet = self.eval_jet(
-            np.array([chart], dtype=np.int64),
-            np.array([u], dtype=np.float64),
-            np.array([v], dtype=np.float64),
+            np.array([chart], dtype=np.int64), np.array([u]), np.array([v])
         )[0]
-        n_vec, _ = self.eval_normals_and_area(jet[None, :, :])
-        normal = n_vec[0]
-        first = np.array(
-            [
-                [float(jet[1] @ jet[1]), float(jet[1] @ jet[2])],
-                [float(jet[1] @ jet[2]), float(jet[2] @ jet[2])],
-            ],
-            dtype=np.float64,
-        )
-        second = -np.array(
-            [
-                [float(jet[3] @ normal), float(jet[4] @ normal)],
-                [float(jet[4] @ normal), float(jet[5] @ normal)],
-            ],
-            dtype=np.float64,
-        )
+        normal = self.eval_normals_and_area(jet[None, :, :])[0][0]
+        first = np.array([
+            [float(jet[1] @ jet[1]), float(jet[1] @ jet[2])],
+            [float(jet[1] @ jet[2]), float(jet[2] @ jet[2])]
+        ])
+        second = -np.array([
+            [float(jet[3] @ normal), float(jet[4] @ normal)],
+            [float(jet[4] @ normal), float(jet[5] @ normal)]
+        ])
         tang = np.stack([jet[1], jet[2]], axis=1) @ np.linalg.inv(first)
         return tang @ second @ tang.T, normal
 
     def _rechart_star(
         self, charts: np.ndarray, u: np.ndarray, v: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Re-express star-surface parameters on the cube face holding each
-        direction.
-        """
-        a = np.tan(u)
-        b = np.tan(v)
         frames = _CUBE_FACE_FRAMES[charts]
         q_vec = (
-            a[:, None] * frames[:, :, 0]
-            + b[:, None] * frames[:, :, 1]
-            + frames[:, :, 2]
+            np.tan(u)[:, None] * frames[:, :, 0] + np.tan(v)[:, None]
+            * frames[:, :, 1] + frames[:, :, 2]
         )
-        dots = q_vec @ _CUBE_FACE_FRAMES[:, :, 2].T  # (m, 6)
+        dots = q_vec @ _CUBE_FACE_FRAMES[:, :, 2].T
         new_ch = np.argmax(dots, axis=1).astype(np.int64)
         z = dots[np.arange(len(charts)), new_ch]
-        new_frames = _CUBE_FACE_FRAMES[new_ch]
-        new_u = np.arctan(np.sum(q_vec * new_frames[:, :, 0], axis=1) / z)
-        new_v = np.arctan(np.sum(q_vec * new_frames[:, :, 1], axis=1) / z)
-        return new_ch, new_u, new_v
+        nf = _CUBE_FACE_FRAMES[new_ch]
+        return new_ch, np.arctan(np.sum(
+            q_vec * nf[:, :, 0], axis=1
+        ) / z), np.arctan(np.sum(q_vec * nf[:, :, 1], axis=1) / z)
 
     def canonicalize_params(
         self, u: np.ndarray, v: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """Wrap periodic chart parameters ``(u, v)`` into the canonical chart domain.
-
-        Uses ``param_periods`` and ``param_domain`` so callers do not need to
-        branch on ``kind``. Non-periodic coordinates are returned unchanged.
         """
-        u_out = np.asarray(u, dtype=np.float64).copy()
-        v_out = np.asarray(v, dtype=np.float64).copy()
-        a_dom = float(self.param_domain[0])
-        per_u, per_v = self.param_periods
-        if per_u is not None:
-            u_out = a_dom + np.mod(u_out - a_dom, per_u)
-            u_out = np.where(u_out >= a_dom + per_u, a_dom, u_out)
-        if per_v is not None:
-            v_out = a_dom + np.mod(v_out - a_dom, per_v)
-            v_out = np.where(v_out >= a_dom + per_v, a_dom, v_out)
-        return u_out, v_out
+        a_d = float(self.param_domain[0])
+        out = []
+        for arr, per in ((u, self.param_periods[0]), (v, self.param_periods[1])):
+            val = np.asarray(arr, dtype=np.float64).copy()
+            if per is not None:
+                val = a_d + np.mod(val - a_d, per)
+                val = np.where(val >= a_d + per, a_d, val)
+            out.append(val)
+        return out[0], out[1]
 
     def canonicalize_chart_params(
         self, charts: np.ndarray, u: np.ndarray, v: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Map ``(charts, u, v)`` into canonical chart indices and domains.
-
-        Wraps periodic coordinates via :meth:`canonicalize_params` and, on
-        multi-chart star-shaped surfaces, recharts parameters that walked
-        outside ``[-pi/4, pi/4]^2`` onto their containing cube face.
-        """
-        ch_out = np.asarray(charts, dtype=np.int64).copy()
-        u_out, v_out = self.canonicalize_params(u, v)
-        if self.n_charts > 1 and self.param_periods == (None, None):
-            a_dom, b_dom = self.param_domain
-            out_chart = (
-                (u_out < a_dom)
-                | (u_out > b_dom)
-                | (v_out < a_dom)
-                | (v_out > b_dom)
-            )
-            if out_chart.any():
-                rc_ch, rc_u, rc_v = self._rechart_star(
-                    ch_out[out_chart], u_out[out_chart], v_out[out_chart]
+        """Map ``(charts, u, v)`` into canonical chart indices and domains."""
+        ch_o = np.asarray(charts, dtype=np.int64).copy()
+        u_o, v_o = self.canonicalize_params(u, v)
+        if self.kind == "star":
+            a_d, b_d = self.param_domain
+            out_c = (u_o < a_d) | (u_o > b_d) | (v_o < a_d) | (v_o > b_d)
+            if out_c.any():
+                ch_o[out_c], u_o[out_c], v_o[out_c] = self._rechart_star(
+                    ch_o[out_c], u_o[out_c], v_o[out_c]
                 )
-                ch_out[out_chart] = rc_ch
-                u_out[out_chart] = rc_u
-                v_out[out_chart] = rc_v
-        return ch_out, u_out, v_out
+        return ch_o, u_o, v_o
 
     def clip_params_to_box(
         self, u: float, v: float, box: np.ndarray
     ) -> tuple[float, float]:
         """Map ``(u, v)`` into panel box ``[u0, u1] x [v0, v1]`` respecting
-        periodicity.
-
-        For periodic axes (where ``param_periods`` is not ``None``), shifts
-        the parameter by the integer multiple of its period nearest to the
-        panel midpoint before clipping to ``[lo, hi]``, preserving exact signed
-        offsets across periodic seams.
-        """
-        u0, u1, v0, v1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-        per_u, per_v = self.param_periods
-        if per_u is not None:
-            mid_u = 0.5 * (u0 + u1)
-            u_val = mid_u + ((float(u) - mid_u + 0.5 * per_u) % per_u - 0.5 * per_u)
-        else:
-            u_val = float(u)
-        if per_v is not None:
-            mid_v = 0.5 * (v0 + v1)
-            v_val = mid_v + ((float(v) - mid_v + 0.5 * per_v) % per_v - 0.5 * per_v)
-        else:
-            v_val = float(v)
-        return float(np.clip(u_val, u0, u1)), float(np.clip(v_val, v0, v1))
+        periodicity."""
+        res = []
+        for val, lo, hi, per in (
+            (u, float(box[0]), float(box[1]), self.param_periods[0]),
+            (v, float(box[2]), float(box[3]), self.param_periods[1])
+        ):
+            w = 0.5 * (lo + hi) + (
+                (float(val) - 0.5 * (lo + hi) + 0.5 * per) % per - 0.5 * per
+            ) if per is not None else float(val)
+            res.append(float(np.clip(w, lo, hi)))
+        return res[0], res[1]
 
     def ensure_samples(self, spacing: float) -> None:
         """Build a surface sample cloud with maximum spacing at most *spacing*."""
@@ -625,416 +499,276 @@ class ParametricSurface3D:
         probe = a + (b - a) * (np.arange(32, dtype=np.float64) + 0.5) / 32.0
         pu, pv = np.meshgrid(probe, probe, indexing="ij")
         pu_f, pv_f = pu.ravel(), pv.ravel()
-        all_u: list[np.ndarray] = []
-        all_c: list[np.ndarray] = []
+        per_u, per_v = self.param_periods
+        all_u, all_c = [], []
         for ch in range(self.n_charts):
             jet = self.eval_jet(np.full(len(pu_f), ch, dtype=np.int64), pu_f, pv_f)
-            max_lu = float(np.max(np.linalg.norm(jet[:, 1, :], axis=1)))
-            max_lv = float(np.max(np.linalg.norm(jet[:, 2, :], axis=1)))
             nu = max(
                 4,
-                math.ceil((b - a) * max_lu / spacing) + int(self.kind == "star"),
+                math.ceil((b - a) * float(np.max(np.linalg.norm(
+                    jet[:, 1, :], axis=1
+                ))) / spacing) + int(per_u is None)
             )
             nv = max(
                 4,
-                math.ceil((b - a) * max_lv / spacing) + int(self.kind == "star"),
+                math.ceil((b - a) * float(np.max(np.linalg.norm(
+                    jet[:, 2, :], axis=1
+                ))) / spacing) + int(per_v is None)
             )
-            if self.kind == "fourier":
-                uu = a + (b - a) * np.arange(nu, dtype=np.float64) / float(nu)
-                vv = a + (b - a) * np.arange(nv, dtype=np.float64) / float(nv)
-            else:
-                uu = np.linspace(a, b, nu)
-                vv = np.linspace(a, b, nv)
+            uu = (
+                a + (b - a) * np.arange(nu) / float(nu) if per_u is not None
+                else np.linspace(a, b, nu)
+            )
+            vv = (
+                a + (b - a) * np.arange(nv) / float(nv) if per_v is not None
+                else np.linspace(a, b, nv)
+            )
             gu, gv = np.meshgrid(uu, vv, indexing="ij")
             all_u.append(np.stack([gu.ravel(), gv.ravel()], axis=1))
             all_c.append(np.full(nu * nv, ch, dtype=np.int64))
-        sample_params = np.concatenate(all_u, axis=0)
-        sample_charts = np.concatenate(all_c, axis=0)
-        self._sample_params = sample_params
-        self._sample_charts = sample_charts
-        jet_s = self.eval_jet(
-            sample_charts,
-            sample_params[:, 0],
-            sample_params[:, 1],
-        )
-        self._sample_points = jet_s[:, 0, :].copy()
+        self._sample_params = np.concatenate(all_u, axis=0)
+        self._sample_charts = np.concatenate(all_c, axis=0)
+        self._sample_points = self.eval_jet(
+            self._sample_charts, self._sample_params[:, 0], self._sample_params[:, 1]
+        )[:, 0, :].copy()
         self._sample_tree = cKDTree(self._sample_points)
         self._sample_spacing = float(spacing)
 
     def _newton_batch(
-        self,
-        points: np.ndarray,
-        charts: np.ndarray,
-        u_init: np.ndarray,
-        v_init: np.ndarray,
-        *,
-        max_iter: int = 60,
-        use_rounding_slack: bool = True,
+        self, points: np.ndarray, charts: np.ndarray, u_init: np.ndarray,
+        v_init: np.ndarray, *,
+        max_iter: int = 60, use_rounding_slack: bool = True,
         abs_eigenvalue_step: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Run vectorized Newton / absolute-eigenvalue foot search on a batch."""
         x = np.asarray(points, dtype=np.float64)
-        ch = np.asarray(charts, dtype=np.int64).copy()
-        u = np.asarray(u_init, dtype=np.float64).copy()
-        v = np.asarray(v_init, dtype=np.float64).copy()
+        ch, u, v = np.asarray(charts, dtype=np.int64).copy(), np.asarray(
+            u_init, dtype=np.float64
+        ).copy(), np.asarray(v_init, dtype=np.float64).copy()
         m = len(x)
         if m == 0:
             return u, v, np.zeros((0, 6, 3), dtype=np.float64)
-
-        compiled_res = newton_batch_compiled(
-            self,
-            x,
-            ch,
-            u,
-            v,
-            max_iter=max_iter,
-            use_rounding_slack=use_rounding_slack,
-            abs_eigenvalue_step=abs_eigenvalue_step,
-        )
-        if compiled_res is not None:
-            return compiled_res
+        if self.kind != "callable":
+            cr = newton_batch_compiled(
+                self, x, ch, u, v, max_iter=max_iter,
+                use_rounding_slack=use_rounding_slack,
+                abs_eigenvalue_step=abs_eigenvalue_step,
+            )
+            if cr is not None:
+                return cr
 
         jet = self.eval_jet(ch, u, v)
-        diff = x - jet[:, 0, :]
-        d2 = np.sum(diff * diff, axis=1)
-        active = np.ones(m, dtype=bool)
-        c_norm = float(np.linalg.norm(self.center))
-
+        d2, active, c_norm = np.sum(
+            (x - jet[:, 0, :]) ** 2, axis=1
+        ), np.ones(m, dtype=bool), float(np.linalg.norm(self.center))
         for _ in range(max_iter):
             idx = np.flatnonzero(active)
             if len(idx) == 0:
                 break
-            r = x[idx] - jet[idx, 0, :]
-            xu = jet[idx, 1, :]
-            xv = jet[idx, 2, :]
-            xuu = jet[idx, 3, :]
-            xuv = jet[idx, 4, :]
-            xvv = jet[idx, 5, :]
-
-            g1 = np.sum(r * xu, axis=1)
-            g2 = np.sum(r * xv, axis=1)
-            e11 = np.sum(xu * xu, axis=1)
-            e12 = np.sum(xu * xv, axis=1)
-            e22 = np.sum(xv * xv, axis=1)
-            a11 = e11 - np.sum(r * xuu, axis=1)
-            a12 = e12 - np.sum(r * xuv, axis=1)
-            a22 = e22 - np.sum(r * xvv, axis=1)
-            det = a11 * a22 - a12 * a12
-            det_e = np.maximum(e11 * e22 - e12 * e12, 1.0e-300)
-
+            r, xu, xv = x[idx] - jet[idx, 0, :], jet[idx, 1, :], jet[idx, 2, :]
+            g1, g2 = np.sum(r * xu, axis=1), np.sum(r * xv, axis=1)
+            e11, e12, e22 = np.sum(
+                xu * xu, axis=1
+            ), np.sum(xu * xv, axis=1), np.sum(xv * xv, axis=1)
+            a11, a12, a22 = e11 - np.sum(r * jet[idx, 3, :], axis=1), e12 - np.sum(
+                r * jet[idx, 4, :], axis=1
+            ), e22 - np.sum(r * jet[idx, 5, :], axis=1)
             if not abs_eigenvalue_step:
+                det, det_e = a11 * a22 - a12 * a12, np.maximum(
+                    e11 * e22 - e12 * e12, 1.0e-300
+                )
                 good = (a11 > 0.0) & (det > 1.0e-3 * det_e)
-                h11 = np.where(good, a11, e11)
-                h12 = np.where(good, a12, e12)
-                h22 = np.where(good, a22, e22)
-                hdet = np.where(good, det, det_e)
-                du = (h22 * g1 - h12 * g2) / hdet
-                dv = (h11 * g2 - h12 * g1) / hdet
+                h11, h12, h22, hdet = np.where(good, a11, e11), np.where(
+                    good, a12, e12
+                ), np.where(good, a22, e22), np.where(good, det, det_e)
+                du, dv = (h22 * g1 - h12 * g2) / hdet, (h11 * g2 - h12 * g1) / hdet
             else:
-                l1 = np.sqrt(np.maximum(e11, 1.0e-300))
-                l2 = e12 / l1
-                l3 = np.sqrt(np.maximum(e22 - l2 * l2, 1.0e-300))
-                b11 = a11 / e11
-                b12 = (a12 / l1 - b11 * l2) / l3
-                b22 = (a22 - 2.0 * l2 * a12 / l1 + l2 * l2 * b11) / (l3 * l3)
-                th = 0.5 * np.arctan2(2.0 * b12, b11 - b22)
-                cq, sq = np.cos(th), np.sin(th)
-                la = b11 * cq * cq + 2.0 * b12 * cq * sq + b22 * sq * sq
-                lb = b11 * sq * sq - 2.0 * b12 * cq * sq + b22 * cq * cq
-                y1 = g1 / l1
-                y2 = (g2 - l2 * y1) / l3
-                z1 = (cq * y1 + sq * y2) / np.maximum(np.abs(la), 1.0e-9)
-                z2 = (cq * y2 - sq * y1) / np.maximum(np.abs(lb), 1.0e-9)
-                w1 = cq * z1 - sq * z2
-                w2 = sq * z1 + cq * z2
-                dv = w2 / l3
-                du = (w1 - l2 * dv) / l1
-
+                du, dv = _solve_2x2_metric_abs_eig_step(
+                    a11, a12, a22, e11, e12, e22, g1, g2
+                )
             step_sz = np.sqrt(du * du * e11 + dv * dv * e22)
             small = step_sz < 1.0e-15
             if small.any():
                 active[idx[small]] = False
                 keep = ~small
-                idx = idx[keep]
+                idx, du, dv, step_sz = idx[keep], du[keep], dv[keep], step_sz[keep]
                 if len(idx) == 0:
                     break
-                du, dv, step_sz = du[keep], dv[keep], step_sz[keep]
-
-            if abs_eigenvalue_step:
-                t_step = np.minimum(
-                    1.0,
-                    0.4 / np.maximum(np.maximum(np.abs(du), np.abs(dv)), 1.0e-300),
-                )
-            else:
-                t_step = np.ones(len(idx), dtype=np.float64)
-
+            t_step = np.minimum(
+                1.0, 0.4 / np.maximum(np.maximum(np.abs(du), np.abs(dv)), 1.0e-300)
+            ) if abs_eigenvalue_step else np.ones(len(idx))
             accepted = np.zeros(len(idx), dtype=bool)
-            cand_u = u[idx].copy()
-            cand_v = v[idx].copy()
-            cand_jet = jet[idx].copy()
-            cand_d2 = d2[idx].copy()
-            eps_cached = np.full(len(idx), -1.0, dtype=np.float64)
-
+            cand_u, cand_v, cand_jet, cand_d2 = (
+                u[idx].copy(), v[idx].copy(), jet[idx].copy(), d2[idx].copy()
+            )
+            eps_c = np.full(len(idx), -1.0)
             for _ls in range(30):
                 rem = np.flatnonzero(~accepted)
                 if len(rem) == 0:
                     break
-                g_idx = idx[rem]
-                tu = u[g_idx] + t_step[rem] * du[rem]
-                tv = v[g_idx] + t_step[rem] * dv[rem]
-                t_jet = self.eval_jet(ch[g_idx], tu, tv)
-                t_diff = x[g_idx] - t_jet[:, 0, :]
-                q2 = np.sum(t_diff * t_diff, axis=1)
-                d2_old = d2[g_idx]
-
+                gi = idx[rem]
+                tu, tv = u[gi] + t_step[rem] * du[rem], v[gi] + t_step[rem] * dv[rem]
+                if self.kind == "callable":
+                    a_d, b_d = self.param_domain
+                    pu, pv = self.param_periods
+                    tu = (
+                        a_d + np.mod(tu - a_d, pu) if pu is not None
+                        else np.clip(tu, a_d, b_d)
+                    )
+                    tv = (
+                        a_d + np.mod(tv - a_d, pv) if pv is not None
+                        else np.clip(tv, a_d, b_d)
+                    )
+                t_jet = self.eval_jet(ch[gi], tu, tv)
+                q2, d2_old = np.sum((x[gi] - t_jet[:, 0, :]) ** 2, axis=1), d2[gi]
                 if use_rounding_slack:
                     ok = q2 <= d2_old
-                    need_slack = ~ok
-                    if need_slack.any():
-                        ns_local = np.flatnonzero(need_slack)
-                        ns_rem = rem[ns_local]
-                        uncomp = eps_cached[ns_rem] < 0.0
-                        if uncomp.any():
-                            u_max_val = float(
-                                np.max(
-                                    np.maximum(
-                                        np.abs(u[g_idx[ns_local]]),
-                                        np.abs(v[g_idx[ns_local]]),
-                                    )
-                                    + np.maximum(
-                                        np.abs(du[ns_rem]), np.abs(dv[ns_rem])
-                                    )
-                                )
-                            )
-                            # Fast lower bound before full eta_x bound
-                            x_norm = np.linalg.norm(t_jet[ns_local, 0, :], axis=1)
-                            lo_eta = _UNIT_ROUNDING * (8.0 * x_norm - 7.0 * c_norm)
+                    ns = np.flatnonzero(~ok)
+                    if len(ns) > 0:
+                        ns_r = rem[ns]
+                        if (eps_c[ns_r] < 0.0).any():
+                            u_mx = float(np.max(np.maximum(
+                                np.abs(u[gi[ns]]), np.abs(v[gi[ns]])
+                            ) + np.maximum(np.abs(du[ns_r]), np.abs(dv[ns_r]))))
+                            lo_eta = _UNIT_ROUNDING * (8.0 * np.linalg.norm(
+                                t_jet[ns, 0, :], axis=1
+                            ) - 7.0 * c_norm)
                             fast_ok = (lo_eta > 0.0) & (
-                                q2[ns_local]
-                                <= d2_old[ns_local]
+                                q2[ns] <= d2_old[ns]
                                 + position_rounding_slack(
-                                    d2_old[ns_local],
-                                    float(np.max(np.maximum(lo_eta, 0.0))),
+                                    d2_old[ns],
+                                    float(np.max(np.maximum(lo_eta, 0.0)))
                                 )
                             )
-                            eta_full = self.position_rounding_bound(u_max_val)
-                            eps_vals = position_rounding_slack(
-                                d2_old[ns_local], eta_full
+                            eps_c[ns_r] = position_rounding_slack(
+                                d2_old[ns], self.position_rounding_bound(u_mx)
                             )
-                            eps_cached[ns_rem] = eps_vals
-                            ok[ns_local] = fast_ok | (
-                                q2[ns_local] <= d2_old[ns_local] + eps_vals
-                            )
+                            ok[ns] = fast_ok | (q2[ns] <= d2_old[ns] + eps_c[ns_r])
                         else:
-                            ok[ns_local] = (
-                                q2[ns_local] <= d2_old[ns_local] + eps_cached[ns_rem]
-                            )
+                            ok[ns] = q2[ns] <= d2_old[ns] + eps_c[ns_r]
                 else:
-                    # Legacy fragile test (Section 7.1 fault) for direct fault/cure
-                    # tests
                     ok = q2 <= d2_old * (1.0 + 1.0e-13) + 1.0e-31
-
                 if ok.any():
-                    ok_rem = rem[ok]
-                    accepted[ok_rem] = True
-                    cand_u[ok_rem] = tu[ok]
-                    cand_v[ok_rem] = tv[ok]
-                    cand_jet[ok_rem] = t_jet[ok]
-                    cand_d2[ok_rem] = q2[ok]
+                    ok_r = rem[ok]
+                    accepted[ok_r] = True
+                    cand_u[ok_r], cand_v[ok_r] = tu[ok], tv[ok]
+                    cand_jet[ok_r], cand_d2[ok_r] = t_jet[ok], q2[ok]
                 t_step[rem[~ok]] *= 0.5
-
-            if (~accepted).any():
-                active[idx[~accepted]] = False
+            active[idx[~accepted]] = False
             if accepted.any():
-                acc_idx = idx[accepted]
-                u[acc_idx] = cand_u[accepted]
-                v[acc_idx] = cand_v[accepted]
-                jet[acc_idx] = cand_jet[accepted]
-                d2[acc_idx] = cand_d2[accepted]
-                done = (t_step[accepted] * step_sz[accepted]) < 3.0e-15
-                if done.any():
-                    active[acc_idx[done]] = False
-
+                ai = idx[accepted]
+                u[ai], v[ai], jet[ai], d2[ai] = (
+                    cand_u[accepted], cand_v[accepted], cand_jet[accepted],
+                    cand_d2[accepted]
+                )
+                active[ai[(t_step[accepted] * step_sz[accepted]) < 3.0e-15]] = False
         return u, v, jet
 
     def find_foot_points(
-        self,
-        points: np.ndarray,
-        *,
-        sample_spacing: float = 0.05,
+        self, points: np.ndarray, *, sample_spacing: float = 0.05,
         tol_miss: float = _DEFAULT_SIDEWAYS_MISS_LIMIT,
-        use_rounding_slack: bool = True,
-        enable_saddle_recovery: bool = True,
+        use_rounding_slack: bool = True, enable_saddle_recovery: bool = True,
     ) -> FootSearchResult:
         """Project *points* onto the nearest boundary foot point with sideways-miss
-        audit.
-
-        Parameters
-        ----------
-        points:
-            Query coordinates of shape ``(m, 3)``.
-        sample_spacing:
-            Maximum spacing of the seed sample cloud used to initialize Newton.
-        tol_miss:
-            Tangential sideways-miss threshold (default ``1e-13``).
-        use_rounding_slack:
-            If ``True`` (default), use the rounding-aware acceptance test of
-            :func:`position_rounding_slack`; if ``False``, use the legacy
-            ``q_new <= q_old * (1 + 1e-13) + 1e-31`` test (for fault tests).
-        enable_saddle_recovery:
-            If ``True`` (default), run second-stage absolute-eigenvalue Newton
-            iterations on any point whose sideways miss exceeds *tol_miss*.
-
-        Returns
-        -------
-        FootSearchResult
-            Signed depths (positive inside), foot coordinates, outward normals,
-            chart parameters, sideways misses, and convergence status flags.
-        """
+        audit."""
         pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
         m = len(pts)
         if m == 0:
             return FootSearchResult(
-                depth=np.zeros(0, dtype=np.float64),
-                foot=np.zeros((0, 3), dtype=np.float64),
-                normal=np.zeros((0, 3), dtype=np.float64),
-                chart=np.zeros(0, dtype=np.int64),
-                params=np.zeros((0, 2), dtype=np.float64),
-                sideways_miss=np.zeros(0, dtype=np.float64),
-                status=np.zeros(0, dtype=np.int8),
-                max_miss=0.0,
-                n_flagged=0,
+                np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(
+                    0, dtype=np.int64
+                ),
+                np.zeros((0, 2)), np.zeros(0), np.zeros(0, dtype=np.int8), 0.0, 0,
             )
-
         self.ensure_samples(sample_spacing)
-        assert self._sample_tree is not None
-        assert self._sample_charts is not None
-        assert self._sample_params is not None
-
-        kd_workers = effective_cpu_threads() if m >= 4096 else 1
-        _, nearest = self._sample_tree.query(pts, workers=kd_workers)
-        ch = self._sample_charts[nearest].copy()
-        u0 = self._sample_params[nearest, 0].copy()
-        v0 = self._sample_params[nearest, 1].copy()
-
+        assert (
+            self._sample_tree is not None and self._sample_charts is not None
+            and self._sample_params is not None
+        )
+        _, nearest = self._sample_tree.query(
+            pts, workers=effective_cpu_threads() if m >= 4096 else 1
+        )
+        ch, u0, v0 = self._sample_charts[nearest].copy(), self._sample_params[
+            nearest, 0
+        ].copy(), self._sample_params[nearest, 1].copy()
         u, v, jet = self._newton_batch(
-            pts,
-            ch,
-            u0,
-            v0,
-            max_iter=60,
-            use_rounding_slack=use_rounding_slack,
-            abs_eigenvalue_step=False,
+            pts, ch, u0, v0, max_iter=60, use_rounding_slack=use_rounding_slack
         )
         normals, _ = self.eval_normals_and_area(jet)
         r_vec = pts - jet[:, 0, :]
         signed_out = np.sum(r_vec * normals, axis=1)
-        depth = -signed_out
-        miss = np.linalg.norm(r_vec - signed_out[:, None] * normals, axis=1)
+        depth, miss = -signed_out, np.linalg.norm(
+            r_vec - signed_out[:, None] * normals, axis=1
+        )
         status = np.zeros(m, dtype=np.int8)
 
         bad = np.flatnonzero(miss > tol_miss)
         if len(bad) > 0 and enable_saddle_recovery:
-            b_ch = ch[bad].copy()
-            b_u = u0[bad].copy()
-            b_v = v0[bad].copy()
-            b_pts = pts[bad]
-            still = np.arange(len(bad))
-            for _round in range(8):
+            b_ch, b_u, b_v, b_pts, still = (
+                ch[bad].copy(), u0[bad].copy(), v0[bad].copy(), pts[bad],
+                np.arange(len(bad))
+            )
+            for _ in range(8):
                 if len(still) == 0:
                     break
                 bu, bv, bjet = self._newton_batch(
-                    b_pts[still],
-                    b_ch[still],
-                    b_u[still],
-                    b_v[still],
-                    max_iter=25,
-                    use_rounding_slack=use_rounding_slack,
-                    abs_eigenvalue_step=True,
+                    b_pts[still], b_ch[still], b_u[still], b_v[still], max_iter=25,
+                    use_rounding_slack=use_rounding_slack, abs_eigenvalue_step=True
                 )
                 bn, _ = self.eval_normals_and_area(bjet)
                 br = b_pts[still] - bjet[:, 0, :]
                 bs = np.sum(br * bn, axis=1)
                 bm = np.linalg.norm(br - bs[:, None] * bn, axis=1)
-
                 fixed = bm <= tol_miss
                 if fixed.any():
-                    g_fix = bad[still[fixed]]
-                    ch[g_fix] = b_ch[still[fixed]]
-                    u[g_fix] = bu[fixed]
-                    v[g_fix] = bv[fixed]
-                    jet[g_fix] = bjet[fixed]
-                    normals[g_fix] = bn[fixed]
-                    depth[g_fix] = -bs[fixed]
-                    miss[g_fix] = bm[fixed]
-                    status[g_fix] = 1
-
-                rem_local = ~fixed
-                b_u[still[rem_local]] = bu[rem_local]
-                b_v[still[rem_local]] = bv[rem_local]
-                still = still[rem_local]
+                    gf = bad[still[fixed]]
+                    ch[gf] = b_ch[still[fixed]]
+                    u[gf], v[gf], jet[gf] = bu[fixed], bv[fixed], bjet[fixed]
+                    normals[gf], depth[gf] = bn[fixed], -bs[fixed]
+                    miss[gf], status[gf] = bm[fixed], 1
+                rem = ~fixed
+                b_u[still[rem]], b_v[still[rem]] = bu[rem], bv[rem]
+                still = still[rem]
                 if len(still) > 0 and self.kind == "star":
-                    out_chart = (
-                        np.maximum(np.abs(b_u[still]), np.abs(b_v[still])) > 0.8
-                    )
-                    if out_chart.any():
-                        rc_idx = still[out_chart]
-                        rc_ch, rc_u, rc_v = self._rechart_star(
-                            b_ch[rc_idx], b_u[rc_idx], b_v[rc_idx]
+                    oc = np.maximum(np.abs(b_u[still]), np.abs(b_v[still])) > 0.8
+                    if oc.any():
+                        rc = still[oc]
+                        b_ch[rc], b_u[rc], b_v[rc] = self._rechart_star(
+                            b_ch[rc], b_u[rc], b_v[rc]
                         )
-                        b_ch[rc_idx] = rc_ch
-                        b_u[rc_idx] = rc_u
-                        b_v[rc_idx] = rc_v
-
             if len(still) > 0:
-                g_rem = bad[still]
-                status[g_rem] = 2
+                status[bad[still]] = 2
         elif len(bad) > 0:
             status[bad] = 2
 
         ch, u, v = self.canonicalize_chart_params(ch, u, v)
-
         return FootSearchResult(
-            depth=depth,
-            foot=jet[:, 0, :].copy(),
-            normal=normals,
-            chart=ch,
-            params=np.stack([u, v], axis=1),
-            sideways_miss=miss,
-            status=status,
-            max_miss=float(np.max(miss)),
-            n_flagged=int(np.sum(status == 2)),
+            depth, jet[:, 0, :].copy(), normals, ch, np.stack([u, v], axis=1), miss,
+            status, float(np.max(miss)), int(np.sum(status == 2))
         )
 
     def eval_inside_indicator(
         self, points: np.ndarray, *, sample_spacing: float = 0.05
     ) -> np.ndarray:
         """Return a fast signed inside indicator (``>= 0`` inside, ``< 0`` outside).
-
-        For star-shaped surfaces this uses the exact closed-form radial
-        criterion :math:`r(\\omega) - \\|M^{-1}(x - c)\\|_2`; for Fourier
-        surfaces it falls back to signed boundary depth.
         """
         pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
         if len(pts) == 0:
             return np.zeros(0, dtype=np.float64)
+        if self._inside_fn is not None:
+            return np.asarray(self._inside_fn(pts), dtype=np.float64).reshape(-1)
         if self.kind == "star":
             y = (pts - self.center[None, :]) @ self._linear_map_inv.T
             rho = np.linalg.norm(y, axis=1)
-            safe_rho = np.where(rho > 1.0e-300, rho, 1.0)
-            w = y / safe_rho[:, None]
+            w = y / np.where(rho > 1.0e-300, rho, 1.0)[:, None]
             if len(self.coefficients) == 1 and int(self.exponents[0].sum()) == 0:
-                r_val = np.full(
-                    len(pts), float(self.coefficients[0]), dtype=np.float64
-                )
+                r_val = np.full(len(pts), float(self.coefficients[0]))
             else:
-                r_val = np.zeros(len(pts), dtype=np.float64)
+                r_val = np.zeros(len(pts))
                 for coeff, ex in zip(self.coefficients, self.exponents, strict=True):
-                    term = np.full(len(pts), float(coeff), dtype=np.float64)
+                    term = np.full(len(pts), float(coeff))
                     for ax in range(3):
-                        e = int(ex[ax])
-                        if e > 0:
-                            term = term * (w[:, ax] ** e)
+                        if int(ex[ax]) > 0:
+                            term = term * (w[:, ax] ** int(ex[ax]))
                     r_val += term
             return np.where(rho > 1.0e-300, r_val - rho, r_val)
         return self.find_foot_points(
@@ -1052,20 +786,20 @@ class ParametricSurface3D:
         if self._chart_lengths is not None:
             return self._chart_lengths
         a, b = self.param_domain
-        grid = a + (b - a) * (np.arange(n_sample, dtype=np.float64) + 0.5) / float(
-            n_sample
-        )
-        gu, gv = np.meshgrid(grid, grid, indexing="ij")
+        g = a + (b - a) * (np.arange(
+            n_sample, dtype=np.float64
+        ) + 0.5) / float(n_sample)
+        gu, gv = np.meshgrid(g, g, indexing="ij")
         gu_f, gv_f = gu.ravel(), gv.ravel()
         lengths = np.zeros((self.n_charts, 2), dtype=np.float64)
         for ch in range(self.n_charts):
             jet = self.eval_jet(np.full(len(gu_f), ch, dtype=np.int64), gu_f, gv_f)
-            lengths[ch, 0] = float(np.mean(np.linalg.norm(jet[:, 1, :], axis=1))) * (
-                b - a
-            )
-            lengths[ch, 1] = float(np.mean(np.linalg.norm(jet[:, 2, :], axis=1))) * (
-                b - a
-            )
+            lengths[ch, 0] = float(np.mean(np.linalg.norm(
+                jet[:, 1, :], axis=1
+            ))) * (b - a)
+            lengths[ch, 1] = float(np.mean(np.linalg.norm(
+                jet[:, 2, :], axis=1
+            ))) * (b - a)
         self._chart_lengths = lengths
         return lengths
 
@@ -1073,101 +807,75 @@ class ParametricSurface3D:
         self, charts: np.ndarray, boxes: np.ndarray
     ) -> np.ndarray:
         """Return panel side estimates ``L`` over ``7 x 7`` points per panel."""
-        g7 = np.linspace(0.0, 1.0, 7)
-        gu, gv = np.meshgrid(g7, g7, indexing="ij")
-        gu_f, gv_f = gu.ravel(), gv.ravel()
         n_pan = len(charts)
         if n_pan == 0:
             return np.zeros(0, dtype=np.float64)
-        du = boxes[:, 1] - boxes[:, 0]
-        dv = boxes[:, 3] - boxes[:, 2]
-        u_all = (boxes[:, 0:1] + du[:, None] * gu_f[None, :]).ravel()
-        v_all = (boxes[:, 2:3] + dv[:, None] * gv_f[None, :]).ravel()
-        ch_all = np.repeat(charts, 49)
-        jet = self.eval_jet(ch_all, u_all, v_all)
-        lu = np.linalg.norm(jet[:, 1, :], axis=1).reshape(n_pan, 49).max(axis=1) * du
-        lv = np.linalg.norm(jet[:, 2, :], axis=1).reshape(n_pan, 49).max(axis=1) * dv
-        return np.maximum(lu, lv)
+        g7 = np.linspace(0.0, 1.0, 7)
+        gu, gv = np.meshgrid(g7, g7, indexing="ij")
+        du, dv = boxes[:, 1] - boxes[:, 0], boxes[:, 3] - boxes[:, 2]
+        jet = self.eval_jet(
+            np.repeat(charts, 49),
+            (boxes[:, 0:1] + du[:, None] * gu.ravel()[None, :]).ravel(),
+            (boxes[:, 2:3] + dv[:, None] * gv.ravel()[None, :]).ravel()
+        )
+        return np.maximum(
+            np.linalg.norm(jet[:, 1, :], axis=1).reshape(n_pan, 49).max(axis=1) * du,
+            np.linalg.norm(jet[:, 2, :], axis=1).reshape(n_pan, 49).max(axis=1) * dv
+        )
 
     def build_panel_mesh(
-        self,
-        charts: np.ndarray,
-        boxes: np.ndarray,
-        order: int = 16,
-        levels: np.ndarray | None = None,
+        self, charts: np.ndarray, boxes: np.ndarray, order: int = 16,
+        levels: np.ndarray | None = None
     ) -> SurfacePanelMesh:
         """Assemble tensor-product Gauss--Legendre nodes, normals, and weights on
-        panels.
-        """
-        ch = np.asarray(charts, dtype=np.int64).reshape(-1)
-        box = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
-        n_pan = len(ch)
-        p = int(order)
+        panels."""
+        ch, box = np.asarray(charts, dtype=np.int64).reshape(-1), np.asarray(
+            boxes, dtype=np.float64
+        ).reshape(-1, 4)
+        n_pan, p = len(ch), int(order)
         g_1d, w_1d = _cached_leggauss(p)
         gu, gv = np.meshgrid(g_1d, g_1d, indexing="ij")
-        wu, wv = np.meshgrid(w_1d, w_1d, indexing="ij")
-        gu_f, gv_f = gu.ravel(), gv.ravel()
-        w2_f = (wu * wv).ravel()
-
-        hu = 0.5 * (box[:, 1] - box[:, 0])
-        hv = 0.5 * (box[:, 3] - box[:, 2])
-        u0 = 0.5 * (box[:, 0] + box[:, 1])
-        v0 = 0.5 * (box[:, 2] + box[:, 3])
-
-        u_all = (u0[:, None] + hu[:, None] * gu_f[None, :]).ravel()
-        v_all = (v0[:, None] + hv[:, None] * gv_f[None, :]).ravel()
-        ch_all = np.repeat(ch, p * p)
-        jet = self.eval_jet(ch_all, u_all, v_all)
-        normals, area = self.eval_normals_and_area(jet)
-        nodes = jet[:, 0, :].reshape(n_pan, p * p, 3)
-        normals = normals.reshape(n_pan, p * p, 3)
-        weights = area.reshape(n_pan, p * p) * (hu * hv)[:, None] * w2_f[None, :]
-        sides = self.panel_side_lengths(ch, box)
-        lvl = (
-            np.zeros(n_pan, dtype=np.int64)
-            if levels is None
-            else np.asarray(levels, dtype=np.int64).reshape(n_pan)
+        hu, hv = 0.5 * (box[:, 1] - box[:, 0]), 0.5 * (box[:, 3] - box[:, 2])
+        u0, v0 = 0.5 * (box[:, 0] + box[:, 1]), 0.5 * (box[:, 2] + box[:, 3])
+        jet = self.eval_jet(
+            np.repeat(ch, p * p),
+            (u0[:, None] + hu[:, None] * gu.ravel()[None, :]).ravel(),
+            (v0[:, None] + hv[:, None] * gv.ravel()[None, :]).ravel()
         )
+        normals, area = self.eval_normals_and_area(jet)
+        lvl = np.zeros(n_pan, dtype=np.int64) if levels is None else np.asarray(
+            levels, dtype=np.int64
+        ).reshape(n_pan)
         return SurfacePanelMesh(
-            surface=self,
-            charts=ch,
-            boxes=box,
-            order=p,
-            nodes=nodes,
-            normals=normals,
-            weights=weights,
-            side_lengths=sides,
-            levels=lvl,
+            self, ch, box, p, jet[:, 0, :].reshape(
+                n_pan, p * p, 3
+            ), normals.reshape(n_pan, p * p, 3),
+            area.reshape(
+                n_pan, p * p
+            ) * (hu * hv)[:, None] * np.outer(w_1d, w_1d).ravel()[None, :],
+            self.panel_side_lengths(ch, box), lvl,
         )
 
     def build_base_panels(
         self, panel_side: float, order: int = 16
     ) -> SurfacePanelMesh:
         """Build base surface panels of mean side at most *panel_side*."""
-        lengths = self.chart_mean_lengths()
-        a, b = self.param_domain
-        ch_list: list[int] = []
-        box_list: list[tuple[float, float, float, float]] = []
+        lengths, (a, b) = self.chart_mean_lengths(), self.param_domain
+        ch_l, box_l = [], []
         for ch in range(self.n_charts):
             mu = max(2, math.ceil(float(lengths[ch, 0]) / panel_side - 1.0e-9))
             mv = max(2, math.ceil(float(lengths[ch, 1]) / panel_side - 1.0e-9))
-            u_edges = np.linspace(a, b, mu + 1)
-            v_edges = np.linspace(a, b, mv + 1)
+            ue, ve = np.linspace(a, b, mu + 1), np.linspace(a, b, mv + 1)
             for i in range(mu):
                 for j in range(mv):
-                    ch_list.append(ch)
-                    box_list.append(
-                        (
-                            float(u_edges[i]),
-                            float(u_edges[i + 1]),
-                            float(v_edges[j]),
-                            float(v_edges[j + 1]),
-                        )
-                    )
+                    ch_l.append(ch)
+                    box_l.append((
+                        float(ue[i]), float(ue[i + 1]), float(ve[j]),
+                        float(ve[j + 1])
+                    ))
         return self.build_panel_mesh(
-            np.asarray(ch_list, dtype=np.int64),
-            np.asarray(box_list, dtype=np.float64),
-            order=order,
+            np.asarray(ch_l, dtype=np.int64), np.asarray(box_l, dtype=np.float64),
+            order=order
         )
 
     def geometry_fingerprint(self) -> str:
@@ -1175,16 +883,23 @@ class ParametricSurface3D:
         h = hashlib.sha256()
         h.update(self.kind.encode("utf-8"))
         for arr in (
-            np.ascontiguousarray(self.center, dtype=np.float64),
-            np.ascontiguousarray(self.linear_map, dtype=np.float64),
-            np.ascontiguousarray(self.exponents, dtype=np.int64),
-            np.ascontiguousarray(self.coefficients, dtype=np.float64),
-            np.ascontiguousarray(self.fourier_coeffs, dtype=np.float64),
+            self.center, self.linear_map, self.exponents, self.coefficients,
+            self.fourier_coeffs
         ):
-            h.update(str(arr.shape).encode("ascii"))
-            h.update(b":")
-            h.update(arr.tobytes())
+            c_a = np.ascontiguousarray(arr)
+            h.update(str(c_a.shape).encode("ascii") + b":" + c_a.tobytes())
         h.update(np.float64(self.orientation_sign).tobytes())
+        if self._fingerprint_bytes:
+            h.update(b":cb:" + self._fingerprint_bytes)
+        elif self.kind == "callable":
+            a, b = self.param_domain
+            gl7, _ = np.polynomial.legendre.leggauss(7)
+            s7 = 0.5 * (b - a) * gl7 + 0.5 * (a + b)
+            gu, gv = np.meshgrid(s7, s7, indexing="ij")
+            for ch in range(self.n_charts):
+                h.update(np.ascontiguousarray(self.eval_jet(
+                    np.full(49, ch, dtype=np.int64), gu.ravel(), gv.ravel()
+                )[:, :3, :]).tobytes())
         return h.hexdigest()
 
 
@@ -1218,43 +933,33 @@ class SurfacePanelMesh:
         if not mask.any():
             return self
         keep = ~mask
-        ch_parts = [self.charts[keep]]
-        box_parts = [self.boxes[keep]]
-        lvl_parts = [self.levels[keep]]
-        s_ch = self.charts[mask]
-        s_box = self.boxes[mask]
-        s_lvl = self.levels[mask] + 1
-        u_mid = 0.5 * (s_box[:, 0] + s_box[:, 1])
-        v_mid = 0.5 * (s_box[:, 2] + s_box[:, 3])
-        quarters = (
-            (s_box[:, 0], u_mid, s_box[:, 2], v_mid),
-            (u_mid, s_box[:, 1], s_box[:, 2], v_mid),
-            (s_box[:, 0], u_mid, v_mid, s_box[:, 3]),
-            (u_mid, s_box[:, 1], v_mid, s_box[:, 3]),
+        s_ch, s_box, s_lvl = (
+            self.charts[mask], self.boxes[mask], self.levels[mask] + 1
         )
-        for q_bounds in quarters:
-            ch_parts.append(s_ch)
-            box_parts.append(np.stack(q_bounds, axis=1))
-            lvl_parts.append(s_lvl)
+        um, vm = 0.5 * (s_box[:, 0] + s_box[:, 1]), 0.5 * (s_box[:, 2] + s_box[:, 3])
+        quarters = (
+            (s_box[:, 0], um, s_box[:, 2], vm), (um, s_box[:, 1], s_box[:, 2], vm),
+            (s_box[:, 0], um, vm, s_box[:, 3]), (um, s_box[:, 1], vm, s_box[:, 3])
+        )
         return self.surface.build_panel_mesh(
-            np.concatenate(ch_parts, axis=0),
-            np.concatenate(box_parts, axis=0),
-            order=self.order,
-            levels=np.concatenate(lvl_parts, axis=0),
+            np.concatenate([self.charts[keep], np.tile(s_ch, 4)]),
+            np.concatenate([
+                self.boxes[keep], *[np.stack(q, axis=1) for q in quarters]
+            ]),
+            order=self.order, levels=np.concatenate([
+                self.levels[keep], np.tile(s_lvl, 4)
+            ]),
         )
 
     def panel_fingerprint(self) -> str:
         """Return a SHA-256 content fingerprint of this panel mesh and surface."""
         h = hashlib.sha256()
-        h.update(self.surface.geometry_fingerprint().encode("ascii"))
-        h.update(f":{int(self.order)}:{int(self.n_panels)}:".encode("ascii"))
-        for arr in (
-            np.ascontiguousarray(self.charts, dtype=np.int64),
-            np.ascontiguousarray(self.boxes, dtype=np.float64),
-            np.ascontiguousarray(self.nodes, dtype=np.float64),
-            np.ascontiguousarray(self.normals, dtype=np.float64),
-        ):
-            h.update(str(arr.shape).encode("ascii"))
-            h.update(b":")
-            h.update(arr.tobytes())
+        h.update(
+            f"{
+                self.surface.geometry_fingerprint()
+            }:{int(self.order)}:{int(self.n_panels)}:".encode("ascii")
+        )
+        for arr in (self.charts, self.boxes, self.nodes, self.normals):
+            c_a = np.ascontiguousarray(arr)
+            h.update(str(c_a.shape).encode("ascii") + b":" + c_a.tobytes())
         return h.hexdigest()

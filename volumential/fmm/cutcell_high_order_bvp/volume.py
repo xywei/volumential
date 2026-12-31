@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from volumential.fmm.cutcell_high_order_bvp._basis import (
+from volumential.fmm._cutcell_core.basis import (
     _cached_leggauss,
     _eval_monomial_3d,
     _eval_orthonormal_legendre_3d,
@@ -18,6 +18,9 @@ from volumential.fmm.cutcell_high_order_bvp._basis import (
     _orthonormal_frame_from_normal,
     _recenter_and_rotate_monomial,
     _total_degree_exponents,
+)
+from volumential.fmm._cutcell_core.greens import (
+    eval_point_sources_chunked as _core_eval_point_sources_chunked,
 )
 from volumential.fmm.cutcell_high_order_bvp.domains import SmoothDomain3D
 from volumential.fmm.cutcell_high_order_bvp.extension import (
@@ -257,40 +260,16 @@ def _eval_point_sources_chunked(
     src_chunk: int = 16384,
 ) -> np.ndarray:
     """Fast chunked BLAS-friendly evaluation of ``sum_j G(x_i - y_j) w_j``."""
-    kern = kernel.lower()
-    dtype = np.complex128 if kern == "helmholtz" else np.float64
-    n_t = len(targets)
-    n_s = len(src_pts)
-    out = np.zeros(n_t, dtype=dtype)
-    if n_t == 0 or n_s == 0:
-        return out
-
-    inv_4pi = 1.0 / (4.0 * math.pi)
-    param = float(k_or_kappa)
-    src_chunk = min(int(src_chunk), 1024)
-
-    for t0 in range(0, n_t, tgt_chunk):
-        t1 = min(n_t, t0 + tgt_chunk)
-        tx = targets[t0:t1]
-        acc = np.zeros(t1 - t0, dtype=dtype)
-        for s0 in range(0, n_s, src_chunk):
-            s1 = min(n_s, s0 + src_chunk)
-            sy = src_pts[s0:s1]
-            # Cancellation-free pairwise squared distance ||x - y||^2
-            dx = tx[:, 0:1] - sy[None, :, 0]
-            dy = tx[:, 1:2] - sy[None, :, 1]
-            dz = tx[:, 2:3] - sy[None, :, 2]
-            r2 = np.maximum(dx * dx + dy * dy + dz * dz, 1e-300)
-            r = np.sqrt(r2)
-            sw = src_weights[s0:s1]
-            if kern == "laplace":
-                acc += (-inv_4pi / r) @ sw
-            elif kern == "yukawa":
-                acc += (-inv_4pi * np.exp(-param * r) / r) @ sw
-            else:
-                acc += (-inv_4pi * np.exp(1j * param * r) / r) @ sw
-        out[t0:t1] = acc
-    return out
+    return _core_eval_point_sources_chunked(
+        targets,
+        src_pts,
+        src_weights,
+        kernel,
+        k_or_kappa,
+        sign=-1.0,
+        tgt_chunk=tgt_chunk,
+        src_chunk=src_chunk,
+    )
 
 
 def _eval_full_boxes_fast(
