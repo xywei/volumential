@@ -388,8 +388,12 @@ def test_validation_guards() -> None:
         MultigridKernelSpec(family="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="param > 0"):
         MultigridKernelSpec(family="yukawa", param=0.0)
-    with pytest.raises(ValueError, match="3D only"):
-        MultigridKernelSpec(family="anisotropic_diffusion", dim=2)
+    # 2D parity: anisotropic_diffusion, stokes, and navier_elasticity are valid
+    for fam_2d in ("anisotropic_diffusion", "stokes", "navier_elasticity"):
+        sp2 = MultigridKernelSpec(family=fam_2d, dim=2)  # type: ignore[arg-type]
+        assert sp2.dim == 2
+    with pytest.raises(ValueError, match="dim must be 2 or 3"):
+        MultigridKernelSpec(family="stokes", dim=4)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="poly_degree"):
         OctreeMultigridConfig(poly_degree=-1)
     with pytest.raises(ValueError, match="cycle_type"):
@@ -1994,9 +1998,11 @@ def test_3d_vector_stokes_and_navier_elasticity_auto_and_fmm_parity(
     )
     assert r2.converged and r2.n_iterations <= 10
 
-    # Validation guards for vector kernel specs
-    with pytest.raises(ValueError, match="3D only"):
-        MultigridKernelSpec(family="stokes", dim=2)
+    # Validation guards & 2D parity for vector kernel specs
+    assert MultigridKernelSpec(family="stokes", dim=2).n_components == 2
+    assert MultigridKernelSpec(family="navier_elasticity", dim=2).n_components == 2
+    with pytest.raises(ValueError, match="dim must be 2 or 3"):
+        MultigridKernelSpec(family="stokes", dim=4)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="viscosity"):
         MultigridKernelSpec(family="stokes", viscosity=0.0)
     with pytest.raises(ValueError, match="shear_modulus"):
@@ -2610,25 +2616,44 @@ def test_laplace_thin_gap_1e3_all_orders_flat_convergence() -> None:
 
 
 def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
-    """All 15 polyhedral + 19 LIR OMG-BIE kernels & bounded 2-fn AOT manifest."""
-    from pathlib import Path
-
+    """All 15 polyhedral + 21 LIR OMG-BIE kernels, 0 raw C99, real+complex+2D/3D."""
     from lanky.ledger import Status
     from loopty import Kernel as LooptyKernel
     from loopty.runtime import get_num_threads
 
     from volumential.fmm import _omg_bie_kernels as omg_k
 
-    # 1. Multi-target schedule discharge across all 15 polyhedral kernels
+    # 1. Multi-target schedule discharge across all 15 polyhedral kernels (real,
+    #    complex128 for scalar/BSR kernels, and dim=2/3 for vector kernels)
     checked_poly: set[str] = set()
     for kind, base_kern in omg_k._OMG_BIE_KERNELS.items():
-        for target in ("c", "opencl", "wasm"):
-            sched = omg_k.omg_bie_schedule(kind, "<f8", target=target)
-            assert sched.buildable == (True, ""), (kind, target, sched.buildable)
-            for fact in sched.facts():
-                assert fact.status is not Status.REFUTED, (kind, target, fact)
-                if fact.kind != "assumption":
-                    assert fact.status is Status.DECIDED, (kind, target, fact)
+        dims_chk = (2, 3) if kind in omg_k._DIM_KERNELS else (3,)
+        dts_chk = ("<f8",) if kind in omg_k._DIM_KERNELS else ("<f8", "<c16")
+        for d_chk in dims_chk:
+            for dt_chk in dts_chk:
+                for target in ("c", "opencl", "wasm"):
+                    sched = omg_k.omg_bie_schedule(
+                        kind, dt_chk, target=target, dim=d_chk
+                    )
+                    assert sched.buildable == (True, ""), (
+                        kind,
+                        dt_chk,
+                        d_chk,
+                        target,
+                        sched.buildable,
+                    )
+                    for fact in sched.facts():
+                        assert fact.status is not Status.REFUTED, (
+                            kind,
+                            target,
+                            fact,
+                        )
+                        if fact.kind != "assumption":
+                            assert fact.status is Status.DECIDED, (
+                                kind,
+                                target,
+                                fact,
+                            )
         checked_poly.add(base_kern.__name__)
     checked_lir = {k.__name__ for k in omg_k._OMG_LIR_KERNELS.values()}
     discovered = {
@@ -2637,10 +2662,10 @@ def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
         if isinstance(obj, LooptyKernel)
     }
     assert len(checked_poly) == 15
-    assert len(checked_lir) == 19
+    assert len(checked_lir) == 21
     assert discovered == (checked_poly | checked_lir)
 
-    # 2. Differential NumPy parity for representative Loopty kernels
+    # 2. Differential NumPy parity for representative Loopty kernels (real + c16)
     rng = np.random.default_rng(7)
     n_b, r_p, s_p = 6, 4, 5
     u_box = rng.standard_normal((n_b, r_p))
@@ -2677,26 +2702,20 @@ def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
     ref_v[idx_u] = 0.7 * d_inv * rhs_v[idx_u]
     assert _rel_l2(out_v, ref_v) < 1e-14
 
-    # 3. Single-cc StageBundle + bounded 2-fn SHA-256 verified AOT manifest
+    # 3. Single-cc StageBundle with ZERO raw embedded C99 helpers
     lib = omg_k.load_omg_bie_aot_helpers()
     assert lib is not None
     assert lib.stage_bundle is not None
     assert lib.stage_bundle.cc_invocations <= 1
-    assert set(lib.stage_bundle.names) == set(omg_k._OMG_LIR_KERNELS)
-    assert (Path(lib.path).parent / "manifest.json").is_file()
-    manifest = lib.manifest
-    assert manifest is not None
-    assert manifest.zero_loopy and manifest.zero_python_runtime
-    ext_names = {fn.name for fn in manifest.external_functions}
-    assert ext_names == {
-        "mg_extract_leaf_curl_csr_f64",
-        "mg_batched_leaf_topo_bfs_i32",
-    }
-    assert ext_names == set(omg_k.EXTERNAL_C_HELPER_RATIONALE)
-    assert all(
-        fn.evidence == "external-c-unverified"
-        for fn in manifest.external_functions
-    )
+    assert set(omg_k._OMG_LIR_KERNELS).issubset(set(lib.stage_bundle.names))
+    assert "batched_leaf_topo_bfs" in lib.stage_bundle.names
+    assert "extract_leaf_curl_csr" in lib.stage_bundle.names
+    assert "project_leaf_list1_c16" in lib.stage_bundle.names
+    assert "eval_list2_scalar_c16" in lib.stage_bundle.names
+    assert "csr_gs_sweep_c16" in lib.stage_bundle.names
+    assert omg_k.EXTERNAL_C_HELPER_RATIONALE == {}
+    assert omg_k._OMG_EXT_C_SOURCE == ""
+    assert lib.manifest is None
 
     # 4. Runtime OpenMP thread control via loopty.runtime.set_num_threads
     orig_nt = get_num_threads()
@@ -2706,7 +2725,7 @@ def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
     finally:
         omg_k.set_omg_omp_threads(orig_nt)
 
-    # 5. loopty.linalg uniform small-block inversion & RAS solve parity
+    # 5. loopty.linalg uniform small-block inversion & RAS solve parity (f64 + c16)
     k_u = 6
     n_u = 5
     mats_spd = np.empty((n_u, k_u, k_u), dtype=np.float64)
@@ -2724,27 +2743,39 @@ def test_wave_r2e_omg_bie_loopty_kernels_multitarget_and_aot_manifest() -> None:
     for bi in range(n_u):
         assert _rel_l2(inv_out[bi], np.linalg.inv(mats_spd[bi])) < 1e-13
 
-    # Uniform RAS own rows via loopty.linalg.small_lu_solve
+    # Complex128 uniform small-block inversion + RAS own rows parity
+    mats_c = mats_spd + 1j * (0.25 * rng.standard_normal((n_u, k_u, k_u)))
+    inv_c = np.empty_like(mats_c)
+    flags_c = np.full(n_u, -1, dtype=np.int32)
+    lib.mg_batch_invert_blocks_f64(
+        n_u, sizes_u, offs_u, mats_c.ravel(), inv_c.ravel(), flags_c, 0, 1
+    )
+    assert np.all(flags_c == 0)
+    for bi in range(n_u):
+        assert _rel_l2(inv_c[bi], np.linalg.inv(mats_c[bi])) < 1e-13
+
     own_s = np.full(n_u, 1, dtype=np.int64)
     own_e = np.full(n_u, 4, dtype=np.int64)
     out_offs = np.arange(n_u, dtype=np.int64) * (3 * k_u)
     ras_out = np.empty((n_u, 3, k_u), dtype=np.float64)
     flags_r = np.full(n_u, -1, dtype=np.int32)
     lib.mg_batch_ras_own_rows_f64(
-        n_u,
-        sizes_u,
-        own_s,
-        own_e,
-        offs_u,
-        out_offs,
-        mats_spd.ravel(),
-        ras_out.ravel(),
-        flags_r,
-        1,
+        n_u, sizes_u, own_s, own_e, offs_u, out_offs,
+        mats_spd.ravel(), ras_out.ravel(), flags_r, 1,
     )
     assert np.all(flags_r == 0)
     for bi in range(n_u):
         assert _rel_l2(ras_out[bi], np.linalg.inv(mats_spd[bi])[1:4, :]) < 1e-13
+
+    ras_c = np.empty((n_u, 3, k_u), dtype=np.complex128)
+    flags_rc = np.full(n_u, -1, dtype=np.int32)
+    lib.mg_batch_ras_own_rows_f64(
+        n_u, sizes_u, own_s, own_e, offs_u, out_offs,
+        mats_c.ravel(), ras_c.ravel(), flags_rc, 1,
+    )
+    assert np.all(flags_rc == 0)
+    for bi in range(n_u):
+        assert _rel_l2(ras_c[bi], np.linalg.inv(mats_c[bi])[1:4, :]) < 1e-13
 
 
 def test_thin_gap_sinh_quadrature_mismatch_warning_and_cut_coarse_rank() -> None:
@@ -2956,5 +2987,273 @@ def test_thin_gap_sinh_quadrature_mismatch_warning_and_cut_coarse_rank() -> None
     )
     assert res_p.converged and res_p.n_iterations <= 14
     assert mg_p.stats.galerkin_nesting_err < 1e-13
+
+
+def test_g4_2d_vector_aniso_and_complex_c99_sgs_parity() -> None:
+    """Verify G4: 2D Stokes/Navier/aniso, complex/2D C99 fast path, SGS damping."""
+    from scipy import sparse as sps
+
+    from volumential.fmm.octree_bie_multigrid import (
+        eval_multigrid_vec_dl_kernel,
+        eval_multigrid_vec_sl_kernel,
+    )
+
+    # 1. 2D Stokes & Navier elasticity: Somigliana identity, nu->0.5 limit,
+    #    from_matrix & from_vector_element_operator C99 vs Python parity
+    n_c = 128
+    th = np.linspace(0.0, 2.0 * np.pi, n_c, endpoint=False)
+    # Smooth non-circular closed curve (avoids degenerate x^2+y^2=1 RRQR ties)
+    pts = np.column_stack(
+        [1.2 * np.cos(th), 0.85 * np.sin(th) + 0.05 * np.cos(3.0 * th)]
+    )
+    dth_x = -1.2 * np.sin(th)
+    dth_y = 0.85 * np.cos(th) - 0.15 * np.sin(3.0 * th)
+    ds_c = np.hypot(dth_x, dth_y)
+    nrm = np.column_stack([dth_y / ds_c, -dth_x / ds_c])
+    wts = ds_c * (2.0 * np.pi / n_c)
+    elem_off = np.arange(0, n_c + 1, 8, dtype=np.int64)
+    zero_d = sps.bsr_matrix((2 * n_c, 2 * n_c), dtype=np.float64)
+
+    sp_st = MultigridKernelSpec(family="stokes", dim=2, viscosity=1.0)
+    sp_nv = MultigridKernelSpec(
+        family="navier_elasticity", dim=2, shear_modulus=1.0, poisson_ratio=0.3
+    )
+    sp_nv_inc = MultigridKernelSpec(
+        family="navier_elasticity",
+        dim=2,
+        shear_modulus=1.0,
+        poisson_ratio=0.5 - 1e-7,
+    )
+    # Incompressible Navier limit matches 2D Stokeslet & Stresslet
+    g_st = eval_multigrid_vec_sl_kernel(pts[:4], pts[16:24], sp_st)
+    g_nv_inc = eval_multigrid_vec_sl_kernel(pts[:4], pts[16:24], sp_nv_inc)
+    t_st = eval_multigrid_vec_dl_kernel(pts[:4], pts[16:24], nrm[16:24], sp_st)
+    t_nv_inc = eval_multigrid_vec_dl_kernel(
+        pts[:4], pts[16:24], nrm[16:24], sp_nv_inc
+    )
+    assert _rel_l2(g_st, g_nv_inc) < 1e-5
+    assert _rel_l2(t_st, t_nv_inc) < 1e-5
+
+    x_int = np.array([[0.25, -0.31], [-0.4, 0.15]], dtype=np.float64)
+    rhs_2v = np.sin(np.arange(2 * n_c, dtype=np.float64))
+    nw = (nrm * wts[:, None]).reshape(2 * n_c)
+    for spec_v in (sp_st, sp_nv):
+        t_int = (
+            eval_multigrid_vec_dl_kernel(x_int, pts, nrm, spec_v)
+            * wts[None, :, None, None]
+        )
+        somigliana_err = float(
+            np.max(np.abs(np.sum(t_int, axis=1) + np.eye(2)[None]))
+        )
+        assert somigliana_err < 1e-13
+        t_mat = (
+            eval_multigrid_vec_dl_kernel(pts, pts, nrm, spec_v)
+            * wts[None, :, None, None]
+        )
+        # Stabilized 2nd-kind interior DLP: (-0.5 I + T + n n^T W)
+        a_v = (
+            -0.5 * np.eye(2 * n_c)
+            + t_mat.transpose(0, 2, 1, 3).reshape(2 * n_c, 2 * n_c)
+            + np.outer(nrm.reshape(2 * n_c), nw)
+        )
+        cfg_c = OctreeMultigridConfig(
+            poly_degree=2,
+            max_leaf_nodes=16,
+            max_bottom_dofs=32,
+            list2_mode="skeleton",
+            use_compiled_c=True,
+            n_threads=2,
+        )
+        cfg_p = OctreeMultigridConfig(
+            poly_degree=2,
+            max_leaf_nodes=16,
+            max_bottom_dofs=32,
+            list2_mode="skeleton",
+            use_compiled_c=False,
+            n_threads=1,
+        )
+        mg_c = OctreeBIEMultigrid.from_vector_element_operator(
+            nodes=pts,
+            normals=nrm,
+            weights=wts,
+            spec=spec_v,
+            alpha=-0.5,
+            beta=1.0,
+            gamma=0.0,
+            element_offsets=elem_off,
+            self_blocks=[],
+            near_blocks={},
+            config=cfg_c,
+            fine_matvec=lambda v, _a=a_v: _a @ v,
+            delta_near_bsr=zero_d,
+            rank1_normal_alpha=1.0,
+        )
+        mg_p = OctreeBIEMultigrid.from_vector_element_operator(
+            nodes=pts,
+            normals=nrm,
+            weights=wts,
+            spec=spec_v,
+            alpha=-0.5,
+            beta=1.0,
+            gamma=0.0,
+            element_offsets=elem_off,
+            self_blocks=[],
+            near_blocks={},
+            config=cfg_p,
+            fine_matvec=lambda v, _a=a_v: _a @ v,
+            delta_near_bsr=zero_d,
+            rank1_normal_alpha=1.0,
+        )
+        assert mg_c.stats.compiled_c_used
+        assert mg_c.stats.galerkin_nesting_err < 1e-13
+        assert _rel_l2(mg_c.apply(rhs_2v), mg_p.apply(rhs_2v)) < 1e-12
+        res_v = solve_bie_gmres_mg(
+            lambda v, _a=a_v: _a @ v, rhs_2v, preconditioner=mg_c, tol=1e-10
+        )
+        assert res_v.converged and res_v.n_iterations <= 22
+    # Vector from_matrix exact_galerkin + RCIP vector rejection guard
+    mg_vm = OctreeBIEMultigrid.from_matrix(
+        a_v, nodes=pts, spec=sp_nv, normals=nrm, weights=wts,
+        config=OctreeMultigridConfig(
+            poly_degree=2, max_leaf_nodes=16, max_bottom_dofs=32,
+            list2_mode="exact_galerkin",
+        ),
+    )
+    assert mg_vm.stats.galerkin_nesting_err < 1e-13
+    with pytest.raises(ValueError, match="scalar PDEs only"):
+        OctreeBIEMultigrid.from_matrix(
+            a_v, nodes=pts, spec=sp_nv, weights=wts,
+            r_rcip_blocks=[(np.arange(4, dtype=np.int64), np.eye(4))],
+        )
+
+    # 2. 2D Anisotropic Diffusion: conormal DLP identity + C99 vs Python parity
+    sp_an2 = MultigridKernelSpec(family="anisotropic_diffusion", dim=2)
+    k_an2_int = eval_multigrid_dl_kernel(x_int, pts, nrm, sp_an2) * wts[None, :]
+    assert float(np.max(np.abs(np.sum(k_an2_int, axis=1) + 1.0))) < 1e-13
+    k_an2 = eval_multigrid_dl_kernel(pts, pts, nrm, sp_an2) * wts[None, :]
+    # Diagonal curvature term makes (1/2 I + K_A) exact on constants; smooth off-diag
+    a_an2 = 0.5 * np.eye(n_c) + k_an2
+    rhs_s2 = np.cos(2.0 * th) + 0.3 * np.sin(3.0 * th)
+    zero_s = sps.bsr_matrix((n_c, n_c), dtype=np.float64)
+    mg_a_c = OctreeBIEMultigrid.from_element_operator(
+        nodes=pts,
+        normals=nrm,
+        weights=wts,
+        spec=sp_an2,
+        alpha=0.5,
+        beta=1.0,
+        gamma=0.0,
+        element_offsets=elem_off,
+        self_blocks=[],
+        near_blocks={},
+        config=OctreeMultigridConfig(
+            poly_degree=2,
+            max_leaf_nodes=16,
+            max_bottom_dofs=32,
+            use_compiled_c=True,
+            n_threads=2,
+        ),
+        fine_matvec=lambda v: a_an2 @ v,
+        delta_near_bsr=zero_s,
+    )
+    mg_a_p = OctreeBIEMultigrid.from_element_operator(
+        nodes=pts,
+        normals=nrm,
+        weights=wts,
+        spec=sp_an2,
+        alpha=0.5,
+        beta=1.0,
+        gamma=0.0,
+        element_offsets=elem_off,
+        self_blocks=[],
+        near_blocks={},
+        config=OctreeMultigridConfig(
+            poly_degree=2,
+            max_leaf_nodes=16,
+            max_bottom_dofs=32,
+            use_compiled_c=False,
+            n_threads=1,
+        ),
+        fine_matvec=lambda v: a_an2 @ v,
+        delta_near_bsr=zero_s,
+    )
+    assert mg_a_c.stats.compiled_c_used
+    assert mg_a_c.stats.galerkin_nesting_err < 1e-13
+    assert _rel_l2(mg_a_c.apply(rhs_s2), mg_a_p.apply(rhs_s2)) < 1e-12
+    res_an2 = solve_bie_gmres_mg(
+        lambda v: a_an2 @ v, rhs_s2, preconditioner=mg_a_c, tol=1e-10
+    )
+    assert res_an2.converged and res_an2.n_iterations <= 8
+
+    # 3. 3D Complex Helmholtz C99 fast path + automatic Arnoldi SGS damping
+    m_sph = make_icosphere_tri_mesh(subdivisions=1, quad_order=4)
+    sp_h3 = MultigridKernelSpec(family="helmholtz", dim=3, param=6.0)
+    op_h3 = TriangularSurfaceBIEOperator(
+        m_sph,
+        sp_h3,
+        alpha=-0.5,
+        beta=1.0,
+        gamma=-1j * 6.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    rhs_h3 = eval_multigrid_sl_kernel(
+        m_sph.nodes, np.array([[2.3, -1.7, 1.5]]), sp_h3
+    )[:, 0]
+    for sm_name in ("block_jacobi", "sym_gauss_seidel"):
+        mg_hc = op_h3.build_multigrid(
+            OctreeMultigridConfig(
+                smoother=sm_name,  # type: ignore[arg-type]
+                max_leaf_nodes=48,
+                max_bottom_dofs=128,
+                use_compiled_c=True,
+                n_threads=2,
+            )
+        )
+        mg_hp = op_h3.build_multigrid(
+            OctreeMultigridConfig(
+                smoother=sm_name,  # type: ignore[arg-type]
+                max_leaf_nodes=48,
+                max_bottom_dofs=128,
+                use_compiled_c=False,
+                n_threads=1,
+            )
+        )
+        assert mg_hc.stats.compiled_c_used
+        assert mg_hc.stats.galerkin_nesting_err < 1e-12
+        assert _rel_l2(mg_hc.apply(rhs_h3), mg_hp.apply(rhs_h3)) < 1e-11
+        res_h3 = solve_bie_gmres_mg(
+            op_h3.matvec, rhs_h3, preconditioner=mg_hc, tol=1e-8
+        )
+        assert res_h3.converged and res_h3.n_iterations <= 20
+
+    # Oscillatory Helmholtz SLP triggers active SGS Arnoldi damping (< 0.98)
+    op_sl_h = TriangularSurfaceBIEOperator(
+        m_sph,
+        sp_h3,
+        alpha=0.0,
+        beta=0.0,
+        gamma=1.0,
+        n_duffy_gl=4,
+        near_subdiv_gl=4,
+        n_threads=2,
+    )
+    mg_sgs_sl = op_sl_h.build_multigrid(
+        OctreeMultigridConfig(
+            smoother="sym_gauss_seidel",
+            max_leaf_nodes=48,
+            max_bottom_dofs=128,
+            use_compiled_c=True,
+            n_threads=2,
+        )
+    )
+    assert mg_sgs_sl.stats.compiled_c_used
+    assert mg_sgs_sl._coarse_sym_omegas[0] < 0.98
+    res_sgs_sl = solve_bie_gmres_mg(
+        op_sl_h.matvec, rhs_h3, preconditioner=mg_sgs_sl, tol=1e-7, maxiter=4
+    )
+    assert res_sgs_sl.converged and res_sgs_sl.n_iterations <= 25
+
 
 

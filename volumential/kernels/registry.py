@@ -869,9 +869,6 @@ _INITIAL_SOLVER_CAPABILITIES: tuple[SolverCapability, ...] = (
         (2, 3), _UA, _P_FP64, ("pot",),
         "volumential.fmm.octree_bie_multigrid",
         "Octree BIE multigrid preconditioner and solver.",
-        exclusions=(
-            ("anisotropic_diffusion", 2), ("stokes", 2), ("elasticity", 2)
-        ),
     ),
     _cap(
         "fast_volume_pareto", ("laplace", "yukawa"), (3,), _UA,

@@ -798,19 +798,42 @@ def test_live_conformance_tables_duffy_1d_2d_3d(dim: int) -> None:
 
 
 def test_live_conformance_octree_bie_multigrid_refusal_parity() -> None:
-    """``octree_bie_multigrid`` exclusions match live ``MultigridKernelSpec``."""
+    """``octree_bie_multigrid`` 2D/3D capabilities match live kernels."""
     from volumential.fmm.octree_bie_multigrid import (
         MultigridKernelSpec,
         eval_multigrid_sl_kernel,
+        eval_multigrid_vec_sl_kernel,
     )
 
     cap = get_solver_capability("octree_bie_multigrid")
-    # Declared 2D exclusions match live runtime refusal.
-    for excluded in ("stokes", "elasticity", "anisotropic_diffusion"):
-        assert not cap.supports(excluded, 2)
-        mg_fam = "navier_elasticity" if excluded == "elasticity" else excluded
-        with pytest.raises(ValueError):
-            MultigridKernelSpec(family=mg_fam, dim=2)  # type: ignore[arg-type]
+    # 2D Stokes, elasticity, and anisotropic diffusion are supported (Wave G4).
+    x2 = np.array([[0.3, -0.4]], dtype=np.float64)
+    y2 = np.array([[-0.2, 0.1]], dtype=np.float64)
+    for fam_reg in ("stokes", "elasticity", "anisotropic_diffusion"):
+        assert cap.supports(fam_reg, 2)
+        cap.require(fam_reg, 2, tree="adaptive", precision="fp64")
+        mg_fam = "navier_elasticity" if fam_reg == "elasticity" else fam_reg
+        spec2 = MultigridKernelSpec(family=mg_fam, dim=2)  # type: ignore[arg-type]
+        if fam_reg == "anisotropic_diffusion":
+            g2_mg = eval_multigrid_sl_kernel(x2, y2, spec2)[0, 0]
+            a_inv = spec2.resolved_aniso_pde.metric_inv
+            assert a_inv is not None
+            a_mat = np.linalg.inv(a_inv)
+            g2_reg = CANONICAL_KERNELS[fam_reg].fundamental_solution_numpy(
+                x2[0] - y2[0], dim=2, param=a_mat
+            )
+            np.testing.assert_allclose(g2_mg, g2_reg, rtol=1e-14)
+        else:
+            g2_mg = eval_multigrid_vec_sl_kernel(x2, y2, spec2)[0, 0]
+            p_reg = (
+                spec2.viscosity
+                if fam_reg == "stokes"
+                else (spec2.shear_modulus, spec2.poisson_ratio)
+            )
+            g2_reg = CANONICAL_KERNELS[fam_reg].fundamental_solution_numpy(
+                x2[0] - y2[0], dim=2, param=p_reg
+            )
+            np.testing.assert_allclose(g2_mg, g2_reg, rtol=1e-14)
 
     # Supported 3D Laplace matches registry fundamental solution identically.
     cap.require("laplace", 3, tree="adaptive", precision="fp64")
