@@ -311,17 +311,23 @@ class _TableCacheRoutingMixin:
             from volumential.kernels.free_space import ConstantKernel
 
             return ConstantKernel(dim)
-        if kernel_type in ("Laplace", "Biharmonic", "Yukawa"):
+        if kernel_type in ("Laplace", "Biharmonic", "Yukawa", "Helmholtz"):
             sknl_mod = _require_sumpy_kernel_mod()
 
             return {
                 "Laplace": sknl_mod.LaplaceKernel,
                 "Biharmonic": sknl_mod.BiharmonicKernel,
                 "Yukawa": sknl_mod.YukawaKernel,
+                "Helmholtz": sknl_mod.HelmholtzKernel,
             }[kernel_type](dim)
 
         base_name, _, suffix = kernel_type.rpartition("-")
-        if base_name in ("Laplace", "Biharmonic") and suffix in (
+        if base_name in (
+            "Laplace",
+            "Biharmonic",
+            "Yukawa",
+            "Helmholtz",
+        ) and suffix in (
             "SrcDx",
             "SrcDy",
             "SrcDz",
@@ -341,6 +347,7 @@ class _TableCacheRoutingMixin:
             "Laplace",
             "Biharmonic",
             "Yukawa",
+            "Helmholtz",
             "Cahn-Hilliard",
             "Cahn-Hilliard-Laplacian",
         ):
@@ -607,21 +614,55 @@ class _TableCacheRoutingMixin:
                 return None
         return recipe
 
+    _WINDOWED_REGISTERED_KERNELS = frozenset(
+        {"Yukawa", "Yukawa-Dx", "Yukawa-Dy", "Yukawa-Dz"}
+    )
+    _WINDOWED_NAMED_KERNELS = frozenset(
+        {
+            "Yukawa-SrcDx",
+            "Yukawa-SrcDy",
+            "Yukawa-SrcDz",
+            "Helmholtz",
+            "Helmholtz-Dx",
+            "Helmholtz-Dy",
+            "Helmholtz-Dz",
+            "Helmholtz-SrcDx",
+            "Helmholtz-SrcDy",
+            "Helmholtz-SrcDz",
+        }
+    )
+
     def _windowed_kernel(self, req, kwargs):
         """The kernel of a request that may have a windowed table, else *None*."""
         sknl = kwargs.get("sumpy_knl")
         if req.kernel_type in _REGISTERED_KERNELS:
-            if req.kernel_type != "Yukawa":
+            if req.kernel_type not in self._WINDOWED_REGISTERED_KERNELS:
                 return None
-            from sumpy.kernel import YukawaKernel
-
+            if req.dim not in (2, 3):
+                return None
+            try:
+                own = self.get_sumpy_kernel(req.dim, req.kernel_type)
+            except ValueError:
+                return None
             if sknl is None:
-                sknl = (
-                    self.get_sumpy_kernel(req.dim, "Yukawa")
-                    if req.dim in (2, 3)
-                    else None
+                sknl = own
+            elif type(sknl) is not type(own) or (
+                hasattr(own, "axis")
+                and (
+                    getattr(sknl, "axis", None) != own.axis
+                    or type(getattr(sknl, "inner_kernel", None))
+                    is not type(own.inner_kernel)
                 )
-            elif type(sknl) is not YukawaKernel:
+            ):
+                return None
+        elif (
+            sknl is None
+            and req.dim in (2, 3)
+            and req.kernel_type in self._WINDOWED_NAMED_KERNELS
+        ):
+            try:
+                sknl = self.get_sumpy_kernel(req.dim, req.kernel_type)
+            except ValueError:
                 return None
         return sknl if getattr(sknl, "dim", None) == req.dim else None
 
@@ -679,10 +720,14 @@ class _TableCacheRoutingMixin:
         )
         if reason is not None:
             return None, reason
-        options = {"dtype": kwargs.get("dtype"), "sumpy_knl": kernel}
+        kernel_opt = table.kernel if kwargs.get("sumpy_knl") is None else kernel
+        options = {"dtype": kwargs.get("dtype"), "sumpy_knl": kernel_opt}
         if name is not None:
             options["kernel_extra_kwargs"] = {name: table.parameter}
-        return _WindowedRequest(table=table, kernel=kernel, options=options), None
+        return (
+            _WindowedRequest(table=table, kernel=kernel_opt, options=options),
+            None,
+        )
 
     @staticmethod
     def _recorded_kernel_parameter(loaded_kwargs, name):
