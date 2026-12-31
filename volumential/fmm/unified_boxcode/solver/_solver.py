@@ -118,7 +118,8 @@ class UnifiedBoxCodeSolver:
         points:
             Point coordinates of shape ``(n_pts, dim)`` (or ``(n_pts,)`` in 1D).
         weights:
-            Source charge weights of shape ``(n_pts,)`` (real or complex).
+            Source charge weights of shape ``(n_pts,)`` (single-RHS) or
+            ``(n_pts, n_rhs)`` (multi-RHS), real or complex.
         """
         t_all = time.perf_counter()
         pts = np.asarray(points, dtype=np.float64)
@@ -129,14 +130,59 @@ class UnifiedBoxCodeSolver:
                 f"Expected points shape (n_pts, {self.config.dim}), got {pts.shape}"
             )
         w = np.asarray(weights)
-        if w.ndim != 1 or len(w) != len(pts):
-            raise ValueError(f"Expected weights shape ({len(pts)},), got {w.shape}")
+        if w.ndim not in (1, 2) or w.shape[0] != len(pts):
+            raise ValueError(
+                f"Expected weights shape ({len(pts)},) or ({len(pts)}, n_rhs), "
+                f"got {w.shape}"
+            )
+        is_mrhs = w.ndim == 2
+        n_rhs = int(w.shape[1]) if is_mrhs else 1
+        backend = self.config.effective_backend
+
+        if len(pts) == 0:
+            is_cplx_empty = self.config.kernel_type == "helmholtz" or bool(
+                np.iscomplexobj(w)
+            )
+            out_shape = (0, n_rhs) if is_mrhs else (0,)
+            empty_mode: Literal["proxy_windowed", "direct_p2p"] = (
+                "proxy_windowed"
+                if self.config.list1_mode == "proxy_windowed"
+                else "direct_p2p"
+            )
+            return UnifiedBoxCodeResult(
+                potential=np.zeros(
+                    out_shape,
+                    dtype=np.complex128 if is_cplx_empty else np.float64,
+                ),
+                list1_mode_used=empty_mode,
+                backend_used=backend,
+                timing_ms={
+                    "partition_ms": 0.0,
+                    "far_field_ms": 0.0,
+                    "total_list1_ms": 0.0,
+                    "total_ms": (time.perf_counter() - t_all) * 1e3,
+                },
+                metrics={
+                    "dim": self.config.dim,
+                    "n_pts": 0,
+                    "n_rhs": n_rhs,
+                    "level": (
+                        0 if self.config.level is None else int(self.config.level)
+                    ),
+                    "n_boxes": 0,
+                    "avg_leaf_density": 0.0,
+                    "q_far": (
+                        0 if self.config.q_far is None else int(self.config.q_far)
+                    ),
+                    "far_field_p2m_mode": self.config.far_field_p2m_mode,
+                },
+            )
 
         # Shift domain to [0, domain_width]^d so MeshGen/TaylorM2L match any bbox
         lo_raw = pts.min(axis=0)
         hi_raw = pts.max(axis=0)
         span = float(np.max(hi_raw - lo_raw))
-        width = max(span * 1.04, 1e-6)
+        width = span * 1.04 if span > 0.0 else 1e-6
         center = 0.5 * (lo_raw + hi_raw)
         origin = center - 0.5 * width
         pts_shifted = np.ascontiguousarray(pts - origin[None, :], dtype=np.float64)
@@ -152,7 +198,6 @@ class UnifiedBoxCodeSolver:
         part_ms = (time.perf_counter() - t_part0) * 1e3
         w_sorted = np.ascontiguousarray(w[partition.order])
 
-        backend = self.config.effective_backend
         param = self.config.kernel_param
         sel = select_window_parameters(
             self.config.dim,
@@ -169,6 +214,7 @@ class UnifiedBoxCodeSolver:
                 partition.avg_leaf_density,
                 self.config.tol,
                 kernel_type=self.config.kernel_type,
+                n_rhs=n_rhs,
             )
             eff_q_plan = (
                 sel.q_ord if self.config.q_ord is None else self.config.q_ord
@@ -191,16 +237,21 @@ class UnifiedBoxCodeSolver:
             is_cplx = self.config.kernel_type == "helmholtz" or bool(
                 np.iscomplexobj(w)
             )
+            far_shape = (len(pts), n_rhs) if is_mrhs else (len(pts),)
             pot_far = np.zeros(
-                len(pts), dtype=np.complex128 if is_cplx else np.float64
+                far_shape, dtype=np.complex128 if is_cplx else np.float64
             )
             far_ms = 0.0
 
         # Stage B: Near Field (List 1)
+        l1_precision: Literal["fp64", "fp32"] = (
+            "fp32" if self.config.precision == "fp32" else "fp64"
+        )
         timing: dict[str, float] = {"partition_ms": part_ms, "far_field_ms": far_ms}
         metrics: dict[str, Any] = {
             "dim": self.config.dim,
             "n_pts": len(pts),
+            "n_rhs": n_rhs,
             "level": level,
             "n_boxes": partition.n_boxes,
             "avg_leaf_density": partition.avg_leaf_density,
@@ -227,6 +278,7 @@ class UnifiedBoxCodeSolver:
                 queue=self.queue,
                 transform=self.config.transform,
                 exclude_self=self.config.exclude_self,
+                precision=l1_precision,
             )
             timing.update(l1_stages)
             timing["list1_setup_ms"] = plan.setup_ms
@@ -249,6 +301,7 @@ class UnifiedBoxCodeSolver:
                 backend=backend,
                 queue=self.queue,
                 transform=self.config.transform,
+                precision=l1_precision,
                 exclude_self=self.config.exclude_self,
                 tol=self.config.tol,
             )
@@ -287,7 +340,9 @@ class UnifiedBoxCodeSolver:
         quad_weights:
             Quadrature weights :math:`\\Delta s_j` of shape ``(n_nodes,)``.
         """
-        eff_weights = np.asarray(density) * np.asarray(quad_weights)
+        dens = np.asarray(density)
+        qw = np.asarray(quad_weights)
+        eff_weights = dens * qw[:, None] if dens.ndim == 2 else dens * qw
         res = self.solve_points(nodes, eff_weights)
         res.metrics["potential_type"] = "layer"
         return res
@@ -334,6 +389,7 @@ class UnifiedBoxCodeSolver:
             t_cfg = TaylorM2LConfig(
                 tol=self.config.tol,
                 m2l_mode=self.config.m2l_mode,
+                precision=self.config.precision,
                 kernel_type=self.config.kernel_type,
                 kappa=self.config.kappa,
                 helmholtz_k=self.config.helmholtz_k,

@@ -61,6 +61,251 @@ def direct_p2p_2d_laplace_mrhs_c_kernel(
 
 
 @kernel
+def direct_p2p_2d_stokeslet_c_kernel(
+    cx: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cy: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cfx: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cfy: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
+    inv_4pi: T_val,
+    neg_half: T_val,
+    eps_r2: T_val,
+    one: T_val,
+    zero: T_val,
+    ux_out: Arr[Fin[n_chunks], Fin[blk], T_val],
+    uy_out: Arr[Fin[n_chunks], Fin[blk], T_val],
+    *,
+    blk: Const[int] = 4,
+):
+    """Zero-gather AVX-512 2D Stokeslet direct List-1 P2P with ``r_ball`` mask."""
+    for tc in ux_out.dom:
+        ax = scratch((blk,), dtype=T_val)
+        ay = scratch((blk,), dtype=T_val)
+        for lt0 in ax.dom:
+            ax[lt0] = zero
+            ay[lt0] = zero
+        for kn in cnbrs.dom[tc]:
+            sc = cnbrs[tc, kn]
+            for ls in cx.dom[sc]:
+                sv = scratch((4,), dtype=T_val)
+                sv[0] = cx[sc, ls]
+                sv[1] = cy[sc, ls]
+                sv[2] = cfx[sc, ls]
+                sv[3] = cfy[sc, ls]
+                for lt in ax.dom:
+                    dx = cx[tc, lt] - sv[0]
+                    dy = cy[tc, lt] - sv[1]
+                    r2 = dx * dx + dy * dy
+                    safe_r2 = where(r2 > eps_r2, r2, one)
+                    mask = where(r2 > eps_r2, one, zero)
+                    log_term = neg_half * log(safe_r2)
+                    rdotf_r2 = (dx * sv[2] + dy * sv[3]) / safe_r2
+                    ax[lt] += mask * (log_term * sv[2] + dx * rdotf_r2)
+                    ay[lt] += mask * (log_term * sv[3] + dy * rdotf_r2)
+        for lt1 in ux_out.dom[tc]:
+            ux_out[tc, lt1] = ax[lt1] * inv_4pi
+            uy_out[tc, lt1] = ay[lt1] * inv_4pi
+
+
+@kernel
+def direct_p2p_2d_stokeslet_mrhs_c_kernel(
+    cx: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cy: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cfx: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    cfy: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
+    inv_4pi: T_val,
+    neg_half: T_val,
+    eps_r2: T_val,
+    one: T_val,
+    zero: T_val,
+    ux_out: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    uy_out: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    *,
+    blk: Const[int] = 4,
+):
+    """Multi-RHS zero-gather AVX-512 2D Stokeslet direct List-1 P2P."""
+    for tc in ux_out.dom:
+        for r0 in ux_out.dom[tc]:
+            for lt0 in ux_out.dom[tc, r0]:
+                ux_out[tc, r0, lt0] = zero
+                uy_out[tc, r0, lt0] = zero
+        for kn in cnbrs.dom[tc]:
+            sc = cnbrs[tc, kn]
+            for ls in cx.dom[sc]:
+                sp = scratch((2,), dtype=T_val)
+                sp[0] = cx[sc, ls]
+                sp[1] = cy[sc, ls]
+                dx_b = scratch((blk,), dtype=T_val)
+                dy_b = scratch((blk,), dtype=T_val)
+                log_b = scratch((blk,), dtype=T_val)
+                ir2_b = scratch((blk,), dtype=T_val)
+                for lt in dx_b.dom:
+                    dx = cx[tc, lt] - sp[0]
+                    dy = cy[tc, lt] - sp[1]
+                    r2 = dx * dx + dy * dy
+                    safe_r2 = where(r2 > eps_r2, r2, one)
+                    mask = where(r2 > eps_r2, inv_4pi, zero)
+                    dx_b[lt] = dx
+                    dy_b[lt] = dy
+                    log_b[lt] = mask * neg_half * log(safe_r2)
+                    ir2_b[lt] = mask / safe_r2
+                for r_idx in ux_out.dom[tc]:
+                    fv = scratch((2,), dtype=T_val)
+                    fv[0] = cfx[sc, r_idx, ls]
+                    fv[1] = cfy[sc, r_idx, ls]
+                    for lt2 in dx_b.dom:
+                        rdotf = (
+                            dx_b[lt2] * fv[0] + dy_b[lt2] * fv[1]
+                        ) * ir2_b[lt2]
+                        ux_out[tc, r_idx, lt2] += (
+                            log_b[lt2] * fv[0] + dx_b[lt2] * rdotf
+                        )
+                        uy_out[tc, r_idx, lt2] += (
+                            log_b[lt2] * fv[1] + dy_b[lt2] * rdotf
+                        )
+
+
+@kernel
+def microcore_short_2d_stokeslet_c_kernel(
+    cx: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cy: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cfx: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cfy: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
+    poly_reg: Arr[Fin[deg_p1], T_val],
+    poly_dreg: Arr[Fin[deg_p1], T_val],
+    r_cut2: T_val,
+    inv_rcut2: T_val,
+    inv_4pi: T_val,
+    half: T_val,
+    eps_r2: T_val,
+    one: T_val,
+    zero: T_val,
+    ux_io: Arr[Fin[n_chunks], Fin[blk], T_val],
+    uy_io: Arr[Fin[n_chunks], Fin[blk], T_val],
+    *,
+    blk: Const[int] = 4,
+    deg_p1: Const[int] = 5,
+):
+    """Short-range ``r < r_cut`` 2D Stokeslet micro-core Horner P2P."""
+    for tc in ux_io.dom:
+        ax = scratch((blk,), dtype=T_val)
+        ay = scratch((blk,), dtype=T_val)
+        for lt0 in ax.dom:
+            ax[lt0] = ux_io[tc, lt0]
+            ay[lt0] = uy_io[tc, lt0]
+        for kn in cnbrs.dom[tc]:
+            sc = cnbrs[tc, kn]
+            for ls in cx.dom[sc]:
+                sv = scratch((4,), dtype=T_val)
+                sv[0] = cx[sc, ls]
+                sv[1] = cy[sc, ls]
+                sv[2] = cfx[sc, ls]
+                sv[3] = cfy[sc, ls]
+                for lt in ax.dom:
+                    dx = cx[tc, lt] - sv[0]
+                    dy = cy[tc, lt] - sv[1]
+                    r2 = dx * dx + dy * dy
+                    safe_r2 = where(r2 > eps_r2, where(r2 < r_cut2, r2, one), one)
+                    safe_s = where(
+                        r2 > eps_r2, where(r2 < r_cut2, r2 * inv_rcut2, one), one
+                    )
+                    mask = where(r2 > eps_r2, where(r2 < r_cut2, one, zero), zero)
+                    k_diag = (
+                        mask
+                        * half
+                        * (
+                            _horner_expr(safe_s, poly_reg, deg_p1)
+                            - inv_4pi * log(safe_s)
+                        )
+                    )
+                    k_out = mask * (
+                        inv_4pi / safe_r2
+                        - inv_rcut2 * _horner_expr(safe_s, poly_dreg, deg_p1)
+                    )
+                    rdotf = (dx * sv[2] + dy * sv[3]) * k_out
+                    ax[lt] += k_diag * sv[2] + dx * rdotf
+                    ay[lt] += k_diag * sv[3] + dy * rdotf
+        for lt1 in ux_io.dom[tc]:
+            ux_io[tc, lt1] = ax[lt1]
+            uy_io[tc, lt1] = ay[lt1]
+
+
+@kernel
+def microcore_short_2d_stokeslet_mrhs_c_kernel(
+    cx: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cy: Arr[Fin[n_chunks], Fin[blk], T_val],
+    cfx: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    cfy: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
+    poly_reg: Arr[Fin[deg_p1], T_val],
+    poly_dreg: Arr[Fin[deg_p1], T_val],
+    r_cut2: T_val,
+    inv_rcut2: T_val,
+    inv_4pi: T_val,
+    half: T_val,
+    eps_r2: T_val,
+    one: T_val,
+    zero: T_val,
+    ux_io: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    uy_io: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    *,
+    blk: Const[int] = 4,
+    deg_p1: Const[int] = 5,
+):
+    """Multi-RHS short-range ``r < r_cut`` 2D Stokeslet micro-core Horner P2P."""
+    for tc in ux_io.dom:
+        for kn in cnbrs.dom[tc]:
+            sc = cnbrs[tc, kn]
+            for ls in cx.dom[sc]:
+                sp = scratch((2,), dtype=T_val)
+                sp[0] = cx[sc, ls]
+                sp[1] = cy[sc, ls]
+                dx_b = scratch((blk,), dtype=T_val)
+                dy_b = scratch((blk,), dtype=T_val)
+                kd_b = scratch((blk,), dtype=T_val)
+                ko_b = scratch((blk,), dtype=T_val)
+                for lt in dx_b.dom:
+                    dx = cx[tc, lt] - sp[0]
+                    dy = cy[tc, lt] - sp[1]
+                    r2 = dx * dx + dy * dy
+                    safe_r2 = where(r2 > eps_r2, where(r2 < r_cut2, r2, one), one)
+                    safe_s = where(
+                        r2 > eps_r2, where(r2 < r_cut2, r2 * inv_rcut2, one), one
+                    )
+                    mask = where(r2 > eps_r2, where(r2 < r_cut2, one, zero), zero)
+                    dx_b[lt] = dx
+                    dy_b[lt] = dy
+                    kd_b[lt] = (
+                        mask
+                        * half
+                        * (
+                            _horner_expr(safe_s, poly_reg, deg_p1)
+                            - inv_4pi * log(safe_s)
+                        )
+                    )
+                    ko_b[lt] = mask * (
+                        inv_4pi / safe_r2
+                        - inv_rcut2 * _horner_expr(safe_s, poly_dreg, deg_p1)
+                    )
+                for r_idx in ux_io.dom[tc]:
+                    fv = scratch((2,), dtype=T_val)
+                    fv[0] = cfx[sc, r_idx, ls]
+                    fv[1] = cfy[sc, r_idx, ls]
+                    for lt2 in dx_b.dom:
+                        rdotf = (
+                            dx_b[lt2] * fv[0] + dy_b[lt2] * fv[1]
+                        ) * ko_b[lt2]
+                        ux_io[tc, r_idx, lt2] += (
+                            kd_b[lt2] * fv[0] + dx_b[lt2] * rdotf
+                        )
+                        uy_io[tc, r_idx, lt2] += (
+                            kd_b[lt2] * fv[1] + dy_b[lt2] * rdotf
+                        )
+
+
+@kernel
 def direct_p2p_3d_stokeslet_c_kernel(
     cx: Arr[Fin[n_chunks], Fin[blk], T_val],
     cy: Arr[Fin[n_chunks], Fin[blk], T_val],

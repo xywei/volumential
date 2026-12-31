@@ -14,6 +14,8 @@ from volumential._runtime.native_c_backend import (
 from volumential.fmm.unified_boxcode._local_ball_kernels_impl._build_apply import (
     local_ball_apply_2d_c_kernel,
     local_ball_apply_2d_mrhs_c_kernel,
+    local_ball_apply_2d_stokeslet_c_kernel,
+    local_ball_apply_2d_stokeslet_mrhs_c_kernel,
     local_ball_apply_3d_scalar_c_kernel,
     local_ball_apply_3d_scalar_mrhs_c_kernel,
     local_ball_apply_3d_stokeslet_c_kernel,
@@ -33,9 +35,13 @@ from volumential.fmm.unified_boxcode._local_ball_kernels_impl._cheb_qbx import (
 )
 from volumential.fmm.unified_boxcode._local_ball_kernels_impl._p2p import (
     direct_p2p_2d_laplace_mrhs_c_kernel,
+    direct_p2p_2d_stokeslet_c_kernel,
+    direct_p2p_2d_stokeslet_mrhs_c_kernel,
     direct_p2p_3d_stokeslet_c_kernel,
     direct_p2p_3d_stokeslet_mrhs_c_kernel,
     direct_p2p_dl_3d_c_kernel,
+    microcore_short_2d_stokeslet_c_kernel,
+    microcore_short_2d_stokeslet_mrhs_c_kernel,
     microcore_short_3d_stokeslet_c_kernel,
     microcore_short_3d_stokeslet_mrhs_c_kernel,
 )
@@ -52,6 +58,28 @@ def compile_local_ball_apply_2d_c(dtype_str: str = "float64") -> NativeCKernel:
 def compile_local_ball_apply_2d_mrhs_c(dtype_str: str = "float64") -> NativeCKernel:
     """Compile cached 2D local-ball panel apply kernel (multi-RHS)."""
     k = local_ball_apply_2d_mrhs_c_kernel.specialize(T_val=np.dtype(dtype_str))
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.p).with_host_isa())
+
+
+@lru_cache(maxsize=8)
+def compile_local_ball_apply_2d_stokeslet_c(
+    dtype_str: str = "float64",
+) -> NativeCKernel:
+    """Compile cached 2D local-ball Stokeslet panel apply kernel (single-RHS)."""
+    k = local_ball_apply_2d_stokeslet_c_kernel.specialize(
+        T_val=np.dtype(dtype_str)
+    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.p).with_host_isa())
+
+
+@lru_cache(maxsize=8)
+def compile_local_ball_apply_2d_stokeslet_mrhs_c(
+    dtype_str: str = "float64",
+) -> NativeCKernel:
+    """Compile cached 2D local-ball Stokeslet panel apply kernel (multi-RHS)."""
+    k = local_ball_apply_2d_stokeslet_mrhs_c_kernel.specialize(
+        T_val=np.dtype(dtype_str)
+    )
     return compile_native_c_kernel(k, lambda s: s.parallel(k.p).with_host_isa())
 
 
@@ -128,6 +156,50 @@ def compile_direct_p2p_2d_laplace_mrhs_c(
     """Compile cached multi-RHS 2D Laplace zero-gather direct P2P kernel."""
     k = direct_p2p_2d_laplace_mrhs_c_kernel.specialize(
         T_val=np.dtype(dtype_str), blk=int(blk)
+    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
+
+
+@lru_cache(maxsize=16)
+def compile_direct_p2p_2d_stokeslet_c(
+    blk: int = 32, dtype_str: str = "float64"
+) -> NativeCKernel:
+    """Compile cached 2D Stokeslet zero-gather direct P2P kernel."""
+    k = direct_p2p_2d_stokeslet_c_kernel.specialize(
+        T_val=np.dtype(dtype_str), blk=int(blk)
+    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
+
+
+@lru_cache(maxsize=16)
+def compile_direct_p2p_2d_stokeslet_mrhs_c(
+    blk: int = 32, dtype_str: str = "float64"
+) -> NativeCKernel:
+    """Compile cached multi-RHS 2D Stokeslet zero-gather direct P2P kernel."""
+    k = direct_p2p_2d_stokeslet_mrhs_c_kernel.specialize(
+        T_val=np.dtype(dtype_str), blk=int(blk)
+    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
+
+
+@lru_cache(maxsize=32)
+def compile_microcore_short_2d_stokeslet_c(
+    deg_p1: int, blk: int = 32, dtype_str: str = "float64"
+) -> NativeCKernel:
+    """Compile cached 2D Stokeslet short-range micro-core Horner P2P kernel."""
+    k = microcore_short_2d_stokeslet_c_kernel.specialize(
+        T_val=np.dtype(dtype_str), blk=int(blk), deg_p1=int(deg_p1)
+    )
+    return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
+
+
+@lru_cache(maxsize=32)
+def compile_microcore_short_2d_stokeslet_mrhs_c(
+    deg_p1: int, blk: int = 32, dtype_str: str = "float64"
+) -> NativeCKernel:
+    """Compile cached multi-RHS 2D Stokeslet short-range micro-core P2P kernel."""
+    k = microcore_short_2d_stokeslet_mrhs_c_kernel.specialize(
+        T_val=np.dtype(dtype_str), blk=int(blk), deg_p1=int(deg_p1)
     )
     return compile_native_c_kernel(k, lambda s: s.parallel(k.tc).with_host_isa())
 
@@ -242,6 +314,8 @@ def compile_qbx_p2qbxl_mrhs_c(
 ALL_LOCAL_BALL_KERNELS = (
     local_ball_apply_2d_c_kernel,
     local_ball_apply_2d_mrhs_c_kernel,
+    local_ball_apply_2d_stokeslet_c_kernel,
+    local_ball_apply_2d_stokeslet_mrhs_c_kernel,
     local_ball_build_3d_sl_c_kernel,
     local_ball_build_3d_dl_c_kernel,
     local_ball_build_3d_stokeslet_c_kernel,
@@ -250,8 +324,12 @@ ALL_LOCAL_BALL_KERNELS = (
     local_ball_apply_3d_stokeslet_c_kernel,
     local_ball_apply_3d_stokeslet_mrhs_c_kernel,
     direct_p2p_2d_laplace_mrhs_c_kernel,
+    direct_p2p_2d_stokeslet_c_kernel,
+    direct_p2p_2d_stokeslet_mrhs_c_kernel,
     direct_p2p_3d_stokeslet_c_kernel,
     direct_p2p_3d_stokeslet_mrhs_c_kernel,
+    microcore_short_2d_stokeslet_c_kernel,
+    microcore_short_2d_stokeslet_mrhs_c_kernel,
     microcore_short_3d_stokeslet_c_kernel,
     microcore_short_3d_stokeslet_mrhs_c_kernel,
     direct_p2p_dl_3d_c_kernel,

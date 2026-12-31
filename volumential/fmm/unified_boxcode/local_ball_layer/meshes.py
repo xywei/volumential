@@ -26,6 +26,11 @@ VALID_LAYER_KERNELS: frozenset[str] = frozenset(
 )
 
 
+VALID_POTENTIAL_KINDS: frozenset[str] = frozenset(
+    {"single", "double", "stokeslet"}
+)
+
+
 VALID_LAYER_LIST1_MODES: frozenset[str] = frozenset(
     {"auto", "cheb_direct", "proxy_windowed"}
 )
