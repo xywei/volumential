@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Dimension-generic adaptive 2D quadtree / 3D octree structures and list builders.
-
-Consolidates the flat-array adaptive tree dataclasses, pure-NumPy dual-tree
-List-1/2/3/4 construction, pair-list adapter, and 6-cone List-2 CSR planning
-shared by adaptive FMM and wideband Helmholtz solvers.
-"""
+"""Dimension-generic adaptive 2D quadtree / 3D octree and list builders."""
 
 from __future__ import annotations
 
@@ -14,10 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from volumential.tree.geometry import (
-    boxes_adjacent,
-    canonical_list2_cone_tables_3d,
-)
+from volumential.tree.geometry import boxes_adjacent, canonical_list2_cone_tables_3d
 
 
 AdaptiveBackendMode = Literal["auto", "c", "numpy"]
@@ -25,23 +17,7 @@ AdaptiveBackendMode = Literal["auto", "c", "numpy"]
 
 @dataclass(frozen=True)
 class AdaptiveTreeConfig:
-    """Configuration for adaptive 2D quadtree / 3D octree construction.
-
-    Parameters
-    ----------
-    max_leaf_size:
-        Maximum source or target points per leaf box before subdivision.
-        When ``None``, a tuned default is selected from ``(dim, tol, kernel)``.
-    max_level:
-        Maximum tree depth (``1 <= max_level <= 24``).
-    max_memory_bytes:
-        Explicit flat C arena memory budget in bytes for tree and interaction
-        list allocation. Exceeding this budget raises :class:`MemoryError`.
-    backend:
-        Execution backend: ``'auto'`` (compiled C99+OpenMP when available,
-        falling back to NumPy), ``'c'`` (require compiled C99+OpenMP), or
-        ``'numpy'`` (pure-NumPy/SciPy reference path).
-    """
+    """Configuration for adaptive 2D quadtree / 3D octree construction."""
 
     max_leaf_size: int | None = None
     max_level: int = 20
@@ -51,12 +27,7 @@ class AdaptiveTreeConfig:
 
 @dataclass
 class AdaptiveTree:
-    """Pointerless flat-array adaptive 2D quadtree or 3D octree with Lists 1--4.
-
-    All box arrays are stored in breadth-first (level-contiguous) order, with
-    particle coordinates reordered into leaf-contiguous Structure-of-Arrays
-    (SoA) buffers for unit-stride SIMD evaluation.
-    """
+    """Pointerless flat-array adaptive 2D quadtree or 3D octree with Lists 1--4."""
 
     dim: int
     same_src_tgt: bool
@@ -99,411 +70,239 @@ class AdaptiveTree:
     backend: str
 
 
+def _partition_orthants(
+    pts: np.ndarray, perm: np.ndarray, i0: int, i1: int,
+    center: list[float], dim: int, n_ch: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    idx = perm[i0:i1]
+    qb = (pts[0, idx] >= center[0]).astype(np.int32) | (
+        (pts[1, idx] >= center[1]).astype(np.int32) << 1
+    )
+    if dim == 3:
+        qb |= (pts[2, idx] >= center[2]).astype(np.int32) << 2
+    perm[i0:i1] = idx[np.argsort(qb, kind="stable")]
+    cnt = np.bincount(qb, minlength=n_ch)
+    off = np.empty(n_ch + 1, dtype=np.int32)
+    off[0] = i0
+    np.cumsum(cnt, out=off[1:])
+    off[1:] += i0
+    return cnt, off
+
+
+def _pack_csr(rows: list[list[int]], nb: int) -> tuple[np.ndarray, np.ndarray]:
+    offs, flat = np.zeros(nb + 1, dtype=np.int32), []
+    for i, row in enumerate(rows):
+        flat.extend(row)
+        offs[i + 1] = len(flat)
+    return offs, np.asarray(flat, dtype=np.int32)
+
+
+def _inv_and_soa(pts: np.ndarray, perm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    inv = np.empty(perm.size, dtype=np.int32)
+    inv[perm] = np.arange(perm.size, dtype=np.int32)
+    return inv, np.ascontiguousarray(pts[:, perm], dtype=np.float64)
+
+
 def build_adaptive_tree_numpy(
-    dim: int,
-    src: np.ndarray,
-    tgt: np.ndarray | None,
-    root_center: np.ndarray,
-    root_extent: float,
-    max_leaf_size: int,
-    max_level: int,
+    dim: int, src: np.ndarray, tgt: np.ndarray | None,
+    root_center: np.ndarray, root_extent: float,
+    max_leaf_size: int, max_level: int,
 ) -> AdaptiveTree:
     """Pure-NumPy adaptive 2D quadtree / 3D octree and List-1/2/3/4 builder."""
-    t0 = time.perf_counter()
-    same = tgt is None
-    n_src = int(src.shape[1])
-    tgt_use = src if same else tgt
-    assert tgt_use is not None
-    n_tgt = int(tgt_use.shape[1])
-    n_ch = 4 if dim == 2 else 8
+    t0, same = time.perf_counter(), tgt is None
+    tgt_u = src if same else tgt
+    assert tgt_u is not None
+    n_src, n_tgt, n_ch = int(src.shape[1]), int(tgt_u.shape[1]), 1 << dim
+    sperm = np.arange(n_src, dtype=np.int32)
+    tperm = sperm if same else np.arange(n_tgt, dtype=np.int32)
 
-    src_perm = np.arange(n_src, dtype=np.int32)
-    tgt_perm = src_perm if same else np.arange(n_tgt, dtype=np.int32)
-
-    parent_l: list[int] = [-1]
-    level_l: list[int] = [0]
-    children_l: list[list[int]] = [[-1] * n_ch]
-    is_leaf_l: list[int] = [0]
-    coords_l: list[list[int]] = [[0] * dim]
-    centers_l: list[list[float]] = [[float(root_center[k]) for k in range(dim)]]
-    src_s_l: list[int] = [0]
-    src_e_l: list[int] = [n_src]
-    tgt_s_l: list[int] = [0]
-    tgt_e_l: list[int] = [n_tgt]
-    level_starts: list[int] = [0, 1]
-    max_depth = 0
+    par_l, lev_l, lf_l = [-1], [0], [0]
+    ch_l: list[list[int]] = [[-1] * n_ch]
+    crd_l: list[list[int]] = [[0, 0, 0]]
+    cen_l: list[list[float]] = [[float(root_center[k]) for k in range(dim)]]
+    ss_l, se_l, ts_l, te_l = [0], [n_src], [0], [n_tgt]
+    lstarts, max_depth = [0, 1], 0
 
     for lv in range(max_level + 1):
-        b0, b1 = level_starts[lv], level_starts[lv + 1]
+        b0, b1 = lstarts[lv], lstarts[lv + 1]
         if b1 <= b0:
             break
         max_depth = lv
         if lv == max_level:
             for b in range(b0, b1):
-                is_leaf_l[b] = 1
-            level_starts.append(b1)
+                lf_l[b] = 1
+            lstarts.append(b1)
             break
-
-        h_child = root_extent / float(1 << (lv + 1))
-        half_c = 0.5 * h_child
-        next_start = len(parent_l)
-
+        hc, n0 = 0.5 * (root_extent / float(1 << (lv + 1))), len(par_l)
         for b in range(b0, b1):
-            s0, s1 = src_s_l[b], src_e_l[b]
-            t0_b, t1_b = tgt_s_l[b], tgt_e_l[b]
-            if (s1 - s0) <= max_leaf_size and (t1_b - t0_b) <= max_leaf_size:
-                is_leaf_l[b] = 1
+            s0, s1, t0b, t1b = ss_l[b], se_l[b], ts_l[b], te_l[b]
+            if (s1 - s0) <= max_leaf_size and (t1b - t0b) <= max_leaf_size:
+                lf_l[b] = 1
                 continue
-            cb = centers_l[b]
-            s_idx = src_perm[s0:s1]
-            sq = (src[0, s_idx] >= cb[0]).astype(np.int32) | (
-                (src[1, s_idx] >= cb[1]).astype(np.int32) << 1
+            cb = cen_l[b]
+            sc, so = _partition_orthants(src, sperm, s0, s1, cb, dim, n_ch)
+            tc, to = (sc, so) if same else _partition_orthants(
+                tgt_u, tperm, t0b, t1b, cb, dim, n_ch
             )
-            if dim == 3:
-                sq |= (src[2, s_idx] >= cb[2]).astype(np.int32) << 2
-            s_ord = np.argsort(sq, kind="stable")
-            src_perm[s0:s1] = s_idx[s_ord]
-            s_cnt = np.bincount(sq, minlength=n_ch)
-            s_off = np.empty(n_ch + 1, dtype=np.int32)
-            s_off[0] = s0
-            np.cumsum(s_cnt, out=s_off[1:])
-            s_off[1:] += s0
-
-            if same:
-                t_cnt = s_cnt
-                t_off = s_off
-            else:
-                t_idx = tgt_perm[t0_b:t1_b]
-                tq = (tgt_use[0, t_idx] >= cb[0]).astype(np.int32) | (
-                    (tgt_use[1, t_idx] >= cb[1]).astype(np.int32) << 1
-                )
-                if dim == 3:
-                    tq |= (tgt_use[2, t_idx] >= cb[2]).astype(np.int32) << 2
-                t_ord = np.argsort(tq, kind="stable")
-                tgt_perm[t0_b:t1_b] = t_idx[t_ord]
-                t_cnt = np.bincount(tq, minlength=n_ch)
-                t_off = np.empty(n_ch + 1, dtype=np.int32)
-                t_off[0] = t0_b
-                np.cumsum(t_cnt, out=t_off[1:])
-                t_off[1:] += t0_b
-
             for q in range(n_ch):
-                if s_cnt[q] == 0 and t_cnt[q] == 0:
+                if sc[q] == 0 and tc[q] == 0:
                     continue
-                cid = len(parent_l)
-                children_l[b][q] = cid
-                parent_l.append(b)
-                level_l.append(lv + 1)
-                children_l.append([-1] * n_ch)
-                is_leaf_l.append(0)
-                qx, qy = q & 1, (q >> 1) & 1
-                if dim == 2:
-                    coords_l.append(
-                        [(coords_l[b][0] << 1) | qx, (coords_l[b][1] << 1) | qy]
-                    )
-                    centers_l.append(
-                        [
-                            cb[0] + (half_c if qx else -half_c),
-                            cb[1] + (half_c if qy else -half_c),
-                        ]
-                    )
-                else:
-                    qz = (q >> 2) & 1
-                    coords_l.append(
-                        [
-                            (coords_l[b][0] << 1) | qx,
-                            (coords_l[b][1] << 1) | qy,
-                            (coords_l[b][2] << 1) | qz,
-                        ]
-                    )
-                    centers_l.append(
-                        [
-                            cb[0] + (half_c if qx else -half_c),
-                            cb[1] + (half_c if qy else -half_c),
-                            cb[2] + (half_c if qz else -half_c),
-                        ]
-                    )
-                src_s_l.append(int(s_off[q]))
-                src_e_l.append(int(s_off[q + 1]))
-                tgt_s_l.append(int(t_off[q]))
-                tgt_e_l.append(int(t_off[q + 1]))
-
-        if len(parent_l) == next_start:
-            level_starts.append(next_start)
+                ch_l[b][q] = len(par_l)
+                par_l.append(b)
+                lev_l.append(lv + 1)
+                ch_l.append([-1] * n_ch)
+                lf_l.append(0)
+                cb_i = crd_l[b]
+                crd_l.append([
+                    (cb_i[a] << 1) | ((q >> a) & 1) if a < dim else 0
+                    for a in range(3)
+                ])
+                cen_l.append([
+                    cb[a] + (hc if (q >> a) & 1 else -hc) for a in range(dim)
+                ])
+                ss_l.append(int(so[q]))
+                se_l.append(int(so[q + 1]))
+                ts_l.append(int(to[q]))
+                te_l.append(int(to[q + 1]))
+        lstarts.append(len(par_l))
+        if len(par_l) == n0:
             break
-        level_starts.append(len(parent_l))
 
-    n_boxes = len(parent_l)
-    is_leaf = np.asarray(is_leaf_l, dtype=np.uint8)
-    leaf_boxes = np.flatnonzero(is_leaf != 0).astype(np.int32)
-    src_inv = np.empty(n_src, dtype=np.int32)
-    src_inv[src_perm] = np.arange(n_src, dtype=np.int32)
-    src_soa = np.ascontiguousarray(src[:, src_perm], dtype=np.float64)
-    if same:
-        tgt_inv = src_inv
-        tgt_soa = src_soa
-    else:
-        tgt_inv = np.empty(n_tgt, dtype=np.int32)
-        tgt_inv[tgt_perm] = np.arange(n_tgt, dtype=np.int32)
-        tgt_soa = np.ascontiguousarray(tgt_use[:, tgt_perm], dtype=np.float64)
-
+    nb = len(par_l)
+    is_leaf = np.asarray(lf_l, dtype=np.uint8)
+    lboxes = np.flatnonzero(is_leaf != 0).astype(np.int32)
+    sinv, ssoa = _inv_and_soa(src, sperm)
+    tinv, tsoa = (sinv, ssoa) if same else _inv_and_soa(tgt_u, tperm)
     t1 = time.perf_counter()
 
-    # Build colleagues & exact Lists 1..4
-    cols: list[list[int]] = [[] for _ in range(n_boxes)]
+    def _adj(a: int, b: int) -> bool:
+        ca, cb = crd_l[a], crd_l[b]
+        return boxes_adjacent(
+            dim, lev_l[a], ca[0], ca[1], ca[2], lev_l[b], cb[0], cb[1], cb[2]
+        )
+
+    cols: list[list[int]] = [[] for _ in range(nb)]
     cols[0] = [0]
     for lv in range(1, max_depth + 1):
-        for b in range(level_starts[lv], level_starts[lv + 1]):
-            p = parent_l[b]
-            cb = coords_l[b]
-            out_c: list[int] = []
-            for q in cols[p]:
-                for c in children_l[q]:
-                    if c < 0:
-                        continue
-                    cc = coords_l[c]
-                    if (
-                        abs(cc[0] - cb[0]) <= 1
-                        and abs(cc[1] - cb[1]) <= 1
-                        and (dim == 2 or abs(cc[2] - cb[2]) <= 1)
-                    ):
-                        out_c.append(c)
-            cols[b] = out_c
+        for b in range(lstarts[lv], lstarts[lv + 1]):
+            bx, by, bz = crd_l[b]
+            cols[b] = [
+                c for q in cols[par_l[b]] for c in ch_l[q]
+                if c >= 0 and abs(crd_l[c][0] - bx) <= 1
+                and abs(crd_l[c][1] - by) <= 1 and abs(crd_l[c][2] - bz) <= 1
+            ]
 
-    l1_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-    l2_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-    l3_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-    l4_rows: list[list[int]] = [[] for _ in range(n_boxes)]
-
-    for b in range(n_boxes):
-        if tgt_e_l[b] <= tgt_s_l[b]:
+    l1_r, l2_r, l3_r, l4_r = ([[] for _ in range(nb)] for _ in range(4))
+    for b in range(nb):
+        if te_l[b] <= ts_l[b]:
             continue
-        lv = level_l[b]
-        bix, biy = coords_l[b][0], coords_l[b][1]
-        biz = coords_l[b][2] if dim == 3 else 0
-
+        lv, (bx, by, bz) = lev_l[b], crd_l[b]
         if lv >= 2:
-            p = parent_l[b]
-            for q in cols[p]:
-                for c in children_l[q]:
-                    if c < 0 or src_e_l[c] <= src_s_l[c]:
+            for q in cols[par_l[b]]:
+                for c in ch_l[q]:
+                    if c < 0 or se_l[c] <= ss_l[c]:
                         continue
-                    cix, ciy = coords_l[c][0], coords_l[c][1]
-                    ciz = coords_l[c][2] if dim == 3 else 0
-                    if (
-                        abs(cix - bix) <= 1
-                        and abs(ciy - biy) <= 1
-                        and abs(ciz - biz) <= 1
-                    ):
-                        continue
-                    l2_rows[b].append(c)
-
+                    cx, cy, cz = crd_l[c]
+                    if abs(cx - bx) > 1 or abs(cy - by) > 1 or abs(cz - bz) > 1:
+                        l2_r[b].append(c)
         if lv >= 1:
-            par = parent_l[b]
-            plv = level_l[par]
-            pix, piy = coords_l[par][0], coords_l[par][1]
-            piz = coords_l[par][2] if dim == 3 else 0
-            anc = par
+            par = anc = par_l[b]
             while anc >= 0:
                 for u in cols[anc]:
-                    if not is_leaf_l[u] or src_e_l[u] <= src_s_l[u]:
+                    if not lf_l[u] or se_l[u] <= ss_l[u] or not _adj(par, u):
                         continue
-                    uix, uiy = coords_l[u][0], coords_l[u][1]
-                    uiz = coords_l[u][2] if dim == 3 else 0
-                    if not boxes_adjacent(
-                        dim, plv, pix, piy, piz, level_l[u], uix, uiy, uiz
-                    ):
-                        continue
-                    if not boxes_adjacent(
-                        dim, lv, bix, biy, biz, level_l[u], uix, uiy, uiz
-                    ):
-                        l4_rows[b].append(u)
-                    elif is_leaf_l[b]:
-                        l1_rows[b].append(u)
-                anc = parent_l[anc]
-
-        if is_leaf_l[b]:
+                    if not _adj(b, u):
+                        l4_r[b].append(u)
+                    elif lf_l[b]:
+                        l1_r[b].append(u)
+                anc = par_l[anc]
+        if lf_l[b]:
             for c in cols[b]:
-                if src_e_l[c] <= src_s_l[c]:
+                if se_l[c] <= ss_l[c]:
                     continue
-                if is_leaf_l[c]:
-                    l1_rows[b].append(c)
+                if lf_l[c]:
+                    l1_r[b].append(c)
                 else:
-                    stack = [
-                        d
-                        for d in children_l[c]
-                        if d >= 0 and src_e_l[d] > src_s_l[d]
-                    ]
-                    while stack:
-                        d = stack.pop()
-                        dix, diy = coords_l[d][0], coords_l[d][1]
-                        diz = coords_l[d][2] if dim == 3 else 0
-                        if not boxes_adjacent(
-                            dim, lv, bix, biy, biz, level_l[d], dix, diy, diz
-                        ):
-                            l3_rows[b].append(d)
-                        elif is_leaf_l[d]:
-                            l1_rows[b].append(d)
+                    st = [d for d in ch_l[c] if d >= 0 and se_l[d] > ss_l[d]]
+                    while st:
+                        d = st.pop()
+                        if not _adj(b, d):
+                            l3_r[b].append(d)
+                        elif lf_l[d]:
+                            l1_r[b].append(d)
                         else:
-                            for g in children_l[d]:
-                                if g >= 0 and src_e_l[g] > src_s_l[g]:
-                                    stack.append(g)
+                            st.extend(
+                                g for g in ch_l[d] if g >= 0 and se_l[g] > ss_l[g]
+                            )
 
-    def _pack_csr(rows: list[list[int]]) -> tuple[np.ndarray, np.ndarray]:
-        offs = np.zeros(n_boxes + 1, dtype=np.int32)
-        flat: list[int] = []
-        for i, row in enumerate(rows):
-            flat.extend(row)
-            offs[i + 1] = len(flat)
-        return offs, np.asarray(flat, dtype=np.int32)
-
-    l1_o, l1_b = _pack_csr(l1_rows)
-    l2_o, l2_b = _pack_csr(l2_rows)
-    l3_o, l3_b = _pack_csr(l3_rows)
-    l4_o, l4_b = _pack_csr(l4_rows)
-    t2 = time.perf_counter()
-
-    return AdaptiveTree(
-        dim=dim,
-        same_src_tgt=same,
-        n_src=n_src,
-        n_tgt=n_tgt,
-        n_boxes=n_boxes,
-        n_leaves=int(leaf_boxes.size),
-        max_depth=max_depth,
-        root_center=np.ascontiguousarray(root_center, dtype=np.float64),
-        root_extent=float(root_extent),
-        parent=np.asarray(parent_l, dtype=np.int32),
-        level=np.asarray(level_l, dtype=np.int32),
-        children=np.asarray(children_l, dtype=np.int32),
-        is_leaf=is_leaf,
-        coords_int=np.asarray(coords_l, dtype=np.int32),
-        centers=np.asarray(centers_l, dtype=np.float64),
-        level_box_starts=np.asarray(level_starts, dtype=np.int32),
-        leaf_boxes=leaf_boxes,
-        src_start=np.asarray(src_s_l, dtype=np.int32),
-        src_end=np.asarray(src_e_l, dtype=np.int32),
-        tgt_start=np.asarray(tgt_s_l, dtype=np.int32),
-        tgt_end=np.asarray(tgt_e_l, dtype=np.int32),
-        src_perm=src_perm,
-        src_inv_perm=src_inv,
-        tgt_perm=tgt_perm,
-        tgt_inv_perm=tgt_inv,
-        src_soa=src_soa,
-        tgt_soa=tgt_soa,
-        list1_offsets=l1_o,
-        list1_boxes=l1_b,
-        list2_offsets=l2_o,
-        list2_boxes=l2_b,
-        list3_offsets=l3_o,
-        list3_boxes=l3_b,
-        list4_offsets=l4_o,
-        list4_boxes=l4_b,
-        tree_build_s=t1 - t0,
-        list_build_s=t2 - t1,
-        arena_bytes=0,
-        backend="numpy",
+    (l1o, l1b), (l2o, l2b), (l3o, l3b), (l4o, l4b) = (
+        _pack_csr(r, nb) for r in (l1_r, l2_r, l3_r, l4_r)
     )
-
-
-def _expand_csr_pairs(
-    offsets: np.ndarray, boxes: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Expand CSR interaction lists into ``(tgt_ids, src_ids)`` pair arrays."""
-    n_boxes = int(offsets.size) - 1
-    counts = np.diff(offsets)
-    tgt_ids = np.repeat(np.arange(n_boxes, dtype=np.int32), counts)
-    return tgt_ids, np.ascontiguousarray(boxes, dtype=np.int32)
+    t2 = time.perf_counter()
+    return AdaptiveTree(
+        dim=dim, same_src_tgt=same, n_src=n_src, n_tgt=n_tgt,
+        n_boxes=nb, n_leaves=int(lboxes.size), max_depth=max_depth,
+        root_center=np.ascontiguousarray(root_center, np.float64),
+        root_extent=float(root_extent), parent=np.asarray(par_l, np.int32),
+        level=np.asarray(lev_l, np.int32), children=np.asarray(ch_l, np.int32),
+        is_leaf=is_leaf,
+        coords_int=np.ascontiguousarray(np.asarray(crd_l, np.int32)[:, :dim]),
+        centers=np.asarray(cen_l, np.float64),
+        level_box_starts=np.asarray(lstarts, np.int32), leaf_boxes=lboxes,
+        src_start=np.asarray(ss_l, np.int32), src_end=np.asarray(se_l, np.int32),
+        tgt_start=np.asarray(ts_l, np.int32), tgt_end=np.asarray(te_l, np.int32),
+        src_perm=sperm, src_inv_perm=sinv, tgt_perm=tperm, tgt_inv_perm=tinv,
+        src_soa=ssoa, tgt_soa=tsoa, list1_offsets=l1o, list1_boxes=l1b,
+        list2_offsets=l2o, list2_boxes=l2b, list3_offsets=l3o, list3_boxes=l3b,
+        list4_offsets=l4o, list4_boxes=l4b, tree_build_s=t1 - t0,
+        list_build_s=t2 - t1, arena_bytes=0, backend="numpy",
+    )
 
 
 def adaptive_tree_to_pair_dict(
-    tree: AdaptiveTree,
-    *,
-    key_style: Literal["wh2d", "wh3d"] = "wh2d",
+    tree: AdaptiveTree, *, key_style: Literal["wh2d", "wh3d"] = "wh2d"
 ) -> dict[str, Any]:
-    """Convert an :class:`AdaptiveTree` into a pair-list dictionary view.
-
-    Supports both the 2D wideband Helmholtz key schema (``key_style='wh2d'``)
-    and the 3D wideband Helmholtz key schema (``key_style='wh3d'``).
-    """
-    l1_t, l1_s = _expand_csr_pairs(tree.list1_offsets, tree.list1_boxes)
-    l2_t, l2_s = _expand_csr_pairs(tree.list2_offsets, tree.list2_boxes)
-    l3_t, l3_s = _expand_csr_pairs(tree.list3_offsets, tree.list3_boxes)
-    l4_t, l4_s = _expand_csr_pairs(tree.list4_offsets, tree.list4_boxes)
+    """Convert an :class:`AdaptiveTree` into a pair-list dictionary view."""
     sides = np.ascontiguousarray(
-        tree.root_extent * np.exp2(-tree.level.astype(np.float64)),
-        dtype=np.float64,
+        tree.root_extent * np.exp2(-tree.level.astype(np.float64)), np.float64
     )
-    tgt_perm = tree.src_perm.copy() if tree.same_src_tgt else tree.tgt_perm
-
-    if key_style == "wh2d":
-        n_lv = tree.max_depth + 1
-        lvl_start = np.ascontiguousarray(
-            tree.level_box_starts[:n_lv], dtype=np.int32
-        )
-        lvl_end = np.ascontiguousarray(
-            tree.level_box_starts[1 : n_lv + 1], dtype=np.int32
-        )
-        return {
-            "n_boxes": tree.n_boxes,
-            "max_level": tree.max_depth,
-            "lvl_start": lvl_start,
-            "lvl_end": lvl_end,
-            "level": tree.level,
-            "ix": np.ascontiguousarray(tree.coords_int[:, 0], dtype=np.int32),
-            "iy": np.ascontiguousarray(tree.coords_int[:, 1], dtype=np.int32),
-            "parent": tree.parent,
-            "children": tree.children,
-            "src_start": tree.src_start,
-            "src_end": tree.src_end,
-            "tgt_start": tree.tgt_start,
-            "tgt_end": tree.tgt_end,
-            "is_leaf": tree.is_leaf.astype(np.int32),
-            "cx": np.ascontiguousarray(tree.centers[:, 0], dtype=np.float64),
-            "cy": np.ascontiguousarray(tree.centers[:, 1], dtype=np.float64),
-            "side": sides,
-            "src_perm": tree.src_perm,
-            "tgt_perm": tgt_perm,
-            "l1_t": l1_t,
-            "l1_s": l1_s,
-            "l2_t": l2_t,
-            "l2_s": l2_s,
-            "l3_t": l3_t,
-            "l3_s": l3_s,
-            "l4_t": l4_t,
-            "l4_s": l4_s,
-        }
-
-    return {
-        "n_boxes": tree.n_boxes,
-        "n_leaves": tree.n_leaves,
-        "max_level": tree.max_depth,
-        "parent": tree.parent,
-        "level": tree.level,
-        "ix": np.ascontiguousarray(tree.coords_int[:, 0], dtype=np.int32),
-        "iy": np.ascontiguousarray(tree.coords_int[:, 1], dtype=np.int32),
-        "iz": np.ascontiguousarray(tree.coords_int[:, 2], dtype=np.int32),
-        "children": tree.children,
+    out: dict[str, Any] = {
+        "n_boxes": tree.n_boxes, "max_level": tree.max_depth,
+        "parent": tree.parent, "level": tree.level, "children": tree.children,
         "is_leaf": tree.is_leaf.astype(np.int32),
-        "src_start": tree.src_start,
-        "src_end": tree.src_end,
-        "tgt_start": tree.tgt_start,
-        "tgt_end": tree.tgt_end,
-        "cx": np.ascontiguousarray(tree.centers[:, 0], dtype=np.float64),
-        "cy": np.ascontiguousarray(tree.centers[:, 1], dtype=np.float64),
-        "cz": np.ascontiguousarray(tree.centers[:, 2], dtype=np.float64),
-        "size": sides,
+        "ix": np.ascontiguousarray(tree.coords_int[:, 0], np.int32),
+        "iy": np.ascontiguousarray(tree.coords_int[:, 1], np.int32),
+        "cx": np.ascontiguousarray(tree.centers[:, 0], np.float64),
+        "cy": np.ascontiguousarray(tree.centers[:, 1], np.float64),
+        "src_start": tree.src_start, "src_end": tree.src_end,
+        "tgt_start": tree.tgt_start, "tgt_end": tree.tgt_end,
         "src_perm": tree.src_perm,
-        "tgt_perm": tgt_perm,
-        "l1_tgt": l1_t,
-        "l1_src": l1_s,
-        "l2_tgt": l2_t,
-        "l2_src": l2_s,
-        "l3_tgt": l3_t,
-        "l3_src": l3_s,
-        "l4_tgt": l4_t,
-        "l4_src": l4_s,
+        "tgt_perm": tree.src_perm.copy() if tree.same_src_tgt else tree.tgt_perm,
     }
+    if key_style == "wh2d":
+        nlv, ls = tree.max_depth + 1, tree.level_box_starts
+        out.update(
+            lvl_start=np.ascontiguousarray(ls[:nlv], np.int32),
+            lvl_end=np.ascontiguousarray(ls[1 : nlv + 1], np.int32),
+            side=sides,
+        )
+        ts, ss = "t", "s"
+    else:
+        out.update(
+            n_leaves=tree.n_leaves,
+            iz=np.ascontiguousarray(tree.coords_int[:, 2], np.int32),
+            cz=np.ascontiguousarray(tree.centers[:, 2], np.float64),
+            size=sides,
+        )
+        ts, ss = "tgt", "src"
+    for i in (1, 2, 3, 4):
+        offs = getattr(tree, f"list{i}_offsets")
+        bxs = getattr(tree, f"list{i}_boxes")
+        out[f"l{i}_{ts}"] = np.repeat(
+            np.arange(int(offs.size) - 1, dtype=np.int32), np.diff(offs)
+        )
+        out[f"l{i}_{ss}"] = np.ascontiguousarray(bxs, np.int32)
+    return out
 
 
 @dataclass(frozen=True)
@@ -511,48 +310,26 @@ class Level3DConePlan:
     """Vectorized 6-cone List-2 CSR plan for one 3D octree level (zero box loops)."""
 
     level: int
-    axes: tuple[
-        tuple[
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-        ]
-        | None,
-        ...,
-    ]
+    axes: tuple[tuple[np.ndarray, ...] | None, ...]
 
 
 def pack_cone_csr(
-    mask: np.ndarray,
-    act_t: np.ndarray,
-    act_s: np.ndarray,
-    tb_all: np.ndarray,
-    sb_all: np.ndarray,
-    cids: np.ndarray,
+    mask: np.ndarray, act_t: np.ndarray, act_s: np.ndarray,
+    tb_all: np.ndarray, sb_all: np.ndarray, cids: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pack masked List-2 pairs into target-major CSR ``(starts, sidx, cid)``."""
     n_t = int(act_t.size)
     if not np.any(mask):
         return (
-            np.zeros(n_t + 1, dtype=np.int32),
-            np.zeros(0, dtype=np.int32),
-            np.zeros(0, dtype=np.int32),
+            np.zeros(n_t + 1, np.int32), np.zeros(0, np.int32), np.zeros(0, np.int32)
         )
     ti = np.searchsorted(act_t, tb_all[mask]).astype(np.int32)
     si = np.searchsorted(act_s, sb_all[mask]).astype(np.int32)
-    ci = cids[mask].astype(np.int32)
-    cnts = np.bincount(ti, minlength=n_t).astype(np.int32)
-    starts = np.zeros(n_t + 1, dtype=np.int32)
-    np.cumsum(cnts, out=starts[1:])
+    st = np.zeros(n_t + 1, dtype=np.int32)
+    np.cumsum(np.bincount(ti, minlength=n_t).astype(np.int32), out=st[1:])
     return (
-        np.ascontiguousarray(starts, dtype=np.int32),
-        np.ascontiguousarray(si, dtype=np.int32),
-        np.ascontiguousarray(ci, dtype=np.int32),
+        np.ascontiguousarray(st, np.int32), np.ascontiguousarray(si, np.int32),
+        np.ascontiguousarray(cids[mask], np.int32),
     )
 
 
@@ -561,33 +338,30 @@ def build_3d_cone_plans(tree: AdaptiveTree) -> list[Level3DConePlan]:
     _, cone_lut, cid_lut = canonical_list2_cone_tables_3d()
     plans: list[Level3DConePlan] = []
     for lv in range(2, tree.max_depth + 1):
-        b0 = int(tree.level_box_starts[lv])
-        b1 = int(tree.level_box_starts[lv + 1])
+        b0, b1 = int(tree.level_box_starts[lv]), int(tree.level_box_starts[lv + 1])
         if b1 <= b0:
             continue
-        offs_lv = tree.list2_offsets[b0 : b1 + 1]
-        p0, p1 = int(offs_lv[0]), int(offs_lv[-1])
+        olv = tree.list2_offsets[b0 : b1 + 1]
+        p0, p1 = int(olv[0]), int(olv[-1])
         if p1 <= p0:
             continue
-        sb_all = tree.list2_boxes[p0:p1]
-        tb_all = np.repeat(np.arange(b0, b1, dtype=np.int32), np.diff(offs_lv))
-        dxyz = tree.coords_int[tb_all] - tree.coords_int[sb_all]
+        sb = tree.list2_boxes[p0:p1]
+        tb = np.repeat(np.arange(b0, b1, dtype=np.int32), np.diff(olv))
+        dxyz = tree.coords_int[tb] - tree.coords_int[sb]
         keys = ((dxyz[:, 0] + 3) * 7 + (dxyz[:, 1] + 3)) * 7 + (dxyz[:, 2] + 3)
-        cones = cone_lut[keys]
-        cids = cid_lut[keys]
-
-        ax_entries: list[Any] = []
+        cones, cids = cone_lut[keys], cid_lut[keys]
+        ax_e: list[Any] = []
         for ax in range(3):
-            m_pos = cones == (2 * ax)
-            m_neg = cones == (2 * ax + 1)
-            m_ax = m_pos | m_neg
-            if not np.any(m_ax):
-                ax_entries.append(None)
+            mp, mn = cones == (2 * ax), cones == (2 * ax + 1)
+            ma = mp | mn
+            if not np.any(ma):
+                ax_e.append(None)
                 continue
-            act_s = np.ascontiguousarray(np.unique(sb_all[m_ax]), dtype=np.int32)
-            act_t = np.ascontiguousarray(np.unique(tb_all[m_ax]), dtype=np.int32)
-            ps, psi, pci = pack_cone_csr(m_pos, act_t, act_s, tb_all, sb_all, cids)
-            ns, nsi, nci = pack_cone_csr(m_neg, act_t, act_s, tb_all, sb_all, cids)
-            ax_entries.append((act_s, act_t, ps, psi, pci, ns, nsi, nci))
-        plans.append(Level3DConePlan(level=lv, axes=tuple(ax_entries)))
+            as_ = np.ascontiguousarray(np.unique(sb[ma]), np.int32)
+            at_ = np.ascontiguousarray(np.unique(tb[ma]), np.int32)
+            ax_e.append((
+                as_, at_, *pack_cone_csr(mp, at_, as_, tb, sb, cids),
+                *pack_cone_csr(mn, at_, as_, tb, sb, cids),
+            ))
+        plans.append(Level3DConePlan(level=lv, axes=tuple(ax_e)))
     return plans

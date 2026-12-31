@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Unified 3D PDE specifications and constants for target-specific expansions."""
+"""Unified 3D PDE specifications backed by :mod:`volumential.kernels.registry`."""
 
 from __future__ import annotations
 
@@ -11,6 +11,11 @@ import numpy as np
 from scipy import special
 
 from volumential.kernels.greens import eval_vector_sl_greens_3d
+from volumential.kernels.registry import (
+    CANONICAL_KERNELS,
+    KernelSpec,
+    resolve_kernel,
+)
 
 
 try:
@@ -31,36 +36,17 @@ except ImportError:
 
     def _default_rotation_3d() -> np.ndarray:
         """Return a deterministic non-axis-aligned proper rotation in SO(3)."""
-        a, b, c = 0.7, 0.6, 0.5
-        ca, sa = math.cos(a), math.sin(a)
-        cb, sb = math.cos(b), math.sin(b)
-        cc, sc = math.cos(c), math.sin(c)
-        rz = np.array(
-            [[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
-        )
-        ry = np.array(
-            [[cb, 0.0, sb], [0.0, 1.0, 0.0], [-sb, 0.0, cb]], dtype=np.float64
-        )
-        rx = np.array(
-            [[1.0, 0.0, 0.0], [0.0, cc, -sc], [0.0, sc, cc]], dtype=np.float64
-        )
+        ca, sa = math.cos(0.7), math.sin(0.7)
+        cb, sb = math.cos(0.6), math.sin(0.6)
+        cc, sc = math.cos(0.5), math.sin(0.5)
+        rz = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]])
+        ry = np.array([[cb, 0.0, sb], [0.0, 1.0, 0.0], [-sb, 0.0, cb]])
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, cc, -sc], [0.0, sc, cc]])
         return np.ascontiguousarray(rz @ ry @ rx, dtype=np.float64)
 
 
-#: Supported 3D PDE family identifiers.
-UniversalPDEKind = Literal[
-    "laplace",
-    "yukawa",
-    "helmholtz",
-    "biharmonic",
-    "modified_biharmonic",
-    "anisotropic_diffusion",
-    "advection_diffusion",
-    "stokes",
-    "navier_elasticity",
-    "fractional_laplacian",
-    "windowed_rke_erf",
-]
+#: Supported 3D PDE family identifiers (canonical registry names + UTS extensions).
+UniversalPDEKind = str
 
 #: Continuous symmetry class determining whether 1D zonal collapse applies.
 PDESymmetryKind = Literal[
@@ -74,7 +60,7 @@ PDESymmetryKind = Literal[
 LocalExpansionStrategy = Literal["target_specific", "shared_ball"]
 
 #: Ordered tuple of all supported PDE kernels in this module.
-ALL_UNIVERSAL_PDE_KINDS: tuple[UniversalPDEKind, ...] = (
+ALL_UNIVERSAL_PDE_KINDS: tuple[str, ...] = (
     "laplace",
     "yukawa",
     "helmholtz",
@@ -88,39 +74,20 @@ ALL_UNIVERSAL_PDE_KINDS: tuple[UniversalPDEKind, ...] = (
     "windowed_rke_erf",
 )
 
-#: Default screening parameter for 3D Yukawa.
 DEFAULT_YUKAWA_KAPPA: float = 2.0
-
-#: Default wavenumber for 3D Helmholtz.
 DEFAULT_HELMHOLTZ_WAVENUMBER: float = 2.5
-
-#: Default fractional order :math:`s \\in (0, 3/2)` for 3D fractional Laplacian.
 DEFAULT_FRACTIONAL_S: float = 0.5
-
-#: Default Gaussian smoothing length :math:`\\sigma` for the windowed RKE kernel.
 DEFAULT_WINDOWED_RKE_SIGMA: float = 0.55
 
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 _INV_8PI: float = 1.0 / (8.0 * math.pi)
 
 
-
-# ---------------------------------------------------------------------------
-# 3. Unified PDE Specifications Across All 9 Families
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class UniversalPDESpec:
-    """Specification for any of the 3D PDE families supported by the universal layer.
+    """Specification for any of the 3D PDE families in the universal layer."""
 
-    Encapsulates physical parameters, symmetry class, exact free-space
-    Green's function (monopole and normal dipole), whitening map for rotated
-    anisotropic diffusion, gauge drift for advection--diffusion, and Lamé
-    constants for Stokes / Navier linear elasticity.
-    """
-
-    kind: UniversalPDEKind
+    kind: str
     kappa: float = DEFAULT_YUKAWA_KAPPA
     wavenumber: float = DEFAULT_HELMHOLTZ_WAVENUMBER
     aniso_eigenvalues: tuple[float, float, float] = DEFAULT_ANISOTROPIC_EIGENVALUES
@@ -167,6 +134,13 @@ class UniversalPDESpec:
             )
 
     @property
+    def canonical_spec(self) -> KernelSpec | None:
+        """Return canonical :class:`~volumential.kernels.registry.KernelSpec`."""
+        if self.kind in CANONICAL_KERNELS or self.kind == "navier_elasticity":
+            return resolve_kernel(self.kind)
+        return None
+
+    @property
     def is_complex(self) -> bool:
         """Whether potentials are complex-valued (``True`` for 3D Helmholtz)."""
         return self.kind == "helmholtz"
@@ -206,8 +180,8 @@ class UniversalPDESpec:
     @property
     def det_a_sqrt(self) -> float:
         """Return :math:`\\sqrt{\\det A}` for anisotropic diffusion."""
-        eigs = self.aniso_eigenvalues
-        return math.sqrt(float(eigs[0] * eigs[1] * eigs[2]))
+        e = self.aniso_eigenvalues
+        return math.sqrt(float(e[0] * e[1] * e[2]))
 
     @property
     def c1_c2(self) -> tuple[float, float]:
@@ -216,8 +190,7 @@ class UniversalPDESpec:
             c = 1.0 / (8.0 * math.pi * self.mu)
             return c, c
         c2 = 1.0 / (16.0 * math.pi * self.mu * (1.0 - self.nu))
-        c1 = (3.0 - 4.0 * self.nu) * c2
-        return c1, c2
+        return (3.0 - 4.0 * self.nu) * c2, c2
 
     @property
     def fractional_lambda(self) -> float:
@@ -228,8 +201,9 @@ class UniversalPDESpec:
     def fractional_prefactor(self) -> float:
         """Normalization :math:`c_s = \\Gamma(3/2-s)/(4^s \\pi^{3/2} \\Gamma(s))`."""
         s = float(self.fractional_s)
-        lam = 1.5 - s
-        return float(math.gamma(lam) / ((4.0**s) * (math.pi**1.5) * math.gamma(s)))
+        return float(
+            math.gamma(1.5 - s) / ((4.0**s) * (math.pi**1.5) * math.gamma(s))
+        )
 
     def radial_kernel_scalar(self, r: np.ndarray) -> np.ndarray:
         """Evaluate the underlying 1D radial scalar kernel :math:`G(r)`."""
@@ -281,14 +255,11 @@ class UniversalPDESpec:
         )
 
 
-def make_universal_pde_spec(
-    kind: UniversalPDEKind, **kwargs: Any
-) -> UniversalPDESpec:
+def make_universal_pde_spec(kind: str, **kwargs: Any) -> UniversalPDESpec:
     """Construct a :class:`UniversalPDESpec` with canonical defaults."""
     return UniversalPDESpec(kind=kind, **kwargs)
 
 
-def make_all_default_pde_specs() -> dict[UniversalPDEKind, UniversalPDESpec]:
+def make_all_default_pde_specs() -> dict[str, UniversalPDESpec]:
     """Return a dictionary of default specifications for all supported PDEs."""
     return {kind: UniversalPDESpec(kind=kind) for kind in ALL_UNIVERSAL_PDE_KINDS}
-

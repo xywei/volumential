@@ -8,20 +8,17 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from loopty import Rows
 
-from volumential._runtime.traversal import NativeTreeGeometry, TraversalPlan
+from volumential._runtime.traversal import TraversalPlan
 from volumential.fmm.taylor_m2l.operators import (
     TaylorQuadratureRule,
     canonical_list2_cone_tables,
 )
+from volumential.fmm.taylor_m2l.plans import _types as _pt
 from volumential.fmm.taylor_m2l.plans._types import (
     BesselLevelDeviceOps,
-    DirectConeCSR,
     LevelM2LPlan,
-    MergeShiftYPlan,
-    MergeShiftZPlan,
     MonomialLevelDeviceOps,
     SVDLevelDeviceOps,
-    _encode_sep_offset_luts,
 )
 
 
@@ -30,501 +27,300 @@ if TYPE_CHECKING:
     import pyopencl.array as cla
 else:
     try:
-        import pyopencl as cl
         import pyopencl.array as cla
     except ImportError:  # pragma: no cover - optional GPU/OpenCL extra
-        cl = None
         cla = None
+
+_Z_KEYS = (
+    "tgt_slab0", "tgt_slab1", "tgt_has1", "tgt_use_decay0",
+    "tgt_xy_id", "decay_one", "split_xy_re", "split_xy_im",
+)
+_Y_KEYS = ("tgt_slab", "tgt_x_id", "split_x_re", "split_x_im")
+
+
+def _group_src_slabs(
+    n_slots: int, keys_and_slots: Any
+) -> tuple[dict[tuple[int, ...], int], list[list[int]], list[list[float]]]:
+    smap: dict[tuple[int, ...], int] = {}
+    children, valid = [], []
+    for s_idx, key, slot in keys_and_slots:
+        if (sl := smap.get(key)) is None:
+            sl = smap[key] = len(children)
+            children.append([0] * n_slots)
+            valid.append([0.0] * n_slots)
+        children[sl][slot], valid[sl][slot] = s_idx, 1.0
+    return smap, children, valid
+
+
+def _pack_ms_host(
+    n_tsl: int, src_ch: list[list[int]], src_val: list[list[float]],
+    m_re: np.ndarray, m_im: np.ndarray, starts: np.ndarray,
+    sbox_l: list[int], cid_l: list[int], phi_re: Any, phi_im: Any,
+    dt: np.dtype[Any], **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "n_src_slabs": len(src_ch), "n_tgt_slabs": n_tsl, "slab_starts": starts,
+        "src_children": np.ascontiguousarray(src_ch, np.int32),
+        "src_valid": np.ascontiguousarray(src_val, dt),
+        "merge_re": np.ascontiguousarray(m_re, dt),
+        "merge_im": np.ascontiguousarray(m_im, dt),
+        "slab_sbox": np.ascontiguousarray(sbox_l, np.int32),
+        "slab_cid": np.ascontiguousarray(cid_l, np.int32),
+        "slab_phi_re": np.ascontiguousarray(phi_re, dt),
+        "slab_phi_im": np.ascontiguousarray(phi_im, dt),
+        **extra,
+    }
+
+
+def _build_merge_shift_z_host(
+    sign_z: int, src_local_coords: np.ndarray, tgt_local_coords: np.ndarray,
+    rule: Any, work_dtype: np.dtype[Any],
+) -> dict[str, Any] | None:
+    n_src, n_tgt = int(src_local_coords.shape[0]), int(tgt_local_coords.shape[0])
+    if n_src == 0 or n_tgt == 0:
+        return None
+    dt = np.dtype(work_dtype)
+    ku, kv, s_m = rule.k_u_by_axis[0], rule.k_v_by_axis[0], rule.s_mode_by_axis[0]
+    sp, sq = src_local_coords >> 1, src_local_coords & 1
+    src_map, src_ch, src_val = _group_src_slabs(
+        4, ((i, (int(sp[i, 0]), int(sp[i, 1]), int(sp[i, 2]), int(sq[i, 2])),
+             (int(sq[i, 0]) << 1) | int(sq[i, 1])) for i in range(n_src)),
+    )
+    if not src_ch:
+        return None
+    tp, tq = tgt_local_coords >> 1, tgt_local_coords & 1
+    t_pkeys = [(int(tp[i, 0]), int(tp[i, 1]), int(tp[i, 2])) for i in range(n_tgt)]
+    t_pcoords = list(dict.fromkeys(t_pkeys))
+    t_pmap = {pk: i for i, pk in enumerate(t_pcoords)}
+    n_tsl, pri_qz = 2 * len(t_pcoords), (0 if sign_z > 0 else 1)
+    starts, sbox_l, cid_l = np.zeros(n_tsl + 1, dtype=np.int32), [], []
+    dp = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+    for pid, (ix, iy, iz) in enumerate(t_pcoords):
+        jz = iz - sign_z
+        for layer, qz in ((0, pri_qz), (1, 1 - pri_qz)):
+            tsl, cnt = 2 * pid + layer, 0
+            for cid, (dx, dy) in enumerate(dp):
+                if (sl := src_map.get((ix + dx, iy + dy, jz, qz))) is not None:
+                    sbox_l.append(sl)
+                    cid_l.append(cid)
+                    cnt += 1
+            starts[tsl + 1] = starts[tsl] + cnt
+    if not sbox_l:
+        return None
+    xy_q = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=np.float64)
+    ph_m = -(xy_q[:, 0:1] * ku[None, :] + xy_q[:, 1:2] * kv[None, :])
+    m_re, m_im = np.cos(ph_m), np.sin(ph_m)
+    dp_a, dec2 = np.asarray(dp, np.float64), np.exp(-2.0 * s_m)[None, :]
+    ph_p = -2.0 * (dp_a[:, 0:1] * ku[None, :] + dp_a[:, 1:2] * kv[None, :])
+    pids = np.asarray([t_pmap[pk] for pk in t_pkeys], dtype=np.int32)
+    far = (tq[:, 2] == 1) if sign_z > 0 else (tq[:, 2] == 0)
+    return _pack_ms_host(
+        n_tsl, src_ch, src_val, m_re, m_im, starts, sbox_l, cid_l,
+        dec2 * np.cos(ph_p), dec2 * np.sin(ph_p), dt,
+        slab_offs=np.array([[-2 * x, -2 * y, 2] for x, y in dp], np.int32),
+        tgt_slab0=2 * pids, tgt_slab1=2 * pids + 1, tgt_has1=far.astype(dt),
+        tgt_use_decay0=far.astype(np.int32),
+        tgt_xy_id=((tq[:, 0] << 1) | tq[:, 1]).astype(np.int32),
+        decay_one=np.ascontiguousarray(np.exp(-s_m), dt),
+        split_xy_re=np.ascontiguousarray(m_re, dt),
+        split_xy_im=np.ascontiguousarray(-m_im, dt),
+    )
+
+
+def _build_merge_shift_y_host(
+    sign_y: int, src_local_coords: np.ndarray, tgt_local_coords: np.ndarray,
+    rule: Any, work_dtype: np.dtype[Any],
+) -> dict[str, Any] | None:
+    n_src, n_tgt = int(src_local_coords.shape[0]), int(tgt_local_coords.shape[0])
+    if n_src == 0 or n_tgt == 0:
+        return None
+    dt = np.dtype(work_dtype)
+    ku, kv, s_m = rule.k_u_by_axis[1], rule.k_v_by_axis[1], rule.s_mode_by_axis[1]
+    sc, tc = src_local_coords, tgt_local_coords
+    src_map, src_ch, src_val = _group_src_slabs(
+        2, ((i, (int(sc[i, 0]) >> 1, int(sc[i, 1]), int(sc[i, 2])),
+             int(sc[i, 0]) & 1) for i in range(n_src)),
+    )
+    if not src_ch:
+        return None
+    tkeys = [
+        (int(tc[i, 0]) >> 1, int(tc[i, 1]), int(tc[i, 2])) for i in range(n_tgt)
+    ]
+    u_tkeys = list(dict.fromkeys(tkeys))
+    tmap = {k: i for i, k in enumerate(u_tkeys)}
+    triples = [
+        (dx, dz, dd) for dd in (2, 3) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
+    ]
+    dec_d = {dd: np.exp(-float(dd) * s_m) for dd in (2, 3)}
+    ph_t = [float(dz) * ku - float(2 * dx) * kv for dx, dz, _ in triples]
+    starts, sbox_l, cid_l = np.zeros(len(u_tkeys) + 1, np.int32), [], []
+    for tsl, (ix_p, ty, tz) in enumerate(u_tkeys):
+        py_t, pz_t, cnt = ty >> 1, tz >> 1, 0
+        for cid, (dx, dz, dd) in enumerate(triples):
+            sy, sz = ty - sign_y * dd, tz - dz
+            if (
+                abs((sy >> 1) - py_t) <= 1 and abs((sz >> 1) - pz_t) <= 1
+                and (sl := src_map.get((ix_p + dx, sy, sz))) is not None
+            ):
+                sbox_l.append(sl)
+                cid_l.append(cid)
+                cnt += 1
+        starts[tsl + 1] = starts[tsl] + cnt
+    if not sbox_l:
+        return None
+    ph_m = -np.array([[0.0], [1.0]], np.float64) * kv[None, :]
+    m_re, m_im = np.cos(ph_m), np.sin(ph_m)
+    offs = np.asarray([(dz, -2 * dx, dd) for dx, dz, dd in triples], np.int32)
+    return _pack_ms_host(
+        len(u_tkeys), src_ch, src_val, m_re, m_im, starts, sbox_l, cid_l,
+        [dec_d[dd] * np.cos(p) for (_, _, dd), p in zip(triples, ph_t, strict=True)],
+        [dec_d[dd] * np.sin(p) for (_, _, dd), p in zip(triples, ph_t, strict=True)],
+        dt, class_offs=offs,
+        tgt_slab=np.asarray([tmap[k] for k in tkeys], np.int32),
+        tgt_x_id=(tc[:, 0] & 1).astype(np.int32),
+        split_x_re=np.ascontiguousarray(m_re, dt),
+        split_x_im=np.ascontiguousarray(-m_im, dt),
+    )
+
+
+def _upload_ms_plan(
+    queue: cl.CommandQueue, cls: Any, h: dict[str, Any] | None,
+    offs_key: str, extra_keys: tuple[str, ...], work_dtype: np.dtype[Any],
+) -> Any:
+    if h is None:
+        return None
+    ua, us, va, vs, d3 = _pt._encode_sep_offset_luts(
+        queue, h[offs_key], np.dtype(work_dtype)
+    )
+    st = cla.to_device(queue, h["slab_starts"])
+    return cls(
+        n_src_slabs=h["n_src_slabs"], n_tgt_slabs=h["n_tgt_slabs"],
+        **{
+            f"{k}_dev": cla.to_device(queue, h[k])
+            for k in ("src_children", "src_valid", "merge_re", "merge_im",
+                      *extra_keys)
+        },
+        slab_sbox_rows=Rows(cla.to_device(queue, h["slab_sbox"]), offsets=st),
+        slab_cid_rows=Rows(cla.to_device(queue, h["slab_cid"]), offsets=st),
+        slab_du_abs_dev=ua, slab_du_sgn_dev=us, slab_dv_abs_dev=va,
+        slab_dv_sgn_dev=vs, slab_dd3_dev=d3,
+    )
 
 
 def _build_merge_shift_z_plan(
-    queue: cl.CommandQueue,
-    sign_z: int,
-    src_local_coords: np.ndarray,
-    tgt_local_coords: np.ndarray,
-    rule: TaylorQuadratureRule,
+    queue: cl.CommandQueue, sign_z: int, src_local_coords: np.ndarray,
+    tgt_local_coords: np.ndarray, rule: TaylorQuadratureRule,
     work_dtype: np.dtype[Any],
-) -> MergeShiftZPlan | None:
-    """Build CGR99 2D parent-level merge-and-shift plan for ``+z`` or ``-z``."""
-    n_src = int(src_local_coords.shape[0])
-    n_tgt = int(tgt_local_coords.shape[0])
-    if n_src == 0 or n_tgt == 0:
-        return None
-
-    dt = np.dtype(work_dtype)
-    ku = rule.k_u_by_axis[0]
-    kv = rule.k_v_by_axis[0]
-    s_m = rule.s_mode_by_axis[0]
-
-    src_p = src_local_coords >> 1
-    src_q = src_local_coords & 1
-    src_slab_map: dict[tuple[int, int, int, int], int] = {}
-    src_children_list: list[list[int]] = []
-    src_valid_list: list[list[float]] = []
-
-    for s_idx in range(n_src):
-        key = (
-            int(src_p[s_idx, 0]),
-            int(src_p[s_idx, 1]),
-            int(src_p[s_idx, 2]),
-            int(src_q[s_idx, 2]),
-        )
-        sl = src_slab_map.get(key)
-        if sl is None:
-            sl = len(src_children_list)
-            src_slab_map[key] = sl
-            src_children_list.append([0, 0, 0, 0])
-            src_valid_list.append([0.0, 0.0, 0.0, 0.0])
-        xy_slot = (int(src_q[s_idx, 0]) << 1) | int(src_q[s_idx, 1])
-        src_children_list[sl][xy_slot] = s_idx
-        src_valid_list[sl][xy_slot] = 1.0
-
-    n_src_slabs = len(src_children_list)
-    if n_src_slabs == 0:
-        return None
-
-    tgt_p = tgt_local_coords >> 1
-    tgt_q = tgt_local_coords & 1
-    tgt_parent_map: dict[tuple[int, int, int], int] = {}
-    tgt_parent_coords: list[tuple[int, int, int]] = []
-    for t_idx in range(n_tgt):
-        pkey = (int(tgt_p[t_idx, 0]), int(tgt_p[t_idx, 1]), int(tgt_p[t_idx, 2]))
-        if pkey not in tgt_parent_map:
-            tgt_parent_map[pkey] = len(tgt_parent_coords)
-            tgt_parent_coords.append(pkey)
-
-    n_tgt_parents = len(tgt_parent_coords)
-    n_tgt_slabs = 2 * n_tgt_parents
-    primary_qz = 0 if sign_z > 0 else 1
-    secondary_qz = 1 - primary_qz
-    dz_parent = -sign_z
-
-    slab_starts = np.zeros(n_tgt_slabs + 1, dtype=np.int32)
-    slab_sbox_list: list[int] = []
-    slab_cid_list: list[int] = []
-
-    for pid, (ix, iy, iz) in enumerate(tgt_parent_coords):
-        jz = iz + dz_parent
-        for layer, req_qz in ((0, primary_qz), (1, secondary_qz)):
-            tslab = 2 * pid + layer
-            cnt = 0
-            cid = 0
-            for dx_p in (-1, 0, 1):
-                for dy_p in (-1, 0, 1):
-                    src_sl = src_slab_map.get((ix + dx_p, iy + dy_p, jz, req_qz))
-                    if src_sl is not None:
-                        slab_sbox_list.append(src_sl)
-                        slab_cid_list.append(cid)
-                        cnt += 1
-                    cid += 1
-            slab_starts[tslab + 1] = slab_starts[tslab] + cnt
-
-    if not slab_sbox_list:
-        return None
-
-    xy_q = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=np.float64)
-    ph_merge = -(xy_q[:, 0:1] * ku[None, :] + xy_q[:, 1:2] * kv[None, :])
-    merge_re = np.cos(ph_merge)
-    merge_im = np.sin(ph_merge)
-    split_xy_re = merge_re.copy()
-    split_xy_im = -merge_im
-
-    # 9 parent shift classes encoded into separable LUTs (du = -2*dx_p, dv = -2*dy_p,
-    # dd = 2)!
-    slab_offs = np.array(
-        [[-2 * dx_p, -2 * dy_p, 2] for dx_p in (-1, 0, 1) for dy_p in (-1, 0, 1)],
-        dtype=np.int32,
+) -> _pt.MergeShiftZPlan | None:
+    h = _build_merge_shift_z_host(
+        sign_z, src_local_coords, tgt_local_coords, rule, work_dtype
     )
-    ua, us, va, vs, d3 = _encode_sep_offset_luts(queue, slab_offs, dt)
-    decay_one = np.exp(-s_m)
-
-    tgt_slab0 = np.empty(n_tgt, dtype=np.int32)
-    tgt_slab1 = np.empty(n_tgt, dtype=np.int32)
-    tgt_has1 = np.empty(n_tgt, dtype=dt)
-    tgt_use_decay0 = np.empty(n_tgt, dtype=np.int32)
-    tgt_xy_id = np.empty(n_tgt, dtype=np.int32)
-
-    for t_idx in range(n_tgt):
-        pkey = (int(tgt_p[t_idx, 0]), int(tgt_p[t_idx, 1]), int(tgt_p[t_idx, 2]))
-        pid = tgt_parent_map[pkey]
-        px, py, pz = int(tgt_q[t_idx, 0]), int(tgt_q[t_idx, 1]), int(tgt_q[t_idx, 2])
-        tgt_slab0[t_idx] = 2 * pid
-        tgt_slab1[t_idx] = 2 * pid + 1
-        is_far_side = (pz == 1) if sign_z > 0 else (pz == 0)
-        tgt_use_decay0[t_idx] = 1 if is_far_side else 0
-        tgt_has1[t_idx] = dt.type(1.0) if is_far_side else dt.type(0.0)
-        tgt_xy_id[t_idx] = (px << 1) | py
-
-    starts_dev = cla.to_device(queue, slab_starts)
-    return MergeShiftZPlan(
-        n_src_slabs=n_src_slabs,
-        n_tgt_slabs=n_tgt_slabs,
-        src_children_dev=cla.to_device(
-            queue, np.ascontiguousarray(src_children_list, dtype=np.int32)
-        ),
-        src_valid_dev=cla.to_device(
-            queue, np.ascontiguousarray(src_valid_list, dtype=dt)
-        ),
-        merge_re_dev=cla.to_device(queue, np.ascontiguousarray(merge_re, dtype=dt)),
-        merge_im_dev=cla.to_device(queue, np.ascontiguousarray(merge_im, dtype=dt)),
-        slab_sbox_rows=Rows(
-            cla.to_device(
-                queue, np.ascontiguousarray(slab_sbox_list, dtype=np.int32)
-            ),
-            offsets=starts_dev,
-        ),
-        slab_cid_rows=Rows(
-            cla.to_device(
-                queue, np.ascontiguousarray(slab_cid_list, dtype=np.int32)
-            ),
-            offsets=starts_dev,
-        ),
-        slab_du_abs_dev=ua,
-        slab_du_sgn_dev=us,
-        slab_dv_abs_dev=va,
-        slab_dv_sgn_dev=vs,
-        slab_dd3_dev=d3,
-        tgt_slab0_dev=cla.to_device(queue, tgt_slab0),
-        tgt_slab1_dev=cla.to_device(queue, tgt_slab1),
-        tgt_has1_dev=cla.to_device(queue, tgt_has1),
-        tgt_use_decay0_dev=cla.to_device(queue, tgt_use_decay0),
-        tgt_xy_id_dev=cla.to_device(queue, tgt_xy_id),
-        decay_one_dev=cla.to_device(
-            queue, np.ascontiguousarray(decay_one, dtype=dt)
-        ),
-        split_xy_re_dev=cla.to_device(
-            queue, np.ascontiguousarray(split_xy_re, dtype=dt)
-        ),
-        split_xy_im_dev=cla.to_device(
-            queue, np.ascontiguousarray(split_xy_im, dtype=dt)
-        ),
+    return _upload_ms_plan(
+        queue, _pt.MergeShiftZPlan, h, "slab_offs", _Z_KEYS, work_dtype
     )
 
 
 def _build_merge_shift_y_plan(
-    queue: cl.CommandQueue,
-    sign_y: int,
-    src_local_coords: np.ndarray,
-    tgt_local_coords: np.ndarray,
-    rule: TaylorQuadratureRule,
+    queue: cl.CommandQueue, sign_y: int, src_local_coords: np.ndarray,
+    tgt_local_coords: np.ndarray, rule: TaylorQuadratureRule,
     work_dtype: np.dtype[Any],
-) -> MergeShiftYPlan | None:
-    """Build CGR99 1D parent-level merge-and-shift plan for ``+y`` or ``-y``."""
-    n_src = int(src_local_coords.shape[0])
-    n_tgt = int(tgt_local_coords.shape[0])
-    if n_src == 0 or n_tgt == 0:
-        return None
-
-    dt = np.dtype(work_dtype)
-    kv = rule.k_v_by_axis[1]  # local v = x
-
-    src_px = src_local_coords[:, 0] >> 1
-    src_qx = src_local_coords[:, 0] & 1
-    src_slab_map: dict[tuple[int, int, int], int] = {}
-    src_children_list: list[list[int]] = []
-    src_valid_list: list[list[float]] = []
-
-    for s_idx in range(n_src):
-        key = (
-            int(src_px[s_idx]),
-            int(src_local_coords[s_idx, 1]),
-            int(src_local_coords[s_idx, 2]),
-        )
-        sl = src_slab_map.get(key)
-        if sl is None:
-            sl = len(src_children_list)
-            src_slab_map[key] = sl
-            src_children_list.append([0, 0])
-            src_valid_list.append([0.0, 0.0])
-        qx = int(src_qx[s_idx])
-        src_children_list[sl][qx] = s_idx
-        src_valid_list[sl][qx] = 1.0
-
-    n_src_slabs = len(src_children_list)
-    if n_src_slabs == 0:
-        return None
-
-    tgt_px = tgt_local_coords[:, 0] >> 1
-    tgt_qx = tgt_local_coords[:, 0] & 1
-    tgt_slab_map: dict[tuple[int, int, int], int] = {}
-    tgt_slab_keys: list[tuple[int, int, int]] = []
-    tgt_slab_id = np.empty(n_tgt, dtype=np.int32)
-    tgt_x_id = np.empty(n_tgt, dtype=np.int32)
-
-    for t_idx in range(n_tgt):
-        tkey = (
-            int(tgt_px[t_idx]),
-            int(tgt_local_coords[t_idx, 1]),
-            int(tgt_local_coords[t_idx, 2]),
-        )
-        tsl = tgt_slab_map.get(tkey)
-        if tsl is None:
-            tsl = len(tgt_slab_keys)
-            tgt_slab_map[tkey] = tsl
-            tgt_slab_keys.append(tkey)
-        tgt_slab_id[t_idx] = tsl
-        tgt_x_id[t_idx] = int(tgt_qx[t_idx])
-
-    n_tgt_slabs = len(tgt_slab_keys)
-    # 18 shift classes: (dx_p in {-1, 0, 1}, dz in {-1, 0, 1}, dd in {2, 3})
-    # Local coords: du = dz in {-1, 0, 1}, dv = -2*dx_p in {-2, 0, 2}, dd in {2, 3}
-    class_offs: list[tuple[int, int, int]] = []
-    class_lut: dict[tuple[int, int, int], int] = {}
-    for dd in (2, 3):
-        for dx_p in (-1, 0, 1):
-            for dz in (-1, 0, 1):
-                cid = len(class_offs)
-                class_lut[(dx_p, dz, dd)] = cid
-                class_offs.append((dz, -2 * dx_p, dd))
-
-    slab_starts = np.zeros(n_tgt_slabs + 1, dtype=np.int32)
-    slab_sbox_list: list[int] = []
-    slab_cid_list: list[int] = []
-
-    for tsl, (ix_p, ty, tz) in enumerate(tgt_slab_keys):
-        py_t = ty >> 1
-        cnt = 0
-        for dd in (2, 3):
-            sy = ty - sign_y * dd
-            if abs((sy >> 1) - py_t) > 1:
-                continue
-            for dx_p in (-1, 0, 1):
-                sx_p = ix_p + dx_p
-                for dz in (-1, 0, 1):
-                    sz = tz - dz
-                    if abs((sz >> 1) - (tz >> 1)) > 1:
-                        continue
-                    src_sl = src_slab_map.get((sx_p, sy, sz))
-                    if src_sl is not None:
-                        slab_sbox_list.append(src_sl)
-                        slab_cid_list.append(class_lut[(dx_p, dz, dd)])
-                        cnt += 1
-        slab_starts[tsl + 1] = slab_starts[tsl] + cnt
-
-    if not slab_sbox_list:
-        return None
-
-    x_q = np.array([0.0, 1.0], dtype=np.float64)
-    ph_m = -x_q[:, None] * kv[None, :]
-    merge_re = np.cos(ph_m)
-    merge_im = np.sin(ph_m)
-    split_x_re = merge_re.copy()
-    split_x_im = -merge_im
-
-    ua, us, va, vs, d3 = _encode_sep_offset_luts(
-        queue, np.asarray(class_offs, dtype=np.int32), dt
+) -> _pt.MergeShiftYPlan | None:
+    h = _build_merge_shift_y_host(
+        sign_y, src_local_coords, tgt_local_coords, rule, work_dtype
     )
-    starts_dev = cla.to_device(queue, slab_starts)
-    return MergeShiftYPlan(
-        n_src_slabs=n_src_slabs,
-        n_tgt_slabs=n_tgt_slabs,
-        src_children_dev=cla.to_device(
-            queue, np.ascontiguousarray(src_children_list, dtype=np.int32)
-        ),
-        src_valid_dev=cla.to_device(
-            queue, np.ascontiguousarray(src_valid_list, dtype=dt)
-        ),
-        merge_re_dev=cla.to_device(queue, np.ascontiguousarray(merge_re, dtype=dt)),
-        merge_im_dev=cla.to_device(queue, np.ascontiguousarray(merge_im, dtype=dt)),
-        slab_sbox_rows=Rows(
-            cla.to_device(
-                queue, np.ascontiguousarray(slab_sbox_list, dtype=np.int32)
-            ),
-            offsets=starts_dev,
-        ),
-        slab_cid_rows=Rows(
-            cla.to_device(
-                queue, np.ascontiguousarray(slab_cid_list, dtype=np.int32)
-            ),
-            offsets=starts_dev,
-        ),
-        slab_du_abs_dev=ua,
-        slab_du_sgn_dev=us,
-        slab_dv_abs_dev=va,
-        slab_dv_sgn_dev=vs,
-        slab_dd3_dev=d3,
-        tgt_slab_dev=cla.to_device(queue, tgt_slab_id),
-        tgt_x_id_dev=cla.to_device(queue, tgt_x_id),
-        split_x_re_dev=cla.to_device(
-            queue, np.ascontiguousarray(split_x_re, dtype=dt)
-        ),
-        split_x_im_dev=cla.to_device(
-            queue, np.ascontiguousarray(split_x_im, dtype=dt)
-        ),
+    return _upload_ms_plan(
+        queue, _pt.MergeShiftYPlan, h, "class_offs", _Y_KEYS, work_dtype
+    )
+
+
+def _build_csr_rows(
+    queue: cl.CommandQueue, tgt: np.ndarray, n_rows: int, *vals: np.ndarray
+) -> tuple[Rows, ...]:
+    order = np.argsort(tgt, kind="mergesort")
+    starts = np.zeros(n_rows + 1, dtype=np.int32)
+    np.cumsum(np.bincount(tgt[order], minlength=n_rows), out=starts[1:])
+    st = cla.to_device(queue, starts)
+    return tuple(
+        Rows(cla.to_device(queue, np.ascontiguousarray(v[order])), offsets=st)
+        for v in vals
     )
 
 
 def build_level_m2l_plan(
-    queue: cl.CommandQueue,
-    level: int,
-    geometry: NativeTreeGeometry,
-    traversal_plan: TraversalPlan,
-    level_start_box_nrs: np.ndarray,
-    totp_level_boxes: np.ndarray,
-    *,
+    queue: cl.CommandQueue, level: int, geometry: Any,
+    traversal_plan: TraversalPlan, level_start_box_nrs: np.ndarray,
+    totp_level_boxes: np.ndarray, *,
     monomial_ops: MonomialLevelDeviceOps | None,
-    svd_ops: SVDLevelDeviceOps | None,
-    work_dtype: np.dtype[Any],
-    use_merge_shift: bool = True,
-    need_all_cousins_csr: bool = False,
+    svd_ops: SVDLevelDeviceOps | None, work_dtype: np.dtype[Any],
+    use_merge_shift: bool = True, need_all_cousins_csr: bool = False,
     all_list2_pairs: tuple[np.ndarray, np.ndarray] | None = None,
     bessel_ops: BesselLevelDeviceOps | None = None,
 ) -> LevelM2LPlan:
     """Build per-level :math:`2d`-cone CSR and optional 3D merge-shift plans."""
-    d = int(geometry.dim)
-    n_cones = 2 * d
-    lev_start = int(level_start_box_nrs[level])
-    lev_stop = int(level_start_box_nrs[level + 1])
-    n_lev = lev_stop - lev_start
-    if n_lev <= 0 or totp_level_boxes.size == 0:
-        empty_cones = tuple(DirectConeCSR(0, None, None) for _ in range(n_cones))
-        return LevelM2LPlan(
-            level=level,
-            n_src_lev=n_lev,
-            n_tgt_lev=n_lev,
-            has_work=False,
-            monomial_ops=monomial_ops,
-            svd_ops=svd_ops,
-            direct_cones=empty_cones,
-            all_cousins_sbox_rows=None,
-            merge_z=(None, None),
-            merge_y=(None, None),
-            bessel_ops=bessel_ops,
+    d, n_cones = int(geometry.dim), 2 * int(geometry.dim)
+    ls, le = int(level_start_box_nrs[level]), int(level_start_box_nrs[level + 1])
+    n_lev = le - ls
+
+    def _empty() -> _pt.LevelM2LPlan:
+        return _pt.LevelM2LPlan(
+            level, n_lev, n_lev, False, monomial_ops, svd_ops,
+            tuple(_pt.DirectConeCSR(0, None, None) for _ in range(n_cones)),
+            None, (None, None), (None, None), bessel_ops,
         )
 
-    if all_list2_pairs is None:
-        all_tgt_ids, all_src_ids = traversal_plan.query_list2_pairs(queue=None)
-    else:
-        all_tgt_ids, all_src_ids = all_list2_pairs
-    lev_mask = (all_tgt_ids >= lev_start) & (all_tgt_ids < lev_stop)
-    tgt_ids = all_tgt_ids[lev_mask]
-    src_ids = all_src_ids[lev_mask]
-    if tgt_ids.size == 0:
-        empty_cones = tuple(DirectConeCSR(0, None, None) for _ in range(n_cones))
-        return LevelM2LPlan(
-            level=level,
-            n_src_lev=n_lev,
-            n_tgt_lev=n_lev,
-            has_work=False,
-            monomial_ops=monomial_ops,
-            svd_ops=svd_ops,
-            direct_cones=empty_cones,
-            all_cousins_sbox_rows=None,
-            merge_z=(None, None),
-            merge_y=(None, None),
-            bessel_ops=bessel_ops,
-        )
+    if n_lev <= 0 or totp_level_boxes.size == 0:
+        return _empty()
+    at, a_src = (
+        traversal_plan.query_list2_pairs(queue=None)
+        if all_list2_pairs is None else all_list2_pairs
+    )
+    mlv = (at >= ls) & (at < le)
+    t_ids, s_ids = at[mlv], a_src[mlv]
+    if t_ids.size == 0:
+        return _empty()
 
     coords = geometry.box_coords
-    d_xyz = coords[tgt_ids] - coords[src_ids]
-    if d == 1:
-        keys = d_xyz[:, 0] + 3
-    elif d == 2:
-        keys = (d_xyz[:, 0] + 3) * 7 + (d_xyz[:, 1] + 3)
-    else:
-        keys = ((d_xyz[:, 0] + 3) * 7 + (d_xyz[:, 1] + 3)) * 7 + (d_xyz[:, 2] + 3)
+    d_xyz = coords[t_ids] - coords[s_ids]
+    keys = d_xyz[:, 0] + 3
+    for ax in range(1, d):
+        keys = keys * 7 + (d_xyz[:, ax] + 3)
     _, cone_lut, cid_lut = canonical_list2_cone_tables(d)
-    pair_cones = cone_lut[keys]
-    pair_cids = cid_lut[keys]
-    t_loc = (tgt_ids - lev_start).astype(np.int32)
-    s_loc = (src_ids - lev_start).astype(np.int32)
-
-    direct_cones_list: list[DirectConeCSR] = []
-    for c_id in range(n_cones):
-        mask = pair_cones == c_id
-        n_p = int(np.count_nonzero(mask))
-        if n_p == 0:
-            direct_cones_list.append(DirectConeCSR(0, None, None))
-            continue
-        tc = t_loc[mask]
-        sc = s_loc[mask]
-        cc = pair_cids[mask].astype(np.int32)
-        order = np.argsort(tc, kind="mergesort")
-        tc, sc, cc = tc[order], sc[order], cc[order]
-        counts = np.bincount(tc, minlength=n_lev).astype(np.int32)
-        starts = np.zeros(n_lev + 1, dtype=np.int32)
-        np.cumsum(counts, out=starts[1:])
-        starts_dev = cla.to_device(queue, starts)
-        direct_cones_list.append(
-            DirectConeCSR(
-                n_pairs=n_p,
-                pair_sbox_rows=Rows(
-                    cla.to_device(queue, np.ascontiguousarray(sc)),
-                    offsets=starts_dev,
-                ),
-                pair_cid_rows=Rows(
-                    cla.to_device(queue, np.ascontiguousarray(cc)),
-                    offsets=starts_dev,
-                ),
+    p_cones, p_cids = cone_lut[keys], cid_lut[keys]
+    t_loc, s_loc = (t_ids - ls).astype(np.int32), (s_ids - ls).astype(np.int32)
+    cones = tuple(
+        _pt.DirectConeCSR(0, None, None) if not (n_p := int(np.count_nonzero(m)))
+        else _pt.DirectConeCSR(
+            n_p, *_build_csr_rows(
+                queue, t_loc[m], n_lev, s_loc[m], p_cids[m].astype(np.int32)
             )
         )
-
-    all_cousins_rows: Rows | None = None
-    if need_all_cousins_csr:
-        order_all = np.argsort(t_loc, kind="mergesort")
-        t_all = t_loc[order_all]
-        s_all = s_loc[order_all]
-        cnt_all = np.bincount(t_all, minlength=n_lev).astype(np.int32)
-        st_all = np.zeros(n_lev + 1, dtype=np.int32)
-        np.cumsum(cnt_all, out=st_all[1:])
-        all_cousins_rows = Rows(
-            cla.to_device(queue, np.ascontiguousarray(s_all)),
-            offsets=cla.to_device(queue, st_all),
-        )
-
-    merge_z: tuple[MergeShiftZPlan | None, MergeShiftZPlan | None] = (None, None)
-    merge_y: tuple[MergeShiftYPlan | None, MergeShiftYPlan | None] = (None, None)
-    exp_ops_any: Any = monomial_ops if monomial_ops is not None else bessel_ops
+        for cid in range(n_cones) for m in (p_cones == cid,)
+    )
+    all_c = (
+        _build_csr_rows(queue, t_loc, n_lev, s_loc)[0]
+        if need_all_cousins_csr else None
+    )
+    mz: tuple[_pt.MergeShiftZPlan | None, _pt.MergeShiftZPlan | None] = (None, None)
+    my: tuple[_pt.MergeShiftYPlan | None, _pt.MergeShiftYPlan | None] = (None, None)
+    exp_ops: Any = monomial_ops if monomial_ops is not None else bessel_ops
     if (
-        d == 3
-        and use_merge_shift
-        and exp_ops_any is not None
-        and exp_ops_any.ops.n_gamma == 2
-        and n_lev >= 64
+        d == 3 and use_merge_shift and exp_ops is not None
+        and exp_ops.ops.n_gamma == 2 and n_lev >= 64
     ):
-        lev_coords = coords[lev_start:lev_stop]
-        rule = exp_ops_any.ops.rule
-        mz_pos = (
-            _build_merge_shift_z_plan(
-                queue, 1, lev_coords, lev_coords, rule, work_dtype
-            )
-            if direct_cones_list[0].n_pairs > 0
-            else None
+        lc, rule = coords[ls:le], exp_ops.ops.rule
+        mz = (
+            _build_merge_shift_z_plan(queue, 1, lc, lc, rule, work_dtype)
+            if cones[0].n_pairs > 0 else None,
+            _build_merge_shift_z_plan(queue, -1, lc, lc, rule, work_dtype)
+            if cones[1].n_pairs > 0 else None,
         )
-        mz_neg = (
-            _build_merge_shift_z_plan(
-                queue, -1, lev_coords, lev_coords, rule, work_dtype
-            )
-            if direct_cones_list[1].n_pairs > 0
-            else None
+        my = (
+            _build_merge_shift_y_plan(queue, 1, lc, lc, rule, work_dtype)
+            if cones[2].n_pairs > 0 else None,
+            _build_merge_shift_y_plan(queue, -1, lc, lc, rule, work_dtype)
+            if cones[3].n_pairs > 0 else None,
         )
-        my_pos = (
-            _build_merge_shift_y_plan(
-                queue, 1, lev_coords, lev_coords, rule, work_dtype
-            )
-            if direct_cones_list[2].n_pairs > 0
-            else None
-        )
-        my_neg = (
-            _build_merge_shift_y_plan(
-                queue, -1, lev_coords, lev_coords, rule, work_dtype
-            )
-            if direct_cones_list[3].n_pairs > 0
-            else None
-        )
-        merge_z = (mz_pos, mz_neg)
-        merge_y = (my_pos, my_neg)
-
-    return LevelM2LPlan(
-        level=level,
-        n_src_lev=n_lev,
-        n_tgt_lev=n_lev,
-        has_work=True,
-        monomial_ops=monomial_ops,
-        svd_ops=svd_ops,
-        direct_cones=tuple(direct_cones_list),
-        all_cousins_sbox_rows=all_cousins_rows,
-        merge_z=merge_z,
-        merge_y=merge_y,
-        bessel_ops=bessel_ops,
+    return _pt.LevelM2LPlan(
+        level, n_lev, n_lev, True, monomial_ops, svd_ops,
+        cones, all_c, mz, my, bessel_ops,
     )

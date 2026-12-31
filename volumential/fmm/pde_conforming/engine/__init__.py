@@ -1,19 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Unified PDE-conforming leaf-stage acceleration engines for Sumpy and FMMLib.
-
-Deduplicates compatibility validation, canonical GL geometry setup, Chebyshev
-source encoding, oblique muted-bubble elimination, compressed List 1 CSR setup,
-octant-folded online particular-solution evaluation, and fused L2P decoding in
-:class:`BasePDEConformingEngine`, with thin backend specializations:
-
-- :class:`PDEConformingBoxcodeEngine` for
-  :class:`~volumential.fmm.sumpy.FPNDSumpyExpansionWrangler` (2D/3D Laplace,
-  Helmholtz, Yukawa, Biharmonic, Stokeslet, Stresslet, Elasticity, and
-  Brinkmanlet with arbitrary target/source axis derivatives).
-- :class:`FMMLibPDEConformingEngine` for
-  :class:`~volumential.fmm.fmmlib.FPNDFMMLibExpansionWrangler` (2D/3D Laplace
-  and Helmholtz potentials and gradients in native FMMLib expansion format).
-"""
+"""Unified PDE-conforming leaf-stage acceleration engines for Sumpy and FMMLib."""
 
 from __future__ import annotations
 
@@ -52,11 +38,8 @@ __all__ = [
     "PDEConformingBoxcodeEngine",
 ]
 
-for _export_name in __all__:
-    _export_obj = globals().get(_export_name)
-    if (
-        _export_obj is not None
-        and getattr(_export_obj, "__module__", "").startswith(f"{__name__}.")
-    ):
-        _export_obj.__module__ = __name__
-del _export_name, _export_obj
+for _n in __all__:
+    _o = globals().get(_n)
+    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
+        _o.__module__ = __name__
+del _n, _o

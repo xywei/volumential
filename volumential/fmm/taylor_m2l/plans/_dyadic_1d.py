@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -13,30 +13,16 @@ from numpy.polynomial.legendre import leggauss
 
 if TYPE_CHECKING:
     import pyopencl as cl
-    import pyopencl.array
     import pyopencl.array as cla
 else:
     try:
-        import pyopencl as cl
         import pyopencl.array as cla
     except ImportError:  # pragma: no cover - optional GPU/OpenCL extra
-        cl = None
         cla = None
 
 
-@dataclass
-class DyadicTreeGeometry1D:
+class DyadicTreeGeometry1D(SimpleNamespace):
     """Lightweight 1D dyadic tree geometry matching ``NativeTreeGeometry``."""
-
-    dim: int
-    box_centers: np.ndarray
-    box_levels: np.ndarray
-    level_start_box_nrs: np.ndarray
-    root_origin: np.ndarray
-    root_extent: float
-    box_coords: np.ndarray
-    leaf_box_ids: np.ndarray
-    parent_box_ids: np.ndarray
 
     @property
     def n_boxes(self) -> int:
@@ -64,25 +50,16 @@ class DyadicTraversalPlan1D:
     """Lightweight 1D List-1/2/3/4 interaction-pair container."""
 
     def __init__(
-        self,
-        list1_pairs: tuple[np.ndarray, np.ndarray],
+        self, list1_pairs: tuple[np.ndarray, np.ndarray],
         list2_pairs: tuple[np.ndarray, np.ndarray],
         list3_pairs: tuple[np.ndarray, np.ndarray],
-        list4_pairs: tuple[np.ndarray, np.ndarray],
-        *,
-        n_boxes: int = 0,
-        n_leaves: int = 0,
-        leaf_level_span: int = 0,
+        list4_pairs: tuple[np.ndarray, np.ndarray], *,
+        n_boxes: int = 0, n_leaves: int = 0, leaf_level_span: int = 0,
     ) -> None:
         """Store precomputed 1D List-1/2/3/4 ``(tgt_ids, src_ids)`` arrays."""
-        self.requested_mode = "dual_tree"
-        self.resolved_mode = "dual_tree"
-        self._l1 = list1_pairs
-        self._l2 = list2_pairs
-        self._l3 = list3_pairs
-        self._l4 = list4_pairs
-        self._n_boxes = int(n_boxes)
-        self._n_leaves = int(n_leaves)
+        self.requested_mode = self.resolved_mode = "dual_tree"
+        self._lists = (list1_pairs, list2_pairs, list3_pairs, list4_pairs)
+        self._n_boxes, self._n_leaves = int(n_boxes), int(n_leaves)
         self._leaf_level_span = int(leaf_level_span)
 
     @property
@@ -90,90 +67,41 @@ class DyadicTraversalPlan1D:
         """Return a ``TraversalMemoryReport`` for this 1D dyadic plan."""
         from volumential._runtime.traversal import TraversalMemoryReport
 
-        l1_b = int(self._l1[0].nbytes + self._l1[1].nbytes)
-        l2_b = int(self._l2[0].nbytes + self._l2[1].nbytes)
-        l3_b = int(self._l3[0].nbytes + self._l3[1].nbytes)
-        l4_b = int(self._l4[0].nbytes + self._l4[1].nbytes)
-        tot_b = l1_b + l2_b + l3_b + l4_b
+        bs = [int(p[0].nbytes + p[1].nbytes) for p in self._lists]
         return TraversalMemoryReport(
-            n_boxes=self._n_boxes,
-            n_leaves=self._n_leaves,
-            dim=1,
-            is_2to1_balanced=True,
-            max_level_jump=min(1, self._leaf_level_span),
+            n_boxes=self._n_boxes, n_leaves=self._n_leaves, dim=1,
+            is_2to1_balanced=True, max_level_jump=min(1, self._leaf_level_span),
             selected_mode="dual_tree",
             selection_reason="1D dyadic tree interaction-pair plan",
-            morton_hash_bytes=0,
-            per_case_compactor_peak_bytes=0,
-            explicit_list1_csr_bytes=l1_b,
-            explicit_list2_csr_bytes=l2_b,
-            explicit_total_csr_bytes=tot_b,
-            vram_reduction_ratio=1.0,
-            leaf_level_span=self._leaf_level_span,
-            spatial_occupancy=1.0,
+            morton_hash_bytes=0, per_case_compactor_peak_bytes=0,
+            explicit_list1_csr_bytes=bs[0], explicit_list2_csr_bytes=bs[1],
+            explicit_total_csr_bytes=sum(bs), vram_reduction_ratio=1.0,
+            leaf_level_span=self._leaf_level_span, spatial_occupancy=1.0,
         )
 
     def query_list1_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-1 pairs."""
-        _ = queue
-        return self._l1
+        return self._lists[0]
 
     def query_list2_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-2 pairs."""
-        _ = queue
-        return self._l2
+        return self._lists[1]
 
     def query_list3_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-3 pairs."""
-        _ = queue
-        return self._l3
+        return self._lists[2]
 
     def query_list4_pairs(self, queue: Any = None) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(tgt_box_ids, src_box_ids)`` for all 1D List-4 pairs."""
-        _ = queue
-        return self._l4
+        return self._lists[3]
 
 
-@dataclass
-class DyadicTree1D:
+class DyadicTree1D(SimpleNamespace):
     """Device-backed 1D dyadic box tree matching ``boxtree`` particle-tree fields."""
 
-    dimensions: int
-    sources_are_targets: bool
-    root_extent: float
-    nboxes: int
-    nlevels: int
-    nsources: int
-    ntargets: int
-    level_start_box_nrs: pyopencl.array.Array
-    box_centers: pyopencl.array.Array
-    box_levels: pyopencl.array.Array
-    box_source_starts: pyopencl.array.Array
-    box_source_counts_nonchild: pyopencl.array.Array
-    box_target_starts: pyopencl.array.Array
-    box_target_counts_nonchild: pyopencl.array.Array
-    sources: tuple[pyopencl.array.Array, ...]
-    targets: tuple[pyopencl.array.Array, ...]
-    user_source_ids: pyopencl.array.Array
-    sorted_target_ids: pyopencl.array.Array
 
-
-@dataclass
-class DyadicTraversalAdapter1D:
+class DyadicTraversalAdapter1D(SimpleNamespace):
     """Lightweight 1D traversal adapter for Taylor M2L far-field evaluation."""
-
-    tree: DyadicTree1D
-    queue: cl.CommandQueue
-    nlevels: int
-    level_start_source_box_nrs: pyopencl.array.Array
-    source_boxes: pyopencl.array.Array
-    level_start_source_parent_box_nrs: pyopencl.array.Array
-    source_parent_boxes: pyopencl.array.Array
-    level_start_target_or_target_parent_box_nrs: pyopencl.array.Array
-    target_or_target_parent_boxes: pyopencl.array.Array
-    level_start_target_box_nrs: pyopencl.array.Array
-    target_boxes: pyopencl.array.Array
-    _structural_host: dict[str, np.ndarray]
 
     @property
     def resident_interaction_list_bytes(self) -> int:
@@ -186,302 +114,152 @@ class DyadicTraversalAdapter1D:
         return 0
 
 
+def _refine_1d_leaves(
+    leaves: set[tuple[int, int]], a_f: float, root_ext: float,
+    pred: Callable[[float, float, int], bool], max_steps: int,
+) -> None:
+    """Adaptively refine *leaves* under *pred* while maintaining 2:1 balance."""
+    def _split(items: list[tuple[int, int]]) -> None:
+        for lv, c in items:
+            if (lv, c) in leaves:
+                leaves.remove((lv, c))
+                leaves.update(((lv + 1, 2 * c), (lv + 1, 2 * c + 1)))
+
+    for _ in range(max_steps):
+        splits = [
+            (lv, c) for lv, c in sorted(leaves)
+            if pred(a_f + (c + 0.5) * root_ext * (0.5**lv), root_ext * (0.5**lv), lv)
+        ]
+        if not splits:
+            break
+        _split(splits)
+        while bal := [
+            (lv, c) for lv, c in sorted(leaves)
+            if any(
+                lv2 > lv + 1
+                and (c2 == ((c + 1) << (lv2 - lv)) or c2 + 1 == (c << (lv2 - lv)))
+                for lv2, c2 in leaves
+            )
+        ]:
+            _split(bal)
+
+
 def build_1d_dyadic_plan(
-    queue: cl.CommandQueue,
-    *,
-    quad_order: int = 8,
-    level: int = 4,
-    a: float = -1.0,
-    b: float = 1.0,
+    queue: cl.CommandQueue, *, quad_order: int = 8, level: int = 4,
+    a: float = -1.0, b: float = 1.0,
     refine_predicate: Callable[[float, float, int], bool] | None = None,
     max_refine_steps: int = 4,
 ) -> tuple[Any, np.ndarray, np.ndarray]:
-    """Build a uniform or 2:1-balanced adaptive 1D dyadic FMM plan.
-
-    Parameters
-    ----------
-    queue:
-        OpenCL command queue.
-    quad_order:
-        Number of Gauss--Legendre quadrature nodes per 1D leaf cell.
-    level:
-        Initial uniform dyadic refinement level (``>= 2``).
-    a, b:
-        Interval endpoints with ``b > a``.
-    refine_predicate:
-        Optional callback ``(center, extent, box_level) -> bool`` marking leaf
-        intervals for adaptive refinement (2:1 balance is enforced
-        automatically).
-    max_refine_steps:
-        Maximum adaptive refinement passes when *refine_predicate* is given.
-
-    Returns
-    -------
-    tuple[NativeFMMPlan, np.ndarray, np.ndarray]
-        ``(plan_1d, q_points, q_weights)`` where ``q_points`` and ``q_weights``
-        are 1D FP64 arrays of length ``n_leaves * quad_order``.
-    """
+    """Build a uniform or 2:1-balanced adaptive 1D dyadic FMM plan."""
     from volumential.fmm.native_driver import NativeFMMPlan
 
-    q = int(quad_order)
-    base_lev = int(level)
+    q, base_lev = int(quad_order), int(level)
     if base_lev < 2:
         raise ValueError(f"1D dyadic plan requires level >= 2, got {level!r}")
-    root_ext = float(b) - float(a)
+    a_f, root_ext = float(a), float(b) - float(a)
     if root_ext <= 0.0:
         raise ValueError(f"interval must satisfy b > a, got [{a}, {b}]")
 
-    # Represent active leaves as a set of (lev, coord) tuples.
     leaves: set[tuple[int, int]] = {(base_lev, c) for c in range(1 << base_lev)}
     if refine_predicate is not None:
-        for _ in range(int(max_refine_steps)):
-            to_split = []
-            for lv, c in sorted(leaves):
-                ext = root_ext * (0.5**lv)
-                ctr = float(a) + (c + 0.5) * ext
-                if refine_predicate(ctr, ext, lv):
-                    to_split.append((lv, c))
-            if not to_split:
-                break
-            for lv, c in to_split:
-                leaves.remove((lv, c))
-                leaves.add((lv + 1, 2 * c))
-                leaves.add((lv + 1, 2 * c + 1))
-            # Enforce strict 2:1 balance across adjacent 1D intervals
-            changed = True
-            while changed:
-                changed = False
-                leaf_list = sorted(leaves, key=lambda x: x[0])
-                for lv, c in leaf_list:
-                    if (lv, c) not in leaves:
-                        continue
-                    x0 = float(a) + c * root_ext * (0.5**lv)
-                    x1 = float(a) + (c + 1) * root_ext * (0.5**lv)
-                    need_split = False
-                    for lv2, c2 in leaves:
-                        if lv2 <= lv + 1:
-                            continue
-                        ext2 = root_ext * (0.5**lv2)
-                        y0 = float(a) + c2 * ext2
-                        y1 = float(a) + (c2 + 1) * ext2
-                        if (
-                            abs(y0 - x1) < 1e-12 * ext2
-                            or abs(y1 - x0) < 1e-12 * ext2
-                        ):
-                            need_split = True
-                            break
-                    if need_split:
-                        leaves.remove((lv, c))
-                        leaves.add((lv + 1, 2 * c))
-                        leaves.add((lv + 1, 2 * c + 1))
-                        changed = True
-
-    # Collect all ancestor boxes up to root (0, 0)
-    all_boxes_set: set[tuple[int, int]] = set(leaves)
-    for lv, c in list(leaves):
-        cl, cc = lv, c
-        while cl > 0:
-            cl -= 1
-            cc >>= 1
-            all_boxes_set.add((cl, cc))
-
-    max_lev = max(lv for lv, _ in all_boxes_set)
-    nlevels = max_lev + 1
-    boxes_by_lev: list[list[int]] = [[] for _ in range(nlevels)]
-    for lv, c in all_boxes_set:
-        boxes_by_lev[lv].append(c)
-    for lv in range(nlevels):
-        boxes_by_lev[lv].sort()
-
-    box_id_of: dict[tuple[int, int], int] = {}
-    level_starts = np.zeros(nlevels + 1, dtype=np.int32)
-    coords_list: list[int] = []
-    levels_list: list[int] = []
-    centers_list: list[float] = []
-    is_leaf_list: list[bool] = []
-
-    for lv in range(nlevels):
-        ext = root_ext * (0.5**lv)
-        for c in boxes_by_lev[lv]:
-            bid = len(coords_list)
-            box_id_of[(lv, c)] = bid
-            coords_list.append(c)
-            levels_list.append(lv)
-            centers_list.append(float(a) + (c + 0.5) * ext)
-            is_leaf_list.append((lv, c) in leaves)
-        level_starts[lv + 1] = len(coords_list)
-
-    nboxes = len(coords_list)
-    box_coords = np.asarray(coords_list, dtype=np.int32)[:, None]
-    box_levels = np.asarray(levels_list, dtype=np.int32)
-    box_centers = np.asarray(centers_list, dtype=np.float64)[None, :]
-    parent_box_ids = np.full(nboxes, -1, dtype=np.int32)
-    for lv in range(1, nlevels):
-        for c in boxes_by_lev[lv]:
-            parent_box_ids[box_id_of[(lv, c)]] = box_id_of[(lv - 1, c >> 1)]
-
-    leaf_ids = np.asarray(
-        [i for i, flag in enumerate(is_leaf_list) if flag], dtype=np.int32
+        _refine_1d_leaves(
+            leaves, a_f, root_ext, refine_predicate, int(max_refine_steps)
+        )
+    all_boxes: set[tuple[int, int]] = set(leaves)
+    for lv0, c0 in list(leaves):
+        lv, c = lv0, c0
+        while lv > 0:
+            lv, c = lv - 1, c >> 1
+            all_boxes.add((lv, c))
+    ordered = sorted(all_boxes)
+    nlevels, nboxes = ordered[-1][0] + 1, len(ordered)
+    bid_of = {k: i for i, k in enumerate(ordered)}
+    b_lev = np.asarray([lv for lv, _ in ordered], np.int32)
+    b_crd = np.asarray([c for _, c in ordered], np.int32)[:, None]
+    b_ext = root_ext * (0.5 ** b_lev.astype(np.float64))
+    b_ctr = (a_f + (b_crd[:, 0] + 0.5) * b_ext)[None, :]
+    p_ids = np.asarray(
+        [-1 if lv == 0 else bid_of[(lv - 1, c >> 1)] for lv, c in ordered], np.int32
     )
-    nonleaf_ids = np.asarray(
-        [i for i, flag in enumerate(is_leaf_list) if not flag], dtype=np.int32
-    )
+    is_leaf = np.asarray([k in leaves for k in ordered], dtype=bool)
+    l_ids = np.flatnonzero(is_leaf).astype(np.int32)
+    nl_ids = np.flatnonzero(~is_leaf).astype(np.int32)
     all_ids = np.arange(nboxes, dtype=np.int32)
 
-    # Place q Gauss-Legendre points in each leaf box
-    xi_1d, wi_1d = leggauss(q)
-    xi_u = 0.5 * xi_1d
-    wi_u = 0.5 * wi_1d
-    n_pts = int(leaf_ids.size) * q
-    q_pts = np.empty(n_pts, dtype=np.float64)
-    q_wts = np.empty(n_pts, dtype=np.float64)
-    box_starts = np.zeros(nboxes, dtype=np.int32)
-    box_counts = np.zeros(nboxes, dtype=np.int32)
-
-    cursor = 0
-    for bid in leaf_ids.tolist():
-        ext = root_ext * (0.5 ** int(box_levels[bid]))
-        ctr = float(box_centers[0, bid])
-        q_pts[cursor : cursor + q] = ctr + ext * xi_u
-        q_wts[cursor : cursor + q] = ext * wi_u
-        box_starts[bid] = cursor
-        box_counts[bid] = q
-        cursor += q
-
-    def _level_starts_for(ids_arr: np.ndarray) -> np.ndarray:
+    def _ls(ids: np.ndarray) -> np.ndarray:
         ls = np.zeros(nlevels + 1, dtype=np.int32)
-        if ids_arr.size > 0:
-            cnts = np.bincount(box_levels[ids_arr], minlength=nlevels)
-            np.cumsum(cnts, out=ls[1:])
+        if ids.size > 0:
+            np.cumsum(np.bincount(b_lev[ids], minlength=nlevels), out=ls[1:])
         return ls
 
-    # Build exact 1D List-1, List-2, List-3, List-4 interaction pairs
-    def _touches(b1: int, b2: int) -> bool:
-        h1 = root_ext * (0.5 ** int(box_levels[b1]))
-        h2 = root_ext * (0.5 ** int(box_levels[b2]))
-        c1 = float(box_centers[0, b1])
-        c2 = float(box_centers[0, b2])
-        return abs(c1 - c2) <= 0.5 * (h1 + h2) + 1e-12 * min(h1, h2)
-
-    l1_t, l1_s = [], []
-    for tb in leaf_ids.tolist():
-        for sb in leaf_ids.tolist():
-            if _touches(tb, sb):
-                l1_t.append(tb)
-                l1_s.append(sb)
-
-    l2_t, l2_s = [], []
-    for lv in range(2, nlevels):
-        for ct in boxes_by_lev[lv]:
-            tb = box_id_of[(lv, ct)]
-            pt = ct >> 1
-            for off in (-3, -2, 2, 3):
-                cs = ct + off
-                if abs((cs >> 1) - pt) <= 1 and (lv, cs) in box_id_of:
-                    l2_t.append(tb)
-                    l2_s.append(box_id_of[(lv, cs)])
-
-    l3_t, l3_s = [], []
-    for tb in leaf_ids.tolist():
-        lt = int(box_levels[tb])
-        for sb in range(nboxes):
-            ls_b = int(box_levels[sb])
-            if ls_b <= lt:
-                continue
-            ps = int(parent_box_ids[sb])
-            if not _touches(tb, sb) and _touches(tb, ps):
-                l3_t.append(tb)
-                l3_s.append(sb)
-
-    l4_t, l4_s = [], []
-    for tb in range(1, nboxes):
-        lt = int(box_levels[tb])
-        pt = int(parent_box_ids[tb])
-        for sb in leaf_ids.tolist():
-            ls_b = int(box_levels[sb])
-            if ls_b >= lt:
-                continue
-            if not _touches(tb, sb) and _touches(pt, sb):
-                l4_t.append(tb)
-                l4_s.append(sb)
-
-    def _pair_arrs(ts: list[int], ss: list[int]) -> tuple[np.ndarray, np.ndarray]:
-        return (
-            np.asarray(ts, dtype=np.int32),
-            np.asarray(ss, dtype=np.int32),
-        )
-
+    l_starts = _ls(all_ids)
+    xi_1d, wi_1d = leggauss(q)
+    q_pts = (b_ctr[0, l_ids, None] + b_ext[l_ids, None] * (0.5 * xi_1d)).ravel()
+    q_wts = (b_ext[l_ids, None] * (0.5 * wi_1d)).ravel()
+    n_pts = int(q_pts.size)
+    b_st, b_cnt = np.zeros(nboxes, np.int32), np.zeros(nboxes, np.int32)
+    b_st[l_ids], b_cnt[l_ids] = np.arange(l_ids.size, dtype=np.int32) * q, q
+    ctrs = b_ctr[0]
+    touch = (
+        np.abs(ctrs[:, None] - ctrs[None, :])
+        <= 0.5 * (b_ext[:, None] + b_ext[None, :])
+        + 1e-12 * np.minimum(b_ext[:, None], b_ext[None, :])
+    )
+    t1, s1 = np.nonzero(touch[np.ix_(l_ids, l_ids)])
+    l2 = [
+        (bid_of[(lv, ct)], bid_of[(lv, ct + off)])
+        for lv, ct in ordered if lv >= 2 for off in (-3, -2, 2, 3)
+        if abs(((ct + off) >> 1) - (ct >> 1)) <= 1 and (lv, ct + off) in bid_of
+    ]
+    ts2, ss2 = zip(*l2, strict=True) if l2 else ((), ())
+    t3, s3 = np.nonzero(
+        (b_lev[None, :] > b_lev[l_ids, None]) & ~touch[l_ids]
+        & touch[l_ids[:, None], np.maximum(p_ids, 0)[None, :]]
+    )
+    nz = all_ids[1:]
+    t4, s4 = np.nonzero(
+        (b_lev[None, l_ids] < b_lev[nz, None]) & ~touch[np.ix_(nz, l_ids)]
+        & touch[np.ix_(p_ids[nz], l_ids)]
+    )
     geom = DyadicTreeGeometry1D(
-        dim=1,
-        box_centers=box_centers,
-        box_levels=box_levels,
-        level_start_box_nrs=level_starts,
-        root_origin=np.array([float(a)], dtype=np.float64),
-        root_extent=root_ext,
-        box_coords=box_coords,
-        leaf_box_ids=leaf_ids,
-        parent_box_ids=parent_box_ids,
+        dim=1, box_centers=b_ctr, box_levels=b_lev, level_start_box_nrs=l_starts,
+        root_origin=np.array([a_f]), root_extent=root_ext, box_coords=b_crd,
+        leaf_box_ids=l_ids, parent_box_ids=p_ids,
     )
-    leaf_lvs = box_levels[leaf_ids]
-    leaf_span = int(np.max(leaf_lvs) - np.min(leaf_lvs)) if leaf_lvs.size > 0 else 0
+    ll = b_lev[l_ids]
     tplan = DyadicTraversalPlan1D(
-        _pair_arrs(l1_t, l1_s),
-        _pair_arrs(l2_t, l2_s),
-        _pair_arrs(l3_t, l3_s),
-        _pair_arrs(l4_t, l4_s),
-        n_boxes=nboxes,
-        n_leaves=int(leaf_ids.size),
-        leaf_level_span=leaf_span,
+        (l_ids[t1], l_ids[s1]),
+        (np.asarray(ts2, np.int32), np.asarray(ss2, np.int32)),
+        (l_ids[t3], s3.astype(np.int32)), (nz[t4], l_ids[s4]),
+        n_boxes=nboxes, n_leaves=int(l_ids.size),
+        leaf_level_span=int(ll.max() - ll.min()) if ll.size > 0 else 0,
     )
 
-    pts_dev = cla.to_device(queue, np.ascontiguousarray(q_pts))
-    ident_ids = cla.to_device(queue, np.arange(n_pts, dtype=np.int32))
+    def _up(arr: np.ndarray) -> Any:
+        return cla.to_device(queue, np.ascontiguousarray(arr))
+
+    pts_d, id_d = _up(q_pts), _up(np.arange(n_pts, dtype=np.int32))
+    st_d, cnt_d = _up(b_st), _up(b_cnt)
     tree = DyadicTree1D(
-        dimensions=1,
-        sources_are_targets=True,
-        root_extent=root_ext,
-        nboxes=nboxes,
-        nlevels=nlevels,
-        nsources=n_pts,
-        ntargets=n_pts,
-        level_start_box_nrs=cla.to_device(queue, level_starts),
-        box_centers=cla.to_device(queue, np.ascontiguousarray(box_centers)),
-        box_levels=cla.to_device(queue, box_levels),
-        box_source_starts=cla.to_device(queue, box_starts),
-        box_source_counts_nonchild=cla.to_device(queue, box_counts),
-        box_target_starts=cla.to_device(queue, box_starts),
-        box_target_counts_nonchild=cla.to_device(queue, box_counts),
-        sources=(pts_dev,),
-        targets=(pts_dev,),
-        user_source_ids=ident_ids,
-        sorted_target_ids=ident_ids,
+        dimensions=1, sources_are_targets=True, root_extent=root_ext, nboxes=nboxes,
+        nlevels=nlevels, nsources=n_pts, ntargets=n_pts,
+        level_start_box_nrs=_up(l_starts), box_centers=_up(b_ctr),
+        box_levels=_up(b_lev), box_source_starts=st_d,
+        box_source_counts_nonchild=cnt_d, box_target_starts=st_d,
+        box_target_counts_nonchild=cnt_d, sources=(pts_d,), targets=(pts_d,),
+        user_source_ids=id_d, sorted_target_ids=id_d,
     )
-
-    ls_leaf = _level_starts_for(leaf_ids)
-    ls_nonleaf = _level_starts_for(nonleaf_ids)
-    ls_all = _level_starts_for(all_ids)
+    ls_l, ls_nl = _ls(l_ids), _ls(nl_ids)
+    struct = {
+        "level_start_source_box_nrs": ls_l, "source_boxes": l_ids,
+        "level_start_source_parent_box_nrs": ls_nl, "source_parent_boxes": nl_ids,
+        "level_start_target_or_target_parent_box_nrs": l_starts,
+        "target_or_target_parent_boxes": all_ids,
+        "level_start_target_box_nrs": ls_l, "target_boxes": l_ids,
+    }
     adapter = DyadicTraversalAdapter1D(
-        tree=tree,
-        queue=queue,
-        nlevels=nlevels,
-        level_start_source_box_nrs=cla.to_device(queue, ls_leaf),
-        source_boxes=cla.to_device(queue, leaf_ids),
-        level_start_source_parent_box_nrs=cla.to_device(queue, ls_nonleaf),
-        source_parent_boxes=cla.to_device(queue, nonleaf_ids),
-        level_start_target_or_target_parent_box_nrs=cla.to_device(queue, ls_all),
-        target_or_target_parent_boxes=cla.to_device(queue, all_ids),
-        level_start_target_box_nrs=cla.to_device(queue, ls_leaf),
-        target_boxes=cla.to_device(queue, leaf_ids),
-        _structural_host={
-            "level_start_source_box_nrs": ls_leaf,
-            "source_boxes": leaf_ids,
-            "level_start_source_parent_box_nrs": ls_nonleaf,
-            "source_parent_boxes": nonleaf_ids,
-            "level_start_target_or_target_parent_box_nrs": ls_all,
-            "target_or_target_parent_boxes": all_ids,
-            "level_start_target_box_nrs": ls_leaf,
-            "target_boxes": leaf_ids,
-        },
+        tree=tree, queue=queue, nlevels=nlevels, _structural_host=struct,
+        **{k: _up(v) for k, v in struct.items()},
     )
     plan = NativeFMMPlan(
         traversal=adapter,  # type: ignore[arg-type]

@@ -18,7 +18,11 @@ Verifies:
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
 import re
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -61,28 +65,34 @@ from volumential.tables.cache import NearFieldInteractionTableManager
 from volumential.tables.table import DuffyBuildConfig
 
 
-try:
-    from _opencl_test_utils import create_fp64_context_or_skip
-except ImportError:
-    from test._opencl_test_utils import create_fp64_context_or_skip
+def _reclaim_host_memory() -> None:
+    """Force GC and return freed glibc arenas to the OS on Linux."""
+    gc.collect()
+    if sys.platform == "linux":
+        with contextlib.suppress(Exception):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 @pytest.fixture(scope="module")
-def _pde_prec_cl_queue():
+def _pde_prec_cl_queue(fp64_queue):
     """Shared fp64 OpenCL context and command queue for precision-adaptive tests."""
-    ctx = create_fp64_context_or_skip()
-    return ctx, cl.CommandQueue(ctx)
+    return fp64_queue.context, fp64_queue
 
 
 @pytest.fixture(scope="module")
 def _pde_prec_geom(_pde_prec_cl_queue):
-    """Module-scoped cache of 2D/3D meshes and FMM traversals."""
+    """Single-slot cache of 2D/3D meshes and FMM traversals (bounds peak RSS)."""
     ctx, queue = _pde_prec_cl_queue
     cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, object]] = {}
 
     def _get(dim: int, q_order: int, nlevels: int):
         key = (int(dim), int(q_order), int(nlevels))
         if key not in cache:
+            # Evict previous geometry before allocating a new one so 3D trees do
+            # not accumulate simultaneously in xdist workers.
+            if cache:
+                cache.clear()
+                _reclaim_host_memory()
             mesh_cls = MeshGen2D if dim == 2 else MeshGen3D
             mesh = mesh_cls(q_order, nlevels, a=-0.5, b=0.5, queue=queue)
             q_pts, q_w, _tree, trav = build_geometry_info(
@@ -93,12 +103,14 @@ def _pde_prec_geom(_pde_prec_cl_queue):
             cache[key] = (pts, q_weights, trav)
         return cache[key]
 
-    return _get
+    yield _get
+    cache.clear()
+    _reclaim_host_memory()
 
 
 @pytest.fixture(scope="module")
 def _pde_prec_tables(tmp_path_factory, _pde_prec_cl_queue):
-    """Module-scoped cache of near-field tables for 2D/3D Laplace & 3D Helmholtz."""
+    """Single-slot in-memory table cache backed by on-disk SQLite files."""
     _ctx, queue = _pde_prec_cl_queue
     root_dir = tmp_path_factory.mktemp("wave8f_pde_prec_tables")
     cache: dict[tuple[str, int, int], tuple[object, np.dtype, dict, object]] = {}
@@ -107,56 +119,63 @@ def _pde_prec_tables(tmp_path_factory, _pde_prec_cl_queue):
         key = (knl_name, int(dim), int(q_order))
         if key in cache:
             return cache[key]
+        # Keep at most one near-field table resident in RAM (SQLite stays on
+        # disk for fast reload if needed) to cap 3D q=8 / Helmholtz peak RSS.
+        if cache:
+            cache.clear()
+            _reclaim_host_memory()
         if knl_name == "laplace":
             knl = sknl.LaplaceKernel(dim)
             dtype = np.dtype(np.float64)
             kextra: dict[str, object] = {}
-            tm = NearFieldInteractionTableManager(
+            with NearFieldInteractionTableManager(
                 str(root_dir / f"lap{dim}d_q{q_order}.sqlite"),
                 root_extent=1.0,
                 dtype=dtype,
                 queue=queue,
                 progress_bar=False,
-            )
-            tbl, _ = tm.get_table(
-                dim,
-                "Laplace",
-                q_order=q_order,
-                sumpy_knl=knl,
-                source_box_level=1,
-                queue=queue,
-                builder="identity",
-            )
+            ) as tm:
+                tbl, _ = tm.get_table(
+                    dim,
+                    "Laplace",
+                    q_order=q_order,
+                    sumpy_knl=knl,
+                    source_box_level=1,
+                    queue=queue,
+                    builder="identity",
+                )
         else:
             knl = sknl.HelmholtzKernel(dim, helmholtz_k_name="k")
             dtype = np.dtype(np.complex128)
             kextra = {"k": 1.2}
-            tm = NearFieldInteractionTableManager(
-                str(root_dir / f"helm{dim}d_q{q_order}.sqlite"),
-                root_extent=1.0,
-                dtype=dtype,
-                queue=queue,
-                progress_bar=False,
-            )
             bcfg = DuffyBuildConfig(
                 radial_rule="tanh-sinh-fast",
                 regular_quad_order=2,
                 radial_quad_order=3,
             )
-            tbl, _ = tm.get_table(
-                dim,
-                "Helmholtz",
-                q_order=q_order,
-                sumpy_knl=knl,
-                source_box_level=1,
+            with NearFieldInteractionTableManager(
+                str(root_dir / f"helm{dim}d_q{q_order}.sqlite"),
+                root_extent=1.0,
+                dtype=dtype,
                 queue=queue,
-                build_config=bcfg,
-                **kextra,
-            )
+                progress_bar=False,
+            ) as tm:
+                tbl, _ = tm.get_table(
+                    dim,
+                    "Helmholtz",
+                    q_order=q_order,
+                    sumpy_knl=knl,
+                    source_box_level=1,
+                    queue=queue,
+                    build_config=bcfg,
+                    **kextra,
+                )
         cache[key] = (knl, dtype, kextra, tbl)
         return cache[key]
 
-    return _get
+    yield _get
+    cache.clear()
+    _reclaim_host_memory()
 
 
 def _run_sumpy_pde(
@@ -174,7 +193,12 @@ def _run_sumpy_pde(
     *,
     fmm_order: int = 6,
 ):
-    """Execute ``drive_volume_fmm`` with *cfg* and return ``(engine, pot_host)``."""
+    """Execute ``drive_volume_fmm`` with *cfg* and return ``(meta, pot_host)``.
+
+    Immediately releases engine buffers and device memory pools so sequential
+    precision modes (``fp64`` / ``fp32`` / ``fp16`` / ``mixed``) never retain
+    multiple 3D near-field engines in memory simultaneously.
+    """
     ti = FPNDSumpyTreeIndependentDataForWrangler(
         ctx,
         multipole_expansion_factory=lambda o, use_rscale=True: (
@@ -208,7 +232,15 @@ def _run_sumpy_pde(
     mode_c = cla.to_device(queue, np.ascontiguousarray(rho_np, dtype=dtype))
     pot = drive_volume_fmm(trav, w, src_w, mode_c)[0].get(queue=queue)
     assert eng._mem_pool.held_blocks == 0
-    return eng, pot
+    meta = SimpleNamespace(
+        table_bytes=eng.table_bytes,
+        precision_report=eng.precision_report,
+    )
+    eng._mem_pool.free_held()
+    queue.finish()
+    del eng, w, ti, src_w, mode_c
+    _reclaim_host_memory()
+    return meta, pot
 
 
 # {{{ 1. Config validation

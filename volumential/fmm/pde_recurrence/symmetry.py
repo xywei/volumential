@@ -1,34 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Symbolic PDE symmetry detector and basis selector for Wave-14d.
-
-Detects whether a constant-coefficient scalar PDE or isotropic vector PDE
-system admits an exact affine-gauge reduction to a rotational :math:`L^2(B^d)`
-recurrence basis:
-
-- **2nd-order scalar elliptic / convection--diffusion**:
-  :math:`P(\\partial) = \\nabla\\cdot(A\\nabla) + 2\\mathbf{b}\\cdot\\nabla + c`
-  with symmetric positive-definite :math:`A = L L^T \\succ 0` reduces under
-  :math:`\\tilde{\\mathbf{x}} = L^{-1}\\mathbf{x}` and gauge
-  :math:`u(\\mathbf{x}) = e^{-\\tilde{\\mathbf{b}}\\cdot\\tilde{\\mathbf{x}}}
-  v(\\tilde{\\mathbf{x}})` (with :math:`\\tilde{\\mathbf{b}} = L^{-1}\\mathbf{b}`,
-  :math:`\\tilde{c} = c - \\mathbf{b}^T A^{-1} \\mathbf{b}`) to isotropic
-  Laplace (:math:`|\\tilde{c}| \\le \\mathrm{tol}`), Helmholtz
-  (:math:`\\tilde{c} > 0`, :math:`k = \\sqrt{\\tilde{c}}`), or Yukawa
-  (:math:`\\tilde{c} < 0`, :math:`\\kappa = \\sqrt{-\\tilde{c}}`).
-- **Higher-order affine-isotropic scalar PDEs**:
-  Even-degree :math:`2m \\ge 4` operators whose symbol in
-  :math:`\\tilde{\\boldsymbol{\\xi}} = L^T \\boldsymbol{\\xi}` (after optional
-  exponential gauge shift) is strictly a univariate polynomial
-  :math:`Q(\\|\\tilde{\\boldsymbol{\\xi}}\\|^2)` reduce to polyharmonic
-  Almansi--Jacobi recurrences (:math:`\\Delta^m`) or multi-Helmholtz /
-  screened-biharmonic sums (:math:`\\prod_j (\\Delta - r_j)^{m_j}`).
-- **Isotropic vector PDE systems**:
-  2D Goursat / 3D Lamb Stokes, 3D Papkovich--Neuber Navier elasticity, and
-  3D time-harmonic Debye Maxwell systems.
-- **Non-symmetric PDEs** (orthotropic plates, competing-metric operators,
-  hyperbolic/indefinite or degenerate PDEs) cleanly return
-  ``has_recurrence=False, family="none", recommended_basis="legendre"``.
-"""
+"""Symbolic PDE symmetry detector and basis selector for Wave-14d."""
 
 from __future__ import annotations
 
@@ -41,63 +12,37 @@ import numpy as np
 
 
 SymmetryFamily = Literal[
-    "laplace",
-    "helmholtz",
-    "yukawa",
-    "polyharmonic",
-    "multi_helmholtz",
-    "stokes",
-    "navier",
-    "maxwell",
-    "none",
+    "laplace", "helmholtz", "yukawa", "polyharmonic",
+    "multi_helmholtz", "stokes", "navier", "maxwell", "none",
 ]
-
 BasisChoice = Literal["recurrence", "legendre"]
-
 DomainChoice = Literal["cube", "ball"]
+_Arr = np.ndarray
+_MI = tuple[int, ...]
+_Terms = dict[_MI, complex]
+_Roots = tuple[tuple[complex, int], ...]
 
 _CANONICAL_STRING_ALIASES: dict[str, str] = {
-    "laplace": "laplace",
-    "laplacian": "laplace",
-    "harmonic": "laplace",
-    "helmholtz": "helmholtz",
-    "yukawa": "yukawa",
-    "screened_laplace": "yukawa",
-    "modified_helmholtz": "yukawa",
-    "biharmonic": "biharmonic",
-    "screened_biharmonic": "screened_biharmonic",
-    "modified_biharmonic": "screened_biharmonic",
-    "polyharmonic": "polyharmonic",
-    "stokes": "stokes",
-    "stokeslet": "stokes",
-    "navier": "navier",
-    "elasticity": "navier",
-    "linear_elasticity": "navier",
-    "maxwell": "maxwell",
-    "convection_diffusion": "convection_diffusion",
-    "advection_diffusion": "convection_diffusion",
-}
-
+    a: f for f, ks in (
+        ("laplace", "laplace laplacian harmonic"), ("helmholtz", "helmholtz"),
+        ("yukawa", "yukawa screened_laplace modified_helmholtz"),
+        ("biharmonic", "biharmonic"), ("polyharmonic", "polyharmonic"),
+        ("screened_biharmonic", "screened_biharmonic modified_biharmonic"),
+        ("stokes", "stokes stokeslet"), ("maxwell", "maxwell"),
+        ("navier", "navier elasticity linear_elasticity"),
+        ("convection_diffusion", "convection_diffusion advection_diffusion"),
+    ) for a in ks.split()}
 
 @dataclass(frozen=True)
 class PDESymmetryResult:
-    """Result of symbolic PDE symmetry analysis.
-
-    Encapsulates the detected canonical recurrence family, spatial dimension,
-    whether an exact :math:`L^2(B^d)` recurrence reduction exists, optional SPD
-    affine coordinate map :math:`L = Q\\Lambda^{1/2}Q^T` (:math:`L L^T = A`),
-    transformed drift vector :math:`\\tilde{\\mathbf{b}} = L^{-1}\\mathbf{b}`,
-    effective wavenumber or higher-order root multiplicities, field component
-    count, recommended basis (``"recurrence"`` or ``"legendre"``), explanation,
-    and physical parameters (Poisson ratio / viscosity).
-    """
+    """Result of symbolic PDE symmetry analysis."""
 
     family: SymmetryFamily
     dim: int
     has_recurrence: bool
-    affine_matrix: np.ndarray | None
-    drift_vector: np.ndarray | None
-    effective_wavenumber: float | tuple[tuple[complex, int], ...] | None
+    affine_matrix: _Arr | None
+    drift_vector: _Arr | None
+    effective_wavenumber: float | _Roots | None
     vector_components: int
     recommended_basis: BasisChoice
     reason: str
@@ -107,1310 +52,480 @@ class PDESymmetryResult:
     @property
     def k(self) -> float | None:
         """Helmholtz or Maxwell wavenumber :math:`k > 0`, if applicable."""
-        if self.family == "helmholtz" and isinstance(
-            self.effective_wavenumber, (int, float)
-        ):
-            return math.sqrt(max(float(self.effective_wavenumber), 0.0))
-        if self.family == "maxwell" and isinstance(
-            self.effective_wavenumber, (int, float)
-        ):
-            return float(self.effective_wavenumber)
+        ew = self.effective_wavenumber
+        if isinstance(ew, (int, float)):
+            if self.family == "helmholtz":
+                return math.sqrt(max(float(ew), 0.0))
+            return float(ew) if self.family == "maxwell" else None
         return None
 
     @property
     def kappa(self) -> float | None:
         """Yukawa screening parameter :math:`\\kappa > 0`, if applicable."""
-        if self.family == "yukawa" and isinstance(
-            self.effective_wavenumber, (int, float)
-        ):
-            return math.sqrt(max(-float(self.effective_wavenumber), 0.0))
-        return None
+        ew = self.effective_wavenumber
+        return (math.sqrt(max(-float(ew), 0.0)) if self.family == "yukawa"
+                and isinstance(ew, (int, float)) else None)
 
     @property
     def polyharmonic_order(self) -> int | None:
         """Order :math:`m` for polyharmonic :math:`\\Delta^m u = 0`."""
-        if (
-            self.family == "polyharmonic"
-            and isinstance(self.effective_wavenumber, tuple)
-            and len(self.effective_wavenumber) == 1
-        ):
-            return int(self.effective_wavenumber[0][1])
-        return None
+        ew = self.effective_wavenumber
+        return (int(ew[0][1]) if self.family == "polyharmonic"
+                and isinstance(ew, tuple) and len(ew) == 1 else None)
 
     @property
-    def inv_affine_matrix(self) -> np.ndarray | None:
+    def inv_affine_matrix(self) -> _Arr | None:
         """Inverse coordinate map :math:`L^{-1}` (or ``None`` if isotropic)."""
-        if self.affine_matrix is None:
-            return None
-        return np.linalg.inv(self.affine_matrix)
+        am = self.affine_matrix
+        return None if am is None else np.linalg.inv(am)
 
+def _mk(
+    family: SymmetryFamily, dim: int, reason: str, *, affine: _Arr | None = None,
+    drift: _Arr | None = None, eff_k: float | _Roots | None = None, vec: int = 1,
+    nu: float | None = None, mu: float | None = None,
+) -> PDESymmetryResult:
+    """Construct a :class:`PDESymmetryResult` for *family* (or ``"none"``)."""
+    ok = family != "none"
+    return PDESymmetryResult(family, dim, ok, affine, drift, eff_k, vec,
+                             "recurrence" if ok else "legendre", reason, nu, mu)
 
-def _validate_dim(dim: int) -> int:
+def _vdim(dim: int) -> int:
     """Validate that spatial dimension is 2 or 3."""
-    d = int(dim)
-    if d not in (2, 3):
-        raise ValueError(f"dim must be 2 or 3 for recurrence basis, got {dim!r}")
-    return d
+    if int(dim) not in (2, 3):
+        raise ValueError(f"dim must be 2 or 3, got {dim!r}")
+    return int(dim)
 
+def _ax(dim: int, axis: int, deg: int) -> _MI:
+    """Return multi-index with *deg* at *axis* and zeros elsewhere."""
+    return tuple(deg if k == axis else 0 for k in range(dim))
 
-def _to_real_or_complex_scalar(val: Any) -> float | complex:
+def _has_imag(terms: _Terms, tol: float) -> bool:
+    """Return True if any coefficient has a non-negligible imaginary part."""
+    return any(abs(v.imag) > tol * max(1.0, abs(v.real)) for v in terms.values())
+
+def _to_scalar(val: Any) -> float | complex:
     """Convert a numeric, SymPy, or Pymbolic scalar coefficient."""
     if isinstance(val, (int, float, np.integer, np.floating)):
         return float(val)
-    if isinstance(val, (complex, np.complexfloating)):
-        c = complex(val)
-        return float(c.real) if abs(c.imag) <= 1e-15 * max(1.0, abs(c.real)) else c
     try:
         c = complex(val)
     except TypeError as exc:
-        raise ValueError(
-            f"PDE coefficient {val!r} has unresolved free symbols; "
-            "pass numeric values via params={...}."
-        ) from exc
+        raise ValueError(f"Free symbols in {val!r}; pass params={{...}}.") from exc
     return float(c.real) if abs(c.imag) <= 1e-15 * max(1.0, abs(c.real)) else c
 
-
 def _clean_terms_dict(
-    raw: Mapping[Any, Any],
-    dim: int | None = None,
-    *,
-    tol: float = 1e-14,
-) -> tuple[dict[tuple[int, ...], complex], int]:
+    raw: Mapping[Any, Any], dim: int | None = None, *, tol: float = 1e-14
+) -> tuple[_Terms, int]:
     """Validate and clean a multi-index PDE dictionary."""
     if not isinstance(raw, Mapping):
         raise TypeError(f"Expected Mapping for PDE terms, got {type(raw).__name__}")
-    inferred_dim = None if dim is None else _validate_dim(dim)
-    acc: dict[tuple[int, ...], complex] = {}
-    for raw_alpha, raw_coeff in raw.items():
-        if isinstance(raw_alpha, (str, bytes)) or not isinstance(
-            raw_alpha, Sequence
-        ):
-            raise TypeError(
-                f"Multi-index key must be a sequence of ints, got {raw_alpha!r}"
-            )
-        alpha = tuple(int(a) for a in raw_alpha)
-        if any(a < 0 for a in alpha):
-            raise ValueError(f"Multi-index entries must be >= 0, got {alpha!r}")
-        if inferred_dim is None:
-            inferred_dim = _validate_dim(len(alpha))
-        elif len(alpha) != inferred_dim:
-            raise ValueError(
-                f"Multi-index {alpha!r} length {len(alpha)} != dim={inferred_dim}"
-            )
-        c = complex(_to_real_or_complex_scalar(raw_coeff))
+    inf, acc = None if dim is None else _vdim(dim), {}
+    for ra, rc in raw.items():
+        if isinstance(ra, (str, bytes)) or not isinstance(ra, Sequence):
+            raise TypeError(f"Multi-index must be int sequence, got {ra!r}")
+        a = tuple(int(x) for x in ra)
+        inf = _vdim(len(a)) if inf is None else inf
+        if any(x < 0 for x in a) or len(a) != inf:
+            raise ValueError(f"Invalid multi-index {a!r} for dim={inf}")
+        c = complex(_to_scalar(rc))
         if not (math.isfinite(c.real) and math.isfinite(c.imag)):
-            raise ValueError(
-                f"Non-finite PDE coefficient for {alpha!r}: {raw_coeff!r}"
-            )
-        acc[alpha] = acc.get(alpha, 0.0j) + c
-
-    if inferred_dim is None:
+            raise ValueError(f"Non-finite coefficient for {a!r}: {rc!r}")
+        acc[a] = acc.get(a, 0.0j) + c
+    if inf is None:
         raise ValueError("Cannot infer dimension from empty PDE term dictionary.")
+    mx = max((abs(v) for v in acc.values()), default=0.0)
+    return ({a: v for a, v in acc.items() if abs(v) > tol * mx}
+            if mx > 0.0 else {}), inf
 
-    max_abs = max((abs(v) for v in acc.values()), default=0.0)
-    if max_abs == 0.0:
-        return {}, inferred_dim
-    cleaned = {a: v for a, v in acc.items() if abs(v) > tol * max_abs}
-    return cleaned, inferred_dim
+def _sympy_subs(params: Mapping[Any, float | complex] | None) -> dict[Any, Any]:
+    """Build a SymPy substitution dictionary for Symbol and string keys."""
+    if not params:
+        return {}
+    import sympy as sp
 
+    return {ks: vp for kp, vp in params.items() for ks in (sp.Symbol(str(kp)), kp)}
 
 def _parse_sumpy_or_kernel_object(
-    pde: Any,
-    dim: int | None,
-    params: Mapping[Any, float | complex] | None,
-) -> tuple[str | dict[tuple[int, ...], complex], int, dict[str, Any]]:
+    pde: Any, dim: int | None, params: Mapping[Any, float | complex] | None
+) -> tuple[str | _Terms, int, dict[str, Any]]:
     """Extract PDE terms or canonical vector family from a kernel object."""
-    cls_name = type(pde).__name__.lower()
-    k_dim = getattr(pde, "dim", dim)
-    extra: dict[str, Any] = {}
-
-    if "stokes" in cls_name:
-        d = _validate_dim(k_dim if k_dim is not None else 3)
-        mu_raw = (params or {}).get("mu", getattr(pde, "viscosity", 1.0))
-        extra["viscosity"] = float(np.real(mu_raw))
-        return "stokes", d, extra
-    if "navier" in cls_name or "elastic" in cls_name:
-        d = _validate_dim(k_dim if k_dim is not None else 3)
-        nu_raw = (params or {}).get("nu", 0.25)
-        extra["poisson_ratio"] = float(np.real(nu_raw))
-        return "navier", d, extra
-    if "maxwell" in cls_name:
-        d = _validate_dim(k_dim if k_dim is not None else 3)
-        k_raw = (params or {}).get("k", 1.0)
-        extra["k"] = float(np.real(k_raw))
-        return "maxwell", d, extra
-
-    diff_op = pde.get_pde_as_diff_op() if hasattr(pde, "get_pde_as_diff_op") else pde
-    if hasattr(diff_op, "eqs"):
-        import sympy as sp
-
-        eqs = diff_op.eqs
-        if len(eqs) != 1:
-            raise ValueError(
-                f"Scalar PDE extraction expects 1 equation, got {len(eqs)}"
-            )
-        subs_map: dict[Any, Any] = {}
-        if params:
-            for kp, vp in params.items():
-                subs_map[sp.Symbol(str(kp))] = vp
-                subs_map[kp] = vp
-        raw_terms: dict[tuple[int, ...], complex] = {}
-        for deriv_id, coeff_expr in eqs[0].items():
-            mi = tuple(int(bi) for bi in deriv_id.mi)
-            c_eval = coeff_expr
-            if subs_map and hasattr(c_eval, "subs"):
-                c_eval = c_eval.subs(subs_map)
-            raw_terms[mi] = raw_terms.get(mi, 0.0j) + complex(
-                _to_real_or_complex_scalar(c_eval)
-            )
-        inferred = int(getattr(diff_op, "dim", len(next(iter(raw_terms)))))
-        cleaned, d = _clean_terms_dict(raw_terms, dim=inferred)
-        return cleaned, d, extra
-
-    raise TypeError(f"Unsupported PDE/kernel object of type {type(pde).__name__}")
-
+    cn, pm, kd = type(pde).__name__.lower(), params or {}, getattr(pde, "dim", dim)
+    for tags, fam, pk, ak, dflt, ok in (
+        (("stokes",), "stokes", "mu", "viscosity", 1.0, "viscosity"),
+        (("navier", "elastic"), "navier", "nu", "", 0.25, "poisson_ratio"),
+        (("maxwell",), "maxwell", "k", "", 1.0, "k"),
+    ):
+        if any(t in cn for t in tags):
+            fb = getattr(pde, ak, dflt) if ak else dflt
+            return fam, _vdim(3 if kd is None else kd), {
+                ok: float(np.real(pm.get(pk, fb)))}
+    op = pde.get_pde_as_diff_op() if hasattr(pde, "get_pde_as_diff_op") else pde
+    if not hasattr(op, "eqs") or len(op.eqs) != 1:
+        raise ValueError(f"Unsupported PDE object {type(pde).__name__}")
+    subs, raw = _sympy_subs(pm), {}
+    for did, ce in op.eqs[0].items():
+        mi = tuple(int(bi) for bi in did.mi)
+        cv = ce.subs(subs) if subs and hasattr(ce, "subs") else ce
+        raw[mi] = raw.get(mi, 0.0j) + complex(_to_scalar(cv))
+    return (*_clean_terms_dict(
+        raw, dim=int(getattr(op, "dim", len(next(iter(raw)))))), {})
 
 def _parse_symbolic_expr_to_terms(
-    expr: Any,
-    dim: int | None,
-    diff_vars: Sequence[Any] | None,
+    expr: Any, dim: int | None, diff_vars: Sequence[Any] | None,
     params: Mapping[Any, float | complex] | None,
-) -> tuple[dict[tuple[int, ...], complex], int]:
+) -> tuple[_Terms, int]:
     """Parse a SymPy or Pymbolic polynomial into multi-index PDE terms."""
     import sympy as sp
 
-    sym_expr = expr
-    sym_vars: list[Any] | None = None
-
-    if not isinstance(sym_expr, sp.Basic):
+    se, mp = expr, None
+    if not isinstance(se, sp.Basic):
         try:
             from pymbolic.interop.sympy import PymbolicToSympyMapper
 
-            mapper = PymbolicToSympyMapper()
-            sym_expr = mapper(expr)
-            if diff_vars is not None:
-                sym_vars = [
-                    sp.Symbol(v)
-                    if isinstance(v, str)
-                    else (v if isinstance(v, sp.Basic) else mapper(v))
-                    for v in diff_vars
-                ]
+            mp = PymbolicToSympyMapper()
+            se = mp(expr)
         except Exception as exc:
-            raise TypeError(
-                f"Unsupported symbolic PDE expression of type {type(expr).__name__}"
-            ) from exc
-    elif diff_vars is not None:
-        sym_vars = [sp.Symbol(v) if isinstance(v, str) else v for v in diff_vars]
-
-    if params:
-        subs_dict: dict[Any, Any] = {}
-        for kp, vp in params.items():
-            subs_dict[sp.Symbol(str(kp))] = vp
-            if isinstance(kp, sp.Basic):
-                subs_dict[kp] = vp
-        sym_expr = sym_expr.subs(subs_dict)
-
-    if sym_vars is None:
-        free_by_name = {str(getattr(s, "name", s)): s for s in sym_expr.free_symbols}
-        candidate_groups: tuple[tuple[str, str, str], ...] = (
-            ("dx", "dy", "dz"),
-            ("xi_x", "xi_y", "xi_z"),
-            ("x", "y", "z"),
-        )
-        matched_group: tuple[str, str, str] | None = None
-        for grp in candidate_groups:
-            if any(nm in free_by_name for nm in grp):
-                matched_group = grp
-                break
-        if matched_group is None:
-            raise ValueError(
-                "Could not infer differential variables; pass diff_vars=(...) "
-                "or use (dx, dy[, dz]), (xi_x, xi_y[, xi_z]), or (x, y[, z])."
-            )
-        target_dim = dim
-        if target_dim is None:
-            target_dim = 3 if matched_group[2] in free_by_name else 2
-        d = _validate_dim(target_dim)
-        sym_vars = [
-            free_by_name.get(matched_group[i], sp.Symbol(matched_group[i]))
-            for i in range(d)
-        ]
-
-    d = _validate_dim(len(sym_vars))
-    expanded = sp.expand(sym_expr)
-    poly = sp.Poly(expanded, *sym_vars)
-    raw_terms: dict[tuple[int, ...], complex] = {}
-    for monom, coeff in poly.terms():
-        alpha = tuple(int(bi) for bi in monom)
-        raw_terms[alpha] = complex(_to_real_or_complex_scalar(coeff))
-    return _clean_terms_dict(raw_terms, dim=d)
-
+            raise TypeError(f"Unsupported PDE expr {type(expr).__name__}") from exc
+    se = se.subs(_sympy_subs(params)) if params else se
+    if diff_vars is not None:
+        sv = [sp.Symbol(v) if isinstance(v, str)
+              else (v if isinstance(v, sp.Basic) or mp is None else mp(v))
+              for v in diff_vars]
+    else:
+        fm = {str(getattr(s, "name", s)): s for s in se.free_symbols}
+        grp = next((g for g in (("dx", "dy", "dz"), ("xi_x", "xi_y", "xi_z"),
+                                ("x", "y", "z")) if any(n in fm for n in g)), None)
+        if grp is None:
+            raise ValueError("Cannot infer diff_vars; pass diff_vars=(...).")
+        d = _vdim((3 if grp[2] in fm else 2) if dim is None else dim)
+        sv = [fm.get(grp[i], sp.Symbol(grp[i])) for i in range(d)]
+    return _clean_terms_dict(
+        {tuple(int(b) for b in m): complex(_to_scalar(c))
+         for m, c in sp.Poly(sp.expand(se), *sv).terms()}, dim=_vdim(len(sv)))
 
 def _spd_sqrt_and_iso_check(
-    a_mat: np.ndarray,
-    *,
-    tol: float,
-) -> tuple[bool, np.ndarray | None, float, np.ndarray | None]:
-    """Check whether real symmetric *a_mat* is SPD and compute :math:`L = A^{1/2}`.
-
-    Returns ``(is_spd, l_mat, iso_scale, a_norm)`` where:
-
-    - ``is_spd`` is ``True`` iff *a_mat* is symmetric and strictly positive
-      definite (all eigenvalues ``> tol * max_eig``).
-    - If *a_mat* is isotropic (:math:`A = \\alpha I`), ``l_mat`` is ``None``,
-      ``iso_scale`` is :math:`\\alpha`, and ``a_norm`` is :math:`I`.
-    - Otherwise, ``iso_scale`` is ``1.0``, ``l_mat`` is the symmetric SPD square
-      root :math:`Q \\Lambda^{1/2} Q^T` satisfying :math:`L L^T = A`, and
-      ``a_norm`` is ``a_mat``.
-    """
+    a_mat: _Arr, *, tol: float
+) -> tuple[bool, _Arr | None, float]:
+    """Check whether symmetric *a_mat* is SPD and compute :math:`L=A^{1/2}`."""
     a_sym = 0.5 * (a_mat + a_mat.T)
     if float(np.max(np.abs(a_mat - a_sym))) > tol * max(
-        1.0, float(np.max(np.abs(a_mat)))
-    ):
-        return False, None, 1.0, None
-    eigvals, eigvecs = np.linalg.eigh(a_sym)
-    max_ev = float(np.max(eigvals))
-    min_ev = float(np.min(eigvals))
-    if max_ev <= 0.0 or min_ev <= tol * max_ev:
-        return False, None, 1.0, None
-
-    mean_ev = float(np.mean(eigvals))
-    if float(np.max(np.abs(a_sym - mean_ev * np.eye(a_mat.shape[0])))) <= (
-        tol * max_ev
-    ):
-        return True, None, mean_ev, np.eye(a_mat.shape[0], dtype=np.float64)
-
-    sqrt_ev = np.sqrt(eigvals)
-    l_mat = (eigvecs * sqrt_ev[None, :]) @ eigvecs.T
-    l_mat = 0.5 * (l_mat + l_mat.T)
-    return True, np.ascontiguousarray(l_mat, dtype=np.float64), 1.0, a_sym
-
+        1.0, float(np.max(np.abs(a_mat)))):
+        return False, None, 1.0
+    ev, vec = np.linalg.eigh(a_sym)
+    mx, mn, mev = float(np.max(ev)), float(np.min(ev)), float(np.mean(ev))
+    if mx <= 0.0 or mn <= tol * mx:
+        return False, None, 1.0
+    if float(np.max(np.abs(a_sym - mev * np.eye(a_mat.shape[0])))) <= tol * mx:
+        return True, None, mev
+    lm = (vec * np.sqrt(ev)[None]) @ vec.T
+    return True, np.ascontiguousarray(0.5 * (lm + lm.T)), 1.0
 
 def _compose_linear_poly(
-    terms: Mapping[tuple[int, ...], complex],
-    mat: np.ndarray,
-    shift: np.ndarray | None = None,
-) -> dict[tuple[int, ...], complex]:
-    """Compute exact multivariate polynomial
-    :math:`\\tilde{P}(\\tilde{\\boldsymbol{\\xi}}) =
-    P(M \\tilde{\\boldsymbol{\\xi}} + \\mathbf{s})`.
-    """
-    d = int(mat.shape[0])
-    s_vec = (
-        np.zeros(d, dtype=np.float64)
-        if shift is None
-        else np.asarray(shift, dtype=np.float64)
-    )
+    terms: _Terms, mat: _Arr, shift: _Arr | None = None
+) -> _Terms:
+    """Compute polynomial :math:`P(M\\tilde{\\boldsymbol{\\xi}}+\\mathbf{s})`."""
+    d, z = int(mat.shape[0]), (0,) * int(mat.shape[0])
 
-    # Precompute linear forms L_i(xi_tilde) = sum_j M[i, j] * xi_tilde_j + s[i]
-    lin_forms: list[dict[tuple[int, ...], complex]] = []
-    zero_mi = (0,) * d
-    for i in range(d):
-        lf: dict[tuple[int, ...], complex] = {}
-        if abs(s_vec[i]) > 0.0:
-            lf[zero_mi] = complex(s_vec[i])
-        for j in range(d):
-            if abs(mat[i, j]) > 0.0:
-                ej = tuple(1 if k == j else 0 for k in range(d))
-                lf[ej] = complex(mat[i, j])
-        lin_forms.append(lf)
-
-    def _mul_poly(
-        p1: dict[tuple[int, ...], complex], p2: dict[tuple[int, ...], complex]
-    ) -> dict[tuple[int, ...], complex]:
-        out: dict[tuple[int, ...], complex] = {}
+    def _mul(p1: _Terms, p2: _Terms) -> _Terms:
+        """Multiply two *d*-dimensional multi-index polynomials."""
+        out: _Terms = {}
         for a1, c1 in p1.items():
             for a2, c2 in p2.items():
-                key = tuple(a1[k] + a2[k] for k in range(d))
-                out[key] = out.get(key, 0.0j) + c1 * c2
+                k = tuple(a1[i] + a2[i] for i in range(d))
+                out[k] = out.get(k, 0.0j) + c1 * c2
         return out
 
-    # Cache powers of each linear form
-    max_exp = [max((a[i] for a in terms), default=0) for i in range(d)]
-    pow_cache: list[list[dict[tuple[int, ...], complex]]] = []
+    sv = np.zeros(d) if shift is None else np.asarray(shift, np.float64)
+    pows: list[list[_Terms]] = []
     for i in range(d):
-        pows: list[dict[tuple[int, ...], complex]] = [{zero_mi: 1.0 + 0.0j}]
-        for _ in range(max_exp[i]):
-            pows.append(_mul_poly(pows[-1], lin_forms[i]))
-        pow_cache.append(pows)
+        lf = {_ax(d, j, 1): complex(mat[i, j])
+              for j in range(d) if abs(mat[i, j]) > 0}
+        if abs(sv[i]) > 0.0:
+            lf[z] = complex(sv[i])
+        ps: list[_Terms] = [{z: 1.0 + 0.0j}]
+        for _ in range(max((a[i] for a in terms), default=0)):
+            ps.append(_mul(ps[-1], lf))
+        pows.append(ps)
+    res: _Terms = {}
+    for a, c in terms.items():
+        if abs(c) > 0.0:
+            tp: _Terms = {z: c}
+            for i, ai in enumerate(a):
+                tp = _mul(tp, pows[i][ai]) if ai > 0 else tp
+            for k, vc in tp.items():
+                res[k] = res.get(k, 0.0j) + vc
+    return res
 
-    result: dict[tuple[int, ...], complex] = {}
-    for alpha, coeff in terms.items():
-        if abs(coeff) == 0.0:
-            continue
-        term_poly: dict[tuple[int, ...], complex] = {zero_mi: coeff}
-        for i in range(d):
-            if alpha[i] > 0:
-                term_poly = _mul_poly(term_poly, pow_cache[i][alpha[i]])
-        for k_mi, v_c in term_poly.items():
-            result[k_mi] = result.get(k_mi, 0.0j) + v_c
-    return result
-
-
-def _norm_sq_power_poly(dim: int, j: int) -> dict[tuple[int, ...], float]:
+def _norm_sq_power_poly(dim: int, j: int) -> dict[_MI, float]:
     """Return exact expansion of :math:`(\\sum_{i=0}^{d-1} \\xi_i^2)^j`."""
-    out: dict[tuple[int, ...], float] = {}
-    fact_j = math.factorial(j)
     if dim == 2:
-        for k0 in range(j + 1):
-            k1 = j - k0
-            coeff = float(fact_j // (math.factorial(k0) * math.factorial(k1)))
-            out[(2 * k0, 2 * k1)] = coeff
-    else:
-        for k0 in range(j + 1):
-            for k1 in range(j - k0 + 1):
-                k2 = j - k0 - k1
-                coeff = float(
-                    fact_j
-                    // (math.factorial(k0) * math.factorial(k1) * math.factorial(k2))
-                )
-                out[(2 * k0, 2 * k1, 2 * k2)] = coeff
-    return out
-
+        return {(2 * k, 2 * (j - k)): float(math.comb(j, k)) for k in range(j + 1)}
+    return {(2 * k0, 2 * k1, 2 * (j - k0 - k1)):
+            float(math.comb(j, k0) * math.comb(j - k0, k1))
+            for k0 in range(j + 1) for k1 in range(j - k0 + 1)}
 
 def _cluster_roots(
-    roots: np.ndarray,
-    *,
-    poly_desc: np.ndarray | None = None,
-    tol: float = 1e-12,
-) -> tuple[tuple[complex, int], ...]:
-    """Cluster polynomial roots into ``(root, multiplicity)`` pairs.
-
-    When *poly_desc* (monic polynomial coefficients, highest degree first) is
-    provided, candidate merges and snap-to-zero simplifications are accepted
-    only when the reconstructed monic polynomial matches *poly_desc* within
-    ``max(10 * tol, 1e-11) * max(1, ||poly_desc||_inf)``.
-    """
+    roots: _Arr, *, poly_desc: _Arr | None = None, tol: float = 1e-12
+) -> _Roots:
+    """Cluster polynomial roots into ``(root, multiplicity)`` pairs."""
     if roots.size == 0:
         return ()
 
-    def _cluster_at(ctol: float) -> tuple[tuple[complex, int], ...]:
-        used = np.zeros(roots.size, dtype=bool)
-        clusters: list[tuple[complex, int]] = []
+    def _at(ct: float) -> _Roots:
+        """Group roots within relative tolerance *ct*."""
+        used, cl = np.zeros(roots.size, dtype=bool), []
         for i in range(roots.size):
-            if used[i]:
-                continue
-            used[i] = True
-            members = [complex(roots[i])]
-            scale = max(1.0, abs(roots[i]))
-            for j in range(i + 1, roots.size):
-                if not used[j] and abs(roots[j] - roots[i]) <= ctol * scale:
-                    used[j] = True
-                    members.append(complex(roots[j]))
-            mean_r = sum(members) / len(members)
-            re = 0.0 if abs(mean_r.real) <= ctol else float(mean_r.real)
-            im = 0.0 if abs(mean_r.imag) <= ctol else float(mean_r.imag)
-            clusters.append((complex(re, im), len(members)))
-        clusters.sort(key=lambda item: (abs(item[0]), item[0].real, item[0].imag))
-        return tuple(clusters)
+            if not used[i]:
+                mi = [j for j in range(i, roots.size) if not used[j]
+                      and abs(roots[j] - roots[i]) <= ct * max(1.0, abs(roots[i]))]
+                used[mi] = True
+                mr = complex(np.mean(roots[mi]))
+                cl.append((complex(0.0 if abs(mr.real) <= ct else mr.real,
+                                   0.0 if abs(mr.imag) <= ct else mr.imag), len(mi)))
+        return tuple(sorted(cl, key=lambda x: (abs(x[0]), x[0].real, x[0].imag)))
 
     if poly_desc is None:
-        return _cluster_at(max(tol, 1e-6))
-
-    poly_scale = max(1.0, float(np.max(np.abs(poly_desc))))
-    recon_tol = max(10.0 * tol, 1e-11) * poly_scale
-    for ctol in (1e-6, 1e-8, 1e-10, max(tol, 1e-12), 0.0):
-        cand = _cluster_at(ctol)
-        expanded = [r for r, mult in cand for _ in range(mult)]
-        recon = np.poly(expanded)
-        if float(np.max(np.abs(recon - poly_desc))) <= recon_tol:
+        return _at(max(tol, 1e-6))
+    rtol = max(10.0 * tol, 1e-11) * max(1.0, float(np.max(np.abs(poly_desc))))
+    for ct in (1e-6, 1e-8, 1e-10, max(tol, 1e-12), 0.0):
+        cand = _at(ct)
+        if float(np.max(np.abs(
+            np.poly([r for r, m in cand for _ in range(m)]) - poly_desc
+        ))) <= rtol:
             return cand
-    return _cluster_at(0.0)
+    return _at(0.0)
 
+def _reduce_2nd_order(
+    b_vec: _Arr, c_val: float, l_mat: _Arr | None, iso_sc: float, dim: int,
+    tol: float, prefix: str,
+) -> PDESymmetryResult:
+    """Apply affine/drift gauge reduction for a 2nd-order elliptic operator."""
+    b_t, c_n = ((b_vec / iso_sc, c_val / iso_sc) if l_mat is None
+                else (np.linalg.solve(l_mat, b_vec), c_val))
+    c_t, c_ref, bn = (
+        float(c_n - float(np.dot(b_t, b_t))), abs(c_n), float(np.linalg.norm(b_t)))
+    drift = (None if bn <= tol * max(1.0, math.sqrt(c_ref))
+             else np.ascontiguousarray(b_t, np.float64))
+    if abs(c_t) <= tol * max(1.0, c_ref, bn * bn):
+        fam: SymmetryFamily = "laplace"
+        c_eff, desc = 0.0, "Laplace"
+    elif c_t > 0.0:
+        fam, c_eff, desc = "helmholtz", c_t, f"Helmholtz (k={math.sqrt(c_t):.6g})"
+    else:
+        fam, c_eff, desc = "yukawa", c_t, f"Yukawa (kappa={math.sqrt(-c_t):.6g})"
+    return _mk(fam, dim, f"{prefix} -> {desc}.", affine=l_mat, drift=drift,
+               eff_k=c_eff)
 
 def _detect_second_order_scalar(
-    terms: dict[tuple[int, ...], complex],
-    dim: int,
-    *,
-    tol: float,
+    terms: _Terms, dim: int, *, tol: float
 ) -> PDESymmetryResult:
     """Classify a 2nd-order constant-coefficient scalar PDE."""
-    if any(abs(v.imag) > tol * max(1.0, abs(v.real)) for v in terms.values()):
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason=(
-                "Complex-coefficient 2nd-order PDE has no real SPD principal symbol."
-            ),
-        )
-
-    a_mat = np.zeros((dim, dim), dtype=np.float64)
-    b_vec = np.zeros(dim, dtype=np.float64)
-    c_val = 0.0
-
-    for alpha, coeff_c in terms.items():
-        coeff = float(coeff_c.real)
-        deg = sum(alpha)
+    if _has_imag(terms, tol):
+        return _mk("none", dim, "Complex 2nd-order PDE has no real SPD.")
+    a_mat, b_vec, c_val = np.zeros((dim, dim)), np.zeros(dim), 0.0
+    for alpha, cc in terms.items():
+        cf, deg = float(cc.real), sum(alpha)
         if deg == 2:
             nz = [i for i, a in enumerate(alpha) if a > 0]
             if len(nz) == 1:
-                i = nz[0]
-                a_mat[i, i] += coeff
+                a_mat[nz[0], nz[0]] += cf
             else:
-                i, j = nz[0], nz[1]
-                a_mat[i, j] += 0.5 * coeff
-                a_mat[j, i] += 0.5 * coeff
+                a_mat[nz[0], nz[1]] = a_mat[nz[1], nz[0]] = (
+                    a_mat[nz[0], nz[1]] + 0.5 * cf)
         elif deg == 1:
-            i = next(idx for idx, a in enumerate(alpha) if a == 1)
-            b_vec[i] += 0.5 * coeff
+            b_vec[alpha.index(1)] += 0.5 * cf
         elif deg == 0:
-            c_val += coeff
-
-    # Normalize overall sign so trace(A) > 0
+            c_val += cf
     if float(np.trace(a_mat)) < 0.0:
-        a_mat = -a_mat
-        b_vec = -b_vec
-        c_val = -c_val
-
-    is_spd, l_mat, iso_scale, a_norm = _spd_sqrt_and_iso_check(a_mat, tol=tol)
-    if not is_spd or a_norm is None:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason=(
-                "Principal 2nd-order symbol is not strictly positive definite "
-                "(non-elliptic)."
-            ),
-        )
-
-    if l_mat is None:
-        # Isotropic A = iso_scale * I: normalize PDE by dividing by iso_scale
-        b_tilde = b_vec / iso_scale
-        c_norm = c_val / iso_scale
-        c_tilde = float(c_norm - float(np.dot(b_tilde, b_tilde)))
-        c_ref = abs(c_norm)
-    else:
-        l_inv = np.linalg.inv(l_mat)
-        b_tilde = l_inv @ b_vec
-        c_tilde = float(c_val - float(np.dot(b_tilde, b_tilde)))
-        c_ref = abs(c_val)
-
-    b_norm_val = float(np.linalg.norm(b_tilde))
-    drift_out: np.ndarray | None = (
-        None
-        if b_norm_val <= tol * max(1.0, math.sqrt(c_ref))
-        else np.ascontiguousarray(b_tilde, dtype=np.float64)
-    )
-
-    c_scale = max(1.0, c_ref, b_norm_val * b_norm_val)
-    if abs(c_tilde) <= tol * c_scale:
-        family: SymmetryFamily = "laplace"
-        c_eff = 0.0
-        desc = "Laplace (c_tilde = 0)"
-    elif c_tilde > 0.0:
-        family = "helmholtz"
-        c_eff = c_tilde
-        desc = f"Helmholtz (k = {math.sqrt(c_tilde):.6g})"
-    else:
-        family = "yukawa"
-        c_eff = c_tilde
-        desc = f"Yukawa (kappa = {math.sqrt(-c_tilde):.6g})"
-
-    qualifiers: list[str] = []
-    if l_mat is not None:
-        qualifiers.append("anisotropic affine reduction")
-    if drift_out is not None:
-        qualifiers.append("exponential drift gauge")
-    suffix = f" via {', '.join(qualifiers)}" if qualifiers else ""
-    return PDESymmetryResult(
-        family=family,
-        dim=dim,
-        has_recurrence=True,
-        affine_matrix=l_mat,
-        drift_vector=drift_out,
-        effective_wavenumber=c_eff,
-        vector_components=1,
-        recommended_basis="recurrence",
-        reason=f"2nd-order elliptic PDE reduces to {desc}{suffix}.",
-    )
-
+        a_mat, b_vec, c_val = -a_mat, -b_vec, -c_val
+    ok, l_mat, iso_sc = _spd_sqrt_and_iso_check(a_mat, tol=tol)
+    return (_reduce_2nd_order(b_vec, c_val, l_mat, iso_sc, dim, tol, "2nd-order PDE")
+            if ok else _mk("none", dim, "Principal 2nd-order symbol is not SPD."))
 
 def _detect_higher_order_scalar(
-    terms: dict[tuple[int, ...], complex],
-    dim: int,
-    degree: int,
-    *,
-    tol: float,
+    terms: _Terms, dim: int, degree: int, *, tol: float
 ) -> PDESymmetryResult:
     """Classify a higher-order even-degree scalar PDE for affine isotropy."""
-    if degree < 4 or (degree & 1) != 0:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason=f"Scalar PDE of degree {degree} cannot be isotropic.",
-        )
-
-    if any(abs(v.imag) > tol * max(1.0, abs(v.real)) for v in terms.values()):
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason="Complex-coefficient higher-order PDE has no real SPD metric.",
-        )
-
-    m = degree // 2
-    max_coeff = max((abs(float(v.real)) for v in terms.values()), default=0.0)
-    if max_coeff == 0.0:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason="Higher-order operator is identically zero.",
-        )
-    real_terms = {
-        a: complex(float(v.real) / max_coeff, 0.0) for a, v in terms.items()
-    }
-
-    # Normalize overall sign using pure x_0^(2m) term
-    e0_key = tuple(degree if i == 0 else 0 for i in range(dim))
-    c_e0 = float(real_terms.get(e0_key, 0.0j).real)
-    if abs(c_e0) <= tol:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason="Principal higher-order symbol vanishes on coordinate axis.",
-        )
-    if c_e0 < 0.0:
-        real_terms = {a: -v for a, v in real_terms.items()}
-
-    # Extract candidate SPD metric A from P_{2m}(xi) = (xi^T A xi)^m
-    a_mat = np.zeros((dim, dim), dtype=np.float64)
+    if degree < 4 or (degree & 1) != 0 or _has_imag(terms, tol):
+        return _mk("none", dim, f"Degree {degree} or complex PDE unsupported.")
+    m, max_c = degree // 2, max((abs(v.real) for v in terms.values()), default=0.0)
+    if max_c == 0.0:
+        return _mk("none", dim, "Higher-order operator is identically zero.")
+    r_t = {a: complex(v.real / max_c, 0.0) for a, v in terms.items()}
+    a_mat = np.zeros((dim, dim))
     for i in range(dim):
-        ei_key = tuple(degree if k == i else 0 for k in range(dim))
-        ci = float(real_terms.get(ei_key, 0.0j).real)
+        ci = float(r_t.get(_ax(dim, i, degree), 0.0j).real)
+        if i == 0 and ci < -tol:
+            r_t, ci = {a: -v for a, v in r_t.items()}, -ci
         if ci <= tol:
-            return PDESymmetryResult(
-                family="none",
-                dim=dim,
-                has_recurrence=False,
-                affine_matrix=None,
-                drift_vector=None,
-                effective_wavenumber=None,
-                vector_components=1,
-                recommended_basis="legendre",
-                reason="Higher-order principal part is not positive along all axes.",
-            )
+            return _mk("none", dim, "Principal part not positive along axes.")
         a_mat[i, i] = ci ** (1.0 / m)
-
     for i in range(dim):
         for j in range(i + 1, dim):
-            key_ij = tuple(
-                (degree - 1) if k == i else (1 if k == j else 0) for k in range(dim)
-            )
-            key_ji = tuple(
-                (degree - 1) if k == j else (1 if k == i else 0) for k in range(dim)
-            )
-            c_ij = float(real_terms.get(key_ij, 0.0j).real)
-            c_ji = float(real_terms.get(key_ji, 0.0j).real)
-            est_ij = c_ij / (2.0 * m * (a_mat[i, i] ** (m - 1)))
-            est_ji = c_ji / (2.0 * m * (a_mat[j, j] ** (m - 1)))
-            scale_ij = max(1.0, abs(est_ij), abs(est_ji), a_mat[i, i], a_mat[j, j])
-            if abs(est_ij - est_ji) > 1e-8 * scale_ij:
-                return PDESymmetryResult(
-                    family="none",
-                    dim=dim,
-                    has_recurrence=False,
-                    affine_matrix=None,
-                    drift_vector=None,
-                    effective_wavenumber=None,
-                    vector_components=1,
-                    recommended_basis="legendre",
-                    reason="Principal symbol is not a power of a quadratic form.",
-                )
-            a_mat[i, j] = 0.5 * (est_ij + est_ji)
-            a_mat[j, i] = a_mat[i, j]
-
-    is_spd, l_mat, iso_scale, _ = _spd_sqrt_and_iso_check(a_mat, tol=tol)
-    if not is_spd:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason=(
-                "Extracted higher-order metric A is not strictly positive definite."
-            ),
-        )
-
-    # Map P(xi) -> P_tilde(xi_tilde) = P(L^{-T} xi_tilde)
-    if l_mat is None:
-        # Divide polynomial by iso_scale**m so leading coeff is 1
-        norm_factor = iso_scale**m
-        p_tilde = {a: v / norm_factor for a, v in real_terms.items()}
-    else:
-        l_inv_t = np.linalg.inv(l_mat).T
-        p_tilde = _compose_linear_poly(real_terms, l_inv_t)
-
-    # Optional exponential drift extraction from degree (2m - 1):
-    # if P_tilde(xi) = Q(||xi + b_tilde||^2), coeff of xi_i^{2m-1} is 2m * b_tilde_i
-    b_tilde = np.zeros(dim, dtype=np.float64)
-    for i in range(dim):
-        key_dm1 = tuple((degree - 1) if k == i else 0 for k in range(dim))
-        b_tilde[i] = float(p_tilde.get(key_dm1, 0.0j).real) / (2.0 * m)
-    if float(np.linalg.norm(b_tilde)) > tol:
-        p_tilde = _compose_linear_poly(
-            p_tilde, np.eye(dim, dtype=np.float64), shift=-b_tilde
-        )
-        drift_out: np.ndarray | None = np.ascontiguousarray(
-            b_tilde, dtype=np.float64
-        )
-    else:
-        drift_out = None
-
-    # Verify EVERY homogeneous component is strictly q_j * ||xi_tilde||^{2j}
-    max_coeff = max((abs(v) for v in p_tilde.values()), default=1.0)
-    check_tol = max(tol, 1e-10) * max_coeff
-    q_coeffs = np.zeros(m + 1, dtype=np.float64)  # q_coeffs[j] is coeff of s^j
-
+            e_ij = float(r_t.get(tuple((degree - 1) if k == i else int(k == j)
+                for k in range(dim)), 0.0j).real) / (2 * m * a_mat[i, i] ** (m - 1))
+            e_ji = float(r_t.get(tuple((degree - 1) if k == j else int(k == i)
+                for k in range(dim)), 0.0j).real) / (2 * m * a_mat[j, j] ** (m - 1))
+            if abs(e_ij - e_ji) > 1e-8 * max(
+                1.0, abs(e_ij), abs(e_ji), a_mat[i, i], a_mat[j, j]):
+                return _mk("none", dim, "Principal symbol not quadratic power.")
+            a_mat[i, j] = a_mat[j, i] = 0.5 * (e_ij + e_ji)
+    ok, l_mat, iso_sc = _spd_sqrt_and_iso_check(a_mat, tol=tol)
+    if not ok:
+        return _mk("none", dim, "Extracted higher-order metric A is not SPD.")
+    p_t = ({a: v / (iso_sc**m) for a, v in r_t.items()} if l_mat is None
+           else _compose_linear_poly(r_t, np.linalg.inv(l_mat).T))
+    b_t = np.array([float(p_t.get(_ax(dim, i, degree - 1), 0.0j).real) / (2 * m)
+                    for i in range(dim)])
+    drift = (np.ascontiguousarray(b_t, np.float64)
+             if float(np.linalg.norm(b_t)) > tol else None)
+    if drift is not None:
+        p_t = _compose_linear_poly(p_t, np.eye(dim), shift=-b_t)
+    ctol = max(tol, 1e-10) * max((abs(v) for v in p_t.values()), default=1.0)
+    q_c = np.array([float(p_t.get(_ax(dim, 0, 2 * j), 0.0j).real)
+                    for j in range(m + 1)])
+    q_c[np.abs(q_c) <= ctol] = 0.0
+    exp_d: dict[_MI, float] = {}
     for j in range(m + 1):
-        key_j = tuple(2 * j if k == 0 else 0 for k in range(dim))
-        q_coeffs[j] = float(p_tilde.get(key_j, 0.0j).real)
-
-    # Build expected isotropic polynomial sum_{j=0}^m q_j (sum xi_i^2)^j
-    expected: dict[tuple[int, ...], float] = {}
-    for j in range(m + 1):
-        if abs(q_coeffs[j]) <= check_tol:
-            q_coeffs[j] = 0.0
-            continue
-        for alpha, mult in _norm_sq_power_poly(dim, j).items():
-            expected[alpha] = expected.get(alpha, 0.0) + q_coeffs[j] * mult
-
-    all_keys = set(p_tilde.keys()) | set(expected.keys())
-    for alpha in all_keys:
-        diff = abs(p_tilde.get(alpha, 0.0j) - expected.get(alpha, 0.0))
-        if diff > check_tol:
-            return PDESymmetryResult(
-                family="none",
-                dim=dim,
-                has_recurrence=False,
-                affine_matrix=None,
-                drift_vector=None,
-                effective_wavenumber=None,
-                vector_components=1,
-                recommended_basis="legendre",
-                reason=(
-                    "Higher-order PDE is not rotationally invariant in the "
-                    "principal-symbol metric (anisotropic/competing metrics)."
-                ),
-            )
-
-    # Factor Q(s) = sum_{j=0}^m q_j s^j (highest degree first for np.roots)
-    poly_desc = q_coeffs[::-1].copy()
-    if abs(poly_desc[0]) <= check_tol:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason="Degenerate leading univariate polynomial Q(s).",
-        )
-    poly_desc /= poly_desc[0]
-    raw_roots = np.roots(poly_desc)
-    clustered = _cluster_roots(raw_roots, poly_desc=poly_desc, tol=tol)
-
-    root_tol = max(tol, 1e-10)
-    if len(clustered) == 1 and abs(clustered[0][0]) <= root_tol:
-        family: SymmetryFamily = "polyharmonic"
-        desc = f"polyharmonic Delta^{m}"
-    else:
-        # Verify evaluator supports every root (real roots, simple if nonzero)
-        unsupported_reason: str | None = None
-        for r_val, r_mult in clustered:
-            if abs(r_val.imag) > root_tol * max(1.0, abs(r_val.real)):
-                unsupported_reason = (
-                    f"Higher-order isotropic symbol has complex root {r_val!r} "
-                    "not supported by real Bessel recurrence."
-                )
-                break
-            if abs(r_val.real) > root_tol and r_mult > 1:
-                unsupported_reason = (
-                    f"Higher-order isotropic symbol has repeated nonzero root "
-                    f"({r_val.real:g}, mult={r_mult}) not supported by "
-                    "real Bessel recurrence."
-                )
-                break
-        if unsupported_reason is not None:
-            return PDESymmetryResult(
-                family="none",
-                dim=dim,
-                has_recurrence=False,
-                affine_matrix=None,
-                drift_vector=None,
-                effective_wavenumber=None,
-                vector_components=1,
-                recommended_basis="legendre",
-                reason=unsupported_reason,
-            )
-        family = "multi_helmholtz"
-        desc = f"multi-Helmholtz/screened operator of order {degree}"
-
-    qualifiers: list[str] = []
-    if l_mat is not None:
-        qualifiers.append("anisotropic affine reduction")
-    if drift_out is not None:
-        qualifiers.append("exponential drift gauge")
-    suffix = f" via {', '.join(qualifiers)}" if qualifiers else ""
-    return PDESymmetryResult(
-        family=family,
-        dim=dim,
-        has_recurrence=True,
-        affine_matrix=l_mat,
-        drift_vector=drift_out,
-        effective_wavenumber=clustered,
-        vector_components=1,
-        recommended_basis="recurrence",
-        reason=f"Higher-order PDE reduces to {desc}{suffix}.",
-    )
-
+        for a, mult in (_norm_sq_power_poly(dim, j).items() if q_c[j] != 0 else ()):
+            exp_d[a] = exp_d.get(a, 0.0) + q_c[j] * mult
+    if any(abs(p_t.get(a, 0.0j) - exp_d.get(a, 0.0)) > ctol
+           for a in (set(p_t) | set(exp_d))):
+        return _mk("none", dim, "Higher-order PDE not rotationally invariant.")
+    p_desc = q_c[::-1]
+    if abs(p_desc[0]) <= ctol:
+        return _mk("none", dim, "Degenerate leading polynomial Q(s).")
+    p_desc = p_desc / p_desc[0]
+    cl, rtol = _cluster_roots(np.roots(p_desc), poly_desc=p_desc, tol=tol), max(
+        tol, 1e-10)
+    if len(cl) == 1 and abs(cl[0][0]) <= rtol:
+        return _mk("polyharmonic", dim, f"Higher-order -> Delta^{m}.",
+                   affine=l_mat, drift=drift, eff_k=cl)
+    for rv, rm in cl:
+        if abs(rv.imag) > rtol * max(1.0, abs(rv.real)) or (
+            abs(rv.real) > rtol and rm > 1):
+            return _mk("none", dim, f"Unsupported root ({rv!r}, mult={rm}).")
+    return _mk("multi_helmholtz", dim, f"Higher-order -> multi-Helmholtz {degree}.",
+               affine=l_mat, drift=drift, eff_k=cl)
 
 def _detect_from_canonical_string(
-    name: str,
-    dim: int,
-    *,
-    k: float | None = None,
-    kappa: float | None = None,
-    polyharmonic_order: int = 2,
-    drift: Sequence[float] | None = None,
-    anisotropy: np.ndarray | None = None,
-    poisson_ratio: float = 0.25,
-    viscosity: float = 1.0,
-    tol: float = 1e-12,
+    name: str, dim: int, *, k: float | None = None, kappa: float | None = None,
+    polyharmonic_order: int = 2, drift: Sequence[float] | None = None,
+    anisotropy: _Arr | None = None, poisson_ratio: float = 0.25,
+    viscosity: float = 1.0, tol: float = 1e-12,
 ) -> PDESymmetryResult:
     """Resolve a canonical PDE family string into a :class:`PDESymmetryResult`."""
-    key = name.strip().lower().replace("-", "_").replace(" ", "_")
-    canon = _CANONICAL_STRING_ALIASES.get(key)
+    canon = _CANONICAL_STRING_ALIASES.get(
+        name.strip().lower().replace("-", "_").replace(" ", "_"))
     if canon is None:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason=f"Unknown canonical PDE name {name!r}; falling back to Legendre.",
-        )
-
-    l_mat: np.ndarray | None = None
-    iso_scale = 1.0
+        return _mk("none", dim, f"Unknown canonical PDE {name!r}.")
+    l_mat, iso_sc = None, 1.0
     if anisotropy is not None:
-        a_arr = np.asarray(anisotropy, dtype=np.float64)
+        a_arr = np.asarray(anisotropy, np.float64)
         if a_arr.shape != (dim, dim):
-            raise ValueError(
-                f"anisotropy must have shape {(dim, dim)}, got {a_arr.shape}"
-            )
-        is_spd, l_mat, iso_scale, _ = _spd_sqrt_and_iso_check(a_arr, tol=tol)
-        if not is_spd:
-            return PDESymmetryResult(
-                family="none",
-                dim=dim,
-                has_recurrence=False,
-                affine_matrix=None,
-                drift_vector=None,
-                effective_wavenumber=None,
-                vector_components=1,
-                recommended_basis="legendre",
-                reason="Provided anisotropy tensor is not strictly SPD.",
-            )
-
-    if canon == "laplace":
-        return PDESymmetryResult(
-            family="laplace",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=None,
-            effective_wavenumber=0.0,
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason="Canonical Laplace PDE admits exact solid-harmonic recurrence.",
-        )
-
-    if canon == "helmholtz":
-        k_val = 1.0 if k is None else float(k)
-        if k_val < 0.0:
-            raise ValueError(f"Helmholtz wavenumber k must be >= 0, got {k_val!r}")
-        if k_val <= tol:
-            return PDESymmetryResult(
-                family="laplace",
-                dim=dim,
-                has_recurrence=True,
-                affine_matrix=l_mat,
-                drift_vector=None,
-                effective_wavenumber=0.0,
-                vector_components=1,
-                recommended_basis="recurrence",
-                reason="Helmholtz with k = 0 reduces to Laplace.",
-            )
-        c_eff_h = (k_val * k_val) / iso_scale if l_mat is None else (k_val * k_val)
-        return PDESymmetryResult(
-            family="helmholtz",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=None,
-            effective_wavenumber=c_eff_h,
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason=(
-                f"Canonical Helmholtz PDE (k={math.sqrt(c_eff_h):g}) admits "
-                "Bessel-harmonic recurrence."
-            ),
-        )
-
-    if canon == "yukawa":
-        kap = 1.0 if kappa is None else float(kappa)
-        if kap < 0.0:
-            raise ValueError(f"Yukawa kappa must be >= 0, got {kap!r}")
-        if kap <= tol:
-            return PDESymmetryResult(
-                family="laplace",
-                dim=dim,
-                has_recurrence=True,
-                affine_matrix=l_mat,
-                drift_vector=None,
-                effective_wavenumber=0.0,
-                vector_components=1,
-                recommended_basis="recurrence",
-                reason="Yukawa with kappa = 0 reduces to Laplace.",
-            )
-        c_eff_y = -((kap * kap) / iso_scale if l_mat is None else (kap * kap))
-        return PDESymmetryResult(
-            family="yukawa",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=None,
-            effective_wavenumber=c_eff_y,
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason=(
-                f"Canonical Yukawa PDE (kappa={math.sqrt(-c_eff_y):g}) admits "
-                "modified-Bessel recurrence."
-            ),
-        )
-
-    if canon == "convection_diffusion":
-        if drift is None:
-            b_raw = np.zeros(dim, dtype=np.float64)
-            b_raw[0] = 1.0
-        else:
-            b_raw = np.asarray(drift, dtype=np.float64)
+            raise ValueError(f"anisotropy must have shape {(dim, dim)}")
+        ok, l_mat, iso_sc = _spd_sqrt_and_iso_check(a_arr, tol=tol)
+        if not ok:
+            return _mk("none", dim, "Anisotropy tensor is not strictly SPD.")
+    if canon in ("laplace", "helmholtz", "yukawa", "convection_diffusion"):
+        b_raw, c0 = np.zeros(dim, np.float64), 0.0
+        if canon in ("helmholtz", "yukawa"):
+            val = float(1.0 if (p0 := k if canon == "helmholtz" else kappa) is None
+                        else p0)
+            if val < 0.0:
+                raise ValueError(f"{canon} param must be >= 0, got {val!r}")
+            c0 = (val * val) if canon == "helmholtz" else -(val * val)
+        elif canon == "convection_diffusion":
+            b_raw = (np.eye(1, dim)[0] if drift is None
+                     else np.asarray(drift, float))
             if b_raw.shape != (dim,):
-                raise ValueError(f"drift must have length {dim}, got {b_raw.shape}")
-        c_zero = 0.0
-        if k is not None:
-            c_zero = float(k) ** 2
-        elif kappa is not None:
-            c_zero = -(float(kappa) ** 2)
-        if l_mat is None:
-            b_tilde = b_raw / iso_scale
-            c_tilde = float((c_zero / iso_scale) - float(np.dot(b_tilde, b_tilde)))
-        else:
-            b_tilde = np.linalg.solve(l_mat, b_raw)
-            c_tilde = float(c_zero - float(np.dot(b_tilde, b_tilde)))
-        drift_out = (
-            None
-            if float(np.linalg.norm(b_tilde)) <= tol
-            else np.ascontiguousarray(b_tilde, dtype=np.float64)
-        )
-        if abs(c_tilde) <= tol:
-            fam: SymmetryFamily = "laplace"
-            c_eff = 0.0
-        elif c_tilde > 0.0:
-            fam = "helmholtz"
-            c_eff = c_tilde
-        else:
-            fam = "yukawa"
-            c_eff = c_tilde
-        return PDESymmetryResult(
-            family=fam,
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=drift_out,
-            effective_wavenumber=c_eff,
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason=(
-                f"Convection-diffusion reduces to {fam} via exponential drift gauge."
-            ),
-        )
-
-    if canon == "biharmonic":
-        return PDESymmetryResult(
-            family="polyharmonic",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=None,
-            effective_wavenumber=((0.0 + 0.0j, 2),),
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason="Biharmonic PDE admits Almansi-Jacobi L2(B^d) recurrence.",
-        )
-
-    if canon == "polyharmonic":
-        m_ord = int(polyharmonic_order)
+                raise ValueError(f"drift must have length {dim}")
+            c0 = ((float(k) ** 2) if k is not None
+                  else (-(float(kappa) ** 2) if kappa is not None else 0.0))
+        return _reduce_2nd_order(b_raw, c0, l_mat, iso_sc, dim, tol, f"PDE {canon}")
+    if canon in ("biharmonic", "polyharmonic"):
+        m_ord = 2 if canon == "biharmonic" else int(polyharmonic_order)
         if m_ord < 1:
             raise ValueError(f"polyharmonic_order must be >= 1, got {m_ord!r}")
-        if m_ord == 1:
-            return PDESymmetryResult(
-                family="laplace",
-                dim=dim,
-                has_recurrence=True,
-                affine_matrix=l_mat,
-                drift_vector=None,
-                effective_wavenumber=0.0,
-                vector_components=1,
-                recommended_basis="recurrence",
-                reason="Polyharmonic order 1 is Laplace.",
-            )
-        return PDESymmetryResult(
-            family="polyharmonic",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=None,
-            effective_wavenumber=((0.0 + 0.0j, m_ord),),
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason=(
-                f"Polyharmonic Delta^{m_ord} admits Almansi-Jacobi L2(B^d) "
-                "recurrence."
-            ),
-        )
-
+        return (_mk("laplace", dim, "Delta^1.", affine=l_mat, eff_k=0.0)
+                if m_ord == 1 else _mk("polyharmonic", dim, f"Delta^{m_ord}.",
+                                       affine=l_mat, eff_k=((0.0j, m_ord),)))
     if canon == "screened_biharmonic":
         kap = 1.0 if kappa is None else float(kappa)
         if kap <= tol:
-            return PDESymmetryResult(
-                family="polyharmonic",
-                dim=dim,
-                has_recurrence=True,
-                affine_matrix=l_mat,
-                drift_vector=None,
-                effective_wavenumber=((0.0 + 0.0j, 2),),
-                vector_components=1,
-                recommended_basis="recurrence",
-                reason="Screened biharmonic with kappa=0 reduces to biharmonic.",
-            )
-        root_sb = (kap * kap) / iso_scale if l_mat is None else (kap * kap)
-        return PDESymmetryResult(
-            family="multi_helmholtz",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=l_mat,
-            drift_vector=None,
-            effective_wavenumber=((0.0 + 0.0j, 1), (complex(root_sb, 0.0), 1)),
-            vector_components=1,
-            recommended_basis="recurrence",
-            reason=(
-                f"Screened biharmonic (kappa={kap:g}) decomposes into "
-                "Laplace + Yukawa recurrences."
-            ),
-        )
-
+            return _mk("polyharmonic", dim, "Zero-kappa screened biharmonic.",
+                       affine=l_mat, eff_k=((0.0j, 2),))
+        rsb = (kap * kap) / (iso_sc if l_mat is None else 1.0)
+        return _mk("multi_helmholtz", dim, f"Screened biharmonic ({kap:g}).",
+                   affine=l_mat, eff_k=((0.0j, 1), (complex(rsb, 0.0), 1)))
     if canon == "stokes":
         if viscosity <= 0.0:
             raise ValueError(f"Stokes viscosity must be > 0, got {viscosity!r}")
-        return PDESymmetryResult(
-            family="stokes",
-            dim=dim,
-            has_recurrence=True,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=dim + 1,
-            recommended_basis="recurrence",
-            reason=("2D Goursat" if dim == 2 else "3D Lamb 3-potential")
-            + " Stokes recurrence basis (velocity + pressure).",
-            viscosity=float(viscosity),
-        )
-
-    if canon == "navier":
-        if dim != 3:
-            return PDESymmetryResult(
-                family="none",
-                dim=dim,
-                has_recurrence=False,
-                affine_matrix=None,
-                drift_vector=None,
-                effective_wavenumber=None,
-                vector_components=dim,
-                recommended_basis="legendre",
-                reason=(
-                    "Papkovich-Neuber / Lamb Navier recurrence is implemented "
-                    "for 3D."
-                ),
-            )
-        if not (-1.0 < poisson_ratio < 0.5):
-            raise ValueError(
-                f"Poisson ratio must satisfy -1 < nu < 0.5, got {poisson_ratio!r}"
-            )
-        return PDESymmetryResult(
-            family="navier",
-            dim=3,
-            has_recurrence=True,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=3,
-            recommended_basis="recurrence",
-            reason=(
-                f"3D Navier elasticity (nu={poisson_ratio:g}) admits "
-                "Papkovich-Neuber / Lamb recurrence."
-            ),
-            poisson_ratio=float(poisson_ratio),
-        )
-
-    # canon == "maxwell"
+        return _mk("stokes", dim, f"{dim}D Stokes.", vec=dim + 1,
+                   mu=float(viscosity))
     if dim != 3:
-        return PDESymmetryResult(
-            family="none",
-            dim=dim,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=dim,
-            recommended_basis="legendre",
-            reason="Debye vector spherical wave recurrence for Maxwell is 3D.",
-        )
-    k_val = 1.0 if k is None else float(k)
-    if k_val < 0.0:
-        raise ValueError(f"Maxwell wavenumber k must be >= 0, got {k_val!r}")
-    return PDESymmetryResult(
-        family="maxwell",
-        dim=3,
-        has_recurrence=True,
-        affine_matrix=None,
-        drift_vector=None,
-        effective_wavenumber=k_val,
-        vector_components=3,
-        recommended_basis="recurrence",
-        reason=(
-            f"3D time-harmonic Maxwell (k={k_val:g}) admits Debye M/N recurrence."
-        ),
-    )
-
+        return _mk("none", dim, f"{canon} is 3D-only.", vec=dim)
+    if canon == "navier":
+        if not (-1.0 < poisson_ratio < 0.5):
+            raise ValueError(f"Poisson ratio out of (-1, 0.5): {poisson_ratio!r}")
+        return _mk("navier", 3, f"3D Navier ({poisson_ratio:g}).",
+                   vec=3, nu=float(poisson_ratio))
+    kv = 1.0 if k is None else float(k)
+    if kv < 0.0:
+        raise ValueError(f"Maxwell k must be >= 0, got {kv!r}")
+    return _mk("maxwell", 3, f"3D Maxwell (k={kv:g}).", eff_k=kv, vec=3)
 
 def detect_pde_symmetry(
-    pde: Any,
-    *,
-    dim: int | None = None,
-    diff_vars: Sequence[Any] | None = None,
-    params: Mapping[Any, float | complex] | None = None,
-    k: float | None = None,
-    kappa: float | None = None,
-    polyharmonic_order: int = 2,
-    drift: Sequence[float] | None = None,
-    anisotropy: np.ndarray | None = None,
-    poisson_ratio: float = 0.25,
-    viscosity: float = 1.0,
-    tol: float = 1e-12,
+    pde: Any, *, dim: int | None = None, diff_vars: Sequence[Any] | None = None,
+    params: Mapping[Any, float | complex] | None = None, k: float | None = None,
+    kappa: float | None = None, polyharmonic_order: int = 2,
+    drift: Sequence[float] | None = None, anisotropy: _Arr | None = None,
+    poisson_ratio: float = 0.25, viscosity: float = 1.0, tol: float = 1e-12,
 ) -> PDESymmetryResult:
-    """Detect rotational/affine-gauge PDE symmetry and recurrence reduction.
-
-    Parameters
-    ----------
-    pde:
-        One of:
-
-        - A canonical string (``"laplace"``, ``"helmholtz"``, ``"yukawa"``,
-          ``"biharmonic"``, ``"screened_biharmonic"``, ``"polyharmonic"``,
-          ``"stokes"``, ``"navier"``, ``"maxwell"``,
-          ``"convection_diffusion"``).
-        - A multi-index polynomial dict ``{(alpha_0, ..., alpha_{d-1}): coeff}``
-          representing :math:`P(\\partial) u = \\sum_\\alpha c_\\alpha
-          \\partial^\\alpha u = 0`.
-        - A SymPy or Pymbolic polynomial expression in ``(dx, dy[, dz])``,
-          ``(xi_x, xi_y[, xi_z])``, ``(x, y[, z])``, or explicit *diff_vars*.
-        - A :mod:`sumpy` or :mod:`volumential` kernel object.
-    dim:
-        Spatial dimension (``2`` or ``3``). Inferred from *pde* when omitted
-        (defaults to ``3`` for canonical strings).
-    diff_vars:
-        Explicit differential variable tuple for SymPy/Pymbolic expressions.
-    params:
-        Numeric parameter substitutions for symbolic expressions or kernels.
-    k:
-        Wavenumber for canonical ``"helmholtz"`` or ``"maxwell"`` strings.
-    kappa:
-        Screening parameter for ``"yukawa"`` or ``"screened_biharmonic"``.
-    polyharmonic_order:
-        Order :math:`m` for canonical ``"polyharmonic"`` (:math:`\\Delta^m`).
-    drift:
-        Drift vector :math:`\\mathbf{b}` for ``"convection_diffusion"``.
-    anisotropy:
-        Optional SPD diffusion matrix :math:`A` for canonical scalar strings.
-    poisson_ratio:
-        Poisson ratio :math:`\\nu` for 3D ``"navier"``.
-    viscosity:
-        Dynamic viscosity :math:`\\mu` for ``"stokes"``.
-    tol:
-        Numerical tolerance for symmetry and SPD checks.
-
-    Returns
-    -------
-    PDESymmetryResult
-        Typed classification, affine/gauge transformation parameters, and basis
-        recommendation.
-    """
+    """Detect rotational/affine-gauge PDE symmetry and recurrence reduction."""
     if isinstance(pde, PDESymmetryResult):
         return pde
-
+    skw: dict[str, Any] = {
+        "k": k, "kappa": kappa, "polyharmonic_order": polyharmonic_order,
+        "drift": drift, "anisotropy": anisotropy, "poisson_ratio": poisson_ratio,
+        "viscosity": viscosity, "tol": tol}
     if isinstance(pde, str):
-        d = _validate_dim(3 if dim is None else dim)
-        return _detect_from_canonical_string(
-            pde,
-            d,
-            k=k,
-            kappa=kappa,
-            polyharmonic_order=polyharmonic_order,
-            drift=drift,
-            anisotropy=anisotropy,
-            poisson_ratio=poisson_ratio,
-            viscosity=viscosity,
-            tol=tol,
-        )
-
+        return _detect_from_canonical_string(pde, _vdim(3 if dim is None else dim),
+                                             **skw)
     if isinstance(pde, Mapping):
         terms, d = _clean_terms_dict(pde, dim=dim, tol=tol)
-    elif (
-        hasattr(pde, "get_pde_as_diff_op")
-        or hasattr(pde, "eqs")
-        or (
-            any(
-                tag in type(pde).__name__.lower()
-                for tag in ("stokes", "navier", "elastic", "maxwell")
-            )
-            and not hasattr(pde, "free_symbols")
-        )
-    ):
-        parsed, d, extra = _parse_sumpy_or_kernel_object(pde, dim, params)
+    elif (hasattr(pde, "get_pde_as_diff_op") or hasattr(pde, "eqs")
+          or (any(t in type(pde).__name__.lower()
+                  for t in ("stokes", "navier", "elastic", "maxwell"))
+              and not hasattr(pde, "free_symbols"))):
+        parsed, d, ex = _parse_sumpy_or_kernel_object(pde, dim, params)
         if isinstance(parsed, str):
-            return _detect_from_canonical_string(
-                parsed,
-                d,
-                k=extra.get("k", k),
-                kappa=kappa,
-                poisson_ratio=extra.get("poisson_ratio", poisson_ratio),
-                viscosity=extra.get("viscosity", viscosity),
-                tol=tol,
-            )
+            return _detect_from_canonical_string(parsed, d, **{**skw, **ex})
         terms = parsed
     else:
         terms, d = _parse_symbolic_expr_to_terms(pde, dim, diff_vars, params)
-
     if not terms:
-        return PDESymmetryResult(
-            family="none",
-            dim=d,
-            has_recurrence=False,
-            affine_matrix=None,
-            drift_vector=None,
-            effective_wavenumber=None,
-            vector_components=1,
-            recommended_basis="legendre",
-            reason="Zero PDE operator has no elliptic recurrence.",
-        )
-
-    degree = max(sum(alpha) for alpha in terms)
-    if degree == 2:
+        return _mk("none", d, "Zero PDE operator has no elliptic recurrence.")
+    deg = max(sum(a) for a in terms)
+    if deg == 2:
         return _detect_second_order_scalar(terms, d, tol=tol)
-    if degree >= 4 and (degree & 1) == 0:
-        return _detect_higher_order_scalar(terms, d, degree, tol=tol)
-
-    return PDESymmetryResult(
-        family="none",
-        dim=d,
-        has_recurrence=False,
-        affine_matrix=None,
-        drift_vector=None,
-        effective_wavenumber=None,
-        vector_components=1,
-        recommended_basis="legendre",
-        reason=(
-            f"Scalar PDE of degree {degree} does not admit rotational recurrence."
-        ),
-    )
-
+    if deg >= 4 and (deg & 1) == 0:
+        return _detect_higher_order_scalar(terms, d, deg, tol=tol)
+    return _mk("none", d, f"Degree {deg} PDE has no rotational recurrence.")
 
 def select_pde_basis(
-    pde: Any,
-    order: int,
-    dim: int = 3,
-    domain: DomainChoice = "cube",
-    tol: float = 1e-12,
-    **kwargs: Any,
+    pde: Any, order: int, dim: int = 3, domain: DomainChoice = "cube",
+    tol: float = 1e-12, **kwargs: Any,
 ) -> BasisChoice:
-    """Select ``"recurrence"`` vs ``"legendre"`` basis for a PDE and order.
-
-    Returns ``"recurrence"`` when :func:`detect_pde_symmetry` finds an exact
-    recurrence reduction and either ``domain == "ball"``, ``dim == 2``, or
-    ``order <= 36`` (above which cube-corner conditioning favors orthonormal
-    Legendre); otherwise returns ``"legendre"``.
-    """
+    """Select ``"recurrence"`` vs ``"legendre"`` basis for a PDE and order."""
     p = int(order)
-    if p < 0:
-        raise ValueError(f"order must be >= 0, got {order!r}")
-    if domain not in ("cube", "ball"):
-        raise ValueError(f"domain must be 'cube' or 'ball', got {domain!r}")
+    if p < 0 or domain not in ("cube", "ball"):
+        raise ValueError(f"Invalid order={order!r} or domain={domain!r}")
     sym = detect_pde_symmetry(pde, dim=dim, tol=tol, **kwargs)
-    if sym.has_recurrence and (domain == "ball" or sym.dim == 2 or p <= 36):
-        return "recurrence"
-    return "legendre"
-
+    return ("recurrence" if sym.has_recurrence
+            and (domain == "ball" or sym.dim == 2 or p <= 36) else "legendre")
 
 __all__ = [
-    "BasisChoice",
-    "DomainChoice",
-    "PDESymmetryResult",
-    "SymmetryFamily",
-    "detect_pde_symmetry",
-    "select_pde_basis",
+    "BasisChoice", "DomainChoice", "PDESymmetryResult",
+    "SymmetryFamily", "detect_pde_symmetry", "select_pde_basis",
 ]

@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Single-``cc`` :class:`~loopty.StageBundle` compiler & facade for universal TS.
-
-Compiles all 12 non-polyhedral target-specific and shared-ball Loopty kernels
-into one disk-cached shared library (zero raw C99, zero
-``AOTExternalCModule``, OpenMP thread control via
-:func:`loopty.runtime.set_num_threads`) and exposes a drop-in callable facade
-matching the legacy ``load_universal_ts_aot_helpers()`` interface.
-"""
+"""Single-``cc`` :class:`~loopty.StageBundle` compiler & facade for universal TS."""
 
 from __future__ import annotations
 
@@ -30,289 +23,301 @@ from volumential.fmm._universal_ts_kernels._ts_nonpoly import (
     ts_auto_zonal_scalar_3d_knl,
     ts_auto_zonal_vector_3d_knl,
     ts_helmholtz_3d_knl,
-    ts_modified_biharmonic_3d_knl,
     ts_yukawa_3d_knl,
 )
 
 
-_DUMMY_F64_1D: np.ndarray = np.zeros(1, dtype=np.float64)
-_DUMMY_F64_2D: np.ndarray = np.zeros((1, 3), dtype=np.float64)
-_DUMMY_I32_1D: np.ndarray = np.zeros(2, dtype=np.int32)
-_DUMMY_F64_1D.setflags(write=False)
-_DUMMY_F64_2D.setflags(write=False)
-_DUMMY_I32_1D.setflags(write=False)
+_DUMMY_F64_1D = np.zeros(1, dtype=np.float64)
+_DUMMY_F64_2D = np.zeros((1, 3), dtype=np.float64)
+_DUMMY_I32_1D = np.zeros(2, dtype=np.int32)
+for _a in (_DUMMY_F64_1D, _DUMMY_F64_2D, _DUMMY_I32_1D):
+    _a.setflags(write=False)
 
-_BUNDLE_EXTRA_CFLAGS: tuple[str, ...] = (
+_BUNDLE_EXTRA_CFLAGS = (
     "-fno-wrapv",
     "-ffp-contract=fast",
     "-fno-math-errno",
     "-fno-trapping-math",
 )
-
 _BUNDLE_LOCK = threading.Lock()
 _BUNDLE_STATE: dict[str, Any] = {"initialized": False, "handle": None}
+_STAGE_KNLS: dict[str, Any] = {
+    "ts_yukawa_3d": ts_yukawa_3d_knl,
+    "ts_helmholtz_3d": ts_helmholtz_3d_knl,
+    "ts_auto_zonal_scalar_3d": ts_auto_zonal_scalar_3d_knl,
+    "ts_auto_zonal_vector_3d": ts_auto_zonal_vector_3d_knl,
+    "sb_laplace_3d": sb_laplace_3d_knl,
+    "sb_yukawa_3d": sb_yukawa_3d_knl,
+    "sb_helmholtz_3d": sb_helmholtz_3d_knl,
+    "sb_biharmonic_3d": sb_biharmonic_3d_knl,
+    "sb_elasticity_3d": sb_elasticity_3d_knl,
+    "sb_fractional_laplacian_3d": sb_fractional_laplacian_3d_knl,
+    "sb_auto_zonal_scalar_3d": sb_auto_zonal_scalar_3d_knl,
+}
 
 
-def _as_f64_1d(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
+def _f1(arr: np.ndarray) -> np.ndarray:
+    """Return contiguous 1D ``float64`` view."""
+    return np.ascontiguousarray(arr, dtype=np.float64).ravel()
+
+
+def _f3(arr: np.ndarray) -> np.ndarray:
+    """Return contiguous ``(N, 3)`` ``float64`` view."""
+    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1, 3)
+
+
+def _i1(arr: np.ndarray) -> np.ndarray:
+    """Return contiguous 1D ``int32`` view."""
+    return np.ascontiguousarray(arr, dtype=np.int32).ravel()
+
+
+def _opt_f1(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
     """Return ``(present_flag, contiguous_1d_float64)`` for optional array."""
-    if arr is None:
-        return 0, _DUMMY_F64_1D
-    return 1, np.ascontiguousarray(arr, dtype=np.float64).ravel()
+    return (0, _DUMMY_F64_1D) if arr is None else (1, _f1(arr))
 
 
-def _as_f64_n3(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
+def _opt_f3(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
     """Return ``(present_flag, contiguous_N_by_3_float64)`` for optional array."""
-    if arr is None:
-        return 0, _DUMMY_F64_2D
-    return 1, np.ascontiguousarray(arr, dtype=np.float64).reshape(-1, 3)
+    return (0, _DUMMY_F64_2D) if arr is None else (1, _f3(arr))
 
 
-def _as_i32_1d(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
+def _opt_i1(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
     """Return ``(present_flag, contiguous_1d_int32)`` for optional array."""
-    if arr is None:
-        return 0, _DUMMY_I32_1D
-    return 1, np.ascontiguousarray(arr, dtype=np.int32).ravel()
-
-
-def _eff_threads(n_threads: int, n_balls: int) -> int:
-    """Resolve effective OpenMP thread count matching legacy ``if`` clause."""
-    nt = max(1, int(n_threads))
-    return nt if (nt > 1 and int(n_balls) >= 2) else 1
+    return (0, _DUMMY_I32_1D) if arr is None else (1, _i1(arr))
 
 
 def _build_uts_stage_bundle() -> Any:
     """Compile all 12 checked Loopty non-polyhedral UTS kernels in 1 ``cc`` call."""
     waive = "balls b write disjoint [tgt_offsets[b], tgt_offsets[b+1]) slices"
     stages = {
-        "ts_yukawa_3d": Schedule(ts_yukawa_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "ts_helmholtz_3d": Schedule(ts_helmholtz_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "ts_modified_biharmonic_3d": Schedule(
-            ts_modified_biharmonic_3d_knl
-        ).parallelize_disjoint("b", waive_reason=waive),
-        "ts_auto_zonal_scalar_3d": Schedule(
-            ts_auto_zonal_scalar_3d_knl
-        ).parallelize_disjoint("b", waive_reason=waive),
-        "ts_auto_zonal_vector_3d": Schedule(
-            ts_auto_zonal_vector_3d_knl
-        ).parallelize_disjoint("b", waive_reason=waive),
-        "sb_laplace_3d": Schedule(sb_laplace_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "sb_yukawa_3d": Schedule(sb_yukawa_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "sb_helmholtz_3d": Schedule(sb_helmholtz_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "sb_biharmonic_3d": Schedule(sb_biharmonic_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "sb_elasticity_3d": Schedule(sb_elasticity_3d_knl).parallelize_disjoint(
-            "b", waive_reason=waive
-        ),
-        "sb_fractional_laplacian_3d": Schedule(
-            sb_fractional_laplacian_3d_knl
-        ).parallelize_disjoint("b", waive_reason=waive),
-        "sb_auto_zonal_scalar_3d": Schedule(
-            sb_auto_zonal_scalar_3d_knl
-        ).parallelize_disjoint("b", waive_reason=waive),
+        n: Schedule(k).parallelize_disjoint("b", waive_reason=waive)
+        for n, k in _STAGE_KNLS.items()
     }
     for omp, native in ((True, True), (False, True), (False, False)):
         try:
-            bundle = StageBundle(
+            return StageBundle(
                 stages,
-                name="volumential_uts_v020",
+                name="volumential_uts_v021",
                 openmp=omp,
                 opt_level=3,
                 native=native,
                 extra_flags=_BUNDLE_EXTRA_CFLAGS,
                 cache=True,
-            )
-            return bundle.compile()
+                compose_inner_contracts=True,
+            ).compile()
         except Exception:
             continue
     return None
 
 
+def _pack_scalar_tail(
+    centers: np.ndarray,
+    sources: np.ndarray,
+    charges: np.ndarray | None,
+    normals: np.ndarray | None,
+    dipoles: np.ndarray | None,
+    src_offsets: np.ndarray | None,
+    targets: np.ndarray,
+    tgt_offsets: np.ndarray,
+    out: np.ndarray,
+) -> tuple[int, int, int, tuple[Any, ...]]:
+    """Pack shared scalar source/target/dipole arguments."""
+    hc, q_arr = _opt_f1(charges)
+    hn, n_arr = _opt_f3(normals)
+    hd_a, d_arr = _opt_f1(dipoles)
+    uso, soff = _opt_i1(src_offsets)
+    return (
+        hc,
+        (1 if (hn and hd_a) else 0),
+        uso,
+        (
+            _f3(centers),
+            _f3(sources),
+            q_arr,
+            n_arr,
+            d_arr,
+            soff,
+            _f3(targets),
+            _i1(tgt_offsets),
+            out,
+        ),
+    )
+
+
+def _pack_vec_tail(
+    centers: np.ndarray,
+    sources: np.ndarray,
+    forces: np.ndarray,
+    src_offsets: np.ndarray | None,
+    targets: np.ndarray,
+    tgt_offsets: np.ndarray,
+    out: np.ndarray,
+) -> tuple[int, tuple[Any, ...]]:
+    """Pack shared vector source/target/force arguments."""
+    uso, soff = _opt_i1(src_offsets)
+    return uso, (
+        _f3(centers),
+        _f3(sources),
+        _f3(forces),
+        soff,
+        _f3(targets),
+        _i1(tgt_offsets),
+        out,
+    )
+
+
+def _pack_helmholtz_args(
+    order: int,
+    wavenumber: float,
+    centers: np.ndarray,
+    sources: np.ndarray,
+    charges_re: np.ndarray | None,
+    charges_im: np.ndarray | None,
+    normals: np.ndarray | None,
+    dipoles_re: np.ndarray | None,
+    dipoles_im: np.ndarray | None,
+    src_offsets: np.ndarray | None,
+    n_src_shared: int,
+    targets: np.ndarray,
+    tgt_offsets: np.ndarray,
+    out_re: np.ndarray,
+    out_im: np.ndarray,
+) -> tuple[Any, ...]:
+    """Pack shared complex Helmholtz arguments for TS and SB stages."""
+    hqr, qr = _opt_f1(charges_re)
+    hqi, qi = _opt_f1(charges_im)
+    hn, n_arr = _opt_f3(normals)
+    hdr, dr = _opt_f1(dipoles_re)
+    hdi, di = _opt_f1(dipoles_im)
+    hd = 1 if (hn and hdr) else 0
+    uso, soff = _opt_i1(src_offsets)
+    return (
+        int(order),
+        float(wavenumber),
+        hqr,
+        1 if (hqr and hqi) else 0,
+        hd,
+        1 if (hd and hdi) else 0,
+        uso,
+        int(n_src_shared),
+        _f3(centers),
+        _f3(sources),
+        qr,
+        qi,
+        n_arr,
+        dr,
+        di,
+        soff,
+        _f3(targets),
+        _i1(tgt_offsets),
+        out_re,
+        out_im,
+    )
+
+
 class _UniversalTSStageFacade:
-    """Drop-in facade routing universal-TS evaluators to a compiled StageBundle."""
+    """Compact facade routing universal-TS evaluators to one compiled StageBundle."""
 
     def __init__(self, compiled_bundle: Any) -> None:
-        """Store compiled Loopty :class:`CompiledStageBundle`."""
         self._bundle = compiled_bundle
         self.external_function_names: tuple[str, ...] = ()
-        self._dispatch: dict[str, Any] = {
-            "ts_yukawa_3d": self.ts_yukawa_3d,
-            "ts_helmholtz_3d": self.ts_helmholtz_3d,
-            "ts_modified_biharmonic_3d": self.ts_modified_biharmonic_3d,
-            "ts_auto_zonal_scalar_3d": self.ts_auto_zonal_scalar_3d,
-            "ts_auto_zonal_vector_3d": self.ts_auto_zonal_vector_3d,
-            "sb_laplace_3d": self.sb_laplace_3d,
-            "sb_yukawa_3d": self.sb_yukawa_3d,
-            "sb_helmholtz_3d": self.sb_helmholtz_3d,
-            "sb_biharmonic_3d": self.sb_biharmonic_3d,
-            "sb_elasticity_3d": self.sb_elasticity_3d,
-            "sb_fractional_laplacian_3d": self.sb_fractional_laplacian_3d,
-            "sb_auto_zonal_scalar_3d": self.sb_auto_zonal_scalar_3d,
-        }
+        self._dispatch = {name: getattr(self, name) for name in _STAGE_KNLS}
 
     def __getitem__(self, name: str) -> Any:
-        """Return callable stage wrapper by legacy function name."""
+        """Return callable stage wrapper by stage name."""
         return self._dispatch[name]
 
-    def ts_yukawa_3d(
+    def _call(self, stage: str, n_threads: int, n_balls: int, *args: Any) -> None:
+        """Invoke one compiled bundle stage with scoped OpenMP threads."""
+        nt = max(1, int(n_threads))
+        with set_num_threads(nt if (nt > 1 and int(n_balls) >= 2) else 1):
+            self._bundle[stage](*args)
+
+    def _call_scalar(
         self,
+        stage: str,
         n_balls: int,
-        order: int,
-        kappa: float,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        drift: np.ndarray | None,
-        n_threads: int,
-        out: np.ndarray,
+        prefix: tuple[Any, ...],
+        rest: tuple[Any, ...],
+        *,
+        extra_post_n: tuple[Any, ...] = (),
+        extra_arrs: tuple[Any, ...] = (),
     ) -> None:
+        """Unpack standard scalar tail, pack flags, and invoke ``stage``."""
+        c, s, q, n, d, so, n_src, t, to, nt, out = rest
+        hc, hd, uso, tail = _pack_scalar_tail(c, s, q, n, d, so, t, to, out)
+        self._call(
+            stage,
+            nt,
+            n_balls,
+            *prefix,
+            hc,
+            hd,
+            uso,
+            int(n_src),
+            *extra_post_n,
+            *extra_arrs,
+            *tail,
+        )
+
+    def _call_vec(
+        self,
+        stage: str,
+        n_balls: int,
+        prefix: tuple[Any, ...],
+        rest: tuple[Any, ...],
+        *,
+        extra_arrs: tuple[Any, ...] = (),
+    ) -> None:
+        """Unpack standard vector tail and invoke ``stage``."""
+        c, s, f, so, n_src, t, to, nt, out = rest
+        uso, tail = _pack_vec_tail(c, s, f, so, t, to, out)
+        self._call(stage, nt, n_balls, *prefix, uso, int(n_src), *extra_arrs, *tail)
+
+    def _call_yukawa(
+        self, stage: str, n_balls: int, order: int, kappa: float, *rest: Any
+    ) -> None:
+        """Shared Yukawa / advection-diffusion dispatcher for TS and SB."""
+        drift = rest[-3]
+        dr = None if drift is None else np.asarray(drift, dtype=np.float64).ravel()
+        post = (
+            (0, 0.0, 0.0, 0.0)
+            if dr is None
+            else (1, float(dr[0]), float(dr[1]), float(dr[2]))
+        )
+        self._call_scalar(
+            stage,
+            n_balls,
+            (int(order), float(kappa)),
+            (*rest[:-3], rest[-2], rest[-1]),
+            extra_post_n=post,
+        )
+
+    def ts_yukawa_3d(self, *args: Any) -> None:
         """Dispatch target-specific O(p) Yukawa / advection-diffusion kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dip = 1 if (has_nrm and has_d) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        if drift is not None:
-            dr = np.asarray(drift, dtype=np.float64).ravel()
-            has_drift, bx, by, bz = 1, float(dr[0]), float(dr[1]), float(dr[2])
-        else:
-            has_drift, bx, by, bz = 0, 0.0, 0.0, 0.0
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["ts_yukawa_3d"](
-                int(order),
-                float(kappa),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                has_drift,
-                bx,
-                by,
-                bz,
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+        self._call_yukawa("ts_yukawa_3d", *args)
 
-    def ts_helmholtz_3d(
-        self,
-        n_balls: int,
-        order: int,
-        wavenumber: float,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges_re: np.ndarray | None,
-        charges_im: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles_re: np.ndarray | None,
-        dipoles_im: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out_re: np.ndarray,
-        out_im: np.ndarray,
-    ) -> None:
-        """Dispatch target-specific O(p) 3D complex Helmholtz kernel."""
-        has_chg, qr = _as_f64_1d(charges_re)
-        has_chg_im, qi = _as_f64_1d(charges_im)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_dr, dr = _as_f64_1d(dipoles_re)
-        has_dip_im, di = _as_f64_1d(dipoles_im)
-        has_dip = 1 if (has_nrm and has_dr) else 0
-        if has_chg and not has_chg_im:
-            qi = qr
-        if has_dip and not has_dip_im:
-            di = dr
-        use_soff, soff = _as_i32_1d(src_offsets)
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["ts_helmholtz_3d"](
-                int(order),
-                float(wavenumber),
-                has_chg,
-                has_chg_im,
-                has_dip,
-                has_dip_im,
-                use_soff,
-                int(n_src_shared),
-                centers,
-                sources,
-                qr,
-                qi,
-                n_arr,
-                dr,
-                di,
-                soff,
-                targets,
-                tgt_offsets,
-                out_re,
-                out_im,
-            )
+    def sb_yukawa_3d(self, *args: Any) -> None:
+        """Dispatch shared-ball O(p^2) Yukawa / advection-diffusion kernel."""
+        self._call_yukawa("sb_yukawa_3d", *args)
 
-    def ts_modified_biharmonic_3d(
-        self,
-        n_balls: int,
-        order: int,
-        kappa: float,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
-    ) -> None:
-        """Dispatch target-specific O(p) 3D modified biharmonic kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dip = 1 if (has_nrm and has_d) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["ts_modified_biharmonic_3d"](
-                int(order),
-                float(kappa),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+    def ts_helmholtz_3d(self, n_balls: int, *args: Any) -> None:
+        """Dispatch target-specific O(p) complex Helmholtz kernel."""
+        self._call(
+            "ts_helmholtz_3d",
+            args[-3],
+            n_balls,
+            *_pack_helmholtz_args(*args[:-3], args[-2], args[-1]),
+        )
+
+    def sb_helmholtz_3d(self, n_balls: int, *args: Any) -> None:
+        """Dispatch shared-ball O(p^2) complex Helmholtz kernel."""
+        self._call(
+            "sb_helmholtz_3d",
+            args[-3],
+            n_balls,
+            *_pack_helmholtz_args(*args[:-3], args[-2], args[-1]),
+        )
 
     def ts_auto_zonal_scalar_3d(
         self,
@@ -325,51 +330,16 @@ class _UniversalTSStageFacade:
         panel_edges: np.ndarray,
         coeffs: np.ndarray,
         dcoeffs_dr: np.ndarray | None,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
+        *rest: Any,
     ) -> None:
-        """Dispatch target-specific O(p) piecewise-Chebyshev scalar zonal kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dc, dc_arr = _as_f64_1d(dcoeffs_dr)
-        has_dip = 1 if (has_nrm and has_d and has_dc) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        pe = np.ascontiguousarray(panel_edges, dtype=np.float64).ravel()
-        cf = np.ascontiguousarray(coeffs, dtype=np.float64).ravel()
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["ts_auto_zonal_scalar_3d"](
-                int(order),
-                int(n_panels),
-                int(n_r),
-                int(n_rr),
-                float(r_max),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                pe,
-                cf,
-                dc_arr,
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+        """Dispatch automatic zonal scalar O(p) kernel."""
+        self._call_scalar(
+            "ts_auto_zonal_scalar_3d",
+            n_balls,
+            (int(order), int(n_panels), int(n_r), int(n_rr), float(r_max)),
+            rest,
+            extra_arrs=(_f1(panel_edges), _f1(coeffs), _opt_f1(dcoeffs_dr)[1]),
+        )
 
     def ts_auto_zonal_vector_3d(
         self,
@@ -381,273 +351,50 @@ class _UniversalTSStageFacade:
         r_max: float,
         panel_edges: np.ndarray,
         coeffs: np.ndarray,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        forces: np.ndarray,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
+        *rest: Any,
     ) -> None:
-        """Dispatch target-specific O(p) 3x3 5-invariant vector zonal kernel."""
-        use_soff, soff = _as_i32_1d(src_offsets)
-        pe = np.ascontiguousarray(panel_edges, dtype=np.float64).ravel()
-        cf = np.ascontiguousarray(coeffs, dtype=np.float64).ravel()
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["ts_auto_zonal_vector_3d"](
-                int(order),
-                int(n_panels),
-                int(n_r),
-                int(n_rr),
-                float(r_max),
-                use_soff,
-                int(n_src_shared),
-                pe,
-                cf,
-                centers,
-                sources,
-                forces,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+        """Dispatch automatic 5-invariant zonal vector O(p) kernel."""
+        self._call_vec(
+            "ts_auto_zonal_vector_3d",
+            n_balls,
+            (int(order), int(n_panels), int(n_r), int(n_rr), float(r_max)),
+            rest,
+            extra_arrs=(_f1(panel_edges), _f1(coeffs)),
+        )
 
-    def sb_laplace_3d(
-        self,
-        n_balls: int,
-        order: int,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        aniso_mat: np.ndarray | None,
-        prefactor: float,
-        n_threads: int,
-        out: np.ndarray,
-    ) -> None:
+    def sb_laplace_3d(self, n_balls: int, order: int, *rest: Any) -> None:
         """Dispatch shared-ball O(p^2) Laplace / anisotropic diffusion kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dip = 1 if (has_nrm and has_d) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
+        aniso_mat, pref = rest[-4], rest[-3]
         if aniso_mat is not None:
-            am = np.asarray(aniso_mat, dtype=np.float64).ravel()
-            use_aniso = 1
-            m_vals = tuple(float(am[i]) for i in range(9))
+            post: tuple[Any, ...] = (
+                1,
+                *(
+                    float(v)
+                    for v in np.asarray(aniso_mat, dtype=np.float64).reshape(9)
+                ),
+                float(pref),
+            )
         else:
-            use_aniso = 0
-            m_vals = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_laplace_3d"](
-                int(order),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                use_aniso,
-                *m_vals,
-                float(prefactor),
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+            post = (0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, float(pref))
+        self._call_scalar(
+            "sb_laplace_3d",
+            n_balls,
+            (int(order),),
+            (*rest[:-4], rest[-2], rest[-1]),
+            extra_post_n=post,
+        )
 
-    def sb_yukawa_3d(
-        self,
-        n_balls: int,
-        order: int,
-        kappa: float,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        drift: np.ndarray | None,
-        n_threads: int,
-        out: np.ndarray,
-    ) -> None:
-        """Dispatch shared-ball O(p^2) Yukawa / advection-diffusion kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dip = 1 if (has_nrm and has_d) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        if drift is not None:
-            dr = np.asarray(drift, dtype=np.float64).ravel()
-            has_drift, bx, by, bz = 1, float(dr[0]), float(dr[1]), float(dr[2])
-        else:
-            has_drift, bx, by, bz = 0, 0.0, 0.0, 0.0
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_yukawa_3d"](
-                int(order),
-                float(kappa),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                has_drift,
-                bx,
-                by,
-                bz,
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
-
-    def sb_helmholtz_3d(
-        self,
-        n_balls: int,
-        order: int,
-        wavenumber: float,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges_re: np.ndarray | None,
-        charges_im: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles_re: np.ndarray | None,
-        dipoles_im: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out_re: np.ndarray,
-        out_im: np.ndarray,
-    ) -> None:
-        """Dispatch shared-ball O(p^2) 3D complex Helmholtz kernel."""
-        has_chg, qr = _as_f64_1d(charges_re)
-        has_chg_im, qi = _as_f64_1d(charges_im)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_dr, dr = _as_f64_1d(dipoles_re)
-        has_dip_im, di = _as_f64_1d(dipoles_im)
-        has_dip = 1 if (has_nrm and has_dr) else 0
-        if has_chg and not has_chg_im:
-            qi = qr
-        if has_dip and not has_dip_im:
-            di = dr
-        use_soff, soff = _as_i32_1d(src_offsets)
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_helmholtz_3d"](
-                int(order),
-                float(wavenumber),
-                has_chg,
-                has_chg_im,
-                has_dip,
-                has_dip_im,
-                use_soff,
-                int(n_src_shared),
-                centers,
-                sources,
-                qr,
-                qi,
-                n_arr,
-                dr,
-                di,
-                soff,
-                targets,
-                tgt_offsets,
-                out_re,
-                out_im,
-            )
-
-    def sb_biharmonic_3d(
-        self,
-        n_balls: int,
-        order: int,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
-    ) -> None:
-        """Dispatch shared-ball O(p^2) 3D biharmonic Almansi kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dip = 1 if (has_nrm and has_d) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_biharmonic_3d"](
-                int(order),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+    def sb_biharmonic_3d(self, n_balls: int, order: int, *rest: Any) -> None:
+        """Dispatch shared-ball O(p^2) biharmonic kernel."""
+        self._call_scalar("sb_biharmonic_3d", n_balls, (int(order),), rest)
 
     def sb_elasticity_3d(
-        self,
-        n_balls: int,
-        order: int,
-        c1: float,
-        c2: float,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        forces: np.ndarray,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
+        self, n_balls: int, order: int, c1: float, c2: float, *rest: Any
     ) -> None:
-        """Dispatch shared-ball O(p^2) 3D Stokeslet / Kelvinlet kernel."""
-        use_soff, soff = _as_i32_1d(src_offsets)
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_elasticity_3d"](
-                int(order),
-                float(c1),
-                float(c2),
-                use_soff,
-                int(n_src_shared),
-                centers,
-                sources,
-                forces,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+        """Dispatch shared-ball O(p^2) Stokeslet / Kelvinlet kernel."""
+        self._call_vec(
+            "sb_elasticity_3d", n_balls, (int(order), float(c1), float(c2)), rest
+        )
 
     def sb_fractional_laplacian_3d(
         self,
@@ -656,45 +403,16 @@ class _UniversalTSStageFacade:
         lam: float,
         c_s: float,
         gamma_mat: np.ndarray,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
+        *rest: Any,
     ) -> None:
-        """Dispatch shared-ball O(p^3) fractional Laplacian kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dip = 1 if (has_nrm and has_d) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        gamma_arr = np.ascontiguousarray(gamma_mat, dtype=np.float64).ravel()
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_fractional_laplacian_3d"](
-                int(order),
-                float(lam),
-                float(c_s),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                gamma_arr,
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+        """Dispatch shared-ball O(p^2) fractional Laplacian kernel."""
+        self._call_scalar(
+            "sb_fractional_laplacian_3d",
+            n_balls,
+            (int(order), float(lam), float(c_s)),
+            rest,
+            extra_arrs=(_f1(gamma_mat),),
+        )
 
     def sb_auto_zonal_scalar_3d(
         self,
@@ -710,65 +428,38 @@ class _UniversalTSStageFacade:
         svd_u: np.ndarray,
         svd_v: np.ndarray,
         svd_dv: np.ndarray | None,
-        centers: np.ndarray,
-        sources: np.ndarray,
-        charges: np.ndarray | None,
-        normals: np.ndarray | None,
-        dipoles: np.ndarray | None,
-        src_offsets: np.ndarray | None,
-        n_src_shared: int,
-        targets: np.ndarray,
-        tgt_offsets: np.ndarray,
-        n_threads: int,
-        out: np.ndarray,
+        *rest: Any,
     ) -> None:
-        """Dispatch shared-ball O(p^2 * rank) separable SVD scalar zonal kernel."""
-        has_chg, q_arr = _as_f64_1d(charges)
-        has_nrm, n_arr = _as_f64_n3(normals)
-        has_d, d_arr = _as_f64_1d(dipoles)
-        has_dv, dv_arr = _as_f64_1d(svd_dv)
-        has_dip = 1 if (has_nrm and has_d and has_dv) else 0
-        use_soff, soff = _as_i32_1d(src_offsets)
-        pe = np.ascontiguousarray(panel_edges, dtype=np.float64).ravel()
-        rk = np.ascontiguousarray(svd_ranks, dtype=np.int32).ravel()
-        su = np.ascontiguousarray(svd_u, dtype=np.float64).ravel()
-        sv = np.ascontiguousarray(svd_v, dtype=np.float64).ravel()
-        with set_num_threads(_eff_threads(n_threads, n_balls)):
-            self._bundle["sb_auto_zonal_scalar_3d"](
+        """Dispatch shared-ball O(p^2) automatic zonal scalar kernel."""
+        self._call_scalar(
+            "sb_auto_zonal_scalar_3d",
+            n_balls,
+            (
                 int(order),
                 int(n_panels),
                 int(n_r),
                 int(n_rr),
                 int(max_rank),
                 float(r_max),
-                has_chg,
-                has_dip,
-                use_soff,
-                int(n_src_shared),
-                pe,
-                rk,
-                su,
-                sv,
-                dv_arr,
-                centers,
-                sources,
-                q_arr,
-                n_arr,
-                d_arr,
-                soff,
-                targets,
-                tgt_offsets,
-                out,
-            )
+            ),
+            rest,
+            extra_arrs=(
+                _f1(panel_edges),
+                _i1(svd_ranks),
+                _f1(svd_u),
+                _f1(svd_v),
+                _opt_f1(svd_dv)[1],
+            ),
+        )
 
 
-def _uts_ext_func_specs() -> tuple[dict[str, Any], ...]:
-    """Return external C99 function specs (empty: 0 raw C99 functions remain)."""
+def _uts_ext_func_specs() -> tuple[Any, ...]:
+    """Return empty external-C spec tuple (100% Loopty StageBundle, 0 raw C99)."""
     return ()
 
 
 def load_universal_ts_aot_helpers() -> _UniversalTSStageFacade | None:
-    """Compile (once, disk-cached) and load the universal-TS Loopty StageBundle."""
+    """Compile (or load from disk cache) the Loopty StageBundle UTS facade."""
     if _BUNDLE_STATE["initialized"]:
         return _BUNDLE_STATE["handle"]
     with _BUNDLE_LOCK:
@@ -776,12 +467,12 @@ def load_universal_ts_aot_helpers() -> _UniversalTSStageFacade | None:
             return _BUNDLE_STATE["handle"]
         compiled = _build_uts_stage_bundle()
         _BUNDLE_STATE["handle"] = (
-            _UniversalTSStageFacade(compiled) if compiled is not None else None
+            None if compiled is None else _UniversalTSStageFacade(compiled)
         )
         _BUNDLE_STATE["initialized"] = True
         return _BUNDLE_STATE["handle"]
 
 
 def universal_ts_aot_helpers_available() -> bool:
-    """Return ``True`` when the compiled universal-TS StageBundle loads."""
+    """Return ``True`` when the Loopty StageBundle UTS backend is available."""
     return load_universal_ts_aot_helpers() is not None

@@ -45,7 +45,6 @@ def _require_pyopencl() -> tuple[Any, Any]:
 
 bpts = Ragged("bpts")
 cnbr = Ragged("cnbr")
-
 T_val = DType("T_val", default=Real, kind="floating")
 
 
@@ -92,52 +91,18 @@ def _select_cheb(vals: tuple[Any, ...], idx: Any) -> Any:
     return res
 
 
-def _ant_1d_term(
-    px: Any, cx: Any, wp: Any, inv_half_h: Any, ix: Any, q_ord: int
-) -> Any:
-    """Single 1D point contribution to Chebyshev mode ``ix``."""
-    xi = let((px - cx) * inv_half_h)
-    return wp * _select_cheb(_cheb_tuple(xi, q_ord), ix)
-
-
-def _ant_2d_term(
-    px: Any,
-    py: Any,
-    cx: Any,
-    cy: Any,
+def _ant_term(
+    coords: tuple[Any, ...],
+    centers: tuple[Any, ...],
     wp: Any,
     inv_half_h: Any,
-    ix: Any,
-    iy: Any,
+    idxs: tuple[Any, ...],
     q_ord: int,
 ) -> Any:
-    """Single 2D point contribution to Chebyshev mode ``(ix, iy)``."""
-    xi = let((px - cx) * inv_half_h)
-    yi = let((py - cy) * inv_half_h)
-    tx = _select_cheb(_cheb_tuple(xi, q_ord), ix)
-    ty = _select_cheb(_cheb_tuple(yi, q_ord), iy)
-    return wp * tx * ty
-
-
-def _ant_3d_term(
-    px: Any,
-    py: Any,
-    pz: Any,
-    cx: Any,
-    cy: Any,
-    cz: Any,
-    wp: Any,
-    inv_half_h: Any,
-    ix: Any,
-    iy: Any,
-    iz: Any,
-    q_ord: int,
-) -> Any:
-    """Single 3D point contribution to Chebyshev mode ``(ix, iy, iz)``."""
-    xi = let((px - cx) * inv_half_h)
-    yi = let((py - cy) * inv_half_h)
-    zi = let((pz - cz) * inv_half_h)
-    tx = _select_cheb(_cheb_tuple(xi, q_ord), ix)
-    ty = _select_cheb(_cheb_tuple(yi, q_ord), iy)
-    tz = _select_cheb(_cheb_tuple(zi, q_ord), iz)
-    return wp * tx * ty * tz
+    """Single d-dimensional point contribution to Chebyshev mode *idxs*."""
+    prod = wp
+    for p, c, idx in zip(coords, centers, idxs, strict=True):
+        prod = prod * _select_cheb(
+            _cheb_tuple(let((p - c) * inv_half_h), q_ord), idx
+        )
+    return prod

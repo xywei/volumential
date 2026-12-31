@@ -124,6 +124,7 @@ def _sector_particular_solution_ref(
     Uses :math:`u_p(r, \\phi) = \\frac{3}{20} r^{8/3} \\sin(\\frac{2}{3}\\phi)`
     and Green's identity with :math:`G` (never using :math:`H`).
     """
+
     def _up_and_grad(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         x = pts[:, 0]
         y = pts[:, 1]
@@ -275,9 +276,7 @@ def _exact_ball_helmholtz_mode(
         # Integral 2: [rx, radius] of h_ell^(1)(k r) j_ell(k r) r^2 dr
         r2 = 0.5 * (radius - rx) * gl_x + 0.5 * (radius + rx)
         w2 = 0.5 * (radius - rx) * gl_w
-        i2 = np.sum(
-            _hankel1(ell, k * r2) * spherical_jn(ell, k * r2) * (r2**2) * w2
-        )
+        i2 = np.sum(_hankel1(ell, k * r2) * spherical_jn(ell, k * r2) * (r2**2) * w2)
         j_rx = spherical_jn(ell, k * rx)
         p_val = _p_ell(ell, np.asarray(cos_tx))
         out[i] = (-1j * k) * p_val * (h_rx * i1 + j_rx * i2)
@@ -323,9 +322,7 @@ def _exact_disk_collar_potential(
             mom_in = float(np.sum((r ** (1 - m)) * dw))
             mom_out = float(np.sum((r ** (m + 1)) * dw))
             inside = rx <= radius - delta + 1e-12
-            rad_fac = np.where(
-                inside, (rx**m) * mom_in, (safe_rx ** (-m)) * mom_out
-            )
+            rad_fac = np.where(inside, (rx**m) * mom_in, (safe_rx ** (-m)) * mom_out)
             out += (-1.0 / (2.0 * m)) * ang * rad_fac
     return out
 
@@ -401,12 +398,9 @@ def test_iterated_kernel_pde_identities() -> None:
         dh_exact = _laplace_iterated_dh_dr_3d(r_vals, order)
         assert np.max(np.abs(dh_spec - dh_exact)) / np.max(np.abs(dh_exact)) < 1e-13
 
-        lap_h = (
-            _spectral_first_deriv_1d(
-                lambda r, m=order: (r**2) * _laplace_iterated_dh_dr_3d(r, m), r_vals
-            )
-            / (r_vals**2)
-        )
+        lap_h = _spectral_first_deriv_1d(
+            lambda r, m=order: (r**2) * _laplace_iterated_dh_dr_3d(r, m), r_vals
+        ) / (r_vals**2)
         expected = laplace_iterated_kernel_3d(r_vals, order=order - 1)
         rel_err = np.max(np.abs(lap_h - expected)) / np.max(np.abs(expected))
         assert rel_err < 1e-13, f"3D order={order} rel_err={rel_err:.3e}"
@@ -419,13 +413,10 @@ def test_iterated_kernel_pde_identities() -> None:
         )
         assert np.max(np.abs(dh_dr - dh_spec)) / np.max(np.abs(dh_dr)) < 1e-13
 
-        lap_hk = (
-            _spectral_first_deriv_1d(
-                lambda r, kk=k: (r**2) * helmholtz_iterated_kernel_3d(r, kk)[1],
-                r_vals,
-            )
-            / (r_vals**2)
-        )
+        lap_hk = _spectral_first_deriv_1d(
+            lambda r, kk=k: (r**2) * helmholtz_iterated_kernel_3d(r, kk)[1],
+            r_vals,
+        ) / (r_vals**2)
         lhs = lap_hk + (k * k) * hk_val
         rhs = helmholtz_green_3d(r_vals, k)
         rel_err = np.max(np.abs(lhs - rhs)) / np.max(np.abs(rhs))
@@ -525,9 +516,7 @@ def test_iterated_green_lift_2d_smooth_disk() -> None:
     for m in (0, 1, 2, 3):
         w_b = (r_b**m) * np.cos(m * th_b)
         dn_w_b = (
-            m * (r_b ** (m - 1)) * np.cos(m * th_b)
-            if m > 0
-            else np.zeros_like(r_b)
+            m * (r_b ** (m - 1)) * np.cos(m * th_b) if m > 0 else np.zeros_like(r_b)
         )
 
         sing_field = build_iterated_green_lift_field_2d(bdry, w_b, dn_w_b)
@@ -648,6 +637,7 @@ def test_iterated_green_lift_3d_laplace_ball_and_cube() -> None:
     targets_cube = np.array(
         [[0.0, 0.0, 0.0], [0.3, -0.25, 0.2], [-0.4, 0.35, -0.15]], dtype=np.float64
     )
+
     def w_cube_fn(p: np.ndarray) -> np.ndarray:
         return p[:, 0] ** 2 - p[:, 1] ** 2 + 2.0 * p[:, 0] * p[:, 2]
 
@@ -655,6 +645,7 @@ def test_iterated_green_lift_3d_laplace_ball_and_cube() -> None:
         return np.column_stack(
             [2.0 * p[:, 0] + 2.0 * p[:, 2], -2.0 * p[:, 1], 2.0 * p[:, 0]]
         )
+
     w_b = w_cube_fn(cube.points)
     dn_w_b = np.sum(grad_cube_fn(cube.points) * cube.normals, axis=-1)
 
@@ -1005,9 +996,8 @@ def test_normal_collar_collapse_3d_ball(alpha: float) -> None:
     sphere = build_sphere_boundary_3d(radius=radius, n_theta=36, n_phi=72)
 
     def _mode2(u: np.ndarray) -> np.ndarray:
-        return (
-            0.3 * (3.0 * (u[:, 2] ** 2) - 1.0)
-            - 0.2 * (u[:, 0] ** 2 - u[:, 1] ** 2)
+        return 0.3 * (3.0 * (u[:, 2] ** 2) - 1.0) - 0.2 * (
+            u[:, 0] ** 2 - u[:, 1] ** 2
         )
 
     harmonic_modes = [

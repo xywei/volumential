@@ -129,10 +129,10 @@ reducing $O(q^{2d})$ work per box to $O(d \, q^{d+1})$. A single polymorphic
 kernel handles overwrite vs. accumulation (`accumulate: Const[bool]`) and
 fused complex-to-real projection (`take_real: Const[bool]`):
 
-```{literalinclude} ../../../volumential/_runtime/tensor_ops/kernels_contract.py
+```{literalinclude} ../../../volumential/_runtime/tensor_ops/kernels.py
 :language: python
 :pyobject: contract_axis_kernel
-:caption: volumential/_runtime/tensor_ops/kernels_contract.py — contract_axis_kernel
+:caption: volumential/_runtime/tensor_ops/kernels.py — contract_axis_kernel
 ```
 
 The exact same `@kernel` is scheduled differently for OpenCL CPUs (one
@@ -151,10 +151,10 @@ tree order `(n_ch, n_pts)` are marshalled into contiguous per-leaf tensors
 `(n_leaves, n_ch, n_q)` — optionally fusing the quadrature-weight product
 in-kernel without an intermediate buffer:
 
-```{literalinclude} ../../../volumential/_runtime/tensor_ops/kernels_ops.py
+```{literalinclude} ../../../volumential/_runtime/tensor_ops/kernels.py
 :language: python
 :pyobject: gather_leaf_particles_weighted_kernel
-:caption: volumential/_runtime/tensor_ops/kernels_ops.py — gather_leaf_particles_weighted_kernel
+:caption: volumential/_runtime/tensor_ops/kernels.py — gather_leaf_particles_weighted_kernel
 ```
 
 The inverse scatter (`scatter_add_leaf_particles_kernel`) declares

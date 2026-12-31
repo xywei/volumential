@@ -213,9 +213,9 @@ __all__ = [
 
 for _export_name in __all__:
     _export_obj = globals().get(_export_name)
-    if _export_obj is not None and getattr(
-        _export_obj, "__module__", ""
-    ).startswith(f"{__name__}."):
+    if _export_obj is not None and getattr(_export_obj, "__module__", "").startswith(
+        f"{__name__}."
+    ):
         with contextlib.suppress(AttributeError, TypeError):
             _export_obj.__module__ = __name__
 del _export_name, _export_obj, contextlib

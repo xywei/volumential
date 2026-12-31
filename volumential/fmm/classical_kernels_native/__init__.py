@@ -1,37 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Compiled C99/OpenMP classical kernel & derivative matrix on adaptive 2D/3D trees.
+"""Compiled Loopty AOT/Native-C classical FMM evaluators on adaptive 2D/3D trees.
 
-Extends :mod:`volumential.fmm.adaptive_native_fmm` with full second-derivative
-(Hessian, ``pg = 3``) evaluation across 2D & 3D Laplace, Yukawa, and low/mid-k
-Helmholtz (real and complex wavenumbers with :math:`\\operatorname{Im} k \\ge 0`)
-and adds compiled C99+OpenMP composite FMM evaluators for classical vector and
-higher-order PDEs sharing a single adaptive quadtree/octree and fused List-1 P2P:
-
-- :class:`AdaptiveClassicalFMM`: 2D & 3D Laplace, Yukawa, and low/mid-:math:`k`
-  Helmholtz with ``pg in {1, 2, 3}`` (potential, gradient, symmetric Hessian:
-  3 components ``(u_xx, u_xy, u_yy)`` in 2D and 6 components
-  ``(u_xx, u_xy, u_xz, u_yy, u_yz, u_zz)`` in 3D), charges, dipoles, charges +
-  dipoles, ``nd >= 1``, and ``sources == targets`` or ``sources != targets``.
-- :class:`AdaptiveStokes3DFMM`: 3D Stokeslet + Stresslet to velocity, pressure,
-  and velocity gradient via the exact 4-scalar 3D Laplace harmonic decomposition
-  plus fused C99+OpenMP List-1 P2P.
-- :class:`AdaptiveMaxwell3DFMM`: 3D time-harmonic Maxwell equations at real or
-  complex wavenumber :math:`k` (:math:`\\operatorname{Im} k \\ge 0`, including
-  the static :math:`k = 0` limit) supporting both physical electromagnetic fields
-  :math:`(\\mathbf{E}, \\mathbf{H})` from electric/magnetic currents and charges
-  and the ``emfmm3d`` interface :math:`(\\mathbf{E}, \\nabla\\times\\mathbf{E},
-  \\nabla\\cdot\\mathbf{E})` via compiled 3D Helmholtz/Laplace far-field calls
-  plus fused C99+OpenMP List-1 P2P.
-- :class:`AdaptiveStokes2DFMM`: 2D Stokeslet + Stresslet to velocity, pressure,
-  and velocity gradient via the exact 3-scalar 2D Laplace decomposition plus
-  fused C99+OpenMP List-1 P2P.
-- :class:`AdaptiveBiharmonic2DFMM`: 2D scalar biharmonic
-  (:math:`r^2 \\log r` + dipoles to potential, gradient, and Hessian) and complex
-  Goursat biharmonic (``bhfmm2d`` parity plus Hessian) via exact 2D Laplace /
-  Cauchy decompositions plus fused C99+OpenMP List-1 P2P.
-
-All evaluators default to compiled C99+OpenMP (cached privately under ``0o700``)
-and automatically fall back to pure-NumPy/SciPy when no C99 compiler is present.
+Provides :class:`AdaptiveClassicalFMM` (2D/3D Laplace, Yukawa, Helmholtz,
+``pg=1..3``), :class:`AdaptiveStokes2DFMM`, :class:`AdaptiveStokes3DFMM`,
+:class:`AdaptiveMaxwell3DFMM` (physical ``(E, H)`` and ``emfmm3d`` parity),
+and :class:`AdaptiveBiharmonic2DFMM` (scalar :math:`r^2\\log r` and ``bhfmm2d``
+Goursat), with pure-NumPy/SciPy fallbacks.
 """
 
 from __future__ import annotations

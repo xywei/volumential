@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
 """Compiled OpenMP Loopty kernels for cut-cell volume-potential near-field work.
 
-Accelerates the three near-field stages of
+Accelerates the near-field stages of
 :func:`volumential.fmm.cutcell_local_fit.bvp._eval_volume_potential_multilevel`
 using checked ``@kernel(non_polyhedral=True)`` definitions compiled into one
 OpenMP shared library via :class:`loopty.StageBundle`:
 
 1. ``naive_sub_8pt_kernel``: exact coordinate-difference subtraction of the
-   naive ``8^3`` Gauss sum (and optional gradient for ultra-near targets)
-   with exact ``r2 > 0.0`` self-node omission matching the global FMM/direct sum.
+   naive ``8^3`` Gauss sum (and optional gradient) with exact ``r2 > 0.0``
+   self-node omission matching the global FMM/direct sum.
 2. ``upsampled_ring_kernel``: zero-allocation tensor-product ``q^3`` Gauss ring
-   accumulation (``q = 20, 16, 12, 10``) parallelized across targets.
+   accumulation (potential and optional gradient) parallelized across targets.
 3. ``apply_exact_rows_kernel``: zero-copy contraction of cached exact
    :func:`~volumential.tables.identity.identity_cardinal_rows` against leaf
    densities ``f_arr[b]``.
@@ -100,8 +100,12 @@ def upsampled_ring_kernel(
     leaf_lo: Arr[Fin[_n_box], Fin[3], np.float64],  # pyright: ignore
     leaf_h: Arr[Fin[_n_box], np.float64],  # pyright: ignore
     nodes_1d: Arr[Fin[_n_q1], np.float64],  # pyright: ignore
-    fb_q: Arr[Fin[_n_slot], Fin[_n_q1], Fin[_n_q1], Fin[_n_q1], np.float64],  # pyright: ignore
+    fb_q: Arr[
+        Fin[_n_slot], Fin[_n_q1], Fin[_n_q1], Fin[_n_q1], np.float64
+    ],  # pyright: ignore
     out_pot: Arr[Fin[_n_tgt], np.float64],  # pyright: ignore
+    out_grad: Arr[Fin[_n_grad_tgt], Fin[3], np.float64],  # pyright: ignore
+    compute_grad: Const[bool],  # pyright: ignore
 ):
     """Accumulate tensor-product ``q^3`` upsampled Gauss near-ring contributions."""
     for t in Fin[_n_tgt]:
@@ -109,6 +113,9 @@ def upsampled_ring_kernel(
         ty = targets[t, 1]
         tz = targets[t, 2]
         acc = 0.0
+        gx_acc = 0.0
+        gy_acc = 0.0
+        gz_acc = 0.0
         p = tgt_ptr[t]
         p1 = tgt_ptr[t + 1]
         while p < p1:
@@ -120,6 +127,9 @@ def upsampled_ring_kernel(
             uy = (ty - leaf_lo[b, 1]) * inv_h
             uz = (tz - leaf_lo[b, 2]) * inv_h
             box_acc = 0.0
+            bgx = 0.0
+            bgy = 0.0
+            bgz = 0.0
             for i in Fin[_n_q1]:
                 dx = ux - nodes_1d[i]
                 dx2 = dx * dx
@@ -129,10 +139,25 @@ def upsampled_ring_kernel(
                     for k in Fin[_n_q1]:
                         dz = uz - nodes_1d[k]
                         r2 = dxy2 + dz * dz
-                        box_acc += fb_q[slot, i, j, k] / math.sqrt(r2)
+                        inv_r = 1.0 / math.sqrt(r2)
+                        qv = fb_q[slot, i, j, k]
+                        box_acc += qv * inv_r
+                        if compute_grad:
+                            fac = qv * (inv_r * inv_r * inv_r)
+                            bgx -= fac * dx
+                            bgy -= fac * dy
+                            bgz -= fac * dz
             acc += (hb * hb) * box_acc
+            if compute_grad:
+                gx_acc += hb * bgx
+                gy_acc += hb * bgy
+                gz_acc += hb * bgz
             p += 1
         out_pot[t] = out_pot[t] + acc
+        if compute_grad:
+            out_grad[t, 0] = out_grad[t, 0] + gx_acc
+            out_grad[t, 1] = out_grad[t, 1] + gy_acc
+            out_grad[t, 2] = out_grad[t, 2] + gz_acc
 
 
 @kernel(non_polyhedral=True)
@@ -163,7 +188,8 @@ def apply_exact_rows_kernel(
 _VOLPOT_STAGES: dict[str, tuple[Any, dict[str, Any], str, int]] = {
     "naive_sub_8pt_pot": (naive_sub_8pt_kernel, {"compute_grad": False}, "t", 32),
     "naive_sub_8pt_grad": (naive_sub_8pt_kernel, {"compute_grad": True}, "t", 16),
-    "upsampled_ring": (upsampled_ring_kernel, {}, "t", 16),
+    "upsampled_ring": (upsampled_ring_kernel, {"compute_grad": False}, "t", 16),
+    "upsampled_ring_grad": (upsampled_ring_kernel, {"compute_grad": True}, "t", 16),
     "apply_exact_rows": (apply_exact_rows_kernel, {}, "t", 32),
 }
 
@@ -193,11 +219,9 @@ def _get_compiled_stages() -> dict[str, Any] | None:
         if not native_c_available() or stage_bundle_cls is None:
             _BUNDLE_STATE["attempted"] = True
             return None
-        schedules = {
-            name: cutcell_volpot_schedule(name) for name in _VOLPOT_STAGES
-        }
+        schedules = {name: cutcell_volpot_schedule(name) for name in _VOLPOT_STAGES}
         compiled = stage_bundle_cls(
-            schedules, name="volumential_cutcell_volpot_v2", openmp=True
+            schedules, name="volumential_cutcell_volpot_v3", openmp=True
         ).compile()
         _BUNDLE_STATE["stages"] = {name: compiled[name] for name in schedules}
         _BUNDLE_STATE["attempted"] = True
@@ -224,33 +248,22 @@ def subtract_naive_8pt_compiled(
     out_grad: np.ndarray | None = None,
 ) -> bool:
     """Subtract naive ``8^3`` near-box sums in OpenMP C99; returns ``False`` on
-    fallback.
-    """
+    fallback."""
     stages = _get_compiled_stages()
     if stages is None:
         return False
     if len(pair_bi) == 0 or len(targets) == 0:
         return True
-    if out_grad is not None:
-        stages["naive_sub_8pt_grad"](
-            tgt_ptr=_i64(tgt_ptr),
-            pair_bi=_i64(pair_bi),
-            targets=_f64(targets),
-            box_nodes_1d=_f64(box_nodes_1d),
-            charge_8=_f64(charge_8),
-            out_pot=out_pot,
-            out_grad=out_grad,
-        )
-    else:
-        stages["naive_sub_8pt_pot"](
-            tgt_ptr=_i64(tgt_ptr),
-            pair_bi=_i64(pair_bi),
-            targets=_f64(targets),
-            box_nodes_1d=_f64(box_nodes_1d),
-            charge_8=_f64(charge_8),
-            out_pot=out_pot,
-            out_grad=_DUMMY_GRAD_OUT,
-        )
+    stage = "naive_sub_8pt_grad" if out_grad is not None else "naive_sub_8pt_pot"
+    stages[stage](
+        tgt_ptr=_i64(tgt_ptr),
+        pair_bi=_i64(pair_bi),
+        targets=_f64(targets),
+        box_nodes_1d=_f64(box_nodes_1d),
+        charge_8=_f64(charge_8),
+        out_pot=out_pot,
+        out_grad=out_grad if out_grad is not None else _DUMMY_GRAD_OUT,
+    )
     return True
 
 
@@ -264,16 +277,17 @@ def eval_upsampled_ring_compiled(
     nodes_1d: np.ndarray,
     fb_q: np.ndarray,
     out_pot: np.ndarray,
+    out_grad: np.ndarray | None = None,
 ) -> bool:
     """Accumulate one upsampled ``q^3`` ring in OpenMP C99; returns ``False`` on
-    fallback.
-    """
+    fallback."""
     stages = _get_compiled_stages()
     if stages is None:
         return False
     if len(pair_bi) == 0 or len(targets) == 0:
         return True
-    stages["upsampled_ring"](
+    stage = "upsampled_ring_grad" if out_grad is not None else "upsampled_ring"
+    stages[stage](
         tgt_ptr=_i64(tgt_ptr),
         pair_bi=_i64(pair_bi),
         pair_slot=_i64(pair_slot),
@@ -283,6 +297,7 @@ def eval_upsampled_ring_compiled(
         nodes_1d=_f64(nodes_1d),
         fb_q=_f64(fb_q),
         out_pot=out_pot,
+        out_grad=out_grad if out_grad is not None else _DUMMY_GRAD_OUT,
     )
     return True
 
@@ -296,8 +311,7 @@ def apply_exact_rows_compiled(
     out_pot: np.ndarray,
 ) -> bool:
     """Contract cached exact cardinal rows in OpenMP C99; returns ``False`` on
-    fallback.
-    """
+    fallback."""
     stages = _get_compiled_stages()
     if stages is None:
         return False

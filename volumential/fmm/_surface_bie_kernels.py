@@ -203,8 +203,7 @@ def far_direct_apply_real_kernel(
                         kr = let(param * r)
                         em = let(exp(-kr) * _INV_4PI * inv_r)
                         kval = let(
-                            gamma_sl * em
-                            + beta_dl * em * (1.0 + kr) * ndot * inv_r2
+                            gamma_sl * em + beta_dl * em * (1.0 + kr) * ndot * inv_r2
                         )
                     else:
                         kval = let(
@@ -315,8 +314,7 @@ def coarse_far_matrix_real_kernel(
                         kr = let(param * r)
                         em = let(exp(-kr) * _INV_4PI * inv_r)
                         kval = let(
-                            gamma_sl * em
-                            + beta_dl * em * (1.0 + kr) * ndot * inv_r2
+                            gamma_sl * em + beta_dl * em * (1.0 + kr) * ndot * inv_r2
                         )
                     else:
                         kval = let(
@@ -420,88 +418,95 @@ _OUTER_LOOP_NAME: dict[str, str] = {
 }
 
 
-def _specialize_surface_bie_kernel(
-    kind: str,
-    dtype_str: str,
-    *,
-    is_yukawa: bool = False,
-) -> Any:
-    """Specialize one symbolic surface-BIE ``@kernel`` for dtype and flags."""
-    if kind not in _SURFACE_BIE_KERNELS:
-        raise ValueError(f"Unknown surface-BIE kernel kind: {kind!r}")
-    kern = _SURFACE_BIE_KERNELS[kind]
-    dt = np.dtype(dtype_str)
-    if kind in _COMPLEX_ELIGIBLE:
-        return kern.specialize(T_sbie=dt)
-    if kind in ("far_direct_apply_real", "coarse_far_matrix_real"):
-        return kern.specialize(T_r=dt, is_yukawa=bool(is_yukawa))
-    return kern.specialize(T_r=dt)
+def _make_cached_registry(
+    kernels: dict[str, Any],
+    complex_eligible: frozenset[str],
+    outer_loop: dict[str, str],
+    complex_dtype_param: str,
+    yukawa_kinds: frozenset[str],
+    label: str,
+) -> tuple[Any, Any, Any]:
+    """Build ``(specialize_fn, schedule_fn, native_c_fn)`` for a Loopty registry."""
+
+    def _spec(kind: str, dtype_str: str, *, is_yukawa: bool = False) -> Any:
+        """Specialize one symbolic ``@kernel`` for dtype and flags."""
+        if kind not in kernels:
+            raise ValueError(f"Unknown {label} kernel kind: {kind!r}")
+        kern, dt = kernels[kind], np.dtype(dtype_str)
+        if kind in complex_eligible:
+            return kern.specialize(**{complex_dtype_param: dt})
+        if kind in yukawa_kinds:
+            return kern.specialize(T_r=dt, is_yukawa=bool(is_yukawa))
+        return kern.specialize(T_r=dt)
+
+    def _eff_dt(kind: str, dtype_str: str) -> str:
+        return (
+            "<f8"
+            if kind not in complex_eligible and np.dtype(dtype_str).kind == "c"
+            else dtype_str
+        )
+
+    def _apply_c(
+        sched: Schedule, kind: str, dtype_str: str, *, parallel: bool
+    ) -> Schedule:
+        if kind in complex_eligible and np.dtype(dtype_str).kind == "c":
+            sched = sched.split_complex()
+        if parallel:
+            sched = sched.parallel(sched.loop(outer_loop[kind]))
+        return sched.with_host_isa()
+
+    @lru_cache(maxsize=128)
+    def _sched(
+        kind: str,
+        dtype_str: str = "<f8",
+        *,
+        target: str = "c",
+        parallel: bool = True,
+        is_yukawa: bool = False,
+    ) -> Schedule:
+        """Build a checked multi-target :class:`~loopty.Schedule`."""
+        edt = _eff_dt(kind, dtype_str)
+        s = Schedule(_spec(kind, edt, is_yukawa=is_yukawa), target=target)
+        if target == "c":
+            return _apply_c(s, kind, edt, parallel=parallel)
+        if kind in complex_eligible and np.dtype(edt).kind == "c":
+            s = s.split_complex()
+        return (
+            s.on_groups(s.loop(outer_loop[kind]), axis=0)
+            if target == "opencl"
+            else s
+        )
+
+    @lru_cache(maxsize=128)
+    def _native(
+        kind: str,
+        dtype_str: str = "<f8",
+        *,
+        parallel: bool = True,
+        is_yukawa: bool = False,
+    ) -> NativeCKernel:
+        """Compile and cache one Native-C Loopty kernel."""
+        edt = _eff_dt(kind, dtype_str)
+        return compile_native_c_kernel(
+            _spec(kind, edt, is_yukawa=is_yukawa),
+            lambda s: _apply_c(s, kind, edt, parallel=parallel),
+        ).auto_checking_once()
+
+    return _spec, _sched, _native
 
 
-def _apply_surface_bie_c_schedule(
-    sched: Schedule,
-    kind: str,
-    dtype_str: str,
-    *,
-    parallel: bool,
-) -> Schedule:
-    """Apply checked CPU schedule (``split_complex`` + outer parallelism)."""
-    if kind in _COMPLEX_ELIGIBLE and np.dtype(dtype_str).kind == "c":
-        sched = sched.split_complex()
-    if parallel:
-        sched = sched.parallel(sched.loop(_OUTER_LOOP_NAME[kind]))
-    return sched.with_host_isa()
-
-
-@lru_cache(maxsize=128)
-def surface_bie_schedule(
-    kind: str,
-    dtype_str: str = "<f8",
-    *,
-    target: str = "c",
-    parallel: bool = True,
-    is_yukawa: bool = False,
-) -> Schedule:
-    """Build a checked multi-target :class:`~loopty.Schedule` for surface BIE.
-
-    Supports ``target="c"``, ``"opencl"``, and ``"wasm"`` across real and
-    complex (via ``split_complex()``) dtypes.
-    """
-    eff_dt = (
-        "<f8"
-        if kind not in _COMPLEX_ELIGIBLE and np.dtype(dtype_str).kind == "c"
-        else dtype_str
-    )
-    kern = _specialize_surface_bie_kernel(kind, eff_dt, is_yukawa=is_yukawa)
-    sched = Schedule(kern, target=target)
-    if target == "c":
-        return _apply_surface_bie_c_schedule(sched, kind, eff_dt, parallel=parallel)
-    if kind in _COMPLEX_ELIGIBLE and np.dtype(eff_dt).kind == "c":
-        sched = sched.split_complex()
-    if target == "opencl":
-        return sched.on_groups(sched.loop(_OUTER_LOOP_NAME[kind]), axis=0)
-    return sched
-
-
-@lru_cache(maxsize=128)
-def native_c_surface_bie_kernel(
-    kind: str,
-    dtype_str: str = "<f8",
-    *,
-    parallel: bool = True,
-    is_yukawa: bool = False,
-) -> NativeCKernel:
-    """Compile and cache one Native-C surface-BIE Loopty kernel."""
-    eff_dt = (
-        "<f8"
-        if kind not in _COMPLEX_ELIGIBLE and np.dtype(dtype_str).kind == "c"
-        else dtype_str
-    )
-    kern = _specialize_surface_bie_kernel(kind, eff_dt, is_yukawa=is_yukawa)
-    return compile_native_c_kernel(
-        kern,
-        lambda s: _apply_surface_bie_c_schedule(s, kind, eff_dt, parallel=parallel),
-    ).auto_checking_once()
+(
+    _specialize_surface_bie_kernel,
+    surface_bie_schedule,
+    native_c_surface_bie_kernel,
+) = _make_cached_registry(
+    _SURFACE_BIE_KERNELS,
+    _COMPLEX_ELIGIBLE,
+    _OUTER_LOOP_NAME,
+    "T_sbie",
+    frozenset({"far_direct_apply_real", "coarse_far_matrix_real"}),
+    "surface-BIE",
+)
 
 
 def make_rows(offsets: np.ndarray, values: np.ndarray) -> Rows:

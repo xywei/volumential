@@ -9,14 +9,16 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from volumential.fmm.cutcell_high_order_bvp._basis import _cached_leggauss
-from volumential.fmm.cutcell_high_order_bvp._quad_2d import (
+from volumential.fmm._cutcell_core.basis import _cached_leggauss
+from volumential.fmm._cutcell_core.sinh_duffy import (
     _assemble_3d_points,
     _duffy_rect_quadrature,
-    _quad_2d_implicit_domain,
     _sinh_1d_bucketed,
     _sinh_1d_composite_scalar,
     _solve_1d_root_indexed,
+)
+from volumential.fmm.cutcell_high_order_bvp._quad_2d import (
+    _quad_2d_implicit_domain,
 )
 from volumential.fmm.cutcell_high_order_bvp.closest_point import (
     _closest_point_on_surface,

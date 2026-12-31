@@ -1,23 +1,11 @@
 # SPDX-License-Identifier: MIT
-# pyright: reportInvalidTypeForm=false, reportGeneralTypeIssues=false, reportUndefinedVariable=false
-"""GPU OpenCL / CUDA ``__local`` shared-memory Fused Cyclic ``C · T_z`` RSR
-M2M & L2L kernels and checked Loopty schedules for 3D isotropic 2nd-order PDEs.
+# pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false, reportGeneralTypeIssues=false, reportUndefinedVariable=false
+"""GPU OpenCL/CUDA ``__local`` Fused Cyclic ``C · T_z`` RSR M2M & L2L kernels.
 
-Uses the exact folded :math:`(P \\times P)` storage bijection of the
-:math:`(p + 1)^2` :math:`(L^2, L_z)` spherical-Legendre modes:
-
-- Lower triangle (``a >= b``): ``(cs = 0, ell = a, m = b)``
-- Strictly upper triangle (``a < b``): ``(cs = 1, ell = b, m = a + 1)``
-
-Executes the complete cyclic ``8 -> 4 -> 2 -> 1`` M2M and exact-transpose
-``1 -> 2 -> 4 -> 8`` L2L inside a **single** GPU kernel (1 work-group per
-parent, **5 work-group barriers**, zero barriers inside sequential loops):
-
-- **Zero** global-memory round-trips between the 6 stages.
-- **Zero** strided global reads or writes (innermost axis ``b`` mapped to
-  ``l.0`` across every folded unit-stride table).
-- **Zero** local-memory spills and **zero** high-severity cost-model warnings.
-- **Zero** ``REFUTED`` ISL obligations on OpenCL and CUDA targets.
+Uses the folded :math:`(P \\times P)` storage bijection of the :math:`(p + 1)^2`
+:math:`(L^2, L_z)` spherical-Legendre modes (lower triangle ``a >= b`` ->
+``(0, a, b)``, upper triangle ``a < b`` -> ``(1, b, a + 1)``) in a single
+5-barrier GPU kernel per parent with zero global intermediate round-trips.
 """
 
 from __future__ import annotations
@@ -46,6 +34,7 @@ from loopty import (
 from loopty.math import where
 
 from volumential._runtime.device import inner_opencl_context, to_host
+from volumential.fmm.taylor_m2l.kernels._launch import _require_pyopencl
 from volumential.fmm.taylor_m2l.rsr_m2m import RSROperators, SO3BasisSpec
 
 
@@ -53,45 +42,19 @@ if TYPE_CHECKING:
     import pyopencl as cl
     import pyopencl.array
 
-
-def _require_pyopencl() -> tuple[Any, Any]:
-    """Lazily import ``pyopencl`` and ``pyopencl.array`` for Taylor RSR GPU."""
-    try:
-        import pyopencl as cl_mod
-        import pyopencl.array as cla_mod
-    except ImportError as exc:
-        raise ImportError(
-            "Install volumential[gpu] for OpenCL Taylor RSR support "
-            "(optional dependency 'pyopencl' is not installed)."
-        ) from exc
-    return cl_mod, cla_mod
-
-
 #: Maximum intermediate order supported by the ``__local``-resident GPU kernel.
 MAX_GPU_CYCLIC_ORDER_MID: int = 48
 
-(
-    _n_par_g,
-    _n_ch_box_g,
-    _n_par_box_g,
-    _n_mc_g,
-    _n_mp_g,
-) = dims("n_par_g n_ch_box_g n_par_box_g n_mc_g n_mp_g")
-
+_n_par_g, _n_ch_box_g, _n_par_box_g, _n_mc_g, _n_mp_g = dims(
+    "n_par_g n_ch_box_g n_par_box_g n_mc_g n_mp_g"
+)
 _oct_ch_g = Ragged("oct_ch_g")
 _T_g = DType("T_g", default=Real, kind="floating")
-
-
-# ---------------------------------------------------------------------------
-# 1. 5-Barrier Folded (P x P) Fused Cyclic C · T_z GPU Kernels
-# ---------------------------------------------------------------------------
 
 
 @kernel
 def taylor_rsr_cyclic_m2m_gpu_kernel(
     mpole_child: Arr[Fin[_n_ch_box_g], Fin[_n_mc_g], _T_g],
-    # Reshaped (n_par, 2, 4) view of (n_par, 8) indexed as [p, sz, q]
-    # where q = sx | (sy << 1) in 0..3
     child_ids: Arr[Fin[_n_par_g], Fin[2], Fin[4], Fin[_n_ch_box_g]],
     child_valid: Arr[Fin[_n_par_g], Fin[2], Fin[4], _T_g],
     ch_fold_idx: Arr[Fin[P_MID], Fin[P_MID], Fin[_n_mc_g]],  # noqa: F821
@@ -113,10 +76,7 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
     P_MID: Const[int] = 19,  # noqa: N803
     P_PAR: Const[int] = 19,  # noqa: N803
 ):
-    """Single-kernel ``__local``-resident Fused Cyclic ``8 -> 4 -> 2 -> 1``
-    ``C · T_z`` RSR M2M kernel (1 work-group per parent, 5 barriers, zero
-    global intermediate round-trips, zero strided global reads/writes).
-    """
+    """Single-kernel ``__local`` Fused Cyclic ``8 -> 4 -> 2 -> 1`` RSR M2M."""
     u1 = scratch((child_ids.dom, 4, P_MID, P_MID), dtype=_T_g)
     w1 = scratch((child_ids.dom, 4, P_MID, P_MID), dtype=_T_g)
     t2 = scratch((child_ids.dom, 2, P_MID, P_MID), dtype=_T_g)
@@ -124,14 +84,8 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
     tx = scratch((child_ids.dom, P_PAR, P_PAR), dtype=_T_g)
 
     for p in child_ids.dom:
-        # Stage 1 (8 -> 4): T_1(+1/4, scale 1/2) on z-pairs q = 0..3
-        # Branchless where(...) over (P_MID, P_MID)-padded ch_fold_* tables
-        # avoids hoisting if/for splits (PoCL 7.x #764) while keeping all
-        # indices strictly affine and coalesced (t1_fold is identically 0
-        # whenever the active triangle index exceeds P_CH - 1).
         for q0 in u1.dom[p]:
-            cp = child_ids[p, 0, q0]
-            cn = child_ids[p, 1, q0]
+            cp, cn = child_ids[p, 0, q0], child_ids[p, 1, q0]
             for a0 in u1.dom[p, q0]:
                 for b0 in u1.dom[p, q0, a0]:
                     u1[p, q0, a0, b0] = reduce_sum(
@@ -155,8 +109,6 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                         )
                         for k0 in t1_fold.dom
                     )
-
-        # Stage 2 (4 -> 4): Cyclic rotation W_m^T
         for q1 in w1.dom[p]:
             for a1 in w1.dom[p, q1]:
                 for b1 in w1.dom[p, q1, a1]:
@@ -167,8 +119,6 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                         * where(a1 >= b1, u1[p, q1, k1, a1], u1[p, q1, k1, b1])
                         for k1 in wm_t_c0.dom
                     )
-
-        # Stage 3 (4 -> 2): T_2(+1/4) collapsing y-pairs (sx, sx + 2)
         for sx2 in t2.dom[p]:
             for a2 in t2.dom[p, sx2]:
                 for b2 in t2.dom[p, sx2, a2]:
@@ -185,8 +135,6 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                         )
                         for k2 in t2_fold.dom
                     )
-
-        # Stage 4 (2 -> 2): Cyclic rotation W_m^T
         for sx3 in ux.dom[p]:
             for a3 in ux.dom[p, sx3]:
                 for b3 in ux.dom[p, sx3, a3]:
@@ -197,8 +145,6 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                         * where(a3 >= b3, t2[p, sx3, k3, a3], t2[p, sx3, k3, b3])
                         for k3 in wm_t_c0.dom
                     )
-
-        # Stage 5 (2 -> 1): T_3(+1/4) collapsing x-pair (0, 1)
         for a4 in tx.dom[p]:
             for b4 in tx.dom[p, a4]:
                 tx[p, a4, b4] = reduce_sum(
@@ -214,8 +160,6 @@ def taylor_rsr_cyclic_m2m_gpu_kernel(
                     )
                     for k4 in t3_fold.dom
                 )
-
-        # Stage 6 (1 -> parent): Final W_p^T and bijective scatter to mpole_parent
         dp = dst_parent[p]
         for a5 in par_fold_idx.dom:
             for b5 in par_fold_idx.dom[a5]:
@@ -245,7 +189,6 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
     t2_tr_fold: Arr[Fin[P_MID], Fin[P_MID], Fin[P_MID], _T_g],  # noqa: F821
     t1_tr_fold: Arr[Fin[P_MID], Fin[P_CH], Fin[P_CH], _T_g],  # noqa: F821
     ch_fold_idx: Arr[Fin[P_CH], Fin[P_CH], Distinct[Fin[_n_mc_g]]],  # noqa: F821
-    # 2-axis ragged per-parent active-child scatter (provably Distinct across p)
     par_child_dst: Arr[Fin[_n_par_g], _oct_ch_g, Distinct[Fin[_n_ch_box_g]]],
     par_child_q: Arr[Fin[_n_par_g], _oct_ch_g, Fin[4]],
     par_child_sz: Arr[Fin[_n_par_g], _oct_ch_g, Fin[2]],
@@ -255,10 +198,7 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
     P_MID: Const[int] = 19,  # noqa: N803
     P_PAR: Const[int] = 19,  # noqa: N803
 ):
-    """Single-kernel ``__local``-resident Fused Cyclic ``1 -> 2 -> 4 -> 8``
-    ``C · T_z`` RSR L2L kernel (exact transpose of M2M, 1 work-group per
-    parent, 5 barriers, zero global round-trips, zero strided global R/W).
-    """
+    """Single-kernel ``__local`` Fused Cyclic ``1 -> 2 -> 4 -> 8`` RSR L2L."""
     v0 = scratch((src_parent.dom, P_PAR, P_PAR), dtype=_T_g)
     vx = scratch((src_parent.dom, 2, P_MID, P_MID), dtype=_T_g)
     vy_in = scratch((src_parent.dom, 2, P_MID, P_MID), dtype=_T_g)
@@ -267,7 +207,6 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
 
     for p in src_parent.dom:
         sp = src_parent[p]
-        # Stage 1 (parent -> 1): W_p(loc_parent[sp]) -> v0
         for a0 in v0.dom[p]:
             for b0 in v0.dom[p, a0]:
                 v0[p, a0, b0] = reduce_sum(
@@ -283,8 +222,6 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                     ]
                     for k0 in wp_c0.dom
                 )
-
-        # Stage 2 (1 -> 2): T_3^T(v0) -> vx[0] (sx=0), vx[1] (sx=1)
         for sx1 in vx.dom[p]:
             for a1 in vx.dom[p, sx1]:
                 for b1 in vx.dom[p, sx1, a1]:
@@ -304,8 +241,6 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                         )
                         for k1 in t3_tr_fold.dom
                     )
-
-        # Stage 3 (2 -> 2): W_m(vx[sx]) -> vy_in[sx]
         for sx2 in vy_in.dom[p]:
             for a2 in vy_in.dom[p, sx2]:
                 for b2 in vy_in.dom[p, sx2, a2]:
@@ -316,8 +251,6 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                         * (vx[p, sx2, k2, a2] if a2 >= b2 else vx[p, sx2, k2, b2])
                         for k2 in wm_c0.dom
                     )
-
-        # Stage 4 (2 -> 4): T_2^T(vy_in[sx]) -> vy[sx + 2*sy]
         for sx3 in vy_in.dom[p]:
             for sy3 in vx.dom[p]:
                 for a3 in vy.dom[p, 0]:
@@ -335,8 +268,6 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                             )
                             for k3 in t2_tr_fold.dom
                         )
-
-        # Stage 5 (4 -> 4): W_m(vy[q]) -> vz_in[q]
         for q4 in vz_in.dom[p]:
             for a4 in vz_in.dom[p, q4]:
                 for b4 in vz_in.dom[p, q4, a4]:
@@ -347,16 +278,11 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                         * (vy[p, q4, k4, a4] if a4 >= b4 else vy[p, q4, k4, b4])
                         for k4 in wm_c0.dom
                     )
-
-        # Stage 6 (4 -> 8): T_1^T(vz_in[q]) directly scattered to active children
-        # (a5, b5 outside ragged ic keeps l.0/l.1 domains data-independent;
-        #  branchless where(...) over affine q=0..3 keeps vz_in 100% ISL-affine!)
         for a5 in ch_fold_idx.dom:
             for b5 in ch_fold_idx.dom[a5]:
                 for ic in par_child_dst.dom[p]:
                     dst_c = par_child_dst[p, ic]
-                    q_c = par_child_q[p, ic]
-                    sz_c = par_child_sz[p, ic]
+                    q_c, sz_c = par_child_q[p, ic], par_child_sz[p, ic]
                     loc_child[dst_c, ch_fold_idx[a5, b5]] += where(
                         sz_c == 0, 1.0, ch_fold_sz[a5, b5]
                     ) * reduce_sum(
@@ -382,16 +308,30 @@ def taylor_rsr_cyclic_l2l_gpu_kernel(
                     )
 
 
-# ---------------------------------------------------------------------------
-# 2. Checked OpenCL / CUDA Schedules (5 Barriers, Zero Strided R/W)
-# ---------------------------------------------------------------------------
-
-
 def _choose_gpu_wg_2d(p_dim: int) -> tuple[int, int]:
     """Choose 2D work-group ``(wg_b, wg_a)`` with coalesced inner axis ``b``."""
     wg_b = min(32, max(1, int(p_dim)))
-    wg_a = min(int(p_dim), max(1, 256 // wg_b))
-    return wg_b, wg_a
+    return wg_b, min(int(p_dim), max(1, 256 // wg_b))
+
+
+def _finish_rsr_gpu_schedule(
+    sched: Schedule, k: Any, p_dim: int, device_kind: str
+) -> Schedule:
+    """Apply group/item mappings to a contracted cyclic RSR GPU schedule."""
+    if device_kind == "cpu":
+        return sched.on_groups(k.p, axis=0)
+    wg_b, wg_a = _choose_gpu_wg_2d(p_dim)
+    b_loops = (k.b0, k.b1, k.b2, k.b3, k.b4, k.b5)
+    a_loops = (k.a0, k.a1, k.a2, k.a3, k.a4, k.a5)
+    for lp_b in b_loops:
+        sched = sched.split(lp_b, wg_b)
+    for lp_a in a_loops:
+        sched = sched.split(lp_a, wg_a)
+    return (
+        sched.on_groups(k.p, axis=0)
+        .on_items(*(lp.inner for lp in b_loops), axis=0)
+        .on_items(*(lp.inner for lp in a_loops), axis=1)
+    )
 
 
 @lru_cache(maxsize=64)
@@ -404,16 +344,10 @@ def taylor_rsr_cyclic_m2m_gpu_schedule(
     target: str = "opencl",
     device_kind: str = "gpu",
 ) -> Schedule:
-    """Return checked OpenCL / CUDA ``Schedule`` for
-    :func:`taylor_rsr_cyclic_m2m_gpu_kernel` (5 work-group barriers, zero
-    global intermediate round-trips, zero strided global R/W).
-    """
-    dt = np.dtype(dtype)
-    p_ch = int(order_ch) + 1
-    p_mid = int(order_mid) + 1
-    p_par = int(order_par) + 1
+    """Return checked OpenCL/CUDA ``Schedule`` for fused cyclic RSR M2M."""
+    p_ch, p_mid, p_par = int(order_ch) + 1, int(order_mid) + 1, int(order_par) + 1
     k = taylor_rsr_cyclic_m2m_gpu_kernel.specialize(
-        T_g=dt, P_CH=p_ch, P_MID=p_mid, P_PAR=p_par
+        T_g=np.dtype(dtype), P_CH=p_ch, P_MID=p_mid, P_PAR=p_par
     )
     sched = (
         Schedule(k, target=target)
@@ -423,21 +357,7 @@ def taylor_rsr_cyclic_m2m_gpu_schedule(
         .contract(k.ux, lambda p, sx, a, b: (sx, a, b), memory="local")
         .contract(k.tx, lambda p, a, b: (a, b), memory="local")
     )
-    if device_kind == "cpu":
-        return sched.on_groups(k.p, axis=0)
-
-    wg_b, wg_a = _choose_gpu_wg_2d(min(p_mid, p_par))
-    b_loops = (k.b0, k.b1, k.b2, k.b3, k.b4, k.b5)
-    a_loops = (k.a0, k.a1, k.a2, k.a3, k.a4, k.a5)
-    for lp_b in b_loops:
-        sched = sched.split(lp_b, wg_b)
-    for lp_a in a_loops:
-        sched = sched.split(lp_a, wg_a)
-    return (
-        sched.on_groups(k.p, axis=0)
-        .on_items(*(lp.inner for lp in b_loops), axis=0)
-        .on_items(*(lp.inner for lp in a_loops), axis=1)
-    )
+    return _finish_rsr_gpu_schedule(sched, k, min(p_mid, p_par), device_kind)
 
 
 @lru_cache(maxsize=64)
@@ -450,16 +370,10 @@ def taylor_rsr_cyclic_l2l_gpu_schedule(
     target: str = "opencl",
     device_kind: str = "gpu",
 ) -> Schedule:
-    """Return checked OpenCL / CUDA ``Schedule`` for
-    :func:`taylor_rsr_cyclic_l2l_gpu_kernel` (5 work-group barriers, zero
-    global intermediate round-trips, zero strided global R/W).
-    """
-    dt = np.dtype(dtype)
-    p_ch = int(order_ch) + 1
-    p_mid = int(order_mid) + 1
-    p_par = int(order_par) + 1
+    """Return checked OpenCL/CUDA ``Schedule`` for fused cyclic RSR L2L."""
+    p_ch, p_mid, p_par = int(order_ch) + 1, int(order_mid) + 1, int(order_par) + 1
     k = taylor_rsr_cyclic_l2l_gpu_kernel.specialize(
-        T_g=dt, P_CH=p_ch, P_MID=p_mid, P_PAR=p_par
+        T_g=np.dtype(dtype), P_CH=p_ch, P_MID=p_mid, P_PAR=p_par
     )
     sched = (
         Schedule(k, target=target)
@@ -469,26 +383,7 @@ def taylor_rsr_cyclic_l2l_gpu_schedule(
         .contract(k.vy, lambda p, q, a, b: (q, a, b), memory="local")
         .contract(k.vz_in, lambda p, q, a, b: (q, a, b), memory="local")
     )
-    if device_kind == "cpu":
-        return sched.on_groups(k.p, axis=0)
-
-    wg_b, wg_a = _choose_gpu_wg_2d(min(p_ch, p_mid, p_par))
-    b_loops = (k.b0, k.b1, k.b2, k.b3, k.b4, k.b5)
-    a_loops = (k.a0, k.a1, k.a2, k.a3, k.a4, k.a5)
-    for lp_b in b_loops:
-        sched = sched.split(lp_b, wg_b)
-    for lp_a in a_loops:
-        sched = sched.split(lp_a, wg_a)
-    return (
-        sched.on_groups(k.p, axis=0)
-        .on_items(*(lp.inner for lp in b_loops), axis=0)
-        .on_items(*(lp.inner for lp in a_loops), axis=1)
-    )
-
-
-# ---------------------------------------------------------------------------
-# 3. Folded Unit-Stride Table Packer & OpenCL Device Executor
-# ---------------------------------------------------------------------------
+    return _finish_rsr_gpu_schedule(sched, k, min(p_ch, p_mid, p_par), device_kind)
 
 
 def _fold_basis_tables(
@@ -496,17 +391,11 @@ def _fold_basis_tables(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build folded ``(P, P)`` mode-index bijection and ``z``-parity signs."""
     p1 = basis.order + 1
-    fold_idx = np.empty((p1, p1), dtype=np.int32)
-    fold_sz = np.empty((p1, p1), dtype=np.float64)
-    for a in range(p1):
-        for b in range(p1):
-            if a >= b:
-                ell, m, cs = a, b, 0
-            else:
-                ell, m, cs = b, a + 1, 1
-            idx = ell * ell + (0 if m == 0 else (2 * m - 1 + cs))
-            fold_idx[a, b] = idx
-            fold_sz[a, b] = -1.0 if ((ell - m) & 1) else 1.0
+    a, b = np.meshgrid(np.arange(p1), np.arange(p1), indexing="ij")
+    low = a >= b
+    ell, m, cs = np.where(low, a, b), np.where(low, b, a + 1), np.where(low, 0, 1)
+    fold_idx = ell * ell + np.where(m == 0, 0, 2 * m - 1 + cs)
+    fold_sz = np.where(((ell - m) & 1) != 0, -1.0, 1.0)
     return (
         np.ascontiguousarray(fold_idx, dtype=np.int32),
         np.ascontiguousarray(fold_sz, dtype=dtype),
@@ -519,29 +408,16 @@ def _fold_axial_t_tables(
     p_in: int,
     dtype: np.dtype[Any],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pack axial ``z``-shift blocks into unit-stride ``(P_in, P_out, P_out)``
-    M2M table and ``(P_out, P_in, P_in)`` transpose L2L table."""
-    po1 = p_out + 1
-    pi1 = p_in + 1
-    t_m2m = np.zeros((pi1, po1, po1), dtype=np.float64)
-    t_l2l = np.zeros((po1, pi1, pi1), dtype=np.float64)
-    m_max = min(p_out, p_in)
-    for m in range(m_max + 1):
-        zm = blocks_by_m[m]  # (p_out - m + 1, p_in - m + 1)
-        for lo in range(m, p_out + 1):
-            io = lo - m
-            for li in range(m, p_in + 1):
-                ii = li - m
-                val = float(zm[io, ii])
-                if val == 0.0:
-                    continue
-                # cs = 0: (a=lo, b=m), (a_in=li, b_in=m)
-                t_m2m[li, lo, m] = val
-                t_l2l[lo, li, m] = val
-                if m >= 1:
-                    # cs = 1: (a=m-1, b=lo), (a_in=m-1, b_in=li)
-                    t_m2m[li, m - 1, lo] = val
-                    t_l2l[lo, m - 1, li] = val
+    """Pack axial ``z``-shift blocks into unit-stride M2M & L2L folded tables."""
+    t_m2m = np.zeros((p_in + 1, p_out + 1, p_out + 1), dtype=np.float64)
+    t_l2l = np.zeros((p_out + 1, p_in + 1, p_in + 1), dtype=np.float64)
+    for m in range(min(p_out, p_in) + 1):
+        zm = blocks_by_m[m]
+        t_m2m[m:, m:, m] = zm.T
+        t_l2l[m:, m:, m] = zm
+        if m >= 1:
+            t_m2m[m:, m - 1, m:] = zm.T
+            t_l2l[m:, m - 1, m:] = zm
     return (
         np.ascontiguousarray(t_m2m, dtype=dtype),
         np.ascontiguousarray(t_l2l, dtype=dtype),
@@ -553,35 +429,27 @@ def _fold_cyclic_w_tables(
     order: int,
     dtype: np.dtype[Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pack ``W_z2x`` and ``W_z2x^T`` into unit-stride ``(P, P, P)`` folded
-    ``(w_c0, w_c1, w_t_c0, w_t_c1)`` tables."""
+    """Pack ``W_z2x`` and ``W_z2x^T`` into unit-stride ``(P, P, P)`` tables."""
     p1 = order + 1
-    w_c0 = np.zeros((p1, p1, p1), dtype=np.float64)
-    w_c1 = np.zeros((p1, p1, p1), dtype=np.float64)
-    wt_c0 = np.zeros((p1, p1, p1), dtype=np.float64)
-    wt_c1 = np.zeros((p1, p1, p1), dtype=np.float64)
+    w_c0, w_c1 = np.zeros((p1, p1, p1)), np.zeros((p1, p1, p1))
+    wt_c0, wt_c1 = np.zeros((p1, p1, p1)), np.zeros((p1, p1, p1))
     for ell in range(p1):
-        w_blk = w_blocks_by_l[ell]
-        wt_blk = w_blk.T
-        for a in range(p1):
-            for b in range(p1):
-                if a >= b:
-                    if a != ell:
-                        continue
-                    m_out, cs_out = b, 0
-                else:
-                    if b != ell:
-                        continue
-                    m_out, cs_out = a + 1, 1
-                r_loc = 0 if m_out == 0 else (2 * m_out - 1 + cs_out)
-                for k in range(ell + 1):
-                    c_loc = 0 if k == 0 else (2 * k - 1)
-                    w_c0[k, a, b] = float(w_blk[r_loc, c_loc])
-                    wt_c0[k, a, b] = float(wt_blk[r_loc, c_loc])
-                for k in range(ell):
-                    c_loc = 2 * (k + 1)
-                    w_c1[k, a, b] = float(w_blk[r_loc, c_loc])
-                    wt_c1[k, a, b] = float(wt_blk[r_loc, c_loc])
+        w_blk, wt_blk = w_blocks_by_l[ell], w_blocks_by_l[ell].T
+        c0 = np.array([0 if k == 0 else 2 * k - 1 for k in range(ell + 1)])
+        c1 = np.array([2 * (k + 1) for k in range(ell)], dtype=np.intp)
+        # cs = 0: a == ell, b = 0..ell
+        r0 = np.array([0 if b == 0 else 2 * b - 1 for b in range(ell + 1)])
+        w_c0[: ell + 1, ell, : ell + 1] = w_blk[np.ix_(r0, c0)].T
+        wt_c0[: ell + 1, ell, : ell + 1] = wt_blk[np.ix_(r0, c0)].T
+        if ell > 0:
+            w_c1[:ell, ell, : ell + 1] = w_blk[np.ix_(r0, c1)].T
+            wt_c1[:ell, ell, : ell + 1] = wt_blk[np.ix_(r0, c1)].T
+            # cs = 1: b == ell, a = 0..ell - 1 (m_out = a + 1)
+            r1 = np.array([2 * (a + 1) for a in range(ell)])
+            w_c0[: ell + 1, :ell, ell] = w_blk[np.ix_(r1, c0)].T
+            wt_c0[: ell + 1, :ell, ell] = wt_blk[np.ix_(r1, c0)].T
+            w_c1[:ell, :ell, ell] = w_blk[np.ix_(r1, c1)].T
+            wt_c1[:ell, :ell, ell] = wt_blk[np.ix_(r1, c1)].T
     return (
         np.ascontiguousarray(w_c0, dtype=dtype),
         np.ascontiguousarray(w_c1, dtype=dtype),
@@ -644,20 +512,16 @@ def _get_compiled_rsr_gpu_kernel(
     """Return a context-cached compiled RSR GPU kernel with ``checking_once``."""
     ctx = queue.context
     key = (kind, int(order_ch), int(order_mid), int(order_par), dt.str, dev_kind)
-    per_ctx = _RSR_GPU_COMPILED_CACHE.get(ctx)
-    if per_ctx is None:
-        per_ctx = {}
-        _RSR_GPU_COMPILED_CACHE[ctx] = per_ctx
+    per_ctx = _RSR_GPU_COMPILED_CACHE.setdefault(ctx, {})
     compiled = per_ctx.get(key)
     if compiled is None:
-        sched = (
-            taylor_rsr_cyclic_m2m_gpu_schedule(
-                order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
-            )
+        sched_fn = (
+            taylor_rsr_cyclic_m2m_gpu_schedule
             if kind == "m2m"
-            else taylor_rsr_cyclic_l2l_gpu_schedule(
-                order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
-            )
+            else taylor_rsr_cyclic_l2l_gpu_schedule
+        )
+        sched = sched_fn(
+            order_ch, order_mid, order_par, dtype=dt, device_kind=dev_kind
         )
         compiled = sched.compiled(inner_opencl_context(ctx)).checking_once()
         per_ctx[key] = compiled
@@ -673,82 +537,71 @@ def build_rsr_cyclic_gpu_device_tables(
     n_parents: int,
     work_dtype: Any,
 ) -> _RSRGPUDeviceTables:
-    """Upload folded unit-stride GPU cyclic RSR tables and ragged ``0/1``
-    octant child scatter indices to *queue*."""
+    """Upload folded unit-stride GPU cyclic RSR tables to *queue*."""
     _, cla = _require_pyopencl()
     dt = np.dtype(work_dtype)
-    p_ch = ops.basis_child.order
-    p_mid = ops.basis_mid.order
-    p_par = ops.basis_parent.order
-
+    p_ch, p_mid, p_par = (
+        ops.basis_child.order,
+        ops.basis_mid.order,
+        ops.basis_parent.order,
+    )
     ch_idx, ch_sz = _fold_basis_tables(ops.basis_child, dt)
     _, mid_sz = _fold_basis_tables(ops.basis_mid, dt)
     par_idx, par_sz = _fold_basis_tables(ops.basis_parent, dt)
-
     t1_m, t1_l = _fold_axial_t_tables(ops.t1_blocks_by_m, p_mid, p_ch, dt)
     t2_m, t2_l = _fold_axial_t_tables(ops.t2_blocks_by_m, p_mid, p_mid, dt)
-    if p_mid == p_par:
-        t3_m, t3_l = t2_m, t2_l
-    else:
-        t3_m, t3_l = _fold_axial_t_tables(ops.t3_blocks_by_m, p_par, p_mid, dt)
-
     wm_c0, wm_c1, wm_t_c0, wm_t_c1 = _fold_cyclic_w_tables(
         ops.w_mid_blocks_by_l, p_mid, dt
     )
-    if p_mid == p_par:
-        wp_c0, wp_c1, wp_t_c0, wp_t_c1 = wm_c0, wm_c1, wm_t_c0, wm_t_c1
-    else:
-        wp_c0, wp_c1, wp_t_c0, wp_t_c1 = _fold_cyclic_w_tables(
-            ops.w_mid_blocks_by_l[: p_par + 1], p_par, dt
-        )
 
-    # Build 2-axis ragged per-parent active-child scatter tables
     order_p = np.argsort(active_child_parent, kind="stable")
     p_s = active_child_parent[order_p]
     o_s = active_child_oct[order_p]
     d_s = active_child_dst[order_p]
-    counts = np.bincount(p_s, minlength=int(n_parents)).astype(np.int32)
     offs = np.zeros(int(n_parents) + 1, dtype=np.int32)
-    np.cumsum(counts, out=offs[1:])
-    offs_d = cla.to_device(queue, offs)
-    par_dst_rows = Rows(
-        cla.to_device(queue, np.ascontiguousarray(d_s, dtype=np.int32)),
-        offsets=offs_d,
+    np.cumsum(
+        np.bincount(p_s, minlength=int(n_parents)).astype(np.int32), out=offs[1:]
     )
-    par_q_rows = Rows(
-        cla.to_device(queue, np.ascontiguousarray(o_s & 3, dtype=np.int32)),
-        offsets=offs_d,
-    )
-    par_sz_rows = Rows(
-        cla.to_device(queue, np.ascontiguousarray((o_s >> 2) & 1, dtype=np.int32)),
-        offsets=offs_d,
-    )
+    up = lambda arr: cla.to_device(queue, np.ascontiguousarray(arr))  # noqa: E731
+    offs_d = up(offs)
 
-    def _up(arr: np.ndarray) -> pyopencl.array.Array:
-        return cla.to_device(queue, np.ascontiguousarray(arr))
-
-    wm_c0_d, wm_c1_d = _up(wm_c0), _up(wm_c1)
-    wm_t_c0_d, wm_t_c1_d = _up(wm_t_c0), _up(wm_t_c1)
-    t2_m_d, t2_l_d = _up(t2_m), _up(t2_l)
+    wm_c0_d, wm_c1_d, wm_t_c0_d, wm_t_c1_d = (
+        up(wm_c0),
+        up(wm_c1),
+        up(wm_t_c0),
+        up(wm_t_c1),
+    )
+    t2_m_d, t2_l_d = up(t2_m), up(t2_l)
     if p_mid == p_par:
-        wp_c0_d, wp_c1_d = wm_c0_d, wm_c1_d
-        wp_t_c0_d, wp_t_c1_d = wm_t_c0_d, wm_t_c1_d
+        wp_c0_d, wp_c1_d, wp_t_c0_d, wp_t_c1_d = (
+            wm_c0_d,
+            wm_c1_d,
+            wm_t_c0_d,
+            wm_t_c1_d,
+        )
         t3_m_d, t3_l_d = t2_m_d, t2_l_d
     else:
-        wp_c0_d, wp_c1_d = _up(wp_c0), _up(wp_c1)
-        wp_t_c0_d, wp_t_c1_d = _up(wp_t_c0), _up(wp_t_c1)
-        t3_m_d, t3_l_d = _up(t3_m), _up(t3_l)
+        wp_c0, wp_c1, wp_t_c0, wp_t_c1 = _fold_cyclic_w_tables(
+            ops.w_mid_blocks_by_l[: p_par + 1], p_par, dt
+        )
+        t3_m, t3_l = _fold_axial_t_tables(ops.t3_blocks_by_m, p_par, p_mid, dt)
+        wp_c0_d, wp_c1_d, wp_t_c0_d, wp_t_c1_d = (
+            up(wp_c0),
+            up(wp_c1),
+            up(wp_t_c0),
+            up(wp_t_c1),
+        )
+        t3_m_d, t3_l_d = up(t3_m), up(t3_l)
 
-    ch_idx_d = _up(ch_idx)
-    ch_sz_d = _up(ch_sz)
+    ch_idx_d, ch_sz_d = up(ch_idx), up(ch_sz)
     if p_mid == p_ch:
         ch_idx_m2m_d, ch_sz_m2m_d = ch_idx_d, ch_sz_d
     else:
-        ch_idx_pad = np.zeros((p_mid + 1, p_mid + 1), dtype=np.int32)
-        ch_sz_pad = np.zeros((p_mid + 1, p_mid + 1), dtype=dt)
-        ch_idx_pad[: p_ch + 1, : p_ch + 1] = ch_idx
-        ch_sz_pad[: p_ch + 1, : p_ch + 1] = ch_sz
-        ch_idx_m2m_d, ch_sz_m2m_d = _up(ch_idx_pad), _up(ch_sz_pad)
+        ci_pad = np.zeros((p_mid + 1, p_mid + 1), dtype=np.int32)
+        cs_pad = np.zeros((p_mid + 1, p_mid + 1), dtype=dt)
+        ci_pad[: p_ch + 1, : p_ch + 1] = ch_idx
+        cs_pad[: p_ch + 1, : p_ch + 1] = ch_sz
+        ch_idx_m2m_d, ch_sz_m2m_d = up(ci_pad), up(cs_pad)
 
     return _RSRGPUDeviceTables(
         order_ch=p_ch,
@@ -759,14 +612,14 @@ def build_rsr_cyclic_gpu_device_tables(
         ch_fold_sz=ch_sz_d,
         ch_fold_idx_m2m=ch_idx_m2m_d,
         ch_fold_sz_m2m=ch_sz_m2m_d,
-        mid_fold_sz=_up(mid_sz),
-        par_fold_idx=_up(par_idx),
-        par_fold_idx_t=_up(par_idx.T),
-        par_fold_sz=_up(par_sz),
-        t1_fold=_up(t1_m),
+        mid_fold_sz=up(mid_sz),
+        par_fold_idx=up(par_idx),
+        par_fold_idx_t=up(par_idx.T),
+        par_fold_sz=up(par_sz),
+        t1_fold=up(t1_m),
         t2_fold=t2_m_d,
         t3_fold=t3_m_d,
-        t1_tr_fold=_up(t1_l),
+        t1_tr_fold=up(t1_l),
         t2_tr_fold=t2_l_d,
         t3_tr_fold=t3_l_d,
         wm_c0=wm_c0_d,
@@ -777,9 +630,11 @@ def build_rsr_cyclic_gpu_device_tables(
         wp_c1=wp_c1_d,
         wp_t_c0=wp_t_c0_d,
         wp_t_c1=wp_t_c1_d,
-        par_child_dst_rows=par_dst_rows,
-        par_child_q_rows=par_q_rows,
-        par_child_sz_rows=par_sz_rows,
+        par_child_dst_rows=Rows(up(d_s.astype(np.int32)), offsets=offs_d),
+        par_child_q_rows=Rows(up((o_s & 3).astype(np.int32)), offsets=offs_d),
+        par_child_sz_rows=Rows(
+            up(((o_s >> 2) & 1).astype(np.int32)), offsets=offs_d
+        ),
     )
 
 
@@ -805,18 +660,14 @@ def _get_or_build_gpu_tables(
             tables, "child_ids_3d", hplan.child_ids_dev.reshape((n_par, 2, 4))
         )
         object.__setattr__(
-            tables,
-            "child_valid_3d",
-            hplan.child_valid_dev.reshape((n_par, 2, 4)),
+            tables, "child_valid_3d", hplan.child_valid_dev.reshape((n_par, 2, 4))
         )
     hplan._rsr_gpu_tables = tables
     return tables
 
 
 def can_run_rsr_cyclic_opencl(ops: RSROperators) -> bool:
-    """Return ``True`` if *ops* can execute directly on the OpenCL ``__local``
-    fused cyclic kernel (2nd-order 3D isotropic PDE with
-    ``order_mid <= MAX_GPU_CYCLIC_ORDER_MID``)."""
+    """Return ``True`` if *ops* can run on the OpenCL ``__local`` cyclic kernel."""
     return (
         ops.basis_parent.pde_order == 2
         and ops.basis_child.pde_order == 2
@@ -831,8 +682,7 @@ def run_rsr_cyclic_m2m_opencl(
     mp_parent: pyopencl.array.Array,
     wait_for: tuple[cl.Event, ...] | list[cl.Event] = (),
 ) -> cl.Event:
-    """Execute fused cyclic ``8 -> 4 -> 2 -> 1`` M2M directly on OpenCL device
-    arrays using ``__local`` shared memory (zero host round-trips)."""
+    """Execute fused cyclic ``8 -> 4 -> 2 -> 1`` M2M on OpenCL device arrays."""
     cl, _ = _require_pyopencl()
     n_par = int(hplan.n_parents)
     if n_par == 0:
@@ -853,7 +703,7 @@ def run_rsr_cyclic_m2m_opencl(
         if tb.child_valid_3d is not None
         else hplan.child_valid_dev.reshape((n_par, 2, 4))
     )
-    evt = compiled.launch(
+    return compiled.launch(
         queue,
         mpole_child=mp_child,
         child_ids=c_ids_3d,
@@ -874,7 +724,6 @@ def run_rsr_cyclic_m2m_opencl(
         mpole_parent=mp_parent,
         wait_for=list(wait_for),
     )
-    return evt
 
 
 def run_rsr_cyclic_l2l_opencl(
@@ -884,8 +733,7 @@ def run_rsr_cyclic_l2l_opencl(
     loc_child: pyopencl.array.Array,
     wait_for: tuple[cl.Event, ...] | list[cl.Event] = (),
 ) -> cl.Event:
-    """Execute fused cyclic ``1 -> 2 -> 4 -> 8`` L2L directly on OpenCL device
-    arrays using ``__local`` shared memory (zero host round-trips)."""
+    """Execute fused cyclic ``1 -> 2 -> 4 -> 8`` L2L on OpenCL device arrays."""
     cl, _ = _require_pyopencl()
     if int(hplan.n_parents) == 0 or int(hplan.n_active_children) == 0:
         return cl.enqueue_marker(queue, wait_for=list(wait_for))
@@ -895,7 +743,7 @@ def run_rsr_cyclic_l2l_opencl(
     compiled = _get_compiled_rsr_gpu_kernel(
         queue, "l2l", tb.order_ch, tb.order_mid, tb.order_par, dt, dev_kind
     )
-    evt = compiled.launch(
+    return compiled.launch(
         queue,
         loc_parent=loc_parent,
         src_parent=hplan.parent_local_ids_dev,
@@ -918,4 +766,3 @@ def run_rsr_cyclic_l2l_opencl(
         loc_child=loc_child,
         wait_for=list(wait_for),
     )
-    return evt

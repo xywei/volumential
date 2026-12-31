@@ -11,24 +11,14 @@ import numpy as np
 
 from volumential.fmm.compressed_bbq import BBQKernelSpec
 from volumential.fmm.recursive_3d_rcip import SphericalLens3D
-from volumential.fmm.unified_bbq._classification import (
-    BBQFeatureClassification,
-)
-from volumential.fmm.unified_bbq._config import (
-    UnifiedBBQConfig,
-    UnifiedBBQResult,
-)
+from volumential.fmm.unified_bbq._classification import BBQFeatureClassification
+from volumential.fmm.unified_bbq._config import UnifiedBBQConfig, UnifiedBBQResult
 from volumential.fmm.unified_bbq._patches import make_lens_patch_surface
 from volumential.fmm.unified_bbq._sampling import (
     make_five_exterior_sources_for_geometry,
     sample_stratified_targets_for_geometry,
 )
 from volumential.fmm.unified_bbq._solver import UnifiedBBQSurfaceSolver
-
-
-# ---------------------------------------------------------------------------
-# 6. 60-Degree Lens Side-by-Side Comparison (Unrefined vs Unified RKE-RCIP)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -94,43 +84,32 @@ def compare_lens_unrefined_vs_unified_bbq(
     seed: int = 20261226,
     tol: float = 1e-10,
 ) -> LensComparisonResult:
-    """Compare unrefined BBQ vs. Unified RKE-RCIP BBQ on the 60-degree lens.
-
-    Both solvers receive the exact same patched 60-degree lens surface, the
-    exact same exterior source(s), and the exact same interior & near-edge
-    target points at matched coarse DOF count (default ``2560`` vs ``2560``).
-    Unrefined BBQ saturates around ``~5e-4`` due to the unresolved corner
-    density singularity, whereas Unified RKE-RCIP BBQ achieves ``< 1e-10``
-    interior and ``< 1e-9`` close to the curved crease.
-    """
+    """Compare unrefined BBQ vs. Unified RKE-RCIP BBQ on the 60-degree lens."""
     lens = SphericalLens3D(radius=0.5, half_angle_deg=30.0)
     lens_surf = make_lens_patch_surface(
         lens, subdivisions=subdivisions, quad_order=quad_order
     )
     spec = BBQKernelSpec(family=pde, layer_kind="double", param=param)
-
     src_list = (
         make_five_exterior_sources_for_geometry(lens)
         if sources is None
         else list(sources)
     )
-    tgts, _dists, band_labels, c_int, c_near = (
-        sample_stratified_targets_for_geometry(
-            lens, n_per_band=n_targets_per_band, seed=seed
-        )
+    tgts, _, band_labels, c_int, c_near = sample_stratified_targets_for_geometry(
+        lens, n_per_band=n_targets_per_band, seed=seed
     )
 
-    # 1. Unrefined single-level BBQ on the patched 60-degree lens
-    cfg_unref = UnifiedBBQConfig(
-        kernel=spec,
-        tol=min(tol, 1e-8),
-        use_preconditioner=True,
-        q_coarse=min(4, max(2, quad_order // 2)),
-        gmres_tol=1e-10,
-        allow_unrefined_bbq=True,
-    )
-    solver_unref = UnifiedBBQSurfaceSolver(lens_surf, cfg_unref)
-    res_unref = solver_unref.solve_dirichlet_for_sources(
+    res_unref = UnifiedBBQSurfaceSolver(
+        lens_surf,
+        UnifiedBBQConfig(
+            kernel=spec,
+            tol=min(tol, 1e-8),
+            use_preconditioner=True,
+            q_coarse=min(4, max(2, quad_order // 2)),
+            gmres_tol=1e-10,
+            allow_unrefined_bbq=True,
+        ),
+    ).solve_dirichlet_for_sources(
         src_list,
         tgts,
         canonical_interior=c_int,
@@ -138,17 +117,18 @@ def compare_lens_unrefined_vs_unified_bbq(
         band_labels=band_labels,
     )
 
-    # 2. Unified RKE-RCIP BBQ on the exact same patched 60-degree lens
-    cfg_uni = UnifiedBBQConfig(
-        kernel=spec,
-        tol=tol,
-        n_phi=n_phi,
-        p_u=p_u,
-        n_sub=n_sub,
-        gmres_tol=1e-13,
-        allow_unrefined_bbq=False,
+    solver_uni = UnifiedBBQSurfaceSolver(
+        lens_surf,
+        UnifiedBBQConfig(
+            kernel=spec,
+            tol=tol,
+            n_phi=n_phi,
+            p_u=p_u,
+            n_sub=n_sub,
+            gmres_tol=1e-13,
+            allow_unrefined_bbq=False,
+        ),
     )
-    solver_uni = UnifiedBBQSurfaceSolver(lens_surf, cfg_uni)
     res_uni = solver_uni.solve_dirichlet_for_sources(
         src_list,
         tgts,
@@ -157,10 +137,14 @@ def compare_lens_unrefined_vs_unified_bbq(
         band_labels=band_labels,
     )
 
-    u_int = float(res_unref.err_interior or 0.0)
-    u_near = float(res_unref.err_near_feature or 0.0)
-    r_int = float(res_uni.err_interior or 0.0)
-    r_near = float(res_uni.err_near_feature or 0.0)
+    u_int, u_near = (
+        float(res_unref.err_interior or 0.0),
+        float(res_unref.err_near_feature or 0.0),
+    )
+    r_int, r_near = (
+        float(res_uni.err_interior or 0.0),
+        float(res_uni.err_near_feature or 0.0),
+    )
     return LensComparisonResult(
         pde=pde,
         param=float(param),
@@ -183,4 +167,3 @@ def compare_lens_unrefined_vs_unified_bbq(
         unrefined_result=res_unref,
         unified_result=res_uni,
     )
-

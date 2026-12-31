@@ -3,17 +3,13 @@
 
 from __future__ import annotations
 
-from collections.abc import (
-    Callable,
-    Mapping,
-    Sequence,
-)
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from loopty.pipeline.mpi import compute_csr_halo_plan
 
-from volumential.fmm.distributed_mpi._comm import _load_loopty_mpi
 from volumential.fmm.distributed_mpi._octree import (
     DistributedOctreeGeometry,
     _canonical_list2_cone_tables_3d,
@@ -29,9 +25,9 @@ from volumential.fmm.distributed_mpi._partition import (
 class ConeCSR:
     """Compact ``int32`` CSR of List-2 pairs for one directional cone."""
 
-    starts: np.ndarray  # int32, (n_tgt + 1,)
-    sbox: np.ndarray  # int32, (n_pairs,)
-    cid: np.ndarray  # int32, (n_pairs,)
+    starts: np.ndarray
+    sbox: np.ndarray
+    cid: np.ndarray
     n_pairs: int
 
 @dataclass(frozen=True)
@@ -90,21 +86,15 @@ class LevelCollarPlan:
 
 @dataclass(frozen=True)
 class CrossRankHierarchySchedule:
-    """Cross-rank parent-child M2M/L2L boundary exchange schedule for a level.
-
-    Empty for power-of-2 uniform trees (where every subtree below the coarse
-    split is rank-local), and exact for arbitrary :math:`P` or adaptive trees.
-    """
+    """Cross-rank parent-child M2M/L2L boundary exchange schedule for a level."""
 
     child_level: int
     parent_level: int
     rank: int
-    # Local children whose parent is owned by a remote rank
     remote_parent_peers: tuple[int, ...]
     remote_parent_global_ids: Mapping[int, np.ndarray]
     remote_parent_child_local: Mapping[int, np.ndarray]
     remote_parent_child_octant: Mapping[int, np.ndarray]
-    # Owned parents that receive partial M2M from a remote child peer
     remote_child_peers: tuple[int, ...]
     remote_child_parent_global_ids: Mapping[int, np.ndarray]
     remote_child_parent_local_ids: Mapping[int, np.ndarray]
@@ -143,278 +133,125 @@ class List1CollarPlan:
         return int(self.boundary_target_local.size)
 
 def _build_cone_csrs_from_pairs(
-    n_tgt: int,
-    t_local: np.ndarray,
-    s_local: np.ndarray,
-    tgt_coords: np.ndarray,
-    src_coords: np.ndarray,
+    n_tgt: int, t_local: np.ndarray, s_local: np.ndarray,
+    tgt_coords: np.ndarray, src_coords: np.ndarray,
 ) -> tuple[ConeCSR, ...]:
     """Classify ``(t_local, s_local)`` List-2 pairs into 6 directional ConeCSRs."""
     n_t = int(n_tgt)
-    empty_st = np.zeros(n_t + 1, dtype=np.int32)
-    empty_i = np.empty(0, dtype=np.int32)
+    est, ei = np.zeros(n_t + 1, np.int32), np.empty(0, np.int32)
     if t_local.size == 0 or n_t == 0:
-        return tuple(ConeCSR(empty_st, empty_i, empty_i, 0) for _ in range(6))
-
+        return tuple(ConeCSR(est, ei, ei, 0) for _ in range(6))
     _, cone_lut, cid_lut = _canonical_list2_cone_tables_3d()
-    diff = tgt_coords[t_local] - src_coords[s_local]
-    packed = ((diff[:, 0] + 3) * 7 + (diff[:, 1] + 3)) * 7 + (diff[:, 2] + 3)
-    cones = cone_lut[packed]
-    cids = cid_lut[packed]
-
-    csrs: list[ConeCSR] = []
-    for cone_id in range(6):
-        mask = cones == cone_id
-        if not bool(np.any(mask)):
-            csrs.append(ConeCSR(empty_st.copy(), empty_i, empty_i, 0))
+    d = tgt_coords[t_local] - src_coords[s_local]
+    pk = ((d[:, 0] + 3) * 7 + (d[:, 1] + 3)) * 7 + (d[:, 2] + 3)
+    cones, cids, csrs = cone_lut[pk], cid_lut[pk], []
+    for cid_c in range(6):
+        if not np.any(m := cones == cid_c):
+            csrs.append(ConeCSR(est.copy(), ei, ei, 0))
             continue
-        ct = t_local[mask]
-        cs = s_local[mask]
-        cc = cids[mask]
-        ord_t = np.argsort(ct, kind="stable")
-        ct_s = ct[ord_t]
-        cs_s = np.ascontiguousarray(cs[ord_t], dtype=np.int32)
-        cc_s = np.ascontiguousarray(cc[ord_t], dtype=np.int32)
-        cnts = np.bincount(ct_s, minlength=n_t)
-        starts = np.zeros(n_t + 1, dtype=np.int32)
-        np.cumsum(cnts, out=starts[1:])
-        csrs.append(
-            ConeCSR(starts=starts, sbox=cs_s, cid=cc_s, n_pairs=int(cs_s.size))
-        )
+        ct = t_local[m]
+        ot = np.argsort(ct, kind="stable")
+        cs_s = np.ascontiguousarray(s_local[m][ot], np.int32)
+        cc_s = np.ascontiguousarray(cids[m][ot], np.int32)
+        st = np.zeros(n_t + 1, np.int32)
+        np.cumsum(np.bincount(ct[ot], minlength=n_t), out=st[1:])
+        csrs.append(ConeCSR(st, cs_s, cc_s, int(cs_s.size)))
     return tuple(csrs)
 
 def _build_symmetric_peer_schedule(
-    *,
-    rank: int,
-    owned_start: int,
-    remote_pairs_t_local: np.ndarray,
-    remote_pairs_s_global: np.ndarray,
-    owner_lookup: Callable[[int], int],
-    tag_prefix: int,
+    rank: int, owned_start: int, t_local: np.ndarray, s_global: np.ndarray,
+    owner_lookup: Callable[[int], int], tag_prefix: int,
 ) -> tuple[np.ndarray, PeerCollarSchedule]:
-    """Build deterministic symmetric send/recv collar schedules from remote pairs.
-
-    Exploits the exact symmetry of both List-2 and List-1 interaction graphs
-    (``(t, s) in E <=> (s, t) in E``): every remote pair ``(t_local, s_global)``
-    simultaneously identifies:
-
-    - ``s_global`` as an item *rank* must receive from ``peer = owner(s_global)``,
-    - ``owned_start + t_local`` as an item *rank* must send to ``peer``.
-
-    Sorting both per-peer index lists in ascending global index guarantees
-    exact 1-to-1 buffer alignment across ranks with zero all-to-all metadata
-    exchange.
-    """
+    """Build deterministic symmetric send/recv collar schedules from remote pairs."""
     r = int(rank)
-    if remote_pairs_s_global.size == 0:
-        empty_i = np.empty(0, dtype=np.int32)
-        sched = PeerCollarSchedule(
-            rank=r,
-            send_peers=(),
-            recv_peers=(),
-            send_counts={},
-            recv_counts={},
-            send_global_indices={},
-            send_local_indices={},
-            recv_global_indices={},
-            recv_ghost_slots={},
-            tags_send={},
-            tags_recv={},
+    if not s_global.size:
+        return np.empty(0, np.int32), PeerCollarSchedule(
+            r, (), (), {}, {}, {}, {}, {}, {}, {}, {}
         )
-        return empty_i, sched
-
-    collar_globals = np.unique(remote_pairs_s_global).astype(np.int32)
-    slot_map = {int(g): idx for idx, g in enumerate(collar_globals.tolist())}
-
-    recv_by_peer: dict[int, set[int]] = {}
-    send_by_peer: dict[int, set[int]] = {}
-    # Cache peer lookup per unique remote box
-    peer_of_box: dict[int, int] = {
-        int(g): owner_lookup(int(g)) for g in collar_globals.tolist()
-    }
-    for t_loc, s_glob in zip(
-        remote_pairs_t_local.tolist(), remote_pairs_s_global.tolist(), strict=True
-    ):
-        peer = peer_of_box[s_glob]
-        recv_by_peer.setdefault(peer, set()).add(s_glob)
-        send_by_peer.setdefault(peer, set()).add(owned_start + t_loc)
-
-    send_peers = tuple(sorted(send_by_peer))
-    recv_peers = tuple(sorted(recv_by_peer))
-
-    send_counts: dict[int, int] = {}
-    recv_counts: dict[int, int] = {}
-    send_globals: dict[int, np.ndarray] = {}
-    send_locals: dict[int, np.ndarray] = {}
-    recv_globals: dict[int, np.ndarray] = {}
-    recv_slots: dict[int, np.ndarray] = {}
-    tags_send: dict[int, int] = {}
-    tags_recv: dict[int, int] = {}
-
-    for peer in send_peers:
-        arr_g = np.asarray(sorted(send_by_peer[peer]), dtype=np.int32)
-        send_globals[peer] = arr_g
-        send_locals[peer] = (arr_g - owned_start).astype(np.int32)
-        send_counts[peer] = int(arr_g.size)
-        # Unique deterministic tag per (tag_prefix, src_rank, dst_rank)
-        tags_send[peer] = tag_prefix + r * 1024 + peer
-
-    for peer in recv_peers:
-        arr_g = np.asarray(sorted(recv_by_peer[peer]), dtype=np.int32)
-        recv_globals[peer] = arr_g
-        recv_slots[peer] = np.asarray(
-            [slot_map[int(g)] for g in arr_g.tolist()], dtype=np.int32
-        )
-        recv_counts[peer] = int(arr_g.size)
-        tags_recv[peer] = tag_prefix + peer * 1024 + r
-
-    sched = PeerCollarSchedule(
-        rank=r,
-        send_peers=send_peers,
-        recv_peers=recv_peers,
-        send_counts=send_counts,
-        recv_counts=recv_counts,
-        send_global_indices=send_globals,
-        send_local_indices=send_locals,
-        recv_global_indices=recv_globals,
-        recv_ghost_slots=recv_slots,
-        tags_send=tags_send,
-        tags_recv=tags_recv,
+    col_g = np.unique(s_global).astype(np.int32)
+    smap = {int(g): i for i, g in enumerate(col_g.tolist())}
+    pof = {int(g): owner_lookup(int(g)) for g in col_g.tolist()}
+    rby: dict[int, set[int]] = {}
+    sby: dict[int, set[int]] = {}
+    for tl, sg in zip(t_local.tolist(), s_global.tolist(), strict=True):
+        rby.setdefault(pof[sg], set()).add(sg)
+        sby.setdefault(pof[sg], set()).add(owned_start + tl)
+    sp, rp = tuple(sorted(sby)), tuple(sorted(rby))
+    sg_m = {p: np.asarray(sorted(sby[p]), np.int32) for p in sp}
+    rg_m = {p: np.asarray(sorted(rby[p]), np.int32) for p in rp}
+    return col_g, PeerCollarSchedule(
+        r, sp, rp, {p: int(sg_m[p].size) for p in sp},
+        {p: int(rg_m[p].size) for p in rp}, sg_m,
+        {p: (sg_m[p] - owned_start).astype(np.int32) for p in sp}, rg_m,
+        {p: np.asarray([smap[int(g)] for g in rg_m[p].tolist()], np.int32)
+         for p in rp},
+        {p: tag_prefix + r * 1024 + p for p in sp},
+        {p: tag_prefix + p * 1024 + r for p in rp},
     )
-    return collar_globals, sched
 
 def _build_cross_rank_hierarchy_schedule(
     partition: MortonBrickPartition, child_level: int, rank: int
 ) -> CrossRankHierarchySchedule:
     """Build cross-rank parent-child schedule between *child_level* and parent."""
     geom = partition.geometry
-    c_lev = int(child_level)
-    p_lev = c_lev - 1
-    r = int(rank)
-
-    c_lo, c_hi = partition.owned_range(c_lev, r)
-    p_lo, p_hi = partition.owned_range(p_lev, r)
-    parents_c = geom.level_parent_pos[c_lev]
-    octs_c = geom.level_child_octant[c_lev]
-
-    # 1. Owned children on rank r whose parent is owned by a remote peer q != r
-    rp_map: dict[int, list[tuple[int, int, int]]] = {}
-    for loc_i, g_c in enumerate(range(c_lo, c_hi)):
-        p_glob = int(parents_c[g_c])
-        p_owner = partition.owner_of(p_lev, p_glob)
-        if p_owner != r:
-            rp_map.setdefault(p_owner, []).append(
-                (p_glob, loc_i, int(octs_c[g_c]))
-            )
-
-    remote_parent_peers = tuple(sorted(rp_map))
-    rp_p_gids: dict[int, np.ndarray] = {}
-    rp_c_loc: dict[int, np.ndarray] = {}
-    rp_c_oct: dict[int, np.ndarray] = {}
-    tags_m2m_send: dict[int, int] = {}
-    tags_l2l_recv: dict[int, int] = {}
-    m2m_base = 10_000 + c_lev * 2048
-    l2l_base = 20_000 + c_lev * 2048
-
-    for peer in remote_parent_peers:
-        entries = rp_map[peer]
-        unique_ps = sorted({e[0] for e in entries})
-        rp_p_gids[peer] = np.asarray(unique_ps, dtype=np.int32)
-        rp_c_loc[peer] = np.asarray([e[1] for e in entries], dtype=np.int32)
-        rp_c_oct[peer] = np.asarray([e[2] for e in entries], dtype=np.int8)
-        tags_m2m_send[peer] = m2m_base + r * 64 + peer
-        tags_l2l_recv[peer] = l2l_base + peer * 64 + r
-
-    # 2. Owned parents on rank r that have remote children on some peer q != r
-    #    Because child ranges are contiguous and parents_c is monotone, only
-    #    children whose parent lies in [p_lo, p_hi) can contribute!
-    rc_map: dict[int, set[int]] = {}
-    if p_lo < p_hi and parents_c.size > 0:
-        c_start = int(np.searchsorted(parents_c, p_lo, side="left"))
-        c_end = int(np.searchsorted(parents_c, p_hi, side="left"))
-        for g_c in range(c_start, c_end):
-            if c_lo <= g_c < c_hi:
-                continue
-            c_owner = partition.owner_of(c_lev, g_c)
-            rc_map.setdefault(c_owner, set()).add(int(parents_c[g_c]))
-
-    remote_child_peers = tuple(sorted(rc_map))
-    rc_p_gids: dict[int, np.ndarray] = {}
-    rc_p_lids: dict[int, np.ndarray] = {}
-    tags_m2m_recv: dict[int, int] = {}
-    tags_l2l_send: dict[int, int] = {}
-
-    for peer in remote_child_peers:
-        p_arr = np.asarray(sorted(rc_map[peer]), dtype=np.int32)
-        rc_p_gids[peer] = p_arr
-        rc_p_lids[peer] = (p_arr - p_lo).astype(np.int32)
-        tags_m2m_recv[peer] = m2m_base + peer * 64 + r
-        tags_l2l_send[peer] = l2l_base + r * 64 + peer
-
+    cl, pl, r = int(child_level), int(child_level) - 1, int(rank)
+    clo, chi = partition.owned_range(cl, r)
+    plo, phi = partition.owned_range(pl, r)
+    par_c, oct_c = geom.level_parent_pos[cl], geom.level_child_octant[cl]
+    rp_m: dict[int, list[tuple[int, int, int]]] = {}
+    for li, gc in enumerate(range(clo, chi)):
+        pg = int(par_c[gc])
+        if (po := partition.owner_of(pl, pg)) != r:
+            rp_m.setdefault(po, []).append((pg, li, int(oct_c[gc])))
+    rc_m: dict[int, set[int]] = {}
+    if plo < phi and par_c.size:
+        for gc in range(int(np.searchsorted(par_c, plo, "left")),
+                        int(np.searchsorted(par_c, phi, "left"))):
+            if not (clo <= gc < chi):
+                rc_m.setdefault(partition.owner_of(cl, gc), set()).add(
+                    int(par_c[gc])
+                )
+    rpp, rcp = tuple(sorted(rp_m)), tuple(sorted(rc_m))
+    mb, lb = 10_000 + cl * 2048, 20_000 + cl * 2048
+    rc_g = {p: np.asarray(sorted(rc_m[p]), np.int32) for p in rcp}
     return CrossRankHierarchySchedule(
-        child_level=c_lev,
-        parent_level=p_lev,
-        rank=r,
-        remote_parent_peers=remote_parent_peers,
-        remote_parent_global_ids=rp_p_gids,
-        remote_parent_child_local=rp_c_loc,
-        remote_parent_child_octant=rp_c_oct,
-        remote_child_peers=remote_child_peers,
-        remote_child_parent_global_ids=rc_p_gids,
-        remote_child_parent_local_ids=rc_p_lids,
-        tags_m2m_send=tags_m2m_send,
-        tags_m2m_recv=tags_m2m_recv,
-        tags_l2l_send=tags_l2l_send,
-        tags_l2l_recv=tags_l2l_recv,
+        cl, pl, r, rpp,
+        {p: np.asarray(sorted({e[0] for e in rp_m[p]}), np.int32) for p in rpp},
+        {p: np.asarray([e[1] for e in rp_m[p]], np.int32) for p in rpp},
+        {p: np.asarray([e[2] for e in rp_m[p]], np.int8) for p in rpp},
+        rcp, rc_g, {p: (rc_g[p] - plo).astype(np.int32) for p in rcp},
+        {p: mb + r * 64 + p for p in rpp}, {p: mb + p * 64 + r for p in rcp},
+        {p: lb + r * 64 + p for p in rcp}, {p: lb + p * 64 + r for p in rpp},
     )
 
 def _maybe_build_loopty_csr_halo(
     partition: MortonBrickPartition, level: int
 ) -> Any | None:
-    """Optionally build an ISL-verified ``loopty.pipeline.mpi.CSRHaloPlan``."""
-    lm = _load_loopty_mpi()
-    if lm is None or not hasattr(lm, "compute_csr_halo_plan"):
+    """Build an ISL-verified ``loopty.pipeline.mpi.CSRHaloPlan`` for *level*."""
+    if level < 2 or not (n_l := partition.geometry.n_boxes_at_level(level)):
         return None
-    geom = partition.geometry
-    n_l = geom.n_boxes_at_level(level)
-    if level < 2 or n_l == 0:
-        return None
-    # Assemble compact global CSR for ISL verification (used for small/medium trees)
-    row_ptr = [0]
-    col_idx: list[int] = []
+    row_ptr, col_idx = [0], []
     for r in range(partition.comm_size):
         lo, hi = partition.owned_range(level, r)
-        n_own = hi - lo
-        if n_own == 0:
+        if lo >= hi:
             continue
-        int_t, int_s, bnd_s, bnd_t = _query_rank_list2_pairs(partition, level, r)
-        rows: list[list[int]] = [[] for _ in range(n_own)]
-        for t_i, s_i in zip(int_t.tolist(), int_s.tolist(), strict=True):
-            rows[t_i].append(lo + s_i)
-        for t_i, s_g in zip(bnd_t.tolist(), bnd_s.tolist(), strict=True):
-            rows[t_i].append(s_g)
+        it, is_, bs, bt = _query_rank_list2_pairs(partition, level, r)
+        rows: list[list[int]] = [[] for _ in range(hi - lo)]
+        for ts, ss in ((it, lo + is_), (bt, bs)):
+            for ti, si in zip(ts.tolist(), ss.tolist(), strict=True):
+                rows[ti].append(si)
         for row in rows:
-            row.sort()
-            col_idx.extend(row)
+            col_idx.extend(sorted(row))
             row_ptr.append(len(col_idx))
-    return lm.compute_csr_halo_plan(
-        n_l,
-        partition.comm_size,
-        row_ptr,
-        col_idx,
+    return compute_csr_halo_plan(
+        n_l, partition.comm_size, row_ptr, col_idx,
         rank_splits=partition.rank_box_ranges[level],
         owner=f"volumential_fmm_L{level}",
     )
 
 @dataclass(frozen=True)
 class DistributedFMMPlan:
-    """Rank-local distributed 3D FMM communication and execution plan.
-
-    Stores only the local rank's owned ranges, deterministic symmetric
-    List-2 and List-1 collar schedules, interior/boundary 6-cone CSR splits,
-    and cross-rank hierarchy schedules—never replicating full-tree
-    interaction lists across ranks.
-    """
+    """Rank-local distributed 3D FMM communication and execution plan."""
 
     partition: MortonBrickPartition
     rank: int
@@ -434,225 +271,99 @@ class DistributedFMMPlan:
 
     @classmethod
     def build_for_rank(
-        cls,
-        partition: MortonBrickPartition,
-        rank: int,
-        *,
-        include_list1: bool = True,
-        verify_with_loopty_isl: bool = False,
+        cls, partition: MortonBrickPartition, rank: int, *,
+        include_list1: bool = True, verify_with_loopty_isl: bool = False,
     ) -> DistributedFMMPlan:
         """Construct the distributed FMM plan for a single *rank*."""
         r = int(rank)
-        if r < 0 or r >= partition.comm_size:
-            raise ValueError(
-                f"rank={r} out of valid range [0, {partition.comm_size})"
-            )
-        geom = partition.geometry
-        level_plans: dict[int, LevelCollarPlan] = {}
-        hier_scheds: dict[int, CrossRankHierarchySchedule] = {}
-
-        for lev in range(2, geom.nlevels):
-            lo, hi = partition.owned_range(lev, r)
+        if not (0 <= r < partition.comm_size):
+            raise ValueError(f"rank={r} out of range [0, {partition.comm_size})")
+        geom, ei = partition.geometry, np.empty(0, np.int32)
+        lplans: dict[int, LevelCollarPlan] = {}
+        for lv in range(2, geom.nlevels):
+            lo, hi = partition.owned_range(lv, r)
             n_own = hi - lo
-            int_t, int_s, bnd_s_glob, bnd_t = _query_rank_list2_pairs(
-                partition, lev, r
+            it, is_, bs, bt = _query_rank_list2_pairs(partition, lv, r)
+            col_g, sched = _build_symmetric_peer_schedule(
+                r, lo, bt, bs, lambda g, lev=lv: partition.owner_of(lev, g),
+                40_000 + lv * 4096,
             )
-            collar_globals, collar_sched = _build_symmetric_peer_schedule(
-                rank=r,
-                owned_start=lo,
-                remote_pairs_t_local=bnd_t,
-                remote_pairs_s_global=bnd_s_glob,
-                owner_lookup=lambda g, lv=lev: partition.owner_of(lv, g),
-                tag_prefix=40_000 + lev * 4096,
-            )
-
-            coords_l = geom.level_coords[lev]
-            own_coords = coords_l[lo:hi]
-            int_csrs = _build_cone_csrs_from_pairs(
-                n_own, int_t, int_s, own_coords, own_coords
-            )
-
-            if collar_globals.size > 0 and bnd_t.size > 0:
-                slot_idx = np.searchsorted(collar_globals, bnd_s_glob).astype(
-                    np.int32
-                )
-                collar_coords = coords_l[collar_globals]
-                bnd_csrs = _build_cone_csrs_from_pairs(
-                    n_own, bnd_t, slot_idx, own_coords, collar_coords
-                )
-                has_remote = np.zeros(n_own, dtype=bool)
-                has_remote[bnd_t] = True
+            cl = geom.level_coords[lv]
+            oc = cl[lo:hi]
+            ics = _build_cone_csrs_from_pairs(n_own, it, is_, oc, oc)
+            hrem = np.zeros(n_own, bool)
+            if col_g.size and bt.size:
+                sl = np.searchsorted(col_g, bs).astype(np.int32)
+                bcs = _build_cone_csrs_from_pairs(n_own, bt, sl, oc, cl[col_g])
+                hrem[bt] = True
             else:
-                bnd_csrs = _build_cone_csrs_from_pairs(
-                    n_own,
-                    np.empty(0, dtype=np.int32),
-                    np.empty(0, dtype=np.int32),
-                    own_coords,
-                    np.empty((0, 3), dtype=np.int64),
-                )
-                has_remote = np.zeros(n_own, dtype=bool)
-
-            int_targets = np.flatnonzero(~has_remote).astype(np.int32)
-            bnd_targets = np.flatnonzero(has_remote).astype(np.int32)
-
-            loopty_csr = (
-                _maybe_build_loopty_csr_halo(partition, lev)
-                if verify_with_loopty_isl
-                else None
+                bcs = _build_cone_csrs_from_pairs(n_own, ei, ei, oc, oc)
+            csr_p = (_maybe_build_loopty_csr_halo(partition, lv)
+                     if verify_with_loopty_isl else None)
+            lplans[lv] = LevelCollarPlan(
+                lv, r, lo, hi, col_g, sched, ics, bcs,
+                np.flatnonzero(~hrem).astype(np.int32),
+                np.flatnonzero(hrem).astype(np.int32),
+                sum(c.n_pairs for c in ics), sum(c.n_pairs for c in bcs), csr_p,
             )
-
-            level_plans[lev] = LevelCollarPlan(
-                level=lev,
-                rank=r,
-                owned_start=lo,
-                owned_end=hi,
-                collar_global_indices=collar_globals,
-                collar_schedule=collar_sched,
-                interior_cone_csrs=int_csrs,
-                boundary_cone_csrs=bnd_csrs,
-                interior_target_boxes=int_targets,
-                boundary_target_boxes=bnd_targets,
-                n_interior_pairs=sum(c.n_pairs for c in int_csrs),
-                n_boundary_pairs=sum(c.n_pairs for c in bnd_csrs),
-                loopty_csr_plan=loopty_csr,
-            )
-
-        for c_lev in range(1, geom.nlevels):
-            hier_scheds[c_lev] = _build_cross_rank_hierarchy_schedule(
-                partition, c_lev, r
-            )
-
-        list1_plan: List1CollarPlan | None = None
+        hier = {lv: _build_cross_rank_hierarchy_schedule(partition, lv, r)
+                for lv in range(1, geom.nlevels)}
+        l1: List1CollarPlan | None = None
         if include_list1:
-            lf_lo, lf_hi = partition.owned_leaf_range(r)
-            l1_it, l1_is, l1_bt, l1_bs_glob = _query_rank_list1_pairs(
-                partition, r
+            llo, lhi = partition.owned_leaf_range(r)
+            it, is_, bt, bs = _query_rank_list1_pairs(partition, r)
+            col, sc = _build_symmetric_peer_schedule(
+                r, llo, bt, bs, partition.leaf_owner_of, 90_000
             )
-            l1_collar, l1_sched = _build_symmetric_peer_schedule(
-                rank=r,
-                owned_start=lf_lo,
-                remote_pairs_t_local=l1_bt,
-                remote_pairs_s_global=l1_bs_glob,
-                owner_lookup=partition.leaf_owner_of,
-                tag_prefix=90_000,
-            )
-            if l1_collar.size > 0 and l1_bs_glob.size > 0:
-                l1_bs_slot = np.searchsorted(l1_collar, l1_bs_glob).astype(
-                    np.int32
-                )
-            else:
-                l1_bs_slot = np.empty(0, dtype=np.int32)
-            list1_plan = List1CollarPlan(
-                rank=r,
-                owned_leaf_start=lf_lo,
-                owned_leaf_end=lf_hi,
-                collar_global_leaves=l1_collar,
-                collar_schedule=l1_sched,
-                interior_target_local=l1_it,
-                interior_source_local=l1_is,
-                boundary_target_local=l1_bt,
-                boundary_source_ghost=l1_bs_slot,
-            )
-
-        return cls(
-            partition=partition,
-            rank=r,
-            level_plans=level_plans,
-            hierarchy_schedules=hier_scheds,
-            list1_plan=list1_plan,
-        )
+            sl = (np.searchsorted(col, bs).astype(np.int32)
+                  if col.size and bs.size else ei)
+            l1 = List1CollarPlan(r, llo, lhi, col, sc, it, is_, bt, sl)
+        return cls(partition, r, lplans, hier, l1)
 
     @classmethod
     def build_all_ranks(
-        cls,
-        partition: MortonBrickPartition,
-        *,
-        include_list1: bool = True,
-        verify_with_loopty_isl: bool = False,
+        cls, partition: MortonBrickPartition, *,
+        include_list1: bool = True, verify_with_loopty_isl: bool = False,
     ) -> tuple[DistributedFMMPlan, ...]:
         """Construct plans for all ranks ``0..comm_size-1`` (for testing/audit)."""
-        plans = tuple(
-            cls.build_for_rank(
-                partition,
-                r,
-                include_list1=include_list1,
-                verify_with_loopty_isl=verify_with_loopty_isl,
-            )
-            for r in range(partition.comm_size)
-        )
+        plans = tuple(cls.build_for_rank(
+            partition, r, include_list1=include_list1,
+            verify_with_loopty_isl=verify_with_loopty_isl,
+        ) for r in range(partition.comm_size))
         verify_symmetric_collars(plans)
         return plans
 
 def verify_symmetric_collars(plans: Sequence[DistributedFMMPlan]) -> None:
     """Verify exact 1-to-1 send/recv index and count symmetry across all ranks."""
-    if not plans:
-        raise ValueError("plans must be non-empty")
-    p = plans[0].comm_size
-    if len(plans) != p:
-        raise ValueError(f"expected {p} rank plans, got {len(plans)}")
+    if not plans or len(plans) != plans[0].comm_size:
+        raise ValueError("plans must be non-empty and match comm_size")
 
-    def _check_sched(
-        scheds: Sequence[PeerCollarSchedule], label: str
-    ) -> None:
-        for src in range(p):
-            s_sc = scheds[src]
-            for dst in s_sc.send_peers:
-                d_sc = scheds[dst]
-                if src not in d_sc.recv_counts:
-                    raise ValueError(
-                        f"{label}: rank {src} sends to {dst}, but {dst} "
-                        "has no matching recv"
-                    )
-                if s_sc.send_counts[dst] != d_sc.recv_counts[src]:
-                    raise ValueError(
-                        f"{label}: count mismatch {src}->{dst}: "
-                        f"send={s_sc.send_counts[dst]} != "
-                        f"recv={d_sc.recv_counts[src]}"
-                    )
-                if not np.array_equal(
-                    s_sc.send_global_indices[dst],
-                    d_sc.recv_global_indices[src],
-                ):
-                    raise ValueError(
-                        f"{label}: global index mismatch on {src}->{dst}"
-                    )
-                if s_sc.tags_send[dst] != d_sc.tags_recv[src]:
-                    raise ValueError(
-                        f"{label}: MPI tag mismatch on {src}->{dst}"
-                    )
-            for src_peer in s_sc.recv_peers:
-                if src not in scheds[src_peer].send_counts:
-                    raise ValueError(
-                        f"{label}: rank {src} expects recv from {src_peer}, "
-                        "but no matching send exists"
-                    )
+    def _check(scheds: Sequence[PeerCollarSchedule], label: str) -> None:
+        for src, s in enumerate(scheds):
+            for dst in s.send_peers:
+                d = scheds[dst]
+                if not (src in d.recv_counts
+                        and s.send_counts[dst] == d.recv_counts[src]
+                        and np.array_equal(s.send_global_indices[dst],
+                                           d.recv_global_indices[src])
+                        and s.tags_send[dst] == d.tags_recv[src]):
+                    raise ValueError(f"{label}: mismatch on {src}->{dst}")
+            for peer in s.recv_peers:
+                if src not in scheds[peer].send_counts:
+                    raise ValueError(f"{label}: {src}<-{peer} missing send")
 
-    for lev in sorted(plans[0].level_plans):
-        _check_sched(
-            [pl.level_plans[lev].collar_schedule for pl in plans],
-            label=f"List-2 L={lev}",
-        )
-
+    for lv in sorted(plans[0].level_plans):
+        _check([pl.level_plans[lv].collar_schedule for pl in plans], f"L2 L={lv}")
     if all(pl.list1_plan is not None for pl in plans):
-        _check_sched(
-            [pl.list1_plan.collar_schedule for pl in plans if pl.list1_plan],
-            label="List-1",
-        )
-
-    for c_lev in sorted(plans[0].hierarchy_schedules):
-        for src in range(p):
-            hs = plans[src].hierarchy_schedules[c_lev]
+        _check([pl.list1_plan.collar_schedule for pl in plans if pl.list1_plan],
+               "L1")
+    for clv in sorted(plans[0].hierarchy_schedules):
+        for src, pl in enumerate(plans):
+            hs = pl.hierarchy_schedules[clv]
             for dst in hs.remote_parent_peers:
-                hd = plans[dst].hierarchy_schedules[c_lev]
-                if src not in hd.remote_child_parent_global_ids:
-                    raise ValueError(
-                        f"Hierarchy L={c_lev}: rank {src} sends M2M to {dst}, "
-                        "but no matching recv exists"
-                    )
-                if not np.array_equal(
+                hd = plans[dst].hierarchy_schedules[clv]
+                if not (src in hd.remote_child_parent_global_ids and np.array_equal(
                     hs.remote_parent_global_ids[dst],
                     hd.remote_child_parent_global_ids[src],
-                ):
-                    raise ValueError(
-                        f"Hierarchy L={c_lev}: parent ID mismatch {src}->{dst}"
-                    )
+                )):
+                    raise ValueError(f"Hierarchy L={clv}: mismatch {src}->{dst}")
