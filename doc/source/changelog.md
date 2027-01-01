@@ -21,6 +21,18 @@ Tables and numerics
   error estimate with a measured safety factor of 2. The estimate is stored with the
   table, and settings of your own that should miss the tolerance give a warning.
 
+: The same tables for $\theta$ up to 32 at `1e-10` ({ref}`unwindowed-per-target`), by a
+  separate function that you call yourself.
+  {func}`~volumential.tables.windowed_rke.assemble_unwindowed_per_target_table` uses plain
+  Gauss quadrature for the farther targets and stored powers, less a polynomial that the
+  Gauss rule integrates exactly, for the nearer ones. Settings come from
+  {func}`~volumential.tables.windowed_rke.choose_unwindowed_per_target_parameters`, with
+  an estimated error that is stored with the table and is not a bound. It covers orders 2
+  to 12 in 2D and 2 to 6 in 3D, for Yukawa and Helmholtz, and no derivatives. The stored
+  numbers take 0.7 to 1.5 times the bytes of six plain powers at every target at orders 4
+  and up, and 1.3 to 3.2 times those of six at the same targets. There is no speed gain.
+  The existing assembly and its results are unchanged.
+
 : Identity tables of the powers of the distance.
   {func}`~volumential.tables.identity.layout.build_identity_table` builds $r^p$ up to
   $p = 10$ in 3D and $r^p \log r$ and $r^p$ for even $p \le 10$ in 2D, by the names

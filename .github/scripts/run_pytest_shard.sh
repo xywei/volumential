@@ -80,6 +80,9 @@ WAVE9_GLOBS=(
   'test_bound_calls.py'
   'test_adaptive_native_fmm.py'
   'test_classical_kernels_native.py'
+  # Out of rest, which reached its wrapper timeout once the per-target tables
+  # were added; this shard finishes in about 25m.
+  'test_unwindowed_*.py'
 )
 WAVE10_GLOBS=('test_wave1[0-9]*.py')
 SOLVERS_GLOBS=(
