@@ -161,7 +161,12 @@ class VolumeDMKList1Evaluator:
                 ext_s = raw_orbit.exterior_mode_nmlz[0].astype(build_dtype, copy=True) * (ratio**2)
             else:
                 if abs(ratio - 1.0) > 1e-12:
-                    raise ValueError(f"Single near_field_table for {type(dmk_kernel).__name__} was built at source_box_extent={table0_extent}, which does not match active leaf extent {b_s} (level {ell_s}).")
+                    raise ValueError(
+                        f"Single near_field_table for {type(dmk_kernel).__name__} "
+                        f"was built at source_box_extent={table0_extent}, which does "
+                        f"not match active leaf extent {b_s} (level {ell_s}); "
+                        "pass a per-level list of tables."
+                    )
                 t_g, ext_s = raw_orbit.canonical_matrices[0].astype(build_dtype, copy=True), raw_orbit.exterior_mode_nmlz[0].astype(build_dtype, copy=True)
             fused_mode_nmlz[li] = w_s.astype(build_dtype)
             if self.potential_kind == 2:

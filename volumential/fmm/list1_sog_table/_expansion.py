@@ -523,10 +523,12 @@ def build_sog_kernel_expansion(
             (h2 * tu[0], h2 * tu[1], h2 * tu[2]),
             grid.h_s, math.exp(grid.k_max * grid.h_s),
         )
-    umax, u0 = 4.0 * float(dim), 1.0e-4
-    hs = (math.pi * math.pi) / (2.0 * math.log(1000.0 / tol_f))
+    umax, u0 = 4.0 * float(dim), (1.0e-3 if dim == 3 else 1.0e-4)
+    hs = (math.pi * math.pi) / (
+        2.0 * math.log((25.0 if dim == 3 else 1000.0) / tol_f)
+    )
     kmax = math.ceil(math.log(_sog_t_max(q, tol_f, cross_level_margin)) / hs)
-    tmin = max(0.85, 0.65 * sp)
+    tmin = max(0.85, (0.72 if dim == 3 else 0.65) * sp)
     kmin = math.floor(math.log(tmin) / hs)
     t_mid = np.exp(np.arange(kmin, kmax + 1, dtype=np.float64) * hs)
     a_mid, p2q = t_mid * t_mid, 0.25 * sp * sp
@@ -543,9 +545,9 @@ def build_sog_kernel_expansion(
         (np.exp(1j * sp * rg) / (4.0 * math.pi * rg), 4.0 * math.pi * rg)
         if dim == 3 else (0.25j * hankel1(0, sp * rg), np.ones_like(rg))
     )
+    hsvd_tol = max(tol_f * 1e-2, 2e-14) if dim == 3 else max(tol_f * 5e-3, 5e-15)
     cr, br = _hsvd_exponential_fit(
-        gex - gs, umax - u0, max(tol_f * 5e-3, 5e-15),
-        real_only=False, sample_weights=swf,
+        gex - gs, umax - u0, hsvd_tol, real_only=False, sample_weights=swf,
     )
     tu = _trap_tail_moments(hs, kmax, dim, p2q)
     return SOGKernelExpansion(

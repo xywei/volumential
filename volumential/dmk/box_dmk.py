@@ -289,19 +289,22 @@ def _build_helmholtz_local_sog(dim: int, q: int, sigma_over_b: float, kb: float,
 def _integrate_1d_gauss_block(q: int, alphas: np.ndarray, shifts: tuple[float, ...], scale_t: float, scale_s: float, *, deriv: bool = False) -> np.ndarray:
     """Build ``(n_shifts, M, q, q)`` exact 1D Gaussian (or ``d/dx``) box integrals."""
     xi = 0.5 * leggauss(q)[0]
-    bw, (gx, gw) = barycentric_lagrange_weights(xi), leggauss(max(16, 2 * q))
+    bw, (gx, gw) = barycentric_lagrange_weights(xi), leggauss(max(24, 2 * q + 8))
     dt = np.complex128 if np.iscomplexobj(alphas) else np.float64
     out = np.zeros((len(shifts), int(alphas.size), q, q), dtype=dt)
     y_lo, y_hi = -0.5 * scale_s, 0.5 * scale_s
     for mi, a in enumerate(alphas):
         re_a = max(float(np.real(a)), 0.0)
         sig = 1.0 / math.sqrt(2.0 * re_a) if re_a > 1e-12 else 1e6
+        r_supp = 8.5 * sig
         for si, sh in enumerate(shifts):
             for i in range(q):
                 xc = float(scale_t * xi[i] + sh)
-                if re_a > 1e-12 and (xc - 7.5 * sig >= y_hi or xc + 7.5 * sig <= y_lo):
+                lo = max(y_lo, xc - r_supp) if re_a > 1e-12 else y_lo
+                hi = min(y_hi, xc + r_supp) if re_a > 1e-12 else y_hi
+                if hi <= lo:
                     continue
-                pts = sorted({y_lo, y_hi, *(p for p in (xc - 4.0 * sig, xc - 1.5 * sig, xc, xc + 1.5 * sig, xc + 4.0 * sig) if y_lo < p < y_hi)})
+                pts = sorted({lo, hi, *(xc + m * sig for m in (-3.0, -1.0, 0.0, 1.0, 3.0) if lo < xc + m * sig < hi)})
                 acc = np.zeros(q, dtype=dt)
                 for a_p, b_p in itertools.pairwise(pts):
                     ys, ws = 0.5 * (b_p - a_p) * gx + 0.5 * (b_p + a_p), 0.5 * (b_p - a_p) * gw
@@ -404,9 +407,9 @@ def _build_adaptive_list1_csr(
     n_pairs = len(rows)
     csr_i64 = np.zeros(n_leaves + 1, dtype=np.int64)
     pair_sbox, pair_lev, pair_mids = np.empty(n_pairs, dtype=np.int32), np.empty(n_pairs, dtype=np.int32), np.empty((dim, n_pairs), dtype=np.int32)
-    for p_idx, (lt, ls, plev, mids) in enumerate(rows):
+    for p_idx, (lt, ls, plev, mids_t) in enumerate(rows):
         csr_i64[lt + 1] += 1
-        pair_sbox[p_idx], pair_lev[p_idx], pair_mids[:, p_idx] = ls, plev, mids
+        pair_sbox[p_idx], pair_lev[p_idx], pair_mids[:, p_idx] = ls, plev, mids_t
     np.cumsum(csr_i64, out=csr_i64)
     csr_s = csr_i64 if int(csr_i64[-1]) >= 2**31 else csr_i64.astype(np.int32)
     return np.ascontiguousarray(csr_s), np.ascontiguousarray(pair_sbox), np.ascontiguousarray(pair_lev), np.ascontiguousarray(pair_mids)

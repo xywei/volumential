@@ -85,10 +85,9 @@ def select_dmk_parameters(
 ) -> DMKPlanSpec:
     """Select DMK splitting scales and Fourier plane-wave grids for *kernel*."""
     dim = _validate_dim(dim)
-    if getattr(kernel, "dim", None) != dim:
-        raise ValueError(
-            f"kernel.dim ({getattr(kernel, 'dim', None)!r}) != dim ({dim})"
-        )
+    kdim = getattr(kernel, "dim", None)
+    if kdim != dim:
+        raise ValueError(f"kernel.dim ({kdim!r}) does not match dim ({dim})")
     root_ext = _validate_positive(root_extent, "root_extent")
     if not isinstance(nlevels, int) or isinstance(nlevels, bool) or nlevels < 0:
         raise ValueError(f"nlevels must be a non-negative int, got {nlevels!r}")
