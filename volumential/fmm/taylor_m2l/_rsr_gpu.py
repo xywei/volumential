@@ -458,6 +458,24 @@ def can_run_rsr_cyclic_opencl(ops: RSROperators) -> bool:
     )
 
 
+def _get_compiled_rsr_gpu_kernel(
+    queue: Any, kind: str, order_ch: int, order_mid: int, order_par: int,
+    work_dtype: Any, device_kind: str,
+) -> Any:
+    dt = np.dtype(work_dtype)
+    ctx = queue.context
+    key = (kind, int(order_ch), int(order_mid), int(order_par), dt.str, device_kind)
+    per = _RSR_GPU_COMPILED_CACHE.setdefault(ctx, {})
+    if (comp := per.get(key)) is None:
+        fn = (
+            taylor_rsr_cyclic_m2m_gpu_schedule if kind == "m2m"
+            else taylor_rsr_cyclic_l2l_gpu_schedule
+        )
+        sc = fn(order_ch, order_mid, order_par, dtype=dt, device_kind=device_kind)
+        comp = per[key] = sc.compiled(inner_opencl_context(ctx)).checking_once()
+    return comp
+
+
 def _launch_rsr_cyclic(
     kind: str, queue: cl.CommandQueue, dt: np.dtype[Any],
     tb: _RSRGPUDeviceTables, kw: dict[str, Any],
@@ -465,16 +483,9 @@ def _launch_rsr_cyclic(
 ) -> cl.Event:
     cl, _ = _require_pyopencl()
     dk = "gpu" if bool(queue.device.type & cl.device_type.GPU) else "cpu"
-    ctx = queue.context
-    key = (kind, tb.order_ch, tb.order_mid, tb.order_par, dt.str, dk)
-    per = _RSR_GPU_COMPILED_CACHE.setdefault(ctx, {})
-    if (comp := per.get(key)) is None:
-        fn = (
-            taylor_rsr_cyclic_m2m_gpu_schedule if kind == "m2m"
-            else taylor_rsr_cyclic_l2l_gpu_schedule
-        )
-        sc = fn(tb.order_ch, tb.order_mid, tb.order_par, dtype=dt, device_kind=dk)
-        comp = per[key] = sc.compiled(inner_opencl_context(ctx)).checking_once()
+    comp = _get_compiled_rsr_gpu_kernel(
+        queue, kind, tb.order_ch, tb.order_mid, tb.order_par, dt, dk
+    )
     return comp.launch(queue, **kw, wait_for=list(wait_for))
 
 
