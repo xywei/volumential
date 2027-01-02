@@ -53,6 +53,8 @@ class WidebandHelmholtz2DConfig(WidebandHelmholtzConfigBase):
     max_level: int = 24
     normalization: Helmholtz2DNormalization = "green"
     points_layout: PointsLayout2D = "auto"
+    #: Whether to include List-1 near-field P2P interactions during evaluation.
+    include_near_field: bool = True
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""

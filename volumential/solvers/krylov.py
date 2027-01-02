@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Unified precision-aware Krylov core (:func:`gmres` and :func:`fgmres`)."""
+"""Unified precision-aware Krylov core.
+
+Provides :func:`~volumential.solvers.krylov.gmres` alongside
+:func:`~volumential.solvers.mixed_precision.fgmres`.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +34,7 @@ def resolve_solver_precision_budget(
 ) -> tuple[np.dtype[Any] | type | None, dict[str, Any] | None]:
     """Resolve *precision_budget* into ``(effective_dtype, budget_summary)``.
 
-    Delegates to :mod:`volumential._runtime.precision` as the single source of
+    Delegates to ``volumential._runtime.precision`` as the single source of
     truth for precision policies, rounding-floor models, and optional
     ``loopty`` ``PrecisionBudget`` objects.
     """
@@ -65,7 +69,8 @@ def gmres(
     declarative :class:`~volumential._runtime.precision.PrecisionPolicy` /
     ``loopty`` ``PrecisionBudget`` working-dtype selection.
 
-    Shares the Arnoldi / Givens / DGKS engine with :func:`fgmres` so that
+    Shares the Arnoldi / Givens / DGKS engine with
+    :func:`~volumential.solvers.mixed_precision.fgmres` so that
     there is only one Krylov orthogonalization core in :mod:`volumential`.
     """
     eff_dt, pb_info = _resolve_solver_precision_budget(

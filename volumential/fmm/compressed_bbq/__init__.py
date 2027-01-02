@@ -98,6 +98,8 @@ __all__ = [
 ]
 for _n in __all__:
     _o = globals().get(_n)
-    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
+    if _o is not None and getattr(_o, "__module__", "").startswith(
+        (f"{__name__}.", "volumential.fmm._bie_common.")
+    ):
         _o.__module__ = __name__
 del _n, _o

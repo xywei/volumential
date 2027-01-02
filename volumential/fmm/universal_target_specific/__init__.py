@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from volumential.fmm.universal_target_specific._backend import (
     _cached_uts_bound_plan as _cached_uts_bound_plan,
     universal_ts_c_available,
@@ -63,3 +65,10 @@ __all__ = [
     "sample_triaxial_ellipsoid_surface", "select_local_expansion_strategy",
     "universal_ts_c_available",
 ]
+
+for _n in __all__:
+    _o = globals().get(_n)
+    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
+        with contextlib.suppress(AttributeError, TypeError):
+            _o.__module__ = __name__
+del _n, _o, contextlib

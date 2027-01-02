@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from volumential.fmm.fast_surface_bie._backend import (
     _FAMILY_TO_CODE as _FAMILY_TO_CODE,
     _KERNEL_HELMHOLTZ as _KERNEL_HELMHOLTZ,
@@ -53,3 +55,10 @@ __all__ = [
     "compiled_backend_info", "make_smooth_torus_patch_surface",
     "prolongate_patch_field", "restrict_patch_field", "solve_surface_bie_gmres",
 ]
+
+for _n in __all__:
+    _o = globals().get(_n)
+    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
+        with contextlib.suppress(AttributeError, TypeError):
+            _o.__module__ = __name__
+del _n, _o, contextlib
