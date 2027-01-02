@@ -715,6 +715,8 @@ def _evaluate_c_impl(
             far_t = _eval_lap2d_far_loopty(
                 tree, q_soa, d_soa, order=order, scale=sc_r, pg=pg,
                 pot=pot, grad=grad, hess=hess,
+                list3_p2p_threshold=list3_p2p_threshold,
+                list4_p2p_threshold=list4_p2p_threshold,
             )
             return pot, grad, hess, (*far_t, near_s)
         dflt2 = max(8, order // 2)

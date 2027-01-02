@@ -509,19 +509,19 @@ def _run_list1_3d_real_loopty(
 def _run_list1_2d_lap_loopty(
     tree: AdaptiveTree, q_soa: np.ndarray | None, d_soa: np.ndarray | None, *,
     scale: float, pg: int, pot: np.ndarray, grad: np.ndarray | None,
-    hess: np.ndarray | None,
+    hess: np.ndarray | None, plan: _List1TilePlan | None = None,
 ) -> None:
     """Execute 2D Laplace List-1 P2P on pre-bound ragged ``W = 4`` kernel."""
     del pg
-    plan = _get_list1_tile_plan(tree)
+    p_use = _get_list1_tile_plan(tree) if plan is None else plan
     flat = _run_list1_real_tile(
-        plan, "list1_2d_laplace", int(pot.shape[0]), 3, 6,
+        p_use, "list1_2d_laplace", int(pot.shape[0]), 3, 6,
         _scalar_entries(q_soa, d_soa, 2),
         spec_kw={"has_chg": True, "has_dip": True, "pg": 3},
         call_kw={"scale": float(scale)},
     )
     if flat is not None:
-        _scatter_scalar_out(flat, 2, plan.tgt_pt_idx, pot, grad, hess)
+        _scatter_scalar_out(flat, 2, p_use.tgt_pt_idx, pot, grad, hess)
 
 
 def _run_list1_3d_helm_loopty(

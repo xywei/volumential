@@ -17,9 +17,11 @@ from volumential.fmm.adaptive_native_fmm._numpy_eval import (
 )
 from volumential.fmm.classical_kernels_native.runtime import (
     _binom_table_2d,
+    _build_tile_plan_from_pairs,
     _f64,
     _get_classical_aot_lib,
     _get_classical_native_kernel,
+    _run_list1_2d_lap_loopty,
 )
 
 
@@ -278,7 +280,8 @@ def _run_2d_holo_far_loopty(
     pg: int, q_soa: np.ndarray | None = None, d_soa: np.ndarray | None = None,
     a_flat: np.ndarray | None = None, b_flat: np.ndarray | None = None,
     pot: np.ndarray | None = None, grad: np.ndarray | None = None,
-    hess: np.ndarray | None = None,
+    hess: np.ndarray | None = None, list3_p2p_threshold: int | None = None,
+    list4_p2p_threshold: int | None = None,
 ) -> tuple[
     np.ndarray | None, np.ndarray | None, np.ndarray | None,
     tuple[float, float, float, float, float, float, float],
@@ -344,17 +347,70 @@ def _run_2d_holo_far_loopty(
         ws["b_m2l"]()
     ts.append(time.perf_counter())
 
+    dflt2 = max(8, p // 2)
+    l3_th = dflt2 if list3_p2p_threshold is None else int(list3_p2p_threshold)
+    l4_th = dflt2 if list4_p2p_threshold is None else int(list4_p2p_threshold)
+
+    def _run_small_p2p(
+        boxes: Any, offs: np.ndarray, srcs: np.ndarray, pred: Any
+    ) -> None:
+        tb_l, of_l, sr_l = [], [0], []
+        for b_raw in boxes:
+            bi = int(b_raw)
+            cur = [
+                int(srcs[ki])
+                for ki in range(int(offs[bi]), int(offs[bi + 1]))
+                if pred(bi, int(srcs[ki]))
+            ]
+            if cur:
+                tb_l.append(bi)
+                sr_l.extend(cur)
+                of_l.append(len(sr_l))
+        if sr_l:
+            assert pot is not None
+            tb_a = np.asarray(tb_l, dtype=np.int64)
+            of_a = np.asarray(of_l, dtype=np.int64)
+            sr_a = np.asarray(sr_l, dtype=np.int64)
+            _run_list1_2d_lap_loopty(
+                tree, q_soa, d_soa, scale=scale, pg=pg, pot=pot, grad=grad,
+                hess=hess, plan=_build_tile_plan_from_pairs(tree, tb_a, of_a, sr_a),
+            )
+
     if tree.list3_boxes.size > 0:
+        l3_small = (
+            (lambda bi, s: (int(tree.src_end[s]) - int(tree.src_start[s])) <= l3_th)
+            if (not is_cauchy and l3_th > 0)
+            else None
+        )
+        if l3_small is not None:
+            _run_small_p2p(
+                tree.leaf_boxes, tree.list3_offsets, tree.list3_boxes, l3_small
+            )
         _eval_holo2d_list3_np(
             tree, plan.r_lvl, mp_r + 1j * mp_i, p, scale, pg, is_cauchy,
-            f0, f1, f2, pot, grad, hess,
+            f0, f1, f2, pot, grad, hess, skip_pair=l3_small,
         )
     ts.append(time.perf_counter())
 
     if tree.list4_boxes.size > 0:
+        l4_small = (
+            (
+                lambda bi, s: bool(tree.is_leaf[bi])
+                and (
+                    (int(tree.src_end[s]) - int(tree.src_start[s])) <= l4_th
+                    or (int(tree.tgt_end[bi]) - int(tree.tgt_start[bi])) <= l4_th
+                )
+            )
+            if (not is_cauchy and l4_th > 0)
+            else None
+        )
+        if l4_small is not None:
+            _run_small_p2p(
+                range(tree.n_boxes), tree.list4_offsets, tree.list4_boxes, l4_small
+            )
         _eval_holo2d_list4_np(
             tree, plan.r_lvl, p, is_cauchy, q_soa, d_soa, a_flat, b_flat,
-            loc_r, loc_i,
+            loc_r, loc_i, skip_pair=l4_small,
         )
     ts.append(time.perf_counter())
 
@@ -401,13 +457,16 @@ def _run_2d_holo_far_loopty(
 def _eval_lap2d_far_loopty(
     tree: AdaptiveTree, q_soa: np.ndarray | None, d_soa: np.ndarray | None, *,
     order: int, scale: float, pg: int, pot: np.ndarray, grad: np.ndarray | None,
-    hess: np.ndarray | None,
+    hess: np.ndarray | None, list3_p2p_threshold: int | None = None,
+    list4_p2p_threshold: int | None = None,
 ) -> tuple[float, float, float, float, float, float, float]:
     """Run 2D Laplace far-field via pre-bound Loopty kernels."""
     nd = int(q_soa.shape[0]) if q_soa is not None else int(d_soa.shape[0])  # type: ignore[union-attr]
     return _run_2d_holo_far_loopty(
         tree, is_cauchy=False, order=order, nd=nd, scale=scale, pg=pg,
         q_soa=q_soa, d_soa=d_soa, pot=pot, grad=grad, hess=hess,
+        list3_p2p_threshold=list3_p2p_threshold,
+        list4_p2p_threshold=list4_p2p_threshold,
     )[3]
 
 

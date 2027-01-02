@@ -43,7 +43,6 @@ from volumential.fmm._classical_kernels._far_2d import (
     fmm2d_bessel_m2l_ragged_kernel as bessel2d_m2l_level_kernel,
     fmm2d_bessel_matvec_kernel as bessel2d_m2m_l2l_level_kernel,
     fmm2d_lap_l2p_indexed_kernel as lap2d_l2p_kernel,
-    fmm2d_lap_m2l_ragged_kernel as lap2d_list3_m2p_kernel,
     fmm2d_lap_p2m_kernel as lap2d_p2m_kernel,
 )
 from volumential.fmm._classical_kernels._far_3d import (
@@ -72,10 +71,9 @@ __all__ = [
     "direct_p2p_3d_kernel", "fmm3d_e2e_cone_kernel", "fmm3d_e2l_rad_kernel",
     "fmm3d_l2l_level_kernel", "fmm3d_l2p_laplace_pg1_kernel",
     "fmm3d_m2e_rad_kernel", "fmm3d_m2m_level_kernel", "fmm3d_wigner_rot_kernel",
-    "get_adaptive_lir_bundle", "lap2d_l2p_kernel", "lap2d_list3_m2p_kernel",
-    "lap2d_p2m_kernel", "list1_p2p_2d_laplace_chg_pg2_kernel",
-    "list1_p2p_3d_chg_kernel", "miller_3d_cf_coefs",
-    "native_c_adaptive_fmm_kernel", "pascal_binom_table",
+    "get_adaptive_lir_bundle", "lap2d_l2p_kernel", "lap2d_p2m_kernel",
+    "list1_p2p_2d_laplace_chg_pg2_kernel", "list1_p2p_3d_chg_kernel",
+    "miller_3d_cf_coefs", "native_c_adaptive_fmm_kernel", "pascal_binom_table",
     "schmidt_adaptive_tables", "select_yukawa_squaring_steps",
     "wh8_and_xor8_tables",
 ]

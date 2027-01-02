@@ -467,7 +467,7 @@ def test_adaptive_fmm_loopty_kernels_registry_and_multitarget_isl() -> None:
     }
     registered_objs = set(af_k._ADAPTIVE_FMM_KERNELS.values())
     assert set(discovered.values()) == registered_objs
-    assert len(af_k._ADAPTIVE_FMM_KERNELS) >= 33
+    assert len(af_k._ADAPTIVE_FMM_KERNELS) >= 24
 
     # Check representative kernels spanning all 5 families across c, opencl, wasm
     sample_kinds = (
@@ -475,8 +475,6 @@ def test_adaptive_fmm_loopty_kernels_registry_and_multitarget_isl() -> None:
         "direct_p2p_2d_laplace",
         "list1_p2p_2d_laplace_chg_pg2",
         "list1_p2p_3d_laplace_chg_pg2",
-        "fmm3d_p2m_laplace_chg",
-        "fmm3d_apply_diff_add",
         "fmm3d_m2m_level",
         "fmm3d_l2l_level",
         "fmm3d_wigner_rot",
@@ -485,8 +483,9 @@ def test_adaptive_fmm_loopty_kernels_registry_and_multitarget_isl() -> None:
         "fmm3d_e2e_cone",
         "fmm3d_e2l_az",
         "fmm3d_e2l_rad",
-        "fmm3d_diff_t_pack",
         "fmm3d_l2p_laplace_pg1",
+        "lap2d_p2m",
+        "lap2d_l2p",
         "bessel2d_m2m_l2l_level",
         "bessel2d_m2l_level",
     )

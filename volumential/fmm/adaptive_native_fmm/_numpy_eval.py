@@ -100,6 +100,7 @@ def _eval_holo2d_list3_np(
     p: int, scale: float, pg: int, is_cauchy: bool,
     f0: np.ndarray | None, f1: np.ndarray | None, f2: np.ndarray | None,
     pot: np.ndarray | None, grad: np.ndarray | None, hess: np.ndarray | None,
+    *, skip_pair: Any = None,
 ) -> None:
     """Shared List-3 M2P for 2D Laplace and holomorphic Cauchy far-field."""
     tx, ty = tree.tgt_soa[0], tree.tgt_soa[1]
@@ -113,6 +114,8 @@ def _eval_holo2d_list3_np(
         zt = tx[t0:t1] + 1j * ty[t0:t1]
         for ki in range(ls, le):
             s = int(tree.list3_boxes[ki])
+            if skip_pair is not None and skip_pair(bi, s):
+                continue
             rs = r_lvl[int(tree.level[s])]
             inv_rs = 1.0 / rs
             zd = zt - (tree.centers[s, 0] + 1j * tree.centers[s, 1])
@@ -142,6 +145,7 @@ def _eval_holo2d_list4_np(
     is_cauchy: bool, q_soa: np.ndarray | None, d_soa: np.ndarray | None,
     a_soa: np.ndarray | None, b_soa: np.ndarray | None,
     loc_r: np.ndarray, loc_i: np.ndarray | None = None,
+    *, skip_pair: Any = None,
 ) -> None:
     """Shared List-4 P2L into complex or split ``(loc_r, loc_i)`` arrays."""
     sx, sy = tree.src_soa[0], tree.src_soa[1]
@@ -165,6 +169,8 @@ def _eval_holo2d_list4_np(
         zb = tree.centers[bi, 0] + 1j * tree.centers[bi, 1]
         for ki in range(ls, le):
             s = int(tree.list4_boxes[ki])
+            if skip_pair is not None and skip_pair(bi, s):
+                continue
             s0, s1 = int(tree.src_start[s]), int(tree.src_end[s])
             z0 = zb - (sx[s0:s1] + 1j * sy[s0:s1])
             u = rb / z0

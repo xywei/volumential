@@ -24,7 +24,6 @@ from volumential.fmm._classical_kernels import (
 
 
 _L2P_3D = (_cl_f3.fmm3d_lap_l2p_dot_kernel, "fmm3d_lap_l2p_dot", {})
-_M2L_2D = (_cl_f2.fmm2d_lap_m2l_ragged_kernel, "fmm2d_lap_m2l_ragged", {})
 _CL_ALIAS: dict[str, tuple[Any, str, dict[str, Any]]] = {
     "direct_p2p_3d": (
         _cl_p3.direct_3d_real_pg3_kernel, "direct_3d_real",
@@ -62,25 +61,16 @@ _CL_ALIAS: dict[str, tuple[Any, str, dict[str, Any]]] = {
         _cl_p2.list1_p2p_2d_laplace_kernel, "list1_2d_laplace",
         {"has_chg": True, "has_dip": True, "pg": 2},
     ),
-    "fmm3d_p2m_laplace_chg": _L2P_3D,
-    "fmm3d_apply_diff_add": _L2P_3D,
-    "fmm3d_p2m_yukawa_chg": _L2P_3D,
-    "fmm3d_p2m_yukawa_full": _L2P_3D,
     "fmm3d_wigner_rot": (_cl_f3.fmm3d_real_wrot_nd_kernel, "fmm3d_real_wrot_nd", {}),
     "fmm3d_m2e_rad": (_cl_f3.fmm3d_real_m2e_nd_kernel, "fmm3d_real_m2e_nd", {}),
     "fmm3d_m2e_az": (_cl_f3.fmm3d_real_m2e_nd_kernel, "fmm3d_real_m2e_nd", {}),
     "fmm3d_e2e_cone": (_cl_f3.fmm3d_real_e2e_nd_kernel, "fmm3d_real_e2e_nd", {}),
     "fmm3d_e2l_az": (_cl_f3.fmm3d_real_e2l_nd_kernel, "fmm3d_real_e2l_nd", {}),
     "fmm3d_e2l_rad": (_cl_f3.fmm3d_real_e2l_nd_kernel, "fmm3d_real_e2l_nd", {}),
-    "fmm3d_list3_m2p": _L2P_3D,
-    "fmm3d_list4_p2l": _L2P_3D,
-    "fmm3d_diff_t_pack": _L2P_3D,
     "fmm3d_l2p_laplace_pg1": _L2P_3D,
     "fmm3d_l2p_laplace_pg2": _L2P_3D,
     "fmm3d_l2p_yukawa_pg2": _L2P_3D,
     "lap2d_p2m": (_cl_f2.fmm2d_lap_p2m_kernel, "fmm2d_lap_p2m", {}),
-    "lap2d_list3_m2p": _M2L_2D,
-    "lap2d_list4_p2l": _M2L_2D,
     "lap2d_l2p": (_cl_f2.fmm2d_lap_l2p_indexed_kernel, "fmm2d_lap_l2p_indexed", {}),
     "bessel2d_m2m_l2l_level": (
         _cl_f2.fmm2d_bessel_matvec_kernel, "fmm2d_bessel_matvec", {},

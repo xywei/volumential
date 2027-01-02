@@ -342,7 +342,7 @@ def _build_adaptive_lir_bundle() -> Any:
             ("bessel2d_p2m", _cl2.lir_bessel2d_p2m, "li", w_lf),
             ("bessel2d_list3_m2p", _cl2.lir_bessel2d_eval, "bi", w_lf),
             ("bessel2d_list4_p2l", _cl2.lir_bessel2d_list4_p2l, "bi", w_bx),
-            ("bessel2d_l2p", _cl2.lir_bessel2d_radial, "idx", w_lf),
+            ("bessel2d_l2p", _cl2.lir_bessel2d_eval, "bi", w_lf),
             ("tree_level_partition", tree_level_partition_knl, "li", w_lv),
             ("tree_populate_children", tree_populate_children_knl, "li", w_lv),
             ("tree_gather_soa", tree_gather_soa_knl, "i", w_pt),
