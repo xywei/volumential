@@ -137,7 +137,7 @@ class _UniversalTSStageFacade:
             stage, nt, nb, int(order), float(param), hqr, 1 if (hqr and hqi) else 0,
             hd, 1 if (hd and hdi) else 0, uso, int(n_src), *extra,
             _f3(c), _f3(s), qra, qia, na, dra, dia, soa, _f3(t), _i1(to),
-            ore, DUMMY_F64 if oim is None else oim,
+            ore, np.zeros(1, dtype=np.float64) if oim is None else oim,
         )
 
     def auto_zonal(
@@ -152,7 +152,8 @@ class _UniversalTSStageFacade:
             stage, nt, nb, int(order), int(n_panels), int(n_r), int(n_rr),
             float(r_max), hc, hd, uso, ns, _f1(panel_edges), _f1(coeffs),
             _opt(dcoeffs_dr, _f1, DUMMY_F64)[1], c, s, qa, na, da, soa, t, to,
-            DUMMY_F64 if is_vector else out, out if is_vector else _DUMMY_F64_2D,
+            np.zeros(1, dtype=np.float64) if is_vector else out,
+            out if is_vector else np.zeros((1, 3), dtype=np.float64),
         )
 
     def sb_elasticity(

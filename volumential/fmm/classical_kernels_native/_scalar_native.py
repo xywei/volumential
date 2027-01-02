@@ -39,7 +39,6 @@ from volumential.fmm.classical_kernels_native._lap2d_loopty import (
     _eval_lap2d_far_loopty,
 )
 from volumential.fmm.classical_kernels_native.runtime import (
-    _EMPTY_F64,
     _build_tile_plan_from_pairs,
     _f64,
     _f64_1d,
@@ -528,7 +527,7 @@ def _evaluate_c_impl(
         l3_th = dflt2 if list3_p2p_threshold is None else int(list3_p2p_threshold)
         l4_th = dflt2 if list4_p2p_threshold is None else int(list4_p2p_threshold)
         out_r = np.zeros((nd, 6, tree.n_tgt))
-        out_i = np.zeros((nd, 6, tree.n_tgt)) if is_helm else _EMPTY_F64
+        out_i = np.zeros((nd, 6, tree.n_tgt)) if is_helm else np.zeros(1)
         near_s = 0.0
         if not skip_list1:
             tn0 = time.perf_counter()
@@ -560,7 +559,7 @@ def _evaluate_c_impl(
     l3_th = dflt3 if list3_p2p_threshold is None else int(list3_p2p_threshold)
     l4_th = dflt3 if list4_p2p_threshold is None else int(list4_p2p_threshold)
     out_r = np.zeros((nd, 10, tree.n_tgt))
-    out_i = np.zeros((nd, 10, tree.n_tgt)) if is_helm else _EMPTY_F64
+    out_i = np.zeros((nd, 10, tree.n_tgt)) if is_helm else np.zeros(1)
     near_s = 0.0
 
     def _run_3d_p2p(plan_p2p: Any) -> None:
@@ -619,8 +618,8 @@ def _evaluate_c_impl(
     sx, sy, sz = (_f64(tree.src_soa[a]) for a in range(3))
     tx, ty, tz = (_f64(tree.tgt_soa[a]) for a in range(3))
     mp_r, loc_r = (np.zeros((tree.n_boxes, nd, n_sh)) for _ in range(2))
-    mp_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else _EMPTY_F64
-    loc_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else _EMPTY_F64
+    mp_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else np.zeros(1)
+    loc_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else np.zeros(1)
     ws_real = (
         None if is_helm
         else _get_fmm3d_far_workspace_impl(self, order, nd, tol=tol_use)
