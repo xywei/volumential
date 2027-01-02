@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ from volumential.fmm._cutcell_core.greens import (
     eval_global_point_or_dipole,
     eval_sl_dl_kernels,
 )
-from volumential.fmm._cutcell_core.sinh_duffy import _sinh_1d_split
+from volumential.fmm._cutcell_core.quadrature import _sinh_1d_split
 from volumential.fmm.cutcell_local_fit.benchmarks import (
     _DEFAULT_OFFSET_CENTER,
     _DEFAULT_TORUS_ROTATION,
@@ -30,22 +31,25 @@ class LensDomain3D:
         self.c0 = _DEFAULT_OFFSET_CENTER.copy()
         self.rot = _DEFAULT_TORUS_ROTATION.copy()
         self.scale, self.ring_width = 0.55, 0.22
-        self.body_shift = np.array([0.0, 0.0, 0.5], dtype=np.float64)
+        self.body_shift = np.array([0.0, 0.0, 0.5], float)
         self.exact_volume = (1.1 * math.pi * 1.6 / 2.0) * (self.scale**3)
 
     def body_to_box(self, x_body: np.ndarray) -> np.ndarray:
         """Map body coordinates ``(m, 3)`` to box coordinates in ``[-1, 1]^3``."""
-        xb = np.asarray(x_body, np.float64)
-        return self.c0 + self.scale * ((xb - self.body_shift) @ self.rot.T)
+        return self.c0 + self.scale * (
+            (np.asarray(x_body, float) - self.body_shift) @ self.rot.T
+        )
 
     def box_to_body(self, x_box: np.ndarray) -> np.ndarray:
         """Map box coordinates ``(m, 3)`` back to lens body coordinates."""
-        xb = np.asarray(x_box, np.float64)
-        return ((xb - self.c0) @ self.rot) / self.scale + self.body_shift
+        return (
+            ((np.asarray(x_box, float) - self.c0) @ self.rot) / self.scale
+            + self.body_shift
+        )
 
     def quadrics_body(self, x_body: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate ``(q1, q2)`` in body coordinates (both negative inside)."""
-        xb = np.asarray(x_body, np.float64)
+        xb = np.asarray(x_body, float)
         x, y, z = xb[..., 0], xb[..., 1], xb[..., 2]
         return 0.55 * x * x + (1.1 / 2.56) * y * y + z - 1.1, 0.55 * x * x - z
 
@@ -57,20 +61,16 @@ class LensDomain3D:
     def edge_curve_body(self, t: np.ndarray) -> np.ndarray:
         """Evaluate edge curve ``(cos t, 1.6 sin t, 0.55 cos^2 t)`` in body."""
         c, s = np.cos(ta := np.asarray(t, float)), np.sin(ta)
-        return np.stack([c, 1.6 * s, 0.55 * c * c], axis=-1)
+        return np.stack([c, 1.6 * s, 0.55 * c * c], -1)
 
     def edge_curve_box(self, t: np.ndarray) -> np.ndarray:
         """Evaluate edge curve in box coordinates."""
         return self.body_to_box(self.edge_curve_body(t))
 
-    def _face_z_grad(
-        self, face: int, x: np.ndarray | float, y: np.ndarray | float
-    ) -> tuple[Any, Any, Any]:
+    def _face_z_grad(self, face: int, x: Any, y: Any) -> tuple[Any, Any, Any]:
         if face == 0:
-            return (
-                1.1 - 0.55 * x * x - (1.1 / 2.56) * y * y,
-                -1.1 * x, -(2.2 / 2.56) * y,
-            )
+            z = 1.1 - 0.55 * x * x - (1.1 / 2.56) * y * y
+            return z, -1.1 * x, -(2.2 / 2.56) * y
         return 0.55 * x * x, 1.1 * x, 0.0 * x
 
     def eval_face_body(
@@ -80,7 +80,7 @@ class LensDomain3D:
         x, y = np.asarray(x_val, float), np.asarray(y_val, float)
         z, zx, zy = self._face_z_grad(face, x, y)
         sgn = 1.0 if face == 0 else -1.0
-        g = np.stack([-sgn * zx, -sgn * zy, np.full_like(x, sgn)], axis=-1)
+        g = np.stack([-sgn * zx, -sgn * zy, np.full_like(x, sgn)], -1)
         return np.stack([x, y, z], -1), g / np.linalg.norm(g, axis=-1, keepdims=True)
 
     def eval_face_box(
@@ -104,17 +104,19 @@ class LensDomain3D:
         xb = self.box_to_body(np.atleast_2d(x_box))
         t_g = np.linspace(0.0, 2.0 * math.pi, 256, endpoint=False)
         ec = self.edge_curve_body(t_g)
-        d2 = np.sum((xb[:, None, :] - ec[None, :, :]) ** 2, axis=2)
-        t_c = t_g[np.argmin(d2, axis=1)].copy()
+        t_c = t_g[np.argmin(np.sum((xb[:, None] - ec[None]) ** 2, 2), 1)].copy()
         for _ in range(6):
             c, s = np.cos(t_c), np.sin(t_c)
             diff = np.stack([c, 1.6 * s, 0.55 * c * c], 1) - xb
             e1 = np.stack([-s, 1.6 * c, -1.1 * c * s], 1)
             e2 = np.stack([-c, -1.6 * s, -1.1 * (c * c - s * s)], 1)
-            den = np.maximum(np.sum(e1 * e1 + diff * e2, 1), 1e-12)
-            t_c -= np.sum(diff * e1, 1) / den
-        d = self.scale * np.linalg.norm(xb - self.edge_curve_body(t_c), axis=1)
-        return d, t_c % (2.0 * math.pi)
+            t_c -= np.sum(diff * e1, 1) / np.maximum(
+                np.sum(e1 * e1 + diff * e2, 1), 1e-12
+            )
+        return (
+            self.scale * np.linalg.norm(xb - self.edge_curve_body(t_c), axis=1),
+            t_c % (2.0 * math.pi),
+        )
 
     def _eval_polar_nodes(
         self, face: int, r_a: np.ndarray, t_a: np.ndarray, w_rt: np.ndarray
@@ -122,8 +124,10 @@ class LensDomain3D:
         xb, yb = r_a * np.cos(t_a), 1.6 * r_a * np.sin(t_a)
         pts_b, nrm_b = self.eval_face_box(face, xb, yb)
         _, zx, zy = self._face_z_grad(face, xb, yb)
-        jac = (self.scale**2) * 1.6 * r_a * np.sqrt(1.0 + zx * zx + zy * zy)
-        return pts_b, nrm_b, jac * w_rt
+        return (
+            pts_b, nrm_b,
+            (self.scale**2) * 1.6 * r_a * np.sqrt(1.0 + zx * zx + zy * zy) * w_rt,
+        )
 
     def _eval_polar_panel(
         self, face: int, r0: float, r1: float, t0: float, t1: float,
@@ -147,27 +151,27 @@ class LensDomain3D:
         gs, ws = _cached_leggauss(ring_order_s)
         gcr, wcr = _cached_leggauss(cap_order_r)
         gct, wct = _cached_leggauss(cap_order_t)
-        t_r = np.linspace(0.0, 2.0 * math.pi, n_edge_patches + 1)
-        t_c = np.linspace(0.0, 2.0 * math.pi, 17)
         specs = (
-            (1, (r_sp, r_sp + 0.5 * self.ring_width, 1.0), t_r, gs, ws, gt, wt),
+            (
+                1, (r_sp, r_sp + 0.5 * self.ring_width, 1.0),
+                np.linspace(0.0, 2.0 * math.pi, n_edge_patches + 1), gs, ws, gt, wt,
+            ),
             (
                 0, (0.0, 0.28 * r_sp / 0.78, 0.56 * r_sp / 0.78, r_sp),
-                t_c, gcr, wcr, gct, wct,
+                np.linspace(0.0, 2.0 * math.pi, 17), gcr, wcr, gct, wct,
             ),
         )
         p_f, p_b, p_k, p_n, p_nr, p_w = [], [], [], [], [], []
         for face in (0, 1):
             for kid, r_e, t_e, gr, wr, gth, wth in specs:
-                for rb in range(len(r_e) - 1):
-                    r0, r1 = float(r_e[rb]), float(r_e[rb + 1])
-                    for pe in range(len(t_e) - 1):
-                        t0, t1 = float(t_e[pe]), float(t_e[pe + 1])
+                for r0, r1 in itertools.pairwise(r_e):
+                    for t0, t1 in itertools.pairwise(t_e):
                         pts, nrms, wts = self._eval_polar_panel(
-                            face, r0, r1, t0, t1, gr, wr, gth, wth
+                            face, float(r0), float(r1), float(t0), float(t1),
+                            gr, wr, gth, wth,
                         )
                         p_f.append(face)
-                        p_b.append((r0, r1, t0, t1))
+                        p_b.append((float(r0), float(r1), float(t0), float(t1)))
                         p_k.append(kid)
                         p_n.append(pts)
                         p_nr.append(nrms)
@@ -183,16 +187,15 @@ class LensDomain3D:
         self, face: int, r0: float, r1: float, t0: float, t1: float,
         x_box: np.ndarray, *, duffy_order: int = 20,
     ) -> float:
-        xb = self.box_to_body(x_box[None, :])[0]
-        x0, y0, z0 = float(xb[0]), float(xb[1]), float(xb[2])
+        x0, y0, z0 = (float(v) for v in self.box_to_body(x_box[None])[0])
         x, y = x0, y0
+        zxx, zyy = (-1.1, -(2.2 / 2.56)) if face == 0 else (1.1, 0.0)
         for _ in range(8):
             z, zx, zy = self._face_z_grad(face, x, y)
-            zxx, zyy = (-1.1, -(2.2 / 2.56)) if face == 0 else (1.1, 0.0)
             dz = z - z0
             gx, gy = (x - x0) + dz * zx, (y - y0) + dz * zy
-            hxx, hxy = 1.0 + zx * zx + dz * zxx, zx * zy
-            hyy = 1.0 + zy * zy + dz * zyy
+            hxx = 1.0 + zx * zx + dz * zxx
+            hxy, hyy = zx * zy, 1.0 + zy * zy + dz * zyy
             if (det := hxx * hyy - hxy * hxy) <= 1e-12:
                 hxx, hyy = 1.0 + zx * zx, 1.0 + zy * zy
                 det = hxx * hyy - hxy * hxy
@@ -200,10 +203,9 @@ class LensDomain3D:
             x, y = x - dx, y - dy
             if dx * dx + dy * dy < 1e-28:
                 break
-        t_m, twopi = 0.5 * (t0 + t1), 2.0 * math.pi
-        dt_w = (math.atan2(y / 1.6, x) % twopi - t_m + math.pi) % twopi - math.pi
-        t_v = t_m + dt_w
-        r_s, t_s = min(max(math.hypot(x, y / 1.6), r0), r1), min(max(t_v, t0), t1)
+        tm, twopi = 0.5 * (t0 + t1), 2.0 * math.pi
+        tv = tm + ((math.atan2(y / 1.6, x) % twopi - tm + math.pi) % twopi - math.pi)
+        r_s, t_s = min(max(math.hypot(x, y / 1.6), r0), r1), min(max(tv, t0), t1)
         ct, st = math.cos(t_s), math.sin(t_s)
         xs_b, ys_b = r_s * ct, 1.6 * r_s * st
         fp = self.eval_face_box(face, np.array([xs_b]), np.array([ys_b]))[0][0]
@@ -217,17 +219,17 @@ class LensDomain3D:
             r0, r1, r_s, max(hd / max(ndr, 1e-12), 1e-13),
             n_per=int(duffy_order), sinh_div=2.5,
         )
-        tv, tw = _sinh_1d_split(
+        tv_a, tw = _sinh_1d_split(
             t0, t1, t_s, max(hd / max(ndt, 1e-12), 1e-13),
             n_per=int(duffy_order), sinh_div=2.5,
         )
-        if len(rv) == 0 or len(tv) == 0:
+        if len(rv) == 0 or len(tv_a) == 0:
             return 0.0
-        rr, tt = np.meshgrid(rv, tv, indexing="ij")
+        rr, tt = np.meshgrid(rv, tv_a, indexing="ij")
         pb, nb, wb = self._eval_polar_nodes(
             face, rr.ravel(), tt.ravel(), np.outer(rw, tw).ravel()
         )
-        kv = eval_sl_dl_kernels(x_box[None, :] - pb, nb, "laplace")[1]
+        kv = eval_sl_dl_kernels(x_box[None] - pb, nb, "laplace")[1]
         assert kv is not None
         return float(np.sum(kv * wb))
 
@@ -246,9 +248,7 @@ class LensDomain3D:
             [ap[ptrs[e] : ptrs[e + 1]].mean(0) for e in range(len(faces))]
         )
         rads = np.array([
-            float(
-                np.max(np.linalg.norm(ap[ptrs[e] : ptrs[e + 1]] - ctrs[e], axis=1))
-            )
+            float(np.max(np.linalg.norm(ap[ptrs[e] : ptrs[e + 1]] - ctrs[e], 1)))
             for e in range(len(faces))
         ])
         base = eval_global_point_or_dipole(
@@ -264,19 +264,18 @@ class LensDomain3D:
             sk_opp = False if skip_opposite is None else bool(skip_opposite[i])
             for e in cand:
                 sl = slice(int(ptrs[e]), int(ptrs[e + 1]))
-                diff = x_i[None, :] - ap[sl]
+                diff = x_i[None] - ap[sl]
                 d_min = float(np.min(np.linalg.norm(diff, axis=1)))
-                rad_e = float(rads[e])
-                if d_min > near_factor * rad_e:
+                if d_min > near_factor * float(rads[e]):
                     continue
                 k_nv = eval_sl_dl_kernels(diff, an[sl], "laplace")[1]
                 assert k_nv is not None
                 r0, r1, t0, t1 = (float(v) for v in bounds[e])
-                if d_min > 1.1 * rad_e:
+                if d_min > 1.1 * float(rads[e]):
                     pu, nu, wu = self._eval_polar_panel(
                         int(faces[e]), r0, r1, t0, t1, g24, w24, g24, w24
                     )
-                    k_u = eval_sl_dl_kernels(x_i[None, :] - pu, nu, "laplace")[1]
+                    k_u = eval_sl_dl_kernels(x_i[None] - pu, nu, "laplace")[1]
                     assert k_u is not None
                     ex_e = float(np.sum(k_u * wu))
                 else:
@@ -296,12 +295,12 @@ class LensDomain3D:
         ratio_threshold: float = 0.5,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Compute ``(d1_by_position, d1_foot_relative)`` in one shared pass."""
-        skip = np.asarray(target_heights) > float(ratio_threshold) * np.asarray(
-            target_edge_distances
-        )
         return self._eval_d1_impl(
-            targets, surf_quad, near_factor=2.2,
-            target_faces=target_faces, skip_opposite=skip,
+            targets, surf_quad, near_factor=2.2, target_faces=target_faces,
+            skip_opposite=(
+                np.asarray(target_heights)
+                > float(ratio_threshold) * np.asarray(target_edge_distances)
+            ),
         )
 
     def eval_d1_by_position(
@@ -357,10 +356,10 @@ def _draw_wall_feet(
     r_cm, col = 1.0 - lens.ring_width, 0
     while col < n_feet:
         b = max(128, (n_feet - col) * 2)
-        fd, td = rng.integers(0, 2, size=b), rng.uniform(0.0, 2.0 * math.pi, size=b)
+        fd, td = rng.integers(0, 2, b), rng.uniform(0.0, 2.0 * math.pi, b)
         rd = (
-            1.0 - lens.ring_width * rng.uniform(1e-3, 1.0, size=b)
-            if is_ring else r_cm * np.sqrt(rng.uniform(0.0, 1.0, size=b))
+            1.0 - lens.ring_width * rng.uniform(1e-3, 1.0, b) if is_ring
+            else r_cm * np.sqrt(rng.uniform(0.0, 1.0, b))
         )
         feet, nrms = np.empty((b, 3)), np.empty((b, 3))
         for fid in (0, 1):
@@ -368,7 +367,7 @@ def _draw_wall_feet(
                 feet[mf], nrms[mf] = lens.eval_face_box(
                     fid, rd[mf] * np.cos(td[mf]), 1.6 * rd[mf] * np.sin(td[mf])
                 )
-        pa = feet[:, None, :] - depths[None, :, None] * nrms[:, None, :]
+        pa = feet[:, None] - depths[None, :, None] * nrms[:, None]
         ok = lens.contains(pa.reshape(-1, 3)).reshape(b, len(depths)).all(1)
         if len(keep := np.flatnonzero(ok)[: n_feet - col]):
             if is_ring:
@@ -416,14 +415,15 @@ def draw_lens_target_set(
         in0, in1 = np.cross(n0, et), np.cross(et, n1)
         in0 = np.where((np.sum(in0 * cdir, 1) >= 0.0)[:, None], in0, -in0)
         in1 = np.where((np.sum(in1 * cdir, 1) >= 0.0)[:, None], in1, -in1)
-        u0 = in0 / np.linalg.norm(in0, axis=1, keepdims=True)
-        u1 = in1 / np.linalg.norm(in1, axis=1, keepdims=True)
-        dv = (1.0 - af)[:, None] * u0 + af[:, None] * u1
+        dv = (
+            (1.0 - af)[:, None] * (in0 / np.linalg.norm(in0, axis=1, keepdims=True))
+            + af[:, None] * (in1 / np.linalg.norm(in1, axis=1, keepdims=True))
+        )
         cw = ep + dw[:, None] * (dv / np.linalg.norm(dv, axis=1, keepdims=True))
         wl.extend(cw[lens.contains(cw)][: n_wedge - len(wl)])
     il: list[np.ndarray] = []
     while len(il) < n_interior:
-        ci = rng.uniform(-0.9, 0.9, size=(n_interior * 3, 3))
+        ci = rng.uniform(-0.9, 0.9, (n_interior * 3, 3))
         il.extend(ci[lens.contains(ci)][: n_interior - len(il)])
     return LensTargetSet(
         int(seed), rp, rf, rpar, rh, red, sp,

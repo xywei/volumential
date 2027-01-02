@@ -11,7 +11,10 @@ from typing import Any
 import numpy as np
 
 from volumential.fmm._cutcell_core.basis import _rotation_matrix
-from volumential.fmm.cutcell_local_fit.surface import ParametricSurface3D
+from volumential.fmm._cutcell_core.extension_grid import (  # noqa: F401
+    add_nodal_noise,
+)
+from volumential.fmm._cutcell_core.geometry import ParametricSurface3D
 
 
 _DEFAULT_OFFSET_CENTER = np.array([0.013, -0.021, 0.034], dtype=np.float64)
@@ -39,10 +42,11 @@ _STAR_BODY_SPECS: dict[str, tuple[Any, ...]] = {
         (0.0625, 0.0625, 0.0), None,
     ),
     "sliver_cube_e": (
-        _E4, _rc4(1.0941875, -0.2188375), (0.03125, 0.03125, 0.0), None
+        _E4, _rc4(1.0941875, -0.2188375), (0.03125, 0.03125, 0.0), None,
     ),
     "oblate_quartic": (
-        ((0, 0, 0), (0, 0, 4)), [0.826153906692897, -0.20653847667322425], _Z3, None,
+        ((0, 0, 0), (0, 0, 4)), [0.826153906692897, -0.20653847667322425],
+        _Z3, None,
     ),
     "lobed_star": (
         ((0, 0, 0), (1, 1, 1), (2, 0, 0), (0, 2, 0), (0, 0, 3)),
@@ -151,7 +155,7 @@ def make_benchmark_source(
             return sum(
                 (a * np.sinc((k * np.linalg.norm(p - c, axis=-1)) / math.pi)
                  for a, c in ctrs),
-                np.zeros(p.shape[:-1], dtype=np.float64),
+                np.zeros(p.shape[:-1]),
             )
 
         return BenchmarkSource3D(
@@ -171,8 +175,7 @@ def make_benchmark_source(
             pv = np.maximum(r0_sq - r2, 1e-30)
             return np.cos(6.0 * xd) * (
                 6.0 * a * (pv ** (a - 1.0))
-                - 4.0 * a * (a - 1.0) * r2 * (pv ** (a - 2.0))
-                + 36.0 * (pv**a)
+                - 4.0 * a * (a - 1.0) * r2 * (pv ** (a - 2.0)) + 36.0 * (pv**a)
             ) - 24.0 * a * (pv ** (a - 1.0)) * xd * np.sin(6.0 * xd)
 
         return BenchmarkSource3D(
@@ -198,13 +201,3 @@ def make_benchmark_source(
             lambda x: (3.0 * i2 - (g := _g(x))[0] * (i2 * i2)) * g[1],
         )
     raise ValueError(f"unknown benchmark source {name!r}")
-
-
-def add_nodal_noise(f_inside: np.ndarray, eps: float, seed: int) -> np.ndarray:
-    """Add i.i.d. Gaussian noise ``eps * max|f_inside| * N(0, 1)``."""
-    vals = np.asarray(f_inside, dtype=np.float64)
-    if eps <= 0.0 or len(vals) == 0:
-        return vals.copy()
-    sc = float(eps) * float(np.max(np.abs(vals)))
-    rng = np.random.default_rng(1000 + int(seed))
-    return vals + sc * rng.standard_normal(vals.shape)

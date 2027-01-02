@@ -646,3 +646,123 @@ def test_bvp_near_field_preset_fast_accuracy_and_cache_separation() -> None:
     assert rel_err < 1.0e-10
     with pytest.raises(ValueError, match="unsupported near_field_preset"):
         bvp._build_near_field_plan(lo, hs, tgt, near_field_preset="bad")  # type: ignore[arg-type]
+
+
+def test_volpot_cached_ring_delta_rows_parity_and_memory_cap() -> None:
+    """Verify per-tier cached f64/f32 ring-delta rows match uncached ring eval
+    to ``< 1e-12``, respect byte caps, and clear cleanly.
+    """
+    clear_volpot_near_cache()
+    n = 3
+    h = 2.0 / n
+    g = np.arange(n, dtype=np.int64)
+    gi, gj, gk = np.meshgrid(g, g, g, indexing="ij")
+    lo = -1.0 + h * np.stack([gi.ravel(), gj.ravel(), gk.ravel()], axis=1)
+    hs = np.full(len(lo), h, dtype=np.float64)
+    pts = lo[:, None, :] + h * BOX_NODES[None, :, :]
+    f_arr = (
+        np.sin(2.3 * pts[..., 0] + 0.1)
+        * np.cos(1.9 * pts[..., 1] - 0.2)
+        * np.cos(2.7 * pts[..., 2])
+    )
+    rng = np.random.default_rng(2718)
+    tgt = rng.standard_normal((36, 3))
+    tgt = 0.58 * tgt / np.linalg.norm(tgt, axis=1, keepdims=True)
+
+    p_cached = bvp._get_or_build_cached_near_plan(
+        lo, hs, tgt, "standard", cache_ring_weights=True
+    )
+    p_uncached = bvp._get_or_build_cached_near_plan(
+        lo, hs, tgt, "standard", cache_ring_weights=False
+    )
+    if vk._get_volpot_stages() is not None:
+        for rp in p_cached.ring_plans:
+            if len(rp.pair_bi) > 0:
+                assert rp.delta_rows is not None
+                want_dt = np.float64 if rp.order_q >= 16 else np.float32
+                assert rp.delta_rows.dtype == want_dt
+        for rp in p_uncached.ring_plans:
+            assert rp.delta_rows is None
+
+    v_cached = bvp._eval_volume_potential_multilevel(
+        lo, hs, f_arr, tgt, cache_prefix_len=len(tgt), cache_ring_weights=True
+    )
+    v_uncached = bvp._eval_volume_potential_multilevel(
+        lo, hs, f_arr, tgt, cache_prefix_len=len(tgt), cache_ring_weights=False
+    )
+    rel = float(
+        np.max(np.abs(v_cached - v_uncached))
+        / max(float(np.max(np.abs(v_uncached))), 1e-30)
+    )
+    assert rel < 1.0e-12
+
+    # Tiny byte cap must skip allocating ring delta rows without crashing
+    p_capped = bvp._build_near_field_plan(
+        lo, hs, tgt, precompute_exact_rows=True,
+        cache_ring_weights=True, max_bytes=1024,
+    )
+    assert p_capped.exact_bytes <= 1024
+    assert all(rp.delta_rows is None for rp in p_capped.ring_plans)
+    clear_volpot_near_cache()
+    assert len(_VOLPOT_NEAR_CACHE) == 0
+
+
+def test_torus_closest_point_batch_parity() -> None:
+    """Verify vectorized batched torus closest-point projection satisfies
+    on-surface, orthogonality, global-min, and 1-vs-batch parity to ``1e-12``.
+    """
+    from volumential.fmm._cutcell_core import closest_point as cp
+    from volumential.fmm.cutcell_high_order_bvp.domains import (
+        make_wavy_torus_domain,
+    )
+
+    rm, r0, amp, m, n, ctr = 1.0, 0.35, 0.05, 3, 2, (0.0, 0.0, 0.0)
+    dom = make_wavy_torus_domain(rm, r0, amp, m, n, ctr)
+    rng = np.random.default_rng(2027)
+    pts = rng.uniform(-1.2, 1.2, size=(48, 3))
+    pts[:6] = np.array([
+        [1.0, 0.0, 0.0], [-1.0, 1e-8, 0.05], [0.0, 1.0, -0.1],
+        [1.35, 0.0, 0.0], [0.65, 0.0, 0.25], [1.0, 0.0, 0.35],
+    ])
+    b_foot, b_n, b_phi, b_th = cp._project_torus_closest_point_batch(
+        pts, rm, r0, amp, m, n, ctr
+    )
+    rep = cp.validate_closest_points(
+        pts, b_foot, dom, normals=b_n,
+        parametric_uv=np.column_stack([b_phi, b_th]) / (2.0 * np.pi),
+        raise_on_failure=True,
+    )
+    assert rep.valid
+    assert rep.max_surface_residual < 1e-12
+    assert rep.max_orthogonality_residual < 1e-11
+    for i in (0, 1, 5, 12, 31):
+        s_foot, s_n, s_phi, s_th = cp._project_torus_closest_point_batch(
+            pts[i : i + 1], rm, r0, amp, m, n, ctr
+        )
+        np.testing.assert_allclose(b_foot[i], s_foot[0], atol=1e-13, rtol=1e-13)
+        np.testing.assert_allclose(b_n[i], s_n[0], atol=1e-13, rtol=1e-13)
+        assert abs(float(np.sin(0.5 * (float(b_phi[i]) - float(s_phi[0]))))) < 1e-12
+        assert abs(float(np.sin(0.5 * (float(b_th[i]) - float(s_th[0]))))) < 1e-12
+
+
+def test_local_fit_alias_r_cache_parity() -> None:
+    """Verify ``CutCellFitRecord.compute_eta`` lazy ``_alias_r_cache`` gives
+    machine-precision parity between cold and cached repeat evaluations.
+    """
+    ball = clf.make_benchmark_body("offset_ball")
+    ext = clf.LocalCutCellExtension(ball, n_per_axis=6, piece_gauss_order=3)
+    src = clf.make_benchmark_source("modulated_wave", wavenumber=3.0)
+    f_flat = ext.sample_source_nodes(src.rhs).reshape(-1)
+    checked = 0
+    for fit in ext.fits:
+        if fit is None or fit.degree < 8 or len(fit.piece.points) == 0:
+            continue
+        c_f, d_f, _, _, _, rms = fit.solve_source(f_flat)
+        eta_cold = fit.compute_eta(c_f, d_f, rms)
+        assert getattr(fit, "_alias_r_cache", None) is not None
+        eta_warm = fit.compute_eta(c_f, d_f, rms)
+        assert abs(eta_cold - eta_warm) <= 1e-15 * max(abs(eta_cold), 1.0)
+        checked += 1
+        if checked >= 5:
+            break
+    assert checked >= 5

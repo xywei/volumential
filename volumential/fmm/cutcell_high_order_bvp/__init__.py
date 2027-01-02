@@ -6,37 +6,24 @@ from __future__ import annotations
 from typing import Any
 
 from volumential.fmm._cutcell_core import (
+    agglomerated_ext as _ae,
     basis as _cb,
     closest_point as _cc,
-    sinh_duffy as _sd,
+    domains as _cd,
+    green_bvp as _gb,
+    intrinsic_bie as _ib,
+    quadrature as _cq,
 )
-from volumential.fmm.cutcell_high_order_bvp import (
-    _quad_2d,
-    bie,
-    bvp,
-    closest_point,
-    domains,
-    extension,
-    green,
-    particular,
-    quadrature,
-    volume,
+from volumential.fmm._cutcell_core.agglomerated_ext import (
+    AgglomeratedExtensionFit,
+    fit_legendre_agglomerated_extension,
+    fit_naive_monomial_extension,
 )
-from volumential.fmm.cutcell_high_order_bvp.bie import (
-    IntrinsicBIEOperator,
-    build_intrinsic_bie_operator,
-)
-from volumential.fmm.cutcell_high_order_bvp.bvp import (
-    BVPResult3D,
-    CutCellWorkOverhead,
-    estimate_cutcell_work_overhead,
-    solve_cutcell_bvp_3d,
-)
-from volumential.fmm.cutcell_high_order_bvp.closest_point import (
+from volumential.fmm._cutcell_core.closest_point import (
     ClosestPointValidationReport,
     validate_closest_points,
 )
-from volumential.fmm.cutcell_high_order_bvp.domains import (
+from volumential.fmm._cutcell_core.domains import (
     SmoothDomain3D,
     make_ball_domain,
     make_halfspace_domain,
@@ -44,43 +31,40 @@ from volumential.fmm.cutcell_high_order_bvp.domains import (
     make_torus_domain,
     make_wavy_torus_domain,
 )
-from volumential.fmm.cutcell_high_order_bvp.extension import (
-    AgglomeratedExtensionFit,
-    fit_legendre_agglomerated_extension,
-    fit_naive_monomial_extension,
-)
-from volumential.fmm.cutcell_high_order_bvp.green import (
+from volumential.fmm._cutcell_core.green_bvp import (
+    BVPResult3D,
     CurvedCapLayerData,
+    CutCellWorkOverhead,
     ExteriorCapResult,
+    ParticularSolution,
+    VolumePotentialResult3D,
     cut_cell_volume_potential_dual_switch,
     direct_interior_green_potential,
+    estimate_cutcell_work_overhead,
     exterior_cap_green_correction,
-)
-from volumential.fmm.cutcell_high_order_bvp.particular import (
-    ParticularSolution,
     polynomial_particular_solution,
+    solve_cutcell_bvp_3d,
+    solve_cutcell_volume_potential_3d,
 )
-from volumential.fmm.cutcell_high_order_bvp.quadrature import (
+from volumential.fmm._cutcell_core.intrinsic_bie import (
+    IntrinsicBIEOperator,
+    build_intrinsic_bie_operator,
+)
+from volumential.fmm._cutcell_core.quadrature import (
     CutCellBoundaryQuadrature,
     build_cutcell_boundary_quadrature,
 )
-from volumential.fmm.cutcell_high_order_bvp.volume import (
-    VolumePotentialResult3D,
-    solve_cutcell_volume_potential_3d,
-)
 
 
-_SUBMODS = (
-    bie, bvp, closest_point, domains, extension, green, particular,
-    quadrature, volume, _quad_2d, _cb, _sd, _cc,
-)
+_SUBMODS = (_ib, _gb, _cc, _cd, _ae, _cq, _cb)
+
 
 def __getattr__(name: str) -> Any:
-    """Resolve private helper re-exports from submodules and ``_cutcell_core``."""
     for mod in _SUBMODS:
         if hasattr(mod, name):
             return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AgglomeratedExtensionFit", "BVPResult3D", "ClosestPointValidationReport",
