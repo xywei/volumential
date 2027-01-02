@@ -219,7 +219,8 @@ def resolve_m2m_mode(
     if mode == "rotate_shift_rotate":
         if not elig:
             raise ValueError(
-                f"RSR requires 3D isotropic legendre/recurrence; got dim={dim}, "
+                "m2m_mode='rotate_shift_rotate' requires 3D isotropic "
+                f"legendre/recurrence; got dim={dim}, "
                 f"basis_kind={basis_kind!r}, kind={kernel_kind!r}"
             )
         return "rotate_shift_rotate"
