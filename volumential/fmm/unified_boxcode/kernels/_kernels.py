@@ -23,17 +23,10 @@ from loopty import (
 )
 from loopty.math import cos, exp, log, rint, sin, sqrt, where
 
+from volumential._runtime.device import (
+    require_pyopencl as _require_pyopencl,  # noqa: F401
+)
 
-def _require_pyopencl() -> tuple[Any, Any]:
-    try:
-        import pyopencl as cl_mod
-        import pyopencl.array as cla_mod
-    except ImportError as exc:
-        raise ImportError(
-            "Install volumential[gpu] for OpenCL support "
-            "(optional dependency 'pyopencl' is not installed)."
-        ) from exc
-    return cl_mod, cla_mod
 
 (
     n_pts, n_boxes, n_chunks, n_modes, n_pairs, n_m, n_k, n_n, n_blk,

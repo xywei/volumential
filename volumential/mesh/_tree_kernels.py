@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import sys
 from functools import lru_cache
 from typing import Any
 
@@ -27,23 +26,13 @@ from loopty.math import where
 from volumential._runtime.device import (
     attach_event,
     collect_events,
+    is_cl_array as _is_cl_array,  # noqa: F401
+    require_pyopencl as _require_pyopencl,
     resolve_transform_kind,
 )
 from volumential._runtime.schedule import parallel_1d
 from volumential._runtime.tensor_ops import gather_boxes
 
-
-def _is_cl_array(obj: Any) -> bool:
-    cls = getattr(sys.modules.get("pyopencl.array"), "Array", None)
-    return cls is not None and isinstance(obj, cls)
-
-def _require_pyopencl() -> tuple[Any, Any]:
-    try:
-        import pyopencl as cl_mod
-        import pyopencl.array as cla_mod
-    except ImportError as exc:
-        raise ImportError("Install volumential[gpu] for OpenCL support.") from exc
-    return cl_mod, cla_mod
 
 def _require_pyopencl_array() -> Any:
     return _require_pyopencl()[1]

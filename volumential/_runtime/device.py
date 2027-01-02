@@ -87,6 +87,21 @@ def to_device(
     return cla.to_device(queue, np.ascontiguousarray(host) if contiguous else host)
 
 
+def is_cl_array(obj: Any) -> bool:
+    """Return ``True`` if *obj* is a :class:`pyopencl.array.Array`."""
+    return _HAS_PYOPENCL and isinstance(obj, _CL_ARRAY_TYPE)
+
+
+def require_pyopencl() -> tuple[Any, Any]:
+    """Return ``(pyopencl, pyopencl.array)`` or raise an actionable ImportError."""
+    if not _HAS_PYOPENCL:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        )
+    return cl, cla
+
+
 def require_cl_array(
     ary: Any, name: str = "array", *, contiguous: bool = False
 ) -> pyopencl.array.Array:

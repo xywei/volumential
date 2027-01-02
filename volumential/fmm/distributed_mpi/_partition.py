@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
-import itertools
 from dataclasses import dataclass
 
 import numpy as np
 
-from volumential._runtime.traversal import _list2_offset_table
+from volumential._runtime.out_of_core._planner import _lookup_sorted
+from volumential._runtime.traversal import (
+    _col_offsets,
+    _concat_i32,
+    _coords_to_octant,
+    _list2_offset_table,
+    list1_case_specs_for_dim,
+)
 from volumential.fmm.distributed_mpi._octree import (
     DistributedOctreeGeometry,
     encode_morton_3d,
@@ -165,15 +171,8 @@ class MortonBrickPartition:
 def _lookup_morton_positions(
     sorted_keys: np.ndarray, query_keys: np.ndarray
 ) -> np.ndarray:
-    out = np.full(query_keys.size, -1, np.int32)
-    if sorted_keys.size == 0 or query_keys.size == 0:
-        return out
-    idx = np.searchsorted(sorted_keys, query_keys)
-    if (valid := np.flatnonzero(idx < sorted_keys.size)).size:
-        cand = idx[valid]
-        hit = sorted_keys[cand] == query_keys[valid]
-        out[valid[hit]] = cand[hit].astype(np.int32)
-    return out
+    cl, hit = _lookup_sorted(sorted_keys, query_keys)
+    return np.where(hit, cl, -1).astype(np.int32)
 
 def _append_split(
     t_arr: np.ndarray, s_arr: np.ndarray, lo: int, hi: int, b: _Buckets
@@ -195,9 +194,7 @@ def _query_rank_list2_pairs(
         return empty, empty, empty, empty
     kl, tc = geom.level_morton_keys[level], geom.level_coords[level][lo:hi]
     n_side, off_tbl = 1 << level, _list2_offset_table(3).astype(np.int64)
-    t_par = (
-        (tc[:, 0] & 1) | ((tc[:, 1] & 1) << 1) | ((tc[:, 2] & 1) << 2)
-    ).astype(np.int32)
+    t_par = _coords_to_octant(tc, 3)
     is_u = geom.is_uniform or (kl.size == (1 << (3 * level)))
     buckets: _Buckets = ([], [], [], [])
     for pidx in range(8):
@@ -212,7 +209,7 @@ def _query_rank_list2_pairs(
             _append_split(tl[ti], sk.astype(np.int32), lo, hi, buckets)
         elif np.any(found := (sp := _lookup_morton_positions(kl, sk)) >= 0):
             _append_split(tl[ti[found]], sp[found], lo, hi, buckets)
-    it, is_, bt, bs = (np.concatenate(x) if x else empty for x in buckets)
+    it, is_, bt, bs = (_concat_i32(x) for x in buckets)
     return it, is_, bs, bt
 
 def _query_rank_list1_pairs(
@@ -232,10 +229,12 @@ def _query_rank_list1_pairs(
         else:
             lf_k.append(np.empty(0, np.int64))
             lf_g.append(empty)
-    p3 = list(itertools.product((-1, 0, 1), repeat=3))
-    same_o, crs_o = np.asarray(p3, np.int64), np.asarray([o for o in p3 if any(o)], np.int64)  # noqa: E501
-    fin_o = np.asarray([o for o in itertools.product((-1, 0, 1, 2), repeat=3)
-                        if not all(0 <= v <= 1 for v in o)], np.int64)
+    p3 = _col_offsets(3)[2]
+    same_o = np.asarray(p3, np.int64)
+    crs_o = np.asarray([o for o in p3 if any(o)], np.int64)
+    fin_o = np.asarray(
+        [o for dl, o in list1_case_specs_for_dim(3) if dl == 1], np.int64
+    )
     buckets: _Buckets = ([], [], [], [])
     own_lv, own_pos = geom.leaf_levels[lo:hi], geom.leaf_pos_in_level[lo:hi]
     def _probe(loc: np.ndarray, c: np.ndarray, v: np.ndarray, tl: int) -> None:
@@ -261,5 +260,5 @@ def _query_rank_list1_pairs(
         if lv + 1 < geom.nlevels and lf_k[lv + 1].size:
             cf = (2 * tc)[:, None, :] + fin_o[None, :, :]
             _probe(loc, cf, np.all((cf >= 0) & (cf < (1 << (lv + 1))), axis=2), lv + 1)  # noqa: E501
-    res = tuple(np.concatenate(x) if x else empty for x in buckets)
+    res = tuple(_concat_i32(x) for x in buckets)
     return res  # type: ignore[return-value]

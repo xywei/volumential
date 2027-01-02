@@ -76,11 +76,22 @@ def _prepare_box_centers_device(q, bc, dim: int, nb: int, cdt):
         return pk if np.dtype(pk.dtype) == tdt else pk.astype(tdt, queue=q)
     return to_device(q, np.ascontiguousarray(to_host(q, bc)[:dim, :nb], tdt))
 
+def _tree_lookup_tol(tree, tol, *, floor_ext: bool = False) -> float:
+    ext = float(abs(getattr(tree, "root_extent", 1.0)))
+    ext = 1.0 if (not np.isfinite(ext) or ext == 0.0) else ext
+    rel = (
+        64.0 * float(np.finfo(np.dtype(tree.coord_dtype)).eps)
+        * (max(1.0, ext) if floor_ext else ext)
+    )
+    cap = 0.25 * ext / (1 << max(int(getattr(tree, "nlevels", 1)) - 1, 0))
+    if floor_ext:
+        return max(float(tol), min(rel, cap) if cap > 0 else rel)
+    t = max(float(tol), rel)
+    return min(t, cap) if cap > 0 else t
+
+
 def _compute_leaves_to_nodes_lookup_tol(tree, tol):
-    ext = float(abs(tree.root_extent))
-    rel = 64.0 * np.finfo(np.dtype(tree.coord_dtype)).eps * max(1.0, ext)
-    cap = 0.25 * ext / (1 << (max(1, int(getattr(tree, "nlevels", 1))) - 1))
-    return max(float(tol), min(rel, cap) if cap > 0 else rel)
+    return _tree_lookup_tol(tree, tol, floor_ext=True)
 
 def _count_missing_nodes_from_leaf_starts(leaf_starts, q):
     _, cla = _require_pyopencl()
