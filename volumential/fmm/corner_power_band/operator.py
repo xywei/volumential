@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
@@ -84,8 +85,9 @@ def _wedge_opposite_kernel(
     rt, rs = r_tgt[:, None], r_src[None, :]
     r2 = (rt - rs) ** 2 + (4.0 * sh * sh) * rt * rs
     base = (so / math.pi) * (rt / r2 if kind == "dirichlet" else -rs / r2)
-    return base if pde == "laplace" else (
-        _g._kernel_alpha(np.sqrt(r2), pde, param) * base
+    return (
+        base if pde == "laplace"
+        else (_g._kernel_alpha(np.sqrt(r2), pde, param) * base)
     )
 
 def _wedge_6panel_blocks_ccw(
@@ -370,3 +372,80 @@ def build_dyadic_rcip_corner_operator(
         len(lvls) if lvls is not None else 0, None,
         tuple(lvls) if lvls is not None else None, fixed,
     )
+
+def _advance_curved_shells_ccw(dom, ci, hc, r_init, n_shells, nc, kind, pde, param):
+    dt = _g._pde_dtype(pde)
+    inn, out = np.r_[nc : 5 * nc], np.r_[0:nc, 5 * nc : 6 * nc]
+
+    def _blk(sf):
+        pa, wa = _g._panel_points(dom, _g._star_panels(ci, hc * sf, True), nc)
+        kf = _g._bie_kernel_matrix(pa, pa, kind, pde=pde, param=param) * wa[None, :]
+        return (
+            kf[np.ix_(inn, out)], kf[np.ix_(out, inn)],
+            np.eye(2 * nc, dtype=dt) + kf[np.ix_(out, out)],
+        )
+
+    rc, lvls = _march_ccw_shells(np.asarray(r_init, dt), n_shells, nc, _blk)
+    return rc, tuple(lvls)
+
+def _build_curved_corner_operator_hybrid(dom, ci, hc, opts):
+    nc, om = opts.n_coarse, float(dom.opening_angles[ci])
+    pn, pv = _g._validate_pde(opts.pde, opts.param)
+    ms = opts.outer_shells
+    base = build_power_band_corner_operator(
+        om, _pb_opts(opts, pn, pv, outer_shells=0),
+        corner_radius=2.0 * hc * (2.0 ** (-ms)),
+    )
+    if ms == 0:
+        return base
+    rc, lvls = _advance_curved_shells_ccw(
+        dom, ci, hc, base.compressed_inverse, ms, nc, opts.kind.lower(), pn, pv,
+    )
+    return CornerBlock(
+        om, opts.kind.lower(), "hybrid_power_band_rcip", nc, "ccw", 1.0,
+        base.prolongation, rc, base.inner_matrix, base.inner_lu,
+        base.power_basis, ms, base.coupled_star_lu, lvls,
+    )
+
+def _build_compressed_corner_blocks(
+    domain: _g.PolygonDomain2D, opts: CornerOptions, hc: np.ndarray,
+    cr: np.ndarray, pn: str, pv: float, dt: Any,
+) -> tuple[list[CornerBlock], int]:
+    """Build (with straight-corner memoization) per-corner RCIP blocks."""
+    kind, nc, nv = opts.kind.lower(), opts.n_coarse, domain.num_vertices
+    blocks: list[CornerBlock] = []
+    memo: dict[tuple[Any, ...], CornerBlock] = {}
+    n_curved = 0
+    for c in range(nv):
+        om, hcr = float(domain.opening_angles[c]), float(cr[c])
+        rk = 0.0 if pn == "laplace" else round(hcr, 11)
+        if domain.curvatures[c] == 0.0 and domain.curvatures[(c - 1) % nv] == 0.0:
+            km: tuple[Any, ...] = (opts.basis, round(om, 11), opts.outer_shells, rk)
+            if km not in memo:
+                memo[km] = (
+                    build_power_band_corner_operator(om, opts, corner_radius=hcr)
+                    if opts.basis == "power_band"
+                    else build_dyadic_rcip_corner_operator(
+                        om, kind=kind, n_coarse=nc, pde=pn, param=pv,
+                        corner_radius=hcr,
+                    )
+                )
+            blocks.append(memo[km])
+        elif opts.basis == "power_band":
+            n_curved += 1
+            blocks.append(
+                _build_curved_corner_operator_hybrid(domain, c, float(hc[c]), opts),
+            )
+        else:
+            n_curved += 1
+            mc = max(opts.outer_shells, 24)
+            br = build_dyadic_rcip_corner_operator(om, kind=kind, n_coarse=nc)
+            rc, lvls = _advance_curved_shells_ccw(
+                domain, c, float(hc[c]), br.compressed_inverse, mc, nc,
+                kind, pn, pv,
+            )
+            blocks.append(CornerBlock(
+                om, kind, "dyadic_rcip", nc, "ccw", 1.0,
+                None, rc.astype(dt, copy=False), None, None, None, mc, None, lvls,
+            ))
+    return blocks, max(len(memo) + n_curved, 1)

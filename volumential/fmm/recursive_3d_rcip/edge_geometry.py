@@ -23,7 +23,7 @@ class SphericalLens3D:
         self, cap: int, u: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate meridian ``(r, z, nr, nz, jac)`` at ``u in [0, 1]``."""
-        psi = self.alpha * (1.0 - np.asarray(u, dtype=float))
+        psi = self.alpha * (1.0 - np.asarray(u, float))
         r = self.sphere_r * np.sin(psi)
         z = cap * (self.sphere_r * np.cos(psi) - self.z_off)
         return r, z, np.sin(psi), cap * np.cos(psi), r * self.arc_scale
@@ -36,8 +36,8 @@ class SphericalLens3D:
         r, z, nr, nz, jac = self.eval_meridian(cap, ub)
         cp, sp = np.cos(pb), np.sin(pb)
         return (
-            np.stack([r * cp, r * sp, z], axis=-1),
-            np.stack([nr * cp, nr * sp, nz], axis=-1), jac,
+            np.stack([r * cp, r * sp, z], -1),
+            np.stack([nr * cp, nr * sp, nz], -1), jac,
         )
 
 class VariableDihedralRidge3D:
@@ -53,7 +53,7 @@ class VariableDihedralRidge3D:
 
     def dihedral_angle_deg(self, phi: np.ndarray) -> np.ndarray:
         """Return exact interior dihedral angle in degrees along the ridge."""
-        pa = np.asarray(phi, dtype=float)
+        pa = np.asarray(phi, float)
         u0 = np.zeros_like(pa)
         n_p, n_m = self.eval_surface(+1, pa, u0)[1], self.eval_surface(-1, pa, u0)[1]
         return np.rad2deg(
@@ -68,22 +68,20 @@ class VariableDihedralRidge3D:
         a, cz, t0, t1 = self.radius, self.saddle_amp, self.slope_mean, self.slope_var
         cp, sp, c2p, s2p = np.cos(pb), np.sin(pb), np.cos(2 * pb), np.sin(2 * pb)
         r = a * (1.0 - ub)
-        fr, g_fn = 0.5 * (a * a - r * r) / a, t0 + t1 * (r / a) * cp
-        z = cz * r * r * c2p + cap * fr * g_fn
-        dz_dr = 2.0 * cz * r * c2p + cap * ((-r / a) * g_fn + fr * (t1 * cp / a))
-        dz_dp = -2.0 * cz * r * r * s2p + cap * fr * (-t1 * (r / a) * sp)
-        px_p, py_p, pz_p = -r * sp, r * cp, dz_dp
-        px_u, py_u, pz_u = -a * cp, -a * sp, -a * dz_dr
+        fr, gf = 0.5 * (a * a - r * r) / a, t0 + t1 * (r / a) * cp
+        z = cz * r * r * c2p + cap * fr * gf
+        dz_dr = 2.0 * cz * r * c2p + cap * ((-r / a) * gf + fr * (t1 * cp / a))
+        dz_dp = -2.0 * cz * r * r * s2p - cap * fr * (t1 * (r / a) * sp)
         sgn = -1.0 if cap < 0 else 1.0
-        nx = sgn * (py_p * pz_u - pz_p * py_u)
-        ny = sgn * (pz_p * px_u - px_p * pz_u)
-        nz = sgn * (px_p * py_u - py_p * px_u)
+        nx = sgn * (r * cp * (-a * dz_dr) - dz_dp * (-a * sp))
+        ny = sgn * (dz_dp * (-a * cp) - (-r * sp) * (-a * dz_dr))
+        nz = sgn * ((-r * sp) * (-a * sp) - (r * cp) * (-a * cp))
         jac = np.sqrt(nx * nx + ny * ny + nz * nz)
         with np.errstate(divide="ignore", invalid="ignore"):
             ij = np.where(jac > 0.0, 1.0 / jac, 0.0)
         return (
-            np.stack([r * cp, r * sp, z], axis=-1),
-            np.stack([nx * ij, ny * ij, nz * ij], axis=-1), jac,
+            np.stack([r * cp, r * sp, z], -1),
+            np.stack([nx * ij, ny * ij, nz * ij], -1), jac,
         )
 
 @dataclass(frozen=True)
@@ -114,19 +112,18 @@ def ridge_local_cross_section_params(
     surf: VariableDihedralRidge3D, phi: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact normal-plane dihedral angle and arm-length ratio on a ridge."""
-    pa = np.asarray(phi, dtype=float)
+    pa = np.asarray(phi, float)
     a, cz = surf.radius, surf.saddle_amp
     cp, sp, c2p, s2p = np.cos(pa), np.sin(pa), np.cos(2 * pa), np.sin(2 * pa)
-    t_phi = np.stack([-a * sp, a * cp, -2.0 * cz * a * a * s2p], axis=-1)
-    th = t_phi / np.linalg.norm(t_phi, axis=-1, keepdims=True)
+    tp = np.stack([-a * sp, a * cp, -2.0 * cz * a * a * s2p], -1)
+    th = tp / np.linalg.norm(tp, axis=-1, keepdims=True)
     g0 = surf.slope_mean + surf.slope_var * cp
-    wp = np.stack([-a * cp, -a * sp, a * (g0 - 2.0 * cz * a * c2p)], axis=-1)
-    wn = np.stack([-a * cp, -a * sp, a * (-g0 - 2.0 * cz * a * c2p)], axis=-1)
-    vp = wp - np.sum(wp * th, axis=-1, keepdims=True) * th
-    vn = wn - np.sum(wn * th, axis=-1, keepdims=True) * th
+    wp = np.stack([-a * cp, -a * sp, a * (g0 - 2.0 * cz * a * c2p)], -1)
+    wn = np.stack([-a * cp, -a * sp, a * (-g0 - 2.0 * cz * a * c2p)], -1)
+    vp = wp - np.sum(wp * th, -1, keepdims=True) * th
+    vn = wn - np.sum(wn * th, -1, keepdims=True) * th
     lp, ln = np.linalg.norm(vp, axis=-1), np.linalg.norm(vn, axis=-1)
-    ang = np.arccos(np.clip(np.sum(vp * vn, axis=-1) / (lp * ln), -1.0, 1.0))
-    return ang, ln / lp
+    return np.arccos(np.clip(np.sum(vp * vn, -1) / (lp * ln), -1.0, 1.0)), ln / lp
 
 def compute_ridge_equivalent_fine_matvecs(
     *, mode: str, n_phi: int, p_u: int, n_sub: int, gmres_iters: int,
@@ -163,8 +160,10 @@ def compute_ridge_equivalent_fine_matvecs(
             sb1 = (2.0 / 3.0) * no1**3 + 2.0 * no1 * (no1 + ncb1) ** 2
             rec1 = sb1 + (ns * 56.0 + 26.0) / 3.0 * float(ncb1) ** 3
         tbl_f = float(m_theta * m_gamma) * (q1 + b1 + rec1)
-        cheb_f = 4.0 * float(n_phi * m_theta * (1 if m_gamma == 1 else m_gamma + 1))
-        cheb_f *= float(ncb1**2)
+        cheb_f = (
+            4.0 * float(n_phi * m_theta * (1 if m_gamma == 1 else m_gamma + 1))
+            * float(ncb1**2)
+        )
         setup_f = tbl_f + cheb_f
         solve_f = float(gmres_iters) * (
             2.0 * c_ar * float(n_coarse) ** 2 + 2.0 * c_rc * float(n_phi * ncb1**2)

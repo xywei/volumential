@@ -25,7 +25,7 @@ def _ridge_eval_targets(surf, near_edge_distance: float, extra_targets):
         pe + near_edge_distance * np.array([-math.cos(phi0), -math.sin(phi0), 0.0]),
     ]
     if extra_targets is not None:
-        tgts.extend(list(np.atleast_2d(np.asarray(extra_targets, dtype=float))))
+        tgts.extend(list(np.atleast_2d(np.asarray(extra_targets, float))))
     return np.vstack(tgts)
 
 def _pack_ridge_result(
@@ -34,8 +34,7 @@ def _pack_ridge_result(
     l_top: int = 0, cheb_nodes: tuple[int, int] = (0, 0),
 ) -> _eg.RecursiveRCIP3DEdgeResult:
     u_ex = _pr.free_space_green_3d(tarr, x_src, pde=pde, param=param)
-    errs = np.abs(u_v - u_ex) / np.abs(u_ex)
-    cr = float(cost["compression_ratio"])
+    errs, cr = np.abs(u_v - u_ex) / np.abs(u_ex), float(cost["compression_ratio"])
     return _eg.RecursiveRCIP3DEdgeResult(
         surf.name, pde, float(param), int(cost["n_coarse"]), int(cost["n_fine"]),
         cr, cr * cr, nit, setup_t, solve_t,
@@ -69,20 +68,22 @@ def _assemble_ridge_panel_batched(
         for ia, uat in enumerate(u_t_nodes):
             pt = surf.eval_surface(cap_t, phi_n, np.full(n_phi, uat))[0]
             reff = max(surf.radius * (1.0 - float(uat)), 1e-6)
-            if reff < 0.35 * sy * du:
-                hp, nt, tbrk = math.pi, max(32, n_phi + 8), (-3.0, 0.0, 3.0)
-            else:
-                hp = min(0.25 * math.pi, max(2.0 * du * sy / reff, 1e-7))
-                nt, tbrk = 12, (-3.0, -1.5, 0.0, 1.5, 3.0)
+            hp, nt, tbrk = (
+                (math.pi, max(32, n_phi + 8), (-3.0, 0.0, 3.0))
+                if reff < 0.35 * sy * du else (
+                    min(0.25 * math.pi, max(2.0 * du * sy / reff, 1e-7)),
+                    12, (-3.0, -1.5, 0.0, 1.5, 3.0),
+                )
+            )
             dpl, usl, wl = _pr.sinh_polar_rect_quad(
                 -hp, hp, ua, ub, 0.0, float(uat), reff, sy,
                 n_tau=nt, n_r=14, tau_breaks=tbrk,
             )
-            pq = phi_n[:, None] + dpl[None, :]
+            pq = phi_n[:, None] + dpl[None]
             ps, ns, js = surf.eval_surface(
-                cap_s, pq, np.broadcast_to(usl[None, :], pq.shape),
+                cap_s, pq, np.broadcast_to(usl[None], pq.shape),
             )
-            kv = _k3(pt[:, None, :], ps, ns) * js * wl[None, :]
+            kv = _k3(pt[:, None], ps, ns) * js * wl[None]
             lu = _pr.barycentric_lagrange_matrix(us_n, usl)
             lp = _pr.trigonometric_interp_matrix(n_phi, dpl)
             b2 = (lp[:, :, None] * lu[:, None, :]).reshape(len(dpl), n_phi * p_u)
@@ -92,9 +93,9 @@ def _assemble_ridge_panel_batched(
                 dpo = np.concatenate([-dp1[::-1], dp1])
                 wpo = np.concatenate([wp1[::-1], wp1])
                 pq_o = phi_n[:, None, None] + dpo[None, :, None]
-                ps, ns, js = surf.eval_surface(cap_s, pq_o, us_n[None, None, :])
-                kv = _k3(pt[:, None, None, :], ps, ns) * js
-                kv *= wpo[None, :, None] * wus[None, None, :]
+                ps, ns, js = surf.eval_surface(cap_s, pq_o, us_n[None, None])
+                kv = _k3(pt[:, None, None], ps, ns) * js
+                kv *= wpo[None, :, None] * wus[None, None]
                 k_mat[idx_i, ia, idx_k, :] += _contract(
                     kv, _pr.trigonometric_interp_matrix(n_phi, dpo),
                 )
@@ -112,31 +113,32 @@ def _assemble_ridge_panel_batched(
             nqp = max(64, 3 * n_phi) if dp_sc < 5e-2 else max(52, 2 * n_phi + 12)
             dphi, wphi = _pr.sinh_quad_1d(-math.pi, math.pi, 0.0, dp_sc, nqp)
             lp = _pr.trigonometric_interp_matrix(n_phi, dphi)
-            pq_g = phi_n[:, None, None] + dphi[None, :, None]
-            ps, ns, js = surf.eval_surface(cap_s, pq_g, us_n[None, None, :])
-            wts = js * wphi[None, :, None] * wus[None, None, :]
+            ps, ns, js = surf.eval_surface(
+                cap_s, phi_n[:, None, None] + dphi[None, :, None], us_n[None, None],
+            )
+            wts = js * wphi[None, :, None] * wus[None, None]
             for ia in range(nut):
-                kv = _k3(pt_all[:, ia, None, None, :], ps, ns)
-                k_mat[idx_i, ia, idx_k, :] = _contract(kv * wts, lp)
+                k_mat[idx_i, ia, idx_k, :] = _contract(
+                    _k3(pt_all[:, ia, None, None], ps, ns) * wts, lp,
+                )
             return k_mat.reshape(n_phi * nut, n_phi * p_u)
     for ia, uat in enumerate(u_t_nodes):
-        pt, ucl = pt_all[:, ia, :], float(np.clip(uat, ua, ub))
-        p_cl = surf.eval_surface(cap_s, phi_n, np.full(n_phi, ucl))[0]
-        md = float(np.min(np.linalg.norm(pt - p_cl, axis=-1)))
+        pt, ucl = pt_all[:, ia], float(np.clip(uat, ua, ub))
+        md = float(np.min(np.linalg.norm(
+            pt - surf.eval_surface(cap_s, phi_n, np.full(n_phi, ucl))[0], axis=-1,
+        )))
         reff = max(surf.radius * (1.0 - ucl), 0.05 * surf.radius)
         dp_sc = min(0.5 * math.pi, max(md / reff, 1e-12))
         nqp = (
-            max(72, 3 * n_phi) if dp_sc < 5e-3
-            else (
-                max(60, 2 * n_phi + 20) if dp_sc < 5e-2
-                else max(52, 2 * n_phi + 12)
+            max(72, 3 * n_phi) if dp_sc < 5e-3 else (
+                max(60, 2 * n_phi + 20) if dp_sc < 5e-2 else max(52, 2 * n_phi + 12)
             )
         )
         dphi, wphi = _pr.sinh_quad_1d(-math.pi, math.pi, 0.0, dp_sc, nqp)
         lp = _pr.trigonometric_interp_matrix(n_phi, dphi)
         du_t = (
-            min(abs(float(uat) - ua), abs(float(uat) - ub))
-            if not (ua <= uat <= ub) else 0.0
+            0.0 if ua <= uat <= ub
+            else min(abs(float(uat) - ua), abs(float(uat) - ub))
         )
         use_s = adj or md < 1.5 * sy * du
         uq, wuq = (
@@ -144,10 +146,10 @@ def _assemble_ridge_panel_batched(
             if use_s else (us_n, wus)
         )
         ps, ns, js = surf.eval_surface(
-            cap_s, phi_n[:, None, None] + dphi[None, :, None], uq[None, None, :],
+            cap_s, phi_n[:, None, None] + dphi[None, :, None], uq[None, None],
         )
-        kv = _k3(pt[:, None, None, :], ps, ns) * js
-        kv *= wphi[None, :, None] * wuq[None, None, :]
+        kv = _k3(pt[:, None, None], ps, ns) * js
+        kv *= wphi[None, :, None] * wuq[None, None]
         kv_u = (
             np.matmul(kv, _pr.barycentric_lagrange_matrix(us_n, uq)) if use_s else kv
         )
@@ -169,7 +171,7 @@ def _assemble_ridge_shell_block_fast(
             us, ws = _pr.gl_panel(p_u, ua_s, ub_s)
             ppt, uut = np.meshgrid(phi_nodes, ut, indexing="ij")
             pps, uus = np.meshgrid(phi_nodes, us, indexing="ij")
-            w2d = dpg * ws[None, :]
+            w2d = dpg * ws[None]
             pts = [
                 surf.eval_surface(c, ppt, uut)[0].reshape(-1, 3) for c in (+1, -1)
             ]
@@ -177,8 +179,8 @@ def _assemble_ridge_shell_block_fast(
             return np.block([
                 [
                     _pr.dlp_kernel_3d_split(
-                        pt[:, None, :], ps.reshape(-1, 3)[None, :, :],
-                        ns.reshape(-1, 3)[None, :, :], 1.0, pde, param, "full",
+                        pt[:, None], ps.reshape(-1, 3)[None],
+                        ns.reshape(-1, 3)[None], 1.0, pde, param, "full",
                     ) * (js * w2d).reshape(1, -1)
                     for ps, ns, js in srcs
                 ]
@@ -198,7 +200,7 @@ def _assemble_ridge_shell_block_fast(
 def _eval_ridge_shells_close_batch(
     surf, fine_shells_batch, n_phi: int, p_u: int, targets, pde: str, param: float,
 ):
-    pts = np.atleast_2d(np.asarray(targets, dtype=float))
+    pts = np.atleast_2d(np.asarray(targets, float))
     n_rhs = int(fine_shells_batch[0][2].shape[0])
     vals = np.zeros((n_rhs, len(pts)), dtype=_pr._pde_dtype(pde))
     phi_n, dpg = 2.0 * np.pi * np.arange(n_phi) / n_phi, 2.0 * math.pi / n_phi
@@ -213,24 +215,24 @@ def _eval_ridge_shells_close_batch(
         un, wn = _pr.gl_panel(p_u, ua, ub)
         du, u_cand = ub - ua, np.concatenate([[ua], un, [ub]])
         ppg, uug = np.meshgrid(phi_n, un, indexing="ij")
-        wg = dpg * wn[None, :]
+        wg = dpg * wn[None]
         r_m = max(surf.radius * (1.0 - 0.5 * (ua + ub)), 0.05 * surf.radius)
         fth = max(3.5 * sy * du, 3.0 * r_m * dpg)
         for ic, cap in enumerate((+1, -1)):
             pg, ng, jg = surf.eval_surface(cap, ppg, uug)
-            pf, nf, sic = pg.reshape(-1, 3), ng.reshape(-1, 3), sig2[:, ic, :, :]
+            pf, nf, sic = pg.reshape(-1, 3), ng.reshape(-1, 3), sig2[:, ic]
             wsm = sic.reshape(n_rhs, -1) * (jg * wg).reshape(1, -1)
 
             def _pt(p_, u_, _c=cap):
                 return surf.eval_surface(_c, np.array([p_]), np.array([u_]))[0][0]
 
             for it, xt in enumerate(pts):
-                if float(np.min(np.linalg.norm(pf - xt[None, :], axis=-1))) > fth:
-                    vals[:, it] += wsm @ _k3(xt[None, :], pf, nf)
+                if float(np.min(np.linalg.norm(pf - xt[None], axis=-1))) > fth:
+                    vals[:, it] += wsm @ _k3(xt[None], pf, nf)
                     continue
                 pti = float(phi_init[it])
                 pc_u = surf.eval_surface(cap, np.full_like(u_cand, pti), u_cand)[0]
-                cd = np.linalg.norm(pc_u - xt[None, :], axis=-1)
+                cd = np.linalg.norm(pc_u - xt[None], axis=-1)
                 idx_c = int(np.argmin(cd))
                 ucl, md, pcl = float(u_cand[idx_c]), float(cd[idx_c]), pti
                 if md < 2.5 * sy * du:
@@ -255,8 +257,7 @@ def _eval_ridge_shells_close_batch(
                 rc = max(surf.radius * (1.0 - ucl), 0.05 * surf.radius)
                 dp_sc = min(0.5 * math.pi, max(md / rc, 1e-13))
                 nqp = (
-                    max(160, 5 * n_phi) if dp_sc < 1e-6
-                    else (
+                    max(160, 5 * n_phi) if dp_sc < 1e-6 else (
                         max(128, 4 * n_phi) if dp_sc < 1e-4
                         else max(72, 2 * n_phi + 16)
                     )
@@ -277,8 +278,7 @@ def _eval_ridge_shells_close_batch(
                     uq, wuq, lu = un, wn, None
                 pp, uu = np.meshgrid(pq1, uq, indexing="ij")
                 ps, ns, js = surf.eval_surface(cap, pp, uu)
-                kvw = _k3(xt[None, None, :], ps, ns) * js
-                kvw *= wphi[:, None] * wuq[None, :]
+                kvw = _k3(xt[None, None], ps, ns) * js * wphi[:, None] * wuq[None]
                 ker = (lp.T @ kvw @ lu) if lu is not None else (lp.T @ kvw)
                 vals[:, it] += np.einsum("rjk,jk->r", sic, ker)
     return vals
@@ -290,8 +290,8 @@ def _solve_3d_ridge_recursive_rcip(
 ) -> _eg.RecursiveRCIP3DEdgeResult:
     dtype, t0 = _pr._pde_dtype(pde), time.perf_counter()
     p1, pw1 = _pr.step_prolongation_1d(p_u)
-    n_sh, e2p = 2 * n_phi * p_u, np.eye(2 * n_phi, dtype=float)
-    p_st = np.vstack([np.kron(e2p, p1[:p_u, :]), np.kron(e2p, p1[p_u:, :])])
+    n_sh, e2p = 2 * n_phi * p_u, np.eye(2 * n_phi)
+    p_st = np.vstack([np.kron(e2p, p1[:p_u]), np.kron(e2p, p1[p_u:])])
     pw_st = np.hstack([np.kron(e2p, pw1[:, :p_u]), np.kron(e2p, pw1[:, p_u:])])
     phi_n = 2.0 * np.pi * np.arange(n_phi) / n_phi
 
@@ -303,17 +303,17 @@ def _solve_3d_ridge_recursive_rcip(
 
     h0 = u_edge * (2.0 ** (-n_sub))
     m_base = np.eye(2 * n_sh, dtype=dtype) - 2.0 * np.block([
-        [_sh(0.0, h0, 0.0, h0, True), _sh(0.0, h0, h0, 2 * h0, adj=True)],
-        [_sh(h0, 2 * h0, 0.0, h0, adj=True), _sh(h0, 2 * h0, h0, 2 * h0, True)],
+        [_sh(0, h0, 0, h0, True), _sh(0, h0, h0, 2 * h0, adj=True)],
+        [_sh(h0, 2 * h0, 0, h0, adj=True), _sh(h0, 2 * h0, h0, 2 * h0, True)],
     ])
     r_cb, recon, rad = np.linalg.inv(m_base), [], h0
     for _ in range(n_sub - 1):
         kco = -2.0 * np.vstack([
-            _sh(0.0, rad, 2 * rad, 4 * rad),
+            _sh(0, rad, 2 * rad, 4 * rad),
             _sh(rad, 2 * rad, 2 * rad, 4 * rad, adj=True),
         ])
         koc = -2.0 * np.hstack([
-            _sh(2 * rad, 4 * rad, 0.0, rad),
+            _sh(2 * rad, 4 * rad, 0, rad),
             _sh(2 * rad, 4 * rad, rad, 2 * rad, adj=True),
         ])
         moo = np.eye(n_sh, dtype=dtype) - 2.0 * _sh(
@@ -325,14 +325,14 @@ def _solve_3d_ridge_recursive_rcip(
     n_cap = len(caps_u)
     dec = np.hstack([
         np.vstack([
-            _sh(0.0, 0.5 * u_edge, a, b),
+            _sh(0, 0.5 * u_edge, a, b),
             _sh(0.5 * u_edge, u_edge, a, b, adj=(i == 0)),
         ])
         for i, (a, b) in enumerate(caps_u)
     ])
     dce = np.vstack([
         np.hstack([
-            _sh(a, b, 0.0, 0.5 * u_edge),
+            _sh(a, b, 0, 0.5 * u_edge),
             _sh(a, b, 0.5 * u_edge, u_edge, adj=(i == 0)),
         ])
         for i, (a, b) in enumerate(caps_u)
@@ -361,7 +361,7 @@ def _solve_3d_ridge_recursive_rcip(
     tc, fsh = sol[: 2 * n_sh].copy(), []
     for x2, kco, oa, ob in reversed(recon):
         so = x2 @ tc
-        fsh.append((oa, ob, so[None, :]))
+        fsh.append((oa, ob, so[None]))
         tc = p_st @ tc[:n_sh] - kco @ so
     sb_v = np.linalg.solve(m_base, tc)
     fsh.extend([(h0, 2 * h0, sb_v[None, n_sh:]), (0.0, h0, sb_v[None, :n_sh])])

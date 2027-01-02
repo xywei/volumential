@@ -119,6 +119,11 @@ class RecursiveRCIP3DVertexResult:
     err_near_vertex: float
     near_vertex_distance: float
 
+def _pack_geom(p00, e1, e2, d12, nv) -> np.ndarray:
+    g = np.ascontiguousarray(np.vstack([p00, e1, e2, d12, nv]), dtype=np.float64)
+    g.setflags(write=False)
+    return g
+
 def _make_flat_vertex_face(origin, e1, e2, normal, plane_id: int) -> VertexFace3D:
     ov, e1v, e2v, nv = (np.array(x, float) for x in (origin, e1, e2, normal))
     nv = nv / float(np.linalg.norm(nv))
@@ -129,14 +134,10 @@ def _make_flat_vertex_face(origin, e1, e2, normal, plane_id: int) -> VertexFace3
         pos = ov + ub[..., None] * e1v + vb[..., None] * e2v
         return pos, np.broadcast_to(nv, pos.shape).copy(), np.full(ub.shape, jv)
 
-    geom = np.ascontiguousarray(
-        np.vstack([ov, e1v, e2v, np.zeros(3, float), nv]), dtype=np.float64,
-    )
-    geom.setflags(write=False)
     return VertexFace3D(
         _ev, plane_id, (ov, e1v, e2v, nv), (ov, nv),
         lambda: _make_flat_vertex_face(np.zeros(3), e1v, e2v, nv, plane_id),
-        geom,
+        _pack_geom(ov, e1v, e2v, np.zeros(3), nv),
     )
 
 def _make_bilinear_flat_face(
@@ -150,32 +151,24 @@ def _make_bilinear_flat_face(
 
     def _ev(u, v):
         ub, vb = np.broadcast_arrays(np.asarray(u, float), np.asarray(v, float))
-        pos = p00 + ub[..., None] * e1 + vb[..., None] * e2
-        pos = pos + (ub * vb)[..., None] * d12
-        t1x = e1[0] + vb * d12[0]
-        t1y = e1[1] + vb * d12[1]
-        t1z = e1[2] + vb * d12[2]
-        t2x = e2[0] + ub * d12[0]
-        t2y = e2[1] + ub * d12[1]
-        t2z = e2[2] + ub * d12[2]
-        cx = t1y * t2z - t1z * t2y
-        cy = t1z * t2x - t1x * t2z
-        cz = t1x * t2y - t1y * t2x
-        j = np.sqrt(cx * cx + cy * cy + cz * cz)
-        return pos, np.broadcast_to(nv, pos.shape).copy(), j
-
-    def _at0():
-        return _make_bilinear_flat_face(
-            np.zeros(3), e1, p11 - p00, e2, nv, plane_id,
-            detect_parallelogram=detect_parallelogram,
+        pos = (
+            p00 + ub[..., None] * e1 + vb[..., None] * e2
+            + (ub * vb)[..., None] * d12
+        )
+        t1, t2 = e1 + vb[..., None] * d12, e2 + ub[..., None] * d12
+        return (
+            pos, np.broadcast_to(nv, pos.shape).copy(),
+            np.linalg.norm(np.cross(t1, t2), axis=-1),
         )
 
-    fg = (p00, e1, e2, nv) if is_p else None
-    geom = np.ascontiguousarray(
-        np.vstack([p00, e1, e2, d12, nv]), dtype=np.float64,
+    return VertexFace3D(
+        _ev, plane_id, (p00, e1, e2, nv) if is_p else None, (p00, nv),
+        lambda: _make_bilinear_flat_face(
+            np.zeros(3), e1, p11 - p00, e2, nv, plane_id,
+            detect_parallelogram=detect_parallelogram,
+        ),
+        _pack_geom(p00, e1, e2, d12, nv),
     )
-    geom.setflags(write=False)
-    return VertexFace3D(_ev, plane_id, fg, (p00, nv), _at0, geom)
 
 def _make_flat_bilinear_face(p00, p10, p01, p11, normal, plane_id: int):
     return _make_bilinear_flat_face(
@@ -252,10 +245,11 @@ def make_recursive_cube_domain(
         for a in (2, 0, 1) for sf in (0, 1)
     )
     dn = float(near_vertex_distance) / math.sqrt(3.0)
-    cl = tuple(_box_vertex_clusters(1.0, 0.5, "cube_90_vertex_L0.5"))
     return RecursiveVertexDomain3D(
-        "3d_cube_vertex", cl, cp, np.array([0.35, 0.42, 0.58]),
-        np.array([dn, dn, dn]), 0, np.array([-0.55, -0.45, -0.50]), 0.50,
+        "3d_cube_vertex",
+        tuple(_box_vertex_clusters(1.0, 0.5, "cube_90_vertex_L0.5")),
+        cp, np.array([0.35, 0.42, 0.58]), np.array([dn, dn, dn]), 0,
+        np.array([-0.55, -0.45, -0.50]), 0.50,
     )
 
 def make_recursive_fichera_domain(
@@ -269,7 +263,7 @@ def make_recursive_fichera_domain(
     sub_set, pmap, e3 = set(subs), {}, np.eye(3)
 
     def _pid(nrm, pt):
-        k = (int(nrm[0]), int(nrm[1]), int(nrm[2]), round(float(np.dot(nrm, pt)), 4))
+        k = (int(nrm[0]), int(nrm[1]), int(nrm[2]), round(float(nrm @ pt), 4))
         return pmap.setdefault(k, len(pmap))
 
     by_v: dict[tuple[float, ...], list[Any]] = {}
@@ -328,9 +322,11 @@ def make_recursive_fichera_domain(
             if is_r:
                 ridx = len(clusters)
             key = "fichera_reentrant_270" if is_r else "fichera_convex_90_L0.25"
-            clusters.append(VertexCluster3D(
-                "vertex", _canonicalize_orthogonal_3face(raw), anc, key,
-            ))
+            clusters.append(
+                VertexCluster3D(
+                    "vertex", _canonicalize_orthogonal_3face(raw), anc, key,
+                ),
+            )
         else:
             ax = int(np.argmax(np.abs(anc)))
             ea, eb, ec = e3[ax], e3[(ax + 1) % 3], e3[(ax + 2) % 3]
@@ -348,21 +344,30 @@ def make_recursive_fichera_domain(
     clist = []
     for ax in range(3):
         ea, eb, ec = e3[ax], e3[(ax + 1) % 3], e3[(ax + 2) % 3]
-        f0 = _make_flat_vertex_face((-0.5, -0.5, -0.5), eb, ec, -ea, ax)
-        f1 = _make_flat_vertex_face((0, 0, 0), 0.5 * eb, 0.5 * ec, ea, ax + 3)
-        clist.append(SmoothCoarsePatch3D(f0.eval_fn, p_coarse_large, ax))
-        clist.append(SmoothCoarsePatch3D(f1.eval_fn, p_coarse_small, ax + 3))
+        clist.extend((
+            SmoothCoarsePatch3D(
+                _make_flat_vertex_face((-0.5, -0.5, -0.5), eb, ec, -ea, ax).eval_fn,
+                p_coarse_large, ax,
+            ),
+            SmoothCoarsePatch3D(
+                _make_flat_vertex_face(
+                    (0, 0, 0), 0.5 * eb, 0.5 * ec, ea, ax + 3,
+                ).eval_fn,
+                p_coarse_small, ax + 3,
+            ),
+        ))
         for s1, s2 in ((-0.5, -0.5), (0.0, -0.5), (-0.5, 0.0)):
-            fo = _make_flat_vertex_face(
-                0.5 * ea + s1 * eb + s2 * ec, 0.5 * eb, 0.5 * ec, ea, ax + 6,
-            )
-            clist.append(SmoothCoarsePatch3D(fo.eval_fn, p_coarse_small, ax + 6))
+            clist.append(SmoothCoarsePatch3D(
+                _make_flat_vertex_face(
+                    0.5 * ea + s1 * eb + s2 * ec, 0.5 * eb, 0.5 * ec, ea, ax + 6,
+                ).eval_fn,
+                p_coarse_small, ax + 6,
+            ))
     dn = float(near_vertex_distance) / math.sqrt(3.0)
     return RecursiveVertexDomain3D(
         "3d_fichera_corner", tuple(clusters), tuple(clist),
         np.array([-0.22, -0.18, 0.15]), np.array([-dn, -dn, -dn]),
-        ridx, np.array([0.65, 0.70, 0.75]), 0.45,
-        (0.0, 0.04, 0.20, 0.55, 1.0),
+        ridx, np.array([0.65, 0.70, 0.75]), 0.45, (0.0, 0.04, 0.20, 0.55, 1.0),
     )
 
 def _make_ball_octant_patch_eval(patch_id: int, flip_u: bool = False):
@@ -373,7 +378,9 @@ def _make_ball_octant_patch_eval(patch_id: int, flip_u: bool = False):
             s2 = 1.0 + ub * ub + vb * vb
             isv = 1.0 / np.sqrt(s2)
             c0, c1, c2 = isv, ub * isv, vb * isv
-            pos = np.stack(([c0, c1, c2], [c2, c0, c1], [c1, c2, c0])[patch_id], -1)
+            pos = np.stack(
+                ([c0, c1, c2], [c2, c0, c1], [c1, c2, c0])[patch_id], -1,
+            )
             return pos, pos.copy(), isv / s2
         fi, sub = divmod(patch_id - 3, 3)
         if sub == 0:
@@ -402,26 +409,31 @@ def make_recursive_ball_octant_domain(
         _make_flat_vertex_face((0, 0, 0), (0, 0.5, 0), (0, 0, 0.5), (-1, 0, 0), 1),
         _make_flat_vertex_face((0, 0, 0), (0, 0, 0.5), (0.5, 0, 0), (0, -1, 0), 2),
     ))
-    clusters = [
-        VertexCluster3D("vertex", c0, np.zeros(3), "ball_octant_origin_flat"),
-    ]
     z0, e3 = np.zeros(3), np.eye(3)
     pn = {0: -e3[2], 1: -e3[0], 2: -e3[1]}
-    for sid, (f1, p1), (f2, p2) in (
-        (0, (4, 0), (11, 2)), (1, (7, 1), (5, 0)), (2, (10, 2), (8, 1)),
-    ):
-        fs = (
-            VertexFace3D(_make_ball_octant_patch_eval(sid, False), -1),
-            VertexFace3D(
-                _make_ball_octant_patch_eval(f1, True), p1, plane_info=(z0, pn[p1]),
-            ),
-            VertexFace3D(
-                _make_ball_octant_patch_eval(f2, True), p2, plane_info=(z0, pn[p2]),
-            ),
-        )
-        clusters.append(VertexCluster3D(
-            "vertex", fs, e3[sid].copy(), "ball_octant_curved_vertex", False,
-        ))
+    clusters = [
+        VertexCluster3D("vertex", c0, z0.copy(), "ball_octant_origin_flat"),
+        *(
+            VertexCluster3D(
+                "vertex",
+                (
+                    VertexFace3D(_make_ball_octant_patch_eval(sid, False), -1),
+                    VertexFace3D(
+                        _make_ball_octant_patch_eval(f1, True), p1,
+                        plane_info=(z0, pn[p1]),
+                    ),
+                    VertexFace3D(
+                        _make_ball_octant_patch_eval(f2, True), p2,
+                        plane_info=(z0, pn[p2]),
+                    ),
+                ),
+                e3[sid].copy(), "ball_octant_curved_vertex", False,
+            )
+            for sid, (f1, p1), (f2, p2) in (
+                (0, (4, 0), (11, 2)), (1, (7, 1), (5, 0)), (2, (10, 2), (8, 1)),
+            )
+        ),
+    ]
     cp = tuple(
         SmoothCoarsePatch3D(
             _make_ball_octant_patch_eval(i, False), p_coarse,
@@ -442,9 +454,7 @@ def make_recursive_tetrahedron_domain(
     verts = np.array(
         [[0, 0, 0], [1, 0, 0], [0.25, 0.90, 0], [0.30, 0.25, 0.85]], float,
     )
-    ctr = np.mean(verts, axis=0)
-    vf: list[list[VertexFace3D]] = [[] for _ in range(4)]
-    cp = []
+    ctr, vf, cp = np.mean(verts, axis=0), [[] for _ in range(4)], []
     for fid, (i0, i1, i2) in enumerate(((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3))):
         a, b, c = verts[i0], verts[i1], verts[i2]
         n0 = np.cross(b - a, c - a)
@@ -480,6 +490,7 @@ def make_recursive_multipatch_box_domain(
         raise ValueError("n_edge_segs must be >= 1")
     side, h, e3 = 1.0 + 0.5 * n_edge_segs, 0.5, np.eye(3)
     clusters = _box_vertex_clusters(side, h, "multipatch_box_vertex_90")
+    cp = []
     for ax in range(3):
         a1, a2, tv = (ax + 1) % 3, (ax + 2) % 3, e3[ax]
         for s1 in (0, 1):
@@ -489,7 +500,9 @@ def make_recursive_multipatch_box_domain(
                 n1, n2 = (2 * s1 - 1) * e3[a1], (2 * s2 - 1) * e3[a2]
                 p1, p2 = _box_pid(n1), _box_pid(n2)
                 for seg in range(n_edge_segs):
-                    st = (h + seg * h) * tv + s1 * side * e3[a1] + s2 * side * e3[a2]
+                    st = (
+                        (h + seg * h) * tv + s1 * side * e3[a1] + s2 * side * e3[a2]
+                    )
                     ef = (
                         _make_flat_vertex_face(st, in2, h * tv, n1, p1),
                         _make_flat_vertex_face(st, in1, h * tv, n2, p2),
@@ -497,16 +510,13 @@ def make_recursive_multipatch_box_domain(
                     clusters.append(VertexCluster3D(
                         "edge", ef, st + 0.5 * h * tv, "multipatch_box_edge_90",
                     ))
-    cp = []
-    for ax in range(3):
-        a1, a2 = (ax + 1) % 3, (ax + 2) % 3
-        for sf in (0, 1):
-            nv = (2 * sf - 1) * e3[ax]
+            nv = (2 * s1 - 1) * e3[ax]
             pid = _box_pid(nv)
             for i1 in range(n_edge_segs):
                 for i2 in range(n_edge_segs):
-                    o = sf * side * e3[ax] + h * (
-                        (1 + i1) * e3[a1] + (1 + i2) * e3[a2]
+                    o = (
+                        s1 * side * e3[ax]
+                        + h * ((1 + i1) * e3[a1] + (1 + i2) * e3[a2])
                     )
                     ft = _make_flat_vertex_face(o, h * e3[a1], h * e3[a2], nv, pid)
                     clusters.append(VertexCluster3D(

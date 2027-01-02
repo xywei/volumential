@@ -4,27 +4,22 @@
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 from itertools import pairwise
 from typing import Any
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss
 from scipy.sparse.linalg import gmres
 from scipy.special import erf, erfc, erfcx, hankel1, kn
 
 from . import _loopty_bundle as _lb
+from volumential.fmm._bie_common.quadrature import (
+    cached_leggauss as _leggauss_cached,
+)
+from volumential.kernels.greens import eval_scalar_dl_grad_y, eval_scalar_sl_greens
 
 
 def _pde_dtype(pde: str) -> type:
     return np.complex128 if pde.lower() == "helmholtz" else np.float64
-
-@lru_cache(maxsize=64)
-def _leggauss_cached(order: int):
-    t, w = leggauss(order)
-    t.setflags(write=False)
-    w.setflags(write=False)
-    return t, w
 
 def gl_panel(order: int, a: float, b: float) -> tuple[np.ndarray, np.ndarray]:
     """Return Gauss-Legendre nodes and weights mapped to ``[a, b]``."""
@@ -48,17 +43,15 @@ def barycentric_lagrange_batch(
     """Build batched 1D barycentric Lagrange interpolation matrices."""
     dst_arr = np.asarray(dst_nodes_2d)
     if (
-        dst_arr.ndim == 2
-        and dst_arr.size >= 256
-        and not np.iscomplexobj(src_nodes)
-        and not np.iscomplexobj(dst_arr)
+        dst_arr.ndim == 2 and dst_arr.size >= 256
+        and not np.iscomplexobj(src_nodes) and not np.iscomplexobj(dst_arr)
+        and (lp := _lb.barycentric_lagrange_batch_loopty(src_nodes, dst_arr))
+        is not None
     ):
-        lp_out = _lb.barycentric_lagrange_batch_loopty(src_nodes, dst_arr)
-        if lp_out is not None:
-            return lp_out
+        return lp
     a, b = float(np.min(src_nodes)), float(np.max(src_nodes))
     scale, mid = (0.5 * (b - a) if b > a else 1.0), 0.5 * (a + b)
-    src, dst = (src_nodes - mid) / scale, (dst_nodes_2d - mid) / scale
+    src, dst = (src_nodes - mid) / scale, (dst_arr - mid) / scale
     diff = src[:, None] - src[None, :]
     np.fill_diagonal(diff, 1.0)
     bw = 1.0 / np.prod(diff, axis=1)
@@ -89,9 +82,8 @@ def trigonometric_interp_matrix(n_phi: int, phi_dst: np.ndarray) -> np.ndarray:
     """Build real trigonometric Lagrange interpolation matrix on ``[0, 2*pi)``."""
     diff = phi_dst[:, None] - (2.0 * np.pi * np.arange(n_phi) / n_phi)[None, :]
     half = n_phi // 2
-    res = np.ones_like(diff)
-    for m in range(1, half):
-        res += 2.0 * np.cos(m * diff)
+    ms = np.arange(1, half, dtype=float)
+    res = 1.0 + 2.0 * np.sum(np.cos(diff[..., None] * ms), axis=-1)
     res += (1.0 if n_phi % 2 == 0 else 2.0) * np.cos(half * diff)
     return res / n_phi
 
@@ -99,11 +91,9 @@ def _newton_closest_1d(eval_pt, s_init: float, sa: float, sb: float, target):
     s_cl, du = float(s_init), sb - sa
     eps = 1e-6 * du
     for _ in range(10):
-        p0 = eval_pt(s_cl)
-        sp_u, sm_u = min(sb, s_cl + eps), max(sa, s_cl - eps)
+        p0, sp_u, sm_u = eval_pt(s_cl), min(sb, s_cl + eps), max(sa, s_cl - eps)
         tang = (eval_pt(sp_u) - eval_pt(sm_u)) / max(sp_u - sm_u, 1e-30)
-        den = float(np.dot(tang, tang))
-        if den < 1e-30:
+        if (den := float(np.dot(tang, tang))) < 1e-30:
             break
         step = float(np.dot(target - p0, tang)) / den
         s_cl = float(np.clip(s_cl + step, sa, sb))
@@ -167,8 +157,7 @@ def sinh_polar_rect_quad(
         (False, (y1, y2), x1, x2), (True, (x1, x2), y1, y2),
     ):
         for side in sides:
-            h = abs(side)
-            if h < 1e-15:
+            if (h := abs(side)) < 1e-15:
                 continue
             tau, wtau = _tau(math.asinh(a_lo / h), math.asinh(a_hi / h))
             u_loc = (h * np.sinh(tau))[:, None] * tr_g[None, :]
@@ -181,13 +170,13 @@ def sinh_polar_rect_quad(
     return np.concatenate(xs), np.concatenate(ys), np.concatenate(ws)
 
 def _green_2d_radial(r, pde: str, param: float):
-    r_arr = np.asarray(r, dtype=float)
+    ra = np.asarray(r, dtype=float)
     if pde == "laplace":
-        return -np.log(r_arr) / (2.0 * np.pi)
+        return -np.log(ra) / (2.0 * np.pi)
     if pde == "yukawa":
-        return kn(0, param * r_arr) / (2.0 * np.pi)
+        return kn(0, param * ra) / (2.0 * np.pi)
     if pde == "helmholtz":
-        return 0.25j * hankel1(0, param * r_arr)
+        return 0.25j * hankel1(0, param * ra)
     raise ValueError(f"Unsupported pde: {pde!r}")
 
 def free_space_green_2d(
@@ -202,35 +191,21 @@ def dlp_kernel_2d(
     curvature_diag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate the 2D double-layer kernel ``dG(xt, xs) / dn_y``."""
+    lp: np.ndarray | None = None
     if (
-        pde == "laplace"
-        and xt.ndim == 2
-        and xs.ndim == 2
-        and len(xt) * len(xs) >= 64
+        pde == "laplace" and xt.ndim == 2 and xs.ndim == 2
+        and ns.shape == xs.shape and len(xt) * len(xs) >= 64
     ):
-        val_lp = _lb.eval_dlp_2d_laplace_loopty(xt, xs, ns)
-        if val_lp is not None:
-            if curvature_diag is not None and val_lp.shape[0] == val_lp.shape[1]:
-                idx = np.arange(val_lp.shape[0])
-                val_lp[idx, idx] = -curvature_diag / (4.0 * np.pi)
-            return val_lp
-    dx, dy = xt[:, None, 0] - xs[None, :, 0], xt[:, None, 1] - xs[None, :, 1]
-    r2 = dx * dx + dy * dy
-    mask = r2 > 0.0
-    r2s = np.where(mask, r2, 1.0)
-    r = np.sqrt(r2s)
-    dot = dx * ns[None, :, 0] + dy * ns[None, :, 1]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        if pde == "laplace":
-            val = np.where(mask, dot / (2.0 * np.pi * r2s), 0.0)
-        elif pde == "yukawa":
-            kr = np.where(mask, param * r, 1.0)
-            val = np.where(mask, (param * kn(1, kr) / (2.0 * np.pi * r)) * dot, 0.0)
-        elif pde == "helmholtz":
-            kr = np.where(mask, param * r, 1.0)
-            val = np.where(mask, (0.25j * param * hankel1(1, kr) / r) * dot, 0.0j)
-        else:
-            raise ValueError(f"Unsupported pde: {pde!r}")
+        lp = _lb.eval_dlp_2d_laplace_loopty(xt, xs, ns)
+    if lp is None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            g = eval_scalar_dl_grad_y(
+                xt[:, None, :] - xs[None, :, :], dim=2, family=pde,
+                param=param, diag_tol_sq=0.0,
+            )
+            val = np.sum(g * ns[None, :, :], axis=-1)
+    else:
+        val = lp
     if curvature_diag is not None and val.shape[0] == val.shape[1]:
         idx = np.arange(val.shape[0])
         val[idx, idx] = -curvature_diag / (4.0 * np.pi)
@@ -240,14 +215,9 @@ def free_space_green_3d(
     xt: np.ndarray, x_src: np.ndarray, pde: str = "laplace", param: float = 0.0,
 ) -> np.ndarray:
     """Evaluate 3D free-space Green's function for Laplace, Yukawa, or Helmholtz."""
-    r = np.linalg.norm(xt - x_src, axis=-1)
-    if pde == "laplace":
-        return 1.0 / (4.0 * np.pi * r)
-    if pde == "yukawa":
-        return np.exp(-param * r) / (4.0 * np.pi * r)
-    if pde == "helmholtz":
-        return np.exp(1j * param * r) / (4.0 * np.pi * r)
-    raise ValueError(f"Unsupported pde: {pde!r}")
+    return eval_scalar_sl_greens(
+        xt - x_src, dim=3, family=pde, param=param, diag_tol_sq=0.0,
+    )
 
 def _geom_3d(xt, xs, ns):
     diff = xt - xs
@@ -257,43 +227,36 @@ def _geom_3d(xt, xs, ns):
     r = np.where(nz, np.sqrt(r2s), 0.0)
     return nz, r2s, r, np.where(nz, r, 1.0), np.sum(diff * ns, axis=-1)
 
+def _try_dlp_3d_loopty(xt, xs, ns, pde: str, param: float, diff_only: bool):
+    if (
+        xt.ndim == 3 and xs.ndim == 3 and ns.ndim == 3
+        and xt.shape[1] == 1 and xs.shape[0] == 1 and ns.shape == xs.shape
+        and xt.shape[0] * xs.shape[1] >= 64
+    ):
+        return _lb.eval_dlp_3d_block_loopty(
+            xt[:, 0, :], xs[0, :, :], ns[0, :, :],
+            np.ones(xs.shape[1], dtype=np.float64), pde, param,
+            diff_only=diff_only,
+        )
+    return None
+
 def dlp_kernel_3d_split(
     xt: np.ndarray, xs: np.ndarray, ns: np.ndarray, rho: float,
     pde: str = "laplace", param: float = 0.0, part: str = "full",
 ) -> np.ndarray:
     """Evaluate 3D double-layer kernel or its exact windowed short/long split."""
-    if (
-        part == "full"
-        and xt.ndim == 3
-        and xs.ndim == 3
-        and ns.ndim == 3
-        and xt.shape[1] == 1
-        and xs.shape[0] == 1
-        and ns.shape[0] == 1
-        and xt.shape[0] * xs.shape[1] >= 64
-    ):
-        ws1 = np.ones(xs.shape[1], dtype=np.float64)
-        lp_blk = _lb.eval_dlp_3d_block_loopty(
-            xt[:, 0, :], xs[0, :, :], ns[0, :, :], ws1, pde, param,
-        )
-        if lp_blk is not None:
-            return lp_blk
-    nz, r2s, r, rs, dot = _geom_3d(xt, xs, ns)
-    inv = 1.0 / (4.0 * np.pi * r2s * rs)
     if part == "full":
-        kr = param * rs
-        if pde == "laplace":
-            val = dot * inv
-        elif pde == "yukawa":
-            val = (1.0 + kr) * np.exp(-kr) * dot * inv
-        elif pde == "helmholtz":
-            val = (1.0 - 1j * kr) * np.exp(1j * kr) * dot * inv
-        else:
-            raise ValueError(f"Unsupported pde: {pde!r}")
-        return np.where(nz, val, 0.0)
+        if (lp := _try_dlp_3d_loopty(xt, xs, ns, pde, param, False)) is not None:
+            return lp
+        g = eval_scalar_dl_grad_y(
+            xt - xs, dim=3, family=pde, param=param, diag_tol_sq=0.0,
+        )
+        return np.sum(g * ns, axis=-1)
     if part not in {"short", "long"}:
         raise ValueError(f"Unsupported split part: {part!r}")
-    t, t2, isp = r / rho, (r / rho) ** 2, 1.0 / math.sqrt(math.pi)
+    nz, r2s, r, rs, dot = _geom_3d(xt, xs, ns)
+    inv, t, isp = 1.0 / (4.0 * np.pi * r2s * rs), r / rho, 1.0 / math.sqrt(math.pi)
+    t2 = t * t
     s_a = (4.0 / 3.0) * isp * (
         1.0 - 0.6 * t2 + (3.0 / 14.0) * t2**2 - t2**3 / 18.0 + t2**4 / 88.0
     )
@@ -344,9 +307,7 @@ def dlp_kernel_3d_split(
                 - (0.25 * param**2) / (ug[None, :] ** 2),
             )
             out = fac_bg.copy()
-            out[small] = (isp / np.pi) * np.sum(
-                ew * (wg * ug * ug)[None, :], axis=-1,
-            )
+            out[small] = (isp / np.pi) * np.sum(ew * (wg * ug * ug)[None, :], -1)
             return out * dot
         return fac_bg * dot
     raise ValueError(f"Unsupported pde: {pde!r}")
@@ -355,50 +316,38 @@ def dlp_kernel_3d_diff_from_laplace(
     xt: np.ndarray, xs: np.ndarray, ns: np.ndarray, pde: str, param: float,
 ) -> np.ndarray:
     """Evaluate bounded perturbation ``d(G_k - G_0)/dn_y`` cancellation-free."""
-    if (
-        pde in ("yukawa", "helmholtz")
-        and xt.ndim == 3
-        and xs.ndim == 3
-        and ns.ndim == 3
-        and xt.shape[1] == 1
-        and xs.shape[0] == 1
-        and ns.shape[0] == 1
-        and xt.shape[0] * xs.shape[1] >= 64
-    ):
-        ws1 = np.ones(xs.shape[1], dtype=np.float64)
-        lp_blk = _lb.eval_dlp_3d_block_loopty(
-            xt[:, 0, :], xs[0, :, :], ns[0, :, :], ws1, pde, param, diff_only=True,
-        )
-        if lp_blk is not None:
-            return lp_blk
+    if pde in ("yukawa", "helmholtz") and (
+        lp := _try_dlp_3d_loopty(xt, xs, ns, pde, param, True)
+    ) is not None:
+        return lp
     nz, r2s, r, rs, dot = _geom_3d(xt, xs, ns)
-    kr, small = param * r, param * r < 1e-2
+    kr, small, inv = param * r, param * r < 1e-2, 1.0 / (4.0 * np.pi * r2s * rs)
     if pde == "yukawa":
-        poly = -0.5 + kr * (
-            1 / 3 + kr * (-0.125 + kr * (1 / 30 + kr * (-1 / 144 + kr / 840)))
-        )
+        p0 = 1 / 30 + kr * (-1 / 144 + kr / 840)
+        poly = -0.5 + kr * (1 / 3 + kr * (-0.125 + kr * p0))
         fsm = (param**2) * poly / (4.0 * np.pi * rs)
-        fbg = ((1.0 + kr) * np.exp(-kr) - 1.0) / (4.0 * np.pi * r2s * rs)
+        fbg = (np.expm1(-kr) + kr * np.exp(-kr)) * inv
         return np.where(nz, np.where(small, fsm, fbg) * dot, 0.0)
     if pde == "helmholtz":
-        kr2 = kr * kr
-        re_s = param**2 * (0.5 - kr2 * (0.125 - kr2 * (1 / 144 - kr2 / 5760))) / (
+        k2 = kr * kr
+        re_s = param**2 * (0.5 - k2 * (0.125 - k2 * (1 / 144 - k2 / 5760))) / (
             4.0 * np.pi * rs
         )
-        im_s = (
-            param**3 * (1 / 3 - kr2 * (1 / 30 - kr2 * (1 / 840 - kr2 / 45360)))
-            / (4.0 * np.pi)
+        im_s = param**3 * (1 / 3 - k2 * (1 / 30 - k2 * (1 / 840 - k2 / 45360))) / (
+            4.0 * np.pi
         )
-        fbg = ((1.0 - 1j * kr) * np.exp(1j * kr) - 1.0) / (4.0 * np.pi * r2s * rs)
+        sh = np.sin(0.5 * kr)
+        fbg = (
+            (-2.0 * sh * sh + kr * np.sin(kr)) + 1j * (np.sin(kr) - kr * np.cos(kr))
+        ) * inv
         return np.where(nz, np.where(small, re_s + 1j * im_s, fbg) * dot, 0.0j)
     raise ValueError(f"Unsupported perturbation pde: {pde!r}")
 
 def _build_2side_step_ops(order: int):
     p1, pw1 = step_prolongation_1d(order)
-    p2 = np.zeros((4 * order, 2 * order), dtype=float)
+    p2, pw2 = np.zeros((4 * order, 2 * order)), np.zeros((2 * order, 4 * order))
     p2[:order, :order] = p2[order : 2 * order, order:] = p1[:order, :]
     p2[2 * order : 3 * order, :order] = p2[3 * order :, order:] = p1[order:, :]
-    pw2 = np.zeros((2 * order, 4 * order), dtype=float)
     pw2[:order, :order] = pw2[order:, order : 2 * order] = pw1[:, :order]
     pw2[:order, 2 * order : 3 * order] = pw2[order:, 3 * order :] = pw1[:, order:]
     return p2, pw2

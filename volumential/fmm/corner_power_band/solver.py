@@ -9,14 +9,11 @@ from typing import Any
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
 
-from . import (
-    _precond as _pc,
-    basis as _bs,
-    eval as _ev,
-    geometry as _g,
-    operator as _op,
-)
+from . import _precond as _pc, eval as _ev, geometry as _g, operator as _op
 
+
+_advance_curved_shells_ccw = _op._advance_curved_shells_ccw
+_build_curved_corner_operator_hybrid = _op._build_curved_corner_operator_hybrid
 
 def _solve_gmres_or_lu(matvec, build_dense, rhs, gmres_tol):
     ys, its, res = _ev._mgs_gmres(matvec, rhs, tol=gmres_tol)
@@ -91,40 +88,6 @@ def _assemble_pb_system_blocks(
             a_sys[sl_g, sl_br[i]] = swg[:, None] * kg
     return xg, swg, _get_f
 
-def _advance_curved_shells_ccw(dom, ci, hc, r_init, n_shells, nc, kind, pde, param):
-    dt = _g._pde_dtype(pde)
-    inn, out = np.r_[nc : 5 * nc], np.r_[0:nc, 5 * nc : 6 * nc]
-
-    def _blk(sf):
-        pa, wa = _g._panel_points(dom, _g._star_panels(ci, hc * sf, True), nc)
-        kf = _g._bie_kernel_matrix(pa, pa, kind, pde=pde, param=param) * wa[None, :]
-        return (
-            kf[np.ix_(inn, out)], kf[np.ix_(out, inn)],
-            np.eye(2 * nc, dtype=dt) + kf[np.ix_(out, out)],
-        )
-
-    rc, lvls = _op._march_ccw_shells(np.asarray(r_init, dt), n_shells, nc, _blk)
-    return rc, tuple(lvls)
-
-def _build_curved_corner_operator_hybrid(dom, ci, hc, opts):
-    nc, om = opts.n_coarse, float(dom.opening_angles[ci])
-    pn, pv = _g._validate_pde(opts.pde, opts.param)
-    ms = opts.outer_shells
-    base = _op.build_power_band_corner_operator(
-        om, _op._pb_opts(opts, pn, pv, outer_shells=0),
-        corner_radius=2.0 * hc * (2.0 ** (-ms)),
-    )
-    if ms == 0:
-        return base
-    rc, lvls = _advance_curved_shells_ccw(
-        dom, ci, hc, base.compressed_inverse, ms, nc, opts.kind.lower(), pn, pv,
-    )
-    return _op.CornerBlock(
-        om, opts.kind.lower(), "hybrid_power_band_rcip", nc, "ccw", 1.0,
-        base.prolongation, rc, base.inner_matrix, base.inner_lu,
-        base.power_basis, ms, base.coupled_star_lu, lvls,
-    )
-
 def solve_polygon_laplace_power_band(
     domain: _g.PolygonDomain2D,
     boundary_data: Callable[[_g.BoundaryPoints2D], np.ndarray], *,
@@ -154,38 +117,11 @@ def solve_polygon_laplace_power_band(
         )
     if opts.basis not in ("power_band", "dyadic_rcip"):
         raise ValueError(
-            f"basis must be 'power_band' or 'dyadic_rcip', got {opts.basis!r}"
+            f"basis must be 'power_band' or 'dyadic_rcip', got {opts.basis!r}",
         )
-    blocks, memo, nv = [], {}, domain.num_vertices
-    for c in range(nv):
-        om, hcr = float(domain.opening_angles[c]), float(cr[c])
-        rk = 0.0 if pn == "laplace" else round(hcr, 11)
-        if domain.curvatures[c] == 0.0 and domain.curvatures[(c - 1) % nv] == 0.0:
-            km = (opts.basis, round(om, 11), opts.outer_shells, rk)
-            if km not in memo:
-                memo[km] = (
-                    _op.build_power_band_corner_operator(om, opts, corner_radius=hcr)
-                    if opts.basis == "power_band"
-                    else _op.build_dyadic_rcip_corner_operator(
-                        om, kind=kind, n_coarse=nc, pde=pn, param=pv,
-                        corner_radius=hcr,
-                    )
-                )
-            blocks.append(memo[km])
-        elif opts.basis == "power_band":
-            blocks.append(
-                _build_curved_corner_operator_hybrid(domain, c, float(hc[c]), opts),
-            )
-        else:
-            mc = max(opts.outer_shells, 24)
-            br = _op.build_dyadic_rcip_corner_operator(om, kind=kind, n_coarse=nc)
-            rc, lvls = _advance_curved_shells_ccw(
-                domain, c, float(hc[c]), br.compressed_inverse, mc, nc, kind, pn, pv,
-            )
-            blocks.append(_op.CornerBlock(
-                om, kind, "dyadic_rcip", nc, "ccw", 1.0,
-                None, rc, None, None, None, mc, None, lvls,
-            ))
+    blocks, _ = _op._build_compressed_corner_blocks(
+        domain, opts, hc, cr, pn, pv, dt,
+    )
     star_set = {idx for s in star_s for idx in range(s, s + 4)}
     pa, wa = _g._panel_points(domain, cp, nc)
     k_out = _g._bie_kernel_matrix(pa, pa, kind, pde=pn, param=pv) * wa[None, :]
@@ -248,95 +184,70 @@ def _solve_direct_power_band(
     precondition: bool = False, matrix_free: bool = False,
     panels_per_shortest_side: int = 4,
 ):
-    del hc
     kind, (pn, pv) = opts.kind.lower(), _g._validate_pde(opts.pde, opts.param)
     dt, nc = _g._pde_dtype(pn), opts.n_coarse
+    sgn = -1.0 if kind == "dirichlet" else 1.0
     if matrix_free:
         linop, precond, meta = _pc.build_corner_bie_linear_operator(
             dom, options=opts,
             panels_per_shortest_side=panels_per_shortest_side,
             right_preconditioned=precondition,
         )
-        pb, bpts, slb, slm = meta["pb"], meta["bpts"], meta["slb"], meta["slm"]
-        mp, xm, sw, scx = meta["mp"], meta["xm"], meta["sw"], meta["scx"]
-        nbr, npb, ntot = len(bpts), pb.num_nodes, meta["n_total"]
-        sgn = -1.0 if kind == "dirichlet" else 1.0
-        rhs = np.zeros(ntot, dt)
+        xm, sw = meta["xm"], meta["sw"]
+    else:
+        meta = _pc._direct_pb_setup(
+            dom, opts, panels_per_shortest_side, cp=c_panels, star_s=star_s,
+            hc=hc, cr=cr,
+        )
+    pb, bpts, slb, slm = meta["pb"], meta["bpts"], meta["slb"], meta["slm"]
+    mp, scx, ntot = meta["mp"], meta["scx"], meta["n_total"]
+    nm, nbr, npb = meta["nm"], meta["nbr"], pb.num_nodes
+    rhs = np.zeros(ntot, dt)
+    if matrix_free:
         if xm is not None:
             rhs[slm] = 2.0 * sgn * np.asarray(bdata(xm), dt) * sw
         for i in range(nbr):
             rhs[slb[i]] = 2.0 * sgn * np.asarray(bdata(bpts[i]), dt) * scx
         z, its, res = _ev._mgs_gmres(linop.matvec, rhs, tol=gmres_tol)
-        ys = precond.apply(z) if precondition else z
-        how = "gmres"
-        sol_p = [
-            it for i in range(nbr) for it in _ev._expand_pb_branch_panels(
-                i // 2, i % 2, float(cr[i // 2]), pb, ys[slb[i]],
-            )
-        ]
-        if xm is not None:
-            ym = ys[slm] / sw
-            sol_p.extend((p, ym[i * nc : (i + 1) * nc]) for i, p in enumerate(mp))
-        return (
-            _ev.CornerBVPSolution(dom, kind, sol_p, cr, opts, bdata),
-            {
-                "basis": "power_band", "pde": pn, "param": pv,
-                "mode": "direct_power_band", "unknowns": ntot,
-                "nodes_per_side": npb, "gmres_iters": its, "solver": how,
-                "residual": res, "lebesgue_norm": pb.lebesgue_norm,
-                "outer_shells": 0, "preconditioned": precondition,
-                "matrix_free": True,
-            },
-        )
-    pb = _bs.build_power_band_basis(
-        band=opts.band, tol=opts.power_tol, kind=kind, n_coarse=nc,
-        include_constant=opts.include_constant,
-    )
-    npb, sset = pb.num_nodes, {idx for s in star_s for idx in range(s, s + 4)}
-    mp = [p for i, p in enumerate(c_panels) if i not in sset]
-    nm, nbr = len(mp) * nc, 2 * dom.num_vertices
-    ntot = nbr * npb + nm
-    bpts = [
-        _g.BoundaryPoints2D(dom, c, br, float(cr[c]) * pb.nodes)
-        for c in range(dom.num_vertices) for br in (0, 1)
-    ]
-    slb = [slice(i * npb, (i + 1) * npb) for i in range(nbr)]
-    slm = slice(nbr * npb, ntot)
-    scx, sgn = pb.nodes**pb.weight_exponent, (-1.0 if kind == "dirichlet" else 1.0)
-    a_sys, rhs = np.zeros((ntot, ntot), dt), np.zeros(ntot, dt)
-    ones, is_d = np.zeros(ntot, float), (kind == "dirichlet")
-    xm, sw, _ = _assemble_pb_system_blocks(
-        dom, [pb] * nbr, bpts, slb, [is_d] * nbr, cr, mp, slm, nc,
-        np.full(nm, is_d, bool), a_sys,
-        lambda x, y, _xd, _yd: _g._bie_kernel_matrix(x, y, kind, pde=pn, param=pv),
-        pde=pn, near_gauss_fine=False, use_straight_memo=True,
-    )
-    if nm > 0:
-        rhs[slm], ones[slm] = 2.0 * sgn * np.asarray(bdata(xm), dt) * sw, sw
-    for i in range(nbr):
-        rhs[slb[i]] = 2.0 * sgn * np.asarray(bdata(bpts[i]), dt) * scx
-        ones[slb[i]] = float(cr[i // 2]) * np.sum(pb.far_matrix, axis=0)
-    if kind == "neumann" and pn == "laplace":
-        a_sys += np.concatenate([np.tile(scx, nbr), sw])[:, None] * ones[None, :]
-    a_sys[np.diag_indices(ntot)] += 1.0
-    if precondition:
-        c_sls = [slice(2 * c * npb, 2 * (c + 1) * npb) for c in range(nbr // 2)]
-        c_lus = [lu_factor(a_sys[sl, sl]) for sl in c_sls]
-
-        def _apply_minv(v: np.ndarray) -> np.ndarray:
-            o = v.copy()
-            for sl, lu_c in zip(c_sls, c_lus, strict=True):
-                o[sl] = lu_solve(lu_c, v[sl])
-            return o
-
-        z, its, how, res = _solve_gmres_or_lu(
-            lambda v: a_sys @ _apply_minv(v), lambda: a_sys, rhs, gmres_tol,
-        )
-        ys = _apply_minv(z) if how == "gmres" else z
+        ys, how = (precond.apply(z) if precondition else z), "gmres"
     else:
-        ys, its, how, res = _solve_gmres_or_lu(
-            lambda v: a_sys @ v, lambda: a_sys, rhs, gmres_tol,
+        a_sys, ones, is_d = (
+            np.zeros((ntot, ntot), dt), np.zeros(ntot, float), kind == "dirichlet",
         )
+        xm, sw, _ = _assemble_pb_system_blocks(
+            dom, [pb] * nbr, bpts, slb, [is_d] * nbr, cr, mp, slm, nc,
+            np.full(nm, is_d, bool), a_sys,
+            lambda x, y, _xd, _yd: _g._bie_kernel_matrix(
+                x, y, kind, pde=pn, param=pv,
+            ),
+            pde=pn, near_gauss_fine=False, use_straight_memo=True,
+        )
+        if nm > 0:
+            rhs[slm], ones[slm] = 2.0 * sgn * np.asarray(bdata(xm), dt) * sw, sw
+        for i in range(nbr):
+            rhs[slb[i]] = 2.0 * sgn * np.asarray(bdata(bpts[i]), dt) * scx
+            ones[slb[i]] = float(cr[i // 2]) * np.sum(pb.far_matrix, axis=0)
+        if kind == "neumann" and pn == "laplace":
+            a_sys += np.concatenate([np.tile(scx, nbr), sw])[:, None] * ones[None]
+        a_sys[np.diag_indices(ntot)] += 1.0
+        if precondition:
+            c_sls = [slice(2 * c * npb, 2 * (c + 1) * npb) for c in range(nbr // 2)]
+            c_lus = [lu_factor(a_sys[sl, sl]) for sl in c_sls]
+
+            def _apply_minv(v: np.ndarray) -> np.ndarray:
+                o = v.copy()
+                for sl, lu_c in zip(c_sls, c_lus, strict=True):
+                    o[sl] = lu_solve(lu_c, v[sl])
+                return o
+
+            z, its, how, res = _solve_gmres_or_lu(
+                lambda v: a_sys @ _apply_minv(v), lambda: a_sys, rhs, gmres_tol,
+            )
+            ys = _apply_minv(z) if how == "gmres" else z
+        else:
+            ys, its, how, res = _solve_gmres_or_lu(
+                lambda v: a_sys @ v, lambda: a_sys, rhs, gmres_tol,
+            )
     sol_p = [
         it for i in range(nbr) for it in _ev._expand_pb_branch_panels(
             i // 2, i % 2, float(cr[i // 2]), pb, ys[slb[i]],
@@ -352,6 +263,6 @@ def _solve_direct_power_band(
             "mode": "direct_power_band", "unknowns": ntot, "nodes_per_side": npb,
             "gmres_iters": its if how == "gmres" else 0, "solver": how,
             "residual": res, "lebesgue_norm": pb.lebesgue_norm, "outer_shells": 0,
-            "preconditioned": precondition, "matrix_free": False,
+            "preconditioned": precondition, "matrix_free": matrix_free,
         },
     )

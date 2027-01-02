@@ -25,46 +25,43 @@ def build_rcip_redheffer_step(
     prolong: np.ndarray, restrict: np.ndarray,
 ) -> RedhefferScattering:
     """Convert one buffered-shell RCIP step into an exact Redheffer map."""
-    dtype = np.result_type(k_cb_o.dtype, k_o_cb.dtype, m_oo.dtype)
-    n_cb, n_o = k_cb_o.shape
-    n_c = prolong.shape[1]
+    dt = np.result_type(k_cb_o.dtype, k_o_cb.dtype, m_oo.dtype)
+    n_cb, n_o, n_c = *k_cb_o.shape, prolong.shape[1]
     if n_c + n_o != n_cb:
         raise ValueError(f"Incompatible shell dims: {n_c}+{n_o}!={n_cb}")
-    lu_d = lu_factor(m_oo.astype(dtype, copy=False))
-    d_inv = lu_solve(lu_d, np.eye(n_o, dtype=dtype))
-    d_inv_b = lu_solve(lu_d, k_o_cb.astype(dtype, copy=False))
-    q11 = np.zeros((n_cb, n_cb), dtype=dtype)
+    lu_d = lu_factor(m_oo.astype(dt, copy=False))
+    d_inv = lu_solve(lu_d, np.eye(n_o, dtype=dt))
+    d_inv_b = lu_solve(lu_d, k_o_cb.astype(dt, copy=False))
+    q11 = np.zeros((n_cb, n_cb), dtype=dt)
     q11[n_c:, n_c:] = d_inv
     return RedhefferScattering(
-        q11=q11, q12=np.vstack([restrict.astype(dtype, copy=False), -d_inv_b]),
-        q21=np.hstack([prolong.astype(dtype, copy=False), -(k_cb_o @ d_inv)]),
-        q22=k_cb_o @ d_inv_b,
+        q11, np.vstack([restrict.astype(dt, copy=False), -d_inv_b]),
+        np.hstack([prolong.astype(dt, copy=False), -(k_cb_o @ d_inv)]),
+        k_cb_o @ d_inv_b,
     )
 
 def redheffer_star(
     left: RedhefferScattering, right: RedhefferScattering,
 ) -> RedhefferScattering:
     """Compute the exact Redheffer star product ``left * right`` via a single LU."""
-    n = left.q11.shape[0]
-    dtype = np.result_type(left.q11.dtype, right.q11.dtype)
-    lu_m1 = lu_factor(np.eye(n, dtype=dtype) - left.q22 @ right.q11)
+    n, dt = left.q11.shape[0], np.result_type(left.q11.dtype, right.q11.dtype)
+    lu_m1 = lu_factor(np.eye(n, dtype=dt) - left.q22 @ right.q11)
     sol = lu_solve(lu_m1, np.hstack([left.q21, left.q22 @ right.q12]))
     m1_p21, m1_p22_q12 = sol[:, :n], sol[:, n:]
     return RedhefferScattering(
-        q11=left.q11 + left.q12 @ (right.q11 @ m1_p21),
-        q12=left.q12 @ (right.q12 + right.q11 @ m1_p22_q12),
-        q21=right.q21 @ m1_p21, q22=right.q22 + right.q21 @ m1_p22_q12,
+        left.q11 + left.q12 @ (right.q11 @ m1_p21),
+        left.q12 @ (right.q12 + right.q11 @ m1_p22_q12),
+        right.q21 @ m1_p21, right.q22 + right.q21 @ m1_p22_q12,
     )
 
 def _compose_bits(q_pows, count: int):
     q_acc, kk, bb, n_stars = None, int(count), 0, 0
     while kk > 0:
         if kk & 1:
-            if q_acc is None:
-                q_acc = q_pows[bb]
-            else:
-                q_acc = redheffer_star(q_acc, q_pows[bb])
-                n_stars += 1
+            q_acc, n_stars = (
+                (q_pows[bb], n_stars) if q_acc is None
+                else (redheffer_star(q_acc, q_pows[bb]), n_stars + 1)
+            )
         kk >>= 1
         bb += 1
     assert q_acc is not None
@@ -99,9 +96,9 @@ def redheffer_apply(
 ) -> np.ndarray:
     """Apply a :class:`RedhefferScattering` map to an inner inverse ``r_base``."""
     n = scattering.q11.shape[0]
-    dtype = np.result_type(scattering.q11.dtype, r_base.dtype)
+    dt = np.result_type(scattering.q11.dtype, r_base.dtype)
     solved = np.linalg.solve(
-        np.eye(n, dtype=dtype) - scattering.q22 @ r_base, scattering.q21,
+        np.eye(n, dtype=dt) - scattering.q22 @ r_base, scattering.q21,
     )
     return scattering.q11 + scattering.q12 @ (r_base @ solved)
 
@@ -113,8 +110,7 @@ def redheffer_fixed_point(
     cur, n_sq = step, 0
     tn = float(np.linalg.norm(cur.q12) / max(float(np.linalg.norm(cur.q11)), 1.0))
     while n_sq < max_squarings and tn > tol:
-        cur = redheffer_star(cur, cur)
-        n_sq += 1
+        cur, n_sq = redheffer_star(cur, cur), n_sq + 1
         tn = float(
             np.linalg.norm(cur.q12) / max(float(np.linalg.norm(cur.q11)), 1.0),
         )
@@ -127,15 +123,14 @@ def schur_rcip_step(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Perform one exact buffered-shell RCIP step via an ``n_o x n_o`` Schur."""
     n_c, n_o = prolong.shape[1], m_oo.shape[0]
-    dtype = np.result_type(r_cur.dtype, m_oo.dtype)
+    dt = np.result_type(r_cur.dtype, m_oo.dtype)
     ra, rp = r_cur @ k_cb_o, r_cur @ prolong
     x2 = lu_solve(
         lu_factor(m_oo - k_o_cb @ ra),
-        np.hstack([-(k_o_cb @ rp), np.eye(n_o, dtype=dtype)]),
+        np.hstack([-(k_o_cb @ rp), np.eye(n_o, dtype=dt)]),
     )
     x2_1, x2_2 = x2[:, :n_c], x2[:, n_c:]
-    r_next = np.block([
+    return np.block([
         [restrict @ (rp - ra @ x2_1), restrict @ (-ra @ x2_2)],
         [x2_1, x2_2],
-    ])
-    return r_next, x2
+    ]), x2
