@@ -89,9 +89,16 @@ def _build_sparse_level_m2l_plan_safe(
                     cids.append(c_)
             sts[ti + 1] = len(sb)
         ntot += len(sb)
-        cones.append(_HostDirectCone(sts, _i32(sb), _i32(cids), len(sb)))
+        cones.append(
+            _HostDirectCone(
+                starts_dev=sts, sbox_dev=_i32(sb), cid_dev=_i32(cids),
+                n_pairs=len(sb),
+            )
+        )
     return _HostLevelM2LPlan(
-        level, nl, nl, ops, tuple(cones), None, None, None, None, ntot
+        level=level, n_src_lev=nl, n_tgt_lev=nl, ops=ops,
+        direct_cones=tuple(cones), merge_z_pos=None, merge_z_neg=None,
+        merge_y_pos=None, merge_y_neg=None, n_total_pairs=ntot,
     )
 
 
@@ -133,8 +140,13 @@ def _build_sparse_hierarchy_plan_safe(
     )
     z1, z3 = np.zeros((1, 1), dt), np.zeros((1, 1, 1), dt)
     return _HostHierarchyPlan(
-        parent_level, parent_level + 1, npar, nc, cids, cval, _i32(up), _i32(inv),
-        coct, cloc, z1, z3, np.zeros((1, 1, 1), np.int32), True, rsr,
+        parent_level=parent_level, child_level=parent_level + 1,
+        n_parents=npar, n_active_children=nc, child_ids_dev=cids,
+        child_valid_dev=cval, parent_local_ids_dev=_i32(up),
+        active_child_parent_dev=_i32(inv), active_child_oct_dev=coct,
+        active_child_dst_dev=cloc, t_m2m_dev=z1, t_l2l_val_dev=z3,
+        t_l2l_row_dev=np.zeros((1, 1, 1), np.int32),
+        use_rsr_m2m=True, rsr_ops=rsr,
     )
 
 
@@ -512,7 +524,8 @@ class FastSOGVolumeFMM:
         kind, param, dtype = _validate_kernel_and_param(kernel, kappa)
         self.tree, self.dim, self.quad_order = tree, tree.dim, int(quad_order)
         self.n_q, self.kernel, self.dtype = self.quad_order**self.dim, kind, dtype
-        self.kappa, self.tol, self.backend = param, float(tol), backend
+        self.kappa, self.tol = param, float(tol)
+        self.backend: ParetoBackend = backend
         self.n_leaves, self.n_dof = tree.n_leaves, tree.n_leaves * self.n_q
         self._unit_pts, self._unit_w = _unit_gl_pts_w(self.dim, self.quad_order)
 

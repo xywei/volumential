@@ -402,7 +402,11 @@ class BoxDMKLocalEvaluator:
         host_q, exec_q = queue, None if (backend == "loopty-c") else queue
         self.queue, self.dmk_kernel, self.dim = exec_q, dmk_kernel, int(dmk_kernel.dim)
         self.is_helmholtz, self.is_complex = isinstance(dmk_kernel, HelmholtzDMKKernel), bool(dmk_kernel.is_complex)
-        self.lam = float(dmk_kernel.k) if self.is_helmholtz else (float(dmk_kernel.lam) if isinstance(dmk_kernel, YukawaDMKKernel) else 0.0)
+        self.lam = (
+            float(dmk_kernel.k)
+            if isinstance(dmk_kernel, HelmholtzDMKKernel)
+            else (float(dmk_kernel.lam) if isinstance(dmk_kernel, YukawaDMKKernel) else 0.0)
+        )
         self.transform, self.periodic, self.real_dtype = transform, bool(periodic or getattr(plan, "periodic", False)), real_dtype
         self.work_dtype = np.dtype(np.complex128 if real_dtype == np.dtype(np.float64) else np.complex64) if self.is_complex else real_dtype
 

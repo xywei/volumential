@@ -9,7 +9,6 @@ from typing import Any, Literal
 
 import numpy as np
 
-from volumential.fmm.list1_sog_table import _expansion as _e
 from volumential.fmm.list1_sog_table._expansion import (
     _MAX_C_Q,
     ALL_NONSELF_OFFSETS_3D,
@@ -22,29 +21,27 @@ from volumential.fmm.list1_sog_table._expansion import (
     SOGKernelExpansion,
     SOGMemoryReport,
     _add_laplacian_tail_numpy,
+    _apply_laplacian_nd_numpy as _apply_laplacian_nd_numpy,
     _apply_parity_1d_last,
     _build_1d_gaussian_matrices,
     _cached_unit_laplace_packed_group,
     _centrosymmetric_parity_blocks,
     _compute_sog_flop_report,
     _compute_sog_memory_report,
+    _gl_first_derivative_1d as _gl_first_derivative_1d,
     _gl_second_derivative_1d,
+    _hsvd_exponential_fit as _hsvd_exponential_fit,
     _pack_term_group,
     _PackedTermGroup,
     _reweight_packed_group,
+    _unit_laplace_sog_grid as _unit_laplace_sog_grid,
     _validate_kernel_and_param,
+    build_1d_gaussian_mats as build_1d_gaussian_mats,
+    build_dmk_local_sog_expansion as build_dmk_local_sog_expansion,
     build_sog_kernel_expansion,
+    compute_heat_tail_gammas as compute_heat_tail_gammas,
     sog_native_c_available,
 )
-
-
-for _n in (
-    "_apply_laplacian_nd_numpy", "_gl_first_derivative_1d", "_hsvd_exponential_fit",
-    "_unit_laplace_sog_grid", "build_1d_gaussian_mats",
-    "build_dmk_local_sog_expansion", "compute_heat_tail_gammas",
-):
-    globals()[_n] = getattr(_e, _n)
-del _n
 
 
 def _apply_offbox_1d_last(

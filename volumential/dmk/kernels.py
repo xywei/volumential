@@ -727,8 +727,8 @@ class MaxwellDMKKernel(DMKKernel):
         ct = [complex(sum(ae[n] * bc[p - n] for n in range(p + 1)), (kappa * _INV_4PI / _SQRT2) * ((-k2) ** p) / math.factorial(2 * p + 1)) for p in range(8)]
         us = np.where(sm[None, :], arr / (_SQRT2 * sig), 0.0)
         xi2 = np.sum(us * us, axis=0)
-        fh, fph, d2h, xp = (np.zeros(r.shape, dtype=np.complex128) for _ in range(3)), np.ones_like(r)
-        fh, fph, d2h = fh
+        fh, fph, d2h = (np.zeros(r.shape, dtype=np.complex128) for _ in range(3))
+        xp = np.ones_like(r)
         for p in range(8):
             fh = fh + ct[p] * xp
             if p >= 1:

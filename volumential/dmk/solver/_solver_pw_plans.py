@@ -89,7 +89,8 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
             and getattr(fb_loc, "real_dtype", np.dtype(target_dt))
             != np.dtype(target_dt)
         ):
-            fb_loc = type(fb_loc)(
+            loc_cls: Any = type(fb_loc)
+            fb_loc = loc_cls(
                 self._exec_queue, self.tree, self.kernel, self.plan,
                 trav=self.trav, q_order=self.q_order,
                 transform=getattr(fb_loc, "transform", "auto"),
@@ -539,9 +540,10 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
                         odt, copy=is_s
                     )
                     if is_s:
+                        kern_any: Any = self.kernel
                         wz = (
                             _normalize_kernel_eval(
-                                self.kernel.eval_smooth(
+                                kern_any.eval_smooth(
                                     np.zeros((self.dim, 1)), sig
                                 ),
                                 self.n_out, self.n_in, (1,),
@@ -840,7 +842,11 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
         if self._use_sym_pw_3d(lp, tf):
             assert lp.sym_real_mats_dev is not None
             cf, sf, cft, sft = lp.sym_real_mats_dev[:4]
-            pw_sh = tuple(int(lp.symbol_dev.shape[2 + a]) for a in range(3))
+            pw_sh = (
+                int(lp.symbol_dev.shape[2]),
+                int(lp.symbol_dev.shape[3]),
+                int(lp.symbol_dev.shape[4]),
+            )
             if self._is_native_c:
                 return dmk_sym_proxy2pw_3d_native_c(
                     src_p, cf, sf, cft, sft, pw_shape=pw_sh,

@@ -205,13 +205,11 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
         mats = self.proxy2parent_mats_dev if upward else self.parent2child_mats_dev
         levels = reversed(self.octant_levels) if upward else self.octant_levels
         for om in levels:
-            oct_ok = (
+            sh_pa, oct_ch = om.shared_parents_dev, om.oct_children_dev
+            if (
                 self.dim == 3 and not self.is_complex and len(shards) == 1
-                and om.shared_parents_dev is not None
-                and om.oct_children_dev is not None
-            )
-            if oct_ok:
-                sh_pa = om.shared_parents_dev
+                and sh_pa is not None and oct_ch is not None
+            ):
                 n_pa = int(sh_pa.size)
                 b_o = 12 * nch * (self.n_proxy**3) * self.proxy_dtype.itemsize
                 o_chk = max(1, self.max_workspace_bytes // max(1, b_o))
@@ -221,7 +219,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                     c1 = min(n_pa, c0 + o_chk)
                     if upward:
                         in_o, evt = self._gather_octants_3d(
-                            shards[0], om.oct_children_dev[c0:c1],
+                            shards[0], oct_ch[c0:c1],
                             src_scales=sc0, n_ch=nch, tf=tf, alloc=alloc, evt=evt,
                         )
                         od = (
@@ -247,7 +245,7 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                             mat_t=self._m_ref_stack_t, tf=tf, alloc=alloc, evt=evt,
                         )
                         evt = self._scatter_octants_3d(
-                            oo, om.oct_children_dev[c0:c1], shards[0],
+                            oo, oct_ch[c0:c1], shards[0],
                             out_scales=sc0, n_ch=nch, tf=tf, evt=evt,
                         )
             elif om.shared_parents_dev is not None:
@@ -482,12 +480,14 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                                 np.copyto(carry, spw[nh - n_nx :])
                             else:
                                 cl, cla = _require_pyopencl()
-                                carry = cla.empty(
+                                carry_buf: Any = cla.empty(
                                     q, (n_nx, nci, *pw_sh), self.complex_dtype,
                                     allocator=alloc,
                                 )
+                                carry = carry_buf
+                                spw_a: Any = spw
                                 evt = cl.enqueue_copy(
-                                    q, carry.data, spw.data,
+                                    q, carry_buf.data, spw_a.data,
                                     src_offset=(nh - n_nx) * box_b,
                                     byte_count=n_nx * box_b, wait_for=[evt],
                                 )

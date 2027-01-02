@@ -1045,3 +1045,73 @@ def test_private_kernel_enum_ast_ratchet_self_check() -> None:
     enums, specs = _scan_module_for_private_kernel_defs(synthetic, "<synthetic>")
     assert enums == {"PilotKernelKind", "CustomKernelFamily"}
     assert specs == {"RogueKernelSpec"}
+
+
+def test_dmk_sog_pareto_zero_private_kernel_enums_or_specs() -> None:
+    """Lock DMK/SOG/Pareto modules at zero private kernel enums or specs."""
+    prefixes = (
+        "dmk/",
+        "fmm/fast_volume_pareto/",
+        "fmm/list1_sog_table/",
+    )
+    exact = frozenset({"fmm/_pareto_kernels.py", "fmm/_list1_sog_kernels.py"})
+    for site_rel, site_name in (
+        _ALLOWED_PRIVATE_KERNEL_ENUM_SITES | _ALLOWED_PRIVATE_KERNEL_SPEC_CLASSES
+    ):
+        assert not (site_rel.startswith(prefixes) or site_rel in exact), (
+            f"DMK/SOG/Pareto must not re-enter allowlists: {site_rel}:{site_name}"
+        )
+
+    for py_path in sorted(_PKG_ROOT.rglob("*.py")):
+        rel = py_path.relative_to(_PKG_ROOT).as_posix()
+        if not (rel.startswith(prefixes) or rel in exact):
+            continue
+        src = py_path.read_text(encoding="utf-8")
+        if not _PRIVATE_DEF_PREFILTER_RE.search(src):
+            continue
+        enums, specs = _scan_module_for_private_kernel_defs(src, rel)
+        assert not enums and not specs, (
+            f"Private kernel enum/spec found in {rel}: {enums | specs}"
+        )
+
+
+def test_dmk_and_pareto_free_space_parity_with_canonical_registry() -> None:
+    """Verify DMK and Pareto free-space evaluators match ``CANONICAL_KERNELS``."""
+    from volumential.dmk.kernels import (
+        HelmholtzDMKKernel,
+        LaplaceDMKKernel,
+        MaxwellDMKKernel,
+        StokesDMKKernel,
+        YukawaDMKKernel,
+    )
+    from volumential.fmm.fast_volume_pareto.sog_fmm import _eval_free_space_kernel
+
+    cases = [
+        (LaplaceDMKKernel(dim=2), "laplace", 2, None),
+        (LaplaceDMKKernel(dim=3), "laplace", 3, None),
+        (YukawaDMKKernel(dim=2, lam=1.7), "yukawa", 2, 1.7),
+        (YukawaDMKKernel(dim=3, lam=1.7), "yukawa", 3, 1.7),
+        (HelmholtzDMKKernel(dim=2, k=2.3), "helmholtz", 2, 2.3),
+        (HelmholtzDMKKernel(dim=3, k=2.3), "helmholtz", 3, 2.3),
+        (StokesDMKKernel(dim=2), "stokes", 2, 1.0),
+        (StokesDMKKernel(dim=3), "stokes", 3, 1.0),
+        (MaxwellDMKKernel(k=1.9), "maxwell", 3, 1.9),
+    ]
+    for dmk_knl, name, dim, param in cases:
+        dx = np.stack([_test_point(dim), -0.6 * _test_point(dim)], axis=0)
+        got = dmk_knl.eval_free_space(dx.T)
+        ref = CANONICAL_KERNELS[name].fundamental_solution_numpy(
+            dx, dim=dim, param=param
+        )
+        if dmk_knl.n_in > 1 or dmk_knl.n_out > 1:
+            ref = np.moveaxis(ref, 0, -1)
+        np.testing.assert_allclose(got, ref, rtol=1e-14, atol=1e-15)
+
+    for dim in (2, 3):
+        dx = np.stack([_test_point(dim), -0.8 * _test_point(dim)], axis=0)
+        for name, param in (("laplace", 0.0), ("yukawa", 1.7), ("helmholtz", 2.3)):
+            got = _eval_free_space_kernel(dim, name, param, dx)
+            ref = CANONICAL_KERNELS[name].fundamental_solution_numpy(
+                dx, dim=dim, param=None if name == "laplace" else param
+            )
+            np.testing.assert_allclose(got, ref, rtol=1e-14, atol=1e-15)

@@ -169,7 +169,8 @@ class _DMKSolverSetupBase:
             self.precision_mode == "fp16" and not self.is_complex
         )
         self._root_slot_dev: Any = (
-            np.zeros(1, dtype=np.int32) if self._exec_queue is None
+            np.zeros(1, dtype=np.int32)
+            if (self._exec_queue is None or cla_mod is None)
             else cla_mod.to_device(self._exec_queue, np.zeros(1, dtype=np.int32))
         )
 

@@ -122,8 +122,10 @@ def _load_pydmk_routine(fn_name: str = "pdmk") -> Callable[..., Any]:
 def _extract_tree_api(obj: Any) -> dict[str, Callable[..., Any]] | None:
     if obj is None:
         return None
-    out = {n: (obj.get(n) if isinstance(obj, dict) else getattr(obj, n, None)) for n in _TREE_API_NAMES}
-    return out if all(callable(v) for v in out.values()) else None
+    raw = {n: (obj.get(n) if isinstance(obj, dict) else getattr(obj, n, None)) for n in _TREE_API_NAMES}
+    if not all(callable(v) for v in raw.values()):
+        return None
+    return {k: v for k, v in raw.items() if callable(v)}
 
 
 def _is_official_dmk_pdmk(fn: Callable[..., Any]) -> bool:
