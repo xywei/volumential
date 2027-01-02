@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""What the compiled C runners need to know about the host, and aligned arrays.
-
-These set tile sizes, batch sizes and alignment. They never change a result by more
-than rounding.
-"""
+"""Host CPU ISA/thread queries, BLAS thread clamping, and cache-line arrays."""
 
 from __future__ import annotations
 
@@ -23,25 +19,20 @@ import numpy as np
 
 _BLAS_LOCK = threading.RLock()
 _BLAS_STATE: dict[str, Any] = {
-    "depth": 0,
-    "clamped": False,
-    "ctx": None,
-    "controller": None,
-    "scanned_modules": -1,
+    "depth": 0, "clamped": False, "ctx": None,
+    "controller": None, "scanned_modules": -1,
 }
 _BLAS_ENV_VARS: tuple[str, ...] = (
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "BLIS_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
+    "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
 )
 
 
 def _get_threadpool_controller() -> Any:
-    """Return a cached ``threadpoolctl.ThreadpoolController``, or ``None``."""
     n_mods = len(sys.modules)
-    ctrl = _BLAS_STATE["controller"]
-    if ctrl is not None and n_mods == _BLAS_STATE["scanned_modules"]:
+    if (ctrl := _BLAS_STATE["controller"]) is not None and (
+        n_mods == _BLAS_STATE["scanned_modules"]
+    ):
         return ctrl
     try:
         from threadpoolctl import (  # type: ignore[import-not-found]
@@ -50,8 +41,7 @@ def _get_threadpool_controller() -> Any:
     except ImportError:
         return None
     ctrl = ThreadpoolController()
-    _BLAS_STATE["controller"] = ctrl
-    _BLAS_STATE["scanned_modules"] = n_mods
+    _BLAS_STATE["controller"], _BLAS_STATE["scanned_modules"] = ctrl, n_mods
     return ctrl
 
 
@@ -60,8 +50,7 @@ def blas_is_single_threaded() -> bool:
     if _BLAS_STATE["clamped"] or host_threads() <= 1:
         return True
     explicit = [
-        int(val)
-        for name in _BLAS_ENV_VARS
+        int(val) for name in _BLAS_ENV_VARS
         if (val := os.environ.get(name, "").strip()).isdigit()
     ]
     return bool(explicit) and all(v <= 1 for v in explicit)
@@ -69,25 +58,16 @@ def blas_is_single_threaded() -> bool:
 
 @contextlib.contextmanager
 def single_thread_blas() -> Iterator[None]:
-    """Clamp loaded BLAS thread pools to 1 thread for the duration of a block.
-
-    Prevents OpenBLAS/MKL/BLIS worker pools from busy-spinning against
-    Loopty's OpenMP thread team during mixed BLAS + native-C solver passes,
-    and restores the caller's original BLAS thread counts on exit.
-    """
+    """Clamp loaded BLAS thread pools to 1 thread for the duration of a block."""
     with _BLAS_LOCK:
         _BLAS_STATE["depth"] += 1
         if _BLAS_STATE["depth"] == 1:
-            ctrl = _get_threadpool_controller()
-            if ctrl is not None:
+            if (ctrl := _get_threadpool_controller()) is not None:
                 ctx = ctrl.limit(limits=1, user_api="blas")
                 ctx.__enter__()
-                _BLAS_STATE["ctx"] = ctx
-                _BLAS_STATE["clamped"] = True
+                _BLAS_STATE["ctx"], _BLAS_STATE["clamped"] = ctx, True
             else:
-                _BLAS_STATE["ctx"] = None
-                _BLAS_STATE["clamped"] = False
-
+                _BLAS_STATE["ctx"], _BLAS_STATE["clamped"] = None, False
     try:
         yield
     finally:
@@ -95,45 +75,39 @@ def single_thread_blas() -> Iterator[None]:
             _BLAS_STATE["depth"] -= 1
             if _BLAS_STATE["depth"] == 0:
                 ctx = _BLAS_STATE["ctx"]
-                _BLAS_STATE["ctx"] = None
-                _BLAS_STATE["clamped"] = False
+                _BLAS_STATE["ctx"], _BLAS_STATE["clamped"] = None, False
                 if ctx is not None:
                     ctx.__exit__(None, None, None)
 
 
 @lru_cache(maxsize=1)
 def _host_cpu_flags() -> frozenset[str]:
-    """Return lowercase CPU ISA feature tokens detected on the active host."""
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.is_file():
-        try:
-            text = cpuinfo.read_text(encoding="utf-8", errors="ignore")
-            for line in text.splitlines():
-                lower = line.lower()
-                if lower.startswith(("flags", "features")) and ":" in lower:
-                    return frozenset(lower.split(":", 1)[1].split())
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            for line in cpuinfo.read_text(
+                encoding="utf-8", errors="ignore"
+            ).splitlines():
+                low = line.lower()
+                if low.startswith(("flags", "features")) and ":" in low:
+                    return frozenset(low.split(":", 1)[1].split())
     if platform.system() == "Darwin":
-        try:
+        with contextlib.suppress(Exception):
             out = subprocess.check_output(
                 ["sysctl", "-n", "machdep.cpu.leaf7_features"],
-                text=True,
-                stderr=subprocess.DEVNULL,
+                text=True, stderr=subprocess.DEVNULL,
             )
             return frozenset(out.lower().split())
-        except Exception:
-            return frozenset()
     return frozenset()
 
 
 def host_has_avx512() -> bool:
-    """Tell whether this host has AVX-512, with its 32 registers of 64 bytes."""
+    """Return ``True`` when the active host exposes AVX-512F instructions."""
     return "avx512f" in _host_cpu_flags()
 
 
 def host_threads() -> int:
-    """Return the threads that OpenMP uses by default."""
+    """Return the default OpenMP thread count for the active host."""
     env = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
     if env.isdigit() and int(env) > 0:
         return int(env)
@@ -150,10 +124,10 @@ def _aligned(raw_array: Any, shape: tuple[int, ...], dtype: Any) -> np.ndarray:
 
 
 def aligned_empty(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-    """Return an uninitialized array that starts on a cache line."""
+    """Return an uninitialized 64-byte-aligned NumPy array."""
     return _aligned(np.empty, shape, dtype)
 
 
 def aligned_zeros(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-    """Return an array of zeros that starts on a cache line."""
+    """Return a zero-initialized 64-byte-aligned NumPy array."""
     return _aligned(np.zeros, shape, dtype)

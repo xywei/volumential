@@ -7,7 +7,7 @@ import contextlib
 import os
 import sys
 from collections.abc import Callable, MutableMapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
@@ -18,16 +18,11 @@ from volumential._runtime.tensor_ops import contains_nonfinite
 from volumential.fmm.driver._protocols import TimingRecorder, logger
 
 
-if TYPE_CHECKING:
-    import pyopencl as cl
-
-_COINCIDENT_WARN_STATE: dict[str, bool] = {"emitted": False}
-
+_COINCIDENT_WARN_STATE = {"emitted": False}
 
 def _is_cl_array(obj: Any) -> bool:
     cls = getattr(sys.modules.get("pyopencl.array"), "Array", None)
     return cls is not None and isinstance(obj, cls)
-
 
 def _require_pyopencl() -> tuple[Any, Any]:
     try:
@@ -40,18 +35,14 @@ def _require_pyopencl() -> tuple[Any, Any]:
         ) from exc
     return cl_mod, cla_mod
 
-
 def _env_flag_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
+def _is_obj_array(v: Any) -> bool:
+    return isinstance(v, np.ndarray) and v.dtype == object
 
-def _is_obj_array(values: Any) -> bool:
-    return isinstance(values, np.ndarray) and values.dtype == object
-
-
-def _as_obj_array(potentials: Any) -> Any:
-    return potentials if _is_obj_array(potentials) else obj_array_1d([potentials])
-
+def _as_obj_array(v: Any) -> Any:
+    return v if _is_obj_array(v) else obj_array_1d([v])
 
 def _consume_stage_zero(wrangler: Any) -> bool:
     if not getattr(wrangler, "_last_stage_zero", False):
@@ -59,73 +50,59 @@ def _consume_stage_zero(wrangler: Any) -> bool:
     wrangler._last_stage_zero = False
     return True
 
-
-def _cast_source_field_dtype(field: Any, dtype: Any) -> Any:
-    dt = np.dtype(dtype)
-    if isinstance(field, np.ndarray):
-        with contextlib.suppress(TypeError, ValueError):
-            return field.astype(dt, copy=False)
-        return field
-    fdt = getattr(field, "dtype", None)
-    with contextlib.suppress(TypeError, ValueError):
-        if fdt is not None and np.dtype(fdt) == dt:
-            return field
-    return field.astype(dt) if hasattr(field, "astype") else np.asarray(field, dt)
-
-
-def _normalize_matrix_source_fields(
-    values: Any, expected_length: int | None, field_name: str
-) -> list[Any]:
-    if expected_length is None:
-        raise ValueError(
-            f"{field_name} has ndim=2 but source length is unknown; "
-            "pass an object array/list in (nfields,) form."
-        )
-    nr, nc = int(values.shape[0]), int(values.shape[1])
-    if nr == expected_length and nc == expected_length:
-        raise ValueError(
-            f"{field_name} has ambiguous square shape {values.shape}; "
-            "use an object array/list or explicit (nfields, npoints) array."
-        )
-    if nr == expected_length:
-        if nc == 1:
-            return [values[:, 0]]
-        raise ValueError(
-            f"{field_name} has point-major shape {values.shape}. "
-            "Use object-array/list input or transpose to (nfields, npoints)."
-        )
-    if nc == expected_length:
-        return [values[i] for i in range(nr)]
-    raise ValueError(
-        f"{field_name} has shape {values.shape}; one axis must match "
-        f"source count ({expected_length})."
-    )
-
-
 def _normalize_source_fields(
     values: Any, dtype: Any, *, expected_length: int | None = None,
     field_name: str = "source",
 ) -> Any:
+    def _mat(v: Any) -> list[Any]:
+        if expected_length is None:
+            raise ValueError(
+                f"{field_name} has ndim=2 but source length is unknown; "
+                "pass an object array/list in (nfields,) form."
+            )
+        nr, nc = int(v.shape[0]), int(v.shape[1])
+        if nr == expected_length and nc == expected_length:
+            raise ValueError(
+                f"{field_name} has ambiguous square shape {v.shape}; "
+                "use an object array/list or explicit (nfields, npoints) array."
+            )
+        if nr == expected_length:
+            if nc == 1:
+                return [v[:, 0]]
+            raise ValueError(
+                f"{field_name} has point-major shape {v.shape}. "
+                "Use object-array/list input or transpose to (nfields, npoints)."
+            )
+        if nc == expected_length:
+            return [v[i] for i in range(nr)]
+        raise ValueError(
+            f"{field_name} has shape {v.shape}; one axis must match "
+            f"source count ({expected_length})."
+        )
+    def _cast(f: Any, dt: np.dtype[Any]) -> Any:
+        if isinstance(f, np.ndarray):
+            with contextlib.suppress(TypeError, ValueError):
+                return f.astype(dt, copy=False)
+            return f
+        with contextlib.suppress(TypeError, ValueError):
+            if (fd := getattr(f, "dtype", None)) is not None and np.dtype(fd) == dt:
+                return f
+        return f.astype(dt) if hasattr(f, "astype") else np.asarray(f, dt)
     if isinstance(values, (list, tuple)):
         arr = np.asarray(values)
-        if arr.ndim == 1 and arr.dtype != object:
-            fields: list[Any] = [arr]
-        elif arr.ndim == 2 and arr.dtype != object and expected_length is not None:
-            fields = _normalize_matrix_source_fields(
-                arr, expected_length, field_name
-            )
-        else:
-            fields = list(values)
+        ok2 = arr.ndim == 2 and arr.dtype != object and expected_length is not None
+        fields = (
+            [arr] if (arr.ndim == 1 and arr.dtype != object)
+            else _mat(arr) if ok2 else list(values)
+        )
     elif (ndim := getattr(values, "ndim", 0)) > 2:
         raise ValueError(f"{field_name} must be 1D or 2D, got ndim={ndim}")
     elif ndim == 2:
-        fields = _normalize_matrix_source_fields(values, expected_length, field_name)
-    elif _is_obj_array(values):
-        fields = list(values.flat)
+        fields = _mat(values)
     else:
-        fields = [values]
-    return obj_array_1d([_cast_source_field_dtype(f, dtype) for f in fields])
-
+        fields = list(values.flat) if _is_obj_array(values) else [values]
+    dt = np.dtype(dtype)
+    return obj_array_1d([_cast(f, dt) for f in fields])
 
 def _add_array_inplace(lhs: Any, rhs: Any) -> Any:
     if (
@@ -135,7 +112,6 @@ def _add_array_inplace(lhs: Any, rhs: Any) -> Any:
         lhs += rhs
         return lhs
     return lhs + rhs
-
 
 def _add_obj_arrays(
     lhs: Any, rhs: Any, *, inplace: bool = False,
@@ -151,14 +127,11 @@ def _add_obj_arrays(
             out.append(_add_array_inplace(l_i, r_i))
         elif isinstance(l_i, np.ndarray) and isinstance(r_i, np.ndarray) and same:
             dt = np.result_type(l_i.dtype, r_i.dtype)
-            if inplace and l_i.dtype == dt:
-                out.append(np.add(l_i, r_i, out=l_i))
-            elif empty is not None:
-                out.append(
-                    np.add(l_i, r_i, out=empty(f"pot {len(out)}", l_i.shape, dt))
-                )
-            else:
-                out.append(l_i + r_i)
+            dst = (
+                l_i if (inplace and l_i.dtype == dt)
+                else empty(f"pot {len(out)}", l_i.shape, dt) if empty else None
+            )
+            out.append(l_i + r_i if dst is None else np.add(l_i, r_i, out=dst))
         else:
             out.append(l_i + r_i)
     return (
@@ -166,100 +139,72 @@ def _add_obj_arrays(
         else obj_array_1d(out)
     )
 
-
 class _CombinedTimingFuture:
     """Sum multiple per-field timing futures into a scalar wall-time future."""
 
-    def __init__(self, futures: list[Any]) -> None:
-        self.futures = list(futures)
-
+    def __init__(self, futures: list[Any]) -> None: self.futures = list(futures)
     def __call__(self) -> float:
-        tot = 0.0
-        for f in self.futures:
-            v = f() if f is not None else None
-            tot += float(v) if isinstance(v, (int, float)) else np.nan
-        return tot
+        return sum(
+            float(v) if isinstance(
+                (v := (f() if f is not None else None)), (int, float)
+            ) else np.nan for f in self.futures
+        )
 
-
-def _contains_nonfinite(
-    values: Any, queue: cl.CommandQueue | None = None
-) -> bool:
+def _contains_nonfinite(values: Any, queue: Any = None) -> bool:
     for e in _as_obj_array(values):
         if _is_cl_array(e):
             if e.size and e.dtype.kind in "fc":
                 q = e.queue if queue is None else queue
-                if (
-                    contains_nonfinite(q, e) if q is not None
-                    else not np.all(np.isfinite(e.get()))
-                ):
+                if (contains_nonfinite(q, e) if q is not None
+                        else not np.all(np.isfinite(e.get()))):
                     return True
         elif not np.all(np.isfinite(e.get() if hasattr(e, "get") else e)):
             return True
     return False
 
-
-def _build_inverse_user_permutation(
-    user_ids: Any, nitems: int, *, offset: int = 0
-) -> np.ndarray | None:
-    ids = np.asarray(user_ids)
-    if ids.ndim != 1 or len(ids) != nitems:
-        return None
-    loc = ids - int(offset)
-    if np.any((loc < 0) | (loc >= nitems)):
-        return None
-    inv = np.full(nitems, -1, dtype=np.int64)
-    inv[loc] = np.arange(nitems, dtype=np.int64)
-    return None if np.any(inv < 0) else inv
-
-
-def _axes_allclose(
-    sources: Any, targets: Any, dim: int, queue: Any,
-    src_perm: np.ndarray | None = None, tgt_perm: np.ndarray | None = None,
-) -> bool:
-    for ax in range(int(dim)):
-        sc, tc = to_host(queue, sources[ax]), to_host(queue, targets[ax])
-        sc = sc if src_perm is None else sc[src_perm]
-        tc = tc if tgt_perm is None else tc[tgt_perm]
-        if sc.shape != tc.shape:
-            return False
-        cdt = np.result_type(sc.dtype, tc.dtype)
-        atol = (
-            max(1e-12, 64 * float(np.finfo(cdt).eps))
-            if np.issubdtype(cdt, np.floating) else 0.0
-        )
-        if not np.allclose(sc, tc, rtol=0.0, atol=atol):
-            return False
-    return True
-
-
 def _looks_like_coincident_source_target_setup(tree: Any, queue: Any) -> bool:
     if tree is None or getattr(tree, "sources_are_targets", False):
         return False
-    ns = getattr(tree, "nsources", None)
-    nt = getattr(tree, "ntargets", None)
-    sources = getattr(tree, "sources", None)
-    targets = getattr(tree, "targets", None)
-    dim = getattr(tree, "dimensions", None)
-    if (
-        ns is None or nt is None or sources is None
-        or targets is None or dim is None or int(ns) != int(nt)
-    ):
+    ns, nt, srcs, tgts, dim = (
+        getattr(tree, a, None)
+        for a in ("nsources", "ntargets", "sources", "targets", "dimensions")
+    )
+    if any(x is None for x in (ns, nt, srcs, tgts, dim)) or int(ns) != int(nt):
         return False
-    rus = getattr(tree, "user_source_ids", None)
-    rut = getattr(tree, "user_target_ids", None)
+    def _inv(u: np.ndarray, n: int, off: int) -> np.ndarray | None:
+        loc = u - off
+        if u.ndim != 1 or len(u) != n or np.any((loc < 0) | (loc >= n)):
+            return None
+        inv = np.full(n, -1, np.int64)
+        inv[loc] = np.arange(n, dtype=np.int64)
+        return None if np.any(inv < 0) else inv
+    def _close(sp: Any = None, tp: Any = None) -> bool:
+        for ax in range(int(dim)):
+            sc, tc = to_host(queue, srcs[ax]), to_host(queue, tgts[ax])
+            sc, tc = (sc if sp is None else sc[sp]), (tc if tp is None else tc[tp])
+            if sc.shape != tc.shape:
+                return False
+            dt = np.result_type(sc.dtype, tc.dtype)
+            tol = (
+                max(1e-12, 64 * float(np.finfo(dt).eps))
+                if np.issubdtype(dt, np.floating) else 0.0
+            )
+            if not np.allclose(sc, tc, rtol=0.0, atol=tol):
+                return False
+        return True
+    rus, rut = (
+        getattr(tree, "user_source_ids", None),
+        getattr(tree, "user_target_ids", None),
+    )
     if rus is None or rut is None:
-        return _axes_allclose(sources, targets, dim, queue)
+        return _close()
     us, ut = np.asarray(to_host(queue, rus)), np.asarray(to_host(queue, rut))
     if us.shape != ut.shape:
         return False
     if np.array_equal(us, ut):
-        return _axes_allclose(sources, targets, dim, queue)
-    si = _build_inverse_user_permutation(us, int(ns), offset=0)
-    ti = _build_inverse_user_permutation(ut, int(nt), offset=int(np.min(ut)))
-    return si is not None and ti is not None and _axes_allclose(
-        sources, targets, dim, queue, si, ti
-    )
-
+        return _close()
+    si, ti = _inv(us, int(ns), 0), _inv(ut, int(nt), int(np.min(ut)))
+    return si is not None and ti is not None and _close(si, ti)
 
 def _maybe_guard_coincident_source_target_tree(
     tree: Any, queue: Any, cache: MutableMapping[Any, bool] | None = None
@@ -296,11 +241,8 @@ def _maybe_guard_coincident_source_target_tree(
             pkg._COINCIDENT_TREE_WARNING_EMITTED = True
     return True
 
-
-def _get_extent_close_lists(
-    traversal: Any, extent_aware: bool
-) -> list[tuple[str, Any, Any]]:
-    lists: list[tuple[str, Any, Any]] = []
+def _get_extent_close_lists(traversal: Any, extent_aware: bool) -> list[Any]:
+    out = []
     for sz in ("smaller", "bigger"):
         if (st := getattr(traversal, f"from_sep_close_{sz}_starts", None)) is None:
             continue
@@ -309,13 +251,12 @@ def _get_extent_close_lists(
                 "traversal has extent-based close interactions; "
                 "pass extent_aware=True to evaluate them directly"
             )
-        lists.append((sz, st, getattr(traversal, f"from_sep_close_{sz}_lists")))
-    return lists
-
+        out.append((sz, st, getattr(traversal, f"from_sep_close_{sz}_lists")))
+    return out
 
 def _apply_extent_close_lists(
-    traversal: Any, close_lists: list[tuple[str, Any, Any]], wrangler: Any,
-    src_weights: Any, potentials: Any, recorder: TimingRecorder | None,
+    traversal: Any, close_lists: list[Any], wrangler: Any, src_weights: Any,
+    potentials: Any, recorder: TimingRecorder | None,
 ) -> Any:
     for sz, st, ls in close_lists:
         corr, fut = wrangler.eval_direct_p2p(

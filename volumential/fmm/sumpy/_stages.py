@@ -19,10 +19,8 @@ from volumential._runtime.device import to_host
 from volumential.fmm.driver import BoxIndexArray, FMMArray, StageResult
 from volumential.fmm.list4 import apply_geometry_groups, build_geometry_groups
 from volumential.fmm.native_driver._m2l import (
-    _gather_and_preproc,
     _prepare_m2l_level,
-    _preproc_and_fft,
-    _run_m2l_and_postprocess,
+    _run_chunked_sumpy_m2l_level,
 )
 from volumential.tables.list1 import apply_list1_tables, apply_list1_tables_batch
 
@@ -30,25 +28,25 @@ from volumential.tables.list1 import apply_list1_tables, apply_list1_tables_batc
 logger = logging.getLogger("volumential.fmm.sumpy")
 _SUMPY_BASE_RUN_OPENCL_FFT = SumpyExpansionWrangler.run_opencl_fft
 
-
 def _pkg_attr(name: str, default: Any) -> Any:
     val = getattr(sys.modules.get("volumential.fmm.sumpy"), name, None)
     return default if val is None else val
-
 
 def _clone_source_side_tree_as_targets(tree: Any, queue: cl.CommandQueue):
     req = (
         "user_source_ids", "sources", "box_source_starts",
         "box_source_counts_nonchild", "box_source_counts_cumul",
     )
-    if any(getattr(tree, k, None) is None for k in req):
-        return None
-    if (usrc := to_host(queue, tree.user_source_ids)) is None:
+    if any(getattr(tree, k, None) is None for k in req) or (
+        usrc := to_host(queue, tree.user_source_ids)
+    ) is None:
         return None
     inv = np.empty_like(usrc)
     inv[usrc] = np.arange(len(usrc), dtype=usrc.dtype)
-    bmin = getattr(tree, "box_source_bounding_box_min", None)
-    bmax = getattr(tree, "box_source_bounding_box_max", None)
+    _bb = lambda k: (  # noqa: E731
+        v if (v := getattr(tree, f"box_source_bounding_box_{k}", None)) is not None
+        else getattr(tree, f"box_target_bounding_box_{k}", None)
+    )
     try:
         return replace(
             tree, sources_are_targets=True, targets=tree.sources,
@@ -57,18 +55,11 @@ def _clone_source_side_tree_as_targets(tree: Any, queue: cl.CommandQueue):
             box_target_starts=tree.box_source_starts,
             box_target_counts_nonchild=tree.box_source_counts_nonchild,
             box_target_counts_cumul=tree.box_source_counts_cumul,
-            box_target_bounding_box_min=(
-                bmin if bmin is not None
-                else getattr(tree, "box_target_bounding_box_min", None)
-            ),
-            box_target_bounding_box_max=(
-                bmax if bmax is not None
-                else getattr(tree, "box_target_bounding_box_max", None)
-            ),
+            box_target_bounding_box_min=_bb("min"),
+            box_target_bounding_box_max=_bb("max"),
         )
     except TypeError:
         return None
-
 
 def _gather_coordinates(queue: cl.CommandQueue, sources: Any, indices: np.ndarray):
     gd = cl_array.to_device(queue, indices.reshape(-1))
@@ -76,25 +67,17 @@ def _gather_coordinates(queue: cl.CommandQueue, sources: Any, indices: np.ndarra
         ax.with_queue(queue)[gd].get().reshape(indices.shape) for ax in sources
     ])
 
-
 def _upload_upsampled_device(queue: cl.CommandQueue, up: Any) -> tuple:
     dev = lambda a: cl_array.to_device(queue, a)  # noqa: E731
-    return (
-        up, dev(up.gather), dev(up.matrix),
-        {
-            "sources": obj_array_1d([
-                dev(up.sources[i]) for i in range(up.sources.shape[0])
-            ]),
-            "box_source_starts": dev(up.box_source_starts),
-            "box_source_counts_nonchild": dev(up.box_source_counts_nonchild),
-        },
-    )
-
+    return up, dev(up.gather), dev(up.matrix), {
+        "sources": obj_array_1d([dev(up.sources[i]) for i in range(up.sources.shape[0])]),  # noqa: E501
+        "box_source_starts": dev(up.box_source_starts),
+        "box_source_counts_nonchild": dev(up.box_source_counts_nonchild),
+    }
 
 def _apply_upsampled_weights(actx: Any, sw: Any, up: Any, g: Any, m: Any) -> Any:
     out = [up.upsample_device(actx, w, g, m) for w in sw]
     return obj_array_1d(out) if isinstance(sw, np.ndarray) else out
-
 
 def _prepare_src_kw(
     wrangler: Any, actx: Any, boxes: BoxIndexArray, order: int | None,
@@ -107,7 +90,6 @@ def _prepare_src_kw(
     kw.update(skw)
     return _apply_upsampled_weights(actx, src_weights, up, g, m), True
 
-
 def _empty_stage(wrangler: Any, zero_method: str, t0: Any) -> StageResult:
     wrangler._last_stage_zero = True
     out = (
@@ -116,7 +98,6 @@ def _empty_stage(wrangler: Any, zero_method: str, t0: Any) -> StageResult:
     )
     return out, wrangler._stage_timing(t0)
 
-
 def _pde_ready(wrangler: Any, *pairs: tuple[Any, str]) -> bool:
     return bool(
         wrangler._pde_conforming_active()
@@ -124,6 +105,11 @@ def _pde_ready(wrangler: Any, *pairs: tuple[Any, str]) -> bool:
         and all(a is getattr(wrangler.traversal, attr) for a, attr in pairs)
     )
 
+def _pde_l1_ready(wrangler: Any, tb: Any, st: Any, ls: Any) -> bool:
+    return _pde_ready(
+        wrangler, (tb, "target_boxes"), (st, "neighbor_source_boxes_starts"),
+        (ls, "neighbor_source_boxes_lists"),
+    )
 
 def _resolve_table_level(
     wrangler: Any, out_knl: Any, tbls: Any = None
@@ -133,9 +119,7 @@ def _resolve_table_level(
         kn = repr(out_knl) if rc is None else rc.setdefault(out_knl, repr(out_knl))
         tbls = wrangler.near_field_table[kn]
     ext0 = tbls[0].source_box_extent
-    lev0 = int(np.round(np.log(wrangler.tree.root_extent / ext0) / np.log(2)))
-    return tbls, ext0, lev0
-
+    return tbls, ext0, int(np.round(np.log(wrangler.tree.root_extent / ext0) / np.log(2)))  # noqa: E501
 
 def _nonempty_levels(wrangler: Any, cache_key: str, lstarts_ary: Any):
     ls = wrangler._host_level_starts(cache_key, lstarts_ary)
@@ -144,13 +128,11 @@ def _nonempty_levels(wrangler: Any, cache_key: str, lstarts_ary: Any):
         if s0 != s1:
             yield lv, s0, s1
 
-
 def _form_multipoles_sumpy_cached(
     wrangler: Any, actx: Any, level_start_source_box_nrs: BoxIndexArray,
     source_boxes: BoxIndexArray, src_weights: FMMArray,
 ) -> FMMArray:
-    mpoles = wrangler.multipole_expansion_zeros(actx)
-    kw = dict(wrangler.extra_kwargs)
+    mpoles, kw = wrangler.multipole_expansion_zeros(actx), dict(wrangler.extra_kwargs)  # noqa: E501
     p2m_str, _ = _prepare_src_kw(
         wrangler, actx, source_boxes, wrangler.p2m_quadrature_order, src_weights, kw
     )
@@ -166,7 +148,6 @@ def _form_multipoles_sumpy_cached(
         )
         assert res is vw
     return mpoles
-
 
 def form_multipoles(
     wrangler: Any, level_start_source_box_nrs: BoxIndexArray,
@@ -188,7 +169,6 @@ def form_multipoles(
         level_start_source_box_nrs, source_boxes, src_weights,
     )
 
-
 def _run_tree_translation_cached(
     wrangler: Any, lstarts_ary: BoxIndexArray, boxes_ary: BoxIndexArray,
     exps: FMMArray, *, is_m2m: bool,
@@ -206,11 +186,9 @@ def _run_tree_translation_cached(
         )
         kfn = wrangler.tree_indep.m2m if is_m2m else wrangler.tree_indep.l2l
         plan = [
-            (
-                sl, tl, kfn(wrangler.level_orders[sl], wrangler.level_orders[tl]),
-                boxes_ary[int(ls[tl]) : int(ls[tl + 1])],
-                wrangler.level_to_rscale(sl), wrangler.level_to_rscale(tl),
-            )
+            (sl, tl, kfn(wrangler.level_orders[sl], wrangler.level_orders[tl]),
+             boxes_ary[int(ls[tl]) : int(ls[tl + 1])],
+             wrangler.level_to_rscale(sl), wrangler.level_to_rscale(tl))
             for sl, tl in levels if int(ls[tl]) != int(ls[tl + 1])
         ]
         cache = (lstarts_ary, boxes_ary, plan)
@@ -220,8 +198,8 @@ def _run_tree_translation_cached(
         else wrangler.local_expansions_view
     )
     rkw = (
-        {"box_child_ids": wrangler.tree.box_child_ids}
-        if is_m2m else {"box_parent_ids": wrangler.tree.box_parent_ids}
+        {"box_child_ids": wrangler.tree.box_child_ids} if is_m2m
+        else {"box_parent_ids": wrangler.tree.box_parent_ids}
     )
     for sl, tl, knl, tslice, srs, trs in cache[2]:
         sb, sv = vfn(exps, sl)
@@ -235,7 +213,6 @@ def _run_tree_translation_cached(
         assert res is tv
     return exps, wrangler._stage_timing(t0)
 
-
 def coarsen_multipoles(
     wrangler: Any, level_start_source_parent_box_nrs: BoxIndexArray,
     source_parent_boxes: BoxIndexArray, mpoles: FMMArray,
@@ -246,7 +223,6 @@ def coarsen_multipoles(
         mpoles, is_m2m=True,
     )
 
-
 def refine_locals(
     wrangler: Any, level_start_target_or_target_parent_box_nrs: BoxIndexArray,
     target_or_target_parent_boxes: BoxIndexArray, local_exps: FMMArray,
@@ -256,7 +232,6 @@ def refine_locals(
         wrangler, level_start_target_or_target_parent_box_nrs,
         target_or_target_parent_boxes, local_exps, is_m2m=False,
     )
-
 
 def eval_locals(
     wrangler: Any, level_start_target_box_nrs: BoxIndexArray,
@@ -287,7 +262,6 @@ def eval_locals(
             assert pi is ri
     return pot, wrangler._stage_timing(t0)
 
-
 def eval_direct_single_out_kernel(
     wrangler: Any, out_pot: FMMArray, out_kernel: Any, target_boxes: BoxIndexArray,
     neighbor_source_boxes_starts: BoxIndexArray,
@@ -312,17 +286,15 @@ def eval_direct_single_out_kernel(
     assert res is out_pot
     return out_pot, evt
 
-
 def eval_direct(
     wrangler: Any, target_boxes: BoxIndexArray,
     neighbor_source_boxes_starts: BoxIndexArray,
     neighbor_source_boxes_lists: BoxIndexArray, mode_coefs: FMMArray,
 ) -> StageResult:
     """Near-field stage: PDE-conforming compressed List 1 or table pass."""
-    if _pde_ready(
-        wrangler, (target_boxes, "target_boxes"),
-        (neighbor_source_boxes_starts, "neighbor_source_boxes_starts"),
-        (neighbor_source_boxes_lists, "neighbor_source_boxes_lists"),
+    if _pde_l1_ready(
+        wrangler, target_boxes, neighbor_source_boxes_starts,
+        neighbor_source_boxes_lists,
     ):
         return wrangler._pde_conforming_engine.eval_direct(
             mode_coefs, defer_decode=bool(wrangler._pde_defer_list1_decode)
@@ -335,7 +307,6 @@ def eval_direct(
         )
     return pot, wrangler._stage_timing(t0)
 
-
 def eval_direct_batch(
     wrangler: Any, target_boxes: BoxIndexArray,
     neighbor_source_boxes_starts: BoxIndexArray,
@@ -343,10 +314,9 @@ def eval_direct_batch(
     rhs_axis: int = 0,
 ) -> StageResult:
     """Batched multi-RHS List 1 via PDE-conforming or table GEMM kernels."""
-    if _pde_ready(
-        wrangler, (target_boxes, "target_boxes"),
-        (neighbor_source_boxes_starts, "neighbor_source_boxes_starts"),
-        (neighbor_source_boxes_lists, "neighbor_source_boxes_lists"),
+    if _pde_l1_ready(
+        wrangler, target_boxes, neighbor_source_boxes_starts,
+        neighbor_source_boxes_lists,
     ):
         return wrangler._pde_conforming_engine.eval_direct_batch(
             mode_coefs_batch, defer_decode=bool(wrangler._pde_defer_list1_decode),
@@ -376,7 +346,6 @@ def eval_direct_batch(
         )
     return pot, wrangler._stage_timing(t0)
 
-
 def resolve_m2l_max_work_bytes(wrangler: Any) -> int:
     """Return per-buffer M2L workspace byte budget for preprocessed/FFT M2L."""
     if wrangler.m2l_max_work_bytes is not None:
@@ -385,7 +354,6 @@ def resolve_m2l_max_work_bytes(wrangler: Any) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
         return min(4 * 1024**3, max(64 * 1024**2, raw // 16))
     return 1024**3
-
 
 def multipole_to_local(
     wrangler: Any, level_start_target_box_nrs: BoxIndexArray,
@@ -402,12 +370,10 @@ def multipole_to_local(
             wrangler, actx, level_start_target_box_nrs, target_boxes,
             src_box_starts, src_box_lists, mpole_exps,
         ), wrangler._stage_timing(t0)
-
     local_exps = wrangler.local_expansion_zeros(actx)
     use_fft = bool(wrangler.tree_indep.m2l_translation.use_fft)
     pre_dt = np.dtype(wrangler.preprocessed_mpole_dtype)
     budget, queue = wrangler._resolve_m2l_max_work_bytes(), actx.queue
-
     pc = wrangler._m2l_level_plan_cache
     if (
         pc is None or pc[0] is not level_start_target_box_nrs
@@ -426,7 +392,7 @@ def multipole_to_local(
                 continue
             n_pre, n_post, _, _, pkw, _, pre_k, m2l_k, post_k, rscale = lvl
             plans.append((
-                lv, s0, s1, n_lb, n_pre, n_post,
+                lv, s1 - s0, n_lb, n_pre, n_post,
                 max(n_pre, n_post, 1) * int(pre_dt.itemsize), pkw, pre_k, m2l_k,
                 post_k, rscale, target_boxes[s0:s1], src_box_starts[s0 : s1 + 1],
             ))
@@ -435,68 +401,18 @@ def multipole_to_local(
             wrangler.translation_classes_data, plans,
         )
         wrangler._m2l_level_plan_cache = pc
-
     for (
-        lv, s0, s1, n_lb, n_pre, n_post, bpb, pkw,
+        lv, n_tgts, n_lb, n_pre, n_post, bpb, pkw,
         pre_k, m2l_k, post_k, rscale, t_sl, st_sl,
     ) in pc[5]:
         sb, sv = wrangler.multipole_expansions_view(mpole_exps, lv)
         tb, tv = wrangler.local_expansions_view(local_exps, lv)
-        if n_lb * bpb <= budget:
-            pf = _preproc_and_fft(
-                wrangler, actx, pre_k, sv, n_lb, n_pre, pre_dt, rscale, use_fft
-            )
-            _run_m2l_and_postprocess(
-                wrangler, actx, queue, m2l_k, post_k, pf, int(sb), tv, None,
-                n_lb, n_post, pre_dt, int(tb), t_sl, st_sl, src_box_lists,
-                rscale, use_fft, pkw, {},
-            )
-            del pf
-            continue
-        n_tgts = s1 - s0
-        ch_t = min(n_tgts, 1 << (max(1, budget // bpb).bit_length() - 1))
-        cap_step = max(1, ch_t // 4)
-        st_h = np.asarray(actx.to_numpy(st_sl), np.int64)
-        tb_h = np.asarray(actx.to_numpy(t_sl), np.int64)
-        s_dt, st_dt = np.dtype(src_box_lists.dtype), np.dtype(src_box_starts.dtype)
-        seen, remap = np.zeros(n_lb, np.bool_), np.empty(n_lb, s_dt)
-        lt_full = actx.from_numpy(np.arange(ch_t, dtype=target_boxes.dtype))
-        tr_all = pkw["m2l_translation_classes_lists"]
-        c_pre = {
-            k: v for k, v in pkw.items() if k != "m2l_translation_classes_lists"
-        }
-        for c0 in range(0, n_tgts, ch_t):
-            c1 = min(c0 + ch_t, n_tgts)
-            e0, e1 = int(st_h[c0]), int(st_h[c1])
-            if e0 == e1:
-                continue
-            n_ct = c1 - c0
-            rel_s = np.asarray(actx.to_numpy(src_box_lists[e0:e1]), np.int64) - int(sb)  # noqa: E501
-            seen[rel_s] = True
-            us = np.flatnonzero(seen)
-            seen[us] = False
-            n_u = int(us.size)
-            remap[us] = np.arange(n_u, dtype=s_dt)
-            rm_d = actx.from_numpy(np.ascontiguousarray(remap[rel_s], s_dt))
-            cs_d = actx.from_numpy(
-                np.ascontiguousarray(st_h[c0 : c1 + 1] - e0, st_dt)
-            )
-            src_cap = (
-                ((n_u + cap_step - 1) // cap_step) * cap_step if use_fft else n_u
-            )
-            pf = _gather_and_preproc(
-                wrangler, actx, queue, pre_k, sv, us, src_cap, n_pre, pre_dt, rscale,
-                use_fft,
-            )
-            _run_m2l_and_postprocess(
-                wrangler, actx, queue, m2l_k, post_k, pf, 0, tv,
-                tb_h[c0:c1] - int(tb), n_ct, n_post, pre_dt, 0, lt_full[:n_ct],
-                cs_d, rm_d, rscale, use_fft,
-                {**c_pre, "m2l_translation_classes_lists": tr_all[e0:e1]}, {},
-            )
-            del pf, rm_d, cs_d
+        _run_chunked_sumpy_m2l_level(
+            wrangler, actx, queue, sv, int(sb), tv, int(tb), n_lb, n_tgts, n_pre,
+            n_post, bpb, budget, pre_dt, use_fft, pkw, pre_k, m2l_k, post_k, rscale,
+            t_sl, st_sl, src_box_lists,
+        )
     return local_exps, wrangler._stage_timing(t0)
-
 
 def eval_multipoles(
     wrangler: Any, target_boxes_by_source_level: BoxIndexArray,
@@ -511,7 +427,6 @@ def eval_multipoles(
         wrangler, wrangler._actx, target_boxes_by_source_level,
         source_boxes_by_level, mpole_exps,
     ), wrangler._stage_timing(t0)
-
 
 def form_locals(
     wrangler: Any, level_start_target_or_target_parent_box_nrs: BoxIndexArray,
@@ -546,10 +461,9 @@ def form_locals(
                     level_start_target_or_target_parent_box_nrs
                 ),
             )
-        (weights,) = src_weights
         return (
             apply_geometry_groups(
-                wrangler, wrangler._list4_geometry_cache[1], weights
+                wrangler, wrangler._list4_geometry_cache[1], src_weights[0]
             ),
             wrangler._stage_timing(t0),
         )
@@ -561,8 +475,7 @@ def form_locals(
     _, g, m, skw = dev
     actx = wrangler._actx
     up_w = _apply_upsampled_weights(actx, src_weights, up, g, m)
-    local_exps = wrangler.local_expansion_zeros(actx)
-    kw = {**wrangler.extra_kwargs, **skw}
+    local_exps, kw = wrangler.local_expansion_zeros(actx), {**wrangler.extra_kwargs, **skw}  # noqa: E501
     for lv, s0, s1 in _nonempty_levels(
         wrangler, "p2l_level_starts", level_start_target_or_target_parent_box_nrs
     ):
@@ -576,7 +489,6 @@ def form_locals(
         )
         assert res is vw
     return local_exps, wrangler._stage_timing(t0)
-
 
 def eval_direct_p2p(
     wrangler: Any, target_boxes: BoxIndexArray, source_box_starts: BoxIndexArray,

@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
+
 from modepy import LegendreGaussQuadrature
 from pytools.obj_array import new_1d as obj_array_1d
 
@@ -28,14 +29,9 @@ from volumential.mesh.tree import (
 )
 
 
-if TYPE_CHECKING:
-    import pyopencl as cl
-    import pyopencl.array
-
 logger = logging.getLogger(__name__)
 _BOXTREE_LAZY_EXPORTS = frozenset({
-    "make_tree_of_boxes_root",
-    "refine_and_coarsen_tree_of_boxes",
+    "make_tree_of_boxes_root", "refine_and_coarsen_tree_of_boxes",
     "uniformly_refine_tree_of_boxes",
 })
 
@@ -55,22 +51,15 @@ class MeshGenBase:
 
     def __init__(
         self, degree: int | None = None, nlevels: int = 1, a=-1, b=1,
-        queue: cl.CommandQueue | None = None, *, q_order: int | None = None,
+        queue: Any = None, *, q_order: int | None = None,
     ) -> None:
         if degree is not None and q_order is not None:
-            raise TypeError(
-                "MeshGenBase.__init__() received both 'degree' and 'q_order'"
-            )
-        if (resolved := q_order if degree is None else degree) is None:
-            raise TypeError(
-                "MeshGenBase.__init__() missing required argument: "
-                "'degree' (or 'q_order')"
-            )
-        if resolved <= 0:
-            raise ValueError(f"degree/q_order must be positive, got {resolved!r}")
-        if nlevels <= 0:
-            raise ValueError(f"nlevels must be positive, got {nlevels!r}")
-        self.degree, self.nlevels = int(resolved), int(nlevels)
+            raise TypeError("received both 'degree' and 'q_order'")
+        if (res := q_order if degree is None else degree) is None:
+            raise TypeError("missing required argument: 'degree' (or 'q_order')")
+        if res <= 0 or nlevels <= 0:
+            raise ValueError(f"degree={res!r} and nlevels={nlevels!r} must be > 0")
+        self.degree, self.nlevels = int(res), int(nlevels)
         self.quadrature_formula = LegendreGaussQuadrature(
             self.degree - 1, force_dim_axis=True
         )
@@ -80,10 +69,8 @@ class MeshGenBase:
         )
         self.dim, self.root_vertex = len(self.bound_a), self.bound_a
         self.root_extent = np.max(self.bound_b - self.bound_a)
-        self.queue = (
-            _require_pyopencl()[0].CommandQueue(create_fp64_context())
-            if queue is None else queue
-        )
+        self.queue = (_require_pyopencl()[0].CommandQueue(create_fp64_context())
+                      if queue is None else queue)
         self.dimension_specific_setup()
         self.n_q_points = self.degree**self.dim
         self.boxtree = BoxTree()
@@ -93,35 +80,15 @@ class MeshGenBase:
         )
         self.quadrature = QuadratureOnBoxTree(self.boxtree, self.quadrature_formula)
 
-    @property
-    def q_order(self) -> int:
-        """Number of 1D Gauss-Legendre quadrature nodes per box axis."""
-        return self.degree
-
-    @property
-    def leaf_boxes(self) -> np.ndarray:
-        """1D integer array of leaf box IDs."""
-        return self.boxtree.leaf_boxes
-
-    @property
-    def leaf_levels(self) -> np.ndarray:
-        """1D integer array of refinement levels for each leaf box."""
-        return self.boxtree.leaf_levels
-
-    @property
-    def leaf_centers(self) -> np.ndarray:
-        """``(dim, n_leaves)`` float64 array of leaf box centers."""
-        return self.boxtree.leaf_centers
-
-    @property
-    def leaf_extents(self) -> np.ndarray:
-        """1D float64 array of side lengths for each leaf box."""
-        return self.boxtree.leaf_extents
-
-    def _leaf_boxes(self) -> np.ndarray: return self.leaf_boxes
-    def _leaf_levels(self) -> np.ndarray: return self.leaf_levels
-    def _leaf_centers(self) -> np.ndarray: return self.leaf_centers.T
-    def _leaf_side_lengths(self) -> np.ndarray: return self.leaf_extents
+    q_order = property(lambda s: s.degree, doc="1D GL nodes per box axis.")
+    leaf_boxes = property(lambda s: s.boxtree.leaf_boxes, doc="Leaf box IDs.")
+    leaf_levels = property(lambda s: s.boxtree.leaf_levels, doc="Leaf levels.")
+    leaf_centers = property(lambda s: s.boxtree.leaf_centers, doc="Leaf centers.")
+    leaf_extents = property(lambda s: s.boxtree.leaf_extents, doc="Leaf extents.")
+    def _leaf_boxes(self): return self.leaf_boxes
+    def _leaf_levels(self): return self.leaf_levels
+    def _leaf_centers(self): return self.leaf_centers.T
+    def _leaf_side_lengths(self): return self.leaf_extents
 
     def dimension_specific_setup(self) -> None:
         """Promote scalar bounds to ``_target_dim`` or verify existing bounds."""
@@ -134,41 +101,32 @@ class MeshGenBase:
             assert self.dim == self._target_dim
 
     def get_q_points_dev(self):
-        """Return the quadrature nodes as device arrays, one per axis."""
+        """Return quadrature nodes on device, one array per axis."""
         return self.quadrature.get_q_points(self.queue)
-
     def get_q_points(self) -> np.ndarray:
-        """Return the quadrature nodes on the host, shape ``(nnodes, dim)``."""
+        """Return quadrature nodes on host, shape ``(nnodes, dim)``."""
         return self.quadrature.get_q_points_host()
-
     def get_q_weights_dev(self):
-        """Return the quadrature weights as a device array."""
+        """Return quadrature weights on device."""
         return self.quadrature.get_q_weights(self.queue)
-
     def get_q_weights(self) -> np.ndarray:
-        """Return the quadrature weights on the host."""
+        """Return quadrature weights on host."""
         return self.quadrature.get_q_weights_host()
-
     def get_cell_measures_dev(self):
-        """Return the per-cell measures as a device array."""
+        """Return per-cell measures on device."""
         return self.quadrature.get_cell_measures(self.queue)
-
     def get_cell_measures(self) -> np.ndarray:
-        """Return the per-cell measures on the host."""
+        """Return per-cell measures on host."""
         return self.quadrature.get_cell_measures_host()
-
     def get_cell_centers_dev(self):
-        """Return the cell centers as device arrays, one per axis."""
+        """Return cell centers on device, one array per axis."""
         return self.quadrature.get_cell_centers(self.queue)
-
     def get_cell_centers(self) -> np.ndarray:
-        """Return the cell centers on the host, shape ``(ncells, dim)``."""
+        """Return cell centers on host, shape ``(ncells, dim)``."""
         return self.quadrature.get_cell_centers_host()
-
     def n_cells(self) -> int:
-        """Return total box count (leaf and non-leaf) in the underlying boxtree."""
+        """Return total box count (leaf and non-leaf)."""
         return self.boxtree.nboxes
-
     def n_active_cells(self) -> int:
         """Return the number of leaf cells carrying quadrature nodes."""
         return self.boxtree.n_active_boxes
@@ -178,40 +136,35 @@ class MeshGenBase:
     ) -> None:
         """Refine the highest-criteria cells and coarsen the lowest-criteria ones."""
         criteria, leaves = np.asarray(criteria), self.leaf_boxes
-        if len(criteria) != len(leaves):
+        if len(criteria) != (nl := len(leaves)):
             raise ValueError("criteria must match the number of active cells")
-        if (nl := len(leaves)) == 0:
+        if nl == 0:
             return
         rc = min(nl, int(np.ceil(top_fraction_of_cells * nl)))
         cc = min(nl, int(np.floor(bottom_fraction_of_cells * nl)))
-        rf = np.zeros(self.boxtree.nboxes, dtype=bool)
-        cf = np.zeros(self.boxtree.nboxes, dtype=bool)
-        order = np.argsort(criteria)
+        nb, order = self.boxtree.nboxes, np.argsort(criteria)
+        rf, cf = np.zeros(nb, bool), np.zeros(nb, bool)
         if rc:
             rf[leaves[order[-rc:]]] = True
         if cc:
-            lm = np.zeros(self.boxtree.nboxes, dtype=bool)
+            lm = np.zeros(nb, bool)
             lm[leaves] = True
             pids = np.asarray(self.boxtree._tree.box_parent_ids, np.int64)
             cids = np.asarray(self.boxtree._tree.box_child_ids, np.int64)
             for pid in np.unique(pids[leaves[order[:cc]]]):
                 if pid >= 0:
                     sb = cids[:, pid]
-                    if (
-                        not np.any(sb == 0) and np.all(lm[sb])
-                        and not np.any(rf[sb])
-                    ):
+                    if not np.any(sb == 0) and np.all(lm[sb]) and not np.any(rf[sb]):
                         cf[sb] = True
         cf[rf] = False
-        self.boxtree.refine_and_coarsen(
-            refine_flags=rf, coarsen_flags=cf, error_on_ignored_flags=False
-        )
+        self.boxtree.refine_and_coarsen(rf, cf, error_on_ignored_flags=False)
 
     def print_info(self, logging_func=logger.info) -> None:
         """Report cell and quadrature counts through *logging_func*."""
         logging_func(f"Number of cells: {self.n_cells()}")
         logging_func(f"Number of active cells: {self.n_active_cells()}")
         logging_func(f"Number of quad points per cell: {self.n_q_points}")
+
 
 class MeshGen1D(MeshGenBase):
     """Meshgen in 1D."""
@@ -229,8 +182,7 @@ class MeshGen3D(MeshGenBase):
     _target_dim = 3
 
 def make_uniform_cubic_grid(
-    degree: int, nlevels: int = 1, dim: int = 2,
-    queue: cl.CommandQueue | None = None, **kwargs,
+    degree: int, nlevels: int = 1, dim: int = 2, queue: Any = None, **kwargs
 ) -> tuple[np.ndarray, np.ndarray, None]:
     """Uniform cubic grid in ``[-1, 1]^dim``."""
     if queue is None:
@@ -250,13 +202,10 @@ def build_geometry_info(
     if not isinstance(mesh, cls):
         raise ValueError(f"expected {cls.__name__} for dim={dim}")
     bid_dt = np.dtype(mesh.boxtree._tree.box_id_dtype)
-    n_pts = int(mesh.n_active_cells()) * int(mesh.n_q_points)
-    if n_pts > (mp := int(np.iinfo(bid_dt).max)):
-        raise OverflowError(
-            f"particle count {n_pts} ({mesh.n_active_cells()} leaves x "
-            f"{mesh.n_q_points} points) exceeds boxtree {bid_dt} limit ({mp}); "
-            "reduce refinement level or quadrature order"
-        )
+    if (n_pts := int(mesh.n_active_cells()) * int(mesh.n_q_points)) > (
+        mp := int(np.iinfo(bid_dt).max)
+    ):
+        raise OverflowError(f"particle count {n_pts} exceeds {bid_dt} limit ({mp})")
     _, cla = _require_pyopencl()
     qph, qwh = mesh.get_q_points(), mesh.get_q_weights()
     qp = obj_array_1d([
@@ -274,69 +223,52 @@ def build_geometry_info(
     trav, _ = FMMTraversalBuilder(actx)(actx, tree)
     return qp, cla.to_device(queue, qwh), tree, trav
 
-def _compute_box_local_ids(queue, tree, n_q_points: int) -> pyopencl.array.Array:
+def _compute_box_local_ids(queue, tree, n_q_points: int):
     if not getattr(tree, "sources_are_targets", False):
-        raise ValueError(
-            "table-based near-field evaluation requires sources and targets to "
-            "coincide (tree.sources_are_targets=True)"
-        )
+        raise ValueError("near-field table requires tree.sources_are_targets=True")
     n_pts, n_q = int(tree.ntargets), int(n_q_points)
-    if n_q <= 0:
-        raise ValueError(f"n_q_points must be positive, got {n_q_points!r}")
-    if n_pts % n_q != 0:
-        raise ValueError(
-            "particle count is not divisible by box-local quadrature size"
-        )
+    if n_q <= 0 or n_pts % n_q != 0:
+        raise ValueError(f"invalid n_q_points={n_q_points!r} for ntargets={n_pts}")
     sids = tree.sorted_target_ids
     if queue is not None and _is_cl_array(sids):
         return modulo_int(queue, sids, n_q, out_dtype=np.int32)[0]
     sh = sids.get(queue) if hasattr(sids, "get") else np.asarray(sids)
     return _require_pyopencl()[1].to_device(
-        queue, np.ascontiguousarray(sh % n_q, dtype=np.int32)
+        queue, np.ascontiguousarray(sh % n_q, np.int32)
     )
 
 def _validate_table_box_particle_layout(
     queue, tree, target_boxes, source_boxes, n_q_points: int
 ) -> None:
     n_q, bc = int(n_q_points), tree.box_target_counts_nonchild
-    if (
-        queue is not None and _is_cl_array(bc)
-        and count_indexed_mismatch(queue, bc, target_boxes, n_q) == 0
-        and count_indexed_mismatch(queue, bc, source_boxes, n_q) == 0
-    ):
+    if (queue is not None and _is_cl_array(bc)
+            and count_indexed_mismatch(queue, bc, target_boxes, n_q) == 0
+            and count_indexed_mismatch(queue, bc, source_boxes, n_q) == 0):
         return
     bc_h = bc.get(queue)
-    t_ids = target_boxes.get(queue) if hasattr(target_boxes, "get") else np.asarray(
-        target_boxes
-    )
-    s_ids = source_boxes.get(queue) if hasattr(source_boxes, "get") else np.asarray(
-        source_boxes
-    )
+    t_ids = (target_boxes.get(queue) if hasattr(target_boxes, "get")
+             else np.asarray(target_boxes))
+    s_ids = (source_boxes.get(queue) if hasattr(source_boxes, "get")
+             else np.asarray(source_boxes))
     tc, sc = bc_h[t_ids], bc_h[s_ids]
     if np.all(tc == n_q) and np.all(sc == n_q):
         return
     raise ValueError(
-        f"table-based near-field evaluation requires exactly {n_q} quadrature "
-        f"points per active source/target box; found target counts "
-        f"{np.unique(tc[tc != n_q]).tolist()} and source counts "
-        f"{np.unique(sc[sc != n_q]).tolist()}. Build the particle tree "
-        "from the mesh box-tree (build_particle_tree_from_box_tree) to preserve "
-        "per-cell quadrature layout."
+        f"table near-field requires exactly {n_q} quadrature points per box; "
+        f"got target {np.unique(tc[tc != n_q]).tolist()}, "
+        f"source {np.unique(sc[sc != n_q]).tolist()}"
     )
 
 def _validate_table_box_particle_layout_cached(
-    queue, tree, target_boxes, source_boxes, n_q_points: int,
-    validation_cache: set | None,
+    queue, tree, target_boxes, source_boxes, n_q_points: int, validation_cache
 ) -> None:
     if validation_cache is None:
         _validate_table_box_particle_layout(
             queue, tree, target_boxes, source_boxes, n_q_points
         )
         return
-    key = (
-        _array_layout_cache_token(target_boxes),
-        _array_layout_cache_token(source_boxes), int(n_q_points),
-    )
+    key = (_array_layout_cache_token(target_boxes),
+           _array_layout_cache_token(source_boxes), int(n_q_points))
     if key not in validation_cache:
         _validate_table_box_particle_layout(
             queue, tree, target_boxes, source_boxes, n_q_points

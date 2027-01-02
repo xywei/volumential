@@ -15,9 +15,7 @@ from volumential._runtime.out_of_core import (
     resolve_vram_budget_bytes as resolve_vram_budget_bytes,
     select_col_idx_dtype as select_col_idx_dtype,
 )
-from volumential._runtime.traversal import (
-    morton_superbox_leaf_range_i64,
-)
+from volumential._runtime.traversal import morton_superbox_leaf_range_i64
 from volumential.fmm.ooc_far_field._engine import (
     MAX_MORTON_LEVEL_2D,
     MAX_MORTON_LEVEL_3D,
@@ -74,10 +72,10 @@ __all__ = [
     "remap_chunk_csr_to_local_i32", "resolve_vram_budget_bytes",
     "select_col_idx_dtype",
 ]
-
 for _n in __all__:
-    _o = globals().get(_n)
-    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
+    if (_o := globals().get(_n)) is not None and getattr(
+        _o, "__module__", ""
+    ).startswith(f"{__name__}."):
         with contextlib.suppress(AttributeError, TypeError):
             _o.__module__ = __name__
 del _n, _o, contextlib

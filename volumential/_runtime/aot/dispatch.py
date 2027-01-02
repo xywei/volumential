@@ -25,8 +25,7 @@ FallbackMode = Literal["auto", "aot", "dispatch", "numpy"]
 
 def normalize_isa_name(isa: str) -> str:
     """Normalize an ISA alias or canonical target name for ``loopty.aot.wheel``."""
-    raw = str(isa).strip()
-    if not raw:
+    if not (raw := str(isa).strip()):
         raise ValueError("ISA target name must be a non-empty string")
     return ISA_ALIAS_MAP.get(raw.lower(), raw)
 
@@ -82,13 +81,14 @@ def _infer_dims(term: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
     params = tuple(term.params)
     pnames = {str(p) for p, _ in params}
     for pname, ptype in params:
-        axes = getattr(ptype, "axes", None)
-        shape = getattr(filled.get(pname), "shape", None)
+        axes, shape = getattr(ptype, "axes", None), getattr(
+            filled.get(pname), "shape", None
+        )
         if axes is not None and shape is not None and len(shape) == len(axes):
             for axis, ext in zip(axes, shape, strict=False):
-                aname = getattr(axis, "name", None)
-                if isinstance(aname, str) and aname in pnames:
-                    filled.setdefault(aname, int(ext))
+                an = getattr(axis, "name", None)
+                if isinstance(an, str) and an in pnames:
+                    filled.setdefault(an, int(ext))
     return filled
 
 
@@ -112,17 +112,13 @@ class _FallbackKernelHandle:
                 self.dispatch_bundle.bind(*args, **kwargs) if args
                 else self.dispatch_bundle.bind(**_infer_dims(self._term, kwargs))
             )
-        b_kw = dict(kwargs) if args else _infer_dims(self._term, kwargs)
-        b_args = tuple(args)
-
-        def _call(*oa: Any, **okw: Any) -> Any:
-            if oa:
-                return self._runner(*oa, **okw)
-            return self._runner(
-                *b_args, **_infer_dims(self._term, {**b_kw, **okw})
-            )
-
-        return _call
+        b_kw, b_args = (
+            dict(kwargs) if args else _infer_dims(self._term, kwargs)
+        ), tuple(args)
+        return lambda *oa, **okw: (
+            self._runner(*oa, **okw) if oa
+            else self._runner(*b_args, **_infer_dims(self._term, {**b_kw, **okw}))
+        )
 
 
 class FallbackDispatchBundle:
@@ -146,8 +142,8 @@ class FallbackDispatchBundle:
     def __getitem__(self, name: str) -> _FallbackKernelHandle:
         if name not in self._handles:
             raise KeyError(
-                f"Kernel {name!r} not found in fallback bundle "
-                f"{self.bundle_name!r} (available: {list(self.kernel_names)!r})"
+                f"Kernel {name!r} not in fallback bundle {self.bundle_name!r} "
+                f"(available: {list(self.kernel_names)!r})"
             )
         return self._handles[name]
 
@@ -232,9 +228,7 @@ def build_wheel_aot_artifacts(
         bundles, (bytes, bytearray)
     ):
         if not bundles:
-            raise ValueError(
-                "build_wheel_aot_artifacts requires at least one bundle"
-            )
+            raise ValueError("build_wheel_aot_artifacts needs >= 1 bundle")
         specs = [res(x) for x in bundles]
     else:
         specs = bundles
@@ -316,7 +310,8 @@ def core_kernel_dispatch_bundles(
 
     return {
         k: make_kernel_dispatch_bundle(
-            knl, targets=targets, schedule_factory=_mk(lp),
+            knl, targets=targets,
+            schedule_factory=_mk(lp),
             max_cache_entries=max_cache_entries, name=f"volumential_{k}",
         )
         for k, knl, lp in (
@@ -339,10 +334,7 @@ def load_dispatch_bundle(
     from loopty.aot.wheel import load_wheel_aot_bundle
 
     if fallback_mode not in ("auto", "aot", "dispatch", "numpy"):
-        raise ValueError(
-            f"Unsupported fallback_mode {fallback_mode!r}; "
-            "expected 'auto', 'aot', 'dispatch', or 'numpy'"
-        )
+        raise ValueError(f"Unsupported fallback_mode {fallback_mode!r}")
     base_dir = resolve_wheel_aot_dir(artifact_dir)
     mpath = base_dir / "manifest.json"
     n_isa = normalize_isa_name(isa_override) if isa_override is not None else None
@@ -370,14 +362,14 @@ def load_dispatch_bundle(
             )
     elif not auto_fallback:
         raise FileNotFoundError(
-            f"Precompiled wheel AOT manifest not found at {mpath} "
-            f"for bundle {bundle!r} (pass auto_fallback=True to fall back)"
+            f"Precompiled wheel AOT manifest not found at {mpath} for {bundle!r}"
         )
-    eff: Literal["aot", "dispatch", "numpy"]
     if fallback_mode == "auto":
         from volumential._runtime.native_c_backend import find_c_compiler
 
-        eff = "aot" if find_c_compiler() is not None else "numpy"
+        eff: Literal["aot", "dispatch", "numpy"] = (
+            "aot" if find_c_compiler() is not None else "numpy"
+        )
     else:
         eff = fallback_mode
     if eff == "aot":
@@ -401,8 +393,7 @@ def load_dispatch_bundle(
                 kname, term=term, runner=db, dispatch_bundle=db
             )
         else:
-            src = getattr(sched, "source", None)
-            if not callable(src):
+            if not callable(src := getattr(sched, "source", None)):
                 raise RuntimeError(
                     f"Kernel {kname!r} in bundle {bundle!r} has no NumPy source"
                 )
@@ -429,17 +420,17 @@ def _prep_hook(
     opt_level: int = 3, verify_readback: bool | Literal["strict"] = True,
     skip_unsupported_isa: bool = True, extra_flags: Sequence[str] = (),
 ) -> tuple[Callable[[], dict[str, Any]], dict[str, Any]]:
-    def _specs() -> dict[str, Any]:
-        return volumential_wheel_bundles(
+    return (
+        lambda: volumential_wheel_bundles(
             bundles, openmp=openmp, opt_level=opt_level,
             verify_readback=verify_readback, extra_flags=extra_flags,
-        )
-
-    return _specs, {
-        "isa_targets": normalize_isa_targets(isa_targets), "openmp": openmp,
-        "opt_level": opt_level, "verify_readback": verify_readback,
-        "skip_unsupported_isa": skip_unsupported_isa, "extra_flags": extra_flags,
-    }
+        ),
+        {
+            "isa_targets": normalize_isa_targets(isa_targets), "openmp": openmp,
+            "opt_level": opt_level, "verify_readback": verify_readback,
+            "skip_unsupported_isa": skip_unsupported_isa, "extra_flags": extra_flags,
+        },
+    )
 
 
 def hatch_wheel_hook(

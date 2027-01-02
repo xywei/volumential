@@ -21,11 +21,23 @@ from loopty import (
     scratch,
 )
 
-from volumential._runtime.device_traversal._backend import _clz64_portable
 from volumential._runtime.traversal._kernels import (
     _morton_dilate_2d_expr as _dilate_2d_29bit,
     _morton_dilate_3d_expr as _dilate_3d_20bit,
 )
+
+
+def _clz64_portable(x: Any) -> Any:
+    x_u = lm.cast(x, np.uint64)
+    clz_fn = getattr(lm, "clz", None) or getattr(lm, "clz64", None)
+    if clz_fn is not None:
+        return lm.cast(clz_fn(x_u), np.int32)
+    z0, n, r = lm.cast(0, np.uint64), lm.cast(0, np.int32), x_u
+    for bits in (32, 16, 8, 4, 2, 1):
+        hi = lm.rshift(r, bits)
+        has_hi = hi != z0
+        n, r = lm.where(has_hi, n, n + bits), lm.where(has_hi, hi, r)
+    return lm.where(x_u == z0, 64, n)
 
 
 (
@@ -40,18 +52,15 @@ from volumential._runtime.traversal._kernels import (
 
 
 def _sidx(idx: Any, lim: Any) -> Any:
-    """Clamp *idx* to ``0`` whenever outside ``[0, lim)``."""
     return lm.where((idx >= 0) & (idx < lim), idx, 0)
 
 
 def _leaf_hit(cand: Any, n_boxes_sym: Any, is_leaf: Any, min_v: int = 0) -> Any:
-    """Return *cand* if ``min_v <= cand < n_boxes_sym`` and it is a leaf."""
     ok = (cand >= min_v) & (cand < n_boxes_sym)
     return lm.where(ok & (is_leaf[lm.where(ok, cand, 0)] == 1), cand, -1)
 
 
 def _karras_delta_expr(keys: Any, n_pts_sym: Any, i: Any, j: Any) -> Any:
-    """Compute Karras (2012) longest-common-prefix ``delta(i, j)``."""
     in_b = (j >= 0) & (j < n_pts_sym)
     j_s = lm.where(in_b, j, 0)
     ki, kj = keys[i], keys[j_s]
@@ -63,33 +72,54 @@ def _karras_delta_expr(keys: Any, n_pts_sym: Any, i: Any, j: Any) -> Any:
 
 
 def _clamp_coord(p: Any, orig: Any, inv_ext: Any, scale: Any, max_c: Any) -> Any:
-    """Map one floating coordinate to a clamped integer grid index."""
     r = lm.cast(lm.floor((p - orig) * inv_ext * scale), np.int64)
     return lm.where(r < 0, 0, lm.where(r > max_c, max_c, r))
+
+
+def _set_ws(ws: Any, qi: Any, pairs: tuple[tuple[int, Any], ...]) -> None:
+    for slot, val in pairs:
+        ws[qi, slot] = ws[qi, slot] * 0.0 + val
+
+
+def _cls_off(cls: Any, g: Any, l_i: Any, lanes: Any, code: int) -> Any:
+    return reduce_sum(
+        lm.where((k < l_i) & (cls[g, k] == code), 1, 0) for k in Fin[lanes]
+    )
+
+
+def _cls_compact(
+    cls: Any, off: Any, cand: Any, g: Any, lanes: Any, code: int, tgt: Any
+) -> Any:
+    return reduce_sum(
+        lm.where((cls[g, j] == code) & (off[g, j] == tgt), cand[g, j] + 1, 0)
+        for j in Fin[lanes]
+    ) - 1
+
+
+def _cls_count(cls: Any, g: Any, lanes: Any, code: int) -> Any:
+    return reduce_sum(lm.where(cls[g, j] == code, 1, 0) for j in Fin[lanes])
 
 
 @kernel
 def device_morton_encode_kernel(
     pts: Arr[Fin[n_pts_d], Fin[dim], np.float64],  # noqa: F821
-    orig: Arr[Fin[dim], np.float64],  # noqa: F821
-    lut: Arr[Fin[256], np.int64],
-    out_keys: Arr[Fin[n_pts_d], np.int64],
-    out_vals: Arr[Fin[n_pts_d], np.int32],
-    inv_ext: np.float64,
-    grid_scale: np.float64,
-    max_coord: Int,
-    *,
-    dim: Const[int] = 3,
+    orig: Arr[Fin[dim], np.float64], lut: Arr[Fin[256], np.int64],  # noqa: F821
+    out_keys: Arr[Fin[n_pts_d], np.int64], out_vals: Arr[Fin[n_pts_d], np.int32],
+    inv_ext: np.float64, grid_scale: np.float64, max_coord: Int,
+    *, dim: Const[int] = 3,
 ):
     """Encode 2D/3D particle coordinates into 58/60-bit int64 Morton keys."""
     for i in out_keys.dom:
         cx = _clamp_coord(pts[i, 0], orig[0], inv_ext, grid_scale, max_coord)
         cy = _clamp_coord(pts[i, 1], orig[1], inv_ext, grid_scale, max_coord)
-        if dim == 2:
-            out_keys[i] = _dilate_2d_29bit(cx, cy, lut)
-        else:
-            cz = _clamp_coord(pts[i, 2], orig[2], inv_ext, grid_scale, max_coord)
-            out_keys[i] = _dilate_3d_20bit(cx, cy, cz, lut)
+        out_keys[i] = (
+            _dilate_2d_29bit(cx, cy, lut) if dim == 2
+            else _dilate_3d_20bit(
+                cx, cy,
+                _clamp_coord(pts[i, 2], orig[2], inv_ext, grid_scale, max_coord),
+                lut,
+            )
+        )
         out_vals[i] = i
 
 
@@ -97,10 +127,7 @@ def device_morton_encode_kernel(
 def radix_histogram_8bit_kernel(
     keys: Arr[Fin[n_pts_d], np.int64],
     hist: Arr[Fin[n_bins_d], Fin[n_blocks_d], np.int32],
-    blk_len: Nat,
-    shift_bits: Int,
-    *,
-    block_stride: Const[int] = 1024,
+    blk_len: Nat, shift_bits: Int, *, block_stride: Const[int] = 1024,
 ):
     """Build per-block 256-bin 8-bit radix histogram in transposed layout."""
     for b in Fin[n_blocks_d]:
@@ -109,19 +136,17 @@ def radix_histogram_8bit_kernel(
         for off in Fin[blk_len]:
             idx = b * block_stride + off
             if off < block_stride and idx < n_pts_d and n_bins_d > 0:
-                d = lm.bit_and(lm.rshift(keys[idx], shift_bits), 255)
-                ds = _sidx(d, n_bins_d)
+                ds = _sidx(
+                    lm.bit_and(lm.rshift(keys[idx], shift_bits), 255), n_bins_d
+                )
                 hist[ds, b] = hist[ds, b] + 1
 
 
 @kernel
 def blelloch_scan_blocks_i32_kernel(
-    inp: Arr[Fin[n_pts_d], np.int32],
-    out: Arr[Fin[n_pts_d], np.int32],
-    block_sums: Arr[Fin[n_blocks_d], np.int32],
-    blk_len: Nat,
-    *,
-    block_stride: Const[int] = 256,
+    inp: Arr[Fin[n_pts_d], np.int32], out: Arr[Fin[n_pts_d], np.int32],
+    block_sums: Arr[Fin[n_blocks_d], np.int32], blk_len: Nat,
+    *, block_stride: Const[int] = 256,
 ):
     """Compute per-block exclusive prefix sum and block totals (int32)."""
     for b in Fin[n_blocks_d]:
@@ -137,8 +162,7 @@ def blelloch_scan_blocks_i32_kernel(
 def blelloch_add_offsets_i32_kernel(
     data: Arr[Fin[n_pts_d], np.int32],
     block_offsets: Arr[Fin[n_blocks_d], np.int32],
-    *,
-    block_stride: Const[int] = 256,
+    *, block_stride: Const[int] = 256,
 ):
     """Add scanned block offsets to every element in parallel (int32)."""
     for i in data.dom:
@@ -151,11 +175,8 @@ def blelloch_add_offsets_i32_kernel(
 def radix_compute_pos_8bit_kernel(
     in_keys: Arr[Fin[n_pts_d], np.int64],
     offsets: Arr[Fin[n_bins_d], Fin[n_blocks_d], np.int32],
-    out_pos: Arr[Fin[n_pts_d], np.int32],
-    blk_len: Nat,
-    shift_bits: Int,
-    *,
-    block_stride: Const[int] = 1024,
+    out_pos: Arr[Fin[n_pts_d], np.int32], blk_len: Nat, shift_bits: Int,
+    *, block_stride: Const[int] = 1024,
 ):
     """Compute stable global scatter positions from scanned block offsets."""
     for b in Fin[n_blocks_d]:
@@ -171,11 +192,9 @@ def radix_compute_pos_8bit_kernel(
 
 @kernel
 def radix_apply_scatter_kernel(
-    in_keys: Arr[Fin[n_pts_d], np.int64],
-    in_vals: Arr[Fin[n_pts_d], np.int32],
+    in_keys: Arr[Fin[n_pts_d], np.int64], in_vals: Arr[Fin[n_pts_d], np.int32],
     pos: Arr[Fin[n_pts_d], Distinct[Fin[n_pts_d]]],
-    out_keys: Arr[Fin[n_pts_d], np.int64],
-    out_vals: Arr[Fin[n_pts_d], np.int32],
+    out_keys: Arr[Fin[n_pts_d], np.int64], out_vals: Arr[Fin[n_pts_d], np.int32],
 ):
     """Scatter ``(key, value)`` pairs using disjoint destination positions."""
     for i in in_keys.dom:
@@ -185,15 +204,12 @@ def radix_apply_scatter_kernel(
 
 @kernel
 def karras_radix_tree_kernel(
-    keys: Arr[Fin[n_pts_d], np.int64],
-    out_left: Arr[Fin[n_int_d], np.int32],
+    keys: Arr[Fin[n_pts_d], np.int64], out_left: Arr[Fin[n_int_d], np.int32],
     out_right: Arr[Fin[n_int_d], np.int32],
     out_left_leaf: Arr[Fin[n_int_d], np.int32],
     out_right_leaf: Arr[Fin[n_int_d], np.int32],
-    out_delta: Arr[Fin[n_int_d], np.int32],
-    out_lo: Arr[Fin[n_int_d], np.int32],
-    out_hi: Arr[Fin[n_int_d], np.int32],
-    n_log: Nat,
+    out_delta: Arr[Fin[n_int_d], np.int32], out_lo: Arr[Fin[n_int_d], np.int32],
+    out_hi: Arr[Fin[n_int_d], np.int32], n_log: Nat,
 ):
     """Construct Karras (2012) binary radix tree over sorted 64-bit keys."""
     for i in out_left.dom:
@@ -263,13 +279,9 @@ def karras_scatter_parents_side_kernel(
 
 @kernel(non_polyhedral=True)
 def karras_resolve_oct_rep_kernel(
-    k_delta: Arr[Fin[n_int_d], np.int32],
-    k_parent: Arr[Fin[n_int_d], np.int32],
-    out_lev: Arr[Fin[n_int_d], np.int32],
-    out_rep: Arr[Fin[n_int_d], np.int32],
-    dim_val: Int,
-    pad_bits: Int,
-    max_level: Int,
+    k_delta: Arr[Fin[n_int_d], np.int32], k_parent: Arr[Fin[n_int_d], np.int32],
+    out_lev: Arr[Fin[n_int_d], np.int32], out_rep: Arr[Fin[n_int_d], np.int32],
+    dim_val: Int, pad_bits: Int, max_level: Int,
 ):
     """Compute octree level and canonical octree representative per node."""
     for i in k_delta.dom:
@@ -286,18 +298,13 @@ def karras_resolve_oct_rep_kernel(
 
 @kernel(non_polyhedral=True)
 def karras_count_octree_boxes_kernel(
-    k_lev: Arr[Fin[n_int_d], np.int32],
-    k_rep: Arr[Fin[n_int_d], np.int32],
-    k_lo: Arr[Fin[n_int_d], np.int32],
-    k_hi: Arr[Fin[n_int_d], np.int32],
-    k_parent: Arr[Fin[n_int_d], np.int32],
-    leaf_parent: Arr[Fin[n_pts_d], np.int32],
+    k_lev: Arr[Fin[n_int_d], np.int32], k_rep: Arr[Fin[n_int_d], np.int32],
+    k_lo: Arr[Fin[n_int_d], np.int32], k_hi: Arr[Fin[n_int_d], np.int32],
+    k_parent: Arr[Fin[n_int_d], np.int32], leaf_parent: Arr[Fin[n_pts_d], np.int32],
     out_emit_cnt: Arr[Fin[n_nodes_d], np.int32],
     out_start_lev: Arr[Fin[n_nodes_d], np.int32],
-    out_p_lo: Arr[Fin[n_nodes_d], np.int32],
-    out_p_hi: Arr[Fin[n_nodes_d], np.int32],
-    max_level: Int,
-    max_ppl: Int,
+    out_p_lo: Arr[Fin[n_nodes_d], np.int32], out_p_hi: Arr[Fin[n_nodes_d], np.int32],
+    max_level: Int, max_ppl: Int,
 ):
     """Count octree/quadtree boxes emitted by each Karras internal/leaf node."""
     for idx in out_emit_cnt.dom:
@@ -305,11 +312,11 @@ def karras_count_octree_boxes_kernel(
             lev_u, cnt_u = k_lev[idx], k_hi[idx] - k_lo[idx] + 1
             p0_s = _sidx(k_parent[idx], n_int_d)
             p0_lev, rep_s = k_lev[p0_s], _sidx(k_rep[p0_s], n_int_d)
-            rep_cnt = k_hi[rep_s] - k_lo[rep_s] + 1
-            act = (p0_lev < lev_u) & (p0_lev < max_level) & (rep_cnt > max_ppl)
+            act = (p0_lev < lev_u) & (p0_lev < max_level) & (
+                k_hi[rep_s] - k_lo[rep_s] + 1 > max_ppl
+            )
             out_emit_cnt[idx] = lm.where(
-                idx == 0,
-                lm.where(cnt_u <= max_ppl, 1, lev_u + 1),
+                idx == 0, lm.where(cnt_u <= max_ppl, 1, lev_u + 1),
                 lm.where(act, lm.where(cnt_u <= max_ppl, 1, lev_u - p0_lev), 0),
             )
             out_start_lev[idx] = lm.where(idx == 0, 0, lm.where(act, p0_lev + 1, 0))
@@ -330,10 +337,8 @@ def karras_count_octree_boxes_kernel(
 
 @kernel
 def karras_emit_octree_boxes_kernel(
-    emit_cnt_d: Arr[Fin[n_nodes_d], Nat],
-    start_lev: Arr[Fin[n_nodes_d], np.int32],
-    p_lo: Arr[Fin[n_nodes_d], np.int32],
-    p_hi: Arr[Fin[n_nodes_d], np.int32],
+    emit_cnt_d: Arr[Fin[n_nodes_d], Nat], start_lev: Arr[Fin[n_nodes_d], np.int32],
+    p_lo: Arr[Fin[n_nodes_d], np.int32], p_hi: Arr[Fin[n_nodes_d], np.int32],
     out_sort_keys: Arr[Fin[n_nodes_d], Fin[emit_cnt_d], np.int64],
     out_levels: Arr[Fin[n_nodes_d], Fin[emit_cnt_d], np.int32],
     out_starts: Arr[Fin[n_nodes_d], Fin[emit_cnt_d], np.int64],
@@ -362,8 +367,7 @@ def octree_gather_and_geom_kernel(
     out_coords: Arr[Fin[n_boxes_d], Fin[dim_d], np.int64],
     out_centers: Arr[Fin[dim_d], Fin[n_boxes_d], np.float64],
     out_child_octant: Arr[Fin[n_boxes_d], np.int32],
-    root_origin: Arr[Fin[dim_d], np.float64],
-    root_extent: np.float64,
+    root_origin: Arr[Fin[dim_d], np.float64], root_extent: np.float64,
     n_bits_axis: Nat,
 ):
     """Gather level-Morton-sorted boxes and decode integer coords/centers."""
@@ -383,9 +387,9 @@ def octree_gather_and_geom_kernel(
                 for bit in Fin[n_bits_axis]
             )
             out_coords[b, ax] = c_ax
-            out_centers[ax, b] = (
-                root_origin[ax] + (lm.cast(c_ax, np.float64) + 0.5) * h
-            )
+            out_centers[ax, b] = root_origin[ax] + (
+                lm.cast(c_ax, np.float64) + 0.5
+            ) * h
         out_child_octant[b] = lm.cast(
             reduce_sum(
                 lm.lshift(lm.bit_and(lm.rshift(code_lv, ax2), 1), ax2)
@@ -404,8 +408,7 @@ def octree_link_parents_kernel(
     out_parents: Arr[Fin[n_boxes_d], np.int32],
     out_child_flat_slot: Arr[Fin[n_boxes_d], np.int32],
     out_lo_tmp: Arr[Fin[n_boxes_d], np.int32],
-    out_hi_tmp: Arr[Fin[n_boxes_d], np.int32],
-    n_log: Nat,
+    out_hi_tmp: Arr[Fin[n_boxes_d], np.int32], n_log: Nat,
 ):
     """Find each box's parent via parallel binary search and compute slot."""
     for b in box_levels.dom:
@@ -491,35 +494,28 @@ def colleague_list1_case_kernel(
     colleagues: Arr[Fin[n_boxes_d], Fin[n_col_d], np.int32],
     coarser_slot_by_oct: Arr[Fin[n_ch_d], np.int32],
     out_hit_sbox: Arr[Fin[n_leaves_d], np.int32],
-    case_dlev: Int,
-    same_slot: Int,
-    fine_col_slot: Int,
-    fine_child_oct: Int,
+    case_dlev: Int, same_slot: Int, fine_col_slot: Int, fine_child_oct: Int,
 ):
     """Query one 2:1 List-1 stencil case directly from ``colleagues``."""
     for i in leaf_ids.dom:
         t = leaf_ids[i]
-        if case_dlev == 0 and same_slot >= 0 and same_slot < n_col_d:
+        if case_dlev == 0 and 0 <= same_slot < n_col_d:
             out_hit_sbox[i] = _leaf_hit(colleagues[t, same_slot], n_boxes_d, is_leaf)
         elif case_dlev == -1:
-            pslot = coarser_slot_by_oct[child_octant[t]]
-            if box_levels[t] >= 1 and pslot >= 0 and pslot < n_col_d:
-                out_hit_sbox[i] = _leaf_hit(
-                    colleagues[parents[t], pslot], n_boxes_d, is_leaf
-                )
-            else:
-                out_hit_sbox[i] = -1
+            ps = coarser_slot_by_oct[child_octant[t]]
+            out_hit_sbox[i] = (
+                _leaf_hit(colleagues[parents[t], ps], n_boxes_d, is_leaf)
+                if box_levels[t] >= 1 and 0 <= ps < n_col_d else -1
+            )
         elif (
-            case_dlev == 1 and fine_col_slot >= 0 and fine_col_slot < n_col_d
-            and fine_child_oct >= 0 and fine_child_oct < n_ch_d
+            case_dlev == 1 and 0 <= fine_col_slot < n_col_d
+            and 0 <= fine_child_oct < n_ch_d
         ):
             c = colleagues[t, fine_col_slot]
-            if c >= 0 and c < n_boxes_d:
-                out_hit_sbox[i] = _leaf_hit(
-                    children[fine_child_oct, c], n_boxes_d, is_leaf, 1
-                )
-            else:
-                out_hit_sbox[i] = -1
+            out_hit_sbox[i] = (
+                _leaf_hit(children[fine_child_oct, c], n_boxes_d, is_leaf, 1)
+                if 0 <= c < n_boxes_d else -1
+            )
         else:
             out_hit_sbox[i] = -1
 
@@ -543,7 +539,7 @@ def colleague_list2_query_kernel(
         for slot in Fin[n_slots_d]:
             if lv >= 1:
                 p_nbr = colleagues[p, pcol_lut[oct_b, slot]]
-                if p_nbr >= 0 and p_nbr < n_boxes_d:
+                if 0 <= p_nbr < n_boxes_d:
                     ch = children[coct_lut[oct_b, slot], p_nbr]
                     out_sboxes[qi, slot] = lm.where(ch > 0, ch, -1)
                 else:
@@ -568,8 +564,7 @@ def coop_ballot_mac_step_kernel(
     out_p2p: Arr[Fin[n_leaves_d], Fin[n_batch_d], np.int32],
     out_n_p2p: Arr[Fin[n_leaves_d], np.int32],
     out_overflow: Arr[Fin[n_leaves_d], np.int32],
-    inv_theta: np.float64,
-    lanes: Nat,
+    inv_theta: np.float64, lanes: Nat,
 ):
     """Execute one 32-lane cooperative MAC test & portable ``__local`` ballot."""
     cand_p = scratch((target_leaves.dom, Fin[lanes]), dtype=np.int32)
@@ -600,8 +595,7 @@ def coop_ballot_mac_step_kernel(
             cand_p[g, tid] = lm.where(
                 act,
                 lm.where(
-                    n_ch_s == 0,
-                    lm.where(c_idx == 0, parent_s, -1),
+                    n_ch_s == 0, lm.where(c_idx == 0, parent_s, -1),
                     lm.where(c_idx < n_ch_s, ch_val, -1),
                 ),
                 -1,
@@ -617,31 +611,17 @@ def coop_ballot_mac_step_kernel(
             )
             thresh = rt + box_radii[sc_s] * inv_theta
             is_far = (s_cand != t) & (d2 >= thresh * thresh)
-            cls_n = lm.where(child_counts[sc_s] == 0, 2, 3)
-            cls[g, tid] = lm.where(sc_ok, lm.where(is_far, 1, cls_n), 0)
+            cls[g, tid] = lm.where(
+                sc_ok,
+                lm.where(is_far, 1, lm.where(child_counts[sc_s] == 0, 2, 3)), 0,
+            )
         for l_i in Fin[lanes]:
-            far_off[g, l_i] = reduce_sum(
-                lm.where((k < l_i) & (cls[g, k] == 1), 1, 0) for k in Fin[lanes]
-            )
-            p2p_off[g, l_i] = reduce_sum(
-                lm.where((k < l_i) & (cls[g, k] == 2), 1, 0) for k in Fin[lanes]
-            )
-            push_off[g, l_i] = reduce_sum(
-                lm.where((k < l_i) & (cls[g, k] == 3), 1, 0) for k in Fin[lanes]
-            )
+            far_off[g, l_i] = _cls_off(cls, g, l_i, lanes, 1)
+            p2p_off[g, l_i] = _cls_off(cls, g, l_i, lanes, 2)
+            push_off[g, l_i] = _cls_off(cls, g, l_i, lanes, 3)
         for t_out in out_far.dom[g]:
-            out_far[g, t_out] = reduce_sum(
-                lm.where(
-                    (cls[g, j] == 1) & (far_off[g, j] == t_out), cand[g, j] + 1, 0
-                )
-                for j in Fin[lanes]
-            ) - 1
-            out_p2p[g, t_out] = reduce_sum(
-                lm.where(
-                    (cls[g, j] == 2) & (p2p_off[g, j] == t_out), cand[g, j] + 1, 0
-                )
-                for j in Fin[lanes]
-            ) - 1
+            out_far[g, t_out] = _cls_compact(cls, far_off, cand, g, lanes, 1, t_out)
+            out_p2p[g, t_out] = _cls_compact(cls, p2p_off, cand, g, lanes, 2, t_out)
         for s_i in stk_out.dom[g]:
             pushed = reduce_sum(
                 lm.where(
@@ -653,25 +633,19 @@ def coop_ballot_mac_step_kernel(
             stk_out[g, s_i] = lm.where(s_i < bt, stk_in[g, s_i], pushed)
         for t_stat in Fin[lanes]:
             if t_stat == 0:
-                out_n_far[g] = reduce_sum(
-                    lm.where(cls[g, j3] == 1, 1, 0) for j3 in Fin[lanes]
-                )
-                out_n_p2p[g] = reduce_sum(
-                    lm.where(cls[g, j4] == 2, 1, 0) for j4 in Fin[lanes]
-                )
-                nxt_tp = bt + reduce_sum(
-                    lm.where(cls[g, j5] == 3, 1, 0) for j5 in Fin[lanes]
-                )
+                out_n_far[g] = _cls_count(cls, g, lanes, 1)
+                out_n_p2p[g] = _cls_count(cls, g, lanes, 2)
+                nxt_tp = bt + _cls_count(cls, g, lanes, 3)
                 out_overflow[g] = lm.where((tp > 0) & (nxt_tp > stack_cap_d), 1, 0)
-                clamped = lm.where(nxt_tp < stack_cap_d, nxt_tp, stack_cap_d)
-                top_out[g] = lm.where(tp > 0, clamped, 0)
+                top_out[g] = lm.where(
+                    tp > 0, lm.where(nxt_tp < stack_cap_d, nxt_tp, stack_cap_d), 0
+                )
 
 
 def _p2p_term(
     pts: Any, charges: Any, pi: Any, s0: Any, s1: Any, si: Any,
     n_pts_sym: Any, dim_val: int,
 ) -> Any:
-    """Pure tracing helper for one 2D/3D Laplace P2P particle interaction."""
     sj = s0 + si
     in_pts = (sj >= 0) & (sj < n_pts_sym)
     valid = in_pts & (sj < s1) & (sj != pi)
@@ -695,11 +669,8 @@ def fused_p2p_laplace_kernel(
     box_starts: Arr[Fin[n_boxes_d], np.int64],
     box_ends: Arr[Fin[n_boxes_d], np.int64],
     pts: Arr[Fin[n_pts_d], Fin[dim], np.float64],  # noqa: F821
-    charges: Arr[Fin[n_pts_d], np.float64],
-    pot: Arr[Fin[n_pts_d], np.float64],
-    max_ppl: Nat,
-    *,
-    dim: Const[int] = 3,
+    charges: Arr[Fin[n_pts_d], np.float64], pot: Arr[Fin[n_pts_d], np.float64],
+    max_ppl: Nat, *, dim: Const[int] = 3,
 ):
     """Evaluate exact 2D/3D Laplace direct P2P per target particle."""
     scale = 1.0 if dim == 3 else (-0.25 / math.pi)
@@ -720,7 +691,6 @@ def fused_p2p_laplace_kernel(
 def _mp_dot(
     mp_a: Any, mp_b: Any, sb: Any, idx: Any, n_c: Any, rc: Any, rs: Any
 ) -> Any:
-    """Pure helper computing guarded ``mp_a[sb, idx]*rc + mp_b[sb, idx]*rs``."""
     ii = lm.where((idx < n_c) & (n_c > 0), idx, 0)
     return lm.where(idx < n_c, mp_a[sb, ii] * rc + mp_b[sb, ii] * rs, 0.0)
 
@@ -737,11 +707,8 @@ def fused_m2p_laplace_kernel(
     mp_b: Arr[Fin[n_boxes_d], Fin[n_coeff_d], np.float64],
     pts: Arr[Fin[n_pts_d], Fin[dim], np.float64],  # noqa: F821
     work_st: Arr[Fin[n_query_d], Fin[n_st], np.float64],  # noqa: F821
-    pot: Arr[Fin[n_pts_d], np.float64],
-    order_p: Nat,
-    *,
-    dim: Const[int] = 3,
-    n_st: Const[int] = 14,
+    pot: Arr[Fin[n_pts_d], np.float64], order_p: Nat,
+    *, dim: Const[int] = 3, n_st: Const[int] = 14,
 ):
     """Evaluate 2D Laurent or 3D solid-harmonic M2P per target particle."""
     inv_2pi = -0.5 / math.pi
@@ -759,43 +726,44 @@ def fused_m2p_laplace_kernel(
                         dy0 = (ty - box_centers[1, sb]) * inv_hw
                         dz0 = (pts[pi, 2] - box_centers[2, sb]) * inv_hw
                         r2 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0
-                        work_st[qi, 0] = work_st[qi, 0] * 0.0 + 1.0 / lm.sqrt(r2)
-                        work_st[qi, 1] = work_st[qi, 1] * 0.0
-                        work_st[qi, 6] = work_st[qi, 6] * 0.0
-                        work_st[qi, 9] = work_st[qi, 9] * 0.0 + dx0
-                        work_st[qi, 10] = work_st[qi, 10] * 0.0 + dy0
-                        work_st[qi, 11] = work_st[qi, 11] * 0.0 + dz0
-                        work_st[qi, 12] = work_st[qi, 12] * 0.0 + 1.0 / r2
-                        work_st[qi, 13] = work_st[qi, 13] * 0.0 + inv_hw
+                        _set_ws(work_st, qi, (
+                            (0, 1.0 / lm.sqrt(r2)), (1, 0.0), (6, 0.0),
+                            (9, dx0), (10, dy0), (11, dz0),
+                            (12, 1.0 / r2), (13, inv_hw),
+                        ))
                         for m in Fin[order_p + 1]:
                             fm = lm.cast(m, np.float64)
                             fac_m = (2.0 * fm - 1.0) * work_st[qi, 12]
                             dx_s, dy_s = work_st[qi, 9], work_st[qi, 10]
                             s0c, s0s = work_st[qi, 0], work_st[qi, 1]
-                            work_st[qi, 7] = work_st[qi, 7] * 0.0 + lm.where(
-                                m > 0, fac_m * (dx_s * s0c - dy_s * s0s), s0c
-                            )
-                            work_st[qi, 8] = work_st[qi, 8] * 0.0 + lm.where(
-                                m > 0, fac_m * (dy_s * s0c + dx_s * s0s), s0s
-                            )
-                            work_st[qi, 0] = work_st[qi, 0] * 0.0 + work_st[qi, 7]
-                            work_st[qi, 1] = work_st[qi, 1] * 0.0 + work_st[qi, 8]
-                            work_st[qi, 2] = work_st[qi, 2] * 0.0 + work_st[qi, 0]
-                            work_st[qi, 3] = work_st[qi, 3] * 0.0 + work_st[qi, 1]
-                            imm = (m * (m + 1)) // 2 + m
+                            _set_ws(work_st, qi, (
+                                (7, lm.where(
+                                    m > 0, fac_m * (dx_s * s0c - dy_s * s0s), s0c
+                                )),
+                                (8, lm.where(
+                                    m > 0, fac_m * (dy_s * s0c + dx_s * s0s), s0s
+                                )),
+                            ))
+                            _set_ws(work_st, qi, (
+                                (0, work_st[qi, 7]), (1, work_st[qi, 8]),
+                            ))
+                            _set_ws(work_st, qi, (
+                                (2, work_st[qi, 0]), (3, work_st[qi, 1]),
+                            ))
                             work_st[qi, 6] = work_st[qi, 6] + _mp_dot(
-                                mp_a, mp_b, sb, imm, n_coeff_d,
+                                mp_a, mp_b, sb, (m * (m + 1)) // 2 + m, n_coeff_d,
                                 work_st[qi, 2], work_st[qi, 3],
                             )
-                            u_z = work_st[qi, 12] * work_st[qi, 11]
-                            fsub = (2.0 * fm + 1.0) * u_z
-                            w2, w3 = work_st[qi, 2], work_st[qi, 3]
-                            work_st[qi, 4] = work_st[qi, 4] * 0.0 + fsub * w2
-                            work_st[qi, 5] = work_st[qi, 5] * 0.0 + fsub * w3
-                            im1 = ((m + 1) * (m + 2)) // 2 + m
+                            fsub = (
+                                (2.0 * fm + 1.0) * work_st[qi, 12] * work_st[qi, 11]
+                            )
+                            _set_ws(work_st, qi, (
+                                (4, fsub * work_st[qi, 2]),
+                                (5, fsub * work_st[qi, 3]),
+                            ))
                             t1 = _mp_dot(
-                                mp_a, mp_b, sb, im1, n_coeff_d,
-                                work_st[qi, 4], work_st[qi, 5],
+                                mp_a, mp_b, sb, ((m + 1) * (m + 2)) // 2 + m,
+                                n_coeff_d, work_st[qi, 4], work_st[qi, 5],
                             )
                             work_st[qi, 6] = work_st[qi, 6] + lm.where(
                                 m + 1 <= order_p, t1, 0.0
@@ -807,20 +775,24 @@ def fused_m2p_laplace_kernel(
                                     a_n = (2.0 * fn - 1.0) * work_st[qi, 11]
                                     b_n = (fn - 1.0 + fm) * (fn - 1.0 - fm)
                                     u_s = work_st[qi, 12]
-                                    c2 = a_n * work_st[qi, 4] - b_n * work_st[qi, 2]
-                                    s2 = a_n * work_st[qi, 5] - b_n * work_st[qi, 3]
-                                    work_st[qi, 7] = work_st[qi, 7] * 0.0 + u_s * c2
-                                    work_st[qi, 8] = work_st[qi, 8] * 0.0 + u_s * s2
-                                    w4, w5 = work_st[qi, 4], work_st[qi, 5]
-                                    w7, w8 = work_st[qi, 7], work_st[qi, 8]
-                                    work_st[qi, 2] = work_st[qi, 2] * 0.0 + w4
-                                    work_st[qi, 3] = work_st[qi, 3] * 0.0 + w5
-                                    work_st[qi, 4] = work_st[qi, 4] * 0.0 + w7
-                                    work_st[qi, 5] = work_st[qi, 5] * 0.0 + w8
-                                    inm = (n_ord * (n_ord + 1)) // 2 + m
+                                    _set_ws(work_st, qi, (
+                                        (7, u_s * (
+                                            a_n * work_st[qi, 4]
+                                            - b_n * work_st[qi, 2]
+                                        )),
+                                        (8, u_s * (
+                                            a_n * work_st[qi, 5]
+                                            - b_n * work_st[qi, 3]
+                                        )),
+                                        (2, work_st[qi, 4]), (3, work_st[qi, 5]),
+                                    ))
+                                    _set_ws(work_st, qi, (
+                                        (4, work_st[qi, 7]), (5, work_st[qi, 8]),
+                                    ))
                                     work_st[qi, 6] = work_st[qi, 6] + _mp_dot(
-                                        mp_a, mp_b, sb, inm, n_coeff_d,
-                                        work_st[qi, 4], work_st[qi, 5],
+                                        mp_a, mp_b, sb,
+                                        (n_ord * (n_ord + 1)) // 2 + m,
+                                        n_coeff_d, work_st[qi, 4], work_st[qi, 5],
                                     )
                         pot[pi] = pot[pi] + work_st[qi, 6] * work_st[qi, 13]
                     else:
@@ -829,10 +801,10 @@ def fused_m2p_laplace_kernel(
                         r2_r = dx_r * dx_r + dy_r * dy_r
                         dx, dy = dx_r / hw, dy_r / hw
                         inv_r2 = 1.0 / (dx * dx + dy * dy)
-                        work_st[qi, 0] = work_st[qi, 0] * 0.0
-                        work_st[qi, 1] = work_st[qi, 1] * 0.0
-                        work_st[qi, 4] = work_st[qi, 4] * 0.0 + dx * inv_r2
-                        work_st[qi, 5] = work_st[qi, 5] * 0.0 - dy * inv_r2
+                        _set_ws(work_st, qi, (
+                            (0, 0.0), (1, 0.0),
+                            (4, dx * inv_r2), (5, -dy * inv_r2),
+                        ))
                         for step_k in Fin[order_p]:
                             k_ord = order_p - step_k
                             k_ok = (k_ord >= 1) & (k_ord < n_coeff_d)
@@ -840,10 +812,12 @@ def fused_m2p_laplace_kernel(
                             ar = work_st[qi, 0] + lm.where(k_ok, mp_a[sb, k_s], 0.0)
                             ai = work_st[qi, 1] + lm.where(k_ok, mp_b[sb, k_s], 0.0)
                             wr, wi = work_st[qi, 4], work_st[qi, 5]
-                            work_st[qi, 2] = work_st[qi, 2] * 0.0 + ar * wr - ai * wi
-                            work_st[qi, 3] = work_st[qi, 3] * 0.0 + ar * wi + ai * wr
-                            work_st[qi, 0] = work_st[qi, 0] * 0.0 + work_st[qi, 2]
-                            work_st[qi, 1] = work_st[qi, 1] * 0.0 + work_st[qi, 3]
+                            _set_ws(work_st, qi, (
+                                (2, ar * wr - ai * wi), (3, ar * wi + ai * wr),
+                            ))
+                            _set_ws(work_st, qi, (
+                                (0, work_st[qi, 2]), (1, work_st[qi, 3]),
+                            ))
                         m0 = lm.where(n_coeff_d > 0, mp_a[sb, 0], 0.0)
                         pot[pi] = pot[pi] + inv_2pi * (
                             0.5 * m0 * lm.log(r2_r) + work_st[qi, 0]

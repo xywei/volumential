@@ -10,25 +10,21 @@ from typing import Any
 import numpy as np
 from loopty.pipeline.mpi import compute_csr_halo_plan
 
-from volumential.fmm.distributed_mpi._octree import (
-    DistributedOctreeGeometry,
-    _canonical_list2_cone_tables_3d,
-)
 from volumential.fmm.distributed_mpi._partition import (
     MortonBrickPartition,
     _query_rank_list1_pairs,
     _query_rank_list2_pairs,
 )
+from volumential.fmm.ooc_far_field._operators import (
+    _build_cone_csrs_from_pairs,
+    _ConeCSRChunk,
+)
 
 
 @dataclass(frozen=True)
-class ConeCSR:
+class ConeCSR(_ConeCSRChunk):
     """Compact ``int32`` CSR of List-2 pairs for one directional cone."""
 
-    starts: np.ndarray
-    sbox: np.ndarray
-    cid: np.ndarray
-    n_pairs: int
 
 @dataclass(frozen=True)
 class PeerCollarSchedule:
@@ -46,15 +42,15 @@ class PeerCollarSchedule:
     tags_send: Mapping[int, int]
     tags_recv: Mapping[int, int]
 
-    @property
-    def total_send_items(self) -> int:
-        """Total number of items sent across all peers."""
-        return sum(int(v) for v in self.send_counts.values())
+    total_send_items = property(
+        lambda s: sum(int(v) for v in s.send_counts.values()),
+        doc="Total number of items sent across all peers.",
+    )
+    total_recv_items = property(
+        lambda s: sum(int(v) for v in s.recv_counts.values()),
+        doc="Total number of ghost items received across all peers.",
+    )
 
-    @property
-    def total_recv_items(self) -> int:
-        """Total number of ghost items received across all peers."""
-        return sum(int(v) for v in self.recv_counts.values())
 
 @dataclass(frozen=True)
 class LevelCollarPlan:
@@ -74,15 +70,15 @@ class LevelCollarPlan:
     n_boundary_pairs: int
     loopty_csr_plan: Any | None = None
 
-    @property
-    def n_owned(self) -> int:
-        """Number of owned boxes at this level."""
-        return self.owned_end - self.owned_start
+    n_owned = property(
+        lambda s: s.owned_end - s.owned_start,
+        doc="Number of owned boxes at this level.",
+    )
+    n_collar = property(
+        lambda s: int(s.collar_global_indices.size),
+        doc="Number of remote ghost collar boxes received at this level.",
+    )
 
-    @property
-    def n_collar(self) -> int:
-        """Number of remote ghost collar boxes received at this level."""
-        return int(self.collar_global_indices.size)
 
 @dataclass(frozen=True)
 class CrossRankHierarchySchedule:
@@ -103,10 +99,11 @@ class CrossRankHierarchySchedule:
     tags_l2l_send: Mapping[int, int]
     tags_l2l_recv: Mapping[int, int]
 
-    @property
-    def has_cross_rank_traffic(self) -> bool:
-        """Return ``True`` if any parent-child edge crosses a rank boundary."""
-        return bool(self.remote_parent_peers or self.remote_child_peers)
+    has_cross_rank_traffic = property(
+        lambda s: bool(s.remote_parent_peers or s.remote_child_peers),
+        doc="Return ``True`` if any parent-child edge crosses a rank boundary.",
+    )
+
 
 @dataclass(frozen=True)
 class List1CollarPlan:
@@ -122,47 +119,20 @@ class List1CollarPlan:
     boundary_target_local: np.ndarray
     boundary_source_ghost: np.ndarray
 
-    @property
-    def n_interior_pairs(self) -> int:
-        """Number of local ``owned -> owned`` List-1 leaf pairs."""
-        return int(self.interior_target_local.size)
+    n_interior_pairs = property(
+        lambda s: int(s.interior_target_local.size),
+        doc="Number of local ``owned -> owned`` List-1 leaf pairs.",
+    )
+    n_boundary_pairs = property(
+        lambda s: int(s.boundary_target_local.size),
+        doc="Number of remote ``collar -> owned`` List-1 leaf pairs.",
+    )
 
-    @property
-    def n_boundary_pairs(self) -> int:
-        """Number of remote ``collar -> owned`` List-1 leaf pairs."""
-        return int(self.boundary_target_local.size)
-
-def _build_cone_csrs_from_pairs(
-    n_tgt: int, t_local: np.ndarray, s_local: np.ndarray,
-    tgt_coords: np.ndarray, src_coords: np.ndarray,
-) -> tuple[ConeCSR, ...]:
-    """Classify ``(t_local, s_local)`` List-2 pairs into 6 directional ConeCSRs."""
-    n_t = int(n_tgt)
-    est, ei = np.zeros(n_t + 1, np.int32), np.empty(0, np.int32)
-    if t_local.size == 0 or n_t == 0:
-        return tuple(ConeCSR(est, ei, ei, 0) for _ in range(6))
-    _, cone_lut, cid_lut = _canonical_list2_cone_tables_3d()
-    d = tgt_coords[t_local] - src_coords[s_local]
-    pk = ((d[:, 0] + 3) * 7 + (d[:, 1] + 3)) * 7 + (d[:, 2] + 3)
-    cones, cids, csrs = cone_lut[pk], cid_lut[pk], []
-    for cid_c in range(6):
-        if not np.any(m := cones == cid_c):
-            csrs.append(ConeCSR(est.copy(), ei, ei, 0))
-            continue
-        ct = t_local[m]
-        ot = np.argsort(ct, kind="stable")
-        cs_s = np.ascontiguousarray(s_local[m][ot], np.int32)
-        cc_s = np.ascontiguousarray(cids[m][ot], np.int32)
-        st = np.zeros(n_t + 1, np.int32)
-        np.cumsum(np.bincount(ct[ot], minlength=n_t), out=st[1:])
-        csrs.append(ConeCSR(st, cs_s, cc_s, int(cs_s.size)))
-    return tuple(csrs)
 
 def _build_symmetric_peer_schedule(
     rank: int, owned_start: int, t_local: np.ndarray, s_global: np.ndarray,
     owner_lookup: Callable[[int], int], tag_prefix: int,
 ) -> tuple[np.ndarray, PeerCollarSchedule]:
-    """Build deterministic symmetric send/recv collar schedules from remote pairs."""
     r = int(rank)
     if not s_global.size:
         return np.empty(0, np.int32), PeerCollarSchedule(
@@ -192,7 +162,6 @@ def _build_symmetric_peer_schedule(
 def _build_cross_rank_hierarchy_schedule(
     partition: MortonBrickPartition, child_level: int, rank: int
 ) -> CrossRankHierarchySchedule:
-    """Build cross-rank parent-child schedule between *child_level* and parent."""
     geom = partition.geometry
     cl, pl, r = int(child_level), int(child_level) - 1, int(rank)
     clo, chi = partition.owned_range(cl, r)
@@ -227,7 +196,6 @@ def _build_cross_rank_hierarchy_schedule(
 def _maybe_build_loopty_csr_halo(
     partition: MortonBrickPartition, level: int
 ) -> Any | None:
-    """Build an ISL-verified ``loopty.pipeline.mpi.CSRHaloPlan`` for *level*."""
     if level < 2 or not (n_l := partition.geometry.n_boxes_at_level(level)):
         return None
     row_ptr, col_idx = [0], []
@@ -249,6 +217,7 @@ def _maybe_build_loopty_csr_halo(
         owner=f"volumential_fmm_L{level}",
     )
 
+
 @dataclass(frozen=True)
 class DistributedFMMPlan:
     """Rank-local distributed 3D FMM communication and execution plan."""
@@ -259,15 +228,8 @@ class DistributedFMMPlan:
     hierarchy_schedules: Mapping[int, CrossRankHierarchySchedule]
     list1_plan: List1CollarPlan | None
 
-    @property
-    def comm_size(self) -> int:
-        """Total number of MPI ranks."""
-        return self.partition.comm_size
-
-    @property
-    def geometry(self) -> DistributedOctreeGeometry:
-        """Underlying 3D octree geometry."""
-        return self.partition.geometry
+    comm_size = property(lambda s: s.partition.comm_size, doc="Total MPI ranks.")
+    geometry = property(lambda s: s.partition.geometry, doc="3D octree geometry.")
 
     @classmethod
     def build_for_rank(
@@ -290,16 +252,24 @@ class DistributedFMMPlan:
             )
             cl = geom.level_coords[lv]
             oc = cl[lo:hi]
-            ics = _build_cone_csrs_from_pairs(n_own, it, is_, oc, oc)
+            ics = _build_cone_csrs_from_pairs(
+                n_own, it, is_, oc, oc, dim=3, cls=ConeCSR
+            )
             hrem = np.zeros(n_own, bool)
             if col_g.size and bt.size:
                 sl = np.searchsorted(col_g, bs).astype(np.int32)
-                bcs = _build_cone_csrs_from_pairs(n_own, bt, sl, oc, cl[col_g])
+                bcs = _build_cone_csrs_from_pairs(
+                    n_own, bt, sl, oc, cl[col_g], dim=3, cls=ConeCSR
+                )
                 hrem[bt] = True
             else:
-                bcs = _build_cone_csrs_from_pairs(n_own, ei, ei, oc, oc)
-            csr_p = (_maybe_build_loopty_csr_halo(partition, lv)
-                     if verify_with_loopty_isl else None)
+                bcs = _build_cone_csrs_from_pairs(
+                    n_own, ei, ei, oc, oc, dim=3, cls=ConeCSR
+                )
+            csr_p = (
+                _maybe_build_loopty_csr_halo(partition, lv)
+                if verify_with_loopty_isl else None
+            )
             lplans[lv] = LevelCollarPlan(
                 lv, r, lo, hi, col_g, sched, ics, bcs,
                 np.flatnonzero(~hrem).astype(np.int32),
@@ -315,8 +285,7 @@ class DistributedFMMPlan:
             col, sc = _build_symmetric_peer_schedule(
                 r, llo, bt, bs, partition.leaf_owner_of, 90_000
             )
-            sl = (np.searchsorted(col, bs).astype(np.int32)
-                  if col.size and bs.size else ei)
+            sl = np.searchsorted(col, bs).astype(np.int32) if col.size and bs.size else ei  # noqa: E501
             l1 = List1CollarPlan(r, llo, lhi, col, sc, it, is_, bt, sl)
         return cls(partition, r, lplans, hier, l1)
 
@@ -332,6 +301,7 @@ class DistributedFMMPlan:
         ) for r in range(partition.comm_size))
         verify_symmetric_collars(plans)
         return plans
+
 
 def verify_symmetric_collars(plans: Sequence[DistributedFMMPlan]) -> None:
     """Verify exact 1-to-1 send/recv index and count symmetry across all ranks."""
@@ -355,8 +325,7 @@ def verify_symmetric_collars(plans: Sequence[DistributedFMMPlan]) -> None:
     for lv in sorted(plans[0].level_plans):
         _check([pl.level_plans[lv].collar_schedule for pl in plans], f"L2 L={lv}")
     if all(pl.list1_plan is not None for pl in plans):
-        _check([pl.list1_plan.collar_schedule for pl in plans if pl.list1_plan],
-               "L1")
+        _check([pl.list1_plan.collar_schedule for pl in plans if pl.list1_plan], "L1")  # noqa: E501
     for clv in sorted(plans[0].hierarchy_schedules):
         for src, pl in enumerate(plans):
             hs = pl.hierarchy_schedules[clv]

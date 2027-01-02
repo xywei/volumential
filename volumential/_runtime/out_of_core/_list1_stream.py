@@ -46,32 +46,32 @@ def _build_chunk_list1_contexts(
 ) -> list[List1ChunkContext]:
     """Extract exact disjoint per-chunk List-1 pair contexts."""
     assert plan.traversal_plan is not None
-    tp, geom = plan.traversal_plan, plan.traversal_plan.geometry
+    tp, geom, i32 = plan.traversal_plan, plan.traversal_plan.geometry, np.int32
     all_t, all_s = list1_pairs or tp.query_list1_pairs(queue=None)
-    cob = np.full(geom.n_boxes, -1, dtype=np.int32)
+    cob = np.full(geom.n_boxes, -1, dtype=i32)
     for ch in plan.chunks:
         cob[ch.owned_boxes] = ch.chunk_index
-    offsets = np.zeros(plan.n_chunks + 1, dtype=np.intp)
+    offs = np.zeros(plan.n_chunks + 1, dtype=np.intp)
     if all_t.size:
         pc = cob[all_t]
         od = np.argsort(pc, kind="stable")
         st, ss = all_t[od], all_s[od]
-        np.cumsum(np.bincount(pc, minlength=plan.n_chunks), out=offsets[1:])
+        np.cumsum(np.bincount(pc, minlength=plan.n_chunks), out=offs[1:])
     else:
-        st = ss = np.empty(0, dtype=np.int32)
-    lob, ctxs, i32 = np.full(geom.n_boxes, -1, dtype=np.int32), [], np.int32
+        st = ss = np.empty(0, dtype=i32)
+    lob, ctxs = np.full(geom.n_boxes, -1, dtype=i32), []
     for ch in plan.chunks:
-        cid, own, hal, no, nh = (
-            ch.chunk_index, ch.owned_boxes, ch.halo_boxes, ch.n_owned, ch.n_halo,
+        cid, own, hal = ch.chunk_index, ch.owned_boxes, ch.halo_boxes
+        no, nh, p0, p1 = ch.n_owned, ch.n_halo, int(offs[cid]), int(offs[cid + 1])
+        tb, sb = np.ascontiguousarray(st[p0:p1], i32), np.ascontiguousarray(
+            ss[p0:p1], i32
         )
-        p0, p1 = int(offsets[cid]), int(offsets[cid + 1])
-        tb = np.ascontiguousarray(st[p0:p1], i32)
-        sb = np.ascontiguousarray(ss[p0:p1], i32)
         lob[own] = np.arange(no, dtype=i32)
         if nh:
             lob[hal] = np.arange(no, no + nh, dtype=i32)
-        lt = np.ascontiguousarray(lob[tb], i32)
-        ls = np.ascontiguousarray(lob[sb], i32)
+        lt, ls = np.ascontiguousarray(lob[tb], i32), np.ascontiguousarray(
+            lob[sb], i32
+        )
         if tb.size and (np.any(lt < 0) or np.any(lt >= no) or np.any(ls < 0)):
             raise RuntimeError(f"chunk {cid}: List-1 pair outside owned union halo")
         lob[own] = -1
@@ -104,16 +104,9 @@ class _CachedList1Bundle:
 
 
 _STREAM_CACHE_LOCK = threading.RLock()
-_MAX_PER_GEOM_STREAM_CACHE = 4
-_MAX_GLOBAL_STREAM_CACHE = 16
-_GLOBAL_STREAM_LRU: OrderedDict[
-    tuple[int, tuple[Any, ...]],
-    tuple[weakref.ReferenceType[NativeTreeGeometry], tuple[Any, ...]],
-] = OrderedDict()
-_GLOBAL_PLAN_LRU: OrderedDict[
-    tuple[int, tuple[Any, ...]],
-    tuple[weakref.ReferenceType[SubtreeChunkPlan], tuple[Any, ...]],
-] = OrderedDict()
+_MAX_PER_GEOM_STREAM_CACHE, _MAX_GLOBAL_STREAM_CACHE = 4, 16
+_GLOBAL_STREAM_LRU: OrderedDict[Any, Any] = OrderedDict()
+_GLOBAL_PLAN_LRU: OrderedDict[Any, Any] = OrderedDict()
 
 
 def _bucket(
@@ -324,8 +317,10 @@ def stream_list1_out_of_core(
         comb = np.concatenate([sh, hh], 0) if hh.shape[0] else sh
         oh = np.zeros(od.shape, od.dtype)
         if ctx.pair_target_boxes.size:
-            s_loc = comb[ctx.pair_local_sources]
-            args = (ctx.pair_target_boxes, ctx.pair_source_boxes, s_loc)
+            args = (
+                ctx.pair_target_boxes, ctx.pair_source_boxes,
+                comb[ctx.pair_local_sources],
+            )
             raw = (
                 interaction_fn(geom, *args) if n_pos == 4 else interaction_fn(*args)
             )

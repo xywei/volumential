@@ -20,11 +20,10 @@ from volumential._runtime.out_of_core import (
     plan_subtree_stream,
 )
 from volumential._runtime.traversal import _pairs_to_csr
+from volumential.fmm.driver._drive import _eval_l1_fields
 from volumential.fmm.driver._helpers import (
     _add_obj_arrays,
     _as_obj_array,
-    _CombinedTimingFuture,
-    _contains_nonfinite,
     _is_obj_array,
 )
 from volumential.fmm.native_driver._helpers import (
@@ -32,6 +31,7 @@ from volumential.fmm.native_driver._helpers import (
     _array_nbytes,
     _call_stage,
     _is_cl_array,
+    _map_rhs_pair,
     _require_pyopencl,
     _to_dev_if_queue,
     _to_host_np,
@@ -42,6 +42,7 @@ from volumential.fmm.native_driver.plan import (
     _list3_nbytes,
     _OocCacheVal,
     _plan_auto_ooc_stream,
+    _upload_list3,
 )
 
 
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
     import pyopencl as cl
 
     from volumential.fmm.driver import FMMArray
-
 
 def _get_l1_csr(native_plan: NativeFMMPlan) -> tuple[Any, Any, int]:
     adapter, plan = native_plan.traversal, native_plan.traversal_plan
@@ -66,7 +66,6 @@ def _get_l1_csr(native_plan: NativeFMMPlan) -> tuple[Any, Any, int]:
         )
     return st, ls, _array_nbytes(st) + _array_nbytes(ls)
 
-
 def _empty_stage_zero(
     wrangler: Any, zero_method: str, actx: Any, boxtree_style: bool
 ) -> tuple[Any, None, int]:
@@ -76,7 +75,6 @@ def _empty_stage_zero(
     fn = getattr(wrangler, zero_method)
     return (fn(actx) if boxtree_style else fn()), None, 0
 
-
 def _run_chunked_list1_csr(
     native_plan: NativeFMMPlan, prec_bytes: int, total_bytes: int,
     backend: Literal["opencl", "cpu"], eval_ch: Callable[[Any, Any, Any], None],
@@ -85,24 +83,22 @@ def _run_chunked_list1_csr(
         native_plan.traversal, native_plan.traversal_plan, native_plan.geometry
     )
     all_t, all_s = plan.query_list1_pairs(queue=None)
-    ooc_plan = native_plan.ooc_plan
-    if ooc_plan is None:
-        ooc_plan = plan_subtree_stream(
-            geom,
-            config=SubtreeStreamConfig(
-                max_vram_bytes=max(4096, 64 * max(1, geom.n_leaves) * prec_bytes),
-                n_ring_slots=3, precision_bytes=prec_bytes,
-            ),
-            dofs_per_box=1, halo_scope="list1", traversal_plan=plan, queue=None,
-        )
+    ooc_plan = native_plan.ooc_plan or plan_subtree_stream(
+        geom,
+        config=SubtreeStreamConfig(
+            max_vram_bytes=max(4096, 64 * max(1, geom.n_leaves) * prec_bytes),
+            n_ring_slots=3, precision_bytes=prec_bytes,
+        ),
+        dofs_per_box=1, halo_scope="list1", traversal_plan=plan, queue=None,
+    )
     peak_csr, t0 = 0, time.perf_counter()
     for ch in ooc_plan.chunks:
         owned = np.sort(ch.owned_boxes)
         mask = np.isin(all_t, owned)
         _, st_h, ls_h = _pairs_to_csr(owned, all_t[mask], all_s[mask])
-        t_a = _to_dev_if_queue(owned, adapter.queue)
-        st_a = _to_dev_if_queue(st_h, adapter.queue)
-        ls_a = _to_dev_if_queue(ls_h, adapter.queue)
+        t_a, st_a, ls_a = (
+            _to_dev_if_queue(a, adapter.queue) for a in (owned, st_h, ls_h)
+        )
         peak_csr = max(peak_csr, _array_nbytes(st_a) + _array_nbytes(ls_a))
         eval_ch(t_a, st_a, ls_a)
     wall = (time.perf_counter() - t0) * 1.0e3
@@ -112,7 +108,6 @@ def _run_chunked_list1_csr(
         backend, False, False, False,
     ), peak_csr
 
-
 def _pack_real(
     arr: np.ndarray, rdt: np.dtype[Any], n_rows: int, n_q: int, is_cplx: bool
 ) -> np.ndarray:
@@ -120,7 +115,6 @@ def _pack_real(
         arr.view(rdt).reshape(n_rows, 2 * n_q) if is_cplx
         else arr.astype(rdt, copy=False).reshape(n_rows, n_q)
     )
-
 
 def _unpack_real(
     arr_r: np.ndarray, dt: np.dtype[Any], n_q: int, is_cplx: bool
@@ -132,17 +126,12 @@ def _unpack_real(
         else np.ascontiguousarray(arr_r, dtype=dt).reshape(-1, n_q)
     )
 
-
 def _leaf_transfer(
     flat: np.ndarray, starts: np.ndarray, n_q: int, *,
     values: np.ndarray | None = None,
 ) -> np.ndarray:
     nl = int(starts.size)
-    contig = (
-        nl > 0 and flat.ndim == 1
-        and (nl == 1 or bool(np.all(np.diff(starts) == n_q)))
-    )
-    if contig:
+    if nl > 0 and flat.ndim == 1 and (nl == 1 or bool(np.all(np.diff(starts) == n_q))):  # noqa: E501
         s0 = int(starts[0])
         if values is None:
             return np.ascontiguousarray(flat[s0 : s0 + nl * n_q].reshape(nl, n_q))
@@ -153,7 +142,6 @@ def _leaf_transfer(
         return np.ascontiguousarray(flat[idx])
     flat[idx] = values
     return flat
-
 
 def _get_or_build_ooc_runtime(
     native_plan: NativeFMMPlan, real_dofs: int, pb: int, queue: Any
@@ -180,8 +168,7 @@ def _get_or_build_ooc_runtime(
                 native_plan.ooc_config is not None
                 and native_plan.ooc_plan is not None
                 and native_plan.ooc_plan.dofs_per_box == real_dofs
-            )
-            else None
+            ) else None
         )
         _, ooc_plan = _plan_auto_ooc_stream(
             geom, plan, dofs_per_box=real_dofs, precision_bytes=pb,
@@ -199,10 +186,8 @@ def _get_or_build_ooc_runtime(
         offs = np.zeros(ooc_plan.n_chunks + 1, dtype=np.intp)
         np.cumsum(np.bincount(p_ch, minlength=ooc_plan.n_chunks), out=offs[1:])
         chunk_pairs = [
-            (
-                np.ascontiguousarray(st_t[int(offs[c]) : int(offs[c + 1])], np.int32),  # noqa: E501
-                np.ascontiguousarray(st_s[int(offs[c]) : int(offs[c + 1])], np.int32),  # noqa: E501
-            )
+            (np.ascontiguousarray(st_t[int(offs[c]) : int(offs[c + 1])], np.int32),
+             np.ascontiguousarray(st_s[int(offs[c]) : int(offs[c + 1])], np.int32))
             for c in range(ooc_plan.n_chunks)
         ]
     else:
@@ -215,7 +200,6 @@ def _get_or_build_ooc_runtime(
         )[2].close()
     native_plan._ooc_runtime_cache[key] = (ooc_plan, chunk_pairs, drv)
     return ooc_plan, chunk_pairs, drv
-
 
 def _execute_native_list3_batch(
     native_plan: NativeFMMPlan, wrangler: Any, mpole_list: list[Any], *,
@@ -235,27 +219,14 @@ def _execute_native_list3_batch(
             native_plan.geometry.box_levels, native_plan.geometry.n_boxes,
             adapter.nlevels,
         )
-        tb_a = (
-            [_to_dev_if_queue(a, adapter.queue) for a in tb_h]
-            if adapter.queue is not None else list(tb_h)
-        )
-        inf_a = (
-            [i.to_device(adapter.queue) for i in inf_h]
-            if adapter.queue is not None else inf_h
-        )
-    res, futs = [], []
-    for mp in mpole_list:
-        r, f = _call_stage(
-            wrangler, "eval_multipoles", tb_a, inf_a, mp,
+        tb_a, inf_a = _upload_list3(tb_h, inf_h, adapter.queue)
+    res, fut = _map_rhs_pair(
+        len(mpole_list), lambda k: _call_stage(
+            wrangler, "eval_multipoles", tb_a, inf_a, mpole_list[k],
             actx=actx, boxtree_style=boxtree_style,
         )
-        res.append(r)
-        if f is not None:
-            futs.append(f)
-    return res, (_CombinedTimingFuture(futs) if futs else None), _list3_nbytes(
-        tb_a, inf_a
     )
-
+    return res, fut, _list3_nbytes(tb_a, inf_a)
 
 def _execute_native_list3(
     native_plan: NativeFMMPlan, wrangler: Any, mpole_exps: FMMArray, *,
@@ -265,7 +236,6 @@ def _execute_native_list3(
         native_plan, wrangler, [mpole_exps], actx=actx, boxtree_style=boxtree_style
     )
     return res[0], fut, nb
-
 
 def _execute_native_list4_batch(
     native_plan: NativeFMMPlan, wrangler: Any, sw_list: list[Any], *,
@@ -280,31 +250,25 @@ def _execute_native_list4_batch(
             z = [
                 _empty_stage_zero(
                     wrangler, "local_expansion_zeros", actx, boxtree_style
-                )[0]
-                for _ in sw_list
+                )[0] for _ in sw_list
             ]
             return z, None, 0
         _, st_h, ls_h = _pairs_to_csr(
             adapter._structural_host["target_or_target_parent_boxes"], l4_t, l4_s
         )
-        st = _to_dev_if_queue(st_h, adapter.queue)
-        ls = _to_dev_if_queue(ls_h, adapter.queue)
-    res, futs = [], []
-    for sw in sw_list:
-        r, f = _call_stage(
+        st, ls = (
+            _to_dev_if_queue(st_h, adapter.queue),
+            _to_dev_if_queue(ls_h, adapter.queue),
+        )
+    res, fut = _map_rhs_pair(
+        len(sw_list), lambda k: _call_stage(
             wrangler, "form_locals",
             adapter.level_start_target_or_target_parent_box_nrs,
-            adapter.target_or_target_parent_boxes, st, ls, sw,
+            adapter.target_or_target_parent_boxes, st, ls, sw_list[k],
             actx=actx, boxtree_style=boxtree_style,
         )
-        res.append(r)
-        if f is not None:
-            futs.append(f)
-    return (
-        res, (_CombinedTimingFuture(futs) if futs else None),
-        _array_nbytes(st) + _array_nbytes(ls),
     )
-
+    return res, fut, _array_nbytes(st) + _array_nbytes(ls)
 
 def _execute_native_list4(
     native_plan: NativeFMMPlan, wrangler: Any, src_weights: FMMArray, *,
@@ -315,28 +279,26 @@ def _execute_native_list4(
     )
     return res[0], fut, nb
 
-
 def _execute_list1_out_of_core_field(
     native_plan: NativeFMMPlan, wrangler: Any, field: Any, *,
     actx: Any, queue: cl.CommandQueue | None, boxtree_style: bool,
 ) -> tuple[FMMArray, StreamRunStats, int]:
     adapter, geom = native_plan.traversal, native_plan.geometry
-    tree = adapter.tree
-    assert geom.leaf_box_ids is not None
-    lids, nl = geom.leaf_box_ids, geom.n_leaves
-
+    tree, lids, nl = adapter.tree, geom.leaf_box_ids, geom.n_leaves
+    assert lids is not None
     field_h = _to_host_np(field, queue)
     is_cplx = np.iscomplexobj(field_h)
-    rdt = (
-        np.dtype(np.float32)
-        if field_h.dtype in (np.dtype(np.float32), np.dtype(np.complex64))
-        else np.dtype(np.float64)
+    rdt = np.dtype(
+        np.float32 if field_h.dtype in (np.dtype(np.float32), np.dtype(np.complex64))
+        else np.float64
     )
     pb = int(rdt.itemsize)
-    bs_st = _to_host_np(tree.box_source_starts, queue)
-    bs_cnt = _to_host_np(tree.box_source_counts_nonchild, queue)
-    bt_st = _to_host_np(tree.box_target_starts, queue)
-    bt_cnt = _to_host_np(tree.box_target_counts_nonchild, queue)
+    bs_st, bs_cnt, bt_st, bt_cnt = (
+        _to_host_np(getattr(tree, a), queue) for a in (
+            "box_source_starts", "box_source_counts_nonchild",
+            "box_target_starts", "box_target_counts_nonchild",
+        )
+    )
     lsc = bs_cnt[lids]
     if not (
         nl > 0 and bool(np.all(lsc == lsc[0]))
@@ -345,7 +307,6 @@ def _execute_list1_out_of_core_field(
         pot_tot = (
             wrangler.output_zeros(actx) if boxtree_style else wrangler.output_zeros()
         )
-
         def _eval_irreg(t_a: Any, st_a: Any, ls_a: Any) -> None:
             nonlocal pot_tot
             cp, _ = _call_stage(
@@ -354,7 +315,6 @@ def _execute_list1_out_of_core_field(
                 actx=actx, boxtree_style=boxtree_style,
             )
             pot_tot = _add_obj_arrays(pot_tot, cp, inplace=True)
-
         stats, p_csr = _run_chunked_list1_csr(
             native_plan, pb, field_h.nbytes,
             "opencl" if queue else "cpu", _eval_irreg,
@@ -372,9 +332,9 @@ def _execute_list1_out_of_core_field(
     proto = wrangler.output_zeros(actx) if boxtree_style else wrangler.output_zeros()
     poa = _as_obj_array(proto)
     n_out, was_obj = len(poa), _is_obj_array(proto)
-    out_dts, out_dev_f = [np.dtype(p.dtype) for p in poa], [_is_cl_array(p) for p in poa]  # noqa: E501
+    out_dts = [np.dtype(p.dtype) for p in poa]
+    out_dev_f = [_is_cl_array(p) for p in poa]
     del proto, poa
-
     peak_csr = 0
     multi_h = (
         [np.zeros(int(tree.ntargets), dtype=dt) for dt in out_dts]
@@ -387,7 +347,6 @@ def _execute_list1_out_of_core_field(
         nonlocal peak_csr
         if q_c is not None and wf:
             _require_pyopencl()[0].wait_for_events(list(wf))
-
         cf_h = np.zeros(field_h.shape, dtype=field_h.dtype)
         for bx, d in ((spec.owned_boxes, s_dev), (spec.halo_boxes, h_dev)):
             if bx.size > 0:
@@ -408,9 +367,10 @@ def _execute_list1_out_of_core_field(
         else:
             t_ch, s_ch = chunk_pairs[spec.chunk_index]
             _, st_h, ls_h = _pairs_to_csr(spec.owned_boxes, t_ch, s_ch)
-            t_a = _to_dev_if_queue(spec.owned_boxes, adapter.queue)
-            st_a = _to_dev_if_queue(st_h, adapter.queue)
-            ls_a = _to_dev_if_queue(ls_h, adapter.queue)
+            t_a, st_a, ls_a = (
+                _to_dev_if_queue(a, adapter.queue)
+                for a in (spec.owned_boxes, st_h, ls_h)
+            )
             peak_csr = max(peak_csr, _array_nbytes(st_a) + _array_nbytes(ls_a))
             cp, _ = _call_stage(
                 wrangler, "eval_direct", t_a, st_a, ls_a,
@@ -458,22 +418,6 @@ def _execute_list1_out_of_core_field(
     )
     return (obj_array_1d([full_p]) if was_obj else full_p), stats, peak_csr
 
-
-def _eval_l1_fields(
-    src_func: np.ndarray, eval_one: Callable[[Any], tuple[Any, Any]],
-    err_tpl: str, check_finite: bool, queue: Any, *, inplace: bool = False,
-) -> tuple[Any, list[Any]]:
-    futs, pots = [], None
-    for idx_s, field in enumerate(src_func):
-        fp, fut = eval_one(field)
-        if check_finite and _contains_nonfinite(fp, queue=queue):
-            raise RuntimeError(err_tpl.format(idx_s=idx_s))
-        futs.append(fut)
-        pots = fp if pots is None else _add_obj_arrays(pots, fp, inplace=inplace)
-    assert pots is not None
-    return pots, futs
-
-
 def _execute_native_list1(
     native_plan: NativeFMMPlan, wrangler: Any, src_func: np.ndarray, *,
     actx: Any, queue: cl.CommandQueue | None, boxtree_style: bool,
@@ -481,15 +425,12 @@ def _execute_native_list1(
 ) -> tuple[FMMArray, Any, int, StreamRunStats | None]:
     if exclude_list1 and not list1_only:
         pot = (
-            wrangler.output_zeros(actx) if boxtree_style
-            else wrangler.output_zeros()
+            wrangler.output_zeros(actx) if boxtree_style else wrangler.output_zeros()
         )
         return pot, None, 0, None
-
     adapter = native_plan.traversal
     if native_plan.out_of_core:
         last_stats, peak_csr = None, 0
-
         def _ooc_one(f: Any) -> tuple[Any, None]:
             nonlocal last_stats, peak_csr
             fp, st, cb = _execute_list1_out_of_core_field(
@@ -498,25 +439,20 @@ def _execute_native_list1(
             )
             last_stats, peak_csr = st, max(peak_csr, cb)
             return fp, None
-
         pots, _ = _eval_l1_fields(
             src_func, _ooc_one,
             "out-of-core list1 produced non-finite values for field {idx_s}",
-            check_finite, queue, inplace=True,
+            check_finite, queue, inplace=True, collect_futs=False,
         )
         return pots, None, peak_csr, last_stats
-
-    if (
-        pde_eng := _active_pde_engine(wrangler, adapter, boxtree_style=boxtree_style)
-    ) is not None:
+    if (pde_eng := _active_pde_engine(wrangler, adapter, boxtree_style=boxtree_style)) is not None:  # noqa: E501
         defer = bool(getattr(wrangler, "_pde_defer_list1_decode", False))
-        pots, futs = _eval_l1_fields(
+        pots, fut = _eval_l1_fields(
             src_func, lambda f: pde_eng.eval_direct(f, defer_decode=defer),
             "PDE-conforming list1 non-finite values for field {idx_s}",
             check_finite, queue,
         )
-        return pots, _CombinedTimingFuture(futs), 0, None
-
+        return pots, fut, 0, None
     st, ls, csr_b = _get_l1_csr(native_plan)
     if boxtree_style:
         pot, fut = _call_stage(
@@ -524,10 +460,8 @@ def _execute_native_list1(
             list(src_func), actx=actx, boxtree_style=True,
         )
         return pot, fut, csr_b, None
-
-    pots, futs = _eval_l1_fields(
-        src_func,
-        lambda f: _call_stage(
+    pots, fut = _eval_l1_fields(
+        src_func, lambda f: _call_stage(
             wrangler, "eval_direct", adapter.target_boxes, st, ls, f,
             actx=actx, boxtree_style=False,
         ),
@@ -535,4 +469,4 @@ def _execute_native_list1(
         "check near-field table data integrity",
         check_finite, queue,
     )
-    return pots, _CombinedTimingFuture(futs), csr_b, None
+    return pots, fut, csr_b, None

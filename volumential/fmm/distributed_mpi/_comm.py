@@ -31,13 +31,11 @@ def has_mpi4py() -> bool:
     """Return ``True`` when ``mpi4py`` is importable without eagerly loading it."""
     return bool(is_mpi4py_available())
 
+
 class InProcessMPIComm(LoopbackMPIComm):
     """Multi-rank in-process MPI communicator backed by ``loopty.pipeline.mpi``."""
 
-    @property
-    def uses_loopty_mpi(self) -> bool:
-        """Return ``True`` (backed by ``loopty.pipeline.mpi.LoopbackMPIComm``)."""
-        return True
+    uses_loopty_mpi = property(lambda self: True, doc="Uses loopty.pipeline.mpi.")
 
     @classmethod
     def create_world(
@@ -61,13 +59,12 @@ class InProcessMPIComm(LoopbackMPIComm):
             int(size), fn, simulated_latency_s=simulated_latency_s
         )
 
+
 class MPI4PyCommAdapter(MPI4PyComm):
     """Real ``mpi4py`` communicator backed by ``loopty.pipeline.mpi.MPI4PyComm``."""
 
-    @property
-    def uses_loopty_mpi(self) -> bool:
-        """Return ``True`` (backed by ``loopty.pipeline.mpi.MPI4PyComm``)."""
-        return True
+    uses_loopty_mpi = property(lambda self: True, doc="Uses loopty.pipeline.mpi.")
+
 
 def auto_mpi_comm(comm: Any = None) -> MPICommAdapter:
     """Wrap an existing communicator or pick the default available adapter."""
@@ -76,6 +73,7 @@ def auto_mpi_comm(comm: Any = None) -> MPICommAdapter:
     if comm is not None:
         return MPI4PyCommAdapter(comm)
     return MPI4PyCommAdapter() if has_mpi4py() else InProcessMPIComm(rank=0, size=1)
+
 
 __all__ = [
     "MAX_MORTON_LEVEL_3D", "DistributedEngineKind", "DistributedKernelType",

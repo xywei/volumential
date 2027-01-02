@@ -20,7 +20,8 @@ from volumential._runtime.out_of_core import (
 
 
 EngineKind = Literal["exp_m2l", "taylor_m2l"]
-
+_c = np.ascontiguousarray
+_ctup = lambda s, dt: tuple(_c(a, dt) for a in s)  # noqa: E731
 
 def _n_modes_for_order(order: int, dim: int, pde_order: int = 2) -> int:
     if (p := int(order)) < 0:
@@ -32,9 +33,9 @@ def _n_modes_for_order(order: int, dim: int, pde_order: int = 2) -> int:
     raise ValueError(f"unsupported dim={dim!r}; expected 2 or 3")
 
 
-@dataclass
+@dataclass(frozen=True)
 class _ConeCSRChunk:
-    """Chunk-local ``int32`` CSR for one directional List-2 cone."""
+    """Compact ``int32`` CSR of List-2 pairs for one directional cone."""
 
     starts: np.ndarray
     sbox: np.ndarray
@@ -42,21 +43,11 @@ class _ConeCSRChunk:
     n_pairs: int
 
 
-def _c(arr: Any, dt: np.dtype[Any]) -> np.ndarray:
-    return np.ascontiguousarray(arr, dt)
-
-
-def _ctup(seq: Any, dt: np.dtype[Any]) -> tuple[np.ndarray, ...]:
-    return tuple(_c(a, dt) for a in seq)
-
-
 def _ring_slices(rule: Any, dim: int, n_lam: int) -> tuple[list[slice], ...]:
     return tuple(
-        [slice(int(ix[0]), int(ix[-1]) + 1) if ix.size else slice(0, 0)
-         for ix in (np.flatnonzero(rule.ring_of_mode_by_axis[a] == j)
-                    for j in range(n_lam))] for a in range(dim)
+        [slice(int(r[j]), int(r[j + 1])) for j in range(n_lam)]
+        for r in (rule.ring_starts_by_axis[a] for a in range(dim))
     )
-
 
 def _scatter_sparse(
     shape: tuple[int, int], val: np.ndarray, col: np.ndarray, dt: np.dtype[Any]
@@ -67,28 +58,50 @@ def _scatter_sparse(
             dense[rows, col[k, rows]] += val[k, rows].astype(dt)
     return dense
 
+def _build_cone_csrs_from_pairs(
+    n_tgt: int, t_local: np.ndarray, s_local: np.ndarray,
+    tgt_coords: np.ndarray, src_coords: np.ndarray, *, dim: int = 3,
+    cls: type = _ConeCSRChunk,
+) -> tuple[Any, ...]:
+    """Classify ``(t_local, s_local)`` List-2 pairs into ``2*dim`` ConeCSRs."""
+    n_t, n_c, i32 = int(n_tgt), 2 * int(dim), np.dtype(np.int32)
+    z, e = np.zeros(n_t + 1, i32), np.empty(0, i32)
+    if t_local.size == 0 or n_t == 0:
+        return tuple(cls(z, e, e, 0) for _ in range(n_c))
+    from volumential.fmm.taylor_m2l.operators import canonical_list2_cone_tables
+
+    _, cone_lut, cid_lut = canonical_list2_cone_tables(dim=dim)
+    d = tgt_coords[t_local] - src_coords[s_local]
+    pk = (d[:, 0] + 3) * 7 + (d[:, 1] + 3)
+    if dim == 3:
+        pk = pk * 7 + (d[:, 2] + 3)
+    cones, cids, out = cone_lut[pk], cid_lut[pk], []
+    for cid_c in range(n_c):
+        if not np.any(m := cones == cid_c):
+            out.append(cls(z.copy(), e, e, 0))
+            continue
+        ct = t_local[m]
+        if ct.size > INT32_MAX:
+            raise OverflowError(f"cone {cid_c} pairs ({ct.size}) > INT32_MAX")
+        ot = np.argsort(ct, kind="stable")
+        st = np.zeros(n_t + 1, i32)
+        np.cumsum(np.bincount(ct[ot], minlength=n_t), out=st[1:])
+        out.append(
+            cls(st, _c(s_local[m][ot], i32), _c(cids[m][ot], i32), ct.size)
+        )
+    return tuple(out)
 
 def _build_brick_list2_cone_csrs(
     tgt_coords: np.ndarray, src_coords: np.ndarray, *,
     dim: int, level: int, engine_kind: EngineKind = "exp_m2l",
 ) -> tuple[_ConeCSRChunk, ...]:
     """Build exact chunk-local ``int32`` 2d-cone List-2 CSR for a level brick."""
-    _ = level
-    n_t, n_s, n_c = int(tgt_coords.shape[0]), int(src_coords.shape[0]), 2 * dim
-    i32 = np.dtype(np.int32)
-    z, e = np.zeros(n_t + 1, i32), np.empty(0, i32)
+    _ = (level, engine_kind)
+    n_t, n_s, i32 = int(tgt_coords.shape[0]), int(src_coords.shape[0]), np.dtype(np.int32)  # noqa: E501
     if n_t == 0 or n_s == 0:
-        return tuple(_ConeCSRChunk(z, e, e, 0) for _ in range(n_c))
-    if engine_kind == "exp_m2l" and dim == 3:
-        from volumential.fmm.exp_m2l import canonical_list2_cone_tables
-
-        _, cone_lut, cid_lut = canonical_list2_cone_tables()
-    else:
-        from volumential.fmm.taylor_m2l.operators import (
-            canonical_list2_cone_tables as t_cones,
+        return _build_cone_csrs_from_pairs(
+            n_t, np.empty(0, i32), np.empty(0, i32), tgt_coords, src_coords, dim=dim
         )
-
-        _, cone_lut, cid_lut = t_cones(dim=dim)
     from volumential._runtime.traversal import _list2_offset_table
 
     lo = src_coords.min(axis=0)
@@ -98,42 +111,20 @@ def _build_brick_list2_cone_csrs(
     off_tbl, t_par = _list2_offset_table(dim), np.zeros(n_t, i32)
     for ax in range(dim):
         t_par |= (tgt_coords[:, ax] & 1).astype(i32) << ax
-    acc: list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = [
-        [] for _ in range(n_c)
-    ]
-    rel_t = tgt_coords - lo[None]
+    ts_l, ss_l, rel_t = [], [], tgt_coords - lo[None]
     for pidx in range(1 << dim):
         if not (t_ix := np.flatnonzero(t_par == pidx).astype(i32)).size:
             continue
-        off = off_tbl[pidx]
-        cand = rel_t[t_ix, None] + off.astype(np.int64)[None]
+        cand = rel_t[t_ix, None] + off_tbl[pidx].astype(np.int64)[None]
         ti, sl = np.nonzero(np.all((cand >= 0) & (cand < span[None, None]), 2))
-        if not ti.size or not bool(
-            np.any(f := (sh := sgrid[tuple(cand[ti, sl].T)]) >= 0)
-        ):
-            continue
-        d = -off[sl[f]]
-        pk = (d[:, 0] + 3) * 7 + (d[:, 1] + 3)
-        pk = pk * 7 + (d[:, 2] + 3) if dim == 3 else pk
-        tf, sf, cnf, cif = t_ix[ti[f]], sh[f], cone_lut[pk], cid_lut[pk]
-        for cid in range(n_c):
-            if bool(np.any(cm := cnf == cid)):
-                acc[cid].append((tf[cm], sf[cm], cif[cm]))
-    out = []
-    for cid, parts in enumerate(acc):
-        if not parts:
-            out.append(_ConeCSRChunk(z.copy(), e, e, 0))
-            continue
-        ct, cs, cc = (np.concatenate(xs) for xs in zip(*parts, strict=True))
-        if ct.size > INT32_MAX:
-            raise OverflowError(f"cone {cid} pairs ({ct.size}) > INT32_MAX")
-        ot = np.argsort(ct, kind="stable")
-        st = np.concatenate(([0], np.cumsum(np.bincount(ct[ot], minlength=n_t))))
-        out.append(
-            _ConeCSRChunk(_c(st, i32), _c(cs[ot], i32), _c(cc[ot], i32), cs.size)
-        )
-    return tuple(out)
-
+        if ti.size and bool(np.any(f := (sh := sgrid[tuple(cand[ti, sl].T)]) >= 0)):
+            ts_l.append(t_ix[ti[f]])
+            ss_l.append(sh[f])
+    tl = np.concatenate(ts_l) if ts_l else np.empty(0, i32)
+    sl_ = np.concatenate(ss_l) if ss_l else np.empty(0, i32)
+    return _build_cone_csrs_from_pairs(
+        n_t, tl, sl_, tgt_coords, src_coords, dim=dim
+    )
 
 def _walsh_hadamard_signs(dim: int, dtype: np.dtype[Any]) -> np.ndarray:
     n = 1 << int(dim)
@@ -141,6 +132,38 @@ def _walsh_hadamard_signs(dim: int, dtype: np.dtype[Any]) -> np.ndarray:
         [[-1.0 if ((k & c).bit_count() & 1) else 1.0 for c in range(n)]
          for k in range(n)], dtype=dtype,
     )
+
+def _apply_wh_m2m_l2l(
+    data: np.ndarray, t_m: np.ndarray, grps: list[np.ndarray],
+    wh_signs: np.ndarray, *, upward: bool, dtype: np.dtype[Any],
+) -> np.ndarray:
+    n_o, n_m = int(wh_signs.shape[0]), int(t_m.shape[0])
+    if upward:
+        n_p = int(data.shape[0]) // n_o
+        wh = np.einsum(
+            "kc,pcm->pkm", wh_signs,
+            data.reshape((n_p, n_o, n_m))[:, ::-1, :], optimize=True,
+        )
+        out = np.zeros((n_p, n_m), dtype=dtype)
+        for go, rows in enumerate(grps):
+            if rows.size:
+                out[:, rows] = sum(
+                    wh[:, gi ^ go, cols] @ t_m[np.ix_(rows, cols)].T
+                    for gi, cols in enumerate(grps) if cols.size
+                )
+        return out
+    n_p = int(data.shape[0])
+    wh = np.zeros((n_p, n_o, n_m), dtype=dtype)
+    for gi, cols in enumerate(grps):
+        for go, rows in enumerate(grps):
+            if cols.size and rows.size:
+                wh[:, gi ^ go, cols] = data[:, rows] @ t_m[np.ix_(rows, cols)]
+    ch = np.einsum("kc,pkm->pcm", wh_signs, wh, optimize=True)
+    return _c(ch[:, ::-1, :].reshape((n_p * n_o, n_m)), dtype)
+
+def _gl_tensor_grid(quad_order: int, dim: int) -> np.ndarray:
+    xi = 0.5 * leggauss(int(quad_order))[0]
+    return np.stack([a.ravel() for a in np.meshgrid(*([xi] * int(dim)), indexing="ij")])  # noqa: E501
 
 
 class _HierarchicalLevelOperators:
@@ -181,10 +204,7 @@ class _HierarchicalLevelOperators:
         """Return cached ``(p2m_mat, l2p_mat)`` for *level*."""
         if (cached := self._p2m_l2p.get(level)) is not None:
             return cached
-        xi = 0.5 * leggauss(self.quad_order)[0]
-        mg = np.meshgrid(*([xi] * self.dim), indexing="ij")
-        g = np.stack([a.ravel() for a in mg])
-        b_l = self.root_extent * (0.5**level)
+        g, b_l = _gl_tensor_grid(self.quad_order, self.dim), self.root_extent * (0.5**level)  # noqa: E501
         if self.engine_kind == "exp_m2l":
             from volumential.fmm.exp_m2l import eval_regular_solid_harmonics
 
@@ -200,8 +220,7 @@ class _HierarchicalLevelOperators:
                 sigma_b=pk.sigma_at_extent(b_l), dim=self.dim,
             )
             mat = tb.eval_taylor_basis(bas, *(g[a] for a in range(self.dim)))
-        res = (_c(mat, self.dtype), _c(mat.T, self.dtype))
-        self._p2m_l2p[level] = res
+        res = self._p2m_l2p[level] = (_c(mat, self.dtype), _c(mat.T, self.dtype))
         return res
 
     def _get_m2m_data(
@@ -221,16 +240,16 @@ class _HierarchicalLevelOperators:
             from volumential.fmm.taylor_m2l import basis as tb
 
             pk = self._get_taylor_pk()
-            sb = pk.sigma_at_extent(b_c)
-            kw = {"pde_order": pk.pde_order, "dim": self.dim}
+            sb, kw = pk.sigma_at_extent(b_c), {"pde_order": pk.pde_order, "dim": self.dim}  # noqa: E501
             m = tb.build_taylor_octant_m2m(self.order, sigma_child=sb, **kw)
-            b = tb.build_taylor_basis(self.order, sigma_b=sb, **kw)
-            pars = np.asarray(b.parities, np.int32)
+            pars = np.asarray(
+                tb.build_taylor_basis(self.order, sigma_b=sb, **kw).parities,
+                np.int32,
+            )
         grps = [
             np.flatnonzero(pars == g).astype(np.int32) for g in range(self.n_orth)
         ]
-        res = (_c(m, self.dtype), pars, grps)
-        self._m2m[child_level] = res
+        res = self._m2m[child_level] = (_c(m, self.dtype), pars, grps)
         return res
 
     def apply_p2m(self, leaf_weights: np.ndarray, level: int) -> np.ndarray:
@@ -244,36 +263,20 @@ class _HierarchicalLevelOperators:
     def apply_m2m_uniform_morton(
         self, mp_child: np.ndarray, child_level: int
     ) -> np.ndarray:
-        """Exact 8x Walsh--Hadamard M2M on Morton-ordered full children."""
-        n_o, n_p = self.n_orth, int(mp_child.shape[0]) // self.n_orth
+        """Exact Walsh--Hadamard M2M on Morton-ordered full children."""
         t_m, _, grps = self._get_m2m_data(child_level)
-        wh = np.einsum(
-            "kc,pcm->pkm", self.wh_signs,
-            mp_child.reshape((n_p, n_o, self.n_modes))[:, ::-1, :], optimize=True,
+        return _apply_wh_m2m_l2l(
+            mp_child, t_m, grps, self.wh_signs, upward=True, dtype=self.dtype
         )
-        out = np.zeros((n_p, self.n_modes), dtype=self.dtype)
-        for go, rows in enumerate(grps):
-            if rows.size:
-                out[:, rows] = sum(
-                    wh[:, gi ^ go, cols] @ t_m[np.ix_(rows, cols)].T
-                    for gi, cols in enumerate(grps) if cols.size
-                )
-        return out
 
     def apply_l2l_uniform_morton(
         self, loc_parent: np.ndarray, child_level: int
     ) -> np.ndarray:
-        """Exact adjoint 8x Walsh--Hadamard L2L onto Morton-ordered children."""
-        n_o, n_p = self.n_orth, int(loc_parent.shape[0])
+        """Exact adjoint Walsh--Hadamard L2L onto Morton-ordered children."""
         t_m, _, grps = self._get_m2m_data(child_level)
-        wh = np.zeros((n_p, n_o, self.n_modes), dtype=self.dtype)
-        for gi, cols in enumerate(grps):
-            for go, rows in enumerate(grps):
-                if cols.size and rows.size:
-                    blk = t_m[np.ix_(rows, cols)]
-                    wh[:, gi ^ go, cols] = loc_parent[:, rows] @ blk
-        ch = np.einsum("kc,pkm->pcm", self.wh_signs, wh, optimize=True)
-        return _c(ch[:, ::-1, :].reshape((n_p * n_o, self.n_modes)), self.dtype)
+        return _apply_wh_m2m_l2l(
+            loc_parent, t_m, grps, self.wh_signs, upward=False, dtype=self.dtype
+        )
 
     def _get_m2l_ops(self, level: int) -> dict[str, Any]:
         if (cached := self._m2l_ops.get(level)) is not None:
@@ -286,8 +289,7 @@ class _HierarchicalLevelOperators:
             m2e = em.build_m2e_e2l_operators(self.order, rule)
             wz2y, wz2x, wy2z, wx2z = em.build_wigner_axis_rotations(self.order)
             n_lam, n_ch, n_sh = int(m2e.n_lam), int(m2e.n_ch), int(m2e.n_sh)
-            r_ev = np.zeros((n_lam, n_ch, n_sh), dt)
-            r_od = np.zeros_like(r_ev)
+            r_ev, r_od = np.zeros((n_lam, n_ch, n_sh), dt), np.zeros((n_lam, n_ch, n_sh), dt)  # noqa: E501
             for buf, k, col, val in (
                 (r_ev, m2e.k_rad_even, m2e.rad_even_col, m2e.rad_even_val),
                 (r_od, m2e.k_rad_odd, m2e.rad_odd_col, m2e.rad_odd_val),
@@ -296,13 +298,13 @@ class _HierarchicalLevelOperators:
                     for r in range(k):
                         buf[:, ch, int(col[ch, r])] += val[ch, :, r].astype(dt)
             i32 = np.int32
-            r_p = _c((r_ev + r_od).reshape((n_lam * n_ch, n_sh)).T, dt)
-            r_n = _c((r_ev - r_od).reshape((n_lam * n_ch, n_sh)).T, dt)
             data: dict[str, Any] = {
                 "inv_b": 1.0 / (4.0 * math.pi * b_l), "rule": rule, "m2e": m2e,
                 "w_fwd": (None, _c(wz2y, dt), _c(wz2x, dt)),
                 "w_inv": (None, _c(wy2z, dt), _c(wx2z, dt)),
-                "rad_pos": r_p, "rad_neg": r_n, "rad_e2l": _c(m2e.rad_e2l_val, dt),
+                "rad_pos": _c((r_ev + r_od).reshape((n_lam * n_ch, n_sh)).T, dt),
+                "rad_neg": _c((r_ev - r_od).reshape((n_lam * n_ch, n_sh)).T, dt),
+                "rad_e2l": _c(m2e.rad_e2l_val, dt),
                 "ch_re": np.asarray(m2e.ch_re_idx, i32),
                 "ch_im": np.asarray(m2e.ch_im_idx, i32),
                 "ch_is_im": np.asarray(m2e.ch_is_imag, i32),
@@ -332,16 +334,15 @@ class _HierarchicalLevelOperators:
             c2f = _scatter_sparse((n_f, n_mod), ops.c2f_val, ops.c2f_col, dt)
             f2c = _scatter_sparse((n_mod, n_f), ops.f2c_val, ops.f2c_col, dt)
             rule, n_lam = ops.rule, int(ops.rule.n_lam)
-            lam_r = np.asarray(ops.lam_rho, np.float64)
-            r_pow = np.arange(n_r - 1, -1, -1, dtype=np.int64)
-            m_arr = np.arange(n_m, dtype=np.int64)
+            r_pow, m_arr = np.arange(n_r - 1, -1, -1, np.int64), np.arange(n_m, dtype=np.int64)  # noqa: E501
             deg = 2 * r_pow[:, None] + m_arr[None]
             val = (deg <= self.order) & (m_arr[None] < 2 if self.dim < 3 else True)
             lam_jsm = np.where(
-                val[None], lam_r[:, None, None] ** np.where(val, deg, 0)[None], 0.0
+                val[None],
+                np.asarray(ops.lam_rho, np.float64)[:, None, None]
+                ** np.where(val, deg, 0)[None], 0.0,
             )
-            ev_m = np.arange(0, n_m, 2, dtype=np.int32)
-            od_m = np.arange(1, n_m, 2, dtype=np.int32)
+            ev_m, od_m = np.arange(0, n_m, 2, np.int32), np.arange(1, n_m, 2, np.int32)  # noqa: E501
             ev_ch = np.concatenate([ev_m, n_m + ev_m[ev_m > 0]]).astype(np.int32)
             od_ch = np.concatenate([od_m, n_m + od_m]).astype(np.int32)
             t2e_r, t2e_i, e2t_r, e2t_i = [], [], [], []
@@ -349,16 +350,14 @@ class _HierarchicalLevelOperators:
                 phi = np.asarray(rule.phi_mode_by_axis[ax], np.float64)
                 wm = np.asarray(rule.weight_mode_by_axis[ax], np.float64)[:, None]
                 for chs, dst in ((ev_ch, t2e_r), (od_ch, t2e_i)):
-                    dst.append(
-                        _c(np.column_stack([
-                            np.cos(int(c) * phi) if c < n_m
-                            else np.sin(int(c - n_m) * phi) for c in chs
-                        ]), dt) if chs.size else np.empty((phi.size, 0), dt)
-                    )
+                    dst.append(_c(np.column_stack([
+                        np.cos(int(c) * phi) if c < n_m
+                        else np.sin(int(c - n_m) * phi) for c in chs
+                    ]), dt) if chs.size else np.empty((phi.size, 0), dt))
                 ang = phi[:, None] * m_arr
                 e2t_r.append(_c(wm * np.cos(ang), dt))
                 e2t_i.append(_c(wm * np.sin(ang), dt))
-            c_offs, _, _ = to.canonical_list2_cone_tables(dim=self.dim)
+            c_offs = to.canonical_list2_cone_tables(dim=self.dim)[0]
             phi_re, phi_im = [], []
             for cid in range(2 * self.dim):
                 ax, offs = to.CONE_AXIS[cid], c_offs[cid]
@@ -366,20 +365,19 @@ class _HierarchicalLevelOperators:
                     (offs[:, 0], offs[:, 1], offs[:, 2]) if self.dim == 3
                     else (offs[:, 0], np.zeros_like(offs[:, 0]), offs[:, 1])
                 )
-                lm = np.asarray(rule.lam_mode_by_axis[ax], np.float64)
-                sm = np.asarray(rule.s_mode_by_axis[ax], np.float64)
-                pm = np.asarray(rule.phi_mode_by_axis[ax], np.float64)
-                dec = np.exp(-dp[:, None] * sm[None])
-                ph = lm[None] * (du[:, None] * np.cos(pm) + dv[:, None] * np.sin(pm))
+                dec = np.exp(-dp[:, None] * np.asarray(rule.s_mode_by_axis[ax], np.float64)[None])  # noqa: E501
+                ku = np.asarray(rule.k_u_by_axis[ax], np.float64)[None]
+                kv = np.asarray(rule.k_v_by_axis[ax], np.float64)[None]
+                ph = du[:, None] * ku + dv[:, None] * kv
                 phi_re.append(_c(dec * np.cos(ph), dt))
                 phi_im.append(_c(dec * np.sin(ph), dt))
-            wf = (None, *(_c(sw[i], dt) for i in range(self.dim - 1)))
-            wi = (None, *(_c(sw[i].T, dt) for i in range(self.dim - 1)))
             data = {
                 "ops": ops, "n_gamma": n_g, "n_rad": n_r, "n_m": n_m, "n_lam": n_lam,
-                "n_f": n_f, "w_fwd": wf, "w_inv": wi, "c2f_t": _c(c2f.T, dt),
-                "f2c_t": _c(f2c.T, dt), "lam_jsm": _c(lam_jsm, dt),
-                "s_r": _c(ops.s_rho, dt),
+                "n_f": n_f,
+                "w_fwd": (None, *(_c(sw[i], dt) for i in range(self.dim - 1))),
+                "w_inv": (None, *(_c(sw[i].T, dt) for i in range(self.dim - 1))),
+                "c2f_t": _c(c2f.T, dt), "f2c_t": _c(f2c.T, dt),
+                "lam_jsm": _c(lam_jsm, dt), "s_r": _c(ops.s_rho, dt),
                 "lam_ch": _c(np.concatenate([lam_jsm, lam_jsm], 2), dt),
                 "ev_m": ev_m, "od_m": od_m, "ev_ch": ev_ch, "od_ch": od_ch,
                 "t2e_re": tuple(t2e_r), "t2e_im": tuple(t2e_i),
@@ -395,44 +393,36 @@ class _HierarchicalLevelOperators:
 
     _get_exp_ops = _get_taylor_ops = _get_m2l_ops
 
-    def _run_e2e(
-        self, w_re: np.ndarray, w_im: np.ndarray, phi_re: np.ndarray,
-        phi_im: np.ndarray, csr: _ConeCSRChunk, n_tgt: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        vr = np.zeros((n_tgt, int(w_re.shape[1])), dtype=self.dtype)
-        vi = np.zeros_like(vr)
-        if not csr.n_pairs or not n_tgt:
-            return vr, vi
-        if self.use_native_c:
-            from volumential.fmm._exp_m2l_native_c import _run_exp_e2e_csr_native_c
-
-            _run_exp_e2e_csr_native_c(
-                w_re, w_im, phi_re, phi_im, csr.starts, csr.sbox, csr.cid,
-                vr, vi, use_fp16_storage=False,
-            )
-            return vr, vi
-        t_ids = np.repeat(np.arange(n_tgt, dtype=np.int32), np.diff(csr.starts))
-        for p0 in range(0, csr.n_pairs, 4096):
-            sl = slice(p0, min(csr.n_pairs, p0 + 4096))
-            ts, ss, cs = t_ids[sl], csr.sbox[sl], csr.cid[sl]
-            wr, wi, pr, pi = w_re[ss], w_im[ss], phi_re[cs], phi_im[cs]
-            np.add.at(vr, ts, pr * wr - pi * wi)
-            np.add.at(vi, ts, pr * wi + pi * wr)
-        return vr, vi
-
     def _m2e_e2e(
         self, cr: np.ndarray, ne: int, rsl: list[slice], ch_re: np.ndarray,
         ch_im: np.ndarray, az_r: np.ndarray, az_i: np.ndarray,
         phi_r: np.ndarray, phi_i: np.ndarray, csr: _ConeCSRChunk, n_t: int,
     ) -> tuple[np.ndarray, np.ndarray]:
-        wr = np.zeros((cr.shape[0], ne), self.dtype)
-        wm = np.zeros_like(wr)
+        wr, wm = np.zeros((cr.shape[0], ne), self.dtype), np.zeros((cr.shape[0], ne), self.dtype)  # noqa: E501
         for j, sl in enumerate(rsl):
             if sl.start < sl.stop:
                 wr[:, sl] = cr[:, j, ch_re] @ az_r[sl].T
                 if ch_im.size:
                     wm[:, sl] = cr[:, j, ch_im] @ az_i[sl].T
-        return self._run_e2e(wr, wm, phi_r, phi_i, csr, n_t)
+        vr, vi = np.zeros((n_t, ne), self.dtype), np.zeros((n_t, ne), self.dtype)
+        if not csr.n_pairs or not n_t:
+            return vr, vi
+        if self.use_native_c:
+            from volumential.fmm._exp_m2l_native_c import _run_exp_e2e_csr_native_c
+
+            _run_exp_e2e_csr_native_c(
+                wr, wm, phi_r, phi_i, csr.starts, csr.sbox, csr.cid, vr, vi,
+                use_fp16_storage=False,
+            )
+            return vr, vi
+        t_ids = np.repeat(np.arange(n_t, dtype=np.int32), np.diff(csr.starts))
+        for p0 in range(0, csr.n_pairs, 4096):
+            sl = slice(p0, min(csr.n_pairs, p0 + 4096))
+            ts, ss, cs = t_ids[sl], csr.sbox[sl], csr.cid[sl]
+            w_r, w_i, p_r, p_i = wr[ss], wm[ss], phi_r[cs], phi_i[cs]
+            np.add.at(vr, ts, p_r * w_r - p_i * w_i)
+            np.add.at(vi, ts, p_r * w_i + p_i * w_r)
+        return vr, vi
 
     def apply_m2l_brick(
         self, mp_src: np.ndarray, cone_csrs: tuple[_ConeCSRChunk, ...],
@@ -455,8 +445,7 @@ class _HierarchicalLevelOperators:
                 c_p = (mp_f @ op["rad_pos"]).reshape((n_s, n_l, n_c))
                 c_n = (mp_f @ op["rad_neg"]).reshape((n_s, n_l, n_c))
                 ne = int(op["rule"].mode_counts_by_axis[ax])
-                ch_r, ch_i = op["ch_re"], op["ch_im"]
-                az_r, az_i = op["az_re"][ax], op["az_im"][ax]
+                ch_r, ch_i, az_r, az_i = op["ch_re"], op["ch_im"], op["az_re"][ax], op["az_im"][ax]  # noqa: E501
                 drs = [np.zeros((n_t, n_l, n_c), self.dtype) for _ in range(2)]
             else:
                 ng, nr, nm, nl = op["n_gamma"], op["n_rad"], op["n_m"], op["n_lam"]
@@ -466,8 +455,7 @@ class _HierarchicalLevelOperators:
                 g1 = np.einsum("brc,jrc->bjc", fb[:, 1], op["lam_ch"], optimize=True)
                 c_p, c_n = g0 + sr[None, :, None] * g1, g0 - sr[None, :, None] * g1
                 ne = int(op["ops"].rule.mode_counts_by_axis[ax])
-                ch_r, ch_i = op["ev_ch"], op["od_ch"]
-                az_r, az_i = op["t2e_re"][ax], op["t2e_im"][ax]
+                ch_r, ch_i, az_r, az_i = op["ev_ch"], op["od_ch"], op["t2e_re"][ax], op["t2e_im"][ax]  # noqa: E501
                 drs = [np.zeros((n_t, 2, nl, nm), self.dtype) for _ in range(2)]
             for idx, (cid, cr, act) in enumerate(((cp, c_p, hp), (cn, c_n, hn))):
                 if not act:
@@ -517,13 +505,13 @@ class _HierarchicalLevelOperators:
             mp0, ar = mp_src[:, 0], np.arange(n_t, dtype=np.int32)
             for c in cone_csrs:
                 if c.n_pairs > 0:
-                    ti = np.repeat(ar, np.diff(c.starts))
-                    np.add.at(loc_tgt[:, 0], ti, csc * mp0[c.sbox])
+                    np.add.at(
+                        loc_tgt[:, 0], np.repeat(ar, np.diff(c.starts)), csc * mp0[c.sbox]  # noqa: E501
+                    )
 
 
 def _event_elapsed_ms_ooc(ev: Any) -> float | None:
     return _event_elapsed_ms(ev, wait=True)
-
 
 def measure_opencl_m2l_ring_overlap(
     queue: Any, *, brick_side: int = 8, n_bricks: int = 12, order: int = 8,
@@ -547,16 +535,12 @@ def measure_opencl_m2l_ring_overlap(
         queue, profile=True, fresh_compute_queue=True
     )
     b_l = float(root_extent) * (0.5 ** int(level))
-    o = em._upload_level_m2l_ops(
-        qc, int(order), b_l, float(kappa), float(tol), dt, {}
-    )
+    o = em._upload_level_m2l_ops(qc, int(order), b_l, float(kappa), float(tol), dt, {})  # noqa: E501
     n_sh, n_ch, n_lam = int(o.n_sh), int(o.n_ch), int(o.n_lam)
-    inv_b = dt.type(1.0 / (4.0 * math.pi * b_l))
-    spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
+    inv_b, spec_3 = dt.type(1.0 / (4.0 * math.pi * b_l)), (("T_val", dt), ("T_mat", dt), ("T_out", dt))  # noqa: E501
     s2 = side + 2 * r
-    in_o = np.all((fg := np.mgrid[0:s2, 0:s2, 0:s2].reshape(3, -1).T.astype(
-        np.int64
-    )) >= r, 1) & np.all(fg < r + side, 1)
+    fg = np.mgrid[0:s2, 0:s2, 0:s2].reshape(3, -1).T.astype(np.int64)
+    in_o = np.all(fg >= r, 1) & np.all(fg < r + side, 1)
     own_g, hal_g = fg[in_o], fg[~in_o]
     src_g = np.concatenate([own_g, hal_g], axis=0)
     n_tgt, n_hal, n_src = own_g.shape[0], hal_g.shape[0], src_g.shape[0]
@@ -595,29 +579,19 @@ def measure_opencl_m2l_ring_overlap(
         "sh_to_ch": o.sh_to_ch_dev, "sh_z_par": o.sh_z_par_dev, "inv_box_ext": inv_b,
     }
     comp_e, rec = [], [False]
-    w_ow = em._exp_wigner_rotate_overwrite_schedule
-    w_ac = em._exp_wigner_rotate_acc_schedule
 
     class _M2LRunner:
         target = "opencl"
-
-        def launch(
-            self, q: Any, *, mp_dev: Any, loc_dev: Any, wait_for: Any = None
-        ) -> Any:
+        def launch(self, q: Any, *, mp_dev: Any, loc_dev: Any, wait_for: Any = None):
             ev = cl.enqueue_marker(q, wait_for=list(wait_for or ()) or None)
-
             def _r(sc: Any, n0: int, n1: int, kw: dict[str, Any]) -> None:
                 nonlocal ev
                 ev = em._launch_2d(sc, q, "auto", n0, n1, spec_3, kw, wait_for=[ev])
                 if rec[0]:
                     comp_e.append(ev)
-
             def _z(b: Any) -> None:
                 nonlocal ev
-                ev = cl.enqueue_fill_buffer(
-                    q, b.data, np.uint8(0), 0, b.nbytes, wait_for=[ev]
-                )
-
+                ev = cl.enqueue_fill_buffer(q, b.data, np.uint8(0), 0, b.nbytes, wait_for=[ev])  # noqa: E501
             written = False
             for ax in range(3):
                 cp, cn = 2 * ax, 2 * ax + 1
@@ -626,7 +600,7 @@ def measure_opencl_m2l_ring_overlap(
                     continue
                 mp_f = mp_dev
                 if ax > 0:
-                    _r(w_ow, n_sh, n_src, {
+                    _r(em._exp_wigner_rotate_overwrite_schedule, n_sh, n_src, {
                         "inp": mp_dev, "w_val": w_fwd[ax], "w_col": o.w_col_dev,
                         "out": rot_s,
                     })
@@ -658,10 +632,14 @@ def measure_opencl_m2l_ring_overlap(
                     e2l_kw | {"loc_out": loc_dev if ax == 0 else loc_r},
                 )
                 if ax > 0:
-                    _r(w_ac if written else w_ow, n_sh, n_tgt, {
-                        "inp": loc_r, "w_val": w_inv[ax], "w_col": o.w_col_dev,
-                        "out": loc_dev,
-                    })
+                    _r(
+                        em._exp_wigner_rotate_acc_schedule if written
+                        else em._exp_wigner_rotate_overwrite_schedule,
+                        n_sh, n_tgt, {
+                            "inp": loc_r, "w_val": w_inv[ax], "w_col": o.w_col_dev,
+                            "out": loc_dev,
+                        },
+                    )
                 written = True
             if not written:
                 _z(loc_dev)

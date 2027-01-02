@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import time
 import weakref
-from dataclasses import asdict, dataclass, field as dataclass_field
+from dataclasses import asdict, dataclass, field as dataclass_field, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -47,12 +47,14 @@ type _L3Pair = tuple[list[Any], list[NativeSepSmallerLevelInfo]]
 type _OocCacheVal = tuple[
     SubtreeChunkPlan, list[tuple[np.ndarray, np.ndarray]], OutOfCoreSubtreeDriver
 ]
-
-
-def _csr_prop(slot: str, tkey: str, pref: str, qn: str, idx: int, doc: str):
-    return property(
-        lambda s: s._ensure_pair_csr(slot, tkey, pref, qn)[idx], doc=doc
-    )
+_CSR_SPEC = {
+    "l1": ("_l1_csr", "target_boxes", "list1", "query_list1_pairs"),
+    "l2": ("_l2_csr", "target_or_target_parent_boxes", "list2", "query_list2_pairs"),
+    "l4": ("_l4_csr", "target_or_target_parent_boxes", "list4", "query_list4_pairs"),
+}
+_csr_prop = lambda key, idx, doc: property(  # noqa: E731
+    lambda s: s._ensure_pair_csr(*_CSR_SPEC[key])[idx], doc=doc
+)
 
 
 @dataclass(frozen=True)
@@ -70,11 +72,9 @@ class NativeSepSmallerLevelInfo:
             self.count, fn(self.starts), fn(self.lists),
             self.num_nonempty_lists, fn(self.nonempty_indices),
         )
-
     def get(self, queue: cl.CommandQueue | None = None) -> NativeSepSmallerLevelInfo:
         """Return a host NumPy copy of this per-level List 3 descriptor."""
         return self._map(lambda a: _to_host_np(a, queue))
-
     def to_device(self, queue: cl.CommandQueue) -> NativeSepSmallerLevelInfo:
         """Upload this per-level List 3 descriptor to *queue*."""
         return self.get(queue)._map(lambda a: _to_dev_if_queue(a, queue))
@@ -83,10 +83,19 @@ class NativeSepSmallerLevelInfo:
 def _list3_nbytes(tb: list[Any], inf: list[NativeSepSmallerLevelInfo]) -> int:
     return sum(_array_nbytes(a) for a in tb) + sum(
         _array_nbytes(i.starts) + _array_nbytes(i.lists)
-        + _array_nbytes(i.nonempty_indices)
-        for i in inf
+        + _array_nbytes(i.nonempty_indices) for i in inf
     )
 
+def _upload_list3(
+    tb_h: list[np.ndarray], inf_h: list[NativeSepSmallerLevelInfo],
+    queue: cl.CommandQueue | None,
+) -> _L3Pair:
+    if queue is None:
+        return list(tb_h), inf_h
+    return (
+        [_to_dev_if_queue(a, queue) for a in tb_h],
+        [i.to_device(queue) for i in inf_h],
+    )
 
 def _build_list3_by_level_host(
     tboxes_l3: np.ndarray, sboxes_l3: np.ndarray, target_boxes_host: np.ndarray,
@@ -97,8 +106,7 @@ def _build_list3_by_level_host(
     if tboxes_l3.size > 0:
         v = tgt_idx[tboxes_l3] >= 0
         tboxes_l3, sboxes_l3 = tboxes_l3[v], sboxes_l3[v]
-    tb_lev: list[np.ndarray] = []
-    inf_lev: list[NativeSepSmallerLevelInfo] = []
+    tb_lev, inf_lev = [], []
     e32, zst = np.empty(0, np.int32), np.zeros(1, np.int32)
     s_levs = box_levels[sboxes_l3] if sboxes_l3.size > 0 else e32
     max_i32 = np.iinfo(np.int32).max
@@ -115,8 +123,9 @@ def _build_list3_by_level_host(
         s_s = np.ascontiguousarray(sl[order], np.int32)
         upos, cnts = np.unique(tp[order], return_counts=True)
         up = np.ascontiguousarray(upos, np.int32)
-        st_dt = np.int32 if int(cnts.sum()) <= max_i32 else np.int64
-        st = np.zeros(up.size + 1, dtype=st_dt)
+        st = np.zeros(
+            up.size + 1, dtype=np.int32 if int(cnts.sum()) <= max_i32 else np.int64
+        )
         np.cumsum(cnts, out=st[1:])
         tb_lev.append(np.ascontiguousarray(target_boxes_host[up], np.int32))
         inf_lev.append(
@@ -143,8 +152,7 @@ class NativeTranslationClassesInfo:
             _array_nbytes(s.from_sep_siblings_translation_classes)
             + _array_nbytes(s.from_sep_siblings_translation_class_to_distance_vector)
             + _array_nbytes(s.from_sep_siblings_translation_classes_level_starts)
-        ),
-        doc="Total byte footprint of translation-class arrays.",
+        ), doc="Total byte footprint of translation-class arrays.",
     )
 
 
@@ -185,39 +193,28 @@ class NativeTraversalAdapter:
             if structural_host is None else structural_host
         )
         self._structural_host = sh
-        up = lambda k: _to_dev_if_queue(sh[k], queue)  # noqa: E731
-        self.source_boxes, self.level_start_source_box_nrs = (
-            up("source_boxes"), up("level_start_source_box_nrs")
-        )
-        self.source_parent_boxes, self.level_start_source_parent_box_nrs = (
-            up("source_parent_boxes"), up("level_start_source_parent_box_nrs")
-        )
         same_st = sh["target_boxes"] is sh["source_boxes"]
-        self.target_boxes = self.source_boxes if same_st else up("target_boxes")
-        self.level_start_target_box_nrs = (
-            self.level_start_source_box_nrs if same_st
-            else up("level_start_target_box_nrs")
-        )
-        self.target_or_target_parent_boxes = up("target_or_target_parent_boxes")
-        self.level_start_target_or_target_parent_box_nrs = up(
-            "level_start_target_or_target_parent_box_nrs"
-        )
+        for k, v in sh.items():
+            if not (same_st and k in ("target_boxes", "level_start_target_box_nrs")):
+                setattr(self, k, _to_dev_if_queue(v, queue))
+        if same_st:
+            self.target_boxes = self.source_boxes
+            self.level_start_target_box_nrs = self.level_start_source_box_nrs
         self.from_sep_close_smaller_starts = self.from_sep_close_smaller_lists = None
         self.from_sep_close_bigger_starts = self.from_sep_close_bigger_lists = None
-        self._l1_csr: tuple[Any, Any] | None = None
-        self._l2_csr: tuple[Any, Any] | None = None
+        self._l1_csr = self._l2_csr = self._l4_csr = None
         self._l3_data: _L3Pair | None = None
-        self._l4_csr: tuple[Any, Any] | None = None
         self._materialized_csr_bytes = 0
         self._tc_cache: weakref.WeakKeyDictionary[
             Any, NativeTranslationClassesInfo
         ] = weakref.WeakKeyDictionary()
         self._tc_host_cache: NativeTranslationClassesInfo | None = None
         if plan.resolved_mode == "explicit_csr" and plan.explicit_csr is not None:
-            self._ensure_l1_csr()
-            self._ensure_l2_csr()
-            self._ensure_l3_data()
-            self._ensure_l4_csr()
+            for fn in (
+                self._ensure_l1_csr, self._ensure_l2_csr,
+                self._ensure_l3_data, self._ensure_l4_csr,
+            ):
+                fn()
 
     requested_mode = property(lambda s: s.plan.requested_mode, doc="Requested mode.")
     resolved_mode = property(lambda s: s.plan.resolved_mode, doc="Resolved mode.")
@@ -253,31 +250,21 @@ class NativeTraversalAdapter:
             return cached
         th, ecsr = self._structural_host[tkey], self.plan.explicit_csr
         if ecsr is not None and np.array_equal(getattr(ecsr, f"{pref}_targets"), th):
-            st_h = getattr(ecsr, f"{pref}_starts")
-            ls_h = getattr(ecsr, f"{pref}_lists")
+            st_h, ls_h = getattr(ecsr, f"{pref}_starts"), getattr(ecsr, f"{pref}_lists")  # noqa: E501
         else:
             pt, ps = getattr(self.plan, qname)(queue=None)
             _, st_h, ls_h = _pairs_to_csr(th, pt, ps)
-        st = _to_dev_if_queue(st_h, self.queue)
-        ls = _to_dev_if_queue(ls_h, self.queue)
+        st, ls = _to_dev_if_queue(st_h, self.queue), _to_dev_if_queue(ls_h, self.queue)  # noqa: E501
         setattr(self, slot, (st, ls))
         self._materialized_csr_bytes += _array_nbytes(st) + _array_nbytes(ls)
         return st, ls
 
     def _ensure_l1_csr(self) -> tuple[Any, Any]:
-        return self._ensure_pair_csr(
-            "_l1_csr", "target_boxes", "list1", "query_list1_pairs"
-        )
-
+        return self._ensure_pair_csr(*_CSR_SPEC["l1"])
     def _ensure_l2_csr(self) -> tuple[Any, Any]:
-        return self._ensure_pair_csr(
-            "_l2_csr", "target_or_target_parent_boxes", "list2", "query_list2_pairs"
-        )
-
+        return self._ensure_pair_csr(*_CSR_SPEC["l2"])
     def _ensure_l4_csr(self) -> tuple[Any, Any]:
-        return self._ensure_pair_csr(
-            "_l4_csr", "target_or_target_parent_boxes", "list4", "query_list4_pairs"
-        )
+        return self._ensure_pair_csr(*_CSR_SPEC["l4"])
 
     def _ensure_l3_data(self) -> _L3Pair:
         if self._l3_data is not None:
@@ -287,40 +274,17 @@ class NativeTraversalAdapter:
             l3_t, l3_s, self._structural_host["target_boxes"],
             self.geometry.box_levels, self.geometry.n_boxes, self.nlevels,
         )
-        tb: list[Any] = (
-            [_to_dev_if_queue(a, self.queue) for a in tb_h]
-            if self.queue is not None else list(tb_h)
-        )
-        inf = (
-            [i.to_device(self.queue) for i in inf_h]
-            if self.queue is not None else inf_h
-        )
+        tb, inf = _upload_list3(tb_h, inf_h, self.queue)
         self._l3_data = (tb, inf)
         self._materialized_csr_bytes += _list3_nbytes(tb, inf)
         return self._l3_data
 
-    neighbor_source_boxes_starts = _csr_prop(
-        "_l1_csr", "target_boxes", "list1", "query_list1_pairs", 0, "List 1 starts."
-    )
-    neighbor_source_boxes_lists = _csr_prop(
-        "_l1_csr", "target_boxes", "list1", "query_list1_pairs", 1, "List 1 lists."
-    )
-    from_sep_siblings_starts = _csr_prop(
-        "_l2_csr", "target_or_target_parent_boxes", "list2", "query_list2_pairs",
-        0, "List 2 starts.",
-    )
-    from_sep_siblings_lists = _csr_prop(
-        "_l2_csr", "target_or_target_parent_boxes", "list2", "query_list2_pairs",
-        1, "List 2 lists.",
-    )
-    from_sep_bigger_starts = _csr_prop(
-        "_l4_csr", "target_or_target_parent_boxes", "list4", "query_list4_pairs",
-        0, "List 4 starts.",
-    )
-    from_sep_bigger_lists = _csr_prop(
-        "_l4_csr", "target_or_target_parent_boxes", "list4", "query_list4_pairs",
-        1, "List 4 lists.",
-    )
+    neighbor_source_boxes_starts = _csr_prop("l1", 0, "List 1 starts.")
+    neighbor_source_boxes_lists = _csr_prop("l1", 1, "List 1 lists.")
+    from_sep_siblings_starts = _csr_prop("l2", 0, "List 2 starts.")
+    from_sep_siblings_lists = _csr_prop("l2", 1, "List 2 lists.")
+    from_sep_bigger_starts = _csr_prop("l4", 0, "List 4 starts.")
+    from_sep_bigger_lists = _csr_prop("l4", 1, "List 4 lists.")
     target_boxes_sep_smaller_by_source_level = property(
         lambda s: s._ensure_l3_data()[0], doc="List 3 target boxes by level."
     )
@@ -362,17 +326,14 @@ class NativeTraversalAdapter:
             with contextlib.suppress(TypeError):
                 if (cached := self._tc_cache.get(q.context)) is not None:
                     return cached
-
         geom, nlev = self.geometry, self.nlevels
         offs, _ = _canonical_list2_offsets(geom.dim)
         n_c = int(offs.shape[0])
         ls_t = self._structural_host["level_start_target_or_target_parent_box_nrs"]
-        tc_ls = np.zeros(nlev + 1, dtype=np.int32)
-        dblocks: list[np.ndarray] = []
+        tc_ls, dblocks = np.zeros(nlev + 1, dtype=np.int32), []
         for lv in range(nlev):
             if lv >= 2 and int(ls_t[lv + 1] - ls_t[lv]) > 0:
-                ext = geom.root_extent * (0.5**lv)
-                dblocks.append(offs.T.astype(np.float64) * ext)
+                dblocks.append(offs.T.astype(np.float64) * (geom.root_extent * 0.5**lv))  # noqa: E501
                 tc_ls[lv + 1] = tc_ls[lv] + n_c
             else:
                 tc_ls[lv + 1] = tc_ls[lv]
@@ -465,8 +426,7 @@ class NativeFMMPlan:
     @property
     def memory_report(self) -> NativeFMMMemoryReport:
         """Return current resident and peak-stage interaction-list memory report."""
-        tr = self.traversal_plan.memory_report
-        res = self.traversal.resident_interaction_list_bytes
+        tr, res = self.traversal_plan.memory_report, self.traversal.resident_interaction_list_bytes  # noqa: E501
         eb = int(tr.explicit_total_csr_bytes)
         return NativeFMMMemoryReport(
             self.requested_mode, self.resolved_mode, self.geometry.n_boxes,
@@ -498,7 +458,6 @@ def build_native_traversal(
     )
     return NativeTraversalAdapter(tree, plan, queue=queue)
 
-
 def _plan_auto_ooc_stream(
     geom: NativeTreeGeometry, plan: TraversalPlan, *, dofs_per_box: int,
     precision_bytes: int, max_vram_bytes: int | None = None,
@@ -506,13 +465,7 @@ def _plan_auto_ooc_stream(
     queue: cl.CommandQueue | None = None,
 ) -> tuple[SubtreeStreamConfig, SubtreeChunkPlan]:
     if ooc_config is not None:
-        cfg = SubtreeStreamConfig(
-            max_vram_bytes=ooc_config.max_vram_bytes,
-            n_ring_slots=ooc_config.n_ring_slots,
-            use_memmap=ooc_config.use_memmap, memmap_dir=ooc_config.memmap_dir,
-            precision_bytes=precision_bytes,
-            min_boxes_per_chunk=ooc_config.min_boxes_per_chunk,
-        )
+        cfg = replace(ooc_config, precision_bytes=precision_bytes)
     else:
         nl, bpb = geom.n_leaves, dofs_per_box * precision_bytes
         cap = (
@@ -528,7 +481,6 @@ def _plan_auto_ooc_stream(
         geom, config=cfg, dofs_per_box=dofs_per_box, halo_scope="list1",
         traversal_plan=plan, queue=queue,
     )
-
 
 def build_native_fmm_plan(
     tree_or_adapter: Any, *, traversal_mode: NativeTraversalMode = "auto",
@@ -568,18 +520,13 @@ def build_native_fmm_plan(
             traversal_mode=traversal_mode, queue=queue, transform=transform,
             n_rhs_hint=n_rhs_hint, max_vram_bytes=max_vram_bytes,
         )
-
     geom, plan = adapter.geometry, adapter.plan
-    if m2l_chunk_boxes is not None:
-        chunk_m2l = max(1, int(m2l_chunk_boxes))
-    elif max_vram_bytes is not None:
-        avg_l2 = (6**geom.dim) - (3**geom.dim)
-        chunk_m2l = max(
-            16, min(4096, (int(max_vram_bytes) // 4) // max(1, 8 * (avg_l2 + 1)))
-        )
-    else:
-        chunk_m2l = 4096
-
+    chunk_m2l = (
+        max(1, int(m2l_chunk_boxes)) if m2l_chunk_boxes is not None
+        else max(16, min(4096, (int(max_vram_bytes) // 4) // max(
+            1, 8 * ((6**geom.dim) - (3**geom.dim) + 1)
+        ))) if max_vram_bytes is not None else 4096
+    )
     ooc_plan, res_cfg = None, ooc_config
     if out_of_core or ooc_config is not None:
         nl = geom.n_leaves
@@ -603,12 +550,10 @@ def build_native_fmm_plan(
             geom, plan, dofs_per_box=dofs_per_box, precision_bytes=ooc_pb,
             max_vram_bytes=max_vram_bytes, ooc_config=ooc_config, queue=queue,
         )
-
     return NativeFMMPlan(
         adapter, plan, geom, bool(out_of_core or ooc_config is not None),
         ooc_plan, res_cfg, chunk_m2l, time.perf_counter() - t0,
     )
-
 
 def _populate_memory_stats(
     memory_stats: dict[str, Any], native_plan: NativeFMMPlan

@@ -44,10 +44,8 @@ _PLAIN = (bool, int, float, complex, str, np.generic, np.dtype, MethodType)
 
 
 def _stage_scratch_pool() -> HostScratchPool:
-    pool: HostScratchPool | None = getattr(_STAGE_SCRATCH_TLS, "pool", None)
-    if pool is None:
-        pool = HostScratchPool()
-        _STAGE_SCRATCH_TLS.pool = pool
+    if (pool := getattr(_STAGE_SCRATCH_TLS, "pool", None)) is None:
+        pool = _STAGE_SCRATCH_TLS.pool = HostScratchPool()
         with _CACHE_LOCK:
             _STAGE_SCRATCH_POOLS.add(pool)
     return pool
@@ -55,8 +53,7 @@ def _stage_scratch_pool() -> HostScratchPool:
 
 @contextlib.contextmanager
 def _with_volumential_cache_dir() -> Iterator[None]:
-    override = os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")
-    if not override:
+    if not (override := os.environ.get("VOLUMENTIAL_NATIVE_C_CACHE_DIR")):
         yield
         return
     with _ENV_LOCK:
@@ -78,15 +75,9 @@ def normalize_cpu_backend(
     if backend is None:
         return "loopty-c" if use_native_c else "opencl"
     if not isinstance(backend, str):
-        raise TypeError(
-            f"backend must be a string or None, got {type(backend).__name__}"
-        )
-    norm = backend.strip().lower()
-    if norm not in VALID_CPU_BACKENDS:
-        raise ValueError(
-            f"unknown backend={backend!r}; expected one of "
-            f"{sorted(VALID_CPU_BACKENDS)}"
-        )
+        raise TypeError(f"backend must be str or None, got {type(backend).__name__}")
+    if (norm := backend.strip().lower()) not in VALID_CPU_BACKENDS:
+        raise ValueError(f"unknown backend={backend!r}; expected opencl/loopty-c")
     if use_native_c and norm != "loopty-c":
         raise ValueError(
             f"conflicting options: backend={backend!r} with use_native_c=True"
@@ -119,10 +110,7 @@ def native_c_cache_dir() -> Path:
     else:
         root = _loopty_disk_cache.cache_root()
         uid = getattr(os, "getuid", lambda: 0)()
-        base = (
-            root if root is not None
-            else Path(tempfile.gettempdir()) / f"volumential_native_c_{uid}"
-        )
+        base = root or Path(tempfile.gettempdir()) / f"volumential_native_c_{uid}"
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -166,7 +154,7 @@ class NativeCKernel:
             bound = self._inner.bind(*args, **kwargs)
             return bound
         finally:
-            owners: tuple[Any, ...] = (
+            owners = (
                 self._inner,
                 getattr(bound, "_kernel", None) if bound is not None else None,
                 *getattr(self._inner, "_variants", {}).values(),
@@ -204,14 +192,11 @@ class NativeCKernel:
                 continue
             raw = arr if isinstance(arr, np.ndarray) else np.asarray(arr)
             if (
-                raw.dtype.kind in ("i", "u")
-                and raw.dtype.itemsize > exp_dt.itemsize
-                and raw.size > 0
-                and (int(raw.min()) < lo or int(raw.max()) > hi)
+                raw.dtype.kind in ("i", "u") and raw.dtype.itemsize > exp_dt.itemsize
+                and raw.size > 0 and (int(raw.min()) < lo or int(raw.max()) > hi)
             ):
                 raise OverflowError(
-                    f"{label} of {self._inner.name} exceeds "
-                    f"{exp_dt} range [{lo}, {hi}]"
+                    f"{label} of {self._inner.name} exceeds {exp_dt} [{lo}, {hi}]"
                 )
 
     @property
@@ -254,8 +239,7 @@ class NativeCKernel:
 def _wrap_native_c_kernel(inner: _loopty_nc.NativeCKernel) -> NativeCKernel:
     key = (inner.so_path, inner.name, inner.compile_flags, inner._term_param_names)
     with _CACHE_LOCK:
-        wrapped = _COMPILED_BY_KEY.get(key)
-        if wrapped is None:
+        if (wrapped := _COMPILED_BY_KEY.get(key)) is None:
             wrapped = _COMPILED_BY_KEY[key] = NativeCKernel(inner)
         return wrapped
 
@@ -266,8 +250,7 @@ def compile_native_c_schedule(
     backend: NativeCBackendKind = "loopy",
 ) -> NativeCKernel:
     """Compile a checked Loopty ``target='c'`` :class:`~loopty.Schedule`."""
-    caps = probe_c_compiler(explicit_cc)
-    if caps is None:
+    if (caps := probe_c_compiler(explicit_cc)) is None:
         raise NativeCUnavailableError(_NO_CC_MSG)
     with _with_volumential_cache_dir():
         inner = _loopty_nc.compile_native_c(
@@ -283,8 +266,7 @@ def compile_native_c_kernel(
     explicit_cc: str | None = None, kept_only: bool = False,
 ) -> NativeCKernel:
     """Compile a :class:`~loopty.Kernel` via Loopty's persistent ``compile_c``."""
-    cc = find_c_compiler(explicit_cc)
-    if cc is None:
+    if (cc := find_c_compiler(explicit_cc)) is None:
         raise NativeCUnavailableError(_NO_CC_MSG)
     with _with_volumential_cache_dir():
         inner = kern.compile_c(
@@ -314,9 +296,8 @@ def _cached_kernel(
     cache_key: tuple[Any, ...], factory: Callable[[], NativeCKernel]
 ) -> NativeCKernel:
     with _CACHE_LOCK:
-        existing = _SCHEDULE_KERNEL_CACHE.get(cache_key)
-    if existing is not None:
-        return existing
+        if (existing := _SCHEDULE_KERNEL_CACHE.get(cache_key)) is not None:
+            return existing
     compiled = factory()
     with _CACHE_LOCK:
         _SCHEDULE_KERNEL_CACHE[cache_key] = compiled
@@ -369,8 +350,7 @@ def _bind_fixed(kern: NativeCKernel, kwargs: dict[str, Any]) -> Callable[[], Non
 def _layout(val: Any) -> Any:
     if isinstance(val, np.ndarray):
         return (
-            val.__array_interface__["data"][0],
-            val.shape, val.strides, val.dtype,
+            val.__array_interface__["data"][0], val.shape, val.strides, val.dtype
         )
     if isinstance(val, Rows):
         return (_layout(val.values), _layout(val.offsets))
@@ -427,13 +407,9 @@ class _Recording(DirectCalls):
         self.complete, self.in_step = True, False
 
     def on(self, kern: NativeCKernel) -> Callable[..., None]:
-        def call(**kwargs: Any) -> None:
-            if self.complete:
-                self._step(_bind_fixed(kern, kwargs))
-            else:
-                kern(**kwargs)
-
-        return call
+        return lambda **kw: (
+            self._step(_bind_fixed(kern, kw)) if self.complete else kern(**kw)
+        )
 
     def zero(self, arr: np.ndarray) -> None:
         if arr.nbytes < _PARALLEL_ZERO_BYTES or not _whole_u64(arr):
@@ -486,8 +462,7 @@ class BoundCalls:
 
 def keep_pool(pool: HostScratchPool) -> HostScratchPool:
     """Register *pool* with the active :class:`SolverCalls` context if present."""
-    calls: SolverCalls | None = getattr(_KEEPING, "calls", None)
-    if calls is not None:
+    if (calls := getattr(_KEEPING, "calls", None)) is not None:
         calls._pools.add(pool)
     return pool
 
@@ -499,8 +474,9 @@ def temporary_for(
     calls: SolverCalls | None = getattr(_KEEPING, "calls", None)
     if calls is None or not calls._owns(source):
         return np.empty(shape, dtype=dtype)
-    addr = source.__array_interface__["data"][0]
-    return calls.empty(f"{name} from {addr}", shape, dtype)
+    return calls.empty(
+        f"{name} from {source.__array_interface__['data'][0]}", shape, dtype
+    )
 
 
 def packed(source: np.ndarray, dtype: Any = None) -> np.ndarray:
@@ -521,8 +497,7 @@ class SolverCalls:
     def __init__(self, *, enabled: bool = True) -> None:
         self.enabled, self._lock = enabled, threading.RLock()
         self._thread: int | None = None
-        self._n_solve = 0
-        self.scratch = HostScratchPool()
+        self._n_solve, self.scratch = 0, HostScratchPool()
         self._pools: WeakSet[HostScratchPool] = WeakSet([self.scratch])
         self._adopted: list[ref[np.ndarray]] = []
         self._stages: dict[Any, BoundCalls] = {}
@@ -533,8 +508,7 @@ class SolverCalls:
 
     def new_pool(self) -> HostScratchPool:
         """Return a scratch pool whose buffers stay bound across solves."""
-        pool = HostScratchPool()
-        self._pools.add(pool)
+        self._pools.add(pool := HostScratchPool())
         return pool
 
     def adopt(self, arrays: Iterable[np.ndarray]) -> None:
@@ -557,6 +531,8 @@ class SolverCalls:
                 yield
                 return
             outer = self._thread, getattr(_KEEPING, "calls", None)
+            # Nested finally guarantees restoration even if an interrupt hits
+            # the inner finally line before the tuple unpack executes.
             try:
                 try:
                     self._thread = threading.get_ident()
@@ -640,8 +616,7 @@ class SolverCalls:
         if key is None:
             kern.call_once(**kwargs)
             return
-        kept = self._calls.get(key)
-        if kept is None:
+        if (kept := self._calls.get(key)) is None:
             if not all(self._owns(kwargs[n]) for n in kern.written & kwargs.keys()):
                 kern.call_once(**kwargs)
                 return
@@ -657,11 +632,11 @@ class SolverCalls:
 
 from volumential._runtime.native_c_backend._ops import (  # noqa: E402
     _PARALLEL_ZERO_BYTES,
-    _contract_axis_native_c_kernel,
-    _gather_leaf_particles_native_c_kernel,
-    _tensor_contract_2d_stage_native_c_kernel,
-    _tensor_contract_3d_stage_native_c_kernel,
-    _transpose_2d_native_c_kernel,
+    _contract_axis_native_c_kernel,  # noqa: F401
+    _gather_leaf_particles_native_c_kernel,  # noqa: F401
+    _tensor_contract_2d_stage_native_c_kernel,  # noqa: F401
+    _tensor_contract_3d_stage_native_c_kernel,  # noqa: F401
+    _transpose_2d_native_c_kernel,  # noqa: F401
     _whole_u64,
     _zero_u64_native_c_kernel,
     contract_axis_native_c,
@@ -705,15 +680,9 @@ __all__ = [
 ]
 
 for _n in __all__:
-    _o = globals().get(_n)
-    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
+    if (_o := globals().get(_n)) is not None and getattr(
+        _o, "__module__", ""
+    ).startswith(f"{__name__}."):
         with contextlib.suppress(AttributeError, TypeError):
             _o.__module__ = __name__
 del _n, _o
-_PRIV = (
-    _contract_axis_native_c_kernel,
-    _tensor_contract_2d_stage_native_c_kernel,
-    _tensor_contract_3d_stage_native_c_kernel,
-    _gather_leaf_particles_native_c_kernel, _transpose_2d_native_c_kernel,
-)
-del _PRIV

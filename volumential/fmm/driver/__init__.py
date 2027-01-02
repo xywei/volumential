@@ -22,9 +22,6 @@ from volumential.fmm.driver._helpers import (
     _add_obj_arrays as _add_obj_arrays,
     _apply_extent_close_lists as _apply_extent_close_lists,
     _as_obj_array as _as_obj_array,
-    _axes_allclose as _axes_allclose,
-    _build_inverse_user_permutation as _build_inverse_user_permutation,
-    _cast_source_field_dtype as _cast_source_field_dtype,
     _CombinedTimingFuture as _CombinedTimingFuture,
     _consume_stage_zero as _consume_stage_zero,
     _contains_nonfinite as _contains_nonfinite,
@@ -34,7 +31,6 @@ from volumential.fmm.driver._helpers import (
     _is_obj_array as _is_obj_array,
     _looks_like_coincident_source_target_setup as _looks_like_coincident_source_target_setup,  # noqa: E501
     _maybe_guard_coincident_source_target_tree as _maybe_guard_coincident_source_target_tree,  # noqa: E501
-    _normalize_matrix_source_fields as _normalize_matrix_source_fields,
     _normalize_source_fields as _normalize_source_fields,
     _require_pyopencl as _require_pyopencl,
 )
@@ -52,13 +48,11 @@ _COINCIDENT_TREE_WARNING_EMITTED = False
 type FMMArray = Any
 type BoxIndexArray = Any
 type StageResult = Any
-
 __all__ = [
     "BoxIndexArray", "ExpansionWranglerInterface", "FMMArray", "StageResult",
     "TreeIndependentDataForWranglerInterface", "WranglerProtocol",
     "drive_volume_fmm", "make_volume_fmm_wrangler",
 ]
-
 for _n in __all__:
     if (_o := globals().get(_n)) is not None and getattr(
         _o, "__module__", ""

@@ -15,11 +15,9 @@ X, W = leggauss(Q)
 UNIT_NODES = (X + 1) / 2
 PAD = 4
 
-
 def tensor_points(x: np.ndarray) -> np.ndarray:
     """Points of the tensor grid ``x * x * x``, last axis fastest."""
     return np.stack(np.meshgrid(x, x, x, indexing="ij"), -1).reshape(-1, 3)
-
 
 BOX_NODES = tensor_points(UNIT_NODES)
 
@@ -28,12 +26,9 @@ class UniformBoxes:
     """The boxes of a mesh, read from its nodes."""
 
     def __init__(self, nodes: np.ndarray) -> None:
-        nodes = np.asarray(nodes, dtype=np.float64)
+        nodes = np.asarray(nodes, np.float64)
         if nodes.ndim != 2 or nodes.shape[1] != 3 or len(nodes) % NODES_PER_BOX:
-            raise ValueError(
-                "nodes must have shape (n, 3) with 512 consecutive nodes per box; "
-                "only boxes of order 8 are supported"
-            )
+            raise ValueError("nodes must be (n, 3) with 512 nodes per order 8 box")
         by_box = nodes.reshape(-1, NODES_PER_BOX, 3)
         self.n_boxes = len(by_box)
         if self.n_boxes == 0:
@@ -49,20 +44,15 @@ class UniformBoxes:
                 "adaptive meshes are not supported yet"
             )
         self.lower = 0.5 * (lo + hi) - 0.5 * h
-        local = np.abs(
+        loc = np.abs(
             (by_box[0] - self.lower[0])[:, :, None] / h - UNIT_NODES
         ).argmin(2)
-        rank = (local[:, 0] * Q + local[:, 1]) * Q + local[:, 2]
+        rank = (loc[:, 0] * Q + loc[:, 1]) * Q + loc[:, 2]
         self.order = np.argsort(rank)
-        if (
-            len(np.unique(rank)) != NODES_PER_BOX
-            or np.abs(
-                by_box[:, self.order] - (self.lower[:, None] + h * BOX_NODES)
-            ).max() > 1e-9 * h
-        ):
-            raise ValueError(
-                "the nodes of a box must be the 8^3 Gauss-Legendre nodes"
-            )
+        if (len(np.unique(rank)) != NODES_PER_BOX or np.abs(
+            by_box[:, self.order] - (self.lower[:, None] + h * BOX_NODES)
+        ).max() > 1e-9 * h):
+            raise ValueError("box nodes must be the 8^3 Gauss-Legendre nodes")
         self.origin = self.lower.min(0)
         self.cell = np.rint((self.lower - self.origin) / h).astype(np.int64)
         if np.abs(self.lower - self.origin - h * self.cell).max() > 1e-8 * h:
@@ -71,9 +61,9 @@ class UniformBoxes:
     @cached_property
     def box_at(self) -> np.ndarray:
         """Number of the box in every cell of the grid, or -1, with a margin."""
-        box_at = np.full(self.cell.max(0) + 1 + 2 * PAD, -1, np.int64)
-        box_at[tuple((self.cell + PAD).T)] = np.arange(self.n_boxes)
-        return box_at
+        ba = np.full(self.cell.max(0) + 1 + 2 * PAD, -1, np.int64)
+        ba[tuple((self.cell + PAD).T)] = np.arange(self.n_boxes)
+        return ba
 
     def boxes_of(self, x: np.ndarray) -> np.ndarray:
         """Number of the box that holds each point, or -1."""
@@ -83,5 +73,5 @@ class UniformBoxes:
 
     def neighbours(self, boxes: np.ndarray, offsets: np.ndarray) -> np.ndarray:
         """Numbers of the boxes at *offsets* from *boxes*, or -1."""
-        coords = self.cell[boxes][:, None] + offsets[None] + PAD
-        return self.box_at[tuple(np.moveaxis(coords, 2, 0))]
+        c = self.cell[boxes][:, None] + offsets[None] + PAD
+        return self.box_at[tuple(np.moveaxis(c, 2, 0))]

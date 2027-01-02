@@ -19,6 +19,7 @@ from volumential.fmm.native_driver._helpers import (
     _encode_list2_edge_classes,
     _is_sumpy_preprocessed_m2l,
     _m2l_work_layout,
+    _map_rhs_pair,
     _require_pyopencl,
     _to_dev_if_queue,
     _to_host_np,
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
     import pyopencl as cl
 
     from volumential.fmm.driver import FMMArray
-
 
 def _query_list2_for_level(
     plan: TraversalPlan, totp_lev: np.ndarray, lev: int,
@@ -53,9 +53,7 @@ def _query_list2_for_level(
             np.ascontiguousarray(at[mask], np.int32),
             np.ascontiguousarray(as_[mask], np.int32), dtt_cache,
         )
-    tl, sl = plan._query_list2_morton_for_boxes(totp_lev, queue=None)
-    return tl, sl, dtt_cache
-
+    return (*plan._query_list2_morton_for_boxes(totp_lev, queue=None), dtt_cache)
 
 def _invalidate_m2l_tc_caches(wrangler: Any) -> None:
     if isinstance(inst := getattr(wrangler, "__dict__", None), dict):
@@ -66,7 +64,6 @@ def _invalidate_m2l_tc_caches(wrangler: Any) -> None:
                 inst.pop(a, None)
     if hasattr(wrangler, "_m2l_level_plan_cache"):
         wrangler._m2l_level_plan_cache = None
-
 
 @contextmanager
 def _with_native_tc(
@@ -89,7 +86,6 @@ def _with_native_tc(
             wrangler.translation_classes_data = orig
             _invalidate_m2l_tc_caches(wrangler)
 
-
 def _prepare_m2l_level(
     wrangler: Any, lev: int, *, use_real_layout: bool = False
 ) -> tuple[Any, ...] | None:
@@ -104,8 +100,7 @@ def _prepare_m2l_level(
         n_post = int(mt.postprocess_local_nexprs(lc_e, mp_e))
     pkw: dict[str, Any] = {}
     wrangler._add_m2l_precompute_kwargs(pkw, lev)
-    dep = pkw.get("m2l_translation_classes_dependent_data")
-    if dep is not None and dep.size == 0:
+    if (dep := pkw.get("m2l_translation_classes_dependent_data")) is not None and dep.size == 0:  # noqa: E501
         return None
     n_work, w_dt, m2l_kw, ifft_kw = (
         _m2l_work_layout(wrangler, n_post) if use_real_layout
@@ -120,7 +115,6 @@ def _prepare_m2l_level(
         wrangler.tree_indep.m2l_postprocess_local_kernel(ord_, ord_),
         wrangler.level_to_rscale(lev),
     )
-
 
 def _preproc_and_fft(
     wrangler: Any, actx: Any, pre_knl: Any, src_exp: Any, n_rows: int,
@@ -139,7 +133,6 @@ def _preproc_and_fft(
     del buf
     return fft_b
 
-
 def _gather_and_preproc(
     wrangler: Any, actx: Any, queue: Any, pre_knl: Any, src_view: Any,
     uniq_src: np.ndarray, cap: int, n_pre: int, pre_dt: np.dtype[Any],
@@ -157,7 +150,6 @@ def _gather_and_preproc(
     )
     del s_chk
     return out
-
 
 def _run_m2l_and_postprocess(
     wrangler: Any, actx: Any, queue: Any, m2l_knl: Any, post_knl: Any,
@@ -202,6 +194,56 @@ def _run_m2l_and_postprocess(
         del t_out, tr_d
     del loc_ifft
 
+def _run_chunked_sumpy_m2l_level(
+    wrangler: Any, actx: Any, queue: Any, sv: Any, sb: int, tv: Any, tb: int,
+    n_lb: int, n_tgts: int, n_pre: int, n_post: int, bpb: int, budget: int,
+    pre_dt: np.dtype[Any], use_fft: bool, pkw: dict[str, Any],
+    pre_k: Any, m2l_k: Any, post_k: Any, rscale: Any,
+    t_sl: Any, st_sl: Any, src_box_lists: Any,
+) -> None:
+    if n_lb * bpb <= budget:
+        pf = _preproc_and_fft(
+            wrangler, actx, pre_k, sv, n_lb, n_pre, pre_dt, rscale, use_fft
+        )
+        _run_m2l_and_postprocess(
+            wrangler, actx, queue, m2l_k, post_k, pf, sb, tv, None, n_lb, n_post,
+            pre_dt, tb, t_sl, st_sl, src_box_lists, rscale, use_fft, pkw, {},
+        )
+        del pf
+        return
+    ch_t = min(n_tgts, 1 << (max(1, budget // bpb).bit_length() - 1))
+    cap_step = max(1, ch_t // 4)
+    st_h = np.asarray(actx.to_numpy(st_sl), np.int64)
+    tb_h = np.asarray(actx.to_numpy(t_sl), np.int64)
+    s_dt, st_dt = np.dtype(src_box_lists.dtype), np.dtype(st_sl.dtype)
+    seen, remap = np.zeros(n_lb, np.bool_), np.empty(n_lb, s_dt)
+    lt_full = actx.from_numpy(np.arange(ch_t, dtype=t_sl.dtype))
+    tr_all = pkw["m2l_translation_classes_lists"]
+    c_pre = {k: v for k, v in pkw.items() if k != "m2l_translation_classes_lists"}
+    for c0 in range(0, n_tgts, ch_t):
+        c1 = min(c0 + ch_t, n_tgts)
+        e0, e1 = int(st_h[c0]), int(st_h[c1])
+        if e0 == e1:
+            continue
+        n_ct = c1 - c0
+        rel_s = np.asarray(actx.to_numpy(src_box_lists[e0:e1]), np.int64) - sb
+        seen[rel_s] = True
+        us = np.flatnonzero(seen)
+        seen[us] = False
+        n_u = int(us.size)
+        remap[us] = np.arange(n_u, dtype=s_dt)
+        rm_d = actx.from_numpy(np.ascontiguousarray(remap[rel_s], s_dt))
+        cs_d = actx.from_numpy(np.ascontiguousarray(st_h[c0 : c1 + 1] - e0, st_dt))
+        cap = ((n_u + cap_step - 1) // cap_step) * cap_step if use_fft else n_u
+        pf = _gather_and_preproc(
+            wrangler, actx, queue, pre_k, sv, us, cap, n_pre, pre_dt, rscale, use_fft
+        )
+        _run_m2l_and_postprocess(
+            wrangler, actx, queue, m2l_k, post_k, pf, 0, tv, tb_h[c0:c1] - tb,
+            n_ct, n_post, pre_dt, 0, lt_full[:n_ct], cs_d, rm_d, rscale, use_fft,
+            {**c_pre, "m2l_translation_classes_lists": tr_all[e0:e1]}, {},
+        )
+        del pf, rm_d, cs_d
 
 def _execute_native_m2l_preprocessed_list(
     native_plan: NativeFMMPlan, wrangler: Any, mpole_exps_list: list[Any],
@@ -224,7 +266,6 @@ def _execute_native_m2l_preprocessed_list(
     )
     box_ls = _to_host_np(wrangler.tree.level_start_box_nrs, queue)
     max_ch, peak_csr, dtt_c = max(1, int(native_plan.m2l_chunk_boxes)), 0, None
-
     with _with_native_tc(wrangler, adapter, queue) as ntc:
         assert ntc is not None
         tr_cls = wrangler.m2l_translation_class_level_start_box_nrs()
@@ -233,21 +274,19 @@ def _execute_native_m2l_preprocessed_list(
             n_lb = int(box_ls[lev + 1]) - int(box_ls[lev])
             if s0 == s1 or n_lb <= 0 or int(tr_cls[lev]) == int(tr_cls[lev + 1]):
                 continue
-            lvl = _prepare_m2l_level(wrangler, lev, use_real_layout=True)
-            if lvl is None:
+            if (lvl := _prepare_m2l_level(wrangler, lev, use_real_layout=True)) is None:  # noqa: E501
                 continue
-            (
-                n_pre, n_post, n_work, w_dt, pkw, ifft_kw,
-                pre_k, m2l_k, post_k, rscale,
-            ) = lvl
+            (n_pre, n_post, n_work, w_dt, pkw, ifft_kw,
+             pre_k, m2l_k, post_k, rscale) = lvl
             ch_pre = {
                 k: v for k, v in pkw.items() if k != "m2l_translation_classes_lists"
             }
             totp_lev = totp_all[s0:s1]
             n_tgts = int(totp_lev.size)
             bpb = max(n_pre, n_post, 1) * int(pre_dt.itemsize)
-            full_pre = n_lb * bpb <= budget
-            ch_t = min(n_tgts, max_ch, max(1, budget // bpb))
+            full_pre, ch_t = n_lb * bpb <= budget, min(
+                n_tgts, max_ch, max(1, budget // bpb)
+            )
             chunks = []
             for c0 in range(0, n_tgts, ch_t):
                 c1 = min(c0 + ch_t, n_tgts)
@@ -266,21 +305,20 @@ def _execute_native_m2l_preprocessed_list(
             if not chunks:
                 continue
             for k_i in range(n_rhs):
-                mp_k = mpole_exps_list[k_i]
-                sb, sv = wrangler.multipole_expansions_view(mp_k, lev)
+                sb, sv = wrangler.multipole_expansions_view(
+                    mpole_exps_list[k_i], lev
+                )
                 tb, tv = wrangler.local_expansions_view(locs[k_i], lev)
                 pre_lvl = (
                     _preproc_and_fft(
                         wrangler, actx, pre_k, sv, n_lb, n_pre, pre_dt, rscale,
                         use_fft,
-                    )
-                    if full_pre else None
+                    ) if full_pre else None
                 )
                 for c0, c1, tc, st_h, ls_h, tc_h in chunks:
                     n_ct = int(tc.size)
                     st_d, tc_d = actx.from_numpy(st_h), actx.from_numpy(tc_h)
-                    whole = pre_lvl is not None and c0 == 0 and c1 == n_tgts
-                    tmp_s = None
+                    whole, tmp_s = pre_lvl is not None and c0 == 0 and c1 == n_tgts, None  # noqa: E501
                     if whole:
                         ls_d, tgt_d = actx.from_numpy(ls_h), actx.from_numpy(tc)
                         s_arg, sb_a, w_rows, tb_a = pre_lvl, int(sb), n_lb, int(tb)
@@ -295,18 +333,17 @@ def _execute_native_m2l_preprocessed_list(
                             us, inv = np.unique(
                                 ls_h.astype(np.int64) - int(sb), return_inverse=True
                             )
-                            inv_c = np.ascontiguousarray(inv, np.int32)
-                            ls_d = actx.from_numpy(inv_c)
+                            ls_d = actx.from_numpy(np.ascontiguousarray(inv, np.int32))  # noqa: E501
                             tmp_s = _gather_and_preproc(
                                 wrangler, actx, queue, pre_k, sv, us, int(us.size),
                                 n_pre, pre_dt, rscale, use_fft,
                             )
                             s_arg, sb_a = tmp_s, 0
-                    csr_nb = (
+                    peak_csr = max(
+                        peak_csr,
                         _array_nbytes(st_d) + _array_nbytes(ls_d)
-                        + _array_nbytes(tc_d)
+                        + _array_nbytes(tc_d),
                     )
-                    peak_csr = max(peak_csr, csr_nb)
                     _run_m2l_and_postprocess(
                         wrangler, actx, queue, m2l_k, post_k, s_arg, sb_a, tv,
                         None if whole else (tc - int(tb)), w_rows, n_work, w_dt,
@@ -314,12 +351,9 @@ def _execute_native_m2l_preprocessed_list(
                         {**ch_pre, "m2l_translation_classes_lists": tc_d}, ifft_kw,
                     )
                     del st_d, ls_d, tc_d, tgt_d, tmp_s
-                if pre_lvl is not None:
-                    del pre_lvl
-
+                del pre_lvl
     end_m = cl.enqueue_marker(queue)
     return locs, SumpyTimingFuture(queue, [], markers=(t_start, end_m)), peak_csr
-
 
 def _execute_native_m2l_batch(
     native_plan: NativeFMMPlan, wrangler: Any, mpole_exps_list: list[Any], *,
@@ -331,32 +365,22 @@ def _execute_native_m2l_batch(
     if plan.resolved_mode == "explicit_csr":
         with _with_native_tc(wrangler, adapter, queue, require=False):
             st, ls = adapter._ensure_l2_csr()
-            locs, futs = [], []
-            for mp in mpole_exps_list:
-                loc, fut = _call_stage(
+            locs, fut = _map_rhs_pair(
+                n_rhs, lambda k: _call_stage(
                     wrangler, "multipole_to_local",
                     adapter.level_start_target_or_target_parent_box_nrs,
-                    adapter.target_or_target_parent_boxes, st, ls, mp,
-                    actx=actx, boxtree_style=boxtree_style,
+                    adapter.target_or_target_parent_boxes, st, ls,
+                    mpole_exps_list[k], actx=actx, boxtree_style=boxtree_style,
                 )
-                locs.append(loc)
-                if fut is not None:
-                    futs.append(fut)
-        return (
-            locs, (_CombinedTimingFuture(futs) if futs else None),
-            _array_nbytes(st) + _array_nbytes(ls),
-        )
-    if (
-        _is_sumpy_preprocessed_m2l(wrangler)
-        and actx is not None and queue is not None
-    ):
+            )
+        return locs, fut, _array_nbytes(st) + _array_nbytes(ls)
+    if _is_sumpy_preprocessed_m2l(wrangler) and actx is not None and queue is not None:  # noqa: E501
         return _execute_native_m2l_preprocessed_list(
             native_plan, wrangler, mpole_exps_list, actx, queue
         )
     locs = [
         wrangler.local_expansion_zeros(actx) if boxtree_style
-        else wrangler.local_expansion_zeros()
-        for _ in range(n_rhs)
+        else wrangler.local_expansion_zeros() for _ in range(n_rhs)
     ]
     lstarts = adapter._structural_host["level_start_target_or_target_parent_box_nrs"]
     totp_all = adapter._structural_host["target_or_target_parent_boxes"]
@@ -374,13 +398,8 @@ def _execute_native_m2l_batch(
             continue
         ll_h = np.zeros(adapter.nlevels + 1, dtype=np.int32)
         ll_h[lev + 1 :] = int(totp_lev.size)
-        ll_a, tp_a = (
-            _to_dev_if_queue(ll_h, adapter.queue),
-            _to_dev_if_queue(totp_lev, adapter.queue),
-        )
-        st_a, ls_a = (
-            _to_dev_if_queue(st_h, adapter.queue),
-            _to_dev_if_queue(ls_h, adapter.queue),
+        ll_a, tp_a, st_a, ls_a = (
+            _to_dev_if_queue(a, adapter.queue) for a in (ll_h, totp_lev, st_h, ls_h)
         )
         peak_csr = max(peak_csr, _array_nbytes(st_a) + _array_nbytes(ls_a))
         for k_i in range(n_rhs):
@@ -394,7 +413,6 @@ def _execute_native_m2l_batch(
             del lr
         del ll_a, tp_a, st_a, ls_a
     return locs, (_CombinedTimingFuture(futs) if futs else None), peak_csr
-
 
 def _execute_native_m2l(
     native_plan: NativeFMMPlan, wrangler: Any, mpole_exps: FMMArray, *,
