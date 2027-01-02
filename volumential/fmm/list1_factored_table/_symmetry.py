@@ -16,6 +16,10 @@ from volumential.fmm._list1_factored_kernels import loopty_separable_3d
 from volumential.fmm.pde_recurrence import recurrences as _rec
 from volumential.tables import orbits as _orb, windowed_rke as _wrke
 from volumential.tables.identity import identity_cardinal_rows
+from volumential.tables.windowed_rke._core import (
+    _build_radial_ppoly,
+    _windowed_coefficients,
+)
 
 
 _apply_separable_3d = loopty_separable_3d
@@ -118,7 +122,7 @@ def _evaluate_windowed_rke_rows(
         window_theta=wt, p_star=ps, quadrature_order=16,
     )
     ws = 1.0 / (wt * wt)
-    cf = (1.0 / (4.0 * math.pi)) * _wrke._windowed_coefficients(zc * ws, ps)
+    cf = (1.0 / (4.0 * math.pi)) * _windowed_coefficients(zc * ws, ps)
     t_s = np.tensordot(ch, cf, axes=([1], [0])).reshape(targets_01.shape[0], qi**3)
     rem = _wrke.windowed_remainder_profile(
         3, zc, _wrke.damped_kernel_radial(3, zc), ws, ps
@@ -132,7 +136,7 @@ def _evaluate_windowed_rke_rows(
     rmax = float(np.max(np.linalg.norm(
         np.maximum(np.abs(targets_01), np.abs(targets_01 - 1.0)), axis=1
     ))) + 1.0e-6
-    pp = _wrke._build_radial_ppoly(rem, 0.0, rmax, 4.0 / wt)
+    pp = _build_radial_ppoly(rem, 0.0, rmax, 4.0 / wt)
     nt = int(targets_01.shape[0])
     t_r = np.empty((nt, qi**3), dtype=np.complex128)
     for st in range(0, nt, 64):

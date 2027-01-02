@@ -15,11 +15,16 @@ from volumential._runtime.host import aligned_empty
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm._array_memory import retained_bytes
 from volumential.fmm.near_field_selection import NearFieldUnsupportedError
+from volumential.tables.list1._execute import (
+    _register_list1_fold_error,
+    _validate_list1_fold,
+)
 
 
 #: Values of the user option ``list1_fold``.
 List1Fold = bool | Literal["auto"]
 CHUNK_BYTES, COPY_BYTES, _MAX_TILE_ROWS = 2 * 1024 * 1024, 2 * 1024 * 1024, 12
+_AUTO_MIN_ORDER = 4
 _ZERO_BLOCK_TOL = {"d": 1.0e-13, "f": 1.0e-6}
 _SYMMETRY_NOISE_WARN_MAX = {"d": 1.0e-6, "f": 1.0e-3}
 
@@ -28,13 +33,12 @@ class List1FoldUnsupportedError(NearFieldUnsupportedError):
     """``list1_fold=True`` was requested where folding is not available."""
 
 
+_register_list1_fold_error(List1FoldUnsupportedError)
+
+
 def validate_list1_fold(value: Any, *, name: str = "list1_fold") -> List1Fold:
     """Return *value* if bool or ``"auto"``, else raise :class:`ValueError`."""
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    if isinstance(value, str) and value == "auto":
-        return "auto"
-    raise ValueError(f"{name} must be True, False or 'auto', got {value!r}")
+    return _validate_list1_fold(value, name=name)
 
 
 def auto_folds_orbit_tables(*, dim: int, quad_order: int, dtype: Any) -> bool:
@@ -45,7 +49,11 @@ def auto_folds_orbit_tables(*, dim: int, quad_order: int, dtype: Any) -> bool:
 
 def auto_folds_uniform_grid(*, quad_order: int, n_boxes: int) -> bool:
     """Return whether ``list1_fold="auto"`` folds the uniform-grid apply."""
-    return quad_order >= 3 and n_boxes >= 8 and n_boxes * quad_order**3 >= 4096
+    return (
+        quad_order >= _AUTO_MIN_ORDER
+        and n_boxes >= 8
+        and n_boxes * quad_order**3 >= 4096
+    )
 
 
 def folds_uniform_grid(choice: List1Fold, *, quad_order: int, n_boxes: int) -> bool:
@@ -663,13 +671,25 @@ class List1FoldPlan:
 if TYPE_CHECKING:
     from volumential.fmm._list1_graded_fold import (
         GradedDenseFold,
+        modal_fold_list1_block_3d,
+        modal_fold_list1_blocks_3d,
+        modal_fold_parities_3d,
         symmetrize_list1_block_3d,
     )
 
 
+_GRADED_EXPORTS = (
+    "GradedDenseFold",
+    "modal_fold_list1_block_3d",
+    "modal_fold_list1_blocks_3d",
+    "modal_fold_parities_3d",
+    "symmetrize_list1_block_3d",
+)
+
+
 def __getattr__(name: str) -> Any:
     """Lazily expose graded-tree dense fold helpers without circular imports."""
-    if name in ("GradedDenseFold", "symmetrize_list1_block_3d"):
+    if name in _GRADED_EXPORTS:
         from volumential.fmm import _list1_graded_fold
 
         return getattr(_list1_graded_fold, name)
@@ -680,5 +700,7 @@ __all__ = [
     "FoldPattern", "FoldReport", "GradedDenseFold", "List1Fold", "List1FoldPlan",
     "List1FoldUnsupportedError", "auto_folds_orbit_tables",
     "auto_folds_uniform_grid", "fold_plan_bytes", "folds_uniform_grid",
-    "parity_sign", "symmetrize_list1_block_3d", "validate_list1_fold",
+    "modal_fold_list1_block_3d", "modal_fold_list1_blocks_3d",
+    "modal_fold_parities_3d", "parity_sign", "symmetrize_list1_block_3d",
+    "validate_list1_fold",
 ]

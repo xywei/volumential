@@ -93,6 +93,71 @@ def _gl_cheb_shell(quad_order: int) -> _GlChebShell:
     return _GlChebShell(int(quad_order))
 
 
+def modal_fold_parities_3d(quad_order: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(src_parity, tgt_parity)`` for 3D modal-folded List 1 blocks."""
+    shell = _gl_cheb_shell(int(quad_order))
+    return shell.cheb_par.copy(), shell.rows.parity.copy()
+
+
+def modal_fold_list1_block_3d(
+    mat: np.ndarray,
+    quad_order: int,
+    *,
+    qtr_vec: tuple[int, int, int] | None = None,
+    symmetrize: bool = False,
+    dtype: Any | None = None,
+) -> np.ndarray:
+    """Transform a dense ``(q^3, q^3)`` nodal block into a modal fold matrix.
+
+    The returned array has shape ``(q^3, n_oct_rows)`` and is ready for
+    :meth:`~volumential.fmm.list1_fold.List1FoldPlan.pack_matrices` or
+    :meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`.
+    """
+    q = int(quad_order)
+    n_q = q**3
+    arr = np.asarray(mat)
+    if arr.shape != (n_q, n_q):
+        raise ValueError(f"expected shape {(n_q, n_q)}, got {arr.shape}")
+    dt = (
+        np.dtype(dtype)
+        if dtype is not None
+        else (
+            arr.dtype if np.issubdtype(arr.dtype, np.inexact)
+            else np.dtype(np.float64)
+        )
+    )
+    blk = np.ascontiguousarray(arr, dtype=dt)
+    if symmetrize:
+        if qtr_vec is None:
+            raise ValueError("qtr_vec is required when symmetrize=True")
+        blk = symmetrize_list1_block_3d(blk, q, qtr_vec)
+    return _gl_cheb_shell(q).modal_fold(blk).astype(dt, copy=False)
+
+
+def modal_fold_list1_blocks_3d(
+    quad_order: int,
+    blocks: Sequence[np.ndarray],
+    *,
+    qtr_vecs: Sequence[tuple[int, int, int] | None] | None = None,
+    symmetrize: bool = False,
+    dtype: Any | None = None,
+) -> tuple[np.ndarray, ...]:
+    """Transform dense ``(q^3, q^3)`` blocks into modal matrices for a plan."""
+    if qtr_vecs is not None and len(qtr_vecs) != len(blocks):
+        raise ValueError(
+            f"len(qtr_vecs)={len(qtr_vecs)} != len(blocks)={len(blocks)}"
+        )
+    vecs: Sequence[tuple[int, int, int] | None] = (
+        [None] * len(blocks) if qtr_vecs is None else qtr_vecs
+    )
+    return tuple(
+        modal_fold_list1_block_3d(
+            blk, quad_order, qtr_vec=qv, symmetrize=symmetrize, dtype=dtype
+        )
+        for blk, qv in zip(blocks, vecs, strict=True)
+    )
+
+
 class GradedDenseFold:
     """Exact folded List 1 evaluator for plain dense 3D tables on any 2:1 tree."""
 
@@ -113,6 +178,80 @@ class GradedDenseFold:
     def nbytes(self) -> int:
         """Host bytes retained by the plan and index arrays."""
         return retained_bytes(self)
+
+    def transform_dense_blocks(
+        self,
+        mats: Mapping[Any, np.ndarray] | Sequence[np.ndarray],
+        *,
+        symmetrize: bool = False,
+    ) -> tuple[np.ndarray, ...]:
+        """Convert dense ``(q^3, q^3)`` blocks into modal matrices for ``plan``.
+
+        Accepts either a mapping keyed by :attr:`pattern_keys` or a sequence
+        aligned with :attr:`pattern_keys`. The returned tuple can be passed
+        directly to :meth:`~volumential.fmm.list1_fold.List1FoldPlan.pack_matrices`
+        or ``remainder_matrices`` of
+        :meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`.
+        """
+        if isinstance(mats, Mapping):
+            seq = [mats[key] for key in self.pattern_keys]
+        else:
+            if len(mats) != len(self.pattern_keys):
+                raise ValueError(
+                    f"expected {len(self.pattern_keys)} blocks, got {len(mats)}"
+                )
+            seq = list(mats)
+        out: list[np.ndarray] = []
+        for key, raw in zip(self.pattern_keys, seq, strict=True):
+            qv = (
+                (int(key[-3]), int(key[-2]), int(key[-1]))
+                if symmetrize and isinstance(key, tuple) and len(key) >= 3
+                else None
+            )
+            out.append(
+                modal_fold_list1_block_3d(
+                    raw, self.quad_order, qtr_vec=qv,
+                    symmetrize=(qv is not None), dtype=self.dtype,
+                )
+            )
+        return tuple(out)
+
+    def pack_dense_blocks(
+        self,
+        mats: Mapping[Any, np.ndarray] | Sequence[np.ndarray],
+        *,
+        symmetrize: bool = False,
+        check_symmetry: bool = True,
+    ) -> tuple[np.ndarray, ...]:
+        """Transform and pack dense ``(q^3, q^3)`` blocks into panel tables."""
+        return self.plan.pack_matrices(
+            self.transform_dense_blocks(mats, symmetrize=symmetrize),
+            check_symmetry=check_symmetry,
+        )
+
+    def combine_packed_tables(
+        self,
+        coeffs: Sequence[float | complex],
+        term_tables: Sequence[Sequence[np.ndarray]],
+        *,
+        remainder_blocks: (
+            Mapping[Any, np.ndarray] | Sequence[np.ndarray] | None
+        ) = None,
+        remainder_tables: Sequence[np.ndarray] | None = None,
+        symmetrize: bool = False,
+        check_symmetry: bool = True,
+    ) -> None:
+        """Update ``self.plan`` in place with packed terms and dense remainders."""
+        if remainder_blocks is not None and remainder_tables is not None:
+            raise ValueError("pass at most one remainder argument")
+        rem_mats = (
+            self.transform_dense_blocks(remainder_blocks, symmetrize=symmetrize)
+            if remainder_blocks is not None else None
+        )
+        self.plan.combine_packed_tables(
+            coeffs, term_tables, remainder_tables=remainder_tables,
+            remainder_matrices=rem_mats, check_symmetry=check_symmetry,
+        )
 
     @classmethod
     def _empty(
@@ -390,4 +529,10 @@ class GradedDenseFold:
         return res
 
 
-__all__ = ["GradedDenseFold", "symmetrize_list1_block_3d"]
+__all__ = [
+    "GradedDenseFold",
+    "modal_fold_list1_block_3d",
+    "modal_fold_list1_blocks_3d",
+    "modal_fold_parities_3d",
+    "symmetrize_list1_block_3d",
+]

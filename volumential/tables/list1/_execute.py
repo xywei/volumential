@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     import pyopencl.array
 
 _CASE_ENCODING_BIAS_DEFAULT = 1.0e-10
+_FOLD_ERROR_HOLDER: list[type[RuntimeError]] = [RuntimeError]
 _CSR_PAIR_CHECK_ONCE = (
     "case_inv_perm", "case_fwd_perm", "box_gather_idx", "target_gather_idx",
     "pair_sbox", "pair_mat_id", "pair_case", "pair_scale",
@@ -741,6 +742,25 @@ def _cached_weak(cache: Any, key: Any, owners: tuple[Any, ...], builder: Callabl
     return val
 
 
+def _register_list1_fold_error(exc_cls: type[RuntimeError]) -> None:
+    """Register the Layer-4 ``List1FoldUnsupportedError`` exception class."""
+    _FOLD_ERROR_HOLDER[0] = exc_cls
+
+
+def _fold_unsupported(msg: str) -> RuntimeError:
+    """Instantiate the registered ``List1FoldUnsupportedError`` subclass."""
+    return _FOLD_ERROR_HOLDER[0](msg)
+
+
+def _validate_list1_fold(value: Any, *, name: str = "list1_fold") -> Any:
+    """Return *value* if bool or ``"auto"``, else raise :class:`ValueError`."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str) and value == "auto":
+        return "auto"
+    raise ValueError(f"{name} must be True, False or 'auto', got {value!r}")
+
+
 def _prepare_list1_dispatch(
     wrangler: Any, queue: Any, tree: Any, out_kernel: Any, near_field_tables: Any,
     list1_extra_kwargs: Any, table_root_extent: float, table_starting_level: int,
@@ -759,6 +779,7 @@ def _prepare_list1_dispatch(
     list1_transform = extra_kwargs.get("list1_transform", "auto")
     if list1_transform not in ("auto", "cpu", "gpu"):
         raise ValueError(f"unknown list1_transform={list1_transform!r}; expected 'auto', 'cpu', or 'gpu'")
+    list1_fold = _validate_list1_fold(extra_kwargs.get("list1_fold", False))
 
     table0, n_tables = near_field_tables[0], len(near_field_tables)
     if validate_layout and n_tables > 1:
@@ -826,7 +847,8 @@ def _prepare_list1_dispatch(
     owners = (target_boxes, neighbor_source_boxes_starts, neighbor_source_boxes_lists, tree.box_target_starts)
     base_key = (*(_dev._array_layout_cache_token(a, queue) for a in owners), float(table_root_extent), int(table_starting_level), bias, scaling_power)
     return {
-        "extra_kwargs": extra_kwargs, "list1_backend": list1_backend, "list1_transform": list1_transform,
+        "extra_kwargs": extra_kwargs, "list1_backend": list1_backend,
+        "list1_transform": list1_transform, "list1_fold": list1_fold,
         "table0": table0, "payload": payload, "orbit_data": payload["get_grouped_orbit_matrices"](),
         "per_level_tables": per_level, "has_log_disp": has_log_disp, "base_key": base_key, "owners": owners,
         "make_tree_kwargs": lambda: {
@@ -883,6 +905,55 @@ def _run_host_plan_dispatch(
     return out_pot, evt
 
 
+def _check_plain_list1_fold_supported(
+    wrangler: Any, d: dict[str, Any], is_host_cpu: bool
+) -> Any:
+    """Validate explicit ``list1_fold=True`` preconditions; return fold builder."""
+    orbit_data = d["orbit_data"]
+    if d["list1_backend"] != "auto":
+        raise _fold_unsupported(
+            "list1_fold=True requires list1_backend='auto', "
+            f"got {d['list1_backend']!r}"
+        )
+    if d["list1_transform"] != "auto":
+        raise _fold_unsupported(
+            "list1_fold=True requires list1_transform='auto', "
+            f"got {d['list1_transform']!r}"
+        )
+    if not is_host_cpu:
+        raise _fold_unsupported(
+            "list1_fold=True is not supported on GPU queues for plain tables"
+        )
+    if int(orbit_data.dim) != 3:
+        raise _fold_unsupported(
+            "list1_fold=True requires dim=3 for plain tables, "
+            f"got dim={int(orbit_data.dim)}"
+        )
+    if d["has_log_disp"]:
+        raise _fold_unsupported(
+            "list1_fold=True does not support logarithmic displacement terms"
+        )
+    if int(wrangler.potential_kind) != 1:
+        raise _fold_unsupported(
+            "list1_fold=True requires potential_kind=1, "
+            f"got {int(wrangler.potential_kind)}"
+        )
+    if not native_c_available():
+        raise _fold_unsupported(
+            "list1_fold=True needs a working C99 compiler"
+        )
+    if np.any(orbit_data.case_sign != 1):
+        raise _fold_unsupported(
+            "list1_fold=True does not support derivative or sign-changing tables"
+        )
+    fold_builder = getattr(wrangler, "_build_graded_dense_fold", None)
+    if fold_builder is None:
+        raise _fold_unsupported(
+            "list1_fold=True is not supported by this wrangler"
+        )
+    return fold_builder
+
+
 def apply_list1_tables(
     wrangler, *, queue, tree, out_pot, out_kernel, near_field_tables, list1_extra_kwargs,
     table_root_extent, table_starting_level, target_boxes, neighbor_source_boxes_starts,
@@ -895,14 +966,34 @@ def apply_list1_tables(
         neighbor_source_boxes_lists, validate_layout=True,
     )
     orbit_data, payload = d["orbit_data"], d["payload"]
-    if d["list1_backend"] == "auto" and d["list1_transform"] == "auto" and (queue is None or isinstance(out_pot, np.ndarray) or _dev.resolve_transform_kind(queue, d["list1_transform"])[0] == "cpu"):
-        fold_builder = getattr(wrangler, "_build_graded_dense_fold", None) if d["extra_kwargs"].get("list1_fold", False) is True else None
-        if fold_builder is not None and not d["has_log_disp"] and int(wrangler.potential_kind) == 1 and int(orbit_data.dim) == 3 and native_c_available():
-            fold_key = (*d["base_key"], d["per_level_tables"])
-            gf = _cached_weak(payload.setdefault("list1_graded_folds", _dev._WeakCacheDict()), fold_key, d["owners"], lambda: fold_builder(table0=d["table0"], orbit_data=orbit_data, **d["make_tree_kwargs"]()), maxsize=8)
-            if gf is not None:
-                return _run_host_plan_dispatch(wrangler, queue, ("list1_graded_fold", fold_key), gf, gf.n_tbox, gf.n_q, mode_coefs, out_pot, lambda mc, out: gf.apply_particles(mc, out_pot=out, accumulate=False))
+    is_host_cpu = (
+        queue is None
+        or isinstance(out_pot, np.ndarray)
+        or _dev.resolve_transform_kind(queue, d["list1_transform"])[0] == "cpu"
+    )
+    if d["list1_fold"] is True:
+        fold_builder = _check_plain_list1_fold_supported(wrangler, d, is_host_cpu)
+        fold_key = (*d["base_key"], d["per_level_tables"])
+        gf = _cached_weak(
+            payload.setdefault("list1_graded_folds", _dev._WeakCacheDict()),
+            fold_key, d["owners"],
+            lambda: fold_builder(
+                table0=d["table0"], orbit_data=orbit_data, **d["make_tree_kwargs"]()
+            ),
+            maxsize=8,
+        )
+        if gf is None:
+            raise _fold_unsupported(
+                "list1_fold=True could not build a graded dense fold plan "
+                "for this tree/table"
+            )
+        return _run_host_plan_dispatch(
+            wrangler, queue, ("list1_graded_fold", fold_key), gf,
+            gf.n_tbox, gf.n_q, mode_coefs, out_pot,
+            lambda mc, out: gf.apply_particles(mc, out_pot=out, accumulate=False),
+        )
 
+    if d["list1_backend"] == "auto" and d["list1_transform"] == "auto" and is_host_cpu:
         from volumential.tables.list1 import _blas_host as _bh
 
         blas_key = (*d["base_key"], d["has_log_disp"], d["per_level_tables"], int(wrangler.potential_kind))
@@ -926,6 +1017,10 @@ def apply_list1_tables_batch(
         table_root_extent, table_starting_level, target_boxes, neighbor_source_boxes_starts,
         neighbor_source_boxes_lists, validate_layout=False,
     )
+    if d["list1_fold"] is True:
+        raise _fold_unsupported(
+            "list1_fold=True is not supported for batched plain List 1 evaluation"
+        )
     orbit_dev, plan = _get_or_build_loopy_plan(queue, d, int(wrangler.potential_kind))
     return execute_list1_loopy_batch(
         wrangler=wrangler, queue=queue, orbit_data=d["orbit_data"], orbit_dev=orbit_dev, plan=plan,

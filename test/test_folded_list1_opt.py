@@ -25,7 +25,12 @@ from volumential.fmm.list1_fold import (
     FoldPattern,
     GradedDenseFold,
     List1FoldPlan,
+    List1FoldUnsupportedError,
+    modal_fold_list1_block_3d,
+    modal_fold_list1_blocks_3d,
+    modal_fold_parities_3d,
     symmetrize_list1_block_3d,
+    validate_list1_fold,
 )
 from volumential.tables.identity import build_identity_table
 
@@ -322,11 +327,9 @@ def test_symmetry_noise_warning_and_stabilizer_symmetrization() -> None:
     assert np.linalg.norm(t_sym - t_face) / np.linalg.norm(t_face) < 1e-10
 
     # Folded plan on noisy table emits UserWarning about degraded savings
-    from volumential.fmm._list1_graded_fold import _gl_cheb_shell
-
-    shell = _gl_cheb_shell(q)
-    m_noisy = shell.modal_fold(t_noisy)
-    m_sym = shell.modal_fold(t_sym)
+    src_par, tgt_par = modal_fold_parities_3d(q)
+    m_noisy = modal_fold_list1_block_3d(t_noisy, q)
+    m_sym = modal_fold_list1_block_3d(t_sym, q)
 
     tbox = np.array([0, 1, 0, 1], dtype=np.int64)
     sbox = np.array([1, 0, 0, 1], dtype=np.int64)
@@ -338,8 +341,8 @@ def test_symmetry_noise_warning_and_stabilizer_symmetrization() -> None:
     with pytest.warns(UserWarning, match="off-symmetry entries"):
         plan_noisy = List1FoldPlan(
             [pat_noisy],
-            src_parity=shell.cheb_par,
-            tgt_parity=shell.rows.parity,
+            src_parity=src_par,
+            tgt_parity=tgt_par,
             n_sbox=2,
             n_tbox=2,
             dtype=np.float64,
@@ -352,8 +355,8 @@ def test_symmetry_noise_warning_and_stabilizer_symmetrization() -> None:
         warnings.simplefilter("always")
         plan_sym = List1FoldPlan(
             [pat_sym],
-            src_parity=shell.cheb_par,
-            tgt_parity=shell.rows.parity,
+            src_parity=src_par,
+            tgt_parity=tgt_par,
             n_sbox=2,
             n_tbox=2,
             dtype=np.float64,
@@ -673,3 +676,318 @@ def test_new_loopty_kernels_have_zero_refuted_facts() -> None:
         assert ok, (kind, reason)
         refuted = [f for f in sched.facts() if f.status is Status.REFUTED]
         assert not refuted, f"fold {kind}: REFUTED facts: {refuted}"
+
+
+# ---------------------------------------------------------------------------
+# 9. Public parameter-reuse helpers, sep3d parallel threshold, & fold guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_public_dense_modal_reuse_helpers(dtype: Any) -> None:
+    """Public modal-fold helpers pack dense blocks for combine_packed_tables."""
+    _need_c()
+    q = 4
+    t_self, canon = build_canonical_dense_list1_tables(
+        q, kernel="laplace", param=0.0, box_extent=1.0
+    )
+    t_self_y, canon_y = build_canonical_dense_list1_tables(
+        q, kernel="yukawa", param=2.0, box_extent=1.0
+    )
+    # Build positive-x face neighbor blocks
+    idx_rev = np.arange(q**3).reshape(q, q, q)[::-1].ravel()
+    t_pos_0 = symmetrize_list1_block_3d(
+        canon[(-1, 0, 0)][np.ix_(idx_rev, idx_rev)], q, (4, 0, 0)
+    ).astype(dtype)
+    t_pos_1 = symmetrize_list1_block_3d(
+        canon_y[(-1, 0, 0)][np.ix_(idx_rev, idx_rev)], q, (4, 0, 0)
+    ).astype(dtype)
+    t0_s, t1_s = t_self.astype(dtype), t_self_y.astype(dtype)
+    rem_s = (0.3 * t0_s - 0.1 * t1_s).astype(dtype)
+    rem_p = (0.2 * t_pos_0 + 0.05 * t_pos_1).astype(dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        rem_s = rem_s + 0.1j * t1_s
+        rem_p = rem_p - 0.07j * t_pos_1
+
+    groups = [
+        (
+            (0, 0, 0),
+            np.array([0, 1], dtype=np.int64),
+            np.array([0, 1], dtype=np.int64),
+            np.array([0, 0], dtype=np.int64),
+        ),
+        (
+            (4, 0, 0),
+            np.array([0, 1], dtype=np.int64),
+            np.array([1, 0], dtype=np.int64),
+            np.array([1, 0], dtype=np.int64),
+        ),
+    ]
+    gf = GradedDenseFold.from_case_matrices(
+        q, groups, {(0, 0, 0): t0_s, (4, 0, 0): t_pos_0},
+        n_sbox=2, n_tbox=2, dtype=dtype,
+    )
+    p0 = gf.plan.packed_tables()
+    p1 = gf.pack_dense_blocks({(0, 0, 0): t1_s, (4, 0, 0): t_pos_1})
+    coeffs: list[Any] = [1.5, -0.4]
+    if np.issubdtype(dtype, np.complexfloating):
+        coeffs = [1.5 + 0.2j, -0.4 - 0.1j]
+
+    # Method A: GradedDenseFold.combine_packed_tables with dense remainder_blocks
+    gf.combine_packed_tables(
+        coeffs, [p0, p1], remainder_blocks={(0, 0, 0): rem_s, (4, 0, 0): rem_p},
+        symmetrize=True,
+    )
+    # Method B: standalone modal_fold_list1_blocks_3d + plan.combine_packed_tables
+    rem_modals = modal_fold_list1_blocks_3d(
+        q, [rem_s, rem_p], qtr_vecs=[(0, 0, 0), (4, 0, 0)],
+        symmetrize=True, dtype=dtype,
+    )
+    gf_b = GradedDenseFold.from_case_matrices(
+        q, groups, {(0, 0, 0): t0_s, (4, 0, 0): t_pos_0},
+        n_sbox=2, n_tbox=2, dtype=dtype,
+    )
+    gf_b.plan.combine_packed_tables(coeffs, [p0, p1], remainder_matrices=rem_modals)
+
+    # Reference rebuild with combined dense blocks
+    c_s = coeffs[0] * t0_s + coeffs[1] * t1_s + rem_s
+    c_p = coeffs[0] * t_pos_0 + coeffs[1] * t_pos_1 + rem_p
+    gf_ref = GradedDenseFold.from_case_matrices(
+        q, groups, {(0, 0, 0): c_s, (4, 0, 0): c_p},
+        n_sbox=2, n_tbox=2, dtype=dtype,
+    )
+
+    rng = np.random.default_rng(19)
+    f_b = rng.standard_normal((2, q**3)).astype(dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        f_b = f_b + 1j * rng.standard_normal((2, q**3))
+    u_ref = gf_ref.apply_boxes(f_b)
+    err_a = np.linalg.norm(gf.apply_boxes(f_b) - u_ref) / np.linalg.norm(u_ref)
+    err_b = np.linalg.norm(gf_b.apply_boxes(f_b) - u_ref) / np.linalg.norm(u_ref)
+    assert err_a < 1e-13
+    assert err_b < 1e-13
+
+    # Verify List1FactoredTable.dense_block_to_modal across factoring modes
+    if dtype is np.float64:
+        for mode in ("pde_conforming", "exact_orbit", "dense_orbit"):
+            ft = List1FactoredTable.from_canonical_tables(
+                List1FactoredConfig(q, kernel="laplace", factoring_mode=mode),
+                t_self, canon,
+            )
+            m_face = ft.dense_block_to_modal(
+                t_pos_0, qtr_vec=(4, 0, 0), symmetrize=True
+            )
+            if mode == "pde_conforming":
+                assert m_face.shape == (ft.n_src_active, ft.n_tgt_modes)
+            else:
+                assert m_face.shape[0] == ft.n_src_active
+            assert np.all(np.isfinite(m_face))
+
+    # Validation guards on modal_fold_list1_block_3d
+    with pytest.raises(ValueError, match="expected shape"):
+        modal_fold_list1_block_3d(np.zeros((4, 4)), q)
+    with pytest.raises(ValueError, match="qtr_vec"):
+        modal_fold_list1_block_3d(t_self, q, symmetrize=True)
+
+
+def test_sep3d_parallel_threshold_and_parity() -> None:
+    """Verify sep3d parallelizes 512/4096 boxes at q=3, 4, 6 and matches serial."""
+    _need_c()
+    from volumential.fmm import _list1_sep3d_fast as sep
+
+    assert sep._PARALLEL_MIN_WORK <= 512 * (3**4)
+    rng = np.random.default_rng(11)
+    for q in (3, 4, 6):
+        mat = rng.standard_normal((q, q))
+        x = rng.standard_normal((512, q**3))
+        got = sep.fast_separable_3d(x, mat)
+        assert got is not None
+        x4 = x.reshape(512, q, q, q)
+        ref = np.einsum(
+            "ai,bj,ck,nijk->nabc", mat, mat, mat, x4, optimize=True
+        ).reshape(512, q**3)
+        assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 1e-13
+
+
+def test_plain_list1_fold_validation_and_strict_errors(monkeypatch) -> None:
+    """Plain List 1 rejects invalid list1_fold and raises on unsupported True."""
+    from types import SimpleNamespace
+
+    import pyopencl as cl
+    import pyopencl.array as cla
+    from boxtree.array_context import PyOpenCLArrayContext as BoxtreeActx
+    from boxtree.traversal import FMMTraversalBuilder
+
+    from volumential.fmm.exp_m2l import ExpM2LConfig, ExpM2LFarFieldEngine
+    from volumential.mesh.meshgen import MeshGen2D, build_geometry_info
+    from volumential.mesh.tree import (
+        BoxTree,
+        QuadratureOnBoxTree,
+        build_particle_tree_from_box_tree,
+    )
+    from volumential.tables.list1 import _execute as l1_exec
+
+    ctx = cl.create_some_context(interactive=False)
+    queue = cl.CommandQueue(ctx)
+    q = 3
+
+    # 3D uniform tree + Laplace table
+    bt = BoxTree()
+    bt.generate_uniform_boxtree(
+        queue, root_vertex=np.array([0.0, 0.0, 0.0]), root_extent=1.0, nlevels=2
+    )
+    gl_x, gl_w = np.polynomial.legendre.leggauss(q)
+    qbt = QuadratureOnBoxTree(bt, SimpleNamespace(nodes=gl_x, weights=gl_w))
+    actx = BoxtreeActx(queue)
+    tree = build_particle_tree_from_box_tree(actx, bt, qbt.get_q_points_host())
+    trav, _ = FMMTraversalBuilder(actx)(actx, tree)
+    tbl, _ = build_identity_table(
+        3, "Laplace", q, source_box_level=0, root_extent=1.0
+    )
+    src_dev = cla.to_device(queue, np.ones(int(tree.nsources), dtype=np.float64))
+    knl = sk.LaplaceKernel(3)
+
+    # 1. Invalid spellings must raise ValueError
+    for bad in ("yes", 1, None):
+        eng = ExpM2LFarFieldEngine(
+            queue, trav, quad_order=q, near_field_table=tbl,
+            config=ExpM2LConfig(pde_conforming=False), kernel=knl,
+            list1_extra_kwargs={"list1_fold": bad},
+        )
+        with pytest.raises(ValueError, match="list1_fold"):
+            eng.eval_direct(
+                trav.target_boxes,
+                trav.neighbor_source_boxes_starts,
+                trav.neighbor_source_boxes_lists,
+                src_dev,
+            )
+
+    # 2. Unsupported backend / transform with list1_fold=True raises cleanly
+    for extra, match in [
+        ({"list1_backend": "loopy", "list1_fold": True}, "list1_backend"),
+        ({"list1_transform": "cpu", "list1_fold": True}, "list1_transform"),
+        ({"list1_transform": "gpu", "list1_fold": True}, "list1_transform"),
+    ]:
+        eng = ExpM2LFarFieldEngine(
+            queue, trav, quad_order=q, near_field_table=tbl,
+            config=ExpM2LConfig(pde_conforming=False), kernel=knl,
+            list1_extra_kwargs=extra,
+        )
+        with pytest.raises(List1FoldUnsupportedError, match=match):
+            eng.eval_direct(
+                trav.target_boxes,
+                trav.neighbor_source_boxes_starts,
+                trav.neighbor_source_boxes_lists,
+                src_dev,
+            )
+
+    # 3. Missing C99 compiler with list1_fold=True raises cleanly
+    eng_c = ExpM2LFarFieldEngine(
+        queue, trav, quad_order=q, near_field_table=tbl,
+        config=ExpM2LConfig(pde_conforming=False), kernel=knl,
+        list1_extra_kwargs={"list1_fold": True},
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(l1_exec, "native_c_available", lambda: False)
+        with pytest.raises(List1FoldUnsupportedError, match="C99"):
+            eng_c.eval_direct(
+                trav.target_boxes,
+                trav.neighbor_source_boxes_starts,
+                trav.neighbor_source_boxes_lists,
+                src_dev,
+            )
+
+    # 4. 2D plain table with list1_fold=True raises List1FoldUnsupportedError
+    mesh2 = MeshGen2D(q, 2, -0.5, 0.5, queue=queue)
+    _, _, tree2, trav2 = build_geometry_info(
+        ctx, queue, 2, q, mesh2, bbox=np.array([[-0.5, 0.5]] * 2)
+    )
+    tbl2, _ = build_identity_table(
+        2, "Laplace", q, source_box_level=0, root_extent=1.0
+    )
+    from functools import partial
+
+    from sumpy.expansion import DefaultExpansionFactory
+
+    from volumential.fmm import (
+        FPNDExpansionWrangler,
+        FPNDTreeIndependentDataForWrangler,
+    )
+
+    knl2 = sk.LaplaceKernel(2)
+    ef = DefaultExpansionFactory()
+    ti2 = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(ef.get_multipole_expansion_class(knl2), knl2),
+        partial(ef.get_local_expansion_class(knl2), knl2),
+        [knl2],
+        exclude_self=True,
+    )
+    w2 = FPNDExpansionWrangler(
+        ti2, queue, trav2, np.float64, lambda *_: 6, tbl2, q,
+        pde_conforming=False,
+        list1_extra_kwargs={"list1_fold": True},
+    )
+    src2 = cla.zeros(queue, int(tree2.nsources), dtype=np.float64)
+    with pytest.raises(List1FoldUnsupportedError, match="dim=3"):
+        w2.eval_direct(
+            trav2.target_boxes,
+            trav2.neighbor_source_boxes_starts,
+            trav2.neighbor_source_boxes_lists,
+            src2,
+        )
+
+    # 5. Derivative 3D plain table with list1_fold=True raises unsupported
+    knl3d = sk.AxisTargetDerivative(0, sk.LaplaceKernel(3))
+    tbl3d, _ = build_identity_table(
+        3, "Laplace-Dx", q, source_box_level=0, root_extent=1.0
+    )
+    ti3d = FPNDTreeIndependentDataForWrangler(
+        ctx,
+        partial(ef.get_multipole_expansion_class(knl3d), knl3d),
+        partial(ef.get_local_expansion_class(knl3d), knl3d),
+        [knl3d],
+        exclude_self=True,
+    )
+    w3d = FPNDExpansionWrangler(
+        ti3d, queue, trav, np.float64, lambda *_: 6, tbl3d, q,
+        pde_conforming=False,
+        list1_extra_kwargs={"list1_fold": True},
+    )
+    with pytest.raises(List1FoldUnsupportedError, match=r"derivative|sign"):
+        w3d.eval_direct(
+            trav.target_boxes,
+            trav.neighbor_source_boxes_starts,
+            trav.neighbor_source_boxes_lists,
+            src_dev,
+        )
+
+    # 6. Batched plain List 1 with list1_fold=True raises List1FoldUnsupportedError
+    w3_plain = FPNDExpansionWrangler(
+        FPNDTreeIndependentDataForWrangler(
+            ctx,
+            partial(ef.get_multipole_expansion_class(knl), knl),
+            partial(ef.get_local_expansion_class(knl), knl),
+            [knl],
+            exclude_self=True,
+        ),
+        queue, trav, np.float64, lambda *_: 6, tbl, q,
+        list1_extra_kwargs={"list1_fold": True},
+    )
+    src_batch = cla.zeros(queue, (2, int(tree.nsources)), dtype=np.float64)
+    out_batch = cla.zeros(queue, (2, int(tree.ntargets)), dtype=np.float64)
+    with pytest.raises(List1FoldUnsupportedError, match="batched"):
+        l1_exec.apply_list1_tables_batch(
+            w3_plain, queue=queue, tree=tree, out_pot_batch=out_batch,
+            out_kernel=knl, near_field_tables=[tbl],
+            list1_extra_kwargs={"list1_fold": True},
+            table_root_extent=1.0, table_starting_level=0,
+            target_boxes=trav.target_boxes,
+            neighbor_source_boxes_starts=trav.neighbor_source_boxes_starts,
+            neighbor_source_boxes_lists=trav.neighbor_source_boxes_lists,
+            mode_coefs_batch=src_batch,
+        )
+
+    # 7. validate_list1_fold accepts bool, np.bool_, and "auto"
+    assert validate_list1_fold(np.bool_(True)) is True
+    assert validate_list1_fold("auto") == "auto"
