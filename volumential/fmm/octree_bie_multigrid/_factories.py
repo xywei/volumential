@@ -15,16 +15,20 @@ from volumential.fmm._omg_bie_kernels import (
     load_omg_bie_aot_helpers as _get_mg_compiled_lib,
 )
 from volumential.fmm.compressed_bbq import CompressedBBQOperator, CompressedBlock
+from volumential.fmm.octree_bie_multigrid._assembly_basis import (
+    _dof_perm,
+    _dof_scale,
+)
 from volumential.fmm.octree_bie_multigrid.kernels import (
     _SCALAR_FAMILY_CODES,
     _aniso_inv_and_pref,
     _batched_bounded_skeleton_id,
     _build_reverse_pair_map,
+    _cumsum_offs,
+    _eval_smooth_pair,
+    _sym,
     build_occupied_box_tree,
-    eval_multigrid_dl_kernel,
     eval_multigrid_sl_kernel,
-    eval_multigrid_vec_dl_kernel,
-    eval_multigrid_vec_sl_kernel,
 )
 from volumential.fmm.octree_bie_multigrid.types import (
     _VECTOR_MG_FAMILIES,
@@ -32,20 +36,12 @@ from volumential.fmm.octree_bie_multigrid.types import (
     OctreeMultigridConfig,
     _mg_arr_f64,
     _mg_arr_i32,
-    _mg_arr_i64,
     _slender_bottom_box_guard,
 )
 from volumential.kernels.special_functions import (
     total_degree_multi_indices as _total_degree_multi_indices,
 )
 from volumential.tree.occupied import OccupiedBoxTree
-
-
-def _cumsum_offs(sizes: np.ndarray) -> np.ndarray:
-    offs = np.zeros(int(sizes.size), dtype=np.int64)
-    if sizes.size > 1:
-        np.cumsum(sizes[:-1], out=offs[1:])
-    return offs
 
 
 def _perm_csr(mat: Any, perm: np.ndarray) -> sps.csr_matrix:
@@ -99,8 +95,7 @@ def _pack_leaf_q_flat(
     q_list: Sequence[np.ndarray], *, stride: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     nl = len(q_list)
-    qo, lr = np.zeros(nl, np.int64), np.zeros(nl, np.int64)
-    parts, pos = [], 0
+    qo, lr, parts, pos = np.zeros(nl, np.int64), np.zeros(nl, np.int64), [], 0
     for b, qb in enumerate(q_list):
         qs = as_f64(qb[0::stride, 0::stride] if stride > 1 else qb)
         qo[b], lr[b] = pos, int(qb.shape[1])
@@ -136,18 +131,16 @@ def _unpack_leaf_diag_and_fine(
     d0 = [
         df[int(do[b]) : int(do[b]) + int(lns[b]) ** 2].reshape(
             int(lns[b]), int(lns[b]),
-        ).copy()
-        for b in range(int(lns.size))
+        ).copy() for b in range(int(lns.size))
     ]
     if ff is None or fo is None:
         return d0, None
-    fl1 = {
+    return d0, {
         (int(lt[k]), int(ls[k])): ff[
             int(fo[k]) : int(fo[k]) + int(lns[int(lt[k])]) * int(lns[int(ls[k])])
         ].reshape(int(lns[int(lt[k])]), int(lns[int(ls[k])]))
         for k in range(int(lt.size))
     }
-    return d0, fl1
 
 
 def _need_fine_l1(cfg: OctreeMultigridConfig, *, is_vec: bool = False) -> bool:
@@ -158,23 +151,6 @@ def _need_fine_l1(cfg: OctreeMultigridConfig, *, is_vec: bool = False) -> bool:
 
 def _cast_coeff(c: complex, dt: np.dtype[Any]) -> Any:
     return c if np.issubdtype(dt, np.complexfloating) else float(c.real)
-
-
-def _eval_smooth_scalar_pair(
-    xt: np.ndarray, xs: np.ndarray, ns: np.ndarray, ws: np.ndarray,
-    spec: MultigridKernelSpec, beta_c: complex, gamma_c: complex,
-    dt_use: np.dtype[Any],
-) -> np.ndarray:
-    mat = np.zeros((xt.shape[0], xs.shape[0]), dtype=dt_use)
-    if abs(beta_c) > 0.0:
-        mat += _cast_coeff(beta_c, dt_use) * (
-            eval_multigrid_dl_kernel(xt, xs, ns, spec) * ws[None, :]
-        )
-    if abs(gamma_c) > 0.0:
-        mat += _cast_coeff(gamma_c, dt_use) * (
-            eval_multigrid_sl_kernel(xt, xs, spec) * ws[None, :]
-        )
-    return mat
 
 
 def _project_leaf_list1_python(
@@ -211,12 +187,12 @@ def _build_delta_csr_from_elements(
     if ne <= 0:
         return None
     dr, dc, dv = [], [], []
-    pairs = [(et, et, self_blocks[et]) for et in range(ne)] + [
-        (et, es, blk) for (et, es), blk in near_blocks.items()
-    ]
-    for et, es, blk in pairs:
+    for et, es, blk in (
+        *((e, e, self_blocks[e]) for e in range(ne)),
+        *((et, es, blk) for (et, es), blk in near_blocks.items()),
+    ):
         a0, a1, b0, b1 = int(eo[et]), int(eo[et + 1]), int(eo[es]), int(eo[es + 1])
-        diff = np.asarray(blk, dtype=dt_use) - _eval_smooth_scalar_pair(
+        diff = np.asarray(blk, dtype=dt_use) - _eval_smooth_pair(
             pts[a0:a1], pts[b0:b1], nrms[b0:b1], wts[b0:b1], spec,
             beta_c, gamma_c, dt_use,
         )
@@ -322,10 +298,9 @@ def build_from_compressed_bbq(
                 for pt, _, _ in gt for ps, _, _ in gs
             )
             mat = (
-                _eval_smooth_scalar_pair(
+                _eval_smooth_pair(
                     pts[ot], pts[os_], nrms[os_], wts[os_], spec, bc, gc, dt_u,
-                )
-                if hs else np.zeros((ot.size, os_.size), dtype=dt_u)
+                ) if hs else np.zeros((ot.size, os_.size), dtype=dt_u)
             )
             for pt, bp, pl in gt:
                 for ps, sp_, sl in gs:
@@ -367,6 +342,273 @@ def build_from_compressed_bbq(
     )
 
 
+def _stream_vec_pair_norms(
+    lib_c: Any, tr: OccupiedBoxTree, dp_csr: sps.csr_matrix,
+    pts_p: np.ndarray, nrms_p: np.ndarray, wts_p: np.ndarray,
+    sw_p: np.ndarray, isw_p: np.ndarray, lns_d: np.ndarray, psz: np.ndarray, *,
+    d: int, vfc: int, mu: float, nu: float, alpha: float, beta: float,
+    gamma: float, cfg: OctreeMultigridConfig,
+) -> np.ndarray:
+    l0 = tr.levels[0]
+    nl1, pn = l0.n_list1_pairs, np.zeros(l0.n_list1_pairs, np.float64)
+    nm = 0 if cfg.strong_coupling_norm == "frobenius" else 1
+    swd, iswd, ks = np.repeat(sw_p, d), np.repeat(isw_p, d), 0
+    while ks < nl1:
+        ke, acc = ks, 0
+        while ke < nl1:
+            sk = int(psz[ke])
+            if acc > 0 and (acc + sk) * 8 > 16 * 1024 * 1024:
+                break
+            acc, ke = acc + sk, ke + 1
+        nch = ke - ks
+        ct, cs, csz = (
+            as_i64(l0.list1_tgt[ks:ke]), as_i64(l0.list1_src[ks:ke]), psz[ks:ke],
+        )
+        co, cf = _cumsum_offs(csz), np.empty(max(1, int(np.sum(csz))), np.float64)
+        lib_c.call(
+            "eval_vec_leaf_pairs", n_threads=cfg.n_threads, dim=d, vec_family=vfc,
+            mu=mu, nu=nu, beta=float(beta), gamma=float(gamma),
+            use_weight_scaling=int(cfg.use_weight_scaling), r1_n_comp=0,
+            r1_alpha=0.0, pair_tgt=ct, pair_src=cs,
+            leaf_starts=as_i64(tr.leaf_starts), leaf_ends=as_i64(tr.leaf_ends),
+            xyz_p=pts_p, nrm_p=nrms_p, w_p=wts_p, sw_p=as_f64(sw_p),
+            isw_p=as_f64(isw_p), r1_vecs_p=_mg_arr_f64(None),
+            n_fine_dofs=d * int(pts_p.shape[0]), out_offsets=co, out_flat=cf,
+        )
+        for ci in range(nch):
+            bt, bs = int(ct[ci]), int(cs[ci])
+            nt, ns, o0 = int(lns_d[bt]), int(lns_d[bs]), int(co[ci])
+            bv = cf[o0 : o0 + nt * ns].reshape(nt, ns)
+            a0, a1 = d * int(tr.leaf_starts[bt]), d * int(tr.leaf_ends[bt])
+            b0, b1 = d * int(tr.leaf_starts[bs]), d * int(tr.leaf_ends[bs])
+            ds = dp_csr[a0:a1, b0:b1]
+            if ds.nnz > 0:
+                da = ds.toarray()
+                bv += (
+                    swd[a0:a1, None] * da * iswd[None, b0:b1]
+                    if cfg.use_weight_scaling else da
+                )
+            if bt == bs and abs(alpha) > 0.0:
+                np.fill_diagonal(bv, bv.diagonal() + float(alpha))
+        cn = np.zeros(nch, np.float64)
+        lib_c.norms(
+            as_i64(lns_d[ct]), as_i64(lns_d[cs]), co, cf, nm, cn, int(cfg.n_threads),
+        )
+        pn[ks:ke], ks = cn, ke
+    return pn
+
+
+def _apply_multi_r1_c(
+    tr_: OccupiedBoxTree, q_list: list[np.ndarray], r1_unw: np.ndarray,
+    dp_idx: np.ndarray, sw_p: np.ndarray, wp: np.ndarray, nc: int, r1a: float,
+    use_ws: bool, d0c: list[np.ndarray], l1: np.ndarray,
+    f1c: dict[tuple[int, int], np.ndarray] | None,
+) -> None:
+    l0 = tr_.levels[0]
+    swd, wd, r1up = np.repeat(sw_p, nc), np.repeat(wp, nc), r1_unw[:, dp_idx]
+    rt_l, rs_l, rqt, rqs = [], [], [], []
+    for b in range(l0.n_boxes):
+        a0, a1 = nc * int(tr_.leaf_starts[b]), nc * int(tr_.leaf_ends[b])
+        vt = r1up[:, a0:a1] * swd[None, a0:a1] if use_ws else r1up[:, a0:a1]
+        vs = vt if use_ws else r1up[:, a0:a1] * wd[None, a0:a1]
+        rt_l.append(vt)
+        rs_l.append(vs)
+        rqt.append(vt @ q_list[b])
+        rqs.append(vs @ q_list[b])
+        d0c[b] = d0c[b] + r1a * (vt.T @ vs)
+    for kp in range(l0.n_list1_pairs):
+        bt, bs = int(l0.list1_tgt[kp]), int(l0.list1_src[kp])
+        l1[kp, : q_list[bt].shape[1], : q_list[bs].shape[1]] += (
+            r1a * (rqt[bt].T @ rqs[bs])
+        )
+        if f1c is not None:
+            f1c[(bt, bs)] = f1c[(bt, bs)] + r1a * (rt_l[bt].T @ rs_l[bs])
+
+
+def _build_element_mg(
+    cls: Any, *, is_vec: bool, nodes: np.ndarray, normals: np.ndarray,
+    weights: np.ndarray, spec: MultigridKernelSpec, alpha: complex | float,
+    beta: complex | float, gamma: complex | float, element_offsets: np.ndarray,
+    self_blocks: Sequence[np.ndarray],
+    near_blocks: dict[tuple[int, int], np.ndarray],
+    config: OctreeMultigridConfig | None,
+    fine_matvec: Callable[[np.ndarray], np.ndarray] | None,
+    delta_near_bsr: sps.bsr_matrix | None,
+    element_neighbors: Sequence[Sequence[int]] | None,
+    surface_component_ids: np.ndarray | None,
+    rank1_normal_alpha: float = 0.0,
+    rank1_normal_vecs: np.ndarray | None = None,
+) -> Any:
+    cfg = OctreeMultigridConfig() if config is None else config
+    ac, bc, gc = complex(alpha), complex(beta), complex(gamma)
+    ic = (not is_vec) and bool(spec.is_complex or ac.imag or bc.imag or gc.imag)
+    pts, nrms, wts = as_f64(nodes), as_f64(normals), as_f64(weights)
+    nn, d = int(pts.shape[0]), spec.dim
+    nc = d if is_vec else 1
+    eo = np.asarray(element_offsets, dtype=np.int64)
+    ne, nl = _elem_node_maps(eo, nn)
+    tr, t_ms, eb = _build_sized_tree(pts, spec, cfg, n_comp=nc)
+    nfl1, r1a = _need_fine_l1(cfg, is_vec=is_vec), (
+        float(rank1_normal_alpha) if is_vec else 0.0
+    )
+    r1u = (
+        np.atleast_2d(as_f64(rank1_normal_vecs))
+        if (is_vec and rank1_normal_vecs is not None and abs(r1a) > 0.0)
+        else ((nrms * wts[:, None]).reshape(1, nc * nn)
+              if (is_vec and abs(r1a) > 0.0) else None)
+    )
+    ucr1 = r1u is not None and r1u.shape[0] == 1 and rank1_normal_vecs is None
+    r1_unw = (
+        r1u / np.repeat(np.maximum(wts, 1e-30), nc)[None, :]
+        if (r1u is not None and abs(r1a) > 0.0) else None
+    )
+    vfc = (0 if spec.family == "stokes" else 1) if is_vec else 0
+    mu = float(
+        spec.viscosity if spec.family == "stokes" else spec.shear_modulus
+    ) if is_vec else 1.0
+    nu = float(spec.poisson_ratio) if is_vec else 0.0
+    st: dict[str, Any] = {}
+
+    def _ep(bt: int, bs: int) -> np.ndarray:
+        a0, a1 = int(tr.leaf_starts[bt]), int(tr.leaf_ends[bt])
+        b0, b1 = int(tr.leaf_starts[bs]), int(tr.leaf_ends[bs])
+        ot, os_, dtu = tr.perm[a0:a1], tr.perm[b0:b1], st["dt"]
+        mat = _eval_smooth_pair(
+            pts[ot], pts[os_], nrms[os_], wts[os_], spec, bc, gc, dtu,
+        )
+        dp, r1p = st.get("dp"), st.get("r1p")
+        if dp is not None:
+            mat += dp[nc * a0 : nc * a1, nc * b0 : nc * b1].toarray().astype(
+                dtu, copy=False,
+            )
+        elif not is_vec:
+            for et, bp, el in st["bg"][bt]:
+                for es, sp_, sl in st["bg"][bs]:
+                    be = self_blocks[et] if et == es else near_blocks.get((et, es))
+                    if be is not None:
+                        mat[np.ix_(bp, sp_)] = be[np.ix_(el, sl)].astype(
+                            dtu, copy=False,
+                        )
+        if r1p is not None and abs(r1a) > 0.0:
+            vt = r1p[:, nc * a0 : nc * a1] / np.maximum(
+                np.repeat(wts[ot], nc)[None, :], 1e-30,
+            )
+            mat += r1a * (vt.T @ r1p[:, nc * b0 : nc * b1])
+        if bt == bs:
+            np.fill_diagonal(mat, mat.diagonal() + _cast_coeff(ac, dtu))
+        if cfg.use_weight_scaling:
+            mat = (
+                _dof_scale(st["sw"][a0:a1], nc)[:, None] * mat
+                * _dof_scale(st["isw"][b0:b1], nc)[None, :]
+            )
+        return mat
+
+    def _bln(
+        tr_: OccupiedBoxTree, q_list: list[np.ndarray], sw_p: np.ndarray,
+        isw_p: np.ndarray, r_pad: int, dtu: np.dtype[Any],
+    ) -> tuple[
+        np.ndarray, list[np.ndarray], dict[tuple[int, int], np.ndarray] | None, bool,
+    ]:
+        l0, dp_idx = tr_.levels[0], _dof_perm(tr_, nc)
+        dp = (
+            _perm_csr(delta_near_bsr, dp_idx)
+            if delta_near_bsr is not None else None
+        )
+        st.update(
+            dp=dp, sw=sw_p, isw=isw_p, dt=dtu,
+            r1p=None if r1u is None else r1u[:, dp_idx], pn=None,
+        )
+        can_c = cfg.use_compiled_c and (
+            (dp is not None) if is_vec else (spec.family in _SCALAR_FAMILY_CODES)
+        )
+        lib = _get_mg_compiled_lib() if can_c else None
+        if lib is not None:
+            if (not is_vec) and dp is None:
+                dp = _build_delta_csr_from_elements(
+                    pts, nrms, wts, spec, bc, gc, eo, self_blocks, near_blocks,
+                    tr_.perm, dtu,
+                )
+                st["dp"] = dp
+            pp, np_, wp = (
+                as_f64(pts[tr_.perm]), as_f64(nrms[tr_.perm]), as_f64(wts[tr_.perm]),
+            )
+            qf, qo, lr = _pack_leaf_q_flat(q_list, stride=nc)
+            lnsd = nc * (tr_.leaf_ends - tr_.leaf_starts)
+            sl = (
+                16 * 1024 * 1024
+                if (is_vec and cfg.smoother == "list1_strong_coupling") else 0
+            )
+            do, df, fo, ff, stream, psz = _alloc_diag_and_fine(
+                l0, lnsd, dtu, nfl1, stream_limit=sl,
+            )
+            ai, ap = (
+                _aniso_inv_and_pref(spec)
+                if (not is_vec and spec.family == "anisotropic_diffusion")
+                else (None, 0.0)
+            )
+            l1 = np.zeros((l0.n_list1_pairs, r_pad, r_pad), dtype=dtu)
+            lib.proj_l1(
+                is_vec=is_vec, dim=d,
+                family_code=vfc if is_vec else _SCALAR_FAMILY_CODES[spec.family],
+                param=float(spec.param), mu=mu, nu=nu,
+                alpha=_cast_coeff(ac, dtu), beta=_cast_coeff(bc, dtu),
+                gamma=_cast_coeff(gc, dtu), rank1_alpha=r1a if ucr1 else 0.0,
+                use_weight_scaling=cfg.use_weight_scaling, a_inv=ai, aniso_pref=ap,
+                list1_tgt=as_i64(l0.list1_tgt), list1_src=as_i64(l0.list1_src),
+                leaf_starts=as_i64(tr_.leaf_starts), leaf_ends=as_i64(tr_.leaf_ends),
+                xyz_p=pp, nrm_p=np_, w_p=wp, sw_p=as_f64(sw_p), isw_p=as_f64(isw_p),
+                q_flat=qf, q_offsets=qo, leaf_ranks=lr,
+                d_indptr=_mg_arr_i32(None if dp is None else dp.indptr),
+                d_indices=_mg_arr_i32(None if dp is None else dp.indices),
+                d_data=(
+                    np.ascontiguousarray(dp.data, dtu)
+                    if dp is not None else np.zeros(1, dtu)
+                ),
+                has_delta=(dp is not None), diag_offsets=do, diag_out=df,
+                store_fine_l1=(nfl1 and not stream), fine_l1_offsets=fo,
+                fine_l1_out=ff, list1_out=l1, n_threads=int(cfg.n_threads),
+            )
+            d0c, f1c = _unpack_leaf_diag_and_fine(
+                df, do, lnsd, ff, fo, l0.list1_tgt, l0.list1_src,
+            )
+            if stream and dp is not None:
+                st["pn"] = _stream_vec_pair_norms(
+                    lib, tr_, dp, pp, np_, wp, sw_p, isw_p, lnsd, psz, d=d,
+                    vfc=vfc, mu=mu, nu=nu, alpha=float(ac.real), beta=float(bc.real),
+                    gamma=float(gc.real), cfg=cfg,
+                )
+            if r1_unw is not None and not ucr1 and abs(r1a) > 0.0:
+                _apply_multi_r1_c(
+                    tr_, q_list, r1_unw, dp_idx, sw_p, wp, nc, r1a,
+                    cfg.use_weight_scaling, d0c, l1, f1c,
+                )
+            return l1, d0c, f1c, True
+        if (not is_vec) and dp is None:
+            st["bg"] = [
+                [(int(e), np.nonzero(ei == e)[0], li[ei == e])
+                 for e in np.unique(ei)]
+                for b in range(l0.n_boxes)
+                for oi in [tr_.perm[int(tr_.leaf_starts[b]) : int(tr_.leaf_ends[b])]]
+                for ei, li in [(ne[oi], nl[oi])]
+            ]
+        return _project_leaf_list1_python(tr_, q_list, r_pad, dtu, nfl1, _ep)
+
+    return cls._assemble_from_leaf_near_blocks(
+        nodes=pts, normals=nrms, weights=wts, spec=spec,
+        alpha=float(ac.real) if is_vec else ac,
+        beta=float(bc.real) if is_vec else bc,
+        gamma=float(gc.real) if is_vec else gc,
+        config=cfg, tree=tr, t_tree_ms=t_ms, leaf_near_builder=_bln, is_complex=ic,
+        fine_matvec=fine_matvec, rank1_stab_vec=r1_unw, rank1_stab_alpha=r1a,
+        leaf_far_pair_eval=_ep,
+        leaf_pair_norms_getter=(lambda: st.get("pn")) if is_vec else None,
+        eff_max_bottom_dofs=eb,
+        node_elem=ne if element_neighbors is not None else None,
+        element_neighbors=element_neighbors,
+        surface_component_ids=surface_component_ids,
+    )
+
+
 def build_from_element_operator(
     cls: Any, *, nodes: np.ndarray, normals: np.ndarray, weights: np.ndarray,
     spec: MultigridKernelSpec, alpha: complex | float, beta: complex | float,
@@ -380,111 +622,29 @@ def build_from_element_operator(
     surface_component_ids: np.ndarray | None = None,
 ) -> Any:
     """Build :class:`OctreeBIEMultigrid` from any 2D/3D real/complex element BIE."""
-    cfg = OctreeMultigridConfig() if config is None else config
-    ac, bc, gc = complex(alpha), complex(beta), complex(gamma)
-    ic = bool(spec.is_complex or ac.imag or bc.imag or gc.imag)
-    pts, nrms, wts = as_f64(nodes), as_f64(normals), as_f64(weights)
-    eo = np.asarray(element_offsets, dtype=np.int64)
-    ne, nl = _elem_node_maps(eo, pts.shape[0])
-    tr, t_ms, eb = _build_sized_tree(pts, spec, cfg)
-    nfl1, st = _need_fine_l1(cfg), {}
+    return _build_element_mg(is_vec=False, **locals())
 
-    def _ep(bt: int, bs: int) -> np.ndarray:
-        a0, a1 = int(tr.leaf_starts[bt]), int(tr.leaf_ends[bt])
-        b0, b1 = int(tr.leaf_starts[bs]), int(tr.leaf_ends[bs])
-        ot, os_, dtu = tr.perm[a0:a1], tr.perm[b0:b1], st["dt"]
-        mat = _eval_smooth_scalar_pair(
-            pts[ot], pts[os_], nrms[os_], wts[os_], spec, bc, gc, dtu,
-        )
-        dp = st.get("dp")
-        if dp is not None:
-            mat += dp[a0:a1, b0:b1].toarray().astype(dtu, copy=False)
-        else:
-            for et, bp, el in st["bg"][bt]:
-                for es, sp_, sl in st["bg"][bs]:
-                    be = self_blocks[et] if et == es else near_blocks.get((et, es))
-                    if be is not None:
-                        mat[np.ix_(bp, sp_)] = be[np.ix_(el, sl)].astype(
-                            dtu, copy=False,
-                        )
-        if bt == bs:
-            np.fill_diagonal(mat, mat.diagonal() + _cast_coeff(ac, dtu))
-        return (st["sw"][a0:a1, None] * mat) * st["isw"][None, b0:b1] if (
-            cfg.use_weight_scaling
-        ) else mat
 
-    def _bln(
-        tr_: OccupiedBoxTree, q_list: list[np.ndarray], sw_p: np.ndarray,
-        isw_p: np.ndarray, r_pad: int, dtu: np.dtype[Any],
-    ) -> tuple[
-        np.ndarray, list[np.ndarray], dict[tuple[int, int], np.ndarray] | None, bool,
-    ]:
-        l0 = tr_.levels[0]
-        dp = (
-            _perm_csr(delta_near_bsr, tr_.perm)
-            if delta_near_bsr is not None else None
+def build_from_vector_element_operator(
+    cls: Any, *, nodes: np.ndarray, normals: np.ndarray, weights: np.ndarray,
+    spec: MultigridKernelSpec, alpha: float, beta: float, gamma: float,
+    element_offsets: np.ndarray, self_blocks: Sequence[np.ndarray],
+    near_blocks: dict[tuple[int, int], np.ndarray],
+    config: OctreeMultigridConfig | None = None,
+    fine_matvec: Callable[[np.ndarray], np.ndarray] | None = None,
+    delta_near_bsr: sps.bsr_matrix | None = None,
+    element_neighbors: Sequence[Sequence[int]] | None = None,
+    surface_component_ids: np.ndarray | None = None,
+    rank1_normal_alpha: float = 0.0,
+    rank1_normal_vecs: np.ndarray | None = None,
+) -> Any:
+    """Build :class:`OctreeBIEMultigrid` for a 2D or 3D coupled vector PDE."""
+    if not spec.is_vector:
+        raise ValueError(
+            f"from_vector_element_operator requires spec.family in "
+            f"{sorted(_VECTOR_MG_FAMILIES)}, got {spec.family!r}"
         )
-        st.update(dp=dp, sw=sw_p, isw=isw_p, dt=dtu)
-        lib = (
-            _get_mg_compiled_lib()
-            if (cfg.use_compiled_c and spec.family in _SCALAR_FAMILY_CODES)
-            else None
-        )
-        if lib is not None:
-            if dp is None:
-                dp = _build_delta_csr_from_elements(
-                    pts, nrms, wts, spec, bc, gc, eo, self_blocks, near_blocks,
-                    tr_.perm, dtu,
-                )
-                st["dp"] = dp
-            qf, qo, lr = _pack_leaf_q_flat(q_list)
-            lns = tr_.leaf_ends - tr_.leaf_starts
-            do, df, fo, ff, _, _ = _alloc_diag_and_fine(l0, lns, dtu, nfl1)
-            ai, ap = (
-                _aniso_inv_and_pref(spec)
-                if spec.family == "anisotropic_diffusion" else (None, 0.0)
-            )
-            l1 = np.zeros((l0.n_list1_pairs, r_pad, r_pad), dtype=dtu)
-            rc = lib.mg_project_leaf_list1(
-                int(spec.dim), int(_SCALAR_FAMILY_CODES[spec.family]),
-                float(spec.param), _cast_coeff(ac, dtu), _cast_coeff(bc, dtu),
-                _cast_coeff(gc, dtu), int(cfg.use_weight_scaling),
-                _mg_arr_f64(None if ai is None else ai.ravel()), float(ap),
-                int(l0.n_list1_pairs), int(r_pad), _mg_arr_i64(l0.list1_tgt),
-                _mg_arr_i64(l0.list1_src), _mg_arr_i64(tr_.leaf_starts),
-                _mg_arr_i64(tr_.leaf_ends), as_f64(pts[tr_.perm]), 1,
-                as_f64(nrms[tr_.perm]), _mg_arr_f64(wts[tr_.perm]),
-                _mg_arr_f64(sw_p), _mg_arr_f64(isw_p), qf, qo, lr,
-                int(dp is not None), _mg_arr_i32(None if dp is None else dp.indptr),
-                _mg_arr_i32(None if dp is None else dp.indices),
-                np.ascontiguousarray(dp.data, dtu) if dp is not None
-                else np.zeros(1, dtu),
-                1, do, df, int(nfl1), _mg_arr_i64(fo),
-                ff if ff is not None else np.zeros(1, dtu), l1, int(cfg.n_threads),
-            )
-            if rc == 0:
-                d0c, f1c = _unpack_leaf_diag_and_fine(
-                    df, do, lns, ff, fo, l0.list1_tgt, l0.list1_src,
-                )
-                return l1, d0c, f1c, True
-        if dp is None:
-            st["bg"] = [
-                [(int(e), np.nonzero(ei == e)[0], li[ei == e])
-                 for e in np.unique(ei)]
-                for b in range(l0.n_boxes)
-                for oi in [tr_.perm[int(tr_.leaf_starts[b]) : int(tr_.leaf_ends[b])]]
-                for ei, li in [(ne[oi], nl[oi])]
-            ]
-        return _project_leaf_list1_python(tr_, q_list, r_pad, dtu, nfl1, _ep)
-
-    return cls._assemble_from_leaf_near_blocks(
-        nodes=pts, normals=nrms, weights=wts, spec=spec, alpha=ac, beta=bc, gamma=gc,
-        config=cfg, tree=tr, t_tree_ms=t_ms, leaf_near_builder=_bln, is_complex=ic,
-        fine_matvec=fine_matvec, leaf_far_pair_eval=_ep, eff_max_bottom_dofs=eb,
-        node_elem=ne if element_neighbors is not None else None,
-        element_neighbors=element_neighbors,
-        surface_component_ids=surface_component_ids,
-    )
+    return _build_element_mg(is_vec=True, **locals())
 
 
 def build_from_matrix(
@@ -528,7 +688,6 @@ def build_from_matrix(
                 for b in range(tr.levels[0].n_boxes)
                 for ib in [tr.perm[int(tr.leaf_starts[b]) : int(tr.leaf_ends[b])]]
             ]
-    ex_l2 = cfg.list2_mode == "exact_galerkin" or rc_x
     nfl1 = _need_fine_l1(cfg, is_vec=(nc > 1))
 
     def _bln(
@@ -537,12 +696,8 @@ def build_from_matrix(
     ) -> tuple[
         np.ndarray, list[np.ndarray], dict[tuple[int, int], np.ndarray] | None, bool,
     ]:
-        dp = (
-            tr_.perm if nc == 1
-            else (nc * tr_.perm[:, None] + np.arange(nc, dtype=np.int64)).ravel()
-        )
-        swd, iswd = (
-            (sw_p, isw_p) if nc == 1 else (np.repeat(sw_p, nc), np.repeat(isw_p, nc))
+        dp, swd, iswd = (
+            _dof_perm(tr_, nc), _dof_scale(sw_p, nc), _dof_scale(isw_p, nc),
         )
 
         def _ep(bt: int, bs: int) -> np.ndarray:
@@ -559,241 +714,14 @@ def build_from_matrix(
         nodes=pts, normals=normals, weights=wts, spec=ks, alpha=alpha, beta=beta,
         gamma=gamma, config=cfg, tree=tr, t_tree_ms=t_ms, leaf_near_builder=_bln,
         is_complex=ic, r_rcip_leaf_blocks=rlb,
-        exact_galerkin_matrix=mat if ex_l2 else None, fine_matvec=lambda v: mat @ v,
-        eff_max_bottom_dofs=eb if nc > 1 else None,
+        exact_galerkin_matrix=mat if (cfg.list2_mode == "exact_galerkin" or rc_x) else None,  # noqa: E501
+        fine_matvec=lambda v: mat @ v, eff_max_bottom_dofs=eb if nc > 1 else None,
         node_elem=(
             _elem_node_maps(element_offsets, n)[0]
             if (element_offsets is not None and element_neighbors is not None)
             else None
         ),
         element_neighbors=element_neighbors, node_neighbors=node_neighbors,
-        surface_component_ids=surface_component_ids,
-    )
-
-
-def _stream_vec_pair_norms(
-    lib_c: Any, tr: OccupiedBoxTree, dp_csr: sps.csr_matrix,
-    pts_p: np.ndarray, nrms_p: np.ndarray, wts_p: np.ndarray,
-    sw_p: np.ndarray, isw_p: np.ndarray, lns_d: np.ndarray, psz: np.ndarray, *,
-    d: int, vfc: int, mu: float, nu: float, alpha: float, beta: float,
-    gamma: float, cfg: OctreeMultigridConfig,
-) -> np.ndarray:
-    l0 = tr.levels[0]
-    nl1, pn = l0.n_list1_pairs, np.zeros(l0.n_list1_pairs, np.float64)
-    nm = 0 if cfg.strong_coupling_norm == "frobenius" else 1
-    swd, iswd, ks = np.repeat(sw_p, d), np.repeat(isw_p, d), 0
-    while ks < nl1:
-        ke, acc = ks, 0
-        while ke < nl1:
-            sk = int(psz[ke])
-            if acc > 0 and (acc + sk) * 8 > 16 * 1024 * 1024:
-                break
-            acc, ke = acc + sk, ke + 1
-        nch = ke - ks
-        ct, cs, csz = (
-            as_i64(l0.list1_tgt[ks:ke]), as_i64(l0.list1_src[ks:ke]), psz[ks:ke],
-        )
-        co, cf = _cumsum_offs(csz), np.empty(max(1, int(np.sum(csz))), np.float64)
-        lib_c.mg_eval_vec_leaf_pairs_f64(
-            vfc, mu, nu, float(beta), float(gamma), int(cfg.use_weight_scaling),
-            0, 0.0, nch, ct, cs, _mg_arr_i64(tr.leaf_starts),
-            _mg_arr_i64(tr.leaf_ends), pts_p, nrms_p, wts_p, _mg_arr_f64(sw_p),
-            _mg_arr_f64(isw_p), _mg_arr_f64(None), d * int(pts_p.shape[0]), co, cf,
-            int(cfg.n_threads), dim=d,
-        )
-        for ci in range(nch):
-            bt, bs = int(ct[ci]), int(cs[ci])
-            nt, ns, o0 = int(lns_d[bt]), int(lns_d[bs]), int(co[ci])
-            bv = cf[o0 : o0 + nt * ns].reshape(nt, ns)
-            a0, a1 = d * int(tr.leaf_starts[bt]), d * int(tr.leaf_ends[bt])
-            b0, b1 = d * int(tr.leaf_starts[bs]), d * int(tr.leaf_ends[bs])
-            ds = dp_csr[a0:a1, b0:b1]
-            if ds.nnz > 0:
-                da = ds.toarray()
-                bv += (
-                    swd[a0:a1, None] * da * iswd[None, b0:b1]
-                    if cfg.use_weight_scaling else da
-                )
-            if bt == bs and abs(alpha) > 0.0:
-                np.fill_diagonal(bv, bv.diagonal() + float(alpha))
-        cn = np.zeros(nch, np.float64)
-        lib_c.mg_compute_block_norms_f64(
-            nch, as_i64(lns_d[ct]), as_i64(lns_d[cs]), co, cf, nm, cn,
-            int(cfg.n_threads),
-        )
-        pn[ks:ke], ks = cn, ke
-    return pn
-
-
-def build_from_vector_element_operator(
-    cls: Any, *, nodes: np.ndarray, normals: np.ndarray, weights: np.ndarray,
-    spec: MultigridKernelSpec, alpha: float, beta: float, gamma: float,
-    element_offsets: np.ndarray, self_blocks: Sequence[np.ndarray],
-    near_blocks: dict[tuple[int, int], np.ndarray],
-    config: OctreeMultigridConfig | None = None,
-    fine_matvec: Callable[[np.ndarray], np.ndarray] | None = None,
-    delta_near_bsr: sps.bsr_matrix | None = None,
-    element_neighbors: Sequence[Sequence[int]] | None = None,
-    surface_component_ids: np.ndarray | None = None,
-    rank1_normal_alpha: float = 0.0,
-    rank1_normal_vecs: np.ndarray | None = None,
-) -> Any:
-    """Build :class:`OctreeBIEMultigrid` for a 2D or 3D coupled vector PDE."""
-    if not spec.is_vector:
-        raise ValueError(
-            f"from_vector_element_operator requires spec.family in "
-            f"{sorted(_VECTOR_MG_FAMILIES)}, got {spec.family!r}"
-        )
-    del self_blocks, near_blocks
-    cfg = OctreeMultigridConfig() if config is None else config
-    pts, nrms, wts = as_f64(nodes), as_f64(normals), as_f64(weights)
-    nn, d = int(pts.shape[0]), spec.dim
-    ne, _ = _elem_node_maps(element_offsets, nn)
-    tr, t_ms, eb = _build_sized_tree(pts, spec, cfg, n_comp=d)
-    nfl1 = _need_fine_l1(cfg, is_vec=True)
-    vfc = 0 if spec.family == "stokes" else 1
-    mu = float(spec.viscosity if spec.family == "stokes" else spec.shear_modulus)
-    nu, r1a = float(spec.poisson_ratio), float(rank1_normal_alpha)
-    r1u = (
-        np.atleast_2d(as_f64(rank1_normal_vecs))
-        if (rank1_normal_vecs is not None and abs(r1a) > 0.0)
-        else ((nrms * wts[:, None]).reshape(1, d * nn) if abs(r1a) > 0.0 else None)
-    )
-    ucr1 = r1u is not None and r1u.shape[0] == 1 and rank1_normal_vecs is None
-    r1_unw = (
-        r1u / np.repeat(np.maximum(wts, 1e-30), d)[None, :]
-        if (r1u is not None and abs(r1a) > 0.0) else None
-    )
-    vpst: dict[str, Any] = {}
-
-    def _evp(bt: int, bs: int) -> np.ndarray:
-        a0, a1 = int(tr.leaf_starts[bt]), int(tr.leaf_ends[bt])
-        b0, b1 = int(tr.leaf_starts[bs]), int(tr.leaf_ends[bs])
-        ot, os_ = tr.perm[a0:a1], tr.perm[b0:b1]
-        st_ = np.zeros((ot.size, os_.size, d, d))
-        if abs(beta) > 0.0:
-            st_ += float(beta) * eval_multigrid_vec_dl_kernel(
-                pts[ot], pts[os_], nrms[os_], spec,
-            ) * wts[None, os_, None, None]
-        if abs(gamma) > 0.0:
-            st_ += float(gamma) * eval_multigrid_vec_sl_kernel(
-                pts[ot], pts[os_], spec,
-            ) * wts[None, os_, None, None]
-        mat = st_.transpose(0, 2, 1, 3).reshape(d * ot.size, d * os_.size)
-        dc, r1p = vpst.get("dp"), vpst.get("r1p")
-        if dc is not None:
-            mat += dc[d * a0 : d * a1, d * b0 : d * b1].toarray()
-        if r1p is not None and abs(r1a) > 0.0:
-            vt = r1p[:, d * a0 : d * a1] / np.maximum(
-                np.repeat(wts[ot], d)[None, :], 1e-30,
-            )
-            mat += r1a * (vt.T @ r1p[:, d * b0 : d * b1])
-        if bt == bs:
-            np.fill_diagonal(mat, mat.diagonal() + float(alpha))
-        if cfg.use_weight_scaling:
-            mat = (
-                np.repeat(vpst["sw"][a0:a1], d)[:, None] * mat
-                * np.repeat(vpst["isw"][b0:b1], d)[None, :]
-            )
-        return mat
-
-    def _bln(
-        tr_: OccupiedBoxTree, q_list: list[np.ndarray], sw_p: np.ndarray,
-        isw_p: np.ndarray, r_pad: int, dtu: np.dtype[Any],
-    ) -> tuple[
-        np.ndarray, list[np.ndarray], dict[tuple[int, int], np.ndarray] | None, bool,
-    ]:
-        l0 = tr_.levels[0]
-        dp_idx = as_i64(
-            (d * tr_.perm[:, None] + np.arange(d, dtype=np.int64)).ravel()
-        )
-        dp = (
-            _perm_csr(delta_near_bsr, dp_idx)
-            if delta_near_bsr is not None else None
-        )
-        vpst.update(
-            dp=dp, sw=sw_p, isw=isw_p,
-            r1p=None if r1u is None else r1u[:, dp_idx], pn=None,
-        )
-        lib = (
-            _get_mg_compiled_lib() if (cfg.use_compiled_c and dp is not None)
-            else None
-        )
-        if lib is not None and dp is not None:
-            pp, np_, wp = (
-                as_f64(pts[tr_.perm]), as_f64(nrms[tr_.perm]), as_f64(wts[tr_.perm]),
-            )
-            qf, qo, lr = _pack_leaf_q_flat(q_list, stride=d)
-            lnsd = d * (tr_.leaf_ends - tr_.leaf_starts)
-            sl = (
-                16 * 1024 * 1024 if cfg.smoother == "list1_strong_coupling" else 0
-            )
-            do, df, fo, ff, stream, psz = _alloc_diag_and_fine(
-                l0, lnsd, np.dtype(np.float64), nfl1, stream_limit=sl,
-            )
-            l1 = np.zeros((l0.n_list1_pairs, r_pad, r_pad))
-            rc = lib.mg_project_vec_leaf_list1_f64(
-                vfc, mu, nu, float(alpha), float(beta), float(gamma),
-                float(r1a if ucr1 else 0.0), int(cfg.use_weight_scaling),
-                int(l0.n_list1_pairs), int(r_pad), _mg_arr_i64(l0.list1_tgt),
-                _mg_arr_i64(l0.list1_src), _mg_arr_i64(tr_.leaf_starts),
-                _mg_arr_i64(tr_.leaf_ends), pp, np_, wp, _mg_arr_f64(sw_p),
-                _mg_arr_f64(isw_p), qf, qo, lr, 1, _mg_arr_i32(dp.indptr),
-                _mg_arr_i32(dp.indices), _mg_arr_f64(dp.data), 1, do, df,
-                int(nfl1 and not stream), _mg_arr_i64(fo), _mg_arr_f64(ff), l1,
-                int(cfg.n_threads), dim=d,
-            )
-            if rc == 0:
-                d0c, f1c = _unpack_leaf_diag_and_fine(
-                    df, do, lnsd, ff, fo, l0.list1_tgt, l0.list1_src,
-                )
-                if stream:
-                    vpst["pn"] = _stream_vec_pair_norms(
-                        lib, tr_, dp, pp, np_, wp, sw_p, isw_p, lnsd, psz, d=d,
-                        vfc=vfc, mu=mu, nu=nu, alpha=alpha, beta=beta, gamma=gamma,
-                        cfg=cfg,
-                    )
-                if r1_unw is not None and not ucr1 and abs(r1a) > 0.0:
-                    swd, wd = np.repeat(sw_p, d), np.repeat(wts[tr_.perm], d)
-                    r1up = r1_unw[:, dp_idx]
-                    rt_l, rs_l, rqt, rqs = [], [], [], []
-                    for b in range(l0.n_boxes):
-                        a0, a1 = (
-                            d * int(tr_.leaf_starts[b]), d * int(tr_.leaf_ends[b]),
-                        )
-                        vt = (
-                            r1up[:, a0:a1] * swd[None, a0:a1]
-                            if cfg.use_weight_scaling else r1up[:, a0:a1]
-                        )
-                        vs = (
-                            vt if cfg.use_weight_scaling
-                            else r1up[:, a0:a1] * wd[None, a0:a1]
-                        )
-                        rt_l.append(vt)
-                        rs_l.append(vs)
-                        rqt.append(vt @ q_list[b])
-                        rqs.append(vs @ q_list[b])
-                        d0c[b] = d0c[b] + r1a * (vt.T @ vs)
-                    for kp in range(l0.n_list1_pairs):
-                        bt, bs = int(l0.list1_tgt[kp]), int(l0.list1_src[kp])
-                        l1[kp, : q_list[bt].shape[1], : q_list[bs].shape[1]] += (
-                            r1a * (rqt[bt].T @ rqs[bs])
-                        )
-                        if f1c is not None:
-                            f1c[(bt, bs)] = f1c[(bt, bs)] + r1a * (
-                                rt_l[bt].T @ rs_l[bs]
-                            )
-                return l1, d0c, f1c, True
-        return _project_leaf_list1_python(tr_, q_list, r_pad, dtu, nfl1, _evp)
-
-    return cls._assemble_from_leaf_near_blocks(
-        nodes=pts, normals=nrms, weights=wts, spec=spec, alpha=float(alpha),
-        beta=float(beta), gamma=float(gamma), config=cfg, tree=tr, t_tree_ms=t_ms,
-        leaf_near_builder=_bln, is_complex=False, fine_matvec=fine_matvec,
-        rank1_stab_vec=r1_unw, rank1_stab_alpha=r1a, leaf_far_pair_eval=_evp,
-        leaf_pair_norms_getter=lambda: vpst.get("pn"), eff_max_bottom_dofs=eb,
-        node_elem=ne if element_neighbors is not None else None,
-        element_neighbors=element_neighbors,
         surface_component_ids=surface_component_ids,
     )
 
@@ -814,6 +742,61 @@ def _pack_stab_blocks(
     return (np.concatenate(parts) if parts else None), offs
 
 
+def _extract_leaf_curl_pack(
+    lib_h: Any, nl_t: int, tr: OccupiedBoxTree, c_csc: Sequence[Any],
+    qn: np.ndarray, n_threads: int,
+) -> tuple[tuple[np.ndarray, ...], list[np.ndarray]]:
+    c_ips = [as_i32(c_csc[a].indptr) for a in range(3)]
+    c_ixs = [_mg_arr_i32(c_csc[a].indices) for a in range(3)]
+    c_dts = [_mg_arr_f64(c_csc[a].data) for a in range(3)]
+    same = int(
+        np.array_equal(c_ips[0], c_ips[1]) and np.array_equal(c_ips[0], c_ips[2])
+        and np.array_equal(c_ixs[0], c_ixs[1]) and np.array_equal(c_ixs[0], c_ixs[2])
+    )
+    cnnz = (c_ips[0][1:] - c_ips[0][:-1]).astype(np.int64)
+    if not same:
+        cnnz += (c_ips[1][1:] - c_ips[1][:-1]) + (c_ips[2][1:] - c_ips[2][:-1])
+    csum = np.zeros(tr.perm.size + 1, np.int64)
+    np.cumsum(cnnz[tr.perm], out=csum[1:])
+    rcnt = csum[tr.leaf_ends] - csum[tr.leaf_starts]
+    roffs, traw = _cumsum_offs(rcnt), max(1, int(np.sum(rcnt)))
+    ws = {
+        "same_pattern": same, "leaf_starts": as_i64(tr.leaf_starts),
+        "leaf_ends": as_i64(tr.leaf_ends), "perm": as_i64(tr.perm),
+        "c0_ip": c_ips[0], "c0_ix": c_ixs[0], "c0_dt": c_dts[0],
+        "c1_ip": c_ips[1], "c1_ix": c_ixs[1], "c1_dt": c_dts[1],
+        "c2_ip": c_ips[2], "c2_ix": c_ixs[2], "c2_dt": c_dts[2],
+        "raw_offsets": roffs, "ws_row": np.empty(traw, np.int64),
+        "ws_col": np.empty(traw, np.int32), "ws_v0": np.empty(traw),
+        "ws_v1": np.empty(traw), "ws_v2": np.empty(traw),
+    }
+    aqc, nzc = np.zeros(nl_t, np.int64), np.zeros(nl_t, np.int64)
+    lib_h.call(
+        "extract_leaf_curl_csr", n_threads=n_threads, phase=0, **ws,
+        aq_starts=aqc, nnz_starts=nzc, out_aq_idx=np.zeros(1, np.int64),
+        out_row_counts=np.zeros(1, np.int64), out_col_idx=np.zeros(1, np.int32),
+        out_v0=np.zeros(1), out_v1=np.zeros(1), out_v2=np.zeros(1),
+    )
+    aqe, nze = np.cumsum(aqc, dtype=np.int64), np.cumsum(nzc, dtype=np.int64)
+    aqs, nzs, taq, tnz = aqe - aqc, nze - nzc, int(aqe[-1]), int(nze[-1])
+    aqg, crc = np.empty(max(1, taq), np.int64), np.zeros(max(1, taq), np.int64)
+    cci, cvs = np.empty(max(1, tnz), np.int32), [np.empty(max(1, tnz)) for _ in range(3)]  # noqa: E501
+    if tnz > 0:
+        lib_h.call(
+            "extract_leaf_curl_csr", n_threads=n_threads, phase=1, **ws,
+            aq_starts=aqs, nnz_starts=nzs, out_aq_idx=aqg, out_row_counts=crc,
+            out_col_idx=cci, out_v0=cvs[0], out_v1=cvs[1], out_v2=cvs[2],
+        )
+    crp = np.zeros(taq + 1, np.int64)
+    if taq > 0:
+        np.cumsum(crc[:taq], out=crp[1:])
+    aqx = as_f64(qn[aqg[:taq]]) if taq > 0 else np.zeros((1, 3))
+    return (
+        (aqs, aqe, aqx, crp, cci, cvs[0], cvs[1], cvs[2]),
+        [aqg[int(aqs[b]) : int(aqe[b])] for b in range(nl_t)],
+    )
+
+
 def build_hypersingular_multigrid(
     self: Any, config: OctreeMultigridConfig | None = None,
 ) -> Any:
@@ -821,10 +804,10 @@ def build_hypersingular_multigrid(
     from volumential.fmm.octree_bie_multigrid.multigrid import OctreeBIEMultigrid
 
     base_cfg = OctreeMultigridConfig() if config is None else config
-    cfg = OctreeMultigridConfig(
-        **{**base_cfg.__dict__, "use_weight_scaling": False,
-           "symmetrize_operator": True}
-    )
+    cfg = OctreeMultigridConfig(**{
+        **base_cfg.__dict__, "use_weight_scaling": False,
+        "symmetrize_operator": True,
+    })
     tr, t_ms, _ = _build_sized_tree(
         self.dof_nodes, self.spec, cfg, slender_guard=False,
     )
@@ -838,57 +821,21 @@ def build_hypersingular_multigrid(
         if (cfg.use_compiled_c and not nfl1 and nl_t > 0) else None
     )
     leaf_q_idx: list[np.ndarray] = []
-    leaf_c_sub: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    leaf_c_sub: list[tuple[np.ndarray, ...]] = []
     c_pack: tuple[np.ndarray, ...] | None = None
     if lib_h is not None:
-        c_ips = [as_i32(c_csc[a].indptr) for a in range(3)]
-        c_ixs = [as_i32(c_csc[a].indices) for a in range(3)]
-        c_dts = [as_f64(c_csc[a].data) for a in range(3)]
-        same = int(
-            np.array_equal(c_ips[0], c_ips[1]) and np.array_equal(c_ips[0], c_ips[2])
-            and np.array_equal(c_ixs[0], c_ixs[1])
-            and np.array_equal(c_ixs[0], c_ixs[2])
+        c_pack, leaf_q_idx = _extract_leaf_curl_pack(
+            lib_h, nl_t, tr, c_csc, qn, int(cfg.n_threads),
         )
-        aqc, nzc = np.zeros(nl_t, np.int64), np.zeros(nl_t, np.int64)
-        d64, d32, df64 = np.zeros(1, np.int64), np.zeros(1, np.int32), np.zeros(1)
-        ca = (
-            same, nl_t, _mg_arr_i64(tr.leaf_starts), _mg_arr_i64(tr.leaf_ends),
-            _mg_arr_i64(tr.perm), _mg_arr_i32(c_ips[0]), _mg_arr_i32(c_ixs[0]),
-            _mg_arr_f64(c_dts[0]), _mg_arr_i32(c_ips[1]), _mg_arr_i32(c_ixs[1]),
-            _mg_arr_f64(c_dts[1]), _mg_arr_i32(c_ips[2]), _mg_arr_i32(c_ixs[2]),
-            _mg_arr_f64(c_dts[2]),
-        )
-        lib_h.mg_extract_leaf_curl_csr_f64(
-            0, *ca, aqc, d64, nzc, d64, d64, d64, d32, df64, df64, df64,
-            int(cfg.n_threads),
-        )
-        aqe, nze = np.cumsum(aqc, dtype=np.int64), np.cumsum(nzc, dtype=np.int64)
-        aqs, nzs, taq, tnz = aqe - aqc, nze - nzc, int(aqe[-1]), int(nze[-1])
-        aqg, crc = np.empty(max(1, taq), np.int64), np.zeros(max(1, taq), np.int64)
-        cci, cvs = np.empty(max(1, tnz), np.int32), [
-            np.empty(max(1, tnz)) for _ in range(3)
-        ]
-        if tnz > 0:
-            lib_h.mg_extract_leaf_curl_csr_f64(
-                1, *ca, aqs, aqe, nzs, nze, aqg, crc, cci, cvs[0], cvs[1], cvs[2],
-                int(cfg.n_threads),
-            )
-        crp = np.zeros(taq + 1, np.int64)
-        if taq > 0:
-            np.cumsum(crc[:taq], out=crp[1:])
-        aqx = as_f64(qn[aqg[:taq]]) if taq > 0 else np.zeros((1, 3))
-        c_pack = (aqs, aqe, aqx, crp, cci, cvs[0], cvs[1], cvs[2])
-        leaf_q_idx = [aqg[int(aqs[b]) : int(aqe[b])] for b in range(nl_t)]
     else:
         for b in range(nl_t):
             ob = tr.perm[int(tr.leaf_starts[b]) : int(tr.leaf_ends[b])]
             subs = [c_csc[a][:, ob].tocsc() for a in range(3)]
             aq = np.unique(np.concatenate([s.indices for s in subs]))
             leaf_q_idx.append(aq)
-            leaf_c_sub.append((
-                subs[0][aq, :].toarray() if aq.size > 0 else np.zeros((0, ob.size)),
-                subs[1][aq, :].toarray() if aq.size > 0 else np.zeros((0, ob.size)),
-                subs[2][aq, :].toarray() if aq.size > 0 else np.zeros((0, ob.size)),
+            leaf_c_sub.append(tuple(
+                subs[a][aq, :].toarray() if aq.size > 0 else np.zeros((0, ob.size))
+                for a in range(3)
             ))
 
     cp_cache: dict[str, tuple[Any, ...]] = {}
@@ -905,9 +852,11 @@ def build_hypersingular_multigrid(
         cpsz = (aqe - aqs) * lr
         cpo, tot = _cumsum_offs(cpsz), max(1, int(np.sum(cpsz)))
         cp0, cp1, cp2 = np.empty(tot), np.empty(tot), np.empty(tot)
-        lib_h.mg_leaf_curl_spmm_f64(
-            len(q_list), aqs, aqe, crp, cci, cv0, cv1, cv2, lr, qo, qf, cpo,
-            cp0, cp1, cp2, int(cfg.n_threads),
+        lib_h.call(
+            "leaf_curl_spmm_batched", n_threads=cfg.n_threads,
+            aq_starts=aqs, aq_ends=aqe, c_row_ptr=crp, c_col_idx=cci,
+            c_v0=cv0, c_v1=cv1, c_v2=cv2, leaf_ranks=lr, q_offsets=qo, q_flat=qf,
+            cproj_offsets=cpo, cp0_out=cp0, cp1_out=cp1, cp2_out=cp2,
         )
         res = (lr, qo, qf, cpo, cp0, cp1, cp2)
         cp_cache["cur"] = (qt, *res)
@@ -919,17 +868,13 @@ def build_hypersingular_multigrid(
     ) -> tuple[np.ndarray, list[np.ndarray], float]:
         nb_ = tr_.levels[0].n_boxes
         rp = max(1, max((int(q.shape[1]) for q in q_list), default=1))
-        if c_pack is not None:
-            aqs, aqe, aqx = c_pack[:3]
-            xb = [
-                aqx[int(aqs[b]) : int(aqe[b])] if int(aqe[b]) > int(aqs[b])
-                else np.zeros((0, 3)) for b in range(nb_)
-            ]
-        else:
-            xb = [
+        xb = [
+            (c_pack[2][int(c_pack[0][b]) : int(c_pack[1][b])]
+             if int(c_pack[1][b]) > int(c_pack[0][b]) else np.zeros((0, 3)))
+            if c_pack is not None else (
                 qn[leaf_q_idx[b]] if leaf_q_idx[b].size > 0 else np.zeros((0, 3))
-                for b in range(nb_)
-            ]
+            ) for b in range(nb_)
+        ]
         skq, cjl, mj = _batched_bounded_skeleton_id(
             xb, s_idx_i, s_deg_i, tol=sk_tol, max_entry=2.0,
             max_rank=len(s_idx_i), use_compiled_c=cfg.use_compiled_c,
@@ -939,8 +884,7 @@ def build_hypersingular_multigrid(
             as_f64(xb[b][skq[b]]) if skq[b].size > 0 else np.zeros((0, 3))
             for b in range(nb_)
         ]
-        sp = max(1, max((int(s.shape[0]) for s in csc), default=1))
-        c0 = np.zeros((nb_, 3, rp, sp))
+        c0 = np.zeros((nb_, 3, rp, max(1, max((int(s.shape[0]) for s in csc), default=1))))  # noqa: E501
         if c_pack is not None and lib_h is not None:
             lr, _, _, cpo, cp0, cp1, cp2 = _cproj(q_list)
             aqs, aqe = c_pack[0], c_pack[1]
@@ -955,12 +899,12 @@ def build_hypersingular_multigrid(
                         )
         else:
             for b in range(nb_):
-                jq = cjl[b]
-                sb = int(jq.shape[1])
+                jq, sb = cjl[b], int(cjl[b].shape[1])
                 if sb > 0:
-                    qb = q_list[b]
                     for a, cas in enumerate(leaf_c_sub[b]):
-                        c0[b, a, : qb.shape[1], :sb] = (cas @ qb).T @ jq
+                        c0[b, a, : q_list[b].shape[1], :sb] = (
+                            (cas @ q_list[b]).T @ jq
+                        )
         return c0, csc, mj
 
     def _eval_hyp_pair(
@@ -999,7 +943,7 @@ def build_hypersingular_multigrid(
             mat += stab_a * (
                 s_vecs[:, tr_.perm[a0:a1]].T @ s_vecs[:, tr_.perm[b0:b1]]
             )
-        return 0.5 * (mat + mat.T) if (dp_csr is not None and bt == bs) else mat
+        return _sym(mat) if (dp_csr is not None and bt == bs) else mat
 
     def _bln(
         tr_: OccupiedBoxTree, q_list: list[np.ndarray], _sw: np.ndarray,
@@ -1017,17 +961,27 @@ def build_hypersingular_multigrid(
                 _pack_stab_blocks(nl_, s_vecs, tr_, q_list)
                 if r1n > 0 else (None, np.zeros(nl_, np.int64))
             )
-            dip, dix, ddt = as_i32(dp.indptr), as_i32(dp.indices), as_f64(dp.data)
+            dip, dix = _mg_arr_i32(dp.indptr), _mg_arr_i32(dp.indices)
+            ddt = _mg_arr_f64(dp.data)
             l1 = np.zeros((l0.n_list1_pairs, r_pad, r_pad))
             l1t, l1s = as_i64(l0.list1_tgt), as_i64(l0.list1_src)
-            rev = _build_reverse_pair_map(l1t, l1s)
-            lib_h.mg_project_maue_leaf_list1_f64(
-                int(l0.n_list1_pairs), int(r_pad), l1t, l1s, int(rev is not None),
-                _mg_arr_i64(rev), lr, _mg_arr_i64(tr_.leaf_starts),
-                _mg_arr_i64(tr_.leaf_ends), aqs, aqe, aqx, cpo, cp0, cp1, cp2,
-                int(dp.nnz > 0), dip, dix, ddt, qf, qo, r1n, float(stab_a),
-                _mg_arr_f64(svpf), svpo, l1, int(cfg.n_threads),
-            )
+            rev, np_l1 = _build_reverse_pair_map(l1t, l1s), int(l0.n_list1_pairs)
+            ch_p = min(np_l1, 64) if np_l1 > 0 else 1
+            if np_l1 > 0:
+                lib_h.run_chunks(
+                    "project_maue_leaf_list1", np_l1, ch_p, int(cfg.n_threads),
+                    "pair_start", has_rev_pair=int(rev.size > 0),
+                    has_delta_csr=int(dp.nnz > 0), r1_n_comp=r1n,
+                    stab_alpha=float(stab_a), list1_tgt=l1t, list1_src=l1s,
+                    rev_pair_idx=rev if rev.size > 0 else l1t, leaf_ranks=lr,
+                    leaf_starts=as_i64(tr_.leaf_starts),
+                    leaf_ends=as_i64(tr_.leaf_ends), aq_starts=aqs, aq_ends=aqe,
+                    aq_xyz=aqx, cproj_offsets=cpo, cproj0=cp0, cproj1=cp1,
+                    cproj2=cp2, d_indptr=dip, d_indices=dix, d_data=ddt,
+                    q_flat=qf, q_offsets=qo, sv_proj_flat=_mg_arr_f64(svpf),
+                    sv_proj_offsets=svpo, tr_ws=np.empty(max(1, ch_p * 3 * r_pad)),
+                    list1_out=l1,
+                )
             if cfg.basis == "trilinear_hat" and cfg.smoother in (
                 "damped_jacobi", "sym_gauss_seidel",
             ):
@@ -1041,11 +995,18 @@ def build_hypersingular_multigrid(
                     _pack_stab_blocks(nl_, s_vecs, tr_, None)
                     if r1n > 0 else (None, np.zeros(nl_, np.int64))
                 )
-                lib_h.mg_project_maue_leaf_diag_sparse_f64(
-                    nl_, _mg_arr_i64(tr_.leaf_starts), _mg_arr_i64(tr_.leaf_ends),
-                    aqs, aqe, aqx, crp, cci, cv0, cv1, cv2, int(dp.nnz > 0),
-                    dip, dix, ddt, r1n, float(stab_a), _mg_arr_f64(svlf), svlo,
-                    do, df, int(cfg.n_threads),
+                mnb, ch_b = max(1, int(np.max(lns))), min(nl_, 64)
+                lib_h.run_chunks(
+                    "project_maue_leaf_diag_sparse", nl_, ch_b, int(cfg.n_threads),
+                    "leaf_start", has_delta_csr=int(dp.nnz > 0), r1_n_comp=r1n,
+                    stab_alpha=float(stab_a), max_nb=mnb,
+                    leaf_starts=as_i64(tr_.leaf_starts),
+                    leaf_ends=as_i64(tr_.leaf_ends), aq_starts=aqs, aq_ends=aqe,
+                    aq_xyz=aqx, c_row_ptr=crp, c_col_idx=cci, c_v0=cv0, c_v1=cv1,
+                    c_v2=cv2, d_indptr=dip, d_indices=dix, d_data=ddt,
+                    sv_leaf_flat=_mg_arr_f64(svlf), sv_leaf_offsets=svlo,
+                    diag_offsets=do, acc_ws=np.empty(max(1, ch_b * 3 * mnb)),
+                    diag_out=df,
                 )
                 d0c = _unpack_leaf_diag_and_fine(
                     df, do, lns, None, None, l1t, l1s,

@@ -16,16 +16,16 @@ from volumential.fmm._bie_common.quadrature import (
     cached_leggauss,
     eval_intrinsic_patch_chart_batched,
     lagrange_1d_val_deriv,
+    spectral_grid_transfer_1d,
 )
 from volumential.fmm.compressed_bbq import (
-    BBQKernelSpec,
     CompressedBBQOperator,
     CompressedBlock,
     IntrinsicPatchSurface,
-    eval_windowed_kernel,
 )
 from volumential.fmm.fast_surface_bie._backend import (
     _assemble_coarse_far_matrix_loopty,
+    _eval_combined_greens_3d,
     _pack_far_csr,
 )
 
@@ -46,12 +46,11 @@ def build_spectral_grid_transfer_1d(
     v_f, v_c = legvander(x_f, q_coarse - 1) * sc, legvander(x_c, q_coarse - 1) * sc
     return (
         as_f64(v_c @ (v_f.T * w_f[None, :])),
-        as_f64(lagrange_1d_val_deriv(x_c, x_f)[0]),
+        as_f64(spectral_grid_transfer_1d(q_coarse, q_fine)),
     )
 
 
 def _apply_1d_transfer(field: np.ndarray, mat: np.ndarray) -> np.ndarray:
-    """Separably apply a 1D ``(q_out, q_in)`` transfer matrix on each patch."""
     q_o, q_i = mat.shape
     arr = np.asarray(field)
     n_p = arr.size // (q_i * q_i)
@@ -73,7 +72,6 @@ def prolongate_patch_field(field: np.ndarray, p_1d: np.ndarray) -> np.ndarray:
 def _sample_coarse_patch_geometry(
     surface: IntrinsicPatchSurface, q_coarse: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate exact intrinsic coarse patch ``(nodes, normals, weights)``."""
     x_c, w_c = cached_leggauss(q_coarse)
     gu, gv = np.meshgrid(x_c, x_c, indexing="ij")
     lu, du = lagrange_1d_val_deriv(surface.gl_x, gu.ravel())
@@ -93,19 +91,18 @@ def _sample_coarse_patch_geometry(
 def _project_block_to_coarse(
     blk: CompressedBlock, r_2d: np.ndarray, p_2d: np.ndarray, dt: np.dtype[Any]
 ) -> np.ndarray:
-    """Compute exact Galerkin coarse block ``R_2d @ B @ P_2d``."""
     if blk.rank == 0:
         return np.zeros((r_2d.shape[0], r_2d.shape[0]), dtype=dt)
-    p_col = p_2d[blk.col_idx, :]
+    p_col, u = p_2d[blk.col_idx, :], blk.u_factor.astype(dt, copy=False)
     if blk.is_dense_active or blk.v_factor is None:
-        return (r_2d[:, blk.row_idx] @ blk.u_factor.astype(dt, copy=False)) @ p_col
+        return (r_2d[:, blk.row_idx] @ u) @ p_col
     vp = blk.v_factor.astype(dt, copy=False) @ p_col
     if blk.skel_rows is not None and blk.rest_rows is not None:
         ru = r_2d[:, blk.skel_rows].astype(dt, copy=True)
         if len(blk.rest_rows) > 0:
-            ru = ru + r_2d[:, blk.rest_rows] @ blk.u_factor.astype(dt, copy=False)
+            ru = ru + r_2d[:, blk.rest_rows] @ u
         return ru @ vp
-    return (r_2d[:, blk.row_idx] @ blk.u_factor.astype(dt, copy=False)) @ vp
+    return (r_2d[:, blk.row_idx] @ u) @ vp
 
 
 @dataclass(frozen=True)
@@ -135,7 +132,6 @@ class _TwoLevelCoarsePreconditionerBase:
         far_neighbors: Any, q_coarse: int, use_self_smoother: bool,
         is_complex: bool, n_threads: int, use_compiled: bool,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.dtype[Any], Any, float]:
-        """Initialize transfer operators and assemble the coarse far matrix."""
         self.surface = surface
         self.q_fine, self.q_coarse = surface.quad_order, int(q_coarse)
         self.n_panels, self.n_b, self.n_c = (
@@ -154,7 +150,6 @@ class _TwoLevelCoarsePreconditionerBase:
         )
         r_2d = as_f64(np.kron(self.r_1d, self.r_1d))
         p_2d = as_f64(np.kron(self.p_1d, self.p_1d))
-
         t0 = time.perf_counter()
         c_nodes, c_nrms, c_wts = _sample_coarse_patch_geometry(
             surface, self.q_coarse
@@ -172,27 +167,21 @@ class _TwoLevelCoarsePreconditionerBase:
             cp = c_nodes.reshape(self.n_panels, self.n_c, 3)
             cn = c_nrms.reshape(self.n_panels, self.n_c, 3)
             cw = c_wts.reshape(self.n_panels, self.n_c)
-            s_dl = BBQKernelSpec(family, "double", param)
-            s_sl = BBQKernelSpec(family, "single", param)
-            bv: Any = self.beta if self.is_complex else float(self.beta.real)
-            gv: Any = self.gamma if self.is_complex else float(self.gamma.real)
             for i, f_idx in enumerate(far_neighbors):
                 if not f_idx:
                     continue
                 fa = np.asarray(f_idx, dtype=np.int32)
-                diff = cp[i][:, None, :] - cp[fa].reshape(-1, 3)[None, :, :]
-                kt = np.zeros((self.n_c, len(fa) * self.n_c), dtype=dt)
-                if abs(self.beta) > 0.0:
-                    nf = cn[fa].reshape(-1, 3)[None, :, :]
-                    kt += bv * eval_windowed_kernel(diff, nf, s_dl, part="full")
-                if abs(self.gamma) > 0.0:
-                    kt += gv * eval_windowed_kernel(diff, None, s_sl, part="full")
-                kt *= cw[fa].reshape(1, -1)
-                i0, i1 = i * self.n_c, (i + 1) * self.n_c
+                kt = _eval_combined_greens_3d(
+                    cp[i][:, None, :] - cp[fa].reshape(-1, 3)[None, :, :],
+                    cn[fa].reshape(-1, 3)[None, :, :], family=family,
+                    param=float(param), beta_dl=self.beta, gamma_sl=self.gamma,
+                    is_complex=self.is_complex,
+                ) * cw[fa].reshape(1, -1)
+                i0 = i * self.n_c
                 for lk, j in enumerate(f_idx):
-                    a_c[i0:i1, j * self.n_c : (j + 1) * self.n_c] = kt[
-                        :, lk * self.n_c : (lk + 1) * self.n_c
-                    ]
+                    a_c[i0 : i0 + self.n_c, j * self.n_c : (j + 1) * self.n_c] = (
+                        kt[:, lk * self.n_c : (lk + 1) * self.n_c]
+                    )
         far_ms = (time.perf_counter() - t0) * 1e3
         a_val: Any = self.alpha if self.is_complex else float(self.alpha.real)
         idx = np.arange(self.n_coarse_dofs)
@@ -203,21 +192,19 @@ class _TwoLevelCoarsePreconditionerBase:
         self, a_coarse: np.ndarray, self_blocks: np.ndarray,
         dt: np.dtype[Any], a_val: Any,
     ) -> tuple[float, float, float]:
-        """Factor ``a_coarse`` and invert diagonal self blocks if enabled."""
-        mb = float(a_coarse.nbytes / (1024.0 * 1024.0))
-        t0 = time.perf_counter()
+        mb, t0 = float(a_coarse.nbytes / (1024.0 * 1024.0)), time.perf_counter()
         self._lu_piv = sla.lu_factor(a_coarse, overwrite_a=True, check_finite=False)
-        lu_ms = (time.perf_counter() - t0) * 1e3
-        t1 = time.perf_counter()
-        self._self_inv: np.ndarray | None = None
-        if self.use_self_smoother:
-            eye = np.eye(self.n_b, dtype=dt)[None, :, :]
-            d_self = a_val * np.broadcast_to(
-                eye, (self.n_panels, self.n_b, self.n_b)
-            ).copy()
-            d_self += self_blocks.astype(dt, copy=False)
-            self._self_inv = np.ascontiguousarray(np.linalg.inv(d_self), dtype=dt)
-        self.total_apply_ms, self.n_applies = 0.0, 0
+        lu_ms, t1 = (time.perf_counter() - t0) * 1e3, time.perf_counter()
+        self._self_inv: np.ndarray | None = (
+            np.ascontiguousarray(
+                np.linalg.inv(
+                    a_val * np.eye(self.n_b, dtype=dt)[None, :, :]
+                    + self_blocks.astype(dt, copy=False)
+                ),
+                dtype=dt,
+            ) if self.use_self_smoother else None
+        )
+        self.reset_timers()
         return mb, lu_ms, (time.perf_counter() - t1) * 1e3
 
     def reset_timers(self) -> None:
@@ -262,8 +249,7 @@ class TwoLevelCoarseBIEPreconditioner(_TwoLevelCoarsePreconditionerBase):
         use_self_smoother: bool = True, n_threads: int = 0,
         use_compiled: bool = True,
     ) -> None:
-        t0 = time.perf_counter()
-        ref = op_dl if op_dl is not None else op_sl
+        t0, ref = time.perf_counter(), (op_dl if op_dl is not None else op_sl)
         if ref is None:
             raise ValueError("At least one of op_dl or op_sl must be provided")
         if ref.config.windowed_dmk:
@@ -297,8 +283,8 @@ class TwoLevelCoarseBIEPreconditioner(_TwoLevelCoarsePreconditionerBase):
             self_sum += coeff * sb
             sb_c = np.matmul(np.matmul(r_2d, sb), p_2d)
             for i in range(self.n_panels):
-                i0, i1 = i * self.n_c, (i + 1) * self.n_c
-                a_coarse[i0:i1, i0:i1] += coeff * sb_c[i]
+                i0 = i * self.n_c
+                a_coarse[i0 : i0 + self.n_c, i0 : i0 + self.n_c] += coeff * sb_c[i]
             for blk in op_cur.near_blocks:
                 if blk.rank > 0:
                     i0 = int(blk.target_patch) * self.n_c

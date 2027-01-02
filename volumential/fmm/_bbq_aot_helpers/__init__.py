@@ -37,12 +37,10 @@ _LOCK, _STATE = threading.Lock(), {"initialized": False, "handle": None}
 
 
 def _st(base: str, is_c: bool) -> str:
-    """Return specialized real/complex stage name."""
     return f"{base}_{'c128' if is_c else 'f64'}"
 
 
 def _scale_ell(o: int, kc: int, p: float, rad: float, *, outgoing: bool) -> _A:
-    """Compute length-34 regular or outgoing radial scale factors."""
     sc, pv, rv = np.ones(MAX_ORDER_P2, np.float64), float(p), float(rad)
     if kc == 1:
         v = sp_special.spherical_in(np.arange(o + 1, dtype=np.int64), pv * rv)
@@ -59,7 +57,6 @@ def _scale_ell(o: int, kc: int, p: float, rad: float, *, outgoing: bool) -> _A:
 def _src(
     src6: tuple[_A, ...], sw: _A, is_c: bool, *, sw_real: bool = False
 ) -> tuple[_A, ...]:
-    """Pack reshaped contiguous 2D panel-node source arrays positionally."""
     sx2 = _f(src6[0])
     sh = sx2.shape
     sw2 = (_f(sw) if sw_real else _r(sw, is_c)).reshape(sh)
@@ -67,7 +64,6 @@ def _src(
 
 
 def _layer(ly: _L, is_c: bool, g_only: bool = False) -> tuple[Any, ...]:
-    """Pack common PDE/layer scalar arguments positionally."""
     kc, p, bdl, gsl = ly
     cb, cg = complex(bdl), complex(gsl)
     base = (
@@ -85,7 +81,6 @@ class BBQAOTHelpers:
         self.openmp, self._sh_t = bool(openmp), build_sh_tables()
 
     def _run(self, stage: str, nt: int, *args: Any) -> None:
-        """Execute one compiled bundle stage within ``thread_scope``."""
         with thread_scope(nt):
             self.bundle[stage](*args)
 
@@ -93,7 +88,6 @@ class BBQAOTHelpers:
         self, oi: int, kce: int, p: float, rad: float, ur: int, osc: _A,
         cd2: _A, gs2: _A, is_c: bool, phi: _A,
     ) -> None:
-        """Invoke ``octree_m2l_eval_phi`` inside an active thread scope."""
         self.bundle[_st("octree_m2l_eval_phi", is_c)](
             oi, kce, float(p), float(rad), int(ur) if is_c else 0,
             osc, cd2, gs2, *self._sh_t, phi,
@@ -261,23 +255,29 @@ class BBQAOTHelpers:
         self, st: str, q: int, ly: _L, tbl: Any, pn: _A, is_c: bool, nt: int,
         *tail: _A,
     ) -> None:
-        """Dispatch ``self_apply`` or ``build_self_blocks``."""
         qi, nti = int(q), int(tbl.n_tris)
         pan3 = _f(pn).reshape(-1, qi * qi, 3)
         if pan3.shape[0] <= 0 or qi <= 0 or nti <= 0:
             return
         self._run(
             _st(st, is_c), nt, qi, *_layer(ly, is_c),
-            *(_i(a).reshape(nti) for a in (
-                tbl.tri_tgt_node, tbl.tri_is_u_perp, tbl.tri_n_rad, tbl.tri_n_psi
-            )),
-            *(_i6(a).reshape(nti) for a in (
-                tbl.tri_lp_off, tbl.tri_lpar_off, tbl.tri_w_off
-            )),
-            *(_f(a).ravel() for a in (
-                tbl.all_l_perp, tbl.all_d_perp,
-                tbl.all_l_par, tbl.all_d_par, tbl.all_w_tri,
-            )),
+            *(
+                _i(a).reshape(nti)
+                for a in (
+                    tbl.tri_tgt_node, tbl.tri_is_u_perp, tbl.tri_n_rad, tbl.tri_n_psi
+                )
+            ),
+            *(
+                _i6(a).reshape(nti)
+                for a in (tbl.tri_lp_off, tbl.tri_lpar_off, tbl.tri_w_off)
+            ),
+            *(
+                _f(a).ravel()
+                for a in (
+                    tbl.all_l_perp, tbl.all_d_perp, tbl.all_l_par, tbl.all_d_par,
+                    tbl.all_w_tri,
+                )
+            ),
             pan3, *tail,
         )
 
@@ -314,9 +314,8 @@ class BBQAOTHelpers:
         np_i, nb = pan3.shape[0], qi * qi
         if np_i <= 0 or qi <= 0 or tl1.size == 0:
             return
-        is_c, gln, kp = bool(np.iscomplexobj(out)), _f(gn).ravel(), np.zeros(
-            np_i, np.int64
-        )
+        is_c, gln = bool(np.iscomplexobj(out)), _f(gn).ravel()
+        kp = np.zeros(np_i, np.int64)
         self._run(
             _st("touching_sinh_apply", is_c), nt, qi, int(ns), float(spw),
             *_layer(ly, is_c), *lagrange_tables_padded(qi, gx, bw, max_q=_qk.MAX_Q),
@@ -377,7 +376,6 @@ class BBQAOTHelpers:
 
 
 def _compile_bbq_stage_bundle() -> tuple[Any | None, bool]:
-    """Compile all Fast BBQ Loopty kernels into one cached ``StageBundle``."""
     p2l_c = DisjointWriteContract(
         loop_var="p", buffers=("t_data",),
         statement="pair_t_off prefix sums partition t_data into disjoint ranges",
@@ -394,32 +392,43 @@ def _compile_bbq_stage_bundle() -> tuple[Any | None, bool]:
         ("p2l_surface", _sk.bbq_p2l_surface_kernel, True, "b", 4, None),
         ("octree_p2m_sh", _sk.octree_p2m_sh_kernel, False, "b", 2, None),
         ("octree_m2l_eval_phi", _sk.octree_m2l_eval_phi_kernel, True, "g", 0, None),
-        ("octree_m2l_apply_phi", _sk.octree_m2l_apply_phi_kernel,
-         False, "b", 2, None),
-        ("build_p2l_transfers", _sk.bbq_build_p2l_transfers_kernel,
-         True, "p", 4, p2l_c),
-        ("target_specific_addthm", _sk.bbq_target_specific_addthm_kernel,
-         True, "t", 16, None),
+        (
+            "octree_m2l_apply_phi",
+            _sk.octree_m2l_apply_phi_kernel, False, "b", 2, None,
+        ),
+        (
+            "build_p2l_transfers",
+            _sk.bbq_build_p2l_transfers_kernel, True, "p", 4, p2l_c,
+        ),
+        (
+            "target_specific_addthm",
+            _sk.bbq_target_specific_addthm_kernel, True, "t", 16, None,
+        ),
         ("self_apply", sq.specialize(build_blocks=False), True, "p", 0, None),
         ("build_self_blocks", sq.specialize(build_blocks=True), True, "p", 0, None),
-        ("touching_sinh_apply", _qk.bbq_touching_sinh_apply_kernel,
-         True, "i", 2, None),
+        (
+            "touching_sinh_apply",
+            _qk.bbq_touching_sinh_apply_kernel, True, "i", 2, None,
+        ),
         ("build_pair_blocks", _qk.bbq_build_pair_blocks_kernel, True, "p", 4, None),
-        ("rrqr_compress_blocks", _qk.bbq_rrqr_compress_blocks_kernel,
-         False, "p", 4, None),
+        (
+            "rrqr_compress_blocks",
+            _qk.bbq_rrqr_compress_blocks_kernel, False, "p", 4, None,
+        ),
     )
     for dt, is_c in ((np.float64, False), (np.complex128, True)):
         for pfx, knl, hic, pl, ch, ct in specs:
             sp = knl.specialize(T_RC=dt, **({"is_complex": is_c} if hic else {}))
             sc = (
                 Schedule(sp).parallelize_disjoint(pl, contract=ct)
-                if ct is not None else Schedule(sp).parallelize_disjoint(pl)
+                if ct is not None
+                else Schedule(sp).parallelize_disjoint(pl)
             )
             stages[_st(pfx, is_c)] = (
                 sc.schedule_dynamic(pl, policy="dynamic", chunk=ch) if ch > 0 else sc
             )
     return compile_stage_bundle(
-        stages, name="volumential_bbq_helpers_v024", compose_inner_contracts=True
+        stages, name="volumential_bbq_helpers_v025", compose_inner_contracts=True
     )
 
 

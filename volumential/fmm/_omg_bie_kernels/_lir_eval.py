@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
+# pyright: reportGeneralTypeIssues=false
 """Checked Loopty LIR CSR smoothers, topology/curl builders, and pair kernels."""
 
 from __future__ import annotations

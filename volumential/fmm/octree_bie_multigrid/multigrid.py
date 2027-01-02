@@ -11,7 +11,7 @@ from typing import Any, Literal
 import numpy as np
 from scipy import linalg as sla, sparse as sps
 
-from volumential.fmm._bie_common.dispatch import as_f64, as_i32, as_i64
+from volumential.fmm._bie_common.dispatch import DUMMY_I64, as_f64, as_i32, as_i64
 from volumential.fmm._omg_bie_kernels import (
     load_omg_bie_aot_helpers as _get_mg_compiled_lib,
     native_c_omg_bie_kernel as _get_mg_loopty_kernel,
@@ -28,6 +28,7 @@ from volumential.fmm.octree_bie_multigrid._factories import (
     build_from_vector_element_operator,
 )
 from volumential.fmm.octree_bie_multigrid.kernels import (
+    _cumsum_offs,
     _vec_far_constants,
     eval_multigrid_vec_dl_tensor,
     eval_multigrid_vec_sl_kernel,
@@ -45,18 +46,78 @@ from volumential.fmm.octree_bie_multigrid.types import (
     OperatorOrder,
     OrthonormalBoxLevel,
     TrilinearHatLevel,
-    _mg_arr_f64,
-    _mg_arr_i32,
-    _mg_arr_i64,
     auto_multigrid_config,
 )
 from volumential.tree.occupied import OccupiedBoxTree
+
+
+def _up_down(
+    lev: int, nl: int, q0: Any, up_fn: Callable[[int, Any], Any],
+    top_fn: Callable[[Any], Any], dn_fn: Callable[[int, Any, Any], Any],
+) -> Any:
+    up = [q0]
+    for k in range(lev, nl - 1):
+        up.append(up_fn(k, up[-1]))
+    loc = top_fn(up[-1])
+    for k in range(nl - 2, lev, -1):
+        loc = dn_fn(k, loc, up[k - lev])
+    return loc
+
+
+def _rows_from_key_vals(
+    keys: np.ndarray, vals: np.ndarray, n_rows: int, *, lex: bool = False,
+) -> Any:
+    o = np.lexsort((vals, keys)) if lex else np.argsort(keys, kind="mergesort")
+    ip = np.zeros(n_rows + 1, np.int32)
+    np.cumsum(np.bincount(keys[o], minlength=n_rows), out=ip[1:])
+    return _mg_rows_view(as_i32(vals[o]), offsets=ip)
+
+
+def _cast_dt(c: complex, dt: np.dtype[Any]) -> Any:
+    return c if np.issubdtype(dt, np.complexfloating) else float(c.real)
+
+
+def _pack_ragged_2d(
+    mats: Any, nrows: np.ndarray, ncols: np.ndarray, dt: np.dtype[Any],
+    mask: np.ndarray | None = None,
+) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
+    sz = nrows * ncols
+    offs = _cumsum_offs(sz)
+    flat = np.empty(max(1, int(np.sum(sz))), dtype=dt)
+    views: list[np.ndarray] = []
+    for b, m in enumerate(mats):
+        nr, nc = int(nrows[b]), int(ncols[b])
+        active = (mask is None or bool(mask[b])) and nr > 0 and nc > 0
+        if active and m.shape == (nr, nc):
+            v = flat[int(offs[b]) : int(offs[b]) + nr * nc].reshape(nr, nc)
+            v[...] = np.ascontiguousarray(m, dtype=dt)
+            views.append(v)
+        else:
+            views.append(m)
+    return views, offs, flat
+
+
+def _sym_gs_3step(
+    r: np.ndarray, w: float, direction: Literal["forward", "backward", "sym"],
+    is_sc: bool, gs_fn: Callable[[np.ndarray, float, bool], np.ndarray],
+    diag_fn: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray:
+    wg = min(max(w, 1e-4), 1.95)
+    if direction in ("forward", "backward"):
+        return gs_fn(r, wg, direction == "forward")
+    w0 = 1.0 if is_sc else wg
+    mid = diag_fn(gs_fn(r, w0, True))
+    if not is_sc:
+        mid = ((2.0 - wg) / wg) * mid
+    out = gs_fn(mid, w0, False)
+    return w * out if is_sc else out
 
 
 class OctreeBIEMultigrid:
     """Mesh-generic, PDE-generic, RCIP-compatible 2D/3D octree BIE preconditioner."""
 
     def __init__(self, state: dict[str, Any]) -> None:
+        g = state.get
         self.nodes: np.ndarray = state["nodes"]
         self.normals: np.ndarray | None = state["normals"]
         self.weights: np.ndarray = state["weights"]
@@ -64,105 +125,89 @@ class OctreeBIEMultigrid:
         self.config: OctreeMultigridConfig = state["config"]
         self.tree: OccupiedBoxTree = state["tree"]
         self.stats: OctreeMultigridStats = state["stats"]
-        self.alpha = complex(state["alpha"])
-        self.beta = complex(state["beta"])
-        self.gamma = complex(state["gamma"])
-        self.n_components = int(state.get("n_components", 1))
+        self.alpha, self.beta, self.gamma = (
+            complex(state["alpha"]), complex(state["beta"]), complex(state["gamma"]),
+        )
+        self.n_components = int(g("n_components", 1))
         self.n_fine_dofs = int(self.nodes.shape[0]) * self.n_components
         self.is_complex = bool(state["is_complex"])
         self.dtype = np.dtype(np.complex128 if self.is_complex else np.float64)
         self.levels: tuple[OrthonormalBoxLevel, ...] = tuple(state["levels"])
-        self.hat_levels: tuple[TrilinearHatLevel, ...] = tuple(
-            state.get("hat_levels", ())
-        )
-        self.n_pruned_coarse_modes = int(state.get("n_pruned_coarse_modes", 0))
-        self.bottom_rank_deficiency = int(state.get("bottom_rank_deficiency", 0))
+        self.hat_levels: tuple[TrilinearHatLevel, ...] = tuple(g("hat_levels", ()))
+        self.n_pruned_coarse_modes = int(g("n_pruned_coarse_modes", 0))
+        self.bottom_rank_deficiency = int(g("bottom_rank_deficiency", 0))
         self._leaf_q_list: list[np.ndarray] = state["leaf_q_list"]
         self._leaf_d0_inv: list[np.ndarray] = state["leaf_d0_inv"]
-        self._leaf_d0_blocks: list[np.ndarray] | None = state.get("leaf_d0_blocks")
-        self._leaf_diag_scalar_inv: np.ndarray | None = state.get(
-            "leaf_diag_scalar_inv"
+        self._leaf_d0_blocks: list[np.ndarray] | None = g("leaf_d0_blocks")
+        self._leaf_diag_scalar_inv: np.ndarray | None = g("leaf_diag_scalar_inv")
+        self._leaf_gs_lower: tuple[tuple[tuple[int, np.ndarray], ...], ...] = g(
+            "leaf_gs_lower", (),
         )
-        self._leaf_gs_lower: tuple[tuple[tuple[int, np.ndarray], ...], ...] = (
-            state.get("leaf_gs_lower", ())
+        self._leaf_gs_upper: tuple[tuple[tuple[int, np.ndarray], ...], ...] = g(
+            "leaf_gs_upper", (),
         )
-        self._leaf_gs_upper: tuple[tuple[tuple[int, np.ndarray], ...], ...] = (
-            state.get("leaf_gs_upper", ())
+        self._leaf_schwarz_mode: Literal["as", "ras"] = g("leaf_schwarz_mode", "ras")
+        self._leaf_schwarz_patches: tuple[np.ndarray, ...] = g(
+            "leaf_schwarz_patches", (),
         )
-        self._leaf_schwarz_mode: Literal["as", "ras"] = state.get(
-            "leaf_schwarz_mode", "ras"
+        self._leaf_schwarz_inv_blocks: tuple[np.ndarray, ...] = g(
+            "leaf_schwarz_inv_blocks", (),
         )
-        self._leaf_schwarz_patches: tuple[np.ndarray, ...] = state.get(
-            "leaf_schwarz_patches", ()
-        )
-        self._leaf_schwarz_inv_blocks: tuple[np.ndarray, ...] = state.get(
-            "leaf_schwarz_inv_blocks", ()
-        )
-        self._leaf_schwarz_ov_scale: np.ndarray | None = state.get(
-            "leaf_schwarz_ov_scale"
-        )
-        self._leaf_coupled_mask: np.ndarray | None = state.get("leaf_coupled_mask")
-        self._hat_p_fine_0: sps.csr_matrix | None = state.get("hat_p_fine_0")
-        self._hat_r_0_fine: sps.csr_matrix | None = state.get("hat_r_0_fine")
-        self._hat_bottom_pinv: np.ndarray | None = state.get("hat_bottom_pinv")
-        hf_csr: sps.csr_matrix | None = state.get("hat_fine_near_csr")
-        self._hat_fine_near_csr = hf_csr
-        self._hat_fine_near_indptr: np.ndarray | None = None
-        self._hat_fine_near_indices: np.ndarray | None = None
-        self._hat_fine_near_data: np.ndarray | None = None
-        self._hat_fine_diag_vals: np.ndarray | None = None
+        self._leaf_schwarz_ov_scale: np.ndarray | None = g("leaf_schwarz_ov_scale")
+        self._leaf_coupled_mask: np.ndarray | None = g("leaf_coupled_mask")
+        self._hat_p_fine_0: sps.csr_matrix | None = g("hat_p_fine_0")
+        self._hat_r_0_fine: sps.csr_matrix | None = g("hat_r_0_fine")
+        self._hat_bottom_pinv: np.ndarray | None = g("hat_bottom_pinv")
+        hf_csr: sps.csr_matrix | None = g("hat_fine_near_csr")
+        self._hat_fine_near_csr: sps.csr_matrix | None = hf_csr
+        self._hat_fine_gs: tuple[
+            np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+        ] | None = None
         self._hat_fine_diag_inv: np.ndarray | None = None
         if hf_csr is not None:
             cf = hf_csr.tocsr()
             cf.sort_indices()
-            self._hat_fine_near_csr = cf
-            self._hat_fine_near_indptr = as_i32(cf.indptr)
-            self._hat_fine_near_indices = as_i32(cf.indices)
-            self._hat_fine_near_data = np.ascontiguousarray(cf.data, self.dtype)
             dg = np.asarray(cf.diagonal(), dtype=self.dtype)
             td = 1e-14 * max(float(np.max(np.abs(dg))) if dg.size else 1.0, 1.0)
-            self._hat_fine_diag_vals = dg
-            self._hat_fine_diag_inv = np.where(
+            di = np.where(
                 np.abs(dg) > td, 1.0 / np.where(np.abs(dg) > td, dg, 1.0), 0.0,
             )
-        self._energy_orthonormal = bool(state.get("energy_orthonormal", False))
-        self._energy_leaf_coupled = bool(state.get("energy_leaf_coupled", False))
+            self._hat_fine_near_csr = cf
+            self._hat_fine_diag_inv = di
+            self._hat_fine_gs = (
+                as_i32(cf.indptr), as_i32(cf.indices),
+                np.ascontiguousarray(cf.data, self.dtype), dg, di,
+            )
+        self._energy_orthonormal = bool(g("energy_orthonormal", False))
+        self._energy_leaf_coupled = bool(g("energy_leaf_coupled", False))
         self._energy_parent_detail: tuple[
             tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], ...], ...
-        ] = state.get("energy_parent_detail", ())
+        ] = g("energy_parent_detail", ())
         self._energy_cross_detail: tuple[
             tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...], ...
-        ] = state.get("energy_cross_detail", ())
-        self._detail_project_coarse_sym = bool(
-            state.get("detail_project_coarse_sym", False)
-        )
-        self._rank1_stab_alpha = float(state.get("rank1_stab_alpha", 0.0))
-        self._use_skel_far = bool(state.get("use_skel_far", False))
+        ] = g("energy_cross_detail", ())
+        self._detail_project_coarse_sym = bool(g("detail_project_coarse_sym", False))
+        self._rank1_stab_alpha = float(g("rank1_stab_alpha", 0.0))
+        self._use_skel_far = bool(g("use_skel_far", False))
         self._bottom_lu: tuple[np.ndarray, np.ndarray] = state["bottom_lu"]
-        self._bottom_pinv: np.ndarray | None = state.get("bottom_pinv")
+        self._bottom_pinv: np.ndarray | None = g("bottom_pinv")
         self._bottom_box_idx, self._bottom_mode_idx = state["bottom_active_map"]
-        self._fine_matvec: Callable[[np.ndarray], np.ndarray] | None = state.get(
-            "fine_matvec"
+        self._fine_matvec: Callable[[np.ndarray], np.ndarray] | None = g(
+            "fine_matvec",
         )
-        tr = self.tree
-        if self.n_components == 1:
+        tr, nc = self.tree, self.n_components
+        if nc == 1:
             self._dof_perm, self._dof_inv_perm = tr.perm, tr.inv_perm
             self._dof_leaf_starts, self._dof_leaf_ends = tr.leaf_starts, tr.leaf_ends
         else:
-            cr = np.arange(self.n_components, dtype=np.int64)[None, :]
-            self._dof_perm = as_i64(
-                (self.n_components * tr.perm[:, None] + cr).ravel()
-            )
-            self._dof_inv_perm = as_i64(
-                (self.n_components * tr.inv_perm[:, None] + cr).ravel()
-            )
-            self._dof_leaf_starts = as_i64(self.n_components * tr.leaf_starts)
-            self._dof_leaf_ends = as_i64(self.n_components * tr.leaf_ends)
+            cr = np.arange(nc, dtype=np.int64)[None, :]
+            self._dof_perm = as_i64((nc * tr.perm[:, None] + cr).ravel())
+            self._dof_inv_perm = as_i64((nc * tr.inv_perm[:, None] + cr).ravel())
+            self._dof_leaf_starts = as_i64(nc * tr.leaf_starts)
+            self._dof_leaf_ends = as_i64(nc * tr.leaf_ends)
         if self.config.use_weight_scaling:
-            swn = np.sqrt(np.maximum(np.asarray(self.weights, np.float64), 1e-30))
-            self._sqrt_w = (
-                swn if self.n_components == 1 else np.repeat(swn, self.n_components)
-            )
+            swn = np.sqrt(np.maximum(as_f64(self.weights), 1e-30))
+            self._sqrt_w = swn if nc == 1 else np.repeat(swn, nc)
             self._inv_sqrt_w = 1.0 / self._sqrt_w
         else:
             self._sqrt_w = np.ones(self.n_fine_dofs, np.float64)
@@ -178,13 +223,10 @@ class OctreeBIEMultigrid:
         self._c_lib: Any | None = (
             _get_mg_compiled_lib() if self.config.use_compiled_c else None
         )
-        self._leaf_d0_inv_offsets: np.ndarray | None = None
-        self._leaf_d0_inv_flat: np.ndarray | None = None
-        self._leaf_ras_coupled_i32: np.ndarray | None = None
-        self._leaf_ras_idx_offsets: np.ndarray | None = None
-        self._leaf_ras_idx_flat: np.ndarray | None = None
-        self._leaf_ras_inv_offsets: np.ndarray | None = None
-        self._leaf_ras_inv_flat: np.ndarray | None = None
+        self._leaf_d0_c: tuple[np.ndarray, np.ndarray] | None = None
+        self._leaf_ras_c: tuple[
+            np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+        ] | None = None
         self._level_bsr_c: list[tuple[
             Any, Any, np.ndarray, Any | None, Any | None, np.ndarray | None
         ]] = []
@@ -201,56 +243,32 @@ class OctreeBIEMultigrid:
         if self._leaf_d0_inv:
             nl = len(self._leaf_d0_inv)
             lns = self._dof_leaf_ends - self._dof_leaf_starts
-            d0o = np.zeros(nl, np.int64)
-            if nl > 1:
-                np.cumsum(lns[:-1] ** 2, out=d0o[1:])
-            d0f = np.empty(max(1, int(np.sum(lns ** 2))), dtype=dt_c)
-            d0v: list[np.ndarray] = []
-            for b, inv_b in enumerate(self._leaf_d0_inv):
-                nb = int(lns[b])
-                if nb > 0 and inv_b.shape == (nb, nb):
-                    vb = d0f[int(d0o[b]) : int(d0o[b]) + nb * nb].reshape(nb, nb)
-                    vb[...] = np.ascontiguousarray(inv_b, dtype=dt_c)
-                    d0v.append(vb)
-                else:
-                    d0v.append(inv_b)
-            self._leaf_d0_inv = d0v
-            self._leaf_d0_inv_offsets, self._leaf_d0_inv_flat = d0o, d0f
+            self._leaf_d0_inv, d0o, d0f = _pack_ragged_2d(
+                self._leaf_d0_inv, lns, lns, dt_c,
+            )
+            self._leaf_d0_c = (d0o, d0f)
             if (self.config.smoother == "list1_strong_coupling"
                     and self._leaf_schwarz_mode == "ras"
                     and self._leaf_coupled_mask is not None
                     and len(self._leaf_schwarz_patches) == nl):
                 coup = as_i32(self._leaf_coupled_mask)
-                pl = np.array(
-                    [int(self._leaf_schwarz_patches[b].size) if coup[b] else 0
-                     for b in range(nl)], np.int64,
-                )
+                pl = np.array([
+                    int(self._leaf_schwarz_patches[b].size) if coup[b] else 0
+                    for b in range(nl)
+                ], np.int64)
                 pio = np.zeros(nl + 1, np.int64)
                 np.cumsum(pl, out=pio[1:])
-                pisz, pvo = lns * pl, np.zeros(nl, np.int64)
-                if nl > 1:
-                    np.cumsum(pisz[:-1], out=pvo[1:])
                 pif = np.empty(max(1, int(pio[-1])), np.int64)
-                pvf = np.empty(max(1, int(np.sum(pisz))), dtype=dt_c)
-                rv: list[np.ndarray] = []
                 for b in range(nl):
                     if coup[b]:
                         pif[int(pio[b]) : int(pio[b + 1])] = (
                             self._leaf_schwarz_patches[b]
                         )
-                        vi = pvf[int(pvo[b]) : int(pvo[b]) + int(pisz[b])].reshape(
-                            int(lns[b]), int(pl[b]),
-                        )
-                        vi[...] = np.ascontiguousarray(
-                            self._leaf_schwarz_inv_blocks[b], dtype=dt_c,
-                        )
-                        rv.append(vi)
-                    else:
-                        rv.append(self._leaf_schwarz_inv_blocks[b])
+                rv, pvo, pvf = _pack_ragged_2d(
+                    self._leaf_schwarz_inv_blocks, lns, pl, dt_c, coup,
+                )
                 self._leaf_schwarz_inv_blocks = tuple(rv)
-                self._leaf_ras_coupled_i32 = coup
-                self._leaf_ras_idx_offsets, self._leaf_ras_idx_flat = pio, pif
-                self._leaf_ras_inv_offsets, self._leaf_ras_inv_flat = pvo, pvf
+                self._leaf_ras_c = (coup, pio, pif, pvo, pvf)
 
         def _pbsr(
             bsr: sps.bsr_matrix | None, *, req: bool = False,
@@ -265,13 +283,10 @@ class OctreeBIEMultigrid:
             )
 
         for li, lv in enumerate(self.levels):
-            l1p = _pbsr(lv.list1_bsr)
+            l1p, l2p = _pbsr(lv.list1_bsr), _pbsr(lv.list2_bsr, req=True)
             assert l1p is not None
-            l2p = _pbsr(lv.list2_bsr, req=True)
             self._level_bsr_c.append(
-                (l1p[0], l1p[1], l1p[2], None, None, None)
-                if l2p is None
-                else (l1p[0], l1p[1], l1p[2], l2p[0], l2p[1], l2p[2])
+                (*l1p, None, None, None) if l2p is None else (*l1p, *l2p)
             )
             cm = (
                 tuple(np.ascontiguousarray(lv.curl_m[:, a, :, :], dt_c)
@@ -283,26 +298,17 @@ class OctreeBIEMultigrid:
                 _pbsr(lv.list2_skel_sl_bsr, req=True),
             ))
             if lv.matrix_free_vec_l2 and lv.list2_tgt.size > 0:
-                o = np.lexsort((lv.list2_src, lv.list2_tgt))
-                ip = np.zeros(lv.n_boxes + 1, np.int32)
-                np.cumsum(
-                    np.bincount(lv.list2_tgt[o], minlength=lv.n_boxes), out=ip[1:],
-                )
-                self._vec_mf_l2_rows[li] = _mg_rows_view(
-                    as_i32(lv.list2_src[o]), offsets=ip,
+                self._vec_mf_l2_rows[li] = _rows_from_key_vals(
+                    lv.list2_tgt, lv.list2_src, lv.n_boxes, lex=True,
                 )
         for hl in self.hat_levels:
             bv = np.asarray(hl.box_vert_ids, np.int64)
             fb = bv.ravel()
             vp = np.nonzero(fb >= 0)[0]
-            vi = fb[vp]
-            ov = np.argsort(vi, kind="mergesort")
-            vip = np.zeros(hl.n_verts + 1, np.int32)
-            np.cumsum(np.bincount(vi[ov], minlength=hl.n_verts), out=vip[1:])
             self._hat_loopty.append((
                 as_i32(np.where(bv >= 0, bv, 0)),
                 np.ascontiguousarray((bv >= 0).astype(dt_c)),
-                _mg_rows_view(as_i32(vp[ov]), offsets=vip),
+                _rows_from_key_vals(fb[vp], vp, hl.n_verts),
             ))
 
     def reset_timers(self) -> None:
@@ -345,15 +351,16 @@ class OctreeBIEMultigrid:
         nt = int(self.config.n_threads)
         _set_mg_omp_threads(nt)
         par, dts = nt != 1 and int(u_box_c.shape[0]) >= 32, u_box_c.dtype.str
+        kw: dict[str, Any] = {
+            "l1_col": l1c, "l1_blk": l1b, "l1_data": l1d,
+            "u_box": u_box_c, "y_box": y_box_c,
+        }
         if l2c is not None and l2b is not None and l2d is not None:
             _get_mg_loopty_kernel("box_l12", dts, parallel=par)(
-                l1_col=l1c, l1_blk=l1b, l1_data=l1d, l2_col=l2c, l2_blk=l2b,
-                l2_data=l2d, u_box=u_box_c, y_box=y_box_c,
+                l2_col=l2c, l2_blk=l2b, l2_data=l2d, **kw,
             )
         else:
-            _get_mg_loopty_kernel("box_l1", dts, parallel=par)(
-                l1_col=l1c, l1_blk=l1b, l1_data=l1d, u_box=u_box_c, y_box=y_box_c,
-            )
+            _get_mg_loopty_kernel("box_l1", dts, parallel=par)(**kw)
 
     def _apply_skel_far_curl_c(
         self, lev: int, u_box_c: np.ndarray, y_box_c: np.ndarray,
@@ -371,41 +378,36 @@ class OctreeBIEMultigrid:
         qc = np.empty((d, lb.n_boxes, lb.s_pad), dtype=np.float64)
         for a in range(d):
             km(m_arr=cm_c[a], u_box=u_box_c, q_skel=qc[a])
-        up_q = [qc]
-        for k in range(lev, nl - 1):
-            lp, sr = self.levels[k + 1], self._level_skel_c[k + 1][1]
-            assert sr is not None
-            qn = np.empty((d, lp.n_boxes, lp.s_pad), dtype=np.float64)
+
+        def _bsr(
+            b_t: Any, x: np.ndarray, nb: int, sp: int, y: np.ndarray | None = None,
+        ) -> np.ndarray:
+            out = np.empty((d, nb, sp), np.float64) if y is None else y
             _run_bsr_matvec_k_c(
-                sr, qc, qn, parallel=(nt != 1 and lp.n_boxes >= 32), add_to_y=False,
+                b_t, x, out, parallel=(nt != 1 and nb >= 32), add_to_y=y is not None,
             )
-            qc = qn
-            up_q.append(qc)
-        top, sl_top = self.levels[nl - 1], self._level_skel_c[nl - 1][3]
-        lf = np.zeros((d, top.n_boxes, top.s_pad), dtype=np.float64)
-        if sl_top is not None:
-            _run_bsr_matvec_k_c(
-                sl_top, up_q[-1], lf, parallel=(nt != 1 and top.n_boxes >= 32),
-                add_to_y=False,
+            return out
+
+        def _up(k: int, q: np.ndarray) -> np.ndarray:
+            lp = self.levels[k + 1]
+            return _bsr(self._level_skel_c[k + 1][1], q, lp.n_boxes, lp.s_pad)
+
+        def _top(q: np.ndarray) -> np.ndarray:
+            top, sl = self.levels[nl - 1], self._level_skel_c[nl - 1][3]
+            return (
+                np.zeros((d, top.n_boxes, top.s_pad), np.float64) if sl is None
+                else _bsr(sl, q, top.n_boxes, top.s_pad)
             )
-        for k in range(nl - 2, lev, -1):
-            lk, sp = self.levels[k], self._level_skel_c[k + 1][2]
-            assert sp is not None
-            ln = np.empty((d, lk.n_boxes, lk.s_pad), dtype=np.float64)
-            pk = nt != 1 and lk.n_boxes >= 32
-            _run_bsr_matvec_k_c(sp, lf, ln, parallel=pk, add_to_y=False)
+
+        def _dn(k: int, lf: np.ndarray, qk: np.ndarray) -> np.ndarray:
+            lk = self.levels[k]
+            ln = _bsr(self._level_skel_c[k + 1][2], lf, lk.n_boxes, lk.s_pad)
             if self._level_skel_c[k][3] is not None:
-                _run_bsr_matvec_k_c(
-                    self._level_skel_c[k][3], up_q[k - lev], ln, parallel=pk,
-                    add_to_y=True,
-                )
-            lf = ln
-        sp0 = self._level_skel_c[lev + 1][2]
-        assert sp0 is not None
-        loc_b = np.empty((d, lb.n_boxes, lb.s_pad), dtype=np.float64)
-        _run_bsr_matvec_k_c(
-            sp0, lf, loc_b, parallel=(nt != 1 and lb.n_boxes >= 32), add_to_y=False,
-        )
+                _bsr(self._level_skel_c[k][3], qk, lk.n_boxes, lk.s_pad, y=ln)
+            return ln
+
+        lf = _up_down(lev, nl, qc, _up, _top, _dn)
+        loc_b = _bsr(self._level_skel_c[lev + 1][2], lf, lb.n_boxes, lb.s_pad)
         ks = _get_mg_loopty_kernel(
             "skel_to_modal_add", "<f8", parallel=(nt != 1 and lb.n_boxes >= 64),
         )
@@ -418,32 +420,31 @@ class OctreeBIEMultigrid:
         lb = self.levels[lev]
         if lb.rank1_v is None or abs(self._rank1_stab_alpha) == 0.0:
             return y_box
-        nl, dt = len(self.levels), u_lev.dtype
-        sc = np.einsum("bkr,br->bk", lb.rank1_v, u_lev)
-        up_s = [sc]
-        for k in range(lev, nl - 1):
+        nl, dt, a1 = len(self.levels), u_lev.dtype, self._rank1_stab_alpha
+
+        def _up(k: int, sc: np.ndarray) -> np.ndarray:
             pof = self.tree.levels[k].parent_of
             assert pof is not None
             sn = np.zeros((self.levels[k + 1].n_boxes, sc.shape[1]), dtype=dt)
             np.add.at(sn, pof, sc)
-            sc = sn
-            up_s.append(sc)
-        top = self.levels[nl - 1]
-        lr1 = np.asarray(
-            self._rank1_stab_alpha * (top.list2_adj_csr @ up_s[-1])
-            if top.list2_adj_csr is not None else np.zeros_like(up_s[-1]),
-            dtype=dt,
-        )
-        for k in range(nl - 2, lev, -1):
-            pof, lk = self.tree.levels[k].parent_of, self.levels[k]
-            assert pof is not None
-            lr1 = lr1[pof] + (
-                np.asarray(
-                    self._rank1_stab_alpha * (lk.list2_adj_csr @ up_s[k - lev]),
-                    dtype=dt,
-                )
-                if lk.list2_adj_csr is not None else 0
+            return sn
+
+        def _m2l(k: int, s: np.ndarray) -> np.ndarray:
+            adj = self.levels[k].list2_adj_csr
+            return (
+                np.asarray(a1 * (adj @ s), dt) if adj is not None
+                else np.zeros_like(s)
             )
+
+        def _dn(k: int, lo: np.ndarray, s: np.ndarray) -> np.ndarray:
+            pof = self.tree.levels[k].parent_of
+            assert pof is not None
+            return lo[pof] + _m2l(k, s)
+
+        lr1 = _up_down(
+            lev, nl, np.einsum("bkr,br->bk", lb.rank1_v, u_lev),
+            _up, lambda s: _m2l(nl - 1, s), _dn,
+        )
         pof0 = self.tree.levels[lev].parent_of
         assert pof0 is not None
         y_box += np.einsum("bkr,bk->br", lb.rank1_v, lr1[pof0])
@@ -458,8 +459,7 @@ class OctreeBIEMultigrid:
                 + 1j * self._apply_vec_list2_matrix_free(lv, np.imag(u_lev))
             )
         nb, rp, sp, d = lv.n_boxes, lv.r_pad, lv.s_pad, self.spec.dim
-        out = np.zeros((nb, rp), dtype=np.float64)
-        np_ = int(lv.list2_tgt.size)
+        out, np_ = np.zeros((nb, rp), dtype=np.float64), int(lv.list2_tgt.size)
         if np_ == 0:
             return out
         gv, bv = float(self.gamma.real), float(self.beta.real)
@@ -468,27 +468,28 @@ class OctreeBIEMultigrid:
         uf = np.asarray(u_lev, dtype=np.float64)
         q_sl: np.ndarray | None = None
         if usl:
-            if uvm:
-                assert lv.vec_mono_src_m is not None
+            if uvm and lv.vec_mono_src_m is not None:
                 q_sl = np.einsum(
                     "bcrs,br->bcs", lv.vec_mono_src_m, uf, optimize=True,
                 )
-            else:
-                assert lv.monopole_src_m is not None
+            elif lv.monopole_src_m is not None:
                 rsc = int(lv.monopole_src_m.shape[1])
                 q_sl = np.einsum(
                     "brs,brc->bcs", lv.monopole_src_m,
                     uf[:, : d * rsc].reshape(nb, rsc, d), optimize=True,
                 )
-        q_dl: np.ndarray | None = None
-        if udl:
-            rsc = int(lv.dipole_m.shape[2])
-            q_dl = np.einsum(
+        q_dl = (
+            np.einsum(
                 "bars,brc->bcas", lv.dipole_m,
-                uf[:, : d * rsc].reshape(nb, rsc, d), optimize=True,
-            )
-        loc = np.zeros((nb, d, sp), dtype=np.float64)
-        l2r = self._vec_mf_l2_rows.get(lv.level)
+                uf[:, : d * int(lv.dipole_m.shape[2])].reshape(
+                    nb, int(lv.dipole_m.shape[2]), d,
+                ), optimize=True,
+            ) if udl else None
+        )
+        loc, l2r = (
+            np.zeros((nb, d, sp), dtype=np.float64),
+            self._vec_mf_l2_rows.get(lv.level),
+        )
         if l2r is not None and self.config.use_compiled_c:
             nt = int(self.config.n_threads)
             _set_mg_omp_threads(nt)
@@ -506,10 +507,9 @@ class OctreeBIEMultigrid:
                 )
         else:
             for c0 in range(0, np_, 256):
-                c1 = min(np_, c0 + 256)
-                ti, si = lv.list2_tgt[c0:c1], lv.list2_src[c0:c1]
+                ti, si = lv.list2_tgt[c0 : c0 + 256], lv.list2_src[c0 : c0 + 256]
                 xt, ys = lv.skel_coords[ti], lv.skel_coords[si]
-                lc = np.zeros((c1 - c0, d, sp), dtype=np.float64)
+                lc = np.zeros((ti.size, d, sp), dtype=np.float64)
                 if usl and q_sl is not None:
                     lc += gv * np.einsum(
                         "ptqij,pjq->pit",
@@ -523,8 +523,7 @@ class OctreeBIEMultigrid:
                         optimize=True,
                     )
                 np.add.at(loc, ti, lc)
-        if uvm and usl and not udl:
-            assert lv.vec_mono_m is not None
+        if uvm and usl and not udl and lv.vec_mono_m is not None:
             out = np.einsum("bcrs,bcs->br", lv.vec_mono_m, loc, optimize=True)
         else:
             rsc = int(lv.monopole_m.shape[1])
@@ -550,62 +549,62 @@ class OctreeBIEMultigrid:
             self._c_lib is not None and lev < len(self._level_bsr_c)
             and lb.list1_bsr.nnz > 0 and dt_u == self.dtype
         )
+
+        def _l2(k_lv: int, x_lv: np.ndarray) -> np.ndarray:
+            lk = self.levels[k_lv]
+            return (
+                self._apply_vec_list2_matrix_free(lk, x_lv)
+                if lk.matrix_free_vec_l2
+                else (lk.list2_bsr @ x_lv.ravel()).reshape(lk.n_boxes, lk.r_pad)
+            )
+
+        def _l12(u: np.ndarray) -> np.ndarray:
+            if can_c:
+                o = np.empty((lb.n_boxes, lb.r_pad), dtype=dt_u)
+                self._apply_box_l1_l12_c(lev, np.ascontiguousarray(u, dt_u), o)
+                return (
+                    o + self._apply_vec_list2_matrix_free(lb, u)
+                    if lb.matrix_free_vec_l2 else o
+                )
+            return (lb.list1_bsr @ u.ravel()).reshape(lb.n_boxes, lb.r_pad) + _l2(
+                lev, u,
+            )
+
         if self._use_skel_far:
             if lb.exact_dense_op is not None:
                 oe = np.zeros_like(u_lev)
-                act = np.concatenate([
+                ya = lb.exact_dense_op @ np.concatenate([
                     u_lev[b, : int(lb.ranks[b])] for b in range(lb.n_boxes)
                 ])
-                ya = lb.exact_dense_op @ act
                 for b in range(lb.n_boxes):
-                    rb = int(lb.ranks[b])
+                    rb, s0 = int(lb.ranks[b]), int(lb.dof_starts[b])
                     if rb > 0:
-                        s0 = int(lb.dof_starts[b])
                         oe[b, :rb] = ya[s0 : s0 + rb]
                 return oe
-            if can_c:
-                out = np.empty((lb.n_boxes, lb.r_pad), dtype=dt_u)
-                self._apply_box_l1_l12_c(
-                    lev, np.ascontiguousarray(u_lev, dtype=dt_u), out,
-                )
-                if lb.matrix_free_vec_l2:
-                    out = out + self._apply_vec_list2_matrix_free(lb, u_lev)
-            else:
-                out = (lb.list1_bsr @ u_lev.ravel()).reshape(lb.n_boxes, lb.r_pad)
-                out = out + (
-                    self._apply_vec_list2_matrix_free(lb, u_lev)
-                    if lb.matrix_free_vec_l2
-                    else (lb.list2_bsr @ u_lev.ravel()).reshape(lb.n_boxes, lb.r_pad)
-                )
+            out = _l12(u_lev)
             if lev == nl - 1 or not self._has_far_list2[lev]:
                 return out
             d = self.spec.dim
 
-            def _up(q0: np.ndarray) -> list[np.ndarray]:
-                uq, qc = [q0], q0
-                for k in range(lev, nl - 1):
-                    sr = self.levels[k + 1].skel_restrict_bsr
-                    assert sr is not None
-                    qc = np.asarray(sr @ qc, dtype=dt_u)
-                    uq.append(qc)
-                return uq
+            def _sk_up(k: int, q: np.ndarray) -> np.ndarray:
+                sr = self.levels[k + 1].skel_restrict_bsr
+                assert sr is not None
+                return np.asarray(sr @ q, dtype=dt_u)
 
-            def _down(m2l: Callable[[int], np.ndarray]) -> np.ndarray:
-                lf = m2l(nl - 1)
-                for k in range(nl - 2, lev, -1):
-                    sp = self.levels[k + 1].skel_prolong_bsr
-                    assert sp is not None
-                    lf = np.asarray(sp @ lf, dtype=dt_u) + m2l(k)
-                sp0 = self.levels[lev + 1].skel_prolong_bsr
-                assert sp0 is not None
-                return np.asarray(sp0 @ lf, dtype=dt_u).reshape(lb.n_boxes, lb.s_pad)
+            def _sk_dn(k: int, lo: np.ndarray) -> np.ndarray:
+                sp = self.levels[k + 1].skel_prolong_bsr
+                assert sp is not None
+                return np.asarray(sp @ lo, dtype=dt_u)
 
             def _ch(
                 q0: np.ndarray,
                 fn: Callable[[OrthonormalBoxLevel, np.ndarray], np.ndarray],
             ) -> np.ndarray:
-                uq = _up(q0)
-                return _down(lambda k: fn(self.levels[k], uq[k - lev]))
+                lf = _up_down(
+                    lev, nl, q0, _sk_up, lambda q: fn(self.levels[nl - 1], q),
+                    lambda k, lo, q: _sk_dn(k, lo) + fn(self.levels[k], q),
+                )
+                return _sk_dn(lev, lf).reshape(lb.n_boxes, lb.s_pad)
 
             def _sl_m2l(lk: OrthonormalBoxLevel, qv: np.ndarray) -> np.ndarray:
                 return (
@@ -627,14 +626,16 @@ class OctreeBIEMultigrid:
             nc = self.n_components
             if (nc > 1 and abs(self.gamma) > 0.0
                     and lb.vec_mono_m is not None and lb.vec_mono_src_m is not None):
-                uqv = [
-                    _up(np.einsum(
+                uqv = []
+                for cj in range(nc):
+                    uq = [np.einsum(
                         "brs,br->bs", lb.vec_mono_src_m[:, cj, :, :], u_lev,
-                    ).ravel())
-                    for cj in range(nc)
-                ]
+                    ).ravel()]
+                    for k in range(lev, nl - 1):
+                        uq.append(_sk_up(k, uq[-1]))
+                    uqv.append(uq)
                 for ci in range(nc):
-                    def _vm2l(k: int, _ci: int = ci) -> np.ndarray:
+                    def _vm(k: int, _ci: int = ci) -> np.ndarray:
                         lk, acc = self.levels[k], np.zeros_like(uqv[0][k - lev])
                         if lk.list2_skel_vec_sl_bsr is not None:
                             for cj in range(nc):
@@ -644,27 +645,24 @@ class OctreeBIEMultigrid:
                                 )
                         return acc
 
+                    lf = _vm(nl - 1)
+                    for k in range(nl - 2, lev, -1):
+                        lf = _sk_dn(k, lf) + _vm(k)
                     out = out + float(self.gamma.real) * np.einsum(
-                        "brs,bs->br", lb.vec_mono_m[:, ci, :, :], _down(_vm2l),
+                        "brs,bs->br", lb.vec_mono_m[:, ci, :, :],
+                        _sk_dn(lev, lf).reshape(lb.n_boxes, lb.s_pad),
                     )
             elif abs(self.gamma) > 0.0 and lb.monopole_src_m is not None:
-                gv: Any = (
-                    self.gamma if np.issubdtype(dt_u, np.complexfloating)
-                    else float(self.gamma.real)
-                )
                 lm = _ch(
                     np.einsum("brs,br->bs", lb.monopole_src_m, u_lev).ravel(),
                     _sl_m2l,
                 )
-                out = out + gv * np.einsum("brs,bs->br", lb.monopole_m, lm)
-            if abs(self.beta) > 0.0:
-                bv: Any = (
-                    self.beta if np.issubdtype(dt_u, np.complexfloating)
-                    else float(self.beta.real)
+                out = out + _cast_dt(self.gamma, dt_u) * np.einsum(
+                    "brs,bs->br", lb.monopole_m, lm,
                 )
-                ldl = np.zeros((lb.n_boxes, lb.s_pad), dtype=dt_u)
-                for a in range(d):
-                    ldl = ldl + _ch(
+            if abs(self.beta) > 0.0:
+                ldl = sum(
+                    (_ch(
                         np.einsum(
                             "brs,br->bs", lb.dipole_m[:, a, :, :], u_lev,
                         ).ravel(),
@@ -673,44 +671,23 @@ class OctreeBIEMultigrid:
                             if lk.list2_skel_dl_bsr is not None
                             else np.zeros_like(qv)
                         ),
-                    )
-                out = out + bv * np.einsum("brs,bs->br", lb.monopole_m, ldl)
-            if lb.rank1_v is not None and abs(self._rank1_stab_alpha) > 0.0:
-                out = self._apply_rank1_far_add(lev, u_lev, out)
-            return out
+                    ) for a in range(d)),
+                    np.zeros((lb.n_boxes, lb.s_pad), dtype=dt_u),
+                )
+                out = out + _cast_dt(self.beta, dt_u) * np.einsum(
+                    "brs,bs->br", lb.monopole_m, ldl,
+                )
+            return self._apply_rank1_far_add(lev, u_lev, out)
 
-        up, cur = [u_lev], u_lev
-        for k in range(lev, nl - 1):
-            cur = self._restrict_coarse(k, cur)
-            up.append(cur)
-
-        def _l2(k_lv: int, x_lv: np.ndarray) -> np.ndarray:
-            lk = self.levels[k_lv]
-            return (
-                self._apply_vec_list2_matrix_free(lk, x_lv)
-                if lk.matrix_free_vec_l2
-                else (lk.list2_bsr @ x_lv.ravel()).reshape(lk.n_boxes, lk.r_pad)
-            )
-
-        if lev == nl - 1 and can_c:
-            ot = np.empty((lb.n_boxes, lb.r_pad), dtype=dt_u)
-            self._apply_box_l1_l12_c(
-                lev, np.ascontiguousarray(u_lev, dtype=dt_u), ot,
-            )
-            return ot
-        loc = _l2(nl - 1, up[-1])
-        for k in range(nl - 2, lev, -1):
-            loc = self._prolongate_coarse(k, loc) + _l2(k, up[k - lev])
-        if lev < nl - 1:
-            loc = self._prolongate_coarse(lev, loc)
-        if can_c and not lb.matrix_free_vec_l2:
-            l12 = np.empty((lb.n_boxes, lb.r_pad), dtype=dt_u)
-            self._apply_box_l1_l12_c(
-                lev, np.ascontiguousarray(u_lev, dtype=dt_u), l12,
-            )
-            return l12 + loc
-        near = (lb.list1_bsr @ u_lev.ravel()).reshape(lb.n_boxes, lb.r_pad)
-        return (near + loc) if lev == nl - 1 else (near + _l2(lev, u_lev) + loc)
+        if lev == nl - 1:
+            return _l12(u_lev)
+        return _l12(u_lev) + self._prolongate_coarse(
+            lev, _up_down(
+                lev, nl, u_lev, self._restrict_coarse,
+                lambda x: _l2(nl - 1, x),
+                lambda k, lo, q: self._prolongate_coarse(k, lo) + _l2(k, q),
+            ),
+        )
 
     def apply_hat_level_operator(self, lev: int, u_vert: np.ndarray) -> np.ndarray:
         """Apply the exact :math:`O(N_\\ell)` conforming trilinear-hat operator."""
@@ -729,7 +706,6 @@ class OctreeBIEMultigrid:
                 and lev < len(self._hat_loopty) and can_far
                 and lv.list1_bsr.nnz > 0):
             sv, vm, v2b = self._hat_loopty[lev]
-            uc = np.ascontiguousarray(ua, dtype=dt_u)
             ub = np.empty((hl.n_boxes, lv.r_pad), dtype=dt_u)
             yb = np.empty((hl.n_boxes, lv.r_pad), dtype=dt_u)
             yv = np.empty(hl.n_verts, dtype=dt_u)
@@ -737,12 +713,14 @@ class OctreeBIEMultigrid:
             _set_mg_omp_threads(nt)
             _get_mg_loopty_kernel(
                 "hat_gather", dts, parallel=(nt != 1 and hl.n_boxes >= 64),
-            )(safe_vid=sv, valid_mask=vm, u_vert=uc, u_box=ub)
+            )(
+                safe_vid=sv, valid_mask=vm,
+                u_vert=np.ascontiguousarray(ua, dt_u), u_box=ub,
+            )
             self._apply_box_l1_l12_c(lev, ub, yb)
             if self._has_far_list2[lev] and lev < len(self.levels) - 1:
                 self._apply_skel_far_curl_c(lev, ub, yb)
-                if lv.rank1_v is not None and abs(self._rank1_stab_alpha) > 0.0:
-                    yb = self._apply_rank1_far_add(lev, ub, yb)
+                yb = self._apply_rank1_far_add(lev, ub, yb)
             _get_mg_loopty_kernel(
                 "hat_scatter_add_csr", dts, parallel=(nt != 1 and hl.n_verts >= 256),
             )(v2b_idx=v2b, y_box_flat=yb.ravel(), y_vert=yv)
@@ -751,18 +729,37 @@ class OctreeBIEMultigrid:
         yb = self.apply_level_operator(lev, ub)
         return np.asarray(hl.e_mat_t @ yb.ravel(), dtype=yb.dtype)
 
-    def _apply_leaf_bj(self, r_tp: np.ndarray, w: float) -> np.ndarray:
-        if (self._c_lib is not None and r_tp.dtype == self.dtype
-                and self._leaf_d0_inv_offsets is not None
-                and self._leaf_d0_inv_flat is not None):
-            rc = np.ascontiguousarray(r_tp, dtype=self.dtype)
-            oc = np.empty_like(rc)
-            self._c_lib.mg_apply_leaf_block_jacobi_f64(
-                len(self._leaf_d0_inv), _mg_arr_i64(self._dof_leaf_starts),
-                _mg_arr_i64(self._dof_leaf_ends),
-                _mg_arr_i64(self._leaf_d0_inv_offsets), self._leaf_d0_inv_flat,
-                float(w), rc, oc, int(self.config.n_threads),
+    def _apply_leaf_c(
+        self, r_tp: np.ndarray, w: float, *, is_ras: bool,
+    ) -> np.ndarray | None:
+        if (self._c_lib is None or r_tp.dtype != self.dtype
+                or self._leaf_d0_c is None
+                or (is_ras and self._leaf_ras_c is None)):
+            return None
+        d0o, d0f = self._leaf_d0_c
+        nl, oc = len(self._leaf_d0_inv), np.empty_like(r_tp)
+        if is_ras:
+            assert self._leaf_ras_c is not None
+            coup, pio, pif, pvo, pvf = self._leaf_ras_c
+        else:
+            coup, pio, pif, pvo, pvf = (
+                np.zeros(nl, np.int32), np.zeros(nl + 1, np.int64),
+                DUMMY_I64, d0o, d0f,
             )
+        self._c_lib.call(
+            "leaf_ras" if is_ras else "leaf_block_jacobi",
+            is_complex=self.is_complex, n_threads=self.config.n_threads,
+            starts=as_i64(self._dof_leaf_starts), ends=as_i64(self._dof_leaf_ends),
+            is_coupled=as_i32(coup), d0_inv_offsets=as_i64(d0o), d0_inv_data=d0f,
+            patch_idx_offsets=as_i64(pio), patch_idx_data=as_i64(pif),
+            patch_inv_offsets=as_i64(pvo), patch_inv_data=pvf,
+            omega=float(w), rhs=np.ascontiguousarray(r_tp, self.dtype), out=oc,
+        )
+        return oc
+
+    def _apply_leaf_bj(self, r_tp: np.ndarray, w: float) -> np.ndarray:
+        oc = self._apply_leaf_c(r_tp, w, is_ras=False)
+        if oc is not None:
             return oc
         out = np.empty_like(r_tp)
         for b, inv_b in enumerate(self._leaf_d0_inv):
@@ -797,8 +794,9 @@ class OctreeBIEMultigrid:
         direction: Literal["forward", "backward", "sym"] = "sym",
         omega: float | None = None,
     ) -> np.ndarray:
-        hl = self.hat_levels[lev]
-        w = self.config.omega if omega is None else float(omega)
+        hl, w = self.hat_levels[lev], (
+            self.config.omega if omega is None else float(omega)
+        )
         if self.config.smoother == "vertex_sheet_block":
             if not hl.vertex_sheet_groups:
                 return w * (hl.diag_inv * r_vert)
@@ -810,15 +808,15 @@ class OctreeBIEMultigrid:
                     and hl.vs_split_inv_offsets is not None
                     and hl.vs_split_inv_data is not None):
                 oc = np.empty(hl.n_verts, dtype=np.float64)
-                self._c_lib.mg_apply_vertex_sheet_block_f64(
-                    int(hl.n_verts), int(hl.vs_unsplit_idx_i32.size),
-                    _mg_arr_i32(hl.vs_unsplit_idx_i32),
-                    _mg_arr_f64(hl.unsplit_diag_inv), int(hl.n_split_verts),
-                    _mg_arr_i32(hl.vs_split_grp_offsets),
-                    _mg_arr_i32(hl.vs_split_grp_vids),
-                    _mg_arr_i64(hl.vs_split_inv_offsets),
-                    _mg_arr_f64(hl.vs_split_inv_data), float(w),
-                    _mg_arr_f64(as_f64(r_vert)), _mg_arr_f64(oc),
+                self._c_lib.call(
+                    "vertex_sheet_block",
+                    unsplit_idx=as_i32(hl.vs_unsplit_idx_i32),
+                    unsplit_diag_inv=as_f64(hl.unsplit_diag_inv),
+                    split_grp_offsets=as_i32(hl.vs_split_grp_offsets),
+                    split_grp_vids=as_i32(hl.vs_split_grp_vids),
+                    split_inv_offsets=as_i64(hl.vs_split_inv_offsets),
+                    split_inv_data=as_f64(hl.vs_split_inv_data), omega=float(w),
+                    rhs=as_f64(r_vert), out=oc,
                 )
                 return oc
             out = np.zeros_like(r_vert)
@@ -846,15 +844,9 @@ class OctreeBIEMultigrid:
     ) -> np.ndarray:
         w = self.config.omega if omega is None else float(omega)
         sm = self.config.smoother
-        if (sm == "sym_gauss_seidel" and self._hat_fine_near_indptr is not None
-                and self._hat_fine_near_indices is not None
-                and self._hat_fine_near_data is not None
-                and self._hat_fine_diag_vals is not None
-                and self._hat_fine_diag_inv is not None):
+        if sm == "sym_gauss_seidel" and self._hat_fine_gs is not None:
             return _apply_csr_sym_gs(
-                self._hat_fine_near_indptr, self._hat_fine_near_indices,
-                self._hat_fine_near_data, self._hat_fine_diag_vals,
-                self._hat_fine_diag_inv, r_tilde_perm, direction, w,
+                *self._hat_fine_gs, r_tilde_perm, direction, w,
                 use_c=self.config.use_compiled_c,
             )
         if sm in ("block_jacobi", "vertex_sheet_block") and self._leaf_d0_inv:
@@ -866,7 +858,7 @@ class OctreeBIEMultigrid:
         return w * (di * r_tilde_perm) if di is not None else w * r_tilde_perm
 
     def _coarse_gs(
-        self, lev: int, r_lev: np.ndarray, omega: float, *, forward: bool,
+        self, lev: int, r_lev: np.ndarray, omega: float, forward: bool,
     ) -> np.ndarray:
         lv, u = self.levels[lev], np.zeros_like(r_lev)
         offs = lv.gs_lower if forward else lv.gs_upper
@@ -889,15 +881,13 @@ class OctreeBIEMultigrid:
     ) -> np.ndarray:
         lv, sm = self.levels[lev], self.config.smoother
         w = self.config.omega if omega is None else float(omega)
-        if sm == "block_jacobi":
+        if sm == "block_jacobi" or (
+            sm == "overlapping_schwarz" and not lv.schwarz_inv_blocks
+        ):
             return w * np.einsum("bij,bj->bi", lv.diag_box_inv, r_lev, optimize=True)
         if sm == "damped_jacobi":
             return w * (lv.diag_scalar_inv * r_lev)
         if sm in ("list1_strong_coupling", "overlapping_schwarz"):
-            if sm == "overlapping_schwarz" and not lv.schwarz_inv_blocks:
-                return w * np.einsum(
-                    "bij,bj->bi", lv.diag_box_inv, r_lev, optimize=True,
-                )
             mask = lv.coupled_box_mask if sm == "list1_strong_coupling" else None
             is_as = lv.schwarz_mode == "as"
             ov = lv.schwarz_ov_scale if is_as else None
@@ -926,25 +916,15 @@ class OctreeBIEMultigrid:
                     elif int(lv.ranks[bi]) > 0:
                         out[bi, : int(lv.ranks[bi])] = ip @ rin[bx, mx]
             return w * (out * ov) if ov is not None else w * out
-        wg = min(max(w, 1e-4), 1.95)
-        if direction == "forward":
-            return self._coarse_gs(lev, r_lev, wg, forward=True)
-        if direction == "backward":
-            return self._coarse_gs(lev, r_lev, wg, forward=False)
-        if self.config.cycle in ("symmetric_vcycle", "symmetric_wcycle"):
-            z1 = self._coarse_gs(lev, r_lev, 1.0, forward=True)
-            return w * self._coarse_gs(
-                lev, np.einsum("bij,bj->bi", lv.diag_blocks, z1, optimize=True),
-                1.0, forward=False,
-            )
-        z1 = self._coarse_gs(lev, r_lev, wg, forward=True)
-        mid = ((2.0 - wg) / wg) * np.einsum(
-            "bij,bj->bi", lv.diag_blocks, z1, optimize=True,
+        return _sym_gs_3step(
+            r_lev, w, direction,
+            self.config.cycle in ("symmetric_vcycle", "symmetric_wcycle"),
+            lambda r, om, fw: self._coarse_gs(lev, r, om, fw),
+            lambda z: np.einsum("bij,bj->bi", lv.diag_blocks, z, optimize=True),
         )
-        return self._coarse_gs(lev, mid, wg, forward=False)
 
     def _leaf_gs(
-        self, r_tp: np.ndarray, omega: float, *, forward: bool,
+        self, r_tp: np.ndarray, omega: float, forward: bool,
     ) -> np.ndarray:
         out, st, en = np.zeros_like(r_tp), self._dof_leaf_starts, self._dof_leaf_ends
         offs = self._leaf_gs_lower if forward else self._leaf_gs_upper
@@ -972,36 +952,15 @@ class OctreeBIEMultigrid:
         ):
             is_as = self._leaf_schwarz_mode == "as"
             mf = self._leaf_coupled_mask if sm == "list1_strong_coupling" else None
-            if (sm == "list1_strong_coupling" and not is_as
-                    and self._c_lib is not None
-                    and r_tilde_perm.dtype == self.dtype
-                    and self._leaf_d0_inv_offsets is not None
-                    and self._leaf_d0_inv_flat is not None
-                    and self._leaf_ras_coupled_i32 is not None
-                    and self._leaf_ras_idx_offsets is not None
-                    and self._leaf_ras_idx_flat is not None
-                    and self._leaf_ras_inv_offsets is not None
-                    and self._leaf_ras_inv_flat is not None):
-                rc = np.ascontiguousarray(r_tilde_perm, dtype=self.dtype)
-                oc = np.empty_like(rc)
-                self._c_lib.mg_apply_leaf_ras_f64(
-                    len(self._leaf_d0_inv), _mg_arr_i64(st), _mg_arr_i64(en),
-                    _mg_arr_i32(self._leaf_ras_coupled_i32),
-                    _mg_arr_i64(self._leaf_d0_inv_offsets), self._leaf_d0_inv_flat,
-                    _mg_arr_i64(self._leaf_ras_idx_offsets),
-                    _mg_arr_i64(self._leaf_ras_idx_flat),
-                    _mg_arr_i64(self._leaf_ras_inv_offsets), self._leaf_ras_inv_flat,
-                    float(w), rc, oc, int(self.config.n_threads),
-                )
-                return oc
+            if sm == "list1_strong_coupling" and not is_as:
+                oc = self._apply_leaf_c(r_tilde_perm, w, is_ras=True)
+                if oc is not None:
+                    return oc
             ov = self._leaf_schwarz_ov_scale if is_as else None
             rin = (r_tilde_perm * ov) if ov is not None else r_tilde_perm
             out = np.zeros_like(r_tilde_perm)
             for b, inv_b in enumerate(self._leaf_d0_inv):
-                use_p = (sm == "overlapping_schwarz") or (
-                    mf is not None and bool(mf[b])
-                )
-                if use_p:
+                if (sm == "overlapping_schwarz") or (mf is not None and bool(mf[b])):
                     pi = self._leaf_schwarz_patches[b]
                     if pi.size > 0:
                         val = self._leaf_schwarz_inv_blocks[b] @ rin[pi]
@@ -1012,25 +971,23 @@ class OctreeBIEMultigrid:
                 else:
                     s0, s1 = int(st[b]), int(en[b])
                     val = inv_b @ rin[s0:s1]
-                    if is_as:
-                        out[s0:s1] += val
-                    else:
-                        out[s0:s1] = val
+                    out[s0:s1] = (out[s0:s1] + val) if is_as else val
             return (
                 w * (out * ov) if ov is not None else (w * out if w != 1.0 else out)
             )
         if sm == "sym_gauss_seidel" and self._leaf_d0_blocks is not None:
-            wg = min(max(w, 1e-4), 1.95)
-            if direction == "forward":
-                return self._leaf_gs(r_tilde_perm, wg, forward=True)
-            if direction == "backward":
-                return self._leaf_gs(r_tilde_perm, wg, forward=False)
-            z1, fac = self._leaf_gs(r_tilde_perm, wg, forward=True), (2.0 - wg) / wg
-            mid = np.empty_like(z1)
-            for b, db in enumerate(self._leaf_d0_blocks):
-                s0, s1 = int(st[b]), int(en[b])
-                mid[s0:s1] = fac * (db @ z1[s0:s1])
-            return self._leaf_gs(mid, wg, forward=False)
+            d0b = self._leaf_d0_blocks
+
+            def _ld(z: np.ndarray) -> np.ndarray:
+                m = np.empty_like(z)
+                for b, db in enumerate(d0b):
+                    s0, s1 = int(st[b]), int(en[b])
+                    m[s0:s1] = db @ z[s0:s1]
+                return m
+
+            return _sym_gs_3step(
+                r_tilde_perm, w, direction, False, self._leaf_gs, _ld,
+            )
         return self._apply_leaf_bj(r_tilde_perm, w)
 
     def _apply_energy_parent_detail(self, lev: int, r_lev: np.ndarray) -> np.ndarray:
@@ -1128,51 +1085,28 @@ class OctreeBIEMultigrid:
         up = pre_fn(r_tp)
         for _ in range(n_pre - 1):
             up = up + pre_fn(_res(up))
-        e0 = _repeat_coarse_cycle(restrict_0(_res(up)), n_rep, apply_0, coarse_fn)
-        up = up + prolong_0(e0)
+        up = up + prolong_0(
+            _repeat_coarse_cycle(restrict_0(_res(up)), n_rep, apply_0, coarse_fn)
+        )
         for _ in range(n_post):
             up = up + post_fn(_res(up))
         return up
 
-    def _apply_bpx_scaled_perm(self, r_tilde_perm: np.ndarray) -> np.ndarray:
-        nl, rl = len(self.levels), [self._restrict_fine_to_level0(r_tilde_perm)]
-        if self._energy_orthonormal:
-            for lev in range(nl - 1):
-                rl.append(self._restrict_coarse(lev, rl[lev]))
-            u = self._solve_bottom(rl[-1])
-            for lev in range(nl - 2, -1, -1):
-                u = self._prolongate_coarse(lev, u) + (
-                    self._apply_energy_parent_detail(lev, rl[lev])
-                )
-            st, en, r0 = self._dof_leaf_starts, self._dof_leaf_ends, rl[0]
-            zh = np.empty_like(r_tilde_perm)
-            for b, inv_b in enumerate(self._leaf_d0_inv):
-                s0, s1, qb = int(st[b]), int(en[b]), self._leaf_q_list[b]
-                zh[s0:s1] = (inv_b @ r_tilde_perm[s0:s1]) - (
-                    qb @ r0[b, : qb.shape[1]]
-                )
-            return self._prolongate_level0_to_fine(u) + zh
-        rh, rd = r_tilde_perm - self._prolongate_level0_to_fine(rl[0]), []
-        for lev in range(nl - 1):
-            rn = self._restrict_coarse(lev, rl[lev])
-            rl.append(rn)
-            rd.append(rl[lev] - self._prolongate_coarse(lev, rn))
-        u = self._solve_bottom(rl[-1])
-        for lev in range(nl - 2, -1, -1):
-            sd = self._apply_coarse_smoother(lev, rd[lev], direction="sym")
-            sd = sd - self._prolongate_coarse(lev, self._restrict_coarse(lev, sd))
-            u = self._prolongate_coarse(lev, u) + sd
-        zh = self._apply_leaf_smoother(rh, direction="sym")
-        zh = zh - self._prolongate_level0_to_fine(self._restrict_fine_to_level0(zh))
-        return self._prolongate_level0_to_fine(u) + zh
+    def _energy_leaf_detail(self, r_tp: np.ndarray, r0: np.ndarray) -> np.ndarray:
+        st, en, zh = self._dof_leaf_starts, self._dof_leaf_ends, np.empty_like(r_tp)
+        for b, inv_b in enumerate(self._leaf_d0_inv):
+            s0, s1, qb = int(st[b]), int(en[b]), self._leaf_q_list[b]
+            zh[s0:s1] = (inv_b @ r_tp[s0:s1]) - (qb @ r0[b, : qb.shape[1]])
+        return zh
 
-    def _apply_hat_scaled_perm(self, r_tilde_perm: np.ndarray) -> np.ndarray:
-        p0f, r0f = self._hat_p_fine_0, self._hat_r_0_fine
-        assert p0f is not None and r0f is not None
-        dt = r_tilde_perm.dtype
-        if self.config.cycle == "bpx":
-            nl = len(self.hat_levels)
-            rv = [np.asarray(r0f @ r_tilde_perm, dtype=dt)]
+    def _apply_bpx_scaled_perm(
+        self, r_tp: np.ndarray, *, hat: bool,
+    ) -> np.ndarray:
+        dt = r_tp.dtype
+        if hat:
+            p0f, r0f = self._hat_p_fine_0, self._hat_r_0_fine
+            assert p0f is not None and r0f is not None
+            nl, rv = len(self.hat_levels), [np.asarray(r0f @ r_tp, dt)]
             for lev in range(nl - 1):
                 rm = self.hat_levels[lev].restrict_v
                 assert rm is not None
@@ -1181,71 +1115,69 @@ class OctreeBIEMultigrid:
             for lev in range(nl - 2, -1, -1):
                 pm = self.hat_levels[lev].prolong_v
                 assert pm is not None
-                u = (
-                    np.asarray(pm @ u, dtype=dt)
-                    + self._apply_hat_smoother(
-                        lev, rv[lev], direction="sym",
-                        omega=self._coarse_sym_omegas[lev],
-                    )
+                u = np.asarray(pm @ u, dt) + self._apply_hat_smoother(
+                    lev, rv[lev], direction="sym",
+                    omega=self._coarse_sym_omegas[lev],
                 )
-            return np.asarray(p0f @ u, dtype=dt) + (
-                self._apply_hat_fine_smoother(
-                    r_tilde_perm, direction="sym", omega=self._leaf_sym_omega,
+            return np.asarray(p0f @ u, dt) + self._apply_hat_fine_smoother(
+                r_tp, direction="sym", omega=self._leaf_sym_omega,
+            )
+        nl, rl = len(self.levels), [self._restrict_fine_to_level0(r_tp)]
+        for lev in range(nl - 1):
+            rl.append(self._restrict_coarse(lev, rl[lev]))
+        u = self._solve_bottom(rl[-1])
+        if self._energy_orthonormal:
+            for lev in range(nl - 2, -1, -1):
+                u = self._prolongate_coarse(lev, u) + (
+                    self._apply_energy_parent_detail(lev, rl[lev])
                 )
+            return self._prolongate_level0_to_fine(u) + self._energy_leaf_detail(
+                r_tp, rl[0],
             )
-        is_sym, nc, nr = self._cycle_flags()
-
-        def _cfn(r: np.ndarray) -> np.ndarray:
-            return self._dispatch_coarse_cycle(
-                0, r, hat=True, sym=is_sym, n_coarse_calls=nc,
-            )
-
-        if (not is_sym) or self.config.top_level_mode == "additive" or (
-            self._fine_matvec is None
-        ):
-            r0 = np.asarray(r0f @ r_tilde_perm, dtype=dt)
-            z0 = _repeat_coarse_cycle(
-                r0, nr, lambda x: self.apply_hat_level_operator(0, x), _cfn,
-            )
-            wf = self._leaf_sym_omega if (is_sym or self.is_complex) else None
-            return np.asarray(p0f @ z0, dtype=dt) + (
-                self._apply_hat_fine_smoother(
-                    r_tilde_perm, direction="sym", omega=wf,
-                )
-            )
-        ns = max(1, int(self.config.n_pre_smooth))
-
-        def _sf(r: np.ndarray) -> np.ndarray:
-            return self._apply_hat_fine_smoother(
-                r, direction="sym", omega=self._leaf_sym_omega,
-            )
-
-        return self._run_multiplicative_fine(
-            r_tilde_perm, n_pre=ns, n_post=ns, n_rep=nr, pre_fn=_sf, post_fn=_sf,
-            restrict_0=lambda r: np.asarray(r0f @ r, dtype=dt),
-            prolong_0=lambda e: np.asarray(p0f @ e, dtype=dt),
-            apply_0=lambda x: self.apply_hat_level_operator(0, x), coarse_fn=_cfn,
+        for lev in range(nl - 2, -1, -1):
+            rd = rl[lev] - self._prolongate_coarse(lev, rl[lev + 1])
+            sd = self._apply_coarse_smoother(lev, rd, direction="sym")
+            sd = sd - self._prolongate_coarse(lev, self._restrict_coarse(lev, sd))
+            u = self._prolongate_coarse(lev, u) + sd
+        zh = self._apply_leaf_smoother(
+            r_tp - self._prolongate_level0_to_fine(rl[0]), direction="sym",
         )
+        zh = zh - self._prolongate_level0_to_fine(self._restrict_fine_to_level0(zh))
+        return self._prolongate_level0_to_fine(u) + zh
 
     def _apply_scaled_perm(self, r_tilde_perm: np.ndarray) -> np.ndarray:
-        if self.config.basis == "trilinear_hat":
-            return self._apply_hat_scaled_perm(r_tilde_perm)
+        hat, dt = self.config.basis == "trilinear_hat", r_tilde_perm.dtype
         if self.config.cycle == "bpx":
-            return self._apply_bpx_scaled_perm(r_tilde_perm)
+            return self._apply_bpx_scaled_perm(r_tilde_perm, hat=hat)
         is_sym, nc, nr = self._cycle_flags()
+        p0f, r0f = self._hat_p_fine_0, self._hat_r_0_fine
+        r0_fn: Callable[[np.ndarray], np.ndarray] = (
+            (lambda r: np.asarray(r0f @ r, dt)) if hat and r0f is not None
+            else self._restrict_fine_to_level0
+        )
+        p0_fn: Callable[[np.ndarray], np.ndarray] = (
+            (lambda e: np.asarray(p0f @ e, dt)) if hat and p0f is not None
+            else self._prolongate_level0_to_fine
+        )
+        a0_fn: Callable[[np.ndarray], np.ndarray] = (
+            (lambda x: self.apply_hat_level_operator(0, x)) if hat
+            else (lambda x: self.apply_level_operator(0, x))
+        )
 
         def _cfn(r: np.ndarray) -> np.ndarray:
             return self._dispatch_coarse_cycle(
-                0, r, hat=False, sym=is_sym, n_coarse_calls=nc,
+                0, r, hat=hat, sym=is_sym, n_coarse_calls=nc,
             )
 
-        if self.config.top_level_mode == "additive" or self._fine_matvec is None:
-            rc = self._restrict_fine_to_level0(r_tilde_perm)
-            zc = self._prolongate_level0_to_fine(
-                _repeat_coarse_cycle(
-                    rc, nr, lambda x: self.apply_level_operator(0, x), _cfn,
+        if (self.config.top_level_mode == "additive"
+                or self._fine_matvec is None or (hat and not is_sym)):
+            rc = r0_fn(r_tilde_perm)
+            zc = p0_fn(_repeat_coarse_cycle(rc, nr, a0_fn, _cfn))
+            if hat:
+                wf = self._leaf_sym_omega if (is_sym or self.is_complex) else None
+                return zc + self._apply_hat_fine_smoother(
+                    r_tilde_perm, direction="sym", omega=wf,
                 )
-            )
             if is_sym and self._energy_orthonormal:
                 st, en = self._dof_leaf_starts, self._dof_leaf_ends
                 if (self._energy_leaf_coupled and self._leaf_coupled_mask is not None
@@ -1259,23 +1191,23 @@ class OctreeBIEMultigrid:
                                 zh[pi] += self._leaf_schwarz_inv_blocks[b] @ rs[pi]
                         else:
                             s0, s1, qb = int(st[b]), int(en[b]), self._leaf_q_list[b]
-                            rb_v = rs[s0:s1]
-                            zh[s0:s1] += (inv_b @ rb_v) - (qb @ (qb.T @ rb_v))
+                            rv = rs[s0:s1]
+                            zh[s0:s1] += (inv_b @ rv) - (qb @ (qb.T @ rv))
                     return zc + (zh * ov)
-                zh = np.empty_like(r_tilde_perm)
-                for b, inv_b in enumerate(self._leaf_d0_inv):
-                    s0, s1, qb = int(st[b]), int(en[b]), self._leaf_q_list[b]
-                    zh[s0:s1] = (inv_b @ r_tilde_perm[s0:s1]) - (
-                        qb @ rc[b, : qb.shape[1]]
-                    )
-                return zc + zh
-            rh = r_tilde_perm - self._prolongate_level0_to_fine(rc)
-            zh = self._apply_leaf_smoother(rh, direction="sym")
-            if is_sym:
-                zh = zh - self._prolongate_level0_to_fine(
-                    self._restrict_fine_to_level0(zh)
-                )
-            return zc + zh
+                return zc + self._energy_leaf_detail(r_tilde_perm, rc)
+            zh = self._apply_leaf_smoother(
+                r_tilde_perm - p0_fn(rc), direction="sym",
+            )
+            return zc + (zh - p0_fn(r0_fn(zh)) if is_sym else zh)
+        if hat:
+            ns = max(1, int(self.config.n_pre_smooth))
+            sf = lambda r: self._apply_hat_fine_smoother(  # noqa: E731
+                r, direction="sym", omega=self._leaf_sym_omega,
+            )
+            return self._run_multiplicative_fine(
+                r_tilde_perm, n_pre=ns, n_post=ns, n_rep=nr, pre_fn=sf, post_fn=sf,
+                restrict_0=r0_fn, prolong_0=p0_fn, apply_0=a0_fn, coarse_fn=_cfn,
+            )
         wf = self._leaf_sym_omega if (is_sym or self.is_complex) else None
         pd_: Any = "sym" if is_sym else "forward"
         qd_: Any = "sym" if is_sym else "backward"
@@ -1285,9 +1217,7 @@ class OctreeBIEMultigrid:
             r_tilde_perm, n_pre=np_, n_post=nq_, n_rep=nr,
             pre_fn=lambda r: self._apply_leaf_smoother(r, direction=pd_, omega=wf),
             post_fn=lambda r: self._apply_leaf_smoother(r, direction=qd_, omega=wf),
-            restrict_0=self._restrict_fine_to_level0,
-            prolong_0=self._prolongate_level0_to_fine,
-            apply_0=lambda x: self.apply_level_operator(0, x), coarse_fn=_cfn,
+            restrict_0=r0_fn, prolong_0=p0_fn, apply_0=a0_fn, coarse_fn=_cfn,
         )
 
     def _apply_timed(
@@ -1297,8 +1227,7 @@ class OctreeBIEMultigrid:
         vec = np.asarray(r).reshape(self.n_fine_dofs)
         dt = (
             np.complex128
-            if (self.is_complex or np.iscomplexobj(vec))
-            else np.float64
+            if (self.is_complex or np.iscomplexobj(vec)) else np.float64
         )
         vin = vec.astype(dt, copy=False)
         rp = (pre * vin)[self._dof_perm] if pre is not None else vin[self._dof_perm]
@@ -1359,14 +1288,12 @@ class OctreeBIEMultigrid:
             ms = [
                 m for m in (
                     self._hat_p_fine_0, *(h.prolong_v for h in self.hat_levels[:-1]),
-                )
-                if m is not None and m.shape is not None
+                ) if m is not None and m.shape is not None
             ]
             return max(
                 (float(np.max(
                     np.abs(np.asarray(m @ np.ones(int(m.shape[1]))) - 1.0)
-                ))
-                 for m in ms if m.shape is not None),
+                )) for m in ms if m.shape is not None),
                 default=0.0,
             )
         if self._energy_orthonormal:
@@ -1391,8 +1318,7 @@ class OctreeBIEMultigrid:
                     (tm[int(ci[i]), :rp, : int(self.levels[lev].ranks[int(ci[i])])]
                      @ tm[
                          int(ci[i]), :rp, : int(self.levels[lev].ranks[int(ci[i])]),
-                     ].T
-                     for i in range(int(cp[p]), int(cp[p + 1]))),
+                     ].T for i in range(int(cp[p]), int(cp[p + 1]))),
                     np.zeros((rp, rp), dtype=np.float64),
                 )
                 err = max(err, float(np.max(np.abs(g - np.eye(rp)))))
@@ -1401,8 +1327,10 @@ class OctreeBIEMultigrid:
     def verify_galerkin_nesting(self, seed: int = 0) -> float:
         """Verify ``A_{l+1} u == R_l A_l P_l u`` across all coarse levels."""
         rng, mr = np.random.default_rng(seed), 0.0
-        if self.config.basis == "trilinear_hat":
-            for lev in range(len(self.hat_levels) - 1):
+        hat = self.config.basis == "trilinear_hat"
+        n_l = len(self.hat_levels) if hat else len(self.levels)
+        for lev in range(n_l - 1):
+            if hat:
                 hc, hp = self.hat_levels[lev], self.hat_levels[lev + 1]
                 assert hc.prolong_v is not None and hc.restrict_v is not None
                 up = rng.standard_normal(hp.n_verts) + (
@@ -1414,25 +1342,20 @@ class OctreeBIEMultigrid:
                         lev, np.asarray(hc.prolong_v @ up),
                     )
                 )
-                mr = max(mr, float(
-                    np.linalg.norm(lhs - rhs)
-                    / max(float(np.linalg.norm(lhs)), 1e-30)
-                ))
-            return mr
-        for lev in range(len(self.levels) - 1):
-            pl = self.levels[lev + 1]
-            up = np.zeros((pl.n_boxes, pl.r_pad), dtype=self.dtype)
-            for b in range(pl.n_boxes):
-                rb = int(pl.ranks[b])
-                if rb > 0:
-                    up[b, :rb] = rng.standard_normal(rb) + (
-                        1j * rng.standard_normal(rb) if self.is_complex else 0.0
-                    )
-            lhs = self.apply_level_operator(lev + 1, up)
-            rhs = self._restrict_coarse(
-                lev,
-                self.apply_level_operator(lev, self._prolongate_coarse(lev, up)),
-            )
+            else:
+                pl = self.levels[lev + 1]
+                up = np.zeros((pl.n_boxes, pl.r_pad), dtype=self.dtype)
+                for b in range(pl.n_boxes):
+                    rb = int(pl.ranks[b])
+                    if rb > 0:
+                        up[b, :rb] = rng.standard_normal(rb) + (
+                            1j * rng.standard_normal(rb) if self.is_complex else 0.0
+                        )
+                lhs = self.apply_level_operator(lev + 1, up)
+                rhs = self._restrict_coarse(
+                    lev,
+                    self.apply_level_operator(lev, self._prolongate_coarse(lev, up)),
+                )
             mr = max(mr, float(
                 np.linalg.norm(lhs - rhs) / max(float(np.linalg.norm(lhs)), 1e-30)
             ))

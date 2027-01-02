@@ -11,8 +11,10 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sla, sparse as sps
 
-from volumential.fmm._bie_common.dispatch import as_f64, as_i32, as_i64
+from volumential.fmm._bie_common.dispatch import as_f64, as_i32, as_i64, as_rc
 from volumential.fmm._omg_bie_kernels import (
+    OMG_BESSEL_K_TABLE,
+    ainv9,
     load_omg_bie_aot_helpers as _get_mg_compiled_lib,
     native_c_omg_bie_kernel as _get_mg_loopty_kernel,
     set_omg_omp_threads as _set_mg_omp_threads,
@@ -21,8 +23,6 @@ from volumential.fmm.octree_bie_multigrid.types import (
     MultigridKernelSpec,
     StrongCouplingNorm,
     _mg_arr_f64,
-    _mg_arr_i32,
-    _mg_arr_i64,
     _mg_arr_val,
 )
 from volumential.kernels.greens import (
@@ -46,18 +46,25 @@ _SCALAR_FAMILY_CODES = {
 }
 
 
+def _cumsum_offs(sizes: np.ndarray) -> np.ndarray:
+    offs = np.zeros(int(sizes.size), dtype=np.int64)
+    if sizes.size > 1:
+        np.cumsum(sizes[:-1], out=offs[1:])
+    return offs
+
+
+def _sym(a: np.ndarray) -> np.ndarray:
+    return 0.5 * (a + a.T)
+
+
 def _vec_far_constants(
     spec: MultigridKernelSpec, beta: float, gamma: float,
 ) -> tuple[float, float, float, float]:
     d = spec.dim
     if spec.family == "stokes":
-        return (
-            float(gamma)
-            / ((4.0 if d == 2 else 8.0) * math.pi * float(spec.viscosity)),
-            1.0,
-            float(beta) * ((1.0 / math.pi) if d == 2 else (3.0 / (4.0 * math.pi))),
-            0.0,
-        )
+        den = (4.0 if d == 2 else 8.0) * math.pi * float(spec.viscosity)
+        c3 = (1.0 / math.pi) if d == 2 else (3.0 / (4.0 * math.pi))
+        return float(gamma) / den, 1.0, float(beta) * c3, 0.0
     mu, nu = float(spec.shear_modulus), float(spec.poisson_ratio)
     om, om2 = 1.0 - nu, 1.0 - 2.0 * nu
     c3 = (1.0 / (2.0 * math.pi * om)) if d == 2 else (3.0 / (8.0 * math.pi * om))
@@ -92,13 +99,13 @@ def eval_multigrid_sl_kernel(
     """Evaluate 2D/3D single-layer kernel :math:`G(\\mathbf{x} - \\mathbf{y})`."""
     diff = x_tgt[..., :, None, :] - y_src[..., None, :, :]
     ai, pf = _scalar_aniso_params(spec)
-    if ai is not None and pf is not None and spec.dim == 2:
-        q = np.einsum("...i,ij,...j->...", diff, ai, diff)
-        nz = q > 1e-28
-        return np.where(nz, -0.5 * pf * np.log(np.where(nz, q, 1.0)), 0.0)
+    pfg = (
+        pf * (2.0 * math.pi)
+        if (ai is not None and pf is not None and spec.dim == 2) else pf
+    )
     return eval_scalar_sl_greens(
         diff, dim=spec.dim, family=spec.family, param=spec.param,
-        aniso_metric_inv=ai, aniso_prefactor=pf,
+        aniso_metric_inv=ai, aniso_prefactor=pfg,
     )
 
 
@@ -204,6 +211,36 @@ def eval_multigrid_vec_dl_kernel(
     )
 
 
+def _eval_smooth_pair(
+    xt: np.ndarray, xs: np.ndarray, ns: np.ndarray | None, ws: np.ndarray | None,
+    spec: MultigridKernelSpec, beta: complex | float, gamma: complex | float,
+    dt: np.dtype[Any],
+) -> np.ndarray:
+    """Evaluate smooth scalar or vector ``(beta D + gamma S) [* ws]`` block."""
+    bc, gc = complex(beta), complex(gamma)
+    if spec.is_vector:
+        d = spec.dim
+        out = np.zeros((xt.shape[0], xs.shape[0], d, d), dtype=np.float64)
+        if abs(bc) > 0.0 and ns is not None:
+            out += float(bc.real) * eval_multigrid_vec_dl_kernel(xt, xs, ns, spec)
+        if abs(gc) > 0.0:
+            out += float(gc.real) * eval_multigrid_vec_sl_kernel(xt, xs, spec)
+        if ws is not None:
+            out = (out * ws[None, :, None, None]).transpose(0, 2, 1, 3).reshape(
+                d * xt.shape[0], d * xs.shape[0],
+            )
+        return out
+    ic = bool(np.issubdtype(dt, np.complexfloating))
+    bv: Any = bc if ic else float(bc.real)
+    gv: Any = gc if ic else float(gc.real)
+    out = np.zeros((xt.shape[0], xs.shape[0]), dtype=dt)
+    if abs(bc) > 0.0 and ns is not None:
+        out += bv * eval_multigrid_dl_kernel(xt, xs, ns, spec)
+    if abs(gc) > 0.0:
+        out += gv * eval_multigrid_sl_kernel(xt, xs, spec)
+    return out * ws[None, :] if ws is not None else out
+
+
 def _build_reverse_pair_map(tgt_idx: np.ndarray, src_idx: np.ndarray) -> np.ndarray:
     n_p = int(tgt_idx.size)
     if n_p == 0:
@@ -228,11 +265,9 @@ def _symmetrize_box_pair_blocks(
     if n_p == 0:
         return blocks if in_place else blocks.copy()
     rev = _build_reverse_pair_map(tgt_idx, src_idx)
-    if (
-        use_compiled_c and blocks.dtype in (np.float64, np.complex128)
-        and blocks.ndim == 3 and blocks.shape[1] == blocks.shape[2]
-        and bool(np.all(rev >= 0))
-    ):
+    if (use_compiled_c and blocks.dtype in (np.float64, np.complex128)
+            and blocks.ndim == 3 and blocks.shape[1] == blocks.shape[2]
+            and bool(np.all(rev >= 0))):
         ic, oc = np.ascontiguousarray(blocks), np.empty_like(blocks)
         _set_mg_omp_threads(int(n_threads))
         _get_mg_loopty_kernel(
@@ -297,8 +332,7 @@ def _eval_list2_skel_kernels(
         tuple(
             _build_bsr_from_box_pairs(
                 dl_b[a], tgt_idx, src_idx, n_boxes, n_boxes, sp, sp,
-            )
-            for a in range(d)
+            ) for a in range(d)
         ) if dl_b is not None else None,
     )
 
@@ -328,22 +362,26 @@ def _eval_list2_blocks_batched(
         tic, sic = as_i64(tgt_idx), as_i64(src_idx)
         sym = (not udl) and ((not usl) or bool(np.array_equal(mtc, monopole_src_m)))
         rev = _build_reverse_pair_map(tic, sic) if sym else None
-        r1c = (
-            as_f64(rank1_vec_levels)
-            if (ur1 and rank1_vec_levels is not None) else None
-        )
-        lib.mg_eval_list2_scalar_f64(
-            spec.dim, _SCALAR_FAMILY_CODES[spec.family], float(spec.param),
-            _mg_arr_f64(None if aic is None else aic.ravel()), float(ap or 0.0),
-            complex(beta) if ic else float(beta.real),
-            complex(gamma) if ic else float(gamma.real), int(uh),
-            int(r1c.shape[1]) if r1c is not None else 0, float(rank1_alpha), n_p, rp,
-            int(skel_coords.shape[1]), _mg_arr_i64(tic), _mg_arr_i64(sic),
-            int(rev is not None), _mg_arr_i64(rev), _mg_arr_f64(skel_coords), mtc,
-            _mg_arr_val(monopole_src_m, ic),
-            _mg_arr_val(dipole_m if udl else None, ic),
-            _mg_arr_val(hypersingular_curl_m if uh else None, ic), _mg_arr_f64(r1c),
-            out, int(n_threads),
+        r1c = as_f64(rank1_vec_levels) if ur1 else None
+        sp, ch = int(skel_coords.shape[1]), min(n_p, 64)
+        lib.run_chunks(
+            "eval_list2_scalar", n_p, ch, n_threads, "pair_start", is_complex=ic,
+            dim=spec.dim, family_code=_SCALAR_FAMILY_CODES[spec.family],
+            param=float(spec.param), a_inv=ainv9(aic), aniso_pref=float(ap or 0.0),
+            k_tbl=OMG_BESSEL_K_TABLE,
+            beta=complex(beta) if ic else float(beta.real),
+            gamma=complex(gamma) if ic else float(gamma.real),
+            use_hyper=int(uh), r1_n_comp=int(r1c.shape[1]) if r1c is not None else 0,
+            r1_alpha=float(rank1_alpha), has_rev_pair=int(rev is not None),
+            tgt_idx=tic, src_idx=sic, rev_pair_idx=rev if rev is not None else tic,
+            skel_coords=as_f64(skel_coords), mono_tgt=mtc,
+            mono_src=as_rc(monopole_src_m, ic),
+            dip_src=_mg_arr_val(dipole_m if udl else None, ic).ravel(),
+            curl_m=_mg_arr_val(hypersingular_curl_m if uh else None, ic).ravel(),
+            r1_vecs=_mg_arr_f64(r1c).ravel(),
+            k_sl_ws=np.empty(max(1, ch * sp * sp if (usl or uh) else 1), dt),
+            dl_f_ws=np.empty(max(1, ch * sp * sp if udl else 1), dt),
+            tr_ws=np.empty(max(1, ch * sp), dt), out_blocks=out,
         )
         return out
     bv: Any = beta if ic else float(beta.real)
@@ -356,8 +394,7 @@ def _eval_list2_blocks_batched(
             ksl = eval_multigrid_sl_kernel(xt, ys, spec)
             if usl:
                 acc += gv * ((mt @ ksl) @ np.swapaxes(monopole_src_m[si], -1, -2))
-            if uh:
-                assert hypersingular_curl_m is not None
+            if uh and hypersingular_curl_m is not None:
                 ct, cs = hypersingular_curl_m[ti], hypersingular_curl_m[si]
                 for a in range(spec.dim):
                     acc += (ct[:, a] @ ksl) @ np.swapaxes(cs[:, a], -1, -2)
@@ -365,8 +402,7 @@ def _eval_list2_blocks_batched(
             gy, ds = eval_multigrid_dl_grad_y(xt, ys, spec), dipole_m[si]
             for a in range(spec.dim):
                 acc += bv * ((mt @ gy[..., a]) @ np.swapaxes(ds[:, a], -1, -2))
-        if ur1:
-            assert rank1_vec_levels is not None
+        if ur1 and rank1_vec_levels is not None:
             acc += rank1_alpha * np.einsum(
                 "bki,bkj->bij", rank1_vec_levels[ti], rank1_vec_levels[si],
             )
@@ -379,23 +415,18 @@ def _eval_vec_list2_skel_kernels(
     n_boxes: int, spec: MultigridKernelSpec, *, chunk_size: int = 512,
 ) -> tuple[tuple[sps.bsr_matrix, ...], ...]:
     n_p, sp, d = int(tgt_idx.size), int(skel_coords.shape[1]), spec.dim
-    slb = [[np.zeros((n_p, sp, sp)) for _ in range(d)] for _ in range(d)]
+    slb = np.zeros((d, d, n_p, sp, sp))
     for c0 in range(0, n_p, chunk_size):
-        kv = eval_multigrid_vec_sl_kernel(
+        slb[:, :, c0 : c0 + chunk_size] = eval_multigrid_vec_sl_kernel(
             skel_coords[tgt_idx[c0 : c0 + chunk_size]],
             skel_coords[src_idx[c0 : c0 + chunk_size]], spec,
-        )
-        for ci in range(d):
-            for cj in range(d):
-                slb[ci][cj][c0 : c0 + chunk_size] = kv[..., ci, cj]
+        ).transpose(3, 4, 0, 1, 2)
     return tuple(
         tuple(
             _build_bsr_from_box_pairs(
-                slb[ci][cj], tgt_idx, src_idx, n_boxes, n_boxes, sp, sp,
-            )
-            for cj in range(d)
-        )
-        for ci in range(d)
+                as_f64(slb[ci, cj]), tgt_idx, src_idx, n_boxes, n_boxes, sp, sp,
+            ) for cj in range(d)
+        ) for ci in range(d)
     )
 
 
@@ -410,9 +441,7 @@ def _eval_vec_list2_blocks_batched(
     n_p, d = int(tgt_idx.size), spec.dim
     uvm = vec_mono_tgt is not None and vec_mono_src is not None
     rsc = int(mono_sc_tgt.shape[1])
-    rv = (
-        int(vec_mono_tgt.shape[2]) if (uvm and vec_mono_tgt is not None) else d * rsc
-    )
+    rv = int(vec_mono_tgt.shape[2]) if uvm and vec_mono_tgt is not None else d * rsc
     out = np.zeros((n_p, rv, rv), dtype=np.float64)
     ur1 = rank1_vec_levels is not None and abs(rank1_alpha) > 0.0
     usl, udl = abs(gamma) > 0.0, abs(beta) > 0.0
@@ -420,22 +449,26 @@ def _eval_vec_list2_blocks_batched(
         return out
     lib = _get_mg_compiled_lib() if use_compiled_c else None
     if lib is not None:
-        r1c = (
-            as_f64(rank1_vec_levels)
-            if (ur1 and rank1_vec_levels is not None) else None
-        )
-        mu = spec.viscosity if spec.family == "stokes" else spec.shear_modulus
-        lib.mg_eval_list2_vec_f64(
-            0 if spec.family == "stokes" else 1, float(mu),
-            float(spec.poisson_ratio),
-            float(beta), float(gamma), int(uvm),
-            int(r1c.shape[1]) if r1c is not None else 0, float(rank1_alpha),
-            n_p, rv, rsc, int(skel_coords.shape[1]), _mg_arr_i64(tgt_idx),
-            _mg_arr_i64(src_idx), _mg_arr_f64(skel_coords), _mg_arr_f64(mono_sc_tgt),
-            _mg_arr_f64(mono_sc_src), _mg_arr_f64(dip_sc if udl else None),
-            _mg_arr_f64(vec_mono_tgt if uvm else None),
-            _mg_arr_f64(vec_mono_src if uvm else None), _mg_arr_f64(r1c),
-            out, int(n_threads), dim=d,
+        r1c = as_f64(rank1_vec_levels) if ur1 else None
+        mu = float(spec.viscosity if spec.family == "stokes" else spec.shear_modulus)
+        sp, ch = int(skel_coords.shape[1]), min(n_p, 64)
+        lib.run_chunks(
+            "eval_list2_vec", n_p, ch, n_threads, "pair_start", dim=d,
+            vec_family=0 if spec.family == "stokes" else 1, mu=mu,
+            nu=float(spec.poisson_ratio), beta=float(beta), gamma=float(gamma),
+            use_vec_m=int(uvm),
+            r1_n_comp=int(r1c.shape[1]) if r1c is not None else 0,
+            r1_alpha=float(rank1_alpha), tgt_idx=as_i64(tgt_idx),
+            src_idx=as_i64(src_idx), skel_coords=as_f64(skel_coords),
+            mono_sc_tgt=as_f64(mono_sc_tgt), mono_sc_src=as_f64(mono_sc_src),
+            dip_sc_src=_mg_arr_f64(dip_sc if udl else None).ravel(),
+            vec_mono_tgt=_mg_arr_f64(vec_mono_tgt if uvm else None).ravel(),
+            vec_mono_src=_mg_arr_f64(vec_mono_src if uvm else None).ravel(),
+            r1_vecs=_mg_arr_f64(r1c).ravel(),
+            k_sl_ws=np.empty(max(1, ch * sp * sp * d * d if usl else 1)),
+            tmp_ws=np.empty(max(1, ch * sp * (rv if uvm else 1) if usl else 1)),
+            g_dl_ws=np.empty(max(1, ch * d * d * sp * rsc if udl else 1)),
+            out_blocks=out,
         )
         return out
     for c0 in range(0, n_p, chunk_size):
@@ -444,8 +477,7 @@ def _eval_vec_list2_blocks_batched(
         acc = np.zeros((ti.size, rv, rv), dtype=np.float64)
         if usl:
             ksl = eval_multigrid_vec_sl_kernel(xt, ys, spec)
-            if uvm:
-                assert vec_mono_tgt is not None and vec_mono_src is not None
+            if uvm and vec_mono_tgt is not None and vec_mono_src is not None:
                 vmt, vms = vec_mono_tgt[ti], vec_mono_src[si]
                 for ci in range(d):
                     for cj in range(d):
@@ -461,18 +493,18 @@ def _eval_vec_list2_blocks_batched(
                             (mt @ ksl[..., ci, cj]) @ mst
                         )
         if udl:
-            dt_t = eval_multigrid_vec_dl_tensor(xt, ys, spec)
-            mt, ds = mono_sc_tgt[ti], dip_sc[si]
+            dt_t, mt, ds = (
+                eval_multigrid_vec_dl_tensor(xt, ys, spec),
+                mono_sc_tgt[ti], dip_sc[si],
+            )
             for ci in range(d):
                 for cj in range(d):
-                    blk = np.zeros((ti.size, rsc, rsc))
-                    for a in range(d):
-                        blk += (mt @ dt_t[..., ci, cj, a]) @ np.swapaxes(
-                            ds[:, a], -1, -2,
-                        )
-                    acc[:, ci::d, cj::d] += beta * blk
-        if ur1:
-            assert rank1_vec_levels is not None
+                    acc[:, ci::d, cj::d] += beta * sum(
+                        ((mt @ dt_t[..., ci, cj, a]) @ np.swapaxes(ds[:, a], -1, -2)
+                         for a in range(d)),
+                        np.zeros((ti.size, rsc, rsc)),
+                    )
+        if ur1 and rank1_vec_levels is not None:
             acc += rank1_alpha * np.einsum(
                 "bki,bkj->bij", rank1_vec_levels[ti], rank1_vec_levels[si],
             )
@@ -483,24 +515,22 @@ def _eval_vec_list2_blocks_batched(
 def _rank_revealing_orthonormal_basis(
     mat: np.ndarray, *, tol: float = 1e-10, max_rank: int | None = None,
 ) -> np.ndarray:
-    if mat.shape[0] == 0 or mat.shape[1] == 0:
+    if mat.size == 0:
         return np.zeros((mat.shape[0], 0), dtype=np.float64)
     u, s, _ = sla.svd(mat, full_matrices=False, check_finite=False)
     if s.size == 0 or s[0] <= 0.0:
         return np.zeros((mat.shape[0], 0), dtype=np.float64)
     rk = max(1, int(np.sum(s > tol * s[0])))
-    if max_rank is not None:
-        rk = min(rk, int(max_rank))
-    return as_f64(u[:, : min(rk, u.shape[1])])
+    return as_f64(
+        u[:, : min(rk if max_rank is None else min(rk, int(max_rank)), u.shape[1])]
+    )
 
 
 def _scale_points_isotropically(pts: np.ndarray) -> np.ndarray:
     if pts.shape[0] <= 1:
         return np.zeros_like(pts, dtype=np.float64)
     lo, hi = np.min(pts, axis=0), np.max(pts, axis=0)
-    return (pts - 0.5 * (lo + hi)[None, :]) / max(
-        float(np.max(0.5 * (hi - lo))), 1e-12,
-    )
+    return (pts - 0.5 * (lo + hi)[None, :]) / max(float(np.max(0.5 * (hi - lo))), 1e-12)  # noqa: E501
 
 
 def _qr_piv_solve(
@@ -541,8 +571,9 @@ def _bounded_skeleton_id(
     )
     if rk >= npts:
         return np.arange(npts, dtype=np.int64), np.eye(npts, dtype=np.float64)
-    fb, piv, fast = max(1.05, float(max_entry)), piv0.copy(), False
-    t_mat = np.zeros((rk, npts - rk))
+    fb, piv, fast, t_mat = (
+        max(1.05, float(max_entry)), piv0.copy(), False, np.zeros((rk, npts - rk)),
+    )
     d0 = np.abs(np.diag(r0[:rk, :rk]))
     if float(np.min(d0)) > 1e-13 * max(float(d0[0]), 1e-30):
         try:
@@ -581,8 +612,7 @@ def _bounded_skeleton_id(
         if ok or (t_mat.size > 0 and float(np.max(np.abs(t_mat))) <= fb):
             break
         rk, piv = rk - 1, piv0.copy()
-    sk = np.ascontiguousarray(piv[:rk], np.int64)
-    ip = np.zeros((npts, rk), np.float64)
+    sk, ip = np.ascontiguousarray(piv[:rk], np.int64), np.zeros((npts, rk))
     ip[sk, np.arange(rk)] = 1.0
     if rk < npts:
         ip[piv[rk:], :] = t_mat.T
@@ -599,16 +629,14 @@ def _batched_bounded_skeleton_id(
     if nb == 0:
         return [], [], 0.0
     dim = int(pts_list[0].shape[1]) if pts_list[0].ndim == 2 else 3
-    npoly = len(s_idx)
-    effr = npoly if max_rank is None else min(int(max_rank), npoly)
+    effr = len(s_idx) if max_rank is None else min(int(max_rank), len(s_idx))
     lib = (
         _get_mg_compiled_lib()
         if (use_compiled_c and s_deg <= 20 and dim in (2, 3) and nb >= 4) else None
     )
     if lib is not None:
         cnt = np.array([int(p.shape[0]) for p in pts_list], np.int64)
-        ps = np.zeros(nb, np.int64)
-        np.cumsum(cnt[:-1], out=ps[1:])
+        ps = _cumsum_offs(cnt)
         pe = ps + cnt
         px = (
             as_f64(np.vstack([p for p in pts_list if p.shape[0] > 0]))
@@ -616,16 +644,15 @@ def _batched_bounded_skeleton_id(
         )
         rk_cap = max(1, effr)
         isz = cnt * np.minimum(cnt, rk_cap)
-        io = np.zeros(nb, np.int64)
-        np.cumsum(isz[:-1], out=io[1:])
+        io = _cumsum_offs(isz)
         oip, ork = np.zeros(max(1, int(np.sum(isz)))), np.zeros(nb, np.int64)
-        osk, me = np.zeros((nb, rk_cap), np.int64), np.zeros(1)
-        lib.mg_batched_bounded_skel_id_f64(
-            nb, dim, int(s_deg), npoly,
-            _mg_arr_i32(np.ascontiguousarray(s_idx, np.int32).ravel()),
-            _mg_arr_i64(ps), _mg_arr_i64(pe), _mg_arr_f64(px), float(tol),
-            float(max_entry), effr, rk_cap, _mg_arr_i64(ork), _mg_arr_i64(osk),
-            _mg_arr_i64(io), _mg_arr_f64(oip), _mg_arr_f64(me), int(n_threads),
+        osk = np.zeros((nb, rk_cap), np.int64)
+        me = lib.skel_id(
+            dim=dim, s_deg=int(s_deg), multi_idx=as_i32(s_idx).ravel(),
+            pts_starts=ps, pts_ends=pe, pts_xyz=px, tol=float(tol),
+            max_entry=float(max_entry), max_rank=effr, s_cap=rk_cap,
+            out_ranks=ork, out_skel_idx=osk, interp_offsets=io,
+            out_interp=oip, n_threads=int(n_threads),
         )
         return (
             [osk[b, : int(ork[b])].copy() if int(cnt[b]) and int(ork[b])
@@ -634,7 +661,7 @@ def _batched_bounded_skeleton_id(
                 int(cnt[b]), int(ork[b]),
             ).copy() if int(cnt[b]) and int(ork[b]) else np.zeros((0, 0))
              for b in range(nb)],
-            float(me[0]),
+            me,
         )
     sko, ipo, me_f = [], [], 0.0
     for xb in pts_list:
@@ -642,9 +669,9 @@ def _batched_bounded_skeleton_id(
             sko.append(np.zeros(0, np.int64))
             ipo.append(np.zeros((0, 0)))
             continue
-        vb = _eval_legendre_poly_basis(_scale_points_isotropically(xb), s_idx, s_deg)
         sk, ip = _bounded_skeleton_id(
-            vb, tol=tol, max_entry=max_entry, max_rank=effr,
+            _eval_legendre_poly_basis(_scale_points_isotropically(xb), s_idx, s_deg),
+            tol=tol, max_entry=max_entry, max_rank=effr,
         )
         if ip.size > 0:
             me_f = max(me_f, float(np.max(np.abs(ip))))
@@ -664,19 +691,16 @@ def _near_offsets_for_spec(spec: MultigridKernelSpec) -> np.ndarray:
     emin = float(np.min(np.linalg.eigvalsh(mi)))
     if spec.dim == 2:
         c2 = np.array(list(itertools.product((-0.5, 0.5), repeat=2)), np.float64)
-        ra = float(np.sqrt(np.max(np.einsum("ni,ij,nj->n", c2, mi, c2))))
-        th = float(pde.mac_ratio) * ra
+        th = float(pde.mac_ratio) * float(
+            np.sqrt(np.max(np.einsum("ni,ij,nj->n", c2, mi, c2)))
+        )
         mk = max(2, math.ceil(th / math.sqrt(emin)) + 1)
         return np.asarray([
             (dx, dy) for dx in range(-mk, mk + 1) for dy in range(-mk, mk + 1)
             if max(abs(dx), abs(dy)) < 2
             or math.sqrt(float(np.array([dx, dy]) @ mi @ np.array([dx, dy]))) < th
         ], np.int64)
-    mk = max(
-        2,
-        math.ceil(pde.mac_ratio * pde.box_circumradius_metric() / math.sqrt(emin))
-        + 1,
-    )
+    mk = max(2, math.ceil(pde.mac_ratio * pde.box_circumradius_metric() / math.sqrt(emin)) + 1)  # noqa: E501
     return np.asarray([
         pt for pt in itertools.product(range(-mk, mk + 1), repeat=3)
         if not pde.is_well_separated(np.array(pt, np.float64))
@@ -701,9 +725,7 @@ def _pack_sq(
     mats: Sequence[np.ndarray], dt: Any,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     sz = np.array([int(m.shape[0]) for m in mats], np.int64)
-    sq, offs = sz * sz, np.zeros(len(mats), np.int64)
-    if len(mats) > 1:
-        np.cumsum(sq[:-1], out=offs[1:])
+    sq, offs = sz * sz, _cumsum_offs(sz * sz)
     flat = np.empty(max(1, int(np.sum(sq))), dtype=dt)
     for p, m in enumerate(mats):
         s, o = int(sz[p]), int(offs[p])
@@ -741,33 +763,32 @@ def _safe_invert_small_block(
     if mat.shape[0] == 0:
         return np.zeros_like(mat)
     sym = symmetrize and not np.iscomplexobj(mat)
-    work = 0.5 * (mat + mat.T) if sym else mat
+    work = _sym(mat) if sym else mat
     try:
         inv = sla.inv(work, check_finite=False)
         if np.all(np.isfinite(inv)):
-            return 0.5 * (inv + inv.T) if sym else inv
+            return _sym(inv) if sym else inv
     except sla.LinAlgError:
         pass
     inv = np.asarray(sla.pinv(work, rtol=1e-12, check_finite=False))
-    return 0.5 * (inv + inv.T) if sym else inv
+    return _sym(inv) if sym else inv
 
 
 def _safe_invert_spd_block(mat: np.ndarray) -> np.ndarray:
     if mat.shape[0] == 0:
         return np.zeros_like(mat)
-    work = 0.5 * (mat + mat.T)
+    work = _sym(mat)
     try:
         inv = sla.cho_solve(
             sla.cho_factor(work, lower=True, check_finite=False),
             np.eye(work.shape[0]), check_finite=False,
         )
         if np.all(np.isfinite(inv)):
-            return 0.5 * (inv + inv.T)
+            return _sym(inv)
     except sla.LinAlgError:
         pass
     ev, evec, fl = _spd_eigh_floor(work)
-    inv = (evec / np.maximum(ev, fl)[None, :]) @ evec.T
-    return 0.5 * (inv + inv.T)
+    return _sym((evec / np.maximum(ev, fl)[None, :]) @ evec.T)
 
 
 def _safe_invert_spd_pinv_block(
@@ -775,22 +796,20 @@ def _safe_invert_spd_pinv_block(
 ) -> np.ndarray:
     if mat.shape[0] == 0:
         return np.zeros_like(mat)
-    work = 0.5 * (mat + mat.T)
+    work = _sym(mat)
     ev, evec = sla.eigh(work, check_finite=False)
     me = float(np.max(ev)) if ev.size > 0 else 0.0
     if me <= 1e-30:
         return np.zeros_like(work)
     cut = max(float(rtol) * me, 1e-15)
-    inv = (
-        evec * np.where(ev > cut, 1.0 / np.maximum(ev, cut), 0.0)[None, :]
-    ) @ evec.T
-    return 0.5 * (inv + inv.T)
+    w = np.where(ev > cut, 1.0 / np.maximum(ev, cut), 0.0)
+    return _sym((evec * w[None, :]) @ evec.T)
 
 
 def _safe_spd_cholesky_factor(mat: np.ndarray) -> np.ndarray:
     if int(mat.shape[0]) == 0:
         return np.zeros((0, 0), np.float64)
-    work = 0.5 * (mat + mat.T)
+    work = _sym(mat)
     try:
         lm = sla.cholesky(work, lower=True, check_finite=False)
         if np.all(np.isfinite(lm)):
@@ -798,8 +817,10 @@ def _safe_spd_cholesky_factor(mat: np.ndarray) -> np.ndarray:
     except sla.LinAlgError:
         pass
     ev, evec, fl = _spd_eigh_floor(work)
-    spd = (evec * np.maximum(ev, fl)[None, :]) @ evec.T
-    return sla.cholesky(0.5 * (spd + spd.T), lower=True, check_finite=False)
+    return sla.cholesky(
+        _sym((evec * np.maximum(ev, fl)[None, :]) @ evec.T),
+        lower=True, check_finite=False,
+    )
 
 
 def _compute_block_norm(blk: np.ndarray, norm_kind: StrongCouplingNorm) -> float:
@@ -827,23 +848,19 @@ def _batch_ras_own_rows(
     os_ = np.array([int(sl[0]) for sl in own_slices], np.int64)
     oe_ = np.array([int(sl[1]) for sl in own_slices], np.int64)
     no = np.maximum(oe_ - os_, 0)
-    oo = np.zeros(np_, np.int64)
-    np.cumsum(no[:-1] * sz[:-1], out=oo[1:])
-    ofl = np.empty(max(1, int(np.sum(no * sz))), dtype=dt)
-    fl = np.zeros(np_, np.int32)
+    oo = _cumsum_offs(no * sz)
+    ofl, fl = np.empty(max(1, int(np.sum(no * sz))), dtype=dt), np.zeros(np_, np.int32)  # noqa: E501
     lib.mg_batch_ras_own_rows_f64(
-        np_, _mg_arr_i64(sz), _mg_arr_i64(os_), _mg_arr_i64(oe_), _mg_arr_i64(io),
-        _mg_arr_i64(oo), ifl, ofl, _mg_arr_i32(fl), int(n_threads),
+        np_, sz, os_, oe_, io, oo, ifl, ofl, fl, int(n_threads),
     )
     return [
-        np.zeros((int(no[p]), int(sz[p])), dtype=dt) if (sz[p] == 0 or no[p] == 0)
-        else (
-            ofl[int(oo[p]) : int(oo[p] + no[p] * sz[p])].reshape(
+        np.zeros((int(no[p]), int(sz[p])), dtype=dt)
+        if int(sz[p]) == 0 or int(no[p]) == 0 else (
+            ofl[int(oo[p]) : int(oo[p]) + int(no[p] * sz[p])].reshape(
                 int(no[p]), int(sz[p]),
-            ).copy()
-            if int(fl[p]) == 0 else _safe_ras_own_rows(m, int(os_[p]), int(oe_[p]))
-        )
-        for p, m in enumerate(mats)
+            ).copy() if int(fl[p]) == 0
+            else _safe_ras_own_rows(m, int(os_[p]), int(oe_[p]))
+        ) for p, m in enumerate(mats)
     ]
 
 
@@ -864,17 +881,16 @@ def _batch_invert_blocks(
     sz, offs, ifl = _pack_sq(blocks, dt)
     ofl, fl = np.empty_like(ifl), np.zeros(nb, np.int32)
     lib.mg_batch_invert_blocks_f64(
-        nb, _mg_arr_i64(sz), _mg_arr_i64(offs), ifl, ofl, _mg_arr_i32(fl),
-        int(se), int(n_threads),
+        nb, sz, offs, ifl, ofl, fl, int(se), int(n_threads),
     )
     out = []
     for b, blk in enumerate(blocks):
-        s, o = int(sz[b]), int(offs[b])
+        s = int(sz[b])
         if s == 0:
             out.append(np.zeros((0, 0), dtype=dt))
         elif int(fl[b]) == 0:
-            ib = ofl[o : o + s * s].reshape(s, s).copy()
-            out.append(0.5 * (ib + ib.T) if se else ib)
+            ib = ofl[int(offs[b]) : int(offs[b]) + s * s].reshape(s, s).copy()
+            out.append(_sym(ib) if se else ib)
         else:
             out.append(
                 _safe_invert_spd_block(blk) if se
@@ -891,16 +907,17 @@ def _apply_csr_gs_sweep(
     n = int(rhs.shape[0])
     if n == 0:
         return np.zeros(0, dtype=rhs.dtype)
-    dt: Any = (
-        np.complex128
-        if any(np.iscomplexobj(a) for a in (rhs, data, diag_inv)) else np.float64
-    )
+    ic = any(np.iscomplexobj(a) for a in (rhs, data, diag_inv))
+    dt: Any = np.complex128 if ic else np.float64
     lib, u = (_get_mg_compiled_lib() if use_compiled_c else None), np.zeros(n, dt)
     if lib is not None:
-        lib.mg_csr_gs_sweep_f64(
-            n, _mg_arr_i32(indptr), _mg_arr_i32(indices),
-            np.ascontiguousarray(data, dt), np.ascontiguousarray(diag_inv, dt),
-            float(omega), int(direction), np.ascontiguousarray(rhs, dt), u,
+        ipc = as_i32(indptr[: n + 1])
+        nnz = max(int(ipc[-1]), 0)
+        lib.call(
+            "csr_gs_sweep", is_complex=ic, indptr=ipc, indices=as_i32(indices[:nnz]),
+            data=as_rc(data[:nnz], ic), diag_inv=as_rc(diag_inv[:n], ic),
+            omega=float(omega), direction=int(direction),
+            rhs=as_rc(rhs[:n], ic), u=u,
         )
         return u
     for i in range(n) if direction >= 0 else range(n - 1, -1, -1):

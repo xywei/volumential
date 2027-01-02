@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
+# pyright: reportGeneralTypeIssues=false
 """Shared Loopty LIR sub-kernels for 2D/3D Green's functions and LU factoring."""
 
 from __future__ import annotations

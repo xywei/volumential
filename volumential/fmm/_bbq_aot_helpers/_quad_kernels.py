@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
+# pyright: reportGeneralTypeIssues=false
 """Loopty closest-point, singular-quadrature, and RRQR block kernels."""
 
 from __future__ import annotations
@@ -53,8 +54,7 @@ def bbq_lagrange_1d_eval_sub(
     if md < 1e-14:
         for j in range(q):
             l_out[j] = 1.0 if j == nm else 0.0
-        if need_deriv != 0:
-            for j in range(q):
+            if need_deriv != 0:
                 d_out[j] = diff_mat[nm, j]
     else:
         dm, su = t - gl_x[nm], 0.0
@@ -110,8 +110,7 @@ def bbq_build_sinh_1d_sub(
             cuts[nlo + k] = smax * (float(k) / float(nhi))
         nseg = nlo + nhi
     else:
-        na_raw = int(math.ceil((smax - smin) / panel_width))  # noqa: RUF046
-        na = min(max(na_raw, 1), 15)
+        na = min(max(int(math.ceil((smax - smin) / panel_width)), 1), 15)  # noqa: RUF046
         for k in range(na + 1):
             cuts[k] = smin + (smax - smin) * (float(k) / float(na))
         nseg = na
@@ -141,19 +140,18 @@ def bbq_eval_kernel_sub(
     if r2 <= 1e-28:
         out_val[0] = 0.0
     else:
-        ir, ir2 = 1.0 / math.sqrt(r2), 1.0 / r2
-        nd = dx * nx + dy * ny + dz * nz
+        ir, ir2, nd = 1.0 / math.sqrt(r2), 1.0 / r2, dx * nx + dy * ny + dz * nz
         val: T_RC = 0.0
         if is_complex:
             kr = param * (r2 * ir)
             cs, sn, sc = math.cos(kr), math.sin(kr), _INV_4PI * ir
             if has_sl != 0:
-                sc_c: T_RC = complex(sc * cs, sc * sn)
-                val = val + gamma_sl * sc_c
+                val = val + gamma_sl * complex(sc * cs, sc * sn)
             if has_dl != 0:
                 df = sc * nd * ir2
-                dc_c: T_RC = complex(df * (cs + kr * sn), df * (sn - kr * cs))
-                val = val + beta_dl * dc_c
+                val = val + beta_dl * complex(
+                    df * (cs + kr * sn), df * (sn - kr * cs)
+                )
         elif kernel_code == 0:
             if has_sl != 0:
                 val = val + gamma_sl * _INV_4PI * ir
@@ -187,8 +185,7 @@ def bbq_panel_line_geom_sub(
         for c in range(3):
             lv, dv = 0.0, 0.0
             for k in range(q):
-                idx = (k * q + b) if is_u != 0 else (b * q + k)
-                pc = panel_nodes[jp, idx, c]
+                pc = panel_nodes[jp, (k * q + b) if is_u != 0 else (b * q + k), c]
                 lv, dv = lv + l_1d[k] * pc, dv + d_1d[k] * pc
             g_l[b, c] = lv
             g_d[b, c] = dv
@@ -207,8 +204,7 @@ def bbq_panel_pt_jac_sub(
         for b in range(q):
             lb, db = l_1d[b], d_1d[b]
             yc = yc + lb * g_l[b, c]
-            a1 = a1 + lb * g_d[b, c]
-            a2 = a2 + db * g_l[b, c]
+            a1, a2 = a1 + lb * g_d[b, c], a2 + db * g_l[b, c]
         pt_nrm_jac[c] = yc
         d1[c] = a1
         d2[c] = a2
@@ -244,8 +240,7 @@ def bbq_eval_patch_pt_deriv_sub(
         for b in range(q):
             lb, db = lv[b], dv[b]
             yc = yc + lb * g_l[b, c]
-            duc = duc + lb * g_d[b, c]
-            dvc = dvc + db * g_l[b, c]
+            duc, dvc = duc + lb * g_d[b, c], dvc + db * g_l[b, c]
         out9[c] = yc
         out9[3 + c] = duc
         out9[6 + c] = dvc
@@ -262,8 +257,7 @@ def bbq_closest_point_pairs_kernel(
         ip, jp = pair_tgt[p], pair_src[p]
         g9 = local_scratch((9,), Real)
         for a in Fin[n_b]:
-            xa = panel_nodes[ip, a, 0]
-            ya = panel_nodes[ip, a, 1]
+            xa, ya = panel_nodes[ip, a, 0], panel_nodes[ip, a, 1]
             za = panel_nodes[ip, a, 2]
             best, bd2 = 0, 1e300
             for b in Fin[n_b]:
@@ -300,8 +294,7 @@ def bbq_closest_point_pairs_kernel(
                 elif det > 1e-30:
                     su = (g22 * r1 - g12 * r2) / det
                     sv = (-g12 * r1 + g11 * r2) / det
-                un = min(max(u + su, -1.0), 1.0)
-                vn = min(max(v + sv, -1.0), 1.0)
+                un, vn = min(max(u + su, -1.0), 1.0), min(max(v + sv, -1.0), 1.0)
                 stp = abs(un - u) + abs(vn - v)
                 u, v = un, vn
                 if stp < 1e-13:
@@ -355,8 +348,7 @@ def bbq_self_quad_kernel(
             a, is_u = tri_tgt_node[t], tri_is_u_perp[t]
             nrad, npsi = tri_n_rad[t], tri_n_psi[t]
             lpo, laro, wo = tri_lp_off[t], tri_lpar_off[t], tri_w_off[t]
-            xa = panel_nodes[p, a, 0]
-            ya = panel_nodes[p, a, 1]
+            xa, ya = panel_nodes[p, a, 0], panel_nodes[p, a, 1]
             za = panel_nodes[p, a, 2]
             acc: T_RC = 0.0
             for r in range(nrad):
@@ -526,11 +518,12 @@ def bbq_touching_sinh_apply_kernel(
             dr = local_scratch((n_b,), T_RC)
             nev = local_scratch((1,), Int)
             for k in range(ts, te):
-                a, jp = task_tgt_local[k], task_src_panel[k]
-                xa = panel_nodes[i, a, 0]
-                ya = panel_nodes[i, a, 1]
-                za = panel_nodes[i, a, 2]
-                dv = max(task_delta[k], 1e-6)
+                a, jp, dv = (
+                    task_tgt_local[k], task_src_panel[k], max(task_delta[k], 1e-6)
+                )
+                xa, ya, za = (
+                    panel_nodes[i, a, 0], panel_nodes[i, a, 1], panel_nodes[i, a, 2]
+                )
                 if is_complex:
                     sinh_apply_c128_sub(
                         q, n_sinh, sinh_pw, 2, param, beta_dl, gamma_sl,
@@ -573,18 +566,19 @@ def bbq_build_pair_blocks_kernel(
         da = local_scratch((1,), T_RC)
         nev = local_scratch((1,), Int)
         for a in Fin[n_b]:
-            xa = panel_nodes[ip, a, 0]
-            ya = panel_nodes[ip, a, 1]
-            za = panel_nodes[ip, a, 2]
+            xa, ya, za = (
+                panel_nodes[ip, a, 0], panel_nodes[ip, a, 1], panel_nodes[ip, a, 2]
+            )
             dv = pair_delta[p, a]
             if dv >= delta_mid_cut:
                 for b in Fin[n_b]:
                     dx = xa - panel_nodes[jp, b, 0]
                     dy = ya - panel_nodes[jp, b, 1]
                     dz = za - panel_nodes[jp, b, 2]
-                    nx = panel_normals[jp, b, 0]
-                    ny = panel_normals[jp, b, 1]
-                    nz = panel_normals[jp, b, 2]
+                    nx, ny, nz = (
+                        panel_normals[jp, b, 0], panel_normals[jp, b, 1],
+                        panel_normals[jp, b, 2],
+                    )
                     if is_complex:
                         eval_kernel_c128_sub(
                             dx, dy, dz, nx, ny, nz, 2, param,
@@ -607,9 +601,10 @@ def bbq_build_pair_blocks_kernel(
                         dx = xa - mid_nodes[jp, mi, 0]
                         dy = ya - mid_nodes[jp, mi, 1]
                         dz = za - mid_nodes[jp, mi, 2]
-                        nx = mid_normals[jp, mi, 0]
-                        ny = mid_normals[jp, mi, 1]
-                        nz = mid_normals[jp, mi, 2]
+                        nx, ny, nz = (
+                            mid_normals[jp, mi, 0], mid_normals[jp, mi, 1],
+                            mid_normals[jp, mi, 2],
+                        )
                         if is_complex:
                             eval_kernel_c128_sub(
                                 dx, dy, dz, nx, ny, nz, 2, param,

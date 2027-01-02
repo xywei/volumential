@@ -10,16 +10,16 @@ from typing import Any, Literal
 import numpy as np
 
 from volumential._runtime._weak_cache import WeakIdentityMap
-from volumential.fmm._bie_common.quadrature import (
-    cached_leggauss,
-    eval_intrinsic_patch_chart_batched,
-    lagrange_1d_val_deriv,
-)
-from volumential.fmm.compressed_bbq import (
+from volumential.fmm._bie_common.patch_surface import (
     IntrinsicPatchSurface,
     build_intrinsic_patch_surface,
     closest_point_on_patch_batch,
+)
+from volumential.fmm._bie_common.quadrature import (
+    cached_leggauss,
     eval_intrinsic_patch_chart,
+    eval_intrinsic_patch_chart_batched,
+    lagrange_1d_val_deriv,
 )
 from volumential.fmm.recursive_3d_rcip import (
     RecursiveVertexDomain3D,
@@ -40,12 +40,13 @@ from volumential.fmm.vertex_rcip_hardening import (
 FeatureClass = Literal["smooth", "edge", "vertex"]
 GeometryKind = Literal["intrinsic_patch", "curved_edge", "vertex_domain"]
 GeometryInput = (
-    IntrinsicPatchSurface | SphericalLens3D | VariableDihedralRidge3D
-    | HardenedVertexDomain3D | RecursiveVertexDomain3D
+    IntrinsicPatchSurface
+    | SphericalLens3D
+    | VariableDihedralRidge3D
+    | HardenedVertexDomain3D
+    | RecursiveVertexDomain3D
 )
 
-# ABA-safe weak-identity registry mapping patched sharp-edge surfaces back to
-# their exact analytic ridge geometry without any bare id() calls.
 _PATCH_ANALYTIC_REGISTRY: WeakIdentityMap[
     IntrinsicPatchSurface, SphericalLens3D | VariableDihedralRidge3D
 ] = WeakIdentityMap()
@@ -55,12 +56,10 @@ def _register_patch_analytic(
     surf: IntrinsicPatchSurface,
     analytic: SphericalLens3D | VariableDihedralRidge3D,
 ) -> None:
-    """Associate a patched IntrinsicPatchSurface with its analytic geometry."""
     _PATCH_ANALYTIC_REGISTRY[surf] = analytic
 
 
 def _subpanel_gl(edges: np.ndarray, gl_x: np.ndarray) -> np.ndarray:
-    """Map 1D GL nodes onto each subinterval of ``edges`` -> ``(m, q)``."""
     return (
         0.5 * (edges[:-1] + edges[1:])[:, None]
         + 0.5 * (edges[1:] - edges[:-1])[:, None] * gl_x[None, :]
@@ -70,7 +69,6 @@ def _subpanel_gl(edges: np.ndarray, gl_x: np.ndarray) -> np.ndarray:
 def _ridge_surface_z_bounds(
     ridge: VariableDihedralRidge3D, x: np.ndarray, y: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return exact ``(z_lower, z_upper)`` cap heights on the ridge disk."""
     a, r = ridge.radius, np.minimum(np.hypot(x, y), ridge.radius)
     phi = np.arctan2(y, x)
     zb = ridge.saddle_amp * r * r * np.cos(2.0 * phi)
@@ -84,7 +82,6 @@ def _build_two_cap_surface(
     an: SphericalLens3D | VariableDihedralRidge3D, z_fn: Any,
     sub_n: int, q: int, ifrac: float,
 ) -> IntrinsicPatchSurface:
-    """Build 5-macro-chart-per-cap surface over disk and register analytic obj."""
     r_eq, a = an.radius, ifrac * an.radius
     sub = _subpanel_gl(np.linspace(-1.0, 1.0, sub_n + 1), cached_leggauss(q)[0])
     panels = []
@@ -135,7 +132,6 @@ def make_lens_patch_surface(
 def _make_ridge_patch_surface(
     ridge: VariableDihedralRidge3D, *, subdivisions: int = 1, quad_order: int = 8
 ) -> IntrinsicPatchSurface:
-    """Build a closed quad-patch surface of a ``VariableDihedralRidge3D``."""
     return _build_two_cap_surface(
         ridge,
         lambda x, y, c: _ridge_surface_z_bounds(ridge, x, y)[1 if c > 0 else 0],
@@ -146,7 +142,6 @@ def _make_ridge_patch_surface(
 def _make_vertex_domain_patch_surface(
     dom: HardenedVertexDomain3D | RecursiveVertexDomain3D, *, quad_order: int = 6
 ) -> IntrinsicPatchSurface:
-    """Sample all faces of a 3D vertex domain into an ``IntrinsicPatchSurface``."""
     raw = dom.domain if isinstance(dom, HardenedVertexDomain3D) else dom
     t = 0.5 * (cached_leggauss(quad_order)[0] + 1.0)
     uf, vf = (a.ravel() for a in np.meshgrid(t, t, indexing="ij"))
@@ -155,8 +150,8 @@ def _make_vertex_domain_patch_surface(
         for face in cl.faces:
             pts, nrms, _ = face.eval_fn(uf, vf)
             pg = pts.reshape(quad_order, quad_order, 3)
-            e0, e1 = pg[-1, 0] - pg[0, 0], pg[0, -1] - pg[0, 0]
-            if float(np.dot(np.cross(e0, e1), nrms[0])) < 0.0:
+            cr = np.cross(pg[-1, 0] - pg[0, 0], pg[0, -1] - pg[0, 0])
+            if float(np.dot(cr, nrms[0])) < 0.0:
                 pg = pg[:, ::-1, :]
             panels.append(pg.reshape(-1, 3))
     return build_intrinsic_patch_surface(
@@ -181,7 +176,9 @@ def make_cube_patch_surface(
     )
     panels = [
         (c0 + gu[:, :, None] * tu + gv[:, :, None] * tv).reshape(-1, 3)
-        for c0, tu, tv in faces for ul in sub for vl in sub
+        for c0, tu, tv in faces
+        for ul in sub
+        for vl in sub
         for gu, gv in (np.meshgrid(ul, vl, indexing="ij"),)
     ]
     return build_intrinsic_patch_surface(
@@ -225,7 +222,8 @@ class BBQFeatureClassification:
     def to_dict(self) -> dict[str, Any]:
         """Serialize classification diagnostics to a JSON-friendly dict."""
         return {
-            f.name: getattr(self, f.name) for f in fields(self)
+            f.name: getattr(self, f.name)
+            for f in fields(self)
             if f.name not in {"patch_classes", "sharp_seams"}
         }
 
@@ -235,13 +233,15 @@ def _make_classification(
     seams: tuple[SeamDihedralInfo, ...], n_3dv: int, d_min: float, d_max: float,
     is_v: bool, strategy: str | None = None,
 ) -> BBQFeatureClassification:
-    """Build a ``BBQFeatureClassification`` with derived counts and strategy."""
     ns, ne, nv = pcls.count("smooth"), pcls.count("edge"), pcls.count("vertex")
     dom: FeatureClass = "vertex" if nv > 0 else ("edge" if ne > 0 else "smooth")
     def_s = (
-        "two_stage_rke_rcip_vertex_bbq" if nv > 0 else (
+        "two_stage_rke_rcip_vertex_bbq"
+        if nv > 0
+        else (
             ("rke_rcip_chebyshev_ridge_bbq" if is_v else "rke_rcip_edge_bbq")
-            if ne > 0 else "single_level_bbq_two_level_gmres"
+            if ne > 0
+            else "single_level_bbq_two_level_gmres"
         )
     )
     return BBQFeatureClassification(
@@ -254,7 +254,6 @@ def _make_classification(
 def _classify_intrinsic_patch_surface(
     surface: IntrinsicPatchSurface, *, smooth_angle_tol_deg: float
 ) -> BBQFeatureClassification:
-    """Classify every patch of a blind IntrinsicPatchSurface via dihedral normals."""
     np_, q = surface.n_panels, surface.quad_order
     pg, ts = surface.panel_nodes.reshape(np_, q, q, 3), np.array([-0.4, 0.0, 0.4])
     up = np.concatenate([np.full_like(ts, -1.0), np.full_like(ts, 1.0), ts, ts])
@@ -308,8 +307,10 @@ def _classify_intrinsic_patch_surface(
             dots = np.clip(np.sum(ni_s * nj_s, -1), -1.0, 1.0)
             cr_d = float(np.mean(np.rad2deg(np.arccos(dots))))
             mid = 0.5 * (em[i, ei] + em[j, ej])
-            sdot = float(np.dot(surface.panel_centers[j] - mid, ni_s[1]))
-            reent = bool(cr_d > smooth_angle_tol_deg and sdot > 1e-10)
+            reent = bool(
+                cr_d > smooth_angle_tol_deg
+                and float(np.dot(surface.panel_centers[j] - mid, ni_s[1])) > 1e-10
+            )
             dih = 180.0 + cr_d if reent else 180.0 - cr_d
             dihs.append(dih)
             if cr_d > smooth_angle_tol_deg:
@@ -351,9 +352,8 @@ def classify_surface_features(
     if isinstance(geometry, (SphericalLens3D, VariableDihedralRidge3D)):
         phi = np.linspace(0, 2 * math.pi, max(n_edge_samples, 16), endpoint=False)
         z0 = np.zeros_like(phi)
-        n_p, n_m = geometry.eval_surface(+1, phi, z0)[1], geometry.eval_surface(
-            -1, phi, z0
-        )[1]
+        n_p = geometry.eval_surface(+1, phi, z0)[1]
+        n_m = geometry.eval_surface(-1, phi, z0)[1]
         dih = np.rad2deg(
             math.pi - np.arccos(np.clip(np.sum(n_p * n_m, -1), -1.0, 1.0))
         )
@@ -374,13 +374,14 @@ def classify_surface_features(
             pcls = ("smooth", "smooth", "smooth", "smooth")
             seams, strategy = (), None
         return _make_classification(
-            geometry.name, "curved_edge", pcls, seams, 0, d_min, d_max, is_v,
-            strategy,
+            geometry.name, "curved_edge", pcls, seams, 0,
+            d_min, d_max, is_v, strategy,
         )
     if isinstance(geometry, (HardenedVertexDomain3D, RecursiveVertexDomain3D)):
         dom = (
             geometry.domain
-            if isinstance(geometry, HardenedVertexDomain3D) else geometry
+            if isinstance(geometry, HardenedVertexDomain3D)
+            else geometry
         )
         vpcls: list[FeatureClass] = []
         vseams, dihs, n_3dv = [], [], 0
@@ -420,7 +421,6 @@ def classify_surface_features(
 def _surface_min_distance(
     surface: IntrinsicPatchSurface, pts: np.ndarray
 ) -> np.ndarray:
-    """Compute Euclidean distance from ``pts`` to an IntrinsicPatchSurface."""
     pa = np.atleast_2d(np.asarray(pts, float))
     out = np.full(len(pa), float("inf"))
     lb = (
@@ -442,7 +442,6 @@ def _surface_min_distance(
 
 
 def _lens_signed_distance(lens: SphericalLens3D, pts: np.ndarray) -> np.ndarray:
-    """Signed Euclidean distance to SphericalLens3D (<0 inside, >0 outside)."""
     pa = np.atleast_2d(np.asarray(pts, float))
     r, az = np.hypot(pa[:, 0], pa[:, 1]), np.abs(pa[:, 2])
     rs, z0, req = lens.sphere_r, lens.z_off, lens.radius
@@ -457,7 +456,6 @@ def _lens_signed_distance(lens: SphericalLens3D, pts: np.ndarray) -> np.ndarray:
 def _ridge_signed_distance(
     ridge: VariableDihedralRidge3D, pts: np.ndarray
 ) -> np.ndarray:
-    """Signed Euclidean distance to VariableDihedralRidge3D (< 0 interior)."""
     pa, a = np.atleast_2d(np.asarray(pts, float)), ridge.radius
     pg = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
     ug = np.concatenate([np.geomspace(1e-6, 0.05, 10), np.linspace(0.06, 1.0, 26)])
@@ -501,7 +499,6 @@ def characteristic_patch_width(geometry: GeometryInput) -> float:
 def _ensure_hardened_vertex_domain(
     dom: HardenedVertexDomain3D | RecursiveVertexDomain3D,
 ) -> HardenedVertexDomain3D:
-    """Wrap a RecursiveVertexDomain3D into a HardenedVertexDomain3D if needed."""
     if isinstance(dom, HardenedVertexDomain3D):
         return dom
     nl = dom.name.lower()
@@ -509,14 +506,15 @@ def _ensure_hardened_vertex_domain(
         return wrap_fichera_hardened_domain()
     return (
         wrap_ball_octant_hardened_domain()
-        if "octant" in nl else wrap_cube_hardened_domain()
+        if "octant" in nl
+        else wrap_cube_hardened_domain()
     )
 
 
 def make_five_exterior_sources_for_geometry(
     geometry: GeometryInput, *, h_patch: float | None = None
 ) -> list[dict[str, Any]]:
-    """Construct 5 exterior point sources (including Source 0 at exact ``0.5 h``)."""
+    """Construct 5 exterior point sources (including Source 0 at ``0.5 h``)."""
     if isinstance(geometry, (HardenedVertexDomain3D, RecursiveVertexDomain3D)):
         return make_five_exterior_sources(_ensure_hardened_vertex_domain(geometry))
     h = characteristic_patch_width(geometry) if h_patch is None else float(h_patch)
@@ -581,7 +579,7 @@ def make_five_exterior_sources_for_geometry(
 def sample_stratified_targets_for_geometry(
     geometry: GeometryInput, *, n_per_band: int = 30, seed: int = 20261226
 ) -> tuple[np.ndarray, np.ndarray, list[str], np.ndarray, np.ndarray]:
-    """Sample stratified random interior targets from ``h`` down to ``1e-6 h``."""
+    """Sample stratified random interior targets from ``h`` to ``1e-6 h``."""
     if isinstance(geometry, (HardenedVertexDomain3D, RecursiveVertexDomain3D)):
         hd = _ensure_hardened_vertex_domain(geometry)
         tg, ds, lb = sample_stratified_interior_targets(
@@ -607,10 +605,10 @@ def sample_stratified_targets_for_geometry(
         c_int, c_near, ms = pc[0] - dp * nc[0], pc[0] - (1e-5 * h) * nc[0], dp
         for pid in range(0, geometry.n_panels, max(1, geometry.n_panels // 8)):
             for dt in (0.85 * h, 0.5 * h, 0.3 * h, 0.18 * h, 0.10 * h):
-                d_ = float(
+                dm = float(
                     _surface_min_distance(geometry, pc[pid] - dt * nc[pid])[0]
                 )
-                if d_ >= 0.88 * dt:
+                if dm >= 0.88 * dt:
                     ms = max(ms, dt)
                     break
 
@@ -672,8 +670,7 @@ def sample_stratified_targets_for_geometry(
                 return None
             return cand, -sv
 
-        draw = _draw_edge
-        max_d, max_m = 0.75 * mhz, 50
+        draw, max_d, max_m = _draw_edge, 0.75 * mhz, 50
     tl, dl, ll = [], [], []
     for bn, lof, hif in TARGET_DISTANCE_BANDS:
         ehi = min(hif * h, max_d)

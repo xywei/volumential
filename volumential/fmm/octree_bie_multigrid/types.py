@@ -22,6 +22,7 @@ from volumential.fmm.nonclassical_pde_fmm import (
     NonClassicalPDESpec,
     make_anisotropic_diffusion_pde,
 )
+from volumential.kernels.greens import eval_scalar_sl_greens
 
 
 MGKernelFamily = Literal[
@@ -47,24 +48,29 @@ MatvecBackendMode = Literal["auto", "dense", "direct", "fmm"]
 
 _VECTOR_MG_FAMILIES = frozenset({"stokes", "navier_elasticity"})
 _SPD_CYCLE_MODES = frozenset({"bpx", "symmetric_vcycle", "symmetric_wcycle"})
+_VALID_FAMILIES = (
+    "laplace", "yukawa", "helmholtz", "anisotropic_diffusion",
+    "stokes", "navier_elasticity",
+)
 
 
-def _mg_arr_f64(arr: np.ndarray | None) -> np.ndarray:
-    return DUMMY_F64 if (arr is None or arr.size == 0) else as_f64(arr)
+def _mg_arr_f64(a: np.ndarray | None) -> np.ndarray:
+    return DUMMY_F64 if (a is None or a.size == 0) else as_f64(a)
 
 
-def _mg_arr_val(arr: np.ndarray | None, is_complex: bool) -> np.ndarray:
-    if arr is None or arr.size == 0:
-        return DUMMY_C128 if is_complex else DUMMY_F64
-    return as_rc(arr, is_complex)
+def _mg_arr_val(a: np.ndarray | None, is_complex: bool) -> np.ndarray:
+    return (
+        (DUMMY_C128 if is_complex else DUMMY_F64)
+        if (a is None or a.size == 0) else as_rc(a, is_complex)
+    )
 
 
-def _mg_arr_i64(arr: np.ndarray | None) -> np.ndarray:
-    return DUMMY_I64 if (arr is None or arr.size == 0) else as_i64(arr)
+def _mg_arr_i64(a: np.ndarray | None) -> np.ndarray:
+    return DUMMY_I64 if (a is None or a.size == 0) else as_i64(a)
 
 
-def _mg_arr_i32(arr: np.ndarray | None) -> np.ndarray:
-    return DUMMY_I32 if (arr is None or arr.size == 0) else as_i32(arr)
+def _mg_arr_i32(a: np.ndarray | None) -> np.ndarray:
+    return DUMMY_I32 if (a is None or a.size == 0) else as_i32(a)
 
 
 @dataclass(frozen=True)
@@ -80,11 +86,7 @@ class MultigridKernelSpec:
     poisson_ratio: float = 0.3
 
     def __post_init__(self) -> None:
-        valid = (
-            "laplace", "yukawa", "helmholtz", "anisotropic_diffusion",
-            "stokes", "navier_elasticity",
-        )
-        if self.family not in valid:
+        if self.family not in _VALID_FAMILIES:
             raise ValueError(f"Unsupported kernel family: {self.family!r}")
         if self.dim not in (2, 3):
             raise ValueError(f"dim must be 2 or 3, got {self.dim!r}")
@@ -100,28 +102,26 @@ class MultigridKernelSpec:
             if self.shear_modulus <= 0.0:
                 raise ValueError(f"shear_modulus > 0 req, {self.shear_modulus!r}")
             if not (-1.0 < float(self.poisson_ratio) < 0.5):
-                raise ValueError(
-                    f"poisson_ratio in (-1, 0.5), {self.poisson_ratio!r}"
-                )
+                raise ValueError(f"poisson_ratio invalid: {self.poisson_ratio!r}")
 
     @property
     def n_components(self) -> int:
-        """Number of coupled PDE solution components per spatial node."""
+        """Number of field components per quadrature node."""
         return int(self.dim) if self.family in _VECTOR_MG_FAMILIES else 1
 
     @property
     def is_vector(self) -> bool:
-        """Whether this kernel represents a coupled 2D/3D vector PDE system."""
+        """Whether the kernel acts on vector-valued densities."""
         return self.family in _VECTOR_MG_FAMILIES
 
     @property
     def is_complex(self) -> bool:
-        """Whether the free-space kernel is complex-valued."""
+        """Whether the kernel produces complex-valued entries."""
         return self.family == "helmholtz"
 
     @property
     def resolved_aniso_pde(self) -> NonClassicalPDESpec:
-        """Return the resolved 2D or 3D anisotropic diffusion PDE descriptor."""
+        """Resolved anisotropic-diffusion PDE specification."""
         if self.family != "anisotropic_diffusion":
             raise ValueError("resolved_aniso_pde requires anisotropic_diffusion")
         if self.aniso_pde is not None:
@@ -130,18 +130,15 @@ class MultigridKernelSpec:
             c, s = math.cos(0.45), math.sin(0.45)
             rot = np.array([[c, -s], [s, c]], dtype=np.float64)
             ai = as_f64(rot @ np.diag([1.0, 0.25]) @ rot.T)
-            pf = math.sqrt(float(np.linalg.det(ai))) / (2.0 * math.pi)
-
-            def _ev2(diff: np.ndarray) -> np.ndarray:
-                q = np.einsum("...i,ij,...j->...", diff, ai, diff)
-                nz = q > 1e-28
-                return np.where(nz, -0.5 * pf * np.log(np.where(nz, q, 1.0)), 0.0)
-
+            pf = math.sqrt(float(np.linalg.det(ai)))
             return NonClassicalPDESpec(
                 name="anisotropic_diffusion_2d", pde_order=2, n_components=1,
                 is_homogeneous=False, homogeneity_power=0, is_self_adjoint=True,
-                kernel_eval=_ev2, metric_inv=ai, mac_ratio=4.0 / math.sqrt(2.0),
-                is_isotropic=False,
+                kernel_eval=lambda d: eval_scalar_sl_greens(
+                    d, dim=2, family="anisotropic_diffusion",
+                    aniso_metric_inv=ai, aniso_prefactor=pf,
+                ),
+                metric_inv=ai, mac_ratio=4.0 / math.sqrt(2.0), is_isotropic=False,
             )
         return make_anisotropic_diffusion_pde()
 
@@ -219,50 +216,45 @@ class OctreeMultigridConfig:
         if self.basis == "box_l2":
             object.__setattr__(self, "basis", "box_legendre")
         if self.strong_coupling_tol <= 0.0:
-            raise ValueError(
-                f"strong_coupling_tol > 0 req, {self.strong_coupling_tol!r}"
-            )
+            raise ValueError(f"strong_coupling_tol > 0 req: {self.strong_coupling_tol!r}")  # noqa: E501
         if self.energy_orthonormal and self.basis == "trilinear_hat":
             raise ValueError("energy_orthonormal=True requires basis='box_legendre'")
-        if (
-            self.smoother in ("overlapping_schwarz", "list1_strong_coupling")
-            and self.schwarz_variant == "ras" and self.cycle in _SPD_CYCLE_MODES
-        ):
+        if (self.smoother in ("overlapping_schwarz", "list1_strong_coupling")
+                and self.schwarz_variant == "ras"
+                and self.cycle in _SPD_CYCLE_MODES):
             raise ValueError(
                 f"non-symmetric schwarz_variant='ras' invalid for {self.cycle!r}"
             )
-        if not (
-            isinstance(self.sheet_split, bool)
-            or self.sheet_split in ("auto", "topology", "normal")
-        ):
+        if not (isinstance(self.sheet_split, bool)
+                or self.sheet_split in ("auto", "topology", "normal")):
             raise ValueError(f"Invalid sheet_split: {self.sheet_split!r}")
         if not (-1.0 <= float(self.sheet_crease_cos) < 1.0):
             raise ValueError(
-                f"sheet_crease_cos in [-1, 1), {self.sheet_crease_cos!r}"
+                f"sheet_crease_cos in [-1, 1), got {self.sheet_crease_cos!r}"
             )
         if self.skel_tol is not None and float(self.skel_tol) <= 0.0:
             raise ValueError(f"skel_tol > 0 req when set, got {self.skel_tol!r}")
 
     @property
     def sheet_split_enabled(self) -> bool:
-        """Whether local-sheet splitting is active."""
+        """Whether thin-sheet octree splitting is enabled."""
         return self.sheet_split is not False
 
     @property
     def resolved_sheet_split_mode(self) -> Literal["off", "normal", "topology"]:
-        """Resolve ``sheet_split`` to ``"off"``, ``"normal"``, or ``"topology"``."""
+        """Resolved sheet-splitting mode."""
         if self.sheet_split is False:
             return "off"
         return "normal" if self.sheet_split == "normal" else "topology"
 
     @property
     def is_spd_cycle(self) -> bool:
-        """Whether ``cycle`` is a strictly SPD preconditioner cycle for PCG."""
+        """Whether the configured multigrid cycle preserves SPD symmetry."""
         return self.cycle in _SPD_CYCLE_MODES
 
     @property
     def resolved_schwarz_variant(self) -> Literal["as", "ras"]:
-        """Resolve ``"auto"`` into symmetric ``"as"`` (SPD cycles) or ``"ras"``."""
+        """Resolved Schwarz smoother variant (additive or restricted)."""
         if self.schwarz_variant != "auto":
             return self.schwarz_variant
         return "as" if self.is_spd_cycle else "ras"

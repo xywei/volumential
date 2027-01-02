@@ -16,6 +16,22 @@ from volumential.fmm._bie_common.quadrature import cached_leggauss
 _TriEval = Callable[[int, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
+def _gl01(n: int) -> tuple[np.ndarray, np.ndarray]:
+    t, w = cached_leggauss(n)
+    return 0.5 * (t + 1.0), 0.5 * w
+
+
+def _cross_nrm_jac(du: np.ndarray, dv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    cr = np.cross(du, dv)
+    jac = np.linalg.norm(cr, axis=1)
+    return cr / np.maximum(jac[:, None], 1e-30), jac
+
+
+def _req_pos(name: str, val: float) -> None:
+    if val <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {val!r}")
+
+
 def _triangle_dunavant_rule(order: int) -> tuple[np.ndarray, np.ndarray]:
     if order == 1:
         return np.array([[1.0 / 3.0, 1.0 / 3.0]]), np.array([0.5])
@@ -34,8 +50,7 @@ def _triangle_dunavant_rule(order: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _tri_tensor_gl_rule(n_gl: int) -> tuple[np.ndarray, np.ndarray]:
-    t, w = cached_leggauss(n_gl)
-    s, ws = 0.5 * (t + 1.0), 0.5 * w
+    s, ws = _gl01(n_gl)
     ss, tt = np.meshgrid(s, s, indexing="ij")
     return np.column_stack([ss.ravel(), ((1.0 - ss) * tt).ravel()]), (
         (1.0 - ss) * (ws[:, None] * ws[None, :])
@@ -45,8 +60,7 @@ def _tri_tensor_gl_rule(n_gl: int) -> tuple[np.ndarray, np.ndarray]:
 def _triangle_duffy_self_nodes(
     u0: float, v0: float, n_gl: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    t, w = cached_leggauss(n_gl)
-    s, ws = 0.5 * (t + 1.0), 0.5 * w
+    s, ws = _gl01(n_gl)
     ss, tt = np.meshgrid(s, s, indexing="ij")
     sf, tf, ww = ss.ravel(), tt.ravel(), (ws[:, None] * ws[None, :]).ravel()
     verts = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
@@ -110,10 +124,7 @@ def _triangle_near_singular_sinh_nodes(
     il1, ia2 = 1.0 / max(l1, 1e-30), 1.0 / max(a2, 1e-30)
     v2d = np.array([[0.0, 0.0], [l1, 0.0], [e2x, e2y]])
     p0 = np.array([u0 * l1 + v0 * e2x, v0 * e2y])
-    tr, wr = cached_leggauss(n_r)
-    tt, wt = cached_leggauss(n_t)
-    xi, wxi, tu, wtu = 0.5 * (tr + 1.0), 0.5 * wr, 0.5 * (tt + 1.0), 0.5 * wt
-    uvp, wp = [], []
+    (xi, wxi), (tu, wtu), uvp, wp = _gl01(n_r), _gl01(n_t), [], []
     for k in range(3):
         da, db = v2d[k] - p0, v2d[(k + 1) % 3] - p0
         cr = float(da[0] * db[1] - da[1] * db[0])
@@ -208,7 +219,7 @@ class TriangularSurfaceMesh:
 
     @property
     def mean_tri_h(self) -> float:
-        """Mean characteristic triangle diameter ``sqrt(2 * area_mean)``."""
+        """Mean characteristic triangle diameter."""
         return math.sqrt(
             2.0 * float(np.sum(self.quad_weights)) / max(self.n_triangles, 1)
         )
@@ -232,11 +243,13 @@ def _eval_curved_tri_with_tangents(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     x0, n0, j0 = mesh.eval_curved_tri(t_idx, uv)
     du, dv = np.array([eps, 0.0]), np.array([0.0, eps])
-    dxu = (mesh.eval_curved_tri(t_idx, uv + du)[0]
-           - mesh.eval_curved_tri(t_idx, uv - du)[0]) / (2.0 * eps)
-    dxv = (mesh.eval_curved_tri(t_idx, uv + dv)[0]
-           - mesh.eval_curved_tri(t_idx, uv - dv)[0]) / (2.0 * eps)
-    return x0, n0, j0, dxu, dxv
+    return (
+        x0, n0, j0,
+        (mesh.eval_curved_tri(t_idx, uv + du)[0]
+         - mesh.eval_curved_tri(t_idx, uv - du)[0]) / (2.0 * eps),
+        (mesh.eval_curved_tri(t_idx, uv + dv)[0]
+         - mesh.eval_curved_tri(t_idx, uv - dv)[0]) / (2.0 * eps),
+    )
 
 
 def _orient_unit_sphere_tris_outward(verts: np.ndarray, tris: np.ndarray) -> None:
@@ -267,22 +280,17 @@ def _sample_tri_mesh(
 ) -> TriangularSurfaceMesh:
     ruv, rw = _triangle_dunavant_rule(quad_order)
     nt, nq = int(tris.shape[0]), int(ruv.shape[0])
-    nodes, nrms = np.empty((nt * nq, 3)), np.empty((nt * nq, 3))
-    wts = np.empty(nt * nq)
+    nodes, nrms, wts = np.empty((nt * nq, 3)), np.empty((nt * nq, 3)), np.empty(nt * nq)  # noqa: E501
     for ti in range(nt):
         sl = slice(ti * nq, (ti + 1) * nq)
         xt, nrm, jt = eval_tri(ti, ruv)
         nodes[sl], nrms[sl], wts[sl] = xt, nrm, jt * rw
     ev = eval_tri
-    if (
-        ensure_outward_volume
-        and float(np.sum(np.sum(nodes * nrms, axis=1) * wts)) < 0.0
-    ):
+    if (ensure_outward_volume
+            and float(np.sum(np.sum(nodes * nrms, axis=1) * wts)) < 0.0):
         nrms = -nrms
 
-        def _flip(
-            ti: int, uv: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        def _flip(ti: int, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:  # noqa: E501
             p, n, j = eval_tri(ti, uv)
             return p, -n, j
 
@@ -300,9 +308,8 @@ def _make_ellipsoid_eval(
 ) -> _TriEval:
     def _eval(ti: int, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         q, du, dv = _unit_sphere_tri_and_tangents(uv_v, tris, ti, uv)
-        xp, cr = q * ax[None, :], np.cross(du * ax[None, :], dv * ax[None, :])
-        jac = np.linalg.norm(cr, axis=1)
-        nrm = cr / jac[:, None]
+        xp = q * ax[None, :]
+        nrm, jac = _cross_nrm_jac(du * ax[None, :], dv * ax[None, :])
         return (xp @ rot.T, nrm @ rot.T, jac) if rot is not None else (xp, nrm, jac)
 
     return _eval
@@ -373,14 +380,12 @@ def _make_equilateral_trio(
     base: TriangularSurfaceMesh, radius: float, gap: float, angle_deg: float,
     name: str,
 ) -> TriangularSurfaceMesh:
-    cr = (2.0 * float(radius) + float(gap)) / math.sqrt(3.0)
-    a0 = math.radians(angle_deg)
+    cr, a0 = (2.0 * float(radius) + float(gap)) / math.sqrt(3.0), math.radians(angle_deg)  # noqa: E501
     return combine_tri_meshes([
         _translate_tri_mesh(base, np.array([
             cr * math.cos(a0 + 2.0 * math.pi * k / 3.0),
             cr * math.sin(a0 + 2.0 * math.pi * k / 3.0), 0.0,
-        ]))
-        for k in range(3)
+        ])) for k in range(3)
     ], name=name)
 
 
@@ -403,7 +408,7 @@ def make_icosphere_tri_mesh(
         [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
     ], dtype=np.int64)
     for _ in range(int(subdivisions)):
-        vl, mc = list(verts), {}
+        vl, mc, nt = list(verts), {}, []
 
         def _mid(
             i: int, j: int, _vl: list[np.ndarray] = vl,
@@ -416,20 +421,16 @@ def make_icosphere_tri_mesh(
                 _vl.append(m / np.linalg.norm(m))
             return _mc[k]
 
-        nt = []
-        for t in range(tris.shape[0]):
-            ai, bi, ci = int(tris[t, 0]), int(tris[t, 1]), int(tris[t, 2])
+        for ai, bi, ci in tris.tolist():
             ab, bc, ca = _mid(ai, bi), _mid(bi, ci), _mid(ci, ai)
             nt.extend(([ai, ab, ca], [bi, bc, ab], [ci, ca, bc], [ab, bc, ca]))
         verts, tris = np.asarray(vl, np.float64), np.asarray(nt, np.int64)
     _orient_unit_sphere_tris_outward(verts, tris)
     ax = np.asarray(axes, dtype=np.float64)
-    nm = (
-        f"icosphere_sub{subdivisions}_q{quad_order}"
-        f"_ax{axes[0]:g}_{axes[1]:g}_{axes[2]:g}"
-    )
     return _sample_tri_mesh(
-        nm, verts * ax[None, :], tris, quad_order,
+        f"icosphere_sub{subdivisions}_q{quad_order}"
+        f"_ax{axes[0]:g}_{axes[1]:g}_{axes[2]:g}",
+        verts * ax[None, :], tris, quad_order,
         _make_ellipsoid_eval(verts.copy(), tris, ax),
     )
 
@@ -454,8 +455,7 @@ def make_triangulated_wavy_torus_mesh(
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         ang = wave_m * th + wave_n * ph
         rl = minor_radius + wave_amp * np.cos(ang)
-        drt = -wave_amp * wave_m * np.sin(ang)
-        drp = -wave_amp * wave_n * np.sin(ang)
+        drt, drp = -wave_amp * wave_m * np.sin(ang), -wave_amp * wave_n * np.sin(ang)
         ct, st, cp, sp = np.cos(th), np.sin(th), np.cos(ph), np.sin(ph)
         rad, dr_t, dr_p = major_radius + rl * cp, drt * cp, drp * cp - rl * sp
         return (
@@ -464,8 +464,7 @@ def make_triangulated_wavy_torus_mesh(
             np.column_stack([dr_p * ct, dr_p * st, drp * sp + rl * cp]),
         )
 
-    v3 = _tmap(up.ravel(), vp.ravel())[0]
-    tl, uvc_l = [], []
+    v3, tl, uvc_l = _tmap(up.ravel(), vp.ravel())[0], [], []
     for i in range(n_u):
         in_, uw = (i + 1) % n_u, (2.0 * math.pi if (i + 1) % n_u == 0 else 0.0)
         for j in range(n_v):
@@ -475,11 +474,10 @@ def make_triangulated_wavy_torus_mesh(
                 [up[i, j], vp[i, j]], [up[in_, j] + uw, vp[in_, j]],
                 [up[in_, jn] + uw, vp[in_, jn] + vw], [up[i, jn], vp[i, jn] + vw],
             )
-            sp = (
+            for a, b, c in (
                 ((0, 1, 2), (0, 2, 3)) if (i + j) % 2 == 0
                 else ((0, 1, 3), (1, 2, 3))
-            )
-            for a, b, c in sp:
+            ):
                 tl.append([ids[a], ids[b], ids[c]])
                 uvc_l.append([pc[a], pc[b], pc[c]])
     tris, uvc = np.asarray(tl, np.int64), np.asarray(uvc_l)
@@ -488,9 +486,7 @@ def make_triangulated_wavy_torus_mesh(
         c0, e1, e2 = uvc[ti, 0], uvc[ti, 1] - uvc[ti, 0], uvc[ti, 2] - uvc[ti, 0]
         tp = c0[None, :] + uv[:, 0:1] * e1[None, :] + uv[:, 1:2] * e2[None, :]
         p3, dt, dp = _tmap(tp[:, 0], tp[:, 1])
-        cr = np.cross(e2[0] * dt + e2[1] * dp, e1[0] * dt + e1[1] * dp)
-        jac = np.linalg.norm(cr, axis=1)
-        return p3, cr / jac[:, None], jac
+        return p3, *_cross_nrm_jac(e2[0] * dt + e2[1] * dp, e1[0] * dt + e1[1] * dp)
 
     return _sample_tri_mesh(
         f"tri_wavy_torus_{n_u}x{n_v}_q{quad_order}", v3, tris, quad_order, _ev,
@@ -503,14 +499,13 @@ def make_two_spheres_tri_mesh(
     radius: float = 1.0,
 ) -> TriangularSurfaceMesh:
     """Build two close-to-touching curved spheres with exact surface *gap*."""
-    if gap <= 0.0:
-        raise ValueError(f"gap must be > 0, got {gap!r}")
-    base = make_icosphere_tri_mesh(
-        subdivisions=subdivisions, quad_order=quad_order,
-        axes=(radius, radius, radius),
-    )
+    _req_pos("gap", gap)
     return _make_pair_mesh(
-        base, 2, radius + 0.5 * float(gap),
+        make_icosphere_tri_mesh(
+            subdivisions=subdivisions, quad_order=quad_order,
+            axes=(radius, radius, radius),
+        ),
+        2, radius + 0.5 * float(gap),
         f"two_spheres_gap{gap:g}_sub{subdivisions}_q{quad_order}",
     )
 
@@ -520,14 +515,13 @@ def make_two_wavy_tori_tri_mesh(
     major_radius: float = 1.0, minor_radius: float = 0.40, wave_amp: float = 0.04,
 ) -> TriangularSurfaceMesh:
     """Build two close-to-touching stacked curved wavy tori separated by *gap*."""
-    if gap <= 0.0:
-        raise ValueError(f"gap must be > 0, got {gap!r}")
-    base = make_triangulated_wavy_torus_mesh(
-        n_u=n_u, n_v=n_v, quad_order=quad_order, major_radius=major_radius,
-        minor_radius=minor_radius, wave_amp=wave_amp, jitter=0.08,
-    )
+    _req_pos("gap", gap)
     return _make_pair_mesh(
-        base, 2, float(minor_radius + wave_amp) + 0.5 * float(gap),
+        make_triangulated_wavy_torus_mesh(
+            n_u=n_u, n_v=n_v, quad_order=quad_order, major_radius=major_radius,
+            minor_radius=minor_radius, wave_amp=wave_amp, jitter=0.08,
+        ),
+        2, float(minor_radius + wave_amp) + 0.5 * float(gap),
         f"two_wavy_tori_gap{gap:g}_{n_u}x{n_v}_q{quad_order}",
     )
 
@@ -548,8 +542,7 @@ def _build_ring_unit_sphere_triangulation(
             np.array([
                 rk * math.cos(po + 2.0 * math.pi * j / n_theta),
                 rk * math.sin(po + 2.0 * math.pi * j / n_theta), zk,
-            ])
-            for j in range(n_theta)
+            ]) for j in range(n_theta)
         )
     vl.append(np.array([0.0, 0.0, -1.0]))
     verts, sid = np.asarray(vl), len(vl) - 1
@@ -642,18 +635,15 @@ def make_twisted_ribbon_tri_mesh(
         return p3, _dp(du), _dp(dv)
 
     def _ev(ti: int, u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        q, du, dv = _unit_sphere_tri_and_tangents(uv, tris, ti, u)
-        xp, dxu, dxv = _map(q, du, dv)
-        cr = np.cross(dxu, dxv)
-        jac = np.linalg.norm(cr, axis=1)
-        return xp, cr / jac[:, None], jac
+        xp, dxu, dxv = _map(*_unit_sphere_tri_and_tangents(uv, tris, ti, u))
+        return xp, *_cross_nrm_jac(dxu, dxv)
 
     z0 = np.zeros_like(uv)
-    nm = (
+    return _sample_tri_mesh(
         f"twisted_ribbon_{length_to_width:g}x{width_to_thickness:g}"
-        f"_{n_z}x{n_theta}_q{quad_order}"
+        f"_{n_z}x{n_theta}_q{quad_order}",
+        _map(uv, z0, z0)[0], tris, quad_order, _ev,
     )
-    return _sample_tri_mesh(nm, _map(uv, z0, z0)[0], tris, quad_order, _ev)
 
 
 def make_two_fiber_bundle_tri_mesh(
@@ -661,18 +651,15 @@ def make_two_fiber_bundle_tri_mesh(
     n_theta: int = 10, quad_order: int = 4, half_length: float = 1.0,
 ) -> TriangularSurfaceMesh:
     """Build a 2-fiber close-to-touching slender prolate bundle mesh."""
-    if gap <= 0.0:
-        raise ValueError(f"gap must be > 0, got {gap!r}")
-    fib = make_prolate_spheroid_tri_mesh(
-        aspect_ratio=aspect_ratio, n_z=n_z, n_theta=n_theta,
-        quad_order=quad_order, half_length=half_length,
-    )
-    nm = (
-        f"two_fiber_bundle_ar{aspect_ratio:g}_gap{gap:g}"
-        f"_{n_z}x{n_theta}_q{quad_order}"
-    )
+    _req_pos("gap", gap)
     return _make_pair_mesh(
-        fib, 0, float(half_length) / float(aspect_ratio) + 0.5 * float(gap), nm,
+        make_prolate_spheroid_tri_mesh(
+            aspect_ratio=aspect_ratio, n_z=n_z, n_theta=n_theta,
+            quad_order=quad_order, half_length=half_length,
+        ),
+        0, float(half_length) / float(aspect_ratio) + 0.5 * float(gap),
+        f"two_fiber_bundle_ar{aspect_ratio:g}_gap{gap:g}"
+        f"_{n_z}x{n_theta}_q{quad_order}",
     )
 
 
@@ -681,16 +668,14 @@ def make_three_spheres_tri_mesh(
     radius: float = 1.0, angle_deg: float = 17.0,
 ) -> TriangularSurfaceMesh:
     """Build three close-to-touching curved spheres in an equilateral trio."""
-    if gap <= 0.0:
-        raise ValueError(f"gap must be > 0, got {gap!r}")
-    if radius <= 0.0:
-        raise ValueError(f"radius must be > 0, got {radius!r}")
-    base = make_icosphere_tri_mesh(
-        subdivisions=subdivisions, quad_order=quad_order,
-        axes=(radius, radius, radius),
-    )
+    _req_pos("gap", gap)
+    _req_pos("radius", radius)
     return _make_equilateral_trio(
-        base, radius, gap, angle_deg,
+        make_icosphere_tri_mesh(
+            subdivisions=subdivisions, quad_order=quad_order,
+            axes=(radius, radius, radius),
+        ),
+        radius, gap, angle_deg,
         f"three_spheres_gap{gap:g}_sub{subdivisions}_q{quad_order}",
     )
 
@@ -701,20 +686,21 @@ def make_concentric_shells_tri_mesh(
 ) -> TriangularSurfaceMesh:
     """Build concentric nested curved shells sharing identical outward normals."""
     rv = [float(r) for r in radii]
-    if len(rv) < 2:
-        raise ValueError(f"radii must specify at least 2 shells, got {radii!r}")
-    if any(r <= 0.0 for r in rv) or len(set(rv)) != len(rv):
-        raise ValueError(f"radii must be positive and distinct, got {radii!r}")
+    if len(rv) < 2 or any(r <= 0.0 for r in rv) or len(set(rv)) != len(rv):
+        raise ValueError(
+            f"radii must have at least 2 shells of distinct positive floats: "
+            f"{radii!r}"
+        )
     a0, a1, a2 = (float(a) for a in axes_scale)
-    if a0 <= 0.0 or a1 <= 0.0 or a2 <= 0.0:
+    if min(a0, a1, a2) <= 0.0:
         raise ValueError(f"axes_scale entries must be > 0, got {axes_scale!r}")
-    rs = "_".join(f"{r:g}" for r in rv)
     return combine_tri_meshes(
         [make_icosphere_tri_mesh(
             subdivisions=subdivisions, quad_order=quad_order,
             axes=(r * a0, r * a1, r * a2),
         ) for r in rv],
-        name=f"concentric_shells_{rs}_sub{subdivisions}_q{quad_order}",
+        name=f"concentric_shells_{'_'.join(f'{r:g}' for r in rv)}"
+        f"_sub{subdivisions}_q{quad_order}",
     )
 
 
@@ -724,20 +710,15 @@ def make_three_fiber_bundle_tri_mesh(
     angle_deg: float = 17.0,
 ) -> TriangularSurfaceMesh:
     """Build a 3-fiber close-to-touching slender bundle in an equilateral trio."""
-    if gap <= 0.0:
-        raise ValueError(f"gap must be > 0, got {gap!r}")
-    if aspect_ratio < 1.0:
-        raise ValueError(f"aspect_ratio must be >= 1, got {aspect_ratio!r}")
-    fib = make_prolate_spheroid_tri_mesh(
-        aspect_ratio=aspect_ratio, n_z=n_z, n_theta=n_theta,
-        quad_order=quad_order, half_length=half_length,
-    )
-    nm = (
-        f"three_fiber_bundle_ar{aspect_ratio:g}_gap{gap:g}"
-        f"_{n_z}x{n_theta}_q{quad_order}"
-    )
+    _req_pos("gap", gap)
     return _make_equilateral_trio(
-        fib, float(half_length) / float(aspect_ratio), gap, angle_deg, nm,
+        make_prolate_spheroid_tri_mesh(
+            aspect_ratio=aspect_ratio, n_z=n_z, n_theta=n_theta,
+            quad_order=quad_order, half_length=half_length,
+        ),
+        float(half_length) / float(aspect_ratio), gap, angle_deg,
+        f"three_fiber_bundle_ar{aspect_ratio:g}_gap{gap:g}"
+        f"_{n_z}x{n_theta}_q{quad_order}",
     )
 
 
@@ -754,10 +735,10 @@ def make_perforated_plate_tri_mesh(
     )
     if nx < 1 or ny < 1:
         raise ValueError(f"n_holes_x/n_holes_y must be >= 1, got ({nx}, {ny})")
-    if wp <= 0.0 or hp <= 0.0:
-        raise ValueError(f"plate_width/plate_height must be > 0, got ({wp}, {hp})")
-    if closed and tp <= 0.0:
-        raise ValueError(f"thickness must be > 0 for closed plate, got {tp!r}")
+    _req_pos("plate_width", wp)
+    _req_pos("plate_height", hp)
+    if closed:
+        _req_pos("thickness", tp)
     if not (0.05 <= rr <= 0.45):
         raise ValueError(f"hole_radius_ratio in [0.05, 0.45], got {rr!r}")
     dx, dy, rh = wp / nx, hp / ny, rr * min(wp / nx, hp / ny)
@@ -788,14 +769,18 @@ def make_perforated_plate_tri_mesh(
         cx = -0.5 * wp + (ix + 0.5) * dx
         for iy in range(ny):
             cy = -0.5 * hp + (iy + 0.5) * dy
-            ot = [_gv(2 * ix + x, 2 * iy + y, True) for x, y in occw]
-            it = _ring(cx, cy, zt)
+            ot, it = (
+                [_gv(2 * ix + x, 2 * iy + y, True) for x, y in occw],
+                _ring(cx, cy, zt),
+            )
             for k in range(8):
                 kn = (k + 1) % 8
                 tl.extend(((it[k], ot[k], ot[kn]), (it[k], ot[kn], it[kn])))
             if closed:
-                ob = [_gv(2 * ix + x, 2 * iy + y, False) for x, y in occw]
-                ib = _ring(cx, cy, zb)
+                ob, ib = (
+                    [_gv(2 * ix + x, 2 * iy + y, False) for x, y in occw],
+                    _ring(cx, cy, zb),
+                )
                 for k in range(8):
                     kn = (k + 1) % 8
                     tl.extend((
@@ -816,21 +801,18 @@ def make_perforated_plate_tri_mesh(
     verts, tris = np.asarray(vl), np.asarray(tl, np.int64)
     v0 = verts[tris[:, 0]]
     e1, e2 = verts[tris[:, 1]] - v0, verts[tris[:, 2]] - v0
-    cr = np.cross(e1, e2)
-    jac = np.linalg.norm(cr, axis=1)
-    nrm = cr / np.maximum(jac[:, None], 1e-30)
+    nrm, jac = _cross_nrm_jac(e1, e2)
 
     def _ev(ti: int, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        x = (
+        return (
             v0[ti : ti + 1] + uv[:, 0:1] * e1[ti : ti + 1]
-            + uv[:, 1:2] * e2[ti : ti + 1]
-        )
-        return x, np.repeat(nrm[ti : ti + 1], uv.shape[0], axis=0), np.full(
-            uv.shape[0], float(jac[ti]),
+            + uv[:, 1:2] * e2[ti : ti + 1],
+            np.repeat(nrm[ti : ti + 1], uv.shape[0], axis=0),
+            np.full(uv.shape[0], float(jac[ti])),
         )
 
-    tag = "closed" if closed else "open"
     return _sample_tri_mesh(
-        f"perforated_plate_{nx}x{ny}_{tag}_t{tp:g}_q{quad_order}",
+        f"perforated_plate_{nx}x{ny}_{'closed' if closed else 'open'}"
+        f"_t{tp:g}_q{quad_order}",
         verts, tris, quad_order, _ev,
     )

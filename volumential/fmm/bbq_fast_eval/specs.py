@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from volumential.fmm.compressed_bbq import IntrinsicPatchSurface
+from volumential.fmm._bie_common.patch_surface import IntrinsicPatchSurface
 from volumential.kernels.registry import KernelSpec, resolve_kernel
 
 
@@ -48,9 +48,12 @@ class FastBBQOperatorSpec:
     @property
     def is_complex(self) -> bool:
         """Whether the operator produces complex-valued outputs."""
-        cs = (self.alpha, self.beta_dl, self.gamma_sl)
         return bool(
-            self.family == "helmholtz" or any(complex(c).imag != 0 for c in cs)
+            self.family == "helmholtz"
+            or any(
+                complex(c).imag != 0
+                for c in (self.alpha, self.beta_dl, self.gamma_sl)
+            )
         )
 
     @property
@@ -169,7 +172,6 @@ def _estimate_hybrid_near_bytes(
     surface: IntrinsicPatchSurface, spec: FastBBQOperatorSpec, *,
     compression: HybridCompressionMode = "adaptive_svd",
 ) -> int:
-    """Fast upper-bound estimate of stored near-field table bytes."""
     n_p, n_b = int(surface.n_panels), int(surface.n_b)
     blk = (2 if spec.is_complex else 1) * n_b * n_b * 8
     rat = {"dense": 1.0, "ball_p2l_l2p": 0.65}.get(compression, 0.45)

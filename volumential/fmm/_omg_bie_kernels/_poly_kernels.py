@@ -42,8 +42,8 @@ from volumential.fmm._bie_common.dispatch import (
     _n_p, _n_c, _n_g, _n_q, _n_nodes, _k_ch, _r_pad, _r_row, _r_col, _r_p,
     _r_c, _s_pad, _v_dim,
 ) = dims(
-    "n_box n_cbox n_verts n_unsplit n_bm n_pairs n_blk n_blk2 "
-    "n_p n_c n_g n_q n_nodes k_ch r_pad r_row r_col r_p r_c s_pad v_dim"
+    "n_box n_cbox n_verts n_unsplit n_bm n_pairs n_blk n_blk2 n_p n_c n_g n_q "
+    "n_nodes k_ch r_pad r_row r_col r_p r_c s_pad v_dim"
 )
 _rag_l1, _rag_l2, _rag_bsr = Ragged("omg_l1"), Ragged("omg_l2"), Ragged("omg_bsr")
 _rag_v2b, _rag_grp = Ragged("omg_v2b"), Ragged("omg_grp")
@@ -197,8 +197,7 @@ def mg_apply_bsr_matvec_k_kernel(
                 for p in bsr_col.dom[b]:
                     bs, bi = let(bsr_col[b, p]), let(bsr_blk[b, p])
                     y_ch[ch, b, r] += reduce_sum(
-                        bsr_data[bi, r, c] * x_ch[ch, bs, c]
-                        for c in x_ch.dom[0, 0]
+                        bsr_data[bi, r, c] * x_ch[ch, bs, c] for c in x_ch.dom[0, 0]
                     )
 
 
@@ -234,8 +233,7 @@ def mg_galerkin_upward_stage2_kernel(
             for r in p_l1.dom[0]:
                 for c in p_l1.dom[0, 0]:
                     p_l1[pidx, r, c] += reduce_sum(
-                        tmp_in[gi, r, j] * t_mat[cs, c, j]
-                        for j in tmp_in.dom[0, 0]
+                        tmp_in[gi, r, j] * t_mat[cs, c, j] for j in tmp_in.dom[0, 0]
                     )
 
 
@@ -285,8 +283,7 @@ def mg_apply_vec_list2_sl_kernel(
                     if r2 > 1e-28:
                         rf = let(reduce_sum(
                             (skel_coords[bt, st, a] - skel_coords[bs, ss, a])
-                            * q_sl[bs, a, ss]
-                            for a in Fin.unrolled(dim)
+                            * q_sl[bs, a, ss] for a in Fin.unrolled(dim)
                         ) / r2)
                         fac = let(c_sl) if dim == 2 else let(c_sl / sqrt(r2))
                         kf = let(kap * (-0.5 * log(r2))) if dim == 2 else let(kap)
@@ -357,8 +354,7 @@ def mg_apply_vec_far_direct_kernel(
             if r2 > 1e-28:
                 ir2 = let(1.0 / r2)
                 rs = let(reduce_sum(
-                    (xyz[i, a] - xyz[j, a]) * sw_vec[j, a]
-                    for a in Fin.unrolled(dim)
+                    (xyz[i, a] - xyz[j, a]) * sw_vec[j, a] for a in Fin.unrolled(dim)
                 ))
                 rn = let(reduce_sum(
                     (xyz[i, a] - xyz[j, a]) * nrm[j, a] for a in Fin.unrolled(dim)
@@ -379,37 +375,31 @@ def mg_apply_vec_far_direct_kernel(
                     )
 
 
-_OMG_BIE_KERNELS: dict[str, Any] = {
-    "modal_to_skel": mg_modal_to_skel_kernel,
-    "skel_to_modal_add": mg_skel_to_modal_add_kernel,
-    "hat_gather": mg_hat_gather_kernel,
-    "hat_scatter_add_csr": mg_hat_scatter_add_csr_kernel,
-    "vertex_sheet_unsplit": mg_apply_vertex_sheet_unsplit_kernel,
-    "symmetrize_box_pairs": mg_symmetrize_box_pairs_kernel,
-    "box_l1": mg_apply_box_l1_kernel, "box_l12": mg_apply_box_l12_kernel,
-    "bsr_matvec_k": mg_apply_bsr_matvec_k_kernel,
-    "galerkin_upward_stage1": mg_galerkin_upward_stage1_kernel,
-    "galerkin_upward_stage2": mg_galerkin_upward_stage2_kernel,
-    "leaf_curl_spmm": mg_leaf_curl_spmm_kernel,
-    "vec_list2_sl": mg_apply_vec_list2_sl_kernel,
-    "vec_list2_dl": mg_apply_vec_list2_dl_kernel,
-    "vec_far_direct": mg_apply_vec_far_direct_kernel,
+_POLY_SPECS: dict[str, tuple[Any, str]] = {
+    "modal_to_skel": (mg_modal_to_skel_kernel, "b"),
+    "skel_to_modal_add": (mg_skel_to_modal_add_kernel, "b"),
+    "hat_gather": (mg_hat_gather_kernel, "b"),
+    "hat_scatter_add_csr": (mg_hat_scatter_add_csr_kernel, "v"),
+    "vertex_sheet_unsplit": (mg_apply_vertex_sheet_unsplit_kernel, "i"),
+    "symmetrize_box_pairs": (mg_symmetrize_box_pairs_kernel, "kp"),
+    "box_l1": (mg_apply_box_l1_kernel, "b"),
+    "box_l12": (mg_apply_box_l12_kernel, "b"),
+    "bsr_matvec_k": (mg_apply_bsr_matvec_k_kernel, "b"),
+    "galerkin_upward_stage1": (mg_galerkin_upward_stage1_kernel, "g"),
+    "galerkin_upward_stage2": (mg_galerkin_upward_stage2_kernel, "pidx"),
+    "leaf_curl_spmm": (mg_leaf_curl_spmm_kernel, "iq"),
+    "vec_list2_sl": (mg_apply_vec_list2_sl_kernel, "bt"),
+    "vec_list2_dl": (mg_apply_vec_list2_dl_kernel, "bt"),
+    "vec_far_direct": (mg_apply_vec_far_direct_kernel, "i"),
 }
+_OMG_BIE_KERNELS: dict[str, Any] = {k: v[0] for k, v in _POLY_SPECS.items()}
+_OUTER_LOOP_NAME: dict[str, str] = {k: v[1] for k, v in _POLY_SPECS.items()}
 _DIM_KERNELS = frozenset({"vec_list2_sl", "vec_list2_dl", "vec_far_direct"})
-_OUTER_LOOP_NAME: dict[str, str] = {
-    "modal_to_skel": "b", "skel_to_modal_add": "b", "hat_gather": "b",
-    "hat_scatter_add_csr": "v", "vertex_sheet_unsplit": "i",
-    "symmetrize_box_pairs": "kp", "box_l1": "b", "box_l12": "b",
-    "bsr_matvec_k": "b", "galerkin_upward_stage1": "g",
-    "galerkin_upward_stage2": "pidx", "leaf_curl_spmm": "iq",
-    "vec_list2_sl": "bt", "vec_list2_dl": "bt", "vec_far_direct": "i",
-}
 
 
 def _specialize_omg_bie_kernel(
     kind: str, dtype_str: str = "<f8", *, add_to_y: bool = False, dim: int = 3,
 ) -> Any:
-    """Specialize one symbolic OMG-BIE ``@kernel`` for dtype, dim, and flags."""
     if kind not in _OMG_BIE_KERNELS:
         raise ValueError(f"Unknown OMG-BIE kernel kind: {kind!r}")
     kw: dict[str, Any] = {"T_omg": np.dtype(dtype_str)}
@@ -424,7 +414,6 @@ def _apply_omg_bie_c_schedule(
     sched: Schedule, kind: str, *, parallel: bool, kern: Any | None = None,
     dim: int = 3,
 ) -> Schedule:
-    """Apply checked CPU schedule (dim assumption, parallelism, host SIMD)."""
     if kind in _DIM_KERNELS and kern is not None:
         sched = sched.assume(kern.v_dim == int(dim))
     if parallel:

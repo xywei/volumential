@@ -10,44 +10,39 @@ from typing import Any, Literal
 
 import numpy as np
 
-from volumential.fmm._bie_common.quadrature import (
-    build_polar_sinh_rule,
-    cached_leggauss,
-    eval_intrinsic_patch_chart_batched,
-    lagrange_1d_val_deriv,
-)
-from volumential.fmm.compressed_bbq._off_surface import (
+from volumential.fmm._bie_common.bbq_core import (
     LocalBallExpansion,
-    _apply_sym6_vec,
-    _build_local_ball_impl,
-    _evaluate_off_surface_impl,
-    _safe_ball_radius_impl,
+    apply_sym6_vec as _apply_sym6_vec,
+    build_local_ball as _build_local_ball_impl,
+    eval_windowed_kernel,
+    evaluate_off_surface_bbq as _evaluate_off_surface_impl,
+    greens_boundary_data_3d,
+    safe_ball_radius as _safe_ball_radius_impl,
 )
+from volumential.fmm._bie_common.patch_surface import (
+    IntrinsicPatchSurface,
+    PairKind,
+    build_intrinsic_patch_surface,
+    build_upsampling_table as _build_upsampling_table,
+    classify_panel_pair,
+    closest_point_on_patch_batch,
+    make_ellipsoid_patch_surface,
+    make_sphere_patch_surface,
+    make_wavy_torus_patch_surface,
+)
+from volumential.fmm._bie_common.quadrature import build_polar_sinh_rule
 from volumential.fmm.compressed_bbq.compression import (
     CompressedBlock,
     _build_self_patch_blocks,
     _build_touching_block_full_dense_svd_impl,
     _build_touching_block_proxy_row_id_full_impl,
     _build_touching_block_proxy_row_id_impl,
-    _compute_panel_corners,
     _quadrature_orders_for_tol,
-    classify_panel_pair,
-)
-from volumential.fmm.compressed_bbq.geometry import (
-    IntrinsicPatchSurface,
-    build_intrinsic_patch_surface,
-    closest_point_on_patch_batch,
-    make_ellipsoid_patch_surface,
-    make_sphere_patch_surface,
-    make_wavy_torus_patch_surface,
 )
 from volumential.fmm.compressed_bbq.kernels import (
     VALID_SETUP_MODES,
     BBQKernelSpec,
     KernelFamily,
-    PairKind,
-    eval_windowed_kernel,
-    greens_boundary_data_3d,
 )
 
 
@@ -74,8 +69,7 @@ def estimate_smooth_far_field_fmm_cost(
     p2m = n_p * 2 * (2 * q * p1 * (q + p1)) * nch * cv
     m2l = n_p * min(max(n_p - 9, 0), 27) * 2 * npw * nch * cf
     return FarFieldFMMCost(
-        pf, n_p,
-        int(n_p * 4 * q * p1 * p1 + 189 * npw * 20 * cf),
+        pf, n_p, int(n_p * 4 * q * p1 * p1 + 189 * npw * 20 * cf),
         int(p2m + m2l + round(0.15 * p2m)),
         int((n_p * 2 * npw + 189 * npw) * nch * cv),
     )
@@ -98,9 +92,7 @@ class CompressedBBQConfig:
         if not (0.0 < self.tol <= 0.1):
             raise ValueError(f"tol must lie in (0, 0.1], got {self.tol!r}")
         if not (0.04 <= self.sigma_ratio <= 0.5):
-            raise ValueError(
-                f"sigma_ratio must lie in [0.04, 0.5], got {self.sigma_ratio!r}"
-            )
+            raise ValueError("sigma_ratio must lie in [0.04, 0.5]")
         if self.setup_mode not in VALID_SETUP_MODES:
             raise ValueError(f"Unsupported setup_mode: {self.setup_mode!r}")
 
@@ -109,7 +101,7 @@ class CompressedBBQConfig:
 class PairClassStats:
     """Rank, compression, storage, and FLOP statistics for one pair class."""
 
-    pair_kind: Literal["edge_sharing", "vertex_sharing", "near_non_touching"]
+    pair_kind: PairKind
     n_pairs: int
     n_compressed_pairs: int
     n_dense_fallback_pairs: int
@@ -183,40 +175,8 @@ class BBQCostMetrics:
     pair_class_stats: tuple[PairClassStats, ...] = ()
 
 
-def _build_upsampling_table(
-    surface: IntrinsicPatchSurface, q_out: int, *, retain_l2d: bool = False
-) -> tuple[
-    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int, int
-]:
-    """Build panel-local upsampled chart nodes, normals, weights, and basis."""
-    n_p, q, mo = surface.n_panels, surface.quad_order, q_out * q_out
-    gx, gw = cached_leggauss(q_out)
-    u1, _ = lagrange_1d_val_deriv(surface.gl_x, gx)
-    gu, gv = np.meshgrid(gx, gx, indexing="ij")
-    lu, du = lagrange_1d_val_deriv(surface.gl_x, gu.ravel())
-    lv, dv = lagrange_1d_val_deriv(surface.gl_x, gv.ravel())
-    pts, nrm, jac = eval_intrinsic_patch_chart_batched(
-        surface.panel_nodes.reshape(n_p, q, q, 3), lu, du, lv, dv
-    )
-    un = np.ascontiguousarray(pts, np.float64)
-    unrm = np.ascontiguousarray(nrm, np.float64)
-    uw = np.ascontiguousarray(
-        jac * (gw[:, None] * gw[None]).ravel()[None], np.float64
-    )
-    l2d = (
-        np.ascontiguousarray(
-            (lu[:, :, None] * lv[:, None]).reshape(mo, surface.n_b), np.float64
-        )
-        if retain_l2d else None
-    )
-    sfl = int(18 * n_p * mo * surface.n_b + n_p * mo * 16)
-    lsz = 0 if l2d is None else l2d.size
-    st = int(un.size + unrm.size + uw.size + u1.size + lsz)
-    return np.ascontiguousarray(u1, np.float64), un, unrm, uw, l2d, sfl, st
-
-
 class CompressedBBQOperator:
-    """Compressed Local-Ball Expansion (BBQ) 3D surface layer-potential solver."""
+    """Compressed Local-Ball Expansion (BBQ) 3D surface layer solver."""
 
     _build_touching_block_proxy_row_id = _build_touching_block_proxy_row_id_impl
     _build_touching_block_proxy_row_id_full = (
@@ -226,7 +186,8 @@ class CompressedBBQOperator:
     _safe_ball_radius = _safe_ball_radius_impl
 
     def __init__(
-        self, surface: IntrinsicPatchSurface,
+        self,
+        surface: IntrinsicPatchSurface,
         config: CompressedBBQConfig | None = None,
     ) -> None:
         self.surface = surface
@@ -254,13 +215,14 @@ class CompressedBBQOperator:
         cd = np.linalg.norm(
             surface.panel_centers[:, None] - surface.panel_centers[None], axis=-1
         )
-        self._panel_corners = _compute_panel_corners(surface)
+        self._panel_corners = surface.panel_corners
         self._build_panel_lists(cd)
         up_fl, up_st = self._build_on_surface_upsampling(bw)
         self._near_part: Literal["full", "short"] = "short" if wd else "full"
         up_arg = (
             (self._up_nodes, self._up_normals, self._up_weights, self._up_1d)
-            if wd else None
+            if wd
+            else None
         )
         self.self_blocks, sqev, sfl = _build_self_patch_blocks(
             surface, self.spec, part=self._near_part, sigma=self.sigma,
@@ -325,7 +287,6 @@ class CompressedBBQOperator:
         self.off_surface_upsample_storage_scalars = 0
 
     def _build_panel_lists(self, cd: np.ndarray) -> None:
-        """Partition panel pairs into near, mid, and far interaction lists."""
         s, nl, ml, fl = self.surface, [], [], []
         for i in range(s.n_panels):
             cur = set(s.touching_neighbors[i])
@@ -342,14 +303,16 @@ class CompressedBBQOperator:
                         cur.add(j)
             else:
                 cur.update(
-                    int(j) for j in np.flatnonzero(cd[i] <= 0.85 * rsum)
+                    int(j)
+                    for j in np.flatnonzero(cd[i] <= 0.85 * rsum)
                     if int(j) != i
                 )
             fm = np.ones(s.n_panels, bool)
             fm[[i, *cur]] = False
             mm = (
                 fm & (cd[i] <= 0.85 * rsum)
-                if self.config.windowed_dmk else np.zeros(s.n_panels, bool)
+                if self.config.windowed_dmk
+                else np.zeros(s.n_panels, bool)
             )
             nl.append(tuple(sorted(cur)))
             ml.append(tuple(int(k) for k in np.flatnonzero(mm)))
@@ -359,7 +322,6 @@ class CompressedBBQOperator:
         )
 
     def _build_on_surface_upsampling(self, bw: float) -> tuple[int, int]:
-        """Build on-surface upsampling tables when ``windowed_dmk`` needs them."""
         s = self.surface
         self._q_up = self._q_mid = 0
         self._up_1d = self._up_nodes = self._up_normals = self._up_weights = None
@@ -391,7 +353,6 @@ class CompressedBBQOperator:
         self, n_near: int, sfl: int, nfl: int, ufl: int, ust: int, skc: list[int],
         precs: list[tuple[PairKind, list[CompressedBlock], int]], setup_ms: float,
     ) -> BBQCostMetrics:
-        """Assemble exact 4-component storage, FLOP, and per-class cost metrics."""
         np_, nb, q = self.surface.n_panels, self.surface.n_b, self.surface.quad_order
         nmid, vc = sum(len(m) for m in self._mid_neighbors), self.spec.is_complex
         mnc = vc and (self._near_part == "full")
@@ -412,11 +373,12 @@ class CompressedBBQOperator:
         def _uc(n_p: int, qo: int) -> tuple[int, int, int, int]:
             if qo <= 0:
                 return 0, 0, 0, 0
-            uf, ke = int(np_ * 2 * q * qo * (q + qo) * cvu), int(n_p * nb * qo * qo)
+            uf = int(np_ * 2 * q * qo * (q + qo) * cvu)
+            ke = int(n_p * nb * qo * qo)
             return uf, ke, int(ke * mvf), int(uf + ke * (cker + mvf))
 
-        qu = self._q_up if self.config.windowed_dmk else 0
-        ulf, nlk, nlm, nla = _uc(np_ + n_near, qu)
+        qu_eff = self._q_up if self.config.windowed_dmk else 0
+        ulf, nlk, nlm, nla = _uc(np_ + n_near, qu_eff)
         umf, mdk, mdm, mda = _uc(nmid, self._q_mid if nmid > 0 else 0)
         ffa = int(self.far_fmm_cost.apply_flops)
         na, fa, deq1, cstats = nsa + nla, mda + ffa, sts * cs * nb * nb, []
@@ -428,7 +390,7 @@ class CompressedBBQOperator:
             ndf = sum(1 for _, bl, _ in rs if len(bl) == 1 and bl[0].is_dense_active)
             cst = sum(sum(b.storage_scalars for b in bl) for _, bl, _ in rs)
             cap = sum(
-                sum(b.apply_flops_for_vector(vc) for b in bl) for _, bl, _ in rs
+                b.apply_flops_for_vector(vc) for _, bl, _ in rs for b in bl
             )
             deq = len(rs) * deq1
             cstats.append(PairClassStats(
@@ -449,7 +411,6 @@ class CompressedBBQOperator:
         )
 
     def _ensure_off_surface_upsampling(self) -> None:
-        """Lazily build moderate panel upsampling for off-surface BBQ balls."""
         if self._bbq_up_nodes is not None:
             return
         qr = self.surface.quad_order + 8
@@ -489,10 +450,9 @@ class CompressedBBQOperator:
             ab = blk.v_factor if blk.v_factor is not None else blk.u_factor
             cmv = 1 if is_st else (4 if np.iscomplexobj(ab) else (2 if vc else 1))
             if blk.is_dense_active or blk.v_factor is None:
-                val = (
+                out[i, blk.row_idx] += (
                     _apply_sym6_vec(blk.u_factor, sj) if is_st else blk.u_factor @ sj
                 )
-                out[i, blk.row_idx] += val
                 nmv += (3 if is_st else 2 * cmv) * int(blk.u_factor.size)
             else:
                 v_in = (
@@ -527,19 +487,21 @@ class CompressedBBQOperator:
     def _upsample_density_with_table(
         self, density: np.ndarray, l1: np.ndarray, q_out: int
     ) -> tuple[np.ndarray, int]:
-        """Separably upsample patch density using ``l1`` and return exact FLOPs."""
         np_, q = self.surface.n_panels, self.surface.quad_order
         if self.spec.is_stokeslet:
             t = np.einsum("ia,pabd->pibd", l1, density.reshape(np_, q, q, 3))
-            out = np.einsum("jb,pibd->pijd", l1, t).reshape(np_, q_out * q_out, 3)
-            return out, int(np_ * 6 * q * q_out * (q + q_out))
+            return (
+                np.einsum("jb,pibd->pijd", l1, t).reshape(np_, q_out * q_out, 3),
+                int(np_ * 6 * q * q_out * (q + q_out)),
+            )
         t = np.einsum("ia,pab->pib", l1, density.reshape(np_, q, q))
         cv = 2 if np.iscomplexobj(density) else 1
-        out = np.einsum("jb,pib->pij", l1, t).reshape(np_, q_out * q_out)
-        return out, int(np_ * 2 * q * q_out * (q + q_out) * cv)
+        return (
+            np.einsum("jb,pib->pij", l1, t).reshape(np_, q_out * q_out),
+            int(np_ * 2 * q * q_out * (q + q_out) * cv),
+        )
 
     def _upsample_density(self, density: np.ndarray) -> np.ndarray:
-        """Separably upsample patch density for off-surface BBQ balls."""
         self._ensure_off_surface_upsampling()
         assert self._bbq_up_1d is not None
         return self._upsample_density_with_table(
@@ -595,7 +557,8 @@ class CompressedBBQOperator:
             ti, sp = self.surface.panel_nodes[i], sn[ia].reshape(-1, 3)
             n_arg = (
                 snrm[ia].reshape(-1, 3)[None]
-                if (self.spec.is_double and snrm is not None) else None
+                if (self.spec.is_double and snrm is not None)
+                else None
             )
             kv = eval_windowed_kernel(
                 ti[:, None] - sp[None], n_arg, self.spec,
@@ -603,7 +566,8 @@ class CompressedBBQOperator:
             )
             out[i] += (
                 _apply_sym6_vec(kv, ssw[ia].reshape(-1, 3))
-                if is_st else (kv @ ssw[ia].reshape(-1))
+                if is_st
+                else (kv @ ssw[ia].reshape(-1))
             )
             kes[slot] += len(ti) * len(sp)
             tms[slot] += time.perf_counter() - t0
@@ -623,8 +587,8 @@ class CompressedBBQOperator:
                     self._up_normals, s_up, "long", 0,
                 )
         self.last_far_counters = ApplyExecutionCounters(
-            0, up_fl, kes[0], mvm * kes[0],
-            kes[1], mvm * kes[1], kes[2], mvm * kes[2],
+            0, up_fl, kes[0], mvm * kes[0], kes[1], mvm * kes[1],
+            kes[2], mvm * kes[2],
         )
         self.last_far_apply_ms = (time.perf_counter() - tall) * 1e3
         self.last_near_long_apply_ms = tms[0] * 1e3
@@ -653,7 +617,7 @@ class CompressedBBQOperator:
         self, targets: np.ndarray, density: np.ndarray,
         *, order: int | None = None, return_ball_count: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, int]:
-        """Evaluate layer potential at arbitrary off-surface points using BBQ."""
+        """Evaluate layer potential at arbitrary off-surface points."""
         return _evaluate_off_surface_impl(
             self, targets, density, order=order, return_ball_count=return_ball_count
         )
@@ -661,7 +625,7 @@ class CompressedBBQOperator:
 
 @dataclass(frozen=True)
 class ReferenceCostReport:
-    """Counted FLOPs, storage, and accuracy for one method in the benchmark."""
+    """Counted FLOPs, storage, and accuracy for one benchmark method."""
 
     method: str
     near_storage_scalars: int
@@ -704,7 +668,8 @@ class PolarDuffyQuadratureReference:
         )
         self.avg_self_quad_per_target = mself / max(nb, 1)
         pids = (
-            list(range(np_)) if (sample_panels is None or sample_panels >= np_)
+            list(range(np_))
+            if (sample_panels is None or sample_panels >= np_)
             else list(range(0, np_, max(1, np_ // sample_panels)))[:sample_panels]
         )
         s0 = build_intrinsic_patch_surface(
@@ -722,7 +687,8 @@ class PolarDuffyQuadratureReference:
                 )[0])
                 for a in range(nb)
             )
-            for i in pids for j in surface.touching_neighbors[i]
+            for i in pids
+            for j in surface.touching_neighbors[i]
             for us, vs, _, ds in [
                 closest_point_on_patch_batch(
                     surface.panel_nodes[i], surface.panel_nodes[j], glx
@@ -745,14 +711,13 @@ class PolarDuffyQuadratureReference:
         )
 
     def measure_near_apply_ms(self, n_applies: int = 20) -> float:
-        """Measure actual wall time (ms) for ``n_applies`` dense near applies."""
+        """Measure actual wall time (ms) for ``n_applies`` dense applies."""
         nb, ntot = self.surface.n_b, self.surface.n_panels + self.n_near_pairs
         rng, is_st = np.random.default_rng(0), self.spec.is_stokeslet
         pool = min(ntot, 64 if is_st else 256)
         if is_st:
             blks = rng.standard_normal((pool, 6, nb, nb))
             vec = rng.standard_normal((pool, nb, 3))
-            _ = np.einsum("pab,pb->pa", blks[:, 0], vec[:, :, 0])
         else:
             ic = self.spec.is_complex
             blks = rng.standard_normal((pool, nb, nb)) + (
@@ -761,7 +726,6 @@ class PolarDuffyQuadratureReference:
             vec = rng.standard_normal((pool, nb)) + (
                 1j * rng.standard_normal((pool, nb)) if ic else 0.0
             )
-            _ = np.einsum("pab,pb->pa", blks[: min(pool, 4)], vec[: min(pool, 4)])
         t0 = time.perf_counter()
         for _ in range(n_applies):
             for s0 in range(0, ntot, pool):
@@ -794,7 +758,6 @@ class PolarDuffyQuadratureReference:
 
 
 def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
-    """Return relative :math:`L^2` error ``||actual - ref||_2 / ||ref||_2``."""
     return float(
         np.linalg.norm(actual - ref) / max(float(np.linalg.norm(ref)), 1e-30)
     )
@@ -802,7 +765,7 @@ def _rel_l2(actual: np.ndarray, ref: np.ndarray) -> float:
 
 @dataclass(frozen=True)
 class BBQBenchmarkResult:
-    """Head-to-head benchmark record for one ``(geometry, PDE, q, tol)`` case."""
+    """Head-to-head benchmark record for one ``(geometry, PDE, q, tol)``."""
 
     geometry: str
     kernel_family: str
@@ -855,8 +818,9 @@ class BBQBenchmarkResult:
         ):
             d.pop(k)
         for rk in (
-            "r_set_vs_polar_duffy", "r_it_vs_polar_duffy", "r_stor_vs_polar_duffy",
-            "r_sol_vs_polar_duffy", "r_set_vs_full_svd", "r_sol_vs_full_svd",
+            "r_set_vs_polar_duffy", "r_it_vs_polar_duffy",
+            "r_stor_vs_polar_duffy", "r_sol_vs_polar_duffy",
+            "r_set_vs_full_svd", "r_sol_vs_full_svd",
         ):
             d["R" + rk[1:]] = d.pop(rk)
         comp_d = {
@@ -871,7 +835,8 @@ class BBQBenchmarkResult:
             st.pair_kind: st.to_dict() for st in cm.pair_class_stats
         }
         d["apply_4_component_breakdown"] = {
-            k: getattr(cm, k) for k in (
+            k: getattr(cm, k)
+            for k in (
                 "q_up_long", "q_mid", "n_mid_pairs", "near_short_apply_flops",
                 "near_long_upsampled_apply_flops", "near_long_kernel_evals",
                 "near_long_matvec_flops", "mid_upsampled_apply_flops",
@@ -889,7 +854,8 @@ class BBQBenchmarkResult:
         }
         d["compressed_bbq"] = comp_d
         d["full_dense_svd"] = {
-            k: getattr(self.full_svd_report, k) for k in (
+            k: getattr(self.full_svd_report, k)
+            for k in (
                 "total_storage_scalars", "total_apply_flops",
                 "total_setup_flops", "solve_flops",
             )
@@ -904,12 +870,12 @@ def _estimate_full_dense_svd_baseline(
     op: CompressedBBQOperator, polar_ref: PolarDuffyQuadratureReference,
     *, n_gmres: int = 20,
 ) -> ReferenceCostReport:
-    """Compute full dense ``q^2 x q^2`` assembly + ``O(q^6)`` SVD baseline."""
     cm, nb = op.cost_metrics, op.surface.n_b
     mf = (3 * nb) if op.spec.is_stokeslet else nb
     cs = 4 if (op.spec.is_complex and not op.config.windowed_dmk) else 1
     ns = (
-        polar_ref.near_setup_flops + int(cm.n_near_pairs * 4 * cs * mf**3)
+        polar_ref.near_setup_flops
+        + int(cm.n_near_pairs * 4 * cs * mf**3)
         + cm.upsample_setup_flops
     )
     ts = ns + cm.far_setup_flops
@@ -937,7 +903,8 @@ def benchmark_compressed_bbq_case(
     toff = np.stack([
         surface.panel_nodes[0, ab]
         - f * surface.min_panel_h * surface.panel_normals[0, ab]
-        for ab in (0, surface.n_b // 2) for f in (1e-3, 1e-2, 1e-1)
+        for ab in (0, surface.n_b // 2)
+        for f in (1e-3, 1e-2, 1e-1)
     ], axis=0)
     off_err, nb = None, 0
     if kernel_family == "stokeslet":
@@ -951,10 +918,8 @@ def benchmark_compressed_bbq_case(
             uo, nb = op.evaluate_off_surface(toff, bv, return_ball_count=True)
             off_err = float(np.max(np.linalg.norm(uo, axis=-1)))
     else:
-        ssl, spec = (
-            BBQKernelSpec(kernel_family, "single", param),
-            BBQKernelSpec(kernel_family, "double", param),
-        )
+        ssl = BBQKernelSpec(kernel_family, "single", param)
+        spec = BBQKernelSpec(kernel_family, "double", param)
         op_sl = CompressedBBQOperator(
             surface, CompressedBBQConfig(kernel=ssl, **cfg)
         )
@@ -962,15 +927,18 @@ def benchmark_compressed_bbq_case(
         mr = float(np.max(np.linalg.norm(surface.nodes, axis=-1)))
         x0 = (
             np.array([1.8 * mr, -1.3 * mr, 1.5 * mr])
-            if exterior_source is None else np.asarray(exterior_source, float)
+            if exterior_source is None
+            else np.asarray(exterior_source, float)
         )
         ub, dub = greens_boundary_data_3d(surface.nodes, surface.normals, ssl, x0)
         perr = _rel_l2(op_sl.evaluate(dub) - op.evaluate(ub), 0.5 * ub)
         gerr = (
             _rel_l2(
-                op.evaluate(np.ones(surface.n_nodes)), np.full(surface.n_nodes, -0.5)
+                op.evaluate(np.ones(surface.n_nodes)),
+                np.full(surface.n_nodes, -0.5),
             )
-            if kernel_family == "laplace" else perr
+            if kernel_family == "laplace"
+            else perr
         )
         if test_off_surface:
             uex = greens_boundary_data_3d(toff, np.zeros_like(toff), ssl, x0)[0]
@@ -990,14 +958,12 @@ def benchmark_compressed_bbq_case(
     pms = pref.measure_near_apply_ms(n_applies=nt) * (float(n_gmres) / float(nt))
     prep = pref.to_report(n_gmres=n_gmres)
     srep = _estimate_full_dense_svd_baseline(op, pref, n_gmres=n_gmres)
-    meth = (
-        "compressed_bbq_windowed_dmk" if windowed_dmk
-        else "compressed_bbq_direct_full"
-    )
     crep = ReferenceCostReport(
-        meth, cm.near_storage_scalars, cm.far_storage_scalars,
-        cm.total_storage_scalars, cm.near_apply_flops, cm.far_apply_flops,
-        cm.total_apply_flops,
+        "compressed_bbq_windowed_dmk"
+        if windowed_dmk
+        else "compressed_bbq_direct_full",
+        cm.near_storage_scalars, cm.far_storage_scalars, cm.total_storage_scalars,
+        cm.near_apply_flops, cm.far_apply_flops, cm.total_apply_flops,
         cm.self_setup_flops + cm.nbr_setup_flops + cm.upsample_setup_flops,
         cm.far_setup_flops, cm.total_setup_flops,
         cm.total_setup_flops + n_gmres * cm.total_apply_flops, perr,

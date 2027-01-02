@@ -11,7 +11,7 @@ import numpy as np
 from scipy import sparse as sps
 from scipy.spatial import KDTree
 
-from volumential.fmm._bie_common.dispatch import as_f64
+from volumential.fmm._bie_common.dispatch import as_f64, as_i64
 from volumential.fmm._bie_common.quadrature import (
     build_polar_sinh_rule,
     cached_leggauss,
@@ -19,6 +19,8 @@ from volumential.fmm._bie_common.quadrature import (
     lagrange_1d_val_deriv,
 )
 from volumential.fmm._omg_bie_kernels import (
+    OMG_BESSEL_K_TABLE,
+    ainv9,
     load_omg_bie_aot_helpers as _get_mg_compiled_lib,
     native_c_omg_bie_kernel as _get_mg_loopty_kernel,
     rows_view as _mg_rows_view,
@@ -42,11 +44,11 @@ from volumential.fmm.octree_bie_multigrid.kernels import (
     _SCALAR_FAMILY_CODES,
     _aniso_inv_and_pref,
     _build_bsr_from_box_pairs,
+    _eval_smooth_pair,
+    _sym,
     _vec_far_constants,
     eval_multigrid_dl_kernel,
     eval_multigrid_sl_kernel,
-    eval_multigrid_vec_dl_kernel,
-    eval_multigrid_vec_sl_kernel,
 )
 from volumential.fmm.octree_bie_multigrid.meshes import (
     TriangularSurfaceMesh,
@@ -68,70 +70,77 @@ from volumential.fmm.octree_bie_multigrid.types import (
     MatvecBackendMode,
     MultigridKernelSpec,
     OctreeMultigridConfig,
-    _mg_arr_f64,
-    _mg_arr_i64,
-    _mg_arr_val,
 )
+
+
+def _coo_csr(
+    vals: np.ndarray, rows: np.ndarray, cols: np.ndarray, shape: tuple[int, int], *,
+    sym: bool = False,
+) -> sps.csr_matrix:
+    m = sps.csr_matrix(sps.coo_matrix((vals, (rows, cols)), shape=shape))
+    return sps.csr_matrix(0.5 * (m + m.T)) if sym else m
+
+
+def _tri_close_candidates(
+    mesh: TriangularSurfaceMesh, factor: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    tv = mesh.vertices[mesh.triangles]
+    ctrs = np.mean(tv, axis=1)
+    rads = np.max(np.linalg.norm(tv - ctrs[:, None, :], axis=2), axis=1)
+    z = np.zeros(0, np.int64)
+    if mesh.n_triangles <= 1 or factor <= 0.0:
+        return tv, ctrs, rads, z, z, np.zeros(0)
+    cands = KDTree(ctrs).query_pairs(
+        r=factor * 2.0 * float(np.max(rads)), output_type="ndarray",
+    )
+    if cands.size == 0:
+        return tv, ctrs, rads, z, z, np.zeros(0)
+    ci, cj = cands[:, 0], cands[:, 1]
+    cd = np.linalg.norm(ctrs[ci] - ctrs[cj], axis=1)
+    kp = cd < factor * (rads[ci] + rads[cj])
+    return tv, ctrs, rads, ci[kp], cj[kp], cd[kp]
 
 
 def _detect_close_sheet_pairs_and_mismatch(
     mesh: TriangularSurfaceMesh, near_adj: list[list[int]], ndf: float,
 ) -> tuple[list[list[int]], set[tuple[int, int]], np.ndarray, float, float]:
-    tv = mesh.vertices[mesh.triangles]
-    ctrs = np.mean(tv, axis=1)
-    rads = np.max(np.linalg.norm(tv - ctrs[:, None, :], axis=2), axis=1)
+    tv, ctrs, rads, ci, cj, cd = _tri_close_candidates(mesh, max(float(ndf), 1.35))
     if mesh.n_triangles <= 1:
         return near_adj, set(), rads, float("inf"), 0.0
     nr = np.cross(tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0])
     tn = nr / np.maximum(np.linalg.norm(nr, axis=1, keepdims=True), 1e-30)
     adjs = [set(nb) for nb in near_adj]
     ts = [set(nb) for nb in mesh.touching_neighbors]
-    sf = max(float(ndf), 1.35)
-    cands = KDTree(ctrs).query_pairs(
-        r=sf * 2.0 * float(np.max(rads)), output_type="ndarray",
-    )
     nsp: set[tuple[int, int]] = set()
     mgr, oppt, nq = float("inf"), {}, int(mesh.ref_uv.shape[0])
-    if cands.size > 0:
-        ci, cj = cands[:, 0], cands[:, 1]
-        cd = np.linalg.norm(ctrs[ci] - ctrs[cj], axis=1)
-        kp = cd < sf * (rads[ci] + rads[cj])
-        for tik, tjk, cdk in zip(ci[kp], cj[kp], cd[kp], strict=True):
-            ti, tj = int(tik), int(tjk)
-            if tj in ts[ti]:
-                continue
-            ri, rj = max(float(rads[ti]), 1e-30), max(float(rads[tj]), 1e-30)
-            if ndf > 0.0 and cdk < float(ndf) * (ri + rj):
-                adjs[ti].add(tj)
-                adjs[tj].add(ti)
-            if cdk > 1.35 * (ri + rj):
-                continue
-            vi, vj = tv[ti], tv[tj]
-            dij = _triangle_closest_point_uv(ctrs[ti], vj[0], vj[1], vj[2])[2]
-            dji = _triangle_closest_point_uv(ctrs[tj], vi[0], vi[1], vi[2])[2]
-            for st, dt_, dc, rd, vd in (
-                (ti, tj, dij, rj, vj), (tj, ti, dji, ri, vi),
-            ):
-                dm = dc
-                if dc < 1.1 * rd:
-                    dm = min(dm, *(
-                        _triangle_closest_point_uv(pt, vd[0], vd[1], vd[2])[2]
-                        for pt in mesh.nodes[st * nq : (st + 1) * nq]
-                    ))
-                if dm < 0.45 * rd:
-                    adjs[st].add(dt_)
-                    nsp.add((st, dt_))
-            if float(np.dot(tn[ti], tn[tj])) < -0.5:
-                rl, dg = min(ri, rj), min(dij, dji)
-                if dg < 0.1 * rl:
-                    mgr = min(mgr, dg / rl)
-                    dc = ctrs[ti] - ctrs[tj]
-                    for tid, no, rc in ((ti, tn[tj], ri), (tj, tn[ti], rj)):
-                        off = (
-                            float(np.linalg.norm(dc - float(np.dot(dc, no)) * no))
-                            / rc
-                        )
-                        oppt[tid] = min(oppt.get(tid, float("inf")), off)
+    for tik, tjk, cdk in zip(ci, cj, cd, strict=True):
+        ti, tj = int(tik), int(tjk)
+        if tj in ts[ti]:
+            continue
+        ri, rj = max(float(rads[ti]), 1e-30), max(float(rads[tj]), 1e-30)
+        if ndf > 0.0 and cdk < float(ndf) * (ri + rj):
+            adjs[ti].add(tj)
+            adjs[tj].add(ti)
+        if cdk > 1.35 * (ri + rj):
+            continue
+        vi, vj = tv[ti], tv[tj]
+        dij = _triangle_closest_point_uv(ctrs[ti], vj[0], vj[1], vj[2])[2]
+        dji = _triangle_closest_point_uv(ctrs[tj], vi[0], vi[1], vi[2])[2]
+        for st, dt_, dc, rd, vd in ((ti, tj, dij, rj, vj), (tj, ti, dji, ri, vi)):
+            dm = min(dc, *(
+                _triangle_closest_point_uv(pt, vd[0], vd[1], vd[2])[2]
+                for pt in mesh.nodes[st * nq : (st + 1) * nq]
+            )) if dc < 1.1 * rd else dc
+            if dm < 0.45 * rd:
+                adjs[st].add(dt_)
+                nsp.add((st, dt_))
+        if float(np.dot(tn[ti], tn[tj])) < -0.5:
+            rl, dg = min(ri, rj), min(dij, dji)
+            if dg < 0.1 * rl:
+                mgr, dc = min(mgr, dg / rl), ctrs[ti] - ctrs[tj]
+                for tid, no, rc in ((ti, tn[tj], ri), (tj, tn[ti], rj)):
+                    off = float(np.linalg.norm(dc - float(np.dot(dc, no)) * no)) / rc
+                    oppt[tid] = min(oppt.get(tid, float("inf")), off)
     mm = float(np.median(list(oppt.values()))) if oppt else 0.0
     if mgr < 0.05 and mm > 0.15:
         warnings.warn(
@@ -180,11 +189,9 @@ def _init_tri_bie_blocks(
         xt, blk = mesh.nodes[ti * nq : (ti + 1) * nq], np.zeros((bs, bs), dtype=dt)
         for a, (ud, wd, ld) in enumerate(duffy):
             xs, ns, js = mesh.eval_curved_tri(ti, ud)
-            r = row_eval(xt[a : a + 1], xs, ns, js * wd, ld)
-            if nc == 1:
-                blk[a, :] = r
-            else:
-                blk[nc * a : nc * a + nc, :] = r
+            blk[a if nc == 1 else slice(nc * a, nc * a + nc), :] = row_eval(
+                xt[a : a + 1], xs, ns, js * wd, ld,
+            )
         sblks.append(blk)
     nadj, nsp, rads, mgr, mm = _detect_close_sheet_pairs_and_mismatch(
         mesh, [list(mesh.touching_neighbors[i]) for i in range(nt)], ndf,
@@ -192,16 +199,16 @@ def _init_tri_bie_blocks(
     adj_t = tuple(tuple(nb) for nb in nadj)
     pt = [ti for ti in range(nt) for _ in adj_t[ti]]
     ps = [tj for ti in range(nt) for tj in adj_t[ti]]
-    nblks: dict[tuple[int, int], np.ndarray] = {}
     on = near_c(pt, ps, hix, hin, hiw, lhi) if pt else None
-    if on is not None:
-        for pi in range(len(pt)):
-            nblks[(pt[pi], ps[pi])] = on[pi]
-    else:
-        for ti in range(nt):
-            xt = mesh.nodes[ti * nq : (ti + 1) * nq]
-            for tj in adj_t[ti]:
-                nblks[(ti, tj)] = near_py(xt, hix[tj], hin[tj], hiw[tj], lhi)
+    nblks: dict[tuple[int, int], np.ndarray] = (
+        {(pt[pi], ps[pi]): on[pi] for pi in range(len(pt))} if on is not None
+        else {
+            (ti, tj): near_py(
+                mesh.nodes[ti * nq : (ti + 1) * nq], hix[tj], hin[tj], hiw[tj], lhi,
+            )
+            for ti in range(nt) for tj in adj_t[ti]
+        }
+    )
     if nsp:
         tv = mesh.vertices[mesh.triangles]
         for ti, tj in sorted(nsp):
@@ -217,22 +224,19 @@ def _init_tri_bie_blocks(
                     us, vs, da, v0, v1, v2, n_r=12 if tg else 9, n_t=12 if tg else 8,
                 )
                 xs, ns, js = mesh.eval_curved_tri(tj, uvs)
-                r = row_eval(
+                blk[a if nc == 1 else slice(nc * a, nc * a + nc), :] = row_eval(
                     xt[a : a + 1], xs, ns, js * ws,
                     _triangle_lagrange_eval(mesh.ref_uv, uvs),
                 )
-                if nc == 1:
-                    blk[a, :] = r
-                else:
-                    blk[nc * a : nc * a + nc, :] = r
             nblks[(ti, tj)] = blk
     if symmetrize:
         sw = np.sqrt(np.maximum(dof_weights, 1e-30))
         isw = 1.0 / sw
         for ti, blk in enumerate(sblks):
             sl = slice(ti * bs, (ti + 1) * bs)
-            b_ = (sw[sl, None] * blk) * isw[None, sl]
-            sblks[ti] = (isw[sl, None] * (0.5 * (b_ + b_.T))) * sw[None, sl]
+            sblks[ti] = (
+                isw[sl, None] * _sym((sw[sl, None] * blk) * isw[None, sl])
+            ) * sw[None, sl]
         vis: set[tuple[int, int]] = set()
         for (ti, tj), bij in list(nblks.items()):
             if (ti, tj) in vis or (tj, ti) not in nblks:
@@ -248,26 +252,6 @@ def _init_tri_bie_blocks(
     return sblks, nblks, adj_t, mgr, mm
 
 
-def _build_tri_delta_bsr(
-    nt: int, adj: tuple[tuple[int, ...], ...], sblks: list[np.ndarray],
-    nblks: dict[tuple[int, int], np.ndarray],
-    sfn: Callable[[int, int], np.ndarray], bs: int, dt: Any,
-) -> sps.bsr_matrix:
-    tg, sr, bl = [], [], []
-    for ti in range(nt):
-        tg.append(ti)
-        sr.append(ti)
-        bl.append(sblks[ti] - sfn(ti, ti))
-        for tj in adj[ti]:
-            tg.append(ti)
-            sr.append(tj)
-            bl.append(nblks[(ti, tj)] - sfn(ti, tj))
-    return _build_bsr_from_box_pairs(
-        np.asarray(bl, dtype=dt), np.asarray(tg, np.int64),
-        np.asarray(sr, np.int64), nt, nt, bs, bs,
-    )
-
-
 def _patch_dense_near(
     mat: np.ndarray, nt: int, bs: int, adj: tuple[tuple[int, ...], ...],
     sblks: list[np.ndarray], nblks: dict[tuple[int, int], np.ndarray], alpha: Any,
@@ -281,7 +265,206 @@ def _patch_dense_near(
     return mat
 
 
-class TriangularSurfaceBIEOperator:
+class _TriangularBIEBase:
+    """Shared smooth/near-block assembly and MG builder for triangle BIEs."""
+
+    mesh: TriangularSurfaceMesh
+    spec: MultigridKernelSpec
+    alpha: Any
+    beta: Any
+    gamma: Any
+    is_complex: bool
+    dtype: np.dtype[Any]
+    n_nodes: int
+    n_triangles: int
+    n_q: int
+    matvec_backend: MatvecBackendMode
+    fmm_tol: float
+    symmetrize: bool
+    n_threads: int
+    self_blocks: list[np.ndarray]
+    near_blocks: dict[tuple[int, int], np.ndarray]
+    _near_adj: tuple[tuple[int, ...], ...]
+    min_close_sheet_gap_ratio: float
+    close_sheet_mesh_mismatch_ratio: float
+    element_offsets: np.ndarray
+    _delta_near_bsr: sps.bsr_matrix | None
+    _dense_mat: np.ndarray | None
+
+    def _init_tri_common(
+        self, mesh: TriangularSurfaceMesh, spec: MultigridKernelSpec, *,
+        is_vec: bool, alpha: complex | float, beta: complex | float,
+        gamma: complex | float, n_duffy_gl: int, near_subdiv_gl: int,
+        near_distance_factor: float, matvec_backend: MatvecBackendMode,
+        fmm_tol: float, symmetrize: bool, use_compiled_c: bool, n_threads: int,
+    ) -> None:
+        self.mesh, self.spec = mesh, spec
+        self.n_nodes, self.n_triangles, self.n_q = (
+            mesh.n_nodes, mesh.n_triangles, mesh.n_q,
+        )
+        self.matvec_backend, self.fmm_tol, self.n_threads = (
+            matvec_backend, float(fmm_tol), int(n_threads),
+        )
+        if is_vec:
+            self.alpha, self.beta, self.gamma = (
+                float(complex(alpha).real), float(complex(beta).real),
+                float(complex(gamma).real),
+            )
+            self.is_complex = False
+        else:
+            self.alpha, self.beta, self.gamma = (
+                complex(alpha), complex(beta), complex(gamma),
+            )
+            self.is_complex = bool(
+                spec.is_complex or self.alpha.imag or self.beta.imag
+                or self.gamma.imag
+            )
+        self.dtype = np.dtype(np.complex128 if self.is_complex else np.float64)
+        self.symmetrize = bool(symmetrize and not self.is_complex)
+        nc, bs = (3 if is_vec else 1), (3 if is_vec else 1) * self.n_q
+        dw = np.repeat(mesh.quad_weights, 3) if is_vec else mesh.quad_weights
+        can_c = use_compiled_c and self.n_triangles > 0 and (
+            is_vec or spec.family in _SCALAR_FAMILY_CODES
+        )
+        lib = _get_mg_compiled_lib() if can_c else None
+
+        def _ek(xt: np.ndarray, xs: np.ndarray, ns: np.ndarray) -> np.ndarray:
+            return _eval_smooth_pair(
+                xt, xs, ns, None, spec, self.beta, self.gamma, self.dtype,
+            )
+
+        def _nc(
+            pt: list[int], ps: list[int], hx: np.ndarray, hn: np.ndarray,
+            hw: np.ndarray, lh: np.ndarray,
+        ) -> np.ndarray | None:
+            if lib is None:
+                return None
+            on = np.empty((len(pt), bs, bs), dtype=self.dtype)
+            if is_vec:
+                is_st = spec.family == "stokes"
+                kw: dict[str, Any] = {
+                    "family_code": 0 if is_st else 1, "param": 0.0,
+                    "mu": float(spec.viscosity if is_st else spec.shear_modulus),
+                    "nu": float(spec.poisson_ratio), "a_inv": ainv9(None),
+                    "aniso_pref": 0.0, "beta": self.beta, "gamma": self.gamma,
+                }
+            else:
+                ai, ap = (
+                    _aniso_inv_and_pref(spec)
+                    if spec.family == "anisotropic_diffusion" else (None, 0.0)
+                )
+                kw = {
+                    "is_complex": self.is_complex,
+                    "family_code": _SCALAR_FAMILY_CODES[spec.family],
+                    "param": float(spec.param), "mu": 1.0, "nu": 0.0,
+                    "a_inv": ainv9(ai), "aniso_pref": float(ap),
+                    "beta": self.beta if self.is_complex else float(self.beta.real),
+                    "gamma": (
+                        self.gamma if self.is_complex else float(self.gamma.real)
+                    ),
+                }
+            lib.call(
+                "eval_vec_tri_near_pairs" if is_vec else "eval_tri_near_pairs",
+                n_threads=self.n_threads, k_tbl=OMG_BESSEL_K_TABLE,
+                pair_t=as_i64(pt), pair_s=as_i64(ps),
+                tgt_xyz=as_f64(mesh.nodes).reshape(self.n_triangles, self.n_q, 3),
+                hi_xyz=as_f64(hx), hi_nrm=as_f64(hn), hi_wts=as_f64(hw),
+                l_hi=as_f64(lh), out_flat=on.ravel(), **kw,
+            )
+            return on
+
+        row_fn: Any = (
+            (lambda xt, xs, ns, jw, lm: np.einsum(
+                "hij,hb->ibj", _ek(xt, xs, ns)[0] * jw[:, None, None], lm,
+            ).reshape(3, bs)) if is_vec
+            else (lambda xt, xs, ns, jw, ls: (_ek(xt, xs, ns)[0] * jw) @ ls)
+        )
+        near_fn: Any = (
+            (lambda xt, xs, ns, hw, lh: np.einsum(
+                "ahij,hb->aibj", _ek(xt, xs, ns) * hw[None, :, None, None], lh,
+            ).reshape(bs, bs)) if is_vec
+            else (lambda xt, xs, ns, hw, lh: (_ek(xt, xs, ns) * hw[None, :]) @ lh)
+        )
+        (
+            self.self_blocks, self.near_blocks, self._near_adj,
+            self.min_close_sheet_gap_ratio, self.close_sheet_mesh_mismatch_ratio,
+        ) = _init_tri_bie_blocks(
+            mesh, nc, self.dtype, n_duffy_gl, near_subdiv_gl, near_distance_factor,
+            dw, self.symmetrize, row_fn, near_fn, _nc,
+        )
+        self.element_offsets = (
+            np.arange(self.n_triangles + 1, dtype=np.int64) * self.n_q
+        )
+        self._dense_mat, self._delta_near_bsr = None, None
+
+    def _smooth_block(self, ti: int, tj: int) -> np.ndarray:
+        nq = self.n_q
+        si, sj = slice(ti * nq, (ti + 1) * nq), slice(tj * nq, (tj + 1) * nq)
+        return _eval_smooth_pair(
+            self.mesh.nodes[si], self.mesh.nodes[sj], self.mesh.normals[sj],
+            self.mesh.quad_weights[sj], self.spec, self.beta, self.gamma,
+            self.dtype,
+        )
+
+    def _build_delta_near_bsr(self) -> sps.bsr_matrix:
+        bs, nt = (3 if self.spec.is_vector else 1) * self.n_q, self.n_triangles
+        tg, sr, bl = [], [], []
+        for ti in range(nt):
+            tg.append(ti)
+            sr.append(ti)
+            bl.append(self.self_blocks[ti] - self._smooth_block(ti, ti))
+            for tj in self._near_adj[ti]:
+                tg.append(ti)
+                sr.append(tj)
+                bl.append(self.near_blocks[(ti, tj)] - self._smooth_block(ti, tj))
+        return _build_bsr_from_box_pairs(
+            np.asarray(bl, dtype=self.dtype), np.asarray(tg, np.int64),
+            np.asarray(sr, np.int64), nt, nt, bs, bs,
+        )
+
+    def matvec(self, x: np.ndarray, *, n_threads: int = 0) -> np.ndarray:
+        raise NotImplementedError
+
+    def build_multigrid(
+        self, config: OctreeMultigridConfig | None = None, *,
+        use_mesh_connectivity: bool = True,
+        surface_component_ids: np.ndarray | None = None,
+    ) -> OctreeBIEMultigrid:
+        """Build the mesh-generic :class:`OctreeBIEMultigrid` preconditioner."""
+        kw: dict[str, Any] = {
+            "nodes": self.mesh.nodes, "normals": self.mesh.normals,
+            "weights": self.mesh.quad_weights, "spec": self.spec,
+            "alpha": self.alpha, "beta": self.beta, "gamma": self.gamma,
+            "element_offsets": self.element_offsets,
+            "self_blocks": self.self_blocks, "near_blocks": self.near_blocks,
+            "config": config, "fine_matvec": self.matvec,
+            "delta_near_bsr": self._delta_near_bsr,
+            "element_neighbors": (
+                self.mesh.touching_neighbors if use_mesh_connectivity else None
+            ),
+        }
+        if self.spec.is_vector:
+            r1a = float(getattr(self, "rank1_normal_alpha", 0.0))
+            nsc = int(getattr(self, "n_surface_components", 1))
+            return OctreeBIEMultigrid.from_vector_element_operator(
+                **kw,
+                surface_component_ids=(
+                    getattr(self, "node_component_ids", None)
+                    if surface_component_ids is None and nsc > 1
+                    else surface_component_ids
+                ),
+                rank1_normal_alpha=r1a,
+                rank1_normal_vecs=(
+                    getattr(self, "_comp_normal_sw", None) if abs(r1a) > 0.0
+                    else None
+                ),
+            )
+        return OctreeBIEMultigrid.from_element_operator(
+            **kw, surface_component_ids=surface_component_ids,
+        )
+
+
+class TriangularSurfaceBIEOperator(_TriangularBIEBase):
     """High-order scalar BIE operator on an unstructured triangular mesh."""
 
     def __init__(
@@ -292,72 +475,13 @@ class TriangularSurfaceBIEOperator:
         matvec_backend: MatvecBackendMode = "auto", fmm_tol: float = 1e-8,
         symmetrize: bool = False, use_compiled_c: bool = True, n_threads: int = 0,
     ) -> None:
-        self.mesh, self.spec = mesh, spec
-        self.alpha, self.beta, self.gamma = (
-            complex(alpha), complex(beta), complex(gamma),
+        self._init_tri_common(
+            mesh, spec, is_vec=False, alpha=alpha, beta=beta, gamma=gamma,
+            n_duffy_gl=n_duffy_gl, near_subdiv_gl=near_subdiv_gl,
+            near_distance_factor=near_distance_factor,
+            matvec_backend=matvec_backend, fmm_tol=fmm_tol, symmetrize=symmetrize,
+            use_compiled_c=use_compiled_c, n_threads=n_threads,
         )
-        self.is_complex = bool(
-            spec.is_complex or self.alpha.imag or self.beta.imag or self.gamma.imag
-        )
-        self.dtype = np.dtype(np.complex128 if self.is_complex else np.float64)
-        self.n_nodes, self.n_triangles, self.n_q = (
-            mesh.n_nodes, mesh.n_triangles, mesh.n_q,
-        )
-        self.matvec_backend: MatvecBackendMode = matvec_backend
-        self.fmm_tol, self.n_threads = float(fmm_tol), int(n_threads)
-        self.symmetrize = bool(symmetrize and not self.is_complex)
-        bv: Any = self.beta if self.is_complex else float(self.beta.real)
-        gv: Any = self.gamma if self.is_complex else float(self.gamma.real)
-        lib = (
-            _get_mg_compiled_lib()
-            if (use_compiled_c and spec.family in _SCALAR_FAMILY_CODES
-                and self.n_triangles > 0) else None
-        )
-
-        def _ek(xt: np.ndarray, xs: np.ndarray, ns: np.ndarray) -> np.ndarray:
-            o = np.zeros((xt.shape[0], xs.shape[0]), dtype=self.dtype)
-            if abs(self.beta) > 0.0:
-                o += bv * eval_multigrid_dl_kernel(xt, xs, ns, spec)
-            if abs(self.gamma) > 0.0:
-                o += gv * eval_multigrid_sl_kernel(xt, xs, spec)
-            return o
-
-        def _nc(
-            pt: list[int], ps: list[int], hx: np.ndarray, hn: np.ndarray,
-            hw: np.ndarray, lh: np.ndarray,
-        ) -> np.ndarray | None:
-            if lib is None:
-                return None
-            ai, ap = (
-                _aniso_inv_and_pref(spec)
-                if spec.family == "anisotropic_diffusion" else (None, 0.0)
-            )
-            on = np.empty((len(pt), self.n_q, self.n_q), dtype=self.dtype)
-            lib.mg_eval_tri_near_pairs_f64(
-                _SCALAR_FAMILY_CODES[spec.family], float(spec.param), bv, gv,
-                len(pt), self.n_q, int(lh.shape[0]),
-                _mg_arr_i64(np.asarray(pt, np.int64)),
-                _mg_arr_i64(np.asarray(ps, np.int64)), _mg_arr_f64(mesh.nodes),
-                _mg_arr_f64(hx), _mg_arr_f64(hn), _mg_arr_f64(hw), _mg_arr_f64(lh),
-                _mg_arr_val(on, self.is_complex), self.n_threads,
-                a_inv=ai, aniso_pref=ap,
-            )
-            return on
-
-        (
-            self.self_blocks, self.near_blocks, self._near_adj,
-            self.min_close_sheet_gap_ratio, self.close_sheet_mesh_mismatch_ratio,
-        ) = _init_tri_bie_blocks(
-            mesh, 1, self.dtype, n_duffy_gl, near_subdiv_gl, near_distance_factor,
-            mesh.quad_weights, self.symmetrize,
-            lambda xt, xs, ns, jw, ls: (_ek(xt, xs, ns)[0] * jw) @ ls,
-            lambda xt, xs, ns, hw, lh: (_ek(xt, xs, ns) * hw[None, :]) @ lh, _nc,
-        )
-        self.element_offsets = (
-            np.arange(self.n_triangles + 1, dtype=np.int64) * self.n_q
-        )
-        self._dense_mat: np.ndarray | None = None
-        self._delta_near_bsr: sps.bsr_matrix | None = None
         self._fmm: AdaptiveNativeFMM | None = None
         self._x_c, self._y_c, self._z_c = (
             as_f64(mesh.nodes[:, k]) for k in range(3)
@@ -389,36 +513,15 @@ class TriangularSurfaceBIEOperator:
         ):
             av: Any = self.alpha if self.is_complex else float(self.alpha.real)
             self._dense_mat = _patch_dense_near(
-                _ek(mesh.nodes, mesh.nodes, mesh.normals)
-                * mesh.quad_weights[None, :],
+                _eval_smooth_pair(
+                    mesh.nodes, mesh.nodes, mesh.normals, mesh.quad_weights, spec,
+                    self.beta, self.gamma, self.dtype,
+                ),
                 self.n_triangles, self.n_q, self._near_adj,
                 self.self_blocks, self.near_blocks, av,
             )
         else:
             self._delta_near_bsr = self._build_delta_near_bsr()
-
-    def _smooth_block(self, ti: int, tj: int) -> np.ndarray:
-        nq = self.n_q
-        si, sj = slice(ti * nq, (ti + 1) * nq), slice(tj * nq, (tj + 1) * nq)
-        k = np.zeros((nq, nq), dtype=self.dtype)
-        if abs(self.beta) > 0.0:
-            bv: Any = self.beta if self.is_complex else float(self.beta.real)
-            k += bv * eval_multigrid_dl_kernel(
-                self.mesh.nodes[si], self.mesh.nodes[sj],
-                self.mesh.normals[sj], self.spec,
-            )
-        if abs(self.gamma) > 0.0:
-            gv: Any = self.gamma if self.is_complex else float(self.gamma.real)
-            k += gv * eval_multigrid_sl_kernel(
-                self.mesh.nodes[si], self.mesh.nodes[sj], self.spec,
-            )
-        return k * self.mesh.quad_weights[sj][None, :]
-
-    def _build_delta_near_bsr(self) -> sps.bsr_matrix:
-        return _build_tri_delta_bsr(
-            self.n_triangles, self._near_adj, self.self_blocks, self.near_blocks,
-            self._smooth_block, self.n_q, self.dtype,
-        )
 
     def matvec(self, x: np.ndarray, *, n_threads: int = 0) -> np.ndarray:
         """Apply ``(alpha I + beta D + gamma S) x`` on the triangular mesh."""
@@ -431,24 +534,23 @@ class TriangularSurfaceBIEOperator:
         if self._dense_mat is not None:
             return self._dense_mat @ vec
         av: Any = self.alpha if self.is_complex else float(self.alpha.real)
-        bv: Any = self.beta if self.is_complex else float(self.beta.real)
-        gv: Any = self.gamma if self.is_complex else float(self.gamma.real)
         sw = vec * self.mesh.quad_weights
         assert self._delta_near_bsr is not None
         if self._fmm is not None:
             sw64 = as_f64(sw)
-            chg = (
-                as_f64(float(self.gamma.real) * sw64)
-                if abs(self.gamma) > 0 else None
-            )
-            dip = (
-                as_f64((float(self.beta.real) * sw64[:, None] * self.mesh.normals).T)
-                if abs(self.beta) > 0 else None
-            )
-            return (
-                av * vec + self._fmm.evaluate(charges=chg, dipoles=dip, pg=1).pot
-                + (self._delta_near_bsr @ vec)
-            )
+            return av * vec + self._fmm.evaluate(
+                charges=(
+                    as_f64(float(self.gamma.real) * sw64)
+                    if abs(self.gamma) > 0 else None
+                ),
+                dipoles=(
+                    as_f64(
+                        (float(self.beta.real) * sw64[:, None]
+                         * self.mesh.normals).T
+                    ) if abs(self.beta) > 0 else None
+                ),
+                pg=1,
+            ).pot + (self._delta_near_bsr @ vec)
         can_fd, np_, nb = (
             self.spec.family in _FAST_FAMILY_TO_CODE, self._fd_n_p, self._fd_n_b,
         )
@@ -477,8 +579,8 @@ class TriangularSurfaceBIEOperator:
                 "far_direct_apply_helmholtz", "<f8",
                 parallel=(int(n_threads) != 1 and np_ >= 16),
             )(
-                sw_re=as_f64(sw.real).reshape(np_, nb),
-                sw_im=as_f64(sw.imag).reshape(np_, nb),
+                sw_re=as_f64(np.real(sw)).reshape(np_, nb),
+                sw_im=as_f64(np.imag(sw)).reshape(np_, nb),
                 beta_re=float(self.beta.real), beta_im=float(self.beta.imag),
                 gamma_re=float(self.gamma.real), gamma_im=float(self.gamma.imag),
                 out_re=ore, out_im=oim, **geom,
@@ -487,40 +589,15 @@ class TriangularSurfaceBIEOperator:
         else:
             out = av * vec
             for i0 in range(0, self.n_nodes, 512):
-                xt = self.mesh.nodes[i0 : i0 + 512]
-                if abs(self.beta) > 0.0:
-                    out[i0 : i0 + 512] += bv * (
-                        eval_multigrid_dl_kernel(
-                            xt, self.mesh.nodes, self.mesh.normals, self.spec,
-                        ) @ sw
-                    )
-                if abs(self.gamma) > 0.0:
-                    out[i0 : i0 + 512] += gv * (
-                        eval_multigrid_sl_kernel(xt, self.mesh.nodes, self.spec) @ sw
-                    )
+                out[i0 : i0 + 512] += _eval_smooth_pair(
+                    self.mesh.nodes[i0 : i0 + 512], self.mesh.nodes,
+                    self.mesh.normals, None, self.spec, self.beta, self.gamma,
+                    self.dtype,
+                ) @ sw
         return out + self._delta_near_bsr @ vec
 
-    def build_multigrid(
-        self, config: OctreeMultigridConfig | None = None, *,
-        use_mesh_connectivity: bool = True,
-        surface_component_ids: np.ndarray | None = None,
-    ) -> OctreeBIEMultigrid:
-        """Build the mesh-generic :class:`OctreeBIEMultigrid` preconditioner."""
-        return OctreeBIEMultigrid.from_element_operator(
-            nodes=self.mesh.nodes, normals=self.mesh.normals,
-            weights=self.mesh.quad_weights, spec=self.spec, alpha=self.alpha,
-            beta=self.beta, gamma=self.gamma, element_offsets=self.element_offsets,
-            self_blocks=self.self_blocks, near_blocks=self.near_blocks,
-            config=config, fine_matvec=self.matvec,
-            delta_near_bsr=self._delta_near_bsr,
-            element_neighbors=(
-                self.mesh.touching_neighbors if use_mesh_connectivity else None
-            ),
-            surface_component_ids=surface_component_ids,
-        )
 
-
-class TriangularVectorSurfaceBIEOperator:
+class TriangularVectorSurfaceBIEOperator(_TriangularBIEBase):
     """High-order 3D vector BIE operator on an unstructured triangular mesh."""
 
     def __init__(
@@ -536,62 +613,18 @@ class TriangularVectorSurfaceBIEOperator:
                 f"Vector BIE requires {sorted(_VECTOR_MG_FAMILIES)}, "
                 f"got {spec.family!r}"
             )
-        self.mesh, self.spec = mesh, spec
-        self.alpha, self.beta, self.gamma = float(alpha), float(beta), float(gamma)
         self.rank1_normal_alpha = float(rank1_normal_alpha)
-        self.is_complex, self.dtype = False, np.dtype(np.float64)
-        self.n_components, self.n_nodes = 3, mesh.n_nodes
-        self.n_dofs, self.n_triangles, self.n_q = (
-            3 * mesh.n_nodes, mesh.n_triangles, mesh.n_q,
-        )
-        self.matvec_backend: MatvecBackendMode = matvec_backend
-        self.fmm_tol, self.symmetrize = float(fmm_tol), bool(symmetrize)
-        self.use_compiled_c, self.n_threads = bool(use_compiled_c), int(n_threads)
+        self.n_components, self.n_dofs = 3, 3 * mesh.n_nodes
+        self.use_compiled_c = bool(use_compiled_c)
         self.dof_weights = np.repeat(mesh.quad_weights, 3)
-        n3, nt = 3 * self.n_q, self.n_triangles
-        lib = _get_mg_compiled_lib() if (use_compiled_c and nt > 0) else None
-
-        def _ek(xt: np.ndarray, xs: np.ndarray, ns: np.ndarray) -> np.ndarray:
-            o = np.zeros((xt.shape[0], xs.shape[0], 3, 3), dtype=np.float64)
-            if abs(self.beta) > 0.0:
-                o += self.beta * eval_multigrid_vec_dl_kernel(xt, xs, ns, spec)
-            if abs(self.gamma) > 0.0:
-                o += self.gamma * eval_multigrid_vec_sl_kernel(xt, xs, spec)
-            return o
-
-        def _nc(
-            pt: list[int], ps: list[int], hx: np.ndarray, hn: np.ndarray,
-            hw: np.ndarray, lh: np.ndarray,
-        ) -> np.ndarray | None:
-            if lib is None:
-                return None
-            on, is_st = np.empty((len(pt), n3, n3)), spec.family == "stokes"
-            mu = spec.viscosity if is_st else spec.shear_modulus
-            lib.mg_eval_vec_tri_near_pairs_f64(
-                0 if is_st else 1, float(mu), float(spec.poisson_ratio),
-                self.beta, self.gamma, len(pt), self.n_q, int(lh.shape[0]),
-                _mg_arr_i64(np.asarray(pt, np.int64)),
-                _mg_arr_i64(np.asarray(ps, np.int64)), _mg_arr_f64(mesh.nodes),
-                _mg_arr_f64(hx), _mg_arr_f64(hn), _mg_arr_f64(hw), _mg_arr_f64(lh),
-                _mg_arr_f64(on), self.n_threads,
-            )
-            return on
-
-        (
-            self.self_blocks, self.near_blocks, self._near_adj,
-            self.min_close_sheet_gap_ratio, self.close_sheet_mesh_mismatch_ratio,
-        ) = _init_tri_bie_blocks(
-            mesh, 3, self.dtype, n_duffy_gl, near_subdiv_gl, near_distance_factor,
-            self.dof_weights, self.symmetrize,
-            lambda xt, xs, ns, jw, lm: np.einsum(
-                "hij,hb->ibj", _ek(xt, xs, ns)[0] * jw[:, None, None], lm,
-            ).reshape(3, n3),
-            lambda xt, xs, ns, hw, lh: np.einsum(
-                "ahij,hb->aibj", _ek(xt, xs, ns) * hw[None, :, None, None], lh,
-            ).reshape(n3, n3),
-            _nc,
+        self._init_tri_common(
+            mesh, spec, is_vec=True, alpha=alpha, beta=beta, gamma=gamma,
+            n_duffy_gl=n_duffy_gl, near_subdiv_gl=near_subdiv_gl,
+            near_distance_factor=near_distance_factor,
+            matvec_backend=matvec_backend, fmm_tol=fmm_tol, symmetrize=symmetrize,
+            use_compiled_c=use_compiled_c, n_threads=n_threads,
         )
-        self.element_offsets = np.arange(nt + 1, dtype=np.int64) * self.n_q
+        nt, n3 = self.n_triangles, 3 * self.n_q
         comps = _connected_components_from_adj(nt, mesh.touching_neighbors)
         tc = np.empty(nt, dtype=np.int64)
         for cid, c in enumerate(comps):
@@ -601,20 +634,17 @@ class TriangularVectorSurfaceBIEOperator:
         self._comp_normal_t = np.zeros((len(comps), self.n_dofs))
         self._comp_normal_sw = np.zeros((len(comps), self.n_dofs))
         for cid in range(len(comps)):
-            m, nc_a = self.node_component_ids == cid, np.zeros((self.n_nodes, 3))
-            nc_a[m] = mesh.normals[m]
-            self._comp_normal_t[cid] = nc_a.reshape(self.n_dofs)
+            m = self.node_component_ids == cid
+            na = np.where(m[:, None], mesh.normals, 0.0)
+            self._comp_normal_t[cid] = na.reshape(self.n_dofs)
             self._comp_normal_sw[cid] = (
-                nc_a * mesh.quad_weights[:, None]
+                na * mesh.quad_weights[:, None]
             ).reshape(self.n_dofs)
         self._xyz_c, self._nrm_c = as_f64(mesh.nodes), as_f64(mesh.normals)
         self._delta_near_bsr = self._build_delta_near_bsr()
-        self._dense_mat: np.ndarray | None = None
         self._stokes_fmm: AdaptiveStokes3DFMM | None = None
-        if (
-            spec.family == "navier_elasticity"
-            and abs(self.beta) > 0.0 and abs(self.gamma) == 0.0
-        ):
+        if (spec.family == "navier_elasticity"
+                and abs(self.beta) > 0.0 and abs(self.gamma) == 0.0):
             dc = np.zeros((self.n_nodes, 3, 3))
             for cid in range(self.n_surface_components):
                 m = self.node_component_ids == cid
@@ -633,9 +663,8 @@ class TriangularVectorSurfaceBIEOperator:
                     dc[m, :, k] = tk[None, :] - rs[m]
             for ti, blk in enumerate(self.self_blocks):
                 for a in range(self.n_q):
-                    blk[3 * a : 3 * a + 3, 3 * a : 3 * a + 3] += dc[
-                        ti * self.n_q + a
-                    ]
+                    sl = slice(3 * a, 3 * a + 3)
+                    blk[sl, sl] += dc[ti * self.n_q + a]
             self._delta_near_bsr = self._build_delta_near_bsr()
         if matvec_backend == "fmm" and spec.family == "stokes":
             self._stokes_fmm = AdaptiveStokes3DFMM(
@@ -646,9 +675,10 @@ class TriangularVectorSurfaceBIEOperator:
             matvec_backend == "auto" and self.n_dofs <= 2400
         ):
             mat = _patch_dense_near(
-                (_ek(mesh.nodes, mesh.nodes, mesh.normals)
-                 * mesh.quad_weights[None, :, None, None])
-                .transpose(0, 2, 1, 3).reshape(self.n_dofs, self.n_dofs),
+                _eval_smooth_pair(
+                    mesh.nodes, mesh.nodes, mesh.normals, mesh.quad_weights, spec,
+                    self.beta, self.gamma, self.dtype,
+                ),
                 nt, n3, self._near_adj, self.self_blocks, self.near_blocks,
                 self.alpha,
             )
@@ -676,45 +706,12 @@ class TriangularVectorSurfaceBIEOperator:
         out = np.zeros(self.n_dofs)
         for i0 in range(0, self.n_nodes, 256):
             i1 = min(self.n_nodes, i0 + 256)
-            xt, acc = self.mesh.nodes[i0:i1], np.zeros((i1 - i0, 3))
-            if abs(beta) > 0.0:
-                acc += beta * np.einsum(
-                    "tsij,sj->ti", eval_multigrid_vec_dl_kernel(
-                        xt, self.mesh.nodes, self.mesh.normals, self.spec,
-                    ), sw_3,
-                )
-            if abs(gamma) > 0.0:
-                acc += gamma * np.einsum(
-                    "tsij,sj->ti", eval_multigrid_vec_sl_kernel(
-                        xt, self.mesh.nodes, self.spec,
-                    ), sw_3,
-                )
-            out[3 * i0 : 3 * i1] = acc.ravel()
+            k = _eval_smooth_pair(
+                self.mesh.nodes[i0:i1], self.mesh.nodes, self.mesh.normals, None,
+                self.spec, beta, gamma, self.dtype,
+            )
+            out[3 * i0 : 3 * i1] = np.einsum("tsij,sj->ti", k, sw_3).ravel()
         return out
-
-    def _smooth_block(self, ti: int, tj: int) -> np.ndarray:
-        nq, n3 = self.n_q, 3 * self.n_q
-        si, sj = slice(ti * nq, (ti + 1) * nq), slice(tj * nq, (tj + 1) * nq)
-        k = np.zeros((nq, nq, 3, 3))
-        if abs(self.beta) > 0.0:
-            k += self.beta * eval_multigrid_vec_dl_kernel(
-                self.mesh.nodes[si], self.mesh.nodes[sj],
-                self.mesh.normals[sj], self.spec,
-            )
-        if abs(self.gamma) > 0.0:
-            k += self.gamma * eval_multigrid_vec_sl_kernel(
-                self.mesh.nodes[si], self.mesh.nodes[sj], self.spec,
-            )
-        return (
-            (k * self.mesh.quad_weights[None, sj, None, None])
-            .transpose(0, 2, 1, 3).reshape(n3, n3)
-        )
-
-    def _build_delta_near_bsr(self) -> sps.bsr_matrix:
-        return _build_tri_delta_bsr(
-            self.n_triangles, self._near_adj, self.self_blocks, self.near_blocks,
-            self._smooth_block, 3 * self.n_q, np.float64,
-        )
 
     def matvec(self, x: np.ndarray, *, n_threads: int = 0) -> np.ndarray:
         """Apply ``(alpha I + beta D + gamma S + alpha_n N_1) x``."""
@@ -736,6 +733,7 @@ class TriangularVectorSurfaceBIEOperator:
                 sw3, beta=self.beta, gamma=self.gamma,
                 n_threads=int(n_threads) if n_threads > 0 else self.n_threads,
             )
+        assert self._delta_near_bsr is not None
         out = self.alpha * vec + of + (self._delta_near_bsr @ vec)
         if abs(self.rank1_normal_alpha) > 0.0:
             out = out + self.rank1_normal_alpha * (
@@ -743,32 +741,14 @@ class TriangularVectorSurfaceBIEOperator:
             )
         return out
 
-    def build_multigrid(
-        self, config: OctreeMultigridConfig | None = None, *,
-        use_mesh_connectivity: bool = True,
-        surface_component_ids: np.ndarray | None = None,
-    ) -> OctreeBIEMultigrid:
-        """Build the 3D vector :class:`OctreeBIEMultigrid` preconditioner."""
-        return OctreeBIEMultigrid.from_vector_element_operator(
-            nodes=self.mesh.nodes, normals=self.mesh.normals,
-            weights=self.mesh.quad_weights, spec=self.spec, alpha=self.alpha,
-            beta=self.beta, gamma=self.gamma, element_offsets=self.element_offsets,
-            self_blocks=self.self_blocks, near_blocks=self.near_blocks,
-            config=config, fine_matvec=self.matvec,
-            delta_near_bsr=self._delta_near_bsr,
-            element_neighbors=(
-                self.mesh.touching_neighbors if use_mesh_connectivity else None
-            ),
-            surface_component_ids=(
-                self.node_component_ids
-                if surface_component_ids is None and self.n_surface_components > 1
-                else surface_component_ids
-            ),
-            rank1_normal_alpha=self.rank1_normal_alpha,
-            rank1_normal_vecs=(
-                self._comp_normal_sw if abs(self.rank1_normal_alpha) > 0.0 else None
-            ),
-        )
+
+def _patch_lagrange_chart(
+    gl_x: np.ndarray, pg: np.ndarray, uq: np.ndarray, vq: np.ndarray, n_b: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    lu, du = lagrange_1d_val_deriv(gl_x, uq)
+    lv, dv = lagrange_1d_val_deriv(gl_x, vq)
+    cq, nq, jq = eval_intrinsic_patch_chart_batched(pg, lu, du, lv, dv)
+    return cq, nq, jq, (lu[:, :, None] * lv[:, None, :]).reshape(uq.size, n_b)
 
 
 class AnisotropicPatchBIEOperator:
@@ -805,10 +785,9 @@ class AnisotropicPatchBIEOperator:
                 float(un[a]), float(vn[a]), 0.0,
                 n_rad=n_polar_r, n_ang=n_polar_theta,
             )
-            lu, du = lagrange_1d_val_deriv(surface.gl_x, uq)
-            lv, dv = lagrange_1d_val_deriv(surface.gl_x, vq)
-            cq, nq, jq = eval_intrinsic_patch_chart_batched(pg, lu, du, lv, dv)
-            l2 = (lu[:, :, None] * lv[:, None, :]).reshape(uq.size, self.n_b)
+            cq, nq, jq, l2 = _patch_lagrange_chart(
+                surface.gl_x, pg, uq, vq, self.n_b,
+            )
             for p in range(self.n_panels):
                 kr = eval_multigrid_dl_kernel(
                     surface.panel_nodes[p, a : a + 1, :], cq[p], nq[p], self.spec,
@@ -816,10 +795,9 @@ class AnisotropicPatchBIEOperator:
                 self.self_blocks[p][a, :] = self.beta * ((kr * (jq[p] * wq)) @ l2)
         xu, wu = cached_leggauss(qu)
         guu, gvu = np.meshgrid(xu, xu, indexing="ij")
-        luh, duh = lagrange_1d_val_deriv(surface.gl_x, guu.ravel())
-        lvh, dvh = lagrange_1d_val_deriv(surface.gl_x, gvu.ravel())
-        ch, nh, jh = eval_intrinsic_patch_chart_batched(pg, luh, duh, lvh, dvh)
-        l2h = (luh[:, :, None] * lvh[:, None, :]).reshape(guu.size, self.n_b)
+        ch, nh, jh, l2h = _patch_lagrange_chart(
+            surface.gl_x, pg, guu.ravel(), gvu.ravel(), self.n_b,
+        )
         wh = jh * (wu[:, None] * wu[None, :]).ravel()[None, :]
         self.near_blocks = {
             (pi, pj): self.beta * (
@@ -839,8 +817,7 @@ class AnisotropicPatchBIEOperator:
                 ) * surface.quad_weights[None, :],
                 self.n_panels, self.n_b, surface.touching_neighbors,
                 self.self_blocks, self.near_blocks, self.alpha,
-            )
-            if self.n_nodes <= 4096 else None
+            ) if self.n_nodes <= 4096 else None
         )
 
     def matvec(self, x: np.ndarray) -> np.ndarray:
@@ -889,6 +866,15 @@ class AnisotropicPatchBIEOperator:
         )
 
 
+def _curl_w(
+    dpu: np.ndarray, dpv: np.ndarray, dxu: np.ndarray, dxv: np.ndarray,
+    w: np.ndarray,
+) -> np.ndarray:
+    return (
+        dpu[:, :, None] * dxv[:, None, :] - dpv[:, :, None] * dxu[:, None, :]
+    ) * w[:, None, None]
+
+
 def _eval_tri_surface_curl(
     mesh: TriangularSurfaceMesh, tids: list[int] | range,
     uv: np.ndarray, w: np.ndarray, fe_order: Literal[1, 2],
@@ -898,10 +884,7 @@ def _eval_tri_surface_curl(
     xyz, curl = np.empty((nt, nq, 3)), np.empty((nt, nq, nl, 3))
     for i, ti in enumerate(tids):
         x, _, _, dxu, dxv = _eval_curved_tri_with_tangents(mesh, ti, uv)
-        xyz[i] = x
-        curl[i] = (
-            dpu[:, :, None] * dxv[:, None, :] - dpv[:, :, None] * dxu[:, None, :]
-        ) * w[:, None, None]
+        xyz[i], curl[i] = x, _curl_w(dpu, dpv, dxu, dxv, w)
     return xyz, curl
 
 
@@ -909,15 +892,15 @@ def _eval_maue_pair_batch(
     pt: np.ndarray, ps: np.ndarray, xyz: np.ndarray, curl: np.ndarray,
     spec: MultigridKernelSpec, lib: Any | None, nt: int,
 ) -> np.ndarray:
-    np_, nq, nl = int(pt.size), int(xyz.shape[1]), int(curl.shape[2])
+    np_, nl = int(pt.size), int(curl.shape[2])
     out = np.zeros((np_, nl, nl))
     if np_ == 0:
         return out
     if lib is not None:
-        lib.mg_eval_maue_pairs_f64(
-            np_, nl, nq, nq, _mg_arr_i64(pt), _mg_arr_i64(ps), _mg_arr_f64(xyz),
-            _mg_arr_f64(curl), _mg_arr_f64(xyz), _mg_arr_f64(curl),
-            _mg_arr_f64(out), int(nt),
+        xc, cc = as_f64(xyz), as_f64(curl)
+        lib.call(
+            "eval_maue_pairs", n_threads=nt, pair_t=as_i64(pt), pair_s=as_i64(ps),
+            t_xyz=xc, t_curl=cc, s_xyz=xc, s_curl=cc, out_blocks=out,
         )
         return out
     for pi in range(np_):
@@ -948,31 +931,28 @@ class TriangularHypersingularBIEOperator:
         self.stab_alpha, self.is_complex = float(stab_alpha), False
         self.dtype = np.dtype(np.float64)
         self.spec = MultigridKernelSpec(family="laplace", dim=3, param=0.0)
-        self.n_triangles, self.n_loc = mesh.n_triangles, 3 if fe_order == 1 else 6
-        self.n_threads = int(n_threads)
-        nv = int(mesh.vertices.shape[0])
-        dc = [mesh.vertices[i].copy() for i in range(nv)]
-        nrm_l = [np.zeros(3) for _ in range(nv)]
-        edofs = np.empty((self.n_triangles, self.n_loc), dtype=np.int64)
-        emap: dict[tuple[int, int], int] = {}
+        nt, nl = mesh.n_triangles, 3 if fe_order == 1 else 6
+        self.n_triangles, self.n_loc, self.n_threads = nt, nl, int(n_threads)
+        dc = [mesh.vertices[i].copy() for i in range(int(mesh.vertices.shape[0]))]
+        nrm_l = [np.zeros(3) for _ in dc]
+        edofs, emap = np.empty((nt, nl), np.int64), {}
         rc = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         re = np.array([[0.5, 0.0], [0.5, 0.5], [0.0, 0.5]])
-        for ti in range(self.n_triangles):
+        for ti in range(nt):
             v0, v1, v2 = (int(v) for v in mesh.triangles[ti])
             edofs[ti, :3] = (v0, v1, v2)
-            _, nc, _ = mesh.eval_curved_tri(ti, rc)
+            nc = mesh.eval_curved_tri(ti, rc)[1]
             for k, v in enumerate((v0, v1, v2)):
                 nrm_l[v] += nc[k]
             if fe_order == 2:
                 xe, ne, _ = mesh.eval_curved_tri(ti, re)
                 for ek, (va, vb) in enumerate(((v0, v1), (v1, v2), (v2, v0))):
                     key = (va, vb) if va < vb else (vb, va)
-                    mid = emap.get(key)
-                    if mid is None:
-                        mid = len(dc)
-                        emap[key] = mid
+                    if key not in emap:
+                        emap[key] = len(dc)
                         dc.append(xe[ek].copy())
                         nrm_l.append(np.zeros(3))
+                    mid = emap[key]
                     nrm_l[mid] += ne[ek]
                     edofs[ti, 3 + ek] = mid
         self.elem_dofs, self.n_dofs = edofs, len(dc)
@@ -980,27 +960,20 @@ class TriangularHypersingularBIEOperator:
         self.dof_normals = na / np.maximum(
             np.linalg.norm(na, axis=1, keepdims=True), 1e-30,
         )
-
         quv, qw = _triangle_dunavant_rule(4)
-        self.n_qt = int(quv.shape[0])
-        self.n_quad = self.n_triangles * self.n_qt
+        self.n_qt, self.n_quad = int(quv.shape[0]), nt * int(quv.shape[0])
         phiq, dpuq, dpvq = _fe_triangle_basis_and_grad(quv, fe_order)
-        qxyz = np.empty((self.n_triangles, self.n_qt, 3))
-        qcurl = np.empty((self.n_triangles, self.n_qt, self.n_loc, 3))
-        mv = np.zeros(self.n_dofs)
-        mr, mc, mvl, cr, cc = [], [], [], [], []
+        qxyz = np.empty((nt, self.n_qt, 3))
+        qcurl = np.empty((nt, self.n_qt, nl, 3))
+        mv, mr, mc, mvl, cr, cc = np.zeros(self.n_dofs), [], [], [], [], []
         cv: tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]] = (
             [], [], [],
         )
-        for ti in range(self.n_triangles):
+        for ti in range(nt):
             xq, _, jq, dxu, dxv = _eval_curved_tri_with_tangents(mesh, ti, quv)
-            qxyz[ti] = xq
-            dt_ = edofs[ti]
-            cw = (
-                dpuq[:, :, None] * dxv[:, None, :]
-                - dpvq[:, :, None] * dxu[:, None, :]
-            ) * qw[:, None, None]
-            qcurl[ti], wq = cw, jq * qw
+            qxyz[ti], dt_, wq = xq, edofs[ti], jq * qw
+            cw = _curl_w(dpuq, dpvq, dxu, dxv, qw)
+            qcurl[ti] = cw
             mv[dt_] += phiq.T @ wq
             rr, cc_ = np.meshgrid(dt_, dt_, indexing="ij")
             mr.append(rr.ravel())
@@ -1015,29 +988,24 @@ class TriangularHypersingularBIEOperator:
             for a in range(3):
                 cv[a].append(cw[:, :, a].ravel())
         self.quad_nodes, self.mass_vec = qxyz.reshape(self.n_quad, 3), mv
-        self.mass_matrix = sps.coo_matrix(
-            (np.concatenate(mvl), (np.concatenate(mr), np.concatenate(mc))),
-            shape=(self.n_dofs, self.n_dofs),
-        ).tocsr()
+        self.mass_matrix = _coo_csr(
+            np.concatenate(mvl), np.concatenate(mr), np.concatenate(mc),
+            (self.n_dofs, self.n_dofs),
+        )
         n_c, c_lbl = sps.csgraph.connected_components(
             self.mass_matrix, directed=False,
         )
-        self.n_components = int(n_c)
-        self.component_labels = np.asarray(c_lbl, np.int64)
+        self.n_components, self.component_labels = int(n_c), np.asarray(c_lbl, int)
         self.stab_vecs = np.zeros((self.n_components, self.n_dofs))
         for cid in range(self.n_components):
             m = self.component_labels == cid
             self.stab_vecs[cid, m] = self.mass_vec[m]
         cra, cca = np.concatenate(cr), np.concatenate(cc)
         self.curl_mats: tuple[Any, Any, Any] = tuple(
-            sps.coo_matrix(
-                (np.concatenate(cv[a]), (cra, cca)),
-                shape=(self.n_quad, self.n_dofs),
-            ).tocsr()
+            _coo_csr(np.concatenate(cv[a]), cra, cca, (self.n_quad, self.n_dofs))
             for a in range(3)
         )  # type: ignore[assignment]
         self._curl_csc = tuple(m.tocsc() for m in self.curl_mats)
-
         dself = [
             (ud, wd, *_fe_triangle_basis_and_grad(ud, fe_order)[1:])
             for a in range(self.n_qt)
@@ -1045,43 +1013,28 @@ class TriangularHypersingularBIEOperator:
                 float(quv[a, 0]), float(quv[a, 1]), n_duffy_gl,
             )]
         ]
-        smaue = np.zeros((self.n_triangles, self.n_loc, self.n_loc))
-        for ti in range(self.n_triangles):
-            blk = np.zeros((self.n_loc, self.n_loc))
+        smaue = np.zeros((nt, nl, nl))
+        for ti in range(nt):
+            blk = np.zeros((nl, nl))
             for a, (ud, wd, du, dv) in enumerate(dself):
                 xs, _, _, dxu, dxv = _eval_curved_tri_with_tangents(mesh, ti, ud)
-                csd = (
-                    du[:, :, None] * dxv[:, None, :]
-                    - dv[:, :, None] * dxu[:, None, :]
-                ) * wd[:, None, None]
+                csd = _curl_w(du, dv, dxu, dxv, wd)
                 gr = eval_multigrid_sl_kernel(qxyz[ti, a : a + 1], xs, self.spec)[0]
                 blk += qcurl[ti, a] @ np.tensordot(gr, csd, axes=([0], [0])).T
-            smaue[ti] = 0.5 * (blk + blk.T)
-
+            smaue[ti] = _sym(blk)
         uvh, wh = _tri_tensor_gl_rule(near_subdiv_gl)
-        hxyz, hcurl = _eval_tri_surface_curl(
-            mesh, range(self.n_triangles), uvh, wh, fe_order,
-        )
-        adjs = [set(mesh.touching_neighbors[i]) for i in range(self.n_triangles)]
+        hxyz, hcurl = _eval_tri_surface_curl(mesh, range(nt), uvh, wh, fe_order)
+        adjs = [set(mesh.touching_neighbors[i]) for i in range(nt)]
         ts = [set(s) for s in adjs]
-        if near_distance_factor > 0.0 and self.n_triangles > 1:
-            tv = mesh.vertices[mesh.triangles]
-            ctrs = np.mean(tv, axis=1)
-            rads = np.max(np.linalg.norm(tv - ctrs[:, None, :], axis=2), axis=1)
-            cand = KDTree(ctrs).query_pairs(
-                r=float(near_distance_factor) * 2.0 * float(np.max(rads)),
-                output_type="ndarray",
-            )
-            if cand.size > 0:
-                ci, cj = cand[:, 0], cand[:, 1]
-                kp = np.linalg.norm(ctrs[ci] - ctrs[cj], axis=1) < float(
-                    near_distance_factor
-                ) * (rads[ci] + rads[cj])
-                for tik, tjk in zip(ci[kp], cj[kp], strict=True):
-                    adjs[int(tik)].add(int(tjk))
-                    adjs[int(tjk)].add(int(tik))
+        if near_distance_factor > 0.0 and nt > 1:
+            for tik, tjk in zip(
+                *_tri_close_candidates(mesh, float(near_distance_factor))[3:5],
+                strict=True,
+            ):
+                adjs[int(tik)].add(int(tjk))
+                adjs[int(tjk)].add(int(tik))
         ptl, psl, cptl, cpsl = [], [], [], []
-        for ti in range(self.n_triangles):
+        for ti in range(nt):
             for tj in sorted(adjs[ti]):
                 (ptl if tj in ts[ti] else cptl).append(ti)
                 (psl if tj in ts[ti] else cpsl).append(tj)
@@ -1105,9 +1058,9 @@ class TriangularHypersingularBIEOperator:
             ptl.extend(cptl)
             psl.extend(cpsl)
             cptl, cpsl = [], []
-            clex = clsm = np.zeros((0, self.n_loc, self.n_loc))
+            clex = clsm = np.zeros((0, nl, nl))
         pta, psa = np.asarray(ptl, np.int64), np.asarray(psl, np.int64)
-        sids = np.arange(self.n_triangles, dtype=np.int64)
+        sids = np.arange(nt, dtype=np.int64)
         nex_b = _eval_maue_pair_batch(
             pta, psa, hxyz, hcurl, self.spec, lib, self.n_threads,
         )
@@ -1119,7 +1072,7 @@ class TriangularHypersingularBIEOperator:
         )
         dr, dc_, dv, ev = [], [], [], []
         for ti, tj, eb, sb in (
-            *((t, t, smaue[t], ssm_b[t]) for t in range(self.n_triangles)),
+            *((t, t, smaue[t], ssm_b[t]) for t in range(nt)),
             *((ptl[p], psl[p], nex_b[p], nsm_b[p]) for p in range(len(ptl))),
             *((cptl[p], cpsl[p], clex[p], clsm[p]) for p in range(len(cptl))),
         ):
@@ -1128,20 +1081,19 @@ class TriangularHypersingularBIEOperator:
             dc_.append(cc_.ravel())
             dv.append((eb - sb).ravel())
             ev.append(eb.ravel())
-        rcat, ccat = np.concatenate(dr), np.concatenate(dc_)
-        dcsr = sps.coo_matrix(
-            (np.concatenate(dv), (rcat, ccat)), shape=(self.n_dofs, self.n_dofs),
-        ).tocsr()
-        self.delta_near_csr: sps.csr_matrix = (0.5 * (dcsr + dcsr.T)).tocsr()
-        nex = sps.coo_matrix(
-            (np.concatenate(ev), (rcat, ccat)), shape=(self.n_dofs, self.n_dofs),
-        ).tocsr()
+        rcat, ccat, sh_d = (
+            np.concatenate(dr), np.concatenate(dc_), (self.n_dofs, self.n_dofs),
+        )
+        self.delta_near_csr = _coo_csr(
+            np.concatenate(dv), rcat, ccat, sh_d, sym=True,
+        )
+        nex = _coo_csr(np.concatenate(ev), rcat, ccat, sh_d)
         if self.stab_alpha != 0.0:
             nex = (nex + sps.diags(
                 self.stab_alpha * np.sum(self.stab_vecs * self.stab_vecs, axis=0),
                 format="csr",
             )).tocsr()
-        self.near_exact_csr: sps.csr_matrix = (0.5 * (nex + nex.T)).tocsr()
+        self.near_exact_csr = (0.5 * (nex + nex.T)).tocsr()
         self._fmm: AdaptiveNativeFMM | None = None
         self._dense_mat: np.ndarray | None = None
         if matvec_backend == "fmm" or (
@@ -1161,7 +1113,7 @@ class TriangularHypersingularBIEOperator:
                 mat += ca.T @ ga @ ca
             if self.stab_alpha != 0.0:
                 mat += self.stab_alpha * (self.stab_vecs.T @ self.stab_vecs)
-            self._dense_mat = 0.5 * (mat + mat.T)
+            self._dense_mat = _sym(mat)
 
     def matvec(self, u: np.ndarray) -> np.ndarray:
         """Apply the strictly SPD stabilized hypersingular operator :math:`N u`."""

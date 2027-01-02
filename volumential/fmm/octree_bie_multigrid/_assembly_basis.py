@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,6 +26,7 @@ from volumential.fmm.octree_bie_multigrid.kernels import (
     _eval_vec_list2_blocks_batched,
     _rank_revealing_orthonormal_basis,
     _safe_spd_cholesky_factor,
+    _sym,
     _symmetrize_box_pair_blocks,
 )
 from volumential.fmm.octree_bie_multigrid.topology import (
@@ -45,13 +47,12 @@ from volumential.fmm.octree_bie_multigrid.topology import (
     _unique_grid_vertex_keys,
     _unit_normals,
 )
-from volumential.fmm.octree_bie_multigrid.types import _mg_arr_i32, _mg_arr_i64
 from volumential.kernels.special_functions import (
     build_legendre_child_to_parent_shifts as _build_child_to_parent_shifts,
     eval_orthonormal_legendre_basis as _eval_legendre_poly_basis,
     total_degree_multi_indices as _total_degree_multi_indices,
 )
-from volumential.tree.occupied import BoxTreeLevel, OccupiedBoxTree
+from volumential.tree.occupied import OccupiedBoxTree
 
 
 def _dof_perm(tree: OccupiedBoxTree, nc: int) -> np.ndarray:
@@ -59,6 +60,29 @@ def _dof_perm(tree: OccupiedBoxTree, nc: int) -> np.ndarray:
         return tree.perm
     return as_i64(
         (nc * tree.perm[:, None] + np.arange(nc, dtype=np.int64)).ravel()
+    )
+
+
+def _dof_scale(arr: np.ndarray, nc: int) -> np.ndarray:
+    return arr if nc == 1 else np.repeat(arr, nc)
+
+
+def _pack_padded(
+    items: Sequence[np.ndarray], shape: tuple[int, ...], dt: Any = np.float64,
+) -> np.ndarray:
+    out = np.zeros(shape, dtype=dt)
+    for b, x in enumerate(items):
+        if x.size > 0:
+            out[(b, *(slice(0, s) for s in x.shape))] = x
+    return out
+
+
+def _sym_pair_blks(
+    st: SimpleNamespace, tgt: np.ndarray, src: np.ndarray, blks: np.ndarray,
+) -> np.ndarray:
+    return _symmetrize_box_pair_blocks(
+        tgt, src, blks, in_place=True,
+        use_compiled_c=st.config.use_compiled_c, n_threads=st.config.n_threads,
     )
 
 
@@ -82,8 +106,7 @@ def _merge_child_sheet_meta(
     cm = entries[int(grp[0])][5].comp_id if grp.size > 0 else -1
     for ei in grp:
         sh = entries[int(ei)][5]
-        na += sh.w_sum * sh.mean_nrm
-        wa += sh.w_sum
+        na, wa = na + sh.w_sum * sh.mean_nrm, wa + sh.w_sum
         eu.update(sh.elem_ids)
         bc.update(sh.boundary_elem_ids or sh.elem_ids)
         if sh.node_idx is not None:
@@ -126,20 +149,37 @@ def _assemble_block_q(
     return out
 
 
-def _eval_vec_l2_at_level(
-    st: SimpleNamespace, lev: int, tgts: np.ndarray, srcs: np.ndarray,
+def _eval_l2_at_level(
+    st: SimpleNamespace, lev: int, tgts: np.ndarray, srcs: np.ndarray, *,
+    use_c: bool | None = None,
 ) -> np.ndarray:
-    return _eval_vec_list2_blocks_batched(
+    uc = st.config.use_compiled_c if use_c is None else use_c
+    nt = st.config.n_threads if use_c is None else 0
+    r1 = None if st.r1_levels is None else st.r1_levels[lev]
+    if st.is_vec:
+        return _eval_vec_list2_blocks_batched(
+            st.skel_coords_levels[lev], st.mono_levels[lev],
+            st.mono_src_levels[lev], st.dip_levels[lev], tgts, srcs, st.spec,
+            float(complex(st.beta).real), float(complex(st.gamma).real),
+            vec_mono_tgt=(
+                None if st.vec_mono_levels is None else st.vec_mono_levels[lev]
+            ),
+            vec_mono_src=(
+                None if st.vec_mono_src_levels is None
+                else st.vec_mono_src_levels[lev]
+            ),
+            rank1_vec_levels=r1, rank1_alpha=st.rank1_stab_alpha,
+            use_compiled_c=uc, n_threads=nt,
+        )
+    return _eval_list2_blocks_batched(
         st.skel_coords_levels[lev], st.mono_levels[lev], st.mono_src_levels[lev],
-        st.dip_levels[lev], tgts, srcs, st.spec,
-        float(complex(st.beta).real), float(complex(st.gamma).real),
-        vec_mono_tgt=None if st.vec_mono_levels is None else st.vec_mono_levels[lev],
-        vec_mono_src=(
-            None if st.vec_mono_src_levels is None else st.vec_mono_src_levels[lev]
+        st.dip_levels[lev], tgts, srcs, st.spec, complex(st.beta),
+        complex(st.gamma), st.dt,
+        hypersingular_curl_m=(
+            None if st.curl_levels is None else st.curl_levels[lev]
         ),
-        rank1_vec_levels=None if st.r1_levels is None else st.r1_levels[lev],
-        rank1_alpha=st.rank1_stab_alpha,
-        use_compiled_c=st.config.use_compiled_c, n_threads=st.config.n_threads,
+        rank1_vec_levels=r1, rank1_alpha=st.rank1_stab_alpha,
+        use_compiled_c=uc, n_threads=nt,
     )
 
 
@@ -149,8 +189,7 @@ def _energy_orthonormalize_level(
     tl, rks = st.tree.levels[lev], st.ranks_list[lev]
     nb = tl.n_boxes
     didx = {
-        int(tl.list1_tgt[k]): k
-        for k in range(tl.n_list1_pairs)
+        int(tl.list1_tgt[k]): k for k in range(tl.n_list1_pairs)
         if int(tl.list1_tgt[k]) == int(tl.list1_src[k])
     }
     ll, cl = [], []
@@ -171,32 +210,21 @@ def _energy_orthonormalize_level(
         else:
             assert tc is not None and cptr is not None and cids is not None
             for i in range(int(cptr[b]), int(cptr[b + 1])):
-                cid = int(cids[i])
-                rc = int(st.ranks_list[lev - 1][cid])
+                cid, rc = int(cids[i]), int(st.ranks_list[lev - 1][int(cids[i])])
                 if rc > 0:
                     tc[cid, :rb, :rc] = cb @ tc[cid, :rb, :rc]
         sb = int(st.skel_counts_list[lev][b])
         if st.is_vec:
-            for ci in range(st.n_comp):
-                st.vec_mono_levels[lev][b, ci, :rb, :sb] = (
-                    cb @ st.vec_mono_levels[lev][b, ci, :rb, :sb]
-                )
-                st.vec_mono_src_levels[lev][b, ci, :rb, :sb] = (
-                    cb @ st.vec_mono_src_levels[lev][b, ci, :rb, :sb]
-                )
+            for arr in (st.vec_mono_levels[lev], st.vec_mono_src_levels[lev]):
+                for ci in range(st.n_comp):
+                    arr[b, ci, :rb, :sb] = cb @ arr[b, ci, :rb, :sb]
         else:
-            st.mono_levels[lev][b, :rb, :sb] = cb @ st.mono_levels[lev][b, :rb, :sb]
-            st.mono_src_levels[lev][b, :rb, :sb] = (
-                cb @ st.mono_src_levels[lev][b, :rb, :sb]
-            )
-            for a in range(st.dim):
-                st.dip_levels[lev][b, a, :rb, :sb] = (
-                    cb @ st.dip_levels[lev][b, a, :rb, :sb]
-                )
-                if st.curl_levels is not None:
-                    st.curl_levels[lev][b, a, :rb, :sb] = (
-                        cb @ st.curl_levels[lev][b, a, :rb, :sb]
-                    )
+            for arr in (st.mono_levels[lev], st.mono_src_levels[lev]):
+                arr[b, :rb, :sb] = cb @ arr[b, :rb, :sb]
+            for arr in (st.dip_levels[lev], st.curl_levels[lev] if st.curl_levels else None):  # noqa: E501
+                if arr is not None:
+                    for a in range(st.dim):
+                        arr[b, a, :rb, :sb] = cb @ arr[b, a, :rb, :sb]
         if st.r1_levels is not None:
             st.r1_levels[lev][b, :, :rb] = st.r1_levels[lev][b, :, :rb] @ cb.T
     if lev > 0 and tc is not None:
@@ -206,12 +234,9 @@ def _energy_orthonormalize_level(
         rt, rs = int(rks[bt]), int(rks[bs])
         if rt > 0 and rs > 0:
             be = cl[bt] @ l1_blks[kp, :rt, :rs] @ cl[bs].T
-            l1_blks[kp, :rt, :rs] = 0.5 * (be + be.T) if bt == bs else be
+            l1_blks[kp, :rt, :rs] = _sym(be) if bt == bs else be
     if st.sym_enforce:
-        l1_blks = _symmetrize_box_pair_blocks(
-            tl.list1_tgt, tl.list1_src, l1_blks, in_place=True,
-            use_compiled_c=st.config.use_compiled_c, n_threads=st.config.n_threads,
-        )
+        l1_blks = _sym_pair_blks(st, tl.list1_tgt, tl.list1_src, l1_blks)
     if lev + 1 < st.n_eff_levels and st.transfer_levels[lev + 1] is not None:
         tn, pof = st.transfer_levels[lev + 1].copy(), tl.parent_of
         assert pof is not None
@@ -248,12 +273,97 @@ def _galerkin_upward_compiled(
         k2(cs_idx=csr, g_idx=gr, tmp_in=tmp, t_mat=tmc, p_l1=or_)
 
     if np.iscomplexobj(pl1):
-        ore, oim = as_f64(pl1.real), as_f64(pl1.imag)
-        _run(as_f64(cb.real), ore)
-        _run(as_f64(cb.imag), oim)
+        ore, oim = as_f64(np.real(pl1)), as_f64(np.imag(pl1))
+        _run(as_f64(np.real(cb)), ore)
+        _run(as_f64(np.imag(cb)), oim)
         pl1[...] = ore + 1j * oim
     else:
         _run(as_f64(cb), pl1)
+
+
+def _leaf_sheet_specs(
+    b: int, s0: int, s1: int, xb: np.ndarray, nbl: np.ndarray | None,
+    ob: np.ndarray, h0: float, *, do_ss: bool, sh_mode: str, has_ea: bool,
+    has_na: bool, has_ma: bool, has_cid: bool, st: SimpleNamespace,
+    enbrs: Any, bfs: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+) -> list[tuple[np.ndarray, frozenset[int], frozenset[int] | None,
+                int, float, float]]:
+    cfg, nloc = st.config, s1 - s0
+    if not (do_ss and nloc >= 2):
+        ea = (
+            frozenset(int(st.node_elem[i]) for i in ob)
+            if (has_ea and st.node_elem is not None)
+            else (frozenset(int(i) for i in ob) if has_na else frozenset())
+        )
+        ca = int(st.surface_component_ids[ob[0]]) if (has_cid and nloc > 0) else -1
+        return [(np.arange(nloc, dtype=np.int64), ea, None, ca, 0.25 * h0, math.inf)]
+    if sh_mode == "normal":
+        assert nbl is not None
+        return [
+            (g, frozenset(), None, -1, 0.0, math.inf)
+            for g in _partition_normal_sheets(
+                nbl, threshold=cfg.sheet_normal_threshold,
+                max_splits=cfg.max_sheet_splits,
+            )
+        ]
+    if has_ma and bfs is not None:
+        bfs_sh, bfs_ns, bfs_bd = bfs
+        sib, bdb, nsb = bfs_sh[s0:s1], bfs_bd[s0:s1], int(bfs_ns[b])
+        unb = None if nbl is None else _unit_normals(nbl)
+        eof = st.node_elem[ob] if (has_ea and st.node_elem is not None) else ob
+        specs: list[Any] = []
+        for sid in range(nsb):
+            pa = (
+                np.arange(nloc, dtype=np.int64) if nsb == 1
+                else np.nonzero(sib == sid)[0].astype(np.int64)
+            )
+            if pa.size == 0:
+                continue
+            cs = int(st.surface_component_ids[ob[int(pa[0])]]) if has_cid else -1
+            sgl = _refine_component_normal_wrap(
+                pa, unb, normal_threshold=cfg.sheet_normal_threshold,
+                max_splits=cfg.max_sheet_splits,
+            )
+            if len(sgl) == 1:
+                specs.append((
+                    pa, frozenset(eof[pa].tolist()),
+                    frozenset(eof[pa[bdb[pa] != 0]].tolist()), cs, 0.0, math.inf,
+                ))
+            else:
+                specs.extend(
+                    (sg, frozenset(eof[sg].tolist()), None, cs, 0.0, math.inf)
+                    for sg in sgl
+                )
+        if len(specs) > 1:
+            specs.sort(key=lambda it: int(it[0][0]) if it[0].size > 0 else -1)
+        return specs
+    if has_ma or has_cid:
+        tgrps = _partition_mesh_topology_sheets(
+            ob, nbl, node_elem=st.node_elem,
+            element_neighbors=enbrs if has_ea else None, elem_normals=None,
+            node_neighbors=enbrs if has_na else None,
+            surface_component_ids=st.surface_component_ids,
+            crease_cos=cfg.sheet_crease_cos,
+            normal_threshold=cfg.sheet_normal_threshold,
+            max_splits=cfg.max_sheet_splits,
+        )
+        if (not has_ma) and (nbl is not None):
+            out = []
+            for gc, ec, cc in tgrps:
+                sgl, spc, capc = _partition_point_cloud_6d_sheets(
+                    xb[gc], nbl[gc], h0, cos_tol=cfg.sheet_crease_cos,
+                    normal_threshold=cfg.sheet_normal_threshold,
+                    max_splits=cfg.max_sheet_splits,
+                )
+                out.extend((gc[sg], ec, None, cc, spc, capc) for sg in sgl)
+            return out
+        return [(gc, ec, None, cc, 0.0, math.inf) for gc, ec, cc in tgrps]
+    assert nbl is not None
+    pcg, spb, capb = _partition_point_cloud_6d_sheets(
+        xb, nbl, h0, cos_tol=cfg.sheet_crease_cos,
+        normal_threshold=cfg.sheet_normal_threshold, max_splits=cfg.max_sheet_splits,
+    )
+    return [(g, frozenset(), None, -1, spb, capb) for g in pcg]
 
 
 def _stage0_and_1a(st: SimpleNamespace) -> None:
@@ -302,7 +412,7 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
     dp = _dof_perm(tree, nc)
     dls = tree.leaf_starts if nc == 1 else as_i64(nc * tree.leaf_starts)
     dle = tree.leaf_ends if nc == 1 else as_i64(nc * tree.leaf_ends)
-    dsw = sw_p if nc == 1 else np.repeat(sw_p, nc)
+    dsw = _dof_scale(sw_p, nc)
 
     enbrs: Sequence[Sequence[int]] | None = None
     en_ip = en_ix = sflags = None
@@ -313,16 +423,14 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
             rn = (
                 _compute_element_normals(
                     st.node_elem, nrms, wts, len(st.element_neighbors),
-                )
-                if nrms is not None else None
+                ) if nrms is not None else None
             )
             enbrs, en_ip, en_ix = _prefilter_entity_neighbors_csr(
                 st.element_neighbors, rn, cfg.sheet_crease_cos,
             )
             bon = np.empty(nn, np.int64)
             for bi in range(tree.levels[0].n_boxes):
-                sl_b = slice(int(tree.leaf_starts[bi]), int(tree.leaf_ends[bi]))
-                bon[tree.perm[sl_b]] = bi
+                bon[tree.perm[int(tree.leaf_starts[bi]) : int(tree.leaf_ends[bi])]] = bi  # noqa: E501
             nel = len(st.element_neighbors)
             mb, xb = np.full(nel, nn + 1, np.int64), np.full(nel, -1, np.int64)
             np.minimum.at(mb, st.node_elem, bon)
@@ -337,25 +445,45 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
                 cfg.sheet_crease_cos,
             )
 
-    bfs_sh = bfs_ns = bfs_bd = None
+    bfs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     if (do_ss and sh_mode == "topology" and has_ma
             and en_ip is not None and en_ix is not None and cfg.use_compiled_c):
         lib_b = _get_mg_compiled_lib()
-        if lib_b is not None:
-            bfs_sh = np.empty(nn, np.int32)
-            bfs_ns = np.empty(tree.levels[0].n_boxes, np.int32)
-            bfs_bd = np.empty(nn, np.int32)
+        if lib_b is not None and nn > 0 and int(en_ip.size) > 1:
+            nent = int(en_ip.size) - 1
+            bsh, bns, bbd = (
+                np.empty(nn, np.int32),
+                np.empty(tree.levels[0].n_boxes, np.int32),
+                np.empty(nn, np.int32),
+            )
+            perm_c = as_i64(tree.perm)
             nec = as_i64(st.node_elem) if has_ea else None
             cidc = as_i64(st.surface_component_ids) if has_cid else None
             sf32 = as_i32(sflags) if sflags is not None else None
-            lib_b.mg_batched_leaf_topo_bfs_i32(
-                int(tree.levels[0].n_boxes), int(en_ip.size) - 1,
-                int(nec is not None), int(cidc is not None), int(sf32 is not None),
-                _mg_arr_i64(tree.leaf_starts), _mg_arr_i64(tree.leaf_ends),
-                _mg_arr_i64(tree.perm), _mg_arr_i32(en_ip), _mg_arr_i32(en_ix),
-                _mg_arr_i64(nec), _mg_arr_i64(cidc), _mg_arr_i32(sf32),
-                _mg_arr_i32(bfs_sh), _mg_arr_i32(bfs_ns), _mg_arr_i32(bfs_bd),
+            ws_e = np.zeros(nent, np.int32)
+            lib_b.call(
+                "batched_leaf_topo_bfs",
+                has_node_elem=int(nec is not None),
+                has_comp_ids=int(cidc is not None),
+                has_straddling=int(sf32 is not None),
+                leaf_starts=as_i64(tree.leaf_starts),
+                leaf_ends=as_i64(tree.leaf_ends), perm=perm_c,
+                nbr_indptr=as_i32(en_ip),
+                nbr_indices=(
+                    as_i32(en_ix) if en_ix.size > 0 else np.zeros(1, np.int32)
+                ),
+                node_elem=nec if nec is not None else perm_c,
+                comp_ids=cidc if cidc is not None else perm_c,
+                straddling_flags=(
+                    sf32 if sf32 is not None else np.zeros(nent, np.int32)
+                ),
+                stamp=ws_e, ent_label=np.empty(nent, np.int32),
+                ent_comp=np.empty(nent, np.int32),
+                bfs_queue=np.empty(nent, np.int32),
+                loc_ents=np.empty(nent, np.int32),
+                out_sheet_id=bsh, out_leaf_n_sheets=bns, out_is_boundary=bbd,
             )
+            bfs = (bsh, bns, bbd)
 
     t_b0, l0t = time.perf_counter(), tree.levels[0]
     nl, h0 = l0t.n_boxes, float(l0t.box_extent)
@@ -385,102 +513,12 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
     for b in range(nl):
         s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
         nloc, xb, swb, wb = s1 - s0, pts_p[s0:s1], sw_p[s0:s1], wts_p[s0:s1]
-        nbl, ob = (None if nrms_p is None else nrms_p[s0:s1]), tree.perm[s0:s1]
-        specs: list[tuple[np.ndarray, frozenset[int], frozenset[int] | None,
-                          int, float, float]] = []
-        if do_ss and nloc >= 2:
-            if sh_mode == "normal":
-                assert nbl is not None
-                specs = [
-                    (g, frozenset(), None, -1, 0.0, math.inf)
-                    for g in _partition_normal_sheets(
-                        nbl, threshold=cfg.sheet_normal_threshold,
-                        max_splits=cfg.max_sheet_splits,
-                    )
-                ]
-            elif (has_ma and bfs_sh is not None and bfs_ns is not None
-                  and bfs_bd is not None):
-                sib, bdb, nsb = bfs_sh[s0:s1], bfs_bd[s0:s1], int(bfs_ns[b])
-                unb = None if nbl is None else _unit_normals(nbl)
-                eof = (
-                    st.node_elem[ob]
-                    if (has_ea and st.node_elem is not None) else ob
-                )
-                for sid in range(nsb):
-                    pa = (
-                        np.arange(nloc, dtype=np.int64) if nsb == 1
-                        else np.nonzero(sib == sid)[0].astype(np.int64)
-                    )
-                    if pa.size == 0:
-                        continue
-                    cs = (
-                        int(st.surface_component_ids[ob[int(pa[0])]])
-                        if has_cid else -1
-                    )
-                    sg_l = _refine_component_normal_wrap(
-                        pa, unb, normal_threshold=cfg.sheet_normal_threshold,
-                        max_splits=cfg.max_sheet_splits,
-                    )
-                    if len(sg_l) == 1:
-                        specs.append((
-                            pa, frozenset(eof[pa].tolist()),
-                            frozenset(eof[pa[bdb[pa] != 0]].tolist()),
-                            cs, 0.0, math.inf,
-                        ))
-                    else:
-                        specs.extend(
-                            (sg, frozenset(eof[sg].tolist()), None, cs, 0.0,
-                             math.inf)
-                            for sg in sg_l
-                        )
-                if len(specs) > 1:
-                    specs.sort(
-                        key=lambda it: int(it[0][0]) if it[0].size > 0 else -1,
-                    )
-            elif has_ma or has_cid:
-                tgrps = _partition_mesh_topology_sheets(
-                    ob, nbl, node_elem=st.node_elem,
-                    element_neighbors=enbrs if has_ea else None, elem_normals=None,
-                    node_neighbors=enbrs if has_na else None,
-                    surface_component_ids=st.surface_component_ids,
-                    crease_cos=cfg.sheet_crease_cos,
-                    normal_threshold=cfg.sheet_normal_threshold,
-                    max_splits=cfg.max_sheet_splits,
-                )
-                if (not has_ma) and (nbl is not None):
-                    for gc, ec, cc in tgrps:
-                        sgl, spc, capc = _partition_point_cloud_6d_sheets(
-                            xb[gc], nbl[gc], h0, cos_tol=cfg.sheet_crease_cos,
-                            normal_threshold=cfg.sheet_normal_threshold,
-                            max_splits=cfg.max_sheet_splits,
-                        )
-                        specs.extend((gc[sg], ec, None, cc, spc, capc) for sg in sgl)
-                else:
-                    specs = [
-                        (gc, ec, None, cc, 0.0, math.inf) for gc, ec, cc in tgrps
-                    ]
-            else:
-                assert nbl is not None
-                pcg, spb, capb = _partition_point_cloud_6d_sheets(
-                    xb, nbl, h0, cos_tol=cfg.sheet_crease_cos,
-                    normal_threshold=cfg.sheet_normal_threshold,
-                    max_splits=cfg.max_sheet_splits,
-                )
-                specs = [(g, frozenset(), None, -1, spb, capb) for g in pcg]
-        else:
-            ea = (
-                frozenset(int(st.node_elem[i]) for i in ob)
-                if (has_ea and st.node_elem is not None)
-                else (frozenset(int(i) for i in ob) if has_na else frozenset())
-            )
-            ca = (
-                int(st.surface_component_ids[ob[0]])
-                if (has_cid and nloc > 0) else -1
-            )
-            specs = [
-                (np.arange(nloc, dtype=np.int64), ea, None, ca, 0.25 * h0, math.inf)
-            ]
-
+        nbl = None if nrms_p is None else nrms_p[s0:s1]
+        specs = _leaf_sheet_specs(
+            b, s0, s1, xb, nbl, tree.perm[s0:s1], h0, do_ss=do_ss, sh_mode=sh_mode,
+            has_ea=has_ea, has_na=has_na, has_ma=has_ma, has_cid=has_cid, st=st,
+            enbrs=enbrs, bfs=bfs,
+        )
         if use_hat:
             blo = torig + l0t.grid_coords[b].astype(np.float64) * h0
             qt = _eval_trilinear_local_basis((xb - blo[None, :]) / h0, dim)
@@ -513,8 +551,7 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
                     s0, wb, nbl,
                 ))
                 cc_ += rg
-            qb_sc = _assemble_block_q(nloc, qp, mul, cc_)
-            kb = len(bsh)
+            qb_sc, kb = _assemble_block_q(nloc, qp, mul, cc_), len(bsh)
         cur_sh.append(bsh)
         qb = qb_sc if nc == 1 else as_f64(np.kron(qb_sc, eye_c))
         lmax_k, lk_cnt[kb] = max(lmax_k, kb), lk_cnt.get(kb, 0) + 1
@@ -522,23 +559,23 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
         lq_sc.append(qb_sc)
         lrk[b], lscrk[b] = int(qb.shape[1]), int(qb_sc.shape[1])
 
-    max_sk_e, l_skc = 0.0, np.zeros(nl, np.int64)
-    l_sc, l_m, l_ms, l_d = [], [], [], []
+    rp0, rscp0 = max(1, int(np.max(lrk))), max(1, int(np.max(lscrk)))
+    vm_l = vms_l = curl_l = None
     if st.leaf_hypersingular_curl_builder is None:
         lpb = [
             pts_p[int(tree.leaf_starts[b]) : int(tree.leaf_ends[b])]
             for b in range(nl)
         ]
-        sk0, ip0, me0 = _batched_bounded_skeleton_id(
+        sk0, ip0, max_sk_e = _batched_bounded_skeleton_id(
             lpb, s_idx, s_deg, tol=sk_tol, max_entry=2.0, max_rank=n_sp,
             use_compiled_c=cfg.use_compiled_c, n_threads=cfg.n_threads,
         )
-        max_sk_e = max(max_sk_e, me0)
+        l_skc = np.array([int(s.size) for s in sk0], np.int64)
+        l_sc, l_m, l_ms, l_d = [], [], [], []
         for b in range(nl):
             s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
             swb, wb, qbs, ipb = sw_p[s0:s1], wts_p[s0:s1], lq_sc[b], ip0[b]
-            sb = int(sk0[b].size)
-            l_skc[b] = sb
+            sb = int(l_skc[b])
             l_sc.append(lpb[b][sk0[b]])
             qwt = (qbs.T * swb[None, :]) if cfg.use_weight_scaling else qbs.T
             mb = qwt @ ipb
@@ -557,18 +594,14 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
             l_ms.append(msb)
             db = np.zeros((dim, int(qbs.shape[1]), sb), dtype=dt)
             if nrms_p is not None:
-                nb_ = nrms_p[s0:s1]
                 for a in range(dim):
-                    db[a] = (qsw * nb_[:, a][None, :]) @ ipb
+                    db[a] = (qsw * nrms_p[s0:s1, a][None, :]) @ ipb
             l_d.append(db)
-
-    rp0, rscp0 = max(1, int(np.max(lrk))), max(1, int(np.max(lscrk)))
-    sp0 = max(1, int(np.max(l_skc))) if l_skc.size > 0 else 1
-    sc0 = np.zeros((nl, sp0, dim))
-    m0, ms0 = np.zeros((nl, rscp0, sp0)), np.zeros((nl, rscp0, sp0), dtype=dt)
-    d0 = np.zeros((nl, dim, rscp0, sp0), dtype=dt)
-    vm_l = vms_l = curl_l = None
-    if st.leaf_hypersingular_curl_builder is None:
+        sp0 = max(1, int(np.max(l_skc))) if l_skc.size > 0 else 1
+        sc0 = _pack_padded(l_sc, (nl, sp0, dim))
+        m0 = _pack_padded(l_m, (nl, rscp0, sp0))
+        ms0 = _pack_padded(l_ms, (nl, rscp0, sp0), dt)
+        d0 = _pack_padded(l_d, (nl, dim, rscp0, sp0), dt)
         if is_vec and use_eo:
             vm0, vms0 = np.zeros((nl, nc, rp0, sp0)), np.zeros((nl, nc, rp0, sp0))
             for b in range(nl):
@@ -577,21 +610,13 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
                     vm0[b, ci, ci : nc * rb : nc, :sb] = l_m[b]
                     vms0[b, ci, ci : nc * rb : nc, :sb] = l_ms[b]
             vm_l, vms_l = [vm0], [vms0]
-        for b in range(nl):
-            rb, sb = int(lscrk[b]), int(l_skc[b])
-            sc0[b, :sb, :], m0[b, :rb, :sb] = l_sc[b], l_m[b]
-            ms0[b, :rb, :sb], d0[b, :, :rb, :sb] = l_ms[b], l_d[b]
     else:
         c0_, cscl, mcip = st.leaf_hypersingular_curl_builder(
             tree, lq, s_idx, s_deg, sk_tol,
         )
-        curl_l = [c0_]
-        l_skc = np.array([int(s.shape[0]) for s in cscl], np.int64)
+        curl_l, l_skc = [c0_], np.array([int(s.shape[0]) for s in cscl], np.int64)
         sp0 = max(1, int(np.max(l_skc)))
-        sc0 = np.zeros((nl, sp0, dim))
-        for b in range(nl):
-            if int(l_skc[b]) > 0:
-                sc0[b, : int(l_skc[b]), :] = cscl[b]
+        sc0 = _pack_padded(cscl, (nl, sp0, dim))
         m0, ms0 = np.zeros((nl, rscp0, sp0)), np.zeros((nl, rscp0, sp0), dtype=dt)
         d0, max_sk_e = np.zeros((nl, dim, rscp0, sp0), dtype=dt), float(mcip)
 
@@ -599,16 +624,13 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
     if st.rank1_stab_vec is not None and abs(st.rank1_stab_alpha) > 0.0:
         va = np.atleast_2d(as_f64(st.rank1_stab_vec))
         r1n, r1vp = int(va.shape[0]), va[:, dp]
-        r10 = np.zeros((nl, r1n, rp0))
-        for b in range(nl):
-            a0, a1, rb = int(dls[b]), int(dle[b]), int(lrk[b])
-            if rb > 0:
-                vb = (
-                    r1vp[:, a0:a1] * dsw[None, a0:a1]
-                    if cfg.use_weight_scaling else r1vp[:, a0:a1]
-                )
-                r10[b, :, :rb] = vb @ lq[b]
-        r1_l = [r10]
+        r1_l = [_pack_padded([
+            (r1vp[:, int(dls[b]) : int(dle[b])] * (
+                dsw[None, int(dls[b]) : int(dle[b])]
+                if cfg.use_weight_scaling else 1.0
+            )) @ lq[b] if int(lrk[b]) > 0 else np.zeros((r1n, 0))
+            for b in range(nl)
+        ], (nl, r1n, rp0))]
 
     st.__dict__.update(
         all_level_sheets=[cur_sh], child_to_parent_sheet=[], cur_sheets=cur_sh,
@@ -673,9 +695,9 @@ def _stage1b(st: SimpleNamespace) -> None:
         st.max_skel_interp_entry = max(st.max_skel_interp_entry, pme)
         prk, pscrk = np.zeros(np_, np.int64), np.zeros(np_, np.int64)
         psk_c = np.zeros(np_, np.int64)
-        nxt_sh, c2p = [], {}
-        pqb, pjb, pscl, pml, pmsl, pdl, pvml, pvmsl, pcrl, pr1l = (
-            [], [], [], [], [], [], [], [], [], [],
+        nxt_sh, c2p, pqb, pjb = [], {}, [], []
+        pscl, pml, pmsl, pdl, pvml, pvmsl, pcrl, pr1l = (
+            [], [], [], [], [], [], [], [],
         )
         npsp, pmk, pkc = 0, 0, {}
         for p in range(np_):
@@ -692,14 +714,12 @@ def _stage1b(st: SimpleNamespace) -> None:
                 koffs.append((ci, osc, osc + rc))
                 osc += rc
             if st.do_sheet_split and len(ents) >= 2:
-                if st.sheet_mode == "normal":
-                    pgrps = _partition_normal_sheets(
+                pgrps = (
+                    _partition_normal_sheets(
                         np.vstack([e[5].mean_nrm for e in ents]),
                         threshold=cfg.sheet_normal_threshold,
                         max_splits=cfg.max_sheet_splits,
-                    )
-                else:
-                    pgrps = _group_child_sheets_topology(
+                    ) if st.sheet_mode == "normal" else _group_child_sheets_topology(
                         [(e[0], e[5]) for e in ents],
                         child_grid_coords=cl.grid_coords, child_centers=cl.centers,
                         child_box_extent=float(cl.box_extent), pts_p=st.pts_p,
@@ -711,6 +731,7 @@ def _stage1b(st: SimpleNamespace) -> None:
                         normal_threshold=cfg.sheet_normal_threshold,
                         max_splits=cfg.max_sheet_splits,
                     )
+                )
             else:
                 pgrps = [np.arange(len(ents), dtype=np.int64)]
             if use_hat:
@@ -777,10 +798,8 @@ def _stage1b(st: SimpleNamespace) -> None:
                     dp_[a] += qpc.T @ pd[c, a, :rc, :sc_] @ jc
                     if crp_ is not None and pcr is not None:
                         crp_[a] += qpc.T @ pcr[c, a, :rc, :sc_] @ jc
-                if (
-                    vmp_ is not None and vmsp_ is not None
-                    and pvm is not None and pvms is not None
-                ):
+                if (vmp_ is not None and vmsp_ is not None
+                        and pvm is not None and pvms is not None):
                     qpcv, rcv = np.kron(qpc, st.eye_comp), rc * nc
                     for ci in range(nc):
                         vmp_[ci] += qpcv.T @ pvm[c, ci, :rcv, :sc_] @ jc
@@ -812,29 +831,9 @@ def _stage1b(st: SimpleNamespace) -> None:
         )
         t_m = np.zeros((nc_, rpp, st.r_pad_list[lev - 1]))
         j_m = np.zeros((nc_, spp, st.s_pad_list[lev - 1]))
-        scp, mpa = np.zeros((np_, spp, dim)), np.zeros((np_, rscpp, spp))
-        mpsa, dpa = (
-            np.zeros((np_, rscpp, spp), dt),
-            np.zeros((np_, dim, rscpp, spp), dt),
-        )
-        vmp = (
-            np.zeros((np_, nc, rpp, spp))
-            if st.vec_mono_levels is not None else None
-        )
-        vmsp = (
-            np.zeros((np_, nc, rpp, spp))
-            if st.vec_mono_src_levels is not None else None
-        )
-        cpa = (
-            np.zeros((np_, dim, rpp, spp), dt)
-            if st.curl_levels is not None else None
-        )
-        r1pa = (
-            np.zeros((np_, st.r1_n_comp, rpp)) if st.r1_levels is not None else None
-        )
         for p in range(np_):
             kids, qpsc = pqb[p]
-            rp, rpsc, sp, osc = int(prk[p]), int(pscrk[p]), int(psk_c[p]), 0
+            rp, sp, osc = int(prk[p]), int(psk_c[p]), 0
             for c in kids:
                 ci, rcsc, rc = int(c), int(cscrk[int(c)]), int(crk[int(c)])
                 qb_ = qpsc[osc : osc + rcsc, :]
@@ -842,28 +841,25 @@ def _stage1b(st: SimpleNamespace) -> None:
                 osc += rcsc
             for cid, jc in pjb[p]:
                 j_m[cid, :sp, : int(jc.shape[0])] = jc.T
-            scp[p, :sp, :], mpa[p, :rpsc, :sp] = pscl[p], pml[p]
-            mpsa[p, :rpsc, :sp], dpa[p, :, :rpsc, :sp] = pmsl[p], pdl[p]
-            if vmp is not None and vmsp is not None:
-                vmp[p, :, :rp, :sp], vmsp[p, :, :rp, :sp] = pvml[p], pvmsl[p]
-            if cpa is not None:
-                cpa[p, :, :rp, :sp] = pcrl[p]
-            if r1pa is not None:
-                r1pa[p, :, :rp] = pr1l[p]
         for lst, val in (
             (st.r_pad_list, rpp), (st.r_sc_pad_list, rscpp), (st.s_pad_list, spp),
             (st.ranks_list, prk), (st.sc_ranks_list, pscrk),
-            (st.skel_counts_list, psk_c), (st.skel_coords_levels, scp),
-            (st.mono_levels, mpa), (st.mono_src_levels, mpsa), (st.dip_levels, dpa),
+            (st.skel_counts_list, psk_c),
+            (st.skel_coords_levels, _pack_padded(pscl, (np_, spp, dim))),
+            (st.mono_levels, _pack_padded(pml, (np_, rscpp, spp))),
+            (st.mono_src_levels, _pack_padded(pmsl, (np_, rscpp, spp), dt)),
+            (st.dip_levels, _pack_padded(pdl, (np_, dim, rscpp, spp), dt)),
             (st.transfer_levels, t_m), (st.skel_j_levels, j_m),
         ):
             lst.append(val)
-        for lst, val in (
-            (st.vec_mono_levels, vmp), (st.vec_mono_src_levels, vmsp),
-            (st.curl_levels, cpa), (st.r1_levels, r1pa),
+        for lst, items, sh, dti in (
+            (st.vec_mono_levels, pvml, (np_, nc, rpp, spp), float),
+            (st.vec_mono_src_levels, pvmsl, (np_, nc, rpp, spp), float),
+            (st.curl_levels, pcrl, (np_, dim, rpp, spp), dt),
+            (st.r1_levels, pr1l, (np_, st.r1_n_comp, rpp), float),
         ):
-            if lst is not None and val is not None:
-                lst.append(val)
+            if lst is not None:
+                lst.append(_pack_padded(items, sh, dti))
         cur_sh = nxt_sh
 
     n_eff = tree.n_levels
@@ -891,21 +887,12 @@ def _stage1b(st: SimpleNamespace) -> None:
             (b, nb) for b in range(last.n_boxes)
             for nb in range(last.n_boxes) if nb not in nm[b]
         ]
-        elv[-1] = BoxTreeLevel(
-            level=last.level, tree_depth=last.tree_depth, box_extent=last.box_extent,
-            grid_coords=last.grid_coords, centers=last.centers, parent_of=None,
-            child_orthants=None, children_ptr=last.children_ptr,
-            children_ids=last.children_ids, list1_tgt=last.list1_tgt,
-            list1_src=last.list1_src,
+        elv[-1] = replace(
+            last, parent_of=None, child_orthants=None,
             list2_tgt=np.asarray([p[0] for p in l2_p], np.int64),
             list2_src=np.asarray([p[1] for p in l2_p], np.int64),
         )
-        tree = OccupiedBoxTree(
-            dim=tree.dim, root_center=tree.root_center, root_extent=tree.root_extent,
-            n_nodes=tree.n_nodes, leaf_depth=tree.leaf_depth, perm=tree.perm,
-            inv_perm=tree.inv_perm, leaf_starts=tree.leaf_starts,
-            leaf_ends=tree.leaf_ends, levels=tuple(elv),
-        )
+        tree = replace(tree, levels=tuple(elv))
 
     hvc, hbv, hem, hemt, hpv, hrv = [], [], [], [], [], []
     hp0 = hr0 = None
@@ -928,9 +915,7 @@ def _stage1b(st: SimpleNamespace) -> None:
             )
             for b in range(st.n_leaves):
                 s0, s1 = int(tree.leaf_starts[b]), int(tree.leaf_ends[b])
-                if s1 <= s0:
-                    continue
-                for si in range(len(st.all_level_sheets[0][b])):
+                for si in range(len(st.all_level_sheets[0][b]) if s1 > s0 else 0):
                     sq = st.leaf_q_list[b][:, si * n_cor : (si + 1) * n_cor]
                     nz = np.nonzero(np.any(sq != 0.0, axis=1))[0]
                     if nz.size == 0:
@@ -971,17 +956,13 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
         tree, st.leaf_q_list, st.sqrt_w_p, st.inv_sqrt_w_p, st.r_pad_list[0], dt,
     )
     if st.sym_enforce:
-        l10 = _symmetrize_box_pair_blocks(
-            tree.levels[0].list1_tgt, tree.levels[0].list1_src, l10,
-            in_place=True, use_compiled_c=cfg.use_compiled_c,
-            n_threads=cfg.n_threads,
-        )
-        ld0 = [0.5 * (b + b.T) for b in ld0]
+        l10 = _sym_pair_blks(st, tree.levels[0].list1_tgt, tree.levels[0].list1_src, l10)  # noqa: E501
+        ld0 = [_sym(b) for b in ld0]
         if ll1f is not None:
             sf: dict[tuple[int, int], np.ndarray] = {}
             for (bt, bs), blk in ll1f.items():
                 if bt == bs:
-                    sf[(bt, bs)] = 0.5 * (blk + blk.T)
+                    sf[(bt, bs)] = _sym(blk)
                 elif (bs, bt) in ll1f:
                     if bt < bs:
                         avg = 0.5 * (blk + ll1f[(bs, bt)].T)
@@ -997,10 +978,9 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
     if st.exact_galerkin_matrix is not None and cfg.list2_mode == "exact_galerkin":
         dp = _dof_perm(tree, nc)
         ap = st.exact_galerkin_matrix[np.ix_(dp, dp)].astype(dt, copy=False)
-        swd = st.sqrt_w_p if nc == 1 else np.repeat(st.sqrt_w_p, nc)
-        iswd = st.inv_sqrt_w_p if nc == 1 else np.repeat(st.inv_sqrt_w_p, nc)
+        swd, iswd = _dof_scale(st.sqrt_w_p, nc), _dof_scale(st.inv_sqrt_w_p, nc)
         am = (swd[:, None] * ap) * iswd[None, :] if cfg.use_weight_scaling else ap
-        atp = 0.5 * (am + am.T) if st.sym_enforce else am
+        atp = _sym(am) if st.sym_enforce else am
     f2q: list[list[np.ndarray]] | None = None
     bni: list[list[np.ndarray]] = st.box_node_idx
     if atp is not None:
@@ -1014,8 +994,7 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
         tl = tree.levels[lev]
         if lev > 0:
             cl, tm = tree.levels[lev - 1], st.transfer_levels[lev]
-            pof = cl.parent_of
-            rp, npb = st.r_pad_list[lev], int(tl.n_boxes)
+            pof, rp, npb = cl.parent_of, st.r_pad_list[lev], int(tl.n_boxes)
             pl1 = np.zeros((tl.n_list1_pairs, rp, rp), dtype=dt)
             pk = tl.list1_tgt.astype(np.int64) * npb + tl.list1_src.astype(np.int64)
             po = np.argsort(pk)
@@ -1050,14 +1029,11 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
                 for k0 in range(0, int(cl.list2_tgt.size), chp):
                     ct_ = cl.list2_tgt[k0 : k0 + chp]
                     cs_ = cl.list2_src[k0 : k0 + chp]
-                    _acc(ct_, cs_, _eval_vec_l2_at_level(st, lev - 1, ct_, cs_))
+                    _acc(ct_, cs_, _eval_l2_at_level(st, lev - 1, ct_, cs_))
             else:
                 _acc(cl.list2_tgt, cl.list2_src, l2_lvls[lev - 1])
             if st.sym_enforce:
-                pl1 = _symmetrize_box_pair_blocks(
-                    tl.list1_tgt, tl.list1_src, pl1, in_place=True,
-                    use_compiled_c=cfg.use_compiled_c, n_threads=cfg.n_threads,
-                )
+                pl1 = _sym_pair_blks(st, tl.list1_tgt, tl.list1_src, pl1)
             if st.use_energy_ortho:
                 pl1 = _energy_orthonormalize_level(st, lev, pl1)
                 tm = st.transfer_levels[lev]
@@ -1073,8 +1049,7 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
                     cql.append(np.vstack([
                         pq[int(c)] @ tm[
                             int(c), :rp_, : int(st.ranks_list[lev - 1][int(c)])
-                        ].T
-                        for c in kids
+                        ].T for c in kids
                     ]))
                 f2q.append(cql)
                 bni.append(cil)
@@ -1089,33 +1064,14 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
                 l2b[kp, : qt.shape[1], : qs.shape[1]] = (
                     qt.T @ atp[np.ix_(ci_[bt], ci_[bs])] @ qs
                 )
-        elif st.is_vec:
-            rcv = st.r_pad_list[lev]
-            if (lev < st.n_eff_levels - 1
-                    and int(tl.n_list2_pairs) * rcv * rcv * 8 > 8_000_000
-                    and tl.n_list2_pairs > 0):
-                l2b, mf = np.zeros((0, rcv, rcv), dtype=dt), True
-            else:
-                l2b = _eval_vec_l2_at_level(st, lev, tl.list2_tgt, tl.list2_src)
+        elif (st.is_vec and lev < st.n_eff_levels - 1
+              and int(tl.n_list2_pairs) * (st.r_pad_list[lev] ** 2) * 8 > 8_000_000
+              and tl.n_list2_pairs > 0):
+            l2b, mf = np.zeros((0, st.r_pad_list[lev], st.r_pad_list[lev]), dt), True
         else:
-            l2b = _eval_list2_blocks_batched(
-                st.skel_coords_levels[lev], st.mono_levels[lev],
-                st.mono_src_levels[lev], st.dip_levels[lev], tl.list2_tgt,
-                tl.list2_src, st.spec, complex(st.beta), complex(st.gamma), dt,
-                hypersingular_curl_m=(
-                    None if st.curl_levels is None else st.curl_levels[lev]
-                ),
-                rank1_vec_levels=(
-                    None if st.r1_levels is None else st.r1_levels[lev]
-                ),
-                rank1_alpha=st.rank1_stab_alpha,
-                use_compiled_c=cfg.use_compiled_c, n_threads=cfg.n_threads,
-            )
+            l2b = _eval_l2_at_level(st, lev, tl.list2_tgt, tl.list2_src)
         if st.sym_enforce and not mf:
-            l2b = _symmetrize_box_pair_blocks(
-                tl.list2_tgt, tl.list2_src, l2b, in_place=True,
-                use_compiled_c=cfg.use_compiled_c, n_threads=cfg.n_threads,
-            )
+            l2b = _sym_pair_blks(st, tl.list2_tgt, tl.list2_src, l2b)
         l2_lvls.append(l2b)
         mf_flags.append(mf)
     st.__dict__.update(
@@ -1125,5 +1081,3 @@ def _stage2_and_3(st: SimpleNamespace) -> None:
         list2_blocks_levels=l2_lvls, list2_ms=(time.perf_counter() - tl20) * 1e3,
         mf_vec_l2_flags=mf_flags, near_ms=near_ms, t_sm0=time.perf_counter(),
     )
-
-

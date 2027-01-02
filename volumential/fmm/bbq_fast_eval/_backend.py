@@ -11,12 +11,12 @@ import numpy as np
 
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm._bbq_aot_helpers import (
-    BBQAOTHelpers,
     bbq_aot_helpers_available,
     bbq_aot_helpers_info,
-    load_bbq_aot_helpers,
+    load_bbq_aot_helpers as _get_bbq_fast_lib,
 )
 from volumential.fmm._bbq_kernels import native_c_bbq_kernel as _bbq_kernel
+from volumential.fmm._bie_common.bbq_core import eval_bbq_regular_basis
 from volumential.fmm._bie_common.dispatch import (
     as_c128 as _c128p,
     as_f64 as _f64p,
@@ -25,34 +25,27 @@ from volumential.fmm._bie_common.dispatch import (
     make_rows as _make_bbq_rows,
     rc_pair as _rc_pair,
 )
+from volumential.fmm._bie_common.patch_surface import (
+    IntrinsicPatchSurface,
+    build_upsampling_table as _build_upsampling_table,
+)
 from volumential.fmm._bie_common.quadrature import (
-    barycentric_weights_1d as _barycentric_weights_1d,  # noqa: F401
+    barycentric_weights_1d as _barycentric_weights_1d,
     cached_leggauss,
     gl_sphere_quadrature as _gl_sphere_quadrature,
     lagrange_1d_val_deriv as _lagrange_1d_val_deriv_safe,
     psi_rule,
-)
-from volumential.fmm.compressed_bbq import (
-    IntrinsicPatchSurface,
-    _build_upsampling_table,
-    eval_bbq_regular_basis,
 )
 
 
 def _can_use_compiled(
     surface: IntrinsicPatchSurface, order: int, use_compiled: bool
 ) -> bool:
-    """Return ``True`` iff compiled Loopty/AOT kernels are enabled and valid."""
     return bool(use_compiled and surface.quad_order <= 20 and 0 <= int(order) <= 32)
 
 
-def _get_bbq_fast_lib() -> BBQAOTHelpers | None:
-    """Load (or compile once with SHA-256 verification) the BBQ AOT helpers."""
-    return load_bbq_aot_helpers()
-
-
 def bbq_fast_backend_available() -> bool:
-    """Return ``True`` when the Loopty Native-C and BBQ AOT helpers are ready."""
+    """Return ``True`` when the Loopty Native-C and AOT helpers are ready."""
     return bool(native_c_available() and bbq_aot_helpers_available())
 
 
@@ -62,7 +55,6 @@ def bbq_fast_backend_info() -> dict[str, Any]:
 
 
 def _set_bbq_omp_threads(nt: int) -> None:
-    """Configure OpenMP thread count for compiled Loopty/AOT execution."""
     if nt > 0:
         from loopty.runtime import set_num_threads
 
@@ -70,7 +62,6 @@ def _set_bbq_omp_threads(nt: int) -> None:
 
 
 def _prep_parallel(nt: int, count: int, threshold: int) -> bool:
-    """Decide whether to enable Loopty OpenMP and configure thread count."""
     par = int(nt) != 1 and count >= threshold
     if par and int(nt) > 1:
         _set_bbq_omp_threads(int(nt))
@@ -81,27 +72,22 @@ def _loopty_l2p_add(
     reg_mats: np.ndarray, loc_r: np.ndarray, loc_i: np.ndarray | None,
     out_r: np.ndarray, out_i: np.ndarray | None, nt: int, *, use_compiled: bool,
 ) -> None:
-    """Accumulate real or complex ball local expansions into ``(out_r, out_i)``."""
     nb, mb, nm = reg_mats.shape
     if nb <= 0 or mb <= 0 or nm <= 0:
         return
-    is_c = loc_i is not None and out_i is not None
+    pairs = [(loc_r, out_r)]
+    if loc_i is not None and out_i is not None:
+        pairs.append((loc_i, out_i))
     if not use_compiled:
-        out_r += np.einsum("bam,bm->ba", reg_mats, loc_r).ravel()
-        if is_c and loc_i is not None and out_i is not None:
-            out_i += np.einsum("bam,bm->ba", reg_mats, loc_i).ravel()
+        for loc, dst in pairs:
+            dst[:] = dst + np.einsum("bam,bm->ba", reg_mats, loc).ravel()
         return
-    par, rm = _prep_parallel(nt, nb, 2), _f64p(reg_mats).reshape(nb, mb, nm)
-    if is_c and loc_i is not None and out_i is not None:
-        _bbq_kernel("bbq_l2p_add_complex", "<f8", parallel=par)(
-            reg_mats=rm, loc_re=_f64p(loc_r).reshape(nb, nm),
-            loc_im=_f64p(loc_i).reshape(nb, nm),
-            out_re=out_r.reshape(nb, mb), out_im=out_i.reshape(nb, mb),
-        )
-    else:
-        _bbq_kernel("bbq_l2p_add_real", "<f8", parallel=par)(
-            reg_mats=rm, loc_coeffs=_f64p(loc_r).reshape(nb, nm),
-            out=out_r.reshape(nb, mb),
+    knl = _bbq_kernel("bbq_l2p_add_real", "<f8", parallel=_prep_parallel(nt, nb, 2))
+    rm = _f64p(reg_mats).reshape(nb, mb, nm)
+    for loc, dst in pairs:
+        knl(
+            reg_mats=rm, loc_coeffs=_f64p(loc).reshape(nb, nm),
+            out=dst.reshape(nb, mb),
         )
 
 
@@ -111,7 +97,6 @@ def _loopty_octree_m2l_apply_mats(
     mult_r: np.ndarray, mult_i: np.ndarray | None,
     loc_r: np.ndarray, loc_i: np.ndarray | None, nt: int,
 ) -> None:
-    """Apply precomputed real or complex octree M2L matrices via Loopty."""
     if n_tgt <= 0 or pair_src.size == 0 or n_modes <= 0:
         return
     is_c = t_im is not None and mult_i is not None and loc_i is not None
@@ -123,30 +108,26 @@ def _loopty_octree_m2l_apply_mats(
         pair_grp=_make_bbq_rows(tgt_ptr, pair_grp),
         **_rc_pair(
             "t_mats", _f64p(t_re).reshape(-1, n_modes, n_modes),
-            _f64p(t_im).reshape(-1, n_modes, n_modes)
-            if (is_c and t_im is not None) else None, is_c,
+            _f64p(t_im).reshape(-1, n_modes, n_modes) if is_c else None, is_c,
         ),
         **_rc_pair(
             "mult_in", _f64p(mult_r).reshape(-1, n_modes),
-            _f64p(mult_i).reshape(-1, n_modes)
-            if (is_c and mult_i is not None) else None, is_c,
+            _f64p(mult_i).reshape(-1, n_modes) if is_c else None, is_c,
         ),
         **_rc_pair(
             "loc_out", loc_r.reshape(n_tgt, n_modes),
-            loc_i.reshape(n_tgt, n_modes)
-            if (is_c and loc_i is not None) else None, is_c,
+            loc_i.reshape(n_tgt, n_modes) if (is_c and loc_i is not None) else None,
+            is_c,
         ),
     )
 
 
 def _apply_smooth_rows_rc(
     n_p: int, n_b: int, m_src: int, ly: tuple[int, float, Any, Any],
-    csr3: tuple[np.ndarray, ...],
-    tgt3: tuple[np.ndarray, ...], src6: tuple[np.ndarray, ...],
-    sw: np.ndarray, out_r: np.ndarray, out_i: np.ndarray | None,
-    ke_out: np.ndarray, nt: int,
+    csr3: tuple[np.ndarray, ...], tgt3: tuple[np.ndarray, ...],
+    src6: tuple[np.ndarray, ...], sw: np.ndarray, out_r: np.ndarray,
+    out_i: np.ndarray | None, ke_out: np.ndarray, nt: int,
 ) -> None:
-    """Apply real or complex Helmholtz smooth quadrature rows via Loopty."""
     ptr, tloc, span = csr3
     if n_p <= 0 or tloc.size == 0 or m_src <= 0:
         return
@@ -155,17 +136,22 @@ def _apply_smooth_rows_rc(
     geom: dict[str, Any] = {
         "task_tgt_local": _make_bbq_rows(ptr, tloc),
         "task_src_panel": _make_bbq_rows(ptr, span),
-        **{k: _f64p(a).reshape(n_p, n_b)
-           for k, a in zip(("tx", "ty", "tz"), tgt3, strict=True)},
-        **{k: _f64p(a).reshape(n_p, m_src)
-           for k, a in zip(("sx", "sy", "sz", "snx", "sny", "snz"),
-                           src6, strict=True)},
+        **{
+            k: _f64p(a).reshape(n_p, n_b)
+            for k, a in zip(("tx", "ty", "tz"), tgt3, strict=True)
+        },
+        **{
+            k: _f64p(a).reshape(n_p, m_src)
+            for k, a in zip(
+                ("sx", "sy", "sz", "snx", "sny", "snz"), src6, strict=True
+            )
+        },
     }
     if out_i is not None:
         sw_c = _c128p(sw)
         _bbq_kernel("bbq_smooth_rows_apply_helmholtz", "<f8", parallel=par)(
-            **geom, sw_re=_f64p(sw_c.real).reshape(n_p, m_src),
-            sw_im=_f64p(sw_c.imag).reshape(n_p, m_src), param=float(param),
+            **geom, sw_re=_f64p(np.real(sw_c)).reshape(n_p, m_src),
+            sw_im=_f64p(np.imag(sw_c)).reshape(n_p, m_src), param=float(param),
             beta_re=bc.real, beta_im=bc.imag, gamma_re=gc.real, gamma_im=gc.imag,
             out_re=out_r.reshape(n_p, n_b), out_im=out_i.reshape(n_p, n_b),
         )
@@ -182,8 +168,6 @@ def _apply_smooth_rows_rc(
 
 @dataclass(frozen=True)
 class _SelfPolarSinhTable:
-    """Geometry-independent reference-square 1D polar-sinh tables for order ``q``."""
-
     quad_order: int
     n_rad: int
     n_ang: int
@@ -208,7 +192,6 @@ class _SelfPolarSinhTable:
 def _build_self_polar_sinh_table(
     quad_order: int, n_rad: int, n_ang: int, psi_panel_width: float
 ) -> _SelfPolarSinhTable:
-    """Build cached geometry-independent 1D polar-sinh tables on ``[-1, 1]^2``."""
     q, gl_x = int(quad_order), cached_leggauss(int(quad_order))[0]
     ur, vr = (a.ravel() for a in np.meshgrid(gl_x, gl_x, indexing="ij"))
     gr, gwr = cached_leggauss(n_rad)
@@ -255,7 +238,6 @@ def _build_self_polar_sinh_table(
 def _cached_check_sphere_basis(
     order_fmm: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return cached ``(chk_dirs, chk_wts, y_chk_T)`` for spherical check grids."""
     dirs, wts = _gl_sphere_quadrature(int(order_fmm) + 1)
     yc = eval_bbq_regular_basis(
         dirs, 1.0, int(order_fmm), family="laplace", param=0.0
@@ -266,14 +248,12 @@ def _cached_check_sphere_basis(
 def _build_panel_upsampling_geometry(
     surface: IntrinsicPatchSurface, q_up: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(l_1d, up_nodes, up_normals, up_weights)`` for order ``q_up``."""
     return _build_upsampling_table(surface, q_up)[:4]
 
 
 def _select_quadrature_params(
     surface: IntrinsicPatchSurface, tol: float
 ) -> tuple[int, int, float, int, float, float, float]:
-    """Return ``(n_rad, n_ang, psi_pw, n_sinh, sinh_pw, d_sinh_cut, d_mid_cut)``."""
     q, an = surface.quad_order, surface.metric_anisotropy
     if tol <= 5e-10:
         nr, na, ns, spw, ds, dm = (
@@ -292,5 +272,15 @@ def _select_quadrature_params(
 
 
 def _select_ball_order(tol: float) -> int:
-    """Select spherical-harmonic/Bessel local-ball order for ``tol``."""
     return 14 if tol <= 2e-9 else (12 if tol <= 5e-8 else 10)
+
+
+__all__ = [
+    "_SelfPolarSinhTable", "_apply_smooth_rows_rc", "_barycentric_weights_1d",
+    "_build_panel_upsampling_geometry", "_build_self_polar_sinh_table",
+    "_cached_check_sphere_basis", "_can_use_compiled", "_get_bbq_fast_lib",
+    "_lagrange_1d_val_deriv_safe", "_loopty_l2p_add",
+    "_loopty_octree_m2l_apply_mats", "_select_ball_order",
+    "_select_quadrature_params", "_set_bbq_omp_threads",
+    "bbq_fast_backend_available", "bbq_fast_backend_info",
+]

@@ -12,6 +12,11 @@ from scipy import linalg as sla
 
 from volumential._runtime.native_c_backend import native_c_available
 from volumential.fmm._bbq_kernels import native_c_bbq_kernel as _bbq_kernel
+from volumential.fmm._bie_common.bbq_core import (
+    eval_bbq_outgoing_and_grad,
+    eval_bbq_regular_basis,
+    eval_windowed_kernel,
+)
 from volumential.fmm._bie_common.dispatch import (
     as_c128,
     as_f64,
@@ -21,6 +26,11 @@ from volumential.fmm._bie_common.dispatch import (
     pack_csr,
     rc_pair as _rc_pair,
     split_f64,
+)
+from volumential.fmm._bie_common.patch_surface import (
+    IntrinsicPatchSurface,
+    classify_panel_pair,
+    closest_point_on_patch_batch,
 )
 from volumential.fmm._bie_common.solvers import run_right_precond_gmres
 from volumential.fmm._surface_bie_kernels import (
@@ -49,16 +59,7 @@ from volumential.fmm.bbq_fast_eval.specs import (
     _estimate_hybrid_near_bytes,
     default_bbq_memory_budget_bytes,
 )
-from volumential.fmm.compressed_bbq import (
-    BBQKernelSpec,
-    IntrinsicPatchSurface,
-    _compute_panel_corners,
-    classify_panel_pair,
-    closest_point_on_patch_batch,
-    eval_bbq_outgoing_and_grad,
-    eval_bbq_regular_basis,
-    eval_windowed_kernel,
-)
+from volumential.fmm.compressed_bbq import BBQKernelSpec
 from volumential.fmm.fast_surface_bie.near_field import (
     _bind_dense_csr_stage,
     _bind_uv_csr_stages,
@@ -76,14 +77,12 @@ _pack_csr_row_tasks = _pack_csr_rows_generic
 def _rc_slice(
     re: np.ndarray, im: np.ndarray, s: int, e: int, is_c: bool
 ) -> np.ndarray:
-    """Slice real or complex packed flat array ``[s:e]``."""
     return (re[s:e] + 1j * im[s:e]) if is_c else re[s:e]
 
 
 def _unpack_uv(
     op: HybridPrecomputeBBQ, k: int, n_b: int, is_c: bool
 ) -> tuple[int, np.ndarray, np.ndarray]:
-    """Unpack one packed UV low-rank near block ``(j, U, V)``."""
     kr, uo, vo = int(op._uv_rank[k]), int(op._uv_u_off[k]), int(op._uv_v_off[k])
     uf = _rc_slice(op._uv_ur, op._uv_ui, uo, uo + n_b * kr, is_c).reshape(n_b, kr)
     vf = _rc_slice(op._uv_vr, op._uv_vi, vo, vo + kr * n_b, is_c).reshape(kr, n_b)
@@ -93,7 +92,6 @@ def _unpack_uv(
 def _randomized_or_exact_svd_compress(
     block: np.ndarray, *, tol: float, ref_norm: float, dense_breakeven: float = 0.85
 ) -> tuple[np.ndarray, np.ndarray | None, int, bool]:
-    """Compress an ``(m, n)`` block via rank-checked randomized ID/SVD."""
     m, n = block.shape
     thr = float(tol) * max(
         float(ref_norm),
@@ -109,8 +107,10 @@ def _randomized_or_exact_svd_compress(
         k = int(np.sum(sv > thr))
         if k == 0:
             return (
-                np.empty((m, 0), block.dtype), np.empty((0, n), block.dtype),
-                0, False,
+                np.empty((m, 0), block.dtype),
+                np.empty((0, n), block.dtype),
+                0,
+                False,
             )
         if k * (m + n) < float(dense_breakeven) * float(m * n):
             return (
@@ -133,7 +133,6 @@ def _randomized_or_exact_svd_compress(
 def _select_analytic_ball_order_for_pair(
     rho: float, tol: float, max_order: int
 ) -> int | None:
-    """Return analytic ball order ``p_ij`` for separation ``rho = R_i / d_min``."""
     if rho <= 0.0 or rho >= 0.40:
         return None
     p = max(3, math.ceil(0.80 * (math.log(max(0.10 * tol, 1e-16)) / math.log(rho))))
@@ -162,7 +161,8 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self.dense_breakeven, self.far_mode = float(dense_breakeven), far_mode
         self.memory_budget_bytes = (
             default_bbq_memory_budget_bytes()
-            if max_memory_bytes is None else int(max_memory_bytes)
+            if max_memory_bytes is None
+            else int(max_memory_bytes)
         )
         self.memory_capped, self.n_streaming_near_pairs = False, 0
         lib = self._init_matrix_free_common(
@@ -177,12 +177,11 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         can_aot = lib is not None and (not is_c or spec.family == "helmholtz")
         ly = spec.layer_tuple(is_c)
         sb = self._self_blocks = self._build_self_blocks(lib, can_aot, ly, dt)
-        pnorms, corners = self._estimate_patch_norms(sb, dt), _compute_panel_corners(
-            surface
-        )
+        pnorms, corners = self._estimate_patch_norms(sb, dt), surface.panel_corners
         all_near: list[tuple[int, int, PairClassKind]] = [
             (i, j, classify_panel_pair(surface, i, j, panel_corners=corners))
-            for i in range(n_p) for j in self._octree.near_panels[i]
+            for i in range(n_p)
+            for j in self._octree.near_panels[i]
         ]
         bctrs = as_f64(surface.panel_centers)
         brads = as_f64(np.maximum(surface.panel_radii, 1e-12))
@@ -212,7 +211,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self, lib: Any, can_aot: bool, ly: tuple[int, float, Any, Any],
         dt: np.dtype[Any],
     ) -> np.ndarray:
-        """Assemble dense self-interaction blocks via AOT or NumPy."""
         s = self.surface
         sb = np.zeros((s.n_panels, s.n_b, s.n_b), dtype=dt)
         if can_aot and lib is not None:
@@ -233,10 +231,8 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
     def _estimate_patch_norms(
         self, sb: np.ndarray, dt: np.dtype[Any]
     ) -> np.ndarray:
-        """Estimate spectral norm of each self block via 4 power iterations."""
-        s, bc, gc = (
-            self.surface, complex(self.spec.beta_dl), complex(self.spec.gamma_sl)
-        )
+        s = self.surface
+        bc, gc = complex(self.spec.beta_dl), complex(self.spec.gamma_sl)
         flr = max(
             0.5 * abs(bc) if self.spec.has_dl else 0.25 * abs(gc) * s.mean_panel_h,
             1e-15,
@@ -259,7 +255,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         list[tuple[int, int, int, PairClassKind]],
         list[tuple[int, int, PairClassKind]],
     ]:
-        """Partition near pairs into analytic ball-P2L vs quadrature pairs."""
         s, nb = self.surface, self.surface.n_b
         max_o = min(
             int(math.floor(math.sqrt(max(1.0, self.dense_breakeven * nb))) - 1),
@@ -306,7 +301,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         pnorms: np.ndarray, lib: Any, can_aot: bool,
         ly: tuple[int, float, Any, Any], dt: np.dtype[Any], c_st: int,
     ) -> None:
-        """Chunked closest-point, pair-block assembly, RRQR/SVD, and streaming."""
         s = self.surface
         n_p, q, n_b = s.n_panels, s.quad_order, s.n_b
         budget, pdb = self.memory_budget_bytes, c_st * n_b * n_b * 8
@@ -315,8 +309,10 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
             self._self_blocks.nbytes + self._leaf_reg_mats.nbytes
             + self._octree.storage_floats * 8 + bp_b
         )
-        tcap = min(128 << 20, max(16 << 20, budget // 4)) if budget > 0 else (
-            128 << 20
+        tcap = (
+            min(128 << 20, max(16 << 20, budget // 4))
+            if budget > 0
+            else (128 << 20)
         )
         nqp = len(qpairs)
         chp = max(1, min(nqp, tcap // max(pdb, 1))) if nqp > 0 else 0
@@ -340,35 +336,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
                 cols[9].append(u0[mh])
                 cols[10].append(v0[mh])
                 cols[11].append(np.maximum(dl[mh], 1e-6))
-
-        def _put(
-            i: int, j: int, pk: PairClassKind, blk: np.ndarray,
-            dl_r: np.ndarray, u_r: np.ndarray, v_r: np.ndarray,
-            uf: np.ndarray | None, vf: np.ndarray | None, kr: int,
-        ) -> None:
-            nonlocal stored
-            if kr == 0 and uf is not None:
-                cls_recs[pk].append((0, 0, False))
-                return
-            is_d = uf is None or vf is None
-            ab = pdb if is_d else c_st * kr * (2 * n_b) * 8
-            if budget > 0 and stored + ab > budget:
-                self.memory_capped = True
-                self.n_streaming_near_pairs += 1
-                _stream(
-                    np.full(n_b, i, np.int32), np.full(n_b, j, np.int32),
-                    nidx, dl_r, u_r, v_r,
-                )
-                cls_recs[pk].append((0, 0, False))
-            elif is_d:
-                dense_by_i[i].append((j, blk.copy()))
-                stored += ab
-                cls_recs[pk].append((n_b, c_st * n_b * n_b, True))
-            else:
-                assert uf is not None and vf is not None
-                uv_by_i[i].append((j, uf, vf))
-                stored += ab
-                cls_recs[pk].append((kr, c_st * kr * (2 * n_b), False))
 
         surf3 = (s.panel_nodes, s.panel_normals, s.panel_weights)
         mid4 = (self._mid_nodes, self._mid_nrms, self._mid_weights, self._mid_l1d)
@@ -438,7 +405,28 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
                     )
                     if is_d:
                         uf = vf = None
-                _put(i, j, pk, cbl[pi], cdl[pi], cu[pi], cv[pi], uf, vf, kr)
+                if kr == 0 and uf is not None:
+                    cls_recs[pk].append((0, 0, False))
+                    continue
+                is_d = uf is None or vf is None
+                ab = pdb if is_d else c_st * kr * (2 * n_b) * 8
+                if budget > 0 and stored + ab > budget:
+                    self.memory_capped = True
+                    self.n_streaming_near_pairs += 1
+                    _stream(
+                        np.full(n_b, i, np.int32), np.full(n_b, j, np.int32),
+                        nidx, cdl[pi], cu[pi], cv[pi],
+                    )
+                    cls_recs[pk].append((0, 0, False))
+                elif is_d:
+                    dense_by_i[i].append((j, cbl[pi].copy()))
+                    stored += ab
+                    cls_recs[pk].append((n_b, c_st * n_b * n_b, True))
+                else:
+                    assert uf is not None and vf is not None
+                    uv_by_i[i].append((j, uf, vf))
+                    stored += ab
+                    cls_recs[pk].append((kr, c_st * kr * (2 * n_b), False))
 
         def _cat(idx: int, t_: Any) -> np.ndarray:
             return np.concatenate(cols[idx]) if cols[idx] else np.empty(0, t_)
@@ -462,8 +450,8 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
                 *(as_f64(self._mid_nrms[:, :, a].ravel()) for a in range(3)),
             )
         else:
-            e32, e64, zp = np.empty(0, np.int32), np.empty(0), np.zeros(
-                n_p + 1, np.int32
+            e32, e64, zp = (
+                np.empty(0, np.int32), np.empty(0), np.zeros(n_p + 1, np.int32)
             )
             self._stream_csrs = (
                 (zp, e32, e32, e64, e64, e64), (zp, e32, e32), (zp, e32, e32),
@@ -476,7 +464,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         lib: Any, can_aot: bool, ly: tuple[int, float, Any, Any],
         dt: np.dtype[Any], c_st: int,
     ) -> None:
-        """Assemble and pack shared-ball P2L transfers and evaluation bases."""
         s, n_p, n_b = self.surface, self.surface.n_panels, self.surface.n_b
         bp_by_i: list[list[tuple[int, int, PairClassKind]]] = [
             [] for _ in range(n_p)
@@ -544,7 +531,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         uv_by_i: list[list[tuple[int, np.ndarray, np.ndarray]]],
         dt: np.dtype[Any], is_c: bool,
     ) -> None:
-        """Pack dense and UV low-rank near blocks into contiguous CSR."""
         n_p, n_b = self.surface.n_panels, self.surface.n_b
         dptr, nd = np.zeros(n_p + 1, np.int32), sum(len(x) for x in dense_by_i)
         dsrc: list[int] = []
@@ -571,7 +557,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self, cls_recs: dict[PairClassKind, list[tuple[int, int, bool]]],
         n_near: int, c_st: int, far_mode: FarFieldMode, t0: float,
     ) -> None:
-        """Compute per-class compression diagnostics and optional direct far."""
         s = self.surface
         nn, dpf = max(s.n_nodes, 1), c_st * s.n_b * s.n_b
         stl = []
@@ -580,9 +565,8 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
             if not recs:
                 continue
             nc, rks = len(recs), [r[0] for r in recs]
-            nfb, sfl, deq = sum(1 for r in recs if r[2]), sum(r[1] for r in recs), (
-                nc * dpf
-            )
+            nfb = sum(1 for r in recs if r[2])
+            sfl, deq = sum(r[1] for r in recs), nc * dpf
             stl.append(PairClassCompressionStats(
                 pk, nc, nc - nfb, nfb, float(nfb) / nc, float(np.median(rks)),
                 float(np.mean(rks)), int(np.max(rks)), int(sfl), int(deq),
@@ -594,7 +578,8 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
             c_st * (
                 self._d_re.size + self._uv_ur.size + self._uv_vr.size
                 + self._bp_tr.size
-            ) + self._ball_e.size
+            )
+            + self._ball_e.size
         )
         self.dense_near_equivalent_floats = int((s.n_panels + n_near) * dpf)
         self.storage_floats = int(
@@ -618,7 +603,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self, qpairs: list[tuple[int, int, PairClassKind]],
         u0: np.ndarray, v0: np.ndarray, dl: np.ndarray, cbl: np.ndarray,
     ) -> None:
-        """Pure-NumPy fallback for assembling near-neighbor pair blocks."""
         from volumential.fmm.compressed_bbq import _eval_separable_sinh_row
 
         s, is_c = self.surface, self.spec.is_complex
@@ -664,7 +648,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self, dens: np.ndarray, out_r: np.ndarray,
         out_i: np.ndarray | None, *, nt: int,
     ) -> int:
-        """Add on-the-fly streaming overflow near pairs when memory-capped."""
         if self.n_streaming_near_pairs == 0:
             return 0
         ke = np.zeros(1, np.int64)
@@ -676,7 +659,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         return int(ke[0])
 
     def _build_loopty_hybrid_views(self) -> None:
-        """Build zero-copy Loopty CSR views for dense, UV, and ball-P2L stages."""
         n_p, n_b, is_c = (
             self.surface.n_panels, self.surface.n_b, self.spec.is_complex
         )
@@ -708,7 +690,8 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         for i in range(n_p):
             lptr[i + 1] = lptr[i] + (
                 int(self._ball_max_modes[i])
-                if self._bp_ptr[i] < self._bp_ptr[i + 1] else 0
+                if self._bp_ptr[i] < self._bp_ptr[i + 1]
+                else 0
             )
         nloc = self._n_bp_loc = int(lptr[-1])
         etm, ll, rcur = np.empty((nloc, n_b)), [[] for _ in range(nloc)], 0
@@ -732,7 +715,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
     def _get_bound_near_plan(
         self, *, is_c: bool, par_p: bool, par_uv: bool, par_bp: bool, par_loc: bool
     ) -> tuple[Any, ...]:
-        """Return cached zero-overhead bound Loopty near-field execution plan."""
         key = (bool(is_c), bool(par_p), bool(par_uv), bool(par_bp), bool(par_loc))
         plan = self._bound_near_plans.get(key)
         if plan is not None:
@@ -775,19 +757,15 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
                 **_rc_pair("z_bp", zr, zi, is_c),
                 **_rc_pair("loc_flat", lr, li, is_c),
             ))
-            if is_c:
-                st.append(_bbq_kernel(
-                    "bbq_real_e_complex_l2p_csr", "<f8", parallel=par_p
-                ).bind(
-                    loc_id=self._bp_l2p_loc_rows, e_t_modes=self._bp_e_t_modes,
-                    loc_re=lr, loc_im=li, y_re=yr, y_im=yi,
-                ))
-            else:
-                st.append(_surface_bie_kernel(
-                    "uv_modes_csr_accum", "<f8", parallel=par_p
-                ).bind(
+            l2p_k = _surface_bie_kernel("uv_modes_csr_accum", "<f8", parallel=par_p)
+            st.append(l2p_k.bind(
+                mode_id=self._bp_l2p_loc_rows, u_t_modes=self._bp_e_t_modes,
+                z=lr, y=yr,
+            ))
+            if is_c and li is not None and yi is not None:
+                st.append(l2p_k.bind(
                     mode_id=self._bp_l2p_loc_rows, u_t_modes=self._bp_e_t_modes,
-                    z=lr, y=yr,
+                    z=li, y=yi,
                 ))
         plan = (xr, xi, yr, yi, tuple(st))
         self._bound_near_plans[key] = plan
@@ -797,7 +775,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self, xr: np.ndarray, xi: np.ndarray | None,
         yr: np.ndarray, yi: np.ndarray | None, nt: int,
     ) -> None:
-        """Apply packed dense + UV + shared-ball near blocks via Loopty."""
         n_p, n_b = self.surface.n_panels, self.surface.n_b
         is_c, m = (xi is not None and yi is not None), (int(nt) != 1)
         pp, puv, pbp, ploc = (
@@ -823,7 +800,6 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
             np.copyto(yi.reshape(n_p, n_b), y_i)
 
     def _apply_near_numpy(self, vec: np.ndarray) -> np.ndarray:
-        """Pure-NumPy fallback for hybrid precomputed near-field apply."""
         n_p, n_b, oc = self.surface.n_panels, self.surface.n_b, self.spec.is_complex
         dt = np.complex128 if (oc or bool(np.iscomplexobj(vec))) else np.float64
         xp = vec.reshape(n_p, n_b).astype(dt, copy=False)
@@ -851,15 +827,14 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         self, density: np.ndarray, *, n_threads: int | None = None
     ) -> np.ndarray:
         """Apply only the precomputed hybrid near-field operator."""
-        nt, n_tot = (
-            self.n_threads if n_threads is None else int(n_threads)
-        ), self.surface.n_nodes
+        nt = self.n_threads if n_threads is None else int(n_threads)
+        n_tot = self.surface.n_nodes
         vec = np.asarray(density).reshape(n_tot)
         self._last_stream_kevals = 0
         if not self.spec.is_complex and bool(np.iscomplexobj(vec)):
-            yr = self.apply_near(as_f64(vec.real), n_threads=nt)
+            yr = self.apply_near(as_f64(np.real(vec)), n_threads=nt)
             ker = self._last_stream_kevals
-            yi = self.apply_near(as_f64(vec.imag), n_threads=nt)
+            yi = self.apply_near(as_f64(np.imag(vec)), n_threads=nt)
             self._last_stream_kevals += ker
             return yr + 1j * yi
         is_c = self.spec.is_complex
@@ -867,15 +842,17 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
         if self.use_compiled and native_c_available():
             yr, yi = np.zeros(n_tot), (np.zeros(n_tot) if is_c else None)
             self._apply_near_loopty(
-                as_f64(x.real) if is_c else x,
-                as_f64(x.imag) if is_c else None, yr, yi, nt,
+                as_f64(np.real(x)) if is_c else x,
+                as_f64(np.imag(x)) if is_c else None, yr, yi, nt,
             )
         else:
             yc = self._apply_near_numpy(x)
             if self.n_streaming_near_pairs == 0:
                 return yc
             yr, yi = (
-                (as_f64(yc.real), as_f64(yc.imag)) if is_c else (as_f64(yc), None)
+                (as_f64(np.real(yc)), as_f64(np.imag(yc)))
+                if is_c
+                else (as_f64(yc), None)
             )
         if self.n_streaming_near_pairs > 0:
             self._last_stream_kevals = self._apply_streaming_near_add(
@@ -886,15 +863,10 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
     def apply(
         self, density: np.ndarray, *, n_threads: int | None = None
     ) -> np.ndarray:
-        """Apply ``alpha*I + beta*D + gamma*S`` with zero near-field kernel evals."""
+        """Apply ``alpha*I + beta*D + gamma*S`` with zero near kernel evals."""
         t0 = time.perf_counter()
-        nt = self.n_threads if n_threads is None else int(n_threads)
-        n_p, n_b, n_tot = (
-            self.surface.n_panels, self.surface.n_b, self.surface.n_nodes
-        )
-        vec = np.asarray(density).reshape(n_tot)
-        is_c = self.spec.is_complex or bool(np.iscomplexobj(vec))
-        lib = _get_bbq_fast_lib() if self.use_compiled else None
+        nt, vec, is_c, lib, _, fr, fi = self._begin_apply(density, n_threads, 0.0)
+        n_p, n_b = self.surface.n_panels, self.surface.n_b
         tn0 = time.perf_counter()
         out = self.apply_near(vec, n_threads=nt)
         ac = complex(self.spec.alpha)
@@ -909,19 +881,16 @@ class HybridPrecomputeBBQ(_BBQMatrixFreeBase):
             far_ms = (time.perf_counter() - tf0) * 1e3
             far_ke = int(sum(len(f) for f in self._octree.far_panels) * n_b * n_b)
         else:
-            fr, fi = np.zeros(n_tot), (np.zeros(n_tot) if is_c else None)
             far_ms = self._apply_far_l2p(vec, fr, fi, lib, nt)
             out = out + ((fr + 1j * fi) if (is_c and fi is not None) else fr)
         self.total_near_apply_ms += near_ms
         self.total_far_apply_ms += far_ms
         self.total_runtime_near_kernel_evals += int(self._last_stream_kevals)
         self.n_applies += 1
-        self.last_stats = FastBBQApplyStats(
-            f"hybrid_precompute_bbq_{self.compression}", float(self.setup_ms),
-            float((time.perf_counter() - t0) * 1e3), float(far_ms), 0.0, 0.0, 0.0,
-            float(near_ms), int(self._last_stream_kevals), int(far_ke), int(n_p),
-            int(self.ball_order), int(self.n_modes), int(self.storage_floats),
-            float(self.storage_floats * 8 / (1024.0 * 1024.0)),
+        self.last_stats = self._make_apply_stats(
+            f"hybrid_precompute_bbq_{self.compression}", t0, far_ms, 0.0, 0.0,
+            0.0, near_ms, int(self._last_stream_kevals), far_ke, n_p,
+            self.n_modes,
         )
         return out
 
@@ -1040,7 +1009,8 @@ class FastBBQEvaluator:
         self.expected_evals, self.memory_fallback = int(expected_evals), False
         self.memory_budget_bytes = (
             default_bbq_memory_budget_bytes()
-            if max_memory_bytes is None else int(max_memory_bytes)
+            if max_memory_bytes is None
+            else int(max_memory_bytes)
         )
         self.breakeven_evals = estimate_breakeven_evals(
             surface, spec, tol=tol, compression=compression
@@ -1091,10 +1061,11 @@ class FastBBQEvaluator:
 
     @property
     def pair_class_stats(self) -> tuple[PairClassCompressionStats, ...]:
-        """Per-pair-class storage stats (available in ``hybrid_precompute`` mode)."""
+        """Per-pair-class storage stats (in ``hybrid_precompute`` mode)."""
         return (
             self.backend.pair_class_stats
-            if isinstance(self.backend, HybridPrecomputeBBQ) else ()
+            if isinstance(self.backend, HybridPrecomputeBBQ)
+            else ()
         )
 
     def apply(
@@ -1120,7 +1091,9 @@ class CompiledPolarDuffyReference:
             HybridPrecomputeBBQ(
                 surface, spec, tol=tol, compression="dense",
                 n_threads=n_threads, use_compiled=use_compiled,
-            ) if self.precompute else BallLocalExpansionBBQ(
+            )
+            if self.precompute
+            else BallLocalExpansionBBQ(
                 surface, spec, tol=tol, p2l_ratio_cutoff=0.0,
                 n_threads=n_threads, use_compiled=use_compiled,
             )

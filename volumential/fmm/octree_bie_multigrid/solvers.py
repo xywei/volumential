@@ -34,21 +34,18 @@ def _run_bsr_matvec_k_c(
 
 
 def _apply_csr_sym_gs(
-    indptr: np.ndarray, indices: np.ndarray, data: np.ndarray,
-    diag_vals: np.ndarray, diag_inv: np.ndarray, rhs: np.ndarray,
+    ip: np.ndarray, ix: np.ndarray, dt: np.ndarray, dg: np.ndarray,
+    dgi: np.ndarray, rhs: np.ndarray,
     direction: Literal["forward", "backward", "sym"], w: float, *, use_c: bool,
 ) -> np.ndarray:
     if direction in ("forward", "backward"):
         return _apply_csr_gs_sweep(
-            indptr, indices, data, diag_inv, rhs, min(max(w, 1e-4), 1.95),
+            ip, ix, dt, dgi, rhs, min(max(w, 1e-4), 1.95),
             +1 if direction == "forward" else -1, use_compiled_c=use_c,
         )
-    z1 = _apply_csr_gs_sweep(
-        indptr, indices, data, diag_inv, rhs, 1.0, +1, use_compiled_c=use_c,
-    )
+    z1 = _apply_csr_gs_sweep(ip, ix, dt, dgi, rhs, 1.0, +1, use_compiled_c=use_c)
     return w * _apply_csr_gs_sweep(
-        indptr, indices, data, diag_inv, diag_vals * z1, 1.0, -1,
-        use_compiled_c=use_c,
+        ip, ix, dt, dgi, dg * z1, 1.0, -1, use_compiled_c=use_c,
     )
 
 
@@ -61,24 +58,22 @@ def _recursive_cycle(
     restrict: Callable[[int, np.ndarray], np.ndarray],
     prolong: Callable[[int, np.ndarray], np.ndarray],
 ) -> np.ndarray:
-    if lev == n_levs - 1:
-        return solve_bot(f_cur)
-    u = pre_smooth(lev, f_cur)
-    for _ in range(n_pre - 1):
-        u = u + pre_smooth(lev, f_cur - apply_op(lev, u))
-    fn = restrict(lev, f_cur - apply_op(lev, u))
-    kw: dict[str, Any] = {
-        "n_coarse_calls": n_coarse_calls, "n_pre": n_pre, "n_post": n_post,
-        "solve_bot": solve_bot, "apply_op": apply_op, "pre_smooth": pre_smooth,
-        "post_smooth": post_smooth, "restrict": restrict, "prolong": prolong,
-    }
-    en = _recursive_cycle(lev + 1, n_levs, fn, **kw)
-    if n_coarse_calls >= 2 and lev + 1 < n_levs - 1:
-        en = en + _recursive_cycle(lev + 1, n_levs, fn - apply_op(lev + 1, en), **kw)
-    u = u + prolong(lev, en)
-    for _ in range(n_post):
-        u = u + post_smooth(lev, f_cur - apply_op(lev, u))
-    return u
+    def _rec(lv: int, fc: np.ndarray) -> np.ndarray:
+        if lv == n_levs - 1:
+            return solve_bot(fc)
+        u = pre_smooth(lv, fc)
+        for _ in range(n_pre - 1):
+            u = u + pre_smooth(lv, fc - apply_op(lv, u))
+        fn = restrict(lv, fc - apply_op(lv, u))
+        en = _rec(lv + 1, fn)
+        if n_coarse_calls >= 2 and lv + 1 < n_levs - 1:
+            en = en + _rec(lv + 1, fn - apply_op(lv + 1, en))
+        u = u + prolong(lv, en)
+        for _ in range(n_post):
+            u = u + post_smooth(lv, fc - apply_op(lv, u))
+        return u
+
+    return _rec(lev, f_cur)
 
 
 def _repeat_coarse_cycle(
@@ -91,6 +86,22 @@ def _repeat_coarse_cycle(
     return z
 
 
+def _pack_mg_result(
+    ok: bool, s_ms: float, hist: list[float], x: np.ndarray, b: np.ndarray,
+    bn: float, nmv: int, mv: Callable[[np.ndarray], np.ndarray],
+    pre: OctreeBIEMultigrid | None, rtol: float, real_only: bool = False,
+) -> OctreeMGResult:
+    ax = np.asarray(mv(x), np.float64) if real_only else np.asarray(mv(x))
+    rel = float(np.linalg.norm(b - ax) / bn)
+    s_set, p_ms = precond_timings(pre)
+    return OctreeMGResult(
+        converged=bool(ok and rel <= rtol), n_iterations=len(hist),
+        final_rel_residual=rel, precond_setup_ms=s_set, gmres_solve_ms=s_ms,
+        total_ms=s_set + s_ms, precond_apply_ms=p_ms, n_matvecs=nmv,
+        residual_history=tuple(hist), solution=x,
+    )
+
+
 def solve_bie_gmres_mg(
     matvec: Callable[[np.ndarray], np.ndarray], rhs: np.ndarray, *,
     preconditioner: OctreeBIEMultigrid | None = None, tol: float = 1e-10,
@@ -98,30 +109,22 @@ def solve_bie_gmres_mg(
 ) -> OctreeMGResult:
     """Solve ``A u = rhs`` using right-preconditioned GMRES."""
     ra = np.asarray(rhs).ravel()
-    n = int(ra.size)
-    is_c = bool(
+    ic = bool(
         np.iscomplexobj(ra)
         or (preconditioner is not None and preconditioner.is_complex)
     )
+    kw: dict[str, Any] = {
+        "preconditioner": preconditioner, "tol": tol,
+        "restart": restart, "maxiter": maxiter,
+    }
     try:
-        info, s_ms, hist, x_sol, b, b_norm, n_mv = run_right_precond_gmres(
-            n, is_c, matvec, ra, preconditioner=preconditioner,
-            tol=tol, restart=restart, maxiter=maxiter,
-        )
+        r = run_right_precond_gmres(int(ra.size), ic, matvec, ra, **kw)
     except TypeError:
-        if is_c:
+        if ic:
             raise
-        info, s_ms, hist, x_sol, b, b_norm, n_mv = run_right_precond_gmres(
-            n, True, matvec, ra, preconditioner=preconditioner,
-            tol=tol, restart=restart, maxiter=maxiter,
-        )
-    rel = float(np.linalg.norm(b - np.asarray(matvec(x_sol))) / b_norm)
-    s_set, p_ms = precond_timings(preconditioner)
-    return OctreeMGResult(
-        converged=bool(info == 0 and rel <= max(10.0 * tol, 1e-13)),
-        n_iterations=len(hist), final_rel_residual=rel, precond_setup_ms=s_set,
-        gmres_solve_ms=s_ms, total_ms=s_set + s_ms, precond_apply_ms=p_ms,
-        n_matvecs=n_mv, residual_history=tuple(hist), solution=x_sol,
+        r = run_right_precond_gmres(int(ra.size), True, matvec, ra, **kw)
+    return _pack_mg_result(
+        r[0] == 0, *r[1:], matvec, preconditioner, max(10.0 * tol, 1e-13),
     )
 
 
@@ -135,15 +138,10 @@ def solve_bie_pcg_mg(
     w = None if weights is None else np.asarray(weights, dtype=np.float64).ravel()
     if w is not None and w.size != ra.size and ra.size % w.size == 0:
         w = np.repeat(w, ra.size // w.size)
-    ok, s_ms, hist, x_sol, b, b_norm, n_mv = run_pcg(
+    r = run_pcg(
         matvec, ra, preconditioner=preconditioner, weights=w,
         tol=tol, maxiter=maxiter,
     )
-    rel = float(np.linalg.norm(b - np.asarray(matvec(x_sol), np.float64)) / b_norm)
-    s_set, p_ms = precond_timings(preconditioner)
-    return OctreeMGResult(
-        converged=bool(ok and rel <= max(20.0 * tol, 1e-12)),
-        n_iterations=len(hist), final_rel_residual=rel, precond_setup_ms=s_set,
-        gmres_solve_ms=s_ms, total_ms=s_set + s_ms, precond_apply_ms=p_ms,
-        n_matvecs=n_mv, residual_history=tuple(hist), solution=x_sol,
+    return _pack_mg_result(
+        *r, matvec, preconditioner, max(20.0 * tol, 1e-12), real_only=True,
     )
