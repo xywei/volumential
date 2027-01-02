@@ -1,45 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Compiled C99+OpenMP 2D wideband Helmholtz FMM (low- to high-frequency).
-
-Provides a self-contained, pure-host 2D Helmholtz fast multipole method
-(:class:`WidebandHelmholtz2DFMM` and :func:`wideband_helmholtz_2d_fmm`)
-spanning seamlessly from deep sub-wavelength clusters (:math:`k D \\ll 1`)
-to extreme high-frequency regimes (:math:`k D \\ge 10^5`):
-
-1. **Adaptive 2D Quadtree & Exact Four-List Decomposition**:
-   Builds a sparse adaptive quadtree and exact Carrier--Greengard--Rokhlin
-   interaction lists (List 1 near-field P2P, List 2 same-level M2L, List 3
-   finer-to-coarser M2P, and List 4 coarser-to-finer P2L) directly in
-   compiled C99 for both uniform and adaptive point clouds
-   (``sources == targets`` and ``sources != targets``).
-2. **Low-Frequency Regime (:math:`k h \\lesssim k h_{\\mathrm{switch}}`)**:
-   Uses :math:`r_{\\mathrm{scale}}`-normalized cylindrical Bessel/Hankel
-   multipole and local expansions with Graf's addition theorem for M2M, M2L,
-   and L2L, remaining completely immune to low-frequency diagonal breakdown
-   and underflow/overflow down to :math:`k h \\to 0^+`.
-3. **High-Frequency Regime (:math:`k h \\gtrsim k h_{\\mathrm{switch}}`)**:
-   Uses Rokhlin's diagonalized far-field signature representation sampled on
-   5-smooth equispaced angular grids :math:`P(k h, \\epsilon)` with compiled
-   C99 mixed-radix 2/3/5 Stockham FFT interpolation/anterpolation for M2M
-   and L2L, pure :math:`O(P)` pointwise complex multiply-add M2L using shared
-   7-orbit :math:`D_4`-symmetric translation tables, and thread-local signature
-   accumulation so peak memory stays minimal even at :math:`k D = 10^6`.
-4. **Seamless Exact Crossover**:
-   Connects low-frequency Bessel/Hankel levels and high-frequency signature
-   levels via the exact Fourier identity
-   :math:`\\widehat{S}_n = i^{-n} M_n` and
-   :math:`\\widehat{L}_n = i^{-n} L_n` (with :math:`r_{\\mathrm{scale}} = 1`),
-   automatically selecting the FP64-safe crossover threshold for any requested
-   tolerance :math:`\\epsilon` and real or complex damped wavenumber
-   :math:`k` (:math:`\\operatorname{Im} k \\ge 0`).
-5. **Fast Compiled Near-Field & Reference Direct Evaluator**:
-   Includes a portable C99 + OpenMP Hankel evaluator (:math:`H_0^{(1)}` and
-   :math:`H_1^{(1)}`) using piecewise Chebyshev/asymptotic approximations for
-   real arguments and power series plus Watson's non-oscillatory integral for
-   complex arguments in the upper half-plane, supporting charges, dipoles,
-   and potential/gradient outputs (``pg = 1, 2``), with a full pure-NumPy
-   fallback.
-"""
+"""Compiled Loopty 2D wideband Helmholtz FMM (low- to high-frequency)."""
 
 from __future__ import annotations
 

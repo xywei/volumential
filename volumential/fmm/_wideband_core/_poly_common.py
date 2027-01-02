@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Shared dim-generic polyhedral Loopty ``@kernel``s and schedule builders.
-
-Consolidates the identical 2D/3D Rokhlin phase-shift accumulation/multiply
-kernels (parameterized by ``n_ch_shift: Const[int]`` in ``{4, 8}``) and the
-multi-target (``c`` / ``opencl`` / ``wasm``) checked schedule & Native-C
-compilation machinery shared by ``_wideband_2d_kernels`` and
-``_wideband_3d_kernels``.
-"""
+# pyright: reportInvalidTypeForm=false, reportGeneralTypeIssues=false
+"""Shared dim-generic polyhedral Loopty ``@kernel``s and schedule builders."""
 
 from __future__ import annotations
 
@@ -28,13 +22,13 @@ _T_c_sh = DType("T_c_sh")
 
 @kernel
 def m2m_shift_accum_kernel(
-    child_slot: Arr[Fin[_n_par_sh], _r_m2m_sh, Fin[_n_slots_sh]],  # pyright: ignore
-    child_quad: Arr[Fin[_n_par_sh], _r_m2m_sh, Fin[n_ch_shift]],  # noqa: F821  # pyright: ignore
-    shift_up: Arr[Fin[n_ch_shift], Fin[_n_dir_sh], _T_c_sh],  # noqa: F821  # pyright: ignore
-    child_sig: Arr[Fin[_n_slots_sh], Fin[_n_dir_sh], _T_c_sh],  # pyright: ignore
-    parent_sig: Arr[Fin[_n_par_sh], Fin[_n_dir_sh], _T_c_sh],  # pyright: ignore
+    child_slot: Arr[Fin[_n_par_sh], _r_m2m_sh, Fin[_n_slots_sh]],
+    child_quad: Arr[Fin[_n_par_sh], _r_m2m_sh, Fin[n_ch_shift]],  # noqa: F821
+    shift_up: Arr[Fin[n_ch_shift], Fin[_n_dir_sh], _T_c_sh],  # noqa: F821
+    child_sig: Arr[Fin[_n_slots_sh], Fin[_n_dir_sh], _T_c_sh],
+    parent_sig: Arr[Fin[_n_par_sh], Fin[_n_dir_sh], _T_c_sh],
     *,
-    n_ch_shift: Const[int] = 4,  # pyright: ignore
+    n_ch_shift: Const[int] = 4,
 ):
     """Shift-multiply child signatures and accumulate into parent signatures."""
     for p_idx in parent_sig.dom:
@@ -47,13 +41,13 @@ def m2m_shift_accum_kernel(
 
 @kernel
 def l2l_shift_mul_kernel(
-    pair_par: Arr[Fin[_n_slots_sh], Fin[_n_par_sh]],  # pyright: ignore
-    pair_quad: Arr[Fin[_n_slots_sh], Fin[n_ch_shift]],  # noqa: F821  # pyright: ignore
-    shift_dn: Arr[Fin[n_ch_shift], Fin[_n_dir_sh], _T_c_sh],  # noqa: F821  # pyright: ignore
-    parent_sig: Arr[Fin[_n_par_sh], Fin[_n_dir_sh], _T_c_sh],  # pyright: ignore
-    shifted: Arr[Fin[_n_slots_sh], Fin[_n_dir_sh], _T_c_sh],  # pyright: ignore
+    pair_par: Arr[Fin[_n_slots_sh], Fin[_n_par_sh]],
+    pair_quad: Arr[Fin[_n_slots_sh], Fin[n_ch_shift]],  # noqa: F821
+    shift_dn: Arr[Fin[n_ch_shift], Fin[_n_dir_sh], _T_c_sh],  # noqa: F821
+    parent_sig: Arr[Fin[_n_par_sh], Fin[_n_dir_sh], _T_c_sh],
+    shifted: Arr[Fin[_n_slots_sh], Fin[_n_dir_sh], _T_c_sh],
     *,
-    n_ch_shift: Const[int] = 4,  # pyright: ignore
+    n_ch_shift: Const[int] = 4,
 ):
     """Multiply parent signatures by child downward Rokhlin shift factors."""
     for e in shifted.dom:
@@ -64,11 +58,7 @@ def l2l_shift_mul_kernel(
 
 
 def apply_wideband_c_schedule(
-    sched: Schedule,
-    outer_loop: str,
-    *,
-    split_complex: bool,
-    parallel: bool,
+    sched: Schedule, outer_loop: str, *, split_complex: bool, parallel: bool
 ) -> Schedule:
     """Apply checked CPU schedule (``split_complex`` + outer parallelism)."""
     if split_complex:
@@ -79,11 +69,7 @@ def apply_wideband_c_schedule(
 
 
 def build_wideband_schedule(
-    kern: Any,
-    outer_loop: str,
-    *,
-    split_complex: bool,
-    target: str = "c",
+    kern: Any, outer_loop: str, *, split_complex: bool, target: str = "c",
     parallel: bool = True,
 ) -> Schedule:
     """Build a checked multi-target (``c``/``opencl``/``wasm``) ``Schedule``."""
@@ -100,18 +86,12 @@ def build_wideband_schedule(
 
 
 def compile_wideband_c_kernel(
-    kern: Any,
-    outer_loop: str,
-    *,
-    split_complex: bool,
-    parallel: bool = True,
+    kern: Any, outer_loop: str, *, split_complex: bool, parallel: bool = True,
     schedule_fn: Callable[[Schedule], Schedule] | None = None,
 ) -> NativeCKernel:
     """Compile and wrap one polyhedral wideband Native-C Loopty kernel."""
-    fn = (
-        schedule_fn
-        if schedule_fn is not None
-        else lambda s: apply_wideband_c_schedule(
+    fn = schedule_fn or (
+        lambda s: apply_wideband_c_schedule(
             s, outer_loop, split_complex=split_complex, parallel=parallel
         )
     )

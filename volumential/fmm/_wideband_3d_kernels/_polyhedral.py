@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Polyhedral multi-target Loopty ``@kernel`` definitions for 3D wideband FMM.
-
-Reuses the shared dim-generic phase-shift kernels and multi-target schedule
-compiler from :mod:`volumential.fmm._wideband_core`, supporting ``complex128``
-and ``complex64`` across ``c``, ``opencl``, and ``wasm``.
-"""
+# pyright: reportInvalidTypeForm=false, reportInvalidTypeArguments=false
+"""Polyhedral multi-target Loopty ``@kernel`` definitions for 3D wideband FMM."""
 
 from __future__ import annotations
 
@@ -38,19 +34,11 @@ from volumential.fmm._wideband_core import (
 
 
 (
-    _n_cous_3d,
-    _n_box_3d,
-    _n_tiles_3d,
-    _n_ell_3d,
-    _n_leaves_3d,
-    _n_src_3d,
-    _n_tgt_3d,
-    _n_pt_3d,
-    _n_dir_3d,
-    _n_l1leaf_3d,
+    _n_cous_3d, _n_box_3d, _n_tiles_3d, _n_ell_3d, _n_leaves_3d,
+    _n_src_3d, _n_tgt_3d, _n_pt_3d, _n_dir_3d, _n_l1leaf_3d,
 ) = dims(
-    "n_cous_3d n_box_3d n_tiles_3d n_ell_3d n_leaves_3d n_src_3d n_tgt_3d "
-    "n_pt_3d n_dir_3d n_l1leaf_3d"
+    "n_cous_3d n_box_3d n_tiles_3d n_ell_3d n_leaves_3d "
+    "n_src_3d n_tgt_3d n_pt_3d n_dir_3d n_l1leaf_3d"
 )
 
 _r3d_pairs = Ragged("r3d_pairs")
@@ -58,35 +46,62 @@ _r3d_leaf_src = Ragged("r3d_leaf_src")
 _r3d_l1_tgt = Ragged("r3d_l1_tgt")
 _r3d_l1_pts = Ragged("r3d_l1_pts")
 
-_T_c3d = DType("T_c3d")
-_T_r3d = DType("T_r3d")
-
+_T_c3d, _T_r3d = DType("T_c3d"), DType("T_r3d")
 ROKHLIN_TILE_WIDTH: int = 64
+
+_A, _F, _R, _C = Arr, Fin, _T_r3d, _T_c3d
+_Fb, _Fl, _Fs, _Ft = _F[_n_box_3d], _F[_n_leaves_3d], _F[_n_src_3d], _F[_n_tgt_3d]
+_Fp, _Fd, _Fl1 = _F[_n_pt_3d], _F[_n_dir_3d], _F[_n_l1leaf_3d]
+_Fc, _Fti, _Fel = _F[_n_cous_3d], _F[_n_tiles_3d], _F[_n_ell_3d]
+_As, _At, _Al = _A[_Fs, _R], _A[_Ft, _R], _A[_Fl, _R]
+_Ap, _Ad = _A[_Fp, _R], _A[_Fd, _R]
+_AbD, _Al1t = _A[_Fb, _Fd, _R], _A[_Fl1, _r3d_l1_tgt, _R]
+_A_locD, _AtgtD = _A[_Fl, Distinct[_Fb]], _A[_Fp, Distinct[_Ft]]
+
+
+def _emit_helm3d_pair(
+    dx: Any, dy: Any, dz: Any, qr: Any, qi: Any, kr: Any, ki: Any,
+    z0: Any, o1: Any, pr_out: Any, pi_out: Any, idx: Any,
+    *, is_real_k: bool,
+    gxr: Any = None, gxi: Any = None, gyr: Any = None, gyi: Any = None,
+    gzr: Any = None, gzi: Any = None,
+) -> None:
+    """Emit one branchless 3D Helmholtz charge interaction (pot + optional grad)."""
+    r2 = let(dx * dx + dy * dy + dz * dz)
+    safe_r2 = let(where(r2 > z0, r2, o1))
+    r = let(sqrt(safe_r2))
+    inv_r = let(where(r2 > z0, o1 / r, z0))
+    amp = let(inv_r) if is_real_k else let(exp(-ki * r) * inv_r)
+    krr = let(kr * r)
+    er, ei = let(amp * cos(krr)), let(amp * sin(krr))
+    pr_out[idx] += er * qr - ei * qi
+    pi_out[idx] += er * qi + ei * qr
+    if gxr is not None:
+        inv_r2 = let(where(r2 > z0, o1 / safe_r2, z0))
+        fr, fi = let((-ki * r - o1) * inv_r2), let(krr * inv_r2)
+        gr_, gi_ = let(er * fr - ei * fi), let(er * fi + ei * fr)
+        fqr, fqi = let(gr_ * qr - gi_ * qi), let(gr_ * qi + gi_ * qr)
+        gxr[idx] += fqr * dx
+        gxi[idx] += fqi * dx
+        gyr[idx] += fqr * dy
+        gyi[idx] += fqi * dy
+        gzr[idx] += fqr * dz
+        gzi[idx] += fqi * dz
 
 
 @kernel
 def m2l_rokhlin_3d_kernel(
-    c_rad: Arr[Fin[_n_cous_3d], Fin[15]],  # pyright: ignore
-    c_dx: Arr[Fin[_n_cous_3d], _T_r3d],  # pyright: ignore
-    c_dy: Arr[Fin[_n_cous_3d], _T_r3d],  # pyright: ignore
-    c_dz: Arr[Fin[_n_cous_3d], _T_r3d],  # pyright: ignore
-    p_src: Arr[Fin[_n_cous_3d], _r3d_pairs, Fin[_n_box_3d]],  # pyright: ignore
-    p_tgt: Arr[Fin[_n_cous_3d], _r3d_pairs, Fin[_n_box_3d]],  # pyright: ignore
-    sx_t: Arr[Fin[_n_tiles_3d], Fin[64], _T_r3d],  # pyright: ignore
-    sy_t: Arr[Fin[_n_tiles_3d], Fin[64], _T_r3d],  # pyright: ignore
-    sz_t: Arr[Fin[_n_tiles_3d], Fin[64], _T_r3d],  # pyright: ignore
-    c_rev: Arr[Fin[15], Fin[_n_ell_3d], _T_c3d],  # pyright: ignore
-    a_rev: Arr[Fin[_n_ell_3d], _T_r3d],  # pyright: ignore
-    b_rev: Arr[Fin[_n_ell_3d], _T_r3d],  # pyright: ignore
-    f_in: Arr[Fin[_n_box_3d], Fin[_n_tiles_3d], Fin[64], _T_c3d],  # pyright: ignore
-    g_out: Arr[Fin[_n_box_3d], Fin[_n_tiles_3d], Fin[64], _T_c3d],  # pyright: ignore
+    c_rad: _A[_Fc, _F[15]], c_dx: _A[_Fc, _R], c_dy: _A[_Fc, _R], c_dz: _A[_Fc, _R],
+    p_src: _A[_Fc, _r3d_pairs, _Fb], p_tgt: _A[_Fc, _r3d_pairs, _Fb],
+    sx_t: _A[_Fti, _F[64], _R], sy_t: _A[_Fti, _F[64], _R],
+    sz_t: _A[_Fti, _F[64], _R], c_rev: _A[_F[15], _Fel, _C],
+    a_rev: _A[_Fel, _R], b_rev: _A[_Fel, _R],
+    f_in: _A[_Fb, _Fti, _F[64], _C], g_out: _A[_Fb, _Fti, _F[64], _C],
 ):
     """Vectorized 64-lane Clenshaw Rokhlin diagonal 3D M2L kernel."""
     for tile in sx_t.dom:
-        mu = scratch(Fin[64], _T_r3d)
-        b0 = scratch(Fin[64], _T_c3d)
-        b1 = scratch(Fin[64], _T_c3d)
-        b2 = scratch(Fin[64], _T_c3d)
+        mu = scratch(_F[64], _R)
+        b0, b1, b2 = scratch(_F[64], _C), scratch(_F[64], _C), scratch(_F[64], _C)
         for c in c_rad.dom:
             rad = let(c_rad[c])
             cdx, cdy, cdz = let(c_dx[c]), let(c_dy[c]), let(c_dz[c])
@@ -94,8 +109,7 @@ def m2l_rokhlin_3d_kernel(
                 mu[k] = (
                     sx_t[tile, k] * cdx + sy_t[tile, k] * cdy + sz_t[tile, k] * cdz
                 )
-                b1[k] = 0.0
-                b2[k] = 0.0
+                b1[k], b2[k] = 0.0, 0.0
             for idx in a_rev.dom:
                 cr, av, bv = let(c_rev[rad, idx]), let(a_rev[idx]), let(b_rev[idx])
                 for k in sx_t.dom[0]:
@@ -112,25 +126,10 @@ def m2l_rokhlin_3d_kernel(
 
 @kernel
 def p2m_high_3d_kernel(
-    leaf_loc: Arr[Fin[_n_leaves_3d], Distinct[Fin[_n_box_3d]]],  # pyright: ignore
-    leaf_src: Arr[Fin[_n_leaves_3d], _r3d_leaf_src, Fin[_n_src_3d]],  # pyright: ignore
-    leaf_cx: Arr[Fin[_n_leaves_3d], _T_r3d],  # pyright: ignore
-    leaf_cy: Arr[Fin[_n_leaves_3d], _T_r3d],  # pyright: ignore
-    leaf_cz: Arr[Fin[_n_leaves_3d], _T_r3d],  # pyright: ignore
-    sx: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sy: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sz: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    cr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    ci: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    dir_x: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_y: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_z: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    f_r: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    f_i: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
+    leaf_loc: _A_locD, leaf_src: _A[_Fl, _r3d_leaf_src, _Fs],
+    leaf_cx: _Al, leaf_cy: _Al, leaf_cz: _Al, sx: _As, sy: _As, sz: _As,
+    cr: _As, ci: _As, kr: _R, ki: _R, dir_x: _Ad, dir_y: _Ad, dir_z: _Ad,
+    f_r: _AbD, f_i: _AbD, *, is_real_k: Const[bool] = True,
 ):
     """High-frequency 3D leaf P2M (charges) into spherical Rokhlin signatures."""
     for li in leaf_loc.dom:
@@ -151,32 +150,11 @@ def p2m_high_3d_kernel(
 
 @kernel
 def p2m_high_dip_3d_kernel(
-    leaf_loc: Arr[Fin[_n_leaves_3d], Distinct[Fin[_n_box_3d]]],  # pyright: ignore
-    leaf_src: Arr[Fin[_n_leaves_3d], _r3d_leaf_src, Fin[_n_src_3d]],  # pyright: ignore
-    leaf_cx: Arr[Fin[_n_leaves_3d], _T_r3d],  # pyright: ignore
-    leaf_cy: Arr[Fin[_n_leaves_3d], _T_r3d],  # pyright: ignore
-    leaf_cz: Arr[Fin[_n_leaves_3d], _T_r3d],  # pyright: ignore
-    sx: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sy: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sz: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    cr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    ci: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    pxr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    pxi: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    pyr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    pyi: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    pzr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    pzi: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    chg_weight: _T_r3d,  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    dir_x: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_y: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_z: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    f_r: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    f_i: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
+    leaf_loc: _A_locD, leaf_src: _A[_Fl, _r3d_leaf_src, _Fs],
+    leaf_cx: _Al, leaf_cy: _Al, leaf_cz: _Al, sx: _As, sy: _As, sz: _As,
+    cr: _As, ci: _As, pxr: _As, pxi: _As, pyr: _As, pyi: _As, pzr: _As, pzi: _As,
+    chg_weight: _R, kr: _R, ki: _R, dir_x: _Ad, dir_y: _Ad, dir_z: _Ad,
+    f_r: _AbD, f_i: _AbD, *, is_real_k: Const[bool] = True,
 ):
     """High-frequency 3D leaf P2M (charges + dipoles) into spherical signatures."""
     for li in leaf_loc.dom:
@@ -186,9 +164,10 @@ def p2m_high_dip_3d_kernel(
             s = let(leaf_src[li, j])
             rx, ry, rz = let(sx[s] - bx), let(sy[s] - by), let(sz[s] - bz)
             qr, qi = let(chg_weight * cr[s]), let(chg_weight * ci[s])
-            x0, x1 = let(pxr[s]), let(pxi[s])
-            y0, y1 = let(pyr[s]), let(pyi[s])
-            z0, z1 = let(pzr[s]), let(pzi[s])
+            x0, x1, y0, y1, z0, z1 = (
+                let(pxr[s]), let(pxi[s]), let(pyr[s]),
+                let(pyi[s]), let(pzr[s]), let(pzi[s]),
+            )
             for d in dir_x.dom:
                 dx_d, dy_d, dz_d = let(dir_x[d]), let(dir_y[d]), let(dir_z[d])
                 dot = let(dx_d * rx + dy_d * ry + dz_d * rz)
@@ -203,67 +182,14 @@ def p2m_high_dip_3d_kernel(
                 f_i[loc, d] += wr * ei + wi * er
 
 
-@kernel
-def l2p_high_3d_kernel(
-    tgt_idx: Arr[Fin[_n_pt_3d], Distinct[Fin[_n_tgt_3d]]],  # pyright: ignore
-    tgt_loc: Arr[Fin[_n_pt_3d], Fin[_n_box_3d]],  # pyright: ignore
-    rx_arr: Arr[Fin[_n_pt_3d], _T_r3d],  # pyright: ignore
-    ry_arr: Arr[Fin[_n_pt_3d], _T_r3d],  # pyright: ignore
-    rz_arr: Arr[Fin[_n_pt_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    dir_x: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_y: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_z: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    weights: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    g_r: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    g_i: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    pot_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    pot_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
-):
-    """Target-parallel high-frequency 3D leaf L2P (potential only)."""
-    for p_i in tgt_idx.dom:
-        ti, loc = let(tgt_idx[p_i]), let(tgt_loc[p_i])
-        rx, ry, rz = let(rx_arr[p_i]), let(ry_arr[p_i]), let(rz_arr[p_i])
-        for d in dir_x.dom:
-            dot = let(dir_x[d] * rx + dir_y[d] * ry + dir_z[d] * rz)
-            ang = let(kr * dot)
-            amp = let(weights[d]) if is_real_k else let(exp(-ki * dot) * weights[d])
-            er, ei = let(amp * cos(ang)), let(amp * sin(ang))
-            gr, gi = let(g_r[loc, d]), let(g_i[loc, d])
-            pot_r[ti] += er * gr - ei * gi
-            pot_i[ti] += er * gi + ei * gr
-
-
-@kernel
-def l2p_high_grad_3d_kernel(
-    tgt_idx: Arr[Fin[_n_pt_3d], Distinct[Fin[_n_tgt_3d]]],  # pyright: ignore
-    tgt_loc: Arr[Fin[_n_pt_3d], Fin[_n_box_3d]],  # pyright: ignore
-    rx_arr: Arr[Fin[_n_pt_3d], _T_r3d],  # pyright: ignore
-    ry_arr: Arr[Fin[_n_pt_3d], _T_r3d],  # pyright: ignore
-    rz_arr: Arr[Fin[_n_pt_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    dir_x: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_y: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    dir_z: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    weights: Arr[Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    g_r: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    g_i: Arr[Fin[_n_box_3d], Fin[_n_dir_3d], _T_r3d],  # pyright: ignore
-    pot_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    pot_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gx_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gx_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gy_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gy_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gz_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gz_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
-):
-    """Target-parallel high-frequency 3D leaf L2P (potential + gradient)."""
+def _emit_l2p_high_3d(
+    tgt_idx: Any, tgt_loc: Any, rx_arr: Any, ry_arr: Any, rz_arr: Any,
+    kr: Any, ki: Any, dir_x: Any, dir_y: Any, dir_z: Any, weights: Any,
+    g_r: Any, g_i: Any, pot_r: Any, pot_i: Any, *, is_real_k: bool,
+    gx_r: Any = None, gx_i: Any = None, gy_r: Any = None, gy_i: Any = None,
+    gz_r: Any = None, gz_i: Any = None,
+) -> None:
+    """Shared body for high-frequency 3D L2P (potential and optional gradient)."""
     for p_i in tgt_idx.dom:
         ti, loc = let(tgt_idx[p_i]), let(tgt_loc[p_i])
         rx, ry, rz = let(rx_arr[p_i]), let(ry_arr[p_i]), let(rz_arr[p_i])
@@ -277,31 +203,53 @@ def l2p_high_grad_3d_kernel(
             vr, vi = let(er * gr - ei * gi), let(er * gi + ei * gr)
             pot_r[ti] += vr
             pot_i[ti] += vi
-            ikv_r, ikv_i = let(-ki * vr - kr * vi), let(-ki * vi + kr * vr)
-            gx_r[ti] += dx_d * ikv_r
-            gx_i[ti] += dx_d * ikv_i
-            gy_r[ti] += dy_d * ikv_r
-            gy_i[ti] += dy_d * ikv_i
-            gz_r[ti] += dz_d * ikv_r
-            gz_i[ti] += dz_d * ikv_i
+            if gx_r is not None:
+                ikv_r, ikv_i = let(-ki * vr - kr * vi), let(-ki * vi + kr * vr)
+                gx_r[ti] += dx_d * ikv_r
+                gx_i[ti] += dx_d * ikv_i
+                gy_r[ti] += dy_d * ikv_r
+                gy_i[ti] += dy_d * ikv_i
+                gz_r[ti] += dz_d * ikv_r
+                gz_i[ti] += dz_d * ikv_i
+
+
+@kernel
+def l2p_high_3d_kernel(
+    tgt_idx: _AtgtD, tgt_loc: _A[_Fp, _Fb],
+    rx_arr: _Ap, ry_arr: _Ap, rz_arr: _Ap, kr: _R, ki: _R,
+    dir_x: _Ad, dir_y: _Ad, dir_z: _Ad, weights: _Ad,
+    g_r: _AbD, g_i: _AbD, pot_r: _At, pot_i: _At,
+    *, is_real_k: Const[bool] = True,
+):
+    """Target-parallel high-frequency 3D leaf L2P (potential only)."""
+    _emit_l2p_high_3d(
+        tgt_idx, tgt_loc, rx_arr, ry_arr, rz_arr, kr, ki, dir_x, dir_y, dir_z,
+        weights, g_r, g_i, pot_r, pot_i, is_real_k=bool(is_real_k),
+    )
+
+
+@kernel
+def l2p_high_grad_3d_kernel(
+    tgt_idx: _AtgtD, tgt_loc: _A[_Fp, _Fb],
+    rx_arr: _Ap, ry_arr: _Ap, rz_arr: _Ap, kr: _R, ki: _R,
+    dir_x: _Ad, dir_y: _Ad, dir_z: _Ad, weights: _Ad,
+    g_r: _AbD, g_i: _AbD, pot_r: _At, pot_i: _At,
+    gx_r: _At, gx_i: _At, gy_r: _At, gy_i: _At, gz_r: _At, gz_i: _At,
+    *, is_real_k: Const[bool] = True,
+):
+    """Target-parallel high-frequency 3D leaf L2P (potential + gradient)."""
+    _emit_l2p_high_3d(
+        tgt_idx, tgt_loc, rx_arr, ry_arr, rz_arr, kr, ki, dir_x, dir_y, dir_z,
+        weights, g_r, g_i, pot_r, pot_i, is_real_k=bool(is_real_k),
+        gx_r=gx_r, gx_i=gx_i, gy_r=gy_r, gy_i=gy_i, gz_r=gz_r, gz_i=gz_i,
+    )
 
 
 @kernel
 def direct_helmholtz_3d_kernel(
-    sx: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sy: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sz: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    tx: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    ty: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    tz: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    cr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    ci: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    pot_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    pot_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
+    sx: _As, sy: _As, sz: _As, tx: _At, ty: _At, tz: _At,
+    cr: _As, ci: _As, kr: _R, ki: _R, pot_r: _At, pot_i: _At,
+    *, is_real_k: Const[bool] = True,
 ):
     """Branchless 3D Helmholtz direct charge kernel (potential only)."""
     for i in tx.dom:
@@ -309,40 +257,19 @@ def direct_helmholtz_3d_kernel(
         z0 = let(kr - kr)
         o1 = let(z0 + 1)
         for j in sx.dom:
-            dx, dy, dz = let(xi - sx[j]), let(yi - sy[j]), let(zi - sz[j])
-            r2 = let(dx * dx + dy * dy + dz * dz)
-            r = let(sqrt(where(r2 > z0, r2, o1)))
-            inv_r = let(where(r2 > z0, o1 / r, z0))
-            amp = let(inv_r) if is_real_k else let(exp(-ki * r) * inv_r)
-            krr = let(kr * r)
-            er, ei = let(amp * cos(krr)), let(amp * sin(krr))
-            qr, qi = let(cr[j]), let(ci[j])
-            pot_r[i] += er * qr - ei * qi
-            pot_i[i] += er * qi + ei * qr
+            _emit_helm3d_pair(
+                let(xi - sx[j]), let(yi - sy[j]), let(zi - sz[j]),
+                let(cr[j]), let(ci[j]), kr, ki, z0, o1, pot_r, pot_i, i,
+                is_real_k=bool(is_real_k),
+            )
 
 
 @kernel
 def direct_helmholtz_grad_3d_kernel(
-    sx: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sy: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sz: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    tx: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    ty: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    tz: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    cr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    ci: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    pot_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    pot_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gx_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gx_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gy_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gy_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gz_r: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    gz_i: Arr[Fin[_n_tgt_3d], _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
+    sx: _As, sy: _As, sz: _As, tx: _At, ty: _At, tz: _At,
+    cr: _As, ci: _As, kr: _R, ki: _R, pot_r: _At, pot_i: _At,
+    gx_r: _At, gx_i: _At, gy_r: _At, gy_i: _At, gz_r: _At, gz_i: _At,
+    *, is_real_k: Const[bool] = True,
 ):
     """Branchless 3D Helmholtz direct charge kernel (potential + gradient)."""
     for i in tx.dom:
@@ -350,46 +277,19 @@ def direct_helmholtz_grad_3d_kernel(
         z0 = let(kr - kr)
         o1 = let(z0 + 1)
         for j in sx.dom:
-            dx, dy, dz = let(xi - sx[j]), let(yi - sy[j]), let(zi - sz[j])
-            r2 = let(dx * dx + dy * dy + dz * dz)
-            safe_r2 = let(where(r2 > z0, r2, o1))
-            r = let(sqrt(safe_r2))
-            inv_r = let(where(r2 > z0, o1 / r, z0))
-            amp = let(inv_r) if is_real_k else let(exp(-ki * r) * inv_r)
-            krr = let(kr * r)
-            er, ei = let(amp * cos(krr)), let(amp * sin(krr))
-            qr, qi = let(cr[j]), let(ci[j])
-            pot_r[i] += er * qr - ei * qi
-            pot_i[i] += er * qi + ei * qr
-            inv_r2 = let(where(r2 > z0, o1 / safe_r2, z0))
-            fr, fi = let((-ki * r - o1) * inv_r2), let(krr * inv_r2)
-            gr_, gi_ = let(er * fr - ei * fi), let(er * fi + ei * fr)
-            fqr, fqi = let(gr_ * qr - gi_ * qi), let(gr_ * qi + gi_ * qr)
-            gx_r[i] += fqr * dx
-            gx_i[i] += fqi * dx
-            gy_r[i] += fqr * dy
-            gy_i[i] += fqi * dy
-            gz_r[i] += fqr * dz
-            gz_i[i] += fqi * dz
+            _emit_helm3d_pair(
+                let(xi - sx[j]), let(yi - sy[j]), let(zi - sz[j]),
+                let(cr[j]), let(ci[j]), kr, ki, z0, o1, pot_r, pot_i, i,
+                is_real_k=bool(is_real_k),
+                gxr=gx_r, gxi=gx_i, gyr=gy_r, gyi=gy_i, gzr=gz_r, gzi=gz_i,
+            )
 
 
 @kernel
 def p2p_list1_helmholtz_3d_kernel(
-    l1_src_pts: Arr[Fin[_n_l1leaf_3d], _r3d_l1_pts, Fin[_n_src_3d]],  # pyright: ignore
-    sx: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sy: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sz: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    tx: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    ty: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    tz: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    cr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    ci: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    pot_r: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    pot_i: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
+    l1_src_pts: _A[_Fl1, _r3d_l1_pts, _Fs], sx: _As, sy: _As, sz: _As,
+    tx: _Al1t, ty: _Al1t, tz: _Al1t, cr: _As, ci: _As, kr: _R, ki: _R,
+    pot_r: _Al1t, pot_i: _Al1t, *, is_real_k: Const[bool] = True,
 ):
     """Leaf-parallel branchless 3D List-1 Helmholtz P2P (potential only)."""
     for li in pot_r.dom:
@@ -399,41 +299,20 @@ def p2p_list1_helmholtz_3d_kernel(
             xi, yi, zi = let(tx[li, p]), let(ty[li, p]), let(tz[li, p])
             for q in l1_src_pts.dom[li]:
                 s = let(l1_src_pts[li, q])
-                dx, dy, dz = let(xi - sx[s]), let(yi - sy[s]), let(zi - sz[s])
-                r2 = let(dx * dx + dy * dy + dz * dz)
-                r = let(sqrt(where(r2 > z0, r2, o1)))
-                inv_r = let(where(r2 > z0, o1 / r, z0))
-                amp = let(inv_r) if is_real_k else let(exp(-ki * r) * inv_r)
-                krr = let(kr * r)
-                er, ei = let(amp * cos(krr)), let(amp * sin(krr))
-                qr, qi = let(cr[s]), let(ci[s])
-                pot_r[li, p] += er * qr - ei * qi
-                pot_i[li, p] += er * qi + ei * qr
+                _emit_helm3d_pair(
+                    let(xi - sx[s]), let(yi - sy[s]), let(zi - sz[s]),
+                    let(cr[s]), let(ci[s]), kr, ki, z0, o1, pot_r, pot_i, (li, p),
+                    is_real_k=bool(is_real_k),
+                )
 
 
 @kernel
 def p2p_list1_helmholtz_grad_3d_kernel(
-    l1_src_pts: Arr[Fin[_n_l1leaf_3d], _r3d_l1_pts, Fin[_n_src_3d]],  # pyright: ignore
-    sx: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sy: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    sz: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    tx: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    ty: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    tz: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    cr: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    ci: Arr[Fin[_n_src_3d], _T_r3d],  # pyright: ignore
-    kr: _T_r3d,  # pyright: ignore
-    ki: _T_r3d,  # pyright: ignore
-    pot_r: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    pot_i: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    gx_r: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    gx_i: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    gy_r: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    gy_i: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    gz_r: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    gz_i: Arr[Fin[_n_l1leaf_3d], _r3d_l1_tgt, _T_r3d],  # pyright: ignore
-    *,
-    is_real_k: Const[bool] = True,  # pyright: ignore
+    l1_src_pts: _A[_Fl1, _r3d_l1_pts, _Fs], sx: _As, sy: _As, sz: _As,
+    tx: _Al1t, ty: _Al1t, tz: _Al1t, cr: _As, ci: _As, kr: _R, ki: _R,
+    pot_r: _Al1t, pot_i: _Al1t, gx_r: _Al1t, gx_i: _Al1t,
+    gy_r: _Al1t, gy_i: _Al1t, gz_r: _Al1t, gz_i: _Al1t,
+    *, is_real_k: Const[bool] = True,
 ):
     """Leaf-parallel branchless 3D List-1 Helmholtz P2P (potential + grad)."""
     for li in pot_r.dom:
@@ -443,70 +322,39 @@ def p2p_list1_helmholtz_grad_3d_kernel(
             xi, yi, zi = let(tx[li, p]), let(ty[li, p]), let(tz[li, p])
             for q in l1_src_pts.dom[li]:
                 s = let(l1_src_pts[li, q])
-                dx, dy, dz = let(xi - sx[s]), let(yi - sy[s]), let(zi - sz[s])
-                r2 = let(dx * dx + dy * dy + dz * dz)
-                safe_r2 = let(where(r2 > z0, r2, o1))
-                r = let(sqrt(safe_r2))
-                inv_r = let(where(r2 > z0, o1 / r, z0))
-                amp = let(inv_r) if is_real_k else let(exp(-ki * r) * inv_r)
-                krr = let(kr * r)
-                er, ei = let(amp * cos(krr)), let(amp * sin(krr))
-                qr, qi = let(cr[s]), let(ci[s])
-                pot_r[li, p] += er * qr - ei * qi
-                pot_i[li, p] += er * qi + ei * qr
-                inv_r2 = let(where(r2 > z0, o1 / safe_r2, z0))
-                fr, fi = let((-ki * r - o1) * inv_r2), let(krr * inv_r2)
-                gr_, gi_ = let(er * fr - ei * fi), let(er * fi + ei * fr)
-                fqr, fqi = let(gr_ * qr - gi_ * qi), let(gr_ * qi + gi_ * qr)
-                gx_r[li, p] += fqr * dx
-                gx_i[li, p] += fqi * dx
-                gy_r[li, p] += fqr * dy
-                gy_i[li, p] += fqi * dy
-                gz_r[li, p] += fqr * dz
-                gz_i[li, p] += fqi * dz
+                _emit_helm3d_pair(
+                    let(xi - sx[s]), let(yi - sy[s]), let(zi - sz[s]),
+                    let(cr[s]), let(ci[s]), kr, ki, z0, o1, pot_r, pot_i, (li, p),
+                    is_real_k=bool(is_real_k),
+                    gxr=gx_r, gxi=gx_i, gyr=gy_r, gyi=gy_i, gzr=gz_r, gzi=gz_i,
+                )
 
 
 m2m_high_shift_accum_3d_kernel = m2m_shift_accum_kernel.specialize(n_ch_shift=8)
 l2l_high_shift_mul_3d_kernel = l2l_shift_mul_kernel.specialize(n_ch_shift=8)
 
-_WIDEBAND_3D_KERNELS: dict[str, Any] = {
-    "m2l_rokhlin": m2l_rokhlin_3d_kernel,
-    "p2m_high": p2m_high_3d_kernel,
-    "p2m_high_dip": p2m_high_dip_3d_kernel,
-    "l2p_high": l2p_high_3d_kernel,
-    "l2p_high_grad": l2p_high_grad_3d_kernel,
-    "m2m_high_shift_accum": m2m_high_shift_accum_3d_kernel,
-    "l2l_high_shift_mul": l2l_high_shift_mul_3d_kernel,
-    "direct_helmholtz": direct_helmholtz_3d_kernel,
-    "direct_helmholtz_grad": direct_helmholtz_grad_3d_kernel,
-    "p2p_list1_helmholtz": p2p_list1_helmholtz_3d_kernel,
-    "p2p_list1_helmholtz_grad": p2p_list1_helmholtz_grad_3d_kernel,
+_SPECS_3D: dict[str, tuple[Any, str]] = {
+    "m2l_rokhlin": (m2l_rokhlin_3d_kernel, "tile"),
+    "p2m_high": (p2m_high_3d_kernel, "li"),
+    "p2m_high_dip": (p2m_high_dip_3d_kernel, "li"),
+    "l2p_high": (l2p_high_3d_kernel, "p_i"),
+    "l2p_high_grad": (l2p_high_grad_3d_kernel, "p_i"),
+    "m2m_high_shift_accum": (m2m_high_shift_accum_3d_kernel, "p_idx"),
+    "l2l_high_shift_mul": (l2l_high_shift_mul_3d_kernel, "e"),
+    "direct_helmholtz": (direct_helmholtz_3d_kernel, "i"),
+    "direct_helmholtz_grad": (direct_helmholtz_grad_3d_kernel, "i"),
+    "p2p_list1_helmholtz": (p2p_list1_helmholtz_3d_kernel, "li"),
+    "p2p_list1_helmholtz_grad": (p2p_list1_helmholtz_grad_3d_kernel, "li"),
 }
-
+_WIDEBAND_3D_KERNELS: dict[str, Any] = {k: v[0] for k, v in _SPECS_3D.items()}
+_OUTER_LOOP_NAME_3D: dict[str, str] = {k: v[1] for k, v in _SPECS_3D.items()}
 _COMPLEX_3D_KINDS: frozenset[str] = frozenset(
     {"m2l_rokhlin", "m2m_high_shift_accum", "l2l_high_shift_mul"}
 )
 
-_OUTER_LOOP_NAME_3D: dict[str, str] = {
-    "m2l_rokhlin": "tile",
-    "p2m_high": "li",
-    "p2m_high_dip": "li",
-    "l2p_high": "p_i",
-    "l2p_high_grad": "p_i",
-    "m2m_high_shift_accum": "p_idx",
-    "l2l_high_shift_mul": "e",
-    "direct_helmholtz": "i",
-    "direct_helmholtz_grad": "i",
-    "p2p_list1_helmholtz": "li",
-    "p2p_list1_helmholtz_grad": "li",
-}
-
 
 def _specialize_wideband_3d_kernel(
-    kind: str,
-    dtype_str: str,
-    *,
-    is_real_k: bool = True,
+    kind: str, dtype_str: str, *, is_real_k: bool = True
 ) -> Any:
     """Specialize one symbolic 3D wideband ``@kernel`` for dtype and flags."""
     if kind not in _WIDEBAND_3D_KERNELS:
@@ -526,11 +374,7 @@ def _specialize_wideband_3d_kernel(
 
 
 def _apply_wideband_3d_c_schedule(
-    sched: Schedule,
-    kind: str,
-    dtype_str: str,
-    *,
-    parallel: bool,
+    sched: Schedule, kind: str, dtype_str: str, *, parallel: bool
 ) -> Schedule:
     """Apply checked CPU schedule (``split_complex`` + outer parallelism)."""
     split_c = kind in _COMPLEX_3D_KINDS and np.dtype(dtype_str).kind == "c"
@@ -541,39 +385,26 @@ def _apply_wideband_3d_c_schedule(
 
 @lru_cache(maxsize=256)
 def wideband_3d_schedule(
-    kind: str,
-    dtype_str: str = "<c16",
-    *,
-    target: str = "c",
-    parallel: bool = True,
-    is_real_k: bool = True,
+    kind: str, dtype_str: str = "<c16", *, target: str = "c",
+    parallel: bool = True, is_real_k: bool = True,
 ) -> Schedule:
     """Build a checked multi-target :class:`~loopty.Schedule` for 3D wideband FMM."""
     kern = _specialize_wideband_3d_kernel(kind, dtype_str, is_real_k=is_real_k)
     split_c = kind in _COMPLEX_3D_KINDS and np.dtype(dtype_str).kind == "c"
     return build_wideband_schedule(
-        kern,
-        _OUTER_LOOP_NAME_3D[kind],
-        split_complex=split_c,
-        target=target,
-        parallel=parallel,
+        kern, _OUTER_LOOP_NAME_3D[kind], split_complex=split_c,
+        target=target, parallel=parallel,
     )
 
 
 @lru_cache(maxsize=256)
 def native_c_wideband_3d_kernel(
-    kind: str,
-    dtype_str: str = "<c16",
-    *,
-    parallel: bool = True,
+    kind: str, dtype_str: str = "<c16", *, parallel: bool = True,
     is_real_k: bool = True,
 ) -> NativeCKernel:
     """Compile and cache one Native-C 3D wideband Loopty kernel."""
     kern = _specialize_wideband_3d_kernel(kind, dtype_str, is_real_k=is_real_k)
     split_c = kind in _COMPLEX_3D_KINDS and np.dtype(dtype_str).kind == "c"
     return compile_wideband_c_kernel(
-        kern,
-        _OUTER_LOOP_NAME_3D[kind],
-        split_complex=split_c,
-        parallel=parallel,
+        kern, _OUTER_LOOP_NAME_3D[kind], split_complex=split_c, parallel=parallel
     )

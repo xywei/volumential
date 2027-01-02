@@ -1,36 +1,42 @@
 # SPDX-License-Identifier: MIT
-# ruff: noqa: E501
 # pyright: reportInvalidTypeForm=false, reportInvalidTypeArguments=false
 """2D Laplace, Cauchy, and Bessel (Yukawa/Helmholtz) far-field Loopty kernels."""
 
 from __future__ import annotations
 
-from loopty import Arr, Const, Distinct, Fin, kernel, let, scratch
+from typing import Any
+
+from loopty import Arr, Const, Fin, kernel, let, scratch
 from loopty.math import log, where
 
-from volumential.fmm._classical_kernels._dims import (
-    _l2_nbr_cl,
-    _leaf_pts_cl,
-    _n_act_t_cl,
-    _n_bx_cl,
-    _n_lv_cl,
-    _n_m_cl,
-    _n_ord1_cl,
-    _n_slot_cl,
-    _n_src_cl,
-    _n_tgt_cl,
-    _nd_cl,
-    _T_cl,
-)
+from volumential.fmm._classical_kernels import _dims as _d
+from volumential.fmm._classical_kernels._p2p_2d import _cm
+
+
+_T = _d._T_cl
+_Ad2 = Arr[_d._F_nd, Fin[2], _d._Fsrc, _T]
+_Al2 = Arr[_d._Fbx, _d._l2_nbr_cl, _d._Fbx]
+_Ab2s = Arr[_d._Fat, _d._l2_nbr_cl, _d._Fbx]
+_Ab2l = Arr[_d._Fat, _d._l2_nbr_cl, _d._Fsl]
+_A_out2 = Arr[_d._F_nd, Fin[6], _d._Ftgt, _T]
+
+
+def _emit_cpow(wr: Any, wi: Any, dom: Any) -> tuple[Any, Any]:
+    """Allocate and fill complex powers ``(wr + i wi)^k`` over ``dom``."""
+    pr, pi = scratch((_d._F_o1,), dtype=_T), scratch((_d._F_o1,), dtype=_T)
+    for k in dom:
+        if k == 0:
+            pr[k], pi[k] = 1.0, 0.0
+        else:
+            pr[k], pi[k] = _cm(pr[k - 1], pi[k - 1], wr, wi)
+    return pr, pi
 
 
 @kernel
 def fmm2d_lap_p2m_kernel(
-    cx: Arr[Fin[_n_lv_cl], _T_cl], cy: Arr[Fin[_n_lv_cl], _T_cl], inv_r: Arr[Fin[_n_lv_cl], _T_cl],
-    sx: Arr[Fin[_n_lv_cl], _leaf_pts_cl, _T_cl], sy: Arr[Fin[_n_lv_cl], _leaf_pts_cl, _T_cl],
-    q_idx: Arr[Fin[_n_lv_cl], _leaf_pts_cl, Fin[_n_src_cl]],
-    src_den: Arr[Fin[_nd_cl], Fin[3], Fin[_n_src_cl], _T_cl], inv_k: Arr[Fin[_n_ord1_cl], _T_cl],
-    mp_r: Arr[Fin[_n_lv_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], mp_i: Arr[Fin[_n_lv_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
+    cx: _d._Alv, cy: _d._Alv, inv_r: _d._Alv, sx: _d._Alvp, sy: _d._Alvp,
+    q_idx: _d._Alvq, src_den: _d._Ad3, inv_k: _d._Ao1,
+    mp_r: _d._AlvO1, mp_i: _d._AlvO1,
     *, has_chg: Const[bool] = True, has_dip: Const[bool] = True,
 ):
     """2D Laplace P2M multipole expansion over adaptive leaf boxes."""
@@ -38,14 +44,10 @@ def fmm2d_lap_p2m_kernel(
         cbx, cby, ir = let(cx[li]), let(cy[li]), let(inv_r[li])
         for p_i in sx.dom[li]:
             src_i = let(q_idx[li, p_i])
-            wr, wi = let((sx[li, p_i] - cbx) * ir), let((sy[li, p_i] - cby) * ir)
-            wp_r, wp_i = scratch((Fin[_n_ord1_cl],), dtype=_T_cl), scratch((Fin[_n_ord1_cl],), dtype=_T_cl)
-            for k in inv_k.dom:
-                if k == 0:
-                    wp_r[k], wp_i[k] = 1.0, 0.0
-                else:
-                    wp_r[k] = wp_r[k - 1] * wr - wp_i[k - 1] * wi
-                    wp_i[k] = wp_r[k - 1] * wi + wp_i[k - 1] * wr
+            wp_r, wp_i = _emit_cpow(
+                let((sx[li, p_i] - cbx) * ir), let((sy[li, p_i] - cby) * ir),
+                inv_k.dom,
+            )
             for d in src_den.dom:
                 qj = let(src_den[d, 0, src_i]) if has_chg else 0.0
                 dxj = let(src_den[d, 1, src_i] * ir) if has_dip else 0.0
@@ -59,18 +61,16 @@ def fmm2d_lap_p2m_kernel(
                             mp_r[li, d, k] += (-qj * inv_k[k]) * wp_r[k]
                             mp_i[li, d, k] += (-qj * inv_k[k]) * wp_i[k]
                         if has_dip:
-                            mp_r[li, d, k] -= dxj * wp_r[k - 1] - dyj * wp_i[k - 1]
-                            mp_i[li, d, k] -= dxj * wp_i[k - 1] + dyj * wp_r[k - 1]
+                            dr, di = _cm(dxj, dyj, wp_r[k - 1], wp_i[k - 1])
+                            mp_r[li, d, k] -= dr
+                            mp_i[li, d, k] -= di
 
 
 @kernel
 def fmm2d_cauchy_p2m_kernel(
-    cx: Arr[Fin[_n_lv_cl], _T_cl], cy: Arr[Fin[_n_lv_cl], _T_cl], inv_r: Arr[Fin[_n_lv_cl], _T_cl],
-    sx: Arr[Fin[_n_lv_cl], _leaf_pts_cl, _T_cl], sy: Arr[Fin[_n_lv_cl], _leaf_pts_cl, _T_cl],
-    q_idx: Arr[Fin[_n_lv_cl], _leaf_pts_cl, Fin[_n_src_cl]],
-    den_r: Arr[Fin[_nd_cl], Fin[2], Fin[_n_src_cl], _T_cl], den_i: Arr[Fin[_nd_cl], Fin[2], Fin[_n_src_cl], _T_cl],
-    km1_val: Arr[Fin[_n_ord1_cl], _T_cl],
-    mp_r: Arr[Fin[_n_lv_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], mp_i: Arr[Fin[_n_lv_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
+    cx: _d._Alv, cy: _d._Alv, inv_r: _d._Alv, sx: _d._Alvp, sy: _d._Alvp,
+    q_idx: _d._Alvq, den_r: _Ad2, den_i: _Ad2, km1_val: _d._Ao1,
+    mp_r: _d._AlvO1, mp_i: _d._AlvO1,
 ):
     """2D holomorphic Cauchy P2M over adaptive leaf boxes."""
     for li in cx.dom:
@@ -78,34 +78,31 @@ def fmm2d_cauchy_p2m_kernel(
         ir2 = let(ir * ir)
         for p_i in sx.dom[li]:
             src_i = let(q_idx[li, p_i])
-            wr, wi = let((sx[li, p_i] - cbx) * ir), let((sy[li, p_i] - cby) * ir)
-            wp_r, wp_i = scratch((Fin[_n_ord1_cl],), dtype=_T_cl), scratch((Fin[_n_ord1_cl],), dtype=_T_cl)
-            for k in km1_val.dom:
-                if k == 0:
-                    wp_r[k], wp_i[k] = 1.0, 0.0
-                else:
-                    wp_r[k] = wp_r[k - 1] * wr - wp_i[k - 1] * wi
-                    wp_i[k] = wp_r[k - 1] * wi + wp_i[k - 1] * wr
+            wp_r, wp_i = _emit_cpow(
+                let((sx[li, p_i] - cbx) * ir), let((sy[li, p_i] - cby) * ir),
+                km1_val.dom,
+            )
             for d in den_r.dom:
                 ajr, aji = let(den_r[d, 0, src_i] * ir), let(den_i[d, 0, src_i] * ir)
-                bjr, bji = let(den_r[d, 1, src_i] * ir2), let(den_i[d, 1, src_i] * ir2)
+                bjr = let(den_r[d, 1, src_i] * ir2)
+                bji = let(den_i[d, 1, src_i] * ir2)
                 for k in km1_val.dom:
                     if k >= 1:
-                        mp_r[li, d, k] += ajr * wp_r[k - 1] - aji * wp_i[k - 1]
-                        mp_i[li, d, k] += ajr * wp_i[k - 1] + aji * wp_r[k - 1]
+                        r1, i1 = _cm(ajr, aji, wp_r[k - 1], wp_i[k - 1])
+                        mp_r[li, d, k] += r1
+                        mp_i[li, d, k] += i1
                     if k >= 2:
-                        mp_r[li, d, k] += km1_val[k] * (bjr * wp_r[k - 2] - bji * wp_i[k - 2])
-                        mp_i[li, d, k] += km1_val[k] * (bjr * wp_i[k - 2] + bji * wp_r[k - 2])
+                        c = km1_val[k]
+                        r2, i2 = _cm(bjr, bji, wp_r[k - 2], wp_i[k - 2])
+                        mp_r[li, d, k] += c * r2
+                        mp_i[li, d, k] += c * i2
 
 
 @kernel
 def fmm2d_lap_m2m_kernel(
-    child_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], child_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
-    zpow_r: Arr[Fin[_n_bx_cl], Fin[_n_ord1_cl], _T_cl], zpow_i: Arr[Fin[_n_bx_cl], Fin[_n_ord1_cl], _T_cl],
-    rpow: Arr[Fin[_n_ord1_cl], _T_cl], inv_k: Arr[Fin[_n_ord1_cl], _T_cl],
-    binom: Arr[Fin[_n_ord1_cl], Fin[_n_ord1_cl], _T_cl],
-    out_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], out_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
-    *, is_cauchy: Const[bool] = False,
+    child_r: _d._AbxO1, child_i: _d._AbxO1, zpow_r: _d._AbxO1s, zpow_i: _d._AbxO1s,
+    rpow: _d._Ao1, inv_k: _d._Ao1, binom: _d._Ao12,
+    out_r: _d._AbxO1, out_i: _d._AbxO1, *, is_cauchy: Const[bool] = False,
 ):
     """2D Laplace / Cauchy M2M binomial shift contraction (dense LIR-AOT)."""
     for b in child_r.dom:
@@ -116,30 +113,31 @@ def fmm2d_lap_m2m_kernel(
                         out_r[b, d, k0] += child_r[b, d, k0]
             for k in rpow.dom:
                 if k >= 1:
-                    acc_r, acc_i = scratch((Fin[1],), dtype=_T_cl), scratch((Fin[1],), dtype=_T_cl)
+                    acc = scratch((Fin[2],), dtype=_T)
                     c0 = 0.0 if is_cauchy else child_r[b, d, 0]
-                    acc_r[0], acc_i[0] = -(c0 * inv_k[k]) * zpow_r[b, k], -(c0 * inv_k[k]) * zpow_i[b, k]
+                    acc[0] = -(c0 * inv_k[k]) * zpow_r[b, k]
+                    acc[1] = -(c0 * inv_k[k]) * zpow_i[b, k]
                     for m in rpow.dom:
                         if m >= 1 and m <= k:
                             cf = binom[k - 1, m - 1] * rpow[m]
-                            sr, si = child_r[b, d, m] * cf, child_i[b, d, m] * cf
-                            acc_r[0] += sr * zpow_r[b, k - m] - si * zpow_i[b, k - m]
-                            acc_i[0] += sr * zpow_i[b, k - m] + si * zpow_r[b, k - m]
-                    out_r[b, d, k] += acc_r[0]
-                    out_i[b, d, k] += acc_i[0]
+                            tr, ti = _cm(
+                                child_r[b, d, m] * cf, child_i[b, d, m] * cf,
+                                zpow_r[b, k - m], zpow_i[b, k - m],
+                            )
+                            acc[0] += tr
+                            acc[1] += ti
+                    out_r[b, d, k] += acc[0]
+                    out_i[b, d, k] += acc[1]
 
 
 @kernel
 def fmm2d_lap_m2l_ragged_kernel(
-    cx: Arr[Fin[_n_bx_cl], _T_cl], cy: Arr[Fin[_n_bx_cl], _T_cl], rb: Arr[Fin[_n_bx_cl], _T_cl],
-    list2_src: Arr[Fin[_n_bx_cl], _l2_nbr_cl, Fin[_n_bx_cl]],
-    mp_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], mp_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
-    inv_k: Arr[Fin[_n_ord1_cl], _T_cl], alt_sgn: Arr[Fin[_n_ord1_cl], _T_cl],
-    binom_m2l: Arr[Fin[_n_ord1_cl], Fin[_n_ord1_cl], _T_cl],
-    loc_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], loc_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
+    cx: _d._Abx, cy: _d._Abx, rb: _d._Abx, list2_src: _Al2,
+    mp_r: _d._AbxO1, mp_i: _d._AbxO1, inv_k: _d._Ao1, alt_sgn: _d._Ao1,
+    binom_m2l: _d._Ao12, loc_r: _d._AbxO1, loc_i: _d._AbxO1,
     *, is_cauchy: Const[bool] = False,
 ):
-    """Ragged box-parallel 2D Laplace / Cauchy List-2 M2L (zero pair temporaries)."""
+    """Ragged box-parallel 2D Laplace / Cauchy List-2 M2L."""
     for b in list2_src.dom:
         tx_b, ty_b, r_t = let(cx[b]), let(cy[b]), let(rb[b])
         for k_idx in list2_src.dom[b]:
@@ -148,25 +146,22 @@ def fmm2d_lap_m2l_ragged_kernel(
             d2 = let(dzr * dzr + dzi * dzi)
             sd2 = let(where(d2 > 0.0, d2, 1.0))
             inv_d2 = let(where(d2 > 0.0, 1.0, 0.0) / sd2)
-            ur, ui, lr0 = let(r_t * dzr * inv_d2), let(-r_t * dzi * inv_d2), let(0.5 * log(sd2))
-            up_r, up_i = scratch((Fin[_n_ord1_cl],), dtype=_T_cl), scratch((Fin[_n_ord1_cl],), dtype=_T_cl)
-            for m0 in inv_k.dom:
-                if m0 == 0:
-                    up_r[m0], up_i[m0] = 1.0, 0.0
-                else:
-                    up_r[m0] = up_r[m0 - 1] * ur - up_i[m0 - 1] * ui
-                    up_i[m0] = up_r[m0 - 1] * ui + up_i[m0 - 1] * ur
+            lr0 = let(0.5 * log(sd2))
+            up_r, up_i = _emit_cpow(
+                let(r_t * dzr * inv_d2), let(-r_t * dzi * inv_d2), inv_k.dom
+            )
             for d in mp_r.dom[0]:
-                amu_r, amu_i = scratch((Fin[_n_ord1_cl],), dtype=_T_cl), scratch((Fin[_n_ord1_cl],), dtype=_T_cl)
-                b0 = scratch((Fin[2],), dtype=_T_cl)
+                amu_r, amu_i = (scratch((_d._F_o1,), dtype=_T) for _ in range(2))
+                b0 = scratch((Fin[2],), dtype=_T)
                 b0[0], b0[1] = 0.0, 0.0
                 for m in inv_k.dom:
                     if m == 0:
                         amu_r[m], amu_i[m] = 0.0, 0.0
                         b0[0] += (0.0 if is_cauchy else mp_r[sb, d, m]) * lr0
                     else:
-                        amu_r[m] = mp_r[sb, d, m] * up_r[m] - mp_i[sb, d, m] * up_i[m]
-                        amu_i[m] = mp_r[sb, d, m] * up_i[m] + mp_i[sb, d, m] * up_r[m]
+                        amu_r[m], amu_i[m] = _cm(
+                            mp_r[sb, d, m], mp_i[sb, d, m], up_r[m], up_i[m]
+                        )
                         b0[0] += amu_r[m]
                         b0[1] += amu_i[m]
                 for ell in inv_k.dom:
@@ -174,47 +169,50 @@ def fmm2d_lap_m2l_ragged_kernel(
                         loc_r[b, d, ell] += b0[0]
                         loc_i[b, d, ell] += b0[1]
                     else:
-                        s_acc = scratch((Fin[2],), dtype=_T_cl)
+                        s_acc = scratch((Fin[2],), dtype=_T)
                         s_acc[0], s_acc[1] = 0.0, 0.0
                         for m in inv_k.dom:
                             if m >= 1:
-                                s_acc[0] += binom_m2l[m, ell] * amu_r[m]
-                                s_acc[1] += binom_m2l[m, ell] * amu_i[m]
+                                bm = binom_m2l[m, ell]
+                                s_acc[0] += bm * amu_r[m]
+                                s_acc[1] += bm * amu_i[m]
                         c0 = 0.0 if is_cauchy else mp_r[sb, d, 0]
-                        tr = c0 * (-alt_sgn[ell] * inv_k[ell]) + alt_sgn[ell] * s_acc[0]
-                        ti = alt_sgn[ell] * s_acc[1]
-                        loc_r[b, d, ell] += tr * up_r[ell] - ti * up_i[ell]
-                        loc_i[b, d, ell] += tr * up_i[ell] + ti * up_r[ell]
+                        sg = alt_sgn[ell]
+                        tr = c0 * (-sg * inv_k[ell]) + sg * s_acc[0]
+                        rr, ri = _cm(tr, sg * s_acc[1], up_r[ell], up_i[ell])
+                        loc_r[b, d, ell] += rr
+                        loc_i[b, d, ell] += ri
 
 
 @kernel
 def fmm2d_lap_l2l_kernel(
-    par_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], par_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
-    ep_r: Arr[Fin[_n_bx_cl], Fin[_n_ord1_cl], _T_cl], ep_i: Arr[Fin[_n_bx_cl], Fin[_n_ord1_cl], _T_cl],
-    rpow: Arr[Fin[_n_ord1_cl], _T_cl], binom: Arr[Fin[_n_ord1_cl], Fin[_n_ord1_cl], _T_cl],
-    out_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], out_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
+    par_r: _d._AbxO1, par_i: _d._AbxO1, ep_r: _d._AbxO1s, ep_i: _d._AbxO1s,
+    rpow: _d._Ao1, binom: _d._Ao12, out_r: _d._AbxO1, out_i: _d._AbxO1,
 ):
     """2D Laplace / Cauchy L2L binomial shift contraction (dense LIR-AOT)."""
     for b in par_r.dom:
         for d in par_r.dom[0]:
             for ell in rpow.dom:
-                acc = scratch((Fin[2],), dtype=_T_cl)
+                acc = scratch((Fin[2],), dtype=_T)
                 acc[0], acc[1] = 0.0, 0.0
                 for k in rpow.dom:
                     if k >= ell:
-                        acc[0] += binom[k, ell] * (par_r[b, d, k] * ep_r[b, k - ell] - par_i[b, d, k] * ep_i[b, k - ell])
-                        acc[1] += binom[k, ell] * (par_r[b, d, k] * ep_i[b, k - ell] + par_i[b, d, k] * ep_r[b, k - ell])
+                        bm = binom[k, ell]
+                        tr, ti = _cm(
+                            par_r[b, d, k], par_i[b, d, k],
+                            ep_r[b, k - ell], ep_i[b, k - ell],
+                        )
+                        acc[0] += bm * tr
+                        acc[1] += bm * ti
                 out_r[b, d, ell] += rpow[ell] * acc[0]
                 out_i[b, d, ell] += rpow[ell] * acc[1]
 
 
 @kernel
 def fmm2d_lap_l2p_indexed_kernel(
-    wr: Arr[Fin[_n_tgt_cl], _T_cl], wi: Arr[Fin[_n_tgt_cl], _T_cl], inv_rb: Arr[Fin[_n_tgt_cl], _T_cl],
-    tgt_box: Arr[Fin[_n_tgt_cl], Fin[_n_bx_cl]],
-    loc_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl], loc_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_ord1_cl], _T_cl],
-    k_val: Arr[Fin[_n_ord1_cl], _T_cl], k2_val: Arr[Fin[_n_ord1_cl], _T_cl],
-    scale: _T_cl, out: Arr[Fin[_nd_cl], Fin[6], Fin[_n_tgt_cl], _T_cl],
+    wr: _d._Atgt, wi: _d._Atgt, inv_rb: _d._Atgt,
+    tgt_box: Arr[_d._Ftgt, _d._Fbx], loc_r: _d._AbxO1, loc_i: _d._AbxO1,
+    k_val: _d._Ao1, k2_val: _d._Ao1, scale: _T, out: _A_out2,
 ):
     """Zero-copy indexed 2D Laplace / Cauchy L2P Horner evaluation."""
     for i in tgt_box.dom:
@@ -222,58 +220,55 @@ def fmm2d_lap_l2p_indexed_kernel(
         wri, wii, ir = let(wr[i]), let(wi[i]), let(inv_rb[i])
         ir2 = let(ir * ir)
         for d in out.dom:
-            st = scratch((Fin[7],), dtype=_T_cl)
+            st = scratch((Fin[7],), dtype=_T)
             for c0 in Fin.loop(7):
                 st[c0] = 0.0
             for step in k_val.dom:
-                ell = _n_ord1_cl - 1 - step
+                ell = _d._n_ord1_cl - 1 - step
                 lr, li_v = let(loc_r[b, d, ell]), let(loc_i[b, d, ell])
-                st[6] = st[0]
-                st[0] = st[6] * wri - st[1] * wii + lr
-                st[1] = st[6] * wii + st[1] * wri + li_v
-                if ell >= 1:
-                    st[6] = st[2]
-                    st[2] = st[6] * wri - st[3] * wii + k_val[ell] * lr
-                    st[3] = st[6] * wii + st[3] * wri + k_val[ell] * li_v
-                if ell >= 2:
-                    st[6] = st[4]
-                    st[4] = st[6] * wri - st[5] * wii + k2_val[ell] * lr
-                    st[5] = st[6] * wii + st[5] * wri + k2_val[ell] * li_v
-            out[d, 0, i] += scale * st[0]
-            out[d, 1, i] += scale * st[1]
-            out[d, 2, i] += scale * ir * st[2]
-            out[d, 3, i] += scale * ir * st[3]
-            out[d, 4, i] += scale * ir2 * st[4]
-            out[d, 5, i] += scale * ir2 * st[5]
+                for slot, fac, ok in (
+                    (0, 1.0, True),
+                    (2, k_val[ell], ell >= 1),
+                    (4, k2_val[ell], ell >= 2),
+                ):
+                    if ok:
+                        st[6] = st[slot]
+                        st[slot] = st[6] * wri - st[slot + 1] * wii + fac * lr
+                        st[slot + 1] = st[6] * wii + st[slot + 1] * wri + fac * li_v
+            s_ir, s_ir2 = scale * ir, scale * ir2
+            for c, fac in (
+                (0, scale), (1, scale), (2, s_ir), (3, s_ir), (4, s_ir2), (5, s_ir2),
+            ):
+                out[d, c, i] += fac * st[c]
 
 
 @kernel
 def fmm2d_bessel_matvec_kernel(
-    tr_r: Arr[Fin[_n_bx_cl], Fin[_n_m_cl], Fin[_n_m_cl], _T_cl], tr_i: Arr[Fin[_n_bx_cl], Fin[_n_m_cl], Fin[_n_m_cl], _T_cl],
-    in_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl], in_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl],
-    out_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl], out_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl],
+    tr_r: _d._AbxM2, tr_i: _d._AbxM2, in_r: _d._AbxM, in_i: _d._AbxM,
+    out_r: _d._AbxM, out_i: _d._AbxM,
 ):
     """2D Bessel (Yukawa/Helmholtz) complex dense M2M/L2L translation matvec."""
     for b in tr_r.dom:
         for d in in_r.dom[0]:
             for row in tr_r.dom[0]:
-                acc = scratch((Fin[2],), dtype=_T_cl)
+                acc = scratch((Fin[2],), dtype=_T)
                 acc[0], acc[1] = 0.0, 0.0
                 for col in tr_r.dom[0][0]:
-                    acc[0] += tr_r[b, row, col] * in_r[b, d, col] - tr_i[b, row, col] * in_i[b, d, col]
-                    acc[1] += tr_r[b, row, col] * in_i[b, d, col] + tr_i[b, row, col] * in_r[b, d, col]
+                    rr, ri = _cm(
+                        tr_r[b, row, col], tr_i[b, row, col],
+                        in_r[b, d, col], in_i[b, d, col],
+                    )
+                    acc[0] += rr
+                    acc[1] += ri
                 out_r[b, d, row] += acc[0]
                 out_i[b, d, row] += acc[1]
 
 
 @kernel
 def fmm2d_bessel_m2l_ragged_kernel(
-    tgt_boxes: Arr[Fin[_n_act_t_cl], Distinct[Fin[_n_bx_cl]]],
-    nbr_src: Arr[Fin[_n_act_t_cl], _l2_nbr_cl, Fin[_n_bx_cl]],
-    nbr_slot: Arr[Fin[_n_act_t_cl], _l2_nbr_cl, Fin[_n_slot_cl]],
-    m2l_r: Arr[Fin[_n_slot_cl], Fin[_n_m_cl], Fin[_n_m_cl], _T_cl], m2l_i: Arr[Fin[_n_slot_cl], Fin[_n_m_cl], Fin[_n_m_cl], _T_cl],
-    mp_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl], mp_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl],
-    loc_r: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl], loc_i: Arr[Fin[_n_bx_cl], Fin[_nd_cl], Fin[_n_m_cl], _T_cl],
+    tgt_boxes: _d._AatD, nbr_src: _Ab2s, nbr_slot: _Ab2l,
+    m2l_r: _d._AslM2, m2l_i: _d._AslM2,
+    mp_r: _d._AbxM, mp_i: _d._AbxM, loc_r: _d._AbxM, loc_i: _d._AbxM,
 ):
     """Box-parallel ragged 2D Bessel List-2 M2L over 49-slot level tables."""
     for ti in tgt_boxes.dom:
@@ -282,10 +277,14 @@ def fmm2d_bessel_m2l_ragged_kernel(
             sb, sl = let(nbr_src[ti, ki]), let(nbr_slot[ti, ki])
             for d in mp_r.dom[0]:
                 for row in m2l_r.dom[0]:
-                    acc = scratch((Fin[2],), dtype=_T_cl)
+                    acc = scratch((Fin[2],), dtype=_T)
                     acc[0], acc[1] = 0.0, 0.0
                     for col in m2l_r.dom[0][0]:
-                        acc[0] += m2l_r[sl, row, col] * mp_r[sb, d, col] - m2l_i[sl, row, col] * mp_i[sb, d, col]
-                        acc[1] += m2l_r[sl, row, col] * mp_i[sb, d, col] + m2l_i[sl, row, col] * mp_r[sb, d, col]
+                        rr, ri = _cm(
+                            m2l_r[sl, row, col], m2l_i[sl, row, col],
+                            mp_r[sb, d, col], mp_i[sb, d, col],
+                        )
+                        acc[0] += rr
+                        acc[1] += ri
                     loc_r[b, d, row] += acc[0]
                     loc_i[b, d, row] += acc[1]
