@@ -78,13 +78,15 @@ def _req_int(
 
 def _req_pos(name: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
-        raise ValueError(f"{name} must be finite positive real, got {value!r}")
+        raise ValueError(
+            f"{name} must be a real number, got {value!r} ({type(value).__name__})"
+        )
     try:
         f = float(value)
     except OverflowError:
         f = float("inf")
     if not (np.isfinite(f) and f > 0.0):
-        raise ValueError(f"{name} must be finite positive, got {value!r}")
+        raise ValueError(f"{name} must be finite and positive, got {value!r}")
     return f
 
 
