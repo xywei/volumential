@@ -1,48 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Compiled C99+OpenMP 3D wideband Helmholtz FMM (low- to high-frequency).
-
-Provides a self-contained, pure-host 3D Helmholtz fast multipole method
-(:class:`WidebandHelmholtz3DFMM` and :func:`wideband_helmholtz_3d_fmm`)
-spanning seamlessly from deep sub-wavelength clusters (:math:`k D \\ll 1`)
-to high-frequency multi-wavelength regimes (:math:`k D \\ge 128+`):
-
-1. **Adaptive 3D Octree & Exact Four-List Decomposition**:
-   Builds a sparse pointerless adaptive 3D octree and exact
-   Carrier--Greengard--Rokhlin interaction lists (List 1 near-field P2P,
-   List 2 same-level M2L, List 3 finer-to-coarser M2P, and List 4
-   coarser-to-finer P2L) directly in compiled C99 for both uniform and
-   adaptive 3D point clouds (``sources == targets`` and
-   ``sources != targets``), with leaf-contiguous Structure-of-Arrays (SoA)
-   particle buffers.
-2. **Low- and Mid-Frequency Regime (:math:`k h < k h_{\\mathrm{cross}}`)**:
-   Uses double-factorial scaled spherical harmonics
-   :math:`\\widetilde{M}_n^m, \\widetilde{L}_n^m` (completely immune to
-   underflow/overflow down to :math:`k h \\to 0^+`), singularity-free
-   Cartesian modal derivative operators for dipoles and gradients
-   (``pg = 1, 2``), Wigner point-and-shoot coaxial M2M/L2L, and a
-   streaming 6-cone propagating-plus-evanescent Sommerfeld plane-wave
-   diagonal M2L operator that processes one axis pair (:math:`\\pm z`,
-   :math:`\\pm y`, :math:`\\pm x`) at a time to keep peak memory small.
-3. **High-Frequency Regime (:math:`k h \\ge k h_{\\mathrm{cross}}`)**:
-   Uses Rokhlin's diagonalized 3D spherical far-field signature
-   representation sampled on Gauss--Legendre polar (:math:`N_\\theta`)
-   :math:`\\times` 5-smooth equispaced azimuthal (:math:`N_\\phi`) grids
-   with compiled C99+OpenMP mixed-radix 2/3/4/5 Stockham azimuthal FFTs
-   and equatorial-symmetric exact Legendre polar interpolation/anterpolation
-   for M2M/L2L, plus zero-table L1-resident Clenshaw :math:`T_L` diagonal
-   M2L from a 15-radius spherical Hankel table.
-4. **Seamless Exact Low-to-High Crossover & Level-by-Level Streaming**:
-   Connects low-frequency scaled spherical harmonics and high-frequency
-   spherical signatures via the exact spherical harmonic transform at the
-   crossover level, freeing each level's multipoles immediately after
-   List-2 M2L, List-3 M2P, and upward M2M so peak RSS remains strictly
-   bounded even at :math:`N = 262{,}144`, :math:`k D = 128`.
-5. **Fast Compiled Near-Field & Reference Direct Evaluator**:
-   Includes a compiled C99+OpenMP direct summation kernel
-   (:func:`direct_helmholtz_3d`) supporting real :math:`k > 0` and complex
-   damped wavenumbers (:math:`\\operatorname{Im} k \\ge 0`), charges,
-   dipoles, and ``pg = 1, 2``, with a complete pure-NumPy/SciPy fallback.
-"""
+"""Compiled Loopty 3D wideband Helmholtz FMM (low- to high-frequency)."""
 
 from __future__ import annotations
 

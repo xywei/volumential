@@ -50,9 +50,7 @@ class AdaptiveFMMTiming:
 
 @dataclass
 class AdaptiveFMMResult:
-    """Result container returned by :class:`AdaptiveNativeFMM` and
-    :func:`adaptive_fmm_eval`.
-    """
+    """Result container returned by :class:`AdaptiveNativeFMM`."""
 
     pot: np.ndarray
     grad: np.ndarray | None
@@ -71,8 +69,7 @@ def _peak_rss_mb() -> float:
     except OSError:
         pass
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    scale = 1024.0 * 1024.0 if platform.system() == "Darwin" else 1024.0
-    return float(ru) / scale
+    return float(ru) / (1024.0 * 1024.0 if platform.system() == "Darwin" else 1024.0)
 
 
 def _validate_tol(tol: float) -> float:
@@ -125,11 +122,8 @@ def _infer_coord_dtype(sources: Any, targets: Any | None = None) -> np.dtype[Any
 
 
 def _resolve_output_dtype(
-    kernel: AdaptiveKernelKind,
-    *,
-    explicit_dtype: Any | None = None,
-    coord_dtype: np.dtype[Any] | None = None,
-    charges: Any | None = None,
+    kernel: AdaptiveKernelKind, *, explicit_dtype: Any | None = None,
+    coord_dtype: np.dtype[Any] | None = None, charges: Any | None = None,
     dipoles: Any | None = None,
 ) -> np.dtype[Any]:
     """Resolve output array dtype for real or complex FMM kernels."""
@@ -138,22 +132,21 @@ def _resolve_output_dtype(
     c64, c128 = np.dtype(np.complex64), np.dtype(np.complex128)
     if explicit_dtype is not None:
         req = np.dtype(explicit_dtype)
-        if is_cplx:
-            if req in (c64, f32):
-                return c64
-            if req in (c128, f64):
-                return c128
-            raise ValueError(
-                f"unsupported dtype={explicit_dtype!r} for kernel='helmholtz'; "
-                "expected complex64, complex128, float32, or float64"
-            )
-        if req in (f32, f64):
+        if is_cplx and req in (c64, f32):
+            return c64
+        if is_cplx and req in (c128, f64):
+            return c128
+        if not is_cplx and req in (f32, f64):
             return req
+        exp_msg = (
+            "complex64, complex128, float32, or float64"
+            if is_cplx
+            else "float32 or float64"
+        )
         raise ValueError(
             f"unsupported dtype={explicit_dtype!r} for kernel={kernel!r}; "
-            "expected float32 or float64"
+            f"expected {exp_msg}"
         )
-
     dtypes = [
         np.dtype(coord_dtype) if i == 0 else np.asarray(obj).dtype
         for i, obj in enumerate((coord_dtype, charges, dipoles))
@@ -168,17 +161,11 @@ def _resolve_output_dtype(
 
 
 def _required_order_unclamped(
-    dim: int,
-    kernel: AdaptiveKernelKind,
-    tol: float,
-    *,
-    kh_max: float = 0.0,
-    has_dipoles: bool = False,
-    pg: int = 1,
+    dim: int, kernel: AdaptiveKernelKind, tol: float, *,
+    kh_max: float = 0.0, has_dipoles: bool = False, pg: int = 1,
 ) -> int:
     """Return unclamped theoretical expansion order ``p`` for ``(dim, kernel)``."""
-    tol_f = _validate_tol(tol)
-    extra = int(has_dipoles) + int(pg == 2)
+    tol_f, extra = _validate_tol(tol), int(has_dipoles) + int(pg == 2)
     if dim == 2:
         base = math.ceil(math.log(0.25 * tol_f) / math.log(math.sqrt(2.0) / 3.0))
         wave = (
@@ -197,13 +184,8 @@ def _required_order_unclamped(
 
 
 def _select_order(
-    dim: int,
-    kernel: AdaptiveKernelKind,
-    tol: float,
-    *,
-    kh_max: float = 0.0,
-    has_dipoles: bool = False,
-    pg: int = 1,
+    dim: int, kernel: AdaptiveKernelKind, tol: float, *,
+    kh_max: float = 0.0, has_dipoles: bool = False, pg: int = 1,
 ) -> int:
     """Select expansion order ``p`` achieving ``max_rel_err < tol``."""
     raw = _required_order_unclamped(
@@ -242,11 +224,7 @@ def _kernel_scale(
 
 
 def _normalize_densities(
-    dim: int,
-    n_src: int,
-    charges: Any | None,
-    dipoles: Any | None,
-    *,
+    dim: int, n_src: int, charges: Any | None, dipoles: Any | None, *,
     is_complex: bool,
 ) -> tuple[np.ndarray | None, np.ndarray | None, int, bool]:
     """Coerce ``charges`` and ``dipoles`` to ``(nd, N)`` and ``(nd, dim, N)``."""
@@ -265,19 +243,16 @@ def _normalize_densities(
                 "use real-valued charges or kernel='helmholtz'"
             )
         q_raw = np.asarray(q_in, dtype=dt)
-        if q_raw.ndim == 1:
-            if q_raw.shape[0] != n_src:
-                raise ValueError(f"charges length {q_raw.shape[0]} != n_src={n_src}")
+        if q_raw.ndim == 1 and q_raw.shape[0] == n_src:
             q_arr = np.ascontiguousarray(q_raw[None, :], dtype=dt)
-        elif q_raw.ndim == 2:
-            if q_raw.shape[1] != n_src:
-                raise ValueError(
-                    f"charges shape {q_raw.shape} incompatible with n_src={n_src}"
-                )
-            q_arr = np.ascontiguousarray(q_raw, dtype=dt)
-            nd, squeezed = int(q_raw.shape[0]), False
+        elif q_raw.ndim == 2 and q_raw.shape[1] == n_src:
+            q_arr, nd, squeezed = (
+                np.ascontiguousarray(q_raw, dtype=dt), int(q_raw.shape[0]), False
+            )
         else:
-            raise ValueError(f"charges must be 1D or 2D, got shape {q_raw.shape}")
+            raise ValueError(
+                f"charges shape {q_raw.shape} incompatible with n_src={n_src}"
+            )
 
     if dipoles is not None:
         d_in = np.asarray(dipoles)
@@ -300,12 +275,7 @@ def _normalize_densities(
                 raise ValueError(
                     "dipoles density count (1) mismatches multi-density charges"
                 )
-        elif d_raw.ndim == 3:
-            if d_raw.shape[1] != dim or d_raw.shape[2] != n_src:
-                raise ValueError(
-                    f"3D dipoles must have shape (nd, {dim}, {n_src}), "
-                    f"got {d_raw.shape}"
-                )
+        elif d_raw.ndim == 3 and d_raw.shape[1] == dim and d_raw.shape[2] == n_src:
             d_arr = np.ascontiguousarray(d_raw, dtype=dt)
             if charges is None:
                 nd, squeezed = int(d_raw.shape[0]), False
@@ -314,6 +284,8 @@ def _normalize_densities(
                     f"dipoles nd={d_raw.shape[0]} mismatches charges nd={nd}"
                 )
         else:
-            raise ValueError(f"dipoles must be 2D or 3D, got shape {d_raw.shape}")
+            raise ValueError(
+                f"dipoles shape {d_raw.shape} incompatible with ({dim}, {n_src})"
+            )
 
     return q_arr, d_arr, nd, squeezed

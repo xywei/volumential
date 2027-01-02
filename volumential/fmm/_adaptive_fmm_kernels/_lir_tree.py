@@ -11,10 +11,12 @@ import loopty as lt
 import numpy as np
 from loopty import Arr, Fin, Int, Real, dims, kernel, local_scratch
 
-from volumential.fmm._adaptive_fmm_kernels import _lir_bessel2d as _b2
+from volumential.fmm._classical_kernels._lir_special import (
+    H_QUAD_TABLE,
+    K_CHEB_TABLE,
+)
 
 
-H_QUAD_TABLE, K_CHEB_TABLE = _b2.H_QUAD_TABLE, _b2.K_CHEB_TABLE
 POW2_TABLE: np.ndarray = np.array([1 << k for k in range(32)], dtype=np.int64)
 POW2_TABLE.setflags(write=False)
 
@@ -326,6 +328,8 @@ def tree_lists1234_pass_knl(
 
 def _build_adaptive_lir_bundle() -> Any:
     """Compile all 11 verified non-polyhedral adaptive FMM LIR stages in 1 cc."""
+    from volumential.fmm._classical_kernels import _lir_2d as _cl2
+
     w_pt = "each target index i writes disjoint output element i"
     w_lf = "leaf_boxes[li] targets/boxes are disjoint across leaves li"
     w_bx = "boxes b write disjoint CSR slices and target ranges"
@@ -333,12 +337,12 @@ def _build_adaptive_lir_bundle() -> Any:
     stages = {
         nm: lt.Schedule(knl).parallelize_disjoint(lv, waive_reason=why)
         for nm, knl, lv, why in (
-            ("bessel2d_direct_p2p", _b2.bessel2d_direct_p2p_knl, "i", w_pt),
-            ("bessel2d_list1_p2p", _b2.bessel2d_list1_p2p_knl, "li", w_lf),
-            ("bessel2d_p2m", _b2.bessel2d_p2m_knl, "li", w_lf),
-            ("bessel2d_list3_m2p", _b2.bessel2d_list3_m2p_knl, "li", w_lf),
-            ("bessel2d_list4_p2l", _b2.bessel2d_list4_p2l_knl, "b", w_bx),
-            ("bessel2d_l2p", _b2.bessel2d_l2p_knl, "li", w_lf),
+            ("bessel2d_direct_p2p", _cl2.lir_p2p_2d_yuk, "bi", w_pt),
+            ("bessel2d_list1_p2p", _cl2.lir_p2p_2d_helm, "bi", w_lf),
+            ("bessel2d_p2m", _cl2.lir_bessel2d_p2m, "li", w_lf),
+            ("bessel2d_list3_m2p", _cl2.lir_bessel2d_eval, "bi", w_lf),
+            ("bessel2d_list4_p2l", _cl2.lir_bessel2d_list4_p2l, "bi", w_bx),
+            ("bessel2d_l2p", _cl2.lir_bessel2d_radial, "idx", w_lf),
             ("tree_level_partition", tree_level_partition_knl, "li", w_lv),
             ("tree_populate_children", tree_populate_children_knl, "li", w_lv),
             ("tree_gather_soa", tree_gather_soa_knl, "i", w_pt),

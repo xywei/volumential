@@ -13,13 +13,13 @@ from volumential.fmm._wideband_core import (
     build_adaptive_tree_pair_dict,
     normalize_dipoles_dim,
     normalize_points_dim,
+    rows_view as _rows,  # noqa: F401
     validate_wideband_config,
 )
 
 
 #: Supported 3D Helmholtz kernel normalizations.
 Helmholtz3DNormalization = Literal["green", "raw"]
-
 #: Explicit layout selector for 3D point coordinate arrays.
 PointsLayout3D = Literal["auto", "3xN", "Nx3"]
 
@@ -29,20 +29,11 @@ _DUMMY_I32: np.ndarray = np.zeros(1, dtype=np.int32)
 _DUMMY_F64.setflags(write=False)
 _DUMMY_I32.setflags(write=False)
 ROKHLIN_TILE_WIDTH: int = 64
-
-
-def _rows(values: np.ndarray, *, offsets: np.ndarray) -> Any:
-    """Lazily construct a :class:`loopty.Rows` wrapper without top-level import."""
-    from loopty import Rows
-
-    return Rows(values, offsets=offsets)
+_F64_3D: np.dtype[Any] = np.dtype(np.float64)
 
 
 def native_c_wideband_3d_kernel(
-    kind: str,
-    dtype_str: str = "<c16",
-    *,
-    parallel: bool = True,
+    kind: str, dtype_str: str = "<c16", *, parallel: bool = True,
     is_real_k: bool = True,
 ) -> Any:
     """Lazily load and compile one Native-C 3D wideband Loopty kernel."""
@@ -115,14 +106,8 @@ class _RokhlinGrid3D:
     b_rev: np.ndarray
 
 
-_F64_3D: np.dtype[Any] = np.dtype(np.float64)
-
-
 def _normalize_points_3d(
-    pts: np.ndarray,
-    layout: PointsLayout3D,
-    name: str,
-    *,
+    pts: np.ndarray, layout: PointsLayout3D, name: str, *,
     real_dtype: np.dtype[Any] = _F64_3D,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Validate and unpack 3D coordinates into contiguous ``(x, y, z)`` arrays."""
@@ -133,92 +118,34 @@ def _normalize_points_3d(
 
 
 def _normalize_dipoles_3d(
-    n_src: int,
-    dipstr: np.ndarray | None,
-    dipvec: np.ndarray | None,
-    dipoles: np.ndarray | None,
-    layout: PointsLayout3D,
-    *,
+    n_src: int, dipstr: np.ndarray | None, dipvec: np.ndarray | None,
+    dipoles: np.ndarray | None, layout: PointsLayout3D, *,
     real_dtype: np.dtype[Any] = _F64_3D,
-) -> (
-    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-    | None
-):
+) -> tuple[np.ndarray, ...] | None:
     """Normalize optional 3D dipole inputs into split real/imag components."""
     out = normalize_dipoles_dim(
-        3,
-        n_src,
-        dipstr,
-        dipvec,
-        dipoles,
-        layout,
-        real_dtype=real_dtype,
+        3, n_src, dipstr, dipvec, dipoles, layout, real_dtype=real_dtype
     )
-    if out is None:
-        return None
-    return out[0], out[1], out[2], out[3], out[4], out[5]
+    return None if out is None else out
 
 
 def _build_octree_and_lists_numpy(
-    sx: np.ndarray,
-    sy: np.ndarray,
-    sz: np.ndarray,
-    tx: np.ndarray,
-    ty: np.ndarray,
-    tz: np.ndarray,
-    same_src_tgt: bool,
-    root_cx: float,
-    root_cy: float,
-    root_cz: float,
-    root_size: float,
-    ncrit: int,
+    sx: np.ndarray, sy: np.ndarray, sz: np.ndarray, tx: np.ndarray,
+    ty: np.ndarray, tz: np.ndarray, same_src_tgt: bool, root_cx: float,
+    root_cy: float, root_cz: float, root_size: float, ncrit: int,
     max_level: int,
 ) -> dict[str, Any]:
     """Pure-NumPy adaptive 3D octree and exact Lists 1--4 builder."""
     return build_adaptive_tree_pair_dict(
-        3,
-        (sx, sy, sz),
-        (tx, ty, tz),
-        same_src_tgt=same_src_tgt,
-        root_center=(root_cx, root_cy, root_cz),
-        root_side=root_size,
-        ncrit=ncrit,
-        max_level=max_level,
-        use_native_c=False,
-        key_style="wh3d",
+        3, (sx, sy, sz), (tx, ty, tz), same_src_tgt=same_src_tgt,
+        root_center=(root_cx, root_cy, root_cz), root_side=root_size,
+        ncrit=ncrit, max_level=max_level, use_native_c=False, key_style="wh3d",
     )
 
 
 @dataclass(frozen=True)
 class WidebandHelmholtz3DConfig:
-    """Configuration for :class:`WidebandHelmholtz3DFMM`.
-
-    Parameters
-    ----------
-    k:
-        Helmholtz wavenumber (real positive or complex with ``Im(k) >= 0``).
-    tol:
-        Target relative accuracy tolerance (``1e-13 <= tol < 1``).
-    ncrit:
-        Optional maximum leaf capacity. When ``None``, automatically selected
-        from ``(n_src, n_tgt, tol, k * D)``.
-    max_level:
-        Maximum octree depth (``1 <= max_level <= 20``).
-    normalization:
-        ``"green"`` (:math:`e^{ikr} / (4\\pi r)`) or ``"raw"``
-        (:math:`e^{ikr} / r`).
-    crossover_kh:
-        Optional manual low-to-high frequency crossover ``Re(k) * H``.
-        When ``None``, automatically selected for floating-point stability.
-    use_native_c:
-        Prefer the compiled Loopty/OpenMP backend when a C compiler is available.
-    num_threads:
-        Optional OpenMP thread count (defaults to runtime OpenMP max threads).
-    points_layout:
-        Coordinate array layout selector (``"auto"``, ``"3xN"``, ``"Nx3"``).
-    dtype:
-        Working precision (``complex128``/``float64`` or ``complex64``/``float32``).
-    """
+    """Configuration for :class:`WidebandHelmholtz3DFMM`."""
 
     k: complex = 1.0
     tol: float = 1e-6
@@ -232,39 +159,22 @@ class WidebandHelmholtz3DConfig:
     dtype: np.dtype[Any] | type | str = "complex128"
 
     def __post_init__(self) -> None:
+        """Validate configuration parameters."""
         validate_wideband_config(
-            dim=3,
-            k=self.k,
-            tol=self.tol,
-            ncrit=self.ncrit,
-            max_level=self.max_level,
-            max_level_upper=20,
+            dim=3, k=self.k, tol=self.tol, ncrit=self.ncrit,
+            max_level=self.max_level, max_level_upper=20,
             normalization=self.normalization,
             valid_normalizations=("green", "raw"),
             points_layout=self.points_layout,
             valid_layouts=("auto", "3xN", "Nx3"),
-            crossover_kh=self.crossover_kh,
-            num_threads=self.num_threads,
+            crossover_kh=self.crossover_kh, num_threads=self.num_threads,
             dtype=self.dtype,
         )
 
 
 @dataclass(frozen=True)
 class WidebandHelmholtz3DResult:
-    """Output container returned by :meth:`WidebandHelmholtz3DFMM.evaluate`.
-
-    Parameters
-    ----------
-    potential:
-        Complex potential array of shape ``(n_tgt,)``.
-    grad:
-        Complex gradient array of shape ``(3, n_tgt)`` when ``pg == 2``,
-        otherwise ``None``.
-    timings:
-        Dictionary of stage wall-clock times in seconds.
-    stats:
-        Dictionary of tree, regime, and peak far-field memory diagnostics.
-    """
+    """Output container returned by :meth:`WidebandHelmholtz3DFMM.evaluate`."""
 
     potential: np.ndarray
     grad: np.ndarray | None
@@ -285,21 +195,8 @@ class _LevelOp3D:
     pw_z: _PWAxisPlan | None = None
     pw_y: _PWAxisPlan | None = None
     pw_x: _PWAxisPlan | None = None
-    m2l_cones: (
-        dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None
-    ) = None
-    rokhlin_cousins: (
-        tuple[
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-        ]
-        | None
-    ) = None
+    m2l_cones: dict[str, tuple[np.ndarray, ...]] | None = None
+    rokhlin_cousins: tuple[np.ndarray, ...] | None = None
     coax_m2m_r: np.ndarray | None = None
     coax_m2m_i: np.ndarray | None = None
     coax_l2l_r: np.ndarray | None = None

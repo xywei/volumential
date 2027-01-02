@@ -1,142 +1,98 @@
 # SPDX-License-Identifier: MIT
-# ruff: noqa: E501
 # pyright: reportInvalidTypeForm=false, reportInvalidTypeArguments=false
-"""Idiomatic Loopty LIR special-function sub-kernels for 2D/3D classical FMM.
-
-Replaces the legacy ``_ext_c_special_fn.py`` raw C99 string with checked
-``@kernel(non_polyhedral=True)`` LIR sub-kernels (Bessel ``K0/K1``, Hankel
-``H0^(1)/H1^(1)``, scaled 2D ``I/K/J/H``, reduced 3D spherical ``i/k/j/h``,
-real Schmidt solid harmonics, and 2-nnz CSR differentiation).
-"""
+"""Idiomatic Loopty LIR special-function sub-kernels for 2D/3D FMM."""
 
 from __future__ import annotations
 
+import base64
 import math
+import zlib
 
 import numpy as np
 from loopty import Arr, Fin, Int, Real, dims, kernel, local_scratch
 
 
+_TWO_OVER_PI, _EULER_GAMMA = 2.0 / math.pi, 0.57721566490153286061
+_C0_H, _C1_H, _QUARTER_PI = (
+    2.0 / math.sqrt(math.pi), 4.0 / math.sqrt(math.pi), 0.25 * math.pi,
+)
+_B2_RAW = np.frombuffer(
+    zlib.decompress(base64.b85decode(
+        "c-qs*JH4qm`Lq3=BtgN2Pp0jUTGf5<S-7YD<x7h<-793<|M5e>v}ZR@+AUkU^jGS(iTfTse7I7i"
+        "J=%_efkDBoUwvOY5NtpG)m9e>cuS7%1&T8`cuungs$aU)JY(-P5Gb>@l>>o${CnHM;F*ms7#z0A"
+        "1cMVcN*W9HCO!Xb|0sa{k@Kmh{ad%VpOt>EWZ&K{e|PHD3;Te^7O``;g6zGpa=pVokom$J{@Z#3"
+        "L3HfFy%j+4BdgUm3Iw!#_kR2U0wNH5<*x04*t6570t_}l?cWQv{{oagWK$E)#m{N<&EB+BRVFcM"
+        "vwddal3>$0;rlCo>`J+qCuslZp`?RN$R&__n$-?Xw>xt9u>O@}iTi+ttvxYQ7vw$$k<-8Sg534{"
+        "^GUG#yl2e<hYQ1k99y9J!-tt2_S%5J9wA$Zy^r=l!sVI`Fnobvx6R=hJ3cLK`eM%?oO#8LX|DaU"
+        "qt9mlwlLTa48$$7O>fu%P1V12q#G0;7w5ckvEv7VR|d@cK=k_7BVc<^-|PUp!+UdpE!aLA$-Q9v"
+        "55Kelhf~z7JrMgA+FZT_0=sO$@wW6lG&~O2D7G223k9jzTm9Re;L=rS&$>(5XPMnBd;W07bFM+#"
+        "?42rhY_c~#V}Da;z3#HPckP*%_$nPqdu^Ysy`Nb}`n&zFpKABcsxUctb8g;#?=_c0XpCq?s(`S="
+        "L(Yfk|Gr5&Ou0Sbf1{+L!`TXsmog7j9i~2zF#PDM?NDOKmnk#Xz=5~-k$>$aV~3EyTOMbO%^kvy"
+        "M9jXq&dTAsrtD-LeLII$liHJF&pS9=U&@mgUF_s=l|}om*$-z29+%sHg@aukHugNa#8l<xAl~0D"
+        "n4045;PH5;s0X))Lse%4*VarAhxO}j`6@*&u;1bNbZO14P4>6md}z43dyoC3b4o@tbr0G1bzfax"
+        "bndYIkxyH?uVoyvmuc9S=aaF=UQWULmFc97_UAcTV#3ZYu(wWMbE%N2!(J&wJ+Sv}hJ760p4-QZ"
+        "ob1naDNT9dCv5*tY{mzr?RV@h?~8KEcsb9GqgL0k;BkbVfI;2`rF4F~M)`gGvK0qx3sS$_op(0R"
+        ")_2KXL#gA^w)X#1P7Au6vU&gc{IdUXH8!zH|EC;fGq#Zl;>?Pc`e^-P{~saa&s(j}A8rWz_M*i)"
+        "=)|E--P*C%6-iSbP8PSY1^~Z0$te"
+    )), "<f8",
+).copy()
+_B2_RAW.setflags(write=False)
+BESSEL_K_TABLE: np.ndarray = _B2_RAW[:68]
+K_CHEB_TABLE: np.ndarray = _B2_RAW[:68].reshape(4, 17)
+H_QUAD_TABLE: np.ndarray = _B2_RAW[68:].reshape(2, 28)
+HANKEL_S2_TABLE: np.ndarray = H_QUAD_TABLE[0]
+HANKEL_WS_TABLE: np.ndarray = H_QUAD_TABLE[1]
+
 (
     _n_ws_cl, _n_sh1_cl, _n_nnz_cl, _n_nnzy_cl, _n_nnzz_cl, _n_ab_cl, _n_pm_cl,
 ) = dims("n_ws_cl n_sh1_cl n_nnz_cl n_nnzy_cl n_nnzz_cl n_ab_cl n_pm_cl")
 
-BESSEL_K_TABLE: np.ndarray = np.array(
-    [
-        # [0..16] K0_LO (2 < x <= 8 Chebyshev Clenshaw)
-        1.21178026048336029e+00, -2.23565260569979912e-02, 7.73418115469336242e-04,
-        -4.28100668886981648e-05, 3.08170017373879882e-06, -2.63936721942189618e-07,
-        2.56371303010345912e-08, -2.74270584021962804e-09, 3.16942811864732073e-10,
-        -3.90233727684704599e-11, 5.06727992899413948e-12, -6.88299090925551497e-13,
-        9.75690116935284556e-14, -1.41520782021336129e-14, 2.50126716724373482e-15,
-        5.32253979452648559e-16, 6.77562581205058730e-16,
-        # [17..33] K0_HI (x > 8 Chebyshev Clenshaw)
-        1.24399065086846194e+00, -9.17485269102552917e-03, 1.44455093177430681e-04,
-        -4.01361417520947914e-06, 1.56783181104458436e-07, -7.77011033292751563e-09,
-        4.61118176322289044e-10, -3.15861585253220664e-11, 2.43492807616054460e-12,
-        -2.07232923631796858e-13, 1.85995010243085051e-14, -1.22777605076193780e-15,
-        3.52659078410343822e-16, 2.28575328599296912e-16, 4.04904867804468847e-16,
-        9.11035952560054845e-16, 5.11029127511285249e-16,
-        # [34..50] K1_LO (2 < x <= 8 Chebyshev Clenshaw)
-        1.38721567034869420e+00, 7.57198995319939422e-02, -1.44105155647541506e-03,
-        6.65011695515099364e-05, -4.36998470975571178e-06, 3.54027750226748594e-07,
-        -3.31116378498814586e-08, 3.44597715068777467e-09, -3.89893450858380675e-10,
-        4.72083287494275691e-11, -6.04875626710482322e-12, 8.13571432445314713e-13,
-        -1.13791329300404286e-13, 1.66402839220288161e-14, -2.04411651004514100e-15,
-        1.25063358362186741e-15, 3.86945377700238388e-16,
-        # [51..67] K1_HI (x > 8 Chebyshev Clenshaw)
-        1.28189654171869516e+00, 2.83288781304973890e-02, -2.47537067390524840e-04,
-        5.77197245189107451e-06, -2.06893922125192033e-07, 9.73998353865781897e-09,
-        -5.58533689886577544e-10, 3.73296687678917160e-11, -2.82520412293465853e-12,
-        2.37326498322812860e-13, -2.24134436500796301e-14, 2.86045696932834459e-15,
-        -9.14301314397187696e-17, 1.24083749811046910e-16, 3.72251249433140731e-16,
-        8.78382334188726827e-16, 4.55517976280027422e-16,
-    ],
-    dtype=np.float64,
-)
-BESSEL_K_TABLE.setflags(write=False)
-
-HANKEL_S2_TABLE: np.ndarray = np.array(
-    [
-        1.55033838013672105e-04, 4.28225240807438880e-03, 2.56296142551324553e-02,
-        8.71928813879458836e-02, 2.20313989892874373e-01, 4.62747139562180332e-01,
-        8.56294695852853116e-01, 1.44413377250267660e+00, 2.26797078663298368e+00,
-        3.36517089381337575e+00, 4.76601159696936794e+00, 6.49120485602404163e+00,
-        8.54981993335039903e+00, 1.09377205679742477e+01, 1.36366057722919241e+01,
-        1.66137147578860578e+01, 1.98222246101477602e+01, 2.32023358853342216e+01,
-        2.66830079166141658e+01, 3.01842739053916738e+01, 3.36200373804070551e+01,
-        3.69012277185208220e+01, 3.99391743145039655e+01, 4.26490475960382298e+01,
-        4.49532111746024228e+01, 4.67843343650731001e+01, 4.80881373555808409e+01,
-        4.88258374149617822e+01,
-    ],
-    dtype=np.float64,
-)
-HANKEL_S2_TABLE.setflags(write=False)
-
-HANKEL_WS_TABLE: np.ndarray = np.array(
-    [
-        3.19300384556674352e-02, 7.36463456171695396e-02, 1.12241119365467240e-01,
-        1.42016553383304045e-01, 1.54737789106630108e-01, 1.43824403969025849e-01,
-        1.10966469800132861e-01, 6.86372467999949165e-02, 3.28165996488834974e-02,
-        1.17234127442774529e-02, 3.04296112993053623e-03, 5.62999331549861792e-04,
-        7.36550764793106490e-05, 6.84627935632562241e-06, 4.60620926605125766e-07,
-        2.31791582137979610e-08, 9.13943949046350366e-10, 2.99572883581621846e-11,
-        8.75479752500078356e-13, 2.46715922743036143e-14, 7.29025077047311710e-16,
-        2.46079965727367346e-17, 1.03142604929997742e-18, 5.79470735517306692e-20,
-        4.64809289147657931e-21, 5.53483316995751383e-22, 9.65157659911883849e-23,
-        1.99285182322151276e-23,
-    ],
-    dtype=np.float64,
-)
-HANKEL_WS_TABLE.setflags(write=False)
+_A, _F = Arr, Fin
+_R2, _R4, _R48 = _A[_F[2], Real], _A[_F[4], Real], _A[_F[48], Real]
+_Rws, _K68, _H28 = _A[_F[_n_ws_cl], Real], _A[_F[68], Real], _A[_F[28], Real]
+_Rab, _Rpm = _A[_F[_n_ab_cl], Real], _A[_F[_n_pm_cl], Real]
+_Ish1 = _A[_F[_n_sh1_cl], Int]
+_Inx, _Rnx = _A[_F[_n_nnz_cl], Int], _A[_F[_n_nnz_cl], Real]
+_Iny, _Rny = _A[_F[_n_nnzy_cl], Int], _A[_F[_n_nnzy_cl], Real]
+_Inz, _Rnz = _A[_F[_n_nnzz_cl], Int], _A[_F[_n_nnzz_cl], Real]
 
 
 @kernel(non_polyhedral=True)
-def _cl_bessel_k01_sub(x: Real, k_tbl: Arr[Fin[68], Real], out: Arr[Fin[2], Real]) -> None:
+def _cl_bessel_k01_sub(x: Real, k_tbl: _K68, out: _R2) -> None:
     """Evaluate modified Bessel ``(K0(x), K1(x))`` to ~1e-15 for ``x > 0``."""
     if x <= 2.0:
-        lx = math.log(0.5 * x) + 0.57721566490153286061
-        y = 0.25 * x * x
+        lx, y = math.log(0.5 * x) + _EULER_GAMMA, 0.25 * x * x
         term, i0, k0_s, i1, k1_s, hk = 1.0, 1.0, 0.0, 1.0, 1.0, 0.0
         for k in range(1, 15):
-            inv_k = 1.0 / float(k)
-            hk += inv_k
-            term_i0 = term * y * inv_k * inv_k
-            i0 += term_i0
-            k0_s += term_i0 * hk
-            inv_kp1 = 1.0 / float(k + 1)
-            term_i1 = term_i0 * inv_kp1
-            i1 += term_i1
-            k1_s += term_i1 * (2.0 * hk + inv_kp1)
-            term = term_i0
-            if term_i0 < 1.0e-18:
+            ik, ik1 = 1.0 / float(k), 1.0 / float(k + 1)
+            hk, term = hk + ik, term * y * ik * ik
+            i0, k0_s, t1 = i0 + term, k0_s + term * hk, term * ik1
+            i1, k1_s = i1 + t1, k1_s + t1 * (2.0 * hk + ik1)
+            if term < 1.0e-18:
                 break
         out[0] = -lx * i0 + k0_s
-        out[1] = 1.0 / x + (0.5 * x) * (lx * i1 - 0.5 * k1_s)
+        out[1] = 1.0 / x + 0.5 * x * (lx * i1 - 0.5 * k1_s)
     elif x > 700.0:
         out[0] = 0.0
         out[1] = 0.0
     else:
-        sc = math.exp(-x) / math.sqrt(x)
-        inv_x2 = 2.0 / x
-        is_lo = x <= 8.0
-        u = (inv_x2 - 0.625) * (1.0 / 0.375) if is_lo else (inv_x2 - 0.125) * 8.0
-        o0 = 0 if is_lo else 17
-        o1 = 34 if is_lo else 51
+        sc, ix2, is_lo = math.exp(-x) / math.sqrt(x), 2.0 / x, x <= 8.0
+        u = (ix2 - 0.625) * (1.0 / 0.375) if is_lo else (ix2 - 0.125) * 8.0
+        o0, o1 = (0 if is_lo else 17), (34 if is_lo else 51)
         b1, b2, c1, c2 = 0.0, 0.0, 0.0, 0.0
         for k in range(16, 0, -1):
-            b0 = 2.0 * u * b1 - b2 + k_tbl[o0 + k]
-            b2, b1 = b1, b0
-            c0 = 2.0 * u * c1 - c2 + k_tbl[o1 + k]
-            c2, c1 = c1, c0
+            nb1 = 2.0 * u * b1 - b2 + k_tbl[o0 + k]
+            b2, b1 = b1, nb1
+            nc1 = 2.0 * u * c1 - c2 + k_tbl[o1 + k]
+            c2, c1 = c1, nc1
         out[0] = sc * (u * b1 - b2 + k_tbl[o0])
         out[1] = sc * (u * c1 - c2 + k_tbl[o1])
 
 
 @kernel(non_polyhedral=True)
-def _cl_csqrt_sub(xr: Real, xi: Real, out: Arr[Fin[2], Real]) -> None:
-    """Principal complex square root ``sqrt(xr + i*xi)`` into ``out[0..1]``."""
-    r = math.sqrt(xr * xr + xi * xi)
+def _cl_csqrt_sub(xr: Real, xi: Real, out: _R2) -> None:
+    """Compute principal complex square root ``sqrt(xr + i*xi)``."""
+    r = math.hypot(xr, xi)
     if r == 0.0:
         out[0] = 0.0
         out[1] = 0.0
@@ -145,106 +101,79 @@ def _cl_csqrt_sub(xr: Real, xi: Real, out: Arr[Fin[2], Real]) -> None:
         out[0] = u
         out[1] = (0.5 * xi / u) if u > 0.0 else 0.0
     else:
-        v = math.sqrt(0.5 * (r - xr))
-        if xi < 0.0:
-            v = -v
+        v = math.sqrt(0.5 * (r - xr)) * (-1.0 if xi < 0.0 else 1.0)
         out[0] = (0.5 * xi / v) if v != 0.0 else 0.0
         out[1] = v
 
 
 @kernel(non_polyhedral=True)
 def _cl_hankel1_01_sub(
-    zr: Real, zi: Real, h_s2: Arr[Fin[28], Real], h_ws: Arr[Fin[28], Real], out: Arr[Fin[4], Real],
+    zr: Real, zi: Real, h_s2: _H28, h_ws: _H28, out: _R4
 ) -> None:
     """Evaluate complex Hankel ``H0^(1)(z), H1^(1)(z)`` for ``Im(z) >= 0``."""
-    zabs = math.sqrt(zr * zr + zi * zi)
+    zabs = math.hypot(zr, zi)
     if zabs <= 6.0:
-        two_over_pi = 0.63661977236758134308
-        gamma = 0.57721566490153286061
         yr, yi = -0.25 * (zr * zr - zi * zi), -0.5 * zr * zi
-        tr, ti = 1.0, 0.0
-        j0r, j0i, s0r, s0i = 1.0, 0.0, 0.0, 0.0
-        j1r, j1i, s1r, s1i = 1.0, 0.0, 1.0, 0.0
-        hk = 0.0
+        tr, ti, j0r, j0i, s0r, s0i = 1.0, 0.0, 1.0, 0.0, 0.0, 0.0
+        j1r, j1i, s1r, s1i, hk = 1.0, 0.0, 1.0, 0.0, 0.0
         for k in range(1, 27):
-            inv_k = 1.0 / float(k)
-            hk += inv_k
-            nr = (tr * yr - ti * yi) * (inv_k * inv_k)
-            ni = (tr * yi + ti * yr) * (inv_k * inv_k)
-            j0r += nr
-            j0i += ni
-            s0r += nr * hk
-            s0i += ni * hk
-            inv_kp1 = 1.0 / float(k + 1)
-            n1r, n1i = nr * inv_kp1, ni * inv_kp1
-            j1r += n1r
-            j1i += n1i
-            h_sum = 2.0 * hk + inv_kp1
-            s1r += n1r * h_sum
-            s1i += n1i * h_sum
-            tr, ti = nr, ni
+            ik, ik1 = 1.0 / float(k), 1.0 / float(k + 1)
+            hk, ik2 = hk + ik, ik * ik
+            nr, ni = (tr * yr - ti * yi) * ik2, (tr * yi + ti * yr) * ik2
+            j0r, j0i, s0r, s0i = j0r + nr, j0i + ni, s0r + nr * hk, s0i + ni * hk
+            n1r, n1i, hs = nr * ik1, ni * ik1, 2.0 * hk + ik1
+            j1r, j1i, tr, ti = j1r + n1r, j1i + n1i, nr, ni
+            s1r, s1i = s1r + n1r * hs, s1i + n1i * hs
             if abs(tr) + abs(ti) < 1.0e-18:
                 break
-        j1fr, j1fi = 0.5 * (zr * j1r - zi * j1i), 0.5 * (zr * j1i + zi * j1r)
-        lr = math.log(0.5 * zabs) + gamma
-        li = math.atan2(zi, zr)
-        y0r = two_over_pi * (lr * j0r - li * j0i - s0r)
-        y0i = two_over_pi * (lr * j0i + li * j0r - s0i)
-        inv_z2 = 1.0 / (zr * zr + zi * zi)
-        izr, izi = zr * inv_z2, -zi * inv_z2
+        b1r, b1i = 0.5 * (zr * j1r - zi * j1i), 0.5 * (zr * j1i + zi * j1r)
+        lr, li = math.log(0.5 * zabs) + _EULER_GAMMA, math.atan2(zi, zr)
+        y0r = _TWO_OVER_PI * (lr * j0r - li * j0i - s0r)
+        y0i = _TWO_OVER_PI * (lr * j0i + li * j0r - s0i)
+        iz2 = 1.0 / (zr * zr + zi * zi)
         q1r, q1i = 0.25 * (zr * s1r - zi * s1i), 0.25 * (zr * s1i + zi * s1r)
-        y1r = two_over_pi * (-izr + lr * j1fr - li * j1fi - q1r)
-        y1i = two_over_pi * (-izi + lr * j1fi + li * j1fr - q1i)
+        y1r = _TWO_OVER_PI * (-zr * iz2 + lr * b1r - li * b1i - q1r)
+        y1i = _TWO_OVER_PI * (zi * iz2 + lr * b1i + li * b1r - q1i)
         out[0] = j0r - y0i
         out[1] = j0i + y0r
-        out[2] = j1fr - y1i
-        out[3] = j1fi + y1r
+        out[2] = b1r - y1i
+        out[3] = b1i + y1r
     elif zi > 700.0:
         out[0] = 0.0
         out[1] = 0.0
         out[2] = 0.0
         out[3] = 0.0
     else:
-        pi_4 = 0.78539816339744830962
-        two_over_pi = 0.63661977236758134308
-        c0 = 1.12837916709551257390
-        c1 = 2.25675833419102514780
-        inv_z2 = 1.0 / (zr * zr + zi * zi)
-        iz2r, iz2i = 0.5 * zi * inv_z2, 0.5 * zr * inv_z2
-        sum0r, sum0i, sum1r, sum1i = 0.0, 0.0, 0.0, 0.0
+        iz2 = 1.0 / (zr * zr + zi * zi)
+        iz2r, iz2i = 0.5 * zi * iz2, 0.5 * zr * iz2
+        s0r, s0i, s1r, s1i = 0.0, 0.0, 0.0, 0.0
         sq = local_scratch((Fin[2],), dtype=Real)
         for q in range(28):
             s2, ws = h_s2[q], h_ws[q]
             _cl_csqrt_sub(1.0 + s2 * iz2r, s2 * iz2i, sq)
-            inv_sm2 = 1.0 / (sq[0] * sq[0] + sq[1] * sq[1])
-            sum0r += ws * (sq[0] * inv_sm2)
-            sum0i += ws * (-sq[1] * inv_sm2)
-            ws2 = ws * s2
-            sum1r += ws2 * sq[0]
-            sum1i += ws2 * sq[1]
-        _cl_csqrt_sub(two_over_pi * zr * inv_z2, -two_over_pi * zi * inv_z2, sq)
-        em = math.exp(-zi)
-        e0r, e0i = em * math.cos(zr - pi_4), em * math.sin(zr - pi_4)
+            sr, si = sq[0], sq[1]
+            ism2, ws2 = 1.0 / (sr * sr + si * si), ws * s2
+            s0r, s0i = s0r + ws * sr * ism2, s0i - ws * si * ism2
+            s1r, s1i = s1r + ws2 * sr, s1i + ws2 * si
+        _cl_csqrt_sub(_TWO_OVER_PI * zr * iz2, -_TWO_OVER_PI * zi * iz2, sq)
+        em, ph0 = math.exp(-zi), zr - _QUARTER_PI
+        e0r, e0i = em * math.cos(ph0), em * math.sin(ph0)
         p0r, p0i = sq[0] * e0r - sq[1] * e0i, sq[0] * e0i + sq[1] * e0r
-        out[0] = c0 * (p0r * sum0r - p0i * sum0i)
-        out[1] = c0 * (p0r * sum0i + p0i * sum0r)
-        p1r, p1i = p0i, -p0r
-        out[2] = c1 * (p1r * sum1r - p1i * sum1i)
-        out[3] = c1 * (p1r * sum1i + p1i * sum1r)
+        out[0] = _C0_H * (p0r * s0r - p0i * s0i)
+        out[1] = _C0_H * (p0r * s0i + p0i * s0r)
+        out[2] = _C1_H * (p0i * s1r + p0r * s1i)
+        out[3] = _C1_H * (p0i * s1i - p0r * s1r)
 
 
 @kernel(non_polyhedral=True)
-def _cl_bessel_i_2d_sub(
-    p: Int, x: Real, sb: Real, out: Arr[Fin[_n_ws_cl], Real], off: Int
-) -> None:
+def _cl_bessel_i_2d_sub(p: Int, x: Real, sb: Real, out: _Rws, off: Int) -> None:
     """Evaluate scaled ``I_n(x) / sb^n`` for ``n = 0..p`` via downward Miller."""
     if x == 0.0:
         out[off] = 1.0
         for n in range(1, p + 1):
             out[off + n] = 0.0
     else:
-        inv_xos = sb / x
-        s2 = sb * sb
+        inv_xos, s2 = sb / x, sb * sb
         n_start = max(p + 32, int(x + 5.0 * math.sqrt(max(x, 1.0))) + 33)
         q_next, q_curr, sum_e = 0.0, 1.0, 0.0
         for n in range(n_start, 0, -1):
@@ -266,7 +195,7 @@ def _cl_bessel_i_2d_sub(
 
 @kernel(non_polyhedral=True)
 def _cl_bessel_k_2d_sub(
-    p: Int, x: Real, sb: Real, k_tbl: Arr[Fin[68], Real], out: Arr[Fin[_n_ws_cl], Real], off: Int
+    p: Int, x: Real, sb: Real, k_tbl: _K68, out: _Rws, off: Int
 ) -> None:
     """Evaluate scaled ``K_n(x) * sb^n`` for ``n = 0..p`` via upward recurrence."""
     k01 = local_scratch((Fin[2],), dtype=Real)
@@ -274,19 +203,17 @@ def _cl_bessel_k_2d_sub(
     out[off] = k01[0]
     if p >= 1:
         out[off + 1] = k01[1] * sb
-    c_x = 2.0 * sb / x
-    sb2 = sb * sb
+    c_x, sb2 = 2.0 * sb / x, sb * sb
     for n in range(1, p):
         out[off + n + 1] = sb2 * out[off + n - 1] + float(n) * c_x * out[off + n]
 
 
 @kernel(non_polyhedral=True)
 def _cl_bessel_j_2d_sub(
-    p: Int, zr: Real, zi: Real, sb: Real,
-    out_r: Arr[Fin[_n_ws_cl], Real], out_i: Arr[Fin[_n_ws_cl], Real], off: Int,
+    p: Int, zr: Real, zi: Real, sb: Real, out_r: _Rws, out_i: _Rws, off: Int
 ) -> None:
     """Evaluate complex scaled ``J_n(z) / sb^n`` for ``n = 0..p`` via Miller."""
-    zmag = math.sqrt(zr * zr + zi * zi)
+    zmag = math.hypot(zr, zi)
     if zmag == 0.0:
         out_r[off] = 1.0
         out_i[off] = 0.0
@@ -294,9 +221,8 @@ def _cl_bessel_j_2d_sub(
             out_r[off + n] = 0.0
             out_i[off + n] = 0.0
     else:
-        inv_z2 = 1.0 / (zr * zr + zi * zi)
-        szr, szi = sb * zr * inv_z2, -sb * zi * inv_z2
-        s2 = sb * sb
+        iz2, s2 = 1.0 / (zr * zr + zi * zi), sb * sb
+        szr, szi = sb * zr * iz2, -sb * zi * iz2
         n_start = max(p + 36, int(zmag + 5.0 * math.sqrt(max(zmag, 1.0))) + 37)
         if (n_start % 2) != 0:
             n_start += 1
@@ -306,23 +232,24 @@ def _cl_bessel_j_2d_sub(
                 out_r[off + n] = qcr
                 out_i[off + n] = qci
             if (n % 2) == 0:
-                nr = s2 * nr + 2.0 * qcr
-                ni = s2 * ni + 2.0 * qci
+                nr, ni = s2 * nr + 2.0 * qcr, s2 * ni + 2.0 * qci
             fac = 2.0 * float(n)
             pr = fac * (szr * qcr - szi * qci) - s2 * qnr
             pi = fac * (szr * qci + szi * qcr) - s2 * qni
             qnr, qni, qcr, qci = qcr, qci, pr, pi
-            if (n % 16) == 0 and (abs(qcr) + abs(qci)) > 1.0e100:
-                sc = 1.0 / (abs(qcr) + abs(qci))
-                qcr, qci, qnr, qni, nr, ni = qcr * sc, qci * sc, qnr * sc, qni * sc, nr * sc, ni * sc
+            mq = abs(qcr) + abs(qci)
+            if (n % 16) == 0 and mq > 1.0e100:
+                sc = 1.0 / mq
+                qcr, qci, qnr, qni = qcr * sc, qci * sc, qnr * sc, qni * sc
+                nr, ni = nr * sc, ni * sc
                 for k in range(n, p + 1):
                     out_r[off + k] *= sc
                     out_i[off + k] *= sc
         out_r[off] = qcr
         out_i[off] = qci
         nr, ni = s2 * nr + qcr, s2 * ni + qci
-        inv_n2 = 1.0 / (nr * nr + ni * ni)
-        scr, sci = nr * inv_n2, -ni * inv_n2
+        in2 = 1.0 / (nr * nr + ni * ni)
+        scr, sci = nr * in2, -ni * in2
         for n in range(p + 1):
             vr, vi = out_r[off + n], out_i[off + n]
             out_r[off + n] = vr * scr - vi * sci
@@ -331,9 +258,8 @@ def _cl_bessel_j_2d_sub(
 
 @kernel(non_polyhedral=True)
 def _cl_bessel_h_2d_sub(
-    p: Int, zr: Real, zi: Real, sb: Real,
-    h_s2: Arr[Fin[28], Real], h_ws: Arr[Fin[28], Real],
-    out_r: Arr[Fin[_n_ws_cl], Real], out_i: Arr[Fin[_n_ws_cl], Real], off: Int,
+    p: Int, zr: Real, zi: Real, sb: Real, h_s2: _H28, h_ws: _H28,
+    out_r: _Rws, out_i: _Rws, off: Int,
 ) -> None:
     """Evaluate complex scaled ``H_n^(1)(z) * sb^n`` for ``n = 0..p``."""
     h01 = local_scratch((Fin[4],), dtype=Real)
@@ -343,18 +269,16 @@ def _cl_bessel_h_2d_sub(
     if p >= 1:
         out_r[off + 1] = h01[2] * sb
         out_i[off + 1] = h01[3] * sb
-    inv_z2 = 1.0 / (zr * zr + zi * zi)
-    tw_r, tw_i = 2.0 * sb * zr * inv_z2, -2.0 * sb * zi * inv_z2
-    sb2 = sb * sb
+    iz2, sb2 = 1.0 / (zr * zr + zi * zi), sb * sb
+    tw_r, tw_i = 2.0 * sb * zr * iz2, -2.0 * sb * zi * iz2
     for n in range(1, p):
-        fn = float(n)
-        cr, ci = out_r[off + n], out_i[off + n]
+        fn, cr, ci = float(n), out_r[off + n], out_i[off + n]
         out_r[off + n + 1] = fn * (tw_r * cr - tw_i * ci) - sb2 * out_r[off + n - 1]
         out_i[off + n + 1] = fn * (tw_r * ci + tw_i * cr) - sb2 * out_i[off + n - 1]
 
 
 @kernel(non_polyhedral=True)
-def _cl_sph_i_3d_sub(pmax: Int, x: Real, out: Arr[Fin[48], Real]) -> None:
+def _cl_sph_i_3d_sub(pmax: Int, x: Real, out: _R48) -> None:
     """Evaluate reduced modified spherical Bessel ``(2n+1)!! i_n(x) / x^n``."""
     if x < 1.0e-12:
         x2 = x * x
@@ -362,44 +286,40 @@ def _cl_sph_i_3d_sub(pmax: Int, x: Real, out: Arr[Fin[48], Real]) -> None:
             out[n] = 1.0 + x2 / float(2 * (2 * n + 3))
     else:
         n_start = max(pmax + 24, int(x + 4.0 * math.sqrt(max(x, 1.0))) + 24)
-        inv_x = 1.0 / x
-        i_next, i_curr = 0.0, 1.0
+        inv_x, i_next, i_curr = 1.0 / x, 0.0, 1.0
         for n in range(n_start, 0, -1):
-            i_prev = float(2 * n + 1) * inv_x * i_curr + i_next
-            i_next, i_curr = i_curr, i_prev
+            ni = float(2 * n + 1) * inv_x * i_curr + i_next
+            i_next, i_curr = i_curr, ni
             if abs(i_curr) > 1.0e150:
                 i_curr, i_next = i_curr * 1.0e-150, i_next * 1.0e-150
                 for k in range(n, pmax + 1):
                     out[k] *= 1.0e-150
             if n <= pmax:
                 out[n] = i_next
-        out[0] = i_curr
-        sc = (math.sinh(x) / x) / i_curr
         out[0] = math.sinh(x) / x
-        fac = sc
+        fac = out[0] / i_curr
         for n in range(1, pmax + 1):
             fac *= float(2 * n + 1) * inv_x
             out[n] *= fac
 
 
 @kernel(non_polyhedral=True)
-def _cl_sph_k_3d_sub(pmax: Int, x: Real, out: Arr[Fin[48], Real]) -> None:
+def _cl_sph_k_3d_sub(pmax: Int, x: Real, out: _R48) -> None:
     """Evaluate reduced modified spherical Bessel ``e^{-x} * P_n(x)``."""
-    ex = math.exp(-x)
+    ex, x2 = math.exp(-x), x * x
     out[0] = ex
     if pmax >= 1:
         out[1] = ex * (1.0 + x)
-    x2 = x * x
     for n in range(1, pmax):
         out[n + 1] = out[n] + (x2 / float((2 * n - 1) * (2 * n + 1))) * out[n - 1]
 
 
 @kernel(non_polyhedral=True)
 def _cl_sph_j_3d_sub(
-    pmax: Int, zr: Real, zi: Real, out_r: Arr[Fin[48], Real], out_i: Arr[Fin[48], Real]
+    pmax: Int, zr: Real, zi: Real, out_r: _R48, out_i: _R48
 ) -> None:
     """Evaluate complex reduced spherical Bessel ``(2n+1)!! j_n(z) / z^n``."""
-    zmag = math.sqrt(zr * zr + zi * zi)
+    zmag = math.hypot(zr, zi)
     if zmag < 1.0e-12:
         z2r, z2i = zr * zr - zi * zi, 2.0 * zr * zi
         for n in range(pmax + 1):
@@ -408,9 +328,8 @@ def _cl_sph_j_3d_sub(
             out_i[n] = inv_d * z2i
     else:
         n_start = max(pmax + 28, int(zmag + 4.5 * math.sqrt(max(zmag, 1.0))) + 28)
-        inv_z2 = 1.0 / (zr * zr + zi * zi)
-        iz_r, iz_i = zr * inv_z2, -zi * inv_z2
-        qnr, qni, qcr, qci = 0.0, 0.0, 1.0, 0.0
+        iz2 = 1.0 / (zr * zr + zi * zi)
+        iz_r, iz_i, qnr, qni, qcr, qci = zr * iz2, -zi * iz2, 0.0, 0.0, 1.0, 0.0
         for n in range(n_start, 0, -1):
             f = float(2 * n + 1)
             qpr = f * (iz_r * qcr - iz_i * qci) - qnr
@@ -428,16 +347,15 @@ def _cl_sph_j_3d_sub(
         szr, szi = math.sin(zr) * math.cosh(zi), math.cos(zr) * math.sinh(zi)
         j0r, j0i = szr * iz_r - szi * iz_i, szr * iz_i + szi * iz_r
         d2 = 1.0 / (qcr * qcr + qci * qci)
-        scr = (j0r * qcr + j0i * qci) * d2
-        sci = (j0i * qcr - j0r * qci) * d2
+        fr = (j0r * qcr + j0i * qci) * d2
+        fi = (j0i * qcr - j0r * qci) * d2
         out_r[0] = j0r
         out_i[0] = j0i
-        fr, fi = scr, sci
         for n in range(1, pmax + 1):
             f = float(2 * n + 1)
             nfr = f * (fr * iz_r - fi * iz_i)
-            nfi = f * (fr * iz_i + fi * iz_r)
-            fr, fi = nfr, nfi
+            fi = f * (fr * iz_i + fi * iz_r)
+            fr = nfr
             vr, vi = out_r[n], out_i[n]
             out_r[n] = vr * fr - vi * fi
             out_i[n] = vr * fi + vi * fr
@@ -445,7 +363,7 @@ def _cl_sph_j_3d_sub(
 
 @kernel(non_polyhedral=True)
 def _cl_sph_h_3d_sub(
-    pmax: Int, zr: Real, zi: Real, out_r: Arr[Fin[48], Real], out_i: Arr[Fin[48], Real]
+    pmax: Int, zr: Real, zi: Real, out_r: _R48, out_i: _R48
 ) -> None:
     """Evaluate complex reduced spherical Hankel ``e^{iz} * Q_n(z)``."""
     em = math.exp(-zi)
@@ -465,25 +383,17 @@ def _cl_sph_h_3d_sub(
 
 @kernel(non_polyhedral=True)
 def _cl_laplace_sh_3d_sub(
-    p: Int,
-    x: Real,
-    y: Real,
-    z: Real,
-    a_nm: Arr[Fin[_n_ab_cl], Real],
-    b_nm: Arr[Fin[_n_ab_cl], Real],
-    sec_c: Arr[Fin[_n_pm_cl], Real],
-    sub_c: Arr[Fin[_n_pm_cl], Real],
-    out: Arr[Fin[_n_ws_cl], Real],
-    off: Int,
+    p: Int, x: Real, y: Real, z: Real, a_nm: _Rab, b_nm: _Rab,
+    sec_c: _Rpm, sub_c: _Rpm, out: _Rws, off: Int,
 ) -> None:
-    """Real Schmidt solid harmonics ``R_n^m(x, y, z)`` into ``out[off..off+(p+1)^2]``."""
-    sqrt2 = 1.41421356237309504880
-    r2 = x * x + y * y + z * z
-    cm, sm = 1.0, 0.0
+    """Real Schmidt solid harmonics ``R_n^m(x, y, z)`` into ``out[off:]``."""
+    sqrt2, r2, cm, sm = 1.41421356237309504880, x * x + y * y + z * z, 1.0, 0.0
     for m in range(p + 1):
         if m > 0:
             sc = sec_c[m]
-            cm, sm = sc * (x * cm - y * sm), sc * (y * cm + x * sm)
+            ncm = sc * (x * cm - y * sm)
+            sm = sc * (y * cm + x * sm)
+            cm = ncm
         c2, s2 = cm, sm
         if m == 0:
             out[off] = c2
@@ -493,8 +403,7 @@ def _cl_laplace_sh_3d_sub(
             out[b0 + 1] = sqrt2 * s2
         if m + 1 <= p:
             sb = sub_c[m] * z
-            c1, s1 = sb * c2, sb * s2
-            n1 = m + 1
+            c1, s1, n1 = sb * c2, sb * s2, m + 1
             if m == 0:
                 out[off + n1 * n1] = c1
             else:
@@ -502,31 +411,27 @@ def _cl_laplace_sh_3d_sub(
                 out[b1] = sqrt2 * c1
                 out[b1 + 1] = sqrt2 * s1
             for n in range(m + 2, p + 1):
-                idx_p = n * (n + 1) + m
-                an_z, bn_r2 = a_nm[idx_p] * z, b_nm[idx_p] * r2
-                c0 = an_z * c1 - bn_r2 * c2
+                ip = n * (n + 1) + m
+                anz, br2 = a_nm[ip] * z, b_nm[ip] * r2
+                c0 = anz * c1 - br2 * c2
                 if m == 0:
                     out[off + n * n] = c0
                 else:
-                    s0 = an_z * s1 - bn_r2 * s2
+                    s0 = anz * s1 - br2 * s2
                     bn = off + n * n + 2 * m - 1
                     out[bn] = sqrt2 * c0
                     out[bn + 1] = sqrt2 * s0
-                    s2, s1 = s1, s0
+                    s2 = s1
+                    s1 = s0
                 c2, c1 = c1, c0
 
 
 @kernel(non_polyhedral=True)
 def _cl_apply_diff_csr_sub(
-    n_sh: Int,
-    offs: Arr[Fin[_n_sh1_cl], Int],
-    cols: Arr[Fin[_n_nnz_cl], Int],
-    vals: Arr[Fin[_n_nnz_cl], Real],
-    ws: Arr[Fin[_n_ws_cl], Real],
-    in_off: Int,
-    out_off: Int,
+    n_sh: Int, offs: _Ish1, cols: _Inx, vals: _Rnx, ws: _Rws,
+    in_off: Int, out_off: Int,
 ) -> None:
-    """Apply 2-nnz Schmidt differentiation CSR matrix ``ws[out_off:] = D @ ws[in_off:]``."""
+    """Apply 2-nnz Schmidt CSR differentiation matrix on ``ws``."""
     for r in range(n_sh):
         acc = 0.0
         for k in range(offs[r], offs[r + 1]):
@@ -536,32 +441,23 @@ def _cl_apply_diff_csr_sub(
 
 @kernel(non_polyhedral=True)
 def _cl_sh_derivs_3d_sub(
-    n_sh: Int,
-    pg: Int,
-    dx_o: Arr[Fin[_n_sh1_cl], Int],
-    dx_c: Arr[Fin[_n_nnz_cl], Int],
-    dx_v: Arr[Fin[_n_nnz_cl], Real],
-    dy_o: Arr[Fin[_n_sh1_cl], Int],
-    dy_c: Arr[Fin[_n_nnzy_cl], Int],
-    dy_v: Arr[Fin[_n_nnzy_cl], Real],
-    dz_o: Arr[Fin[_n_sh1_cl], Int],
-    dz_c: Arr[Fin[_n_nnzz_cl], Int],
-    dz_v: Arr[Fin[_n_nnzz_cl], Real],
-    ws: Arr[Fin[_n_ws_cl], Real],
-    h_o: Int,
+    n_sh: Int, pg: Int, dx_o: _Ish1, dx_c: _Inx, dx_v: _Rnx,
+    dy_o: _Ish1, dy_c: _Iny, dy_v: _Rny, dz_o: _Ish1, dz_c: _Inz, dz_v: _Rnz,
+    ws: _Rws, h_o: Int,
 ) -> None:
-    """Compute 1st (``pg >= 2``) and 2nd (``pg == 3``) CSR derivatives of solid harmonics in ``ws``."""
+    """Compute 1st (``pg >= 2``) and 2nd (``pg == 3``) CSR SH derivatives."""
     if pg >= 2:
         _cl_apply_diff_csr_sub(n_sh, dx_o, dx_c, dx_v, ws, h_o, h_o + n_sh)
         _cl_apply_diff_csr_sub(n_sh, dy_o, dy_c, dy_v, ws, h_o, h_o + 2 * n_sh)
         _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h_o, h_o + 3 * n_sh)
     if pg == 3:
-        _cl_apply_diff_csr_sub(n_sh, dx_o, dx_c, dx_v, ws, h_o + n_sh, h_o + 4 * n_sh)
-        _cl_apply_diff_csr_sub(n_sh, dy_o, dy_c, dy_v, ws, h_o + n_sh, h_o + 5 * n_sh)
-        _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h_o + n_sh, h_o + 6 * n_sh)
-        _cl_apply_diff_csr_sub(n_sh, dy_o, dy_c, dy_v, ws, h_o + 2 * n_sh, h_o + 7 * n_sh)
-        _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h_o + 2 * n_sh, h_o + 8 * n_sh)
-        _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h_o + 3 * n_sh, h_o + 9 * n_sh)
+        h1, h2, h3 = h_o + n_sh, h_o + 2 * n_sh, h_o + 3 * n_sh
+        _cl_apply_diff_csr_sub(n_sh, dx_o, dx_c, dx_v, ws, h1, h_o + 4 * n_sh)
+        _cl_apply_diff_csr_sub(n_sh, dy_o, dy_c, dy_v, ws, h1, h_o + 5 * n_sh)
+        _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h1, h_o + 6 * n_sh)
+        _cl_apply_diff_csr_sub(n_sh, dy_o, dy_c, dy_v, ws, h2, h_o + 7 * n_sh)
+        _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h2, h_o + 8 * n_sh)
+        _cl_apply_diff_csr_sub(n_sh, dz_o, dz_c, dz_v, ws, h3, h_o + 9 * n_sh)
 
 
 _SPECIAL_LIR_SUBKERNELS = (
@@ -580,3 +476,8 @@ _SPECIAL_LIR_SUBKERNELS = (
     ("_cl_apply_diff_csr_sub", _cl_apply_diff_csr_sub),
     ("_cl_sh_derivs_3d_sub", _cl_sh_derivs_3d_sub),
 )
+
+__all__ = [
+    "BESSEL_K_TABLE", "HANKEL_S2_TABLE", "HANKEL_WS_TABLE",
+    "H_QUAD_TABLE", "K_CHEB_TABLE", "_SPECIAL_LIR_SUBKERNELS",
+]
