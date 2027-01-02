@@ -39,10 +39,10 @@ from volumential.fmm.classical_kernels_native._scalar_native import (
     _unpack_scalar_out,
 )
 from volumential.fmm.classical_kernels_native.runtime import (
-    _EMPTY_I64,
     _f64,
     _f64_1d,
     _get_classical_aot_lib,
+    _get_classical_lir_stage,
     _run_direct_cplx_tile,
     _run_direct_real_tile,
     _scalar_entries,
@@ -72,22 +72,39 @@ def _direct_eval_c_core(
     n_src, n_tgt = int(src_arr.shape[1]), int(tgt_arr.shape[1])
     if dim == 2 and kernel != "laplace":
         out_r = np.zeros((nd, 6, n_tgt))
-        out_i = np.zeros((nd, 6, n_tgt)) if is_cplx else np.zeros(1)
+        out_i = np.zeros((nd, 6, n_tgt)) if is_cplx else None
         if n_src > 0 and n_tgt > 0:
             k_c = complex(helmholtz_k)
             kr = float(k_c.real) if is_cplx else float(kappa)
             ki = float(k_c.imag) if is_cplx else 0.0
-            aot_lib.classical_p2p_2d_bessel_f64(
-                int(is_cplx), 1, nd, int(q_in is not None), int(d_in is not None),
-                pg, kr, ki, float(scale.real), float(scale.imag), n_tgt, n_src,
-                n_tgt, *(_EMPTY_I64,) * 7, _f64(tgt_arr[0]), _f64(tgt_arr[1]),
-                _f64(src_arr[0]), _f64(src_arr[1]),
-                _f64_1d(None if q_in is None else np.real(q_in)),
-                _f64_1d(None if (q_in is None or not is_cplx) else np.imag(q_in)),
-                _f64_1d(None if d_in is None else np.real(d_in)),
-                _f64_1d(None if (d_in is None or not is_cplx) else np.imag(d_in)),
-                BESSEL_K_TABLE, HANKEL_S2_TABLE, HANKEL_WS_TABLE,
-                out_r.ravel(), out_i.ravel(),
+            opt_arrs = {
+                "qr": None if q_in is None else _f64_1d(np.real(q_in)),
+                "qi": (
+                    None if (q_in is None or not is_cplx)
+                    else _f64_1d(np.imag(q_in))
+                ),
+                "dr": None if d_in is None else _f64_1d(np.real(d_in)),
+                "di": (
+                    None if (d_in is None or not is_cplx)
+                    else _f64_1d(np.imag(d_in))
+                ),
+                "out_i": None if out_i is None else out_i.ravel(),
+            }
+            fn = _get_classical_lir_stage(
+                "p2p_2d_bessel",
+                tgt_boxes=None, tgt_start=None, tgt_end=None,
+                src_start=None, src_end=None, pair_offs=None, pair_src=None,
+                **{k: (None if v is None else True) for k, v in opt_arrs.items()},
+            )
+            fn(
+                is_helm=int(is_cplx), nd=nd, pg=pg, kr=kr, ki=ki,
+                sc_r=float(scale.real), sc_i=float(scale.imag),
+                n_work=n_tgt, n_src=n_src, n_tgt=n_tgt,
+                tx=_f64(tgt_arr[0]), ty=_f64(tgt_arr[1]),
+                sx=_f64(src_arr[0]), sy=_f64(src_arr[1]),
+                k_tbl=BESSEL_K_TABLE, h_s2=HANKEL_S2_TABLE, h_ws=HANKEL_WS_TABLE,
+                out_r=out_r.ravel(),
+                **{k: v for k, v in opt_arrs.items() if v is not None},
             )
         return _unpack_scalar_out(out_r, out_i, 2, pg, is_cplx)
     if is_cplx:

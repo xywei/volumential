@@ -242,29 +242,44 @@ def _run_adaptive_fmm3d_p2m(
     if tree.n_leaves == 0:
         return
     from volumential.fmm.classical_kernels_native.runtime import (
-        _EMPTY_F64,
         _f64,
         _f64_1d,
-        _get_classical_aot_lib,
+        _get_classical_lir_stage,
         _i64,
     )
 
+    del has_chg, has_dip
     n_sh = (int(order) + 1) ** 2
     h_lvl = np.array([
         float(root_extent) / float(1 << lv) for lv in range(tree.max_depth + 2)
     ])
     leaf_b = _i64(tree.leaf_boxes)
-    _get_classical_aot_lib().classical_fmm3d_src_f64(
-        1 if float(kappa) > 0.0 else 0, 0, int(order), int(nd), int(has_chg),
-        int(has_dip), float(kappa), 0.0, tree.n_leaves, tree.n_src, leaf_b,
-        _i64(tree.level), h_lvl, _f64(tree.centers.ravel()),
-        _i64(tree.src_start), _i64(tree.src_end),
-        np.arange(tree.n_leaves + 1, dtype=np.int64), leaf_b,
-        _f64(sx), _f64(sy), _f64(sz), _f64_1d(q_soa), _EMPTY_F64,
-        _f64_1d(d_soa), _EMPTY_F64, _f64(a_nm), _f64(b_nm), _f64(sec_c),
-        _f64(sub_c), _i64(ox), _i64(cx_d), _f64(vx), _i64(oy), _i64(cy_d),
-        _f64(vy), _i64(oz), _i64(cz_d), _f64(vz),
-        np.empty(tree.n_leaves * 4 * n_sh), mp.ravel(), np.zeros(1),
+    opt_kw: dict[str, Any] = {}
+    if q_soa is not None:
+        opt_kw["qr"] = _f64_1d(q_soa)
+    if d_soa is not None:
+        opt_kw["dr"] = _f64_1d(d_soa)
+    fn = _get_classical_lir_stage(
+        "fmm3d_src",
+        qr=True if q_soa is not None else None,
+        qi=None,
+        dr=True if d_soa is not None else None,
+        di=None,
+        out_i=None,
+    )
+    fn(
+        pde_kind=1 if float(kappa) > 0.0 else 0, is_p2l=0, p=int(order),
+        nd=int(nd), kr=float(kappa), ki=0.0, n_tbox=tree.n_leaves,
+        n_src=tree.n_src, tgt_boxes=leaf_b, level=_i64(tree.level),
+        h_lvl=h_lvl, centers=_f64(tree.centers.ravel()),
+        src_start=_i64(tree.src_start), src_end=_i64(tree.src_end),
+        pair_offs=np.arange(tree.n_leaves + 1, dtype=np.int64),
+        pair_src=leaf_b, sx=_f64(sx), sy=_f64(sy), sz=_f64(sz),
+        a_nm=_f64(a_nm), b_nm=_f64(b_nm), sec_c=_f64(sec_c), sub_c=_f64(sub_c),
+        dx_o=_i64(ox), dx_c=_i64(cx_d), dx_v=_f64(vx), dy_o=_i64(oy),
+        dy_c=_i64(cy_d), dy_v=_f64(vy), dz_o=_i64(oz), dz_c=_i64(cz_d),
+        dz_v=_f64(vz), ws=np.empty(tree.n_leaves * 4 * n_sh),
+        out_r=mp.ravel(), **opt_kw,
     )
 
 

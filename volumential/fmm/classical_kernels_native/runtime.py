@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-import threading
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -22,11 +21,6 @@ from volumential.fmm.adaptive_native_fmm import (
 
 
 _P2P_W: int = 4
-_EMPTY_F64: np.ndarray = np.zeros(1, dtype=np.float64)
-_EMPTY_I32: np.ndarray = np.zeros(1, dtype=np.int32)
-_EMPTY_I64: np.ndarray = np.zeros(1, dtype=np.int64)
-_CLASSICAL_AOT_HOLDER: list[Any] = [None]
-_CLASSICAL_AOT_LOCK = threading.Lock()
 
 
 def _classical_cache_dir() -> Path:
@@ -41,19 +35,14 @@ def classical_kernels_c_available() -> bool:
     return adaptive_native_c_available()
 
 
+@lru_cache(maxsize=1)
 def _get_classical_aot_lib() -> Any:
     """Lazily build/load the SHA-256 verified Loopty AOT classical library."""
-    if _CLASSICAL_AOT_HOLDER[0] is None:
-        with _CLASSICAL_AOT_LOCK:
-            if _CLASSICAL_AOT_HOLDER[0] is None:
-                from volumential.fmm._classical_kernels import (
-                    load_classical_aot_library,
-                )
+    from volumential.fmm._classical_kernels import load_classical_aot_library
 
-                _CLASSICAL_AOT_HOLDER[0] = load_classical_aot_library(
-                    _classical_cache_dir(), auto_build=True, verify_sha256=True
-                )
-    return _CLASSICAL_AOT_HOLDER[0]
+    return load_classical_aot_library(
+        _classical_cache_dir(), auto_build=True, verify_sha256=True
+    )
 
 
 def _get_classical_native_kernel(kind: str, **kwargs: Any) -> Any:
@@ -63,24 +52,26 @@ def _get_classical_native_kernel(kind: str, **kwargs: Any) -> Any:
     return native_c_classical_kernel(kind, "<f8", **kwargs)
 
 
-def _as_c(arr: np.ndarray | None, dt: Any, empty: np.ndarray) -> np.ndarray:
-    """Return C-contiguous array of dtype *dt* or dummy *empty*."""
-    return empty if (arr is None or arr.size == 0) else np.ascontiguousarray(arr, dt)
+def _get_classical_lir_stage(name: str, **opt_flags: bool | None) -> Any:
+    """Lazily fetch an ``Optional[Arr]``-specialized classical LIR stage."""
+    from volumential.fmm._classical_kernels import classical_lir_stage
+
+    return classical_lir_stage(name, **opt_flags)
 
 
-def _f64(arr: np.ndarray | None) -> np.ndarray:
-    """Return C-contiguous ``float64`` array (or 1-element dummy)."""
-    return _as_c(arr, np.float64, _EMPTY_F64)
+def _f64(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous ``float64`` array."""
+    return np.ascontiguousarray(arr, np.float64)
 
 
-def _f64_1d(arr: np.ndarray | None) -> np.ndarray:
-    """Return 1D C-contiguous ``float64`` view (or 1-element dummy)."""
-    return _f64(arr).ravel()
+def _f64_1d(arr: np.ndarray) -> np.ndarray:
+    """Return a 1D C-contiguous ``float64`` view."""
+    return np.ascontiguousarray(arr, np.float64).ravel()
 
 
-def _i64(arr: np.ndarray | None) -> np.ndarray:
-    """Return C-contiguous ``int64`` array (or 1-element dummy)."""
-    return _as_c(arr, np.int64, _EMPTY_I64)
+def _i64(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous ``int64`` array."""
+    return np.ascontiguousarray(arr, np.int64)
 
 
 def _split_csr_pairs(

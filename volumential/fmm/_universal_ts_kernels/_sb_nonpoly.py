@@ -33,32 +33,32 @@ _INV_8PI: float = 0.0397887357729738339422209408431285905
 
 @kernel(non_polyhedral=True)
 def sb_scalar_3d_knl(
-    order: Int, has_chg: Int, has_dip: Int, use_src_off: Int, n_src_shared: Int,
-    aux_flag: Int, p0: Real, p1: Real, n_panels: Int, n_r: Int, n_rr: Int,
-    max_rank: Int,
-    aux_vec: Arr[Fin[9], Real],  # pyright: ignore
-    gamma_mat: Arr[Fin[_n_gamma], Real],  # pyright: ignore
-    panel_edges: Arr[Fin[_n_pe], Real],  # pyright: ignore
-    svd_ranks: Arr[Fin[_n_rk], np.int32],  # pyright: ignore
-    svd_u: Arr[Fin[_n_su], Real],  # pyright: ignore
-    svd_v: Arr[Fin[_n_sv], Real],  # pyright: ignore
-    svd_dv: Arr[Fin[_n_sdv], Real],  # pyright: ignore
+    order: Int, n_src_shared: Int, p0: Real, p1: Real, n_panels: Int,
+    n_r: Int, n_rr: Int, max_rank: Int,
     centers: Arr[Fin[_nb], Fin[3], Real],  # pyright: ignore
     sources: Arr[Fin[_ns], Fin[3], Real],  # pyright: ignore
-    charges: Arr[Fin[_n_chg], Real],  # pyright: ignore
-    normals: Arr[Fin[_n_nrm], Fin[3], Real],  # pyright: ignore
-    dipoles: Arr[Fin[_n_dip], Real],  # pyright: ignore
-    src_offsets: Arr[Fin[_n_soff], np.int32],  # pyright: ignore
     targets: Arr[Fin[_nt], Fin[3], Real],  # pyright: ignore
     tgt_offsets: Arr[Fin[_nb + 1], np.int32],  # pyright: ignore
     out: Arr[Fin[_nt], Real],  # pyright: ignore
+    aux_vec: Arr[Fin[9], Real] | None = None,  # pyright: ignore
+    gamma_mat: Arr[Fin[_n_gamma], Real] | None = None,  # pyright: ignore
+    panel_edges: Arr[Fin[_n_pe], Real] | None = None,  # pyright: ignore
+    svd_ranks: Arr[Fin[_n_rk], np.int32] | None = None,  # pyright: ignore
+    svd_u: Arr[Fin[_n_su], Real] | None = None,  # pyright: ignore
+    svd_v: Arr[Fin[_n_sv], Real] | None = None,  # pyright: ignore
+    svd_dv: Arr[Fin[_n_sdv], Real] | None = None,  # pyright: ignore
+    charges: Arr[Fin[_n_chg], Real] | None = None,  # pyright: ignore
+    normals: Arr[Fin[_n_nrm], Fin[3], Real] | None = None,  # pyright: ignore
+    dipoles: Arr[Fin[_n_dip], Real] | None = None,  # pyright: ignore
+    src_offsets: Arr[Fin[_n_soff], np.int32] | None = None,  # pyright: ignore
     *,
     kind: Const[int] = 0,  # pyright: ignore
 ) -> None:
     """Unified shared-ball O(p^2) real scalar evaluator (kind 0..4)."""
     n_l = order + 1
     n_modes, n_jmax = n_l * n_l, order // 2 + 1
-    g_sz = n_modes if has_dip != 0 else 1
+    has_dip_i = 1 if (normals is not None and dipoles is not None) else 0
+    g_sz = n_modes if (normals is not None and dipoles is not None) else 1
     n_loc = (
         n_modes if (kind == 0 or kind == 2)  # noqa: PLR1714
         else (2 * n_modes if kind == 1
@@ -66,8 +66,8 @@ def sb_scalar_3d_knl(
     )
     for b in Fin[_nb]:
         cx, cy, cz = centers[b, 0], centers[b, 1], centers[b, 2]
-        s0 = int(src_offsets[b]) if use_src_off != 0 else 0
-        s1 = int(src_offsets[b + 1]) if use_src_off != 0 else n_src_shared
+        s0 = int(src_offsets[b]) if src_offsets is not None else 0
+        s1 = int(src_offsets[b + 1]) if src_offsets is not None else n_src_shared
         t0, t1 = int(tgt_offsets[b]), int(tgt_offsets[b + 1])
         loc = local_scratch((n_loc,), Real)
         ar = local_scratch((n_modes,), Real)
@@ -98,7 +98,7 @@ def sb_scalar_3d_knl(
         for j in range(s0, s1):
             vx0 = sources[j, 0] - cx
             vy0, vz0 = sources[j, 1] - cy, sources[j, 2] - cz
-            if kind == 0 and aux_flag != 0:
+            if kind == 0 and aux_vec is not None:
                 vx = aux_vec[0] * vx0 + aux_vec[1] * vy0 + aux_vec[2] * vz0
                 vy = aux_vec[3] * vx0 + aux_vec[4] * vy0 + aux_vec[5] * vz0
                 vz = aux_vec[6] * vx0 + aux_vec[7] * vy0 + aux_vec[8] * vz0
@@ -109,21 +109,24 @@ def sb_scalar_3d_knl(
             inv_rr = 1.0 / rr
             vhx, vhy, vhz = vx * inv_rr, vy * inv_rr, vz * inv_rr
             eval_solid_harmonics_knl(
-                vhx, vhy, vhz, order, has_dip, 0, ar, ai, phi, gx, gy, gz
+                vhx, vhy, vhz, order, has_dip_i, 0, ar, ai, phi, gx, gy, gz
             )
-            qj = charges[j] if has_chg != 0 else 0.0
-            dj = dipoles[j] if has_dip != 0 else 0.0
+            qj = charges[j] if charges is not None else 0.0
+            dj = (
+                dipoles[j]
+                if (normals is not None and dipoles is not None) else 0.0
+            )
             nx, ny, nz, nv_hat, bn = 0.0, 0.0, 0.0, 0.0, 0.0
-            if has_dip != 0:
+            if normals is not None and dipoles is not None:
                 nx0, ny0, nz0 = normals[j, 0], normals[j, 1], normals[j, 2]
-                if kind == 0 and aux_flag != 0:
+                if kind == 0 and aux_vec is not None:
                     nx = aux_vec[0] * nx0 + aux_vec[1] * ny0 + aux_vec[2] * nz0
                     ny = aux_vec[3] * nx0 + aux_vec[4] * ny0 + aux_vec[5] * nz0
                     nz = aux_vec[6] * nx0 + aux_vec[7] * ny0 + aux_vec[8] * nz0
                 else:
                     nx, ny, nz = nx0, ny0, nz0
                 nv_hat = nx * vhx + ny * vhy + nz * vhz
-                if kind == 2 and aux_flag != 0:
+                if kind == 2 and aux_vec is not None:
                     bn = aux_vec[0] * nx + aux_vec[1] * ny + aux_vec[2] * nz
             if kind == 0:
                 inv_rr_lp1 = inv_rr
@@ -132,7 +135,7 @@ def sb_scalar_3d_knl(
                     cg = dj * inv_rr_lp2
                     cp = qj * inv_rr_lp1 - cg * float(2 * ell + 1) * nv_hat
                     sh_ring_accum_knl(
-                        ell * ell, (ell + 1) * (ell + 1), 0, has_dip,
+                        ell * ell, (ell + 1) * (ell + 1), 0, has_dip_i,
                         cp, cg, nx, ny, nz, phi, gx, gy, gz, loc,
                     )
                     inv_rr_lp1 = inv_rr_lp2
@@ -145,18 +148,18 @@ def sb_scalar_3d_knl(
                     cp1 = qj * inv_rr_lp1 - cg1 * float(2 * ell + 1) * nv_hat
                     cp2 = qj * inv_rr_lm1 - cg2 * float(2 * ell - 1) * nv_hat
                     sh_ring_accum_knl(
-                        i0, i1, 0, has_dip, ch * cp1, ch * cg1,
+                        i0, i1, 0, has_dip_i, ch * cp1, ch * cg1,
                         nx, ny, nz, phi, gx, gy, gz, loc,
                     )
                     sh_ring_accum_knl(
-                        i0, i1, n_modes, has_dip, cl * cp2, cl * cg2,
+                        i0, i1, n_modes, has_dip_i, cl * cp2, cl * cg2,
                         nx, ny, nz, phi, gx, gy, gz, loc,
                     )
                     inv_rr_lm1, inv_rr_lp1 = inv_rr_lm1 * inv_rr, inv_rr_lp1 * inv_rr
             elif kind == 2:
                 gv = (
                     exp(-(aux_vec[0] * vx + aux_vec[1] * vy + aux_vec[2] * vz))
-                    if aux_flag != 0 else 1.0
+                    if aux_vec is not None else 1.0
                 )
                 inv_zz = 1.0 / (p0 * rr)
                 w_l = i0_bar_ref * inv_zz * exp(-p0 * (rr - r_ref))
@@ -168,10 +171,10 @@ def sb_scalar_3d_knl(
                     c_l = float(2 * ell + 1) * w_l * gv
                     cp = c_l * (qj + dj * (-p0 * q_curr * nv_hat - bn))
                     sh_ring_accum_knl(
-                        ell * ell, (ell + 1) * (ell + 1), 0, has_dip,
+                        ell * ell, (ell + 1) * (ell + 1), 0, has_dip_i,
                         cp, dj * c_l * inv_rr, nx, ny, nz, phi, gx, gy, gz, loc,
                     )
-            elif kind == 3:
+            elif kind == 3 and gamma_mat is not None:
                 inv_rr2, r_base, inv_rr_k = inv_rr * inv_rr, pow(rr2, -p0), 1.0
                 for k in range(n_l):
                     inv_rr_2j, jj = 1.0, 0
@@ -180,13 +183,16 @@ def sb_scalar_3d_knl(
                         rf = gamma_mat[ell * n_l + k] * r_base * inv_rr_k * inv_rr_2j
                         ep, cg = 2.0 * p0 + float(2 * k + 2 * jj), dj * rf * inv_rr
                         sh_ring_accum_knl(
-                            k * k, (k + 1) * (k + 1), jj * n_modes, has_dip,
+                            k * k, (k + 1) * (k + 1), jj * n_modes, has_dip_i,
                             qj * rf - cg * ep * nv_hat, cg,
                             nx, ny, nz, phi, gx, gy, gz, loc,
                         )
                         inv_rr_2j, jj = inv_rr_2j * inv_rr2, jj + 1
                     inv_rr_k = inv_rr_k * inv_rr
-            else:
+            elif (
+                kind == 4 and panel_edges is not None
+                and svd_ranks is not None and svd_v is not None
+            ):
                 cheb_panel_basis_knl(
                     rr, n_panels, n_rr, p0, panel_edges, t_rr, p_idx
                 )
@@ -198,17 +204,21 @@ def sb_scalar_3d_knl(
                         vv, dvv = 0.0, 0.0
                         for bb in range(n_rr):
                             vv = vv + svd_v[vo + bb] * t_rr[bb]
-                            if has_dip != 0:
+                            if (
+                                svd_dv is not None
+                                and normals is not None and dipoles is not None
+                            ):
                                 dvv = dvv + svd_dv[vo + bb] * t_rr[bb]
                         cp = qj * vv + dj * (dvv - float(ell) * vv * inv_rr) * nv_hat
                         sh_ring_accum_knl(
-                            ell * ell, (ell + 1) * (ell + 1), al * n_modes, has_dip,
-                            cp, dj * vv * inv_rr, nx, ny, nz, phi, gx, gy, gz, loc,
+                            ell * ell, (ell + 1) * (ell + 1), al * n_modes,
+                            has_dip_i, cp, dj * vv * inv_rr, nx, ny, nz,
+                            phi, gx, gy, gz, loc,
                         )
         for it in range(t0, t1):
             ux0 = targets[it, 0] - cx
             uy0, uz0 = targets[it, 1] - cy, targets[it, 2] - cz
-            if kind == 0 and aux_flag != 0:
+            if kind == 0 and aux_vec is not None:
                 ux = aux_vec[0] * ux0 + aux_vec[1] * uy0 + aux_vec[2] * uz0
                 uy = aux_vec[3] * ux0 + aux_vec[4] * uy0 + aux_vec[5] * uz0
                 uz = aux_vec[6] * ux0 + aux_vec[7] * uy0 + aux_vec[8] * uz0
@@ -234,7 +244,7 @@ def sb_scalar_3d_knl(
                 r = sqrt(r2)
                 gu = (
                     exp(aux_vec[0] * ux + aux_vec[1] * uy + aux_vec[2] * uz)
-                    if aux_flag != 0 else 1.0
+                    if aux_vec is not None else 1.0
                 )
                 yukawa_target_ratios_knl(p0 * r, order, r_rat_u, i0_arr)
                 sc = (i0_arr[0] / i0_bar_ref) * exp(p0 * (r - r_ref))
@@ -258,7 +268,10 @@ def sb_scalar_3d_knl(
                         sj = sj + phi[idx] * loc[l_off + idx]
                     acc, r2_pow = acc + r2_pow * sj, r2_pow * r2
                 out[it] = p1 * acc
-            else:
+            elif (
+                kind == 4 and panel_edges is not None
+                and svd_ranks is not None and svd_u is not None
+            ):
                 cheb_panel_basis_knl(sqrt(r2), 0, n_r, p0, panel_edges, t_r, p_idx)
                 acc = 0.0
                 for ell in range(n_l):
@@ -276,29 +289,32 @@ def sb_scalar_3d_knl(
 
 @kernel(non_polyhedral=True)
 def sb_helmholtz_3d_knl(
-    order: Int, wavenumber: Real, has_chg: Int, has_chg_im: Int, has_dip: Int,
-    has_dip_im: Int, use_src_off: Int, n_src_shared: Int,
+    order: Int, wavenumber: Real, n_src_shared: Int,
     centers: Arr[Fin[_nb], Fin[3], Real],  # pyright: ignore
     sources: Arr[Fin[_ns], Fin[3], Real],  # pyright: ignore
-    charges_re: Arr[Fin[_n_chg], Real],  # pyright: ignore
-    charges_im: Arr[Fin[_n_ci], Real],  # pyright: ignore
-    normals: Arr[Fin[_n_nrm], Fin[3], Real],  # pyright: ignore
-    dipoles_re: Arr[Fin[_n_dip], Real],  # pyright: ignore
-    dipoles_im: Arr[Fin[_n_di], Real],  # pyright: ignore
-    src_offsets: Arr[Fin[_n_soff], np.int32],  # pyright: ignore
     targets: Arr[Fin[_nt], Fin[3], Real],  # pyright: ignore
     tgt_offsets: Arr[Fin[_nb + 1], np.int32],  # pyright: ignore
     out_re: Arr[Fin[_nt], Real],  # pyright: ignore
     out_im: Arr[Fin[_nt], Real],  # pyright: ignore
+    charges_re: Arr[Fin[_n_chg], Real] | None = None,  # pyright: ignore
+    charges_im: Arr[Fin[_n_ci], Real] | None = None,  # pyright: ignore
+    normals: Arr[Fin[_n_nrm], Fin[3], Real] | None = None,  # pyright: ignore
+    dipoles_re: Arr[Fin[_n_dip], Real] | None = None,  # pyright: ignore
+    dipoles_im: Arr[Fin[_n_di], Real] | None = None,  # pyright: ignore
+    src_offsets: Arr[Fin[_n_soff], np.int32] | None = None,  # pyright: ignore
 ) -> None:
     """Shared-ball O(p^2) 3D complex Helmholtz evaluator."""
     n_modes = (order + 1) * (order + 1)
-    g_sz = n_modes if has_dip != 0 else 1
-    p_src, pref = ((order + 1) if has_dip != 0 else order), wavenumber * _INV_4PI
+    has_dip_i = 1 if (normals is not None and dipoles_re is not None) else 0
+    g_sz = n_modes if (normals is not None and dipoles_re is not None) else 1
+    p_src = (
+        (order + 1) if (normals is not None and dipoles_re is not None) else order
+    )
+    pref = wavenumber * _INV_4PI
     for b in Fin[_nb]:
         cx, cy, cz = centers[b, 0], centers[b, 1], centers[b, 2]
-        s0 = int(src_offsets[b]) if use_src_off != 0 else 0
-        s1 = int(src_offsets[b + 1]) if use_src_off != 0 else n_src_shared
+        s0 = int(src_offsets[b]) if src_offsets is not None else 0
+        s1 = int(src_offsets[b + 1]) if src_offsets is not None else n_src_shared
         t0, t1 = int(tgt_offsets[b]), int(tgt_offsets[b + 1])
         r_ref = 0.0
         for it in range(t0, t1):
@@ -333,32 +349,51 @@ def sb_helmholtz_3d_knl(
             inv_rr = 1.0 / rr
             vhx, vhy, vhz = vx * inv_rr, vy * inv_rr, vz * inv_rr
             eval_solid_harmonics_knl(
-                vhx, vhy, vhz, order, has_dip, 0, ar, ai, phi, gx, gy, gz
+                vhx, vhy, vhz, order, has_dip_i, 0, ar, ai, phi, gx, gy, gz
             )
             spherical_jn_sub(p_src, wavenumber * rr, jl_rr)
             spherical_yn_sub(p_src, wavenumber * rr, yl_rr)
-            qr = charges_re[j] if has_chg != 0 else 0.0
-            qi = charges_im[j] if (has_chg != 0 and has_chg_im != 0) else 0.0
-            dr = dipoles_re[j] if has_dip != 0 else 0.0
-            di = dipoles_im[j] if (has_dip != 0 and has_dip_im != 0) else 0.0
+            qr = charges_re[j] if charges_re is not None else 0.0
+            qi = (
+                charges_im[j]
+                if (charges_re is not None and charges_im is not None) else 0.0
+            )
+            dr = (
+                dipoles_re[j]
+                if (normals is not None and dipoles_re is not None) else 0.0
+            )
+            di = (
+                dipoles_im[j]
+                if (
+                    normals is not None and dipoles_re is not None
+                    and dipoles_im is not None
+                )
+                else 0.0
+            )
             nx, ny, nz, nv_hat = 0.0, 0.0, 0.0, 0.0
-            if has_dip != 0:
+            if normals is not None and dipoles_re is not None:
                 nx, ny, nz = normals[j, 0], normals[j, 1], normals[j, 2]
                 nv_hat = nx * vhx + ny * vhy + nz * vhz
             for ell in range(order + 1):
                 fac = float(2 * ell + 1) * scale_l[ell]
                 hr, hi = fac * jl_rr[ell], fac * yl_rr[ell]
-                dhr = (-wavenumber * fac * jl_rr[ell + 1]) if has_dip != 0 else 0.0
-                dhi = (-wavenumber * fac * yl_rr[ell + 1]) if has_dip != 0 else 0.0
+                dhr = (
+                    (-wavenumber * fac * jl_rr[ell + 1])
+                    if (normals is not None and dipoles_re is not None) else 0.0
+                )
+                dhi = (
+                    (-wavenumber * fac * yl_rr[ell + 1])
+                    if (normals is not None and dipoles_re is not None) else 0.0
+                )
                 i0, i1 = ell * ell, (ell + 1) * (ell + 1)
                 sh_ring_accum_knl(
-                    i0, i1, 0, has_dip,
+                    i0, i1, 0, has_dip_i,
                     qr * hr - qi * hi + (dr * dhr - di * dhi) * nv_hat,
                     (dr * hr - di * hi) * inv_rr, nx, ny, nz,
                     phi, gx, gy, gz, loc_re,
                 )
                 sh_ring_accum_knl(
-                    i0, i1, 0, has_dip,
+                    i0, i1, 0, has_dip_i,
                     qr * hi + qi * hr + (dr * dhi + di * dhr) * nv_hat,
                     (dr * hi + di * hr) * inv_rr, nx, ny, nz,
                     phi, gx, gy, gz, loc_im,
@@ -385,22 +420,22 @@ def sb_helmholtz_3d_knl(
 
 @kernel(non_polyhedral=True)
 def sb_elasticity_3d_knl(
-    order: Int, c1: Real, c2: Real, use_src_off: Int, n_src_shared: Int,
+    order: Int, c1: Real, c2: Real, n_src_shared: Int,
     centers: Arr[Fin[_nb], Fin[3], Real],  # pyright: ignore
     sources: Arr[Fin[_ns], Fin[3], Real],  # pyright: ignore
     forces: Arr[Fin[_ns], Fin[3], Real],  # pyright: ignore
-    src_offsets: Arr[Fin[_n_soff], np.int32],  # pyright: ignore
     targets: Arr[Fin[_nt], Fin[3], Real],  # pyright: ignore
     tgt_offsets: Arr[Fin[_nb + 1], np.int32],  # pyright: ignore
     out: Arr[Fin[_nt], Fin[3], Real],  # pyright: ignore
+    src_offsets: Arr[Fin[_n_soff], np.int32] | None = None,  # pyright: ignore
 ) -> None:
     """Shared-ball O(p^2) 3D Stokeslet and Navier Kelvinlet evaluator."""
     p2, c12 = order + 2, c1 + c2
     n_mp, n_mp2 = (order + 1) * (order + 1), (p2 + 1) * (p2 + 1)
     for b in Fin[_nb]:
         cx, cy, cz = centers[b, 0], centers[b, 1], centers[b, 2]
-        s0 = int(src_offsets[b]) if use_src_off != 0 else 0
-        s1 = int(src_offsets[b + 1]) if use_src_off != 0 else n_src_shared
+        s0 = int(src_offsets[b]) if src_offsets is not None else 0
+        s1 = int(src_offsets[b + 1]) if src_offsets is not None else n_src_shared
         t0, t1 = int(tgt_offsets[b]), int(tgt_offsets[b + 1])
         ma = local_scratch((3 * n_mp,), Real)
         ma_sc = local_scratch((3 * n_mp,), Real)

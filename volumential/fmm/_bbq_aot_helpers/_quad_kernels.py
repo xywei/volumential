@@ -325,13 +325,13 @@ def bbq_self_quad_kernel(
     all_l_perp: Arr[Fin[n_lp], Real], all_d_perp: Arr[Fin[n_lp], Real],
     all_l_par: Arr[Fin[n_lpar], Real], all_d_par: Arr[Fin[n_lpar], Real],
     all_w_tri: Arr[Fin[n_wtri], Real], panel_nodes: _PAN3,
-    density: Arr[Fin[n_v_p], Fin[n_v_b], T_RC],
-    out: Arr[Fin[n_v_p], Fin[n_v_b], T_RC],
-    self_blocks: Arr[Fin[n_sb_p], Fin[n_sb_b], Fin[n_sb_b], T_RC],
+    density: Arr[Fin[n_v_p], Fin[n_v_b], T_RC] | None = None,
+    out: Arr[Fin[n_v_p], Fin[n_v_b], T_RC] | None = None,
+    self_blocks: Arr[Fin[n_sb_p], Fin[n_sb_b], Fin[n_sb_b], T_RC] | None = None,
 ) -> None:
     """Apply or assemble polar-triangle singular self-interaction per panel."""
     for p in Fin[n_panels]:
-        if build_blocks:
+        if build_blocks and self_blocks is not None:
             for a0 in Fin[n_b]:
                 for b0 in Fin[n_b]:
                     self_blocks[p, a0, b0] = 0.0
@@ -360,7 +360,7 @@ def bbq_self_quad_kernel(
                 for b in range(q):
                     if build_blocks:
                         lb[b] = 0.0
-                    else:
+                    elif density is not None:
                         slv: T_RC = 0.0
                         for k in range(q):
                             ci = (k * q + b) if is_u != 0 else (b * q + k)
@@ -392,7 +392,7 @@ def bbq_self_quad_kernel(
                         for b in range(q):
                             sq = sq + lqb[b] * lb[b]
                         acc = acc + kw * sq
-                if build_blocks:
+                if build_blocks and self_blocks is not None:
                     for k in range(q):
                         lk = all_l_perp[lrb + k]
                         for b in range(q):
@@ -400,7 +400,7 @@ def bbq_self_quad_kernel(
                             self_blocks[p, a, ci] = (
                                 self_blocks[p, a, ci] + lk * lb[b]
                             )
-            if not build_blocks:
+            if not build_blocks and out is not None:
                 out[p, a] = out[p, a] + acc
 
 
@@ -411,9 +411,10 @@ def bbq_sinh_row_sub(
     has_dl: Int, has_sl: Int, gl_x: _A20, bary_w: _A20, diff_mat: _A20x20,
     gl_n: _GL, gw_n: _GL, jp: Int, xa: Real, ya: Real, za: Real,
     u0: Real, v0: Real, del_v: Real, panel_nodes: _PAN3,
-    density: Arr[Fin[n_v_p], Fin[n_v_b], T_RC],
-    out_acc: Arr[Fin[1], T_RC], out_row: Arr[Fin[n_b], T_RC],
     n_evals: Arr[Fin[1], Int],
+    density: Arr[Fin[n_v_p], Fin[n_v_b], T_RC] | None = None,
+    out_acc: Arr[Fin[1], T_RC] | None = None,
+    out_row: Arr[Fin[n_b], T_RC] | None = None,
 ) -> None:
     """Apply or assemble one separable sinh-graded near-singular row."""
     uq = local_scratch((320,), Real)
@@ -446,7 +447,7 @@ def bbq_sinh_row_sub(
         for b in range(q):
             if build_row:
                 lv_b[b] = 0.0
-            else:
+            elif density is not None:
                 slv: T_RC = 0.0
                 for m in range(q):
                     slv = slv + lu[m] * density[jp, m * q + b]
@@ -474,26 +475,30 @@ def bbq_sinh_row_sub(
                 for b in range(q):
                     sq = sq + lva[iv, b] * lv_b[b]
                 acc = acc + kw * sq
-        if build_row:
+        if build_row and out_row is not None:
             for m in range(q):
                 lm = lu[m]
                 for b in range(q):
                     out_row[m * q + b] = out_row[m * q + b] + lm * lv_b[b]
-    if not build_row:
+    if not build_row and out_acc is not None:
         out_acc[0] = acc
 
 
 sinh_apply_f64_sub = bbq_sinh_row_sub.specialize(
-    T_RC=np.float64, is_complex=False, build_row=False
+    T_RC=np.float64, is_complex=False, build_row=False,
+    density=True, out_acc=True, out_row=None,
 )
 sinh_apply_c128_sub = bbq_sinh_row_sub.specialize(
-    T_RC=np.complex128, is_complex=True, build_row=False
+    T_RC=np.complex128, is_complex=True, build_row=False,
+    density=True, out_acc=True, out_row=None,
 )
 sinh_row_f64_sub = bbq_sinh_row_sub.specialize(
-    T_RC=np.float64, is_complex=False, build_row=True
+    T_RC=np.float64, is_complex=False, build_row=True,
+    density=None, out_acc=None, out_row=True,
 )
 sinh_row_c128_sub = bbq_sinh_row_sub.specialize(
-    T_RC=np.complex128, is_complex=True, build_row=True
+    T_RC=np.complex128, is_complex=True, build_row=True,
+    density=None, out_acc=None, out_row=True,
 )
 
 
@@ -515,7 +520,6 @@ def bbq_touching_sinh_apply_kernel(
         ts, te, pev = task_ptr[i], task_ptr[i + 1], 0
         if ts < te:
             ao = local_scratch((1,), T_RC)
-            dr = local_scratch((n_b,), T_RC)
             nev = local_scratch((1,), Int)
             for k in range(ts, te):
                 a, jp, dv = (
@@ -529,14 +533,14 @@ def bbq_touching_sinh_apply_kernel(
                         q, n_sinh, sinh_pw, 2, param, beta_dl, gamma_sl,
                         has_dl, has_sl, gl_x, bary_w, diff_mat, gl_n, gw_n,
                         jp, xa, ya, za, task_u0[k], task_v0[k], dv,
-                        panel_nodes, density, ao, dr, nev,
+                        panel_nodes, nev, density, ao,
                     )
                 else:
                     sinh_apply_f64_sub(
                         q, n_sinh, sinh_pw, kernel_code, param, beta_dl, gamma_sl,
                         has_dl, has_sl, gl_x, bary_w, diff_mat, gl_n, gw_n,
                         jp, xa, ya, za, task_u0[k], task_v0[k], dv,
-                        panel_nodes, density, ao, dr, nev,
+                        panel_nodes, nev, density, ao,
                     )
                 out[i, a] = out[i, a] + ao[0]
                 pev = pev + nev[0]
@@ -562,8 +566,6 @@ def bbq_build_pair_blocks_kernel(
         ip, jp = pair_tgt[p], pair_src[p]
         tm = local_scratch((20,), T_RC)
         ko = local_scratch((1,), T_RC)
-        dd = local_scratch((1, 1), T_RC)
-        da = local_scratch((1,), T_RC)
         nev = local_scratch((1,), Int)
         for a in Fin[n_b]:
             xa, ya, za = (
@@ -634,14 +636,14 @@ def bbq_build_pair_blocks_kernel(
                         q, n_sinh, sinh_pw, 2, param, beta_dl, gamma_sl,
                         has_dl, has_sl, gl_x, bary_w, diff_mat, gl_n, gw_n,
                         jp, xa, ya, za, pair_u0[p, a], pair_v0[p, a], ds,
-                        panel_nodes, dd, da, blocks_out[p, a, :], nev,
+                        panel_nodes, nev, blocks_out[p, a, :],
                     )
                 else:
                     sinh_row_f64_sub(
                         q, n_sinh, sinh_pw, kernel_code, param, beta_dl, gamma_sl,
                         has_dl, has_sl, gl_x, bary_w, diff_mat, gl_n, gw_n,
                         jp, xa, ya, za, pair_u0[p, a], pair_v0[p, a], ds,
-                        panel_nodes, dd, da, blocks_out[p, a, :], nev,
+                        panel_nodes, nev, blocks_out[p, a, :],
                     )
 
 

@@ -46,17 +46,21 @@ _Ipo, _Ipr = _A[_F[_n_po3], Int], _A[_F[_n_pr3], Int]
 
 @kernel(non_polyhedral=True)
 def lir_fmm3d_src(
-    pde_kind: Int, is_p2l: Int, p: Int, nd: Int, has_chg: Int, has_dip: Int,
+    pde_kind: Int, is_p2l: Int, p: Int, nd: Int,
     kr: Real, ki: Real, n_tbox: Int, n_src: Int, tgt_boxes: _Itb, level: _Ibx,
     h_lvl: _Rlv, centers: _Rcn, src_start: _Ibx, src_end: _Ibx, pair_offs: _Ipo,
-    pair_src: _Ipr, sx: _Rs, sy: _Rs, sz: _Rs, qr: _Rd, qi: _Rdi, dr: _Rdp,
-    di: _Rdpi, a_nm: _Rab, b_nm: _Rab, sec_c: _Rpm, sub_c: _Rpm, dx_o: _Ish1,
+    pair_src: _Ipr, sx: _Rs, sy: _Rs, sz: _Rs,
+    a_nm: _Rab, b_nm: _Rab, sec_c: _Rpm, sub_c: _Rpm, dx_o: _Ish1,
     dx_c: _Inx, dx_v: _Rnx, dy_o: _Ish1, dy_c: _Iny, dy_v: _Rny, dz_o: _Ish1,
-    dz_c: _Inz, dz_v: _Rnz, ws: _Rws, out_r: _Rmp, out_i: _Rmpi,
+    dz_c: _Inz, dz_v: _Rnz, ws: _Rws, out_r: _Rmp,
+    qr: _Rd | None = None, qi: _Rdi | None = None,
+    dr: _Rdp | None = None, di: _Rdpi | None = None,
+    out_i: _Rmpi | None = None,
 ) -> None:
     """Unified 3D Laplace/Yukawa/Helmholtz P2M (``is_p2l=0``) and List-4 P2L."""
     n_sh = (p + 1) * (p + 1)
-    box_stride, p_rad = nd * n_sh, p + 1 if has_dip != 0 else p
+    box_stride = nd * n_sh
+    p_rad = p + 1 if dr is not None else p
     c_cplx, is_h = pde_kind == 2, 1 if pde_kind == 2 else 0
     for bi in range(n_tbox):
         b = tgt_boxes[bi]
@@ -89,7 +93,7 @@ def lir_fmm3d_src(
                 _cl_laplace_sh_3d_sub(
                     p, ux, uy, uz, a_nm, b_nm, sec_c, sub_c, ws, h_o
                 )
-                if has_dip != 0:
+                if dr is not None:
                     _cl_sh_derivs_3d_sub(
                         n_sh, 2, dx_o, dx_c, dx_v, dy_o, dy_c, dy_v,
                         dz_o, dz_c, dz_v, ws, h_o,
@@ -105,22 +109,25 @@ def lir_fmm3d_src(
                         )
                 for d in range(nd):
                     ob, do = b * box_stride + d * n_sh, d * 3 * n_src
-                    qjr = qr[d * n_src + j] * q_sc if has_chg != 0 else 0.0
+                    qjr = qr[d * n_src + j] * q_sc if qr is not None else 0.0
                     qji = (
                         qi[d * n_src + j] * q_sc
-                        if (has_chg != 0 and c_cplx) else 0.0
+                        if (qr is not None and qi is not None and c_cplx) else 0.0
                     )
-                    dpxr = dr[do + j] * d_sc if has_dip != 0 else 0.0
-                    dpyr = dr[do + n_src + j] * d_sc if has_dip != 0 else 0.0
-                    dpzr = dr[do + 2 * n_src + j] * d_sc if has_dip != 0 else 0.0
-                    dpxi = di[do + j] * d_sc if (has_dip != 0 and c_cplx) else 0.0
+                    dpxr = dr[do + j] * d_sc if dr is not None else 0.0
+                    dpyr = dr[do + n_src + j] * d_sc if dr is not None else 0.0
+                    dpzr = dr[do + 2 * n_src + j] * d_sc if dr is not None else 0.0
+                    dpxi = (
+                        di[do + j] * d_sc
+                        if (dr is not None and di is not None and c_cplx) else 0.0
+                    )
                     dpyi = (
                         di[do + n_src + j] * d_sc
-                        if (has_dip != 0 and c_cplx) else 0.0
+                        if (dr is not None and di is not None and c_cplx) else 0.0
                     )
                     dpzi = (
                         di[do + 2 * n_src + j] * d_sc
-                        if (has_dip != 0 and c_cplx) else 0.0
+                        if (dr is not None and di is not None and c_cplx) else 0.0
                     )
                     du_r = dpxr * ux + dpyr * uy + dpzr * uz
                     du_i = dpxi * ux + dpyi * uy + dpzi * uz
@@ -130,7 +137,7 @@ def lir_fmm3d_src(
                         r0i = rad_i[n] if c_cplx else 0.0
                         rp2 = rp * ir
                         c1r, c1i = 0.0, 0.0
-                        if has_dip != 0:
+                        if dr is not None:
                             if is_p2l == 0:
                                 if pde_kind != 0:
                                     inv1 = 1.0 / float(2 * n + 3)
@@ -150,7 +157,7 @@ def lir_fmm3d_src(
                         )
                         for mu in range(n * n, (n + 1) * (n + 1)):
                             vr, vi = wh_r * ws[h_o + mu], wh_i * ws[h_o + mu]
-                            if has_dip != 0:
+                            if dr is not None:
                                 wx, wy, wz = (
                                     ws[dx_p + mu], ws[dy_p + mu], ws[dz_p + mu]
                                 )
@@ -159,7 +166,7 @@ def lir_fmm3d_src(
                                 vr += rp2 * (r0r * drh - r0i * dih)
                                 vi += rp2 * (r0r * dih + r0i * drh)
                             out_r[ob + mu] += vr
-                            if c_cplx:
+                            if c_cplx and out_i is not None:
                                 out_i[ob + mu] += vi
                         rp = rp2
 
@@ -169,10 +176,11 @@ def lir_fmm3d_eval(
     pde_kind: Int, is_local: Int, p: Int, nd: Int, pg: Int, kr: Real, ki: Real,
     scale: Real, n_tbox: Int, n_tgt: Int, tgt_boxes: _Itb, level: _Ibx,
     h_lvl: _Rlv, centers: _Rcn, tgt_start: _Ibx, tgt_end: _Ibx, pair_offs: _Ipo,
-    pair_src: _Ipr, tx: _Rt, ty: _Rt, tz: _Rt, c_r: _Rmp, c_i: _Rmpi,
+    pair_src: _Ipr, tx: _Rt, ty: _Rt, tz: _Rt, c_r: _Rmp,
     a_nm: _Rab, b_nm: _Rab, sec_c: _Rpm, sub_c: _Rpm, dx_o: _Ish1, dx_c: _Inx,
     dx_v: _Rnx, dy_o: _Ish1, dy_c: _Iny, dy_v: _Rny, dz_o: _Ish1, dz_c: _Inz,
-    dz_v: _Rnz, ws: _Rws, out_r: _Ro, out_i: _Roi,
+    dz_v: _Rnz, ws: _Rws, out_r: _Ro,
+    c_i: _Rmpi | None = None, out_i: _Roi | None = None,
 ) -> None:
     """Unified 3D Laplace/Yukawa/Helmholtz List-3 M2P and L2P."""
     n_sh, box_stride = (p + 1) * (p + 1), nd * (p + 1) * (p + 1)
@@ -273,7 +281,10 @@ def lir_fmm3d_eval(
                             si[c0] = 0.0
                         for mu in range(n * n, (n + 1) * (n + 1)):
                             mr = c_r[cb + mu]
-                            mi = c_i[cb + mu] if c_cplx else 0.0
+                            mi = (
+                                c_i[cb + mu]
+                                if (c_cplx and c_i is not None) else 0.0
+                            )
                             for c0 in range(nc):
                                 wv = ws[h_o + c0 * n_sh + mu]
                                 sr[c0] += mr * wv
@@ -319,7 +330,7 @@ def lir_fmm3d_eval(
                     for c in range(nc):
                         fac = fac_p if c == 0 else (fac_g if c < 4 else fac_h)
                         out_r[ob + c * n_tgt + i] += fac * ar[c]
-                        if c_cplx:
+                        if c_cplx and out_i is not None:
                             out_i[ob + c * n_tgt + i] += fac * ai[c]
 
 

@@ -28,30 +28,32 @@ _INV_4PI: float = 0.0795774715459476678844418816862571810
 
 @kernel(non_polyhedral=True)
 def ts_bessel_3d_knl(
-    order: Int, param: Real, has_chg: Int, has_chg_im: Int, has_dip: Int,
-    has_dip_im: Int, use_src_off: Int, n_src_shared: Int, has_drift: Int,
+    order: Int, param: Real, n_src_shared: Int, has_drift: Int,
     bx: Real, by: Real, bz: Real,
     centers: Arr[Fin[_nb], Fin[3], Real],  # pyright: ignore
     sources: Arr[Fin[_ns], Fin[3], Real],  # pyright: ignore
-    charges_re: Arr[Fin[_n_chg], Real],  # pyright: ignore
-    charges_im: Arr[Fin[_n_ci], Real],  # pyright: ignore
-    normals: Arr[Fin[_n_nrm], Fin[3], Real],  # pyright: ignore
-    dipoles_re: Arr[Fin[_n_dip], Real],  # pyright: ignore
-    dipoles_im: Arr[Fin[_n_di], Real],  # pyright: ignore
-    src_offsets: Arr[Fin[_n_soff], np.int32],  # pyright: ignore
     targets: Arr[Fin[_nt], Fin[3], Real],  # pyright: ignore
     tgt_offsets: Arr[Fin[_nb + 1], np.int32],  # pyright: ignore
     out_re: Arr[Fin[_nt], Real],  # pyright: ignore
-    out_im: Arr[Fin[_nt_i], Real],  # pyright: ignore
+    charges_re: Arr[Fin[_n_chg], Real] | None = None,  # pyright: ignore
+    charges_im: Arr[Fin[_n_ci], Real] | None = None,  # pyright: ignore
+    normals: Arr[Fin[_n_nrm], Fin[3], Real] | None = None,  # pyright: ignore
+    dipoles_re: Arr[Fin[_n_dip], Real] | None = None,  # pyright: ignore
+    dipoles_im: Arr[Fin[_n_di], Real] | None = None,  # pyright: ignore
+    src_offsets: Arr[Fin[_n_soff], np.int32] | None = None,  # pyright: ignore
+    out_im: Arr[Fin[_nt_i], Real] | None = None,  # pyright: ignore
     *,
     is_helmholtz: Const[bool] = False,  # pyright: ignore
 ) -> None:
     """Target-specific O(p) 3D Yukawa / advection-diffusion & Helmholtz."""
-    p_src, pref = ((order + 1) if has_dip != 0 else order), param * _INV_4PI
+    p_src = (
+        (order + 1) if (normals is not None and dipoles_re is not None) else order
+    )
+    pref = param * _INV_4PI
     for b in Fin[_nb]:
         cx, cy, cz = centers[b, 0], centers[b, 1], centers[b, 2]
-        s0 = int(src_offsets[b]) if use_src_off != 0 else 0
-        s1 = int(src_offsets[b + 1]) if use_src_off != 0 else n_src_shared
+        s0 = int(src_offsets[b]) if src_offsets is not None else 0
+        s1 = int(src_offsets[b + 1]) if src_offsets is not None else n_src_shared
         t0, t1 = int(tgt_offsets[b]), int(tgt_offsets[b + 1])
         buf_r = local_scratch((68,), Real)
         jl_rr = local_scratch((68 if is_helmholtz else 1,), Real)
@@ -80,7 +82,7 @@ def ts_bessel_3d_knl(
                 vhx, vhy, vhz = vx * inv_rr, vy * inv_rr, vz * inv_rr
                 t, zz = uhx * vhx + uhy * vhy + uhz * vhz, param * rr
                 p_m2, p_m1, pp_m1, nv, nu_perp, bn = 1.0, t, 0.0, 0.0, 0.0, 0.0
-                if has_dip != 0:
+                if normals is not None and dipoles_re is not None:
                     nx, ny, nz = normals[j, 0], normals[j, 1], normals[j, 2]
                     nv = nx * vhx + ny * vhy + nz * vhz
                     nu_perp = (nx * uhx + ny * uhy + nz * uhz - t * nv) * inv_rr
@@ -91,10 +93,14 @@ def ts_bessel_3d_knl(
                     spherical_yn_sub(p_src, zz, yl_rr)
                     sm_re, sm_im = buf_r[0] * jl_rr[0], buf_r[0] * yl_rr[0]
                     sd_re = (
-                        buf_r[0] * (-param * jl_rr[1]) * nv if has_dip != 0 else 0.0
+                        buf_r[0] * (-param * jl_rr[1]) * nv
+                        if (normals is not None and dipoles_re is not None)
+                        else 0.0
                     )
                     sd_im = (
-                        buf_r[0] * (-param * yl_rr[1]) * nv if has_dip != 0 else 0.0
+                        buf_r[0] * (-param * yl_rr[1]) * nv
+                        if (normals is not None and dipoles_re is not None)
+                        else 0.0
                     )
                     inv_zz, w_l, q_curr, gv = 0.0, 0.0, 0.0, 1.0
                 else:
@@ -105,7 +111,11 @@ def ts_bessel_3d_knl(
                     )
                     w_l = i0_bar * inv_zz * exp(-param * (rr - r))
                     q_curr, sm_re, sm_im, sd_im = 1.0 + inv_zz, w_l, 0.0, 0.0
-                    sd_re = w_l * (-param * q_curr) * nv if has_dip != 0 else 0.0
+                    sd_re = (
+                        w_l * (-param * q_curr) * nv
+                        if (normals is not None and dipoles_re is not None)
+                        else 0.0
+                    )
                 for ell in range(1, order + 1):
                     fe = float(ell)
                     pl = (
@@ -114,12 +124,12 @@ def ts_bessel_3d_knl(
                     )
                     ppl = (
                         1.0 if ell == 1 else (t * pp_m1 + fe * p_m1)
-                    ) if has_dip != 0 else 0.0
+                    ) if (normals is not None and dipoles_re is not None) else 0.0
                     if is_helmholtz:
                         fac = (2.0 * fe + 1.0) * buf_r[ell]
                         jr, yr = jl_rr[ell], yl_rr[ell]
                         sm_re, sm_im = sm_re + fac * jr * pl, sm_im + fac * yr * pl
-                        if has_dip != 0:
+                        if normals is not None and dipoles_re is not None:
                             dhr = (fe * inv_rr) * jr - param * jl_rr[ell + 1]
                             dhi = (fe * inv_rr) * yr - param * yl_rr[ell + 1]
                             sd_re = sd_re + fac * (
@@ -133,52 +143,56 @@ def ts_bessel_3d_knl(
                         q_curr = (2.0 * fe + 1.0) * inv_zz + 1.0 / q_curr
                         term = (2.0 * fe + 1.0) * w_l
                         sm_re = sm_re + term * pl
-                        if has_dip != 0:
+                        if normals is not None and dipoles_re is not None:
                             dr_l = (fe * inv_rr - param * q_curr) * nv * pl
                             sd_re = sd_re + term * (dr_l + nu_perp * ppl)
-                    if has_dip != 0:
+                    if normals is not None and dipoles_re is not None:
                         pp_m1 = ppl
                     if ell >= 2:
                         p_m2, p_m1 = p_m1, pl
                 if is_helmholtz:
-                    if has_chg != 0:
+                    if charges_re is not None:
                         qr = charges_re[j]
-                        qi = charges_im[j] if has_chg_im != 0 else 0.0
+                        qi = charges_im[j] if charges_im is not None else 0.0
                         acc_re = acc_re + qr * (-sm_im) - qi * sm_re
                         acc_im = acc_im + qr * sm_re - qi * sm_im
-                    if has_dip != 0:
+                    if normals is not None and dipoles_re is not None:
                         dr = dipoles_re[j]
-                        di = dipoles_im[j] if has_dip_im != 0 else 0.0
+                        di = dipoles_im[j] if dipoles_im is not None else 0.0
                         acc_re = acc_re + dr * (-sd_im) - di * sd_re
                         acc_im = acc_im + dr * sd_re - di * sd_im
                 else:
-                    mono = (charges_re[j] * sm_re) if has_chg != 0 else 0.0
+                    mono = (
+                        (charges_re[j] * sm_re) if charges_re is not None else 0.0
+                    )
                     dip = (
-                        dipoles_re[j] * (sd_re - bn * sm_re) if has_dip != 0 else 0.0
+                        dipoles_re[j] * (sd_re - bn * sm_re)
+                        if (normals is not None and dipoles_re is not None)
+                        else 0.0
                     )
                     acc_re = acc_re + gv * (mono + dip)
             out_re[it] = pref * (acc_re if is_helmholtz else gu * acc_re)
-            if is_helmholtz:
+            if is_helmholtz and out_im is not None:
                 out_im[it] = pref * acc_im
 
 
 @kernel(non_polyhedral=True)
 def ts_auto_zonal_3d_knl(
-    order: Int, n_panels: Int, n_r: Int, n_rr: Int, r_max: Real, has_chg: Int,
-    has_dip: Int, use_src_off: Int, n_src_shared: Int,
+    order: Int, n_panels: Int, n_r: Int, n_rr: Int, r_max: Real,
+    n_src_shared: Int,
     panel_edges: Arr[Fin[_n_pe], Real],  # pyright: ignore
     coeffs: Arr[Fin[_n_cf], Real],  # pyright: ignore
-    dcoeffs_dr: Arr[Fin[_n_dcf], Real],  # pyright: ignore
     centers: Arr[Fin[_nb], Fin[3], Real],  # pyright: ignore
     sources: Arr[Fin[_ns], Fin[3], Real],  # pyright: ignore
-    charges: Arr[Fin[_n_chg], Real],  # pyright: ignore
-    normals: Arr[Fin[_n_nrm], Fin[3], Real],  # pyright: ignore
-    dipoles: Arr[Fin[_n_dip], Real],  # pyright: ignore
-    src_offsets: Arr[Fin[_n_soff], np.int32],  # pyright: ignore
     targets: Arr[Fin[_nt], Fin[3], Real],  # pyright: ignore
     tgt_offsets: Arr[Fin[_nb + 1], np.int32],  # pyright: ignore
-    out_s: Arr[Fin[_nt_s], Real],  # pyright: ignore
-    out_v: Arr[Fin[_nt_v], Fin[3], Real],  # pyright: ignore
+    dcoeffs_dr: Arr[Fin[_n_dcf], Real] | None = None,  # pyright: ignore
+    charges: Arr[Fin[_n_chg], Real] | None = None,  # pyright: ignore
+    normals: Arr[Fin[_n_nrm], Fin[3], Real] | None = None,  # pyright: ignore
+    dipoles: Arr[Fin[_n_dip], Real] | None = None,  # pyright: ignore
+    src_offsets: Arr[Fin[_n_soff], np.int32] | None = None,  # pyright: ignore
+    out_s: Arr[Fin[_nt_s], Real] | None = None,  # pyright: ignore
+    out_v: Arr[Fin[_nt_v], Fin[3], Real] | None = None,  # pyright: ignore
     *,
     is_vector: Const[bool] = False,  # pyright: ignore
 ) -> None:
@@ -187,11 +201,18 @@ def ts_auto_zonal_3d_knl(
     stride_k, a_stride_k = n_l * stride_l, n_l * n_rr
     stride_inv, a_stride_inv = n_panels * stride_k, n_panels * a_stride_k
     n_inv = 5 if is_vector else 1
-    da_total = a_stride_inv if (not is_vector and has_dip != 0) else 1
+    da_total = (
+        a_stride_inv
+        if (
+            not is_vector and dcoeffs_dr is not None
+            and normals is not None and dipoles is not None
+        )
+        else 1
+    )
     for b in Fin[_nb]:
         cx, cy, cz = centers[b, 0], centers[b, 1], centers[b, 2]
-        s0 = int(src_offsets[b]) if use_src_off != 0 else 0
-        s1 = int(src_offsets[b + 1]) if use_src_off != 0 else n_src_shared
+        s0 = int(src_offsets[b]) if src_offsets is not None else 0
+        s1 = int(src_offsets[b + 1]) if src_offsets is not None else n_src_shared
         t0, t1 = int(tgt_offsets[b]), int(tgt_offsets[b + 1])
         a_tab = local_scratch((n_inv * a_stride_inv,), Real)
         da_tab = local_scratch((da_total,), Real)
@@ -216,10 +237,16 @@ def ts_auto_zonal_3d_knl(
                             for a in range(n_r):
                                 ci = c_off + a * n_rr + bb
                                 s = s + coeffs[ci] * t_r[a]
-                                if not is_vector and has_dip != 0:
+                                if (
+                                    not is_vector and dcoeffs_dr is not None
+                                    and normals is not None and dipoles is not None
+                                ):
                                     ds = ds + dcoeffs_dr[ci] * t_r[a]
                             a_tab[a_off + bb] = s
-                            if not is_vector and has_dip != 0:
+                            if (
+                                not is_vector and dcoeffs_dr is not None
+                                and normals is not None and dipoles is not None
+                            ):
                                 da_tab[a_off + bb] = ds
             acc, ox, oy, oz = 0.0, 0.0, 0.0, 0.0
             for j in range(s0, s1):
@@ -237,7 +264,7 @@ def ts_auto_zonal_3d_knl(
                     for inv in range(5):
                         al[inv] = 0.0
                 sum_m, sum_d, nv, nu_perp = 0.0, 0.0, 0.0, 0.0
-                if not is_vector and has_dip != 0:
+                if not is_vector and normals is not None and dipoles is not None:
                     nx, ny, nz = normals[j, 0], normals[j, 1], normals[j, 2]
                     nv = nx * vhx + ny * vhy + nz * vhz
                     nu_perp = (nx * uhx + ny * uhy + nz * uhz - t * nv) * inv_rr
@@ -262,10 +289,13 @@ def ts_auto_zonal_3d_knl(
                         ro, gl, dgl = lo * a_stride_k + ell * n_rr, 0.0, 0.0
                         for bb in range(n_rr):
                             gl = gl + a_tab[ro + bb] * t_rr[bb]
-                            if has_dip != 0:
+                            if (
+                                dcoeffs_dr is not None
+                                and normals is not None and dipoles is not None
+                            ):
                                 dgl = dgl + da_tab[ro + bb] * t_rr[bb]
                         sum_m = sum_m + gl * pl
-                        if has_dip != 0:
+                        if normals is not None and dipoles is not None:
                             ppl = (
                                 0.0 if ell == 0
                                 else (1.0 if ell == 1 else (t * pp_m1 + fe * p_m1))
@@ -274,7 +304,7 @@ def ts_auto_zonal_3d_knl(
                             pp_m1 = ppl
                     if ell >= 2:
                         p_m2, p_m1 = p_m1, pl
-                if is_vector:
+                if is_vector and normals is not None:
                     fx, fy, fz = normals[j, 0], normals[j, 1], normals[j, 2]
                     uf = uhx * fx + uhy * fy + uhz * fz
                     vf = vhx * fx + vhy * fy + vhz * fz
@@ -283,13 +313,13 @@ def ts_auto_zonal_3d_knl(
                     oy = oy + al[0] * fy + cu * uhy + cv * vhy
                     oz = oz + al[0] * fz + cu * uhz + cv * vhz
                 else:
-                    if has_chg != 0:
+                    if charges is not None:
                         acc = acc + charges[j] * sum_m
-                    if has_dip != 0:
+                    if normals is not None and dipoles is not None:
                         acc = acc + dipoles[j] * sum_d
-            if is_vector:
+            if is_vector and out_v is not None:
                 out_v[it, 0] = ox
                 out_v[it, 1] = oy
                 out_v[it, 2] = oz
-            else:
+            elif not is_vector and out_s is not None:
                 out_s[it] = acc

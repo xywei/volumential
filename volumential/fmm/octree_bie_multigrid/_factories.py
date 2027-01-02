@@ -558,12 +558,9 @@ def _build_element_mg(
                 leaf_starts=as_i64(tr_.leaf_starts), leaf_ends=as_i64(tr_.leaf_ends),
                 xyz_p=pp, nrm_p=np_, w_p=wp, sw_p=as_f64(sw_p), isw_p=as_f64(isw_p),
                 q_flat=qf, q_offsets=qo, leaf_ranks=lr,
-                d_indptr=_mg_arr_i32(None if dp is None else dp.indptr),
-                d_indices=_mg_arr_i32(None if dp is None else dp.indices),
-                d_data=(
-                    np.ascontiguousarray(dp.data, dtu)
-                    if dp is not None else np.zeros(1, dtu)
-                ),
+                d_indptr=None if dp is None else as_i32(dp.indptr),
+                d_indices=None if dp is None else as_i32(dp.indices),
+                d_data=None if dp is None else np.ascontiguousarray(dp.data, dtu),
                 has_delta=(dp is not None), diag_offsets=do, diag_out=df,
                 store_fine_l1=(nfl1 and not stream), fine_l1_offsets=fo,
                 fine_l1_out=ff, list1_out=l1, n_threads=int(cfg.n_threads),
@@ -772,10 +769,8 @@ def _extract_leaf_curl_pack(
     }
     aqc, nzc = np.zeros(nl_t, np.int64), np.zeros(nl_t, np.int64)
     lib_h.call(
-        "extract_leaf_curl_csr", n_threads=n_threads, phase=0, **ws,
-        aq_starts=aqc, nnz_starts=nzc, out_aq_idx=np.zeros(1, np.int64),
-        out_row_counts=np.zeros(1, np.int64), out_col_idx=np.zeros(1, np.int32),
-        out_v0=np.zeros(1), out_v1=np.zeros(1), out_v2=np.zeros(1),
+        "extract_leaf_curl_csr_count", n_threads=n_threads, phase=0, **ws,
+        aq_starts=aqc, nnz_starts=nzc,
     )
     aqe, nze = np.cumsum(aqc, dtype=np.int64), np.cumsum(nzc, dtype=np.int64)
     aqs, nzs, taq, tnz = aqe - aqc, nze - nzc, int(aqe[-1]), int(nze[-1])

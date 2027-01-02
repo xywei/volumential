@@ -43,6 +43,7 @@ from volumential.fmm.classical_kernels_native.runtime import (
     _f64,
     _f64_1d,
     _get_classical_aot_lib,
+    _get_classical_lir_stage,
     _get_classical_native_kernel,
     _get_list1_tile_plan,
     _helm3d_wh_tables,
@@ -163,32 +164,47 @@ def _get_fmm3d_far_workspace_impl(
 
 
 def _run_2d_box_pairs_p2p(
-    aot_lib: Any, is_helm: bool, nd: int, has_chg: int, has_dip: int, pg: int,
+    is_helm: bool, nd: int, pg: int,
     kr: float, ki: float, sc_r: float, sc_i: float, tree: AdaptiveTree,
     tb: np.ndarray, po: np.ndarray, ps: np.ndarray,
     qr: np.ndarray | None, qi: np.ndarray | None, dr: np.ndarray | None,
-    di: np.ndarray | None, out_r: np.ndarray, out_i: np.ndarray,
+    di: np.ndarray | None, out_r: np.ndarray, out_i: np.ndarray | None,
 ) -> None:
-    """Execute 2D Yukawa/Helmholtz box-pair P2P via unified Loopty LIR-AOT."""
+    """Execute 2D Yukawa/Helmholtz box-pair P2P via ``Optional[Arr]`` LIR."""
     if tb.size == 0 or ps.size == 0:
         return
-    aot_lib.classical_p2p_2d_bessel_f64(
-        int(is_helm), 0, nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i, int(tb.size),
-        tree.n_src, tree.n_tgt, _i64(tb), _i64(tree.tgt_start), _i64(tree.tgt_end),
-        _i64(tree.src_start), _i64(tree.src_end), _i64(po), _i64(ps),
-        _f64(tree.tgt_soa[0]), _f64(tree.tgt_soa[1]), _f64(tree.src_soa[0]),
-        _f64(tree.src_soa[1]), _f64_1d(qr), _f64_1d(qi), _f64_1d(dr), _f64_1d(di),
-        BESSEL_K_TABLE, HANKEL_S2_TABLE, HANKEL_WS_TABLE,
-        out_r.ravel(), out_i.ravel(),
+    opt_arrs = {
+        "qr": None if qr is None else _f64_1d(qr),
+        "qi": None if qi is None else _f64_1d(qi),
+        "dr": None if dr is None else _f64_1d(dr),
+        "di": None if di is None else _f64_1d(di),
+        "out_i": None if out_i is None else out_i.ravel(),
+    }
+    fn = _get_classical_lir_stage(
+        "p2p_2d_bessel",
+        tgt_boxes=True, tgt_start=True, tgt_end=True,
+        src_start=True, src_end=True, pair_offs=True, pair_src=True,
+        **{k: (None if v is None else True) for k, v in opt_arrs.items()},
+    )
+    fn(
+        is_helm=int(is_helm), nd=nd, pg=pg, kr=kr, ki=ki, sc_r=sc_r, sc_i=sc_i,
+        n_work=int(tb.size), n_src=tree.n_src, n_tgt=tree.n_tgt,
+        tx=_f64(tree.tgt_soa[0]), ty=_f64(tree.tgt_soa[1]),
+        sx=_f64(tree.src_soa[0]), sy=_f64(tree.src_soa[1]),
+        k_tbl=BESSEL_K_TABLE, h_s2=HANKEL_S2_TABLE, h_ws=HANKEL_WS_TABLE,
+        out_r=out_r.ravel(), tgt_boxes=_i64(tb), tgt_start=_i64(tree.tgt_start),
+        tgt_end=_i64(tree.tgt_end), src_start=_i64(tree.src_start),
+        src_end=_i64(tree.src_end), pair_offs=_i64(po), pair_src=_i64(ps),
+        **{k: v for k, v in opt_arrs.items() if v is not None},
     )
 
 
 def _eval_bessel2d_far_loopty(
     aot_lib: Any, tree: AdaptiveTree, *, is_helm: bool, order: int, nd: int,
-    has_chg: int, has_dip: int, pg: int, kr: float, ki: float, sc_r: float,
+    pg: int, kr: float, ki: float, sc_r: float,
     sc_i: float, l3_th: int, l4_th: int, qr: np.ndarray | None,
     qi: np.ndarray | None, dr: np.ndarray | None, di: np.ndarray | None,
-    out_r: np.ndarray, out_i: np.ndarray,
+    out_r: np.ndarray, out_i: np.ndarray | None,
 ) -> tuple[float, float, float, float, float, float, float]:
     """Pure Loopty 7-stage 2D Yukawa/Helmholtz Graf far-field."""
     from loopty import Rows
@@ -217,16 +233,34 @@ def _eval_bessel2d_far_loopty(
         )
         return (rr + 1j * ri).reshape(int(radii.size), n_m)
 
+    src_opt = {
+        "qr": None if qr is None else _f64_1d(qr),
+        "qi": None if qi is None else _f64_1d(qi),
+        "dr": None if dr is None else _f64_1d(dr),
+        "di": None if di is None else _f64_1d(di),
+    }
+    b2_src_fn = _get_classical_lir_stage(
+        "bessel2d_src",
+        **{k: (None if v is None else True) for k, v in src_opt.items()},
+    )
+    b2_eval_fn = _get_classical_lir_stage(
+        "bessel2d_eval", out_i=None if out_i is None else True,
+    )
+
     def _b2_src(
         is_p2l: int, tb: np.ndarray, po: np.ndarray, ps: np.ndarray,
         dst_r: np.ndarray, dst_i: np.ndarray,
     ) -> None:
         ws_n = max(1, int(tb.size)) * (4 * p + 14)
-        aot_lib.classical_bessel2d_src_f64(
-            is_h_i, is_p2l, p, nd, has_chg, has_dip, kr, ki, int(tb.size),
-            tree.n_src, tb, lvl_i64, s_lvl, cen_f, s_s, s_e, po, ps, sx, sy,
-            _f64_1d(qr), _f64_1d(qi), _f64_1d(dr), _f64_1d(di), *b2_tbls,
-            np.empty(ws_n), np.empty(ws_n), dst_r.ravel(), dst_i.ravel(),
+        b2_src_fn(
+            is_helm=is_h_i, is_p2l=is_p2l, p=p, nd=nd, kr=kr, ki=ki,
+            n_tbox=int(tb.size), n_src=tree.n_src, tgt_boxes=tb, level=lvl_i64,
+            s_lvl=s_lvl, centers=cen_f, src_start=s_s, src_end=s_e,
+            pair_offs=po, pair_src=ps, sx=sx, sy=sy,
+            k_tbl=BESSEL_K_TABLE, h_s2=HANKEL_S2_TABLE, h_ws=HANKEL_WS_TABLE,
+            ws_r=np.empty(ws_n), ws_i=np.empty(ws_n),
+            out_re=dst_r.ravel(), out_im=dst_i.ravel(),
+            **{k: v for k, v in src_opt.items() if v is not None},
         )
 
     def _b2_eval(
@@ -234,11 +268,16 @@ def _eval_bessel2d_far_loopty(
         cr: np.ndarray, ci: np.ndarray,
     ) -> None:
         ws_n = max(1, int(tb.size)) * (4 * (p + pg) + 8)
-        aot_lib.classical_bessel2d_eval_f64(
-            is_h_i, is_loc, p, nd, pg, kr, ki, sc_r, sc_i, int(tb.size), tree.n_tgt,
-            tb, lvl_i64, s_lvl, cen_f, t_s, t_e, po, ps, tx, ty, cr.ravel(),
-            ci.ravel(), *b2_tbls, np.empty(ws_n), np.empty(ws_n),
-            out_r.ravel(), out_i.ravel(),
+        kw_o = {} if out_i is None else {"out_i": out_i.ravel()}
+        b2_eval_fn(
+            is_helm=is_h_i, is_local=is_loc, p=p, nd=nd, pg=pg, kr=kr, ki=ki,
+            sc_r=sc_r, sc_i=sc_i, n_tbox=int(tb.size), n_tgt=tree.n_tgt,
+            tgt_boxes=tb, level=lvl_i64, s_lvl=s_lvl, centers=cen_f,
+            tgt_start=t_s, tgt_end=t_e, pair_offs=po, pair_src=ps, tx=tx, ty=ty,
+            c_re=cr.ravel(), c_im=ci.ravel(),
+            k_tbl=BESSEL_K_TABLE, h_s2=HANKEL_S2_TABLE, h_ws=HANKEL_WS_TABLE,
+            ws_r=np.empty(ws_n), ws_i=np.empty(ws_n),
+            out_r=out_r.ravel(), **kw_o,
         )
 
     t0 = time.perf_counter()
@@ -358,7 +397,7 @@ def _eval_bessel2d_far_loopty(
     l3_s, l4_s = _dispatch_list34(
         tree, l3_th, l4_th,
         lambda tb, po, ps: _run_2d_box_pairs_p2p(
-            aot_lib, is_helm, nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i, tree,
+            is_helm, nd, pg, kr, ki, sc_r, sc_i, tree,
             tb, po, ps, qr, qi, dr, di, out_r, out_i,
         ),
         lambda tb, po, ps: _b2_eval(0, tb, po, ps, mp_r, mp_i),
@@ -462,13 +501,14 @@ def _run_helm3d_m2l_axis_loopty(
 
 
 def _unpack_scalar_out(
-    out_r: np.ndarray, out_i: np.ndarray, dim: int, pg: int, is_helm: bool
+    out_r: np.ndarray, out_i: np.ndarray | None, dim: int, pg: int, is_helm: bool
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Unpack ``(nd, 6|10, n_tgt)`` real/imag buffers into ``(pot, grad, hess)``."""
     g_end = 1 + dim
     h_end = g_end + (3 if dim == 2 else 6)
     comb = (
-        (lambda s: out_r[:, s, :] + 1j * out_i[:, s, :]) if is_helm
+        (lambda s: out_r[:, s, :] + 1j * out_i[:, s, :])
+        if (is_helm and out_i is not None)
         else (lambda s: np.ascontiguousarray(out_r[:, s, :]))
     )
     return (
@@ -487,7 +527,6 @@ def _evaluate_c_impl(
     aot_lib, tree = _get_classical_aot_lib(), self.tree
     is_helm = self.kernel == "helmholtz"
     tol_use = float(self.tol if eval_tol is None else eval_tol)
-    has_chg, has_dip = int(q_soa is not None), int(d_soa is not None)
     qr = None if q_soa is None else _f64(np.real(q_soa))
     qi = None if (q_soa is None or not is_helm) else _f64(np.imag(q_soa))
     dr = None if d_soa is None else _f64(np.real(d_soa))
@@ -527,7 +566,7 @@ def _evaluate_c_impl(
         l3_th = dflt2 if list3_p2p_threshold is None else int(list3_p2p_threshold)
         l4_th = dflt2 if list4_p2p_threshold is None else int(list4_p2p_threshold)
         out_r = np.zeros((nd, 6, tree.n_tgt))
-        out_i = np.zeros((nd, 6, tree.n_tgt)) if is_helm else np.zeros(1)
+        out_i = np.zeros((nd, 6, tree.n_tgt)) if is_helm else None
         near_s = 0.0
         if not skip_list1:
             tn0 = time.perf_counter()
@@ -535,7 +574,7 @@ def _evaluate_c_impl(
                 tree.leaf_boxes, tree.list1_offsets, tree.list1_boxes
             )
             _run_2d_box_pairs_p2p(
-                aot_lib, is_helm, nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i,
+                is_helm, nd, pg, kr, ki, sc_r, sc_i,
                 tree, l1_tb, l1_of, l1_sr, qr, qi, dr, di, out_r, out_i,
             )
             near_s = time.perf_counter() - tn0
@@ -545,8 +584,8 @@ def _evaluate_c_impl(
                 (0.0,) * 7 + (near_s,),
             )
         far_t = _eval_bessel2d_far_loopty(
-            aot_lib, tree, is_helm=is_helm, order=order, nd=nd, has_chg=has_chg,
-            has_dip=has_dip, pg=pg, kr=kr, ki=ki, sc_r=sc_r, sc_i=sc_i,
+            aot_lib, tree, is_helm=is_helm, order=order, nd=nd,
+            pg=pg, kr=kr, ki=ki, sc_r=sc_r, sc_i=sc_i,
             l3_th=l3_th, l4_th=l4_th, qr=qr, qi=qi, dr=dr, di=di,
             out_r=out_r, out_i=out_i,
         )
@@ -559,7 +598,7 @@ def _evaluate_c_impl(
     l3_th = dflt3 if list3_p2p_threshold is None else int(list3_p2p_threshold)
     l4_th = dflt3 if list4_p2p_threshold is None else int(list4_p2p_threshold)
     out_r = np.zeros((nd, 10, tree.n_tgt))
-    out_i = np.zeros((nd, 10, tree.n_tgt)) if is_helm else np.zeros(1)
+    out_i = np.zeros((nd, 10, tree.n_tgt)) if is_helm else None
     near_s = 0.0
 
     def _run_3d_p2p(plan_p2p: Any) -> None:
@@ -568,13 +607,19 @@ def _evaluate_c_impl(
                 3, tree, qr, dr, pot_r=out_r[:, 0, :], grad_r=out_r[:, 1:4, :],
                 hess_r=out_r[:, 4:10, :], scale=sc, is_yukawa=(pde_kind == 1),
                 kappa=self.kappa, is_helm=is_helm, kr=kr, ki=ki, qi=qi, di=di,
-                pot_i=out_i[:, 0, :] if is_helm else None,
-                grad_i=out_i[:, 1:4, :] if is_helm else None,
-                hess_i=out_i[:, 4:10, :] if is_helm else None, plan=plan_p2p,
+                pot_i=out_i[:, 0, :] if (is_helm and out_i is not None) else None,
+                grad_i=(
+                    out_i[:, 1:4, :] if (is_helm and out_i is not None) else None
+                ),
+                hess_i=(
+                    out_i[:, 4:10, :] if (is_helm and out_i is not None) else None
+                ),
+                plan=plan_p2p,
             )
 
     l1_plan = _get_list1_tile_plan(tree)
     if is_helm and l1_plan.is_all_to_all:
+        assert out_i is not None
         if not skip_list1:
             tn0 = time.perf_counter()
             out_r[:], out_i[:] = _run_direct_cplx_tile(
@@ -618,33 +663,66 @@ def _evaluate_c_impl(
     sx, sy, sz = (_f64(tree.src_soa[a]) for a in range(3))
     tx, ty, tz = (_f64(tree.tgt_soa[a]) for a in range(3))
     mp_r, loc_r = (np.zeros((tree.n_boxes, nd, n_sh)) for _ in range(2))
-    mp_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else np.zeros(1)
-    loc_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else np.zeros(1)
+    mp_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else None
+    loc_i = np.zeros((tree.n_boxes, nd, n_sh)) if is_helm else None
     ws_real = (
         None if is_helm
         else _get_fmm3d_far_workspace_impl(self, order, nd, tol=tol_use)
     )
+    sh_kw = {
+        "a_nm": sh_tbls[0], "b_nm": sh_tbls[1], "sec_c": sh_tbls[2],
+        "sub_c": sh_tbls[3], "dx_o": sh_tbls[4], "dx_c": sh_tbls[5],
+        "dx_v": sh_tbls[6], "dy_o": sh_tbls[7], "dy_c": sh_tbls[8],
+        "dy_v": sh_tbls[9], "dz_o": sh_tbls[10], "dz_c": sh_tbls[11],
+        "dz_v": sh_tbls[12],
+    }
+    f3_src_opt = {
+        "qr": None if qr is None else _f64_1d(qr),
+        "qi": None if qi is None else _f64_1d(qi),
+        "dr": None if dr is None else _f64_1d(dr),
+        "di": None if di is None else _f64_1d(di),
+    }
+    f3_src_fn = _get_classical_lir_stage(
+        "fmm3d_src",
+        **{k: (None if v is None else True) for k, v in f3_src_opt.items()},
+        out_i=True if is_helm else None,
+    )
+    f3_eval_fn = _get_classical_lir_stage(
+        "fmm3d_eval",
+        c_i=True if is_helm else None,
+        out_i=True if is_helm else None,
+    )
 
     def _f3_src(
         is_p2l: int, tb: np.ndarray, po: np.ndarray, ps: np.ndarray,
-        dst_r: np.ndarray, dst_i: np.ndarray,
+        dst_r: np.ndarray, dst_i: np.ndarray | None,
     ) -> None:
-        aot_lib.classical_fmm3d_src_f64(
-            pde_kind, is_p2l, order, nd, has_chg, has_dip, kr, ki, int(tb.size),
-            tree.n_src, tb, lvl_i64, h_lvl, cen_f, s_s, s_e, po, ps, sx, sy, sz,
-            _f64_1d(qr), _f64_1d(qi), _f64_1d(dr), _f64_1d(di), *sh_tbls,
-            np.empty(int(tb.size) * 4 * n_sh), dst_r.ravel(), dst_i.ravel(),
+        kw_oi = {} if dst_i is None else {"out_i": dst_i.ravel()}
+        f3_src_fn(
+            pde_kind=pde_kind, is_p2l=is_p2l, p=order, nd=nd, kr=kr, ki=ki,
+            n_tbox=int(tb.size), n_src=tree.n_src, tgt_boxes=tb, level=lvl_i64,
+            h_lvl=h_lvl, centers=cen_f, src_start=s_s, src_end=s_e,
+            pair_offs=po, pair_src=ps, sx=sx, sy=sy, sz=sz, **sh_kw,
+            ws=np.empty(int(tb.size) * 4 * n_sh), out_r=dst_r.ravel(),
+            **{k: v for k, v in f3_src_opt.items() if v is not None}, **kw_oi,
         )
 
     def _f3_eval(
         is_loc: int, tb: np.ndarray, po: np.ndarray, ps: np.ndarray,
-        cr: np.ndarray, ci: np.ndarray,
+        cr: np.ndarray, ci: np.ndarray | None,
     ) -> None:
-        aot_lib.classical_fmm3d_eval_f64(
-            pde_kind, is_loc, order, nd, pg, kr, ki, sc, int(tb.size), tree.n_tgt,
-            tb, lvl_i64, h_lvl, cen_f, t_s, t_e, po, ps, tx, ty, tz, cr.ravel(),
-            ci.ravel(), *sh_tbls, np.empty(int(tb.size) * 10 * n_sh),
-            out_r.ravel(), out_i.ravel(),
+        kw_c = {}
+        if ci is not None:
+            kw_c["c_i"] = ci.ravel()
+        if out_i is not None:
+            kw_c["out_i"] = out_i.ravel()
+        f3_eval_fn(
+            pde_kind=pde_kind, is_local=is_loc, p=order, nd=nd, pg=pg,
+            kr=kr, ki=ki, scale=sc, n_tbox=int(tb.size), n_tgt=tree.n_tgt,
+            tgt_boxes=tb, level=lvl_i64, h_lvl=h_lvl, centers=cen_f,
+            tgt_start=t_s, tgt_end=t_e, pair_offs=po, pair_src=ps,
+            tx=tx, ty=ty, tz=tz, c_r=cr.ravel(), **sh_kw,
+            ws=np.empty(int(tb.size) * 10 * n_sh), out_r=out_r.ravel(), **kw_c,
         )
 
     t0 = time.perf_counter()
@@ -656,6 +734,7 @@ def _evaluate_c_impl(
     t1 = time.perf_counter()
 
     def _run_helm_shift(*, is_l2l: bool) -> None:
+        assert mp_i is not None and loc_i is not None
         sgn_tbl, wh_m2m, wh_l2l, par_mask = _helm3d_wh_tables(order)
         lvs = (
             range(2, tree.max_depth) if is_l2l else range(tree.max_depth - 1, 1, -1)
@@ -704,7 +783,10 @@ def _evaluate_c_impl(
     t2 = time.perf_counter()
 
     if is_helm:
-        assert self._cone_plans_3d is not None
+        assert (
+            self._cone_plans_3d is not None
+            and mp_i is not None and loc_i is not None
+        )
         for plan in self._cone_plans_3d:
             h_lv = tree.root_extent / float(1 << plan.level)
             kh_lv = self.helmholtz_k * h_lv
