@@ -1089,7 +1089,7 @@ def assemble_windowed_parameterized_table(
     lvl = _req_int("source_box_level", source_box_level, 0)
     param = _req_pos("parameter", parameter)
     th = param * _req_pos("box_extent", float(root_extent) * 0.5**lvl)
-    w_th = resolve_window_theta(th, window_theta)
+    w_th = resolve_window_theta(th, window_theta, dim=dim)
     sgn = 1.0 if fam == "Yukawa" else -1.0
     try:
         pz = complex(sgn * param * param)

@@ -570,8 +570,8 @@ def test_wide_window_close_outside_targets_match_direct_quadrature(
         np.testing.assert_allclose(got_modes, ref_modes, rtol=1e-12, atol=1e-13)
 
 
-def test_resolve_window_theta_auto_ladder_and_refusals():
-    """Auto window_theta escalates by powers of two up to 512 and refuses above."""
+def test_resolve_window_theta_auto_ladder_and_refusals(tmp_path):
+    """Auto window_theta escalates by powers of two and caps 3D at 128."""
     assert resolve_window_theta(0.5, "auto") == 16.0
     assert resolve_window_theta(16.0, "auto") == 16.0
     assert resolve_window_theta(24.0, "auto") == 32.0
@@ -584,6 +584,16 @@ def test_resolve_window_theta_auto_ladder_and_refusals():
     with pytest.raises(RKEWindowCoverageError):
         resolve_window_theta(129.0, "auto", dim=3)
     assert resolve_window_theta(256.0, 256.0, dim=3) == 256.0
+    with pytest.raises(RKEWindowCoverageError, match="128"):
+        assemble_windowed_parameterized_table(
+            tmp_path / "hi3d.sqlite", 3, "Yukawa", 3, 200.0,
+            root_extent=1.0, window_theta="auto",
+        )
+    with pytest.raises(RKEWindowCoverageError, match="128"):
+        assemble_windowed_damped_table(
+            tmp_path / "hi3d_damped.sqlite", 3, 3, complex(200.0**2),
+            root_extent=1.0, window_theta="auto",
+        )
     with pytest.raises(RKEWindowCoverageError):
         resolve_window_theta(512.5, "auto")
     with pytest.raises(RKEWindowCoverageError):
