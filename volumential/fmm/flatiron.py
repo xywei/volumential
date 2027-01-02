@@ -9,9 +9,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from scipy.special import hankel1
 
 from volumential._runtime.device import to_host
+from volumential.kernels.registry import resolve_kernel
 from volumential.tables.list1 import FusedPointQuadList1Correction
 from volumential.tables.table import (
     NearFieldInteractionTable,
@@ -91,33 +91,22 @@ def _eval_scalar_green(
     kernel_name: str, dim: int, dx: np.ndarray,
     *, helmholtz_k: float | complex | None = None,
 ) -> np.ndarray:
-    r2 = np.sum(dx * dx, axis=0)
-    r = np.sqrt(r2)
-    if kernel_name == "laplace":
-        return (-0.5 / math.pi) * np.log(r) if dim == 2 else (0.25 / math.pi) / r
-    if kernel_name == "helmholtz":
-        assert helmholtz_k is not None
-        return (
-            0.25j * hankel1(0, helmholtz_k * r)
-            if dim == 2 else np.exp(1j * helmholtz_k * r) / (4.0 * math.pi * r)
-        )
-    if kernel_name == "biharmonic" and dim == 2:
-        return (0.125 / math.pi) * r2 * np.log(r)
-    raise ValueError(f"Unsupported scalar kernel {kernel_name!r} in {dim}D")
+    if (kernel_name, dim) not in _SUPPORTED_FLATIRON_KERNELS or (
+        kernel_name == "stokes"
+    ):
+        raise ValueError(f"Unsupported scalar kernel {kernel_name!r} in {dim}D")
+    return resolve_kernel(kernel_name).fundamental_solution_numpy(
+        dx.T, dim=dim, param=helmholtz_k if kernel_name == "helmholtz" else None,
+        diag_tol_sq=0.0,
+    )
 
 
 def _eval_stokes_component_green(
     dim: int, i: int, j: int, dx: np.ndarray, *, mu: float = 1.0, sign: float = 1.0
 ) -> np.ndarray:
-    r2 = np.sum(dx * dx, axis=0)
-    r = np.sqrt(r2)
-    if dim == 2:
-        return (sign / (4.0 * math.pi * mu)) * (
-            (dx[i] * dx[j]) / r2 - (np.log(r) if i == j else 0.0)
-        )
-    return (sign / (8.0 * math.pi * mu)) * (
-        (dx[i] * dx[j]) / (r * r2) + (1.0 / r if i == j else 0.0)
-    )
+    return sign * resolve_kernel("stokes").fundamental_solution_numpy(
+        dx.T, dim=dim, param=mu, diag_tol_sq=0.0
+    )[:, i, j]
 
 
 def _extract_pot_array(res: Any) -> np.ndarray:
@@ -125,8 +114,7 @@ def _extract_pot_array(res: Any) -> np.ndarray:
     if ier is not None and np.any(np.asarray(ier) != 0):
         raise RuntimeError(f"Flatiron FMM failed with nonzero ier={ier!r}")
     for attr in ("pot", "vel"):
-        val = getattr(res, attr, None)
-        if val is not None:
+        if (val := getattr(res, attr, None)) is not None:
             return np.asarray(val)
     return np.asarray(res)
 
@@ -135,9 +123,7 @@ def _validate_scalar_table_provenance(
     tables: list[NearFieldInteractionTable], kernel_name: str,
     *, is_complex: bool, helmholtz_k: float | complex | None = None,
 ) -> None:
-    expected = {
-        "laplace": "Laplace", "helmholtz": "Helmholtz", "biharmonic": "Biharmonic"
-    }[kernel_name]
+    expected = kernel_name.capitalize()
     for idx, tbl in enumerate(tables):
         dt = np.dtype(getattr(tbl, "dtype", np.float64))
         if is_complex != (dt.kind == "c"):
@@ -154,62 +140,51 @@ def _validate_scalar_table_provenance(
                 raise ValueError(f"near_field_table[{idx}] lacks Helmholtz 'k'")
             tv = complex(params["k"])
             if abs(tv - k_t) > 1e-12 * max(1.0, abs(k_t)):
-                raise ValueError(
-                    f"near_field_table[{idx}] parameter k={tv} != {k_t}"
-                )
+                raise ValueError(f"near_field_table[{idx}] parameter k={tv} != {k_t}")
 
 
 def _validate_stokes_table_provenance(
     stokes_tables: dict[tuple[int, int], list[NearFieldInteractionTable]],
     dim: int, *, mu: float, stokes_sign: float,
 ) -> None:
-    dx_p = np.array([2.0, 1.3] if dim == 2 else [2.0, 1.3, 0.7], np.float64)
+    dx_p = np.array([2.0, 1.3, 0.7][:dim], np.float64)
     pt = tuple(float(v) for v in dx_p)
-    for i in range(dim):
-        for j in range(dim):
-            ref = float(_eval_stokes_component_green(
-                dim, i, j, dx_p[:, None], mu=mu, sign=stokes_sign
-            )[0])
-            for idx, tbl in enumerate(stokes_tables[(i, j)]):
-                tag = f"Stokes near_field_table component ({i}, {j})[{idx}]"
-                if np.dtype(getattr(tbl, "dtype", np.float64)).kind == "c":
-                    raise ValueError(f"{tag} has complex dtype")
-                kfunc = getattr(tbl, "kernel_func", None)
-                if kfunc is not None:
-                    val = float(np.real(kfunc(*pt)))
-                    if abs(val - ref) > 1e-6 * max(abs(ref), 1e-12):
-                        raise ValueError(
-                            f"{tag} (mu={mu}) {val!r} != {ref!r}"
-                        )
-                else:
-                    fam, params = _extract_table_kernel_provenance(tbl)
-                    if fam is None or "stokes" not in fam.lower():
-                        raise ValueError(f"{tag} lacks Stokes provenance")
-                    if "mu" in params and (
-                        abs(float(np.real(params["mu"])) - mu)
-                        > 1e-12 * max(1.0, abs(mu))
-                    ):
-                        raise ValueError(
-                            f"{tag} mu={params['mu']} != mu={mu}"
-                        )
-
-
-def _supports_nd_kwarg(fn: Callable[..., Any]) -> bool:
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except (TypeError, ValueError):
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "nd" for p in params)
+    for (i, j), tbls in stokes_tables.items():
+        ref = float(_eval_stokes_component_green(
+            dim, i, j, dx_p[:, None], mu=mu, sign=stokes_sign
+        )[0])
+        for idx, tbl in enumerate(tbls):
+            tag = f"Stokes near_field_table component ({i}, {j})[{idx}]"
+            if np.dtype(getattr(tbl, "dtype", np.float64)).kind == "c":
+                raise ValueError(f"{tag} has complex dtype")
+            if (kfunc := getattr(tbl, "kernel_func", None)) is not None:
+                val = float(np.real(kfunc(*pt)))
+                if abs(val - ref) > 1e-6 * max(abs(ref), 1e-12):
+                    raise ValueError(f"{tag} (mu={mu}) {val!r} != {ref!r}")
+            else:
+                fam, params = _extract_table_kernel_provenance(tbl)
+                if fam is None or "stokes" not in fam.lower():
+                    raise ValueError(f"{tag} lacks Stokes provenance")
+                if "mu" in params and (
+                    abs(float(np.real(params["mu"])) - mu) > 1e-12 * max(1.0, abs(mu))
+                ):
+                    raise ValueError(f"{tag} mu={params['mu']} != mu={mu}")
 
 
 def make_bhfmm2d_scalar_adapter(
     bhfmm2d_fn: Callable[..., Any],
 ) -> Callable[..., np.ndarray]:
     """Wrap an upstream ``fmm2dpy.bhfmm2d`` callable as a 2D Biharmonic backend."""
-    use_nd2 = _supports_nd_kwarg(bhfmm2d_fn)
-    legacy = (
+    try:
+        use_nd2 = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "nd"
+            for p in inspect.signature(bhfmm2d_fn).parameters.values()
+        )
+    except (TypeError, ValueError):
+        use_nd2 = True
+    old_api_msg = (
         "make_bhfmm2d_scalar_adapter requires Flatiron fmm2d's two-channel "
-        "(2, N) / (nd, 2, N) bhfmm2d API; legacy fmm2dpy 0.0.5 is unsupported."
+        "(2, N) / (nd, 2, N) bhfmm2d API; fmm2dpy 0.0.5 is unsupported."
     )
 
     def _call(src_f: np.ndarray, ch: np.ndarray, eps: float, pg: int, **kw: Any):
@@ -218,7 +193,7 @@ def make_bhfmm2d_scalar_adapter(
                 bhfmm2d_fn(eps=eps, sources=src_f, charges=ch, pg=pg, **kw)
             )
         except AssertionError as exc:
-            raise NotImplementedError(legacy) from exc
+            raise NotImplementedError(old_api_msg) from exc
 
     def _scalar_biharmonic_backend(
         *, eps: float, sources: np.ndarray, charges: np.ndarray, pg: int = 1
@@ -240,7 +215,9 @@ def make_bhfmm2d_scalar_adapter(
             pot = _call(src_f, bh_ch, eps, pg, nd=2)
             if pot.shape != (2, n):
                 raise ValueError(f"bhfmm2d(nd=2) returned {pot.shape}, want (2,{n})")
-            v0, v1 = np.asarray(pot[0], np.complex128), np.asarray(pot[1], np.complex128)
+            v0, v1 = (
+                np.asarray(pot[0], np.complex128), np.asarray(pot[1], np.complex128)
+            )
         else:
             vals = []
             for ch in (bh_ch[0], bh_ch[1]):
@@ -264,8 +241,7 @@ def _load_flatiron_routine(kernel_name: str, dim: int) -> Callable[..., Any]:
             f"Flatiron {dim}D {kernel_name} requires {pkg!r} (pip install {pkg})."
         ) from exc
     for fn_name in fn_names:
-        fn = getattr(mod, fn_name, None)
-        if fn is not None:
+        if (fn := getattr(mod, fn_name, None)) is not None:
             return (
                 make_bhfmm2d_scalar_adapter(fn)
                 if (kernel_name, dim) == ("biharmonic", 2) else fn
@@ -320,25 +296,28 @@ def _infer_stokes_sign(
     *, mu: float, stokes_sign: float | str,
 ) -> float:
     if isinstance(stokes_sign, (int, float, np.integer, np.floating)):
-        sgn = float(stokes_sign)
-        if sgn not in (-1.0, 1.0):
-            raise ValueError(f"stokes_sign must be +-1 or 'auto', got {stokes_sign!r}")
-        return sgn
+        if (sgn := float(stokes_sign)) in (-1.0, 1.0):
+            return sgn
+        raise ValueError(f"stokes_sign must be +-1 or 'auto', got {stokes_sign!r}")
     if stokes_sign != "auto":
         raise ValueError(f"stokes_sign must be +-1 or 'auto', got {stokes_sign!r}")
-    kfunc = getattr(table00, "kernel_func", None)
-    if kfunc is None:
+    if (kfunc := getattr(table00, "kernel_func", None)) is None:
         raise ValueError("Cannot infer stokes_sign without table[(0, 0)].kernel_func")
-    probe = (2.0, 0.0) if dim == 2 else (2.0, 0.0, 0.0)
+    probe = (2.0, 0.0, 0.0)[:dim]
     val = float(np.real(kfunc(*probe)))
     ref = float(_eval_stokes_component_green(
         dim, 0, 0, np.array(probe)[:, None], mu=mu, sign=1.0
     )[0])
-    if abs(val + ref) < 1e-6 * abs(ref):
-        return -1.0
-    if abs(val - ref) < 1e-6 * abs(ref):
-        return 1.0
+    for sgn in (-1.0, 1.0):
+        if abs(val - sgn * ref) < 1e-6 * abs(ref):
+            return sgn
     raise ValueError(f"Cannot infer stokes_sign: {val!r} != +-{ref!r}")
+
+
+def _check_probe[T: (float, complex)](val: T, label: str) -> T:
+    if not np.isfinite(val) or abs(val) == 0.0:
+        raise RuntimeError(f"{label} returned invalid {val!r}")
+    return val
 
 
 class FlatironFMMVolumeSolver:
@@ -360,7 +339,9 @@ class FlatironFMMVolumeSolver:
             kernel, int(tree.dimensions) if dim is None else int(dim)
         )
         if k_dim != int(tree.dimensions):
-            raise ValueError(f"kernel dim ({k_dim}) != tree.dimensions ({tree.dimensions})")
+            raise ValueError(
+                f"kernel dim ({k_dim}) != tree.dimensions ({tree.dimensions})"
+            )
         if (k_name, k_dim) not in _SUPPORTED_FLATIRON_KERNELS:
             raise ValueError(f"Unsupported Flatiron FMM ({k_name!r}, {k_dim})")
         if not getattr(tree, "sources_are_targets", False):
@@ -392,22 +373,30 @@ class FlatironFMMVolumeSolver:
         )
         self.user_source_ids = (
             to_host(queue, uid).astype(np.int64) if uid is not None
-            else np.arange(self.n_pts, np.int64)
+            else np.arange(self.n_pts, dtype=np.int64)
         )
         if stid is not None:
             self.sorted_target_ids = to_host(queue, stid).astype(np.int64)
         else:
             self.sorted_target_ids = np.empty(self.n_pts, np.int64)
-            self.sorted_target_ids[self.user_source_ids] = np.arange(self.n_pts, np.int64)
+            self.sorted_target_ids[self.user_source_ids] = np.arange(
+                self.n_pts, dtype=np.int64
+            )
 
         self._scalar_corr: FusedPointQuadList1Correction | None = None
         self._stokes_corrs: dict[tuple[int, int], FusedPointQuadList1Correction] = {}
         self.stokes_sign = 1.0
-        ckw = {
-            "eval_dtype": self.eval_dtype, "quad_order": quad_order,
-            "potential_kind": potential_kind, "transform": transform,
-            "case_encoding_bias": case_encoding_bias,
-        }
+
+        def _mk_corr(
+            tbls: Any, gfn: Any, sr: str, sp: float, lc: float
+        ) -> FusedPointQuadList1Correction:
+            return FusedPointQuadList1Correction(
+                queue, tree, trav, tbls, gfn, scale_rule=sr, scaling_power=sp,
+                log_coeff=lc, eval_dtype=self.eval_dtype, quad_order=quad_order,
+                potential_kind=potential_kind, transform=transform,
+                case_encoding_bias=case_encoding_bias,
+            )
+
         if not self.is_vector:
             tbls = _normalize_table_list(near_field_table)
             _validate_scalar_table_provenance(
@@ -418,12 +407,11 @@ class FlatironFMMVolumeSolver:
                 ("laplace", 3): ("homogeneous", 2.0, 0.0),
                 ("biharmonic", 2): ("biharmonic_2d", 4.0, 0.0),
             }.get((k_name, k_dim), ("none", 0.0, 0.0))
-            self._scalar_corr = FusedPointQuadList1Correction(
-                queue, tree, trav, tbls,
+            self._scalar_corr = first_corr = _mk_corr(
+                tbls,
                 lambda dx: _eval_scalar_green(k_name, k_dim, dx, helmholtz_k=hk_val),
-                scale_rule=sr, scaling_power=sp, log_coeff=lc, **ckw,
+                sr, sp, lc,
             )
-            first_corr = self._scalar_corr
         else:
             st_tbls = _normalize_stokes_tables(k_dim, near_field_table, mu=mu_val)
             self.stokes_sign = _infer_stokes_sign(
@@ -435,29 +423,32 @@ class FlatironFMMVolumeSolver:
             for i in range(k_dim):
                 for j in range(k_dim):
                     is_log = k_dim == 2 and i == j
-                    lc = (-self.stokes_sign / (4.0 * math.pi * mu_val)) if is_log else 0.0
-                    self._stokes_corrs[(i, j)] = FusedPointQuadList1Correction(
-                        queue, tree, trav, st_tbls[(i, j)],
+                    lc = (
+                        (-self.stokes_sign / (4.0 * math.pi * mu_val))
+                        if is_log else 0.0
+                    )
+                    self._stokes_corrs[(i, j)] = _mk_corr(
+                        st_tbls[(i, j)],
                         lambda dx, _i=i, _j=j: _eval_stokes_component_green(
                             k_dim, _i, _j, dx, mu=mu_val, sign=self.stokes_sign
                         ),
-                        scale_rule="log_const" if is_log else "homogeneous",
-                        scaling_power=2.0, log_coeff=lc, **ckw,
+                        "log_const" if is_log else "homogeneous", 2.0, lc,
                     )
             first_corr = self._stokes_corrs[(0, 0)]
-        self.quad_order = first_corr.quad_order
-        self.q_weights_tree = first_corr.q_weights_tree
-
-        self.backend_scale: float | complex
+        self.quad_order, self.q_weights_tree = (
+            first_corr.quad_order, first_corr.q_weights_tree
+        )
         if backend_scale == "auto":
-            self.backend_scale = self._calibrate_backend_scale()
+            self.backend_scale: float | complex = self._calibrate_backend_scale()
         elif isinstance(backend_scale, (int, float, complex, np.number)):
-            if self.is_complex:
-                self.backend_scale = complex(backend_scale)
-            elif isinstance(backend_scale, (complex, np.complexfloating)):
+            if not self.is_complex and isinstance(
+                backend_scale, (complex, np.complexfloating)
+            ):
                 raise TypeError("real kernel requires real backend_scale")
-            else:
-                self.backend_scale = float(np.real(backend_scale))
+            self.backend_scale = (
+                complex(backend_scale) if self.is_complex
+                else float(np.real(backend_scale))
+            )
         else:
             raise ValueError(f"invalid backend_scale={backend_scale!r}")
 
@@ -474,22 +465,31 @@ class FlatironFMMVolumeSolver:
         if self.kernel_name == "stokes":
             stok = np.asfortranarray(weighted_strengths, np.float64)
             try:
-                res = self._backend(eps=self.eps, sources=src_f, stoklet=stok, ifppreg=1)
+                res = self._backend(
+                    eps=self.eps, sources=src_f, stoklet=stok, ifppreg=1
+                )
             except TypeError:
                 res = self._backend(eps=self.eps, sources=src_f, stoklet=stok, pg=1)
             pot = _extract_pot_array(res)
             pot = pot[0] if pot.ndim == 3 and pot.shape[0] == 1 else pot
             if pot.shape != (self.dim, src_f.shape[1]):
-                raise ValueError(f"Stokes returned {pot.shape}, want {(self.dim, src_f.shape[1])}")
+                raise ValueError(
+                    f"Stokes returned {pot.shape}, want {(self.dim, src_f.shape[1])}"
+                )
             return pot.astype(np.float64, copy=False)
         ch = np.ascontiguousarray(weighted_strengths, np.float64)
         res = (
-            _call_fmm3d_laplace(self._backend, eps=self.eps, sources=src_f, charges=ch, pg=1)
+            _call_fmm3d_laplace(
+                self._backend, eps=self.eps, sources=src_f, charges=ch, pg=1
+            )
             if (self.kernel_name, self.dim) == ("laplace", 3)
             else self._backend(eps=self.eps, sources=src_f, charges=ch, pg=1)
         )
         pot = _extract_pot_array(res)
-        return np.asarray(pot.real if (np.iscomplexobj(pot) and not self.is_complex) else pot, np.float64)
+        return np.asarray(
+            pot.real if (np.iscomplexobj(pot) and not self.is_complex) else pot,
+            np.float64,
+        )
 
     def _calibrate_backend_scale(self) -> float | complex:
         rp = (
@@ -503,23 +503,21 @@ class FlatironFMMVolumeSolver:
         if self.is_vector:
             stok = np.zeros((self.dim, 2), np.float64, order="F")
             stok[0, 0] = 1.0
-            m = float(self._call_backend(pts, stok)[0, 1])
+            m = float(_check_probe(float(self._call_backend(pts, stok)[0, 1]), "Stokes probe"))
             ref = float(_eval_stokes_component_green(
                 self.dim, 0, 0, dx, mu=self.mu, sign=self.stokes_sign
             )[0])
-            if not math.isfinite(m) or abs(m) == 0.0:
-                raise RuntimeError(f"Stokes probe returned invalid {m!r}")
             return ref / m
         if self.kernel_name == "biharmonic":
             pts_bh = np.array([[0.0, 0.5, 0.0], [0.0, 0.0, 1.5]], np.float64, order="F")
             out_bh = self._call_backend(pts_bh, np.array([1.0, 0.0, 0.0]))
             ref_bh = _eval_scalar_green("biharmonic", 2, pts_bh[:, 1:])
-            scales = []
-            for idx, r_v in enumerate((0.5, 1.5)):
-                mv = float(out_bh[idx + 1])
-                if not math.isfinite(mv) or abs(mv) == 0.0:
-                    raise RuntimeError(f"2D biharmonic probe at r={r_v} gave {mv!r}")
-                scales.append(float(ref_bh[idx]) / mv)
+            scales = [
+                float(ref_bh[idx]) / float(
+                    _check_probe(float(out_bh[idx + 1]), f"2D biharmonic r={r_v}")
+                )
+                for idx, r_v in enumerate((0.5, 1.5))
+            ]
             rel = abs(scales[0] - scales[1]) / max(abs(scales[0]), abs(scales[1]))
             tol = min(1e-2, max(1e-8, 1e2 * self.eps))
             if rel > tol:
@@ -529,9 +527,10 @@ class FlatironFMMVolumeSolver:
                 )
             return 0.5 * (scales[0] + scales[1])
         out = self._call_backend(pts, np.array([1.0, 0.0], dtype=self.eval_dtype))
-        mv = complex(out[1]) if self.is_complex else float(out[1])
-        if not np.isfinite(mv) or abs(mv) == 0.0:
-            raise RuntimeError(f"Probe for {self.dim}D {self.kernel_name} gave {mv!r}")
+        mv = _check_probe(
+            complex(out[1]) if self.is_complex else float(out[1]),
+            f"Probe for {self.dim}D {self.kernel_name}",
+        )
         ratio = (
             _eval_scalar_green(
                 self.kernel_name, self.dim, dx, helmholtz_k=self.helmholtz_k
@@ -564,7 +563,8 @@ class FlatironFMMVolumeSolver:
                 )
 
         u_pt = self.backend_scale * self._call_backend(
-            self.sources_tree, f_tree * (w_tree[None, :] if self.is_vector else w_tree)
+            self.sources_tree,
+            f_tree * (w_tree[None, :] if self.is_vector else w_tree),
         )
         cla = _require_pyopencl_array()
 
@@ -588,7 +588,9 @@ class FlatironFMMVolumeSolver:
                 ev.wait()
             out_t = np.stack([c.get(q) for c in out_ds], axis=0)
         out_f = out_t if in_tree_order else out_t[..., self.sorted_target_ids]
-        return cla.to_device(q, np.ascontiguousarray(out_f)) if return_device else out_f
+        return (
+            cla.to_device(q, np.ascontiguousarray(out_f)) if return_device else out_f
+        )
 
 
 def stokes_near_field_tables(
@@ -614,7 +616,9 @@ def make_flatiron_fmm_solver(
     near_field_table: Any, **kwargs: Any,
 ) -> FlatironFMMVolumeSolver:
     """Factory constructing a configured :class:`FlatironFMMVolumeSolver`."""
-    return FlatironFMMVolumeSolver(queue, tree, trav, kernel, near_field_table, **kwargs)
+    return FlatironFMMVolumeSolver(
+        queue, tree, trav, kernel, near_field_table, **kwargs
+    )
 
 
 def make_finufft_smooth_backend(
@@ -653,7 +657,10 @@ def make_finufft_smooth_backend(
         np.asarray(spectral_symbol(k_vec), np.complex128).reshape(mt)
         / (float(domain_extent) ** dim)
     )
-    t1, t2 = getattr(finufft_module, f"nufft{dim}d1"), getattr(finufft_module, f"nufft{dim}d2")
+    t1, t2 = (
+        getattr(finufft_module, f"nufft{dim}d1"),
+        getattr(finufft_module, f"nufft{dim}d2"),
+    )
 
     def _backend(
         *, eps: float = eps, sources: np.ndarray, charges: np.ndarray,

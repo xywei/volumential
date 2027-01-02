@@ -104,8 +104,7 @@ class NearFieldPayloadCacheMixin:
                     )
                 ext_sig.append((v.dtype.str, v.tobytes()))
             cache_key = (cache_key, tuple(ext_sig))
-        cached = self._nearfield_device_payload_cache.get(cache_key)
-        if cached is not None:
+        if (cached := self._nearfield_device_payload_cache.get(cache_key)) is not None:
             self._nearfield_device_payload_cache.move_to_end(cache_key)
             return cached
 
@@ -138,9 +137,11 @@ class NearFieldPayloadCacheMixin:
             "n_tables": len(near_field_tables), "quad_order": table0.quad_order,
             "n_q_points": table0.n_q_points, "n_cases": table0.n_cases,
             "n_table_entries": td.shape[1], "reconstruction_kind": rkind,
+            **(
+                {"n_arithmetic_case_orbits": int(rinfo["n_case_orbits"])}
+                if rkind in _ARITHMETIC_RECONSTRUCTION_KINDS else {}
+            ),
         }
-        if rkind in _ARITHMETIC_RECONSTRUCTION_KINDS:
-            shapes["n_arithmetic_case_orbits"] = int(rinfo["n_case_orbits"])
         rep_cnt = int(rinfo.get("representative_entry_count", td.shape[1]))
         meta_b = int(rinfo["metadata_bytes"])
         diag = {
@@ -150,9 +151,10 @@ class NearFieldPayloadCacheMixin:
             "normalizer_auxiliary_bytes": int(mn.nbytes + en.nbytes),
             "value_dense_block_equivalents": float(td.shape[1] / table0.n_pairs),
             "dense_entry_id_bytes": did_b, "dense_entry_scale_bytes": dsc_b,
-            "dense_metadata_bytes": did_b + dsc_b,
-            "generated_metadata_bytes": meta_b,
-            "generated_sign_correction_count": int(rinfo.get("sign_correction_count", 0)),
+            "dense_metadata_bytes": did_b + dsc_b, "generated_metadata_bytes": meta_b,
+            "generated_sign_correction_count": int(
+                rinfo.get("sign_correction_count", 0)
+            ),
             "sign_convention_conflict_count": int(
                 rinfo.get("sign_convention_conflict_count", 0)
             ),
@@ -163,15 +165,13 @@ class NearFieldPayloadCacheMixin:
         entry: dict[str, Any] = {}
 
         def _meta() -> Any:
-            if "orbit_metadata" not in entry:
-                entry["orbit_metadata"] = build_grouped_orbit_metadata(
-                    table0, int(td.shape[0]), base, shift
-                )
-            return entry["orbit_metadata"]
+            return entry.setdefault(
+                "orbit_metadata",
+                build_grouped_orbit_metadata(table0, int(td.shape[0]), base, shift),
+            )
 
         def _unpack(tlev: int, oid: int) -> np.ndarray:
-            full = entry.get("grouped_orbit_matrices")
-            if full is not None:
+            if (full := entry.get("grouped_orbit_matrices")) is not None:
                 return full.canonical_matrices[int(tlev), int(oid)]
             return unpack_single_orbit_matrix(
                 td, _meta(), int(tlev), int(oid), rinfo, eids, escs, sym_host
@@ -210,18 +210,15 @@ def _validate_plain_list1_fold(wrangler: Any) -> None:
     dim = int(wrangler.tree.dimensions)
     l1_be = wrangler.list1_extra_kwargs.get("list1_backend", "auto")
     l1_tr = wrangler.list1_extra_kwargs.get("list1_transform", "auto")
-    checks = (
+    for bad, msg in (
         (dim != 3, f"requires dim=3, got dim={dim}"),
         (int(getattr(wrangler, "potential_kind", 1)) != 1, "requires potential_kind=1"),
         (l1_be != "auto", f"requires list1_backend='auto', got {l1_be!r}"),
         (l1_tr != "auto", f"requires list1_transform='auto', got {l1_tr!r}"),
         (not native_c_available(), "needs a working C99 compiler"),
-    )
-    for bad, msg in checks:
+    ):
         if bad:
-            raise List1FoldUnsupportedError(
-                f"list1_fold=True on plain List 1 {msg}"
-            )
+            raise List1FoldUnsupportedError(f"list1_fold=True on plain List 1 {msg}")
 
 
 class _FPNDWranglerBase(
@@ -285,40 +282,36 @@ class _FPNDWranglerBase(
         if self._pde_conforming_auto:
             min_q = 4 if int(self.tree.dimensions) == 3 else 3
             if l1_be != "auto" or l1_fold is True:
-                self.pde_conforming = None
+                cfg = None
             elif pde_conforming == "auto":
-                self.pde_conforming = (
+                cfg = (
                     normalize_pde_conforming_config(True)
                     if int(self.quad_order) >= min_q else None
                 )
             else:
-                self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
-            if self.pde_conforming is not None and l1_fold is False:
-                self.pde_conforming = dataclass_replace(
-                    self.pde_conforming, list1_fold=False
-                )
+                cfg = normalize_pde_conforming_config(pde_conforming)
+            if cfg is not None and l1_fold is False:
+                cfg = dataclass_replace(cfg, list1_fold=False)
         else:
-            self.pde_conforming = normalize_pde_conforming_config(pde_conforming)
-            if self.pde_conforming is not None and l1_fold is True:
-                if self.pde_conforming.list1_fold is False:
+            cfg = normalize_pde_conforming_config(pde_conforming)
+            if cfg is not None and l1_fold is True:
+                if cfg.list1_fold is False:
                     raise ValueError(
                         "conflicting list1_fold settings between "
                         "pde_conforming and list1_extra_kwargs"
                     )
-                if self.pde_conforming.list1_fold == "auto":
-                    self.pde_conforming = dataclass_replace(
-                        self.pde_conforming, list1_fold=True
-                    )
-        self._pde_conforming_engine: Any = None
+                if cfg.list1_fold == "auto":
+                    cfg = dataclass_replace(cfg, list1_fold=True)
+        self.pde_conforming, self._pde_conforming_engine = cfg, None
         self._pde_defer_list1_decode = self._pde_driver_pass_active = False
         self._driver_skip_empty_stage_alloc = self._last_stage_zero = False
-        if self.pde_conforming is None:
+        if cfg is None:
             _validate_plain_list1_fold(self)
             return
         ok, reason = engine_cls.check_compatibility(self)
         self.pde_conforming_refusal = None if ok else reason
         if ok:
-            self._pde_conforming_engine = engine_cls(self, self.pde_conforming)
+            self._pde_conforming_engine = engine_cls(self, cfg)
             if self._pde_conforming_auto and getattr(self, "near_field_table", None):
                 warnings.warn(
                     f"{backend_label} is projecting the user-supplied "
@@ -333,12 +326,12 @@ class _FPNDWranglerBase(
             return
         if not self._pde_conforming_auto:
             logger.info("pde_conforming fallback on %s: %s", backend_label, reason)
-        if not self.pde_conforming.allow_fallback:
+        if not cfg.allow_fallback:
             raise refuse_near_field_method(
-                "folded_pde" if self.pde_conforming.list1_fold is True else "pde",
+                "folded_pde" if cfg.list1_fold is True else "pde",
                 reason, ("plain",),
             )
-        if self.pde_conforming.list1_fold is True:
+        if cfg.list1_fold is True:
             raise List1FoldUnsupportedError(
                 f"list1_fold=True not supported for this setup: {reason}"
             )
@@ -347,16 +340,16 @@ class _FPNDWranglerBase(
     @property
     def list1_fold_plans(self) -> tuple[Any, ...]:
         """Return active List 1 fold plans built on this wrangler."""
-        plans: list[Any] = []
         eng = getattr(self, "_pde_conforming_engine", None)
-        if eng is not None:
-            for st in getattr(eng, "_target_states", ()):
-                fold = getattr(getattr(st, "orbit_plan", None), "_list1_fold", None)
-                if fold is not None:
-                    plans.append(fold)
-        for key, val in getattr(self, "_list1_canon_executors", {}).items():
-            if isinstance(key, tuple) and key and key[0] == "list1_graded_fold":
-                plans.append(val)
+        plans = [
+            fold for st in getattr(eng, "_target_states", ())
+            if (fold := getattr(getattr(st, "orbit_plan", None), "_list1_fold", None))
+            is not None
+        ]
+        plans.extend(
+            val for key, val in getattr(self, "_list1_canon_executors", {}).items()
+            if isinstance(key, tuple) and key and key[0] == "list1_graded_fold"
+        )
         return tuple(plans)
 
     @property

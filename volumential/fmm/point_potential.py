@@ -45,21 +45,11 @@ def _resample(f: np.ndarray, x: np.ndarray) -> np.ndarray:
 
 def _inverse_distance(t: np.ndarray, s: np.ndarray) -> np.ndarray:
     r = t @ (-2 * s.T)
-    r += np.einsum("ij,ij->i", t, t)[:, None]
-    r += np.einsum("ij,ij->i", s, s)
+    r += np.einsum("ij,ij->i", t, t)[:, None] + np.einsum("ij,ij->i", s, s)
     with np.errstate(invalid="ignore", divide="ignore"):
         np.sqrt(r, out=r)
         np.reciprocal(r, out=r)
     return r
-
-
-def _check_kernel(kernel: Any) -> None:
-    from sumpy.kernel import LaplaceKernel
-
-    if not (type(kernel) is LaplaceKernel and kernel.dim == 3):
-        raise NotImplementedError(
-            f"only the 3D Laplace potential is available, not {kernel!r}"
-        )
 
 
 def potential_at_points(
@@ -68,10 +58,14 @@ def potential_at_points(
 ) -> np.ndarray:
     """Evaluate the 3D Laplace volume potential of a nodal density at *points*."""
     if kernel is not None:
-        _check_kernel(kernel)
+        from sumpy.kernel import LaplaceKernel
+
+        if not (type(kernel) is LaplaceKernel and kernel.dim == 3):
+            raise NotImplementedError(
+                f"only the 3D Laplace potential is available, not {kernel!r}"
+            )
     boxes = UniformBoxes(nodes)
-    f = np.asarray(density)
-    n_tot = boxes.n_boxes * NODES_PER_BOX
+    f, n_tot = np.asarray(density), boxes.n_boxes * NODES_PER_BOX
     if f.shape != (n_tot,):
         raise ValueError(f"density must have shape ({n_tot},)")
     if np.iscomplexobj(f):
@@ -89,7 +83,7 @@ def potential_at_points(
 
     f = f.astype(np.float64, copy=False).reshape(-1, NODES_PER_BOX)[:, boxes.order]
     used, out = np.flatnonzero(f.any(1)), np.zeros(len(x))
-    if len(used) == 0 or len(x) == 0:
+    if not (len(used) and len(x)):
         return out
     f, cell, x = f[used], boxes.cell[used], (x - boxes.origin) / boxes.h
     margin = _RINGS + 1
@@ -153,8 +147,9 @@ def potential_at_points(
 
     with ThreadPoolExecutor(max(1, int(workers))) as pool:
         pairs = np.argwhere(exact.T)
-        chunks = [pairs[a : a + _ROWS] for a in range(0, len(pairs), _ROWS)]
-        for i, val in map(by_identity, chunks):
+        for i, val in map(
+            by_identity, [pairs[a : a + _ROWS] for a in range(0, len(pairs), _ROWS)]
+        ):
             out += np.bincount(i, val, len(x))
         for n, wanted in (
             (_CLOSE_POINTS, (box >= 0) & ~exact & (_RING == 1)),

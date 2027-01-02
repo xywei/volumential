@@ -16,22 +16,30 @@ from volumential._runtime.native_c_backend import (
     zero_array_native_c,
 )
 from volumential.fmm._unequal_lists_kernels import (
+    _COPY_KINDS,
     native_c_unequal_kernel,
+    native_c_wave_kernel,
     unequal_schedule,
+    wave_schedule,
 )
+from volumential.fmm.unequal_waves import WaveFactor
 
 
 if TYPE_CHECKING:
     from volumential.fmm.unequal_lists import PairClass, UnequalListPlan, UnequalPart
+    from volumential.fmm.unequal_waves import WaveBatch, WavePlan, WaveTables
 
+TILE_TASKS: int = 6
 _TILE_ROWS, _DEVICE_TILE_ROWS, _DEVICE_WIDTH = 6, 4, 8
 _CHUNK_BYTES, _DEVICE_BATCH_BYTES = 1024 * 1024, 128 * 1024 * 1024
+_WAVE_BYTES, _DEVICE_WAVE_BYTES = 2 * 1024 * 1024, 64 * 1024 * 1024
 _CHECK_ONCE: dict[str, tuple[str, ...]] = {
     "take_modes": ("row",), "add_modes": ("row",), "take_nodes": ("idx",),
     "add_nodes": ("idx",), "sources": ("box", "sym", "idx"), "products": (),
-    "targets": ("pair", "sym", "box", "idx"),
+    "targets": ("pair", "sym", "box", "idx"), "take": ("box", "side", "idx"),
+    "factor": ("pan", "pos"), "combine": ("blk",),
+    "shift": ("row", "src", "ph", "tgt"), "add": ("task", "box", "pan", "pos"),
 }
-_COPY_KINDS = ("take_modes", "add_modes", "take_nodes", "add_nodes")
 
 
 def native_c_panel_width(dtype: Any) -> int:
@@ -44,6 +52,23 @@ def opencl_panel_width() -> int:
     return _DEVICE_WIDTH
 
 
+def wave_panel_width(dtype: Any) -> int:
+    """Return the numbers per panel: 64 bytes, one or two vectors."""
+    return 64 // np.dtype(dtype).itemsize
+
+
+def max_tasks(
+    tables: WaveTables, kind: int, dtype: Any, *, native_c: bool
+) -> tuple[int, int]:
+    """Return the most source and target tasks of a batch within byte limits."""
+    budget = (_WAVE_BYTES * host_threads() if native_c else _DEVICE_WAVE_BYTES) // (
+        tables.width * np.dtype(dtype).itemsize
+    )
+    per_axis = [tables.panels(kind, axis) for axis in range(3)]
+    n_src, n_tgt = (budget // max(map(max, e)) for e in zip(*per_axis, strict=True))
+    return n_src, n_tgt
+
+
 def _padded(n: int, tile: int) -> int:
     return -(-n // tile) * tile
 
@@ -53,7 +78,24 @@ def _batch_size(part: UnequalPart, itemsize: int, budget: int, tile: int) -> int
     return max(1, budget // ((part.n_in + width) * itemsize * tile)) * tile
 
 
-def _work_sizes(plan: UnequalListPlan, budget: int, tile: int) -> dict[str, int]:
+def _work_sizes(
+    plan: Any, budget: int = 0, tile: int = 0
+) -> dict[str, int]:
+    if hasattr(plan, "tables"):
+        tabs = plan.tables
+        sz = {
+            "x": plan.n_src * plan.n_in, "y": plan.n_tgt * plan.n_out,
+            "w": 1, "v": 1, "a": 1, "b": 1,
+        }
+        for b in plan.batches:
+            send, recv = tabs.panels(plan.kind, b.axis)
+            ns, nt = b.src_box.size, b.n_tgt
+            sz["w"] = max(sz["w"], send[-1] * tabs.width * ns)
+            sz["v"] = max(sz["v"], recv[0] * tabs.width * nt)
+            sz["a"] = sz["b"] = max(
+                sz["a"], max(max(send[:-1]) * ns, max(recv[1:]) * nt) * tabs.width
+            )
+        return sz
     size = [1, 1, 1, 1]
     for part in plan.parts:
         n = min(
@@ -134,6 +176,85 @@ def _batch_calls(
     return calls, sum(a.nbytes for a in own)
 
 
+def _sym_part_calls(
+    plan: UnequalListPlan, budget: int, tile: int, move: Any, work: dict[str, Any]
+) -> tuple[list[list[tuple[str, dict[str, Any]]]], int]:
+    all_parts, extra_bytes = [], 0
+    for part in plan.parts:
+        sz = _batch_size(part, plan.dtype.itemsize, budget, tile)
+        part_calls = []
+        for batch in _batches(part, sz, tile):
+            calls, nb = _batch_calls(part, batch, tile, move, work)
+            part_calls.extend(calls)
+            extra_bytes += nb
+        all_parts.append(part_calls)
+    return all_parts, extra_bytes
+
+
+def _wave_batch_calls(
+    plan: WavePlan, batch: WaveBatch, move: Any, work: dict[str, Any]
+) -> list[tuple[str, dict[str, int], dict[str, Any]]]:
+    tabs, w = plan.tables, plan.tables.width
+    send, recv = tabs.sides(plan.kind, batch.axis)
+    ns, nt, nw = batch.src_box.size, batch.n_tgt, tabs.n_wave
+    calls: list[tuple[str, dict[str, int], dict[str, Any]]] = []
+
+    def pan(name: str, npan: int, ntask: int) -> Any:
+        return work[name][: npan * ntask * w].reshape(npan, ntask, w)
+
+    def run_steps(steps: Any, name: str, npan: int, ntask: int, last: str | None):
+        for i, step in enumerate(steps):
+            nxt = last if (last and i == len(steps) - 1) else (
+                "b" if name == "a" else "a"
+            )
+            nout = step.panels_after(npan)
+            x, y = pan(name, npan, ntask), pan(nxt, nout, ntask)
+            if isinstance(step, WaveFactor):
+                calls.extend(
+                    ("factor", {}, {
+                        "x": x, "pan": move(g.pan), "pos": move(g.pos),
+                        "val": move(g.val), "y": y[g.first : g.first + len(g.pan)],
+                    })
+                    for g in step.groups
+                )
+            else:
+                sh = (-1, nout // len(step.blk), ntask, w)
+                calls.append(("combine", {"terms": step.blk.shape[1]}, {
+                    "x": x.reshape(sh), "y": y.reshape(sh),
+                    "blk": move(step.blk), "sgn": move(step.sgn),
+                }))
+            name, npan = nxt, nout
+        return name, npan
+
+    npan = send.index.shape[1] // w
+    calls.append(("take", {}, {
+        "x": work["x"].reshape(plan.n_src, plan.n_in), "box": move(batch.src_box),
+        "side": move(batch.src_side), "idx": move(send.index_panels),
+        "sgn": move(send.sign_panels), "y": pan("a", npan, ns),
+    }))
+    run_steps(send.steps, "a", npan, ns, "w")
+    sh = (2, nw, -1, w)
+    w_arr, v_arr = pan("w", 4 * nw, ns), pan("v", 4 * nw, nt)
+    for half in range(2):
+        c = slice(2 * half * nw, 2 * (half + 1) * nw)
+        calls.append(("shift", {}, {
+            "w": w_arr[c].reshape(sh), "row": move(tabs.rows),
+            "phase": move(tabs.phase), "src": move(batch.src),
+            "ph": move(batch.shift[half]), "tgt": move(batch.tgt),
+            "v": v_arr[c].reshape(sh),
+        }))
+    name, npan = run_steps(recv.steps, "v", 4 * nw, nt, None)
+    for side, (task, box) in enumerate(batch.receivers):
+        if task.size:
+            calls.append(("add", {}, {
+                "y": pan(name, npan, nt), "task": move(task), "box": move(box),
+                "pan": move(recv.panel_of[side]), "pos": move(recv.lane_of[side]),
+                "sgn": move(recv.sign[side]),
+                "out": work["y"].reshape(plan.n_tgt, plan.n_out),
+            }))
+    return calls
+
+
 def _without_matrices(part: UnequalPart) -> UnequalPart:
     none = np.zeros((), dtype=part.in_sgn.dtype)
     return replace(
@@ -157,13 +278,6 @@ def _copies_on_device(queue: Any) -> tuple[dict[int, tuple[np.ndarray, Any]], An
     return held, move
 
 
-def _group_size(device: Any) -> int:
-    import pyopencl as cl
-
-    is_gpu = bool(device.type & cl.device_type.GPU)
-    return 32 if is_gpu and device.max_work_group_size >= 32 else 1
-
-
 class _Runner:
     """Shared execution lifecycle for symmetric and plane-wave List 3 / List 4."""
 
@@ -182,8 +296,10 @@ class _Runner:
             stop, rows = 0, []
             for lev, row in part.mode_rows:
                 start, stop = stop, stop + row.size
-                scale = np.ascontiguousarray(part.mode_scale[start:stop])
-                rows.append((lev, start, stop, move(row), move(scale)))
+                rows.append((
+                    lev, start, stop, move(row),
+                    move(np.ascontiguousarray(part.mode_scale[start:stop])),
+                ))
             self._mode_rows.append(rows)
 
     def _run(self, kind: str, args: dict[str, Any]) -> None:
@@ -198,8 +314,7 @@ class _Runner:
     def _copy(
         self, i_part: int, data: Any, rhs: int, *, modes: bool, back: bool
     ) -> None:
-        part = self.plan.parts[i_part]
-        dense = self._work["y" if back else "x"]
+        part, dense = self.plan.parts[i_part], self._work["y" if back else "x"]
         if modes:
             n_m, n_b = part.n_out if back else part.n_in, part.mode_scale.size
             kind = "add_modes" if back else "take_modes"
@@ -240,20 +355,20 @@ class NativeCRunner(_Runner):
     def __init__(self, plan: UnequalListPlan) -> None:
         budget = _CHUNK_BYTES * host_threads()
         self._init_c(plan, _work_sizes(plan, budget, _TILE_ROWS), "symmetric")
-        self._pairs, dt = [], plan.dtype
-        for part in plan.parts:
-            size = _batch_size(part, dt.itemsize, budget, _TILE_ROWS)
-            width, bound = part.classes[0].mat.shape[2], []
-            for batch in _batches(part, size, _TILE_ROWS):
-                calls, n_bytes = _batch_calls(
-                    part, batch, _TILE_ROWS, np.asarray, self._work
-                )
-                bound += [
-                    native_c_unequal_kernel(k, dt.str, _TILE_ROWS, width).bind(**a)
-                    for k, a in calls
-                ]
-                self.index_bytes += n_bytes
-            self._pairs.append(bound)
+        part_calls, extra = _sym_part_calls(
+            plan, budget, _TILE_ROWS, np.asarray, self._work
+        )
+        self.index_bytes += extra
+        dt = plan.dtype
+        self._pairs = [
+            [
+                native_c_unequal_kernel(
+                    k, dt.str, _TILE_ROWS, part.classes[0].mat.shape[2]
+                ).bind(**a)
+                for k, a in calls
+            ]
+            for part, calls in zip(plan.parts, part_calls, strict=True)
+        ]
 
     def _init_c(
         self, plan: Any, work_sizes: dict[str, int], route_label: str
@@ -268,7 +383,7 @@ class NativeCRunner(_Runner):
         }
         self._place(np.asarray)
         self._copies = {
-            k: native_c_unequal_kernel(k, plan.dtype.str, _TILE_ROWS, 8)
+            k: native_c_unequal_kernel(k, plan.dtype.str)
             .checking_once(*_CHECK_ONCE[k])
             for k in _COPY_KINDS
         }
@@ -293,22 +408,9 @@ class OpenCLRunner(_Runner):
         held, move = self._init_opencl(
             plan, queue, _work_sizes(plan, _DEVICE_BATCH_BYTES, _DEVICE_TILE_ROWS)
         )
-        self._pairs = [
-            [
-                call
-                for batch in _batches(
-                    part,
-                    _batch_size(
-                        part, plan.dtype.itemsize, _DEVICE_BATCH_BYTES, self._tile
-                    ),
-                    self._tile,
-                )
-                for call in _batch_calls(
-                    part, batch, self._tile, move, self._work
-                )[0]
-            ]
-            for part in plan.parts
-        ]
+        self._pairs, _ = _sym_part_calls(
+            plan, _DEVICE_BATCH_BYTES, self._tile, move, self._work
+        )
         mats = {id(c.mat) for p in plan.parts for c in p.classes}
         self._set_opencl_bytes(plan, held, sum(int(held[i][1].nbytes) for i in mats))
         self.plan = replace(
@@ -318,10 +420,14 @@ class OpenCLRunner(_Runner):
     def _init_opencl(
         self, plan: Any, queue: Any, work_sizes: dict[str, int]
     ) -> tuple[dict[int, tuple[np.ndarray, Any]], Any]:
+        import pyopencl as cl
         import pyopencl.array as cla
 
         self.plan, self._queue, self._evt = plan, queue, None
-        self._wg, self._tile = _group_size(queue.device), _DEVICE_TILE_ROWS
+        dev = queue.device
+        is_gpu = bool(dev.type & cl.device_type.GPU)
+        self._wg = 32 if is_gpu and dev.max_work_group_size >= 32 else 1
+        self._tile = _DEVICE_TILE_ROWS
         self._work = {
             name: cla.zeros(queue, (n,), dtype=plan.dtype)
             for name, n in work_sizes.items()
@@ -382,3 +488,50 @@ class OpenCLRunner(_Runner):
             for arr in arrs:
                 arr.add_event(evt)
         return evt
+
+
+class WaveCRunner(NativeCRunner):
+    """Compiled Native-C runner for a plane-wave :class:`WavePlan`."""
+
+    def __init__(self, plan: WavePlan) -> None:
+        self._init_c(plan, _work_sizes(plan), "plane-wave")
+        dt, w = plan.dtype, plan.tables.width
+        self._batches = [
+            (4 * plan.tables.n_wave * b.n_tgt * w, [
+                native_c_wave_kernel(k, dt.str, TILE_TASKS, w, **sz).bind(**args)
+                for k, sz, args in _wave_batch_calls(plan, b, np.asarray, self._work)
+            ])
+            for b in plan.batches
+        ]
+
+    def _run_pairs(self, i_part: int) -> None:
+        _ = i_part
+        for n_wave, calls in self._batches:
+            zero_array_native_c(self._work["v"][:n_wave])
+            for call in calls:
+                call()
+
+
+class WaveOpenCLRunner(OpenCLRunner):
+    """OpenCL runner for a plane-wave :class:`WavePlan`."""
+
+    def __init__(self, plan: WavePlan, queue: Any) -> None:
+        held, move = self._init_opencl(plan, queue, _work_sizes(plan))
+        w = plan.tables.width
+        self._batches = [
+            (4 * plan.tables.n_wave * b.n_tgt * w,
+             _wave_batch_calls(plan, b, move, self._work))
+            for b in plan.batches
+        ]
+        self._set_opencl_bytes(plan, held, 2 * plan.matrix_bytes, plan.matrix_bytes)
+
+    def _run_pairs(self, i_part: int) -> None:
+        _ = i_part
+        for n_wave, calls in self._batches:
+            self._zero(self._work["v"][:n_wave])
+            for k, sz, args in calls:
+                sched = wave_schedule(
+                    k, self.plan.dtype.str, target="opencl", rows=TILE_TASKS,
+                    wg=self._wg, width=self.plan.tables.width, **sz,
+                )
+                self._launch(sched, _CHECK_ONCE[k], args)

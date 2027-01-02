@@ -451,7 +451,7 @@ class UnequalLists:
         return found
 
     def _wave_runner(self, kind: Any, small: Any, large: Any) -> Any:
-        from volumential.fmm import _unequal_waves_exec as ex
+        from volumential.fmm import _unequal_lists_exec as ex
         from volumential.fmm.unequal_waves import (
             UnbalancedTreeError,
             build_wave_plan,
