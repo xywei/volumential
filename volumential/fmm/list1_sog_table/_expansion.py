@@ -355,7 +355,7 @@ def _hsvd_exponential_fit(
         return np.zeros(0, dt), np.zeros(0, dt)
     s0 = float(sv[0])
     r0 = max(1, min(int(np.sum(sv > s0 * max(float(tol), 2e-14))), lr - 1))
-    rmax = max(1, min(int(np.sum(sv > s0 * 5e-15)), lr - 1))
+    rmax = max(min(r0 + 1, lr - 1), min(int(np.sum(sv > s0 * 2e-15)), lr - 1))
     du, ug = float(u_max) / float(n - 1), np.linspace(0.0, float(u_max), n)
     rw = np.ones(n) if sample_weights is None else np.asarray(sample_weights, float)
     be, bc, bb = math.inf, None, None

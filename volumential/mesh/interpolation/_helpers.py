@@ -58,13 +58,20 @@ def _get_boxtree_actx(ctx):
     raise TypeError(f"unsupported context type: {type(ctx).__name__}")
 
 def _stack_axis_arrays_device(q, axes_arrays, dt):
-    _, cla = _require_pyopencl()
+    cl, cla = _require_pyopencl()
     dim, n = len(axes_arrays), len(axes_arrays[0])
     out = cla.empty(q, (dim, n), dtype=dt)
     if n > 0:
+        row_bytes = n * out.dtype.itemsize
         for ax in range(dim):
             a = to_device(q, axes_arrays[ax], dtype=dt, contiguous=True)
-            out[ax] = a.reshape((n,)) if a.strides != out[ax].strides else a
+            evt = cl.enqueue_copy(
+                q, out.base_data, a.base_data,
+                dst_offset=out.offset + ax * row_bytes,
+                src_offset=a.offset, byte_count=row_bytes,
+                wait_for=[*a.events, *out.events],
+            )
+            out.add_event(evt)
     return out
 
 def _prepare_box_centers_device(q, bc, dim: int, nb: int, cdt):

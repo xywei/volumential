@@ -373,9 +373,9 @@ def _array_bytes(*roots: Any) -> int:
 def _near_field_bytes(solver: FastNativeVolumeFMM) -> int:
     if solver.sog_table is not None:
         return _array_bytes(solver.sog_table) + 16 * solver.n_dof
-    pfxs = ("_src_", "_tgt_", "_node_", "_oct_", "_l1_")
+    pfxs = ("_src_", "_tgt_", "_node_", "_oct_", "_l1_", "_id_", "_ones_")
     names = [n for n in vars(solver) if n.startswith(pfxs)]
-    assert len(names) == 8
+    assert len(names) == 10
     return _array_bytes(solver.list1_table, [getattr(solver, n) for n in names])
 
 
