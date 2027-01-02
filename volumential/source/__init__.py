@@ -19,15 +19,10 @@ from volumential.source.volume_source import (
 
 
 __all__ = [
-    "V",
-    "VolumePotentialPreprocessor",
-    "VolumePotentialSource",
+    "V", "VolumePotentialPreprocessor", "VolumePotentialSource",
     "create_array_context",
 ]
-
 for _n in __all__:
-    _o = globals().get(_n)
-    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
-        with contextlib.suppress(AttributeError, TypeError):
-            _o.__module__ = __name__
-del _n, _o
+    with contextlib.suppress(AttributeError, TypeError):
+        globals()[_n].__module__ = __name__
+del _n, contextlib

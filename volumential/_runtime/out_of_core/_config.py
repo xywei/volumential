@@ -38,9 +38,11 @@ def _is_discrete_gpu_device(device: Any | None) -> bool:
     try:
         import pyopencl as cl
 
-        return device is not None and bool(
-            int(getattr(device, "type", 0)) & int(cl.device_type.GPU)
-        ) and not bool(getattr(device, "host_unified_memory", False))
+        return (
+            device is not None
+            and bool(int(getattr(device, "type", 0)) & int(cl.device_type.GPU))
+            and not bool(getattr(device, "host_unified_memory", False))
+        )
     except Exception:
         return False
 

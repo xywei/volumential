@@ -51,9 +51,7 @@ def _resolve_list4_precompute(
 
 
 class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
-    """Volume FMM expansion wrangler using :mod:`sumpy` for the far field and
-    precomputed interaction tables for List 1 near-field interactions.
-    """
+    """Volume FMM wrangler using :mod:`sumpy` far field and List 1 tables."""
 
     def __init__(
         self, tree_indep, queue, traversal, dtype, fmm_level_to_order,
@@ -107,16 +105,18 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
         self._l2l_level_plan_cache = self._pde_accumulate_pot = None
         self._driver_collect_timings, self._last_stage_zero = True, False
         if m2l_max_work_bytes is not None and int(m2l_max_work_bytes) < 1:
-            raise ValueError(f"m2l_max_work_bytes must be >= 1, got {m2l_max_work_bytes!r}")  # noqa: E501
+            raise ValueError(
+                f"m2l_max_work_bytes must be >= 1, got {m2l_max_work_bytes!r}"
+            )
         self.m2l_max_work_bytes = (
             None if m2l_max_work_bytes is None else int(m2l_max_work_bytes)
         )
         self._init_list4_upsampling(list4_upsampling, self.tree.dimensions)
-        ti: Any = self.tree_indep
         self.list4_precompute = _resolve_list4_precompute(
             list4_precompute, self.tree.dimensions, self.dtype,
             self.list4_upsampled_q_order, self.quad_order,
-            ti.expansion_source_kernels, self.source_extra_kwargs,
+            cast(Any, self.tree_indep).expansion_source_kernels,
+            self.source_extra_kwargs,
         )
         self._init_nearfield_and_list4(
             near_field_table=near_field_table, tree=self.tree, traversal=traversal,
@@ -153,9 +153,7 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
         self, traversal: Any, queue: Any
     ) -> tuple[Any, FPNDSumpyExpansionWrangler]:
         """Clone source-side geometry into a coincident traversal and wrangler."""
-        from boxtree.array_context import (
-            PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
-        )
+        from boxtree.array_context import PyOpenCLArrayContext as BtActx
         from boxtree.traversal import FMMTraversalBuilder
 
         tree = traversal.tree
@@ -168,7 +166,7 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
         )
         if (src_tree := clone_fn(tree, queue)) is None:
             raise ValueError("source-only solve requires cloning source-side tree")
-        actx = BoxtreePyOpenCLArrayContext(queue)
+        actx = BtActx(queue)
         src_trav, _ = FMMTraversalBuilder(actx)(actx, src_tree)
         orders = tuple(int(o) for o in getattr(self, "level_orders", (12,)))
         self_ex = getattr(self, "self_extra_kwargs", None)
@@ -196,12 +194,9 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
             ),
             "quad_order": self.quad_order, "self_extra_kwargs": self_ex,
             "potential_kind": getattr(self, "potential_kind", 1),
-            **{
-                a: getattr(self, a, None) for a in (
-                    "source_extra_kwargs", "kernel_extra_kwargs",
-                    "list1_extra_kwargs",
-                )
-            },
+            **{a: getattr(self, a, None) for a in (
+                "source_extra_kwargs", "kernel_extra_kwargs", "list1_extra_kwargs",
+            )},
         }
         try:
             params = inspect.signature(type(self).__init__).parameters
@@ -233,8 +228,7 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
         return obj_array_1d(list(p2p_out))
 
     @property
-    def _actx(self):
-        return self.tree_indep._setup_actx
+    def _actx(self): return self.tree_indep._setup_actx
 
     @property
     @memoize_method
@@ -326,27 +320,22 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
         return SumpyExpansionWrangler.multipole_expansion_zeros(
             self, self._actx if actx is None else actx
         )
-
     def local_expansion_zeros(self, actx=None) -> FMMArray:
         """Return zeroed local-expansion storage."""
         return SumpyExpansionWrangler.local_expansion_zeros(
             self, self._actx if actx is None else actx
         )
-
     def output_zeros(self, actx=None) -> FMMArray:
         """Return zeroed potential storage."""
         return SumpyExpansionWrangler.output_zeros(
             self, self._actx if actx is None else actx
         )
-
     def reorder_sources(self, source_array: FMMArray) -> FMMArray:
         """Return *source_array*, given in user order, in tree source order."""
         return SumpyExpansionWrangler.reorder_sources(self, source_array)
-
     def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
         """Return *potentials*, given in tree order, in user target order."""
         return SumpyExpansionWrangler.reorder_potentials(self, potentials)
-
     def reorder_targets(self, target_array: FMMArray) -> FMMArray:
         """Return *target_array* permuted by the tree's target ordering."""
         if not hasattr(self, "_user_target_ids"):
@@ -354,7 +343,6 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
                 self.queue, cast(Any, self.tree.sorted_target_ids)
             )
         return target_array.with_queue(self.queue)[self._user_target_ids]
-
     def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
         """Apply :mod:`sumpy`'s global scaling to reordered *potentials*."""
         return SumpyExpansionWrangler.finalize_potentials(
@@ -366,14 +354,12 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
             cl.enqueue_marker(self.queue)
             if getattr(self, "_driver_collect_timings", True) else None
         )
-
     def _stage_timing(self, start_marker) -> SumpyTimingFuture | None:
         return (
             None if start_marker is None else SumpyTimingFuture(
                 self.queue, [], markers=(start_marker, cl.enqueue_marker(self.queue))
             )
         )
-
     def _timed_sumpy_stage(
         self, method, *args
     ) -> tuple[Any, SumpyTimingFuture | None]:
@@ -387,7 +373,9 @@ class FPNDSumpyExpansionWrangler(_FPNDWranglerBase, SumpyExpansionWrangler):
         if order is None:
             return None
         if isinstance(order, bool) or not isinstance(order, (int, np.integer)):
-            raise TypeError(f"{name} must be an integer >= {quad_order}, got {order!r}")  # noqa: E501
+            raise TypeError(
+                f"{name} must be an integer >= {quad_order}, got {order!r}"
+            )
         if (val := int(order)) < int(quad_order):
             raise ValueError(f"{name} must be >= {quad_order}, got {val}")
         return val

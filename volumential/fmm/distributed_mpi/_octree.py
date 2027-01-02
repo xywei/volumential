@@ -1,19 +1,17 @@
 # SPDX-License-Identifier: MIT
-"""64-bit 3D Morton coding, List-2 cone tables, and octree geometry."""
+"""64-bit 3D Morton coding and distributed octree geometry."""
 
 from __future__ import annotations
 
 import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from volumential._runtime.traversal import (
-    _list2_offset_table,
     decode_morton_level_i64,
     encode_morton_level_i64,
 )
@@ -23,15 +21,9 @@ from volumential.fmm.distributed_mpi._comm import MAX_MORTON_LEVEL_3D
 def encode_morton_3d(coords: np.ndarray) -> np.ndarray:
     """Encode ``(N, 3)`` nonnegative integer coordinates to ``int64`` Morton keys."""
     pts = np.asarray(coords, np.int64)
-    if (
-        pts.ndim == 2
-        and pts.shape[1] == 3
-        and pts.shape[0] > 0
-        and int(pts.min()) < 0
-    ):
+    if pts.ndim == 2 and pts.shape[1] == 3 and pts.shape[0] > 0 and int(pts.min()) < 0:  # noqa: E501
         raise OverflowError(f"coords must lie in [0, 2**{MAX_MORTON_LEVEL_3D})")
     return encode_morton_level_i64(pts, 3, MAX_MORTON_LEVEL_3D)
-
 
 def decode_morton_3d(keys: np.ndarray, level: int) -> np.ndarray:
     """Decode ``int64`` 3D Morton keys at *level* into ``(N, 3)`` coordinates."""
@@ -42,44 +34,16 @@ def decode_morton_3d(keys: np.ndarray, level: int) -> np.ndarray:
         raise ValueError(f"Morton key out of range [0, 8**{lev})")
     return decode_morton_level_i64(k, 3, lev)
 
-
-@lru_cache(maxsize=1)
-def _list2_offsets_by_parity_3d() -> np.ndarray:
-    """Return ``(8, 189, 3)`` exact same-level List-2 integer offsets per parity."""
-    return _list2_offset_table(3).astype(np.int64)
-
-@lru_cache(maxsize=1)
-def _canonical_list2_cone_tables_3d() -> tuple[
-    tuple[np.ndarray, ...], np.ndarray, np.ndarray
-]:
-    """Return 3D 6-cone local offset tables and packed ``7^3`` cone/cid LUTs."""
-    cones: list[list[tuple[int, int, int]]] = [[] for _ in range(6)]
-    cone_lut, cid_lut = np.full(343, -1, np.int32), np.full(343, -1, np.int32)
-    for dx, dy, dz in itertools.product(range(-3, 4), repeat=3):
-        if max(abs(dx), abs(dy), abs(dz)) < 2:
-            continue
-        if abs(dz) >= 2:
-            c, loc = (0, (dx, dy, dz)) if dz > 0 else (1, (dx, dy, -dz))
-        elif abs(dy) >= 2:
-            c, loc = (2, (dz, dx, dy)) if dy > 0 else (3, (dz, dx, -dy))
-        else:
-            c, loc = (4, (dy, dz, dx)) if dx > 0 else (5, (dy, dz, -dx))
-        pk = ((dx + 3) * 7 + (dy + 3)) * 7 + (dz + 3)
-        cone_lut[pk], cid_lut[pk] = c, len(cones[c])
-        cones[c].append(loc)
-    return tuple(np.asarray(c, np.int32) for c in cones), cone_lut, cid_lut
-
 def _split_box(box: tuple[int, int, int, int]) -> list[tuple[int, int, int, int]]:
-    """Return the 8 child ``(level+1, ix, iy, iz)`` tuples of *box*."""
     lv, ix, iy, iz = box
     return [(lv + 1, 2 * ix + dx, 2 * iy + dy, 2 * iz + dz)
             for dx, dy, dz in itertools.product((0, 1), repeat=3)]
 
 def _touch_deltas(coord: int, mask: int) -> tuple[int, ...]:
-    """Return coarse-neighbor axis offsets in ``{-1, 0, +1}`` touched by *coord*."""
     rem = coord & mask
     return tuple(d for d in (-1, 0, 1)
                  if d == 0 or (d < 0 and rem == 0) or (d > 0 and rem == mask))
+
 
 @dataclass(frozen=True)
 class DistributedOctreeGeometry:
@@ -98,25 +62,13 @@ class DistributedOctreeGeometry:
     leaf_fine_morton_keys: np.ndarray
     is_uniform: bool
 
-    @property
-    def dim(self) -> int:
-        """Spatial dimension (always ``3``)."""
-        return 3
-
-    @property
-    def max_level(self) -> int:
-        """Deepest octree level ``nlevels - 1``."""
-        return self.nlevels - 1
-
-    @property
-    def n_leaves(self) -> int:
-        """Total number of leaf boxes across all levels."""
-        return int(self.leaf_levels.size)
-
-    @property
-    def total_boxes(self) -> int:
-        """Total number of boxes across all levels ``0..max_level``."""
-        return sum(int(k.size) for k in self.level_morton_keys)
+    dim = property(lambda self: 3, doc="Spatial dimension (always ``3``).")
+    max_level = property(lambda s: s.nlevels - 1, doc="Deepest octree level.")
+    n_leaves = property(lambda s: int(s.leaf_levels.size), doc="Total leaf count.")
+    total_boxes = property(
+        lambda s: sum(int(k.size) for k in s.level_morton_keys),
+        doc="Total number of boxes across all levels.",
+    )
 
     def n_boxes_at_level(self, level: int) -> int:
         """Return the number of boxes at octree *level*."""
@@ -146,17 +98,13 @@ class DistributedOctreeGeometry:
         self, quad_order: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(points (n_leaves, q^3, 3), weights (n_leaves, q^3))``."""
-        q = int(quad_order)
-        if q < 1:
+        if (q := int(quad_order)) < 1:
             raise ValueError(f"quad_order must be >= 1, got {quad_order!r}")
         xi, wi = leggauss(q)
-        rpts = np.stack(
-            np.meshgrid(*([0.5 * xi] * 3), indexing="ij"), -1
-        ).reshape(-1, 3)
+        rpts = np.stack(np.meshgrid(*([0.5 * xi] * 3), indexing="ij"), -1).reshape(-1, 3)  # noqa: E501
         rw = np.prod(np.meshgrid(*([0.5 * wi] * 3), indexing="ij"), 0).ravel()
         ctrs = self.leaf_centers()
-        pts = np.empty((self.n_leaves, q**3, 3), np.float64)
-        wts = np.empty((self.n_leaves, q**3), np.float64)
+        pts, wts = np.empty((self.n_leaves, q**3, 3), np.float64), np.empty((self.n_leaves, q**3), np.float64)  # noqa: E501
         for lv in range(self.nlevels):
             if (idx := np.flatnonzero(self.leaf_levels == lv)).size:
                 b_l = self.box_extent(lv)
@@ -205,9 +153,8 @@ class DistributedOctreeGeometry:
             raise OverflowError(f"refined_level={rl} > {MAX_MORTON_LEVEL_3D}")
         rc = (float(root_center[0]), float(root_center[1]), float(root_center[2]))
         rc_a, ext = np.asarray(rc, np.float64), float(root_extent)
-        def _def_pred(c: np.ndarray) -> np.ndarray:
-            return np.linalg.norm(c - rc_a, axis=1) < (0.42 * ext)
-        pred, orig = refine_predicate or _def_pred, rc_a - 0.5 * ext
+        pred = refine_predicate or (lambda c: np.linalg.norm(c - rc_a, axis=1) < (0.42 * ext))  # noqa: E501
+        orig = rc_a - 0.5 * ext
         leaves = {(bl, ix, iy, iz)
                   for ix, iy, iz in itertools.product(range(1 << bl), repeat=3)}
         for cur in range(bl, rl):
@@ -250,7 +197,6 @@ class DistributedOctreeGeometry:
         cls, leaves: set[tuple[int, int, int, int]], *,
         root_extent: float, root_center: tuple[float, float, float],
     ) -> DistributedOctreeGeometry:
-        """Assemble full per-level Morton hierarchy from a set of leaf tuples."""
         if not leaves:
             raise ValueError("octree leaf set must be non-empty")
         ml = max(lf[0] for lf in leaves)
@@ -297,8 +243,7 @@ class DistributedOctreeGeometry:
         """Convert a ``NativeTreeGeometry`` (3D) into a Morton octree."""
         if int(geom.dim) != 3:
             raise ValueError(f"requires 3D geometry, got dim={geom.dim}")
-        bl = np.asarray(geom.box_levels, np.int32)
-        bc = np.asarray(geom.box_coords, np.int64)
+        bl, bc = np.asarray(geom.box_levels, np.int32), np.asarray(geom.box_coords, np.int64)  # noqa: E501
         leaves = {(int(bl[b]), int(bc[b, 0]), int(bc[b, 1]), int(bc[b, 2]))
                   for b in np.asarray(geom.leaf_box_ids, np.int64).tolist()}
         ext = float(geom.root_extent)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import logging
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
@@ -18,10 +19,12 @@ from volumential._runtime.device import to_host
 from volumential._runtime.traversal import NativeTreeGeometry
 from volumential.fmm.driver._drive import _invoke_wrangler_stage as _call_stage
 from volumential.fmm.driver._helpers import (
+    _CombinedTimingFuture,
     _env_flag_enabled,
     _is_cl_array,
     _require_pyopencl,
 )
+from volumential.fmm.driver._protocols import TimingRecorder
 
 
 if TYPE_CHECKING:
@@ -40,7 +43,6 @@ VALID_NATIVE_TRAVERSAL_MODES: frozenset[str] = frozenset(
 )
 VALID_FMM_TRAVERSAL_MODES = VALID_NATIVE_TRAVERSAL_MODES | {"boxtree"}
 
-
 def validate_traversal_mode(mode: str, *, allow_boxtree: bool = True) -> str:
     """Validate *mode* against allowed FMM traversal mode names."""
     valid = (
@@ -52,7 +54,6 @@ def validate_traversal_mode(mode: str, *, allow_boxtree: bool = True) -> str:
         )
     return mode
 
-
 def _to_host_np(arr: Any, queue: cl.CommandQueue | None = None) -> np.ndarray:
     if isinstance(arr, np.ndarray):
         return arr
@@ -61,7 +62,6 @@ def _to_host_np(arr: Any, queue: cl.CommandQueue | None = None) -> np.ndarray:
     if hasattr(arr, "get"):
         return np.asarray(arr.get(queue) if queue is not None else arr.get())
     return np.asarray(arr)
-
 
 def _tree_to_host(tree: Any, queue: cl.CommandQueue) -> Any:
     from dataclasses import fields as dc_fields, is_dataclass, replace
@@ -79,16 +79,13 @@ def _tree_to_host(tree: Any, queue: cl.CommandQueue) -> Any:
         return replace(
             tree, **{f.name: _c(getattr(tree, f.name)) for f in dc_fields(tree)}
         )
-    get_fn = getattr(tree, "get", None)
-    return get_fn(queue) if callable(get_fn) else tree
-
+    return tree.get(queue) if callable(getattr(tree, "get", None)) else tree
 
 def _to_dev_if_queue(
     arr: np.ndarray, queue: cl.CommandQueue | None
 ) -> np.ndarray | pyopencl.array.Array:
     host = np.ascontiguousarray(arr)
     return host if queue is None else _require_pyopencl()[1].to_device(queue, host)
-
 
 def _array_nbytes(arr: Any) -> int:
     if arr is None:
@@ -99,7 +96,6 @@ def _array_nbytes(arr: Any) -> int:
         return int(nb)
     sz, dt = getattr(arr, "size", None), getattr(arr, "dtype", None)
     return int(sz) * int(np.dtype(dt).itemsize) if (sz is not None and dt) else 0
-
 
 @lru_cache(maxsize=2)
 def _canonical_list2_offsets(dim: int) -> tuple[np.ndarray, np.ndarray]:
@@ -117,7 +113,6 @@ def _canonical_list2_offsets(dim: int) -> tuple[np.ndarray, np.ndarray]:
         lut[idx] = cid
     return np.asarray(offs, dtype=np.int32), lut
 
-
 def _encode_list2_edge_classes(
     box_coords: np.ndarray, tboxes: np.ndarray, sboxes: np.ndarray,
     dim: int, level_class_offset: int,
@@ -129,11 +124,9 @@ def _encode_list2_edge_classes(
     packed = diff[:, 0] + 3
     for ax in range(1, dim):
         packed = packed * 7 + (diff[:, ax] + 3)
-    lids = lut[packed]
-    if np.any(lids < 0):
+    if np.any((lids := lut[packed]) < 0):
         raise ValueError("non-List-2 offset while encoding translation classes")
     return np.ascontiguousarray(lids + np.int32(level_class_offset), np.int32)
-
 
 def _group_boxes_by_level(
     box_ids: np.ndarray, box_levels: np.ndarray, nlevels: int
@@ -147,7 +140,6 @@ def _group_boxes_by_level(
     np.cumsum(np.bincount(levs, minlength=nlevels)[:nlevels], out=starts[1:])
     return sids, starts
 
-
 def _ancestors_mask(
     seed: np.ndarray, geom: NativeTreeGeometry, *, include_seed: bool
 ) -> np.ndarray:
@@ -157,22 +149,20 @@ def _ancestors_mask(
     cur = np.flatnonzero(seed)
     while cur.size > 0:
         ps = np.unique(geom.parent_box_ids[cur[geom.box_levels[cur] > 0]])
-        np_ = ps[~mask[ps]] if ps.size > 0 else ps
-        if np_.size == 0:
+        if (np_ := ps[~mask[ps]] if ps.size > 0 else ps).size == 0:
             break
-        mask[np_] = True
-        cur = np_
+        mask[np_], cur = True, np_
     return mask
-
 
 def _extract_structural_box_lists(
     tree: Any, geom: NativeTreeGeometry, queue: cl.CommandQueue | None
 ) -> dict[str, np.ndarray]:
     nb, b_levs = geom.n_boxes, geom.box_levels
     nlev = int(getattr(tree, "nlevels", geom.n_levels))
-    def _m(a: str, fb: np.ndarray) -> np.ndarray:
-        raw = getattr(tree, a, None)
-        return (_to_host_np(raw, queue)[:nb] > 0) if raw is not None else fb
+    _m = lambda a, fb: (  # noqa: E731
+        (_to_host_np(r, queue)[:nb] > 0) if (r := getattr(tree, a, None)) is not None
+        else fb
+    )
     sm = _m("box_source_counts_nonchild", geom.is_leaf_mask == 1)
     rsc = getattr(tree, "box_source_counts_cumul", None)
     spm = (
@@ -181,18 +171,14 @@ def _extract_structural_box_lists(
     )
     sat = bool(getattr(tree, "sources_are_targets", False))
     tm = sm if sat else _m("box_target_counts_nonchild", geom.is_leaf_mask == 1)
-    if sat:
-        totm = sm | spm
-    else:
-        rtc = getattr(tree, "box_target_counts_cumul", None)
-        totm = (
-            _to_host_np(rtc, queue)[:nb] > 0
-            if rtc is not None else _ancestors_mask(tm, geom, include_seed=True)
-        )
-    def _g(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        return _group_boxes_by_level(
-            np.flatnonzero(m).astype(np.int32), b_levs, nlev
-        )
+    rtc = None if sat else getattr(tree, "box_target_counts_cumul", None)
+    totm = (
+        (sm | spm) if sat else (_to_host_np(rtc, queue)[:nb] > 0)
+        if rtc is not None else _ancestors_mask(tm, geom, include_seed=True)
+    )
+    _g = lambda m: _group_boxes_by_level(  # noqa: E731
+        np.flatnonzero(m).astype(np.int32), b_levs, nlev
+    )
     sb, lss = _g(sm)
     spb, lssp = _g(spm)
     tb, lst = (sb, lss) if sat else _g(tm)
@@ -205,13 +191,13 @@ def _extract_structural_box_lists(
         "level_start_target_or_target_parent_box_nrs": lstotp,
     }
 
-
 def _is_boxtree_style_wrangler(wrangler: Any) -> bool:
-    cls = getattr(sys.modules.get("volumential.fmm.driver"), "ExpansionWranglerInterface", None)  # noqa: E501
+    cls = getattr(
+        sys.modules.get("volumential.fmm.driver"), "ExpansionWranglerInterface", None
+    )
     return not (cls is not None and isinstance(wrangler, cls)) and hasattr(
         wrangler, "tree_indep"
     )
-
 
 def _resolve_wrangler_actx(wrangler: Any, queue: cl.CommandQueue | None) -> Any:
     actx = getattr(wrangler, "_actx", None) or getattr(
@@ -223,14 +209,12 @@ def _resolve_wrangler_actx(wrangler: Any, queue: cl.CommandQueue | None) -> Any:
 
     return PyOpenCLArrayContext(queue)
 
-
 def _is_sumpy_preprocessed_m2l(wrangler: Any) -> bool:
     mt = getattr(getattr(wrangler, "tree_indep", None), "m2l_translation", None)
     return bool(
         mt is not None and getattr(mt, "use_preprocessing", False)
         and getattr(wrangler, "supports_translation_classes", False)
     )
-
 
 def _m2l_work_layout(
     wrangler: Any, n_postproc: int
@@ -242,7 +226,6 @@ def _m2l_work_layout(
         n_postproc // 2 + 1, np.result_type(dt, np.complex64),
         {"m2l_use_real_fft": True}, {"n": n_postproc},
     )
-
 
 def _infer_native_queues(
     plan_or_tree: Any, wrangler: Any, boxtree_style: bool
@@ -269,6 +252,34 @@ def _infer_native_queues(
     )
     return inf_q, (None if is_fmmlib else inf_q), is_fmmlib
 
+def _prepare_native_run(
+    plan_or_tree: Any, wrangler: Any, *, traversal_mode: NativeTraversalMode,
+    out_of_core: bool, ooc_config: Any, max_vram_bytes: int | None,
+    m2l_chunk_boxes: int | None, transform: str, n_rhs_hint: int,
+) -> tuple[bool, Any, bool, Any, Any, TimingRecorder]:
+    from volumential.fmm.native_driver.plan import build_native_fmm_plan
+
+    validate_traversal_mode(traversal_mode, allow_boxtree=False)
+    bt = _is_boxtree_style_wrangler(wrangler)
+    inf_q, plan_q, is_fl = _infer_native_queues(plan_or_tree, wrangler, bt)
+    plan = build_native_fmm_plan(
+        plan_or_tree, traversal_mode=traversal_mode, queue=plan_q,
+        transform=transform, n_rhs_hint=n_rhs_hint, max_vram_bytes=max_vram_bytes,
+        out_of_core=out_of_core, ooc_config=ooc_config,
+        m2l_chunk_boxes=m2l_chunk_boxes,
+    )
+    return bt, inf_q, is_fl, plan, plan.traversal, TimingRecorder()
+
+def _map_rhs_pair(
+    n_rhs: int, fn: Callable[[int], tuple[Any, Any]]
+) -> tuple[list[Any], Any]:
+    res, futs = [], []
+    for k in range(n_rhs):
+        r, f = fn(k)
+        res.append(r)
+        if f is not None:
+            futs.append(f)
+    return res, (_CombinedTimingFuture(futs) if futs else None)
 
 def _make_native_pass_ctx(
     wrangler: Any, native_plan: Any, *, list1_only: bool, n_fields: int,
@@ -286,7 +297,6 @@ def _make_native_pass_ctx(
     )
     return eff_cf, ctx
 
-
 def _active_pde_engine(
     wrangler: Any, adapter: Any, *, boxtree_style: bool
 ) -> Any | None:
@@ -297,7 +307,6 @@ def _active_pde_engine(
         getattr(wrangler, "_pde_conforming_engine", None),
     )
     return eng if (act is not None and eng is not None and act()) else None
-
 
 def _finish_native_stats(
     native_plan: Any, peak_csr: int, ooc_stats: Any, recorder: Any,

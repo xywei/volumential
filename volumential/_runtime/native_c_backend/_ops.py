@@ -55,35 +55,26 @@ def _prepare_out(
 
 @kernel
 def _tc2_ax0(
-    x: Arr[Fin[_b], Fin[_n0], Fin[_n1], _T],
-    mat: Arr[Fin[_m0], Fin[_n0], _T],
+    x: Arr[Fin[_b], Fin[_n0], Fin[_n1], _T], mat: Arr[Fin[_m0], Fin[_n0], _T],
     out: Arr[Fin[_b], Fin[_m0], Fin[_n1], _T],
 ):
-    for bi in out.dom:
-        for o in out.dom[0]:
-            for j in out.dom[0, 0]:
-                out[bi, o, j] = reduce_sum(mat[o, p] * x[bi, p, j] for p in x.dom[0])
+    for bi, o, j in out.dom:
+        out[bi, o, j] = reduce_sum(mat[o, p] * x[bi, p, j] for p in x.dom[0])
 
 
 @kernel
 def _tc2_ax1(
-    x: Arr[Fin[_b], Fin[_m0], Fin[_n1], _T],
-    mat: Arr[Fin[_m1], Fin[_n1], _T],
+    x: Arr[Fin[_b], Fin[_m0], Fin[_n1], _T], mat: Arr[Fin[_m1], Fin[_n1], _T],
     out: Arr[Fin[_b], Fin[_m0], Fin[_m1], _T],
 ):
-    for bi in out.dom:
-        for i in out.dom[0]:
-            for o in out.dom[0, 0]:
-                out[bi, i, o] = reduce_sum(
-                    mat[o, p] * x[bi, i, p] for p in x.dom[0, 0]
-                )
+    for bi, i, o in out.dom:
+        out[bi, i, o] = reduce_sum(mat[o, p] * x[bi, i, p] for p in x.dom[0, 0])
 
 
 @kernel
 def tensor_contract_2d_stage_kernel(
-    x: Arr[Fin[_b], Fin[_n0], Fin[_n1], _T],
-    mat0: Arr[Fin[_m0], Fin[_n0], _T], mat1: Arr[Fin[_m1], Fin[_n1], _T],
-    out: Arr[Fin[_b], Fin[_m0], Fin[_m1], _T],
+    x: Arr[Fin[_b], Fin[_n0], Fin[_n1], _T], mat0: Arr[Fin[_m0], Fin[_n0], _T],
+    mat1: Arr[Fin[_m1], Fin[_n1], _T], out: Arr[Fin[_b], Fin[_m0], Fin[_m1], _T],
 ):
     """Two-stage compiled 2D separable tensor contraction with arena buffer."""
     t1: Arr[Fin[_b], Fin[_m0], Fin[_n1], _T]
@@ -97,13 +88,8 @@ def _tc3_ax0(
     mat: Arr[Fin[_m0], Fin[_n0], _T],
     out: Arr[Fin[_b], Fin[_m0], Fin[_n1], Fin[_n2], _T],
 ):
-    for bi in out.dom:
-        for o in out.dom[0]:
-            for j in out.dom[0, 0]:
-                for k in out.dom[0, 0, 0]:
-                    out[bi, o, j, k] = reduce_sum(
-                        mat[o, p] * x[bi, p, j, k] for p in x.dom[0]
-                    )
+    for bi, o, j, k in out.dom:
+        out[bi, o, j, k] = reduce_sum(mat[o, p] * x[bi, p, j, k] for p in x.dom[0])
 
 
 @kernel
@@ -112,13 +98,10 @@ def _tc3_ax1(
     mat: Arr[Fin[_m1], Fin[_n1], _T],
     out: Arr[Fin[_b], Fin[_m0], Fin[_m1], Fin[_n2], _T],
 ):
-    for bi in out.dom:
-        for i in out.dom[0]:
-            for o in out.dom[0, 0]:
-                for k in out.dom[0, 0, 0]:
-                    out[bi, i, o, k] = reduce_sum(
-                        mat[o, p] * x[bi, i, p, k] for p in x.dom[0, 0]
-                    )
+    for bi, i, o, k in out.dom:
+        out[bi, i, o, k] = reduce_sum(
+            mat[o, p] * x[bi, i, p, k] for p in x.dom[0, 0]
+        )
 
 
 @kernel
@@ -127,13 +110,10 @@ def _tc3_ax2(
     mat: Arr[Fin[_m2], Fin[_n2], _T],
     out: Arr[Fin[_b], Fin[_m0], Fin[_m1], Fin[_m2], _T],
 ):
-    for bi in out.dom:
-        for i in out.dom[0]:
-            for j in out.dom[0, 0]:
-                for o in out.dom[0, 0, 0]:
-                    out[bi, i, j, o] = reduce_sum(
-                        mat[o, p] * x[bi, i, j, p] for p in x.dom[0, 0, 0]
-                    )
+    for bi, i, j, o in out.dom:
+        out[bi, i, j, o] = reduce_sum(
+            mat[o, p] * x[bi, i, j, p] for p in x.dom[0, 0, 0]
+        )
 
 
 @kernel
@@ -165,9 +145,8 @@ def gather_channels_1d_kernel(
     out: Arr[Fin[_n_ch_g], Fin[_n_out_g], _T_gather],
 ):
     """Gather channel-major 1D entries ``out[c, i] = src[c, indices[i]]``."""
-    for c in out.dom:
-        for i in out.dom[c]:
-            out[c, i] = src[c, indices[i]]
+    for c, i in out.dom:
+        out[c, i] = src[c, indices[i]]
 
 
 def _stage_tc_kernel(
@@ -261,14 +240,10 @@ def contract_axis_native_c(
 ) -> np.ndarray:
     """Run 1D contraction ``out[b, o, r] (+)= sum_p mat[o, p] * x[b, p, r]``."""
     xa, ma = np.ascontiguousarray(x), np.ascontiguousarray(mat)
-    if xa.ndim != 3:
-        raise ValueError(f"x must be 3D (outer, n_in, inner), got {xa.shape}")
-    if ma.ndim != 2:
-        raise ValueError(f"mat must be 2D (n_out, n_in), got {ma.shape}")
+    if xa.ndim != 3 or ma.ndim != 2 or ma.shape[1] != xa.shape[1]:
+        raise ValueError(f"incompatible shapes x={xa.shape}, mat={ma.shape}")
     on, ni, inn = xa.shape
-    no, mi = ma.shape
-    if mi != ni:
-        raise ValueError(f"contraction dimension mismatch: x n_in={ni}, mat {mi}")
+    no = ma.shape[0]
     pr = np.result_type(xa.dtype, ma.dtype)
     edt = (
         np.dtype(out.dtype) if out is not None else (
@@ -306,9 +281,7 @@ def tensor_contract_nd_native_c(
     out_ax = tuple(int(m.shape[0]) for m in ms)
     for ax, (m, ni) in enumerate(zip(ms, in_ax, strict=True)):
         if m.ndim != 2 or int(m.shape[1]) != int(ni):
-            raise ValueError(
-                f"factor matrix {ax} shape {m.shape} incompatible with axis {ni}"
-            )
+            raise ValueError(f"factor {ax} shape {m.shape} incompatible with {ni}")
     wdt = np.result_type(xa.dtype, *(m.dtype for m in ms))
     edt = (
         np.dtype(out.dtype) if out is not None
@@ -476,9 +449,8 @@ def gather_leaf_particles_native_c(
         kw: dict[str, Any] = {
             "n_ch": nc, "n_pts": int(sa.shape[1]), "n_q": nq,
             "values": sa, "gather_idx": gi, "out": oa,
+            **({"weights": wa} if wa is not None else {}),
         }
-        if wa is not None:
-            kw["weights"] = wa
         _gather_leaf_particles_native_c_kernel(
             sa.dtype.str, wa is not None, "" if wa is None else wa.dtype.str,
             oa.dtype.str,
@@ -544,9 +516,8 @@ def per_box_unscale_native_c(
     out: np.ndarray | None = None, accumulate: bool = False,
 ) -> np.ndarray:
     """Decode per-box binary16 ``uint16`` bits + scales into ``float32``."""
-    ba, sa = np.ascontiguousarray(bits, np.uint16), np.ascontiguousarray(
-        scales, np.float32
-    )
+    ba = np.ascontiguousarray(bits, np.uint16)
+    sa = np.ascontiguousarray(scales, np.float32)
     oa = _prepare_out(out, ba.shape, np.float32, accumulate=accumulate)
     if oa.size > 0:
         _compiled_op(

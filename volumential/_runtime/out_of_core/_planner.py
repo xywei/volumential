@@ -184,8 +184,11 @@ def plan_subtree_stream(
                 max(req, operator_bytes + math.ceil(usable * (mh * h_bpb) / max_s))
                 if max_s is not None and mh * h_bpb > max_s else req
             )
-            sc = usable * 0.95 / max(1, eff - operator_bytes)
-            nxt = min(cand - 1, max(min_b, math.floor(cand * sc)))
+            nxt = min(
+                cand - 1, max(min_b, math.floor(
+                    cand * usable * 0.95 / max(1, eff - operator_bytes)
+                ))
+            )
             if p2_keep and cand > 1:
                 p2 = 1 << ((cand - 1).bit_length() - 1)
                 if nxt < p2 < cand and p2 >= min_b:
@@ -229,7 +232,7 @@ def plan_subtree_stream(
     else:
         assert isinstance(geom, NativeTreeGeometry) and a_plan is not None
         assert leaf_pos is not None and m_order is not None and m_leaves is not None
-        n_b = geom.n_boxes
+        n_b, z0 = geom.n_boxes, np.empty(0, dtype=np.int32)
         scopes = (
             ("list1", "list2", "list3", "list4")
             if halo_scope == "all" else (halo_scope,)
@@ -239,7 +242,6 @@ def plan_subtree_stream(
         }
         ts = [t for t, _ in pmap.values() if t.size]
         ss = [s for _, s in pmap.values() if s.size]
-        z0 = np.empty(0, dtype=np.int32)
         sc_t = np.concatenate(ts) if len(ts) > 1 else (ts[0] if ts else z0)
         sc_s = np.concatenate(ss) if len(ss) > 1 else (ss[0] if ss else z0)
 
@@ -336,8 +338,9 @@ class TrackedDeviceAllocator:
 
     def release(self, logical_nbytes: int) -> None:
         """Release ``logical_nbytes`` back to the tracked budget."""
-        rem = self.current_bytes - int(logical_nbytes)
-        self.current_bytes = max(self.operator_bytes, rem)
+        self.current_bytes = max(
+            self.operator_bytes, self.current_bytes - int(logical_nbytes)
+        )
 
 
 class HaloLRUCache:
@@ -553,10 +556,9 @@ def remap_chunk_csr_to_local_i32(
     n_owned, n_rows = int(owned.size), int(rp.size) - 1
     if n_owned > INT32_MAX:
         raise OverflowError(f"chunk n_owned={n_owned} exceeds int32 capacity")
-    is_sl = row_slice_is_owned or (
+    if row_slice_is_owned or (
         n_rows == n_owned and n_owned > 0 and int(owned.max()) >= n_rows
-    )
-    if is_sl:
+    ):
         if n_rows != n_owned:
             raise ValueError(f"row_ptr has {n_rows} rows, expected {n_owned}")
         local_rp, nnz = rp - rp[0], int(rp[-1] - rp[0])
@@ -632,8 +634,9 @@ def _box_ids_to_array_selector(
 ) -> np.ndarray | slice:
     if not box_ids.size:
         return np.empty(0, dtype=np.intp)
-    raw = box_ids if box_to_row is None else box_to_row[box_ids]
-    rows = raw.astype(np.intp, copy=False)
+    rows = (box_ids if box_to_row is None else box_to_row[box_ids]).astype(
+        np.intp, copy=False
+    )
     r0, r1 = int(rows[0]), int(rows[-1])
     if rows.size == 1 or (
         r1 - r0 + 1 == rows.size and bool(np.all(rows[1:] == rows[:-1] + 1))
@@ -654,9 +657,8 @@ def create_three_opencl_queues(
         ctx, dev = queue.context, queue.device
         q_c = cl.CommandQueue(ctx, dev, props) if fresh_compute_queue else queue
     elif hasattr(queue, "devices"):
-        ctx, dev, q_c = queue, queue.devices[0], cl.CommandQueue(
-            queue, queue.devices[0], props
-        )
+        ctx, dev = queue, queue.devices[0]
+        q_c = cl.CommandQueue(ctx, dev, props)
     else:
         raise TypeError(f"expected CommandQueue/Context, got {type(queue).__name__}")
     aux = []
@@ -909,18 +911,17 @@ class OutOfCoreSubtreeDriver:
             tw0, mk = clk(), (np.zeros if rz else np.empty)
             for cid, ch in enumerate(p.chunks):
                 t0 = clk()
-                sv, hv = _gather_host(src_values, own[cid]), _gather_host(
-                    src_values, hal[cid]
-                )
+                sv = _gather_host(src_values, own[cid])
+                hv = _gather_host(src_values, hal[cid])
                 t1, ov = clk(), mk((ch.n_owned, *dshape), src_values.dtype)
                 eval_chunk(ch, sv, hv, ov, None, None)
                 t2 = clk()
                 _commit_out(out_arr, own[cid], ov)
                 t3 = clk()
                 th, td = th + sv.nbytes + hv.nbytes, td + ov.nbytes
-                hm, cm, dm = hm + (t1 - t0) * 1e3, cm + (t2 - t1) * 1e3, dm + (
-                    t3 - t2
-                ) * 1e3
+                hm += (t1 - t0) * 1e3
+                cm += (t2 - t1) * 1e3
+                dm += (t3 - t2) * 1e3
             w = (clk() - tw0) * 1e3
             st = StreamRunStats(
                 p.n_chunks, act, th, td, self.allocator.peak_bytes,

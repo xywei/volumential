@@ -40,15 +40,12 @@ def _det3(u, v, w, z):
     vx, vy, vz = v[0] - u[0], v[1] - u[1], v[2] - u[2]
     wx, wy, wz = w[0] - u[0], w[1] - u[1], w[2] - u[2]
     zx, zy, zz = z[0] - u[0], z[1] - u[1], z[2] - u[2]
-    return (
-        vx * (wy * zz - wz * zy) - wx * (vy * zz - vz * zy)
-        + zx * (vy * wz - vz * wy)
-    )
+    return (vx * (wy * zz - wz * zy) - wx * (vy * zz - vz * zy)
+            + zx * (vy * wz - vz * wy))
 
 def _sverts(dim: int, mv, mvi, iel):
-    return tuple(
-        tuple(mv[ax, mvi[iel, k]] for ax in range(dim)) for k in range(dim + 1)
-    )
+    return tuple(tuple(mv[ax, mvi[iel, k]] for ax in range(dim))
+                 for k in range(dim + 1))
 
 def _in_simplex(dim, sp, sid, mv, mvi, iel):
     p = tuple(sp[ax, sid] for ax in range(dim))
@@ -64,10 +61,8 @@ def _in_simplex(dim, sp, sid, mv, mvi, iel):
 
 def _bary1(t, blp, blw, idx, he, den):
     pt = blp[idx]
-    return where(
-        he > 0.0, where(t == pt, 1.0, 0.0),
-        (blw[idx] / where(t == pt, 1.0, t - pt)) / den,
-    )
+    return where(he > 0.0, where(t == pt, 1.0, 0.0),
+                 (blw[idx] / where(t == pt, 1.0, t - pt)) / den)
 
 def _bary_nd(dim, ip, mid, tplt, blp, blw, ma, he, den):
     p = _bary1(tplt[ip, 0], blp, blw, ma[0, mid], he[ip, 0], den[ip, 0])
@@ -113,9 +108,8 @@ def from_meshmode_map(
     for islot in source_element_indices.dom:
         sid, iel = sources_in_element_lists[islot], source_element_indices[islot]
         p = tuple(source_points[ax, sid] for ax in range(dim))
-        vs, dfn = _sverts(dim, mesh_vertices, mesh_vertex_indices, iel), (
-            _det2 if dim == 2 else _det3
-        )
+        vs = _sverts(dim, mesh_vertices, mesh_vertex_indices, iel)
+        dfn = _det2 if dim == 2 else _det3
         det = dfn(*vs)
         lams = [dfn(*(p if j == k else vs[j] for j in range(dim + 1))) / det
                 for k in range(1, dim + 1)]
@@ -163,13 +157,11 @@ def simplex_lookup(
             sid = leaf_sources[ileaf, j]
             if leaf_cands.dom[ileaf].size > 0:
                 result[sid] = reduce_min(
-                    where(
-                        (k < leaf_cand_counts[ileaf]) & _in_simplex(
-                            dim, source_points, sid, mesh_vertices,
-                            mesh_vertex_indices, leaf_cands[ileaf, k],
-                        ),
-                        leaf_cands[ileaf, k], not_found,
-                    ) for k in leaf_cands.dom[ileaf]
+                    where((k < leaf_cand_counts[ileaf]) & _in_simplex(
+                        dim, source_points, sid, mesh_vertices,
+                        mesh_vertex_indices, leaf_cands[ileaf, k]),
+                        leaf_cands[ileaf, k], not_found)
+                    for k in leaf_cands.dom[ileaf]
                 )
 
 @kernel
@@ -199,23 +191,19 @@ def volume_interp_pair(
         pair_valid[ipair] = valid
         for ax in tplt.dom[ipair]:
             tplt[ipair, ax] = (
-                target_coords[ax, tpid] - box_centers[ax, bid]
-            ) / ext + 0.5
+                target_coords[ax, tpid] - box_centers[ax, bid]) / ext + 0.5
         for ax in tplt.dom[ipair]:
             has_exact[ipair, ax] = reduce_sum(
                 where(tplt[ipair, ax] == blpoints[r], 1.0, 0.0) for r in blpoints.dom
             )
             denom[ipair, ax] = reduce_sum(
-                blweights[r] / where(
-                    tplt[ipair, ax] == blpoints[r], 1.0,
-                    tplt[ipair, ax] - blpoints[r],
-                ) for r in blpoints.dom
+                blweights[r] / where(tplt[ipair, ax] == blpoints[r], 1.0,
+                                     tplt[ipair, ax] - blpoints[r])
+                for r in blpoints.dom
             )
         val = reduce_sum(
-            _bary_nd(
-                dim, ipair, mid, tplt, blpoints, blweights,
-                mode_axis, has_exact, denom,
-            ) * potential[box_pot_idx[bid, mid]]
+            _bary_nd(dim, ipair, mid, tplt, blpoints, blweights,
+                     mode_axis, has_exact, denom) * potential[box_pot_idx[bid, mid]]
             for mid in box_pot_idx.dom[bid]
         )
         pair_val[ipair] = where(valid != 0, val, 0.0)
@@ -268,8 +256,7 @@ def remap_box_pot_idx(
 
 @kernel
 def box_extents_from_levels(
-    box_levels: Arr[Fin[n_boxes], T_int],  # noqa: F821
-    root_extent: np.float64,
+    box_levels: Arr[Fin[n_boxes], T_int], root_extent: np.float64,  # noqa: F821
     out: Arr[Fin[n_boxes], np.float64],  # noqa: F821
 ):
     """Compute per-box side lengths ``root_extent * 2**(-box_levels[b])``."""
@@ -293,9 +280,8 @@ def build_tbox_slot_idx(
         v = _slot_valid(box_starts, box_counts, bid, nm, n_sources)
         tbox_valid[ib] = where(v, np.int32(1), np.int32(0))
         for m in tbox_slot_idx.dom[ib]:
-            tbox_slot_idx[ib, m] = where(
-                v, box_starts[bid] + mode_offsets[m], np.int32(0)
-            )
+            tbox_slot_idx[ib, m] = where(v, box_starts[bid] + mode_offsets[m],
+                                         np.int32(0))
 
 @kernel
 def box_mode_match(
@@ -324,23 +310,20 @@ def box_mode_match(
                 sid = tbox_slot_idx[ib, m]
                 for ax in tplt_buf.dom[ib, m]:
                     tplt_buf[ib, m, ax] = (
-                        src_coords[ax, sid] - box_centers[ax, bid]
-                    ) / ext + 0.5
+                        src_coords[ax, sid] - box_centers[ax, bid]) / ext + 0.5
                     min_d_buf[ib, m, ax] = reduce_min(
                         labs(tplt_buf[ib, m, ax] - interp_points_1d[r])
                         for r in interp_points_1d.dom
                     )
                     best_r_buf[ib, m, ax] = reduce_min(
-                        where(
-                            labs(tplt_buf[ib, m, ax] - interp_points_1d[r])
-                            <= min_d_buf[ib, m, ax], r, qo,
-                        ) for r in interp_points_1d.dom
+                        where(labs(tplt_buf[ib, m, ax] - interp_points_1d[r])
+                              <= min_d_buf[ib, m, ax], r, qo)
+                        for r in interp_points_1d.dom
                     )
                 mid, ok = best_r_buf[ib, m, 0], min_d_buf[ib, m, 0] <= tol
                 for ax in range(1, dim):
-                    mid, ok = mid * qo + best_r_buf[ib, m, ax], (
-                        ok & (min_d_buf[ib, m, ax] <= tol)
-                    )
+                    mid, ok = (mid * qo + best_r_buf[ib, m, ax],
+                               ok & (min_d_buf[ib, m, ax] <= tol))
                 box_mode_ids[ib, m] = where(v, mid, m)
                 box_unmatched[ib, m] = where(v & ok, 0, where(v, 1, 0))
 
@@ -366,21 +349,16 @@ def box_mode_invert(
 def _s1d(kern: Any, loop_name: str, default_wg: int = 64):
     @lru_cache(maxsize=16)
     def _sc(transform_kind: str = "cpu", wg_size: int = default_wg) -> Schedule:
-        return parallel_1d(
-            kern, getattr(kern, loop_name), transform_kind, wg_size, allow_auto=False
-        )
-
+        return parallel_1d(kern, getattr(kern, loop_name), transform_kind,
+                           wg_size, allow_auto=False)
     _sc.__doc__ = f"Build a checked OpenCL schedule for ``{kern.term.name}``."
     return _sc
 
-def _sdim(
-    kern: Any, loop_name: str, valid_dims: tuple[int, ...],
-    default_wg: int = 64, contracts: tuple[tuple[str, Any], ...] = (),
-):
+def _sdim(kern: Any, loop_name: str, valid_dims: tuple[int, ...],
+          default_wg: int = 64, contracts: tuple[tuple[str, Any], ...] = ()):
     @lru_cache(maxsize=16)
-    def _sc(
-        dim: int, transform_kind: str = "cpu", wg_size: int = default_wg
-    ) -> Schedule:
+    def _sc(dim: int, transform_kind: str = "cpu",
+            wg_size: int = default_wg) -> Schedule:
         if dim not in valid_dims:
             raise NotImplementedError(f"unsupported dimension {dim}")
         k = kern.specialize(dim=int(dim))
@@ -388,11 +366,8 @@ def _sdim(
         if base is not None:
             for attr, fn in contracts:
                 base = base.contract(getattr(k, attr), fn, memory="private")
-        return parallel_1d(
-            k, getattr(k, loop_name), transform_kind, wg_size,
-            base=base, allow_auto=False,
-        )
-
+        return parallel_1d(k, getattr(k, loop_name), transform_kind, wg_size,
+                           base=base, allow_auto=False)
     _sc.__doc__ = f"Build a checked OpenCL schedule for ``{kern.term.name}``."
     return _sc
 
@@ -401,9 +376,8 @@ from_meshmode_map_schedule = _sdim(from_meshmode_map, "islot", (2, 3), 128)
 from_meshmode_basis_schedule = _sdim(from_meshmode_basis, "islot", (2, 3), 128)
 simplex_lookup_schedule = _sdim(simplex_lookup, "ileaf", (2, 3), 64)
 volume_interp_pair_schedule = _sdim(
-    volume_interp_pair, "ipair", (1, 2, 3), 64, contracts=tuple(
-        (n, lambda ipair, ax: ax) for n in ("tplt", "denom", "has_exact")
-    ),
+    volume_interp_pair, "ipair", (1, 2, 3), 64,
+    contracts=tuple((n, lambda i, ax: ax) for n in ("tplt", "denom", "has_exact")),
 )
 volume_interp_reduce_schedule = _s1d(volume_interp_reduce, "tpid", 64)
 build_box_slot_idx_schedule = _s1d(build_box_slot_idx, "b", 64)
@@ -411,8 +385,8 @@ remap_box_pot_idx_schedule = _s1d(remap_box_pot_idx, "b", 64)
 box_extents_from_levels_schedule = _s1d(box_extents_from_levels, "b", 64)
 build_tbox_slot_idx_schedule = _s1d(build_tbox_slot_idx, "ib", 64)
 box_mode_match_schedule = _sdim(
-    box_mode_match, "ib", (1, 2, 3), 64, contracts=tuple(
-        (n, lambda ib, m, ax: ax) for n in ("tplt_buf", "min_d_buf", "best_r_buf")
-    ),
+    box_mode_match, "ib", (1, 2, 3), 64,
+    contracts=tuple((n, lambda ib, m, ax: ax)
+                    for n in ("tplt_buf", "min_d_buf", "best_r_buf")),
 )
 box_mode_invert_schedule = _s1d(box_mode_invert, "ib", 64)

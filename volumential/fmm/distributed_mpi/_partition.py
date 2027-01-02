@@ -8,9 +8,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from volumential._runtime.traversal import _list2_offset_table
 from volumential.fmm.distributed_mpi._octree import (
     DistributedOctreeGeometry,
-    _list2_offsets_by_parity_3d,
     encode_morton_3d,
 )
 
@@ -22,7 +22,6 @@ _Buckets = tuple[
 def _partition_contiguous_ranges(
     n_items: int, comm_size: int, *, brick_size: int = 1
 ) -> tuple[tuple[int, int], ...]:
-    """Partition ``[0, n_items)`` into *comm_size* balanced contiguous ranges."""
     n, p, bs = int(n_items), int(comm_size), max(1, int(brick_size))
     if p < 1:
         raise ValueError(f"comm_size must be >= 1, got {comm_size!r}")
@@ -40,7 +39,6 @@ def _partition_contiguous_ranges(
 def _verify_ranges(
     ranges: tuple[tuple[int, int], ...], total: int, comm_size: int, label: str
 ) -> None:
-    """Verify *ranges* partition ``[0, total)`` across *comm_size* ranks."""
     if len(ranges) != comm_size:
         raise ValueError(f"{label} length {len(ranges)} != {comm_size}")
     cur = 0
@@ -54,13 +52,13 @@ def _verify_ranges(
 def _find_owner(
     ranges: tuple[tuple[int, int], ...], idx: int, total: int, label: str
 ) -> int:
-    """Return the unique rank owning *idx* in contiguous *ranges*."""
     if not (0 <= idx < total):
         raise IndexError(f"{label} {idx} out of range [0, {total})")
     for r, (lo, hi) in enumerate(ranges):
         if lo <= idx < hi:
             return r
     raise RuntimeError(f"unowned {label} {idx}")
+
 
 @dataclass(frozen=True)
 class MortonBrickPartition:
@@ -96,8 +94,10 @@ class MortonBrickPartition:
             if sk.size == 0 or kl.size == 0:
                 lv_r.append(tuple((0, 0) for _ in range(p)))
                 continue
-            pos = np.searchsorted(sk, kl << (3 * (ml - lv)), "right") - 1
-            owners = sr[np.clip(pos, 0, sk.size - 1)]
+            owners = sr[np.clip(
+                np.searchsorted(sk, kl << (3 * (ml - lv)), "right") - 1,
+                0, sk.size - 1,
+            )]
             rl, cur = [], 0
             for r in range(p):
                 end = max(int(np.searchsorted(owners, r, "right")), cur)
@@ -133,13 +133,16 @@ class MortonBrickPartition:
     def owner_of(self, level: int, box_pos: int) -> int:
         """Return the unique owner rank of level-*level* box position *box_pos*."""
         lv = int(level)
-        return _find_owner(self.rank_box_ranges[lv], int(box_pos),
-                           self.geometry.n_boxes_at_level(lv), f"L={lv}")
+        return _find_owner(
+            self.rank_box_ranges[lv], int(box_pos),
+            self.geometry.n_boxes_at_level(lv), f"L={lv}",
+        )
 
     def leaf_owner_of(self, leaf_idx: int) -> int:
         """Return the unique owner rank of global leaf index *leaf_idx*."""
-        return _find_owner(self.rank_leaf_ranges, int(leaf_idx),
-                           self.geometry.n_leaves, "leaf")
+        return _find_owner(
+            self.rank_leaf_ranges, int(leaf_idx), self.geometry.n_leaves, "leaf"
+        )
 
     def list2_collar(self, level: int, rank: int) -> np.ndarray:
         """Return sorted remote level-*level* boxes in *rank*'s List-2 collar."""
@@ -152,17 +155,16 @@ class MortonBrickPartition:
 
     def list1_collar(self, rank: int) -> np.ndarray:
         """Return sorted remote global leaf indices in *rank*'s List-1 collar."""
-        r = int(rank)
-        lo, hi = self.owned_leaf_range(r)
+        lo, hi = self.owned_leaf_range(int(rank))
         if lo >= hi:
             return np.empty(0, np.int32)
-        src = _query_rank_list1_pairs(self, r)[3]
+        src = _query_rank_list1_pairs(self, int(rank))[3]
         return np.unique(src).astype(np.int32) if src.size else src
+
 
 def _lookup_morton_positions(
     sorted_keys: np.ndarray, query_keys: np.ndarray
 ) -> np.ndarray:
-    """Return index in *sorted_keys* for each *query_keys*, or ``-1`` if absent."""
     out = np.full(query_keys.size, -1, np.int32)
     if sorted_keys.size == 0 or query_keys.size == 0:
         return out
@@ -176,7 +178,6 @@ def _lookup_morton_positions(
 def _append_split(
     t_arr: np.ndarray, s_arr: np.ndarray, lo: int, hi: int, b: _Buckets
 ) -> None:
-    """Split ``(t, s)`` pairs into interior ``[lo, hi)`` and boundary buckets."""
     is_int = (s_arr >= lo) & (s_arr < hi)
     if np.any(is_int):
         b[0].append(t_arr[is_int])
@@ -188,15 +189,15 @@ def _append_split(
 def _query_rank_list2_pairs(
     partition: MortonBrickPartition, level: int, rank: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Query all same-level List-2 pairs for owned targets on *rank* at *level*."""
     geom, empty = partition.geometry, np.empty(0, np.int32)
     lo, hi = partition.owned_range(level, rank)
     if level < 2 or lo >= hi:
         return empty, empty, empty, empty
     kl, tc = geom.level_morton_keys[level], geom.level_coords[level][lo:hi]
-    n_side, off_tbl = 1 << level, _list2_offsets_by_parity_3d()
-    t_par = ((tc[:, 0] & 1) | ((tc[:, 1] & 1) << 1)
-             | ((tc[:, 2] & 1) << 2)).astype(np.int32)
+    n_side, off_tbl = 1 << level, _list2_offset_table(3).astype(np.int64)
+    t_par = (
+        (tc[:, 0] & 1) | ((tc[:, 1] & 1) << 1) | ((tc[:, 2] & 1) << 2)
+    ).astype(np.int32)
     is_u = geom.is_uniform or (kl.size == (1 << (3 * level)))
     buckets: _Buckets = ([], [], [], [])
     for pidx in range(8):
@@ -217,7 +218,6 @@ def _query_rank_list2_pairs(
 def _query_rank_list1_pairs(
     partition: MortonBrickPartition, rank: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Query exact List-1 touching leaf pairs (dlev in {-1, 0, +1}) on *rank*."""
     geom, empty = partition.geometry, np.empty(0, np.int32)
     lo, hi = partition.owned_leaf_range(rank)
     if lo >= hi:
@@ -232,10 +232,8 @@ def _query_rank_list1_pairs(
         else:
             lf_k.append(np.empty(0, np.int64))
             lf_g.append(empty)
-
     p3 = list(itertools.product((-1, 0, 1), repeat=3))
-    same_o = np.asarray(p3, np.int64)
-    crs_o = np.asarray([o for o in p3 if any(o)], np.int64)
+    same_o, crs_o = np.asarray(p3, np.int64), np.asarray([o for o in p3 if any(o)], np.int64)  # noqa: E501
     fin_o = np.asarray([o for o in itertools.product((-1, 0, 1, 2), repeat=3)
                         if not all(0 <= v <= 1 for v in o)], np.int64)
     buckets: _Buckets = ([], [], [], [])
@@ -262,7 +260,6 @@ def _query_rank_list1_pairs(
             _probe(loc, cc, in_b & np.all(touch, axis=2), lv - 1)
         if lv + 1 < geom.nlevels and lf_k[lv + 1].size:
             cf = (2 * tc)[:, None, :] + fin_o[None, :, :]
-            in_f = np.all((cf >= 0) & (cf < (1 << (lv + 1))), axis=2)
-            _probe(loc, cf, in_f, lv + 1)
+            _probe(loc, cf, np.all((cf >= 0) & (cf < (1 << (lv + 1))), axis=2), lv + 1)  # noqa: E501
     res = tuple(np.concatenate(x) if x else empty for x in buckets)
     return res  # type: ignore[return-value]

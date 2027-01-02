@@ -27,59 +27,42 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DMK_EPS = 1e-9
 _FMM_ORDER_BACKENDS = frozenset({"auto", "sumpy", "fmmlib"})
 _DMK_EPS_BACKENDS = frozenset({
-    "dmk", "box_dmk", "flatiron", "pydmk",
-    "flatiron_pdmk", "flatiron_bdmk", "bdmk",
+    "dmk", "box_dmk", "flatiron", "pydmk", "flatiron_pdmk", "flatiron_bdmk", "bdmk",
 })
 _SUPPORTED_BACKENDS = _FMM_ORDER_BACKENDS | _DMK_EPS_BACKENDS
-_SUMPY_EK = frozenset({
-    "expansion_factory", "list1_extra_kwargs", "list4_upsampling",
-    "list4_precompute", "potential_kind",
-})
-_PYDMK_EK = frozenset({
-    "eval_path", "gpu_device_id", "reuse_tree", "tree_api",
-    "rescale_to_unit_box", "backend", "backend_scale",
-})
+_SUMPY_EK = frozenset({"expansion_factory", "list1_extra_kwargs",
+                       "list4_upsampling", "list4_precompute", "potential_kind"})
+_PYDMK_EK = frozenset({"eval_path", "gpu_device_id", "reuse_tree", "tree_api",
+                       "rescale_to_unit_box", "backend", "backend_scale"})
 _BDMK_EK = frozenset({"lib_path", "backend", "backend_scale", "ipoly"})
 _BACKEND_EXTRA_KWARGS: dict[str, frozenset[str]] = {
     "auto": _SUMPY_EK, "sumpy": _SUMPY_EK,
     "fmmlib": frozenset({"expansion_factory"}),
-    "flatiron": frozenset({"backend", "backend_scale"}),
-    "dmk": frozenset(), "box_dmk": frozenset(),
-    "pydmk": _PYDMK_EK, "flatiron_pdmk": _PYDMK_EK,
+    "flatiron": frozenset({"backend", "backend_scale"}), "dmk": frozenset(),
+    "box_dmk": frozenset(), "pydmk": _PYDMK_EK, "flatiron_pdmk": _PYDMK_EK,
     "flatiron_bdmk": _BDMK_EK, "bdmk": _BDMK_EK,
 }
 _AXIS_SUFFIXES = ("Dx", "Dy", "Dz")
 
-def _extract_real_kernel_param(
-    scalar_args: Mapping[str, Any], pname: str, err: str,
-    real_desc: str = "real positive",
-) -> float:
-    if pname not in scalar_args:
+def _extract_real_kernel_param(sargs, pname: str, err: str,
+                               real_desc: str = "real positive") -> float:
+    if pname not in sargs:
         raise ValueError(f"Missing kernel argument {pname!r} for {err}")
-    v = scalar_args[pname]
+    v = sargs[pname]
     if isinstance(v, (complex, np.complexfloating)):
         if abs(v.imag) > 1e-14 * max(1.0, abs(v.real)):
             raise ValueError(f"{err} requires {real_desc} {pname}, got {v!r}")
         return float(v.real)
     return float(v)
 
-def _extract_windowed_parameter(
-    scalar_args: Mapping[str, Any], pname: str, family: str
-) -> float | complex:
-    err, val = f"Windowed RKE {family} table assembly", scalar_args.get(pname)
-    v: Any = val
-    if (
-        family == "Helmholtz"
-        and isinstance(v, (complex, np.complexfloating))
-        and abs(v.imag) > 1e-14 * max(1.0, abs(v.real))
-    ):
+def _extract_windowed_parameter(sargs, pname: str, fam: str) -> float | complex:
+    err, v = f"Windowed RKE {fam} table assembly", sargs.get(pname)
+    if (fam == "Helmholtz" and isinstance(v, (complex, np.complexfloating))
+            and abs(v.imag) > 1e-14 * max(1.0, abs(v.real))):
         if v.imag < 0.0:
-            raise ValueError(
-                f"{err} requires a wavenumber {pname} whose "
-                f"imaginary part is not negative, got {v!r}"
-            )
+            raise ValueError(f"{err} requires Im({pname}) >= 0, got {v!r}")
         return complex(v)
-    return _extract_real_kernel_param(scalar_args, pname, err)
+    return _extract_real_kernel_param(sargs, pname, err)
 
 def _default_table_cache_dir() -> str:
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
@@ -106,32 +89,23 @@ def create_array_context(
         PyOpenCLArrayContext as PytentialPyOpenCLArrayContext,
     )
 
+    pe = cl.command_queue_properties.PROFILING_ENABLE
     if queue is None:
-        props = cl.command_queue_properties.PROFILING_ENABLE if profiling else 0
+        props = pe if profiling else 0
         queue = cl.CommandQueue(create_fp64_context(), properties=props)  # pyright: ignore[reportArgumentType]
     else:
         if not device_supports_fp64(queue.device):
             dn = getattr(queue.device, "name", repr(queue.device))
-            raise RuntimeError(
-                f"create_array_context requires an fp64-capable OpenCL device, "
-                f"but queue device {dn!r} does not support cl_khr_fp64."
-            )
-        if profiling and not (
-            queue.properties & cl.command_queue_properties.PROFILING_ENABLE
-        ):
-            raise ValueError(
-                "profiling=True requires a command queue created with "
-                "pyopencl.command_queue_properties.PROFILING_ENABLE"
-            )
+            raise RuntimeError(f"create_array_context requires fp64; {dn!r}")
+        if profiling and not (queue.properties & pe):
+            raise ValueError("profiling=True requires PROFILING_ENABLE on queue")
     return PytentialPyOpenCLArrayContext(queue)
 
 def _scalar_kernel_arg_value(val: Any) -> Any:
-    if isinstance(val, cla.Array):
-        arr = val.get()
-        return arr.item() if arr.ndim == 0 or arr.size == 1 else arr
-    if isinstance(val, np.ndarray):
-        return val.item() if val.ndim == 0 or val.size == 1 else val
-    return val
+    a = val.get() if isinstance(val, cla.Array) else val
+    if isinstance(a, np.ndarray):
+        return a.item() if a.ndim == 0 or a.size == 1 else a
+    return a
 
 def _freeze_cache_key_value(val: Any) -> Hashable:
     s = _scalar_kernel_arg_value(val)
@@ -146,9 +120,8 @@ def _freeze_cache_key_value(val: Any) -> Hashable:
     if isinstance(s, (tuple, list)):
         return (type(s).__name__, tuple(_freeze_cache_key_value(x) for x in s))
     if isinstance(s, (frozenset, set)):
-        return ("set", tuple(sorted(
-            (_freeze_cache_key_value(x) for x in s), key=repr
-        )))
+        return ("set", tuple(sorted((_freeze_cache_key_value(x) for x in s),
+                                    key=repr)))
     try:
         hash(s)
     except TypeError:
@@ -159,9 +132,8 @@ def _generic_table_cache_name(knl: Kernel, sargs: Mapping[str, Any]) -> str:
     base = repr(knl)
     if not sargs:
         return base
-    p = ",".join(
-        f"{k}={_freeze_cache_key_value(v)!r}" for k, v in sorted(sargs.items())
-    )
+    p = ",".join(f"{k}={_freeze_cache_key_value(v)!r}"
+                 for k, v in sorted(sargs.items()))
     return f"{base}[{p}]"
 
 def _classify_sumpy_kernel(knl: Kernel) -> tuple[str | None, int, str | None]:
@@ -179,10 +151,8 @@ def _classify_sumpy_kernel(knl: Kernel) -> tuple[str | None, int, str | None]:
         deriv, inner = _AXIS_SUFFIXES[int(inner.axis)], inner.inner_kernel
     elif isinstance(inner, AxisSourceDerivative):
         deriv, inner = f"Src{_AXIS_SUFFIXES[int(inner.axis)]}", inner.inner_kernel
-    for cls_t, name in (
-        (LaplaceKernel, "Laplace"), (HelmholtzKernel, "Helmholtz"),
-        (YukawaKernel, "Yukawa"), (BiharmonicKernel, "Biharmonic"),
-    ):
+    for cls_t, name in ((LaplaceKernel, "Laplace"), (HelmholtzKernel, "Helmholtz"),
+                        (YukawaKernel, "Yukawa"), (BiharmonicKernel, "Biharmonic")):
         if isinstance(inner, cls_t):
             return name, int(inner.dim), deriv
     return None, int(knl.dim), deriv
@@ -201,23 +171,12 @@ def _to_dmk_kernel(knl: Kernel, kernel_args: Mapping[str, Any]):
     if isinstance(knl, HelmholtzKernel):
         kv = _scalar_kernel_arg_value(kernel_args[knl.helmholtz_k_name])
         kc = complex(kv)
-        if not (math.isfinite(kc.real) and math.isfinite(kc.imag)):
-            raise ValueError(
-                f"HelmholtzDMKKernel requires a finite real positive wavenumber k; "
-                f"got k={kv!r}."
-            )
-        if kc.imag != 0.0:
-            raise ValueError(
-                "HelmholtzDMKKernel only supports real positive wavenumbers "
-                f"(zero imaginary part); got k={kv!r}."
-            )
+        if not (math.isfinite(kc.real) and math.isfinite(kc.imag)) or kc.imag != 0.0:
+            raise ValueError(f"HelmholtzDMKKernel needs finite real k; got {kv!r}")
         return HelmholtzDMKKernel(int(knl.dim), k=float(kc.real))
     if isinstance(knl, YukawaKernel):
         lam = float(np.real(_scalar_kernel_arg_value(
             kernel_args[knl.yukawa_lambda_name]
         )))
         return YukawaDMKKernel(int(knl.dim), lam=lam)
-    raise ValueError(
-        f"DMK backend supports scalar Laplace, Helmholtz, and Yukawa kernels "
-        f"(got {knl!r})."
-    )
+    raise ValueError(f"DMK supports Laplace/Helmholtz/Yukawa (got {knl!r}).")

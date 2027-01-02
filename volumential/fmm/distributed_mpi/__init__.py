@@ -50,12 +50,10 @@ __all__ = [
     "decode_morton_3d", "encode_morton_3d", "has_loopty_mpi", "has_mpi4py",
     "verify_symmetric_collars",
 ]
-
 for _name in __all__:
-    _obj = globals().get(_name)
-    if _obj is not None and getattr(_obj, "__module__", "").startswith(
-        f"{__name__}."
-    ):
+    if (_obj := globals().get(_name)) is not None and getattr(
+        _obj, "__module__", ""
+    ).startswith(f"{__name__}."):
         with contextlib.suppress(AttributeError, TypeError):
             _obj.__module__ = __name__
-del _name, _obj
+del _name, _obj, contextlib

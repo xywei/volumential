@@ -43,17 +43,14 @@ class FPNDSumpyTreeIndependentDataForWrangler(
                 source_kernels = expn_sk
         owns_q = queue is None
         queue = cl.CommandQueue(cl_context) if queue is None else queue
-        skw: dict[str, Any] = {
-            "target_kernels": target_kernels, "exclude_self": exclude_self,
-            "strength_usage": strength_usage, "source_kernels": source_kernels,
-            **({"use_rscale": use_rscale} if use_rscale is not None else {}),
-        }
         super().__init__(
             PyOpenCLArrayContext(queue), multipole_expansion_factory,
-            local_expansion_factory, **skw,
+            local_expansion_factory, target_kernels=target_kernels,
+            exclude_self=exclude_self, strength_usage=strength_usage,
+            source_kernels=source_kernels,
+            **({"use_rscale": use_rscale} if use_rscale is not None else {}),
         )
-        self.expansion_source_kernels = expn_sk
-        self._owns_private_queue = owns_q
+        self.expansion_source_kernels, self._owns_private_queue = expn_sk, owns_q
         self._context_clones: OrderedDict[cl.Context, Any] = OrderedDict()
         self._fft_backend_cache: dict[tuple[Any, ...], Any] = {}
         self._loopy_fft_executor_cache: dict[tuple[Any, ...], Any] = {}
@@ -102,14 +99,12 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             from sumpy.tools import get_opencl_fft_app
 
             fn: Any = get_opencl_fft_app
-            if "backend" in inspect.signature(fn).parameters:
-                app = fn(
-                    actx, shape=shape, dtype=dt, inverse=bool(inverse),
-                    backend=backend,
-                )
-            else:
-                app = fn(actx, shape, dt, bool(inverse))
-            self._vkfft_app_cache[key] = app
+            app = self._vkfft_app_cache[key] = (
+                fn(actx, shape=shape, dtype=dt, inverse=bool(inverse),
+                   backend=backend)
+                if "backend" in inspect.signature(fn).parameters
+                else fn(actx, shape, dt, bool(inverse))
+            )
         return app
 
     @memoize_method
@@ -128,24 +123,21 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             return self
         if sq is not None and sq.context == queue.context:
             if getattr(self, "_owns_private_queue", False):
-                self._setup_actx = PyOpenCLArrayContext(queue)
-                self._owns_private_queue = False
+                self._setup_actx, self._owns_private_queue = (
+                    PyOpenCLArrayContext(queue), False
+                )
             return self
         ctx = queue.context
         if (c := self._context_clones.get(ctx)) is not None:
             self._context_clones.move_to_end(ctx)
             return c
-        kw: dict[str, Any] = {
-            "exclude_self": self.exclude_self, "strength_usage": self.strength_usage,
-            "source_kernels": self.source_kernels, "queue": queue,
-            **(
-                {"use_rscale": ur}
-                if (ur := getattr(self, "use_rscale", None)) is not None else {}
-            ),
-        }
         clone = type(self)(
             ctx, self.multipole_expansion_factory, self.local_expansion_factory,
-            self.target_kernels, **kw,
+            self.target_kernels, exclude_self=self.exclude_self,
+            strength_usage=self.strength_usage, source_kernels=self.source_kernels,
+            queue=queue,
+            **({"use_rscale": ur}
+               if (ur := getattr(self, "use_rscale", None)) is not None else {}),
         )
         self._context_clones[ctx] = clone
         self._context_clones.move_to_end(ctx)
@@ -167,27 +159,23 @@ class FPNDSumpyTreeIndependentDataForWrangler(
             self_extra_kwargs=self_extra_kwargs, **kwargs,
         )
 
+    def _p2e(self, cls_name: str, expn: Any, name: str):
+        from sumpy import p2e
+
+        return getattr(p2e, cls_name)(
+            kernels=self.expansion_source_kernels, expansion=expn,
+            strength_usage=self.strength_usage, name=name,
+        )
+
     @memoize_method
     def p2m(self, tgt_order: int):
         """Return :mod:`sumpy`'s point-to-multipole translation for *tgt_order*."""
-        from sumpy.p2e import P2EFromSingleBox
-
-        return P2EFromSingleBox(
-            kernels=self.expansion_source_kernels,
-            expansion=self.multipole_expansion(tgt_order),
-            strength_usage=self.strength_usage, name="p2m",
-        )
+        return self._p2e("P2EFromSingleBox", self.multipole_expansion(tgt_order), "p2m")  # noqa: E501
 
     @memoize_method
     def p2l(self, tgt_order: int):
         """Return :mod:`sumpy`'s point-to-local translation for *tgt_order*."""
-        from sumpy.p2e import P2EFromCSR
-
-        return P2EFromCSR(
-            kernels=self.expansion_source_kernels,
-            expansion=self.local_expansion(tgt_order),
-            strength_usage=self.strength_usage, name="p2l",
-        )
+        return self._p2e("P2EFromCSR", self.local_expansion(tgt_order), "p2l")
 
 
 class FPNDTreeIndependentDataForWrangler(FPNDSumpyTreeIndependentDataForWrangler):

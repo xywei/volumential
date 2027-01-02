@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Layer-0 OpenCL device, array, event, context, and timing helpers.
-
-This module contains zero FMM, DMK, or near-field table logic so that every
-layer of :mod:`volumential` (wranglers, DMK, and examples) can share one
-canonical set of OpenCL runtime utilities without circular imports.
-"""
+"""Layer-0 OpenCL device, array, event, context, weak-cache, and timing helpers."""
 
 from __future__ import annotations
 
@@ -17,10 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from volumential._runtime._weak_cache import (
-    queue_identity_token,
-    weak_object_token,
-)
+from volumential._runtime._weak_cache import queue_identity_token, weak_object_token
 
 
 if TYPE_CHECKING:
@@ -32,8 +24,7 @@ class _MissingOptionalModule:
     """Lazy placeholder that raises an actionable ImportError when accessed."""
 
     def __init__(self, package: str, extra: str) -> None:
-        self._package = package
-        self._extra = extra
+        self._package, self._extra = package, extra
 
     def __getattr__(self, name: str) -> Any:
         raise ImportError(
@@ -53,24 +44,13 @@ except ImportError:
     _CL_ARRAY_TYPE: tuple[type, ...] | type = ()
 else:
     _HAS_PYOPENCL = True
-    cl = _cl_mod
-    cla = _cla_mod
-    _CL_ARRAY_TYPE = _cla_mod.Array
-
+    cl, cla, _CL_ARRAY_TYPE = _cl_mod, _cla_mod, _cla_mod.Array
 
 DEFAULT_GPU_WG_SIZE = 64
 
 
-# {{{ Device / host array transfers and contiguity helpers
-
-
 def to_host(queue: cl.CommandQueue | None, ary: Any) -> np.ndarray:
-    """Return *ary* as a NumPy array on the host.
-
-    If *ary* is a :class:`pyopencl.array.Array` (or array-like exposing
-    ``.get``), copies it to host via *queue* (or the array's own queue when
-    *queue* is ``None``). Otherwise returns ``np.asarray(ary)``.
-    """
+    """Return *ary* as a host :class:`numpy.ndarray`."""
     if isinstance(ary, _CL_ARRAY_TYPE):
         return np.asarray(ary.get(queue=queue))
     if hasattr(ary, "with_queue") and queue is not None:
@@ -84,42 +64,33 @@ def to_host(queue: cl.CommandQueue | None, ary: Any) -> np.ndarray:
 
 
 def to_device(
-    queue: cl.CommandQueue,
-    ary: Any,
-    *,
-    dtype: np.dtype | type | None = None,
-    contiguous: bool = True,
+    queue: cl.CommandQueue, ary: Any, *,
+    dtype: np.dtype | type | None = None, contiguous: bool = True,
 ) -> pyopencl.array.Array:
-    """Ensure *ary* resides on *queue*'s OpenCL device.
-
-    If *ary* is already a :class:`pyopencl.array.Array`, returns it without
-    copying when *dtype* and contiguity already match.
-    """
+    """Ensure *ary* resides on *queue*'s OpenCL device."""
     if isinstance(ary, _CL_ARRAY_TYPE):
         if ary.context != queue.context:
             host = np.asarray(ary.get(queue=ary.queue), dtype=dtype)
-            if contiguous:
-                host = np.ascontiguousarray(host)
-            return cla.to_device(queue, host)
-        arr = ary
-        if dtype is not None and np.dtype(arr.dtype) != np.dtype(dtype):
-            arr = arr.astype(np.dtype(dtype), queue=queue)
-        if contiguous and not arr.flags.c_contiguous:
-            arr = ensure_contiguous_device(queue, arr)
-        return arr
+            return cla.to_device(
+                queue, np.ascontiguousarray(host) if contiguous else host
+            )
+        arr = (
+            ary.astype(np.dtype(dtype), queue=queue)
+            if dtype is not None and np.dtype(ary.dtype) != np.dtype(dtype)
+            else ary
+        )
+        return (
+            ensure_contiguous_device(queue, arr)
+            if contiguous and not arr.flags.c_contiguous else arr
+        )
     host = np.asarray(ary, dtype=dtype)
-    if contiguous:
-        host = np.ascontiguousarray(host)
-    return cla.to_device(queue, host)
+    return cla.to_device(queue, np.ascontiguousarray(host) if contiguous else host)
 
 
 def require_cl_array(
-    ary: Any,
-    name: str = "array",
-    *,
-    contiguous: bool = False,
+    ary: Any, name: str = "array", *, contiguous: bool = False
 ) -> pyopencl.array.Array:
-    """Validate that *ary* is a :class:`pyopencl.array.Array` (optionally C-contiguous)."""
+    """Validate that *ary* is a :class:`pyopencl.array.Array`."""
     if not _HAS_PYOPENCL:
         raise ImportError(
             "Optional dependency 'pyopencl' is required for OpenCL/GPU arrays. "
@@ -135,9 +106,7 @@ def require_cl_array(
 
 
 def ensure_contiguous_device(
-    queue: cl.CommandQueue,
-    arr: pyopencl.array.Array | np.ndarray,
-    *,
+    queue: cl.CommandQueue, arr: pyopencl.array.Array | np.ndarray, *,
     wait_for: Sequence[cl.Event] | None = None,
 ) -> pyopencl.array.Array:
     """Return *arr* as a C-contiguous device array, preserving offset views."""
@@ -152,8 +121,7 @@ def ensure_contiguous_device(
         if arr.ndim == 2:
             from volumential._runtime.tensor_ops import copy_2d_contiguous
 
-            out, _ = copy_2d_contiguous(queue, arr, wait_for=wait_for)
-            return out
+            return copy_2d_contiguous(queue, arr, wait_for=wait_for)[0]
         if wait_for:
             cl.wait_for_events(list(wait_for))
         return cla.to_device(queue, np.ascontiguousarray(arr.get(queue=queue)))
@@ -170,27 +138,15 @@ def arrays_overlap(a: pyopencl.array.Array, b: pyopencl.array.Array) -> bool:
 
 def _array_layout_cache_token(
     ary: Any, queue: cl.CommandQueue | None = None
-) -> tuple:
-    """Cheap ABA-safe identity token for an array's memory layout.
-
-    For a :class:`pyopencl.array.Array` the token names the buffer, offset,
-    size and dtype, so it is stable across re-wrapping the same memory; when
-    *queue* is given its collision-free token is part of the key as well. Any
-    other weak-referenceable object is identified by a monotonic weak token
-    that is never reused after GC.
-    """
+) -> tuple[Any, ...]:
+    """Cheap ABA-safe identity token for an array's memory layout."""
     if isinstance(ary, _CL_ARRAY_TYPE):
-        base_data = getattr(ary, "base_data", None)
-        int_ptr = getattr(base_data, "int_ptr", None)
+        int_ptr = getattr(getattr(ary, "base_data", None), "int_ptr", None)
         if int_ptr is not None:
-            queue_token = () if queue is None else (queue_identity_token(queue),)
+            qt = () if queue is None else (queue_identity_token(queue),)
             return (
-                "cl",
-                *queue_token,
-                int(int_ptr),
-                int(getattr(ary, "offset", 0)),
-                int(ary.size),
-                ary.dtype.str,
+                "cl", *qt, int(int_ptr), int(getattr(ary, "offset", 0)),
+                int(ary.size), ary.dtype.str,
             )
     return ("py", weak_object_token(ary))
 
@@ -204,13 +160,7 @@ class _WeakCacheSet(set):
 
 
 def _weak_cache_get(cache: OrderedDict[Any, Any], key: Any) -> tuple[bool, Any]:
-    """Look up *key* in an ABA-safe weak-tracked *cache*.
-
-    Returns ``(True, value)`` when all tracked arrays for *key* are still alive,
-    otherwise evicts any stale entry and returns ``(False, None)``.
-    """
-    entry = cache.get(key)
-    if entry is None:
+    if (entry := cache.get(key)) is None:
         return False, None
     value, refs = entry
     if all(r() is not None for r in refs):
@@ -221,35 +171,15 @@ def _weak_cache_get(cache: OrderedDict[Any, Any], key: Any) -> tuple[bool, Any]:
 
 
 def _weak_cache_put(
-    cache: OrderedDict[Any, Any],
-    key: Any,
-    value: Any,
-    arrays: Sequence[Any],
-    *,
-    maxsize: int | None = None,
+    cache: OrderedDict[Any, Any], key: Any, value: Any, arrays: Sequence[Any],
+    *, maxsize: int | None = None,
 ) -> bool:
-    """Store *value* under *key* and auto-evict when any array in *arrays* dies.
+    holder = weakref.ref(cache) if isinstance(cache, _WeakCacheDict) else None
 
-    Prevents ``cl_mem`` ``int_ptr`` / Python ``id`` ABA reuse collisions when
-    transient device buffers (e.g. out-of-core chunk CSR arrays) are freed and
-    their addresses are immediately recycled by the allocator. If any array in
-    *arrays* is not weak-referenceable, skips caching and returns ``False``.
-    """
-    if isinstance(cache, _WeakCacheDict):
-        cache_ref = weakref.ref(cache)
-
-        def _evict(_dead: Any, _cref: Any = cache_ref, _k: Any = key) -> None:
-            c = _cref()
-            if c is not None:
-                cur = c.get(_k)
-                if cur is not None and _dead in cur[1]:
-                    c.pop(_k, None)
-    else:
-
-        def _evict(_dead: Any, _c: Any = cache, _k: Any = key) -> None:
-            cur = _c.get(_k)
-            if cur is not None and _dead in cur[1]:
-                _c.pop(_k, None)
+    def _evict(_dead: Any, _h: Any = holder, _c: Any = cache, _k: Any = key) -> None:
+        c = _h() if _h is not None else _c
+        if c is not None and (cur := c.get(_k)) is not None and _dead in cur[1]:
+            c.pop(_k, None)
 
     refs = []
     for ary in arrays:
@@ -266,101 +196,63 @@ def _weak_cache_put(
 
 
 def _discard_from_weak_set(cache_ref: Any, key: Any) -> None:
-    """Discard *key* from a weak-referenced validation set if still alive."""
-    c = cache_ref()
-    if c is not None:
+    if (c := cache_ref()) is not None:
         c.discard(key)
 
 
 def _weak_set_add(
-    cache: set[Any] | None,
-    key: Any,
-    arrays: Sequence[Any],
+    cache: set[Any] | None, key: Any, arrays: Sequence[Any]
 ) -> bool:
-    """Add *key* to validation *cache* with automatic eviction on array GC."""
     if cache is None:
         return False
-    if isinstance(cache, _WeakCacheSet):
-        cache_ref = weakref.ref(cache)
-        finalizers = []
-        for ary in arrays:
-            try:
-                finalizers.append(
-                    weakref.finalize(ary, _discard_from_weak_set, cache_ref, key)
-                )
-            except TypeError:
-                for fin in finalizers:
-                    fin.detach()
-                return False
-    else:
-        finalizers = []
-        for ary in arrays:
-            try:
-                finalizers.append(weakref.finalize(ary, cache.discard, key))
-            except TypeError:
-                for fin in finalizers:
-                    fin.detach()
-                return False
+    is_weak = isinstance(cache, _WeakCacheSet)
+    cb = _discard_from_weak_set if is_weak else cache.discard
+    cb_args = (weakref.ref(cache), key) if is_weak else (key,)
+    fins = []
+    for ary in arrays:
+        try:
+            fins.append(weakref.finalize(ary, cb, *cb_args))
+        except TypeError:
+            for fin in fins:
+                fin.detach()
+            return False
     cache.add(key)
     return True
 
 
-# }}}
-
-
-# {{{ Event synchronization and transform selection
-
-
 def inner_opencl_context(ctx: Any) -> Any:
-    """Return a distinct Python wrapper to the same C ``cl_context``.
-
-    Loopty's ``Compiled`` object retains the context object passed to
-    ``sched.compiled(...)``. Passing a distinct Python wrapper ensures
-    entries stored in a ``WeakKeyDictionary[cl.Context, ...]`` (or paired
-    with ``weakref.ref(ctx)``) never strongly retain their own weak key.
-    """
-    ptr = getattr(ctx, "int_ptr", None)
-    from_ptr = getattr(type(ctx), "from_int_ptr", None)
-    if ptr is not None and callable(from_ptr):
-        return from_ptr(ptr, retain=True)
-    return ctx
+    """Return a distinct Python wrapper to the same C ``cl_context``."""
+    ptr, from_ptr = getattr(ctx, "int_ptr", None), getattr(
+        type(ctx), "from_int_ptr", None
+    )
+    return from_ptr(ptr, retain=True) if ptr is not None and callable(from_ptr) else ctx
 
 
 def upload_detached_cl_array(
-    queue: cl.CommandQueue,
-    arr: np.ndarray,
-    *,
-    read_only: bool = False,
+    queue: cl.CommandQueue, arr: np.ndarray, *, read_only: bool = False
 ) -> pyopencl.array.Array:
-    """Upload *arr* to *queue*'s OpenCL context without pinning *queue* or its wrapper.
-
-    The returned :class:`pyopencl.array.Array` is bound to a distinct
-    :func:`inner_opencl_context` wrapper with ``queue=None`` so storing it in a
-    ``WeakKeyDictionary[cl.Context, ...]`` never forms a reference cycle back to
-    the weak key. Callers attach an active queue via ``.with_queue(queue)``.
-    """
-    c_arr = np.ascontiguousarray(arr)
-    inner_ctx = inner_opencl_context(queue.context)
+    """Upload *arr* to *queue*'s context without pinning *queue* or its wrapper."""
+    c_arr, ictx = np.ascontiguousarray(arr), inner_opencl_context(queue.context)
     if c_arr.nbytes == 0:
-        return cla.Array(inner_ctx, c_arr.shape, c_arr.dtype, data=None)
+        return cla.Array(ictx, c_arr.shape, c_arr.dtype, data=None)
     flags = (
-        cl.mem_flags.READ_ONLY if read_only else cl.mem_flags.READ_WRITE
-    ) | cl.mem_flags.COPY_HOST_PTR
-    buf = cl.Buffer(inner_ctx, flags, hostbuf=c_arr)
-    return cla.Array(inner_ctx, c_arr.shape, c_arr.dtype, data=buf)
+        (cl.mem_flags.READ_ONLY if read_only else cl.mem_flags.READ_WRITE)
+        | cl.mem_flags.COPY_HOST_PTR
+    )
+    return cla.Array(
+        ictx, c_arr.shape, c_arr.dtype, data=cl.Buffer(ictx, flags, hostbuf=c_arr)
+    )
 
 
 def collect_events(
     wait_for: Sequence[cl.Event] | None, *arrays: Any
 ) -> list[cl.Event]:
     """Collect OpenCL wait events from *wait_for* and input device arrays."""
-    events: list[cl.Event] = []
-    if wait_for:
-        events.extend(evt for evt in wait_for if evt is not None)
+    evts = [e for e in (wait_for or ()) if e is not None]
     for arr in arrays:
         if isinstance(arr, _CL_ARRAY_TYPE):
-            events.extend(getattr(arr, "events", ()))
-    return events
+            evts.extend(getattr(arr, "events", ()))
+    return evts
 
 
 def attach_event(arr: pyopencl.array.Array, evt: cl.Event | None) -> None:
@@ -370,178 +262,96 @@ def attach_event(arr: pyopencl.array.Array, evt: cl.Event | None) -> None:
 
 
 def resolve_transform_kind(
-    queue: cl.CommandQueue,
-    requested: str = "auto",
+    queue: cl.CommandQueue, requested: str = "auto",
     wg_size: int = DEFAULT_GPU_WG_SIZE,
 ) -> tuple[str, int]:
-    """Choose ``('cpu', 1)`` or ``('gpu', effective_wg_size)`` for *queue*.
-
-    :arg requested: ``'auto'``, ``'cpu'``, or ``'gpu'``.
-    :arg wg_size: desired 1D local work-group size for GPU transforms.
-    :returns: ``(transform_kind, effective_wg_size)``.
-    """
+    """Choose ``('cpu', 1)`` or ``('gpu', effective_wg_size)`` for *queue*."""
     if requested not in ("auto", "cpu", "gpu"):
         raise ValueError(
             f"unknown transform={requested!r}; expected 'auto', 'cpu', or 'gpu'"
         )
     if wg_size < 1:
         raise ValueError(f"wg_size must be >= 1, got {wg_size!r}")
-
-    device = getattr(queue, "device", None)
-    max_wg = (
-        int(getattr(device, "max_work_group_size", 256))
-        if device is not None
-        else 256
-    )
-    if device is not None:
-        wi_sizes = getattr(device, "max_work_item_sizes", None)
-        if wi_sizes:
-            max_wg = min(max_wg, int(wi_sizes[0]))
-
     if requested == "cpu":
         return "cpu", 1
-
+    dev = getattr(queue, "device", None)
+    max_wg = int(getattr(dev, "max_work_group_size", 256)) if dev is not None else 256
+    if dev is not None and (wi := getattr(dev, "max_work_item_sizes", None)):
+        max_wg = min(max_wg, int(wi[0]))
     eff_wg = min(int(wg_size), max_wg) if max_wg >= 1 else 0
-    if requested == "gpu":
-        if eff_wg < 1:
-            return "cpu", 1
-        return "gpu", eff_wg
-
-    device_is_cpu = bool(device is not None and (device.type & cl.device_type.CPU))
-    if device_is_cpu or eff_wg < 1:
+    is_cpu = bool(dev is not None and (dev.type & cl.device_type.CPU))
+    if eff_wg < 1 or (requested == "auto" and is_cpu):
         return "cpu", 1
     return "gpu", eff_wg
 
 
 def choose_gpu_2d_wg(
-    queue: cl.CommandQueue,
-    wg_size: int,
-    inner_extent: int,
-    outer_extent: int,
+    queue: cl.CommandQueue, wg_size: int, inner_extent: int, outer_extent: int
 ) -> tuple[int, int]:
-    """Choose a portable ``(inner_wg, outer_wg)`` GPU work-group tile shape.
-
-    Buckets ``inner_wg`` to a power of two so the number of distinct compiled
-    Loopty schedules stays bounded (at most ``O(log2(wg_size))``), while
-    packing ``outer_wg`` lanes along the outer axis whenever ``inner_extent``
-    is smaller than ``wg_size`` so GPU warps/wavefronts stay saturated.
-
-    :arg queue: OpenCL command queue providing device work-item limits.
-    :arg wg_size: resolved 1D work-group target size from
-        :func:`resolve_transform_kind`.
-    :arg inner_extent: runtime extent of the innermost mapped work-item axis.
-    :arg outer_extent: runtime extent of the outer batch/box axis.
-    :returns: ``(inner_wg, outer_wg)`` respecting device work-group limits.
-    """
-    wg = max(1, int(wg_size))
-    inner = int(inner_extent)
-    outer = int(outer_extent)
+    """Choose a portable ``(inner_wg, outer_wg)`` GPU work-group tile shape."""
+    wg, inner, outer = max(1, int(wg_size)), int(inner_extent), int(outer_extent)
     if wg == 1 or inner <= 0 or outer <= 0:
         return 1, 1
-
-    device = getattr(queue, "device", None)
-    max_wi0 = wg
-    max_wi1 = wg
-    if device is not None:
-        wi_sizes = getattr(device, "max_work_item_sizes", None)
-        if wi_sizes and len(wi_sizes) >= 1:
-            max_wi0 = min(wg, int(wi_sizes[0]))
-        max_wi1 = min(wg, int(wi_sizes[1])) if wi_sizes and len(wi_sizes) >= 2 else 1
-
+    max_wi0 = max_wi1 = wg
+    if (dev := getattr(queue, "device", None)) is not None:
+        wi = getattr(dev, "max_work_item_sizes", None)
+        if wi and len(wi) >= 1:
+            max_wi0 = min(wg, int(wi[0]))
+        max_wi1 = min(wg, int(wi[1])) if wi and len(wi) >= 2 else 1
     if inner == 1:
-        # Map the outer axis onto local axis 0 (1D work-group).
         return 1, max(1, min(wg, max_wi0))
-
     if inner < wg and outer > 1 and max_wi1 > 1:
-        # Coarse 2D buckets (<= 8 -> 8, <= 16 -> 16) saturate GPU warps while
-        # keeping the number of compiled OpenCL schedules tiny (<= 4 variants).
-        bucket_in = 8 if inner <= 8 else (16 if inner <= 16 else wg)
-        inner_wg = min(bucket_in, max_wi0)
-        outer_wg = min(max(1, wg // inner_wg), max_wi1)
-        if outer_wg > 1:
-            return inner_wg, outer_wg
-
+        b_in = 8 if inner <= 8 else (16 if inner <= 16 else wg)
+        in_wg = min(b_in, max_wi0)
+        if (out_wg := min(max(1, wg // in_wg), max_wi1)) > 1:
+            return in_wg, out_wg
     return max(1, min(wg, max_wi0)), 1
-
-
-# }}}
-
-
-# {{{ FP64 OpenCL device and context selection
 
 
 def device_supports_fp64(device: Any) -> bool:
     """Return ``True`` if OpenCL *device* supports IEEE-754 double precision."""
-    has_khr_fp64 = "cl_khr_fp64" in getattr(device, "extensions", "").split()
-    has_double_config = bool(getattr(device, "double_fp_config", 0))
-    return has_khr_fp64 or has_double_config
+    return (
+        "cl_khr_fp64" in getattr(device, "extensions", "").split()
+        or bool(getattr(device, "double_fp_config", 0))
+    )
 
 
 def select_fp64_device(cl_module: Any = None) -> Any:
     """Select an fp64-capable OpenCL device, preferring native GPUs then CPUs."""
-    if cl_module is None:
-        cl_module = cl
+    cl_m = cl if cl_module is None else cl_module
     try:
-        platforms = cl_module.get_platforms()
-    except cl_module.LogicError as exc:
+        plats = cl_m.get_platforms()
+    except cl_m.LogicError as exc:
         raise RuntimeError(f"OpenCL platforms unavailable: {exc}") from exc
-
-    native_platforms = [
-        p for p in platforms if "portable computing language" not in p.name.lower()
-    ]
-    search_order = (
-        (native_platforms, cl_module.device_type.GPU),
-        (platforms, cl_module.device_type.GPU),
-        (platforms, cl_module.device_type.CPU),
-    )
-    for plat_list, dev_type in search_order:
-        for platform in plat_list:
-            for dev in platform.get_devices():
-                if dev.type & dev_type and device_supports_fp64(dev):
-                    return dev
-
+    native = [p for p in plats if "portable computing language" not in p.name.lower()]
+    for plist, dtype in (
+        (native, cl_m.device_type.GPU),
+        (plats, cl_m.device_type.GPU),
+        (plats, cl_m.device_type.CPU),
+    ):
+        for p in plist:
+            for d in p.get_devices():
+                if (d.type & dtype) and device_supports_fp64(d):
+                    return d
     raise RuntimeError("No OpenCL GPU/CPU device with fp64 support found")
 
 
 def create_fp64_context(cl_module: Any = None) -> Any:
-    """Create a single-device fp64 OpenCL context, honoring ``PYOPENCL_CTX``.
-
-    When ``PYOPENCL_CTX`` is set, creates a context for exactly the one device
-    it names and verifies double-precision support. Otherwise picks the first
-    fp64-capable GPU (preferring native platforms over PoCL) and falls back to
-    an fp64-capable CPU.
-    """
-    if cl_module is None:
-        cl_module = cl
-    if not os.environ.get("PYOPENCL_CTX"):
-        return cl_module.Context([select_fp64_device(cl_module)])
-
-    # Pass the selector as answers: with the environment alone,
-    # create_some_context would prefer PYOPENCL_TEST when it is also set.
-    context = cl_module.create_some_context(
-        interactive=False, answers=os.environ["PYOPENCL_CTX"].split(":")
-    )
-    if len(context.devices) != 1:
+    """Create a single-device fp64 OpenCL context, honoring ``PYOPENCL_CTX``."""
+    cl_m = cl if cl_module is None else cl_module
+    if not (spec := os.environ.get("PYOPENCL_CTX")):
+        return cl_m.Context([select_fp64_device(cl_m)])
+    ctx = cl_m.create_some_context(interactive=False, answers=spec.split(":"))
+    if len(ctx.devices) != 1:
+        names = ", ".join(d.name for d in ctx.devices)
         raise RuntimeError(
-            f"PYOPENCL_CTX selects {len(context.devices)} devices: "
-            + ", ".join(device.name for device in context.devices)
-            + "; select exactly one"
+            f"PYOPENCL_CTX selects {len(ctx.devices)} devices: {names}; select one"
         )
-    lacking = [
-        device.name for device in context.devices if not device_supports_fp64(device)
-    ]
-    if lacking:
+    if lacking := [d.name for d in ctx.devices if not device_supports_fp64(d)]:
         raise RuntimeError(
-            "PYOPENCL_CTX selects a device without fp64 support: "
-            + ", ".join(lacking)
+            f"PYOPENCL_CTX selects a device without fp64 support: {', '.join(lacking)}"
         )
-    return context
-
-
-# }}}
-
-
-# {{{ Queue discovery, tree/index maps, and stage timing
+    return ctx
 
 
 def level_to_rscale(tree: Any, level: int) -> float:
@@ -558,189 +368,126 @@ def inverse_id_map(
             from volumential._runtime.tensor_ops import invert_permutation
 
             inv_dev, evt = invert_permutation(queue, mapped_ids)
-            if (
-                queue.properties
-                & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
-            ):
+            if queue.properties & cl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE:
                 evt.wait()
             return inv_dev
-        host_ids = mapped_ids.get(queue)
-        inv_host = np.zeros_like(host_ids)
-        inv_host[host_ids] = np.arange(len(host_ids))
-        return cla.to_device(queue, inv_host)
-
-    inv_ids = np.zeros_like(mapped_ids)
-    inv_ids[mapped_ids] = np.arange(len(mapped_ids))
-    return inv_ids
+        h = mapped_ids.get(queue)
+        inv = np.zeros_like(h)
+        inv[h] = np.arange(len(h))
+        return cla.to_device(queue, inv)
+    inv = np.zeros_like(mapped_ids)
+    inv[mapped_ids] = np.arange(len(mapped_ids))
+    return inv
 
 
 def tree_order_self_map(
     tree: Any, mapping: Any, queue: cl.CommandQueue
 ) -> pyopencl.array.Array:
-    """Convert user target -> user source IDs to the tree ordering used by P2P.
-
-    A device array already uses tree ordering. A value of ``-1`` includes every
-    source for that target.
-    """
+    """Convert user target -> user source IDs to tree ordering used by P2P."""
     is_dev = isinstance(mapping, _CL_ARRAY_TYPE)
     arr = mapping if is_dev else np.asarray(mapping)
     if arr.shape != (tree.ntargets,) or arr.dtype.kind not in "iu":
         raise ValueError(
             "target_to_source must be an integer vector with one entry per target"
         )
+    err = "target_to_source entries must be -1 or a valid source index"
     if is_dev:
         if int(arr.size) > 0:
             from volumential._runtime.tensor_ops import count_out_of_range
 
             lo = 0 if arr.dtype.kind == "u" else -1
             if count_out_of_range(queue, arr, lo, int(tree.nsources)) > 0:
-                raise ValueError(
-                    "target_to_source entries must be -1 or a valid source index"
-                )
+                raise ValueError(err)
         return arr
     if np.any(arr < -1) or np.any(arr >= tree.nsources):
-        raise ValueError(
-            "target_to_source entries must be -1 or a valid source index"
-        )
-    user_to_tree_source = inverse_id_map(queue, tree.user_source_ids.get(queue))
-    sorted_targets = tree.sorted_target_ids.get(queue)
-    result = np.full(tree.ntargets, -1, dtype=tree.user_source_ids.dtype)
+        raise ValueError(err)
+    u2s = inverse_id_map(queue, tree.user_source_ids.get(queue))
+    st = tree.sorted_target_ids.get(queue)
+    res = np.full(tree.ntargets, -1, dtype=tree.user_source_ids.dtype)
     matched = arr != -1
-    result[sorted_targets[matched]] = user_to_tree_source[arr[matched]]
-    return cla.to_device(queue, result)
+    res[st[matched]] = u2s[arr[matched]]
+    return cla.to_device(queue, res)
 
 
 def direct_self_map(
     tree: Any, self_kwargs: dict[str, Any], queue: cl.CommandQueue
 ) -> pyopencl.array.Array | None:
     """Return tree-order exclusions, or ``None`` when all sources contribute."""
-    mapping = self_kwargs.get("target_to_source")
-    if mapping is not None:
+    if (mapping := self_kwargs.get("target_to_source")) is not None:
         return mapping
     if tree.sources_are_targets:
         return cla.arange(queue, tree.ntargets, dtype=tree.user_source_ids.dtype)
-
-    # Separate populations have independent identities even if the same
-    # coordinates appear in both. Only an explicit map identifies self pairs.
     return None
 
 
 def _queue_from_array_like(ary: Any) -> cl.CommandQueue | None:
-    """Command queue carried by *ary*, looking inside object arrays."""
     if isinstance(ary, _CL_ARRAY_TYPE):
         return ary.queue
-
     if isinstance(ary, np.ndarray) and ary.dtype == object:
         for entry in ary.flat:
             if isinstance(entry, _CL_ARRAY_TYPE):
                 return entry.queue
-
     return None
 
 
 def _resolve_queue(
     queue: cl.CommandQueue | None, traversal: Any, tree_indep: Any
 ) -> cl.CommandQueue:
-    """Return *queue*, or recover one from the array context or the tree.
-
-    :raises TypeError: when no queue can be found.
-    """
     if queue is not None:
         return queue
-
-    setup_actx = getattr(tree_indep, "_setup_actx", None)
-    actx_queue = getattr(setup_actx, "queue", None)
-    if actx_queue is not None:
-        return actx_queue
-
-    tree = getattr(traversal, "tree", None)
-    if tree is not None:
-        for ary_name in ("box_centers", "box_levels", "targets", "sources"):
-            ary = getattr(tree, ary_name, None)
-            ary_queue = _queue_from_array_like(ary)
-            if ary_queue is not None:
-                return ary_queue
-
+    if (aq := getattr(getattr(tree_indep, "_setup_actx", None), "queue", None)) is not None:
+        return aq
+    if (tree := getattr(traversal, "tree", None)) is not None:
+        for name in ("box_centers", "box_levels", "targets", "sources"):
+            if (aq := _queue_from_array_like(getattr(tree, name, None))) is not None:
+                return aq
     raise TypeError(
         "queue is required when it cannot be inferred from tree_indep/traversal"
     )
 
 
 class SumpyTimingFuture:
-    """The timing handle boxtree's FMM driver expects from a wrangler stage.
-
-    Calling it waits for the stage's OpenCL commands and returns a duration in
-    seconds, read from the OpenCL profiling counters of *queue*.
-
-    - With *markers*, a ``(start, end)`` pair of :func:`pyopencl.enqueue_marker`
-      events that the stage enqueued on *queue* before and after its work, it
-      returns ``end.profile.end - start.profile.start``: the span on the device
-      timeline from the start marker to the completion of the end marker.
-    - Otherwise it returns the sum of the durations of *events*.
-
-    A queue without
-    :attr:`pyopencl.command_queue_properties.PROFILING_ENABLE`, a stage with
-    neither events nor markers, or a device that does not report profiling
-    information returns NaN (duration unavailable).
-    """
+    """Boxtree-compatible timing handle reading OpenCL queue profiling counters."""
 
     def __init__(
-        self,
-        queue: cl.CommandQueue,
-        events: Sequence[cl.Event | None],
-        *,
+        self, queue: cl.CommandQueue, events: Sequence[cl.Event | None], *,
         markers: tuple[cl.Event, cl.Event] | None = None,
     ) -> None:
-        """Initialize a timing future for *queue* from *events* or *markers*."""
-        self.queue = queue
-        self.events = [evt for evt in events if evt is not None]
-        if markers is not None:
-            start, end = markers
-            markers = (start, end)
-        self.markers = markers
+        self.queue, self.events = queue, [e for e in events if e is not None]
+        self.markers = (markers[0], markers[1]) if markers is not None else None
 
     def _profiling_enabled(self) -> bool:
-        """Return whether profiling is enabled on this future's queue."""
         return bool(
             self.queue.properties & cl.command_queue_properties.PROFILING_ENABLE
         )
 
     def __call__(self) -> float:
         """Wait for recorded OpenCL events and return elapsed seconds (or NaN)."""
-        for evt in self.events:
-            evt.wait()
+        for e in self.events:
+            e.wait()
         if self.markers is not None:
-            for marker in self.markers:
-                marker.wait()
+            for m in self.markers:
+                m.wait()
         elif not self.events:
             return math.nan
-
         if not self._profiling_enabled():
             return math.nan
-
         try:
-            if self.markers is not None:
-                start, end = self.markers
-                elapsed_ns = end.profile.end - start.profile.start
-            else:
-                elapsed_ns = sum(
-                    evt.profile.end - evt.profile.start for evt in self.events
-                )
+            ns = (
+                self.markers[1].profile.end - self.markers[0].profile.start
+                if self.markers is not None
+                else sum(e.profile.end - e.profile.start for e in self.events)
+            )
         except cl.Error as exc:
             if exc.code != cl.status_code.PROFILING_INFO_NOT_AVAILABLE:
                 raise
             return math.nan
-        return elapsed_ns * 1.0e-9
+        return ns * 1.0e-9
 
 
 def make_stage_timer(
-    queue: cl.CommandQueue,
-    events: Sequence[cl.Event | None] = (),
-    *,
+    queue: cl.CommandQueue, events: Sequence[cl.Event | None] = (), *,
     markers: tuple[cl.Event, cl.Event] | None = None,
 ) -> SumpyTimingFuture:
     """Create a :class:`SumpyTimingFuture` for an FMM/DMK execution stage."""
     return SumpyTimingFuture(queue, events, markers=markers)
-
-
-# }}}
