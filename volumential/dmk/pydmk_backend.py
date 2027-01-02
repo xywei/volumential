@@ -250,11 +250,15 @@ def _validate_pydmk_table_provenance(tables: list[Any], kname: str, *, lam: floa
         tf, tp = _require_tables_opencl()[1]._extract_table_kernel_provenance(tbl)
         if exp_fam is not None:
             if tf != exp_fam:
-                raise ValueError(f"near_field_table[{idx}] provenance {tf!r} != {exp_fam!r}")
+                raise ValueError(
+                    f"near_field_table[{idx}] kernel family {tf!r} != {exp_fam!r}"
+                )
             if kname == "yukawa":
                 assert lam is not None
                 if "lam" not in tp or abs(float(np.real(tp["lam"])) - float(lam)) > 1e-12 * max(1.0, abs(float(lam))):
-                    raise ValueError(f"near_field_table[{idx}] Yukawa lam mismatch for {lam}")
+                    raise ValueError(
+                        f"near_field_table[{idx}] Yukawa parameter lam={lam} mismatch"
+                    )
         elif tf in ("Laplace", "Yukawa", "Helmholtz", "Biharmonic"):
             raise ValueError(f"near_field_table[{idx}] provenance {tf!r} != {kname!r}")
 
@@ -607,7 +611,9 @@ class PyDMKVolumeSolver:
                 raise ValueError(f"weights shape {wh.shape} != {(self.n_pts,)}")
             wt = wh if in_tree_order else wh[self.user_source_ids]
             if not np.allclose(wt, self.q_weights_tree, rtol=1e-12, atol=1e-13):
-                raise ValueError("Explicit weights must match canonical leaf GL weights.")
+                raise ValueError(
+                    "Explicit weights must match canonical leaf Gauss-Legendre weights."
+                )
         wchg = ft * wt
         upt = self._persistent_tree.evaluate(wchg) if (self._persistent_tree is not None and not self._persistent_tree.is_closed) else self.particle_solver.evaluate(self.sources_tree, wchg)
         cla = _require_pyopencl_array()

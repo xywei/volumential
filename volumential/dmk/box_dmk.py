@@ -575,7 +575,9 @@ class BoxDMKLocalEvaluator:
         self_axes: list[Any] | None = None, csr_axes: list[Any] | None = None,
         self_cw: Any | None = None, nbr_cw: Any | None = None, lev_w: Any | None = None,
     ) -> tuple[Any, Any]:
-        s_cw, n_cw, l_w = self._self_c_weights_dev if self_cw is None else self_cw, self._c_weights_dev if nbr_cw is None else nbr_cw, self._lev_weights_dev if lev_w is None else lev_w
+        s_cw = getattr(self, "_self_c_weights_dev", None) if self_cw is None else self_cw
+        n_cw = getattr(self, "_c_weights_dev", None) if nbr_cw is None else nbr_cw
+        l_w = getattr(self, "_lev_weights_dev", None) if lev_w is None else lev_w
         if queue is None:
             if not self.use_directional:
                 return box_dmk_csr_sog_native_c(f_nd, self._mats_1d_dev, l_w, self._csr_starts_dev, self._pair_sbox_dev, self._pair_lev_dev, self._pair_mat_ids_dev, mats_1d_axes=csr_axes, pair_ids=self._pair_ids_dev, max_batch_bytes=max_b, pool=pool), None

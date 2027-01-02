@@ -57,7 +57,9 @@ def _validate_table_kernel_match(tables: list[NearFieldInteractionTable], dmk_ke
             continue
         tf, tp = _require_tables_opencl()[1]._extract_table_kernel_provenance(tbl)
         if tf != exp_fam:
-            raise ValueError(f"near_field_table[{idx}] provenance {tf!r} != {exp_fam!r}")
+            raise ValueError(
+                f"near_field_table[{idx}] kernel family {tf!r} != {exp_fam!r}"
+            )
         if exp_prm is not None:
             pn, pv = exp_prm
             if pn not in tp or abs(tp[pn] - pv) > 1e-12 * max(1.0, abs(pv)):
@@ -77,8 +79,15 @@ class VolumeDMKList1Evaluator:
     ) -> None:
         if bool(getattr(plan, "periodic", False)):
             raise NotImplementedError("VolumeDMKList1Evaluator does not yet support periodic plans.")
-        if dmk_kernel.n_in != 1 or dmk_kernel.n_out != 1 or potential_kind not in (1, 2) or transform not in ("auto", "cpu", "gpu"):
-            raise ValueError("VolumeDMKList1Evaluator requires scalar DMK kernel, potential_kind in (1, 2), transform in ('auto','cpu','gpu')")
+        if dmk_kernel.n_in != 1 or dmk_kernel.n_out != 1 or potential_kind not in (1, 2):
+            raise ValueError(
+                "VolumeDMKList1Evaluator requires a scalar isotropic DMK kernel "
+                "and potential_kind in (1, 2)"
+            )
+        if transform not in ("auto", "cpu", "gpu"):
+            raise ValueError(
+                f"unknown transform={transform!r}; expected 'auto', 'cpu', or 'gpu'"
+            )
         if not hasattr(dmk_kernel, "eval_smooth"):
             raise TypeError(f"{type(dmk_kernel).__name__} must implement eval_smooth(dx, sigma)")
 

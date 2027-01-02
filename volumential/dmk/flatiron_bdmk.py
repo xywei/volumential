@@ -518,7 +518,7 @@ class FlatironBoxDMKSolver:
         lo = self.layout
         raw_d = to_host(self.queue, density)
         if np.iscomplexobj(raw_d):
-            raise ValueError(f"real densities required, got {raw_d.dtype}")
+            raise ValueError(f"real-valued densities required, got {raw_d.dtype}")
         fh = raw_d.astype(np.float64, copy=False)
         if fh.ndim == 1 and fh.shape == (lo.n_pts,):
             single, f2 = True, fh[None, :]
@@ -538,7 +538,7 @@ class FlatironBoxDMKSolver:
         if targets is not None:
             rt = to_host(self.queue, targets)
             if np.iscomplexobj(rt):
-                raise ValueError(f"real targets required, got {rt.dtype}")
+                raise ValueError(f"real-valued targets required, got {rt.dtype}")
             th = rt.astype(np.float64, copy=False)
             if th.ndim != 2 or th.shape[0] != ndim:
                 raise ValueError(f"targets shape {th.shape} != ({ndim}, ntarg)")
