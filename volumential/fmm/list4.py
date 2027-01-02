@@ -35,7 +35,9 @@ if TYPE_CHECKING:
 # pyright: reportUndefinedVariable=false, reportInvalidTypeForm=false
 # pyright: reportInvalidTypeArguments=false
 logger = logging.getLogger(__name__)
-LIST4_UPSAMPLING, _NODE_MATCH_TOL = 1.5, 1.0e-6
+#: Default upsampling factor (``ceil(1.5 * q_order)`` Gauss nodes per axis).
+LIST4_UPSAMPLING: float = 1.5
+_NODE_MATCH_TOL = 1.0e-6
 _B3_CANONICAL_QUARTER = (
     (1, 1, 5), (1, 3, 5), (1, 5, 5), (3, 3, 5), (3, 5, 5), (5, 5, 5),
 )

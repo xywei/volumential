@@ -156,6 +156,7 @@ _SPEC_ROWS: tuple[tuple[Any, ...], ...] = (
      True, True, _LG, "External Flatiron fmm2dpy/fmm3dpy volume-FMM bridge.",
      "taylor_m2l"),
 )
+#: Canonical registry of all far-field engines in Volumential.
 ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
     row[0]: EngineSpec(*row) for row in _SPEC_ROWS
 }
