@@ -29,15 +29,23 @@ from volumential.tables.identity.family_terms import (
 )
 from volumential.tables.identity.layout import _eval_rows, _fill_table
 from volumential.tables.identity.legendre import accurate_gauss_rule
+from volumential.tables.identity.polyharmonic import (
+    PowerSeriesAccuracyEstimate,
+    estimate_power_series_accuracy,
+    max_power_series_theta,
+    validate_power_series_accuracy,
+)
 from volumential.tables.identity.region import AxisAlignedBox, PlanarFace
 from volumential.tables.identity.routes import IdentityBuildConfig
 
 
 __all__ = [
     "FAMILY_CONFIG", "FamilyChannel", "Kernel", "PlanarFamilyChannel",
-    "build_family_table", "combination", "family_channel", "family_member",
+    "PowerSeriesAccuracyEstimate", "build_family_table", "combination",
+    "estimate_power_series_accuracy", "family_channel", "family_member",
     "family_rows", "kernel_schedule", "line_combination", "line_terms",
-    "log_power", "power",
+    "log_power", "max_power_series_theta", "power",
+    "validate_power_series_accuracy",
 ]
 
 #: Default route-planner settings for the family builder.

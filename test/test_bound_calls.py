@@ -534,6 +534,13 @@ def test_two_uniform_solvers_and_two_threads() -> None:
 
 
 def test_kept_arrays_go_with_the_uniform_solver() -> None:
+    # Warm process-level compiled kernel caches before disabling cyclic GC:
+    # cold Loopty/Loopy compilation can leave unreachable frame cycles that
+    # hold the outer solve frame until the next cyclic collection.
+    warm = _uniform()
+    warm.solve(np.ones(warm.n_dof))
+    del warm
+
     solver = _uniform()
     f = np.random.default_rng(9).normal(size=solver.n_dof)
     gc.collect()

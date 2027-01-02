@@ -27,7 +27,9 @@ from volumential.fmm.wideband_helmholtz_2d._math import (
 )
 from volumential.fmm.wideband_helmholtz_2d.fmm import (
     WidebandHelmholtz2DFMM,
+    WidebandVolumeFarFieldAdapter,
     direct_helmholtz_2d,
+    make_wideband_far_field_evaluator,
     wideband_helmholtz_2d_fmm,
 )
 from volumential.fmm.wideband_helmholtz_2d.specs import (
@@ -55,7 +57,9 @@ __all__ = [
     "WidebandHelmholtz2DConfig",
     "WidebandHelmholtz2DFMM",
     "WidebandHelmholtz2DResult",
+    "WidebandVolumeFarFieldAdapter",
     "direct_helmholtz_2d",
+    "make_wideband_far_field_evaluator",
     "wideband_helmholtz_2d_c_available",
     "wideband_helmholtz_2d_fmm",
 ]

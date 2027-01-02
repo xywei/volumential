@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 
@@ -31,6 +33,8 @@ from volumential.tables.identity.region import PlanarFace
 __all__ = [
     "HIGHEST_POWER", "DistancePowerChannel",
     "DistancePowerLogChannel", "EvenPowerChannel",
+    "PowerSeriesAccuracyEstimate", "estimate_power_series_accuracy",
+    "max_power_series_theta", "validate_power_series_accuracy",
 ]
 
 #: Highest distance exponent built by the polyharmonic/power channels.
@@ -330,3 +334,300 @@ class EvenPowerChannel:
         """``r^power`` at ``(r2,)`` in 3D or ``(d0, d1)`` in 2D."""
         return self.kernel_of_square(
             arg[0] if self.dim == 3 else arg[0] * arg[0] + arg[1] * arg[1])
+
+
+_SUPPORTED_POWER_SERIES_KERNELS: dict[str, str] = {
+    "helmholtz": "Helmholtz",
+    "yukawa": "Yukawa",
+}
+_LOG_OVERFLOW_GUARD = 700.0
+
+
+@dataclass(frozen=True)
+class PowerSeriesAccuracyEstimate:
+    """Accuracy and cancellation estimate for unwindowed power-term tables.
+
+    Summarizes series truncation and floating-point cancellation when
+    combining stored homogeneous distance-power tables to approximate a 2D
+    or 3D Helmholtz or Yukawa kernel at ``theta = |param| * box_extent``.
+    """
+
+    dim: int
+    kernel_type: str
+    theta: float
+    max_radius_factor: float
+    n_terms: int
+    tol: float
+    truncation_estimate: float
+    cancellation_condition: float
+    rounding_estimate: float
+    total_estimate: float
+    max_safe_theta: float
+    is_accurate: bool
+
+
+def _normalize_power_guard_args(
+    dim: int,
+    kernel_type: str,
+    n_terms: int | None,
+    tol: float,
+    max_radius_factor: float | None,
+    dtype: Any,
+) -> tuple[int, str, int, float, float, float]:
+    """Validate shared inputs for unwindowed power-series accuracy guards."""
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+        raise ValueError(f"dim must be 2 or 3, got {dim!r}")
+    dim_i = int(dim)
+    if dim_i not in (2, 3):
+        raise ValueError(f"dim must be 2 or 3, got {dim!r}")
+    if not isinstance(kernel_type, str):
+        raise ValueError(
+            f"kernel_type must be 'Helmholtz' or 'Yukawa', got {kernel_type!r}"
+        )
+    canonical = _SUPPORTED_POWER_SERIES_KERNELS.get(kernel_type.lower())
+    if canonical is None:
+        raise ValueError(
+            f"kernel_type must be 'Helmholtz' or 'Yukawa', got {kernel_type!r}"
+        )
+    if n_terms is None:
+        n_t = HIGHEST_POWER + 2 if dim_i == 3 else HIGHEST_POWER // 2 + 1
+    else:
+        if isinstance(n_terms, bool) or not isinstance(
+            n_terms, (int, np.integer)
+        ):
+            raise ValueError(f"n_terms must be a positive int, got {n_terms!r}")
+        n_t = int(n_terms)
+        if n_t < 1:
+            raise ValueError(f"n_terms must be >= 1, got {n_terms!r}")
+    if isinstance(tol, bool) or not isinstance(tol, numbers.Real):
+        raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
+    tol_f = float(tol)
+    if not (math.isfinite(tol_f) and 0.0 < tol_f < 1.0):
+        raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
+    if max_radius_factor is None:
+        rho = 2.0 * math.sqrt(float(dim_i))
+    else:
+        if isinstance(max_radius_factor, bool) or not isinstance(
+            max_radius_factor, numbers.Real
+        ):
+            raise ValueError(
+                "max_radius_factor must be finite positive, "
+                f"got {max_radius_factor!r}"
+            )
+        rho = float(max_radius_factor)
+        if not (math.isfinite(rho) and rho > 0.0):
+            raise ValueError(
+                "max_radius_factor must be finite positive, "
+                f"got {max_radius_factor!r}"
+            )
+    dt = np.dtype(dtype)
+    if dt.kind not in ("f", "c"):
+        raise ValueError(
+            f"dtype must be floating or complex, got {dtype!r}"
+        )
+    eps = float(np.finfo(dt).eps)
+    return dim_i, canonical, n_t, tol_f, rho, eps
+
+
+def _series_truncation_and_condition(
+    dim: int, z: float, n_terms: int
+) -> tuple[float, float]:
+    """Compute overflow-free ``(truncation, condition)`` at argument ``z``."""
+    if z == 0.0:
+        return 0.0, 1.0
+    if dim == 3:
+        log_z = math.log(z)
+        inc_logs = [
+            n * log_z - math.lgamma(n + 1) for n in range(n_terms)
+        ]
+        if max(inc_logs) > _LOG_OVERFLOW_GUARD:
+            cond = math.inf
+        else:
+            cond = math.fsum(math.exp(v) for v in inc_logs)
+        n_peak = max(n_terms, math.floor(z))
+        peak_log = n_peak * log_z - math.lgamma(n_peak + 1)
+        if peak_log > _LOG_OVERFLOW_GUARD:
+            return math.inf, cond
+        trunc = 0.0
+        n = n_terms
+        while True:
+            lv = n * log_z - math.lgamma(n + 1)
+            term = math.exp(lv) if lv > -745.0 else 0.0
+            trunc += term
+            if n >= n_peak and (term == 0.0 or term <= 1e-17 * trunc):
+                break
+            n += 1
+        return trunc, cond
+
+    half_z = 0.5 * z
+    log_hz = math.log(half_z)
+    inc_logs = [
+        2.0 * (m * log_hz - math.lgamma(m + 1)) for m in range(n_terms)
+    ]
+    if max(inc_logs) > _LOG_OVERFLOW_GUARD:
+        cond = math.inf
+    else:
+        cond = math.fsum(math.exp(v) for v in inc_logs)
+    m_peak = max(n_terms, math.floor(half_z))
+    peak_log = 2.0 * (m_peak * log_hz - math.lgamma(m_peak + 1))
+    if peak_log > _LOG_OVERFLOW_GUARD:
+        return math.inf, cond
+    trunc = 0.0
+    m = n_terms
+    while True:
+        lv = 2.0 * (m * log_hz - math.lgamma(m + 1))
+        term = math.exp(lv) if lv > -745.0 else 0.0
+        trunc += term
+        if m >= m_peak and (term == 0.0 or term <= 1e-17 * trunc):
+            break
+        m += 1
+    return trunc, cond
+
+
+def _solve_max_safe_theta(
+    dim: int, n_terms: int, tol: float, rho: float, eps: float
+) -> float:
+    """Return the largest ``theta = |param| * h`` with total error <= *tol*."""
+    if tol <= eps:
+        return 0.0
+
+    def _total(theta: float) -> float:
+        trunc, cond = _series_truncation_and_condition(
+            dim, theta * rho, n_terms
+        )
+        return trunc + eps * cond
+
+    lo, hi = 0.0, 1.0
+    while _total(hi) <= tol:
+        lo = hi
+        hi *= 2.0
+        if hi > 1e6:
+            break
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _total(mid) <= tol:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def max_power_series_theta(
+    dim: int,
+    kernel_type: str,
+    *,
+    n_terms: int | None = None,
+    tol: float = 1e-10,
+    max_radius_factor: float | None = None,
+    dtype: Any = np.float64,
+) -> float:
+    """Return the largest safe ``|param| * box_extent`` for unwindowed powers.
+
+    Beyond this ceiling, either series truncation after *n_terms* terms or
+    floating-point cancellation across the List-1 neighborhood exceeds *tol*
+    and callers should switch to windowed RKE tables.
+    """
+    dim_i, _canonical, n_t, tol_f, rho, eps = _normalize_power_guard_args(
+        dim, kernel_type, n_terms, tol, max_radius_factor, dtype
+    )
+    return _solve_max_safe_theta(dim_i, n_t, tol_f, rho, eps)
+
+
+def estimate_power_series_accuracy(
+    dim: int,
+    kernel_type: str,
+    param: complex,
+    box_extent: float,
+    *,
+    n_terms: int | None = None,
+    tol: float = 1e-10,
+    max_radius_factor: float | None = None,
+    dtype: Any = np.float64,
+) -> PowerSeriesAccuracyEstimate:
+    """Estimate truncation and cancellation error for unwindowed power tables.
+
+    Evaluates the worst-case List-1 neighborhood argument
+    ``z = |param| * box_extent * max_radius_factor`` for a 2D or 3D
+    Helmholtz or Yukawa power-term expansion of *n_terms* stored terms.
+    """
+    dim_i, canonical, n_t, tol_f, rho, eps = _normalize_power_guard_args(
+        dim, kernel_type, n_terms, tol, max_radius_factor, dtype
+    )
+    if isinstance(param, bool) or not isinstance(param, numbers.Complex):
+        raise ValueError(
+            f"param must be a finite nonzero scalar, got {param!r}"
+        )
+    pc = complex(param)
+    if not (math.isfinite(pc.real) and math.isfinite(pc.imag)) or abs(pc) == 0.0:
+        raise ValueError(
+            f"param must be a finite nonzero scalar, got {param!r}"
+        )
+    if isinstance(box_extent, bool) or not isinstance(
+        box_extent, numbers.Real
+    ):
+        raise ValueError(
+            f"box_extent must be finite positive, got {box_extent!r}"
+        )
+    h = float(box_extent)
+    if not (math.isfinite(h) and h > 0.0):
+        raise ValueError(
+            f"box_extent must be finite positive, got {box_extent!r}"
+        )
+    theta = abs(pc) * h
+    trunc, cond = _series_truncation_and_condition(dim_i, theta * rho, n_t)
+    rounding = eps * cond
+    total = trunc + rounding
+    max_theta = _solve_max_safe_theta(dim_i, n_t, tol_f, rho, eps)
+    accurate = math.isfinite(total) and total <= tol_f
+    return PowerSeriesAccuracyEstimate(
+        dim=dim_i,
+        kernel_type=canonical,
+        theta=theta,
+        max_radius_factor=rho,
+        n_terms=n_t,
+        tol=tol_f,
+        truncation_estimate=trunc,
+        cancellation_condition=cond,
+        rounding_estimate=rounding,
+        total_estimate=total,
+        max_safe_theta=max_theta,
+        is_accurate=accurate,
+    )
+
+
+def validate_power_series_accuracy(
+    dim: int,
+    kernel_type: str,
+    param: complex,
+    box_extent: float,
+    *,
+    n_terms: int | None = None,
+    tol: float = 1e-10,
+    max_radius_factor: float | None = None,
+    dtype: Any = np.float64,
+) -> PowerSeriesAccuracyEstimate:
+    """Validate that unwindowed power tables meet *tol*, else raise ``ValueError``.
+
+    Guards against silent accuracy loss from power-series truncation or
+    catastrophic floating-point cancellation when ``|param| * box_extent`` is
+    large.  When the requested tolerance cannot be met, raises a
+    :class:`ValueError` recommending windowed RKE tables or a smaller box.
+    """
+    est = estimate_power_series_accuracy(
+        dim, kernel_type, param, box_extent,
+        n_terms=n_terms, tol=tol, max_radius_factor=max_radius_factor,
+        dtype=dtype,
+    )
+    if not est.is_accurate:
+        raise ValueError(
+            f"Unwindowed {est.dim}D {est.kernel_type} power-series table "
+            f"cannot meet tol={est.tol:.2e} with n_terms={est.n_terms} at "
+            f"|param|*box_extent={est.theta:.4g} "
+            f"(max safe ceiling: {est.max_safe_theta:.4g}; "
+            f"truncation~{est.truncation_estimate:.2e}, "
+            f"cancellation_cond~{est.cancellation_condition:.2e}, "
+            f"rounding~{est.rounding_estimate:.2e}). "
+            "Use windowed RKE tables (volumential.tables.windowed_rke) "
+            "or reduce box_extent."
+        )
+    return est

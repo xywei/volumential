@@ -13,7 +13,9 @@ from volumential.fmm import wideband_helmholtz_2d as wh
 from volumential.fmm.wideband_helmholtz_2d import (
     WidebandHelmholtz2DConfig,
     WidebandHelmholtz2DFMM,
+    WidebandVolumeFarFieldAdapter,
     direct_helmholtz_2d,
+    make_wideband_far_field_evaluator,
     wideband_helmholtz_2d_c_available,
     wideband_helmholtz_2d_fmm,
 )
@@ -505,3 +507,174 @@ def test_wideband_2d_complex64_low_crossover_and_high_freq() -> None:
         assert _rel_l2(res.grad, ref_g) < 1e-3
         if expect_high:
             assert res.stats["n_high_levels"] >= 1
+
+
+def _direct_list1_near_2d(
+    solver: WidebandHelmholtz2DFMM,
+    src: np.ndarray,
+    chg: np.ndarray,
+    *,
+    tgt: np.ndarray | None = None,
+    dipoles: np.ndarray | None = None,
+    k: complex,
+    pg: int,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Compute exact direct sum restricted to *solver*'s List-1 box pairs."""
+    n_tgt = solver._n_tgt
+    pot = np.zeros(n_tgt, dtype=np.complex128)
+    grad = np.zeros((2, n_tgt), dtype=np.complex128) if pg == 2 else None
+    tgt_pts = src if tgt is None else tgt
+    for li, t_box in enumerate(solver._tgt_leaf_ids):
+        t0, t1 = int(solver._tgt_start[t_box]), int(solver._tgt_end[t_box])
+        t_orig = solver._tgt_perm[t0:t1]
+        p0, p1 = int(solver._l1_ptr[li]), int(solver._l1_ptr[li + 1])
+        s_chunks = [
+            solver._src_perm[
+                int(solver._src_start[sb]) : int(solver._src_end[sb])
+            ]
+            for sb in solver._l1_src_boxes[p0:p1]
+        ]
+        if not s_chunks:
+            continue
+        s_orig = np.concatenate(s_chunks)
+        sub_dip = None if dipoles is None else dipoles[:, s_orig]
+        # For self-evaluation, skip identical source/target indices explicitly.
+        if tgt is None:
+            for ti in t_orig:
+                keep = s_orig[s_orig != ti]
+                if keep.size == 0:
+                    continue
+                d_sub = None if dipoles is None else dipoles[:, keep]
+                p_i, g_i = direct_helmholtz_2d(
+                    src[:, keep],
+                    chg[keep],
+                    targets=tgt_pts[:, ti : ti + 1],
+                    dipoles=d_sub,
+                    k=k,
+                    pg=pg,
+                    num_threads=1,
+                )
+                pot[ti] = p_i[0]
+                if grad is not None and g_i is not None:
+                    grad[:, ti] = g_i[:, 0]
+        else:
+            p_b, g_b = direct_helmholtz_2d(
+                src[:, s_orig],
+                chg[s_orig],
+                targets=tgt_pts[:, t_orig],
+                dipoles=sub_dip,
+                k=k,
+                pg=pg,
+                num_threads=1,
+            )
+            pot[t_orig] = p_b
+            if grad is not None and g_b is not None:
+                grad[:, t_orig] = g_b
+    return pot, grad
+
+
+def test_include_near_field_switch_and_far_field_exactness_2d() -> None:
+    """Verify 2D include_near_field=False skips List-1 and preserves far-field."""
+    rng = np.random.default_rng(1402)
+    src = np.hstack(
+        [
+            rng.uniform(-0.5, 0.5, (2, 180)),
+            rng.normal(0.2, 0.02, (2, 120)),
+        ]
+    )
+    chg = rng.standard_normal(src.shape[1]) + 1j * rng.standard_normal(
+        src.shape[1]
+    )
+    dip = rng.standard_normal((2, src.shape[1])) + 1j * rng.standard_normal(
+        (2, src.shape[1])
+    )
+
+    for k_val in (8.0, 64.0):
+        cfg_full = WidebandHelmholtz2DConfig(
+            k=k_val, tol=1e-9, ncrit=20, num_threads=2, include_near_field=True
+        )
+        solver_full = WidebandHelmholtz2DFMM(src, config=cfg_full)
+        res_full = solver_full.evaluate(
+            chg, dipoles=dip, pg=2, include_near_field=True
+        )
+        res_far = solver_full.evaluate(
+            chg, dipoles=dip, pg=2, include_near_field=False
+        )
+        assert res_full.stats["include_near_field"] is True
+        assert res_far.stats["include_near_field"] is False
+        assert res_far.timings["near_s"] == 0.0
+        assert res_full.grad is not None and res_far.grad is not None
+
+        near_p, near_g = _direct_list1_near_2d(
+            solver_full, src, chg, dipoles=dip, k=k_val, pg=2
+        )
+        assert near_g is not None
+        assert _rel_l2(res_full.potential - res_far.potential, near_p) < 1e-13
+        assert _rel_l2(res_full.grad - res_far.grad, near_g) < 1e-13
+
+        cfg_far = WidebandHelmholtz2DConfig(
+            k=k_val, tol=1e-9, ncrit=20, num_threads=2, include_near_field=False
+        )
+        solver_far = WidebandHelmholtz2DFMM(src, config=cfg_far)
+        assert solver_far._l1_src_boxes.size == 0
+        res_cfg_far = solver_far.evaluate(chg, dipoles=dip, pg=2)
+        assert res_cfg_far.grad is not None
+        assert _rel_l2(res_cfg_far.potential, res_far.potential) < 1e-14
+        assert _rel_l2(res_cfg_far.grad, res_far.grad) < 1e-14
+
+        res_oneshot = wideband_helmholtz_2d_fmm(
+            src, chg, dipoles=dip, k=k_val, tol=1e-9, pg=2, ncrit=20,
+            num_threads=2, include_near_field=False,
+        )
+        assert _rel_l2(res_oneshot.potential, res_far.potential) < 1e-14
+
+        with pytest.raises(ValueError, match="include_near_field=False"):
+            solver_far.evaluate(chg, include_near_field=True)
+
+    with pytest.raises(ValueError, match="include_near_field"):
+        WidebandHelmholtz2DConfig(k=4.0, include_near_field=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="include_near_field"):
+        solver_full.evaluate(chg, include_near_field=0)  # type: ignore[arg-type]
+
+
+def test_wideband_volume_far_field_adapter_2d() -> None:
+    """Verify drop-in 2D WidebandVolumeFarFieldAdapter and factory."""
+    rng = np.random.default_rng(1502)
+    n = 320
+    pts = rng.uniform(-0.5, 0.5, (2, n))
+    weights = rng.uniform(0.5, 1.5, n)
+    density = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+
+    adapter = make_wideband_far_field_evaluator(
+        pts, weights=weights, k=24.0, tol=1e-9, ncrit=24, num_threads=2
+    )
+    assert isinstance(adapter, WidebandVolumeFarFieldAdapter)
+    assert adapter.dim == 2
+    assert adapter.n_src == n and adapter.n_tgt == n
+    assert adapter.config.include_near_field is False
+    assert adapter.weights is not None
+
+    ref_res = wideband_helmholtz_2d_fmm(
+        pts, weights * density, k=24.0, tol=1e-9, pg=2, ncrit=24,
+        num_threads=2, include_near_field=False,
+    )
+    assert ref_res.grad is not None
+
+    u_far = adapter(density)
+    assert isinstance(u_far, np.ndarray)
+    assert adapter.last_result is not None
+    assert adapter.last_result.timings["near_s"] == 0.0
+    assert _rel_l2(u_far, ref_res.potential) < 1e-14
+
+    u_p, u_g = adapter.apply(density, pg=2)
+    assert _rel_l2(u_p, ref_res.potential) < 1e-14
+    assert _rel_l2(u_g, ref_res.grad) < 1e-14
+
+    linop = adapter.as_linear_operator()
+    assert linop.shape == (n, n)
+    assert _rel_l2(linop @ density, ref_res.potential) < 1e-14
+
+    with pytest.raises(ValueError, match="weights length"):
+        make_wideband_far_field_evaluator(pts, weights=weights[:-1], k=24.0)
+    with pytest.raises(ValueError, match="density length"):
+        adapter.apply(density[:-1])
